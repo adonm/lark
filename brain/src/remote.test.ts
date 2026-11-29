@@ -10,6 +10,7 @@ import { CaptureStore, pruneCaptures } from "./capture.ts";
 import {
   REMOTE_COOKIE,
   RemoteManager,
+  defaultTunnelRunner,
   parseRouteOutput,
   resolveTunnelBin,
   type TunnelRunner,
@@ -87,6 +88,23 @@ test("tunnel route parsing accepts only public DNS names", () => {
   );
   assert.equal(parseRouteOutput("https://localhost\n"), undefined);
   assert.equal(parseRouteOutput("not a url"), undefined);
+});
+
+test("default tunnel runner inherits the process environment", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "lark-tunnel-env-"));
+  const probe = join(dir, "probe.sh");
+  writeFileSync(probe, '#!/bin/sh\nprintf %s "$XDG_DATA_HOME"\n', { mode: 0o755 });
+  const key = "XDG_DATA_HOME";
+  const before = process.env[key];
+  process.env[key] = dir;
+  try {
+    const result = await defaultTunnelRunner(probe)([]);
+    assert.equal(result.code, 0);
+    assert.equal(result.stdout, dir);
+  } finally {
+    if (before === undefined) delete process.env[key];
+    else process.env[key] = before;
+  }
 });
 
 test("opentunnel resolves from ~/.local/bin when PATH omits it", () => {

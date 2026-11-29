@@ -157,19 +157,18 @@ On disk:
 - `library/` — `gutenberg.db`, `simple.db`, `enwiki.db`, `books/`, `raw/`
   download staging.
 - `deltachat/` — one RPC account directory per companion.
-- `opencode/` — embedded OpenCode config, sessions, cache, state, and imported
-  provider credentials.
+- `opencode/` — embedded OpenCode session database and imported provider
+  credentials.
 - `stt-models/`, `tts-models/`, `lib/`, `bin/` — pinned model and native assets.
 - `debug/` — local microphone captures and transcripts.
 
 ## Agent and tools
 
-The brain embeds `@opencode/sdk` in its own process. It keeps OpenCode's
-configuration, session data, cache, and state under
-`~/.local/share/lark/opencode/`, loads only the `lark.context`,
-`lark.model-fallback`, and `lark.tools` plugins, and never reads personal
-OpenCode sessions, plugins, or coding `AGENTS.md`. Setup copies the
-`opencode` provider credential from the user's OpenCode SQLite store once;
+The brain embeds `@opencode/sdk` in its own process. It passes configuration
+inline, keeps the session database under `~/.local/share/lark/opencode/`, loads
+only the `lark.context`, `lark.model-fallback`, and `lark.tools` plugins, and
+never reads personal OpenCode sessions, plugins, or coding `AGENTS.md`. Setup
+copies the `opencode` provider credential from the user's OpenCode SQLite store once;
 providers authenticated later can be copied by rerunning
 `scripts/setup-host.sh`.
 

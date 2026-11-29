@@ -566,6 +566,38 @@ test("compaction strips state from every message", () => {
   assert.equal((messages[2] as { content: [{ text: string }] }).content[0]?.text, "c ");
 });
 
+test("Brain.create leaves process XDG roots untouched", async () => {
+  const keys = ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"] as const;
+  const before = new Map(keys.map((key) => [key, process.env[key]]));
+  const scratch = mkdtempSync(join(tmpdir(), "lark-brain-xdg-"));
+  const scratchDb = new LarkDb(join(scratch, "lark.db"));
+  const sentinel = Object.fromEntries(keys.map((key) => [key, join(scratch, key.toLowerCase())]));
+  for (const key of keys) process.env[key] = sentinel[key];
+  try {
+    const scratchBrain = await Brain.create({
+      directory: scratch,
+      dataDir: join(scratch, "data"),
+      db: scratchDb,
+      agentFile: resolve(import.meta.dirname, "../../agents/lark.md"),
+      provider: { id: "mock", baseURL: model.baseURL, models: ["m1"] },
+      models: { primary: "mock/m1", fallback: "mock/m1", deep: "mock/m1" },
+      stallMs: 0,
+    });
+    await scratchBrain.close();
+    for (const key of keys) {
+      assert.equal(process.env[key], sentinel[key], `${key} was mutated for the brain lifetime`);
+    }
+  } finally {
+    for (const key of keys) {
+      const value = before.get(key);
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    scratchDb.close();
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
 test("missing agent markdown fails fast", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "lark-brain-missing-"));
   const scratchDb = new LarkDb(join(scratch, "lark.db"));

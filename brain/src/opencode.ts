@@ -311,7 +311,6 @@ export class Brain {
   // Sessions whose cached companion came from the database, so the persisted
   // instruction entry still has to be compared before the next turn.
   readonly #unverified = new Set<string>();
-  readonly #envBefore = new Map<string, string | undefined>();
   readonly #primary: ModelRef;
   readonly #fallback: ModelRef;
   readonly #deep: ModelRef;
@@ -349,35 +348,13 @@ export class Brain {
     return this.#db;
   }
 
-  #restoreEnv(): void {
-    for (const [key, value] of this.#envBefore) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-    this.#envBefore.clear();
-  }
-
   async #start(): Promise<void> {
     const options = this.#options;
     const directory = resolve(options.directory);
     const dataDir = resolve(options.dataDir);
-    // The user's live OpenCode data root, captured before the isolated XDG
-    // overrides below. Only the opencode provider credential is read from it.
+    // Only the opencode provider credential is read from the host store.
     const userDataHome = process.env.XDG_DATA_HOME ?? join(homedir(), ".local", "share");
     mkdirSync(dataDir, { recursive: true });
-    mkdirSync(join(dataDir, "config"), { recursive: true });
-    mkdirSync(join(dataDir, "cache"), { recursive: true });
-    mkdirSync(join(dataDir, "state"), { recursive: true });
-    const xdg: Record<string, string> = {
-      XDG_DATA_HOME: dataDir,
-      XDG_CONFIG_HOME: join(dataDir, "config"),
-      XDG_CACHE_HOME: join(dataDir, "cache"),
-      XDG_STATE_HOME: join(dataDir, "state"),
-    };
-    for (const [key, value] of Object.entries(xdg)) {
-      if (!this.#envBefore.has(key)) this.#envBefore.set(key, process.env[key]);
-      process.env[key] = value;
-    }
 
     const agentFile = options.agentFile ?? resolve(import.meta.dirname, "../../agents/lark.md");
     const agent = readAgentDefinition(agentFile);
@@ -423,20 +400,15 @@ export class Brain {
       modelFallbackPlugin("lark", this.#primary, this.#fallback),
     );
 
-    try {
-      this.#oc = await OpenCode.create({
-        database: { path: options.dbPath ?? join(dataDir, "lark-brain.db") },
-        config: {
-          directory,
-          project: false,
-          content: JSON.stringify(config),
-        },
-        plugins,
-      });
-    } catch (error) {
-      this.#restoreEnv();
-      throw error;
-    }
+    this.#oc = await OpenCode.create({
+      database: { path: options.dbPath ?? join(dataDir, "lark-brain.db") },
+      config: {
+        directory,
+        project: false,
+        content: JSON.stringify(config),
+      },
+      plugins,
+    });
     await this.#importCredentials(userDataHome);
   }
 
@@ -740,7 +712,6 @@ export class Brain {
         await this.#oc?.close();
       } finally {
         this.#oc = undefined;
-        this.#restoreEnv();
       }
     }
   }

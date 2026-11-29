@@ -195,8 +195,8 @@ stops the tunnel. See [ARCHITECTURE.md](ARCHITECTURE.md#security-and-privacy).
 
 ### Agent and models
 
-The brain embeds `@opencode/sdk` in its own process with its own config, session
-data, cache, and state. It loads only Lark's `lark.context`,
+The brain embeds `@opencode/sdk` in its own process with inline config and its
+own session database. It loads only Lark's `lark.context`,
 `lark.model-fallback`, and `lark.tools` plugins and never reads personal
 OpenCode sessions or coding configuration. The default companion model is
 `opencode-go/deepseek-v4.1-flash#low`, with one fallback retry on
