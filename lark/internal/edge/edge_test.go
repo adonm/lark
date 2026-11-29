@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -89,6 +90,7 @@ func startTestEdge(t *testing.T) *Edge {
 type brain struct {
 	t    *testing.T
 	conn net.Conn
+	br   *bufio.Reader
 	dec  *json.Decoder
 	mu   sync.Mutex
 	seen []map[string]any
@@ -100,7 +102,8 @@ func dialBrain(t *testing.T, e *Edge) *brain {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := &brain{t: t, conn: conn, dec: json.NewDecoder(bufio.NewReader(conn))}
+	br := bufio.NewReader(conn)
+	b := &brain{t: t, conn: conn, br: br, dec: json.NewDecoder(br)}
 	t.Cleanup(func() { conn.Close() })
 	return b
 }
@@ -141,6 +144,16 @@ func (b *brain) waitFor(kind string) map[string]any {
 	}
 	b.t.Fatalf("timed out waiting for %s", kind)
 	return nil
+}
+
+// waitQuiet reports whether no event arrives within d. It peeks without
+// consuming so the JSON decoder stays usable afterwards.
+func (b *brain) waitQuiet(d time.Duration) bool {
+	b.t.Helper()
+	_ = b.conn.SetReadDeadline(time.Now().Add(d))
+	_, err := b.br.Peek(1)
+	var netErr net.Error
+	return err != nil && errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func (b *brain) rpc(id string, fields map[string]any) map[string]any {
@@ -912,6 +925,228 @@ func TestAudioStreamsAndStop(t *testing.T) {
 	})
 	if r["ok"] != false || r["error"] == nil {
 		t.Fatalf("invalid metronome reply = %v", r)
+	}
+}
+
+// TestAudioSpeechDeferredBehindTune covers a reply that streams in while a tune
+// still owns the board's single playback channel. The reply must stay off the
+// wire until the tune acknowledges completion, then play in order, and the
+// tune's playback.done must wait for the speech so the brain keeps speaking.
+func TestAudioSpeechDeferredBehindTune(t *testing.T) {
+	e := startTestEdge(t)
+	b := dialBrain(t, e)
+	b.waitFor("ready")
+	hw := dialHardware(t, e, "vocat-defer")
+	defer hw.close()
+	b.waitFor("terminal.connected")
+
+	r := b.rpc("tune-defer", map[string]any{
+		"cmd": "terminal.play_tune", "terminal_id": "vocat-defer",
+		"tempo": 120, "style": "hum",
+		"notes": []map[string]any{
+			{"note": "C4", "beats": 1},
+			{"note": "D4", "beats": 1},
+		},
+	})
+	tuneID := uint64(r["stream_id"].(float64))
+	_, ctrl := hw.read(proto.MsgTTSCtrl)
+	if c, _ := proto.DecodeProtoTTSCtrl(ctrl); c.Op != proto.TtsOpStart || c.AudioID != tuneID {
+		t.Fatalf("tune start = %+v", c)
+	}
+	if _, pcm := hw.read(proto.MsgTTSPCM); len(pcm) == 0 {
+		t.Fatal("empty tune PCM")
+	}
+
+	// The model's reply arrives well before the tune ends.
+	b.send(map[string]any{"cmd": "terminal.speak_start", "terminal_id": "vocat-defer", "stream_id": 77, "voice": "af_heart"})
+	b.send(map[string]any{"cmd": "terminal.speak_chunk", "terminal_id": "vocat-defer", "stream_id": 77, "text": "Short reply."})
+	b.send(map[string]any{"cmd": "terminal.speak_end", "terminal_id": "vocat-defer", "stream_id": 77})
+
+	// Only tune traffic may reach the wire while it owns the channel.
+	for {
+		typ, payload := hw.read(0)
+		if typ == proto.MsgTTSPCM {
+			continue
+		}
+		c, ok := proto.DecodeProtoTTSCtrl(payload)
+		if !ok {
+			t.Fatalf("bad TTS control %x", payload)
+		}
+		if c.AudioID != tuneID {
+			t.Fatalf("speech reached the wire while tune active: %+v", c)
+		}
+		if c.Op == proto.TtsOpEnd {
+			break
+		}
+		if c.Op != proto.TtsOpStart {
+			t.Fatalf("unexpected tune control %+v", c)
+		}
+	}
+	if typ, payload, err := hw.readWithin(150 * time.Millisecond); err == nil {
+		t.Fatalf("frame before tune ack: type=%d %x", typ, payload)
+	}
+
+	if _, err := hw.conn.Write(proto.Pack(proto.MsgTTSAck, 0, proto.ProtoTTSAck{AudioID: tuneID}.Encode())); err != nil {
+		t.Fatal(err)
+	}
+	_, ctrl = hw.read(proto.MsgTTSCtrl)
+	if c, _ := proto.DecodeProtoTTSCtrl(ctrl); c.Op != proto.TtsOpStart || c.AudioID != 77 {
+		t.Fatalf("deferred speech start = %+v", c)
+	}
+	if _, pcm := hw.read(proto.MsgTTSPCM); len(pcm) == 0 {
+		t.Fatal("empty speech PCM")
+	}
+	_, ctrl = hw.read(proto.MsgTTSCtrl)
+	if c, _ := proto.DecodeProtoTTSCtrl(ctrl); c.Op != proto.TtsOpEnd || c.AudioID != 77 {
+		t.Fatalf("deferred speech end = %+v", c)
+	}
+
+	if !b.waitQuiet(150 * time.Millisecond) {
+		t.Fatal("playback.done fired before the deferred speech was acknowledged")
+	}
+	if _, err := hw.conn.Write(proto.Pack(proto.MsgTTSAck, 0, proto.ProtoTTSAck{AudioID: 77}.Encode())); err != nil {
+		t.Fatal(err)
+	}
+	if ev := b.waitFor("playback.done"); ev["stream_id"] != float64(tuneID) || ev["aborted"] != false {
+		t.Fatalf("tune playback.done = %v", ev)
+	}
+	if ev := b.waitFor("playback.done"); ev["stream_id"] != float64(77) || ev["aborted"] != false {
+		t.Fatalf("speech playback.done = %v", ev)
+	}
+	if got := b.rpc("hits-defer", map[string]any{"cmd": "terminal.hits", "terminal_id": "vocat-defer"}); got["mode"] != "idle" {
+		t.Fatalf("mode after deferred speech = %v", got["mode"])
+	}
+}
+
+// TestAudioDeferredSpeechCancelledByStop proves a reply buffered behind a tune
+// never plays after Stop, even if the tune's ack arrives later.
+func TestAudioDeferredSpeechCancelledByStop(t *testing.T) {
+	e := startTestEdge(t)
+	b := dialBrain(t, e)
+	b.waitFor("ready")
+	hw := dialHardware(t, e, "vocat-defer-stop")
+	defer hw.close()
+	b.waitFor("terminal.connected")
+
+	r := b.rpc("tune-defer-stop", map[string]any{
+		"cmd": "terminal.play_tune", "terminal_id": "vocat-defer-stop",
+		"tempo": 120, "style": "hum",
+		"notes": []map[string]any{
+			{"note": "C4", "beats": 1},
+			{"note": "D4", "beats": 1},
+			{"note": "E4", "beats": 1},
+			{"note": "F4", "beats": 1},
+		},
+	})
+	tuneID := uint64(r["stream_id"].(float64))
+	_, ctrl := hw.read(proto.MsgTTSCtrl)
+	if c, _ := proto.DecodeProtoTTSCtrl(ctrl); c.Op != proto.TtsOpStart || c.AudioID != tuneID {
+		t.Fatalf("tune start = %+v", c)
+	}
+	if _, pcm := hw.read(proto.MsgTTSPCM); len(pcm) == 0 {
+		t.Fatal("empty tune PCM")
+	}
+
+	b.send(map[string]any{"cmd": "terminal.speak_start", "terminal_id": "vocat-defer-stop", "stream_id": 91, "voice": "af_heart"})
+	b.send(map[string]any{"cmd": "terminal.speak_chunk", "terminal_id": "vocat-defer-stop", "stream_id": 91, "text": "Must not play."})
+	b.send(map[string]any{"cmd": "terminal.speak_end", "terminal_id": "vocat-defer-stop", "stream_id": 91})
+	b.rpc("stop-defer", map[string]any{"cmd": "terminal.stop_audio", "terminal_id": "vocat-defer-stop"})
+
+	for {
+		typ, payload := hw.read(0)
+		if typ == proto.MsgTTSPCM {
+			continue
+		}
+		c, ok := proto.DecodeProtoTTSCtrl(payload)
+		if !ok {
+			t.Fatalf("bad TTS control %x", payload)
+		}
+		if c.AudioID == 91 {
+			t.Fatalf("cancelled speech reached the wire: %+v", c)
+		}
+		if c.Op == proto.TtsOpStop && c.AudioID == tuneID {
+			break
+		}
+	}
+	if ev := b.waitFor("playback.done"); ev["stream_id"] != float64(tuneID) || ev["aborted"] != true {
+		t.Fatalf("stop playback.done = %v", ev)
+	}
+
+	// A late tune ack must not resurrect the cancelled reply.
+	if _, err := hw.conn.Write(proto.Pack(proto.MsgTTSAck, 0, proto.ProtoTTSAck{Aborted: 1, AudioID: tuneID}.Encode())); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		typ, payload, err := hw.readWithin(200 * time.Millisecond)
+		if err != nil {
+			break
+		}
+		if typ == proto.MsgTTSPCM {
+			continue
+		}
+		if c, ok := proto.DecodeProtoTTSCtrl(payload); ok && c.AudioID == 91 {
+			t.Fatalf("cancelled speech reached the wire after stop: %+v", c)
+		}
+	}
+	if !b.waitQuiet(150 * time.Millisecond) {
+		t.Fatal("cancelled deferred reply still reported playback")
+	}
+}
+
+// TestAudioDeferredSpeechDroppedOnInterruptedTune models the firmware aborting
+// a tune mid-play (for example a capture starts): the buffered reply must be
+// dropped and the tune reported aborted, never started later.
+func TestAudioDeferredSpeechDroppedOnInterruptedTune(t *testing.T) {
+	e := startTestEdge(t)
+	b := dialBrain(t, e)
+	b.waitFor("ready")
+	hw := dialHardware(t, e, "vocat-defer-int")
+	defer hw.close()
+	b.waitFor("terminal.connected")
+
+	r := b.rpc("tune-defer-int", map[string]any{
+		"cmd": "terminal.play_tune", "terminal_id": "vocat-defer-int",
+		"tempo": 120, "style": "hum",
+		"notes": []map[string]any{
+			{"note": "C4", "beats": 1},
+			{"note": "D4", "beats": 1},
+			{"note": "E4", "beats": 1},
+		},
+	})
+	tuneID := uint64(r["stream_id"].(float64))
+	_, ctrl := hw.read(proto.MsgTTSCtrl)
+	if c, _ := proto.DecodeProtoTTSCtrl(ctrl); c.Op != proto.TtsOpStart || c.AudioID != tuneID {
+		t.Fatalf("tune start = %+v", c)
+	}
+	hw.read(proto.MsgTTSPCM)
+
+	b.send(map[string]any{"cmd": "terminal.speak_start", "terminal_id": "vocat-defer-int", "stream_id": 93, "voice": "af_heart"})
+	b.send(map[string]any{"cmd": "terminal.speak_chunk", "terminal_id": "vocat-defer-int", "stream_id": 93, "text": "Dropped."})
+	b.send(map[string]any{"cmd": "terminal.speak_end", "terminal_id": "vocat-defer-int", "stream_id": 93})
+	// The hits reply is produced after the queued speech events, so the
+	// deferred stream is installed before the firmware interrupt lands.
+	b.rpc("hits-defer-int", map[string]any{"cmd": "terminal.hits", "terminal_id": "vocat-defer-int"})
+
+	if _, err := hw.conn.Write(proto.Pack(proto.MsgTTSAck, 0, proto.ProtoTTSAck{Aborted: 1, AudioID: tuneID}.Encode())); err != nil {
+		t.Fatal(err)
+	}
+	if ev := b.waitFor("playback.done"); ev["stream_id"] != float64(tuneID) || ev["aborted"] != true {
+		t.Fatalf("interrupted tune playback.done = %v", ev)
+	}
+	if !b.waitQuiet(150 * time.Millisecond) {
+		t.Fatal("interrupted tune reported playback twice")
+	}
+	for {
+		typ, payload, err := hw.readWithin(150 * time.Millisecond)
+		if err != nil {
+			break
+		}
+		if typ == proto.MsgTTSPCM {
+			continue
+		}
+		if c, ok := proto.DecodeProtoTTSCtrl(payload); ok && c.AudioID == 93 {
+			t.Fatalf("interrupted reply reached the wire: %+v", c)
+		}
 	}
 }
 

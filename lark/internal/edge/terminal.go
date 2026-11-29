@@ -164,8 +164,13 @@ type terminalPlayback struct {
 	tts      *ttsStream
 	pcm      *pcmStream
 	awaitAck uint64
-	turnSeq  uint64
-	asleep   atomic.Bool
+	awaitPCM bool // awaitAck belongs to a tune/metronome stream
+	// heldDone is a PCM stream id whose playback.done waits for a deferred
+	// speech stream to finish, so the brain keeps its speaking state.
+	heldDone    uint64
+	heldAborted bool
+	turnSeq     uint64
+	asleep      atomic.Bool
 }
 
 // Terminal is one connected board. Its actor goroutine owns the render,
@@ -366,6 +371,7 @@ func (t *Terminal) handle(ev termEvent) {
 		if t.playback.tts == ev.tts {
 			t.playback.tts = nil
 			t.playback.awaitAck = ev.tts.id
+			t.playback.awaitPCM = false
 			t.screen.mode = modeSpeaking
 			t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpEnd, AudioID: ev.tts.id}.Encode())
 		}
@@ -373,6 +379,7 @@ func (t *Terminal) handle(ev termEvent) {
 		if t.playback.pcm == ev.pcmPlay {
 			t.playback.pcm = nil
 			t.playback.awaitAck = ev.pcmPlay.id
+			t.playback.awaitPCM = true
 			t.screen.mode = modeSpeaking
 			t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpEnd, AudioID: ev.pcmPlay.id}.Encode())
 		}

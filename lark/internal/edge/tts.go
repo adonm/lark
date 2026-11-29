@@ -94,40 +94,76 @@ func clipKey(voice, text string) string { return voice + "\x00" + text }
 
 // ttsStream is one playback. Chunks arrive from the brain; a single goroutine
 // synthesizes, caches and queues PCM in order.
+//
+// The text queue is a plain actor-owned slice rather than a channel: a reply
+// may be installed while a tune/metronome owns the playback channel, and the
+// actor must never block on speech that has nowhere to go yet.
 type ttsStream struct {
 	t     *Terminal
 	id    uint64
 	voice audio.Voice
-	texts chan string
-	end   chan struct{}
 	ctx   context.Context
 	stop  context.CancelFunc
 	done  chan struct{}
 
-	once sync.Once
+	mu      sync.Mutex
+	texts   []string
+	ended   bool
+	notify  chan struct{}
+	started bool // actor-owned: TtsOpStart has been sent and run launched
 }
 
 func newTTSStream(t *Terminal, id uint64, voice audio.Voice) *ttsStream {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ttsStream{
 		t: t, id: id, voice: voice,
-		texts: make(chan string, 64), end: make(chan struct{}),
 		ctx: ctx, stop: cancel, done: make(chan struct{}),
+		notify: make(chan struct{}, 1),
 	}
 }
 
 func (s *ttsStream) push(text string) {
-	if text == "" {
+	if text == "" || s.ctx.Err() != nil {
 		return
 	}
 	select {
-	case s.texts <- text:
-	case <-s.ctx.Done():
 	case <-s.done:
+		return
+	default:
 	}
+	s.mu.Lock()
+	s.texts = append(s.texts, text)
+	s.mu.Unlock()
+	s.wake()
 }
 
-func (s *ttsStream) endInput() { s.once.Do(func() { close(s.end) }) }
+func (s *ttsStream) endInput() {
+	s.mu.Lock()
+	s.ended = true
+	s.mu.Unlock()
+	s.wake()
+}
+
+// take returns the next queued text, or reports that input closed with nothing
+// left. The run loop drains texts before honouring the end marker.
+func (s *ttsStream) take() (text string, ended bool, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.texts) > 0 {
+		text = s.texts[0]
+		s.texts[0] = ""
+		s.texts = s.texts[1:]
+		return text, false, true
+	}
+	return "", s.ended, s.ended
+}
+
+func (s *ttsStream) wake() {
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+}
 
 func (s *ttsStream) cancel() { s.stop() }
 
@@ -165,34 +201,36 @@ func (s *ttsStream) run() {
 		return true
 	}
 	synth := func(text string) bool {
+		if s.ctx.Err() != nil {
+			return false
+		}
 		s.synthesize(&scratch, text, send)
 		return s.ctx.Err() == nil
 	}
 	for {
+		if s.ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-s.ctx.Done():
 			return
-		case text := <-s.texts:
+		case <-s.notify:
+		}
+		for {
+			text, ended, ok := s.take()
+			if !ok {
+				break
+			}
+			if ended {
+				if !flush() {
+					return
+				}
+				s.t.event(evTTSStreamDone, func(ev *termEvent) { ev.tts = s })
+				return
+			}
 			if !synth(text) {
 				return
 			}
-		case <-s.end:
-			for {
-				select {
-				case text := <-s.texts:
-					if !synth(text) {
-						return
-					}
-					continue
-				default:
-				}
-				break
-			}
-			if !flush() {
-				return
-			}
-			s.t.event(evTTSStreamDone, func(ev *termEvent) { ev.tts = s })
-			return
 		}
 	}
 }
@@ -267,6 +305,20 @@ func (s *ttsStream) synthesize(scratch *[]float32, text string, emit func([]byte
 	return pcm
 }
 
+// startTTS puts one speech stream on the wire and launches its run loop. The
+// actor calls this immediately unless a tune/metronome owns the playback
+// channel; speakStart then installs the stream and this runs once that PCM
+// stream acknowledges completion.
+func (t *Terminal) startTTS(s *ttsStream) {
+	s.started = true
+	t.playback.tts = s
+	t.playback.awaitAck = 0
+	t.playback.awaitPCM = false
+	t.screen.mode = modeSpeaking
+	t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpStart, AudioID: s.id}.Encode())
+	go s.run()
+}
+
 func (t *Terminal) speakStart(ev termEvent) {
 	if ev.c == nil {
 		return
@@ -281,11 +333,19 @@ func (t *Terminal) speakStart(ev termEvent) {
 		id = t.deps.e.nextStream()
 	}
 	s := newTTSStream(t, id, voice)
-	t.playback.tts = s
-	t.playback.awaitAck = 0
-	t.screen.mode = modeSpeaking
-	t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpStart, AudioID: id}.Encode())
-	go s.run()
+	if t.playback.pcm != nil || t.playback.awaitPCM {
+		// Firmware rejects a second stream while a tune/metronome still owns
+		// the single playback channel, and its end would cut that stream
+		// short. Buffer the reply until the channel is acknowledged free.
+		owner := t.playback.awaitAck
+		if t.playback.pcm != nil {
+			owner = t.playback.pcm.id
+		}
+		t.logf("tts: stream %d deferred behind pcm %d", s.id, owner)
+		t.playback.tts = s
+		return
+	}
+	t.startTTS(s)
 }
 
 func (t *Terminal) playEphemeral(voiceID, text string, pinned bool) {
@@ -359,6 +419,7 @@ func (t *Terminal) startPCMStream(id uint64, produce func(context.Context) <-cha
 	s := &pcmStream{t: t, id: id, ctx: ctx, stop: cancel, done: make(chan struct{})}
 	t.playback.pcm = s
 	t.playback.awaitAck = 0
+	t.playback.awaitPCM = false
 	t.screen.mode = modeSpeaking
 	t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpStart, AudioID: id}.Encode())
 	go s.run(produce(ctx))
@@ -439,19 +500,76 @@ func chunkPCM(ctx context.Context, pcm []byte, size int) <-chan []byte {
 	return out
 }
 
+func (t *Terminal) emitPlaybackDone(id uint64, aborted bool) {
+	t.deps.e.emit("playback.done", map[string]any{
+		"terminal_id": t.info.id, "stream_id": id, "aborted": aborted,
+		"underruns_delta": 0,
+	})
+}
+
 func (t *Terminal) handleAck(m proto.ProtoTTSAck) {
 	if t.playback.awaitAck == 0 || m.AudioID != t.playback.awaitAck {
+		// The firmware interrupts a stream that is still open (record start,
+		// link loss, another stop) and reports its id as aborted. Settle it
+		// here instead of waiting for an end ack that will never come.
+		if m.Aborted != 0 && t.playback.pcm != nil && t.playback.pcm.id == m.AudioID {
+			t.playback.pcm.cancel()
+			t.playback.pcm = nil
+			t.playback.awaitAck, t.playback.awaitPCM = 0, false
+			if t.playback.tts != nil && !t.playback.tts.started {
+				t.playback.tts.cancel()
+				t.playback.tts = nil
+			}
+			if t.screen.mode == modeSpeaking {
+				t.screen.mode = modeIdle
+			}
+			t.emitPlaybackDone(m.AudioID, true)
+			return
+		}
+		// A rejected start (or an interrupted stream) still reports its id.
+		// Never retry; one line is enough to explain a silent turn.
+		if m.Aborted != 0 && t.playback.tts != nil && m.AudioID == t.playback.tts.id {
+			t.logf("tts: stream %d aborted before its end (awaiting %d)", m.AudioID, t.playback.awaitAck)
+		}
 		return
 	}
 	id := t.playback.awaitAck
-	t.playback.awaitAck = 0
+	wasPCM := t.playback.awaitPCM
+	t.playback.awaitAck, t.playback.awaitPCM = 0, false
+
+	if wasPCM {
+		if d := t.playback.tts; d != nil && !d.started {
+			// The tune/metronome acknowledged completion, so the playback
+			// channel is free. A capture that interrupted it makes the reply
+			// stale; otherwise promote the buffered speech in order.
+			if t.capture.active.Load() != nil {
+				d.cancel()
+				t.playback.tts = nil
+				if t.screen.mode == modeSpeaking {
+					t.screen.mode = modeIdle
+				}
+				t.emitPlaybackDone(id, true)
+				return
+			}
+			// Hold this PCM stream's playback.done until the deferred speech
+			// finishes, so the brain keeps the speaking state for the whole
+			// audible sequence.
+			t.playback.heldDone, t.playback.heldAborted = id, m.Aborted != 0
+			t.logf("tts: stream %d promoted after pcm %d ack", d.id, id)
+			t.startTTS(d)
+			return
+		}
+	}
+
 	if t.screen.mode == modeSpeaking {
 		t.screen.mode = modeIdle
 	}
-	t.deps.e.emit("playback.done", map[string]any{
-		"terminal_id": t.info.id, "stream_id": id, "aborted": m.Aborted != 0,
-		"underruns_delta": 0,
-	})
+	if held := t.playback.heldDone; held != 0 {
+		t.playback.heldDone = 0
+		t.logf("tts: stream %d end; releasing pcm %d playback.done", id, held)
+		t.emitPlaybackDone(held, t.playback.heldAborted)
+	}
+	t.emitPlaybackDone(id, m.Aborted != 0)
 }
 
 func (t *Terminal) stopAudio(aborted bool) {
@@ -466,20 +584,19 @@ func (t *Terminal) stopAudio(aborted bool) {
 		t.playback.pcm = nil
 	}
 	id := t.playback.awaitAck
-	t.playback.awaitAck = 0
+	t.playback.awaitAck, t.playback.awaitPCM = 0, false
 	t.screen.mode = modeIdle
 	if pcmID != 0 {
 		t.ctrl(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpStop, AudioID: pcmID}.Encode())
-		t.deps.e.emit("playback.done", map[string]any{
-			"terminal_id": t.info.id, "stream_id": pcmID, "aborted": aborted,
-			"underruns_delta": 0,
-		})
+		t.emitPlaybackDone(pcmID, aborted)
+	}
+	// A tune whose ack was already held back still owes the brain its done.
+	if held := t.playback.heldDone; held != 0 {
+		t.playback.heldDone = 0
+		t.emitPlaybackDone(held, aborted)
 	}
 	if id != 0 {
 		t.ctrl(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpStop, AudioID: id}.Encode())
-		t.deps.e.emit("playback.done", map[string]any{
-			"terminal_id": t.info.id, "stream_id": id, "aborted": aborted,
-			"underruns_delta": 0,
-		})
+		t.emitPlaybackDone(id, aborted)
 	}
 }

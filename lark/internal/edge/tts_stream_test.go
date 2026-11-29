@@ -2,6 +2,7 @@ package edge
 
 import (
 	"bytes"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -252,4 +253,108 @@ func TestTTSStreamConcurrentCancelIsRaceFree(t *testing.T) {
 		t.Fatal("stream did not stop")
 	}
 	wg.Wait()
+}
+
+// orderTTS records synthesis order and emits a short clip per text.
+type orderTTS struct {
+	mu    sync.Mutex
+	texts []string
+}
+
+func (f *orderTTS) Generate(text string, _ audio.Voice, _ func() bool) ([]float32, int) {
+	f.mu.Lock()
+	f.texts = append(f.texts, text)
+	f.mu.Unlock()
+	return []float32{0.1, 0.1, 0.1, 0.1}, audio.SampleRate
+}
+
+func (f *orderTTS) Close() {}
+
+func (f *orderTTS) seen() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.texts...)
+}
+
+// A reply buffered behind a tune/metronome may exceed the old 64-item channel
+// while nothing drains it. Chunks must queue without blocking the actor and
+// drain in order once the stream starts.
+func TestTTSStreamDeferredChunksQueueWithoutBlocking(t *testing.T) {
+	fake := &orderTTS{}
+	st := newStreamTerminal(fake)
+	const chunks = 300
+	// Room for every deferred utterance's PCM so this test isolates the text
+	// queue from the writer's backpressure.
+	st.nc.pcmOut = make(chan outMsg, chunks+16)
+
+	pushed := make(chan struct{})
+	go func() {
+		defer close(pushed)
+		for i := 0; i < chunks; i++ {
+			st.s.push(fmt.Sprintf("chunk %d", i))
+		}
+		st.s.endInput()
+	}()
+	select {
+	case <-pushed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("push blocked before the deferred stream started")
+	}
+
+	drained := make(chan int, 1)
+	go func() {
+		n := 0
+		for {
+			select {
+			case msg := <-st.nc.pcmOut:
+				n += len(msg.payload)
+			case <-time.After(100 * time.Millisecond):
+				drained <- n
+				return
+			}
+		}
+	}()
+	go st.s.run()
+	select {
+	case <-st.s.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("deferred stream did not finish")
+	}
+
+	got := fake.seen()
+	if len(got) != chunks {
+		t.Fatalf("synthesized %d chunks, want %d", len(got), chunks)
+	}
+	for i, text := range got {
+		if want := fmt.Sprintf("chunk %d", i); text != want {
+			t.Fatalf("chunk %d synthesized %q, want %q", i, text, want)
+		}
+	}
+	if n := <-drained; n == 0 {
+		t.Fatal("deferred stream produced no PCM")
+	}
+}
+
+// Cancelling before promotion must drop the reply before any synthesis runs.
+func TestTTSStreamCancelledBeforeStartNeverSynthesizes(t *testing.T) {
+	fake := &orderTTS{}
+	st := newStreamTerminal(fake)
+	st.s.push("a reply that was cancelled")
+	st.s.endInput()
+	st.s.cancel()
+
+	go st.s.run()
+	select {
+	case <-st.s.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled stream did not stop")
+	}
+	if got := fake.seen(); len(got) != 0 {
+		t.Fatalf("cancelled reply was synthesized: %v", got)
+	}
+	select {
+	case msg := <-st.nc.pcmOut:
+		t.Fatalf("cancelled reply sent PCM: %v", msg)
+	default:
+	}
 }
