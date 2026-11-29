@@ -88,16 +88,6 @@ func metronomeClick(accent bool) []float64 {
 	return out
 }
 
-// MetronomeClickPCM renders one accent or light click as s16le PCM.
-func MetronomeClickPCM(accent bool) []byte {
-	click := metronomeClick(accent)
-	pcm := make([]byte, len(click)*2)
-	for i, v := range click {
-		le.PutUint16(pcm[2*i:], uint16(int16(math.RoundToEven(clampSample(v)*32767))))
-	}
-	return pcm
-}
-
 // MetronomeStream emits contiguous s16le chunks covering exactly DurationS
 // seconds. Chunk boundaries never reset a click. The producer exits promptly
 // when ctx is cancelled, so Stop interrupts a long metronome immediately.
