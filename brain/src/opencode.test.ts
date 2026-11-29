@@ -332,7 +332,7 @@ test("model specs and agent markdown parse strictly", () => {
   });
   assert.deepEqual(parseModelSpec("mock/m1"), { providerID: "mock", id: "m1" });
   assert.throws(() => parseModelSpec("nope"), /provider\/model/);
-  assert.equal(DEFAULT_MODELS.primary, "opencode/gemini-4-hydrogen#low");
+  assert.equal(DEFAULT_MODELS.primary, "opencode-go/deepseek-v4.1-flash#low");
   assert.equal(DEFAULT_MODELS.fallback, "opencode/gpt-6-luna#low");
   assert.equal(DEFAULT_MODELS.deep, "opencode/gemini-4-hydrogen#high");
 
