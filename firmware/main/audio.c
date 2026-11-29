@@ -183,7 +183,7 @@ void audio_tone(audio_tone_t tone, bool (*stop_requested)(const void *), const v
     }
 }
 
-esp_err_t audio_record_stream(bool edge_endpoint, bool listen, int16_t *chunk_buf, bool (*stop_requested)(void), audio_capture_sink_t sink, void *ctx)
+esp_err_t audio_record_stream(bool edge_endpoint, int16_t *chunk_buf, bool (*stop_requested)(void), audio_capture_sink_t sink, void *ctx)
 {
     _Static_assert(AUDIO_RECORD_CHUNK_SAMPLES % FRAMES == 0, "Chunk must contain whole VAD frames");
     ESP_RETURN_ON_FALSE(chunk_buf, ESP_ERR_INVALID_ARG, TAG, "No record buffer");
@@ -202,7 +202,7 @@ esp_err_t audio_record_stream(bool edge_endpoint, bool listen, int16_t *chunk_bu
     }
 
     size_t samples = 0, pending = 0;
-    size_t max_frames = audio_record_frame_limit(listen);
+    size_t max_frames = audio_record_frame_limit();
     vad_t vad = { 0 };
     while (samples < max_frames && !stop_requested()) {
         int16_t *dst = chunk_buf + pending;
@@ -219,9 +219,8 @@ esp_err_t audio_record_stream(bool edge_endpoint, bool listen, int16_t *chunk_bu
             sum += sample * sample;
         }
         pending += FRAMES;
-        vad_result_t result = listen ? VAD_CONTINUE
-                                     : edge_endpoint ? (vad_edge_watchdog(&vad, sum / FRAMES) ? VAD_SEND : VAD_CONTINUE)
-                                                       : vad_update(&vad, sum / FRAMES);
+        vad_result_t result = edge_endpoint ? (vad_edge_watchdog(&vad, sum / FRAMES) ? VAD_SEND : VAD_CONTINUE)
+                                             : vad_update(&vad, sum / FRAMES);
         if (result == VAD_NO_SPEECH && !stop_requested()) {
             return ESP_ERR_NOT_FOUND;
         }

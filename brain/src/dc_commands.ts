@@ -34,7 +34,7 @@ export function welcomeText(companion: Pick<Companion, "name" | "form">): string
     "/remote — open my remote controls",
     "/remote off — turn off my remote link",
     "/help — this message",
-    "Send a .twee file to import a story. When listening mode is on, people at home can answer you out loud.",
+    "Send a .twee file to import a story. Tap the companion to talk; Cancel discards the recording and Send ends it.",
   ].join("\n");
 }
 

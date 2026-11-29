@@ -53,7 +53,7 @@ function stateUpdate(over = {}, companion = {}, terminals) {
   return {
     companion: Object.assign({
       id: "greg", name: "greg", form: "an old chameleon", voice: "af_heart",
-      listening: false, live_state: "idle", portraitUrl: PORTRAIT,
+      live_state: "idle", portraitUrl: PORTRAIT,
     }, companion),
     terminals: terminals || [{ id: "box3-b324", name: "BOX-3", online: true, volume: 60, battery_pct: 84, charging: true }],
     stories: [
@@ -248,14 +248,14 @@ test("header shows the companion portrait, name, form, and live state", async ()
     assert.equal(await img.getAttribute("alt"), "greg portrait");
     assert.equal(await p.page.getAttribute("#live-state", "data-state"), "idle");
     assert.equal(await p.page.textContent("#live-state-text"), "Idle");
-    p.deliver(stateUpdate({}, { live_state: "listening" }));
-    await p.page.waitForFunction(() => document.querySelector("#live-state-text").textContent === "Listening");
-    assert.equal(await p.page.getAttribute("#live-state", "data-state"), "listening");
+    p.deliver(stateUpdate({}, { live_state: "recording" }));
+    await p.page.waitForFunction(() => document.querySelector("#live-state-text").textContent === "Recording");
+    assert.equal(await p.page.getAttribute("#live-state", "data-state"), "recording");
     await p.shot("status");
   } finally { await p.close(); }
 });
 
-test("Say posts, shows feedback, and listening and volume controls send the right values", async () => {
+test("Say posts, shows feedback, and volume controls send the right values", async () => {
   const p = await open();
   try {
     await p.page.fill("#say-input", "Hello home");
@@ -269,12 +269,6 @@ test("Say posts, shows feedback, and listening and volume controls send the righ
     await p.page.waitForFunction(() => document.querySelector("#feedback").textContent === "Said it.");
     assert.equal(await p.page.getAttribute("#feedback", "data-tone"), "ok");
     assert.equal(await p.page.getAttribute('#body-status button[type="submit"]', "aria-busy"), null);
-
-    await p.page.click('#body-status .pill-btn:has-text("Listen")');
-    const listen = await p.waitForRequest((r) => r.path === "/remote/api/listen");
-    assert.deepEqual(listen.request.body, { listening: true });
-    p.answer(listen.index, { ok: true, message: "Listening mode updated.", state: stateUpdate({}, { listening: true }) });
-    await p.page.waitForFunction(() => document.querySelector('#body-status .pill-btn[aria-pressed="true"]')?.textContent === "Listen");
 
     const slider = p.page.locator('input[type="range"][aria-label="Volume for BOX-3"]');
     await slider.fill("75");

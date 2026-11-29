@@ -7,6 +7,46 @@ them; the v1 record stays in git history.
 
 ---
 
+## 2026-11-29 — firmware 0.26.0: tap-to-talk only; listening mode removed
+
+### Affects
+- Devices: firmware `0.26.0` on vocat and box3.
+- Host: `lark-edge` and `lark-brain` rebuild; one SQLite column drop.
+- Remote: `/remote` page, `/remote/api/listen`, and companion API/tool payloads.
+
+### Breaking Changes
+- Listening mode is gone. Every voice turn starts with a tap on the home screen; a capture ends on Send, Cancel, endpointing, the 6 s no-speech discard, or the 60 s cap. Playback never reopens the microphone, there is no 30 s window, follow-up grace, or companion-name matching.
+- `companions.listening` is removed from the schema and from `/api/companions`, `PATCH /api/companions/<id>`, `lark_patch`, `/api/diagnostics`, and remote snapshots. The `/remote` page loses its listening toggle.
+- `POST /remote/api/listen` is removed and returns `404`.
+- Edge `turn.commit` no longer sends `listen_window`; `terminal.rec_start` no longer accepts `listen_window`, `window_s`, `follow_up_grace_ms`, or `companion_name`.
+- Wire values are retired, not renumbered: status `1` is now `LARK_STATE_RESERVED1` and recording target bit 6 is now `LARK_REC_TARGET_RESERVED6`. The protocol version and message layouts are unchanged.
+- Firmware removes the listen recording mode, `AUDIO_LISTEN_MAX_SECONDS`, and the 305 s cap. The ordinary 60 s device cap remains.
+
+### How to Detect
+- A board reports `firmware` below `0.26.0`.
+- `PRAGMA table_info(companions);` still lists `listening`.
+- `POST /remote/api/listen` returns `200` instead of `404`.
+- `/api/companions` still includes `listening`.
+
+### Upgrade Steps
+1. Stop `lark-brain` and `lark-edge`, back up `lark.db` and `lark.env`.
+2. Apply the offline schema change while the brain is stopped:
+   ```sql
+   ALTER TABLE companions DROP COLUMN listening;
+   PRAGMA integrity_check;
+   ```
+   Require `integrity_check` to return `ok`. `DROP COLUMN` needs SQLite 3.35 or newer; if the executor is older, rebuild `companions` without `listening` and copy every remaining column unchanged.
+3. Rebuild and deploy both host binaries.
+4. OTA each board, canary one vocat first: `./scripts/lark ota <ip>`, then the rest and any BOX-3.
+
+### Verification
+- `/status` reports `firmware: "0.26.0"`, `connected: true`, `ota_pending: false`.
+- `GET /api/companions` has no `listening` key and `POST /remote/api/listen` returns `404`.
+- A tap opens Cancel/Send, Send commits one turn, Cancel discards it, and playback ends on idle without reopening the mic.
+- `PRAGMA table_info(companions);` has no `listening`; `lark doctor` and `./scripts/check.sh` stay clean.
+
+---
+
 ## 2026-11-27 — firmware 0.25.0: edge naming, strict RESUME token, narrower URL schemes
 
 ### Affects

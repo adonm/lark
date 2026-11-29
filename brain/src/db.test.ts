@@ -60,7 +60,6 @@ test("schema exposes every table with stable column shapes", () => {
       "dc_account_id",
       "form",
       "portrait_id",
-      "listening",
       "identity_version",
       "identity_synced",
     ],
@@ -93,11 +92,9 @@ test("companions upsert, patch, list, and delete", () => {
   });
   assert.equal(created.id, "cake");
   assert.equal(created.configured, true);
-  assert.equal(created.listening, false);
   assert.equal(created.personality, "a curious cat");
 
-  const patched = db.patchCompanion("cake", { listening: true, form: "fox", updatedAt: 2000 });
-  assert.equal(patched?.listening, true);
+  const patched = db.patchCompanion("cake", { form: "fox", updatedAt: 2000 });
   assert.equal(patched?.form, "fox");
   assert.equal(patched?.updatedAt, 2000);
   assert.equal(db.patchCompanion("missing", { name: "x" }), undefined);

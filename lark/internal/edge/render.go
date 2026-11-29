@@ -15,9 +15,8 @@ type Screen struct {
 	PortraitDir   string         `json:"portrait_dir"`
 	CompanionName string         `json:"companion_name"`
 	CompanionForm string         `json:"companion_form"`
-	Status        string         `json:"status"` // idle|listening|thinking|speaking
+	Status        string         `json:"status"` // idle|recording|thinking|speaking
 	Caption       string         `json:"caption"`
-	ListenWindow  bool           `json:"listen_window"`
 	Page          int            `json:"page"`
 	Title         string         `json:"title"`
 	Heading       string         `json:"heading"`
@@ -181,8 +180,8 @@ func (t *Terminal) draw(s Screen, mode terminalMode) (*image.RGBA, []pixel.HitBo
 	}
 	switch s.Kind {
 	case "home", "caption", "":
-		img := pixel.RenderHomeListen(spec, bg, poses[poseFor(status)], pixel.GradeAt(time.Now(), time.Local), statusIcon(status), s.Caption, s.ListenWindow)
-		hits, actions := homeHits(spec, status, s.ListenWindow)
+		img := pixel.RenderHome(spec, bg, poses[poseFor(status)], pixel.GradeAt(time.Now(), time.Local), statusIcon(status), s.Caption)
+		hits, actions := homeHits(spec, status)
 		return img, hits, actions, nil
 	case "menu":
 		img, hits, actions := pixel.RenderMenuWithHits(spec, s.Page, th)
@@ -241,7 +240,7 @@ func (t *Terminal) draw(s Screen, mode terminalMode) (*image.RGBA, []pixel.HitBo
 		img, hits, actions := pixel.RenderStatsWithHits(spec, rows, th)
 		return img, hits, actions, nil
 	}
-	return pixel.RenderHomeListen(spec, bg, poses[poseFor(status)], pixel.GradeAt(time.Now(), time.Local), statusIcon(status), s.Caption, s.ListenWindow), nil, nil, nil
+	return pixel.RenderHome(spec, bg, poses[poseFor(status)], pixel.GradeAt(time.Now(), time.Local), statusIcon(status), s.Caption), nil, nil, nil
 }
 
 func (t *Terminal) assets(dir string) (*image.RGBA, [4]*image.RGBA, pixel.Theme) {
@@ -285,21 +284,17 @@ func poseFor(status string) int {
 
 func statusIcon(status string) string {
 	switch status {
-	case "listening", "thinking", "speaking":
+	case "recording", "thinking", "speaking":
 		return status
 	}
 	return ""
 }
 
-func homeHits(spec pixel.Spec, status string, listenWindow bool) ([]pixel.HitBox, map[string]pixel.Action) {
+func homeHits(spec pixel.Spec, status string) ([]pixel.HitBox, map[string]pixel.Action) {
 	actions := map[string]pixel.Action{}
 	var hits []pixel.HitBox
 	switch {
-	case status == "listening" && listenWindow:
-		hits = []pixel.HitBox{{ID: "listen-stop", Label: "Stop", X1: 0, Y1: 0,
-			X2: spec.LogicalW*spec.ArtScale - 1, Y2: spec.LogicalH*spec.ArtScale - 1}}
-		actions["listen-stop"] = pixel.Action{Kind: "listen-stop"}
-	case status == "listening":
+	case status == "recording":
 		btnH := pixel.NavHeight(spec)
 		y := spec.Safe.Max.Y - btnH
 		gap := 4

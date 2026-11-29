@@ -49,7 +49,6 @@ export interface EdgeCommit {
   seq: number;
   transcript: string;
   speech_at_ms: number;
-  listen_window: boolean;
   audio_ms: number;
 }
 
@@ -115,14 +114,6 @@ export interface EdgeHealthReply {
   terminals: number;
 }
 
-/** Optional terminal.rec_start fields. */
-export interface RecStartOptions {
-  listenWindow?: boolean;
-  windowS?: number;
-  followUpGraceMs?: number;
-  companionName?: string;
-}
-
 /** One note of a terminal.play_tune melody. */
 export interface TuneNote {
   note: string;
@@ -162,7 +153,6 @@ export interface Screen {
   companion_form?: string;
   status?: string;
   caption?: string;
-  listen_window?: boolean;
   page?: number;
   title?: string;
   heading?: string;

@@ -262,7 +262,7 @@ export class CaptureStore {
     }
     if (this.#active.has(companionId)) throw new RemoteError(409, "A capture is already running for this companion");
     const terminalId = this.#terminalForCompanion(companionId);
-    if (terminalId === undefined) throw new RemoteError(409, "No listening device available for this companion");
+    if (terminalId === undefined) throw new RemoteError(409, "No online device available for this companion");
     mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
     const startedAt = this.#now();
     const name = uniqueCaptureName(companionId, new Date(startedAt), this.#dir);

@@ -1,6 +1,6 @@
-// Voice turns: sessions, speculation, the listening window, follow-up name
-// matching, speech playback, music and song identification. Everything here
-// mutates the terminal state passed in; the router owns lifecycle and screens.
+// Voice turns: sessions, speculation, speech playback, music and song
+// identification. Everything here mutates the terminal state passed in; the
+// router owns lifecycle and screens.
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,12 +18,9 @@ import type { SongMatch } from "./song_id.ts";
 import { NOT_CAUGHT_LINE, type TerminalState } from "./router_internal.ts";
 import type { TurnResult } from "./opencode.ts";
 import type { Timer } from "./timers.ts";
-import { nameMatches } from "./matching.ts";
 import { DeltaCapture, SpeechStream, sanitizeSpeech } from "./speech.ts";
 import { clockParts, drain, errMessage } from "./util.ts";
 
-export const LISTEN_WINDOW_MS = 30_000;
-export const FOLLOW_UP_GRACE_MS = 10_000;
 export const REPLY_CONTEXT_MS = 60_000;
 
 export interface VoiceContext {
@@ -49,33 +46,8 @@ function isSessionNotFound(error: unknown): boolean {
 }
 
 /**
- * Whether speech that began too late in the listening window is background
- * chatter. The grace runs from speech onset, not commit time, so a slow
- * transcription or playback tail cannot make speech that started inside the
- * window look late.
+ * Keep values inside the single-line `[state: ...]` footer.
  */
-function followUpBlocked(
-  ctx: VoiceContext,
-  state: TerminalState,
-  companion: Companion,
-  transcript: string,
-  speechAtMs: number,
-  audioMs: number,
-  log = false,
-): boolean {
-  const startedAt = speechAtMs > 0 ? Math.min(ctx.now(), speechAtMs) : Math.max(0, ctx.now() - audioMs);
-  if (startedAt - state.listeningSince <= FOLLOW_UP_GRACE_MS || nameMatches(transcript, companion.name)) {
-    return false;
-  }
-  if (log) {
-    ctx.log(
-      `listen: skipped unaddressed speech (${transcript.length} chars, ${Math.round((startedAt - state.listeningSince) / 1000)}s)`,
-    );
-  }
-  return true;
-}
-
-/** Keep values inside the single-line `[state: ...]` footer. */
 function stateValue(value: string): string {
   return value.replace(/]/g, ")").replace(/\s+/g, " ").trim();
 }
@@ -149,7 +121,6 @@ export function formatTurnPrompt(ctx: Pick<VoiceContext, "db" | "now">, turn: Tu
     `now: ${clock.weekdayShort} ${clock.date} ${clock.time} (${clock.timezone})`,
     `form: ${stateValue(turn.companion.form === "" ? "none" : turn.companion.form)}`,
     `voice: ${stateValue(turn.companion.voice === "" ? "af_heart" : turn.companion.voice)}`,
-    `listening: ${turn.companion.listening ? "on" : "off"}`,
   ];
   if (!turn.companion.configured) parts.push("setup: pending");
   parts.push(...terminalParts(ctx, turn.state));
@@ -196,13 +167,6 @@ export async function speculate(ctx: VoiceContext, event: EdgeSpeculate): Promis
   if (state.busy || state.drawer === "story-reader" || transcript === "") return;
   const companion = ctx.db.getCompanion(state.companionId);
   if (companion === undefined) return;
-  if (
-    state.listening &&
-    companion.listening &&
-    followUpBlocked(ctx, state, companion, transcript, event.speech_at_ms, 0)
-  ) {
-    return;
-  }
   const sessionID = await sessionFor(ctx, state.companionId);
   if (state.specSeq !== seq || state.busy || ctx.closed()) return;
   state.speculation?.handle.abort();
@@ -227,13 +191,7 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
   state.specSeq++;
   const companion = ctx.db.getCompanion(state.companionId);
   if (companion === undefined) return;
-  state.listening = false;
-  if (state.listenTimer !== undefined) {
-    // A window timer armed before this turn must never fire mid-answer and
-    // overwrite "thinking"/"speaking" with "idle".
-    clearTimeout(state.listenTimer);
-    state.listenTimer = undefined;
-  }
+  state.recording = false;
   ctx.notify();
 
   // A silent story reader uses spoken choice matching and never synthesizes
@@ -249,18 +207,10 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
     return;
   }
 
-  if (
-    event.listen_window &&
-    companion.listening &&
-    followUpBlocked(ctx, state, companion, event.transcript, event.speech_at_ms, event.audio_ms, true)
-  ) {
-    await armListening(ctx, state);
-    return;
-  }
-
   const transcript = event.transcript.trim();
   if (transcript === "" || /^\[silent\]$/i.test(transcript)) {
-    await armListening(ctx, state);
+    await ctx.renderHome(state, "idle");
+    ctx.notify();
     return;
   }
   const prompt = formatTurnPrompt(ctx, {
@@ -342,7 +292,7 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
 
   let spoken = sanitizeSpeech(full);
   if (spoken === "" && !controller.signal.aborted && !/\[silent\]/i.test(full)) {
-    // Never drop a spoken turn silently; say so instead of just listening.
+    // Never drop a spoken turn silently; say so instead of leaving it silent.
     ctx.log(`turn: empty reply for ${JSON.stringify(transcript)}`);
     full = NOT_CAUGHT_LINE;
     spoken = NOT_CAUGHT_LINE;
@@ -362,7 +312,8 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
     peer: "",
   });
   if (spoken === "") {
-    await armListening(ctx, state);
+    await ctx.renderHome(state, "idle");
+    ctx.notify();
     return;
   }
 
@@ -415,7 +366,7 @@ export async function playbackDone(ctx: VoiceContext, event: EdgePlayback): Prom
   const state = ctx.terminal(event.terminal_id);
   if (state === undefined) return;
   // Identify has no playback stream; a stale stop event must not close the
-  // listening screen. A replaced metronome/tune stream is likewise ignored.
+  // song-identify screen. A replaced metronome/tune stream is likewise ignored.
   if (state.audio === "identify") return;
   if (state.audioStreamId !== undefined && event.stream_id !== state.audioStreamId) return;
   state.audio = undefined;
@@ -427,12 +378,10 @@ export async function playbackDone(ctx: VoiceContext, event: EdgePlayback): Prom
     ctx.notify();
     return;
   }
-  const companion = ctx.db.getCompanion(state.companionId);
   if (state.reply !== undefined) {
     state.reply.armedUntil = ctx.now() + REPLY_CONTEXT_MS;
   }
-  if (companion?.listening === true) await armListening(ctx, state);
-  else await ctx.renderHome(state, "idle");
+  await ctx.renderHome(state, "idle");
   ctx.notify();
 }
 
@@ -443,54 +392,14 @@ export async function cancel(ctx: VoiceContext, terminalId: string, reason: stri
   state.speculation?.handle.abort(new Error(reason));
   state.speculation = undefined;
   // "speech" only aborts a mid-pause speculation when the speaker resumes;
-  // keep the listening screen active until the utterance commits or ends.
+  // keep the recording screen active until the utterance commits or ends.
   if (reason === "speech") return;
   state.turn?.abort();
   state.turn = undefined;
   state.busy = false;
   state.speaking = false;
-  state.listening = false;
-  if (state.listenTimer !== undefined) {
-    clearTimeout(state.listenTimer);
-    state.listenTimer = undefined;
-  }
+  state.recording = false;
   await ctx.renderHome(state, "idle");
-  ctx.notify();
-}
-
-export async function armListening(
-  ctx: VoiceContext,
-  state: TerminalState,
-  startRec = true,
-): Promise<void> {
-  if (ctx.closed()) return;
-  const companion = ctx.db.getCompanion(state.companionId);
-  if (state.listenTimer !== undefined) clearTimeout(state.listenTimer);
-  state.listening = true;
-  state.listeningSince = ctx.now();
-  state.drawer = "";
-  state.story = undefined;
-  await ctx.renderHome(state, "listening");
-  if (startRec) {
-    try {
-      await ctx.edge.recStart(state.id, {
-        listenWindow: true,
-        windowS: Math.round(LISTEN_WINDOW_MS / 1000),
-        followUpGraceMs: FOLLOW_UP_GRACE_MS,
-        companionName: companion?.name ?? "",
-      });
-    } catch (error) {
-      ctx.log(`listen arm: ${errMessage(error)}`);
-    }
-  }
-  state.listenTimer = setTimeout(() => {
-    state.listenTimer = undefined;
-    if (state.listening && !state.busy && !state.speaking) {
-      state.listening = false;
-      void ctx.renderHome(state, "idle").catch(() => undefined);
-    }
-  }, LISTEN_WINDOW_MS + 2000);
-  state.listenTimer.unref();
   ctx.notify();
 }
 
@@ -513,7 +422,7 @@ export async function audioMetronome(
   state.audio = "metronome";
   state.audioStreamId = undefined;
   state.speaking = true;
-  state.listening = false;
+  state.recording = false;
   state.drawer = "";
   state.story = undefined;
   await ctx.renderHome(state, "speaking", caption);
@@ -537,7 +446,7 @@ export async function audioTune(
   state.audio = "tune";
   state.audioStreamId = undefined;
   state.speaking = true;
-  state.listening = false;
+  state.recording = false;
   state.drawer = "";
   state.story = undefined;
   await ctx.renderHome(state, "speaking", caption);
@@ -561,10 +470,12 @@ export async function audioIdentify(
     state.audio = "identify";
     state.audioStreamId = undefined;
     state.speaking = false;
-    state.listening = true;
+    state.recording = false;
     state.drawer = "";
     state.story = undefined;
-    await ctx.renderHome(state, "listening", "Listening to music...");
+    // Identify is an audio capture, so a Stop tap cancels it; it is not a
+    // voice turn and has no recording UI.
+    await ctx.renderHome(state, "speaking", "Listening to music...");
     const captured = new Promise<EdgeCaptureDone>((resolve, reject) => {
       let off: () => void = () => undefined;
       const timer = setTimeout(() => {
@@ -585,7 +496,6 @@ export async function audioIdentify(
   } finally {
     state.audio = undefined;
     state.audioStreamId = undefined;
-    state.listening = false;
     await ctx.renderHome(state, "idle", "").catch(() => undefined);
     rmSync(dir, { recursive: true, force: true });
     ctx.notify();
@@ -598,7 +508,7 @@ export async function audioStop(ctx: VoiceContext, companionId: string): Promise
   if (state.audio === "identify") await ctx.edge.captureStop(state.id).catch(() => undefined);
   state.audio = undefined;
   state.audioStreamId = undefined;
-  state.listening = false;
+  state.recording = false;
   state.speaking = false;
   await ctx.edge.stopAudio(state.id);
   await ctx.renderHome(state, "idle", "");
@@ -646,24 +556,6 @@ export async function speakPhrase(ctx: VoiceContext, terminalId: string, text: s
   state.caption = sanitizeSpeech(text).slice(0, 120);
   ctx.notify();
   await ctx.renderHome(state, "speaking", state.caption);
-}
-
-export async function setListening(
-  ctx: VoiceContext,
-  companionId: string,
-  listening: boolean,
-): Promise<void> {
-  ctx.db.patchCompanion(companionId, { listening });
-  for (const state of ctx.terminals()) {
-    if (state.companionId !== companionId) continue;
-    if (listening) await armListening(ctx, state);
-    else {
-      state.listening = false;
-      await ctx.edge.recCancel(state.id);
-      await ctx.renderHome(state, "idle");
-    }
-  }
-  ctx.notify();
 }
 
 export async function notifyDcTurn(

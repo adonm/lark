@@ -28,8 +28,7 @@ the floor only vetoes noise, including VAD false positives and its silence tail.
 | Cap | 1,200 ms | Gated silence; commits regardless of transcript completeness |
 | Hesitation cap | 2,200 ms | Short or incomplete text with Smart Turn below 0.25 waits this long |
 | Monologue | 20 s | Continuous gated speech commits even without a pause |
-| No-speech discard | 6 s | A tap window with no gated speech closes without a turn |
-| Listen window | 30 s | Re-arms after each reply; tap or this cap closes it |
+| No-speech discard | 6 s | A tap capture with no gated speech closes without a turn |
 | Capture cap | 60 s | Any capture ends at 60 s |
 
 Silence is measured from the last frame that was both VAD-positive and above
@@ -43,22 +42,18 @@ possessive, preposition, auxiliary, copula, filler, or trailing comma:
 `his, her, the, a, an, and, but, or, so, because, if, to, of, in, on, at, is,
 was, are, um, uh…` all wait for the cap or the next word. A segment with at least
 one second of gated speech but no usable transcript speaks one short cached line
-("I didn't catch that.", "Sorry, what was that?", "Say that again?"), re-arms
-the window, and never creates an agent turn. A cough or a door does not trigger
-it.
+("I didn't catch that.", "Sorry, what was that?", "Say that again?") and never
+creates an agent turn. A cough or a door does not trigger it.
 
-## Listening mode
+## Tap to talk
 
-Listening is a single boolean per companion (`patch.companion.listening`).
-After a reply the voice-owner terminal opens a 30 s window. For 10 s after the
-reply finishes, follow-ups need no name. After that a new turn must contain the
-companion's name in the first five words; a normalized edit distance up to 2
-tolerates STT near misses ("Kate" for Cake). Nameless speech is dropped silently
-as background chatter. When the name is present but the rest is empty or filler,
-the companion says "didn't catch that" and re-arms. `[silent]` replies and
-ignored speech both re-arm through normal playback completion.
+Every voice turn starts with a tap. The home screen's whole face is the **Listen**
+target; tapping it opens one capture and shows **Cancel** and **Send**. The
+capture ends on Send, Cancel, the endpoint policy, the 6 s no-speech discard, or
+the 60 s cap. Playback completion always returns to idle; the microphone is
+never reopened without another tap.
 
-`GET /api/diagnostics` reports each terminal's `listening`, `busy`, `speaking`,
+`GET /api/diagnostics` reports each terminal's `recording`, `busy`, `speaking`,
 and current drawer state.
 
 ## Wire behavior

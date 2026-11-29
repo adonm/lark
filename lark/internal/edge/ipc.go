@@ -12,7 +12,7 @@ package edge
 //   terminal.disconnected {terminal_id}
 //   terminal.telemetry {terminal_id,wifi_rssi,battery_pct,charging,cpu_pct,free_heap,uptime_s}
 //   turn.speculate    {terminal_id,seq,transcript,speech_at_ms}
-//   turn.commit       {terminal_id,seq,transcript,speech_at_ms,listen_window,audio_ms}
+//   turn.commit       {terminal_id,seq,transcript,speech_at_ms,audio_ms}
 //   turn.cancel       {terminal_id,seq,reason}
 //   turn.not_caught   {terminal_id}
 //   pointer.action    {terminal_id,action,value}
@@ -50,31 +50,27 @@ import (
 )
 
 type ipcCommand struct {
-	ID              string           `json:"id"`
-	Cmd             string           `json:"cmd"`
-	TerminalID      string           `json:"terminal_id"`
-	StreamID        uint64           `json:"stream_id"`
-	Voice           string           `json:"voice"`
-	Text            string           `json:"text"`
-	Path            string           `json:"path"`
-	Dir             string           `json:"dir"`
-	OutPath         string           `json:"out_path"`
-	Screen          json.RawMessage  `json:"screen"`
-	CaptureID       string           `json:"capture_id"`
-	Seconds         int              `json:"seconds"`
-	ListenWindow    bool             `json:"listen_window"`
-	WindowS         int              `json:"window_s"`
-	FollowUpGraceMS int              `json:"follow_up_grace_ms"`
-	CompanionName   string           `json:"companion_name"`
-	Kind            string           `json:"kind"`
-	Level           int              `json:"level"`
-	Brightness      int              `json:"brightness"`
-	BPM             int              `json:"bpm"`
-	Beats           int              `json:"beats"`
-	DurationS       int              `json:"duration_s"`
-	Tempo           int              `json:"tempo"`
-	Style           string           `json:"style"`
-	Notes           []audio.TuneNote `json:"notes"`
+	ID         string           `json:"id"`
+	Cmd        string           `json:"cmd"`
+	TerminalID string           `json:"terminal_id"`
+	StreamID   uint64           `json:"stream_id"`
+	Voice      string           `json:"voice"`
+	Text       string           `json:"text"`
+	Path       string           `json:"path"`
+	Dir        string           `json:"dir"`
+	OutPath    string           `json:"out_path"`
+	Screen     json.RawMessage  `json:"screen"`
+	CaptureID  string           `json:"capture_id"`
+	Seconds    int              `json:"seconds"`
+	Kind       string           `json:"kind"`
+	Level      int              `json:"level"`
+	Brightness int              `json:"brightness"`
+	BPM        int              `json:"bpm"`
+	Beats      int              `json:"beats"`
+	DurationS  int              `json:"duration_s"`
+	Tempo      int              `json:"tempo"`
+	Style      string           `json:"style"`
+	Notes      []audio.TuneNote `json:"notes"`
 }
 
 type ipcClient struct {

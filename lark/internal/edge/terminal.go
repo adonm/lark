@@ -16,7 +16,6 @@ type terminalMode uint8
 const (
 	modeIdle terminalMode = iota
 	modeRecording
-	modeListening
 	modeThinking
 	modeSpeaking
 	modeMenu
@@ -29,8 +28,6 @@ func (m terminalMode) String() string {
 		return "idle"
 	case modeRecording:
 		return "recording"
-	case modeListening:
-		return "listening"
 	case modeThinking:
 		return "thinking"
 	case modeSpeaking:
@@ -426,7 +423,7 @@ func (t *Terminal) handle(ev termEvent) {
 		}
 	case evRecBegin:
 		if ev.c != nil {
-			t.beginCapture(ev.c.ListenWindow, ev.c.WindowS, ev.c.FollowUpGraceMS > 0, ev.c.CompanionName)
+			t.beginCapture()
 		}
 	case evHits:
 		t.replyHits(ev.reply)
@@ -461,7 +458,7 @@ func (t *Terminal) handlePointer(m proto.ProtoPointer) {
 	}
 	switch act.Kind {
 	case "listen":
-		t.beginCapture(false, 0, true, "")
+		t.beginCapture()
 	case "rec-send":
 		if active := t.capture.active.Load(); active != nil {
 			active.cancel(cancelSend)
@@ -470,7 +467,7 @@ func (t *Terminal) handlePointer(m proto.ProtoPointer) {
 		if active := t.capture.active.Load(); active != nil {
 			active.cancel(cancelUser)
 		}
-	case "stop", "listen-stop":
+	case "stop":
 		t.stopAudio(true)
 	}
 	t.deps.e.emit("pointer.action", map[string]any{
@@ -548,8 +545,6 @@ func (t *Terminal) setModeFromScreen(s Screen) {
 	switch {
 	case t.playback.awaitAck != 0 || t.playback.tts != nil || t.playback.pcm != nil:
 		t.screen.mode = modeSpeaking
-	case active != nil && active.listen:
-		t.screen.mode = modeListening
 	case active != nil:
 		t.screen.mode = modeRecording
 	case s.Kind == "menu" || s.Kind == "list":

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { LarkDb } from "./db.ts";
-import { Router, nameMatches, sanitizeSpeech, type RouterDc } from "./router.ts";
+import { Router, sanitizeSpeech, type RouterDc } from "./router.ts";
 import { FakeBrain, FakeEdge, settle } from "./testfakes.ts";
 
 const STORY =
@@ -59,7 +59,6 @@ interface Harness {
 }
 
 function harness(options: {
-  listening?: boolean;
   portrait?: string;
   identifySong?: (wavPath: string) => Promise<{ matched: boolean; title?: string; artist?: string; album?: string }>;
 } = {}): Harness {
@@ -72,7 +71,6 @@ function harness(options: {
     personality: "dry",
     voice: "af_heart",
     configured: true,
-    listening: options.listening ?? false,
     portraitId: options.portrait ?? "",
   });
   db.saveStory({ id: "lantern", title: "Lantern", twee: STORY, author: "", updatedAt: 1, passages: 2 });
@@ -153,7 +151,6 @@ test("story choices advance silently, by tap and by voice", async () => {
     seq: 1,
     transcript: "pick it up",
     speech_at_ms: 0,
-    listen_window: false,
     audio_ms: 500,
   });
   await settle();
@@ -169,9 +166,9 @@ test("a committed turn streams speech and speculation is promoted", async () => 
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "listen", value: "" });
   await settle();
   // The edge opens the tap-to-talk capture itself; the brain only mirrors the
-  // listening state and re-arms with rec_start after a reply.
+  // recording state for the Cancel/Send UI.
   assert.equal(h.edge.recStarts.length, 0);
-  assert.equal(h.edge.lastScreen()?.status, "listening");
+  assert.equal(h.edge.lastScreen()?.status, "recording");
 
   h.edge.emit("turn.speculate", {
     terminal_id: "vocat-1",
@@ -187,7 +184,6 @@ test("a committed turn streams speech and speculation is promoted", async () => 
     seq: 1,
     transcript: "hello greg",
     speech_at_ms: 100,
-    listen_window: false,
     audio_ms: 900,
   });
   await settle(20);
@@ -217,7 +213,6 @@ test("leaving speaking clears the stale caption and restores the menu", async ()
     seq: 1,
     transcript: "hello greg",
     speech_at_ms: 0,
-    listen_window: false,
     audio_ms: 700,
   });
   await settle(20);
@@ -234,11 +229,13 @@ test("leaving speaking clears the stale caption and restores the menu", async ()
   assert.equal(h.edge.lastScreen()?.status, "idle");
   assert.equal(h.edge.lastScreen()?.caption, "");
 
-  // Thinking and listening never inherit the previous reply either.
-  await h.router.setListening("greg", true);
-  assert.equal(h.edge.lastScreen()?.status, "listening");
+  // Recording never inherits the previous reply either.
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "listen", value: "" });
+  await settle();
+  assert.equal(h.edge.lastScreen()?.status, "recording");
   assert.equal(h.edge.lastScreen()?.caption, "");
-  await h.router.setListening("greg", false);
+  h.edge.emit("turn.cancel", { terminal_id: "vocat-1", seq: 1, reason: "user" });
+  await settle();
   assert.equal(h.edge.lastScreen()?.status, "idle");
   assert.equal(h.edge.lastScreen()?.caption, "");
 });
@@ -273,7 +270,6 @@ test("a stale stored session binding is replaced", async () => {
     seq: 1,
     transcript: "hello greg",
     speech_at_ms: 0,
-    listen_window: false,
     audio_ms: 500,
   });
   await settle(20);
@@ -294,7 +290,6 @@ test("a healthy stored session is trusted without a per-turn probe", async () =>
     seq: 1,
     transcript: "hello again",
     speech_at_ms: 0,
-    listen_window: false,
     audio_ms: 500,
   });
   await settle(20);
@@ -316,7 +311,6 @@ test("a mismatched commit aborts speculation and runs a fresh turn", async () =>
     seq: 4,
     transcript: "right question",
     speech_at_ms: 0,
-    listen_window: false,
     audio_ms: 500,
   });
   await settle(20);
@@ -335,43 +329,7 @@ test("not-caught speaks the fixed recovery line", async () => {
   assert.match(h.edge.spoken.map((chunk) => chunk.text).join(" "), /didn't catch that/);
 });
 
-test("listening re-arms and requires the name after the follow-up grace", async () => {
-  const h = harness({ listening: true });
-  await connect(h);
-  assert.equal(h.edge.recStarts.length, 1);
-  assert.equal(h.edge.lastScreen()?.status, "listening");
-
-  h.now.value += 11_000;
-  h.edge.emit("turn.commit", {
-    terminal_id: "vocat-1",
-    seq: 2,
-    transcript: "what time is it",
-    speech_at_ms: 0,
-    listen_window: true,
-    audio_ms: 700,
-  });
-  await settle();
-  assert.equal(h.brain.inputs.length, 0, "nameless speech after grace is background chatter");
-  assert.equal(h.edge.recStarts.length, 2);
-
-  h.now.value += 1000;
-  h.edge.emit("turn.commit", {
-    terminal_id: "vocat-1",
-    seq: 3,
-    transcript: "Greg, what time is it",
-    speech_at_ms: 0,
-    listen_window: true,
-    audio_ms: 700,
-  });
-  await settle(20);
-  assert.equal(h.brain.inputs.length, 1);
-  assert.match(h.brain.inputs[0]?.text ?? "", /^Speaker: in person \(name unknown\)\nGreg, what time is it\n\[state: /);
-});
-
-test("fuzzy names and spoken sanitising", () => {
-  assert.equal(nameMatches("gregg are you there", "Greg"), true);
-  assert.equal(nameMatches("hey cake", "Greg"), false);
-  assert.equal(nameMatches("hello", "Greg"), false);
+test("spoken sanitising", () => {
   assert.equal(sanitizeSpeech("**Hi** [silent] there"), "Hi there");
 });
 
@@ -384,7 +342,6 @@ test("one voice turn writes exactly one user row", async () => {
     seq: 1,
     transcript: "hello greg",
     speech_at_ms: 0,
-    listen_window: false,
     audio_ms: 500,
   });
   await settle(20);
@@ -438,7 +395,7 @@ test("a device reply within the 60 s window is sent back to Delta Chat", async (
   await settle();
   assert.match(
     h.brain.inputs.at(-1)?.text ?? "",
-    /^Speaker: Sam via Delta Chat \(public\)\nhow is the garden\n\[state: now: .* · form: an old chameleon · voice: af_heart · listening: off · volume: 55% · timers: none\]$/,
+    /^Speaker: Sam via Delta Chat \(public\)\nhow is the garden\n\[state: now: .* · form: an old chameleon · voice: af_heart · volume: 55% · timers: none\]$/,
   );
   h.edge.emit("playback.done", { terminal_id: "vocat-1", stream_id: 1, aborted: false, underruns_delta: 0 });
   await settle();
@@ -448,7 +405,6 @@ test("a device reply within the 60 s window is sent back to Delta Chat", async (
     seq: 1,
     transcript: "tell Sam the tomatoes are ripe",
     speech_at_ms: 0,
-    listen_window: false,
     audio_ms: 500,
   });
   await settle(20);
@@ -565,7 +521,7 @@ test("lark_audio identify captures, recognizes, deletes, and restores home", asy
   const capture = h.edge.captures[0];
   assert.ok(capture !== undefined, "capture did not start");
   assert.equal(capture.seconds, 7);
-  assert.equal(h.edge.lastScreen()?.status, "listening");
+  assert.equal(h.edge.lastScreen()?.status, "speaking");
   assert.equal(h.edge.lastScreen()?.caption, "Listening to music...");
 
   h.edge.emitCaptureDone({ terminal_id: "vocat-1", capture_id: "c1", path: capture.path, seconds: 7 });
@@ -600,10 +556,6 @@ test("remote controls drive the same router commands", async () => {
   h.brain.nextTurn("Testing remote.", ["Testing remote."]);
   await h.router.sayNow("greg", "hello from remote");
   assert.match(h.edge.spoken.map((chunk) => chunk.text).join(" "), /hello from remote/);
-  await h.router.setListening("greg", true);
-  assert.equal(h.edge.lastScreen()?.status, "listening");
-  await h.router.setListening("greg", false);
-  assert.equal(h.edge.lastScreen()?.status, "idle");
   await h.router.openStory("greg", "lantern", false);
   assert.equal(h.edge.lastScreen()?.kind, "reader");
 });

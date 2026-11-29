@@ -48,8 +48,9 @@ const (
 	RejectOccupied        = 5
 	RejectBadCaps         = 6
 	// status states
-	StatusIdle      = 0
-	StatusListening = 1
+	StatusIdle = 0
+	// reserved status value
+	StatusReserved1 = 1
 	StatusThinking  = 2
 	StatusSpeaking  = 3
 	StatusBlocked   = 4
@@ -64,9 +65,10 @@ const (
 	RecOpStart  = 1
 	RecOpCancel = 2
 	// recording target flags
-	RecTargetInter  = 1 << 0
-	RecTargetListen = 1 << 6
-	RecTargetEdgeE  = 1 << 7
+	RecTargetInter = 1 << 0
+	// reserved recording target bit
+	RecTargetReserved6 = 1 << 6
+	RecTargetEdgeE     = 1 << 7
 	// TTS ops
 	TtsOpStop  = 0
 	TtsOpStart = 1

@@ -436,19 +436,7 @@ test("HTTP admin, remote page, SSE, history, stories, captures and revoke", asyn
   assert.equal(edge.lastScreen()?.kind, "reader");
   assert.equal(edge.spoken.length, beforeStory);
 
-  const listen = await fetch(`${base}/remote/api/listen`, {
-    method: "POST",
-    headers: { "x-lark-remote-token": token, "content-type": "application/json" },
-    body: JSON.stringify({ listening: true }),
-  });
-  assert.equal(listen.status, 200);
-  assert.equal(edge.lastScreen()?.status, "listening");
-
-  await fetch(`${base}/remote/api/listen`, {
-    method: "POST",
-    headers: { "x-lark-remote-token": token, "content-type": "application/json" },
-    body: JSON.stringify({ listening: false }),
-  });
+  assert.equal((await fetch(`${base}/remote/api/listen`, { method: "POST", headers: { "x-lark-remote-token": token, "content-type": "application/json" }, body: JSON.stringify({ listening: true }) })).status, 404);
   const manifest = await fetch(`${base}/remote/pwa/manifest.webmanifest`, { headers: { "x-lark-remote-token": token } });
   assert.equal(manifest.status, 200);
   const manifestBody = (await manifest.json()) as Record<string, unknown>;

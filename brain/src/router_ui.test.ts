@@ -23,8 +23,7 @@ function harness(): { ctx: UiContext; state: TerminalState; edge: FakeEdge; db: 
     id: "vocat-1",
     companionId: "greg",
     info: { terminal_id: "vocat-1", board: "esp-vocat", firmware: "0.24.0", width: 360, height: 360, shape: "round", ip: "" },
-    listening: false,
-    listeningSince: 0,
+    recording: false,
     page: 0,
     drawer: "",
     busy: false,
@@ -46,9 +45,6 @@ function harness(): { ctx: UiContext; state: TerminalState; edge: FakeEdge; db: 
     storySummaries: () =>
       db.listStories().map((row) => ({ id: row.id, title: row.title, passages: row.passages, progress: 0 })),
     parseStory: (row) => parseTwee(row.twee),
-    armListening: async (target) => {
-      target.listening = true;
-    },
   };
   return { ctx, state, edge, db };
 }
@@ -148,4 +144,11 @@ test("the reader's back button returns to the list and clears the run", async ()
   assert.equal(state.drawer, "stories");
   assert.equal(edge.lastScreen()?.title, "Stories");
   await settle();
+});
+
+test("tapping Listen shows the recording UI", async () => {
+  const { ctx, state, edge } = harness();
+  await handlePointer(ctx, state, "listen", "");
+  assert.equal(state.recording, true);
+  assert.equal(edge.lastScreen()?.status, "recording");
 });

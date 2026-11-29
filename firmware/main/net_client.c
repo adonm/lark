@@ -443,8 +443,7 @@ static void handle_recording(uint32_t session, const uint8_t *payload, uint32_t 
         atomic_store_explicit(&rec_first_rtp, true, memory_order_relaxed);
         uint8_t target_id = ctrl.flags & LARK_REC_TARGET_INTERCOM;
         bool edge_ep = (ctrl.flags & LARK_REC_TARGET_EDGE_EP) != 0;
-        bool listen = (ctrl.flags & LARK_REC_TARGET_LISTEN) != 0;
-        if (!media_record_start(ctrl.session, target_id, edge_ep, listen)) {
+        if (!media_record_start(ctrl.session, target_id, edge_ep)) {
             enqueue_session((input_t){
                 .kind = REJECT_RECORD,
                 .session = session,

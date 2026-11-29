@@ -74,7 +74,6 @@ function companionEntry(db: LarkDb, router: Router, id: string): Record<string, 
     form: companion.form,
     personality: companion.personality,
     voice: companion.voice === "" ? "af_heart" : companion.voice,
-    listening: companion.listening,
     portrait_id: companion.portraitId,
     dc_account_id: companion.dcAccountId,
     online,
@@ -215,7 +214,7 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
         const form = optionalText(body.form, "form", 80) ?? "";
         const id = slug(name);
         if (db.getCompanion(id) !== undefined) throw fail(409, "A companion with that name exists");
-        db.upsertCompanion({ id, name, form, configured: true, listening: false, voice: "af_heart" });
+        db.upsertCompanion({ id, name, form, configured: true, voice: "af_heart" });
         void options.dc?.syncAccounts().catch(() => undefined);
         sendJson(res, 201, companionEntry(db, router, id));
         return;
@@ -236,12 +235,10 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
         if (body.personality !== undefined) patch.personality = text(body.personality, "personality", 2000);
         if (body.voice !== undefined) patch.voice = text(body.voice, "voice", 64);
         if (body.form !== undefined) patch.form = text(body.form, "form", 80);
-        if (body.listening !== undefined) patch.listening = boolean(body.listening, "listening");
         if (body.configured !== undefined) patch.configured = boolean(body.configured, "configured");
         if (body.portrait_id !== undefined) patch.portraitId = text(body.portrait_id, "portrait_id", 128);
         const saved = db.patchCompanion(id, patch);
         if (saved === undefined) throw fail(404, "Companion not found");
-        if (patch.listening !== undefined) await router.setListening(id, patch.listening);
         if (patch.voice !== undefined) await router.setVoice(id, patch.voice, false);
         await router.refreshCompanion(id);
         if (body.portrait !== undefined) {

@@ -43,7 +43,7 @@
 .state-pill { display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.2rem 0.55rem; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
 .state-dot { width: 7px; height: 7px; border-radius: 50%; background: #6b7280; }
 .state-pill[data-state="idle"] .state-dot { background: #16a34a; }
-.state-pill[data-state="listening"] .state-dot { background: #2563eb; }
+.state-pill[data-state="recording"] .state-dot { background: #dc2626; }
 .state-pill[data-state="thinking"] .state-dot { background: #d97706; }
 .state-pill[data-state="speaking"] .state-dot { background: #7c3aed; }
 .state-pill[data-state="sleeping"] .state-dot { background: #64748b; }

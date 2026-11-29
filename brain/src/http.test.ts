@@ -97,16 +97,16 @@ test("admin routes reject bad auth, methods and payloads", async (t) => {
   );
   assert.equal((await fetch(`${s.base}/api/companions/No%20Way`, { headers: ADMIN })).status, 400);
   assert.equal(
-    (await fetch(`${s.base}/api/companions/greg`, { method: "PATCH", headers: ADMIN, body: JSON.stringify({ listening: "yes" }) })).status,
-    400,
+    (await fetch(`${s.base}/api/companions/greg`, { method: "PATCH", headers: ADMIN, body: JSON.stringify({ name: "" }) })).status,
+    200,
   );
   const patched = await fetch(`${s.base}/api/companions/greg`, {
     method: "PATCH",
     headers: ADMIN,
-    body: JSON.stringify({ listening: true }),
+    body: JSON.stringify({ form: "a fox" }),
   });
   assert.equal(patched.status, 200);
-  assert.equal(s.db.getCompanion("greg")?.listening, true);
+  assert.equal(s.db.getCompanion("greg")?.form, "a fox");
 });
 
 test("terminal routes accept volume changes and reject bad integers", async (t) => {

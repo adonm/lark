@@ -418,7 +418,7 @@ var Constants = []Const{
 	{Go: "rejectBadCaps", C: "LARK_REJECT_BAD_CAPS", Value: 6},
 
 	{Go: "statusIdle", C: "LARK_STATE_IDLE", Value: 0, Doc: "status states"},
-	{Go: "statusListening", C: "LARK_STATE_LISTENING", Value: 1},
+	{Go: "statusReserved1", C: "LARK_STATE_RESERVED1", Value: 1, Doc: "reserved status value"},
 	{Go: "statusThinking", C: "LARK_STATE_THINKING", Value: 2},
 	{Go: "statusSpeaking", C: "LARK_STATE_SPEAKING", Value: 3},
 	{Go: "statusBlocked", Value: 4, Only: "go"},
@@ -433,7 +433,7 @@ var Constants = []Const{
 	{Go: "recOpStart", C: "LARK_REC_START", Value: 1},
 	{Go: "recOpCancel", C: "LARK_REC_CANCEL", Value: 2},
 	{Go: "recTargetInter", C: "LARK_REC_TARGET_INTERCOM", Flag: true, Bit: 0, Doc: "recording target flags"},
-	{Go: "recTargetListen", C: "LARK_REC_TARGET_LISTEN", Flag: true, Bit: 6},
+	{Go: "recTargetReserved6", C: "LARK_REC_TARGET_RESERVED6", Flag: true, Bit: 6, Doc: "reserved recording target bit"},
 	{Go: "recTargetEdgeE", C: "LARK_REC_TARGET_EDGE_EP", Flag: true, Bit: 7},
 
 	{Go: "ttsOpStop", C: "LARK_TTS_STOP", Value: 0, Doc: "TTS ops"},

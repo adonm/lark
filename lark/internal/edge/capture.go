@@ -17,9 +17,8 @@ type cancelReason uint8
 const (
 	cancelSend cancelReason = iota
 	cancelUser
-	cancelWindow
 	// cancelSupersede ends a capture because a newer one is starting. The
-	// brain already knows: it asked for the new window, so this must not emit
+	// brain already knows: it asked for the new capture, so this must not emit
 	// turn.cancel and flip the terminal back to idle.
 	cancelSupersede
 )
@@ -65,32 +64,27 @@ const smartTurnWindowBytes = sampleRate * 2 * 8
 // probeScratch grows one clip across probes instead of allocating a fresh
 // utterance copy every 250 ms. Only one probe runs at a time, and a new fill
 // happens after the previous result arrives, so the worker never reads a
-// buffer that is being rewritten. The generation catches the listening
-// pre-roll reset that restarts the utterance buffer.
+// buffer that is being rewritten.
 type probeScratch struct {
 	buf []byte
-	gen uint64
 	n   int
 }
 
-func (p *probeScratch) fill(pcm []byte, n int, gen uint64) []byte {
-	if gen != p.gen || n < p.n || len(p.buf) != p.n {
+func (p *probeScratch) fill(pcm []byte, n int) []byte {
+	if n < p.n || len(p.buf) != p.n {
 		p.buf = append(p.buf[:0], pcm[:n]...)
 	} else if n > p.n {
 		p.buf = append(p.buf, pcm[p.n:n]...)
 	}
-	p.gen, p.n = gen, n
+	p.n = n
 	return p.buf
 }
 
 // captureState is one open microphone window. The RTP hot path writes packets
 // through cap.packets; only this goroutine reads them.
 type captureState struct {
-	t      *Terminal
-	listen bool
-	limit  time.Duration
-	grace  time.Duration
-	name   string
+	t     *Terminal
+	limit time.Duration
 
 	packets  chan micPacket
 	free     chan []byte
@@ -109,10 +103,10 @@ type captureState struct {
 	reason  atomic.Int32
 }
 
-func newCapture(t *Terminal, listen bool, limit time.Duration, name string) *captureState {
+func newCapture(t *Terminal, limit time.Duration) *captureState {
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &captureState{
-		t: t, listen: listen, limit: limit, name: name,
+		t: t, limit: limit,
 		packets: make(chan micPacket, 256), free: make(chan []byte, 64),
 		ctx: ctx, cancelFn: cancel, cancelCh: make(chan cancelReason, 1),
 		done: make(chan struct{}),
@@ -147,34 +141,18 @@ func (c *captureState) getSlot() []byte {
 	}
 }
 
-func (t *Terminal) beginCapture(listen bool, windowS int, followUp bool, name string) {
+func (t *Terminal) beginCapture() {
 	t.stopCapture()
-	limit := 20 * time.Second
-	if windowS > 0 {
-		limit = time.Duration(windowS) * time.Second
-	}
-	if limit > endpointLimit {
-		limit = endpointLimit
-	}
-	c := newCapture(t, listen, limit, name)
-	if followUp {
-		c.grace = 400 * time.Millisecond
-	}
+	c := newCapture(t, endpointLimit)
 	c.session = uint16(t.nextTurn())
 	var flags uint8
 	if t.info.caps&proto.CapEdgeEndpoint != 0 {
 		flags |= proto.RecTargetEdgeE
 	}
-	if listen {
-		flags |= proto.RecTargetListen
-	}
 	t.ctrl(proto.MsgRecCtrl, proto.ProtoRecCtrl{Op: proto.RecOpStart, Flags: flags, Session: c.session}.Encode())
 	t.capture.active.Store(c)
 	t.capture.pending.Store(c)
-	t.screen.mode = modeListening
-	if !listen {
-		t.screen.mode = modeRecording
-	}
+	t.screen.mode = modeRecording
 	go c.run()
 }
 
@@ -236,7 +214,7 @@ func (c *captureState) run() {
 	// safe because the result channel gates the next launch: the goroutine has
 	// finished reading before the capture goroutine writes a new clip.
 	launchProbe := func(n int, at time.Duration) {
-		clip := scratch.fill(u.pcm, n, u.gen)
+		clip := scratch.fill(u.pcm, n)
 		ch := make(chan probeResult, 1)
 		probeCh = ch
 		ctx := probeCtx
@@ -291,7 +269,7 @@ func (c *captureState) run() {
 		if smartProbAt == u.policy.lastVoicedAt {
 			prob = smartProb
 		}
-		return u.policy.classify(at, endpointCap+c.grace, c.limit, prob, c.listen)
+		return u.policy.classify(at, endpointCap, c.limit, prob)
 	}
 
 	poll := time.NewTimer(endpointFrame)
@@ -304,9 +282,6 @@ func (c *captureState) run() {
 			switch reason {
 			case cancelUser:
 				c.emitCancel(specSeq, "user")
-				return
-			case cancelWindow:
-				c.emitCancel(specSeq, "window")
 				return
 			case cancelSupersede:
 				return
@@ -344,7 +319,7 @@ func (c *captureState) run() {
 			if speechAt.IsZero() && u.policy.inVoice {
 				speechAt = pkt.at
 			}
-			u.addFor(pkt.pcm, vad, c.listen)
+			u.add(pkt.pcm, vad)
 			if !speechAt.IsZero() && u.policy.inVoice {
 				speechAt = pkt.at
 			}
@@ -464,15 +439,14 @@ func (c *captureState) commitText(text string, u *utterance, speechAt time.Time,
 		c.t.info.id, audioMS, specs, stt.Milliseconds())
 	c.t.deps.e.emit("turn.commit", map[string]any{
 		"terminal_id": c.t.info.id, "seq": seq, "transcript": text,
-		"speech_at_ms": speechMS, "listen_window": c.listen,
-		"audio_ms": audioMS,
+		"speech_at_ms": speechMS,
+		"audio_ms":     audioMS,
 	})
 }
 
 func (c *captureState) emitCancel(seq uint64, reason string) {
 	// Always notify the brain when a capture ends without committing (idle
-	// discard, user cancel, window timeout) so the terminal leaves "listening"
-	// immediately instead of waiting out the brain's 32 s fallback timer.
+	// discard or user cancel) so the terminal leaves "recording" immediately.
 	if reason == "speech" && seq == 0 {
 		return
 	}
@@ -534,8 +508,8 @@ func (t *Terminal) noteBoardRecEnd(session uint16) {
 }
 
 // awaitBoardRecEnd waits up to captureRecEndWait for the board to acknowledge
-// the most recent stop. Older stops are ignored so an idle window opens at
-// once instead of paying the wait on every re-arm.
+// the most recent stop. Older stops are ignored so an idle capture opens at
+// once instead of paying the wait every time.
 func (t *Terminal) awaitBoardRecEnd() {
 	c := &t.capture
 	deadline := time.Now().Add(captureRecEndWait)
@@ -682,12 +656,11 @@ func (t *Terminal) predict(pcm []byte) float32 {
 	return p
 }
 
-func (t *Terminal) recStartEvent(m proto.ProtoRecStart) {
+func (t *Terminal) recStartEvent(_ proto.ProtoRecStart) {
 	if t.capture.active.Load() != nil {
 		return
 	}
-	listen := m.Target == "listen"
-	t.beginCapture(listen, 0, listen, "")
+	t.beginCapture()
 }
 
 func (t *Terminal) recEndEvent(m proto.ProtoRecEnd) {
@@ -707,7 +680,7 @@ func (t *Terminal) recEndEvent(m proto.ProtoRecEnd) {
 
 func (t *Terminal) startDeviceCapture(cmd *ipcCommand) {
 	t.stopCapture()
-	c := newCapture(t, false, time.Duration(cmd.Seconds)*time.Second, "")
+	c := newCapture(t, time.Duration(cmd.Seconds)*time.Second)
 	c.device = true
 	c.captureID = cmd.CaptureID
 	c.outPath = cmd.OutPath

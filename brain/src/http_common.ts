@@ -181,7 +181,7 @@ export function requiredText(value: unknown, name: string, max: number, emptyErr
 }
 
 export function assertIdle(router: Router, companionId: string): void {
-  if (["listening", "thinking", "speaking"].includes(router.liveState(companionId))) {
+  if (["recording", "thinking", "speaking"].includes(router.liveState(companionId))) {
     throw fail(409, "The companion is busy; try again when the turn ends");
   }
 }

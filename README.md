@@ -184,8 +184,7 @@ Sending a `.twee` file imports a story.
 ### Phone controls
 
 `/remote` returns one tappable link. It opens a phone-first page over an
-OpenTunnel HTTPS subdomain with live state, **Say**, a listening toggle,
-per-terminal volume, story progress with **Continue** and **Start over**,
+OpenTunnel HTTPS subdomain with live state, **Say**, per-terminal volume, story progress with **Continue** and **Start over**,
 history, voice preview, and a Diagnostics tab for opt-in 15/30/60-second room
 captures with playback and transcription. It installs to a home screen with the
 companion's name and portrait.

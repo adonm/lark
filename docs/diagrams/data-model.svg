@@ -68,7 +68,7 @@
   <text x="326" y="119" class="pk mono">id PK</text>
   <text x="326" y="136" class="field mono">name · form · personality</text>
   <text x="326" y="152" class="field mono">voice · portrait_id</text>
-  <text x="326" y="168" class="field mono">listening · dc_account_id</text>
+  <text x="326" y="168" class="field mono">dc_account_id</text>
   <text x="326" y="184" class="field mono">identity_version · identity_synced</text>
 
   <rect x="20" y="278" width="160" height="104" class="box device"/>

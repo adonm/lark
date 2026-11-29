@@ -10,7 +10,6 @@
 enum {
     AUDIO_SAMPLE_RATE = 16000,
     AUDIO_RECORD_MAX_SECONDS = 60,
-    AUDIO_LISTEN_MAX_SECONDS = 305,
     AUDIO_FADE_SAMPLES = 80,       // 5 ms at 16 kHz
     AUDIO_DMA_TAIL_FRAMES = 6 * 240, // BSP TX queue, in samples
     AUDIO_STALE_READ_US = 3000,
@@ -26,9 +25,8 @@ typedef struct {
 // fresh frame only arrives after the microphone has produced it.
 bool audio_read_waited_for_data(int64_t elapsed_us);
 
-// 60 s normally; the listen cap is only a device safety limit because the
-// server owns the 30 s listening window and ends it with REC_STOP.
-size_t audio_record_frame_limit(bool listen);
+// The device-side safety cap for one capture.
+size_t audio_record_frame_limit(void);
 
 // An abort skips the fade but must still flush the queued DMA tail.
 audio_fade_plan_t audio_fade_plan(bool stopped, int16_t last);

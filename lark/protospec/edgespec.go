@@ -89,7 +89,6 @@ var edgeTypes = []EdgeType{
 			{Name: "seq", Type: "number"},
 			{Name: "transcript", Type: "string"},
 			{Name: "speech_at_ms", Type: "number"},
-			{Name: "listen_window", Type: "boolean"},
 			{Name: "audio_ms", Type: "number"},
 		},
 	},
@@ -172,16 +171,6 @@ var edgeTypes = []EdgeType{
 		},
 	},
 	{
-		Name: "RecStartOptions",
-		Doc:  "Optional terminal.rec_start fields.",
-		Fields: []EdgeField{
-			{Name: "listenWindow", Type: "boolean", Optional: true},
-			{Name: "windowS", Type: "number", Optional: true},
-			{Name: "followUpGraceMs", Type: "number", Optional: true},
-			{Name: "companionName", Type: "string", Optional: true},
-		},
-	},
-	{
 		Name: "TuneNote",
 		Doc:  "One note of a terminal.play_tune melody.",
 		Fields: []EdgeField{
@@ -232,7 +221,6 @@ var edgeTypes = []EdgeType{
 			{Name: "companion_form", Type: "string", Optional: true},
 			{Name: "status", Type: "string", Optional: true},
 			{Name: "caption", Type: "string", Optional: true},
-			{Name: "listen_window", Type: "boolean", Optional: true},
 			{Name: "page", Type: "number", Optional: true},
 			{Name: "title", Type: "string", Optional: true},
 			{Name: "heading", Type: "string", Optional: true},

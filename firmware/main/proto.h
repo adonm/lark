@@ -57,7 +57,9 @@ enum {
 
     // status states
     LARK_STATE_IDLE = 0,
-    LARK_STATE_LISTENING = 1,
+
+    // reserved status value
+    LARK_STATE_RESERVED1 = 1,
     LARK_STATE_THINKING = 2,
     LARK_STATE_SPEAKING = 3,
     LARK_STATE_DONE = 5,
@@ -75,7 +77,9 @@ enum {
 
     // recording target flags
     LARK_REC_TARGET_INTERCOM = 1u << 0,
-    LARK_REC_TARGET_LISTEN = 1u << 6,
+
+    // reserved recording target bit
+    LARK_REC_TARGET_RESERVED6 = 1u << 6,
     LARK_REC_TARGET_EDGE_EP = 1u << 7,
 
     // TTS ops

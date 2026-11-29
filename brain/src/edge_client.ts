@@ -12,7 +12,6 @@ import type {
   EdgeHitsReply,
   EdgeModelState,
   EdgeReady,
-  RecStartOptions,
   Screen,
   TuneNote,
 } from "./edge_types_gen.ts";
@@ -33,7 +32,6 @@ export type {
   EdgeSpeculate,
   EdgeTelemetry,
   EdgeTerminal,
-  RecStartOptions,
   Screen,
   ScreenChoice,
   ScreenItem,
@@ -345,15 +343,8 @@ export class EdgeClient extends TypedEmitter<EdgeEventMap> {
     this.#send({ cmd: "terminal.volume", terminal_id: terminalId, level });
   }
 
-  async recStart(terminalId: string, options: RecStartOptions = {}): Promise<void> {
-    await this.#request({
-      cmd: "terminal.rec_start",
-      terminal_id: terminalId,
-      listen_window: options.listenWindow ?? false,
-      window_s: options.windowS ?? 0,
-      follow_up_grace_ms: options.followUpGraceMs ?? 0,
-      companion_name: options.companionName ?? "",
-    });
+  async recStart(terminalId: string): Promise<void> {
+    await this.#request({ cmd: "terminal.rec_start", terminal_id: terminalId });
   }
 
   async recCancel(terminalId: string): Promise<void> {

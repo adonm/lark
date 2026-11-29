@@ -34,8 +34,7 @@ export interface TerminalState {
   companionId: string;
   info: EdgeTerminal;
   telemetry?: EdgeTelemetry;
-  listening: boolean;
-  listeningSince: number;
+  recording: boolean;
   page: number;
   drawer: string;
   story?: StoryRun;
@@ -46,16 +45,15 @@ export interface TerminalState {
   audioStreamId?: number;
   reply?: ReplyContext;
   previousBrightness: number;
-  listenTimer?: ReturnType<typeof setTimeout>;
   speculation?: { transcript: string; stream: DeltaCapture; handle: SpeculationHandle };
   turn?: AbortController;
   /** Bumped by every speculate/commit/cancel/disconnect; stale guesses stop. */
   specSeq: number;
 }
 
-export function statusOf(state: Pick<TerminalState, "speaking" | "busy" | "listening">): string {
-  if (state.speaking) return "speaking";
+export function statusOf(state: Pick<TerminalState, "speaking" | "busy" | "recording" | "audio">): string {
+  if (state.speaking || state.audio === "identify") return "speaking";
   if (state.busy) return "thinking";
-  if (state.listening) return "listening";
+  if (state.recording) return "recording";
   return "idle";
 }

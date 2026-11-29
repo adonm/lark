@@ -6,16 +6,16 @@ import (
 	"testing"
 )
 
-func TestProbeScratchReusesTailAndResetsOnGeneration(t *testing.T) {
+func TestProbeScratchReusesTail(t *testing.T) {
 	var p probeScratch
 	pcm := []byte{1, 2, 3, 4, 5, 6, 7, 8}
-	first := p.fill(pcm, 4, 1)
+	first := p.fill(pcm, 4)
 	if !slices.Equal(first, pcm[:4]) {
 		t.Fatalf("first clip = %v", first)
 	}
 	base := &first[0]
 
-	second := p.fill(pcm, 8, 1)
+	second := p.fill(pcm, 8)
 	if !slices.Equal(second, pcm) {
 		t.Fatalf("grown clip = %v", second)
 	}
@@ -23,14 +23,8 @@ func TestProbeScratchReusesTailAndResetsOnGeneration(t *testing.T) {
 		t.Fatal("probe scratch reallocated while the utterance only grew")
 	}
 
-	// A listening pre-roll reset restarts u.pcm, so the cached prefix is stale.
-	reset := p.fill(pcm[4:], 4, 2)
-	if !slices.Equal(reset, pcm[4:]) {
-		t.Fatalf("generation reset clip = %v", reset)
-	}
-
-	// Shrinking without a generation change still copies the new prefix.
-	short := p.fill(pcm[:2], 2, 2)
+	// Shrinking copies the new prefix instead of keeping the stale tail.
+	short := p.fill(pcm[:2], 2)
 	if !slices.Equal(short, pcm[:2]) {
 		t.Fatalf("shrunk clip = %v", short)
 	}

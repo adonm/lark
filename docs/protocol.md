@@ -321,7 +321,7 @@ Length-prefixed string fields follow the fixed prefix in table order.
 | `rejectOccupied` | `—` | 5 |
 | `rejectBadCaps` | `LARK_REJECT_BAD_CAPS` | 6 |
 | `statusIdle` | `LARK_STATE_IDLE` | 0 |
-| `statusListening` | `LARK_STATE_LISTENING` | 1 |
+| `statusReserved1` | `LARK_STATE_RESERVED1` | 1 |
 | `statusThinking` | `LARK_STATE_THINKING` | 2 |
 | `statusSpeaking` | `LARK_STATE_SPEAKING` | 3 |
 | `statusBlocked` | `—` | 4 |
@@ -334,7 +334,7 @@ Length-prefixed string fields follow the fixed prefix in table order.
 | `recOpStart` | `LARK_REC_START` | 1 |
 | `recOpCancel` | `LARK_REC_CANCEL` | 2 |
 | `recTargetInter` | `LARK_REC_TARGET_INTERCOM` | 1 << 0 |
-| `recTargetListen` | `LARK_REC_TARGET_LISTEN` | 1 << 6 |
+| `recTargetReserved6` | `LARK_REC_TARGET_RESERVED6` | 1 << 6 |
 | `recTargetEdgeE` | `LARK_REC_TARGET_EDGE_EP` | 1 << 7 |
 | `ttsOpStop` | `LARK_TTS_STOP` | 0 |
 | `ttsOpStart` | `LARK_TTS_START` | 1 |

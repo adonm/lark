@@ -7,10 +7,9 @@ bool audio_read_waited_for_data(int64_t elapsed_us)
     return elapsed_us >= AUDIO_STALE_READ_US;
 }
 
-size_t audio_record_frame_limit(bool listen)
+size_t audio_record_frame_limit(void)
 {
-    return (size_t)AUDIO_SAMPLE_RATE *
-           (size_t)(listen ? AUDIO_LISTEN_MAX_SECONDS : AUDIO_RECORD_MAX_SECONDS);
+    return (size_t)AUDIO_SAMPLE_RATE * (size_t)AUDIO_RECORD_MAX_SECONDS;
 }
 
 audio_fade_plan_t audio_fade_plan(bool stopped, int16_t last)

@@ -150,7 +150,7 @@ var pxMenuSprites = map[string][]string{
 
 // 8x8 pixel status icons for Home corner.
 var pxStatusSprites = map[string][]string{
-	"listening": {
+	"recording": {
 		"...rr...",
 		"..rwwr..",
 		"..rwwr..",

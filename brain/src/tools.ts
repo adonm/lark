@@ -424,7 +424,6 @@ const PATCH_INPUT = obj({
     name: str({ max: 80 }).optional(),
     personality: str({ max: 2000 }).optional(),
     voice: str({ max: 64 }).optional(),
-    listening: bool().optional(),
     form: str({ max: 80 }).optional(),
     portrait_id: str({ max: 128 }).optional(),
     configured: bool().optional(),
@@ -482,7 +481,6 @@ function patchTool(deps: ToolDeps) {
           }
           if (args.companion.personality !== undefined) patch.personality = args.companion.personality;
           if (args.companion.voice !== undefined) patch.voice = args.companion.voice;
-          if (args.companion.listening !== undefined) patch.listening = args.companion.listening;
           if (args.companion.form !== undefined) patch.form = args.companion.form;
           if (args.companion.portrait_id !== undefined) patch.portraitId = args.companion.portrait_id;
           if (args.companion.configured !== undefined) patch.configured = args.companion.configured;

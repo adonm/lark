@@ -66,7 +66,7 @@ three binaries to `~/.local/share/lark/` and symlinks this wrapper next to them.
 
 1. **Tap → mic.** Firmware starts capture and acknowledges `rec_start`
    (measured 14.5–28.7 ms). Audio is 16 kHz mono PCM in 20 ms RTP packets; the
-   edge holds a 400 ms pre-roll for listening mode.
+   edge endpoints the live stream.
 2. **Endpointing in the edge.** Silero VAD must agree with an adaptive room
    floor before a frame counts as speech. Silence is measured from the last
    gated voice frame, never from transcript growth. The edge commits after
@@ -135,7 +135,7 @@ file). `LARK_DB_PATH` overrides it. `brain/src/db.ts` creates the schema.
 
 | Table | Purpose |
 | --- | --- |
-| `companions` | Name, setup state, personality, voice, form, portrait id, listening, Delta Chat account id, identity sync state. |
+| `companions` | Name, setup state, personality, voice, form, portrait id, Delta Chat account id, identity sync state. |
 | `terminals` | Connected board id, kind, attached companion, last IP/port, last-seen time. |
 | `terminal_prefs` | Per-terminal volume level. |
 | `sessions` | Companion → OpenCode session id, contract hash, last binding write, context cutoff. |
@@ -237,7 +237,7 @@ remote page and its SSE stream use scoped tokens instead).
 | `GET /api/remote/tunnels`, `DELETE /api/remote/tunnels/{companion}` | List or stop saved remote tunnels (no tokens exposed) |
 | `GET /remote?token=…` | Scoped control page (also served through the companion's OpenTunnel) |
 | `GET /remote/events?token=…` | Server-Sent Events stream for live state and story progress |
-| `POST /remote/api/say`, `listen`, `volume`, `voice`, `story/open`, `story/restart`, `revoke` | One scoped JSON command per route |
+| `POST /remote/api/say`, `volume`, `voice`, `story/open`, `story/restart`, `revoke` | One scoped JSON command per route |
 | `GET /remote/api/history?cursor=…` | Scoped history page with channel, search, and cursor parameters |
 | `POST /remote/api/capture` | `{"seconds":15}` → opt-in capture on the companion's voice owner; `409` while one runs |
 | `GET /remote/api/captures` | Scoped list with size, duration, transcript, and computing flag |
@@ -267,7 +267,7 @@ remote page and its SSE stream use scoped tokens instead).
   `remote/api/revoke` stops the tunnel and drops every token for the companion.
   Tunnels start lazily and are remembered by key, not raw token.
 - **Microphone captures stay local.** `lark capture` and the `/remote`
-  Diagnostics tab share one listening-window path. WAVs and transcripts live
+  Diagnostics tab share one capture path. WAVs and transcripts live
   only in `~/.local/share/lark/debug/` (directory `0700`, files `0600`), are
   pruned after 14 days or 1 GiB, are never uploaded, and are never used as
   fixtures. One capture runs per companion at a time; delete removes both files.
@@ -294,12 +294,9 @@ remote page and its SSE stream use scoped tokens instead).
   rotated for a new turn; identity changes rewrite the one instruction entry.
 - **Audio and control beat frames.** Edge outbound ordering is control → TTS PCM
   → latest coalesced frame. Frames may be dropped; audio and control may not.
-- **Listening.** Listening is one boolean setting per companion. A window
-  re-arms after each reply, lasts at most **30 s**, and closes on a tap or
-  silence. After **10 s** without a reply, a new turn must contain the
-  companion's name in the first five words (normalized edit distance ≤ 2);
-  nameless speech is ignored as background chatter. Speech with the name but no
-  usable transcript gets one short cached line and re-arms.
+- **Tap to talk.** Every capture starts from a tap on the home screen and ends
+  on Send, Cancel, the endpoint policy, the 6 s no-speech discard, or the 60 s
+  cap. Playback completion returns to idle; nothing reopens the microphone.
 - **Screens are static.** No animations, tickers, or continuous redraws; all
   layout is deterministic for both geometries.
 - **Floristry layout.** One focal element per screen, quieter secondary chrome,

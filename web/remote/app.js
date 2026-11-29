@@ -3,7 +3,7 @@
 
   const token = document.body.dataset.token || new URLSearchParams(location.search).get("token") || "";
   const tabs = ["status", "stories", "history", "diagnostics", "settings"];
-  const stateLabels = { idle: "Idle", listening: "Listening", thinking: "Thinking", speaking: "Speaking", sleeping: "Sleeping", offline: "Offline" };
+  const stateLabels = { idle: "Idle", recording: "Recording", thinking: "Thinking", speaking: "Speaking", sleeping: "Sleeping", offline: "Offline" };
   const chanLabels = { in_person: "In person", deltachat: "Delta Chat" };
   const HISTORY_CHANNELS = [
     { id: "all", label: "All" }, { id: "in_person", label: "In person" },
@@ -184,23 +184,13 @@
         sayInput.value = "";
         runCommand("say", { text }, "Speaking on device…", sayBtn);
       } }, [el("label", { for: "say-input", class: "visually-hidden", text: "Words to say aloud" }), sayInput, sayBtn]);
-      const listenBtn = el("button", {
-        type: "button", class: "pill-btn", "aria-pressed": "false", text: "Listen",
-        onclick: () => {
-          const on = listenBtn.getAttribute("aria-pressed") !== "true";
-          runCommand("listen", { listening: on }, on ? "Listening on…" : "Listening off…", listenBtn);
-        },
-      });
       const quick = el("section", { class: "card-box status-quick" }, [
         el("div", { class: "row-title", text: "Quick actions" }), sayForm,
-        el("div", { class: "row-sub", text: "Listening mode" }), listenBtn,
         el("div", { id: "volume-rows", class: "volume-rows" }),
       ]);
       root.append(quick, el("p", { class: "section-label", text: "Devices" }), el("div", { id: "device-list", class: "panel-list" }));
       return quick;
     });
-    const listenBtn = quick.querySelector(".pill-btn");
-    if (listenBtn) listenBtn.setAttribute("aria-pressed", state.companion.listening ? "true" : "false");
     const volumes = quick.querySelector("#volume-rows");
     const terminalKeys = new Set(state.terminals.map((t) => t.id));
     prune(volumes, ".volume-row", terminalKeys);
@@ -388,7 +378,7 @@
   function captureReason() {
     if (cap.active) return "A capture is in progress.";
     const live = state.companion.live_state;
-    if (live === "listening" || live === "thinking" || live === "speaking") {
+    if (live === "recording" || live === "thinking" || live === "speaking") {
       const name = state.companion.name || "The companion";
       return `${name} is ${(stateLabels[live] || live).toLowerCase()}; wait for the turn to finish.`;
     }
@@ -468,7 +458,7 @@
       start.addEventListener("click", () => startCapture(start));
       const card = el("section", { class: "card-box capture-card" }, [
         el("div", { class: "row-title", text: "Capture microphone" }),
-        el("div", { class: "row-sub", text: "Records this companion's microphone through the normal listening path." }),
+        el("div", { class: "row-sub", text: "Records this companion's microphone through the normal capture path." }),
         durations, start,
         el("div", { id: "capture-progress", class: "row-sub", role: "status", "aria-live": "polite" }),
         el("div", { id: "capture-reason", class: "row-sub" }),

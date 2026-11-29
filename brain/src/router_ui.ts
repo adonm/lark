@@ -32,7 +32,6 @@ export interface UiContext {
   clearPortraitCache: () => void;
   storySummaries: (companionId: string) => StorySummary[];
   parseStory: (row: StoryRow) => Story;
-  armListening: (state: TerminalState, startRec?: boolean) => Promise<void>;
 }
 
 export function portraitDir(ctx: UiContext, companion: Companion | undefined): string | undefined {
@@ -59,7 +58,6 @@ export async function renderHome(
     companion_form: companion.form,
     status,
     caption: text,
-    listen_window: state.listening,
   });
 }
 
@@ -84,15 +82,19 @@ export async function handlePointer(
   if (companion === undefined) return;
 
   if (hit === "listen") {
-    // The edge opens the tap-to-talk capture itself; re-issuing rec_start
-    // here would cancel the window while the speaker is already talking.
-    await ctx.armListening(state, false);
+    // The edge opens the tap-to-talk capture itself; the brain only mirrors
+    // the recording state so Cancel/Send appear.
+    state.recording = true;
+    state.drawer = "";
+    state.story = undefined;
+    await renderHome(ctx, state, "recording");
     ctx.edge.chime(state.id, "tap");
+    ctx.notify();
     return;
   }
-  if (hit === "listen-stop" || hit === "stop") {
+  if (hit === "stop") {
     const identifying = state.audio === "identify";
-    state.listening = false;
+    state.recording = false;
     state.audio = undefined;
     state.audioStreamId = undefined;
     if (identifying) await ctx.edge.captureStop(state.id).catch(() => undefined);

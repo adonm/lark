@@ -38,7 +38,6 @@ const (
 	smartTurnHesitationThreshold = float32(0.25)
 	gateMargin                   = 5.0
 	gateCalibFrames              = 50
-	listenPreRollBytes           = sampleRate * 2 * 400 / 1000
 )
 
 // sileroVAD consumes fixed 512-sample windows at 16 kHz. Detectors are pooled;
@@ -114,8 +113,8 @@ type energyVAD struct{ speech bool }
 func (v *energyVAD) Detect(pcm []byte) bool { v.speech = frameRMS(pcm) >= 350; return v.speech }
 func (v *energyVAD) Close()                 {}
 
-// energyGate learns the room noise floor when a listening window opens and
-// tracks it during non-speech. Silero still owns the speech decision.
+// energyGate learns the room noise floor when a capture opens and tracks it
+// during non-speech. Silero still owns the speech decision.
 type energyGate struct {
 	buf   [gateCalibFrames]float64
 	n     int
@@ -250,7 +249,7 @@ const (
 func (d decision) stops() bool    { return d != decisionContinue }
 func (d decision) discards() bool { return d == decisionDiscardIdle || d == decisionDiscardNoise }
 
-func (p endpointPolicy) classify(at, capDur, limitDur time.Duration, smartTurn float32, listen bool) decision {
+func (p endpointPolicy) classify(at, capDur, limitDur time.Duration, smartTurn float32) decision {
 	if at >= limitDur {
 		if p.speechFrames > 0 {
 			return decisionCommitCap
@@ -258,7 +257,7 @@ func (p endpointPolicy) classify(at, capDur, limitDur time.Duration, smartTurn f
 		return decisionDiscardNoise
 	}
 	if !p.voiced {
-		if !listen && at >= endpointIdle {
+		if at >= endpointIdle {
 			return decisionDiscardIdle
 		}
 		return decisionContinue
@@ -289,23 +288,12 @@ func (p endpointPolicy) classify(at, capDur, limitDur time.Duration, smartTurn f
 	return decisionContinue
 }
 
-// utterance accumulates the clip and keeps the policy clock continuous over
-// discarded listening pre-roll.
+// utterance accumulates the clip and advances the policy clock with it.
 type utterance struct {
-	pcm          []byte
-	limit        int
-	scan         int
-	policy       endpointPolicy
-	preRoll      *[listenPreRollBytes]byte
-	preHead      int
-	preLen       int
-	vadBuf       [endpointBytes]byte
-	vadLen       int
-	preScan      int
-	speechOffset time.Duration
-	// gen advances whenever the buffer restarts over discarded pre-roll, so a
-	// reusable probe scratch knows its cached prefix is no longer valid.
-	gen uint64
+	pcm    []byte
+	limit  int
+	scan   int
+	policy endpointPolicy
 }
 
 func utteranceBytes(span time.Duration) int { return sampleRate * 2 * int(span/time.Second) }
@@ -314,13 +302,11 @@ func pcmDuration(n int) time.Duration {
 	return time.Duration(n/2) * time.Second / sampleRate
 }
 
-func (u *utterance) at(n int) time.Duration { return pcmDuration(n) + u.speechOffset }
+func (u *utterance) at(n int) time.Duration { return pcmDuration(n) }
 
-// clock is the policy time for the whole capture, including listening
-// pre-roll that has not been flushed into pcm yet. flushPreRoll moves preScan
-// into pcm and speechOffset symmetrically, so this stays continuous across it.
+// clock is the policy time for the whole clip.
 func (u *utterance) clock() time.Duration {
-	return pcmDuration(len(u.pcm)+u.preScan) + u.speechOffset
+	return pcmDuration(len(u.pcm))
 }
 
 func (u *utterance) add(pcm []byte, vad VAD) {
@@ -335,90 +321,6 @@ func (u *utterance) add(pcm []byte, vad VAD) {
 		frame := u.pcm[u.scan : u.scan+endpointBytes]
 		u.scan += endpointBytes
 		u.policy.observeEnergy(u.at(u.scan), vad.Detect(frame), frameRMS(frame))
-	}
-}
-
-func (u *utterance) pushPreRoll(pcm []byte) {
-	if u.preRoll == nil {
-		u.preRoll = new([listenPreRollBytes]byte)
-	}
-	if len(pcm) >= listenPreRollBytes {
-		copy(u.preRoll[:], pcm[len(pcm)-listenPreRollBytes:])
-		u.preHead, u.preLen = 0, listenPreRollBytes
-		return
-	}
-	start := (u.preHead + u.preLen) % listenPreRollBytes
-	first := min(len(pcm), listenPreRollBytes-start)
-	copy(u.preRoll[start:], pcm[:first])
-	if first < len(pcm) {
-		copy(u.preRoll[:], pcm[first:])
-	}
-	if u.preLen+len(pcm) <= listenPreRollBytes {
-		u.preLen += len(pcm)
-	} else {
-		drop := u.preLen + len(pcm) - listenPreRollBytes
-		u.preHead = (u.preHead + drop) % listenPreRollBytes
-		u.preLen = listenPreRollBytes
-	}
-}
-
-func (u *utterance) flushPreRoll() {
-	if u.preRoll == nil || u.preLen == 0 {
-		return
-	}
-	u.speechOffset += pcmDuration(u.preScan) - pcmDuration(u.preLen)
-	u.pcm = u.pcm[:0]
-	u.gen++
-	first := min(u.preLen, listenPreRollBytes-u.preHead)
-	u.pcm = append(u.pcm, u.preRoll[u.preHead:u.preHead+first]...)
-	if first < u.preLen {
-		u.pcm = append(u.pcm, u.preRoll[:u.preLen-first]...)
-	}
-	u.preHead, u.preLen, u.scan, u.preScan = 0, 0, len(u.pcm), 0
-}
-
-func (u *utterance) appendClip(pcm []byte) {
-	limit := u.limit
-	if limit <= 0 {
-		limit = utteranceBytes(endpointLimit)
-	}
-	if room := limit - len(u.pcm); room > 0 {
-		u.pcm = append(u.pcm, pcm[:min(len(pcm), room)]...)
-	}
-}
-
-func (u *utterance) addFor(pcm []byte, vad VAD, listen bool) {
-	if !listen || u.policy.voiced {
-		u.add(pcm, vad)
-		return
-	}
-	if vad == nil {
-		u.pushPreRoll(pcm)
-		return
-	}
-	pos := 0
-	for pos < len(pcm) {
-		take := min(len(pcm)-pos, endpointBytes-u.vadLen)
-		copy(u.vadBuf[u.vadLen:], pcm[pos:pos+take])
-		u.vadLen += take
-		pos += take
-		if u.vadLen < endpointBytes {
-			continue
-		}
-		u.preScan += endpointBytes
-		u.vadLen = 0
-		u.policy.observeEnergy(u.at(u.preScan), vad.Detect(u.vadBuf[:]), frameRMS(u.vadBuf[:]))
-		if !u.policy.voiced {
-			u.pushPreRoll(u.vadBuf[:])
-			continue
-		}
-		u.flushPreRoll()
-		u.appendClip(u.vadBuf[:])
-		u.scan = len(u.pcm)
-		if pos < len(pcm) {
-			u.add(pcm[pos:], vad)
-		}
-		return
 	}
 }
 

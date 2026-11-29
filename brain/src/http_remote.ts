@@ -18,7 +18,6 @@ import type { PortraitManager } from "./portraits.ts";
 import {
   REMOTE_CSP,
   assertIdle,
-  boolean,
   cookieValue,
   fail,
   integer,
@@ -33,7 +32,7 @@ import {
   type CachedAsset,
 } from "./http_common.ts";
 
-// Burst mutations (a turn updates listening, busy, messages and speech) share
+// Burst mutations (a turn updates recording, busy, messages and speech) share
 // one SSE frame; 30 ms is below the page's perception threshold.
 const REMOTE_PUSH_COALESCE_MS = 30;
 const REMOTE_KEEPALIVE_MS = 15_000;
@@ -285,12 +284,6 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
       const message = requiredText(body.text, "text", 500, "Enter something to say");
       await router.sayNow(companionId, message);
       okState(res, router, companionId, "Said it.");
-      return;
-    }
-    if (name === "listen" && method === "POST") {
-      const body = await readJson(req);
-      await router.setListening(companionId, boolean(body.listening, "listening"));
-      okState(res, router, companionId, "Listening mode updated.");
       return;
     }
     if (name === "volume" && method === "POST") {

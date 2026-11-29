@@ -114,7 +114,7 @@ func HomeMenuButtonRect(spec Spec) image.Rectangle {
 	return image.Rect(spec.Safe.Max.X-btnW, spec.Safe.Max.Y-btnH, spec.Safe.Max.X, spec.Safe.Max.Y)
 }
 
-func RenderHomeListen(spec Spec, bg, poseImg *image.RGBA, grade GradeKey, status string, caption string, listenWindow bool) *image.RGBA {
+func RenderHome(spec Spec, bg, poseImg *image.RGBA, grade GradeKey, status string, caption string) *image.RGBA {
 	c := newPixelCanvas(spec.LogicalW, spec.LogicalH)
 	blitCenteredBG(c, bg)
 	if poseImg != nil {
@@ -164,15 +164,7 @@ func RenderHomeListen(spec Spec, bg, poseImg *image.RGBA, grade GradeKey, status
 				text: line, font: dogica.Regular, scale: spec.BodyTextScale, color: pxInk,
 			})
 		}
-	} else if status == "listening" && listenWindow {
-		btnW, btnH := 56, NavHeight(spec)
-		if !spec.Round {
-			btnW = 68
-		}
-		btn := image.Rect((spec.LogicalW-btnW)/2, spec.Safe.Max.Y-btnH, (spec.LogicalW+btnW)/2, spec.Safe.Max.Y)
-		c.panel(btn.Min.X, btn.Min.Y, btn.Dx(), btn.Dy(), pxPanelBG, Mint)
-		texts = addCenteredText(texts, PhysicalRect(btn, s), "Listening", dogica.Regular, spec.BodyTextScale, Mint)
-	} else if status == "listening" {
+	} else if status == "recording" {
 		btnH := NavHeight(spec)
 		y := spec.Safe.Max.Y - btnH
 		gap := 4

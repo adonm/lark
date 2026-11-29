@@ -95,7 +95,6 @@ const VALID: Array<{ name: string; input: unknown }> = [
         name: "Gregory",
         personality: "dry",
         voice: "af_heart",
-        listening: true,
         form: "a cat",
         portrait_id: "p".repeat(32),
         configured: true,

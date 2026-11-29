@@ -1,6 +1,6 @@
-// Voice turns, device menus, listening policy, story reader and companion
-// state. The router is the only place that knows how edge events map to a
-// companion; HTTP, Delta Chat and the CLI all call the same methods here.
+// Voice turns, device menus, story reader and companion state. The router is
+// the only place that knows how edge events map to a companion; HTTP, Delta
+// Chat and the CLI all call the same methods here.
 //
 // Lifecycle, state and the public facade live in this file. Voice/turn policy
 // is in router_voice.ts, and every screen/menu/story action is in router_ui.ts;
@@ -22,16 +22,15 @@ import type { DcPeerTurn } from "./deltachat.ts";
 import type { SpeculationHandle, TurnDelta, TurnResult } from "./opencode.ts";
 import type { Timer } from "./timers.ts";
 import type { PortraitManager } from "./portraits.ts";
-import { nameMatches } from "./matching.ts";
 import { sanitizeSpeech } from "./speech.ts";
 import { NOT_CAUGHT_LINE, statusOf, type TerminalState } from "./router_internal.ts";
 import { errMessage } from "./util.ts";
 import * as ui from "./router_ui.ts";
 import * as voice from "./router_voice.ts";
 
-export { nameMatches, sanitizeSpeech };
+export { sanitizeSpeech };
 export { VOICES } from "./router_ui.ts";
-export { FOLLOW_UP_GRACE_MS, LISTEN_WINDOW_MS, REPLY_CONTEXT_MS } from "./router_voice.ts";
+export { REPLY_CONTEXT_MS } from "./router_voice.ts";
 
 export type { TurnDelta, TurnResult };
 export type TurnHandle = SpeculationHandle;
@@ -60,10 +59,7 @@ export interface RouterEdge {
   chime(terminalId: string, kind: string): void;
   power(terminalId: string, brightness: number): void;
   volume(terminalId: string, level: number): void;
-  recStart(
-    terminalId: string,
-    options?: { listenWindow?: boolean; windowS?: number; followUpGraceMs?: number; companionName?: string },
-  ): Promise<void>;
+  recStart(terminalId: string): Promise<void>;
   recCancel(terminalId: string): Promise<void>;
   previewVoice(terminalId: string, voice: string): void;
   metronome(terminalId: string, bpm: number, beats: number, durationS: number): Promise<number>;
@@ -95,7 +91,6 @@ export interface RemoteSnapshot {
     name: string;
     form: string;
     voice: string;
-    listening: boolean;
     live_state: string;
     /** Compact token-scoped URL; the PNG itself is no longer in the SSE body. */
     portraitUrl?: string;
@@ -167,7 +162,6 @@ export class Router {
       clearPortraitCache: () => this.#portraitCache.clear(),
       storySummaries: (companionId) => this.storySummaries(companionId),
       parseStory: (row) => this.#parseStory(row),
-      armListening: (state, startRec) => voice.armListening(this.#voice, state, startRec),
     };
     this.#voice = {
       db: this.#db,
@@ -244,7 +238,6 @@ export class Router {
     this.#closed = true;
     this.#subscribers.clear();
     for (const terminal of this.#terminals.values()) {
-      if (terminal.listenTimer !== undefined) clearTimeout(terminal.listenTimer);
       terminal.speculation?.handle.abort();
       terminal.turn?.abort();
     }
@@ -367,7 +360,7 @@ export class Router {
     const companion = this.#db.getCompanion(companionId) ?? this.defaultCompanion();
     if (companion === undefined) {
       return {
-        companion: { id: companionId, name: "Lark", form: "", voice: "af_heart", listening: false, live_state: "offline" },
+        companion: { id: companionId, name: "Lark", form: "", voice: "af_heart", live_state: "offline" },
         terminals: [],
         stories: [],
         voices: ui.VOICES.map((voice) => ({ ...voice })),
@@ -380,7 +373,6 @@ export class Router {
         name: companion.name,
         form: companion.form,
         voice: companion.voice === "" ? "af_heart" : companion.voice,
-        listening: companion.listening,
         live_state: this.liveState(companion.id),
         ...(portraitUrl === undefined ? {} : { portraitUrl }),
       },
@@ -403,7 +395,7 @@ export class Router {
         id: state.id,
         companion_id: state.companionId,
         reconnects: state.info.reconnects ?? 0,
-        listening: state.listening,
+        recording: state.recording,
         busy: state.busy,
         speaking: state.speaking,
         drawer: state.drawer,
@@ -430,8 +422,7 @@ export class Router {
       id: info.terminal_id,
       companionId,
       info,
-      listening: false,
-      listeningSince: 0,
+      recording: false,
       page: 0,
       drawer: "",
       busy: false,
@@ -452,16 +443,13 @@ export class Router {
       createdAt: new Date(this.#now()).toISOString(),
     });
     this.#db.setTerminalVolume(info.terminal_id, this.#db.getTerminalVolume(info.terminal_id));
-    const companion = this.#db.getCompanion(companionId);
-    if (companion !== undefined && companion.listening) await voice.armListening(this.#voice, state);
-    else await ui.renderHome(this.#ui, state, "idle");
+    await ui.renderHome(this.#ui, state, "idle");
     this.#notifyStateChange();
   }
 
   async #disconnected(terminalId: string): Promise<void> {
     const state = this.#terminals.get(terminalId);
     if (state !== undefined) {
-      if (state.listenTimer !== undefined) clearTimeout(state.listenTimer);
       state.specSeq++;
       state.speculation?.handle.abort();
       state.turn?.abort();
@@ -559,10 +547,6 @@ export class Router {
 
   async wakeTimer(timer: Timer): Promise<void> {
     await voice.wakeTimer(this.#voice, timer);
-  }
-
-  async setListening(companionId: string, listening: boolean): Promise<void> {
-    await voice.setListening(this.#voice, companionId, listening);
   }
 
   setVolume(terminalId: string, level: number): void {

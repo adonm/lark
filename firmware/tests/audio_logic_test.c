@@ -6,10 +6,7 @@
 
 static void test_record_limits_and_read_wait(void)
 {
-    assert(audio_record_frame_limit(false) == (size_t)AUDIO_SAMPLE_RATE * AUDIO_RECORD_MAX_SECONDS);
-    assert(audio_record_frame_limit(true) == (size_t)AUDIO_SAMPLE_RATE * AUDIO_LISTEN_MAX_SECONDS);
-    // The listen cap only guards against a server that never stops a capture.
-    assert(AUDIO_LISTEN_MAX_SECONDS > 30);
+    assert(audio_record_frame_limit() == (size_t)AUDIO_SAMPLE_RATE * AUDIO_RECORD_MAX_SECONDS);
     assert(!audio_read_waited_for_data(2999));
     assert(audio_read_waited_for_data(3000));
     assert(audio_read_waited_for_data(9000));

@@ -18,7 +18,7 @@ export class FakeEdge implements RouterEdge {
   readonly spoken: Array<{ terminalId: string; streamId: number; text: string }> = [];
   readonly starts: Array<{ terminalId: string; streamId: number; voice: string }> = [];
   readonly ends: Array<{ terminalId: string; streamId: number }> = [];
-  readonly recStarts: Array<{ terminalId: string; options: unknown }> = [];
+  readonly recStarts: string[] = [];
   readonly volumes: Array<{ terminalId: string; level: number }> = [];
   readonly previews: Array<{ terminalId: string; voice: string }> = [];
   readonly powers: Array<{ terminalId: string; brightness: number }> = [];
@@ -72,8 +72,8 @@ export class FakeEdge implements RouterEdge {
     this.volumes.push({ terminalId, level });
   }
 
-  async recStart(terminalId: string, options: unknown = {}): Promise<void> {
-    this.recStarts.push({ terminalId, options });
+  async recStart(terminalId: string): Promise<void> {
+    this.recStarts.push(terminalId);
   }
 
   async recCancel(_terminalId: string): Promise<void> {}

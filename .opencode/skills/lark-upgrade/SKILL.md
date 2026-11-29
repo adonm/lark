@@ -44,7 +44,7 @@ in the codebase.
      - `GET /api/diagnostics`
      - `GET /api/library`
      - `GET /api/remote/tunnels`
-   - Companion changes use `lark_patch` (or `PATCH /api/companions/<id>` with the same body): `companion.name`, `companion.form` (regenerates the background), `companion.voice`, `companion.portrait`, `companion.listening`, and `memory` entries. Preserve user-chosen names, personalities, voices, and portraits unless a changelog entry explicitly replaces them.
+   - Companion changes use `lark_patch` (or `PATCH /api/companions/<id>` with the same body): `companion.name`, `companion.form` (regenerates the background), `companion.voice`, `companion.portrait`, and `memory` entries. Preserve user-chosen names, personalities, voices, and portraits unless a changelog entry explicitly replaces them.
    - OpenCode sessions live in `~/.local/share/lark/opencode/` inside the brain process. There is no separate reset route: a stale session binding is replaced on the next user turn that needs the model. Inspect recent history through `lark_state` (`include: ["messages"]`) or the `/remote` page; save important continuity notes to memory first.
    - Delete companions with `DELETE /api/companions/<id>`; detach or remove their terminals first (`DELETE /api/terminals/<id>`). Deletion removes history, timers, story progress, memory scope, Delta Chat welcome state, remote links, and the portrait directory.
 

@@ -85,7 +85,7 @@ the full shell and hygiene passes. Run the full gate before push.
 - `lark companions [add <name> <form> | rm <id>]`, `lark terminals [attach |
   detach | rm]`, and `lark tunnels [stop <companion>]` drive the admin API.
 - `lark capture <companion> [seconds]` records the voice-owner microphone
-  through the listening path into a 16 kHz mono WAV under
+  through the capture path into a 16 kHz mono WAV under
   `~/.local/share/lark/debug/` (directory `0700`, file `0600`).
 - `lark library --plan` prints the disk-aware plan as JSON;
   `lark library --download --build` runs bulk provisioning in `lark-library`.

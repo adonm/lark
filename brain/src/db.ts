@@ -3,7 +3,7 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 
 export const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
-  `CREATE TABLE IF NOT EXISTS companions (id TEXT PRIMARY KEY, name TEXT NOT NULL, configured INTEGER NOT NULL DEFAULT 0, personality TEXT NOT NULL DEFAULT '', voice TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, dc_account_id INTEGER NOT NULL DEFAULT 0, form TEXT NOT NULL DEFAULT '', portrait_id TEXT NOT NULL DEFAULT '', listening INTEGER NOT NULL DEFAULT 0, identity_version INTEGER NOT NULL DEFAULT 0, identity_synced INTEGER NOT NULL DEFAULT 0)`,
+  `CREATE TABLE IF NOT EXISTS companions (id TEXT PRIMARY KEY, name TEXT NOT NULL, configured INTEGER NOT NULL DEFAULT 0, personality TEXT NOT NULL DEFAULT '', voice TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, dc_account_id INTEGER NOT NULL DEFAULT 0, form TEXT NOT NULL DEFAULT '', portrait_id TEXT NOT NULL DEFAULT '', identity_version INTEGER NOT NULL DEFAULT 0, identity_synced INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS terminals (id TEXT PRIMARY KEY, kind TEXT NOT NULL, companion_id TEXT REFERENCES companions(id) ON DELETE SET NULL, ip TEXT NOT NULL DEFAULT '', port INTEGER NOT NULL DEFAULT 0, last_seen INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT '')`,
   `CREATE TABLE IF NOT EXISTS terminal_prefs (terminal_id TEXT PRIMARY KEY, volume INTEGER NOT NULL DEFAULT 55)`,
   `CREATE TABLE IF NOT EXISTS sessions (companion_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, updated_at INTEGER NOT NULL, contract_hash TEXT NOT NULL DEFAULT '', context_after_ms INTEGER NOT NULL DEFAULT 0)`,
@@ -54,7 +54,6 @@ export interface Companion {
   dcAccountId: number;
   form: string;
   portraitId: string;
-  listening: boolean;
   identityVersion: number;
   identitySynced: boolean;
 }
@@ -69,7 +68,6 @@ export interface CompanionUpsert {
   dcAccountId?: number;
   form?: string;
   portraitId?: string;
-  listening?: boolean;
   identityVersion?: number;
   identitySynced?: boolean;
 }
@@ -215,7 +213,6 @@ interface CompanionSqlRow {
   dc_account_id: number;
   form: string;
   portrait_id: string;
-  listening: number;
   identity_version: number;
   identity_synced: number;
 }
@@ -255,7 +252,6 @@ function companionFrom(row: CompanionSqlRow): Companion {
     dcAccountId: num(row.dc_account_id),
     form: row.form,
     portraitId: row.portrait_id,
-    listening: intFlag(row.listening),
     identityVersion: num(row.identity_version),
     identitySynced: intFlag(row.identity_synced),
   };
@@ -456,8 +452,8 @@ export class LarkDb {
     const now = input.updatedAt ?? Date.now();
     this.#stmt(
         `INSERT INTO companions
-           (id, name, configured, personality, voice, updated_at, dc_account_id, form, portrait_id, listening, identity_version, identity_synced)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           (id, name, configured, personality, voice, updated_at, dc_account_id, form, portrait_id, identity_version, identity_synced)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            configured = excluded.configured,
@@ -467,7 +463,6 @@ export class LarkDb {
            dc_account_id = excluded.dc_account_id,
            form = excluded.form,
            portrait_id = excluded.portrait_id,
-           listening = excluded.listening,
            identity_version = excluded.identity_version,
            identity_synced = excluded.identity_synced`,
       )
@@ -481,7 +476,6 @@ export class LarkDb {
         input.dcAccountId ?? 0,
         input.form ?? "",
         input.portraitId ?? "",
-        Number(flag(input.listening)),
         input.identityVersion ?? 0,
         Number(flag(input.identitySynced)),
       );

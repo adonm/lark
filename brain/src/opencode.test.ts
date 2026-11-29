@@ -147,7 +147,7 @@ class MockModel {
           return;
         }
         if (prompt.includes("TOOLPATCH")) {
-          call("lark_patch", { companion: { listening: true } });
+          call("lark_patch", { companion: { form: "a cat" } });
           return;
         }
         if (prompt.includes("BADPATCH")) {
@@ -415,8 +415,8 @@ test("native tools round trip through the model", async () => {
 
   model.reset();
   await drain(brain.runTurn({ sessionID, text: "TOOLPATCH now" }));
-  assert.equal(db.getCompanion("cake")?.listening, true);
-  assert.ok(model.toolResults().some((content) => content.includes("listening")));
+  assert.equal(db.getCompanion("cake")?.form, "a cat");
+  assert.ok(model.toolResults().some((content) => content.includes("a cat")));
 
   model.reset();
   await drain(brain.runTurn({ sessionID, text: "TOOLSTORY now" }));
@@ -632,7 +632,7 @@ test("a tool-step boundary inserts a space between text blocks", async () => {
 });
 
 test("a restarted brain resolves the companion from the persisted session", async () => {
-  db.upsertCompanion({ id: "restart", name: "Restart", personality: "a test owl", listening: false });
+  db.upsertCompanion({ id: "restart", name: "Restart", personality: "a test owl" });
   const sessionID = await brain.createSession({ id: "restart", name: "Restart", personality: "a test owl" });
   // A real restart: the OpenCode store survives, the in-memory companion map
   // does not. Only one embedded host may own the store at a time.
@@ -655,14 +655,14 @@ test("a restarted brain resolves the companion from the persisted session", asyn
   try {
     assert.equal(restarted.companionFor(sessionID)?.id, "restart");
     db.patchCompanion("restart", { personality: "a wiser new owl" });
-    db.patchCompanion("restart", { listening: false });
+    db.patchCompanion("restart", { form: "" });
     model.reset();
     await drain(restarted.runTurn({ sessionID, text: "TOOLPATCH now" }));
     const instruction = (await restarted.sessionInstructions(sessionID))
       .find((entry) => entry.key === "lark.companion")?.value as { personality?: string } | undefined;
     assert.equal(instruction?.personality, "a wiser new owl");
-    assert.equal(db.getCompanion("restart")?.listening, true, "lark_patch lost the companion after restart");
-    assert.ok(model.toolResults().some((content) => content.includes("listening")));
+    assert.equal(db.getCompanion("restart")?.form, "a cat", "lark_patch lost the companion after restart");
+    assert.ok(model.toolResults().some((content) => content.includes("a cat")));
   } finally {
     await restarted.close();
   }
