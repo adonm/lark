@@ -8,7 +8,7 @@ func BenchmarkRenderPixelHome(b *testing.B) {
 		b.Run(spec.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
-				_ = RenderHome(spec, nil, poses[0], GradeDay, "listening", "")
+				_ = RenderHomeListen(spec, nil, poses[0], GradeDay, "listening", "", false)
 			}
 		})
 	}
@@ -32,7 +32,7 @@ func BenchmarkRenderPixelHomeRecycled(b *testing.B) {
 		b.Run(spec.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
-				img := RenderHome(spec, nil, poses[0], GradeDay, "listening", "")
+				img := RenderHomeListen(spec, nil, poses[0], GradeDay, "listening", "", false)
 				ReleaseImage(img)
 			}
 		})

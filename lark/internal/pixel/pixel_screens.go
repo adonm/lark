@@ -114,10 +114,6 @@ func HomeMenuButtonRect(spec Spec) image.Rectangle {
 	return image.Rect(spec.Safe.Max.X-btnW, spec.Safe.Max.Y-btnH, spec.Safe.Max.X, spec.Safe.Max.Y)
 }
 
-func RenderHome(spec Spec, bg, poseImg *image.RGBA, grade GradeKey, status string, caption string) *image.RGBA {
-	return RenderHomeListen(spec, bg, poseImg, grade, status, caption, false)
-}
-
 func RenderHomeListen(spec Spec, bg, poseImg *image.RGBA, grade GradeKey, status string, caption string, listenWindow bool) *image.RGBA {
 	c := newPixelCanvas(spec.LogicalW, spec.LogicalH)
 	blitCenteredBG(c, bg)

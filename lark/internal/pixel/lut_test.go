@@ -103,8 +103,8 @@ func TestAtmosphereGradesDifferInLuminanceAndHue(t *testing.T) {
 
 func TestAtmosphereCache(t *testing.T) {
 	t.Parallel()
-	day := RenderHome(SpecBox3, nil, nil, GradeDay, "", "")
-	night := RenderHome(SpecBox3, nil, nil, GradeNight, "", "")
+	day := RenderHomeListen(SpecBox3, nil, nil, GradeDay, "", "", false)
+	night := RenderHomeListen(SpecBox3, nil, nil, GradeNight, "", "", false)
 	if day.Bounds() != night.Bounds() {
 		t.Fatalf("bounds mismatch: %v vs %v", day.Bounds(), night.Bounds())
 	}
@@ -126,7 +126,7 @@ func BenchmarkRenderAtmosphere(b *testing.B) {
 	}{{"day", GradeDay}, {"night", GradeNight}} {
 		b.Run(tc.name, func(b *testing.B) {
 			for range b.N {
-				_ = RenderHome(SpecVoCat, nil, nil, tc.g, "", "")
+				_ = RenderHomeListen(SpecVoCat, nil, nil, tc.g, "", "", false)
 			}
 		})
 	}

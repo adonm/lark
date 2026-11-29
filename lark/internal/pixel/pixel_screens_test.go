@@ -48,10 +48,10 @@ func TestEveryScreenFitsSafeAreaAndNoTextOverflow(t *testing.T) {
 			name string
 			img  *image.RGBA
 		}{
-			{"home", RenderHome(spec, nil, nil, GradeDay, "listening", "")},
+			{"home", RenderHomeListen(spec, nil, nil, GradeDay, "listening", "", false)},
 			{"home-listen-win", RenderHomeListen(spec, nil, nil, GradeDay, "listening", "", true)},
-			{"home-hint", RenderHome(spec, nil, nil, GradeDay, "", "")},
-			{"home-caption", RenderHome(spec, nil, nil, GradeDay, "speaking", "Message from Mum: dinner's ready")},
+			{"home-hint", RenderHomeListen(spec, nil, nil, GradeDay, "", "", false)},
+			{"home-caption", RenderHomeListen(spec, nil, nil, GradeDay, "speaking", "Message from Mum: dinner's ready", false)},
 			{"menu", RenderMenu(spec, 0, th)},
 			{"voice-p1", voiceP1},
 			{"voice-p2", voiceP2},
@@ -161,18 +161,18 @@ func TestGeneratePixelRenderSamples(t *testing.T) {
 	for _, spec := range []Spec{SpecVoCat, SpecBox3} {
 		for _, g := range grades {
 			save(fmt.Sprintf("%s-home-%s-idle", spec.name, g.name),
-				RenderHome(spec, gregBG, poses[0], g.grade, "", ""))
+				RenderHomeListen(spec, gregBG, poses[0], g.grade, "", "", false))
 			save(fmt.Sprintf("%s-home-%s-talk", spec.name, g.name),
-				RenderHome(spec, gregBG, poses[2], g.grade, "speaking", ""))
+				RenderHomeListen(spec, gregBG, poses[2], g.grade, "speaking", "", false))
 		}
 		save(spec.name+"-home-hint",
-			RenderHome(spec, gregBG, poses[0], GradeDay, "", ""))
+			RenderHomeListen(spec, gregBG, poses[0], GradeDay, "", "", false))
 		save(spec.name+"-home-listening",
-			RenderHome(spec, gregBG, poses[0], GradeDay, "listening", ""))
+			RenderHomeListen(spec, gregBG, poses[0], GradeDay, "listening", "", false))
 		save(spec.name+"-home-listen-win",
 			RenderHomeListen(spec, gregBG, poses[0], GradeDay, "listening", "", true))
 		save(spec.name+"-home-caption",
-			RenderHome(spec, nil, poses[0], GradeDay, "listening", "Message from Mum: dinner's ready"))
+			RenderHomeListen(spec, nil, poses[0], GradeDay, "listening", "Message from Mum: dinner's ready", false))
 		voices := []Tile{
 			{ID: "bf_lily", Label: "Lily"}, {ID: "bm_fable", Label: "Fable"}, {ID: "af_heart", Label: "Heart"},
 			{ID: "af_bella", Label: "Bella"}, {ID: "am_puck", Label: "Puck"}, {ID: "bf_alice", Label: "Alice"},
@@ -228,15 +228,15 @@ func TestGeneratePixelRenderSamples(t *testing.T) {
 		cBG, _ := LoadBackgroundPNG(dir)
 		for _, spec := range []Spec{SpecVoCat, SpecBox3} {
 			save(fmt.Sprintf("%s-home-%s-day", spec.name, comp.name),
-				RenderHome(spec, cBG, cPoses[0], GradeDay, "", ""))
+				RenderHomeListen(spec, cBG, cPoses[0], GradeDay, "", "", false))
 		}
 		if comp.name == "mint" {
-			save("vocat-mint-after", RenderHome(SpecVoCat, cBG, cPoses[0], GradeDay, "", ""))
+			save("vocat-mint-after", RenderHomeListen(SpecVoCat, cBG, cPoses[0], GradeDay, "", "", false))
 			if bf, err := os.Open(filepath.Join(outDir, "mint-pose-before.png")); err == nil {
 				if bImg, err := png.Decode(bf); err == nil {
 					bRGBA := image.NewRGBA(bImg.Bounds())
 					draw.Draw(bRGBA, bRGBA.Bounds(), bImg, bImg.Bounds().Min, draw.Src)
-					save("vocat-mint-before", RenderHome(SpecVoCat, cBG, bRGBA, GradeDay, "", ""))
+					save("vocat-mint-before", RenderHomeListen(SpecVoCat, cBG, bRGBA, GradeDay, "", "", false))
 				}
 				_ = bf.Close()
 			}
