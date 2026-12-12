@@ -99,6 +99,8 @@ export async function handlePointer(
     state.speculation = undefined;
     state.turn?.abort();
     state.turn = undefined;
+    state.identifyAbort?.abort();
+    state.identifyAbort = undefined;
     state.busy = false;
     state.speaking = false;
     state.recording = false;
@@ -118,6 +120,7 @@ export async function handlePointer(
     return;
   }
   if (hit === "menu-back" || hit === "pair-close") {
+    if (state.drawer === "") return;
     if (state.drawer === "pair") ctx.edge.power(state.id, state.previousBrightness);
     if (state.drawer === "story-reader") {
       state.story = undefined;
@@ -424,7 +427,7 @@ export async function openStory(
   };
   for (const state of ctx.terminals()) {
     if (state.companionId !== companionId) continue;
-    state.story = run;
+    state.story = { ...run, flags: [...run.flags], choices: [...run.choices] };
     state.drawer = "story-reader";
     state.page = page;
     state.reply = undefined;

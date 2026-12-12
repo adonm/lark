@@ -769,6 +769,7 @@ export class Brain {
         await oc.session.interrupt({ sessionID: input.sessionID }).catch(() => undefined);
         await oc.session.wait({ sessionID: input.sessionID }).catch(() => undefined);
         if (messageID === undefined) return;
+        await oc.session.inbox.cancel({ sessionID: input.sessionID, inboxID: messageID }).catch(() => undefined);
         await oc.session.revert.stage({ sessionID: input.sessionID, messageID, files: false }).catch(() => undefined);
         await oc.session.revert.commit({ sessionID: input.sessionID }).catch(() => undefined);
       });
@@ -963,6 +964,7 @@ export class Brain {
           // Revert the stalled prompt so the fallback replay does not leave a
           // duplicate user message in the session history.
           if (attemptMsgID !== undefined) {
+            await oc.session.inbox.cancel({ sessionID, inboxID: attemptMsgID }).catch(() => undefined);
             await oc.session.revert.stage({ sessionID, messageID: attemptMsgID, files: false }).catch(() => undefined);
             await oc.session.revert.commit({ sessionID }).catch(() => undefined);
           }

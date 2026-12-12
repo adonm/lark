@@ -223,7 +223,7 @@ export class CaptureStore {
     const companionId = this.#companionForTerminal(event.terminal_id);
     if (companionId === undefined) return;
     const job = this.#active.get(companionId);
-    if (job === undefined) return;
+    if (job === undefined || event.path !== job.outPath) return;
     this.#active.delete(companionId);
     const name = basename(event.path).replace(/\.wav$/, "");
     const at = this.#now();
@@ -392,6 +392,7 @@ export class CaptureStore {
     this.#transcribing.add(name);
     try {
       const transcript = (await this.#edge.transcribe(path)).trim();
+      if (!existsSync(path)) throw new RemoteError(404, "Capture not found");
       writeFileSync(join(this.#dir, `${name}.txt`), `${transcript}\n`, { mode: 0o600 });
       return { name, transcript };
     } finally {

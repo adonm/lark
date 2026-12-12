@@ -287,6 +287,7 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
         await remote.stopCompanion(id);
         await options.dc?.removeCompanion(id);
         db.deleteCompanion(id);
+        options.portraits?.prune();
         res.writeHead(204).end();
         return;
       }

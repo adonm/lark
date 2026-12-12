@@ -207,24 +207,31 @@ export class PortraitManager {
       // The edge normalizes and writes the four pixel poses into temp before
       // the directory appears under its final id.
       await this.#edge.normalizePortrait(temp);
+      if (this.#db.getCompanion(companionId) === undefined) {
+        throw new PortraitError(`companion ${companionId} not found`);
+      }
       renameSync(temp, target);
     } catch (error) {
       rmSync(temp, { recursive: true, force: true });
       throw error;
     }
 
-    const previous = companion.portraitId;
     const form = spec.form?.trim();
-    this.#db.patchCompanion(companionId, {
+    const updated = this.#db.patchCompanion(companionId, {
       portraitId: id,
       ...(form === undefined || form === "" ? {} : { form }),
     });
+    if (updated === undefined) {
+      rmSync(target, { recursive: true, force: true });
+      this.prune();
+      throw new PortraitError(`companion ${companionId} not found`);
+    }
     try {
       await this.#onReady?.(companionId, id);
     } catch (error) {
       this.#log(`portrait refresh: ${errMessage(error)}`);
     }
-    this.#cleanup(previous, id);
+    this.prune();
     try {
       await this.#announce?.(companionId, PORTRAIT_READY_NOTICE);
     } catch (error) {
@@ -233,9 +240,10 @@ export class PortraitManager {
     return id;
   }
 
-  #cleanup(_previous: string, current: string): void {
+  /** Remove completed portrait directories no longer referenced by any companion. */
+  prune(): void {
     if (!existsSync(this.#dir)) return;
-    const active = new Set<string>([current]);
+    const active = new Set<string>();
     for (const companion of this.#db.listCompanions()) {
       if (companion.portraitId !== "") active.add(companion.portraitId);
     }

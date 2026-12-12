@@ -244,6 +244,7 @@ export class Router {
     for (const terminal of this.#terminals.values()) {
       terminal.speculation?.handle.abort();
       terminal.turn?.abort();
+      terminal.identifyAbort?.abort();
     }
     this.#terminals.clear();
   }
@@ -422,6 +423,13 @@ export class Router {
   async #connected(info: EdgeTerminal): Promise<void> {
     const companionId = this.#terminalCompanion(info.terminal_id);
     if (companionId === undefined) return;
+    const previous = this.#terminals.get(info.terminal_id);
+    if (previous !== undefined) {
+      previous.specSeq++;
+      previous.speculation?.handle.abort();
+      previous.turn?.abort();
+      previous.identifyAbort?.abort();
+    }
     const state: TerminalState = {
       id: info.terminal_id,
       companionId,
@@ -483,6 +491,7 @@ export class Router {
       state.specSeq++;
       state.speculation?.handle.abort();
       state.turn?.abort();
+      state.identifyAbort?.abort();
       this.#terminals.delete(terminalId);
     }
     this.#notifyStateChange();
@@ -494,6 +503,7 @@ export class Router {
       state.specSeq++;
       state.speculation?.handle.abort();
       state.turn?.abort();
+      state.identifyAbort?.abort();
       const existing = this.#db.getTerminal(state.id);
       this.#db.upsertTerminal({
         id: state.id,

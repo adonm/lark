@@ -539,14 +539,12 @@ test("lark_audio stop cancels an active identify capture", async () => {
   const h = harness({ identifySong: async () => ({ matched: false }) });
   await connect(h);
   const pending = h.router.audioIdentify("greg", 8);
+  const rejected = assert.rejects(pending, /cancelled/);
   await settle(20);
   assert.ok(h.edge.captures[0] !== undefined);
   await h.router.audioStop("greg");
   assert.equal(h.edge.captureStops, 1);
-  const capture = h.edge.captures[0];
-  assert.ok(capture !== undefined);
-  h.edge.emitCaptureDone({ terminal_id: "vocat-1", capture_id: "c1", path: capture.path, seconds: 1 });
-  assert.equal((await pending).matched, false);
+  await rejected;
   assert.equal(h.edge.lastScreen()?.status, "idle");
 });
 

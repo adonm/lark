@@ -49,6 +49,7 @@ export interface TerminalState {
   previousBrightness: number;
   speculation?: { transcript: string; stream: DeltaCapture; handle: SpeculationHandle };
   turn?: AbortController;
+  identifyAbort?: AbortController;
   /** Bumped by every speculate/commit/cancel/disconnect; stale guesses stop. */
   specSeq: number;
 }

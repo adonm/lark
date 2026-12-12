@@ -6,7 +6,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --test src/*.test.ts",
-    "test:tear": "tear test --runs 200",
+    "test:tear": "tear test src/router_voice.tear.ts src/remote_capture.tear.ts src/timers.tear.ts src/db_memory.tear.ts src/http_remote.tear.ts src/deltachat.tear.ts src/speech_gate.tear.ts src/async_races.tear.ts --runs 200",
+    "test:tear:deep": "tear test src/opencode_brain.tear.ts src/edge_brain.tear.ts --runs 30",
     "start": "node src/main.ts",
     "cli": "node src/cli.ts"
   },

@@ -252,7 +252,7 @@ function macroOps(
     else if (value === "false") parsed = false;
     else {
       const numberValue = Number(value);
-      if (value === "" || Number.isNaN(numberValue)) {
+      if (value === "" || !Number.isFinite(numberValue)) {
         throw new Error(`line ${lineNo}: <<set>> value ${JSON.stringify(value)} must be true, false, or a number`);
       }
       parsed = numberValue;
