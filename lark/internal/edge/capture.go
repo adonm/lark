@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -119,6 +120,9 @@ func newCapture(t *Terminal, limit time.Duration) *captureState {
 
 func (c *captureState) cancel(reason cancelReason) {
 	c.reason.Store(int32(reason))
+	if reason == cancelUser || reason == cancelSupersede {
+		c.cancelFn()
+	}
 	select {
 	case c.cancelCh <- reason:
 	default:
@@ -185,12 +189,12 @@ func (c *captureState) run() {
 	if vad == nil {
 		vad = &energyVAD{}
 	}
+	defer vad.Close()
 	u := &utterance{pcm: make([]byte, 0, utteranceBytes(c.limit))}
 	var (
 		probeCh       <-chan probeResult
 		probeAt       time.Duration
 		probeLaunchAt time.Duration
-		probeN        int
 		probeText     string
 		scratch       probeScratch
 		specSeq       uint64
@@ -210,11 +214,11 @@ func (c *captureState) run() {
 	probeCtx, cancelProbes := context.WithCancel(c.ctx)
 	defer cancelProbes()
 
-	// STT and Smart Turn run off the packet loop. Reusing one probe buffer is
-	// safe because the result channel gates the next launch: the goroutine has
-	// finished reading before the capture goroutine writes a new clip.
+	// STT and Smart Turn run off the packet loop. Pass an owned copy of the
+	// scratch clip to Transcribe so a slow or timed-out worker cannot race
+	// with a subsequent scratch.fill.
 	launchProbe := func(n int, at time.Duration) {
-		clip := scratch.fill(u.pcm, n)
+		clip := bytes.Clone(scratch.fill(u.pcm, n))
 		ch := make(chan probeResult, 1)
 		probeCh = ch
 		ctx := probeCtx
@@ -277,6 +281,9 @@ func (c *captureState) run() {
 	for {
 		select {
 		case <-c.ctx.Done():
+			if cancelReason(c.reason.Load()) == cancelUser {
+				c.emitCancel(specSeq, "user")
+			}
 			return
 		case reason := <-c.cancelCh:
 			switch reason {
@@ -286,7 +293,7 @@ func (c *captureState) run() {
 			case cancelSupersede:
 				return
 			default:
-				c.commit(u, probeText, probeN, speechAt, specSeq, specLive, specCount)
+				c.commit(u, probeText, probeText != "" && probeAt >= u.policy.lastVoicedAt, speechAt, specSeq, specLive, specCount)
 				return
 			}
 		case result := <-smartRes:
@@ -298,7 +305,7 @@ func (c *captureState) run() {
 			if result.err != nil || result.text == "" {
 				break
 			}
-			probeAt, probeN, probeText = result.at, result.n, result.text
+			probeAt, probeText = result.at, result.text
 			u.policy.observeProgress(result.at, result.text)
 			at := u.clock()
 			if !specLive && u.policy.voiced && !u.policy.inVoice && at-u.policy.lastVoicedAt >= endpointSpecQuiet {
@@ -316,11 +323,8 @@ func (c *captureState) run() {
 				})
 			}
 		case pkt := <-c.packets:
-			if speechAt.IsZero() && u.policy.inVoice {
-				speechAt = pkt.at
-			}
 			u.add(pkt.pcm, vad)
-			if !speechAt.IsZero() && u.policy.inVoice {
+			if speechAt.IsZero() && u.policy.inVoice {
 				speechAt = pkt.at
 			}
 			c.putSlot(pkt.pcm)
@@ -345,20 +349,11 @@ func (c *captureState) run() {
 				c.emitCancel(specSeq, "speech")
 				specLive = false
 			}
-			if u.policy.inVoice {
-				if speechAt.IsZero() {
-					speechAt = pkt.at
-				}
-			}
 			if d := classify(at); d.stops() {
 				if d.discards() {
 					c.emitCancel(specSeq, "noise")
-				} else if probeText != "" && probeN == len(u.pcm) {
-					c.commit(u, probeText, probeN, speechAt, specSeq, specLive, specCount)
 				} else {
-					start := time.Now()
-					text, _ := c.t.transcribe(c.ctx, u.clip(), false)
-					c.commitText(text, u, speechAt, specSeq, specLive, specCount, time.Since(start))
+					c.commit(u, probeText, probeText != "" && probeAt >= u.policy.lastVoicedAt, speechAt, specSeq, specLive, specCount)
 				}
 				return
 			}
@@ -392,9 +387,7 @@ func (c *captureState) run() {
 				if d.discards() {
 					c.emitCancel(specSeq, "noise")
 				} else {
-					start := time.Now()
-					text, _ := c.t.transcribe(c.ctx, u.clip(), false)
-					c.commitText(text, u, speechAt, specSeq, specLive, specCount, time.Since(start))
+					c.commit(u, probeText, probeText != "" && probeAt >= u.policy.lastVoicedAt, speechAt, specSeq, specLive, specCount)
 				}
 				return
 			}
@@ -410,13 +403,19 @@ func (c *captureState) transcribeCommit(u *utterance) string {
 	return text
 }
 
-func (c *captureState) commit(u *utterance, cached string, cachedN int, speechAt time.Time, seq uint64, spec bool, specs int) {
+func (c *captureState) commit(u *utterance, cached string, reuse bool, speechAt time.Time, seq uint64, spec bool, specs int) {
 	text := cached
 	var stt time.Duration
-	if cachedN != len(u.pcm) || text == "" {
+	if !reuse || text == "" {
 		start := time.Now()
 		text = c.transcribeCommit(u)
 		stt = time.Since(start)
+	}
+	if c.ctx.Err() != nil {
+		if cancelReason(c.reason.Load()) == cancelUser {
+			c.emitCancel(seq, "user")
+		}
+		return
 	}
 	c.commitText(text, u, speechAt, seq, spec, specs, stt)
 }
@@ -563,32 +562,41 @@ func (c *captureState) finish() {
 
 func (c *captureState) runDevice() {
 	var pcm []byte
-	var progressAt time.Time
 	start := time.Now()
+	limit := time.Duration(c.seconds) * time.Second
+	deadline := time.NewTimer(limit)
+	defer deadline.Stop()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 	c.t.deps.e.emit("capture.progress", map[string]any{
 		"terminal_id": c.t.info.id, "capture_id": c.captureID, "remaining_s": c.seconds,
 	})
 	for {
 		select {
 		case <-c.ctx.Done():
+			if cancelReason(c.reason.Load()) != cancelSupersede {
+				c.writeWAV(pcm)
+			}
 			return
+		case <-deadline.C:
+			c.writeWAV(pcm)
+			return
+		case <-ticker.C:
+			remaining := c.seconds - int(time.Since(start).Seconds())
+			c.t.deps.e.emit("capture.progress", map[string]any{
+				"terminal_id": c.t.info.id, "capture_id": c.captureID, "remaining_s": max(0, remaining),
+			})
 		case pkt := <-c.packets:
 			pcm = append(pcm, pkt.pcm...)
 			c.putSlot(pkt.pcm)
-			if elapsed := time.Since(start); elapsed >= time.Duration(c.seconds)*time.Second {
+			if time.Since(start) >= limit {
 				c.writeWAV(pcm)
 				return
 			}
-			if time.Since(progressAt) >= time.Second {
-				progressAt = time.Now()
-				remaining := c.seconds - int(time.Since(start).Seconds())
-				c.t.deps.e.emit("capture.progress", map[string]any{
-					"terminal_id": c.t.info.id, "capture_id": c.captureID, "remaining_s": max(0, remaining),
-				})
-			}
 		case reason := <-c.cancelCh:
-			_ = reason
-			c.writeWAV(pcm)
+			if reason != cancelSupersede {
+				c.writeWAV(pcm)
+			}
 			return
 		}
 	}

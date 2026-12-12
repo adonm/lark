@@ -56,9 +56,10 @@ type Edge struct {
 	terminalsMu sync.RWMutex
 	terminals   map[string]*Terminal
 
-	assetMu sync.Mutex
-	assets  map[string]*assetEntry
-	cache   *clipCache
+	assetMu    sync.Mutex
+	assets     map[string]*assetEntry
+	assetOrder []string
+	cache      *clipCache
 
 	brainMu sync.RWMutex
 	brains  map[*ipcClient]struct{}
@@ -215,11 +216,28 @@ func (e *Edge) install(t *Terminal) *Terminal {
 
 func (e *Edge) unregister(t *Terminal) {
 	e.terminalsMu.Lock()
-	if e.terminals[t.info.id] == t {
+	removed := e.terminals[t.info.id] == t
+	if removed {
 		delete(e.terminals, t.info.id)
 	}
 	e.terminalsMu.Unlock()
-	e.emit("terminal.disconnected", map[string]any{"terminal_id": t.info.id})
+	if removed && !t.life.replaced.Load() {
+		t.emitDisconnected()
+	}
+}
+
+func (e *Edge) evictAsset(dir string) {
+	e.assetMu.Lock()
+	if _, ok := e.assets[dir]; ok {
+		delete(e.assets, dir)
+		for i, k := range e.assetOrder {
+			if k == dir {
+				e.assetOrder = append(e.assetOrder[:i], e.assetOrder[i+1:]...)
+				break
+			}
+		}
+	}
+	e.assetMu.Unlock()
 }
 
 func (e *Edge) clipCache() *clipCache { return e.cache }

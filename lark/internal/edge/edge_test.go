@@ -3,6 +3,7 @@ package edge
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"image"
@@ -177,6 +178,7 @@ type hardware struct {
 	br    *bufio.Reader
 	ssrc  uint32
 	seq   uint16
+	revLo uint16
 	port  uint16
 	addr  *net.UDPAddr
 	token [proto.ResumeTokenLen]byte
@@ -263,6 +265,9 @@ func (h *hardware) read(typ uint8) (uint8, []byte) {
 			_, _ = h.conn.Write(proto.Pack(proto.MsgPong, 0, payload))
 			continue
 		}
+		if msgType == proto.MsgFrame && len(payload) >= 12 {
+			h.revLo = binary.LittleEndian.Uint16(payload[10:12])
+		}
 		if typ == 0 || msgType == typ {
 			return msgType, payload
 		}
@@ -273,7 +278,12 @@ func (h *hardware) read(typ uint8) (uint8, []byte) {
 
 func (h *hardware) tap(x, y int) {
 	h.t.Helper()
-	m := proto.ProtoPointer{Kind: proto.PtrTap, X: uint16(x), Y: uint16(y)}
+	h.tapRev(x, y, h.revLo)
+}
+
+func (h *hardware) tapRev(x, y int, revLo uint16) {
+	h.t.Helper()
+	m := proto.ProtoPointer{Kind: proto.PtrTap, X: uint16(x), Y: uint16(y), RevLo: revLo}
 	if _, err := h.conn.Write(proto.Pack(proto.MsgPointer, 0, m.Encode())); err != nil {
 		h.t.Fatal(err)
 	}

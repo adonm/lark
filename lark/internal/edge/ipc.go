@@ -93,6 +93,9 @@ func (c *ipcClient) send(msg map[string]any) {
 	case <-c.done:
 	default:
 		// A stalled brain must not stall hardware timing. Drop the event.
+		if c.e != nil && c.e.logf != nil {
+			c.e.logf("ipc: dropped message (type=%v id=%v)", msg["type"], msg["id"])
+		}
 	}
 }
 
@@ -185,7 +188,10 @@ func (s *ipcServer) accept() {
 	for {
 		conn, err := s.ln.Accept()
 		if err != nil {
-			if s.closed {
+			s.mu.Lock()
+			closed := s.closed
+			s.mu.Unlock()
+			if closed {
 				return
 			}
 			continue
@@ -231,11 +237,20 @@ func (s *ipcServer) writer(c *ipcClient) {
 	}
 }
 
+func (s *ipcServer) runAsync(fn func()) {
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		fn()
+	}()
+}
+
 func (s *ipcServer) reader(c *ipcClient) {
 	defer s.wg.Done()
 	defer func() {
 		s.e.removeBrain(c)
 		c.close()
+		c.write.Wait()
 		s.mu.Lock()
 		delete(s.conns, c)
 		s.mu.Unlock()
@@ -277,26 +292,33 @@ func (e *Edge) handleCommand(c *ipcClient, cmd ipcCommand) {
 			"models": e.models.snapshot(), "terminals": len(terms), "terminal_list": list,
 		})
 	case "stt.transcribe":
-		text, err := e.transcribeFile(cmd.Path)
-		if err != nil {
-			c.fail(cmd.ID, err)
-			return
-		}
-		c.reply(cmd.ID, map[string]any{"text": text})
+		e.runIPCAsync(func() {
+			text, err := e.transcribeFile(cmd.Path)
+			if err != nil {
+				c.fail(cmd.ID, err)
+				return
+			}
+			c.reply(cmd.ID, map[string]any{"text": text})
+		})
 	case "tts.wav":
-		path, err := e.synthesizeWAV(cmd.Voice, cmd.Text, cmd.OutPath)
-		if err != nil {
-			c.fail(cmd.ID, err)
-			return
-		}
-		c.reply(cmd.ID, map[string]any{"ok": true, "path": path})
+		e.runIPCAsync(func() {
+			path, err := e.synthesizeWAV(cmd.Voice, cmd.Text, cmd.OutPath)
+			if err != nil {
+				c.fail(cmd.ID, err)
+				return
+			}
+			c.reply(cmd.ID, map[string]any{"ok": true, "path": path})
+		})
 	case "portrait.normalize":
-		colors, err := normalizePortraitDir(cmd.Dir)
-		if err != nil {
-			c.fail(cmd.ID, err)
-			return
-		}
-		c.reply(cmd.ID, map[string]any{"ok": true, "colors": colors})
+		e.runIPCAsync(func() {
+			colors, err := normalizePortraitDir(cmd.Dir)
+			if err != nil {
+				c.fail(cmd.ID, err)
+				return
+			}
+			e.evictAsset(cmd.Dir)
+			c.reply(cmd.ID, map[string]any{"ok": true, "colors": colors})
+		})
 	default:
 		e.handleTerminalCommand(c, cmd)
 	}
@@ -349,17 +371,21 @@ func (e *Edge) handleTerminalCommand(c *ipcClient, cmd ipcCommand) {
 		c.reply(cmd.ID, map[string]any{"ok": true, "stream_id": id})
 	case "terminal.play_tune":
 		spec := audio.TuneSpec{Tempo: cmd.Tempo, Style: cmd.Style, Notes: cmd.Notes}
-		pcm, err := audio.SynthesizeTune(spec)
-		if err != nil {
-			c.fail(cmd.ID, err)
-			return
-		}
-		id := cmd.StreamID
-		if id == 0 {
-			id = e.nextStream()
-		}
-		t.event(evPlayTune, func(ev *termEvent) { ev.streamID, ev.data = id, pcm })
-		c.reply(cmd.ID, map[string]any{"ok": true, "stream_id": id})
+		streamID := cmd.StreamID
+		cmdID := cmd.ID
+		e.runIPCAsync(func() {
+			pcm, err := audio.SynthesizeTune(spec)
+			if err != nil {
+				c.fail(cmdID, err)
+				return
+			}
+			id := streamID
+			if id == 0 {
+				id = e.nextStream()
+			}
+			t.event(evPlayTune, func(ev *termEvent) { ev.streamID, ev.data = id, pcm })
+			c.reply(cmdID, map[string]any{"ok": true, "stream_id": id})
+		})
 	case "terminal.power":
 		t.event(evPower, func(ev *termEvent) { ev.c = &cmd })
 	case "terminal.volume":
@@ -373,16 +399,24 @@ func (e *Edge) handleTerminalCommand(c *ipcClient, cmd ipcCommand) {
 	case "terminal.hits":
 		reply := make(chan any, 1)
 		t.event(evHits, func(ev *termEvent) { ev.reply = reply })
-		select {
-		case v := <-reply:
-			if m, ok := v.(map[string]any); ok {
-				c.reply(cmd.ID, m)
-				return
+		cmdID := cmd.ID
+		e.runIPCAsync(func() {
+			timer := time.NewTimer(2 * time.Second)
+			defer timer.Stop()
+			select {
+			case v := <-reply:
+				if m, ok := v.(map[string]any); ok {
+					c.reply(cmdID, m)
+					return
+				}
+				c.fail(cmdID, errors.New("hits unavailable"))
+			case <-timer.C:
+				c.fail(cmdID, errors.New("hits timeout"))
+			case <-c.done:
+			case <-t.life.done:
+				c.fail(cmdID, errors.New("terminal closed"))
 			}
-			c.fail(cmd.ID, errors.New("hits unavailable"))
-		case <-time.After(2 * time.Second):
-			c.fail(cmd.ID, errors.New("hits timeout"))
-		}
+		})
 	case "capture.start":
 		if cmd.OutPath == "" || cmd.Seconds <= 0 {
 			c.fail(cmd.ID, errors.New("capture.start needs out_path and seconds"))
@@ -398,6 +432,14 @@ func (e *Edge) handleTerminalCommand(c *ipcClient, cmd ipcCommand) {
 	}
 }
 
+func (e *Edge) runIPCAsync(fn func()) {
+	if e.ipc != nil {
+		e.ipc.runAsync(fn)
+		return
+	}
+	go fn()
+}
+
 func (e *Edge) synthesizeWAV(voiceID, text, outPath string) (string, error) {
 	if text == "" || outPath == "" {
 		return "", errors.New("tts.wav needs text and out_path")
@@ -410,7 +452,7 @@ func (e *Edge) synthesizeWAV(voiceID, text, outPath string) (string, error) {
 	if voice.ID == "" {
 		voice = audio.ByID(audio.HeartVoice)
 	}
-	raw, rate := tts.Generate(text, voice, func() bool { return true })
+	raw, rate := tts.Generate(text, voice, func() bool { return !e.closed.Load() })
 	pcm, err := audio.SynthPCM(raw, rate)
 	if err != nil {
 		return "", err
@@ -435,6 +477,13 @@ func (e *Edge) transcribeFile(path string) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	go func() {
+		select {
+		case <-e.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	return stt.Transcribe(ctx, pcm)
 }
 

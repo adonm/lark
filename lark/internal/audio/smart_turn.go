@@ -388,20 +388,33 @@ func (m *whisperMel) fft400Power() {
 	}
 }
 
+var fft16Perm = [16]int{0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15}
+
+var fft16Twiddle = func() [15]complex128 {
+	var tw [15]complex128
+	for size := 2; size <= 16; size <<= 1 {
+		half := size >> 1
+		step := -2.0 * math.Pi / float64(size)
+		for k := range half {
+			tw[half-1+k] = cmplx.Rect(1, step*float64(k))
+		}
+	}
+	return tw
+}()
+
 func fft16InPlace(x *[16]complex128) {
 	// Bit-reversed permutation for 16 elements.
-	perm := [16]int{0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15}
 	var tmp [16]complex128
-	for i, p := range perm {
+	for i, p := range fft16Perm {
 		tmp[i] = x[p]
 	}
 	*x = tmp
 	for size := 2; size <= 16; size <<= 1 {
 		half := size >> 1
-		step := -2.0 * math.Pi / float64(size)
+		base := half - 1
 		for start := 0; start < 16; start += size {
 			for k := range half {
-				w := cmplx.Rect(1, step*float64(k))
+				w := fft16Twiddle[base+k]
 				t := w * x[start+k+half]
 				u := x[start+k]
 				x[start+k] = u + t

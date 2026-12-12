@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"sync"
@@ -13,7 +14,7 @@ import (
 const (
 	pcmPacket      = 4 << 10
 	ttsPrefill     = 250 * time.Millisecond
-	ttsPrefillByte = sampleRate * 2 * int(ttsPrefill/time.Second)
+	ttsPrefillByte = sampleRate * 2 * int(ttsPrefill) / int(time.Second)
 )
 
 // clipCache is a bounded LRU of synthesized PCM keyed by voice and text.
@@ -58,8 +59,16 @@ func (c *clipCache) Put(key string, pcm []byte, pinned bool) {
 	defer c.mu.Unlock()
 	if el := c.items[key]; el != nil {
 		e := el.Value.(*clipEntry)
+		c.size += len(pcm) - len(e.pcm)
 		e.pcm, e.pinned = pcm, e.pinned || pinned
 		c.order.MoveToFront(el)
+		for c.size > c.max {
+			victim := c.oldestUnpinned()
+			if victim == nil || victim == el {
+				break
+			}
+			c.remove(victim)
+		}
 		return
 	}
 	el := c.order.PushFront(&clipEntry{key: key, pcm: pcm, pinned: pinned})
@@ -168,14 +177,24 @@ func (s *ttsStream) wake() {
 func (s *ttsStream) cancel() { s.stop() }
 
 func (s *ttsStream) run() {
-	defer close(s.done)
+	completed := false
+	defer func() {
+		close(s.done)
+		if !completed {
+			s.t.event(evTTSStreamDone, func(ev *termEvent) {
+				ev.tts = s
+				ev.aborted = true
+			})
+		}
+	}()
 	var scratch []float32
 	pending := make([]byte, 0, ttsPrefillByte+2*pcmPacket)
 	sent := false
 	flush := func() bool {
 		for len(pending) > 0 {
 			n := min(pcmPacket, len(pending))
-			if !s.t.pcm(pending[:n]) {
+			chunk := bytes.Clone(pending[:n])
+			if !s.t.pcmBlocking(s.ctx, chunk) {
 				s.stop()
 				return false
 			}
@@ -225,6 +244,7 @@ func (s *ttsStream) run() {
 				if !flush() {
 					return
 				}
+				completed = true
 				s.t.event(evTTSStreamDone, func(ev *termEvent) { ev.tts = s })
 				return
 			}
@@ -349,10 +369,13 @@ func (t *Terminal) speakStart(ev termEvent) {
 }
 
 func (t *Terminal) playEphemeral(voiceID, text string, pinned bool) {
+	t.stopAudio(true)
 	voice := t.voice(voiceID)
 	id := t.deps.e.nextStream()
-	s := newTTSStream(t, id, voice)
 	if pcm, ok := t.cache.Get(clipKey(voice.ID, text)); ok && len(pcm) > 0 {
+		t.playback.awaitAck = id
+		t.playback.awaitPCM = false
+		t.screen.mode = modeSpeaking
 		t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpStart, AudioID: id}.Encode())
 		for len(pcm) > 0 {
 			n := min(pcmPacket, len(pcm))
@@ -360,32 +383,51 @@ func (t *Terminal) playEphemeral(voiceID, text string, pinned bool) {
 			pcm = pcm[n:]
 		}
 		t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpEnd, AudioID: id}.Encode())
-		t.playback.awaitAck = id
 		return
 	}
+	s := newTTSStream(t, id, voice)
+	s.started = true
 	t.playback.tts = s
 	t.playback.awaitAck = 0
+	t.playback.awaitPCM = false
 	t.screen.mode = modeSpeaking
 	t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpStart, AudioID: id}.Encode())
 	go func() {
+		completed := false
+		defer func() {
+			close(s.done)
+			if !completed {
+				s.t.event(evTTSStreamDone, func(ev *termEvent) {
+					ev.tts = s
+					ev.aborted = true
+				})
+			}
+		}()
 		var scratch []float32
 		pcm := s.synthesize(&scratch, text, func([]byte) bool { return true })
+		if s.ctx.Err() != nil {
+			return
+		}
 		if len(pcm) > 0 {
 			t.cache.Put(clipKey(voice.ID, text), pcm, pinned)
-			s.pendingSend(pcm)
+			if !s.pendingSend(pcm) {
+				return
+			}
 		}
+		completed = true
 		s.eventDone()
 	}()
 }
 
-func (s *ttsStream) pendingSend(pcm []byte) {
+func (s *ttsStream) pendingSend(pcm []byte) bool {
 	for len(pcm) > 0 {
 		n := min(pcmPacket, len(pcm))
-		if !s.t.pcm(pcm[:n]) {
-			return
+		if !s.t.pcmBlocking(s.ctx, pcm[:n]) {
+			return false
 		}
 		pcm = pcm[n:]
 	}
+	return true
 }
 
 func (s *ttsStream) eventDone() {
@@ -427,7 +469,16 @@ func (t *Terminal) startPCMStream(id uint64, produce func(context.Context) <-cha
 }
 
 func (s *pcmStream) run(chunks <-chan []byte) {
-	defer close(s.done)
+	completed := false
+	defer func() {
+		close(s.done)
+		if !completed {
+			s.t.event(evPCMStreamDone, func(ev *termEvent) {
+				ev.pcmPlay = s
+				ev.aborted = true
+			})
+		}
+	}()
 	const lead = 200 * time.Millisecond
 	started := time.Now()
 	sent := 0
@@ -437,6 +488,7 @@ func (s *pcmStream) run(chunks <-chan []byte) {
 			return
 		case chunk, ok := <-chunks:
 			if !ok {
+				completed = true
 				s.t.event(evPCMStreamDone, func(ev *termEvent) { ev.pcmPlay = s })
 				return
 			}
@@ -450,7 +502,7 @@ func (s *pcmStream) run(chunks <-chan []byte) {
 				case <-timer.C:
 				}
 			}
-			if !s.t.pcm(chunk) {
+			if !s.t.pcmBlocking(s.ctx, chunk) {
 				s.cancel()
 				return
 			}
@@ -527,9 +579,22 @@ func (t *Terminal) handleAck(m proto.ProtoTTSAck) {
 			return
 		}
 		// A rejected start (or an interrupted stream) still reports its id.
-		// Never retry; one line is enough to explain a silent turn.
+		// Never retry; settle the active speech stream so the terminal returns
+		// to idle and the brain receives playback.done.
 		if m.Aborted != 0 && t.playback.tts != nil && m.AudioID == t.playback.tts.id {
 			t.logf("tts: stream %d aborted before its end (awaiting %d)", m.AudioID, t.playback.awaitAck)
+			t.playback.tts.cancel()
+			t.playback.tts = nil
+			t.playback.awaitAck, t.playback.awaitPCM = 0, false
+			if t.screen.mode == modeSpeaking {
+				t.screen.mode = modeIdle
+			}
+			if held := t.playback.heldDone; held != 0 {
+				t.playback.heldDone = 0
+				t.emitPlaybackDone(held, true)
+			}
+			t.emitPlaybackDone(m.AudioID, true)
+			return
 		}
 		return
 	}
@@ -573,7 +638,11 @@ func (t *Terminal) handleAck(m proto.ProtoTTSAck) {
 }
 
 func (t *Terminal) stopAudio(aborted bool) {
+	var ttsID uint64
 	if t.playback.tts != nil {
+		if t.playback.tts.started {
+			ttsID = t.playback.tts.id
+		}
 		t.playback.tts.cancel()
 		t.playback.tts = nil
 	}
@@ -586,6 +655,10 @@ func (t *Terminal) stopAudio(aborted bool) {
 	id := t.playback.awaitAck
 	t.playback.awaitAck, t.playback.awaitPCM = 0, false
 	t.screen.mode = modeIdle
+	if ttsID != 0 {
+		t.ctrl(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpStop, AudioID: ttsID}.Encode())
+		t.emitPlaybackDone(ttsID, aborted)
+	}
 	if pcmID != 0 {
 		t.ctrl(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpStop, AudioID: pcmID}.Encode())
 		t.emitPlaybackDone(pcmID, aborted)

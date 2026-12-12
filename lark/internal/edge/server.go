@@ -2,6 +2,7 @@ package edge
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
@@ -49,6 +50,7 @@ type nativeConn struct {
 	reason   string
 
 	closed  atomic.Bool
+	done    chan struct{}
 	writeWG sync.WaitGroup
 }
 
@@ -94,6 +96,20 @@ func (c *nativeConn) enqueuePCM(payload []byte) bool {
 		return true
 	default:
 		c.drops.Add(1)
+		return false
+	}
+}
+
+func (c *nativeConn) enqueuePCMBlocking(ctx context.Context, payload []byte) bool {
+	if c.closed.Load() {
+		return false
+	}
+	select {
+	case c.pcmOut <- outMsg{proto.MsgTTSPCM, payload}:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-c.done:
 		return false
 	}
 }
@@ -179,14 +195,34 @@ func (c *nativeConn) writeMsg(msg outMsg) error {
 	return err
 }
 
+func (c *nativeConn) sendPing() error {
+	var ts [4]byte
+	binary.LittleEndian.PutUint32(ts[:], uint32(time.Now().UnixMilli()))
+	return c.writePacket(proto.MsgPing, ts[:])
+}
+
 func (c *nativeConn) writeLoop() {
 	defer c.writeWG.Done()
 	defer c.close()
 	ping := time.NewTimer(c.t.pingInterval())
 	defer ping.Stop()
 	for {
-		if c.t.isClosed() {
+		if c.closed.Load() || c.t.isClosed() {
 			return
+		}
+		select {
+		case <-c.done:
+			return
+		case <-c.t.life.done:
+			return
+		case <-ping.C:
+			if err := c.sendPing(); err != nil {
+				c.setReason("ping: " + err.Error())
+				return
+			}
+			ping.Reset(c.t.pingInterval())
+			continue
+		default:
 		}
 		if msg, isPCM, ok := c.nextMsg(); ok {
 			if err := c.writeMsg(msg); err != nil {
@@ -204,6 +240,8 @@ func (c *nativeConn) writeLoop() {
 			continue
 		}
 		select {
+		case <-c.done:
+			return
 		case <-c.t.life.done:
 			return
 		case msg := <-c.ctrlOut:
@@ -218,9 +256,7 @@ func (c *nativeConn) writeLoop() {
 			}
 		case <-c.frameNotify:
 		case <-ping.C:
-			var ts [4]byte
-			binary.LittleEndian.PutUint32(ts[:], uint32(time.Now().UnixMilli()))
-			if err := c.writePacket(proto.MsgPing, ts[:]); err != nil {
+			if err := c.sendPing(); err != nil {
 				c.setReason("ping: " + err.Error())
 				return
 			}
@@ -233,18 +269,25 @@ func (c *nativeConn) close() {
 	if c.closed.Swap(true) {
 		return
 	}
-	_ = c.conn.Close()
+	if c.done != nil {
+		close(c.done)
+	}
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
 	if frame, ok := c.takeFrame(); ok {
 		c.releaseFrame(frame.payload)
 	}
-	c.t.detach(c)
-	last := "-"
-	if v := c.lastMsg.Load(); v != 0 {
-		last = msgName(uint8(v - 1))
+	if c.t != nil {
+		c.t.detach(c)
+		last := "-"
+		if v := c.lastMsg.Load(); v != 0 {
+			last = msgName(uint8(v - 1))
+		}
+		c.t.logf("terminal.disconnected id=%s ip=%s reason=%s last_msg=%s duration=%s reconnects=%d",
+			c.t.info.id, c.remoteIP, c.sessionReason(), last, time.Since(c.started).Round(time.Millisecond),
+			c.t.reconnects())
 	}
-	c.t.logf("terminal.disconnected id=%s ip=%s reason=%s last_msg=%s duration=%s reconnects=%d",
-		c.t.info.id, c.remoteIP, c.sessionReason(), last, time.Since(c.started).Round(time.Millisecond),
-		c.t.reconnects())
 }
 
 func msgName(msgType uint8) string {
@@ -284,9 +327,10 @@ type terminalServer struct {
 	known      map[string]bool
 	reconnects map[string]uint64
 
-	closed  atomic.Bool
-	wg      sync.WaitGroup
-	udpPort uint16
+	closed       atomic.Bool
+	wg           sync.WaitGroup
+	handshakeSem chan struct{}
+	udpPort      uint16
 }
 
 func (s *terminalServer) trackConnect(id string, resume bool) uint64 {
@@ -329,9 +373,10 @@ func newTerminalServer(e *Edge, addr string) (*terminalServer, error) {
 	_ = udp.SetWriteBuffer(256 << 10)
 	s := &terminalServer{
 		e: e, tcp: tcp, udp: udp,
-		known:      make(map[string]bool),
-		reconnects: make(map[string]uint64),
-		udpPort:    uint16(udp.LocalAddr().(*net.UDPAddr).Port),
+		known:        make(map[string]bool),
+		reconnects:   make(map[string]uint64),
+		handshakeSem: make(chan struct{}, 32),
+		udpPort:      uint16(udp.LocalAddr().(*net.UDPAddr).Port),
 	}
 	return s, nil
 }
@@ -365,6 +410,13 @@ func (s *terminalServer) acceptLoop() {
 			}
 			continue
 		}
+		select {
+		case s.handshakeSem <- struct{}{}:
+		default:
+			s.e.logf("terminal.reject remote=%s reason=busy msg=handshake limit reached", conn.RemoteAddr())
+			_ = conn.Close()
+			continue
+		}
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
@@ -380,11 +432,20 @@ func tuneTCP(conn net.Conn) {
 		_ = tc.SetKeepAlivePeriod(15 * time.Second)
 		_ = tc.SetReadBuffer(128 << 10)
 		_ = tc.SetWriteBuffer(128 << 10)
+		setTCPUserTimeout(tc, 25*time.Second)
 	}
 }
 
 func (s *terminalServer) serve(conn net.Conn) {
 	defer conn.Close()
+	handshakeHeld := true
+	releaseHandshake := func() {
+		if handshakeHeld {
+			handshakeHeld = false
+			<-s.handshakeSem
+		}
+	}
+	defer releaseHandshake()
 	tuneTCP(conn)
 	br := bufio.NewReaderSize(conn, 16<<10)
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -406,15 +467,15 @@ func (s *terminalServer) serve(conn net.Conn) {
 	case proto.MsgHello:
 		hello, ok := proto.DecodeTerminalHello(payload)
 		if !ok {
-			writeReject(conn, proto.RejectBadCaps, "invalid hello")
+			s.writeReject(conn, proto.RejectBadCaps, "invalid hello")
 			return
 		}
 		if hello.ProtoVersion != proto.ProtoVersion1 {
-			writeReject(conn, proto.RejectBadVersion, "protocol version mismatch")
+			s.writeReject(conn, proto.RejectBadVersion, "protocol version mismatch")
 			return
 		}
 		if s.e.cfg.Token == "" || subtle.ConstantTimeCompare([]byte(hello.Token), []byte(s.e.cfg.Token)) != 1 {
-			writeReject(conn, proto.RejectBadToken, "invalid token")
+			s.writeReject(conn, proto.RejectBadToken, "invalid token")
 			return
 		}
 		reconnects = s.trackConnect(hello.TerminalID, false)
@@ -422,29 +483,29 @@ func (s *terminalServer) serve(conn net.Conn) {
 	case proto.MsgResume:
 		resume, ok := proto.DecodeTerminalResume(payload)
 		if !ok {
-			writeReject(conn, proto.RejectUnknownTerminal, "invalid resume")
+			s.writeReject(conn, proto.RejectUnknownTerminal, "invalid resume")
 			return
 		}
 		if resume.ProtoVersion != proto.ProtoVersion1 {
-			writeReject(conn, proto.RejectBadVersion, "protocol version mismatch")
+			s.writeReject(conn, proto.RejectBadVersion, "protocol version mismatch")
 			return
 		}
 		t = s.e.Terminal(resume.TerminalID)
 		if t == nil {
-			writeReject(conn, proto.RejectUnknownTerminal, "unknown terminal")
+			s.writeReject(conn, proto.RejectUnknownTerminal, "unknown terminal")
 			return
 		}
 		if subtle.ConstantTimeCompare(resume.ResumeToken[:], t.info.token[:]) != 1 {
 			// UNKNOWN_TERMINAL makes firmware discard its token and send a
 			// fresh, token-authenticated HELLO. The live or warm session is
 			// left untouched.
-			writeReject(conn, proto.RejectUnknownTerminal, "invalid resume token")
+			s.writeReject(conn, proto.RejectUnknownTerminal, "invalid resume token")
 			return
 		}
 		reconnects = s.trackConnect(resume.TerminalID, true)
 		isResume = true
 	default:
-		writeReject(conn, proto.RejectBadVersion, "expected hello or resume")
+		s.writeReject(conn, proto.RejectBadVersion, "expected hello or resume")
 		return
 	}
 
@@ -454,6 +515,7 @@ func (s *terminalServer) serve(conn net.Conn) {
 		ctrlOut:     make(chan outMsg, 64),
 		pcmOut:      make(chan outMsg, 192),
 		frameNotify: make(chan struct{}, 1),
+		done:        make(chan struct{}),
 	}
 	if !isResume {
 		t.conn.mu.Lock()
@@ -471,7 +533,11 @@ func (s *terminalServer) serve(conn net.Conn) {
 		}
 		t.start(nc, s)
 		s.addPeer(ssrc, t)
-		_ = nc.writePacket(proto.MsgWelcome, t.welcomePayload(s.udpPort))
+		if err := nc.writePacket(proto.MsgWelcome, t.welcomePayload(s.udpPort)); err != nil {
+			nc.setReason("welcome: " + err.Error())
+			nc.close()
+			return
+		}
 		nc.t.touch()
 		s.e.logf("terminal.connected id=%s ip=%s board=%s fw=%s reconnects=%d",
 			t.info.id, remoteIP, t.info.board, t.info.firmware, reconnects)
@@ -487,25 +553,32 @@ func (s *terminalServer) serve(conn net.Conn) {
 		}
 		s.addPeer(ssrc, t)
 		t.attach(nc)
-		_ = nc.writePacket(proto.MsgWelcome, t.welcomePayload(s.udpPort))
+		if err := nc.writePacket(proto.MsgWelcome, t.welcomePayload(s.udpPort)); err != nil {
+			nc.setReason("welcome: " + err.Error())
+			nc.close()
+			return
+		}
 		s.e.logf("terminal.connected id=%s ip=%s board=%s fw=%s reconnects=%d resume=true",
 			t.info.id, remoteIP, t.info.board, t.info.firmware, reconnects)
 	}
+	releaseHandshake()
 
 	nc.writeWG.Add(1)
 	go nc.writeLoop()
+	defer func() {
+		nc.close()
+		nc.writeWG.Wait()
+	}()
 
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(75 * time.Second))
 		msgType, _, payload, err := proto.ReadFrame(br)
 		if err != nil {
 			nc.setReason(disconnectReason(err, t))
-			nc.close()
 			return
 		}
 		if t.isClosed() {
 			nc.setReason("replaced")
-			nc.close()
 			return
 		}
 		nc.noteMsg(msgType)
@@ -627,7 +700,8 @@ func (c *nativeConn) acceptRTP(seq uint16) bool {
 	}
 }
 
-func writeReject(conn net.Conn, reason uint8, msg string) {
+func (s *terminalServer) writeReject(conn net.Conn, reason uint8, msg string) {
+	s.e.logf("terminal.reject remote=%s reason=%d msg=%s", conn.RemoteAddr(), reason, msg)
 	p := proto.ProtoReject{Reason: reason, Message: msg}.Encode()
 	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	_, _ = conn.Write(proto.Pack(proto.MsgReject, 0, p))

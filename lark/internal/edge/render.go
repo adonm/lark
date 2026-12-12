@@ -2,6 +2,7 @@ package edge
 
 import (
 	"image"
+	"strconv"
 	"time"
 
 	"lark/internal/audio"
@@ -117,7 +118,12 @@ func (t *Terminal) renderWorker() {
 		case <-t.life.done:
 			return
 		case job := <-t.life.jobs:
-			img, hits, actions, err := t.draw(job.screen, job.mode)
+			full := job.full || t.screen.needFull.Swap(false)
+			if full {
+				bufs.valid = false
+			}
+			grade := pixel.GradeAt(time.Now(), time.Local)
+			img, hits, actions, err := t.draw(job.screen, job.mode, grade)
 			if err != nil || img == nil {
 				if err != nil {
 					t.logf("lark-edge: render %s: %v", t.info.id, err)
@@ -127,22 +133,25 @@ func (t *Terminal) renderWorker() {
 			b := img.Bounds()
 			w, h := b.Dx(), b.Dy()
 			fb := bufs.scratch(w, h)
+			pix := img.Pix
+			stride := img.Stride
 			for y := 0; y < h; y++ {
+				row := pix[y*stride : y*stride+w*4]
+				fbRow := fb[y*w : y*w+w]
 				for x := 0; x < w; x++ {
-					c := img.RGBAAt(b.Min.X+x, b.Min.Y+y)
-					fb[y*w+x] = pixel.Pack565(c.R, c.G, c.B)
+					o := x * 4
+					fbRow[x] = pixel.Pack565(row[o], row[o+1], row[o+2])
 				}
 			}
-			grade := pixel.GradeAt(time.Now(), time.Local)
-			rev++
 			rect := pixel.DirtyRect(bufs.front, fb, w, h)
-			if job.full || !bufs.valid {
+			if full || !bufs.valid {
 				rect = image.Rect(0, 0, w, h)
 			}
 			if rect.Empty() && grade == prevGrade {
 				pixel.ReleaseImage(img)
 				continue
 			}
+			rev++
 			if rect.Empty() {
 				rect = image.Rect(0, 0, 1, 1)
 			}
@@ -150,7 +159,7 @@ func (t *Terminal) renderWorker() {
 			if codecs == 0 {
 				codecs = pixel.CodecBitAll
 			}
-			if !job.full && bufs.valid {
+			if !full && bufs.valid {
 				codecs &^= 1 << 3 // JPEG is only worthwhile for whole scenes.
 			}
 			// Keep the rendered RGBA alive through encoding so JPEG can use it
@@ -171,7 +180,7 @@ func (t *Terminal) renderWorker() {
 	}
 }
 
-func (t *Terminal) draw(s Screen, mode terminalMode) (*image.RGBA, []pixel.HitBox, map[string]pixel.Action, error) {
+func (t *Terminal) draw(s Screen, mode terminalMode, grade pixel.GradeKey) (*image.RGBA, []pixel.HitBox, map[string]pixel.Action, error) {
 	spec := pixel.SpecForGeometry(t.info.width, t.info.height, t.info.shape)
 	bg, poses, th := t.assets(s.PortraitDir)
 	status := s.Status
@@ -180,7 +189,7 @@ func (t *Terminal) draw(s Screen, mode terminalMode) (*image.RGBA, []pixel.HitBo
 	}
 	switch s.Kind {
 	case "home", "caption", "":
-		img := pixel.RenderHome(spec, bg, poses[poseFor(status)], pixel.GradeAt(time.Now(), time.Local), statusIcon(status), s.Caption)
+		img := pixel.RenderHome(spec, bg, poses[poseFor(status)], grade, statusIcon(status), s.Caption)
 		hits, actions := homeHits(spec, status)
 		return img, hits, actions, nil
 	case "menu":
@@ -198,17 +207,19 @@ func (t *Terminal) draw(s Screen, mode terminalMode) (*image.RGBA, []pixel.HitBo
 		img, hits, actions := pixel.RenderListWithHits(spec, s.Title, items, "Nothing here", s.Page, th, th.Accent2)
 		return img, hits, actions, nil
 	case "reader":
-		choices := make([]string, 0, len(s.Choices))
-		for _, c := range s.Choices {
-			choices = append(choices, c.Label)
-		}
-		img, hits, actions, _ := pixel.RenderStoryReaderWithHits(spec, s.Title, s.Body, choices, false, s.Page, bg, poses[poseFor(status)], th)
+		choices := make([]pixel.StoryChoice, 0, len(s.Choices))
 		for i, c := range s.Choices {
 			id := c.ID
 			if id == "" {
-				id = "choice-" + string(rune('0'+i))
+				id = "choice-" + strconv.Itoa(i)
 			}
-			actions[id] = pixel.Action{Kind: "choice", Value: c.Value}
+			choices = append(choices, pixel.StoryChoice{ID: id, Label: c.Label, Value: c.Value})
+		}
+		img, hits, actions, _ := pixel.RenderStoryReaderWithHits(spec, s.Title, s.Body, choices, false, s.Page, bg, poses[poseFor(status)], th)
+		for _, c := range choices {
+			if _, ok := actions[c.ID]; ok {
+				actions[c.ID] = pixel.Action{Kind: "choice", Value: c.Value}
+			}
 		}
 		return img, hits, actions, nil
 	case "detail":
@@ -240,8 +251,10 @@ func (t *Terminal) draw(s Screen, mode terminalMode) (*image.RGBA, []pixel.HitBo
 		img, hits, actions := pixel.RenderStatsWithHits(spec, rows, th)
 		return img, hits, actions, nil
 	}
-	return pixel.RenderHome(spec, bg, poses[poseFor(status)], pixel.GradeAt(time.Now(), time.Local), statusIcon(status), s.Caption), nil, nil, nil
+	return pixel.RenderHome(spec, bg, poses[poseFor(status)], grade, statusIcon(status), s.Caption), nil, nil, nil
 }
+
+const maxAssetEntries = 32
 
 func (t *Terminal) assets(dir string) (*image.RGBA, [4]*image.RGBA, pixel.Theme) {
 	if dir == "" {
@@ -266,6 +279,14 @@ func (t *Terminal) assets(dir string) (*image.RGBA, [4]*image.RGBA, pixel.Theme)
 	e.assetMu.Lock()
 	if e.assets == nil {
 		e.assets = make(map[string]*assetEntry)
+	}
+	if _, exists := e.assets[dir]; !exists {
+		for len(e.assets) >= maxAssetEntries && len(e.assetOrder) > 0 {
+			old := e.assetOrder[0]
+			e.assetOrder = e.assetOrder[1:]
+			delete(e.assets, old)
+		}
+		e.assetOrder = append(e.assetOrder, dir)
 	}
 	e.assets[dir] = a
 	e.assetMu.Unlock()

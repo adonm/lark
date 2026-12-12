@@ -43,24 +43,93 @@ const (
 // sileroVAD consumes fixed 512-sample windows at 16 kHz. Detectors are pooled;
 // Reset clears segment history on hand-out.
 type sileroVAD struct {
-	model  *sherpa.VoiceActivityDetector
-	path   string
-	window [sileroWindow]float32
-	n      int
-	voiced bool
+	model     *sherpa.VoiceActivityDetector
+	path      string
+	pool      *sileroVADPool
+	onDestroy func()
+	window    [sileroWindow]float32
+	n         int
+	voiced    bool
 }
 
-var sileroPool sync.Pool
+const sileroPoolCap = 4
+
+type sileroVADPool struct {
+	mu     sync.Mutex
+	closed bool
+	free   chan *sileroVAD
+}
+
+func newSileroVADPool(capacity int) *sileroVADPool {
+	return &sileroVADPool{free: make(chan *sileroVAD, capacity)}
+}
+
+func (p *sileroVADPool) get(path string) *sileroVAD {
+	for {
+		select {
+		case s := <-p.free:
+			if s.path == path {
+				if s.model != nil {
+					s.model.Reset()
+				}
+				s.n, s.voiced = 0, false
+				return s
+			}
+			s.destroy()
+		default:
+			return nil
+		}
+	}
+}
+
+func (p *sileroVADPool) put(s *sileroVAD) {
+	if s == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		s.destroy()
+		return
+	}
+	select {
+	case p.free <- s:
+		p.mu.Unlock()
+	default:
+		p.mu.Unlock()
+		s.destroy()
+	}
+}
+
+func (p *sileroVADPool) Close() {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	for {
+		select {
+		case s := <-p.free:
+			s.destroy()
+		default:
+			p.mu.Unlock()
+			return
+		}
+	}
+}
+
+var sileroPool = newSileroVADPool(sileroPoolCap)
 
 func newSileroVAD(path string) VAD {
-	if v := sileroPool.Get(); v != nil {
-		s := v.(*sileroVAD)
-		if s.path == path {
-			s.model.Reset()
-			s.n, s.voiced = 0, false
+	return newSileroVADFromPool(sileroPool, path)
+}
+
+func newSileroVADFromPool(pool *sileroVADPool, path string) VAD {
+	if pool != nil {
+		if s := pool.get(path); s != nil {
 			return s
 		}
-		s.destroy()
 	}
 	model := sherpa.NewVoiceActivityDetector(&sherpa.VadModelConfig{
 		SileroVad: sherpa.SileroVadModelConfig{
@@ -72,7 +141,7 @@ func newSileroVAD(path string) VAD {
 	if model == nil {
 		return nil
 	}
-	return &sileroVAD{model: model, path: path}
+	return &sileroVAD{model: model, path: path, pool: pool}
 }
 
 func (s *sileroVAD) Detect(pcm []byte) bool {
@@ -92,6 +161,11 @@ func (s *sileroVAD) Detect(pcm []byte) bool {
 }
 
 func (s *sileroVAD) destroy() {
+	if s.onDestroy != nil {
+		fn := s.onDestroy
+		s.onDestroy = nil
+		fn()
+	}
 	if s.model != nil {
 		sherpa.DeleteVoiceActivityDetector(s.model)
 		s.model = nil
@@ -99,12 +173,18 @@ func (s *sileroVAD) destroy() {
 }
 
 func (s *sileroVAD) Close() {
-	if s == nil || s.model == nil {
+	if s == nil || (s.model == nil && s.onDestroy == nil) {
 		return
 	}
-	s.model.Clear()
+	if s.model != nil {
+		s.model.Clear()
+	}
 	s.n, s.voiced = 0, false
-	sileroPool.Put(s)
+	if s.pool != nil {
+		s.pool.put(s)
+	} else {
+		s.destroy()
+	}
 }
 
 // energyVAD is the no-model fallback used only when Silero is unavailable.

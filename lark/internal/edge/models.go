@@ -53,17 +53,22 @@ const (
 // Models holds the loaded speech backends and their public state. Loading is
 // concurrent; the ready event carries a consistent snapshot.
 type Models struct {
-	mu    sync.RWMutex
-	stt   Transcriber
-	tts   Synthesizer
-	turn  TurnDetector
-	vad   VADFactory
-	state map[string]string
-	errs  map[string]string
+	mu      sync.RWMutex
+	stt     Transcriber
+	tts     Synthesizer
+	turn    TurnDetector
+	vad     VADFactory
+	vadPool *sileroVADPool
+	state   map[string]string
+	errs    map[string]string
 }
 
 func newModels() *Models {
-	m := &Models{state: make(map[string]string), errs: make(map[string]string)}
+	m := &Models{
+		vadPool: newSileroVADPool(sileroPoolCap),
+		state:   make(map[string]string),
+		errs:    make(map[string]string),
+	}
 	for _, name := range modelNames {
 		m.state[name] = "loading"
 	}
@@ -201,14 +206,15 @@ func (m *Models) load(name, dataDir string) error {
 		if err := checkSileroModel(path); err != nil {
 			return err
 		}
-		probe := newSileroVAD(path)
+		probe := newSileroVADFromPool(m.vadPool, path)
 		if probe == nil {
 			return fmt.Errorf("could not load Silero v5 model from %s", path)
 		}
 		probe.Close()
 		m.mu.Lock()
 		if m.vad == nil {
-			m.vad = func() VAD { return newSileroVAD(path) }
+			pool := m.vadPool
+			m.vad = func() VAD { return newSileroVADFromPool(pool, path) }
 		}
 		m.mu.Unlock()
 	default:
@@ -219,7 +225,7 @@ func (m *Models) load(name, dataDir string) error {
 
 func (m *Models) close() {
 	m.mu.Lock()
-	stt, tts, turn := m.stt, m.tts, m.turn
+	stt, tts, turn, vadPool := m.stt, m.tts, m.turn, m.vadPool
 	m.stt, m.tts, m.turn = nil, nil, nil
 	m.mu.Unlock()
 	if stt != nil {
@@ -230,6 +236,9 @@ func (m *Models) close() {
 	}
 	if turn != nil {
 		turn.Close()
+	}
+	if vadPool != nil {
+		vadPool.Close()
 	}
 }
 

@@ -9,12 +9,15 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -48,7 +51,8 @@ type otaStatus struct {
 }
 
 func runOTA(args []string) error {
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	stdout, stderr := io.Writer(os.Stdout), io.Writer(os.Stderr)
 	fs := flag.NewFlagSet("ota", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -81,8 +85,25 @@ func runOTA(args []string) error {
 		return err
 	}
 	baseURL := "http://" + host
-	client := &http.Client{Transport: &http.Transport{Proxy: nil}}
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second}
+	client := &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 nil,
+			DialContext:           dialer.DialContext,
+			ResponseHeaderTimeout: 60 * time.Second,
+			IdleConnTimeout:       30 * time.Second,
+		},
+	}
 	defer client.CloseIdleConnections()
+	pollClient := &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 nil,
+			DialContext:           (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
+			ResponseHeaderTimeout: 3 * time.Second,
+			DisableKeepAlives:     true,
+		},
+	}
+	defer pollClient.CloseIdleConnections()
 
 	before, _, err := fetchOTAStatus(ctx, client, baseURL+"/status", 5*time.Second)
 	if err != nil {
@@ -114,10 +135,10 @@ func runOTA(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := uploadOTAImage(ctx, client, baseURL+"/ota/upload", token, imagePath, size); err != nil {
+	if err := uploadOTAImage(ctx, client, baseURL+"/ota/upload", token, imagePath, size, stdout); err != nil {
 		return err
 	}
-	return waitOTAConfirm(ctx, client, baseURL+"/status", spec.boardName, before.RunningPartition, version, 60, time.Second, stdout)
+	return waitOTAConfirm(ctx, pollClient, baseURL+"/status", spec.boardName, before.RunningPartition, version, 60, time.Second, stdout)
 }
 
 func loadOTAToken() (string, error) {
@@ -139,7 +160,14 @@ func loadOTAToken() (string, error) {
 	defer f.Close()
 	s := bufio.NewScanner(f)
 	for s.Scan() {
-		key, raw, ok := strings.Cut(strings.TrimSpace(s.Text()), "=")
+		line := strings.TrimSpace(s.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "export") && len(line) > 6 && (line[6] == ' ' || line[6] == '\t') {
+			line = strings.TrimSpace(line[6:])
+		}
+		key, raw, ok := strings.Cut(line, "=")
 		if !ok || strings.TrimSpace(key) != "LARK_TOKEN" {
 			continue
 		}
@@ -231,15 +259,48 @@ func fetchOTAStatus(ctx context.Context, client *http.Client, url string, timeou
 	return status, bytes.TrimSpace(body), nil
 }
 
-func uploadOTAImage(ctx context.Context, client *http.Client, url, token, imagePath string, size int64) error {
+type otaProgressReader struct {
+	r      io.Reader
+	total  int64
+	read   int64
+	last   time.Time
+	lastN  int64
+	out    io.Writer
+	logged bool
+}
+
+func (p *otaProgressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 {
+		p.read += int64(n)
+		now := time.Now()
+		if p.out != nil && (p.read >= p.total || now.Sub(p.last) >= 2*time.Second || p.read-p.lastN >= 256<<10) {
+			p.last = now
+			p.lastN = p.read
+			p.logged = true
+			pct := 100.0
+			if p.total > 0 {
+				pct = 100 * float64(p.read) / float64(p.total)
+			}
+			fmt.Fprintf(p.out, "ota upload: %d/%d bytes (%.0f%%)\n", p.read, p.total, pct)
+		}
+	}
+	return n, err
+}
+
+func uploadOTAImage(ctx context.Context, client *http.Client, url, token, imagePath string, size int64, out io.Writer) error {
 	f, err := os.Open(imagePath)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	if out != nil {
+		fmt.Fprintf(out, "ota upload: %s (%d bytes)\n", filepath.Base(imagePath), size)
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, f)
+	bodyReader := &otaProgressReader{r: f, total: size, last: time.Now(), out: out}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, bodyReader)
 	if err != nil {
 		return err
 	}
@@ -259,23 +320,36 @@ func uploadOTAImage(ctx context.Context, client *http.Client, url, token, imageP
 }
 
 func waitOTAConfirm(ctx context.Context, client *http.Client, url, boardName, beforeSlot, version string, attempts int, interval time.Duration, stdout io.Writer) error {
+	var lastErr error
+	var lastRaw string
 	for range attempts {
 		status, raw, err := fetchOTAStatus(ctx, client, url, 2*time.Second)
-		if err == nil &&
-			status.Board == boardName &&
-			status.Firmware == version &&
-			status.Connected &&
-			!status.OTAPending &&
-			status.RunningPartition != beforeSlot &&
-			(status.RunningPartition == "ota_0" || status.RunningPartition == "ota_1") {
-			fmt.Fprintln(stdout, string(raw))
-			return nil
+		if err != nil {
+			lastErr = err
+		} else {
+			lastErr = nil
+			lastRaw = string(raw)
+			if status.Board == boardName &&
+				status.Firmware == version &&
+				status.Connected &&
+				!status.OTAPending &&
+				status.RunningPartition != beforeSlot &&
+				(status.RunningPartition == "ota_0" || status.RunningPartition == "ota_1") {
+				fmt.Fprintln(stdout, string(raw))
+				return nil
+			}
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(interval):
 		}
+	}
+	if lastRaw != "" {
+		return fmt.Errorf("device did not confirm firmware %s on a different OTA partition with a daemon connection (%s): last status: %s", version, url, lastRaw)
+	}
+	if lastErr != nil {
+		return fmt.Errorf("device did not confirm firmware %s on a different OTA partition with a daemon connection (%s): last error: %v", version, url, lastErr)
 	}
 	return fmt.Errorf("device did not confirm firmware %s on a different OTA partition with a daemon connection: %s", version, url)
 }

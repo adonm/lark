@@ -3,13 +3,15 @@ package audio
 import (
 	"encoding/binary"
 	"errors"
+	"io"
 	"math"
 	"os"
 )
 
 const (
-	SampleRate = 16000
-	MaxPCM     = 4 << 20
+	SampleRate      = 16000
+	MaxPCM          = 4 << 20
+	maxWAVFileBytes = 64 << 20
 )
 
 var (
@@ -229,9 +231,27 @@ func appendPCM(dst []byte, v float32) []byte {
 // It accepts 16-bit PCM at 16 kHz (the edge's capture format) and rejects
 // anything else rather than silently feeding the wrong rate to STT.
 func ReadWAVPCM(path string) ([]byte, error) {
-	raw, err := os.ReadFile(path)
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("WAV path must be a regular file")
+	}
+	if info.Size() > maxWAVFileBytes {
+		return nil, errors.New("WAV file too large")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxWAVFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxWAVFileBytes {
+		return nil, errors.New("WAV file too large")
 	}
 	if len(raw) < 44 || string(raw[0:4]) != "RIFF" || string(raw[8:12]) != "WAVE" {
 		return nil, errors.New("not a WAV file")

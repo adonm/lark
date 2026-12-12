@@ -211,6 +211,8 @@ func segmentedDownload(ctx context.Context, client *http.Client, url, dest strin
 	return os.Rename(part, dest)
 }
 
+var segmentRetryBackoff = 2 * time.Second
+
 func downloadSegment(ctx context.Context, client *http.Client, url, path string, start, end int64, mu *sync.Mutex, written *int64) error {
 	expected := end - start + 1
 	offset := start
@@ -230,6 +232,26 @@ func downloadSegment(ctx context.Context, client *http.Client, url, path string,
 		return err
 	}
 	defer file.Close()
+	buf := make([]byte, 1<<20)
+	const maxAttempts = 8
+	attempts := 0
+	retry := func(cause error) error {
+		attempts++
+		if attempts >= maxAttempts || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return cause
+		}
+		timer := time.NewTimer(time.Duration(attempts) * segmentRetryBackoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
 	for offset <= end {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
@@ -239,21 +261,34 @@ func downloadSegment(ctx context.Context, client *http.Client, url, path string,
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, end))
 		res, err := client.Do(req)
 		if err != nil {
-			return err
+			if rerr := retry(err); rerr != nil {
+				return rerr
+			}
+			continue
 		}
 		if res.StatusCode != http.StatusPartialContent {
 			res.Body.Close()
-			return fmt.Errorf("segment %s: HTTP %d", filepath.Base(path), res.StatusCode)
+			if rerr := retry(fmt.Errorf("segment %s: HTTP %d", filepath.Base(path), res.StatusCode)); rerr != nil {
+				return rerr
+			}
+			continue
 		}
-		buf := make([]byte, 1<<20)
-		for {
-			n, readErr := res.Body.Read(buf)
+		var progress int64
+		var readFail error
+		for offset <= end {
+			remain := end - offset + 1
+			chunk := buf
+			if int64(len(chunk)) > remain {
+				chunk = buf[:remain]
+			}
+			n, readErr := res.Body.Read(chunk)
 			if n > 0 {
-				if _, err := file.Write(buf[:n]); err != nil {
+				if _, err := file.Write(chunk[:n]); err != nil {
 					res.Body.Close()
 					return err
 				}
 				offset += int64(n)
+				progress += int64(n)
 				mu.Lock()
 				*written += int64(n)
 				mu.Unlock()
@@ -262,13 +297,27 @@ func downloadSegment(ctx context.Context, client *http.Client, url, path string,
 				break
 			}
 			if readErr != nil {
-				res.Body.Close()
-				return readErr
+				readFail = readErr
+				break
 			}
 		}
 		res.Body.Close()
+		if progress > 0 {
+			attempts = 0
+		}
+		if readFail != nil {
+			if rerr := retry(readFail); rerr != nil {
+				return rerr
+			}
+			continue
+		}
+		if offset <= end && progress == 0 {
+			if rerr := retry(fmt.Errorf("segment %s: stalled 206 response with 0 bytes at offset %d", filepath.Base(path), offset)); rerr != nil {
+				return rerr
+			}
+		}
 	}
-	return nil
+	return file.Sync()
 }
 
 func downloadRange(ctx context.Context, client *http.Client, url, part string, offset int64, out io.Writer) error {
@@ -551,7 +600,9 @@ func downloadGutenberg(ctx context.Context, dir string, limit, jobs int, out io.
 			client := &http.Client{Timeout: 0, Transport: &http.Transport{MaxIdleConnsPerHost: 2,
 				ResponseHeaderTimeout: 30 * time.Second}}
 			for id := range jobsCh {
+				mu.Lock()
 				rec, ok := records[id]
+				mu.Unlock()
 				path := filepath.Join(dir, "books", fmt.Sprintf("%05d.txt", id))
 				if ok && rec.SHA256 != "" && fileHash(path, "sha256") == rec.SHA256 {
 					continue
@@ -713,18 +764,33 @@ func loadGutenbergCatalog(ctx context.Context, dir string, out io.Writer) (map[i
 	for i, name := range rows[0] {
 		head[name] = i
 	}
+	textCol, okText := head["Text#"]
+	titleCol, okTitle := head["Title"]
+	if !okText || !okTitle {
+		return nil, errors.New("gutenberg catalog missing required columns")
+	}
+	typeCol, hasType := head["Type"]
+	langCol, hasLang := head["Language"]
+	authorsCol, hasAuthors := head["Authors"]
 	for _, row := range rows[1:] {
-		if len(row) <= head["Text#"] {
+		if textCol >= len(row) || titleCol >= len(row) {
 			continue
 		}
-		id, err := strconv.ParseInt(row[head["Text#"]], 10, 64)
-		if err != nil || (head["Type"] < len(row) && row[head["Type"]] != "Text") {
+		id, err := strconv.ParseInt(row[textCol], 10, 64)
+		if err != nil {
 			continue
 		}
-		if head["Language"] < len(row) && !strings.Contains(row[head["Language"]], "en") {
+		if hasType && typeCol < len(row) && row[typeCol] != "Text" {
 			continue
 		}
-		catalog[id] = gutenbergMeta{title: strings.TrimSpace(row[head["Title"]]), author: strings.TrimSpace(row[head["Authors"]])}
+		if hasLang && langCol < len(row) && !strings.Contains(row[langCol], "en") {
+			continue
+		}
+		author := ""
+		if hasAuthors && authorsCol < len(row) {
+			author = strings.TrimSpace(row[authorsCol])
+		}
+		catalog[id] = gutenbergMeta{title: strings.TrimSpace(row[titleCol]), author: author}
 	}
 	return catalog, nil
 }

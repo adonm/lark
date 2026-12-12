@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/k2-fsa/sherpa-onnx-go/sherpa_onnx"
 )
@@ -19,7 +20,11 @@ func TTSModelDir(local string) string {
 	return env("TTS_MODEL_DIR", filepath.Join(local, "tts-models", KokoroPack))
 }
 
-type Kokoro struct{ tts *sherpa_onnx.OfflineTts }
+type Kokoro struct {
+	mu     sync.Mutex
+	tts    *sherpa_onnx.OfflineTts
+	closed bool
+}
 
 func OpenKokoro(dir string, threads int) (*Kokoro, error) {
 	model := sherpa_onnx.OfflineTtsKokoroModelConfig{
@@ -45,7 +50,7 @@ func OpenKokoro(dir string, threads int) (*Kokoro, error) {
 		sherpa_onnx.DeleteOfflineTts(tts)
 		return nil, fmt.Errorf("Kokoro model sample rate is %d Hz, want %d Hz", rate, KokoroRate)
 	}
-	return &Kokoro{tts}, nil
+	return &Kokoro{tts: tts}, nil
 }
 
 func (k *Kokoro) generationConfig(voice Voice) sherpa_onnx.GenerationConfig {
@@ -60,6 +65,14 @@ func (k *Kokoro) generationConfig(voice Voice) sherpa_onnx.GenerationConfig {
 }
 
 func (k *Kokoro) Generate(text string, voice Voice, keepGoing func() bool) ([]float32, int) {
+	if k == nil {
+		return nil, 0
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.closed || k.tts == nil {
+		return nil, 0
+	}
 	config := k.generationConfig(voice)
 	more := true
 	callback := func(_ []float32, _ float32) bool {
@@ -94,6 +107,14 @@ func (k *Kokoro) Generate(text string, voice Voice, keepGoing func() bool) ([]fl
 // ok is false when no samples were emitted at all, letting callers fall back
 // to Generate for a binding that does not deliver progress callbacks.
 func (k *Kokoro) GenerateStream(text string, voice Voice, keepGoing func() bool, emit func([]float32) bool) (int, bool) {
+	if k == nil {
+		return 0, false
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.closed || k.tts == nil {
+		return 0, false
+	}
 	config := k.generationConfig(voice)
 	emitted := false
 	stopped := false
@@ -157,4 +178,18 @@ func splitKokoroText(text string) (chunk, rest string) {
 	return text[:split], text[split+1:]
 }
 
-func (k *Kokoro) Close() { sherpa_onnx.DeleteOfflineTts(k.tts) }
+func (k *Kokoro) Close() {
+	if k == nil {
+		return
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.closed {
+		return
+	}
+	k.closed = true
+	if k.tts != nil {
+		sherpa_onnx.DeleteOfflineTts(k.tts)
+		k.tts = nil
+	}
+}

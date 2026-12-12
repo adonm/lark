@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"context"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -70,6 +71,7 @@ const (
 	evMetronome
 	evPlayTune
 	evPointer
+	evAttach
 )
 
 type termEvent struct {
@@ -85,6 +87,7 @@ type termEvent struct {
 	capture  *captureState
 	tts      *ttsStream
 	pcmPlay  *pcmStream
+	aborted  bool
 	streamID uint64
 	spec     audio.MetronomeSpec
 	data     []byte
@@ -121,13 +124,17 @@ type terminalConn struct {
 
 // terminalLife owns goroutine lifecycle: queues, cancellation and close-once.
 type terminalLife struct {
-	events    chan termEvent
-	jobs      chan renderJob
-	done      chan struct{}
-	closed    atomic.Bool
-	replaced  atomic.Bool
-	lastTouch atomic.Int64
-	closeOnce sync.Once
+	events       chan termEvent
+	jobs         chan renderJob
+	done         chan struct{}
+	closed       atomic.Bool
+	replaced     atomic.Bool
+	disconnected atomic.Bool
+	lastTouch    atomic.Int64
+	closeOnce    sync.Once
+
+	resumeMu    sync.Mutex
+	resumeTimer *time.Timer
 }
 
 // terminalScreen is owned by the actor goroutine and the render worker.
@@ -137,6 +144,7 @@ type terminalScreen struct {
 	nativeRev    uint16
 	actionRev    uint16
 	hasActionRev bool
+	needFull     atomic.Bool
 	hits         []pixel.HitBox
 	actions      map[string]pixel.Action
 	page         Screen
@@ -169,7 +177,7 @@ type terminalPlayback struct {
 	// speech stream to finish, so the brain keeps its speaking state.
 	heldDone    uint64
 	heldAborted bool
-	turnSeq     uint64
+	turnSeq     atomic.Uint64
 	asleep      atomic.Bool
 }
 
@@ -223,30 +231,57 @@ func (t *Terminal) start(nc *nativeConn, srv *terminalServer) {
 	go t.renderWorker()
 }
 
-func (t *Terminal) attach(nc *nativeConn) {
-	t.conn.native.Store(nc)
-	t.touchNow()
-	select {
-	case t.life.events <- termEvent{kind: evNone}:
-	default:
+func (t *Terminal) cancelResumeTimer() {
+	t.life.resumeMu.Lock()
+	if t.life.resumeTimer != nil {
+		t.life.resumeTimer.Stop()
+		t.life.resumeTimer = nil
 	}
+	t.life.resumeMu.Unlock()
+}
+
+func (t *Terminal) emitDisconnected() {
+	if t.life.disconnected.CompareAndSwap(false, true) {
+		t.deps.e.emit("terminal.disconnected", map[string]any{"terminal_id": t.info.id})
+	}
+}
+
+func (t *Terminal) attach(nc *nativeConn) {
+	old := t.conn.native.Swap(nc)
+	if old != nil && old != nc {
+		old.setReason("replaced")
+		old.close()
+	}
+	t.cancelResumeTimer()
+	t.life.disconnected.Store(false)
+	t.screen.needFull.Store(true)
+	t.touchNow()
+	t.event(evAttach, nil)
 	t.deps.e.emit("terminal.connected", t.connectedEvent())
 }
 
 func (t *Terminal) detach(c *nativeConn) {
-	if t.conn.native.CompareAndSwap(c, nil) {
-		// A replaced or closing terminal must not report a disconnect after its
-		// successor already connected under the same id.
-		if !t.life.closed.Load() && !t.life.replaced.Load() {
-			t.deps.e.emit("terminal.disconnected", map[string]any{"terminal_id": t.info.id})
-		}
+	if !t.conn.native.CompareAndSwap(c, nil) {
+		return
+	}
+	// A replaced or closing terminal must not report a disconnect after its
+	// successor already connected under the same id.
+	if !t.life.closed.Load() && !t.life.replaced.Load() {
+		t.emitDisconnected()
 	}
 	// Keep the actor and resume token warm for the protocol's resume window.
-	time.AfterFunc(proto.ResumeWindowMS*time.Millisecond, func() {
-		if t.native() == nil {
-			t.close()
+	t.life.resumeMu.Lock()
+	if !t.life.closed.Load() && t.native() == nil {
+		if t.life.resumeTimer != nil {
+			t.life.resumeTimer.Stop()
 		}
-	})
+		t.life.resumeTimer = time.AfterFunc(proto.ResumeWindowMS*time.Millisecond, func() {
+			if t.native() == nil {
+				t.close()
+			}
+		})
+	}
+	t.life.resumeMu.Unlock()
 }
 
 func (t *Terminal) native() *nativeConn { return t.conn.native.Load() }
@@ -256,15 +291,8 @@ func (t *Terminal) isClosed() bool { return t.life.closed.Load() }
 func (t *Terminal) close() {
 	t.life.closeOnce.Do(func() {
 		t.life.closed.Store(true)
+		t.cancelResumeTimer()
 		close(t.life.done)
-		if t.playback.tts != nil {
-			t.playback.tts.cancel()
-			t.playback.tts = nil
-		}
-		if t.playback.pcm != nil {
-			t.playback.pcm.cancel()
-			t.playback.pcm = nil
-		}
 		if active := t.capture.active.Swap(nil); active != nil {
 			active.cancel(cancelUser)
 		}
@@ -296,9 +324,12 @@ func (t *Terminal) welcomePayload(udpPort uint16) []byte {
 	if t.info.caps&proto.CapEdgeEndpoint != 0 {
 		flags |= proto.WelcomeFlagEdgeEP
 	}
+	t.conn.mu.RLock()
+	ssrc := t.conn.ssrc
+	t.conn.mu.RUnlock()
 	return proto.ProtoWelcome{
 		ProtoVersion: proto.ProtoVersion1, Flags: flags, UdpPort: udpPort,
-		Ssrc: t.conn.ssrc, MaxMsgBytes: proto.ProtoMaxPayload, ResumeWindowMS: proto.ResumeWindowMS,
+		Ssrc: ssrc, MaxMsgBytes: proto.ProtoMaxPayload, ResumeWindowMS: proto.ResumeWindowMS,
 		ResumeToken: t.info.token, TerminalID: t.info.id, CompanionID: t.info.companionID,
 	}.Encode()
 }
@@ -346,7 +377,17 @@ func (t *Terminal) event(kind evKind, fill func(*termEvent)) {
 }
 
 func (t *Terminal) actor() {
-	defer t.close()
+	defer func() {
+		if t.playback.tts != nil {
+			t.playback.tts.cancel()
+			t.playback.tts = nil
+		}
+		if t.playback.pcm != nil {
+			t.playback.pcm.cancel()
+			t.playback.pcm = nil
+		}
+		t.close()
+	}()
 	for {
 		select {
 		case <-t.life.done:
@@ -370,25 +411,67 @@ func (t *Terminal) handle(ev termEvent) {
 	case evTTSStreamDone:
 		if t.playback.tts == ev.tts {
 			t.playback.tts = nil
+			if ev.aborted {
+				if t.screen.mode == modeSpeaking {
+					t.screen.mode = modeIdle
+				}
+				if held := t.playback.heldDone; held != 0 {
+					t.playback.heldDone = 0
+					t.emitPlaybackDone(held, true)
+				}
+				t.emitPlaybackDone(ev.tts.id, true)
+				break
+			}
 			t.playback.awaitAck = ev.tts.id
 			t.playback.awaitPCM = false
 			t.screen.mode = modeSpeaking
-			t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpEnd, AudioID: ev.tts.id}.Encode())
+			if !t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpEnd, AudioID: ev.tts.id}.Encode()) && t.native() == nil {
+				t.playback.awaitAck = 0
+				t.screen.mode = modeIdle
+				if held := t.playback.heldDone; held != 0 {
+					t.playback.heldDone = 0
+					t.emitPlaybackDone(held, true)
+				}
+				t.emitPlaybackDone(ev.tts.id, true)
+			}
 		}
 	case evPCMStreamDone:
 		if t.playback.pcm == ev.pcmPlay {
 			t.playback.pcm = nil
+			if ev.aborted {
+				if t.playback.tts != nil && !t.playback.tts.started {
+					t.playback.tts.cancel()
+					t.playback.tts = nil
+				}
+				if t.screen.mode == modeSpeaking {
+					t.screen.mode = modeIdle
+				}
+				t.emitPlaybackDone(ev.pcmPlay.id, true)
+				break
+			}
 			t.playback.awaitAck = ev.pcmPlay.id
 			t.playback.awaitPCM = true
 			t.screen.mode = modeSpeaking
-			t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpEnd, AudioID: ev.pcmPlay.id}.Encode())
+			if !t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpEnd, AudioID: ev.pcmPlay.id}.Encode()) && t.native() == nil {
+				t.playback.awaitAck, t.playback.awaitPCM = 0, false
+				if t.playback.tts != nil && !t.playback.tts.started {
+					t.playback.tts.cancel()
+					t.playback.tts = nil
+				}
+				t.screen.mode = modeIdle
+				t.emitPlaybackDone(ev.pcmPlay.id, true)
+			}
 		}
 	case evMetronome:
 		t.playMetronome(ev.streamID, ev.spec)
 	case evPlayTune:
 		t.playTune(ev.streamID, ev.data)
+	case evAttach:
+		if t.screen.page.Kind != "" {
+			t.render(t.screen.page, true)
+		}
 	case evRender:
-		t.render(ev.screen, true)
+		t.render(ev.screen, false)
 	case evFrameBuilt:
 		t.commitFrame(ev.frame)
 	case evSpeakStart:
@@ -455,6 +538,9 @@ func (t *Terminal) handlePointer(m proto.ProtoPointer) {
 	if m.Kind != proto.PtrTap || len(t.screen.hits) == 0 {
 		return
 	}
+	if t.info.caps&proto.CapPointerRev != 0 && t.screen.hasActionRev && m.RevLo != t.screen.actionRev {
+		return
+	}
 	id := pixel.HitID(t.screen.hits, int(m.X), int(m.Y))
 	if id == "" {
 		return
@@ -509,6 +595,14 @@ func (t *Terminal) pcm(payload []byte) bool {
 		return false
 	}
 	return nc.enqueuePCM(payload)
+}
+
+func (t *Terminal) pcmBlocking(ctx context.Context, payload []byte) bool {
+	nc := t.native()
+	if nc == nil {
+		return false
+	}
+	return nc.enqueuePCMBlocking(ctx, payload)
 }
 
 func (t *Terminal) frame(payload []byte) {
@@ -615,8 +709,7 @@ func (t *Terminal) voice(id string) audio.Voice {
 }
 
 func (t *Terminal) nextTurn() uint64 {
-	t.playback.turnSeq++
-	return t.playback.turnSeq
+	return t.playback.turnSeq.Add(1)
 }
 
 // logf avoids importing log in every helper file.

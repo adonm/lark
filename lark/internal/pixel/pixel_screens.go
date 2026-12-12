@@ -276,7 +276,12 @@ func wrapTitleLines(title string, f dogica.Font, scale, maxW, maxLines int) []st
 	return out
 }
 
-func RenderStoryReaderWithHits(spec Spec, title, body string, choices []string, end bool, page int, bg, narrator *image.RGBA, th Theme) (*image.RGBA, []HitBox, map[string]Action, int) {
+// StoryChoice is one selectable option on a story reader's choice page.
+type StoryChoice struct {
+	ID, Label, Value string
+}
+
+func RenderStoryReaderWithHits(spec Spec, title, body string, choices []StoryChoice, end bool, page int, bg, narrator *image.RGBA, th Theme) (*image.RGBA, []HitBox, map[string]Action, int) {
 	if th.Border.A == 0 {
 		th = DefaultTheme()
 	}
@@ -345,11 +350,18 @@ func RenderStoryReaderWithHits(spec Spec, title, body string, choices []string, 
 			r := image.Rect(spec.Safe.Min.X, ry, spec.Safe.Max.X, ry+choiceH)
 			c.panel(r.Min.X, r.Min.Y, r.Dx(), r.Dy(), pxTileBG, th.Accent)
 			pBox := PhysicalRect(image.Rect(r.Min.X+3, r.Min.Y+1, r.Max.X-3, r.Max.Y-1), s)
-			label := truncateEllipsisPx(ch, dogica.Bold, bodyScale, pBox.Dx())
+			label := truncateEllipsisPx(ch.Label, dogica.Bold, bodyScale, pBox.Dx())
 			texts = addCenteredText(texts, pBox, label, dogica.Bold, bodyScale, pxInk)
-			id := fmt.Sprintf("choice-%d", i)
-			hits = AddLabeledHit(hits, spec, id, ch, r)
-			acts[id] = Action{"story-choice", strconv.Itoa(i)}
+			id := ch.ID
+			if id == "" {
+				id = "choice-" + strconv.Itoa(i)
+			}
+			val := ch.Value
+			if val == "" {
+				val = strconv.Itoa(i)
+			}
+			hits = AddLabeledHit(hits, spec, id, ch.Label, r)
+			acts[id] = Action{"story-choice", val}
 		}
 		navY := bottomY - btnNavH
 		gap := 4
@@ -444,6 +456,7 @@ func RenderPair(spec Spec, companionName, invite string) (*image.RGBA, error) {
 	c := newPixelCanvas(spec.LogicalW, spec.LogicalH)
 	c.fill(pxPanelBG)
 	phys := c.scaleNearest(spec.ArtScale)
+	releasePixelCanvas(c)
 
 	// Pure white quiet zone and pure black modules; never graded, tinted, or weathered.
 	pureBlack := imagecolor.RGBA{0, 0, 0, 255}

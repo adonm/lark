@@ -4,6 +4,7 @@ package library
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"net/http"
@@ -96,5 +97,27 @@ func TestChecksumAndManifestWritesReportErrors(t *testing.T) {
 	}
 	if err := appendLine(blocked, map[string]any{"id": 1}); err == nil {
 		t.Fatal("appendLine into a directory path succeeded")
+	}
+}
+
+func TestBuildWikipediaCleansBuildingTempOnCancel(t *testing.T) {
+	dir := t.TempDir()
+	rawDir := filepath.Join(dir, "raw")
+	if err := os.MkdirAll(rawDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dump := filepath.Join(rawDir, wikiDumpName("simple"))
+	if err := os.WriteFile(dump, []byte("BZh9"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := buildWikipedia(ctx, dir, "simple", true, ioDiscard{})
+	if err == nil {
+		t.Fatal("expected error for cancelled context")
+	}
+	tmp := filepath.Join(dir, sources["simple"].db+".building")
+	if _, statErr := os.Stat(tmp); !os.IsNotExist(statErr) {
+		t.Fatalf(".building temp file survived cancelled build: %v", statErr)
 	}
 }

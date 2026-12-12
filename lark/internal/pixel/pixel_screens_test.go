@@ -16,7 +16,11 @@ import (
 
 func TestEveryScreenFitsSafeAreaAndNoTextOverflow(t *testing.T) {
 	t.Parallel()
-	storyChoices := []string{"Take the mossy path", "Follow the lantern", "Wait here"}
+	storyChoices := []StoryChoice{
+		{Label: "Take the mossy path"},
+		{Label: "Follow the lantern"},
+		{Label: "Wait here"},
+	}
 	invite := "https://i.delta.chat/#72120f6660ef1a2151b318904197b15e&i=abcdef1234567890&s=1234567890abcdef&a=greg%40example.org"
 
 	voices := []Tile{
@@ -123,7 +127,11 @@ func TestGeneratePixelRenderSamples(t *testing.T) {
 	gregBG, _ := LoadBackgroundPNG(gregDir)
 	th := DeriveTheme(gregBG, poses[:])
 
-	storyChoices := []string{"Take the mossy path", "Follow the lantern", "Wait here"}
+	storyChoices := []StoryChoice{
+		{Label: "Take the mossy path"},
+		{Label: "Follow the lantern"},
+		{Label: "Wait here"},
+	}
 	invite := "https://i.delta.chat/#72120f6660ef1a2151b318904197b15e&i=abcdef1234567890&s=1234567890abcdef&a=greg%40example.org"
 
 	type sampleEntry struct {

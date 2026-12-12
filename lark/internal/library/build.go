@@ -2,6 +2,7 @@ package library
 
 import (
 	"bufio"
+	"bytes"
 	"compress/bzip2"
 	"context"
 	"database/sql"
@@ -82,9 +83,10 @@ func buildWikipedia(ctx context.Context, dir, wiki string, force bool, out io.Wr
 		return err
 	}
 	db.SetMaxOpenConns(1)
+	renamed := false
 	defer func() {
 		db.Close()
-		if ctx.Err() == nil {
+		if !renamed {
 			_ = os.Remove(tmp)
 		}
 	}()
@@ -121,6 +123,7 @@ func buildWikipedia(ctx context.Context, dir, wiki string, force bool, out io.Wr
 	if err := os.Rename(tmp, dbPath); err != nil {
 		return err
 	}
+	renamed = true
 	libraryLog(out, "%s: %d pages indexed in %s (%s)", wiki, count, time.Since(start).Round(time.Second), humanBytes(fileSize(dbPath)))
 	if reclaimed := reclaimWikiDump(dump); reclaimed > 0 {
 		libraryLog(out, "%s: removed the downloaded dump after indexing (%s reclaimed)", wiki, humanBytes(reclaimed))
@@ -150,8 +153,11 @@ type wikiDumpPage struct {
 func ingestWikiDump(ctx context.Context, dump string, db *sql.DB, out io.Writer) (int, error) {
 	var reader io.Reader
 	var cmd *exec.Cmd
+	var stderr bytes.Buffer
+	waited := false
 	if _, err := exec.LookPath("bzip2"); err == nil {
 		cmd = exec.CommandContext(ctx, "bzip2", "-dc", dump)
+		cmd.Stderr = &stderr
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			return 0, err
@@ -160,8 +166,10 @@ func ingestWikiDump(ctx context.Context, dump string, db *sql.DB, out io.Writer)
 			return 0, err
 		}
 		defer func() {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+			if !waited {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
 		}()
 		reader = stdout
 	} else {
@@ -249,6 +257,16 @@ func ingestWikiDump(ctx context.Context, dump string, db *sql.DB, out io.Writer)
 			libraryLog(out, "indexed %d pages", count)
 		}
 	}
+	if cmd != nil {
+		waited = true
+		if err := cmd.Wait(); err != nil {
+			msg := strings.TrimSpace(stderr.String())
+			if msg != "" {
+				return count, fmt.Errorf("bzip2: %w (%s)", err, msg)
+			}
+			return count, fmt.Errorf("bzip2: %w", err)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return count, err
 	}
@@ -281,9 +299,12 @@ func buildGutenberg(ctx context.Context, dir string, force bool, out io.Writer) 
 		return err
 	}
 	db.SetMaxOpenConns(1)
+	renamed := false
 	defer func() {
 		db.Close()
-		_ = os.Remove(tmp)
+		if !renamed {
+			_ = os.Remove(tmp)
+		}
 	}()
 	for _, stmt := range []string{
 		`CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
@@ -338,6 +359,7 @@ func buildGutenberg(ctx context.Context, dir string, force bool, out io.Writer) 
 	if err := os.Rename(tmp, dbPath); err != nil {
 		return err
 	}
+	renamed = true
 	libraryLog(out, "gutenberg: %d books indexed (%s)", count, humanBytes(fileSize(dbPath)))
 	return nil
 }

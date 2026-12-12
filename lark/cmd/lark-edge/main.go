@@ -32,6 +32,9 @@ func run() error {
 	fakeModels := fs.Bool("fake-models", false, "start with deterministic fake speech models (integration tests)")
 	fs.Parse(os.Args[1:])
 
+	if os.Getenv("LARK_TOKEN") == "" {
+		log.Printf("lark-edge: WARNING: LARK_TOKEN is empty; all hardware connections will be rejected")
+	}
 	cfg := edge.Config{
 		Addr: *addr, Sock: *sock, DataDir: *data, DisableModels: *noModels,
 	}
