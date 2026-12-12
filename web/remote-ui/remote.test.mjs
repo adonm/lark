@@ -239,6 +239,8 @@ function open() { return Remote.open(browser); }
 test("header shows the companion portrait, name, form, and live state", async () => {
   const p = await open();
   try {
+    assert.equal(await p.page.evaluate(() => location.search), "");
+    assert.equal(await p.page.evaluate(() => document.body.dataset.token), undefined);
     assert.equal(await p.page.textContent("#comp-name"), "greg");
     assert.equal(await p.page.textContent("#comp-form"), "an old chameleon");
     assert.equal(await p.page.title(), "greg");
@@ -264,18 +266,27 @@ test("Say posts, shows feedback, and volume controls send the right values", asy
     assert.deepEqual(say.request.body, { text: "Hello home" });
     assert.equal(await p.page.getAttribute("#feedback", "data-visible"), "true");
     assert.equal(await p.page.textContent("#feedback"), "Speaking on device…");
+    assert.equal(await p.page.inputValue("#say-input"), "Hello home");
     assert.equal(await p.page.getAttribute('#body-status button[type="submit"]', "aria-busy"), "true");
+    assert.equal(await p.page.locator('#body-status button[type="submit"]').isDisabled(), true);
     p.answer(say.index, { ok: true, message: "Said it.", state: stateUpdate() });
     await p.page.waitForFunction(() => document.querySelector("#feedback").textContent === "Said it.");
+    assert.equal(await p.page.inputValue("#say-input"), "");
     assert.equal(await p.page.getAttribute("#feedback", "data-tone"), "ok");
+    assert.equal(await p.page.getAttribute("#feedback", "role"), "status");
     assert.equal(await p.page.getAttribute('#body-status button[type="submit"]', "aria-busy"), null);
 
     const slider = p.page.locator('input[type="range"][aria-label="Volume for BOX-3"]');
     await slider.fill("75");
     const vol = await p.waitForRequest((r) => r.path === "/remote/api/volume");
     assert.deepEqual(vol.request.body, { terminal: "box3-b324", volume: 75 });
+    assert.equal(await slider.evaluate((el) => el.classList.contains("is-pending")), true);
+    p.deliver(stateUpdate({}, {}, [{ id: "box3-b324", name: "BOX-3", online: true, volume: 60 }]));
+    await p.page.waitForTimeout(50);
+    assert.equal(await slider.inputValue(), "75");
     p.answer(vol.index, { ok: true, message: "Volume updated.", state: stateUpdate({}, {}, [{ id: "box3-b324", name: "BOX-3", online: true, volume: 75 }]) });
-    await p.page.waitForFunction(() => document.querySelector('input[type="range"][aria-label="Volume for BOX-3"]').value === "75");
+    await p.page.waitForFunction(() => !document.querySelector('input[type="range"][aria-label="Volume for BOX-3"]').classList.contains("is-pending"));
+    assert.equal(await slider.inputValue(), "75");
   } finally { await p.close(); }
 });
 
@@ -295,7 +306,10 @@ test("Stories show progress and send open and start-over commands", async () => 
     assert.deepEqual(openReq.request.body, { story: "lost_island" });
     p.answer(openReq.index, { ok: true, message: "Opened on device.", state: stateUpdate() });
 
-    await cards.nth(0).locator('button:has-text("Start over")').click();
+    const startOver = cards.nth(0).locator(".story-reset");
+    await startOver.click();
+    assert.equal(await startOver.getAttribute("data-confirm"), "true");
+    await startOver.click();
     const restart = await p.waitForRequest((r) => r.path === "/remote/api/story/restart");
     assert.deepEqual(restart.request.body, { story: "lost_island" });
     p.answer(restart.index, { ok: true, message: "Started over on device.", state: stateUpdate() });
@@ -430,6 +444,7 @@ test("Diagnostics records a capture, streams progress, and manages the file", as
     }, name);
     assert.equal(await p.page.locator("#capture-start").isDisabled(), false);
 
+    assert.match(await p.page.getAttribute("#capture-list audio", "src"), new RegExp(`/remote/api/captures/${name}\\.wav\\?token=${TOKEN}$`));
     await p.page.click('#capture-list button:has-text("Play")');
     const wav = await p.waitForPath((r) => r.path === "/remote/api/captures/" + name + ".wav");
     assert.equal(wav.query.token, TOKEN);
@@ -442,7 +457,10 @@ test("Diagnostics records a capture, streams progress, and manages the file", as
     p.answer(transcribe.index, { name, transcript: "a tiny hello", stt_ms: 40, audio_ms: 15000, engine: "parakeet" });
     await p.page.waitForFunction(() => document.querySelector("#capture-list details.capture-transcript p").textContent === "a tiny hello");
 
-    await p.page.click('#capture-list button:has-text("Delete")');
+    const delBtn = p.page.locator("#capture-list .capture-delete");
+    await delBtn.click();
+    assert.equal(await delBtn.getAttribute("data-confirm"), "true");
+    await delBtn.click();
     const del = await p.waitForRequest((r) => r.path === "/remote/api/captures/" + name);
     assert.equal(del.request.method, "DELETE");
     assert.equal(del.request.query.token, undefined);

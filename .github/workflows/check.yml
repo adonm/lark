@@ -61,10 +61,22 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '26'
+      - name: Cache Playwright browsers
+        id: pw-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-1.65.1-chromium
       - name: Install Playwright and Chromium
+        env:
+          CACHE_HIT: ${{ steps.pw-cache.outputs.cache-hit }}
         run: |
           npm install --prefix "$RUNNER_TEMP/pw" --no-audit --no-fund playwright@1.65.1
-          "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
+          if [[ "$CACHE_HIT" == "true" ]]; then
+            "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install-deps chromium
+          else
+            "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
+          fi
       - name: Run remote UI tests
         env:
           LARK_PLAYWRIGHT_MODULE: ${{ runner.temp }}/pw/node_modules/playwright

@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
-# Print the Go modules linked into the lark-edge and lark-library binaries with
-# their versions and detected licences. Regenerate the matching NOTICE list with
-# this.
+# Print the Go modules linked into the lark-edge, lark-library, and lark-ops
+# binaries with their versions and detected licences. Regenerate the matching
+# NOTICE list with this.
 set -euo pipefail
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../lark"
+scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+# shellcheck source=scripts/go-bin.sh
+source "$scripts/go-bin.sh"
+GO_BIN=$(resolve_go)
+cd -- "$scripts/../lark"
 
 template='{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}}{{end}}{{end}}'
 {
-    go list -deps -f "$template" ./cmd/lark-edge
-    go list -deps -tags sqlite_fts5 -f "$template" ./cmd/lark-library
+    "$GO_BIN" list -deps -f "$template" ./cmd/lark-edge
+    "$GO_BIN" list -deps -tags sqlite_fts5 -f "$template" ./cmd/lark-library
+    "$GO_BIN" list -deps -f "$template" ./cmd/lark-ops
 } | sort -u |
     while read -r module version; do
-        dir=$(go list -m -f '{{.Dir}}' "$module")
+        dir=$("$GO_BIN" list -m -f '{{.Dir}}' "$module")
         license=unknown
         if [[ -n $dir ]]; then
             for file in "$dir"/LICENSE* "$dir"/COPYING*; do

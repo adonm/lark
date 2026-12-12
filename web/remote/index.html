@@ -5,9 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{NAME}}</title>
   <meta name="theme-color" content="#6f5bd3">
-  <link rel="manifest" href="/remote/pwa/manifest.webmanifest">
-  <link rel="icon" type="image/png" href="/remote/pwa/icon-192.png">
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@knadh/oat@1.1.0/oat.min.css">
+  <link rel="manifest" href="/remote/pwa/manifest.webmanifest?token={{TOKEN}}" crossorigin="use-credentials">
+  <link rel="icon" type="image/png" href="/remote/pwa/icon-192.png?token={{TOKEN}}">
+  <link rel="apple-touch-icon" href="/remote/pwa/icon-192.png?token={{TOKEN}}">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@knadh/oat@1.1.0/oat.min.css" integrity="sha384-W8Z3f/RFchsEaPcbktneR+q+yniOOmbyw/5T4SLu439RBvA92XMmMoZWdjkpDQhH" crossorigin="anonymous" referrerpolicy="no-referrer">
   <link rel="stylesheet" href="/remote/page.css">
 </head>
 <body data-token="{{TOKEN_HTML}}">
@@ -35,10 +36,10 @@
 
     <main>
       <section id="panel-status" role="tabpanel" aria-labelledby="tab-status"><div id="body-status" class="panel-list"></div></section>
-      <section id="panel-stories" role="tabpanel" aria-labelledby="tab-stories" hidden="until-found"><div id="body-stories" class="panel-list"></div></section>
-      <section id="panel-history" role="tabpanel" aria-labelledby="tab-history" hidden="until-found"><div id="body-history" class="panel-list"></div></section>
-      <section id="panel-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden="until-found"><div id="body-diagnostics" class="panel-list"></div></section>
-      <section id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" hidden="until-found"><div id="body-settings" class="panel-list"></div></section>
+      <section id="panel-stories" role="tabpanel" aria-labelledby="tab-stories" hidden><div id="body-stories" class="panel-list"></div></section>
+      <section id="panel-history" role="tabpanel" aria-labelledby="tab-history" hidden><div id="body-history" class="panel-list"></div></section>
+      <section id="panel-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden><div id="body-diagnostics" class="panel-list"></div></section>
+      <section id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" hidden><div id="body-settings" class="panel-list"></div></section>
     </main>
   </div>
 

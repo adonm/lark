@@ -55,8 +55,8 @@ steps {
     check = "brain/node_modules/.bin/tsc --noEmit -p brain/tsconfig.json"
   }
   ["web_syntax"] {
-    glob = List("web/remote/*.js")
-    check = "node --check {{files}}"
+    glob = List("web/remote/*.js", "web/remote-ui/*.mjs")
+    check = "sh -c 'for f in \"$@\"; do node --check \"$f\" || exit 1; done' sh {{files}}"
   }
   ["shim_lint"] {
     glob = List(
@@ -87,7 +87,14 @@ steps {
     check = "bash -c 'source scripts/lib/phases.sh && phase_c_host'"
   }
   ["protospec"] {
-    glob = List("lark/protospec/**/*.go", "lark/internal/proto/*.go", "firmware/main/proto.h", "brain/src/edge_types_gen.ts")
+    glob = List(
+      "lark/protospec/**/*.go",
+      "lark/internal/proto/*.go",
+      "firmware/main/proto.h",
+      "firmware/tests/testdata/proto_fixtures.h",
+      "brain/src/edge_types_gen.ts",
+      "docs/protocol.md",
+    )
     dir = "lark"
     check = "go test -count=1 ./protospec"
   }

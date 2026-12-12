@@ -28,11 +28,20 @@ idf_image=docker.io/espressif/idf:release-v5.5
 ccache_dir=${XDG_CACHE_HOME:-$HOME/.cache}/lark-ccache
 
 if command -v podman >/dev/null 2>&1; then
-    podman=(podman)
+    runtime=(podman)
+    run_user=(--user 0)
+    ccache_mount=/root/.ccache
+    run_env=()
 elif command -v docker >/dev/null 2>&1; then
-    podman=(docker)
+    runtime=(docker)
+    run_user=(--user "$(id -u):$(id -g)")
+    ccache_mount=/tmp/.ccache
+    run_env=(--env HOME=/tmp)
 elif command -v host-spawn >/dev/null 2>&1; then
-    podman=(host-spawn podman)
+    runtime=(host-spawn podman)
+    run_user=(--user 0)
+    ccache_mount=/root/.ccache
+    run_env=()
 else
     echo "Podman or Docker is required to build the firmware." >&2
     exit 1
@@ -49,7 +58,7 @@ source_hash() {
                 main boards CMakeLists.txt partitions.csv dependencies.lock sdkconfig.defaults
             if [[ -f sdkconfig.local ]]; then printf 'sdkconfig.local\0'; fi
         } | sort -zu | while IFS= read -r -d '' file; do sha256sum -- "$file"; done
-        sha256sum -- "$scripts/build.sh"
+        sha256sum -- "$scripts/build.sh" "$scripts/board.sh"
         printf 'board=%s image=%s\n' "$BOARD" "$idf_image"
     } | sha256sum | cut -d' ' -f1
 }
@@ -65,9 +74,9 @@ build_once() {
     install -d -m 700 -- "$ccache_dir"
     # Let the container shell expand its own arguments and paths.
     # shellcheck disable=SC2016
-    "${podman[@]}" run --rm --user 0 \
-        --env IDF_CCACHE_ENABLE=1 --env CCACHE_DIR=/root/.ccache --env CCACHE_BASEDIR=/project \
-        -v "$firmware:/project:z" -v "$ccache_dir:/root/.ccache:z" -w /project \
+    "${runtime[@]}" run --rm "${run_user[@]}" "${run_env[@]}" \
+        --env IDF_CCACHE_ENABLE=1 --env "CCACHE_DIR=$ccache_mount" --env CCACHE_BASEDIR=/project \
+        -v "$firmware:/project:z" -v "$ccache_dir:$ccache_mount:z" -w /project \
         "$idf_image" \
         bash -ec '
             umask 077

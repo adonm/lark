@@ -166,6 +166,24 @@ systemctl --user daemon-reload
 systemctl --user enable lark-edge.service lark-brain.service
 systemctl --user restart lark-edge.service lark-brain.service
 
+wait_for_services() {
+    local health_url="http://127.0.0.1:${LARK_PORT:-8765}/health"
+    local attempt
+    for ((attempt = 0; attempt < 30; attempt++)); do
+        if systemctl --user is-active --quiet lark-edge.service lark-brain.service &&
+            curl --fail --silent --max-time 2 "$health_url" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    printf 'Services did not become ready at %s within 15s.\n' "$health_url" >&2
+    if ! journalctl --user -u lark-edge.service -u lark-brain.service -n 40 --no-pager >&2; then
+        printf 'Could not read user journal.\n' >&2
+    fi
+    return 1
+}
+wait_for_services
+
 printf '%s\n' 'Default voices: Heart (af_heart); Mint uses Fable (bm_fable).'
 printf '%s\n' 'lark-edge owns terminals and speech models; lark-brain owns companions, Delta Chat, and OpenCode.'
 printf 'Configure firmware/sdkconfig.local as shown in README.md. The Lark token is in %s.\n' "$env_file"

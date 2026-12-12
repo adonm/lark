@@ -60,7 +60,8 @@ directory:
 ```
 
 For headers outside the system prefix, set `CMAKE_PREFIX_PATH` to the SPIR-V
-installation and add its include directory to `CXXFLAGS`.
+installation; `scripts/lib/spirv.sh` exports `CPLUS_INCLUDE_PATH` automatically
+from the resolved prefix.
 
 ## Artifact pins
 

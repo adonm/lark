@@ -38,6 +38,41 @@ need_ops() {
         exit 1
     fi
 }
+resolve_node() {
+    local candidate mise_data
+    local -a mise_nodes=()
+    if [[ -n ${LARK_NODE_BIN:-} ]]; then
+        if [[ -x $LARK_NODE_BIN ]]; then
+            printf '%s\n' "$LARK_NODE_BIN"
+            return 0
+        fi
+        printf 'lark: LARK_NODE_BIN is not executable: %s\n' "$LARK_NODE_BIN" >&2
+        return 1
+    fi
+    if candidate=$(command -v node 2>/dev/null); then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    mise_data=${MISE_DATA_DIR:-$data_home/mise}
+    shopt -s nullglob
+    mise_nodes=("$mise_data"/installs/node/*/bin/node)
+    shopt -u nullglob
+    if ((${#mise_nodes[@]} > 0)); then
+        mapfile -d '' -t mise_nodes < <(printf '%s\0' "${mise_nodes[@]}" | sort -zVr)
+    fi
+    for candidate in \
+        "${mise_nodes[@]}" \
+        /home/linuxbrew/.linuxbrew/bin/node \
+        /usr/local/bin/node \
+        /usr/bin/node; do
+        if [[ -x $candidate ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    printf 'lark: cannot find node on PATH or in standard locations; install Node.js or set LARK_NODE_BIN\n' >&2
+    return 1
+}
 
 case ${1-} in
     ota)
@@ -50,15 +85,23 @@ case ${1-} in
         exec "$repo/scripts/setup-host.sh" "$@"
         ;;
     library)
-        for arg in "$@"; do
-            case $arg in
-                --build|--download)
-                    need_library
-                    shift
-                    exec "$library" "$@"
-                    ;;
-            esac
-        done
+        shift
+        case "$#:${1-}" in
+            0:|1:--plan|1:--status)
+                set -- library "$@"
+                ;;
+            1:-h|1:--help)
+                printf '%s\n' \
+                    'Usage: lark library [--plan|--status]' \
+                    '       lark library --download|--build [--source all|enwiki|simple|gutenberg] [--force] [--limit N] [--jobs N]'
+                exit 0
+                ;;
+            *)
+                need_library
+                exec "$library" "$@"
+                ;;
+        esac
         ;;
 esac
-exec node "$repo/brain/src/cli.ts" "$@"
+node_bin=$(resolve_node)
+exec "$node_bin" "$repo/brain/src/cli.ts" "$@"

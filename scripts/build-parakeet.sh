@@ -22,40 +22,39 @@ if [[ -f $build/cache-rev && $(<"$build/cache-rev") == "$cache_rev-$source_rev" 
     -f $build/native/lib/libtranscribe.a ]] &&
     (cd -- "$build/native" && sha256sum --check --status SHA256SUMS); then
     printf 'Parakeet native bridge up to date (%s)\n' "$build/native"
-    exit 0
-fi
+else
+    command -v glslc >/dev/null || {
+        printf 'glslc is required on PATH for Parakeet Vulkan shader compilation.\n' >&2
+        exit 1
+    }
 
-command -v glslc >/dev/null || {
-    printf 'glslc is required on PATH for Parakeet Vulkan shader compilation.\n' >&2
-    exit 1
-}
-
-# shellcheck source=scripts/lib/spirv.sh
-source "$(dirname -- "${BASH_SOURCE[0]}")/lib/spirv.sh"
-if ! use_spirv_headers; then
-    printf 'SPIRV-HeadersConfig.cmake not found (install spirv-headers or set CMAKE_PREFIX_PATH).\n' >&2
-    exit 1
-fi
-
-rm -rf -- "$build/source" "$build/build" "$build/native" "$build/cache-rev"
-if ! [[ -f $build/source.tar.gz ]] || ! verify_sha256 "$source_sha" "$build/source.tar.gz"; then
-    rm -f -- "$build/source.tar.gz"
-    if ! download_verified "https://codeload.github.com/anomalyco/transcribe.cpp/tar.gz/$source_rev" \
-        "$build/source.tar.gz" "$source_sha"; then
-        printf 'transcribe.cpp source archive failed SHA-256 verification.\n' >&2
+    # shellcheck source=scripts/lib/spirv.sh
+    source "$(dirname -- "${BASH_SOURCE[0]}")/lib/spirv.sh"
+    if ! use_spirv_headers; then
+        printf 'SPIRV-HeadersConfig.cmake not found (install spirv-headers or set CMAKE_PREFIX_PATH).\n' >&2
         exit 1
     fi
+
+    rm -rf -- "$build/source" "$build/build" "$build/native" "$build/cache-rev"
+    if ! [[ -f $build/source.tar.gz ]] || ! verify_sha256 "$source_sha" "$build/source.tar.gz"; then
+        rm -f -- "$build/source.tar.gz"
+        if ! download_verified "https://codeload.github.com/anomalyco/transcribe.cpp/tar.gz/$source_rev" \
+            "$build/source.tar.gz" "$source_sha"; then
+            printf 'transcribe.cpp source archive failed SHA-256 verification.\n' >&2
+            exit 1
+        fi
+    fi
+    mkdir -- "$build/source"
+    tar -xzf "$build/source.tar.gz" -C "$build/source" --strip-components=1
+    cmake -S "$build/source" -B "$build/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DTRANSCRIBE_BUILD_TESTS=OFF -DTRANSCRIBE_BUILD_EXAMPLES=OFF -DTRANSCRIBE_BUILD_SHARED=OFF \
+        -DTRANSCRIBE_USE_SYSTEM_BLAS=OFF -DTRANSCRIBE_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF \
+        -DGGML_VULKAN_SHADER_TYPES=f32,f16,q8_0,q5_0 -DGGML_VULKAN_MUL_MAT_ID=OFF
+    cmake --build "$build/build" --parallel 4
+    cmake --install "$build/build" --prefix "$build/native"
+    (cd -- "$build/native"; sha256sum lib/*.a > SHA256SUMS)
+    printf '%s' "$cache_rev-$source_rev" > "$build/cache-rev"
 fi
-mkdir -- "$build/source"
-tar -xzf "$build/source.tar.gz" -C "$build/source" --strip-components=1
-cmake -S "$build/source" -B "$build/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DTRANSCRIBE_BUILD_TESTS=OFF -DTRANSCRIBE_BUILD_EXAMPLES=OFF -DTRANSCRIBE_BUILD_SHARED=OFF \
-    -DTRANSCRIBE_USE_SYSTEM_BLAS=OFF -DTRANSCRIBE_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_CCACHE=OFF \
-    -DGGML_VULKAN_SHADER_TYPES=f32,f16,q8_0,q5_0 -DGGML_VULKAN_MUL_MAT_ID=OFF
-cmake --build "$build/build" --parallel 4
-cmake --install "$build/build" --prefix "$build/native"
-(cd -- "$build/native"; sha256sum lib/*.a > SHA256SUMS)
-printf '%s' "$cache_rev-$source_rev" > "$build/cache-rev"
 
 mkdir -p -- "$models"
 if [[ -f $models/$model ]] && verify_sha256 "$model_sha" "$models/$model"; then

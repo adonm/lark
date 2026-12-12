@@ -14,7 +14,7 @@ separate process, and drives a virtual terminal over the real terminal protocol,
 IPC, Delta Chat stub, HTTP API, and CLI. No GPU, model weights, relay, or
 installed service is needed.
 
-Firmware source is 0.25.0 on both boards. The edge and brain ship from the same
+Firmware source is 0.27.0 on both boards. The edge and brain ship from the same
 checkout through `lark deploy`.
 
 [hk](https://hk.jdx.dev/) (`hk.pkl`) runs fast parallel lint/type/hygiene/C-host
@@ -99,7 +99,7 @@ Local: 16 cores, Go 1.26.10, Node 26.5, warm build cache, Go test cache warm.
 | Step | Warm |
 | --- | ---: |
 | shell | 0.6 s |
-| brain (typecheck + 123 tests) | 19.4 s |
+| brain (typecheck + test suite) | 19.4 s |
 | python | 0.0 s |
 | vet (+ `go mod verify`) | 0.5 s |
 | go-race | 0.0 s |
