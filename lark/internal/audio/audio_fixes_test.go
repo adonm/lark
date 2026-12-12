@@ -5,7 +5,9 @@ import (
 	"math/cmplx"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestFFT16PrecomputedMatchesNaiveDFT(t *testing.T) {
@@ -79,5 +81,54 @@ func TestSupertonicCloseSafeWhenNilOrRepeated(t *testing.T) {
 	}
 	if rate, ok := s.GenerateStream("hi", Voice{}, func() bool { return true }, func([]float32) bool { return true }); rate != 0 || ok {
 		t.Fatalf("closed Supertonic GenerateStream = (%d, %v)", rate, ok)
+	}
+}
+
+func TestSplitSupertonicTextPreservesContentAndUTF8(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+	}{
+		{
+			name: "long_story",
+			in:   "Once upon a time, on a sunny hill above the sea, lived a little pterodactyl named Pip. Pip loved collecting shiny pebbles, smooth shells, and tiny gears after big storms. One morning, Pip found a brass compass ticking softly beside a tide pool.",
+		},
+		{
+			name: "utf8_on_boundary",
+			in:   strings.Repeat("a", 159) + "—hello world after an em-dash across the 160 byte boundary.",
+		},
+		{
+			name: "unbroken_token",
+			in:   strings.Repeat("é", 120), // 240 bytes, no spaces
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var parts []string
+			rem := tc.in
+			for rem != "" {
+				chunk, next := splitSupertonicText(rem)
+				if chunk == "" {
+					t.Fatalf("empty chunk with remaining %q", rem)
+				}
+				if !utf8.ValidString(chunk) {
+					t.Fatalf("invalid UTF-8 chunk: %q", chunk)
+				}
+				if len(chunk) > 160 {
+					t.Fatalf("chunk len %d > 160: %q", len(chunk), chunk)
+				}
+				if len(next) >= len(rem) {
+					t.Fatalf("split did not make progress: rem=%d next=%d", len(rem), len(next))
+				}
+				parts = append(parts, chunk)
+				rem = next
+			}
+			// Every non-space character from input must survive intact.
+			want := strings.ReplaceAll(tc.in, " ", "")
+			got := strings.ReplaceAll(strings.Join(parts, ""), " ", "")
+			if got != want {
+				t.Fatalf("split dropped/altered text:\ngot:  %q\nwant: %q", got, want)
+			}
+		})
 	}
 }

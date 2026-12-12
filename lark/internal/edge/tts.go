@@ -15,6 +15,10 @@ const (
 	pcmPacket      = 4 << 10
 	ttsPrefill     = 250 * time.Millisecond
 	ttsPrefillByte = sampleRate * 2 * int(ttsPrefill) / int(time.Second)
+	// Keep at most 6 s of synthesized PCM ahead of real-time playback so the
+	// firmware's 12 s ring buffer (TTS_BUFFER_MS) always has headroom and never
+	// drops packets on long replies, while replies <= 6 s still stream unthrottled.
+	ttsMaxLead = 6 * time.Second
 )
 
 // clipCache is a bounded LRU of synthesized PCM keyed by voice and text.
@@ -108,12 +112,13 @@ func clipKey(voice, text string) string { return voice + "\x00" + text }
 // may be installed while a tune/metronome owns the playback channel, and the
 // actor must never block on speech that has nowhere to go yet.
 type ttsStream struct {
-	t     *Terminal
-	id    uint64
-	voice audio.Voice
-	ctx   context.Context
-	stop  context.CancelFunc
-	done  chan struct{}
+	t       *Terminal
+	id      uint64
+	voice   audio.Voice
+	maxLead time.Duration
+	ctx     context.Context
+	stop    context.CancelFunc
+	done    chan struct{}
 
 	mu      sync.Mutex
 	texts   []string
@@ -125,10 +130,43 @@ type ttsStream struct {
 func newTTSStream(t *Terminal, id uint64, voice audio.Voice) *ttsStream {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &ttsStream{
-		t: t, id: id, voice: voice,
+		t: t, id: id, voice: voice, maxLead: ttsMaxLead,
 		ctx: ctx, stop: cancel, done: make(chan struct{}),
 		notify: make(chan struct{}, 1),
 	}
+}
+
+// ttsPacer caps how far synthesized PCM can run ahead of real-time speaker
+// playback. Gaps between LLM sentences advance playUntil to now so idle pauses
+// never accumulate burst credit that would overflow the board's ring buffer.
+type ttsPacer struct {
+	maxLead   time.Duration
+	playUntil time.Time
+}
+
+func (p *ttsPacer) wait(ctx context.Context, bytes int) bool {
+	if p.maxLead <= 0 || bytes <= 0 {
+		return true
+	}
+	now := time.Now()
+	if p.playUntil.Before(now) {
+		p.playUntil = now
+	}
+	if d := p.playUntil.Sub(now) - p.maxLead; d > 0 {
+		timer := time.NewTimer(d)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+		now = time.Now()
+		if p.playUntil.Before(now) {
+			p.playUntil = now
+		}
+	}
+	p.playUntil = p.playUntil.Add(time.Duration(bytes/2) * time.Second / sampleRate)
+	return true
 }
 
 func (s *ttsStream) push(text string) {
@@ -189,10 +227,15 @@ func (s *ttsStream) run() {
 	}()
 	var scratch []float32
 	pending := make([]byte, 0, ttsPrefillByte+2*pcmPacket)
+	pacer := ttsPacer{maxLead: s.maxLead}
 	sent := false
 	flush := func() bool {
 		for len(pending) > 0 {
 			n := min(pcmPacket, len(pending))
+			if !pacer.wait(s.ctx, n) {
+				s.stop()
+				return false
+			}
 			chunk := bytes.Clone(pending[:n])
 			if !s.t.pcmBlocking(s.ctx, chunk) {
 				s.stop()
@@ -420,8 +463,12 @@ func (t *Terminal) playEphemeral(voiceID, text string, pinned bool) {
 }
 
 func (s *ttsStream) pendingSend(pcm []byte) bool {
+	pacer := ttsPacer{maxLead: s.maxLead}
 	for len(pcm) > 0 {
 		n := min(pcmPacket, len(pcm))
+		if !pacer.wait(s.ctx, n) {
+			return false
+		}
 		if !s.t.pcmBlocking(s.ctx, pcm[:n]) {
 			return false
 		}
@@ -655,6 +702,7 @@ func (t *Terminal) stopAudio(aborted bool) {
 	id := t.playback.awaitAck
 	t.playback.awaitAck, t.playback.awaitPCM = 0, false
 	t.screen.mode = modeIdle
+	t.drainPlaybackQueue()
 	if ttsID != 0 {
 		t.ctrl(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpStop, AudioID: ttsID}.Encode())
 		t.emitPlaybackDone(ttsID, aborted)

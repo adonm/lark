@@ -425,7 +425,7 @@ func (t *Terminal) handle(ev termEvent) {
 			t.playback.awaitAck = ev.tts.id
 			t.playback.awaitPCM = false
 			t.screen.mode = modeSpeaking
-			if !t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpEnd, AudioID: ev.tts.id}.Encode()) && t.native() == nil {
+			if !t.orderedEnd(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpEnd, AudioID: ev.tts.id}.Encode()) {
 				t.playback.awaitAck = 0
 				t.screen.mode = modeIdle
 				if held := t.playback.heldDone; held != 0 {
@@ -452,7 +452,7 @@ func (t *Terminal) handle(ev termEvent) {
 			t.playback.awaitAck = ev.pcmPlay.id
 			t.playback.awaitPCM = true
 			t.screen.mode = modeSpeaking
-			if !t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpEnd, AudioID: ev.pcmPlay.id}.Encode()) && t.native() == nil {
+			if !t.orderedEnd(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpEnd, AudioID: ev.pcmPlay.id}.Encode()) {
 				t.playback.awaitAck, t.playback.awaitPCM = 0, false
 				if t.playback.tts != nil && !t.playback.tts.started {
 					t.playback.tts.cancel()
@@ -586,6 +586,20 @@ func (t *Terminal) ordered(msgType uint8, payload []byte) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func (t *Terminal) orderedEnd(msgType uint8, payload []byte) bool {
+	nc := t.native()
+	if nc == nil {
+		return false
+	}
+	return nc.enqueueOrderedEnd(msgType, payload)
+}
+
+func (t *Terminal) drainPlaybackQueue() {
+	if nc := t.native(); nc != nil {
+		nc.drainPCM()
 	}
 }
 

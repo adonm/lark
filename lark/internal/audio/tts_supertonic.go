@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/k2-fsa/sherpa-onnx-go/v2/sherpa_onnx"
 )
@@ -110,18 +111,30 @@ func (s *Supertonic) Generate(text string, voice Voice, keepGoing func() bool) (
 		return more
 	}
 	var samples []float32
-	for text != "" && more {
+	for text = strings.TrimSpace(text); text != "" && more; text = strings.TrimSpace(text) {
 		var chunk string
 		chunk, text = splitSupertonicText(text)
+		if chunk == "" {
+			continue
+		}
 		audio := s.tts.GenerateWithConfig(chunk, &config, callback)
-		if audio == nil || len(audio.Samples) == 0 || audio.SampleRate != SupertonicRate {
+		if !more {
+			break
+		}
+		if audio == nil || audio.SampleRate != SupertonicRate {
 			return nil, 0
+		}
+		if len(audio.Samples) == 0 {
+			continue
 		}
 		if samples == nil {
 			samples = audio.Samples
 		} else {
 			samples = append(samples, audio.Samples...)
 		}
+	}
+	if len(samples) == 0 {
+		return nil, 0
 	}
 	return samples, SupertonicRate
 }
@@ -139,7 +152,8 @@ func (s *Supertonic) GenerateStream(text string, voice Voice, keepGoing func() b
 		return 0, false
 	}
 	config := s.generationConfig(voice)
-	emitted := false
+	anyEmitted := false
+	chunkEmitted := false
 	stopped := false
 	callback := func(samples []float32, _ float32) bool {
 		if !keepGoing() {
@@ -149,55 +163,76 @@ func (s *Supertonic) GenerateStream(text string, voice Voice, keepGoing func() b
 		if len(samples) == 0 {
 			return true
 		}
-		emitted = true
+		chunkEmitted = true
+		anyEmitted = true
 		if !emit(samples) {
 			stopped = true
 			return false
 		}
 		return true
 	}
-	for text != "" && !stopped {
+	for text = strings.TrimSpace(text); text != "" && !stopped; text = strings.TrimSpace(text) {
 		var chunk string
 		chunk, text = splitSupertonicText(text)
+		if chunk == "" {
+			continue
+		}
+		chunkEmitted = false
 		audio := s.tts.GenerateWithConfig(chunk, &config, callback)
 		if stopped {
 			break
 		}
 		if audio == nil || audio.SampleRate != SupertonicRate {
-			return 0, emitted
+			return 0, anyEmitted
 		}
-		if !emitted && len(audio.Samples) > 0 {
-			emitted = true
+		if !chunkEmitted && len(audio.Samples) > 0 {
+			anyEmitted = true
 			if !emit(audio.Samples) {
 				break
 			}
 		}
 	}
-	if !emitted {
+	if !anyEmitted {
 		return 0, false
 	}
 	return SupertonicRate, true
 }
 
 // Bound single-call ONNX inference latency by splitting long utterances at a
-// clause or word boundary.
+// clause, word, or UTF-8 rune boundary.
 func splitSupertonicText(text string) (chunk, rest string) {
 	const limit = 160
+	text = strings.TrimSpace(text)
 	if len(text) <= limit {
 		return text, ""
 	}
-	prefix := text[:limit+1]
+	// Find the largest valid UTF-8 boundary <= limit (plus one byte if that byte
+	// is an ASCII space so a word ending right at limit stays intact).
+	end := limit
+	if end < len(text) && text[end] == ' ' {
+		return strings.TrimSpace(text[:end]), strings.TrimSpace(text[end+1:])
+	}
+	for end > 0 && !utf8.RuneStart(text[end]) {
+		end--
+	}
+	prefix := text[:end]
 	split := strings.LastIndexByte(prefix, ' ')
-	if split <= 0 {
-		return text, ""
-	}
-	for i := split; i > limit/2; i-- {
-		if prefix[i] == ' ' && strings.ContainsRune(",;:.?!", rune(prefix[i-1])) {
-			split = i
-			break
+	if split > 0 {
+		for i := split; i > limit/2; i-- {
+			if prefix[i] == ' ' && strings.ContainsRune(",;:.?!", rune(prefix[i-1])) {
+				split = i
+				break
+			}
 		}
+		return strings.TrimSpace(text[:split]), strings.TrimSpace(text[split+1:])
 	}
-	return text[:split], text[split+1:]
+	// No space within limit: split cleanly on a UTF-8 rune boundary so ONNX
+	// never receives unbounded unbroken input or malformed UTF-8.
+	if end == 0 {
+		_, size := utf8.DecodeRuneInString(text)
+		end = size
+	}
+	return text[:end], strings.TrimSpace(text[end:])
 }
 
 func (s *Supertonic) Close() {

@@ -358,3 +358,93 @@ func TestTTSStreamCancelledBeforeStartNeverSynthesizes(t *testing.T) {
 	default:
 	}
 }
+
+func TestTTSStreamPacesLongSpeechWithoutExceedingLead(t *testing.T) {
+	// 8 chunks × 100 ms at 44.1 kHz = 800 ms of speech with a 150 ms max lead.
+	fake := newStreamFakeTTS(8, 4410)
+	st := newStreamTerminal(fake)
+	st.s.maxLead = 150 * time.Millisecond
+
+	t0 := time.Now()
+	go st.s.run()
+	st.s.push("a long reply that must pace to stay inside the board ring buffer")
+	st.s.endInput()
+
+	select {
+	case <-st.s.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("paced stream did not finish")
+	}
+	elapsed := time.Since(t0)
+	// First ~150 ms prefills immediately; the remaining ~650 ms must pace.
+	if elapsed < 450*time.Millisecond {
+		t.Fatalf("stream finished in %s, expected pacing >= 450ms", elapsed)
+	}
+	var got int
+	for {
+		select {
+		case msg := <-st.nc.pcmOut:
+			got += len(msg.payload)
+			continue
+		default:
+		}
+		break
+	}
+	// 800 ms at 16 kHz s16le = 25,600 bytes.
+	if got < 24000 {
+		t.Fatalf("paced stream emitted %d bytes, want ~25600", got)
+	}
+}
+
+func TestTTSStreamCancelUnblocksPacingImmediately(t *testing.T) {
+	// 20 chunks × 500 ms = 10 s of speech with a tiny 100 ms max lead.
+	fake := newStreamFakeTTS(20, 22050)
+	st := newStreamTerminal(fake)
+	st.s.maxLead = 100 * time.Millisecond
+	go st.s.run()
+	st.s.push("very long story that gets cancelled mid-pace")
+
+	if got := st.nextPCM(t, 2*time.Second); len(got) == 0 {
+		t.Fatal("first PCM frame is empty")
+	}
+	t0 := time.Now()
+	st.s.cancel()
+	select {
+	case <-st.s.done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("cancel did not unblock pacing promptly")
+	}
+	if d := time.Since(t0); d > 250*time.Millisecond {
+		t.Fatalf("cancel took %s while pacing", d)
+	}
+}
+
+func TestPendingEndDeliveredInOrderWhenPCMQueueFull(t *testing.T) {
+	nc := &nativeConn{
+		pcmOut:    make(chan outMsg, 2),
+		endNotify: make(chan struct{}, 1),
+	}
+	nc.pcmOut <- outMsg{msgType: proto.MsgTTSPCM, payload: []byte{1, 2}}
+	nc.pcmOut <- outMsg{msgType: proto.MsgTTSPCM, payload: []byte{3, 4}}
+
+	endPayload := proto.ProtoTTSCtrl{Op: proto.TtsOpEnd, AudioID: 99}.Encode()
+	if !nc.enqueueOrderedEnd(proto.MsgTTSCtrl, endPayload) {
+		t.Fatal("enqueueOrderedEnd returned false on open connection")
+	}
+
+	m1, _, ok1 := nc.nextMsg()
+	m2, _, ok2 := nc.nextMsg()
+	m3, _, ok3 := nc.nextMsg()
+	if !ok1 || !ok2 || !ok3 {
+		t.Fatalf("nextMsg ok = (%v, %v, %v), want all true", ok1, ok2, ok3)
+	}
+	if m1.msgType != proto.MsgTTSPCM || m2.msgType != proto.MsgTTSPCM {
+		t.Fatalf("first two messages were (%d, %d), want MsgTTSPCM", m1.msgType, m2.msgType)
+	}
+	if m3.msgType != proto.MsgTTSCtrl || !bytes.Equal(m3.payload, endPayload) {
+		t.Fatalf("third message = (%d, %x), want TtsOpEnd", m3.msgType, m3.payload)
+	}
+	if _, _, ok4 := nc.nextMsg(); ok4 {
+		t.Fatal("unexpected fourth message after pendingEnd drained")
+	}
+}

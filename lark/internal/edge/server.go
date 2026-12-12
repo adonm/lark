@@ -35,6 +35,14 @@ type nativeConn struct {
 	ctrlOut chan outMsg
 	pcmOut  chan outMsg
 
+	// pendingEnd holds a single TtsOpEnd control frame when pcmOut was full at
+	// stream completion so it is never silently dropped and still transmits in
+	// strict FIFO order right after the last queued PCM packet.
+	endMu      sync.Mutex
+	pendingEnd outMsg
+	endPending bool
+	endNotify  chan struct{}
+
 	frameMu      sync.Mutex
 	pendingFrame outMsg
 	framePending bool
@@ -114,6 +122,54 @@ func (c *nativeConn) enqueuePCMBlocking(ctx context.Context, payload []byte) boo
 	}
 }
 
+func (c *nativeConn) enqueueOrderedEnd(msgType uint8, payload []byte) bool {
+	if c.closed.Load() {
+		return false
+	}
+	select {
+	case c.pcmOut <- outMsg{msgType, payload}:
+		return true
+	default:
+	}
+	c.endMu.Lock()
+	c.pendingEnd = outMsg{msgType, payload}
+	c.endPending = true
+	c.endMu.Unlock()
+	if c.endNotify != nil {
+		select {
+		case c.endNotify <- struct{}{}:
+		default:
+		}
+	}
+	return true
+}
+
+func (c *nativeConn) takePendingEnd() (outMsg, bool) {
+	c.endMu.Lock()
+	defer c.endMu.Unlock()
+	if !c.endPending {
+		return outMsg{}, false
+	}
+	msg := c.pendingEnd
+	c.pendingEnd = outMsg{}
+	c.endPending = false
+	return msg, true
+}
+
+func (c *nativeConn) drainPCM() {
+	c.endMu.Lock()
+	c.pendingEnd = outMsg{}
+	c.endPending = false
+	c.endMu.Unlock()
+	for {
+		select {
+		case <-c.pcmOut:
+		default:
+			return
+		}
+	}
+}
+
 func (c *nativeConn) enqueueFrame(payload []byte) bool {
 	if c.closed.Load() {
 		return false
@@ -165,6 +221,9 @@ func (c *nativeConn) nextMsg() (outMsg, bool, bool) {
 	case msg := <-c.pcmOut:
 		return msg, true, true
 	default:
+	}
+	if msg, ok := c.takePendingEnd(); ok {
+		return msg, false, true
 	}
 	if msg, ok := c.takeFrame(); ok {
 		return msg, false, true
@@ -254,6 +313,7 @@ func (c *nativeConn) writeLoop() {
 				c.setReason("write: " + err.Error())
 				return
 			}
+		case <-c.endNotify:
 		case <-c.frameNotify:
 		case <-ping.C:
 			if err := c.sendPing(); err != nil {
@@ -514,6 +574,7 @@ func (s *terminalServer) serve(conn net.Conn) {
 		t: t, conn: conn, remoteIP: remoteIP, ssrc: ssrc, started: time.Now(),
 		ctrlOut:     make(chan outMsg, 64),
 		pcmOut:      make(chan outMsg, 192),
+		endNotify:   make(chan struct{}, 1),
 		frameNotify: make(chan struct{}, 1),
 		done:        make(chan struct{}),
 	}

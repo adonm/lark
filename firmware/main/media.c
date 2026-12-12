@@ -29,7 +29,7 @@ enum {
     TTS_BUFFER_MS = 12000,
     TTS_BYTES = AUDIO_RATE * (TTS_BUFFER_MS / 1000) * (int)sizeof(int16_t),
     TTS_BLOCK = 1280,
-    TTS_SEND_WAIT_MS = 250,
+    TTS_SEND_WAIT_MS = 500,
 };
 _Static_assert(TTS_BUFFER_MS * 2 >= TTS_LEAD_MS * 3, "TTS ring must hold at least 1.5x the server audio lead");
 
@@ -197,17 +197,20 @@ bool media_tts_pcm(const void *data, size_t bytes)
     // Single-producer/single-consumer StreamBuffer: lock-free between net_service and media.
     // Backpressure: hold the TCP read until the player drains room, but keep
     // reading control messages when a stuck player outlives the wait.
-    for (unsigned waited = 0; xStreamBufferSpacesAvailable(tts) < bytes; waited += 5) {
+    // Use real wall time and at least 1 RTOS tick: at CONFIG_FREERTOS_HZ=100,
+    // pdMS_TO_TICKS(5) is 0 and would spin-drop without waiting for playback.
+    int64_t deadline_us = esp_timer_get_time() + (int64_t)TTS_SEND_WAIT_MS * 1000LL;
+    while (xStreamBufferSpacesAvailable(tts) < bytes) {
         if (!atomic_load_explicit(&stream.open, memory_order_acquire) ||
             atomic_load_explicit(&stream.ended, memory_order_acquire)) {
             return false;
         }
-        if (waited >= TTS_SEND_WAIT_MS) {
+        if (esp_timer_get_time() >= deadline_us) {
             // Drop this whole packet rather than aborting an audible reply.
             atomic_fetch_add_explicit(&telemetry_io.audio_drops, 1, memory_order_relaxed);
             return true;
         }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        vTaskDelay(1);
     }
     if (xStreamBufferSend(tts, data, bytes, 0) != bytes) {
         atomic_fetch_add_explicit(&telemetry_io.audio_drops, 1, memory_order_relaxed);
