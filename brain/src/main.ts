@@ -123,14 +123,26 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
   const db = new LarkDb(config.dbPath);
   const library = new Library(config.libraryDir);
   let router: Router | undefined;
+  let edgeRef: EdgeClient | undefined;
+  let portraitsRef: PortraitManager | undefined;
 
   const timers = new TimerScheduler(db, {
     onFire: (timer: Timer) => {
       if (router === undefined) return;
       const terminal = router.terminalForCompanion(timer.companionId);
-      if (terminal === undefined) return;
+      if (terminal === undefined) {
+        log(`timer ${timer.id} fired for ${timer.companionId}, but no terminal is online`);
+        return;
+      }
       if (timer.chime !== "") {
-        options.log?.(`timer ${timer.id} chime ${timer.chime}`);
+        log(`timer ${timer.id} chime ${timer.chime}`);
+        edgeRef?.chime(terminal, timer.chime);
+      }
+      if (timer.notes.length > 0) {
+        const tune = timer.notes.map((note) => ({ note, beats: 0.5 }));
+        void router.audioTune(timer.companionId, 120, "chime", tune, timer.label).catch((error: unknown) => {
+          log(`timer ${timer.id} notes: ${errMessage(error)}`);
+        });
       }
       if (timer.wakeAgent) {
         void router.wakeTimer(timer);
@@ -176,11 +188,31 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       ? {}
       : { models: { primary: modelSpec, fallback: modelSpec, deep: modelSpec } }),
     onLog: (line) => log(line),
+    terminalForCompanion: (companionId) => router?.terminalForCompanion(companionId),
+    setVolume: (terminalId, volume) => router?.setVolume(terminalId, volume),
+    refreshCompanion: async (companionId) => {
+      await router?.refreshCompanion(companionId);
+    },
+    requestPortrait: (companionId, spec) => {
+      if (portraitsRef === undefined) throw new Error("portrait generation is unavailable");
+      void portraitsRef.request(companionId, spec).catch((error: unknown) => {
+        log(`portrait ${companionId}: ${errMessage(error)}`);
+      });
+    },
     onEmit: (event) => {
-      if (router === undefined) return;
-      if (event.to !== undefined && event.to !== "" && event.say !== undefined) {
+      if (router === undefined || event.say === undefined) return;
+      if (event.to === "all") {
+        const seen = new Set<string>();
+        for (const terminal of router.onlineTerminals()) {
+          if (seen.has(terminal.companionId)) continue;
+          seen.add(terminal.companionId);
+          void router.sayNow(terminal.companionId, event.say);
+        }
+        return;
+      }
+      if (event.to !== undefined && event.to !== "") {
         void router.sayNow(event.to, event.say);
-      } else if (event.say !== undefined) {
+      } else {
         const first = router.defaultCompanion();
         if (first !== undefined) void router.sayNow(first.id, event.say);
       }
@@ -191,6 +223,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     socketPath: config.edgeSock,
     log: (line) => log(line),
   });
+  edgeRef = edge;
 
   let routerRef: Router | undefined;
   const portraits = new PortraitManager({
@@ -205,6 +238,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       await routerRef?.sayNow(companionId, text);
     },
   });
+  portraitsRef = portraits;
 
   const remote = new RemoteManager({
     db,
@@ -229,7 +263,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
             return await routerRef.notifyDcTurn(turn);
           },
           onSay: async (companionId, text) => {
-            await routerRef?.sayNow(companionId, text);
+            return (await routerRef?.sayNow(companionId, text)) ?? false;
           },
           onStory: async (companionId, storyId) => {
             await routerRef?.openStory(companionId, storyId, false);
@@ -286,7 +320,10 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       opencode: true,
     });
   } catch (error) {
-    await brain.close();
+    timers.stop();
+    await dc?.close().catch(() => undefined);
+    await remote.close().catch(() => undefined);
+    await brain.close().catch(() => undefined);
     void edge.close();
     db.close();
     library.close();

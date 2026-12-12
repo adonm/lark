@@ -371,7 +371,7 @@ export class TimerScheduler {
       }
       this.#db.deleteTimer(id);
       this.#disarm(id);
-      return [timer.companionId];
+      return [id];
     }
     const ids = this.#db
       .listTimers(companionId)
@@ -398,8 +398,11 @@ export class TimerScheduler {
     const recent = this.#recentlyFired.get(id);
     if (recent === undefined) return new TimerError(404, "Timer not found");
     const ageMs = this.#now().getTime() - recent.firedAtMs;
-    if (ageMs > TIMER_RECENT_MS || recent.companionId !== companionId.toLowerCase()) {
+    if (ageMs > TIMER_RECENT_MS) {
       this.#recentlyFired.delete(id);
+      return new TimerError(404, "Timer not found");
+    }
+    if (recent.companionId !== companionId.toLowerCase()) {
       return new TimerError(404, "Timer not found");
     }
     const ago = Math.max(0, Math.round(ageMs / 1000));

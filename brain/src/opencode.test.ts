@@ -142,6 +142,16 @@ class MockModel {
           call("lark_state", { companion_id: "cake", include: ["me"] });
           return;
         }
+        if (prompt.includes("CODEMODE")) {
+          call("execute", {
+            code: `
+              const s = await tools.lark.state({ include: ["me"] });
+              await tools.lark.patch({ companion: { form: "a silver fox" } });
+              return s.me.name;
+            `,
+          });
+          return;
+        }
         if (prompt.includes("TOOLSTATE")) {
           call("lark_state", { companion_id: "cake", include: ["me", "messages"] });
           return;
@@ -410,7 +420,12 @@ test("native tools round trip through the model", async () => {
 
   model.reset();
   await drain(brain.runTurn({ sessionID, text: "TOOLSTATE now" }));
-  assert.ok(model.toolNames().includes("lark_state"));
+  assert.ok(model.toolNames().includes("execute"), "psychoscript execute tool should be exposed");
+  assert.ok(model.toolResults().some((content) => content.includes("Cake")));
+
+  model.reset();
+  await drain(brain.runTurn({ sessionID, text: "CODEMODE now" }));
+  assert.equal(db.getCompanion("cake")?.form, "a silver fox");
   assert.ok(model.toolResults().some((content) => content.includes("Cake")));
 
   model.reset();
@@ -431,10 +446,6 @@ test("native tools round trip through the model", async () => {
   await drain(brain.runTurn({ sessionID, text: "TOOLAUDIO now" }));
   assert.ok(audioCalls.includes("metronome:100:4:10"));
   assert.ok(model.toolResults().some((content) => content.includes("Metronome")));
-
-  for (const name of ["lark_state", "lark_patch", "lark_story", "lark_library", "lark_emit", "lark_audio"]) {
-    assert.ok(model.toolNames().includes(name), `missing tool ${name}`);
-  }
 });
 
 test("strict tool validation rejects unknown fields without dropping them", async () => {

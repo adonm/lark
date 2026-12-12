@@ -214,7 +214,11 @@ export class PortraitManager {
     }
 
     const previous = companion.portraitId;
-    this.#db.patchCompanion(companionId, { portraitId: id });
+    const form = spec.form?.trim();
+    this.#db.patchCompanion(companionId, {
+      portraitId: id,
+      ...(form === undefined || form === "" ? {} : { form }),
+    });
     try {
       await this.#onReady?.(companionId, id);
     } catch (error) {
@@ -231,11 +235,15 @@ export class PortraitManager {
 
   #cleanup(_previous: string, current: string): void {
     if (!existsSync(this.#dir)) return;
+    const active = new Set<string>([current]);
+    for (const companion of this.#db.listCompanions()) {
+      if (companion.portraitId !== "") active.add(companion.portraitId);
+    }
     for (const entry of readdirSync(this.#dir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      // Only completed portrait directories are removed; temp dirs are owned
-      // by an in-flight request and clean themselves up on failure.
-      if (entry.name === current || !PORTRAIT_ID.test(entry.name)) continue;
+      // Only completed, unreferenced portrait directories are removed; temp
+      // dirs are owned by an in-flight request and clean themselves up on error.
+      if (active.has(entry.name) || !PORTRAIT_ID.test(entry.name)) continue;
       rmSync(join(this.#dir, entry.name), { recursive: true, force: true });
     }
   }

@@ -94,6 +94,7 @@ class Hardware {
   #closed = false;
   #seq = 0;
   #rtpSeq = 0;
+  #revLo = 0;
 
   constructor(socket: Socket) {
     this.socket = socket;
@@ -138,6 +139,9 @@ class Hardware {
   }
 
   #deliver(frame: Frame): void {
+    if (frame.type === MSG_FRAME && frame.payload.length >= 12) {
+      this.#revLo = frame.payload.readUInt16LE(10);
+    }
     const index = this.#waiters.findIndex((waiter) => waiter.type === undefined || waiter.type === frame.type);
     if (index >= 0) {
       const [waiter] = this.#waiters.splice(index, 1);
@@ -190,7 +194,7 @@ class Hardware {
     payload[0] = 0;
     payload.writeUInt16LE(Math.round(x), 2);
     payload.writeUInt16LE(Math.round(y), 4);
-    payload.writeUInt16LE(0, 6);
+    payload.writeUInt16LE(this.#revLo, 6);
     this.send(MSG_POINTER, payload);
   }
 
@@ -661,7 +665,7 @@ test("real Go edge + Node brain + stub Delta Chat end to end", { timeout: 180_00
     } finally {
       checkDb.close();
     }
-    assert.ok(mock.toolNames().includes("lark_patch"));
+    assert.ok(mock.toolNames().includes("execute"));
 
     // Restart the brain while the edge and hardware keep their TCP session.
     assert.equal(device.connections, 1);
@@ -674,7 +678,7 @@ test("real Go edge + Node brain + stub Delta Chat end to end", { timeout: 180_00
     brainEnv.LARK_DC_STUB_PORT = String(await freePort());
     brain = spawnBrain("brain-2");
     await waitHttp(`http://127.0.0.1:${httpPort}/health`, 20_000);
-    await waitHome();
+    await waitHits("listen");
     await device.ping();
     assert.equal(device.connections, 1);
 

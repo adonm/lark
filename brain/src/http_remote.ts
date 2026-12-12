@@ -1,6 +1,6 @@
 // Scoped /remote page: token auth, SSE state/capture streams, remote commands,
 // the PWA manifest and icons, history, and byte-range WAV playback.
-import { readFileSync, statSync } from "node:fs";
+import { createReadStream, readFileSync, statSync } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
@@ -45,26 +45,40 @@ const ONE_PIXEL_PNG = Buffer.from(
   "base64",
 );
 
-// The page template is static; cache it until its mtime or size changes so a
-// reload only stats the file.
-let indexTemplate: { mtimeMs: number; size: number; text: string } | undefined;
+// The page template is static; cache it per path until its mtime or size changes.
+const indexTemplates = new Map<string, { mtimeMs: number; size: number; text: string }>();
 
-function remotePage(name: string, token: string): string {
-  const file = join(DEFAULT_REMOTE_DIR, "index.html");
+function remotePage(remoteDir: string, name: string, token: string): string {
+  const file = join(remoteDir, "index.html");
   let index = "";
   try {
     const info = statSync(file);
-    if (indexTemplate === undefined || indexTemplate.mtimeMs !== info.mtimeMs || indexTemplate.size !== info.size) {
-      indexTemplate = { mtimeMs: info.mtimeMs, size: info.size, text: readFileSync(file, "utf8") };
+    const cached = indexTemplates.get(file);
+    if (cached === undefined || cached.mtimeMs !== info.mtimeMs || cached.size !== info.size) {
+      const fresh = { mtimeMs: info.mtimeMs, size: info.size, text: readFileSync(file, "utf8") };
+      indexTemplates.set(file, fresh);
+      index = fresh.text;
+    } else {
+      index = cached.text;
     }
-    index = indexTemplate.text;
   } catch {
     throw fail(500, "Remote page unavailable");
   }
+  const encodedToken = encodeURIComponent(token);
+  const escapedTokenHtml = token.replaceAll("&", "&amp;").replaceAll('"', "&#34;").replaceAll("<", "&lt;");
+  const escapedName = name.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   return index
-    .replaceAll("{{TOKEN}}", encodeURIComponent(token))
-    .replaceAll("{{TOKEN_HTML}}", token.replaceAll("&", "&amp;").replaceAll('"', "&#34;").replaceAll("<", "&lt;"))
-    .replaceAll("{{NAME}}", name.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;"));
+    .replaceAll("{{TOKEN}}", () => encodedToken)
+    .replaceAll("{{TOKEN_HTML}}", () => escapedTokenHtml)
+    .replaceAll("{{NAME}}", () => escapedName);
+}
+
+function decodeParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw fail(400, "Invalid path encoding");
+  }
 }
 
 function authToken(req: IncomingMessage, query: URL): string {
@@ -110,9 +124,17 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
 } {
   const { db, router, remote, captures } = options;
   const portraits = options.portraits;
-  // The portrait sheet is at most one image per companion generation; keep the
-  // last body so repeated page loads and SSE reconnects avoid disk reads.
+  const remoteDir = options.remoteDir ?? DEFAULT_REMOTE_DIR;
+  // Bounded portrait sheet cache shared across companions so multi-companion
+  // households do not thrash disk reads on every request.
   const portraitCache = new Map<string, CachedAsset>();
+  const trimPortraitCache = (): void => {
+    while (portraitCache.size > 32) {
+      const oldest = portraitCache.keys().next().value;
+      if (oldest === undefined) break;
+      portraitCache.delete(oldest);
+    }
+  };
 
   async function handleRemote(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const path = url.pathname;
@@ -124,7 +146,7 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
     if (path === REMOTE_PATH && req.method === "GET") {
       const companion = db.getCompanion(scope.companionId);
       const name = companion?.name ?? "Lark";
-      const body = Buffer.from(remotePage(name, raw));
+      const body = Buffer.from(remotePage(remoteDir, name, raw));
       res.writeHead(200, {
         "content-type": "text/html; charset=utf-8",
         "content-length": String(body.length),
@@ -137,7 +159,7 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
     }
 
     if (path === `${REMOTE_PATH}/events` && req.method === "GET") {
-      await streamEvents(req, res, scope);
+      await streamEvents(req, res, scope, raw);
       return;
     }
 
@@ -175,22 +197,30 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
       return;
     }
     if (path === `${REMOTE_PATH}/pwa/icon-192.png` || path === `${REMOTE_PATH}/pwa/icon-512.png` || path === `${REMOTE_PATH}/pwa/maskable-512.png`) {
-      let body = ONE_PIXEL_PNG;
       const portraitDir = portraits?.dirFor(companion?.portraitId ?? "");
       if (portraitDir !== undefined) {
         try {
-          body = readFileSync(join(portraitDir, "sheet.png"));
+          serveCachedAsset(_req, res, {
+            file: join(portraitDir, "sheet.png"),
+            cache: portraitCache,
+            kind: "image/png",
+            headers: { "cache-control": "private, max-age=60", "content-security-policy": REMOTE_CSP },
+            notFound: "No portrait",
+            readNotFound: "No portrait",
+          });
+          trimPortraitCache();
+          return;
         } catch {
-          body = ONE_PIXEL_PNG;
+          // Fall back to the 1px PNG when the portrait file is unavailable.
         }
       }
-      sendBytes(res, 200, "image/png", body, { "content-security-policy": REMOTE_CSP });
+      sendBytes(res, 200, "image/png", ONE_PIXEL_PNG, { "content-security-policy": REMOTE_CSP });
       return;
     }
     throw fail(404, "Not found");
   }
 
-  async function streamEvents(req: IncomingMessage, res: ServerResponse, scope: RemoteTokenScope): Promise<void> {
+  async function streamEvents(req: IncomingMessage, res: ServerResponse, scope: RemoteTokenScope, rawToken: string): Promise<void> {
     res.writeHead(200, {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-cache",
@@ -199,9 +229,22 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
     });
     res.write("retry: 2000\n\n");
     let closed = false;
-    req.on("close", () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let unsubscribeRouter = (): void => undefined;
+    let unsubscribeCaptures = (): void => undefined;
+    let unsubscribeRevoke = (): void => undefined;
+    let keep: ReturnType<typeof setInterval> | undefined;
+    const closeStream = (): void => {
+      if (closed) return;
       closed = true;
-    });
+      if (timer !== undefined) clearTimeout(timer);
+      if (keep !== undefined) clearInterval(keep);
+      unsubscribeRouter();
+      unsubscribeCaptures();
+      unsubscribeRevoke();
+      res.end();
+    };
+    req.on("close", closeStream);
     const initial = router.snapshot(scope.companionId);
     const send = (event: string, value: unknown): boolean => {
       if (closed) return false;
@@ -214,10 +257,13 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
     let captureKey = JSON.stringify(initialCapture);
     if (!send("capture", initialCapture)) return;
 
-    let timer: ReturnType<typeof setTimeout> | undefined;
     const flush = (): void => {
       timer = undefined;
       if (closed) return;
+      if (remote.authorize(rawToken) === undefined) {
+        closeStream();
+        return;
+      }
       const snapshot = router.snapshot(scope.companionId);
       const nextKey = snapshotKey(snapshot);
       if (nextKey !== key) {
@@ -236,23 +282,23 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
       timer = setTimeout(flush, REMOTE_PUSH_COALESCE_MS);
       timer.unref?.();
     };
-    const unsubscribeRouter = router.subscribe(schedule);
-    const unsubscribeCaptures = captures.subscribe?.(schedule) ?? (() => undefined);
+    unsubscribeRouter = router.subscribe(schedule);
+    unsubscribeCaptures = captures.subscribe?.(schedule) ?? (() => undefined);
+    unsubscribeRevoke = remote.subscribeRevoke?.(() => {
+      if (remote.authorize(rawToken) === undefined) closeStream();
+    }) ?? (() => undefined);
     // A slow safety net also refreshes capture countdowns, which tick without a
     // database mutation; real state changes never wait for it.
-    const keep = setInterval(() => {
+    keep = setInterval(() => {
       if (closed) return;
+      if (remote.authorize(rawToken) === undefined) {
+        closeStream();
+        return;
+      }
       res.write(": keep-alive\n\n");
       flush();
     }, REMOTE_KEEPALIVE_MS);
     keep.unref?.();
-    req.on("close", () => {
-      if (timer !== undefined) clearTimeout(timer);
-      clearInterval(keep);
-      unsubscribeRouter();
-      unsubscribeCaptures();
-      res.end();
-    });
   }
 
   function servePortrait(req: IncomingMessage, res: ServerResponse, companionId: string): void {
@@ -266,8 +312,8 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
       headers: { "cache-control": "private, max-age=60" },
       notFound: "No portrait",
       readNotFound: "No portrait",
-      exclusive: true,
     });
+    trimPortraitCache();
   }
 
   async function handleRemoteApi(req: IncomingMessage, res: ServerResponse, path: string, scope: RemoteTokenScope): Promise<void> {
@@ -282,7 +328,8 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
     if (name === "say" && method === "POST") {
       const body = await readJson(req);
       const message = requiredText(body.text, "text", 500, "Enter something to say");
-      await router.sayNow(companionId, message);
+      const delivered = await router.sayNow(companionId, message);
+      if (!delivered) throw fail(409, "Device is offline");
       okState(res, router, companionId, "Said it.");
       return;
     }
@@ -335,16 +382,16 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
     if (name.startsWith("captures/")) {
       const rest = name.slice("captures/".length);
       if (rest.endsWith("/transcribe") && method === "POST") {
-        const capture = decodeURIComponent(rest.slice(0, -"/transcribe".length));
+        const capture = decodeParam(rest.slice(0, -"/transcribe".length));
         sendJson(res, 200, await captures.transcribe(companionId, capture));
         return;
       }
       if (rest.endsWith(".wav") && method === "GET") {
-        await serveCaptureWav(req, res, companionId, decodeURIComponent(rest.slice(0, -4)));
+        await serveCaptureWav(req, res, companionId, decodeParam(rest.slice(0, -4)));
         return;
       }
       if (method === "DELETE") {
-        captures.remove(companionId, decodeURIComponent(rest));
+        captures.remove(companionId, decodeParam(rest));
         res.writeHead(204).end();
         return;
       }
@@ -375,18 +422,41 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
     }
     const range = req.headers.range;
     if (range === undefined) {
-      const body = readFileSync(path);
-      sendBytes(res, 200, "audio/wav", body, { "accept-ranges": "bytes" });
+      res.writeHead(200, {
+        "content-type": "audio/wav",
+        "content-length": String(info.size),
+        "accept-ranges": "bytes",
+        "x-content-type-options": "nosniff",
+      });
+      await new Promise<void>((resolveStream, rejectStream) => {
+        const stream = createReadStream(path);
+        stream.on("error", rejectStream);
+        res.on("finish", resolveStream);
+        res.on("close", resolveStream);
+        stream.pipe(res);
+      });
       return;
     }
     const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-    if (match === null) {
+    if (match === null || (match[1] === "" && match[2] === "") || info.size === 0) {
       res.writeHead(416, { "content-range": `bytes */${info.size}` }).end();
       return;
     }
-    const start = match[1] === "" ? 0 : Number.parseInt(match[1] ?? "0", 10);
-    const end = match[2] === "" ? info.size - 1 : Math.min(info.size - 1, Number.parseInt(match[2] ?? "", 10));
-    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end) {
+    let start: number;
+    let end: number;
+    if (match[1] === "") {
+      const suffix = Number.parseInt(match[2] ?? "", 10);
+      if (!Number.isInteger(suffix) || suffix <= 0) {
+        res.writeHead(416, { "content-range": `bytes */${info.size}` }).end();
+        return;
+      }
+      start = Math.max(0, info.size - suffix);
+      end = info.size - 1;
+    } else {
+      start = Number.parseInt(match[1] ?? "0", 10);
+      end = match[2] === "" ? info.size - 1 : Math.min(info.size - 1, Number.parseInt(match[2] ?? "", 10));
+    }
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= info.size || start > end) {
       res.writeHead(416, { "content-range": `bytes */${info.size}` }).end();
       return;
     }

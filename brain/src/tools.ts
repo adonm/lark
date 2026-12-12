@@ -1,4 +1,5 @@
-// The five native tools handed to the embedded OpenCode host.
+// The six native tools handed to the embedded OpenCode host (exposed in
+// psychoscript Code Mode under `tools.lark.*`).
 import { Plugin } from "@opencode/plugin";
 import type { Tool } from "@opencode/schema/tool";
 
@@ -11,6 +12,8 @@ import type { CompanionInstruction, EmitEvent } from "./opencode.ts";
 import type { SpeculationGate } from "./oc_plugins.ts";
 import type { TuneNote } from "./edge_client.ts";
 import type { SongMatch } from "./song_id.ts";
+import type { PortraitSpec } from "./portraits.ts";
+import { VOICES } from "./router_ui.ts";
 import { clockParts } from "./util.ts";
 
 export class ToolInputError extends Error {
@@ -234,16 +237,27 @@ export interface ToolDeps {
   audio?: AudioOps;
   companionFor: (sessionID: string) => string | undefined;
   setCompanion: (sessionID: string, companion: CompanionInstruction) => Promise<void>;
+  terminalForCompanion?: (companionId: string) => string | undefined;
+  setVolume?: (terminalId: string, volume: number) => void;
+  refreshCompanion?: (companionId: string) => Promise<void>;
+  requestPortrait?: (companionId: string, spec: PortraitSpec) => Promise<void> | void;
   /** Injectable clock so state reads stay deterministic in tests. */
   now?: () => number;
 }
+
+const OBJECT_OUTPUT = { type: "object", additionalProperties: true } as unknown as ToolSchema;
+const LARK_TOOL_OPTIONS = { namespace: "lark", codemode: { pinned: true } } as const;
 
 export interface NativeTool {
   name: string;
   description: string;
   input: ToolSchema;
-  options: { codemode: boolean };
-  execute: (input: unknown, context: { sessionID: string; signal: AbortSignal }) => Promise<{ content: string }>;
+  output: ToolSchema;
+  options: { readonly namespace: "lark"; readonly codemode: { readonly pinned: true } };
+  execute: (
+    input: unknown,
+    context: { sessionID: string; signal: AbortSignal },
+  ) => Promise<{ output: Record<string, unknown>; content: string }>;
 }
 
 /** The native tools in registration order; the plugin and tests share it. */
@@ -263,14 +277,18 @@ export function toolPlugin(deps: ToolDeps): Plugin.Plugin {
     id: "lark.tools",
     async setup(ctx) {
       await ctx.tool.transform((editor) => {
+        editor.namespace({
+          name: "lark",
+          description: "Companion state, patches, stories, offline library, speech, and audio tools",
+        });
         for (const tool of nativeTools(deps)) editor.add(tool);
       });
     },
   });
 }
 
-function textResult(value: unknown): { content: string } {
-  return { content: JSON.stringify(value) };
+function textResult(value: Record<string, unknown>): { output: Record<string, unknown>; content: string } {
+  return { output: value, content: JSON.stringify(value) };
 }
 
 const STATE_INPUT = obj({
@@ -288,13 +306,14 @@ const STATE_INPUT = obj({
   sender: str({ max: 128 }).optional(),
 });
 
-function stateTool(deps: ToolDeps) {
+function stateTool(deps: ToolDeps): NativeTool {
   return {
-    name: "lark_state",
+    name: "state",
     description:
       "Read companion, terminal, message, memory, timer, and story state. Message pages use a (before_ts, before_id) cursor.",
     input: inputSchema(STATE_INPUT),
-    options: { codemode: false },
+    output: OBJECT_OUTPUT,
+    options: LARK_TOOL_OPTIONS,
     execute: async (input: unknown, context: { sessionID: string }) => {
       const args = STATE_INPUT.parse(input, "state");
       const companionId = args.companion_id === undefined
@@ -426,6 +445,13 @@ const PATCH_INPUT = obj({
     voice: str({ max: 64 }).optional(),
     form: str({ max: 80 }).optional(),
     portrait_id: str({ max: 128 }).optional(),
+    portrait: obj({
+      prompt: str({ max: 600 }),
+      form: str({ max: 160 }).optional(),
+      recolor: str({ max: 200 }).optional(),
+      edit: bool().optional(),
+      style: oneOf(["pixel"]).optional(),
+    }).optional(),
     configured: bool().optional(),
   }).optional(),
   memory: obj({
@@ -453,13 +479,14 @@ const PATCH_INPUT = obj({
   }).optional(),
 });
 
-function patchTool(deps: ToolDeps) {
+function patchTool(deps: ToolDeps): NativeTool {
   return {
-    name: "lark_patch",
+    name: "patch",
     description:
-      "Update a companion, terminal volume, memory entry, or timer. Every field is validated; unknown fields are rejected.",
+      "Update a companion, portrait, terminal volume, memory entry, or timer. Every field is validated; unknown fields are rejected.",
     input: inputSchema(PATCH_INPUT),
-    options: { codemode: false },
+    output: OBJECT_OUTPUT,
+    options: LARK_TOOL_OPTIONS,
     execute: async (input: unknown, context: { sessionID: string; signal: AbortSignal }) => {
       const args = PATCH_INPUT.parse(input, "patch");
       const companionId = args.companion_id === undefined
@@ -480,10 +507,21 @@ function patchTool(deps: ToolDeps) {
             patch.name = name;
           }
           if (args.companion.personality !== undefined) patch.personality = args.companion.personality;
-          if (args.companion.voice !== undefined) patch.voice = args.companion.voice;
+          if (args.companion.voice !== undefined) {
+            if (!VOICES.some((voice) => voice.id === args.companion!.voice)) {
+              throw new ToolInputError(
+                `companion.voice must be one of ${VOICES.map((voice) => JSON.stringify(voice.id)).join(", ")}`,
+              );
+            }
+            patch.voice = args.companion.voice;
+          }
           if (args.companion.form !== undefined) patch.form = args.companion.form;
           if (args.companion.portrait_id !== undefined) patch.portraitId = args.companion.portrait_id;
           if (args.companion.configured !== undefined) patch.configured = args.companion.configured;
+          if (args.companion.portrait !== undefined && args.companion.portrait.form !== undefined && patch.form === undefined) {
+            const trimmedForm = args.companion.portrait.form.trim();
+            if (trimmedForm !== "") patch.form = trimmedForm;
+          }
           const saved = deps.db.patchCompanion(companionId, patch);
           if (saved === undefined) throw new ToolInputError(`companion ${companionId} not found`);
           out.companion = saved;
@@ -493,6 +531,28 @@ function patchTool(deps: ToolDeps) {
               name: saved.name,
               personality: saved.personality,
             });
+          }
+          if (
+            patch.name !== undefined ||
+            patch.form !== undefined ||
+            patch.voice !== undefined ||
+            patch.portraitId !== undefined
+          ) {
+            await deps.refreshCompanion?.(companionId);
+          }
+          if (args.companion.portrait !== undefined) {
+            const prompt = args.companion.portrait.prompt.trim();
+            if (prompt === "") throw new ToolInputError("companion.portrait.prompt cannot be empty");
+            if (deps.requestPortrait === undefined) throw new ToolInputError("portrait generation is unavailable");
+            const spec: PortraitSpec = {
+              prompt,
+              ...(args.companion.portrait.form === undefined ? {} : { form: args.companion.portrait.form }),
+              ...(args.companion.portrait.recolor === undefined ? {} : { recolor: args.companion.portrait.recolor }),
+              ...(args.companion.portrait.edit === undefined ? {} : { edit: args.companion.portrait.edit }),
+              ...(args.companion.portrait.style === undefined ? {} : { style: args.companion.portrait.style }),
+            };
+            await deps.requestPortrait(companionId, spec);
+            out.portrait = { queued: true };
           }
         }
 
@@ -514,8 +574,16 @@ function patchTool(deps: ToolDeps) {
         }
 
         if (args.terminal !== undefined) {
-          const terminalId = args.terminal.terminal_id ?? args.companion_id ?? context.sessionID;
-          deps.db.setTerminalVolume(terminalId, args.terminal.volume);
+          const terminalId =
+            args.terminal.terminal_id ??
+            deps.terminalForCompanion?.(companionId) ??
+            deps.db.listTerminals().find((row) => row.companionId === companionId)?.id;
+          if (terminalId === undefined) throw new ToolInputError("no terminal attached to this companion");
+          if (deps.setVolume !== undefined) {
+            deps.setVolume(terminalId, args.terminal.volume);
+          } else {
+            deps.db.setTerminalVolume(terminalId, args.terminal.volume);
+          }
           out.terminal = { terminal_id: terminalId, volume: args.terminal.volume };
         }
 
@@ -547,12 +615,13 @@ const STORY_INPUT = obj({
   author: str({ max: 200 }).optional(),
 });
 
-function storyTool(deps: ToolDeps) {
+function storyTool(deps: ToolDeps): NativeTool {
   return {
-    name: "lark_story",
+    name: "story",
     description: "Create, update, get, or delete a Twee 3 story. Input is validated before it is stored.",
     input: inputSchema(STORY_INPUT),
-    options: { codemode: false },
+    output: OBJECT_OUTPUT,
+    options: LARK_TOOL_OPTIONS,
     execute: async (input: unknown, context: { sessionID: string; signal: AbortSignal }) => {
       const args = STORY_INPUT.parse(input, "story");
       const op = args.op;
@@ -598,13 +667,14 @@ const LIBRARY_INPUT = obj({
   limit: int({ min: 1, max: 30 }).optional(),
 });
 
-function libraryTool(deps: ToolDeps) {
+function libraryTool(deps: ToolDeps): NativeTool {
   return {
-    name: "lark_library",
+    name: "library",
     description:
       "Search, read, list, or import from the offline library. Search ranks Simple Wikipedia, English Wikipedia, and Gutenberg together; reads are bounded to 3200 characters per section.",
     input: inputSchema(LIBRARY_INPUT),
-    options: { codemode: false },
+    output: OBJECT_OUTPUT,
+    options: LARK_TOOL_OPTIONS,
     execute: async (input: unknown, context: { sessionID: string; signal: AbortSignal }) => {
       const args = LIBRARY_INPUT.parse(input, "library");
       const library = deps.library;
@@ -612,13 +682,15 @@ function libraryTool(deps: ToolDeps) {
       const source: SourceChoice = args.source ?? "auto";
       if (args.op === "search") {
         if (args.query === undefined) throw new ToolInputError("query is required");
-        return textResult(library.search(args.query, { source, ...(args.limit === undefined ? {} : { limit: args.limit }) }));
+        return textResult(
+          library.search(args.query, { source, ...(args.limit === undefined ? {} : { limit: args.limit }) }) as unknown as Record<string, unknown>,
+        );
       }
       if (args.op === "read") {
         if (args.ref === undefined) throw new ToolInputError("ref is required");
-        return textResult(library.read(source, args.ref, args.section ?? 0));
+        return textResult(library.read(source, args.ref, args.section ?? 0) as unknown as Record<string, unknown>);
       }
-      if (args.op === "list") return textResult(library.list(source, args.limit ?? 20));
+      if (args.op === "list") return textResult(library.list(source, args.limit ?? 20) as unknown as Record<string, unknown>);
       const ref = args.ref;
       if (ref === undefined) throw new ToolInputError("ref is required");
       return deps.gate.mutate(context.sessionID, context.signal, () => {
@@ -661,13 +733,14 @@ const AUDIO_INPUT = obj({
   seconds: int({ min: 6, max: 10 }).optional(),
 });
 
-function audioTool(deps: ToolDeps) {
+function audioTool(deps: ToolDeps): NativeTool {
   return {
-    name: "lark_audio",
+    name: "audio",
     description:
       "Play a sample-exact metronome or a short hum/chime/pluck tune, identify music playing nearby, or stop current metronome/tune playback.",
     input: inputSchema(AUDIO_INPUT),
-    options: { codemode: false },
+    output: OBJECT_OUTPUT,
+    options: LARK_TOOL_OPTIONS,
     execute: async (input: unknown, context: { sessionID: string; signal: AbortSignal }) => {
       const args = AUDIO_INPUT.parse(input, "audio");
       const fields: Record<string, readonly string[]> = {
@@ -717,12 +790,13 @@ const EMIT_INPUT = obj({
   say: str({ max: 1000 }).optional(),
 });
 
-function emitTool(deps: ToolDeps) {
+function emitTool(deps: ToolDeps): NativeTool {
   return {
-    name: "lark_emit",
+    name: "emit",
     description: "Emit a spoken line to a terminal.",
     input: inputSchema(EMIT_INPUT),
-    options: { codemode: false },
+    output: OBJECT_OUTPUT,
+    options: LARK_TOOL_OPTIONS,
     execute: async (input: unknown, context: { sessionID: string; signal: AbortSignal }) => {
       const args = EMIT_INPUT.parse(input, "emit");
       const event: EmitEvent = {};

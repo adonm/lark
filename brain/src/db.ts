@@ -492,7 +492,25 @@ export class LarkDb {
   }
 
   deleteCompanion(id: string): void {
-    this.#stmt(`DELETE FROM companions WHERE id = ?`).run(id.toLowerCase());
+    const key = id.toLowerCase();
+    this.#db.exec("BEGIN");
+    try {
+      this.#stmt(`DELETE FROM sessions WHERE companion_id = ?`).run(key);
+      this.#stmt(`DELETE FROM messages WHERE companion_id = ?`).run(key);
+      this.#stmt(`DELETE FROM memory WHERE scope = ?`).run(`companion:${key}`);
+      this.#stmt(`DELETE FROM story_progress WHERE companion_id = ?`).run(key);
+      this.#stmt(`DELETE FROM timers WHERE companion_id = ?`).run(key);
+      this.#stmt(`DELETE FROM meta WHERE key LIKE ? OR key LIKE ? OR key = ?`).run(
+        `dc_welcome:${key}:%`,
+        `remote_token:${key}:%`,
+        `remote_route:${key}`,
+      );
+      this.#stmt(`DELETE FROM companions WHERE id = ?`).run(key);
+      this.#db.exec("COMMIT");
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   // ---- terminals --------------------------------------------------------

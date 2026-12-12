@@ -119,7 +119,7 @@ async function status(): Promise<void> {
   process.stdout.write(`Library (${str(library.dir)}):\n`);
   const packs = list(library.packs);
   for (const pack of packs) {
-    process.stdout.write(`  ${str(pack.name)} ${str(pack.state)}${pack.installed_bytes === undefined ? "" : ` ${humanBytes(num(pack.installed_bytes))}`}\n`);
+    process.stdout.write(`  ${str(pack.name)} ${str(pack.state)}${pack.installedBytes === undefined ? "" : ` ${humanBytes(num(pack.installedBytes))}`}\n`);
   }
   const companionsList = list(companions.companions);
   process.stdout.write(`Companions (${companionsList.length}):\n`);

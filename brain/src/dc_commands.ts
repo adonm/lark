@@ -49,7 +49,7 @@ export function parseSlashCommand(text: string): { name: string; arg: string } {
 export interface DcCommandContext {
   db: LarkDb;
   remote?: RemoteManager;
-  onSay?: (companionId: string, text: string) => Promise<void>;
+  onSay?: (companionId: string, text: string) => Promise<boolean | void>;
   onStory?: (companionId: string, storyId: string) => Promise<void>;
 }
 
@@ -67,6 +67,7 @@ export async function runDcCommand(
   companion: Companion,
   contact: DcContact,
   command: { name: string; arg: string },
+  isGroup = false,
 ): Promise<DcCommandOutcome> {
   const say = async (text: string): Promise<void> => {
     await rpc.sendMsg(accountId, chatId, { text });
@@ -77,10 +78,16 @@ export async function runDcCommand(
         await say("Usage: /say <words>");
         return { handled: true, private: false, text: "" };
       }
-      await ctx.onSay?.(companion.id, command.arg);
-      await say("Said it.");
+      {
+        const delivered = await ctx.onSay?.(companion.id, command.arg);
+        await say(delivered === false ? "Device is offline." : "Said it.");
+      }
       return { handled: true, private: false, text: "" };
     case "/private":
+      if (isGroup) {
+        await say("Use /private in a direct message with me.");
+        return { handled: true, private: false, text: "" };
+      }
       if (command.arg === "") {
         await say("Usage: /private <words>");
         return { handled: true, private: false, text: "" };
@@ -90,6 +97,10 @@ export async function runDcCommand(
       await say(welcomeText(companion));
       return { handled: true, private: false, text: "" };
     case "/remote": {
+      if (isGroup) {
+        await say("Use /remote in a direct message with me.");
+        return { handled: true, private: false, text: "" };
+      }
       const remote = ctx.remote;
       if (remote === undefined) {
         await say("Remote controls unavailable.");

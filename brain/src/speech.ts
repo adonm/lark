@@ -61,6 +61,14 @@ export class SpeechStream implements Sink {
     this.#streamId = streamId;
   }
 
+  get streamId(): number {
+    return this.#streamId;
+  }
+
+  get started(): boolean {
+    return this.#started;
+  }
+
   push(text: string): void {
     if (this.#closed) return;
     this.#buffer += text;
@@ -97,6 +105,9 @@ export class SpeechStream implements Sink {
       }
       this.#edge.speakChunk(this.#terminalId, this.#streamId, clean);
     });
+    // Prevent an unhandled rejection if speakStart rejects before end() awaits
+    // #chain; end() still observes the rejection on this.#chain directly.
+    void this.#chain.catch(() => undefined);
   }
 
   async end(): Promise<void> {

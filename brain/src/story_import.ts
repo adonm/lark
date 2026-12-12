@@ -3,7 +3,7 @@
 // ---- import -------------------------------------------------------------
 
 const IMPORT_PASSAGE_TARGET = 540;
-const IMPORT_PASSAGE_MAX = 600;
+const IMPORT_PASSAGE_MAX = 590;
 
 export interface ImportOptions {
   /** Cap the number of generated passages (Go's importer uses 60). */
@@ -51,7 +51,12 @@ function splitPassages(text: string, maxPassages: number): string[] {
  */
 export function tweeFromText(title: string, text: string, options: ImportOptions = {}): string {
   const maxPassages = Math.max(1, Math.min(60, Math.trunc(options.maxPassages ?? 60)));
-  const cleanTitle = title.trim() || "Imported Story";
+  const cleanTitle =
+    title
+      .replace(/[\r\n]+/g, " ")
+      .replace(/::/g, ":")
+      .replace(/\s+/g, " ")
+      .trim() || "Imported Story";
   const cleaned = cleanImportedText(text);
   let chunks = splitPassages(cleaned, maxPassages);
   if (chunks.length === 0) chunks = ["The end."];

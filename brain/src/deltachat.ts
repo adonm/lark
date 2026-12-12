@@ -3,7 +3,7 @@
 // traffic is text-only in both directions (inbound voice notes are decoded
 // with ffmpeg and transcribed, never re-encoded to Opus).
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -45,6 +45,7 @@ export interface DcBasicChat {
   id: number;
   name: string;
   isContactRequest: boolean;
+  chatType?: string;
 }
 
 export interface DcMessage {
@@ -111,7 +112,7 @@ export interface DcServiceOptions {
   db: LarkDb;
   edge: { transcribe(path: string): Promise<string> };
   onTurn: DcTurnHandler;
-  onSay?: (companionId: string, text: string) => Promise<void>;
+  onSay?: (companionId: string, text: string) => Promise<boolean | void>;
   onStory?: (companionId: string, storyId: string) => Promise<void>;
   remote?: RemoteManager;
   relay?: string;
@@ -149,19 +150,25 @@ async function defaultDecodeVoice(path: string): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), "lark-dc-voice-"));
   const out = join(dir, "note.wav");
   try {
-    await execFileAsync(process.env.LARK_FFMPEG ?? "ffmpeg", [
-      "-nostdin",
-      "-y",
-      "-i",
-      path,
-      "-ac",
-      "1",
-      "-ar",
-      "16000",
-      "-f",
-      "wav",
-      out,
-    ]);
+    await execFileAsync(
+      process.env.LARK_FFMPEG ?? "ffmpeg",
+      [
+        "-nostdin",
+        "-y",
+        "-i",
+        path,
+        "-t",
+        "180",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-f",
+        "wav",
+        out,
+      ],
+      { timeout: 30_000 },
+    );
     return out;
   } catch (error) {
     rmSync(dir, { recursive: true, force: true });
@@ -567,8 +574,9 @@ export class DcService {
     if (text === "") return;
 
     let privateTurn = false;
+    const isGroup = chat.chatType !== undefined && chat.chatType !== "Single";
     if (!voice && text.startsWith("/")) {
-      const outcome = await this.runCommand(rpc, accountId, message.chatId, companion, contact, parseSlashCommand(text));
+      const outcome = await this.runCommand(rpc, accountId, message.chatId, companion, contact, parseSlashCommand(text), isGroup);
       if (outcome.handled) return;
       privateTurn = outcome.private;
       text = outcome.text;
@@ -629,16 +637,25 @@ export class DcService {
       // Only remove the decoder's own temporary directory; an injected test
       // decoder may return a path inside the caller's workspace.
       if (dir.startsWith(join(tmpdir(), "lark-dc-voice-"))) rmSync(dir, { recursive: true, force: true });
+      this.#tmpDirs.delete(dir);
     }
   }
 
   async importTweeAttachment(rpc: DcRpc, accountId: number, chatId: number, sender: string, file: string): Promise<void> {
-    if (readFileSync(file).byteLength > 1 << 20) {
+    if (statSync(file).size > 1 << 20) {
       await rpc.sendMsg(accountId, chatId, { text: "That story file is too large." });
       return;
     }
     const raw = readFileSync(file, "utf8");
-    const parsed = parseTwee(raw);
+    let parsed;
+    try {
+      parsed = parseTwee(raw);
+    } catch (error) {
+      await rpc.sendMsg(accountId, chatId, {
+        text: `Couldn't import that story: ${errMessage(error)}`,
+      });
+      return;
+    }
     const id = slugFromTitle(parsed.title);
     this.#db.saveStory({
       id,
@@ -660,6 +677,7 @@ export class DcService {
     companion: Companion,
     contact: DcContact,
     command: { name: string; arg: string },
+    isGroup = false,
   ): Promise<{ handled: boolean; private: boolean; text: string }> {
     return await runDcCommand(
       {
@@ -674,6 +692,7 @@ export class DcService {
       companion,
       contact,
       command,
+      isGroup,
     );
   }
 
@@ -704,6 +723,12 @@ export class DcService {
     const accountId = this.accountForCompanion(companionId);
     if (accountId === 0) throw new DeltaChatError("Companion has no Delta Chat account");
     const rpc = this.#requireRpc();
+    let contact: DcContact | undefined;
+    try {
+      contact = await rpc.getContact(accountId, contactId);
+    } catch (error) {
+      this.#log(`Delta Chat lookup contact ${contactId}: ${String(error)}`);
+    }
     const chatId = await rpc.getChatIdByContactId(accountId, contactId);
     if (chatId !== null) {
       try {
@@ -713,6 +738,13 @@ export class DcService {
       }
     }
     await rpc.deleteContact(accountId, contactId);
+    if (contact !== undefined) {
+      try {
+        await this.#options.remote?.revokeContact(companionId, contactKey(contact));
+      } catch (error) {
+        this.#log(`Delta Chat revoke remote for ${contact.address}: ${String(error)}`);
+      }
+    }
   }
 
   // ---- diagnostics --------------------------------------------------------
@@ -780,7 +812,12 @@ export function stdioDcAdapter(dc: StdioDcSource): DcRpc {
     },
     async getBasicChatInfo(accountId, chatId): Promise<DcBasicChat> {
       const chat = await dc.rpc.getBasicChatInfo(accountId, chatId);
-      return { id: chat.id, name: chat.name, isContactRequest: chat.isContactRequest };
+      return {
+        id: chat.id,
+        name: chat.name,
+        isContactRequest: chat.isContactRequest,
+        ...(typeof chat.chatType === "string" ? { chatType: chat.chatType } : {}),
+      };
     },
     async getMessage(accountId, messageId): Promise<DcMessage> {
       const message = await dc.rpc.getMessage(accountId, messageId);

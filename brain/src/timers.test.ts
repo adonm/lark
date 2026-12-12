@@ -164,6 +164,8 @@ test("updating a recently fired timer explains it already finished", async () =>
   assert.equal(fired.length, 1);
 
   now = new Date(now.getTime() + 42_000);
+  // Querying another companion must not evict the owning companion's fired record.
+  assert.throws(() => scheduler.update(timer.id, "greg", { inSeconds: 120 }), /^TimerError: Timer not found$/);
   assert.throws(
     () => scheduler.update(timer.id, "cake", { inSeconds: 120 }),
     /Timer "tea" already finished 42s ago; set a new timer instead/,
@@ -172,6 +174,10 @@ test("updating a recently fired timer explains it already finished", async () =>
     () => scheduler.cancel("cake", { id: timer.id }),
     /already finished 42s ago/,
   );
+
+  // Single-id cancel returns the timer id, not the companion id.
+  const active = scheduler.set({ companionId: "cake", label: "nap", inSeconds: 120 });
+  assert.deepEqual(scheduler.cancel("cake", { id: active.id }), [active.id]);
 
   now = new Date(now.getTime() + 10 * 60 * 1000);
   assert.throws(() => scheduler.update(timer.id, "cake", { inSeconds: 120 }), /^TimerError: Timer not found$/);

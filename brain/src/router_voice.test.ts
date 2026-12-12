@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { LarkDb } from "./db.ts";
 import { FakeBrain, FakeEdge } from "./testfakes.ts";
 import type { VoiceContext } from "./router_voice.ts";
-import { cancel, commit, formatTurnPrompt, playbackDone, speculate, wakeTimer } from "./router_voice.ts";
+import { cancel, commit, formatTurnPrompt, notifyDcTurn, playbackDone, speculate, wakeTimer } from "./router_voice.ts";
 import type { Timer } from "./timers.ts";
 import { NOT_CAUGHT_LINE, type TerminalState } from "./router_internal.ts";
 import type { StoryRun } from "./router_internal.ts";
@@ -334,4 +334,55 @@ test("cancel with reason=speech aborts speculation without clearing recording", 
   await cancel(h.ctx, "vocat-1", "noise");
   assert.equal(h.state.recording, false);
   assert.equal(h.edge.lastScreen()?.status, "idle");
+});
+
+test("Delta Chat reply context arms only for the announcement and clears after one reply", async () => {
+  const sent: string[] = [];
+  const h = harness();
+  h.ctx.dc = {
+    sendText: async (_accountId: number, _chatId: number, text: string) => {
+      sent.push(text);
+    },
+    listPairedContacts: async () => [],
+    unpairContact: async () => undefined,
+    pairInvite: async () => "",
+    accountForCompanion: () => 1,
+  };
+  h.brain.nextTurn("Hi Sam!");
+  h.brain.nextTurn("Reply one.");
+  h.brain.nextTurn("Private room chat.");
+  await notifyDcTurn(h.ctx, {
+    companionId: "greg",
+    text: "Dinner is ready",
+    sender: "Sam",
+    peer: "sam@example.org",
+    private: false,
+    accountId: 1,
+    chatId: 9,
+  });
+  const announceStreamId = h.state.reply?.announceStreamId;
+  assert.ok(announceStreamId !== undefined);
+  await playbackDone(h.ctx, { terminal_id: "vocat-1", stream_id: announceStreamId, aborted: false, underruns_delta: 0 });
+  assert.ok((h.state.reply?.armedUntil ?? 0) > h.now.value);
+
+  // First voice turn routes once and clears state.reply.
+  await commit(h.ctx, { terminal_id: "vocat-1", seq: 1, transcript: "Coming!", speech_at_ms: 0, audio_ms: 400 });
+  assert.deepEqual(sent, ["Reply one."]);
+  assert.equal(h.state.reply, undefined);
+
+  // Subsequent playback must never re-arm Delta Chat forwarding.
+  await playbackDone(h.ctx, {
+    terminal_id: "vocat-1",
+    stream_id: h.state.audioStreamId ?? 99,
+    aborted: false,
+    underruns_delta: 0,
+  });
+  await commit(h.ctx, {
+    terminal_id: "vocat-1",
+    seq: 2,
+    transcript: "Just talking to myself",
+    speech_at_ms: 0,
+    audio_ms: 400,
+  });
+  assert.deepEqual(sent, ["Reply one."]);
 });

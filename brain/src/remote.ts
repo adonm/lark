@@ -184,6 +184,7 @@ export class RemoteManager {
   readonly #tokens = new Map<string, RemoteTokenScope>();
   readonly #routes = new Map<string, RemoteRoute>();
   readonly #locks = new Map<string, Promise<unknown>>();
+  readonly #revokeListeners = new Set<() => void>();
   #closed = false;
 
   constructor(options: RemoteManagerOptions) {
@@ -262,6 +263,23 @@ export class RemoteManager {
     return undefined;
   }
 
+  subscribeRevoke(listener: () => void): () => void {
+    this.#revokeListeners.add(listener);
+    return () => {
+      this.#revokeListeners.delete(listener);
+    };
+  }
+
+  #notifyRevoke(): void {
+    for (const listener of [...this.#revokeListeners]) {
+      try {
+        listener();
+      } catch {
+        // A broken SSE listener must not interrupt token revocation.
+      }
+    }
+  }
+
   /** Persist the replacement before retiring the previous link. */
   #storeToken(companionId: string, contact: string, contactName: string, raw: string): void {
     const hash = tokenHash(raw);
@@ -272,6 +290,7 @@ export class RemoteManager {
       if (scope.companionId === companionId && scope.contact === contact) this.#tokens.delete(oldHash);
     }
     this.#tokens.set(hash, { companionId, contact, contactName: name });
+    this.#notifyRevoke();
   }
 
   async issue(companionId: string, contact: string, contactName: string): Promise<string> {
@@ -359,6 +378,7 @@ export class RemoteManager {
       for (const [hash, scope] of this.#tokens) {
         if (scope.companionId === id && scope.contact === peer) this.#tokens.delete(hash);
       }
+      this.#notifyRevoke();
       let left = 0;
       for (const scope of this.#tokens.values()) if (scope.companionId === id) left++;
       if (left === 0) await this.#stop(id);
@@ -379,6 +399,7 @@ export class RemoteManager {
     for (const [hash, scope] of this.#tokens) {
       if (scope.companionId === companionId) this.#tokens.delete(hash);
     }
+    this.#notifyRevoke();
     if (route !== undefined && this.#runner !== undefined) {
       const remove = await this.#runner(["route", "remove", route.routeName, "--profile", route.profile]);
       if (remove.code !== 0) this.#log(`open tunnel route remove for ${companionId}: ${remove.stderr.trim()}`);

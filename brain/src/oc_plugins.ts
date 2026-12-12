@@ -89,12 +89,16 @@ export class SpeculationGate {
   }
 
   promote(speculation: Speculation): void {
-    this.#active.delete(speculation.sessionID);
+    if (this.#active.get(speculation.sessionID) === speculation) {
+      this.#active.delete(speculation.sessionID);
+    }
     speculation.promote();
   }
 
   abort(speculation: Speculation, reason?: Error): void {
-    this.#active.delete(speculation.sessionID);
+    if (this.#active.get(speculation.sessionID) === speculation) {
+      this.#active.delete(speculation.sessionID);
+    }
     speculation.abort(reason);
   }
 
@@ -169,7 +173,12 @@ function rejectedStatus(status: number): boolean {
   return status === 429 || status === 503 || status === 403;
 }
 
-export function modelFallbackPlugin(agentID: string, primary: ModelRef, fallback: ModelRef): Plugin.Plugin {
+export function modelFallbackPlugin(
+  agentID: string,
+  primary: ModelRef,
+  fallback: ModelRef,
+  onLog?: (line: string) => void,
+): Plugin.Plugin {
   const responses = new Map<string, { status: number; model: ModelRef }>();
   const failedOver = new Set<string>();
   return Plugin.define({
@@ -199,6 +208,9 @@ export function modelFallbackPlugin(agentID: string, primary: ModelRef, fallback
         }
         // One retry onto the fallback model within the same turn.
         failedOver.add(event.sessionID);
+        onLog?.(
+          `model.fallback session=${event.sessionID} status=${recorded.status} from=${primary.providerID}/${primary.id} to=${fallback.providerID}/${fallback.id}`,
+        );
         event.decision = { retry: true, delay: 0 };
       });
       await ctx.session.hook("experimental.model.resolve", (event) => {

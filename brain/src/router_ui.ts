@@ -94,9 +94,17 @@ export async function handlePointer(
   }
   if (hit === "stop") {
     const identifying = state.audio === "identify";
+    state.specSeq++;
+    state.speculation?.handle.abort(new Error("stopped"));
+    state.speculation = undefined;
+    state.turn?.abort();
+    state.turn = undefined;
+    state.busy = false;
+    state.speaking = false;
     state.recording = false;
     state.audio = undefined;
     state.audioStreamId = undefined;
+    state.reply = undefined;
     if (identifying) await ctx.edge.captureStop(state.id).catch(() => undefined);
     await ctx.edge.stopAudio(state.id);
     await renderHome(ctx, state, "idle");
@@ -129,8 +137,14 @@ export async function handlePointer(
     return;
   }
   if (hit === "menu-prev" || hit === "menu-next" || hit === "menu-page") {
-    const parsed = Number.parseInt(value === "" ? hit.replace("menu-", "") : value, 10);
-    state.page = Number.isFinite(parsed) ? Math.max(0, parsed) : Math.max(0, state.page - 1);
+    const parsed = value === "" ? Number.NaN : Number.parseInt(value, 10);
+    if (Number.isFinite(parsed)) {
+      state.page = Math.max(0, parsed);
+    } else if (hit === "menu-next") {
+      state.page = state.page + 1;
+    } else {
+      state.page = Math.max(0, state.page - 1);
+    }
     if (state.story !== undefined && state.drawer === "story-reader") {
       state.story.page = state.page;
       await renderStory(ctx, state);
@@ -239,7 +253,6 @@ export async function renderDrawer(ctx: UiContext, state: TerminalState): Promis
         await renderDetail(ctx, state, "pair", "Pairing unavailable", "Delta Chat is not running.");
         return;
       }
-      state.previousBrightness = 100;
       ctx.edge.power(state.id, 100);
       try {
         const invite = await ctx.dc.pairInvite(companion.id);
@@ -414,6 +427,7 @@ export async function openStory(
     state.story = run;
     state.drawer = "story-reader";
     state.page = page;
+    state.reply = undefined;
     await ctx.edge.stopAudio(state.id);
     await renderStory(ctx, state);
     await saveStoryProgress(ctx, state);

@@ -45,7 +45,7 @@ export interface TurnBrain {
   sessionExists(sessionID: string): Promise<boolean>;
   /** Re-attach the companion instruction to a persisted session. */
   setCompanion(sessionID: string, companion: { id: string; name: string; personality: string }): Promise<void>;
-  runTurn(input: { sessionID: string; text: string }): AsyncGenerator<TurnDelta, TurnResult>;
+  runTurn(input: { sessionID: string; text: string }, signal?: AbortSignal): AsyncGenerator<TurnDelta, TurnResult>;
   startSpeculate(input: { sessionID: string; text: string }, onDelta?: (delta: string) => void): TurnHandle;
 }
 
@@ -186,6 +186,10 @@ export class Router {
   #bind(): void {
     this.#edge.on("ready", (event) => {
       for (const [name, state] of Object.entries(event.models)) this.#models.set(name, state.state);
+    });
+    (this.#edge.on as ((name: string, listener: () => void) => () => void))("disconnected", () => {
+      if (this.#terminals.size === 0) return;
+      for (const id of [...this.#terminals.keys()]) void this.#disconnected(id);
     });
     this.#edge.on("terminal.connected", (event) => {
       this.#log(
@@ -442,8 +446,45 @@ export class Router {
       lastSeen: this.#now(),
       createdAt: new Date(this.#now()).toISOString(),
     });
-    this.#db.setTerminalVolume(info.terminal_id, this.#db.getTerminalVolume(info.terminal_id));
+    const savedVolume = this.#db.getTerminalVolume(info.terminal_id);
+    this.#db.setTerminalVolume(info.terminal_id, savedVolume);
+    this.#edge.volume(info.terminal_id, savedVolume);
     await ui.renderHome(this.#ui, state, "idle");
+    this.#notifyStateChange();
+  }
+
+  async attachTerminal(terminalId: string, companionId: string): Promise<void> {
+    const state = this.#terminals.get(terminalId);
+    if (state === undefined) {
+      this.#notifyStateChange();
+      return;
+    }
+    state.companionId = companionId;
+    state.drawer = "";
+    state.story = undefined;
+    state.reply = undefined;
+    await ui.renderHome(this.#ui, state, statusOf(state));
+    this.#notifyStateChange();
+  }
+
+  detachTerminal(terminalId: string): void {
+    const state = this.#terminals.get(terminalId);
+    if (state !== undefined) {
+      const fallback = this.defaultCompanion()?.id;
+      if (fallback !== undefined) state.companionId = fallback;
+      state.reply = undefined;
+    }
+    this.#notifyStateChange();
+  }
+
+  removeTerminal(terminalId: string): void {
+    const state = this.#terminals.get(terminalId);
+    if (state !== undefined) {
+      state.specSeq++;
+      state.speculation?.handle.abort();
+      state.turn?.abort();
+      this.#terminals.delete(terminalId);
+    }
     this.#notifyStateChange();
   }
 
@@ -453,14 +494,15 @@ export class Router {
       state.specSeq++;
       state.speculation?.handle.abort();
       state.turn?.abort();
+      const existing = this.#db.getTerminal(state.id);
       this.#db.upsertTerminal({
         id: state.id,
         kind: state.info.board,
-        companionId: state.companionId,
+        companionId: existing !== undefined ? existing.companionId : state.companionId,
         ip: state.info.ip,
         port: 0,
         lastSeen: this.#now(),
-        createdAt: new Date(this.#now()).toISOString(),
+        createdAt: existing?.createdAt || new Date(this.#now()).toISOString(),
       });
     }
     this.#terminals.delete(terminalId);
@@ -537,8 +579,8 @@ export class Router {
 
   // ---- shared commands ----------------------------------------------------
 
-  async sayNow(companionId: string, text: string): Promise<void> {
-    await voice.sayNow(this.#voice, companionId, text);
+  async sayNow(companionId: string, text: string): Promise<boolean> {
+    return await voice.sayNow(this.#voice, companionId, text);
   }
 
   async speakPhrase(terminalId: string, text: string): Promise<void> {

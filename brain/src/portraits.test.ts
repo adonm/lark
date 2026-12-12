@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -100,4 +100,23 @@ test("a non-square sheet is rejected before touching the database", async () => 
   await assert.rejects(manager.request("greg", { prompt: "x" }), /1024×1024/);
   assert.equal(db.getCompanion("greg")?.portraitId, "");
   assert.equal(manager.available, true);
+});
+
+test("generating a portrait for one companion keeps every other companion's portrait on disk", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "lark-portrait-multi-"));
+  const db = new LarkDb(join(dir, "lark.db"));
+  db.upsertCompanion({ id: "greg", name: "Greg", configured: true });
+  db.upsertCompanion({ id: "cake", name: "Cake", configured: true });
+  const manager = new PortraitManager({
+    db,
+    dataDir: dir,
+    edge: { normalizePortrait: async () => 0 },
+    generate: async () => sheet(1024),
+  });
+  const gregId = await manager.request("greg", { prompt: "chameleon", form: "a green chameleon" });
+  const cakeId = await manager.request("cake", { prompt: "cat", form: "a tabby cat" });
+  assert.equal(existsSync(join(dir, "portraits", gregId, "sheet.png")), true);
+  assert.equal(existsSync(join(dir, "portraits", cakeId, "sheet.png")), true);
+  assert.equal(db.getCompanion("greg")?.form, "a green chameleon");
+  assert.equal(db.getCompanion("cake")?.form, "a tabby cat");
 });

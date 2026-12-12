@@ -27,6 +27,8 @@ export interface ReplyContext {
   /** Lowercased Delta Chat address; scopes history to this conversation. */
   peer: string;
   armedUntil: number;
+  /** Stream ID of the inbound Delta Chat announcement that arms this reply window. */
+  announceStreamId?: number;
 }
 
 export interface TerminalState {

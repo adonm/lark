@@ -59,7 +59,9 @@ test("menu pointer navigation clamps pages and unwinds one drawer at a time", as
   assert.equal(state.page, 2);
   // An empty value falls back to prev/next semantics.
   await handlePointer(ctx, state, "menu-next", "");
-  assert.equal(state.page, 1);
+  assert.equal(state.page, 3);
+  await handlePointer(ctx, state, "menu-prev", "");
+  assert.equal(state.page, 2);
   await handlePointer(ctx, state, "menu-page", "-5");
   assert.equal(state.page, 0);
 

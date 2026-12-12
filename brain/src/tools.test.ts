@@ -65,6 +65,9 @@ function deps(): ToolDeps {
     emit: () => undefined,
     companionFor: () => "greg",
     setCompanion: async () => undefined,
+    terminalForCompanion: () => "vocat-1",
+    setVolume: (terminalId, volume) => db.setTerminalVolume(terminalId, volume),
+    requestPortrait: () => undefined,
     now: () => 1_760_000_000_000,
   };
 }
@@ -77,7 +80,7 @@ function tool(d: ToolDeps, name: string): NativeTool {
 
 const VALID: Array<{ name: string; input: unknown }> = [
   {
-    name: "lark_state",
+    name: "state",
     input: {
       companion_id: "Greg",
       include: ["me", "companions", "terminals", "messages", "memory", "timers", "stories"],
@@ -88,7 +91,7 @@ const VALID: Array<{ name: string; input: unknown }> = [
     },
   },
   {
-    name: "lark_patch",
+    name: "patch",
     input: {
       companion_id: "greg",
       companion: {
@@ -97,6 +100,7 @@ const VALID: Array<{ name: string; input: unknown }> = [
         voice: "af_heart",
         form: "a cat",
         portrait_id: "p".repeat(32),
+        portrait: { prompt: "a bright pixel cat", form: "a cat" },
         configured: true,
       },
       memory: { op: "set", scope: "shared", key: "home", value: { city: "here" }, expected_version: 0 },
@@ -113,32 +117,32 @@ const VALID: Array<{ name: string; input: unknown }> = [
       terminal: { terminal_id: "vocat-1", volume: 55 },
     },
   },
-  { name: "lark_story", input: { op: "create", id: "little-light", twee: TWEE, author: "Sam" } },
+  { name: "story", input: { op: "create", id: "little-light", twee: TWEE, author: "Sam" } },
   {
-    name: "lark_library",
+    name: "library",
     input: { op: "search", query: "otters", source: "simple", ref: "Otters", section: 0, limit: 5 },
   },
-  { name: "lark_emit", input: { to: "vocat-1", say: "hello" } },
+  { name: "emit", input: { to: "vocat-1", say: "hello" } },
   {
-    name: "lark_audio",
+    name: "audio",
     input: { op: "tune", style: "hum", tempo: 100, notes: [{ note: "C4", beats: 1 }], title: "Twinkle" },
   },
 ];
 
-test("native tools advertise a complete object schema", () => {
+test("native tools advertise a complete object schema and psychoscript codemode", () => {
   const d = deps();
   const tools = nativeTools(d);
   assert.deepEqual(
     tools.map((entry) => entry.name),
-    ["lark_state", "lark_patch", "lark_story", "lark_library", "lark_emit", "lark_audio"],
+    ["state", "patch", "story", "library", "emit", "audio"],
   );
   const expected: Record<string, string> = {
-    lark_state: "",
-    lark_patch: "",
-    lark_story: "op",
-    lark_library: "op",
-    lark_emit: "",
-    lark_audio: "op",
+    state: "",
+    patch: "",
+    story: "op",
+    library: "op",
+    emit: "",
+    audio: "op",
   };
   for (const entry of tools) {
     const schema = entry.input as { type?: string; properties?: Record<string, unknown>; required?: string[]; additionalProperties?: boolean };
@@ -146,9 +150,10 @@ test("native tools advertise a complete object schema", () => {
     assert.equal(schema.additionalProperties, true, entry.name);
     assert.deepEqual(schema.required, expected[entry.name] === "" ? [] : [expected[entry.name]], entry.name);
     assert.ok(Object.keys(schema.properties ?? {}).length > 0, entry.name);
-    assert.equal(entry.options.codemode, false);
+    assert.equal(entry.options.namespace, "lark");
+    assert.deepEqual(entry.options.codemode, { pinned: true });
   }
-  const audio = tool(d, "lark_audio").input as { properties: Record<string, { items?: { required?: string[] } }> };
+  const audio = tool(d, "audio").input as { properties: Record<string, { items?: { required?: string[] } }> };
   assert.deepEqual(audio.properties.notes?.items?.required, ["note", "beats"]);
 });
 
@@ -164,28 +169,29 @@ test("every native tool accepts valid arguments including optional fields", asyn
     { op: "stop" },
   ]) {
     const d = deps();
-    await tool(d, "lark_audio").execute(input, { sessionID: "s", signal: new AbortController().signal });
+    await tool(d, "audio").execute(input, { sessionID: "s", signal: new AbortController().signal });
   }
 });
 
 test("every native tool rejects unknown keys, wrong types and out-of-bound values", async () => {
   const rejected: Array<{ name: string; input: unknown; message: RegExp }> = [
-    { name: "lark_state", input: { companion_id: "greg", bogus: 1 }, message: /unknown field/ },
-    { name: "lark_state", input: { companion_id: 5 }, message: /must be a string/ },
-    { name: "lark_state", input: { companion_id: "greg", messages_limit: 0 }, message: /integer from 1 to 30/ },
-    { name: "lark_patch", input: { companion: { name: "x", bogus: 1 } }, message: /unknown field/ },
-    { name: "lark_patch", input: { terminal: { volume: "loud" } }, message: /must be a number/ },
-    { name: "lark_patch", input: { terminal: { volume: 101 } }, message: /integer from 0 to 100/ },
-    { name: "lark_story", input: { op: "get", bogus: 1 }, message: /unknown field/ },
-    { name: "lark_story", input: { op: 5 }, message: /must be one of/ },
-    { name: "lark_library", input: { op: "search", query: "x", bogus: 1 }, message: /unknown field/ },
-    { name: "lark_library", input: { op: "search", query: 5 }, message: /must be a string/ },
-    { name: "lark_library", input: { op: "list", limit: 31 }, message: /integer from 1 to 30/ },
-    { name: "lark_audio", input: { op: "metronome", bpm: "fast" }, message: /must be a number/ },
-    { name: "lark_audio", input: { op: "metronome", bpm: 300 }, message: /integer from 30 to 240/ },
-    { name: "lark_audio", input: { op: "metronome", style: "hum" }, message: /unknown field/ },
-    { name: "lark_emit", input: { say: "hi", bogus: 1 }, message: /unknown field/ },
-    { name: "lark_emit", input: { say: 5 }, message: /must be a string/ },
+    { name: "state", input: { companion_id: "greg", bogus: 1 }, message: /unknown field/ },
+    { name: "state", input: { companion_id: 5 }, message: /must be a string/ },
+    { name: "state", input: { companion_id: "greg", messages_limit: 0 }, message: /integer from 1 to 30/ },
+    { name: "patch", input: { companion: { name: "x", bogus: 1 } }, message: /unknown field/ },
+    { name: "patch", input: { companion: { voice: "not_a_voice" } }, message: /companion\.voice must be one of/ },
+    { name: "patch", input: { terminal: { volume: "loud" } }, message: /must be a number/ },
+    { name: "patch", input: { terminal: { volume: 101 } }, message: /integer from 0 to 100/ },
+    { name: "story", input: { op: "get", bogus: 1 }, message: /unknown field/ },
+    { name: "story", input: { op: 5 }, message: /must be one of/ },
+    { name: "library", input: { op: "search", query: "x", bogus: 1 }, message: /unknown field/ },
+    { name: "library", input: { op: "search", query: 5 }, message: /must be a string/ },
+    { name: "library", input: { op: "list", limit: 31 }, message: /integer from 1 to 30/ },
+    { name: "audio", input: { op: "metronome", bpm: "fast" }, message: /must be a number/ },
+    { name: "audio", input: { op: "metronome", bpm: 300 }, message: /integer from 30 to 240/ },
+    { name: "audio", input: { op: "metronome", style: "hum" }, message: /unknown field/ },
+    { name: "emit", input: { say: "hi", bogus: 1 }, message: /unknown field/ },
+    { name: "emit", input: { say: 5 }, message: /must be a string/ },
   ];
   for (const entry of rejected) {
     const d = deps();
@@ -197,7 +203,7 @@ test("every native tool rejects unknown keys, wrong types and out-of-bound value
   }
 });
 
-test("lark_state defaults to the session companion and always reports now", async () => {
+test("lark.state defaults to the session companion and always reports now", async () => {
   const d = deps();
   d.db.upsertTerminal({
     id: "vocat-1",
@@ -209,7 +215,7 @@ test("lark_state defaults to the session companion and always reports now", asyn
     createdAt: new Date(1).toISOString(),
   });
   d.db.setTerminalVolume("vocat-1", 42);
-  const result = await tool(d, "lark_state").execute(
+  const result = await tool(d, "state").execute(
     { include: ["me", "terminals"] },
     { sessionID: "s", signal: new AbortController().signal },
   );
@@ -228,11 +234,11 @@ test("lark_state defaults to the session companion and always reports now", asyn
   assert.equal(out.terminals[0]?.volume, 42);
 });
 
-test("lark_state requires a companion when the session has none", async () => {
+test("lark.state requires a companion when the session has none", async () => {
   const d = deps();
   d.companionFor = () => undefined;
   await assert.rejects(
-    tool(d, "lark_state").execute(
+    tool(d, "state").execute(
       { include: ["me"] },
       { sessionID: "s", signal: new AbortController().signal },
     ),
@@ -242,21 +248,21 @@ test("lark_state requires a companion when the session has none", async () => {
 
 test("the speculation gate classifies read-only and mutating tools", async () => {
   const cases: Array<{ name: string; input: unknown; mutating: boolean }> = [
-    { name: "lark_state", input: { companion_id: "greg", include: ["me"] }, mutating: false },
-    { name: "lark_story", input: { op: "get", id: "lantern" }, mutating: false },
-    { name: "lark_library", input: { op: "search", query: "otters" }, mutating: false },
-    { name: "lark_library", input: { op: "read", ref: "otters" }, mutating: false },
-    { name: "lark_library", input: { op: "list" }, mutating: false },
-    { name: "lark_patch", input: { companion: { name: "Patched" } }, mutating: true },
-    { name: "lark_story", input: { op: "create", twee: TWEE }, mutating: true },
-    { name: "lark_story", input: { op: "update", id: "lantern", twee: TWEE }, mutating: true },
-    { name: "lark_story", input: { op: "delete", id: "lantern" }, mutating: true },
-    { name: "lark_library", input: { op: "import", ref: "otters" }, mutating: true },
-    { name: "lark_audio", input: { op: "metronome", bpm: 100 }, mutating: true },
-    { name: "lark_audio", input: { op: "tune", notes: [{ note: "C4", beats: 1 }] }, mutating: true },
-    { name: "lark_audio", input: { op: "identify" }, mutating: true },
-    { name: "lark_audio", input: { op: "stop" }, mutating: true },
-    { name: "lark_emit", input: { say: "hello" }, mutating: true },
+    { name: "state", input: { companion_id: "greg", include: ["me"] }, mutating: false },
+    { name: "story", input: { op: "get", id: "lantern" }, mutating: false },
+    { name: "library", input: { op: "search", query: "otters" }, mutating: false },
+    { name: "library", input: { op: "read", ref: "otters" }, mutating: false },
+    { name: "library", input: { op: "list" }, mutating: false },
+    { name: "patch", input: { companion: { name: "Patched" } }, mutating: true },
+    { name: "story", input: { op: "create", twee: TWEE }, mutating: true },
+    { name: "story", input: { op: "update", id: "lantern", twee: TWEE }, mutating: true },
+    { name: "story", input: { op: "delete", id: "lantern" }, mutating: true },
+    { name: "library", input: { op: "import", ref: "otters" }, mutating: true },
+    { name: "audio", input: { op: "metronome", bpm: 100 }, mutating: true },
+    { name: "audio", input: { op: "tune", notes: [{ note: "C4", beats: 1 }] }, mutating: true },
+    { name: "audio", input: { op: "identify" }, mutating: true },
+    { name: "audio", input: { op: "stop" }, mutating: true },
+    { name: "emit", input: { say: "hello" }, mutating: true },
   ];
   for (const entry of cases) {
     const d = deps();

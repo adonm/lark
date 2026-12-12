@@ -371,12 +371,20 @@ export class Library {
     for (const name of names) {
       if (!this.installed(name)) continue;
       try {
-        const read = this.read(name, ref, 0);
-        const full = this.#fullText(name, ref);
+        if (name === "gutenberg") {
+          const loaded = this.#gutenbergText(this.#open(name), ref);
+          return {
+            title: loaded.title,
+            author: loaded.author,
+            text: loaded.text.slice(0, IMPORT_TEXT_MAX),
+            used: name,
+          };
+        }
+        const loaded = this.#wikiText(this.#open(name), name, ref);
         return {
-          title: read.title,
-          author: name === "gutenberg" ? this.#gutenbergAuthor(name, ref) : authorFor(name),
-          text: full.slice(0, IMPORT_TEXT_MAX),
+          title: loaded.title,
+          author: authorFor(name),
+          text: loaded.text.slice(0, IMPORT_TEXT_MAX),
           used: name,
         };
       } catch (error) {
@@ -384,20 +392,6 @@ export class Library {
       }
     }
     throw new LibraryNotFoundError();
-  }
-
-  #fullText(source: SourceName, ref: string): string {
-    if (source === "gutenberg") {
-      return this.#gutenbergText(this.#open(source), ref).text;
-    }
-    return this.#wikiText(this.#open(source), source, ref).text;
-  }
-
-  #gutenbergAuthor(_source: SourceName, ref: string): string {
-    const row = this.#open("gutenberg").prepare(`SELECT author FROM books WHERE id = ?`).get(Number(ref)) as
-      | { author: string }
-      | undefined;
-    return row?.author ?? "";
   }
 
   list(source: SourceChoice, limit = 20): ListResult | Record<SourceName, ListResult> {

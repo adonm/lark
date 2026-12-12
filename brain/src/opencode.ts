@@ -20,6 +20,7 @@ import {
   type Speculation,
 } from "./oc_plugins.ts";
 import { toolPlugin, type AudioOps } from "./tools.ts";
+import type { PortraitSpec } from "./portraits.ts";
 
 export { SpeculationAbortedError, SpeculationGate, contextPlugin, modelFallbackPlugin, stripState } from "./oc_plugins.ts";
 export { ToolInputError } from "./tools.ts";
@@ -154,6 +155,10 @@ export interface BrainOptions {
   timers?: TimerScheduler;
   audio?: AudioOps;
   onEmit?: (event: EmitEvent) => void;
+  terminalForCompanion?: (companionId: string) => string | undefined;
+  setVolume?: (terminalId: string, volume: number) => void;
+  refreshCompanion?: (companionId: string) => Promise<void>;
+  requestPortrait?: (companionId: string, spec: PortraitSpec) => Promise<void> | void;
   /** Diagnostic lines; defaults to silence. */
   onLog?: (line: string) => void;
 }
@@ -378,7 +383,13 @@ export class Brain {
           mode: "subagent",
           system: "You are the deep reasoning helper for a child's voice companion. Answer accurately and briefly; return only prose the companion can act on.",
           model: deep,
-          permissions: [{ action: "*", resource: "*", effect: "allow" as const }],
+          permissions: [
+            { action: "*", resource: "*", effect: "deny" as const },
+            { action: "websearch", resource: "*", effect: "allow" as const },
+            { action: "lark_library", resource: "*", effect: "allow" as const },
+            { action: "lark_state", resource: "*", effect: "allow" as const },
+            { action: "execute", resource: "*", effect: "allow" as const },
+          ],
         },
       },
     };
@@ -395,9 +406,13 @@ export class Brain {
         audio: options.audio,
         companionFor: (sessionID) => this.companionFor(sessionID)?.id,
         setCompanion: (sessionID, companion) => this.setCompanion(sessionID, companion),
+        ...(options.terminalForCompanion === undefined ? {} : { terminalForCompanion: options.terminalForCompanion }),
+        ...(options.setVolume === undefined ? {} : { setVolume: options.setVolume }),
+        ...(options.refreshCompanion === undefined ? {} : { refreshCompanion: options.refreshCompanion }),
+        ...(options.requestPortrait === undefined ? {} : { requestPortrait: options.requestPortrait }),
       }),
       contextPlugin,
-      modelFallbackPlugin("lark", this.#primary, this.#fallback),
+      modelFallbackPlugin("lark", this.#primary, this.#fallback, options.onLog),
     );
 
     this.#oc = await OpenCode.create({
@@ -603,8 +618,8 @@ export class Brain {
     return this.#requireOc().experimental.session.instructions.entry.list({ sessionID });
   }
 
-  async *runTurn(input: TurnInput): AsyncGenerator<TurnDelta, TurnResult> {
-    return yield* this.#turn(input);
+  async *runTurn(input: TurnInput, signal?: AbortSignal): AsyncGenerator<TurnDelta, TurnResult> {
+    return yield* this.#turn(input, signal);
   }
 
   startSpeculate(
@@ -727,145 +742,169 @@ export class Brain {
     const ensureLive = (): void => {
       if (signal?.aborted) throw new SpeculationAbortedError("speculative turn aborted");
     };
-    // A pending revert from an aborted speculation owns the session first.
-    await this.#sessionChains.get(sessionID);
-    // The abort can land while that chain settles: after it, no session write
-    // (companion sync, model switch, prompt) may start.
-    ensureLive();
-    await this.#syncCompanion(sessionID);
-    ensureLive();
-    const t0 = this.#now();
-    let firstAt = 0;
-    let full = "";
-    let current = input.model ?? this.#primary;
-    let attempts = 0;
-    let needStepGap = false;
-
-    for (;;) {
-      // Every await above can end a speculative turn; never subscribe, switch
-      // the model, or prompt after abort() ran.
+    // Serialize every turn and revert on the same session so concurrent DC,
+    // timer, or voice turns cannot interleave prompts or event streams.
+    const previous = this.#sessionChains.get(sessionID) ?? Promise.resolve();
+    const slot = Promise.withResolvers<void>();
+    const next = previous.then(() => slot.promise);
+    this.#sessionChains.set(sessionID, next);
+    try {
+      await previous;
+      // The abort can land while that chain settles: after it, no session write
+      // (companion sync, model switch, prompt) may start.
       ensureLive();
-      const attemptStart = full.length;
-      const ac = new AbortController();
-      const forwardAbort = (): void => ac.abort();
-      signal?.addEventListener("abort", forwardAbort, { once: true });
-      let stalled = false;
-      let firstToken = false;
-      let terminalSeen = false;
-      let terminalType = "";
-      let stallTimer: ReturnType<typeof setTimeout> | undefined;
-      // One shared subscription feeds every active session; this turn only
-      // consumes its own queue.
-      const queue = new AsyncQueue<OcEvent>();
-      const unsubscribe = this.#listenEvents(sessionID, (event) => queue.push(event));
-      const closeQueue = (): void => queue.close();
-      ac.signal.addEventListener("abort", closeQueue, { once: true });
+      await this.#syncCompanion(sessionID);
+      ensureLive();
+      const t0 = this.#now();
+      let firstAt = 0;
+      let full = "";
+      let current = input.model ?? this.#primary;
+      let attempts = 0;
+      let needStepGap = false;
 
-      if (this.#stallMs > 0) {
-        stallTimer = setTimeout(() => {
-          if (firstToken) return;
-          stalled = true;
+      for (;;) {
+        // Every await above can end a speculative turn; never subscribe, switch
+        // the model, or prompt after abort() ran.
+        ensureLive();
+        const attemptStart = full.length;
+        let attemptMsgID: string | undefined;
+        const ac = new AbortController();
+        const forwardAbort = (): void => {
+          ac.abort();
           void oc.session.interrupt({ sessionID }).catch(() => undefined);
-        }, this.#stallMs);
-      }
+        };
+        signal?.addEventListener("abort", forwardAbort, { once: true });
+        let stalled = false;
+        let firstToken = false;
+        let terminalSeen = false;
+        let terminalType = "";
+        let stallTimer: ReturnType<typeof setTimeout> | undefined;
+        // One shared subscription feeds every active session; this turn only
+        // consumes its own queue.
+        const queue = new AsyncQueue<OcEvent>();
+        const unsubscribe = this.#listenEvents(sessionID, (event) => queue.push(event));
+        const closeQueue = (): void => queue.close();
+        ac.signal.addEventListener("abort", closeQueue, { once: true });
 
-      try {
-        await oc.session.switchModel({ sessionID, model: { ...current } });
-        // The abort may have landed during the model switch; the prompt call
-        // below must never start after it.
-        ensureLive();
-        onPromptStart?.();
-        const promptMsg = await oc.sessions.prompt({ sessionID, text: input.text, agent: input.agent ?? "lark" });
-        // Capture the message id even when the abort landed mid-prompt: the
-        // revert needs it to remove the speculative prompt from the session.
-        onPrompt?.(promptMsg.id);
-        ensureLive();
-        for (;;) {
-          const step = await queue.next();
-          if (step.done) break;
-          const event = step.value;
-          const data = event.data as { sessionID?: string; delta?: string } | undefined;
-          if (data?.sessionID !== sessionID) continue;
-          if (event.type === "session.step.first-token" || event.type === "session.text.delta") {
-            firstToken = true;
-            if (firstAt === 0) firstAt = this.#now();
-            if (stallTimer !== undefined) {
-              clearTimeout(stallTimer);
-              stallTimer = undefined;
-            }
-          }
-          if (event.type === "session.text.started" && full !== "" && !/\s$/.test(full)) {
-            // A tool-call step boundary: the next step must not glue words
-            // together as "now.Your".
-            needStepGap = true;
-          }
-          if (event.type === "session.text.delta" && typeof data.delta === "string" && data.delta !== "" && !stalled) {
-            let delta = data.delta;
-            if (needStepGap) {
-              if (!/^[\s.,!?;:)'"”\]]/.test(delta)) delta = ` ${delta}`;
-              needStepGap = false;
-            }
-            full += delta;
-            yield { type: "delta", text: delta };
-          }
-          if (
-            event.type === "session.execution.succeeded" ||
-            event.type === "session.execution.interrupted" ||
-            event.type === "session.execution.failed"
-          ) {
-            terminalSeen = true;
-            terminalType = event.type;
-            break;
-          }
+        if (this.#stallMs > 0) {
+          stallTimer = setTimeout(() => {
+            if (firstToken) return;
+            stalled = true;
+            void oc.session.interrupt({ sessionID }).catch(() => undefined);
+          }, this.#stallMs);
         }
-      } catch (error) {
-        if (!ac.signal.aborted && !signal?.aborted) throw error;
-      } finally {
-        unsubscribe();
-        ac.abort();
-        queue.close();
-        if (stallTimer !== undefined) clearTimeout(stallTimer);
-        signal?.removeEventListener("abort", forwardAbort);
-      }
 
-      // The terminal event already settled the execution; a second wait RPC is
-      // pure latency. Keep the wait only when the stream ended without one.
-      if (!signal?.aborted && !terminalSeen) {
         try {
-          await oc.session.wait({ sessionID });
+          await oc.session.switchModel({ sessionID, model: { ...current } });
+          // The abort may have landed during the model switch; the prompt call
+          // below must never start after it.
+          ensureLive();
+          onPromptStart?.();
+          const promptMsg = await oc.sessions.prompt({ sessionID, text: input.text, agent: input.agent ?? "lark" });
+          attemptMsgID = promptMsg.id;
+          // Capture the message id even when the abort landed mid-prompt: the
+          // revert needs it to remove the speculative prompt from the session.
+          onPrompt?.(promptMsg.id);
+          ensureLive();
+          for (;;) {
+            const step = await queue.next();
+            if (step.done) break;
+            const event = step.value;
+            const data = event.data as { sessionID?: string; delta?: string } | undefined;
+            if (data?.sessionID !== sessionID) continue;
+            if (event.type === "session.step.first-token" || event.type === "session.text.delta") {
+              firstToken = true;
+              if (firstAt === 0) firstAt = this.#now();
+              if (stallTimer !== undefined) {
+                clearTimeout(stallTimer);
+                stallTimer = undefined;
+              }
+            }
+            if (event.type === "session.text.started" && full !== "" && !/\s$/.test(full)) {
+              // A tool-call step boundary: the next step must not glue words
+              // together as "now.Your".
+              needStepGap = true;
+            }
+            if (event.type === "session.text.delta" && typeof data.delta === "string" && data.delta !== "" && !stalled) {
+              let delta = data.delta;
+              if (needStepGap) {
+                if (!/^[\s.,!?;:)'"”\]]/.test(delta)) delta = ` ${delta}`;
+                needStepGap = false;
+              }
+              full += delta;
+              yield { type: "delta", text: delta };
+            }
+            if (
+              event.type === "session.execution.succeeded" ||
+              event.type === "session.execution.interrupted" ||
+              event.type === "session.execution.failed"
+            ) {
+              terminalSeen = true;
+              terminalType = event.type;
+              break;
+            }
+          }
         } catch (error) {
-          if (!stalled) throw error;
+          if (!ac.signal.aborted && !signal?.aborted) throw error;
+        } finally {
+          unsubscribe();
+          ac.abort();
+          queue.close();
+          if (stallTimer !== undefined) clearTimeout(stallTimer);
+          signal?.removeEventListener("abort", forwardAbort);
         }
-      }
 
-      if (stalled && attempts === 0 && !sameModel(current, this.#fallback)) {
-        // Discard any late text from the stalled attempt; the fallback replays
-        // the same turn from scratch.
-        full = full.slice(0, attemptStart);
-        needStepGap = false;
-        attempts++;
-        current = this.#fallback;
-        continue;
-      }
+        // The terminal event already settled the execution; a second wait RPC is
+        // pure latency. Keep the wait only when the stream ended without one.
+        if (!signal?.aborted && !terminalSeen) {
+          try {
+            await oc.session.wait({ sessionID });
+          } catch (error) {
+            if (!stalled) throw error;
+          }
+        }
 
-      // An empty succeeded turn is model silence; an empty interrupted/failed
-      // turn is an execution fault that must not look like silence.
-      if (
-        full === "" &&
-        !signal?.aborted &&
-        (terminalType === "session.execution.interrupted" || terminalType === "session.execution.failed")
-      ) {
-        this.#options.onLog?.(`turn: empty reply after ${terminalType} (session ${sessionID})`);
-      }
+        if (stalled && attempts === 0 && !sameModel(current, this.#fallback)) {
+          // Revert the stalled prompt so the fallback replay does not leave a
+          // duplicate user message in the session history.
+          if (attemptMsgID !== undefined) {
+            await oc.session.revert.stage({ sessionID, messageID: attemptMsgID, files: false }).catch(() => undefined);
+            await oc.session.revert.commit({ sessionID }).catch(() => undefined);
+          }
+          this.#options.onLog?.(
+            `model.stall session=${sessionID} from=${current.providerID}/${current.id} to=${this.#fallback.providerID}/${this.#fallback.id}`,
+          );
+          // Discard any late text from the stalled attempt; the fallback replays
+          // the same turn from scratch.
+          full = full.slice(0, attemptStart);
+          needStepGap = false;
+          attempts++;
+          current = this.#fallback;
+          continue;
+        }
 
-      const total = this.#now() - t0;
-      return {
-        sessionID,
-        text: full,
-        model: { ...current },
-        llmFirstMs: firstAt === 0 ? total : firstAt - t0,
-        llmTotalMs: total,
-      };
+        // An empty succeeded turn is model silence; an empty interrupted/failed
+        // turn is an execution fault that must not look like silence.
+        if (
+          full === "" &&
+          !signal?.aborted &&
+          (terminalType === "session.execution.interrupted" || terminalType === "session.execution.failed")
+        ) {
+          this.#options.onLog?.(`turn: empty reply after ${terminalType} (session ${sessionID})`);
+        }
+
+        const total = this.#now() - t0;
+        return {
+          sessionID,
+          text: full,
+          model: { ...current },
+          llmFirstMs: firstAt === 0 ? total : firstAt - t0,
+          llmTotalMs: total,
+        };
+      }
+    } finally {
+      slot.resolve();
+      if (this.#sessionChains.get(sessionID) === next) this.#sessionChains.delete(sessionID);
     }
   }
 }

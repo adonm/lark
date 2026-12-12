@@ -2,9 +2,9 @@
 // and the scoped /remote page. No web framework: explicit method/path switches,
 // strict JSON decoding, timing-safe admin auth and one SSE stream per remote
 // page keep the surface small and auditable.
-import { existsSync, readFileSync } from "node:fs";
+import { createReadStream, existsSync, realpathSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { extname, join, normalize } from "node:path";
+import { extname, join, normalize, sep } from "node:path";
 import type { LarkDb } from "./db.ts";
 import type { EdgeClient, EdgeHit } from "./edge_client.ts";
 import type { Router } from "./router.ts";
@@ -22,7 +22,6 @@ import {
   integer,
   optionalText,
   readJson,
-  sendBytes,
   sendError,
   sendJson,
   serveCachedAsset,
@@ -172,7 +171,8 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
           // Edge restarting; report models as unavailable below.
         }
       }
-      const ready = Object.values(models).every((model) => model.state === "ready");
+      const values = Object.values(models);
+      const ready = values.length > 0 && values.every((model) => model.state === "ready");
       sendJson(res, 200, {
         ok: true,
         stt: models.parakeet?.state === "ready",
@@ -222,7 +222,9 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
       throw fail(404, "Not found");
     }
     if (path.startsWith("/api/companions/")) {
-      const id = companionId(path.slice("/api/companions/".length).split("/")[0] ?? "");
+      const tail = path.slice("/api/companions/".length);
+      if (tail.includes("/")) throw fail(404, "Not found");
+      const id = companionId(tail);
       if (db.getCompanion(id) === undefined) throw fail(404, "Companion not found");
       if (method === "GET") {
         sendJson(res, 200, companionEntry(db, router, id));
@@ -250,6 +252,7 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
         return;
       }
       if (method === "DELETE") {
+        await remote.stopCompanion(id);
         await options.dc?.removeCompanion(id);
         db.deleteCompanion(id);
         res.writeHead(204).end();
@@ -280,6 +283,7 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
         if (db.getCompanion(companion) === undefined) throw fail(404, "Companion not found");
         const row = db.getTerminal(id);
         db.upsertTerminal({ id, kind: row?.kind ?? "terminal", companionId: companion, ip: row?.ip ?? "", port: row?.port ?? 0, lastSeen: row?.lastSeen ?? Date.now(), createdAt: row?.createdAt ?? new Date().toISOString() });
+        await router.attachTerminal(id, companion);
         sendJson(res, 200, terminalEntry(db, router, id));
         return;
       }
@@ -288,6 +292,7 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
         const row = db.getTerminal(id);
         if (row === undefined) throw fail(404, "Terminal not found");
         db.upsertTerminal({ ...row, companionId: null });
+        router.detachTerminal(id);
         sendJson(res, 200, terminalEntry(db, router, id));
         return;
       }
@@ -310,13 +315,16 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
         if (row === undefined && body.companion_id === undefined) throw fail(404, "Terminal not found");
         if (body.companion_id !== undefined) {
           const companion = companionId(text(body.companion_id, "companion_id", 64));
+          if (db.getCompanion(companion) === undefined) throw fail(404, "Companion not found");
           db.upsertTerminal({ id, kind: row?.kind ?? "terminal", companionId: companion, ip: row?.ip ?? "", port: row?.port ?? 0, lastSeen: row?.lastSeen ?? Date.now(), createdAt: row?.createdAt ?? new Date().toISOString() });
+          await router.attachTerminal(id, companion);
         }
         sendJson(res, 200, terminalEntry(db, router, id));
         return;
       }
       if (method === "DELETE") {
         db.deleteTerminal(id);
+        router.removeTerminal(id);
         res.writeHead(204).end();
         return;
       }
@@ -349,13 +357,31 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
   async function handleOta(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
     if (req.method !== "GET") throw fail(404, "Not found");
     const root = join(options.dataDir, "ota");
+    if (!existsSync(root)) throw fail(404, "Not found");
+    const realRoot = realpathSync(root);
     const relative = normalize(path.slice("/ota/".length));
-    if (relative.startsWith("..") || relative.includes("\0")) throw fail(404, "Not found");
-    const file = join(root, relative);
-    if (!file.startsWith(root) || !existsSync(file)) throw fail(404, "Not found");
-    const body = readFileSync(file);
-    const kind = extname(file) === ".json" ? "application/json; charset=utf-8" : "application/octet-stream";
-    sendBytes(res, 200, kind, body);
+    if (relative === "" || relative === "." || relative.startsWith("..") || relative.includes("\0")) {
+      throw fail(404, "Not found");
+    }
+    const candidate = join(realRoot, relative);
+    if (!candidate.startsWith(`${realRoot}${sep}`) || !existsSync(candidate)) throw fail(404, "Not found");
+    const realFile = realpathSync(candidate);
+    if (!realFile.startsWith(`${realRoot}${sep}`)) throw fail(404, "Not found");
+    const info = statSync(realFile);
+    if (!info.isFile()) throw fail(404, "Not found");
+    const kind = extname(realFile) === ".json" ? "application/json; charset=utf-8" : "application/octet-stream";
+    res.writeHead(200, {
+      "content-type": kind,
+      "content-length": String(info.size),
+      "x-content-type-options": "nosniff",
+    });
+    await new Promise<void>((resolveStream, rejectStream) => {
+      const stream = createReadStream(realFile);
+      stream.on("error", rejectStream);
+      res.on("finish", resolveStream);
+      res.on("close", resolveStream);
+      stream.pipe(res);
+    });
   }
 
   await new Promise<void>((resolveListen, rejectListen) => {

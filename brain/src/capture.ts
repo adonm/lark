@@ -16,8 +16,10 @@ export const CAPTURE_PAGE_SECONDS = 60;
 
 export interface CaptureEdge {
   captureStart(terminalId: string, outPath: string, seconds: number): Promise<void>;
+  captureStop?(terminalId: string): Promise<void>;
   on(name: "capture.done", listener: (event: EdgeCaptureDone) => void): () => void;
   on(name: "capture.progress", listener: (event: EdgeCaptureProgress) => void): () => void;
+  on(name: "disconnected", listener: () => void): () => void;
   transcribe?(path: string): Promise<string>;
 }
 
@@ -49,6 +51,7 @@ interface CaptureJob {
   startedAt: number;
   terminalId: string;
   outPath: string;
+  promise: Promise<{ name: string; seconds: number; path: string; error?: string }>;
   resolve: (result: { name: string; seconds: number; path: string; error?: string }) => void;
 }
 
@@ -141,6 +144,7 @@ export class CaptureStore {
   readonly #maxBytes: number;
   readonly #active = new Map<string, CaptureJob>(); // companion -> job
   readonly #done = new Map<string, CaptureDone>();
+  readonly #recent = new Map<string, { name: string; seconds: number; path: string; error?: string; at: number }>();
   readonly #transcribing = new Set<string>();
   readonly #subscribers = new Set<() => void>();
 
@@ -156,6 +160,7 @@ export class CaptureStore {
     mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
     this.#edge.on("capture.progress", (event) => this.#progress(event));
     this.#edge.on("capture.done", (event) => this.#finish(event));
+    (this.#edge.on as ((name: string, listener: () => void) => () => void))("disconnected", () => this.#abortAll("edge disconnected"));
     this.prune();
   }
 
@@ -202,6 +207,18 @@ export class CaptureStore {
     }
   }
 
+  #abortAll(reason: string): void {
+    if (this.#active.size === 0) return;
+    for (const [companionId, job] of this.#active) {
+      this.#active.delete(companionId);
+      const result = { name: job.name, seconds: 0, path: job.outPath, error: reason };
+      this.#done.set(companionId, { name: job.name, ok: false, at: this.#now(), error: reason });
+      this.#recent.set(companionId, { ...result, at: this.#now() });
+      job.resolve(result);
+    }
+    this.#notify();
+  }
+
   #finish(event: EdgeCaptureDone): void {
     const companionId = this.#companionForTerminal(event.terminal_id);
     if (companionId === undefined) return;
@@ -209,19 +226,22 @@ export class CaptureStore {
     if (job === undefined) return;
     this.#active.delete(companionId);
     const name = basename(event.path).replace(/\.wav$/, "");
+    const at = this.#now();
     this.#done.set(companionId, {
       name,
       ok: event.error === undefined,
-      at: this.#now(),
+      at,
       ...(event.error === undefined ? {} : { error: event.error }),
     });
     this.prune();
-    job.resolve({
+    const result = {
       name,
       seconds: event.seconds,
       path: event.path,
       ...(event.error === undefined ? {} : { error: event.error }),
-    });
+    };
+    this.#recent.set(companionId, { ...result, at });
+    job.resolve(result);
     this.#notify();
   }
 
@@ -268,9 +288,20 @@ export class CaptureStore {
     const name = uniqueCaptureName(companionId, new Date(startedAt), this.#dir);
     const outPath = join(this.#dir, `${name}.wav`);
     const resolve = Promise.withResolvers<{ name: string; seconds: number; path: string; error?: string }>();
-    const job: CaptureJob = { name, companionId, seconds, remaining: seconds, startedAt, terminalId, outPath, resolve: resolve.resolve };
+    const job: CaptureJob = {
+      name,
+      companionId,
+      seconds,
+      remaining: seconds,
+      startedAt,
+      terminalId,
+      outPath,
+      promise: resolve.promise,
+      resolve: resolve.resolve,
+    };
     this.#active.set(companionId, job);
     this.#done.delete(companionId);
+    this.#recent.delete(companionId);
     try {
       await this.#edge.captureStart(terminalId, outPath, seconds);
     } catch (error) {
@@ -286,15 +317,33 @@ export class CaptureStore {
 
   async wait(companionId: string, timeoutMs: number): Promise<{ name: string; seconds: number; path: string; error?: string }> {
     const job = this.#active.get(companionId);
-    if (job === undefined) throw new RemoteError(409, "No capture is running");
+    if (job === undefined) {
+      const recent = this.#recent.get(companionId);
+      if (recent !== undefined && this.#now() - recent.at < CAPTURE_DONE_WINDOW_MS) {
+        this.#recent.delete(companionId);
+        return {
+          name: recent.name,
+          seconds: recent.seconds,
+          path: recent.path,
+          ...(recent.error === undefined ? {} : { error: recent.error }),
+        };
+      }
+      throw new RemoteError(409, "No capture is running");
+    }
     return await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new RemoteError(504, "Capture timed out")), timeoutMs);
-      const original = job.resolve;
-      job.resolve = (result) => {
+      const timer = setTimeout(() => {
+        if (this.#active.get(companionId) === job) {
+          this.#active.delete(companionId);
+          void this.#edge.captureStop?.(job.terminalId).catch(() => undefined);
+          this.#notify();
+        }
+        reject(new RemoteError(504, "Capture timed out"));
+      }, timeoutMs);
+      void job.promise.then((result) => {
         clearTimeout(timer);
-        original(result);
+        this.#recent.delete(companionId);
         resolve(result);
-      };
+      });
     });
   }
 

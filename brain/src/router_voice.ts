@@ -143,17 +143,18 @@ export async function runTurn(
   companionId: string,
   text: string,
   onDelta?: (delta: string) => void,
+  signal?: AbortSignal,
 ): Promise<TurnResult> {
   const sessionID = await sessionFor(ctx, companionId);
   try {
-    return await drain(ctx.brain.runTurn({ sessionID, text }), (delta) => onDelta?.(delta.text));
+    return await drain(ctx.brain.runTurn({ sessionID, text }, signal), (delta) => onDelta?.(delta.text));
   } catch (error) {
-    if (!isSessionNotFound(error)) throw error;
+    if (signal?.aborted || !isSessionNotFound(error)) throw error;
     // The persisted session predates this OpenCode store. Drop it and retry
     // once with a fresh session; every later turn trusts the table again.
     ctx.db.deleteSession(companionId);
     const fresh = await sessionFor(ctx, companionId);
-    return await drain(ctx.brain.runTurn({ sessionID: fresh, text }), (delta) => onDelta?.(delta.text));
+    return await drain(ctx.brain.runTurn({ sessionID: fresh, text }, signal), (delta) => onDelta?.(delta.text));
   }
 }
 
@@ -234,21 +235,34 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
 
   const controller = new AbortController();
   state.turn = controller;
-  const speech = new SpeechStream(
-    ctx.edge,
-    state.id,
-    companion.voice === "" ? "af_heart" : companion.voice,
-    ctx.nextStream(),
-  );
-  const capture = matching ? speculation.stream : new DeltaCapture();
+  const voiceId = companion.voice === "" ? "af_heart" : companion.voice;
+  let streamId = ctx.nextStream();
+  let speech = new SpeechStream(ctx.edge, state.id, voiceId, streamId);
+  let capture = matching ? speculation.stream : new DeltaCapture();
+  state.audioStreamId = streamId;
   if (matching) speculation.handle.promote();
   // Both paths stream through the same sentence splitter: promotion flushes
   // the speculative text already produced, a fresh turn forwards live deltas.
   capture.commit(speech);
 
   let full = "";
+  let turnResult: TurnResult | undefined;
+  let usedSpeculation = false;
+  const resetSpeech = async (): Promise<void> => {
+    if (speech.started) {
+      await ctx.edge.stopAudio(state.id).catch(() => undefined);
+    }
+    streamId = ctx.nextStream();
+    speech = new SpeechStream(ctx.edge, state.id, voiceId, streamId);
+    capture = new DeltaCapture();
+    state.audioStreamId = streamId;
+    capture.commit(speech);
+  };
   const freshTurn = async (): Promise<string> => {
-    const result = await runTurn(ctx, state.companionId, prompt, (delta) => capture.push(delta));
+    const result = await runTurn(ctx, state.companionId, prompt, (delta) => {
+      if (!controller.signal.aborted) capture.push(delta);
+    }, controller.signal);
+    turnResult = result;
     return result.text;
   };
   try {
@@ -256,14 +270,17 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
       let speculated = false;
       try {
         const result = await speculation.handle.result;
+        turnResult = result;
         full = result.text;
         speculated = true;
+        usedSpeculation = true;
       } catch (error) {
         if (!controller.signal.aborted) {
           // A failed speculation must not drop the turn: a stale binding
           // rebinds, any other failure just runs fresh once.
           if (isSessionNotFound(error)) ctx.db.deleteSession(state.companionId);
           else ctx.log(`turn: ${errMessage(error)}`);
+          await resetSpeech();
           try {
             full = await freshTurn();
           } catch (retryError) {
@@ -273,6 +290,8 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
       }
       if (speculated && full.trim() === "" && !/\[silent\]/i.test(full) && !controller.signal.aborted) {
         ctx.log("turn: speculative reply was empty; running the turn again");
+        usedSpeculation = false;
+        await resetSpeech();
         try {
           full = await freshTurn();
         } catch (error) {
@@ -285,18 +304,37 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
   } catch (error) {
     if (!controller.signal.aborted) ctx.log(`turn: ${errMessage(error)}`);
   } finally {
-    state.turn = undefined;
-    state.busy = false;
-    ctx.notify();
+    if (state.turn === controller) {
+      state.turn = undefined;
+      state.busy = false;
+      ctx.notify();
+    }
+  }
+
+  if (controller.signal.aborted) {
+    if (speech.started) await ctx.edge.stopAudio(state.id).catch(() => undefined);
+    if (state.audioStreamId === streamId) state.audioStreamId = undefined;
+    return;
+  }
+
+  if (turnResult !== undefined) {
+    ctx.log(
+      `turn companion=${state.companionId} model=${turnResult.model.providerID}/${turnResult.model.id} speculated=${usedSpeculation} first_ms=${turnResult.llmFirstMs} total_ms=${turnResult.llmTotalMs}`,
+    );
   }
 
   let spoken = sanitizeSpeech(full);
-  if (spoken === "" && !controller.signal.aborted && !/\[silent\]/i.test(full)) {
+  if (spoken === "" && !/\[silent\]/i.test(full)) {
     // Never drop a spoken turn silently; say so instead of leaving it silent.
     ctx.log(`turn: empty reply for ${JSON.stringify(transcript)}`);
     full = NOT_CAUGHT_LINE;
     spoken = NOT_CAUGHT_LINE;
     capture.push(NOT_CAUGHT_LINE);
+  }
+  if (spoken !== "") {
+    state.caption = spoken.slice(0, 120);
+    state.speaking = true;
+    ctx.notify();
   }
   await speech.end();
   ctx.db.appendMessage({
@@ -312,6 +350,8 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
     peer: "",
   });
   if (spoken === "") {
+    if (state.audioStreamId === streamId) state.audioStreamId = undefined;
+    state.speaking = false;
     await ctx.renderHome(state, "idle");
     ctx.notify();
     return;
@@ -329,13 +369,16 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
     tsMs: ctx.now(),
     peer: "",
   });
-  state.caption = spoken.slice(0, 120);
-  state.speaking = true;
-  ctx.notify();
-  await ctx.renderHome(state, "speaking", state.caption);
+  // Only render "speaking" if playback.done has not already settled this stream.
+  if (state.audioStreamId === streamId && state.speaking) {
+    await ctx.renderHome(state, "speaking", state.caption);
+  }
 
   if (state.reply !== undefined && ctx.now() <= state.reply.armedUntil) {
     await routeReply(ctx, state, full);
+    state.reply = undefined;
+  } else if (state.reply !== undefined && state.reply.announceStreamId === undefined && ctx.now() > state.reply.armedUntil) {
+    state.reply = undefined;
   }
 }
 
@@ -374,12 +417,16 @@ export async function playbackDone(ctx: VoiceContext, event: EdgePlayback): Prom
   state.speaking = false;
   if (event.aborted) {
     state.busy = false;
+    state.reply = undefined;
     await ctx.renderHome(state, "idle");
     ctx.notify();
     return;
   }
-  if (state.reply !== undefined) {
+  if (state.reply !== undefined && state.reply.announceStreamId !== undefined && state.reply.announceStreamId === event.stream_id) {
+    state.reply.announceStreamId = undefined;
     state.reply.armedUntil = ctx.now() + REPLY_CONTEXT_MS;
+  } else if (state.reply !== undefined && state.reply.announceStreamId === undefined && ctx.now() > state.reply.armedUntil) {
+    state.reply = undefined;
   }
   await ctx.renderHome(state, "idle");
   ctx.notify();
@@ -399,6 +446,8 @@ export async function cancel(ctx: VoiceContext, terminalId: string, reason: stri
   state.busy = false;
   state.speaking = false;
   state.recording = false;
+  state.audioStreamId = undefined;
+  state.reply = undefined;
   await ctx.renderHome(state, "idle");
   ctx.notify();
 }
@@ -476,20 +525,30 @@ export async function audioIdentify(
     // Identify is an audio capture, so a Stop tap cancels it; it is not a
     // voice turn and has no recording UI.
     await ctx.renderHome(state, "speaking", "Listening to music...");
+    let cleanupCapture: () => void = () => undefined;
     const captured = new Promise<EdgeCaptureDone>((resolve, reject) => {
       let off: () => void = () => undefined;
       const timer = setTimeout(() => {
         off();
         reject(new Error("music capture timed out"));
       }, (seconds + 8) * 1000);
-      off = ctx.edge.on("capture.done", (event) => {
-        if (event.terminal_id !== state.id || event.path !== wav) return;
+      cleanupCapture = () => {
         clearTimeout(timer);
         off();
+      };
+      off = ctx.edge.on("capture.done", (event) => {
+        if (event.terminal_id !== state.id || event.path !== wav) return;
+        cleanupCapture();
         resolve(event);
       });
     });
-    await ctx.edge.captureStart(state.id, wav, seconds);
+    void captured.catch(() => undefined);
+    try {
+      await ctx.edge.captureStart(state.id, wav, seconds);
+    } catch (error) {
+      cleanupCapture();
+      throw error;
+    }
     const done = await captured;
     if (done.error !== undefined && done.error !== "") throw new Error(done.error);
     return { ...(await ctx.identifySong(wav)), terminal_id: state.id, seconds };
@@ -516,10 +575,11 @@ export async function audioStop(ctx: VoiceContext, companionId: string): Promise
   return { terminal_id: state.id, stopped };
 }
 
-export async function sayNow(ctx: VoiceContext, companionId: string, text: string): Promise<void> {
+export async function sayNow(ctx: VoiceContext, companionId: string, text: string): Promise<boolean> {
   const state = ctx.onlineTerminals(companionId)[0];
-  if (state === undefined) return;
+  if (state === undefined) return false;
   await speakPhrase(ctx, state.id, text);
+  return true;
 }
 
 /** A wake-agent timer runs a model turn; speech failure falls back to its line. */
@@ -540,22 +600,32 @@ export async function wakeTimer(ctx: VoiceContext, timer: Timer): Promise<void> 
   await speakPhrase(ctx, state.id, reply === "" ? fallback : reply);
 }
 
-export async function speakPhrase(ctx: VoiceContext, terminalId: string, text: string): Promise<void> {
+export async function speakPhrase(
+  ctx: VoiceContext,
+  terminalId: string,
+  text: string,
+  explicitStreamId?: number,
+): Promise<number | undefined> {
   const state = ctx.terminal(terminalId);
-  if (state === undefined) return;
+  if (state === undefined) return undefined;
   const companion = ctx.db.getCompanion(state.companionId);
+  const streamId = explicitStreamId ?? ctx.nextStream();
   const stream = new SpeechStream(
     ctx.edge,
     terminalId,
     companion?.voice === "" ? "af_heart" : companion?.voice ?? "af_heart",
-    ctx.nextStream(),
+    streamId,
   );
-  stream.push(text);
-  await stream.end();
+  state.audioStreamId = streamId;
   state.speaking = true;
   state.caption = sanitizeSpeech(text).slice(0, 120);
   ctx.notify();
-  await ctx.renderHome(state, "speaking", state.caption);
+  stream.push(text);
+  await stream.end();
+  if (state.audioStreamId === streamId && state.speaking) {
+    await ctx.renderHome(state, "speaking", state.caption);
+  }
+  return streamId;
 }
 
 export async function notifyDcTurn(
@@ -566,6 +636,7 @@ export async function notifyDcTurn(
   if (companion === undefined) return undefined;
   const state = ctx.onlineTerminals(turn.companionId)[0];
   if (state !== undefined && !turn.private) {
+    const streamId = ctx.nextStream();
     if (turn.accountId !== undefined && turn.chatId !== undefined) {
       state.reply = {
         accountId: turn.accountId,
@@ -573,9 +644,10 @@ export async function notifyDcTurn(
         contact: turn.sender,
         peer: turn.peer,
         armedUntil: 0,
+        announceStreamId: streamId,
       };
     }
-    await speakPhrase(ctx, state.id, `Message from ${turn.sender}: ${turn.text}`);
+    await speakPhrase(ctx, state.id, `Message from ${turn.sender}: ${turn.text}`, streamId);
   }
   const kind = turn.private ? "private" : "public";
   const prompt = formatTurnPrompt(ctx, {
