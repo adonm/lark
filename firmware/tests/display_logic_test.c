@@ -64,15 +64,36 @@ static void test_wider_strips(void)
     assert(display_strip_rows(area, 0, 0) == 0);
 }
 
+static void test_sleep_policy(void)
+{
+    // Both edge LARK_MSG_POWER(0) and local dim sleep report sleeping.
+    assert(display_level_is_sleeping(0));
+    assert(display_level_is_sleeping(DISPLAY_LEVEL_DIM));
+    assert(!display_level_is_sleeping(DISPLAY_LEVEL_DIM + 1));
+    assert(!display_level_is_sleeping(DISPLAY_LEVEL_BRIGHT));
+    assert(!display_level_is_sleeping(100));
+
+    // Offline boards dim after DISPLAY_IDLE_DIM_MS unless busy.
+    assert(display_idle_dimmed(false, false, false, 300001, 180001, DISPLAY_IDLE_DIM_MS));
+    assert(!display_idle_dimmed(false, false, false, 300000, 180001, DISPLAY_IDLE_DIM_MS));
+    assert(!display_idle_dimmed(false, false, true, 300001, 180001, DISPLAY_IDLE_DIM_MS));
+
+    // Wall-powered linked boards stay awake; battery boards sleep while linked and idle.
+    assert(!display_idle_dimmed(false, true, false, 300001, 180001, DISPLAY_IDLE_DIM_MS));
+    assert(display_idle_dimmed(true, true, false, 300001, 180001, DISPLAY_IDLE_DIM_MS));
+    assert(!display_idle_dimmed(true, true, false, 300000, 180001, DISPLAY_IDLE_DIM_MS));
+    assert(!display_idle_dimmed(true, true, true, 300001, 180001, DISPLAY_IDLE_DIM_MS));
+
+    // 32-bit millisecond wraparound stays accurate.
+    assert(display_idle_dimmed(true, true, false, 10000, 0xffffffffu - 110000u, DISPLAY_IDLE_DIM_MS));
+}
+
 int main(void)
 {
     test_full_height_strips();
     test_partial_area();
     test_wider_strips();
-    // Dimming is an offline fallback only; a linked host owns panel power.
-    assert(display_idle_dimmed(false, 300001, 180001, DISPLAY_IDLE_DIM_MS));
-    assert(!display_idle_dimmed(false, 300000, 180001, DISPLAY_IDLE_DIM_MS));
-    assert(!display_idle_dimmed(true, 300001, 180001, DISPLAY_IDLE_DIM_MS));
-    puts("PASS display strip scheduling covers both geometries");
+    test_sleep_policy();
+    puts("PASS display strip scheduling and sleep policy cover both geometries");
     return 0;
 }

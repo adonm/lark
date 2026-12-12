@@ -7,8 +7,10 @@
 #include "net_client.h"
 
 #include "esp_log.h"
+#include "esp_pm.h"
 #include "esp_timer.h"
 #include "nvs_flash.h"
+#include "sdkconfig.h"
 
 static const char *TAG = "lark";
 
@@ -28,6 +30,15 @@ void app_main(void)
         nvs = nvs_flash_init();
     }
     ESP_ERROR_CHECK(nvs);
+#if CONFIG_PM_ENABLE
+    const esp_pm_config_t pm = {
+        .max_freq_mhz = 240,
+        .min_freq_mhz = 80,
+        .light_sleep_enable = false,
+    };
+    esp_err_t pm_err = esp_pm_configure(&pm);
+    if (pm_err != ESP_OK) ESP_LOGW(TAG, "PM configure: %s", esp_err_to_name(pm_err));
+#endif
     ESP_ERROR_CHECK(wifi_init_identity());
     ESP_ERROR_CHECK(media_init(audio_init() == ESP_OK));
     ESP_ERROR_CHECK(display_init());

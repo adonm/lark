@@ -64,11 +64,33 @@ static void test_gap_duration(void)
     assert(gap.total_ms == 250 + 175 + 40);
 }
 
+static void test_low_battery_shutdown(void)
+{
+    unsigned strikes = 0;
+    // Healthy battery never accumulates strikes.
+    assert(!power_low_battery_update(&strikes, 50, 3800, false) && strikes == 0);
+    // A single transient sag below 3350 mV does not trigger sleep.
+    assert(!power_low_battery_update(&strikes, 5, 3340, false) && strikes == 1);
+    assert(!power_low_battery_update(&strikes, 5, 3500, false) && strikes == 0);
+    // Two consecutive critical voltage polls while discharging trigger sleep.
+    assert(!power_low_battery_update(&strikes, 5, 3349, false) && strikes == 1);
+    assert(power_low_battery_update(&strikes, 5, 3340, false) && strikes == 2);
+    // Charging clears strikes immediately even at low voltage.
+    assert(!power_low_battery_update(&strikes, 1, 3200, true) && strikes == 0);
+    // Very low SOC (< 3400 mV && <= 2%) also triggers after 2 polls, not above 3400 mV.
+    assert(!power_low_battery_update(&strikes, 2, 3400, false) && strikes == 0);
+    assert(!power_low_battery_update(&strikes, 2, 3399, false) && strikes == 1);
+    assert(power_low_battery_update(&strikes, 1, 3380, false) && strikes == 2);
+    // Unavailable gauge resets strikes.
+    assert(!power_low_battery_update(&strikes, -1, 0, false) && strikes == 0);
+}
+
 int main(void)
 {
     test_cpu_pct();
     test_reset_reason_and_cadence();
     test_gap_duration();
-    puts("PASS CPU sampling, reset reasons, cadence and TTS gap accounting");
+    test_low_battery_shutdown();
+    puts("PASS CPU sampling, reset reasons, cadence, TTS gap and low-battery shutdown");
     return 0;
 }

@@ -6,10 +6,17 @@
 battery_status_t battery_status(void) { return (battery_status_t){ .pct = -1 }; }
 esp_err_t power_start(void) { return ESP_OK; }
 #else
+#include "bsp/display.h"
 #include "bsp/esp_vocat.h"
+#include "display.h"
+#include "driver/gpio.h"
+#include "driver/rtc_io.h"
 #include "esp_log.h"
+#include "esp_sleep.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "telemetry_logic.h"
 
 enum { GAUGE_ADDRESS = 0x55, VOLTAGE = 0x08, AVERAGE_CURRENT = 0x14, RELATIVE_SOC = 0x2c };
 static const char *TAG = "power";
@@ -34,6 +41,27 @@ static bool read_word(i2c_master_dev_handle_t gauge, uint8_t reg, uint16_t *word
     return true;
 }
 
+static void enter_low_battery_sleep(const battery_status_t *st)
+{
+    ESP_LOGW(TAG, "Battery critically low (%d%%, %u mV, not charging); entering deep sleep",
+             st->pct, st->millivolts);
+    display_set_brightness(0);
+    bsp_display_backlight_off();
+    esp_wifi_stop();
+    // Allow painter to switch the panel off before cutting peripheral power rails.
+    vTaskDelay(pdMS_TO_TICKS(100));
+    gpio_set_level(BSP_POWER_AMP_IO, 0);
+    bsp_feature_enable(BSP_FEATURE_SPEAKER, false);
+    bsp_feature_enable(BSP_FEATURE_LCD, false);
+    // Wake on BOOT button (GPIO0, active low) or USB plug-in / reset.
+    if (esp_sleep_is_valid_wakeup_gpio(GPIO_NUM_0) && gpio_get_level(GPIO_NUM_0) == 1) {
+        rtc_gpio_pullup_en(GPIO_NUM_0);
+        rtc_gpio_pulldown_dis(GPIO_NUM_0);
+        esp_sleep_enable_ext1_wakeup_io(1ULL << GPIO_NUM_0, ESP_EXT1_WAKEUP_ANY_LOW);
+    }
+    esp_deep_sleep_start();
+}
+
 static void power_task(void *arg)
 {
     i2c_master_bus_handle_t bus = bsp_i2c_get_handle();
@@ -46,6 +74,7 @@ static void power_task(void *arg)
         return;
     }
     bool warned = false;
+    unsigned low_strikes = 0;
     for (;;) {
         uint16_t mv, soc, current;
         battery_status_t next = { .pct = -1 };
@@ -58,6 +87,9 @@ static void power_task(void *arg)
         portENTER_CRITICAL(&status_lock);
         status = next;
         portEXIT_CRITICAL(&status_lock);
+        if (power_low_battery_update(&low_strikes, next.pct, next.millivolts, next.charging)) {
+            enter_low_battery_sleep(&next);
+        }
         if (next.pct < 0 && !warned) {
             ESP_LOGW(TAG, "BQ27220 unavailable");
         }

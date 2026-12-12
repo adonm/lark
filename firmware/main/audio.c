@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "bsp/esp-bsp.h"
+#include "driver/gpio.h"
 #include "esp_check.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -18,6 +19,7 @@
 enum {
     CHANNELS = 1, FRAMES = AUDIO_10MS,
     FADE = AUDIO_FADE_SAMPLES, DMA_TAIL = AUDIO_DMA_TAIL_FRAMES, CHIME_FRAMES = AUDIO_RATE / 10,
+    PA_SETTLE_MS = 10,
 };
 
 static const char *TAG = "audio";
@@ -28,9 +30,28 @@ static atomic_bool chime_requested;
 static atomic_int volume = 78;
 static int saved_volume = -1;
 static SemaphoreHandle_t volume_lock;
+static bool speaker_active;
 static size_t played_samples;
 static int chime_pos;
 static int16_t last_sample;
+
+static void speaker_set_active(bool active)
+{
+    if (!speaker || active == speaker_active) return;
+    if (active) {
+        gpio_set_level(BSP_POWER_AMP_IO, 1);
+        vTaskDelay(pdMS_TO_TICKS(PA_SETTLE_MS));
+        if (volume_lock) xSemaphoreTake(volume_lock, portMAX_DELAY);
+        esp_codec_dev_set_out_mute(speaker, false);
+        if (volume_lock) xSemaphoreGive(volume_lock);
+    } else {
+        if (volume_lock) xSemaphoreTake(volume_lock, portMAX_DELAY);
+        esp_codec_dev_set_out_mute(speaker, true);
+        if (volume_lock) xSemaphoreGive(volume_lock);
+        gpio_set_level(BSP_POWER_AMP_IO, 0);
+    }
+    speaker_active = active;
+}
 
 int audio_get_volume(void)
 {
@@ -129,6 +150,8 @@ esp_err_t audio_init(void)
     ESP_GOTO_ON_ERROR(esp_codec_dev_open(mic, &format), fail, TAG, "Open ES7210");
     int16_t probe[FRAMES];
     ESP_GOTO_ON_ERROR(esp_codec_dev_read(mic, probe, sizeof(probe)), fail, TAG, "Read initial I2S frames");
+    speaker_active = true;
+    speaker_set_active(false);
 
     ESP_LOGI(TAG, "ES8311 speaker and ES7210 microphone initialized (%d Hz mono Philips I2S)", AUDIO_RATE);
     return ESP_OK;
@@ -159,14 +182,16 @@ static int16_t chirp(int n)
 
 void audio_tone(audio_tone_t tone, bool (*stop_requested)(const void *), const void *ctx)
 {
+    if (stop_requested && stop_requested(ctx)) return;
     const int beat = AUDIO_RATE * (tone == AUDIO_RING_TONE ? 70 : 40) / 1000;
     const int length = tone == AUDIO_HAPPY_TONE ? CHIME_FRAMES : tone == AUDIO_START_TONE ? beat : 2 * beat;
     int16_t samples[FRAMES];
 
+    speaker_set_active(true);
     // The BSP queues up to 6 × 240 frames (90 ms); send silence to play the tone
     // out before starting capture or waiting on the edge.
     for (int offset = 0; offset < length + DMA_TAIL; offset += FRAMES) {
-        if (stop_requested && stop_requested(ctx)) return;
+        if (stop_requested && stop_requested(ctx)) break;
         for (int i = 0; i < FRAMES; ++i) {
             int n = offset + i;
             float hz = tone == AUDIO_START_TONE ? 740.0f :
@@ -178,9 +203,10 @@ void audio_tone(audio_tone_t tone, bool (*stop_requested)(const void *), const v
         }
         if (write_speaker(samples, FRAMES) != ESP_OK) {
             ESP_LOGW(TAG, "Could not play confirmation tone");
-            return;
+            break;
         }
     }
+    speaker_set_active(false);
 }
 
 esp_err_t audio_record_stream(bool edge_endpoint, int16_t *chunk_buf, bool (*stop_requested)(void), audio_capture_sink_t sink, void *ctx)
@@ -265,6 +291,7 @@ bool audio_playback_stopped(void)
 esp_err_t audio_stream_write(const int16_t *pcm, size_t num_samples)
 {
     ESP_RETURN_ON_FALSE(speaker && pcm && num_samples, ESP_ERR_INVALID_ARG, TAG, "No speech PCM");
+    if (!audio_playback_stopped()) speaker_set_active(true);
     int16_t mono[FRAMES];
     size_t pos = 0;
     while (pos < num_samples && !audio_playback_stopped()) {
@@ -312,5 +339,7 @@ esp_err_t audio_fade_out(int16_t last, bool (*stop_requested)(void))
 
 esp_err_t audio_stream_end(void)
 {
-    return played_samples ? audio_fade_out(last_sample, audio_playback_stopped) : ESP_OK;
+    esp_err_t err = played_samples ? audio_fade_out(last_sample, audio_playback_stopped) : ESP_OK;
+    speaker_set_active(false);
+    return err;
 }

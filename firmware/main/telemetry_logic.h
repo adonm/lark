@@ -8,6 +8,10 @@
 enum {
     TELEMETRY_STATUS_AWAKE_MS = 5000,
     TELEMETRY_STATUS_SLEEPING_MS = 15000,
+    POWER_LOW_MV_THRESHOLD = 3350,
+    POWER_LOW_PCT_THRESHOLD = 2,
+    POWER_LOW_PCT_MV_CEILING = 3400,
+    POWER_LOW_STRIKES_REQUIRED = 2,
 };
 
 // Busy percentage from idle-run-time deltas for every core. Rounds to the
@@ -31,3 +35,8 @@ typedef struct {
 // starving=true opens a gap; starving=false closes it and adds its duration.
 void telemetry_gap_update(telemetry_gap_t *gap, int64_t now_us, bool starving);
 void telemetry_gap_close(telemetry_gap_t *gap, int64_t now_us);
+
+// Tracks sustained critically low battery while discharging. Resets on charging
+// or unavailable gauge (pct < 0); returns true once consecutive critical polls
+// reach POWER_LOW_STRIKES_REQUIRED.
+bool power_low_battery_update(unsigned *strikes, int pct, unsigned mv, bool charging);

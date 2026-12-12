@@ -49,3 +49,20 @@ void telemetry_gap_close(telemetry_gap_t *gap, int64_t now_us)
     }
     gap->gap_start_us = 0;
 }
+
+bool power_low_battery_update(unsigned *strikes, int pct, unsigned mv, bool charging)
+{
+    if (!strikes) return false;
+    if (pct < 0 || charging) {
+        *strikes = 0;
+        return false;
+    }
+    bool critical = mv < POWER_LOW_MV_THRESHOLD ||
+                    (pct <= POWER_LOW_PCT_THRESHOLD && mv < POWER_LOW_PCT_MV_CEILING);
+    if (!critical) {
+        *strikes = 0;
+        return false;
+    }
+    if (*strikes < POWER_LOW_STRIKES_REQUIRED) ++(*strikes);
+    return *strikes >= POWER_LOW_STRIKES_REQUIRED;
+}

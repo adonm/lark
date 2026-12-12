@@ -79,6 +79,7 @@ static bool submit(const job_t *job)
 
 static void interrupt_locked(void)
 {
+    atomic_fetch_add_explicit(&chime_epoch, 1, memory_order_release);
     if (atomic_load_explicit(&stream.open, memory_order_acquire)) {
         audio_stop_playback();
         atomic_store_explicit(&stream.open, false, memory_order_release);
@@ -120,6 +121,7 @@ bool media_record_start(uint16_t rec_session, uint8_t target, bool edge_endpoint
         interrupt_locked();
     }
     xSemaphoreGive(lock);
+    if (accepted) display_wake();
     return accepted;
 }
 
@@ -132,6 +134,13 @@ void media_record_stop(bool cancelled)
 bool media_is_recording(void)
 {
     return atomic_load(&recording);
+}
+
+bool media_is_busy(void)
+{
+    return atomic_load(&recording) ||
+           atomic_load_explicit(&stream.open, memory_order_acquire) ||
+           atomic_load_explicit(&stream.playing, memory_order_acquire);
 }
 
 bool media_tts_start(uint32_t audio_id)
@@ -154,6 +163,7 @@ bool media_tts_start(uint32_t audio_id)
                     xStreamBufferReset(tts) == pdPASS &&
                     (stream.queued || submit(&(job_t){ .kind = STREAM }));
     if (accepted) {
+        atomic_fetch_add_explicit(&chime_epoch, 1, memory_order_release);
         atomic_fetch_add_explicit(&stream.serial, 1, memory_order_release);
         stream.session = session;
         stream.audio_id = audio_id;
@@ -218,7 +228,11 @@ void media_chime(audio_tone_t tone)
         if (atomic_load_explicit(&stream.open, memory_order_acquire) && tone == AUDIO_HAPPY_TONE) {
             audio_request_chime();
         } else {
-            submit(&(job_t){ .kind = CHIME, .tone = tone, .chime_epoch = chime_epoch });
+            submit(&(job_t){
+                .kind = CHIME,
+                .tone = tone,
+                .chime_epoch = atomic_load_explicit(&chime_epoch, memory_order_acquire),
+            });
         }
     }
     xSemaphoreGive(lock);
@@ -265,6 +279,7 @@ static void record(job_t *job)
     xSemaphoreTake(lock, portMAX_DELAY);
     recording = false;
     xSemaphoreGive(lock);
+    display_wake();
     if (started) net_client_rec_end(job->session, job->rec_session, job->target, cancelled);
 }
 
@@ -296,9 +311,14 @@ static void play(void)
     telemetry_gap_t gap = { 0 };
     while (err == ESP_OK) {
         bool owns = owns_stream(serial);
-        size_t bytes = owns ? xStreamBufferReceive(tts, chunk, sizeof(chunk), 0) : 0;
-        bool done = !owns || (atomic_load_explicit(&stream.ended, memory_order_acquire) && !bytes);
-        if (done) break;
+        if (!owns) break;
+        size_t bytes = xStreamBufferReceive(tts, chunk, sizeof(chunk), 0);
+        if (!bytes && atomic_load_explicit(&stream.ended, memory_order_acquire)) {
+            // Re-check once after observing ended so a final chunk pushed just
+            // before stream.ended was published is never dropped.
+            bytes = xStreamBufferReceive(tts, chunk, sizeof(chunk), 0);
+            if (!bytes) break;
+        }
         int64_t now = esp_timer_get_time();
         if (bytes % sizeof(*chunk)) {
             err = ESP_ERR_INVALID_SIZE;
@@ -354,12 +374,13 @@ static void play(void)
     atomic_store_explicit(&stream.playing, false, memory_order_release);
     xSemaphoreGive(player_done);
     xSemaphoreGive(lock);
+    display_wake();
 }
 
 static bool chime_interrupted(const void *ctx)
 {
     const job_t *job = ctx;
-    return job->chime_epoch != chime_epoch;
+    return job->chime_epoch != atomic_load_explicit(&chime_epoch, memory_order_acquire);
 }
 
 static void worker(void *arg)

@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "lwip/netdb.h"
 #include "proto.h"
 #include "telemetry.h"
@@ -12,7 +14,6 @@
 
 enum {
     TCP_BUF_BYTES = 64 * 1024,
-    UDP_BUF_BYTES = 16 * 1024,
     CONNECT_TIMEOUT_MS = 5000,
     // Above the Wi-Fi PS wake budget, so a modem-sleep wake never turns a
     // healthy control frame into a false session failure.
@@ -26,7 +27,10 @@ enum {
     TX_FRAME_CAP = 1024,
 };
 
-static portMUX_TYPE udp_lock = portMUX_INITIALIZER_UNLOCKED;
+// FreeRTOS mutex (not a spinlock) so lwip_sendto and lwip_close are serialized
+// across cores and udp_fd can never be closed and reused mid-send.
+static StaticSemaphore_t udp_lock_storage;
+static SemaphoreHandle_t udp_lock;
 static int tcp_fd = -1;
 static int udp_fd = -1;
 static int wake_rx_fd = -1;
@@ -44,6 +48,13 @@ static atomic_bool session_broken;
 static void note_net_errno(int err)
 {
     if (err) atomic_store_explicit(&telemetry_io.last_net_errno, err, memory_order_relaxed);
+}
+
+void net_transport_init(void)
+{
+    if (!udp_lock) {
+        udp_lock = xSemaphoreCreateMutexStatic(&udp_lock_storage);
+    }
 }
 
 bool net_transport_resolve(const char *host, uint16_t port, struct sockaddr_in *remote)
@@ -185,7 +196,6 @@ static int open_tcp_socket(const struct sockaddr_in *remote)
     lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keep_intvl, sizeof(keep_intvl));
     lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keep_cnt, sizeof(keep_cnt));
     lwip_setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
-    lwip_setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
 
     int flags = lwip_fcntl(fd, F_GETFL, 0);
     lwip_fcntl(fd, F_SETFL, flags | O_NONBLOCK);
@@ -227,8 +237,6 @@ static int open_udp_socket(uint16_t *local_port)
 {
     int fd = lwip_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (fd < 0) return -1;
-    int buf = UDP_BUF_BYTES;
-    lwip_setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
     struct sockaddr_in bind_addr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_ANY), .sin_port = 0 };
     socklen_t blen = sizeof(bind_addr);
     if (lwip_bind(fd, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) != 0 ||
@@ -257,12 +265,13 @@ bool net_transport_open(const struct sockaddr_in *remote, uint16_t *local_udp_po
     tx_seq = 0;
     atomic_store_explicit(&session_broken, false, memory_order_relaxed);
 
-    portENTER_CRITICAL(&udp_lock);
+    net_transport_init();
+    xSemaphoreTake(udp_lock, portMAX_DELAY);
     udp_fd = ufd;
     edge_udp_addr = *remote;
     edge_udp_addr.sin_port = 0;
     active_ssrc = 0;
-    portEXIT_CRITICAL(&udp_lock);
+    xSemaphoreGive(udp_lock);
 
     *local_udp_port = local_port;
     return true;
@@ -275,13 +284,13 @@ void net_transport_close(void)
     tcp_fd = -1;
     if (tfd >= 0) lwip_close(tfd);
 
-    portENTER_CRITICAL(&udp_lock);
+    if (udp_lock) xSemaphoreTake(udp_lock, portMAX_DELAY);
     int ufd = udp_fd;
     udp_fd = -1;
     active_ssrc = 0;
     memset(&edge_udp_addr, 0, sizeof(edge_udp_addr));
-    portEXIT_CRITICAL(&udp_lock);
     if (ufd >= 0) lwip_close(ufd);
+    if (udp_lock) xSemaphoreGive(udp_lock);
 }
 
 int net_transport_tcp_fd(void)
@@ -311,20 +320,22 @@ void net_transport_init_wake(void)
 
 void net_transport_set_udp_peer(uint16_t port, uint32_t ssrc)
 {
-    portENTER_CRITICAL(&udp_lock);
+    net_transport_init();
+    xSemaphoreTake(udp_lock, portMAX_DELAY);
     edge_udp_addr.sin_port = htons(port);
     active_ssrc = ssrc;
     rtp_seq = 0;
     rtp_ts = 0;
-    portEXIT_CRITICAL(&udp_lock);
+    xSemaphoreGive(udp_lock);
 }
 
 void net_transport_clear_udp_peer(void)
 {
-    portENTER_CRITICAL(&udp_lock);
+    if (!udp_lock) return;
+    xSemaphoreTake(udp_lock, portMAX_DELAY);
     active_ssrc = 0;
     edge_udp_addr.sin_port = 0;
-    portEXIT_CRITICAL(&udp_lock);
+    xSemaphoreGive(udp_lock);
 }
 
 int16_t *net_transport_rtp_buf(void)
@@ -334,28 +345,22 @@ int16_t *net_transport_rtp_buf(void)
 
 bool net_transport_send_rtp(uint8_t pt, const int16_t *pcm, size_t samples)
 {
-    int fd = -1;
-    struct sockaddr_in dst;
-    uint32_t ssrc = 0, ts = 0;
-    uint16_t seq = 0;
-
-    portENTER_CRITICAL(&udp_lock);
-    if (udp_fd >= 0 && active_ssrc != 0 && edge_udp_addr.sin_port != 0) {
-        fd = udp_fd;
-        dst = edge_udp_addr;
-        ssrc = active_ssrc;
-        seq = rtp_seq++;
-        ts = rtp_ts;
-        rtp_ts += (uint32_t)samples;
+    if (!udp_lock) return false;
+    xSemaphoreTake(udp_lock, portMAX_DELAY);
+    if (udp_fd < 0 || active_ssrc == 0 || edge_udp_addr.sin_port == 0) {
+        xSemaphoreGive(udp_lock);
+        return false;
     }
-    portEXIT_CRITICAL(&udp_lock);
-
-    if (fd < 0) return false;
+    uint16_t seq = rtp_seq++;
+    uint32_t ts = rtp_ts;
+    rtp_ts += (uint32_t)samples;
     size_t bytes = samples * sizeof(int16_t);
-    lark_rtp_encode(rtp_pkt, pt, seq, ts, ssrc);
+    lark_rtp_encode(rtp_pkt, pt, seq, ts, active_ssrc);
     if (pcm != (const int16_t *)(rtp_pkt + LARK_RTP_HDR_SIZE)) {
         memcpy(rtp_pkt + LARK_RTP_HDR_SIZE, pcm, bytes);
     }
-    int sent = lwip_sendto(fd, rtp_pkt, LARK_RTP_HDR_SIZE + bytes, 0, (const struct sockaddr *)&dst, sizeof(dst));
+    int sent = lwip_sendto(udp_fd, rtp_pkt, LARK_RTP_HDR_SIZE + bytes, 0,
+                           (const struct sockaddr *)&edge_udp_addr, sizeof(edge_udp_addr));
+    xSemaphoreGive(udp_lock);
     return sent == (int)(LARK_RTP_HDR_SIZE + bytes);
 }

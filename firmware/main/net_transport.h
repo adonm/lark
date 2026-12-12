@@ -10,6 +10,7 @@
 // Socket ownership, TCP framing, the wake pipe and the RTP uplink. Session
 // state (handshake, queues, retries) lives in net_client.c.
 
+void net_transport_init(void);
 bool net_transport_resolve(const char *host, uint16_t port, struct sockaddr_in *remote);
 bool net_transport_open(const struct sockaddr_in *remote, uint16_t *local_udp_port);
 void net_transport_close(void);

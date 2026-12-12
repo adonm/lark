@@ -18,7 +18,14 @@ bool display_strip_next(frame_bounds_t area, int *y, int *rows, int strip_rows)
     return true;
 }
 
-bool display_idle_dimmed(bool linked, uint32_t now_ms, uint32_t last_touch_ms, uint32_t idle_ms)
+bool display_level_is_sleeping(int level)
 {
-    return !linked && (uint32_t)(now_ms - last_touch_ms) >= idle_ms;
+    return level <= DISPLAY_LEVEL_DIM;
+}
+
+bool display_idle_dimmed(bool has_battery, bool linked, bool busy,
+                         uint32_t now_ms, uint32_t last_activity_ms, uint32_t idle_ms)
+{
+    if (busy || (!has_battery && linked)) return false;
+    return (uint32_t)(now_ms - last_activity_ms) >= idle_ms;
 }

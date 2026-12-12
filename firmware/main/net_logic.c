@@ -71,7 +71,22 @@ bool net_ack_take(const net_ack_t *ack, net_ack_t *out)
     return true;
 }
 
-void net_ack_sent(net_ack_t *ack)
+void net_ack_sent(net_ack_t *ack, const net_ack_t *sent)
 {
-    if (ack) ack->pending = false;
+    if (!ack || !sent || !ack->pending) return;
+    if (ack->session == sent->session && ack->audio_id == sent->audio_id && ack->aborted == sent->aborted) {
+        ack->pending = false;
+    }
+}
+
+int64_t net_rx_timeout_ms(bool welcomed, bool sleeping)
+{
+    if (!welcomed) return NET_HANDSHAKE_TIMEOUT_MS;
+    return sleeping ? NET_RX_TIMEOUT_SLEEPING_MS : NET_RX_TIMEOUT_AWAKE_MS;
+}
+
+bool net_rx_timed_out(int64_t now_us, int64_t last_rx_us, bool welcomed, bool sleeping)
+{
+    int64_t elapsed_us = now_us - last_rx_us;
+    return elapsed_us > net_rx_timeout_ms(welcomed, sleeping) * 1000LL;
 }

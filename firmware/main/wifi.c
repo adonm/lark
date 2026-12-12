@@ -88,6 +88,9 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         atomic_store_explicit(&telemetry_io.last_wifi_reason, (int)event->reason, memory_order_relaxed);
         state_cb(false, NULL);
         schedule_retry();
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
+        ESP_LOGW(TAG, "STA lost IP");
+        state_cb(false, NULL);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *event = data;
         char ip[WIFI_IP_LEN];
@@ -125,7 +128,9 @@ esp_err_t wifi_start(wifi_state_cb_t on_state)
     ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_event, NULL),
                         TAG, "Register Wi-Fi events");
     ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_event, NULL),
-                        TAG, "Register IP events");
+                        TAG, "Register IP got event");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, on_event, NULL),
+                        TAG, "Register IP lost event");
 
     wifi_config_t config = { 0 };
     _Static_assert(sizeof(CONFIG_LARK_WIFI_SSID) - 1 <= sizeof(config.sta.ssid), "SSID too long");
@@ -134,6 +139,8 @@ esp_err_t wifi_start(wifi_state_cb_t on_state)
     memcpy(config.sta.ssid, CONFIG_LARK_WIFI_SSID, sizeof(CONFIG_LARK_WIFI_SSID) - 1);
     memcpy(config.sta.password, CONFIG_LARK_WIFI_PASSWORD, sizeof(CONFIG_LARK_WIFI_PASSWORD) - 1);
     config.sta.threshold.authmode = config.sta.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    config.sta.pmf_cfg.capable = true;
+    config.sta.pmf_cfg.required = false;
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "Set STA mode");
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &config), TAG, "Set STA config");
     return esp_wifi_start();

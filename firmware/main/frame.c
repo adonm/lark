@@ -265,15 +265,29 @@ static bool decode_jpeg(const uint8_t *payload, size_t len, frame_rect_t r, cons
         .inbuf_len = (int)len,
     };
     jpeg_dec_header_info_t info = { 0 };
-    if (jpeg_dec_parse_header(jpeg_dec, &io, &info) != JPEG_ERR_OK) return false;
-    if (info.width != r.w || info.height != r.h) return false;
     int outbuf_len = 0;
-    if (jpeg_dec_get_outbuf_len(jpeg_dec, &outbuf_len) != JPEG_ERR_OK || outbuf_len <= 0) return false;
+    size_t min_bytes = (size_t)r.w * (size_t)r.h * 2;
+    if (jpeg_dec_parse_header(jpeg_dec, &io, &info) != JPEG_ERR_OK ||
+        info.width != r.w || info.height != r.h ||
+        jpeg_dec_get_outbuf_len(jpeg_dec, &outbuf_len) != JPEG_ERR_OK ||
+        outbuf_len <= 0 || (size_t)outbuf_len < min_bytes) {
+        jpeg_dec_close(jpeg_dec);
+        jpeg_dec = NULL;
+        return false;
+    }
     uint8_t *out = frame_scratch((size_t)outbuf_len);
-    if (!out) return false;
+    if (!out) {
+        jpeg_dec_close(jpeg_dec);
+        jpeg_dec = NULL;
+        return false;
+    }
     io.outbuf = out;
     io.out_size = outbuf_len;
-    if (jpeg_dec_process(jpeg_dec, &io) != JPEG_ERR_OK) return false;
+    if (jpeg_dec_process(jpeg_dec, &io) != JPEG_ERR_OK) {
+        jpeg_dec_close(jpeg_dec);
+        jpeg_dec = NULL;
+        return false;
+    }
     *out_pixels = out;
     return true;
 #else

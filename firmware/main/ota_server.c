@@ -11,6 +11,7 @@
 #include "frame.h"
 #include "esp_app_desc.h"
 #include "esp_http_server.h"
+#include "esp_image_format.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
@@ -187,18 +188,45 @@ static esp_err_t ota_upload_post(httpd_req_t *request)
     if (!target) {
         return text_response(request, "500 Internal Server Error", "No OTA partition\n");
     }
-    if (!request->content_len || request->content_len > target->size) {
+    const size_t desc_off = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
+    const size_t min_image = desc_off + sizeof(esp_app_desc_t);
+    if (request->content_len < min_image || request->content_len > target->size) {
         return text_response(request, "400 Bad Request", "Invalid image size\n");
     }
+
+    char chunk[2048];
+    _Static_assert(sizeof(chunk) >= sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t),
+                   "OTA chunk must fit image header and app descriptor");
+    size_t remaining = request->content_len;
+    size_t first_len = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
+    if (read_bytes(request, chunk, first_len) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    esp_app_desc_t image;
+    memcpy(&image, chunk + desc_off, sizeof(image));
+    if (image.magic_word != ESP_APP_DESC_MAGIC_WORD) {
+        return text_response(request, "400 Bad Request", "Invalid firmware image\n");
+    }
+    if (!matching_board(&image)) {
+        return text_response(request, "400 Bad Request", "Firmware is for a different board\n");
+    }
+
     esp_ota_handle_t update;
-    esp_err_t err = esp_ota_begin(target, request->content_len, &update);
+    esp_err_t err = esp_ota_begin(target, OTA_WITH_SEQUENTIAL_WRITES, &update);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Begin upload: %s", esp_err_to_name(err));
         return text_response(request, "500 Internal Server Error", "Could not start OTA\n");
     }
 
-    char chunk[2048];
-    size_t remaining = request->content_len;
+    err = esp_ota_write(update, chunk, first_len);
+    if (err != ESP_OK) {
+        esp_ota_abort(update);
+        ESP_LOGE(TAG, "Write upload: %s", esp_err_to_name(err));
+        text_response(request, "400 Bad Request", "OTA write failed or image is invalid\n");
+        return ESP_FAIL;
+    }
+    remaining -= first_len;
+
     while (remaining > 0) {
         size_t len = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
         if (read_bytes(request, chunk, len) != ESP_OK) {
@@ -219,7 +247,6 @@ static esp_err_t ota_upload_post(httpd_req_t *request)
         ESP_LOGE(TAG, "Verify upload: %s", esp_err_to_name(err));
         return text_response(request, "400 Bad Request", "Invalid firmware image\n");
     }
-    esp_app_desc_t image;
     if (esp_ota_get_partition_description(target, &image) != ESP_OK || !matching_board(&image)) {
         return text_response(request, "400 Bad Request", "Firmware is for a different board\n");
     }
@@ -293,7 +320,7 @@ static esp_err_t debug_screen_get(httpd_req_t *request)
     httpd_resp_set_hdr(request, "X-Width", w_hdr);
     httpd_resp_set_hdr(request, "X-Height", h_hdr);
 
-    enum { CHUNK_PIXELS = 2048 };
+    enum { CHUNK_PIXELS = 512 };
     uint16_t chunk[CHUNK_PIXELS];
     for (size_t off = 0; off < FRAME_PIXELS; off += CHUNK_PIXELS) {
         size_t count = FRAME_PIXELS - off < CHUNK_PIXELS ? FRAME_PIXELS - off : CHUNK_PIXELS;
@@ -325,6 +352,7 @@ esp_err_t ota_server_start(void)
     const httpd_uri_t debug_screen = { .uri = "/debug/screen", .method = HTTP_GET, .handler = debug_screen_get };
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 8192;
+    config.max_open_sockets = 4;
     config.max_uri_handlers = 2 + sizeof(posts) / sizeof(posts[0]);
     config.recv_wait_timeout = 15;
     config.lru_purge_enable = true;

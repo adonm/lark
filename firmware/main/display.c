@@ -17,20 +17,27 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "gfx.h"
+#include "media.h"
 #include "telemetry.h"
 #include "touch_gesture.h"
 #include "wifi.h"
 #include "net_client.h"
 #include "proto.h"
 
-enum { STRIP_ROWS = DISPLAY_STRIP_ROWS, STRIP_BYTES = STRIP_ROWS * FRAME_WIDTH * sizeof(uint16_t), BRIGHT = 85, DIM = 12 };
+enum {
+    STRIP_ROWS = DISPLAY_STRIP_ROWS,
+    STRIP_BYTES = STRIP_ROWS * FRAME_WIDTH * sizeof(uint16_t),
+    BRIGHT = DISPLAY_LEVEL_BRIGHT,
+    DIM = DISPLAY_LEVEL_DIM,
+};
 _Static_assert(BSP_LCD_H_RES == FRAME_WIDTH && BSP_LCD_V_RES == FRAME_HEIGHT && BSP_LCD_BIGENDIAN,
                "Framebuffer must match the LCD geometry and byte order");
 static const char *TAG = "display";
 static esp_lcd_panel_handle_t panel;
 static esp_lcd_touch_handle_t touch;
 static SemaphoreHandle_t drawn, fb_lock;
-static TaskHandle_t painter, touch_handle;
+static TaskHandle_t painter;
+static _Atomic(TaskHandle_t) touch_handle;
 static atomic_uint inject_tap;
 static uint16_t *fb, *strip[2];
 static uint8_t *pending_pkt, *work_pkt;
@@ -40,7 +47,7 @@ static bool linked;
 static bool first_frame;
 static frame_bounds_t dirty_bounds;
 static atomic_int brightness = BRIGHT;
-static atomic_uint last_touch;
+static atomic_uint last_activity;
 static atomic_uint shown_rev;
 static atomic_bool ps_dirty = true;
 static atomic_bool touch_irq_ok;
@@ -139,11 +146,13 @@ static void paint_task(void *arg)
             taskYIELD();
         }
         xSemaphoreTake(fb_lock, portMAX_DELAY);
-        if (display_idle_dimmed(linked, now_ms(), atomic_load(&last_touch), DISPLAY_IDLE_DIM_MS)) {
+        if (!display_level_is_sleeping(atomic_load(&brightness)) &&
+            display_idle_dimmed(BOARD_HAS_BATTERY, linked, media_is_busy(),
+                                now_ms(), atomic_load(&last_activity), DISPLAY_IDLE_DIM_MS)) {
             atomic_store(&brightness, DIM);
         }
         int level = atomic_load(&brightness);
-        if (BOARD_HAS_BATTERY && level == DIM) {
+        if (BOARD_HAS_BATTERY && display_level_is_sleeping(level)) {
             xSemaphoreGive(fb_lock);
             if (applied != 0 && bsp_display_backlight_off() == ESP_OK) applied = 0;
             if (panel_on && esp_lcd_panel_disp_on_off(panel, false) == ESP_OK) {
@@ -193,6 +202,7 @@ void display_set_link(bool connected)
     first_frame = connected;
     pending_len = 0;
     atomic_store(&shown_rev, 0);
+    atomic_store(&last_activity, now_ms());
     if (!connected) {
         display_show_offline();
         dirty_bounds = (frame_bounds_t){ 0, 0, FRAME_WIDTH, FRAME_HEIGHT };
@@ -212,7 +222,11 @@ bool display_apply_frame(const uint8_t *data, size_t len)
         pending_rx_us = esp_timer_get_time();
     }
     xSemaphoreGive(fb_lock);
-    if (applied && !(BOARD_HAS_BATTERY && display_is_sleeping())) xTaskNotifyGive(painter);
+    if (applied) {
+        atomic_store(&last_activity, now_ms());
+        if (display_is_sleeping()) atomic_store(&brightness, BRIGHT);
+        xTaskNotifyGive(painter);
+    }
     return applied;
 }
 
@@ -221,6 +235,9 @@ void display_set_brightness(int level)
     // The edge raises the pairing screen to 100%; DIM/BRIGHT stay the normal
     // UI range that idle sleep and touch wake restore.
     if (level < 0 || level > 100) return;
+    if (!display_level_is_sleeping(level)) {
+        atomic_store(&last_activity, now_ms());
+    }
     atomic_store(&brightness, level);
     if (painter) xTaskNotifyGive(painter);
 }
@@ -233,27 +250,22 @@ void display_sync_power_save(void)
 
 void display_wake(void)
 {
-    atomic_store(&last_touch, now_ms());
-    if (!fb_lock) return;
-    xSemaphoreTake(fb_lock, portMAX_DELAY);
-    bool host_controls = linked;
-    xSemaphoreGive(fb_lock);
-    // While linked, the edge owns brightness (the pairing screen stays at
-    // 100%); the local fallback only restores dimmed offline panels.
-    if (!host_controls && atomic_load(&brightness) == DIM) display_set_brightness(BRIGHT);
+    atomic_store(&last_activity, now_ms());
+    if (display_is_sleeping()) display_set_brightness(BRIGHT);
 }
 
 bool display_is_sleeping(void)
 {
-    return atomic_load(&brightness) == DIM;
+    return display_level_is_sleeping(atomic_load(&brightness));
 }
 
 bool display_inject_tap(uint16_t x, uint16_t y)
 {
-    if (x >= FRAME_WIDTH || y >= FRAME_HEIGHT || !touch_handle) return false;
+    TaskHandle_t h = atomic_load_explicit(&touch_handle, memory_order_acquire);
+    if (x >= FRAME_WIDTH || y >= FRAME_HEIGHT || !h) return false;
     uint32_t packed = (1u << 31) | ((uint32_t)x << 16) | (uint32_t)y;
     atomic_store_explicit(&inject_tap, packed, memory_order_release);
-    xTaskNotifyGive(touch_handle);
+    xTaskNotifyGive(h);
     return true;
 }
 
@@ -269,19 +281,23 @@ void display_copy_fb_chunk(uint16_t *dst, size_t px_off, size_t px_count)
 #if BOARD_HAS_TOUCH_IRQ
 static void touch_interrupt(esp_lcd_touch_handle_t controller)
 {
+    (void)controller;
+    TaskHandle_t h = atomic_load_explicit(&touch_handle, memory_order_acquire);
+    if (!h) return;
     BaseType_t awaken = pdFALSE;
-    vTaskNotifyGiveFromISR(controller->config.user_data, &awaken);
+    vTaskNotifyGiveFromISR(h, &awaken);
     if (awaken) portYIELD_FROM_ISR();
 }
 #endif
 
 static void touch_task(void *arg)
 {
+    atomic_store_explicit(&touch_handle, xTaskGetCurrentTaskHandle(), memory_order_release);
     touch_gesture_t gesture = { 0 };
     uint16_t press_rev = 0;
     for (;;) {
 #if BOARD_HAS_TOUCH_IRQ
-        if (atomic_load_explicit(&touch_irq_ok, memory_order_relaxed)) {
+        if (atomic_load_explicit(&touch_irq_ok, memory_order_acquire)) {
             ulTaskNotifyTake(pdTRUE, gesture.down ? pdMS_TO_TICKS(12) : portMAX_DELAY);
         } else {
             vTaskDelay(pdMS_TO_TICKS(gesture.down ? 12 : 30));
@@ -345,18 +361,22 @@ esp_err_t display_init(void)
     ESP_RETURN_ON_ERROR(blit((frame_bounds_t){ 0, 0, FRAME_WIDTH, FRAME_HEIGHT }), TAG, "First frame");
     ESP_RETURN_ON_ERROR(bsp_display_backlight_on(), TAG, "Enable backlight");
     ESP_RETURN_ON_ERROR(bsp_display_brightness_set(BRIGHT), TAG, "Set initial brightness");
-    atomic_store(&last_touch, now_ms());
-    TaskHandle_t touch_reader;
+    atomic_store(&last_activity, now_ms());
+#if BOARD_HAS_TOUCH_IRQ
+    if (esp_lcd_touch_register_interrupt_callback(touch, touch_interrupt) == ESP_OK) {
+        atomic_store_explicit(&touch_irq_ok, true, memory_order_release);
+    } else {
+        ESP_LOGW(TAG, "Touch interrupt unavailable; using poll wake");
+    }
+#endif
+    TaskHandle_t touch_reader = NULL;
     ESP_RETURN_ON_FALSE(xTaskCreate(paint_task, "painter", 4096, NULL, 2, &painter) == pdPASS &&
                         xTaskCreate(touch_task, "touch", 3072, NULL, 4, &touch_reader) == pdPASS,
                         ESP_ERR_NO_MEM, TAG, "Display tasks");
-    touch_handle = touch_reader;
+    atomic_store_explicit(&touch_handle, touch_reader, memory_order_release);
 #if BOARD_HAS_TOUCH_IRQ
-    if (esp_lcd_touch_register_interrupt_callback_with_data(touch, touch_interrupt, touch_reader) == ESP_OK) {
-        atomic_store_explicit(&touch_irq_ok, true, memory_order_relaxed);
+    if (atomic_load_explicit(&touch_irq_ok, memory_order_acquire)) {
         xTaskNotifyGive(touch_reader);
-    } else {
-        ESP_LOGW(TAG, "Touch interrupt unavailable; using poll wake");
     }
 #endif
     ESP_LOGI(TAG, BOARD_LCD " %dx%d LCD and " BOARD_TOUCH " touch initialized", FRAME_WIDTH, FRAME_HEIGHT);

@@ -12,6 +12,12 @@ enum {
     // 50 consecutive 20 ms RTP failures is the audio time a capture may lose
     // before it is treated as dead rather than merely congested.
     NET_UPLOAD_FAIL_LIMIT = 50,
+    // Client-side session liveness watchdogs. Edge pings every 12 s awake and
+    // 30 s asleep, so silent half-open links recover in seconds instead of
+    // waiting on lwIP TCP_MAXRTX retransmits.
+    NET_HANDSHAKE_TIMEOUT_MS = 5000,
+    NET_RX_TIMEOUT_AWAKE_MS = 35000,
+    NET_RX_TIMEOUT_SLEEPING_MS = 75000,
 };
 
 // Backoff is always bounded. A bad token or protocol version keeps retrying,
@@ -59,6 +65,12 @@ typedef struct {
 void net_ack_submit(net_ack_t *ack, uint32_t session, uint32_t audio_id, bool aborted);
 
 // Copies the pending ack. The caller clears it with net_ack_sent after the
-// frame is on the wire.
+// frame is on the wire; only a matching (session, audio_id, aborted) entry is
+// cleared so a newer ack submitted mid-send is preserved.
 bool net_ack_take(const net_ack_t *ack, net_ack_t *out);
-void net_ack_sent(net_ack_t *ack);
+void net_ack_sent(net_ack_t *ack, const net_ack_t *sent);
+
+// Returns the active RX watchdog budget in milliseconds and whether last_rx_us
+// has exceeded it.
+int64_t net_rx_timeout_ms(bool welcomed, bool sleeping);
+bool net_rx_timed_out(int64_t now_us, int64_t last_rx_us, bool welcomed, bool sleeping);
