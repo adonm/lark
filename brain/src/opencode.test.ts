@@ -342,9 +342,9 @@ test("model specs and agent markdown parse strictly", () => {
   });
   assert.deepEqual(parseModelSpec("mock/m1"), { providerID: "mock", id: "m1" });
   assert.throws(() => parseModelSpec("nope"), /provider\/model/);
-  assert.equal(DEFAULT_MODELS.primary, "opencode-go/deepseek-v4.1-flash#low");
-  assert.equal(DEFAULT_MODELS.fallback, "opencode/gpt-6-luna#low");
-  assert.equal(DEFAULT_MODELS.deep, "opencode/gemini-4-hydrogen#high");
+  assert.equal(DEFAULT_MODELS.primary, "opencode-go/gpt-6-luna#low");
+  assert.equal(DEFAULT_MODELS.fallback, "opencode-go/claude-haiku-5-5");
+  assert.equal(DEFAULT_MODELS.deep, "google-ai-plan/gemini-4-hydrogen#high");
 
   const agent = parseAgentMarkdown(`---\ndescription: Companion\nmode: primary\npermissions:\n  - {action: "*", resource: "*", effect: deny}\n  - {action: lark_*, resource: "*", effect: allow}\n---\nBe playful.\n`);
   assert.equal(agent.description, "Companion");
@@ -714,4 +714,16 @@ test("a restarted brain resolves the companion from the persisted session", asyn
 test("close is idempotent and releases the host", async () => {
   await brain.close();
   await brain.close();
+});
+
+test("Brain.setModels hot-swaps, validates, persists, and resets model overrides", async () => {
+  const before = brain.models();
+  const updated = brain.setModels({ primary: "opencode-go/claude-haiku-5-5", fallback: "opencode-go/gpt-6-luna#low" });
+  assert.equal(updated.primary, "opencode-go/claude-haiku-5-5");
+  assert.equal(updated.fallback, "opencode-go/gpt-6-luna#low");
+  assert.equal(db.getMeta("model:primary"), "opencode-go/claude-haiku-5-5");
+  assert.throws(() => brain.setModels({ primary: "not-a-valid-spec" }), /provider\/model/);
+  const reset = brain.setModels({ reset: true });
+  assert.equal(reset.primary, before.defaults.primary);
+  assert.equal(db.getMeta("model:primary"), undefined);
 });

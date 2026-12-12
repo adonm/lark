@@ -174,9 +174,16 @@ providers authenticated later can be copied by rerunning
 
 | Role | Default model |
 | --- | --- |
-| Companion (`lark`) | `opencode-go/deepseek-v4.1-flash#low` |
-| Fallback | `opencode/gpt-6-luna#low` |
-| Deep subagent (`deep`) | `opencode/gemini-4-hydrogen#high` |
+| Companion (`lark`) | `opencode-go/gpt-6-luna#low` |
+| Fallback | `opencode-go/claude-haiku-5-5` |
+| Deep subagent (`deep`) | `google-ai-plan/gemini-4-hydrogen#high` |
+
+Models can be overridden via `LARK_MODEL_PRIMARY`, `LARK_MODEL_FALLBACK`, and
+`LARK_MODEL_DEEP` in `~/.config/lark/lark.env`, or hot-swapped live with
+`lark models set` / `PATCH /api/models` (persisted in SQLite `meta`). All active
+provider credentials in the user's OpenCode store (`opencode`, `google-ai-plan`,
+`zai-coding-plan`, etc.) are imported into Lark's isolated credential store on
+startup. Lark's tools are exposed under `tools.lark.*` in psychoscript Code Mode.
 
 An explicit `429`, `503`, or `403` before output or tools can retry once on the
 fallback. The next turn starts on the primary. Stalls, interruptions, and
@@ -223,6 +230,7 @@ remote page and its SSE stream use scoped tokens instead).
 | --- | --- |
 | `GET /health` | Edge model states, OpenCode, TTS, and Delta Chat readiness |
 | `GET /api/library` | Library plan: installed packs, current build, pending or space-skipped packs, and free/budget bytes |
+| `GET /api/models`, `PATCH /api/models` | Read or hot-swap `primary`, `fallback`, and `deep` model specs (or `{"reset":true}`) |
 | `GET /api/diagnostics` | Live router state plus Delta Chat readiness and orphaned accounts |
 | `GET /api/companions` | List companions (`id`, `name`, `voice`, `online`, `dormant`, `terminals[]`) |
 | `POST /api/companions` | Create a companion (`{"name":"Mint","form":"a fox"}`) |

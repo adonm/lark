@@ -18,7 +18,7 @@ function cleanImportedText(text: string): string {
     .replaceAll("]]", "]")
     .replaceAll("<<", "‹")
     .replaceAll(">>", "›")
-    .replace(/(^|\n)::/g, "$1: ")
+    .replaceAll("::", ": ")
     .replace(/[ \t]+/g, " ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();

@@ -100,8 +100,8 @@ export class SpeechStream implements Sink {
     if (clean === "") return;
     this.#chain = this.#chain.then(async () => {
       if (!this.#started) {
-        this.#started = true;
         await this.#edge.speakStart(this.#terminalId, this.#streamId, this.#voice);
+        this.#started = true;
       }
       this.#edge.speakChunk(this.#terminalId, this.#streamId, clean);
     });
@@ -117,8 +117,8 @@ export class SpeechStream implements Sink {
     this.#buffer = "";
     if (rest !== "") await this.#chain.then(async () => {
       if (!this.#started) {
-        this.#started = true;
         await this.#edge.speakStart(this.#terminalId, this.#streamId, this.#voice);
+        this.#started = true;
       }
       this.#edge.speakChunk(this.#terminalId, this.#streamId, rest);
     });

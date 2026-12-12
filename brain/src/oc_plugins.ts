@@ -80,7 +80,8 @@ export class SpeculationGate {
   readonly #active = new Map<string, Speculation>();
 
   begin(sessionID: string): Speculation {
-    if (this.#active.has(sessionID)) {
+    const existing = this.#active.get(sessionID);
+    if (existing !== undefined && !existing.aborted) {
       throw new Error(`a speculative turn is already active for ${sessionID}`);
     }
     const speculation = new Speculation(sessionID);
@@ -96,10 +97,16 @@ export class SpeculationGate {
   }
 
   abort(speculation: Speculation, reason?: Error): void {
+    // Keep the aborted speculation registered until release() or the next
+    // begin() so an in-flight mutating tool from the dying turn still hits the
+    // barrier instead of seeing an empty gate and executing side effects.
+    speculation.abort(reason);
+  }
+
+  release(speculation: Speculation): void {
     if (this.#active.get(speculation.sessionID) === speculation) {
       this.#active.delete(speculation.sessionID);
     }
-    speculation.abort(reason);
   }
 
   close(): void {
@@ -175,10 +182,12 @@ function rejectedStatus(status: number): boolean {
 
 export function modelFallbackPlugin(
   agentID: string,
-  primary: ModelRef,
-  fallback: ModelRef,
+  primary: ModelRef | (() => ModelRef),
+  fallback: ModelRef | (() => ModelRef),
   onLog?: (line: string) => void,
 ): Plugin.Plugin {
+  const getPrimary = typeof primary === "function" ? primary : () => primary;
+  const getFallback = typeof fallback === "function" ? fallback : () => fallback;
   const responses = new Map<string, { status: number; model: ModelRef }>();
   const failedOver = new Set<string>();
   return Plugin.define({
@@ -202,21 +211,25 @@ export function modelFallbackPlugin(
         if (recorded === undefined) return;
         if (!sameModel(recorded.model, event.model) || recorded.status !== event.error.status) return;
         responses.delete(event.sessionID);
-        if (sameModel(event.model, fallback) || !sameModel(event.model, primary)) {
+        const curPrimary = getPrimary();
+        const curFallback = getFallback();
+        if (sameModel(event.model, curFallback) || !sameModel(event.model, curPrimary)) {
           event.decision = { retry: false };
           return;
         }
         // One retry onto the fallback model within the same turn.
         failedOver.add(event.sessionID);
         onLog?.(
-          `model.fallback session=${event.sessionID} status=${recorded.status} from=${primary.providerID}/${primary.id} to=${fallback.providerID}/${fallback.id}`,
+          `model.fallback session=${event.sessionID} status=${recorded.status} from=${curPrimary.providerID}/${curPrimary.id} to=${curFallback.providerID}/${curFallback.id}`,
         );
         event.decision = { retry: true, delay: 0 };
       });
       await ctx.session.hook("experimental.model.resolve", (event) => {
         if (event.kind !== "primary" || event.agent !== agentID) return;
         if (!failedOver.has(event.sessionID)) return;
-        if (sameModel(event.model, primary)) event.model = { ...fallback } as typeof event.model;
+        const curPrimary = getPrimary();
+        const curFallback = getFallback();
+        if (sameModel(event.model, curPrimary)) event.model = { ...curFallback } as typeof event.model;
       });
     },
   });

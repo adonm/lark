@@ -190,6 +190,7 @@ export class DcService {
   readonly #decodeVoice: (path: string) => Promise<string>;
   readonly #accounts = new Map<number, AccountEntry>(); // account -> companion/address
   readonly #addresses = new Map<string, string>(); // address -> companion
+  readonly #accountLocks = new Map<number, Promise<unknown>>();
   readonly #pendingRemovals = new Set<number>();
   readonly #tmpDirs = new Set<string>();
   readonly #accountsDir: string;
@@ -535,9 +536,27 @@ export class DcService {
     if (accountId !== 0) await this.dropAccount(accountId);
   }
 
+  #withAccountLock<T>(accountId: number, run: () => Promise<T>): Promise<T> {
+    const previous = this.#accountLocks.get(accountId) ?? Promise.resolve();
+    const next = previous.then(run, run);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#accountLocks.set(accountId, tail);
+    void tail.then(() => {
+      if (this.#accountLocks.get(accountId) === tail) this.#accountLocks.delete(accountId);
+    });
+    return next;
+  }
+
   // ---- inbound ------------------------------------------------------------
 
   async handleMessage(accountId: number, messageId: number): Promise<void> {
+    return await this.#withAccountLock(accountId, () => this.#handleMessageLocked(accountId, messageId));
+  }
+
+  async #handleMessageLocked(accountId: number, messageId: number): Promise<void> {
     const rpc = this.#rpc;
     if (rpc === undefined) return;
     const entry = this.#accounts.get(accountId) ?? (await this.lookupAccount(accountId));
@@ -545,12 +564,21 @@ export class DcService {
     const companion = this.#db.getCompanion(entry.companionId);
     if (companion === undefined) return;
 
-    const message = await rpc.getMessage(accountId, messageId);
-    if (message.isInfo || message.fromId === 0 || message.fromId === 1) return;
-    const contact = await rpc.getContact(accountId, message.fromId);
-    if (!contact.isVerified || contact.isBlocked) return;
-    const chat = await rpc.getBasicChatInfo(accountId, message.chatId);
-    if (chat.isContactRequest) return;
+    let message: DcMessage;
+    let contact: DcContact;
+    let chat: DcBasicChat;
+    try {
+      message = await rpc.getMessage(accountId, messageId);
+      if (message.isInfo || message.fromId === 0 || message.fromId === 1) return;
+      contact = await rpc.getContact(accountId, message.fromId);
+      if (!contact.isVerified || contact.isBlocked) return;
+      chat = await rpc.getBasicChatInfo(accountId, message.chatId);
+      if (chat.isContactRequest) return;
+    } catch (error) {
+      // A contact/chat removed concurrently (e.g. via unpairContact) drops the message cleanly.
+      this.#log(`Delta Chat message ${messageId} skipped: ${errMessage(error)}`);
+      return;
+    }
 
     const peerId = this.companionByAddress(contact.address);
     if (peerId !== undefined) {
@@ -722,29 +750,31 @@ export class DcService {
   async unpairContact(companionId: string, contactId: number): Promise<void> {
     const accountId = this.accountForCompanion(companionId);
     if (accountId === 0) throw new DeltaChatError("Companion has no Delta Chat account");
-    const rpc = this.#requireRpc();
-    let contact: DcContact | undefined;
-    try {
-      contact = await rpc.getContact(accountId, contactId);
-    } catch (error) {
-      this.#log(`Delta Chat lookup contact ${contactId}: ${String(error)}`);
-    }
-    const chatId = await rpc.getChatIdByContactId(accountId, contactId);
-    if (chatId !== null) {
+    await this.#withAccountLock(accountId, async () => {
+      const rpc = this.#requireRpc();
+      let contact: DcContact | undefined;
       try {
-        await rpc.deleteChat(accountId, chatId);
+        contact = await rpc.getContact(accountId, contactId);
       } catch (error) {
-        this.#log(`Delta Chat delete chat ${chatId}: ${String(error)}`);
+        this.#log(`Delta Chat lookup contact ${contactId}: ${String(error)}`);
       }
-    }
-    await rpc.deleteContact(accountId, contactId);
-    if (contact !== undefined) {
-      try {
-        await this.#options.remote?.revokeContact(companionId, contactKey(contact));
-      } catch (error) {
-        this.#log(`Delta Chat revoke remote for ${contact.address}: ${String(error)}`);
+      const chatId = await rpc.getChatIdByContactId(accountId, contactId);
+      if (chatId !== null) {
+        try {
+          await rpc.deleteChat(accountId, chatId);
+        } catch (error) {
+          this.#log(`Delta Chat delete chat ${chatId}: ${String(error)}`);
+        }
       }
-    }
+      await rpc.deleteContact(accountId, contactId);
+      if (contact !== undefined) {
+        try {
+          await this.#options.remote?.revokeContact(companionId, contactKey(contact));
+        } catch (error) {
+          this.#log(`Delta Chat revoke remote for ${contact.address}: ${String(error)}`);
+        }
+      }
+    });
   }
 
   // ---- diagnostics --------------------------------------------------------

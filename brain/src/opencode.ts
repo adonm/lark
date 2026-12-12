@@ -35,10 +35,24 @@ export interface ModelSpecs {
 }
 
 export const DEFAULT_MODELS: ModelSpecs = {
-  primary: "opencode-go/deepseek-v4.1-flash#low",
-  fallback: "opencode/gpt-6-luna#low",
-  deep: "opencode/gemini-4-hydrogen#high",
+  primary: "opencode-go/gpt-6-luna#low",
+  fallback: "opencode-go/claude-haiku-5-5",
+  deep: "google-ai-plan/gemini-4-hydrogen#high",
 };
+
+export interface ModelConfigView {
+  primary: string;
+  fallback: string;
+  deep: string;
+  defaults: ModelSpecs;
+  overrides: Partial<ModelSpecs>;
+}
+
+const MODEL_META_PREFIX = "model:";
+
+export function formatModelSpec(ref: ModelRef): string {
+  return `${ref.providerID}/${ref.id}${ref.variant === undefined ? "" : `#${ref.variant}`}`;
+}
 
 export interface ModelRef {
   providerID: string;
@@ -102,7 +116,7 @@ export function parseStoredCredential(raw: unknown): StoredCredentialValue | und
  * live in OpenCode's SQLite database; the embedded host copies the active
  * credential for our integration on first start.
  */
-export function readOpenCodeCredentials(path: string, integrationID: string): StoredCredential[] {
+export function readOpenCodeCredentials(path: string, integrationID?: string): StoredCredential[] {
   let db: DatabaseSync;
   try {
     db = new DatabaseSync(path, { readOnly: true });
@@ -110,9 +124,17 @@ export function readOpenCodeCredentials(path: string, integrationID: string): St
     return [];
   }
   try {
-    const rows = db
-      .prepare("SELECT integration_id, label, value FROM credential WHERE integration_id = ? AND active = 1 ORDER BY time_created DESC")
-      .all(integrationID) as Array<{ integration_id?: unknown; label?: unknown; value?: unknown }>;
+    const rows = (
+      integrationID === undefined
+        ? db
+            .prepare("SELECT integration_id, label, value FROM credential WHERE active = 1 ORDER BY time_created DESC")
+            .all()
+        : db
+            .prepare(
+              "SELECT integration_id, label, value FROM credential WHERE integration_id = ? AND active = 1 ORDER BY time_created DESC",
+            )
+            .all(integrationID)
+    ) as Array<{ integration_id?: unknown; label?: unknown; value?: unknown }>;
     const credentials: StoredCredential[] = [];
     for (const row of rows) {
       if (typeof row.integration_id !== "string") continue;
@@ -316,9 +338,10 @@ export class Brain {
   // Sessions whose cached companion came from the database, so the persisted
   // instruction entry still has to be compared before the next turn.
   readonly #unverified = new Set<string>();
-  readonly #primary: ModelRef;
-  readonly #fallback: ModelRef;
-  readonly #deep: ModelRef;
+  readonly #baseModels: ModelSpecs;
+  #primary: ModelRef;
+  #fallback: ModelRef;
+  #deep: ModelRef;
   readonly #now: () => number;
   readonly #stallMs: number;
   readonly #eventListeners = new Map<string, Set<(event: OcEvent) => void>>();
@@ -337,10 +360,68 @@ export class Brain {
     this.#timers = options.timers;
     this.#now = options.now ?? (() => Date.now());
     this.#stallMs = options.stallMs ?? 8000;
-    const models: ModelSpecs = { ...DEFAULT_MODELS, ...options.models };
-    this.#primary = parseModelSpec(models.primary);
-    this.#fallback = parseModelSpec(models.fallback);
-    this.#deep = parseModelSpec(models.deep);
+    this.#baseModels = { ...DEFAULT_MODELS, ...options.models };
+    const effective = this.#resolvedSpecs();
+    this.#primary = parseModelSpec(effective.primary);
+    this.#fallback = parseModelSpec(effective.fallback);
+    this.#deep = parseModelSpec(effective.deep);
+  }
+
+  #storedOverrides(): Partial<ModelSpecs> {
+    if (this.#options.provider !== undefined) return {};
+    const out: Partial<ModelSpecs> = {};
+    for (const role of ["primary", "fallback", "deep"] as const) {
+      const value = this.#db.getMeta(`${MODEL_META_PREFIX}${role}`)?.trim();
+      if (value !== undefined && value !== "") out[role] = value;
+    }
+    return out;
+  }
+
+  #resolvedSpecs(): ModelSpecs {
+    const overrides = this.#storedOverrides();
+    return {
+      primary: overrides.primary ?? this.#baseModels.primary,
+      fallback: overrides.fallback ?? this.#baseModels.fallback,
+      deep: overrides.deep ?? this.#baseModels.deep,
+    };
+  }
+
+  models(): ModelConfigView {
+    return {
+      primary: formatModelSpec(this.#primary),
+      fallback: formatModelSpec(this.#fallback),
+      deep: formatModelSpec(this.#deep),
+      defaults: { ...this.#baseModels },
+      overrides: this.#storedOverrides(),
+    };
+  }
+
+  setModels(patch: Partial<ModelSpecs> & { reset?: boolean }): ModelConfigView {
+    if (patch.reset === true) {
+      for (const role of ["primary", "fallback", "deep"] as const) {
+        this.#db.deleteMeta(`${MODEL_META_PREFIX}${role}`);
+      }
+      this.#primary = parseModelSpec(this.#baseModels.primary);
+      this.#fallback = parseModelSpec(this.#baseModels.fallback);
+      this.#deep = parseModelSpec(this.#baseModels.deep);
+      return this.models();
+    }
+    const parsedPrimary = patch.primary === undefined ? undefined : parseModelSpec(patch.primary);
+    const parsedFallback = patch.fallback === undefined ? undefined : parseModelSpec(patch.fallback);
+    const parsedDeep = patch.deep === undefined ? undefined : parseModelSpec(patch.deep);
+    if (parsedPrimary !== undefined) {
+      this.#primary = parsedPrimary;
+      this.#db.setMeta(`${MODEL_META_PREFIX}primary`, formatModelSpec(parsedPrimary));
+    }
+    if (parsedFallback !== undefined) {
+      this.#fallback = parsedFallback;
+      this.#db.setMeta(`${MODEL_META_PREFIX}fallback`, formatModelSpec(parsedFallback));
+    }
+    if (parsedDeep !== undefined) {
+      this.#deep = parsedDeep;
+      this.#db.setMeta(`${MODEL_META_PREFIX}deep`, formatModelSpec(parsedDeep));
+    }
+    return this.models();
   }
 
   static async create(options: BrainOptions): Promise<Brain> {
@@ -412,7 +493,12 @@ export class Brain {
         ...(options.requestPortrait === undefined ? {} : { requestPortrait: options.requestPortrait }),
       }),
       contextPlugin,
-      modelFallbackPlugin("lark", this.#primary, this.#fallback, options.onLog),
+      modelFallbackPlugin(
+        "lark",
+        () => this.#primary,
+        () => this.#fallback,
+        options.onLog,
+      ),
     );
 
     this.#oc = await OpenCode.create({
@@ -432,16 +518,23 @@ export class Brain {
     // operator's OpenCode store.
     if (this.#options.provider !== undefined) return;
     const oc = this.#requireOc();
-    const existing: Array<{ integrationID: string }> = await oc.credential.list().catch(() => []);
-    if (existing.some((credential) => credential.integrationID === "opencode")) return;
+    const existing = new Set(
+      (await oc.credential.list().catch(() => [] as Array<{ integrationID: string }>)).map(
+        (credential: { integrationID: string }) => credential.integrationID,
+      ),
+    );
     const source = join(resolve(userDataHome), "opencode", "opencode.db");
-    for (const credential of readOpenCodeCredentials(source, "opencode")) {
-      await oc.credential.create({
-        integrationID: credential.integrationID,
-        label: credential.label,
-        value: credential.value,
-        activate: true,
-      }).catch(() => undefined);
+    for (const credential of readOpenCodeCredentials(source)) {
+      if (existing.has(credential.integrationID)) continue;
+      await oc.credential
+        .create({
+          integrationID: credential.integrationID,
+          label: credential.label,
+          value: credential.value,
+          activate: true,
+        })
+        .catch(() => undefined);
+      existing.add(credential.integrationID);
     }
   }
 
@@ -654,8 +747,10 @@ export class Brain {
     };
 
     const completed = consume().finally(() => {
-      // A speculative turn that simply finishes releases its gate.
-      this.#gate.promote(speculation);
+      // Release the gate only once the speculative turn has actually stopped;
+      // an aborted turn must keep blocking late mutating tool calls until then.
+      if (speculation.aborted) this.#gate.release(speculation);
+      else this.#gate.promote(speculation);
     });
     void completed.catch(() => undefined);
 

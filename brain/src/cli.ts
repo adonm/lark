@@ -255,6 +255,53 @@ async function capture(args: string[]): Promise<void> {
   process.stdout.write(`${str(response.path)}\n`);
 }
 
+async function modelsCmd(args: string[]): Promise<void> {
+  if (args.length === 0) {
+    const view = await request("/api/models");
+    const overrides = (view.overrides ?? {}) as Record<string, unknown>;
+    for (const role of ["primary", "fallback", "deep"] as const) {
+      const mark = overrides[role] !== undefined ? " (override)" : "";
+      process.stdout.write(`${role}\t${str(view[role])}${mark}\n`);
+    }
+    return;
+  }
+  if (args.length === 1 && args[0] === "reset") {
+    const view = await request("/api/models", { method: "PATCH", body: JSON.stringify({ reset: true }) });
+    for (const role of ["primary", "fallback", "deep"] as const) {
+      process.stdout.write(`${role}\t${str(view[role])}\n`);
+    }
+    return;
+  }
+  if (args[0] === "set") {
+    const patch: Record<string, string> = {};
+    if (args.length === 3 && ["primary", "fallback", "deep"].includes(args[1] ?? "")) {
+      patch[args[1]!] = args[2]!;
+    } else {
+      for (let i = 1; i < args.length; i += 2) {
+        const flag = args[i];
+        const value = args[i + 1];
+        if (value === undefined) throw new Error("Usage: lark models [set <primary|fallback|deep> <spec> | set --primary <spec> ... | reset]");
+        if (flag === "--primary") patch.primary = value;
+        else if (flag === "--fallback") patch.fallback = value;
+        else if (flag === "--deep") patch.deep = value;
+        else throw new Error("Usage: lark models [set <primary|fallback|deep> <spec> | set --primary <spec> ... | reset]");
+      }
+    }
+    if (Object.keys(patch).length === 0) {
+      throw new Error("Usage: lark models [set <primary|fallback|deep> <spec> | set --primary <spec> ... | reset]");
+    }
+    const view = await request("/api/models", { method: "PATCH", body: JSON.stringify(patch) });
+    for (const role of ["primary", "fallback", "deep"] as const) {
+      process.stdout.write(`${role}\t${str(view[role])}\n`);
+    }
+    if (patch.deep !== undefined) {
+      process.stdout.write("Note: primary and fallback apply immediately; restart lark-brain.service for deep subagent changes.\n");
+    }
+    return;
+  }
+  throw new Error("Usage: lark models [set <primary|fallback|deep> <spec> | set --primary <spec> ... | reset]");
+}
+
 async function library(args: string[]): Promise<void> {
   if (args.length > 1) throw new Error("Usage: lark library [--plan|--status]");
   if (args.length === 1 && args[0] !== "--plan" && args[0] !== "--status") {
@@ -288,11 +335,14 @@ export async function run(argv: string[]): Promise<number> {
       case "library":
         await library(args);
         return 0;
+      case "models":
+        await modelsCmd(args);
+        return 0;
       case undefined:
       case "help":
       case "--help":
         process.stdout.write(
-          "Usage: lark <status|doctor|companions|terminals|tunnels|capture|library|ota|deploy> [args]\n",
+          "Usage: lark <status|doctor|models|companions|terminals|tunnels|capture|library|ota|deploy> [args]\n",
         );
         return command === undefined ? 1 : 0;
       default:

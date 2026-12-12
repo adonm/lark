@@ -128,6 +128,7 @@ Use `~/.local/share/lark/lark`, or put that directory on `PATH`.
 | --- | --- |
 | `lark status` | Health, model states, library plan, companions, and terminals. |
 | `lark doctor` | Edge socket, HTTP API, model states, song recognizer, Delta Chat readiness, and orphaned accounts. Exits non-zero on failure. |
+| `lark models [set ...\|reset]` | Show or hot-swap primary, fallback, and deep companion models (persisted in SQLite; also overridable via `LARK_MODEL_*`). |
 | `lark deploy` | Rebuild and reinstall the edge and host tools, refresh units, restart both services. |
 | `lark ota <ip\|host>` | Build and push firmware; `--no-build`, `--board box3`. |
 | `lark tunnels [stop <companion>]` | List or stop saved `/remote` tunnels. |
@@ -197,12 +198,14 @@ stops the tunnel. See [ARCHITECTURE.md](ARCHITECTURE.md#security-and-privacy).
 
 The brain embeds `@opencode/sdk` in its own process with inline config and its
 own session database. It loads only Lark's `lark.context`,
-`lark.model-fallback`, and `lark.tools` plugins and never reads personal
-OpenCode sessions or coding configuration. The default companion model is
-`opencode-go/deepseek-v4.1-flash#low`, with one fallback retry on
-`opencode/gpt-6-luna#low` and a `deep` subagent on
-`opencode/gemini-4-hydrogen#high`. Model choices and tool contracts live in
-[ARCHITECTURE.md](ARCHITECTURE.md#agent-and-tools).
+`lark.model-fallback`, and `lark.tools` plugins (exposing `tools.lark.*` in
+psychoscript Code Mode) and never reads personal OpenCode sessions or coding
+configuration. The default companion model is `opencode-go/gpt-6-luna#low`, with
+one fallback retry on `opencode-go/claude-haiku-5-5` and a `deep` subagent on
+`google-ai-plan/gemini-4-hydrogen#high`. Switch models anytime with
+`lark models set primary <provider/model[#variant]>` or `LARK_MODEL_PRIMARY` /
+`LARK_MODEL_FALLBACK` / `LARK_MODEL_DEEP` in `~/.config/lark/lark.env`. Model
+choices and tool contracts live in [ARCHITECTURE.md](ARCHITECTURE.md#agent-and-tools).
 
 ## Where next
 

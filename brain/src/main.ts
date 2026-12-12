@@ -35,6 +35,9 @@ export interface RuntimeConfig {
   disableDc: boolean;
   llmBaseURL: string | undefined;
   llmModel: string;
+  modelPrimary?: string;
+  modelFallback?: string;
+  modelDeep?: string;
   agentFile: string;
   libraryDir: string;
   tunnelBin: string | undefined;
@@ -108,6 +111,9 @@ export function configFromEnv(): RuntimeConfig {
     disableDc: bool("LARK_DISABLE_DC"),
     llmBaseURL: env("LARK_LLM_BASE_URL") || undefined,
     llmModel: env("LARK_LLM_MODEL", "mock"),
+    ...(env("LARK_MODEL_PRIMARY") === "" ? {} : { modelPrimary: env("LARK_MODEL_PRIMARY") }),
+    ...(env("LARK_MODEL_FALLBACK") === "" ? {} : { modelFallback: env("LARK_MODEL_FALLBACK") }),
+    ...(env("LARK_MODEL_DEEP") === "" ? {} : { modelDeep: env("LARK_MODEL_DEEP") }),
     agentFile: env("LARK_AGENT_FILE", resolve(import.meta.dirname, "../../agents/lark.md")),
     libraryDir: env("LARK_LIBRARY_DIR", join(dataDir, "library")),
     tunnelBin: env("LARK_DISABLE_TUNNELS") === "1" ? undefined : tunnelBin,
@@ -175,6 +181,11 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       return await router.audioStop(companionId);
     },
   };
+  const envModels = {
+    ...(config.modelPrimary === undefined ? {} : { primary: config.modelPrimary }),
+    ...(config.modelFallback === undefined ? {} : { fallback: config.modelFallback }),
+    ...(config.modelDeep === undefined ? {} : { deep: config.modelDeep }),
+  };
   const brain = await Brain.create({
     directory: config.directory,
     dataDir: config.opencodeDataDir,
@@ -184,9 +195,11 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     audio,
     agentFile: config.agentFile,
     ...(provider === undefined ? {} : { provider }),
-    ...(modelSpec === undefined
-      ? {}
-      : { models: { primary: modelSpec, fallback: modelSpec, deep: modelSpec } }),
+    ...(modelSpec !== undefined
+      ? { models: { primary: modelSpec, fallback: modelSpec, deep: modelSpec } }
+      : Object.keys(envModels).length > 0
+        ? { models: envModels }
+        : {}),
     onLog: (line) => log(line),
     terminalForCompanion: (companionId) => router?.terminalForCompanion(companionId),
     setVolume: (terminalId, volume) => router?.setVolume(terminalId, volume),
@@ -318,6 +331,10 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       portraits,
       libraryDir: config.libraryDir,
       opencode: true,
+      models: {
+        get: () => brain.models(),
+        set: (patch) => brain.setModels(patch),
+      },
     });
   } catch (error) {
     timers.stop();

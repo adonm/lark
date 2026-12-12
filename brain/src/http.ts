@@ -14,6 +14,7 @@ import { CAPTURE_DEFAULT_SECONDS, type CaptureStore } from "./capture.ts";
 import { REMOTE_PATH, type RemoteManager } from "./remote.ts";
 import type { DcService } from "./deltachat.ts";
 import type { PortraitManager, PortraitSpec } from "./portraits.ts";
+import type { ModelConfigView, ModelSpecs } from "./opencode.ts";
 import {
   REMOTE_CSP,
   assertIdle,
@@ -46,6 +47,10 @@ export interface HttpOptions {
   remoteDir?: string;
   opencode?: boolean;
   libraryDir?: string;
+  models?: {
+    get(): ModelConfigView;
+    set(patch: Partial<ModelSpecs> & { reset?: boolean }): ModelConfigView;
+  };
 }
 
 export interface RunningHttp {
@@ -201,6 +206,33 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
     if (path === "/api/library" && method === "GET") {
       sendJson(res, 200, planLibrary(libraryDir));
       return;
+    }
+    if (path === "/api/models") {
+      if (options.models === undefined) throw fail(503, "Model configuration unavailable");
+      if (method === "GET") {
+        sendJson(res, 200, options.models.get());
+        return;
+      }
+      if (method === "PATCH" || method === "PUT") {
+        const body = await readJson(req);
+        const reset = body.reset === undefined ? false : boolean(body.reset, "reset");
+        const patch: Partial<ModelSpecs> & { reset?: boolean } = reset ? { reset: true } : {};
+        if (!reset) {
+          if (body.primary !== undefined) patch.primary = text(body.primary, "primary", 160);
+          if (body.fallback !== undefined) patch.fallback = text(body.fallback, "fallback", 160);
+          if (body.deep !== undefined) patch.deep = text(body.deep, "deep", 160);
+          if (patch.primary === undefined && patch.fallback === undefined && patch.deep === undefined) {
+            throw fail(400, "Provide primary, fallback, deep, or reset: true");
+          }
+        }
+        try {
+          sendJson(res, 200, options.models.set(patch));
+        } catch (error) {
+          throw fail(400, errMessage(error));
+        }
+        return;
+      }
+      throw fail(404, "Not found");
     }
     if (path === "/api/companions") {
       if (method === "GET") {
