@@ -28,8 +28,13 @@ const MSG_WELCOME = 0x81;
 const MSG_REJECT = 0x82;
 const MSG_FRAME = 0x83;
 const MSG_TTS_CTRL = 0x87;
+const MSG_TTS_PCM = 0x88;
 const TTS_START = 1;
 const TTS_END = 2;
+const TTS_STOP = 3;
+// Mirror firmware/main/media.c: 12 s ring buffer at 16 kHz mono s16le (32,000 B/s).
+const BOARD_RING_BYTES = 12 * 16_000 * 2;
+const BOARD_BYTES_PER_MS = 32;
 
 const cachedEdgeBinDir = join(tmpdir(), "lark-tear-edge-bin");
 let cachedEdgeBin: string | undefined;
@@ -119,6 +124,12 @@ class WireTerminal {
   revLo = 0;
   framesSeen = 0;
   lastAudioId = 0;
+  pcmBytes = 0;
+  oddPcmChunks = 0;
+  audioDrops = 0;
+  #ringBytes = 0;
+  #ringLastMs = 0;
+  #ttsOpen = false;
   resumeToken: Buffer = Buffer.alloc(16);
   readonly #waiters: Array<{ type?: number; resolve: (f: WireFrame) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }> = [];
   readonly #queue: WireFrame[] = [];
@@ -180,9 +191,33 @@ class WireTerminal {
       if (type === MSG_TTS_CTRL && payload.length >= 9) {
         const op = payload[0] ?? 0;
         const id = Number(payload.readBigUInt64LE(1));
-        if (op === TTS_START) this.lastAudioId = id;
+        if (op === TTS_START) {
+          this.lastAudioId = id;
+          this.#ttsOpen = true;
+          this.#ringBytes = 0;
+          this.#ringLastMs = Date.now();
+        }
         if (op === TTS_END && id === this.lastAudioId) {
+          this.#ttsOpen = false;
+          this.#ringBytes = 0;
           this.sendTtsAck(id, false);
+        }
+        if (op === TTS_STOP) {
+          this.#ttsOpen = false;
+          this.#ringBytes = 0;
+        }
+      }
+      if (type === MSG_TTS_PCM && this.#ttsOpen) {
+        if ((payload.length & 1) !== 0) this.oddPcmChunks++;
+        this.pcmBytes += payload.length;
+        const now = Date.now();
+        const elapsed = Math.max(0, now - this.#ringLastMs);
+        this.#ringLastMs = now;
+        this.#ringBytes = Math.max(0, this.#ringBytes - elapsed * BOARD_BYTES_PER_MS);
+        if (this.#ringBytes + payload.length > BOARD_RING_BYTES) {
+          this.audioDrops++;
+        } else {
+          this.#ringBytes += payload.length;
         }
       }
       const idx = this.#waiters.findIndex((w) => w.type === undefined || w.type === type);
@@ -288,6 +323,7 @@ type EdgeAction =
   | { op: "resume_invalid_token" }
   | { op: "telemetry"; battery: number; charging: boolean }
   | { op: "say_now" }
+  | { op: "say_long" }
   | { op: "metronome_and_stop" }
   | { op: "capture_start_and_stop" }
   | { op: "reconnect_ipc" }
@@ -300,6 +336,8 @@ interface EdgeSnap {
   stalePointerTriggered: boolean;
   invalidResumeAccepted: boolean;
   pingFailed: boolean;
+  oddPcmChunks: number;
+  audioDrops: number;
   onlineCount: number;
   routerDrawer: string;
 }
@@ -479,6 +517,18 @@ const edgeBrainHost = host<EdgeBrainApp, EdgeAction, Record<string, unknown>, Ed
           await new Promise((r) => setTimeout(r, 120));
           return { said: true };
         }
+        case "say_long": {
+          const longReply = [
+            "Try Printables, MakerWorld, or Thingiverse for 3D-printable models; MakerWorld often has ready-to-slice 3MF files.",
+            "Orca Slicer can also open STL and 3MF files—what kind of model are you looking for?",
+            "Once upon a time, on a sunny green hill above the sea, lived a curious pterodactyl named Pip.",
+            "Pip collected shiny pebbles, smooth shells, and tiny gears after big storms.",
+            "Inside the glowing cliff cave, clockwork owls charted the constellations all night long.",
+          ].join(" ");
+          await app.router.sayNow("greg", longReply);
+          await new Promise((r) => setTimeout(r, 200));
+          return { saidLong: true, pcmBytes: app.hw.pcmBytes };
+        }
         case "metronome_and_stop": {
           await app.router.audioMetronome("greg", 100, 4, 4);
           await new Promise((r) => setTimeout(r, 40));
@@ -524,6 +574,8 @@ const edgeBrainHost = host<EdgeBrainApp, EdgeAction, Record<string, unknown>, Ed
       stalePointerTriggered: app.stalePointerTriggered,
       invalidResumeAccepted: app.invalidResumeAccepted,
       pingFailed: app.pingFailed,
+      oddPcmChunks: app.hw?.oddPcmChunks ?? 0,
+      audioDrops: app.hw?.audioDrops ?? 0,
       onlineCount: app.router.onlineTerminals().length,
       routerDrawer: term?.drawer ?? "",
     };
@@ -545,6 +597,7 @@ export default test<EdgeAction, undefined, { edge: typeof edgeBrainHost }>({
       choice({ op: "resume_invalid_token" }),
       choice({ op: "telemetry", battery: 75, charging: false }),
       choice({ op: "say_now" }, 2),
+      choice({ op: "say_long" }, 2),
       choice({ op: "metronome_and_stop" }),
       choice({ op: "capture_start_and_stop" }),
       choice({ op: "reconnect_ipc" }),
@@ -562,6 +615,8 @@ export default test<EdgeAction, undefined, { edge: typeof edgeBrainHost }>({
     expect(snap.stalePointerTriggered, "stale-revlo-taps-ignored").toEqual(false);
     expect(snap.invalidResumeAccepted, "invalid-resume-token-rejected").toEqual(false);
     expect(snap.pingFailed, "hardware-tcp-survives-ipc-reconnect").toEqual(false);
+    expect(snap.oddPcmChunks, "tts-pcm-always-sample-aligned").toEqual(0);
+    expect(snap.audioDrops, "board-12s-ring-never-overflows").toEqual(0);
     assert(snap.onlineCount <= 1, "no-ghost-terminals", `expected <=1 online terminals, got ${snap.onlineCount}`);
   },
 });

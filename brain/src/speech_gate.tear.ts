@@ -1,6 +1,6 @@
 import { assert, choice, expect, host, test, type Choice } from "@anomaly/tear/mbt";
 import { SpeculationGate, type Speculation } from "./oc_plugins.ts";
-import { DeltaCapture, SpeechStream } from "./speech.ts";
+import { DeltaCapture, SpeechStream, sanitizeSpeech } from "./speech.ts";
 
 interface App {
   gate: SpeculationGate;
@@ -111,7 +111,7 @@ const gateHost = host<App, Act, Record<string, unknown>, Snap>({
         } catch {
           err = true;
         }
-        return { ops, err, failStart: a.failStart };
+        return { ops, err, failStart: a.failStart, input: a.chunks.join("") };
       }
     }
   },
@@ -140,6 +140,17 @@ export default test<Act, Record<string, never>, { gate: typeof gateHost }>({
       choice<Act>({ op: "speech_flow", failStart: false, chunks: ["Hello. ", "World!"] }),
       choice<Act>({ op: "speech_flow", failStart: true, chunks: ["Hello. ", "World!"] }),
       choice<Act>({ op: "speech_flow", failStart: false, chunks: ["[silent]", "   "] }),
+      choice<Act>({
+        op: "speech_flow",
+        failStart: false,
+        chunks: [
+          "Try Printables, MakerWorld, or Thingiverse for 3D-printable models; ",
+          "MakerWorld often has ready-to-slice 3MF files. ",
+          "Orca Slicer can also open STL and 3MF files—what kind of model are you looking for? ",
+          "Once upon a time, on a sunny green hill overlooking the sparkling sea, lived a curious little pterodactyl named Pip. ",
+          "Pip loved collecting shiny pebbles, smooth shells, and tiny gears after big storms!",
+        ],
+      }),
     ];
   },
   act(w, a) {
@@ -147,7 +158,7 @@ export default test<Act, Record<string, never>, { gate: typeof gateHost }>({
   },
   reply(_w, sent, reply) {
     if (sent.action.op === "speech_flow") {
-      const r = reply as { ops: string[]; err: boolean; failStart: boolean };
+      const r = reply as { ops: string[]; err: boolean; failStart: boolean; input: string };
       if (r.failStart) {
         assert(r.err === true, "failed-speakStart-rejects-end", "speakStart error was swallowed");
         assert(!r.ops.some((o) => o.startsWith("chunk:")), "no-chunk-after-failed-start", `emitted ${r.ops.join(",")}`);
@@ -155,6 +166,13 @@ export default test<Act, Record<string, never>, { gate: typeof gateHost }>({
       } else if (r.ops.length > 0) {
         expect(r.ops[0], "speech-starts-first").toEqual("start");
         expect(r.ops.at(-1), "speech-ends-last").toEqual("end");
+        const emitted = r.ops
+          .filter((o) => o.startsWith("chunk:"))
+          .map((o) => o.slice("chunk:".length))
+          .join(" ")
+          .replace(/\s+/g, " ")
+          .trim();
+        expect(emitted, "speech-conserves-full-text").toEqual(sanitizeSpeech(r.input));
       }
     }
   },

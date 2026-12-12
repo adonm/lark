@@ -89,6 +89,7 @@ phase_c_host() {
         "firmware/tests/frame_test.c firmware/main/frame.c|frame"
         "firmware/tests/gfx_test.c firmware/main/gfx.c|gfx"
         "firmware/tests/display_logic_test.c firmware/main/display_logic.c|display_logic"
+        "firmware/tests/pbt_test.c firmware/main/audio_logic.c firmware/main/net_logic.c firmware/main/vad.c firmware/main/frame.c|pbt"
     )
     for board in vocat box3; do
         flags=()

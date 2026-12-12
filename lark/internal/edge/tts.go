@@ -68,7 +68,7 @@ func (c *clipCache) Put(key string, pcm []byte, pinned bool) {
 		c.order.MoveToFront(el)
 		for c.size > c.max {
 			victim := c.oldestUnpinned()
-			if victim == nil || victim == el {
+			if victim == nil {
 				break
 			}
 			c.remove(victim)
@@ -142,25 +142,44 @@ func newTTSStream(t *Terminal, id uint64, voice audio.Voice) *ttsStream {
 type ttsPacer struct {
 	maxLead   time.Duration
 	playUntil time.Time
+	now       func() time.Time
+	sleep     func(context.Context, time.Duration) bool
+}
+
+func (p *ttsPacer) clock() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+func (p *ttsPacer) pause(ctx context.Context, d time.Duration) bool {
+	if p.sleep != nil {
+		return p.sleep(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func (p *ttsPacer) wait(ctx context.Context, bytes int) bool {
 	if p.maxLead <= 0 || bytes <= 0 {
 		return true
 	}
-	now := time.Now()
+	now := p.clock()
 	if p.playUntil.Before(now) {
 		p.playUntil = now
 	}
 	if d := p.playUntil.Sub(now) - p.maxLead; d > 0 {
-		timer := time.NewTimer(d)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if !p.pause(ctx, d) {
 			return false
-		case <-timer.C:
 		}
-		now = time.Now()
+		now = p.clock()
 		if p.playUntil.Before(now) {
 			p.playUntil = now
 		}

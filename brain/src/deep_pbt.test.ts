@@ -1,9 +1,10 @@
 // Deep property-based tests covering parsers, codecs, matchers, timers,
 // sanitization, URL validation, and capture pruning across Lark brain.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import test from "node:test";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/node";
 import { captureOwner, pruneCaptures } from "./capture.ts";
@@ -11,9 +12,12 @@ import { parseSlashCommand } from "./dc_commands.ts";
 import { shortenDeltaChatInvite } from "./deltachat.ts";
 import { formatModelSpec, parseModelSpec } from "./opencode.ts";
 import { parseRouteOutput } from "./remote.ts";
-import { sanitizeSpeech } from "./speech.ts";
+import { VOICES } from "./router_ui.ts";
+import { DeltaCapture, SpeechStream, sanitizeSpeech } from "./speech.ts";
 import { evalPassage, flagsMap, flagsSlice, matchChoice, parseTwee, slugFromTitle } from "./stories.ts";
 import { formatLocalTime, parseTimerAt } from "./timers.ts";
+
+const REPO_ROOT = resolve(import.meta.dirname, "../..");
 
 const strFrom = (alphabet: string, minLength: number, maxLength: number) =>
   gen
@@ -294,3 +298,144 @@ propTest(
     },
   ),
 );
+
+// ---- Streaming speech conservation PBT --------------------------------------
+
+const sentenceWordGen = gen.constantFrom(
+  "hello", "pterodactyl", "Orca", "Slicer", "3MF", "Printables", "MakerWorld",
+  "world", "story", "compass", "lantern", "clockwork", "friendly", "Bazzite",
+);
+const punctGen = gen.constantFrom(" ", ", ", "; ", ". ", "! ", "? ", "—", " ", "\n");
+
+propTest(
+  "PBT: SpeechStream + DeltaCapture conserves all words across long texts and random delta splits",
+  property(
+    gen.array(gen.tuple(sentenceWordGen, punctGen), { minLength: 1, maxLength: 90 }),
+    gen.int({ min: 0, max: 30 }),
+    gen.array(gen.int({ min: 1, max: 35 }), { minLength: 1, maxLength: 40 }),
+    async (pairs, preCommitPieces, sliceLens) => {
+      const full = pairs.map(([w, p]) => `${w}${p}`).join("");
+      const deltas: string[] = [];
+      let pos = 0;
+      let li = 0;
+      while (pos < full.length) {
+        const step = sliceLens[li % sliceLens.length] ?? 7;
+        deltas.push(full.slice(pos, pos + step));
+        pos += step;
+        li++;
+      }
+
+      const ops: string[] = [];
+      const chunks: string[] = [];
+      const edge = {
+        speakStart: async () => {
+          ops.push("start");
+        },
+        speakChunk: (_t: string, _s: number, text: string) => {
+          ops.push("chunk");
+          chunks.push(text);
+        },
+        speakEnd: () => {
+          ops.push("end");
+        },
+      };
+      const stream = new SpeechStream(edge, "t1", "f2", 1);
+      const capture = new DeltaCapture();
+      const splitAt = Math.min(preCommitPieces, deltas.length);
+      for (let i = 0; i < splitAt; i++) capture.push(deltas[i] ?? "");
+      capture.commit(stream);
+      for (let i = splitAt; i < deltas.length; i++) capture.push(deltas[i] ?? "");
+      await stream.end();
+
+      const expected = sanitizeSpeech(full);
+      if (expected === "") {
+        assert.deepEqual(ops, []);
+        return;
+      }
+      assert.equal(ops[0], "start");
+      assert.equal(ops.at(-1), "end");
+      assert.equal(ops.filter((o) => o === "start").length, 1);
+      for (const c of chunks) {
+        assert.ok(c.length > 0 && c === sanitizeSpeech(c), `unsanitized chunk ${JSON.stringify(c)}`);
+      }
+      // Every word/character of the sanitized reply must survive intact in order.
+      assert.equal(chunks.join(" ").replace(/\s+/g, " ").trim(), expected);
+    },
+  ),
+);
+
+// ---- Cross-layer architectural contracts ------------------------------------
+// These guard invariants that span Go edge, C firmware, TypeScript brain, and
+// agent prompts — the exact class of drift single-layer unit tests miss.
+
+test("Contract: Go edge ttsMaxLead stays safely inside firmware TTS_BUFFER_MS", () => {
+  const ttsGo = readFileSync(join(REPO_ROOT, "lark/internal/edge/tts.go"), "utf8");
+  const mediaC = readFileSync(join(REPO_ROOT, "firmware/main/media.c"), "utf8");
+  const leadMatch = /ttsMaxLead\s*=\s*(\d+)\s*\*\s*time\.Second/.exec(ttsGo);
+  const bufMatch = /TTS_BUFFER_MS\s*=\s*(\d+)/.exec(mediaC);
+  assert.ok(leadMatch !== null, "ttsMaxLead constant missing from lark/internal/edge/tts.go");
+  assert.ok(bufMatch !== null, "TTS_BUFFER_MS constant missing from firmware/main/media.c");
+  const leadMs = Number(leadMatch[1]) * 1000;
+  const bufMs = Number(bufMatch[1]);
+  assert.ok(leadMs > 0, `ttsMaxLead must be > 0, got ${leadMs}ms`);
+  assert.ok(
+    leadMs + 4000 <= bufMs,
+    `ttsMaxLead (${leadMs}ms) leaves <4s headroom inside firmware TTS_BUFFER_MS (${bufMs}ms)`,
+  );
+});
+
+test("Contract: firmware never passes a sub-tick literal (<10ms at 100Hz) to pdMS_TO_TICKS", () => {
+  const dir = join(REPO_ROOT, "firmware/main");
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith(".c") && !name.endsWith(".h")) continue;
+    const raw = readFileSync(join(dir, name), "utf8");
+    // Strip C block and line comments so explanatory comments don't trigger.
+    const code = raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+    for (const match of code.matchAll(/pdMS_TO_TICKS\(\s*(\d+)\s*\)/g)) {
+      const ms = Number(match[1]);
+      assert.ok(
+        ms >= 10,
+        `firmware/main/${name} calls pdMS_TO_TICKS(${ms}) which evaluates to 0 ticks at CONFIG_FREERTOS_HZ=100`,
+      );
+    }
+  }
+});
+
+test("Contract: voice catalog stays in sync across Go edge, Brain UI, and agent prompt", () => {
+  const goVoices = readFileSync(join(REPO_ROOT, "lark/internal/audio/voices.go"), "utf8");
+  const agentMd = readFileSync(join(REPO_ROOT, "agents/lark.md"), "utf8");
+
+  const consts = new Map<string, string>();
+  for (const m of goVoices.matchAll(/(\w+Voice)\s*=\s*"([^"]+)"/g)) {
+    consts.set(m[1]!, m[2]!);
+  }
+  const catBlock = /var\s+Catalog\s*=\s*\[\.\.\.\]Voice\{([\s\S]*?)\n\}/.exec(goVoices);
+  assert.ok(catBlock !== null, "Catalog missing in lark/internal/audio/voices.go");
+  const goIds: string[] = [];
+  for (const m of catBlock[1]!.matchAll(/\{(?:"([^"]+)"|(\w+Voice))\s*,/g)) {
+    const id = m[1] ?? consts.get(m[2]!);
+    assert.ok(id !== undefined, `unresolved voice constant ${m[2]}`);
+    goIds.push(id);
+  }
+  const brainIds = VOICES.map((v) => v.id);
+  assert.deepEqual(brainIds, goIds, "Brain VOICES and Go audio.Catalog diverged");
+  for (const voice of VOICES) {
+    assert.ok(
+      agentMd.includes(`\`${voice.id}\``),
+      `agents/lark.md is missing voice ID \`${voice.id}\``,
+    );
+  }
+});
+
+test("Contract: speech model names stay in sync across Go edge and Brain CLI", () => {
+  const goModels = readFileSync(join(REPO_ROOT, "lark/internal/edge/models.go"), "utf8");
+  const brainCli = readFileSync(join(REPO_ROOT, "brain/src/cli.ts"), "utf8");
+
+  const goBlock = /modelNames\s*=\s*\[\]string\{([^}]+)\}/.exec(goModels);
+  const cliBlock = /for\s*\(\s*const\s+name\s+of\s+\[([^\]]+)\]\s*\)/.exec(brainCli);
+  assert.ok(goBlock !== null, "modelNames missing in lark/internal/edge/models.go");
+  assert.ok(cliBlock !== null, "model list missing in brain/src/cli.ts");
+  const goNames = [...goBlock[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  const cliNames = [...cliBlock[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(cliNames, goNames, "Brain CLI model list and Go edge modelNames diverged");
+});
