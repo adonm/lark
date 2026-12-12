@@ -27,7 +27,7 @@ const (
 )
 
 // Config controls one edge process. Tests inject fakes; production leaves the
-// model fields nil so Start loads the real Parakeet, Kokoro, Smart Turn and
+// model fields nil so Start loads the real Parakeet, Supertonic, Smart Turn and
 // Silero models in the background.
 type Config struct {
 	Addr    string // TCP terminal address; ":0" picks an ephemeral port

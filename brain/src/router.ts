@@ -29,7 +29,7 @@ import * as ui from "./router_ui.ts";
 import * as voice from "./router_voice.ts";
 
 export { sanitizeSpeech };
-export { VOICES } from "./router_ui.ts";
+export { DEFAULT_VOICE, VOICES } from "./router_ui.ts";
 export { REPLY_CONTEXT_MS } from "./router_voice.ts";
 
 export type { TurnDelta, TurnResult };
@@ -365,7 +365,7 @@ export class Router {
     const companion = this.#db.getCompanion(companionId) ?? this.defaultCompanion();
     if (companion === undefined) {
       return {
-        companion: { id: companionId, name: "Lark", form: "", voice: "af_heart", live_state: "offline" },
+        companion: { id: companionId, name: "Lark", form: "", voice: ui.DEFAULT_VOICE, live_state: "offline" },
         terminals: [],
         stories: [],
         voices: ui.VOICES.map((voice) => ({ ...voice })),
@@ -377,7 +377,7 @@ export class Router {
         id: companion.id,
         name: companion.name,
         form: companion.form,
-        voice: companion.voice === "" ? "af_heart" : companion.voice,
+        voice: companion.voice === "" ? ui.DEFAULT_VOICE : companion.voice,
         live_state: this.liveState(companion.id),
         ...(portraitUrl === undefined ? {} : { portraitUrl }),
       },

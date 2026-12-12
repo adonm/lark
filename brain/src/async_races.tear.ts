@@ -291,8 +291,8 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
   open() {
     const dir = mkdtempSync(join(tmpdir(), "lark-tear-async-"));
     const db = new LarkDb(join(dir, "lark.db"));
-    db.upsertCompanion({ id: "cake", name: "Cake", form: "cat", personality: "bright", voice: "af_heart", configured: true });
-    db.upsertCompanion({ id: "moss", name: "Moss", form: "turtle", personality: "calm", voice: "bm_fable", configured: true });
+    db.upsertCompanion({ id: "cake", name: "Cake", form: "cat", personality: "bright", voice: "f2", configured: true });
+    db.upsertCompanion({ id: "moss", name: "Moss", form: "turtle", personality: "calm", voice: "m5", configured: true });
     db.saveStory({
       id: "two-paths",
       title: "Two Paths",

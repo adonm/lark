@@ -52,7 +52,7 @@ const SHOTS = process.env.LARK_REMOTE_SHOTS || "/tmp/opencode/remote";
 function stateUpdate(over = {}, companion = {}, terminals) {
   return {
     companion: Object.assign({
-      id: "greg", name: "greg", form: "an old chameleon", voice: "af_heart",
+      id: "greg", name: "greg", form: "an old chameleon", voice: "f2",
       live_state: "idle", portraitUrl: PORTRAIT,
     }, companion),
     terminals: terminals || [{ id: "box3-b324", name: "BOX-3", online: true, volume: 60, battery_pct: 84, charging: true }],
@@ -60,7 +60,7 @@ function stateUpdate(over = {}, companion = {}, terminals) {
       { name: "lost_island", title: "Lost Island", passages: 12, progress: 42 },
       { name: "clockwork_owl", title: "Clockwork Owl", passages: 8, progress: 0 },
     ],
-    voices: [{ id: "af_heart", name: "Heart" }, { id: "bm_fable", name: "Fable" }],
+    voices: [{ id: "f2", name: "Sunny" }, { id: "m5", name: "Story" }],
     ...over,
   };
 }
@@ -365,7 +365,7 @@ test("regression: history survives state pushes, tab switches, and stale respons
     await p.page.waitForFunction(() => document.querySelectorAll("#body-history .hist-item").length === 3);
 
     p.deliver(stateUpdate({}, { live_state: "speaking" }));
-    p.deliver(stateUpdate({}, { voice: "bm_fable" }));
+    p.deliver(stateUpdate({}, { voice: "m5" }));
     await p.page.waitForTimeout(100);
     assert.equal(await p.page.locator("#body-history .hist-item").count(), 3);
     await p.tab("status");
@@ -394,13 +394,13 @@ test("regression: voice selection updates from the response without a state push
   try {
     await p.tab("settings");
     const pressed = () => p.page.locator(".voice-btn[aria-pressed=true]").allInnerTexts();
-    assert.deepEqual(await pressed(), ["Heart\nActive"]);
-    await p.page.click('.voice-btn:has-text("Fable")');
+    assert.deepEqual(await pressed(), ["Sunny\nActive"]);
+    await p.page.click('.voice-btn:has-text("Story")');
     const req = await p.waitForRequest((r) => r.path === "/remote/api/voice");
-    assert.deepEqual(req.request.body, { voice: "bm_fable" });
-    p.answer(req.index, { ok: true, message: "Voice updated.", state: stateUpdate({}, { voice: "bm_fable" }) });
-    await p.page.waitForFunction(() => document.querySelector('.voice-btn[aria-pressed="true"]').textContent.startsWith("Fable"));
-    assert.deepEqual(await pressed(), ["Fable\nActive"]);
+    assert.deepEqual(req.request.body, { voice: "m5" });
+    p.answer(req.index, { ok: true, message: "Voice updated.", state: stateUpdate({}, { voice: "m5" }) });
+    await p.page.waitForFunction(() => document.querySelector('.voice-btn[aria-pressed="true"]').textContent.startsWith("Story"));
+    assert.deepEqual(await pressed(), ["Story\nActive"]);
     assert.equal(await p.page.locator(".voice-btn .row-sub").count(), 1);
     await p.shot("settings");
   } finally { await p.close(); }

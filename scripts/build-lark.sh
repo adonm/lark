@@ -39,7 +39,7 @@ lark_build() {
         export CGO_ENABLED=1
         export CGO_CFLAGS="\"-I$stt_stage/native/include\"${CGO_CFLAGS:+ $CGO_CFLAGS}"
         export CGO_LDFLAGS="\"-L$stt_stage/native/lib\" -Wl,-rpath,\$ORIGIN/lib${CGO_LDFLAGS:+ $CGO_LDFLAGS}"
-        "$GO_BIN" mod download github.com/k2-fsa/sherpa-onnx-go-linux
+        "$GO_BIN" mod download github.com/k2-fsa/sherpa-onnx-go-linux/v2
         "$GO_BIN" mod verify
         "$GO_BIN" build -tags parakeet -trimpath -ldflags="-s -w -extldflags \"-Wl,-rpath,\$ORIGIN/lib\"" -o "$edge" ./cmd/lark-edge
         case $("$GO_BIN" env GOARCH) in
@@ -49,7 +49,7 @@ lark_build() {
             *) printf 'Unsupported Linux architecture for the sherpa-onnx native libraries.\n' >&2; exit 1 ;;
         esac
         local module libs
-        module=$("$GO_BIN" list -m -f '{{.Dir}}' github.com/k2-fsa/sherpa-onnx-go-linux)
+        module=$("$GO_BIN" list -m -f '{{.Dir}}' github.com/k2-fsa/sherpa-onnx-go-linux/v2)
         libs=$module/lib/$native
         files=(libsherpa-onnx-c-api.so libonnxruntime.so)
         if [[ -f "$libs/libsherpa-onnx-cxx-api.so" ]]; then

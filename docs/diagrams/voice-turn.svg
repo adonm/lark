@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 560" width="880" height="560" role="img" aria-labelledby="voice-title voice-desc">
   <title id="voice-title">One voice turn</title>
-  <desc id="voice-desc">A voice turn moves from microphone RTP packets to edge endpointing, whole-clip Parakeet recognition, an OpenCode model turn in the brain, streamed Kokoro speech, and playback. Endpointing commits after 400 milliseconds of gated silence when Smart Turn is at least 0.90, otherwise at the 1.2 second cap; speculation starts at 180 milliseconds of quiet. Measured speech recognition is 96 milliseconds at p50 and 133 milliseconds at p95, and the first model token is about 1.47 seconds at p50 and 1.90 seconds at p95.</desc>
+  <desc id="voice-desc">A voice turn moves from microphone RTP packets to edge endpointing, whole-clip Parakeet recognition, an OpenCode model turn in the brain, streamed Supertonic speech, and playback. Endpointing commits after 400 milliseconds of gated silence when Smart Turn is at least 0.90, otherwise at the 1.2 second cap; speculation starts at 180 milliseconds of quiet. Measured speech recognition is 96 milliseconds at p50 and 133 milliseconds at p95, and the first model token is about 1.47 seconds at p50 and 1.90 seconds at p95.</desc>
   <style>
     svg {
       --ink: #1f2328;
@@ -88,7 +88,7 @@
 
   <rect x="606" y="120" width="130" height="82" class="box edge"/>
   <text x="671" y="144" text-anchor="middle" class="label">Speech</text>
-  <text x="671" y="163" text-anchor="middle" class="body">Kokoro TTS</text>
+  <text x="671" y="163" text-anchor="middle" class="body">Supertonic TTS</text>
   <text x="671" y="181" text-anchor="middle" class="small">streamed PCM</text>
 
   <rect x="752" y="120" width="106" height="82" class="box device"/>

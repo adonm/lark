@@ -14,10 +14,10 @@ GPU, NVMe). Treat small differences as noise.
 
 **`lark-edge` — real-time media.** Binds the terminal listener on TCP and UDP
 `:8766`, the brain IPC socket (`$LARK_DATA_DIR/edge.sock`, `0600`), and loads
-Parakeet STT, Silero VAD, Smart Turn, and Kokoro TTS in the background. It owns
+Parakeet STT, Silero VAD, Smart Turn, and Supertonic TTS in the background. It owns
 the terminal protocol (binary frames in RGB565/RLE565/LZ4/JPEG, touch events,
 control messages, 16 kHz mono s16le PCM), endpointing, capture DSP, playback
-queueing, and frame encoding. STT needs a Vulkan GPU; Kokoro and Silero run
+queueing, and frame encoding. STT needs a Vulkan GPU; Supertonic and Silero run
 through sherpa-onnx and the checksummed libraries in `$ORIGIN/lib`.
 
 On start the edge prints `lark-edge terminal=… udp=… brain=…`. Every brain
@@ -47,7 +47,7 @@ so the edge owns endpointing.
 | `lark/cmd/lark-library/` | Standalone library provisioner. |
 | `lark/cmd/lark-ops/` | OTA firmware build, upload, and confirmation. |
 | `lark/internal/edge/` | Terminal server, IPC, capture/utterance loop, TTS prefetch, WAV, models. |
-| `lark/internal/audio/` | WAV/PCM synthesis and resampling, metronome/tune synth, Smart Turn, Parakeet STT, Kokoro TTS. |
+| `lark/internal/audio/` | WAV/PCM synthesis and resampling, metronome/tune synth, Smart Turn, Parakeet STT, Supertonic TTS. |
 | `lark/internal/pixel/` | Canvas, icons, screens, scene/menu layout, portrait normalization, LUT grades, frame encoder. |
 | `lark/internal/proto/` | Generated terminal wire codec shared by edge and firmware. |
 | `lark/internal/library/` | FTS5 downloads, index builders, story-text import, and the `lark-library` CLI. |
@@ -62,7 +62,7 @@ three binaries to `~/.local/share/lark/` and symlinks this wrapper next to them.
 
 ## Voice turn
 
-![Voice-turn timeline: mic RTP, edge endpointing, Parakeet STT, OpenCode first token, streamed Kokoro TTS, playback](docs/diagrams/voice-turn.svg)
+![Voice-turn timeline: mic RTP, edge endpointing, Parakeet STT, OpenCode first token, streamed Supertonic TTS, playback](docs/diagrams/voice-turn.svg)
 
 1. **Tap → mic.** Firmware starts capture and acknowledges `rec_start`
    (measured 14.5–28.7 ms). Audio is 16 kHz mono PCM in 20 ms RTP packets; the

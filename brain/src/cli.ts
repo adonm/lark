@@ -108,7 +108,7 @@ async function status(): Promise<void> {
   const models = health.models;
   if (models !== null && typeof models === "object") {
     const parts: string[] = [];
-    for (const name of ["parakeet", "kokoro", "smart_turn", "silero"]) {
+    for (const name of ["parakeet", "supertonic", "smart_turn", "silero"]) {
       const model = (models as Record<string, unknown>)[name];
       if (model === null || typeof model !== "object") continue;
       const state = str((model as Json).state, "unknown");

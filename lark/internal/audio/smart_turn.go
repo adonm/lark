@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	SmartTurnModel  = "smart-turn-v3.2-cpu.onnx"
-	smartTurnSHA256 = "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f"
+	SmartTurnModel  = "smart-turn-v3.2-gpu.onnx"
+	smartTurnSHA256 = "ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be"
 
 	smartTurnSampleRate = 16000
 	smartTurnSeconds    = 8
@@ -36,7 +36,7 @@ func CheckModel(path string) error {
 	}
 	sum := sha256.Sum256(raw)
 	if hex.EncodeToString(sum[:]) != smartTurnSHA256 {
-		return errors.New("Smart Turn model does not match the pinned smart-turn-v3.2-cpu.onnx")
+		return errors.New("Smart Turn model does not match the pinned smart-turn-v3.2-gpu.onnx")
 	}
 	return nil
 }

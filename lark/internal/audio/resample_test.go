@@ -15,8 +15,8 @@ func testSamples(n int) []float32 {
 	return raw
 }
 
-func streamResample(raw []float32, chunks []int) []byte {
-	r := NewResampler(KokoroRate)
+func streamResample(raw []float32, rate int, chunks []int) []byte {
+	r := NewResampler(rate)
 	var out []byte
 	rest := raw
 	for _, n := range chunks {
@@ -34,32 +34,34 @@ func streamResample(raw []float32, chunks []int) []byte {
 
 func TestResamplerMatchesFullSynthesis(t *testing.T) {
 	raw := testSamples(5000)
-	want, err := SynthPCM(raw, KokoroRate)
-	if err != nil {
-		t.Fatal(err)
-	}
-	splits := map[string][]int{
-		"whole":   {len(raw)},
-		"single":  repeat(1, len(raw)),
-		"uneven":  {7, 1, 160, 31, 500, 2048},
-		"clauses": {160, 160, 160, 160, 160},
-		"large":   {4096, 904},
-	}
-	for name, chunks := range splits {
-		got := streamResample(raw, chunks)
-		if !bytes.Equal(got, want) {
-			t.Fatalf("%s: streamed PCM differs from full synthesis (got %d bytes, want %d)", name, len(got), len(want))
+	for _, rate := range []int{SupertonicRate, 24000} {
+		want, err := SynthPCM(raw, rate)
+		if err != nil {
+			t.Fatalf("rate %d: %v", rate, err)
+		}
+		splits := map[string][]int{
+			"whole":   {len(raw)},
+			"single":  repeat(1, len(raw)),
+			"uneven":  {7, 1, 160, 31, 500, 2048},
+			"clauses": {160, 160, 160, 160, 160},
+			"large":   {4096, 904},
+		}
+		for name, chunks := range splits {
+			got := streamResample(raw, rate, chunks)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("rate %d %s: streamed PCM differs from full synthesis (got %d bytes, want %d)", rate, name, len(got), len(want))
+			}
 		}
 	}
 }
 
 func TestResamplerPhaseCarriesAcrossChunks(t *testing.T) {
 	raw := testSamples(1000)
-	want, err := SynthPCM(raw, KokoroRate)
+	want, err := SynthPCM(raw, SupertonicRate)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := NewResampler(KokoroRate)
+	r := NewResampler(SupertonicRate)
 	var out []byte
 	for i := 0; i < len(raw); i += 3 {
 		end := min(i+3, len(raw))
@@ -79,7 +81,7 @@ func TestResamplerPhaseCarriesAcrossChunks(t *testing.T) {
 
 func TestResamplerFlushIsIdempotent(t *testing.T) {
 	raw := testSamples(200)
-	r := NewResampler(KokoroRate)
+	r := NewResampler(SupertonicRate)
 	out := r.Flush(r.Push(nil, raw))
 	if again := r.Flush(out); len(again) != len(out) {
 		t.Fatalf("second flush appended %d bytes", len(again)-len(out))

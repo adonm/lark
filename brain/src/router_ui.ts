@@ -9,15 +9,19 @@ import { evalPassage, flagsMap, flagsSlice, matchChoice, type Story } from "./st
 import { errMessage } from "./util.ts";
 import { statusOf } from "./router_internal.ts";
 
+export const DEFAULT_VOICE = "f2";
+
 export const VOICES = [
-  { id: "af_heart", name: "Heart" },
-  { id: "bm_fable", name: "Fable" },
-  { id: "bf_lily", name: "Lily" },
-  { id: "bm_george", name: "George" },
-  { id: "af_bella", name: "Bella" },
-  { id: "am_puck", name: "Puck" },
-  { id: "bf_alice", name: "Alice" },
-  { id: "bf_isabella", name: "Isabella" },
+  { id: "f2", name: "Sunny" },
+  { id: "m5", name: "Story" },
+  { id: "f5", name: "Gentle" },
+  { id: "m4", name: "Friendly" },
+  { id: "f1", name: "Calm" },
+  { id: "f3", name: "Clear" },
+  { id: "f4", name: "Crisp" },
+  { id: "m1", name: "Lively" },
+  { id: "m2", name: "Deep" },
+  { id: "m3", name: "Steady" },
 ] as const;
 
 export interface UiContext {
@@ -324,7 +328,7 @@ export async function renderVoice(ctx: UiContext, state: TerminalState): Promise
   const companion = ctx.db.getCompanion(state.companionId);
   await ctx.edge.render(state.id, {
     kind: "voice",
-    current: companion?.voice ?? "af_heart",
+    current: companion?.voice === "" ? DEFAULT_VOICE : companion?.voice ?? DEFAULT_VOICE,
     page: state.page,
     voices: VOICES.map((voice) => ({ id: voice.id, label: voice.name })),
   });
@@ -344,7 +348,7 @@ function statsRows(ctx: UiContext, state: TerminalState): Array<{ title: string;
   const companion = ctx.db.getCompanion(state.companionId);
   const rows = [
     { title: "Companion", text: companion?.name ?? "—" },
-    { title: "Voice", text: companion?.voice === "" ? "Heart" : companion?.voice ?? "—" },
+    { title: "Voice", text: companion?.voice === "" ? "Sunny" : companion?.voice ?? "—" },
     { title: "Terminal", text: state.info.board === "" ? state.id : `${state.info.board} · ${state.info.firmware}` },
     { title: "Volume", text: `${ctx.db.getTerminalVolume(state.id)}%` },
     { title: "Timers", text: String(ctx.db.countTimers(state.companionId)) },

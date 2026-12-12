@@ -9,10 +9,10 @@ import (
 
 type STT struct{}
 
-var errParakeetBuild = errors.New("Parakeet requires a Linux bridge built with the parakeet tag")
+var errSTTBuild = errors.New("STT requires a Linux bridge built with the parakeet tag")
 
-func OpenParakeet(string) (*STT, error) { return nil, errParakeetBuild }
-func (*STT) Close()                     {}
+func OpenSTT(string) (*STT, error) { return nil, errSTTBuild }
+func (*STT) Close()                {}
 func (*STT) Transcribe(context.Context, []byte) (string, error) {
-	return "", errParakeetBuild
+	return "", errSTTBuild
 }

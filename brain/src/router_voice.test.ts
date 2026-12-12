@@ -203,7 +203,7 @@ test("an empty reply says it was not caught instead of staying silent", async ()
 
 test("turn prompts carry the live clock, form, volume, battery and timers", () => {
   const h = harness();
-  h.db.patchCompanion("greg", { voice: "bm_fable" });
+  h.db.patchCompanion("greg", { voice: "m5" });
   h.db.setTerminalVolume("vocat-1", 60);
   h.state.telemetry = {
     terminal_id: "vocat-1",
@@ -232,7 +232,7 @@ test("turn prompts carry the live clock, form, volume, battery and timers", () =
   assert.equal(lines[1], "what now");
   assert.match(
     lines[2] ?? "",
-    /^\[state: now: \w{3} \d{4}-\d{2}-\d{2} \d{1,2}:\d{2} (AM|PM) \(.+\) · form: a chameleon · voice: bm_fable · volume: 60% · battery: 82% charging · timers: 1 active: "Pasta" 4m left\]$/,
+    /^\[state: now: \w{3} \d{4}-\d{2}-\d{2} \d{1,2}:\d{2} (AM|PM) \(.+\) · form: a chameleon · voice: m5 · volume: 60% · battery: 82% charging · timers: 1 active: "Pasta" 4m left\]$/,
   );
 });
 

@@ -392,7 +392,7 @@ func TestLongTTSBackpressureDoesNotAbort(t *testing.T) {
 	for range fake.chunks {
 		raw = append(raw, fake.chunk...)
 	}
-	want, err := audio.SynthPCM(raw, audio.KokoroRate)
+	want, err := audio.SynthPCM(raw, audio.SupertonicRate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,7 +402,7 @@ func TestLongTTSBackpressureDoesNotAbort(t *testing.T) {
 }
 
 func TestStopAudioAndAbortedAckSettleActiveTTS(t *testing.T) {
-	fake := newStreamFakeTTS(10, 7200)
+	fake := newStreamFakeTTS(10, 13230)
 	fake.gate = make(chan struct{}, 2)
 	sockDir := t.TempDir()
 	e, err := New(Config{
@@ -428,7 +428,7 @@ func TestStopAudioAndAbortedAckSettleActiveTTS(t *testing.T) {
 	b.waitFor("terminal.connected")
 
 	// 1. Stop active streaming TTS via terminal.stop_audio.
-	b.send(map[string]any{"cmd": "terminal.speak_start", "terminal_id": "vocat-tts-stop", "stream_id": 55, "voice": "af_heart"})
+	b.send(map[string]any{"cmd": "terminal.speak_start", "terminal_id": "vocat-tts-stop", "stream_id": 55, "voice": "f2"})
 	b.send(map[string]any{"cmd": "terminal.speak_chunk", "terminal_id": "vocat-tts-stop", "stream_id": 55, "text": "hello world"})
 	_, ctrl := hw.read(proto.MsgTTSCtrl)
 	if c, _ := proto.DecodeProtoTTSCtrl(ctrl); c.Op != proto.TtsOpStart || c.AudioID != 55 {
@@ -452,7 +452,7 @@ func TestStopAudioAndAbortedAckSettleActiveTTS(t *testing.T) {
 	fake.gate <- struct{}{}
 
 	// 2. Board sends aborted MsgTTSAck mid-stream for active TTS.
-	b.send(map[string]any{"cmd": "terminal.speak_start", "terminal_id": "vocat-tts-stop", "stream_id": 56, "voice": "af_heart"})
+	b.send(map[string]any{"cmd": "terminal.speak_start", "terminal_id": "vocat-tts-stop", "stream_id": 56, "voice": "f2"})
 	b.send(map[string]any{"cmd": "terminal.speak_chunk", "terminal_id": "vocat-tts-stop", "stream_id": 56, "text": "second stream"})
 	for {
 		_, payload := hw.read(proto.MsgTTSCtrl)
@@ -492,7 +492,7 @@ func TestPlayEphemeralStopsActiveAndUpdatesState(t *testing.T) {
 	hw.read(proto.MsgTTSCtrl)
 	hw.read(proto.MsgTTSPCM)
 
-	b.send(map[string]any{"cmd": "terminal.filler", "terminal_id": "vocat-ephemeral", "voice": "af_heart"})
+	b.send(map[string]any{"cmd": "terminal.filler", "terminal_id": "vocat-ephemeral", "voice": "f2"})
 	if ev := b.waitFor("playback.done"); ev["stream_id"] != float64(metroID) || ev["aborted"] != true {
 		t.Fatalf("expected metronome aborted on filler, got %v", ev)
 	}
@@ -522,7 +522,7 @@ func TestPlayEphemeralStopsActiveAndUpdatesState(t *testing.T) {
 	}
 
 	// Second filler hits cache and must still set speaking mode and settle on ack.
-	b.send(map[string]any{"cmd": "terminal.filler", "terminal_id": "vocat-ephemeral", "voice": "af_heart"})
+	b.send(map[string]any{"cmd": "terminal.filler", "terminal_id": "vocat-ephemeral", "voice": "f2"})
 	var fillerID2 uint64
 	for {
 		typ, payload := hw.read(0)

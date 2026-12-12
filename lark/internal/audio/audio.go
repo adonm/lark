@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"sync"
 )
 
 const (
@@ -35,29 +36,74 @@ func WavHeader(size int) (h [44]byte) {
 	return h
 }
 
-// At an output position 3*n/2, the fractional input position is either 0 or 1/2.
-const sincRadius = 16
+// Polyphase Blackman-windowed sinc resampler for arbitrary downsampling ratios
+// >= SampleRate (e.g., 44100 Hz -> 16000 Hz or 24000 Hz -> 16000 Hz).
+// Using integer phase selection into a 256-phase LUT keeps batch and streaming
+// resampling byte-identical and allocation-free per sample.
+const (
+	sincRadius = 24
+	sincTaps   = 2*sincRadius + 1
+	sincPhases = 256
+)
 
-var sinc = func() (phases [2][2*sincRadius + 1]float32) {
-	for p := range phases {
-		var sum float32
-		for i := range phases[p] {
-			x := float64(i-sincRadius) - float64(p)*0.5
+type sincTable [sincPhases][sincTaps]float32
+
+var (
+	sincCacheMu sync.Mutex
+	sincCache   = map[int]*sincTable{}
+)
+
+func sincForRate(inRate int) *sincTable {
+	sincCacheMu.Lock()
+	defer sincCacheMu.Unlock()
+	if tbl, ok := sincCache[inRate]; ok {
+		return tbl
+	}
+	tbl := new(sincTable)
+	// Cutoff slightly below output Nyquist to prevent aliasing while keeping
+	// crisp speech harmonics.
+	cutoff := 0.90 * float64(SampleRate) / float64(inRate)
+	if cutoff > 0.98 {
+		cutoff = 0.98
+	}
+	for p := range sincPhases {
+		frac := float64(p) / float64(sincPhases)
+		var sum float64
+		var raw [sincTaps]float64
+		for i := range sincTaps {
+			x := float64(i-sincRadius) - frac
 			y := math.Pi * x / (sincRadius + 1)
 			window := 0.42 + 0.5*math.Cos(y) + 0.08*math.Cos(2*y)
-			v := 0.62
+			v := cutoff
 			if x != 0 {
-				v = math.Sin(math.Pi*v*x) / (math.Pi * x)
+				v = math.Sin(math.Pi*cutoff*x) / (math.Pi * x)
 			}
-			phases[p][i] = float32(v * window)
-			sum += phases[p][i]
+			raw[i] = v * window
+			sum += raw[i]
 		}
-		for i := range phases[p] {
-			phases[p][i] /= sum
+		for i := range sincTaps {
+			tbl[p][i] = float32(raw[i] / sum)
 		}
 	}
-	return phases
-}()
+	sincCache[inRate] = tbl
+	return tbl
+}
+
+func resampleCount(n int64, inRate int) int64 {
+	return (n*int64(SampleRate) + int64(inRate) - 1) / int64(inRate)
+}
+
+func resamplePos(outIdx int64, inRate int) (center int64, phase int) {
+	num := outIdx * int64(inRate)
+	center = num / int64(SampleRate)
+	rem := num % int64(SampleRate)
+	phase = int((rem*sincPhases + int64(SampleRate)/2) / int64(SampleRate))
+	if phase >= sincPhases {
+		center++
+		phase = 0
+	}
+	return center, phase
+}
 
 func SynthPCM(raw []float32, rate int) ([]byte, error) {
 	pcm, _, err := SynthPCMWithScratch(raw, rate, nil)
@@ -65,20 +111,27 @@ func SynthPCM(raw []float32, rate int) ([]byte, error) {
 }
 
 func SynthPCMWithScratch(raw []float32, rate int, scratch []float32) ([]byte, []float32, error) {
-	if len(raw) == 0 || (rate != KokoroRate && rate != SampleRate) {
+	if len(raw) == 0 || rate < SampleRate {
 		return nil, scratch, errInvalidPCM
 	}
 	n := len(raw)
 	count := n
-	if rate == KokoroRate {
-		count = (n*2 + 2) / 3
+	if rate != SampleRate {
+		count = int(resampleCount(int64(n), rate))
 	}
 	if count > MaxPCM/2 {
 		return nil, scratch, errInvalidPCM
 	}
-	var input []float32
-	if rate == KokoroRate {
-		need := n + 2*sincRadius + 1
+	var (
+		input []float32
+		tbl   *sincTable
+	)
+	if rate != SampleRate {
+		tbl = sincForRate(rate)
+		// Extra tail padding accounts for rounding phase==sincPhases (center+1)
+		// plus up to ceil(rate/SampleRate) stride on the final output sample.
+		tailPad := sincRadius + rate/SampleRate + 2
+		need := n + sincRadius + tailPad
 		if cap(scratch) < need {
 			scratch = make([]float32, need)
 		} else {
@@ -93,10 +146,10 @@ func SynthPCMWithScratch(raw []float32, rate int, scratch []float32) ([]byte, []
 	var peak float64
 	for i := range count {
 		var v float32
-		if rate == KokoroRate {
-			center := 3 * i / 2
-			samples := input[center : center+2*sincRadius+1]
-			weights := &sinc[i&1]
+		if rate != SampleRate {
+			center, phase := resamplePos(int64(i), rate)
+			samples := input[center : center+sincTaps]
+			weights := &tbl[phase]
 			for j, sample := range samples {
 				v += sample * weights[j]
 			}
@@ -128,12 +181,13 @@ func putPCM(pcm []byte, i int, v float32) {
 	le.PutUint16(pcm[2*i:], uint16(int16(math.RoundToEven(math.Copysign(mag, scaled)*32767))))
 }
 
-// Resampler converts 24 kHz float samples to 16 kHz 16-bit PCM incrementally.
-// It carries the sinc filter phase and the last input window between Push
-// calls, so concatenating chunk outputs is byte-identical to resampling the
-// whole utterance at once. Call Flush once at the end to emit the padded tail.
+// Resampler converts high-rate float samples (e.g. 44.1 kHz or 24 kHz) to
+// 16 kHz 16-bit PCM incrementally. It carries the sinc filter phase and input
+// history between Push calls so concatenating chunk outputs is byte-identical
+// to resampling the whole utterance at once. Call Flush once at the end.
 type Resampler struct {
 	rate     int
+	tbl      *sincTable
 	hist     []float32 // retained input: global samples [base, base+len(hist))
 	base     int64
 	nextOut  int64
@@ -143,7 +197,11 @@ type Resampler struct {
 }
 
 func NewResampler(rate int) *Resampler {
-	return &Resampler{rate: rate}
+	var tbl *sincTable
+	if rate > SampleRate {
+		tbl = sincForRate(rate)
+	}
+	return &Resampler{rate: rate, tbl: tbl}
 }
 
 // Push appends PCM for every output sample whose filter window is fully known,
@@ -152,7 +210,7 @@ func (r *Resampler) Push(dst []byte, raw []float32) []byte {
 	if r.done || len(raw) == 0 {
 		return dst
 	}
-	if r.rate != KokoroRate {
+	if r.rate <= SampleRate {
 		for _, v := range raw {
 			dst = appendPCM(dst, v)
 		}
@@ -167,9 +225,9 @@ func (r *Resampler) Push(dst []byte, raw []float32) []byte {
 	r.consumed += int64(len(raw))
 	dst = r.resample(dst)
 
-	// Keep enough history for the next window, which can start up to 32 raw
-	// samples before the samples seen so far.
-	const keep = 2 * sincRadius
+	// Keep enough history for the next output sample whose center is near the
+	// current consumption frontier.
+	keep := 2*sincRadius + r.rate/SampleRate + 4
 	if len(r.hist) > keep {
 		cut := len(r.hist) - keep
 		copy(r.hist, r.hist[cut:])
@@ -179,30 +237,28 @@ func (r *Resampler) Push(dst []byte, raw []float32) []byte {
 	return dst
 }
 
-// Flush pads the input with sincRadius zeros like the batch path and emits the
+// Flush pads the input with trailing zeros like the batch path and emits the
 // remaining output samples. It is idempotent.
 func (r *Resampler) Flush(dst []byte) []byte {
 	if r.done {
 		return dst
 	}
 	r.done = true
-	if r.rate != KokoroRate {
+	if r.rate <= SampleRate || !r.started {
 		return dst
 	}
-	if !r.started {
-		return dst
-	}
-	r.hist = append(r.hist, make([]float32, sincRadius)...)
+	tailPad := sincRadius + r.rate/SampleRate + 2
+	r.hist = append(r.hist, make([]float32, tailPad)...)
 	return r.resample(dst)
 }
 
 func (r *Resampler) resample(dst []byte) []byte {
-	if r.rate != KokoroRate {
+	if r.rate <= SampleRate || r.tbl == nil {
 		return dst
 	}
-	count := (2*r.consumed + 2) / 3
+	count := resampleCount(r.consumed, r.rate)
 	for ; r.nextOut < count; r.nextOut++ {
-		center := 3 * r.nextOut / 2
+		center, phase := resamplePos(r.nextOut, r.rate)
 		local := int(center - r.base)
 		if local < sincRadius {
 			break
@@ -212,7 +268,7 @@ func (r *Resampler) resample(dst []byte) []byte {
 		}
 		var v float32
 		samples := r.hist[local-sincRadius : local+sincRadius+1]
-		weights := &sinc[r.nextOut&1]
+		weights := &r.tbl[phase]
 		for j, sample := range samples {
 			v += sample * weights[j]
 		}

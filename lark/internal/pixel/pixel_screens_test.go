@@ -24,17 +24,18 @@ func TestEveryScreenFitsSafeAreaAndNoTextOverflow(t *testing.T) {
 	invite := "https://i.delta.chat/#72120f6660ef1a2151b318904197b15e&i=abcdef1234567890&s=1234567890abcdef&a=greg%40example.org"
 
 	voices := []Tile{
-		{ID: "bf_lily", Label: "Lily"}, {ID: "bm_fable", Label: "Fable"}, {ID: "af_heart", Label: "Heart"},
-		{ID: "af_bella", Label: "Bella"}, {ID: "am_puck", Label: "Puck"}, {ID: "bf_alice", Label: "Alice"},
-		{ID: "bm_george", Label: "George"}, {ID: "bf_isabella", Label: "Isabella"},
+		{ID: "f2", Label: "Sunny"}, {ID: "m5", Label: "Story"}, {ID: "f5", Label: "Gentle"},
+		{ID: "m4", Label: "Friendly"}, {ID: "f1", Label: "Calm"}, {ID: "f3", Label: "Clear"},
+		{ID: "f4", Label: "Crisp"}, {ID: "m1", Label: "Lively"}, {ID: "m2", Label: "Deep"},
+		{ID: "m3", Label: "Steady"},
 	}
 	for _, spec := range []Spec{SpecVoCat, SpecBox3} {
 		safePhys := PhysicalRect(spec.Safe, spec.ArtScale)
 		th := DefaultTheme()
-		voiceP1, v1Hits, _ := RenderVoiceWithHits(spec, voices, "bf_lily", 0, th)
-		voiceP2, _, _ := RenderVoiceWithHits(spec, voices, "bf_lily", 1, th)
+		voiceP1, v1Hits, _ := RenderVoiceWithHits(spec, voices, "f2", 0, th)
+		voiceP2, _, _ := RenderVoiceWithHits(spec, voices, "f2", 1, th)
 		volImg, _, _ := RenderVolumeWithHits(spec, 60, 0, th)
-		statsImg, _, _ := RenderStatsWithHits(spec, []Row{{"Companion", "Greg"}, {"Voice", "Heart"}}, th)
+		statsImg, _, _ := RenderStatsWithHits(spec, []Row{{"Companion", "Greg"}, {"Voice", "Sunny"}}, th)
 		wantVoiceP1 := 3
 		if !spec.Round {
 			wantVoiceP1 = 6
@@ -179,16 +180,16 @@ func TestGeneratePixelRenderSamples(t *testing.T) {
 		save(spec.name+"-home-caption",
 			RenderHome(spec, nil, poses[0], GradeDay, "speaking", "Message from Mum: dinner's ready"))
 		voices := []Tile{
-			{ID: "bf_lily", Label: "Lily"}, {ID: "bm_fable", Label: "Fable"}, {ID: "af_heart", Label: "Heart"},
-			{ID: "af_bella", Label: "Bella"}, {ID: "am_puck", Label: "Puck"}, {ID: "bf_alice", Label: "Alice"},
-			{ID: "bm_george", Label: "George"}, {ID: "bf_isabella", Label: "Isabella"},
+			{ID: "f2", Label: "Sunny"}, {ID: "m5", Label: "Story"}, {ID: "f5", Label: "Gentle"},
+			{ID: "m4", Label: "Friendly"}, {ID: "f1", Label: "Calm"}, {ID: "f3", Label: "Clear"},
+			{ID: "f4", Label: "Crisp"}, {ID: "m1", Label: "Lively"},
 		}
 		save(spec.name+"-menu-p1", RenderMenu(spec, 0, th))
 		if spec.Round {
 			save(spec.name+"-menu-p2", RenderMenu(spec, 1, th))
 		}
-		voiceP1, _, _ := RenderVoiceWithHits(spec, voices, "bf_lily", 0, th)
-		voiceP2, _, _ := RenderVoiceWithHits(spec, voices, "bf_lily", 1, th)
+		voiceP1, _, _ := RenderVoiceWithHits(spec, voices, "f2", 0, th)
+		voiceP2, _, _ := RenderVoiceWithHits(spec, voices, "f2", 1, th)
 		save(spec.name+"-voice-p1", voiceP1)
 		save(spec.name+"-voice-p2", voiceP2)
 		volImg, _, _ := RenderVolumeWithHits(spec, 60, 0, th)

@@ -36,12 +36,12 @@ flashing only). Use a systemd user session.
 
 Setup builds `lark-edge`, `lark-library`, and `lark-ops` into
 `~/.local/share/lark/`, runs `npm ci` for the TypeScript brain, verifies and
-installs Parakeet Q8_0, Silero v5, Smart Turn v3.2, and the Kokoro
-`kokoro-multi-lang-v1_0` pack, downloads `deltachat-rpc-server`, and installs and
-starts `lark-edge.service` and `lark-brain.service`.
+installs Parakeet Unified EN 0.6B Q8_0, Silero VAD v6.3, Smart Turn v3.2 FP32,
+and the Supertonic 3 FP32 pack, downloads `deltachat-rpc-server`, and installs
+and starts `lark-edge.service` and `lark-brain.service`.
 
 On a multi-GPU host, use `vulkaninfo --summary` and pass `--gpu-index INDEX`.
-`TTS_MODEL_DIR` in `~/.config/lark/lark.env` loads Kokoro from another
+`TTS_MODEL_DIR` in `~/.config/lark/lark.env` loads Supertonic from another
 directory. `LARK_REPO_DIR` locates the agent prompt and remote assets when the
 checkout moves; the units set it.
 

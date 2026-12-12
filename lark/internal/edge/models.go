@@ -43,11 +43,11 @@ type VAD interface {
 // VADFactory builds a pooled detector for a new capture.
 type VADFactory func() VAD
 
-var modelNames = []string{"parakeet", "kokoro", "smart_turn", "silero"}
+var modelNames = []string{"parakeet", "supertonic", "smart_turn", "silero"}
 
 const (
-	sileroModel  = "silero_vad_v5.onnx"
-	sileroSHA256 = "6b99cbfd39246b6706f98ec13c7c50c6b299181f2474fa05cbc8046acc274396"
+	sileroModel  = "silero_vad_v6.3.onnx"
+	sileroSHA256 = "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
 )
 
 // Models holds the loaded speech backends and their public state. Loading is
@@ -83,7 +83,7 @@ func (m *Models) install(cfg Config) error {
 		m.stt, m.state["parakeet"] = cfg.Transcriber, "ready"
 	}
 	if cfg.Synthesizer != nil {
-		m.tts, m.state["kokoro"] = cfg.Synthesizer, "ready"
+		m.tts, m.state["supertonic"] = cfg.Synthesizer, "ready"
 	}
 	if cfg.TurnDetector != nil {
 		m.turn, m.state["smart_turn"] = cfg.TurnDetector, "ready"
@@ -162,11 +162,11 @@ func (m *Models) newVAD() VAD {
 func (m *Models) load(name, dataDir string) error {
 	switch name {
 	case "parakeet":
-		path := filepath.Join(dataDir, "stt-models", audio.ParakeetModel)
-		if err := audio.CheckParakeetModel(path); err != nil {
+		path := filepath.Join(dataDir, "stt-models", audio.STTModel)
+		if err := audio.CheckSTTModel(path); err != nil {
 			return err
 		}
-		stt, err := audio.OpenParakeet(path)
+		stt, err := audio.OpenSTT(path)
 		if err != nil {
 			return err
 		}
@@ -180,8 +180,8 @@ func (m *Models) load(name, dataDir string) error {
 			m.stt = stt
 		}
 		m.mu.Unlock()
-	case "kokoro":
-		tts, err := audio.OpenKokoro(audio.TTSModelDir(dataDir), min(audio.KokoroThreads, runtime.GOMAXPROCS(0)))
+	case "supertonic":
+		tts, err := audio.OpenSupertonic(audio.TTSModelDir(dataDir), min(audio.SupertonicThreads, runtime.GOMAXPROCS(0)))
 		if err != nil {
 			return err
 		}
@@ -208,7 +208,7 @@ func (m *Models) load(name, dataDir string) error {
 		}
 		probe := newSileroVADFromPool(m.vadPool, path)
 		if probe == nil {
-			return fmt.Errorf("could not load Silero v5 model from %s", path)
+			return fmt.Errorf("could not load Silero v6.3 model from %s", path)
 		}
 		probe.Close()
 		m.mu.Lock()
@@ -245,11 +245,11 @@ func (m *Models) close() {
 func checkSileroModel(path string) error {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return errors.New("cannot read Silero v5 model; run scripts/setup-host.sh")
+		return errors.New("cannot read Silero v6.3 model; run scripts/setup-host.sh")
 	}
 	sum := sha256.Sum256(raw)
 	if hex.EncodeToString(sum[:]) != sileroSHA256 {
-		return errors.New("Silero model does not match the pinned Silero v5 ONNX")
+		return errors.New("Silero model does not match the pinned Silero v6.3 ONNX")
 	}
 	return nil
 }

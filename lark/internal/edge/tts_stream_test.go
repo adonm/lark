@@ -40,17 +40,17 @@ func (f *streamFakeTTS) Generate(string, audio.Voice, func() bool) ([]float32, i
 	for range f.chunks {
 		raw = append(raw, f.chunk...)
 	}
-	return raw, audio.KokoroRate
+	return raw, audio.SupertonicRate
 }
 
 func (f *streamFakeTTS) GenerateStream(_ string, _ audio.Voice, keepGoing func() bool, emit func([]float32) bool) (int, bool) {
 	for i := 0; i < f.chunks; i++ {
 		if !keepGoing() {
-			return audio.KokoroRate, f.emits.Load() > 0
+			return audio.SupertonicRate, f.emits.Load() > 0
 		}
 		f.emits.Add(1)
 		if !emit(f.chunk) {
-			return audio.KokoroRate, true
+			return audio.SupertonicRate, true
 		}
 		if i == 0 && f.started != nil {
 			close(f.started)
@@ -59,7 +59,7 @@ func (f *streamFakeTTS) GenerateStream(_ string, _ audio.Voice, keepGoing func()
 			select {
 			case <-f.gate:
 			case <-time.After(5 * time.Second):
-				return audio.KokoroRate, true
+				return audio.SupertonicRate, true
 			}
 		}
 		if f.delay > 0 {
@@ -67,7 +67,7 @@ func (f *streamFakeTTS) GenerateStream(_ string, _ audio.Voice, keepGoing func()
 		}
 	}
 	f.finish.Store(true)
-	return audio.KokoroRate, true
+	return audio.SupertonicRate, true
 }
 
 func (f *streamFakeTTS) Close() {}
@@ -89,7 +89,7 @@ func newStreamTerminal(synth Synthesizer) *streamTerminal {
 	t.life.events = make(chan termEvent, 8)
 	nc := &nativeConn{pcmOut: make(chan outMsg, 256)}
 	t.conn.native.Store(nc)
-	s := newTTSStream(t, 1, audio.Voice{ID: "af_heart", Lang: "en-us"})
+	s := newTTSStream(t, 1, audio.ByID(audio.DefaultVoice))
 	return &streamTerminal{t: t, s: s, nc: nc}
 }
 
@@ -110,7 +110,7 @@ func (st *streamTerminal) nextPCM(t *testing.T, timeout time.Duration) []byte {
 // The first chunk must leave the edge while the synthesizer is still blocked
 // on a later chunk. A batch-only path would emit nothing until it returned.
 func TestTTSStreamForwardsFirstChunkBeforeSynthesisEnds(t *testing.T) {
-	fake := newStreamFakeTTS(3, 7200) // 300 ms per chunk at 24 kHz
+	fake := newStreamFakeTTS(3, 13230) // 300 ms per chunk at 44.1 kHz
 	fake.gate = make(chan struct{})
 	fake.started = make(chan struct{})
 	st := newStreamTerminal(fake)
@@ -154,7 +154,7 @@ func TestTTSStreamForwardsFirstChunkBeforeSynthesisEnds(t *testing.T) {
 	for range fake.chunks {
 		raw = append(raw, fake.chunk...)
 	}
-	want, err := audio.SynthPCM(raw, audio.KokoroRate)
+	want, err := audio.SynthPCM(raw, audio.SupertonicRate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestTTSStreamForwardsFirstChunkBeforeSynthesisEnds(t *testing.T) {
 }
 
 func TestTTSStreamCancelStopsSynthesisMidStream(t *testing.T) {
-	fake := newStreamFakeTTS(40, 7200)
+	fake := newStreamFakeTTS(40, 13230)
 	fake.delay = 20 * time.Millisecond
 	st := newStreamTerminal(fake)
 	go st.s.run()
@@ -222,7 +222,7 @@ func (f *noProgressTTS) Generate(_ string, _ audio.Voice, _ func() bool) ([]floa
 	for i := range raw {
 		raw[i] = 0.25
 	}
-	return raw, audio.KokoroRate
+	return raw, audio.SupertonicRate
 }
 
 func (f *noProgressTTS) GenerateStream(string, audio.Voice, func() bool, func([]float32) bool) (int, bool) {

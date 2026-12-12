@@ -10,7 +10,7 @@ import (
 	"time"
 	"unicode"
 
-	sherpa "github.com/k2-fsa/sherpa-onnx-go/sherpa_onnx"
+	sherpa "github.com/k2-fsa/sherpa-onnx-go/v2/sherpa_onnx"
 
 	"lark/internal/audio"
 )

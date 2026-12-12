@@ -69,7 +69,7 @@ function harness(options: {
     name: "Greg",
     form: "an old chameleon",
     personality: "dry",
-    voice: "af_heart",
+    voice: "f2",
     configured: true,
     portraitId: options.portrait ?? "",
   });
@@ -93,7 +93,7 @@ function harness(options: {
 }
 
 async function connect(h: Harness): Promise<void> {
-  h.edge.emit("ready", { models: { parakeet: { state: "ready" }, kokoro: { state: "ready" } } });
+  h.edge.emit("ready", { models: { parakeet: { state: "ready" }, supertonic: { state: "ready" } } });
   h.edge.emit("terminal.connected", TERMINAL);
   await settle();
 }
@@ -395,7 +395,7 @@ test("a device reply within the 60 s window is sent back to Delta Chat", async (
   await settle();
   assert.match(
     h.brain.inputs.at(-1)?.text ?? "",
-    /^Speaker: Sam via Delta Chat \(public\)\nhow is the garden\n\[state: now: .* · form: an old chameleon · voice: af_heart · volume: 55% · timers: none\]$/,
+    /^Speaker: Sam via Delta Chat \(public\)\nhow is the garden\n\[state: now: .* · form: an old chameleon · voice: f2 · volume: 55% · timers: none\]$/,
   );
   h.edge.emit("playback.done", { terminal_id: "vocat-1", stream_id: 1, aborted: false, underruns_delta: 0 });
   await settle();
@@ -454,10 +454,10 @@ test("volume, voice and unpair menus call shared commands", async () => {
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-voice", value: "voice" });
   await settle();
   assert.equal(h.edge.lastScreen()?.kind, "voice");
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "voice-bm_fable", value: "bm_fable" });
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "voice-m5", value: "m5" });
   await settle();
-  assert.equal(h.db.getCompanion("greg")?.voice, "bm_fable");
-  assert.equal(h.edge.previews.at(-1)?.voice, "bm_fable");
+  assert.equal(h.db.getCompanion("greg")?.voice, "m5");
+  assert.equal(h.edge.previews.at(-1)?.voice, "m5");
 
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-back", value: "" });
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-unpair", value: "unpair" });

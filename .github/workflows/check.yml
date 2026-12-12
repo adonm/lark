@@ -46,7 +46,7 @@ jobs:
         # tests, including the cross-process edge/brain test), Python, Go vet
         # and race tests, and the host C tests with ASan/UBSan.
         env:
-          TTS_MODEL_DIR: ${{ runner.temp }}/no-kokoro-model-pack
+          TTS_MODEL_DIR: ${{ runner.temp }}/no-tts-model-pack
           GOFLAGS: ''
         run: ./scripts/check.sh
 

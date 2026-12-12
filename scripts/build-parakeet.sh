@@ -9,11 +9,11 @@ build=$1
 models=$2
 model=parakeet-unified-en-0.6b-Q8_0.gguf
 model_sha=4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795
-model_rev=7e948f21b7bdbac698d3318db9d350f1096f3b6c
-source_sha=54fe2a5b2fb43662e6d5034585dd44012a67876ae382a49d124ab02d92162a88
-source_rev=bcb639faa4c74a2300ba19e30360cb2355b1663a
+model_rev=843b1b175ace04f5a89d379c79e2518c0d065b25
+source_sha=2549f11a50447b95db742844b0c1f7c9eb4a9fa9408aa23ff800e34aa7a1a8a2
+source_rev=fcdf11ce393741db1bf7a84c9d3b6d74c6684866
 # Bump when the CMake flags or patches below change; a stale cache is rebuilt.
-cache_rev=1
+cache_rev=2
 
 # shellcheck source=scripts/lib/fetch.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib/fetch.sh"
@@ -21,7 +21,7 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/lib/fetch.sh"
 if [[ -f $build/cache-rev && $(<"$build/cache-rev") == "$cache_rev-$source_rev" &&
     -f $build/native/lib/libtranscribe.a ]] &&
     (cd -- "$build/native" && sha256sum --check --status SHA256SUMS); then
-    printf 'Parakeet native bridge up to date (%s)\n' "$build/native"
+    printf 'STT native bridge up to date (%s)\n' "$build/native"
 else
     command -v glslc >/dev/null || {
         printf 'glslc is required on PATH for Parakeet Vulkan shader compilation.\n' >&2
@@ -38,7 +38,7 @@ else
     rm -rf -- "$build/source" "$build/build" "$build/native" "$build/cache-rev"
     if ! [[ -f $build/source.tar.gz ]] || ! verify_sha256 "$source_sha" "$build/source.tar.gz"; then
         rm -f -- "$build/source.tar.gz"
-        if ! download_verified "https://codeload.github.com/anomalyco/transcribe.cpp/tar.gz/$source_rev" \
+        if ! download_verified "https://codeload.github.com/handy-computer/transcribe.cpp/tar.gz/$source_rev" \
             "$build/source.tar.gz" "$source_sha"; then
             printf 'transcribe.cpp source archive failed SHA-256 verification.\n' >&2
             exit 1
@@ -64,7 +64,7 @@ stage=$(mktemp -d "$models/.$model.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 if ! download_verified "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/$model_rev/$model?download=true" \
     "$stage/$model" "$model_sha"; then
-    printf 'Parakeet model failed SHA-256 verification.\n' >&2
+    printf 'Parakeet Unified EN 0.6B model failed SHA-256 verification.\n' >&2
     exit 1
 fi
 mv -fT -- "$stage/$model" "$models/$model"

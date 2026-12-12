@@ -7,13 +7,13 @@ endpointing rather than the board.
 
 ## Policy
 
-`scripts/setup-host.sh` installs `silero_vad_v5.onnx` from the Sherpa ONNX
-`asr-models` release at `$XDG_DATA_HOME/lark/stt-models/` (default
-`~/.local/share/lark/stt-models/`). Setup and server startup verify SHA-256
-`6b99cbfd39246b6706f98ec13c7c50c6b299181f2474fa05cbc8046acc274396`.
+`scripts/setup-host.sh` installs `silero_vad_v6.3.onnx` from the official
+`snakers4/silero-vad` `v6.3` release at `$XDG_DATA_HOME/lark/stt-models/`
+(default `~/.local/share/lark/stt-models/`). Setup and server startup verify
+SHA-256 `f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31`.
 The server does not download models at runtime.
 
-Silero v5 runs on CPU with 512-sample windows, a 0.50 speech threshold, 120 ms
+Silero v6.3 runs on CPU with 512-sample windows, a 0.50 speech threshold, 120 ms
 minimum speech, and a 320 ms silence tail. A frame only counts as speech when
 VAD is positive **and** its RMS clears an adaptive room floor. The floor is the
 10th percentile of the first second of non-speech frames, then tracks upward

@@ -7,7 +7,7 @@ package edge
 // request/response RPC. Replies echo "id" and set "ok".
 //
 // Edge events:
-//   ready             {models: {parakeet,kokoro,smart_turn,silero}}
+//   ready             {models: {parakeet,supertonic,smart_turn,silero}}
 //   terminal.connected {terminal_id,board,firmware,width,height,shape,ip}
 //   terminal.disconnected {terminal_id}
 //   terminal.telemetry {terminal_id,wifi_rssi,battery_pct,charging,cpu_pct,free_heap,uptime_s}
@@ -450,7 +450,7 @@ func (e *Edge) synthesizeWAV(voiceID, text, outPath string) (string, error) {
 	}
 	voice := audio.ByID(voiceID)
 	if voice.ID == "" {
-		voice = audio.ByID(audio.HeartVoice)
+		voice = audio.ByID(audio.DefaultVoice)
 	}
 	raw, rate := tts.Generate(text, voice, func() bool { return !e.closed.Load() })
 	pcm, err := audio.SynthPCM(raw, rate)

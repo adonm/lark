@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"unsafe"
 )
@@ -39,7 +40,7 @@ type STT struct {
 	scratch []float32
 }
 
-func OpenParakeet(path string) (*STT, error) {
+func OpenSTT(path string) (*STT, error) {
 	cpath := C.CString(path)
 	defer C.free(unsafe.Pointer(cpath))
 	var params C.struct_transcribe_model_load_params
@@ -54,17 +55,17 @@ func OpenParakeet(path string) (*STT, error) {
 	status := C.transcribe_device_get_info(C.transcribe_model_device(model), &info)
 	if status != C.TRANSCRIBE_OK || (info.device_type != C.TRANSCRIBE_DEVICE_TYPE_GPU && info.device_type != C.TRANSCRIBE_DEVICE_TYPE_IGPU) {
 		C.transcribe_model_free(model)
-		return nil, errors.New("Parakeet requires a Vulkan GPU")
+		return nil, errors.New("STT requires a Vulkan GPU")
 	}
 	var sparams C.struct_transcribe_session_params
 	C.transcribe_session_params_init(&sparams)
-	sparams.n_threads = 1 // The Vulkan encoder runs on the GPU; the decoder runs here.
+	sparams.n_threads = 1 // The Vulkan backend runs the heavy compute; keep CPU ops single-threaded.
 	var session *C.struct_transcribe_session
 	if err := parakeetError(C.transcribe_session_init(model, &sparams, &session)); err != nil {
 		C.transcribe_model_free(model)
 		return nil, err
 	}
-	log.Printf("Parakeet Vulkan selected %s (%s)", C.GoString(info.description), C.GoString(info.name))
+	log.Printf("STT Vulkan selected %s (%s)", C.GoString(info.description), C.GoString(info.name))
 	p := &STT{
 		model:   model,
 		session: session,
@@ -111,6 +112,11 @@ func (p *STT) runJob(job sttJob) {
 	var run C.struct_transcribe_run_params
 	C.transcribe_run_params_init(&run)
 	run.timestamps = C.TRANSCRIBE_TIMESTAMPS_NONE
+	if lang := strings.TrimSpace(os.Getenv("LARK_STT_LANG")); lang != "" {
+		clang := C.CString(lang)
+		defer C.free(unsafe.Pointer(clang))
+		run.language = clang
+	}
 	status := C.transcribe_run(p.session, (*C.float)(unsafe.Pointer(&p.scratch[0])), C.int(len(p.scratch)), &run)
 	if err := job.ctx.Err(); err != nil {
 		job.res <- sttResult{err: err}

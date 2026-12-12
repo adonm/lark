@@ -262,7 +262,7 @@ test("pruneCaptures enforces retention and the byte budget", async () => {
 test("HTTP admin, remote page, SSE, history, stories, captures and revoke", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "lark-http-test-"));
   const db = new LarkDb(join(dir, "lark.db"));
-  db.upsertCompanion({ id: "greg", name: "Greg", form: "an old chameleon", configured: true, voice: "af_heart" });
+  db.upsertCompanion({ id: "greg", name: "Greg", form: "an old chameleon", configured: true, voice: "f2" });
   db.saveStory({
     id: "lantern",
     title: "Lantern",
@@ -402,9 +402,9 @@ test("HTTP admin, remote page, SSE, history, stories, captures and revoke", asyn
     liveText += new TextDecoder().decode(chunk.value);
   }
   const changedAt = Date.now();
-  await router.setVoice("greg", "bm_fable", false);
+  await router.setVoice("greg", "m5", false);
   const deadline = changedAt + 700;
-  while (!liveText.includes('"voice":"bm_fable"') && Date.now() < deadline) {
+  while (!liveText.includes('"voice":"m5"') && Date.now() < deadline) {
     const chunk = await Promise.race([
       liveReader.read(),
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 100)),
@@ -413,7 +413,7 @@ test("HTTP admin, remote page, SSE, history, stories, captures and revoke", asyn
     if (chunk.done) break;
     liveText += new TextDecoder().decode(chunk.value);
   }
-  assert.match(liveText, /"voice":"bm_fable"/);
+  assert.match(liveText, /"voice":"m5"/);
   assert.ok(Date.now() - changedAt < 700, "SSE waited for a polling tick");
   await liveReader.cancel();
 

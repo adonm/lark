@@ -140,7 +140,7 @@ test("/health falls back to the edge while the router has no model state", async
   t.after(async () => {
     await s.http.close();
   });
-  s.edge.health = async () => ({ models: { kokoro: { state: "ready" }, parakeet: { state: "loading" } }, terminals: 1 });
+  s.edge.health = async () => ({ models: { supertonic: { state: "ready" }, parakeet: { state: "loading" } }, terminals: 1 });
   const health = (await (await fetch(`${s.base}/health`)).json()) as Record<string, unknown>;
   assert.equal(health.tts, true);
   assert.equal(health.stt, false);

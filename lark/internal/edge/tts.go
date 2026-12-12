@@ -256,7 +256,7 @@ func (s *ttsStream) run() {
 }
 
 // streamingSynthesizer optionally delivers synthesized samples before the
-// whole utterance is finished. Kokoro implements it; injected test backends
+// whole utterance is finished. Supertonic implements it; injected test backends
 // that only implement Generate take the batch path.
 type streamingSynthesizer interface {
 	GenerateStream(text string, voice audio.Voice, keepGoing func() bool, emit func([]float32) bool) (int, bool)
@@ -279,7 +279,7 @@ func (s *ttsStream) synthesize(scratch *[]float32, text string, emit func([]byte
 	keepGoing := func() bool { return s.ctx.Err() == nil }
 	var buf, all []byte
 	if streamer, ok := tts.(streamingSynthesizer); ok {
-		resampler := audio.NewResampler(audio.KokoroRate)
+		resampler := audio.NewResampler(audio.SupertonicRate)
 		rate, streamed := streamer.GenerateStream(text, s.voice, keepGoing, func(raw []float32) bool {
 			buf = resampler.Push(buf[:0], raw)
 			if len(buf) == 0 {
@@ -299,7 +299,7 @@ func (s *ttsStream) synthesize(scratch *[]float32, text string, emit func([]byte
 					return nil
 				}
 			}
-			if rate != audio.KokoroRate || len(all) == 0 {
+			if rate != audio.SupertonicRate || len(all) == 0 {
 				return nil
 			}
 			s.t.cache.Put(key, all, false)

@@ -16,6 +16,7 @@ import type { DcPeerTurn } from "./deltachat.ts";
 import type { RouterDc, RouterEdge, TurnBrain } from "./router.ts";
 import type { SongMatch } from "./song_id.ts";
 import { NOT_CAUGHT_LINE, type TerminalState } from "./router_internal.ts";
+import { DEFAULT_VOICE } from "./router_ui.ts";
 import type { TurnResult } from "./opencode.ts";
 import type { Timer } from "./timers.ts";
 import { DeltaCapture, SpeechStream, sanitizeSpeech } from "./speech.ts";
@@ -120,7 +121,7 @@ export function formatTurnPrompt(ctx: Pick<VoiceContext, "db" | "now">, turn: Tu
   const parts = [
     `now: ${clock.weekdayShort} ${clock.date} ${clock.time} (${clock.timezone})`,
     `form: ${stateValue(turn.companion.form === "" ? "none" : turn.companion.form)}`,
-    `voice: ${stateValue(turn.companion.voice === "" ? "af_heart" : turn.companion.voice)}`,
+    `voice: ${stateValue(turn.companion.voice === "" ? DEFAULT_VOICE : turn.companion.voice)}`,
   ];
   if (!turn.companion.configured) parts.push("setup: pending");
   parts.push(...terminalParts(ctx, turn.state));
@@ -243,7 +244,7 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
     }
     ctx.edge.chime(state.id, "think");
 
-    const voiceId = companion.voice === "" ? "af_heart" : companion.voice;
+    const voiceId = companion.voice === "" ? DEFAULT_VOICE : companion.voice;
     streamId = ctx.nextStream();
     speech = new SpeechStream(ctx.edge, state.id, voiceId, streamId);
     let capture = matching ? speculation.stream : new DeltaCapture();
@@ -662,7 +663,7 @@ export async function speakPhrase(
   const stream = new SpeechStream(
     ctx.edge,
     terminalId,
-    companion?.voice === "" ? "af_heart" : companion?.voice ?? "af_heart",
+    companion?.voice === "" ? DEFAULT_VOICE : companion?.voice ?? DEFAULT_VOICE,
     streamId,
   );
   state.audioStreamId = streamId;

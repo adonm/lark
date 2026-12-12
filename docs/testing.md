@@ -72,7 +72,7 @@ the full shell and hygiene passes. Run the full gate before push.
 - `LARK_PARAKEET_NATIVE` reuses a verified native prefix for the Parakeet
   compile phase.
 - `LARK_FAST_BASE` sets the default base for `--fast`.
-- `TTS_MODEL_DIR` pointing at a missing pack makes Kokoro-dependent health
+- `TTS_MODEL_DIR` pointing at a missing pack makes TTS-dependent health
   reports unavailable (CI does this deliberately).
 
 ## CLI inspection

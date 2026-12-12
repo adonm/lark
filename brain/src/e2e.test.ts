@@ -496,7 +496,7 @@ test("real Go edge + Node brain + stub Delta Chat end to end", { timeout: 180_00
   mkdirSync(join(dataDir, "library"), { recursive: true });
   const dbPath = join(dataDir, "lark.db");
   const db = new LarkDb(dbPath);
-  db.upsertCompanion({ id: "greg", name: "Greg", form: "an old chameleon", personality: "dry", voice: "af_heart", configured: true });
+  db.upsertCompanion({ id: "greg", name: "Greg", form: "an old chameleon", personality: "dry", voice: "f2", configured: true });
   db.upsertTerminal({ id: "vocat-e2e", kind: "esp-vocat", companionId: "greg", ip: "127.0.0.1", port: 0, lastSeen: Date.now(), createdAt: new Date().toISOString() });
   db.saveStory({
     id: "lantern",

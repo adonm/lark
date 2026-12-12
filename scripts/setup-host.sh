@@ -14,7 +14,7 @@ pin_gpu=false
 models_only=false
 usage() {
     printf '%s\n' 'Usage: setup-host.sh [--gpu-index INDEX]' \
-        '       setup-host.sh --models-only  # Kokoro and Silero; no service changes' \
+        '       setup-host.sh --models-only  # Supertonic 3, Silero v6.3, and Smart Turn v3.2; no service changes' \
         'The library planner keeps 20% of the data volume free (see lark status and' \
         'lark library --plan); run lark library --download --build to provision it.' \
         'Run vulkaninfo --summary to find the intended Vulkan GPU index.'
@@ -53,33 +53,58 @@ if ! "$models_only"; then
     systemctl --user show-environment >/dev/null
 fi
 
-install_kokoro() (
-    local name=kokoro-multi-lang-v1_0
-    local checksum=60703707bc05ccd48d60e1eb723f38b07d6e474795a0b6a588d7220400e0f7a4
-    local models="$data/tts-models" destination stage archive
+install_supertonic() (
+    local name=supertonic-3-fp32
+    local sherpa_pack=sherpa-onnx-supertonic-3-tts-int8-2026-05-11
+    local sherpa_sha=82fa96f91c4ef8abaae3a14a3f4153facf88bed821d1f7331cec2700f432c427
+    local hf_rev=3cadd1ee6394adea1bd021217a0e650ede09a323
+    local models="$data/tts-models" destination stage archive out
     destination="$models/$name"
-    if [[ -s "$destination/model.onnx" && -s "$destination/voices.bin" && -s "$destination/tokens.txt" &&
-        -s "$destination/espeak-ng-data/phondata" ]]; then
+    if [[ -s "$destination/duration_predictor.onnx" && -s "$destination/text_encoder.onnx" &&
+        -s "$destination/vector_estimator.onnx" && -s "$destination/vocoder.onnx" &&
+        -s "$destination/tts.json" && -s "$destination/unicode_indexer.bin" && -s "$destination/voice.bin" ]]; then
         return 0
     fi
     if [[ -e "$destination" || -L "$destination" ]]; then
-        printf 'Move the incomplete Kokoro model at %s aside before running setup.\n' "$destination" >&2
+        printf 'Move the incomplete Supertonic 3 FP32 model at %s aside before running setup.\n' "$destination" >&2
         return 1
     fi
     mkdir -p -- "$models"
     stage=$(mktemp -d "$models/.$name.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
-    archive="$stage/$name.tar.bz2"
-    if ! download_verified \
-        "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/$name.tar.bz2" \
-        "$archive" "$checksum"; then
-        printf 'Kokoro model archive failed SHA-256 verification.\n' >&2
-        return 1
+    out="$stage/$name"
+    mkdir -p -- "$out"
+    # Extract binary voice styles and unicode indexer from the sherpa-onnx pack,
+    # then pull the unquantized FP32 ONNX weights from Supertone/supertonic-3.
+    if [[ -s "$models/$sherpa_pack/tts.json" && -s "$models/$sherpa_pack/unicode_indexer.bin" && -s "$models/$sherpa_pack/voice.bin" ]]; then
+        cp -- "$models/$sherpa_pack/tts.json" "$models/$sherpa_pack/unicode_indexer.bin" "$models/$sherpa_pack/voice.bin" "$out/"
+    else
+        archive="$stage/$sherpa_pack.tar.bz2"
+        if ! download_verified \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/$sherpa_pack.tar.bz2" \
+            "$archive" "$sherpa_sha"; then
+            printf 'Supertonic 3 metadata archive failed SHA-256 verification.\n' >&2
+            return 1
+        fi
+        tar -xjf "$archive" -C "$stage" "$sherpa_pack/tts.json" "$sherpa_pack/unicode_indexer.bin" "$sherpa_pack/voice.bin"
+        mv -- "$stage/$sherpa_pack/tts.json" "$stage/$sherpa_pack/unicode_indexer.bin" "$stage/$sherpa_pack/voice.bin" "$out/"
     fi
-    tar -xjf "$archive" -C "$stage"
-    mv -nT -- "$stage/$name" "$destination"
+    while IFS='|' read -r file checksum; do
+        if ! download_verified \
+            "https://huggingface.co/Supertone/supertonic-3/resolve/$hf_rev/onnx/$file?download=true" \
+            "$out/$file" "$checksum"; then
+            printf 'Supertonic 3 FP32 %s failed SHA-256 verification.\n' "$file" >&2
+            return 1
+        fi
+    done <<'MODELS'
+duration_predictor.onnx|c3eb91414d5ff8a7a239b7fe9e34e7e2bf8a8140d8375ffb14718b1c639325db
+text_encoder.onnx|c7befd5ea8c3119769e8a6c1486c4edc6a3bc8365c67621c881bbb774b9902ff
+vector_estimator.onnx|883ac868ea0275ef0e991524dc64f16b3c0376efd7c320af6b53f5b780d7c61c
+vocoder.onnx|085de76dd8e8d5836d6ca66826601f615939218f90e519f70ee8a36ed2a4c4ba
+MODELS
+    mv -nT -- "$out" "$destination"
 )
-install_kokoro
+install_supertonic
 
 install_model() (
     local name=$1 url=$2 checksum=$3 label=$4
@@ -98,8 +123,8 @@ install_model() (
 while IFS='|' read -r name url checksum label; do
     install_model "$name" "$url" "$checksum" "$label"
 done <<'EOF'
-silero_vad_v5.onnx|https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad_v5.onnx|6b99cbfd39246b6706f98ec13c7c50c6b299181f2474fa05cbc8046acc274396|Silero v5 model
-smart-turn-v3.2-cpu.onnx|https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-cpu.onnx|2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f|Smart Turn v3.2 model
+silero_vad_v6.3.onnx|https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad.onnx|f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31|Silero v6.3 model
+smart-turn-v3.2-gpu.onnx|https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-gpu.onnx|ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be|Smart Turn v3.2 fp32 model
 EOF
 if "$models_only"; then
     exit 0
@@ -184,6 +209,6 @@ wait_for_services() {
 }
 wait_for_services
 
-printf '%s\n' 'Default voices: Heart (af_heart); Mint uses Fable (bm_fable).'
+printf '%s\n' 'Default voices: Sunny (f2); Story (m5) for storytelling.'
 printf '%s\n' 'lark-edge owns terminals and speech models; lark-brain owns companions, Delta Chat, and OpenCode.'
 printf 'Configure firmware/sdkconfig.local as shown in README.md. The Lark token is in %s.\n' "$env_file"

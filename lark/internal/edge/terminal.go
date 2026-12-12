@@ -703,7 +703,7 @@ func chimeCode(kind string) (byte, bool) {
 func (t *Terminal) voice(id string) audio.Voice {
 	v := audio.ByID(id)
 	if v.ID == "" {
-		v = audio.ByID(audio.HeartVoice)
+		v = audio.ByID(audio.DefaultVoice)
 	}
 	return v
 }

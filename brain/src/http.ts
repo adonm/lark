@@ -7,7 +7,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { extname, join, normalize, sep } from "node:path";
 import type { LarkDb } from "./db.ts";
 import type { EdgeClient, EdgeHit } from "./edge_client.ts";
-import type { Router } from "./router.ts";
+import { DEFAULT_VOICE, type Router } from "./router.ts";
 import { planLibrary } from "./library.ts";
 import { errMessage, slugify } from "./util.ts";
 import { CAPTURE_DEFAULT_SECONDS, type CaptureStore } from "./capture.ts";
@@ -77,7 +77,7 @@ function companionEntry(db: LarkDb, router: Router, id: string): Record<string, 
     name: companion.name,
     form: companion.form,
     personality: companion.personality,
-    voice: companion.voice === "" ? "af_heart" : companion.voice,
+    voice: companion.voice === "" ? DEFAULT_VOICE : companion.voice,
     portrait_id: companion.portraitId,
     dc_account_id: companion.dcAccountId,
     online,
@@ -181,7 +181,7 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
       sendJson(res, 200, {
         ok: true,
         stt: models.parakeet?.state === "ready",
-        tts: models.kokoro?.state === "ready",
+        tts: models.supertonic?.state === "ready",
         opencode: options.opencode ?? true,
         deltachat: options.dc?.ready ?? false,
         smart_turn: models.smart_turn?.state === "ready",
@@ -246,7 +246,7 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
         const form = optionalText(body.form, "form", 80) ?? "";
         const id = slug(name);
         if (db.getCompanion(id) !== undefined) throw fail(409, "A companion with that name exists");
-        db.upsertCompanion({ id, name, form, configured: true, voice: "af_heart" });
+        db.upsertCompanion({ id, name, form, configured: true, voice: DEFAULT_VOICE });
         void options.dc?.syncAccounts().catch(() => undefined);
         sendJson(res, 201, companionEntry(db, router, id));
         return;

@@ -4,19 +4,13 @@ Lark's source code is licensed under the Apache License, Version 2.0
 (see LICENSE). Third-party software and model weights keep their own terms.
 
 Speech:
-* sherpa-onnx and its Go bindings — Apache-2.0; ONNX Runtime — MIT.
+* sherpa-onnx and its Go bindings (v2) — Apache-2.0; ONNX Runtime — MIT.
   https://github.com/k2-fsa/sherpa-onnx
   https://github.com/microsoft/onnxruntime
-* eSpeak NG — GPLv3. The sherpa-onnx-go v1.13.8 native libraries bundle
-  eSpeak NG; the Kokoro package also includes eSpeak NG data. These
-  components are not covered by Lark's Apache-2.0 license. Redistributors
-  must follow the applicable GPL terms for the bundled components.
-  https://github.com/espeak-ng/espeak-ng
-* Kokoro model weights — Apache-2.0. This does not cover accompanying
-  third-party phonemizer data.
-  https://huggingface.co/hexgrad/Kokoro-82M
+* Supertonic 3 TTS model weights and assets — MIT.
+  https://huggingface.co/Supertone/supertonic-3
 * transcribe.cpp, GGML, and Silero VAD — MIT.
-  https://github.com/anomalyco/transcribe.cpp
+  https://github.com/handy-computer/transcribe.cpp
   https://github.com/ggml-org/ggml
   https://github.com/snakers4/silero-vad
 * Smart Turn v3.2 — BSD-2-Clause.
@@ -31,7 +25,7 @@ Speech:
   card labels the conversion CC BY 4.0; NVIDIA lists the NVIDIA Open
   Model License Agreement for the base model. Consult both before
   redistributing the weights.
-  https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/tree/7e948f21b7bdbac698d3318db9d350f1096f3b6c
+  https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/tree/843b1b175ace04f5a89d379c79e2518c0d065b25
   https://huggingface.co/nvidia/parakeet-unified-en-0.6b
 
 Offline content library:

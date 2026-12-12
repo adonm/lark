@@ -65,19 +65,19 @@ func TestReadWAVPCMRejectsOversizedFile(t *testing.T) {
 	}
 }
 
-func TestKokoroCloseSafeWhenNilOrRepeated(t *testing.T) {
-	var nilK *Kokoro
-	nilK.Close()
-	if samples, rate := nilK.Generate("hi", Voice{}, func() bool { return true }); samples != nil || rate != 0 {
-		t.Fatalf("nil Kokoro Generate = (%v, %d)", samples, rate)
+func TestSupertonicCloseSafeWhenNilOrRepeated(t *testing.T) {
+	var nilS *Supertonic
+	nilS.Close()
+	if samples, rate := nilS.Generate("hi", Voice{}, func() bool { return true }); samples != nil || rate != 0 {
+		t.Fatalf("nil Supertonic Generate = (%v, %d)", samples, rate)
 	}
-	k := &Kokoro{}
-	k.Close()
-	k.Close()
-	if samples, rate := k.Generate("hi", Voice{}, func() bool { return true }); samples != nil || rate != 0 {
-		t.Fatalf("closed Kokoro Generate = (%v, %d)", samples, rate)
+	s := &Supertonic{}
+	s.Close()
+	s.Close()
+	if samples, rate := s.Generate("hi", Voice{}, func() bool { return true }); samples != nil || rate != 0 {
+		t.Fatalf("closed Supertonic Generate = (%v, %d)", samples, rate)
 	}
-	if rate, ok := k.GenerateStream("hi", Voice{}, func() bool { return true }, func([]float32) bool { return true }); rate != 0 || ok {
-		t.Fatalf("closed Kokoro GenerateStream = (%d, %v)", rate, ok)
+	if rate, ok := s.GenerateStream("hi", Voice{}, func() bool { return true }, func([]float32) bool { return true }); rate != 0 || ok {
+		t.Fatalf("closed Supertonic GenerateStream = (%d, %v)", rate, ok)
 	}
 }
