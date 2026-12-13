@@ -1,7 +1,6 @@
 #pragma once
 
-// Hand-written envelope, RTP and URL helpers included at the end of the
-// generated proto.h. Message structs and codecs are generated.
+// Envelope, RTP and URL helpers included at the end of proto.h.
 
 static inline void lark_pack_hdr(uint8_t *dst, uint8_t type, uint16_t seq, uint32_t length)
 {
@@ -44,68 +43,62 @@ static inline void lark_rtp_encode(uint8_t *dst, uint8_t pt, uint16_t seq, uint3
     dst[11] = (uint8_t)(ssrc & 0xFF);
 }
 
-static inline bool lark_rtp_decode(const uint8_t *src, size_t len, uint8_t *pt, uint16_t *seq, uint32_t *ts, uint32_t *ssrc)
+static inline bool lark_parse_port(const char *s, size_t len, uint16_t *out)
 {
-    if (!src || len < LARK_RTP_HDR_SIZE || src[0] != LARK_RTP_VERSION_BYTE) return false;
-    if (pt) *pt = src[1] & 0x7F;
-    if (seq) *seq = ((uint16_t)src[2] << 8) | (uint16_t)src[3];
-    if (ts) *ts = ((uint32_t)src[4] << 24) | ((uint32_t)src[5] << 16) | ((uint32_t)src[6] << 8) | (uint32_t)src[7];
-    if (ssrc) *ssrc = ((uint32_t)src[8] << 24) | ((uint32_t)src[9] << 16) | ((uint32_t)src[10] << 8) | (uint32_t)src[11];
+    if (!len) return false;
+    uint32_t v = 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        v = v * 10 + (uint32_t)(s[i] - '0');
+        if (v > 65535) return false;
+    }
+    if (v == 0) return false;
+    *out = (uint16_t)v;
     return true;
 }
 
 static inline bool lark_parse_edge_url(const char *url, char *host_out, size_t host_cap, uint16_t *port_out)
 {
     if (!url || !host_out || !host_cap || !port_out) return false;
-    const char *p = NULL;
-    bool custom_port = false;
+    const char *p = url;
+    bool custom_port = true;
     if (!strncmp(url, "http://", 7)) {
         p = url + 7;
+        custom_port = false;
     } else if (!strncmp(url, "lark://", 7)) {
         p = url + 7;
-        custom_port = true;
-    } else {
-        if (strstr(url, "://")) return false;
-        p = url;
-        custom_port = true;
+    } else if (strstr(url, "://")) {
+        return false;
     }
     size_t auth_len = strcspn(p, "/?#");
-    if (!auth_len) return false;
-    for (size_t i = 0; i < auth_len; ++i) {
-        if (p[i] == '@') return false;
-    }
-    const char *host_start = p;
-    size_t host_len = auth_len;
-    uint16_t port = LARK_DEFAULT_DEVICE_PORT;
+    if (!auth_len || memchr(p, '@', auth_len)) return false;
+
+    const char *host_start = p, *port_str = NULL;
+    size_t host_len = auth_len, port_len = 0;
     if (p[0] == '[') {
         const char *close = memchr(p, ']', auth_len);
         if (!close || close == p + 1) return false;
         host_start = p + 1;
         host_len = (size_t)(close - host_start);
-        const char *after = close + 1;
-        if (after < p + auth_len) {
-            if (*after != ':') return false;
-            const char *port_str = after + 1;
-            size_t plen = (size_t)((p + auth_len) - port_str);
-            if (!plen) return false;
-            char *end = NULL;
-            unsigned long v = strtoul(port_str, &end, 10);
-            if (end != port_str + plen || v == 0 || v > 65535) return false;
-            if (custom_port) port = (uint16_t)v;
+        if (close + 1 < p + auth_len) {
+            if (close[1] != ':') return false;
+            port_str = close + 2;
+            port_len = (size_t)((p + auth_len) - port_str);
         }
     } else {
         const char *colon = memchr(p, ':', auth_len);
         if (colon) {
-            if (memchr(colon + 1, ':', (size_t)((p + auth_len) - (colon + 1)))) return false;
+            port_str = colon + 1;
+            port_len = (size_t)((p + auth_len) - port_str);
+            if (memchr(port_str, ':', port_len)) return false;
             host_len = (size_t)(colon - p);
-            const char *port_str = colon + 1;
-            size_t plen = (size_t)((p + auth_len) - port_str);
-            if (!host_len || !plen) return false;
-            char *end = NULL;
-            unsigned long v = strtoul(port_str, &end, 10);
-            if (end != port_str + plen || v == 0 || v > 65535) return false;
-            if (custom_port) port = (uint16_t)v;
         }
+    }
+    uint16_t port = LARK_DEFAULT_DEVICE_PORT;
+    if (port_str) {
+        uint16_t parsed = 0;
+        if (!lark_parse_port(port_str, port_len, &parsed)) return false;
+        if (custom_port) port = parsed;
     }
     if (!host_len || host_len >= host_cap) return false;
     memcpy(host_out, host_start, host_len);

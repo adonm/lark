@@ -15,6 +15,4 @@ require (
 	github.com/k2-fsa/sherpa-onnx-go-linux/v2 v2.0.4 // indirect
 	github.com/k2-fsa/sherpa-onnx-go-macos/v2 v2.0.4 // indirect
 	github.com/k2-fsa/sherpa-onnx-go-windows/v2 v2.0.4 // indirect
-	golang.org/x/sys v0.51.0 // indirect
-	golang.org/x/text v0.45.0 // indirect
 )

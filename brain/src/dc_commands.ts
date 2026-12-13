@@ -59,6 +59,8 @@ export interface DcCommandOutcome {
   text: string;
 }
 
+const HANDLED: DcCommandOutcome = { handled: true, private: false, text: "" };
+
 export async function runDcCommand(
   ctx: DcCommandContext,
   rpc: DcRpc,
@@ -69,92 +71,58 @@ export async function runDcCommand(
   command: { name: string; arg: string },
   isGroup = false,
 ): Promise<DcCommandOutcome> {
-  const say = async (text: string): Promise<void> => {
+  const reply = async (text: string): Promise<DcCommandOutcome> => {
     await rpc.sendMsg(accountId, chatId, { text });
+    return HANDLED;
   };
   switch (command.name) {
-    case "/say":
-      if (command.arg === "") {
-        await say("Usage: /say <words>");
-        return { handled: true, private: false, text: "" };
-      }
-      {
-        const delivered = await ctx.onSay?.(companion.id, command.arg);
-        await say(delivered === false ? "Device is offline." : "Said it.");
-      }
-      return { handled: true, private: false, text: "" };
+    case "/say": {
+      if (command.arg === "") return reply("Usage: /say <words>");
+      const delivered = await ctx.onSay?.(companion.id, command.arg);
+      return reply(delivered === false ? "Device is offline." : "Said it.");
+    }
     case "/private":
-      if (isGroup) {
-        await say("Use /private in a direct message with me.");
-        return { handled: true, private: false, text: "" };
-      }
-      if (command.arg === "") {
-        await say("Usage: /private <words>");
-        return { handled: true, private: false, text: "" };
-      }
+      if (isGroup) return reply("Use /private in a direct message with me.");
+      if (command.arg === "") return reply("Usage: /private <words>");
       return { handled: false, private: true, text: command.arg };
     case "/help":
-      await say(welcomeText(companion));
-      return { handled: true, private: false, text: "" };
+      return reply(welcomeText(companion));
     case "/remote": {
-      if (isGroup) {
-        await say("Use /remote in a direct message with me.");
-        return { handled: true, private: false, text: "" };
-      }
+      if (isGroup) return reply("Use /remote in a direct message with me.");
       const remote = ctx.remote;
-      if (remote === undefined) {
-        await say("Remote controls unavailable.");
-        return { handled: true, private: false, text: "" };
-      }
+      if (remote === undefined) return reply("Remote controls unavailable.");
       const key = contactKey(contact);
       if (command.arg.toLowerCase() === "off") {
         await remote.revokeContact(companion.id, key);
-        await say("Remote controls off.");
-        return { handled: true, private: false, text: "" };
+        return reply("Remote controls off.");
       }
-      if (command.arg !== "") {
-        await say("Usage: /remote [off]");
-        return { handled: true, private: false, text: "" };
-      }
+      if (command.arg !== "") return reply("Usage: /remote [off]");
       try {
-        const link = await remote.issue(companion.id, key, contactName(contact));
-        await say(link);
+        return await reply(await remote.issue(companion.id, key, contactName(contact)));
       } catch (error) {
-        await say(error instanceof Error ? error.message : "Remote controls unavailable.");
+        return reply(error instanceof Error ? error.message : "Remote controls unavailable.");
       }
-      return { handled: true, private: false, text: "" };
     }
     case "/stories": {
       const stories = ctx.db.listStories();
-      if (stories.length === 0) {
-        await say("No stories yet.");
-      } else {
-        await say(
-          ["Stories:", ...stories.map((s) => `- ${s.title} (${s.id}, ${s.passages} passages)`)].join("\n"),
-        );
-      }
-      return { handled: true, private: false, text: "" };
+      return reply(
+        stories.length === 0
+          ? "No stories yet."
+          : ["Stories:", ...stories.map((s) => `- ${s.title} (${s.id}, ${s.passages} passages)`)].join("\n"),
+      );
     }
     case "/story": {
-      if (command.arg === "") {
-        await say("Usage: /story <name>");
-        return { handled: true, private: false, text: "" };
-      }
+      if (command.arg === "") return reply("Usage: /story <name>");
       const target = command.arg.toLowerCase();
       const story = ctx.db
         .listStories()
         .find((s) => s.id.toLowerCase() === target || s.title.toLowerCase() === target);
-      if (story === undefined) {
-        await say(`I couldn't find a story called “${command.arg}”.`);
-        return { handled: true, private: false, text: "" };
-      }
+      if (story === undefined) return reply(`I couldn't find a story called “${command.arg}”.`);
       await ctx.onStory?.(companion.id, story.id);
-      await say(`Opening “${story.title}”.`);
-      return { handled: true, private: false, text: "" };
+      return reply(`Opening “${story.title}”.`);
     }
     default:
       if (command.name === "") return { handled: false, private: false, text: command.arg };
-      await say("Unknown command. Try /say <words>, /private <words>, /stories, /story <name>, /remote, or /help.");
-      return { handled: true, private: false, text: "" };
+      return reply("Unknown command. Try /say <words>, /private <words>, /stories, /story <name>, /remote, or /help.");
   }
 }

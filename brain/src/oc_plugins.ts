@@ -18,22 +18,16 @@ export function sameModel(a: ModelRef | undefined, b: ModelRef | undefined): boo
 
 export class Speculation {
   readonly sessionID: string;
-  readonly #promise: Promise<void>;
-  #resolve!: () => void;
-  #reject!: (error: Error) => void;
+  readonly #deferred = Promise.withResolvers<void>();
   #settled = false;
   #aborted = false;
   #abortReason: Error | undefined;
 
   constructor(sessionID: string) {
     this.sessionID = sessionID;
-    this.#promise = new Promise<void>((resolvePromise, rejectPromise) => {
-      this.#resolve = resolvePromise;
-      this.#reject = rejectPromise;
-    });
     // Aborting with no mutating tool in flight must not become an unhandled
     // rejection; real waiters still observe it.
-    void this.#promise.catch(() => undefined);
+    void this.#deferred.promise.catch(() => undefined);
   }
 
   get aborted(): boolean {
@@ -47,7 +41,7 @@ export class Speculation {
   promote(): void {
     if (this.#settled) return;
     this.#settled = true;
-    this.#resolve();
+    this.#deferred.resolve();
   }
 
   abort(reason: Error = new SpeculationAbortedError()): void {
@@ -55,13 +49,13 @@ export class Speculation {
     this.#settled = true;
     this.#aborted = true;
     this.#abortReason = reason;
-    this.#reject(reason);
+    this.#deferred.reject(reason);
   }
 
   async wait(signal: AbortSignal | undefined): Promise<void> {
     if (this.#aborted) throw this.#abortReason ?? new SpeculationAbortedError();
     if (signal === undefined) {
-      await this.#promise;
+      await this.#deferred.promise;
       return;
     }
     if (signal.aborted) throw new SpeculationAbortedError("turn cancelled");
@@ -72,7 +66,7 @@ export class Speculation {
         { once: true },
       );
     });
-    await Promise.race([this.#promise, cancelled]);
+    await Promise.race([this.#deferred.promise, cancelled]);
   }
 }
 

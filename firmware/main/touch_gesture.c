@@ -15,7 +15,8 @@ touch_event_t touch_gesture_update(touch_gesture_t *g, bool pressed, uint16_t x,
     }
     if (!g->down) {
         *g = (touch_gesture_t){
-            .down = true, .start_x = x, .start_y = y, .last_x = x, .last_y = y, .sent_x = x, .sent_y = y,
+            .down = true, .start_x = x, .start_y = y, .last_x = x, .last_y = y,
+            .sent_x = x, .sent_y = y, .last_drag_ms = now_ms - DRAG_INTERVAL_MS,
         };
         return (touch_event_t){ TOUCH_PRESS, x, y };
     }

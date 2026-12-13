@@ -1,8 +1,6 @@
 package audio
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -30,15 +28,10 @@ const (
 )
 
 func CheckModel(path string) error {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return errors.New("cannot read Smart Turn v3.2 model; run scripts/setup-host.sh")
-	}
-	sum := sha256.Sum256(raw)
-	if hex.EncodeToString(sum[:]) != smartTurnSHA256 {
-		return errors.New("Smart Turn model does not match the pinned smart-turn-v3.2-gpu.onnx")
-	}
-	return nil
+	return VerifyFileSHA256(path, smartTurnSHA256,
+		"cannot read Smart Turn v3.2 model; run scripts/setup-host.sh",
+		"Smart Turn model does not match the pinned smart-turn-v3.2-gpu.onnx",
+	)
 }
 
 var (
@@ -192,38 +185,54 @@ func (e *Engine) PredictPCM16(pcm []byte) (float32, error) {
 	return e.outData[0], nil
 }
 
+// whisperMelTables holds the immutable FFT/mel lookup tables shared across all
+// whisperMel instances.
+type whisperMelTables struct {
+	hann    [smartTurnNFFT]float64
+	melBank [smartTurnMels * smartTurnBins]float64
+	tw400   [smartTurnNFFT]complex128
+	tw25    [25][25]complex128
+}
+
+var (
+	melTablesOnce sync.Once
+	melTablesVal  whisperMelTables
+)
+
+func getWhisperMelTables() *whisperMelTables {
+	melTablesOnce.Do(func() {
+		for i := range smartTurnNFFT {
+			melTablesVal.hann[i] = 0.5 * (1.0 - math.Cos(2.0*math.Pi*float64(i)/float64(smartTurnNFFT)))
+		}
+		initSlaneyMelBank(melTablesVal.melBank[:], smartTurnMels, smartTurnNFFT, smartTurnSampleRate, 0, 8000)
+		for k := range smartTurnNFFT {
+			ang := -2.0 * math.Pi * float64(k) / float64(smartTurnNFFT)
+			melTablesVal.tw400[k] = cmplx.Rect(1, ang)
+		}
+		for k := range 25 {
+			for n := range 25 {
+				ang := -2.0 * math.Pi * float64(k*n) / 25.0
+				melTablesVal.tw25[k][n] = cmplx.Rect(1, ang)
+			}
+		}
+	})
+	return &melTablesVal
+}
+
 // whisperMel computes Whisper-style 80-bin log-mel spectrograms for 8 s of 16 kHz audio
 // with zero heap allocations per call.
 type whisperMel struct {
-	wave    [smartTurnSamples]float64
-	padded  [smartTurnSamples + 2*smartTurnPad]float64
-	hann    [smartTurnNFFT]float64
-	melBank [smartTurnMels * smartTurnBins]float64
-	frame   [smartTurnNFFT]float64
-	power   [smartTurnBins]float64
-	tw400   [smartTurnNFFT]complex128
-	tw25    [25][25]complex128
-	fft16   [16]complex128
-	grid    [25][16]complex128
+	wave   [smartTurnSamples]float64
+	padded [smartTurnSamples + 2*smartTurnPad]float64
+	frame  [smartTurnNFFT]float64
+	power  [smartTurnBins]float64
+	fft16  [16]complex128
+	grid   [25][16]complex128
 }
 
 func newWhisperMel() *whisperMel {
-	m := &whisperMel{}
-	for i := range smartTurnNFFT {
-		m.hann[i] = 0.5 * (1.0 - math.Cos(2.0*math.Pi*float64(i)/float64(smartTurnNFFT)))
-	}
-	initSlaneyMelBank(m.melBank[:], smartTurnMels, smartTurnNFFT, smartTurnSampleRate, 0, 8000)
-	for k := range smartTurnNFFT {
-		ang := -2.0 * math.Pi * float64(k) / float64(smartTurnNFFT)
-		m.tw400[k] = cmplx.Rect(1, ang)
-	}
-	for k := range 25 {
-		for n := range 25 {
-			ang := -2.0 * math.Pi * float64(k*n) / 25.0
-			m.tw25[k][n] = cmplx.Rect(1, ang)
-		}
-	}
-	return m
+	getWhisperMelTables()
+	return &whisperMel{}
 }
 
 func hzToMelSlaney(hz float64) float64 {
@@ -320,16 +329,17 @@ func (m *whisperMel) extractPCM16(pcm []byte, out []float32) {
 		m.padded[smartTurnPad+smartTurnSamples+i] = m.wave[smartTurnSamples-2-i]
 	}
 
+	tbl := getWhisperMelTables()
 	maxLog := -math.MaxFloat64
 	// Compute 800 frames of 80 mel bins.
 	for t := range smartTurnFrames {
 		start := t * smartTurnHop
 		for i := range smartTurnNFFT {
-			m.frame[i] = m.padded[start+i] * m.hann[i]
+			m.frame[i] = m.padded[start+i] * tbl.hann[i]
 		}
-		m.fft400Power()
+		m.fft400Power(tbl)
 		for mel := range smartTurnMels {
-			row := m.melBank[mel*smartTurnBins : (mel+1)*smartTurnBins]
+			row := tbl.melBank[mel*smartTurnBins : (mel+1)*smartTurnBins]
 			var energy float64
 			for k := range smartTurnBins {
 				energy += row[k] * m.power[k]
@@ -355,7 +365,7 @@ func (m *whisperMel) extractPCM16(pcm []byte, out []float32) {
 }
 
 // fft400Power computes |DFT(m.frame)|^2 for bins 0..200 using 16x25 Cooley-Tukey FFT.
-func (m *whisperMel) fft400Power() {
+func (m *whisperMel) fft400Power(tbl *whisperMelTables) {
 	// N = 400 = N1 * N2 with N1 = 16, N2 = 25.
 	// Step 1: 16-point DFT along n1 (strided by 25).
 	for n2 := range 25 {
@@ -365,7 +375,7 @@ func (m *whisperMel) fft400Power() {
 		fft16InPlace(&m.fft16)
 		for k1 := range 16 {
 			// Multiply by twiddle W_400^(k1 * n2)
-			tw := m.tw400[(k1*n2)%400]
+			tw := tbl.tw400[(k1*n2)%400]
 			m.grid[n2][k1] = m.fft16[k1] * tw
 		}
 	}
@@ -378,7 +388,7 @@ func (m *whisperMel) fft400Power() {
 				continue
 			}
 			var acc complex128
-			twRow := &m.tw25[k2]
+			twRow := &tbl.tw25[k2]
 			for n2 := range 25 {
 				acc += m.grid[n2][k1] * twRow[n2]
 			}

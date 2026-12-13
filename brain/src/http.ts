@@ -2,10 +2,10 @@
 // and the scoped /remote page. No web framework: explicit method/path switches,
 // strict JSON decoding, timing-safe admin auth and one SSE stream per remote
 // page keep the surface small and auditable.
-import { createReadStream, existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { extname, join, normalize, sep } from "node:path";
-import type { LarkDb } from "./db.ts";
+import type { LarkDb, Terminal } from "./db.ts";
 import type { EdgeClient, EdgeHit } from "./edge_client.ts";
 import { DEFAULT_VOICE, type Router } from "./router.ts";
 import { planLibrary } from "./library.ts";
@@ -22,10 +22,12 @@ import {
   fail,
   integer,
   optionalText,
+  parseModelPatch,
   readJson,
   sendError,
   sendJson,
   serveCachedAsset,
+  streamFile,
   text,
   tokenMatches,
   type CachedAsset,
@@ -224,17 +226,7 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
         return;
       }
       if (method === "PATCH" || method === "PUT") {
-        const body = await readJson(req);
-        const reset = body.reset === undefined ? false : boolean(body.reset, "reset");
-        const patch: Partial<ModelSpecs> & { reset?: boolean } = reset ? { reset: true } : {};
-        if (!reset) {
-          if (body.primary !== undefined) patch.primary = text(body.primary, "primary", 160);
-          if (body.fallback !== undefined) patch.fallback = text(body.fallback, "fallback", 160);
-          if (body.deep !== undefined) patch.deep = text(body.deep, "deep", 160);
-          if (patch.primary === undefined && patch.fallback === undefined && patch.deep === undefined) {
-            throw fail(400, "Provide primary, fallback, deep, or reset: true");
-          }
-        }
+        const patch = parseModelPatch(await readJson(req));
         try {
           sendJson(res, 200, options.models.set(patch));
         } catch (error) {
@@ -319,14 +311,24 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
         }
         return;
       }
+      const attach = async (id: string, rawCompanionId: unknown, row: Terminal | undefined): Promise<void> => {
+        const companion = companionId(text(rawCompanionId, "companion_id", 64));
+        if (db.getCompanion(companion) === undefined) throw fail(404, "Companion not found");
+        db.upsertTerminal({
+          id,
+          kind: row?.kind ?? "terminal",
+          companionId: companion,
+          ip: row?.ip ?? "",
+          port: row?.port ?? 0,
+          lastSeen: row?.lastSeen ?? Date.now(),
+          createdAt: row?.createdAt ?? new Date().toISOString(),
+        });
+        await router.attachTerminal(id, companion);
+      };
       if (rest.endsWith("/attach") && method === "POST") {
         const id = rest.slice(0, -"/attach".length);
         const body = await readJson(req);
-        const companion = companionId(text(body.companion_id, "companion_id", 64));
-        if (db.getCompanion(companion) === undefined) throw fail(404, "Companion not found");
-        const row = db.getTerminal(id);
-        db.upsertTerminal({ id, kind: row?.kind ?? "terminal", companionId: companion, ip: row?.ip ?? "", port: row?.port ?? 0, lastSeen: row?.lastSeen ?? Date.now(), createdAt: row?.createdAt ?? new Date().toISOString() });
-        await router.attachTerminal(id, companion);
+        await attach(id, body.companion_id, db.getTerminal(id));
         sendJson(res, 200, terminalEntry(db, router, id));
         return;
       }
@@ -356,12 +358,7 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
         const row = db.getTerminal(id);
         if (body.volume !== undefined) router.setVolume(id, integer(body.volume, "volume"));
         if (row === undefined && body.companion_id === undefined) throw fail(404, "Terminal not found");
-        if (body.companion_id !== undefined) {
-          const companion = companionId(text(body.companion_id, "companion_id", 64));
-          if (db.getCompanion(companion) === undefined) throw fail(404, "Companion not found");
-          db.upsertTerminal({ id, kind: row?.kind ?? "terminal", companionId: companion, ip: row?.ip ?? "", port: row?.port ?? 0, lastSeen: row?.lastSeen ?? Date.now(), createdAt: row?.createdAt ?? new Date().toISOString() });
-          await router.attachTerminal(id, companion);
-        }
+        if (body.companion_id !== undefined) await attach(id, body.companion_id, row);
         sendJson(res, 200, terminalEntry(db, router, id));
         return;
       }
@@ -413,18 +410,7 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
     const info = statSync(realFile);
     if (!info.isFile()) throw fail(404, "Not found");
     const kind = extname(realFile) === ".json" ? "application/json; charset=utf-8" : "application/octet-stream";
-    res.writeHead(200, {
-      "content-type": kind,
-      "content-length": String(info.size),
-      "x-content-type-options": "nosniff",
-    });
-    await new Promise<void>((resolveStream, rejectStream) => {
-      const stream = createReadStream(realFile);
-      stream.on("error", rejectStream);
-      res.on("finish", resolveStream);
-      res.on("close", resolveStream);
-      stream.pipe(res);
-    });
+    await streamFile(res, realFile, info.size, kind);
   }
 
   await new Promise<void>((resolveListen, rejectListen) => {

@@ -32,7 +32,6 @@ export interface RuntimeConfig {
   edgeSock: string;
   relay: string;
   dcBin: string | undefined;
-  disableDc: boolean;
   llmBaseURL: string | undefined;
   llmModel: string;
   modelPrimary?: string;
@@ -108,7 +107,6 @@ export function configFromEnv(): RuntimeConfig {
     edgeSock: env("LARK_EDGE_SOCK", join(dataDir, "edge.sock")),
     relay: env("LARK_CHATMAIL_RELAY", "nine.testrun.org"),
     dcBin: bool("LARK_DISABLE_DC") ? undefined : dcBin,
-    disableDc: bool("LARK_DISABLE_DC"),
     llmBaseURL: env("LARK_LLM_BASE_URL") || undefined,
     llmModel: env("LARK_LLM_MODEL", "mock"),
     ...(env("LARK_MODEL_PRIMARY") === "" ? {} : { modelPrimary: env("LARK_MODEL_PRIMARY") }),
@@ -128,9 +126,16 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
   mkdirSync(config.opencodeDataDir, { recursive: true, mode: 0o700 });
   const db = new LarkDb(config.dbPath);
   const library = new Library(config.libraryDir);
+  const edge = new EdgeClient({
+    socketPath: config.edgeSock,
+    log: (line) => log(line),
+  });
   let router: Router | undefined;
-  let edgeRef: EdgeClient | undefined;
   let portraitsRef: PortraitManager | undefined;
+  const requireRouter = (): Router => {
+    if (router === undefined) throw new Error("router is not ready");
+    return router;
+  };
 
   const timers = new TimerScheduler(db, {
     onChange: () => {
@@ -145,7 +150,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       }
       if (timer.chime !== "") {
         log(`timer ${timer.id} chime ${timer.chime}`);
-        edgeRef?.chime(terminal, timer.chime);
+        edge.chime(terminal, timer.chime);
       }
       if (timer.notes.length > 0) {
         const tune = timer.notes.map((note) => ({ note, beats: 0.5 }));
@@ -167,26 +172,11 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       : { id: "larkmock", baseURL: config.llmBaseURL, models: [config.llmModel] };
   const modelSpec = provider === undefined ? undefined : `larkmock/${config.llmModel}`;
   const audio: AudioOps = {
-    metronome: async (companionId, bpm, beats, durationS) => {
-      if (router === undefined) throw new Error("router is not ready");
-      return await router.audioMetronome(companionId, bpm, beats, durationS);
-    },
-    tune: async (companionId, tempo, style, notes, title) => {
-      if (router === undefined) throw new Error("router is not ready");
-      return await router.audioTune(companionId, tempo, style, notes, title);
-    },
-    ambient: async (companionId, kind, durationS, sleepDim) => {
-      if (router === undefined) throw new Error("router is not ready");
-      return await router.audioAmbient(companionId, kind, durationS, sleepDim);
-    },
-    identify: async (companionId, seconds) => {
-      if (router === undefined) throw new Error("router is not ready");
-      return await router.audioIdentify(companionId, seconds);
-    },
-    stop: async (companionId) => {
-      if (router === undefined) throw new Error("router is not ready");
-      return await router.audioStop(companionId);
-    },
+    metronome: (companionId, bpm, beats, durationS) => requireRouter().audioMetronome(companionId, bpm, beats, durationS),
+    tune: (companionId, tempo, style, notes, title) => requireRouter().audioTune(companionId, tempo, style, notes, title),
+    ambient: (companionId, kind, durationS, sleepDim) => requireRouter().audioAmbient(companionId, kind, durationS, sleepDim),
+    identify: (companionId, seconds) => requireRouter().audioIdentify(companionId, seconds),
+    stop: (companionId) => requireRouter().audioStop(companionId),
   };
   const envModels = {
     ...(config.modelPrimary === undefined ? {} : { primary: config.modelPrimary }),
@@ -239,23 +229,16 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     },
   });
 
-  const edge = new EdgeClient({
-    socketPath: config.edgeSock,
-    log: (line) => log(line),
-  });
-  edgeRef = edge;
-
-  let routerRef: Router | undefined;
   const portraits = new PortraitManager({
     db,
     edge,
     dataDir: config.dataDir,
     log,
     onReady: async (companionId) => {
-      await routerRef?.refreshCompanion(companionId);
+      await router?.refreshCompanion(companionId);
     },
     announce: async (companionId, text) => {
-      await routerRef?.sayNow(companionId, text);
+      await router?.sayNow(companionId, text);
     },
   });
   portraitsRef = portraits;
@@ -268,7 +251,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
   });
 
   const dc =
-    config.disableDc || config.dcBin === undefined
+    config.dcBin === undefined
       ? undefined
       : new DcService({
           db,
@@ -278,15 +261,10 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
           accountsDir: join(config.dataDir, "deltachat"),
           log,
           remote,
-          onTurn: async (turn) => {
-            if (routerRef === undefined) return undefined;
-            return await routerRef.notifyDcTurn(turn);
-          },
-          onSay: async (companionId, text) => {
-            return (await routerRef?.sayNow(companionId, text)) ?? false;
-          },
+          onTurn: async (turn) => await router?.notifyDcTurn(turn),
+          onSay: async (companionId, text) => (await router?.sayNow(companionId, text)) ?? false,
           onStory: async (companionId, storyId) => {
-            await routerRef?.openStory(companionId, storyId, false);
+            await router?.openStory(companionId, storyId, false);
           },
         });
 
@@ -294,20 +272,18 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     db,
     edge,
     brain,
-    dataDir: config.dataDir,
     portraits,
     identifySong: (wavPath) => identifySong(wavPath),
     ...(dc === undefined ? {} : { dc }),
     log,
   });
-  routerRef = router;
   timers.start();
 
   const captures = new CaptureStore({
     dir: join(config.dataDir, "debug"),
     edge,
-    terminalForCompanion: (companionId) => routerRef?.terminalForCompanion(companionId),
-    companionForTerminal: (terminalId) => routerRef?.companionForTerminal(terminalId)?.id,
+    terminalForCompanion: (companionId) => router?.terminalForCompanion(companionId),
+    companionForTerminal: (terminalId) => router?.companionForTerminal(terminalId)?.id,
     log,
   });
 
@@ -323,6 +299,31 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
   }
 
   let http: RunningHttp | undefined;
+  let closed = false;
+  // Reverse startup order; a failing closer must not strand the rest.
+  const closers: Array<() => Promise<void> | void> = [
+    () => http?.close(),
+    () => timers.stop(),
+    () => dc?.close(),
+    () => router?.close(),
+    () => edge.close(),
+    () => brain.close(),
+    () => remote.close(),
+    () => library.close(),
+    () => db.close(),
+  ];
+  const close = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    for (const stop of closers) {
+      try {
+        await stop();
+      } catch (error) {
+        log(`close: ${errMessage(error)}`);
+      }
+    }
+  };
+
   try {
     http = await startHttp({
       host: config.host,
@@ -344,28 +345,10 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       },
     });
   } catch (error) {
-    timers.stop();
-    await dc?.close().catch(() => undefined);
-    await remote.close().catch(() => undefined);
-    await brain.close().catch(() => undefined);
-    void edge.close();
-    db.close();
-    library.close();
+    await close();
     throw error;
   }
 
-  let closed = false;
-  // Reverse startup order; a failing closer must not strand the rest.
-  const closers: Array<() => Promise<void> | void> = [
-    () => http?.close(),
-    () => dc?.close(),
-    () => router?.close(),
-    () => edge.close(),
-    () => brain.close(),
-    () => remote.close(),
-    () => library.close(),
-    () => db.close(),
-  ];
   return {
     config,
     db,
@@ -377,17 +360,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     remote,
     captures,
     http,
-    async close() {
-      if (closed) return;
-      closed = true;
-      for (const close of closers) {
-        try {
-          await close();
-        } catch (error) {
-          log(`close: ${errMessage(error)}`);
-        }
-      }
-    },
+    close,
   };
 }
 

@@ -43,6 +43,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"lark/internal/audio"
@@ -129,9 +130,7 @@ type ipcServer struct {
 	e      *Edge
 	path   string
 	ln     net.Listener
-	mu     sync.Mutex
-	conns  map[*ipcClient]struct{}
-	closed bool
+	closed atomic.Bool
 	wg     sync.WaitGroup
 }
 
@@ -155,7 +154,7 @@ func newIPCServer(e *Edge, path string) (*ipcServer, error) {
 		_ = ln.Close()
 		return nil, err
 	}
-	return &ipcServer{e: e, path: path, ln: ln, conns: make(map[*ipcClient]struct{})}, nil
+	return &ipcServer{e: e, path: path, ln: ln}, nil
 }
 
 func (s *ipcServer) start() {
@@ -164,17 +163,10 @@ func (s *ipcServer) start() {
 }
 
 func (s *ipcServer) close() {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	if s.closed.Swap(true) {
 		return
 	}
-	s.closed = true
-	conns := make([]*ipcClient, 0, len(s.conns))
-	for c := range s.conns {
-		conns = append(conns, c)
-	}
-	s.mu.Unlock()
+	conns := s.e.closeBrains()
 	_ = s.ln.Close()
 	for _, c := range conns {
 		c.close()
@@ -188,25 +180,16 @@ func (s *ipcServer) accept() {
 	for {
 		conn, err := s.ln.Accept()
 		if err != nil {
-			s.mu.Lock()
-			closed := s.closed
-			s.mu.Unlock()
-			if closed {
+			if s.closed.Load() {
 				return
 			}
 			continue
 		}
 		c := &ipcClient{e: s.e, conn: conn, out: make(chan []byte, 256), done: make(chan struct{})}
-		s.mu.Lock()
-		if s.closed {
-			s.mu.Unlock()
+		if !s.e.addBrain(c) {
 			_ = conn.Close()
 			return
 		}
-		s.conns[c] = struct{}{}
-		s.mu.Unlock()
-
-		s.e.addBrain(c)
 		s.e.snapshot(c)
 		c.write.Add(1)
 		go s.writer(c)
@@ -251,9 +234,6 @@ func (s *ipcServer) reader(c *ipcClient) {
 		s.e.removeBrain(c)
 		c.close()
 		c.write.Wait()
-		s.mu.Lock()
-		delete(s.conns, c)
-		s.mu.Unlock()
 	}()
 	dec := json.NewDecoder(bufio.NewReader(c.conn))
 	dec.UseNumber()
@@ -307,7 +287,7 @@ func (e *Edge) handleCommand(c *ipcClient, cmd ipcCommand) {
 				c.fail(cmd.ID, err)
 				return
 			}
-			c.reply(cmd.ID, map[string]any{"ok": true, "path": path})
+			c.reply(cmd.ID, map[string]any{"path": path})
 		})
 	case "portrait.normalize":
 		e.runIPCAsync(func() {
@@ -317,11 +297,22 @@ func (e *Edge) handleCommand(c *ipcClient, cmd ipcCommand) {
 				return
 			}
 			e.evictAsset(cmd.Dir)
-			c.reply(cmd.ID, map[string]any{"ok": true, "colors": colors})
+			c.reply(cmd.ID, map[string]any{"colors": colors})
 		})
 	default:
 		e.handleTerminalCommand(c, cmd)
 	}
+}
+
+func (e *Edge) startIPCStream(c *ipcClient, cmdID string, streamID uint64, t *Terminal, kind evKind, fill func(*termEvent)) {
+	if streamID == 0 {
+		streamID = e.nextStream()
+	}
+	t.event(kind, func(ev *termEvent) {
+		ev.streamID = streamID
+		fill(ev)
+	})
+	c.reply(cmdID, map[string]any{"stream_id": streamID})
 }
 
 func (e *Edge) handleTerminalCommand(c *ipcClient, cmd ipcCommand) {
@@ -340,10 +331,10 @@ func (e *Edge) handleTerminalCommand(c *ipcClient, cmd ipcCommand) {
 			}
 		}
 		t.event(evRender, func(ev *termEvent) { ev.screen = s })
-		c.reply(cmd.ID, map[string]any{"ok": true})
+		c.reply(cmd.ID, nil)
 	case "terminal.speak_start":
 		t.event(evSpeakStart, func(ev *termEvent) { ev.c = &cmd })
-		c.reply(cmd.ID, map[string]any{"ok": true})
+		c.reply(cmd.ID, nil)
 	case "terminal.speak_chunk":
 		t.event(evSpeakChunk, func(ev *termEvent) { ev.c = &cmd })
 	case "terminal.speak_end":
@@ -354,7 +345,7 @@ func (e *Edge) handleTerminalCommand(c *ipcClient, cmd ipcCommand) {
 		t.event(evPreview, func(ev *termEvent) { ev.c = &cmd })
 	case "terminal.stop_audio":
 		t.event(evStopAudio, nil)
-		c.reply(cmd.ID, map[string]any{"ok": true})
+		c.reply(cmd.ID, nil)
 	case "terminal.chime":
 		t.event(evChime, func(ev *termEvent) { ev.c = &cmd })
 	case "terminal.metronome":
@@ -363,28 +354,17 @@ func (e *Edge) handleTerminalCommand(c *ipcClient, cmd ipcCommand) {
 			c.fail(cmd.ID, err)
 			return
 		}
-		id := cmd.StreamID
-		if id == 0 {
-			id = e.nextStream()
-		}
-		t.event(evMetronome, func(ev *termEvent) { ev.streamID, ev.spec = id, spec })
-		c.reply(cmd.ID, map[string]any{"ok": true, "stream_id": id})
+		e.startIPCStream(c, cmd.ID, cmd.StreamID, t, evMetronome, func(ev *termEvent) { ev.spec = spec })
 	case "terminal.play_tune":
 		spec := audio.TuneSpec{Tempo: cmd.Tempo, Style: cmd.Style, Notes: cmd.Notes}
-		streamID := cmd.StreamID
-		cmdID := cmd.ID
+		streamID, cmdID := cmd.StreamID, cmd.ID
 		e.runIPCAsync(func() {
 			pcm, err := audio.SynthesizeTune(spec)
 			if err != nil {
 				c.fail(cmdID, err)
 				return
 			}
-			id := streamID
-			if id == 0 {
-				id = e.nextStream()
-			}
-			t.event(evPlayTune, func(ev *termEvent) { ev.streamID, ev.data = id, pcm })
-			c.reply(cmdID, map[string]any{"ok": true, "stream_id": id})
+			e.startIPCStream(c, cmdID, streamID, t, evPlayTune, func(ev *termEvent) { ev.data = pcm })
 		})
 	case "terminal.ambient":
 		spec, err := audio.NewAmbientSpec(cmd.Kind, cmd.DurationS)
@@ -392,17 +372,9 @@ func (e *Edge) handleTerminalCommand(c *ipcClient, cmd ipcCommand) {
 			c.fail(cmd.ID, err)
 			return
 		}
-		id := cmd.StreamID
-		if id == 0 {
-			id = e.nextStream()
-		}
-		t.event(evAmbient, func(ev *termEvent) { ev.streamID, ev.ambientSpec = id, spec })
-		c.reply(cmd.ID, map[string]any{"ok": true, "stream_id": id})
+		e.startIPCStream(c, cmd.ID, cmd.StreamID, t, evAmbient, func(ev *termEvent) { ev.ambientSpec = spec })
 	case "terminal.play_wav":
-		wavPath := cmd.Path
-		streamID := cmd.StreamID
-		cmdID := cmd.ID
-		chime := cmd.Kind
+		wavPath, streamID, cmdID, chime := cmd.Path, cmd.StreamID, cmd.ID, cmd.Kind
 		if wavPath == "" {
 			c.fail(cmdID, errors.New("terminal.play_wav needs path"))
 			return
@@ -417,12 +389,7 @@ func (e *Edge) handleTerminalCommand(c *ipcClient, cmd ipcCommand) {
 				chimeCmd := ipcCommand{Kind: chime}
 				t.event(evChime, func(ev *termEvent) { ev.c = &chimeCmd })
 			}
-			id := streamID
-			if id == 0 {
-				id = e.nextStream()
-			}
-			t.event(evPlayTune, func(ev *termEvent) { ev.streamID, ev.data = id, pcm })
-			c.reply(cmdID, map[string]any{"ok": true, "stream_id": id})
+			e.startIPCStream(c, cmdID, streamID, t, evPlayTune, func(ev *termEvent) { ev.data = pcm })
 		})
 	case "terminal.power":
 		t.event(evPower, func(ev *termEvent) { ev.c = &cmd })
@@ -430,10 +397,10 @@ func (e *Edge) handleTerminalCommand(c *ipcClient, cmd ipcCommand) {
 		t.event(evVolume, func(ev *termEvent) { ev.c = &cmd })
 	case "terminal.rec_start":
 		t.event(evRecBegin, func(ev *termEvent) { ev.c = &cmd })
-		c.reply(cmd.ID, map[string]any{"ok": true})
+		c.reply(cmd.ID, nil)
 	case "terminal.rec_cancel":
 		t.event(evRecCancel, nil)
-		c.reply(cmd.ID, map[string]any{"ok": true})
+		c.reply(cmd.ID, nil)
 	case "terminal.hits":
 		reply := make(chan any, 1)
 		t.event(evHits, func(ev *termEvent) { ev.reply = reply })
@@ -461,10 +428,10 @@ func (e *Edge) handleTerminalCommand(c *ipcClient, cmd ipcCommand) {
 			return
 		}
 		t.event(evCaptureStart, func(ev *termEvent) { ev.c = &cmd })
-		c.reply(cmd.ID, map[string]any{"ok": true})
+		c.reply(cmd.ID, nil)
 	case "capture.stop":
 		t.event(evCaptureStop, nil)
-		c.reply(cmd.ID, map[string]any{"ok": true})
+		c.reply(cmd.ID, nil)
 	default:
 		c.fail(cmd.ID, fmt.Errorf("unknown cmd %q", cmd.Cmd))
 	}

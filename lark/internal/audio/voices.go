@@ -11,25 +11,19 @@ type Voice struct {
 	SID  int    `json:"-"`
 }
 
-const (
-	DefaultVoice  = "f2"
-	StoryVoice    = "m5"
-	GentleVoice   = "f5"
-	CalmVoice     = "f1"
-	FriendlyVoice = "m4"
-)
+const DefaultVoice = "f2"
 
 var Catalog = [...]Voice{
-	{DefaultVoice, "Sunny", "en", 1},     // F2: bright, cheerful, lively
-	{StoryVoice, "Story", "en", 9},       // M5: warm, soft-spoken storyteller
-	{GentleVoice, "Gentle", "en", 4},     // F5: kind, gentle, soothing
-	{FriendlyVoice, "Friendly", "en", 8}, // M4: soft, youthful, friendly
-	{CalmVoice, "Calm", "en", 0},         // F1: calm, steady, composed
-	{"f3", "Clear", "en", 2},             // F3: clear, articulate
-	{"f4", "Crisp", "en", 3},             // F4: crisp, confident, expressive
-	{"m1", "Lively", "en", 5},            // M1: lively, upbeat
-	{"m2", "Deep", "en", 6},              // M2: deep, calm, grounded
-	{"m3", "Steady", "en", 7},            // M3: polished, trustworthy
+	{DefaultVoice, "Sunny", "en", 1}, // F2: bright, cheerful, lively
+	{"m5", "Story", "en", 9},         // M5: warm, soft-spoken storyteller
+	{"f5", "Gentle", "en", 4},        // F5: kind, gentle, soothing
+	{"m4", "Friendly", "en", 8},      // M4: soft, youthful, friendly
+	{"f1", "Calm", "en", 0},          // F1: calm, steady, composed
+	{"f3", "Clear", "en", 2},         // F3: clear, articulate
+	{"f4", "Crisp", "en", 3},         // F4: crisp, confident, expressive
+	{"m1", "Lively", "en", 5},        // M1: lively, upbeat
+	{"m2", "Deep", "en", 6},          // M2: deep, calm, grounded
+	{"m3", "Steady", "en", 7},        // M3: polished, trustworthy
 }
 
 // ByID returns the catalog entry for id, or the default voice when unknown.

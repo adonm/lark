@@ -66,18 +66,11 @@ func (c *clipCache) Put(key string, pcm []byte, pinned bool) {
 		c.size += len(pcm) - len(e.pcm)
 		e.pcm, e.pinned = pcm, e.pinned || pinned
 		c.order.MoveToFront(el)
-		for c.size > c.max {
-			victim := c.oldestUnpinned()
-			if victim == nil {
-				break
-			}
-			c.remove(victim)
-		}
-		return
+	} else {
+		el = c.order.PushFront(&clipEntry{key: key, pcm: pcm, pinned: pinned})
+		c.items[key] = el
+		c.size += len(pcm)
 	}
-	el := c.order.PushFront(&clipEntry{key: key, pcm: pcm, pinned: pinned})
-	c.items[key] = el
-	c.size += len(pcm)
 	for c.size > c.max {
 		victim := c.oldestUnpinned()
 		if victim == nil {
@@ -115,6 +108,7 @@ type ttsStream struct {
 	t       *Terminal
 	id      uint64
 	voice   audio.Voice
+	pin     bool
 	maxLead time.Duration
 	ctx     context.Context
 	stop    context.CancelFunc
@@ -364,7 +358,7 @@ func (s *ttsStream) synthesize(scratch *[]float32, text string, emit func([]byte
 			if rate != audio.SupertonicRate || len(all) == 0 {
 				return nil
 			}
-			s.t.cache.Put(key, all, false)
+			s.t.cache.Put(key, all, s.pin)
 			return all
 		}
 		if s.ctx.Err() != nil {
@@ -380,7 +374,7 @@ func (s *ttsStream) synthesize(scratch *[]float32, text string, emit func([]byte
 	if err != nil {
 		return nil
 	}
-	s.t.cache.Put(key, pcm, false)
+	s.t.cache.Put(key, pcm, s.pin)
 	if !emit(pcm) {
 		return nil
 	}
@@ -405,10 +399,6 @@ func (t *Terminal) speakStart(ev termEvent) {
 	if ev.c == nil {
 		return
 	}
-	if t.playback.tts != nil {
-		t.playback.tts.cancel()
-		t.playback.tts = nil
-	}
 	voice := t.voice(ev.c.Voice)
 	id := ev.c.StreamID
 	if id == 0 {
@@ -419,6 +409,7 @@ func (t *Terminal) speakStart(ev termEvent) {
 		// Firmware rejects a second stream while a tune/metronome still owns
 		// the single playback channel, and its end would cut that stream
 		// short. Buffer the reply until the channel is acknowledged free.
+		t.cancelDeferredTTS()
 		owner := t.playback.awaitAck
 		if t.playback.pcm != nil {
 			owner = t.playback.pcm.id
@@ -427,77 +418,19 @@ func (t *Terminal) speakStart(ev termEvent) {
 		t.playback.tts = s
 		return
 	}
+	if t.playback.tts != nil || t.playback.awaitAck != 0 || t.playback.heldDone != 0 {
+		t.stopAudio(true)
+	}
 	t.startTTS(s)
 }
 
-func (t *Terminal) playEphemeral(voiceID, text string, pinned bool) {
+func (t *Terminal) speakOnce(voiceID, text string, pin bool) {
 	t.stopAudio(true)
-	voice := t.voice(voiceID)
-	id := t.deps.e.nextStream()
-	if pcm, ok := t.cache.Get(clipKey(voice.ID, text)); ok && len(pcm) > 0 {
-		t.playback.awaitAck = id
-		t.playback.awaitPCM = false
-		t.screen.mode = modeSpeaking
-		t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpStart, AudioID: id}.Encode())
-		for len(pcm) > 0 {
-			n := min(pcmPacket, len(pcm))
-			t.pcm(pcm[:n])
-			pcm = pcm[n:]
-		}
-		t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpEnd, AudioID: id}.Encode())
-		return
-	}
-	s := newTTSStream(t, id, voice)
-	s.started = true
-	t.playback.tts = s
-	t.playback.awaitAck = 0
-	t.playback.awaitPCM = false
-	t.screen.mode = modeSpeaking
-	t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpStart, AudioID: id}.Encode())
-	go func() {
-		completed := false
-		defer func() {
-			close(s.done)
-			if !completed {
-				s.t.event(evTTSStreamDone, func(ev *termEvent) {
-					ev.tts = s
-					ev.aborted = true
-				})
-			}
-		}()
-		var scratch []float32
-		pcm := s.synthesize(&scratch, text, func([]byte) bool { return true })
-		if s.ctx.Err() != nil {
-			return
-		}
-		if len(pcm) > 0 {
-			t.cache.Put(clipKey(voice.ID, text), pcm, pinned)
-			if !s.pendingSend(pcm) {
-				return
-			}
-		}
-		completed = true
-		s.eventDone()
-	}()
-}
-
-func (s *ttsStream) pendingSend(pcm []byte) bool {
-	pacer := ttsPacer{maxLead: s.maxLead}
-	for len(pcm) > 0 {
-		n := min(pcmPacket, len(pcm))
-		if !pacer.wait(s.ctx, n) {
-			return false
-		}
-		if !s.t.pcmBlocking(s.ctx, pcm[:n]) {
-			return false
-		}
-		pcm = pcm[n:]
-	}
-	return true
-}
-
-func (s *ttsStream) eventDone() {
-	s.t.event(evTTSStreamDone, func(ev *termEvent) { ev.tts = s })
+	s := newTTSStream(t, t.deps.e.nextStream(), t.voice(voiceID))
+	s.pin = pin
+	s.push(text)
+	s.endInput()
+	t.startTTS(s)
 }
 
 // pcmStream plays generated PCM (metronome or tune) over the same TTS start /
@@ -509,28 +442,28 @@ type pcmStream struct {
 	ctx  context.Context
 	stop context.CancelFunc
 	done chan struct{}
-	once sync.Once
 }
 
-func (s *pcmStream) cancel() { s.once.Do(s.stop) }
+func (s *pcmStream) cancel() { s.stop() }
 
-func (t *Terminal) startPCMStream(id uint64, produce func(context.Context) <-chan []byte) *pcmStream {
-	if t.playback.tts != nil {
-		t.playback.tts.cancel()
-		t.playback.tts = nil
-	}
-	if t.playback.pcm != nil {
-		t.playback.pcm.cancel()
-		t.playback.pcm = nil
+func (t *Terminal) startPCMStream(id uint64, produce func(context.Context) (<-chan []byte, error)) *pcmStream {
+	if t.playback.tts != nil || t.playback.pcm != nil || t.playback.awaitAck != 0 || t.playback.heldDone != 0 {
+		t.stopAudio(true)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	chunks, err := produce(ctx)
+	if err != nil {
+		closed := make(chan []byte)
+		close(closed)
+		chunks = closed
+	}
 	s := &pcmStream{t: t, id: id, ctx: ctx, stop: cancel, done: make(chan struct{})}
 	t.playback.pcm = s
 	t.playback.awaitAck = 0
 	t.playback.awaitPCM = false
 	t.screen.mode = modeSpeaking
 	t.ordered(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpStart, AudioID: id}.Encode())
-	go s.run(produce(ctx))
+	go s.run(chunks)
 	return s
 }
 
@@ -545,9 +478,7 @@ func (s *pcmStream) run(chunks <-chan []byte) {
 			})
 		}
 	}()
-	const lead = 200 * time.Millisecond
-	started := time.Now()
-	sent := 0
+	pacer := ttsPacer{maxLead: 200 * time.Millisecond}
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -558,53 +489,12 @@ func (s *pcmStream) run(chunks <-chan []byte) {
 				s.t.event(evPCMStreamDone, func(ev *termEvent) { ev.pcmPlay = s })
 				return
 			}
-			target := started.Add(time.Duration(sent) * time.Second / sampleRate)
-			if d := time.Until(target.Add(-lead)); d > 0 {
-				timer := time.NewTimer(d)
-				select {
-				case <-s.ctx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
-				}
-			}
-			if !s.t.pcmBlocking(s.ctx, chunk) {
+			if !pacer.wait(s.ctx, len(chunk)) || !s.t.pcmBlocking(s.ctx, chunk) {
 				s.cancel()
 				return
 			}
-			sent += len(chunk) / 2
 		}
 	}
-}
-
-func (t *Terminal) playMetronome(id uint64, spec audio.MetronomeSpec) {
-	t.startPCMStream(id, func(ctx context.Context) <-chan []byte {
-		chunks, err := audio.MetronomeStream(ctx, spec, 2048)
-		if err != nil {
-			closed := make(chan []byte)
-			close(closed)
-			return closed
-		}
-		return chunks
-	})
-}
-
-func (t *Terminal) playTune(id uint64, pcm []byte) {
-	t.startPCMStream(id, func(ctx context.Context) <-chan []byte {
-		return chunkPCM(ctx, pcm, 2048)
-	})
-}
-
-func (t *Terminal) playAmbient(id uint64, spec audio.AmbientSpec) {
-	t.startPCMStream(id, func(ctx context.Context) <-chan []byte {
-		chunks, err := audio.AmbientStream(ctx, spec, 2048)
-		if err != nil {
-			closed := make(chan []byte)
-			close(closed)
-			return closed
-		}
-		return chunks
-	})
 }
 
 // chunkPCM slices an already-rendered buffer without copying it. The producer
@@ -637,6 +527,45 @@ func (t *Terminal) emitPlaybackDone(id uint64, aborted bool) {
 	})
 }
 
+func (t *Terminal) cancelDeferredTTS() {
+	if t.playback.tts != nil && !t.playback.tts.started {
+		t.playback.tts.cancel()
+		t.playback.tts = nil
+	}
+}
+
+func (t *Terminal) settlePlayback(id uint64, aborted bool) {
+	if t.screen.mode == modeSpeaking {
+		t.screen.mode = modeIdle
+	}
+	if held := t.playback.heldDone; held != 0 {
+		t.playback.heldDone = 0
+		t.emitPlaybackDone(held, aborted || t.playback.heldAborted)
+	}
+	t.emitPlaybackDone(id, aborted)
+}
+
+func (t *Terminal) finishStream(id uint64, isPCM, aborted bool) {
+	if aborted {
+		if isPCM {
+			t.cancelDeferredTTS()
+		}
+		t.settlePlayback(id, true)
+		return
+	}
+	t.playback.awaitAck = id
+	t.playback.awaitPCM = isPCM
+	t.screen.mode = modeSpeaking
+	nc := t.native()
+	if nc == nil || !nc.enqueueOrderedEnd(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpEnd, AudioID: id}.Encode()) {
+		t.playback.awaitAck, t.playback.awaitPCM = 0, false
+		if isPCM {
+			t.cancelDeferredTTS()
+		}
+		t.settlePlayback(id, true)
+	}
+}
+
 func (t *Terminal) handleAck(m proto.ProtoTTSAck) {
 	if t.playback.awaitAck == 0 || m.AudioID != t.playback.awaitAck {
 		// The firmware interrupts a stream that is still open (record start,
@@ -646,14 +575,8 @@ func (t *Terminal) handleAck(m proto.ProtoTTSAck) {
 			t.playback.pcm.cancel()
 			t.playback.pcm = nil
 			t.playback.awaitAck, t.playback.awaitPCM = 0, false
-			if t.playback.tts != nil && !t.playback.tts.started {
-				t.playback.tts.cancel()
-				t.playback.tts = nil
-			}
-			if t.screen.mode == modeSpeaking {
-				t.screen.mode = modeIdle
-			}
-			t.emitPlaybackDone(m.AudioID, true)
+			t.cancelDeferredTTS()
+			t.settlePlayback(m.AudioID, true)
 			return
 		}
 		// A rejected start (or an interrupted stream) still reports its id.
@@ -664,14 +587,7 @@ func (t *Terminal) handleAck(m proto.ProtoTTSAck) {
 			t.playback.tts.cancel()
 			t.playback.tts = nil
 			t.playback.awaitAck, t.playback.awaitPCM = 0, false
-			if t.screen.mode == modeSpeaking {
-				t.screen.mode = modeIdle
-			}
-			if held := t.playback.heldDone; held != 0 {
-				t.playback.heldDone = 0
-				t.emitPlaybackDone(held, true)
-			}
-			t.emitPlaybackDone(m.AudioID, true)
+			t.settlePlayback(m.AudioID, true)
 			return
 		}
 		return
@@ -686,12 +602,8 @@ func (t *Terminal) handleAck(m proto.ProtoTTSAck) {
 			// channel is free. A capture that interrupted it makes the reply
 			// stale; otherwise promote the buffered speech in order.
 			if t.capture.active.Load() != nil {
-				d.cancel()
-				t.playback.tts = nil
-				if t.screen.mode == modeSpeaking {
-					t.screen.mode = modeIdle
-				}
-				t.emitPlaybackDone(id, true)
+				t.cancelDeferredTTS()
+				t.settlePlayback(id, true)
 				return
 			}
 			// Hold this PCM stream's playback.done until the deferred speech
@@ -704,15 +616,7 @@ func (t *Terminal) handleAck(m proto.ProtoTTSAck) {
 		}
 	}
 
-	if t.screen.mode == modeSpeaking {
-		t.screen.mode = modeIdle
-	}
-	if held := t.playback.heldDone; held != 0 {
-		t.playback.heldDone = 0
-		t.logf("tts: stream %d end; releasing pcm %d playback.done", id, held)
-		t.emitPlaybackDone(held, t.playback.heldAborted)
-	}
-	t.emitPlaybackDone(id, m.Aborted != 0)
+	t.settlePlayback(id, m.Aborted != 0)
 }
 
 func (t *Terminal) stopAudio(aborted bool) {
@@ -733,22 +637,18 @@ func (t *Terminal) stopAudio(aborted bool) {
 	id := t.playback.awaitAck
 	t.playback.awaitAck, t.playback.awaitPCM = 0, false
 	t.screen.mode = modeIdle
-	t.drainPlaybackQueue()
-	if ttsID != 0 {
-		t.ctrl(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpStop, AudioID: ttsID}.Encode())
-		t.emitPlaybackDone(ttsID, aborted)
+	if nc := t.native(); nc != nil {
+		nc.drainPCM()
 	}
-	if pcmID != 0 {
-		t.ctrl(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpStop, AudioID: pcmID}.Encode())
-		t.emitPlaybackDone(pcmID, aborted)
+	for _, sid := range []uint64{ttsID, pcmID, id} {
+		if sid != 0 {
+			t.ctrl(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpStop, AudioID: sid}.Encode())
+			t.emitPlaybackDone(sid, aborted)
+		}
 	}
 	// A tune whose ack was already held back still owes the brain its done.
 	if held := t.playback.heldDone; held != 0 {
 		t.playback.heldDone = 0
 		t.emitPlaybackDone(held, aborted)
-	}
-	if id != 0 {
-		t.ctrl(proto.MsgTTSCtrl, proto.ProtoTTSCtrl{Op: proto.TtsOpStop, AudioID: id}.Encode())
-		t.emitPlaybackDone(id, aborted)
 	}
 }

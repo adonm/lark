@@ -4,11 +4,9 @@
 #include <string.h>
 
 #include "board.h"
-#include "esp_app_desc.h"
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_mac.h"
-#include "esp_netif_sntp.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "sdkconfig.h"
@@ -18,19 +16,9 @@ static const char *TAG = "wifi";
 static esp_netif_t *sta;
 static esp_timer_handle_t retry_timer;
 static wifi_state_cb_t state_cb;
-static bool sntp_started;
 
 char device_id[13];
 char device_mac[18];
-
-const char *wifi_character(void)
-{
-#ifdef LARK_BOX3
-    return "BOX-3";
-#else
-    return "Lark";
-#endif
-}
 
 esp_err_t wifi_init_identity(void)
 {
@@ -86,24 +74,15 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGW(TAG, "Disconnected (reason=%u); reconnecting", event->reason);
         atomic_fetch_add_explicit(&telemetry_io.wifi_disconnects, 1, memory_order_relaxed);
         atomic_store_explicit(&telemetry_io.last_wifi_reason, (int)event->reason, memory_order_relaxed);
-        state_cb(false, NULL);
+        state_cb(false);
         schedule_retry();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
         ESP_LOGW(TAG, "STA lost IP");
-        state_cb(false, NULL);
+        state_cb(false);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *event = data;
-        char ip[WIFI_IP_LEN];
-        snprintf(ip, sizeof(ip), IPSTR, IP2STR(&event->ip_info.ip));
-        ESP_LOGI(TAG, "STA IP %s", ip);
-        if (!sntp_started) {
-            esp_err_t err = esp_netif_sntp_start();
-            sntp_started = (err == ESP_OK);
-            if (err != ESP_OK) {
-                ESP_LOGW(TAG, "SNTP start: %s", esp_err_to_name(err));
-            }
-        }
-        state_cb(true, ip);
+        ESP_LOGI(TAG, "STA IP " IPSTR, IP2STR(&event->ip_info.ip));
+        state_cb(true);
     }
 }
 
@@ -116,9 +95,6 @@ esp_err_t wifi_start(wifi_state_cb_t on_state)
     ESP_RETURN_ON_FALSE(sta, ESP_ERR_NO_MEM, TAG, "Create STA netif");
     ESP_RETURN_ON_ERROR(esp_netif_set_hostname(sta, device_id), TAG, "Set DHCP hostname");
 
-    esp_sntp_config_t sntp = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
-    sntp.start = false;
-    ESP_RETURN_ON_ERROR(esp_netif_sntp_init(&sntp), TAG, "Init SNTP");
     const esp_timer_create_args_t timer = { .callback = connect, .name = "wifi_retry" };
     ESP_RETURN_ON_ERROR(esp_timer_create(&timer, &retry_timer), TAG, "Create retry timer");
 

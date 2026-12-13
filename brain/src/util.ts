@@ -28,7 +28,7 @@ export function humanBytes(bytes: number): string {
 
 const WEEKDAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"] as const;
 
-function pad2(value: number): string {
+export function pad2(value: number): string {
   return String(value).padStart(2, "0");
 }
 
@@ -80,4 +80,66 @@ export function slugify(text: string, options: SlugOptions = {}): string {
     if (slug.length >= max) break;
   }
   return slug.replace(/^-+|-+$/g, "") || options.fallback || "story";
+}
+
+/** Serializes async operations per key, removing settled entries so the map never grows unbounded. */
+export class KeyedLock<K = string> {
+  readonly #tails = new Map<K, Promise<void>>();
+
+  async acquire(key: K): Promise<() => void> {
+    const prev = this.#tails.get(key) ?? Promise.resolve();
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.#tails.set(key, promise);
+    await prev;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (this.#tails.get(key) === promise) this.#tails.delete(key);
+      resolve();
+    };
+  }
+
+  async run<T>(key: K, fn: () => Promise<T>): Promise<T> {
+    const release = await this.acquire(key);
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  get size(): number {
+    return this.#tails.size;
+  }
+}
+
+/** Simple fault-tolerant pub/sub listener set. */
+export class Notifier {
+  readonly #listeners = new Set<() => void>();
+
+  subscribe(listener: () => void): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  notify(): void {
+    for (const listener of [...this.#listeners]) {
+      try {
+        listener();
+      } catch {
+        // A broken listener must not break the mutation that notified it.
+      }
+    }
+  }
+
+  clear(): void {
+    this.#listeners.clear();
+  }
+
+  get size(): number {
+    return this.#listeners.size;
+  }
 }

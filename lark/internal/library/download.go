@@ -19,9 +19,174 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
+
+var segmentRetryBackoff = 2 * time.Second
+
+func httpDo(ctx context.Context, client *http.Client, method, url, rangeHdr string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+	if rangeHdr != "" {
+		req.Header.Set("Range", rangeHdr)
+	}
+	return client.Do(req)
+}
+
+func logProgress(out io.Writer, name string, pos, total, delta int64, started time.Time) {
+	rate := float64(delta) / max(0.001, time.Since(started).Seconds()) / 1e6
+	if total > 0 {
+		libraryLog(out, "%s: %s/%s (%.1f%%, %.1f MB/s)", name, humanBytes(pos), humanBytes(total), 100*float64(pos)/float64(total), rate)
+	} else {
+		libraryLog(out, "%s: %s (%.1f MB/s)", name, humanBytes(pos), rate)
+	}
+}
+
+type rangeOpts struct {
+	start, end int64 // inclusive range; end < 0 for open-ended ("bytes=offset-")
+	maxRetries int   // total attempts on failure (<=1 means single attempt)
+	require206 bool  // require HTTP 206 Partial Content (fixed segments)
+	onBytes    func(pos, delta, total int64)
+}
+
+// fetchRange downloads a byte range (or full file when end < 0) to dest with
+// resumption, bounded retry backoff, and 0-byte stall detection.
+func fetchRange(ctx context.Context, client *http.Client, url, dest string, opts rangeOpts) error {
+	maxAttempts := max(1, opts.maxRetries)
+	offset := opts.start
+	if info, err := os.Stat(dest); err == nil {
+		if opts.end >= 0 && info.Size() > opts.end-opts.start+1 {
+			_ = os.Remove(dest)
+		} else {
+			offset = opts.start + info.Size()
+		}
+	}
+	if opts.end >= 0 && offset > opts.end {
+		return nil
+	}
+	buf := make([]byte, 1<<20)
+	attempts := 0
+	retry := func(cause error) error {
+		attempts++
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if attempts >= maxAttempts {
+			return cause
+		}
+		timer := time.NewTimer(time.Duration(attempts) * segmentRetryBackoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+	for {
+		var rangeHdr string
+		if opts.end >= 0 {
+			rangeHdr = fmt.Sprintf("bytes=%d-%d", offset, opts.end)
+		} else if offset > 0 {
+			rangeHdr = fmt.Sprintf("bytes=%d-", offset)
+		}
+		res, err := httpDo(ctx, client, http.MethodGet, url, rangeHdr)
+		if err != nil {
+			if err = retry(err); err != nil {
+				return err
+			}
+			continue
+		}
+		if !opts.require206 && res.StatusCode == http.StatusNotFound {
+			res.Body.Close()
+			return fmt.Errorf("not available")
+		}
+		if !opts.require206 && res.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			res.Body.Close()
+			_ = os.Remove(dest)
+			offset = opts.start
+			if err = retry(fmt.Errorf("%s: range rejected; restarting", url)); err != nil {
+				return err
+			}
+			continue
+		}
+		if res.StatusCode != http.StatusPartialContent && (opts.require206 || res.StatusCode != http.StatusOK) {
+			res.Body.Close()
+			if err = retry(fmt.Errorf("%s: HTTP %d", filepath.Base(dest), res.StatusCode)); err != nil {
+				return err
+			}
+			continue
+		}
+		if res.StatusCode == http.StatusOK {
+			offset = opts.start
+		}
+		flags := os.O_CREATE | os.O_WRONLY | os.O_APPEND
+		if offset == opts.start {
+			flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+		}
+		file, err := os.OpenFile(dest, flags, 0o600)
+		if err != nil {
+			res.Body.Close()
+			return err
+		}
+		total := res.ContentLength
+		if total > 0 {
+			total += offset
+		}
+		var progress int64
+		var readErr error
+		for opts.end < 0 || offset <= opts.end {
+			chunk := buf
+			if opts.end >= 0 && int64(len(chunk)) > opts.end-offset+1 {
+				chunk = buf[:opts.end-offset+1]
+			}
+			n, rerr := res.Body.Read(chunk)
+			if n > 0 {
+				if _, werr := file.Write(chunk[:n]); werr != nil {
+					file.Close()
+					res.Body.Close()
+					return werr
+				}
+				offset += int64(n)
+				progress += int64(n)
+				if opts.onBytes != nil {
+					opts.onBytes(offset, int64(n), total)
+				}
+			}
+			if rerr != nil {
+				if rerr != io.EOF {
+					readErr = rerr
+				}
+				break
+			}
+		}
+		res.Body.Close()
+		if progress > 0 {
+			attempts = 0
+		}
+		if readErr != nil {
+			file.Close()
+			if err = retry(readErr); err != nil {
+				return err
+			}
+			continue
+		}
+		if opts.end < 0 || offset > opts.end {
+			return errors.Join(file.Sync(), file.Close())
+		}
+		file.Close()
+		if progress == 0 {
+			if err = retry(fmt.Errorf("segment %s: stalled 206 at offset %d", filepath.Base(dest), offset)); err != nil {
+				return err
+			}
+		}
+	}
+}
 
 // downloadFile resumes a partial destination and verifies it. The expected
 // checksum is the hex digest of hashName ("sha1" or "sha256"); empty skips it.
@@ -36,37 +201,28 @@ func downloadFile(ctx context.Context, client *http.Client, url, dest, hashName,
 	}
 	part := dest + ".part"
 	if size, ok := probeDownloadSize(ctx, client, url); ok && size >= 256<<20 {
-		if err := segmentedDownload(ctx, client, url, dest, size, hashName, expect, out); err != nil {
-			return err
-		}
-		return nil
+		return segmentedDownload(ctx, client, url, dest, size, hashName, expect, out)
 	}
-	var offset int64
-	if info, err := os.Stat(part); err == nil {
-		offset = info.Size()
-	} else if info, err := os.Stat(dest); err == nil {
-		if expect == "" || fileHash(dest, hashName) == expect {
-			return nil
-		}
-		offset = info.Size()
-		_ = os.Rename(dest, part)
-	}
-	for round := 0; round < 2; round++ {
-		for attempt := 1; ; attempt++ {
-			if err := downloadRange(ctx, client, url, part, offset, out); err != nil {
-				if attempt >= 8 || ctx.Err() != nil {
-					return err
-				}
-				libraryLog(out, "retry %s (%v)", url, err)
-				time.Sleep(time.Duration(attempt) * 2 * time.Second)
-				if info, err := os.Stat(part); err == nil {
-					offset = info.Size()
-				} else {
-					offset = 0
-				}
-				continue
+	if _, err := os.Stat(part); err != nil {
+		if _, err := os.Stat(dest); err == nil {
+			if expect == "" || fileHash(dest, hashName) == expect {
+				return nil
 			}
-			break
+			_ = os.Rename(dest, part)
+		}
+	}
+	started, last := time.Now(), time.Now()
+	var sessionBytes int64
+	onBytes := func(pos, delta, total int64) {
+		sessionBytes += delta
+		if time.Since(last) >= 10*time.Second {
+			last = time.Now()
+			logProgress(out, filepath.Base(part), pos, total, sessionBytes, started)
+		}
+	}
+	for round := range 2 {
+		if err := fetchRange(ctx, client, url, part, rangeOpts{end: -1, maxRetries: 8, onBytes: onBytes}); err != nil {
+			return err
 		}
 		if expect == "" {
 			return os.Rename(part, dest)
@@ -76,19 +232,13 @@ func downloadFile(ctx context.Context, client *http.Client, url, dest, hashName,
 		} else if round == 0 {
 			libraryLog(out, "%s: checksum mismatch, restarting (%s)", filepath.Base(dest), got)
 			_ = os.Remove(part)
-			offset = 0
 		}
 	}
 	return fmt.Errorf("%s: checksum mismatch", filepath.Base(dest))
 }
 
 func probeDownloadSize(ctx context.Context, client *http.Client, url string) (int64, bool) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
-	if err != nil {
-		return 0, false
-	}
-	req.Header.Set("User-Agent", userAgent)
-	res, err := client.Do(req)
+	res, err := httpDo(ctx, client, http.MethodHead, url, "")
 	if err != nil {
 		return 0, false
 	}
@@ -99,25 +249,29 @@ func probeDownloadSize(ctx context.Context, client *http.Client, url string) (in
 	return res.ContentLength, true
 }
 
-// segmentedDownload fetches a large file in parallel byte ranges. Each segment
+// segmentedDownload fetches a file in parallel byte ranges. Each segment
 // resumes from its own partial file, so interrupted runs make progress.
 func segmentedDownload(ctx context.Context, client *http.Client, url, dest string, size int64, hashName, expect string, out io.Writer) error {
-	const chunks, workers = 8, 3
-	part := dest + ".part"
-	segments := make([]string, chunks)
-	chunk := (size + chunks - 1) / chunks
-	var mu sync.Mutex
-	var written int64
-	started := time.Now()
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	for i := 0; i < chunks; i++ {
-		segments[i] = fmt.Sprintf("%s.seg%d", dest, i)
-		if info, err := os.Stat(segments[i]); err == nil {
-			written += info.Size()
-		}
+	const maxChunks, workers = 8, 3
+	type segment struct {
+		path       string
+		start, end int64
 	}
-	base := written
+	part := dest + ".part"
+	chunk := max(int64(1), (size+maxChunks-1)/maxChunks)
+	var segs []segment
+	var written atomic.Int64
+	for i := range maxChunks {
+		start := int64(i) * chunk
+		if start >= size {
+			break
+		}
+		path := fmt.Sprintf("%s.seg%d", dest, i)
+		segs = append(segs, segment{path: path, start: start, end: min(size-1, start+chunk-1)})
+		written.Add(fileSize(path))
+	}
+	base, started := written.Load(), time.Now()
+	stop, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
 		ticker := time.NewTicker(10 * time.Second)
@@ -125,52 +279,42 @@ func segmentedDownload(ctx context.Context, client *http.Client, url, dest strin
 		for {
 			select {
 			case <-ticker.C:
-				mu.Lock()
-				n := written
-				mu.Unlock()
-				elapsed := time.Since(started).Seconds()
-				rate := float64(n-base) / max(0.001, elapsed) / 1e6
-				libraryLog(out, "%s: %s/%s (%.1f%%, %.1f MB/s)", filepath.Base(part),
-					humanBytes(n), humanBytes(size), 100*float64(n)/float64(size), rate)
+				n := written.Load()
+				logProgress(out, filepath.Base(part), n, size, n-base, started)
 			case <-stop:
 				return
 			}
 		}
 	}()
-	ch := make(chan int, chunks)
-	for i := 0; i < chunks; i++ {
-		ch <- i
+	segCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var errOnce sync.Once
+	var firstErr error
+	ch := make(chan segment, len(segs))
+	for _, s := range segs {
+		ch <- s
 	}
 	close(ch)
-	errs := make(chan error, workers)
 	var wg sync.WaitGroup
-	for range workers {
+	for range min(workers, max(1, len(segs))) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := range ch {
-				start := int64(i) * chunk
-				end := min(size-1, start+chunk-1)
-				if start > end {
-					continue
-				}
-				if err := downloadSegment(ctx, client, url, segments[i], start, end, &mu, &written); err != nil {
-					errs <- err
+			for s := range ch {
+				err := fetchRange(segCtx, client, url, s.path, rangeOpts{
+					start: s.start, end: s.end, maxRetries: 8, require206: true,
+					onBytes: func(_, delta, _ int64) { written.Add(delta) },
+				})
+				if err != nil {
+					errOnce.Do(func() { firstErr = err; cancel() })
 					return
 				}
 			}
 		}()
 	}
 	wg.Wait()
-	close(errs)
 	close(stop)
 	<-done
-	var firstErr error
-	for err := range errs {
-		if firstErr == nil {
-			firstErr = err
-		}
-	}
 	if firstErr != nil {
 		return firstErr
 	}
@@ -178,8 +322,8 @@ func segmentedDownload(ctx context.Context, client *http.Client, url, dest strin
 	if err != nil {
 		return err
 	}
-	for _, path := range segments {
-		seg, err := os.Open(path)
+	for _, s := range segs {
+		seg, err := os.Open(s.path)
 		if err != nil {
 			outFile.Close()
 			return err
@@ -191,203 +335,17 @@ func segmentedDownload(ctx context.Context, client *http.Client, url, dest strin
 			return copyErr
 		}
 	}
-	if err := outFile.Sync(); err != nil {
-		outFile.Close()
+	if err := errors.Join(outFile.Sync(), outFile.Close()); err != nil {
 		return err
 	}
-	if err := outFile.Close(); err != nil {
-		return err
+	for _, s := range segs {
+		_ = os.Remove(s.path)
 	}
 	if expect != "" && fileHash(part, hashName) != expect {
-		for _, path := range segments {
-			_ = os.Remove(path)
-		}
 		_ = os.Remove(part)
 		return fmt.Errorf("%s: checksum mismatch", filepath.Base(dest))
 	}
-	for _, path := range segments {
-		_ = os.Remove(path)
-	}
 	return os.Rename(part, dest)
-}
-
-var segmentRetryBackoff = 2 * time.Second
-
-func downloadSegment(ctx context.Context, client *http.Client, url, path string, start, end int64, mu *sync.Mutex, written *int64) error {
-	expected := end - start + 1
-	offset := start
-	if info, err := os.Stat(path); err == nil {
-		if info.Size() > expected {
-			_ = os.Remove(path)
-		} else {
-			offset = start + info.Size()
-		}
-	}
-	flags := os.O_CREATE | os.O_WRONLY | os.O_APPEND
-	if offset == start {
-		flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
-	}
-	file, err := os.OpenFile(path, flags, 0o600)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	buf := make([]byte, 1<<20)
-	const maxAttempts = 8
-	attempts := 0
-	retry := func(cause error) error {
-		attempts++
-		if attempts >= maxAttempts || ctx.Err() != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return cause
-		}
-		timer := time.NewTimer(time.Duration(attempts) * segmentRetryBackoff)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-			return nil
-		}
-	}
-	for offset <= end {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		if err != nil {
-			return err
-		}
-		req.Header.Set("User-Agent", userAgent)
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, end))
-		res, err := client.Do(req)
-		if err != nil {
-			if rerr := retry(err); rerr != nil {
-				return rerr
-			}
-			continue
-		}
-		if res.StatusCode != http.StatusPartialContent {
-			res.Body.Close()
-			if rerr := retry(fmt.Errorf("segment %s: HTTP %d", filepath.Base(path), res.StatusCode)); rerr != nil {
-				return rerr
-			}
-			continue
-		}
-		var progress int64
-		var readFail error
-		for offset <= end {
-			remain := end - offset + 1
-			chunk := buf
-			if int64(len(chunk)) > remain {
-				chunk = buf[:remain]
-			}
-			n, readErr := res.Body.Read(chunk)
-			if n > 0 {
-				if _, err := file.Write(chunk[:n]); err != nil {
-					res.Body.Close()
-					return err
-				}
-				offset += int64(n)
-				progress += int64(n)
-				mu.Lock()
-				*written += int64(n)
-				mu.Unlock()
-			}
-			if readErr == io.EOF {
-				break
-			}
-			if readErr != nil {
-				readFail = readErr
-				break
-			}
-		}
-		res.Body.Close()
-		if progress > 0 {
-			attempts = 0
-		}
-		if readFail != nil {
-			if rerr := retry(readFail); rerr != nil {
-				return rerr
-			}
-			continue
-		}
-		if offset <= end && progress == 0 {
-			if rerr := retry(fmt.Errorf("segment %s: stalled 206 response with 0 bytes at offset %d", filepath.Base(path), offset)); rerr != nil {
-				return rerr
-			}
-		}
-	}
-	return file.Sync()
-}
-
-func downloadRange(ctx context.Context, client *http.Client, url, part string, offset int64, out io.Writer) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("User-Agent", userAgent)
-	if offset > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-	}
-	res, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-	if offset > 0 && res.StatusCode == http.StatusOK {
-		// Server ignored the range; start over.
-		offset = 0
-	}
-	if res.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-		_ = os.Remove(part)
-		return fmt.Errorf("%s: partial file was longer than the source; restarting", url)
-	}
-	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusPartialContent {
-		return fmt.Errorf("%s: HTTP %d", url, res.StatusCode)
-	}
-	flags := os.O_CREATE | os.O_WRONLY | os.O_APPEND
-	if offset == 0 {
-		flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
-	}
-	file, err := os.OpenFile(part, flags, 0o600)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	total := res.ContentLength
-	if total > 0 {
-		total += offset
-	}
-	start := time.Now()
-	last := start
-	var written int64
-	buf := make([]byte, 1<<20)
-	for {
-		n, readErr := res.Body.Read(buf)
-		if n > 0 {
-			if _, err := file.Write(buf[:n]); err != nil {
-				return err
-			}
-			offset += int64(n)
-			written += int64(n)
-			if time.Since(last) >= 10*time.Second {
-				last = time.Now()
-				rate := float64(written) / max(0.001, time.Since(start).Seconds())
-				if total > 0 {
-					libraryLog(out, "%s: %s/%s (%.1f%%, %.1f MB/s)", filepath.Base(part), humanBytes(offset), humanBytes(total), 100*float64(offset)/float64(total), rate/1e6)
-				} else {
-					libraryLog(out, "%s: %s (%.1f MB/s)", filepath.Base(part), humanBytes(offset), rate/1e6)
-				}
-			}
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return readErr
-		}
-	}
-	return file.Sync()
 }
 
 func fileHash(path, name string) string {
@@ -396,20 +354,14 @@ func fileHash(path, name string) string {
 		return ""
 	}
 	defer file.Close()
-	var h io.Writer
-	var sum func() string
-	switch name {
-	case "sha256":
-		s := sha256.New()
-		h, sum = s, func() string { return hex.EncodeToString(s.Sum(nil)) }
-	default:
-		s := sha1.New()
-		h, sum = s, func() string { return hex.EncodeToString(s.Sum(nil)) }
+	h := sha1.New()
+	if name == "sha256" {
+		h = sha256.New()
 	}
 	if _, err := io.Copy(h, file); err != nil {
 		return ""
 	}
-	return sum()
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func humanBytes(n int64) string {
@@ -443,7 +395,6 @@ func downloadWikipedia(ctx context.Context, dir, wiki string, out io.Writer) err
 	}
 	expect, ok := sums[name]
 	if !ok {
-		// Latest checksum lists use dated filenames; match the stable suffix.
 		for key, sum := range sums {
 			if strings.HasSuffix(key, "-pages-articles.xml.bz2") {
 				expect, ok = sum, true
@@ -459,8 +410,9 @@ func downloadWikipedia(ctx context.Context, dir, wiki string, out io.Writer) err
 		return nil
 	}
 	libraryLog(out, "downloading %s", name)
-	client := &http.Client{Timeout: 0, Transport: &http.Transport{ResponseHeaderTimeout: 60 * time.Second,
-		MaxIdleConnsPerHost: 4, IdleConnTimeout: 90 * time.Second}}
+	client := &http.Client{Transport: &http.Transport{
+		ResponseHeaderTimeout: 60 * time.Second, MaxIdleConnsPerHost: 4, IdleConnTimeout: 90 * time.Second,
+	}}
 	if err := downloadFile(ctx, client, wikiDumpsBase+"/"+wikiSlug(wiki)+"/latest/"+name, dest, "sha1", expect, out); err != nil {
 		return err
 	}
@@ -470,14 +422,21 @@ func downloadWikipedia(ctx context.Context, dir, wiki string, out io.Writer) err
 
 func fetchWikiSHA1(ctx context.Context, wiki string) (map[string]string, error) {
 	url := wikiDumpsBase + "/" + wiki + "/latest/" + wiki + "-latest-sha1sums.txt"
-	raw, err := fetchText(ctx, url, 16<<20)
+	res, err := httpDo(ctx, http.DefaultClient, http.MethodGet, url, "")
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: HTTP %d", url, res.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(res.Body, 16<<20))
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]string{}
 	for _, line := range strings.Split(string(raw), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 2 {
+		if fields := strings.Fields(line); len(fields) == 2 {
 			out[strings.TrimPrefix(fields[1], "*")] = fields[0]
 		}
 	}
@@ -489,23 +448,6 @@ func fileSize(path string) int64 {
 		return info.Size()
 	}
 	return 0
-}
-
-func fetchText(ctx context.Context, url string, limit int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", userAgent)
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: HTTP %d", url, res.StatusCode)
-	}
-	return io.ReadAll(io.LimitReader(res.Body, limit))
 }
 
 func recordChecksum(dir, name, sum string) error {
@@ -574,9 +516,7 @@ func downloadGutenberg(ctx context.Context, dir string, limit, jobs int, out io.
 	if len(ids) == 0 {
 		ids = selectGutenbergIDs(catalog, limit)
 	}
-	if limit < len(ids) {
-		ids = ids[:limit]
-	}
+	ids = ids[:min(limit, len(ids))]
 	manifestPath := filepath.Join(dir, "raw", "gutenberg.jsonl")
 	records := map[int64]gutenbergRecord{}
 	if raw, err := os.ReadFile(manifestPath); err == nil {
@@ -589,7 +529,6 @@ func downloadGutenberg(ctx context.Context, dir string, limit, jobs int, out io.
 	}
 	libraryLog(out, "gutenberg: %d selected titles, %d already recorded", len(ids), len(records))
 	var mu sync.Mutex
-	var errMu sync.Mutex
 	var errs []error
 	jobsCh := make(chan int64)
 	var wg sync.WaitGroup
@@ -597,8 +536,7 @@ func downloadGutenberg(ctx context.Context, dir string, limit, jobs int, out io.
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			client := &http.Client{Timeout: 0, Transport: &http.Transport{MaxIdleConnsPerHost: 2,
-				ResponseHeaderTimeout: 30 * time.Second}}
+			client := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 2, ResponseHeaderTimeout: 30 * time.Second}}
 			for id := range jobsCh {
 				mu.Lock()
 				rec, ok := records[id]
@@ -613,22 +551,19 @@ func downloadGutenberg(ctx context.Context, dir string, limit, jobs int, out io.
 				}
 				url := fmt.Sprintf("%s/cache/epub/%d/pg%d.txt", gutenbergBase, id, id)
 				dest := path + ".part"
-				if err := downloadSmall(ctx, client, url, dest); err != nil {
+				if err := fetchRange(ctx, client, url, dest, rangeOpts{end: -1, maxRetries: 6}); err != nil {
 					libraryLog(out, "gutenberg %d: %v", id, err)
 					_ = os.Remove(dest)
 					continue
 				}
-				if err := os.Rename(dest, path); err != nil {
+				if os.Rename(dest, path) != nil {
 					continue
 				}
-				sum := fileHash(path, "sha256")
-				rec = gutenbergRecord{ID: id, Title: meta.title, Author: meta.author, Path: path, SHA256: sum}
+				rec = gutenbergRecord{ID: id, Title: meta.title, Author: meta.author, Path: path, SHA256: fileHash(path, "sha256")}
 				mu.Lock()
 				records[id] = rec
 				if err := appendLine(manifestPath, rec); err != nil {
-					errMu.Lock()
 					errs = append(errs, err)
-					errMu.Unlock()
 				}
 				mu.Unlock()
 				libraryLog(out, "gutenberg %d: %s", id, meta.title)
@@ -653,62 +588,6 @@ func downloadGutenberg(ctx context.Context, dir string, limit, jobs int, out io.
 	return errors.Join(errs...)
 }
 
-func downloadSmall(ctx context.Context, client *http.Client, url, dest string) error {
-	var last error
-	for attempt := 1; attempt <= 6; attempt++ {
-		var offset int64
-		if info, err := os.Stat(dest); err == nil {
-			offset = info.Size()
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		if err != nil {
-			return err
-		}
-		req.Header.Set("User-Agent", userAgent)
-		if offset > 0 {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
-		}
-		res, err := client.Do(req)
-		if err != nil {
-			last = err
-		} else if res.StatusCode == http.StatusNotFound {
-			res.Body.Close()
-			return fmt.Errorf("not available")
-		} else if res.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-			res.Body.Close()
-			_ = os.Remove(dest)
-			last = fmt.Errorf("range rejected")
-		} else if res.StatusCode == http.StatusOK || res.StatusCode == http.StatusPartialContent {
-			flags := os.O_CREATE | os.O_WRONLY | os.O_APPEND
-			if res.StatusCode == http.StatusOK {
-				offset = 0
-				flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
-			}
-			file, err := os.OpenFile(dest, flags, 0o600)
-			if err != nil {
-				res.Body.Close()
-				return err
-			}
-			_, copyErr := io.Copy(file, res.Body)
-			closeErr := file.Close()
-			res.Body.Close()
-			if copyErr == nil && closeErr == nil {
-				return nil
-			}
-			last = errors.Join(copyErr, closeErr)
-		} else {
-			res.Body.Close()
-			last = fmt.Errorf("HTTP %d", res.StatusCode)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Duration(attempt) * time.Second):
-		}
-	}
-	return last
-}
-
 func appendLine(path string, value any) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
@@ -718,11 +597,8 @@ func appendLine(path string, value any) error {
 	if err != nil {
 		return err
 	}
-	if _, err := file.Write(append(raw, '\n')); err != nil {
-		file.Close()
-		return err
-	}
-	return file.Close()
+	_, werr := file.Write(append(raw, '\n'))
+	return errors.Join(werr, file.Close())
 }
 
 type gutenbergMeta struct{ title, author string }
@@ -731,8 +607,8 @@ func loadGutenbergCatalog(ctx context.Context, dir string, out io.Writer) (map[i
 	path := filepath.Join(dir, "raw", "pg_catalog.csv.gz")
 	if _, err := os.Stat(path); err != nil {
 		libraryLog(out, "fetching Gutenberg catalog")
-		if err := downloadSmall(ctx, &http.Client{Timeout: 300 * time.Second},
-			gutenbergBase+"/cache/epub/feeds/pg_catalog.csv.gz", path+".part"); err != nil {
+		if err := fetchRange(ctx, &http.Client{Timeout: 300 * time.Second},
+			gutenbergBase+"/cache/epub/feeds/pg_catalog.csv.gz", path+".part", rangeOpts{end: -1, maxRetries: 6}); err != nil {
 			return nil, err
 		}
 		if err := os.Rename(path+".part", path); err != nil {
@@ -742,7 +618,6 @@ func loadGutenbergCatalog(ctx context.Context, dir string, out io.Writer) (map[i
 			return nil, err
 		}
 	}
-	catalog := map[int64]gutenbergMeta{}
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -754,11 +629,8 @@ func loadGutenbergCatalog(ctx context.Context, dir string, out io.Writer) (map[i
 	}
 	defer gz.Close()
 	rows, err := csv.NewReader(gz).ReadAll()
-	if err != nil {
-		return nil, err
-	}
-	if len(rows) == 0 {
-		return catalog, nil
+	if err != nil || len(rows) == 0 {
+		return map[int64]gutenbergMeta{}, err
 	}
 	head := map[string]int{}
 	for i, name := range rows[0] {
@@ -769,9 +641,14 @@ func loadGutenbergCatalog(ctx context.Context, dir string, out io.Writer) (map[i
 	if !okText || !okTitle {
 		return nil, errors.New("gutenberg catalog missing required columns")
 	}
-	typeCol, hasType := head["Type"]
-	langCol, hasLang := head["Language"]
-	authorsCol, hasAuthors := head["Authors"]
+	cell := func(row []string, name string) (string, bool) {
+		i, ok := head[name]
+		if !ok || i >= len(row) {
+			return "", false
+		}
+		return row[i], true
+	}
+	catalog := map[int64]gutenbergMeta{}
 	for _, row := range rows[1:] {
 		if textCol >= len(row) || titleCol >= len(row) {
 			continue
@@ -780,17 +657,14 @@ func loadGutenbergCatalog(ctx context.Context, dir string, out io.Writer) (map[i
 		if err != nil {
 			continue
 		}
-		if hasType && typeCol < len(row) && row[typeCol] != "Text" {
+		if typ, ok := cell(row, "Type"); ok && typ != "Text" {
 			continue
 		}
-		if hasLang && langCol < len(row) && !strings.Contains(row[langCol], "en") {
+		if lang, ok := cell(row, "Language"); ok && !strings.Contains(lang, "en") {
 			continue
 		}
-		author := ""
-		if hasAuthors && authorsCol < len(row) {
-			author = strings.TrimSpace(row[authorsCol])
-		}
-		catalog[id] = gutenbergMeta{title: strings.TrimSpace(row[titleCol]), author: author}
+		author, _ := cell(row, "Authors")
+		catalog[id] = gutenbergMeta{title: strings.TrimSpace(row[titleCol]), author: strings.TrimSpace(author)}
 	}
 	return catalog, nil
 }
@@ -798,9 +672,6 @@ func loadGutenbergCatalog(ctx context.Context, dir string, out io.Writer) (map[i
 func pinnedGutenbergIDs() ([]int64, error) {
 	path := env("LARK_GUTENBERG_IDS", "")
 	if path == "" {
-		// Resolve relative to the checkout, not the process CWD: under systemd
-		// the server starts from / and a relative path silently selected the
-		// catalog keyword fallback instead of the curated list.
 		if repo, err := repoRoot(); err == nil {
 			path = filepath.Join(repo, "scripts", "gutenberg-ids.txt")
 		} else {
@@ -818,11 +689,7 @@ func pinnedGutenbergIDs() ([]int64, error) {
 	var ids []int64
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(strings.SplitN(line, "#", 2)[0])
-		if line == "" {
-			continue
-		}
-		id, err := strconv.ParseInt(line, 10, 64)
-		if err == nil && id > 0 {
+		if id, err := strconv.ParseInt(line, 10, 64); err == nil && id > 0 {
 			ids = append(ids, id)
 		}
 	}
@@ -856,13 +723,10 @@ func selectGutenbergIDs(catalog map[int64]gutenbergMeta, limit int) []int64 {
 	})
 	out := make([]int64, 0, min(limit, len(list)))
 	for _, item := range list {
-		if item.score == 0 {
+		if item.score == 0 || len(out) >= limit {
 			break
 		}
 		out = append(out, item.id)
-		if len(out) >= limit {
-			break
-		}
 	}
 	return out
 }

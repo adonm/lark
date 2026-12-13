@@ -14,6 +14,13 @@ import (
 	"lark/fonts/dogica"
 )
 
+func specName(spec Spec) string {
+	if spec.Round {
+		return "vocat"
+	}
+	return "box3"
+}
+
 func TestEveryScreenFitsSafeAreaAndNoTextOverflow(t *testing.T) {
 	t.Parallel()
 	storyChoices := []StoryChoice{
@@ -30,12 +37,17 @@ func TestEveryScreenFitsSafeAreaAndNoTextOverflow(t *testing.T) {
 		{ID: "m3", Label: "Steady"},
 	}
 	for _, spec := range []Spec{SpecVoCat, SpecBox3} {
-		safePhys := PhysicalRect(spec.Safe, spec.ArtScale)
+		sname := specName(spec)
+		safePhys := physicalRect(spec.Safe, spec.ArtScale)
 		th := DefaultTheme()
 		voiceP1, v1Hits, _ := RenderVoiceWithHits(spec, voices, "f2", 0, th)
 		voiceP2, _, _ := RenderVoiceWithHits(spec, voices, "f2", 1, th)
 		volImg, _, _ := RenderVolumeWithHits(spec, 60, 0, th)
 		statsImg, _, _ := RenderStatsWithHits(spec, []Row{{"Companion", "Greg"}, {"Voice", "Sunny"}}, th)
+		menuImg, _, _ := RenderMenuWithHits(spec, 0, th)
+		homeRec, _, _ := RenderHomeWithHits(spec, nil, nil, GradeDay, "recording", "")
+		homeHint, _, _ := RenderHomeWithHits(spec, nil, nil, GradeDay, "", "")
+		homeCap, _, _ := RenderHomeWithHits(spec, nil, nil, GradeDay, "speaking", "Message from Mum: dinner's ready")
 		wantVoiceP1 := 3
 		if !spec.Round {
 			wantVoiceP1 = 6
@@ -47,37 +59,37 @@ func TestEveryScreenFitsSafeAreaAndNoTextOverflow(t *testing.T) {
 			}
 		}
 		if voiceCount != wantVoiceP1 {
-			t.Fatalf("%s voice page 1 items = %d, want %d", spec.name, voiceCount, wantVoiceP1)
+			t.Fatalf("%s voice page 1 items = %d, want %d", sname, voiceCount, wantVoiceP1)
 		}
 		screens := []struct {
 			name string
 			img  *image.RGBA
 		}{
-			{"home", RenderHome(spec, nil, nil, GradeDay, "recording", "")},
-			{"home-hint", RenderHome(spec, nil, nil, GradeDay, "", "")},
-			{"home-caption", RenderHome(spec, nil, nil, GradeDay, "speaking", "Message from Mum: dinner's ready")},
-			{"menu", RenderMenu(spec, 0, th)},
+			{"home", homeRec},
+			{"home-hint", homeHint},
+			{"home-caption", homeCap},
+			{"menu", menuImg},
 			{"voice-p1", voiceP1},
 			{"voice-p2", voiceP2},
 			{"volume", volImg},
 			{"stats", statsImg},
 			{"story-bg", func() *image.RGBA {
-				img, _, _, _ := RenderStoryReaderWithHits(spec, "Woods", "Fork in the trail.", storyChoices, false, 0, nil, nil, th)
+				img, _, _ := RenderStoryReaderWithHits(spec, "Woods", "Fork in the trail.", storyChoices, 0, nil, nil, th)
 				return img
 			}()},
 			{"story-choices", func() *image.RGBA {
-				img, hits, _, _ := RenderStoryReaderWithHits(spec, "Woods", "Fork in the trail.", storyChoices, false, 1, nil, nil, th)
+				img, hits, _ := RenderStoryReaderWithHits(spec, "Woods", "Fork in the trail.", storyChoices, 1, nil, nil, th)
 				for _, h := range hits {
 					if strings.HasPrefix(h.ID, "choice-") && (h.Y2-h.Y1+1) < 48 {
-						t.Fatalf("%s choice %s height %dpx < 48px", spec.name, h.ID, h.Y2-h.Y1+1)
+						t.Fatalf("%s choice %s height %dpx < 48px", sname, h.ID, h.Y2-h.Y1+1)
 					}
 				}
 				return img
 			}()},
 		}
-		pairImg, err := RenderPair(spec, "Greg", invite)
+		pairImg, _, _, err := RenderPairWithHits(spec, "Greg", invite)
 		if err != nil {
-			t.Fatalf("%s pair: %v", spec.name, err)
+			t.Fatalf("%s pair: %v", sname, err)
 		}
 		screens = append(screens, struct {
 			name string
@@ -87,7 +99,7 @@ func TestEveryScreenFitsSafeAreaAndNoTextOverflow(t *testing.T) {
 		wantW, wantH := spec.LogicalW*spec.ArtScale, spec.LogicalH*spec.ArtScale
 		for _, sc := range screens {
 			if sc.img.Bounds() != image.Rect(0, 0, wantW, wantH) {
-				t.Fatalf("%s %s bounds = %v, want %dx%d", spec.name, sc.name, sc.img.Bounds(), wantW, wantH)
+				t.Fatalf("%s %s bounds = %v, want %dx%d", sname, sc.name, sc.img.Bounds(), wantW, wantH)
 			}
 			// On non-home, non-pair UI screens without a backdrop, no non-background pixel may appear outside the safe area.
 			if sc.name != "home" && sc.name != "home-hint" && sc.name != "home-caption" && sc.name != "pair" {
@@ -97,7 +109,7 @@ func TestEveryScreenFitsSafeAreaAndNoTextOverflow(t *testing.T) {
 							continue
 						}
 						if got := sc.img.RGBAAt(x, y); got != pxPanelBG {
-							t.Fatalf("%s %s drew %v outside safe area at (%d,%d)", spec.name, sc.name, got, x, y)
+							t.Fatalf("%s %s drew %v outside safe area at (%d,%d)", sname, sc.name, got, x, y)
 						}
 					}
 				}
@@ -166,58 +178,65 @@ func TestGeneratePixelRenderSamples(t *testing.T) {
 		{"night", GradeNight},
 	}
 
+	renderHome := func(spec Spec, bg, pose *image.RGBA, g GradeKey, status, caption string) *image.RGBA {
+		img, _, _ := RenderHomeWithHits(spec, bg, pose, g, status, caption)
+		return img
+	}
 	for _, spec := range []Spec{SpecVoCat, SpecBox3} {
+		sname := specName(spec)
 		for _, g := range grades {
-			save(fmt.Sprintf("%s-home-%s-idle", spec.name, g.name),
-				RenderHome(spec, gregBG, poses[0], g.grade, "", ""))
-			save(fmt.Sprintf("%s-home-%s-talk", spec.name, g.name),
-				RenderHome(spec, gregBG, poses[2], g.grade, "speaking", ""))
+			save(fmt.Sprintf("%s-home-%s-idle", sname, g.name),
+				renderHome(spec, gregBG, poses[0], g.grade, "", ""))
+			save(fmt.Sprintf("%s-home-%s-talk", sname, g.name),
+				renderHome(spec, gregBG, poses[2], g.grade, "speaking", ""))
 		}
-		save(spec.name+"-home-hint",
-			RenderHome(spec, gregBG, poses[0], GradeDay, "", ""))
-		save(spec.name+"-home-recording",
-			RenderHome(spec, gregBG, poses[0], GradeDay, "recording", ""))
-		save(spec.name+"-home-caption",
-			RenderHome(spec, nil, poses[0], GradeDay, "speaking", "Message from Mum: dinner's ready"))
+		save(sname+"-home-hint",
+			renderHome(spec, gregBG, poses[0], GradeDay, "", ""))
+		save(sname+"-home-recording",
+			renderHome(spec, gregBG, poses[0], GradeDay, "recording", ""))
+		save(sname+"-home-caption",
+			renderHome(spec, nil, poses[0], GradeDay, "speaking", "Message from Mum: dinner's ready"))
 		voices := []Tile{
 			{ID: "f2", Label: "Sunny"}, {ID: "m5", Label: "Story"}, {ID: "f5", Label: "Gentle"},
 			{ID: "m4", Label: "Friendly"}, {ID: "f1", Label: "Calm"}, {ID: "f3", Label: "Clear"},
 			{ID: "f4", Label: "Crisp"}, {ID: "m1", Label: "Lively"},
 		}
-		save(spec.name+"-menu-p1", RenderMenu(spec, 0, th))
+		menuP1, _, _ := RenderMenuWithHits(spec, 0, th)
+		save(sname+"-menu-p1", menuP1)
 		if spec.Round {
-			save(spec.name+"-menu-p2", RenderMenu(spec, 1, th))
+			menuP2, _, _ := RenderMenuWithHits(spec, 1, th)
+			save(sname+"-menu-p2", menuP2)
 		}
 		voiceP1, _, _ := RenderVoiceWithHits(spec, voices, "f2", 0, th)
 		voiceP2, _, _ := RenderVoiceWithHits(spec, voices, "f2", 1, th)
-		save(spec.name+"-voice-p1", voiceP1)
-		save(spec.name+"-voice-p2", voiceP2)
+		save(sname+"-voice-p1", voiceP1)
+		save(sname+"-voice-p2", voiceP2)
 		volImg, _, _ := RenderVolumeWithHits(spec, 60, 0, th)
-		save(spec.name+"-volume", volImg)
+		save(sname+"-volume", volImg)
 		statsImg, _, _ := RenderStatsWithHits(spec, []Row{{"Companion", "Greg"}, {"Battery", "88%"}, {"Voice", "Heart"}}, th)
-		save(spec.name+"-stats", statsImg)
-		storyTextImg, _, _, _ := RenderStoryReaderWithHits(spec, "The Whispering Woods", "You stand at a fork in the trail.", storyChoices, false, 0, gregBG, poses[0], th)
-		save(spec.name+"-story-bg", storyTextImg)
-		storyChoicesImg, choiceHits, _, _ := RenderStoryReaderWithHits(spec, "The Whispering Woods", "You stand at a fork in the trail.", storyChoices, false, 1, gregBG, poses[0], th)
-		save(spec.name+"-story-choices", storyChoicesImg)
+		save(sname+"-stats", statsImg)
+		storyTextImg, _, _ := RenderStoryReaderWithHits(spec, "The Whispering Woods", "You stand at a fork in the trail.", storyChoices, 0, gregBG, poses[0], th)
+		save(sname+"-story-bg", storyTextImg)
+		storyChoicesImg, choiceHits, _ := RenderStoryReaderWithHits(spec, "The Whispering Woods", "You stand at a fork in the trail.", storyChoices, 1, gregBG, poses[0], th)
+		save(sname+"-story-choices", storyChoicesImg)
 		for _, ch := range choiceHits {
 			if strings.HasPrefix(ch.ID, "choice-") && (ch.Y2-ch.Y1+1) < 48 {
-				t.Fatalf("%s choice %s height %dpx < 48px", spec.name, ch.ID, ch.Y2-ch.Y1+1)
+				t.Fatalf("%s choice %s height %dpx < 48px", sname, ch.ID, ch.Y2-ch.Y1+1)
 			}
 		}
-		pairImg, err := RenderPair(spec, "Greg", invite)
+		pairImg, _, _, err := RenderPairWithHits(spec, "Greg", invite)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if layout, err := computePairQRLayout(spec, invite); err == nil {
-			t.Logf("%s Pair QR: version=%d modules=%dx%d quiet=%d modPx=%dpx",
-				spec.name, layout.version, layout.modules, layout.modules, layout.quiet, layout.modPx)
+			t.Logf("%s Pair QR: modules=%dx%d quiet=%d modPx=%dpx",
+				sname, layout.modules, layout.modules, layout.quiet, layout.modPx)
 		}
-		save(spec.name+"-pair-qr", pairImg)
+		save(sname+"-pair-qr", pairImg)
 
 		// Offline sample.
 		offImg := renderPixelListWithHitsImg(spec, "Offline", th)
-		save(spec.name+"-offline", offImg)
+		save(sname+"-offline", offImg)
 	}
 
 	// Regenerate and sample all local companion portraits (cake, mint, george) plus mint before/after.
@@ -233,16 +252,16 @@ func TestGeneratePixelRenderSamples(t *testing.T) {
 		}
 		cBG, _ := LoadBackgroundPNG(dir)
 		for _, spec := range []Spec{SpecVoCat, SpecBox3} {
-			save(fmt.Sprintf("%s-home-%s-day", spec.name, comp.name),
-				RenderHome(spec, cBG, cPoses[0], GradeDay, "", ""))
+			save(fmt.Sprintf("%s-home-%s-day", specName(spec), comp.name),
+				renderHome(spec, cBG, cPoses[0], GradeDay, "", ""))
 		}
 		if comp.name == "mint" {
-			save("vocat-mint-after", RenderHome(SpecVoCat, cBG, cPoses[0], GradeDay, "", ""))
+			save("vocat-mint-after", renderHome(SpecVoCat, cBG, cPoses[0], GradeDay, "", ""))
 			if bf, err := os.Open(filepath.Join(outDir, "mint-pose-before.png")); err == nil {
 				if bImg, err := png.Decode(bf); err == nil {
 					bRGBA := image.NewRGBA(bImg.Bounds())
 					draw.Draw(bRGBA, bRGBA.Bounds(), bImg, bImg.Bounds().Min, draw.Src)
-					save("vocat-mint-before", RenderHome(SpecVoCat, cBG, bRGBA, GradeDay, "", ""))
+					save("vocat-mint-before", renderHome(SpecVoCat, cBG, bRGBA, GradeDay, "", ""))
 				}
 				_ = bf.Close()
 			}
@@ -288,7 +307,7 @@ func renderPixelListWithHitsImg(spec Spec, title string, th Theme) *image.RGBA {
 	c.fill(pxPanelBG)
 	c.blitSprite((spec.LogicalW-12*2)/2, (spec.LogicalH-12*2)/2-10, pxMenuSprites["voice"], pxIconPalette, 2)
 	var texts []pixelTextOp
-	texts = addCenteredText(texts, PhysicalRect(image.Rect(spec.Safe.Min.X, spec.LogicalH/2+6, spec.Safe.Max.X, spec.LogicalH/2+20), spec.ArtScale), title, dogica.Bold, spec.BodyTextScale, th.Accent)
+	texts = addCenteredText(texts, physicalRect(image.Rect(spec.Safe.Min.X, spec.LogicalH/2+6, spec.Safe.Max.X, spec.LogicalH/2+20), spec.ArtScale), title, dogica.Bold, spec.BodyTextScale, th.Accent)
 	return finishPixelScreen(c, spec, texts)
 }
 
@@ -330,16 +349,17 @@ func TestPixelQRModuleRoundTrip(t *testing.T) {
 	pureBlack := imagecolor.RGBA{0, 0, 0, 255}
 	pureWhite := imagecolor.RGBA{255, 255, 255, 255}
 	for _, spec := range []Spec{SpecVoCat, SpecBox3} {
+		sname := specName(spec)
 		layout, err := computePairQRLayout(spec, invite)
 		if err != nil {
-			t.Fatalf("%s computePairQRLayout: %v", spec.name, err)
+			t.Fatalf("%s computePairQRLayout: %v", sname, err)
 		}
-		img, err := RenderPair(spec, "Greg", invite)
+		img, _, _, err := RenderPairWithHits(spec, "Greg", invite)
 		if err != nil {
-			t.Fatalf("%s RenderPair: %v", spec.name, err)
+			t.Fatalf("%s RenderPairWithHits: %v", sname, err)
 		}
 		if img.Bounds().Dx() != spec.LogicalW*spec.ArtScale || img.Bounds().Dy() != spec.LogicalH*spec.ArtScale {
-			t.Fatalf("%s bounds = %v", spec.name, img.Bounds())
+			t.Fatalf("%s bounds = %v", sname, img.Bounds())
 		}
 		for my := range layout.modules {
 			for mx := range layout.modules {
@@ -354,7 +374,7 @@ func TestPixelQRModuleRoundTrip(t *testing.T) {
 							layout.qrRect.Min.Y+(my+layout.quiet)*layout.modPx+dy,
 						)
 						if got != want {
-							t.Fatalf("%s module (%d,%d) pixel (%d,%d) = %v, want %v", spec.name, mx, my, dx, dy, got, want)
+							t.Fatalf("%s module (%d,%d) pixel (%d,%d) = %v, want %v", sname, mx, my, dx, dy, got, want)
 						}
 					}
 				}

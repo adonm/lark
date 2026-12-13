@@ -192,18 +192,7 @@ export interface TimerRow {
   recur: string;
 }
 
-export interface TimerInsert {
-  id: string;
-  companionId: string;
-  label: string;
-  say: string;
-  chime: string;
-  wakeAgent: boolean;
-  createdAt: string;
-  fireAt: string;
-  notes: string[];
-  recur?: string;
-}
+export type TimerInsert = Omit<TimerRow, "recur"> & { recur?: string };
 
 interface CompanionSqlRow {
   id: string;
@@ -230,10 +219,6 @@ interface TimerSqlRow {
   fire_at: string;
   notes_json: string;
   recur?: string;
-}
-
-function flag(value: boolean | undefined, fallback = false): boolean {
-  return value ?? fallback;
 }
 
 function intFlag(value: number | bigint | null): boolean {
@@ -343,6 +328,17 @@ function flagsFrom(raw: unknown): Record<string, boolean | number> {
     // A corrupt flags blob is treated as empty progress.
   }
   return flags;
+}
+
+function storyProgressFrom(row: Record<string, unknown>, prefix = ""): StoryProgressRow {
+  return {
+    companionId: String(row[`${prefix}companion_id`]),
+    storyId: String(row[`${prefix}story_id`]),
+    passage: String(row[`${prefix}passage`]),
+    page: num(row[`${prefix}page`] as number),
+    flags: flagsFrom(row[`${prefix}flags_json`]),
+    updatedAt: num(row[`${prefix}updated_at`] as number),
+  };
 }
 
 function memoryFrom<T = unknown>(row: Record<string, unknown>): MemoryRow<T> {
@@ -456,8 +452,19 @@ export class LarkDb {
   }
 
   upsertCompanion(input: CompanionUpsert): Companion {
-    const id = input.id.toLowerCase();
-    const now = input.updatedAt ?? Date.now();
+    const saved: Companion = {
+      id: input.id.toLowerCase(),
+      name: input.name,
+      configured: input.configured ?? false,
+      personality: input.personality ?? "",
+      voice: input.voice ?? "",
+      updatedAt: input.updatedAt ?? Date.now(),
+      dcAccountId: input.dcAccountId ?? 0,
+      form: input.form ?? "",
+      portraitId: input.portraitId ?? "",
+      identityVersion: input.identityVersion ?? 0,
+      identitySynced: input.identitySynced ?? false,
+    };
     this.#stmt(
         `INSERT INTO companions
            (id, name, configured, personality, voice, updated_at, dc_account_id, form, portrait_id, identity_version, identity_synced)
@@ -475,20 +482,18 @@ export class LarkDb {
            identity_synced = excluded.identity_synced`,
       )
       .run(
-        id,
-        input.name,
-        Number(flag(input.configured)),
-        input.personality ?? "",
-        input.voice ?? "",
-        now,
-        input.dcAccountId ?? 0,
-        input.form ?? "",
-        input.portraitId ?? "",
-        input.identityVersion ?? 0,
-        Number(flag(input.identitySynced)),
+        saved.id,
+        saved.name,
+        Number(saved.configured),
+        saved.personality,
+        saved.voice,
+        saved.updatedAt,
+        saved.dcAccountId,
+        saved.form,
+        saved.portraitId,
+        saved.identityVersion,
+        Number(saved.identitySynced),
       );
-    const saved = this.getCompanion(id);
-    if (saved === undefined) throw new Error(`companion ${id} vanished after upsert`);
     return saved;
   }
 
@@ -501,24 +506,19 @@ export class LarkDb {
 
   deleteCompanion(id: string): void {
     const key = id.toLowerCase();
-    this.#db.exec("BEGIN");
-    try {
+    this.transaction(() => {
       this.#stmt(`DELETE FROM sessions WHERE companion_id = ?`).run(key);
       this.#stmt(`DELETE FROM messages WHERE companion_id = ?`).run(key);
       this.#stmt(`DELETE FROM memory WHERE scope = ?`).run(`companion:${key}`);
       this.#stmt(`DELETE FROM story_progress WHERE companion_id = ?`).run(key);
       this.#stmt(`DELETE FROM timers WHERE companion_id = ?`).run(key);
-      this.#stmt(`DELETE FROM meta WHERE key LIKE ? OR key LIKE ? OR key = ?`).run(
-        `dc_welcome:${key}:%`,
-        `remote_token:${key}:%`,
+      this.#stmt(`DELETE FROM meta WHERE key LIKE ? ESCAPE '\\' OR key LIKE ? ESCAPE '\\' OR key = ?`).run(
+        `${escapeLike(`dc_welcome:${key}:`)}%`,
+        `${escapeLike(`remote_token:${key}:`)}%`,
         `remote_route:${key}`,
       );
       this.#stmt(`DELETE FROM companions WHERE id = ?`).run(key);
-      this.#db.exec("COMMIT");
-    } catch (error) {
-      this.#db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
 
   // ---- terminals --------------------------------------------------------
@@ -534,6 +534,15 @@ export class LarkDb {
   }
 
   upsertTerminal(input: Omit<Terminal, "companionId"> & { companionId?: string | null }): Terminal {
+    const saved: Terminal = {
+      id: input.id,
+      kind: input.kind,
+      companionId: input.companionId == null ? null : input.companionId.toLowerCase(),
+      ip: input.ip,
+      port: input.port,
+      lastSeen: input.lastSeen,
+      createdAt: input.createdAt,
+    };
     this.#stmt(
         `INSERT INTO terminals (id, kind, companion_id, ip, port, last_seen, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -545,17 +554,7 @@ export class LarkDb {
            last_seen = excluded.last_seen,
            created_at = excluded.created_at`,
       )
-      .run(
-        input.id,
-        input.kind,
-        input.companionId == null ? null : input.companionId.toLowerCase(),
-        input.ip,
-        input.port,
-        input.lastSeen,
-        input.createdAt,
-      );
-    const saved = this.getTerminal(input.id);
-    if (saved === undefined) throw new Error(`terminal ${input.id} vanished after upsert`);
+      .run(saved.id, saved.kind, saved.companionId, saved.ip, saved.port, saved.lastSeen, saved.createdAt);
     return saved;
   }
 
@@ -585,7 +584,9 @@ export class LarkDb {
     const out = new Map<string, number>();
     if (terminalIds.length === 0) return out;
     const placeholders = terminalIds.map(() => "?").join(",");
-    const rows = this.#stmt(`SELECT terminal_id, volume FROM terminal_prefs WHERE terminal_id IN (${placeholders})`)
+    // Dynamic placeholder count: prepare directly instead of caching in #statements.
+    const rows = this.#db
+      .prepare(`SELECT terminal_id, volume FROM terminal_prefs WHERE terminal_id IN (${placeholders})`)
       .all(...terminalIds);
     for (const row of rows) out.set(String(row.terminal_id), num(row.volume as number));
     return out;
@@ -670,6 +671,26 @@ export class LarkDb {
       );
   }
 
+  #paginateMessages(sql: string, args: (string | number)[], limit: number, cursor?: MessageCursor): MessagePage {
+    if (cursor !== undefined) {
+      sql += ` AND ts_ms <= ? AND (ts_ms < ? OR id < ?)`;
+      args.push(cursor.beforeTs, cursor.beforeTs, cursor.beforeId);
+    }
+    sql += ` ORDER BY ts_ms DESC, id DESC LIMIT ?`;
+    args.push(limit + 1);
+    const rows = this.#stmt(sql).all(...args).map(messageFrom);
+    const hasMore = rows.length > limit;
+    const page = (hasMore ? rows.slice(0, limit) : rows).reverse();
+    const oldest = page[0];
+    return {
+      messages: page,
+      hasMore,
+      ...(hasMore && oldest !== undefined
+        ? { nextCursor: { beforeTs: oldest.tsMs, beforeId: oldest.id } }
+        : {}),
+    };
+  }
+
   /**
    * One page of history, oldest to newest. Cursors are the `(ts_ms, id)` tuple
    * of the page's oldest row; the next page excludes it. `channel`/`sender`
@@ -687,23 +708,7 @@ export class LarkDb {
       sql += ` AND sender = ?`;
       args.push(query.sender);
     }
-    if (query.cursor !== undefined) {
-      sql += ` AND ts_ms <= ? AND (ts_ms < ? OR id < ?)`;
-      args.push(query.cursor.beforeTs, query.cursor.beforeTs, query.cursor.beforeId);
-    }
-    sql += ` ORDER BY ts_ms DESC, id DESC LIMIT ?`;
-    args.push(limit + 1);
-    const rows = this.#stmt(sql).all(...args).map(messageFrom);
-    const hasMore = rows.length > limit;
-    const page = (hasMore ? rows.slice(0, limit) : rows).reverse();
-    const oldest = page[0];
-    return {
-      messages: page,
-      hasMore,
-      ...(hasMore && oldest !== undefined
-        ? { nextCursor: { beforeTs: oldest.tsMs, beforeId: oldest.id } }
-        : {}),
-    };
+    return this.#paginateMessages(sql, args, limit, query.cursor);
   }
 
   deleteMessages(companionId: string): void {
@@ -736,23 +741,7 @@ export class LarkDb {
       sql += ` AND (LOWER(text) LIKE ? ESCAPE '\\' OR LOWER(sender) LIKE ? ESCAPE '\\')`;
       args.push(pattern, pattern);
     }
-    if (query.cursor !== undefined) {
-      sql += ` AND ts_ms <= ? AND (ts_ms < ? OR id < ?)`;
-      args.push(query.cursor.beforeTs, query.cursor.beforeTs, query.cursor.beforeId);
-    }
-    sql += ` ORDER BY ts_ms DESC, id DESC LIMIT ?`;
-    args.push(limit + 1);
-    const rows = this.#stmt(sql).all(...args).map(messageFrom);
-    const hasMore = rows.length > limit;
-    const page = (hasMore ? rows.slice(0, limit) : rows).reverse();
-    const oldest = page[0];
-    return {
-      messages: page,
-      hasMore,
-      ...(hasMore && oldest !== undefined
-        ? { nextCursor: { beforeTs: oldest.tsMs, beforeId: oldest.id } }
-        : {}),
-    };
+    return this.#paginateMessages(sql, args, limit, query.cursor);
   }
 
   // ---- memory -----------------------------------------------------------
@@ -785,6 +774,8 @@ export class LarkDb {
         throw new VersionConflictError(input.scope, input.key, input.expectedVersion, 0);
       }
       const version = (existing?.version ?? 0) + 1;
+      const updatedAt = input.updatedAt ?? Date.now();
+      const valueJson = JSON.stringify(input.value);
       this.#stmt(
           `INSERT INTO memory (scope, key, value_json, version, updated_at) VALUES (?, ?, ?, ?, ?)
            ON CONFLICT(scope, key) DO UPDATE SET
@@ -792,10 +783,14 @@ export class LarkDb {
              version = excluded.version,
              updated_at = excluded.updated_at`,
         )
-        .run(input.scope, input.key, JSON.stringify(input.value), version, input.updatedAt ?? Date.now());
-      const saved = this.getMemory(input.scope, input.key);
-      if (saved === undefined) throw new Error("memory row vanished after write");
-      return saved;
+        .run(input.scope, input.key, valueJson, version, updatedAt);
+      return {
+        scope: input.scope,
+        key: input.key,
+        value: JSON.parse(valueJson),
+        version,
+        updatedAt,
+      };
     });
   }
 
@@ -846,18 +841,7 @@ export class LarkDb {
     ).all(companionId.toLowerCase());
     return rows.map((row) => ({
       story: storyFrom(row),
-      ...(row.progress_story_id == null
-        ? {}
-        : {
-            progress: {
-              companionId: String(row.progress_companion_id),
-              storyId: String(row.progress_story_id),
-              passage: String(row.progress_passage),
-              page: num(row.progress_page as number),
-              flags: flagsFrom(row.progress_flags_json),
-              updatedAt: num(row.progress_updated_at as number),
-            },
-          }),
+      ...(row.progress_story_id == null ? {} : { progress: storyProgressFrom(row, "progress_") }),
     }));
   }
 
@@ -871,15 +855,7 @@ export class LarkDb {
   getStoryProgress(companionId: string, storyId: string): StoryProgressRow | undefined {
     const row = this.#stmt(`SELECT * FROM story_progress WHERE companion_id = ? AND story_id = ?`)
       .get(companionId.toLowerCase(), storyId);
-    if (row === undefined) return undefined;
-    return {
-      companionId: String(row.companion_id),
-      storyId: String(row.story_id),
-      passage: String(row.passage),
-      page: num(row.page as number),
-      flags: flagsFrom(row.flags_json),
-      updatedAt: num(row.updated_at as number),
-    };
+    return row === undefined ? undefined : storyProgressFrom(row);
   }
 
   saveStoryProgress(progress: StoryProgressRow): void {

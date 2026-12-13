@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,12 +28,14 @@ func TestDownloadSegmentGuardsZeroByte206AndRetries(t *testing.T) {
 	}))
 	defer emptySrv.Close()
 
-	var mu sync.Mutex
-	var written int64
+	var written atomic.Int64
 	segPath := filepath.Join(t.TempDir(), "seg0")
-	err := downloadSegment(context.Background(), emptySrv.Client(), emptySrv.URL, segPath, 0, 99, &mu, &written)
+	err := fetchRange(context.Background(), emptySrv.Client(), emptySrv.URL, segPath, rangeOpts{
+		start: 0, end: 99, maxRetries: 8, require206: true,
+		onBytes: func(_, n, _ int64) { written.Add(n) },
+	})
 	if err == nil {
-		t.Fatal("downloadSegment succeeded on 0-byte 206 responses")
+		t.Fatal("fetchRange succeeded on 0-byte 206 responses")
 	}
 	if calls := emptyCalls.Load(); calls < 2 || calls > 10 {
 		t.Fatalf("unexpected retry count on 0-byte 206: %d", calls)
@@ -54,9 +55,12 @@ func TestDownloadSegmentGuardsZeroByte206AndRetries(t *testing.T) {
 	defer flakySrv.Close()
 
 	seg2 := filepath.Join(t.TempDir(), "seg1")
-	written = 0
-	if err := downloadSegment(context.Background(), flakySrv.Client(), flakySrv.URL, seg2, 0, int64(len(payload)-1), &mu, &written); err != nil {
-		t.Fatalf("downloadSegment transient retry failed: %v", err)
+	written.Store(0)
+	if err := fetchRange(context.Background(), flakySrv.Client(), flakySrv.URL, seg2, rangeOpts{
+		start: 0, end: int64(len(payload) - 1), maxRetries: 8, require206: true,
+		onBytes: func(_, n, _ int64) { written.Add(n) },
+	}); err != nil {
+		t.Fatalf("fetchRange transient retry failed: %v", err)
 	}
 	got, err := os.ReadFile(seg2)
 	if err != nil {

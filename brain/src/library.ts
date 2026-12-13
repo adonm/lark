@@ -7,7 +7,6 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 export const READ_CHUNK = 3200;
-export const READ_MAX = 4000;
 export const SNIPPET_WIDTH = 240;
 const IMPORT_TEXT_MAX = 36 << 10;
 const MAX_TEXT = 512 << 10;
@@ -152,16 +151,28 @@ function prefixUpperBound(prefix: string): string | undefined {
   return `${lower.slice(0, -1)}${String.fromCharCode(last + 1)}`;
 }
 
-function searchWiki(stmt: StmtFn, query: string, limit: number, weight: number): Hit[] {
-  const run = (match: string): Hit[] => searchWikiMatch(stmt, query, match, limit, weight);
-  if (matchEmpty(ftsQuery(query))) return [];
-  let hits = run(ftsQuery(query));
-  if (hits.length === 0) hits = run(ftsQueryOr(query));
-  return hits;
+function ftsRows(
+  stmt: StmtFn,
+  match: string,
+  limit: number,
+): Array<{ id: number | bigint; title: string; rank: number }> {
+  return stmt(
+    `SELECT f.rowid AS id, p.title AS title, f.rank AS rank
+     FROM (
+       SELECT rowid, bm25(pages_fts, 10.0, 1.0) AS rank
+       FROM pages_fts
+       WHERE pages_fts MATCH ?
+       ORDER BY rank LIMIT ?
+     ) f
+     JOIN pages p ON p.id = f.rowid`,
+  ).all(match, limit) as Array<{ id: number | bigint; title: string; rank: number }>;
 }
 
-function matchEmpty(match: string): boolean {
-  return match.trim() === "";
+function searchWiki(stmt: StmtFn, query: string, limit: number, weight: number): Hit[] {
+  const exact = ftsQuery(query);
+  if (exact.trim() === "") return [];
+  const hits = searchWikiMatch(stmt, query, exact, limit, weight);
+  return hits.length > 0 ? hits : searchWikiMatch(stmt, query, ftsQueryOr(query), limit, weight);
 }
 
 function searchWikiMatch(
@@ -208,33 +219,17 @@ function searchWikiMatch(
   // Tier 2 (~5-10 ms): title-only FTS subquery so SQLite ranks inside FTS5
   // before touching the pages table.
   const titleMatch = terms.map((term) => `title:${term}`).join(" AND ");
-  const titleRows = stmt(
-    `SELECT f.rowid AS id, p.title AS title, f.rank AS rank
-     FROM (
-       SELECT rowid, bm25(pages_fts, 10.0, 1.0) AS rank
-       FROM pages_fts
-       WHERE pages_fts MATCH ?
-       ORDER BY rank LIMIT ?
-     ) f
-     JOIN pages p ON p.id = f.rowid`,
-  ).all(titleMatch, Math.max(limit * 3, 12)) as Array<{ id: number | bigint; title: string; rank: number }>;
-  for (const row of titleRows) add({ id: Number(row.id), title: row.title, rank: row.rank - 6 });
+  for (const row of ftsRows(stmt, titleMatch, Math.max(limit * 3, 12))) {
+    add({ id: Number(row.id), title: row.title, rank: row.rank - 6 });
+  }
 
   // Tier 3 (fallback): full-body weighted BM25 subquery only when title lookups
   // did not already yield enough non-disambiguation candidates.
   const goodTitleHits = candidates.filter((c) => !isLowQualityTitle(c.title)).length;
   if (goodTitleHits < limit) {
-    const rows = stmt(
-      `SELECT f.rowid AS id, p.title AS title, f.rank AS rank
-       FROM (
-         SELECT rowid, bm25(pages_fts, 10.0, 1.0) AS rank
-         FROM pages_fts
-         WHERE pages_fts MATCH ?
-         ORDER BY rank LIMIT ?
-       ) f
-       JOIN pages p ON p.id = f.rowid`,
-    ).all(match, limit * 4 + 10) as Array<{ id: number | bigint; title: string; rank: number }>;
-    for (const row of rows) add({ id: Number(row.id), title: row.title, rank: row.rank });
+    for (const row of ftsRows(stmt, match, limit * 4 + 10)) {
+      add({ id: Number(row.id), title: row.title, rank: row.rank });
+    }
   }
 
   for (const candidate of candidates) {
@@ -393,19 +388,26 @@ export class Library {
     return { hits: hits.slice(0, limit), available };
   }
 
-  read(source: SourceChoice, ref: string, section = 0): ReadResult {
-    if (source === "auto") {
-      for (const name of SOURCE_ORDER) {
-        if (!this.installed(name)) continue;
-        try {
-          return this.#readOne(name, ref, section);
-        } catch (error) {
-          if (!(error instanceof LibraryNotFoundError)) throw error;
-        }
+  #firstAvailable<T>(source: SourceChoice, load: (name: SourceName) => T): T {
+    const names: readonly SourceName[] = source === "auto" ? SOURCE_ORDER : [source];
+    for (const name of names) {
+      if (!this.installed(name)) continue;
+      try {
+        return load(name);
+      } catch (error) {
+        if (!(error instanceof LibraryNotFoundError)) throw error;
       }
-      throw new LibraryNotFoundError();
     }
-    return this.#readOne(source, ref, section);
+    throw new LibraryNotFoundError();
+  }
+
+  #count(source: SourceName): number {
+    const table = source === "gutenberg" ? "books" : "pages";
+    return Number((this.#stmt(source, `SELECT count(*) AS n FROM ${table}`).get() as { n: number | bigint }).n);
+  }
+
+  read(source: SourceChoice, ref: string, section = 0): ReadResult {
+    return this.#firstAvailable(source, (name) => this.#readOne(name, ref, section));
   }
 
   #readOne(source: SourceName, ref: string, section: number): ReadResult {
@@ -454,31 +456,24 @@ export class Library {
 
   /** Full text used by the Twee importer; capped before it reaches a story. */
   sourceText(source: SourceChoice, ref: string): { title: string; author: string; text: string; used: SourceName } {
-    const names: readonly SourceName[] = source === "auto" ? SOURCE_ORDER : [source];
-    for (const name of names) {
-      if (!this.installed(name)) continue;
-      try {
-        if (name === "gutenberg") {
-          const loaded = this.#gutenbergText(ref);
-          return {
-            title: loaded.title,
-            author: loaded.author,
-            text: loaded.text.slice(0, IMPORT_TEXT_MAX),
-            used: name,
-          };
-        }
-        const loaded = this.#wikiText(name, ref);
+    return this.#firstAvailable(source, (name) => {
+      if (name === "gutenberg") {
+        const loaded = this.#gutenbergText(ref);
         return {
           title: loaded.title,
-          author: authorFor(name),
+          author: loaded.author,
           text: loaded.text.slice(0, IMPORT_TEXT_MAX),
           used: name,
         };
-      } catch (error) {
-        if (!(error instanceof LibraryNotFoundError)) throw error;
       }
-    }
-    throw new LibraryNotFoundError();
+      const loaded = this.#wikiText(name, ref);
+      return {
+        title: loaded.title,
+        author: authorFor(name),
+        text: loaded.text.slice(0, IMPORT_TEXT_MAX),
+        used: name,
+      };
+    });
   }
 
   #bounds(source: SourceName): { min: number; max: number } | undefined {
@@ -585,8 +580,7 @@ export class Library {
         out[source] = { source, available: false, total: 0 };
         continue;
       }
-      const table = source === "gutenberg" ? "books" : "pages";
-      const total = Number((this.#stmt(source, `SELECT count(*) AS n FROM ${table}`).get() as { n: number | bigint }).n);
+      const total = this.#count(source);
       let builtAt: string | undefined;
       try {
         const meta = this.#stmt(source, `SELECT value FROM meta WHERE key = 'built_at'`).get() as
@@ -615,8 +609,8 @@ export class Library {
 
   #listOne(source: SourceName, limit: number): ListResult {
     if (!this.installed(source)) return { source, available: false, total: 0, items: [] };
+    const total = this.#count(source);
     if (source === "gutenberg") {
-      const total = Number((this.#stmt(source, `SELECT count(*) AS n FROM books`).get() as { n: number | bigint }).n);
       const rows = this.#stmt(source, `SELECT id, title, author FROM books ORDER BY title LIMIT ?`).all(limit) as Array<{
         id: number | bigint;
         title: string;
@@ -629,7 +623,6 @@ export class Library {
         items: rows.map((row) => ({ ref: String(row.id), title: row.title, author: row.author })),
       };
     }
-    const total = Number((this.#stmt(source, `SELECT count(*) AS n FROM pages`).get() as { n: number | bigint }).n);
     const rows = this.#stmt(source, `SELECT title FROM pages ORDER BY title LIMIT ?`).all(limit) as Array<{ title: string }>;
     return {
       source,
@@ -661,8 +654,7 @@ export function boundedText(
     return { source, title, ref, section: index, sections, text: "", chars: 0, totalChars: total };
   }
   const start = index * READ_CHUNK;
-  let end = Math.min(total, start + READ_CHUNK);
-  if (end - start > READ_MAX) end = start + READ_MAX;
+  const end = Math.min(total, start + READ_CHUNK);
   const result: ReadResult = {
     source,
     title,
@@ -682,11 +674,8 @@ export function gutenbergBody(raw: string): string {
   const endMatch = /\*\*\*\s*END OF (?:THE|THIS) PROJECT GUTENBERG EBOOK[^\n]*\*\*\*/i.exec(raw);
   const start = startMatch === null ? 0 : startMatch.index + startMatch[0].length;
   const end = endMatch === null ? raw.length : endMatch.index;
-  return capText(raw.slice(start, end).trim());
-}
-
-function capText(text: string): string {
-  return text.length > MAX_TEXT ? text.slice(0, MAX_TEXT) : text;
+  const body = raw.slice(start, end).trim();
+  return body.length > MAX_TEXT ? body.slice(0, MAX_TEXT) : body;
 }
 
 // Disk budgeting lives in its own module; re-exported for existing callers.

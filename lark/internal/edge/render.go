@@ -189,8 +189,7 @@ func (t *Terminal) draw(s Screen, mode terminalMode, grade pixel.GradeKey) (*ima
 	}
 	switch s.Kind {
 	case "home", "caption", "":
-		img := pixel.RenderHome(spec, bg, poses[poseFor(status)], grade, statusIcon(status), s.Caption)
-		hits, actions := homeHits(spec, status)
+		img, hits, actions := pixel.RenderHomeWithHits(spec, bg, poses[poseFor(status)], grade, statusIcon(status), s.Caption)
 		return img, hits, actions, nil
 	case "menu":
 		img, hits, actions := pixel.RenderMenuWithHits(spec, s.Page, th)
@@ -215,7 +214,7 @@ func (t *Terminal) draw(s Screen, mode terminalMode, grade pixel.GradeKey) (*ima
 			}
 			choices = append(choices, pixel.StoryChoice{ID: id, Label: c.Label, Value: c.Value})
 		}
-		img, hits, actions, _ := pixel.RenderStoryReaderWithHits(spec, s.Title, s.Body, choices, false, s.Page, bg, poses[poseFor(status)], th)
+		img, hits, actions := pixel.RenderStoryReaderWithHits(spec, s.Title, s.Body, choices, s.Page, bg, poses[poseFor(status)], th)
 		for _, c := range choices {
 			if _, ok := actions[c.ID]; ok {
 				actions[c.ID] = pixel.Action{Kind: "choice", Value: c.Value}
@@ -251,7 +250,8 @@ func (t *Terminal) draw(s Screen, mode terminalMode, grade pixel.GradeKey) (*ima
 		img, hits, actions := pixel.RenderStatsWithHits(spec, rows, th)
 		return img, hits, actions, nil
 	}
-	return pixel.RenderHome(spec, bg, poses[poseFor(status)], grade, statusIcon(status), s.Caption), nil, nil, nil
+	img, _, _ := pixel.RenderHomeWithHits(spec, bg, poses[poseFor(status)], grade, statusIcon(status), s.Caption)
+	return img, nil, nil, nil
 }
 
 const maxAssetEntries = 32
@@ -309,35 +309,4 @@ func statusIcon(status string) string {
 		return status
 	}
 	return ""
-}
-
-func homeHits(spec pixel.Spec, status string) ([]pixel.HitBox, map[string]pixel.Action) {
-	actions := map[string]pixel.Action{}
-	var hits []pixel.HitBox
-	switch {
-	case status == "recording":
-		btnH := pixel.NavHeight(spec)
-		y := spec.Safe.Max.Y - btnH
-		gap := 4
-		bw := (spec.Safe.Dx() - gap) / 2
-		hits = pixel.AddLabeledHit(hits, spec, "rec-cancel", "Cancel", image.Rect(spec.Safe.Min.X, y, spec.Safe.Min.X+bw, y+btnH))
-		hits = pixel.AddLabeledHit(hits, spec, "rec-send", "Send", image.Rect(spec.Safe.Min.X+bw+gap, y, spec.Safe.Max.X, y+btnH))
-		actions["rec-cancel"] = pixel.Action{Kind: "rec-cancel"}
-		actions["rec-send"] = pixel.Action{Kind: "rec-send"}
-	case status == "thinking" || status == "speaking":
-		btnW, btnH := 42, pixel.NavHeight(spec)
-		if !spec.Round {
-			btnW = 48
-		}
-		btn := image.Rect((spec.LogicalW-btnW)/2, spec.Safe.Max.Y-btnH, (spec.LogicalW+btnW)/2, spec.Safe.Max.Y)
-		hits = pixel.AddLabeledHit(hits, spec, "stop", "Stop", btn)
-		actions["stop"] = pixel.Action{Kind: "stop"}
-	default:
-		hits = []pixel.HitBox{{ID: "listen", Label: "Listen", X1: 0, Y1: 0,
-			X2: spec.LogicalW*spec.ArtScale - 1, Y2: spec.LogicalH*spec.ArtScale - 1}}
-		hits = pixel.AddLabeledHit(hits, spec, "menu", "Menu", pixel.HomeMenuButtonRect(spec))
-		actions["listen"] = pixel.Action{Kind: "listen"}
-		actions["menu"] = pixel.Action{Kind: "menu"}
-	}
-	return hits, actions
 }

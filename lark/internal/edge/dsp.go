@@ -34,7 +34,6 @@ const (
 
 	speechEnergyRatio            = 0.12
 	smartTurnThreshold           = float32(0.90)
-	smartTurnSpeculateThreshold  = float32(0.40)
 	smartTurnHesitationThreshold = float32(0.25)
 	gateMargin                   = 5.0
 	gateCalibFrames              = 50
@@ -117,12 +116,6 @@ func (p *sileroVADPool) Close() {
 			return
 		}
 	}
-}
-
-var sileroPool = newSileroVADPool(sileroPoolCap)
-
-func newSileroVAD(path string) VAD {
-	return newSileroVADFromPool(sileroPool, path)
 }
 
 func newSileroVADFromPool(pool *sileroVADPool, path string) VAD {
@@ -253,12 +246,9 @@ type endpointPolicy struct {
 	hasWords      bool
 	incomplete    bool
 	wordCount     int
-	lastWordAt    time.Duration
-	lastText      string
 	lastVoicedAt  time.Duration
 	firstVoicedAt time.Duration
 	speechFrames  int
-	vadFrames     int
 	gate          energyGate
 }
 
@@ -268,7 +258,6 @@ func (p *endpointPolicy) observeEnergy(at time.Duration, vadSpeech bool, rms flo
 		p.inVoice = false
 		return
 	}
-	p.vadFrames++
 	if p.voiced && rms < p.speechRMS*speechEnergyRatio {
 		p.gate.observe(rms, false, false)
 		p.inVoice = false
@@ -298,7 +287,7 @@ func (p *endpointPolicy) observeEnergy(at time.Duration, vadSpeech bool, rms flo
 	}
 }
 
-func (p *endpointPolicy) observeProgress(probeAt time.Duration, text string) bool {
+func (p *endpointPolicy) observeProgress(text string) bool {
 	words, fillerOnly, incomplete := inspectTranscript(text)
 	if fillerOnly || words == 0 {
 		return false
@@ -307,8 +296,6 @@ func (p *endpointPolicy) observeProgress(probeAt time.Duration, text string) boo
 	if !p.hasWords || words >= p.wordCount {
 		p.hasWords = true
 		p.wordCount = words
-		p.lastWordAt = probeAt
-		p.lastText = text
 		return true
 	}
 	return false
@@ -436,71 +423,36 @@ func isIncompleteWord(w string) bool {
 }
 
 func inspectTranscript(s string) (words int, fillerOnly, incomplete bool) {
-	end := len(s)
-	for end > 0 && strings.ContainsRune(" \t\n\r", rune(s[end-1])) {
-		end--
-	}
-	if end == 0 {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
 		return 0, true, false
 	}
-	incompleteComma := s[end-1] == ','
-	terminated := strings.ContainsRune(".,?!", rune(s[end-1]))
-	var buf [32]byte
-	var wlen, lastLen int
-	var lastBuf [32]byte
-	allFiller := true
-	flush := func() {
-		if wlen == 0 {
-			return
-		}
-		words++
-		w := string(buf[:wlen])
-		if !fillerWords[w] {
-			allFiller = false
-		}
-		copy(lastBuf[:], buf[:wlen])
-		lastLen = wlen
-		wlen = 0
-	}
-	for _, r := range s[:end] {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '\'' || r == '-' {
-			if r >= 'A' && r <= 'Z' {
-				r += 'a' - 'A'
-			}
-			if wlen < len(buf) {
-				if r < 128 {
-					buf[wlen] = byte(r)
-					wlen++
-				} else {
-					wlen += copy(buf[wlen:], string(unicode.ToLower(r)))
-				}
-			}
-		} else {
-			flush()
-		}
-	}
-	flush()
-	if words == 0 || (words <= 2 && allFiller) {
+	toks := strings.FieldsFunc(strings.ToLower(trimmed), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '\'' && r != '-'
+	})
+	if len(toks) == 0 {
 		return 0, true, false
 	}
-	lastWord := string(lastBuf[:lastLen])
-	return words, false, incompleteComma || fillerWords[lastWord] || (!terminated && isIncompleteWord(lastWord))
+	if len(toks) <= 2 {
+		allFiller := true
+		for _, w := range toks {
+			if !fillerWords[w] {
+				allFiller = false
+				break
+			}
+		}
+		if allFiller {
+			return 0, true, false
+		}
+	}
+	lastByte := trimmed[len(trimmed)-1]
+	lastWord := toks[len(toks)-1]
+	incompleteComma := lastByte == ','
+	terminated := strings.ContainsRune(".,?!", rune(lastByte))
+	return len(toks), false, incompleteComma || fillerWords[lastWord] || (!terminated && isIncompleteWord(lastWord))
 }
 
 func isFillerTranscript(s string) bool {
-	words := strings.FieldsFunc(strings.ToLower(strings.TrimSpace(s)), func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-' && r != '\''
-	})
-	if len(words) == 0 {
-		return true
-	}
-	if len(words) > 2 {
-		return false
-	}
-	for _, w := range words {
-		if !fillerWords[w] {
-			return false
-		}
-	}
-	return true
+	_, fillerOnly, _ := inspectTranscript(s)
+	return fillerOnly
 }

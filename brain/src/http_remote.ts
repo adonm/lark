@@ -1,6 +1,6 @@
 // Scoped /remote page: token auth, SSE state/capture streams, remote commands,
 // the PWA manifest and icons, history, and byte-range WAV playback.
-import { createReadStream, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
@@ -16,6 +16,7 @@ import {
 } from "./remote.ts";
 import type { PortraitManager } from "./portraits.ts";
 import type { ModelConfigView, ModelSpecs } from "./opencode.ts";
+import { errMessage } from "./util.ts";
 import {
   REMOTE_CSP,
   assertIdle,
@@ -23,13 +24,14 @@ import {
   cookieValue,
   fail,
   integer,
-  okState,
+  parseModelPatch,
   readJson,
   requiredText,
   sendBytes,
   sendError,
   sendJson,
   serveCachedAsset,
+  streamFile,
   text,
   type CachedAsset,
 } from "./http_common.ts";
@@ -218,22 +220,11 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
       return;
     }
     if (path === `${REMOTE_PATH}/pwa/icon-192.png` || path === `${REMOTE_PATH}/pwa/icon-512.png` || path === `${REMOTE_PATH}/pwa/maskable-512.png`) {
-      const portraitDir = portraits?.dirFor(companion?.portraitId ?? "");
-      if (portraitDir !== undefined) {
-        try {
-          serveCachedAsset(_req, res, {
-            file: join(portraitDir, "sheet.png"),
-            cache: portraitCache,
-            kind: "image/png",
-            headers: { "cache-control": "private, max-age=60", "content-security-policy": REMOTE_CSP },
-            notFound: "No portrait",
-            readNotFound: "No portrait",
-          });
-          trimPortraitCache();
-          return;
-        } catch {
-          // Fall back to the 1px PNG when the portrait file is unavailable.
-        }
+      try {
+        servePortrait(_req, res, scope.companionId, { "content-security-policy": REMOTE_CSP });
+        return;
+      } catch {
+        // Fall back to the 1px PNG when the portrait file is unavailable.
       }
       sendBytes(res, 200, "image/png", ONE_PIXEL_PNG, { "content-security-policy": REMOTE_CSP });
       return;
@@ -322,7 +313,12 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
     keep.unref?.();
   }
 
-  function servePortrait(req: IncomingMessage, res: ServerResponse, companionId: string): void {
+  function servePortrait(
+    req: IncomingMessage,
+    res: ServerResponse,
+    companionId: string,
+    extraHeaders: Record<string, string> = {},
+  ): void {
     const companion = db.getCompanion(companionId);
     const dir = portraits?.dirFor(companion?.portraitId ?? "");
     if (dir === undefined) throw fail(404, "No portrait");
@@ -330,11 +326,15 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
       file: join(dir, "sheet.png"),
       cache: portraitCache,
       kind: "image/png",
-      headers: { "cache-control": "private, max-age=60" },
+      headers: { "cache-control": "private, max-age=60", ...extraHeaders },
       notFound: "No portrait",
       readNotFound: "No portrait",
     });
     trimPortraitCache();
+  }
+
+  function okState(res: ServerResponse, companionId: string, message: string): void {
+    sendJson(res, 200, { ok: true, message, state: buildSnapshot(companionId) });
   }
 
   async function handleRemoteApi(req: IncomingMessage, res: ServerResponse, path: string, scope: RemoteTokenScope): Promise<void> {
@@ -351,7 +351,7 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
       const message = requiredText(body.text, "text", 500, "Enter something to say");
       const delivered = await router.sayNow(companionId, message);
       if (!delivered) throw fail(409, "Device is offline");
-      okState(res, router, companionId, "Said it.");
+      okState(res, companionId, "Said it.");
       return;
     }
     if (name === "broadcast" && method === "POST") {
@@ -359,36 +359,18 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
       const message = requiredText(body.text, "text", 500, "Enter something to broadcast");
       const result = await router.broadcast(message);
       if (result.count === 0) throw fail(409, "No devices are online");
-      sendJson(res, 200, {
-        ok: true,
-        message: `Announced to ${result.count} ${result.count === 1 ? "room" : "rooms"}.`,
-        state: buildSnapshot(companionId),
-      });
+      okState(res, companionId, `Announced to ${result.count} ${result.count === 1 ? "room" : "rooms"}.`);
       return;
     }
     if (name === "models" && method === "POST") {
       if (modelsApi === undefined) throw fail(503, "Model configuration unavailable");
-      const body = await readJson(req);
-      const reset = body.reset === undefined ? false : boolean(body.reset, "reset");
-      const patch: Partial<ModelSpecs> & { reset?: boolean } = reset ? { reset: true } : {};
-      if (!reset) {
-        if (body.primary !== undefined && body.primary !== "") patch.primary = text(body.primary, "primary", 160);
-        if (body.fallback !== undefined && body.fallback !== "") patch.fallback = text(body.fallback, "fallback", 160);
-        if (body.deep !== undefined && body.deep !== "") patch.deep = text(body.deep, "deep", 160);
-        if (patch.primary === undefined && patch.fallback === undefined && patch.deep === undefined) {
-          throw fail(400, "Provide primary, fallback, deep, or reset: true");
-        }
-      }
+      const patch = parseModelPatch(await readJson(req), true);
       try {
         modelsApi.set(patch);
       } catch (error) {
-        throw fail(400, error instanceof Error ? error.message : String(error));
+        throw fail(400, errMessage(error));
       }
-      sendJson(res, 200, {
-        ok: true,
-        message: reset ? "Models reset to defaults." : "Models updated.",
-        state: buildSnapshot(companionId),
-      });
+      okState(res, companionId, patch.reset ? "Models reset to defaults." : "Models updated.");
       return;
     }
     if (name === "volume" && method === "POST") {
@@ -397,13 +379,13 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
       const owned = router.onlineTerminals(companionId).some((state) => state.id === terminal) || db.getTerminal(terminal)?.companionId === companionId;
       if (!owned) throw fail(403, "Terminal out of scope");
       router.setVolume(terminal, integer(body.volume, "volume"));
-      okState(res, router, companionId, "Volume updated.");
+      okState(res, companionId, "Volume updated.");
       return;
     }
     if (name === "voice" && method === "POST") {
       const body = await readJson(req);
       await router.setVoice(companionId, text(body.voice, "voice", 64), true);
-      okState(res, router, companionId, "Voice updated.");
+      okState(res, companionId, "Voice updated.");
       return;
     }
     if (name === "story/open" || name === "story/restart") {
@@ -415,7 +397,6 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
       else await router.openStory(companionId, story, false, readAloud);
       okState(
         res,
-        router,
         companionId,
         readAloud ? "Reading aloud on device." : name.endsWith("restart") ? "Started over on device." : "Opened on device.",
       );
@@ -486,19 +467,7 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
     }
     const range = req.headers.range;
     if (range === undefined) {
-      res.writeHead(200, {
-        "content-type": "audio/wav",
-        "content-length": String(info.size),
-        "accept-ranges": "bytes",
-        "x-content-type-options": "nosniff",
-      });
-      await new Promise<void>((resolveStream, rejectStream) => {
-        const stream = createReadStream(path);
-        stream.on("error", rejectStream);
-        res.on("finish", resolveStream);
-        res.on("close", resolveStream);
-        stream.pipe(res);
-      });
+      await streamFile(res, path, info.size, "audio/wav", { "accept-ranges": "bytes" });
       return;
     }
     const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());

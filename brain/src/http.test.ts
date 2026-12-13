@@ -25,7 +25,7 @@ async function server(): Promise<Server> {
   const db = new LarkDb(join(dir, "lark.db"));
   db.upsertCompanion({ id: "greg", name: "Greg", form: "a chameleon", configured: true });
   const edge = new FakeEdge();
-  const router = new Router({ db, edge, brain: new FakeBrain(), dataDir: dir, log: () => undefined });
+  const router = new Router({ db, edge, brain: new FakeBrain(), log: () => undefined });
   const remote = new RemoteManager({ db, localPort: 8765, runner: async () => ({ stdout: "", stderr: "", code: 0 }) });
   const captures = new CaptureStore({
     dir: join(dir, "debug"),

@@ -2,6 +2,7 @@
 // active scheduler. The row shape matches the Go server's `timers` table.
 import { randomBytes } from "node:crypto";
 import type { LarkDb, TimerRow } from "./db.ts";
+import { pad2 } from "./util.ts";
 
 export const TIMER_DEDUP_WINDOW_MS = 2 * 60 * 1000;
 export const TIMER_EXPIRY_MS = 2 * 60 * 1000;
@@ -83,11 +84,6 @@ export interface SchedulerOptions {
   maxTotal?: number;
 }
 
-interface Handle {
-  timer: ReturnType<typeof setTimeout>;
-  fireAt: number;
-}
-
 function randomID(): string {
   return randomBytes(12).toString("hex");
 }
@@ -158,12 +154,30 @@ function toRow(timer: Timer): TimerRow {
   };
 }
 
-function pad(value: number): string {
-  return String(value).padStart(2, "0");
+export function formatLocalTime(date: Date): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
 }
 
-export function formatLocalTime(date: Date): string {
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+export function timerState(timer: Timer, now = new Date()): TimerState {
+  const remaining = Math.max(0, timer.fireAt.getTime() - now.getTime());
+  return {
+    id: timer.id,
+    companion_id: timer.companionId,
+    label: timer.label,
+    say: timer.say,
+    notes: timer.notes,
+    ...(timer.recur === "" ? {} : { recur: timer.recur }),
+    wake_agent: timer.wakeAgent,
+    created_at: timer.createdAt,
+    chime: timer.chime,
+    fire_at: timer.fireAt,
+    fire_at_local: formatLocalTime(timer.fireAt),
+    remaining_s: Math.ceil(remaining / 1000),
+  };
+}
+
+export function timerStateFromRow(row: TimerRow, now = new Date()): TimerState {
+  return timerState(toTimer(row), now);
 }
 
 function localParts(raw: string): number[] | undefined {
@@ -207,21 +221,18 @@ export function parseTimerAt(raw: string): Date {
 
 function parseNotes(value: string | readonly string[] | undefined): string[] {
   if (value === undefined) return [];
-  if (typeof value === "string") {
-    const parts = value.split(/\s+/).filter(Boolean);
-    for (const part of parts) {
-      if (!/^[A-Ga-g][#b]?\d{1,2}:\d{1,5}$/.test(part)) {
-        throw new TimerError(400, "timer notes must look like C5:150 E5:150");
-      }
-    }
-    return parts;
-  }
-  return value.map((part) => {
+  const parts = typeof value === "string" ? value.split(/\s+/).filter(Boolean) : [...value];
+  for (const part of parts) {
     if (!/^[A-Ga-g][#b]?\d{1,2}:\d{1,5}$/.test(part)) {
       throw new TimerError(400, "timer notes must look like C5:150 E5:150");
     }
-    return part;
-  });
+  }
+  return parts;
+}
+
+function parseChime(value: string): Chime {
+  if (!CHIMES.includes(value as Chime)) throw new TimerError(400, "Unknown chime kind");
+  return value as Chime;
 }
 
 function shortText(value: string, max: number): string {
@@ -237,7 +248,7 @@ export class TimerScheduler {
   readonly #dedupWindowMs: number;
   readonly #maxPerDevice: number;
   readonly #maxTotal: number;
-  readonly #handles = new Map<string, Handle>();
+  readonly #handles = new Map<string, ReturnType<typeof setTimeout>>();
   // Timers the scheduler has just fired, so a late update/cancel can explain
   // that the deadline already passed instead of "not found".
   readonly #recentlyFired = new Map<string, { companionId: string; label: string; firedAtMs: number }>();
@@ -281,7 +292,7 @@ export class TimerScheduler {
 
   stop(): void {
     this.#closed = true;
-    for (const handle of this.#handles.values()) clearTimeout(handle.timer);
+    for (const timer of this.#handles.values()) clearTimeout(timer);
     this.#handles.clear();
   }
 
@@ -299,21 +310,15 @@ export class TimerScheduler {
   }
 
   state(timer: Timer, now = this.#now()): TimerState {
-    const remaining = Math.max(0, timer.fireAt.getTime() - now.getTime());
-    return {
-      id: timer.id,
-      companion_id: timer.companionId,
-      label: timer.label,
-      say: timer.say,
-      notes: timer.notes,
-      ...(timer.recur === "" ? {} : { recur: timer.recur }),
-      wake_agent: timer.wakeAgent,
-      created_at: timer.createdAt,
-      chime: timer.chime,
-      fire_at: timer.fireAt,
-      fire_at_local: formatLocalTime(timer.fireAt),
-      remaining_s: Math.ceil(remaining / 1000),
-    };
+    return timerState(timer, now);
+  }
+
+  #persistAndArm(timer: Timer, now: Date, insert: boolean): TimerState {
+    if (insert) this.#db.insertTimer(toRow(timer));
+    else this.#db.updateTimer(toRow(timer));
+    this.#arm(timer.id, Math.max(0, timer.fireAt.getTime() - now.getTime()));
+    this.#onChange?.();
+    return this.state(timer, now);
   }
 
   /** Set a new timer, collapsing a same-label deadline within two minutes. */
@@ -321,16 +326,9 @@ export class TimerScheduler {
     if (this.#closed) throw new TimerError(503, "Timers unavailable");
     const now = this.#now();
     const companionId = input.companionId.toLowerCase();
-    if (input.inSeconds !== undefined && input.at !== undefined) {
-      throw new TimerError(400, "Provide exactly one of in_seconds or at");
-    }
-    if (input.inSeconds === undefined && input.at === undefined) {
-      throw new TimerError(400, "Provide exactly one of in_seconds or at");
-    }
     const fireAt = this.#deadline(input, now);
     const label = shortText(input.label ?? "Timer", 60) || "Timer";
-    const chime = input.chime ?? "celebrate";
-    if (!CHIMES.includes(chime as Chime)) throw new TimerError(400, "Unknown chime kind");
+    const chime = parseChime(input.chime ?? "celebrate");
     const say = shortText(input.say ?? "", 600);
     const wakeAgent = input.wakeAgent ?? false;
     this.#validateWake(wakeAgent, fireAt, now);
@@ -344,43 +342,19 @@ export class TimerScheduler {
         if (normalizeLabel(other.label) !== normalized) continue;
         if (Math.abs(other.fireAt.getTime() - fireAt.getTime()) > this.#dedupWindowMs) continue;
         // Two near-identical spoken requests are one timer; the later deadline wins.
-        const updated: Timer = { ...other, label, say, chime, wakeAgent, fireAt, notes, recur };
-        this.#db.updateTimer(toRow(updated));
-        this.#arm(updated.id, Math.max(0, fireAt.getTime() - now.getTime()));
-        this.#onChange?.();
-        return this.state(updated, now);
+        return this.#persistAndArm({ ...other, label, say, chime, wakeAgent, fireAt, notes, recur }, now, false);
       }
     }
 
-    if (this.#db.countTimers(companionId) >= this.#maxPerDevice) {
-      throw new TimerError(
-        409,
-        `Timer limit reached (${this.#maxPerDevice} per device, ${this.#maxTotal} total)`,
-      );
-    }
-    if (this.#db.countTimers() >= this.#maxTotal) {
-      throw new TimerError(
-        409,
-        `Timer limit reached (${this.#maxPerDevice} per device, ${this.#maxTotal} total)`,
-      );
+    if (this.#db.countTimers(companionId) >= this.#maxPerDevice || this.#db.countTimers() >= this.#maxTotal) {
+      throw new TimerError(409, `Timer limit reached (${this.#maxPerDevice} per device, ${this.#maxTotal} total)`);
     }
 
-    const timer: Timer = {
-      id: randomID(),
-      companionId,
-      label,
-      say,
-      chime,
-      wakeAgent,
-      notes,
-      recur,
-      createdAt: now,
-      fireAt,
-    };
-    this.#db.insertTimer(toRow(timer));
-    this.#arm(timer.id, Math.max(0, fireAt.getTime() - now.getTime()));
-    this.#onChange?.();
-    return this.state(timer, now);
+    return this.#persistAndArm(
+      { id: randomID(), companionId, label, say, chime, wakeAgent, notes, recur, createdAt: now, fireAt },
+      now,
+      true,
+    );
   }
 
   update(id: string, companionId: string, edit: TimerEdit): TimerState {
@@ -391,10 +365,7 @@ export class TimerScheduler {
       throw new TimerError(403, "Companion out of scope");
     }
     const now = this.#now();
-    let timer = { ...existing };
-    if (edit.inSeconds !== undefined && edit.at !== undefined) {
-      throw new TimerError(400, "Provide exactly one of in_seconds or at");
-    }
+    const timer = { ...existing };
     if (edit.inSeconds !== undefined || edit.at !== undefined) {
       timer.fireAt = this.#deadline(edit, now);
     }
@@ -402,16 +373,10 @@ export class TimerScheduler {
     this.#validateWake(timer.wakeAgent, timer.fireAt, now);
     if (edit.label !== undefined) timer.label = shortText(edit.label, 60) || "Timer";
     if (edit.say !== undefined) timer.say = shortText(edit.say, 600);
-    if (edit.chime !== undefined) {
-      if (!CHIMES.includes(edit.chime as Chime)) throw new TimerError(400, "Unknown chime kind");
-      timer.chime = edit.chime;
-    }
+    if (edit.chime !== undefined) timer.chime = parseChime(edit.chime);
     if (edit.notes !== undefined) timer.notes = parseNotes(edit.notes);
     if (edit.recur !== undefined) timer.recur = parseRecur(edit.recur);
-    this.#db.updateTimer(toRow(timer));
-    this.#arm(timer.id, Math.max(0, timer.fireAt.getTime() - now.getTime()));
-    this.#onChange?.();
-    return this.state(timer, now);
+    return this.#persistAndArm(timer, now, false);
   }
 
   cancel(companionId: string, options: { id?: string; all?: boolean } = {}): string[] {
@@ -468,6 +433,9 @@ export class TimerScheduler {
   }
 
   #deadline(edit: TimerEdit, now: Date): Date {
+    if ((edit.inSeconds !== undefined) === (edit.at !== undefined)) {
+      throw new TimerError(400, "Provide exactly one of in_seconds or at");
+    }
     if (edit.inSeconds !== undefined) {
       const seconds = edit.inSeconds;
       if (!Number.isFinite(seconds) || seconds < this.#minSeconds || seconds > TIMER_MAX_SECONDS) {
@@ -475,8 +443,7 @@ export class TimerScheduler {
       }
       return new Date(now.getTime() + seconds * 1000);
     }
-    if (edit.at === undefined) throw new TimerError(400, "Provide exactly one of in_seconds or at");
-    const fireAt = parseTimerAt(edit.at);
+    const fireAt = parseTimerAt(edit.at!);
     const delay = fireAt.getTime() - now.getTime();
     if (delay <= 0 || delay > 24 * 60 * 60 * 1000) {
       throw new TimerError(400, "at must be RFC3339 or local time within the next 24 hours");
@@ -512,13 +479,13 @@ export class TimerScheduler {
       this.#onChange?.();
       this.#onFire(fired);
     }, safeDelay);
-    this.#handles.set(id, { timer, fireAt: delay });
+    this.#handles.set(id, timer);
   }
 
   #disarm(id: string): void {
-    const handle = this.#handles.get(id);
-    if (handle !== undefined) {
-      clearTimeout(handle.timer);
+    const timer = this.#handles.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
       this.#handles.delete(id);
     }
   }

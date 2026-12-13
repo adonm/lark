@@ -97,7 +97,6 @@ const voiceHost = host<App, Act, Record<string, unknown>, Snap>({
       db,
       edge,
       brain,
-      dataDir: dir,
       now: () => {
         app.nowMs += 1;
         return app.nowMs;

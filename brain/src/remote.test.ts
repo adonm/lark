@@ -296,7 +296,7 @@ test("HTTP admin, remote page, SSE, history, stories, captures and revoke", asyn
   const edge = new FakeEdge();
   edge.transcribeText = "capture words";
   const brain = new FakeBrain();
-  const router = new Router({ db, edge, brain, dataDir: dir, now: () => now, log: () => undefined });
+  const router = new Router({ db, edge, brain, now: () => now, log: () => undefined });
   edge.emit("terminal.connected", {
     terminal_id: "vocat-1",
     board: "esp-vocat",
@@ -540,7 +540,6 @@ test("remote portrait route keeps the SSE snapshot compact and revalidates with 
   writeFileSync(join(portraitDir, "sheet.png"), png);
   const portraits = {
     dirFor: (id: string) => (id === portraitId ? portraitDir : undefined),
-    available: true,
     request: async () => portraitId,
   };
   const edge = new FakeEdge();
@@ -548,7 +547,6 @@ test("remote portrait route keeps the SSE snapshot compact and revalidates with 
     db,
     edge,
     brain: new FakeBrain(),
-    dataDir: dir,
     portraits,
     log: () => undefined,
   });
@@ -608,7 +606,7 @@ test("admin tunnel routes list and stop active companion routes", async () => {
 
   const edge = new FakeEdge();
   const brain = new FakeBrain();
-  const router = new Router({ db, edge, brain, dataDir: dir, log: () => undefined });
+  const router = new Router({ db, edge, brain, log: () => undefined });
   const captures = new CaptureStore({
     dir: join(dir, "debug"),
     edge: edge as unknown as EdgeClient,

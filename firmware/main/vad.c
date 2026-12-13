@@ -45,7 +45,7 @@ vad_result_t vad_update(vad_t *v, uint32_t energy)
         ++v->voiced;
         v->silence = 0;
     } else if (++v->silence >= (v->voiced < LONG_UTTERANCE_FRAMES ? SHORT_SILENCE_FRAMES : LONG_SILENCE_FRAMES)) {
-        return v->voiced >= MIN_WORD_FRAMES ? VAD_SEND : VAD_NO_SPEECH;
+        return VAD_SEND;
     }
     return VAD_CONTINUE;
 }

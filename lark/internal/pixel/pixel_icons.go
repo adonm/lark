@@ -34,20 +34,6 @@ var pxIconPalette = map[string]imagecolor.RGBA{
 
 // 12x12 pixel sprites for Menu tiles and lists.
 var pxMenuSprites = map[string][]string{
-	"talk": {
-		"..pppppppp..",
-		".pwwwwwwwwp.",
-		".pwkwwwwkwp.",
-		".pwwwwwwwwp.",
-		".pwkkkkkkwp.",
-		".pwwwwwwwwp.",
-		"..pppppppp..",
-		"...pp.......",
-		"..p.........",
-		"............",
-		"............",
-		"............",
-	},
 	"books": {
 		"............",
 		".mmmmm.mmmm.",
@@ -179,16 +165,6 @@ var pxStatusSprites = map[string][]string{
 		"..mm...m",
 		"...m..m.",
 		"........",
-	},
-	"error": {
-		"...rr...",
-		"..rwwr..",
-		"..rwwr..",
-		".rrwwrr.",
-		".rrwwrr.",
-		"rrrrrrrr",
-		"rrrwwrrr",
-		"rrrrrrrr",
 	},
 }
 

@@ -1,42 +1,36 @@
 #!/usr/bin/env bash
 # Operator CLI. Most commands talk to the running brain over its loopback HTTP
-# API; OTA runs in the compiled lark-ops binary and library downloads/builds in
-# the separate lark-library provisioner.
+# API; library downloads/builds run in the separate lark-library provisioner.
 set -euo pipefail
 
 self=$(readlink -f -- "${BASH_SOURCE[0]}")
 repo=${LARK_REPO_DIR:-$(cd -- "$(dirname -- "$self")/.." && pwd)}
 data_home=${XDG_DATA_HOME:-$HOME/.local/share}
 
-library=${LARK_LIBRARY_BIN:-}
-if [[ -z $library ]]; then
-    for candidate in "$data_home/lark/lark-library" "$repo/lark-library"; do
-        if [[ -x $candidate ]]; then library=$candidate; break; fi
+find_bin() {
+    local name=$1 override=${2-} candidate
+    if [[ -n $override ]]; then
+        printf '%s\n' "$override"
+        return 0
+    fi
+    for candidate in "$data_home/lark/$name" "$repo/$name"; do
+        if [[ -x $candidate ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
     done
-fi
-if [[ -z $library ]] && command -v lark-library >/dev/null; then
-    library=$(command -v lark-library)
-fi
-ops=${LARK_OPS_BIN:-}
-if [[ -z $ops ]]; then
-    for candidate in "$data_home/lark/lark-ops" "$repo/lark-ops"; do
-        if [[ -x $candidate ]]; then ops=$candidate; break; fi
-    done
-fi
-if [[ -z $ops ]] && command -v lark-ops >/dev/null; then
-    ops=$(command -v lark-ops)
-fi
-need_library() {
-    if [[ -z $library ]]; then
-        printf 'lark: cannot find the lark-library binary; run scripts/setup-host.sh or set LARK_LIBRARY_BIN\n' >&2
-        exit 1
+    if candidate=$(command -v "$name" 2>/dev/null); then
+        printf '%s\n' "$candidate"
     fi
 }
-need_ops() {
-    if [[ -z $ops ]]; then
-        printf 'lark: cannot find the lark-ops binary; run scripts/setup-host.sh or set LARK_OPS_BIN\n' >&2
+require_bin() {
+    local name=$1 env_var=$2 path
+    path=$(find_bin "$name" "${!env_var-}")
+    if [[ -z $path ]]; then
+        printf 'lark: cannot find the %s binary; run scripts/setup-host.sh or set %s\n' "$name" "$env_var" >&2
         exit 1
     fi
+    printf '%s\n' "$path"
 }
 resolve_node() {
     local candidate mise_data
@@ -75,11 +69,6 @@ resolve_node() {
 }
 
 case ${1-} in
-    ota)
-        need_ops
-        shift
-        exec "$ops" ota "$@"
-        ;;
     deploy)
         shift
         exec "$repo/scripts/setup-host.sh" "$@"
@@ -97,7 +86,7 @@ case ${1-} in
                 exit 0
                 ;;
             *)
-                need_library
+                library=$(require_bin lark-library LARK_LIBRARY_BIN)
                 exec "$library" "$@"
                 ;;
         esac

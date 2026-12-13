@@ -101,9 +101,11 @@ static esp_err_t blit(frame_bounds_t area)
     return err;
 }
 
-static void display_show_offline(void)
+static void sync_wifi_ps(bool *low_latency, bool want)
 {
-    gfx_offline(fb);
+    if (!atomic_exchange(&ps_dirty, false) && *low_latency == want) return;
+    if (wifi_set_low_latency(want)) *low_latency = want;
+    else atomic_store(&ps_dirty, true);
 }
 
 static void paint_task(void *arg)
@@ -158,13 +160,7 @@ static void paint_task(void *arg)
             if (panel_on && esp_lcd_panel_disp_on_off(panel, false) == ESP_OK) {
                 panel_on = false;
             }
-            if (atomic_exchange(&ps_dirty, false) || low_latency) {
-                if (wifi_set_low_latency(false)) {
-                    low_latency = false;
-                } else {
-                    atomic_store(&ps_dirty, true);
-                }
-            }
+            sync_wifi_ps(&low_latency, false);
             continue;
         }
         frame_bounds_t area = dirty_bounds;
@@ -184,13 +180,7 @@ static void paint_task(void *arg)
         if (!panel_on && esp_lcd_panel_disp_on_off(panel, true) == ESP_OK) {
             panel_on = true;
         }
-        if (atomic_exchange(&ps_dirty, false) || !low_latency) {
-            if (wifi_set_low_latency(true)) {
-                low_latency = true;
-            } else {
-                atomic_store(&ps_dirty, true);
-            }
-        }
+        sync_wifi_ps(&low_latency, true);
         if (panel_on && level != applied && bsp_display_brightness_set(level) == ESP_OK) applied = level;
     }
 }
@@ -204,7 +194,7 @@ void display_set_link(bool connected)
     atomic_store(&shown_rev, 0);
     atomic_store(&last_activity, now_ms());
     if (!connected) {
-        display_show_offline();
+        gfx_offline(fb);
         dirty_bounds = (frame_bounds_t){ 0, 0, FRAME_WIDTH, FRAME_HEIGHT };
     }
     xSemaphoreGive(fb_lock);
@@ -278,7 +268,6 @@ void display_copy_fb_chunk(uint16_t *dst, size_t px_off, size_t px_count)
     xSemaphoreGive(fb_lock);
 }
 
-#if BOARD_HAS_TOUCH_IRQ
 static void touch_interrupt(esp_lcd_touch_handle_t controller)
 {
     (void)controller;
@@ -288,7 +277,17 @@ static void touch_interrupt(esp_lcd_touch_handle_t controller)
     vTaskNotifyGiveFromISR(h, &awaken);
     if (awaken) portYIELD_FROM_ISR();
 }
-#endif
+
+static void dispatch_touch(touch_event_t ev, uint16_t *press_rev)
+{
+    switch (ev.kind) {
+    case TOUCH_PRESS: *press_rev = atomic_load(&shown_rev); display_wake(); break;
+    case TOUCH_TAP: net_client_pointer(LARK_PTR_TAP, ev.x, ev.y, *press_rev); break;
+    case TOUCH_DRAG: net_client_pointer(LARK_PTR_DRAG, ev.x, ev.y, atomic_load(&shown_rev)); break;
+    case TOUCH_UP: net_client_pointer(LARK_PTR_UP, ev.x, ev.y, atomic_load(&shown_rev)); break;
+    case TOUCH_NONE: break;
+    }
+}
 
 static void touch_task(void *arg)
 {
@@ -296,30 +295,18 @@ static void touch_task(void *arg)
     touch_gesture_t gesture = { 0 };
     uint16_t press_rev = 0;
     for (;;) {
-#if BOARD_HAS_TOUCH_IRQ
         if (atomic_load_explicit(&touch_irq_ok, memory_order_acquire)) {
             ulTaskNotifyTake(pdTRUE, gesture.down ? pdMS_TO_TICKS(12) : portMAX_DELAY);
         } else {
             vTaskDelay(pdMS_TO_TICKS(gesture.down ? 12 : 30));
         }
-#else
-        vTaskDelay(pdMS_TO_TICKS(gesture.down ? 12 : 30));
-#endif
         uint32_t inj = atomic_exchange_explicit(&inject_tap, 0, memory_order_acq_rel);
         if (inj & (1u << 31)) {
-            uint16_t ix = (uint16_t)((inj >> 16) & 0x7fff);
-            uint16_t iy = (uint16_t)(inj & 0xffff);
-            touch_event_t ev = touch_gesture_update(&gesture, true, ix, iy, now_ms());
-            if (ev.kind == TOUCH_PRESS) {
-                press_rev = atomic_load(&shown_rev);
-                display_wake();
-            }
+            dispatch_touch(touch_gesture_update(&gesture, true, (uint16_t)((inj >> 16) & 0x7fff),
+                                                (uint16_t)(inj & 0xffff), now_ms()), &press_rev);
             vTaskDelay(pdMS_TO_TICKS(30));
             for (int r = 0; r < 2; ++r) {
-                ev = touch_gesture_update(&gesture, false, 0, 0, now_ms());
-                if (ev.kind == TOUCH_TAP) {
-                    net_client_pointer(LARK_PTR_TAP, ev.x, ev.y, press_rev);
-                }
+                dispatch_touch(touch_gesture_update(&gesture, false, 0, 0, now_ms()), &press_rev);
             }
             continue;
         }
@@ -328,14 +315,7 @@ static void touch_task(void *arg)
         if (esp_lcd_touch_read_data(touch) != ESP_OK ||
             esp_lcd_touch_get_data(touch, &p, &count, 1) != ESP_OK) continue;
         bool pressed = count && p.x < FRAME_WIDTH && p.y < FRAME_HEIGHT;
-        touch_event_t event = touch_gesture_update(&gesture, pressed, p.x, p.y, now_ms());
-        switch (event.kind) {
-        case TOUCH_PRESS: press_rev = atomic_load(&shown_rev); display_wake(); break;
-        case TOUCH_TAP: net_client_pointer(LARK_PTR_TAP, event.x, event.y, press_rev); break;
-        case TOUCH_DRAG: net_client_pointer(LARK_PTR_DRAG, event.x, event.y, atomic_load(&shown_rev)); break;
-        case TOUCH_UP: net_client_pointer(LARK_PTR_UP, event.x, event.y, atomic_load(&shown_rev)); break;
-        case TOUCH_NONE: break;
-        }
+        dispatch_touch(touch_gesture_update(&gesture, pressed, p.x, p.y, now_ms()), &press_rev);
     }
 }
 
@@ -357,28 +337,24 @@ esp_err_t display_init(void)
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "Enable LCD");
     // BOX-3's BSP sets the panel to landscape and already aligns GT911 coordinates.
     ESP_RETURN_ON_ERROR(bsp_touch_new(NULL, &touch), TAG, "Init " BOARD_TOUCH);
-    display_show_offline();
+    gfx_offline(fb);
     ESP_RETURN_ON_ERROR(blit((frame_bounds_t){ 0, 0, FRAME_WIDTH, FRAME_HEIGHT }), TAG, "First frame");
     ESP_RETURN_ON_ERROR(bsp_display_backlight_on(), TAG, "Enable backlight");
     ESP_RETURN_ON_ERROR(bsp_display_brightness_set(BRIGHT), TAG, "Set initial brightness");
     atomic_store(&last_activity, now_ms());
-#if BOARD_HAS_TOUCH_IRQ
     if (esp_lcd_touch_register_interrupt_callback(touch, touch_interrupt) == ESP_OK) {
         atomic_store_explicit(&touch_irq_ok, true, memory_order_release);
     } else {
         ESP_LOGW(TAG, "Touch interrupt unavailable; using poll wake");
     }
-#endif
     TaskHandle_t touch_reader = NULL;
     ESP_RETURN_ON_FALSE(xTaskCreate(paint_task, "painter", 4096, NULL, 2, &painter) == pdPASS &&
                         xTaskCreate(touch_task, "touch", 3072, NULL, 4, &touch_reader) == pdPASS,
                         ESP_ERR_NO_MEM, TAG, "Display tasks");
     atomic_store_explicit(&touch_handle, touch_reader, memory_order_release);
-#if BOARD_HAS_TOUCH_IRQ
     if (atomic_load_explicit(&touch_irq_ok, memory_order_acquire)) {
         xTaskNotifyGive(touch_reader);
     }
-#endif
     ESP_LOGI(TAG, BOARD_LCD " %dx%d LCD and " BOARD_TOUCH " touch initialized", FRAME_WIDTH, FRAME_HEIGHT);
     return ESP_OK;
 }

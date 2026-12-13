@@ -17,7 +17,7 @@ static void test_backoff_needs_welcome_to_reset(void)
     // A drop before WELCOME keeps the grown delay; only WELCOME restarts it.
     net_backoff_failed(&b);
     assert(net_backoff_delay_ms(&b) == NET_BACKOFF_MAX_MS);
-    net_backoff_connected(&b);
+    net_backoff_init(&b);
     assert(net_backoff_delay_ms(&b) == NET_BACKOFF_MIN_MS);
 }
 
@@ -26,13 +26,13 @@ static void test_terminal_reject_backs_off_but_keeps_retrying(void)
     net_backoff_t b;
     net_backoff_init(&b);
     for (int i = 0; i < 8; ++i) {
-        net_backoff_rejected(&b);
+        net_backoff_failed(&b);
         assert(net_backoff_delay_ms(&b) <= NET_BACKOFF_MAX_MS);
     }
     // Bad token/version never halts the board; it settles at the 30 s cap and
     // recovers as soon as the server accepts a WELCOME.
     assert(net_backoff_delay_ms(&b) == NET_BACKOFF_MAX_MS);
-    net_backoff_connected(&b);
+    net_backoff_init(&b);
     assert(net_backoff_delay_ms(&b) == NET_BACKOFF_MIN_MS);
 }
 

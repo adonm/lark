@@ -382,8 +382,6 @@ test("in-process startup, companion instruction, and streaming deltas", async ()
   model.reset();
   const sessionID = await brain.createSession({ id: "cake", name: "Cake", personality: "a curious cat" });
   assert.equal(db.getSession("cake")?.sessionId, sessionID);
-  assert.equal(await brain.sessionExists(sessionID), true);
-  assert.equal(await brain.sessionExists("ses_missing_from_old_store"), false);
   const entries = await brain.sessionInstructions(sessionID);
   const companion = entries.find((entry) => entry.key === "lark.companion");
   assert.deepEqual(companion?.value, { id: "cake", name: "Cake", personality: "a curious cat" });

@@ -2,11 +2,7 @@ package edge
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -203,7 +199,10 @@ func (m *Models) load(name, dataDir string) error {
 		m.mu.Unlock()
 	case "silero":
 		path := filepath.Join(dataDir, "stt-models", sileroModel)
-		if err := checkSileroModel(path); err != nil {
+		if err := audio.VerifyFileSHA256(path, sileroSHA256,
+			"cannot read Silero v6.3 model; run scripts/setup-host.sh",
+			"Silero model does not match the pinned Silero v6.3 ONNX",
+		); err != nil {
 			return err
 		}
 		probe := newSileroVADFromPool(m.vadPool, path)
@@ -240,16 +239,4 @@ func (m *Models) close() {
 	if vadPool != nil {
 		vadPool.Close()
 	}
-}
-
-func checkSileroModel(path string) error {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return errors.New("cannot read Silero v6.3 model; run scripts/setup-host.sh")
-	}
-	sum := sha256.Sum256(raw)
-	if hex.EncodeToString(sum[:]) != sileroSHA256 {
-		return errors.New("Silero model does not match the pinned Silero v6.3 ONNX")
-	}
-	return nil
 }

@@ -55,7 +55,7 @@ const httpHost = host<App, Act, Record<string, unknown>, Snap>({
     const edge = new FakeEdge();
     const brain = new FakeBrain();
     let nowMs = 1_760_000_000_000;
-    const router = new Router({ db, edge, brain, dataDir: dir, now: () => (nowMs += 10) });
+    const router = new Router({ db, edge, brain, now: () => (nowMs += 10) });
     edge.emit("terminal.connected", {
       terminal_id: "vocat-1",
       board: "esp-vocat",

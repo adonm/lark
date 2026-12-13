@@ -18,6 +18,16 @@ static void header(uint8_t *packet, unsigned x, unsigned y, unsigned w, unsigned
     memcpy(packet, bytes, sizeof(bytes));
 }
 
+static bool frame_apply(uint16_t *out_fb, const uint8_t *data, size_t len, frame_rect_t *dirty)
+{
+    if (!out_fb || !dirty) return false;
+    frame_decoded_t decoded;
+    if (!frame_decode(data, len, &decoded)) return false;
+    frame_commit(out_fb, &decoded);
+    *dirty = decoded.rect;
+    return true;
+}
+
 static void apply(const uint8_t *data, size_t len, unsigned x, unsigned y, unsigned w, unsigned h)
 {
     frame_rect_t dirty;
@@ -218,6 +228,14 @@ static void test_lz4(void)
     reject(bad_offset, sizeof(bad_offset));
     bad_offset[FRAME_HEADER_SIZE + 5] = 0x00; // offset 0
     reject(bad_offset, sizeof(bad_offset));
+
+    // Trailing token with zero literals and non-zero match nibble must be rejected.
+    uint8_t bad_tail[sizeof(sub_pkt) + 1];
+    memcpy(bad_tail, sub_pkt, sp);
+    for (uint8_t tok = 0x01; tok <= 0x0f; ++tok) {
+        bad_tail[sp] = tok;
+        reject(bad_tail, sp + 1);
+    }
 }
 
 static void test_jpeg(void)

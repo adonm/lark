@@ -73,83 +73,32 @@ static uint8_t *frame_scratch(size_t needed)
 #endif
 }
 
-static bool rle_valid(const uint8_t *p, size_t len, size_t pixels)
+static bool decode_rle(uint16_t *out, const uint8_t *p, size_t len, size_t pixels)
 {
-    while (pixels && len) {
+    size_t pos = 0;
+    while (pos < pixels && len) {
         uint8_t tag = *p++;
         --len;
         size_t run = (tag & 0x7f) + 1;
         size_t bytes = (tag & 0x80) ? 2 : run * 2;
-        if (run > pixels || bytes > len) return false;
-        p += bytes;
-        len -= bytes;
-        pixels -= run;
-    }
-    return pixels == 0 && len == 0;
-}
-
-static void decode_rle(uint16_t *out, const uint8_t *p, size_t pixels)
-{
-    size_t pos = 0;
-    while (pos < pixels) {
-        uint8_t tag = *p++;
-        size_t run = (tag & 0x7f) + 1;
+        if (run > pixels - pos || bytes > len) return false;
         if (tag & 0x80) {
             uint16_t pixel;
             // Copy the representation, not a numeric RGB565 value.
             memcpy(&pixel, p, 2);
-            p += 2;
             for (size_t i = 0; i < run; ++i) out[pos++] = pixel;
         } else {
-            memcpy(out + pos, p, run * 2);
-            p += run * 2;
+            memcpy(out + pos, p, bytes);
             pos += run;
         }
+        p += bytes;
+        len -= bytes;
     }
+    return pos == pixels && len == 0;
 }
 
 #ifndef ESP_PLATFORM
 // Host-only test doubles for the vendor decoders used on device; see frame.h.
-static bool lz4_block_valid(const uint8_t *src, size_t src_len, size_t expected_dst)
-{
-    const uint8_t *ip = src, *iend = src + src_len;
-    size_t dst_pos = 0;
-    while (ip < iend) {
-        uint8_t token = *ip++;
-        size_t lit_len = token >> 4;
-        if (lit_len == 15) {
-            uint8_t s;
-            do {
-                if (ip >= iend) return false;
-                s = *ip++;
-                if (lit_len > SIZE_MAX - s) return false;
-                lit_len += s;
-            } while (s == 255);
-        }
-        if (lit_len > (size_t)(iend - ip) || lit_len > expected_dst - dst_pos) return false;
-        ip += lit_len;
-        dst_pos += lit_len;
-        if (ip == iend) break;
-        if ((size_t)(iend - ip) < 2) return false;
-        uint16_t offset = le16(ip);
-        ip += 2;
-        if (offset == 0 || offset > dst_pos) return false;
-        size_t match_len = (token & 0x0f) + 4;
-        if ((token & 0x0f) == 15) {
-            uint8_t s;
-            do {
-                if (ip >= iend) return false;
-                s = *ip++;
-                if (match_len > SIZE_MAX - s) return false;
-                match_len += s;
-            } while (s == 255);
-        }
-        if (match_len > expected_dst - dst_pos) return false;
-        dst_pos += match_len;
-    }
-    return dst_pos == expected_dst && ip == iend;
-}
-
 static int lz4_block_decode(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap)
 {
     const uint8_t *ip = src, *iend = src + src_len;
@@ -167,10 +116,10 @@ static int lz4_block_decode(const uint8_t *src, size_t src_len, uint8_t *dst, si
             } while (s == 255);
         }
         if (lit_len > (size_t)(iend - ip) || lit_len > (size_t)(oend - op)) return -1;
-        memcpy(op, ip, lit_len);
+        if (lit_len) memcpy(op, ip, lit_len);
         ip += lit_len;
         op += lit_len;
-        if (ip == iend) break;
+        if (ip == iend) return (token & 0x0f) == 0 ? (int)(op - dst) : -1;
         if ((size_t)(iend - ip) < 2) return -1;
         uint16_t offset = le16(ip);
         ip += 2;
@@ -241,7 +190,6 @@ static const uint8_t *decode_lz4(const uint8_t *payload, size_t len, frame_rect_
 #ifdef ESP_PLATFORM
     int dec = LZ4_decompress_safe((const char *)payload, (char *)dst, (int)len, (int)expected);
 #else
-    if (!lz4_block_valid(payload, len, expected)) return NULL;
     int dec = lz4_block_decode(payload, len, dst, expected);
 #endif
     return dec == (int)expected ? dst : NULL;
@@ -260,10 +208,7 @@ static bool decode_jpeg(const uint8_t *payload, size_t len, frame_rect_t r, cons
             return false;
         }
     }
-    jpeg_dec_io_t io = {
-        .inbuf = (uint8_t *)payload,
-        .inbuf_len = (int)len,
-    };
+    jpeg_dec_io_t io = { .inbuf = (uint8_t *)payload, .inbuf_len = (int)len };
     jpeg_dec_header_info_t info = { 0 };
     int outbuf_len = 0;
     size_t min_bytes = (size_t)r.w * (size_t)r.h * 2;
@@ -271,25 +216,19 @@ static bool decode_jpeg(const uint8_t *payload, size_t len, frame_rect_t r, cons
         info.width != r.w || info.height != r.h ||
         jpeg_dec_get_outbuf_len(jpeg_dec, &outbuf_len) != JPEG_ERR_OK ||
         outbuf_len <= 0 || (size_t)outbuf_len < min_bytes) {
-        jpeg_dec_close(jpeg_dec);
-        jpeg_dec = NULL;
-        return false;
+        goto fail;
     }
     uint8_t *out = frame_scratch((size_t)outbuf_len);
-    if (!out) {
-        jpeg_dec_close(jpeg_dec);
-        jpeg_dec = NULL;
-        return false;
-    }
+    if (!out) goto fail;
     io.outbuf = out;
     io.out_size = outbuf_len;
-    if (jpeg_dec_process(jpeg_dec, &io) != JPEG_ERR_OK) {
-        jpeg_dec_close(jpeg_dec);
-        jpeg_dec = NULL;
-        return false;
-    }
+    if (jpeg_dec_process(jpeg_dec, &io) != JPEG_ERR_OK) goto fail;
     *out_pixels = out;
     return true;
+fail:
+    jpeg_dec_close(jpeg_dec);
+    jpeg_dec = NULL;
+    return false;
 #else
     *out_pixels = NULL;
     return jpeg_valid(payload, len, r.w, r.h);
@@ -314,10 +253,8 @@ bool frame_decode(const uint8_t *data, size_t len, frame_decoded_t *out)
         decoded = payload;
         break;
     case FRAME_CODEC_RLE565: {
-        if (!rle_valid(payload, len, pixels)) return false;
         uint8_t *scratch = frame_scratch(pixels * 2);
-        if (!scratch) return false;
-        decode_rle((uint16_t *)scratch, payload, pixels);
+        if (!scratch || !decode_rle((uint16_t *)scratch, payload, len, pixels)) return false;
         decoded = scratch;
         break;
     }
@@ -348,14 +285,4 @@ void frame_commit(uint16_t *fb, const frame_decoded_t *decoded)
             memcpy(fb + (r.y + row) * FRAME_WIDTH + r.x, decoded->pixels + row * row_bytes, row_bytes);
         }
     }
-}
-
-bool frame_apply(uint16_t *fb, const uint8_t *data, size_t len, frame_rect_t *dirty)
-{
-    if (!fb || !dirty) return false;
-    frame_decoded_t decoded;
-    if (!frame_decode(data, len, &decoded)) return false;
-    frame_commit(fb, &decoded);
-    *dirty = decoded.rect;
-    return true;
 }

@@ -3,12 +3,15 @@ package edge
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"strings"
 	"testing"
 	"time"
 
+	"lark/internal/audio"
 	proto "lark/internal/proto"
 )
 
@@ -343,7 +346,7 @@ func TestPBTEndpointPolicyTerminationAndFloor(t *testing.T) {
 				t.Fatalf("trial %d: stay threshold %v > enter threshold %v", trial, p.gate.stay(), p.gate.enter())
 			}
 			if step%12 == 0 && p.voiced {
-				p.observeProgress(at, "hello there friend")
+				p.observeProgress("hello there friend")
 			}
 			st := rng.Float32()
 			dec := p.classify(at, endpointCap, endpointLimit, st)
@@ -377,5 +380,397 @@ func TestPBTEndpointPolicyTerminationAndFloor(t *testing.T) {
 				t.Fatalf("trial %d: valid speech+pause was discarded (%v)", trial, stopDecision)
 			}
 		}
+	}
+}
+
+// TestPBTInspectTranscriptEquivalence fuzzes inspectTranscript and
+// isFillerTranscript across 2,000 randomized transcripts containing fillers,
+// contractions, punctuation, >32-byte words, and Unicode, verifying exact
+// filler agreement and structural invariants.
+func TestPBTInspectTranscriptEquivalence(t *testing.T) {
+	rng := rand.New(rand.NewPCG(0x494e5350, 0x45435431))
+	tokens := []string{
+		"uh", "um", "umm", "er", "erm", "ah", "eh", "oh", "hm", "hmm", "mm", "mmm",
+		"mhm", "huh", "uh-huh", "mm-hmm", "UH", "Um", "MM-HMM",
+		"and", "but", "the", "with", "because", "would", "can", "to",
+		"hello", "world", "don't", "can't", "it's", "o'clock", "well-known",
+		"über", "café", "naïve", "日本語", "🦊", "123", "42nd",
+		strings.Repeat("a", 31),
+		strings.Repeat("b", 32),
+		strings.Repeat("c", 48),
+		"uh" + strings.Repeat("x", 36),
+		strings.Repeat("é", 20), // 40 bytes, exercises multi-byte truncation at buf[32]
+	}
+	seps := []string{" ", "  ", "\t", "\n", ", ", ". ", "? ", "! ", " — ", "; ", ": ", "... "}
+	trailers := []string{"", " ", "  \t\n", ",", ", ", ".", ". ", "?", "!", "...", " —"}
+
+	for trial := range 2000 {
+		var b strings.Builder
+		if rng.IntN(4) == 0 {
+			b.WriteString(seps[rng.IntN(len(seps))])
+		}
+		nTok := rng.IntN(10)
+		for i := range nTok {
+			if i > 0 {
+				b.WriteString(seps[rng.IntN(len(seps))])
+			}
+			b.WriteString(tokens[rng.IntN(len(tokens))])
+		}
+		b.WriteString(trailers[rng.IntN(len(trailers))])
+		s := b.String()
+
+		words, fillerOnly, incomplete := inspectTranscript(s)
+		gotFiller := isFillerTranscript(s)
+
+		if fillerOnly != gotFiller {
+			t.Fatalf("trial %d: inspectTranscript(%q) fillerOnly=%v != isFillerTranscript=%v (words=%d, incomplete=%v)",
+				trial, s, fillerOnly, gotFiller, words, incomplete)
+		}
+		if words < 0 || words > len(s) {
+			t.Fatalf("trial %d: words=%d out of bounds for len=%d (%q)", trial, words, len(s), s)
+		}
+		if fillerOnly {
+			if words != 0 || incomplete {
+				t.Fatalf("trial %d: fillerOnly=true must return words=0, incomplete=false; got words=%d incomplete=%v (%q)",
+					trial, words, incomplete, s)
+			}
+		} else {
+			if words <= 0 {
+				t.Fatalf("trial %d: fillerOnly=false must return words > 0; got %d (%q)", trial, words, s)
+			}
+			trimmed := strings.TrimRight(s, " \t\n\r")
+			if strings.HasSuffix(trimmed, ",") && !incomplete {
+				t.Fatalf("trial %d: trailing comma with non-filler transcript must set incomplete=true (%q)", trial, s)
+			}
+		}
+	}
+
+	// Deterministic edge cases: pure punctuation, empty, >2 fillers, contractions.
+	if w, f, inc := inspectTranscript(""); w != 0 || !f || inc {
+		t.Fatalf("empty = (%d,%v,%v)", w, f, inc)
+	}
+	if w, f, inc := inspectTranscript("... !!! ???"); w != 0 || !f || inc {
+		t.Fatalf("punct-only = (%d,%v,%v)", w, f, inc)
+	}
+	if w, f, inc := inspectTranscript("uh um er"); w != 3 || f || !inc {
+		t.Fatalf("3 fillers = (%d,%v,%v), want (3,false,true)", w, f, inc)
+	}
+	if isFillerTranscript("uh um er") {
+		t.Fatal("isFillerTranscript(3 fillers) = true, want false")
+	}
+}
+
+// fastPBTFakeTTS returns a valid 16 kHz sine clip immediately with zero delay.
+type fastPBTFakeTTS struct {
+	clip []float32
+}
+
+func newFastPBTFakeTTS() *fastPBTFakeTTS {
+	clip := make([]float32, 320) // 20 ms at 16 kHz
+	for i := range clip {
+		clip[i] = float32(0.4 * math.Sin(2*math.Pi*440*float64(i)/sampleRate))
+	}
+	return &fastPBTFakeTTS{clip: clip}
+}
+
+func (f *fastPBTFakeTTS) Generate(string, audio.Voice, func() bool) ([]float32, int) {
+	return f.clip, sampleRate
+}
+
+func (f *fastPBTFakeTTS) Close() {}
+
+// TestPBTPlaybackStateMachine fuzzes interleaved TTS, PCM (tune), ephemeral
+// filler/preview, stop, capture-interruption, and firmware ack sequences on
+// Terminal.handle, asserting single-stream wire ownership, deferred-TTS safety,
+// and exactly-once playback.done settlement for every started stream.
+func TestPBTPlaybackStateMachine(t *testing.T) {
+	rng := rand.New(rand.NewPCG(0x504c4159, 0x4241434b))
+	fakeTTS := newFastPBTFakeTTS()
+	shortPCM := make([]byte, 640) // 20 ms at 16 kHz -> 1 chunk, no pacing sleep
+	for i := 0; i < len(shortPCM); i += 2 {
+		le.PutUint16(shortPCM[i:], uint16(int16(4000)))
+	}
+
+	for trial := range 120 {
+		e := &Edge{
+			models: &Models{tts: fakeTTS},
+			brains: make(map[*ipcClient]struct{}),
+			done:   make(chan struct{}),
+			logf:   func(string, ...any) {},
+		}
+		brain := &ipcClient{
+			e:    e,
+			out:  make(chan []byte, 512),
+			done: make(chan struct{}),
+		}
+		e.addBrain(brain)
+
+		term := &Terminal{
+			info:  terminalInfo{id: fmt.Sprintf("pbt-%d", trial)},
+			deps:  terminalDeps{e: e},
+			cache: newClipCache(1 << 20),
+			life: terminalLife{
+				events: make(chan termEvent, 256),
+				done:   make(chan struct{}),
+			},
+		}
+		nc := &nativeConn{
+			ctrlOut:     make(chan outMsg, 256),
+			pcmOut:      make(chan outMsg, 256),
+			endNotify:   make(chan struct{}, 1),
+			frameNotify: make(chan struct{}, 1),
+		}
+		term.conn.native.Store(nc)
+
+		wireOwner := uint64(0)
+		started := make(map[uint64]bool)
+		everDeferred := make(map[uint64]bool)
+		doneCount := make(map[uint64]int)
+		var allSeenIDs []uint64
+		startedDoneChans := make(map[<-chan struct{}]bool)
+		trackActiveDone := func() {
+			if term.playback.tts != nil && term.playback.tts.started {
+				startedDoneChans[term.playback.tts.done] = true
+			}
+			if term.playback.pcm != nil {
+				startedDoneChans[term.playback.pcm.done] = true
+			}
+		}
+
+		drainWireAndEvents := func(step int) {
+			// Process any ready actor events emitted by background stream goroutines.
+			for {
+				select {
+				case ev := <-term.life.events:
+					term.handle(ev)
+				default:
+					goto drainedEvents
+				}
+			}
+		drainedEvents:
+			for {
+				msg, _, ok := nc.nextMsg()
+				if !ok {
+					break
+				}
+				if msg.msgType != proto.MsgTTSCtrl {
+					continue
+				}
+				c, ok := proto.DecodeProtoTTSCtrl(msg.payload)
+				if !ok {
+					t.Fatalf("trial %d step %d: bad TTSCtrl payload", trial, step)
+				}
+				switch c.Op {
+				case proto.TtsOpStart:
+					if wireOwner != 0 {
+						t.Fatalf("trial %d step %d: TtsOpStart(%d) while stream %d still owns wire",
+							trial, step, c.AudioID, wireOwner)
+					}
+					if started[c.AudioID] {
+						t.Fatalf("trial %d step %d: duplicate TtsOpStart for stream %d", trial, step, c.AudioID)
+					}
+					wireOwner = c.AudioID
+					started[c.AudioID] = true
+					allSeenIDs = append(allSeenIDs, c.AudioID)
+				case proto.TtsOpEnd:
+					if wireOwner != c.AudioID {
+						t.Fatalf("trial %d step %d: TtsOpEnd(%d) but wireOwner=%d", trial, step, c.AudioID, wireOwner)
+					}
+				case proto.TtsOpStop:
+					if wireOwner == c.AudioID {
+						wireOwner = 0
+					}
+				}
+			}
+			for {
+				select {
+				case raw := <-brain.out:
+					var ev map[string]any
+					if err := json.Unmarshal(raw, &ev); err != nil {
+						t.Fatalf("trial %d step %d: unmarshal brain event: %v", trial, step, err)
+					}
+					if ev["type"] != "playback.done" {
+						continue
+					}
+					sid := uint64(ev["stream_id"].(float64))
+					if !started[sid] {
+						t.Fatalf("trial %d step %d: playback.done for unstarted stream %d (deferred=%v)",
+							trial, step, sid, everDeferred[sid])
+					}
+					doneCount[sid]++
+					if doneCount[sid] > 1 {
+						t.Fatalf("trial %d step %d: duplicate playback.done (%d) for stream %d",
+							trial, step, doneCount[sid], sid)
+					}
+				default:
+					return
+				}
+			}
+		}
+
+		checkInvariants := func(step int) {
+			if term.playback.tts != nil && term.playback.pcm != nil && term.playback.tts.started {
+				t.Fatalf("trial %d step %d: both tts (%d) and pcm (%d) started concurrently",
+					trial, step, term.playback.tts.id, term.playback.pcm.id)
+			}
+			if term.playback.heldDone != 0 && term.playback.tts == nil && term.playback.awaitAck == 0 {
+				t.Fatalf("trial %d step %d: orphaned heldDone=%d with no active TTS or awaitAck",
+					trial, step, term.playback.heldDone)
+			}
+		}
+
+		waitStreamDone := func(ch <-chan struct{}, step int) {
+			select {
+			case <-ch:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("trial %d step %d: background playback goroutine hung", trial, step)
+			}
+		}
+
+		steps := 20 + rng.IntN(25)
+		for step := range steps {
+			drainWireAndEvents(step)
+			checkInvariants(step)
+
+			switch rng.IntN(8) {
+			case 0: // Start TTS at any state (preempts active/awaited TTS, or defers/replaces behind active PCM).
+				id := e.nextStream()
+				term.handle(termEvent{
+					kind: evSpeakStart,
+					c:    &ipcCommand{StreamID: id, Voice: audio.DefaultVoice},
+				})
+				if term.playback.tts != nil {
+					if !term.playback.tts.started {
+						everDeferred[id] = true
+					}
+					term.handle(termEvent{kind: evSpeakChunk, c: &ipcCommand{Text: fmt.Sprintf("word %d", step)}})
+					if rng.IntN(3) != 0 {
+						term.handle(termEvent{kind: evSpeakEnd})
+					}
+				}
+			case 1: // Start short PCM stream at any state (preempts active/awaited TTS or PCM).
+				id := e.nextStream()
+				term.handle(termEvent{kind: evPlayTune, streamID: id, data: shortPCM})
+			case 2: // Let active background stream finish producing so ev*StreamDone arrives.
+				if term.playback.pcm != nil {
+					waitStreamDone(term.playback.pcm.done, step)
+				} else if term.playback.tts != nil && term.playback.tts.started {
+					term.handle(termEvent{kind: evSpeakEnd})
+					waitStreamDone(term.playback.tts.done, step)
+				}
+			case 3: // Ack awaited stream (optionally with capture interrupting deferred TTS).
+				if term.playback.awaitAck == 0 {
+					continue
+				}
+				id := term.playback.awaitAck
+				aborted := byte(rng.IntN(2))
+				var capGuard *captureState
+				if term.playback.awaitPCM && term.playback.tts != nil && !term.playback.tts.started && rng.IntN(3) == 0 {
+					capGuard = &captureState{}
+					term.capture.active.Store(capGuard)
+				}
+				if wireOwner == id {
+					wireOwner = 0
+				}
+				term.handle(termEvent{kind: evTTSAck, ack: proto.ProtoTTSAck{Aborted: aborted, AudioID: id}})
+				if capGuard != nil {
+					term.capture.active.Store(nil)
+				}
+			case 4: // Firmware mid-stream abort ack for running PCM or started TTS.
+				if term.playback.pcm != nil {
+					id := term.playback.pcm.id
+					doneCh := term.playback.pcm.done
+					if wireOwner == id {
+						wireOwner = 0
+					}
+					term.handle(termEvent{kind: evTTSAck, ack: proto.ProtoTTSAck{Aborted: 1, AudioID: id}})
+					waitStreamDone(doneCh, step)
+				} else if term.playback.tts != nil && term.playback.tts.started {
+					id := term.playback.tts.id
+					doneCh := term.playback.tts.done
+					if wireOwner == id {
+						wireOwner = 0
+					}
+					term.handle(termEvent{kind: evTTSAck, ack: proto.ProtoTTSAck{Aborted: 1, AudioID: id}})
+					waitStreamDone(doneCh, step)
+				}
+			case 5: // Stale or unknown ack must be ignored cleanly.
+				var staleID uint64
+				if len(allSeenIDs) > 0 && rng.IntN(2) == 0 {
+					cand := allSeenIDs[rng.IntN(len(allSeenIDs))]
+					if doneCount[cand] > 0 {
+						staleID = cand
+					}
+				}
+				if staleID == 0 {
+					staleID = 900000 + uint64(rng.IntN(1000))
+				}
+				term.handle(termEvent{kind: evTTSAck, ack: proto.ProtoTTSAck{Aborted: byte(rng.IntN(2)), AudioID: staleID}})
+			case 6: // Stop audio at any state.
+				term.handle(termEvent{kind: evStopAudio})
+				wireOwner = 0
+			case 7: // Ephemeral filler/preview (stops active stream first; exercises cached + uncached).
+				kind := evFiller
+				if rng.IntN(2) == 0 {
+					kind = evPreview
+				}
+				term.handle(termEvent{kind: kind, c: &ipcCommand{Voice: audio.DefaultVoice}})
+			}
+
+			trackActiveDone()
+			drainWireAndEvents(step)
+			trackActiveDone()
+			checkInvariants(step)
+		}
+
+		// Settle everything cleanly at the end of the trial.
+		if rng.IntN(2) == 0 {
+			term.handle(termEvent{kind: evStopAudio})
+			wireOwner = 0
+		} else {
+			for guard := 0; guard < 8 && (term.playback.pcm != nil || term.playback.tts != nil || term.playback.awaitAck != 0); guard++ {
+				if term.playback.pcm != nil {
+					waitStreamDone(term.playback.pcm.done, 900+guard)
+				} else if term.playback.tts != nil && term.playback.tts.started {
+					term.handle(termEvent{kind: evSpeakEnd})
+					waitStreamDone(term.playback.tts.done, 900+guard)
+				}
+				drainWireAndEvents(900 + guard)
+				if term.playback.awaitAck != 0 {
+					id := term.playback.awaitAck
+					if wireOwner == id {
+						wireOwner = 0
+					}
+					term.handle(termEvent{kind: evTTSAck, ack: proto.ProtoTTSAck{AudioID: id}})
+					trackActiveDone()
+					drainWireAndEvents(900 + guard)
+				}
+			}
+		}
+
+		for ch := range startedDoneChans {
+			waitStreamDone(ch, 998)
+		}
+		if term.playback.tts != nil || term.playback.pcm != nil || term.playback.awaitAck != 0 || term.playback.heldDone != 0 {
+			t.Fatalf("trial %d: unsettled playback state tts=%v pcm=%v awaitAck=%d heldDone=%d",
+				trial, term.playback.tts != nil, term.playback.pcm != nil, term.playback.awaitAck, term.playback.heldDone)
+		}
+		drainWireAndEvents(999)
+
+		if term.screen.mode != modeIdle {
+			t.Fatalf("trial %d: final mode = %s, want idle", trial, term.screen.mode)
+		}
+		for sid := range started {
+			if doneCount[sid] != 1 {
+				t.Fatalf("trial %d: started stream %d settled %d times, want 1", trial, sid, doneCount[sid])
+			}
+		}
+		for sid := range everDeferred {
+			if !started[sid] && doneCount[sid] != 0 {
+				t.Fatalf("trial %d: unstarted deferred stream %d settled %d times, want 0", trial, sid, doneCount[sid])
+			}
+		}
+		close(term.life.done)
+		close(brain.done)
 	}
 }

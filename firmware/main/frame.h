@@ -41,4 +41,3 @@ bool frame_copy_strip(uint16_t *dst, const uint16_t *fb, frame_bounds_t area, in
 // vendor decode path. A change to codec semantics needs a device build.
 bool frame_decode(const uint8_t *data, size_t len, frame_decoded_t *out);
 void frame_commit(uint16_t *fb, const frame_decoded_t *decoded);
-bool frame_apply(uint16_t *fb, const uint8_t *data, size_t len, frame_rect_t *dirty);

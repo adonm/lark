@@ -520,7 +520,7 @@ export function flagsMap(story: Story, values: readonly StoryValue[]): Record<st
 }
 
 export function slugFromTitle(title: string): string {
-  return slugify(title.trim().toLowerCase(), { max: 40, fallback: "story" });
+  return slugify(title);
 }
 
 // Spoken matching and text import live in focused modules; re-exported here

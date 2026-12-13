@@ -46,6 +46,7 @@ phase_hygiene() {
     # Tracked binaries and large blobs do not belong in git: they bloat every
     # clone and bypass review.
     while IFS= read -r -d '' path; do
+        [[ -f $path ]] || continue
         size=$(wc -c <"$path")
         if ((size > 2 * 1024 * 1024)); then
             printf 'tracked file %s is %d bytes; keep files over 2 MiB out of git\n' "$path" "$size" >&2

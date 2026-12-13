@@ -31,7 +31,6 @@ export interface PortraitManagerOptions {
   edge: Pick<EdgeClient, "normalizePortrait">;
   dataDir: string;
   generate?: PortraitGenerator;
-  now?: () => number;
   log?: (line: string) => void;
   /** Refresh every attached terminal for this companion. */
   onReady?: (companionId: string, portraitId: string) => void | Promise<void>;
@@ -108,7 +107,6 @@ export function defaultPortraitGenerator(endpoint = process.env.LARK_IMAGE_ENDPO
         const data = part.inlineData?.data;
         if (data === undefined || data === "") continue;
         const bytes = Buffer.from(data, "base64");
-        if (pngSize(bytes) !== undefined) return bytes;
         if (bytes.length > 0) return bytes;
       }
     }

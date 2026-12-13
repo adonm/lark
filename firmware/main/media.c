@@ -2,7 +2,6 @@
 
 #include <math.h>
 #include <stdatomic.h>
-#include <stdio.h>
 #include <string.h>
 
 #include "display.h"
@@ -39,7 +38,6 @@ typedef struct {
     uint32_t session;
     unsigned chime_epoch;
     uint16_t rec_session;
-    uint8_t target;
     audio_tone_t tone;
     bool edge_endpoint;
     net_upload_t upload;
@@ -102,14 +100,13 @@ void media_link_lost(void)
     media_interrupt();
 }
 
-bool media_record_start(uint16_t rec_session, uint8_t target, bool edge_endpoint)
+bool media_record_start(uint16_t rec_session, bool edge_endpoint)
 {
     if (!jobs) return false;
     job_t job = {
         .kind = RECORD,
         .session = net_client_session(),
         .rec_session = rec_session,
-        .target = target,
         .edge_endpoint = edge_endpoint,
     };
     xSemaphoreTake(lock, portMAX_DELAY);
@@ -246,12 +243,6 @@ static bool stop_capture(void)
     return atomic_load(&stop_recording) || atomic_load(&cancel_recording);
 }
 
-static bool capture_cancelled(const void *ctx)
-{
-    (void)ctx;
-    return atomic_load(&cancel_recording);
-}
-
 static esp_err_t upload_pcm(const int16_t *pcm, size_t samples, void *ctx)
 {
     job_t *job = ctx;
@@ -272,18 +263,18 @@ static esp_err_t upload_pcm(const int16_t *pcm, size_t samples, void *ctx)
 static void record(job_t *job)
 {
     net_upload_init(&job->upload);
-    bool started = !atomic_load(&cancel_recording) && net_client_rec_start(job->session, job->rec_session, job->target);
+    bool started = !atomic_load(&cancel_recording) && net_client_rec_start(job->session, job->rec_session);
     bool cancelled = true;
-    if (started && !capture_cancelled(NULL)) {
+    if (started && !atomic_load(&cancel_recording)) {
         esp_err_t err = audio_record_stream(job->edge_endpoint, net_client_rec_buf(),
                                             stop_capture, upload_pcm, job);
-        cancelled = err != ESP_OK || capture_cancelled(NULL);
+        cancelled = err != ESP_OK || atomic_load(&cancel_recording);
     }
     xSemaphoreTake(lock, portMAX_DELAY);
     recording = false;
     xSemaphoreGive(lock);
     display_wake();
-    if (started) net_client_rec_end(job->session, job->rec_session, job->target, cancelled);
+    if (started) net_client_rec_end(job->session, job->rec_session, cancelled);
 }
 
 static bool owns_stream(uint32_t serial)

@@ -42,5 +42,12 @@ int main(void)
     expect(touch_gesture_update(&g, true, 60, 60, UINT32_MAX - 29), TOUCH_DRAG, 60, 60);
     expect(touch_gesture_update(&g, true, 70, 60, 29), TOUCH_NONE, 0, 0);
     expect(touch_gesture_update(&g, true, 70, 60, 30), TOUCH_DRAG, 70, 60);
+
+    // First drag right after boot (now_ms < 60) must not be delayed.
+    g = (touch_gesture_t){ 0 };
+    expect(touch_gesture_update(&g, true, 50, 60, 0), TOUCH_PRESS, 50, 60);
+    expect(touch_gesture_update(&g, true, 60, 60, 12), TOUCH_DRAG, 60, 60);
+    expect(touch_gesture_update(&g, true, 70, 60, 71), TOUCH_NONE, 0, 0);
+    expect(touch_gesture_update(&g, true, 70, 60, 72), TOUCH_DRAG, 70, 60);
     puts("PASS touch: tap origin, 10 px drag threshold, 60 ms throttle, release debounce, last point on up");
 }

@@ -61,8 +61,9 @@ type Edge struct {
 	assetOrder []string
 	cache      *clipCache
 
-	brainMu sync.RWMutex
-	brains  map[*ipcClient]struct{}
+	brainMu     sync.RWMutex
+	brains      map[*ipcClient]struct{}
+	brainClosed bool
 
 	streamSeq atomic.Uint64
 	closed    atomic.Bool
@@ -270,16 +271,34 @@ func (e *Edge) emit(kind string, fields map[string]any) {
 	e.brainMu.RUnlock()
 }
 
-func (e *Edge) addBrain(c *ipcClient) {
+func (e *Edge) addBrain(c *ipcClient) bool {
 	e.brainMu.Lock()
+	defer e.brainMu.Unlock()
+	if e.brainClosed {
+		return false
+	}
 	e.brains[c] = struct{}{}
-	e.brainMu.Unlock()
+	return true
 }
 
 func (e *Edge) removeBrain(c *ipcClient) {
 	e.brainMu.Lock()
 	delete(e.brains, c)
 	e.brainMu.Unlock()
+}
+
+func (e *Edge) closeBrains() []*ipcClient {
+	e.brainMu.Lock()
+	defer e.brainMu.Unlock()
+	if e.brainClosed {
+		return nil
+	}
+	e.brainClosed = true
+	conns := make([]*ipcClient, 0, len(e.brains))
+	for c := range e.brains {
+		conns = append(conns, c)
+	}
+	return conns
 }
 
 // snapshot sends ready plus every connected terminal, in one ordered burst.

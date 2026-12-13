@@ -4,7 +4,6 @@
 // edge restart. A new connection receives `ready` plus a `terminal.connected`
 // snapshot for every live board, so a brain restart never drops hardware.
 import { createConnection, type Socket } from "node:net";
-import { existsSync } from "node:fs";
 import type {
   EdgeEventMap,
   EdgeHealthReply,
@@ -52,11 +51,7 @@ class TypedEmitter<Events extends object> {
       this.#listeners.set(name, set);
     }
     set.add(listener as Listener<unknown>);
-    return () => this.off(name, listener);
-  }
-
-  off<K extends keyof Events>(name: K, listener: Listener<Events[K]>): void {
-    this.#listeners.get(name)?.delete(listener as Listener<unknown>);
+    return () => set.delete(listener as Listener<unknown>);
   }
 
   emit<K extends keyof Events>(name: K, value: Events[K]): void {
@@ -319,40 +314,30 @@ export class EdgeClient extends TypedEmitter<EdgeEventMap> {
     this.#send({ cmd: "terminal.chime", terminal_id: terminalId, kind });
   }
 
-  async metronome(terminalId: string, bpm: number, beats: number, durationS: number): Promise<number> {
-    const reply = await this.#request({
-      cmd: "terminal.metronome",
-      terminal_id: terminalId,
-      bpm,
-      beats,
-      duration_s: durationS,
-    });
+  async #streamRequest(command: Record<string, unknown>): Promise<number> {
+    const reply = await this.#request(command);
     return typeof reply.stream_id === "number" ? reply.stream_id : 0;
   }
 
-  async playTune(terminalId: string, tempo: number, style: string, notes: TuneNote[]): Promise<number> {
-    const reply = await this.#request({ cmd: "terminal.play_tune", terminal_id: terminalId, tempo, style, notes });
-    return typeof reply.stream_id === "number" ? reply.stream_id : 0;
+  metronome(terminalId: string, bpm: number, beats: number, durationS: number): Promise<number> {
+    return this.#streamRequest({ cmd: "terminal.metronome", terminal_id: terminalId, bpm, beats, duration_s: durationS });
   }
 
-  async ambient(terminalId: string, kind: string, durationS: number): Promise<number> {
-    const reply = await this.#request({
-      cmd: "terminal.ambient",
-      terminal_id: terminalId,
-      kind,
-      duration_s: durationS,
-    });
-    return typeof reply.stream_id === "number" ? reply.stream_id : 0;
+  playTune(terminalId: string, tempo: number, style: string, notes: TuneNote[]): Promise<number> {
+    return this.#streamRequest({ cmd: "terminal.play_tune", terminal_id: terminalId, tempo, style, notes });
   }
 
-  async playWav(terminalId: string, path: string, chime?: string): Promise<number> {
-    const reply = await this.#request({
+  ambient(terminalId: string, kind: string, durationS: number): Promise<number> {
+    return this.#streamRequest({ cmd: "terminal.ambient", terminal_id: terminalId, kind, duration_s: durationS });
+  }
+
+  playWav(terminalId: string, path: string, chime?: string): Promise<number> {
+    return this.#streamRequest({
       cmd: "terminal.play_wav",
       terminal_id: terminalId,
       path,
       ...(chime === undefined ? {} : { kind: chime }),
     });
-    return typeof reply.stream_id === "number" ? reply.stream_id : 0;
   }
 
   power(terminalId: string, brightness: number): void {
@@ -361,14 +346,6 @@ export class EdgeClient extends TypedEmitter<EdgeEventMap> {
 
   volume(terminalId: string, level: number): void {
     this.#send({ cmd: "terminal.volume", terminal_id: terminalId, level });
-  }
-
-  async recStart(terminalId: string): Promise<void> {
-    await this.#request({ cmd: "terminal.rec_start", terminal_id: terminalId });
-  }
-
-  async recCancel(terminalId: string): Promise<void> {
-    await this.#request({ cmd: "terminal.rec_cancel", terminal_id: terminalId });
   }
 
   async hits(terminalId: string): Promise<EdgeHitsReply> {
@@ -426,9 +403,5 @@ export class EdgeClient extends TypedEmitter<EdgeEventMap> {
       });
       if (!this.#started) this.start();
     });
-  }
-
-  static socketExists(path: string): boolean {
-    return existsSync(path);
   }
 }

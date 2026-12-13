@@ -22,6 +22,19 @@ enum {
     PA_SETTLE_MS = 10,
 };
 
+typedef struct {
+    uint8_t beat_ms, beats;
+    float hz[2], amp;
+} tone_spec_t;
+
+static const tone_spec_t tones[] = {
+    [AUDIO_START_TONE] = { 40, 1, { 740.0f, 740.0f }, 4700.0f },
+    [AUDIO_THINK_TONE] = { 40, 2, { 370.0f, 493.9f }, 4700.0f },
+    [AUDIO_QUIET_TONE] = { 40, 2, { 440.0f, 293.7f }, 2700.0f },
+    [AUDIO_HAPPY_TONE] = { 50, 2, { 659.25f, 880.0f }, 4400.0f },
+    [AUDIO_RING_TONE] = { 70, 2, { 660.0f, 880.0f }, 4700.0f },
+};
+
 static const char *TAG = "audio";
 static esp_codec_dev_handle_t mic;
 static esp_codec_dev_handle_t speaker;
@@ -58,11 +71,9 @@ int audio_get_volume(void)
     return atomic_load(&volume);
 }
 
-static esp_err_t set_volume(int level, bool persist)
+esp_err_t audio_set_volume(int level, bool persist)
 {
-    if (level < 0 || level > 100 || !volume_lock) {
-        return ESP_ERR_INVALID_ARG;
-    }
+    if (level < 0 || level > 100 || !volume_lock) return ESP_ERR_INVALID_ARG;
     xSemaphoreTake(volume_lock, portMAX_DELAY);
     esp_err_t err = ESP_OK;
     if (persist && level != saved_volume) {
@@ -70,48 +81,22 @@ static esp_err_t set_volume(int level, bool persist)
         err = nvs_open("lark", NVS_READWRITE, &nvs);
         if (err == ESP_OK) {
             err = nvs_set_u8(nvs, "volume", level);
-            if (err == ESP_OK) {
-                err = nvs_commit(nvs);
-            }
+            if (err == ESP_OK) err = nvs_commit(nvs);
             nvs_close(nvs);
         }
-        if (err == ESP_OK) {
-            saved_volume = level;
-        }
+        if (err == ESP_OK) saved_volume = level;
     }
     if (err == ESP_OK && level != audio_get_volume()) {
         err = esp_codec_dev_set_out_vol(speaker, level);
-        if (err == ESP_OK) {
-            atomic_store(&volume, level);
-        }
+        if (err == ESP_OK) atomic_store(&volume, level);
     }
     xSemaphoreGive(volume_lock);
     return err;
 }
 
-esp_err_t audio_set_volume(int level)
-{
-    return set_volume(level, true);
-}
-
-esp_err_t audio_set_volume_live(int level)
-{
-    return set_volume(level, false);
-}
-
 static esp_err_t write_speaker(const int16_t *mono, size_t frames)
 {
     return esp_codec_dev_write(speaker, (void *)mono, frames * sizeof(*mono));
-}
-
-esp_err_t audio_read_10ms(int16_t pcm[AUDIO_10MS])
-{
-    return esp_codec_dev_read(mic, pcm, FRAMES * sizeof(*pcm));
-}
-
-esp_err_t audio_write_10ms(const int16_t pcm[AUDIO_10MS])
-{
-    return write_speaker(pcm, FRAMES);
 }
 
 esp_err_t audio_init(void)
@@ -167,24 +152,20 @@ fail:
     return ret;
 }
 
-static int16_t tone_sample(int n, int length, float hz, float amplitude)
+static int16_t tone_sample(audio_tone_t tone, int n)
 {
-    int edge = n < length - 1 - n ? n : length - 1 - n;
+    const tone_spec_t *t = &tones[tone];
+    int beat = AUDIO_RATE * t->beat_ms / 1000;
+    int k = n % beat;
+    int edge = k < beat - 1 - k ? k : beat - 1 - k;
     float gain = edge <= 0 ? 0.0f : edge < FADE ? (float)edge / FADE : 1.0f;
-    return (int16_t)(amplitude * gain * sinf(n * (2.0f * (float)M_PI / AUDIO_RATE) * hz));
-}
-
-static int16_t chirp(int n)
-{
-    const int beat = CHIME_FRAMES / 2;
-    return tone_sample(n % beat, beat, n < beat ? 659.25f : 880.0f, 4400.0f);
+    return (int16_t)(t->amp * gain * sinf(k * (2.0f * (float)M_PI / AUDIO_RATE) * t->hz[n >= beat]));
 }
 
 void audio_tone(audio_tone_t tone, bool (*stop_requested)(const void *), const void *ctx)
 {
     if (stop_requested && stop_requested(ctx)) return;
-    const int beat = AUDIO_RATE * (tone == AUDIO_RING_TONE ? 70 : 40) / 1000;
-    const int length = tone == AUDIO_HAPPY_TONE ? CHIME_FRAMES : tone == AUDIO_START_TONE ? beat : 2 * beat;
+    int length = AUDIO_RATE * tones[tone].beat_ms / 1000 * tones[tone].beats;
     int16_t samples[FRAMES];
 
     speaker_set_active(true);
@@ -194,12 +175,7 @@ void audio_tone(audio_tone_t tone, bool (*stop_requested)(const void *), const v
         if (stop_requested && stop_requested(ctx)) break;
         for (int i = 0; i < FRAMES; ++i) {
             int n = offset + i;
-            float hz = tone == AUDIO_START_TONE ? 740.0f :
-                       tone == AUDIO_THINK_TONE ? (n < beat ? 370.0f : 493.9f) :
-                       tone == AUDIO_RING_TONE ? (n < beat ? 660.0f : 880.0f) :
-                       (n < beat ? 440.0f : 293.7f);
-            samples[i] = n >= length ? 0 : tone == AUDIO_HAPPY_TONE ? chirp(n) :
-                         tone_sample(n % beat, beat, hz, tone == AUDIO_QUIET_TONE ? 2700.0f : 4700.0f);
+            samples[i] = n < length ? tone_sample(tone, n) : 0;
         }
         if (write_speaker(samples, FRAMES) != ESP_OK) {
             ESP_LOGW(TAG, "Could not play confirmation tone");
@@ -219,7 +195,7 @@ esp_err_t audio_record_stream(bool edge_endpoint, int16_t *chunk_buf, bool (*sto
     if (!media_debug_mic_active()) {
         for (int i = 0; i < AUDIO_STALE_READ_TRIES; ++i) {
             int64_t t0 = esp_timer_get_time();
-            ESP_RETURN_ON_ERROR(audio_read_10ms(chunk_buf), TAG, "Prepare recording");
+            ESP_RETURN_ON_ERROR(esp_codec_dev_read(mic, chunk_buf, FRAMES * sizeof(*chunk_buf)), TAG, "Prepare recording");
             if (audio_read_waited_for_data(esp_timer_get_time() - t0)) {
                 have_first = true;
                 break;
@@ -237,7 +213,7 @@ esp_err_t audio_record_stream(bool edge_endpoint, int16_t *chunk_buf, bool (*sto
         } else if (media_debug_mic_read_10ms(dst)) {
             vTaskDelay(pdMS_TO_TICKS(10));
         } else {
-            ESP_RETURN_ON_ERROR(audio_read_10ms(dst), TAG, "Read mic");
+            ESP_RETURN_ON_ERROR(esp_codec_dev_read(mic, dst, FRAMES * sizeof(*dst)), TAG, "Read mic");
         }
         uint64_t sum = 0;
         for (size_t i = 0; i < FRAMES; ++i) {
@@ -246,19 +222,14 @@ esp_err_t audio_record_stream(bool edge_endpoint, int16_t *chunk_buf, bool (*sto
         }
         pending += FRAMES;
         vad_result_t result = edge_endpoint ? (vad_edge_watchdog(&vad, sum / FRAMES) ? VAD_SEND : VAD_CONTINUE)
-                                             : vad_update(&vad, sum / FRAMES);
-        if (result == VAD_NO_SPEECH && !stop_requested()) {
-            return ESP_ERR_NOT_FOUND;
-        }
+                                            : vad_update(&vad, sum / FRAMES);
         samples += FRAMES;
         if (pending == AUDIO_RECORD_CHUNK_SAMPLES) {
             esp_err_t err = sink(chunk_buf, pending, ctx);
             if (err != ESP_OK) return err;
             pending = 0;
         }
-        if (result != VAD_CONTINUE) {
-            break;
-        }
+        if (result != VAD_CONTINUE) break;
     }
     if (!samples) return ESP_ERR_NOT_FOUND;
     return pending ? sink(chunk_buf, pending, ctx) : ESP_OK;
@@ -283,21 +254,14 @@ void audio_request_chime(void)
     atomic_store(&chime_requested, true);
 }
 
-bool audio_playback_stopped(void)
-{
-    return atomic_load(&stop_playback);
-}
-
 esp_err_t audio_stream_write(const int16_t *pcm, size_t num_samples)
 {
     ESP_RETURN_ON_FALSE(speaker && pcm && num_samples, ESP_ERR_INVALID_ARG, TAG, "No speech PCM");
-    if (!audio_playback_stopped()) speaker_set_active(true);
+    if (!atomic_load(&stop_playback)) speaker_set_active(true);
     int16_t mono[FRAMES];
     size_t pos = 0;
-    while (pos < num_samples && !audio_playback_stopped()) {
-        if (atomic_exchange(&chime_requested, false)) {
-            chime_pos = 0;
-        }
+    while (pos < num_samples && !atomic_load(&stop_playback)) {
+        if (atomic_exchange(&chime_requested, false)) chime_pos = 0;
         size_t count = num_samples - pos < FRAMES ? num_samples - pos : FRAMES;
         if (played_samples >= FADE && chime_pos >= CHIME_FRAMES) {
             last_sample = pcm[pos + count - 1];
@@ -308,7 +272,7 @@ esp_err_t audio_stream_write(const int16_t *pcm, size_t num_samples)
         }
         for (size_t i = 0; i < count; ++i, ++pos, ++played_samples) {
             bool chime = chime_pos < CHIME_FRAMES;
-            int16_t overlay = chime ? chirp(chime_pos++) : 0;
+            int16_t overlay = chime ? tone_sample(AUDIO_HAPPY_TONE, chime_pos++) : 0;
             last_sample = mono[i] = audio_mix_sample(pcm[pos], played_samples, chime, overlay);
         }
         ESP_RETURN_ON_ERROR(write_speaker(mono, count), TAG, "Write speech PCM");
@@ -316,30 +280,27 @@ esp_err_t audio_stream_write(const int16_t *pcm, size_t num_samples)
     return pos == num_samples ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
-esp_err_t audio_fade_out(int16_t last, bool (*stop_requested)(void))
+static esp_err_t fade_out(int16_t last, bool stopped)
 {
-    bool stopped = stop_requested && stop_requested();
     audio_fade_plan_t plan = audio_fade_plan(stopped, last);
     int16_t mono[FRAMES] = { 0 };
     if (plan.fade) {
-        for (int i = 0; i < FADE; ++i) {
-            mono[i] = last * (FADE - 1 - i) / FADE;
-        }
-        ESP_RETURN_ON_ERROR(audio_write_10ms(mono), TAG, "Fade playback");
+        for (int i = 0; i < FADE; ++i) mono[i] = last * (FADE - 1 - i) / FADE;
+        ESP_RETURN_ON_ERROR(write_speaker(mono, FRAMES), TAG, "Fade playback");
         memset(mono, 0, sizeof(mono));
     }
     // The BSP queues up to 90 ms of TX. An abort skips the fade but must still
     // write over that queue, otherwise the next tone or reply starts behind
     // stale speech; this bounded tail is what makes stop prompt.
     for (size_t i = 0; i < plan.tail_frames; i += FRAMES) {
-        ESP_RETURN_ON_ERROR(audio_write_10ms(mono), TAG, "Drain playback");
+        ESP_RETURN_ON_ERROR(write_speaker(mono, FRAMES), TAG, "Drain playback");
     }
     return ESP_OK;
 }
 
 esp_err_t audio_stream_end(void)
 {
-    esp_err_t err = played_samples ? audio_fade_out(last_sample, audio_playback_stopped) : ESP_OK;
+    esp_err_t err = played_samples ? fade_out(last_sample, atomic_load(&stop_playback)) : ESP_OK;
     speaker_set_active(false);
     return err;
 }

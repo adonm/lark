@@ -10,7 +10,6 @@ import (
 )
 
 type Spec struct {
-	name           string
 	LogicalW       int
 	LogicalH       int
 	ArtScale       int
@@ -22,7 +21,6 @@ type Spec struct {
 
 var (
 	SpecVoCat = Spec{
-		name:           "vocat",
 		LogicalW:       120,
 		LogicalH:       120,
 		ArtScale:       3,
@@ -32,7 +30,6 @@ var (
 		Round:          true,
 	}
 	SpecBox3 = Spec{
-		name:           "box3",
 		LogicalW:       160,
 		LogicalH:       120,
 		ArtScale:       2,
@@ -59,29 +56,13 @@ type pixelCanvas struct {
 	img  *image.RGBA
 }
 
-var pixelCanvasPool sync.Pool
-
 func newPixelCanvas(w, h int) *pixelCanvas {
-	if v := pixelCanvasPool.Get(); v != nil {
-		c := v.(*pixelCanvas)
-		if cap(c.img.Pix) >= w*h*4 {
-			c.w, c.h = w, h
-			c.img.Rect = image.Rect(0, 0, w, h)
-			c.img.Stride = w * 4
-			c.img.Pix = c.img.Pix[:w*h*4]
-			return c
-		}
-	}
-	return &pixelCanvas{
-		w:   w,
-		h:   h,
-		img: image.NewRGBA(image.Rect(0, 0, w, h)),
-	}
+	return &pixelCanvas{w: w, h: h, img: acquirePixelImage(w, h)}
 }
 
 func releasePixelCanvas(c *pixelCanvas) {
 	if c != nil {
-		pixelCanvasPool.Put(c)
+		ReleaseImage(c.img)
 	}
 }
 
@@ -240,10 +221,6 @@ func (c *pixelCanvas) scaleNearest(scale int) *image.RGBA {
 	return out
 }
 
-func lookupGlyph(f dogica.Font, r rune) dogica.Glyph {
-	return f.GlyphOrFallback(r)
-}
-
 func drawTextPhysical(dst *image.RGBA, x, y int, s string, f dogica.Font, scale int, col imagecolor.RGBA) {
 	if dst == nil || col.A == 0 {
 		return
@@ -254,7 +231,7 @@ func drawTextPhysical(dst *image.RGBA, x, y int, s string, f dogica.Font, scale 
 	b := dst.Bounds()
 	cx := x
 	for _, r := range s {
-		g := lookupGlyph(f, r)
+		g := f.GlyphOrFallback(r)
 		gx0 := cx + int(g.XOff)*scale
 		gy0 := y + int(g.YOff)*scale
 		w := int(g.Width)
@@ -290,7 +267,7 @@ func measureTextPx(s string, f dogica.Font, scale int) int {
 	}
 	w := 0
 	for _, r := range s {
-		w += int(lookupGlyph(f, r).Advance) * scale
+		w += int(f.GlyphOrFallback(r).Advance) * scale
 	}
 	return w
 }

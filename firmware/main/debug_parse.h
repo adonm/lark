@@ -30,14 +30,6 @@ static inline bool debug_parse_uint(const char **pp, uint32_t max, uint32_t *out
     return true;
 }
 
-static inline bool debug_parse_u16(const char **pp, uint16_t *out)
-{
-    uint32_t v = 0;
-    if (!debug_parse_uint(pp, 65535, &v)) return false;
-    *out = (uint16_t)v;
-    return true;
-}
-
 static inline bool debug_parse_tap(const char *s, uint16_t width, uint16_t height, uint16_t *out_x, uint16_t *out_y)
 {
     if (!s || !out_x || !out_y) return false;
@@ -52,16 +44,16 @@ static inline bool debug_parse_tap(const char *s, uint16_t width, uint16_t heigh
         if ((key != 'x' && key != 'y') || *p++ != '"') return false;
         p = debug_skip_ws(p);
         if (*p++ != ':') return false;
-        uint16_t val = 0;
-        if (!debug_parse_u16(&p, &val)) return false;
+        uint32_t val = 0;
+        if (!debug_parse_uint(&p, 65535, &val)) return false;
         if (key == 'x') {
             if (got_x) return false;
             got_x = true;
-            x = val;
+            x = (uint16_t)val;
         } else {
             if (got_y) return false;
             got_y = true;
-            y = val;
+            y = (uint16_t)val;
         }
         p = debug_skip_ws(p);
         if (i == 0) {

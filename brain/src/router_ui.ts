@@ -2,13 +2,19 @@
 // The router facade owns lifecycle and state; these functions only mutate the
 // terminal state they are handed and call back into the edge and router.
 import type { ScreenItem } from "./edge_client.ts";
-import type { Companion, LarkDb, StoryRow } from "./db.ts";
-import type { RouterDc, RouterEdge, StorySummary } from "./router.ts";
-import type { TerminalState } from "./router_internal.ts";
+import type { Companion, StoryRow } from "./db.ts";
+import type { StorySummary } from "./router.ts";
+import {
+  abortTerminal,
+  formatRemaining,
+  sortedActiveTimers,
+  statusOf,
+  type BaseRouterContext,
+  type TerminalState,
+} from "./router_internal.ts";
 import { evalPassage, flagsMap, flagsSlice, matchChoice, type Story } from "./stories.ts";
 import { SpeechStream } from "./speech.ts";
 import { errMessage } from "./util.ts";
-import { statusOf } from "./router_internal.ts";
 
 export const DEFAULT_VOICE = "f2";
 export const STORY_VOICE = "m5";
@@ -26,19 +32,11 @@ export const VOICES = [
   { id: "m3", name: "Steady" },
 ] as const;
 
-export interface UiContext {
-  db: LarkDb;
-  edge: RouterEdge;
-  dc: RouterDc | undefined;
+export interface UiContext extends BaseRouterContext {
   portraits: { dirFor(id: string): string | undefined } | undefined;
-  terminals: () => Iterable<TerminalState>;
-  now: () => number;
-  log: (line: string) => void;
-  notify: () => void;
   clearPortraitCache: () => void;
   storySummaries: (companionId: string) => StorySummary[];
   parseStory: (row: StoryRow) => Story;
-  nextStream?: () => number;
 }
 
 export function portraitDir(ctx: UiContext, companion: Companion | undefined): string | undefined {
@@ -48,21 +46,9 @@ export function portraitDir(ctx: UiContext, companion: Companion | undefined): s
 
 function timerCountdownPill(ctx: UiContext, companionId: string): string {
   const now = ctx.now();
-  const next = ctx.db
-    .listTimers(companionId)
-    .map((row) => ({ label: row.label, fireAt: Date.parse(row.fireAt) }))
-    .filter((row) => Number.isFinite(row.fireAt) && row.fireAt > now)
-    .sort((a, b) => a.fireAt - b.fireAt)[0];
+  const next = sortedActiveTimers(ctx.db, companionId, now)[0];
   if (next === undefined) return "";
-  const secs = Math.max(1, Math.ceil((next.fireAt - now) / 1000));
-  let rem: string;
-  if (secs < 60) rem = `${secs}s`;
-  else if (secs < 3600) rem = `${Math.ceil(secs / 60)}m`;
-  else {
-    const h = Math.floor(secs / 3600);
-    const m = Math.ceil((secs % 3600) / 60);
-    rem = m === 0 ? `${h}h` : `${h}h ${m}m`;
-  }
+  const rem = formatRemaining(next.fireAt - now, 1);
   const name = next.label.trim();
   return name === "" || name.toLowerCase() === "timer" ? `Timer · ${rem}` : `${name} · ${rem}`;
 }
@@ -122,13 +108,7 @@ export async function handlePointer(
   }
   if (hit === "stop") {
     const identifying = state.audio === "identify";
-    state.specSeq++;
-    state.speculation?.handle.abort(new Error("stopped"));
-    state.speculation = undefined;
-    state.turn?.abort();
-    state.turn = undefined;
-    state.identifyAbort?.abort();
-    state.identifyAbort = undefined;
+    abortTerminal(state, "stopped");
     state.busy = false;
     state.speaking = false;
     state.recording = false;

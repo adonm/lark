@@ -2,33 +2,21 @@ package audio
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"errors"
-	"io"
-	"os"
 	"regexp"
 	"strings"
 	"unicode"
 )
 
 const (
-	sttEngine = "parakeet"
 	STTModel  = "parakeet-unified-en-0.6b-Q8_0.gguf"
 	sttSHA256 = "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795"
 )
 
 func CheckSTTModel(path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return errors.New("Parakeet model missing; run scripts/setup-host.sh")
-	}
-	defer f.Close()
-	sum := sha256.New()
-	if _, err := io.Copy(sum, f); err != nil || hex.EncodeToString(sum.Sum(nil)) != sttSHA256 {
-		return errors.New("Parakeet model does not match the pinned GGUF")
-	}
-	return nil
+	return VerifyFileSHA256(path, sttSHA256,
+		"Parakeet model missing; run scripts/setup-host.sh",
+		"Parakeet model does not match the pinned GGUF",
+	)
 }
 
 type sttProbeKey struct{}

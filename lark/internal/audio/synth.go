@@ -88,39 +88,20 @@ func metronomeClick(accent bool) []float64 {
 	return out
 }
 
-// MetronomeStream emits contiguous s16le chunks covering exactly DurationS
-// seconds. Chunk boundaries never reset a click. The producer exits promptly
-// when ctx is cancelled, so Stop interrupts a long metronome immediately.
-func MetronomeStream(ctx context.Context, spec MetronomeSpec, chunkSamples int) (<-chan []byte, error) {
-	if spec.BPM < MetronomeMinBPM || spec.BPM > MetronomeMaxBPM ||
-		spec.Beats < MetronomeMinBeats || spec.Beats > MetronomeMaxBeats ||
-		spec.DurationS < MetronomeMinSeconds || spec.DurationS > MetronomeMaxSeconds {
-		return nil, errMetronome
-	}
+// streamPCM drives a procedural 16 kHz mono s16le producer, emitting contiguous
+// chunks and stopping promptly when ctx is cancelled.
+func streamPCM(ctx context.Context, total, chunkSamples int, sampleAt func(int) float64) <-chan []byte {
 	if chunkSamples <= 0 {
 		chunkSamples = 2048
 	}
-	period := spec.PeriodSamples()
-	accent, light := metronomeClick(true), metronomeClick(false)
-	total := spec.DurationS * SampleRate
 	out := make(chan []byte)
 	go func() {
 		defer close(out)
 		for start := 0; start < total; start += chunkSamples {
 			n := min(chunkSamples, total-start)
 			chunk := make([]byte, n*2)
-			for i := 0; i < n; i++ {
-				pos := start + i
-				beat := pos / period
-				offset := pos - beat*period
-				v := 0.0
-				if offset < len(accent) {
-					if beat%spec.Beats == 0 {
-						v = accent[offset]
-					} else {
-						v = light[offset]
-					}
-				}
+			for i := range n {
+				v := sampleAt(start + i)
 				le.PutUint16(chunk[2*i:], uint16(int16(math.RoundToEven(clampSample(v)*32767))))
 			}
 			select {
@@ -130,7 +111,31 @@ func MetronomeStream(ctx context.Context, spec MetronomeSpec, chunkSamples int) 
 			}
 		}
 	}()
-	return out, nil
+	return out
+}
+
+// MetronomeStream emits contiguous s16le chunks covering exactly DurationS
+// seconds. Chunk boundaries never reset a click. The producer exits promptly
+// when ctx is cancelled, so Stop interrupts a long metronome immediately.
+func MetronomeStream(ctx context.Context, spec MetronomeSpec, chunkSamples int) (<-chan []byte, error) {
+	validated, err := NewMetronomeSpec(spec.BPM, spec.Beats, spec.DurationS)
+	if err != nil {
+		return nil, err
+	}
+	spec = validated
+	period := spec.PeriodSamples()
+	accent, light := metronomeClick(true), metronomeClick(false)
+	return streamPCM(ctx, spec.DurationS*SampleRate, chunkSamples, func(pos int) float64 {
+		beat := pos / period
+		offset := pos - beat*period
+		if offset >= len(accent) {
+			return 0
+		}
+		if beat%spec.Beats == 0 {
+			return accent[offset]
+		}
+		return light[offset]
+	}), nil
 }
 
 // TuneNote is one note or rest in a compact tune request.
@@ -159,9 +164,23 @@ func ParseNote(name string) (float64, error) {
 	if len(raw) < 2 || len(raw) > 4 {
 		return 0, fmt.Errorf("%w: bad note %q", errTune, name)
 	}
-	base := strings.ToUpper(raw[:1])
-	semitones := map[string]int{"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}[base]
-	if _, ok := map[string]bool{"C": true, "D": true, "E": true, "F": true, "G": true, "A": true, "B": true}[base]; !ok {
+	var semitones int
+	switch raw[0] {
+	case 'C', 'c':
+		semitones = 0
+	case 'D', 'd':
+		semitones = 2
+	case 'E', 'e':
+		semitones = 4
+	case 'F', 'f':
+		semitones = 5
+	case 'G', 'g':
+		semitones = 7
+	case 'A', 'a':
+		semitones = 9
+	case 'B', 'b':
+		semitones = 11
+	default:
 		return 0, fmt.Errorf("%w: bad note %q", errTune, name)
 	}
 	rest := raw[1:]
@@ -411,9 +430,6 @@ func AmbientStream(ctx context.Context, spec AmbientSpec, chunkSamples int) (<-c
 		return nil, err
 	}
 	spec = validated
-	if chunkSamples <= 0 {
-		chunkSamples = 2048
-	}
 	total := spec.DurationS * SampleRate
 	fadeIn := min(total/4, 2*SampleRate)
 	fadeOut := min(total/3, 6*SampleRate)
@@ -432,100 +448,85 @@ func AmbientStream(ctx context.Context, spec AmbientSpec, chunkSamples int) (<-c
 		}
 	}
 
-	out := make(chan []byte)
-	go func() {
-		defer close(out)
-		// Deterministic xorshift64* PRNG for warm noise without math/rand locks.
-		state := uint64(0x9e3779b97f4a7c15)
-		nextWhite := func() float64 {
-			state ^= state >> 12
-			state ^= state << 25
-			state ^= state >> 27
-			u := (state * 0x2545f4914f6cdd1d) >> 11
-			return float64(u)/float64(uint64(1)<<53)*2.0 - 1.0
-		}
-		// Paul Kellet 7-pole pink noise filter state + brown/lowpass states.
-		var b0, b1, b2, b3, b4, b5, b6 float64
-		var brown, lp, dropEnv, dropPhase, popEnv float64
-		nextPink := func() float64 {
-			w := nextWhite()
-			b0 = 0.99886*b0 + w*0.0555179
-			b1 = 0.99332*b1 + w*0.0750759
-			b2 = 0.96900*b2 + w*0.1538520
-			b3 = 0.86650*b3 + w*0.3104856
-			b4 = 0.55000*b4 + w*0.5329522
-			b5 = -0.7616*b5 - w*0.0168980
-			pink := (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w*0.5362) * 0.11
-			b6 = w * 0.115926
-			return pink
-		}
+	// Deterministic xorshift64* PRNG for warm noise without math/rand locks.
+	state := uint64(0x9e3779b97f4a7c15)
+	nextWhite := func() float64 {
+		state ^= state >> 12
+		state ^= state << 25
+		state ^= state >> 27
+		u := (state * 0x2545f4914f6cdd1d) >> 11
+		return float64(u)/float64(uint64(1)<<53)*2.0 - 1.0
+	}
+	// Paul Kellet 7-pole pink noise filter state + brown/lowpass states.
+	var b0, b1, b2, b3, b4, b5, b6 float64
+	var brown, lp, dropEnv, dropPhase, popEnv float64
+	nextPink := func() float64 {
+		w := nextWhite()
+		b0 = 0.99886*b0 + w*0.0555179
+		b1 = 0.99332*b1 + w*0.0750759
+		b2 = 0.96900*b2 + w*0.1538520
+		b3 = 0.86650*b3 + w*0.3104856
+		b4 = 0.55000*b4 + w*0.5329522
+		b5 = -0.7616*b5 - w*0.0168980
+		pink := (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w*0.5362) * 0.11
+		b6 = w * 0.115926
+		return pink
+	}
 
-		for start := 0; start < total; start += chunkSamples {
-			n := min(chunkSamples, total-start)
-			chunk := make([]byte, n*2)
-			for i := 0; i < n; i++ {
-				pos := start + i
-				var v float64
-				switch spec.Kind {
-				case "pink":
-					v = nextPink() * 0.42
-				case "brown":
-					brown = (brown + 0.025*nextWhite()) * 0.996
-					v = brown * 1.6
-				case "rain":
-					p := nextPink()
-					lp += 0.35 * (p - lp)
-					// Occasional gentle raindrop plink.
-					if dropEnv < 0.001 && nextWhite() > 0.9988 {
-						dropEnv = 0.22
-						dropPhase = 0
-					}
-					drop := 0.0
-					if dropEnv > 0.001 {
-						drop = dropEnv * fastSin(dropPhase)
-						dropPhase += 2 * math.Pi * 1650 / SampleRate
-						dropEnv *= 0.985
-					}
-					v = lp*0.42 + drop*0.35
-				case "ocean":
-					t := float64(pos) / SampleRate
-					// Slow 9-second wave swell + gentle secondary rhythm.
-					swell := 0.28 + 0.52*(0.5+0.5*fastSin(2*math.Pi*0.11*t)) + 0.20*(0.5+0.5*fastSin(2*math.Pi*0.047*t))
-					p := nextPink()
-					alpha := 0.08 + 0.30*swell
-					lp += alpha * (p - lp)
-					v = lp * swell * 0.55
-				case "campfire":
-					brown = (brown + 0.03*nextWhite()) * 0.992
-					if popEnv < 0.001 && nextWhite() > 0.9992 {
-						popEnv = 0.55
-					}
-					crackle := 0.0
-					if popEnv > 0.001 {
-						crackle = popEnv * nextWhite()
-						popEnv *= 0.94
-					}
-					v = brown*1.1 + crackle*0.45
-				case "lullaby":
-					stepIdx := pos / lullabyStep
-					note := lullabyNotes[stepIdx%len(lullabyNotes)]
-					v = note[pos%lullabyStep] * 0.55
-				}
-				env := 1.0
-				if fadeIn > 0 && pos < fadeIn {
-					env = float64(pos) / float64(fadeIn)
-				}
-				if fadeOut > 0 && pos >= total-fadeOut {
-					env = math.Min(env, float64(total-pos)/float64(fadeOut))
-				}
-				le.PutUint16(chunk[2*i:], uint16(int16(math.RoundToEven(clampSample(v*env)*32767))))
+	return streamPCM(ctx, total, chunkSamples, func(pos int) float64 {
+		var v float64
+		switch spec.Kind {
+		case "pink":
+			v = nextPink() * 0.42
+		case "brown":
+			brown = (brown + 0.025*nextWhite()) * 0.996
+			v = brown * 1.6
+		case "rain":
+			p := nextPink()
+			lp += 0.35 * (p - lp)
+			// Occasional gentle raindrop plink.
+			if dropEnv < 0.001 && nextWhite() > 0.9988 {
+				dropEnv = 0.22
+				dropPhase = 0
 			}
-			select {
-			case out <- chunk:
-			case <-ctx.Done():
-				return
+			drop := 0.0
+			if dropEnv > 0.001 {
+				drop = dropEnv * fastSin(dropPhase)
+				dropPhase += 2 * math.Pi * 1650 / SampleRate
+				dropEnv *= 0.985
 			}
+			v = lp*0.42 + drop*0.35
+		case "ocean":
+			t := float64(pos) / SampleRate
+			// Slow 9-second wave swell + gentle secondary rhythm.
+			swell := 0.28 + 0.52*(0.5+0.5*fastSin(2*math.Pi*0.11*t)) + 0.20*(0.5+0.5*fastSin(2*math.Pi*0.047*t))
+			p := nextPink()
+			alpha := 0.08 + 0.30*swell
+			lp += alpha * (p - lp)
+			v = lp * swell * 0.55
+		case "campfire":
+			brown = (brown + 0.03*nextWhite()) * 0.992
+			if popEnv < 0.001 && nextWhite() > 0.9992 {
+				popEnv = 0.55
+			}
+			crackle := 0.0
+			if popEnv > 0.001 {
+				crackle = popEnv * nextWhite()
+				popEnv *= 0.94
+			}
+			v = brown*1.1 + crackle*0.45
+		case "lullaby":
+			stepIdx := pos / lullabyStep
+			note := lullabyNotes[stepIdx%len(lullabyNotes)]
+			v = note[pos%lullabyStep] * 0.55
 		}
-	}()
-	return out, nil
+		env := 1.0
+		if fadeIn > 0 && pos < fadeIn {
+			env = float64(pos) / float64(fadeIn)
+		}
+		if fadeOut > 0 && pos >= total-fadeOut {
+			env = math.Min(env, float64(total-pos)/float64(fadeOut))
+		}
+		return v * env
+	}), nil
 }

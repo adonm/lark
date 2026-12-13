@@ -15,6 +15,12 @@ export function filterStopTokens(tokens: readonly string[]): string[] {
   return tokens.filter((token) => !STOP_TOKENS.has(token));
 }
 
+const ORDINALS: Record<string, number> = {
+  first: 0, "1st": 0, one: 0, "1": 0,
+  second: 1, "2nd": 1, two: 1, "2": 1,
+  third: 2, "3rd": 2, three: 2, "3": 2,
+};
+
 /** Match spoken text to one of at most three labels without an LLM. */
 export function matchChoice(spoken: string, choices: readonly Choice[]): { index: number; matched: boolean } {
   if (choices.length === 0) return { index: 0, matched: false };
@@ -48,33 +54,11 @@ export function matchChoice(spoken: string, choices: readonly Choice[]): { index
     return { index: bestIdx, matched: true };
   }
 
-  let ordinal = -1;
   for (const token of tokens) {
-    switch (token) {
-      case "first":
-      case "1st":
-      case "one":
-      case "1":
-        ordinal = 0;
-        break;
-      case "second":
-      case "2nd":
-      case "two":
-      case "2":
-        ordinal = 1;
-        break;
-      case "third":
-      case "3rd":
-      case "three":
-      case "3":
-        ordinal = 2;
-        break;
-      case "last":
-        ordinal = choices.length - 1;
-        break;
+    const ordinal = token === "last" ? choices.length - 1 : ORDINALS[token];
+    if (ordinal !== undefined) {
+      return ordinal >= 0 && ordinal < choices.length ? { index: ordinal, matched: true } : { index: 0, matched: false };
     }
-    if (ordinal >= 0) break;
   }
-  if (ordinal >= 0 && ordinal < choices.length) return { index: ordinal, matched: true };
   return { index: 0, matched: false };
 }

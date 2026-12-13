@@ -1,7 +1,9 @@
 package audio
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"io"
 	"math"
@@ -105,6 +107,19 @@ func resamplePos(outIdx int64, inRate int) (center int64, phase int) {
 	return center, phase
 }
 
+func VerifyFileSHA256(path, expectHex, missingMsg, mismatchMsg string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return errors.New(missingMsg)
+	}
+	defer f.Close()
+	sum := sha256.New()
+	if _, err := io.Copy(sum, f); err != nil || hex.EncodeToString(sum.Sum(nil)) != expectHex {
+		return errors.New(mismatchMsg)
+	}
+	return nil
+}
+
 func SynthPCM(raw []float32, rate int) ([]byte, error) {
 	pcm, _, err := SynthPCMWithScratch(raw, rate, nil)
 	return pcm, err
@@ -114,55 +129,21 @@ func SynthPCMWithScratch(raw []float32, rate int, scratch []float32) ([]byte, []
 	if len(raw) == 0 || rate < SampleRate {
 		return nil, scratch, errInvalidPCM
 	}
-	n := len(raw)
-	count := n
+	count := len(raw)
 	if rate != SampleRate {
-		count = int(resampleCount(int64(n), rate))
+		count = int(resampleCount(int64(len(raw)), rate))
 	}
 	if count > MaxPCM/2 {
 		return nil, scratch, errInvalidPCM
 	}
-	var (
-		input []float32
-		tbl   *sincTable
-	)
-	if rate != SampleRate {
-		tbl = sincForRate(rate)
-		// Extra tail padding accounts for rounding phase==sincPhases (center+1)
-		// plus up to ceil(rate/SampleRate) stride on the final output sample.
-		tailPad := sincRadius + rate/SampleRate + 2
-		need := n + sincRadius + tailPad
-		if cap(scratch) < need {
-			scratch = make([]float32, need)
-		} else {
-			scratch = scratch[:need]
-		}
-		clear(scratch[:sincRadius])
-		copy(scratch[sincRadius:], raw)
-		clear(scratch[sincRadius+n : need])
-		input = scratch
+	r := NewResampler(rate)
+	r.hist = scratch[:0]
+	pcm := make([]byte, 0, count*2)
+	pcm = r.Flush(r.Push(pcm, raw))
+	if r.peak < 1e-5 || math.IsNaN(r.peak) || math.IsInf(r.peak, 0) {
+		return nil, r.hist, errInvalidPCM
 	}
-	pcm := make([]byte, count*2)
-	var peak float64
-	for i := range count {
-		var v float32
-		if rate != SampleRate {
-			center, phase := resamplePos(int64(i), rate)
-			samples := input[center : center+sincTaps]
-			weights := &tbl[phase]
-			for j, sample := range samples {
-				v += sample * weights[j]
-			}
-		} else {
-			v = raw[i]
-		}
-		peak = max(peak, math.Abs(float64(v)*1.8))
-		putPCM(pcm, i, v)
-	}
-	if peak < 1e-5 || math.IsNaN(peak) || math.IsInf(peak, 0) {
-		return nil, scratch, errInvalidPCM
-	}
-	return pcm, scratch, nil
+	return pcm, r.hist, nil
 }
 
 const (
@@ -192,6 +173,7 @@ type Resampler struct {
 	base     int64
 	nextOut  int64
 	consumed int64
+	peak     float64
 	started  bool
 	done     bool
 }
@@ -212,6 +194,7 @@ func (r *Resampler) Push(dst []byte, raw []float32) []byte {
 	}
 	if r.rate <= SampleRate {
 		for _, v := range raw {
+			r.peak = max(r.peak, math.Abs(float64(v)*1.8))
 			dst = appendPCM(dst, v)
 		}
 		return dst
@@ -219,7 +202,8 @@ func (r *Resampler) Push(dst []byte, raw []float32) []byte {
 	if !r.started {
 		r.started = true
 		r.base = -sincRadius
-		r.hist = append(r.hist[:0], make([]float32, sincRadius)...)
+		var zeros [sincRadius]float32
+		r.hist = append(r.hist[:0], zeros[:]...)
 	}
 	r.hist = append(r.hist, raw...)
 	r.consumed += int64(len(raw))
@@ -272,6 +256,7 @@ func (r *Resampler) resample(dst []byte) []byte {
 		for j, sample := range samples {
 			v += sample * weights[j]
 		}
+		r.peak = max(r.peak, math.Abs(float64(v)*1.8))
 		dst = appendPCM(dst, v)
 	}
 	return dst

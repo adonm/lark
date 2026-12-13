@@ -33,14 +33,6 @@ static void test_partial_area(void)
     assert(covered == area.y1 - area.y0);
     assert(last == (area.y1 - area.y0) % DISPLAY_STRIP_ROWS);
     assert(strips == (area.y1 - area.y0 + DISPLAY_STRIP_ROWS - 1) / DISPLAY_STRIP_ROWS);
-
-    // The iterator reports the same first strip and refuses an empty range.
-    int it_y = area.y0, it_rows = 0;
-    assert(display_strip_next(area, &it_y, &it_rows, DISPLAY_STRIP_ROWS));
-    assert(it_y == area.y0 && it_rows == DISPLAY_STRIP_ROWS);
-    frame_bounds_t empty = { 0, 20, FRAME_WIDTH, 20 };
-    it_y = 20;
-    assert(!display_strip_next(empty, &it_y, &it_rows, DISPLAY_STRIP_ROWS));
 }
 
 static void test_wider_strips(void)

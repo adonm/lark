@@ -71,9 +71,9 @@ phase_c_host() {
         "firmware/tests/touch_gesture_test.c firmware/main/touch_gesture.c|touch_gesture"
         "firmware/tests/proto_test.c|proto"
         "firmware/tests/wake_gate_test.c|wake_gate"
-        "firmware/tests/net_logic_test.c firmware/main/net_logic.c|net_logic"
-        "firmware/tests/telemetry_logic_test.c firmware/main/telemetry_logic.c|telemetry_logic"
-        "firmware/tests/audio_logic_test.c firmware/main/audio_logic.c|audio_logic"
+        "firmware/tests/net_logic_test.c|net_logic"
+        "firmware/tests/telemetry_logic_test.c|telemetry_logic"
+        "firmware/tests/audio_logic_test.c|audio_logic"
         "firmware/tests/debug_parse_test.c|debug_parse"
     )
     for entry in "${single[@]}"; do
@@ -88,8 +88,8 @@ phase_c_host() {
     local -a board_tests=(
         "firmware/tests/frame_test.c firmware/main/frame.c|frame"
         "firmware/tests/gfx_test.c firmware/main/gfx.c|gfx"
-        "firmware/tests/display_logic_test.c firmware/main/display_logic.c|display_logic"
-        "firmware/tests/pbt_test.c firmware/main/audio_logic.c firmware/main/net_logic.c firmware/main/vad.c firmware/main/frame.c|pbt"
+        "firmware/tests/display_logic_test.c|display_logic"
+        "firmware/tests/pbt_test.c firmware/main/vad.c firmware/main/frame.c firmware/main/touch_gesture.c|pbt"
     )
     for board in vocat box3; do
         flags=()

@@ -265,6 +265,21 @@ func (c *nativeConn) writeLoop() {
 	defer c.close()
 	ping := time.NewTimer(c.t.pingInterval())
 	defer ping.Stop()
+	write := func(msg outMsg) bool {
+		if err := c.writeMsg(msg); err != nil {
+			c.setReason("write: " + err.Error())
+			return false
+		}
+		return true
+	}
+	doPing := func() bool {
+		if err := c.sendPing(); err != nil {
+			c.setReason("ping: " + err.Error())
+			return false
+		}
+		ping.Reset(c.t.pingInterval())
+		return true
+	}
 	for {
 		if c.closed.Load() || c.t.isClosed() {
 			return
@@ -275,25 +290,19 @@ func (c *nativeConn) writeLoop() {
 		case <-c.t.life.done:
 			return
 		case <-ping.C:
-			if err := c.sendPing(); err != nil {
-				c.setReason("ping: " + err.Error())
+			if !doPing() {
 				return
 			}
-			ping.Reset(c.t.pingInterval())
 			continue
 		default:
 		}
 		if msg, isPCM, ok := c.nextMsg(); ok {
-			if err := c.writeMsg(msg); err != nil {
-				c.setReason("write: " + err.Error())
+			if !write(msg) {
 				return
 			}
 			if isPCM {
-				if frame, ok := c.takeFrame(); ok {
-					if err := c.writeMsg(frame); err != nil {
-						c.setReason("write: " + err.Error())
-						return
-					}
+				if frame, ok := c.takeFrame(); ok && !write(frame) {
+					return
 				}
 			}
 			continue
@@ -304,23 +313,19 @@ func (c *nativeConn) writeLoop() {
 		case <-c.t.life.done:
 			return
 		case msg := <-c.ctrlOut:
-			if err := c.writeMsg(msg); err != nil {
-				c.setReason("write: " + err.Error())
+			if !write(msg) {
 				return
 			}
 		case msg := <-c.pcmOut:
-			if err := c.writeMsg(msg); err != nil {
-				c.setReason("write: " + err.Error())
+			if !write(msg) {
 				return
 			}
 		case <-c.endNotify:
 		case <-c.frameNotify:
 		case <-ping.C:
-			if err := c.sendPing(); err != nil {
-				c.setReason("ping: " + err.Error())
+			if !doPing() {
 				return
 			}
-			ping.Reset(c.t.pingInterval())
 		}
 	}
 }
@@ -578,11 +583,12 @@ func (s *terminalServer) serve(conn net.Conn) {
 		frameNotify: make(chan struct{}, 1),
 		done:        make(chan struct{}),
 	}
+	t.conn.mu.Lock()
+	oldSSRC := t.conn.ssrc
+	t.conn.ip = remoteIP.String()
+	t.conn.ssrc = ssrc
+	t.conn.mu.Unlock()
 	if !isResume {
-		t.conn.mu.Lock()
-		t.conn.ip = remoteIP.String()
-		t.conn.ssrc = ssrc
-		t.conn.mu.Unlock()
 		// A fresh HELLO is authoritative: the board rebooted (or its old TCP
 		// session is half-open), so replace any warm or live session at once
 		// instead of making it wait out the resume window.
@@ -593,32 +599,23 @@ func (s *terminalServer) serve(conn net.Conn) {
 			old.close()
 		}
 		t.start(nc, s)
-		s.addPeer(ssrc, t)
-		if err := nc.writePacket(proto.MsgWelcome, t.welcomePayload(s.udpPort)); err != nil {
-			nc.setReason("welcome: " + err.Error())
-			nc.close()
-			return
+	} else {
+		if oldSSRC != 0 {
+			s.dropPeer(oldSSRC)
 		}
-		nc.t.touch()
+		t.attach(nc)
+	}
+	s.addPeer(ssrc, t)
+	if err := nc.writePacket(proto.MsgWelcome, t.welcomePayload(s.udpPort)); err != nil {
+		nc.setReason("welcome: " + err.Error())
+		nc.close()
+		return
+	}
+	if !isResume {
 		s.e.logf("terminal.connected id=%s ip=%s board=%s fw=%s reconnects=%d",
 			t.info.id, remoteIP, t.info.board, t.info.firmware, reconnects)
 		s.e.emit("terminal.connected", t.connectedEvent())
 	} else {
-		t.conn.mu.Lock()
-		old := t.conn.ssrc
-		t.conn.ip = remoteIP.String()
-		t.conn.ssrc = ssrc
-		t.conn.mu.Unlock()
-		if old != 0 {
-			s.dropPeer(old)
-		}
-		s.addPeer(ssrc, t)
-		t.attach(nc)
-		if err := nc.writePacket(proto.MsgWelcome, t.welcomePayload(s.udpPort)); err != nil {
-			nc.setReason("welcome: " + err.Error())
-			nc.close()
-			return
-		}
 		s.e.logf("terminal.connected id=%s ip=%s board=%s fw=%s reconnects=%d resume=true",
 			t.info.id, remoteIP, t.info.board, t.info.firmware, reconnects)
 	}
@@ -643,7 +640,6 @@ func (s *terminalServer) serve(conn net.Conn) {
 			return
 		}
 		nc.noteMsg(msgType)
-		t.touch()
 		s.handleTCP(t, nc, msgType, payload)
 	}
 }
@@ -683,7 +679,7 @@ func (s *terminalServer) handleTCP(t *Terminal, nc *nativeConn, msgType uint8, p
 		}
 	case proto.MsgPointer:
 		if m, ok := proto.DecodeProtoPointer(payload); ok {
-			t.pointer(m)
+			t.event(evPointer, func(e *termEvent) { e.point = m })
 		}
 	case proto.MsgRecStart:
 		if m, ok := proto.DecodeProtoRecStart(payload); ok {

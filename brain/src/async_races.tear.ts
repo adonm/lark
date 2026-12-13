@@ -96,14 +96,6 @@ class YieldingEdge implements RouterEdge {
   power(_terminalId: string, _brightness: number): void {}
   volume(_terminalId: string, _level: number): void {}
 
-  async recStart(_terminalId: string): Promise<void> {
-    await yieldMicrotasks(1);
-  }
-
-  async recCancel(_terminalId: string): Promise<void> {
-    await yieldMicrotasks(1);
-  }
-
   previewVoice(_terminalId: string, _voice: string): void {}
 
   async metronome(_terminalId: string, _bpm: number, _beats: number, _durationS: number): Promise<number> {
@@ -152,10 +144,6 @@ class YieldingBrain implements TurnBrain {
   async createSession(companion: { id: string }): Promise<string> {
     await yieldMicrotasks(1);
     return `ses_${companion.id}_${++this.#sessionSeq}`;
-  }
-
-  async sessionExists(_sessionID: string): Promise<boolean> {
-    return true;
   }
 
   async setCompanion(): Promise<void> {
@@ -346,7 +334,6 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
         if (prompt.includes("FAILGEN")) throw new Error("simulated generator failure");
         return VALID_PNG;
       },
-      now: () => app.nowMs,
       log: () => undefined,
       onReady: async (companionId) => {
         await yieldMicrotasks(2);
@@ -359,7 +346,6 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
       brain,
       dc,
       portraits,
-      dataDir: dir,
       identifySong: async (): Promise<SongMatch> => {
         await yieldMicrotasks(4);
         return { matched: true, title: "Song", artist: "Artist" };

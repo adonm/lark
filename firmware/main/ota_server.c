@@ -59,25 +59,10 @@ static bool require_token(httpd_req_t *request)
         for (size_t i = 0; i < len; ++i) {
             diff |= (unsigned char)expected[i] ^ (unsigned char)actual[i];
         }
-        if (!diff) {
-            return true;
-        }
+        if (!diff) return true;
     }
     text_response(request, "401 Unauthorized", "Invalid device token\n");
     return false;
-}
-
-static size_t body_length(httpd_req_t *request, size_t max_len)
-{
-    size_t len = request->content_len;
-    if (!len) {
-        text_response(request, "400 Bad Request", "Expected a request body\n");
-    } else if (len > max_len) {
-        text_response(request, "413 Content Too Large", "Request body exceeds limit\n");
-    } else {
-        return len;
-    }
-    return 0;
 }
 
 static esp_err_t read_bytes(httpd_req_t *request, char *buf, size_t len)
@@ -93,11 +78,20 @@ static esp_err_t read_bytes(httpd_req_t *request, char *buf, size_t len)
     return ESP_OK;
 }
 
-static esp_err_t read_req_body(httpd_req_t *request, char *buf, size_t max_len, size_t *out_len)
+static bool read_json_body(httpd_req_t *request, char *buf, size_t cap, const char *usage, esp_err_t *err)
 {
-    *out_len = body_length(request, max_len);
-    return *out_len ? read_bytes(request, buf, *out_len) : ESP_ERR_INVALID_SIZE;
+    size_t len = request->content_len;
+    if (!len || len >= cap) {
+        *err = text_response(request, "400 Bad Request", usage);
+        return false;
+    }
+    *err = read_bytes(request, buf, len);
+    if (*err != ESP_OK) return false;
+    buf[len] = '\0';
+    return true;
 }
+
+#define TELEMETRY_JSON_VAL(name, type, atype, fmt) , hw.name
 
 static esp_err_t status_get(httpd_req_t *request)
 {
@@ -113,22 +107,22 @@ static esp_err_t status_get(httpd_req_t *request)
     }
     char json[1024];
     int len = snprintf(json, sizeof(json),
-             "{\"device\":\"%s\",\"character\":\"%s\",\"mac\":\"%s\",\"ip\":\"%s\",\"wifi_rssi\":%d,"
+             "{\"device\":\"%s\",\"character\":\"" BOARD_CHARACTER "\",\"mac\":\"%s\",\"ip\":\"%s\",\"wifi_rssi\":%d,"
              "\"free_heap\":%zu,\"min_free_heap\":%zu,\"free_psram\":%zu,\"uptime_s\":%" PRIu64 ",\"cpu_pct\":%u,"
              "\"firmware\":\"%s\",\"running_partition\":\"%s\",\"reset_reason\":\"%s\","
              "\"board\":\"" BOARD_NAME "\",\"width\":%d,\"height\":%d,\"has_battery\":%s,"
              "\"volume\":%d,\"battery_pct\":%s,\"battery_mv\":%s,\"charging\":%s,\"sleeping\":%s,\"connected\":%s,"
              "\"ota_pending\":%s"
              TELEMETRY_IO_JSON "}",
-             device_id, wifi_character(), device_mac, ip, hw.wifi_rssi,
+             device_id, device_mac, ip, hw.wifi_rssi,
              hw.free_heap, hw.min_free_heap, hw.free_psram, hw.uptime_s, hw.cpu_pct,
              esp_app_get_description()->version, running->label,
              telemetry_reset_reason((int)esp_reset_reason()),
              FRAME_WIDTH, FRAME_HEIGHT, BOARD_HAS_BATTERY ? "true" : "false",
              audio_get_volume(), pct, mv, BOARD_HAS_BATTERY ? (battery.charging ? "true" : "false") : "null",
              display_is_sleeping() ? "true" : "false", net_client_connected() ? "true" : "false",
-             pending_verification() ? "true" : "false",
-             TELEMETRY_IO_VALUES(hw));
+             pending_verification() ? "true" : "false"
+             TELEMETRY_IO_FIELDS(TELEMETRY_JSON_VAL));
     if (len < 0 || (size_t)len >= sizeof(json)) {
         return text_response(request, "500 Internal Server Error", "Status response too large\n");
     }
@@ -152,20 +146,13 @@ static esp_err_t reboot_post(httpd_req_t *request)
 static esp_err_t volume_post(httpd_req_t *request)
 {
     char body[64];
-    size_t bytes = request->content_len;
-    if (!bytes || bytes >= sizeof(body)) {
-        return text_response(request, "400 Bad Request", "Expected {\"level\":0..100}\n");
-    }
-    esp_err_t err = read_req_body(request, body, sizeof(body) - 1, &bytes);
-    if (err != ESP_OK) {
-        return err;
-    }
-    body[bytes] = '\0';
+    esp_err_t err;
+    if (!read_json_body(request, body, sizeof(body), "Expected {\"level\":0..100}\n", &err)) return err;
     int value = -1;
     if (!debug_parse_level(body, &value)) {
         return text_response(request, "400 Bad Request", "Expected an integer level from 0 to 100\n");
     }
-    if (audio_set_volume(value) != ESP_OK) {
+    if (audio_set_volume(value, true) != ESP_OK) {
         return text_response(request, "503 Service Unavailable", "Could not save volume\n");
     }
     display_wake();
@@ -178,16 +165,13 @@ static esp_err_t volume_post(httpd_req_t *request)
 static bool matching_board(const esp_app_desc_t *image)
 {
     const char *project = esp_app_get_description()->project_name;
-    const char *incoming = image->project_name;
-    return strncmp(incoming, project, sizeof(image->project_name)) == 0;
+    return strncmp(image->project_name, project, sizeof(image->project_name)) == 0;
 }
 
 static esp_err_t ota_upload_post(httpd_req_t *request)
 {
     const esp_partition_t *target = esp_ota_get_next_update_partition(NULL);
-    if (!target) {
-        return text_response(request, "500 Internal Server Error", "No OTA partition\n");
-    }
+    if (!target) return text_response(request, "500 Internal Server Error", "No OTA partition\n");
     const size_t desc_off = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
     const size_t min_image = desc_off + sizeof(esp_app_desc_t);
     if (request->content_len < min_image || request->content_len > target->size) {
@@ -198,10 +182,8 @@ static esp_err_t ota_upload_post(httpd_req_t *request)
     _Static_assert(sizeof(chunk) >= sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t),
                    "OTA chunk must fit image header and app descriptor");
     size_t remaining = request->content_len;
-    size_t first_len = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
-    if (read_bytes(request, chunk, first_len) != ESP_OK) {
-        return ESP_FAIL;
-    }
+    size_t len = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
+    if (read_bytes(request, chunk, len) != ESP_OK) return ESP_FAIL;
     esp_app_desc_t image;
     memcpy(&image, chunk + desc_off, sizeof(image));
     if (image.magic_word != ESP_APP_DESC_MAGIC_WORD) {
@@ -217,22 +199,7 @@ static esp_err_t ota_upload_post(httpd_req_t *request)
         ESP_LOGE(TAG, "Begin upload: %s", esp_err_to_name(err));
         return text_response(request, "500 Internal Server Error", "Could not start OTA\n");
     }
-
-    err = esp_ota_write(update, chunk, first_len);
-    if (err != ESP_OK) {
-        esp_ota_abort(update);
-        ESP_LOGE(TAG, "Write upload: %s", esp_err_to_name(err));
-        text_response(request, "400 Bad Request", "OTA write failed or image is invalid\n");
-        return ESP_FAIL;
-    }
-    remaining -= first_len;
-
-    while (remaining > 0) {
-        size_t len = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
-        if (read_bytes(request, chunk, len) != ESP_OK) {
-            esp_ota_abort(update);
-            return ESP_FAIL;
-        }
+    do {
         err = esp_ota_write(update, chunk, len);
         if (err != ESP_OK) {
             esp_ota_abort(update);
@@ -241,7 +208,13 @@ static esp_err_t ota_upload_post(httpd_req_t *request)
             return ESP_FAIL;
         }
         remaining -= len;
+        len = remaining < sizeof(chunk) ? remaining : sizeof(chunk);
+    } while (remaining > 0 && read_bytes(request, chunk, len) == ESP_OK);
+    if (remaining > 0) {
+        esp_ota_abort(update);
+        return ESP_FAIL;
     }
+
     err = esp_ota_end(update);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Verify upload: %s", esp_err_to_name(err));
@@ -261,13 +234,8 @@ static esp_err_t ota_upload_post(httpd_req_t *request)
 static esp_err_t debug_tap_post(httpd_req_t *request)
 {
     char body[64];
-    size_t bytes = 0;
-    if (request->content_len >= sizeof(body)) {
-        return text_response(request, "400 Bad Request", "Expected {\"x\":N,\"y\":M}\n");
-    }
-    esp_err_t err = read_req_body(request, body, sizeof(body) - 1, &bytes);
-    if (err != ESP_OK) return err;
-    body[bytes] = '\0';
+    esp_err_t err;
+    if (!read_json_body(request, body, sizeof(body), "Expected {\"x\":N,\"y\":M}\n", &err)) return err;
     uint16_t x = 0, y = 0;
     if (!debug_parse_tap(body, FRAME_WIDTH, FRAME_HEIGHT, &x, &y)) {
         return text_response(request, "400 Bad Request", "Expected {\"x\":0..W-1,\"y\":0..H-1}\n");
@@ -290,8 +258,7 @@ static esp_err_t debug_mic_post(httpd_req_t *request)
         return text_response(request, "400 Bad Request", "Expected 1..320000 even bytes of 16 kHz mono PCM\n");
     }
     uint8_t chunk[2048];
-    size_t offset = 0;
-    while (offset < total) {
+    for (size_t offset = 0; offset < total;) {
         size_t want = total - offset < sizeof(chunk) ? total - offset : sizeof(chunk);
         int got = httpd_req_recv(request, (char *)chunk, want);
         if (got <= 0) {
@@ -312,7 +279,6 @@ static esp_err_t debug_mic_post(httpd_req_t *request)
 
 static esp_err_t debug_screen_get(httpd_req_t *request)
 {
-    if (!require_token(request)) return ESP_OK;
     char w_hdr[12], h_hdr[12];
     snprintf(w_hdr, sizeof(w_hdr), "%d", FRAME_WIDTH);
     snprintf(h_hdr, sizeof(h_hdr), "%d", FRAME_HEIGHT);
@@ -333,47 +299,45 @@ static esp_err_t debug_screen_get(httpd_req_t *request)
 
 typedef struct {
     const char *uri;
+    httpd_method_t method;
+    bool auth;
     esp_err_t (*handler)(httpd_req_t *);
-} post_route_t;
+} route_t;
 
-static esp_err_t checked_post(httpd_req_t *request)
+static esp_err_t dispatch_route(httpd_req_t *request)
 {
-    const post_route_t *route = request->user_ctx;
-    return require_token(request) ? route->handler(request) : ESP_OK;
+    const route_t *route = request->user_ctx;
+    return (!route->auth || require_token(request)) ? route->handler(request) : ESP_OK;
 }
 
 esp_err_t ota_server_start(void)
 {
-    static const post_route_t posts[] = {
-        { "/ota/upload", ota_upload_post }, { "/reboot", reboot_post },
-        { "/volume", volume_post }, { "/debug/tap", debug_tap_post }, { "/debug/mic", debug_mic_post },
+    static const route_t routes[] = {
+        { "/status", HTTP_GET, false, status_get },
+        { "/debug/screen", HTTP_GET, true, debug_screen_get },
+        { "/ota/upload", HTTP_POST, true, ota_upload_post },
+        { "/reboot", HTTP_POST, true, reboot_post },
+        { "/volume", HTTP_POST, true, volume_post },
+        { "/debug/tap", HTTP_POST, true, debug_tap_post },
+        { "/debug/mic", HTTP_POST, true, debug_mic_post },
     };
-    const httpd_uri_t status = { .uri = "/status", .method = HTTP_GET, .handler = status_get };
-    const httpd_uri_t debug_screen = { .uri = "/debug/screen", .method = HTTP_GET, .handler = debug_screen_get };
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 8192;
     config.max_open_sockets = 4;
-    config.max_uri_handlers = 2 + sizeof(posts) / sizeof(posts[0]);
+    config.max_uri_handlers = sizeof(routes) / sizeof(routes[0]);
     config.recv_wait_timeout = 15;
     config.lru_purge_enable = true;
     httpd_handle_t server;
     esp_err_t err = httpd_start(&server, &config);
-    if (err != ESP_OK) {
-        return err;
-    }
-    err = httpd_register_uri_handler(server, &status);
-    if (err == ESP_OK) {
-        err = httpd_register_uri_handler(server, &debug_screen);
-    }
-    for (size_t i = 0; err == ESP_OK && i < sizeof(posts) / sizeof(posts[0]); ++i) {
-        const httpd_uri_t route = {
-            .uri = posts[i].uri, .method = HTTP_POST, .handler = checked_post, .user_ctx = (void *)&posts[i],
+    if (err != ESP_OK) return err;
+    for (size_t i = 0; err == ESP_OK && i < sizeof(routes) / sizeof(routes[0]); ++i) {
+        const httpd_uri_t uri = {
+            .uri = routes[i].uri, .method = routes[i].method, .handler = dispatch_route,
+            .user_ctx = (void *)&routes[i],
         };
-        err = httpd_register_uri_handler(server, &route);
+        err = httpd_register_uri_handler(server, &uri);
     }
-    if (err != ESP_OK) {
-        httpd_stop(server);
-    }
+    if (err != ESP_OK) httpd_stop(server);
     return err;
 }
 

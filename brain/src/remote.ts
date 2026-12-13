@@ -9,6 +9,7 @@ import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 import type { LarkDb } from "./db.ts";
+import { KeyedLock, Notifier } from "./util.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -183,8 +184,8 @@ export class RemoteManager {
   readonly #log: (line: string) => void;
   readonly #tokens = new Map<string, RemoteTokenScope>();
   readonly #routes = new Map<string, RemoteRoute>();
-  readonly #locks = new Map<string, Promise<unknown>>();
-  readonly #revokeListeners = new Set<() => void>();
+  readonly #locks = new KeyedLock<string>();
+  readonly #revokes = new Notifier();
   #closed = false;
 
   constructor(options: RemoteManagerOptions) {
@@ -194,10 +195,6 @@ export class RemoteManager {
     this.#now = options.now ?? (() => Date.now());
     this.#log = options.log ?? (() => undefined);
     this.#restore();
-  }
-
-  get available(): boolean {
-    return this.#runner !== undefined;
   }
 
   #restore(): void {
@@ -242,16 +239,6 @@ export class RemoteManager {
     }
   }
 
-  #withLock<T>(companionId: string, run: () => Promise<T>): Promise<T> {
-    const previous = this.#locks.get(companionId) ?? Promise.resolve();
-    const next = previous.then(run, run);
-    this.#locks.set(
-      companionId,
-      next.catch(() => undefined),
-    );
-    return next;
-  }
-
   authorize(raw: string): RemoteTokenScope | undefined {
     const trimmed = raw.trim();
     if (trimmed === "") return undefined;
@@ -264,20 +251,7 @@ export class RemoteManager {
   }
 
   subscribeRevoke(listener: () => void): () => void {
-    this.#revokeListeners.add(listener);
-    return () => {
-      this.#revokeListeners.delete(listener);
-    };
-  }
-
-  #notifyRevoke(): void {
-    for (const listener of [...this.#revokeListeners]) {
-      try {
-        listener();
-      } catch {
-        // A broken SSE listener must not interrupt token revocation.
-      }
-    }
+    return this.#revokes.subscribe(listener);
   }
 
   /** Persist the replacement before retiring the previous link. */
@@ -290,7 +264,7 @@ export class RemoteManager {
       if (scope.companionId === companionId && scope.contact === contact) this.#tokens.delete(oldHash);
     }
     this.#tokens.set(hash, { companionId, contact, contactName: name });
-    this.#notifyRevoke();
+    this.#revokes.notify();
   }
 
   async issue(companionId: string, contact: string, contactName: string): Promise<string> {
@@ -301,7 +275,7 @@ export class RemoteManager {
     if (this.#runner === undefined) {
       throw new RemoteError(503, "Remote controls need opentunnel; install it from opentunnel.xyz");
     }
-    return await this.#withLock(id, async () => {
+    return await this.#locks.run(id, async () => {
       let route = this.#routes.get(id);
       if (route !== undefined && route.localPort !== this.#localPort) {
         route = await this.#repoint(id, route);
@@ -372,13 +346,13 @@ export class RemoteManager {
   async revokeContact(companionId: string, contact: string): Promise<number> {
     const id = companionId.toLowerCase();
     const peer = contact.trim().toLowerCase();
-    return await this.#withLock(id, async () => {
+    return await this.#locks.run(id, async () => {
       // Delete durable storage first: a failed delete must leave the link valid.
       this.#db.deleteMeta(tokenKey(id, peer));
       for (const [hash, scope] of this.#tokens) {
         if (scope.companionId === id && scope.contact === peer) this.#tokens.delete(hash);
       }
-      this.#notifyRevoke();
+      this.#revokes.notify();
       let left = 0;
       for (const scope of this.#tokens.values()) if (scope.companionId === id) left++;
       if (left === 0) await this.#stop(id);
@@ -388,7 +362,7 @@ export class RemoteManager {
 
   async stopCompanion(companionId: string): Promise<void> {
     const id = companionId.toLowerCase();
-    await this.#withLock(id, async () => {
+    await this.#locks.run(id, async () => {
       await this.#stop(id);
     });
   }
@@ -399,7 +373,7 @@ export class RemoteManager {
     for (const [hash, scope] of this.#tokens) {
       if (scope.companionId === companionId) this.#tokens.delete(hash);
     }
-    this.#notifyRevoke();
+    this.#revokes.notify();
     if (route !== undefined && this.#runner !== undefined) {
       const remove = await this.#runner(["route", "remove", route.routeName, "--profile", route.profile]);
       if (remove.code !== 0) this.#log(`open tunnel route remove for ${companionId}: ${remove.stderr.trim()}`);

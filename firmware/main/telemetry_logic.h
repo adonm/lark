@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 // Pure telemetry arithmetic, host-tested outside the ESP-IDF task APIs.
@@ -16,15 +17,33 @@ enum {
 
 // Busy percentage from idle-run-time deltas for every core. Rounds to the
 // nearest percent and clamps to 0..100.
-unsigned telemetry_cpu_pct(uint64_t capacity_us, uint64_t idle_us);
+static inline unsigned telemetry_cpu_pct(uint64_t capacity_us, uint64_t idle_us)
+{
+    if (!capacity_us || idle_us >= capacity_us) return 0;
+    uint64_t pct = ((capacity_us - idle_us) * 100 + capacity_us / 2) / capacity_us;
+    return pct > 100 ? 100 : (unsigned)pct;
+}
 
-// Maps an esp_reset_reason() value to a stable status string. Unknown values
-// become "other" so the JSON never carries a bare enum number.
-const char *telemetry_reset_reason(int reason);
+// Maps an esp_reset_reason() value to a stable status string.
+static inline const char *telemetry_reset_reason(int reason)
+{
+    static const char *const names[] = {
+        [1] = "poweron", [3] = "sw", [4] = "panic", [5] = "int_wdt",
+        [6] = "task_wdt", [7] = "wdt", [8] = "deepsleep", [9] = "brownout",
+        [10] = "sdio", [11] = "usb", [12] = "jtag",
+    };
+    if (reason >= 0 && (size_t)reason < sizeof(names) / sizeof(names[0]) && names[reason]) {
+        return names[reason];
+    }
+    return "other";
+}
 
 // Telemetry cadence: slower while the panel sleeps, well inside the edge's
 // 75 s read deadline but cutting idle radio wakeups by three.
-int telemetry_status_interval_ms(bool sleeping);
+static inline int telemetry_status_interval_ms(bool sleeping)
+{
+    return sleeping ? TELEMETRY_STATUS_SLEEPING_MS : TELEMETRY_STATUS_AWAKE_MS;
+}
 
 // Accumulates muted PCM gaps in whole milliseconds while a TTS stream plays.
 typedef struct {
@@ -32,11 +51,39 @@ typedef struct {
     uint32_t total_ms;
 } telemetry_gap_t;
 
+static inline void telemetry_gap_close(telemetry_gap_t *gap, int64_t now_us)
+{
+    if (!gap || !gap->gap_start_us) return;
+    if (now_us > gap->gap_start_us) {
+        gap->total_ms += (uint32_t)((now_us - gap->gap_start_us) / 1000);
+    }
+    gap->gap_start_us = 0;
+}
+
 // starving=true opens a gap; starving=false closes it and adds its duration.
-void telemetry_gap_update(telemetry_gap_t *gap, int64_t now_us, bool starving);
-void telemetry_gap_close(telemetry_gap_t *gap, int64_t now_us);
+static inline void telemetry_gap_update(telemetry_gap_t *gap, int64_t now_us, bool starving)
+{
+    if (!gap) return;
+    if (!starving) {
+        telemetry_gap_close(gap, now_us);
+    } else if (!gap->gap_start_us) {
+        gap->gap_start_us = now_us;
+    }
+}
 
 // Tracks sustained critically low battery while discharging. Resets on charging
 // or unavailable gauge (pct < 0); returns true once consecutive critical polls
 // reach POWER_LOW_STRIKES_REQUIRED.
-bool power_low_battery_update(unsigned *strikes, int pct, unsigned mv, bool charging);
+static inline bool power_low_battery_update(unsigned *strikes, int pct, unsigned mv, bool charging)
+{
+    if (!strikes) return false;
+    bool critical = pct >= 0 && !charging &&
+                    (mv < POWER_LOW_MV_THRESHOLD ||
+                     (pct <= POWER_LOW_PCT_THRESHOLD && mv < POWER_LOW_PCT_MV_CEILING));
+    if (!critical) {
+        *strikes = 0;
+        return false;
+    }
+    if (*strikes < POWER_LOW_STRIKES_REQUIRED) ++(*strikes);
+    return *strikes >= POWER_LOW_STRIKES_REQUIRED;
+}

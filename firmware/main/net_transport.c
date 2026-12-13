@@ -50,11 +50,21 @@ static void note_net_errno(int err)
     if (err) atomic_store_explicit(&telemetry_io.last_net_errno, err, memory_order_relaxed);
 }
 
+static struct timeval ms_to_tv(int ms)
+{
+    return (struct timeval){ .tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000 };
+}
+
+static int set_nonblock(int fd)
+{
+    int flags = lwip_fcntl(fd, F_GETFL, 0);
+    lwip_fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    return flags;
+}
+
 void net_transport_init(void)
 {
-    if (!udp_lock) {
-        udp_lock = xSemaphoreCreateMutexStatic(&udp_lock_storage);
-    }
+    if (!udp_lock) udp_lock = xSemaphoreCreateMutexStatic(&udp_lock_storage);
 }
 
 bool net_transport_resolve(const char *host, uint16_t port, struct sockaddr_in *remote)
@@ -150,8 +160,8 @@ static void open_wake_sockets(void)
         lwip_close(tfd);
         return;
     }
-    lwip_fcntl(rfd, F_SETFL, lwip_fcntl(rfd, F_GETFL, 0) | O_NONBLOCK);
-    lwip_fcntl(tfd, F_SETFL, lwip_fcntl(tfd, F_GETFL, 0) | O_NONBLOCK);
+    set_nonblock(rfd);
+    set_nonblock(tfd);
     wake_rx_fd = rfd;
     wake_tx_fd = tfd;
 }
@@ -185,20 +195,19 @@ static int open_tcp_socket(const struct sockaddr_in *remote)
 {
     int fd = lwip_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (fd < 0) return -1;
-    int one = 1;
-    int buf = TCP_BUF_BYTES;
-    int keep_idle = TCP_KEEP_IDLE_S;
-    int keep_intvl = TCP_KEEP_INTVL_S;
-    int keep_cnt = TCP_KEEP_CNT;
-    lwip_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    lwip_setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
-    lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keep_idle, sizeof(keep_idle));
-    lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keep_intvl, sizeof(keep_intvl));
-    lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keep_cnt, sizeof(keep_cnt));
-    lwip_setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
+    static const struct { int level, opt, val; } opts[] = {
+        { IPPROTO_TCP, TCP_NODELAY, 1 },
+        { SOL_SOCKET, SO_KEEPALIVE, 1 },
+        { IPPROTO_TCP, TCP_KEEPIDLE, TCP_KEEP_IDLE_S },
+        { IPPROTO_TCP, TCP_KEEPINTVL, TCP_KEEP_INTVL_S },
+        { IPPROTO_TCP, TCP_KEEPCNT, TCP_KEEP_CNT },
+        { SOL_SOCKET, SO_RCVBUF, TCP_BUF_BYTES },
+    };
+    for (size_t i = 0; i < sizeof(opts) / sizeof(opts[0]); ++i) {
+        lwip_setsockopt(fd, opts[i].level, opts[i].opt, &opts[i].val, sizeof(opts[i].val));
+    }
 
-    int flags = lwip_fcntl(fd, F_GETFL, 0);
-    lwip_fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int flags = set_nonblock(fd);
     int rc = lwip_connect(fd, (const struct sockaddr *)remote, sizeof(*remote));
     if (rc < 0 && errno != EINPROGRESS) {
         lwip_close(fd);
@@ -208,7 +217,7 @@ static int open_tcp_socket(const struct sockaddr_in *remote)
         fd_set wfds;
         FD_ZERO(&wfds);
         FD_SET(fd, &wfds);
-        struct timeval tv = { .tv_sec = CONNECT_TIMEOUT_MS / 1000, .tv_usec = 0 };
+        struct timeval tv = ms_to_tv(CONNECT_TIMEOUT_MS);
         int err = 0;
         socklen_t elen = sizeof(err);
         if (lwip_select(fd + 1, NULL, &wfds, NULL, &tv) <= 0 ||
@@ -218,14 +227,8 @@ static int open_tcp_socket(const struct sockaddr_in *remote)
         }
     }
     lwip_fcntl(fd, F_SETFL, flags);
-    struct timeval snd_tv = {
-        .tv_sec = SEND_TIMEOUT_MS / 1000,
-        .tv_usec = (SEND_TIMEOUT_MS % 1000) * 1000,
-    };
-    struct timeval rcv_tv = {
-        .tv_sec = RECV_TIMEOUT_MS / 1000,
-        .tv_usec = (RECV_TIMEOUT_MS % 1000) * 1000,
-    };
+    struct timeval snd_tv = ms_to_tv(SEND_TIMEOUT_MS);
+    struct timeval rcv_tv = ms_to_tv(RECV_TIMEOUT_MS);
     lwip_setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
     // Without this, recv_exact blocks forever on a half-open socket and its
     // 5 s mid-frame stall guard never fires.
@@ -244,13 +247,14 @@ static int open_udp_socket(uint16_t *local_port)
         lwip_close(fd);
         return -1;
     }
-    lwip_fcntl(fd, F_SETFL, lwip_fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    set_nonblock(fd);
     *local_port = ntohs(bind_addr.sin_port);
     return fd;
 }
 
 bool net_transport_open(const struct sockaddr_in *remote, uint16_t *local_udp_port)
 {
+    open_wake_sockets();
     int tfd = open_tcp_socket(remote);
     uint16_t local_port = 0;
     int ufd = tfd >= 0 ? open_udp_socket(&local_port) : -1;
@@ -293,30 +297,9 @@ void net_transport_close(void)
     if (udp_lock) xSemaphoreGive(udp_lock);
 }
 
-int net_transport_tcp_fd(void)
-{
-    return tcp_fd;
-}
-
-int net_transport_wake_fd(void)
-{
-    return wake_rx_fd;
-}
-
-bool net_transport_broken(void)
-{
-    return atomic_load_explicit(&session_broken, memory_order_relaxed);
-}
-
-void net_transport_clear_broken(void)
-{
-    atomic_store_explicit(&session_broken, false, memory_order_relaxed);
-}
-
-void net_transport_init_wake(void)
-{
-    open_wake_sockets();
-}
+int net_transport_tcp_fd(void) { return tcp_fd; }
+int net_transport_wake_fd(void) { return wake_rx_fd; }
+bool net_transport_broken(void) { return atomic_load_explicit(&session_broken, memory_order_relaxed); }
 
 void net_transport_set_udp_peer(uint16_t port, uint32_t ssrc)
 {
@@ -326,15 +309,6 @@ void net_transport_set_udp_peer(uint16_t port, uint32_t ssrc)
     active_ssrc = ssrc;
     rtp_seq = 0;
     rtp_ts = 0;
-    xSemaphoreGive(udp_lock);
-}
-
-void net_transport_clear_udp_peer(void)
-{
-    if (!udp_lock) return;
-    xSemaphoreTake(udp_lock, portMAX_DELAY);
-    active_ssrc = 0;
-    edge_udp_addr.sin_port = 0;
     xSemaphoreGive(udp_lock);
 }
 

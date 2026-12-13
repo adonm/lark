@@ -5,10 +5,10 @@ import "testing"
 func BenchmarkRenderPixelHome(b *testing.B) {
 	poses := PlaceholderPoses()
 	for _, spec := range []Spec{SpecVoCat, SpecBox3} {
-		b.Run(spec.name, func(b *testing.B) {
+		b.Run(specName(spec), func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
-				_ = RenderHome(spec, nil, poses[0], GradeDay, "recording", "")
+				_, _, _ = RenderHomeWithHits(spec, nil, poses[0], GradeDay, "recording", "")
 			}
 		})
 	}
@@ -17,10 +17,10 @@ func BenchmarkRenderPixelHome(b *testing.B) {
 func BenchmarkRenderPixelMenu(b *testing.B) {
 	th := DefaultTheme()
 	for _, spec := range []Spec{SpecVoCat, SpecBox3} {
-		b.Run(spec.name, func(b *testing.B) {
+		b.Run(specName(spec), func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
-				_ = RenderMenu(spec, 0, th)
+				_, _, _ = RenderMenuWithHits(spec, 0, th)
 			}
 		})
 	}
@@ -29,10 +29,10 @@ func BenchmarkRenderPixelMenu(b *testing.B) {
 func BenchmarkRenderPixelHomeRecycled(b *testing.B) {
 	poses := PlaceholderPoses()
 	for _, spec := range []Spec{SpecVoCat, SpecBox3} {
-		b.Run(spec.name, func(b *testing.B) {
+		b.Run(specName(spec), func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
-				img := RenderHome(spec, nil, poses[0], GradeDay, "recording", "")
+				img, _, _ := RenderHomeWithHits(spec, nil, poses[0], GradeDay, "recording", "")
 				ReleaseImage(img)
 			}
 		})

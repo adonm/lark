@@ -10,7 +10,7 @@ import { Plugin, Model, Provider } from "@opencode/plugin";
 import type { LarkDb } from "./db.ts";
 import type { Library } from "./library.ts";
 import type { TimerScheduler } from "./timers.ts";
-import { drain, errMessage } from "./util.ts";
+import { KeyedLock, drain } from "./util.ts";
 import {
   SpeculationAbortedError,
   SpeculationGate,
@@ -49,9 +49,15 @@ export interface ModelConfigView {
 }
 
 const MODEL_META_PREFIX = "model:";
+const MODEL_ROLES = ["primary", "fallback", "deep"] as const;
+type ModelRole = (typeof MODEL_ROLES)[number];
 
 export function formatModelSpec(ref: ModelRef): string {
   return `${ref.providerID}/${ref.id}${ref.variant === undefined ? "" : `#${ref.variant}`}`;
+}
+
+function toCompanionInstruction(companion: CompanionInstruction): CompanionInstruction {
+  return { id: companion.id.toLowerCase(), name: companion.name, personality: companion.personality };
 }
 
 export interface ModelRef {
@@ -232,40 +238,33 @@ export function parseAgentMarkdown(markdown: string): AgentDefinition {
   let frontmatter = "";
   let body = normalized.trim();
   if (normalized.startsWith("---\n")) {
-    const end = normalized.indexOf("\n---", 4);
+    const end = normalized.indexOf("\n---", 3);
     if (end < 0) throw new Error("agent markdown has an unterminated frontmatter block");
     frontmatter = normalized.slice(4, end);
     body = normalized.slice(end + 4).trim();
   }
   const result: AgentDefinition = { description: "", mode: "primary", system: body, permissions: [] };
   for (const line of frontmatter.split("\n")) {
+    const item = /^\s*-\s*\{(.*)\}\s*$/.exec(line);
+    if (item !== null) {
+      const fields: Record<string, string> = {};
+      for (const piece of (item[1] ?? "").split(",")) {
+        const colon = piece.indexOf(":");
+        if (colon < 0) continue;
+        fields[piece.slice(0, colon).trim()] = unquote(piece.slice(colon + 1).trim());
+      }
+      const { action, resource, effect } = fields;
+      if (action !== undefined && resource !== undefined && (effect === "allow" || effect === "deny" || effect === "ask")) {
+        result.permissions.push({ action, resource, effect });
+      }
+      continue;
+    }
     const pair = /^([A-Za-z_]+):\s*(.*)$/.exec(line);
     if (pair === null) continue;
     const key = pair[1] ?? "";
     const raw = (pair[2] ?? "").trim();
     if (key === "description") result.description = unquote(raw);
     else if (key === "mode" && (raw === "primary" || raw === "subagent" || raw === "all")) result.mode = raw;
-    else if (key === "permissions") {
-      // Permissions are a block list of inline maps; the loop below reads them.
-      continue;
-    }
-  }
-  for (const line of frontmatter.split("\n")) {
-    const match = /^\s*-\s*\{(.*)\}\s*$/.exec(line);
-    if (match === null) continue;
-    const fields: Record<string, string> = {};
-    for (const piece of (match[1] ?? "").split(",")) {
-      const colon = piece.indexOf(":");
-      if (colon < 0) continue;
-      fields[piece.slice(0, colon).trim()] = unquote(piece.slice(colon + 1).trim());
-    }
-    const action = fields.action;
-    const resource = fields.resource;
-    const effect = fields.effect;
-    if (action === undefined || resource === undefined) continue;
-    if (effect === "allow" || effect === "deny" || effect === "ask") {
-      result.permissions.push({ action, resource, effect });
-    }
   }
   if (result.description === "") result.description = "Playful voice and screen companion";
   if (result.system === "") throw new Error("agent markdown has no system prompt");
@@ -339,15 +338,13 @@ export class Brain {
   // instruction entry still has to be compared before the next turn.
   readonly #unverified = new Set<string>();
   readonly #baseModels: ModelSpecs;
-  #primary: ModelRef;
-  #fallback: ModelRef;
-  #deep: ModelRef;
+  readonly #models: Record<ModelRole, ModelRef>;
   readonly #now: () => number;
   readonly #stallMs: number;
   readonly #eventListeners = new Map<string, Set<(event: OcEvent) => void>>();
-  // One chain per session: an aborted speculation must finish interrupting and
+  // One lock per session: an aborted speculation must finish interrupting and
   // reverting before the next prompt on that session starts.
-  readonly #sessionChains = new Map<string, Promise<void>>();
+  readonly #sessionLocks = new KeyedLock<string>();
   #eventPump: Promise<void> | undefined;
   #eventAbort: AbortController | undefined;
   #oc: Oc | undefined;
@@ -361,36 +358,29 @@ export class Brain {
     this.#now = options.now ?? (() => Date.now());
     this.#stallMs = options.stallMs ?? 8000;
     this.#baseModels = { ...DEFAULT_MODELS, ...options.models };
-    const effective = this.#resolvedSpecs();
-    this.#primary = parseModelSpec(effective.primary);
-    this.#fallback = parseModelSpec(effective.fallback);
-    this.#deep = parseModelSpec(effective.deep);
+    const overrides = this.#storedOverrides();
+    this.#models = {
+      primary: parseModelSpec(overrides.primary ?? this.#baseModels.primary),
+      fallback: parseModelSpec(overrides.fallback ?? this.#baseModels.fallback),
+      deep: parseModelSpec(overrides.deep ?? this.#baseModels.deep),
+    };
   }
 
   #storedOverrides(): Partial<ModelSpecs> {
     if (this.#options.provider !== undefined) return {};
     const out: Partial<ModelSpecs> = {};
-    for (const role of ["primary", "fallback", "deep"] as const) {
+    for (const role of MODEL_ROLES) {
       const value = this.#db.getMeta(`${MODEL_META_PREFIX}${role}`)?.trim();
       if (value !== undefined && value !== "") out[role] = value;
     }
     return out;
   }
 
-  #resolvedSpecs(): ModelSpecs {
-    const overrides = this.#storedOverrides();
-    return {
-      primary: overrides.primary ?? this.#baseModels.primary,
-      fallback: overrides.fallback ?? this.#baseModels.fallback,
-      deep: overrides.deep ?? this.#baseModels.deep,
-    };
-  }
-
   models(): ModelConfigView {
     return {
-      primary: formatModelSpec(this.#primary),
-      fallback: formatModelSpec(this.#fallback),
-      deep: formatModelSpec(this.#deep),
+      primary: formatModelSpec(this.#models.primary),
+      fallback: formatModelSpec(this.#models.fallback),
+      deep: formatModelSpec(this.#models.deep),
       defaults: { ...this.#baseModels },
       overrides: this.#storedOverrides(),
     };
@@ -398,28 +388,21 @@ export class Brain {
 
   setModels(patch: Partial<ModelSpecs> & { reset?: boolean }): ModelConfigView {
     if (patch.reset === true) {
-      for (const role of ["primary", "fallback", "deep"] as const) {
+      for (const role of MODEL_ROLES) {
         this.#db.deleteMeta(`${MODEL_META_PREFIX}${role}`);
+        this.#models[role] = parseModelSpec(this.#baseModels[role]);
       }
-      this.#primary = parseModelSpec(this.#baseModels.primary);
-      this.#fallback = parseModelSpec(this.#baseModels.fallback);
-      this.#deep = parseModelSpec(this.#baseModels.deep);
       return this.models();
     }
-    const parsedPrimary = patch.primary === undefined ? undefined : parseModelSpec(patch.primary);
-    const parsedFallback = patch.fallback === undefined ? undefined : parseModelSpec(patch.fallback);
-    const parsedDeep = patch.deep === undefined ? undefined : parseModelSpec(patch.deep);
-    if (parsedPrimary !== undefined) {
-      this.#primary = parsedPrimary;
-      this.#db.setMeta(`${MODEL_META_PREFIX}primary`, formatModelSpec(parsedPrimary));
+    const parsed: Partial<Record<ModelRole, ModelRef>> = {};
+    for (const role of MODEL_ROLES) {
+      if (patch[role] !== undefined) parsed[role] = parseModelSpec(patch[role]);
     }
-    if (parsedFallback !== undefined) {
-      this.#fallback = parsedFallback;
-      this.#db.setMeta(`${MODEL_META_PREFIX}fallback`, formatModelSpec(parsedFallback));
-    }
-    if (parsedDeep !== undefined) {
-      this.#deep = parsedDeep;
-      this.#db.setMeta(`${MODEL_META_PREFIX}deep`, formatModelSpec(parsedDeep));
+    for (const role of MODEL_ROLES) {
+      const ref = parsed[role];
+      if (ref === undefined) continue;
+      this.#models[role] = ref;
+      this.#db.setMeta(`${MODEL_META_PREFIX}${role}`, formatModelSpec(ref));
     }
     return this.models();
   }
@@ -428,10 +411,6 @@ export class Brain {
     const brain = new Brain(options);
     await brain.#start();
     return brain;
-  }
-
-  get db(): LarkDb {
-    return this.#db;
   }
 
   async #start(): Promise<void> {
@@ -444,8 +423,8 @@ export class Brain {
 
     const agentFile = options.agentFile ?? resolve(import.meta.dirname, "../../agents/lark.md");
     const agent = readAgentDefinition(agentFile);
-    const primary = `${this.#primary.providerID}/${this.#primary.id}${this.#primary.variant === undefined ? "" : `#${this.#primary.variant}`}`;
-    const deep = `${this.#deep.providerID}/${this.#deep.id}${this.#deep.variant === undefined ? "" : `#${this.#deep.variant}`}`;
+    const primary = formatModelSpec(this.#models.primary);
+    const deep = formatModelSpec(this.#models.deep);
 
     const config = {
       $schema: "https://opencode.ai/config.json",
@@ -495,8 +474,8 @@ export class Brain {
       contextPlugin,
       modelFallbackPlugin(
         "lark",
-        () => this.#primary,
-        () => this.#fallback,
+        () => this.#models.primary,
+        () => this.#models.fallback,
         options.onLog,
       ),
     );
@@ -597,7 +576,7 @@ export class Brain {
     const session = await oc.sessions.create({
       location: { directory: resolve(this.#options.directory) },
       agent: "lark",
-      model: { ...this.#primary },
+      model: { ...this.#models.primary },
     });
     await this.setCompanion(session.id, companion);
     this.#db.putSession({
@@ -610,25 +589,9 @@ export class Brain {
     return session.id;
   }
 
-  async sessionExists(sessionID: string): Promise<boolean> {
-    try {
-      await this.#requireOc().sessions.get({ sessionID });
-      return true;
-    } catch (error) {
-      // A transient failure must not discard a healthy session; only a
-      // definite "not found" resets the binding.
-      if (/session not found/i.test(errMessage(error))) return false;
-      return true;
-    }
-  }
-
   /** Refresh the per-session instruction entry; no `form` is ever sent. */
   async setCompanion(sessionID: string, companion: CompanionInstruction): Promise<void> {
-    const value: CompanionInstruction = {
-      id: companion.id.toLowerCase(),
-      name: companion.name,
-      personality: companion.personality,
-    };
+    const value = toCompanionInstruction(companion);
     this.#companions.set(sessionID, value);
     this.#unverified.delete(sessionID);
     await this.#requireOc().experimental.session.instructions.entry.put({
@@ -647,11 +610,7 @@ export class Brain {
     if (row === undefined) return undefined;
     const companion = this.#db.getCompanion(row.companionId);
     if (companion === undefined) return undefined;
-    const value: CompanionInstruction = {
-      id: companion.id.toLowerCase(),
-      name: companion.name,
-      personality: companion.personality,
-    };
+    const value = toCompanionInstruction(companion);
     this.#companions.set(sessionID, value);
     this.#unverified.add(sessionID);
     return value;
@@ -663,11 +622,7 @@ export class Brain {
     if (row === undefined) return;
     const companion = this.#db.getCompanion(row.companionId);
     if (companion === undefined) return;
-    const expected: CompanionInstruction = {
-      id: companion.id.toLowerCase(),
-      name: companion.name,
-      personality: companion.personality,
-    };
+    const expected = toCompanionInstruction(companion);
     const cached = this.#companions.get(sessionID);
     const same = cached !== undefined
       && cached.id === expected.id
@@ -690,15 +645,11 @@ export class Brain {
     await this.setCompanion(sessionID, expected);
   }
 
-  /** Append work behind every earlier operation on the session. */
-  #enqueue(sessionID: string, op: () => Promise<void>): Promise<void> {
-    const previous = this.#sessionChains.get(sessionID) ?? Promise.resolve();
-    const next = previous.then(op, op).catch(() => undefined);
-    this.#sessionChains.set(sessionID, next);
-    void next.then(() => {
-      if (this.#sessionChains.get(sessionID) === next) this.#sessionChains.delete(sessionID);
-    });
-    return next;
+  async #revertMessage(sessionID: string, messageID: string): Promise<void> {
+    const oc = this.#requireOc();
+    await oc.session.inbox.cancel({ sessionID, inboxID: messageID }).catch(() => undefined);
+    await oc.session.revert.stage({ sessionID, messageID, files: false }).catch(() => undefined);
+    await oc.session.revert.commit({ sessionID }).catch(() => undefined);
   }
 
   /** Session transcript, for diagnostics and tests. */
@@ -760,19 +711,17 @@ export class Brain {
     const revert = (): void => {
       if (cleaned) return;
       cleaned = true;
-      void this.#enqueue(input.sessionID, async () => {
-        await completed.catch(() => undefined);
-        // No prompt ever reached the session: there is nothing to interrupt or
-        // revert, and an interrupt here would race the next turn.
-        if (!promptSent) return;
-        const messageID = promptMsgID;
-        await oc.session.interrupt({ sessionID: input.sessionID }).catch(() => undefined);
-        await oc.session.wait({ sessionID: input.sessionID }).catch(() => undefined);
-        if (messageID === undefined) return;
-        await oc.session.inbox.cancel({ sessionID: input.sessionID, inboxID: messageID }).catch(() => undefined);
-        await oc.session.revert.stage({ sessionID: input.sessionID, messageID, files: false }).catch(() => undefined);
-        await oc.session.revert.commit({ sessionID: input.sessionID }).catch(() => undefined);
-      });
+      void this.#sessionLocks
+        .run(input.sessionID, async () => {
+          await completed.catch(() => undefined);
+          // No prompt ever reached the session: there is nothing to interrupt or
+          // revert, and an interrupt here would race the next turn.
+          if (!promptSent) return;
+          await oc.session.interrupt({ sessionID: input.sessionID }).catch(() => undefined);
+          await oc.session.wait({ sessionID: input.sessionID }).catch(() => undefined);
+          if (promptMsgID !== undefined) await this.#revertMessage(input.sessionID, promptMsgID);
+        })
+        .catch(() => undefined);
     };
     const aborted = new Promise<never>((_, reject) => {
       speculation.wait(undefined).catch(reject);
@@ -798,14 +747,6 @@ export class Brain {
         revert();
       },
     };
-  }
-
-  promote(speculation: SpeculationHandle): void {
-    speculation.promote();
-  }
-
-  abort(speculation: SpeculationHandle, reason?: Error): void {
-    speculation.abort(reason);
   }
 
   async close(): Promise<void> {
@@ -840,12 +781,8 @@ export class Brain {
     };
     // Serialize every turn and revert on the same session so concurrent DC,
     // timer, or voice turns cannot interleave prompts or event streams.
-    const previous = this.#sessionChains.get(sessionID) ?? Promise.resolve();
-    const slot = Promise.withResolvers<void>();
-    const next = previous.then(() => slot.promise);
-    this.#sessionChains.set(sessionID, next);
+    const release = await this.#sessionLocks.acquire(sessionID);
     try {
-      await previous;
       // The abort can land while that chain settles: after it, no session write
       // (companion sync, model switch, prompt) may start.
       ensureLive();
@@ -854,7 +791,7 @@ export class Brain {
       const t0 = this.#now();
       let firstAt = 0;
       let full = "";
-      let current = input.model ?? this.#primary;
+      let current = input.model ?? this.#models.primary;
       let attempts = 0;
       let needStepGap = false;
 
@@ -960,23 +897,19 @@ export class Brain {
           }
         }
 
-        if (stalled && attempts === 0 && !sameModel(current, this.#fallback)) {
+        if (stalled && attempts === 0 && !sameModel(current, this.#models.fallback)) {
           // Revert the stalled prompt so the fallback replay does not leave a
           // duplicate user message in the session history.
-          if (attemptMsgID !== undefined) {
-            await oc.session.inbox.cancel({ sessionID, inboxID: attemptMsgID }).catch(() => undefined);
-            await oc.session.revert.stage({ sessionID, messageID: attemptMsgID, files: false }).catch(() => undefined);
-            await oc.session.revert.commit({ sessionID }).catch(() => undefined);
-          }
+          if (attemptMsgID !== undefined) await this.#revertMessage(sessionID, attemptMsgID);
           this.#options.onLog?.(
-            `model.stall session=${sessionID} from=${current.providerID}/${current.id} to=${this.#fallback.providerID}/${this.#fallback.id}`,
+            `model.stall session=${sessionID} from=${current.providerID}/${current.id} to=${this.#models.fallback.providerID}/${this.#models.fallback.id}`,
           );
           // Discard any late text from the stalled attempt; the fallback replays
           // the same turn from scratch.
           full = full.slice(0, attemptStart);
           needStepGap = false;
           attempts++;
-          current = this.#fallback;
+          current = this.#models.fallback;
           continue;
         }
 
@@ -1000,8 +933,7 @@ export class Brain {
         };
       }
     } finally {
-      slot.resolve();
-      if (this.#sessionChains.get(sessionID) === next) this.#sessionChains.delete(sessionID);
+      release();
     }
   }
 }

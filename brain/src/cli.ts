@@ -1,8 +1,9 @@
 // Small operator CLI. Every command talks to the running brain over the same
 // loopback HTTP API the remote page uses; it never opens the database itself.
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { songRecognizerReady } from "./song_id.ts";
 import { errMessage, humanBytes } from "./util.ts";
@@ -26,7 +27,7 @@ export function envFileToken(): string {
     return "";
   }
   for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim();
+    const trimmed = line.trim().replace(/^export\s+/, "");
     if (!trimmed.startsWith("LARK_TOKEN=")) continue;
     let value = trimmed.slice("LARK_TOKEN=".length).trim();
     if (value.length >= 2 && (value[0] === '"' || value[0] === "'") && value.at(-1) === value[0]) {
@@ -255,51 +256,47 @@ async function capture(args: string[]): Promise<void> {
   process.stdout.write(`${str(response.path)}\n`);
 }
 
+const MODEL_ROLES = ["primary", "fallback", "deep"] as const;
+const MODELS_USAGE = "Usage: lark models [set <primary|fallback|deep> <spec> | set --primary <spec> ... | reset]";
+
+function printModels(view: Json, showOverrides = false): void {
+  const overrides = showOverrides ? ((view.overrides ?? {}) as Record<string, unknown>) : {};
+  for (const role of MODEL_ROLES) {
+    const mark = overrides[role] !== undefined ? " (override)" : "";
+    process.stdout.write(`${role}\t${str(view[role])}${mark}\n`);
+  }
+}
+
 async function modelsCmd(args: string[]): Promise<void> {
   if (args.length === 0) {
-    const view = await request("/api/models");
-    const overrides = (view.overrides ?? {}) as Record<string, unknown>;
-    for (const role of ["primary", "fallback", "deep"] as const) {
-      const mark = overrides[role] !== undefined ? " (override)" : "";
-      process.stdout.write(`${role}\t${str(view[role])}${mark}\n`);
-    }
+    printModels(await request("/api/models"), true);
     return;
   }
   if (args.length === 1 && args[0] === "reset") {
-    const view = await request("/api/models", { method: "PATCH", body: JSON.stringify({ reset: true }) });
-    for (const role of ["primary", "fallback", "deep"] as const) {
-      process.stdout.write(`${role}\t${str(view[role])}\n`);
-    }
+    printModels(await request("/api/models", { method: "PATCH", body: JSON.stringify({ reset: true }) }));
     return;
   }
   if (args[0] === "set") {
     const patch: Record<string, string> = {};
-    if (args.length === 3 && ["primary", "fallback", "deep"].includes(args[1] ?? "")) {
+    if (args.length === 3 && (MODEL_ROLES as readonly string[]).includes(args[1] ?? "")) {
       patch[args[1]!] = args[2]!;
     } else {
       for (let i = 1; i < args.length; i += 2) {
         const flag = args[i];
         const value = args[i + 1];
-        if (value === undefined) throw new Error("Usage: lark models [set <primary|fallback|deep> <spec> | set --primary <spec> ... | reset]");
-        if (flag === "--primary") patch.primary = value;
-        else if (flag === "--fallback") patch.fallback = value;
-        else if (flag === "--deep") patch.deep = value;
-        else throw new Error("Usage: lark models [set <primary|fallback|deep> <spec> | set --primary <spec> ... | reset]");
+        const role = flag?.startsWith("--") ? flag.slice(2) : "";
+        if (value === undefined || !(MODEL_ROLES as readonly string[]).includes(role)) throw new Error(MODELS_USAGE);
+        patch[role] = value;
       }
     }
-    if (Object.keys(patch).length === 0) {
-      throw new Error("Usage: lark models [set <primary|fallback|deep> <spec> | set --primary <spec> ... | reset]");
-    }
-    const view = await request("/api/models", { method: "PATCH", body: JSON.stringify(patch) });
-    for (const role of ["primary", "fallback", "deep"] as const) {
-      process.stdout.write(`${role}\t${str(view[role])}\n`);
-    }
+    if (Object.keys(patch).length === 0) throw new Error(MODELS_USAGE);
+    printModels(await request("/api/models", { method: "PATCH", body: JSON.stringify(patch) }));
     if (patch.deep !== undefined) {
       process.stdout.write("Note: primary and fallback apply immediately; restart lark-brain.service for deep subagent changes.\n");
     }
     return;
   }
-  throw new Error("Usage: lark models [set <primary|fallback|deep> <spec> | set --primary <spec> ... | reset]");
+  throw new Error(MODELS_USAGE);
 }
 
 async function library(args: string[]): Promise<void> {
@@ -309,6 +306,115 @@ async function library(args: string[]): Promise<void> {
   }
   const plan = await request("/api/library");
   process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
+}
+
+const OTA_HOST_RE = /^[a-zA-Z0-9][a-zA-Z0-9.-]*(:[0-9]+)?$/;
+const OTA_TOKEN_RE = /^[!-~]{8,256}$/;
+const OTA_BOARDS: Record<string, { buildDir: string; imageName: string; boardName: string }> = {
+  vocat: { buildDir: "build", imageName: "lark.bin", boardName: "esp-vocat" },
+  box3: { buildDir: "build-box3", imageName: "lark_box3.bin", boardName: "esp-box-3" },
+};
+
+export function espImageVersion(bytes: Uint8Array): string {
+  // ESP-IDF image header (24), first segment header (8), app descriptor magic (4), version (32 at offset 48).
+  if (bytes.length < 80 || bytes[0] !== 0xe9 || bytes[32] !== 0x32 || bytes[33] !== 0x54 || bytes[34] !== 0xcd || bytes[35] !== 0xab) {
+    throw new Error("missing ESP-IDF app image descriptor");
+  }
+  const raw = bytes.subarray(48, 80);
+  const nul = raw.indexOf(0);
+  const slice = nul >= 0 ? raw.subarray(0, nul) : raw;
+  if (slice.length === 0 || slice.some((b) => b < 0x20 || b > 0x7e)) {
+    throw new Error("invalid firmware version in app image");
+  }
+  return Buffer.from(slice).toString("ascii");
+}
+
+export function otaConfirmed(status: Json, boardName: string, beforeSlot: string, version: string): boolean {
+  const slot = str(status.running_partition);
+  return (
+    str(status.board) === boardName &&
+    str(status.firmware) === version &&
+    status.connected === true &&
+    status.ota_pending === false &&
+    slot !== beforeSlot &&
+    (slot === "ota_0" || slot === "ota_1")
+  );
+}
+
+async function fetchDeviceStatus(url: string, timeoutMs: number): Promise<{ status: Json; raw: string }> {
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+  const raw = (await res.text()).trim();
+  if (!res.ok) throw new Error(`GET ${url}: HTTP ${res.status}: ${raw}`);
+  return { status: JSON.parse(raw) as Json, raw };
+}
+
+async function otaCmd(args: string[]): Promise<void> {
+  const usage = "Usage: lark ota [--no-build] [--board vocat|box3] <ip_or_host>";
+  let noBuild = false;
+  let board = process.env.BOARD || "vocat";
+  const rest: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "-h" || a === "--help") {
+      process.stdout.write(`${usage}\n`);
+      return;
+    }
+    if (a === "--no-build") noBuild = true;
+    else if (a === "--board" && i + 1 < args.length) board = args[++i]!;
+    else if (a.startsWith("--board=")) board = a.slice("--board=".length);
+    else if (a.startsWith("-")) throw new Error(`unknown flag ${a}\n${usage}`);
+    else rest.push(a);
+  }
+  if (rest.length !== 1) throw new Error(`expected <ip_or_host>\n${usage}`);
+  const host = rest[0]!;
+  if (!OTA_HOST_RE.test(host)) throw new Error(`invalid host ${JSON.stringify(host)}`);
+  const spec = OTA_BOARDS[board];
+  if (spec === undefined) throw new Error(`unknown board ${JSON.stringify(board)} (expected vocat or box3)`);
+  const tok = token();
+  if (!OTA_TOKEN_RE.test(tok)) throw new Error("set a valid LARK_TOKEN or add it to lark.env");
+
+  const baseURL = `http://${host}`;
+  const { status: before } = await fetchDeviceStatus(`${baseURL}/status`, 5_000);
+  if (str(before.board) !== spec.boardName) {
+    throw new Error(`OTA refused: expected ${spec.boardName}, got ${str(before.board) || "unknown board"}`);
+  }
+  const repo = process.env.LARK_REPO_DIR || resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+  if (!noBuild) {
+    const built = spawnSync(join(repo, "scripts", "build.sh"), [board], { stdio: "inherit" });
+    if (built.status !== 0) throw new Error(`firmware build failed (exit ${built.status ?? "signal"})`);
+  }
+  const imagePath = join(repo, "firmware", spec.buildDir, spec.imageName);
+  const image = readFileSync(imagePath);
+  const version = espImageVersion(image);
+  process.stdout.write(`ota upload: ${basename(imagePath)} (${image.length} bytes)\n`);
+  const upload = await fetch(`${baseURL}/ota/upload`, {
+    method: "POST",
+    headers: { "X-Lark-Token": tok, "Content-Type": "application/octet-stream" },
+    body: image,
+    signal: AbortSignal.timeout(180_000),
+  });
+  if (!upload.ok) {
+    throw new Error(`POST ${baseURL}/ota/upload: HTTP ${upload.status}: ${(await upload.text()).trim()}`);
+  }
+  const beforeSlot = str(before.running_partition);
+  let lastRaw = "";
+  let lastErr = "";
+  for (let i = 0; i < 60; i++) {
+    try {
+      const { status, raw } = await fetchDeviceStatus(`${baseURL}/status`, 2_000);
+      lastRaw = raw;
+      lastErr = "";
+      if (otaConfirmed(status, spec.boardName, beforeSlot, version)) {
+        process.stdout.write(`${raw}\n`);
+        return;
+      }
+    } catch (error) {
+      lastErr = errMessage(error);
+    }
+    await new Promise((r) => setTimeout(r, 1_000));
+  }
+  const detail = lastRaw !== "" ? `last status: ${lastRaw}` : lastErr !== "" ? `last error: ${lastErr}` : `${baseURL}/status`;
+  throw new Error(`device did not confirm firmware ${version} on a different OTA partition: ${detail}`);
 }
 
 export async function run(argv: string[]): Promise<number> {
@@ -337,6 +443,9 @@ export async function run(argv: string[]): Promise<number> {
         return 0;
       case "models":
         await modelsCmd(args);
+        return 0;
+      case "ota":
+        await otaCmd(args);
         return 0;
       case undefined:
       case "help":

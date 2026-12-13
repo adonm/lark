@@ -20,7 +20,6 @@ local assetExcludes = List(
   "firmware/**/dependencies.lock",
   "firmware/tests/testdata/proto_fixtures.h",
   "firmware/main/proto.h",
-  "lark/internal/proto/proto_gen.go",
   "lark/fonts/dogica/dogica.go",
   "lark/fonts/dogica/OFL.txt",
   "docs/protocol.md",
@@ -86,17 +85,16 @@ steps {
     glob = List("firmware/main/*.c", "firmware/main/*.h", "firmware/tests/*.c", "firmware/tests/*.h", "scripts/lib/phases.sh")
     check = "bash -c 'source scripts/lib/phases.sh && phase_c_host'"
   }
-  ["protospec"] {
+  ["proto"] {
     glob = List(
-      "lark/protospec/**/*.go",
-      "lark/internal/proto/*.go",
+      "lark/internal/proto/**/*.go",
       "firmware/main/proto.h",
       "firmware/tests/testdata/proto_fixtures.h",
       "brain/src/edge_types_gen.ts",
-      "docs/protocol.md",
+      "lark/internal/edge/render.go",
     )
     dir = "lark"
-    check = "go test -count=1 ./protospec"
+    check = "go test -count=1 ./internal/proto"
   }
 }
 

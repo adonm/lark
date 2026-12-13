@@ -18,7 +18,6 @@ export class FakeEdge implements RouterEdge {
   readonly spoken: Array<{ terminalId: string; streamId: number; text: string }> = [];
   readonly starts: Array<{ terminalId: string; streamId: number; voice: string }> = [];
   readonly ends: Array<{ terminalId: string; streamId: number }> = [];
-  readonly recStarts: string[] = [];
   readonly volumes: Array<{ terminalId: string; level: number }> = [];
   readonly previews: Array<{ terminalId: string; voice: string }> = [];
   readonly powers: Array<{ terminalId: string; brightness: number }> = [];
@@ -76,12 +75,6 @@ export class FakeEdge implements RouterEdge {
   volume(terminalId: string, level: number): void {
     this.volumes.push({ terminalId, level });
   }
-
-  async recStart(terminalId: string): Promise<void> {
-    this.recStarts.push(terminalId);
-  }
-
-  async recCancel(_terminalId: string): Promise<void> {}
 
   previewVoice(terminalId: string, voice: string): void {
     this.previews.push({ terminalId, voice });
@@ -161,7 +154,6 @@ export class FakeBrain implements TurnBrain {
   readonly aborted: string[] = [];
   readonly missingSessions = new Set<string>();
   readonly speculationErrors: Error[] = [];
-  sessionExistsCalls = 0;
 
   nextTurn(text: string, deltas?: string[]): void {
     this.turns.push({ deltas: deltas ?? [text], text });
@@ -170,11 +162,6 @@ export class FakeBrain implements TurnBrain {
   async createSession(companion: { id: string; name: string; personality: string }): Promise<string> {
     this.sessions.push(companion);
     return `sess-${companion.id}`;
-  }
-
-  async sessionExists(sessionID: string): Promise<boolean> {
-    this.sessionExistsCalls++;
-    return !this.missingSessions.has(sessionID);
   }
 
   async setCompanion(

@@ -17,10 +17,90 @@ import (
 )
 
 const (
+	SheetSide         = 1024
 	PortraitHeight    = 80
 	pixelPortraitMaxW = 84
 	pixelMaxColors    = 32
 )
+
+var Poses = [...]string{"idle", "blink", "talk", "think"}
+
+func corner(img *image.RGBA, r image.Rectangle) imagecolor.RGBA {
+	var channels [3][]uint8
+	for _, x := range []int{r.Min.X + 8, r.Max.X - 13} {
+		for _, y := range []int{r.Min.Y + 8, r.Max.Y - 13} {
+			for j := range 5 {
+				for i := range 5 {
+					c := img.RGBAAt(x+i, y+j)
+					channels[0] = append(channels[0], c.R)
+					channels[1] = append(channels[1], c.G)
+					channels[2] = append(channels[2], c.B)
+				}
+			}
+		}
+	}
+	for _, values := range channels {
+		slices.Sort(values)
+	}
+	return imagecolor.RGBA{channels[0][50], channels[1][50], channels[2][50], 255}
+}
+
+func Diff(a, b imagecolor.RGBA) int {
+	sq := func(n int) int { return n * n }
+	return sq(int(a.R)-int(b.R)) + sq(int(a.G)-int(b.G)) + sq(int(a.B)-int(b.B))
+}
+
+func poseBounds(img *image.RGBA, r image.Rectangle, bg imagecolor.RGBA) image.Rectangle {
+	w, h := r.Dx(), r.Dy()
+	mask := make([]bool, w*h)
+	for y := range h {
+		for x := range w {
+			mask[y*w+x] = Diff(img.RGBAAt(r.Min.X+x, r.Min.Y+y), bg) > 25*25
+		}
+	}
+	var best image.Rectangle
+	var queue []int
+	largest := 0
+	for i := range mask {
+		if !mask[i] {
+			continue
+		}
+		mask[i] = false
+		queue = append(queue[:0], i)
+		bounds := image.Rectangle{Min: image.Pt(w, h)}
+		for head := 0; head < len(queue); head++ {
+			pos := queue[head]
+			x, y := pos%w, pos/w
+			bounds.Min = image.Pt(min(bounds.Min.X, x), min(bounds.Min.Y, y))
+			bounds.Max = image.Pt(max(bounds.Max.X, x+1), max(bounds.Max.Y, y+1))
+			push := func(p int) {
+				if mask[p] {
+					mask[p] = false
+					queue = append(queue, p)
+				}
+			}
+			if x > 0 {
+				push(pos - 1)
+			}
+			if x+1 < w {
+				push(pos + 1)
+			}
+			if y > 0 {
+				push(pos - w)
+			}
+			if y+1 < h {
+				push(pos + w)
+			}
+		}
+		if len(queue) > largest {
+			best, largest = bounds.Add(r.Min), len(queue)
+		}
+	}
+	if largest < 1024 || best.Dx() < 70 || best.Dy() < 70 {
+		return image.Rectangle{}
+	}
+	return best
+}
 
 func NormalizePortraitSheet(sheet image.Image, targetH int) ([4]*image.RGBA, error) {
 	var poses [4]*image.RGBA
@@ -321,23 +401,30 @@ func SaveNormalizedPoses(dir string, poses [4]*image.RGBA) error {
 	return nil
 }
 
+func decodePNGFileRGBA(path string) (*image.RGBA, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	img, err := png.Decode(f)
+	if err != nil {
+		return nil, err
+	}
+	rgba := image.NewRGBA(image.Rect(0, 0, img.Bounds().Dx(), img.Bounds().Dy()))
+	draw.Draw(rgba, rgba.Bounds(), img, img.Bounds().Min, draw.Src)
+	return rgba, nil
+}
+
 func LoadOrNormalizePoses(dir string, targetH int) ([4]*image.RGBA, error) {
 	var poses [4]*image.RGBA
 	allLoaded := true
 	for i, pose := range Poses {
-		f, err := os.Open(filepath.Join(dir, PoseFilename(pose)))
+		rgba, err := decodePNGFileRGBA(filepath.Join(dir, PoseFilename(pose)))
 		if err != nil {
 			allLoaded = false
 			break
 		}
-		img, err := png.Decode(f)
-		_ = f.Close()
-		if err != nil {
-			allLoaded = false
-			break
-		}
-		rgba := image.NewRGBA(image.Rect(0, 0, img.Bounds().Dx(), img.Bounds().Dy()))
-		draw.Draw(rgba, rgba.Bounds(), img, img.Bounds().Min, draw.Src)
 		poses[i] = rgba
 	}
 	if allLoaded {
@@ -540,7 +627,7 @@ func buildPlaceholderPoses() [4]*image.RGBA {
 	}
 	var poses [4]*image.RGBA
 	for i, rows := range [4][]string{body, blink, talk, think} {
-		c := newPixelCanvas(64, 64)
+		c := &pixelCanvas{w: 64, h: 64, img: image.NewRGBA(image.Rect(0, 0, 64, 64))}
 		c.blitSprite(0, 0, rows, pal, 4)
 		poses[i] = c.img
 	}
@@ -548,18 +635,7 @@ func buildPlaceholderPoses() [4]*image.RGBA {
 }
 
 func LoadBackgroundPNG(dir string) (*image.RGBA, error) {
-	f, err := os.Open(filepath.Join(dir, "bg.png"))
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	img, err := png.Decode(f)
-	if err != nil {
-		return nil, err
-	}
-	rgba := image.NewRGBA(image.Rect(0, 0, img.Bounds().Dx(), img.Bounds().Dy()))
-	draw.Draw(rgba, rgba.Bounds(), img, img.Bounds().Min, draw.Src)
-	return rgba, nil
+	return decodePNGFileRGBA(filepath.Join(dir, "bg.png"))
 }
 
 // darkenBackground scales a companion background to the canvas size (center-cropped)

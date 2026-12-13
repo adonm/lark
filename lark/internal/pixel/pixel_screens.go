@@ -25,14 +25,13 @@ type pixelTextOp struct {
 
 type pixelMenuItem struct {
 	ID, Label, Icon string
-	Accent          imagecolor.RGBA
 }
 
 var HomeMenuItems = []pixelMenuItem{
-	{ID: "stories", Label: "Stories", Icon: "books", Accent: Mint},
-	{ID: "memories", Label: "Memories", Icon: "memories", Accent: Danger},
-	{ID: "voice", Label: "Voice", Icon: "voice", Accent: Mint},
-	{ID: "more", Label: "More", Icon: "stats", Accent: Sky},
+	{ID: "stories", Label: "Stories", Icon: "books"},
+	{ID: "memories", Label: "Memories", Icon: "memories"},
+	{ID: "voice", Label: "Voice", Icon: "voice"},
+	{ID: "more", Label: "More", Icon: "stats"},
 }
 
 func finishPixelScreen(c *pixelCanvas, spec Spec, texts []pixelTextOp) *image.RGBA {
@@ -52,20 +51,20 @@ func addCenteredText(texts []pixelTextOp, box image.Rectangle, s string, f dogic
 	return append(texts, pixelTextOp{x: tx, y: ty, text: s, font: f, scale: scale, color: col})
 }
 
-func PhysicalRect(r image.Rectangle, artScale int) image.Rectangle {
+func physicalRect(r image.Rectangle, artScale int) image.Rectangle {
 	return image.Rect(r.Min.X*artScale, r.Min.Y*artScale, r.Max.X*artScale, r.Max.Y*artScale)
 }
 
-func NavHeight(spec Spec) int {
+func navHeight(spec Spec) int {
 	if !spec.Round {
 		return 24 // 48 px physical on BOX-3 (2x)
 	}
 	return 16 // 48 px physical on VoCat (3x)
 }
 
-func drawNavBar(c *pixelCanvas, spec Spec, texts []pixelTextOp, page, totalPages int, border imagecolor.RGBA) []pixelTextOp {
+func drawNavBarWithHits(c *pixelCanvas, spec Spec, texts []pixelTextOp, page, totalPages int, border imagecolor.RGBA) ([]pixelTextOp, []HitBox, map[string]Action) {
 	s := spec.ArtScale
-	navH := NavHeight(spec)
+	navH := navHeight(spec)
 	y := spec.Safe.Max.Y - navH
 	x0 := spec.Safe.Min.X
 	w := spec.Safe.Dx()
@@ -76,23 +75,31 @@ func drawNavBar(c *pixelCanvas, spec Spec, texts []pixelTextOp, page, totalPages
 	midRect := image.Rect(x0+btnW+gap, y, x0+2*btnW+gap, y+navH)
 	rightRect := image.Rect(x0+2*(btnW+gap), y, x0+w, y+navH)
 
+	var hits []HitBox
+	actions := map[string]Action{"menu-back": {"menu-back", ""}}
+	hits = addLabeledHit(hits, spec, "menu-back", "Back", midRect)
+
 	if page > 0 {
 		c.panel(leftRect.Min.X, leftRect.Min.Y, leftRect.Dx(), leftRect.Dy(), pxTileBG, border)
-		texts = addCenteredText(texts, PhysicalRect(leftRect, s), "< Prev", dogica.Regular, spec.BodyTextScale, pxInk)
+		texts = addCenteredText(texts, physicalRect(leftRect, s), "< Prev", dogica.Regular, spec.BodyTextScale, pxInk)
+		hits = addLabeledHit(hits, spec, "menu-prev", "Prev", leftRect)
+		actions["menu-prev"] = Action{"menu-page", strconv.Itoa(page - 1)}
 	} else if totalPages > 1 {
-		texts = addCenteredText(texts, PhysicalRect(leftRect, s), fmt.Sprintf("%d/%d", page+1, totalPages), dogica.Regular, spec.BodyTextScale, pxMuted)
+		texts = addCenteredText(texts, physicalRect(leftRect, s), fmt.Sprintf("%d/%d", page+1, totalPages), dogica.Regular, spec.BodyTextScale, pxMuted)
 	}
 
 	c.panel(midRect.Min.X, midRect.Min.Y, midRect.Dx(), midRect.Dy(), pxTileBG, border)
-	texts = addCenteredText(texts, PhysicalRect(midRect, s), "Back", dogica.Regular, spec.BodyTextScale, pxInk)
+	texts = addCenteredText(texts, physicalRect(midRect, s), "Back", dogica.Regular, spec.BodyTextScale, pxInk)
 
 	if page+1 < totalPages {
 		c.panel(rightRect.Min.X, rightRect.Min.Y, rightRect.Dx(), rightRect.Dy(), pxTileBG, border)
-		texts = addCenteredText(texts, PhysicalRect(rightRect, s), "Next >", dogica.Regular, spec.BodyTextScale, pxInk)
+		texts = addCenteredText(texts, physicalRect(rightRect, s), "Next >", dogica.Regular, spec.BodyTextScale, pxInk)
+		hits = addLabeledHit(hits, spec, "menu-next", "Next", rightRect)
+		actions["menu-next"] = Action{"menu-page", strconv.Itoa(page + 1)}
 	} else if page > 0 && totalPages > 1 {
-		texts = addCenteredText(texts, PhysicalRect(rightRect, s), fmt.Sprintf("%d/%d", page+1, totalPages), dogica.Regular, spec.BodyTextScale, pxMuted)
+		texts = addCenteredText(texts, physicalRect(rightRect, s), fmt.Sprintf("%d/%d", page+1, totalPages), dogica.Regular, spec.BodyTextScale, pxMuted)
 	}
-	return texts
+	return texts, hits, actions
 }
 
 func blitCenteredBG(c *pixelCanvas, bg *image.RGBA) {
@@ -106,15 +113,7 @@ func blitCenteredBG(c *pixelCanvas, bg *image.RGBA) {
 	c.blit(ox, oy, bg)
 }
 
-func HomeMenuButtonRect(spec Spec) image.Rectangle {
-	btnW, btnH := 24, NavHeight(spec)
-	if !spec.Round {
-		btnW = 36
-	}
-	return image.Rect(spec.Safe.Max.X-btnW, spec.Safe.Max.Y-btnH, spec.Safe.Max.X, spec.Safe.Max.Y)
-}
-
-func RenderHome(spec Spec, bg, poseImg *image.RGBA, grade GradeKey, status string, caption string) *image.RGBA {
+func RenderHomeWithHits(spec Spec, bg, poseImg *image.RGBA, grade GradeKey, status string, caption string) (*image.RGBA, []HitBox, map[string]Action) {
 	c := newPixelCanvas(spec.LogicalW, spec.LogicalH)
 	blitCenteredBG(c, bg)
 	if poseImg != nil {
@@ -141,6 +140,54 @@ func RenderHome(spec Spec, bg, poseImg *image.RGBA, grade GradeKey, status strin
 		c.blitSprite(sx, sy, sprite, pxIconPalette, 1)
 	}
 
+	var hits []HitBox
+	actions := map[string]Action{}
+	btnH := navHeight(spec)
+	switch status {
+	case "recording":
+		y := spec.Safe.Max.Y - btnH
+		gap := 4
+		bw := (spec.Safe.Dx() - gap) / 2
+		left := image.Rect(spec.Safe.Min.X, y, spec.Safe.Min.X+bw, y+btnH)
+		right := image.Rect(spec.Safe.Min.X+bw+gap, y, spec.Safe.Max.X, y+btnH)
+		hits = addLabeledHit(hits, spec, "rec-cancel", "Cancel", left)
+		hits = addLabeledHit(hits, spec, "rec-send", "Send", right)
+		actions["rec-cancel"] = Action{Kind: "rec-cancel"}
+		actions["rec-send"] = Action{Kind: "rec-send"}
+		if caption == "" {
+			c.panel(left.Min.X, left.Min.Y, left.Dx(), left.Dy(), pxTileBG, Danger)
+			c.panel(right.Min.X, right.Min.Y, right.Dx(), right.Dy(), pxTileBG, Mint)
+			texts = addCenteredText(texts, physicalRect(left, s), "Cancel", dogica.Regular, spec.BodyTextScale, Danger)
+			texts = addCenteredText(texts, physicalRect(right, s), "Send", dogica.Bold, spec.BodyTextScale, Mint)
+		}
+	case "thinking", "speaking":
+		btnW := 42
+		if !spec.Round {
+			btnW = 48
+		}
+		btn := image.Rect((spec.LogicalW-btnW)/2, spec.Safe.Max.Y-btnH, (spec.LogicalW+btnW)/2, spec.Safe.Max.Y)
+		hits = addLabeledHit(hits, spec, "stop", "Stop", btn)
+		actions["stop"] = Action{Kind: "stop"}
+		if caption == "" {
+			c.panel(btn.Min.X, btn.Min.Y, btn.Dx(), btn.Dy(), pxPanelBG, Danger)
+			texts = addCenteredText(texts, physicalRect(btn, s), "Stop", dogica.Regular, spec.BodyTextScale, Danger)
+		}
+	default:
+		btnW := 24
+		if !spec.Round {
+			btnW = 36
+		}
+		btn := image.Rect(spec.Safe.Max.X-btnW, spec.Safe.Max.Y-btnH, spec.Safe.Max.X, spec.Safe.Max.Y)
+		hits = []HitBox{{ID: "listen", Label: "Listen", X1: 0, Y1: 0, X2: spec.LogicalW*s - 1, Y2: spec.LogicalH*s - 1}}
+		hits = addLabeledHit(hits, spec, "menu", "Menu", btn)
+		actions["listen"] = Action{Kind: "listen"}
+		actions["menu"] = Action{Kind: "menu"}
+		if caption == "" && status == "" {
+			c.panel(btn.Min.X, btn.Min.Y, btn.Dx(), btn.Dy(), pxPanelBG, pxPanelBorder)
+			texts = addCenteredText(texts, physicalRect(btn, s), "Menu", dogica.Regular, spec.BodyTextScale, pxInk)
+		}
+	}
+
 	if caption != "" {
 		boxH := 30
 		if !spec.Round {
@@ -148,7 +195,7 @@ func RenderHome(spec Spec, bg, poseImg *image.RGBA, grade GradeKey, status strin
 		}
 		box := image.Rect(spec.Safe.Min.X, spec.Safe.Max.Y-boxH, spec.Safe.Max.X, spec.Safe.Max.Y)
 		c.panel(box.Min.X, box.Min.Y, box.Dx(), box.Dy(), pxPanelBG, pxPanelBorder)
-		physBox := PhysicalRect(box, s)
+		physBox := physicalRect(box, s)
 		padX, padY := 8, 8
 		maxW := physBox.Dx() - 2*padX
 		lineH := dogica.Regular.LineHeight * spec.BodyTextScale
@@ -164,39 +211,12 @@ func RenderHome(spec Spec, bg, poseImg *image.RGBA, grade GradeKey, status strin
 				text: line, font: dogica.Regular, scale: spec.BodyTextScale, color: pxInk,
 			})
 		}
-	} else if status == "recording" {
-		btnH := NavHeight(spec)
-		y := spec.Safe.Max.Y - btnH
-		gap := 4
-		bw := (spec.Safe.Dx() - gap) / 2
-		left := image.Rect(spec.Safe.Min.X, y, spec.Safe.Min.X+bw, y+btnH)
-		right := image.Rect(spec.Safe.Min.X+bw+gap, y, spec.Safe.Max.X, y+btnH)
-		c.panel(left.Min.X, left.Min.Y, left.Dx(), left.Dy(), pxTileBG, Danger)
-		c.panel(right.Min.X, right.Min.Y, right.Dx(), right.Dy(), pxTileBG, Mint)
-		texts = addCenteredText(texts, PhysicalRect(left, s), "Cancel", dogica.Regular, spec.BodyTextScale, Danger)
-		texts = addCenteredText(texts, PhysicalRect(right, s), "Send", dogica.Bold, spec.BodyTextScale, Mint)
-	} else if status == "thinking" || status == "speaking" {
-		btnW, btnH := 42, NavHeight(spec)
-		if !spec.Round {
-			btnW = 48
-		}
-		btn := image.Rect((spec.LogicalW-btnW)/2, spec.Safe.Max.Y-btnH, (spec.LogicalW+btnW)/2, spec.Safe.Max.Y)
-		c.panel(btn.Min.X, btn.Min.Y, btn.Dx(), btn.Dy(), pxPanelBG, Danger)
-		texts = addCenteredText(texts, PhysicalRect(btn, s), "Stop", dogica.Regular, spec.BodyTextScale, Danger)
-	} else if status == "" {
-		btn := HomeMenuButtonRect(spec)
-		c.panel(btn.Min.X, btn.Min.Y, btn.Dx(), btn.Dy(), pxPanelBG, pxPanelBorder)
-		texts = addCenteredText(texts, PhysicalRect(btn, s), "Menu", dogica.Regular, spec.BodyTextScale, pxInk)
 	}
 
-	return finishPixelScreen(c, spec, texts)
+	return finishPixelScreen(c, spec, texts), hits, actions
 }
 
-func RenderMenu(spec Spec, page int, th Theme) *image.RGBA {
-	return renderPixelMenuGrid(spec, "Menu", HomeMenuItems, page, th, "")
-}
-
-func renderPixelMenuGrid(spec Spec, title string, items []pixelMenuItem, page int, th Theme, activeID string) *image.RGBA {
+func renderPixelMenuGrid(spec Spec, title string, items []pixelMenuItem, page int, th Theme, activeID string, actionFn func(pixelMenuItem) (string, Action)) (*image.RGBA, []HitBox, map[string]Action) {
 	if th.Border.A == 0 {
 		th = DefaultTheme()
 	}
@@ -207,13 +227,13 @@ func renderPixelMenuGrid(spec Spec, title string, items []pixelMenuItem, page in
 
 	titleH := 12
 	titleRect := image.Rect(spec.Safe.Min.X, spec.Safe.Min.Y, spec.Safe.Max.X, spec.Safe.Min.Y+titleH)
-	texts = addCenteredText(texts, PhysicalRect(titleRect, s), title, dogica.Bold, spec.TitleTextScale, th.Accent)
+	texts = addCenteredText(texts, physicalRect(titleRect, s), title, dogica.Bold, spec.TitleTextScale, th.Accent)
 
 	cols, rows := 1, 3
 	if !spec.Round {
 		cols, rows = 2, 3
 	}
-	navH := NavHeight(spec)
+	navH := navHeight(spec)
 	perPage := cols * rows
 	totalPages := max(1, (len(items)+perPage-1)/perPage)
 	page = max(0, min(page, totalPages-1))
@@ -227,6 +247,7 @@ func renderPixelMenuGrid(spec Spec, title string, items []pixelMenuItem, page in
 	tileW := (spec.Safe.Dx() - (cols-1)*gapX) / cols
 	tileH := (gridBottom - gridTop - (rows-1)*gapY) / rows
 
+	texts, hits, actions := drawNavBarWithHits(c, spec, texts, page, totalPages, th.Border)
 	start := page * perPage
 	for idx := range perPage {
 		itemIdx := start + idx
@@ -245,6 +266,9 @@ func renderPixelMenuGrid(spec Spec, title string, items []pixelMenuItem, page in
 			ink = Mint
 		}
 		c.panel(tx, ty, tileW, tileH, pxTileBG, border)
+		id, act := actionFn(item)
+		hits = addLabeledHit(hits, spec, id, item.Label, image.Rect(tx, ty, tx+tileW, ty+tileH))
+		actions[id] = act
 		iconX, labelX := tx+4, tx+19
 		if !spec.Round {
 			iconX, labelX = tx+3, tx+17
@@ -253,7 +277,7 @@ func renderPixelMenuGrid(spec Spec, title string, items []pixelMenuItem, page in
 			c.blitSprite(iconX, ty+(tileH-12)/2, sprite, pxIconPalette, 1)
 		}
 		labelBox := image.Rect(labelX, ty+1, tx+tileW-2, ty+tileH-1)
-		physLabel := PhysicalRect(labelBox, s)
+		physLabel := physicalRect(labelBox, s)
 		label := truncateEllipsisPx(item.Label, dogica.Regular, spec.BodyTextScale, physLabel.Dx())
 		thPx := dogica.Regular.Ascent * spec.BodyTextScale
 		texts = append(texts, pixelTextOp{
@@ -262,8 +286,7 @@ func renderPixelMenuGrid(spec Spec, title string, items []pixelMenuItem, page in
 		})
 	}
 
-	texts = drawNavBar(c, spec, texts, page, totalPages, th.Border)
-	return finishPixelScreen(c, spec, texts)
+	return finishPixelScreen(c, spec, texts), hits, actions
 }
 
 func wrapTitleLines(title string, f dogica.Font, scale, maxW, maxLines int) []string {
@@ -281,7 +304,7 @@ type StoryChoice struct {
 	ID, Label, Value string
 }
 
-func RenderStoryReaderWithHits(spec Spec, title, body string, choices []StoryChoice, end bool, page int, bg, narrator *image.RGBA, th Theme) (*image.RGBA, []HitBox, map[string]Action, int) {
+func RenderStoryReaderWithHits(spec Spec, title, body string, choices []StoryChoice, page int, bg, narrator *image.RGBA, th Theme) (*image.RGBA, []HitBox, map[string]Action) {
 	if th.Border.A == 0 {
 		th = DefaultTheme()
 	}
@@ -301,20 +324,19 @@ func RenderStoryReaderWithHits(spec Spec, title, body string, choices []StoryCho
 	bodyScale := spec.BodyTextScale
 	var texts []pixelTextOp
 
-	safePhys := PhysicalRect(spec.Safe, s)
+	safePhys := physicalRect(spec.Safe, s)
 	titleLines := wrapTitleLines(title, dogica.Bold, spec.BodyTextScale, safePhys.Dx(), 1)
 	titleLineH := dogica.Bold.LineHeight * spec.BodyTextScale
 	titleH := max(10, (titleLineH+s-1)/s)
 
-	navH := NavHeight(spec)
+	navH := navHeight(spec)
 	panelRect := image.Rect(spec.Safe.Min.X, spec.Safe.Min.Y+titleH+1, spec.Safe.Max.X, spec.Safe.Max.Y-navH-2)
-	physPanel := PhysicalRect(panelRect, s)
+	physPanel := physicalRect(panelRect, s)
 	padX, padY := 10, 8
 	lineH := dogica.Regular.LineHeight * bodyScale
 	lines := wrapTextPx(body, dogica.Regular, bodyScale, physPanel.Dx()-2*padX)
 	pages := paginateLines(lines, lineH, physPanel.Dy()-2*padY)
-	textPages := len(pages)
-	totalPages := textPages
+	totalPages := len(pages)
 	if len(choices) > 0 {
 		totalPages++
 	}
@@ -333,7 +355,7 @@ func RenderStoryReaderWithHits(spec Spec, title, body string, choices []StoryCho
 			gapY = 0
 			btnNavH = choiceH
 		}
-		tBox := PhysicalRect(image.Rect(spec.Safe.Min.X, topY, spec.Safe.Max.X, topY+tH), s)
+		tBox := physicalRect(image.Rect(spec.Safe.Min.X, topY, spec.Safe.Max.X, topY+tH), s)
 		texts = addCenteredText(texts, tBox, truncateEllipsisPx(title, dogica.Bold, spec.BodyTextScale, tBox.Dx()), dogica.Bold, spec.BodyTextScale, th.Accent2)
 
 		listTop := topY + tH + 1
@@ -349,7 +371,7 @@ func RenderStoryReaderWithHits(spec Spec, title, body string, choices []StoryCho
 			ry := listTop + i*(choiceH+gapY)
 			r := image.Rect(spec.Safe.Min.X, ry, spec.Safe.Max.X, ry+choiceH)
 			c.panel(r.Min.X, r.Min.Y, r.Dx(), r.Dy(), pxTileBG, th.Accent)
-			pBox := PhysicalRect(image.Rect(r.Min.X+3, r.Min.Y+1, r.Max.X-3, r.Max.Y-1), s)
+			pBox := physicalRect(image.Rect(r.Min.X+3, r.Min.Y+1, r.Max.X-3, r.Max.Y-1), s)
 			label := truncateEllipsisPx(ch.Label, dogica.Bold, bodyScale, pBox.Dx())
 			texts = addCenteredText(texts, pBox, label, dogica.Bold, bodyScale, pxInk)
 			id := ch.ID
@@ -360,7 +382,7 @@ func RenderStoryReaderWithHits(spec Spec, title, body string, choices []StoryCho
 			if val == "" {
 				val = strconv.Itoa(i)
 			}
-			hits = AddLabeledHit(hits, spec, id, ch.Label, r)
+			hits = addLabeledHit(hits, spec, id, ch.Label, r)
 			acts[id] = Action{"story-choice", val}
 		}
 		navY := bottomY - btnNavH
@@ -370,13 +392,13 @@ func RenderStoryReaderWithHits(spec Spec, title, body string, choices []StoryCho
 		backR := image.Rect(spec.Safe.Min.X+bw+gap, navY, spec.Safe.Max.X, bottomY)
 		c.panel(prevR.Min.X, prevR.Min.Y, prevR.Dx(), prevR.Dy(), pxTileBG, th.Border)
 		c.panel(backR.Min.X, backR.Min.Y, backR.Dx(), backR.Dy(), pxTileBG, th.Border)
-		texts = addCenteredText(texts, PhysicalRect(prevR, s), "Prev", dogica.Bold, bodyScale, pxInk)
-		texts = addCenteredText(texts, PhysicalRect(backR, s), "Back", dogica.Bold, bodyScale, pxInk)
-		hits = AddLabeledHit(hits, spec, "menu-prev", "Prev", prevR)
-		hits = AddLabeledHit(hits, spec, "menu-back", "Back", backR)
+		texts = addCenteredText(texts, physicalRect(prevR, s), "Prev", dogica.Bold, bodyScale, pxInk)
+		texts = addCenteredText(texts, physicalRect(backR, s), "Back", dogica.Bold, bodyScale, pxInk)
+		hits = addLabeledHit(hits, spec, "menu-prev", "Prev", prevR)
+		hits = addLabeledHit(hits, spec, "menu-back", "Back", backR)
 		acts["menu-prev"] = Action{"menu-page", strconv.Itoa(page - 1)}
 		acts["menu-back"] = Action{"menu-back", ""}
-		return finishPixelScreen(c, spec, texts), hits, acts, totalPages
+		return finishPixelScreen(c, spec, texts), hits, acts
 	}
 
 	// Text page.
@@ -391,20 +413,11 @@ func RenderStoryReaderWithHits(spec Spec, title, body string, choices []StoryCho
 			text: line, font: dogica.Regular, scale: bodyScale, color: pxInk,
 		})
 	}
-	if end && page == textPages-1 {
-		endBox := PhysicalRect(image.Rect(panelRect.Min.X+4, panelRect.Max.Y-12, panelRect.Max.X-4, panelRect.Max.Y-2), s)
-		texts = addCenteredText(texts, endBox, "— The End —", dogica.Bold, bodyScale, th.Accent2)
-	}
-	texts = drawNavBar(c, spec, texts, page, totalPages, th.Border)
-	hits, acts := NavHits(spec, page, totalPages)
-	if page == 0 {
-		acts["menu-back"] = Action{"menu-back", ""}
-	}
-	return finishPixelScreen(c, spec, texts), hits, acts, totalPages
+	texts, hits, acts := drawNavBarWithHits(c, spec, texts, page, totalPages, th.Border)
+	return finishPixelScreen(c, spec, texts), hits, acts
 }
 
 type pairQRLayout struct {
-	version int
 	modules int
 	quiet   int
 	modPx   int
@@ -437,9 +450,7 @@ func computePairQRLayout(spec Spec, invite string) (pairQRLayout, error) {
 	qrSide := (code.Size + 2*quiet) * modPx
 	qx0 := (physW - qrSide) / 2
 	qy0 := (physH - qrSide) / 2
-	version := (code.Size - 17) / 4
 	return pairQRLayout{
-		version: version,
 		modules: code.Size,
 		quiet:   quiet,
 		modPx:   modPx,
@@ -448,10 +459,10 @@ func computePairQRLayout(spec Spec, invite string) (pairQRLayout, error) {
 	}, nil
 }
 
-func RenderPair(spec Spec, companionName, invite string) (*image.RGBA, error) {
+func RenderPairWithHits(spec Spec, companionName, invite string) (*image.RGBA, []HitBox, map[string]Action, error) {
 	layout, err := computePairQRLayout(spec, invite)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	c := newPixelCanvas(spec.LogicalW, spec.LogicalH)
 	c.fill(pxPanelBG)
@@ -499,5 +510,8 @@ func RenderPair(spec Spec, companionName, invite string) (*image.RGBA, error) {
 			}
 		}
 	}
-	return phys, nil
+	// Tapping anywhere outside the QR closes Pair.
+	hits := []HitBox{{ID: "pair-close", X1: 0, Y1: 0, X2: spec.LogicalW*spec.ArtScale - 1, Y2: spec.LogicalH*spec.ArtScale - 1}}
+	actions := map[string]Action{"pair-close": {"menu-back", ""}}
+	return phys, hits, actions, nil
 }

@@ -1,8 +1,9 @@
 // Shared HTTP primitives for the admin and remote routes: strict JSON
 // decoding, bounded text fields, and one JSON/bytes error shape.
 import { createHash, timingSafeEqual } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import { createReadStream, readFileSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type { ModelSpecs } from "./opencode.ts";
 import type { Router } from "./router.ts";
 import { RemoteError } from "./remote.ts";
 import { errMessage } from "./util.ts";
@@ -99,8 +100,6 @@ export interface CachedAssetOptions {
   notFound?: string;
   /** Wrap read errors as 404s with this message instead of surfacing a 502. */
   readNotFound?: string;
-  /** Portrait sheets are one file; drop the previous entry on a rewrite. */
-  exclusive?: boolean;
 }
 
 /** Stat, revalidate and serve one disk-backed asset with a cheap ETag. */
@@ -124,7 +123,6 @@ export function serveCachedAsset(req: IncomingMessage, res: ServerResponse, opti
         throw fail(404, options.readNotFound);
       }
     }
-    if (options.exclusive === true) options.cache.clear();
     cached = { mtimeMs: info.mtimeMs, size: info.size, etag, body };
     options.cache.set(options.file, cached);
   }
@@ -190,6 +188,42 @@ export function assertIdle(router: Router, companionId: string): void {
   }
 }
 
-export function okState(res: ServerResponse, router: Router, companionId: string, message: string): void {
-  sendJson(res, 200, { ok: true, message, state: router.snapshot(companionId) });
+export function parseModelPatch(
+  body: Record<string, unknown>,
+  ignoreEmpty = false,
+): Partial<ModelSpecs> & { reset?: boolean } {
+  const reset = body.reset === undefined ? false : boolean(body.reset, "reset");
+  if (reset) return { reset: true };
+  const patch: Partial<ModelSpecs> = {};
+  for (const role of ["primary", "fallback", "deep"] as const) {
+    const raw = body[role];
+    if (raw === undefined || (ignoreEmpty && raw === "")) continue;
+    patch[role] = text(raw, role, 160);
+  }
+  if (patch.primary === undefined && patch.fallback === undefined && patch.deep === undefined) {
+    throw fail(400, "Provide primary, fallback, deep, or reset: true");
+  }
+  return patch;
+}
+
+export async function streamFile(
+  res: ServerResponse,
+  file: string,
+  size: number,
+  kind: string,
+  extra: Record<string, string> = {},
+): Promise<void> {
+  res.writeHead(200, {
+    "content-type": kind,
+    "content-length": String(size),
+    "x-content-type-options": "nosniff",
+    ...extra,
+  });
+  await new Promise<void>((resolveStream, rejectStream) => {
+    const stream = createReadStream(file);
+    stream.on("error", rejectStream);
+    res.on("finish", resolveStream);
+    res.on("close", resolveStream);
+    stream.pipe(res);
+  });
 }

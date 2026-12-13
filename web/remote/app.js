@@ -14,8 +14,8 @@
   const stateLabels = { idle: "Idle", recording: "Recording", thinking: "Thinking", speaking: "Speaking", sleeping: "Sleeping", offline: "Offline" };
   const chanLabels = { in_person: "In person", deltachat: "Delta Chat" };
   const HISTORY_CHANNELS = [
-    { id: "all", label: "All" }, { id: "in_person", label: "In person" },
-    { id: "deltachat", label: "My Delta Chat" },
+    { value: "all", label: "All" }, { value: "in_person", label: "In person" },
+    { value: "deltachat", label: "My Delta Chat" },
   ];
 
   let state = { companion: {}, terminals: [], stories: [], voices: [], household: [], models: null };
@@ -62,6 +62,53 @@
 
   function hasOnlineTerminal() {
     return state.terminals.some((t) => t.online);
+  }
+
+  function fmtBattery(item) {
+    return typeof item.battery_pct === "number" && item.battery_pct >= 0
+      ? `${item.battery_pct}%${item.charging ? " charging" : ""}`
+      : "";
+  }
+
+  function makeStatusCard(extraClass) {
+    return el("article", { class: extraClass ? `row-card ${extraClass}` : "row-card" }, [
+      el("div", { class: "row-info" }, [el("div", { class: "row-title" }), el("div", { class: "row-sub" })]),
+      el("span", { class: "state-pill" }, [el("span", { class: "state-dot", "aria-hidden": "true" }), el("span")]),
+    ]);
+  }
+
+  function pillGroup(ariaLabel, items, onPick) {
+    return el("div", { class: "pill-group", role: "group", "aria-label": ariaLabel }, items.map((item) => {
+      const btn = el("button", { type: "button", class: "pill-btn", "aria-pressed": "false", text: item.label, onclick: () => onPick(item.value) });
+      btn.dataset.value = String(item.value);
+      return btn;
+    }));
+  }
+
+  function syncPills(container, activeValue) {
+    const active = String(activeValue);
+    for (const btn of container.querySelectorAll(".pill-btn")) {
+      btn.setAttribute("aria-pressed", btn.dataset.value === active ? "true" : "false");
+    }
+  }
+
+  async function loadList(box, fetcher, onData, render, fallbackErr) {
+    box.loading = true;
+    const seq = ++box.seq;
+    render();
+    try {
+      const data = await fetcher();
+      if (seq !== box.seq) return;
+      box.loaded = true;
+      box.loading = false;
+      onData(data);
+      render();
+    } catch (err) {
+      if (seq !== box.seq) return;
+      box.loading = false;
+      render();
+      showBanner(err.message || fallbackErr, "error");
+    }
   }
 
   function bindTwoTapConfirm(btn, idleLabel, confirmLabel, onConfirm) {
@@ -214,7 +261,7 @@
     document.title = name;
     document.getElementById("comp-name").textContent = name;
     document.getElementById("comp-form").textContent = c.form || "Waiting for status…";
-    const live = c.live_state || (state.terminals.some((t) => t.online) ? "idle" : "offline");
+    const live = c.live_state || (hasOnlineTerminal() ? "idle" : "offline");
     document.getElementById("live-state").dataset.state = live;
     document.getElementById("live-state-text").textContent = stateLabels[live] || live;
     const wrap = document.getElementById("portrait-wrap");
@@ -254,28 +301,21 @@
     const online = hasOnlineTerminal();
     const quick = ensure(root, "section.status-quick", () => {
       const sayInput = el("input", { id: "say-input", name: "text", type: "text", placeholder: "Say something aloud…", maxlength: 500 });
+      const submitSpeech = (endpoint, pendingMsg, btn) => {
+        const text = sayInput.value.trim();
+        if (!text || btn.disabled) return;
+        runCommand(endpoint, { text }, pendingMsg, btn, { disable: true, after: () => { sayInput.value = ""; } });
+      };
       const sayBtn = el("button", { type: "submit", text: "Say" });
       const broadcastBtn = el("button", {
         type: "button",
         class: "btn-compact btn-ghost broadcast-btn",
         text: "All rooms",
-        onclick: () => {
-          const text = sayInput.value.trim();
-          if (!text || broadcastBtn.disabled) return;
-          runCommand("broadcast", { text }, "Announcing to all rooms…", broadcastBtn, {
-            disable: true,
-            after: () => { sayInput.value = ""; },
-          });
-        },
+        onclick: () => submitSpeech("broadcast", "Announcing to all rooms…", broadcastBtn),
       });
       const sayForm = el("form", { class: "inline-form", "aria-labelledby": "quick-actions-heading", onsubmit: (e) => {
         e.preventDefault();
-        const text = sayInput.value.trim();
-        if (!text || sayBtn.disabled) return;
-        runCommand("say", { text }, "Speaking on device…", sayBtn, {
-          disable: true,
-          after: () => { sayInput.value = ""; },
-        });
+        submitSpeech("say", "Speaking on device…", sayBtn);
       } }, [el("label", { for: "say-input", class: "visually-hidden", text: "Words to say aloud" }), sayInput, sayBtn, broadcastBtn]);
       const quick = el("section", { class: "card-box status-quick" }, [
         el("div", { id: "quick-actions-heading", class: "row-title", text: "Quick actions" }), sayForm,
@@ -322,21 +362,16 @@
     prune(list, ".row-card", terminalKeys);
     if (!state.terminals.length) {
       if (!list.querySelector(".empty")) list.replaceChildren(el("p", { class: "empty", text: "No devices attached." }));
-      return;
-    }
-    list.querySelector(".empty")?.remove();
-    for (const t of state.terminals) {
-      const card = keyed(list, ".row-card", t.id, () => el("article", { class: "row-card" }, [
-        el("div", { class: "row-info" }, [el("div", { class: "row-title" }), el("div", { class: "row-sub" })]),
-        el("span", { class: "state-pill" }, [el("span", { class: "state-dot", "aria-hidden": "true" }), el("span")]),
-      ]));
-      const parts = [t.online ? "Online" : "Offline"];
-      if (typeof t.battery_pct === "number" && t.battery_pct >= 0) parts.push(`${t.battery_pct}%${t.charging ? " charging" : ""}`);
-      card.querySelector(".row-title").textContent = t.name || t.id;
-      card.querySelector(".row-sub").textContent = parts.join(" · ");
-      const pill = card.querySelector(".state-pill");
-      pill.dataset.state = t.online ? "idle" : "offline";
-      pill.lastElementChild.textContent = t.online ? "Ready" : "Away";
+    } else {
+      list.querySelector(".empty")?.remove();
+      for (const t of state.terminals) {
+        const card = keyed(list, ".row-card", t.id, () => makeStatusCard(""));
+        card.querySelector(".row-title").textContent = t.name || t.id;
+        card.querySelector(".row-sub").textContent = [t.online ? "Online" : "Offline", fmtBattery(t)].filter(Boolean).join(" · ");
+        const pill = card.querySelector(".state-pill");
+        pill.dataset.state = t.online ? "idle" : "offline";
+        pill.lastElementChild.textContent = t.online ? "Ready" : "Away";
+      }
     }
     const rooms = Array.isArray(state.household) ? state.household : [];
     const hhLabel = root.querySelector("#household-label");
@@ -348,13 +383,8 @@
       const roomKeys = new Set(rooms.map((r) => r.companion_id));
       prune(hhList, ".household-row", roomKeys);
       for (const r of rooms) {
-        const row = keyed(hhList, ".household-row", r.companion_id, () => el("article", { class: "row-card household-row" }, [
-          el("div", { class: "row-info" }, [el("div", { class: "row-title" }), el("div", { class: "row-sub" })]),
-          el("span", { class: "state-pill" }, [el("span", { class: "state-dot", "aria-hidden": "true" }), el("span")]),
-        ]));
-        const meta = [];
-        if (typeof r.volume === "number") meta.push(`Vol ${r.volume}%`);
-        if (typeof r.battery_pct === "number" && r.battery_pct >= 0) meta.push(`${r.battery_pct}%${r.charging ? " charging" : ""}`);
+        const row = keyed(hhList, ".household-row", r.companion_id, () => makeStatusCard("household-row"));
+        const meta = [typeof r.volume === "number" ? `Vol ${r.volume}%` : "", fmtBattery(r)].filter(Boolean);
         row.querySelector(".row-title").textContent = r.name || r.companion_id;
         row.querySelector(".row-sub").textContent = meta.join(" · ") || (r.online ? "Online" : "Offline");
         const rPill = row.querySelector(".state-pill");
@@ -379,7 +409,7 @@
     prune(list, "article.story-card", keys);
     list.querySelector(".empty")?.remove();
     if (!state.stories.length) {
-      if (!list.querySelector(".empty")) list.appendChild(el("p", { class: "empty", text: "No stories saved yet." }));
+      list.appendChild(el("p", { class: "empty", text: "No stories saved yet." }));
       return;
     }
     for (const s of state.stories) {
@@ -404,7 +434,7 @@
       openBtn.textContent = pct > 0 ? "Continue on device" : "Open on device";
       openBtn.disabled = !online || isPending(openBtn);
       const readBtn = card.querySelector(".story-read");
-      if (readBtn) readBtn.disabled = !online || isPending(readBtn);
+      readBtn.disabled = !online || isPending(readBtn);
       let resetBtn = card.querySelector(".story-reset");
       if (pct > 0 && !resetBtn) {
         resetBtn = el("button", { type: "button", class: "btn-compact btn-ghost story-reset", text: "Start over" });
@@ -419,42 +449,27 @@
     }
   }
 
-  async function loadHistory(append) {
-    hist.loading = true;
-    hist.seq += 1;
-    const seq = hist.seq;
-    const params = { channel: hist.channel };
+  function loadHistory(append) {
+    const params = { channel: hist.channel, limit: 20 };
     if (hist.q) params.q = hist.q;
-    params.limit = 20;
     if (append && hist.next_cursor) params.cursor = hist.next_cursor;
-    renderHistory();
-    try {
-      const data = await call("history?" + new URLSearchParams(params).toString());
-      if (seq !== hist.seq) return;
-      hist.loaded = true;
-      hist.loading = false;
-      hist.has_more = !!data.has_more;
-      hist.next_cursor = data.next_cursor || null;
-      hist.items = append ? hist.items.concat(data.items || []) : (data.items || []);
-      renderHistory();
-    } catch (err) {
-      if (seq !== hist.seq) return;
-      hist.loading = false;
-      renderHistory();
-      showBanner(err.message || "Could not load history.", "error");
-    }
+    return loadList(
+      hist,
+      () => call("history?" + new URLSearchParams(params).toString()),
+      (data) => {
+        hist.has_more = !!data.has_more;
+        hist.next_cursor = data.next_cursor || null;
+        hist.items = append ? hist.items.concat(data.items || []) : (data.items || []);
+      },
+      renderHistory,
+      "Could not load history.",
+    );
   }
 
   function renderHistory() {
     const root = document.getElementById("body-history");
     const controls = ensure(root, "section.hist-controls", () => {
-      const chips = el("div", { class: "pill-group", role: "group", "aria-label": "Filter by channel" });
-      for (const ch of HISTORY_CHANNELS) {
-        const btn = el("button", { type: "button", class: "pill-btn", "aria-pressed": "false", text: ch.label });
-        btn.dataset.channel = ch.id;
-        btn.addEventListener("click", () => { hist.channel = ch.id; loadHistory(false); });
-        chips.appendChild(btn);
-      }
+      const chips = pillGroup("Filter by channel", HISTORY_CHANNELS, (ch) => { hist.channel = ch; loadHistory(false); });
       const qInput = el("input", { id: "hist-search", type: "search", placeholder: "Search history…", maxlength: 100 });
       const searchForm = el("form", { class: "inline-form", onsubmit: (e) => { e.preventDefault(); hist.q = qInput.value.trim(); loadHistory(false); } }, [
         el("label", { for: "hist-search", class: "visually-hidden", text: "Search history" }), qInput, el("button", { type: "submit", text: "Find" }),
@@ -466,9 +481,7 @@
       root.append(controls, el("ul", { class: "hist-list" }), el("div", { id: "hist-footer" }));
       return controls;
     });
-    for (const btn of controls.querySelectorAll(".pill-btn")) {
-      btn.setAttribute("aria-pressed", hist.channel === btn.dataset.channel ? "true" : "false");
-    }
+    syncPills(controls, hist.channel);
     const qInput = controls.querySelector("#hist-search");
     if (document.activeElement !== qInput && qInput.value !== hist.q) qInput.value = hist.q;
     const list = root.querySelector(".hist-list");
@@ -503,24 +516,14 @@
     }
   }
 
-  async function loadCaptures() {
-    cap.loading = true;
-    cap.seq += 1;
-    const seq = cap.seq;
-    renderDiagnostics();
-    try {
-      const data = await call("captures");
-      if (seq !== cap.seq) return;
-      cap.loaded = true;
-      cap.loading = false;
-      cap.items = Array.isArray(data.captures) ? data.captures : [];
-      renderDiagnostics();
-    } catch (err) {
-      if (seq !== cap.seq) return;
-      cap.loading = false;
-      renderDiagnostics();
-      showBanner(err.message || "Could not load captures.", "error");
-    }
+  function loadCaptures() {
+    return loadList(
+      cap,
+      () => call("captures"),
+      (data) => { cap.items = Array.isArray(data.captures) ? data.captures : []; },
+      renderDiagnostics,
+      "Could not load captures.",
+    );
   }
 
   function captureReason() {
@@ -530,7 +533,7 @@
       const name = state.companion.name || "The companion";
       return `${name} is ${(stateLabels[live] || live).toLowerCase()}; wait for the turn to finish.`;
     }
-    if (live === "offline" || !state.terminals.some((t) => t.online)) return "No online device to record from.";
+    if (live === "offline" || !hasOnlineTerminal()) return "No online device to record from.";
     return "";
   }
 
@@ -595,13 +598,10 @@
   function renderDiagnostics() {
     const root = document.getElementById("body-diagnostics");
     const card = ensure(root, "section.capture-card", () => {
-      const durations = el("div", { class: "pill-group", role: "group", "aria-label": "Capture duration" });
-      for (const seconds of [15, 30, 60]) {
-        const btn = el("button", { type: "button", class: "pill-btn", text: `${seconds} s` });
-        btn.dataset.seconds = String(seconds);
-        btn.addEventListener("click", () => { cap.duration = seconds; renderDiagnostics(); });
-        durations.appendChild(btn);
-      }
+      const durations = pillGroup("Capture duration", [15, 30, 60].map((s) => ({ value: s, label: `${s} s` })), (s) => {
+        cap.duration = s;
+        renderDiagnostics();
+      });
       const start = el("button", { type: "button", id: "capture-start", class: "btn-compact", text: "Start capture" });
       start.addEventListener("click", () => startCapture(start));
       const card = el("section", { class: "card-box capture-card" }, [
@@ -615,9 +615,7 @@
       root.append(card, el("p", { class: "section-label", text: "Recent captures" }), el("div", { id: "capture-list", class: "panel-list" }));
       return card;
     });
-    for (const btn of card.querySelectorAll(".pill-btn")) {
-      btn.setAttribute("aria-pressed", Number(btn.dataset.seconds) === cap.duration ? "true" : "false");
-    }
+    syncPills(card, cap.duration);
     const start = card.querySelector("#capture-start");
     const reason = captureReason();
     start.disabled = reason !== "" || isPending(start);
@@ -629,7 +627,7 @@
     prune(list, "article.capture-row", keys);
     list.querySelector(".empty")?.remove();
     if (!cap.items.length) {
-      if (!list.querySelector(".empty")) list.appendChild(el("p", { class: "empty", text: cap.loading ? "Loading captures…" : "No captures yet." }));
+      list.appendChild(el("p", { class: "empty", text: cap.loading ? "Loading captures…" : "No captures yet." }));
       return;
     }
     for (const item of cap.items) {
@@ -638,21 +636,14 @@
         const audio = el("audio", { controls: "", preload: "none", src, "aria-label": `Recording ${item.name}` });
         const play = el("button", { type: "button", class: "btn-compact btn-ghost", text: "Play" });
         play.addEventListener("click", () => {
-          if (!audio.getAttribute("src")) {
-            audio.src = src;
-            audio.load();
-          }
           if (!audio.paused) {
             audio.pause();
             return;
           }
-          const promise = audio.play();
-          if (promise && typeof promise.catch === "function") {
-            promise.catch((err) => {
-              if (err && err.name === "AbortError") return;
-              showBanner("Could not play recording.", "error");
-            });
-          }
+          audio.play()?.catch((err) => {
+            if (err && err.name === "AbortError") return;
+            showBanner("Could not play recording.", "error");
+          });
         });
         const transcribe = el("button", { type: "button", class: "btn-compact btn-ghost capture-transcribe", text: "Transcribe" });
         transcribe.addEventListener("click", () => transcribeCapture(item.name, transcribe));
@@ -760,14 +751,12 @@
     });
     section.querySelector("#settings-offline").hidden = online;
     const modelsSection = root.querySelector("#models-section");
-    if (modelsSection) {
-      const m = state.models;
-      modelsSection.hidden = !m;
-      if (m) {
-        for (const key of ["primary", "fallback", "deep"]) {
-          const inp = modelsSection.querySelector(`#model-${key}`);
-          if (inp && document.activeElement !== inp) inp.value = m[key] || "";
-        }
+    const m = state.models;
+    modelsSection.hidden = !m;
+    if (m) {
+      for (const key of ["primary", "fallback", "deep"]) {
+        const inp = modelsSection.querySelector(`#model-${key}`);
+        if (inp && document.activeElement !== inp) inp.value = m[key] || "";
       }
     }
     const revoke = root.querySelector(".revoke-link");

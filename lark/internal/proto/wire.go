@@ -1,6 +1,6 @@
-// Package proto is the generated terminal wire protocol spoken by the
-// real-time edge. Go generate renders proto_gen.go from lark/protospec/spec.go;
-// only the envelope helpers below are hand-written.
+// Package proto implements the terminal wire protocol spoken by the real-time
+// edge. Message codecs live in proto.go and are verified byte-for-byte against
+// firmware/tests/testdata/proto_fixtures.h; envelope helpers live below.
 package proto
 
 import (

@@ -1,16 +1,16 @@
 #pragma once
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-// Pure recording/playback arithmetic, extracted from audio.c so host tests can
-// cover it without the ESP-IDF codec.
+// Pure recording/playback arithmetic, host-tested without the ESP-IDF codec.
 
 enum {
     AUDIO_SAMPLE_RATE = 16000,
     AUDIO_RECORD_MAX_SECONDS = 60,
-    AUDIO_FADE_SAMPLES = 80,       // 5 ms at 16 kHz
+    AUDIO_FADE_SAMPLES = 80,         // 5 ms at 16 kHz
     AUDIO_DMA_TAIL_FRAMES = 6 * 240, // BSP TX queue, in samples
     AUDIO_STALE_READ_US = 3000,
     AUDIO_STALE_READ_TRIES = 12,
@@ -21,22 +21,37 @@ typedef struct {
     size_t tail_frames; // zero/silence frames written after it
 } audio_fade_plan_t;
 
-// A DMA read that returned promptly (< 3 ms) was a buffered stale frame; a
-// fresh frame only arrives after the microphone has produced it.
-bool audio_read_waited_for_data(int64_t elapsed_us);
+// A DMA read that returned promptly (< 3 ms) was a buffered stale frame.
+static inline bool audio_read_waited_for_data(int64_t elapsed_us)
+{
+    return elapsed_us >= AUDIO_STALE_READ_US;
+}
 
-// The device-side safety cap for one capture.
-size_t audio_record_frame_limit(void);
+static inline size_t audio_record_frame_limit(void)
+{
+    return (size_t)AUDIO_SAMPLE_RATE * (size_t)AUDIO_RECORD_MAX_SECONDS;
+}
 
 // An abort skips the fade but must still flush the queued DMA tail.
-audio_fade_plan_t audio_fade_plan(bool stopped, int16_t last);
+static inline audio_fade_plan_t audio_fade_plan(bool stopped, int16_t last)
+{
+    return (audio_fade_plan_t){ .fade = last != 0 && !stopped, .tail_frames = AUDIO_DMA_TAIL_FRAMES };
+}
 
 // Fade in a chunk of speech and optionally overlay one chime sample.
-int16_t audio_mix_sample(int32_t sample, uint32_t played_samples, bool chime, int16_t chime_sample);
+static inline int16_t audio_mix_sample(int32_t sample, uint32_t played_samples, bool chime, int16_t chime_sample)
+{
+    if (played_samples < AUDIO_FADE_SAMPLES) {
+        sample = sample * (int32_t)played_samples / AUDIO_FADE_SAMPLES;
+    }
+    if (chime) sample += chime_sample;
+    if (sample > INT16_MAX) sample = INT16_MAX;
+    if (sample < INT16_MIN) sample = INT16_MIN;
+    return (int16_t)sample;
+}
 
 // Reassembles 16-bit TTS PCM across arbitrary TCP chunk boundaries and hands
-// whole even chunks to the sink. Returns false when the sink rejected part of
-// the stream.
+// whole even chunks to the sink.
 typedef struct {
     uint8_t carry;
     bool odd;
@@ -44,5 +59,23 @@ typedef struct {
 
 typedef bool (*audio_tts_sink_t)(const void *data, size_t len, void *ctx);
 
-bool audio_tts_feed(audio_tts_splitter_t *split, const uint8_t *data, size_t len,
-                    audio_tts_sink_t sink, void *ctx);
+static inline bool audio_tts_feed(audio_tts_splitter_t *split, const uint8_t *data, size_t len,
+                                  audio_tts_sink_t sink, void *ctx)
+{
+    if (!split || !sink || (len && !data)) return false;
+    if (!len) return true;
+    if (split->odd) {
+        uint8_t sample[2] = { split->carry, data[0] };
+        if (!sink(sample, sizeof(sample), ctx)) return false;
+        ++data;
+        --len;
+        split->odd = false;
+    }
+    size_t even = len & ~(size_t)1;
+    if (even && !sink(data, even, ctx)) return false;
+    if (len != even) {
+        split->carry = data[even];
+        split->odd = true;
+    }
+    return true;
+}

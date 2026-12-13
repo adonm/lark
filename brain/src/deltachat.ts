@@ -19,7 +19,7 @@ import {
   runDcCommand,
   welcomeText,
 } from "./dc_commands.ts";
-import { errMessage } from "./util.ts";
+import { KeyedLock, errMessage } from "./util.ts";
 
 export { contactName, parseSlashCommand } from "./dc_commands.ts";
 
@@ -190,8 +190,7 @@ export class DcService {
   readonly #decodeVoice: (path: string) => Promise<string>;
   readonly #accounts = new Map<number, AccountEntry>(); // account -> companion/address
   readonly #addresses = new Map<string, string>(); // address -> companion
-  readonly #accountLocks = new Map<number, Promise<unknown>>();
-  readonly #pendingRemovals = new Set<number>();
+  readonly #accountLocks = new KeyedLock<number>();
   readonly #tmpDirs = new Set<string>();
   readonly #accountsDir: string;
   readonly #bin: string | undefined;
@@ -219,14 +218,6 @@ export class DcService {
 
   get ready(): boolean {
     return this.#ready;
-  }
-
-  get relay(): string {
-    return this.#relay;
-  }
-
-  rpc(): DcRpc | undefined {
-    return this.#rpc;
   }
 
   /** Start a supervised deltachat-rpc-server (production) or use injected RPC. */
@@ -387,19 +378,13 @@ export class DcService {
     if (rpc !== undefined) {
       try {
         await rpc.removeAccount(accountId);
-        this.clearPendingRemoval(accountId);
+        this.#db.deleteMeta(`${DC_REMOVE_PENDING}${accountId}`);
         return;
       } catch (error) {
         this.#log(`Delta Chat could not remove account ${accountId}: ${String(error)}`);
       }
     }
     this.#db.setMeta(`${DC_REMOVE_PENDING}${accountId}`, new Date(this.#now()).toISOString());
-    this.#pendingRemovals.add(accountId);
-  }
-
-  clearPendingRemoval(accountId: number): void {
-    this.#db.deleteMeta(`${DC_REMOVE_PENDING}${accountId}`);
-    this.#pendingRemovals.delete(accountId);
   }
 
   async retryPendingRemovals(rpc: DcRpc = this.#requireRpc()): Promise<void> {
@@ -409,7 +394,7 @@ export class DcService {
       if (!Number.isInteger(accountId) || accountId <= 0) continue;
       try {
         await rpc.removeAccount(accountId);
-        this.clearPendingRemoval(accountId);
+        this.#db.deleteMeta(key);
       } catch (error) {
         this.#log(`Delta Chat could not remove account ${accountId} yet: ${String(error)}`);
       }
@@ -536,24 +521,10 @@ export class DcService {
     if (accountId !== 0) await this.dropAccount(accountId);
   }
 
-  #withAccountLock<T>(accountId: number, run: () => Promise<T>): Promise<T> {
-    const previous = this.#accountLocks.get(accountId) ?? Promise.resolve();
-    const next = previous.then(run, run);
-    const tail = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.#accountLocks.set(accountId, tail);
-    void tail.then(() => {
-      if (this.#accountLocks.get(accountId) === tail) this.#accountLocks.delete(accountId);
-    });
-    return next;
-  }
-
   // ---- inbound ------------------------------------------------------------
 
   async handleMessage(accountId: number, messageId: number): Promise<void> {
-    return await this.#withAccountLock(accountId, () => this.#handleMessageLocked(accountId, messageId));
+    return await this.#accountLocks.run(accountId, () => this.#handleMessageLocked(accountId, messageId));
   }
 
   async #handleMessageLocked(accountId: number, messageId: number): Promise<void> {
@@ -604,7 +575,21 @@ export class DcService {
     let privateTurn = false;
     const isGroup = chat.chatType !== undefined && chat.chatType !== "Single";
     if (!voice && text.startsWith("/")) {
-      const outcome = await this.runCommand(rpc, accountId, message.chatId, companion, contact, parseSlashCommand(text), isGroup);
+      const outcome = await runDcCommand(
+        {
+          db: this.#db,
+          ...(this.#options.remote === undefined ? {} : { remote: this.#options.remote }),
+          ...(this.#options.onSay === undefined ? {} : { onSay: this.#options.onSay }),
+          ...(this.#options.onStory === undefined ? {} : { onStory: this.#options.onStory }),
+        },
+        rpc,
+        accountId,
+        message.chatId,
+        companion,
+        contact,
+        parseSlashCommand(text),
+        isGroup,
+      );
       if (outcome.handled) return;
       privateTurn = outcome.private;
       text = outcome.text;
@@ -698,59 +683,35 @@ export class DcService {
     });
   }
 
-  async runCommand(
-    rpc: DcRpc,
-    accountId: number,
-    chatId: number,
-    companion: Companion,
-    contact: DcContact,
-    command: { name: string; arg: string },
-    isGroup = false,
-  ): Promise<{ handled: boolean; private: boolean; text: string }> {
-    return await runDcCommand(
-      {
-        db: this.#db,
-        ...(this.#options.remote === undefined ? {} : { remote: this.#options.remote }),
-        ...(this.#options.onSay === undefined ? {} : { onSay: this.#options.onSay }),
-        ...(this.#options.onStory === undefined ? {} : { onStory: this.#options.onStory }),
-      },
-      rpc,
-      accountId,
-      chatId,
-      companion,
-      contact,
-      command,
-      isGroup,
-    );
-  }
-
   async sendText(accountId: number, chatId: number, text: string): Promise<void> {
     await this.#requireRpc().sendMsg(accountId, chatId, { text });
   }
 
   // ---- pairing ------------------------------------------------------------
 
-  async pairInvite(companionId: string): Promise<string> {
+  #requireAccount(companionId: string): number {
     const accountId = this.accountForCompanion(companionId);
     if (accountId === 0) throw new DeltaChatError("Companion has no Delta Chat account");
+    return accountId;
+  }
+
+  async pairInvite(companionId: string): Promise<string> {
+    const accountId = this.#requireAccount(companionId);
     const qr = await this.#requireRpc().getChatSecurejoinQrCode(accountId, null);
     return shortenDeltaChatInvite(qr);
   }
 
   async listPairedContacts(companionId: string): Promise<DcContact[]> {
-    const accountId = this.accountForCompanion(companionId);
-    if (accountId === 0) throw new DeltaChatError("Companion has no Delta Chat account");
+    const accountId = this.#requireAccount(companionId);
     const contacts = await this.#requireRpc().getContacts(accountId, 0, null);
     return contacts
       .filter((c) => c.id !== 1 && c.isVerified && !c.isBlocked && this.companionByAddress(c.address) === undefined)
       .sort((a, b) => contactName(a).localeCompare(contactName(b), undefined, { sensitivity: "base" }));
   }
 
-
   async unpairContact(companionId: string, contactId: number): Promise<void> {
-    const accountId = this.accountForCompanion(companionId);
-    if (accountId === 0) throw new DeltaChatError("Companion has no Delta Chat account");
-    await this.#withAccountLock(accountId, async () => {
+    const accountId = this.#requireAccount(companionId);
+    await this.#accountLocks.run(accountId, async () => {
       const rpc = this.#requireRpc();
       let contact: DcContact | undefined;
       try {
@@ -839,28 +800,6 @@ export function stdioDcAdapter(dc: StdioDcSource): DcRpc {
     },
     async getContacts(accountId, listFlags, query): Promise<DcContact[]> {
       return (await dc.rpc.getContacts(accountId, listFlags, query)).map(toDcContact);
-    },
-    async getBasicChatInfo(accountId, chatId): Promise<DcBasicChat> {
-      const chat = await dc.rpc.getBasicChatInfo(accountId, chatId);
-      return {
-        id: chat.id,
-        name: chat.name,
-        isContactRequest: chat.isContactRequest,
-        ...(typeof chat.chatType === "string" ? { chatType: chat.chatType } : {}),
-      };
-    },
-    async getMessage(accountId, messageId): Promise<DcMessage> {
-      const message = await dc.rpc.getMessage(accountId, messageId);
-      return {
-        id: message.id,
-        chatId: message.chatId,
-        fromId: message.fromId,
-        text: message.text,
-        viewType: message.viewType,
-        file: message.file,
-        isInfo: message.isInfo,
-        isBot: message.isBot,
-      };
     },
     async sendMsg(accountId, chatId, data): Promise<number> {
       const viewtype = (data.viewtype ?? null) as DcTypes.Viewtype | null;

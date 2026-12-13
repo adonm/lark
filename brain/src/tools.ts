@@ -4,10 +4,10 @@ import { Plugin } from "@opencode/plugin";
 import type { Tool } from "@opencode/schema/tool";
 
 type ToolSchema = Tool.ValueSchema;
-import type { CompanionPatch, LarkDb, TimerRow } from "./db.ts";
+import type { CompanionPatch, LarkDb } from "./db.ts";
 import type { Library, SourceChoice } from "./library.ts";
 import { parseTwee, slugFromTitle, tweeFromText, type Story } from "./stories.ts";
-import { formatLocalTime, type TimerEdit, type TimerScheduler } from "./timers.ts";
+import { formatLocalTime, timerStateFromRow, type TimerEdit, type TimerScheduler } from "./timers.ts";
 import type { CompanionInstruction, EmitEvent } from "./opencode.ts";
 import type { SpeculationGate } from "./oc_plugins.ts";
 import type { TuneNote } from "./edge_client.ts";
@@ -89,39 +89,24 @@ function str(limits: Limits = {}): Field<string> {
   });
 }
 
-function finiteNumber(value: unknown, name: string): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) throw new ToolInputError(`${name} must be a number`);
-  return value;
-}
-
-function num(limits: Limits = {}): Field<number> {
-  const schema: Record<string, unknown> = { type: "number" };
+function numberField(integer: boolean, limits: Limits = {}): Field<number> {
+  const kind = integer ? "integer" : "number";
+  const schema: Record<string, unknown> = { type: kind };
   if (limits.min !== undefined) schema.minimum = limits.min;
   if (limits.max !== undefined) schema.maximum = limits.max;
   if (limits.description !== undefined) schema.description = limits.description;
   return field(schema, (value, name) => {
-    const number = finiteNumber(value, name);
-    if ((limits.min !== undefined && number < limits.min) || (limits.max !== undefined && number > limits.max)) {
-      throw new ToolInputError(`${name} must be a number${rangeText(limits)}`);
+    if (typeof value !== "number" || !Number.isFinite(value)) throw new ToolInputError(`${name} must be a number`);
+    if (integer && !Number.isInteger(value)) throw new ToolInputError(`${name} must be an integer`);
+    if ((limits.min !== undefined && value < limits.min) || (limits.max !== undefined && value > limits.max)) {
+      throw new ToolInputError(`${name} must be ${integer ? "an integer" : "a number"}${rangeText(limits)}`);
     }
-    return number;
+    return value;
   });
 }
 
-function int(limits: Limits = {}): Field<number> {
-  const schema: Record<string, unknown> = { type: "integer" };
-  if (limits.min !== undefined) schema.minimum = limits.min;
-  if (limits.max !== undefined) schema.maximum = limits.max;
-  if (limits.description !== undefined) schema.description = limits.description;
-  return field(schema, (value, name) => {
-    const number = finiteNumber(value, name);
-    if (!Number.isInteger(number)) throw new ToolInputError(`${name} must be an integer`);
-    if ((limits.min !== undefined && number < limits.min) || (limits.max !== undefined && number > limits.max)) {
-      throw new ToolInputError(`${name} must be an integer${rangeText(limits)}`);
-    }
-    return number;
-  });
-}
+const num = (limits?: Limits): Field<number> => numberField(false, limits);
+const int = (limits?: Limits): Field<number> => numberField(true, limits);
 
 function bool(description?: string): Field<boolean> {
   return field({ type: "boolean", ...(description === undefined ? {} : { description }) }, (value, name) => {
@@ -249,16 +234,36 @@ export interface ToolDeps {
 const OBJECT_OUTPUT = { type: "object", additionalProperties: true } as unknown as ToolSchema;
 const LARK_TOOL_OPTIONS = { namespace: "lark", codemode: { pinned: true } } as const;
 
+type ToolContext = { sessionID: string; signal: AbortSignal };
+type ToolOutput = { output: Record<string, unknown>; content: string };
+
 export interface NativeTool {
   name: string;
   description: string;
   input: ToolSchema;
   output: ToolSchema;
   options: { readonly namespace: "lark"; readonly codemode: { readonly pinned: true } };
-  execute: (
-    input: unknown,
-    context: { sessionID: string; signal: AbortSignal },
-  ) => Promise<{ output: Record<string, unknown>; content: string }>;
+  execute: (input: unknown, context: ToolContext) => Promise<ToolOutput>;
+}
+
+function textResult(value: object): ToolOutput {
+  return { output: value as Record<string, unknown>, content: JSON.stringify(value) };
+}
+
+function defineTool<T>(
+  name: string,
+  description: string,
+  schema: Field<T>,
+  handler: (args: T, context: ToolContext, raw: unknown) => Promise<ToolOutput> | ToolOutput,
+): NativeTool {
+  return {
+    name,
+    description,
+    input: inputSchema(schema),
+    output: OBJECT_OUTPUT,
+    options: LARK_TOOL_OPTIONS,
+    execute: async (input, context) => await handler(schema.parse(input, name), context, input),
+  };
 }
 
 /** The native tools in registration order; the plugin and tests share it. */
@@ -288,10 +293,6 @@ export function toolPlugin(deps: ToolDeps): Plugin.Plugin {
   });
 }
 
-function textResult(value: Record<string, unknown>): { output: Record<string, unknown>; content: string } {
-  return { output: value, content: JSON.stringify(value) };
-}
-
 const STATE_INPUT = obj({
   companion_id: str({ max: 64 }).optional(),
   include: arr(
@@ -308,15 +309,11 @@ const STATE_INPUT = obj({
 });
 
 function stateTool(deps: ToolDeps): NativeTool {
-  return {
-    name: "state",
-    description:
-      "Read companion, terminal, message, memory, timer, and story state. Message pages use a (before_ts, before_id) cursor.",
-    input: inputSchema(STATE_INPUT),
-    output: OBJECT_OUTPUT,
-    options: LARK_TOOL_OPTIONS,
-    execute: async (input: unknown, context: { sessionID: string }) => {
-      const args = STATE_INPUT.parse(input, "state");
+  return defineTool(
+    "state",
+    "Read companion, terminal, message, memory, timer, and story state. Message pages use a (before_ts, before_id) cursor.",
+    STATE_INPUT,
+    (args, context) => {
       const companionId = args.companion_id === undefined
         ? deps.companionFor(context.sessionID)
         : args.companion_id.toLowerCase();
@@ -369,29 +366,18 @@ function stateTool(deps: ToolDeps): NativeTool {
         ];
       }
       if (include.includes("timers")) {
-        out.timers = deps.timers?.list(companionId) ?? deps.db.listTimers(companionId).map(timerState);
+        out.timers = deps.timers?.list(companionId) ?? deps.db.listTimers(companionId).map((row) => timerStateFromRow(row, nowDate));
       }
       if (include.includes("stories")) {
         out.stories = deps.db.listStories().map(({ twee: _twee, ...story }) => story);
       }
       return textResult(out);
     },
-  };
-}
-
-interface TimerArgs {
-  in_seconds?: number;
-  at?: string;
-  label?: string;
-  say?: string;
-  chime?: "tap" | "think" | "intercom" | "celebrate";
-  notes?: string | string[];
-  wake_agent?: boolean;
-  recur?: "" | "daily" | "weekdays" | "weekends";
+  );
 }
 
 /** Optional timer fields shared by set and update. */
-function timerEdit(raw: TimerArgs): TimerEdit {
+function timerEdit(raw: NonNullable<ReturnType<typeof PATCH_INPUT.parse>["timer"]>): TimerEdit {
   return {
     ...(raw.in_seconds === undefined ? {} : { inSeconds: raw.in_seconds }),
     ...(raw.at === undefined ? {} : { at: raw.at }),
@@ -422,23 +408,6 @@ function saveParsedStory(
     passages: parsed.passages.length,
   });
   return { id, title: parsed.title, passages: parsed.passages.length, author };
-}
-
-function timerState(row: TimerRow): Record<string, unknown> {
-  const fireAt = new Date(row.fireAt);
-  const remaining = Math.max(0, fireAt.getTime() - Date.now());
-  return {
-    id: row.id,
-    companion_id: row.companionId,
-    label: row.label,
-    say: row.say,
-    chime: row.chime,
-    wake_agent: row.wakeAgent,
-    notes: row.notes,
-    ...(row.recur === "" ? {} : { recur: row.recur }),
-    fire_at: row.fireAt,
-    remaining_s: Math.ceil(remaining / 1000),
-  };
 }
 
 const PATCH_INPUT = obj({
@@ -485,15 +454,11 @@ const PATCH_INPUT = obj({
 });
 
 function patchTool(deps: ToolDeps): NativeTool {
-  return {
-    name: "patch",
-    description:
-      "Update a companion, portrait, terminal volume, memory entry, or timer. Every field is validated; unknown fields are rejected.",
-    input: inputSchema(PATCH_INPUT),
-    output: OBJECT_OUTPUT,
-    options: LARK_TOOL_OPTIONS,
-    execute: async (input: unknown, context: { sessionID: string; signal: AbortSignal }) => {
-      const args = PATCH_INPUT.parse(input, "patch");
+  return defineTool(
+    "patch",
+    "Update a companion, portrait, terminal volume, memory entry, or timer. Every field is validated; unknown fields are rejected.",
+    PATCH_INPUT,
+    (args, context) => {
       const companionId = args.companion_id === undefined
         ? deps.companionFor(context.sessionID)
         : args.companion_id.toLowerCase();
@@ -610,7 +575,7 @@ function patchTool(deps: ToolDeps): NativeTool {
         return textResult(out);
       });
     },
-  };
+  );
 }
 
 const STORY_INPUT = obj({
@@ -621,14 +586,11 @@ const STORY_INPUT = obj({
 });
 
 function storyTool(deps: ToolDeps): NativeTool {
-  return {
-    name: "story",
-    description: "Create, update, get, or delete a Twee 3 story. Input is validated before it is stored.",
-    input: inputSchema(STORY_INPUT),
-    output: OBJECT_OUTPUT,
-    options: LARK_TOOL_OPTIONS,
-    execute: async (input: unknown, context: { sessionID: string; signal: AbortSignal }) => {
-      const args = STORY_INPUT.parse(input, "story");
+  return defineTool(
+    "story",
+    "Create, update, get, or delete a Twee 3 story. Input is validated before it is stored.",
+    STORY_INPUT,
+    (args, context) => {
       const op = args.op;
       if (op === "get") {
         const id = args.id;
@@ -660,7 +622,7 @@ function storyTool(deps: ToolDeps): NativeTool {
         return textResult(saveParsedStory(deps.db, parsed, twee, author, storyId));
       });
     },
-  };
+  );
 }
 
 const LIBRARY_INPUT = obj({
@@ -674,35 +636,31 @@ const LIBRARY_INPUT = obj({
 });
 
 function libraryTool(deps: ToolDeps): NativeTool {
-  return {
-    name: "library",
-    description:
-      "Search, read, list, import, sample random/trivia entries, or inspect stats for the offline library (Simple Wikipedia, English Wikipedia, and Project Gutenberg).",
-    input: inputSchema(LIBRARY_INPUT),
-    output: OBJECT_OUTPUT,
-    options: LARK_TOOL_OPTIONS,
-    execute: async (input: unknown, context: { sessionID: string; signal: AbortSignal }) => {
-      const args = LIBRARY_INPUT.parse(input, "library");
+  return defineTool(
+    "library",
+    "Search, read, list, import, sample random/trivia entries, or inspect stats for the offline library (Simple Wikipedia, English Wikipedia, and Project Gutenberg).",
+    LIBRARY_INPUT,
+    (args, context) => {
       const library = deps.library;
       if (library === undefined) throw new ToolInputError("library is unavailable");
       const source: SourceChoice = args.source ?? "auto";
       if (args.op === "search") {
         if (args.query === undefined) throw new ToolInputError("query is required");
         return textResult(
-          library.search(args.query, { source, ...(args.limit === undefined ? {} : { limit: args.limit }) }) as unknown as Record<string, unknown>,
+          library.search(args.query, { source, ...(args.limit === undefined ? {} : { limit: args.limit }) }),
         );
       }
       if (args.op === "read") {
         if (args.ref === undefined) throw new ToolInputError("ref is required");
-        return textResult(library.read(source, args.ref, args.section ?? 0) as unknown as Record<string, unknown>);
+        return textResult(library.read(source, args.ref, args.section ?? 0));
       }
-      if (args.op === "list") return textResult(library.list(source, args.limit ?? 20) as unknown as Record<string, unknown>);
+      if (args.op === "list") return textResult(library.list(source, args.limit ?? 20));
       if (args.op === "random") {
         return textResult(
-          library.random({ source, ...(args.topic === undefined ? {} : { topic: args.topic }) }) as unknown as Record<string, unknown>,
+          library.random({ source, ...(args.topic === undefined ? {} : { topic: args.topic }) }),
         );
       }
-      if (args.op === "stats") return textResult(library.stats() as unknown as Record<string, unknown>);
+      if (args.op === "stats") return textResult(library.stats());
       const ref = args.ref;
       if (ref === undefined) throw new ToolInputError("ref is required");
       return deps.gate.mutate(context.sessionID, context.signal, () => {
@@ -712,7 +670,7 @@ function libraryTool(deps: ToolDeps): NativeTool {
         return textResult({ ...saveParsedStory(deps.db, parsed, twee, loaded.author), source: loaded.used });
       });
     },
-  };
+  );
 }
 
 const NOTE_PATTERN = /^(?:[A-Ga-g](?:#|b)?[0-8]|R|rest)$/;
@@ -748,15 +706,11 @@ const AUDIO_INPUT = obj({
 });
 
 function audioTool(deps: ToolDeps): NativeTool {
-  return {
-    name: "audio",
-    description:
-      "Play a sample-exact metronome, a short hum/chime/pluck tune, or a procedural ambient soundscape (rain, pink, brown, ocean, campfire, lullaby), identify music playing nearby, or stop current playback.",
-    input: inputSchema(AUDIO_INPUT),
-    output: OBJECT_OUTPUT,
-    options: LARK_TOOL_OPTIONS,
-    execute: async (input: unknown, context: { sessionID: string; signal: AbortSignal }) => {
-      const args = AUDIO_INPUT.parse(input, "audio");
+  return defineTool(
+    "audio",
+    "Play a sample-exact metronome, a short hum/chime/pluck tune, or a procedural ambient soundscape (rain, pink, brown, ocean, campfire, lullaby), identify music playing nearby, or stop current playback.",
+    AUDIO_INPUT,
+    (args, context, raw) => {
       const fields: Record<string, readonly string[]> = {
         metronome: ["op", "bpm", "beats", "duration_s"],
         tune: ["op", "style", "tempo", "notes", "title"],
@@ -764,7 +718,7 @@ function audioTool(deps: ToolDeps): NativeTool {
         identify: ["op", "seconds"],
         stop: ["op"],
       };
-      onlyKeys(expectObject(input, "audio"), fields[args.op] ?? ["op"], "audio");
+      onlyKeys(expectObject(raw, "audio"), fields[args.op] ?? ["op"], "audio");
       const companionId = deps.companionFor(context.sessionID);
       if (companionId === undefined) throw new ToolInputError("companion_id is required");
 
@@ -807,7 +761,7 @@ function audioTool(deps: ToolDeps): NativeTool {
         return textResult(await audio.stop(companionId));
       });
     },
-  };
+  );
 }
 
 const EMIT_INPUT = obj({
@@ -816,24 +770,14 @@ const EMIT_INPUT = obj({
 });
 
 function emitTool(deps: ToolDeps): NativeTool {
-  return {
-    name: "emit",
-    description: "Emit a spoken line to a terminal.",
-    input: inputSchema(EMIT_INPUT),
-    output: OBJECT_OUTPUT,
-    options: LARK_TOOL_OPTIONS,
-    execute: async (input: unknown, context: { sessionID: string; signal: AbortSignal }) => {
-      const args = EMIT_INPUT.parse(input, "emit");
-      const event: EmitEvent = {};
-      if (args.to !== undefined) event.to = args.to;
-      if (args.say !== undefined) event.say = args.say;
-      if (event.say === undefined) {
-        throw new ToolInputError("emit needs say");
-      }
-      return deps.gate.mutate(context.sessionID, context.signal, () => {
-        deps.emit?.(event);
-        return textResult({ ok: true, ...event });
-      });
-    },
-  };
+  return defineTool("emit", "Emit a spoken line to a terminal.", EMIT_INPUT, (args, context) => {
+    const event: EmitEvent = {};
+    if (args.to !== undefined) event.to = args.to;
+    if (args.say !== undefined) event.say = args.say;
+    if (event.say === undefined) throw new ToolInputError("emit needs say");
+    return deps.gate.mutate(context.sessionID, context.signal, () => {
+      deps.emit?.(event);
+      return textResult({ ok: true, ...event });
+    });
+  });
 }

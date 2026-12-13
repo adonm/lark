@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { basename, join } from "node:path";
 import type { EdgeCaptureDone, EdgeCaptureProgress } from "./edge_client.ts";
 import { RemoteError } from "./remote.ts";
-import { errMessage } from "./util.ts";
+import { Notifier, errMessage, pad2 } from "./util.ts";
 
 export const CAPTURE_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 export const CAPTURE_MAX_BYTES = 1 << 30;
@@ -146,7 +146,7 @@ export class CaptureStore {
   readonly #done = new Map<string, CaptureDone>();
   readonly #recent = new Map<string, { name: string; seconds: number; path: string; error?: string; at: number }>();
   readonly #transcribing = new Set<string>();
-  readonly #subscribers = new Set<() => void>();
+  readonly #changes = new Notifier();
 
   constructor(options: CaptureStoreOptions) {
     this.#dir = join(options.dir);
@@ -164,26 +164,13 @@ export class CaptureStore {
     this.prune();
   }
 
-  get dir(): string {
-    return this.#dir;
-  }
-
   /** Capture progress/done changes for push-driven remote SSE. */
   subscribe(listener: () => void): () => void {
-    this.#subscribers.add(listener);
-    return () => {
-      this.#subscribers.delete(listener);
-    };
+    return this.#changes.subscribe(listener);
   }
 
   #notify(): void {
-    for (const listener of this.#subscribers) {
-      try {
-        listener();
-      } catch {
-        // A broken SSE client must not break the capture job.
-      }
-    }
+    this.#changes.notify();
   }
 
   prune(): number {
@@ -409,8 +396,7 @@ export class CaptureStore {
 }
 
 function uniqueCaptureName(companionId: string, at: Date, dir: string): string {
-  const pad = (value: number): string => String(value).padStart(2, "0");
-  const stamp = `${at.getUTCFullYear()}${pad(at.getUTCMonth() + 1)}${pad(at.getUTCDate())}-${pad(at.getUTCHours())}${pad(at.getUTCMinutes())}${pad(at.getUTCSeconds())}`;
+  const stamp = `${at.getUTCFullYear()}${pad2(at.getUTCMonth() + 1)}${pad2(at.getUTCDate())}-${pad2(at.getUTCHours())}${pad2(at.getUTCMinutes())}${pad2(at.getUTCSeconds())}`;
   const base = `capture-${companionId}-${stamp}`;
   for (let i = 1; ; i++) {
     const name = i === 1 ? base : `${base}-${i}`;

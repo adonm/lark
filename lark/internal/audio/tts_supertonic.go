@@ -96,47 +96,15 @@ func (s *Supertonic) generationConfig(voice Voice) sherpa_onnx.GenerationConfig 
 }
 
 func (s *Supertonic) Generate(text string, voice Voice, keepGoing func() bool) ([]float32, int) {
-	if s == nil {
-		return nil, 0
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.tts == nil {
-		return nil, 0
-	}
-	config := s.generationConfig(voice)
-	more := true
-	callback := func(_ []float32, _ float32) bool {
-		more = keepGoing()
-		return more
-	}
 	var samples []float32
-	for text = strings.TrimSpace(text); text != "" && more; text = strings.TrimSpace(text) {
-		var chunk string
-		chunk, text = splitSupertonicText(text)
-		if chunk == "" {
-			continue
-		}
-		audio := s.tts.GenerateWithConfig(chunk, &config, callback)
-		if !more {
-			break
-		}
-		if audio == nil || audio.SampleRate != SupertonicRate {
-			return nil, 0
-		}
-		if len(audio.Samples) == 0 {
-			continue
-		}
-		if samples == nil {
-			samples = audio.Samples
-		} else {
-			samples = append(samples, audio.Samples...)
-		}
-	}
-	if len(samples) == 0 {
+	rate, ok := s.GenerateStream(text, voice, keepGoing, func(chunk []float32) bool {
+		samples = append(samples, chunk...)
+		return true
+	})
+	if !ok || rate == 0 || len(samples) == 0 {
 		return nil, 0
 	}
-	return samples, SupertonicRate
+	return samples, rate
 }
 
 // GenerateStream synthesizes text and forwards each newly generated 44.1 kHz

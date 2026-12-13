@@ -52,6 +52,9 @@ static unsigned sample_cpu(uint64_t *uptime_us)
     return result;
 }
 
+#define TELEMETRY_LOAD(name, type, atype, fmt) \
+    .name = (type)atomic_load_explicit(&telemetry_io.name, memory_order_relaxed),
+
 telemetry_t telemetry_read(void)
 {
     uint64_t uptime_us;
@@ -64,21 +67,6 @@ telemetry_t telemetry_read(void)
         .uptime_s = uptime_us / 1000000,
         .wifi_rssi = esp_wifi_sta_get_ap_info(&ap) == ESP_OK ? ap.rssi : 0,
         .cpu_pct = cpu,
-        .last_frame_rev = atomic_load_explicit(&telemetry_io.last_frame_rev, memory_order_relaxed),
-        .display_flush_ms = atomic_load_explicit(&telemetry_io.display_flush_ms, memory_order_relaxed),
-        .input_drops = atomic_load_explicit(&telemetry_io.input_drops, memory_order_relaxed),
-        .audio_underruns = atomic_load_explicit(&telemetry_io.audio_underruns, memory_order_relaxed),
-        .audio_drops = atomic_load_explicit(&telemetry_io.audio_drops, memory_order_relaxed),
-        .rec_start_us = atomic_load_explicit(&telemetry_io.rec_start_us, memory_order_relaxed),
-        .tts_first_us = atomic_load_explicit(&telemetry_io.tts_first_us, memory_order_relaxed),
-        .tts_gap_ms = atomic_load_explicit(&telemetry_io.tts_gap_ms, memory_order_relaxed),
-        .ptr_send_us = atomic_load_explicit(&telemetry_io.ptr_send_us, memory_order_relaxed),
-        .frame_flush_us = atomic_load_explicit(&telemetry_io.frame_flush_us, memory_order_relaxed),
-        .tts_rms = atomic_load_explicit(&telemetry_io.tts_rms, memory_order_relaxed),
-        .tts_samples = atomic_load_explicit(&telemetry_io.tts_samples, memory_order_relaxed),
-        .wifi_disconnects = atomic_load_explicit(&telemetry_io.wifi_disconnects, memory_order_relaxed),
-        .reconnects = atomic_load_explicit(&telemetry_io.reconnects, memory_order_relaxed),
-        .last_wifi_reason = atomic_load_explicit(&telemetry_io.last_wifi_reason, memory_order_relaxed),
-        .last_net_errno = atomic_load_explicit(&telemetry_io.last_net_errno, memory_order_relaxed),
+        TELEMETRY_IO_FIELDS(TELEMETRY_LOAD)
     };
 }

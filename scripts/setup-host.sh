@@ -40,7 +40,7 @@ done
 if ! "$models_only"; then
     # shellcheck source=scripts/go-bin.sh
     source "$REPO_DIR/scripts/go-bin.sh"
-    GO_BIN=$(resolve_go)
+    resolve_go >/dev/null
     for cmd in gcc c++ cmake glslc ninja node npm python3 systemctl ffmpeg; do
         command -v "$cmd" >/dev/null || { echo "Install $cmd before running setup." >&2; exit 1; }
     done
@@ -132,7 +132,7 @@ fi
 
 install_deltachat_rpc() (
     local version=v2.69.0
-    local bin_dir="$data/bin" dest="$data/bin/deltachat-rpc-server" arch checksum url staged
+    local bin_dir="$data/bin" dest="$data/bin/deltachat-rpc-server" arch checksum url
     case $(uname -m) in
         x86_64)
             arch=x86_64-linux
@@ -147,32 +147,26 @@ install_deltachat_rpc() (
         return 0
     fi
     install -d -m 700 -- "$bin_dir"
-    staged=$(mktemp "$bin_dir/.dc-rpc.XXXXXXXX")
-    trap 'rm -f -- "$staged"' EXIT
     url="https://github.com/chatmail/core/releases/download/$version/deltachat-rpc-server-$arch"
-    curl --fail --silent --show-error --location --output "$staged" "$url"
-    if ! verify_sha256 "$checksum" "$staged"; then
+    if ! download_verified "$url" "$dest" "$checksum"; then
         printf 'deltachat-rpc-server failed SHA-256 verification.\n' >&2
         return 1
     fi
-    chmod 700 -- "$staged"
-    mv -fT -- "$staged" "$dest"
+    chmod 700 -- "$dest"
 )
 install_deltachat_rpc
 
 lark_bin="$data/lark-edge"
 library_bin="$data/lark-library"
-ops_bin="$data/lark-ops"
 build_tmp=$(mktemp "$lark_bin.XXXXXXXX")
 library_tmp=$(mktemp "$library_bin.XXXXXXXX")
-ops_tmp=$(mktemp "$ops_bin.XXXXXXXX")
-trap 'rm -f -- "$build_tmp" "$library_tmp" "$ops_tmp"' EXIT
+trap 'rm -f -- "$build_tmp" "$library_tmp"' EXIT
 # shellcheck source=scripts/build-lark.sh
 source "$REPO_DIR/scripts/build-lark.sh"
-lark_build "$build_tmp" "$library_tmp" "$ops_tmp"
+lark_build "$build_tmp" "$library_tmp"
 mv -f -- "$build_tmp" "$lark_bin"
 mv -f -- "$library_tmp" "$library_bin"
-mv -f -- "$ops_tmp" "$ops_bin"
+rm -f -- "$data/lark-ops"
 trap - EXIT
 
 (cd "$REPO_DIR/brain" && npm ci --no-audit --no-fund)

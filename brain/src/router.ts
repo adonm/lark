@@ -23,8 +23,8 @@ import type { SpeculationHandle, TurnDelta, TurnResult } from "./opencode.ts";
 import type { Timer } from "./timers.ts";
 import type { PortraitManager } from "./portraits.ts";
 import { sanitizeSpeech } from "./speech.ts";
-import { NOT_CAUGHT_LINE, statusOf, type TerminalState } from "./router_internal.ts";
-import { errMessage } from "./util.ts";
+import { NOT_CAUGHT_LINE, abortTerminal, statusOf, type TerminalState } from "./router_internal.ts";
+import { Notifier, errMessage } from "./util.ts";
 import * as ui from "./router_ui.ts";
 import * as voice from "./router_voice.ts";
 
@@ -41,8 +41,6 @@ const PORTRAIT_PATH = "/remote/api/portrait";
 
 export interface TurnBrain {
   createSession(companion: { id: string; name: string; personality: string }): Promise<string>;
-  /** False when a stored session disappeared with an old OpenCode store. */
-  sessionExists(sessionID: string): Promise<boolean>;
   /** Re-attach the companion instruction to a persisted session. */
   setCompanion(sessionID: string, companion: { id: string; name: string; personality: string }): Promise<void>;
   runTurn(input: { sessionID: string; text: string }, signal?: AbortSignal): AsyncGenerator<TurnDelta, TurnResult>;
@@ -59,8 +57,6 @@ export interface RouterEdge {
   chime(terminalId: string, kind: string): void;
   power(terminalId: string, brightness: number): void;
   volume(terminalId: string, level: number): void;
-  recStart(terminalId: string): Promise<void>;
-  recCancel(terminalId: string): Promise<void>;
   previewVoice(terminalId: string, voice: string): void;
   metronome(terminalId: string, bpm: number, beats: number, durationS: number): Promise<number>;
   playTune(terminalId: string, tempo: number, style: string, notes: TuneNote[]): Promise<number>;
@@ -131,9 +127,8 @@ export interface RouterOptions {
   db: LarkDb;
   edge: RouterEdge;
   brain: TurnBrain;
-  dataDir: string;
   dc?: RouterDc;
-  portraits?: Pick<PortraitManager, "request" | "dirFor" | "available">;
+  portraits?: Pick<PortraitManager, "request" | "dirFor">;
   identifySong?: (wavPath: string) => Promise<SongMatch>;
   now?: () => number;
   log?: (line: string) => void;
@@ -143,9 +138,7 @@ export class Router {
   readonly #db: LarkDb;
   readonly #edge: RouterEdge;
   readonly #brain: TurnBrain;
-  readonly #dc: RouterDc | undefined;
   readonly #portraits: RouterOptions["portraits"];
-  readonly #identify: RouterOptions["identifySong"];
   readonly #now: () => number;
   readonly #log: (line: string) => void;
   readonly #terminals = new Map<string, TerminalState>();
@@ -154,9 +147,8 @@ export class Router {
   // so remote snapshots must not re-read or re-parse them on every event.
   readonly #portraitCache = new Map<string, boolean>();
   readonly #storyCache = new Map<string, { updatedAt: number; story: Story }>();
-  readonly #subscribers = new Set<() => void>();
-  readonly #ui: ui.UiContext;
-  readonly #voice: voice.VoiceContext;
+  readonly #changes = new Notifier();
+  readonly #ctx: ui.UiContext & voice.VoiceContext;
   #streamSeq = 0;
   #timerTick: ReturnType<typeof setInterval> | undefined;
   #closed = false;
@@ -165,41 +157,29 @@ export class Router {
     this.#db = options.db;
     this.#edge = options.edge;
     this.#brain = options.brain;
-    this.#dc = options.dc;
     this.#portraits = options.portraits;
-    this.#identify = options.identifySong;
     this.#now = options.now ?? (() => Date.now());
     this.#log = options.log ?? (() => undefined);
-    this.#ui = {
-      db: this.#db,
-      edge: this.#edge,
-      dc: this.#dc,
-      portraits: this.#portraits,
-      terminals: () => this.#terminals.values(),
-      now: this.#now,
-      log: this.#log,
-      notify: () => this.#notifyStateChange(),
-      clearPortraitCache: () => this.#portraitCache.clear(),
-      storySummaries: (companionId) => this.storySummaries(companionId),
-      parseStory: (row) => this.#parseStory(row),
-      nextStream: () => ++this.#streamSeq,
-    };
-    this.#voice = {
+    this.#ctx = {
       db: this.#db,
       edge: this.#edge,
       brain: this.#brain,
-      dc: this.#dc,
-      identifySong: this.#identify,
+      dc: options.dc,
+      portraits: this.#portraits,
+      identifySong: options.identifySong,
       terminals: () => this.#terminals.values(),
       terminal: (terminalId) => this.#terminals.get(terminalId),
       onlineTerminals: (companionId) => this.onlineTerminals(companionId),
       now: this.#now,
       log: this.#log,
-      notify: () => this.#notifyStateChange(),
+      notify: () => this.#changes.notify(),
       closed: () => this.#closed,
-      renderHome: (state, status, caption) => ui.renderHome(this.#ui, state, status, caption),
-      spokenStoryChoice: (state, transcript) => ui.spokenStoryChoice(this.#ui, state, transcript),
-      speakStoryPassage: (state) => ui.speakStoryPassage(this.#ui, state),
+      clearPortraitCache: () => this.#portraitCache.clear(),
+      storySummaries: (companionId) => this.storySummaries(companionId),
+      parseStory: (row) => this.#parseStory(row),
+      renderHome: (state, status, caption) => ui.renderHome(this.#ctx, state, status, caption),
+      spokenStoryChoice: (state, transcript) => ui.spokenStoryChoice(this.#ctx, state, transcript),
+      speakStoryPassage: (state) => ui.speakStoryPassage(this.#ctx, state),
       setVolume: (terminalId, level) => this.setVolume(terminalId, level),
       nextStream: () => ++this.#streamSeq,
     };
@@ -229,14 +209,14 @@ export class Router {
       void this.#pointer(event).catch((error: unknown) => this.#log(`pointer: ${String(error)}`));
     });
     this.#edge.on("turn.speculate", (event) => {
-      void voice.speculate(this.#voice, event).catch((error: unknown) => this.#log(`speculate: ${String(error)}`));
+      void voice.speculate(this.#ctx, event).catch((error: unknown) => this.#log(`speculate: ${String(error)}`));
     });
     this.#edge.on("turn.commit", (event) => {
-      void voice.commit(this.#voice, event).catch((error: unknown) => this.#log(`commit: ${String(error)}`));
+      void voice.commit(this.#ctx, event).catch((error: unknown) => this.#log(`commit: ${String(error)}`));
     });
-    this.#edge.on("turn.cancel", (event) => void voice.cancel(this.#voice, event.terminal_id, event.reason));
+    this.#edge.on("turn.cancel", (event) => void voice.cancel(this.#ctx, event.terminal_id, event.reason));
     this.#edge.on("turn.not_caught", (event) => void this.speakPhrase(event.terminal_id, NOT_CAUGHT_LINE));
-    this.#edge.on("playback.done", (event) => void voice.playbackDone(this.#voice, event));
+    this.#edge.on("playback.done", (event) => void voice.playbackDone(this.#ctx, event));
   }
 
   get models(): Map<string, string> {
@@ -245,20 +225,7 @@ export class Router {
 
   /** Listen for state mutations; HTTP coalesces bursts into one SSE event. */
   subscribe(listener: () => void): () => void {
-    this.#subscribers.add(listener);
-    return () => {
-      this.#subscribers.delete(listener);
-    };
-  }
-
-  #notifyStateChange(): void {
-    for (const listener of this.#subscribers) {
-      try {
-        listener();
-      } catch {
-        // A broken subscriber must not break the mutation that notified it.
-      }
-    }
+    return this.#changes.subscribe(listener);
   }
 
   async close(): Promise<void> {
@@ -267,12 +234,8 @@ export class Router {
       clearInterval(this.#timerTick);
       this.#timerTick = undefined;
     }
-    this.#subscribers.clear();
-    for (const terminal of this.#terminals.values()) {
-      terminal.speculation?.handle.abort();
-      terminal.turn?.abort();
-      terminal.identifyAbort?.abort();
-    }
+    this.#changes.clear();
+    for (const terminal of this.#terminals.values()) abortTerminal(terminal);
     this.#terminals.clear();
   }
 
@@ -473,12 +436,7 @@ export class Router {
     const companionId = this.#terminalCompanion(info.terminal_id);
     if (companionId === undefined) return;
     const previous = this.#terminals.get(info.terminal_id);
-    if (previous !== undefined) {
-      previous.specSeq++;
-      previous.speculation?.handle.abort();
-      previous.turn?.abort();
-      previous.identifyAbort?.abort();
-    }
+    if (previous !== undefined) abortTerminal(previous);
     const state: TerminalState = {
       id: info.terminal_id,
       companionId,
@@ -506,22 +464,22 @@ export class Router {
     const savedVolume = this.#db.getTerminalVolume(info.terminal_id);
     this.#db.setTerminalVolume(info.terminal_id, savedVolume);
     this.#edge.volume(info.terminal_id, savedVolume);
-    await ui.renderHome(this.#ui, state, "idle");
-    this.#notifyStateChange();
+    await ui.renderHome(this.#ctx, state, "idle");
+    this.#changes.notify();
   }
 
   async attachTerminal(terminalId: string, companionId: string): Promise<void> {
     const state = this.#terminals.get(terminalId);
     if (state === undefined) {
-      this.#notifyStateChange();
+      this.#changes.notify();
       return;
     }
     state.companionId = companionId;
     state.drawer = "";
     state.story = undefined;
     state.reply = undefined;
-    await ui.renderHome(this.#ui, state, statusOf(state));
-    this.#notifyStateChange();
+    await ui.renderHome(this.#ctx, state, statusOf(state));
+    this.#changes.notify();
   }
 
   detachTerminal(terminalId: string): void {
@@ -531,28 +489,22 @@ export class Router {
       if (fallback !== undefined) state.companionId = fallback;
       state.reply = undefined;
     }
-    this.#notifyStateChange();
+    this.#changes.notify();
   }
 
   removeTerminal(terminalId: string): void {
     const state = this.#terminals.get(terminalId);
     if (state !== undefined) {
-      state.specSeq++;
-      state.speculation?.handle.abort();
-      state.turn?.abort();
-      state.identifyAbort?.abort();
+      abortTerminal(state);
       this.#terminals.delete(terminalId);
     }
-    this.#notifyStateChange();
+    this.#changes.notify();
   }
 
   async #disconnected(terminalId: string): Promise<void> {
     const state = this.#terminals.get(terminalId);
     if (state !== undefined) {
-      state.specSeq++;
-      state.speculation?.handle.abort();
-      state.turn?.abort();
-      state.identifyAbort?.abort();
+      abortTerminal(state);
       const existing = this.#db.getTerminal(state.id);
       this.#db.upsertTerminal({
         id: state.id,
@@ -565,21 +517,21 @@ export class Router {
       });
     }
     this.#terminals.delete(terminalId);
-    this.#notifyStateChange();
+    this.#changes.notify();
   }
 
   #telemetry(event: EdgeTelemetry): void {
     const state = this.#terminals.get(event.terminal_id);
     if (state !== undefined) {
       state.telemetry = event;
-      this.#notifyStateChange();
+      this.#changes.notify();
     }
   }
 
   async #pointer(event: EdgePointer): Promise<void> {
     const state = this.#terminals.get(event.terminal_id);
     if (state === undefined) return;
-    await ui.handlePointer(this.#ui, state, event.action, event.value);
+    await ui.handlePointer(this.#ctx, state, event.action, event.value);
   }
 
   async refreshCompanion(companionId: string): Promise<void> {
@@ -599,13 +551,13 @@ export class Router {
         }
       }
     }
-    await ui.refreshCompanion(this.#ui, companionId);
+    await ui.refreshCompanion(this.#ctx, companionId);
   }
 
   // ---- stories ------------------------------------------------------------
 
   async openStory(companionId: string, storyId: string, restart: boolean, readAloud = false): Promise<void> {
-    await ui.openStory(this.#ui, companionId, storyId, restart, readAloud);
+    await ui.openStory(this.#ctx, companionId, storyId, restart, readAloud);
   }
 
   async restartStory(companionId: string, storyId: string, readAloud = false): Promise<void> {
@@ -615,7 +567,7 @@ export class Router {
   // ---- music and song identification --------------------------------------
 
   async audioMetronome(companionId: string, bpm: number, beats: number, durationS: number): Promise<Record<string, unknown>> {
-    return await voice.audioMetronome(this.#voice, companionId, bpm, beats, durationS);
+    return await voice.audioMetronome(this.#ctx, companionId, bpm, beats, durationS);
   }
 
   async audioTune(
@@ -625,7 +577,7 @@ export class Router {
     notes: TuneNote[],
     title?: string,
   ): Promise<Record<string, unknown>> {
-    return await voice.audioTune(this.#voice, companionId, tempo, style, notes, title);
+    return await voice.audioTune(this.#ctx, companionId, tempo, style, notes, title);
   }
 
   async audioAmbient(
@@ -634,44 +586,44 @@ export class Router {
     durationS: number,
     sleepDim = false,
   ): Promise<Record<string, unknown>> {
-    return await voice.audioAmbient(this.#voice, companionId, kind, durationS, sleepDim);
+    return await voice.audioAmbient(this.#ctx, companionId, kind, durationS, sleepDim);
   }
 
   async broadcast(text: string): Promise<{ count: number; companions: string[] }> {
-    return await voice.broadcast(this.#voice, text);
+    return await voice.broadcast(this.#ctx, text);
   }
 
   async relayWav(fromCompanionId: string, wavPath: string, to?: string): Promise<{ count: number; terminals: string[] }> {
-    return await voice.relayWav(this.#voice, fromCompanionId, wavPath, to);
+    return await voice.relayWav(this.#ctx, fromCompanionId, wavPath, to);
   }
 
   async audioIdentify(companionId: string, seconds: number): Promise<SongMatch & Record<string, unknown>> {
-    return await voice.audioIdentify(this.#voice, companionId, seconds);
+    return await voice.audioIdentify(this.#ctx, companionId, seconds);
   }
 
   async audioStop(companionId: string): Promise<Record<string, unknown>> {
-    return await voice.audioStop(this.#voice, companionId);
+    return await voice.audioStop(this.#ctx, companionId);
   }
 
   // ---- shared commands ----------------------------------------------------
 
   async sayNow(companionId: string, text: string): Promise<boolean> {
-    return await voice.sayNow(this.#voice, companionId, text);
+    return await voice.sayNow(this.#ctx, companionId, text);
   }
 
   async speakPhrase(terminalId: string, text: string): Promise<void> {
-    await voice.speakPhrase(this.#voice, terminalId, text);
+    await voice.speakPhrase(this.#ctx, terminalId, text);
   }
 
   async wakeTimer(timer: Timer): Promise<void> {
-    await voice.wakeTimer(this.#voice, timer);
+    await voice.wakeTimer(this.#ctx, timer);
   }
 
   setVolume(terminalId: string, level: number): void {
     const clamped = Math.max(0, Math.min(100, Math.round(level)));
     this.#db.setTerminalVolume(terminalId, clamped);
     this.#edge.volume(terminalId, clamped);
-    this.#notifyStateChange();
+    this.#changes.notify();
   }
 
   /** Redraw idle Home screens whose active timer countdown caption changed. */
@@ -683,8 +635,8 @@ export class Router {
       if (timers.length > 0) hasActiveTimer = true;
       if (state.drawer !== "" || statusOf(state) !== "idle") continue;
       const prev = state.caption;
-      await ui.renderHome(this.#ui, state, "idle");
-      if (state.caption !== prev) this.#notifyStateChange();
+      await ui.renderHome(this.#ctx, state, "idle");
+      if (state.caption !== prev) this.#changes.notify();
     }
     if (hasActiveTimer && this.#timerTick === undefined && !this.#closed) {
       this.#timerTick = setInterval(() => {
@@ -698,11 +650,11 @@ export class Router {
   }
 
   async setVoice(companionId: string, voiceId: string, preview: boolean): Promise<void> {
-    await ui.setVoice(this.#ui, companionId, voiceId, preview);
+    await ui.setVoice(this.#ctx, companionId, voiceId, preview);
   }
 
   async notifyDcTurn(turn: DcPeerTurn & { accountId?: number; chatId?: number }): Promise<string | undefined> {
-    return await voice.notifyDcTurn(this.#voice, turn);
+    return await voice.notifyDcTurn(this.#ctx, turn);
   }
 
   history(companionId: string, channel: "all" | "in_person" | "deltachat", contact: string, q: string, limit: number, cursor?: { beforeTs: number; beforeId: string }): { items: Array<Record<string, unknown>>; has_more: boolean; next_cursor?: string } {

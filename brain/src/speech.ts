@@ -23,10 +23,6 @@ export class DeltaCapture {
   readonly #buffer: string[] = [];
   #sink: Sink | undefined;
 
-  get buffered(): string {
-    return this.#buffer.join("");
-  }
-
   push(text: string): void {
     if (this.#sink === undefined) {
       this.#buffer.push(text);
@@ -113,15 +109,9 @@ export class SpeechStream implements Sink {
   async end(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    const rest = sanitizeSpeech(this.#buffer.trim());
+    const rest = this.#buffer.trim();
     this.#buffer = "";
-    if (rest !== "") await this.#chain.then(async () => {
-      if (!this.#started) {
-        await this.#edge.speakStart(this.#terminalId, this.#streamId, this.#voice);
-        this.#started = true;
-      }
-      this.#edge.speakChunk(this.#terminalId, this.#streamId, rest);
-    });
+    if (rest !== "") this.#chunk(rest);
     await this.#chain;
     if (this.#started) this.#edge.speakEnd(this.#terminalId, this.#streamId);
   }

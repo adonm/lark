@@ -11,8 +11,6 @@ import (
 	"path/filepath"
 )
 
-// ---- Downloader and index builder ----
-
 func RunCLI(ctx context.Context, args []string, out, errOut io.Writer) error {
 	flags := flag.NewFlagSet("library", flag.ContinueOnError)
 	flags.SetOutput(errOut)
@@ -29,45 +27,40 @@ func RunCLI(ctx context.Context, args []string, out, errOut io.Writer) error {
 	if dir == "" {
 		return errors.New("cannot resolve the library directory")
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "raw"), 0o700); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Join(dir, "books"), 0o700); err != nil {
-		return err
+	for _, sub := range []string{"raw", "books"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			return err
+		}
 	}
 	if !*download && !*build {
 		return errors.New("expected --download or --build")
 	}
+	targets := []string{*source}
+	if *source == "all" {
+		targets = []string{"enwiki", "simple", "gutenberg"}
+	}
 	if *download {
-		if *source == "all" || *source == "enwiki" {
-			if err := downloadWikipedia(ctx, dir, "enwiki", out); err != nil {
-				return err
+		for _, src := range targets {
+			var err error
+			if src == "gutenberg" {
+				err = downloadGutenberg(ctx, dir, *limit, *jobs, out)
+			} else if src == "enwiki" || src == "simple" {
+				err = downloadWikipedia(ctx, dir, src, out)
 			}
-		}
-		if *source == "all" || *source == "simple" {
-			if err := downloadWikipedia(ctx, dir, "simple", out); err != nil {
-				return err
-			}
-		}
-		if *source == "all" || *source == "gutenberg" {
-			if err := downloadGutenberg(ctx, dir, *limit, *jobs, out); err != nil {
+			if err != nil {
 				return err
 			}
 		}
 	}
 	if *build {
-		if *source == "all" || *source == "enwiki" {
-			if err := buildWikipedia(ctx, dir, "enwiki", *force, out); err != nil {
-				return err
+		for _, src := range targets {
+			var err error
+			if src == "gutenberg" {
+				err = buildGutenberg(ctx, dir, *force, out)
+			} else if src == "enwiki" || src == "simple" {
+				err = buildWikipedia(ctx, dir, src, *force, out)
 			}
-		}
-		if *source == "all" || *source == "simple" {
-			if err := buildWikipedia(ctx, dir, "simple", *force, out); err != nil {
-				return err
-			}
-		}
-		if *source == "all" || *source == "gutenberg" {
-			if err := buildGutenberg(ctx, dir, *force, out); err != nil {
+			if err != nil {
 				return err
 			}
 		}

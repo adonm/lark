@@ -145,9 +145,8 @@ func (c *captureState) getSlot() []byte {
 	}
 }
 
-func (t *Terminal) beginCapture() {
+func (t *Terminal) openCapture(c *captureState) {
 	t.stopCapture()
-	c := newCapture(t, endpointLimit)
 	c.session = uint16(t.nextTurn())
 	var flags uint8
 	if t.info.caps&proto.CapEdgeEndpoint != 0 {
@@ -158,6 +157,10 @@ func (t *Terminal) beginCapture() {
 	t.capture.pending.Store(c)
 	t.screen.mode = modeRecording
 	go c.run()
+}
+
+func (t *Terminal) beginCapture() {
+	t.openCapture(newCapture(t, endpointLimit))
 }
 
 func (t *Terminal) ingestRTP(pcm []byte, at time.Time) {
@@ -276,6 +279,19 @@ func (c *captureState) run() {
 		return u.policy.classify(at, endpointCap, c.limit, prob)
 	}
 
+	finishIfStopped := func(at time.Duration) bool {
+		d := classify(at)
+		if !d.stops() {
+			return false
+		}
+		if d.discards() {
+			c.emitCancel(specSeq, "noise")
+		} else {
+			c.commit(u, probeText, probeText != "" && probeAt >= u.policy.lastVoicedAt, speechAt, specSeq, specCount)
+		}
+		return true
+	}
+
 	poll := time.NewTimer(endpointFrame)
 	defer poll.Stop()
 	for {
@@ -293,7 +309,7 @@ func (c *captureState) run() {
 			case cancelSupersede:
 				return
 			default:
-				c.commit(u, probeText, probeText != "" && probeAt >= u.policy.lastVoicedAt, speechAt, specSeq, specLive, specCount)
+				c.commit(u, probeText, probeText != "" && probeAt >= u.policy.lastVoicedAt, speechAt, specSeq, specCount)
 				return
 			}
 		case result := <-smartRes:
@@ -306,7 +322,7 @@ func (c *captureState) run() {
 				break
 			}
 			probeAt, probeText = result.at, result.text
-			u.policy.observeProgress(result.at, result.text)
+			u.policy.observeProgress(result.text)
 			at := u.clock()
 			if !specLive && u.policy.voiced && !u.policy.inVoice && at-u.policy.lastVoicedAt >= endpointSpecQuiet {
 				specSeq = c.t.nextTurn()
@@ -349,22 +365,11 @@ func (c *captureState) run() {
 				c.emitCancel(specSeq, "speech")
 				specLive = false
 			}
-			if d := classify(at); d.stops() {
-				if d.discards() {
-					c.emitCancel(specSeq, "noise")
-				} else {
-					c.commit(u, probeText, probeText != "" && probeAt >= u.policy.lastVoicedAt, speechAt, specSeq, specLive, specCount)
-				}
+			if finishIfStopped(at) {
 				return
 			}
 			lastTick = pkt.at
 		case <-poll.C:
-			if !poll.Stop() {
-				select {
-				case <-poll.C:
-				default:
-				}
-			}
 			poll.Reset(endpointFrame)
 			if len(c.packets) > 0 {
 				continue
@@ -383,12 +388,7 @@ func (c *captureState) run() {
 			if u.policy.inVoice && at-u.policy.lastVoicedAt >= endpointFrame {
 				u.policy.inVoice = false
 			}
-			if d := classify(at); d.stops() {
-				if d.discards() {
-					c.emitCancel(specSeq, "noise")
-				} else {
-					c.commit(u, probeText, probeText != "" && probeAt >= u.policy.lastVoicedAt, speechAt, specSeq, specLive, specCount)
-				}
+			if finishIfStopped(at) {
 				return
 			}
 		}
@@ -403,7 +403,7 @@ func (c *captureState) transcribeCommit(u *utterance) string {
 	return text
 }
 
-func (c *captureState) commit(u *utterance, cached string, reuse bool, speechAt time.Time, seq uint64, spec bool, specs int) {
+func (c *captureState) commit(u *utterance, cached string, reuse bool, speechAt time.Time, seq uint64, specs int) {
 	text := cached
 	var stt time.Duration
 	if !reuse || text == "" {
@@ -417,11 +417,10 @@ func (c *captureState) commit(u *utterance, cached string, reuse bool, speechAt 
 		}
 		return
 	}
-	c.commitText(text, u, speechAt, seq, spec, specs, stt)
+	c.commitText(text, u, speechAt, seq, specs, stt)
 }
 
-func (c *captureState) commitText(text string, u *utterance, speechAt time.Time, seq uint64, spec bool, specs int, stt time.Duration) {
-	_ = spec
+func (c *captureState) commitText(text string, u *utterance, speechAt time.Time, seq uint64, specs int, stt time.Duration) {
 	if isFillerTranscript(text) {
 		c.t.deps.e.emit("turn.not_caught", map[string]any{"terminal_id": c.t.info.id})
 		return
@@ -466,12 +465,7 @@ func (t *Terminal) stopCapture() {
 		case <-timer.C:
 		case <-t.life.done:
 		}
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
+		timer.Stop()
 	}
 	// The board clears `recording` only after its audio task exits and reports
 	// MsgRecEnd; a RecOpStart that lands earlier is rejected (REJECT_RECORD).
@@ -532,15 +526,11 @@ func (t *Terminal) awaitBoardRecEnd() {
 		timer := time.NewTimer(wait)
 		select {
 		case <-ch:
-			if !timer.Stop() {
-				<-timer.C
-			}
+			timer.Stop()
 		case <-timer.C:
 			return
 		case <-t.life.done:
-			if !timer.Stop() {
-				<-timer.C
-			}
+			timer.Stop()
 			return
 		}
 	}
@@ -687,20 +677,10 @@ func (t *Terminal) recEndEvent(m proto.ProtoRecEnd) {
 }
 
 func (t *Terminal) startDeviceCapture(cmd *ipcCommand) {
-	t.stopCapture()
 	c := newCapture(t, time.Duration(cmd.Seconds)*time.Second)
 	c.device = true
 	c.captureID = cmd.CaptureID
 	c.outPath = cmd.OutPath
 	c.seconds = cmd.Seconds
-	c.session = uint16(t.nextTurn())
-	var flags uint8
-	if t.info.caps&proto.CapEdgeEndpoint != 0 {
-		flags |= proto.RecTargetEdgeE
-	}
-	t.ctrl(proto.MsgRecCtrl, proto.ProtoRecCtrl{Op: proto.RecOpStart, Flags: flags, Session: c.session}.Encode())
-	t.capture.active.Store(c)
-	t.capture.pending.Store(c)
-	t.screen.mode = modeRecording
-	go c.run()
+	t.openCapture(c)
 }

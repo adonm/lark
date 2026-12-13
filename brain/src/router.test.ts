@@ -82,10 +82,9 @@ function harness(options: {
     db,
     edge,
     brain,
-    dataDir: dir,
     dc,
     ...(options.identifySong === undefined ? {} : { identifySong: options.identifySong }),
-    ...(options.portrait === undefined ? {} : { portraits: { dirFor: (portraitId: string) => join(dir, "portraits", portraitId), request: async () => options.portrait ?? "", available: true } }),
+    ...(options.portrait === undefined ? {} : { portraits: { dirFor: (portraitId: string) => join(dir, "portraits", portraitId), request: async () => options.portrait ?? "" } }),
     now: () => now.value,
     log: () => undefined,
   });
@@ -165,9 +164,6 @@ test("a committed turn streams speech and speculation is promoted", async () => 
 
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "listen", value: "" });
   await settle();
-  // The edge opens the tap-to-talk capture itself; the brain only mirrors the
-  // recording state for the Cancel/Send UI.
-  assert.equal(h.edge.recStarts.length, 0);
   assert.equal(h.edge.lastScreen()?.status, "recording");
 
   h.edge.emit("turn.speculate", {
@@ -276,7 +272,6 @@ test("a stale stored session binding is replaced", async () => {
   assert.deepEqual(h.brain.sessions, [{ id: "greg", name: "Greg", personality: "dry" }]);
   assert.equal(h.db.getSession("greg"), undefined, "the stale row is dropped");
   assert.equal(h.brain.inputs.at(-1)?.sessionID, "sess-greg");
-  assert.equal(h.brain.sessionExistsCalls, 0, "turns must not pre-probe the session RPC");
   assert.match(h.edge.spoken.map((chunk) => chunk.text).join(" "), /Fresh session/);
 });
 
@@ -293,7 +288,6 @@ test("a healthy stored session is trusted without a per-turn probe", async () =>
     audio_ms: 500,
   });
   await settle(20);
-  assert.equal(h.brain.sessionExistsCalls, 0);
   assert.deepEqual(h.brain.sessions, []);
   assert.equal(h.brain.inputs.at(-1)?.sessionID, "ses_live");
   assert.match(h.edge.spoken.map((chunk) => chunk.text).join(" "), /Reused session/);

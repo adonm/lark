@@ -116,7 +116,7 @@ func TestBuildWikipediaCleansBuildingTempOnCancel(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for cancelled context")
 	}
-	tmp := filepath.Join(dir, sources["simple"].db+".building")
+	tmp := filepath.Join(dir, sources["simple"]+".building")
 	if _, statErr := os.Stat(tmp); !os.IsNotExist(statErr) {
 		t.Fatalf(".building temp file survived cancelled build: %v", statErr)
 	}

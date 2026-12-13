@@ -376,7 +376,7 @@ const edgeBrainHost = host<EdgeBrainApp, EdgeAction, Record<string, unknown>, Ed
 
     const edge = new EdgeClient({ socketPath: sock, minBackoffMs: 40, maxBackoffMs: 150 });
     const brain = new FakeBrain();
-    const router = new Router({ db, edge, brain, dataDir: dir, log: () => undefined });
+    const router = new Router({ db, edge, brain, log: () => undefined });
     const captures = new CaptureStore({
       dir: join(dir, "captures"),
       edge,

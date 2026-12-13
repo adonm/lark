@@ -16,15 +16,10 @@ const (
 	userAgent     = "LarkLibrary/1.0 (local companion reader)"
 )
 
-type source struct {
-	name string
-	db   string
-}
-
-var sources = map[string]source{
-	"simple":    {name: "simple", db: "simple.db"},
-	"enwiki":    {name: "enwiki", db: "enwiki.db"},
-	"gutenberg": {name: "gutenberg", db: "gutenberg.db"},
+var sources = map[string]string{
+	"simple":    "simple.db",
+	"enwiki":    "enwiki.db",
+	"gutenberg": "gutenberg.db",
 }
 
 // DefaultDir is $XDG_DATA_HOME/lark/library.
