@@ -13,7 +13,7 @@ export const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS stories (id TEXT PRIMARY KEY, title TEXT NOT NULL, twee TEXT NOT NULL, author TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, passages INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS story_progress (companion_id TEXT NOT NULL, story_id TEXT NOT NULL, passage TEXT NOT NULL, page INTEGER NOT NULL DEFAULT 0, flags_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL, PRIMARY KEY (companion_id, story_id))`,
   `CREATE INDEX IF NOT EXISTS story_progress_story ON story_progress (story_id)`,
-  `CREATE TABLE IF NOT EXISTS timers (id TEXT PRIMARY KEY, companion_id TEXT NOT NULL, label TEXT NOT NULL, say TEXT NOT NULL, chime TEXT NOT NULL, wake_agent INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, fire_at TEXT NOT NULL, notes_json TEXT NOT NULL DEFAULT '[]')`,
+  `CREATE TABLE IF NOT EXISTS timers (id TEXT PRIMARY KEY, companion_id TEXT NOT NULL, label TEXT NOT NULL, say TEXT NOT NULL, chime TEXT NOT NULL, wake_agent INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, fire_at TEXT NOT NULL, notes_json TEXT NOT NULL DEFAULT '[]', recur TEXT NOT NULL DEFAULT '')`,
 ] as const;
 
 export const SCHEMA_TABLES = [
@@ -189,6 +189,7 @@ export interface TimerRow {
   createdAt: string;
   fireAt: string;
   notes: string[];
+  recur: string;
 }
 
 export interface TimerInsert {
@@ -201,6 +202,7 @@ export interface TimerInsert {
   createdAt: string;
   fireAt: string;
   notes: string[];
+  recur?: string;
 }
 
 interface CompanionSqlRow {
@@ -227,6 +229,7 @@ interface TimerSqlRow {
   created_at: string;
   fire_at: string;
   notes_json: string;
+  recur?: string;
 }
 
 function flag(value: boolean | undefined, fallback = false): boolean {
@@ -275,6 +278,7 @@ function timerFrom(row: TimerSqlRow): TimerRow {
     createdAt: row.created_at,
     fireAt: row.fire_at,
     notes,
+    recur: row.recur ?? "",
   };
 }
 
@@ -371,6 +375,10 @@ export class LarkDb {
     this.#db.exec("PRAGMA foreign_keys = ON");
     this.#db.exec("PRAGMA temp_store = MEMORY");
     for (const statement of SCHEMA_STATEMENTS) this.#db.exec(statement);
+    const timerCols = this.#db.prepare(`PRAGMA table_info(timers)`).all() as Array<{ name: string }>;
+    if (!timerCols.some((c) => c.name === "recur")) {
+      this.#db.exec(`ALTER TABLE timers ADD COLUMN recur TEXT NOT NULL DEFAULT ''`);
+    }
   }
 
   #stmt(sql: string): StatementSync {
@@ -916,8 +924,8 @@ export class LarkDb {
 
   insertTimer(timer: TimerInsert): void {
     this.#stmt(
-        `INSERT INTO timers (id, companion_id, label, say, chime, wake_agent, created_at, fire_at, notes_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO timers (id, companion_id, label, say, chime, wake_agent, created_at, fire_at, notes_json, recur)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         timer.id,
@@ -929,14 +937,24 @@ export class LarkDb {
         timer.createdAt,
         timer.fireAt,
         JSON.stringify(timer.notes),
+        timer.recur ?? "",
       );
   }
 
   updateTimer(timer: TimerInsert): void {
     this.#stmt(
-        `UPDATE timers SET label = ?, say = ?, chime = ?, wake_agent = ?, fire_at = ?, notes_json = ? WHERE id = ?`,
+        `UPDATE timers SET label = ?, say = ?, chime = ?, wake_agent = ?, fire_at = ?, notes_json = ?, recur = ? WHERE id = ?`,
       )
-      .run(timer.label, timer.say, timer.chime, Number(timer.wakeAgent), timer.fireAt, JSON.stringify(timer.notes), timer.id);
+      .run(
+        timer.label,
+        timer.say,
+        timer.chime,
+        Number(timer.wakeAgent),
+        timer.fireAt,
+        JSON.stringify(timer.notes),
+        timer.recur ?? "",
+        timer.id,
+      );
   }
 
   claimTimer(id: string): TimerRow | undefined {

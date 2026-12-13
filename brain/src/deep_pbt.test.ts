@@ -15,7 +15,8 @@ import { parseRouteOutput } from "./remote.ts";
 import { VOICES } from "./router_ui.ts";
 import { DeltaCapture, SpeechStream, sanitizeSpeech } from "./speech.ts";
 import { evalPassage, flagsMap, flagsSlice, matchChoice, parseTwee, slugFromTitle } from "./stories.ts";
-import { formatLocalTime, parseTimerAt } from "./timers.ts";
+import { formatLocalTime, nextRecurringFireAt, parseTimerAt } from "./timers.ts";
+import { matchFastPath } from "./fast_path.ts";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
 
@@ -439,3 +440,42 @@ test("Contract: speech model names stay in sync across Go edge and Brain CLI", (
   const cliNames = [...cliBlock[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
   assert.deepEqual(cliNames, goNames, "Brain CLI model list and Go edge modelNames diverged");
 });
+
+propTest(
+  "PBT: matchFastPath is bounded and never false-positives on conversational questions",
+  property(
+    strFrom("abcdefghijklmnopqrstuvwxyz 0123456789'?!.,", 0, 100),
+    (utterance) => {
+      const cmd = matchFastPath(utterance);
+      if (cmd !== undefined && cmd.kind === "volume_set") {
+        assert.ok(cmd.level >= 0 && cmd.level <= 100, `out of range volume ${cmd.level}`);
+      }
+      // Conversational prefixes must never trigger a fast-path command.
+      assert.equal(matchFastPath(`Tell me a story about ${utterance}`), undefined);
+    },
+  ),
+);
+
+propTest(
+  "PBT: nextRecurringFireAt always advances strictly after now with exact local H:M:S and weekday rules",
+  property(
+    gen.int({ min: 1, max: 28 }),
+    gen.int({ min: 0, max: 23 }),
+    gen.int({ min: 0, max: 59 }),
+    gen.int({ min: 0, max: 59 }),
+    gen.constantFrom("daily" as const, "weekdays" as const, "weekends" as const),
+    gen.int({ min: 0, max: 14 }),
+    (day, hour, minute, second, recur, offsetDays) => {
+      const prev = new Date(2026, 5, day, hour, minute, second, 0);
+      const now = new Date(prev.getTime() + offsetDays * 86_400_000 + 1000);
+      const next = nextRecurringFireAt(prev, recur, now);
+      assert.ok(next.getTime() > now.getTime(), "next occurrence must be strictly in the future");
+      assert.equal(next.getHours(), hour);
+      assert.equal(next.getMinutes(), minute);
+      assert.equal(next.getSeconds(), second);
+      const dow = next.getDay();
+      if (recur === "weekdays") assert.ok(dow >= 1 && dow <= 5, `weekday rule picked day ${dow}`);
+      if (recur === "weekends") assert.ok(dow === 0 || dow === 6, `weekend rule picked day ${dow}`);
+    },
+  ),
+);

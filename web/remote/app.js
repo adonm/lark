@@ -18,7 +18,7 @@
     { id: "deltachat", label: "My Delta Chat" },
   ];
 
-  let state = { companion: {}, terminals: [], stories: [], voices: [] };
+  let state = { companion: {}, terminals: [], stories: [], voices: [], household: [], models: null };
   let hist = { loaded: false, loading: false, channel: "all", q: "", items: [], has_more: false, next_cursor: null, seq: 0 };
   let cap = { loaded: false, loading: false, items: [], seq: 0, duration: 60, active: null, event: null };
   let bannerTimer = null, bannerPersistent = false, reconnecting = false;
@@ -137,6 +137,8 @@
       terminals: Array.isArray(next.terminals) ? next.terminals : [],
       stories: Array.isArray(next.stories) ? next.stories : [],
       voices: Array.isArray(next.voices) ? next.voices : [],
+      household: Array.isArray(next.household) ? next.household : (prev && prev.household) || [],
+      models: next.models !== undefined ? next.models : (prev && prev.models) || null,
     };
   }
 
@@ -251,9 +253,22 @@
     const root = document.getElementById("body-status");
     const online = hasOnlineTerminal();
     const quick = ensure(root, "section.status-quick", () => {
-      const sayInput = el("input", { id: "say-input", type: "text", placeholder: "Say something aloud…", maxlength: 500 });
+      const sayInput = el("input", { id: "say-input", name: "text", type: "text", placeholder: "Say something aloud…", maxlength: 500 });
       const sayBtn = el("button", { type: "submit", text: "Say" });
-      const sayForm = el("form", { class: "inline-form", onsubmit: (e) => {
+      const broadcastBtn = el("button", {
+        type: "button",
+        class: "btn-compact btn-ghost broadcast-btn",
+        text: "All rooms",
+        onclick: () => {
+          const text = sayInput.value.trim();
+          if (!text || broadcastBtn.disabled) return;
+          runCommand("broadcast", { text }, "Announcing to all rooms…", broadcastBtn, {
+            disable: true,
+            after: () => { sayInput.value = ""; },
+          });
+        },
+      });
+      const sayForm = el("form", { class: "inline-form", "aria-labelledby": "quick-actions-heading", onsubmit: (e) => {
         e.preventDefault();
         const text = sayInput.value.trim();
         if (!text || sayBtn.disabled) return;
@@ -261,17 +276,27 @@
           disable: true,
           after: () => { sayInput.value = ""; },
         });
-      } }, [el("label", { for: "say-input", class: "visually-hidden", text: "Words to say aloud" }), sayInput, sayBtn]);
+      } }, [el("label", { for: "say-input", class: "visually-hidden", text: "Words to say aloud" }), sayInput, sayBtn, broadcastBtn]);
       const quick = el("section", { class: "card-box status-quick" }, [
-        el("div", { class: "row-title", text: "Quick actions" }), sayForm,
+        el("div", { id: "quick-actions-heading", class: "row-title", text: "Quick actions" }), sayForm,
         el("div", { id: "status-offline", class: "row-sub", hidden: "", text: "No device is online right now." }),
         el("div", { id: "volume-rows", class: "volume-rows" }),
       ]);
-      root.append(quick, el("p", { class: "section-label", text: "Devices" }), el("div", { id: "device-list", class: "panel-list" }));
+      root.append(
+        quick,
+        el("p", { class: "section-label", text: "Devices" }),
+        el("div", { id: "device-list", class: "panel-list" }),
+        el("p", { id: "household-label", class: "section-label", hidden: "", text: "Household" }),
+        el("div", { id: "household-list", class: "panel-list", hidden: "" }),
+      );
       return quick;
     });
     const sayBtn = quick.querySelector('button[type="submit"]');
     sayBtn.disabled = !online || isPending(sayBtn);
+    const broadcastBtn = quick.querySelector(".broadcast-btn");
+    const anyRoomOnline = online || (Array.isArray(state.household) && state.household.some((r) => r.online));
+    broadcastBtn.disabled = !anyRoomOnline || isPending(broadcastBtn);
+    broadcastBtn.hidden = !(Array.isArray(state.household) && state.household.length > 1);
     quick.querySelector("#status-offline").hidden = online;
     const volumes = quick.querySelector("#volume-rows");
     const terminalKeys = new Set(state.terminals.map((t) => t.id));
@@ -313,6 +338,31 @@
       pill.dataset.state = t.online ? "idle" : "offline";
       pill.lastElementChild.textContent = t.online ? "Ready" : "Away";
     }
+    const rooms = Array.isArray(state.household) ? state.household : [];
+    const hhLabel = root.querySelector("#household-label");
+    const hhList = root.querySelector("#household-list");
+    const showHousehold = rooms.length > 1;
+    hhLabel.hidden = !showHousehold;
+    hhList.hidden = !showHousehold;
+    if (showHousehold) {
+      const roomKeys = new Set(rooms.map((r) => r.companion_id));
+      prune(hhList, ".household-row", roomKeys);
+      for (const r of rooms) {
+        const row = keyed(hhList, ".household-row", r.companion_id, () => el("article", { class: "row-card household-row" }, [
+          el("div", { class: "row-info" }, [el("div", { class: "row-title" }), el("div", { class: "row-sub" })]),
+          el("span", { class: "state-pill" }, [el("span", { class: "state-dot", "aria-hidden": "true" }), el("span")]),
+        ]));
+        const meta = [];
+        if (typeof r.volume === "number") meta.push(`Vol ${r.volume}%`);
+        if (typeof r.battery_pct === "number" && r.battery_pct >= 0) meta.push(`${r.battery_pct}%${r.charging ? " charging" : ""}`);
+        row.querySelector(".row-title").textContent = r.name || r.companion_id;
+        row.querySelector(".row-sub").textContent = meta.join(" · ") || (r.online ? "Online" : "Offline");
+        const rPill = row.querySelector(".state-pill");
+        const st = r.live_state || (r.online ? "idle" : "offline");
+        rPill.dataset.state = st;
+        rPill.lastElementChild.textContent = stateLabels[st] || st;
+      }
+    }
   }
 
   function renderStories() {
@@ -335,10 +385,11 @@
     for (const s of state.stories) {
       const card = keyed(list, "article.story-card", s.name, () => {
         const openBtn = el("button", { type: "button", class: "btn-compact story-open", onclick: () => runCommand("story/open", { story: s.name }, `Opening ${s.title || s.name}…`, openBtn, { disable: true }) });
+        const readBtn = el("button", { type: "button", class: "btn-compact btn-ghost story-read", text: "Read aloud", onclick: () => runCommand("story/open", { story: s.name, read_aloud: true }, `Reading ${s.title || s.name}…`, readBtn, { disable: true }) });
         return el("article", { class: "card-box story-card" }, [
           el("div", { class: "row-info" }, [el("div", { class: "row-title" }), el("div", { class: "row-sub" })]),
           el("progress", { class: "story-bar", max: 100 }),
-          el("div", { class: "btn-row" }, [openBtn]),
+          el("div", { class: "btn-row" }, [openBtn, readBtn]),
         ]);
       });
       const pct = Number(s.progress || 0);
@@ -352,6 +403,8 @@
       const openBtn = card.querySelector(".story-open");
       openBtn.textContent = pct > 0 ? "Continue on device" : "Open on device";
       openBtn.disabled = !online || isPending(openBtn);
+      const readBtn = card.querySelector(".story-read");
+      if (readBtn) readBtn.disabled = !online || isPending(readBtn);
       let resetBtn = card.querySelector(".story-reset");
       if (pct > 0 && !resetBtn) {
         resetBtn = el("button", { type: "button", class: "btn-compact btn-ghost story-reset", text: "Start over" });
@@ -642,19 +695,81 @@
         el("div", { id: "settings-offline", class: "row-sub", hidden: "", text: "No device is online right now." }),
         el("div", { class: "voice-grid", role: "group", "aria-label": "Voice selection" }),
       ]);
+      const modelFields = [
+        { key: "primary", id: "model-primary", label: "Primary model", hint: "next" },
+        { key: "fallback", id: "model-fallback", label: "Fallback model", hint: "next" },
+        { key: "deep", id: "model-deep", label: "Deep helper model", hint: "done" },
+      ];
+      const modelInputs = {};
+      const saveModelsBtn = el("button", { type: "submit", class: "btn-compact models-save", text: "Save models" });
+      const resetModelsBtn = el("button", { type: "button", class: "btn-compact btn-ghost models-reset", text: "Reset defaults" });
+      bindTwoTapConfirm(resetModelsBtn, "Reset defaults", "Tap again to reset", () => {
+        runCommand("models", { reset: true }, "Resetting models…", resetModelsBtn, { disable: true });
+      });
+      const modelForm = el("form", {
+        class: "model-form",
+        "aria-labelledby": "models-heading",
+        onsubmit: (e) => {
+          e.preventDefault();
+          if (saveModelsBtn.disabled) return;
+          const payload = {};
+          for (const f of modelFields) {
+            const val = modelInputs[f.key].value.trim();
+            if (val !== "") payload[f.key] = val;
+          }
+          if (Object.keys(payload).length === 0) return;
+          runCommand("models", payload, "Saving models…", saveModelsBtn, { disable: true });
+        },
+      }, [
+        ...modelFields.map((f) => {
+          const inp = el("input", {
+            id: f.id,
+            name: f.key,
+            type: "text",
+            autocomplete: "off",
+            autocorrect: "off",
+            autocapitalize: "none",
+            spellcheck: "false",
+            enterkeyhint: f.hint,
+            maxlength: 160,
+          });
+          modelInputs[f.key] = inp;
+          return el("div", { class: "field-group" }, [
+            el("label", { for: f.id, class: "field-label", text: f.label }),
+            inp,
+          ]);
+        }),
+        el("div", { class: "btn-row" }, [saveModelsBtn, resetModelsBtn]),
+      ]);
+      const modelsSection = el("section", { id: "models-section", class: "card-box", hidden: "" }, [
+        el("div", { id: "models-heading", class: "row-title", text: "Models" }),
+        el("div", { class: "row-sub", text: "Format: provider/model or provider/model#variant." }),
+        modelForm,
+      ]);
       const revoke = el("button", { type: "button", class: "btn-compact btn-ghost revoke-link", text: "Forget this link" });
       bindTwoTapConfirm(revoke, "Forget this link", "Tap again to forget", () => {
         runCommand("revoke", {}, "Turning off remote controls…", revoke, { disable: true }).then((data) => {
           if (data && data.ok) window.location.href = "/remote";
         });
       });
-      root.append(section, el("section", { class: "card-box" }, [
+      root.append(section, modelsSection, el("section", { class: "card-box" }, [
         el("div", { class: "row-title", text: "This link" }),
         el("div", { class: "row-sub", text: "Ask the companion for /remote again to get a fresh link." }), revoke,
       ]));
       return section;
     });
     section.querySelector("#settings-offline").hidden = online;
+    const modelsSection = root.querySelector("#models-section");
+    if (modelsSection) {
+      const m = state.models;
+      modelsSection.hidden = !m;
+      if (m) {
+        for (const key of ["primary", "fallback", "deep"]) {
+          const inp = modelsSection.querySelector(`#model-${key}`);
+          if (inp && document.activeElement !== inp) inp.value = m[key] || "";
+        }
+      }
+    }
     const revoke = root.querySelector(".revoke-link");
     revoke.disabled = isPending(revoke);
     const grid = section.querySelector(".voice-grid");

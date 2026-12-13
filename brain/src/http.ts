@@ -115,6 +115,7 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
     captures,
     ...(options.portraits === undefined ? {} : { portraits: options.portraits }),
     ...(options.remoteDir === undefined ? {} : { remoteDir: options.remoteDir }),
+    ...(options.models === undefined ? {} : { models: options.models }),
   });
   const server = createServer((req, res) => {
     void handle(req, res).catch((error: unknown) => {
@@ -205,6 +206,15 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
     }
     if (path === "/api/library" && method === "GET") {
       sendJson(res, 200, planLibrary(libraryDir));
+      return;
+    }
+    if (path === "/api/broadcast" && method === "POST") {
+      const body = await readJson(req);
+      const message = text(body.text, "text", 500).trim();
+      if (message === "") throw fail(400, "text cannot be empty");
+      const result = await router.broadcast(message);
+      if (result.count === 0) throw fail(409, "No devices are online");
+      sendJson(res, 200, { ok: true, ...result });
       return;
     }
     if (path === "/api/models") {

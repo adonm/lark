@@ -6,10 +6,12 @@ import type { Companion, LarkDb, StoryRow } from "./db.ts";
 import type { RouterDc, RouterEdge, StorySummary } from "./router.ts";
 import type { TerminalState } from "./router_internal.ts";
 import { evalPassage, flagsMap, flagsSlice, matchChoice, type Story } from "./stories.ts";
+import { SpeechStream } from "./speech.ts";
 import { errMessage } from "./util.ts";
 import { statusOf } from "./router_internal.ts";
 
 export const DEFAULT_VOICE = "f2";
+export const STORY_VOICE = "m5";
 
 export const VOICES = [
   { id: "f2", name: "Sunny" },
@@ -36,11 +38,33 @@ export interface UiContext {
   clearPortraitCache: () => void;
   storySummaries: (companionId: string) => StorySummary[];
   parseStory: (row: StoryRow) => Story;
+  nextStream?: () => number;
 }
 
 export function portraitDir(ctx: UiContext, companion: Companion | undefined): string | undefined {
   if (companion === undefined || companion.portraitId === "") return undefined;
   return ctx.portraits?.dirFor(companion.portraitId);
+}
+
+function timerCountdownPill(ctx: UiContext, companionId: string): string {
+  const now = ctx.now();
+  const next = ctx.db
+    .listTimers(companionId)
+    .map((row) => ({ label: row.label, fireAt: Date.parse(row.fireAt) }))
+    .filter((row) => Number.isFinite(row.fireAt) && row.fireAt > now)
+    .sort((a, b) => a.fireAt - b.fireAt)[0];
+  if (next === undefined) return "";
+  const secs = Math.max(1, Math.ceil((next.fireAt - now) / 1000));
+  let rem: string;
+  if (secs < 60) rem = `${secs}s`;
+  else if (secs < 3600) rem = `${Math.ceil(secs / 60)}m`;
+  else {
+    const h = Math.floor(secs / 3600);
+    const m = Math.ceil((secs % 3600) / 60);
+    rem = m === 0 ? `${h}h` : `${h}h ${m}m`;
+  }
+  const name = next.label.trim();
+  return name === "" || name.toLowerCase() === "timer" ? `Timer · ${rem}` : `${name} · ${rem}`;
 }
 
 export async function renderHome(
@@ -51,9 +75,9 @@ export async function renderHome(
 ): Promise<void> {
   const companion = ctx.db.getCompanion(state.companionId);
   if (companion === undefined) return;
-  // Only a speaking screen owns the caption; leaving it must clear the stale
-  // reply or the idle menu (and Cancel/Send/Stop) stays covered forever.
-  const text = caption ?? (status === "speaking" ? state.caption : "");
+  // Speaking keeps its reply caption; idle shows an active timer countdown pill
+  // when no explicit caption overrides it.
+  const text = caption ?? (status === "speaking" ? state.caption : status === "idle" ? timerCountdownPill(ctx, state.companionId) : "");
   state.caption = text;
   await ctx.edge.render(state.id, {
     kind: "home",
@@ -127,6 +151,9 @@ export async function handlePointer(
     if (state.drawer === "") return;
     if (state.drawer === "pair") ctx.edge.power(state.id, state.previousBrightness);
     if (state.drawer === "story-reader") {
+      if (state.story?.readAloud) {
+        await ctx.edge.stopAudio(state.id).catch(() => undefined);
+      }
       state.story = undefined;
       state.drawer = "stories";
     } else if (state.drawer === "menu") {
@@ -401,6 +428,7 @@ export async function openStory(
   companionId: string,
   storyId: string,
   restart: boolean,
+  readAloud = false,
 ): Promise<void> {
   const row = ctx.db.getStory(storyId);
   if (row === undefined) throw new Error(`story ${storyId} not found`);
@@ -428,6 +456,7 @@ export async function openStory(
     body: evaluated.text,
     choices: evaluated.choices,
     page,
+    readAloud,
   };
   for (const state of ctx.terminals()) {
     if (state.companionId !== companionId) continue;
@@ -438,8 +467,28 @@ export async function openStory(
     await ctx.edge.stopAudio(state.id);
     await renderStory(ctx, state);
     await saveStoryProgress(ctx, state);
+    if (readAloud) await speakStoryPassage(ctx, state);
   }
   ctx.notify();
+}
+
+export async function speakStoryPassage(ctx: UiContext, state: TerminalState): Promise<void> {
+  const run = state.story;
+  if (run === undefined) return;
+  const parts = [run.body.trim()].filter(Boolean);
+  if (run.choices.length > 0) {
+    const labels = run.choices.map((c, i) => `Option ${i + 1}: ${c.label}`).join(". ");
+    parts.push(labels);
+  }
+  const narration = parts.join(" ");
+  if (narration === "") return;
+  const streamId = ctx.nextStream?.() ?? Math.max(1, ctx.now());
+  const stream = new SpeechStream(ctx.edge, state.id, STORY_VOICE, streamId);
+  state.audioStreamId = streamId;
+  state.speaking = true;
+  ctx.notify();
+  stream.push(narration);
+  await stream.end();
 }
 
 async function renderStory(ctx: UiContext, state: TerminalState): Promise<void> {
@@ -466,6 +515,9 @@ export async function chooseStory(ctx: UiContext, state: TerminalState, index: n
   if (run === undefined) return;
   const choice = run.choices[index];
   if (choice === undefined) return;
+  if (run.readAloud) {
+    await ctx.edge.stopAudio(state.id).catch(() => undefined);
+  }
   const evaluated = evalPassage(run.story, choice.target, run.flags);
   run.passage = choice.target;
   run.body = evaluated.text;
@@ -474,6 +526,7 @@ export async function chooseStory(ctx: UiContext, state: TerminalState, index: n
   state.page = 0;
   await renderStory(ctx, state);
   await saveStoryProgress(ctx, state);
+  if (run.readAloud) await speakStoryPassage(ctx, state);
 }
 
 export async function saveStoryProgress(ctx: UiContext, state: TerminalState): Promise<void> {

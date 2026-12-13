@@ -335,6 +335,26 @@ export class EdgeClient extends TypedEmitter<EdgeEventMap> {
     return typeof reply.stream_id === "number" ? reply.stream_id : 0;
   }
 
+  async ambient(terminalId: string, kind: string, durationS: number): Promise<number> {
+    const reply = await this.#request({
+      cmd: "terminal.ambient",
+      terminal_id: terminalId,
+      kind,
+      duration_s: durationS,
+    });
+    return typeof reply.stream_id === "number" ? reply.stream_id : 0;
+  }
+
+  async playWav(terminalId: string, path: string, chime?: string): Promise<number> {
+    const reply = await this.#request({
+      cmd: "terminal.play_wav",
+      terminal_id: terminalId,
+      path,
+      ...(chime === undefined ? {} : { kind: chime }),
+    });
+    return typeof reply.stream_id === "number" ? reply.stream_id : 0;
+  }
+
   power(terminalId: string, brightness: number): void {
     this.#send({ cmd: "terminal.power", terminal_id: terminalId, brightness });
   }

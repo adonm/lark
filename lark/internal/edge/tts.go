@@ -595,6 +595,18 @@ func (t *Terminal) playTune(id uint64, pcm []byte) {
 	})
 }
 
+func (t *Terminal) playAmbient(id uint64, spec audio.AmbientSpec) {
+	t.startPCMStream(id, func(ctx context.Context) <-chan []byte {
+		chunks, err := audio.AmbientStream(ctx, spec, 2048)
+		if err != nil {
+			closed := make(chan []byte)
+			close(closed)
+			return closed
+		}
+		return chunks
+	})
+}
+
 // chunkPCM slices an already-rendered buffer without copying it. The producer
 // honours ctx so a tune stops on the same tap as speech.
 func chunkPCM(ctx context.Context, pcm []byte, size int) <-chan []byte {

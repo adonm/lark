@@ -16,6 +16,9 @@ const TIMER_RECENT_MAX = 64;
 export const CHIMES = ["tap", "think", "intercom", "celebrate"] as const;
 export type Chime = (typeof CHIMES)[number];
 
+export const RECUR_KINDS = ["", "daily", "weekdays", "weekends"] as const;
+export type RecurKind = (typeof RECUR_KINDS)[number];
+
 export class TimerError extends Error {
   readonly status: number;
   constructor(status: number, message: string) {
@@ -33,6 +36,7 @@ export interface Timer {
   chime: string;
   wakeAgent: boolean;
   notes: string[];
+  recur: RecurKind;
   createdAt: Date;
   fireAt: Date;
 }
@@ -43,6 +47,7 @@ export interface TimerState {
   label: string;
   say: string;
   notes: string[];
+  recur?: RecurKind;
   wake_agent: boolean;
   created_at: Date;
   chime: string;
@@ -60,6 +65,7 @@ export interface TimerEdit {
   chime?: string;
   wakeAgent?: boolean;
   notes?: string | readonly string[];
+  recur?: RecurKind;
 }
 
 export interface SetTimerInput extends TimerEdit {
@@ -68,6 +74,7 @@ export interface SetTimerInput extends TimerEdit {
 
 export interface SchedulerOptions {
   onFire: (timer: Timer) => void;
+  onChange?: () => void;
   now?: () => Date;
   /** Shortest accepted in_seconds; tests lower it, production keeps 1. */
   minSeconds?: number;
@@ -89,6 +96,38 @@ function normalizeLabel(label: string): string {
   return label.trim().toLowerCase();
 }
 
+function parseRecur(value: string | undefined): RecurKind {
+  if (value === undefined || value === "") return "";
+  if ((RECUR_KINDS as readonly string[]).includes(value)) return value as RecurKind;
+  throw new TimerError(400, "recur must be daily, weekdays, weekends, or empty");
+}
+
+/** Advance a recurring timer to the next matching local wall-clock occurrence strictly after `now`. */
+export function nextRecurringFireAt(previous: Date, recur: Exclude<RecurKind, "">, now: Date): Date {
+  const hour = previous.getHours();
+  const minute = previous.getMinutes();
+  const second = previous.getSeconds();
+  const candidate = new Date(
+    Math.max(previous.getTime(), now.getTime()),
+  );
+  candidate.setHours(hour, minute, second, 0);
+  if (candidate.getTime() <= now.getTime()) {
+    candidate.setDate(candidate.getDate() + 1);
+    candidate.setHours(hour, minute, second, 0);
+  }
+  for (let i = 0; i < 8; i++) {
+    const day = candidate.getDay(); // 0=Sun .. 6=Sat
+    const matches =
+      recur === "daily" ||
+      (recur === "weekdays" && day >= 1 && day <= 5) ||
+      (recur === "weekends" && (day === 0 || day === 6));
+    if (matches && candidate.getTime() > now.getTime()) return candidate;
+    candidate.setDate(candidate.getDate() + 1);
+    candidate.setHours(hour, minute, second, 0);
+  }
+  return candidate;
+}
+
 function toTimer(row: TimerRow): Timer {
   return {
     id: row.id,
@@ -98,6 +137,7 @@ function toTimer(row: TimerRow): Timer {
     chime: row.chime,
     wakeAgent: row.wakeAgent,
     notes: row.notes,
+    recur: (RECUR_KINDS as readonly string[]).includes(row.recur) ? (row.recur as RecurKind) : "",
     createdAt: new Date(row.createdAt),
     fireAt: new Date(row.fireAt),
   };
@@ -112,6 +152,7 @@ function toRow(timer: Timer): TimerRow {
     chime: timer.chime,
     wakeAgent: timer.wakeAgent,
     notes: timer.notes,
+    recur: timer.recur,
     createdAt: timer.createdAt.toISOString(),
     fireAt: timer.fireAt.toISOString(),
   };
@@ -190,6 +231,7 @@ function shortText(value: string, max: number): string {
 export class TimerScheduler {
   readonly #db: LarkDb;
   readonly #onFire: (timer: Timer) => void;
+  readonly #onChange: (() => void) | undefined;
   readonly #now: () => Date;
   readonly #minSeconds: number;
   readonly #dedupWindowMs: number;
@@ -205,6 +247,7 @@ export class TimerScheduler {
   constructor(db: LarkDb, options: SchedulerOptions) {
     this.#db = db;
     this.#onFire = options.onFire;
+    this.#onChange = options.onChange;
     this.#now = options.now ?? (() => new Date());
     this.#minSeconds = Math.max(0.001, options.minSeconds ?? 1);
     this.#dedupWindowMs = options.dedupWindowMs ?? TIMER_DEDUP_WINDOW_MS;
@@ -221,7 +264,13 @@ export class TimerScheduler {
       const timer = toTimer(row);
       const delay = timer.fireAt.getTime() - now.getTime();
       if (delay < -TIMER_EXPIRY_MS) {
-        this.#db.deleteTimer(timer.id);
+        if (timer.recur !== "") {
+          const next = { ...timer, fireAt: nextRecurringFireAt(timer.fireAt, timer.recur, now) };
+          this.#db.updateTimer(toRow(next));
+          this.#arm(next.id, next.fireAt.getTime() - now.getTime());
+        } else {
+          this.#db.deleteTimer(timer.id);
+        }
       } else if (delay <= 0) {
         this.#arm(timer.id, TIMER_GRACE_MS);
       } else {
@@ -257,6 +306,7 @@ export class TimerScheduler {
       label: timer.label,
       say: timer.say,
       notes: timer.notes,
+      ...(timer.recur === "" ? {} : { recur: timer.recur }),
       wake_agent: timer.wakeAgent,
       created_at: timer.createdAt,
       chime: timer.chime,
@@ -285,6 +335,7 @@ export class TimerScheduler {
     const wakeAgent = input.wakeAgent ?? false;
     this.#validateWake(wakeAgent, fireAt, now);
     const notes = parseNotes(input.notes);
+    const recur = parseRecur(input.recur);
 
     const normalized = normalizeLabel(label);
     if (normalized !== "") {
@@ -293,9 +344,10 @@ export class TimerScheduler {
         if (normalizeLabel(other.label) !== normalized) continue;
         if (Math.abs(other.fireAt.getTime() - fireAt.getTime()) > this.#dedupWindowMs) continue;
         // Two near-identical spoken requests are one timer; the later deadline wins.
-        const updated: Timer = { ...other, label, say, chime, wakeAgent, fireAt, notes };
+        const updated: Timer = { ...other, label, say, chime, wakeAgent, fireAt, notes, recur };
         this.#db.updateTimer(toRow(updated));
         this.#arm(updated.id, Math.max(0, fireAt.getTime() - now.getTime()));
+        this.#onChange?.();
         return this.state(updated, now);
       }
     }
@@ -321,11 +373,13 @@ export class TimerScheduler {
       chime,
       wakeAgent,
       notes,
+      recur,
       createdAt: now,
       fireAt,
     };
     this.#db.insertTimer(toRow(timer));
     this.#arm(timer.id, Math.max(0, fireAt.getTime() - now.getTime()));
+    this.#onChange?.();
     return this.state(timer, now);
   }
 
@@ -353,8 +407,10 @@ export class TimerScheduler {
       timer.chime = edit.chime;
     }
     if (edit.notes !== undefined) timer.notes = parseNotes(edit.notes);
+    if (edit.recur !== undefined) timer.recur = parseRecur(edit.recur);
     this.#db.updateTimer(toRow(timer));
     this.#arm(timer.id, Math.max(0, timer.fireAt.getTime() - now.getTime()));
+    this.#onChange?.();
     return this.state(timer, now);
   }
 
@@ -371,6 +427,7 @@ export class TimerScheduler {
       }
       this.#db.deleteTimer(id);
       this.#disarm(id);
+      this.#onChange?.();
       return [id];
     }
     const ids = this.#db
@@ -380,6 +437,7 @@ export class TimerScheduler {
       this.#db.deleteTimer(timerId);
       this.#disarm(timerId);
     }
+    if (ids.length > 0) this.#onChange?.();
     return ids;
   }
 
@@ -440,8 +498,19 @@ export class TimerScheduler {
       this.#handles.delete(id);
       const claimed = this.#db.claimTimer(id);
       if (claimed === undefined) return;
-      this.#rememberFired(toTimer(claimed));
-      this.#onFire(toTimer(claimed));
+      const fired = toTimer(claimed);
+      this.#rememberFired(fired);
+      if (fired.recur !== "" && !this.#closed) {
+        const now = this.#now();
+        const next: Timer = {
+          ...fired,
+          fireAt: nextRecurringFireAt(fired.fireAt, fired.recur, now),
+        };
+        this.#db.insertTimer(toRow(next));
+        this.#arm(next.id, Math.max(0, next.fireAt.getTime() - now.getTime()));
+      }
+      this.#onChange?.();
+      this.#onFire(fired);
     }, safeDelay);
     this.#handles.set(id, { timer, fireAt: delay });
   }

@@ -224,3 +224,57 @@ func TestMetronomeBounds(t *testing.T) {
 		t.Fatalf("defaults = %+v", spec)
 	}
 }
+
+func TestAmbientSpecValidationAndStream(t *testing.T) {
+	if _, err := NewAmbientSpec("invalid", 60); err == nil {
+		t.Fatal("accepted invalid ambient kind")
+	}
+	if _, err := NewAmbientSpec("rain", 5); err == nil {
+		t.Fatal("accepted too-short ambient duration")
+	}
+	if _, err := NewAmbientSpec("rain", 4000); err == nil {
+		t.Fatal("accepted too-long ambient duration")
+	}
+	def, err := NewAmbientSpec("", 0)
+	if err != nil || def.Kind != "rain" || def.DurationS != AmbientDefaultSeconds {
+		t.Fatalf("default ambient spec = (%+v, %v)", def, err)
+	}
+
+	for _, kind := range []string{"rain", "pink", "brown", "ocean", "campfire", "lullaby"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ch, err := AmbientStream(ctx, AmbientSpec{Kind: kind, DurationS: AmbientMinSeconds}, 2048)
+			if err != nil {
+				t.Fatalf("AmbientStream(%s): %v", kind, err)
+			}
+			// Read 2 seconds of audio and verify it is non-silent and even-byte aligned, then cancel cleanly.
+			var pcm []byte
+			for len(pcm) < SampleRate*2*2 {
+				chunk, ok := <-ch
+				if !ok {
+					t.Fatalf("AmbientStream(%s) closed early at %d bytes", kind, len(pcm))
+				}
+				if len(chunk)%2 != 0 {
+					t.Fatalf("odd chunk size %d", len(chunk))
+				}
+				pcm = append(pcm, chunk...)
+			}
+			if peak(pcm) == 0 {
+				t.Fatalf("AmbientStream(%s) produced silence", kind)
+			}
+			cancel()
+			done := make(chan struct{})
+			go func() {
+				for range ch {
+				}
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatalf("AmbientStream(%s) did not cancel promptly", kind)
+			}
+		})
+	}
+}

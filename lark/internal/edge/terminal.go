@@ -70,27 +70,29 @@ const (
 	evPCMStreamDone
 	evMetronome
 	evPlayTune
+	evAmbient
 	evPointer
 	evAttach
 )
 
 type termEvent struct {
-	kind     evKind
-	start    proto.ProtoRecStart
-	end      proto.ProtoRecEnd
-	ack      proto.ProtoTTSAck
-	point    proto.ProtoPointer
-	screen   Screen
-	c        *ipcCommand
-	reply    chan any
-	frame    *frameBuilt
-	capture  *captureState
-	tts      *ttsStream
-	pcmPlay  *pcmStream
-	aborted  bool
-	streamID uint64
-	spec     audio.MetronomeSpec
-	data     []byte
+	kind        evKind
+	start       proto.ProtoRecStart
+	end         proto.ProtoRecEnd
+	ack         proto.ProtoTTSAck
+	point       proto.ProtoPointer
+	screen      Screen
+	c           *ipcCommand
+	reply       chan any
+	frame       *frameBuilt
+	capture     *captureState
+	tts         *ttsStream
+	pcmPlay     *pcmStream
+	aborted     bool
+	streamID    uint64
+	spec        audio.MetronomeSpec
+	ambientSpec audio.AmbientSpec
+	data        []byte
 }
 
 // terminalInfo is the immutable identity and capability snapshot from HELLO.
@@ -466,6 +468,8 @@ func (t *Terminal) handle(ev termEvent) {
 		t.playMetronome(ev.streamID, ev.spec)
 	case evPlayTune:
 		t.playTune(ev.streamID, ev.data)
+	case evAmbient:
+		t.playAmbient(ev.streamID, ev.ambientSpec)
 	case evAttach:
 		if t.screen.page.Kind != "" {
 			t.render(t.screen.page, true)

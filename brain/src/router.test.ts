@@ -563,3 +563,68 @@ test("connecting restores default panel brightness so offline-dimmed boards wake
   await connect(h);
   assert.deepEqual(h.edge.powers, [{ terminalId: "vocat-1", brightness: 85 }]);
 });
+
+test("story read-aloud mode narrates in m5 Story voice and interrupts on choice", async () => {
+  const h = harness();
+  await connect(h);
+  await h.router.openStory("greg", "lantern", false, true);
+  assert.equal(h.edge.lastScreen()?.kind, "reader");
+  assert.equal(h.edge.starts[0]?.voice, "m5");
+  assert.match(h.edge.spoken.map((s) => s.text).join(" "), /small lantern/i);
+
+  // Tapping a choice stops the current narration and narrates the next passage.
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "choice-0", value: "1" });
+  await settle(25);
+  assert.ok(h.edge.starts.length >= 2);
+  assert.match(h.edge.spoken.map((s) => s.text).join(" "), /lantern glows/i);
+});
+
+test("local fast-path handles clock, volume, timers, and sleep without calling the LLM", async () => {
+  const h = harness();
+  await connect(h);
+  h.db.insertTimer({
+    id: "t-fast",
+    companionId: "greg",
+    label: "Pasta",
+    say: "Pasta done",
+    chime: "celebrate",
+    wakeAgent: false,
+    createdAt: new Date(h.now.value).toISOString(),
+    fireAt: new Date(h.now.value + 5 * 60_000).toISOString(),
+    notes: [],
+  });
+  await h.router.refreshTimerCaptions();
+  assert.equal(h.edge.lastScreen()?.caption, "Pasta · 5m");
+
+  h.edge.emit("turn.commit", { terminal_id: "vocat-1", seq: 1, transcript: "What time is it?", speech_at_ms: 0, audio_ms: 500 });
+  await settle(25);
+  assert.equal(h.brain.inputs.length, 0);
+  assert.match(h.edge.spoken.map((s) => s.text).join(" "), /It's \d+/);
+
+  h.edge.emit("turn.commit", { terminal_id: "vocat-1", seq: 2, transcript: "Set volume to 40 percent", speech_at_ms: 0, audio_ms: 500 });
+  await settle(25);
+  assert.equal(h.brain.inputs.length, 0);
+  assert.equal(h.db.getTerminalVolume("vocat-1"), 40);
+
+  h.edge.emit("turn.commit", { terminal_id: "vocat-1", seq: 3, transcript: "How long left on the timer?", speech_at_ms: 0, audio_ms: 500 });
+  await settle(25);
+  assert.equal(h.brain.inputs.length, 0);
+  assert.match(h.edge.spoken.map((s) => s.text).join(" "), /Pasta timer has 5m left/);
+});
+
+test("audioAmbient, broadcast, and household snapshot work across rooms", async () => {
+  const h = harness();
+  await connect(h);
+  const amb = await h.router.audioAmbient("greg", "rain", 300, true);
+  assert.equal(amb.kind, "rain");
+  assert.equal(amb.sleep_dim, true);
+  assert.equal(h.edge.ambients.length, 1);
+  assert.equal(h.edge.powers.at(-1)?.brightness, 0);
+
+  const bc = await h.router.broadcast("Dinner is ready.");
+  assert.equal(bc.count, 1);
+  assert.ok(h.edge.chimes.some((c) => c.kind === "intercom"));
+
+  const snap = h.router.snapshot("greg");
+  assert.ok(Array.isArray(snap.household) && snap.household.length === 1);
+});

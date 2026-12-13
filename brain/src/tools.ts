@@ -224,6 +224,7 @@ export interface AudioOps {
     notes: TuneNote[],
     title?: string,
   ): Promise<Record<string, unknown>>;
+  ambient?(companionId: string, kind: string, durationS: number, sleepDim?: boolean): Promise<Record<string, unknown>>;
   identify(companionId: string, seconds: number): Promise<SongMatch & Record<string, unknown>>;
   stop(companionId: string): Promise<Record<string, unknown>>;
 }
@@ -386,6 +387,7 @@ interface TimerArgs {
   chime?: "tap" | "think" | "intercom" | "celebrate";
   notes?: string | string[];
   wake_agent?: boolean;
+  recur?: "" | "daily" | "weekdays" | "weekends";
 }
 
 /** Optional timer fields shared by set and update. */
@@ -398,6 +400,7 @@ function timerEdit(raw: TimerArgs): TimerEdit {
     ...(raw.chime === undefined ? {} : { chime: raw.chime }),
     ...(raw.notes === undefined ? {} : { notes: raw.notes }),
     ...(raw.wake_agent === undefined ? {} : { wakeAgent: raw.wake_agent }),
+    ...(raw.recur === undefined ? {} : { recur: raw.recur }),
   };
 }
 
@@ -432,6 +435,7 @@ function timerState(row: TimerRow): Record<string, unknown> {
     chime: row.chime,
     wake_agent: row.wakeAgent,
     notes: row.notes,
+    ...(row.recur === "" ? {} : { recur: row.recur }),
     fire_at: row.fireAt,
     remaining_s: Math.ceil(remaining / 1000),
   };
@@ -472,6 +476,7 @@ const PATCH_INPUT = obj({
     chime: oneOf(["tap", "think", "intercom", "celebrate"]).optional(),
     notes: strOrList().optional(),
     wake_agent: bool().optional(),
+    recur: oneOf(["", "daily", "weekdays", "weekends"]).optional(),
   }).optional(),
   terminal: obj({
     terminal_id: str({ max: 128 }).optional(),
@@ -659,8 +664,9 @@ function storyTool(deps: ToolDeps): NativeTool {
 }
 
 const LIBRARY_INPUT = obj({
-  op: oneOf(["search", "read", "list", "import"]),
+  op: oneOf(["search", "read", "list", "import", "random", "stats"]),
   query: str({ max: 500 }).optional(),
+  topic: str({ max: 200 }).optional(),
   source: oneOf(["auto", "simple", "enwiki", "gutenberg"]).optional(),
   ref: str({ max: 500 }).optional(),
   section: int({ min: 0 }).optional(),
@@ -671,7 +677,7 @@ function libraryTool(deps: ToolDeps): NativeTool {
   return {
     name: "library",
     description:
-      "Search, read, list, or import from the offline library. Search ranks Simple Wikipedia, English Wikipedia, and Gutenberg together; reads are bounded to 3200 characters per section.",
+      "Search, read, list, import, sample random/trivia entries, or inspect stats for the offline library (Simple Wikipedia, English Wikipedia, and Project Gutenberg).",
     input: inputSchema(LIBRARY_INPUT),
     output: OBJECT_OUTPUT,
     options: LARK_TOOL_OPTIONS,
@@ -691,6 +697,12 @@ function libraryTool(deps: ToolDeps): NativeTool {
         return textResult(library.read(source, args.ref, args.section ?? 0) as unknown as Record<string, unknown>);
       }
       if (args.op === "list") return textResult(library.list(source, args.limit ?? 20) as unknown as Record<string, unknown>);
+      if (args.op === "random") {
+        return textResult(
+          library.random({ source, ...(args.topic === undefined ? {} : { topic: args.topic }) }) as unknown as Record<string, unknown>,
+        );
+      }
+      if (args.op === "stats") return textResult(library.stats() as unknown as Record<string, unknown>);
       const ref = args.ref;
       if (ref === undefined) throw new ToolInputError("ref is required");
       return deps.gate.mutate(context.sessionID, context.signal, () => {
@@ -716,10 +728,12 @@ function tuneNotes(notes: readonly TuneNote[] | undefined): TuneNote[] {
 }
 
 const AUDIO_INPUT = obj({
-  op: oneOf(["metronome", "tune", "identify", "stop"]),
+  op: oneOf(["metronome", "tune", "ambient", "identify", "stop"]),
   bpm: int({ min: 30, max: 240 }).optional(),
   beats: int({ min: 1, max: 12 }).optional(),
-  duration_s: int({ min: 5, max: 300 }).optional(),
+  duration_s: int({ min: 5, max: 3600 }).optional(),
+  kind: oneOf(["rain", "pink", "brown", "ocean", "campfire", "lullaby"]).optional(),
+  sleep_dim: bool().optional(),
   style: oneOf(["hum", "chime", "pluck"]).optional(),
   tempo: int({ min: 40, max: 240 }).optional(),
   notes: arr(
@@ -737,7 +751,7 @@ function audioTool(deps: ToolDeps): NativeTool {
   return {
     name: "audio",
     description:
-      "Play a sample-exact metronome or a short hum/chime/pluck tune, identify music playing nearby, or stop current metronome/tune playback.",
+      "Play a sample-exact metronome, a short hum/chime/pluck tune, or a procedural ambient soundscape (rain, pink, brown, ocean, campfire, lullaby), identify music playing nearby, or stop current playback.",
     input: inputSchema(AUDIO_INPUT),
     output: OBJECT_OUTPUT,
     options: LARK_TOOL_OPTIONS,
@@ -746,6 +760,7 @@ function audioTool(deps: ToolDeps): NativeTool {
       const fields: Record<string, readonly string[]> = {
         metronome: ["op", "bpm", "beats", "duration_s"],
         tune: ["op", "style", "tempo", "notes", "title"],
+        ambient: ["op", "kind", "duration_s", "sleep_dim"],
         identify: ["op", "seconds"],
         stop: ["op"],
       };
@@ -758,8 +773,10 @@ function audioTool(deps: ToolDeps): NativeTool {
         if (audio === undefined) throw new ToolInputError("audio is unavailable");
         if (args.op === "metronome") {
           if (args.bpm === undefined) throw new ToolInputError("bpm is required");
+          const dur = args.duration_s ?? 120;
+          if (dur > 300) throw new ToolInputError("audio.duration_s must be an integer from 5 to 300");
           return textResult(
-            await audio.metronome(companionId, args.bpm, args.beats ?? 4, args.duration_s ?? 120),
+            await audio.metronome(companionId, args.bpm, args.beats ?? 4, dur),
           );
         }
         if (args.op === "tune") {
@@ -771,6 +788,14 @@ function audioTool(deps: ToolDeps): NativeTool {
               tuneNotes(args.notes),
               args.title,
             ),
+          );
+        }
+        if (args.op === "ambient") {
+          if (audio.ambient === undefined) throw new ToolInputError("ambient audio is unavailable");
+          const dur = args.duration_s ?? 600;
+          if (dur < 10 || dur > 3600) throw new ToolInputError("audio.duration_s must be an integer from 10 to 3600");
+          return textResult(
+            await audio.ambient(companionId, args.kind ?? "rain", dur, args.sleep_dim ?? false),
           );
         }
         if (args.op === "identify") {

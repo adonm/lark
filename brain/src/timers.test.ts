@@ -184,3 +184,41 @@ test("updating a recently fired timer explains it already finished", async () =>
   scheduler.stop();
   db.close();
 });
+
+test("recurring timers reschedule on fire and survive offline expiry on start", async () => {
+  const db = freshDb();
+  let now = new Date(2026, 11, 13, 7, 30, 0, 0); // Sunday 07:30
+  const fired: Timer[] = [];
+  let changes = 0;
+  const scheduler = new TimerScheduler(db, {
+    minSeconds: 0.01,
+    now: () => now,
+    onFire: (timer) => fired.push(timer),
+    onChange: () => { changes++; },
+  });
+  const t = scheduler.set({ companionId: "cake", label: "school", inSeconds: 0.02, recur: "weekdays" });
+  assert.equal(t.recur, "weekdays");
+  assert.ok(changes >= 1);
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  assert.equal(fired.length, 1);
+  // Recurring timer is re-inserted for the next weekday (Monday).
+  const remaining = scheduler.list("cake");
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0]?.recur, "weekdays");
+  assert.equal(remaining[0]?.fire_at.getDay(), 1);
+  scheduler.stop();
+
+  // Simulate host offline for 3 days: start() advances the recurring timer instead of deleting it.
+  now = new Date(2026, 11, 16, 10, 0, 0, 0);
+  const restarted = new TimerScheduler(db, {
+    minSeconds: 0.01,
+    now: () => now,
+    onFire: () => undefined,
+  });
+  restarted.start();
+  const afterRestart = restarted.list("cake");
+  assert.equal(afterRestart.length, 1);
+  assert.ok(afterRestart[0]!.fire_at.getTime() > now.getTime());
+  restarted.stop();
+  db.close();
+});

@@ -64,6 +64,8 @@ export interface RouterEdge {
   previewVoice(terminalId: string, voice: string): void;
   metronome(terminalId: string, bpm: number, beats: number, durationS: number): Promise<number>;
   playTune(terminalId: string, tempo: number, style: string, notes: TuneNote[]): Promise<number>;
+  ambient?(terminalId: string, kind: string, durationS: number): Promise<number>;
+  playWav?(terminalId: string, path: string, chime?: string): Promise<number>;
   captureStart(terminalId: string, outPath: string, seconds: number): Promise<void>;
   captureStop(terminalId: string): Promise<void>;
 }
@@ -85,6 +87,16 @@ export interface RemoteTerminal {
   charging?: boolean;
 }
 
+export interface HouseholdRoom {
+  companion_id: string;
+  name: string;
+  online: boolean;
+  live_state: string;
+  volume?: number;
+  battery_pct?: number;
+  charging?: boolean;
+}
+
 export interface RemoteSnapshot {
   companion: {
     id: string;
@@ -98,6 +110,13 @@ export interface RemoteSnapshot {
   terminals: RemoteTerminal[];
   stories: Array<{ name: string; title: string; passages: number; progress: number; passage?: string }>;
   voices: Array<{ id: string; name: string }>;
+  household?: HouseholdRoom[];
+  models?: {
+    primary: string;
+    fallback: string;
+    deep: string;
+    defaults: { primary: string; fallback: string; deep: string };
+  };
 }
 
 export interface StorySummary {
@@ -139,6 +158,7 @@ export class Router {
   readonly #ui: ui.UiContext;
   readonly #voice: voice.VoiceContext;
   #streamSeq = 0;
+  #timerTick: ReturnType<typeof setInterval> | undefined;
   #closed = false;
 
   constructor(options: RouterOptions) {
@@ -162,6 +182,7 @@ export class Router {
       clearPortraitCache: () => this.#portraitCache.clear(),
       storySummaries: (companionId) => this.storySummaries(companionId),
       parseStory: (row) => this.#parseStory(row),
+      nextStream: () => ++this.#streamSeq,
     };
     this.#voice = {
       db: this.#db,
@@ -178,6 +199,8 @@ export class Router {
       closed: () => this.#closed,
       renderHome: (state, status, caption) => ui.renderHome(this.#ui, state, status, caption),
       spokenStoryChoice: (state, transcript) => ui.spokenStoryChoice(this.#ui, state, transcript),
+      speakStoryPassage: (state) => ui.speakStoryPassage(this.#ui, state),
+      setVolume: (terminalId, level) => this.setVolume(terminalId, level),
       nextStream: () => ++this.#streamSeq,
     };
     this.#bind();
@@ -240,6 +263,10 @@ export class Router {
 
   async close(): Promise<void> {
     this.#closed = true;
+    if (this.#timerTick !== undefined) {
+      clearInterval(this.#timerTick);
+      this.#timerTick = undefined;
+    }
     this.#subscribers.clear();
     for (const terminal of this.#terminals.values()) {
       terminal.speculation?.handle.abort();
@@ -361,14 +388,35 @@ export class Router {
     return `${PORTRAIT_PATH}?v=${encodeURIComponent(id)}`;
   }
 
+  householdSnapshot(): HouseholdRoom[] {
+    const rooms: HouseholdRoom[] = [];
+    for (const companion of this.#db.listCompanions()) {
+      const terms = this.remoteTerminals(companion.id);
+      if (terms.length === 0) continue;
+      const primary = terms.find((t) => t.online) ?? terms[0]!;
+      rooms.push({
+        companion_id: companion.id,
+        name: companion.name,
+        online: terms.some((t) => t.online),
+        live_state: this.liveState(companion.id),
+        volume: primary.volume,
+        ...(primary.battery_pct === undefined ? {} : { battery_pct: primary.battery_pct }),
+        ...(primary.charging === undefined ? {} : { charging: primary.charging }),
+      });
+    }
+    return rooms;
+  }
+
   snapshot(companionId: string): RemoteSnapshot {
     const companion = this.#db.getCompanion(companionId) ?? this.defaultCompanion();
+    const household = this.householdSnapshot();
     if (companion === undefined) {
       return {
         companion: { id: companionId, name: "Lark", form: "", voice: ui.DEFAULT_VOICE, live_state: "offline" },
         terminals: [],
         stories: [],
         voices: ui.VOICES.map((voice) => ({ ...voice })),
+        ...(household.length > 0 ? { household } : {}),
       };
     }
     const portraitUrl = this.#portraitUrl(companion);
@@ -390,6 +438,7 @@ export class Router {
         ...(story.passage === undefined ? {} : { passage: story.passage }),
       })),
       voices: ui.VOICES.map((voice) => ({ ...voice })),
+      ...(household.length > 0 ? { household } : {}),
     };
   }
 
@@ -555,12 +604,12 @@ export class Router {
 
   // ---- stories ------------------------------------------------------------
 
-  async openStory(companionId: string, storyId: string, restart: boolean): Promise<void> {
-    await ui.openStory(this.#ui, companionId, storyId, restart);
+  async openStory(companionId: string, storyId: string, restart: boolean, readAloud = false): Promise<void> {
+    await ui.openStory(this.#ui, companionId, storyId, restart, readAloud);
   }
 
-  async restartStory(companionId: string, storyId: string): Promise<void> {
-    await this.openStory(companionId, storyId, true);
+  async restartStory(companionId: string, storyId: string, readAloud = false): Promise<void> {
+    await this.openStory(companionId, storyId, true, readAloud);
   }
 
   // ---- music and song identification --------------------------------------
@@ -577,6 +626,23 @@ export class Router {
     title?: string,
   ): Promise<Record<string, unknown>> {
     return await voice.audioTune(this.#voice, companionId, tempo, style, notes, title);
+  }
+
+  async audioAmbient(
+    companionId: string,
+    kind: string,
+    durationS: number,
+    sleepDim = false,
+  ): Promise<Record<string, unknown>> {
+    return await voice.audioAmbient(this.#voice, companionId, kind, durationS, sleepDim);
+  }
+
+  async broadcast(text: string): Promise<{ count: number; companions: string[] }> {
+    return await voice.broadcast(this.#voice, text);
+  }
+
+  async relayWav(fromCompanionId: string, wavPath: string, to?: string): Promise<{ count: number; terminals: string[] }> {
+    return await voice.relayWav(this.#voice, fromCompanionId, wavPath, to);
   }
 
   async audioIdentify(companionId: string, seconds: number): Promise<SongMatch & Record<string, unknown>> {
@@ -606,6 +672,29 @@ export class Router {
     this.#db.setTerminalVolume(terminalId, clamped);
     this.#edge.volume(terminalId, clamped);
     this.#notifyStateChange();
+  }
+
+  /** Redraw idle Home screens whose active timer countdown caption changed. */
+  async refreshTimerCaptions(): Promise<void> {
+    if (this.#closed) return;
+    let hasActiveTimer = false;
+    for (const state of this.#terminals.values()) {
+      const timers = this.#db.listTimers(state.companionId);
+      if (timers.length > 0) hasActiveTimer = true;
+      if (state.drawer !== "" || statusOf(state) !== "idle") continue;
+      const prev = state.caption;
+      await ui.renderHome(this.#ui, state, "idle");
+      if (state.caption !== prev) this.#notifyStateChange();
+    }
+    if (hasActiveTimer && this.#timerTick === undefined && !this.#closed) {
+      this.#timerTick = setInterval(() => {
+        void this.refreshTimerCaptions().catch(() => undefined);
+      }, 15_000);
+      this.#timerTick.unref?.();
+    } else if (!hasActiveTimer && this.#timerTick !== undefined) {
+      clearInterval(this.#timerTick);
+      this.#timerTick = undefined;
+    }
   }
 
   async setVoice(companionId: string, voiceId: string, preview: boolean): Promise<void> {

@@ -18,6 +18,7 @@ export interface StoryRun {
   body: string;
   choices: Array<{ label: string; target: number }>;
   page: number;
+  readAloud?: boolean;
 }
 
 export interface ReplyContext {
@@ -43,7 +44,7 @@ export interface TerminalState {
   busy: boolean;
   speaking: boolean;
   caption: string;
-  audio?: "metronome" | "tune" | "identify";
+  audio?: "metronome" | "tune" | "ambient" | "intercom" | "identify";
   audioStreamId?: number;
   reply?: ReplyContext;
   previousBrightness: number;

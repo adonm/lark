@@ -386,6 +386,44 @@ func (e *Edge) handleTerminalCommand(c *ipcClient, cmd ipcCommand) {
 			t.event(evPlayTune, func(ev *termEvent) { ev.streamID, ev.data = id, pcm })
 			c.reply(cmdID, map[string]any{"ok": true, "stream_id": id})
 		})
+	case "terminal.ambient":
+		spec, err := audio.NewAmbientSpec(cmd.Kind, cmd.DurationS)
+		if err != nil {
+			c.fail(cmd.ID, err)
+			return
+		}
+		id := cmd.StreamID
+		if id == 0 {
+			id = e.nextStream()
+		}
+		t.event(evAmbient, func(ev *termEvent) { ev.streamID, ev.ambientSpec = id, spec })
+		c.reply(cmd.ID, map[string]any{"ok": true, "stream_id": id})
+	case "terminal.play_wav":
+		wavPath := cmd.Path
+		streamID := cmd.StreamID
+		cmdID := cmd.ID
+		chime := cmd.Kind
+		if wavPath == "" {
+			c.fail(cmdID, errors.New("terminal.play_wav needs path"))
+			return
+		}
+		e.runIPCAsync(func() {
+			pcm, err := audio.ReadWAVPCM(wavPath)
+			if err != nil {
+				c.fail(cmdID, err)
+				return
+			}
+			if chime != "" {
+				chimeCmd := ipcCommand{Kind: chime}
+				t.event(evChime, func(ev *termEvent) { ev.c = &chimeCmd })
+			}
+			id := streamID
+			if id == 0 {
+				id = e.nextStream()
+			}
+			t.event(evPlayTune, func(ev *termEvent) { ev.streamID, ev.data = id, pcm })
+			c.reply(cmdID, map[string]any{"ok": true, "stream_id": id})
+		})
 	case "terminal.power":
 		t.event(evPower, func(ev *termEvent) { ev.c = &cmd })
 	case "terminal.volume":

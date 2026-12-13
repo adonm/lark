@@ -554,3 +554,47 @@ test("inactive panels stay findable instead of display:none", async () => {
     assert.equal(await p.page.evaluate(() => getComputedStyle(document.getElementById("panel-stories")).contentVisibility), "visible");
   } finally { await p.close(); }
 });
+
+test("household overview, broadcast, story read-aloud, and model switcher work cleanly", async () => {
+  const rich = stateUpdate({
+    household: [
+      { companion_id: "greg", name: "greg", online: true, live_state: "idle", volume: 60, battery_pct: 84, charging: true },
+      { companion_id: "cake", name: "Cake", online: true, live_state: "idle", volume: 55, battery_pct: 100, charging: false },
+    ],
+    models: {
+      primary: "opencode-go/gpt-6-luna#low",
+      fallback: "opencode-go/claude-haiku-5-5",
+      deep: "google-ai-plan/gemini-4-hydrogen#high",
+      defaults: {
+        primary: "opencode-go/gpt-6-luna#low",
+        fallback: "opencode-go/claude-haiku-5-5",
+        deep: "google-ai-plan/gemini-4-hydrogen#high",
+      },
+    },
+  });
+  const p = await open();
+  try {
+    p.deliver(rich);
+    await p.page.waitForFunction(() => document.querySelectorAll("#household-list .household-row").length === 2);
+    await p.page.fill("#say-input", "Dinner is ready");
+    await p.page.click(".broadcast-btn");
+    const bc = await p.waitForRequest((r) => r.path === "/remote/api/broadcast");
+    assert.deepEqual(bc.request.body, { text: "Dinner is ready" });
+    p.answer(bc.index, { ok: true, message: "Announced to 2 rooms.", state: rich });
+    await p.page.waitForFunction(() => document.querySelector("#feedback").textContent === "Announced to 2 rooms.");
+
+    await p.tab("stories");
+    await p.page.locator(".story-read").first().click();
+    const read = await p.waitForRequest((r) => r.path === "/remote/api/story/open");
+    assert.deepEqual(read.request.body, { story: "lost_island", read_aloud: true });
+    p.answer(read.index, { ok: true, message: "Reading aloud on device.", state: rich });
+
+    await p.tab("settings");
+    await p.page.fill("#model-primary", "opencode-go/gpt-6-luna#medium");
+    await p.page.click(".models-save");
+    const mod = await p.waitForRequest((r) => r.path === "/remote/api/models");
+    assert.equal(mod.request.body.primary, "opencode-go/gpt-6-luna#medium");
+    p.answer(mod.index, { ok: true, message: "Models updated.", state: rich });
+    await p.page.waitForFunction(() => document.querySelector("#feedback").textContent === "Models updated.");
+  } finally { await p.close(); }
+});

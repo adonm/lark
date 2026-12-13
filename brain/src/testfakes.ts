@@ -22,9 +22,12 @@ export class FakeEdge implements RouterEdge {
   readonly volumes: Array<{ terminalId: string; level: number }> = [];
   readonly previews: Array<{ terminalId: string; voice: string }> = [];
   readonly powers: Array<{ terminalId: string; brightness: number }> = [];
+  readonly chimes: Array<{ terminalId: string; kind: string }> = [];
   readonly hitsReply: EdgeHit[] = [];
   readonly metronomes: Array<{ terminalId: string; bpm: number; beats: number; durationS: number }> = [];
   readonly tunes: Array<{ terminalId: string; tempo: number; style: string; notes: unknown[] }> = [];
+  readonly ambients: Array<{ terminalId: string; kind: string; durationS: number }> = [];
+  readonly wavs: Array<{ terminalId: string; path: string; chime?: string }> = [];
   readonly captures: Array<{ terminalId: string; path: string; seconds: number }> = [];
   captureStops = 0;
   transcribeText = "";
@@ -62,7 +65,9 @@ export class FakeEdge implements RouterEdge {
 
   async stopAudio(_terminalId: string): Promise<void> {}
 
-  chime(_terminalId: string, _kind: string): void {}
+  chime(terminalId: string, kind: string): void {
+    this.chimes.push({ terminalId, kind });
+  }
 
   power(terminalId: string, brightness: number): void {
     this.powers.push({ terminalId, brightness });
@@ -98,6 +103,16 @@ export class FakeEdge implements RouterEdge {
   async playTune(terminalId: string, tempo: number, style: string, notes: unknown[]): Promise<number> {
     this.tunes.push({ terminalId, tempo, style, notes });
     return this.tunes.length;
+  }
+
+  async ambient(terminalId: string, kind: string, durationS: number): Promise<number> {
+    this.ambients.push({ terminalId, kind, durationS });
+    return 1000 + this.ambients.length;
+  }
+
+  async playWav(terminalId: string, path: string, chime?: string): Promise<number> {
+    this.wavs.push({ terminalId, path, ...(chime === undefined ? {} : { chime }) });
+    return 2000 + this.wavs.length;
   }
 
   async normalizePortrait(dir: string): Promise<number> {

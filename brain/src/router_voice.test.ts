@@ -306,6 +306,7 @@ test("a wake-agent timer runs an event turn and falls back to its line", async (
     notes: [],
     createdAt: new Date(h.now.value),
     fireAt: new Date(h.now.value),
+    recur: "",
   };
   h.brain.nextTurn("Your pasta is done.", ["Your pasta is done."]);
   await wakeTimer(h.ctx, timer);

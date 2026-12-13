@@ -35,6 +35,8 @@ before(() => {
   addPage(simple, 1, "Otters", longBody);
   addPage(simple, 2, "River Otter Facts", "An otter floats on its back while eating. Otters live in rivers.");
   addPage(simple, 3, "The Moon", "The Moon orbits the Earth and has no air.");
+  addPage(simple, 4, "Moon (disambiguation)", "Moon may refer to several things.");
+  addPage(simple, 5, "Pterodactyl", "Pterodactyls were flying reptiles from the Jurassic period. ".repeat(12));
   simple.close();
 
   const enwiki = new DatabaseSync(join(dir, "enwiki.db"));
@@ -145,4 +147,26 @@ test("planner marks a missing pack pending when the budget fits", () => {
   } finally {
     rmSync(empty, { recursive: true, force: true });
   }
+});
+
+test("search downranks disambiguation pages and supports random + stats", () => {
+  const moon = library.search("moon", { source: "simple", limit: 3 });
+  assert.equal(moon.hits[0]?.title, "The Moon");
+
+  const randAny = library.random({ source: "simple", rng: () => 0.1 });
+  assert.equal(randAny.source, "simple");
+  assert.ok(randAny.title.length > 0 && randAny.text.length > 0);
+  assert.doesNotMatch(randAny.title, /\(disambiguation\)$/i);
+
+  const randTopic = library.random({ source: "simple", topic: "pterodactyl", rng: () => 0 });
+  assert.equal(randTopic.title, "Pterodactyl");
+
+  const randBook = library.random({ source: "gutenberg", rng: () => 0 });
+  assert.equal(randBook.title, "Moby Dick");
+  assert.equal(randBook.author, "Herman Melville");
+
+  const stats = library.stats();
+  assert.equal(stats.simple.available, true);
+  assert.equal(stats.simple.total, 5);
+  assert.equal(stats.gutenberg.total, 1);
 });

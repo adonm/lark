@@ -15,9 +15,11 @@ import {
   type RemoteTokenScope,
 } from "./remote.ts";
 import type { PortraitManager } from "./portraits.ts";
+import type { ModelConfigView, ModelSpecs } from "./opencode.ts";
 import {
   REMOTE_CSP,
   assertIdle,
+  boolean,
   cookieValue,
   fail,
   integer,
@@ -116,6 +118,10 @@ export interface RemoteRoutesOptions {
   captures: CaptureStore;
   portraits?: PortraitManager;
   remoteDir?: string;
+  models?: {
+    get(): ModelConfigView;
+    set(patch: Partial<ModelSpecs> & { reset?: boolean }): ModelConfigView;
+  };
 }
 
 /** Build the /remote request handler around the shared admin state. */
@@ -124,7 +130,22 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
 } {
   const { db, router, remote, captures } = options;
   const portraits = options.portraits;
+  const modelsApi = options.models;
   const remoteDir = options.remoteDir ?? DEFAULT_REMOTE_DIR;
+
+  function buildSnapshot(companionId: string): RemoteSnapshot {
+    const snap = router.snapshot(companionId);
+    if (modelsApi !== undefined) {
+      const view = modelsApi.get();
+      snap.models = {
+        primary: view.primary,
+        fallback: view.fallback,
+        deep: view.deep,
+        defaults: view.defaults,
+      };
+    }
+    return snap;
+  }
   // Bounded portrait sheet cache shared across companions so multi-companion
   // households do not thrash disk reads on every request.
   const portraitCache = new Map<string, CachedAsset>();
@@ -245,7 +266,7 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
       res.end();
     };
     req.on("close", closeStream);
-    const initial = router.snapshot(scope.companionId);
+    const initial = buildSnapshot(scope.companionId);
     const send = (event: string, value: unknown): boolean => {
       if (closed) return false;
       res.write(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`);
@@ -264,7 +285,7 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
         closeStream();
         return;
       }
-      const snapshot = router.snapshot(scope.companionId);
+      const snapshot = buildSnapshot(scope.companionId);
       const nextKey = snapshotKey(snapshot);
       if (nextKey !== key) {
         key = nextKey;
@@ -333,6 +354,43 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
       okState(res, router, companionId, "Said it.");
       return;
     }
+    if (name === "broadcast" && method === "POST") {
+      const body = await readJson(req);
+      const message = requiredText(body.text, "text", 500, "Enter something to broadcast");
+      const result = await router.broadcast(message);
+      if (result.count === 0) throw fail(409, "No devices are online");
+      sendJson(res, 200, {
+        ok: true,
+        message: `Announced to ${result.count} ${result.count === 1 ? "room" : "rooms"}.`,
+        state: buildSnapshot(companionId),
+      });
+      return;
+    }
+    if (name === "models" && method === "POST") {
+      if (modelsApi === undefined) throw fail(503, "Model configuration unavailable");
+      const body = await readJson(req);
+      const reset = body.reset === undefined ? false : boolean(body.reset, "reset");
+      const patch: Partial<ModelSpecs> & { reset?: boolean } = reset ? { reset: true } : {};
+      if (!reset) {
+        if (body.primary !== undefined && body.primary !== "") patch.primary = text(body.primary, "primary", 160);
+        if (body.fallback !== undefined && body.fallback !== "") patch.fallback = text(body.fallback, "fallback", 160);
+        if (body.deep !== undefined && body.deep !== "") patch.deep = text(body.deep, "deep", 160);
+        if (patch.primary === undefined && patch.fallback === undefined && patch.deep === undefined) {
+          throw fail(400, "Provide primary, fallback, deep, or reset: true");
+        }
+      }
+      try {
+        modelsApi.set(patch);
+      } catch (error) {
+        throw fail(400, error instanceof Error ? error.message : String(error));
+      }
+      sendJson(res, 200, {
+        ok: true,
+        message: reset ? "Models reset to defaults." : "Models updated.",
+        state: buildSnapshot(companionId),
+      });
+      return;
+    }
     if (name === "volume" && method === "POST") {
       const body = await readJson(req);
       const terminal = requiredText(body.terminal, "terminal", 128, "Terminal is required");
@@ -352,9 +410,15 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
       if (method !== "POST") throw fail(404, "Not found");
       const body = await readJson(req);
       const story = requiredText(body.story, "story", 64, "Missing story ID");
-      if (name.endsWith("restart")) await router.restartStory(companionId, story);
-      else await router.openStory(companionId, story, false);
-      okState(res, router, companionId, name.endsWith("restart") ? "Started over on device." : "Opened on device.");
+      const readAloud = body.read_aloud === undefined ? false : boolean(body.read_aloud, "read_aloud");
+      if (name.endsWith("restart")) await router.restartStory(companionId, story, readAloud);
+      else await router.openStory(companionId, story, false, readAloud);
+      okState(
+        res,
+        router,
+        companionId,
+        readAloud ? "Reading aloud on device." : name.endsWith("restart") ? "Started over on device." : "Opened on device.",
+      );
       return;
     }
     if (name === "history" && method === "GET") {

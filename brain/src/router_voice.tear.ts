@@ -223,6 +223,7 @@ const voiceHost = host<App, Act, Record<string, unknown>, Snap>({
           createdAt: new Date(app.nowMs),
           fireAt: new Date(app.nowMs),
           notes: [],
+          recur: "",
         });
         return { ok: true };
       case "advance":

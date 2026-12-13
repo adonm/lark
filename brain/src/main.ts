@@ -133,6 +133,9 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
   let portraitsRef: PortraitManager | undefined;
 
   const timers = new TimerScheduler(db, {
+    onChange: () => {
+      void router?.refreshTimerCaptions().catch(() => undefined);
+    },
     onFire: (timer: Timer) => {
       if (router === undefined) return;
       const terminal = router.terminalForCompanion(timer.companionId);
@@ -171,6 +174,10 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     tune: async (companionId, tempo, style, notes, title) => {
       if (router === undefined) throw new Error("router is not ready");
       return await router.audioTune(companionId, tempo, style, notes, title);
+    },
+    ambient: async (companionId, kind, durationS, sleepDim) => {
+      if (router === undefined) throw new Error("router is not ready");
+      return await router.audioAmbient(companionId, kind, durationS, sleepDim);
     },
     identify: async (companionId, seconds) => {
       if (router === undefined) throw new Error("router is not ready");
