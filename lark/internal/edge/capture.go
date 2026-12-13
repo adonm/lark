@@ -29,11 +29,11 @@ const (
 	// capture goroutine to emit its RecOpStop/RecOpCancel.
 	captureStopWait = time.Second
 	// captureRecEndWait bounds the wait for the board to acknowledge that stop
-	// with MsgRecEnd before RecOpStart is sent.
-	captureRecEndWait = 120 * time.Millisecond
+	// with MsgRecEnd before RecOpStart or TtsOpStart is sent.
+	captureRecEndWait = 200 * time.Millisecond
 	// captureRecEndFresh ignores stops older than this: by then the board's
-	// audio task has certainly exited and re-sending RecOpStart is safe.
-	captureRecEndFresh = 250 * time.Millisecond
+	// audio task has certainly exited and starting a new stream is safe.
+	captureRecEndFresh = 350 * time.Millisecond
 )
 
 type micPacket struct {
@@ -100,8 +100,9 @@ type captureState struct {
 	outPath   string
 	seconds   int
 
-	session uint16
-	reason  atomic.Int32
+	session      uint16
+	reason       atomic.Int32
+	boardStopped atomic.Bool
 }
 
 func newCapture(t *Terminal, limit time.Duration) *captureState {
@@ -404,6 +405,10 @@ func (c *captureState) transcribeCommit(u *utterance) string {
 }
 
 func (c *captureState) commit(u *utterance, cached string, reuse bool, speechAt time.Time, seq uint64, specs int) {
+	// Tell the board to stop recording immediately so it closes I2S and sends
+	// MsgRecEnd in parallel with final STT (instead of staying in recording
+	// mode and rejecting fast-path or speculated TtsOpStart replies).
+	c.stopBoard()
 	text := cached
 	var stt time.Duration
 	if !reuse || text == "" {
@@ -425,6 +430,9 @@ func (c *captureState) commitText(text string, u *utterance, speechAt time.Time,
 		c.t.deps.e.emit("turn.not_caught", map[string]any{"terminal_id": c.t.info.id})
 		return
 	}
+	// Ensure the board has finished closing its recording session before the
+	// brain can respond with an immediate TtsOpStart (fast-path or speculated).
+	c.t.awaitBoardRecEnd()
 	if seq == 0 {
 		seq = c.t.nextTurn()
 	}
@@ -536,7 +544,10 @@ func (t *Terminal) awaitBoardRecEnd() {
 	}
 }
 
-func (c *captureState) finish() {
+func (c *captureState) stopBoard() {
+	if !c.boardStopped.CompareAndSwap(false, true) {
+		return
+	}
 	op := uint8(proto.RecOpStop)
 	switch cancelReason(c.reason.Load()) {
 	case cancelUser, cancelSupersede:
@@ -544,9 +555,12 @@ func (c *captureState) finish() {
 	}
 	c.t.ctrl(proto.MsgRecCtrl, proto.ProtoRecCtrl{Op: op, Session: c.session}.Encode())
 	c.t.noteCaptureStop(c.session)
-	if c.t.capture.pending.CompareAndSwap(c, nil) {
-		c.t.event(evCaptureDone, func(ev *termEvent) { ev.capture = c })
-	}
+	c.t.capture.pending.CompareAndSwap(c, nil)
+}
+
+func (c *captureState) finish() {
+	c.stopBoard()
+	c.t.event(evCaptureDone, func(ev *termEvent) { ev.capture = c })
 	c.cancelFn()
 }
 

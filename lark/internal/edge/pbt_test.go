@@ -774,3 +774,100 @@ func TestPBTPlaybackStateMachine(t *testing.T) {
 		close(brain.done)
 	}
 }
+
+// TestCommitWaitsForRecEndBeforeEmittingAndTTS guards against the fast-path /
+// speculated-turn race where TtsOpStart reached the ESP32 before the board
+// finished closing its recording session (causing media_tts_start to abort).
+func TestCommitWaitsForRecEndBeforeEmittingAndTTS(t *testing.T) {
+	e := &Edge{
+		models: &Models{tts: newFastPBTFakeTTS()},
+		brains: make(map[*ipcClient]struct{}),
+		done:   make(chan struct{}),
+		logf:   func(string, ...any) {},
+	}
+	brain := &ipcClient{e: e, out: make(chan []byte, 32), done: make(chan struct{})}
+	e.addBrain(brain)
+
+	nc := &nativeConn{
+		ctrlOut:     make(chan outMsg, 64),
+		pcmOut:      make(chan outMsg, 64),
+		endNotify:   make(chan struct{}, 1),
+		frameNotify: make(chan struct{}, 1),
+	}
+	term := &Terminal{
+		deps: terminalDeps{e: e},
+		info: terminalInfo{id: "board-rec-race"},
+		life: terminalLife{
+			events: make(chan termEvent, 32),
+			done:   make(chan struct{}),
+		},
+		cache: newClipCache(1 << 20),
+	}
+	term.conn.native.Store(nc)
+	defer close(term.life.done)
+	defer close(brain.done)
+
+	// Case 1: commit() sends RecOpStop first and waits for MsgRecEnd before emitting turn.commit.
+	capState := newCapture(term, 5*time.Second)
+	capState.session = 7
+	term.capture.pending.Store(capState)
+	term.capture.active.Store(capState)
+
+	commitDone := make(chan struct{})
+	go func() {
+		defer close(commitDone)
+		u := &utterance{pcm: make([]byte, 3200)}
+		capState.commit(u, "what time is it", true, time.Now(), 1, 1)
+	}()
+
+	// RecOpStop must be sent promptly, before turn.commit is emitted.
+	var gotStop bool
+	deadline := time.Now().Add(time.Second)
+	for !gotStop && time.Now().Before(deadline) {
+		if msg, _, ok := nc.nextMsg(); ok && msg.msgType == proto.MsgRecCtrl && len(msg.payload) >= 1 && msg.payload[0] == proto.RecOpStop {
+			gotStop = true
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !gotStop {
+		t.Fatal("expected RecOpStop before turn.commit")
+	}
+	select {
+	case raw := <-brain.out:
+		t.Fatalf("turn.commit emitted before MsgRecEnd: %s", raw)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	// Once the board reports MsgRecEnd, turn.commit fires immediately.
+	term.noteBoardRecEnd(capState.session)
+	select {
+	case raw := <-brain.out:
+		if !strings.Contains(string(raw), `"turn.commit"`) {
+			t.Fatalf("expected turn.commit, got %s", raw)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("turn.commit did not fire after MsgRecEnd")
+	}
+	<-commitDone
+
+	// Case 2: startTTS() also waits for a fresh unacknowledged RecOpStop.
+	term.noteCaptureStop(8)
+	ttsStarted := make(chan struct{})
+	go func() {
+		defer close(ttsStarted)
+		s := newTTSStream(term, 99, term.voice("f2"))
+		term.startTTS(s)
+		s.cancel()
+	}()
+	time.Sleep(25 * time.Millisecond)
+	if msg, _, ok := nc.nextMsg(); ok && msg.msgType == proto.MsgTTSCtrl {
+		t.Fatal("TtsOpStart sent before MsgRecEnd")
+	}
+	term.noteBoardRecEnd(8)
+	<-ttsStarted
+	msg, _, ok := nc.nextMsg()
+	if !ok || msg.msgType != proto.MsgTTSCtrl {
+		t.Fatalf("expected TtsOpStart after MsgRecEnd, got ok=%v type=%v", ok, msg.msgType)
+	}
+}

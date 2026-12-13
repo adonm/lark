@@ -386,6 +386,7 @@ func (s *ttsStream) synthesize(scratch *[]float32, text string, emit func([]byte
 // channel; speakStart then installs the stream and this runs once that PCM
 // stream acknowledges completion.
 func (t *Terminal) startTTS(s *ttsStream) {
+	t.awaitBoardRecEnd()
 	s.started = true
 	t.playback.tts = s
 	t.playback.awaitAck = 0
@@ -450,6 +451,7 @@ func (t *Terminal) startPCMStream(id uint64, produce func(context.Context) (<-ch
 	if t.playback.tts != nil || t.playback.pcm != nil || t.playback.awaitAck != 0 || t.playback.heldDone != 0 {
 		t.stopAudio(true)
 	}
+	t.awaitBoardRecEnd()
 	ctx, cancel := context.WithCancel(context.Background())
 	chunks, err := produce(ctx)
 	if err != nil {
