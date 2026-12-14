@@ -622,3 +622,50 @@ test("audioAmbient, broadcast, and household snapshot work across rooms", async 
   const snap = h.router.snapshot("greg");
   assert.ok(Array.isArray(snap.household) && snap.household.length === 1);
 });
+
+test("background timer caption ticks never wake sleeping or unplugged battery terminals", async () => {
+  const h = harness();
+  await connect(h);
+  h.db.insertTimer({
+    id: "t-sleep",
+    companionId: "greg",
+    label: "Alarm",
+    say: "Wake up",
+    chime: "celebrate",
+    wakeAgent: false,
+    createdAt: new Date(h.now.value).toISOString(),
+    fireAt: new Date(h.now.value + 60 * 60_000).toISOString(),
+    notes: [],
+  });
+  // Explicit refresh shows the initial pill once while awake.
+  await h.router.refreshTimerCaptions();
+  assert.equal(h.edge.lastScreen()?.caption, "Alarm · 1h");
+  const afterInitial = h.edge.screens.length;
+
+  // Repeating refresh when caption is unchanged sends zero frames.
+  await h.router.refreshTimerCaptions();
+  assert.equal(h.edge.screens.length, afterInitial);
+
+  // Unplugged esp-vocat gets zero background ticks even as time advances.
+  h.edge.emit("terminal.telemetry", {
+    terminal_id: "vocat-1", wifi_rssi: -55, battery_pct: 80, charging: false, sleeping: false, cpu_pct: 10, free_heap: 100000, uptime_s: 60,
+  });
+  h.now.value += 5 * 60_000;
+  await h.router.refreshTimerCaptions(true);
+  assert.equal(h.edge.screens.length, afterInitial);
+
+  // Charging AND sleeping terminal also gets zero background ticks.
+  h.edge.emit("terminal.telemetry", {
+    terminal_id: "vocat-1", wifi_rssi: -55, battery_pct: 80, charging: true, sleeping: true, cpu_pct: 10, free_heap: 100000, uptime_s: 120,
+  });
+  await h.router.refreshTimerCaptions(true);
+  assert.equal(h.edge.screens.length, afterInitial);
+
+  // Charging AND awake terminal DOES receive the updated countdown pill.
+  h.edge.emit("terminal.telemetry", {
+    terminal_id: "vocat-1", wifi_rssi: -55, battery_pct: 81, charging: true, sleeping: false, cpu_pct: 10, free_heap: 100000, uptime_s: 180,
+  });
+  await h.router.refreshTimerCaptions(true);
+  assert.equal(h.edge.screens.length, afterInitial + 1);
+  assert.equal(h.edge.lastScreen()?.caption, "Alarm · 55m");
+});

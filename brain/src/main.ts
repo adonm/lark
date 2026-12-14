@@ -204,7 +204,9 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       await router?.refreshCompanion(companionId);
     },
     requestPortrait: (companionId, spec) => {
-      if (portraitsRef === undefined) throw new Error("portrait generation is unavailable");
+      if (portraitsRef === undefined || !portraitsRef.available) {
+        throw new Error("portrait generation is unavailable; set LARK_IMAGE_API_KEY");
+      }
       void portraitsRef.request(companionId, spec).catch((error: unknown) => {
         log(`portrait ${companionId}: ${errMessage(error)}`);
       });

@@ -627,20 +627,28 @@ export class Router {
   }
 
   /** Redraw idle Home screens whose active timer countdown caption changed. */
-  async refreshTimerCaptions(): Promise<void> {
+  async refreshTimerCaptions(background = false): Promise<void> {
     if (this.#closed) return;
     let hasActiveTimer = false;
     for (const state of this.#terminals.values()) {
       const timers = this.#db.listTimers(state.companionId);
       if (timers.length > 0) hasActiveTimer = true;
       if (state.drawer !== "" || statusOf(state) !== "idle") continue;
-      const prev = state.caption;
-      await ui.renderHome(this.#ctx, state, "idle");
-      if (state.caption !== prev) this.#changes.notify();
+      // Incoming frames wake the ESP32 panel and disable Wi-Fi modem sleep.
+      // Never send periodic background ticks to sleeping or unplugged battery
+      // terminals, and skip any redraw when the formatted caption is unchanged.
+      if (background) {
+        if (state.telemetry?.sleeping === true) continue;
+        if (state.info.board === "esp-vocat" && state.telemetry?.charging !== true) continue;
+      }
+      const next = ui.timerCountdownPill(this.#ctx, state.companionId);
+      if (next === state.caption) continue;
+      await ui.renderHome(this.#ctx, state, "idle", next);
+      this.#changes.notify();
     }
     if (hasActiveTimer && this.#timerTick === undefined && !this.#closed) {
       this.#timerTick = setInterval(() => {
-        void this.refreshTimerCaptions().catch(() => undefined);
+        void this.refreshTimerCaptions(true).catch(() => undefined);
       }, 15_000);
       this.#timerTick.unref?.();
     } else if (!hasActiveTimer && this.#timerTick !== undefined) {

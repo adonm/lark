@@ -3,7 +3,7 @@
 # resolves GO_BIN first and exports CGO_ENABLED=1.
 host_tests=$(mktemp -d "${TMPDIR:-/tmp}/lark-check.XXXXXXXX")
 trap 'rm -rf -- "$host_tests"' EXIT
-host_cc=(gcc -std=c11 -Wall -Wextra -Werror -I firmware/main "-fsanitize=address,undefined"
+host_cc=("${CC:-gcc}" -std=c11 -Wall -Wextra -Werror -I firmware/main "-fsanitize=address,undefined"
          -fno-sanitize-recover=all -fno-pie -no-pie)
 
 phase_shell() {

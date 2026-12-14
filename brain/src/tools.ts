@@ -488,9 +488,31 @@ function patchTool(deps: ToolDeps): NativeTool {
           if (args.companion.form !== undefined) patch.form = args.companion.form;
           if (args.companion.portrait_id !== undefined) patch.portraitId = args.companion.portrait_id;
           if (args.companion.configured !== undefined) patch.configured = args.companion.configured;
-          if (args.companion.portrait !== undefined && args.companion.portrait.form !== undefined && patch.form === undefined) {
-            const trimmedForm = args.companion.portrait.form.trim();
-            if (trimmedForm !== "") patch.form = trimmedForm;
+          if (deps.db.getCompanion(companionId) === undefined) {
+            throw new ToolInputError(`companion ${companionId} not found`);
+          }
+          let portraitSpec: PortraitSpec | undefined;
+          if (args.companion.portrait !== undefined) {
+            const prompt = args.companion.portrait.prompt.trim();
+            if (prompt === "") throw new ToolInputError("companion.portrait.prompt cannot be empty");
+            if (deps.requestPortrait === undefined) throw new ToolInputError("portrait generation is unavailable");
+            portraitSpec = {
+              prompt,
+              ...(args.companion.portrait.form === undefined ? {} : { form: args.companion.portrait.form }),
+              ...(args.companion.portrait.recolor === undefined ? {} : { recolor: args.companion.portrait.recolor }),
+              ...(args.companion.portrait.edit === undefined ? {} : { edit: args.companion.portrait.edit }),
+              ...(args.companion.portrait.style === undefined ? {} : { style: args.companion.portrait.style }),
+            };
+          }
+          if (portraitSpec !== undefined) {
+            // Validate and queue the portrait before writing portrait.form so
+            // an unavailable image generator never leaves a half-applied form.
+            await deps.requestPortrait!(companionId, portraitSpec);
+            out.portrait = { queued: true };
+            if (portraitSpec.form !== undefined && patch.form === undefined) {
+              const trimmedForm = portraitSpec.form.trim();
+              if (trimmedForm !== "") patch.form = trimmedForm;
+            }
           }
           const saved = deps.db.patchCompanion(companionId, patch);
           if (saved === undefined) throw new ToolInputError(`companion ${companionId} not found`);
@@ -509,20 +531,6 @@ function patchTool(deps: ToolDeps): NativeTool {
             patch.portraitId !== undefined
           ) {
             await deps.refreshCompanion?.(companionId);
-          }
-          if (args.companion.portrait !== undefined) {
-            const prompt = args.companion.portrait.prompt.trim();
-            if (prompt === "") throw new ToolInputError("companion.portrait.prompt cannot be empty");
-            if (deps.requestPortrait === undefined) throw new ToolInputError("portrait generation is unavailable");
-            const spec: PortraitSpec = {
-              prompt,
-              ...(args.companion.portrait.form === undefined ? {} : { form: args.companion.portrait.form }),
-              ...(args.companion.portrait.recolor === undefined ? {} : { recolor: args.companion.portrait.recolor }),
-              ...(args.companion.portrait.edit === undefined ? {} : { edit: args.companion.portrait.edit }),
-              ...(args.companion.portrait.style === undefined ? {} : { style: args.companion.portrait.style }),
-            };
-            await deps.requestPortrait(companionId, spec);
-            out.portrait = { queued: true };
           }
         }
 

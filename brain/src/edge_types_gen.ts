@@ -30,6 +30,7 @@ export interface EdgeTelemetry {
   wifi_rssi: number;
   battery_pct: number;
   charging: boolean;
+  sleeping?: boolean;
   cpu_pct: number;
   free_heap: number;
   uptime_s: number;

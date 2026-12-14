@@ -44,7 +44,7 @@ export function portraitDir(ctx: UiContext, companion: Companion | undefined): s
   return ctx.portraits?.dirFor(companion.portraitId);
 }
 
-function timerCountdownPill(ctx: UiContext, companionId: string): string {
+export function timerCountdownPill(ctx: UiContext, companionId: string): string {
   const now = ctx.now();
   const next = sortedActiveTimers(ctx.db, companionId, now)[0];
   if (next === undefined) return "";

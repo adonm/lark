@@ -246,6 +246,21 @@ test("lark.state requires a companion when the session has none", async () => {
   );
 });
 
+test("patch rejects unavailable portrait generation synchronously without mutating form", async () => {
+  const d = deps();
+  d.requestPortrait = () => {
+    throw new Error("portrait generation is unavailable; set LARK_IMAGE_API_KEY");
+  };
+  await assert.rejects(
+    tool(d, "patch").execute(
+      { companion: { portrait: { prompt: "a math chalkboard", form: "a math owl" } } },
+      { sessionID: "s", signal: new AbortController().signal },
+    ),
+    /LARK_IMAGE_API_KEY/,
+  );
+  assert.equal(d.db.getCompanion("greg")?.form, "an old chameleon");
+});
+
 test("the speculation gate classifies read-only and mutating tools", async () => {
   const cases: Array<{ name: string; input: unknown; mutating: boolean }> = [
     { name: "state", input: { companion_id: "greg", include: ["me"] }, mutating: false },

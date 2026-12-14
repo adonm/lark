@@ -346,10 +346,11 @@ func (t *Terminal) connectedEvent() map[string]any {
 }
 
 func (t *Terminal) telemetry(m proto.ProtoTelemetry) {
-	t.playback.asleep.Store(m.Flags&1 != 0)
+	sleeping := m.Flags&1 != 0
+	t.playback.asleep.Store(sleeping)
 	t.deps.e.emit("terminal.telemetry", map[string]any{
 		"terminal_id": t.info.id, "wifi_rssi": int(m.WifiRssi), "battery_pct": int(m.BatteryPct),
-		"charging": m.Charging != 0, "cpu_pct": int(m.CpuPct),
+		"charging": m.Charging != 0, "sleeping": sleeping, "cpu_pct": int(m.CpuPct),
 		"free_heap": m.FreeHeap, "uptime_s": m.UptimeS,
 	})
 }
