@@ -174,7 +174,7 @@ providers authenticated later can be copied by rerunning
 
 | Role | Default model |
 | --- | --- |
-| Companion (`lark`) | `opencode-go/deepseek-v4.1-flash#low` |
+| Companion (`lark`) | `opencode-go/deepseek-v4.1-flash#max` |
 | Fallback | `opencode-go/claude-haiku-5-5` |
 | Deep subagent (`deep`) | `google-ai-plan/gemini-4-hydrogen#high` |
 

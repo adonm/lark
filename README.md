@@ -200,7 +200,7 @@ The brain embeds `@opencode/sdk` in its own process with inline config and its
 own session database. It loads only Lark's `lark.context`,
 `lark.model-fallback`, and `lark.tools` plugins (exposing `tools.lark.*` in
 psychoscript Code Mode) and never reads personal OpenCode sessions or coding
-configuration. The default companion model is `opencode-go/deepseek-v4.1-flash#low`, with
+configuration. The default companion model is `opencode-go/deepseek-v4.1-flash#max`, with
 one fallback retry on `opencode-go/claude-haiku-5-5` and a `deep` subagent on
 `google-ai-plan/gemini-4-hydrogen#high`. Switch models anytime with
 `lark models set primary <provider/model[#variant]>` or `LARK_MODEL_PRIMARY` /
