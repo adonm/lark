@@ -10,30 +10,23 @@ data_home=${XDG_DATA_HOME:-$HOME/.local/share}
 data=$data_home/lark
 units=$config/systemd/user
 env_file=$config/lark/lark.env
-pin_gpu=false
 models_only=false
 usage() {
-    printf '%s\n' 'Usage: setup-host.sh [--gpu-index INDEX]' \
-        '       setup-host.sh --models-only  # Supertonic 3, Silero v6.3, and Smart Turn v3.2; no service changes' \
+    printf '%s\n' 'Usage: setup-host.sh' \
+        '       setup-host.sh --models-only  # Silero v6.3 and Smart Turn v3.2; no service changes' \
         'The library planner keeps 20% of the data volume free (see lark status and' \
         'lark library --plan); run lark library --download --build to provision it.' \
-        'Run vulkaninfo --summary to find the intended Vulkan GPU index.'
+        'Speech (Whisper STT + Grok TTS) uses your signed-in OpenCode OAuth session or' \
+        'an optional OPENCODE_API_KEY in ~/.config/lark/lark.env.'
 }
 while (($#)); do
-    case "$1:${2-}" in
-        --gpu-index:*)
-            [[ ${2-} =~ ^[0-9]+$ ]] || { usage >&2; exit 2; }
-            pin_gpu=$2; shift 2 ;;
-        --models-only:*) models_only=true; shift ;;
-        -h:*|--help:*) usage; exit 0 ;;
+    case "$1" in
+        --models-only) models_only=true; shift ;;
+        -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
 done
 
-if "$models_only" && [[ $pin_gpu != false ]]; then
-    usage >&2
-    exit 2
-fi
 for cmd in curl sha256sum tar; do
     command -v "$cmd" >/dev/null || { echo "Install $cmd before running setup." >&2; exit 1; }
 done
@@ -41,70 +34,11 @@ if ! "$models_only"; then
     # shellcheck source=scripts/go-bin.sh
     source "$REPO_DIR/scripts/go-bin.sh"
     resolve_go >/dev/null
-    for cmd in gcc c++ cmake glslc ninja node npm python3 systemctl ffmpeg; do
+    for cmd in gcc node npm python3 systemctl ffmpeg; do
         command -v "$cmd" >/dev/null || { echo "Install $cmd before running setup." >&2; exit 1; }
     done
-    # shellcheck source=scripts/lib/spirv.sh
-    source "$REPO_DIR/scripts/lib/spirv.sh"
-    if ! use_spirv_headers; then
-        echo "Install SPIRV-Headers (or set CMAKE_PREFIX_PATH) before running setup." >&2
-        exit 1
-    fi
     systemctl --user show-environment >/dev/null
 fi
-
-install_supertonic() (
-    local name=supertonic-3-fp32
-    local sherpa_pack=sherpa-onnx-supertonic-3-tts-int8-2026-05-11
-    local sherpa_sha=82fa96f91c4ef8abaae3a14a3f4153facf88bed821d1f7331cec2700f432c427
-    local hf_rev=3cadd1ee6394adea1bd021217a0e650ede09a323
-    local models="$data/tts-models" destination stage archive out
-    destination="$models/$name"
-    if [[ -s "$destination/duration_predictor.onnx" && -s "$destination/text_encoder.onnx" &&
-        -s "$destination/vector_estimator.onnx" && -s "$destination/vocoder.onnx" &&
-        -s "$destination/tts.json" && -s "$destination/unicode_indexer.bin" && -s "$destination/voice.bin" ]]; then
-        return 0
-    fi
-    if [[ -e "$destination" || -L "$destination" ]]; then
-        printf 'Move the incomplete Supertonic 3 FP32 model at %s aside before running setup.\n' "$destination" >&2
-        return 1
-    fi
-    mkdir -p -- "$models"
-    stage=$(mktemp -d "$models/.$name.XXXXXXXX")
-    trap 'rm -rf -- "$stage"' EXIT
-    out="$stage/$name"
-    mkdir -p -- "$out"
-    # Extract binary voice styles and unicode indexer from the sherpa-onnx pack,
-    # then pull the unquantized FP32 ONNX weights from Supertone/supertonic-3.
-    if [[ -s "$models/$sherpa_pack/tts.json" && -s "$models/$sherpa_pack/unicode_indexer.bin" && -s "$models/$sherpa_pack/voice.bin" ]]; then
-        cp -- "$models/$sherpa_pack/tts.json" "$models/$sherpa_pack/unicode_indexer.bin" "$models/$sherpa_pack/voice.bin" "$out/"
-    else
-        archive="$stage/$sherpa_pack.tar.bz2"
-        if ! download_verified \
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/$sherpa_pack.tar.bz2" \
-            "$archive" "$sherpa_sha"; then
-            printf 'Supertonic 3 metadata archive failed SHA-256 verification.\n' >&2
-            return 1
-        fi
-        tar -xjf "$archive" -C "$stage" "$sherpa_pack/tts.json" "$sherpa_pack/unicode_indexer.bin" "$sherpa_pack/voice.bin"
-        mv -- "$stage/$sherpa_pack/tts.json" "$stage/$sherpa_pack/unicode_indexer.bin" "$stage/$sherpa_pack/voice.bin" "$out/"
-    fi
-    while IFS='|' read -r file checksum; do
-        if ! download_verified \
-            "https://huggingface.co/Supertone/supertonic-3/resolve/$hf_rev/onnx/$file?download=true" \
-            "$out/$file" "$checksum"; then
-            printf 'Supertonic 3 FP32 %s failed SHA-256 verification.\n' "$file" >&2
-            return 1
-        fi
-    done <<'MODELS'
-duration_predictor.onnx|c3eb91414d5ff8a7a239b7fe9e34e7e2bf8a8140d8375ffb14718b1c639325db
-text_encoder.onnx|c7befd5ea8c3119769e8a6c1486c4edc6a3bc8365c67621c881bbb774b9902ff
-vector_estimator.onnx|883ac868ea0275ef0e991524dc64f16b3c0376efd7c320af6b53f5b780d7c61c
-vocoder.onnx|085de76dd8e8d5836d6ca66826601f615939218f90e519f70ee8a36ed2a4c4ba
-MODELS
-    mv -nT -- "$out" "$destination"
-)
-install_supertonic
 
 install_model() (
     local name=$1 url=$2 checksum=$3 label=$4
@@ -177,7 +111,7 @@ trap - EXIT
 mkdir -p -- "$units" "$config/lark"
 wrap="$data/lark"
 ln -sfn -- "$REPO_DIR/scripts/lark" "$wrap"
-python3 "$REPO_DIR/scripts/setup/lark_env.py" "$env_file" "$pin_gpu"
+python3 "$REPO_DIR/scripts/setup/lark_env.py" "$env_file"
 node_bin=$(type -P node)
 python3 "$REPO_DIR/scripts/setup/systemd_units.py" "$REPO_DIR" "$data_home" \
     "$lark_bin" "$node_bin" "$units" "$env_file"
@@ -203,6 +137,7 @@ wait_for_services() {
 }
 wait_for_services
 
-printf '%s\n' 'Default voices: Sunny (f2); Story (m5) for storytelling.'
-printf '%s\n' 'lark-edge owns terminals and speech models; lark-brain owns companions, Delta Chat, and OpenCode.'
+printf '%s\n' 'Default voices: Eve (eve); Orion (orion) for storytelling.'
+printf '%s\n' 'Speech uses OpenCode Console (Whisper STT + Grok TTS) via your OpenCode OAuth login or optional OPENCODE_API_KEY in lark.env.'
+printf '%s\n' 'lark-edge owns terminals and local endpointing; lark-brain owns companions, Delta Chat, and OpenCode.'
 printf 'Configure firmware/sdkconfig.local as shown in README.md. The Lark token is in %s.\n' "$env_file"

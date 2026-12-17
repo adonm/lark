@@ -19,31 +19,35 @@ renders frames at the panel's physical size; layouts use a 120 × 120 logical
 canvas on VoCat and 160 × 120 on BOX-3. An unlinked board draws a local fallback
 face and dims after 120 seconds; touch wakes it.
 
-Lark needs one Vulkan GPU on the host. Models run without an X display.
+Lark runs on CPU with no GPU or X display required: endpointing (Silero VAD
+v6.3 and Smart Turn v3.2) runs locally on CPU, while speech recognition
+(Whisper) and speech synthesis (Grok) run over HTTPS via OpenCode Console.
 
 ## Quick start
 
 ### 1. Host
 
-Install Go 1.26, Node 26 with npm, GCC, a C++ compiler, CMake, Ninja, Vulkan
-drivers with development headers and the loader, `glslc`, the SPIR-V Headers
-CMake package, Python 3, Podman or Docker, `ffmpeg`, `curl`, and `uvx` (USB
-flashing only). Use a systemd user session.
+Install Go 1.26, Node 26 with npm, GCC, Python 3, Podman or Docker (firmware
+builds only), `ffmpeg`, `curl`, and `uvx` (USB flashing only). Use a systemd
+user session.
 
 ```sh
 ./scripts/setup-host.sh
 ```
 
-Setup builds `lark-edge`, `lark-library`, and `lark-ops` into
-`~/.local/share/lark/`, runs `npm ci` for the TypeScript brain, verifies and
-installs Parakeet Unified EN 0.6B Q8_0, Silero VAD v6.3, Smart Turn v3.2 FP32,
-and the Supertonic 3 FP32 pack, downloads `deltachat-rpc-server`, and installs
-and starts `lark-edge.service` and `lark-brain.service`.
+Setup builds `lark-edge` and `lark-library` into `~/.local/share/lark/`, runs
+`npm ci` for the TypeScript brain, verifies and installs Silero VAD v6.3 and
+Smart Turn v3.2 FP32, downloads `deltachat-rpc-server`, and installs and starts
+`lark-edge.service` and `lark-brain.service`.
 
-On a multi-GPU host, use `vulkaninfo --summary` and pass `--gpu-index INDEX`.
-`TTS_MODEL_DIR` in `~/.config/lark/lark.env` loads Supertonic from another
-directory. `LARK_REPO_DIR` locates the agent prompt and remote assets when the
-checkout moves; the units set it.
+Speech uses your signed-in OpenCode OAuth session automatically (read-only from
+`~/.local/share/lark/opencode/lark-brain.db` or
+`~/.local/share/opencode/opencode.db`), or set `OPENCODE_API_KEY` in
+`~/.config/lark/lark.env`. Optional overrides: `LARK_CONSOLE_BASE_URL`,
+`LARK_STT_MODEL` (`whisper-large-v3-turbo`), `LARK_STT_LANG` (`en`),
+`LARK_STT_PROMPT`, `LARK_TTS_MODEL` (`grok-voice-tts-1.0`), `LARK_TTS_LANG`
+(`en`), `LARK_TTS_SPEED` (`0.7`–`1.5`). `LARK_REPO_DIR` locates the agent
+prompt and remote assets when the checkout moves; the units set it.
 
 Rebuild and restart from the checkout with:
 
@@ -51,9 +55,8 @@ Rebuild and restart from the checkout with:
 ~/.local/share/lark/lark deploy
 ```
 
-It reuses the cached Parakeet build, reinstalls the binaries atomically,
-refreshes the units, and restarts both services. Setup remains the first-install
-path.
+It rebuilds and reinstalls the binaries atomically, refreshes the units, and
+restarts both services. Setup remains the first-install path.
 
 ### 2. Firmware config
 
@@ -139,9 +142,9 @@ Use `~/.local/share/lark/lark`, or put that directory on `PATH`.
 | `lark terminals [attach\|detach\|rm]` | List or edit terminals. |
 
 Captures live under `~/.local/share/lark/debug/` (directory `0700`, files
-`0600`) and are pruned after 14 days or 1 GiB. They are never uploaded, never
-used as fixtures, and only the host or a scoped `/remote` link holder can
-play, transcribe, or delete them.
+`0600`) and are pruned after 14 days or 1 GiB. They stay on disk and are never
+used as fixtures; only the host or a scoped `/remote` link holder can play,
+delete, or send them to OpenCode Console for transcription.
 
 ## Using Lark
 
@@ -156,7 +159,7 @@ Tap **Menu**:
 
 - **Stories** opens the Twee reader.
 - **Memories** lists saved memories.
-- **Voice** pages through eight voices and previews each on the device.
+- **Voice** pages through ten voices and previews each on the device.
 - **More** holds **Volume**, **Pair**, **Unpair**, and **Stats**.
 
 **Stats** shows the companion, voice, board, firmware, volume, timers, stories,
@@ -214,8 +217,6 @@ choices and tool contracts live in [ARCHITECTURE.md](ARCHITECTURE.md#agent-and-t
 - [docs/README.md](docs/README.md) — documentation index.
 - [docs/protocol.md](docs/protocol.md) — generated terminal wire catalogue.
 - [docs/endpointing.md](docs/endpointing.md) — endpoint policy and measurements.
-- [docs/stt-speed.md](docs/stt-speed.md) — local speech recognition numbers and
-  artifact pins.
 - [docs/testing.md](docs/testing.md) — gate phases, `--fast`, and timings.
 - [lark-upgrade changelog](.opencode/skills/lark-upgrade/references/changelog.md)
   — breaking changes and upgrade steps.

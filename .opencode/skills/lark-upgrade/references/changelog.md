@@ -7,6 +7,75 @@ them; the v1 record stays in git history.
 
 ---
 
+## 2026-12-17 — OpenCode Console Whisper STT and Grok TTS; remove local Parakeet/Supertonic GPU stack
+
+### Affects
+- Host: `lark-edge` and `lark-brain` rebuild; Vulkan/GPU build and runtime dependencies removed; local Silero VAD v6.3 and Smart Turn v3.2 remain on CPU.
+- Config: `~/.config/lark/lark.env` (`GGML_VK_VISIBLE_DEVICES` and `TTS_MODEL_DIR` retired; optional `OPENCODE_API_KEY` or existing OpenCode OAuth login used for Console speech).
+- SQLite: `companions.voice` values in `~/.local/share/lark/lark.db`.
+- API/CLI: `GET /health` model map keys renamed from `parakeet`/`supertonic` to `stt`/`tts`; `lark status` prints `stt`/`tts`; voice IDs replaced across `/api/companions`, `lark_patch`, and voice menus.
+- Web/Remote: `/remote` voice buttons show the 10 Grok voices and Diagnostics privacy copy reflects OpenCode Console transcription.
+
+### Breaking Changes
+- Local Parakeet STT (Vulkan GPU, `transcribe.cpp`/GGML) and local Supertonic 3 TTS (CPU ONNX) are removed. `scripts/build-parakeet.sh`, `scripts/lib/spirv.sh`, `setup-host.sh --gpu-index`, and `docs/stt-speed.md` are gone.
+- Speech recognition now calls OpenCode Console Whisper (`whisper-large-v3-turbo`) and speech synthesis streams 24 kHz PCM from OpenCode Console Grok TTS (`grok-voice-tts-1.0`) over HTTPS (`https://opencode.ai/inference/openai/v1`). Voice turns and clicked Diagnostics transcriptions now send speech audio to OpenCode Console; local debug WAV captures still remain on disk under `~/.local/share/lark/debug/` unless transcribed.
+- The 10 Supertonic voice IDs (`f1`–`f5`, `m1`–`m5`) are replaced with 10 curated Grok voices: `eve` (default), `orion` (storytelling), `ara`, `rex`, `sal`, `leo`, `luna`, `cosmo`, `rigel`, `sirius`.
+- Edge model health keys are renamed from `parakeet` and `supertonic` to `stt` and `tts` (`GET /health` still exposes top-level booleans `stt` and `tts`).
+- `lark-edge` authenticates to OpenCode Console via `OPENCODE_API_KEY` if set, otherwise read-only from active `opencode` OAuth credentials in `~/.local/share/lark/opencode/lark-brain.db` or `~/.local/share/opencode/opencode.db`. Missing credentials report `stt`/`tts` as `error` at startup.
+
+### How to Detect
+- `sqlite3 "file:$HOME/.local/share/lark/lark.db?mode=ro" "SELECT id, voice FROM companions WHERE voice NOT IN ('', 'eve', 'orion', 'ara', 'rex', 'sal', 'leo', 'luna', 'cosmo', 'rigel', 'sirius');"` returns rows (`f1`–`f5`/`m1`–`m5`).
+- `grep -E '^(GGML_VK_VISIBLE_DEVICES|TTS_MODEL_DIR)=' ~/.config/lark/lark.env` matches obsolete keys.
+- `curl -s http://127.0.0.1:8765/health` still lists `parakeet` or `supertonic` inside `models`.
+
+### Upgrade Steps
+1. Stop both services and back up `lark.db` and `lark.env`:
+   ```sh
+   systemctl --user stop lark-brain.service lark-edge.service
+   cp -a ~/.config/lark/lark.env ~/.config/lark/lark.env.bak
+   sqlite3 ~/.local/share/lark/lark.db ".backup '$HOME/.local/share/lark/lark.db.bak'"
+   ```
+2. Remap old Supertonic voice IDs in `~/.local/share/lark/lark.db` while the brain is stopped:
+   ```sql
+   UPDATE companions
+   SET voice = CASE voice
+     WHEN 'f2' THEN 'eve'
+     WHEN 'f1' THEN 'eve'
+     WHEN 'f3' THEN 'eve'
+     WHEN 'f4' THEN 'eve'
+     WHEN 'm5' THEN 'orion'
+     WHEN 'f5' THEN 'luna'
+     WHEN 'm4' THEN 'ara'
+     WHEN 'm1' THEN 'sirius'
+     WHEN 'm2' THEN 'leo'
+     WHEN 'm3' THEN 'rex'
+     ELSE 'eve'
+   END
+   WHERE voice NOT IN ('eve', 'orion', 'ara', 'rex', 'sal', 'leo', 'luna', 'cosmo', 'rigel', 'sirius');
+   PRAGMA integrity_check;
+   ```
+   Require `integrity_check` to return `ok`.
+3. Edit `~/.config/lark/lark.env`: remove `GGML_VK_VISIBLE_DEVICES` and `TTS_MODEL_DIR` if present. Optionally add `OPENCODE_API_KEY=<key>` (or rely on an active signed-in OpenCode OAuth credential in `~/.local/share/lark/opencode/lark-brain.db` or `~/.local/share/opencode/opencode.db`). Optional overrides: `LARK_CONSOLE_BASE_URL`, `LARK_STT_MODEL`, `LARK_STT_LANG`, `LARK_STT_PROMPT`, `LARK_TTS_MODEL`, `LARK_TTS_LANG`, `LARK_TTS_SPEED`.
+4. Rebuild and deploy both host services (no `--gpu-index` flag):
+   ```sh
+   ./scripts/setup-host.sh
+   ```
+5. Optional disk cleanup after verification (frees local Parakeet + Supertonic weights and Vulkan build cache):
+   ```sh
+   rm -rf ~/.local/share/lark/models \
+          ~/.local/share/lark/tts-models \
+          ~/.cache/lark/parakeet-native \
+          ~/.local/share/lark/stt-models/parakeet-unified-en-0.6b-Q8_0.gguf
+   ```
+
+### Verification
+- `curl -s http://127.0.0.1:8765/health` reports `"ok": true`, `"stt": true`, `"tts": true`, `"smart_turn": true`, and `models` keys `stt`, `tts`, `smart_turn`, `silero` all `"ready"`.
+- `~/.local/share/lark/lark doctor` prints `Doctor: all checks passed` and exits `0`.
+- `sqlite3 "file:$HOME/.local/share/lark/lark.db?mode=ro" "SELECT id, name, voice FROM companions;"` shows only valid Grok voice IDs.
+- A tap-to-talk voice turn transcribes via Console Whisper and replies smoothly via streamed Console Grok TTS.
+
+---
+
 ## 2026-11-29 — firmware 0.26.0: tap-to-talk only; listening mode removed
 
 ### Affects

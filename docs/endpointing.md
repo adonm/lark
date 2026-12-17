@@ -1,9 +1,10 @@
 # Endpointing
 
-Lark keeps the mic open through thinking pauses and uses local transcription to
-decide when to send. **Send** ends recording now; **Cancel** discards it.
-Firmware advertises `caps.edge_endpoint` when audio is ready, so the edge owns
-endpointing rather than the board.
+Lark keeps the mic open through thinking pauses, uses local CPU Silero VAD v6.3
+and Smart Turn v3.2 to gate pauses, and submits whole clips to OpenCode Console
+Whisper (`whisper-large-v3-turbo`) once speech pauses. **Send** ends recording
+now; **Cancel** discards it. Firmware advertises `caps.edge_endpoint` when
+audio is ready, so the edge owns endpointing rather than the board.
 
 ## Policy
 
@@ -22,20 +23,21 @@ the floor only vetoes noise, including VAD false positives and its silence tail.
 
 | Rule | Default | Behaviour |
 | --- | ---: | --- |
-| Probe pause | 250 ms | Decode one growing clip, serialized with committed decodes |
-| Speculation | 180 ms | Start a probe when Smart Turn ≥ 0.40; cancel on new voiced audio or changed text |
+| Quiet probe & speculation | 180 ms | Launch one Whisper probe once speech pauses; emit `turn.speculate` on non-empty text; cancel on new voiced speech |
 | Quiet commit | 400 ms | Gated silence; Smart Turn ≥ 0.90 and no incomplete trailing word |
-| Cap | 1,200 ms | Gated silence; commits regardless of transcript completeness |
+| Cap | 1,200 ms | Gated silence; commits regardless of transcript completeness (awaits in-flight quiet probe if it already covers the utterance) |
 | Hesitation cap | 2,200 ms | Short or incomplete text with Smart Turn below 0.25 waits this long |
 | Monologue | 20 s | Continuous gated speech commits even without a pause |
 | No-speech discard | 6 s | A tap capture with no gated speech closes without a turn |
 | Capture cap | 60 s | Any capture ends at 60 s |
 
 Silence is measured from the last frame that was both VAD-positive and above
-the floor. Transcript growth cannot extend it. Parakeet probes can hallucinate
-words on room noise, so probe text only advances when the decoded audio
-contained gated speech; a first nonempty decode counts, and later probes must
-not reduce the word count.
+the floor. Transcript growth cannot extend it. Probes never run while the user
+is actively speaking; at most one quiet probe runs per pause, and high
+`no_speech_prob` (`>= 0.85` across all Whisper segments) is filtered to empty.
+When the 1,200 ms cap or Send fires while a quiet probe covering the final
+voiced frame is still in flight, commit awaits that in-flight request instead
+of issuing a duplicate transcription call.
 
 The quiet-commit path refuses to cut a turn that ends in a conjunction, article,
 possessive, preposition, auxiliary, copula, filler, or trailing comma:

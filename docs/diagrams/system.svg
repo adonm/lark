@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 710" width="880" height="710" role="img" aria-labelledby="system-title system-desc">
   <title id="system-title">Lark system map</title>
-  <desc id="system-desc">Two ESP32 terminals connect over TCP and UDP to the Go edge, which runs voice activity detection, Smart Turn, Parakeet speech recognition, Supertonic speech synthesis, and the pixel renderer. The edge talks to the Node brain over a Unix socket. The brain owns HTTP, SQLite, OpenCode, Delta Chat, and remote controls, and reaches OpenCode Zen, a Chatmail relay, OpenTunnel, and portrait generation over HTTPS. Host-only tools provision the library and push firmware updates.</desc>
+  <desc id="system-desc">Two ESP32 terminals connect over TCP and UDP to the Go edge, which runs local CPU Silero VAD and Smart Turn endpointing, OpenCode Console Whisper speech recognition, OpenCode Console Grok speech synthesis, and the pixel renderer. The edge talks to the Node brain over a Unix socket. The brain owns HTTP, SQLite, OpenCode, Delta Chat, and remote controls, and reaches OpenCode Console, a Chatmail relay, OpenTunnel, and portrait generation over HTTPS. Host-only tools provision the library and push firmware updates.</desc>
   <style>
     svg {
       --ink: #1f2328;
@@ -97,13 +97,13 @@
   <text x="123" y="329" text-anchor="middle" class="tiny">TCP + UDP</text>
   <rect x="210" y="292" width="150" height="48" class="chip"/>
   <text x="285" y="312" text-anchor="middle" class="body">VAD + Smart Turn</text>
-  <text x="285" y="329" text-anchor="middle" class="tiny">Silero v5, CPU</text>
+  <text x="285" y="329" text-anchor="middle" class="tiny">Silero v6.3, CPU</text>
   <rect x="372" y="292" width="150" height="48" class="chip"/>
-  <text x="447" y="312" text-anchor="middle" class="body">Parakeet STT</text>
-  <text x="447" y="329" text-anchor="middle" class="tiny">Vulkan, whole clip</text>
+  <text x="447" y="312" text-anchor="middle" class="body">Whisper STT</text>
+  <text x="447" y="329" text-anchor="middle" class="tiny">Console HTTPS</text>
   <rect x="534" y="292" width="150" height="48" class="chip"/>
-  <text x="609" y="312" text-anchor="middle" class="body">Supertonic TTS</text>
-  <text x="609" y="329" text-anchor="middle" class="tiny">streamed PCM</text>
+  <text x="609" y="312" text-anchor="middle" class="body">Grok TTS</text>
+  <text x="609" y="329" text-anchor="middle" class="tiny">Console 24 kHz PCM</text>
   <rect x="696" y="292" width="136" height="48" class="chip"/>
   <text x="764" y="312" text-anchor="middle" class="body">pixel renderer</text>
   <text x="764" y="329" text-anchor="middle" class="tiny">RGB565 / RLE / LZ4</text>

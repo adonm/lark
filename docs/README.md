@@ -8,7 +8,6 @@ protocol, data model, and invariants.
 | --- | --- |
 | [protocol.md](protocol.md) | Generated terminal wire catalogue and constants. Change `lark/protospec/spec.go`, then run `go generate ./...`. |
 | [endpointing.md](endpointing.md) | Edge endpoint policy, Smart Turn gating, tap-to-talk, and synthetic replay results. |
-| [stt-speed.md](stt-speed.md) | Local Parakeet measurements, artifact pins, and the native build. |
 | [testing.md](testing.md) | Gate phases, `--fast`, per-area checks, and timings. |
 | [diagrams/](diagrams/) | Hand-authored SVG diagrams used by the README and architecture. |
 | [lark-upgrade changelog](../.opencode/skills/lark-upgrade/references/changelog.md) | Breaking changes and upgrade steps applied by the `lark-upgrade` skill. |

@@ -1,9 +1,8 @@
 # Testing
 
 `./scripts/check.sh` is the gate: shell checks, TypeScript typecheck and the
-whole brain suite, Python setup tests, Go vet and the race suite, the tagged
-Parakeet compile when a native bridge is available, host C tests under
-ASan/UBSan, tracked-file hygiene, and `scripts/lint-shims.sh`. A final diagram
+whole brain suite, Python setup tests, Go vet and the race suite, host C tests
+under ASan/UBSan, tracked-file hygiene, and `scripts/lint-shims.sh`. A final diagram
 phase checks every `docs/diagrams/*.svg` for well-formed XML, `<title>` and
 `<desc>`, and forbidden scripts, `foreignObject`, event handlers, or external
 references. Run the gate before every push.
@@ -69,11 +68,7 @@ the full shell and hygiene passes. Run the full gate before push.
 
 - `LARK_PLAYWRIGHT_MODULE` points `--remote-ui` at the Playwright module
   directory.
-- `LARK_PARAKEET_NATIVE` reuses a verified native prefix for the Parakeet
-  compile phase.
 - `LARK_FAST_BASE` sets the default base for `--fast`.
-- `TTS_MODEL_DIR` pointing at a missing pack makes TTS-dependent health
-  reports unavailable (CI does this deliberately).
 
 ## CLI inspection
 
@@ -103,7 +98,6 @@ Local: 16 cores, Go 1.26.10, Node 26.5, warm build cache, Go test cache warm.
 | python | 0.0 s |
 | vet (+ `go mod verify`) | 0.5 s |
 | go-race | 0.0 s |
-| parakeet compile | 0.5 s |
 | host C (ASan/UBSan, both boards) | 1.1 s |
 | hygiene | 0.5 s |
 | diagrams | 0.0 s |
@@ -126,5 +120,6 @@ controls.
   with the transcript.
 - Hardware QA, live Delta Chat, and tunnel checks need a board, a paired
   account, and `opentunnel`; they are not part of the offline gate.
-- TTS/STT model readiness is reported as unavailable when `TTS_MODEL_DIR`
-  points at a missing pack, as CI deliberately does.
+- STT/TTS readiness reports `"error"` when neither `OPENCODE_API_KEY` nor an
+  active `opencode` SQLite OAuth credential is present (offline checks use
+  deterministic fakes and `httptest` servers).

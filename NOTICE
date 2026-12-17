@@ -3,15 +3,11 @@ Lark
 Lark's source code is licensed under the Apache License, Version 2.0
 (see LICENSE). Third-party software and model weights keep their own terms.
 
-Speech:
+Speech & Endpointing:
 * sherpa-onnx and its Go bindings (v2) — Apache-2.0; ONNX Runtime — MIT.
   https://github.com/k2-fsa/sherpa-onnx
   https://github.com/microsoft/onnxruntime
-* Supertonic 3 TTS model weights and assets — MIT.
-  https://huggingface.co/Supertone/supertonic-3
-* transcribe.cpp, GGML, and Silero VAD — MIT.
-  https://github.com/handy-computer/transcribe.cpp
-  https://github.com/ggml-org/ggml
+* Silero VAD v6.3 — MIT.
   https://github.com/snakers4/silero-vad
 * Smart Turn v3.2 — BSD-2-Clause.
   https://github.com/pipecat-ai/smart-turn
@@ -21,12 +17,6 @@ Speech:
 * shazamio-core WASM port — MIT. Local Shazam fingerprint generation; matches
   are requested from Shazam's public discovery service.
   https://github.com/inrixia/shazamio-core
-* Parakeet Unified EN 0.6B Q8_0 GGUF — the quantizer's pinned model
-  card labels the conversion CC BY 4.0; NVIDIA lists the NVIDIA Open
-  Model License Agreement for the base model. Consult both before
-  redistributing the weights.
-  https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/tree/843b1b175ace04f5a89d379c79e2518c0d065b25
-  https://huggingface.co/nvidia/parakeet-unified-en-0.6b
 
 Offline content library:
 * Wikipedia and Simple English Wikipedia article text — Creative Commons

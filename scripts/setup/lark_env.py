@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 
-def write_env_file(path, pin_gpu):
+def write_env_file(path):
     path = Path(path)
     old = path.read_text() if path.exists() else (
         "LARK_HOST=0.0.0.0\nLARK_PORT=8765\nLARK_DEVICE_PORT=8766\n"
@@ -18,8 +18,6 @@ def write_env_file(path, pin_gpu):
     settings = {}
     if not re.search(r"^LARK_CHATMAIL_RELAY=", old, re.M):
         settings["LARK_CHATMAIL_RELAY"] = "nine.testrun.org"
-    if pin_gpu != "false":
-        settings["GGML_VK_VISIBLE_DEVICES"] = pin_gpu
     kept = [line for line in old.splitlines(keepends=True)
             if line.strip().partition("=")[0].rstrip() not in settings.keys()]
     text = "".join(kept)
@@ -37,7 +35,7 @@ def write_env_file(path, pin_gpu):
 
 
 def main(argv):
-    write_env_file(argv[0], argv[1])
+    write_env_file(argv[0])
 
 
 if __name__ == "__main__":

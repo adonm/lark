@@ -32,7 +32,7 @@ in the codebase.
 
 3. **Apply offline host, config, systemd, and SQLite steps**
    - Apply the changelog's filesystem renames, `lark.env` key updates, systemd unit updates, and SQLite schema/data SQL.
-   - Run `./scripts/setup-host.sh --gpu-index 0`, then confirm `lark-edge.service` and `lark-brain.service` are running cleanly. For a server-only update, `~/.local/share/lark/lark deploy` rebuilds and installs the edge, refreshes the units, and restarts both services.
+   - Run `./scripts/setup-host.sh`, then confirm `lark-edge.service` and `lark-brain.service` are running cleanly. For a server-only update, `~/.local/share/lark/lark deploy` rebuilds and installs the edge, refreshes the units, and restarts both services.
 
 4. **Upgrade companions, memory, and stories through the live server**
    - Authenticate HTTP requests with `X-Lark-Token: <LARK_TOKEN>` (from `lark.env`), or use the native `lark_*` tools: `lark_state`, `lark_patch`, `lark_story`, `lark_library`, `lark_emit`.

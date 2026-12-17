@@ -20,21 +20,22 @@ class LarkEnvTest(unittest.TestCase):
         self.path = Path(self.tmp.name) / "lark.env"
 
     def test_new_file_gets_defaults_and_a_token(self):
-        text = lark_env.write_env_file(self.path, "false")
+        text = lark_env.write_env_file(self.path)
         self.assertRegex(text, r"(?m)^LARK_TOKEN=[0-9a-f]{64}$")
         self.assertIn("LARK_HOST=0.0.0.0\n", text)
         self.assertIn("LARK_CHATMAIL_RELAY=nine.testrun.org\n", text)
-        self.assertNotIn("GGML_VK_VISIBLE_DEVICES", text)
         self.assertNotIn("OPENCODE_SERVER_PASSWORD", text)
 
     def test_existing_values_are_kept(self):
         self.path.write_text(
             "LARK_HOST=127.0.0.1\n"
-            "LARK_TOKEN=abc\n")
-        text = lark_env.write_env_file(self.path, "1")
+            "LARK_TOKEN=abc\n"
+            "OPENCODE_API_KEY=key-123\n")
+        text = lark_env.write_env_file(self.path)
         self.assertIn("LARK_HOST=127.0.0.1\n", text)
         self.assertIn("LARK_TOKEN=abc\n", text)
-        self.assertIn("GGML_VK_VISIBLE_DEVICES=1\n", text)
+        self.assertIn("OPENCODE_API_KEY=key-123\n", text)
+        self.assertIn("LARK_CHATMAIL_RELAY=nine.testrun.org\n", text)
 
 
 class SystemdUnitsTest(unittest.TestCase):

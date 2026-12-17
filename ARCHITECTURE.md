@@ -7,18 +7,20 @@ portraits, and remote controls. They speak one typed NDJSON protocol over a
 Unix socket, so either side can restart without dropping the other's hardware
 session.
 
-Numbers below were measured on the reference host (16 CPU cores, one Vulkan
-GPU, NVMe). Treat small differences as noise.
+Numbers below were measured on the reference host (16 CPU cores, NVMe). Treat
+small differences as noise.
 
 ## Process and code map
 
 **`lark-edge` — real-time media.** Binds the terminal listener on TCP and UDP
-`:8766`, the brain IPC socket (`$LARK_DATA_DIR/edge.sock`, `0600`), and loads
-Parakeet STT, Silero VAD, Smart Turn, and Supertonic TTS in the background. It owns
-the terminal protocol (binary frames in RGB565/RLE565/LZ4/JPEG, touch events,
-control messages, 16 kHz mono s16le PCM), endpointing, capture DSP, playback
-queueing, and frame encoding. STT needs a Vulkan GPU; Supertonic and Silero run
-through sherpa-onnx and the checksummed libraries in `$ORIGIN/lib`.
+`:8766`, the brain IPC socket (`$LARK_DATA_DIR/edge.sock`, `0600`), loads local
+CPU Silero VAD v6.3 and Smart Turn v3.2, and initializes OpenCode Console
+Whisper STT and Grok TTS clients in the background. It owns the terminal
+protocol (binary frames in RGB565/RLE565/LZ4/JPEG, touch events, control
+messages, 16 kHz mono s16le PCM), endpointing, capture DSP, playback queueing,
+and frame encoding. No GPU is required; Silero and Smart Turn run on CPU
+through sherpa-onnx / ONNX Runtime and the checksummed libraries in
+`$ORIGIN/lib`.
 
 On start the edge prints `lark-edge terminal=… udp=… brain=…`. Every brain
 connection immediately receives `ready` (model states) plus one
@@ -47,7 +49,7 @@ so the edge owns endpointing.
 | `lark/cmd/lark-library/` | Standalone library provisioner. |
 | `lark/cmd/lark-ops/` | OTA firmware build, upload, and confirmation. |
 | `lark/internal/edge/` | Terminal server, IPC, capture/utterance loop, TTS prefetch, WAV, models. |
-| `lark/internal/audio/` | WAV/PCM synthesis and resampling, metronome/tune synth, Smart Turn, Parakeet STT, Supertonic TTS. |
+| `lark/internal/audio/` | WAV/PCM synthesis and resampling, metronome/tune synth, Smart Turn, OpenCode Console auth, Whisper STT, Grok TTS. |
 | `lark/internal/pixel/` | Canvas, icons, screens, scene/menu layout, portrait normalization, LUT grades, frame encoder. |
 | `lark/internal/proto/` | Generated terminal wire codec shared by edge and firmware. |
 | `lark/internal/library/` | FTS5 downloads, index builders, story-text import, and the `lark-library` CLI. |
@@ -62,7 +64,7 @@ three binaries to `~/.local/share/lark/` and symlinks this wrapper next to them.
 
 ## Voice turn
 
-![Voice-turn timeline: mic RTP, edge endpointing, Parakeet STT, OpenCode first token, streamed Supertonic TTS, playback](docs/diagrams/voice-turn.svg)
+![Voice-turn timeline: mic RTP, edge endpointing, Console Whisper STT, OpenCode first token, streamed Console Grok TTS, playback](docs/diagrams/voice-turn.svg)
 
 1. **Tap → mic.** Firmware starts capture and acknowledges `rec_start`
    (measured 14.5–28.7 ms). Audio is 16 kHz mono PCM in 20 ms RTP packets; the
@@ -73,20 +75,23 @@ three binaries to `~/.local/share/lark/` and symlinks this wrapper next to them.
    **400 ms** of gated silence when Smart Turn ≥ 0.90 and the transcript does not
    end in a function word, possessive, article, preposition, auxiliary, or
    filler; otherwise at the **1.2 s** cap, extended to **2.2 s** for short
-   hesitant fragments. A continuous monologue commits at **20 s**. Parakeet
-   probes run every **250 ms**. Speculation starts after **180 ms** of quiet when
-   Smart Turn ≥ 0.40; new voiced audio or a changed transcript cancels it. Full
-   policy: [docs/endpointing.md](docs/endpointing.md).
-3. **STT.** Whole-clip Parakeet on Vulkan with 150 ms of silence padding on each
-   side: p50 **96 ms**, p95 **133 ms** in the engine benchmark. The edge sends
-   `turn.speculate`, `turn.commit`, and `turn.cancel` events.
+   hesitant fragments. A continuous monologue commits at **20 s**. A single
+   quiet probe runs after **180 ms** of silence (never during active speech) and
+   starts speculation once its transcript returns; new voiced audio cancels it.
+   If the cap or Send fires while that quiet probe is still in flight, commit
+   awaits and reuses it rather than sending a duplicate request. Full policy:
+   [docs/endpointing.md](docs/endpointing.md).
+3. **STT.** Whole-clip Whisper (`whisper-large-v3-turbo`) via OpenCode Console
+   over persistent TLS keep-alive, hinted with the active companion's name. The
+   edge sends `turn.speculate`, `turn.commit`, and `turn.cancel` events.
 4. **Model turn.** A speculative or committed prompt goes to the companion's
    long-lived OpenCode session. First token p50 ≈ **1.47 s**, p95 ≈ **1.90 s**
    for the primary model. A primary that accepts a prompt but emits nothing for
    **8 s** is interrupted and retried once on the fallback.
 5. **Speech.** The brain splits the streaming reply into sentences and sends
-   `terminal.speak_chunk`; the edge synthesizes and queues PCM ahead of display
-   frames. Playback prefill is **250 ms**.
+   `terminal.speak_chunk`; the edge streams 24 kHz PCM from OpenCode Console
+   Grok TTS (`grok-voice-tts-1.0`), resamples incrementally to 16 kHz at unity
+   gain, and queues PCM ahead of display frames. Playback prefill is **250 ms**.
 6. **Playback.** The device reports `playback.done`; the brain records the turn.
 
 Screens are static: a frame is encoded only when state changes. Nothing
@@ -159,7 +164,7 @@ On disk:
 - `deltachat/` — one RPC account directory per companion.
 - `opencode/` — embedded OpenCode session database and imported provider
   credentials.
-- `stt-models/`, `tts-models/`, `lib/`, `bin/` — pinned model and native assets.
+- `stt-models/`, `lib/`, `bin/` — pinned Silero VAD / Smart Turn ONNX models, sherpa-onnx/ORT shared libraries, and `deltachat-rpc-server`.
 - `debug/` — local microphone captures and transcripts.
 
 ## Agent and tools
@@ -273,15 +278,18 @@ remote page and its SSE stream use scoped tokens instead).
   invalidates the previous one for that contact. `/remote off` or
   `remote/api/revoke` stops the tunnel and drops every token for the companion.
   Tunnels start lazily and are remembered by key, not raw token.
-- **Microphone captures stay local.** `lark capture` and the `/remote`
-  Diagnostics tab share one capture path. WAVs and transcripts live
-  only in `~/.local/share/lark/debug/` (directory `0700`, files `0600`), are
-  pruned after 14 days or 1 GiB, are never uploaded, and are never used as
-  fixtures. One capture runs per companion at a time; delete removes both files.
+- **Microphone captures stay on disk unless transcribed.** `lark capture` and
+  the `/remote` Diagnostics tab share one capture path. WAVs and `.txt`
+  transcripts live in `~/.local/share/lark/debug/` (directory `0700`, files
+  `0600`), are pruned after 14 days or 1 GiB, and are never used as fixtures.
+  Voice turns and explicit **Transcribe** actions send speech audio over HTTPS
+  to OpenCode Console Whisper (`whisper-large-v3-turbo`); replies are
+  synthesized by OpenCode Console Grok TTS (`grok-voice-tts-1.0`). One capture
+  runs per companion at a time; delete removes both files.
 - **OpenCode is isolated.** Lark never reads the user's personal OpenCode
-  sessions, plugins, or coding `AGENTS.md`. Portrait generation and
-  model calls use the `opencode` provider credentials or a Console API key in
-  Lark's own data directory.
+  sessions, plugins, or coding `AGENTS.md`. Conversation, speech (Whisper/Grok),
+  and portrait generation authenticate with `OPENCODE_API_KEY` or read-only
+  access to the active `opencode` OAuth credential in SQLite.
 - **Transport is not encrypted.** Device TCP/UDP, the device HTTP server, and
   the admin API assume a trusted LAN. The device token gates `HELLO`; the admin
   token gates `/api/` and `/ota/`. `/remote` is exposed through OpenTunnel over

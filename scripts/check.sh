@@ -69,7 +69,6 @@ timeit brain phase_brain
 timeit python phase_python
 timeit vet phase_vet
 timeit go-race phase_race
-timeit parakeet-compile phase_parakeet_compile
 timeit c-host phase_c_host
 timeit hygiene phase_hygiene
 timeit diagrams phase_diagrams
