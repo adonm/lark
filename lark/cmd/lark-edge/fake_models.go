@@ -20,12 +20,12 @@ func (f *fakeTranscriber) Close()                                             {}
 
 type fakeSynthesizer struct{}
 
-func (f *fakeSynthesizer) Generate(string, audio.Voice, func() bool) ([]float32, int) {
+func (f *fakeSynthesizer) Generate(context.Context, string, audio.Voice) ([]float32, int, error) {
 	raw := make([]float32, audio.SampleRate/4)
 	for i := range raw {
 		raw[i] = float32(0.18 * math.Sin(2*math.Pi*220*float64(i)/audio.SampleRate))
 	}
-	return raw, audio.SampleRate
+	return raw, audio.SampleRate, nil
 }
 func (f *fakeSynthesizer) Close() {}
 

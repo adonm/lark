@@ -69,7 +69,7 @@ function harness(options: {
     name: "Greg",
     form: "an old chameleon",
     personality: "dry",
-    voice: "f2",
+    voice: "eve",
     configured: true,
     portraitId: options.portrait ?? "",
   });
@@ -92,7 +92,7 @@ function harness(options: {
 }
 
 async function connect(h: Harness): Promise<void> {
-  h.edge.emit("ready", { models: { parakeet: { state: "ready" }, supertonic: { state: "ready" } } });
+  h.edge.emit("ready", { models: { stt: { state: "ready" }, tts: { state: "ready" } } });
   h.edge.emit("terminal.connected", TERMINAL);
   await settle();
 }
@@ -389,7 +389,7 @@ test("a device reply within the 60 s window is sent back to Delta Chat", async (
   await settle();
   assert.match(
     h.brain.inputs.at(-1)?.text ?? "",
-    /^Speaker: Sam via Delta Chat \(public\)\nhow is the garden\n\[state: now: .* · form: an old chameleon · voice: f2 · volume: 55% · timers: none\]$/,
+    /^Speaker: Sam via Delta Chat \(public\)\nhow is the garden\n\[state: now: .* · form: an old chameleon · voice: eve · volume: 55% · timers: none\]$/,
   );
   h.edge.emit("playback.done", { terminal_id: "vocat-1", stream_id: 1, aborted: false, underruns_delta: 0 });
   await settle();
@@ -448,10 +448,10 @@ test("volume, voice and unpair menus call shared commands", async () => {
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-voice", value: "voice" });
   await settle();
   assert.equal(h.edge.lastScreen()?.kind, "voice");
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "voice-m5", value: "m5" });
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "voice-orion", value: "orion" });
   await settle();
-  assert.equal(h.db.getCompanion("greg")?.voice, "m5");
-  assert.equal(h.edge.previews.at(-1)?.voice, "m5");
+  assert.equal(h.db.getCompanion("greg")?.voice, "orion");
+  assert.equal(h.edge.previews.at(-1)?.voice, "orion");
 
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-back", value: "" });
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-unpair", value: "unpair" });
@@ -558,12 +558,12 @@ test("connecting restores default panel brightness so offline-dimmed boards wake
   assert.deepEqual(h.edge.powers, [{ terminalId: "vocat-1", brightness: 85 }]);
 });
 
-test("story read-aloud mode narrates in m5 Story voice and interrupts on choice", async () => {
+test("story read-aloud mode narrates in orion Orion voice and interrupts on choice", async () => {
   const h = harness();
   await connect(h);
   await h.router.openStory("greg", "lantern", false, true);
   assert.equal(h.edge.lastScreen()?.kind, "reader");
-  assert.equal(h.edge.starts[0]?.voice, "m5");
+  assert.equal(h.edge.starts[0]?.voice, "orion");
   assert.match(h.edge.spoken.map((s) => s.text).join(" "), /small lantern/i);
 
   // Tapping a choice stops the current narration and narrates the next passage.

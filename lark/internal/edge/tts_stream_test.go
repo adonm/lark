@@ -2,7 +2,11 @@ package edge
 
 import (
 	"bytes"
+	"context"
+	"encoding/binary"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,7 +16,7 @@ import (
 	proto "lark/internal/proto"
 )
 
-// streamFakeTTS emits pre-baked 24 kHz chunks through the progress API. gate,
+// streamFakeTTS emits pre-baked 24 kHz chunks through the streaming API. gate,
 // when non-nil, holds back every chunk after the first so a test can observe
 // that audio left the edge before synthesis finished.
 type streamFakeTTS struct {
@@ -34,23 +38,25 @@ func newStreamFakeTTS(chunks int, samples int) *streamFakeTTS {
 	return &streamFakeTTS{chunk: chunk, chunks: chunks}
 }
 
-func (f *streamFakeTTS) Generate(string, audio.Voice, func() bool) ([]float32, int) {
+func (f *streamFakeTTS) SampleRate() int { return audio.ConsoleTTSRate }
+
+func (f *streamFakeTTS) Generate(context.Context, string, audio.Voice) ([]float32, int, error) {
 	f.batch.Store(true)
 	raw := make([]float32, 0, len(f.chunk)*f.chunks)
 	for range f.chunks {
 		raw = append(raw, f.chunk...)
 	}
-	return raw, audio.SupertonicRate
+	return raw, audio.ConsoleTTSRate, nil
 }
 
-func (f *streamFakeTTS) GenerateStream(_ string, _ audio.Voice, keepGoing func() bool, emit func([]float32) bool) (int, bool) {
+func (f *streamFakeTTS) GenerateStream(ctx context.Context, _ string, _ audio.Voice, emit func([]float32) bool) (int, bool, error) {
 	for i := 0; i < f.chunks; i++ {
-		if !keepGoing() {
-			return audio.SupertonicRate, f.emits.Load() > 0
+		if ctx.Err() != nil {
+			return audio.ConsoleTTSRate, f.emits.Load() > 0, ctx.Err()
 		}
 		f.emits.Add(1)
 		if !emit(f.chunk) {
-			return audio.SupertonicRate, true
+			return audio.ConsoleTTSRate, true, nil
 		}
 		if i == 0 && f.started != nil {
 			close(f.started)
@@ -58,16 +64,24 @@ func (f *streamFakeTTS) GenerateStream(_ string, _ audio.Voice, keepGoing func()
 		if i == 0 && f.gate != nil {
 			select {
 			case <-f.gate:
+			case <-ctx.Done():
+				return audio.ConsoleTTSRate, true, ctx.Err()
 			case <-time.After(5 * time.Second):
-				return audio.SupertonicRate, true
+				return audio.ConsoleTTSRate, true, nil
 			}
 		}
 		if f.delay > 0 {
-			time.Sleep(f.delay)
+			timer := time.NewTimer(f.delay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return audio.ConsoleTTSRate, true, ctx.Err()
+			}
 		}
 	}
 	f.finish.Store(true)
-	return audio.SupertonicRate, true
+	return audio.ConsoleTTSRate, true, nil
 }
 
 func (f *streamFakeTTS) Close() {}
@@ -110,7 +124,7 @@ func (st *streamTerminal) nextPCM(t *testing.T, timeout time.Duration) []byte {
 // The first chunk must leave the edge while the synthesizer is still blocked
 // on a later chunk. A batch-only path would emit nothing until it returned.
 func TestTTSStreamForwardsFirstChunkBeforeSynthesisEnds(t *testing.T) {
-	fake := newStreamFakeTTS(3, 13230) // 300 ms per chunk at 44.1 kHz
+	fake := newStreamFakeTTS(3, 7200) // 300 ms per chunk at 24 kHz
 	fake.gate = make(chan struct{})
 	fake.started = make(chan struct{})
 	st := newStreamTerminal(fake)
@@ -154,7 +168,7 @@ func TestTTSStreamForwardsFirstChunkBeforeSynthesisEnds(t *testing.T) {
 	for range fake.chunks {
 		raw = append(raw, fake.chunk...)
 	}
-	want, err := audio.SynthPCM(raw, audio.SupertonicRate)
+	want, err := audio.SynthPCM(raw, audio.ConsoleTTSRate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +178,7 @@ func TestTTSStreamForwardsFirstChunkBeforeSynthesisEnds(t *testing.T) {
 }
 
 func TestTTSStreamCancelStopsSynthesisMidStream(t *testing.T) {
-	fake := newStreamFakeTTS(40, 13230)
+	fake := newStreamFakeTTS(40, 7200)
 	fake.delay = 20 * time.Millisecond
 	st := newStreamTerminal(fake)
 	go st.s.run()
@@ -216,17 +230,19 @@ func TestTTSStreamFallsBackWhenProgressUnavailable(t *testing.T) {
 // noProgressTTS reports that streaming is unavailable and tracks the batch call.
 type noProgressTTS struct{ batch atomic.Bool }
 
-func (f *noProgressTTS) Generate(_ string, _ audio.Voice, _ func() bool) ([]float32, int) {
+func (f *noProgressTTS) SampleRate() int { return audio.ConsoleTTSRate }
+
+func (f *noProgressTTS) Generate(context.Context, string, audio.Voice) ([]float32, int, error) {
 	f.batch.Store(true)
 	raw := make([]float32, 4800)
 	for i := range raw {
 		raw[i] = 0.25
 	}
-	return raw, audio.SupertonicRate
+	return raw, audio.ConsoleTTSRate, nil
 }
 
-func (f *noProgressTTS) GenerateStream(string, audio.Voice, func() bool, func([]float32) bool) (int, bool) {
-	return 0, false
+func (f *noProgressTTS) GenerateStream(context.Context, string, audio.Voice, func([]float32) bool) (int, bool, error) {
+	return 0, false, nil
 }
 
 func (f *noProgressTTS) Close() {}
@@ -261,11 +277,11 @@ type orderTTS struct {
 	texts []string
 }
 
-func (f *orderTTS) Generate(text string, _ audio.Voice, _ func() bool) ([]float32, int) {
+func (f *orderTTS) Generate(_ context.Context, text string, _ audio.Voice) ([]float32, int, error) {
 	f.mu.Lock()
 	f.texts = append(f.texts, text)
 	f.mu.Unlock()
-	return []float32{0.1, 0.1, 0.1, 0.1}, audio.SampleRate
+	return []float32{0.1, 0.1, 0.1, 0.1}, audio.SampleRate, nil
 }
 
 func (f *orderTTS) Close() {}
@@ -360,8 +376,8 @@ func TestTTSStreamCancelledBeforeStartNeverSynthesizes(t *testing.T) {
 }
 
 func TestTTSStreamPacesLongSpeechWithoutExceedingLead(t *testing.T) {
-	// 8 chunks × 100 ms at 44.1 kHz = 800 ms of speech with a 150 ms max lead.
-	fake := newStreamFakeTTS(8, 4410)
+	// 8 chunks × 100 ms at 24 kHz = 800 ms of speech with a 150 ms max lead.
+	fake := newStreamFakeTTS(8, 2400)
 	st := newStreamTerminal(fake)
 	st.s.maxLead = 150 * time.Millisecond
 
@@ -397,8 +413,8 @@ func TestTTSStreamPacesLongSpeechWithoutExceedingLead(t *testing.T) {
 }
 
 func TestTTSStreamCancelUnblocksPacingImmediately(t *testing.T) {
-	// 20 chunks × 500 ms = 10 s of speech with a tiny 100 ms max lead.
-	fake := newStreamFakeTTS(20, 22050)
+	// 20 chunks × 500 ms at 24 kHz = 10 s of speech with a tiny 100 ms max lead.
+	fake := newStreamFakeTTS(20, 12000)
 	st := newStreamTerminal(fake)
 	st.s.maxLead = 100 * time.Millisecond
 	go st.s.run()
@@ -446,5 +462,55 @@ func TestPendingEndDeliveredInOrderWhenPCMQueueFull(t *testing.T) {
 	}
 	if _, _, ok4 := nc.nextMsg(); ok4 {
 		t.Fatal("unexpected fourth message after pendingEnd drained")
+	}
+}
+
+// TestTTSStreamConsole24kStreamsAndCancelsHTTP verifies real ConsoleTTS
+// integration with ttsStream: 24 kHz HTTP PCM streams immediately to 16 kHz
+// wire packets, and cancel() aborts the in-flight HTTP request promptly.
+func TestTTSStreamConsole24kStreamsAndCancelsHTTP(t *testing.T) {
+	t.Setenv("OPENCODE_API_KEY", "test-key")
+	// 300 ms of 24 kHz s16le PCM exceeds the 250 ms prefill threshold so the
+	// first chunk flushes while the server is still streaming.
+	chunkPCM := make([]byte, audio.ConsoleTTSRate*3/10*2)
+	for i := 0; i < len(chunkPCM); i += 2 {
+		binary.LittleEndian.PutUint16(chunkPCM[i:], uint16(int16(6000)))
+	}
+	aborted := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/pcm")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		_, _ = w.Write(chunkPCM)
+		if fl != nil {
+			fl.Flush()
+		}
+		<-r.Context().Done()
+		close(aborted)
+	}))
+	defer srv.Close()
+
+	auth := audio.NewConsoleAuth(audio.ConsoleAuthConfig{BaseURL: srv.URL})
+	tts := audio.NewConsoleTTS(auth, audio.ConsoleTTSConfig{})
+	defer tts.Close()
+
+	st := newStreamTerminal(tts)
+	go st.s.run()
+	st.s.push("hello console streaming")
+
+	first := st.nextPCM(t, 2*time.Second)
+	if len(first) == 0 {
+		t.Fatal("expected streamed PCM packet from ConsoleTTS")
+	}
+	st.s.cancel()
+	select {
+	case <-aborted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel did not abort in-flight ConsoleTTS HTTP request")
+	}
+	select {
+	case <-st.s.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ttsStream did not exit after cancel")
 	}
 }

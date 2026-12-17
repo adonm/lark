@@ -28,7 +28,6 @@ const (
 	endpointSpecQuiet     = 180 * time.Millisecond
 	endpointCap           = 1200 * time.Millisecond
 	endpointHesitationCap = 2200 * time.Millisecond
-	endpointProbeEvery    = 250 * time.Millisecond
 	endpointMonologue     = 20 * time.Second
 	vadTail               = 320 * time.Millisecond
 

@@ -610,7 +610,7 @@
         durations, start,
         el("div", { id: "capture-progress", class: "row-sub", role: "status", "aria-live": "polite" }),
         el("div", { id: "capture-reason", class: "row-sub" }),
-        el("p", { class: "capture-privacy", text: "Room audio stays on this server and is served only to the holder of this scoped link; it is never uploaded to a third party." }),
+        el("p", { class: "capture-privacy", text: "Room audio stays on this server and is served only to the holder of this scoped link; clicking Transcribe sends the clip to OpenCode Console for speech recognition." }),
       ]);
       root.append(card, el("p", { class: "section-label", text: "Recent captures" }), el("div", { id: "capture-list", class: "panel-list" }));
       return card;

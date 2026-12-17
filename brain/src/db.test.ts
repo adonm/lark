@@ -87,7 +87,7 @@ test("companions upsert, patch, list, and delete", () => {
     name: "Cake",
     configured: true,
     personality: "a curious cat",
-    voice: "f2",
+    voice: "eve",
     updatedAt: 1000,
   });
   assert.equal(created.id, "cake");

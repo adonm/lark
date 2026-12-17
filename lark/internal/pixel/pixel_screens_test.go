@@ -31,19 +31,19 @@ func TestEveryScreenFitsSafeAreaAndNoTextOverflow(t *testing.T) {
 	invite := "https://i.delta.chat/#72120f6660ef1a2151b318904197b15e&i=abcdef1234567890&s=1234567890abcdef&a=greg%40example.org"
 
 	voices := []Tile{
-		{ID: "f2", Label: "Sunny"}, {ID: "m5", Label: "Story"}, {ID: "f5", Label: "Gentle"},
-		{ID: "m4", Label: "Friendly"}, {ID: "f1", Label: "Calm"}, {ID: "f3", Label: "Clear"},
-		{ID: "f4", Label: "Crisp"}, {ID: "m1", Label: "Lively"}, {ID: "m2", Label: "Deep"},
-		{ID: "m3", Label: "Steady"},
+		{ID: "eve", Label: "Eve"}, {ID: "orion", Label: "Orion"}, {ID: "ara", Label: "Ara"},
+		{ID: "rex", Label: "Rex"}, {ID: "sal", Label: "Sal"}, {ID: "leo", Label: "Leo"},
+		{ID: "luna", Label: "Luna"}, {ID: "cosmo", Label: "Cosmo"}, {ID: "rigel", Label: "Rigel"},
+		{ID: "sirius", Label: "Sirius"},
 	}
 	for _, spec := range []Spec{SpecVoCat, SpecBox3} {
 		sname := specName(spec)
 		safePhys := physicalRect(spec.Safe, spec.ArtScale)
 		th := DefaultTheme()
-		voiceP1, v1Hits, _ := RenderVoiceWithHits(spec, voices, "f2", 0, th)
-		voiceP2, _, _ := RenderVoiceWithHits(spec, voices, "f2", 1, th)
+		voiceP1, v1Hits, _ := RenderVoiceWithHits(spec, voices, "eve", 0, th)
+		voiceP2, _, _ := RenderVoiceWithHits(spec, voices, "eve", 1, th)
 		volImg, _, _ := RenderVolumeWithHits(spec, 60, 0, th)
-		statsImg, _, _ := RenderStatsWithHits(spec, []Row{{"Companion", "Greg"}, {"Voice", "Sunny"}}, th)
+		statsImg, _, _ := RenderStatsWithHits(spec, []Row{{"Companion", "Greg"}, {"Voice", "Eve"}}, th)
 		menuImg, _, _ := RenderMenuWithHits(spec, 0, th)
 		homeRec, _, _ := RenderHomeWithHits(spec, nil, nil, GradeDay, "recording", "")
 		homeHint, _, _ := RenderHomeWithHits(spec, nil, nil, GradeDay, "", "")
@@ -197,9 +197,10 @@ func TestGeneratePixelRenderSamples(t *testing.T) {
 		save(sname+"-home-caption",
 			renderHome(spec, nil, poses[0], GradeDay, "speaking", "Message from Mum: dinner's ready"))
 		voices := []Tile{
-			{ID: "f2", Label: "Sunny"}, {ID: "m5", Label: "Story"}, {ID: "f5", Label: "Gentle"},
-			{ID: "m4", Label: "Friendly"}, {ID: "f1", Label: "Calm"}, {ID: "f3", Label: "Clear"},
-			{ID: "f4", Label: "Crisp"}, {ID: "m1", Label: "Lively"},
+			{ID: "eve", Label: "Eve"}, {ID: "orion", Label: "Orion"}, {ID: "ara", Label: "Ara"},
+			{ID: "rex", Label: "Rex"}, {ID: "sal", Label: "Sal"}, {ID: "leo", Label: "Leo"},
+			{ID: "luna", Label: "Luna"}, {ID: "cosmo", Label: "Cosmo"}, {ID: "rigel", Label: "Rigel"},
+			{ID: "sirius", Label: "Sirius"},
 		}
 		menuP1, _, _ := RenderMenuWithHits(spec, 0, th)
 		save(sname+"-menu-p1", menuP1)
@@ -207,8 +208,8 @@ func TestGeneratePixelRenderSamples(t *testing.T) {
 			menuP2, _, _ := RenderMenuWithHits(spec, 1, th)
 			save(sname+"-menu-p2", menuP2)
 		}
-		voiceP1, _, _ := RenderVoiceWithHits(spec, voices, "f2", 0, th)
-		voiceP2, _, _ := RenderVoiceWithHits(spec, voices, "f2", 1, th)
+		voiceP1, _, _ := RenderVoiceWithHits(spec, voices, "eve", 0, th)
+		voiceP2, _, _ := RenderVoiceWithHits(spec, voices, "eve", 1, th)
 		save(sname+"-voice-p1", voiceP1)
 		save(sname+"-voice-p2", voiceP2)
 		volImg, _, _ := RenderVolumeWithHits(spec, 60, 0, th)

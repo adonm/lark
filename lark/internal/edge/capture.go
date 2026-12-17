@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -42,10 +43,11 @@ type micPacket struct {
 }
 
 type probeResult struct {
-	at   time.Duration
-	n    int
-	text string
-	err  error
+	at       time.Duration
+	voicedAt time.Duration
+	n        int
+	text     string
+	err      error
 }
 
 type smartTurnRequest struct {
@@ -62,8 +64,8 @@ type smartTurnResult struct {
 // copies just that tail instead of the whole utterance.
 const smartTurnWindowBytes = sampleRate * 2 * 8
 
-// probeScratch grows one clip across probes instead of allocating a fresh
-// utterance copy every 250 ms. Only one probe runs at a time, and a new fill
+// probeScratch grows one clip across quiet probes instead of allocating a fresh
+// utterance copy on every pause. Only one probe runs at a time, and a new fill
 // happens after the previous result arrives, so the worker never reads a
 // buffer that is being rewritten.
 type probeScratch struct {
@@ -196,15 +198,15 @@ func (c *captureState) run() {
 	defer vad.Close()
 	u := &utterance{pcm: make([]byte, 0, utteranceBytes(c.limit))}
 	var (
-		probeCh       <-chan probeResult
-		probeAt       time.Duration
-		probeLaunchAt time.Duration
-		probeText     string
-		scratch       probeScratch
-		specSeq       uint64
-		specAt        time.Duration
-		specLive      bool
-		specCount     int
+		probeCh             <-chan probeResult
+		probeVoicedAt       time.Duration = -1
+		probeLaunchVoicedAt time.Duration = -1
+		probeText           string
+		scratch             probeScratch
+		specSeq             uint64
+		specVoicedAt        time.Duration = -1
+		specLive            bool
+		specCount           int
 		// smartProb belongs to smartProbAt; -1 means no prediction for the
 		// current pause yet. A busy worker keeps its buffer untouched until the
 		// result returns, so predicting never races the RTP packet loop.
@@ -221,15 +223,43 @@ func (c *captureState) run() {
 	// STT and Smart Turn run off the packet loop. Pass an owned copy of the
 	// scratch clip to Transcribe so a slow or timed-out worker cannot race
 	// with a subsequent scratch.fill.
-	launchProbe := func(n int, at time.Duration) {
+	launchProbe := func(n int, at, voicedAt time.Duration) {
 		clip := bytes.Clone(scratch.fill(u.pcm, n))
 		ch := make(chan probeResult, 1)
 		probeCh = ch
+		probeLaunchVoicedAt = voicedAt
 		ctx := probeCtx
 		go func() {
-			text, err := c.t.transcribe(ctx, clip, true)
-			ch <- probeResult{at: at, n: n, text: text, err: err}
+			text, err := c.t.transcribe(ctx, clip)
+			ch <- probeResult{at: at, voicedAt: voicedAt, n: n, text: text, err: err}
 		}()
+	}
+
+	// Only probe once speech has paused for endpointSpecQuiet, and at most once
+	// per pause (covering the current lastVoicedAt), avoiding redundant WAN STT
+	// requests while the speaker is still talking.
+	maybeLaunchQuietProbe := func(at time.Duration) {
+		if probeCh != nil || len(u.pcm) == 0 || !u.policy.voiced || u.policy.inVoice {
+			return
+		}
+		if at-u.policy.lastVoicedAt < endpointSpecQuiet {
+			return
+		}
+		if probeVoicedAt >= u.policy.lastVoicedAt || probeLaunchVoicedAt >= u.policy.lastVoicedAt {
+			return
+		}
+		launchProbe(len(u.pcm), at, u.policy.lastVoicedAt)
+	}
+
+	commitCapture := func() {
+		reuse := probeText != "" && u.policy.voiced && probeVoicedAt == u.policy.lastVoicedAt
+		var inFlight <-chan probeResult
+		if !reuse && probeCh != nil && u.policy.voiced && probeLaunchVoicedAt == u.policy.lastVoicedAt {
+			inFlight = probeCh
+		} else {
+			cancelProbes()
+		}
+		c.commit(u, probeText, reuse, inFlight, speechAt, specSeq, specCount)
 	}
 
 	smartReq := make(chan smartTurnRequest, 1)
@@ -288,7 +318,7 @@ func (c *captureState) run() {
 		if d.discards() {
 			c.emitCancel(specSeq, "noise")
 		} else {
-			c.commit(u, probeText, probeText != "" && probeAt >= u.policy.lastVoicedAt, speechAt, specSeq, specCount)
+			commitCapture()
 		}
 		return true
 	}
@@ -310,7 +340,7 @@ func (c *captureState) run() {
 			case cancelSupersede:
 				return
 			default:
-				c.commit(u, probeText, probeText != "" && probeAt >= u.policy.lastVoicedAt, speechAt, specSeq, specCount)
+				commitCapture()
 				return
 			}
 		case result := <-smartRes:
@@ -322,12 +352,13 @@ func (c *captureState) run() {
 			if result.err != nil || result.text == "" {
 				break
 			}
-			probeAt, probeText = result.at, result.text
+			probeVoicedAt, probeText = result.voicedAt, result.text
 			u.policy.observeProgress(result.text)
-			at := u.clock()
-			if !specLive && u.policy.voiced && !u.policy.inVoice && at-u.policy.lastVoicedAt >= endpointSpecQuiet {
+			at := max(u.clock(), result.at)
+			if !specLive && u.policy.voiced && !u.policy.inVoice &&
+				result.voicedAt == u.policy.lastVoicedAt && at-u.policy.lastVoicedAt >= endpointSpecQuiet {
 				specSeq = c.t.nextTurn()
-				specAt = at
+				specVoicedAt = u.policy.lastVoicedAt
 				specLive = true
 				specCount++
 				speechMS := int64(0)
@@ -346,23 +377,10 @@ func (c *captureState) run() {
 			}
 			c.putSlot(pkt.pcm)
 			at := u.clock()
-			silence := at - u.policy.lastVoicedAt
-			// Trailing silence needs one probe that covers every voiced frame;
-			// re-probing silence at the packet rate both saturates Parakeet and
-			// cannot improve the transcript. probeAt only advances on a
-			// successful transcript, so throttle failed/empty probes too.
-			quietProbe := !u.policy.inVoice && u.policy.voiced && silence >= endpointSpecQuiet &&
-				probeAt < u.policy.lastVoicedAt &&
-				(probeLaunchAt <= u.policy.lastVoicedAt || at-probeLaunchAt >= endpointProbeEvery)
-			probeDue := probeCh == nil && len(u.pcm) > 0 &&
-				((u.policy.inVoice && at-probeLaunchAt >= endpointProbeEvery) || quietProbe)
-			if probeDue {
-				launchProbe(len(u.pcm), at)
-				probeLaunchAt = at
-			}
-			// A speculation only dies when speech actually resumes; comparing
-			// durations against endpointBytes cancelled it during silence.
-			if specLive && u.policy.inVoice && at > specAt+endpointFrame {
+			maybeLaunchQuietProbe(at)
+			// A speculation only dies when new voiced speech arrives past the
+			// pause it speculated on.
+			if specLive && u.policy.inVoice && u.policy.lastVoicedAt > specVoicedAt {
 				c.emitCancel(specSeq, "speech")
 				specLive = false
 			}
@@ -389,6 +407,7 @@ func (c *captureState) run() {
 			if u.policy.inVoice && at-u.policy.lastVoicedAt >= endpointFrame {
 				u.policy.inVoice = false
 			}
+			maybeLaunchQuietProbe(at)
 			if finishIfStopped(at) {
 				return
 			}
@@ -397,14 +416,14 @@ func (c *captureState) run() {
 }
 
 func (c *captureState) transcribeCommit(u *utterance) string {
-	text, err := c.t.transcribe(c.ctx, u.clip(), false)
+	text, err := c.t.transcribe(c.ctx, u.clip())
 	if err != nil {
 		return ""
 	}
 	return text
 }
 
-func (c *captureState) commit(u *utterance, cached string, reuse bool, speechAt time.Time, seq uint64, specs int) {
+func (c *captureState) commit(u *utterance, cached string, reuse bool, inFlight <-chan probeResult, speechAt time.Time, seq uint64, specs int) {
 	// Tell the board to stop recording immediately so it closes I2S and sends
 	// MsgRecEnd in parallel with final STT (instead of staying in recording
 	// mode and rejecting fast-path or speculated TtsOpStart replies).
@@ -413,7 +432,18 @@ func (c *captureState) commit(u *utterance, cached string, reuse bool, speechAt 
 	var stt time.Duration
 	if !reuse || text == "" {
 		start := time.Now()
-		text = c.transcribeCommit(u)
+		if inFlight != nil {
+			select {
+			case res := <-inFlight:
+				if res.err == nil && res.text != "" {
+					text = res.text
+				}
+			case <-c.ctx.Done():
+			}
+		}
+		if text == "" && c.ctx.Err() == nil {
+			text = c.transcribeCommit(u)
+		}
 		stt = time.Since(start)
 	}
 	if c.ctx.Err() != nil {
@@ -643,13 +673,16 @@ func writeWAVAtomic(path string, pcm []byte) error {
 
 var errNoSTT = errors.New("STT unavailable")
 
-func (t *Terminal) transcribe(ctx context.Context, pcm []byte, probe bool) (string, error) {
+func (t *Terminal) transcribe(ctx context.Context, pcm []byte) (string, error) {
 	stt := t.deps.e.models.transcriber()
 	if stt == nil {
 		return "", errNoSTT
 	}
-	if probe {
-		ctx = audio.WithProbe(ctx)
+	if name := t.companionName(); name != "" {
+		if !strings.HasSuffix(name, ".") && !strings.HasSuffix(name, "!") && !strings.HasSuffix(name, "?") {
+			name += "."
+		}
+		ctx = audio.WithSTTPrompt(ctx, name)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

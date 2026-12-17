@@ -3,6 +3,7 @@ package edge
 import (
 	"context"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -136,17 +137,18 @@ type terminalLife struct {
 
 // terminalScreen is owned by the actor goroutine and the render worker.
 type terminalScreen struct {
-	mode         terminalMode
-	rev          uint64
-	nativeRev    uint16
-	actionRev    uint16
-	hasActionRev bool
-	needFull     atomic.Bool
-	hits         []pixel.HitBox
-	actions      map[string]pixel.Action
-	page         Screen
-	kind         string
-	gen          uint64
+	mode          terminalMode
+	rev           uint64
+	nativeRev     uint16
+	actionRev     uint16
+	hasActionRev  bool
+	needFull      atomic.Bool
+	companionName atomic.Pointer[string]
+	hits          []pixel.HitBox
+	actions       map[string]pixel.Action
+	page          Screen
+	kind          string
+	gen           uint64
 }
 
 // terminalCapture holds the active recording, the lock-free done probe, and
@@ -555,6 +557,9 @@ func (t *Terminal) render(s Screen, full bool) {
 	if s.Kind == "" {
 		return
 	}
+	if name := strings.TrimSpace(s.CompanionName); name != "" {
+		t.screen.companionName.Store(&name)
+	}
 	t.screen.page = s
 	t.screen.kind = s.Kind
 	t.setModeFromScreen(s)
@@ -622,6 +627,13 @@ func chimeCode(kind string) (byte, bool) {
 	return 0, false
 }
 
+func (t *Terminal) companionName() string {
+	if p := t.screen.companionName.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
 func (t *Terminal) voice(id string) audio.Voice {
 	v := audio.ByID(id)
 	if v.ID == "" {
@@ -635,4 +647,8 @@ func (t *Terminal) nextTurn() uint64 {
 }
 
 // logf avoids importing log in every helper file.
-func (t *Terminal) logf(format string, args ...any) { t.deps.e.logf(format, args...) }
+func (t *Terminal) logf(format string, args ...any) {
+	if t.deps.e != nil && t.deps.e.logf != nil {
+		t.deps.e.logf(format, args...)
+	}
+}

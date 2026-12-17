@@ -15,9 +15,9 @@ import (
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
-	// Bulk Wikipedia/Gutenberg provisioning lives in lark-library and OTA in
-	// lark-ops so this binary keeps SQLite, the downloaders, and net/http out
-	// of its footprint.
+	// Bulk Wikipedia/Gutenberg provisioning lives in lark-library so this
+	// binary stays focused on real-time terminal media, local endpointing,
+	// and OpenCode Console speech clients.
 	if err := run(); err != nil {
 		log.Fatal(err)
 	}

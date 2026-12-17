@@ -16,20 +16,20 @@ import { evalPassage, flagsMap, flagsSlice, matchChoice, type Story } from "./st
 import { SpeechStream } from "./speech.ts";
 import { errMessage } from "./util.ts";
 
-export const DEFAULT_VOICE = "f2";
-export const STORY_VOICE = "m5";
+export const DEFAULT_VOICE = "eve";
+export const STORY_VOICE = "orion";
 
 export const VOICES = [
-  { id: "f2", name: "Sunny" },
-  { id: "m5", name: "Story" },
-  { id: "f5", name: "Gentle" },
-  { id: "m4", name: "Friendly" },
-  { id: "f1", name: "Calm" },
-  { id: "f3", name: "Clear" },
-  { id: "f4", name: "Crisp" },
-  { id: "m1", name: "Lively" },
-  { id: "m2", name: "Deep" },
-  { id: "m3", name: "Steady" },
+  { id: "eve", name: "Eve" },
+  { id: "orion", name: "Orion" },
+  { id: "ara", name: "Ara" },
+  { id: "rex", name: "Rex" },
+  { id: "sal", name: "Sal" },
+  { id: "leo", name: "Leo" },
+  { id: "luna", name: "Luna" },
+  { id: "cosmo", name: "Cosmo" },
+  { id: "rigel", name: "Rigel" },
+  { id: "sirius", name: "Sirius" },
 ] as const;
 
 export interface UiContext extends BaseRouterContext {
@@ -355,7 +355,7 @@ function statsRows(ctx: UiContext, state: TerminalState): Array<{ title: string;
   const companion = ctx.db.getCompanion(state.companionId);
   const rows = [
     { title: "Companion", text: companion?.name ?? "—" },
-    { title: "Voice", text: companion?.voice === "" ? "Sunny" : companion?.voice ?? "—" },
+    { title: "Voice", text: companion?.voice === "" ? "Eve" : companion?.voice ?? "—" },
     { title: "Terminal", text: state.info.board === "" ? state.id : `${state.info.board} · ${state.info.firmware}` },
     { title: "Volume", text: `${ctx.db.getTerminalVolume(state.id)}%` },
     { title: "Timers", text: String(ctx.db.countTimers(state.companionId)) },

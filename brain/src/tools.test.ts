@@ -97,7 +97,7 @@ const VALID: Array<{ name: string; input: unknown }> = [
       companion: {
         name: "Gregory",
         personality: "dry",
-        voice: "f2",
+        voice: "eve",
         form: "a cat",
         portrait_id: "p".repeat(32),
         portrait: { prompt: "a bright pixel cat", form: "a cat" },

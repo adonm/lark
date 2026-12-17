@@ -312,10 +312,11 @@ func (s *ttsStream) run() {
 }
 
 // streamingSynthesizer optionally delivers synthesized samples before the
-// whole utterance is finished. Supertonic implements it; injected test backends
-// that only implement Generate take the batch path.
+// whole utterance is finished. Console Grok TTS implements it; injected test
+// backends that only implement Generate take the batch path.
 type streamingSynthesizer interface {
-	GenerateStream(text string, voice audio.Voice, keepGoing func() bool, emit func([]float32) bool) (int, bool)
+	SampleRate() int
+	GenerateStream(ctx context.Context, text string, voice audio.Voice, emit func([]float32) bool) (int, bool, error)
 }
 
 // synthesize emits PCM as it arrives and returns the full clip for the cache.
@@ -332,11 +333,14 @@ func (s *ttsStream) synthesize(scratch *[]float32, text string, emit func([]byte
 	if tts == nil {
 		return nil
 	}
-	keepGoing := func() bool { return s.ctx.Err() == nil }
 	var buf, all []byte
 	if streamer, ok := tts.(streamingSynthesizer); ok {
-		resampler := audio.NewResampler(audio.SupertonicRate)
-		rate, streamed := streamer.GenerateStream(text, s.voice, keepGoing, func(raw []float32) bool {
+		inRate := streamer.SampleRate()
+		if inRate < audio.SampleRate {
+			inRate = audio.SampleRate
+		}
+		resampler := audio.NewResampler(inRate)
+		rate, streamed, err := streamer.GenerateStream(s.ctx, text, s.voice, func(raw []float32) bool {
 			buf = resampler.Push(buf[:0], raw)
 			if len(buf) == 0 {
 				return true
@@ -344,6 +348,12 @@ func (s *ttsStream) synthesize(scratch *[]float32, text string, emit func([]byte
 			all = append(all, buf...)
 			return emit(buf)
 		})
+		if err != nil {
+			if s.ctx.Err() == nil {
+				s.t.logf("tts: synthesis failed (voice=%s): %v", s.voice.ID, err)
+			}
+			return nil
+		}
 		if streamed {
 			if s.ctx.Err() != nil {
 				return nil
@@ -355,7 +365,7 @@ func (s *ttsStream) synthesize(scratch *[]float32, text string, emit func([]byte
 					return nil
 				}
 			}
-			if rate != audio.SupertonicRate || len(all) == 0 {
+			if rate != inRate || len(all) == 0 {
 				return nil
 			}
 			s.t.cache.Put(key, all, s.pin)
@@ -365,7 +375,13 @@ func (s *ttsStream) synthesize(scratch *[]float32, text string, emit func([]byte
 			return nil
 		}
 	}
-	raw, rate := tts.Generate(text, s.voice, keepGoing)
+	raw, rate, err := tts.Generate(s.ctx, text, s.voice)
+	if err != nil {
+		if s.ctx.Err() == nil {
+			s.t.logf("tts: synthesis failed (voice=%s): %v", s.voice.ID, err)
+		}
+		return nil
+	}
 	if len(raw) == 0 {
 		return nil
 	}

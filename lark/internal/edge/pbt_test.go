@@ -17,7 +17,7 @@ import (
 
 // TestPBTTTSPacerRespectsBoardRingBuffer models the ESP32's 12 s ring buffer
 // (TTS_BUFFER_MS = 12000 -> 384,000 bytes at 16 kHz s16le) draining in real
-// time while Supertonic generates arbitrarily long multi-sentence bursts with
+// time while TTS streams arbitrarily long multi-sentence bursts with
 // random LLM pauses, synthesis speeds, and chunk sizes.
 func TestPBTTTSPacerRespectsBoardRingBuffer(t *testing.T) {
 	const (
@@ -473,8 +473,8 @@ func newFastPBTFakeTTS() *fastPBTFakeTTS {
 	return &fastPBTFakeTTS{clip: clip}
 }
 
-func (f *fastPBTFakeTTS) Generate(string, audio.Voice, func() bool) ([]float32, int) {
-	return f.clip, sampleRate
+func (f *fastPBTFakeTTS) Generate(context.Context, string, audio.Voice) ([]float32, int, error) {
+	return f.clip, sampleRate, nil
 }
 
 func (f *fastPBTFakeTTS) Close() {}
@@ -817,7 +817,7 @@ func TestCommitWaitsForRecEndBeforeEmittingAndTTS(t *testing.T) {
 	go func() {
 		defer close(commitDone)
 		u := &utterance{pcm: make([]byte, 3200)}
-		capState.commit(u, "what time is it", true, time.Now(), 1, 1)
+		capState.commit(u, "what time is it", true, nil, time.Now(), 1, 1)
 	}()
 
 	// RecOpStop must be sent promptly, before turn.commit is emitted.
@@ -856,7 +856,7 @@ func TestCommitWaitsForRecEndBeforeEmittingAndTTS(t *testing.T) {
 	ttsStarted := make(chan struct{})
 	go func() {
 		defer close(ttsStarted)
-		s := newTTSStream(term, 99, term.voice("f2"))
+		s := newTTSStream(term, 99, term.voice("eve"))
 		term.startTTS(s)
 		s.cancel()
 	}()

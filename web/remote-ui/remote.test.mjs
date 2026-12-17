@@ -52,7 +52,7 @@ const SHOTS = process.env.LARK_REMOTE_SHOTS || "/tmp/opencode/remote";
 function stateUpdate(over = {}, companion = {}, terminals) {
   return {
     companion: Object.assign({
-      id: "greg", name: "greg", form: "an old chameleon", voice: "f2",
+      id: "greg", name: "greg", form: "an old chameleon", voice: "eve",
       live_state: "idle", portraitUrl: PORTRAIT,
     }, companion),
     terminals: terminals || [{ id: "box3-b324", name: "BOX-3", online: true, volume: 60, battery_pct: 84, charging: true }],
@@ -60,7 +60,7 @@ function stateUpdate(over = {}, companion = {}, terminals) {
       { name: "lost_island", title: "Lost Island", passages: 12, progress: 42 },
       { name: "clockwork_owl", title: "Clockwork Owl", passages: 8, progress: 0 },
     ],
-    voices: [{ id: "f2", name: "Sunny" }, { id: "m5", name: "Story" }],
+    voices: [{ id: "eve", name: "Eve" }, { id: "orion", name: "Orion" }],
     ...over,
   };
 }
@@ -365,7 +365,7 @@ test("regression: history survives state pushes, tab switches, and stale respons
     await p.page.waitForFunction(() => document.querySelectorAll("#body-history .hist-item").length === 3);
 
     p.deliver(stateUpdate({}, { live_state: "speaking" }));
-    p.deliver(stateUpdate({}, { voice: "m5" }));
+    p.deliver(stateUpdate({}, { voice: "orion" }));
     await p.page.waitForTimeout(100);
     assert.equal(await p.page.locator("#body-history .hist-item").count(), 3);
     await p.tab("status");
@@ -394,13 +394,13 @@ test("regression: voice selection updates from the response without a state push
   try {
     await p.tab("settings");
     const pressed = () => p.page.locator(".voice-btn[aria-pressed=true]").allInnerTexts();
-    assert.deepEqual(await pressed(), ["Sunny\nActive"]);
-    await p.page.click('.voice-btn:has-text("Story")');
+    assert.deepEqual(await pressed(), ["Eve\nActive"]);
+    await p.page.click('.voice-btn:has-text("Orion")');
     const req = await p.waitForRequest((r) => r.path === "/remote/api/voice");
-    assert.deepEqual(req.request.body, { voice: "m5" });
-    p.answer(req.index, { ok: true, message: "Voice updated.", state: stateUpdate({}, { voice: "m5" }) });
-    await p.page.waitForFunction(() => document.querySelector('.voice-btn[aria-pressed="true"]').textContent.startsWith("Story"));
-    assert.deepEqual(await pressed(), ["Story\nActive"]);
+    assert.deepEqual(req.request.body, { voice: "orion" });
+    p.answer(req.index, { ok: true, message: "Voice updated.", state: stateUpdate({}, { voice: "orion" }) });
+    await p.page.waitForFunction(() => document.querySelector('.voice-btn[aria-pressed="true"]').textContent.startsWith("Orion"));
+    assert.deepEqual(await pressed(), ["Orion\nActive"]);
     assert.equal(await p.page.locator(".voice-btn .row-sub").count(), 1);
     await p.shot("settings");
   } finally { await p.close(); }
@@ -454,7 +454,7 @@ test("Diagnostics records a capture, streams progress, and manages the file", as
     assert.equal(transcribe.request.method, "POST");
     assert.equal(transcribe.request.query.token, undefined);
     assert.equal(transcribe.request.headers["x-lark-remote-token"], TOKEN);
-    p.answer(transcribe.index, { name, transcript: "a tiny hello", stt_ms: 40, audio_ms: 15000, engine: "parakeet" });
+    p.answer(transcribe.index, { name, transcript: "a tiny hello", stt_ms: 40, audio_ms: 15000, engine: "whisper" });
     await p.page.waitForFunction(() => document.querySelector("#capture-list details.capture-transcript p").textContent === "a tiny hello");
 
     const delBtn = p.page.locator("#capture-list .capture-delete");

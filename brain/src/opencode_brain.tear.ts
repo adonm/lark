@@ -237,8 +237,8 @@ const brainHost = host<BrainApp, BrainAction, Record<string, unknown>, BrainSnap
   async open() {
     const dir = mkdtempSync(join(tmpdir(), "lark-tear-brain-"));
     const db = new LarkDb(join(dir, "lark.db"));
-    db.upsertCompanion({ id: "cake", name: "Cake", form: "cat", personality: "bright", voice: "f2", configured: true });
-    db.upsertCompanion({ id: "moss", name: "Moss", form: "turtle", personality: "calm", voice: "m5", configured: true });
+    db.upsertCompanion({ id: "cake", name: "Cake", form: "cat", personality: "bright", voice: "eve", configured: true });
+    db.upsertCompanion({ id: "moss", name: "Moss", form: "turtle", personality: "calm", voice: "orion", configured: true });
     const timers = new TimerScheduler(db, { onFire: () => undefined, minSeconds: 0.01 });
     const llm = new ControllableMockLLM();
     await llm.start();

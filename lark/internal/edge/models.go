@@ -10,8 +10,8 @@ import (
 	"lark/internal/audio"
 )
 
-// Transcriber is the persistent speech-to-text backend. The real one is a
-// Vulkan Parakeet worker; tests inject a deterministic fake.
+// Transcriber is the persistent speech-to-text backend. Production uses
+// OpenCode Console Whisper; tests inject a deterministic fake.
 type Transcriber interface {
 	Transcribe(context.Context, []byte) (string, error)
 	Close()
@@ -20,7 +20,7 @@ type Transcriber interface {
 // Synthesizer is the persistent TTS backend. Generate must be safe to call
 // from one stream goroutine at a time; the edge serializes per stream.
 type Synthesizer interface {
-	Generate(text string, voice audio.Voice, keepGoing func() bool) ([]float32, int)
+	Generate(ctx context.Context, text string, voice audio.Voice) ([]float32, int, error)
 	Close()
 }
 
@@ -39,7 +39,7 @@ type VAD interface {
 // VADFactory builds a pooled detector for a new capture.
 type VADFactory func() VAD
 
-var modelNames = []string{"parakeet", "supertonic", "smart_turn", "silero"}
+var modelNames = []string{"stt", "tts", "smart_turn", "silero"}
 
 const (
 	sileroModel  = "silero_vad_v6.3.onnx"
@@ -50,6 +50,7 @@ const (
 // concurrent; the ready event carries a consistent snapshot.
 type Models struct {
 	mu      sync.RWMutex
+	auth    *audio.ConsoleAuth
 	stt     Transcriber
 	tts     Synthesizer
 	turn    TurnDetector
@@ -76,10 +77,10 @@ func (m *Models) install(cfg Config) error {
 		m.state[name] = "loading"
 	}
 	if cfg.Transcriber != nil {
-		m.stt, m.state["parakeet"] = cfg.Transcriber, "ready"
+		m.stt, m.state["stt"] = cfg.Transcriber, "ready"
 	}
 	if cfg.Synthesizer != nil {
-		m.tts, m.state["supertonic"] = cfg.Synthesizer, "ready"
+		m.tts, m.state["tts"] = cfg.Synthesizer, "ready"
 	}
 	if cfg.TurnDetector != nil {
 		m.turn, m.state["smart_turn"] = cfg.TurnDetector, "ready"
@@ -155,38 +156,53 @@ func (m *Models) newVAD() VAD {
 	return f()
 }
 
+func (m *Models) consoleAuth(dataDir string) *audio.ConsoleAuth {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.auth == nil {
+		m.auth = audio.NewConsoleAuth(audio.ConsoleAuthConfig{DataDir: dataDir})
+	}
+	return m.auth
+}
+
 func (m *Models) load(name, dataDir string) error {
 	switch name {
-	case "parakeet":
-		path := filepath.Join(dataDir, "stt-models", audio.STTModel)
-		if err := audio.CheckSTTModel(path); err != nil {
+	case "stt":
+		if m.transcriber() != nil {
+			return nil
+		}
+		auth := m.consoleAuth(dataDir)
+		if err := auth.Ready(); err != nil {
 			return err
 		}
-		stt, err := audio.OpenSTT(path)
-		if err != nil {
-			return err
-		}
-		// One real decode validates the Vulkan backend before readiness.
-		if _, err := stt.Transcribe(context.Background(), make([]byte, audio.SampleRate*2)); err != nil {
-			stt.Close()
-			return err
-		}
+		stt := audio.NewConsoleSTT(auth, audio.ConsoleSTTConfig{})
 		m.mu.Lock()
 		if m.stt == nil {
 			m.stt = stt
+		} else {
+			stt.Close()
 		}
 		m.mu.Unlock()
-	case "supertonic":
-		tts, err := audio.OpenSupertonic(audio.TTSModelDir(dataDir), min(audio.SupertonicThreads, runtime.GOMAXPROCS(0)))
-		if err != nil {
+	case "tts":
+		if m.synthesizer() != nil {
+			return nil
+		}
+		auth := m.consoleAuth(dataDir)
+		if err := auth.Ready(); err != nil {
 			return err
 		}
+		tts := audio.NewConsoleTTS(auth, audio.ConsoleTTSConfig{})
 		m.mu.Lock()
 		if m.tts == nil {
 			m.tts = tts
+		} else {
+			tts.Close()
 		}
 		m.mu.Unlock()
 	case "smart_turn":
+		if m.turnDetector() != nil {
+			return nil
+		}
 		path := filepath.Join(dataDir, "stt-models", audio.SmartTurnModel)
 		engine, err := audio.Open(path, min(4, runtime.GOMAXPROCS(0)))
 		if err != nil {
@@ -195,9 +211,17 @@ func (m *Models) load(name, dataDir string) error {
 		m.mu.Lock()
 		if m.turn == nil {
 			m.turn = engine
+		} else {
+			engine.Close()
 		}
 		m.mu.Unlock()
 	case "silero":
+		m.mu.RLock()
+		hasVAD := m.vad != nil
+		m.mu.RUnlock()
+		if hasVAD {
+			return nil
+		}
 		path := filepath.Join(dataDir, "stt-models", sileroModel)
 		if err := audio.VerifyFileSHA256(path, sileroSHA256,
 			"cannot read Silero v6.3 model; run scripts/setup-host.sh",
@@ -224,8 +248,8 @@ func (m *Models) load(name, dataDir string) error {
 
 func (m *Models) close() {
 	m.mu.Lock()
-	stt, tts, turn, vadPool := m.stt, m.tts, m.turn, m.vadPool
-	m.stt, m.tts, m.turn = nil, nil, nil
+	stt, tts, turn, vadPool, auth := m.stt, m.tts, m.turn, m.vadPool, m.auth
+	m.stt, m.tts, m.turn, m.auth = nil, nil, nil, nil
 	m.mu.Unlock()
 	if stt != nil {
 		stt.Close()
@@ -238,5 +262,8 @@ func (m *Models) close() {
 	}
 	if vadPool != nil {
 		vadPool.Close()
+	}
+	if auth != nil {
+		auth.Close()
 	}
 }

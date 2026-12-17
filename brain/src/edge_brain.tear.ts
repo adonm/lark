@@ -348,7 +348,7 @@ const edgeBrainHost = host<EdgeBrainApp, EdgeAction, Record<string, unknown>, Ed
     const dir = mkdtempSync(join(tmpdir(), "lark-tear-edge-"));
     const sock = join(dir, "edge.sock");
     const db = new LarkDb(join(dir, "lark.db"));
-    db.upsertCompanion({ id: "greg", name: "Greg", form: "chameleon", personality: "dry", voice: "f2", configured: true });
+    db.upsertCompanion({ id: "greg", name: "Greg", form: "chameleon", personality: "dry", voice: "eve", configured: true });
     db.upsertTerminal({
       id: TERMINAL_ID,
       kind: "esp-vocat",

@@ -183,8 +183,8 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
       const ready = values.length > 0 && values.every((model) => model.state === "ready");
       sendJson(res, 200, {
         ok: true,
-        stt: models.parakeet?.state === "ready",
-        tts: models.supertonic?.state === "ready",
+        stt: models.stt?.state === "ready",
+        tts: models.tts?.state === "ready",
         opencode: options.opencode ?? true,
         deltachat: options.dc?.ready ?? false,
         smart_turn: models.smart_turn?.state === "ready",

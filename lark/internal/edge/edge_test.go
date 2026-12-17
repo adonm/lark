@@ -43,12 +43,12 @@ func (f *fakeSTT) Close() {}
 
 type fakeTTS struct{}
 
-func (f *fakeTTS) Generate(string, audio.Voice, func() bool) ([]float32, int) {
+func (f *fakeTTS) Generate(context.Context, string, audio.Voice) ([]float32, int, error) {
 	raw := make([]float32, 1600)
 	for i := range raw {
 		raw[i] = 0.2
 	}
-	return raw, audio.SampleRate
+	return raw, audio.SampleRate, nil
 }
 func (f *fakeTTS) Close() {}
 
@@ -402,7 +402,7 @@ func TestEdgeRoundTrip(t *testing.T) {
 	}
 
 	// TTS stream: start, chunk, end -> ctrl/pcm/ctrl -> ack -> playback.done.
-	b.send(map[string]any{"cmd": "terminal.speak_start", "terminal_id": "vocat-test", "stream_id": 42, "voice": "f2"})
+	b.send(map[string]any{"cmd": "terminal.speak_start", "terminal_id": "vocat-test", "stream_id": 42, "voice": "eve"})
 	b.send(map[string]any{"cmd": "terminal.speak_chunk", "terminal_id": "vocat-test", "stream_id": 42, "text": "hello"})
 	b.send(map[string]any{"cmd": "terminal.speak_end", "terminal_id": "vocat-test", "stream_id": 42})
 	_, ctrl := hw.read(proto.MsgTTSCtrl)
@@ -454,7 +454,7 @@ func TestEdgeRoundTrip(t *testing.T) {
 
 	// TTS WAV helper for brain test/sim tooling.
 	ttsPath := filepath.Join(t.TempDir(), "tts.wav")
-	r = b2.rpc("tts-1", map[string]any{"cmd": "tts.wav", "voice": "f2", "text": "hello", "out_path": ttsPath})
+	r = b2.rpc("tts-1", map[string]any{"cmd": "tts.wav", "voice": "eve", "text": "hello", "out_path": ttsPath})
 	if r["ok"] != true {
 		t.Fatalf("tts.wav reply = %v", r)
 	}
@@ -477,7 +477,7 @@ func TestEdgeRoundTrip(t *testing.T) {
 
 // TestTrailingSilenceProbesOnce pins the silence-storm and premature-cancel
 // regressions: a finished speculation must not be cancelled by silence, and
-// trailing silence must not re-probe Parakeet at the packet rate.
+// trailing silence must probe at most once (never at the packet rate).
 func TestTrailingSilenceProbesOnce(t *testing.T) {
 	e := startTestEdge(t)
 	stt := e.cfg.Transcriber.(*fakeSTT)
@@ -518,13 +518,12 @@ func TestTrailingSilenceProbesOnce(t *testing.T) {
 	if cancels != 0 {
 		t.Fatalf("turn.cancel during trailing silence = %d, want 0", cancels)
 	}
-	if specs > 2 {
-		t.Fatalf("turn.speculate = %d, want at most 2", specs)
+	if specs > 1 {
+		t.Fatalf("turn.speculate = %d, want at most 1", specs)
 	}
-	// Four in-speech probes, one quiet probe and the commit transcription fit
-	// comfortably; the storm launched one per 20 ms silence packet.
-	if calls := stt.calls.Load(); calls > 8 {
-		t.Fatalf("STT calls = %d, want <= 8 (silence probe storm)", calls)
+	// Quiet-probe-only: one probe after speech ends, reused on commit.
+	if calls := stt.calls.Load(); calls != 1 {
+		t.Fatalf("STT calls = %d, want 1", calls)
 	}
 }
 
@@ -968,7 +967,7 @@ func TestAudioSpeechDeferredBehindTune(t *testing.T) {
 	}
 
 	// The model's reply arrives well before the tune ends.
-	b.send(map[string]any{"cmd": "terminal.speak_start", "terminal_id": "vocat-defer", "stream_id": 77, "voice": "f2"})
+	b.send(map[string]any{"cmd": "terminal.speak_start", "terminal_id": "vocat-defer", "stream_id": 77, "voice": "eve"})
 	b.send(map[string]any{"cmd": "terminal.speak_chunk", "terminal_id": "vocat-defer", "stream_id": 77, "text": "Short reply."})
 	b.send(map[string]any{"cmd": "terminal.speak_end", "terminal_id": "vocat-defer", "stream_id": 77})
 
@@ -1057,7 +1056,7 @@ func TestAudioDeferredSpeechCancelledByStop(t *testing.T) {
 		t.Fatal("empty tune PCM")
 	}
 
-	b.send(map[string]any{"cmd": "terminal.speak_start", "terminal_id": "vocat-defer-stop", "stream_id": 91, "voice": "f2"})
+	b.send(map[string]any{"cmd": "terminal.speak_start", "terminal_id": "vocat-defer-stop", "stream_id": 91, "voice": "eve"})
 	b.send(map[string]any{"cmd": "terminal.speak_chunk", "terminal_id": "vocat-defer-stop", "stream_id": 91, "text": "Must not play."})
 	b.send(map[string]any{"cmd": "terminal.speak_end", "terminal_id": "vocat-defer-stop", "stream_id": 91})
 	b.rpc("stop-defer", map[string]any{"cmd": "terminal.stop_audio", "terminal_id": "vocat-defer-stop"})
@@ -1130,7 +1129,7 @@ func TestAudioDeferredSpeechDroppedOnInterruptedTune(t *testing.T) {
 	}
 	hw.read(proto.MsgTTSPCM)
 
-	b.send(map[string]any{"cmd": "terminal.speak_start", "terminal_id": "vocat-defer-int", "stream_id": 93, "voice": "f2"})
+	b.send(map[string]any{"cmd": "terminal.speak_start", "terminal_id": "vocat-defer-int", "stream_id": 93, "voice": "eve"})
 	b.send(map[string]any{"cmd": "terminal.speak_chunk", "terminal_id": "vocat-defer-int", "stream_id": 93, "text": "Dropped."})
 	b.send(map[string]any{"cmd": "terminal.speak_end", "terminal_id": "vocat-defer-int", "stream_id": 93})
 	// The hits reply is produced after the queued speech events, so the
