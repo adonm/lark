@@ -147,14 +147,15 @@ func SynthPCMWithScratch(raw []float32, rate int, scratch []float32) ([]byte, []
 }
 
 const (
-	pcmKnee     = 0.75
-	pcmHeadroom = 0.8912509381337456 - pcmKnee
+	pcmKnee     = 0.85
+	pcmHeadroom = 0.98 - pcmKnee
 )
 
-// putPCM converts one float sample to clipped 16-bit PCM. Both the batch and
-// streaming resamplers use it so their output is byte-identical per sample.
+// putPCM converts one float sample at unity (1.0x) gain to soft-limited 16-bit
+// PCM. Both the batch and streaming resamplers use it so their output is
+// byte-identical per sample.
 func putPCM(pcm []byte, i int, v float32) {
-	scaled := float64(v) * 1.8
+	scaled := float64(v)
 	mag := math.Abs(scaled)
 	if mag > pcmKnee {
 		mag = pcmKnee + pcmHeadroom*math.Tanh((mag-pcmKnee)/pcmHeadroom)
@@ -194,7 +195,7 @@ func (r *Resampler) Push(dst []byte, raw []float32) []byte {
 	}
 	if r.rate <= SampleRate {
 		for _, v := range raw {
-			r.peak = max(r.peak, math.Abs(float64(v)*1.8))
+			r.peak = max(r.peak, math.Abs(float64(v)))
 			dst = appendPCM(dst, v)
 		}
 		return dst
@@ -256,7 +257,7 @@ func (r *Resampler) resample(dst []byte) []byte {
 		for j, sample := range samples {
 			v += sample * weights[j]
 		}
-		r.peak = max(r.peak, math.Abs(float64(v)*1.8))
+		r.peak = max(r.peak, math.Abs(float64(v)))
 		dst = appendPCM(dst, v)
 	}
 	return dst
