@@ -60,10 +60,9 @@ them; the v1 record stays in git history.
    ```sh
    ./scripts/setup-host.sh
    ```
-5. Optional disk cleanup after verification (frees local Parakeet + Supertonic weights and Vulkan build cache):
+5. Optional disk cleanup after verification (frees local Parakeet + Supertonic weights and Vulkan build cache; keep `silero_vad_v6.3.onnx` and `smart-turn-v3.2-gpu.onnx` inside `~/.local/share/lark/stt-models/`):
    ```sh
-   rm -rf ~/.local/share/lark/models \
-          ~/.local/share/lark/tts-models \
+   rm -rf ~/.local/share/lark/tts-models \
           ~/.cache/lark/parakeet-native \
           ~/.local/share/lark/stt-models/parakeet-unified-en-0.6b-Q8_0.gguf
    ```
