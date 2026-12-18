@@ -35,7 +35,7 @@ export interface ModelSpecs {
 }
 
 export const DEFAULT_MODELS: ModelSpecs = {
-  primary: "opencode-go/deepseek-v4.1-flash#max",
+  primary: "opencode-go/deepseek-v4.1-flash-fast#max",
   fallback: "opencode-go/claude-haiku-5-5",
   deep: "google-ai-plan/gemini-4-hydrogen#high",
 };
