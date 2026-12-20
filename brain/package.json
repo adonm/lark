@@ -16,7 +16,7 @@
     "@opencode/sdk": "^2.6.4",
     "onnxruntime-node": "^1.24.3",
     "qrcode": "^1.5.4",
-    "sharp": "^0.34.5"
+    "sharp": "^0.35.5"
   },
   "devDependencies": {
     "@anomaly/tear": "^0.3.1",
