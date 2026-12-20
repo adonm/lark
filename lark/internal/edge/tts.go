@@ -15,6 +15,10 @@ const (
 	pcmPacket      = 4 << 10
 	ttsPrefill     = 250 * time.Millisecond
 	ttsPrefillByte = sampleRate * 2 * int(ttsPrefill) / int(time.Second)
+	// Cloud HTTPS synthesis (Console Grok TTS) can pause ~300 ms mid-stream;
+	// buffering 500 ms before starting ESP32 playback absorbs cloud and Wi-Fi jitter.
+	cloudTTSPrefill     = 500 * time.Millisecond
+	cloudTTSPrefillByte = sampleRate * 2 * int(cloudTTSPrefill) / int(time.Second)
 	// Keep at most 6 s of synthesized PCM ahead of real-time playback so the
 	// firmware's 12 s ring buffer (TTS_BUFFER_MS) always has headroom and never
 	// drops packets on long replies, while replies <= 6 s still stream unthrottled.
@@ -227,6 +231,13 @@ func (s *ttsStream) wake() {
 
 func (s *ttsStream) cancel() { s.stop() }
 
+func (s *ttsStream) prefillBytes() int {
+	if _, ok := s.t.deps.e.models.synthesizer().(*audio.ConsoleTTS); ok {
+		return cloudTTSPrefillByte
+	}
+	return ttsPrefillByte
+}
+
 func (s *ttsStream) run() {
 	completed := false
 	defer func() {
@@ -238,8 +249,8 @@ func (s *ttsStream) run() {
 			})
 		}
 	}()
-	var scratch []float32
-	pending := make([]byte, 0, ttsPrefillByte+2*pcmPacket)
+	prefillBytes := s.prefillBytes()
+	pending := make([]byte, 0, prefillBytes+2*pcmPacket)
 	pacer := ttsPacer{maxLead: s.maxLead}
 	sent := false
 	flush := func() bool {
@@ -270,11 +281,93 @@ func (s *ttsStream) run() {
 			return false
 		}
 		pending = append(pending, pcm...)
-		if sent || len(pending) >= ttsPrefillByte {
+		if sent || len(pending) >= prefillBytes {
 			return flush()
 		}
 		return true
 	}
+
+	// Pipeline 1-ahead prefetch for streaming synthesizers (Console Grok TTS)
+	// so the next sentence's HTTPS TTFB overlaps with the current sentence
+	// playing on the board, eliminating inter-sentence underruns.
+	if _, ok := s.t.deps.e.models.synthesizer().(streamingSynthesizer); ok {
+		type synthJob struct {
+			chunks chan []byte
+		}
+		jobs := make(chan *synthJob, 1)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(jobs)
+			for {
+				if s.ctx.Err() != nil {
+					return
+				}
+				select {
+				case <-s.ctx.Done():
+					return
+				case <-s.notify:
+				}
+				for {
+					text, ended, ok := s.take()
+					if !ok {
+						break
+					}
+					if ended {
+						return
+					}
+					job := &synthJob{chunks: make(chan []byte, 64)}
+					select {
+					case jobs <- job:
+					case <-s.ctx.Done():
+						return
+					}
+					wg.Add(1)
+					go func(txt string, out chan []byte) {
+						defer wg.Done()
+						defer close(out)
+						var localScratch []float32
+						s.synthesize(&localScratch, txt, func(pcm []byte) bool {
+							if len(pcm) == 0 {
+								return true
+							}
+							cp := bytes.Clone(pcm)
+							select {
+							case out <- cp:
+								return true
+							case <-s.ctx.Done():
+								return false
+							}
+						})
+					}(text, job.chunks)
+				}
+			}
+		}()
+		defer wg.Wait()
+		for job := range jobs {
+			for chunk := range job.chunks {
+				if !send(chunk) {
+					s.stop()
+					return
+				}
+			}
+			if s.ctx.Err() != nil {
+				return
+			}
+		}
+		if s.ctx.Err() != nil {
+			return
+		}
+		if !flush() {
+			return
+		}
+		completed = true
+		s.t.event(evTTSStreamDone, func(ev *termEvent) { ev.tts = s })
+		return
+	}
+
+	var scratch []float32
 	synth := func(text string) bool {
 		if s.ctx.Err() != nil {
 			return false

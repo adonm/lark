@@ -78,9 +78,11 @@ export class SpeechStream implements Sink {
   }
 
   #cut(buffer: string): number {
-    const sentence = /[.!?](?:["'’”)]*)\s/.exec(buffer);
-    if (sentence !== null) {
-      return (sentence.index ?? 0) + sentence[0].length;
+    if (buffer.length >= 40) {
+      const sentence = /[.!?](?:["'’”)]*)\s/.exec(buffer.slice(24));
+      if (sentence !== null) {
+        return 24 + (sentence.index ?? 0) + sentence[0].length;
+      }
     }
     if (buffer.length >= 140) {
       const clause = /[,;:]\s/.exec(buffer.slice(40));

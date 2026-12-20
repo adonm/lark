@@ -470,9 +470,9 @@ func TestPendingEndDeliveredInOrderWhenPCMQueueFull(t *testing.T) {
 // wire packets, and cancel() aborts the in-flight HTTP request promptly.
 func TestTTSStreamConsole24kStreamsAndCancelsHTTP(t *testing.T) {
 	t.Setenv("OPENCODE_API_KEY", "test-key")
-	// 300 ms of 24 kHz s16le PCM exceeds the 250 ms prefill threshold so the
-	// first chunk flushes while the server is still streaming.
-	chunkPCM := make([]byte, audio.ConsoleTTSRate*3/10*2)
+	// 600 ms of 24 kHz s16le PCM exceeds the 500 ms cloud prefill threshold so
+	// the first chunk flushes while the server is still streaming.
+	chunkPCM := make([]byte, audio.ConsoleTTSRate*6/10*2)
 	for i := 0; i < len(chunkPCM); i += 2 {
 		binary.LittleEndian.PutUint16(chunkPCM[i:], uint16(int16(6000)))
 	}
@@ -512,5 +512,95 @@ func TestTTSStreamConsole24kStreamsAndCancelsHTTP(t *testing.T) {
 	case <-st.s.done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("ttsStream did not exit after cancel")
+	}
+}
+
+type prefetchFakeTTS struct {
+	mu       sync.Mutex
+	calls    []string
+	gate1    chan struct{}
+	started2 chan struct{}
+}
+
+func (f *prefetchFakeTTS) SampleRate() int { return audio.ConsoleTTSRate }
+
+func (f *prefetchFakeTTS) Generate(context.Context, string, audio.Voice) ([]float32, int, error) {
+	return nil, 0, nil
+}
+
+func (f *prefetchFakeTTS) GenerateStream(ctx context.Context, text string, _ audio.Voice, emit func([]float32) bool) (int, bool, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, text)
+	f.mu.Unlock()
+
+	isFirst := text == "First sentence."
+	val := float32(0.4)
+	if isFirst {
+		val = 0.2
+	}
+	chunk := make([]float32, 7200)
+	for i := range chunk {
+		chunk[i] = val
+	}
+	if !emit(chunk) {
+		return audio.ConsoleTTSRate, true, nil
+	}
+	if isFirst {
+		select {
+		case <-f.gate1:
+		case <-ctx.Done():
+			return audio.ConsoleTTSRate, true, ctx.Err()
+		}
+	} else {
+		close(f.started2)
+	}
+	return audio.ConsoleTTSRate, true, nil
+}
+
+func (f *prefetchFakeTTS) Close() {}
+
+// TestTTSStreamPrefetchesNextSentenceWhileFirstStreams verifies 1-ahead
+// pipelining: sentence 2 starts synthesizing while sentence 1 is still open,
+// and PCM leaves the edge in strict [sentence 1, sentence 2] order.
+func TestTTSStreamPrefetchesNextSentenceWhileFirstStreams(t *testing.T) {
+	fake := &prefetchFakeTTS{
+		gate1:    make(chan struct{}),
+		started2: make(chan struct{}),
+	}
+	st := newStreamTerminal(fake)
+	go st.s.run()
+	st.s.push("First sentence.")
+	st.s.push("Second sentence.")
+	st.s.endInput()
+
+	select {
+	case <-fake.started2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second sentence did not start prefetching while first was still streaming")
+	}
+	close(fake.gate1)
+	select {
+	case <-st.s.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream did not finish")
+	}
+	var all []byte
+	for {
+		select {
+		case msg := <-st.nc.pcmOut:
+			all = append(all, msg.payload...)
+		default:
+			goto done
+		}
+	}
+done:
+	if len(all) < 16000 {
+		t.Fatalf("expected both sentences of PCM, got %d bytes", len(all))
+	}
+	// First sample belongs to sentence 1 (~0.2), last sample to sentence 2 (~0.4).
+	firstSample := int16(binary.LittleEndian.Uint16(all[100:102]))
+	lastSample := int16(binary.LittleEndian.Uint16(all[len(all)-102 : len(all)-100]))
+	if lastSample <= firstSample {
+		t.Fatalf("PCM out of order: first=%d last=%d", firstSample, lastSample)
 	}
 }
