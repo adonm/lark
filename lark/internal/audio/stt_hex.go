@@ -455,33 +455,57 @@ func (s *HexSTT) Transcribe(ctx context.Context, pcm []byte) (string, error) {
 	}
 	endpoint := child.url + "/transcriptions?" + q.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(wav))
-	if err != nil {
-		return "", fmt.Errorf("hex STT request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+child.token)
-	req.Header.Set("Content-Type", "audio/wav")
+	// Hex's native helper enforces single-request admission and cannot interrupt
+	// an in-flight inference when a prior probe's HTTP request is cancelled; retry
+	// transient 429 queue-full responses until the prior GPU call drains (~200ms).
+	backoff := 40 * time.Millisecond
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(wav))
+		if err != nil {
+			return "", fmt.Errorf("hex STT request: %w", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+child.token)
+		req.Header.Set("Content-Type", "audio/wav")
 
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("hex STT transcribe: %w", err)
-	}
-	defer resp.Body.Close()
+		resp, err := s.client.Do(req)
+		if err != nil {
+			return "", fmt.Errorf("hex STT transcribe: %w", err)
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+			_ = resp.Body.Close()
+			timer := time.NewTimer(backoff)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return "", ctx.Err()
+			case <-s.closeCh:
+				timer.Stop()
+				return "", errors.New("hex STT is closed")
+			}
+			if backoff < 100*time.Millisecond {
+				backoff = min(100*time.Millisecond, backoff+20*time.Millisecond)
+			}
+			continue
+		}
+		defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return "", fmt.Errorf("hex STT: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
-	}
+		if resp.StatusCode != http.StatusOK {
+			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			return "", fmt.Errorf("hex STT: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHexResponseBytes))
-	if err != nil {
-		return "", fmt.Errorf("hex STT read: %w", err)
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxHexResponseBytes))
+		if err != nil {
+			return "", fmt.Errorf("hex STT read: %w", err)
+		}
+		var parsed hexTranscribeResponse
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return "", fmt.Errorf("hex STT decode: %w", err)
+		}
+		return strings.TrimSpace(parsed.Transcript), nil
 	}
-	var parsed hexTranscribeResponse
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return "", fmt.Errorf("hex STT decode: %w", err)
-	}
-	return strings.TrimSpace(parsed.Transcript), nil
 }
 
 func (s *HexSTT) ensureChild(ctx context.Context) (*hexChild, error) {

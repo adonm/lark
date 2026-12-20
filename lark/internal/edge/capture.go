@@ -417,6 +417,9 @@ func (c *captureState) run() {
 func (c *captureState) transcribeCommit(u *utterance) string {
 	text, err := c.t.transcribe(c.ctx, u.clip())
 	if err != nil {
+		if c.ctx.Err() == nil {
+			c.t.logf("stt.error terminal=%s err=%v", c.t.info.id, err)
+		}
 		return ""
 	}
 	return text
@@ -456,6 +459,9 @@ func (c *captureState) commit(u *utterance, cached string, reuse bool, inFlight 
 
 func (c *captureState) commitText(text string, u *utterance, speechAt time.Time, seq uint64, specs int, stt time.Duration) {
 	if isFillerTranscript(text) {
+		audioMS := pcmDuration(len(u.pcm)).Milliseconds()
+		c.t.deps.e.logf("turn.not_caught terminal=%s audio_ms=%d stt_ms=%d text=%q",
+			c.t.info.id, audioMS, stt.Milliseconds(), text)
 		c.t.deps.e.emit("turn.not_caught", map[string]any{"terminal_id": c.t.info.id})
 		return
 	}

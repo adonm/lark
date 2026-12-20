@@ -93,6 +93,12 @@ func TestHexHelperProcess(t *testing.T) {
 			if mode == "serialize" {
 				time.Sleep(40 * time.Millisecond)
 			}
+			if mode == "busy-twice" && n <= 2 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"code":"queue-full"}`))
+				return
+			}
 			if mode == "crash-after-first" && n == 1 {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]any{"transcript": "first-ok", "durationMs": 100})
@@ -276,6 +282,22 @@ func TestHexSTTRestartsAfterChildCrash(t *testing.T) {
 	got2, err := stt.Transcribe(context.Background(), samplePCM16(160))
 	if err != nil || got2 != "first-ok" {
 		t.Fatalf("second Transcribe after crash = (%q, %v), want first-ok", got2, err)
+	}
+}
+
+func TestHexSTTRetriesBusy429(t *testing.T) {
+	stt, err := newTestHexSTT(t, "busy-twice", HexSTTConfig{})
+	if err != nil {
+		t.Fatalf("NewHexSTT: %v", err)
+	}
+	defer stt.Close()
+
+	got, err := stt.Transcribe(context.Background(), samplePCM16(160))
+	if err != nil {
+		t.Fatalf("Transcribe after transient 429: %v", err)
+	}
+	if !strings.Contains(got, "model="+DefaultHexSTTModel) {
+		t.Fatalf("unexpected transcript %q", got)
 	}
 }
 
