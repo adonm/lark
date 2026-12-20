@@ -49,9 +49,17 @@ steps {
     glob = List("brain/**/*.ts")
     check = "brain/node_modules/.bin/tsc --noEmit -p brain/tsconfig.json"
   }
-  ["web_syntax"] {
-    glob = List("web/remote/*.js", "web/remote-ui/*.mjs")
-    check = "sh -c 'for f in \"$@\"; do node --check \"$f\" || exit 1; done' sh {{files}}"
+  ["web_typecheck"] {
+    glob = List("web/remote/*.js", "web/remote-ui/*.mjs", "web/tsconfig.json", "brain/src/router.ts")
+    check = "bash -c 'source scripts/lib/phases.sh && phase_web_typecheck'"
+  }
+  ["contracts"] {
+    glob = List("brain/src/**/*.ts", "firmware/main/proto.h", "firmware/main/board.h", "agents/lark.md")
+    check = "bash -c 'cd brain && node --test src/deep_pbt.test.ts'"
+  }
+  ["tear_pins"] {
+    glob = List("brain/src/**/*.ts", "brain/tear.pins.json")
+    check = "bash -c 'source scripts/lib/phases.sh && phase_tear_pins'"
   }
   ["shim_lint"] {
     glob = List(
@@ -81,11 +89,12 @@ steps {
   ["proto"] {
     glob = List(
       "brain/src/edge/proto.ts",
+      "brain/src/edge/cross_wire.test.ts",
       "firmware/main/proto.h",
       "firmware/tests/testdata/proto_fixtures.h",
+      "firmware/tests/virtual_board.c",
     )
-    dir = "brain"
-    check = "node --test --test-name-pattern 'proto_fixtures' src/edge/edge.test.ts"
+    check = "bash -c 'cd brain && node --test --test-name-pattern proto_fixtures src/edge/edge.test.ts && if [ -f src/edge/cross_wire.test.ts ]; then node --test src/edge/cross_wire.test.ts; fi'"
   }
 }
 

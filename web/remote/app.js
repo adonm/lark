@@ -1,3 +1,87 @@
+// @ts-check
+/**
+ * @typedef {import("../../brain/src/router.ts").RemoteSnapshot} RemoteSnapshot
+ * @typedef {import("../../brain/src/router.ts").RemoteTerminal} RemoteTerminalSnapshot
+ * @typedef {import("../../brain/src/router.ts").RemoteTimerEntry} RemoteTimerSnapshot
+ * @typedef {import("../../brain/src/router.ts").RemoteMemoryEntry} RemoteMemorySnapshot
+ * @typedef {import("../../brain/src/router.ts").HouseholdRoom} HouseholdCompanion
+ * @typedef {import("../../brain/src/capture.ts").CaptureItem} CaptureItem
+ * @typedef {import("../../brain/src/capture.ts").CaptureStatus} CaptureStatus
+ * @typedef {NonNullable<RemoteSnapshot["models"]>} RemoteModelsSnapshot
+ * @typedef {"primary" | "fallback" | "deep"} ModelRoleKey
+ *
+ * @typedef {{
+ *   companion: RemoteSnapshot["companion"],
+ *   terminals: RemoteTerminalSnapshot[],
+ *   timers: RemoteTimerSnapshot[],
+ *   memories: RemoteMemorySnapshot[],
+ *   voices: RemoteSnapshot["voices"],
+ *   household: HouseholdCompanion[],
+ *   models: RemoteModelsSnapshot | null,
+ * }} RemoteState
+ *
+ * @typedef {{
+ *   id: string,
+ *   role?: string,
+ *   speaker?: string,
+ *   channel: string,
+ *   text?: string,
+ *   ts_ms?: number,
+ * }} HistoryItem
+ *
+ * @typedef {{
+ *   loaded: boolean,
+ *   loading: boolean,
+ *   channel: string,
+ *   q: string,
+ *   items: HistoryItem[],
+ *   has_more: boolean,
+ *   next_cursor: string | null,
+ *   seq: number,
+ * }} HistoryBox
+ *
+ * @typedef {{
+ *   name: string,
+ *   seconds: number,
+ *   started_at?: string,
+ * }} ActiveCapture
+ *
+ * @typedef {{
+ *   loaded: boolean,
+ *   loading: boolean,
+ *   items: CaptureItem[],
+ *   seq: number,
+ *   duration: number,
+ *   active: ActiveCapture | CaptureStatus | null,
+ *   event: CaptureStatus | null,
+ * }} CaptureBox
+ *
+ * @typedef {{
+ *   ok?: boolean,
+ *   message?: string,
+ *   error?: string,
+ *   state?: RemoteSnapshot,
+ *   items?: HistoryItem[],
+ *   has_more?: boolean,
+ *   next_cursor?: string,
+ *   captures?: CaptureItem[],
+ *   name?: string,
+ *   seconds?: number,
+ *   started_at?: string,
+ *   transcript?: string,
+ * }} ApiResponse
+ *
+ * @typedef {{
+ *   disable?: boolean,
+ *   method?: string,
+ *   before?: () => void,
+ *   after?: (data: ApiResponse) => void,
+ *   message?: (data: ApiResponse) => string,
+ *   errorMessage?: string,
+ *   finish?: () => void,
+ *   render?: () => void,
+ * }} RunCommandOptions
+ */
 (function () {
   "use strict";
 
@@ -11,44 +95,82 @@
   }
   const supportsUntilFound = "onbeforematch" in HTMLElement.prototype;
   const tabs = ["status", "memories", "history", "settings"];
+  /** @type {Record<string, string>} */
   const stateLabels = { idle: "Idle", recording: "Recording", thinking: "Thinking", speaking: "Speaking", sleeping: "Sleeping", offline: "Offline" };
+  /** @type {Record<string, string>} */
   const chanLabels = { in_person: "In person", deltachat: "Delta Chat" };
   const HISTORY_CHANNELS = [
     { value: "all", label: "All" }, { value: "in_person", label: "In person" },
     { value: "deltachat", label: "My Delta Chat" },
   ];
 
-  let state = { companion: {}, terminals: [], timers: [], memories: [], voices: [], household: [], models: null };
+  /** @returns {RemoteState} */
+  function emptyState() {
+    return {
+      companion: { id: "", name: "", owner_name: "", form: "", voice: "", live_state: "" },
+      terminals: [],
+      timers: [],
+      memories: [],
+      voices: [],
+      household: [],
+      models: null,
+    };
+  }
+
+  /** @type {RemoteState} */
+  let state = emptyState();
   let intercomTarget = "";
+  /** @type {HistoryBox} */
   let hist = { loaded: false, loading: false, channel: "all", q: "", items: [], has_more: false, next_cursor: null, seq: 0 };
+  /** @type {CaptureBox} */
   let cap = { loaded: false, loading: false, items: [], seq: 0, duration: 60, active: null, event: null };
-  let bannerTimer = null, bannerPersistent = false, reconnecting = false;
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let bannerTimer = null;
+  let bannerPersistent = false;
+  let reconnecting = false;
+  /** @type {WeakMap<Element, number>} */
   const pendingCounts = new WeakMap();
 
+  /**
+   * @template {keyof HTMLElementTagNameMap} K
+   * @param {K} tag
+   * @param {Record<string, unknown> | null} [attrs]
+   * @param {Array<Node | string | null | undefined>} [children]
+   * @returns {HTMLElementTagNameMap[K]}
+   */
   function el(tag, attrs, children) {
     const node = document.createElement(tag);
     if (attrs) for (const [k, v] of Object.entries(attrs)) {
-      if (k === "text") node.textContent = v;
-      else if (k === "class") node.className = v;
-      else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
+      if (k === "text") node.textContent = String(v);
+      else if (k === "class") node.className = String(v);
+      else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), /** @type {EventListener} */ (v));
       else if (v !== null && v !== undefined) node.setAttribute(k, String(v));
     }
     if (children) for (const c of children) if (c) node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
     return node;
   }
 
+  /** @param {Element} node */
   function isPending(node) {
     return (pendingCounts.get(node) || 0) > 0;
   }
 
+  /**
+   * @param {HTMLElement} node
+   * @param {boolean} [disable]
+   */
   function beginPending(node, disable) {
     const count = (pendingCounts.get(node) || 0) + 1;
     pendingCounts.set(node, count);
     node.classList.add("is-pending");
     node.setAttribute("aria-busy", "true");
-    if (disable) node.disabled = true;
+    if (disable && (node instanceof HTMLButtonElement || node instanceof HTMLInputElement)) node.disabled = true;
   }
 
+  /**
+   * @param {HTMLElement} node
+   * @param {boolean} [disable]
+   */
   function endPending(node, disable) {
     const next = (pendingCounts.get(node) || 1) - 1;
     if (next > 0) {
@@ -58,19 +180,21 @@
     pendingCounts.delete(node);
     node.classList.remove("is-pending");
     node.removeAttribute("aria-busy");
-    if (disable) node.disabled = false;
+    if (disable && (node instanceof HTMLButtonElement || node instanceof HTMLInputElement)) node.disabled = false;
   }
 
   function hasOnlineTerminal() {
     return state.terminals.some((t) => t.online);
   }
 
+  /** @param {{ battery_pct?: number, charging?: boolean }} item */
   function fmtBattery(item) {
     return typeof item.battery_pct === "number" && item.battery_pct >= 0
       ? `${item.battery_pct}%${item.charging ? " charging" : ""}`
       : "";
   }
 
+  /** @param {unknown} seconds */
   function fmtDuration(seconds) {
     const s = Math.max(0, Math.round(Number(seconds) || 0));
     if (s < 60) return `${s}s`;
@@ -82,11 +206,13 @@
     return mRem ? `${hrs}h ${mRem}m` : `${hrs}h`;
   }
 
+  /** @param {unknown} value */
   function fmtMemoryValue(value) {
     if (typeof value === "string") return value;
     try { return JSON.stringify(value); } catch { return String(value); }
   }
 
+  /** @param {string} extraClass */
   function makeStatusCard(extraClass) {
     return el("article", { class: extraClass ? `row-card ${extraClass}` : "row-card" }, [
       el("div", { class: "row-head" }, [
@@ -96,6 +222,12 @@
     ]);
   }
 
+  /**
+   * @template {string | number} T
+   * @param {string} ariaLabel
+   * @param {ReadonlyArray<{ value: T, label: string }>} items
+   * @param {(value: T) => void} onPick
+   */
   function pillGroup(ariaLabel, items, onPick) {
     return el("div", { class: "pill-group", role: "group", "aria-label": ariaLabel }, items.map((item) => {
       const btn = el("button", { type: "button", class: "pill-btn", "aria-pressed": "false", text: item.label, onclick: () => onPick(item.value) });
@@ -104,13 +236,26 @@
     }));
   }
 
+  /**
+   * @param {ParentNode} container
+   * @param {string | number} activeValue
+   */
   function syncPills(container, activeValue) {
     const active = String(activeValue);
     for (const btn of container.querySelectorAll(".pill-btn")) {
-      btn.setAttribute("aria-pressed", btn.dataset.value === active ? "true" : "false");
+      if (btn instanceof HTMLElement) {
+        btn.setAttribute("aria-pressed", btn.dataset.value === active ? "true" : "false");
+      }
     }
   }
 
+  /**
+   * @param {{ loaded: boolean, loading: boolean, seq: number }} box
+   * @param {() => Promise<ApiResponse>} fetcher
+   * @param {(data: ApiResponse) => void} onData
+   * @param {() => void} render
+   * @param {string} fallbackErr
+   */
   async function loadList(box, fetcher, onData, render, fallbackErr) {
     box.loading = true;
     const seq = ++box.seq;
@@ -126,14 +271,21 @@
       if (seq !== box.seq) return;
       box.loading = false;
       render();
-      showBanner(err.message || fallbackErr, "error");
+      showBanner((err instanceof Error && err.message) || fallbackErr, "error");
     }
   }
 
+  /**
+   * @param {HTMLButtonElement} btn
+   * @param {string} idleLabel
+   * @param {string} confirmLabel
+   * @param {() => void} onConfirm
+   */
   function bindTwoTapConfirm(btn, idleLabel, confirmLabel, onConfirm) {
+    /** @type {ReturnType<typeof setTimeout> | null} */
     let timer = null;
     function disarm() {
-      clearTimeout(timer);
+      if (timer !== null) clearTimeout(timer);
       timer = null;
       delete btn.dataset.confirm;
       btn.textContent = idleLabel;
@@ -147,20 +299,26 @@
       }
       btn.dataset.confirm = "true";
       btn.textContent = confirmLabel;
-      clearTimeout(timer);
+      if (timer !== null) clearTimeout(timer);
       timer = setTimeout(disarm, 4000);
     });
   }
 
+  /**
+   * @param {string} msg
+   * @param {string} [tone]
+   * @param {{ persistent?: boolean }} [opts]
+   */
   function showBanner(msg, tone, opts) {
     const b = document.getElementById("feedback");
+    if (!b) return;
     const resolvedTone = tone || "info";
     b.textContent = msg;
     b.dataset.tone = resolvedTone;
     b.dataset.visible = "true";
     b.setAttribute("role", resolvedTone === "error" ? "alert" : "status");
     b.setAttribute("aria-live", resolvedTone === "error" ? "assertive" : "polite");
-    clearTimeout(bannerTimer);
+    if (bannerTimer !== null) clearTimeout(bannerTimer);
     if (opts && opts.persistent) {
       bannerPersistent = true;
     } else {
@@ -172,10 +330,12 @@
   function clearPersistentBanner() {
     if (!bannerPersistent) return;
     bannerPersistent = false;
-    clearTimeout(bannerTimer);
-    document.getElementById("feedback").dataset.visible = "false";
+    if (bannerTimer !== null) clearTimeout(bannerTimer);
+    const b = document.getElementById("feedback");
+    if (b) b.dataset.visible = "false";
   }
 
+  /** @param {number | undefined} tsMs */
   function fmtHistoryTime(tsMs) {
     if (!tsMs) return "";
     const d = new Date(tsMs);
@@ -189,9 +349,14 @@
       : d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
   }
 
+  /**
+   * @param {RemoteState | null | undefined} prev
+   * @param {RemoteSnapshot | null | undefined} next
+   * @returns {RemoteState}
+   */
   function applyState(prev, next) {
-    if (!next) return prev || { companion: {}, terminals: [], timers: [], memories: [], voices: [], household: [], models: null };
-    const oldComp = (prev && prev.companion) || {};
+    if (!next) return prev || emptyState();
+    const oldComp = (prev && prev.companion) || emptyState().companion;
     const companion = Object.assign({}, oldComp, next.companion || {});
     if (!(next.companion && next.companion.portraitUrl) && oldComp.portraitUrl) {
       companion.portraitUrl = oldComp.portraitUrl;
@@ -209,12 +374,17 @@
 
   // JSON calls authenticate with the header; only EventSource and audio URLs,
   // which cannot set headers, carry the token in the query string.
+  /**
+   * @param {string} path
+   * @param {Record<string, unknown>} [params]
+   */
   function apiURL(path, params) {
     const url = new URL(path, location.origin);
     if (params) for (const [k, v] of Object.entries(params)) if (v !== null && v !== undefined && v !== "") url.searchParams.set(k, String(v));
     return url.pathname + url.search;
   }
 
+  /** @param {string} path */
   function mediaURL(path) {
     if (String(path).startsWith("data:")) return path;
     const url = new URL(path, location.origin);
@@ -222,33 +392,59 @@
     return url.pathname + url.search;
   }
 
+  /** @param {unknown} n */
   function fmtBytes(n) {
-    n = Number(n) || 0;
-    return n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`;
+    const bytes = Number(n) || 0;
+    return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`;
   }
 
+  /**
+   * @param {string} path
+   * @param {unknown} [body]
+   * @param {string} [method]
+   * @returns {Promise<ApiResponse>}
+   */
   async function call(path, body, method) {
-    const init = { method: method || (body === undefined ? "GET" : "POST"), headers: { "X-Lark-Remote-Token": token } };
+    /** @type {Record<string, string>} */
+    const headers = { "X-Lark-Remote-Token": token };
+    /** @type {RequestInit} */
+    const init = { method: method || (body === undefined ? "GET" : "POST"), headers };
     if (body !== undefined) {
-      init.headers["Content-Type"] = "application/json";
+      headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body);
     }
     const res = await fetch(apiURL("/remote/api/" + path), init);
+    /** @type {ApiResponse} */
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || "Request failed.");
     if (data.state) state = applyState(state, data.state);
     return data;
   }
 
+  /**
+   * @template {HTMLElement} T
+   * @param {Element} root
+   * @param {string} selector
+   * @param {() => T} build
+   * @returns {T}
+   */
   function ensure(root, selector, build) {
     const existing = root.querySelector(selector);
-    if (existing) return existing;
+    if (existing) return /** @type {T} */ (existing);
     root.replaceChildren();
     const node = build();
     if (!node.parentNode) root.appendChild(node);
     return node;
   }
 
+  /**
+   * @param {string} path
+   * @param {unknown} body
+   * @param {string} pendingMsg
+   * @param {HTMLElement | null} [btn]
+   * @param {RunCommandOptions} [options]
+   * @returns {Promise<ApiResponse | undefined>}
+   */
   async function runCommand(path, body, pendingMsg, btn, options) {
     const opts = options || {};
     if (btn) {
@@ -263,7 +459,7 @@
       showBanner(opts.message ? opts.message(data) : data.message || "Done.", "ok");
       return data;
     } catch (err) {
-      showBanner(opts.errorMessage || err.message || "Failed.", "error");
+      showBanner(opts.errorMessage || (err instanceof Error && err.message) || "Failed.", "error");
       return undefined;
     } finally {
       if (btn) endPending(btn, !!opts.disable);
@@ -273,25 +469,32 @@
   }
 
   function renderHeader() {
-    const c = state.companion || {};
+    const c = state.companion || emptyState().companion;
     const name = c.name || "Lark";
     const owner = (c.owner_name || "").trim();
     document.title = name;
-    document.getElementById("comp-name").textContent = name;
+    const compNameEl = document.getElementById("comp-name");
+    if (compNameEl) compNameEl.textContent = name;
     const ownerEl = document.getElementById("comp-owner");
-    if (owner) {
-      ownerEl.textContent = `${owner}'s companion`;
-      ownerEl.hidden = false;
-    } else {
-      ownerEl.textContent = "";
-      ownerEl.hidden = true;
+    if (ownerEl) {
+      if (owner) {
+        ownerEl.textContent = `${owner}'s companion`;
+        ownerEl.hidden = false;
+      } else {
+        ownerEl.textContent = "";
+        ownerEl.hidden = true;
+      }
     }
-    document.getElementById("comp-form").textContent = c.form || "Waiting for status…";
+    const compFormEl = document.getElementById("comp-form");
+    if (compFormEl) compFormEl.textContent = c.form || "Waiting for status…";
     const live = c.live_state || (hasOnlineTerminal() ? "idle" : "offline");
-    document.getElementById("live-state").dataset.state = live;
-    document.getElementById("live-state-text").textContent = stateLabels[live] || live;
+    const liveStateEl = document.getElementById("live-state");
+    if (liveStateEl) liveStateEl.dataset.state = live;
+    const liveStateTextEl = document.getElementById("live-state-text");
+    if (liveStateTextEl) liveStateTextEl.textContent = stateLabels[live] || live;
     const wrap = document.getElementById("portrait-wrap");
-    let img = wrap.querySelector("img.portrait");
+    if (!wrap) return;
+    let img = /** @type {HTMLImageElement | null} */ (wrap.querySelector("img.portrait"));
     const portrait = c.portraitUrl;
     if (portrait) {
       if (!img) {
@@ -311,15 +514,28 @@
     }
   }
 
+  /**
+   * @template {HTMLElement} T
+   * @param {Element} parent
+   * @param {string} selector
+   * @param {string} key
+   * @param {() => T} make
+   * @returns {T}
+   */
   function keyed(parent, selector, key, make) {
-    let node = parent.querySelector(`${selector}[data-key="${CSS.escape(key)}"]`);
+    let node = /** @type {T | null} */ (parent.querySelector(`${selector}[data-key="${CSS.escape(key)}"]`));
     if (!node) { node = make(); node.dataset.key = key; parent.appendChild(node); }
     return node;
   }
 
+  /**
+   * @param {Element} parent
+   * @param {string} selector
+   * @param {Set<string>} keys
+   */
   function prune(parent, selector, keys) {
     for (const node of [...parent.querySelectorAll(selector)]) {
-      if (!keys.has(node.dataset.key)) node.remove();
+      if (!(node instanceof HTMLElement) || node.dataset.key === undefined || !keys.has(node.dataset.key)) node.remove();
     }
   }
 
@@ -350,6 +566,7 @@
 
   function renderStatus() {
     const root = document.getElementById("body-status");
+    if (!root) return;
     const online = hasOnlineTerminal();
     const intercomCard = ensure(root, "section.intercom-card", () => {
       const targetGroup = el("div", { id: "intercom-targets", class: "pill-group", role: "group", "aria-label": "Intercom recipient" });
@@ -358,7 +575,7 @@
       const intercomForm = el("form", {
         class: "inline-form",
         "aria-labelledby": "intercom-heading",
-        onsubmit: (e) => {
+        onsubmit: (/** @type {SubmitEvent} */ e) => {
           e.preventDefault();
           const text = msgInput.value.trim();
           if (!text || sendBtn.disabled) return;
@@ -388,7 +605,7 @@
       const timerForm = el("form", {
         class: "timer-form",
         "aria-labelledby": "timers-heading",
-        onsubmit: (e) => {
+        onsubmit: (/** @type {SubmitEvent} */ e) => {
           e.preventDefault();
           if (timerAddBtn.disabled) return;
           const minutes = Number(timerMins.value);
@@ -397,6 +614,7 @@
             return;
           }
           const label = timerLabel.value.trim();
+          /** @type {{ in_seconds: number, label?: string }} */
           const payload = { in_seconds: Math.round(minutes * 60) };
           if (label) payload.label = label;
           runCommand("timers", payload, "Setting timer…", timerAddBtn, {
@@ -441,109 +659,129 @@
         : (targets[0] ? targets[0].value : "all");
     }
     const targetGroup = intercomCard.querySelector("#intercom-targets");
-    const targetKeys = new Set(targets.map((t) => t.value));
-    prune(targetGroup, ".pill-btn", targetKeys);
-    for (const t of targets) {
-      const btn = keyed(targetGroup, ".pill-btn", t.value, () => {
-        const b = el("button", {
-          type: "button",
-          class: "pill-btn",
-          "aria-pressed": "false",
-          onclick: () => { intercomTarget = t.value; renderStatus(); },
+    if (targetGroup) {
+      const targetKeys = new Set(targets.map((t) => t.value));
+      prune(targetGroup, ".pill-btn", targetKeys);
+      for (const t of targets) {
+        const btn = keyed(targetGroup, ".pill-btn", t.value, () => {
+          const b = el("button", {
+            type: "button",
+            class: "pill-btn",
+            "aria-pressed": "false",
+            onclick: () => { intercomTarget = t.value; renderStatus(); },
+          });
+          b.dataset.value = t.value;
+          return b;
         });
-        b.dataset.value = t.value;
-        return b;
-      });
-      btn.textContent = t.label;
-      btn.setAttribute("aria-pressed", t.value === intercomTarget ? "true" : "false");
+        btn.textContent = t.label;
+        btn.setAttribute("aria-pressed", t.value === intercomTarget ? "true" : "false");
+      }
     }
     const selectedTarget = targets.find((t) => t.value === intercomTarget);
     const targetOnline = selectedTarget ? selectedTarget.online : online;
     const sendBtn = intercomCard.querySelector(".intercom-send");
-    sendBtn.disabled = !targetOnline || isPending(sendBtn);
+    if (sendBtn instanceof HTMLButtonElement) sendBtn.disabled = !targetOnline || isPending(sendBtn);
     const offlineNotice = intercomCard.querySelector("#status-offline");
-    offlineNotice.hidden = targetOnline;
-    if (!targetOnline) {
-      offlineNotice.textContent = selectedTarget && selectedTarget.value !== "all"
-        ? `${selectedTarget.label} is offline right now.`
-        : "No device is online right now.";
+    if (offlineNotice instanceof HTMLElement) {
+      offlineNotice.hidden = targetOnline;
+      if (!targetOnline) {
+        offlineNotice.textContent = selectedTarget && selectedTarget.value !== "all"
+          ? `${selectedTarget.label} is offline right now.`
+          : "No device is online right now.";
+      }
     }
 
     const volumes = intercomCard.querySelector("#volume-rows");
     const terminalKeys = new Set(state.terminals.map((t) => t.id));
-    prune(volumes, ".volume-row", terminalKeys);
-    for (const t of state.terminals) {
-      const row = keyed(volumes, ".volume-row", t.id, () => {
-        const valLabel = el("span", { class: "row-sub" });
-        const slider = el("input", { type: "range", min: 0, max: 100, step: 5, "aria-label": `Volume for ${t.name || t.id}` });
-        slider.addEventListener("input", () => { valLabel.textContent = `${slider.value}%`; });
-        slider.addEventListener("change", () => runCommand("volume", { terminal: t.id, volume: Number(slider.value) }, "Setting volume…", slider));
-        return el("div", { class: "volume-row", "data-terminal": t.id }, [
-          el("div", { class: "row-sub", text: `Volume · ${t.name || t.id}` }), el("div", { class: "range-row" }, [slider, valLabel]),
-        ]);
-      });
-      const slider = row.querySelector('input[type="range"]');
-      const valLabel = row.querySelector(".row-sub + .range-row .row-sub");
-      slider.setAttribute("aria-label", `Volume for ${t.name || t.id}`);
-      slider.disabled = !t.online;
-      if (document.activeElement !== slider && !isPending(slider)) slider.value = t.volume ?? 60;
-      if (valLabel) valLabel.textContent = `${slider.value}%`;
+    if (volumes) {
+      prune(volumes, ".volume-row", terminalKeys);
+      for (const t of state.terminals) {
+        const row = keyed(volumes, ".volume-row", t.id, () => {
+          const valLabel = el("span", { class: "row-sub" });
+          const slider = el("input", { type: "range", min: 0, max: 100, step: 5, "aria-label": `Volume for ${t.name || t.id}` });
+          slider.addEventListener("input", () => { valLabel.textContent = `${slider.value}%`; });
+          slider.addEventListener("change", () => runCommand("volume", { terminal: t.id, volume: Number(slider.value) }, "Setting volume…", slider));
+          return el("div", { class: "volume-row", "data-terminal": t.id }, [
+            el("div", { class: "row-sub", text: `Volume · ${t.name || t.id}` }), el("div", { class: "range-row" }, [slider, valLabel]),
+          ]);
+        });
+        const slider = row.querySelector('input[type="range"]');
+        const valLabel = row.querySelector(".row-sub + .range-row .row-sub");
+        if (slider instanceof HTMLInputElement) {
+          slider.setAttribute("aria-label", `Volume for ${t.name || t.id}`);
+          slider.disabled = !t.online;
+          if (document.activeElement !== slider && !isPending(slider)) slider.value = String(t.volume ?? 60);
+          if (valLabel) valLabel.textContent = `${slider.value}%`;
+        }
+      }
     }
 
     const timerList = root.querySelector("#timer-list");
-    const timerKeys = new Set(state.timers.map((t) => t.id));
-    prune(timerList, "li.timer-row", timerKeys);
-    timerList.querySelector(".empty-item")?.remove();
-    if (!state.timers.length) {
-      timerList.appendChild(el("li", { class: "empty-item" }, [el("p", { class: "empty", text: "No active timers." })]));
-    } else {
-      for (const tm of state.timers) {
-        const li = keyed(timerList, "li.timer-row", tm.id, () => {
-          const cancelBtn = el("button", {
-            type: "button",
-            class: "btn-compact btn-ghost timer-cancel",
-            text: "Cancel",
-          });
-          bindTwoTapConfirm(cancelBtn, "Cancel", "Tap again to cancel", () => {
-            runCommand("timers/" + encodeURIComponent(tm.id), undefined, "Cancelling timer…", cancelBtn, {
-              method: "DELETE",
-              disable: true,
+    if (timerList) {
+      const timerKeys = new Set(state.timers.map((t) => t.id));
+      prune(timerList, "li.timer-row", timerKeys);
+      timerList.querySelector(".empty-item")?.remove();
+      if (!state.timers.length) {
+        timerList.appendChild(el("li", { class: "empty-item" }, [el("p", { class: "empty", text: "No active timers." })]));
+      } else {
+        for (const tm of state.timers) {
+          const li = keyed(timerList, "li.timer-row", tm.id, () => {
+            const cancelBtn = el("button", {
+              type: "button",
+              class: "btn-compact btn-ghost timer-cancel",
+              text: "Cancel",
             });
+            bindTwoTapConfirm(cancelBtn, "Cancel", "Tap again to cancel", () => {
+              runCommand("timers/" + encodeURIComponent(tm.id), undefined, "Cancelling timer…", cancelBtn, {
+                method: "DELETE",
+                disable: true,
+              });
+            });
+            return el("li", { class: "timer-row" }, [
+              el("div", { class: "row-head" }, [
+                el("div", { class: "row-info" }, [el("div", { class: "row-title" }), el("div", { class: "row-sub" })]),
+                cancelBtn,
+              ]),
+            ]);
           });
-          return el("li", { class: "timer-row" }, [
-            el("div", { class: "row-head" }, [
-              el("div", { class: "row-info" }, [el("div", { class: "row-title" }), el("div", { class: "row-sub" })]),
-              cancelBtn,
-            ]),
-          ]);
-        });
-        const label = tm.label || "Timer";
-        li.querySelector(".row-title").textContent = label;
-        const meta = [
-          tm.fire_at_local || "",
-          typeof tm.remaining_s === "number" ? `in ${fmtDuration(tm.remaining_s)}` : "",
-          tm.recur ? `repeats ${tm.recur}` : "",
-        ].filter(Boolean);
-        li.querySelector(".row-sub").textContent = meta.join(" · ");
-        const cancelBtn = li.querySelector(".timer-cancel");
-        cancelBtn.setAttribute("aria-label", `Cancel timer ${label}`);
-        cancelBtn.disabled = isPending(cancelBtn);
+          const label = tm.label || "Timer";
+          const titleEl = li.querySelector(".row-title");
+          if (titleEl) titleEl.textContent = label;
+          const meta = [
+            tm.fire_at_local || "",
+            typeof tm.remaining_s === "number" ? `in ${fmtDuration(tm.remaining_s)}` : "",
+            tm.recur ? `repeats ${tm.recur}` : "",
+          ].filter(Boolean);
+          const subEl = li.querySelector(".row-sub");
+          if (subEl) subEl.textContent = meta.join(" · ");
+          const cancelBtn = li.querySelector(".timer-cancel");
+          if (cancelBtn instanceof HTMLButtonElement) {
+            cancelBtn.setAttribute("aria-label", `Cancel timer ${label}`);
+            cancelBtn.disabled = isPending(cancelBtn);
+          }
+        }
       }
     }
 
     const list = root.querySelector("#device-list");
-    prune(list, ".row-card", terminalKeys);
-    if (!state.terminals.length) {
-      if (!list.querySelector(".empty")) list.replaceChildren(el("p", { class: "empty", text: "No devices attached." }));
-    } else {
-      list.querySelector(".empty")?.remove();
-      for (const t of state.terminals) {
-        const card = keyed(list, ".row-card", t.id, () => makeStatusCard(""));
-        card.querySelector(".row-title").textContent = t.name || t.id;
-        card.querySelector(".row-sub").textContent = [t.online ? "Online" : "Offline", fmtBattery(t)].filter(Boolean).join(" · ");
-        const pill = card.querySelector(".state-pill");
-        pill.dataset.state = t.online ? "idle" : "offline";
-        pill.lastElementChild.textContent = t.online ? "Ready" : "Away";
+    if (list) {
+      prune(list, ".row-card", terminalKeys);
+      if (!state.terminals.length) {
+        if (!list.querySelector(".empty")) list.replaceChildren(el("p", { class: "empty", text: "No devices attached." }));
+      } else {
+        list.querySelector(".empty")?.remove();
+        for (const t of state.terminals) {
+          const card = keyed(list, ".row-card", t.id, () => makeStatusCard(""));
+          const titleEl = card.querySelector(".row-title");
+          if (titleEl) titleEl.textContent = t.name || t.id;
+          const subEl = card.querySelector(".row-sub");
+          if (subEl) subEl.textContent = [t.online ? "Online" : "Offline", fmtBattery(t)].filter(Boolean).join(" · ");
+          const pill = card.querySelector(".state-pill");
+          if (pill instanceof HTMLElement) {
+            pill.dataset.state = t.online ? "idle" : "offline";
+            if (pill.lastElementChild) pill.lastElementChild.textContent = t.online ? "Ready" : "Away";
+          }
+        }
       }
     }
 
@@ -551,38 +789,44 @@
     const hhLabel = root.querySelector("#household-label");
     const hhList = root.querySelector("#household-list");
     const showHousehold = rooms.length > 1;
-    hhLabel.hidden = !showHousehold;
-    hhList.hidden = !showHousehold;
-    if (showHousehold) {
-      const roomKeys = new Set(rooms.map((r) => r.companion_id));
-      prune(hhList, ".household-row", roomKeys);
-      for (const r of rooms) {
-        const row = keyed(hhList, ".household-row", r.companion_id, () => makeStatusCard("household-row"));
-        const meta = [typeof r.volume === "number" ? `Vol ${r.volume}%` : "", fmtBattery(r)].filter(Boolean);
-        const titleNode = row.querySelector(".row-title");
-        titleNode.textContent = r.name || r.companion_id;
-        const owner = (r.owner_name || "").trim();
-        let badge = row.querySelector(".owner-badge");
-        if (owner) {
-          if (!badge) {
-            badge = el("span", { class: "owner-badge" });
-            row.querySelector(".row-info").insertBefore(badge, row.querySelector(".row-sub"));
+    if (hhLabel instanceof HTMLElement) hhLabel.hidden = !showHousehold;
+    if (hhList instanceof HTMLElement) {
+      hhList.hidden = !showHousehold;
+      if (showHousehold) {
+        const roomKeys = new Set(rooms.map((r) => r.companion_id));
+        prune(hhList, ".household-row", roomKeys);
+        for (const r of rooms) {
+          const row = keyed(hhList, ".household-row", r.companion_id, () => makeStatusCard("household-row"));
+          const meta = [typeof r.volume === "number" ? `Vol ${r.volume}%` : "", fmtBattery(r)].filter(Boolean);
+          const titleNode = row.querySelector(".row-title");
+          if (titleNode) titleNode.textContent = r.name || r.companion_id;
+          const owner = (r.owner_name || "").trim();
+          let badge = row.querySelector(".owner-badge");
+          if (owner) {
+            if (!badge) {
+              badge = el("span", { class: "owner-badge" });
+              row.querySelector(".row-info")?.insertBefore(badge, row.querySelector(".row-sub"));
+            }
+            badge.textContent = owner;
+          } else if (badge) {
+            badge.remove();
           }
-          badge.textContent = owner;
-        } else if (badge) {
-          badge.remove();
+          const subEl = row.querySelector(".row-sub");
+          if (subEl) subEl.textContent = meta.join(" · ") || (r.online ? "Online" : "Offline");
+          const rPill = row.querySelector(".state-pill");
+          const st = r.live_state || (r.online ? "idle" : "offline");
+          if (rPill instanceof HTMLElement) {
+            rPill.dataset.state = st;
+            if (rPill.lastElementChild) rPill.lastElementChild.textContent = stateLabels[st] || st;
+          }
         }
-        row.querySelector(".row-sub").textContent = meta.join(" · ") || (r.online ? "Online" : "Offline");
-        const rPill = row.querySelector(".state-pill");
-        const st = r.live_state || (r.online ? "idle" : "offline");
-        rPill.dataset.state = st;
-        rPill.lastElementChild.textContent = stateLabels[st] || st;
       }
     }
   }
 
   function renderMemories() {
     const root = document.getElementById("body-memories");
+    if (!root) return;
     const editor = ensure(root, "section.memory-editor", () => {
       const scopeSel = el("select", { id: "memory-scope", name: "scope" }, [
         el("option", { value: "companion", text: "This companion" }),
@@ -610,7 +854,7 @@
       const form = el("form", {
         class: "memory-form",
         "aria-labelledby": "memory-form-heading",
-        onsubmit: (e) => {
+        onsubmit: (/** @type {SubmitEvent} */ e) => {
           e.preventDefault();
           if (saveBtn.disabled) return;
           const key = keyInput.value.trim();
@@ -656,6 +900,7 @@
     });
 
     const list = root.querySelector("#memory-list");
+    if (!list) return;
     const keys = new Set(state.memories.map((m) => `${m.scope}/${m.key}`));
     prune(list, "li.memory-row", keys);
     list.querySelector(".empty-item")?.remove();
@@ -678,35 +923,48 @@
         ]);
       });
       const valText = fmtMemoryValue(m.value);
-      li.querySelector(".row-title").textContent = m.key;
-      li.querySelector(".scope-badge").textContent = m.scope === "shared" ? "Shared" : (state.companion.name || "Companion");
-      li.querySelector(".memory-val").textContent = valText;
+      const titleEl = li.querySelector(".row-title");
+      if (titleEl) titleEl.textContent = m.key;
+      const scopeBadge = li.querySelector(".scope-badge");
+      if (scopeBadge) scopeBadge.textContent = m.scope === "shared" ? "Shared" : (state.companion.name || "Companion");
+      const valEl = li.querySelector(".memory-val");
+      if (valEl) valEl.textContent = valText;
 
       const editBtn = li.querySelector(".memory-edit");
-      editBtn.setAttribute("aria-label", `Edit memory ${m.key}`);
-      editBtn.onclick = () => {
-        editor.querySelector("#memory-scope").value = m.scope === "shared" ? "shared" : "companion";
-        editor.querySelector("#memory-key").value = m.key;
-        const valInput = editor.querySelector("#memory-value");
-        valInput.value = valText;
-        valInput.focus();
-      };
+      if (editBtn instanceof HTMLButtonElement) {
+        editBtn.setAttribute("aria-label", `Edit memory ${m.key}`);
+        editBtn.onclick = () => {
+          const scopeEl = editor.querySelector("#memory-scope");
+          if (scopeEl instanceof HTMLSelectElement) scopeEl.value = m.scope === "shared" ? "shared" : "companion";
+          const keyEl = editor.querySelector("#memory-key");
+          if (keyEl instanceof HTMLInputElement) keyEl.value = m.key;
+          const valInput = editor.querySelector("#memory-value");
+          if (valInput instanceof HTMLInputElement) {
+            valInput.value = valText;
+            valInput.focus();
+          }
+        };
+      }
 
       const delBtn = li.querySelector(".memory-delete");
-      delBtn.setAttribute("aria-label", `Delete memory ${m.key}`);
-      delBtn.disabled = isPending(delBtn);
-      if (!delBtn.dataset.bound) {
-        delBtn.dataset.bound = "true";
-        bindTwoTapConfirm(delBtn, "Delete", "Tap again to delete", () => {
-          const path = "memories/" + encodeURIComponent(m.scope) + "/" + encodeURIComponent(m.key);
-          runCommand(path, undefined, "Deleting memory…", delBtn, { method: "DELETE", disable: true });
-        });
+      if (delBtn instanceof HTMLButtonElement) {
+        delBtn.setAttribute("aria-label", `Delete memory ${m.key}`);
+        delBtn.disabled = isPending(delBtn);
+        if (!delBtn.dataset.bound) {
+          delBtn.dataset.bound = "true";
+          bindTwoTapConfirm(delBtn, "Delete", "Tap again to delete", () => {
+            const path = "memories/" + encodeURIComponent(m.scope) + "/" + encodeURIComponent(m.key);
+            runCommand(path, undefined, "Deleting memory…", delBtn, { method: "DELETE", disable: true });
+          });
+        }
       }
     }
   }
 
+  /** @param {boolean} append */
   function loadHistory(append) {
-    const params = { channel: hist.channel, limit: 20 };
+    /** @type {Record<string, string>} */
+    const params = { channel: hist.channel, limit: "20" };
     if (hist.q) params.q = hist.q;
     if (append && hist.next_cursor) params.cursor = hist.next_cursor;
     return loadList(
@@ -724,13 +982,14 @@
 
   function renderHistory() {
     const root = document.getElementById("body-history");
+    if (!root) return;
     const controls = ensure(root, "section.hist-controls", () => {
       const chips = pillGroup("Filter by channel", HISTORY_CHANNELS, (ch) => { hist.channel = ch; loadHistory(false); });
       const qInput = el("input", { id: "hist-search", name: "q", type: "search", placeholder: "Search history…", maxlength: 100 });
       const searchForm = el("form", {
         class: "inline-form",
         "aria-labelledby": "hist-heading",
-        onsubmit: (e) => { e.preventDefault(); hist.q = qInput.value.trim(); loadHistory(false); },
+        onsubmit: (/** @type {SubmitEvent} */ e) => { e.preventDefault(); hist.q = qInput.value.trim(); loadHistory(false); },
       }, [
         el("label", { for: "hist-search", class: "visually-hidden", text: "Search history" }), qInput, el("button", { type: "submit", text: "Find" }),
       ]);
@@ -745,22 +1004,28 @@
     });
     syncPills(controls, hist.channel);
     const qInput = controls.querySelector("#hist-search");
-    if (document.activeElement !== qInput && qInput.value !== hist.q) qInput.value = hist.q;
+    if (qInput instanceof HTMLInputElement && document.activeElement !== qInput && qInput.value !== hist.q) qInput.value = hist.q;
     const list = root.querySelector(".hist-list");
-    const keys = new Set(hist.items.map((item) => item.id));
-    prune(list, ".hist-item", keys);
-    for (const item of hist.items) {
-      const li = keyed(list, ".hist-item", item.id, () => el("li", { class: "hist-item" }, [
-        el("div", { class: "hist-meta" }, [el("span", { class: "hist-speaker" }), el("span")]),
-        el("div", { class: "hist-text" }),
-      ]));
-      list.appendChild(li);
-      const when = fmtHistoryTime(item.ts_ms);
-      li.querySelector(".hist-speaker").textContent = item.speaker || "Unknown";
-      li.querySelector(".hist-meta span:last-child").textContent = [chanLabels[item.channel] || item.channel, when].filter(Boolean).join(" · ");
-      li.querySelector(".hist-text").textContent = item.text || "";
+    if (list) {
+      const keys = new Set(hist.items.map((item) => item.id));
+      prune(list, ".hist-item", keys);
+      for (const item of hist.items) {
+        const li = keyed(list, ".hist-item", item.id, () => el("li", { class: "hist-item" }, [
+          el("div", { class: "hist-meta" }, [el("span", { class: "hist-speaker" }), el("span")]),
+          el("div", { class: "hist-text" }),
+        ]));
+        list.appendChild(li);
+        const when = fmtHistoryTime(item.ts_ms);
+        const speakerEl = li.querySelector(".hist-speaker");
+        if (speakerEl) speakerEl.textContent = item.speaker || "Unknown";
+        const metaEl = li.querySelector(".hist-meta span:last-child");
+        if (metaEl) metaEl.textContent = [chanLabels[item.channel] || item.channel, when].filter(Boolean).join(" · ");
+        const textEl = li.querySelector(".hist-text");
+        if (textEl) textEl.textContent = item.text || "";
+      }
     }
     const footer = root.querySelector("#hist-footer");
+    if (!footer) return;
     let foot = footer.firstElementChild;
     if (hist.loading && !hist.items.length) {
       if (!foot || !foot.classList.contains("empty")) footer.replaceChildren(el("p", { class: "empty", text: "Loading history…" }));
@@ -799,19 +1064,26 @@
     return "";
   }
 
+  /** @param {HTMLButtonElement} btn */
   async function startCapture(btn) {
     await runCommand("capture", { seconds: cap.duration }, "Starting capture…", btn, {
       disable: true,
       render: renderDiagnostics,
       errorMessage: "Could not start the capture.",
       after: (data) => {
-        cap.active = { name: data.name, seconds: data.seconds, started_at: data.started_at };
-        cap.event = { state: "recording", name: data.name, seconds: data.seconds, remaining: data.seconds, started_at: data.started_at };
+        const name = data.name || "";
+        const seconds = typeof data.seconds === "number" ? data.seconds : cap.duration;
+        cap.active = { name, seconds, started_at: data.started_at };
+        cap.event = { state: "recording", name, seconds, remaining: seconds, started_at: data.started_at };
       },
       message: (data) => `Recording ${data.seconds} s…`,
     });
   }
 
+  /**
+   * @param {string} name
+   * @param {HTMLButtonElement} btn
+   */
   async function transcribeCapture(name, btn) {
     const item = cap.items.find((c) => c.name === name);
     const computing = item ? item.computing : false;
@@ -833,6 +1105,10 @@
     });
   }
 
+  /**
+   * @param {string} name
+   * @param {HTMLButtonElement} btn
+   */
   async function deleteCapture(name, btn) {
     await runCommand("captures/" + encodeURIComponent(name), undefined, "Deleting capture…", btn, {
       method: "DELETE",
@@ -881,11 +1157,14 @@
     syncPills(card, cap.duration);
     const start = card.querySelector("#capture-start");
     const reason = captureReason();
-    start.disabled = reason !== "" || isPending(start);
-    card.querySelector("#capture-reason").textContent = reason || "Ready to record.";
-    card.querySelector("#capture-progress").textContent = captureEventText();
+    if (start instanceof HTMLButtonElement) start.disabled = reason !== "" || isPending(start);
+    const reasonEl = card.querySelector("#capture-reason");
+    if (reasonEl) reasonEl.textContent = reason || "Ready to record.";
+    const progressEl = card.querySelector("#capture-progress");
+    if (progressEl) progressEl.textContent = captureEventText();
 
     const list = root.querySelector("#capture-list");
+    if (!list) return;
     const keys = new Set(cap.items.map((item) => item.name));
     prune(list, "article.capture-row", keys);
     list.querySelector(".empty")?.remove();
@@ -919,21 +1198,26 @@
       });
       const seconds = Number(item.seconds) || 0;
       const when = item.created ? new Date(item.created).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }) : "";
-      row.querySelector(".row-sub").textContent = [seconds ? `${seconds} s` : "", fmtBytes(item.size), when].filter(Boolean).join(" · ");
+      const subEl = row.querySelector(".row-sub");
+      if (subEl) subEl.textContent = [seconds ? `${seconds} s` : "", fmtBytes(item.size), when].filter(Boolean).join(" · ");
       const transcribe = row.querySelector(".capture-transcribe");
-      transcribe.disabled = !!item.computing || isPending(transcribe);
-      transcribe.setAttribute("aria-busy", item.computing ? "true" : "false");
-      transcribe.textContent = item.computing ? "Transcribing…" : "Transcribe";
+      if (transcribe instanceof HTMLButtonElement) {
+        transcribe.disabled = !!item.computing || isPending(transcribe);
+        transcribe.setAttribute("aria-busy", item.computing ? "true" : "false");
+        transcribe.textContent = item.computing ? "Transcribing…" : "Transcribe";
+      }
       const del = row.querySelector(".capture-delete");
-      del.disabled = isPending(del);
+      if (del instanceof HTMLButtonElement) del.disabled = isPending(del);
       let details = row.querySelector("details.capture-transcript");
       if (item.transcript || item.computing) {
         if (!details) {
           details = el("details", { class: "capture-transcript" }, [el("summary", { text: "Transcript" }), el("p")]);
           row.appendChild(details);
         }
-        details.querySelector("summary").textContent = item.computing ? "Transcribing…" : "Transcript";
-        details.querySelector("p").textContent = item.transcript || "";
+        const summaryEl = details.querySelector("summary");
+        if (summaryEl) summaryEl.textContent = item.computing ? "Transcribing…" : "Transcript";
+        const bodyEl = details.querySelector("p");
+        if (bodyEl) bodyEl.textContent = item.transcript || "";
       } else if (details) {
         details.remove();
       }
@@ -942,6 +1226,7 @@
 
   function renderSettings() {
     const root = document.getElementById("body-settings");
+    if (!root) return;
     const online = hasOnlineTerminal();
     const ownerSection = ensure(root, "section.owner-section", () => {
       const ownerInput = el("input", {
@@ -956,7 +1241,7 @@
       const ownerForm = el("form", {
         class: "inline-form owner-form",
         "aria-labelledby": "owner-heading",
-        onsubmit: (e) => {
+        onsubmit: (/** @type {SubmitEvent} */ e) => {
           e.preventDefault();
           if (ownerSaveBtn.disabled) return;
           runCommand("owner", { owner_name: ownerInput.value.trim() }, "Saving owner name…", ownerSaveBtn, { disable: true });
@@ -979,11 +1264,13 @@
         el("div", { class: "voice-grid", role: "group", "aria-label": "Voice selection" }),
       ]);
 
+      /** @type {ReadonlyArray<{ key: ModelRoleKey, id: string, label: string, hint: string }>} */
       const modelFields = [
         { key: "primary", id: "model-primary", label: "Primary model", hint: "next" },
         { key: "fallback", id: "model-fallback", label: "Fallback model", hint: "next" },
         { key: "deep", id: "model-deep", label: "Deep helper model", hint: "done" },
       ];
+      /** @type {Partial<Record<ModelRoleKey, HTMLInputElement>>} */
       const modelInputs = {};
       const saveModelsBtn = el("button", { type: "submit", class: "btn-compact models-save", text: "Save models" });
       const resetModelsBtn = el("button", { type: "button", class: "btn-compact btn-ghost models-reset", text: "Reset defaults" });
@@ -993,12 +1280,14 @@
       const modelForm = el("form", {
         class: "model-form",
         "aria-labelledby": "models-heading",
-        onsubmit: (e) => {
+        onsubmit: (/** @type {SubmitEvent} */ e) => {
           e.preventDefault();
           if (saveModelsBtn.disabled) return;
+          /** @type {Partial<Record<ModelRoleKey, string>>} */
           const payload = {};
           for (const f of modelFields) {
-            const val = modelInputs[f.key].value.trim();
+            const inp = modelInputs[f.key];
+            const val = inp ? inp.value.trim() : "";
             if (val !== "") payload[f.key] = val;
           }
           if (Object.keys(payload).length === 0) return;
@@ -1051,48 +1340,68 @@
 
     const ownerInput = ownerSection.querySelector("#owner-input");
     const ownerSaveBtn = ownerSection.querySelector(".owner-save");
-    if (document.activeElement !== ownerInput && !isPending(ownerSaveBtn)) {
-      ownerInput.value = state.companion.owner_name || "";
+    if (ownerInput instanceof HTMLInputElement && ownerSaveBtn instanceof HTMLButtonElement) {
+      if (document.activeElement !== ownerInput && !isPending(ownerSaveBtn)) {
+        ownerInput.value = state.companion.owner_name || "";
+      }
+      ownerSaveBtn.disabled = isPending(ownerSaveBtn);
     }
-    ownerSaveBtn.disabled = isPending(ownerSaveBtn);
 
     const voiceSection = root.querySelector("section.voice-section");
-    voiceSection.querySelector("#settings-offline").hidden = online;
-    const grid = voiceSection.querySelector(".voice-grid");
-    const keys = new Set(state.voices.map((v) => v.id));
-    prune(grid, ".voice-btn", keys);
-    for (const v of state.voices) {
-      const btn = keyed(grid, ".voice-btn", v.id, () => el("button", { type: "button", class: "voice-btn", onclick: () => runCommand("voice", { voice: v.id }, `Previewing ${v.name}…`, btn, { disable: true }) }, [
-        el("span", { class: "voice-name" }),
-      ]));
-      const active = v.id === state.companion.voice;
-      btn.querySelector(".voice-name").textContent = v.name;
-      btn.setAttribute("aria-pressed", active ? "true" : "false");
-      btn.disabled = !online || isPending(btn);
-      let label = btn.querySelector(".row-sub");
-      if (active && !label) btn.appendChild(el("span", { class: "row-sub", text: "Active" }));
-      else if (!active && label) label.remove();
+    if (voiceSection) {
+      const settingsOffline = voiceSection.querySelector("#settings-offline");
+      if (settingsOffline instanceof HTMLElement) settingsOffline.hidden = online;
+      const grid = voiceSection.querySelector(".voice-grid");
+      if (grid) {
+        const keys = new Set(state.voices.map((v) => v.id));
+        prune(grid, ".voice-btn", keys);
+        for (const v of state.voices) {
+          const btn = keyed(grid, ".voice-btn", v.id, () => {
+            const b = el("button", { type: "button", class: "voice-btn", onclick: () => runCommand("voice", { voice: v.id }, `Previewing ${v.name}…`, b, { disable: true }) }, [
+              el("span", { class: "voice-name" }),
+            ]);
+            return b;
+          });
+          const active = v.id === state.companion.voice;
+          const nameEl = btn.querySelector(".voice-name");
+          if (nameEl) nameEl.textContent = v.name;
+          btn.setAttribute("aria-pressed", active ? "true" : "false");
+          if (btn instanceof HTMLButtonElement) btn.disabled = !online || isPending(btn);
+          let label = btn.querySelector(".row-sub");
+          if (active && !label) btn.appendChild(el("span", { class: "row-sub", text: "Active" }));
+          else if (!active && label) label.remove();
+        }
+      }
     }
 
     const modelsSection = root.querySelector("#models-section");
     const m = state.models;
-    modelsSection.hidden = !m;
-    if (m) {
-      for (const key of ["primary", "fallback", "deep"]) {
-        const inp = modelsSection.querySelector(`#model-${key}`);
-        if (inp && document.activeElement !== inp) inp.value = m[key] || "";
+    if (modelsSection instanceof HTMLElement) {
+      modelsSection.hidden = !m;
+      if (m) {
+        /** @type {readonly ModelRoleKey[]} */
+        const roleKeys = ["primary", "fallback", "deep"];
+        for (const key of roleKeys) {
+          const inp = modelsSection.querySelector(`#model-${key}`);
+          if (inp instanceof HTMLInputElement && document.activeElement !== inp) inp.value = m[key] || "";
+        }
       }
     }
 
     const revoke = root.querySelector(".revoke-link");
-    revoke.disabled = isPending(revoke);
+    if (revoke instanceof HTMLButtonElement) revoke.disabled = isPending(revoke);
 
     renderDiagnostics();
   }
 
   function renderAll() { renderHeader(); renderStatus(); renderMemories(); renderSettings(); }
 
+  /**
+   * @param {HTMLElement | null} panel
+   * @param {boolean} isHidden
+   */
   function setPanelHidden(panel, isHidden) {
+    if (!panel) return;
     if (!isHidden) {
       panel.removeAttribute("hidden");
     } else if (supportsUntilFound) {
@@ -1102,9 +1411,14 @@
     }
   }
 
+  /**
+   * @param {string} name
+   * @param {boolean} focusTab
+   */
   function switchTab(name, focusTab) {
     if (!tabs.includes(name)) return;
     for (const btn of document.querySelectorAll(".tab-btn")) {
+      if (!(btn instanceof HTMLElement)) continue;
       const sel = btn.dataset.tab === name;
       btn.setAttribute("aria-selected", sel ? "true" : "false");
       btn.tabIndex = sel ? 0 : -1;
@@ -1117,16 +1431,18 @@
     if (name === "settings" && !cap.loaded && !cap.loading) loadCaptures();
   }
 
-  const tabBtns = Array.from(document.querySelectorAll(".tab-btn"));
+  const tabBtns = Array.from(document.querySelectorAll(".tab-btn")).filter((n) => n instanceof HTMLElement);
   tabBtns.forEach((btn, idx) => {
-    btn.addEventListener("click", () => switchTab(btn.dataset.tab, false));
+    btn.addEventListener("click", () => { if (btn.dataset.tab) switchTab(btn.dataset.tab, false); });
     btn.addEventListener("keydown", (e) => {
       const next = e.key === "ArrowRight" ? (idx + 1) % tabBtns.length : e.key === "ArrowLeft" ? (idx - 1 + tabBtns.length) % tabBtns.length : e.key === "Home" ? 0 : e.key === "End" ? tabBtns.length - 1 : -1;
-      if (next >= 0) { e.preventDefault(); switchTab(tabBtns[next].dataset.tab, true); }
+      const targetTab = next >= 0 ? tabBtns[next]?.dataset.tab : undefined;
+      if (targetTab) { e.preventDefault(); switchTab(targetTab, true); }
     });
   });
   for (const id of tabs) {
     const panel = document.getElementById("panel-" + id);
+    if (!panel) continue;
     if (panel.hasAttribute("hidden")) setPanelHidden(panel, true);
     if (supportsUntilFound) panel.addEventListener("beforematch", () => switchTab(id, false));
   }
@@ -1144,8 +1460,10 @@
     renderHeader();
   };
   source.addEventListener("state", (event) => {
+    if (!(event instanceof MessageEvent)) return;
+    /** @type {RemoteSnapshot} */
     let next;
-    try { next = JSON.parse(event.data); } catch { return; }
+    try { next = JSON.parse(String(event.data)); } catch { return; }
     state = applyState(state, next);
     if (reconnecting) {
       reconnecting = false;
@@ -1154,8 +1472,10 @@
     renderAll();
   });
   source.addEventListener("capture", (event) => {
+    if (!(event instanceof MessageEvent)) return;
+    /** @type {CaptureStatus} */
     let status;
-    try { status = JSON.parse(event.data); } catch { return; }
+    try { status = JSON.parse(String(event.data)); } catch { return; }
     cap.event = status;
     if (status.state === "recording") {
       cap.active = status;
@@ -1172,8 +1492,10 @@
   });
   source.onerror = () => {
     const closed = source.readyState === EventSource.CLOSED;
-    document.getElementById("live-state").dataset.state = "offline";
-    document.getElementById("live-state-text").textContent = closed ? "Offline" : "Reconnecting…";
+    const liveStateEl = document.getElementById("live-state");
+    if (liveStateEl) liveStateEl.dataset.state = "offline";
+    const liveStateTextEl = document.getElementById("live-state-text");
+    if (liveStateTextEl) liveStateTextEl.textContent = closed ? "Offline" : "Reconnecting…";
     if (closed) {
       reconnecting = true;
       showBanner("This remote link is no longer active. Ask the companion for /remote again in Delta Chat.", "error", { persistent: true });
@@ -1184,5 +1506,5 @@
     showBanner("Reconnecting to the companion…", "info", { persistent: true });
   };
   const q = bootParams.get("tab");
-  if (tabs.includes(q)) switchTab(q, false);
+  if (q && tabs.includes(q)) switchTab(q, false);
 })();

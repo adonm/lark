@@ -62,6 +62,48 @@ export interface Screen {
   show_intercom?: boolean;
 }
 
+export const STATIC_HIT_IDS = [
+  "listen",
+  "stop",
+  "intercom",
+  "menu",
+  "menu-back",
+  "menu-prev",
+  "menu-next",
+  "rec-cancel",
+  "rec-send",
+  "vol-up",
+  "vol-down",
+  "pair-close",
+] as const;
+
+export type StaticHitId = (typeof STATIC_HIT_IDS)[number];
+
+export type MenuDrawerId =
+  | "intercom"
+  | "memories"
+  | "voice"
+  | "volume"
+  | "pair"
+  | "unpair"
+  | "stats";
+
+export type DynamicHitId =
+  | `intercom-${string}`
+  | `memory-${string}`
+  | `voice-${string}`
+  | `unpair-${string}`
+  | `menu-${MenuDrawerId}`
+  | `stat-${string}`;
+
+export type HitId = StaticHitId | DynamicHitId;
+
+const STATIC_HIT_ID_SET: ReadonlySet<string> = new Set(STATIC_HIT_IDS);
+
+export function isStaticHitId(id: string): id is StaticHitId {
+  return STATIC_HIT_ID_SET.has(id);
+}
+
 export interface HitBox {
   id: string;
   x: number;

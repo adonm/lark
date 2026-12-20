@@ -4,9 +4,12 @@
 import QRCode from "qrcode";
 import type {
   HitBox,
+  HitId,
+  MenuDrawerId,
   PointerActionMapping,
   ScreenItem,
   ScreenVoice,
+  StaticHitId,
 } from "../types.ts";
 import {
   makeRect,
@@ -55,13 +58,13 @@ export interface RenderedScreen {
   readonly grade: number;
 }
 
-export interface MenuItem {
-  readonly id: string;
+export interface MenuItem<Id extends string = string> {
+  readonly id: Id;
   readonly label: string;
   readonly icon: string;
 }
 
-export const HOME_MENU_ITEMS: readonly MenuItem[] = [
+const HOME_MENU_SPECS: readonly MenuItem<MenuDrawerId>[] = [
   { id: "intercom", label: "Intercom", icon: "intercom" },
   { id: "memories", label: "Memories", icon: "memories" },
   { id: "voice", label: "Voice", icon: "voice" },
@@ -70,6 +73,8 @@ export const HOME_MENU_ITEMS: readonly MenuItem[] = [
   { id: "unpair", label: "Unpair", icon: "unpair" },
   { id: "stats", label: "Stats", icon: "stats" },
 ];
+
+export const HOME_MENU_ITEMS: readonly MenuItem[] = HOME_MENU_SPECS;
 
 export interface HomeRenderOptions {
   readonly status?: "" | "idle" | "recording" | "thinking" | "speaking";
@@ -111,7 +116,7 @@ export function resolveHit(
   return { id, action };
 }
 
-function addHit(hits: HitBox[], spec: ScreenSpec, id: string, r: Rect): void {
+function pushHitRect(hits: HitBox[], spec: ScreenSpec, id: string, r: Rect): void {
   const w = rectW(r);
   const h = rectH(r);
   if (id === "" || w <= 0 || h <= 0) return;
@@ -123,6 +128,10 @@ function addHit(hits: HitBox[], spec: ScreenSpec, id: string, r: Rect): void {
     w: w * s,
     h: h * s,
   });
+}
+
+function addHit(hits: HitBox[], spec: ScreenSpec, id: HitId, r: Rect): void {
+  pushHitRect(hits, spec, id, r);
 }
 
 function addCenteredText(
@@ -405,14 +414,14 @@ export function renderHome(
   return finishScreen(c, spec, texts, hits, actions, grade);
 }
 
-function renderMenuGrid(
+function renderMenuGrid<Id extends string>(
   spec: ScreenSpec,
   title: string,
-  items: readonly MenuItem[],
+  items: readonly MenuItem<Id>[],
   pageInput: number,
   theme: Theme,
   activeId: string,
-  actionFn: (item: MenuItem) => { readonly id: string; readonly action: PointerActionMapping },
+  actionFn: (item: MenuItem<Id>) => { readonly id: HitId; readonly action: PointerActionMapping },
 ): RenderedScreen {
   const th = theme.border.a === 0 ? defaultTheme() : theme;
   const c = new PixelCanvas(spec.logicalW, spec.logicalH);
@@ -481,7 +490,7 @@ function renderMenuGrid(
 }
 
 export function renderMenu(spec: ScreenSpec, page: number, theme: Theme): RenderedScreen {
-  return renderMenuGrid(spec, "Menu", HOME_MENU_ITEMS, page, theme, "", (item) => ({
+  return renderMenuGrid(spec, "Menu", HOME_MENU_SPECS, page, theme, "", (item) => ({
     id: `menu-${item.id}`,
     action: { kind: "menu-open", value: item.id },
   }));
@@ -505,8 +514,8 @@ export function renderVoice(
   }));
 }
 
-export interface ListEntry {
-  readonly id: string;
+export interface ListEntry<Id extends string = string> {
+  readonly id: Id;
   readonly label: string;
   readonly detail?: string;
   readonly icon?: string;
@@ -565,7 +574,7 @@ export function renderList(
     c.panel(rx, ry, rw, rowH, PX_TILE_BG, th.border);
 
     if (it.id !== "") {
-      addHit(hits, spec, it.id, rowRect);
+      pushHitRect(hits, spec, it.id, rowRect);
       const customAction = "action" in it ? it.action : undefined;
       actions[it.id] = customAction ?? { kind: it.id, value: it.id };
     }
@@ -609,7 +618,7 @@ export function renderVolume(
   theme: Theme,
 ): RenderedScreen {
   const vol = Math.max(0, Math.min(100, Math.round(level)));
-  const items: ListEntry[] = [
+  const items: ListEntry<StaticHitId>[] = [
     {
       id: "vol-down",
       label: "Quieter (-10)",
@@ -748,15 +757,8 @@ export function renderPairQR(
   const c = new PixelCanvas(spec.logicalW, spec.logicalH);
   c.fill(PX_PANEL_BG);
   const phys = c.scaleNearest(spec.artScale);
-  const hits: HitBox[] = [
-    {
-      id: "pair-close",
-      x: 0,
-      y: 0,
-      w: spec.logicalW * spec.artScale,
-      h: spec.logicalH * spec.artScale,
-    },
-  ];
+  const hits: HitBox[] = [];
+  addHit(hits, spec, "pair-close", makeRect(0, 0, spec.logicalW, spec.logicalH));
   const actions: Record<string, PointerActionMapping> = {
     "pair-close": { kind: "menu-back" },
   };

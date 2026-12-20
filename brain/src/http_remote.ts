@@ -132,6 +132,21 @@ function snapshotKey(snapshot: RemoteSnapshot): string {
   return JSON.stringify(snapshot);
 }
 
+export interface RemoteMutationContext {
+  readonly req: IncomingMessage;
+  readonly res: ServerResponse;
+  readonly scope: RemoteTokenScope;
+  readonly companionId: string;
+  readonly name: string;
+}
+
+export type RemoteMutationHandler = (ctx: RemoteMutationContext) => Promise<void>;
+
+interface RemoteMutationRoute {
+  readonly match: (name: string, method: string) => boolean;
+  readonly handle: RemoteMutationHandler;
+}
+
 export interface RemoteRoutesOptions {
   db: LarkDb;
   router: Router;
@@ -180,14 +195,36 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
     }
   };
 
+  function authorizeRead(req: IncomingMessage, url: URL): { raw: string; scope: RemoteTokenScope } {
+    const raw = authToken(req, url, false);
+    const scope = remote.authorize(raw);
+    if (scope === undefined) throw fail(401, "Unauthorized");
+    return { raw, scope };
+  }
+
+  /** Centralized CSRF guard for all mutating /remote/api/* requests: header-only token + JSON Content-Type. */
+  function enforceRemoteMutation(req: IncomingMessage, url: URL): RemoteTokenScope {
+    const raw = authToken(req, url, true);
+    const scope = remote.authorize(raw);
+    if (scope === undefined) throw fail(401, "Unauthorized");
+    const ct = req.headers["content-type"];
+    if (ct !== undefined && !isJsonContentType(ct)) {
+      throw fail(415, "Unsupported media type; expected application/json");
+    }
+    return scope;
+  }
+
   async function handleRemote(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const path = url.pathname;
     const method = req.method ?? "GET";
     res.setHeader("referrer-policy", "no-referrer");
-    const isApiMutation = path.startsWith(`${REMOTE_PATH}/api/`) && method !== "GET" && method !== "HEAD";
-    const raw = authToken(req, url, isApiMutation);
-    const scope = remote.authorize(raw);
-    if (scope === undefined) throw fail(401, "Unauthorized");
+
+    if (path.startsWith(`${REMOTE_PATH}/api/`)) {
+      await handleRemoteApi(req, res, url, path);
+      return;
+    }
+
+    const { raw, scope } = authorizeRead(req, url);
 
     if (path === REMOTE_PATH && method === "GET") {
       const companion = db.getCompanion(scope.companionId);
@@ -214,10 +251,6 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
       return;
     }
 
-    if (path.startsWith(`${REMOTE_PATH}/api/`)) {
-      await handleRemoteApi(req, res, path, scope);
-      return;
-    }
     throw fail(404, "Not found");
   }
 
@@ -360,214 +393,258 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
     sendJson(res, 200, { ok: true, message, state: buildSnapshot(companionId) });
   }
 
-  async function handleRemoteApi(req: IncomingMessage, res: ServerResponse, path: string, scope: RemoteTokenScope): Promise<void> {
+  async function handleRemoteApi(req: IncomingMessage, res: ServerResponse, url: URL, path: string): Promise<void> {
     const method = req.method ?? "GET";
-    if (method !== "GET" && method !== "HEAD") {
-      const ct = req.headers["content-type"];
-      if (ct !== undefined && !isJsonContentType(ct)) {
-        throw fail(415, "Unsupported media type; expected application/json");
-      }
-    }
-    const companionId = scope.companionId;
     const api = `${REMOTE_PATH}/api/`;
     const name = path.slice(api.length);
-    if (name === "portrait" && method === "GET") {
-      servePortrait(req, res, companionId);
-      return;
-    }
-    if (name === "say" && method === "POST") {
-      const body = await readJson(req);
-      const message = requiredText(body.text, "text", 500, "Enter something to say");
-      const delivered = await router.sayNow(companionId, message);
-      if (!delivered) throw fail(409, "Device is offline");
-      okState(res, companionId, "Said it.");
-      return;
-    }
-    if (name === "broadcast" && method === "POST") {
-      const body = await readJson(req);
-      const message = requiredText(body.text, "text", 500, "Enter something to broadcast");
-      const result = await router.broadcast(message);
-      if (result.count === 0) throw fail(409, "No devices are online");
-      okState(res, companionId, `Announced to ${result.count} ${result.count === 1 ? "room" : "rooms"}.`);
-      return;
-    }
-    if (name === "intercom" && method === "POST") {
-      const body = await readJson(req);
-      const message = requiredText(body.text, "text", 500, "Enter a message to send");
-      const to = optionalText(body.to, "to", 128)?.trim() || companionId;
-      const fromLabel = scope.contactName.trim() || "Remote";
-      const result = await router.deliverIntercom({ fromLabel, target: to, message });
-      if (!result.matched) throw fail(404, "Target companion not found");
-      if (result.count === 0) {
-        throw fail(409, to.toLowerCase() === "all" ? "No devices are online" : `${result.targetLabel} is offline`);
+
+    if (method === "GET" || method === "HEAD") {
+      const { scope } = authorizeRead(req, url);
+      if (method !== "GET") throw fail(404, "Not found");
+      const companionId = scope.companionId;
+      if (name === "portrait") {
+        servePortrait(req, res, companionId);
+        return;
       }
-      const msg =
-        to.toLowerCase() === "all"
-          ? `Announced to ${result.count} ${result.count === 1 ? "room" : "rooms"}.`
-          : `Sent to ${result.targetLabel}.`;
-      okState(res, companionId, msg);
-      return;
-    }
-    if (name === "owner" && method === "POST") {
-      const body = await readJson(req);
-      const requested = optionalText(body.companion_id, "companion_id", 64)?.trim().toLowerCase();
-      if (requested !== undefined && requested !== "" && requested !== companionId) {
-        throw fail(403, "Companion out of scope");
+      if (name === "history") {
+        const channelRaw = url.searchParams.get("channel") ?? "all";
+        if (!["all", "in_person", "deltachat"].includes(channelRaw)) throw fail(400, "Unknown history filter");
+        const limit = Math.max(1, Math.min(50, Number.parseInt(url.searchParams.get("limit") ?? "20", 10) || 20));
+        const q = (url.searchParams.get("q") ?? "").slice(0, 100);
+        const cursor = cursorFrom(url.searchParams.get("cursor") ?? "");
+        sendJson(res, 200, router.history(companionId, channelRaw as "all" | "in_person" | "deltachat", scope.contact, q, limit, cursor));
+        return;
       }
-      const ownerName = text(body.owner_name, "owner_name", 80).trim();
-      const saved = db.patchCompanion(companionId, { ownerName });
-      if (saved === undefined) throw fail(404, "Companion not found");
-      await router.refreshCompanion(companionId);
-      okState(res, companionId, ownerName === "" ? "Owner name cleared." : `Primary user set to ${ownerName}.`);
-      return;
+      if (name === "captures") {
+        sendJson(res, 200, { captures: captures.list(companionId) });
+        return;
+      }
+      if (name.startsWith("captures/") && name.endsWith(".wav")) {
+        const rest = name.slice("captures/".length);
+        await serveCaptureWav(req, res, companionId, decodeParam(rest.slice(0, -4)));
+        return;
+      }
+      throw fail(404, "Not found");
     }
-    if (name === "timers" && method === "POST") {
-      if (timers === undefined) throw fail(503, "Timers unavailable");
-      const body = await readJson(req);
-      const label = optionalText(body.label, "label", 60);
-      const say = optionalText(body.say, "say", 600);
-      const chime = optionalText(body.chime, "chime", 32);
-      const at = optionalText(body.at, "at", 64);
-      const recur = optionalText(body.recur, "recur", 16) as RecurKind | undefined;
-      let inSeconds: number | undefined;
-      if (body.in_seconds !== undefined) {
-        if (typeof body.in_seconds !== "number" || !Number.isFinite(body.in_seconds)) {
-          throw fail(400, "in_seconds must be a number");
+
+    // Every non-GET/HEAD /remote/api/* endpoint MUST pass through the single CSRF guard.
+    const scope = enforceRemoteMutation(req, url);
+    const handler = matchRemoteMutation(name, method);
+    if (handler === undefined) throw fail(404, "Not found");
+    await handler({ req, res, scope, companionId: scope.companionId, name });
+  }
+
+  // Declarative mutation route table; every handler is invoked strictly after enforceRemoteMutation.
+  const REMOTE_MUTATIONS: readonly RemoteMutationRoute[] = [
+    {
+      match: (name, method) => name === "say" && method === "POST",
+      handle: async ({ req, res, companionId }) => {
+        const body = await readJson(req);
+        const message = requiredText(body.text, "text", 500, "Enter something to say");
+        const delivered = await router.sayNow(companionId, message);
+        if (!delivered) throw fail(409, "Device is offline");
+        okState(res, companionId, "Said it.");
+      },
+    },
+    {
+      match: (name, method) => name === "broadcast" && method === "POST",
+      handle: async ({ req, res, companionId }) => {
+        const body = await readJson(req);
+        const message = requiredText(body.text, "text", 500, "Enter something to broadcast");
+        const result = await router.broadcast(message);
+        if (result.count === 0) throw fail(409, "No devices are online");
+        okState(res, companionId, `Announced to ${result.count} ${result.count === 1 ? "room" : "rooms"}.`);
+      },
+    },
+    {
+      match: (name, method) => name === "intercom" && method === "POST",
+      handle: async ({ req, res, scope, companionId }) => {
+        const body = await readJson(req);
+        const message = requiredText(body.text, "text", 500, "Enter a message to send");
+        const to = optionalText(body.to, "to", 128)?.trim() || companionId;
+        const fromLabel = scope.contactName.trim() || "Remote";
+        const result = await router.deliverIntercom({ fromLabel, target: to, message });
+        if (!result.matched) throw fail(404, "Target companion not found");
+        if (result.count === 0) {
+          throw fail(409, to.toLowerCase() === "all" ? "No devices are online" : `${result.targetLabel} is offline`);
         }
-        inSeconds = body.in_seconds;
-      }
-      const created = timers.set({
-        companionId,
-        ...(inSeconds === undefined ? {} : { inSeconds }),
-        ...(at === undefined ? {} : { at }),
-        ...(label === undefined ? {} : { label }),
-        ...(say === undefined ? {} : { say }),
-        ...(chime === undefined ? {} : { chime }),
-        ...(recur === undefined ? {} : { recur }),
-      });
-      router.notify();
-      sendJson(res, 200, { ok: true, message: "Timer set.", timer: created, state: buildSnapshot(companionId) });
-      return;
-    }
-    if (name.startsWith("timers/") && method === "DELETE") {
-      if (timers === undefined) throw fail(503, "Timers unavailable");
-      const id = decodeParam(name.slice("timers/".length));
-      if (id === "" || id.includes("/")) throw fail(400, "Invalid timer ID");
-      timers.cancel(companionId, { id });
-      router.notify();
-      sendJson(res, 200, { ok: true, message: "Timer cancelled.", state: buildSnapshot(companionId) });
-      return;
-    }
-    if (name === "memories" && method === "POST") {
-      const body = await readJson(req);
-      const rawScope = optionalText(body.scope, "scope", 64)?.trim() || `companion:${companionId}`;
-      const resolvedScope = rawScope === "companion" ? `companion:${companionId}` : rawScope;
-      if (resolvedScope !== "shared" && resolvedScope !== `companion:${companionId}`) {
-        throw fail(403, "Memory scope out of bounds");
-      }
-      const key = requiredText(body.key, "key", 128, "Key is required");
-      if (body.value === undefined) throw fail(400, "value is required");
-      if (JSON.stringify(body.value).length > 4096) throw fail(400, "value is too large");
-      const expectedVersion = body.expected_version === undefined ? undefined : integer(body.expected_version, "expected_version");
-      const saved = db.putMemory({
-        scope: resolvedScope,
-        key,
-        value: body.value,
-        ...(expectedVersion === undefined ? {} : { expectedVersion }),
-      });
-      router.notify();
-      sendJson(res, 200, { ok: true, message: "Memory saved.", memory: saved, state: buildSnapshot(companionId) });
-      return;
-    }
-    if (name.startsWith("memories/") && method === "DELETE") {
-      const rest = name.slice("memories/".length);
-      const slash = rest.indexOf("/");
-      if (slash <= 0 || slash === rest.length - 1) throw fail(400, "Expected scope and key");
-      const rawScope = decodeParam(rest.slice(0, slash));
-      const key = decodeParam(rest.slice(slash + 1));
-      const resolvedScope = rawScope === "companion" ? `companion:${companionId}` : rawScope;
-      if (resolvedScope !== "shared" && resolvedScope !== `companion:${companionId}`) {
-        throw fail(403, "Memory scope out of bounds");
-      }
-      if (key.trim() === "") throw fail(400, "Key is required");
-      db.deleteMemory(resolvedScope, key);
-      router.notify();
-      sendJson(res, 200, { ok: true, message: "Memory deleted.", state: buildSnapshot(companionId) });
-      return;
-    }
-    if (name === "models" && method === "POST") {
-      if (modelsApi === undefined) throw fail(503, "Model configuration unavailable");
-      const patch = parseModelPatch(await readJson(req), true);
-      try {
-        modelsApi.set(patch);
-      } catch (error) {
-        throw fail(400, errMessage(error));
-      }
-      router.notify();
-      okState(res, companionId, patch.reset ? "Models reset to defaults." : "Models updated.");
-      return;
-    }
-    if (name === "volume" && method === "POST") {
-      const body = await readJson(req);
-      const terminal = requiredText(body.terminal, "terminal", 128, "Terminal is required");
-      const owned = router.onlineTerminals(companionId).some((state) => state.id === terminal) || db.getTerminal(terminal)?.companionId === companionId;
-      if (!owned) throw fail(403, "Terminal out of scope");
-      router.setVolume(terminal, integer(body.volume, "volume"));
-      okState(res, companionId, "Volume updated.");
-      return;
-    }
-    if (name === "voice" && method === "POST") {
-      const body = await readJson(req);
-      await router.setVoice(companionId, text(body.voice, "voice", 64), true);
-      okState(res, companionId, "Voice updated.");
-      return;
-    }
-    if (name === "history" && method === "GET") {
-      const url = new URL(req.url ?? "/", "http://127.0.0.1");
-      const channelRaw = url.searchParams.get("channel") ?? "all";
-      if (!["all", "in_person", "deltachat"].includes(channelRaw)) throw fail(400, "Unknown history filter");
-      const limit = Math.max(1, Math.min(50, Number.parseInt(url.searchParams.get("limit") ?? "20", 10) || 20));
-      const q = (url.searchParams.get("q") ?? "").slice(0, 100);
-      const cursor = cursorFrom(url.searchParams.get("cursor") ?? "");
-      sendJson(res, 200, router.history(companionId, channelRaw as "all" | "in_person" | "deltachat", scope.contact, q, limit, cursor));
-      return;
-    }
-    if (name === "capture" && method === "POST") {
-      const body = await readJson(req);
-      const seconds = body.seconds === undefined ? CAPTURE_PAGE_SECONDS : integer(body.seconds, "seconds");
-      assertIdle(router, companionId);
-      const started = await captures.start(companionId, seconds);
-      sendJson(res, 200, started);
-      return;
-    }
-    if (name === "captures" && method === "GET") {
-      sendJson(res, 200, { captures: captures.list(companionId) });
-      return;
+        const msg =
+          to.toLowerCase() === "all"
+            ? `Announced to ${result.count} ${result.count === 1 ? "room" : "rooms"}.`
+            : `Sent to ${result.targetLabel}.`;
+        okState(res, companionId, msg);
+      },
+    },
+    {
+      match: (name, method) => name === "owner" && method === "POST",
+      handle: async ({ req, res, companionId }) => {
+        const body = await readJson(req);
+        const requested = optionalText(body.companion_id, "companion_id", 64)?.trim().toLowerCase();
+        if (requested !== undefined && requested !== "" && requested !== companionId) {
+          throw fail(403, "Companion out of scope");
+        }
+        const ownerName = text(body.owner_name, "owner_name", 80).trim();
+        const saved = db.patchCompanion(companionId, { ownerName });
+        if (saved === undefined) throw fail(404, "Companion not found");
+        await router.refreshCompanion(companionId);
+        okState(res, companionId, ownerName === "" ? "Owner name cleared." : `Primary user set to ${ownerName}.`);
+      },
+    },
+    {
+      match: (name, method) => name === "timers" && method === "POST",
+      handle: async ({ req, res, companionId }) => {
+        if (timers === undefined) throw fail(503, "Timers unavailable");
+        const body = await readJson(req);
+        const label = optionalText(body.label, "label", 60);
+        const say = optionalText(body.say, "say", 600);
+        const chime = optionalText(body.chime, "chime", 32);
+        const at = optionalText(body.at, "at", 64);
+        const recur = optionalText(body.recur, "recur", 16) as RecurKind | undefined;
+        let inSeconds: number | undefined;
+        if (body.in_seconds !== undefined) {
+          if (typeof body.in_seconds !== "number" || !Number.isFinite(body.in_seconds)) {
+            throw fail(400, "in_seconds must be a number");
+          }
+          inSeconds = body.in_seconds;
+        }
+        const created = timers.set({
+          companionId,
+          ...(inSeconds === undefined ? {} : { inSeconds }),
+          ...(at === undefined ? {} : { at }),
+          ...(label === undefined ? {} : { label }),
+          ...(say === undefined ? {} : { say }),
+          ...(chime === undefined ? {} : { chime }),
+          ...(recur === undefined ? {} : { recur }),
+        });
+        router.notify();
+        sendJson(res, 200, { ok: true, message: "Timer set.", timer: created, state: buildSnapshot(companionId) });
+      },
+    },
+    {
+      match: (name, method) => name.startsWith("timers/") && method === "DELETE",
+      handle: async ({ res, companionId, name }) => {
+        if (timers === undefined) throw fail(503, "Timers unavailable");
+        const id = decodeParam(name.slice("timers/".length));
+        if (id === "" || id.includes("/")) throw fail(400, "Invalid timer ID");
+        timers.cancel(companionId, { id });
+        router.notify();
+        sendJson(res, 200, { ok: true, message: "Timer cancelled.", state: buildSnapshot(companionId) });
+      },
+    },
+    {
+      match: (name, method) => name === "memories" && method === "POST",
+      handle: async ({ req, res, companionId }) => {
+        const body = await readJson(req);
+        const rawScope = optionalText(body.scope, "scope", 64)?.trim() || `companion:${companionId}`;
+        const resolvedScope = rawScope === "companion" ? `companion:${companionId}` : rawScope;
+        if (resolvedScope !== "shared" && resolvedScope !== `companion:${companionId}`) {
+          throw fail(403, "Memory scope out of bounds");
+        }
+        const key = requiredText(body.key, "key", 128, "Key is required");
+        if (body.value === undefined) throw fail(400, "value is required");
+        if (JSON.stringify(body.value).length > 4096) throw fail(400, "value is too large");
+        const expectedVersion = body.expected_version === undefined ? undefined : integer(body.expected_version, "expected_version");
+        const saved = db.putMemory({
+          scope: resolvedScope,
+          key,
+          value: body.value,
+          ...(expectedVersion === undefined ? {} : { expectedVersion }),
+        });
+        router.notify();
+        sendJson(res, 200, { ok: true, message: "Memory saved.", memory: saved, state: buildSnapshot(companionId) });
+      },
+    },
+    {
+      match: (name, method) => name.startsWith("memories/") && method === "DELETE",
+      handle: async ({ res, companionId, name }) => {
+        const rest = name.slice("memories/".length);
+        const slash = rest.indexOf("/");
+        if (slash <= 0 || slash === rest.length - 1) throw fail(400, "Expected scope and key");
+        const rawScope = decodeParam(rest.slice(0, slash));
+        const key = decodeParam(rest.slice(slash + 1));
+        const resolvedScope = rawScope === "companion" ? `companion:${companionId}` : rawScope;
+        if (resolvedScope !== "shared" && resolvedScope !== `companion:${companionId}`) {
+          throw fail(403, "Memory scope out of bounds");
+        }
+        if (key.trim() === "") throw fail(400, "Key is required");
+        db.deleteMemory(resolvedScope, key);
+        router.notify();
+        sendJson(res, 200, { ok: true, message: "Memory deleted.", state: buildSnapshot(companionId) });
+      },
+    },
+    {
+      match: (name, method) => name === "models" && method === "POST",
+      handle: async ({ req, res, companionId }) => {
+        if (modelsApi === undefined) throw fail(503, "Model configuration unavailable");
+        const patch = parseModelPatch(await readJson(req), true);
+        try {
+          modelsApi.set(patch);
+        } catch (error) {
+          throw fail(400, errMessage(error));
+        }
+        router.notify();
+        okState(res, companionId, patch.reset ? "Models reset to defaults." : "Models updated.");
+      },
+    },
+    {
+      match: (name, method) => name === "volume" && method === "POST",
+      handle: async ({ req, res, companionId }) => {
+        const body = await readJson(req);
+        const terminal = requiredText(body.terminal, "terminal", 128, "Terminal is required");
+        const owned = router.onlineTerminals(companionId).some((state) => state.id === terminal) || db.getTerminal(terminal)?.companionId === companionId;
+        if (!owned) throw fail(403, "Terminal out of scope");
+        router.setVolume(terminal, integer(body.volume, "volume"));
+        okState(res, companionId, "Volume updated.");
+      },
+    },
+    {
+      match: (name, method) => name === "voice" && method === "POST",
+      handle: async ({ req, res, companionId }) => {
+        const body = await readJson(req);
+        await router.setVoice(companionId, text(body.voice, "voice", 64), true);
+        okState(res, companionId, "Voice updated.");
+      },
+    },
+    {
+      match: (name, method) => name === "capture" && method === "POST",
+      handle: async ({ req, res, companionId }) => {
+        const body = await readJson(req);
+        const seconds = body.seconds === undefined ? CAPTURE_PAGE_SECONDS : integer(body.seconds, "seconds");
+        assertIdle(router, companionId);
+        const started = await captures.start(companionId, seconds);
+        sendJson(res, 200, started);
+      },
+    },
+    {
+      match: (name, method) => name === "revoke" && method === "POST",
+      handle: async ({ req, res, scope, companionId }) => {
+        await remote.revokeContact(companionId, scope.contact);
+        res.setHeader("set-cookie", remoteCookieHeader(req, "", 0));
+        sendJson(res, 200, { ok: true, message: "Remote controls off." });
+      },
+    },
+  ];
+
+  function matchRemoteMutation(name: string, method: string): RemoteMutationHandler | undefined {
+    for (const route of REMOTE_MUTATIONS) {
+      if (route.match(name, method)) return route.handle;
     }
     if (name.startsWith("captures/")) {
       const rest = name.slice("captures/".length);
       if (rest.endsWith("/transcribe") && method === "POST") {
-        const capture = decodeParam(rest.slice(0, -"/transcribe".length));
-        sendJson(res, 200, await captures.transcribe(companionId, capture));
-        return;
-      }
-      if (rest.endsWith(".wav") && method === "GET") {
-        await serveCaptureWav(req, res, companionId, decodeParam(rest.slice(0, -4)));
-        return;
+        return async ({ res, companionId }) => {
+          const capture = decodeParam(rest.slice(0, -"/transcribe".length));
+          sendJson(res, 200, await captures.transcribe(companionId, capture));
+        };
       }
       if (method === "DELETE") {
-        captures.remove(companionId, decodeParam(rest));
-        res.writeHead(204).end();
-        return;
+        return async ({ res, companionId }) => {
+          captures.remove(companionId, decodeParam(rest));
+          res.writeHead(204).end();
+        };
       }
     }
-    if (name === "revoke" && method === "POST") {
-      await remote.revokeContact(companionId, scope.contact);
-      res.setHeader("set-cookie", remoteCookieHeader(req, "", 0));
-      sendJson(res, 200, { ok: true, message: "Remote controls off." });
-      return;
-    }
-    throw fail(404, "Not found");
+    return undefined;
   }
 
   async function serveCaptureWav(req: IncomingMessage, res: ServerResponse, companionId: string, capture: string): Promise<void> {

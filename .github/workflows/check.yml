@@ -4,9 +4,9 @@ on:
   push:
   pull_request:
   workflow_dispatch:
-  # Nightly safety net: the firmware image is expensive and only built on
-  # main, so a toolchain or dependency drift would otherwise surface at the
-  # next release. The firmware job below runs on this trigger.
+  # Nightly safety net: catches ESP-IDF toolchain or dependency drift even when
+  # no PRs or pushes to main are running. The firmware job below runs on PRs,
+  # pushes to main, manual dispatch, and this nightly schedule.
   schedule:
     - cron: '17 4 * * *'
 
@@ -82,6 +82,7 @@ jobs:
   firmware:
     name: Firmware build
     if: >-
+      github.event_name == 'pull_request' ||
       github.event_name == 'workflow_dispatch' ||
       github.event_name == 'schedule' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main')

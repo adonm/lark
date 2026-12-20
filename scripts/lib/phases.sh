@@ -2,32 +2,81 @@
 # Gate phases shared by scripts/check.sh and scripts/check-fast.sh.
 host_tests=$(mktemp -d "${TMPDIR:-/tmp}/lark-check.XXXXXXXX")
 trap 'rm -rf -- "$host_tests"' EXIT
-host_cc=("${CC:-gcc}" -std=c11 -Wall -Wextra -Werror -I firmware/main "-fsanitize=address,undefined"
-         -fno-sanitize-recover=all -fno-pie -no-pie)
+
+resolve_asan_cc() {
+    local candidate resolved probe_src probe_bin
+    local -a candidates=()
+    if [[ -n ${CC:-} ]]; then
+        candidates+=("$CC")
+    fi
+    candidates+=(gcc /home/linuxbrew/.linuxbrew/bin/gcc-16 clang)
+
+    probe_src="$host_tests/.asan-probe.c"
+    probe_bin="$host_tests/.asan-probe"
+    printf 'int main(void){return 0;}\n' >"$probe_src"
+
+    for candidate in "${candidates[@]}"; do
+        if [[ -f $candidate && -x $candidate ]]; then
+            resolved=$candidate
+        elif resolved=$(command -v -- "$candidate" 2>/dev/null) && [[ -f $resolved && -x $resolved ]]; then
+            :
+        else
+            continue
+        fi
+        rm -f -- "$probe_bin"
+        if "$resolved" -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-pie -no-pie \
+            "$probe_src" -o "$probe_bin" >/dev/null 2>&1 &&
+            "$probe_bin" >/dev/null 2>&1; then
+            rm -f -- "$probe_src" "$probe_bin"
+            printf '%s\n' "$resolved"
+            return 0
+        fi
+    done
+
+    rm -f -- "$probe_src" "$probe_bin"
+    printf 'no ASan/UBSan-capable C compiler found (tried: %s)\n' "${candidates[*]}" >&2
+    return 1
+}
 
 phase_shell() {
     local script
     for script in scripts/*.sh scripts/lib/*.sh scripts/lark; do
-        bash -n "$script"
+        bash -n "$script" || return $?
     done
     if command -v shellcheck >/dev/null; then
-        shellcheck -x scripts/*.sh scripts/lib/*.sh scripts/lark
+        shellcheck -x scripts/*.sh scripts/lib/*.sh scripts/lark || return $?
     fi
     printf 'PASS shell checks\n'
 }
 
+phase_web_typecheck() {
+    node --check web/remote/app.js || return $?
+    if [[ -f web/remote-ui/remote.test.mjs ]]; then
+        node --check web/remote-ui/remote.test.mjs || return $?
+    fi
+    if [[ -f web/tsconfig.json ]]; then
+        brain/node_modules/.bin/tsc --noEmit -p web/tsconfig.json || return $?
+        printf 'PASS web typecheck\n'
+    else
+        printf 'PASS web syntax\n'
+    fi
+}
+
 phase_brain() {
     # Typecheck first, then the entire unified Node suite (brain + edge + pixel).
-    (cd brain && npm run --silent typecheck && npm test)
-    node --check web/remote/app.js
+    (cd brain && npm run --silent typecheck && npm test) || return $?
+    phase_web_typecheck || return $?
     printf 'PASS brain typecheck and tests\n'
 }
 
 phase_python() { python3 -m unittest discover -s scripts/tests; }
 
 phase_c_host() {
-    local entry sources binary
-    local -a srcs
+    local cc entry sources binary
+    local -a host_cc srcs
+    cc=$(resolve_asan_cc) || return 1
+    host_cc=("$cc" -std=c11 -Wall -Wextra -Werror -I firmware/main "-fsanitize=address,undefined"
+             -fno-sanitize-recover=all -fno-pie -no-pie)
     local -a single=(
         "firmware/tests/touch_gesture_test.c firmware/main/touch_gesture.c|touch_gesture"
         "firmware/tests/proto_test.c|proto"
@@ -40,12 +89,13 @@ phase_c_host() {
     for entry in "${single[@]}"; do
         IFS='|' read -r sources binary <<<"$entry"
         read -r -a srcs <<<"$sources"
-        "${host_cc[@]}" "${srcs[@]}" -o "$host_tests/$binary"
-        "$host_tests/$binary"
+        "${host_cc[@]}" "${srcs[@]}" -o "$host_tests/$binary" || return $?
+        "$host_tests/$binary" || return $?
     done
-    printf 'PASS host gesture, protocol, gate, net, telemetry, audio and parse tests\n'
+    printf 'PASS host gesture, protocol, gate, net, telemetry, audio and parse tests (%s)\n' "$cc"
 
-    local board flags
+    local board
+    local -a flags=()
     local -a board_tests=(
         "firmware/tests/frame_test.c firmware/main/frame.c|frame"
         "firmware/tests/gfx_test.c firmware/main/gfx.c|gfx"
@@ -59,8 +109,8 @@ phase_c_host() {
         for entry in "${board_tests[@]}"; do
             IFS='|' read -r sources binary <<<"$entry"
             read -r -a srcs <<<"$sources"
-            "${host_cc[@]}" "${flags[@]}" "${srcs[@]}" -o "$host_tests/$binary"
-            "$host_tests/$binary"
+            "${host_cc[@]}" "${flags[@]}" "${srcs[@]}" -o "$host_tests/$binary" || return $?
+            "$host_tests/$binary" || return $?
         done
     done
 }
@@ -151,7 +201,60 @@ resolve_bun() {
     return 1
 }
 
-phase_tear() {
+phase_tear_pins() {
+    local bun_bin bun_dir raw id file token count=0
+
+    if [[ ! -f brain/tear.pins.json ]]; then
+        printf 'PASS tear pins (0 regression pins)\n'
+        return 0
+    fi
+
+    if ! bun_bin=$(resolve_bun); then
+        if [[ ${LARK_REQUIRE_TEAR:-0} == 1 ]]; then
+            printf 'bun is required for Tear regression pins (LARK_REQUIRE_TEAR=1)\n' >&2
+            return 1
+        fi
+        printf 'SKIP tear pins (install bun to enable)\n'
+        return 0
+    fi
+
+    raw=$(python3 - <<'PY'
+import json
+import sys
+
+with open("brain/tear.pins.json", encoding="utf-8") as fh:
+    data = json.load(fh)
+pins = data.get("pins")
+if not isinstance(pins, list):
+    sys.exit("brain/tear.pins.json: missing pins array")
+for entry in pins:
+    pin_id = entry.get("id")
+    file_path = entry.get("file")
+    token = entry.get("token")
+    if not all(isinstance(v, str) and v for v in (pin_id, file_path, token)):
+        sys.exit(f"brain/tear.pins.json: malformed pin entry: {entry!r}")
+    if any("\t" in v or "\n" in v for v in (pin_id, file_path, token)):
+        sys.exit(f"brain/tear.pins.json: invalid whitespace in pin {pin_id!r}")
+    print(f"{pin_id}\t{file_path}\t{token}")
+PY
+    ) || return 1
+
+    bun_dir=$(cd -- "$(dirname -- "$bun_bin")" && pwd) || return 1
+    if [[ -n $raw ]]; then
+        while IFS=$'\t' read -r id file token; do
+            [[ -z $id ]] && continue
+            printf 'Replaying tear pin %s (%s)\n' "$id" "$file"
+            (
+                cd brain &&
+                    PATH="$bun_dir:$PATH" ./node_modules/.bin/tear test "$file" --replay "$token"
+            ) || return $?
+            count=$((count + 1))
+        done <<<"$raw"
+    fi
+    printf 'PASS tear pins (%d regression pins)\n' "$count"
+}
+
+phase_tear_models() {
     local bun_bin bun_dir runs rel
     local -a models=()
 
@@ -181,4 +284,9 @@ phase_tear() {
             PATH="$bun_dir:$PATH" ./node_modules/.bin/tear test "${models[@]}" --runs "$runs"
     ) || return $?
     printf 'PASS tear models (%d suites, %s runs each)\n' "${#models[@]}" "$runs"
+}
+
+phase_tear() {
+    phase_tear_pins || return $?
+    phase_tear_models || return $?
 }

@@ -1,7 +1,7 @@
 // Screens, drawers, menus, intercom picker, pair/unpair, and volume/voice
 // settings. The router facade owns lifecycle and state; these functions only
 // mutate the terminal state they are handed and call back into the edge.
-import type { ScreenItem } from "./edge/types.ts";
+import { isStaticHitId, type ScreenItem, type StaticHitId } from "./edge/types.ts";
 import { DEFAULT_VOICE, VOICE_CATALOG } from "./edge/voices.ts";
 import type { Companion } from "./db.ts";
 import {
@@ -83,6 +83,112 @@ export async function refreshCompanion(ctx: UiContext, companionId: string): Pro
   ctx.notify();
 }
 
+async function handleBack(ctx: UiContext, state: TerminalState): Promise<void> {
+  if (state.mode.kind !== "drawer") return;
+  const { drawer, returnTo } = state.mode;
+  if (drawer === "menu" || (drawer === "intercom" && returnTo === "")) {
+    transitionMode(ctx, state, { kind: "idle" });
+    await renderHome(ctx, state, "idle");
+    return;
+  }
+  const nextDrawer: DrawerName =
+    drawer === "detail"
+      ? (returnTo !== undefined && returnTo !== "" ? returnTo : "memories")
+      : "menu";
+  transitionMode(ctx, state, { kind: "drawer", drawer: nextDrawer, page: 0 });
+  await renderDrawer(ctx, state);
+}
+
+async function handlePage(
+  ctx: UiContext,
+  state: TerminalState,
+  fallbackDelta: 1 | -1,
+  value: string,
+): Promise<void> {
+  if (state.mode.kind !== "drawer") return;
+  const parsed = value === "" ? Number.NaN : Number.parseInt(value, 10);
+  const nextPage = Number.isFinite(parsed)
+    ? Math.max(0, parsed)
+    : Math.max(0, state.mode.page + fallbackDelta);
+  state.mode = { ...state.mode, page: nextPage };
+  await renderDrawer(ctx, state);
+}
+
+async function handleVolumeStep(ctx: UiContext, state: TerminalState, delta: number): Promise<void> {
+  if (!Number.isFinite(delta)) return;
+  const level = Math.max(0, Math.min(100, ctx.db.getTerminalVolume(state.id) + delta));
+  ctx.db.setTerminalVolume(state.id, level);
+  ctx.edge.volume(state.id, level);
+  await renderVolume(ctx, state, level);
+  ctx.notify();
+}
+
+async function handleStaticHit(
+  ctx: UiContext,
+  state: TerminalState,
+  hit: StaticHitId,
+  value: string,
+): Promise<void> {
+  switch (hit) {
+    case "listen":
+      // The edge opens the tap-to-talk capture itself; the brain mirrors the
+      // recording state so Cancel/Send appear.
+      transitionMode(ctx, state, { kind: "recording" }, "rec_ended");
+      await renderHome(ctx, state, "recording");
+      ctx.edge.chime(state.id, "tap");
+      ctx.notify();
+      return;
+    case "stop": {
+      const wasSpeaking = state.mode.kind === "speaking";
+      delete state.reply;
+      transitionMode(ctx, state, { kind: "idle" }, "stopped");
+      if (!wasSpeaking) ctx.edge.stopAudio(state.id);
+      await renderHome(ctx, state, "idle");
+      ctx.notify();
+      return;
+    }
+    case "menu":
+      transitionMode(ctx, state, { kind: "drawer", drawer: "menu", page: 0 });
+      await renderDrawer(ctx, state);
+      return;
+    case "intercom": {
+      const fromHome = state.mode.kind !== "drawer";
+      transitionMode(ctx, state, {
+        kind: "drawer",
+        drawer: "intercom",
+        returnTo: fromHome ? "" : "menu",
+        page: 0,
+      });
+      await renderDrawer(ctx, state);
+      return;
+    }
+    case "menu-back":
+    case "pair-close":
+      await handleBack(ctx, state);
+      return;
+    case "menu-prev":
+      await handlePage(ctx, state, -1, value);
+      return;
+    case "menu-next":
+      await handlePage(ctx, state, 1, value);
+      return;
+    case "vol-up":
+      await handleVolumeStep(ctx, state, 10);
+      return;
+    case "vol-down":
+      await handleVolumeStep(ctx, state, -10);
+      return;
+    case "rec-cancel":
+    case "rec-send":
+      // Handled directly by the edge capture controller.
+      return;
+    default: {
+      const exhaustive: never = hit;
+      return exhaustive;
+    }
+  }
+}
+
 export async function handlePointer(
   ctx: UiContext,
   state: TerminalState,
@@ -92,77 +198,28 @@ export async function handlePointer(
   const companion = ctx.db.getCompanion(state.companionId);
   if (companion === undefined) return;
 
-  if (hit === "listen") {
-    // The edge opens the tap-to-talk capture itself; the brain mirrors the
-    // recording state so Cancel/Send appear.
-    transitionMode(ctx, state, { kind: "recording" }, "rec_ended");
-    await renderHome(ctx, state, "recording");
-    ctx.edge.chime(state.id, "tap");
-    ctx.notify();
+  if (isStaticHitId(hit)) {
+    await handleStaticHit(ctx, state, hit, value);
     return;
   }
-  if (hit === "stop") {
-    const wasSpeaking = state.mode.kind === "speaking";
-    delete state.reply;
-    transitionMode(ctx, state, { kind: "idle" }, "stopped");
-    if (!wasSpeaking) ctx.edge.stopAudio(state.id);
-    await renderHome(ctx, state, "idle");
-    ctx.notify();
+  if (hit === "menu-open" && value === "menu") {
+    await handleStaticHit(ctx, state, "menu", value);
     return;
   }
-  if (hit === "menu" || (hit === "menu-open" && value === "menu")) {
-    transitionMode(ctx, state, { kind: "drawer", drawer: "menu", page: 0 });
-    await renderDrawer(ctx, state);
+  if (hit === "menu-open" && value === "intercom") {
+    await handleStaticHit(ctx, state, "intercom", value);
     return;
   }
-  if (hit === "intercom" || (hit === "menu-open" && value === "intercom")) {
-    const fromHome = state.mode.kind !== "drawer";
-    transitionMode(ctx, state, {
-      kind: "drawer",
-      drawer: "intercom",
-      returnTo: fromHome ? "" : "menu",
-      page: 0,
-    });
-    await renderDrawer(ctx, state);
+  if (hit === "close") {
+    await handleBack(ctx, state);
     return;
   }
-  if (hit === "menu-back" || hit === "pair-close" || hit === "close") {
-    if (state.mode.kind !== "drawer") return;
-    const { drawer, returnTo } = state.mode;
-    if (drawer === "menu" || (drawer === "intercom" && returnTo === "")) {
-      transitionMode(ctx, state, { kind: "idle" });
-      await renderHome(ctx, state, "idle");
-      return;
-    }
-    const nextDrawer: DrawerName =
-      drawer === "detail"
-        ? (returnTo !== undefined && returnTo !== "" ? returnTo : "memories")
-        : "menu";
-    transitionMode(ctx, state, { kind: "drawer", drawer: nextDrawer, page: 0 });
-    await renderDrawer(ctx, state);
+  if (hit === "menu-page") {
+    await handlePage(ctx, state, -1, value);
     return;
   }
-  if (hit === "menu-prev" || hit === "menu-next" || hit === "menu-page") {
-    if (state.mode.kind !== "drawer") return;
-    const parsed = value === "" ? Number.NaN : Number.parseInt(value, 10);
-    const nextPage = Number.isFinite(parsed)
-      ? Math.max(0, parsed)
-      : hit === "menu-next"
-        ? state.mode.page + 1
-        : Math.max(0, state.mode.page - 1);
-    state.mode = { ...state.mode, page: nextPage };
-    await renderDrawer(ctx, state);
-    return;
-  }
-  if (hit === "vol-up" || hit === "vol-down" || hit === "volume-step") {
-    const delta = hit === "vol-up" ? 10 : hit === "vol-down" ? -10 : Number.parseInt(value, 10);
-    if (Number.isFinite(delta)) {
-      const level = Math.max(0, Math.min(100, ctx.db.getTerminalVolume(state.id) + delta));
-      ctx.db.setTerminalVolume(state.id, level);
-      ctx.edge.volume(state.id, level);
-      await renderVolume(ctx, state, level);
-      ctx.notify();
-    }
+  if (hit === "volume-step") {
+    await handleVolumeStep(ctx, state, Number.parseInt(value, 10));
     return;
   }
 
