@@ -1,19 +1,18 @@
 # Testing
 
 `./scripts/check.sh` is the gate: shell checks, TypeScript typecheck and the
-whole brain suite, Python setup tests, Go vet and the race suite, host C tests
-under ASan/UBSan, tracked-file hygiene, and `scripts/lint-shims.sh`. A final diagram
-phase checks every `docs/diagrams/*.svg` for well-formed XML, `<title>` and
-`<desc>`, and forbidden scripts, `foreignObject`, event handlers, or external
-references. Run the gate before every push.
+unified Node suite (brain + in-process edge + pixel renderer + C↔TS wire fixture
+parity), Python setup tests, host C tests under ASan/UBSan, tracked-file
+hygiene, `scripts/lint-shims.sh`, and SVG diagram hygiene. Run the gate before
+every push.
 
-The brain suite includes `brain/src/e2e.test.ts`, which compiles the real Go
-edge, starts it with deterministic fake speech models, starts the brain as a
-separate process, and drives a virtual terminal over the real terminal protocol,
-IPC, Delta Chat stub, HTTP API, and CLI. No GPU, model weights, relay, or
-installed service is needed.
+The Node suite includes `brain/src/e2e.test.ts`, which starts the real unified
+host (`Edge` TCP `:8766` + `Brain` HTTP `:8765` + SQLite + OpenCode fake + Delta
+Chat stub) with deterministic fake speech models and drives a virtual terminal
+over real wire protocol **v2**, HTTP API, `/remote`, and CLI. No GPU, model
+weights, relay, or installed service is needed.
 
-Firmware source is 0.27.0 on both boards. The edge and brain ship from the same
+Firmware source is `0.28.0` on both boards. The unified host ships from the
 checkout through `lark deploy`.
 
 [hk](https://hk.jdx.dev/) (`hk.pkl`) runs fast parallel lint/type/hygiene/C-host
@@ -24,22 +23,18 @@ checks on `pre-commit` (`hk check`) and the full `./scripts/check.sh` gate on
 
 | Area | Smallest meaningful check |
 | --- | --- |
-| one brain module (`brain/src/*.ts`) | `cd brain && npm run typecheck && node --test src/*.test.ts` |
-| one brain test | `cd brain && node --test --test-name-pattern 'name' src/module.test.ts` |
-| one Go package | `cd lark && go test -race -tags sqlite_fts5 ./internal/edge/` |
+| any brain/edge/pixel module | `cd brain && npm run typecheck && npm test` |
+| one test file | `cd brain && node --test src/edge/edge.test.ts` |
+| Tear stateful property models | `cd brain && npm run test:tear` (and `npm run test:tear:deep`) |
 | shell scripts | `bash -n scripts/*.sh scripts/lib/*.sh scripts/lark && shellcheck -x scripts/*.sh scripts/lib/*.sh scripts/lark` |
 | setup Python (`scripts/setup/*.py`) | `python3 -m unittest discover -s scripts/tests` |
-| protocol spec (`lark/protospec/`) | `cd lark && go generate ./protospec && go test ./protospec/` |
-| firmware host logic (`firmware/main/*.c`) | `./scripts/check.sh --fast` (all host C tests, ~1 s) |
+| wire protocol v2 (`proto.ts` / `proto.h`) | `cd brain && node --test --test-name-pattern 'proto_fixtures' src/edge/edge.test.ts` + `./scripts/check.sh --fast` |
+| firmware host logic (`firmware/main/*.c`) | `./scripts/check.sh --fast` (15 host C ASan/UBSan runs, ~1 s) |
 | firmware image | `./scripts/build.sh vocat` or `./scripts/build.sh box3` (incremental; `--force` rebuilds) |
-| remote page (`web/remote/`) | `./scripts/check.sh --remote-ui` (whole gate, then the DOM suite) |
+| remote page (`web/remote/`) | `./scripts/check.sh --remote-ui` (whole gate, then headless Chromium DOM suite) |
 | diagrams (`docs/diagrams/`) | `./scripts/check.sh` (diagram hygiene) |
-| deploy | `~/.local/share/lark/lark deploy` (builds and installs the edge, refreshes units, restarts, waits for readiness) |
+| deploy | `~/.local/share/lark/lark deploy` (installs deps, refreshes `lark.service`, restarts, checks `/health`) |
 | before push | `./scripts/check.sh` (full gate) |
-
-Go invocations in this repo use `-tags sqlite_fts5` because the library indexer
-needs the FTS5-enabled driver. The edge E2E builds without the tag and runs
-with `-fake-models`, which replaces only the neural engines.
 
 ## `--fast`: the inner loop, not the gate
 
@@ -49,15 +44,11 @@ runs only those:
 - Base: explicit `ref`, else `LARK_FAST_BASE`, else the commit of the last
   green full gate (`.git/lark-check-green`, written by a bare
   `./scripts/check.sh`), else `origin/main`. The diff runs from the merge base.
-- `lark/**` → Go build, vet, and the race suite.
-- `brain/**` → brain typecheck and tests.
+- `brain/**` → TypeScript typecheck and full brain + edge + pixel test suite.
 - `web/**` → remote page syntax.
 - `firmware/**` → host C tests for both boards.
 - `scripts/**` → shell checks and Python setup tests.
 - No diff since the base means no work. CI never uses `--fast`.
-
-`--fast` does not run `--remote-ui`, a firmware image build, diagram hygiene, or
-the full shell and hygiene passes. Run the full gate before push.
 
 ## Flags and environment
 
@@ -72,54 +63,17 @@ the full shell and hygiene passes. Run the full gate before push.
 
 ## CLI inspection
 
-- `lark status` prints health, model states, the library plan, companions, and
-  terminals.
-- `lark doctor` checks the edge socket, the HTTP API, model states, the song
-  recognizer, Delta Chat readiness, and orphaned accounts; it exits non-zero on
-  failures.
+- `lark status` prints health, model states, the library plan, companions (with
+  primary users), and terminals.
+- `lark doctor` checks the HTTP API, local STT/TTS/VAD/Smart Turn model states,
+  Delta Chat readiness, and orphaned accounts; exits non-zero on failures.
+- `lark owner <companion> <name>` sets a companion's primary user name.
+- `lark intercom <target|all> <message>` sends a zero-LLM spoken intercom.
 - `lark companions [add <name> <form> | rm <id>]`, `lark terminals [attach |
   detach | rm]`, and `lark tunnels [stop <companion>]` drive the admin API.
-- `lark capture <companion> [seconds]` records the voice-owner microphone
-  through the capture path into a 16 kHz mono WAV under
-  `~/.local/share/lark/debug/` (directory `0700`, file `0600`).
+- `lark capture <companion> [seconds]` records the voice-owner microphone into a
+  16 kHz mono WAV under `~/.local/share/lark/debug/` (`0700` dir, `0600` file).
 - `lark library --plan` prints the disk-aware plan as JSON;
-  `lark library --download --build` runs bulk provisioning in `lark-library`.
-- `lark ota <ip|host>` builds and pushes firmware from `lark-ops`; add
-  `--no-build` to reuse the image.
-
-## Measured timings
-
-Local: 16 cores, Go 1.26.10, Node 26.5, warm build cache, Go test cache warm.
-
-| Step | Warm |
-| --- | ---: |
-| shell | 0.6 s |
-| brain (typecheck + test suite) | 19.4 s |
-| python | 0.0 s |
-| vet (+ `go mod verify`) | 0.5 s |
-| go-race | 0.0 s |
-| host C (ASan/UBSan, both boards) | 1.1 s |
-| hygiene | 0.5 s |
-| diagrams | 0.0 s |
-| full gate | 23.2 s |
-
-`--remote-ui` adds 3.1 s of DOM tests against Chromium in
-`~/.cache/ms-playwright` (no browser download on the hot path); the measured
-total was about 26 s.
-
-The brain suite is most of the gate. The E2E test alone compiles the edge and
-drives a full turn; the remaining tests cover the DB, router, Delta Chat,
-stories, library, timers, portraits, OpenCode plugins, HTTP, and remote
-controls.
-
-## Current gaps
-
-- STT accuracy and latency numbers come from synthetic Kokoro speech. Real
-  child speech at room distance is still unmeasured; collect 2–3 minutes with
-  `lark capture <companion> 60`, keep the WAVs local, and compare what was said
-  with the transcript.
-- Hardware QA, live Delta Chat, and tunnel checks need a board, a paired
-  account, and `opentunnel`; they are not part of the offline gate.
-- STT/TTS readiness reports `"error"` when neither `OPENCODE_API_KEY` nor an
-  active `opencode` SQLite OAuth credential is present (offline checks use
-  deterministic fakes and `httptest` servers).
+  `lark library --download --build` downloads and builds local FTS5 packs.
+- `lark ota <ip|host>` builds and pushes firmware; add `--no-build` to reuse the
+  current image.

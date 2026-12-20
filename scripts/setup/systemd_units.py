@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Render Lark's systemd user units from the checked-in templates."""
+"""Render Lark's systemd user unit from the checked-in template."""
 
 import re
 import sys
 from pathlib import Path
 
-UNIT_NAMES = ("lark-edge.service", "lark-brain.service")
+UNIT_NAMES = ("lark.service",)
 
 
 def escape(value):
@@ -14,15 +14,15 @@ def escape(value):
     }))
 
 
-def render_units(repo, data_home, edge_bin, node_bin, directory, env_file):
-    repo, data_home, edge_bin, node_bin, directory, env_file = map(
-        Path, (repo, data_home, edge_bin, node_bin, directory, env_file))
+def render_units(repo, data_home, node_bin, directory, env_file):
+    repo, data_home, node_bin, directory, env_file = map(
+        Path, (repo, data_home, node_bin, directory, env_file))
     units = directory
-    paths = {"REPO_DIR": repo, "DATA_HOME": data_home, "EDGE_BIN": edge_bin,
+    paths = {"REPO_DIR": repo, "DATA_HOME": data_home,
              "NODE_BIN": node_bin, "ENV_FILE": env_file}
     rendered = {}
     for name in UNIT_NAMES:
-        template = (repo / "lark" / name).read_text()
+        template = (repo / "scripts" / "setup" / name).read_text()
         text = re.sub(r"@([A-Z_]+)@",
                       lambda m: escape(str(paths[m[1]])), template)
         path = units / name

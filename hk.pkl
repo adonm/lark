@@ -20,8 +20,9 @@ local assetExcludes = List(
   "firmware/**/dependencies.lock",
   "firmware/tests/testdata/proto_fixtures.h",
   "firmware/main/proto.h",
-  "lark/fonts/dogica/dogica.go",
-  "lark/fonts/dogica/OFL.txt",
+  "brain/src/edge/pixel/dogica.ts",
+  "brain/src/edge/pixel/testdata/OFL.txt",
+  "brain/src/edge/pixel/testdata/glyphs.txt",
   "docs/protocol.md",
 )
 
@@ -44,11 +45,6 @@ steps {
   ["actionlint"] = Builtins.actionlint
   ["python_check_ast"] = Builtins.python_check_ast
   ["python_debug_statements"] = Builtins.python_debug_statements
-  ["go_fmt"] = Builtins.go_fmt
-  ["go_vet"] = (Builtins.go_vet) {
-    workspace_indicator = "go.mod"
-    dir = "{{workspace}}"
-  }
   ["tsc"] {
     glob = List("brain/**/*.ts")
     check = "brain/node_modules/.bin/tsc --noEmit -p brain/tsconfig.json"
@@ -59,9 +55,6 @@ steps {
   }
   ["shim_lint"] {
     glob = List(
-      "lark/**/*.go",
-      "lark/**/*.c",
-      "lark/**/*.h",
       "brain/**/*.ts",
       "firmware/**/*.c",
       "firmware/**/*.h",
@@ -74,7 +67,7 @@ steps {
     check = "./scripts/lint-shims.sh"
   }
   ["python_tests"] {
-    glob = List("scripts/**/*.py", "scripts/setup-host.sh")
+    glob = List("scripts/**/*.py", "scripts/setup-host.sh", "scripts/setup/lark.service")
     check = "python3 -m unittest discover -s scripts/tests"
   }
   ["diagrams"] {
@@ -87,14 +80,12 @@ steps {
   }
   ["proto"] {
     glob = List(
-      "lark/internal/proto/**/*.go",
+      "brain/src/edge/proto.ts",
       "firmware/main/proto.h",
       "firmware/tests/testdata/proto_fixtures.h",
-      "brain/src/edge_types_gen.ts",
-      "lark/internal/edge/render.go",
     )
-    dir = "lark"
-    check = "go test -count=1 ./internal/proto"
+    dir = "brain"
+    check = "node --test --test-name-pattern 'proto_fixtures' src/edge/edge.test.ts"
   }
 }
 

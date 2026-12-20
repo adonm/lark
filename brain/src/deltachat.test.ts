@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -206,7 +206,6 @@ interface Harness {
   service: DcService;
   turns: Array<{ companionId: string; text: string; sender: string; private: boolean }>;
   said: Array<string>;
-  opened: Array<string>;
 }
 
 function harness(): Harness {
@@ -215,7 +214,6 @@ function harness(): Harness {
   const rpc = new StubRpc();
   const turns: Harness["turns"] = [];
   const said: string[] = [];
-  const opened: string[] = [];
   const remote = new RemoteManager({
     db,
     localPort: 8765,
@@ -223,7 +221,7 @@ function harness(): Harness {
   });
   const service = new DcService({
     db,
-    edge: { transcribe: async () => "voice transcription" },
+    edge: { transcribeFile: async () => "voice transcription" },
     accountsDir: join(dir, "deltachat"),
     relay: "nine.testrun.org",
     rpc,
@@ -237,11 +235,8 @@ function harness(): Harness {
     onSay: async (_companionId, text) => {
       said.push(text);
     },
-    onStory: async (_companionId, storyId) => {
-      opened.push(storyId);
-    },
   });
-  return { dir, db, rpc, service, turns, said, opened };
+  return { dir, db, rpc, service, turns, said };
 }
 
 async function ready(h: Harness): Promise<void> {
@@ -342,10 +337,9 @@ test("voice notes decode and transcribe instead of sending Opus", async () => {
   assert.ok(h.rpc.sent.every((entry) => entry.data.file === undefined));
 });
 
-test("slash commands route /say, /private, /help, /stories, /story, /remote and /remote off", async () => {
+test("slash commands route /say, /private, /help, /remote and /remote off", async () => {
   const h = harness();
   h.db.upsertCompanion({ id: "greg", name: "Greg", form: "an old chameleon", configured: true });
-  h.db.saveStory({ id: "lantern", title: "Lantern", twee: ":: StoryTitle\nLantern\n\n:: Start {\"end\": true}\nA light.\n", author: "", updatedAt: 1, passages: 1 });
   await h.rpc.addAccount();
   h.db.patchCompanion("greg", { dcAccountId: 1 });
   const sam = h.rpc.addContact(1, { address: "sam@example.org", displayName: "Sam" });
@@ -365,15 +359,6 @@ test("slash commands route /say, /private, /help, /stories, /story, /remote and 
   await h.service.handleMessage(1, help.id);
   assert.ok(h.rpc.sent.at(-1)?.data.text?.includes("/say <words>"));
 
-  const stories = h.rpc.addIncoming(1, { from: sam, text: "/stories" });
-  await h.service.handleMessage(1, stories.id);
-  assert.ok(h.rpc.sent.at(-1)?.data.text?.includes("Lantern (lantern, 1 passages)"));
-
-  const story = h.rpc.addIncoming(1, { from: sam, text: "/story lantern" });
-  await h.service.handleMessage(1, story.id);
-  assert.deepEqual(h.opened, ["lantern"]);
-  assert.equal(h.rpc.sent.at(-1)?.data.text, "Opening “Lantern”.");
-
   const remote = h.rpc.addIncoming(1, { from: sam, text: "/remote" });
   await h.service.handleMessage(1, remote.id);
   const link = h.rpc.sent.at(-1)?.data.text ?? "";
@@ -382,22 +367,6 @@ test("slash commands route /say, /private, /help, /stories, /story, /remote and 
   const off = h.rpc.addIncoming(1, { from: sam, text: "/remote off" });
   await h.service.handleMessage(1, off.id);
   assert.equal(h.rpc.sent.at(-1)?.data.text, "Remote controls off.");
-});
-
-test(".twee attachments import a validated story", async () => {
-  const h = harness();
-  h.db.upsertCompanion({ id: "greg", name: "Greg", configured: true });
-  await h.rpc.addAccount();
-  h.db.patchCompanion("greg", { dcAccountId: 1 });
-  const sam = h.rpc.addContact(1, { address: "sam@example.org", displayName: "Sam" });
-  await ready(h);
-  const path = join(h.dir, "moon.twee");
-  writeFileSync(path, ":: StoryTitle\nMoon\n\n:: Start {\"end\": true}\nA quiet moon.\n");
-  const message = h.rpc.addIncoming(1, { from: sam, file: path });
-  await h.service.handleMessage(1, message.id);
-  const story = h.db.getStory("moon");
-  assert.equal(story?.title, "Moon");
-  assert.equal(h.rpc.sent.at(-1)?.data.text, "Imported “Moon” (1 passages).");
 });
 
 test("failed account removal is durable and retried on the next sync", async () => {
@@ -493,4 +462,52 @@ test("stdioDcAdapter maps Delta Chat 2.69 isKeyContact + e2eeAvail to isVerified
   });
   listeners.get("IncomingMsg")?.(5, { kind: "IncomingMsg", chatId: 17, msgId: 54764 });
   assert.deepEqual(incoming, [[5, 54764]]);
+});
+
+test("DcService.close waits for SIGTERM exit and escalates to SIGKILL when child ignores SIGTERM", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "lark-dc-close-"));
+  const db = new LarkDb(join(dir, "lark.db"));
+  try {
+    const pidFile = join(dir, "child.pid");
+    const stubborn = join(dir, "stubborn.sh");
+    writeFileSync(
+      stubborn,
+      `#!/bin/sh\ntrap '' TERM\necho $$ > "${pidFile}"\nwhile :; do sleep 1; done\n`,
+      { mode: 0o755 },
+    );
+    chmodSync(stubborn, 0o755);
+
+    const svc = new DcService({
+      db,
+      edge: { transcribeFile: async () => "" },
+      accountsDir: join(dir, "accounts"),
+      bin: stubborn,
+      shutdownTimeoutMs: 120,
+      onTurn: async () => undefined,
+      log: () => undefined,
+    });
+    await svc.start();
+    const deadline = Date.now() + 2000;
+    let pid = 0;
+    while (Date.now() < deadline) {
+      try {
+        const raw = readFileSync(pidFile, "utf8").trim();
+        if (raw !== "") {
+          pid = Number.parseInt(raw, 10);
+          break;
+        }
+      } catch {
+        // Waiting for child startup.
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(pid > 0, "stubborn child started");
+    await svc.close();
+    // Wait briefly for OS reaping after SIGKILL.
+    await new Promise((r) => setTimeout(r, 60));
+    assert.throws(() => process.kill(pid, 0), "stubborn child must be killed by close()");
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

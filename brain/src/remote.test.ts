@@ -16,9 +16,9 @@ import {
   type TunnelRunner,
 } from "./remote.ts";
 import { startHttp, type RunningHttp } from "./http.ts";
+import { TimerScheduler } from "./timers.ts";
 import type { PortraitManager } from "./portraits.ts";
 import { FakeBrain, FakeEdge, settle } from "./testfakes.ts";
-import type { EdgeClient } from "./edge_client.ts";
 
 const WAV_HEADER = Buffer.alloc(44);
 WAV_HEADER.write("RIFF", 0);
@@ -259,18 +259,10 @@ test("pruneCaptures enforces retention and the byte budget", async () => {
   assert.equal(pruneCaptures(join(dir, "missing")), 0);
 });
 
-test("HTTP admin, remote page, SSE, history, stories, captures and revoke", async (t) => {
+test("HTTP admin, remote page, SSE, history, intercom, owner, timers, memories, captures and revoke", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "lark-http-test-"));
   const db = new LarkDb(join(dir, "lark.db"));
-  db.upsertCompanion({ id: "greg", name: "Greg", form: "an old chameleon", configured: true, voice: "juniper" });
-  db.saveStory({
-    id: "lantern",
-    title: "Lantern",
-    twee: ":: StoryTitle\nLantern\n\n:: Start {\"end\": true}\nA small light.\n",
-    author: "",
-    updatedAt: 1,
-    passages: 1,
-  });
+  db.upsertCompanion({ id: "greg", name: "Greg", ownerName: "Sam", form: "an old chameleon", configured: true, voice: "juniper" });
   const now = 1_760_000_000_000;
   const messages = [
     { id: "m1", role: "user", sender: "Someone", text: "hello room", channel: "in_person", ts: now, peer: "" },
@@ -305,14 +297,16 @@ test("HTTP admin, remote page, SSE, history, stories, captures and revoke", asyn
     height: 360,
     shape: "round",
     ip: "127.0.0.1",
+    reconnects: 0,
   });
   await settle();
 
   const fakeRunner = new FakeRunner();
   const remote = manager(dir, db, fakeRunner.runner());
+  const timers = new TimerScheduler(db, { onFire: () => undefined });
   const captures = new CaptureStore({
     dir: join(dir, "debug"),
-    edge: edge as unknown as EdgeClient,
+    edge,
     terminalForCompanion: () => "vocat-1",
     companionForTerminal: () => "greg",
     now: () => now,
@@ -323,14 +317,16 @@ test("HTTP admin, remote page, SSE, history, stories, captures and revoke", asyn
     adminToken: "admin-token",
     dataDir: dir,
     db,
-    edge: edge as unknown as EdgeClient,
+    edge,
     router,
     remote,
     captures,
+    timers,
     libraryDir: join(dir, "library"),
     opencode: true,
   });
   t.after(async () => {
+    timers.stop();
     await http.close();
   });
   const base = `http://127.0.0.1:${http.port}`;
@@ -366,7 +362,13 @@ test("HTTP admin, remote page, SSE, history, stories, captures and revoke", asyn
   const cookie = page.headers.get("set-cookie") ?? "";
   assert.match(cookie, new RegExp(`${REMOTE_COOKIE}=`));
   assert.match(cookie, /HttpOnly/);
-  assert.match(cookie, /Secure/);
+  assert.doesNotMatch(cookie, /;\s*Secure\b/i, "plain HTTP must omit Secure cookie flag for LAN access");
+
+  const httpsPage = await fetch(`${base}/remote?token=${encodeURIComponent(token)}`, {
+    headers: { "x-forwarded-proto": "https" },
+  });
+  assert.equal(httpsPage.status, 200);
+  assert.match(httpsPage.headers.get("set-cookie") ?? "", /;\s*Secure\b/, "HTTPS requests include Secure cookie flag");
 
   assert.equal((await fetch(`${base}/remote?token=wrong`)).status, 401);
   const css = await fetch(`${base}/remote/page.css`);
@@ -444,15 +446,50 @@ test("HTTP admin, remote page, SSE, history, stories, captures and revoke", asyn
   edge.emit("playback.done", { terminal_id: "vocat-1", stream_id: 1, aborted: false, underruns_delta: 0 });
   await settle();
 
-  const beforeStory = edge.spoken.length;
-  const story = await fetch(`${base}/remote/api/story/open`, {
+  const intercom = await fetch(`${base}/remote/api/intercom`, {
     method: "POST",
     headers: { "x-lark-remote-token": token, "content-type": "application/json" },
-    body: JSON.stringify({ story: "lantern" }),
+    body: JSON.stringify({ to: "greg", text: "time for tea" }),
   });
-  assert.equal(story.status, 200);
-  assert.equal(edge.lastScreen()?.kind, "reader");
-  assert.equal(edge.spoken.length, beforeStory);
+  assert.equal(intercom.status, 200);
+  assert.match(edge.spoken.at(-1)?.text ?? "", /Sam says: time for tea/);
+  edge.emit("playback.done", { terminal_id: "vocat-1", stream_id: 2, aborted: false, underruns_delta: 0 });
+  await settle();
+
+  const ownerRes = await fetch(`${base}/remote/api/owner`, {
+    method: "POST",
+    headers: { "x-lark-remote-token": token, "content-type": "application/json" },
+    body: JSON.stringify({ owner_name: "Sammy" }),
+  });
+  assert.equal(ownerRes.status, 200);
+  assert.equal(db.getCompanion("greg")?.ownerName, "Sammy");
+
+  const timerRes = await fetch(`${base}/remote/api/timers`, {
+    method: "POST",
+    headers: { "x-lark-remote-token": token, "content-type": "application/json" },
+    body: JSON.stringify({ label: "Tea", in_seconds: 120 }),
+  });
+  assert.equal(timerRes.status, 200);
+  const createdTimer = ((await timerRes.json()) as { timer: { id: string } }).timer;
+  const delTimer = await fetch(`${base}/remote/api/timers/${encodeURIComponent(createdTimer.id)}`, {
+    method: "DELETE",
+    headers: { "x-lark-remote-token": token },
+  });
+  assert.equal(delTimer.status, 200);
+
+  const memRes = await fetch(`${base}/remote/api/memories`, {
+    method: "POST",
+    headers: { "x-lark-remote-token": token, "content-type": "application/json" },
+    body: JSON.stringify({ scope: "companion", key: "favorite_tea", value: "oolong" }),
+  });
+  assert.equal(memRes.status, 200);
+  assert.equal(db.getMemory("companion:greg", "favorite_tea")?.value, "oolong");
+  const delMem = await fetch(`${base}/remote/api/memories/companion/favorite_tea`, {
+    method: "DELETE",
+    headers: { "x-lark-remote-token": token },
+  });
+  assert.equal(delMem.status, 200);
+  assert.equal(db.getMemory("companion:greg", "favorite_tea"), undefined);
 
   assert.equal((await fetch(`${base}/remote/api/listen`, { method: "POST", headers: { "x-lark-remote-token": token, "content-type": "application/json" }, body: JSON.stringify({ listening: true }) })).status, 404);
   const manifest = await fetch(`${base}/remote/pwa/manifest.webmanifest`, { headers: { "x-lark-remote-token": token } });
@@ -553,7 +590,7 @@ test("remote portrait route keeps the SSE snapshot compact and revalidates with 
   const remote = manager(dir, db, new FakeRunner().runner());
   const captures = new CaptureStore({
     dir: join(dir, "debug"),
-    edge: edge as unknown as EdgeClient,
+    edge,
     terminalForCompanion: () => undefined,
     companionForTerminal: () => undefined,
   });
@@ -563,7 +600,7 @@ test("remote portrait route keeps the SSE snapshot compact and revalidates with 
     adminToken: "t",
     dataDir: dir,
     db,
-    edge: edge as unknown as EdgeClient,
+    edge,
     router,
     remote,
     captures,
@@ -609,7 +646,7 @@ test("admin tunnel routes list and stop active companion routes", async () => {
   const router = new Router({ db, edge, brain, log: () => undefined });
   const captures = new CaptureStore({
     dir: join(dir, "debug"),
-    edge: edge as unknown as EdgeClient,
+    edge,
     terminalForCompanion: () => undefined,
     companionForTerminal: () => undefined,
   });
@@ -619,7 +656,7 @@ test("admin tunnel routes list and stop active companion routes", async () => {
     adminToken: "t",
     dataDir: dir,
     db,
-    edge: edge as unknown as EdgeClient,
+    edge,
     router,
     remote,
     captures,

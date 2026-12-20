@@ -19,7 +19,7 @@ export interface PackSpec {
   buildBytes: number;
 }
 
-/** Measured 2026-11-23; keep in sync with lark/internal/library/plan.go. */
+/** Measured 2026-11-23 pack disk sizes. */
 export const LIBRARY_PACKS: readonly PackSpec[] = [
   { name: "simple", label: "Simple English Wikipedia", plannedBytes: GIB, dumpBytes: 360149050, buildBytes: 563585024 },
   { name: "gutenberg", label: "Project Gutenberg", plannedBytes: (12 * GIB) / 10, dumpBytes: 0, buildBytes: 2 << 20 },

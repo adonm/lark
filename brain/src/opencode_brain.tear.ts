@@ -252,8 +252,8 @@ const brainHost = host<BrainApp, BrainAction, Record<string, unknown>, BrainSnap
       models: { primary: "mock/m1", fallback: "mock/m2", deep: "mock/m3" },
       stallMs: 650,
     });
-    const sessA = await brain.createSession({ id: "cake", name: "Cake", personality: "bright" });
-    const sessB = await brain.createSession({ id: "moss", name: "Moss", personality: "calm" });
+    const sessA = await brain.createSession({ id: "cake", name: "Cake", ownerName: "Sam", personality: "bright" });
+    const sessB = await brain.createSession({ id: "moss", name: "Moss", ownerName: "Leo", personality: "calm" });
     return {
       dir,
       db,
@@ -359,7 +359,7 @@ const brainHost = host<BrainApp, BrainAction, Record<string, unknown>, BrainSnap
           return { primary: cfg.primary };
         }
         case "set_companion": {
-          await app.brain.setCompanion(app.sessA, { id: "cake", name: "Cake", personality: `bright v${seq}` });
+          await app.brain.setCompanion(app.sessA, { id: "cake", name: "Cake", ownerName: `Sam${seq}`, personality: `bright v${seq}` });
           return { updated: true };
         }
       }

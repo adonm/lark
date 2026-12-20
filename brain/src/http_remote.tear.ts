@@ -6,6 +6,7 @@ import { LarkDb } from "./db.ts";
 import { Router } from "./router.ts";
 import { RemoteManager, type TunnelRunner } from "./remote.ts";
 import { CaptureStore } from "./capture.ts";
+import { TimerScheduler } from "./timers.ts";
 import { startHttp, type RunningHttp } from "./http.ts";
 import { FakeBrain, FakeEdge } from "./testfakes.ts";
 
@@ -16,6 +17,7 @@ interface App {
   router: Router;
   remote: RemoteManager;
   captures: CaptureStore;
+  timers: TimerScheduler;
   http: RunningHttp;
   base: string;
   captureFile: string;
@@ -26,6 +28,9 @@ type Act =
   | { op: "issue"; contact: "sam" | "alex" }
   | { op: "revoke_api"; contact: "sam" | "alex" }
   | { op: "say"; contact: "sam" | "alex"; text: string }
+  | { op: "intercom"; contact: "sam" | "alex"; to: "cake" | "all"; text: string }
+  | { op: "owner"; contact: "sam" | "alex"; companionId?: string; ownerName: string }
+  | { op: "memory_put"; contact: "sam" | "alex"; scope: string; key: string }
   | { op: "volume"; contact: "sam" | "alex"; level: number }
   | { op: "range_wav"; contact: "sam" | "alex"; range: string }
   | { op: "attach_terminal"; companion: "cake" | "greg" }
@@ -64,6 +69,7 @@ const httpHost = host<App, Act, Record<string, unknown>, Snap>({
       height: 360,
       shape: "round",
       ip: "192.168.8.10",
+      reconnects: 0,
     });
     const runner: TunnelRunner = async (args) => {
       await Promise.resolve();
@@ -73,9 +79,10 @@ const httpHost = host<App, Act, Record<string, unknown>, Snap>({
       return { code: 0, stdout: "", stderr: "" };
     };
     const remote = new RemoteManager({ db, localPort: 0, runner, now: () => (nowMs += 10) });
+    const timers = new TimerScheduler(db, { onFire: () => undefined });
     const captures = new CaptureStore({
       dir: join(dir, "debug"),
-      edge: edge as never,
+      edge,
       terminalForCompanion: (id) => router.terminalForCompanion(id),
       companionForTerminal: (id) => router.companionForTerminal(id)?.id,
       now: () => (nowMs += 10),
@@ -88,10 +95,11 @@ const httpHost = host<App, Act, Record<string, unknown>, Snap>({
       adminToken: ADMIN,
       dataDir: dir,
       db,
-      edge: edge as never,
+      edge,
       router,
       remote,
       captures,
+      timers,
     });
     return {
       dir,
@@ -100,6 +108,7 @@ const httpHost = host<App, Act, Record<string, unknown>, Snap>({
       router,
       remote,
       captures,
+      timers,
       http,
       base: `http://127.0.0.1:${http.port}`,
       captureFile: captureName,
@@ -125,6 +134,33 @@ const httpHost = host<App, Act, Record<string, unknown>, Snap>({
           method: "POST",
           headers: { "content-type": "application/json", "x-lark-remote-token": a.contact },
           body: JSON.stringify({ text: a.text }),
+        });
+        return { status: res.status };
+      }
+      case "intercom": {
+        const res = await fetch(`${app.base}/remote/api/intercom`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-lark-remote-token": a.contact },
+          body: JSON.stringify({ to: a.to, text: a.text }),
+        });
+        return { status: res.status };
+      }
+      case "owner": {
+        const res = await fetch(`${app.base}/remote/api/owner`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-lark-remote-token": a.contact },
+          body: JSON.stringify({
+            ...(a.companionId === undefined ? {} : { companion_id: a.companionId }),
+            owner_name: a.ownerName,
+          }),
+        });
+        return { status: res.status };
+      }
+      case "memory_put": {
+        const res = await fetch(`${app.base}/remote/api/memories`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-lark-remote-token": a.contact },
+          body: JSON.stringify({ scope: a.scope, key: a.key, value: "ok" }),
         });
         return { status: res.status };
       }
@@ -183,6 +219,7 @@ const httpHost = host<App, Act, Record<string, unknown>, Snap>({
             height: 360,
             shape: "round",
             ip: "192.168.8.10",
+            reconnects: 1,
           });
         }
         await new Promise((r) => setTimeout(r, 0));
@@ -195,6 +232,7 @@ const httpHost = host<App, Act, Record<string, unknown>, Snap>({
     attachedCompanion: app.db.getTerminal("vocat-1")?.companionId ?? "",
   }),
   close: async (app) => {
+    app.timers.stop();
     await app.http.close();
     await app.router.close();
     await app.remote.close();
@@ -217,6 +255,11 @@ export default test<Act, State, { http: typeof httpHost }>({
       choice<Act>({ op: "issue", contact: "alex" }),
       choice<Act>({ op: "revoke_api", contact: sam }),
       choice<Act>({ op: "say", contact: sam, text: "hi" }),
+      choice<Act>({ op: "intercom", contact: sam, to: "all", text: "tea time" }),
+      choice<Act>({ op: "owner", contact: sam, ownerName: "Sam" }),
+      choice<Act>({ op: "owner", contact: sam, companionId: "greg", ownerName: "Nope" }),
+      choice<Act>({ op: "memory_put", contact: sam, scope: "companion:cake", key: "k" }),
+      choice<Act>({ op: "memory_put", contact: sam, scope: "companion:greg", key: "k" }),
       choice<Act>({ op: "volume", contact: sam, level: 40 }),
       choice<Act>({ op: "volume", contact: alex, level: 120 }),
       choice<Act>({ op: "range_wav", contact: sam, range: "bytes=0-99" }),
@@ -250,6 +293,12 @@ export default test<Act, State, { http: typeof httpHost }>({
     }
     if (sent.action.op === "admin_ota") {
       expect(r.status, "ota-traversal-blocked").toEqual(404);
+    }
+    if (sent.action.op === "owner" && sent.action.companionId === "greg" && r.status !== 401) {
+      expect(r.status, "owner-cross-companion-forbidden").toEqual(403);
+    }
+    if (sent.action.op === "memory_put" && sent.action.scope === "companion:greg" && r.status !== 401) {
+      expect(r.status, "memory-cross-companion-forbidden").toEqual(403);
     }
     if (sent.action.op === "range_wav" && r.status === 206) {
       if (sent.action.range === "bytes=-64") expect(r.len, "suffix-range-64-bytes").toEqual(64);

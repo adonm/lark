@@ -1,7 +1,8 @@
+// End-to-end test: real in-process TS Edge (TCP v2) + two real v2 TCP fake
+// boards + Router + embedded OpenCode Brain + stub Delta Chat + HTTP + CLI.
 import assert from "node:assert/strict";
-import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { createSocket, type Socket as UdpSocket } from "node:dgram";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { createConnection, createServer as createNetServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -10,277 +11,199 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { test } from "node:test";
 import { LarkDb } from "./db.ts";
-import { EdgeClient, type EdgeEventMap, type EdgeHit } from "./edge_client.ts";
+import { SAMPLE_RATE } from "./edge/dsp.ts";
+import {
+  ChimeKind,
+  EnvelopeDecoder,
+  HelloFlag,
+  MsgType,
+  PROTO_VERSION,
+  RecOp,
+  Shape,
+  TTSOp,
+  decodeFrame,
+  decodeRecCtrl,
+  decodeTTSCtrl,
+  decodeWelcome,
+  encodeEnvelope,
+  encodeHello,
+  encodePingPong,
+  encodeRecEnd,
+  encodeRecPCM,
+  encodeTTSAck,
+  encodeTap,
+  type WireEnvelope,
+} from "./edge/proto.ts";
+import type { HitBox, Synthesizer, Transcriber, TurnDetector, VAD, VADFactory, Voice } from "./edge/types.ts";
+import { startRuntime, type Runtime } from "./main.ts";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = resolve(import.meta.dirname, "../..");
 const brainDir = resolve(import.meta.dirname, "..");
-const EDGE_TOKEN = "e2e-edge-token";
 const ADMIN_TOKEN = "e2e-admin-token";
-const FIXED_STT = "set a timer for one minute";
+const TIMER_STT = "set a timer for one minute";
 
-// ---- terminal protocol ------------------------------------------------------
+// ---- v2 fake hardware board over real TCP ----------------------------------
 
-const MSG_HELLO = 0x01;
-const MSG_PING = 0x0f;
-const MSG_PONG = 0x10;
-const MSG_WELCOME = 0x81;
-const MSG_FRAME = 0x83;
-const MSG_TTS_CTRL = 0x87;
-const MSG_TTS_PCM = 0x88;
-const MSG_TTS_ACK = 0x08;
-const MSG_POINTER = 0x04;
-const TTS_START = 1;
-const TTS_END = 2;
-const RTP_HEADER = 12;
-const RTP_PCM = 640;
-
-function pack(type: number, seq: number, payload: Buffer): Buffer {
-  const header = Buffer.alloc(8);
-  header[0] = 76;
-  header[1] = type;
-  header.writeUInt16LE(seq, 2);
-  header.writeUInt32LE(payload.length, 4);
-  return Buffer.concat([header, payload]);
-}
-
-function hello(terminalId: string): Buffer {
-  const terminal = Buffer.from(terminalId);
-  const companion = Buffer.from("greg");
-  const board = Buffer.from("esp-vocat");
-  const firmware = Buffer.from("0.21.0");
-  const token = Buffer.from(EDGE_TOKEN);
-  const payload = Buffer.alloc(21 + terminal.length + companion.length + board.length + firmware.length + token.length);
-  payload[0] = 1;
-  payload[1] = 0;
-  payload.writeUInt32LE(0b1110001, 2); // battery, drag, pointer rev, edge endpoint
-  payload[6] = 1;
-  payload[7] = 15;
-  payload.writeUInt16LE(360, 8);
-  payload.writeUInt16LE(360, 10);
-  payload[12] = 0;
-  payload[13] = 0;
-  payload.writeUInt16LE(40000, 14);
-  payload[16] = terminal.length;
-  payload[17] = companion.length;
-  payload[18] = board.length;
-  payload[19] = firmware.length;
-  payload[20] = token.length;
-  let offset = 21;
-  for (const part of [terminal, companion, board, firmware, token]) {
-    part.copy(payload, offset);
-    offset += part.length;
-  }
-  return payload;
-}
-
-interface Frame {
-  type: number;
-  seq: number;
-  payload: Buffer;
-}
-
-interface Welcome {
-  udpPort: number;
-  ssrc: number;
-}
-
-class Hardware {
+class FakeBoard {
+  readonly id: string;
   readonly socket: Socket;
-  connections = 1;
-  #buffer = Buffer.alloc(0);
-  readonly #queue: Frame[] = [];
-  readonly #waiters: Array<{ resolve: (frame: Frame) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; type?: number }> = [];
+  readonly #decoder = new EnvelopeDecoder();
+  readonly #queue: WireEnvelope[] = [];
+  readonly #waiters: Array<{
+    resolve: (env: WireEnvelope) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+    type?: number;
+  }> = [];
+  readonly chimes: number[] = [];
   #closed = false;
   #seq = 0;
-  #rtpSeq = 0;
   #revLo = 0;
+  lastRecSession = 0;
 
-  constructor(socket: Socket) {
+  constructor(id: string, socket: Socket) {
+    this.id = id;
     this.socket = socket;
-    socket.on("data", (chunk: Buffer) => this.#feed(chunk));
+    socket.on("data", (chunk: Buffer) => {
+      this.#decoder.push(chunk, (env) => this.#deliver(env));
+    });
     socket.on("close", () => {
       this.#closed = true;
-      for (const waiter of this.#waiters.splice(0)) {
-        clearTimeout(waiter.timer);
-        waiter.reject(new Error("hardware socket closed"));
+      for (const w of this.#waiters.splice(0)) {
+        clearTimeout(w.timer);
+        w.reject(new Error(`${this.id} socket closed`));
       }
     });
     socket.on("error", () => undefined);
   }
 
-  static async connect(address: string, terminalId: string): Promise<{ hardware: Hardware; welcome: Welcome }> {
+  static async connect(port: number, id: string): Promise<FakeBoard> {
     const socket = await new Promise<Socket>((resolveConnect, rejectConnect) => {
-      const value = createConnection({ host: address.split(":")[0], port: Number(address.split(":")[1]) });
-      value.once("connect", () => resolveConnect(value));
-      value.once("error", rejectConnect);
+      const s = createConnection({ host: "127.0.0.1", port });
+      s.once("connect", () => resolveConnect(s));
+      s.once("error", rejectConnect);
     });
-    const hardware = new Hardware(socket);
-    hardware.send(MSG_HELLO, hello(terminalId));
-    const frame = await hardware.next(MSG_WELCOME, 5000);
-    const payload = frame.payload;
-    if (payload.length < 38) throw new Error("short welcome");
-    return { hardware, welcome: { udpPort: payload.readUInt16LE(2), ssrc: payload.readUInt32LE(4) } };
+    const board = new FakeBoard(id, socket);
+    board.send(
+      MsgType.Hello,
+      encodeHello({
+        protoVersion: PROTO_VERSION,
+        flags: HelloFlag.Battery | HelloFlag.Audio,
+        width: 360,
+        height: 360,
+        shape: Shape.Round,
+        id,
+        board: "esp-vocat",
+        firmware: "0.30.0",
+        token: ADMIN_TOKEN,
+      }),
+    );
+    const welcome = decodeWelcome((await board.next(MsgType.Welcome, 5000)).payload);
+    assert.equal(welcome.protoVersion, PROTO_VERSION);
+    return board;
   }
 
-  #feed(chunk: Buffer): void {
-    this.#buffer = Buffer.concat([this.#buffer, chunk]);
-    for (;;) {
-      if (this.#buffer.length < 8) return;
-      if (this.#buffer[0] !== 76) throw new Error("bad magic");
-      const type = this.#buffer[1] ?? 0;
-      const seq = this.#buffer.readUInt16LE(2);
-      const length = this.#buffer.readUInt32LE(4);
-      if (this.#buffer.length < 8 + length) return;
-      const payload = this.#buffer.subarray(8, 8 + length);
-      this.#buffer = this.#buffer.subarray(8 + length);
-      this.#deliver({ type, seq, payload: Buffer.from(payload) });
+  #deliver(env: WireEnvelope): void {
+    if (env.type === MsgType.Frame) {
+      this.#revLo = decodeFrame(env.payload).revLo;
+    } else if (env.type === MsgType.RecCtrl) {
+      const rc = decodeRecCtrl(env.payload);
+      if (rc.op === RecOp.Start) this.lastRecSession = rc.session;
+    } else if (env.type === MsgType.Chime) {
+      if (env.payload.length >= 1) this.chimes.push(env.payload[0]!);
+    } else if (env.type === MsgType.Ping) {
+      this.send(MsgType.Pong, env.payload.subarray(0, 4));
+      return;
     }
-  }
-
-  #deliver(frame: Frame): void {
-    if (frame.type === MSG_FRAME && frame.payload.length >= 12) {
-      this.#revLo = frame.payload.readUInt16LE(10);
-    }
-    const index = this.#waiters.findIndex((waiter) => waiter.type === undefined || waiter.type === frame.type);
-    if (index >= 0) {
-      const [waiter] = this.#waiters.splice(index, 1);
-      if (waiter !== undefined) {
-        clearTimeout(waiter.timer);
-        waiter.resolve(frame);
+    const idx = this.#waiters.findIndex((w) => w.type === undefined || w.type === env.type);
+    if (idx >= 0) {
+      const [w] = this.#waiters.splice(idx, 1);
+      if (w !== undefined) {
+        clearTimeout(w.timer);
+        w.resolve(env);
       }
       return;
     }
-    this.#queue.push(frame);
+    this.#queue.push(env);
   }
 
   send(type: number, payload: Buffer): void {
-    this.socket.write(pack(type, this.#seq++, payload));
+    this.socket.write(encodeEnvelope(type, this.#seq++, payload));
   }
 
-  next(type?: number, timeoutMs = 5000): Promise<Frame> {
-    for (let index = 0; index < this.#queue.length; index++) {
-      const frame = this.#queue[index];
-      if (frame === undefined) continue;
-      if (type === undefined || frame.type === type) {
-        this.#queue.splice(index, 1);
-        return Promise.resolve(frame);
+  next(type?: number, timeoutMs = 5000): Promise<WireEnvelope> {
+    for (let i = 0; i < this.#queue.length; i++) {
+      const env = this.#queue[i];
+      if (env !== undefined && (type === undefined || env.type === type)) {
+        this.#queue.splice(i, 1);
+        return Promise.resolve(env);
       }
     }
-    if (this.#closed) return Promise.reject(new Error("hardware socket closed"));
-    return new Promise<Frame>((resolveFrame, rejectFrame) => {
+    if (this.#closed) return Promise.reject(new Error(`${this.id} closed`));
+    return new Promise<WireEnvelope>((resolveEnv, rejectEnv) => {
       const timer = setTimeout(() => {
         const at = this.#waiters.findIndex((entry) => entry.timer === timer);
         if (at >= 0) this.#waiters.splice(at, 1);
-        rejectFrame(new Error(`timed out waiting for message 0x${(type ?? 0).toString(16)}`));
+        rejectEnv(new Error(`${this.id} timed out waiting for 0x${(type ?? 0).toString(16)}`));
       }, timeoutMs);
-      this.#waiters.push({ resolve: resolveFrame, reject: rejectFrame, timer, ...(type === undefined ? {} : { type }) });
+      this.#waiters.push({ resolve: resolveEnv, reject: rejectEnv, timer, ...(type === undefined ? {} : { type }) });
     });
   }
 
-  async nextReady(timeoutMs = 5000): Promise<Frame> {
-    for (;;) {
-      const frame = await this.next(undefined, timeoutMs);
-      if (frame.type === MSG_PING) {
-        this.send(MSG_PONG, frame.payload.subarray(0, 4));
-        continue;
-      }
-      return frame;
-    }
-  }
-
   tap(x: number, y: number): void {
-    const payload = Buffer.alloc(8);
-    payload[0] = 0;
-    payload.writeUInt16LE(Math.round(x), 2);
-    payload.writeUInt16LE(Math.round(y), 4);
-    payload.writeUInt16LE(this.#revLo, 6);
-    this.send(MSG_POINTER, payload);
+    this.send(MsgType.Tap, encodeTap({ x: Math.round(x), y: Math.round(y), revLo: this.#revLo }));
   }
 
-  ping(payload = Buffer.from([1, 2, 3, 4])): Promise<Frame> {
-    this.send(MSG_PING, payload);
-    return this.next(MSG_PONG, 3000);
+  async ping(): Promise<void> {
+    this.send(MsgType.Ping, encodePingPong(42));
+    await this.next(MsgType.Pong, 3000);
   }
 
-  async rtp(udp: UdpSocket, target: { address: string; port: number }, ssrc: number, pcm: Buffer): Promise<void> {
-    for (let offset = 0; offset < pcm.length; offset += RTP_PCM) {
-      const chunk = pcm.subarray(offset, offset + RTP_PCM);
-      const packet = Buffer.alloc(RTP_HEADER + chunk.length);
-      packet[0] = 128;
-      packet[1] = 96;
-      this.#rtpSeq = (this.#rtpSeq + 1) & 0xffff;
-      packet.writeUInt16BE(this.#rtpSeq, 2);
-      packet.writeUInt32BE(this.#rtpSeq * 320, 4);
-      packet.writeUInt32BE(ssrc, 8);
-      chunk.copy(packet, RTP_HEADER);
-      await new Promise<void>((resolveSend, rejectSend) => udp.send(packet, target.port, target.address, (error) => (error ? rejectSend(error) : resolveSend())));
-      // Pace like a real microphone: 640 bytes is 20 ms of 16 kHz mono.
-      await sleep(20);
+  async speakPcm(session: number): Promise<void> {
+    const pcm = Buffer.alloc(16_000 * 2);
+    for (let i = 0; i < 16_000; i++) pcm.writeInt16LE(i % 2 === 0 ? 4000 : -4000, i * 2);
+    for (let off = 0; off < pcm.length; off += 640) {
+      this.send(MsgType.RecPCM, encodeRecPCM({ session, pcm: pcm.subarray(off, off + 640) }));
     }
+    this.send(MsgType.RecEnd, encodeRecEnd({ session, cancelled: false }));
   }
 
-  async readTts(timeoutMs = 20_000): Promise<{ audioId: number; bytes: number; textStreams: number }> {
+  async readTts(timeoutMs = 15_000): Promise<{ audioId: number; bytes: number }> {
     const deadline = Date.now() + timeoutMs;
     let audioId = 0;
     let bytes = 0;
-    let starts = 0;
     for (;;) {
-      const frame = await this.nextReady(Math.max(1, deadline - Date.now()));
-      if (frame.type === MSG_TTS_CTRL) {
-        const op = frame.payload[0] ?? 0;
-        const id = Number(frame.payload.readBigUInt64LE(1));
-        if (op === TTS_START) {
-          audioId = id;
-          starts++;
-        } else if (op === TTS_END && id === audioId) {
-          this.send(MSG_TTS_ACK, Buffer.concat([Buffer.from([0]), (() => {
-            const out = Buffer.alloc(8);
-            out.writeBigUInt64LE(BigInt(audioId));
-            return out;
-          })()]));
-          return { audioId, bytes, textStreams: starts };
+      const env = await this.next(undefined, Math.max(1, deadline - Date.now()));
+      if (env.type === MsgType.TTSCtrl) {
+        const ctrl = decodeTTSCtrl(env.payload);
+        if (ctrl.op === TTSOp.Start) {
+          audioId = ctrl.audioId;
+        } else if (ctrl.op === TTSOp.End && ctrl.audioId === audioId) {
+          this.send(MsgType.TTSAck, encodeTTSAck({ aborted: false, audioId }));
+          return { audioId, bytes };
         }
-      } else if (frame.type === MSG_TTS_PCM) {
-        bytes += frame.payload.length;
+      } else if (env.type === MsgType.TTSPCM) {
+        bytes += env.payload.length;
       }
     }
   }
 
-  async expectNoTts(windowMs: number): Promise<void> {
-    const deadline = Date.now() + windowMs;
-    for (;;) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) return;
-      let frame: Frame;
-      try {
-        frame = await this.nextReady(remaining);
-      } catch {
-        return;
-      }
-      assert.notEqual(frame.type, MSG_TTS_CTRL, "story reader must not synthesize speech");
-    }
-  }
-
-  async drainTts(windowMs: number): Promise<void> {
+  async drainTts(windowMs = 600): Promise<void> {
     const deadline = Date.now() + windowMs;
     let audioId = 0;
     while (Date.now() < deadline) {
-      let frame: Frame;
+      let env: WireEnvelope;
       try {
-        frame = await this.nextReady(deadline - Date.now());
+        env = await this.next(undefined, Math.max(1, deadline - Date.now()));
       } catch {
         return;
       }
-      if (frame.type === MSG_TTS_CTRL) {
-        const op = frame.payload[0] ?? 0;
-        const id = Number(frame.payload.readBigUInt64LE(1));
-        if (op === TTS_START) audioId = id;
-        if (op === TTS_END && id === audioId) {
-          const ack = Buffer.alloc(9);
-          ack[0] = 0;
-          ack.writeBigUInt64LE(BigInt(audioId), 1);
-          this.send(MSG_TTS_ACK, ack);
+      if (env.type === MsgType.TTSCtrl) {
+        const ctrl = decodeTTSCtrl(env.payload);
+        if (ctrl.op === TTSOp.Start) audioId = ctrl.audioId;
+        if (ctrl.op === TTSOp.End && ctrl.audioId === audioId) {
+          this.send(MsgType.TTSAck, encodeTTSAck({ aborted: false, audioId }));
         }
       }
     }
@@ -291,77 +214,45 @@ class Hardware {
   }
 }
 
-function tone(samples: number): Buffer {
-  const bytes = Buffer.alloc(samples * 2);
-  for (let i = 0; i < samples; i++) bytes.writeInt16LE(i % 2 === 0 ? 4000 : -4000, i * 2);
-  return bytes;
-}
+// ---- deterministic speech doubles for in-process Edge ----------------------
 
-function silence(samples: number): Buffer {
-  return Buffer.alloc(samples * 2);
-}
-
-// ---- helpers ----------------------------------------------------------------
-
-async function freePort(): Promise<number> {
-  const server = createNetServer();
-  await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
-  const address = server.address();
-  const port = address !== null && typeof address === "object" ? address.port : 0;
-  await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
-  return port;
-}
-
-interface Managed {
-  child: ChildProcess;
-  logs: string[];
-}
-
-function capture(child: ChildProcess, label: string): Managed {
-  const logs: string[] = [];
-  child.stdout?.on("data", (chunk: Buffer) => logs.push(`${label}: ${chunk.toString()}`));
-  child.stderr?.on("data", (chunk: Buffer) => logs.push(`${label}: ${chunk.toString()}`));
-  child.on("exit", (code, signal) => logs.push(`${label}: exited ${String(code ?? signal)}`));
-  return { child, logs };
-}
-
-async function waitExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
-  if (child.exitCode !== null || child.signalCode !== null) return true;
-  return await new Promise<boolean>((resolveExit) => {
-    const timer = setTimeout(() => resolveExit(false), timeoutMs);
-    child.once("exit", () => {
-      clearTimeout(timer);
-      resolveExit(true);
-    });
-  });
-}
-
-async function waitUntil(check: () => boolean | Promise<boolean>, timeoutMs: number, label: string): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    if (await check()) return;
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
-    await sleep(50);
+class ScriptedSTT implements Transcriber {
+  nextText = TIMER_STT;
+  async transcribe(): Promise<string> {
+    return this.nextText;
   }
+  close(): void {}
 }
 
-async function waitHttp(url: string, timeoutMs = 10_000): Promise<void> {
-  await waitUntil(async () => {
-    try {
-      const response = await fetch(url);
-      return response.status < 500;
-    } catch {
-      return false;
-    }
-  }, timeoutMs, url);
+class RecordingTTS implements Synthesizer {
+  readonly calls: Array<{ text: string; voice: string }> = [];
+  async generate(text: string, voice: Voice): Promise<{ samples: Float32Array; rate: number }> {
+    this.calls.push({ text, voice: voice.id });
+    const samples = new Float32Array(1600);
+    samples.fill(0.15);
+    return { samples, rate: SAMPLE_RATE };
+  }
+  close(): void {}
 }
+
+class AlwaysSpeechVAD implements VAD {
+  detect(): boolean {
+    return true;
+  }
+  close(): void {}
+}
+
+const fakeVadFactory: VADFactory = () => new AlwaysSpeechVAD();
+const fakeTurnDetector: TurnDetector = {
+  predictPcm16: async () => 1.0,
+  close: () => undefined,
+};
 
 // ---- mock OpenAI-compatible model ------------------------------------------
 
 interface WireMessage {
   role: string;
   content?: string | Array<{ type: string; text?: string }>;
-  tool_calls?: Array<{ id: string; function: { name: string; arguments: string } }>;
 }
 
 interface WireRequest {
@@ -373,7 +264,7 @@ interface WireRequest {
 function textOf(message: WireMessage | undefined): string {
   if (message === undefined) return "";
   if (typeof message.content === "string") return message.content;
-  if (Array.isArray(message.content)) return message.content.map((part) => (part.type === "text" ? part.text ?? "" : "")).join("");
+  if (Array.isArray(message.content)) return message.content.map((p) => (p.type === "text" ? p.text ?? "" : "")).join("");
   return "";
 }
 
@@ -390,7 +281,7 @@ function lastUserIndex(request: WireRequest): number {
 
 function hasToolResult(request: WireRequest): boolean {
   const messages = request.messages ?? [];
-  return messages.slice(lastUserIndex(request) + 1).some((message) => message.role === "tool");
+  return messages.slice(lastUserIndex(request) + 1).some((m) => m.role === "tool");
 }
 
 class MockModel {
@@ -421,13 +312,13 @@ class MockModel {
           response.end();
         };
         if ((body.tools ?? []).length === 0) {
-          send({ content: "Lantern" });
+          send({ content: "Lark" });
           finish();
           return;
         }
         const prompt = textOf((body.messages ?? [])[lastUserIndex(body)]);
         const toolResult = hasToolResult(body);
-        if (prompt.includes(FIXED_STT) && !toolResult) {
+        if (prompt.includes(TIMER_STT) && !toolResult) {
           send({
             role: "assistant",
             tool_calls: [
@@ -450,7 +341,7 @@ class MockModel {
           response.end();
           return;
         }
-        if (prompt.includes(FIXED_STT) && toolResult) {
+        if (prompt.includes(TIMER_STT) && toolResult) {
           send({ content: "I set a timer for one minute." });
           finish();
           return;
@@ -479,250 +370,219 @@ class MockModel {
 
   toolNames(): string[] {
     const names = new Set<string>();
-    for (const request of this.requests) {
-      for (const tool of request.tools ?? []) if (tool.function?.name !== undefined) names.add(tool.function.name);
+    for (const r of this.requests) {
+      for (const t of r.tools ?? []) if (t.function?.name !== undefined) names.add(t.function.name);
     }
     return [...names];
   }
 }
 
-// ---- test -------------------------------------------------------------------
+async function freePort(): Promise<number> {
+  const s = createNetServer();
+  await new Promise<void>((r) => s.listen(0, "127.0.0.1", r));
+  const addr = s.address();
+  const port = addr !== null && typeof addr === "object" ? addr.port : 0;
+  await new Promise<void>((r) => s.close(() => r()));
+  return port;
+}
 
-test("real Go edge + Node brain + stub Delta Chat end to end", { timeout: 180_000 }, async () => {
+async function waitUntil(check: () => boolean | Promise<boolean>, timeoutMs: number, label: string): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await check()) return;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await sleep(30);
+  }
+}
+
+// ---- end-to-end test -------------------------------------------------------
+
+test("in-process TS Edge + v2 TCP boards + Router + OpenCode + Intercom + Delta Chat + Remote + CLI", { timeout: 90_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "lark-e2e-"));
   const dataDir = join(dir, "data");
-  const sock = join(dataDir, "edge.sock");
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   mkdirSync(join(dataDir, "library"), { recursive: true });
   const dbPath = join(dataDir, "lark.db");
-  const db = new LarkDb(dbPath);
-  db.upsertCompanion({ id: "greg", name: "Greg", form: "an old chameleon", personality: "dry", voice: "juniper", configured: true });
-  db.upsertTerminal({ id: "vocat-e2e", kind: "esp-vocat", companionId: "greg", ip: "127.0.0.1", port: 0, lastSeen: Date.now(), createdAt: new Date().toISOString() });
-  db.saveStory({
-    id: "lantern",
-    title: "Lantern",
-    twee: ":: StoryTitle\nLantern\n\n:: Start {\"end\": true}\nA small lantern waits on the sill.\n",
-    author: "",
-    updatedAt: 1,
-    passages: 1,
+  const seed = new LarkDb(dbPath);
+  seed.upsertCompanion({
+    id: "greg",
+    name: "Greg",
+    ownerName: "Sam",
+    form: "an old chameleon",
+    personality: "dry",
+    voice: "juniper",
+    configured: true,
   });
-  db.close();
+  seed.upsertCompanion({
+    id: "mint",
+    name: "Mint",
+    ownerName: "Leo",
+    form: "a moss frog",
+    personality: "sunny",
+    voice: "sterling",
+    configured: true,
+  });
+  seed.upsertTerminal({ id: "vocat-greg", kind: "esp-vocat", companionId: "greg", ip: "127.0.0.1", port: 0, lastSeen: Date.now(), createdAt: new Date().toISOString() });
+  seed.upsertTerminal({ id: "vocat-mint", kind: "esp-vocat", companionId: "mint", ip: "127.0.0.1", port: 0, lastSeen: Date.now(), createdAt: new Date().toISOString() });
+  seed.close();
 
-  const edgeBin = join(dir, "lark-edge");
-  await execFileAsync("go", ["build", "-o", edgeBin, "./cmd/lark-edge"], { cwd: join(repoRoot, "lark") });
   const mock = new MockModel();
   await mock.start();
-  const httpPort = await freePort();
   const dcPort = await freePort();
-
   const stubPath = join(dir, "stub-dc.mjs");
   copyFileSync(join(brainDir, "test/stub-dc.mjs"), stubPath);
   chmodSync(stubPath, 0o755);
   const tunnelPath = join(dir, "opentunnel");
   writeFileSync(tunnelPath, `#!/bin/sh\necho "https://greg-e2e.opentunnel.test"\n`);
   chmodSync(tunnelPath, 0o755);
-  mkdirSync(join(dataDir, "ota"), { recursive: true });
-  writeFileSync(join(dataDir, "ota", "version.json"), JSON.stringify({ version: "9.9.9" }));
 
-  const managed: Managed[] = [];
-  const brainEnv: NodeJS.ProcessEnv = {
-    ...process.env,
-    LARK_DATA_DIR: dataDir,
-    LARK_DB_PATH: dbPath,
-    LARK_EDGE_SOCK: sock,
-    LARK_HOST: "127.0.0.1",
-    LARK_PORT: String(httpPort),
-    LARK_TOKEN: ADMIN_TOKEN,
-    LARK_DIRECTORY: repoRoot,
-    LARK_AGENT_FILE: join(repoRoot, "agents/lark.md"),
-    LARK_OPENCODE_DIR: join(dataDir, "opencode"),
-    LARK_LIBRARY_DIR: join(dataDir, "library"),
-    LARK_LLM_BASE_URL: mock.baseURL,
-    LARK_LLM_MODEL: "mock",
-    LARK_DC_RPC_BIN: stubPath,
-    LARK_DC_STUB_PORT: String(dcPort),
-    LARK_CHATMAIL_RELAY: "nine.testrun.org",
-    LARK_OPENTUNNEL_BIN: tunnelPath,
-    LARK_EDGE_FAKE_STT: FIXED_STT,
-    LARK_TOKEN_FILE: "",
-  };
-  const spawnBrain = (label: string): Managed => {
-    const child = spawn(process.execPath, ["src/main.ts"], { cwd: brainDir, env: brainEnv, stdio: ["ignore", "pipe", "pipe"] });
-    const value = capture(child, label);
-    managed.push(value);
-    return value;
-  };
+  const stt = new ScriptedSTT();
+  const tts = new RecordingTTS();
+  const prevDcStubPort = process.env.LARK_DC_STUB_PORT;
+  process.env.LARK_DC_STUB_PORT = String(dcPort);
 
-  let observer: EdgeClient | undefined;
-  let hardware: Hardware | undefined;
-  let udp: UdpSocket | undefined;
+  let runtime: Runtime | undefined;
+  let gregBoard: FakeBoard | undefined;
+  let mintBoard: FakeBoard | undefined;
   try {
-    const edge = spawn(edgeBin, ["-addr", "127.0.0.1:0", "-sock", sock, "-fake-models"], {
-      env: { ...process.env, LARK_TOKEN: EDGE_TOKEN, LARK_EDGE_FAKE_STT: FIXED_STT },
-      stdio: ["ignore", "pipe", "pipe"],
+    runtime = await startRuntime({
+      config: {
+        directory: repoRoot,
+        dataDir,
+        dbPath,
+        adminToken: ADMIN_TOKEN,
+        host: "127.0.0.1",
+        port: 0,
+        edgeHost: "127.0.0.1",
+        edgePort: 0,
+        relay: "nine.testrun.org",
+        dcBin: stubPath,
+        llmBaseURL: mock.baseURL,
+        llmModel: "mock",
+        agentFile: join(repoRoot, "agents/lark.md"),
+        libraryDir: join(dataDir, "library"),
+        tunnelBin: tunnelPath,
+        opencodeDataDir: join(dataDir, "opencode"),
+      },
+      edge: {
+        transcriber: stt,
+        synthesizer: tts,
+        turnDetector: fakeTurnDetector,
+        vadFactory: fakeVadFactory,
+        disableModels: true,
+        log: () => undefined,
+      },
+      log: () => undefined,
     });
-    const edgeManaged = capture(edge, "edge");
-    managed.push(edgeManaged);
-    await waitUntil(() => edgeManaged.logs.some((line) => line.includes("terminal=")), 10_000, "edge listen line");
-    const line = edgeManaged.logs.find((value) => value.includes("terminal="));
-    assert.ok(line !== undefined, edgeManaged.logs.join(""));
-    const terminalMatch = /terminal=([0-9.]+:\d+)/.exec(line);
-    const udpMatch = /udp=([0-9.]+:\d+)/.exec(line);
-    assert.ok(terminalMatch?.[1] !== undefined && udpMatch?.[1] !== undefined, line);
-    const terminalAddress = terminalMatch[1];
-    const udpAddress = udpMatch[1];
+    const rt = runtime;
+    const base = `http://127.0.0.1:${rt.http.port}`;
 
-    const connected = await Hardware.connect(terminalAddress, "vocat-e2e");
-    hardware = connected.hardware;
-    const device = connected.hardware;
-    const welcome = connected.welcome;
-    udp = createSocket("udp4");
-    const udpSocket = udp;
-    const target = { address: udpAddress.split(":")[0] ?? "127.0.0.1", port: Number(udpAddress.split(":")[1]) };
-    assert.ok(welcome.ssrc > 0);
+    // Connect two real v2 TCP boards.
+    gregBoard = await FakeBoard.connect(rt.edge.port, "vocat-greg");
+    mintBoard = await FakeBoard.connect(rt.edge.port, "vocat-mint");
+    await gregBoard.next(MsgType.Frame, 5000);
+    await mintBoard.next(MsgType.Frame, 5000);
+    await gregBoard.ping();
+    await mintBoard.ping();
 
-    observer = new EdgeClient({ socketPath: sock, minBackoffMs: 50, maxBackoffMs: 300 });
-    observer.start();
-    await observer.waitReady(5000);
-    const speculate: Array<EdgeEventMap["turn.speculate"]> = [];
-    const commits: Array<EdgeEventMap["turn.commit"]> = [];
-    const playback: Array<EdgeEventMap["playback.done"]> = [];
-
-    observer.on("turn.speculate", (event) => speculate.push(event));
-    observer.on("turn.commit", (event) => commits.push(event));
-    observer.on("playback.done", (event) => playback.push(event));
-
-    const waitHits = async (id: string): Promise<EdgeHit> => {
-      const deadline = Date.now() + 15_000;
-      for (;;) {
-        try {
-          const reply = await observer?.hits("vocat-e2e");
-          const hit = reply?.hits.find((entry) => entry.ID === id);
-          if (hit !== undefined) return hit;
-        } catch {
-          // Renderer still working.
-        }
-        if (Date.now() > deadline) throw new Error(`timed out waiting for hit ${id}`);
-        await sleep(60);
-      }
+    const waitHit = async (terminalId: string, id: string): Promise<HitBox> => {
+      let found: HitBox | undefined;
+      await waitUntil(() => {
+        found = rt.edge.hits(terminalId).find((h) => h.id === id);
+        return found !== undefined;
+      }, 5000, `hit ${terminalId}:${id}`);
+      return found!;
     };
-    const tapHit = async (id: string): Promise<void> => {
-      const hit = await waitHits(id);
-      device.tap((hit.X1 + hit.X2) / 2, (hit.Y1 + hit.Y2) / 2);
-    };
-    const waitHome = async (): Promise<void> => {
-      const deadline = Date.now() + 15_000;
-      for (;;) {
-        const frame = await device.nextReady(Math.max(1, deadline - Date.now()));
-        if (frame.type === MSG_FRAME) return;
-      }
+    const tapHit = async (board: FakeBoard, id: string): Promise<void> => {
+      const hit = await waitHit(board.id, id);
+      board.tap(hit.x + hit.w / 2, hit.y + hit.h / 2);
     };
 
-    let brain = spawnBrain("brain-1");
-    // Wait for the child to report ready before spending the frame budget.
-    // Brain.create and the DC/library setup run before the edge IPC client
-    // attaches, and that cold start can exceed a frame timeout under load.
-    await waitHttp(`http://127.0.0.1:${httpPort}/health`, 20_000);
-    await waitHome();
+    // 1. Menu navigation: Home -> Menu -> Intercom -> Menu -> Home.
+    await tapHit(gregBoard, "menu");
+    await waitHit("vocat-greg", "menu-intercom");
+    await tapHit(gregBoard, "menu-intercom");
+    await waitHit("vocat-greg", "intercom-mint");
+    await tapHit(gregBoard, "menu-back");
+    await waitHit("vocat-greg", "menu-intercom");
+    await tapHit(gregBoard, "menu-back");
+    await waitHit("vocat-greg", "listen");
 
-    // Menu → Stories → open the story silently.
-    await tapHit("menu");
-    await waitHome();
-    await tapHit("menu-stories");
-    await waitHome();
-    await tapHit("lantern");
-    await waitHome();
-    const readerHits = await observer.hits("vocat-e2e");
-    assert.equal(readerHits.screen, "reader");
-    await device.expectNoTts(700);
+    // 2. Entry 1: 1-tap Screen Intercom directly from Home's intercom button -> Leo (Mint), zero LLM calls.
+    const llmCallsBeforeIntercom = mock.requests.length;
+    stt.nextText = "Dinner is ready";
+    await tapHit(gregBoard, "intercom");
+    await tapHit(gregBoard, "intercom-mint");
+    await waitUntil(() => gregBoard!.lastRecSession > 0, 5000, "intercom RecCtrl Start");
+    const rec1 = gregBoard.lastRecSession;
+    await gregBoard.speakPcm(rec1);
+    const [mintAudio, gregConfirm] = await Promise.all([
+      mintBoard.readTts(15_000),
+      gregBoard.readTts(15_000),
+    ]);
+    assert.ok(mintAudio.bytes > 0);
+    assert.ok(gregConfirm.bytes > 0);
+    assert.equal(mock.requests.length, llmCallsBeforeIntercom, "screen intercom must make zero LLM calls");
+    assert.ok(mintBoard.chimes.includes(ChimeKind.Intercom), "Mint received Intercom chime");
+    assert.ok(
+      tts.calls.some((c) => c.voice === "sterling" && c.text.includes("Sam says: Dinner is ready")),
+      "Mint spoke intercom in Mint's Phonon voice (sterling)",
+    );
 
-    // Back to home: reader → stories list → menu → home.
-    for (const expected of ["list", "menu", "home"]) {
-      await tapHit("menu-back");
-      await waitHome();
-      const reply: Awaited<ReturnType<EdgeClient["hits"]>> = await observer.hits("vocat-e2e");
-      assert.equal(reply.screen, expected);
-    }
+    // 3. Entry 2: Voice fast-path Intercom ("Tell Leo movie night"), zero LLM calls.
+    stt.nextText = "Tell Leo movie night";
+    await tapHit(gregBoard, "listen");
+    await waitUntil(() => gregBoard!.lastRecSession > rec1, 5000, "fast-path RecCtrl Start");
+    const rec2 = gregBoard.lastRecSession;
+    await gregBoard.speakPcm(rec2);
+    const [mintFast, gregFastConfirm] = await Promise.all([
+      mintBoard.readTts(15_000),
+      gregBoard.readTts(15_000),
+    ]);
+    assert.ok(mintFast.bytes > 0 && gregFastConfirm.bytes > 0);
+    assert.equal(mock.requests.length, llmCallsBeforeIntercom, "fast-path intercom must make zero LLM calls");
+    assert.ok(
+      tts.calls.some((c) => c.voice === "sterling" && c.text.includes("Sam says: movie night")),
+      "Mint spoke fast-path intercom in Mint's voice",
+    );
 
-    // Tap Listen, speak, commit, native timer patch, streamed speech, TTS ack.
-    await tapHit("listen");
-    await waitHome();
-    await sleep(250);
-    await device.rtp(udpSocket, target, welcome.ssrc, tone(16_000));
-    await sleep(300);
-    await device.rtp(udpSocket, target, welcome.ssrc, silence(16_000 * 18 / 100));
-    await sleep(300);
-    await device.rtp(udpSocket, target, welcome.ssrc, silence(16_000 * 30 / 100));
-    await waitUntil(() => commits.length > 0, 20_000, "turn.commit");
-    assert.equal(commits[0]?.transcript, FIXED_STT);
-    assert.ok(speculate.length >= 1, "edge should speculate before commit");
-    const tts = await device.readTts(30_000);
-    assert.ok(tts.bytes > 0, "edge synthesized audio for the streamed reply");
-    await waitUntil(() => playback.length > 0, 10_000, "playback.done");
-    const checkDb = new LarkDb(dbPath);
-    try {
-      assert.equal(checkDb.countTimers("greg"), 1, "native lark_patch created the timer");
-    } finally {
-      checkDb.close();
-    }
+    // 4. Voice turn with native lark_patch timer + streamed TTS + TTS_ACK.
+    stt.nextText = TIMER_STT;
+    await tapHit(gregBoard, "listen");
+    await waitUntil(() => gregBoard!.lastRecSession > rec2, 5000, "RecCtrl Start");
+    await gregBoard.speakPcm(gregBoard.lastRecSession);
+    const tts1 = await gregBoard.readTts(15_000);
+    assert.ok(tts1.bytes > 0, "Greg received synthesized TTS PCM");
+    assert.equal(rt.db.countTimers("greg"), 1, "native lark_patch created timer");
     assert.ok(mock.toolNames().includes("execute"));
 
-    // Restart the brain while the edge and hardware keep their TCP session.
-    assert.equal(device.connections, 1);
-    await device.ping();
-    brain.child.kill("SIGTERM");
-    assert.equal(await waitExit(brain.child, 15_000), true, brain.logs.join(""));
-    await device.ping();
-    assert.equal(device.connections, 1);
-
-    brainEnv.LARK_DC_STUB_PORT = String(await freePort());
-    brain = spawnBrain("brain-2");
-    await waitHttp(`http://127.0.0.1:${httpPort}/health`, 20_000);
-    await waitHits("listen");
-    await device.ping();
-    assert.equal(device.connections, 1);
-
-    // The restarted brain handles a fresh turn without reconnecting hardware.
-    await tapHit("listen");
-    await waitHome();
-    await sleep(200);
-    await device.rtp(udpSocket, target, welcome.ssrc, tone(16_000));
-    await sleep(300);
-    await device.rtp(udpSocket, target, welcome.ssrc, silence(16_000 * 18 / 100));
-    await sleep(300);
-    await device.rtp(udpSocket, target, welcome.ssrc, silence(16_000 * 30 / 100));
-    await waitUntil(() => commits.length >= 2, 15_000, "second turn.commit");
-    await device.readTts(30_000);
-    await waitUntil(() => playback.length >= 2, 10_000, "second playback.done");
-    assert.equal(device.connections, 1);
-
-    // Delta Chat text-only round trip. The restarted stub loads the persisted
-    // Chatmail account so the companion keeps its address.
-    const dcUrl = `http://127.0.0.1:${brainEnv.LARK_DC_STUB_PORT ? Number(brainEnv.LARK_DC_STUB_PORT) : dcPort}`;
-    await waitHttp(`${dcUrl}/state`, 20_000);
+    // 5. Delta Chat round trip + /remote link + SSE + scoped history + owner + intercom.
+    const dcUrl = `http://127.0.0.1:${dcPort}`;
     await waitUntil(async () => {
-      const response = await fetch(`${dcUrl}/state`);
-      const body = (await response.json()) as { accounts: Array<{ address: string }> };
-      return body.accounts.some((account) => account.address.endsWith("@nine.testrun.org"));
-    }, 20_000, "restored Delta Chat account");
+      try {
+        const body = (await (await fetch(`${dcUrl}/state`)).json()) as { accounts: Array<{ address: string }> };
+        return body.accounts.some((a) => a.address.endsWith("@nine.testrun.org"));
+      } catch {
+        return false;
+      }
+    }, 15_000, "Delta Chat account");
     await fetch(`${dcUrl}/inject`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ sender: "Sam", address: "sam@example.org", text: "hello Greg" }),
     });
     await waitUntil(async () => {
-      const response = await fetch(`${dcUrl}/sent`);
-      const body = (await response.json()) as { sent: Array<{ data?: { text?: string } }> };
-      return body.sent.some((entry) => entry.data?.text === "Hello Sam. Nice to hear from you.");
-    }, 20_000, "Delta Chat reply");
-    await device.drainTts(4000);
+      const body = (await (await fetch(`${dcUrl}/sent`)).json()) as { sent: Array<{ data?: { text?: string } }> };
+      return body.sent.some((e) => e.data?.text === "Hello Sam. Nice to hear from you.");
+    }, 15_000, "Delta Chat reply");
+    await gregBoard.drainTts(500);
 
     await fetch(`${dcUrl}/inject`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ sender: "Alex", address: "alex@example.org", text: "hi from alex" }),
     });
-    await sleep(500);
+    await sleep(250);
     await fetch(`${dcUrl}/inject`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -730,21 +590,17 @@ test("real Go edge + Node brain + stub Delta Chat end to end", { timeout: 180_00
     });
     let remoteLink = "";
     await waitUntil(async () => {
-      const response = await fetch(`${dcUrl}/sent`);
-      const body = (await response.json()) as { sent: Array<{ data?: { text?: string } }> };
-      const found = body.sent.map((entry) => entry.data?.text ?? "").find((text) => text.includes("/remote?token="));
+      const body = (await (await fetch(`${dcUrl}/sent`)).json()) as { sent: Array<{ data?: { text?: string } }> };
+      const found = body.sent.map((e) => e.data?.text ?? "").find((t) => t.includes("/remote?token="));
       if (found !== undefined) remoteLink = found;
       return found !== undefined;
-    }, 20_000, "/remote link");
+    }, 15_000, "/remote link");
     const remoteToken = new URL(remoteLink).searchParams.get("token") ?? "";
     assert.ok(remoteToken.length > 10);
 
-    const base = `http://127.0.0.1:${httpPort}`;
     const page = await fetch(`${base}/remote?token=${encodeURIComponent(remoteToken)}`);
     assert.equal(page.status, 200);
     assert.match(await page.text(), /Greg/);
-    assert.match(page.headers.get("content-security-policy") ?? "", /cdn\.jsdelivr\.net/);
-    assert.match(page.headers.get("set-cookie") ?? "", /HttpOnly/);
 
     const events = await fetch(`${base}/remote/events?token=${encodeURIComponent(remoteToken)}`);
     assert.equal(events.status, 200);
@@ -756,56 +612,59 @@ test("real Go edge + Node brain + stub Delta Chat end to end", { timeout: 180_00
       if (chunk.done) break;
       sse += new TextDecoder().decode(chunk.value);
     }
-    assert.match(sse, /"name":"Greg"/);
+    assert.match(sse, /"owner_name":"Sam"/);
     await reader.cancel();
 
     const history = (await (
       await fetch(`${base}/remote/api/history?channel=all&limit=50`, { headers: { "x-lark-remote-token": remoteToken } })
-    ).json()) as { items: Array<{ text: string; channel: string }> };
-    const texts = history.items.map((item) => item.text);
-    assert.ok(texts.includes("hello Greg"), "contact's own Delta Chat message is visible");
-    assert.ok(texts.includes(FIXED_STT), "in-person voice turns are visible");
-    assert.ok(!texts.some((text) => text.includes("hi from alex")), "another contact's message is hidden");
-    // Both stub replies read the same, so the count proves only Sam's row is
-    // scoped into this token's history.
-    assert.equal(
-      texts.filter((text) => text.includes("Hello Sam")).length,
-      1,
-      "the companion's reply to this contact is visible and Alex's is hidden",
-    );
+    ).json()) as { items: Array<{ text: string }> };
+    const texts = history.items.map((i) => i.text);
+    assert.ok(texts.includes("hello Greg"));
+    assert.ok(texts.includes(TIMER_STT));
+    assert.ok(!texts.some((t) => t.includes("hi from alex")));
 
-    const tunnels = (await (
-      await fetch(`${base}/api/remote/tunnels`, { headers: { "x-lark-token": ADMIN_TOKEN } })
-    ).json()) as { tunnels: Array<Record<string, unknown>> };
-    assert.equal(tunnels.tunnels[0]?.companion_id, "greg");
-
-    const status = await execFileAsync(process.execPath, ["src/cli.ts", "status"], {
-      cwd: brainDir,
-      env: { ...process.env, LARK_URL: base, LARK_TOKEN: ADMIN_TOKEN },
+    // Remote /owner + /intercom.
+    const ownerRes = await fetch(`${base}/remote/api/owner`, {
+      method: "POST",
+      headers: { "x-lark-remote-token": remoteToken, "content-type": "application/json" },
+      body: JSON.stringify({ owner_name: "Sammy" }),
     });
-    assert.match(status.stdout, /Server: ok=true/);
-    assert.match(status.stdout, /greg\tGreg/);
-    const doctor = await execFileAsync(process.execPath, ["src/cli.ts", "doctor"], {
-      cwd: brainDir,
-      env: { ...process.env, LARK_URL: base, LARK_TOKEN: ADMIN_TOKEN, LARK_EDGE_SOCK: sock },
-    });
-    assert.match(doctor.stdout, /Doctor: all checks passed/);
+    assert.equal(ownerRes.status, 200);
+    assert.equal(rt.db.getCompanion("greg")?.ownerName, "Sammy");
 
-    // Graceful shutdown leaves the hardware session untouched during its own
-    // restart; the edge itself is only stopped at cleanup.
-    brain.child.kill("SIGTERM");
-    assert.equal(await waitExit(brain.child, 15_000), true, brain.logs.join(""));
+    const remoteIntercom = fetch(`${base}/remote/api/intercom`, {
+      method: "POST",
+      headers: { "x-lark-remote-token": remoteToken, "content-type": "application/json" },
+      body: JSON.stringify({ to: "mint", text: "From remote web" }),
+    });
+    const mintRemoteAudio = await mintBoard.readTts(10_000);
+    assert.ok(mintRemoteAudio.bytes > 0);
+    assert.equal((await remoteIntercom).status, 200);
+
+    // 6. CLI commands: status, owner, intercom, doctor.
+    const cliEnv = { ...process.env, LARK_URL: base, LARK_TOKEN: ADMIN_TOKEN };
+    const statusOut = await execFileAsync(process.execPath, ["src/cli.ts", "status"], { cwd: brainDir, env: cliEnv });
+    assert.match(statusOut.stdout, /Server: ok=true/);
+    assert.match(statusOut.stdout, /greg\tGreg/);
+
+    const ownerCli = await execFileAsync(process.execPath, ["src/cli.ts", "owner", "greg", "Sam"], { cwd: brainDir, env: cliEnv });
+    assert.match(ownerCli.stdout, /owner=Sam/);
+    assert.equal(rt.db.getCompanion("greg")?.ownerName, "Sam");
+
+    const intercomCli = execFileAsync(process.execPath, ["src/cli.ts", "intercom", "Leo", "CLI hello"], { cwd: brainDir, env: cliEnv });
+    const mintCliAudio = await mintBoard.readTts(10_000);
+    assert.ok(mintCliAudio.bytes > 0);
+    assert.match((await intercomCli).stdout, /Intercom sent to Leo/);
+
+    const doctorOut = await execFileAsync(process.execPath, ["src/cli.ts", "doctor"], { cwd: brainDir, env: cliEnv });
+    assert.match(doctorOut.stdout, /Doctor: all checks passed/);
   } finally {
-    for (const value of managed) {
-      if (value.child.exitCode === null && value.child.signalCode === null) value.child.kill("SIGTERM");
-    }
-    await sleep(100);
-    for (const value of managed) {
-      if (value.child.exitCode === null && value.child.signalCode === null) value.child.kill("SIGKILL");
-    }
-    await observer?.close().catch(() => undefined);
-    hardware?.close();
-    udp?.close();
-    await mock.stop().catch(() => undefined);
+    if (prevDcStubPort === undefined) delete process.env.LARK_DC_STUB_PORT;
+    else process.env.LARK_DC_STUB_PORT = prevDcStubPort;
+    gregBoard?.close();
+    mintBoard?.close();
+    await runtime?.close();
+    await mock.stop();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

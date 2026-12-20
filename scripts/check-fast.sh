@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build, vet, and run the checks plausibly affected by the diff against a base
-# ref. This is the inner loop, never the gate: CI runs scripts/check.sh.
+# Run the checks plausibly affected by the diff against a base ref.
+# This is the inner loop, never the gate: CI runs scripts/check.sh.
 # See docs/testing.md.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
@@ -12,10 +12,6 @@ fi
 
 # shellcheck source=scripts/lib/timeit.sh
 source scripts/lib/timeit.sh
-# shellcheck source=scripts/go-bin.sh
-source scripts/go-bin.sh
-GO_BIN=$(resolve_go)
-export CGO_ENABLED=1
 # shellcheck source=scripts/lib/phases.sh
 source scripts/lib/phases.sh
 
@@ -35,7 +31,7 @@ fast_base() {
 fast_mode() {
     local base merge f
     local -a changed=()
-    local go=0 brain=0 shell=0 python=0 c_host=0 web=0
+    local brain=0 shell=0 python=0 c_host=0 web=0
 
     base=$(fast_base "${1-}")
     merge=$(git merge-base "$base" HEAD) || {
@@ -51,7 +47,6 @@ fast_mode() {
 
     for f in "${changed[@]}"; do
         case $f in
-            lark/*) go=1 ;;
             brain/*) brain=1 ;;
             firmware/*) c_host=1 ;;
             web/*) web=1 ;;
@@ -60,13 +55,6 @@ fast_mode() {
         esac
     done
 
-    if ((go)); then
-        timeit build phase_build
-        timeit vet phase_vet
-        timeit go-test phase_race
-    else
-        printf 'fast: skip Go (no lark/ change)\n'
-    fi
     if ((brain)); then timeit brain phase_brain; else printf 'fast: skip brain tests (no brain/ change)\n'; fi
     if ((web)); then timeit web node --check web/remote/app.js; else printf 'fast: skip remote page syntax (no web/ change)\n'; fi
     if ((shell)); then timeit shell phase_shell; else printf 'fast: skip shell checks (no scripts/*.sh change)\n'; fi

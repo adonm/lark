@@ -14,7 +14,7 @@ typedef esp_err_t (*audio_capture_sink_t)(const int16_t *pcm, size_t samples, vo
 
 esp_err_t audio_init(void);
 void audio_tone(audio_tone_t tone, bool (*stop_requested)(const void *), const void *ctx);
-esp_err_t audio_record_stream(bool edge_endpoint, int16_t *chunk_buf, bool (*stop_requested)(void), audio_capture_sink_t sink, void *ctx);
+esp_err_t audio_record_stream(int16_t *chunk_buf, bool (*stop_requested)(void), audio_capture_sink_t sink, void *ctx);
 int audio_get_volume(void);
 esp_err_t audio_set_volume(int level, bool persist);
 void audio_stream_begin(void);

@@ -1,6 +1,6 @@
 #pragma once
 
-// Envelope, RTP and URL helpers included at the end of proto.h.
+// Envelope and URL helpers included at the end of proto.h.
 
 static inline void lark_pack_hdr(uint8_t *dst, uint8_t type, uint16_t seq, uint32_t length)
 {
@@ -25,22 +25,6 @@ static inline bool lark_unpack_hdr(const uint8_t *src, lark_hdr_t *out)
     out->seq = (uint16_t)src[2] | ((uint16_t)src[3] << 8);
     out->length = length;
     return true;
-}
-
-static inline void lark_rtp_encode(uint8_t *dst, uint8_t pt, uint16_t seq, uint32_t ts, uint32_t ssrc)
-{
-    dst[0] = LARK_RTP_VERSION_BYTE;
-    dst[1] = pt & 0x7F;
-    dst[2] = (uint8_t)(seq >> 8);
-    dst[3] = (uint8_t)(seq & 0xFF);
-    dst[4] = (uint8_t)(ts >> 24);
-    dst[5] = (uint8_t)((ts >> 16) & 0xFF);
-    dst[6] = (uint8_t)((ts >> 8) & 0xFF);
-    dst[7] = (uint8_t)(ts & 0xFF);
-    dst[8] = (uint8_t)(ssrc >> 24);
-    dst[9] = (uint8_t)((ssrc >> 16) & 0xFF);
-    dst[10] = (uint8_t)((ssrc >> 8) & 0xFF);
-    dst[11] = (uint8_t)(ssrc & 0xFF);
 }
 
 static inline bool lark_parse_port(const char *s, size_t len, uint16_t *out)

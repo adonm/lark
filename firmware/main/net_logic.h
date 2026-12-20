@@ -1,17 +1,23 @@
 #pragma once
 
+#include <stdatomic.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
-// Pure reconnect, recording-upload and TTS-ack policy for net_client.c.
+#include "proto.h"
+
+// Pure reconnect, ordered recording-TX ring, TTS-ack, and watchdog policy for net_client.c.
 
 enum {
     NET_BACKOFF_MIN_MS = 1000,
     NET_BACKOFF_MAX_MS = 30000,
     NET_BACKOFF_STEP_AT_MS = 16000,
-    // 50 consecutive 20 ms RTP failures is the audio time a capture may lose
-    // before it is treated as dead rather than merely congested.
-    NET_UPLOAD_FAIL_LIMIT = 50,
+    // Ordered SPSC ring carrying REC_PCM and REC_END strictly FIFO from media
+    // to net_service. 32 slots holds 620 ms of 20 ms PCM plus 1 reserved slot
+    // so REC_END always enqueues cleanly after PCM.
+    NET_REC_RING_CAP = 32,
     // Client-side session liveness watchdogs. Edge pings every 12 s awake and
     // 30 s asleep, so silent half-open links recover in seconds instead of
     // waiting on lwIP TCP_MAXRTX retransmits.
@@ -49,30 +55,106 @@ static inline int net_backoff_delay_ms(const net_backoff_t *backoff)
     return backoff ? backoff->delay_ms : NET_BACKOFF_MIN_MS;
 }
 
-typedef struct {
-    unsigned failures;
-} net_upload_t;
-
 typedef enum {
-    NET_UPLOAD_SENT,      // the datagram reached the socket
-    NET_UPLOAD_DROPPED,   // transient failure: drop this packet, keep recording
-    NET_UPLOAD_CANCELLED, // too many consecutive failures: end the capture
-} net_upload_action_t;
+    NET_REC_SLOT_PCM = 0,
+    NET_REC_SLOT_END = 1,
+} net_rec_slot_kind_t;
 
-static inline void net_upload_init(net_upload_t *upload)
+typedef struct {
+    uint8_t kind;
+    uint8_t cancelled;
+    uint16_t rec_session;
+    uint16_t pcm_bytes;
+    uint32_t session;
+    uint8_t pcm[LARK_REC_PCM_BYTES];
+} net_rec_slot_t;
+
+typedef struct {
+    net_rec_slot_t *slots;
+    uint32_t cap;
+    atomic_uint head; // producer index (monotonic)
+    atomic_uint tail; // consumer index (monotonic)
+} net_rec_ring_t;
+
+static inline bool net_rec_ring_init(net_rec_ring_t *r, net_rec_slot_t *slots, uint32_t cap)
 {
-    if (upload) upload->failures = 0;
+    if (!r || !slots || cap < 2 || (cap & (cap - 1u)) != 0) return false;
+    r->slots = slots;
+    r->cap = cap;
+    atomic_store_explicit(&r->head, 0u, memory_order_relaxed);
+    atomic_store_explicit(&r->tail, 0u, memory_order_relaxed);
+    return true;
 }
 
-static inline net_upload_action_t net_upload_result(net_upload_t *upload, bool sent, unsigned fail_limit)
+static inline uint32_t net_rec_ring_used(const net_rec_ring_t *r)
 {
-    if (!upload) return NET_UPLOAD_CANCELLED;
-    if (sent) {
-        upload->failures = 0;
-        return NET_UPLOAD_SENT;
+    if (!r || !r->slots || !r->cap) return 0;
+    unsigned h = atomic_load_explicit(&r->head, memory_order_acquire);
+    unsigned t = atomic_load_explicit(&r->tail, memory_order_acquire);
+    return (uint32_t)(h - t);
+}
+
+static inline bool net_rec_ring_push_pcm(net_rec_ring_t *r, uint32_t session, uint16_t rec_session,
+                                         const void *pcm, size_t pcm_bytes)
+{
+    if (!r || !r->slots || r->cap < 2 || !session || (pcm_bytes && !pcm) || pcm_bytes > LARK_REC_PCM_BYTES) {
+        return false;
     }
-    ++upload->failures;
-    return upload->failures >= fail_limit ? NET_UPLOAD_CANCELLED : NET_UPLOAD_DROPPED;
+    unsigned h = atomic_load_explicit(&r->head, memory_order_relaxed);
+    unsigned t = atomic_load_explicit(&r->tail, memory_order_acquire);
+    // Reserve 1 slot so REC_END can always enqueue strictly after queued PCM.
+    if ((uint32_t)(h - t) >= r->cap - 1u) return false;
+    net_rec_slot_t *dst = &r->slots[h & (r->cap - 1u)];
+    dst->kind = NET_REC_SLOT_PCM;
+    dst->cancelled = 0;
+    dst->rec_session = rec_session;
+    dst->pcm_bytes = (uint16_t)pcm_bytes;
+    dst->session = session;
+    if (pcm_bytes) memcpy(dst->pcm, pcm, pcm_bytes);
+    atomic_store_explicit(&r->head, h + 1u, memory_order_release);
+    return true;
+}
+
+static inline bool net_rec_ring_push_end(net_rec_ring_t *r, uint32_t session, uint16_t rec_session, bool cancelled)
+{
+    if (!r || !r->slots || r->cap < 2 || !session) return false;
+    unsigned h = atomic_load_explicit(&r->head, memory_order_relaxed);
+    unsigned t = atomic_load_explicit(&r->tail, memory_order_acquire);
+    if ((uint32_t)(h - t) >= r->cap) return false;
+    net_rec_slot_t *dst = &r->slots[h & (r->cap - 1u)];
+    dst->kind = NET_REC_SLOT_END;
+    dst->cancelled = cancelled ? 1u : 0u;
+    dst->rec_session = rec_session;
+    dst->pcm_bytes = 0;
+    dst->session = session;
+    atomic_store_explicit(&r->head, h + 1u, memory_order_release);
+    return true;
+}
+
+static inline const net_rec_slot_t *net_rec_ring_peek(const net_rec_ring_t *r)
+{
+    if (!r || !r->slots || !r->cap) return NULL;
+    unsigned t = atomic_load_explicit(&r->tail, memory_order_relaxed);
+    unsigned h = atomic_load_explicit(&r->head, memory_order_acquire);
+    if (h == t) return NULL;
+    return &r->slots[t & (r->cap - 1u)];
+}
+
+static inline void net_rec_ring_consume(net_rec_ring_t *r)
+{
+    if (!r || !r->slots || !r->cap) return;
+    unsigned t = atomic_load_explicit(&r->tail, memory_order_relaxed);
+    atomic_store_explicit(&r->tail, t + 1u, memory_order_release);
+}
+
+static inline bool net_rec_ring_pop(net_rec_ring_t *r, net_rec_slot_t *out)
+{
+    if (!out) return false;
+    const net_rec_slot_t *slot = net_rec_ring_peek(r);
+    if (!slot) return false;
+    *out = *slot;
+    net_rec_ring_consume(r);
+    return true;
 }
 
 // A single pending acknowledgement: the newest stream replaces an unsent one,

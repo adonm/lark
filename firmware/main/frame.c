@@ -5,11 +5,10 @@
 
 #ifdef ESP_PLATFORM
 #include "esp_heap_caps.h"
-#include "esp_jpeg_dec.h"
 #include "lz4.h"
 #endif
 
-enum { FRAME_SCRATCH_CAP = (FRAME_WIDTH + 16) * (FRAME_HEIGHT + 16) * 2 };
+enum { FRAME_SCRATCH_CAP = FRAME_PIXELS * 2 };
 
 void frame_union(frame_bounds_t *dirty, frame_rect_t r)
 {
@@ -48,13 +47,6 @@ static uint16_t le16(const uint8_t *p)
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
 
-#ifndef ESP_PLATFORM
-static uint16_t be16(const uint8_t *p)
-{
-    return ((uint16_t)p[0] << 8) | (uint16_t)p[1];
-}
-#endif
-
 static uint8_t *frame_scratch(size_t needed)
 {
     if (needed > FRAME_SCRATCH_CAP) return NULL;
@@ -73,32 +65,8 @@ static uint8_t *frame_scratch(size_t needed)
 #endif
 }
 
-static bool decode_rle(uint16_t *out, const uint8_t *p, size_t len, size_t pixels)
-{
-    size_t pos = 0;
-    while (pos < pixels && len) {
-        uint8_t tag = *p++;
-        --len;
-        size_t run = (tag & 0x7f) + 1;
-        size_t bytes = (tag & 0x80) ? 2 : run * 2;
-        if (run > pixels - pos || bytes > len) return false;
-        if (tag & 0x80) {
-            uint16_t pixel;
-            // Copy the representation, not a numeric RGB565 value.
-            memcpy(&pixel, p, 2);
-            for (size_t i = 0; i < run; ++i) out[pos++] = pixel;
-        } else {
-            memcpy(out + pos, p, bytes);
-            pos += run;
-        }
-        p += bytes;
-        len -= bytes;
-    }
-    return pos == pixels && len == 0;
-}
-
 #ifndef ESP_PLATFORM
-// Host-only test doubles for the vendor decoders used on device; see frame.h.
+// Host-only test double for espressif/lz4 used on device; see frame.h.
 static int lz4_block_decode(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap)
 {
     const uint8_t *ip = src, *iend = src + src_len;
@@ -140,44 +108,6 @@ static int lz4_block_decode(const uint8_t *src, size_t src_len, uint8_t *dst, si
     }
     return (int)(op - dst);
 }
-
-static bool jpeg_valid(const uint8_t *src, size_t len, uint16_t w, uint16_t h)
-{
-    if (len < 4 || src[0] != 0xff || src[1] != 0xd8 || src[len - 2] != 0xff || src[len - 1] != 0xd9) {
-        return false;
-    }
-    bool has_sof0 = false, has_sos = false;
-    size_t pos = 2;
-    while (pos < len) {
-        if (src[pos] != 0xff) return false;
-        while (pos < len && src[pos] == 0xff) ++pos;
-        if (pos >= len) return false;
-        uint8_t marker = src[pos++];
-        if (marker == 0xd9) {
-            return has_sof0 && has_sos && pos == len;
-        }
-        if (marker == 0x00 || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
-            continue;
-        }
-        if (pos + 2 > len) return false;
-        uint16_t seg_len = be16(src + pos);
-        if (seg_len < 2 || pos + seg_len > len) return false;
-        if (marker == 0xc0) { // SOF0 Baseline DCT
-            if (seg_len < 7 || src[pos + 2] == 0) return false;
-            uint16_t jh = be16(src + pos + 3);
-            uint16_t jw = be16(src + pos + 5);
-            if (jw != w || jh != h) return false;
-            has_sof0 = true;
-        } else if (marker == 0xc2) { // SOF2 Progressive DCT not supported by esp_new_jpeg
-            return false;
-        } else if (marker == 0xda) { // SOS: scan entropy data until EOI
-            has_sos = true;
-            return has_sof0;
-        }
-        pos += seg_len;
-    }
-    return false;
-}
 #endif
 
 static const uint8_t *decode_lz4(const uint8_t *payload, size_t len, frame_rect_t r)
@@ -195,73 +125,24 @@ static const uint8_t *decode_lz4(const uint8_t *payload, size_t len, frame_rect_
     return dec == (int)expected ? dst : NULL;
 }
 
-static bool decode_jpeg(const uint8_t *payload, size_t len, frame_rect_t r, const uint8_t **out_pixels)
-{
-#ifdef ESP_PLATFORM
-    if (len < 4 || len > (size_t)INT_MAX || payload[0] != 0xff || payload[1] != 0xd8) return false;
-    static jpeg_dec_handle_t jpeg_dec;
-    if (!jpeg_dec) {
-        jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
-        config.output_type = JPEG_PIXEL_FORMAT_RGB565_BE;
-        if (jpeg_dec_open(&config, &jpeg_dec) != JPEG_ERR_OK) {
-            jpeg_dec = NULL;
-            return false;
-        }
-    }
-    jpeg_dec_io_t io = { .inbuf = (uint8_t *)payload, .inbuf_len = (int)len };
-    jpeg_dec_header_info_t info = { 0 };
-    int outbuf_len = 0;
-    size_t min_bytes = (size_t)r.w * (size_t)r.h * 2;
-    if (jpeg_dec_parse_header(jpeg_dec, &io, &info) != JPEG_ERR_OK ||
-        info.width != r.w || info.height != r.h ||
-        jpeg_dec_get_outbuf_len(jpeg_dec, &outbuf_len) != JPEG_ERR_OK ||
-        outbuf_len <= 0 || (size_t)outbuf_len < min_bytes) {
-        goto fail;
-    }
-    uint8_t *out = frame_scratch((size_t)outbuf_len);
-    if (!out) goto fail;
-    io.outbuf = out;
-    io.out_size = outbuf_len;
-    if (jpeg_dec_process(jpeg_dec, &io) != JPEG_ERR_OK) goto fail;
-    *out_pixels = out;
-    return true;
-fail:
-    jpeg_dec_close(jpeg_dec);
-    jpeg_dec = NULL;
-    return false;
-#else
-    *out_pixels = NULL;
-    return jpeg_valid(payload, len, r.w, r.h);
-#endif
-}
-
 bool frame_decode(const uint8_t *data, size_t len, frame_decoded_t *out)
 {
-    if (!data || !out || len < FRAME_HEADER_SIZE || data[0] != FRAME_TAG) return false;
+    if (!data || !out || len < FRAME_HEADER_SIZE) return false;
     frame_rect_t r = {
-        .x = le16(data + 1), .y = le16(data + 3), .w = le16(data + 5),
-        .h = le16(data + 7), .rev_lo = le16(data + 10),
+        .x = le16(data + 0), .y = le16(data + 2), .w = le16(data + 4),
+        .h = le16(data + 6), .rev_lo = le16(data + 8),
     };
     if (!r.w || !r.h || r.x + r.w > FRAME_WIDTH || r.y + r.h > FRAME_HEIGHT) return false;
     const uint8_t *payload = data + FRAME_HEADER_SIZE;
     len -= FRAME_HEADER_SIZE;
     size_t pixels = (size_t)r.w * r.h;
     const uint8_t *decoded = NULL;
-    switch (data[9]) {
-    case FRAME_CODEC_RAW:
+    switch (data[10]) {
+    case LARK_CODEC_RAW:
         if (len != pixels * 2) return false;
         decoded = payload;
         break;
-    case FRAME_CODEC_RLE565: {
-        uint8_t *scratch = frame_scratch(pixels * 2);
-        if (!scratch || !decode_rle((uint16_t *)scratch, payload, len, pixels)) return false;
-        decoded = scratch;
-        break;
-    }
-    case FRAME_CODEC_JPEG:
-        if (!decode_jpeg(payload, len, r, &decoded)) return false;
-        break;
-    case FRAME_CODEC_LZ4:
+    case LARK_CODEC_LZ4:
         decoded = decode_lz4(payload, len, r);
         if (!decoded) return false;
         break;

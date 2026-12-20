@@ -1,26 +1,23 @@
-// Voice turns: sessions, speculation, speech playback, music and song
-// identification. Everything here mutates the terminal state passed in; the
+// Voice turns: sessions, speculation, speech playback, zero-LLM intercom, and
+// procedural audio. Everything here mutates the terminal state passed in; the
 // router owns lifecycle and screens.
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type {
-  EdgeCaptureDone,
-  EdgeCommit,
-  EdgePlayback,
-  EdgeSpeculate,
+  AmbientSpec,
+  PlaybackDoneEvent,
   TuneNote,
-} from "./edge_client.ts";
-import type { Companion } from "./db.ts";
+  TurnCommitEvent,
+  TurnSpeculateEvent,
+} from "./edge/types.ts";
+import type { Companion, LarkDb } from "./db.ts";
 import type { DcPeerTurn } from "./deltachat.ts";
 import type { TurnBrain } from "./router.ts";
-import type { SongMatch } from "./song_id.ts";
 import {
   NOT_CAUGHT_LINE,
   abortTerminal,
   formatRemaining,
   sortedActiveTimers,
   type BaseRouterContext,
+  type LiveStatus,
   type TerminalState,
 } from "./router_internal.ts";
 import { DEFAULT_VOICE } from "./router_ui.ts";
@@ -34,15 +31,113 @@ export const REPLY_CONTEXT_MS = 60_000;
 
 export interface VoiceContext extends BaseRouterContext {
   brain: TurnBrain;
-  identifySong: ((wavPath: string) => Promise<SongMatch>) | undefined;
   terminal: (terminalId: string) => TerminalState | undefined;
   onlineTerminals: (companionId?: string) => TerminalState[];
   closed: () => boolean;
-  renderHome: (state: TerminalState, status: string, caption?: string) => Promise<void>;
-  spokenStoryChoice: (state: TerminalState, transcript: string) => Promise<boolean>;
-  speakStoryPassage?: (state: TerminalState) => Promise<void>;
+  renderHome: (state: TerminalState, status: LiveStatus, caption?: string) => Promise<void>;
   setVolume?: (terminalId: string, level: number) => void;
   nextStream: () => number;
+}
+
+export interface IntercomRequest {
+  fromLabel: string;
+  fromCompanionId?: string;
+  target: string;
+  message: string;
+}
+
+export interface IntercomResult {
+  count: number;
+  companions: string[];
+  terminals: string[];
+  targetLabel: string;
+  matched: boolean;
+}
+
+export interface TargetResolveOptions {
+  excludeCompanionId?: string;
+  onlineCompanionIds?: ReadonlySet<string>;
+}
+
+function normalizeTargetName(raw: string): string {
+  return raw.normalize("NFC").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function pickBestCompanion(
+  matches: readonly Companion[],
+  options?: TargetResolveOptions,
+): Companion | undefined {
+  if (matches.length === 0) return undefined;
+  if (matches.length === 1) return matches[0];
+  let candidates = [...matches];
+  if (options?.excludeCompanionId !== undefined) {
+    const excluded = options.excludeCompanionId.toLowerCase();
+    const nonSelf = candidates.filter((c) => c.id.toLowerCase() !== excluded);
+    if (nonSelf.length === 1) return nonSelf[0];
+    if (nonSelf.length > 1) candidates = nonSelf;
+  }
+  if (options?.onlineCompanionIds !== undefined) {
+    const online = candidates.filter((c) => options.onlineCompanionIds!.has(c.id));
+    if (online.length === 1) return online[0];
+    if (online.length > 1) candidates = online;
+  }
+  return undefined;
+}
+
+/**
+ * Resolve a companion by ID, display name, or primary user (owner) name
+ * (case-insensitive, Unicode-aware, multi-word safe). Falls back to an
+ * unambiguous first-name match on `ownerName`, preferring non-self and online
+ * companions when preferences are provided.
+ */
+export function resolveCompanionTarget(
+  db: Pick<LarkDb, "listCompanions">,
+  raw: string,
+  options?: TargetResolveOptions,
+): Companion | undefined {
+  const query = normalizeTargetName(raw);
+  if (query === "") return undefined;
+  const all = db.listCompanions();
+  const byId = all.find((c) => c.id.toLowerCase() === query);
+  if (byId !== undefined) return byId;
+  const byName = all.filter((c) => normalizeTargetName(c.name) === query);
+  if (byName.length > 0) {
+    const picked = pickBestCompanion(byName, options);
+    if (picked !== undefined) return picked;
+  }
+  const byOwner = all.filter((c) => c.ownerName.trim() !== "" && normalizeTargetName(c.ownerName) === query);
+  if (byOwner.length > 0) {
+    const picked = pickBestCompanion(byOwner, options);
+    if (picked !== undefined) return picked;
+  }
+  const firstWordMatches = all.filter((c) => {
+    const first = normalizeTargetName(c.ownerName).split(" ")[0] ?? "";
+    return first !== "" && first === query;
+  });
+  return pickBestCompanion(firstWordMatches, options);
+}
+
+function clearDrawer(ctx: Pick<VoiceContext, "edge">, state: TerminalState): void {
+  if (state.drawer === "") return;
+  if (state.drawer === "pair") ctx.edge.power(state.id, state.previousBrightness);
+  state.drawer = "";
+  state.drawerReturn = undefined;
+}
+
+function knownIntercomTargets(db: Pick<LarkDb, "listCompanions">): string[] {
+  const targets: string[] = [];
+  for (const c of db.listCompanions()) {
+    targets.push(c.id);
+    const name = c.name.trim();
+    if (name !== "") targets.push(name);
+    const owner = c.ownerName.trim();
+    if (owner !== "") {
+      targets.push(owner);
+      const first = owner.split(/\s+/)[0] ?? "";
+      if (first !== "" && first !== owner) targets.push(first);
+    }
+  }
+  return targets;
 }
 
 function recordMessage(
@@ -54,6 +149,8 @@ function recordMessage(
     sender: string;
     text: string;
     channel?: "in_person" | "deltachat";
+    source?: string;
+    cardTitle?: string;
     tsMs?: number;
     peer?: string;
   },
@@ -65,9 +162,9 @@ function recordMessage(
     role: msg.role,
     sender: msg.sender,
     text: msg.text,
-    source: channel === "deltachat" ? "deltachat" : "voice",
+    source: msg.source ?? (channel === "deltachat" ? "deltachat" : "voice"),
     channel,
-    cardTitle: "",
+    cardTitle: msg.cardTitle ?? "",
     tsMs: msg.tsMs ?? ctx.now(),
     peer: msg.peer ?? "",
   });
@@ -77,9 +174,7 @@ function isSessionNotFound(error: unknown): boolean {
   return /session not found/i.test(errMessage(error));
 }
 
-/**
- * Keep values inside the single-line `[state: ...]` footer.
- */
+/** Keep values inside the single-line `[state: ...]` footer. */
 function stateValue(value: string): string {
   return value.replace(/]/g, ")").replace(/\s+/g, " ").trim();
 }
@@ -105,7 +200,7 @@ function terminalParts(ctx: Pick<VoiceContext, "db">, state: TerminalState | und
     } else {
       parts.push("battery: USB");
     }
-  } else if (battery !== undefined) {
+  } else if (battery !== undefined && battery >= 0) {
     parts.push(`battery: ${battery}%${state.telemetry?.charging ? " charging" : ""}`);
   }
   return parts;
@@ -117,7 +212,7 @@ export interface TurnPrompt {
   companion: Companion;
   /** Live terminal whose volume and battery belong to this turn. */
   state?: TerminalState;
-  /** Header after "Speaker: "; defaults to an unknown in-person speaker. */
+  /** Header after "Speaker: "; defaults to the primary user or unknown in-person speaker. */
   speaker?: string;
   /** Timer event header; takes precedence over speaker. */
   event?: string;
@@ -128,18 +223,22 @@ export interface TurnPrompt {
 /** The `Speaker:`/`Event:` header, raw text, and live `[state: ...]` footer. */
 export function formatTurnPrompt(ctx: Pick<VoiceContext, "db" | "now">, turn: TurnPrompt): string {
   const clock = clockParts(ctx.now());
+  const owner = turn.companion.ownerName.trim();
   let header: string;
   if (turn.event !== undefined) {
     header = `Event: ${turn.event}`;
   } else {
     const reply = turn.replyTo === undefined ? "" : `, replying to ${turn.replyTo} (Delta Chat)`;
-    header = `Speaker: ${turn.speaker ?? "in person (name unknown)"}${reply}`;
+    const defaultSpeaker =
+      owner !== "" ? `in person (likely ${stateValue(owner)}, your primary user)` : "in person (name unknown)";
+    header = `Speaker: ${turn.speaker ?? defaultSpeaker}${reply}`;
   }
   const parts = [
     `now: ${clock.weekdayShort} ${clock.date} ${clock.time} (${clock.timezone})`,
     `form: ${stateValue(turn.companion.form === "" ? "none" : turn.companion.form)}`,
     `voice: ${stateValue(turn.companion.voice === "" ? DEFAULT_VOICE : turn.companion.voice)}`,
   ];
+  if (owner !== "") parts.push(`owner: ${stateValue(owner)}`);
   if (!turn.companion.configured) parts.push("setup: pending");
   parts.push(...terminalParts(ctx, turn.state));
   parts.push(`timers: ${timerSummary(ctx, turn.companion.id)}`);
@@ -153,7 +252,12 @@ async function sessionFor(ctx: VoiceContext, companionId: string): Promise<strin
   if (stored !== undefined) return stored.sessionId;
   const companion = ctx.db.getCompanion(companionId);
   if (companion === undefined) return Promise.reject(new Error(`companion ${companionId} not found`));
-  return ctx.brain.createSession({ id: companion.id, name: companion.name, personality: companion.personality });
+  return ctx.brain.createSession({
+    id: companion.id,
+    name: companion.name,
+    personality: companion.personality,
+    ownerName: companion.ownerName,
+  });
 }
 
 export async function runTurn(
@@ -176,18 +280,119 @@ export async function runTurn(
   }
 }
 
-export async function speculate(ctx: VoiceContext, event: EdgeSpeculate): Promise<void> {
+/**
+ * Zero-LLM Phonon-TTS intercom delivery. Speaks `"${fromLabel} says: ${message}"`
+ * on each target terminal in the target companion's voice preceded by the
+ * intercom chime. Never invokes OpenCode.
+ */
+export async function deliverIntercom(
+  ctx: VoiceContext,
+  req: IntercomRequest,
+): Promise<IntercomResult> {
+  const clean = sanitizeSpeech(req.message);
+  const rawTarget = req.target.trim();
+  const lowerTarget = rawTarget.toLowerCase();
+  const isAll = lowerTarget === "all" || lowerTarget === "everyone" || lowerTarget === "all rooms";
+
+  if (clean === "") {
+    return { count: 0, companions: [], terminals: [], targetLabel: isAll ? "all rooms" : rawTarget, matched: isAll };
+  }
+
+  let recipients: TerminalState[];
+  let targetLabel: string;
+  if (isAll) {
+    targetLabel = "all rooms";
+    const fromId = req.fromCompanionId?.toLowerCase();
+    recipients = ctx.onlineTerminals().filter((state) => fromId === undefined || state.companionId !== fromId);
+  } else {
+    const onlineCompanionIds = new Set(ctx.onlineTerminals().map((state) => state.companionId));
+    const dest = resolveCompanionTarget(ctx.db, rawTarget, {
+      ...(req.fromCompanionId === undefined ? {} : { excludeCompanionId: req.fromCompanionId }),
+      onlineCompanionIds,
+    });
+    if (dest === undefined) {
+      return { count: 0, companions: [], terminals: [], targetLabel: rawTarget, matched: false };
+    }
+    targetLabel = dest.ownerName.trim() !== "" ? dest.ownerName.trim() : dest.name;
+    recipients = ctx.onlineTerminals(dest.id);
+  }
+
+  const fromLabel = req.fromLabel.trim();
+  const spoken = fromLabel === "" ? clean : `${fromLabel} says: ${clean}`;
+  const caption = fromLabel === "" ? "Intercom" : `From ${fromLabel}`;
+  const seenTerminals = new Set<string>();
+  const deliveredTerminals: string[] = [];
+  const deliveredCompanions: string[] = [];
+  const seenCompanions = new Set<string>();
+
+  for (const state of recipients) {
+    if (seenTerminals.has(state.id)) continue;
+    seenTerminals.add(state.id);
+    if (state.recording) continue;
+
+    const targetCompanion = ctx.db.getCompanion(state.companionId);
+    const voiceId = targetCompanion?.voice === "" ? DEFAULT_VOICE : targetCompanion?.voice ?? DEFAULT_VOICE;
+    const streamId = ctx.nextStream();
+
+    ctx.edge.stopAudio(state.id);
+    clearDrawer(ctx, state);
+    const stream = new SpeechStream(ctx.edge, state.id, voiceId, streamId);
+    state.audio = "intercom";
+    state.audioStreamId = streamId;
+    state.speaking = true;
+    state.caption = caption;
+    ctx.notify();
+
+    stream.push(spoken);
+    await stream.end();
+    if (state.audioStreamId === streamId && state.speaking) {
+      ctx.edge.chime(state.id, "intercom");
+      await ctx.renderHome(state, "speaking", state.caption);
+    }
+
+    const ts = ctx.now();
+    recordMessage(ctx, {
+      id: `intercom:${state.id}:${ts}:${streamId}`,
+      companionId: state.companionId,
+      role: "user",
+      sender: fromLabel === "" ? "Intercom" : fromLabel,
+      text: clean,
+      channel: "in_person",
+      source: "intercom",
+      cardTitle: "Intercom",
+      tsMs: ts,
+    });
+
+    deliveredTerminals.push(state.id);
+    if (!seenCompanions.has(state.companionId)) {
+      seenCompanions.add(state.companionId);
+      deliveredCompanions.push(state.companionId);
+    }
+  }
+
+  if (deliveredTerminals.length > 0) ctx.notify();
+  ctx.log(`intercom from=${fromLabel || "system"} target=${rawTarget} delivered=${deliveredTerminals.length}`);
+  return {
+    count: deliveredTerminals.length,
+    companions: deliveredCompanions,
+    terminals: deliveredTerminals,
+    targetLabel,
+    matched: true,
+  };
+}
+
+export async function speculate(ctx: VoiceContext, event: TurnSpeculateEvent): Promise<void> {
   const state = ctx.terminal(event.terminal_id);
   if (state === undefined) return;
   // Every event invalidates earlier guesses, including ones still waiting for
   // a session; only the newest may start after the await.
   const seq = ++state.specSeq;
   const transcript = event.transcript.trim();
-  if (state.busy || state.drawer === "story-reader" || transcript === "") return;
+  if (state.busy || state.intercomTarget !== undefined || transcript === "") return;
   const companion = ctx.db.getCompanion(state.companionId);
   if (companion === undefined) return;
   const sessionID = await sessionFor(ctx, state.companionId);
-  if (state.specSeq !== seq || state.busy || ctx.closed()) return;
+  if (state.specSeq !== seq || state.busy || state.intercomTarget !== undefined || ctx.closed()) return;
   state.speculation?.handle.abort();
   const capture = new DeltaCapture();
   const text = formatTurnPrompt(ctx, {
@@ -203,7 +408,54 @@ export async function speculate(ctx: VoiceContext, event: EdgeSpeculate): Promis
   void handle.result.catch(() => undefined);
 }
 
-export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void> {
+async function finishIntercomTurn(
+  ctx: VoiceContext,
+  state: TerminalState,
+  companion: Companion,
+  target: string,
+  message: string,
+): Promise<void> {
+  const fromLabel = companion.ownerName.trim() !== "" ? companion.ownerName.trim() : companion.name;
+  const result = await deliverIntercom(ctx, {
+    fromLabel,
+    fromCompanionId: companion.id,
+    target,
+    message,
+  });
+  const label = target === "all" ? "all rooms" : result.targetLabel;
+  const confirmation =
+    result.count > 0
+      ? `Sent to ${label}.`
+      : target === "all"
+        ? "No other rooms are online right now."
+        : `${label} isn't online right now.`;
+  await speakPhrase(ctx, state.id, confirmation);
+  const userTs = ctx.now();
+  const sender = companion.ownerName.trim() || "Someone";
+  recordMessage(ctx, {
+    id: `turn:${state.id}:${userTs}:user`,
+    companionId: state.companionId,
+    role: "user",
+    sender,
+    text: `[Intercom to ${label}] ${message}`,
+    source: "intercom",
+    cardTitle: "Intercom",
+    tsMs: userTs,
+  });
+  const replyTs = Math.max(ctx.now(), userTs + 1);
+  recordMessage(ctx, {
+    id: `turn:${state.id}:${replyTs}:reply`,
+    companionId: state.companionId,
+    role: "assistant",
+    sender: companion.name,
+    text: confirmation,
+    source: "intercom",
+    cardTitle: "Intercom",
+    tsMs: replyTs,
+  });
+}
+
+export async function commit(ctx: VoiceContext, event: TurnCommitEvent): Promise<void> {
   const state = ctx.terminal(event.terminal_id);
   if (state === undefined || ctx.closed() || state.busy) return;
   // A commit supersedes every speculation that has not started yet.
@@ -213,47 +465,59 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
   state.recording = false;
   ctx.notify();
 
-  // Story reader handles spoken choices plus read-aloud / silent toggles.
-  if (state.drawer === "story-reader") {
-    if (state.story !== undefined && /\b(read aloud|read it to me|read this|read to me)\b/i.test(event.transcript)) {
-      state.story.readAloud = true;
-      await ctx.speakStoryPassage?.(state);
-      return;
-    }
-    if (state.story !== undefined && /\b(read silently|silent mode|quiet mode|mute story)\b/i.test(event.transcript)) {
-      state.story.readAloud = false;
-      await ctx.edge.stopAudio(state.id).catch(() => undefined);
-      return;
-    }
-    const advanced = await ctx.spokenStoryChoice(state, event.transcript);
-    if (advanced) return;
-    if (/\b(stop|menu|home)\b/i.test(event.transcript)) {
-      if (state.story?.readAloud) {
-        await ctx.edge.stopAudio(state.id).catch(() => undefined);
-      }
-      state.story = undefined;
-      state.drawer = "";
+  const transcript = event.transcript.trim();
+
+  // Entry 1: 1-tap Screen Intercom — skip OpenCode completely.
+  if (state.intercomTarget !== undefined) {
+    const target = state.intercomTarget;
+    state.intercomTarget = undefined;
+    const speculation = state.speculation;
+    state.speculation = undefined;
+    speculation?.handle.abort();
+    if (transcript === "" || /^\[silent\]$/i.test(transcript)) {
       await ctx.renderHome(state, "idle");
+      ctx.notify();
+      return;
     }
+    await finishIntercomTurn(ctx, state, companion, target, transcript);
     return;
   }
 
-  const transcript = event.transcript.trim();
   if (transcript === "" || /^\[silent\]$/i.test(transcript)) {
     await ctx.renderHome(state, "idle");
     ctx.notify();
     return;
   }
 
-  // Zero-LLM local fast-path for unambiguous device, clock, and timer commands
-  // when not replying to an armed Delta Chat message.
+  const sender = companion.ownerName.trim() || "Someone";
+
+  // Zero-LLM local fast-path for unambiguous device, clock, timer, and
+  // intercom commands when not replying to an armed Delta Chat message.
   const armedReply = state.reply !== undefined && ctx.now() <= state.reply.armedUntil;
   if (!armedReply) {
-    const fast = matchFastPath(transcript);
+    let fast = matchFastPath(transcript, { intercomTargets: knownIntercomTargets(ctx.db) });
+    if (fast !== undefined && fast.kind === "intercom" && fast.target !== "all") {
+      const onlineCompanionIds = new Set(ctx.onlineTerminals().map((t) => t.companionId));
+      const resolved = resolveCompanionTarget(ctx.db, fast.target, {
+        excludeCompanionId: companion.id,
+        onlineCompanionIds,
+      });
+      if (resolved === undefined || resolved.id === companion.id) {
+        // Unknown target or self-reference: pass through to OpenCode.
+        fast = undefined;
+      } else {
+        fast = { kind: "intercom", target: resolved.id, message: fast.message };
+      }
+    }
     if (fast !== undefined) {
       const speculation = state.speculation;
       state.speculation = undefined;
       speculation?.handle.abort();
+      if (fast.kind === "intercom") {
+        ctx.log(`turn.fastpath companion=${state.companionId} kind=intercom target=${fast.target}`);
+        await finishIntercomTurn(ctx, state, companion, fast.target, fast.message);
+        return;
+      }
       let replyText = "";
       switch (fast.kind) {
         case "time":
@@ -295,27 +559,31 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
           break;
         }
         case "sleep":
+          ctx.log(`turn.fastpath companion=${state.companionId} kind=sleep`);
+          ctx.edge.chime(state.id, "cancel");
           ctx.edge.power(state.id, 0);
-          replyText = "Goodnight.";
-          break;
+          ctx.notify();
+          return;
         case "wake":
           ctx.edge.power(state.id, state.previousBrightness || 85);
           replyText = "I'm awake.";
           break;
         case "stop":
-          await ctx.edge.stopAudio(state.id).catch(() => undefined);
+          ctx.edge.stopAudio(state.id);
           await ctx.renderHome(state, "idle");
           ctx.notify();
           return;
       }
       ctx.log(`turn.fastpath companion=${state.companionId} kind=${fast.kind}`);
       await speakPhrase(ctx, state.id, replyText);
-      const ts = ctx.now();
-      recordMessage(ctx, { id: `turn:${state.id}:${ts}:user`, companionId: state.companionId, role: "user", sender: "Someone", text: transcript, tsMs: ts });
-      recordMessage(ctx, { id: `turn:${state.id}:${ts}:reply`, companionId: state.companionId, role: "assistant", sender: companion.name, text: replyText, tsMs: ts });
+      const userTs = ctx.now();
+      const replyTs = Math.max(ctx.now(), userTs + 1);
+      recordMessage(ctx, { id: `turn:${state.id}:${userTs}:user`, companionId: state.companionId, role: "user", sender, text: transcript, tsMs: userTs });
+      recordMessage(ctx, { id: `turn:${state.id}:${replyTs}:reply`, companionId: state.companionId, role: "assistant", sender: companion.name, text: replyText, tsMs: replyTs });
       return;
     }
   }
+
   const prompt = formatTurnPrompt(ctx, {
     text: transcript,
     companion,
@@ -358,10 +626,8 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
     let full = "";
     let turnResult: TurnResult | undefined;
     let usedSpeculation = false;
-    const resetSpeech = async (): Promise<void> => {
-      if (speech?.started) {
-        await ctx.edge.stopAudio(state.id).catch(() => undefined);
-      }
+    const resetSpeech = (): void => {
+      if (speech?.started) ctx.edge.stopAudio(state.id);
       streamId = ctx.nextStream();
       speech = new SpeechStream(ctx.edge, state.id, voiceId, streamId);
       capture = new DeltaCapture();
@@ -390,7 +656,7 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
             // rebinds, any other failure just runs fresh once.
             if (isSessionNotFound(error)) ctx.db.deleteSession(state.companionId);
             else ctx.log(`turn: ${errMessage(error)}`);
-            await resetSpeech();
+            resetSpeech();
             try {
               full = await freshTurn();
             } catch (retryError) {
@@ -401,7 +667,7 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
         if (speculated && full.trim() === "" && !/\[silent\]/i.test(full) && !controller.signal.aborted) {
           ctx.log("turn: speculative reply was empty; running the turn again");
           usedSpeculation = false;
-          await resetSpeech();
+          resetSpeech();
           try {
             full = await freshTurn();
           } catch (error) {
@@ -416,7 +682,7 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
     }
 
     if (controller.signal.aborted || ctx.closed()) {
-      if (speech.started) await ctx.edge.stopAudio(state.id).catch(() => undefined);
+      if (speech.started) ctx.edge.stopAudio(state.id);
       if (state.audioStreamId === streamId) state.audioStreamId = undefined;
       return;
     }
@@ -442,16 +708,18 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
     }
     await speech.end();
     if (controller.signal.aborted || ctx.closed()) {
-      if (speech.started) await ctx.edge.stopAudio(state.id).catch(() => undefined);
+      if (speech.started) ctx.edge.stopAudio(state.id);
       if (state.audioStreamId === streamId) state.audioStreamId = undefined;
       return;
     }
+    const userTs = ctx.now();
     recordMessage(ctx, {
-      id: `turn:${state.id}:${ctx.now()}:user`,
+      id: `turn:${state.id}:${userTs}:user`,
       companionId: state.companionId,
       role: "user",
-      sender: "Someone",
+      sender,
       text: transcript,
+      tsMs: userTs,
     });
     if (spoken === "") {
       if (state.audioStreamId === streamId) state.audioStreamId = undefined;
@@ -461,12 +729,14 @@ export async function commit(ctx: VoiceContext, event: EdgeCommit): Promise<void
       return;
     }
 
+    const replyTs = Math.max(ctx.now(), userTs + 1);
     recordMessage(ctx, {
-      id: `turn:${state.id}:${ctx.now()}:reply`,
+      id: `turn:${state.id}:${replyTs}:reply`,
       companionId: state.companionId,
       role: "assistant",
       sender: companion.name,
       text: full,
+      tsMs: replyTs,
     });
     // Only render "speaking" if playback.done has not already settled this stream.
     if (state.audioStreamId === streamId && state.speaking) {
@@ -508,12 +778,10 @@ async function routeReply(ctx: VoiceContext, state: TerminalState, text: string)
   }
 }
 
-export async function playbackDone(ctx: VoiceContext, event: EdgePlayback): Promise<void> {
+export async function playbackDone(ctx: VoiceContext, event: PlaybackDoneEvent): Promise<void> {
   const state = ctx.terminal(event.terminal_id);
   if (state === undefined) return;
-  // Identify has no playback stream; a stale stop event must not close the
-  // song-identify screen. A replaced metronome/tune stream is likewise ignored.
-  if (state.audio === "identify") return;
+  // A replaced metronome/tune/speech stream must not settle the newer one.
   if (state.audioStreamId !== undefined && event.stream_id !== state.audioStreamId) return;
   state.audio = undefined;
   state.audioStreamId = undefined;
@@ -533,6 +801,16 @@ export async function playbackDone(ctx: VoiceContext, event: EdgePlayback): Prom
   }
   await ctx.renderHome(state, "idle");
   ctx.notify();
+}
+
+export async function notCaught(ctx: VoiceContext, terminalId: string): Promise<void> {
+  const state = ctx.terminal(terminalId);
+  if (state === undefined || ctx.closed()) return;
+  abortTerminal(state, "not_caught");
+  state.busy = false;
+  state.recording = false;
+  ctx.notify();
+  await speakPhrase(ctx, terminalId, NOT_CAUGHT_LINE);
 }
 
 export async function cancel(ctx: VoiceContext, terminalId: string, reason: string): Promise<void> {
@@ -567,30 +845,27 @@ async function startAudio(
   state: TerminalState,
   kind: "metronome" | "tune" | "ambient",
   caption: string,
-  start: () => Promise<number>,
+  start: (streamId: number) => number,
   onStarted?: () => void,
 ): Promise<number> {
-  state.identifyAbort?.abort();
-  state.identifyAbort = undefined;
-  if (state.audio === "identify") await ctx.edge.captureStop(state.id).catch(() => undefined);
-  await ctx.edge.stopAudio(state.id);
-  const pendingStreamId = -ctx.nextStream();
+  ctx.edge.stopAudio(state.id);
+  const streamId = ctx.nextStream();
   state.audio = kind;
-  state.audioStreamId = pendingStreamId;
+  state.audioStreamId = streamId;
   state.speaking = true;
   state.recording = false;
-  state.drawer = "";
-  state.story = undefined;
+  clearDrawer(ctx, state);
+  state.intercomTarget = undefined;
   await ctx.renderHome(state, "speaking", caption);
-  const streamId = await start();
-  if (state.audioStreamId === pendingStreamId) {
-    state.audioStreamId = streamId;
+  const assigned = start(streamId);
+  if (state.audioStreamId === streamId) {
+    state.audioStreamId = assigned;
     onStarted?.();
   } else {
-    await ctx.edge.stopAudio(state.id).catch(() => undefined);
+    ctx.edge.stopAudio(state.id);
   }
   ctx.notify();
-  return streamId;
+  return assigned;
 }
 
 export async function audioMetronome(
@@ -602,8 +877,8 @@ export async function audioMetronome(
 ): Promise<Record<string, unknown>> {
   const state = audioTerminal(ctx, companionId);
   const caption = `Metronome · ${bpm} BPM (${beats}/4)`;
-  const streamId = await startAudio(ctx, state, "metronome", caption, () =>
-    ctx.edge.metronome(state.id, bpm, beats, durationS),
+  const streamId = await startAudio(ctx, state, "metronome", caption, (id) =>
+    ctx.edge.metronome(state.id, { bpm, beats, durationS }, id),
   );
   return { terminal_id: state.id, caption, bpm, beats, duration_s: durationS, stream_id: streamId };
 }
@@ -617,11 +892,13 @@ export async function audioTune(
   title?: string,
 ): Promise<Record<string, unknown>> {
   const state = audioTerminal(ctx, companionId);
-  const caption = title === undefined || title === "" ? `Tune · ${style}` : `Tune · ${title} (${style})`;
-  const streamId = await startAudio(ctx, state, "tune", caption, () =>
-    ctx.edge.playTune(state.id, tempo, style, notes),
+  const resolvedStyle: "hum" | "chime" | "pluck" =
+    style === "chime" || style === "pluck" ? style : "hum";
+  const caption = title === undefined || title === "" ? `Tune · ${resolvedStyle}` : `Tune · ${title} (${resolvedStyle})`;
+  const streamId = await startAudio(ctx, state, "tune", caption, (id) =>
+    ctx.edge.playTune(state.id, notes, tempo, resolvedStyle, id),
   );
-  return { terminal_id: state.id, caption, tempo, style, notes: notes.length, stream_id: streamId };
+  return { terminal_id: state.id, caption, tempo, style: resolvedStyle, notes: notes.length, stream_id: streamId };
 }
 
 export async function audioAmbient(
@@ -632,7 +909,7 @@ export async function audioAmbient(
   sleepDim = false,
 ): Promise<Record<string, unknown>> {
   const state = audioTerminal(ctx, companionId);
-  if (ctx.edge.ambient === undefined) throw new Error("ambient soundscapes are unavailable");
+  const resolvedKind = kind as AmbientSpec["kind"];
   const label = kind.charAt(0).toUpperCase() + kind.slice(1);
   const mins = Math.max(1, Math.round(durationS / 60));
   const caption = durationS >= 60 ? `${label} · ${mins}m` : `${label} · ${durationS}s`;
@@ -641,7 +918,7 @@ export async function audioAmbient(
     state,
     "ambient",
     caption,
-    () => ctx.edge.ambient!(state.id, kind, durationS),
+    (id) => ctx.edge.ambient(state.id, { kind: resolvedKind, durationS }, id),
     sleepDim ? () => ctx.edge.power(state.id, 0) : undefined,
   );
   return { terminal_id: state.id, caption, kind, duration_s: durationS, sleep_dim: sleepDim, stream_id: streamId };
@@ -652,130 +929,18 @@ export async function broadcast(
   ctx: VoiceContext,
   text: string,
 ): Promise<{ count: number; companions: string[] }> {
-  const clean = sanitizeSpeech(text);
-  if (clean === "") return { count: 0, companions: [] };
-  const delivered: string[] = [];
-  const seen = new Set<string>();
-  for (const state of ctx.onlineTerminals()) {
-    if (seen.has(state.id)) continue;
-    seen.add(state.id);
-    ctx.edge.chime(state.id, "intercom");
-    await speakPhrase(ctx, state.id, clean);
-    delivered.push(state.companionId);
-  }
-  return { count: delivered.length, companions: delivered };
-}
-
-/** Relay a recorded 16 kHz WAV directly to one companion or all other online boards. */
-export async function relayWav(
-  ctx: VoiceContext,
-  fromCompanionId: string,
-  wavPath: string,
-  to?: string,
-): Promise<{ count: number; terminals: string[] }> {
-  if (ctx.edge.playWav === undefined) throw new Error("intercom relay is unavailable");
-  const target = to?.trim().toLowerCase();
-  const recipients = target !== undefined && target !== "" && target !== "all"
-    ? ctx.onlineTerminals(target)
-    : ctx.onlineTerminals().filter((state) => state.companionId !== fromCompanionId.toLowerCase());
-  const delivered: string[] = [];
-  for (const state of recipients) {
-    await ctx.edge.stopAudio(state.id).catch(() => undefined);
-    const streamId = await ctx.edge.playWav(state.id, wavPath, "intercom");
-    state.audio = "intercom";
-    state.audioStreamId = streamId;
-    state.speaking = true;
-    await ctx.renderHome(state, "speaking", "Intercom");
-    delivered.push(state.id);
-  }
-  if (delivered.length > 0) ctx.notify();
-  return { count: delivered.length, terminals: delivered };
-}
-
-export async function audioIdentify(
-  ctx: VoiceContext,
-  companionId: string,
-  seconds: number,
-): Promise<SongMatch & Record<string, unknown>> {
-  const state = audioTerminal(ctx, companionId);
-  if (ctx.identifySong === undefined) throw new Error("song recognition is unavailable");
-  const dir = mkdtempSync(join(tmpdir(), "lark-song-"));
-  const wav = join(dir, "capture.wav");
-  const controller = new AbortController();
-  state.identifyAbort?.abort();
-  state.identifyAbort = controller;
-  try {
-    await ctx.edge.stopAudio(state.id);
-    if (controller.signal.aborted || ctx.closed()) throw new Error("song recognition cancelled");
-    state.audio = "identify";
-    state.audioStreamId = undefined;
-    state.speaking = false;
-    state.recording = false;
-    state.drawer = "";
-    state.story = undefined;
-    // Identify is an audio capture, so a Stop tap cancels it; it is not a
-    // voice turn and has no recording UI.
-    await ctx.renderHome(state, "speaking", "Listening to music...");
-    if (controller.signal.aborted || ctx.closed()) throw new Error("song recognition cancelled");
-    let cleanupCapture: () => void = () => undefined;
-    const captured = new Promise<EdgeCaptureDone>((resolve, reject) => {
-      let off: () => void = () => undefined;
-      const onAbort = (): void => {
-        cleanupCapture();
-        reject(new Error("song recognition cancelled"));
-      };
-      const timer = setTimeout(() => {
-        cleanupCapture();
-        reject(new Error("music capture timed out"));
-      }, (seconds + 8) * 1000);
-      cleanupCapture = () => {
-        clearTimeout(timer);
-        off();
-        controller.signal.removeEventListener("abort", onAbort);
-      };
-      controller.signal.addEventListener("abort", onAbort, { once: true });
-      off = ctx.edge.on("capture.done", (event) => {
-        if (event.terminal_id !== state.id || event.path !== wav) return;
-        cleanupCapture();
-        resolve(event);
-      });
-    });
-    void captured.catch(() => undefined);
-    try {
-      await ctx.edge.captureStart(state.id, wav, seconds);
-    } catch (error) {
-      cleanupCapture();
-      throw error;
-    }
-    const done = await captured;
-    if (done.error !== undefined && done.error !== "") throw new Error(done.error);
-    if (controller.signal.aborted || ctx.closed()) throw new Error("song recognition cancelled");
-    return { ...(await ctx.identifySong(wav)), terminal_id: state.id, seconds };
-  } finally {
-    if (state.identifyAbort === controller) {
-      state.identifyAbort = undefined;
-      if (state.audio === "identify") {
-        state.audio = undefined;
-        state.audioStreamId = undefined;
-        if (!ctx.closed()) await ctx.renderHome(state, "idle", "").catch(() => undefined);
-      }
-    }
-    rmSync(dir, { recursive: true, force: true });
-    ctx.notify();
-  }
+  const res = await deliverIntercom(ctx, { fromLabel: "", target: "all", message: text });
+  return { count: res.count, companions: res.companions };
 }
 
 export async function audioStop(ctx: VoiceContext, companionId: string): Promise<Record<string, unknown>> {
   const state = audioTerminal(ctx, companionId);
   const stopped = state.audio !== undefined;
-  state.identifyAbort?.abort();
-  state.identifyAbort = undefined;
-  if (state.audio === "identify") await ctx.edge.captureStop(state.id).catch(() => undefined);
   state.audio = undefined;
   state.audioStreamId = undefined;
   state.recording = false;
   state.speaking = false;
-  await ctx.edge.stopAudio(state.id);
+  ctx.edge.stopAudio(state.id);
   await ctx.renderHome(state, "idle", "");
   ctx.notify();
   return { terminal_id: state.id, stopped };
@@ -814,6 +979,7 @@ export async function speakPhrase(
 ): Promise<number | undefined> {
   const state = ctx.terminal(terminalId);
   if (state === undefined) return undefined;
+  clearDrawer(ctx, state);
   const companion = ctx.db.getCompanion(state.companionId);
   const streamId = explicitStreamId ?? ctx.nextStream();
   const stream = new SpeechStream(

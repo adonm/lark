@@ -7,7 +7,6 @@
 #include "proto.h"
 #include "telemetry_logic.h"
 #include "touch_gesture.h"
-#include "vad.h"
 #include "wake_gate.h"
 
 #include <assert.h>
@@ -117,13 +116,10 @@ static void pbt_net_logic(void)
     for (int trial = 0; trial < 1000; ++trial) {
         net_backoff_t b;
         net_backoff_init(&b);
-        net_upload_t u;
-        net_upload_init(&u);
         net_ack_t ack = { 0 }, out = { 0 };
-        unsigned consec_fail = 0;
 
         for (int step = 0; step < 60; ++step) {
-            switch (rng_u32() % 6) {
+            switch (rng_u32() % 5) {
             case 0:
             case 1:
                 net_backoff_failed(&b);
@@ -133,18 +129,6 @@ static void pbt_net_logic(void)
                 assert(net_backoff_delay_ms(&b) == NET_BACKOFF_MIN_MS);
                 break;
             case 3: {
-                bool sent = (rng_u32() & 3u) == 0;
-                net_upload_action_t act = net_upload_result(&u, sent, NET_UPLOAD_FAIL_LIMIT);
-                if (sent) {
-                    consec_fail = 0;
-                    assert(act == NET_UPLOAD_SENT);
-                } else {
-                    ++consec_fail;
-                    assert(act == (consec_fail >= NET_UPLOAD_FAIL_LIMIT ? NET_UPLOAD_CANCELLED : NET_UPLOAD_DROPPED));
-                }
-                break;
-            }
-            case 4: {
                 uint32_t sess = 1 + (rng_u32() % 3);
                 uint32_t aid = 1 + (rng_u32() % 5);
                 bool aborted = (rng_u32() & 1u) != 0;
@@ -158,7 +142,7 @@ static void pbt_net_logic(void)
                 }
                 break;
             }
-            case 5:
+            case 4:
                 if (net_ack_take(&ack, &out)) {
                     net_ack_sent(&ack, &out);
                     assert(!net_ack_take(&ack, &out));
@@ -168,6 +152,102 @@ static void pbt_net_logic(void)
             int d = net_backoff_delay_ms(&b);
             assert(d >= NET_BACKOFF_MIN_MS && d <= NET_BACKOFF_MAX_MS);
         }
+    }
+
+    // Ordered SPSC rec_tx_ring: FIFO ordering, 1-slot REC_END reservation, and UINT_MAX wraparound.
+    for (int trial = 0; trial < 1500; ++trial) {
+        net_rec_slot_t slots[NET_REC_RING_CAP];
+        net_rec_slot_t ref[NET_REC_RING_CAP];
+        net_rec_ring_t ring;
+        assert(net_rec_ring_init(&ring, slots, NET_REC_RING_CAP));
+        if (trial % 4 == 0) {
+            // Start near UINT_MAX to exercise 32-bit unsigned index wraparound.
+            unsigned start = UINT_MAX - (rng_u32() % 16u);
+            atomic_store(&ring.head, start);
+            atomic_store(&ring.tail, start);
+        }
+        uint32_t ref_head = 0, ref_tail = 0;
+        uint8_t pcm[LARK_REC_PCM_BYTES];
+
+        for (int step = 0; step < 100; ++step) {
+            uint32_t used = ref_head - ref_tail;
+            assert(net_rec_ring_used(&ring) == used);
+            unsigned op = rng_u32() % 10;
+            if (op < 5) {
+                // Push REC_PCM
+                uint32_t sess = 1u + (rng_u32() % 4u);
+                uint16_t rec_sess = (uint16_t)rng_u32();
+                size_t bytes = (rng_u32() % 4 == 0) ? LARK_REC_PCM_BYTES : (rng_u32() % (LARK_REC_PCM_BYTES + 1));
+                for (size_t i = 0; i < bytes; ++i) pcm[i] = (uint8_t)rng_u32();
+                bool ok = net_rec_ring_push_pcm(&ring, sess, rec_sess, pcm, bytes);
+                assert(ok == (used < NET_REC_RING_CAP - 1u));
+                if (ok) {
+                    net_rec_slot_t *r = &ref[ref_head & (NET_REC_RING_CAP - 1u)];
+                    r->kind = NET_REC_SLOT_PCM;
+                    r->cancelled = 0;
+                    r->rec_session = rec_sess;
+                    r->pcm_bytes = (uint16_t)bytes;
+                    r->session = sess;
+                    if (bytes) memcpy(r->pcm, pcm, bytes);
+                    ++ref_head;
+                }
+            } else if (op < 7) {
+                // Push REC_END
+                uint32_t sess = 1u + (rng_u32() % 4u);
+                uint16_t rec_sess = (uint16_t)rng_u32();
+                bool cancelled = (rng_u32() & 1u) != 0;
+                bool ok = net_rec_ring_push_end(&ring, sess, rec_sess, cancelled);
+                assert(ok == (used < NET_REC_RING_CAP));
+                if (ok) {
+                    net_rec_slot_t *r = &ref[ref_head & (NET_REC_RING_CAP - 1u)];
+                    r->kind = NET_REC_SLOT_END;
+                    r->cancelled = cancelled ? 1u : 0u;
+                    r->rec_session = rec_sess;
+                    r->pcm_bytes = 0;
+                    r->session = sess;
+                    ++ref_head;
+                }
+            } else {
+                // Pop or peek+consume
+                net_rec_slot_t got;
+                if (rng_u32() & 1u) {
+                    const net_rec_slot_t *p = net_rec_ring_peek(&ring);
+                    assert((p != NULL) == (used > 0));
+                    if (p) {
+                        got = *p;
+                        net_rec_ring_consume(&ring);
+                    } else {
+                        continue;
+                    }
+                } else {
+                    bool ok = net_rec_ring_pop(&ring, &got);
+                    assert(ok == (used > 0));
+                    if (!ok) continue;
+                }
+                const net_rec_slot_t *want = &ref[ref_tail & (NET_REC_RING_CAP - 1u)];
+                assert(got.kind == want->kind && got.cancelled == want->cancelled &&
+                       got.rec_session == want->rec_session && got.pcm_bytes == want->pcm_bytes &&
+                       got.session == want->session);
+                if (want->kind == NET_REC_SLOT_PCM && want->pcm_bytes > 0) {
+                    assert(memcmp(got.pcm, want->pcm, want->pcm_bytes) == 0);
+                }
+                ++ref_tail;
+            }
+        }
+        // Drain remaining items and verify strict FIFO match.
+        while (ref_tail != ref_head) {
+            net_rec_slot_t got;
+            assert(net_rec_ring_pop(&ring, &got));
+            const net_rec_slot_t *want = &ref[ref_tail & (NET_REC_RING_CAP - 1u)];
+            assert(got.kind == want->kind && got.cancelled == want->cancelled &&
+                   got.rec_session == want->rec_session && got.pcm_bytes == want->pcm_bytes &&
+                   got.session == want->session);
+            if (want->kind == NET_REC_SLOT_PCM && want->pcm_bytes > 0) {
+                assert(memcmp(got.pcm, want->pcm, want->pcm_bytes) == 0);
+            }
+            ++ref_tail;
+        }
+        assert(net_rec_ring_used(&ring) == 0 && net_rec_ring_peek(&ring) == NULL);
     }
 
     // net_rx_timeout_ms / net_rx_timed_out boundary and monotonicity invariants.
@@ -202,30 +282,6 @@ static void pbt_net_logic(void)
     }
 }
 
-static void pbt_vad_termination(void)
-{
-    for (int trial = 0; trial < 400; ++trial) {
-        vad_t v = { 0 };
-        vad_t w = { 0 };
-        int mode = trial % 3; // 0=silence, 1=speech+silence, 2=random
-        bool v_done = false, w_done = false;
-        for (int f = 0; f < 6200; ++f) {
-            uint32_t energy = 0;
-            if (mode == 0) {
-                energy = rng_u32() % 100;
-            } else if (mode == 1) {
-                energy = f < 100 ? (200000u + (rng_u32() % 200000u)) : (rng_u32() % 100u);
-            } else {
-                energy = (rng_u32() & 1u) ? (rng_u32() % 500000u) : (rng_u32() % 50u);
-            }
-            if (!v_done && vad_update(&v, energy) != VAD_CONTINUE) v_done = true;
-            if (!w_done && vad_edge_watchdog(&w, energy)) w_done = true;
-        }
-        assert(w_done); // Edge watchdog must always terminate by 60 s cap (6000 frames).
-        if (mode == 0 || mode == 1) assert(v_done);
-    }
-}
-
 static uint16_t pbt_fb[FRAME_PIXELS];
 static uint16_t pbt_fb_ref[FRAME_PIXELS];
 
@@ -247,8 +303,7 @@ static void pbt_frame_fuzz(void)
         uint8_t *pkt = len ? malloc(len) : NULL;
         for (size_t i = 0; i < len; ++i) pkt[i] = (uint8_t)rng_u32();
         if (len >= FRAME_HEADER_SIZE && (rng_u32() & 1u)) {
-            pkt[0] = FRAME_TAG;
-            pkt[9] = (uint8_t)(rng_u32() % 5);
+            pkt[10] = (uint8_t)(rng_u32() % 4);
         }
         frame_rect_t dirty = { 0 };
         if (frame_apply(pbt_fb, pkt, len, &dirty)) {
@@ -308,59 +363,12 @@ static void assert_bad_packet_rejected_no_fb_change(const uint8_t *pkt, size_t l
 
 static void write_frame_hdr(uint8_t *hdr, frame_rect_t r, uint8_t codec)
 {
-    hdr[0] = FRAME_TAG;
-    put_le16(hdr + 1, r.x);
-    put_le16(hdr + 3, r.y);
-    put_le16(hdr + 5, r.w);
-    put_le16(hdr + 7, r.h);
-    hdr[9] = codec;
-    put_le16(hdr + 10, r.rev_lo);
-}
-
-static size_t encode_random_rle565(uint8_t *out, uint8_t *expected_bytes, size_t pixels,
-                                   size_t *last_tag_off, size_t *last_run_out)
-{
-    size_t olen = 0;
-    size_t done = 0;
-    *last_tag_off = 0;
-    *last_run_out = 0;
-    while (done < pixels) {
-        size_t rem = pixels - done;
-        size_t run;
-        switch (rng_u32() % 5) {
-        case 0: run = 1; break;
-        case 1: run = 128; break;
-        case 2: run = 2 + (rng_u32() % 7); break;
-        default: run = 1 + (rng_u32() % 128); break;
-        }
-        if (run > rem) run = rem;
-        *last_tag_off = olen;
-        *last_run_out = run;
-        bool repeat = (rng_u32() & 1u) != 0;
-        if (repeat) {
-            out[olen++] = (uint8_t)(0x80u | (run - 1));
-            uint8_t lo = (uint8_t)rng_u32();
-            uint8_t hi = (uint8_t)rng_u32();
-            out[olen++] = lo;
-            out[olen++] = hi;
-            for (size_t i = 0; i < run; ++i) {
-                expected_bytes[(done + i) * 2] = lo;
-                expected_bytes[(done + i) * 2 + 1] = hi;
-            }
-        } else {
-            out[olen++] = (uint8_t)(run - 1);
-            for (size_t i = 0; i < run; ++i) {
-                uint8_t lo = (uint8_t)rng_u32();
-                uint8_t hi = (uint8_t)rng_u32();
-                out[olen++] = lo;
-                out[olen++] = hi;
-                expected_bytes[(done + i) * 2] = lo;
-                expected_bytes[(done + i) * 2 + 1] = hi;
-            }
-        }
-        done += run;
-    }
-    return olen;
+    put_le16(hdr + 0, r.x);
+    put_le16(hdr + 2, r.y);
+    put_le16(hdr + 4, r.w);
+    put_le16(hdr + 6, r.h);
+    put_le16(hdr + 8, r.rev_lo);
+    hdr[10] = codec;
 }
 
 static size_t encode_random_lz4(uint8_t *out, uint8_t *expected_bytes, size_t total_bytes,
@@ -456,12 +464,11 @@ static size_t encode_random_lz4(uint8_t *out, uint8_t *expected_bytes, size_t to
     return olen;
 }
 
-static void pbt_frame_rle_lz4_roundtrip_and_truncation(void)
+static void pbt_frame_raw_lz4_roundtrip_and_truncation(void)
 {
     size_t max_bytes = (size_t)FRAME_PIXELS * 2;
     uint8_t *expected = malloc(max_bytes);
-    // Worst-case RLE565 payload is 3 bytes/pixel (every pixel a 1-pixel literal).
-    uint8_t *pkt_buf = malloc(FRAME_HEADER_SIZE + (size_t)FRAME_PIXELS * 3 + 128);
+    uint8_t *pkt_buf = malloc(FRAME_HEADER_SIZE + max_bytes + 4096);
     assert(expected != NULL && pkt_buf != NULL);
 
     for (int trial = 0; trial < 240; ++trial) {
@@ -485,16 +492,17 @@ static void pbt_frame_rle_lz4_roundtrip_and_truncation(void)
             r = (frame_rect_t){ x, y, w, h, (uint16_t)rng_u32() };
         }
 
-        size_t pixels = (size_t)r.w * r.h;
-        size_t byte_len = pixels * 2;
+        size_t byte_len = (size_t)r.w * r.h * 2;
         uint16_t seed = (uint16_t)rng_u32();
 
-        // 1) RLE565 valid roundtrip + corruption checks.
-        size_t last_tag_off = 0, last_run = 0;
-        write_frame_hdr(pkt_buf, r, FRAME_CODEC_RLE565);
-        size_t rle_len = encode_random_rle565(pkt_buf + FRAME_HEADER_SIZE, expected, pixels,
-                                              &last_tag_off, &last_run);
-        size_t pkt_len = FRAME_HEADER_SIZE + rle_len;
+        // 1) RAW valid roundtrip + truncation/corruption checks.
+        write_frame_hdr(pkt_buf, r, LARK_CODEC_RAW);
+        for (size_t i = 0; i < byte_len; ++i) {
+            uint8_t b = (uint8_t)rng_u32();
+            expected[i] = b;
+            pkt_buf[FRAME_HEADER_SIZE + i] = b;
+        }
+        size_t pkt_len = FRAME_HEADER_SIZE + byte_len;
 
         uint8_t *exact = alloc_exact_copy(pkt_buf, pkt_len);
         fill_sentinel_fb(pbt_fb, seed);
@@ -506,40 +514,20 @@ static void pbt_frame_rle_lz4_roundtrip_and_truncation(void)
         assert_rect_committed_and_sentinels_intact(pbt_fb, r, expected, seed);
         free(exact);
 
-        // Truncated RLE565 (1 byte short, random shorter length, header-only).
         assert_bad_packet_rejected_no_fb_change(pkt_buf, pkt_len - 1);
         assert_bad_packet_rejected_no_fb_change(pkt_buf, FRAME_HEADER_SIZE);
-        if (rle_len > 2) {
-            size_t cut = FRAME_HEADER_SIZE + 1 + (rng_u32() % (rle_len - 1));
-            assert_bad_packet_rejected_no_fb_change(pkt_buf, cut);
-        }
-        // Trailing garbage byte.
+        assert_bad_packet_rejected_no_fb_change(pkt_buf, rng_u32() % FRAME_HEADER_SIZE);
         pkt_buf[pkt_len] = (uint8_t)rng_u32();
         assert_bad_packet_rejected_no_fb_change(pkt_buf, pkt_len + 1);
-        // Corrupt magic tag.
-        pkt_buf[0] ^= 0x55u;
+        // Any codec other than 0 (RAW) or 1 (LZ4) must be rejected.
+        pkt_buf[10] = (uint8_t)(2 + (rng_u32() % 254));
         assert_bad_packet_rejected_no_fb_change(pkt_buf, pkt_len);
-        pkt_buf[0] = FRAME_TAG;
-        // Corrupt codec byte.
-        pkt_buf[9] = (uint8_t)(4 + (rng_u32() % 252));
-        assert_bad_packet_rejected_no_fb_change(pkt_buf, pkt_len);
-        pkt_buf[9] = FRAME_CODEC_RLE565;
-        // Corrupt final RLE tag so run count overflows or underflows remaining pixels.
-        {
-            uint8_t orig_tag = pkt_buf[FRAME_HEADER_SIZE + last_tag_off];
-            if (last_run < 128) {
-                pkt_buf[FRAME_HEADER_SIZE + last_tag_off] = (uint8_t)(orig_tag + 1u);
-            } else {
-                pkt_buf[FRAME_HEADER_SIZE + last_tag_off] = (uint8_t)(orig_tag - 1u);
-            }
-            assert_bad_packet_rejected_no_fb_change(pkt_buf, pkt_len);
-            pkt_buf[FRAME_HEADER_SIZE + last_tag_off] = orig_tag;
-        }
+        pkt_buf[10] = LARK_CODEC_RAW;
 
         // 2) LZ4 valid roundtrip + corruption checks.
         bool has_match = false;
         size_t match_off_pos = 0, match_dst_pos = 0;
-        write_frame_hdr(pkt_buf, r, FRAME_CODEC_LZ4);
+        write_frame_hdr(pkt_buf, r, LARK_CODEC_LZ4);
         size_t lz4_len = encode_random_lz4(pkt_buf + FRAME_HEADER_SIZE, expected, byte_len,
                                            &has_match, &match_off_pos, &match_dst_pos);
         pkt_len = FRAME_HEADER_SIZE + lz4_len;
@@ -574,14 +562,10 @@ static void pbt_frame_rle_lz4_roundtrip_and_truncation(void)
         assert_bad_packet_rejected_no_fb_change(pkt_buf, pkt_len + 1);
         pkt_buf[pkt_len] = 0x0f;
         assert_bad_packet_rejected_no_fb_change(pkt_buf, pkt_len + 1);
-        // Corrupt tag.
-        pkt_buf[0] = 0x00;
-        assert_bad_packet_rejected_no_fb_change(pkt_buf, pkt_len);
-        pkt_buf[0] = FRAME_TAG;
         // Truncated LZ4 length extension.
         {
             uint8_t bad_ext[FRAME_HEADER_SIZE + 2];
-            write_frame_hdr(bad_ext, r, FRAME_CODEC_LZ4);
+            write_frame_hdr(bad_ext, r, LARK_CODEC_LZ4);
             bad_ext[FRAME_HEADER_SIZE] = 0xF0;
             bad_ext[FRAME_HEADER_SIZE + 1] = 0xFF;
             assert_bad_packet_rejected_no_fb_change(bad_ext, sizeof(bad_ext));
@@ -786,123 +770,78 @@ static void pbt_proto_codecs(void)
     }
     assert(!lark_unpack_hdr(NULL, NULL));
 
-    // 2) Structured encode/decode roundtrips with truncation, tiny caps, NULL strings, reserved0 == 0.
+    // 2) Structured encode/decode roundtrips with truncation, tiny caps, NULL strings.
     for (int trial = 0; trial < 400; ++trial) {
         // HELLO
-        size_t id_l, comp_l, board_l, fw_l, tok_l;
+        size_t id_l, board_l, fw_l, tok_l;
         char *id = make_rand_cstr(270, true, &id_l);
-        char *comp = make_rand_cstr(270, true, &comp_l);
         char *board = make_rand_cstr(270, true, &board_l);
         char *fw = make_rand_cstr(270, true, &fw_l);
         char *tok = make_rand_cstr(270, true, &tok_l);
         lark_hello_t h = {
             .proto_version = (uint8_t)rng_u32(),
-            .kind = (uint8_t)rng_u32(),
-            .caps_mask = rng_u32(),
-            .display_formats = (uint8_t)rng_u32(),
-            .frame_codecs = (uint8_t)rng_u32(),
+            .flags = (uint8_t)rng_u32(),
             .width = (uint16_t)rng_u32(),
             .height = (uint16_t)rng_u32(),
             .shape = (uint8_t)rng_u32(),
-            .flags = (uint8_t)rng_u32(),
-            .udp_port = (uint16_t)rng_u32(),
         };
         size_t clamped_id = id_l > 255 ? 255 : id_l;
-        size_t clamped_comp = comp_l > 255 ? 255 : comp_l;
         size_t clamped_board = board_l > 255 ? 255 : board_l;
         size_t clamped_fw = fw_l > 255 ? 255 : fw_l;
         size_t clamped_tok = tok_l > 255 ? 255 : tok_l;
-        size_t need = sizeof(h) + clamped_id + clamped_comp + clamped_board + clamped_fw + clamped_tok;
+        size_t need = sizeof(h) + clamped_id + clamped_board + clamped_fw + clamped_tok;
 
         // Undersized cap must fail cleanly.
         size_t short_cap = rng_u32() % need;
         uint8_t *short_buf = short_cap ? malloc(short_cap) : NULL;
-        assert(lark_encode_hello(short_buf, short_cap, &h, id, comp, board, fw, tok) == 0);
+        assert(lark_encode_hello(short_buf, short_cap, &h, id, board, fw, tok) == 0);
         free(short_buf);
 
         uint8_t *wire = malloc(need);
         assert(wire != NULL);
-        assert(lark_encode_hello(wire, need, &h, id, comp, board, fw, tok) == need);
+        assert(lark_encode_hello(wire, need, &h, id, board, fw, tok) == need);
 
         lark_hello_t hout = { 0 };
         memcpy(&hout, wire, sizeof(hout));
-        assert(hout.caps_mask == h.caps_mask && hout.udp_port == h.udp_port &&
-               hout.id_len == clamped_id && hout.comp_len == clamped_comp &&
-               hout.board_len == clamped_board && hout.fw_len == clamped_fw &&
-               hout.tok_len == clamped_tok);
+        assert(hout.proto_version == h.proto_version && hout.flags == h.flags &&
+               hout.width == h.width && hout.height == h.height && hout.shape == h.shape &&
+               hout.id_len == clamped_id && hout.board_len == clamped_board &&
+               hout.fw_len == clamped_fw && hout.tok_len == clamped_tok);
         size_t off = sizeof(hout);
         if (clamped_id) assert(memcmp(wire + off, id, clamped_id) == 0);
         off += clamped_id;
-        if (clamped_comp) assert(memcmp(wire + off, comp, clamped_comp) == 0);
-        off += clamped_comp;
         if (clamped_board) assert(memcmp(wire + off, board, clamped_board) == 0);
         off += clamped_board;
         if (clamped_fw) assert(memcmp(wire + off, fw, clamped_fw) == 0);
         off += clamped_fw;
         if (clamped_tok) assert(memcmp(wire + off, tok, clamped_tok) == 0);
         free(wire);
-        free(id); free(comp); free(board); free(fw); free(tok);
+        free(id); free(board); free(fw); free(tok);
 
-        // RESUME (TX: verify reserved0 is zeroed on wire!)
-        size_t rid_l;
-        char *rid = make_rand_cstr(270, true, &rid_l);
-        size_t clamped_rid = rid_l > 255 ? 255 : rid_l;
-        lark_resume_t res = {
-            .proto_version = (uint8_t)rng_u32(),
-            .reserved0 = rng_u32() | 1u, // intentionally non-zero
-        };
-        for (size_t i = 0; i < LARK_RESUME_TOKEN_LEN; ++i) res.resume_token[i] = (uint8_t)rng_u32();
-        size_t rneed = sizeof(res) + clamped_rid;
-        uint8_t *rwire = malloc(rneed);
-        assert(rwire != NULL);
-        assert(lark_encode_resume(rwire, rneed - 1, &res, rid) == 0);
-        assert(lark_encode_resume(rwire, rneed, &res, rid) == rneed);
-
-        lark_resume_t rout = { .reserved0 = 0xdeadbeefu };
-        memcpy(&rout, rwire, sizeof(rout));
-        assert(rout.reserved0 == 0 && rout.id_len == clamped_rid);
-        assert(memcmp(rout.resume_token, res.resume_token, LARK_RESUME_TOKEN_LEN) == 0);
-        if (clamped_rid) assert(memcmp(rwire + sizeof(rout), rid, clamped_rid) == 0);
-        free(rwire); free(rid);
+        // REC_PCM (TX)
+        size_t pcm_l = rng_u32() % (LARK_REC_PCM_BYTES + 1);
+        uint8_t *pcm = pcm_l ? malloc(pcm_l) : NULL;
+        for (size_t i = 0; i < pcm_l; ++i) pcm[i] = (uint8_t)rng_u32();
+        uint16_t rec_sess = (uint16_t)rng_u32();
+        size_t pneed = sizeof(lark_rec_pcm_hdr_t) + pcm_l;
+        uint8_t *pwire = malloc(pneed);
+        assert(pwire != NULL);
+        assert(lark_encode_rec_pcm(pwire, pneed - 1, rec_sess, pcm, pcm_l) == 0);
+        assert(lark_encode_rec_pcm(pwire, pneed, rec_sess, pcm, pcm_l) == pneed);
+        lark_rec_pcm_hdr_t phdr = { 0 };
+        memcpy(&phdr, pwire, sizeof(phdr));
+        assert(phdr.session == rec_sess);
+        if (pcm_l) assert(memcmp(pwire + sizeof(phdr), pcm, pcm_l) == 0);
+        free(pwire); free(pcm);
 
         // WELCOME (RX)
-        size_t wid_l, wcomp_l;
-        char *wid = make_rand_cstr(270, true, &wid_l);
-        char *wcomp = make_rand_cstr(270, true, &wcomp_l);
-        size_t c_wid = wid_l > 255 ? 255 : wid_l;
-        size_t c_wcomp = wcomp_l > 255 ? 255 : wcomp_l;
-        lark_welcome_t wel = {
-            .proto_version = (uint8_t)rng_u32(),
-            .flags = (uint8_t)rng_u32(),
-            .udp_port = (uint16_t)rng_u32(),
-            .ssrc = rng_u32(),
-            .max_msg_bytes = rng_u32(),
-            .resume_window_ms = rng_u32(),
-            .reserved0 = 0,
-            .id_len = (uint8_t)c_wid,
-            .comp_len = (uint8_t)c_wcomp,
-        };
-        for (size_t i = 0; i < LARK_RESUME_TOKEN_LEN; ++i) wel.resume_token[i] = (uint8_t)rng_u32();
-        size_t wneed = sizeof(wel) + c_wid + c_wcomp;
-        uint8_t *wwire = malloc(wneed);
-        assert(wwire != NULL);
-        memcpy(wwire, &wel, sizeof(wel));
-        if (c_wid) memcpy(wwire + sizeof(wel), wid, c_wid);
-        if (c_wcomp) memcpy(wwire + sizeof(wel) + c_wid, wcomp, c_wcomp);
-        size_t wc1, wc2;
-        char *wo1 = alloc_prefilled_strbuf(pick_small_or_large_cap(), true, &wc1);
-        char *wo2 = alloc_prefilled_strbuf(pick_small_or_large_cap(), true, &wc2);
+        lark_welcome_t wel = { .proto_version = (uint8_t)rng_u32() };
+        uint8_t wwire[2] = { wel.proto_version, 0xFF };
         lark_welcome_t wout = { 0 };
-        assert(lark_decode_welcome(wwire, wneed, &wout, wo1, wc1, wo2, wc2));
-        assert(wout.reserved0 == 0 && wout.ssrc == wel.ssrc && wout.udp_port == wel.udp_port);
-        assert_strbuf_terminated(wo1, wc1, wid, c_wid);
-        assert_strbuf_terminated(wo2, wc2, wcomp, c_wcomp);
-        uint8_t *wtbuf = alloc_exact_copy(wwire, rng_u32() % wneed);
-        assert(!lark_decode_welcome(wtbuf, 0, &wout, wo1, wc1, wo2, wc2));
-        free(wtbuf);
-        wtbuf = alloc_exact_copy(wwire, wneed - 1);
-        assert(!lark_decode_welcome(wtbuf, wneed - 1, &wout, wo1, wc1, wo2, wc2));
-        free(wtbuf); free(wo1); free(wo2); free(wwire); free(wid); free(wcomp);
+        assert(lark_decode_welcome(wwire, sizeof(wel), &wout));
+        assert(wout.proto_version == wel.proto_version);
+        assert(!lark_decode_welcome(wwire, 0, &wout));
+        assert(!lark_decode_welcome(wwire, 2, &wout));
 
         // REJECT (RX)
         size_t msg_l;
@@ -925,44 +864,34 @@ static void pbt_proto_codecs(void)
         free(jtbuf); free(jo1); free(jwire); free(msg);
 
         // REC_CTRL (RX)
-        size_t tgt_l;
-        char *tgt = make_rand_cstr(270, true, &tgt_l);
-        size_t c_tgt = tgt_l > 255 ? 255 : tgt_l;
-        lark_rec_ctrl_t rc = {
-            .op = (uint8_t)rng_u32(),
-            .flags = (uint8_t)rng_u32(),
-            .session = (uint16_t)rng_u32(),
-            .target_len = (uint8_t)c_tgt,
-        };
-        size_t rcneed = sizeof(rc) + c_tgt;
-        uint8_t *rcwire = malloc(rcneed);
-        assert(rcwire != NULL);
+        lark_rec_ctrl_t rc = { .op = (uint8_t)rng_u32(), .session = (uint16_t)rng_u32() };
+        uint8_t rcwire[sizeof(rc) + 1];
         memcpy(rcwire, &rc, sizeof(rc));
-        if (c_tgt) memcpy(rcwire + sizeof(rc), tgt, c_tgt);
-        size_t rcc1;
-        char *rco1 = alloc_prefilled_strbuf(pick_small_or_large_cap(), true, &rcc1);
+        rcwire[sizeof(rc)] = 0xAA;
         lark_rec_ctrl_t rcout = { 0 };
-        assert(lark_decode_rec_ctrl(rcwire, rcneed, &rcout, rco1, rcc1));
-        assert(rcout.op == rc.op && rcout.flags == rc.flags && rcout.session == rc.session);
-        assert_strbuf_terminated(rco1, rcc1, tgt, c_tgt);
-        uint8_t *rctbuf = alloc_exact_copy(rcwire, rcneed - 1);
-        assert(!lark_decode_rec_ctrl(rctbuf, rcneed - 1, &rcout, rco1, rcc1));
-        free(rctbuf); free(rco1); free(rcwire); free(tgt);
+        assert(lark_decode_rec_ctrl(rcwire, sizeof(rc), &rcout));
+        assert(rcout.op == rc.op && rcout.session == rc.session);
+        assert(!lark_decode_rec_ctrl(rcwire, sizeof(rc) + 1, &rcout));
+        for (size_t rl = 0; rl < sizeof(rc); ++rl) {
+            uint8_t *rct = alloc_exact_copy(rcwire, rl);
+            assert(!lark_decode_rec_ctrl(rct, rl, &rcout));
+            free(rct);
+        }
 
         // TTS_CTRL (RX)
-        lark_tts_ctrl_t tc = { .op = (uint8_t)rng_u32(), .audio_id = rng_u64() };
-        uint8_t *tcwire = malloc(sizeof(tc));
-        assert(tcwire != NULL);
+        lark_tts_ctrl_t tc = { .op = (uint8_t)rng_u32(), .audio_id = rng_u32() };
+        uint8_t tcwire[sizeof(tc) + 1];
         memcpy(tcwire, &tc, sizeof(tc));
+        tcwire[sizeof(tc)] = 0xBB;
         lark_tts_ctrl_t tcout = { 0 };
         assert(lark_decode_tts_ctrl(tcwire, sizeof(tc), &tcout));
         assert(tcout.op == tc.op && tcout.audio_id == tc.audio_id);
+        assert(!lark_decode_tts_ctrl(tcwire, sizeof(tc) + 1, &tcout));
         for (size_t tl = 0; tl < sizeof(tc); ++tl) {
             uint8_t *tct = alloc_exact_copy(tcwire, tl);
             assert(!lark_decode_tts_ctrl(tct, tl, &tcout));
             free(tct);
         }
-        free(tcwire);
     }
 
     // 3) Arbitrary raw byte fuzzing across lengths 0..300 with exact-sized buffers.
@@ -971,48 +900,28 @@ static void pbt_proto_codecs(void)
         uint8_t *raw = len ? malloc(len) : NULL;
         for (size_t i = 0; i < len; ++i) raw[i] = (uint8_t)rng_u32();
 
-        // Occasionally craft matching length fields to reach string-copy paths on random payloads.
-        if (len >= sizeof(lark_welcome_t) && (rng_u32() & 3u) == 0) {
-            size_t rem = len - sizeof(lark_welcome_t);
-            size_t a = rem ? (rng_u32() % (rem + 1)) : 0;
-            size_t b = rem - a;
-            if (a <= 255 && b <= 255) {
-                raw[sizeof(lark_welcome_t) - 2] = (uint8_t)a;
-                raw[sizeof(lark_welcome_t) - 1] = (uint8_t)b;
-            }
-        }
         if (len >= sizeof(lark_reject_t) && (rng_u32() & 3u) == 0 && len - sizeof(lark_reject_t) <= 255) {
             raw[1] = (uint8_t)(len - sizeof(lark_reject_t));
         }
-        if (len >= sizeof(lark_rec_ctrl_t) && (rng_u32() & 3u) == 0 && len - sizeof(lark_rec_ctrl_t) <= 255) {
-            raw[4] = (uint8_t)(len - sizeof(lark_rec_ctrl_t));
-        }
 
-        size_t c1, c2;
+        size_t c1;
         char *b1 = alloc_prefilled_strbuf(pick_small_or_large_cap(), true, &c1);
-        char *b2 = alloc_prefilled_strbuf(pick_small_or_large_cap(), true, &c2);
 
         lark_welcome_t w = { 0 };
-        if (lark_decode_welcome(raw, len, &w, b1, c1, b2, c2)) {
-            if (b1 && c1) assert(memchr(b1, '\0', c1) != NULL);
-            if (b2 && c2) assert(memchr(b2, '\0', c2) != NULL);
-        }
-        if (b1 && c1) memset(b1, 0xAA, c1);
+        assert(lark_decode_welcome(raw, len, &w) == (raw != NULL && len == sizeof(w)));
+
         lark_reject_t rj = { 0 };
         if (lark_decode_reject(raw, len, &rj, b1, c1)) {
             if (b1 && c1) assert(memchr(b1, '\0', c1) != NULL);
         }
-        if (b1 && c1) memset(b1, 0xAA, c1);
+
         lark_rec_ctrl_t rc = { 0 };
-        if (lark_decode_rec_ctrl(raw, len, &rc, b1, c1)) {
-            if (b1 && c1) assert(memchr(b1, '\0', c1) != NULL);
-        }
+        assert(lark_decode_rec_ctrl(raw, len, &rc) == (raw != NULL && len == sizeof(rc)));
+
         lark_tts_ctrl_t tc = { 0 };
-        bool tc_ok = lark_decode_tts_ctrl(raw, len, &tc);
-        assert(tc_ok == (raw != NULL && len >= sizeof(tc)));
+        assert(lark_decode_tts_ctrl(raw, len, &tc) == (raw != NULL && len == sizeof(tc)));
 
         free(b1);
-        free(b2);
         free(raw);
     }
 }
@@ -1202,28 +1111,21 @@ static void pbt_display_and_touch_logic(void)
         }
     }
 
-    // 3) touch_gesture_update over random (pressed, x, y, dt_ms) sequences with boot (<60ms) and uint32_t wraparound.
+    // 3) touch_gesture_update over random (pressed, x, y) sequences: tap-only with 10 px movement filter.
     for (int trial = 0; trial < 1000; ++trial) {
         touch_gesture_t g = { 0 };
-        uint32_t now_ms = (trial % 3 == 0) ? (UINT32_MAX - (rng_u32() % 400u))
-                        : (trial % 3 == 1) ? (rng_u32() % 60u)
-                                           : (1000u + (rng_u32() % 100000u));
 
         bool in_press = false;
-        bool crossed_drag = false;
+        bool moved_far = false;
         unsigned unpressed_streak = 0;
-        uint16_t start_x = 0, start_y = 0, last_x = 0, last_y = 0, sent_x = 0, sent_y = 0;
-        bool had_drag_event = false;
-        uint32_t prev_drag_ms = 0;
+        uint16_t start_x = 0, start_y = 0;
 
         for (int step = 0; step < 120; ++step) {
-            uint32_t dt = rng_u32() % 90u; // covers < 60 ms, == 60 ms, and > 60 ms
-            now_ms += dt;
             bool pressed = (rng_u32() % 3 != 0);
             uint16_t x = (uint16_t)(rng_u32() % FRAME_WIDTH);
             uint16_t y = (uint16_t)(rng_u32() % FRAME_HEIGHT);
             if (in_press && (rng_u32() % 4 == 0)) {
-                // Keep movement small on some steps to exercise tap vs drag threshold.
+                // Keep movement small on some steps to exercise the 10 px filter.
                 int dx = (int)(rng_u32() % 7) - 3;
                 int dy = (int)(rng_u32() % 7) - 3;
                 int nx = (int)start_x + dx;
@@ -1236,32 +1138,28 @@ static void pbt_display_and_touch_logic(void)
                 y = (uint16_t)ny;
             }
 
-            touch_event_t ev = touch_gesture_update(&g, pressed, x, y, now_ms);
+            touch_event_t ev = touch_gesture_update(&g, pressed, x, y);
 
             if (!in_press) {
-                // Never TAP, UP, or DRAG without a prior PRESS.
                 assert(ev.kind == TOUCH_NONE || ev.kind == TOUCH_PRESS);
                 if (pressed) {
                     assert(ev.kind == TOUCH_PRESS && ev.x == x && ev.y == y);
                     in_press = true;
-                    crossed_drag = false;
+                    moved_far = false;
                     unpressed_streak = 0;
-                    start_x = last_x = sent_x = x;
-                    start_y = last_y = sent_y = y;
-                    had_drag_event = false;
+                    start_x = x;
+                    start_y = y;
                 } else {
                     assert(ev.kind == TOUCH_NONE);
                 }
             } else if (!pressed) {
                 ++unpressed_streak;
                 if (unpressed_streak == 1) {
-                    // Single-poll debounce must suppress immediate release.
                     assert(ev.kind == TOUCH_NONE);
                 } else {
-                    // Exactly one terminal event (TAP or UP), never both.
                     assert(unpressed_streak == 2);
-                    if (crossed_drag) {
-                        assert(ev.kind == TOUCH_UP && ev.x == last_x && ev.y == last_y);
+                    if (moved_far) {
+                        assert(ev.kind == TOUCH_NONE);
                     } else {
                         assert(ev.kind == TOUCH_TAP && ev.x == start_x && ev.y == start_y);
                     }
@@ -1269,30 +1167,17 @@ static void pbt_display_and_touch_logic(void)
                     unpressed_streak = 0;
                 }
             } else {
-                // Still pressed: single missing poll resets cleanly.
                 unpressed_streak = 0;
-                last_x = x;
-                last_y = y;
                 if (abs((int)x - (int)start_x) + abs((int)y - (int)start_y) >= 10) {
-                    crossed_drag = true;
+                    moved_far = true;
                 }
-                assert(ev.kind == TOUCH_NONE || ev.kind == TOUCH_DRAG);
-                bool moved = (x != sent_x || y != sent_y);
-                bool can_drag = crossed_drag && moved && (!had_drag_event || (uint32_t)(now_ms - prev_drag_ms) >= 60u);
-                assert((ev.kind == TOUCH_DRAG) == can_drag);
-                if (ev.kind == TOUCH_DRAG) {
-                    assert(ev.x == x && ev.y == y);
-                    had_drag_event = true;
-                    prev_drag_ms = now_ms;
-                    sent_x = x;
-                    sent_y = y;
-                }
+                assert(ev.kind == TOUCH_NONE);
             }
         }
     }
 }
 
-static void pbt_telemetry_and_vad(void)
+static void pbt_telemetry_logic(void)
 {
     // 1) telemetry_cpu_pct range [0, 100] and monotonicity in idle_us.
     assert(telemetry_cpu_pct(0, 0) == 0);
@@ -1389,52 +1274,6 @@ static void pbt_telemetry_and_vad(void)
             assert(trig == (ref_strikes >= POWER_LOW_STRIKES_REQUIRED));
             if (charging || pct < 0) assert(!trig && strikes == 0);
         }
-    }
-
-    // 5) VAD: 5,000 random energy streams (0..UINT32_MAX).
-    enum { VAD_MIN_THRESH = 320u * 320u, VAD_MAX_THRESH = 2400u * 2400u };
-    for (int trial = 0; trial < 5000; ++trial) {
-        vad_t v = { 0 };
-        vad_t w = { 0 };
-        int profile = trial % 6;
-        bool v_done = false;
-        bool w_done = false;
-        unsigned w_consec_silent = 0;
-
-        for (int f = 0; f < 6000; ++f) {
-            uint32_t energy;
-            switch (profile) {
-            case 0: energy = rng_u32(); break; // full 0..UINT32_MAX
-            case 1: energy = (rng_u32() & 1u) ? UINT32_MAX : 0u; break;
-            case 2: energy = rng_u32() % (VAD_MAX_THRESH * 2u); break;
-            case 3: energy = (f < 25) ? rng_u32() : (rng_u32() % VAD_MIN_THRESH); break;
-            case 4: energy = (f < 500) ? (VAD_MAX_THRESH + (rng_u32() % 1000000u)) : 0u; break;
-            default: energy = (rng_u32() % 8 == 0) ? rng_u32() : (rng_u32() % 50000u); break;
-            }
-
-            if (!v_done) {
-                vad_result_t res = vad_update(&v, energy);
-                assert(res == VAD_CONTINUE || res == VAD_SEND);
-                if (f == 19) {
-                    assert(v.threshold >= VAD_MIN_THRESH && v.threshold <= VAD_MAX_THRESH);
-                }
-                if (res == VAD_SEND) v_done = true;
-            }
-            if (!w_done) {
-                bool fired = vad_edge_watchdog(&w, energy);
-                if (f == 19) {
-                    assert(w.threshold >= VAD_MIN_THRESH && w.threshold <= VAD_MAX_THRESH);
-                }
-                if (f >= 20) {
-                    if (energy < w.threshold) ++w_consec_silent;
-                    else w_consec_silent = 0;
-                    if (w_consec_silent >= 800) assert(fired);
-                }
-                if (fired) w_done = true;
-            }
-            if (v_done && w_done) break;
-        }
-        assert(w_done); // Always terminates by frame 6000 or 800 consecutive silent post-cal frames.
     }
 }
 
@@ -1705,15 +1544,14 @@ int main(void)
     pbt_audio_tts_feed();
     pbt_audio_mix_sample();
     pbt_net_logic();
-    pbt_vad_termination();
     pbt_frame_fuzz();
-    pbt_frame_rle_lz4_roundtrip_and_truncation();
+    pbt_frame_raw_lz4_roundtrip_and_truncation();
     pbt_frame_union_and_strips();
     pbt_proto_codecs();
     pbt_parse_edge_url();
     pbt_display_and_touch_logic();
-    pbt_telemetry_and_vad();
+    pbt_telemetry_logic();
     pbt_debug_parse_and_wake_gate();
-    puts("PASS firmware PBT (audio, net, vad, frame rle/lz4/strips, proto, url, display/touch, telemetry, debug/wake)");
+    puts("PASS firmware PBT (audio, net/rec_tx_ring, frame raw/lz4/strips, proto v2, url, display/touch, telemetry, debug/wake)");
     return 0;
 }

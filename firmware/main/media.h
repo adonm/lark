@@ -6,12 +6,13 @@ enum { DEBUG_MIC_MAX_BYTES = 16000 * 10 * sizeof(int16_t) };
 
 esp_err_t media_init(bool audio_ready);
 bool media_audio_ready(void);
-bool media_record_start(uint16_t rec_session, bool edge_endpoint);
+bool media_record_start(uint16_t rec_session);
 void media_record_stop(bool cancelled);
 bool media_is_recording(void);
 bool media_is_busy(void);
 bool media_tts_start(uint32_t audio_id);
-void media_tts_end(void);
+bool media_tts_end(uint32_t audio_id);
+bool media_tts_stop(uint32_t audio_id);
 bool media_tts_pcm(const void *data, size_t bytes);
 void media_interrupt(void);
 void media_link_lost(void);

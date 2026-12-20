@@ -15,7 +15,7 @@ type Act =
   | { op: "put_mem"; scope: "shared" | "companion:cake"; key: "fav" | "mood"; val: string; useCurrent: boolean; stale: boolean }
   | { op: "del_mem"; scope: "shared" | "companion:cake"; key: "fav" | "mood" }
   | { op: "append_msg"; companion: "cake" | "greg"; channel: "in_person" | "deltachat"; peer: "" | "sam@x" | "alex@x"; sameTs: boolean }
-  | { op: "save_story_progress"; companion: "cake" | "greg" }
+  | { op: "seed_companion_state"; companion: "cake" | "greg"; ownerName: string }
   | { op: "delete_companion"; companion: "cake" | "greg" }
   | { op: "recreate_companion"; companion: "cake" | "greg" };
 
@@ -30,16 +30,8 @@ const dbHost = host<App, Act, Record<string, unknown>, Snap>({
   open: () => {
     const dir = mkdtempSync(join(tmpdir(), "lark-tear-db-"));
     const db = new LarkDb(join(dir, "lark.db"));
-    db.upsertCompanion({ id: "cake", name: "Cake", configured: true });
-    db.upsertCompanion({ id: "greg", name: "Greg", configured: true });
-    db.saveStory({
-      id: "lantern",
-      title: "Lantern",
-      twee: ":: StoryTitle\nLantern\n\n:: Start {\"end\": true}\nHi.\n",
-      author: "",
-      updatedAt: 1,
-      passages: 1,
-    });
+    db.upsertCompanion({ id: "cake", name: "Cake", ownerName: "Sam", configured: true });
+    db.upsertCompanion({ id: "greg", name: "Greg", ownerName: "Leo", configured: true });
     return { dir, db, msgSeq: 0, tsMs: 1000 };
   },
   act: (app, a) => {
@@ -83,15 +75,8 @@ const dbHost = host<App, Act, Record<string, unknown>, Snap>({
         });
         return { ok: true, id };
       }
-      case "save_story_progress":
-        app.db.saveStoryProgress({
-          companionId: a.companion,
-          storyId: "lantern",
-          passage: "Start",
-          page: 0,
-          flags: {},
-          updatedAt: app.tsMs,
-        });
+      case "seed_companion_state":
+        app.db.patchCompanion(a.companion, { ownerName: a.ownerName });
         app.db.putSession({
           companionId: a.companion,
           sessionId: `sess-${a.companion}`,
@@ -112,7 +97,6 @@ const dbHost = host<App, Act, Record<string, unknown>, Snap>({
             session: app.db.getSession(key) !== undefined,
             messages: app.db.listMessages({ companionId: key, limit: 10 }).messages.length,
             memory: app.db.listMemory(`companion:${key}`).length,
-            progress: app.db.getStoryProgress(key, "lantern") !== undefined,
             timers: app.db.listTimers(key).length,
             dcMeta: app.db.listMetaKeys(`dc_welcome:${key}:%`).length,
             remoteTokens: app.db.listMetaKeys(`remote_token:${key}:%`).length,
@@ -161,7 +145,7 @@ export default test<Act, Record<string, never>, { db: typeof dbHost }>({
       choice<Act>({ op: "append_msg", companion: "cake", channel: "in_person", peer: "", sameTs: true }),
       choice<Act>({ op: "append_msg", companion: "cake", channel: "deltachat", peer: "sam@x", sameTs: false }),
       choice<Act>({ op: "append_msg", companion: "cake", channel: "deltachat", peer: "alex@x", sameTs: true }),
-      choice<Act>({ op: "save_story_progress", companion: "cake" }),
+      choice<Act>({ op: "seed_companion_state", companion: "cake", ownerName: "Sammy" }),
       choice<Act>({ op: "delete_companion", companion: "cake" }),
       choice<Act>({ op: "recreate_companion", companion: "cake" }),
     ];
@@ -185,7 +169,6 @@ export default test<Act, Record<string, never>, { db: typeof dbHost }>({
         expect(d.session, "deleted-companion-no-session").toEqual(false);
         expect(d.messages, "deleted-companion-no-messages").toEqual(0);
         expect(d.memory, "deleted-companion-no-memory").toEqual(0);
-        expect(d.progress, "deleted-companion-no-story-progress").toEqual(false);
         expect(d.timers, "deleted-companion-no-timers").toEqual(0);
         expect(d.dcMeta, "deleted-companion-no-dc-meta").toEqual(0);
         expect(d.remoteTokens, "deleted-companion-no-remote-tokens").toEqual(0);

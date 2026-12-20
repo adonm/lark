@@ -1,11 +1,12 @@
-// Small operator CLI. Every command talks to the running brain over the same
-// loopback HTTP API the remote page uses; it never opens the database itself.
+// Small operator CLI. Runtime commands talk to the running Lark server over
+// the loopback HTTP API; offline library downloads/builds run locally via
+// library_build.ts.
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { songRecognizerReady } from "./song_id.ts";
+import { runLibraryCli } from "./library_build.ts";
 import { errMessage, humanBytes } from "./util.ts";
 
 interface Json {
@@ -131,9 +132,10 @@ async function status(): Promise<void> {
 }
 
 function printCompanion(companion: Json): void {
+  const owner = str(companion.owner_name) === "" ? "" : `\towner=${str(companion.owner_name)}`;
   const dc = companion.dc_account_id === 0 || companion.dc_account_id === undefined ? "" : `\tdc=${str(companion.dc_account_id)}`;
   process.stdout.write(
-    `${str(companion.id)}\t${str(companion.name)}\tonline=${String(companion.online)}\tdormant=${String(companion.dormant)}${dc}\n`,
+    `${str(companion.id)}\t${str(companion.name)}${owner}\tonline=${String(companion.online)}\tdormant=${String(companion.dormant)}${dc}\n`,
   );
 }
 
@@ -145,9 +147,6 @@ function printTerminal(terminal: Json): void {
 
 async function doctor(): Promise<number> {
   const problems: string[] = [];
-  const socket = process.env.LARK_EDGE_SOCK ?? join(dataDir(), "edge.sock");
-  if (!existsSync(socket)) problems.push(`edge socket missing: ${socket}`);
-  if (!songRecognizerReady()) problems.push("song recognizer (shazamio-core) is unavailable");
   try {
     const health = await request("/health", {}, 5000);
     if (health.ok !== true) problems.push("/health did not report ok");
@@ -198,6 +197,31 @@ async function companions(args: string[]): Promise<void> {
     return;
   }
   throw new Error("Usage: lark companions [add <name> <form> | rm <id>]");
+}
+
+async function ownerCmd(args: string[]): Promise<void> {
+  if (args.length < 2) throw new Error("Usage: lark owner <companion> <name>");
+  const id = args[0]!;
+  const ownerName = args.slice(1).join(" ").trim();
+  const response = await request(`/api/companions/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ owner_name: ownerName }),
+  });
+  process.stdout.write(
+    `Updated ${str(response.id)} (${str(response.name)}) owner=${str(response.owner_name)}\n`,
+  );
+}
+
+async function intercomCmd(args: string[]): Promise<void> {
+  if (args.length < 2) throw new Error("Usage: lark intercom <target|all> <message>");
+  const to = args[0]!;
+  const text = args.slice(1).join(" ").trim();
+  if (text === "") throw new Error("Usage: lark intercom <target|all> <message>");
+  const response = await request("/api/intercom", {
+    method: "POST",
+    body: JSON.stringify({ to, text }),
+  });
+  process.stdout.write(`Intercom sent to ${str(response.targetLabel || to)} (${num(response.count)} device${num(response.count) === 1 ? "" : "s"})\n`);
 }
 
 async function terminals(args: string[]): Promise<void> {
@@ -292,7 +316,7 @@ async function modelsCmd(args: string[]): Promise<void> {
     if (Object.keys(patch).length === 0) throw new Error(MODELS_USAGE);
     printModels(await request("/api/models", { method: "PATCH", body: JSON.stringify(patch) }));
     if (patch.deep !== undefined) {
-      process.stdout.write("Note: primary and fallback apply immediately; restart lark-brain.service for deep subagent changes.\n");
+      process.stdout.write("Note: primary and fallback apply immediately; restart lark.service for deep subagent changes.\n");
     }
     return;
   }
@@ -300,12 +324,12 @@ async function modelsCmd(args: string[]): Promise<void> {
 }
 
 async function library(args: string[]): Promise<void> {
-  if (args.length > 1) throw new Error("Usage: lark library [--plan|--status]");
-  if (args.length === 1 && args[0] !== "--plan" && args[0] !== "--status") {
-    throw new Error("Usage: lark library [--plan|--status]");
+  if (args.length === 0 || (args.length === 1 && (args[0] === "--plan" || args[0] === "--status"))) {
+    const plan = await request("/api/library");
+    process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
+    return;
   }
-  const plan = await request("/api/library");
-  process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
+  await runLibraryCli(args);
 }
 
 const OTA_HOST_RE = /^[a-zA-Z0-9][a-zA-Z0-9.-]*(:[0-9]+)?$/;
@@ -429,6 +453,12 @@ export async function run(argv: string[]): Promise<number> {
       case "companions":
         await companions(args);
         return 0;
+      case "owner":
+        await ownerCmd(args);
+        return 0;
+      case "intercom":
+        await intercomCmd(args);
+        return 0;
       case "terminals":
         await terminals(args);
         return 0;
@@ -451,7 +481,7 @@ export async function run(argv: string[]): Promise<number> {
       case "help":
       case "--help":
         process.stdout.write(
-          "Usage: lark <status|doctor|models|companions|terminals|tunnels|capture|library|ota|deploy> [args]\n",
+          "Usage: lark <status|doctor|owner|intercom|models|companions|terminals|tunnels|capture|library|ota> [args]\n",
         );
         return command === undefined ? 1 : 0;
       default:

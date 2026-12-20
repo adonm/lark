@@ -1,4 +1,4 @@
-// The six native tools handed to the embedded OpenCode host (exposed in
+// The five native tools handed to the embedded OpenCode host (exposed in
 // psychoscript Code Mode under `tools.lark.*`).
 import { Plugin } from "@opencode/plugin";
 import type { Tool } from "@opencode/schema/tool";
@@ -6,14 +6,13 @@ import type { Tool } from "@opencode/schema/tool";
 type ToolSchema = Tool.ValueSchema;
 import type { CompanionPatch, LarkDb } from "./db.ts";
 import type { Library, SourceChoice } from "./library.ts";
-import { parseTwee, slugFromTitle, tweeFromText, type Story } from "./stories.ts";
 import { formatLocalTime, timerStateFromRow, type TimerEdit, type TimerScheduler } from "./timers.ts";
 import type { CompanionInstruction, EmitEvent } from "./opencode.ts";
 import type { SpeculationGate } from "./oc_plugins.ts";
-import type { TuneNote } from "./edge_client.ts";
-import type { SongMatch } from "./song_id.ts";
+import type { TuneNote } from "./edge/types.ts";
 import type { PortraitSpec } from "./portraits.ts";
 import { VOICES } from "./router_ui.ts";
+import { resolveCompanionTarget } from "./router_voice.ts";
 import { clockParts } from "./util.ts";
 
 export class ToolInputError extends Error {
@@ -210,7 +209,6 @@ export interface AudioOps {
     title?: string,
   ): Promise<Record<string, unknown>>;
   ambient?(companionId: string, kind: string, durationS: number, sleepDim?: boolean): Promise<Record<string, unknown>>;
-  identify(companionId: string, seconds: number): Promise<SongMatch & Record<string, unknown>>;
   stop(companionId: string): Promise<Record<string, unknown>>;
 }
 
@@ -271,7 +269,6 @@ export function nativeTools(deps: ToolDeps): NativeTool[] {
   return [
     stateTool(deps),
     patchTool(deps),
-    storyTool(deps),
     libraryTool(deps),
     emitTool(deps),
     audioTool(deps),
@@ -285,7 +282,7 @@ export function toolPlugin(deps: ToolDeps): Plugin.Plugin {
       await ctx.tool.transform((editor) => {
         editor.namespace({
           name: "lark",
-          description: "Companion state, patches, stories, offline library, speech, and audio tools",
+          description: "Companion state, patches, offline library, speech, and audio tools",
         });
         for (const tool of nativeTools(deps)) editor.add(tool);
       });
@@ -296,8 +293,8 @@ export function toolPlugin(deps: ToolDeps): Plugin.Plugin {
 const STATE_INPUT = obj({
   companion_id: str({ max: 64 }).optional(),
   include: arr(
-    oneOf(["me", "companions", "terminals", "messages", "memory", "timers", "stories"]),
-    { max: 7 },
+    oneOf(["me", "companions", "terminals", "messages", "memory", "timers"]),
+    { max: 6 },
   ).optional(),
   messages_limit: int({ min: 1, max: 30 }).optional(),
   messages_cursor: obj({
@@ -311,14 +308,14 @@ const STATE_INPUT = obj({
 function stateTool(deps: ToolDeps): NativeTool {
   return defineTool(
     "state",
-    "Read companion, terminal, message, memory, timer, and story state. Message pages use a (before_ts, before_id) cursor.",
+    "Read companion, terminal, message, memory, and timer state. Message pages use a (before_ts, before_id) cursor.",
     STATE_INPUT,
     (args, context) => {
       const companionId = args.companion_id === undefined
         ? deps.companionFor(context.sessionID)
         : args.companion_id.toLowerCase();
       if (companionId === undefined) throw new ToolInputError("companion_id is required");
-      const include = args.include ?? ["me", "messages", "memory", "timers", "stories"];
+      const include = args.include ?? ["me", "messages", "memory", "timers"];
       const nowDate = new Date((deps.now ?? (() => Date.now()))());
       const clock = clockParts(nowDate.getTime());
       const out: Record<string, unknown> = {
@@ -368,9 +365,6 @@ function stateTool(deps: ToolDeps): NativeTool {
       if (include.includes("timers")) {
         out.timers = deps.timers?.list(companionId) ?? deps.db.listTimers(companionId).map((row) => timerStateFromRow(row, nowDate));
       }
-      if (include.includes("stories")) {
-        out.stories = deps.db.listStories().map(({ twee: _twee, ...story }) => story);
-      }
       return textResult(out);
     },
   );
@@ -390,30 +384,11 @@ function timerEdit(raw: NonNullable<ReturnType<typeof PATCH_INPUT.parse>["timer"
   };
 }
 
-/** Store a parsed story and return the shape both story tools report. */
-function saveParsedStory(
-  db: LarkDb,
-  parsed: Story,
-  twee: string,
-  author: string,
-  explicitId?: string,
-): { id: string; title: string; passages: number; author: string } {
-  const id = explicitId ?? slugFromTitle(parsed.title);
-  db.saveStory({
-    id,
-    title: parsed.title,
-    twee,
-    author,
-    updatedAt: Date.now(),
-    passages: parsed.passages.length,
-  });
-  return { id, title: parsed.title, passages: parsed.passages.length, author };
-}
-
 const PATCH_INPUT = obj({
   companion_id: str({ max: 64 }).optional(),
   companion: obj({
     name: str({ max: 80 }).optional(),
+    owner_name: str({ max: 80 }).optional(),
     personality: str({ max: 2000 }).optional(),
     voice: str({ max: 64 }).optional(),
     form: str({ max: 80 }).optional(),
@@ -476,6 +451,9 @@ function patchTool(deps: ToolDeps): NativeTool {
             if (name === "") throw new ToolInputError("companion.name cannot be empty");
             patch.name = name;
           }
+          if (args.companion.owner_name !== undefined) {
+            patch.ownerName = args.companion.owner_name.trim();
+          }
           if (args.companion.personality !== undefined) patch.personality = args.companion.personality;
           if (args.companion.voice !== undefined) {
             if (!VOICES.some((voice) => voice.id === args.companion!.voice)) {
@@ -517,15 +495,21 @@ function patchTool(deps: ToolDeps): NativeTool {
           const saved = deps.db.patchCompanion(companionId, patch);
           if (saved === undefined) throw new ToolInputError(`companion ${companionId} not found`);
           out.companion = saved;
-          if ((patch.name !== undefined || patch.personality !== undefined) && deps.companionFor(context.sessionID) !== undefined) {
+          if (
+            (patch.name !== undefined || patch.personality !== undefined || patch.ownerName !== undefined) &&
+            deps.companionFor(context.sessionID) === saved.id
+          ) {
             await deps.setCompanion(context.sessionID, {
               id: saved.id,
               name: saved.name,
               personality: saved.personality,
+              ownerName: saved.ownerName,
             });
           }
           if (
             patch.name !== undefined ||
+            patch.ownerName !== undefined ||
+            patch.personality !== undefined ||
             patch.form !== undefined ||
             patch.voice !== undefined ||
             patch.portraitId !== undefined
@@ -586,55 +570,8 @@ function patchTool(deps: ToolDeps): NativeTool {
   );
 }
 
-const STORY_INPUT = obj({
-  op: oneOf(["create", "update", "get", "delete"]),
-  id: str({ max: 64 }).optional(),
-  twee: str({ max: 65536 }).optional(),
-  author: str({ max: 200 }).optional(),
-});
-
-function storyTool(deps: ToolDeps): NativeTool {
-  return defineTool(
-    "story",
-    "Create, update, get, or delete a Twee 3 story. Input is validated before it is stored.",
-    STORY_INPUT,
-    (args, context) => {
-      const op = args.op;
-      if (op === "get") {
-        const id = args.id;
-        if (id === undefined) throw new ToolInputError("story.get requires id");
-        const story = deps.db.getStory(id);
-        if (story === undefined) throw new ToolInputError(`story ${id} not found`);
-        const companionId = deps.companionFor(context.sessionID);
-        const progress = companionId === undefined ? undefined : deps.db.getStoryProgress(companionId, id);
-        return textResult({ story, ...(progress === undefined ? {} : { progress }) });
-      }
-      if (op === "delete") {
-        const id = args.id;
-        if (id === undefined) throw new ToolInputError("story.delete requires id");
-        return deps.gate.mutate(context.sessionID, context.signal, () => {
-          if (deps.db.getStory(id) === undefined) throw new ToolInputError(`story ${id} not found`);
-          deps.db.deleteStory(id);
-          return textResult({ id, deleted: true });
-        });
-      }
-      const twee = args.twee;
-      if (twee === undefined) throw new ToolInputError(`story.${op} requires twee`);
-      return deps.gate.mutate(context.sessionID, context.signal, () => {
-        const parsed = parseTwee(twee);
-        const storyId = args.id ?? slugFromTitle(parsed.title);
-        const existing = deps.db.getStory(storyId);
-        if (op === "create" && existing !== undefined) throw new ToolInputError(`story ${storyId} already exists`);
-        if (op === "update" && existing === undefined) throw new ToolInputError(`story ${storyId} not found`);
-        const author = args.author ?? existing?.author ?? "";
-        return textResult(saveParsedStory(deps.db, parsed, twee, author, storyId));
-      });
-    },
-  );
-}
-
 const LIBRARY_INPUT = obj({
-  op: oneOf(["search", "read", "list", "import", "random", "stats"]),
+  op: oneOf(["search", "read", "list", "random", "stats"]),
   query: str({ max: 500 }).optional(),
   topic: str({ max: 200 }).optional(),
   source: oneOf(["auto", "simple", "enwiki", "gutenberg"]).optional(),
@@ -646,9 +583,9 @@ const LIBRARY_INPUT = obj({
 function libraryTool(deps: ToolDeps): NativeTool {
   return defineTool(
     "library",
-    "Search, read, list, import, sample random/trivia entries, or inspect stats for the offline library (Simple Wikipedia, English Wikipedia, and Project Gutenberg).",
+    "Search, read, list, sample random/trivia entries, or inspect stats for the offline library (Simple Wikipedia, English Wikipedia, and Project Gutenberg).",
     LIBRARY_INPUT,
-    (args, context) => {
+    (args) => {
       const library = deps.library;
       if (library === undefined) throw new ToolInputError("library is unavailable");
       const source: SourceChoice = args.source ?? "auto";
@@ -668,15 +605,7 @@ function libraryTool(deps: ToolDeps): NativeTool {
           library.random({ source, ...(args.topic === undefined ? {} : { topic: args.topic }) }),
         );
       }
-      if (args.op === "stats") return textResult(library.stats());
-      const ref = args.ref;
-      if (ref === undefined) throw new ToolInputError("ref is required");
-      return deps.gate.mutate(context.sessionID, context.signal, () => {
-        const loaded = library.sourceText(source, ref);
-        const twee = tweeFromText(loaded.title, loaded.text);
-        const parsed = parseTwee(twee);
-        return textResult({ ...saveParsedStory(deps.db, parsed, twee, loaded.author), source: loaded.used });
-      });
+      return textResult(library.stats());
     },
   );
 }
@@ -694,7 +623,7 @@ function tuneNotes(notes: readonly TuneNote[] | undefined): TuneNote[] {
 }
 
 const AUDIO_INPUT = obj({
-  op: oneOf(["metronome", "tune", "ambient", "identify", "stop"]),
+  op: oneOf(["metronome", "tune", "ambient", "stop"]),
   bpm: int({ min: 30, max: 240 }).optional(),
   beats: int({ min: 1, max: 12 }).optional(),
   duration_s: int({ min: 5, max: 3600 }).optional(),
@@ -710,20 +639,18 @@ const AUDIO_INPUT = obj({
     { min: 1, max: 64 },
   ).optional(),
   title: str({ max: 80 }).optional(),
-  seconds: int({ min: 6, max: 10 }).optional(),
 });
 
 function audioTool(deps: ToolDeps): NativeTool {
   return defineTool(
     "audio",
-    "Play a sample-exact metronome, a short hum/chime/pluck tune, or a procedural ambient soundscape (rain, pink, brown, ocean, campfire, lullaby), identify music playing nearby, or stop current playback.",
+    "Play a sample-exact metronome, a short hum/chime/pluck tune, or a procedural ambient soundscape (rain, pink, brown, ocean, campfire, lullaby), or stop current playback.",
     AUDIO_INPUT,
     (args, context, raw) => {
       const fields: Record<string, readonly string[]> = {
         metronome: ["op", "bpm", "beats", "duration_s"],
         tune: ["op", "style", "tempo", "notes", "title"],
         ambient: ["op", "kind", "duration_s", "sleep_dim"],
-        identify: ["op", "seconds"],
         stop: ["op"],
       };
       onlyKeys(expectObject(raw, "audio"), fields[args.op] ?? ["op"], "audio");
@@ -760,12 +687,6 @@ function audioTool(deps: ToolDeps): NativeTool {
             await audio.ambient(companionId, args.kind ?? "rain", dur, args.sleep_dim ?? false),
           );
         }
-        if (args.op === "identify") {
-          const result: Record<string, unknown> = { ...(await audio.identify(companionId, args.seconds ?? 7)) };
-          delete result.terminal_id;
-          delete result.seconds;
-          return textResult(result);
-        }
         return textResult(await audio.stop(companionId));
       });
     },
@@ -778,9 +699,22 @@ const EMIT_INPUT = obj({
 });
 
 function emitTool(deps: ToolDeps): NativeTool {
-  return defineTool("emit", "Emit a spoken line to a terminal.", EMIT_INPUT, (args, context) => {
+  return defineTool("emit", "Emit a spoken line to a companion (by ID, name, or owner name) or all rooms.", EMIT_INPUT, (args, context) => {
     const event: EmitEvent = {};
-    if (args.to !== undefined) event.to = args.to;
+    if (args.to !== undefined) {
+      const raw = args.to.trim();
+      const lower = raw.toLowerCase();
+      if (lower === "all" || lower === "everyone" || lower === "all rooms") {
+        event.to = "all";
+      } else if (raw !== "") {
+        const matched = resolveCompanionTarget(deps.db, raw);
+        event.to = matched !== undefined ? matched.id : raw;
+      }
+    }
+    if (event.to === undefined) {
+      const self = deps.companionFor(context.sessionID);
+      if (self !== undefined) event.to = self;
+    }
     if (args.say !== undefined) event.say = args.say;
     if (event.say === undefined) throw new ToolInputError("emit needs say");
     return deps.gate.mutate(context.sessionID, context.signal, () => {

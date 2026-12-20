@@ -2,6 +2,7 @@
 // active scheduler. The row shape matches the Go server's `timers` table.
 import { randomBytes } from "node:crypto";
 import type { LarkDb, TimerRow } from "./db.ts";
+import type { TuneNote } from "./edge/types.ts";
 import { pad2 } from "./util.ts";
 
 export const TIMER_DEDUP_WINDOW_MS = 2 * 60 * 1000;
@@ -219,15 +220,53 @@ export function parseTimerAt(raw: string): Date {
   throw new TimerError(400, "invalid timer timestamp");
 }
 
+export const TIMER_TUNE_TEMPO = 120;
+const TIMER_DEFAULT_NOTE_MS = 250;
+const TIMER_MS_PER_BEAT = 60_000 / TIMER_TUNE_TEMPO;
+const TIMER_NOTE_RE = /^(?:([A-Ga-g][#b]?[0-8])|(R|r|rest))(?::(\d{1,5}))?$/;
+
 function parseNotes(value: string | readonly string[] | undefined): string[] {
   if (value === undefined) return [];
   const parts = typeof value === "string" ? value.split(/\s+/).filter(Boolean) : [...value];
-  for (const part of parts) {
-    if (!/^[A-Ga-g][#b]?\d{1,2}:\d{1,5}$/.test(part)) {
-      throw new TimerError(400, "timer notes must look like C5:150 E5:150");
+  const out: string[] = [];
+  for (const raw of parts) {
+    const match = TIMER_NOTE_RE.exec(raw.trim());
+    if (match === null) {
+      throw new TimerError(400, "timer notes must look like C5, R, or C5:150 E5:150");
+    }
+    const note = match[1] !== undefined ? match[1] : "R";
+    if (match[3] !== undefined) {
+      const ms = Number.parseInt(match[3], 10);
+      if (!Number.isInteger(ms) || ms < 1) {
+        throw new TimerError(400, "timer notes must look like C5, R, or C5:150 E5:150");
+      }
+      out.push(`${note}:${ms}`);
+    } else {
+      out.push(`${note}:${TIMER_DEFAULT_NOTE_MS}`);
     }
   }
-  return parts;
+  return out;
+}
+
+/** Convert stored timer notes (`NOTE:MS` or `NOTE`) into TuneNote entries at 120 BPM. */
+export function timerNotesToTune(notes: readonly string[]): TuneNote[] {
+  const out: TuneNote[] = [];
+  let totalBeats = 0;
+  for (const raw of notes) {
+    if (out.length >= 64) break;
+    const match = TIMER_NOTE_RE.exec(raw.trim());
+    if (match === null) continue;
+    const note = match[1] !== undefined ? match[1] : "R";
+    const ms = match[3] !== undefined ? Number.parseInt(match[3], 10) : TIMER_DEFAULT_NOTE_MS;
+    const beats = Math.max(
+      0.25,
+      Math.min(4, (Number.isFinite(ms) && ms > 0 ? ms : TIMER_DEFAULT_NOTE_MS) / TIMER_MS_PER_BEAT),
+    );
+    if (totalBeats + beats > 60) break;
+    totalBeats += beats;
+    out.push({ note, beats });
+  }
+  return out;
 }
 
 function parseChime(value: string): Chime {

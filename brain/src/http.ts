@@ -6,7 +6,7 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { extname, join, normalize, sep } from "node:path";
 import type { LarkDb, Terminal } from "./db.ts";
-import type { EdgeClient, EdgeHit } from "./edge_client.ts";
+import type { EdgeApi } from "./edge/types.ts";
 import { DEFAULT_VOICE, type Router } from "./router.ts";
 import { planLibrary } from "./library.ts";
 import { errMessage, slugify } from "./util.ts";
@@ -15,6 +15,7 @@ import { REMOTE_PATH, type RemoteManager } from "./remote.ts";
 import type { DcService } from "./deltachat.ts";
 import type { PortraitManager, PortraitSpec } from "./portraits.ts";
 import type { ModelConfigView, ModelSpecs } from "./opencode.ts";
+import type { TimerScheduler } from "./timers.ts";
 import {
   REMOTE_CSP,
   assertIdle,
@@ -40,10 +41,11 @@ export interface HttpOptions {
   adminToken: string;
   dataDir: string;
   db: LarkDb;
-  edge: EdgeClient;
+  edge: EdgeApi;
   router: Router;
   remote: RemoteManager;
   captures: CaptureStore;
+  timers?: TimerScheduler;
   dc?: DcService;
   portraits?: PortraitManager;
   remoteDir?: string;
@@ -77,6 +79,7 @@ function companionEntry(db: LarkDb, router: Router, id: string): Record<string, 
   return {
     id: companion.id,
     name: companion.name,
+    owner_name: companion.ownerName,
     form: companion.form,
     personality: companion.personality,
     voice: companion.voice === "" ? DEFAULT_VOICE : companion.voice,
@@ -115,6 +118,7 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
     router,
     remote,
     captures,
+    ...(options.timers === undefined ? {} : { timers: options.timers }),
     ...(options.portraits === undefined ? {} : { portraits: options.portraits }),
     ...(options.remoteDir === undefined ? {} : { remoteDir: options.remoteDir }),
     ...(options.models === undefined ? {} : { models: options.models }),
@@ -172,11 +176,9 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
       const models: Record<string, { state: string }> = {};
       for (const [name, state] of router.models) models[name] = { state };
       if (Object.keys(models).length === 0) {
-        try {
-          const health = await options.edge.health();
-          for (const [name, state] of Object.entries(health.models)) models[name] = { state: state.state, ...(state.error === undefined ? {} : { error: state.error }) };
-        } catch {
-          // Edge restarting; report models as unavailable below.
+        const health = options.edge.health();
+        for (const [name, state] of Object.entries(health.models)) {
+          models[name] = { state: state.state, ...(state.error === undefined ? {} : { error: state.error }) };
         }
       }
       const values = Object.values(models);
@@ -219,6 +221,18 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
       sendJson(res, 200, { ok: true, ...result });
       return;
     }
+    if (path === "/api/intercom" && method === "POST") {
+      const body = await readJson(req);
+      const message = text(body.text, "text", 500).trim();
+      if (message === "") throw fail(400, "text cannot be empty");
+      const to = optionalText(body.to, "to", 128)?.trim() || "all";
+      const from = optionalText(body.from, "from", 80)?.trim() ?? "";
+      const result = await router.deliverIntercom({ fromLabel: from, target: to, message });
+      if (!result.matched) throw fail(404, "Target companion not found");
+      if (result.count === 0) throw fail(409, to === "all" ? "No devices are online" : `${result.targetLabel} is offline`);
+      sendJson(res, 200, { ok: true, ...result });
+      return;
+    }
     if (path === "/api/models") {
       if (options.models === undefined) throw fail(503, "Model configuration unavailable");
       if (method === "GET") {
@@ -227,11 +241,14 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
       }
       if (method === "PATCH" || method === "PUT") {
         const patch = parseModelPatch(await readJson(req));
+        let updated: ModelConfigView;
         try {
-          sendJson(res, 200, options.models.set(patch));
+          updated = options.models.set(patch);
         } catch (error) {
           throw fail(400, errMessage(error));
         }
+        router.notify();
+        sendJson(res, 200, updated);
         return;
       }
       throw fail(404, "Not found");
@@ -246,9 +263,10 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
         const name = text(body.name, "name", 80).trim();
         if (name === "") throw fail(400, "name cannot be empty");
         const form = optionalText(body.form, "form", 80) ?? "";
+        const ownerName = optionalText(body.owner_name, "owner_name", 80)?.trim() ?? "";
         const id = slug(name);
         if (db.getCompanion(id) !== undefined) throw fail(409, "A companion with that name exists");
-        db.upsertCompanion({ id, name, form, configured: true, voice: DEFAULT_VOICE });
+        db.upsertCompanion({ id, name, ownerName, form, configured: true, voice: DEFAULT_VOICE });
         void options.dc?.syncAccounts().catch(() => undefined);
         sendJson(res, 201, companionEntry(db, router, id));
         return;
@@ -268,6 +286,7 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
         const body = await readJson(req);
         const patch: Parameters<LarkDb["patchCompanion"]>[1] = {};
         if (body.name !== undefined) patch.name = text(body.name, "name", 80).trim() || "Lark";
+        if (body.owner_name !== undefined) patch.ownerName = text(body.owner_name, "owner_name", 80).trim();
         if (body.personality !== undefined) patch.personality = text(body.personality, "personality", 2000);
         if (body.voice !== undefined) patch.voice = text(body.voice, "voice", 64);
         if (body.form !== undefined) patch.form = text(body.form, "form", 80);
@@ -303,12 +322,8 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
       const rest = path.slice("/api/terminals/".length);
       if (rest.endsWith("/hits") && method === "GET") {
         const id = rest.slice(0, -"/hits".length);
-        try {
-          const reply = await options.edge.hits(id);
-          sendJson(res, 200, { ...reply, hits: reply.hits.map((hit: EdgeHit) => ({ id: hit.ID, label: hit.Label ?? "", action: "", value: "", x1: hit.X1, y1: hit.Y1, x2: hit.X2, y2: hit.Y2 })) });
-        } catch (error) {
-          throw fail(404, errMessage(error));
-        }
+        const hits = options.edge.hits(id);
+        sendJson(res, 200, { hits });
         return;
       }
       const attach = async (id: string, rawCompanionId: unknown, row: Terminal | undefined): Promise<void> => {

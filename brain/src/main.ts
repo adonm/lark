@@ -1,24 +1,24 @@
-// Process entry point: compose the typed brain, edge client, Delta Chat,
-// portraits, remote controls and HTTP server, then shut every child and socket
-// down in reverse order. Configuration is environment-only so systemd can own
-// secrets and paths.
+// Unified Lark host entry point: compose the in-process Edge (TCP v2 terminal
+// server + Hex STT + Phonon TTS + Silero/SmartTurn + pixel renderer), embedded
+// OpenCode Brain, Router, Delta Chat, Portraits, Remote Controls, Timers, and
+// HTTP server in one Node 26 process, shutting everything down in reverse order.
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LarkDb } from "./db.ts";
-import { EdgeClient } from "./edge_client.ts";
+import { Edge, type EdgeConfig } from "./edge/edge.ts";
+import { DEFAULT_DEVICE_PORT } from "./edge/proto.ts";
 import { Brain } from "./opencode.ts";
 import { Library } from "./library.ts";
-import { TimerScheduler, type Timer } from "./timers.ts";
+import { CHIMES, TIMER_TUNE_TEMPO, TimerScheduler, timerNotesToTune, type Chime, type Timer } from "./timers.ts";
 import { DcService } from "./deltachat.ts";
 import { PortraitManager } from "./portraits.ts";
 import { CaptureStore } from "./capture.ts";
 import { RemoteManager, resolveTunnelBin } from "./remote.ts";
-import { Router } from "./router.ts";
+import { Router, resolveCompanionTarget } from "./router.ts";
 import { startHttp, type RunningHttp } from "./http.ts";
-import { identifySong } from "./song_id.ts";
 import type { AudioOps } from "./tools.ts";
 import { errMessage } from "./util.ts";
 
@@ -29,7 +29,8 @@ export interface RuntimeConfig {
   adminToken: string;
   host: string;
   port: number;
-  edgeSock: string;
+  edgeHost: string;
+  edgePort: number;
   relay: string;
   dcBin: string | undefined;
   llmBaseURL: string | undefined;
@@ -46,14 +47,17 @@ export interface RuntimeConfig {
 export interface RuntimeOptions {
   config: RuntimeConfig;
   log?: (line: string) => void;
+  /** Optional overrides passed directly to the in-process Edge (e.g. test doubles). */
+  edge?: Partial<EdgeConfig>;
 }
 
 export interface Runtime {
   config: RuntimeConfig;
   db: LarkDb;
-  edge: EdgeClient;
+  edge: Edge;
   brain: Brain;
   router: Router;
+  timers: TimerScheduler;
   dc: DcService | undefined;
   portraits: PortraitManager;
   remote: RemoteManager;
@@ -95,7 +99,11 @@ export function configFromEnv(): RuntimeConfig {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const directory = resolve(env("LARK_DIRECTORY", process.cwd()));
   const port = Number.parseInt(env("LARK_PORT", "8765"), 10);
-  const dcBin = env("LARK_DC_RPC_BIN") || (existsSync("/usr/local/bin/deltachat-rpc-server") ? "/usr/local/bin/deltachat-rpc-server" : "deltachat-rpc-server");
+  const rawEdgePort = env("LARK_DEVICE_PORT") || env("LARK_EDGE_PORT") || String(DEFAULT_DEVICE_PORT);
+  const edgePort = Number.parseInt(rawEdgePort, 10);
+  const dcBin =
+    env("LARK_DC_RPC_BIN") ||
+    (existsSync("/usr/local/bin/deltachat-rpc-server") ? "/usr/local/bin/deltachat-rpc-server" : "deltachat-rpc-server");
   const tunnelBin = resolveTunnelBin();
   return {
     directory,
@@ -104,7 +112,8 @@ export function configFromEnv(): RuntimeConfig {
     adminToken: loadToken(dataDir),
     host: env("LARK_HOST", "127.0.0.1"),
     port: Number.isInteger(port) && port >= 0 ? port : 8765,
-    edgeSock: env("LARK_EDGE_SOCK", join(dataDir, "edge.sock")),
+    edgeHost: env("LARK_EDGE_HOST", "0.0.0.0"),
+    edgePort: Number.isInteger(edgePort) && edgePort >= 0 ? edgePort : DEFAULT_DEVICE_PORT,
     relay: env("LARK_CHATMAIL_RELAY", "nine.testrun.org"),
     dcBin: bool("LARK_DISABLE_DC") ? undefined : dcBin,
     llmBaseURL: env("LARK_LLM_BASE_URL") || undefined,
@@ -119,17 +128,26 @@ export function configFromEnv(): RuntimeConfig {
   };
 }
 
+function isChime(value: string): value is Chime {
+  return (CHIMES as readonly string[]).includes(value);
+}
+
 export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
   const config = options.config;
-  const log = options.log ?? ((line: string) => process.stderr.write(`lark-brain: ${line}\n`));
+  const log = options.log ?? ((line: string) => process.stderr.write(`lark: ${line}\n`));
   mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
   mkdirSync(config.opencodeDataDir, { recursive: true, mode: 0o700 });
   const db = new LarkDb(config.dbPath);
   const library = new Library(config.libraryDir);
-  const edge = new EdgeClient({
-    socketPath: config.edgeSock,
-    log: (line) => log(line),
+  const edge = new Edge({
+    host: config.edgeHost,
+    port: config.edgePort,
+    token: config.adminToken,
+    dataDir: config.dataDir,
+    log,
+    ...options.edge,
   });
+
   let router: Router | undefined;
   let portraitsRef: PortraitManager | undefined;
   const requireRouter = (): Router => {
@@ -148,15 +166,17 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
         log(`timer ${timer.id} fired for ${timer.companionId}, but no terminal is online`);
         return;
       }
-      if (timer.chime !== "") {
+      if (isChime(timer.chime)) {
         log(`timer ${timer.id} chime ${timer.chime}`);
         edge.chime(terminal, timer.chime);
       }
       if (timer.notes.length > 0) {
-        const tune = timer.notes.map((note) => ({ note, beats: 0.5 }));
-        void router.audioTune(timer.companionId, 120, "chime", tune, timer.label).catch((error: unknown) => {
-          log(`timer ${timer.id} notes: ${errMessage(error)}`);
-        });
+        const tune = timerNotesToTune(timer.notes);
+        if (tune.length > 0) {
+          void router.audioTune(timer.companionId, TIMER_TUNE_TEMPO, "chime", tune, timer.label).catch((error: unknown) => {
+            log(`timer ${timer.id} notes: ${errMessage(error)}`);
+          });
+        }
       }
       if (timer.wakeAgent) {
         void router.wakeTimer(timer);
@@ -175,7 +195,6 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     metronome: (companionId, bpm, beats, durationS) => requireRouter().audioMetronome(companionId, bpm, beats, durationS),
     tune: (companionId, tempo, style, notes, title) => requireRouter().audioTune(companionId, tempo, style, notes, title),
     ambient: (companionId, kind, durationS, sleepDim) => requireRouter().audioAmbient(companionId, kind, durationS, sleepDim),
-    identify: (companionId, seconds) => requireRouter().audioIdentify(companionId, seconds),
     stop: (companionId) => requireRouter().audioStop(companionId),
   };
   const envModels = {
@@ -213,17 +232,15 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     },
     onEmit: (event) => {
       if (router === undefined || event.say === undefined) return;
-      if (event.to === "all") {
-        const seen = new Set<string>();
-        for (const terminal of router.onlineTerminals()) {
-          if (seen.has(terminal.companionId)) continue;
-          seen.add(terminal.companionId);
-          void router.sayNow(terminal.companionId, event.say);
-        }
+      const to = event.to?.trim() ?? "";
+      const lower = to.toLowerCase();
+      if (lower === "all" || lower === "everyone" || lower === "all rooms") {
+        void router.broadcast(event.say);
         return;
       }
-      if (event.to !== undefined && event.to !== "") {
-        void router.sayNow(event.to, event.say);
+      if (to !== "") {
+        const resolved = resolveCompanionTarget(db, to);
+        void router.sayNow(resolved?.id ?? to, event.say);
       } else {
         const first = router.defaultCompanion();
         if (first !== undefined) void router.sayNow(first.id, event.say);
@@ -265,9 +282,6 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
           remote,
           onTurn: async (turn) => await router?.notifyDcTurn(turn),
           onSay: async (companionId, text) => (await router?.sayNow(companionId, text)) ?? false,
-          onStory: async (companionId, storyId) => {
-            await router?.openStory(companionId, storyId, false);
-          },
         });
 
   router = new Router({
@@ -275,7 +289,6 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     edge,
     brain,
     portraits,
-    identifySong: (wavPath) => identifySong(wavPath),
     ...(dc === undefined ? {} : { dc }),
     log,
   });
@@ -288,17 +301,6 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     companionForTerminal: (terminalId) => router?.companionForTerminal(terminalId)?.id,
     log,
   });
-
-  edge.start();
-  try {
-    await edge.waitReady(10_000);
-  } catch (error) {
-    log(`edge not ready: ${errMessage(error)}`);
-  }
-
-  if (dc !== undefined) {
-    void dc.start().catch((error: unknown) => log(`Delta Chat: ${errMessage(error)}`));
-  }
 
   let http: RunningHttp | undefined;
   let closed = false;
@@ -327,6 +329,10 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
   };
 
   try {
+    await edge.start();
+    if (dc !== undefined) {
+      void dc.start().catch((error: unknown) => log(`Delta Chat: ${errMessage(error)}`));
+    }
     http = await startHttp({
       host: config.host,
       port: config.port,
@@ -337,6 +343,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
       router,
       remote,
       captures,
+      timers,
       ...(dc === undefined ? {} : { dc }),
       portraits,
       libraryDir: config.libraryDir,
@@ -357,6 +364,7 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     edge,
     brain,
     router,
+    timers,
     dc,
     portraits,
     remote,
@@ -369,31 +377,34 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
 export async function main(): Promise<void> {
   const runtime = await startRuntime({
     config: configFromEnv(),
-    log: (line) => process.stderr.write(`lark-brain: ${line}\n`),
+    log: (line) => process.stderr.write(`lark: ${line}\n`),
   });
+  let shuttingDown = false;
   const shutdown = (signal: string): void => {
-    process.stderr.write(`lark-brain: ${signal}, shutting down\n`);
+    if (shuttingDown) return;
+    shuttingDown = true;
+    process.stderr.write(`lark: ${signal}, shutting down\n`);
     void runtime
       .close()
       .then(() => {
-        process.exitCode = 0;
+        process.exit(0);
       })
       .catch((error: unknown) => {
-        process.stderr.write(`lark-brain: shutdown failed: ${String(error)}\n`);
-        process.exitCode = 1;
+        process.stderr.write(`lark: shutdown failed: ${String(error)}\n`);
+        process.exit(1);
       });
   };
   process.once("SIGINT", () => shutdown("SIGINT"));
   process.once("SIGTERM", () => shutdown("SIGTERM"));
   process.stderr.write(
-    `lark-brain: listening on ${runtime.config.host}:${runtime.http.port}, edge ${runtime.config.edgeSock}\n`,
+    `lark: listening on http://${runtime.config.host}:${runtime.http.port}, devices tcp ${runtime.config.edgeHost}:${runtime.edge.port}\n`,
   );
 }
 
 const invoked = process.argv[1] === undefined ? "" : resolve(process.argv[1]);
 if (invoked === fileURLToPath(import.meta.url)) {
   await main().catch((error: unknown) => {
-    process.stderr.write(`lark-brain: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+    process.stderr.write(`lark: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
     process.exitCode = 1;
   });
 }

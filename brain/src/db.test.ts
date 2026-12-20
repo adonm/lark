@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -62,44 +62,75 @@ test("schema exposes every table with stable column shapes", () => {
       "portrait_id",
       "identity_version",
       "identity_synced",
+      "owner_name",
     ],
   );
 });
 
-test("schema matches the live household database when it is present", () => {
+test("opening a copy of the live household database preserves rows and matches schema", () => {
   const live = join(homedir(), ".local/share/lark/lark.db");
   if (!existsSync(live)) return;
-  const liveDb = new DatabaseSync(live, { readOnly: true, timeout: 5000 });
+  const copyDir = mkdtempSync(join(tmpdir(), "lark-db-live-copy-"));
+  const copyPath = join(copyDir, "lark.db");
   try {
-    for (const table of SCHEMA_TABLES) {
-      const expected = columns(liveDb, table).map(normalized);
-      const actual = columns(db.raw(), table).map(normalized);
-      assert.deepEqual(actual, expected, `schema drift in ${table}`);
+    copyFileSync(live, copyPath);
+    for (const suffix of ["-wal", "-shm"]) {
+      if (existsSync(live + suffix)) copyFileSync(live + suffix, copyPath + suffix);
+    }
+    const readLive = new DatabaseSync(live, { readOnly: true, timeout: 5000 });
+    let liveCompanions: string[];
+    try {
+      liveCompanions = (readLive.prepare(`SELECT id FROM companions ORDER BY id`).all() as Array<{ id: string }>).map((r) => r.id);
+    } finally {
+      readLive.close();
+    }
+    const upgraded = new LarkDb(copyPath);
+    try {
+      for (const table of SCHEMA_TABLES) {
+        const expected = columns(db.raw(), table).map(normalized);
+        const actual = columns(upgraded.raw(), table).map(normalized);
+        assert.deepEqual(actual, expected, `schema drift in ${table}`);
+      }
+      assert.deepEqual(
+        upgraded.listCompanions().map((c) => c.id),
+        liveCompanions,
+      );
+      const removedTables = upgraded
+        .raw()
+        .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('stories', 'story_progress')`)
+        .all();
+      assert.equal(removedTables.length, 0);
+    } finally {
+      upgraded.close();
     }
   } finally {
-    liveDb.close();
+    rmSync(copyDir, { recursive: true, force: true });
   }
 });
 
-test("companions upsert, patch, list, and delete", () => {
+test("companions upsert, patch (including ownerName), list, and delete", () => {
   const created = db.upsertCompanion({
     id: "Cake",
     name: "Cake",
+    ownerName: "Sam",
     configured: true,
     personality: "a curious cat",
     voice: "juniper",
     updatedAt: 1000,
   });
   assert.equal(created.id, "cake");
+  assert.equal(created.ownerName, "Sam");
   assert.equal(created.configured, true);
   assert.equal(created.personality, "a curious cat");
 
-  const patched = db.patchCompanion("cake", { form: "fox", updatedAt: 2000 });
+  const patched = db.patchCompanion("cake", { form: "fox", ownerName: "Sammy", updatedAt: 2000 });
   assert.equal(patched?.form, "fox");
+  assert.equal(patched?.ownerName, "Sammy");
   assert.equal(patched?.updatedAt, 2000);
   assert.equal(db.patchCompanion("missing", { name: "x" }), undefined);
 
   db.upsertCompanion({ id: "biscuit", name: "Biscuit" });
+  assert.equal(db.getCompanion("biscuit")?.ownerName, "");
   assert.deepEqual(db.listCompanions().map((c) => c.id), ["biscuit", "cake"]);
 
   db.deleteCompanion("biscuit");
@@ -170,32 +201,6 @@ test("memory versions are optimistic and monotonic", () => {
   assert.equal(db.listMemory("shared").length, 1);
   db.deleteMemory("shared", "bins");
   assert.equal(db.getMemory("shared", "bins"), undefined);
-});
-
-test("stories and reading progress survive delete", () => {
-  db.saveStory({
-    id: "woods",
-    title: "The Woods",
-    twee: ":: StoryTitle\nThe Woods\n",
-    author: "Lark",
-    updatedAt: 5,
-    passages: 3,
-  });
-  assert.equal(db.getStory("woods")?.title, "The Woods");
-  db.saveStoryProgress({
-    companionId: "cake",
-    storyId: "woods",
-    passage: "Start",
-    page: 2,
-    flags: { has_key: true, coins: 2 },
-    updatedAt: 6,
-  });
-  const progress = db.getStoryProgress("cake", "woods");
-  assert.deepEqual(progress?.flags, { has_key: true, coins: 2 });
-  assert.equal(progress?.page, 2);
-  db.deleteStory("woods");
-  assert.equal(db.getStory("woods"), undefined);
-  assert.equal(db.getStoryProgress("cake", "woods"), undefined);
 });
 
 function message(id: string, tsMs: number, extra: Partial<Message> = {}): Message {
@@ -303,7 +308,7 @@ test("remote history never attributes an unpeered row by sender name", () => {
   assert.deepEqual(page.messages.map((m) => m.id), []);
 });
 
-test("snapshot joins fetch terminals with volume and stories with progress", () => {
+test("snapshot joins fetch terminals with volume", () => {
   db.upsertCompanion({ id: "joins", name: "Joins" });
   db.upsertTerminal({
     id: "term-a",
@@ -330,25 +335,5 @@ test("snapshot joins fetch terminals with volume and stories with progress", () 
   );
   db.setTerminalVolume("live-only", 33);
   assert.equal(db.getTerminalVolumes(["live-only", "term-b"]).get("live-only"), 33);
-
-  db.saveStory({ id: "join-a", title: "A", twee: ":: StoryTitle\nA\n", author: "", updatedAt: 2, passages: 2 });
-  db.saveStory({ id: "join-b", title: "B", twee: ":: StoryTitle\nB\n", author: "", updatedAt: 1, passages: 1 });
-  db.saveStoryProgress({
-    companionId: "joins",
-    storyId: "join-a",
-    passage: "Start",
-    page: 1,
-    flags: { has_key: true },
-    updatedAt: 5,
-  });
-  const stories = db.listStoriesWithProgress("joins");
-  assert.deepEqual(stories.map((row) => row.story.id), ["join-a", "join-b"]);
-  assert.equal(stories[0]?.progress?.passage, "Start");
-  assert.deepEqual(stories[0]?.progress?.flags, { has_key: true });
-  assert.equal(stories[1]?.progress, undefined);
-  assert.ok(db.listStoriesWithProgress("someone-else").every((row) => row.progress === undefined));
-
-  db.deleteStory("join-a");
-  db.deleteStory("join-b");
   db.deleteCompanion("joins");
 });

@@ -62,8 +62,6 @@ function afterLastUserTool(request: WireRequest): boolean {
   return messages.slice(lastPromptIndex(request) + 1).some((message) => message.role === "tool");
 }
 
-const TITLE_TWEE = ":: StoryTitle\nLantern\n\n:: Start {\"end\": true}\nA small light.\n";
-
 class MockModel {
   readonly requests: WireRequest[] = [];
   #server: http.Server;
@@ -162,10 +160,6 @@ class MockModel {
         }
         if (prompt.includes("BADPATCH")) {
           call("lark_patch", { companion: { name: "ShouldNotStick", bogus: 1 } });
-          return;
-        }
-        if (prompt.includes("TOOLSTORY")) {
-          call("lark_story", { op: "create", twee: TITLE_TWEE });
           return;
         }
         if (prompt.includes("TOOLLIBRARY")) {
@@ -281,7 +275,7 @@ async function until(predicate: () => boolean, label: string, timeoutMs = 5000):
 
 before(async () => {
   buildLibrary();
-  db.upsertCompanion({ id: "cake", name: "Cake", personality: "a curious cat" });
+  db.upsertCompanion({ id: "cake", name: "Cake", ownerName: "Sam", personality: "a curious cat" });
   await model.start();
   const timers = new TimerScheduler(db, { onFire: () => undefined, minSeconds: 0.01 });
   brain = await Brain.create({
@@ -299,10 +293,6 @@ before(async () => {
       tune: async (_companionId, tempo, style, notes) => {
         audioCalls.push(`tune:${tempo}:${style}:${notes.length}`);
         return { caption: `Tune · ${style}` };
-      },
-      identify: async () => {
-        audioCalls.push("identify");
-        return { matched: true, title: "Get Lucky", artist: "Daft Punk" };
       },
       stop: async () => {
         audioCalls.push("stop");
@@ -380,11 +370,17 @@ test("provider credentials are imported from the live OpenCode store", () => {
 
 test("in-process startup, companion instruction, and streaming deltas", async () => {
   model.reset();
-  const sessionID = await brain.createSession({ id: "cake", name: "Cake", personality: "a curious cat" });
+  const sessionID = await brain.createSession({ id: "cake", name: "Cake", ownerName: "Sam", personality: "a curious cat" });
   assert.equal(db.getSession("cake")?.sessionId, sessionID);
   const entries = await brain.sessionInstructions(sessionID);
   const companion = entries.find((entry) => entry.key === "lark.companion");
-  assert.deepEqual(companion?.value, { id: "cake", name: "Cake", personality: "a curious cat" });
+  assert.deepEqual(companion?.value, {
+    id: "cake",
+    name: "Cake",
+    ownerName: "Sam",
+    personality: "a curious cat",
+    instruction: "Primary user: Sam",
+  });
 
   const deltas: string[] = [];
   const generator = brain.runTurn({ sessionID, text: "STREAM please" });
@@ -403,8 +399,8 @@ test("in-process startup, companion instruction, and streaming deltas", async ()
 });
 
 test("two sessions stream concurrently from one multiplexed event subscription", async () => {
-  const first = await brain.createSession({ id: "cake", name: "Cake", personality: "a curious cat" });
-  const second = await brain.createSession({ id: "moss", name: "Moss", personality: "a sleepy turtle" });
+  const first = await brain.createSession({ id: "cake", name: "Cake", ownerName: "Sam", personality: "a curious cat" });
+  const second = await brain.createSession({ id: "moss", name: "Moss", ownerName: "", personality: "a sleepy turtle" });
   const [a, b] = await Promise.all([
     drain(brain.runTurn({ sessionID: first, text: "STREAM first session" })),
     drain(brain.runTurn({ sessionID: second, text: "STREAM second session" })),
@@ -414,7 +410,7 @@ test("two sessions stream concurrently from one multiplexed event subscription",
 });
 
 test("native tools round trip through the model", async () => {
-  const sessionID = await brain.createSession({ id: "cake", name: "Cake", personality: "a curious cat" });
+  const sessionID = await brain.createSession({ id: "cake", name: "Cake", ownerName: "Sam", personality: "a curious cat" });
 
   model.reset();
   await drain(brain.runTurn({ sessionID, text: "TOOLSTATE now" }));
@@ -432,11 +428,6 @@ test("native tools round trip through the model", async () => {
   assert.ok(model.toolResults().some((content) => content.includes("a cat")));
 
   model.reset();
-  await drain(brain.runTurn({ sessionID, text: "TOOLSTORY now" }));
-  assert.equal(db.getStory("lantern")?.title, "Lantern");
-  assert.ok(model.toolResults().some((content) => content.includes("lantern")));
-
-  model.reset();
   await drain(brain.runTurn({ sessionID, text: "TOOLLIBRARY now" }));
   assert.ok(model.toolResults().some((content) => content.includes("Otters")));
 
@@ -447,7 +438,7 @@ test("native tools round trip through the model", async () => {
 });
 
 test("strict tool validation rejects unknown fields without dropping them", async () => {
-  const sessionID = await brain.createSession({ id: "cake", name: "Cake", personality: "a curious cat" });
+  const sessionID = await brain.createSession({ id: "cake", name: "Cake", ownerName: "Sam", personality: "a curious cat" });
   model.reset();
   const text = await drain(brain.runTurn({ sessionID, text: "BADPATCH now" }));
   assert.equal(text, "Tool finished.");
@@ -461,7 +452,7 @@ test("strict tool validation rejects unknown fields without dropping them", asyn
 });
 
 test("speculation holds a mutating patch until promotion", async () => {
-  const sessionID = await brain.createSession({ id: "cake", name: "Cake", personality: "a curious cat" });
+  const sessionID = await brain.createSession({ id: "cake", name: "Cake", ownerName: "Sam", personality: "a curious cat" });
   model.reset();
   const handle = brain.startSpeculate({ sessionID, text: "GATEPATCH now" });
   await until(
@@ -482,7 +473,7 @@ test("speculation holds a mutating patch until promotion", async () => {
 });
 
 test("aborting a speculation rejects and never executes the patch", async () => {
-  const sessionID = await brain.createSession({ id: "cake", name: "Patched", personality: "a curious cat" });
+  const sessionID = await brain.createSession({ id: "cake", name: "Patched", ownerName: "Sam", personality: "a curious cat" });
   model.reset();
   const handle = brain.startSpeculate({ sessionID, text: "GATEABORT now" });
   await until(
@@ -498,7 +489,7 @@ test("aborting a speculation rejects and never executes the patch", async () => 
 });
 
 test("aborting a speculation before its prompt never orphans or empties the next turn", async () => {
-  const sessionID = await brain.createSession({ id: "cake", name: "Cake", personality: "a curious cat" });
+  const sessionID = await brain.createSession({ id: "cake", name: "Cake", ownerName: "Sam", personality: "a curious cat" });
   model.reset();
 
   const handle = brain.startSpeculate({ sessionID, text: "SPECABORT now" });
@@ -526,7 +517,7 @@ test("aborting a speculation before its prompt never orphans or empties the next
 });
 
 test("a first-token stall retries onto the fallback model", async () => {
-  const sessionID = await brain.createSession({ id: "cake", name: "Cake", personality: "a curious cat" });
+  const sessionID = await brain.createSession({ id: "cake", name: "Cake", ownerName: "Sam", personality: "a curious cat" });
   model.reset();
   const generator = brain.runTurn({ sessionID, text: "STALL please" });
   let step = await generator.next();
@@ -543,7 +534,7 @@ test("a first-token stall retries onto the fallback model", async () => {
 });
 
 test("lark.context strips stale state from earlier turns only", async () => {
-  const sessionID = await brain.createSession({ id: "cake", name: "Cake", personality: "a curious cat" });
+  const sessionID = await brain.createSession({ id: "cake", name: "Cake", ownerName: "Sam", personality: "a curious cat" });
   model.reset();
   const first = "Speaker: in person (name unknown)\nSTREAM first\n[state: now: Sat 2026-11-28 11:35 AM (Australia/Perth) · form: cat · volume: 55%]";
   const second = "Speaker: in person (name unknown)\nSTREAM second\n[state: now: Sat 2026-11-28 11:36 AM (Australia/Perth) · form: fox · volume: 55%]";
@@ -630,7 +621,7 @@ test("missing agent markdown fails fast", async () => {
 });
 
 test("aborting a speculation reverts its messages from the session", async () => {
-  const sessionID = await brain.createSession({ id: "cake", name: "Cake", personality: "a curious cat" });
+  const sessionID = await brain.createSession({ id: "cake", name: "Cake", ownerName: "Sam", personality: "a curious cat" });
   await drain(brain.runTurn({ sessionID, text: "STREAM before" }));
   model.reset();
   const handle = brain.startSpeculate({ sessionID, text: "GATEABORT now" });
@@ -659,7 +650,7 @@ test("aborting a speculation reverts its messages from the session", async () =>
 });
 
 test("a tool-step boundary inserts a space between text blocks", async () => {
-  const sessionID = await brain.createSession({ id: "cake", name: "Cake", personality: "a curious cat" });
+  const sessionID = await brain.createSession({ id: "cake", name: "Cake", ownerName: "Sam", personality: "a curious cat" });
   model.reset();
   const deltas: string[] = [];
   const generator = brain.runTurn({ sessionID, text: "TOOLSTEP now" });
@@ -673,8 +664,8 @@ test("a tool-step boundary inserts a space between text blocks", async () => {
 });
 
 test("a restarted brain resolves the companion from the persisted session", async () => {
-  db.upsertCompanion({ id: "restart", name: "Restart", personality: "a test owl" });
-  const sessionID = await brain.createSession({ id: "restart", name: "Restart", personality: "a test owl" });
+  db.upsertCompanion({ id: "restart", name: "Restart", ownerName: "Alex", personality: "a test owl" });
+  const sessionID = await brain.createSession({ id: "restart", name: "Restart", ownerName: "Alex", personality: "a test owl" });
   // A real restart: the OpenCode store survives, the in-memory companion map
   // does not. Only one embedded host may own the store at a time.
   await brain.close();
@@ -689,19 +680,20 @@ test("a restarted brain resolves the companion from the persisted session", asyn
     audio: {
       metronome: async () => ({ caption: "Metronome" }),
       tune: async () => ({ caption: "Tune" }),
-      identify: async () => ({ matched: false, title: "", artist: "" }),
       stop: async () => ({ stopped: true }),
     },
   });
   try {
     assert.equal(restarted.companionFor(sessionID)?.id, "restart");
-    db.patchCompanion("restart", { personality: "a wiser new owl" });
+    db.patchCompanion("restart", { personality: "a wiser new owl", ownerName: "Jamie" });
     db.patchCompanion("restart", { form: "" });
     model.reset();
     await drain(restarted.runTurn({ sessionID, text: "TOOLPATCH now" }));
     const instruction = (await restarted.sessionInstructions(sessionID))
-      .find((entry) => entry.key === "lark.companion")?.value as { personality?: string } | undefined;
+      .find((entry) => entry.key === "lark.companion")?.value as { personality?: string; ownerName?: string; instruction?: string } | undefined;
     assert.equal(instruction?.personality, "a wiser new owl");
+    assert.equal(instruction?.ownerName, "Jamie");
+    assert.equal(instruction?.instruction, "Primary user: Jamie");
     assert.equal(db.getCompanion("restart")?.form, "a cat", "lark_patch lost the companion after restart");
     assert.ok(model.toolResults().some((content) => content.includes("a cat")));
   } finally {

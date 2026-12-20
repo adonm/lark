@@ -1,42 +1,30 @@
-// Screens, drawers, menus, pair/unpair, stories and volume/voice settings.
-// The router facade owns lifecycle and state; these functions only mutate the
-// terminal state they are handed and call back into the edge and router.
-import type { ScreenItem } from "./edge_client.ts";
-import type { Companion, StoryRow } from "./db.ts";
-import type { StorySummary } from "./router.ts";
+// Screens, drawers, menus, intercom picker, pair/unpair, and volume/voice
+// settings. The router facade owns lifecycle and state; these functions only
+// mutate the terminal state they are handed and call back into the edge.
+import type { ScreenItem } from "./edge/types.ts";
+import { DEFAULT_VOICE, VOICE_CATALOG } from "./edge/voices.ts";
+import type { Companion } from "./db.ts";
 import {
   abortTerminal,
   formatRemaining,
   sortedActiveTimers,
   statusOf,
   type BaseRouterContext,
+  type LiveStatus,
   type TerminalState,
 } from "./router_internal.ts";
-import { evalPassage, flagsMap, flagsSlice, matchChoice, type Story } from "./stories.ts";
-import { SpeechStream } from "./speech.ts";
 import { errMessage } from "./util.ts";
 
-export const DEFAULT_VOICE = "juniper";
-export const STORY_VOICE = "sterling";
+export { DEFAULT_VOICE };
 
-export const VOICES = [
-  { id: "juniper", name: "Juniper" },
-  { id: "sterling", name: "Sterling" },
-  { id: "imogen", name: "Imogen" },
-  { id: "zoey", name: "Zoey" },
-  { id: "pippa", name: "Pippa" },
-  { id: "toby", name: "Toby" },
-  { id: "marlowe", name: "Marlowe" },
-  { id: "hadley", name: "Hadley" },
-  { id: "miles", name: "Miles" },
-  { id: "everly", name: "Everly" },
-] as const;
+export const VOICES: ReadonlyArray<{ readonly id: string; readonly name: string }> = VOICE_CATALOG.map((v) => ({
+  id: v.id,
+  name: v.name,
+}));
 
 export interface UiContext extends BaseRouterContext {
   portraits: { dirFor(id: string): string | undefined } | undefined;
   clearPortraitCache: () => void;
-  storySummaries: (companionId: string) => StorySummary[];
-  parseStory: (row: StoryRow) => Story;
 }
 
 export function portraitDir(ctx: UiContext, companion: Companion | undefined): string | undefined {
@@ -56,7 +44,7 @@ export function timerCountdownPill(ctx: UiContext, companionId: string): string 
 export async function renderHome(
   ctx: UiContext,
   state: TerminalState,
-  status: string,
+  status: LiveStatus,
   caption?: string,
 ): Promise<void> {
   const companion = ctx.db.getCompanion(state.companionId);
@@ -65,19 +53,20 @@ export async function renderHome(
   // when no explicit caption overrides it.
   const text = caption ?? (status === "speaking" ? state.caption : status === "idle" ? timerCountdownPill(ctx, state.companionId) : "");
   state.caption = text;
-  await ctx.edge.render(state.id, {
+  const dir = portraitDir(ctx, companion);
+  ctx.edge.render(state.id, {
     kind: "home",
-    portrait_dir: portraitDir(ctx, companion),
+    ...(dir === undefined ? {} : { asset_dir: dir }),
     companion_name: companion.name,
-    companion_form: companion.form,
     status,
     caption: text,
+    show_intercom: status === "idle",
   });
 }
 
 export async function refreshCompanion(ctx: UiContext, companionId: string): Promise<void> {
   // A completed portrait replaces the sheet behind a new id; drop the cached
-  // data URLs so a same-id rewrite is also picked up.
+  // presence entries so a same-id rewrite is also picked up.
   ctx.clearPortraitCache();
   for (const state of ctx.terminals()) {
     if (state.companionId !== companionId) continue;
@@ -96,18 +85,18 @@ export async function handlePointer(
   if (companion === undefined) return;
 
   if (hit === "listen") {
-    // The edge opens the tap-to-talk capture itself; the brain only mirrors
-    // the recording state so Cancel/Send appear.
+    // The edge opens the tap-to-talk capture itself; the brain mirrors the
+    // recording state so Cancel/Send appear.
     state.recording = true;
     state.drawer = "";
-    state.story = undefined;
+    state.drawerReturn = undefined;
+    state.intercomTarget = undefined;
     await renderHome(ctx, state, "recording");
     ctx.edge.chime(state.id, "tap");
     ctx.notify();
     return;
   }
   if (hit === "stop") {
-    const identifying = state.audio === "identify";
     abortTerminal(state, "stopped");
     state.busy = false;
     state.speaking = false;
@@ -115,36 +104,46 @@ export async function handlePointer(
     state.audio = undefined;
     state.audioStreamId = undefined;
     state.reply = undefined;
-    if (identifying) await ctx.edge.captureStop(state.id).catch(() => undefined);
-    await ctx.edge.stopAudio(state.id);
+    ctx.edge.stopAudio(state.id);
     await renderHome(ctx, state, "idle");
     ctx.notify();
     return;
   }
-  if (hit === "menu") {
+  if (hit === "menu" || (hit === "menu-open" && value === "menu")) {
     state.drawer = "menu";
+    state.drawerReturn = undefined;
     state.page = 0;
     await renderDrawer(ctx, state);
     return;
   }
-  if (hit === "menu-back" || hit === "pair-close") {
+  if (hit === "intercom" || (hit === "menu-open" && value === "intercom")) {
+    const fromHome = state.drawer === "";
+    state.drawer = "intercom";
+    state.drawerReturn = fromHome ? "" : "menu";
+    state.page = 0;
+    await renderDrawer(ctx, state);
+    return;
+  }
+  if (hit === "menu-back" || hit === "pair-close" || hit === "close") {
     if (state.drawer === "") return;
     if (state.drawer === "pair") ctx.edge.power(state.id, state.previousBrightness);
-    if (state.drawer === "story-reader") {
-      if (state.story?.readAloud) {
-        await ctx.edge.stopAudio(state.id).catch(() => undefined);
-      }
-      state.story = undefined;
-      state.drawer = "stories";
-    } else if (state.drawer === "menu") {
+    if (state.drawer === "menu" || (state.drawer === "intercom" && state.drawerReturn === "")) {
       state.drawer = "";
+      state.drawerReturn = undefined;
       await renderHome(ctx, state, statusOf(state));
       return;
-    } else if (["volume", "pair", "unpair", "stats"].includes(state.drawer)) {
+    }
+    if (state.drawer === "detail") {
+      state.drawer = state.drawerReturn ?? "memories";
+      state.drawerReturn = undefined;
+      state.page = 0;
+    } else if (state.drawerReturn === "more") {
       state.drawer = "more";
+      state.drawerReturn = undefined;
       state.page = 0;
     } else {
       state.drawer = "menu";
+      state.drawerReturn = undefined;
       state.page = 0;
     }
     await renderDrawer(ctx, state);
@@ -159,36 +158,66 @@ export async function handlePointer(
     } else {
       state.page = Math.max(0, state.page - 1);
     }
-    if (state.story !== undefined && state.drawer === "story-reader") {
-      state.story.page = state.page;
-      await renderStory(ctx, state);
-      await saveStoryProgress(ctx, state);
-    } else {
-      await renderDrawer(ctx, state);
+    await renderDrawer(ctx, state);
+    return;
+  }
+  if (hit === "vol-up" || hit === "vol-down" || hit === "volume-step") {
+    const delta = hit === "vol-up" ? 10 : hit === "vol-down" ? -10 : Number.parseInt(value, 10);
+    if (Number.isFinite(delta)) {
+      const level = Math.max(0, Math.min(100, ctx.db.getTerminalVolume(state.id) + delta));
+      ctx.db.setTerminalVolume(state.id, level);
+      ctx.edge.volume(state.id, level);
+      await renderVolume(ctx, state, level);
+      ctx.notify();
     }
     return;
   }
-  if (hit.startsWith("choice-")) {
-    const index = Number.parseInt(hit.slice("choice-".length), 10);
-    if (Number.isFinite(index)) await chooseStory(ctx, state, index);
-    return;
+
+  // Intercom target selection: 1 tap starts recording immediately for that room or all rooms.
+  if (state.drawer === "intercom") {
+    const raw = value !== "" ? value : hit;
+    if (raw === "intercom-all" || raw === "all" || raw.startsWith("intercom-")) {
+      const target = raw === "intercom-all" || raw === "all" ? "all" : raw.slice("intercom-".length);
+      let targetLabel = "All rooms";
+      if (target !== "all") {
+        const dest = ctx.db.getCompanion(target);
+        if (dest === undefined) return;
+        targetLabel = dest.ownerName.trim() !== "" ? dest.ownerName.trim() : dest.name;
+      }
+      ctx.edge.stopAudio(state.id);
+      state.speaking = false;
+      state.audio = undefined;
+      state.audioStreamId = undefined;
+      state.intercomTarget = target;
+      state.drawer = "";
+      state.drawerReturn = undefined;
+      state.recording = true;
+      ctx.edge.startRec(state.id);
+      ctx.edge.chime(state.id, "tap");
+      await renderHome(ctx, state, "recording", `To ${targetLabel}…`);
+      ctx.notify();
+      return;
+    }
   }
-  if (hit === "vol-up" || hit === "vol-down") {
-    const delta = hit === "vol-up" ? 10 : -10;
-    const level = Math.max(0, Math.min(100, ctx.db.getTerminalVolume(state.id) + delta));
-    ctx.db.setTerminalVolume(state.id, level);
-    ctx.edge.volume(state.id, level);
-    await renderVolume(ctx, state, level);
-    ctx.notify();
-    return;
+
+  if (hit === "voice-set" || state.drawer === "voice") {
+    const raw = value !== "" ? value : hit;
+    const voiceId = raw.startsWith("voice-") ? raw.slice("voice-".length) : raw;
+    if (VOICES.some((voice) => voice.id === voiceId)) {
+      await setVoice(ctx, companion.id, voiceId, true);
+      await renderVoice(ctx, state);
+      return;
+    }
   }
+
   if (state.drawer === "volume" || hit.startsWith("volume")) {
     await renderVolume(ctx, state, ctx.db.getTerminalVolume(state.id));
     return;
   }
+
   const actionValue = value !== "" ? value : hit.startsWith("menu-") ? hit.slice("menu-".length) : hit;
   if (
-    actionValue === "stories" ||
+    actionValue === "intercom" ||
     actionValue === "memories" ||
     actionValue === "voice" ||
     actionValue === "more" ||
@@ -197,49 +226,89 @@ export async function handlePointer(
     actionValue === "unpair" ||
     actionValue === "stats"
   ) {
+    const prev = state.drawer;
     state.drawer = actionValue;
+    state.drawerReturn =
+      actionValue === "intercom" && prev === ""
+        ? ""
+        : prev === "more" && ["volume", "pair", "unpair", "stats"].includes(actionValue)
+          ? "more"
+          : "menu";
     state.page = 0;
     await renderDrawer(ctx, state);
     return;
   }
-  if (state.drawer === "voice") {
-    const voiceId = value !== "" ? value : hit;
-    await setVoice(ctx, companion.id, voiceId, true);
-    await renderVoice(ctx, state);
-    return;
-  }
-  if (state.drawer === "stories") {
-    const story = ctx.db.listStories().find((row) => row.id === hit || row.id === value);
-    if (story !== undefined) {
-      await openStory(ctx, companion.id, story.id, false);
-      return;
-    }
-  }
+
   if (state.drawer === "unpair" && (hit.startsWith("unpair-") || value !== "")) {
-    const contactId = Number.parseInt(value !== "" ? value : hit.replace("unpair-", ""), 10);
+    const raw = value !== "" ? value : hit;
+    const contactId = Number.parseInt(raw.replace(/^unpair-/, ""), 10);
     if (Number.isFinite(contactId)) await unpair(ctx, state, contactId);
     return;
   }
   if (state.drawer === "memories") {
-    await renderDetail(ctx, state, hit);
-    return;
+    const memId = hit.startsWith("memory-") ? hit : value;
+    if (memId.startsWith("memory-")) {
+      state.drawer = "detail";
+      state.drawerReturn = "memories";
+      await renderDetail(ctx, state, memId);
+      return;
+    }
   }
   if (actionValue === "companion" || actionValue === "dismiss" || actionValue === "close-card") {
     state.drawer = "";
+    state.drawerReturn = undefined;
     await renderHome(ctx, state, statusOf(state));
   }
+}
+
+function intercomItems(ctx: UiContext, senderCompanionId: string): ScreenItem[] {
+  const onlineCompanions = new Set<string>();
+  for (const term of ctx.terminals()) onlineCompanions.add(term.companionId);
+  const others = ctx.db.listCompanions().filter((c) => c.id !== senderCompanionId);
+  const onlineOthers = others.filter((c) => onlineCompanions.has(c.id)).length;
+  const items: ScreenItem[] = [
+    {
+      id: "intercom-all",
+      label: "All rooms",
+      detail: onlineOthers > 0 ? `${onlineOthers} online` : "Offline",
+      icon: "intercom",
+    },
+  ];
+  for (const c of others) {
+    const owner = c.ownerName.trim();
+    const label = owner !== "" ? `${owner} (${c.name})` : c.name;
+    items.push({
+      id: `intercom-${c.id}`,
+      label,
+      detail: onlineCompanions.has(c.id) ? "Online" : "Offline",
+      icon: "intercom",
+    });
+  }
+  return items;
 }
 
 export async function renderDrawer(ctx: UiContext, state: TerminalState): Promise<void> {
   const companion = ctx.db.getCompanion(state.companionId);
   if (companion === undefined) return;
+  const dir = portraitDir(ctx, companion);
+  const asset = dir === undefined ? {} : { asset_dir: dir };
   switch (state.drawer) {
     case "menu":
-      await ctx.edge.render(state.id, { kind: "menu", page: state.page });
+      ctx.edge.render(state.id, { kind: "menu", ...asset, page: state.page });
+      return;
+    case "intercom":
+      ctx.edge.render(state.id, {
+        kind: "list",
+        ...asset,
+        title: "Intercom",
+        page: state.page,
+        items: intercomItems(ctx, companion.id),
+      });
       return;
     case "more":
-      await ctx.edge.render(state.id, {
+      ctx.edge.render(state.id, {
         kind: "list",
+        ...asset,
         title: "More",
         page: state.page,
         items: [
@@ -257,9 +326,11 @@ export async function renderDrawer(ctx: UiContext, state: TerminalState): Promis
       await renderVoice(ctx, state);
       return;
     case "stats":
-      await ctx.edge.render(state.id, {
+      ctx.edge.render(state.id, {
         kind: "stats",
-        rows: statsRows(ctx, state),
+        ...asset,
+        page: state.page,
+        items: statsItems(ctx, state),
       });
       return;
     case "pair": {
@@ -270,7 +341,7 @@ export async function renderDrawer(ctx: UiContext, state: TerminalState): Promis
       ctx.edge.power(state.id, 100);
       try {
         const invite = await ctx.dc.pairInvite(companion.id);
-        await ctx.edge.render(state.id, {
+        ctx.edge.render(state.id, {
           kind: "pair_qr",
           companion_name: companion.name,
           invite,
@@ -282,8 +353,9 @@ export async function renderDrawer(ctx: UiContext, state: TerminalState): Promis
     }
     case "unpair": {
       const contacts = ctx.dc === undefined ? [] : await ctx.dc.listPairedContacts(companion.id);
-      await ctx.edge.render(state.id, {
+      ctx.edge.render(state.id, {
         kind: "list",
+        ...asset,
         title: "Unpair",
         page: state.page,
         items: contacts.map((contact) => ({
@@ -291,50 +363,43 @@ export async function renderDrawer(ctx: UiContext, state: TerminalState): Promis
           label: contact.name,
           detail: contact.address,
           icon: "unpair",
-          action: "unpair-contact",
-          value: String(contact.id),
         })),
       });
       return;
     }
     case "memories":
-      await ctx.edge.render(state.id, {
+      ctx.edge.render(state.id, {
         kind: "list",
+        ...asset,
         title: "Memories",
         page: state.page,
         items: memories(ctx, companion.id),
       });
       return;
-    case "stories":
-      await ctx.edge.render(state.id, {
-        kind: "list",
-        title: "Stories",
-        page: state.page,
-        items: ctx.storySummaries(companion.id).map((story) => ({
-          id: story.id,
-          label: story.title,
-          detail: story.progress >= 100 ? "Finished" : story.progress > 0 ? `${story.progress}%` : `${story.passages} passages`,
-          icon: "books",
-          action: "story-open",
-          value: story.id,
-        })),
-      });
-      return;
     default:
       state.drawer = "menu";
-      await ctx.edge.render(state.id, { kind: "menu", page: 0 });
+      ctx.edge.render(state.id, { kind: "menu", ...asset, page: 0 });
   }
 }
 
 export async function renderVolume(ctx: UiContext, state: TerminalState, level: number): Promise<void> {
+  const companion = ctx.db.getCompanion(state.companionId);
+  const dir = portraitDir(ctx, companion);
   ctx.edge.volume(state.id, level);
-  await ctx.edge.render(state.id, { kind: "volume", level, page: state.page });
+  ctx.edge.render(state.id, {
+    kind: "volume",
+    ...(dir === undefined ? {} : { asset_dir: dir }),
+    level,
+    page: state.page,
+  });
 }
 
 export async function renderVoice(ctx: UiContext, state: TerminalState): Promise<void> {
   const companion = ctx.db.getCompanion(state.companionId);
-  await ctx.edge.render(state.id, {
+  const dir = portraitDir(ctx, companion);
+  ctx.edge.render(state.id, {
     kind: "voice",
+    ...(dir === undefined ? {} : { asset_dir: dir }),
     current: companion?.voice === "" ? DEFAULT_VOICE : companion?.voice ?? DEFAULT_VOICE,
     page: state.page,
     voices: VOICES.map((voice) => ({ id: voice.id, label: voice.name })),
@@ -351,23 +416,39 @@ function memories(ctx: UiContext, companionId: string): ScreenItem[] {
   }));
 }
 
-function statsRows(ctx: UiContext, state: TerminalState): Array<{ title: string; text: string }> {
+function statsItems(ctx: UiContext, state: TerminalState): ScreenItem[] {
   const companion = ctx.db.getCompanion(state.companionId);
-  const rows = [
-    { title: "Companion", text: companion?.name ?? "—" },
-    { title: "Voice", text: companion?.voice === "" ? "Eve" : companion?.voice ?? "—" },
-    { title: "Terminal", text: state.info.board === "" ? state.id : `${state.info.board} · ${state.info.firmware}` },
-    { title: "Volume", text: `${ctx.db.getTerminalVolume(state.id)}%` },
-    { title: "Timers", text: String(ctx.db.countTimers(state.companionId)) },
-    { title: "Stories", text: String(ctx.db.listStories().length) },
+  const items: ScreenItem[] = [
+    { id: "stat-companion", label: "Companion", detail: companion?.name ?? "—", icon: "stats" },
   ];
-  if (state.telemetry !== undefined) {
-    rows.push(
-      { title: "Battery", text: `${state.telemetry.battery_pct}%${state.telemetry.charging ? " charging" : ""}` },
-      { title: "Wi-Fi", text: `${state.telemetry.wifi_rssi} dBm` },
-    );
+  if (companion !== undefined && companion.ownerName.trim() !== "") {
+    items.push({ id: "stat-owner", label: "Owner", detail: companion.ownerName.trim(), icon: "stats" });
   }
-  return rows;
+  const voiceId = companion?.voice === "" ? DEFAULT_VOICE : companion?.voice ?? DEFAULT_VOICE;
+  const voiceName = VOICES.find((v) => v.id === voiceId)?.name ?? voiceId;
+  items.push(
+    { id: "stat-voice", label: "Voice", detail: voiceName, icon: "voice" },
+    {
+      id: "stat-terminal",
+      label: "Terminal",
+      detail: state.info.board === "" ? state.id : `${state.info.board} · ${state.info.firmware}`,
+      icon: "stats",
+    },
+    { id: "stat-volume", label: "Volume", detail: `${ctx.db.getTerminalVolume(state.id)}%`, icon: "volume" },
+    { id: "stat-timers", label: "Timers", detail: String(ctx.db.countTimers(state.companionId)), icon: "stats" },
+  );
+  if (state.telemetry !== undefined) {
+    if (state.telemetry.battery_pct >= 0) {
+      items.push({
+        id: "stat-battery",
+        label: "Battery",
+        detail: `${state.telemetry.battery_pct}%${state.telemetry.charging ? " charging" : ""}`,
+        icon: "stats",
+      });
+    }
+    items.push({ id: "stat-wifi", label: "Wi-Fi", detail: `${state.telemetry.wifi_rssi} dBm`, icon: "stats" });
+  }
+  return items;
 }
 
 export async function renderDetail(
@@ -377,6 +458,8 @@ export async function renderDetail(
   heading?: string,
   body?: string,
 ): Promise<void> {
+  const companion = ctx.db.getCompanion(state.companionId);
+  const dir = portraitDir(ctx, companion);
   let title = heading ?? "Details";
   let text = body ?? "";
   if (id.startsWith("memory-")) {
@@ -388,7 +471,13 @@ export async function renderDetail(
       text = typeof row.value === "string" ? row.value : JSON.stringify(row.value, null, 2);
     }
   }
-  await ctx.edge.render(state.id, { kind: "detail", title, heading: title, body: text });
+  ctx.edge.render(state.id, {
+    kind: "detail",
+    ...(dir === undefined ? {} : { asset_dir: dir }),
+    title,
+    heading: title,
+    body: text,
+  });
 }
 
 async function unpair(ctx: UiContext, state: TerminalState, contactId: number): Promise<void> {
@@ -401,140 +490,6 @@ async function unpair(ctx: UiContext, state: TerminalState, contactId: number): 
   }
   state.drawer = "unpair";
   await renderDrawer(ctx, state);
-}
-
-export async function openStory(
-  ctx: UiContext,
-  companionId: string,
-  storyId: string,
-  restart: boolean,
-  readAloud = false,
-): Promise<void> {
-  const row = ctx.db.getStory(storyId);
-  if (row === undefined) throw new Error(`story ${storyId} not found`);
-  const story = ctx.parseStory(row);
-  let passage = story.start;
-  let flags = flagsSlice(story);
-  let page = 0;
-  const progress = restart ? undefined : ctx.db.getStoryProgress(companionId, storyId);
-  if (progress !== undefined) {
-    const index = story.byName.get(progress.passage);
-    if (index !== undefined) {
-      passage = index;
-      flags = flagsSlice(story, progress.flags);
-      page = Math.max(0, progress.page);
-    }
-  }
-  if (restart) ctx.db.deleteStoryProgress(companionId, storyId);
-  const evaluated = evalPassage(story, passage, flags);
-  const run = {
-    id: row.id,
-    story,
-    passage,
-    flags,
-    title: story.title,
-    body: evaluated.text,
-    choices: evaluated.choices,
-    page,
-    readAloud,
-  };
-  for (const state of ctx.terminals()) {
-    if (state.companionId !== companionId) continue;
-    state.story = { ...run, flags: [...run.flags], choices: [...run.choices] };
-    state.drawer = "story-reader";
-    state.page = page;
-    state.reply = undefined;
-    await ctx.edge.stopAudio(state.id);
-    await renderStory(ctx, state);
-    await saveStoryProgress(ctx, state);
-    if (readAloud) await speakStoryPassage(ctx, state);
-  }
-  ctx.notify();
-}
-
-export async function speakStoryPassage(ctx: UiContext, state: TerminalState): Promise<void> {
-  const run = state.story;
-  if (run === undefined) return;
-  const parts = [run.body.trim()].filter(Boolean);
-  if (run.choices.length > 0) {
-    const labels = run.choices.map((c, i) => `Option ${i + 1}: ${c.label}`).join(". ");
-    parts.push(labels);
-  }
-  const narration = parts.join(" ");
-  if (narration === "") return;
-  const streamId = ctx.nextStream?.() ?? Math.max(1, ctx.now());
-  const stream = new SpeechStream(ctx.edge, state.id, STORY_VOICE, streamId);
-  state.audioStreamId = streamId;
-  state.speaking = true;
-  ctx.notify();
-  stream.push(narration);
-  await stream.end();
-}
-
-async function renderStory(ctx: UiContext, state: TerminalState): Promise<void> {
-  const run = state.story;
-  if (run === undefined) return;
-  const companion = ctx.db.getCompanion(state.companionId);
-  const choices = run.choices.map((choice, index) => ({
-    id: `choice-${index}`,
-    label: choice.label,
-    value: String(choice.target),
-  }));
-  await ctx.edge.render(state.id, {
-    kind: "reader",
-    portrait_dir: portraitDir(ctx, companion),
-    title: run.title,
-    body: run.body,
-    choices,
-    page: run.page,
-  });
-}
-
-export async function chooseStory(ctx: UiContext, state: TerminalState, index: number): Promise<void> {
-  const run = state.story;
-  if (run === undefined) return;
-  const choice = run.choices[index];
-  if (choice === undefined) return;
-  if (run.readAloud) {
-    await ctx.edge.stopAudio(state.id).catch(() => undefined);
-  }
-  const evaluated = evalPassage(run.story, choice.target, run.flags);
-  run.passage = choice.target;
-  run.body = evaluated.text;
-  run.choices = evaluated.choices;
-  run.page = 0;
-  state.page = 0;
-  await renderStory(ctx, state);
-  await saveStoryProgress(ctx, state);
-  if (run.readAloud) await speakStoryPassage(ctx, state);
-}
-
-export async function saveStoryProgress(ctx: UiContext, state: TerminalState): Promise<void> {
-  const run = state.story;
-  if (run === undefined) return;
-  const passage = run.story.passages[run.passage];
-  ctx.db.saveStoryProgress({
-    companionId: state.companionId,
-    storyId: run.id,
-    passage: passage?.name ?? "",
-    page: run.page,
-    flags: flagsMap(run.story, run.flags),
-    updatedAt: ctx.now(),
-  });
-  ctx.notify();
-}
-
-export async function spokenStoryChoice(
-  ctx: UiContext,
-  state: TerminalState,
-  transcript: string,
-): Promise<boolean> {
-  const run = state.story;
-  if (run === undefined || run.choices.length === 0) return false;
-  const result = matchChoice(transcript, run.choices);
-  if (!result.matched) return false;
-  await chooseStory(ctx, state, result.index);
-  return true;
 }
 
 export async function setVoice(

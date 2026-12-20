@@ -50,6 +50,14 @@ static inline int16_t audio_mix_sample(int32_t sample, uint32_t played_samples, 
     return (int16_t)sample;
 }
 
+// A remote TTS END/STOP with a nonzero audio_id applies only to that open
+// stream; audio_id == 0 matches any open stream.
+static inline bool audio_tts_id_matches(bool stream_open, uint32_t active_audio_id, uint32_t ctrl_audio_id)
+{
+    if (!stream_open) return false;
+    return ctrl_audio_id == 0 || active_audio_id == ctrl_audio_id;
+}
+
 // Reassembles 16-bit TTS PCM across arbitrary TCP chunk boundaries and hands
 // whole even chunks to the sink.
 typedef struct {

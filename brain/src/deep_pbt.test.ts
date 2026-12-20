@@ -1,5 +1,5 @@
 // Deep property-based tests covering parsers, codecs, matchers, timers,
-// sanitization, URL validation, and capture pruning across Lark brain.
+// sanitization, URL validation, capture pruning, and cross-layer contracts.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,13 +10,14 @@ import { propTest } from "@anomaly/tear/pbt/node";
 import { captureOwner, pruneCaptures } from "./capture.ts";
 import { parseSlashCommand } from "./dc_commands.ts";
 import { shortenDeltaChatInvite } from "./deltachat.ts";
+import { TTS_MAX_LEAD_MS } from "./edge/playback.ts";
+import { VOICE_CATALOG } from "./edge/voices.ts";
+import { matchFastPath } from "./fast_path.ts";
 import { formatModelSpec, parseModelSpec } from "./opencode.ts";
 import { parseRouteOutput } from "./remote.ts";
 import { VOICES } from "./router_ui.ts";
 import { DeltaCapture, SpeechStream, sanitizeSpeech } from "./speech.ts";
-import { evalPassage, flagsMap, flagsSlice, matchChoice, parseTwee, slugFromTitle } from "./stories.ts";
 import { formatLocalTime, nextRecurringFireAt, parseTimerAt } from "./timers.ts";
-import { matchFastPath } from "./fast_path.ts";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
 
@@ -74,124 +75,6 @@ propTest(
       } catch {
         assert.equal(ok, false);
       }
-    },
-  ),
-);
-
-const flagNameGen = gen
-  .tuple(
-    gen.constantFrom("a", "b", "c", "d", "_"),
-    strFrom("abcdefgh012_", 0, 7),
-  )
-  .map(([head, tail]) => `${head}${tail}`);
-
-const flagValGen = gen.oneOf(
-  gen.bool(),
-  gen.int({ min: -50, max: 50 }),
-);
-
-const nonBlankText = strFrom("abcdefghijklmnopqrstuvwxyz 0123.,!?", 1, 50).map((s) =>
-  s.trim() === "" ? "text" : s,
-);
-
-propTest(
-  "PBT: parseTwee + evalPassage + flagsMap/flagsSlice round-trip on generated graphs",
-  property(
-    nonBlankText,
-    flagNameGen,
-    flagNameGen,
-    flagValGen,
-    flagValGen,
-    nonBlankText,
-    nonBlankText,
-    (title, flagA, flagB, valA, valB, bodyStart, bodyEnd) => {
-      const twee = [
-        ":: StoryTitle",
-        title,
-        "",
-        ":: Start",
-        `<<set $${flagA} to ${String(valA)}>>`,
-        `<<if $${flagA}>>${bodyStart}<<else>>Fallback text.<<endif>>`,
-        "[[Go -> Ending]]",
-        "",
-        ':: Ending {"end": true}',
-        `<<set $${flagB} to ${String(valB)}>>`,
-        bodyEnd,
-      ].join("\n");
-      const story = parseTwee(twee);
-      assert.equal(story.title, title.trim());
-      assert.equal(story.passages.length, 2);
-
-      const flags = flagsSlice(story);
-      const startEval = evalPassage(story, story.start, flags);
-      assert.equal(startEval.choices.length, 1);
-      const nextTarget = startEval.choices[0]?.target ?? -1;
-      assert.equal(nextTarget, 1);
-
-      const serialized = flagsMap(story, flags);
-      const restored = flagsSlice(story, serialized);
-      const endEval = evalPassage(story, nextTarget, restored);
-      assert.equal(endEval.choices.length, 0);
-      assert.ok(endEval.text.includes(bodyEnd.trim()));
-
-      const slug = slugFromTitle(title);
-      assert.ok(slug.length > 0 && slug.length <= 40);
-    },
-  ),
-);
-
-propTest(
-  "PBT: parseTwee rejects non-finite numbers and arbitrary malformed inputs cleanly",
-  property(
-    gen.oneOf(
-      strFrom("abc: []<>{}\"$0123\n|->/!trefalse", 0, 140),
-      gen.constantFrom(
-        ":: StoryTitle\nInf\n\n:: Start {\"end\": true}\n<<set $x to Infinity>>\nDone.\n",
-        ":: StoryTitle\nNegInf\n\n:: Start {\"end\": true}\n<<set $x to -Infinity>>\nDone.\n",
-        ":: StoryTitle\nSpaces\n\n:: Start {\"end\": true}\n<<set $x to 1e999>>\nDone.\n",
-      ),
-    ),
-    (raw) => {
-      let story: ReturnType<typeof parseTwee> | undefined;
-      try {
-        story = parseTwee(raw);
-      } catch (err) {
-        assert.ok(err instanceof Error);
-        return;
-      }
-      assert.ok(story.title.length > 0);
-      assert.ok(story.passages.length >= 1 && story.passages.length <= 64);
-      assert.ok(story.start >= 0 && story.start < story.passages.length);
-      const flags = flagsSlice(story);
-      for (let i = 0; i < story.passages.length; i++) {
-        const res = evalPassage(story, i, flags);
-        assert.ok(res.choices.length <= 3);
-      }
-      const map = flagsMap(story, flags);
-      for (const v of Object.values(map)) {
-        if (typeof v === "number") assert.ok(Number.isFinite(v), `non-finite number flag ${v} in story`);
-      }
-    },
-  ),
-);
-
-propTest(
-  "PBT: matchChoice always returns valid bounds and is deterministic",
-  property(
-    gen.array(
-      strFrom("abcdefghijklmnopqrstuvwxyz '", 3, 28).map((s) => (s.trim().length < 3 ? "choice" : s)),
-      { minLength: 1, maxLength: 3 },
-    ),
-    strFrom("abcdefghijklmnopqrstuvwxyz 123'!?.,-", 0, 50),
-    (labels, utterance) => {
-      const choices = labels.map((label, i) => ({ label, target: i }));
-      const res = matchChoice(utterance, choices);
-      if (res.matched) {
-        assert.ok(res.index >= 0 && res.index < choices.length, `out of bounds index ${res.index}`);
-      } else {
-        assert.equal(res.index, 0);
-      }
-      assert.deepEqual(matchChoice(utterance, choices), res);
     },
   ),
 );
@@ -304,7 +187,7 @@ propTest(
 
 const sentenceWordGen = gen.constantFrom(
   "hello", "pterodactyl", "Orca", "Slicer", "3MF", "Printables", "MakerWorld",
-  "world", "story", "compass", "lantern", "clockwork", "friendly", "Bazzite",
+  "world", "compass", "lantern", "clockwork", "friendly", "Bazzite",
 );
 const punctGen = gen.constantFrom(" ", ", ", "; ", ". ", "! ", "? ", "—", " ", "\n");
 
@@ -329,7 +212,7 @@ propTest(
       const ops: string[] = [];
       const chunks: string[] = [];
       const edge = {
-        speakStart: async () => {
+        speakStart: () => {
           ops.push("start");
         },
         speakChunk: (_t: string, _s: number, text: string) => {
@@ -359,29 +242,23 @@ propTest(
       for (const c of chunks) {
         assert.ok(c.length > 0 && c === sanitizeSpeech(c), `unsanitized chunk ${JSON.stringify(c)}`);
       }
-      // Every word/character of the sanitized reply must survive intact in order.
       assert.equal(chunks.join(" ").replace(/\s+/g, " ").trim(), expected);
     },
   ),
 );
 
 // ---- Cross-layer architectural contracts ------------------------------------
-// These guard invariants that span Go edge, C firmware, TypeScript brain, and
-// agent prompts — the exact class of drift single-layer unit tests miss.
+// Guard invariants spanning TS edge, C firmware, Brain UI, CLI, and agent prompt.
 
-test("Contract: Go edge ttsMaxLead stays safely inside firmware TTS_BUFFER_MS", () => {
-  const ttsGo = readFileSync(join(REPO_ROOT, "lark/internal/edge/tts.go"), "utf8");
+test("Contract: TS edge TTS_MAX_LEAD_MS stays safely inside firmware TTS_BUFFER_MS", () => {
   const mediaC = readFileSync(join(REPO_ROOT, "firmware/main/media.c"), "utf8");
-  const leadMatch = /ttsMaxLead\s*=\s*(\d+)\s*\*\s*time\.Second/.exec(ttsGo);
   const bufMatch = /TTS_BUFFER_MS\s*=\s*(\d+)/.exec(mediaC);
-  assert.ok(leadMatch !== null, "ttsMaxLead constant missing from lark/internal/edge/tts.go");
   assert.ok(bufMatch !== null, "TTS_BUFFER_MS constant missing from firmware/main/media.c");
-  const leadMs = Number(leadMatch[1]) * 1000;
   const bufMs = Number(bufMatch[1]);
-  assert.ok(leadMs > 0, `ttsMaxLead must be > 0, got ${leadMs}ms`);
+  assert.ok(TTS_MAX_LEAD_MS > 0, `TTS_MAX_LEAD_MS must be > 0, got ${TTS_MAX_LEAD_MS}ms`);
   assert.ok(
-    leadMs + 4000 <= bufMs,
-    `ttsMaxLead (${leadMs}ms) leaves <4s headroom inside firmware TTS_BUFFER_MS (${bufMs}ms)`,
+    TTS_MAX_LEAD_MS + 4000 <= bufMs,
+    `TTS_MAX_LEAD_MS (${TTS_MAX_LEAD_MS}ms) leaves <4s headroom inside firmware TTS_BUFFER_MS (${bufMs}ms)`,
   );
 });
 
@@ -390,7 +267,6 @@ test("Contract: firmware never passes a sub-tick literal (<10ms at 100Hz) to pdM
   for (const name of readdirSync(dir)) {
     if (!name.endsWith(".c") && !name.endsWith(".h")) continue;
     const raw = readFileSync(join(dir, name), "utf8");
-    // Strip C block and line comments so explanatory comments don't trigger.
     const code = raw.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
     for (const match of code.matchAll(/pdMS_TO_TICKS\(\s*(\d+)\s*\)/g)) {
       const ms = Number(match[1]);
@@ -402,24 +278,11 @@ test("Contract: firmware never passes a sub-tick literal (<10ms at 100Hz) to pdM
   }
 });
 
-test("Contract: voice catalog stays in sync across Go edge, Brain UI, and agent prompt", () => {
-  const goVoices = readFileSync(join(REPO_ROOT, "lark/internal/audio/voices.go"), "utf8");
+test("Contract: voice catalog stays in sync across edge/voices.ts, router_ui.ts, and agents/lark.md", () => {
   const agentMd = readFileSync(join(REPO_ROOT, "agents/lark.md"), "utf8");
-
-  const consts = new Map<string, string>();
-  for (const m of goVoices.matchAll(/(\w+Voice)\s*=\s*"([^"]+)"/g)) {
-    consts.set(m[1]!, m[2]!);
-  }
-  const catBlock = /var\s+Catalog\s*=\s*\[\.\.\.\]Voice\{([\s\S]*?)\n\}/.exec(goVoices);
-  assert.ok(catBlock !== null, "Catalog missing in lark/internal/audio/voices.go");
-  const goIds: string[] = [];
-  for (const m of catBlock[1]!.matchAll(/\{(?:"([^"]+)"|(\w+Voice))\s*,/g)) {
-    const id = m[1] ?? consts.get(m[2]!);
-    assert.ok(id !== undefined, `unresolved voice constant ${m[2]}`);
-    goIds.push(id);
-  }
+  const edgeIds = VOICE_CATALOG.map((v) => v.id);
   const brainIds = VOICES.map((v) => v.id);
-  assert.deepEqual(brainIds, goIds, "Brain VOICES and Go audio.Catalog diverged");
+  assert.deepEqual(brainIds, edgeIds, "Brain VOICES and edge VOICE_CATALOG diverged");
   for (const voice of VOICES) {
     assert.ok(
       agentMd.includes(`\`${voice.id}\``),
@@ -428,18 +291,27 @@ test("Contract: voice catalog stays in sync across Go edge, Brain UI, and agent 
   }
 });
 
-test("Contract: speech model names stay in sync across Go edge and Brain CLI", () => {
-  const goModels = readFileSync(join(REPO_ROOT, "lark/internal/edge/models.go"), "utf8");
+test("Contract: speech model names stay in sync across edge/edge.ts and Brain CLI", () => {
+  const edgeTs = readFileSync(join(REPO_ROOT, "brain/src/edge/edge.ts"), "utf8");
   const brainCli = readFileSync(join(REPO_ROOT, "brain/src/cli.ts"), "utf8");
 
-  const goBlock = /modelNames\s*=\s*\[\]string\{([^}]+)\}/.exec(goModels);
+  const edgeBlock = /MODEL_NAMES\s*:\s*readonly\s+ModelName\[\]\s*=\s*\[([^\]]+)\]/.exec(edgeTs);
   const cliBlock = /for\s*\(\s*const\s+name\s+of\s+\[([^\]]+)\]\s*\)/.exec(brainCli);
-  assert.ok(goBlock !== null, "modelNames missing in lark/internal/edge/models.go");
+  assert.ok(edgeBlock !== null, "MODEL_NAMES missing in brain/src/edge/edge.ts");
   assert.ok(cliBlock !== null, "model list missing in brain/src/cli.ts");
-  const goNames = [...goBlock[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  const edgeNames = [...edgeBlock[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
   const cliNames = [...cliBlock[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(cliNames, goNames, "Brain CLI model list and Go edge modelNames diverged");
+  assert.deepEqual(cliNames, edgeNames, "Brain CLI model list and edge MODEL_NAMES diverged");
 });
+
+// ---- Fast-path PBTs (including 3-way Intercom voice triggers) ---------------
+
+const safeMessageGen = gen
+  .tuple(
+    strFrom("abcdefghijklmnopqrstuvwxyz", 1, 10),
+    strFrom("abcdefghijklmnopqrstuvwxyz 0123456789'?!.,", 0, 70),
+  )
+  .map(([head, tail]) => `${head}${tail}`.trim());
 
 propTest(
   "PBT: matchFastPath is bounded and never false-positives on conversational questions",
@@ -450,11 +322,61 @@ propTest(
       if (cmd !== undefined && cmd.kind === "volume_set") {
         assert.ok(cmd.level >= 0 && cmd.level <= 100, `out of range volume ${cmd.level}`);
       }
-      // Conversational prefixes must never trigger a fast-path command.
-      assert.equal(matchFastPath(`Tell me a story about ${utterance}`), undefined);
+      if (cmd !== undefined && cmd.kind === "intercom") {
+        assert.ok(cmd.message.length > 0 && cmd.message.length <= 240);
+        assert.ok(cmd.target.length > 0);
+      }
+      for (const pronoun of ["me", "us", "a", "the", "about"]) {
+        assert.equal(
+          matchFastPath(`tell ${pronoun} ${utterance || "a joke"}`),
+          undefined,
+          `tell ${pronoun} falsely matched intercom`,
+        );
+      }
     },
   ),
 );
+
+propTest(
+  "PBT: matchFastPath intercom broadcast and targeted commands parse deterministically and enforce 240-char cap",
+  property(
+    gen.constantFrom("tell everyone", "tell all rooms", "announce to everyone", "announce all rooms", "intercom everyone", "page all rooms"),
+    gen.constantFrom("tell", "intercom", "page"),
+    gen.constantFrom("Mint", "Leo", "Greg", "Cake", "George", "Sam", "José"),
+    safeMessageGen,
+    (broadcastPrefix, targetedVerb, targetName, msg) => {
+      const normalized = msg.replace(/\s+/g, " ");
+      const b = matchFastPath(`${broadcastPrefix} ${msg}`);
+      assert.deepEqual(b, { kind: "intercom", target: "all", message: normalized });
+      assert.deepEqual(matchFastPath(`${broadcastPrefix} ${msg}`), b);
+
+      const t = matchFastPath(`${targetedVerb} ${targetName} ${msg}`);
+      assert.deepEqual(t, { kind: "intercom", target: targetName.toLowerCase(), message: normalized });
+
+      const tooLong = "x".repeat(241);
+      assert.equal(matchFastPath(`${broadcastPrefix} ${tooLong}`), undefined);
+      assert.equal(matchFastPath(`${targetedVerb} ${targetName} ${tooLong}`), undefined);
+    },
+  ),
+);
+
+test("matchFastPath rejects bare announce without a broadcast target and matches multi-word targets", () => {
+  assert.equal(matchFastPath("announce when the timer is done"), undefined);
+  assert.equal(matchFastPath("announce the winner"), undefined);
+  assert.deepEqual(matchFastPath("announce everyone dinner is ready"), {
+    kind: "intercom",
+    target: "all",
+    message: "dinner is ready",
+  });
+  assert.deepEqual(
+    matchFastPath("Tell Mary Jane come downstairs", { intercomTargets: ["Mary", "Mary Jane"] }),
+    { kind: "intercom", target: "mary jane", message: "come downstairs" },
+  );
+  assert.deepEqual(
+    matchFastPath("Tell José García, lunch is ready", { intercomTargets: ["José García"] }),
+    { kind: "intercom", target: "josé garcía", message: "lunch is ready" },
+  );
+});
 
 propTest(
   "PBT: nextRecurringFireAt always advances strictly after now with exact local H:M:S and weekday rules",

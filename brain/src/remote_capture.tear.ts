@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { assert, choice, expect, host, test, type Choice } from "@anomaly/tear/mbt";
 import { LarkDb } from "./db.ts";
 import { RemoteManager, type TunnelRunner } from "./remote.ts";
-import { CaptureStore, type CaptureEdge } from "./capture.ts";
-import type { EdgeCaptureDone, EdgeCaptureProgress } from "./edge_client.ts";
+import { CaptureStore } from "./capture.ts";
+import type { CaptureDoneEvent, CaptureProgressEvent, EdgeApi } from "./edge/types.ts";
 
 interface App {
   dir: string;
@@ -14,9 +14,8 @@ interface App {
   captures: CaptureStore;
   online: Record<string, boolean>;
   listeners: {
-    done: Set<(e: EdgeCaptureDone) => void>;
-    progress: Set<(e: EdgeCaptureProgress) => void>;
-    disconnected: Set<() => void>;
+    done: Set<(e: CaptureDoneEvent) => void>;
+    progress: Set<(e: CaptureProgressEvent) => void>;
   };
   lastOutPath: Record<string, string>;
   nowMs: number;
@@ -27,8 +26,7 @@ type Act =
   | { op: "revoke"; companion: "cake" | "greg"; contact: "sam" | "alex" }
   | { op: "stop"; companion: "cake" | "greg" }
   | { op: "capture_start"; companion: "cake" | "greg" }
-  | { op: "capture_done"; companion: "cake" | "greg"; fail: boolean }
-  | { op: "edge_disconnect" };
+  | { op: "capture_done"; companion: "cake" | "greg"; fail: boolean };
 
 interface Snap {
   tunnels: string[];
@@ -63,7 +61,7 @@ const remoteCaptureHost = host<App, Act, Record<string, unknown>, Snap>({
       remote: undefined as unknown as RemoteManager,
       captures: undefined as unknown as CaptureStore,
       online: { cake: true, greg: true },
-      listeners: { done: new Set(), progress: new Set(), disconnected: new Set() },
+      listeners: { done: new Set(), progress: new Set() },
       lastOutPath: {},
       nowMs: 1_760_000_000_000,
     };
@@ -75,21 +73,22 @@ const remoteCaptureHost = host<App, Act, Record<string, unknown>, Snap>({
         now: () => (app.nowMs += 1000),
       });
     app.remote = makeRemote();
-    const edge: CaptureEdge = {
-      captureStart: async (terminalId, outPath) => {
-        await Promise.resolve();
+    const edge: Pick<EdgeApi, "captureStart" | "captureStop" | "on" | "transcribeFile"> = {
+      captureStart: (terminalId, _captureId, outPath) => {
         app.lastOutPath[terminalId] = outPath;
       },
-      captureStop: async () => undefined,
-      on(name: string, listener: (...args: any[]) => void) {
-        const set =
-          name === "capture.done"
-            ? app.listeners.done
-            : name === "capture.progress"
-              ? app.listeners.progress
-              : app.listeners.disconnected;
-        set.add(listener as never);
-        return () => set.delete(listener as never);
+      captureStop: () => undefined,
+      transcribeFile: async () => "captured audio",
+      on(name, listener) {
+        if (name === "capture.done") {
+          app.listeners.done.add(listener as (e: CaptureDoneEvent) => void);
+          return () => app.listeners.done.delete(listener as (e: CaptureDoneEvent) => void);
+        }
+        if (name === "capture.progress") {
+          app.listeners.progress.add(listener as (e: CaptureProgressEvent) => void);
+          return () => app.listeners.progress.delete(listener as (e: CaptureProgressEvent) => void);
+        }
+        return () => undefined;
       },
     };
     app.captures = new CaptureStore({
@@ -136,9 +135,6 @@ const remoteCaptureHost = host<App, Act, Record<string, unknown>, Snap>({
         }
         return { ok: true };
       }
-      case "edge_disconnect":
-        for (const fn of [...app.listeners.disconnected]) fn();
-        return { ok: true };
     }
   },
   observe: (app) => ({
@@ -174,7 +170,6 @@ export default test<Act, State, { rc: typeof remoteCaptureHost }>({
       choice<Act>({ op: "capture_start", companion: "greg" }),
       choice<Act>({ op: "capture_done", companion: "cake", fail: false }),
       choice<Act>({ op: "capture_done", companion: "cake", fail: true }),
-      choice<Act>({ op: "edge_disconnect" }),
     ];
   },
   act(w, a) {

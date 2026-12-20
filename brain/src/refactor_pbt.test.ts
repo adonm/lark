@@ -1,14 +1,11 @@
 // Property-based test safety net covering LarkDb pagination/cascade, Library
 // chunking/FTS5/Gutenberg/budget, native tool schemas, OpenCode frontmatter,
-// Delta Chat slash commands, HTTP auth/range/OTA, EdgeClient NDJSON framing,
-// and TimerScheduler note parsing.
+// Delta Chat slash commands, HTTP auth/range/OTA, and TimerScheduler note parsing.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer as createNetServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { PassThrough } from "node:stream";
 import test from "node:test";
 import { checkProperty, gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/node";
@@ -23,7 +20,6 @@ import {
 } from "./db.ts";
 import { runDcCommand, type DcCommandContext } from "./dc_commands.ts";
 import type { DcContact, DcRpc } from "./deltachat.ts";
-import { EdgeClient } from "./edge_client.ts";
 import { startHttp } from "./http.ts";
 import { tokenMatches } from "./http_common.ts";
 import {
@@ -234,6 +230,7 @@ propTest(
   property(
     companionIdGen,
     strFrom("Abcdef 0123", 1, 20),
+    strFrom("SamLeo ", 0, 16),
     gen.bool(),
     strFrom("abcde \n", 0, 40),
     gen.constantFrom(...VOICES.map((v) => v.id), ""),
@@ -248,6 +245,7 @@ propTest(
     (
       rawId,
       name,
+      ownerName,
       configured,
       personality,
       voice,
@@ -272,6 +270,7 @@ propTest(
         const upsert: CompanionUpsert = {
           id: rawId.toUpperCase(),
           name,
+          ownerName,
           configured,
           personality,
           voice,
@@ -288,6 +287,7 @@ propTest(
         assert.deepEqual(saved, {
           id: targetId,
           name,
+          ownerName,
           configured,
           personality,
           voice,
@@ -380,10 +380,6 @@ propTest(
           peer: "",
         });
 
-        db.saveStory({ id: "st-1", title: "Lantern", twee: ":: Start\nhi", author: "", updatedAt: 1, passages: 1 });
-        db.saveStoryProgress({ companionId: targetId, storyId: "st-1", passage: "Start", page: 0, flags: { a: true }, updatedAt: 1 });
-        db.saveStoryProgress({ companionId: survivorId, storyId: "st-1", passage: "Start", page: 1, flags: { b: 2 }, updatedAt: 1 });
-
         db.insertTimer({
           id: "tm-target",
           companionId: targetId,
@@ -421,7 +417,6 @@ propTest(
         assert.equal(db.getSession(targetId), undefined);
         assert.deepEqual(db.listMessages({ companionId: targetId }).messages, []);
         assert.deepEqual(db.listMemory(`companion:${targetId}`), []);
-        assert.equal(db.getStoryProgress(targetId, "st-1"), undefined);
         assert.deepEqual(db.listTimers(targetId), []);
         assert.equal(db.getMeta(`dc_welcome:${targetId}:1`), undefined);
         assert.equal(db.getMeta(`remote_token:${targetId}:sam`), undefined);
@@ -436,8 +431,6 @@ propTest(
         assert.equal(db.listMessages({ companionId: survivorId }).messages.length, 1);
         assert.equal(db.getMemory(`companion:${survivorId}`, "pref")?.value, "keep");
         assert.equal(db.getMemory("shared", "house")?.value, "keep-shared");
-        assert.ok(db.getStory("st-1") !== undefined);
-        assert.ok(db.getStoryProgress(survivorId, "st-1") !== undefined);
         assert.equal(db.listTimers(survivorId).length, 1);
         assert.equal(db.getMeta(`dc_welcome:${survivorId}:1`), "ver-1");
         assert.equal(db.getMeta(`remote_token:${survivorId}:sam`), "tok");
@@ -632,12 +625,9 @@ propTest(
 // 3. Tools schema validation (tools.ts)
 // ============================================================================
 
-const VALID_TWEE =
-  ":: StoryTitle\nLantern\n\n:: Start\nA small lantern waits.\n[[Go->End]]\n\n:: End {\"end\": true}\nDone.\n";
-
 function makeToolHarness(): { deps: ToolDeps; tools: Map<string, NativeTool>; close: () => void } {
   const db = new LarkDb(":memory:");
-  db.upsertCompanion({ id: "greg", name: "Greg", form: "a chameleon", configured: true });
+  db.upsertCompanion({ id: "greg", name: "Greg", ownerName: "Sam", form: "a chameleon", configured: true });
   db.upsertTerminal({
     id: "vocat-1",
     kind: "esp-vocat",
@@ -647,7 +637,6 @@ function makeToolHarness(): { deps: ToolDeps; tools: Map<string, NativeTool>; cl
     lastSeen: 1,
     createdAt: "2026-01-01T00:00:00Z",
   });
-  db.saveStory({ id: "lantern", title: "Lantern", twee: VALID_TWEE, author: "Sam", updatedAt: 1, passages: 2 });
 
   const library = {
     search: (query: string, opts: { source?: string; limit?: number }) => ({ query, ...opts, hits: [], available: [] }),
@@ -655,12 +644,6 @@ function makeToolHarness(): { deps: ToolDeps; tools: Map<string, NativeTool>; cl
     list: (source: string, limit: number) => ({ source, limit, items: [] }),
     random: (opts: { source?: string; topic?: string }) => ({ ...opts, title: "Rand", text: "hi" }),
     stats: () => ({ simple: { source: "simple", available: false, total: 0 } }),
-    sourceText: (source: string, ref: string) => ({
-      title: `Imported ${ref.slice(0, 12)}`,
-      author: "Wiki",
-      text: "Once upon a time.",
-      used: source === "auto" ? "simple" : source,
-    }),
   } as unknown as Library;
 
   const timers = {
@@ -674,7 +657,6 @@ function makeToolHarness(): { deps: ToolDeps; tools: Map<string, NativeTool>; cl
     metronome: async (_c, bpm, beats, durationS) => ({ op: "metronome", bpm, beats, durationS }),
     tune: async (_c, tempo, style, notes, title) => ({ op: "tune", tempo, style, notes, title }),
     ambient: async (_c, kind, durationS, sleepDim) => ({ op: "ambient", kind, durationS, sleepDim }),
-    identify: async (_c, seconds) => ({ matched: false, seconds, terminal_id: "vocat-1" }),
     stop: async () => ({ op: "stop", ok: true }),
   };
 
@@ -730,10 +712,6 @@ const validAudioPayloadGen = gen.oneOf(
     duration_s: gen.int({ min: 10, max: 3600 }),
     sleep_dim: gen.bool(),
   }),
-  gen.record({
-    op: gen.constant("identify" as const),
-    seconds: gen.int({ min: 6, max: 10 }),
-  }),
   gen.constant({ op: "stop" as const }),
 );
 
@@ -743,8 +721,8 @@ const validToolCallGen = gen.oneOf(
     input: gen.record({
       companion_id: gen.constant("greg"),
       include: gen.array(
-        gen.constantFrom("me", "companions", "terminals", "messages", "memory", "timers", "stories"),
-        { minLength: 1, maxLength: 7 },
+        gen.constantFrom("me", "companions", "terminals", "messages", "memory", "timers"),
+        { minLength: 1, maxLength: 6 },
       ),
       messages_limit: gen.int({ min: 1, max: 30 }),
       messages_cursor: gen.record({
@@ -759,6 +737,7 @@ const validToolCallGen = gen.oneOf(
       companion_id: gen.constant("greg"),
       companion: gen.record({
         name: strFrom("Abcdef", 1, 20),
+        owner_name: strFrom("SamLeo ", 0, 20),
         personality: strFrom("dry kind ", 0, 40),
         voice: gen.constantFrom(...VOICES.map((v) => v.id)),
         form: strFrom("a fox", 0, 20),
@@ -787,18 +766,6 @@ const validToolCallGen = gen.oneOf(
       }),
     }),
   }),
-  gen.oneOf(
-    gen.constant({ name: "story", input: { op: "get", id: "lantern" } }),
-    gen.record({
-      name: gen.constant("story"),
-      input: gen.record({
-        op: gen.constant("update"),
-        id: gen.constant("lantern"),
-        twee: gen.constant(VALID_TWEE),
-        author: strFrom("Sam ", 0, 20),
-      }),
-    }),
-  ),
   gen.oneOf(
     gen.record({
       name: gen.constant("library"),
@@ -844,7 +811,7 @@ const validToolCallGen = gen.oneOf(
   validAudioPayloadGen.map((input) => ({ name: "audio", input })),
 );
 
-test("PBT: all 6 native tools accept valid payloads and reject unknown keys, non-finite numbers, OOB values, and cross-op audio keys", async (t) => {
+test("PBT: all 5 native tools accept valid payloads and reject unknown keys, non-finite numbers, OOB values, and cross-op audio keys", async (t) => {
   const harness = makeToolHarness();
   t.after(() => harness.close());
 
@@ -888,8 +855,7 @@ test("PBT: all 6 native tools accept valid payloads and reject unknown keys, non
     })),
     badNumberGen.map((n) => ({ name: "patch", input: { memory: { scope: "shared", key: "k", value: 1, expected_version: n } } })),
     gen.constant({ name: "patch", input: { companion: { voice: "not-a-voice" } } }),
-    gen.constant({ name: "story", input: { op: "create", id: "x".repeat(65), twee: VALID_TWEE } }),
-    gen.constant({ name: "story", input: { op: "unknown" } }),
+    gen.constant({ name: "patch", input: { companion: { owner_name: "x".repeat(81) } } }),
     badNumberGen.map((n) => ({ name: "library", input: { op: "search", query: "fox", limit: n } })),
     gen.int({ min: -50, max: -1 }).map((n) => ({ name: "library", input: { op: "read", ref: "fox", section: n } })),
     gen.constant({ name: "library", input: { op: "search", query: "x".repeat(501) } }),
@@ -911,10 +877,6 @@ test("PBT: all 6 native tools accept valid payloads and reject unknown keys, non
       name: "audio",
       input: { op: "tune", notes: [{ note: "C4", beats: n }] },
     })),
-    gen.oneOf(gen.int({ min: -5, max: 5 }), gen.int({ min: 11, max: 60 })).map((n) => ({
-      name: "audio",
-      input: { op: "identify", seconds: n },
-    })),
   );
 
   await checkProperty({ maxRuns: 150 }, invalidToolCaseGen, async (badCase) => {
@@ -927,7 +889,6 @@ test("PBT: all 6 native tools accept valid payloads and reject unknown keys, non
     metronome: ["op", "bpm", "beats", "duration_s"],
     tune: ["op", "style", "tempo", "notes", "title"],
     ambient: ["op", "kind", "duration_s", "sleep_dim"],
-    identify: ["op", "seconds"],
     stop: ["op"],
   };
   const sampleAudioFieldValues: Record<string, unknown> = {
@@ -940,7 +901,6 @@ test("PBT: all 6 native tools accept valid payloads and reject unknown keys, non
     tempo: 100,
     notes: [{ note: "C4", beats: 1 }],
     title: "Song",
-    seconds: 7,
   };
   const allAudioKeys = Object.keys(sampleAudioFieldValues);
 
@@ -1057,11 +1017,11 @@ propTest(
   "PBT: runDcCommand enforces DM/group isolation, blocks unknown slash commands, and passes plain text through",
   property(
     gen.oneOf(
-      gen.constantFrom("/say", "/private", "/help", "/remote", "/stories", "/story", ""),
+      gen.constantFrom("/say", "/private", "/help", "/remote", ""),
       strFrom("abcdefghijklmnopqrstuvwxyz", 1, 10).map((s) => `/${s}`),
     ),
     gen.oneOf(
-      gen.constantFrom("", "off", "OFF", "lantern", "Lantern", "hello there"),
+      gen.constantFrom("", "off", "OFF", "hello there"),
       strFrom("abcde 0123", 0, 24),
     ),
     gen.bool(),
@@ -1071,7 +1031,6 @@ propTest(
       const db = new LarkDb(":memory:");
       try {
         const companion = db.upsertCompanion({ id: "greg", name: "Greg", form: "a chameleon", configured: true });
-        db.saveStory({ id: "lantern", title: "Lantern", twee: VALID_TWEE, author: "", updatedAt: 1, passages: 2 });
 
         const sent: string[] = [];
         const rpc = {
@@ -1095,16 +1054,12 @@ propTest(
           : undefined;
 
         const sayCalls: Array<{ id: string; text: string }> = [];
-        const storyCalls: Array<{ id: string; storyId: string }> = [];
         const ctx: DcCommandContext = {
           db,
           ...(remote === undefined ? {} : { remote }),
           onSay: async (id, text) => {
             sayCalls.push({ id, text });
             return deviceOnline;
-          },
-          onStory: async (id, storyId) => {
-            storyCalls.push({ id, storyId });
           },
         };
         const contact: DcContact = {
@@ -1142,7 +1097,7 @@ propTest(
         }
 
         // Known commands
-        const known = new Set(["/say", "/private", "/help", "/remote", "/stories", "/story"]);
+        const known = new Set(["/say", "/private", "/help", "/remote"]);
         if (!known.has(cmdName)) {
           // Unknown slash commands must NEVER fall through to onTurn (handled must be true).
           assert.deepEqual(outcome, { handled: true, private: false, text: "" });
@@ -1209,7 +1164,7 @@ test("PBT: capture WAV byte-range serving (206 vs 416) and OTA traversal rejecti
   mkdirSync(debugDir, { recursive: true });
   const captures = new CaptureStore({
     dir: debugDir,
-    edge: edge as unknown as EdgeClient,
+    edge,
     terminalForCompanion: () => undefined,
     companionForTerminal: () => undefined,
   });
@@ -1233,7 +1188,7 @@ test("PBT: capture WAV byte-range serving (206 vs 416) and OTA traversal rejecti
     adminToken: "admin-secret",
     dataDir: dir,
     db,
-    edge: edge as unknown as EdgeClient,
+    edge,
     router,
     remote,
     captures,
@@ -1344,198 +1299,45 @@ test("PBT: capture WAV byte-range serving (206 vs 416) and OTA traversal rejecti
 });
 
 // ============================================================================
-// 6. EdgeClient NDJSON framing (edge_client.ts) & Timers (parseNotes)
+// 6. Timers (parseNotes) & Util
 // ============================================================================
 
-const edgeFrameItemGen = gen.oneOf(
-  gen.record({
-    valid: gen.constant(true as const),
-    type: gen.constant("turn.commit" as const),
-    payload: gen.record({
-      type: gen.constant("turn.commit" as const),
-      terminal_id: gen.constantFrom("t1", "t2"),
-      // Include multi-byte UTF-8 emoji/CJK so 1-byte splits exercise UTF-8 stream decoding.
-      text: gen.array(gen.constantFrom("hi", " ", "🦊", "日本語", "ok", "!"), { minLength: 0, maxLength: 6 }).map((a) => a.join("")),
-      seq: gen.int({ min: 0, max: 1000 }),
-    }),
-  }),
-  gen.record({
-    valid: gen.constant(true as const),
-    type: gen.constant("playback.done" as const),
-    payload: gen.record({
-      type: gen.constant("playback.done" as const),
-      terminal_id: gen.constantFrom("t1", "t2"),
-      stream_id: gen.int({ min: 1, max: 500 }),
-      interrupted: gen.bool(),
-    }),
-  }),
-  gen.record({
-    valid: gen.constant(true as const),
-    type: gen.constant("ready" as const),
-    payload: gen.record({
-      type: gen.constant("ready" as const),
-      version: gen.constantFrom("1.0", "2.0"),
-    }),
-  }),
+const validTimerNoteGen = gen.oneOf(
   gen
-    .constantFrom(
-      "{broken",
-      "not json at all",
-      "[]",
-      "null",
-      "42",
-      "\"just a string\"",
-      "",
-      "   \t  ",
-      "{\"type\":\"unknown.event\",\"x\":1}",
+    .tuple(
+      gen.constantFrom("A", "B", "C", "D", "E", "F", "G", "a", "b", "c", "d", "e", "f", "g"),
+      gen.constantFrom("", "#", "b"),
+      gen.int({ min: 0, max: 8 }),
+      gen.int({ min: 1, max: 99999 }),
     )
-    .map((raw) => ({ valid: false as const, raw })),
+    .map(([letter, accidental, octave, duration]) => `${letter}${accidental}${octave}:${duration}`),
+  gen
+    .tuple(
+      gen.constantFrom("A", "B", "C", "D", "E", "F", "G"),
+      gen.constantFrom("", "#", "b"),
+      gen.int({ min: 0, max: 8 }),
+    )
+    .map(([letter, accidental, octave]) => `${letter}${accidental}${octave}`),
+  gen.constantFrom("R", "R:150"),
 );
-
-propTest(
-  "PBT: EdgeClient NDJSON framing delivers all valid events in exact order across arbitrary byte splits",
-  property(
-    gen.array(edgeFrameItemGen, { minLength: 1, maxLength: 20 }),
-    gen.oneOf(
-      // Force pure 1-byte chunks frequently to stress UTF-8 + newline framing.
-      gen.constant([1]),
-      gen.array(gen.int({ min: 1, max: 64 }), { minLength: 1, maxLength: 32 }),
-    ),
-    async (items, chunkSizes) => {
-      const stream = new PassThrough();
-      const fakeSocket = Object.assign(stream, {
-        setNoDelay: () => fakeSocket,
-      }) as unknown as Socket;
-
-      const client = new EdgeClient({
-        socketPath: "/dev/null",
-        connect: () => fakeSocket,
-        log: () => undefined,
-      });
-
-      const received: unknown[] = [];
-      client.on("turn.commit", (e) => received.push(e));
-      client.on("playback.done", (e) => received.push(e));
-      client.on("ready", (e) => received.push(e));
-      client.start();
-      stream.emit("connect");
-
-      const lines = items.map((item) => (item.valid ? JSON.stringify(item.payload) : item.raw));
-      const wire = Buffer.from(`${lines.join("\n")}\n`, "utf8");
-
-      let pos = 0;
-      let ci = 0;
-      while (pos < wire.length) {
-        const size = chunkSizes[ci % chunkSizes.length] ?? 1;
-        stream.write(wire.subarray(pos, pos + size));
-        pos += size;
-        ci++;
-      }
-
-      const expected = items.filter((i) => i.valid).map((i) => i.payload);
-      assert.deepEqual(received, expected);
-      await client.close();
-    },
-  ),
-);
-
-test("PBT: EdgeClient NDJSON framing over a real local Unix socket", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "lark-pbt-sock-"));
-  const sockPath = join(dir, "edge.sock");
-  const serverSockets: Socket[] = [];
-  const server = createNetServer((conn) => {
-    serverSockets.push(conn);
-  });
-  await new Promise<void>((resolve) => server.listen(sockPath, resolve));
-  const client = new EdgeClient({ socketPath: sockPath, log: () => undefined });
-  t.after(async () => {
-    await client.close();
-    for (const s of serverSockets) s.destroy();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    rmSync(dir, { recursive: true, force: true });
-  });
-
-  const connReady = new Promise<Socket>((resolve) => {
-    server.once("connection", (s) => resolve(s));
-  });
-  const received: Array<Record<string, unknown>> = [];
-  let waitDone: (() => void) | undefined;
-  let expectedCount = 0;
-  const record = (e: unknown): void => {
-    received.push(e as Record<string, unknown>);
-    if (received.length >= expectedCount && waitDone !== undefined) {
-      const fn = waitDone;
-      waitDone = undefined;
-      fn();
-    }
-  };
-  client.on("turn.commit", record);
-  client.on("playback.done", record);
-  client.on("ready", record);
-  client.start();
-  const peer = await connReady;
-
-  await checkProperty(
-    { maxRuns: 25 },
-    gen.array(edgeFrameItemGen, { minLength: 1, maxLength: 10 }),
-    gen.array(gen.int({ min: 1, max: 32 }), { minLength: 1, maxLength: 16 }),
-    async (items, chunkSizes) => {
-      received.length = 0;
-      const expected = items.filter((i) => i.valid).map((i) => i.payload);
-      // Append a sentinel ready event so we know all chunks have been processed even if items had 0 valid events.
-      const sentinel = { type: "ready" as const, version: "sentinel" };
-      expectedCount = expected.length + 1;
-      const done = new Promise<void>((resolve) => {
-        waitDone = resolve;
-      });
-
-      const lines = [
-        ...items.map((item) => (item.valid ? JSON.stringify(item.payload) : item.raw)),
-        JSON.stringify(sentinel),
-      ];
-      const wire = Buffer.from(`${lines.join("\n")}\n`, "utf8");
-      let pos = 0;
-      let ci = 0;
-      while (pos < wire.length) {
-        const size = chunkSizes[ci % chunkSizes.length] ?? 7;
-        peer.write(wire.subarray(pos, pos + size));
-        pos += size;
-        ci++;
-      }
-
-      await done;
-      assert.deepEqual(received, [...expected, sentinel]);
-    },
-  );
-});
-
-// ---- Timers parseNotes PBT (exercised via TimerScheduler.set) ---------------
-
-const validTimerNoteGen = gen
-  .tuple(
-    gen.constantFrom("A", "B", "C", "D", "E", "F", "G", "a", "b", "c", "d", "e", "f", "g"),
-    gen.constantFrom("", "#", "b"),
-    gen.int({ min: 0, max: 99 }),
-    gen.int({ min: 1, max: 99999 }),
-  )
-  .map(([letter, accidental, octave, duration]) => `${letter}${accidental}${octave}:${duration}`);
 
 const invalidTimerNoteGen = gen.oneOf(
   gen.constantFrom(
     "H4:150",
-    "C4",
     "C4:",
     ":150",
     "C4:abc",
+    "C4:0",
     "C4:100000",
+    "C9:150",
     "C100:150",
+    "CB4:150",
     "C##4:150",
     "C#b4:150",
-    "R:150",
     "C-1:150",
     "C4:-10",
   ),
-  strFrom("HIJKLMNOPQRSTUVWXYZ!@$", 1, 8),
+  strFrom("HIJKLMNOPQSTUVWXYZ!@$", 1, 8),
 );
 
 propTest(
@@ -1570,7 +1372,8 @@ propTest(
           label: "str-timer",
           notes: joined,
         });
-        assert.deepEqual(fromArray.notes, notes);
+        const expected = notes.map((n) => (n.includes(":") ? n : `${n}:250`));
+        assert.deepEqual(fromArray.notes, expected);
         assert.deepEqual(fromString.notes, fromArray.notes);
 
         // Invalid token must fail cleanly with TimerError(400) in BOTH array and string forms.

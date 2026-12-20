@@ -1,7 +1,9 @@
 #include "net_logic.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
+#include <string.h>
 
 static void test_backoff_needs_welcome_to_reset(void)
 {
@@ -36,20 +38,73 @@ static void test_terminal_reject_backs_off_but_keeps_retrying(void)
     assert(net_backoff_delay_ms(&b) == NET_BACKOFF_MIN_MS);
 }
 
-static void test_upload_drops_until_limit(void)
+static void test_rec_tx_ring_fifo_and_end_reservation(void)
 {
-    net_upload_t u;
-    net_upload_init(&u);
-    for (unsigned i = 1; i < NET_UPLOAD_FAIL_LIMIT; ++i) {
-        assert(net_upload_result(&u, false, NET_UPLOAD_FAIL_LIMIT) == NET_UPLOAD_DROPPED);
+    net_rec_slot_t slots[NET_REC_RING_CAP];
+    net_rec_ring_t ring;
+
+    // Non-power-of-2 or invalid init arguments must be rejected.
+    assert(!net_rec_ring_init(NULL, slots, NET_REC_RING_CAP));
+    assert(!net_rec_ring_init(&ring, NULL, NET_REC_RING_CAP));
+    assert(!net_rec_ring_init(&ring, slots, 1));
+    assert(!net_rec_ring_init(&ring, slots, 3));
+    assert(net_rec_ring_init(&ring, slots, NET_REC_RING_CAP));
+    assert(net_rec_ring_used(&ring) == 0);
+    assert(net_rec_ring_peek(&ring) == NULL);
+
+    // Invalid PCM pushes must fail cleanly.
+    uint8_t pcm[LARK_REC_PCM_BYTES];
+    memset(pcm, 0x5A, sizeof(pcm));
+    assert(!net_rec_ring_push_pcm(&ring, 0, 1, pcm, sizeof(pcm)));
+    assert(!net_rec_ring_push_pcm(&ring, 1, 1, NULL, 2));
+    assert(!net_rec_ring_push_pcm(&ring, 1, 1, pcm, LARK_REC_PCM_BYTES + 1));
+    assert(!net_rec_ring_push_end(&ring, 0, 1, false));
+
+    // Fill all PCM slots (CAP - 1 = 31); the 32nd PCM must drop to reserve space for REC_END.
+    for (uint32_t i = 0; i < NET_REC_RING_CAP - 1; ++i) {
+        pcm[0] = (uint8_t)i;
+        pcm[LARK_REC_PCM_BYTES - 1] = (uint8_t)(0xFFu - i);
+        assert(net_rec_ring_push_pcm(&ring, 9, 42, pcm, sizeof(pcm)));
     }
-    assert(net_upload_result(&u, true, NET_UPLOAD_FAIL_LIMIT) == NET_UPLOAD_SENT);
-    // One good datagram resets the consecutive-failure budget.
-    for (unsigned i = 1; i < NET_UPLOAD_FAIL_LIMIT; ++i) {
-        assert(net_upload_result(&u, false, NET_UPLOAD_FAIL_LIMIT) == NET_UPLOAD_DROPPED);
+    assert(net_rec_ring_used(&ring) == NET_REC_RING_CAP - 1);
+    assert(!net_rec_ring_push_pcm(&ring, 9, 42, pcm, sizeof(pcm)));
+
+    // REC_END must STILL fit in the reserved final slot strictly after all PCM.
+    assert(net_rec_ring_push_end(&ring, 9, 42, false));
+    assert(net_rec_ring_used(&ring) == NET_REC_RING_CAP);
+    // Now ring is completely full.
+    assert(!net_rec_ring_push_end(&ring, 9, 42, true));
+
+    // Drain strictly FIFO: 31 REC_PCM slots in exact order, followed by REC_END.
+    net_rec_slot_t out;
+    for (uint32_t i = 0; i < NET_REC_RING_CAP - 1; ++i) {
+        const net_rec_slot_t *peeked = net_rec_ring_peek(&ring);
+        assert(peeked != NULL && peeked->kind == NET_REC_SLOT_PCM);
+        assert(net_rec_ring_pop(&ring, &out));
+        assert(out.kind == NET_REC_SLOT_PCM && out.session == 9 && out.rec_session == 42);
+        assert(out.pcm_bytes == LARK_REC_PCM_BYTES);
+        assert(out.pcm[0] == (uint8_t)i && out.pcm[LARK_REC_PCM_BYTES - 1] == (uint8_t)(0xFFu - i));
     }
-    assert(net_upload_result(&u, false, NET_UPLOAD_FAIL_LIMIT) == NET_UPLOAD_CANCELLED);
-    assert(net_upload_result(&u, true, NET_UPLOAD_FAIL_LIMIT) == NET_UPLOAD_SENT);
+    assert(net_rec_ring_pop(&ring, &out));
+    assert(out.kind == NET_REC_SLOT_END && out.session == 9 && out.rec_session == 42 && out.cancelled == 0);
+    assert(net_rec_ring_used(&ring) == 0 && !net_rec_ring_pop(&ring, &out));
+
+    // Unsigned index wraparound across UINT_MAX -> 0 stays exact.
+    atomic_store(&ring.head, UINT_MAX - 2u);
+    atomic_store(&ring.tail, UINT_MAX - 2u);
+    for (unsigned i = 0; i < 6; ++i) {
+        uint8_t b[4] = { (uint8_t)i, 1, 2, 3 };
+        assert(net_rec_ring_push_pcm(&ring, 1, (uint16_t)(10 + i), b, sizeof(b)));
+    }
+    assert(net_rec_ring_push_end(&ring, 1, 15, true));
+    assert(net_rec_ring_used(&ring) == 7);
+    for (unsigned i = 0; i < 6; ++i) {
+        assert(net_rec_ring_pop(&ring, &out));
+        assert(out.kind == NET_REC_SLOT_PCM && out.rec_session == (uint16_t)(10 + i) && out.pcm[0] == (uint8_t)i);
+    }
+    assert(net_rec_ring_pop(&ring, &out));
+    assert(out.kind == NET_REC_SLOT_END && out.rec_session == 15 && out.cancelled == 1);
+    assert(net_rec_ring_used(&ring) == 0);
 }
 
 static void test_ack_newest_stream_wins(void)
@@ -121,9 +176,9 @@ int main(void)
 {
     test_backoff_needs_welcome_to_reset();
     test_terminal_reject_backs_off_but_keeps_retrying();
-    test_upload_drops_until_limit();
+    test_rec_tx_ring_fifo_and_end_reservation();
     test_ack_newest_stream_wins();
     test_rx_watchdog_timeouts();
-    puts("PASS reconnect backoff, upload drops, TTS ack and RX watchdog policy");
+    puts("PASS reconnect backoff, rec_tx_ring FIFO, TTS ack and RX watchdog policy");
     return 0;
 }

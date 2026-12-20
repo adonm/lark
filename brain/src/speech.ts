@@ -1,9 +1,7 @@
 // Streaming TTS chunking and speculative-delta capture.
-export interface SpeechEdge {
-  speakStart(terminalId: string, streamId: number, voice: string): Promise<void>;
-  speakChunk(terminalId: string, streamId: number, text: string): void;
-  speakEnd(terminalId: string, streamId: number): void;
-}
+import type { EdgeApi } from "./edge/types.ts";
+
+type SpeechTarget = Pick<EdgeApi, "speakStart" | "speakChunk" | "speakEnd">;
 
 export function sanitizeSpeech(text: string): string {
   return text
@@ -41,7 +39,7 @@ export class DeltaCapture {
 }
 
 export class SpeechStream implements Sink {
-  readonly #edge: SpeechEdge;
+  readonly #edge: SpeechTarget;
   readonly #terminalId: string;
   readonly #voice: string;
   readonly #streamId: number;
@@ -50,7 +48,7 @@ export class SpeechStream implements Sink {
   #buffer = "";
   #closed = false;
 
-  constructor(edge: SpeechEdge, terminalId: string, voice: string, streamId: number) {
+  constructor(edge: SpeechTarget, terminalId: string, voice: string, streamId: number) {
     this.#edge = edge;
     this.#terminalId = terminalId;
     this.#voice = voice;
@@ -96,9 +94,9 @@ export class SpeechStream implements Sink {
   #chunk(text: string): void {
     const clean = sanitizeSpeech(text);
     if (clean === "") return;
-    this.#chain = this.#chain.then(async () => {
+    this.#chain = this.#chain.then(() => {
       if (!this.#started) {
-        await this.#edge.speakStart(this.#terminalId, this.#streamId, this.#voice);
+        this.#edge.speakStart(this.#terminalId, this.#streamId, this.#voice);
         this.#started = true;
       }
       this.#edge.speakChunk(this.#terminalId, this.#streamId, clean);

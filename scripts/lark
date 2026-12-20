@@ -1,37 +1,12 @@
 #!/usr/bin/env bash
-# Operator CLI. Most commands talk to the running brain over its loopback HTTP
-# API; library downloads/builds run in the separate lark-library provisioner.
+# Operator CLI. Talks to the running lark.service over loopback HTTP;
+# deploy refreshes host packages and restarts lark.service.
 set -euo pipefail
 
 self=$(readlink -f -- "${BASH_SOURCE[0]}")
 repo=${LARK_REPO_DIR:-$(cd -- "$(dirname -- "$self")/.." && pwd)}
 data_home=${XDG_DATA_HOME:-$HOME/.local/share}
 
-find_bin() {
-    local name=$1 override=${2-} candidate
-    if [[ -n $override ]]; then
-        printf '%s\n' "$override"
-        return 0
-    fi
-    for candidate in "$data_home/lark/$name" "$repo/$name"; do
-        if [[ -x $candidate ]]; then
-            printf '%s\n' "$candidate"
-            return 0
-        fi
-    done
-    if candidate=$(command -v "$name" 2>/dev/null); then
-        printf '%s\n' "$candidate"
-    fi
-}
-require_bin() {
-    local name=$1 env_var=$2 path
-    path=$(find_bin "$name" "${!env_var-}")
-    if [[ -z $path ]]; then
-        printf 'lark: cannot find the %s binary; run scripts/setup-host.sh or set %s\n' "$name" "$env_var" >&2
-        exit 1
-    fi
-    printf '%s\n' "$path"
-}
 resolve_node() {
     local candidate mise_data
     local -a mise_nodes=()
@@ -68,29 +43,11 @@ resolve_node() {
     return 1
 }
 
-case ${1-} in
-    deploy)
-        shift
-        exec "$repo/scripts/setup-host.sh" "$@"
-        ;;
-    library)
-        shift
-        case "$#:${1-}" in
-            0:|1:--plan|1:--status)
-                set -- library "$@"
-                ;;
-            1:-h|1:--help)
-                printf '%s\n' \
-                    'Usage: lark library [--plan|--status]' \
-                    '       lark library --download|--build [--source all|enwiki|simple|gutenberg] [--force] [--limit N] [--jobs N]'
-                exit 0
-                ;;
-            *)
-                library=$(require_bin lark-library LARK_LIBRARY_BIN)
-                exec "$library" "$@"
-                ;;
-        esac
-        ;;
-esac
 node_bin=$(resolve_node)
+if [[ ${1-} == deploy ]]; then
+    shift
+    node_dir=$(dirname -- "$node_bin")
+    export PATH="$node_dir:$PATH"
+    exec "$repo/scripts/setup-host.sh" "$@"
+fi
 exec "$node_bin" "$repo/brain/src/cli.ts" "$@"

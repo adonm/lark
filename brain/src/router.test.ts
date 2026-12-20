@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -7,17 +7,26 @@ import { LarkDb } from "./db.ts";
 import { Router, sanitizeSpeech, type RouterDc } from "./router.ts";
 import { FakeBrain, FakeEdge, settle } from "./testfakes.ts";
 
-const STORY =
-  ":: StoryTitle\nLantern\n\n:: Start\nA small lantern waits.\n[[Pick it up->Inside]]\n\n:: Inside {\"end\": true}\nThe lantern glows.\n";
-
 const TERMINAL = {
   terminal_id: "vocat-1",
   board: "esp-vocat",
   firmware: "0.21.0",
   width: 360,
   height: 360,
-  shape: "round",
+  shape: "round" as const,
   ip: "127.0.0.1",
+  reconnects: 0,
+};
+
+const TERMINAL_MINT = {
+  terminal_id: "vocat-2",
+  board: "esp-vocat",
+  firmware: "0.21.0",
+  width: 360,
+  height: 360,
+  shape: "round" as const,
+  ip: "127.0.0.2",
+  reconnects: 0,
 };
 
 class FakeDc implements RouterDc {
@@ -58,22 +67,48 @@ interface Harness {
   now: { value: number };
 }
 
-function harness(options: {
-  portrait?: string;
-  identifySong?: (wavPath: string) => Promise<{ matched: boolean; title?: string; artist?: string; album?: string }>;
-} = {}): Harness {
+function harness(options: { portrait?: string; ownerName?: string; withMint?: boolean } = {}): Harness {
   const dir = mkdtempSync(join(tmpdir(), "lark-router-test-"));
   const db = new LarkDb(join(dir, "lark.db"));
   db.upsertCompanion({
     id: "greg",
     name: "Greg",
+    ownerName: options.ownerName ?? "",
     form: "an old chameleon",
     personality: "dry",
     voice: "juniper",
     configured: true,
     portraitId: options.portrait ?? "",
   });
-  db.saveStory({ id: "lantern", title: "Lantern", twee: STORY, author: "", updatedAt: 1, passages: 2 });
+  if (options.withMint) {
+    db.upsertCompanion({
+      id: "mint",
+      name: "Mint",
+      ownerName: "Leo",
+      form: "a moss frog",
+      personality: "sunny",
+      voice: "sterling",
+      configured: true,
+    });
+    db.upsertTerminal({
+      id: "vocat-1",
+      kind: "esp-vocat",
+      companionId: "greg",
+      ip: "127.0.0.1",
+      port: 0,
+      lastSeen: 1,
+      createdAt: "2026-01-01T00:00:00Z",
+    });
+    db.upsertTerminal({
+      id: "vocat-2",
+      kind: "esp-vocat",
+      companionId: "mint",
+      ip: "127.0.0.2",
+      port: 0,
+      lastSeen: 1,
+      createdAt: "2026-01-01T00:00:00Z",
+    });
+  }
   const edge = new FakeEdge();
   const brain = new FakeBrain();
   const dc = new FakeDc();
@@ -83,78 +118,75 @@ function harness(options: {
     edge,
     brain,
     dc,
-    ...(options.identifySong === undefined ? {} : { identifySong: options.identifySong }),
-    ...(options.portrait === undefined ? {} : { portraits: { dirFor: (portraitId: string) => join(dir, "portraits", portraitId), request: async () => options.portrait ?? "" } }),
+    ...(options.portrait === undefined
+      ? {}
+      : { portraits: { dirFor: (portraitId: string) => join(dir, "portraits", portraitId), request: async () => options.portrait ?? "" } }),
     now: () => now.value,
     log: () => undefined,
   });
   return { dir, db, edge, brain, dc, router, now };
 }
 
-async function connect(h: Harness): Promise<void> {
-  h.edge.emit("ready", { models: { stt: { state: "ready" }, tts: { state: "ready" } } });
+async function connect(h: Harness, alsoMint = false): Promise<void> {
+  h.edge.emit("ready", {
+    models: {
+      stt: { state: "ready" },
+      tts: { state: "ready" },
+      smart_turn: { state: "ready" },
+      silero: { state: "ready" },
+    },
+  });
   h.edge.emit("terminal.connected", TERMINAL);
+  if (alsoMint) h.edge.emit("terminal.connected", TERMINAL_MINT);
   await settle();
 }
 
-test("connected terminal renders the pixel home screen", async () => {
+test("connected terminal renders the pixel home screen with intercom button", async () => {
   const h = harness();
   await connect(h);
   const screen = h.edge.lastScreen();
   assert.equal(screen?.kind, "home");
   assert.equal(screen?.companion_name, "Greg");
-  assert.equal(screen?.companion_form, "an old chameleon");
   assert.equal(screen?.status, "idle");
+  assert.equal(screen?.show_intercom, true);
   assert.equal(h.db.getTerminal("vocat-1")?.companionId, "greg");
 });
 
-test("menu opens stories and the story reader stays silent", async () => {
-  const h = harness();
-  await connect(h);
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu", value: "" });
-  await settle();
-  assert.equal(h.edge.lastScreen()?.kind, "menu");
+test("1-tap Screen Intercom delivers zero-LLM TTS in target companion Phonon voice", async () => {
+  const h = harness({ ownerName: "Sam", withMint: true });
+  await connect(h, true);
 
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-stories", value: "stories" });
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-open", value: "intercom" });
   await settle();
-  const list = h.edge.lastScreen();
+  const list = h.edge.lastScreen("vocat-1");
   assert.equal(list?.kind, "list");
-  assert.equal(list?.title, "Stories");
-  assert.equal(list?.items?.[0]?.id, "lantern");
+  assert.equal(list?.title, "Intercom");
+  assert.equal(list?.items?.[1]?.label, "Leo (Mint)");
 
-  const before = h.edge.spoken.length;
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "lantern", value: "lantern" });
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "intercom-mint", value: "intercom-mint" });
   await settle();
-  const reader = h.edge.lastScreen();
-  assert.equal(reader?.kind, "reader");
-  assert.equal(reader?.title, "Lantern");
-  assert.equal(reader?.body, "A small lantern waits.");
-  assert.equal(h.edge.spoken.length, before, "opening a story must not synthesize speech");
-  assert.equal(h.db.getStoryProgress("greg", "lantern")?.passage, "Start");
-});
+  assert.deepEqual(h.edge.recStarts, ["vocat-1"]);
+  assert.equal(h.edge.lastScreen("vocat-1")?.caption, "To Leo…");
 
-test("story choices advance silently, by tap and by voice", async () => {
-  const h = harness();
-  await connect(h);
-  await h.router.openStory("greg", "lantern", false);
-  const before = h.edge.spoken.length;
-
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "choice-0", value: "1" });
-  await settle();
-  assert.equal(h.edge.lastScreen()?.body, "The lantern glows.");
-  assert.equal(h.db.getStoryProgress("greg", "lantern")?.passage, "Inside");
-
-  await h.router.restartStory("greg", "lantern");
   h.edge.emit("turn.commit", {
     terminal_id: "vocat-1",
     seq: 1,
-    transcript: "pick it up",
+    transcript: "Come eat lunch",
     speech_at_ms: 0,
-    audio_ms: 500,
+    audio_ms: 600,
   });
-  await settle();
-  assert.equal(h.edge.lastScreen()?.body, "The lantern glows.");
-  assert.equal(h.edge.spoken.length, before, "voice choice matching must remain silent");
+  await settle(20);
+
+  assert.equal(h.brain.inputs.length, 0);
+  assert.equal(h.edge.starts.find((s) => s.terminalId === "vocat-2")?.voice, "sterling");
+  assert.equal(
+    h.edge.spoken.filter((s) => s.terminalId === "vocat-2").map((s) => s.text).join(" "),
+    "Sam says: Come eat lunch",
+  );
+  assert.equal(
+    h.edge.spoken.filter((s) => s.terminalId === "vocat-1").map((s) => s.text).join(" "),
+    "Sent to Leo.",
+  );
 });
 
 test("a committed turn streams speech and speculation is promoted", async () => {
@@ -215,17 +247,14 @@ test("leaving speaking clears the stale caption and restores the menu", async ()
   assert.equal(h.edge.lastScreen()?.status, "speaking");
   assert.equal(h.edge.lastScreen()?.caption, "Hello there.");
 
-  // A state refresh while speaking keeps the spoken caption.
   await h.router.refreshCompanion("greg");
   assert.equal(h.edge.lastScreen()?.caption, "Hello there.");
 
-  // Playback completion must clear it, or the idle menu stays covered.
   h.edge.emit("playback.done", { terminal_id: "vocat-1", stream_id: 1, aborted: false, underruns_delta: 0 });
   await settle();
   assert.equal(h.edge.lastScreen()?.status, "idle");
   assert.equal(h.edge.lastScreen()?.caption, "");
 
-  // Recording never inherits the previous reply either.
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "listen", value: "" });
   await settle();
   assert.equal(h.edge.lastScreen()?.status, "recording");
@@ -236,7 +265,7 @@ test("leaving speaking clears the stale caption and restores the menu", async ()
   assert.equal(h.edge.lastScreen()?.caption, "");
 });
 
-test("refreshing a companion resyncs persisted session instructions", async () => {
+test("refreshing a companion resyncs persisted session instructions including ownerName", async () => {
   const h = harness();
   h.db.putSession({
     companionId: "greg",
@@ -245,18 +274,18 @@ test("refreshing a companion resyncs persisted session instructions", async () =
     contractHash: "",
     contextAfterMs: 0,
   });
-  h.db.patchCompanion("greg", { name: "Gregory", personality: "a calm new lizard" });
+  h.db.patchCompanion("greg", { name: "Gregory", ownerName: "Sam", personality: "a calm new lizard" });
 
   await h.router.refreshCompanion("greg");
 
   assert.deepEqual(h.brain.companionUpdates, [{
     sessionID: "sess-greg",
-    companion: { id: "greg", name: "Gregory", personality: "a calm new lizard" },
+    companion: { id: "greg", name: "Gregory", ownerName: "Sam", personality: "a calm new lizard" },
   }]);
 });
 
 test("a stale stored session binding is replaced", async () => {
-  const h = harness();
+  const h = harness({ ownerName: "Sam" });
   h.db.putSession({ companionId: "greg", sessionId: "ses_stale", updatedAt: 1, contractHash: "", contextAfterMs: 0 });
   h.brain.missingSessions.add("ses_stale");
   h.brain.nextTurn("Fresh session reply.", ["Fresh session reply."]);
@@ -269,7 +298,7 @@ test("a stale stored session binding is replaced", async () => {
     audio_ms: 500,
   });
   await settle(20);
-  assert.deepEqual(h.brain.sessions, [{ id: "greg", name: "Greg", personality: "dry" }]);
+  assert.deepEqual(h.brain.sessions, [{ id: "greg", name: "Greg", ownerName: "Sam", personality: "dry" }]);
   assert.equal(h.db.getSession("greg"), undefined, "the stale row is dropped");
   assert.equal(h.brain.inputs.at(-1)?.sessionID, "sess-greg");
   assert.match(h.edge.spoken.map((chunk) => chunk.text).join(" "), /Fresh session/);
@@ -315,12 +344,37 @@ test("a mismatched commit aborts speculation and runs a fresh turn", async () =>
   assert.match(h.edge.spoken.map((chunk) => chunk.text).join(" "), /A fresh reply/);
 });
 
-test("not-caught speaks the fixed recovery line", async () => {
-  const h = harness();
-  await connect(h);
+test("not-caught speaks the fixed recovery line and clears intercom/speculation state", async () => {
+  const h = harness({ ownerName: "Sam", withMint: true });
+  await connect(h, true);
+
+  // Start a 1-tap Screen Intercom recording, then fail with turn.not_caught.
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-open", value: "intercom" });
+  await settle();
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "intercom-mint", value: "intercom-mint" });
+  await settle();
+  assert.equal(h.router.liveState("greg"), "recording");
+
   h.edge.emit("turn.not_caught", { terminal_id: "vocat-1" });
   await settle();
   assert.match(h.edge.spoken.map((chunk) => chunk.text).join(" "), /didn't catch that/);
+  const diag = h.router.diagnostics() as { terminals: Array<{ id: string; recording: boolean }> };
+  assert.equal(diag.terminals.find((t) => t.id === "vocat-1")?.recording, false);
+
+  // Subsequent normal turn must go to OpenCode, not remain stuck in intercom mode.
+  h.edge.emit("playback.done", { terminal_id: "vocat-1", stream_id: 1, aborted: false, underruns_delta: 0 });
+  await settle();
+  h.brain.nextTurn("Normal LLM reply.");
+  h.edge.emit("turn.commit", {
+    terminal_id: "vocat-1",
+    seq: 2,
+    transcript: "tell me a joke",
+    speech_at_ms: 0,
+    audio_ms: 500,
+  });
+  await settle(20);
+  assert.equal(h.brain.inputs.length, 1);
+  assert.equal(h.edge.spoken.filter((s) => s.terminalId === "vocat-2").length, 0);
 });
 
 test("spoken sanitising", () => {
@@ -345,33 +399,37 @@ test("one voice turn writes exactly one user row", async () => {
   assert.equal(rows.find((row) => row.role === "user")?.text, "hello greg");
 });
 
-test("polling snapshots reuse the cached portrait and parsed story", async () => {
+test("polling snapshots reuse cached portrait and include owner_name, timers, memories, household", async () => {
   const portraitId = "a".repeat(32);
-  const h = harness({ portrait: portraitId });
+  const h = harness({ portrait: portraitId, ownerName: "Sam", withMint: true });
   const dir = join(h.dir, "portraits", portraitId);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "sheet.png"), Buffer.from("portrait-bytes"));
+  h.db.putMemory({ scope: "companion:greg", key: "tea", value: "earl grey" });
+  h.db.putMemory({ scope: "shared", key: "dinner", value: "6pm" });
+  h.db.insertTimer({
+    id: "tm1",
+    companionId: "greg",
+    label: "Tea",
+    say: "Tea ready",
+    chime: "tap",
+    wakeAgent: false,
+    createdAt: new Date(h.now.value).toISOString(),
+    fireAt: new Date(h.now.value + 120_000).toISOString(),
+    notes: [],
+  });
 
   const first = h.router.snapshot("greg");
+  assert.equal(first.companion.owner_name, "Sam");
   assert.equal(first.companion.portraitUrl, `/remote/api/portrait?v=${portraitId}`);
-  // Deleting the sheet proves the second snapshot used the cached presence.
+  assert.equal(first.timers.length, 1);
+  assert.equal(first.timers[0]?.label, "Tea");
+  assert.equal(first.memories.length, 2);
+  assert.equal(first.household?.find((r) => r.companion_id === "mint")?.owner_name, "Leo");
+
   rmSync(join(dir, "sheet.png"));
   assert.equal(h.router.snapshot("greg").companion.portraitUrl, first.companion.portraitUrl);
   assert.equal(h.router.snapshot("greg").companion.portraitUrl?.includes("base64"), false);
-
-  h.db.saveStoryProgress({ companionId: "greg", storyId: "lantern", passage: "Start", page: 0, flags: {}, updatedAt: 1 });
-  assert.equal(h.router.storySummaries("greg")[0]?.progress, 50);
-
-  // Rewriting the Twee under the same updated_at must not invalidate the cache.
-  h.db.saveStory({
-    id: "lantern",
-    title: "Lantern",
-    twee: ":: StoryTitle\nLantern\n\n:: Start\nOne.\n[[a]]\n[[b]]\n[[c]]\n[[d]]\n[[e]]\n\n:: a\nA\n\n:: b\nB\n\n:: c\nC\n\n:: d\nD\n\n:: e\nE\n",
-    author: "",
-    updatedAt: 1,
-    passages: 6,
-  });
-  assert.equal(h.router.storySummaries("greg")[0]?.progress, 50);
 });
 
 test("a device reply within the 60 s window is sent back to Delta Chat", async () => {
@@ -430,31 +488,31 @@ test("volume, voice and unpair menus call shared commands", async () => {
   await connect(h);
   h.db.setTerminalVolume("vocat-1", 50);
 
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu", value: "" });
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-more", value: "more" });
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-open", value: "menu" });
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-open", value: "more" });
   await settle();
   assert.equal(h.edge.lastScreen()?.title, "More");
 
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "volume", value: "volume" });
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-open", value: "volume" });
   await settle();
   assert.equal(h.edge.lastScreen()?.kind, "volume");
 
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "vol-up", value: "10" });
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "volume-step", value: "10" });
   await settle();
   assert.equal(h.db.getTerminalVolume("vocat-1"), 60);
   assert.equal(h.edge.volumes.at(-1)?.level, 60);
 
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-back", value: "" });
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-voice", value: "voice" });
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-open", value: "voice" });
   await settle();
   assert.equal(h.edge.lastScreen()?.kind, "voice");
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "voice-sterling", value: "sterling" });
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "voice-set", value: "sterling" });
   await settle();
   assert.equal(h.db.getCompanion("greg")?.voice, "sterling");
   assert.equal(h.edge.previews.at(-1)?.voice, "sterling");
 
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-back", value: "" });
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-unpair", value: "unpair" });
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-open", value: "unpair" });
   await settle();
   const list = h.edge.lastScreen();
   assert.equal(list?.title, "Unpair");
@@ -467,9 +525,9 @@ test("volume, voice and unpair menus call shared commands", async () => {
 test("pair menu raises brightness and shows the invite", async () => {
   const h = harness();
   await connect(h);
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu", value: "" });
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-more", value: "more" });
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "pair", value: "pair" });
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-open", value: "menu" });
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-open", value: "more" });
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-open", value: "pair" });
   await settle();
   assert.equal(h.edge.lastScreen()?.kind, "pair_qr");
   assert.equal(h.edge.lastScreen()?.invite, "https://i.delta.chat/#abc&a=greg");
@@ -500,82 +558,15 @@ test("lark_audio metronome and tune captions end in a clean home screen", async 
   assert.equal(h.edge.lastScreen()?.status, "idle");
 });
 
-test("lark_audio identify captures, recognizes, deletes, and restores home", async () => {
-  let seen = "";
-  const h = harness({
-    identifySong: async (wavPath) => {
-      seen = wavPath;
-      return { matched: true, title: "Get Lucky", artist: "Daft Punk", album: "Random Access Memories" };
-    },
-  });
-  await connect(h);
-
-  const pending = h.router.audioIdentify("greg", 7);
-  await settle(20);
-  const capture = h.edge.captures[0];
-  assert.ok(capture !== undefined, "capture did not start");
-  assert.equal(capture.seconds, 7);
-  assert.equal(h.edge.lastScreen()?.status, "speaking");
-  assert.equal(h.edge.lastScreen()?.caption, "Listening to music...");
-
-  h.edge.emitCaptureDone({ terminal_id: "vocat-1", capture_id: "c1", path: capture.path, seconds: 7 });
-  const result = await pending;
-  assert.equal(result.matched, true);
-  assert.equal(result.title, "Get Lucky");
-  assert.equal(result.artist, "Daft Punk");
-  assert.equal(result.album, "Random Access Memories");
-  assert.equal(seen, capture.path);
-  assert.equal(existsSync(capture.path), false, "capture WAV must be removed");
-  assert.equal(h.edge.lastScreen()?.status, "idle");
-});
-
-test("lark_audio stop cancels an active identify capture", async () => {
-  const h = harness({ identifySong: async () => ({ matched: false }) });
-  await connect(h);
-  const pending = h.router.audioIdentify("greg", 8);
-  const rejected = assert.rejects(pending, /cancelled/);
-  await settle(20);
-  assert.ok(h.edge.captures[0] !== undefined);
-  await h.router.audioStop("greg");
-  assert.equal(h.edge.captureStops, 1);
-  await rejected;
-  assert.equal(h.edge.lastScreen()?.status, "idle");
-});
-
-test("remote controls drive the same router commands", async () => {
-  const h = harness();
-  await connect(h);
-  h.brain.nextTurn("Testing remote.", ["Testing remote."]);
-  await h.router.sayNow("greg", "hello from remote");
-  assert.match(h.edge.spoken.map((chunk) => chunk.text).join(" "), /hello from remote/);
-  await h.router.openStory("greg", "lantern", false);
-  assert.equal(h.edge.lastScreen()?.kind, "reader");
-});
-
 test("connecting restores default panel brightness so offline-dimmed boards wake", async () => {
   const h = harness();
   await connect(h);
   assert.deepEqual(h.edge.powers, [{ terminalId: "vocat-1", brightness: 85 }]);
 });
 
-test("story read-aloud mode narrates in orion Orion voice and interrupts on choice", async () => {
-  const h = harness();
-  await connect(h);
-  await h.router.openStory("greg", "lantern", false, true);
-  assert.equal(h.edge.lastScreen()?.kind, "reader");
-  assert.equal(h.edge.starts[0]?.voice, "sterling");
-  assert.match(h.edge.spoken.map((s) => s.text).join(" "), /small lantern/i);
-
-  // Tapping a choice stops the current narration and narrates the next passage.
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "choice-0", value: "1" });
-  await settle(25);
-  assert.ok(h.edge.starts.length >= 2);
-  assert.match(h.edge.spoken.map((s) => s.text).join(" "), /lantern glows/i);
-});
-
-test("local fast-path handles clock, volume, timers, and sleep without calling the LLM", async () => {
-  const h = harness();
-  await connect(h);
+test("local fast-path handles clock, volume, timers, and intercom without calling the LLM", async () => {
+  const h = harness({ ownerName: "Sam", withMint: true });
+  await connect(h, true);
   h.db.insertTimer({
     id: "t-fast",
     companionId: "greg",
@@ -588,7 +579,7 @@ test("local fast-path handles clock, volume, timers, and sleep without calling t
     notes: [],
   });
   await h.router.refreshTimerCaptions();
-  assert.equal(h.edge.lastScreen()?.caption, "Pasta · 5m");
+  assert.equal(h.edge.lastScreen("vocat-1")?.caption, "Pasta · 5m");
 
   h.edge.emit("turn.commit", { terminal_id: "vocat-1", seq: 1, transcript: "What time is it?", speech_at_ms: 0, audio_ms: 500 });
   await settle(25);
@@ -604,11 +595,19 @@ test("local fast-path handles clock, volume, timers, and sleep without calling t
   await settle(25);
   assert.equal(h.brain.inputs.length, 0);
   assert.match(h.edge.spoken.map((s) => s.text).join(" "), /Pasta timer has 5m left/);
+
+  h.edge.emit("turn.commit", { terminal_id: "vocat-1", seq: 4, transcript: "Tell Mint movie night starts now", speech_at_ms: 0, audio_ms: 500 });
+  await settle(25);
+  assert.equal(h.brain.inputs.length, 0);
+  assert.equal(
+    h.edge.spoken.filter((s) => s.terminalId === "vocat-2").map((s) => s.text).join(" "),
+    "Sam says: movie night starts now",
+  );
 });
 
 test("audioAmbient, broadcast, and household snapshot work across rooms", async () => {
-  const h = harness();
-  await connect(h);
+  const h = harness({ ownerName: "Sam", withMint: true });
+  await connect(h, true);
   const amb = await h.router.audioAmbient("greg", "rain", 300, true);
   assert.equal(amb.kind, "rain");
   assert.equal(amb.sleep_dim, true);
@@ -616,11 +615,11 @@ test("audioAmbient, broadcast, and household snapshot work across rooms", async 
   assert.equal(h.edge.powers.at(-1)?.brightness, 0);
 
   const bc = await h.router.broadcast("Dinner is ready.");
-  assert.equal(bc.count, 1);
+  assert.equal(bc.count, 2);
   assert.ok(h.edge.chimes.some((c) => c.kind === "intercom"));
 
   const snap = h.router.snapshot("greg");
-  assert.ok(Array.isArray(snap.household) && snap.household.length === 1);
+  assert.ok(Array.isArray(snap.household) && snap.household.length === 2);
 });
 
 test("background timer caption ticks never wake sleeping or unplugged battery terminals", async () => {
@@ -637,16 +636,13 @@ test("background timer caption ticks never wake sleeping or unplugged battery te
     fireAt: new Date(h.now.value + 60 * 60_000).toISOString(),
     notes: [],
   });
-  // Explicit refresh shows the initial pill once while awake.
   await h.router.refreshTimerCaptions();
   assert.equal(h.edge.lastScreen()?.caption, "Alarm · 1h");
   const afterInitial = h.edge.screens.length;
 
-  // Repeating refresh when caption is unchanged sends zero frames.
   await h.router.refreshTimerCaptions();
   assert.equal(h.edge.screens.length, afterInitial);
 
-  // Unplugged esp-vocat gets zero background ticks even as time advances.
   h.edge.emit("terminal.telemetry", {
     terminal_id: "vocat-1", wifi_rssi: -55, battery_pct: 80, charging: false, sleeping: false, cpu_pct: 10, free_heap: 100000, uptime_s: 60,
   });
@@ -654,14 +650,12 @@ test("background timer caption ticks never wake sleeping or unplugged battery te
   await h.router.refreshTimerCaptions(true);
   assert.equal(h.edge.screens.length, afterInitial);
 
-  // Charging AND sleeping terminal also gets zero background ticks.
   h.edge.emit("terminal.telemetry", {
     terminal_id: "vocat-1", wifi_rssi: -55, battery_pct: 80, charging: true, sleeping: true, cpu_pct: 10, free_heap: 100000, uptime_s: 120,
   });
   await h.router.refreshTimerCaptions(true);
   assert.equal(h.edge.screens.length, afterInitial);
 
-  // Charging AND awake terminal DOES receive the updated countdown pill.
   h.edge.emit("terminal.telemetry", {
     terminal_id: "vocat-1", wifi_rssi: -55, battery_pct: 81, charging: true, sleeping: false, cpu_pct: 10, free_heap: 100000, uptime_s: 180,
   });

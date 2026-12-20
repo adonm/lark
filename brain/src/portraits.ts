@@ -1,12 +1,12 @@
 // Nano Banana portrait sheets: one 1024×1024 expression sheet, normalized by
-// the Go edge into four pixel poses, plus a matching background. Generation is
-// single-flight per companion; the directory rename and database update happen
-// only after the edge has accepted the sheet, and superseded dirs are removed.
+// the in-process edge into four pixel poses, plus a matching background.
+// Generation is single-flight per companion; the directory rename and database
+// update happen only after normalization succeeds, and superseded dirs are removed.
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { LarkDb } from "./db.ts";
-import type { EdgeClient } from "./edge_client.ts";
+import type { EdgeApi } from "./edge/types.ts";
 import { errMessage } from "./util.ts";
 
 export const PORTRAIT_MODEL = "gemini-nano-banana-2.1";
@@ -28,7 +28,7 @@ export type PortraitGenerator = (prompt: string, source?: Buffer) => Promise<Buf
 
 export interface PortraitManagerOptions {
   db: LarkDb;
-  edge: Pick<EdgeClient, "normalizePortrait">;
+  edge: Pick<EdgeApi, "normalizePortrait">;
   dataDir: string;
   generate?: PortraitGenerator;
   log?: (line: string) => void;
@@ -123,7 +123,7 @@ export class PortraitError extends Error {
 
 export class PortraitManager {
   readonly #db: LarkDb;
-  readonly #edge: Pick<EdgeClient, "normalizePortrait">;
+  readonly #edge: Pick<EdgeApi, "normalizePortrait">;
   readonly #dir: string;
   readonly #generate: PortraitGenerator | undefined;
   readonly #log: (line: string) => void;

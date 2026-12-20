@@ -3,9 +3,11 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createReadStream, readFileSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { VersionConflictError } from "./db.ts";
 import type { ModelSpecs } from "./opencode.ts";
 import type { Router } from "./router.ts";
 import { RemoteError } from "./remote.ts";
+import { TimerError } from "./timers.ts";
 import { errMessage } from "./util.ts";
 
 export const REMOTE_CSP =
@@ -65,11 +67,13 @@ export function sendJson(res: ServerResponse, status: number, value: unknown): v
 
 export function sendError(res: ServerResponse, error: unknown): void {
   const status =
-    error instanceof HttpError || error instanceof RemoteError
+    error instanceof HttpError || error instanceof RemoteError || error instanceof TimerError
       ? error.status
-      : error instanceof Error && /not found/i.test(error.message)
-        ? 404
-        : 502;
+      : error instanceof VersionConflictError
+        ? 409
+        : error instanceof Error && /not found/i.test(error.message)
+          ? 404
+          : 502;
   sendJson(res, status, { error: errMessage(error) });
 }
 
@@ -134,7 +138,17 @@ export function serveCachedAsset(req: IncomingMessage, res: ServerResponse, opti
   sendBytes(res, 200, options.kind, cached.body, headers);
 }
 
+export function isJsonContentType(raw: string | string[] | undefined): boolean {
+  if (typeof raw !== "string") return false;
+  const mime = raw.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  return mime === "application/json" || mime.endsWith("+json");
+}
+
 export async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const ct = req.headers["content-type"];
+  if (ct !== undefined && !isJsonContentType(ct)) {
+    throw fail(415, "Unsupported media type; expected application/json");
+  }
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
@@ -144,6 +158,9 @@ export async function readJson(req: IncomingMessage): Promise<Record<string, unk
     chunks.push(buffer);
   }
   if (size === 0) return {};
+  if (ct === undefined) {
+    throw fail(415, "Unsupported media type; expected application/json");
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));

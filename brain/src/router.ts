@@ -1,26 +1,23 @@
-// Voice turns, device menus, story reader and companion state. The router is
+// Voice turns, device menus, intercom and companion state. The router is
 // the only place that knows how edge events map to a companion; HTTP, Delta
 // Chat and the CLI all call the same methods here.
 //
 // Lifecycle, state and the public facade live in this file. Voice/turn policy
-// is in router_voice.ts, and every screen/menu/story action is in router_ui.ts;
+// is in router_voice.ts, and every screen/menu action is in router_ui.ts;
 // both modules receive a small context object from the constructor.
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type {
-  EdgeEventMap,
-  EdgePointer,
-  EdgeTelemetry,
-  EdgeTerminal,
-  Screen,
+  EdgeApi,
+  PointerActionEvent,
+  TerminalConnectedEvent,
+  TerminalTelemetryEvent,
   TuneNote,
-} from "./edge_client.ts";
-import type { SongMatch } from "./song_id.ts";
-import type { Companion, LarkDb, Message, StoryRow } from "./db.ts";
-import { parseTwee, type Story } from "./stories.ts";
+} from "./edge/types.ts";
+import type { Companion, LarkDb, Message } from "./db.ts";
 import type { DcPeerTurn } from "./deltachat.ts";
-import type { SpeculationHandle, TurnDelta, TurnResult } from "./opencode.ts";
-import type { Timer } from "./timers.ts";
+import type { CompanionInstruction, SpeculationHandle, TurnDelta, TurnResult } from "./opencode.ts";
+import { timerStateFromRow, type Timer } from "./timers.ts";
 import type { PortraitManager } from "./portraits.ts";
 import { sanitizeSpeech } from "./speech.ts";
 import { NOT_CAUGHT_LINE, abortTerminal, statusOf, type TerminalState } from "./router_internal.ts";
@@ -30,7 +27,7 @@ import * as voice from "./router_voice.ts";
 
 export { sanitizeSpeech };
 export { DEFAULT_VOICE, VOICES } from "./router_ui.ts";
-export { REPLY_CONTEXT_MS } from "./router_voice.ts";
+export { REPLY_CONTEXT_MS, resolveCompanionTarget, type IntercomRequest, type IntercomResult } from "./router_voice.ts";
 
 export type { TurnDelta, TurnResult };
 export type TurnHandle = SpeculationHandle;
@@ -40,30 +37,11 @@ const DEFAULT_BRIGHTNESS = 85;
 const PORTRAIT_PATH = "/remote/api/portrait";
 
 export interface TurnBrain {
-  createSession(companion: { id: string; name: string; personality: string }): Promise<string>;
+  createSession(companion: CompanionInstruction): Promise<string>;
   /** Re-attach the companion instruction to a persisted session. */
-  setCompanion(sessionID: string, companion: { id: string; name: string; personality: string }): Promise<void>;
+  setCompanion(sessionID: string, companion: CompanionInstruction): Promise<void>;
   runTurn(input: { sessionID: string; text: string }, signal?: AbortSignal): AsyncGenerator<TurnDelta, TurnResult>;
   startSpeculate(input: { sessionID: string; text: string }, onDelta?: (delta: string) => void): TurnHandle;
-}
-
-export interface RouterEdge {
-  on<K extends keyof EdgeEventMap>(name: K, listener: (event: EdgeEventMap[K]) => void): () => void;
-  render(terminalId: string, screen: Screen): Promise<void>;
-  speakStart(terminalId: string, streamId: number, voice: string): Promise<void>;
-  speakChunk(terminalId: string, streamId: number, text: string): void;
-  speakEnd(terminalId: string, streamId: number): void;
-  stopAudio(terminalId: string): Promise<void>;
-  chime(terminalId: string, kind: string): void;
-  power(terminalId: string, brightness: number): void;
-  volume(terminalId: string, level: number): void;
-  previewVoice(terminalId: string, voice: string): void;
-  metronome(terminalId: string, bpm: number, beats: number, durationS: number): Promise<number>;
-  playTune(terminalId: string, tempo: number, style: string, notes: TuneNote[]): Promise<number>;
-  ambient?(terminalId: string, kind: string, durationS: number): Promise<number>;
-  playWav?(terminalId: string, path: string, chime?: string): Promise<number>;
-  captureStart(terminalId: string, outPath: string, seconds: number): Promise<void>;
-  captureStop(terminalId: string): Promise<void>;
 }
 
 export interface RouterDc {
@@ -86,6 +64,7 @@ export interface RemoteTerminal {
 export interface HouseholdRoom {
   companion_id: string;
   name: string;
+  owner_name: string;
   online: boolean;
   live_state: string;
   volume?: number;
@@ -93,18 +72,39 @@ export interface HouseholdRoom {
   charging?: boolean;
 }
 
+export interface RemoteTimerEntry {
+  id: string;
+  label: string;
+  say: string;
+  chime: string;
+  fire_at: string;
+  fire_at_local: string;
+  remaining_s: number;
+  recur?: string;
+}
+
+export interface RemoteMemoryEntry {
+  scope: string;
+  key: string;
+  value: unknown;
+  version: number;
+  updated_at: number;
+}
+
 export interface RemoteSnapshot {
   companion: {
     id: string;
     name: string;
+    owner_name: string;
     form: string;
     voice: string;
     live_state: string;
-    /** Compact token-scoped URL; the PNG itself is no longer in the SSE body. */
+    /** Compact token-scoped URL; the PNG itself is served separately. */
     portraitUrl?: string;
   };
   terminals: RemoteTerminal[];
-  stories: Array<{ name: string; title: string; passages: number; progress: number; passage?: string }>;
+  timers: RemoteTimerEntry[];
+  memories: RemoteMemoryEntry[];
   voices: Array<{ id: string; name: string }>;
   household?: HouseholdRoom[];
   models?: {
@@ -115,38 +115,26 @@ export interface RemoteSnapshot {
   };
 }
 
-export interface StorySummary {
-  id: string;
-  title: string;
-  passages: number;
-  progress: number;
-  passage?: string;
-}
-
 export interface RouterOptions {
   db: LarkDb;
-  edge: RouterEdge;
+  edge: EdgeApi;
   brain: TurnBrain;
   dc?: RouterDc;
   portraits?: Pick<PortraitManager, "request" | "dirFor">;
-  identifySong?: (wavPath: string) => Promise<SongMatch>;
   now?: () => number;
   log?: (line: string) => void;
 }
 
 export class Router {
   readonly #db: LarkDb;
-  readonly #edge: RouterEdge;
+  readonly #edge: EdgeApi;
   readonly #brain: TurnBrain;
   readonly #portraits: RouterOptions["portraits"];
   readonly #now: () => number;
   readonly #log: (line: string) => void;
   readonly #terminals = new Map<string, TerminalState>();
   readonly #models = new Map<string, string>();
-  // Portrait presence and parsed stories change only when their source changes,
-  // so remote snapshots must not re-read or re-parse them on every event.
   readonly #portraitCache = new Map<string, boolean>();
-  readonly #storyCache = new Map<string, { updatedAt: number; story: Story }>();
   readonly #changes = new Notifier();
   readonly #ctx: ui.UiContext & voice.VoiceContext;
   #streamSeq = 0;
@@ -166,7 +154,6 @@ export class Router {
       brain: this.#brain,
       dc: options.dc,
       portraits: this.#portraits,
-      identifySong: options.identifySong,
       terminals: () => this.#terminals.values(),
       terminal: (terminalId) => this.#terminals.get(terminalId),
       onlineTerminals: (companionId) => this.onlineTerminals(companionId),
@@ -175,11 +162,7 @@ export class Router {
       notify: () => this.#changes.notify(),
       closed: () => this.#closed,
       clearPortraitCache: () => this.#portraitCache.clear(),
-      storySummaries: (companionId) => this.storySummaries(companionId),
-      parseStory: (row) => this.#parseStory(row),
       renderHome: (state, status, caption) => ui.renderHome(this.#ctx, state, status, caption),
-      spokenStoryChoice: (state, transcript) => ui.spokenStoryChoice(this.#ctx, state, transcript),
-      speakStoryPassage: (state) => ui.speakStoryPassage(this.#ctx, state),
       setVolume: (terminalId, level) => this.setVolume(terminalId, level),
       nextStream: () => ++this.#streamSeq,
     };
@@ -189,10 +172,6 @@ export class Router {
   #bind(): void {
     this.#edge.on("ready", (event) => {
       for (const [name, state] of Object.entries(event.models)) this.#models.set(name, state.state);
-    });
-    (this.#edge.on as ((name: string, listener: () => void) => () => void))("disconnected", () => {
-      if (this.#terminals.size === 0) return;
-      for (const id of [...this.#terminals.keys()]) void this.#disconnected(id);
     });
     this.#edge.on("terminal.connected", (event) => {
       this.#log(
@@ -215,7 +194,7 @@ export class Router {
       void voice.commit(this.#ctx, event).catch((error: unknown) => this.#log(`commit: ${String(error)}`));
     });
     this.#edge.on("turn.cancel", (event) => void voice.cancel(this.#ctx, event.terminal_id, event.reason));
-    this.#edge.on("turn.not_caught", (event) => void this.speakPhrase(event.terminal_id, NOT_CAUGHT_LINE));
+    this.#edge.on("turn.not_caught", (event) => void voice.notCaught(this.#ctx, event.terminal_id));
     this.#edge.on("playback.done", (event) => void voice.playbackDone(this.#ctx, event));
   }
 
@@ -226,6 +205,11 @@ export class Router {
   /** Listen for state mutations; HTTP coalesces bursts into one SSE event. */
   subscribe(listener: () => void): () => void {
     return this.#changes.subscribe(listener);
+  }
+
+  /** Trigger SSE listeners after an out-of-band DB edit (e.g. memories or timers). */
+  notify(): void {
+    this.#changes.notify();
   }
 
   async close(): Promise<void> {
@@ -301,42 +285,6 @@ export class Router {
     return out;
   }
 
-  storySummaries(companionId: string): StorySummary[] {
-    return this.#db.listStoriesWithProgress(companionId).map(({ story: row, progress }) => {
-      let percent = 0;
-      if (progress !== undefined) {
-        percent = 10;
-        try {
-          const story = this.#parseStory(row);
-          const index = story.byName.get(progress.passage);
-          if (index !== undefined) {
-            const passage = story.passages[index];
-            percent = passage?.end === true ? 100 : Math.max(5, Math.min(95, ((index + 1) * 100) / story.passages.length));
-          }
-        } catch {
-          percent = 10;
-        }
-        percent = Math.round(percent);
-      }
-      return {
-        id: row.id,
-        title: row.title,
-        passages: row.passages,
-        progress: percent,
-        ...(progress === undefined ? {} : { passage: progress.passage }),
-      };
-    });
-  }
-
-  /** Parse each Twee once per updated_at; polling only touches the cache. */
-  #parseStory(row: StoryRow): Story {
-    const cached = this.#storyCache.get(row.id);
-    if (cached !== undefined && cached.updatedAt === row.updatedAt) return cached.story;
-    const story = parseTwee(row.twee);
-    this.#storyCache.set(row.id, { updatedAt: row.updatedAt, story });
-    return story;
-  }
-
   /** The portrait id is a content key; only its presence needs caching. */
   #portraitUrl(companion: Companion | undefined): string | undefined {
     if (companion === undefined || companion.portraitId === "") return undefined;
@@ -360,6 +308,7 @@ export class Router {
       rooms.push({
         companion_id: companion.id,
         name: companion.name,
+        owner_name: companion.ownerName,
         online: terms.some((t) => t.online),
         live_state: this.liveState(companion.id),
         volume: primary.volume,
@@ -375,32 +324,60 @@ export class Router {
     const household = this.householdSnapshot();
     if (companion === undefined) {
       return {
-        companion: { id: companionId, name: "Lark", form: "", voice: ui.DEFAULT_VOICE, live_state: "offline" },
+        companion: {
+          id: companionId,
+          name: "Lark",
+          owner_name: "",
+          form: "",
+          voice: ui.DEFAULT_VOICE,
+          live_state: "offline",
+        },
         terminals: [],
-        stories: [],
-        voices: ui.VOICES.map((voice) => ({ ...voice })),
+        timers: [],
+        memories: [],
+        voices: ui.VOICES.map((v) => ({ ...v })),
         ...(household.length > 0 ? { household } : {}),
       };
     }
     const portraitUrl = this.#portraitUrl(companion);
+    const nowDate = new Date(this.#now());
+    const timers: RemoteTimerEntry[] = this.#db.listTimers(companion.id).map((row) => {
+      const st = timerStateFromRow(row, nowDate);
+      return {
+        id: st.id,
+        label: st.label,
+        say: st.say,
+        chime: st.chime,
+        fire_at: st.fire_at.toISOString(),
+        fire_at_local: st.fire_at_local,
+        remaining_s: st.remaining_s,
+        ...(st.recur === undefined ? {} : { recur: st.recur }),
+      };
+    });
+    const memories: RemoteMemoryEntry[] = [
+      ...this.#db.listMemory("shared"),
+      ...this.#db.listMemory(`companion:${companion.id}`),
+    ].map((row) => ({
+      scope: row.scope,
+      key: row.key,
+      value: row.value,
+      version: row.version,
+      updated_at: row.updatedAt,
+    }));
     return {
       companion: {
         id: companion.id,
         name: companion.name,
+        owner_name: companion.ownerName,
         form: companion.form,
         voice: companion.voice === "" ? ui.DEFAULT_VOICE : companion.voice,
         live_state: this.liveState(companion.id),
         ...(portraitUrl === undefined ? {} : { portraitUrl }),
       },
       terminals: this.remoteTerminals(companion.id),
-      stories: this.storySummaries(companion.id).map((story) => ({
-        name: story.id,
-        title: story.title,
-        passages: story.passages,
-        progress: story.progress,
-        ...(story.passage === undefined ? {} : { passage: story.passage }),
-      })),
-      voices: ui.VOICES.map((voice) => ({ ...voice })),
+      timers,
+      memories,
+      voices: ui.VOICES.map((v) => ({ ...v })),
       ...(household.length > 0 ? { household } : {}),
     };
   }
@@ -416,11 +393,9 @@ export class Router {
         busy: state.busy,
         speaking: state.speaking,
         drawer: state.drawer,
-        story: state.story?.story.title,
       })),
       models: Object.fromEntries(this.#models),
       timers: this.#db.listTimers().length,
-      stories: this.#db.listStories().length,
     };
   }
 
@@ -432,7 +407,7 @@ export class Router {
     return this.defaultCompanion()?.id;
   }
 
-  async #connected(info: EdgeTerminal): Promise<void> {
+  async #connected(info: TerminalConnectedEvent): Promise<void> {
     const companionId = this.#terminalCompanion(info.terminal_id);
     if (companionId === undefined) return;
     const previous = this.#terminals.get(info.terminal_id);
@@ -476,7 +451,8 @@ export class Router {
     }
     state.companionId = companionId;
     state.drawer = "";
-    state.story = undefined;
+    state.drawerReturn = undefined;
+    state.intercomTarget = undefined;
     state.reply = undefined;
     await ui.renderHome(this.#ctx, state, statusOf(state));
     this.#changes.notify();
@@ -520,7 +496,7 @@ export class Router {
     this.#changes.notify();
   }
 
-  #telemetry(event: EdgeTelemetry): void {
+  #telemetry(event: TerminalTelemetryEvent): void {
     const state = this.#terminals.get(event.terminal_id);
     if (state !== undefined) {
       state.telemetry = event;
@@ -528,7 +504,7 @@ export class Router {
     }
   }
 
-  async #pointer(event: EdgePointer): Promise<void> {
+  async #pointer(event: PointerActionEvent): Promise<void> {
     const state = this.#terminals.get(event.terminal_id);
     if (state === undefined) return;
     await ui.handlePointer(this.#ctx, state, event.action, event.value);
@@ -544,6 +520,7 @@ export class Router {
             id: companion.id,
             name: companion.name,
             personality: companion.personality,
+            ownerName: companion.ownerName,
           });
         } catch (error) {
           // A stale session from an old store must not block the screen refresh.
@@ -554,17 +531,7 @@ export class Router {
     await ui.refreshCompanion(this.#ctx, companionId);
   }
 
-  // ---- stories ------------------------------------------------------------
-
-  async openStory(companionId: string, storyId: string, restart: boolean, readAloud = false): Promise<void> {
-    await ui.openStory(this.#ctx, companionId, storyId, restart, readAloud);
-  }
-
-  async restartStory(companionId: string, storyId: string, readAloud = false): Promise<void> {
-    await this.openStory(companionId, storyId, true, readAloud);
-  }
-
-  // ---- music and song identification --------------------------------------
+  // ---- procedural audio and intercom --------------------------------------
 
   async audioMetronome(companionId: string, bpm: number, beats: number, durationS: number): Promise<Record<string, unknown>> {
     return await voice.audioMetronome(this.#ctx, companionId, bpm, beats, durationS);
@@ -589,16 +556,12 @@ export class Router {
     return await voice.audioAmbient(this.#ctx, companionId, kind, durationS, sleepDim);
   }
 
+  async deliverIntercom(req: voice.IntercomRequest): Promise<voice.IntercomResult> {
+    return await voice.deliverIntercom(this.#ctx, req);
+  }
+
   async broadcast(text: string): Promise<{ count: number; companions: string[] }> {
     return await voice.broadcast(this.#ctx, text);
-  }
-
-  async relayWav(fromCompanionId: string, wavPath: string, to?: string): Promise<{ count: number; terminals: string[] }> {
-    return await voice.relayWav(this.#ctx, fromCompanionId, wavPath, to);
-  }
-
-  async audioIdentify(companionId: string, seconds: number): Promise<SongMatch & Record<string, unknown>> {
-    return await voice.audioIdentify(this.#ctx, companionId, seconds);
   }
 
   async audioStop(companionId: string): Promise<Record<string, unknown>> {
@@ -665,7 +628,14 @@ export class Router {
     return await voice.notifyDcTurn(this.#ctx, turn);
   }
 
-  history(companionId: string, channel: "all" | "in_person" | "deltachat", contact: string, q: string, limit: number, cursor?: { beforeTs: number; beforeId: string }): { items: Array<Record<string, unknown>>; has_more: boolean; next_cursor?: string } {
+  history(
+    companionId: string,
+    channel: "all" | "in_person" | "deltachat",
+    contact: string,
+    q: string,
+    limit: number,
+    cursor?: { beforeTs: number; beforeId: string },
+  ): { items: Array<Record<string, unknown>>; has_more: boolean; next_cursor?: string } {
     const page = this.#db.listRemoteMessages({
       companionId,
       channel,

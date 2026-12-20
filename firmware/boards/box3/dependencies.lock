@@ -112,7 +112,7 @@ dependencies:
       type: service
     version: 1.2.1
   espressif/esp_lcd_touch_gt911:
-    component_hash: 737bdf29e0823eacf041381e81db2aaf5d378f3b5417df7f415f83319e3e790b
+    component_hash: 9cfaca794ce4a3f822357550ec64482659b3d5d455a806158804dc58903b79ab
     dependencies:
     - name: espressif/esp_lcd_touch
       registry_url: https://components.espressif.com
@@ -124,7 +124,7 @@ dependencies:
     source:
       registry_url: https://components.espressif.com
       type: service
-    version: 1.2.1
+    version: 1.2.2
   espressif/esp_lcd_touch_tt21100:
     component_hash: be0943803dab52d70d9799088354bf5118a09850b14613a7c37fa9ba5c6242dd
     dependencies:
@@ -139,25 +139,6 @@ dependencies:
       registry_url: https://components.espressif.com
       type: service
     version: 1.2.1
-  espressif/esp_new_jpeg:
-    component_hash: e1e7e6991193c41ed6c9fc386702aa7821433319e7aa9c3147cd3236310cd69c
-    dependencies: []
-    source:
-      registry_url: https://components.espressif.com/
-      type: service
-    targets:
-    - esp32
-    - esp32s2
-    - esp32s3
-    - esp32s31
-    - esp32p4
-    - esp32c2
-    - esp32c3
-    - esp32c5
-    - esp32c6
-    - esp32c61
-    - esp32h4
-    version: 1.0.2
   espressif/i2c_bus:
     component_hash: 483112c1619c54c38d0b734fb25f1678733267858a77b7af2f48cc7db6dbbd84
     dependencies:
@@ -221,9 +202,8 @@ dependencies:
 direct_dependencies:
 - espressif/esp-box-3_noglib
 - espressif/esp_lcd_touch
-- espressif/esp_new_jpeg
 - espressif/lz4
 - idf
-manifest_hash: c3a80e0f3c35e59a3af49b5e5956a4c065e5c2e7b4a14b96f48fb1f045655014
+manifest_hash: 865ce2e659729e16e01c2aa5cad98f440db1c9f0a708cf0a9d2b011dbd08f3c3
 target: esp32s3
 version: 2.0.0

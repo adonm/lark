@@ -17,10 +17,6 @@ if [[ $mode == --fast ]]; then
     exec ./scripts/check-fast.sh "${2-}"
 fi
 
-# shellcheck source=scripts/go-bin.sh
-source scripts/go-bin.sh
-GO_BIN=$(resolve_go)
-export CGO_ENABLED=1
 # shellcheck source=scripts/lib/phases.sh
 source scripts/lib/phases.sh
 
@@ -67,8 +63,6 @@ phase_hygiene() {
 timeit shell phase_shell
 timeit brain phase_brain
 timeit python phase_python
-timeit vet phase_vet
-timeit go-race phase_race
 timeit c-host phase_c_host
 timeit hygiene phase_hygiene
 timeit diagrams phase_diagrams

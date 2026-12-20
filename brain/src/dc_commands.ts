@@ -29,12 +29,10 @@ export function welcomeText(companion: Pick<Companion, "name" | "form">): string
     `${intro} Text me anytime — I'll read it out at home and reply.`,
     "/say <words> — I'll say it out loud exactly",
     "/private <words> — just between us",
-    "/stories — list interactive stories",
-    "/story <name> — open a story on my device",
     "/remote — open my remote controls",
     "/remote off — turn off my remote link",
     "/help — this message",
-    "Send a .twee file to import a story. Tap the companion to talk; Cancel discards the recording and Send ends it.",
+    "Tap the companion to talk; Cancel discards the recording and Send ends it.",
   ].join("\n");
 }
 
@@ -50,7 +48,6 @@ export interface DcCommandContext {
   db: LarkDb;
   remote?: RemoteManager;
   onSay?: (companionId: string, text: string) => Promise<boolean | void>;
-  onStory?: (companionId: string, storyId: string) => Promise<void>;
 }
 
 export interface DcCommandOutcome {
@@ -103,26 +100,8 @@ export async function runDcCommand(
         return reply(error instanceof Error ? error.message : "Remote controls unavailable.");
       }
     }
-    case "/stories": {
-      const stories = ctx.db.listStories();
-      return reply(
-        stories.length === 0
-          ? "No stories yet."
-          : ["Stories:", ...stories.map((s) => `- ${s.title} (${s.id}, ${s.passages} passages)`)].join("\n"),
-      );
-    }
-    case "/story": {
-      if (command.arg === "") return reply("Usage: /story <name>");
-      const target = command.arg.toLowerCase();
-      const story = ctx.db
-        .listStories()
-        .find((s) => s.id.toLowerCase() === target || s.title.toLowerCase() === target);
-      if (story === undefined) return reply(`I couldn't find a story called “${command.arg}”.`);
-      await ctx.onStory?.(companion.id, story.id);
-      return reply(`Opening “${story.title}”.`);
-    }
     default:
       if (command.name === "") return { handled: false, private: false, text: command.arg };
-      return reply("Unknown command. Try /say <words>, /private <words>, /stories, /story <name>, /remote, or /help.");
+      return reply("Unknown command. Try /say <words>, /private <words>, /remote, or /help.");
   }
 }

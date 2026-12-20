@@ -1,6 +1,6 @@
 #include "audio.h"
 #include "audio_logic.h"
-#include "vad.h"
+#include "board.h"
 
 #include <math.h>
 #include <stdatomic.h>
@@ -133,12 +133,14 @@ esp_err_t audio_init(void)
     ESP_GOTO_ON_ERROR(esp_codec_dev_set_out_vol(speaker, audio_get_volume()), fail, TAG, "Set speaker volume");
     ESP_GOTO_ON_ERROR(esp_codec_dev_open(speaker, &format), fail, TAG, "Open ES8311");
     ESP_GOTO_ON_ERROR(esp_codec_dev_open(mic, &format), fail, TAG, "Open ES7210");
+    ESP_GOTO_ON_ERROR(esp_codec_dev_set_in_gain(mic, BOARD_MIC_GAIN_DB), fail, TAG, "Set mic gain");
     int16_t probe[FRAMES];
     ESP_GOTO_ON_ERROR(esp_codec_dev_read(mic, probe, sizeof(probe)), fail, TAG, "Read initial I2S frames");
     speaker_active = true;
     speaker_set_active(false);
 
-    ESP_LOGI(TAG, "ES8311 speaker and ES7210 microphone initialized (%d Hz mono Philips I2S)", AUDIO_RATE);
+    ESP_LOGI(TAG, "ES8311 speaker and ES7210 microphone initialized (%d Hz mono Philips I2S, mic gain %.1f dB)",
+             AUDIO_RATE, (double)BOARD_MIC_GAIN_DB);
     return ESP_OK;
 
 fail:
@@ -185,9 +187,9 @@ void audio_tone(audio_tone_t tone, bool (*stop_requested)(const void *), const v
     speaker_set_active(false);
 }
 
-esp_err_t audio_record_stream(bool edge_endpoint, int16_t *chunk_buf, bool (*stop_requested)(void), audio_capture_sink_t sink, void *ctx)
+esp_err_t audio_record_stream(int16_t *chunk_buf, bool (*stop_requested)(void), audio_capture_sink_t sink, void *ctx)
 {
-    _Static_assert(AUDIO_RECORD_CHUNK_SAMPLES % FRAMES == 0, "Chunk must contain whole VAD frames");
+    _Static_assert(AUDIO_RECORD_CHUNK_SAMPLES % FRAMES == 0, "Chunk must contain whole 10 ms frames");
     ESP_RETURN_ON_FALSE(chunk_buf, ESP_ERR_INVALID_ARG, TAG, "No record buffer");
 
     // Drain only already-buffered stale RX DMA frames (< 3 ms); keep the first fresh frame.
@@ -205,7 +207,6 @@ esp_err_t audio_record_stream(bool edge_endpoint, int16_t *chunk_buf, bool (*sto
 
     size_t samples = 0, pending = 0;
     size_t max_frames = audio_record_frame_limit();
-    vad_t vad = { 0 };
     while (samples < max_frames && !stop_requested()) {
         int16_t *dst = chunk_buf + pending;
         if (have_first) {
@@ -215,21 +216,13 @@ esp_err_t audio_record_stream(bool edge_endpoint, int16_t *chunk_buf, bool (*sto
         } else {
             ESP_RETURN_ON_ERROR(esp_codec_dev_read(mic, dst, FRAMES * sizeof(*dst)), TAG, "Read mic");
         }
-        uint64_t sum = 0;
-        for (size_t i = 0; i < FRAMES; ++i) {
-            int32_t sample = dst[i];
-            sum += sample * sample;
-        }
         pending += FRAMES;
-        vad_result_t result = edge_endpoint ? (vad_edge_watchdog(&vad, sum / FRAMES) ? VAD_SEND : VAD_CONTINUE)
-                                            : vad_update(&vad, sum / FRAMES);
         samples += FRAMES;
         if (pending == AUDIO_RECORD_CHUNK_SAMPLES) {
             esp_err_t err = sink(chunk_buf, pending, ctx);
             if (err != ESP_OK) return err;
             pending = 0;
         }
-        if (result != VAD_CONTINUE) break;
     }
     if (!samples) return ESP_ERR_NOT_FOUND;
     return pending ? sink(chunk_buf, pending, ctx) : ESP_OK;

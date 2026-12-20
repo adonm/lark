@@ -16,7 +16,6 @@
 #include "freertos/task.h"
 #include "telemetry.h"
 #include "net_client.h"
-#include "net_logic.h"
 
 #include "audio_logic.h"
 #include "telemetry_logic.h"
@@ -39,8 +38,6 @@ typedef struct {
     unsigned chime_epoch;
     uint16_t rec_session;
     audio_tone_t tone;
-    bool edge_endpoint;
-    net_upload_t upload;
 } job_t;
 
 static QueueHandle_t jobs;
@@ -62,6 +59,7 @@ static atomic_uint_fast64_t tts_first_byte_us;
 static SemaphoreHandle_t debug_mic_mu;
 static uint8_t *debug_mic_buf;
 static debug_mic_state_t debug_mic;
+static int16_t rec_chunk_buf[AUDIO_RECORD_CHUNK_SAMPLES];
 
 bool media_audio_ready(void)
 {
@@ -86,6 +84,23 @@ static void interrupt_locked(void)
     }
 }
 
+bool media_tts_stop(uint32_t audio_id)
+{
+    if (!lock) return false;
+    bool matched = false;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool open = atomic_load_explicit(&stream.open, memory_order_acquire);
+    if (audio_tts_id_matches(open, stream.audio_id, audio_id)) {
+        interrupt_locked();
+        matched = true;
+    } else if (!open && audio_id == 0) {
+        interrupt_locked();
+        matched = true;
+    }
+    xSemaphoreGive(lock);
+    return matched;
+}
+
 void media_interrupt(void)
 {
     if (!lock) return;
@@ -100,14 +115,13 @@ void media_link_lost(void)
     media_interrupt();
 }
 
-bool media_record_start(uint16_t rec_session, bool edge_endpoint)
+bool media_record_start(uint16_t rec_session)
 {
     if (!jobs) return false;
     job_t job = {
         .kind = RECORD,
         .session = net_client_session(),
         .rec_session = rec_session,
-        .edge_endpoint = edge_endpoint,
     };
     xSemaphoreTake(lock, portMAX_DELAY);
     bool accepted = !recording && submit(&job);
@@ -177,12 +191,19 @@ bool media_tts_start(uint32_t audio_id)
     return accepted;
 }
 
-void media_tts_end(void)
+bool media_tts_end(uint32_t audio_id)
 {
-    if (atomic_load_explicit(&stream.open, memory_order_acquire)) {
+    if (!lock) return false;
+    bool matched = false;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool open = atomic_load_explicit(&stream.open, memory_order_acquire);
+    if (audio_tts_id_matches(open, stream.audio_id, audio_id)) {
         atomic_store_explicit(&stream.ended, true, memory_order_release);
         xTaskNotifyGive(media_task);
+        matched = true;
     }
+    xSemaphoreGive(lock);
+    return matched;
 }
 
 bool media_tts_pcm(const void *data, size_t bytes)
@@ -247,34 +268,21 @@ static esp_err_t upload_pcm(const int16_t *pcm, size_t samples, void *ctx)
 {
     job_t *job = ctx;
     if (atomic_load(&cancel_recording)) return ESP_FAIL;
-    bool sent = net_client_rec_pcm(job->session, pcm, samples);
-    switch (net_upload_result(&job->upload, sent, NET_UPLOAD_FAIL_LIMIT)) {
-    case NET_UPLOAD_SENT:
-        return ESP_OK;
-    case NET_UPLOAD_DROPPED:
-        atomic_fetch_add_explicit(&telemetry_io.audio_drops, 1, memory_order_relaxed);
-        return ESP_OK;
-    case NET_UPLOAD_CANCELLED:
-        return ESP_FAIL;
-    }
-    return ESP_FAIL;
+    return net_client_rec_pcm(job->session, job->rec_session, pcm, samples) ? ESP_OK : ESP_FAIL;
 }
 
 static void record(job_t *job)
 {
-    net_upload_init(&job->upload);
-    bool started = !atomic_load(&cancel_recording) && net_client_rec_start(job->session, job->rec_session);
     bool cancelled = true;
-    if (started && !atomic_load(&cancel_recording)) {
-        esp_err_t err = audio_record_stream(job->edge_endpoint, net_client_rec_buf(),
-                                            stop_capture, upload_pcm, job);
+    if (!atomic_load(&cancel_recording)) {
+        esp_err_t err = audio_record_stream(rec_chunk_buf, stop_capture, upload_pcm, job);
         cancelled = err != ESP_OK || atomic_load(&cancel_recording);
     }
     xSemaphoreTake(lock, portMAX_DELAY);
     recording = false;
     xSemaphoreGive(lock);
     display_wake();
-    if (started) net_client_rec_end(job->session, job->rec_session, cancelled);
+    net_client_rec_end(job->session, job->rec_session, cancelled);
 }
 
 static bool owns_stream(uint32_t serial)

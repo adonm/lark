@@ -1,352 +1,122 @@
-# Terminal wire protocol
+# Terminal wire protocol v2
 
-Generated from `lark/protospec/spec.go` by `go generate ./...`; do not edit.
+Shared binary wire contract between `brain/src/edge/proto.ts` (TypeScript host)
+and `firmware/main/proto.h` (ESP32-S3 firmware), verified byte-for-byte against
+`firmware/tests/testdata/proto_fixtures.h` in both C and Node tests.
+
+All traffic flows over one TCP connection on port `:8766` (default).
 
 ## Envelope
 
 Every message is an 8-byte little-endian envelope followed by the payload:
 
-| Field | Type | Width |
-| --- | --- | --- |
-| magic | u8 | 1 |
-| type | u8 | 1 |
-| seq | u16 | 2 |
-| length | u32 | 4 |
-
-`magic` is `0x4C`; payloads above 320 KiB are rejected.
-
-## Messages
-
-### 0x01 HELLO (terminal → Lark)
-
-Terminal identity, capabilities, panel geometry and string lengths.
-
-Fixed size: 21 bytes.
-
 | Offset | Field | Type | Width | Notes |
 | --- | --- | --- | --- | --- |
-| 0 | proto_version | u8 | 1 |  |
-| 1 | kind | u8 | 1 |  |
-| 2 | caps_mask | u32 | 4 |  |
-| 6 | display_formats | u8 | 1 |  |
-| 7 | frame_codecs | u8 | 1 |  |
-| 8 | width | u16 | 2 |  |
-| 10 | height | u16 | 2 |  |
-| 12 | shape | u8 | 1 |  |
-| 13 | flags | u8 | 1 |  |
-| 14 | udp_port | u16 | 2 |  |
-| 16 | id_len | str8 | 1 |  |
-| 17 | comp_len | str8 | 1 |  |
-| 18 | board_len | str8 | 1 |  |
-| 19 | fw_len | str8 | 1 |  |
-| 20 | tok_len | str8 | 1 |  |
-
-Length-prefixed string fields follow the fixed prefix in table order.
-
-### 0x02 RESUME (terminal → Lark)
-
-Resume token and terminal id, plus reserved padding.
-
-Fixed size: 22 bytes.
-
-| Offset | Field | Type | Width | Notes |
-| --- | --- | --- | --- | --- |
-| 0 | proto_version | u8 | 1 |  |
-| 1 | resume_token | bytes | 16 |  |
-| 17 | reserved0 | u32 | 4 | reserved |
-| 21 | id_len | str8 | 1 |  |
-
-Length-prefixed string fields follow the fixed prefix in table order.
-
-### 0x03 TELEMETRY (terminal → Lark)
-
-Periodic device health snapshot.
-
-Fixed size: 16 bytes.
-
-| Offset | Field | Type | Width | Notes |
-| --- | --- | --- | --- | --- |
-| 0 | wifi_rssi | i16 | 2 |  |
-| 2 | battery_pct | i16 | 2 |  |
-| 4 | charging | u8 | 1 |  |
-| 5 | cpu_pct | u8 | 1 |  |
-| 6 | flags | u8 | 1 |  |
-| 7 | pad | u8 | 1 |  |
-| 8 | free_heap | u32 | 4 |  |
-| 12 | uptime_s | u32 | 4 |  |
-
-### 0x04 POINTER (terminal → Lark)
-
-Touch or gesture event with the shown frame revision.
-
-Fixed size: 8 bytes.
-
-| Offset | Field | Type | Width | Notes |
-| --- | --- | --- | --- | --- |
-| 0 | kind | u8 | 1 |  |
-| 1 | pad | u8 | 1 |  |
-| 2 | x | u16 | 2 |  |
-| 4 | y | u16 | 2 |  |
-| 6 | rev_lo | u16 | 2 |  |
-
-### 0x06 REC_START (terminal → Lark)
-
-Terminal acknowledgement that recording started.
-
-Fixed size: 3 bytes.
-
-| Offset | Field | Type | Width | Notes |
-| --- | --- | --- | --- | --- |
-| 0 | session | u16 | 2 |  |
-| 2 | target_len | str8 | 1 |  |
-
-Length-prefixed string fields follow the fixed prefix in table order.
-
-### 0x07 REC_END (terminal → Lark)
-
-Terminal notification that recording ended.
-
-Fixed size: 4 bytes.
-
-| Offset | Field | Type | Width | Notes |
-| --- | --- | --- | --- | --- |
-| 0 | session | u16 | 2 |  |
-| 2 | cancelled | u8 | 1 |  |
-| 3 | target_len | str8 | 1 |  |
-
-Length-prefixed string fields follow the fixed prefix in table order.
-
-### 0x08 TTS_ACK (terminal → Lark)
-
-Terminal acknowledgement that a TTS stream finished or aborted.
-
-Fixed size: 9 bytes.
-
-| Offset | Field | Type | Width | Notes |
-| --- | --- | --- | --- | --- |
-| 0 | aborted | u8 | 1 |  |
-| 1 | audio_id | u64 | 8 |  |
-
-### 0x0F PING (terminal → Lark)
-
-TCP keepalive; the four payload bytes are echoed by PONG.
-
-Fixed size: 4 bytes.
-
-| Offset | Field | Type | Width | Notes |
-| --- | --- | --- | --- | --- |
-| 0 | payload | bytes | 4 |  |
-
-### 0x10 PONG (terminal → Lark)
-
-TCP keepalive reply.
-
-Fixed size: 4 bytes.
-
-| Offset | Field | Type | Width | Notes |
-| --- | --- | --- | --- | --- |
-| 0 | payload | bytes | 4 |  |
-
-### 0x81 WELCOME (Lark → terminal)
-
-Session accepted: UDP endpoint, SSRC, limits, resume token and ids.
-
-Fixed size: 38 bytes.
-
-| Offset | Field | Type | Width | Notes |
-| --- | --- | --- | --- | --- |
-| 0 | proto_version | u8 | 1 |  |
-| 1 | flags | u8 | 1 |  |
-| 2 | udp_port | u16 | 2 |  |
-| 4 | ssrc | u32 | 4 |  |
-| 8 | max_msg_bytes | u32 | 4 |  |
-| 12 | resume_window_ms | u32 | 4 |  |
-| 16 | reserved0 | u32 | 4 | reserved |
-| 20 | resume_token | bytes | 16 |  |
-| 36 | id_len | str8 | 1 |  |
-| 37 | comp_len | str8 | 1 |  |
-
-Length-prefixed string fields follow the fixed prefix in table order.
-
-### 0x82 REJECT (Lark → terminal)
-
-Session rejected with a reason and human-readable message.
-
-Fixed size: 2 bytes.
-
-| Offset | Field | Type | Width | Notes |
-| --- | --- | --- | --- | --- |
-| 0 | reason | u8 | 1 |  |
-| 1 | msg_len | str8 | 1 |  |
-
-Length-prefixed string fields follow the fixed prefix in table order.
-
-### 0x83 FRAME (Lark → terminal)
-
-Display frame; the payload is owned by the frame codec in frame.h.
-
-Variable-length payload described by its own codec.
-
-### 0x86 REC_CTRL (Lark → terminal)
-
-Start, stop or cancel recording, with target flags and session.
-
-Fixed size: 5 bytes.
-
-| Offset | Field | Type | Width | Notes |
-| --- | --- | --- | --- | --- |
-| 0 | op | u8 | 1 |  |
-| 1 | flags | u8 | 1 |  |
-| 2 | session | u16 | 2 |  |
-| 4 | target_len | str8 | 1 |  |
-
-Length-prefixed string fields follow the fixed prefix in table order.
-
-### 0x87 TTS_CTRL (Lark → terminal)
-
-Start, finish or stop a TTS stream identified by audio_id.
-
-Fixed size: 9 bytes.
-
-| Offset | Field | Type | Width | Notes |
-| --- | --- | --- | --- | --- |
-| 0 | op | u8 | 1 |  |
-| 1 | audio_id | u64 | 8 |  |
-
-### 0x88 TTSPCM (Lark → terminal)
-
-Raw 16 kHz mono little-endian PCM for the active TTS stream.
-
-Variable-length payload described by its own codec.
-
-### 0x8A CHIME (Lark → terminal)
-
-Play one named tone.
-
-Fixed size: 1 bytes.
-
-| Offset | Field | Type | Width | Notes |
-| --- | --- | --- | --- | --- |
-| 0 | kind | u8 | 1 |  |
-
-### 0x8B POWER (Lark → terminal)
-
-Set panel brightness, 0-100.
-
-Fixed size: 1 bytes.
-
-| Offset | Field | Type | Width | Notes |
-| --- | --- | --- | --- | --- |
-| 0 | level | u8 | 1 |  |
-
-### 0x8C VOLUME (Lark → terminal)
-
-Set output volume, optionally persisting. A reserved byte follows.
-
-Fixed size: 5 bytes.
-
-| Offset | Field | Type | Width | Notes |
-| --- | --- | --- | --- | --- |
-| 0 | level | u8 | 1 |  |
-| 1 | persist | u8 | 1 |  |
-| 2 | reserved0 | u8 | 1 | reserved |
-| 3 | id_len | str8 | 1 |  |
-| 4 | comp_len | str8 | 1 |  |
-
-Length-prefixed string fields follow the fixed prefix in table order.
-
-### 0x8D STATUS (Lark → terminal)
-
-Assistant state. Reserved padding stays in the layout.
-
-Fixed size: 9 bytes.
-
-| Offset | Field | Type | Width | Notes |
-| --- | --- | --- | --- | --- |
-| 0 | reserved0 | u32 | 4 | reserved |
-| 4 | state | u8 | 1 |  |
-| 5 | reserved1 | u8 | 1 | reserved |
-| 6 | reserved2 | u8 | 1 | reserved |
-| 7 | reserved3_len | str16 | 2 | reserved |
-
-Length-prefixed string fields follow the fixed prefix in table order.
-
-### 0x8E VOICE_OWNER (Lark → terminal)
-
-Companion voice ownership broadcast.
+| 0 | `magic` | u8 | 1 | `0x4C` (`'L'`) |
+| 1 | `type` | u8 | 1 | Message type byte |
+| 2 | `seq` | u16 | 2 | Monotonic sequence |
+| 4 | `length` | u32 | 4 | Payload byte length (max 327,680) |
+
+## Terminal → Host messages
+
+### `0x01` HELLO
+
+Fixed prefix: 11 bytes, followed by four `str8` strings (`id`, `board`, `firmware`, `token`).
+
+| Offset | Field | Type | Notes |
+| --- | --- | --- | --- |
+| 0 | `proto_version` | u8 | Must be `2` |
+| 1 | `flags` | u8 | `bit0`: battery, `bit1`: audio |
+| 2 | `width` | u16 | Panel width in physical pixels |
+| 4 | `height` | u16 | Panel height in physical pixels |
+| 6 | `shape` | u8 | `0`: round (VoCat), `1`: rect (BOX-3) |
+| 7 | `id_len` | u8 | Length of `id` string |
+| 8 | `board_len` | u8 | Length of `board` string |
+| 9 | `fw_len` | u8 | Length of `firmware` string |
+| 10 | `tok_len` | u8 | Length of `token` string |
+
+### `0x03` TELEMETRY
+
+Fixed size: 12 bytes. Sent every 5 s awake, 15 s asleep.
+
+| Offset | Field | Type | Notes |
+| --- | --- | --- | --- |
+| 0 | `wifi_rssi` | i8 | Wi-Fi RSSI in dBm |
+| 1 | `battery_pct` | i8 | 0–100 or `-1` if absent |
+| 2 | `cpu_pct` | u8 | 0–100 |
+| 3 | `flags` | u8 | `bit0`: sleeping, `bit1`: charging |
+| 4 | `free_heap` | u32 | Free internal heap bytes |
+| 8 | `uptime_s` | u32 | Seconds since boot |
+
+### `0x04` TAP
 
 Fixed size: 6 bytes.
 
-| Offset | Field | Type | Width | Notes |
-| --- | --- | --- | --- | --- |
-| 0 | reserved0 | u32 | 4 | reserved |
-| 4 | comp_len | str8 | 1 |  |
-| 5 | term_len | str8 | 1 |  |
+| Offset | Field | Type | Notes |
+| --- | --- | --- | --- |
+| 0 | `x` | u16 | Physical X coordinate |
+| 2 | `y` | u16 | Physical Y coordinate |
+| 4 | `rev_lo` | u16 | Low 16 bits of shown screen revision |
 
-Length-prefixed string fields follow the fixed prefix in table order.
+### `0x05` REC_PCM
 
-## Constants
+2-byte `session` (u16) followed by 16 kHz mono s16le PCM bytes (normally 640 bytes = 20 ms).
 
-| Go | C | Value |
-| --- | --- | --- |
-| `protoMagic` | `LARK_PROTO_MAGIC` | 76 |
-| `protoVersion1` | `LARK_PROTO_VERSION` | 1 |
-| `protoHeaderSize` | `LARK_PROTO_HDR_SIZE` | 8 |
-| `protoMaxPayload` | `LARK_PROTO_MAX_PAYLOAD` | 327680 |
-| `resumeTokenLen` | `LARK_RESUME_TOKEN_LEN` | 16 |
-| `resumeWindowMS` | `LARK_RESUME_WINDOW_MS` | 30000 |
-| `—` | `LARK_DEFAULT_DEVICE_PORT` | 8766 |
-| `—` | `LARK_DEFAULT_HTTP_PORT` | 8765 |
-| `termKindHardware` | `LARK_KIND_HARDWARE` | 0 |
-| `dispRGB565` | `LARK_DISP_RGB565` | 1 << 0 |
-| `codecBitRaw` | `LARK_CODEC_RAW` | 1 << 0 |
-| `codecBitRLE565` | `LARK_CODEC_RLE565` | 1 << 1 |
-| `codecBitLZ4` | `LARK_CODEC_LZ4` | 1 << 2 |
-| `codecBitJPEG` | `LARK_CODEC_JPEG` | 1 << 3 |
-| `codecBitAll` | `—` | 15 |
-| `shapeRound` | `LARK_SHAPE_ROUND` | 0 |
-| `shapeRect` | `LARK_SHAPE_RECT` | 1 |
-| `helloFlagIfFree` | `—` | 1 |
-| `welcomeFlagEdgeEP` | `LARK_WELCOME_FLAG_EDGE_EP` | 1 << 0 |
-| `telemetryFlagSleeping` | `LARK_TELEMETRY_SLEEPING` | 1 << 0 |
-| `capBattery` | `LARK_CAP_BATTERY` | 1 << 0 |
-| `capDrag` | `LARK_CAP_DRAG` | 1 << 4 |
-| `capPointerRev` | `LARK_CAP_POINTER_REV` | 1 << 5 |
-| `capEdgeEndpoint` | `LARK_CAP_EDGE_ENDPOINT` | 1 << 6 |
-| `capPanelSleep` | `LARK_CAP_PANEL_SLEEP` | 1 << 7 |
-| `rejectBadToken` | `LARK_REJECT_BAD_TOKEN` | 1 |
-| `rejectBadVersion` | `LARK_REJECT_BAD_VERSION` | 2 |
-| `rejectUnknownTerminal` | `LARK_REJECT_UNKNOWN_TERMINAL` | 3 |
-| `rejectFull` | `LARK_REJECT_FULL` | 4 |
-| `rejectOccupied` | `—` | 5 |
-| `rejectBadCaps` | `LARK_REJECT_BAD_CAPS` | 6 |
-| `statusIdle` | `LARK_STATE_IDLE` | 0 |
-| `statusReserved1` | `LARK_STATE_RESERVED1` | 1 |
-| `statusThinking` | `LARK_STATE_THINKING` | 2 |
-| `statusSpeaking` | `LARK_STATE_SPEAKING` | 3 |
-| `statusBlocked` | `—` | 4 |
-| `statusDone` | `LARK_STATE_DONE` | 5 |
-| `statusError` | `LARK_STATE_ERROR` | 6 |
-| `ptrTap` | `LARK_PTR_TAP` | 0 |
-| `ptrDrag` | `LARK_PTR_DRAG` | 1 |
-| `ptrUp` | `LARK_PTR_UP` | 2 |
-| `recOpStop` | `LARK_REC_STOP` | 0 |
-| `recOpStart` | `LARK_REC_START` | 1 |
-| `recOpCancel` | `LARK_REC_CANCEL` | 2 |
-| `recTargetInter` | `LARK_REC_TARGET_INTERCOM` | 1 << 0 |
-| `recTargetReserved6` | `LARK_REC_TARGET_RESERVED6` | 1 << 6 |
-| `recTargetEdgeE` | `LARK_REC_TARGET_EDGE_EP` | 1 << 7 |
-| `ttsOpStop` | `LARK_TTS_STOP` | 0 |
-| `ttsOpStart` | `LARK_TTS_START` | 1 |
-| `ttsOpEnd` | `LARK_TTS_END` | 2 |
-| `chimeTap` | `LARK_CHIME_TAP` | 0 |
-| `chimeThink` | `LARK_CHIME_THINK` | 1 |
-| `chimeCancel` | `LARK_CHIME_CANCEL` | 2 |
-| `chimeIntercom` | `LARK_CHIME_INTERCOM` | 3 |
-| `chimeRing` | `LARK_CHIME_RING` | 4 |
-| `rtpVersionByte` | `LARK_RTP_VERSION_BYTE` | 128 |
-| `rtpHeaderSize` | `LARK_RTP_HDR_SIZE` | 12 |
-| `rtpSamples` | `LARK_RTP_SAMPLES` | 320 |
-| `rtpPCMBytes` | `LARK_RTP_PCM_BYTES` | 640 |
-| `rtpPacketBytes` | `LARK_RTP_PACKET_BYTES` | 652 |
-| `rtpPTRecPCM` | `LARK_RTP_PT_REC_PCM` | 96 |
+### `0x07` REC_END
+
+Fixed size: 3 bytes (`session` u16, `cancelled` u8). Sent strictly after the last `REC_PCM` of `session`.
+
+### `0x08` TTS_ACK
+
+Fixed size: 5 bytes (`aborted` u8, `audio_id` u32).
+
+### `0x0F` PING / `0x10` PONG
+
+Fixed size: 4 bytes (`ts_low32` u32 echoed back).
+
+## Host → Terminal messages
+
+### `0x81` WELCOME
+
+Fixed size: 1 byte (`proto_version` u8 = `2`).
+
+### `0x82` REJECT
+
+`reason` u8 (`1`: bad token, `2`: bad version, `3`: bad hello) followed by `msg_len` u8 and UTF-8 message bytes.
+
+### `0x83` FRAME
+
+Fixed prefix: 11 bytes followed by encoded RGB565-BE pixels (`0`: RAW, `1`: raw LZ4 block).
+
+| Offset | Field | Type | Notes |
+| --- | --- | --- | --- |
+| 0 | `x` | u16 | Dirty-rect X (even-aligned) |
+| 2 | `y` | u16 | Dirty-rect Y |
+| 4 | `w` | u16 | Dirty-rect width (even-aligned) |
+| 6 | `h` | u16 | Dirty-rect height |
+| 8 | `rev_lo` | u16 | Low 16 bits of screen revision |
+| 10 | `codec` | u8 | `0`: Raw RGB565-BE, `1`: LZ4 block |
+
+### `0x86` REC_CTRL
+
+Fixed size: 3 bytes (`op` u8: `0`=Stop, `1`=Start, `2`=Cancel; `session` u16).
+
+### `0x87` TTS_CTRL
+
+Fixed size: 5 bytes (`op` u8: `0`=Stop, `1`=Start, `2`=End; `audio_id` u32).
+
+### `0x88` TTS_PCM
+
+Raw 16 kHz mono s16le PCM payload bytes for the active `audio_id`.
+
+### `0x8A` CHIME
+
+Fixed size: 1 byte (`kind` u8: `0`=Tap, `1`=Think, `2`=Cancel, `3`=Intercom, `4`=Ring).
+
+### `0x8B` POWER
+
+Fixed size: 1 byte (`level` u8: `0`=sleep, `1..100`=backlight percent).
+
+### `0x8C` VOLUME
+
+Fixed size: 1 byte (`level` u8: `0..100` speaker volume percent).

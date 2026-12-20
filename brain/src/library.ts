@@ -1,5 +1,5 @@
 // Read-only access to the offline content library and the disk-budget planner.
-// Each source is one SQLite FTS5 database built by the Go library pipeline:
+// Each source is one SQLite FTS5 database built by library_build.ts:
 // `pages`/`pages_fts` for Wikipedia packs and `books`/`books_fts` for
 // Project Gutenberg.
 import { DatabaseSync, type StatementSync } from "node:sqlite";

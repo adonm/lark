@@ -31,10 +31,7 @@ for cmd in curl sha256sum tar; do
     command -v "$cmd" >/dev/null || { echo "Install $cmd before running setup." >&2; exit 1; }
 done
 if ! "$models_only"; then
-    # shellcheck source=scripts/go-bin.sh
-    source "$REPO_DIR/scripts/go-bin.sh"
-    resolve_go >/dev/null
-    for cmd in gcc node npm python3 systemctl ffmpeg; do
+    for cmd in node npm python3 systemctl ffmpeg; do
         command -v "$cmd" >/dev/null || { echo "Install $cmd before running setup." >&2; exit 1; }
     done
     systemctl --user show-environment >/dev/null
@@ -90,54 +87,50 @@ install_deltachat_rpc() (
 )
 install_deltachat_rpc
 
-lark_bin="$data/lark-edge"
-library_bin="$data/lark-library"
-build_tmp=$(mktemp "$lark_bin.XXXXXXXX")
-library_tmp=$(mktemp "$library_bin.XXXXXXXX")
-trap 'rm -f -- "$build_tmp" "$library_tmp"' EXIT
-# shellcheck source=scripts/build-lark.sh
-source "$REPO_DIR/scripts/build-lark.sh"
-lark_build "$build_tmp" "$library_tmp"
-mv -f -- "$build_tmp" "$lark_bin"
-mv -f -- "$library_tmp" "$library_bin"
-rm -f -- "$data/lark-ops"
-trap - EXIT
-
 (cd "$REPO_DIR/brain" && npm ci --no-audit --no-fund)
-# Song recognition is a pinned MIT WASM package, not a system binary.
-(cd "$REPO_DIR/brain" && node -e 'require.resolve("shazamio-core")') ||
-    { echo 'shazamio-core is missing; song recognition will be unavailable.' >&2; exit 1; }
+(cd "$REPO_DIR/brain" && node -e 'require.resolve("onnxruntime-node"); require.resolve("sharp");') ||
+    { echo 'Required native packages (onnxruntime-node, sharp) are missing.' >&2; exit 1; }
 
-mkdir -p -- "$units" "$config/lark"
+mkdir -p -- "$data" "$units" "$config/lark"
 wrap="$data/lark"
 ln -sfn -- "$REPO_DIR/scripts/lark" "$wrap"
 python3 "$REPO_DIR/scripts/setup/lark_env.py" "$env_file"
-node_bin=$(type -P node)
+node_bin=$(node -p 'process.execPath')
 python3 "$REPO_DIR/scripts/setup/systemd_units.py" "$REPO_DIR" "$data_home" \
-    "$lark_bin" "$node_bin" "$units" "$env_file"
-systemctl --user daemon-reload
-systemctl --user enable lark-edge.service lark-brain.service
-systemctl --user restart lark-edge.service lark-brain.service
+    "$node_bin" "$units" "$env_file"
 
-wait_for_services() {
+# Stop and remove prior split-process units/binaries unconditionally.
+for old_unit in lark-brain.service lark-edge.service; do
+    if ! systemctl --user stop "$old_unit" 2>/dev/null; then :; fi
+    if ! systemctl --user disable "$old_unit" 2>/dev/null; then :; fi
+    rm -f -- "$units/$old_unit"
+    if ! systemctl --user reset-failed "$old_unit" 2>/dev/null; then :; fi
+done
+rm -rf -- "${data:?}/lark-edge" "${data:?}/lark-library" "${data:?}/lark-ops" "${data:?}/edge.sock" "${data:?}/lib"
+
+systemctl --user daemon-reload
+systemctl --user enable lark.service
+systemctl --user restart lark.service
+
+wait_for_service() {
     local health_url="http://127.0.0.1:${LARK_PORT:-8765}/health"
     local attempt
-    for ((attempt = 0; attempt < 30; attempt++)); do
-        if systemctl --user is-active --quiet lark-edge.service lark-brain.service &&
+    for ((attempt = 0; attempt < 40; attempt++)); do
+        if systemctl --user is-active --quiet lark.service &&
             curl --fail --silent --max-time 2 "$health_url" >/dev/null 2>&1; then
             return 0
         fi
         sleep 0.5
     done
-    printf 'Services did not become ready at %s within 15s.\n' "$health_url" >&2
-    if ! journalctl --user -u lark-edge.service -u lark-brain.service -n 40 --no-pager >&2; then
+    printf 'lark.service did not become ready at %s within 20s.\n' "$health_url" >&2
+    if ! journalctl --user -u lark.service -n 50 --no-pager >&2; then
         printf 'Could not read user journal.\n' >&2
     fi
     return 1
 }
-wait_for_services
+wait_for_service
 
 printf '%s\n' 'Default voices: Juniper (juniper); Sterling (sterling) for storytelling.'
 printf '%s\n' 'Speech runs locally via Hex STT (parakeet_unified_en) and Gradium Phonon TTS (ptts-openai-server).'
-printf '%s\n' 'lark-edge owns terminals and local endpointing; lark-brain owns companions, Delta Chat, and OpenCode.'
+printf '%s\n' 'lark.service runs the unified Node 26 host (terminals, speech, companions, Delta Chat, OpenCode, HTTP).'
 printf 'Configure firmware/sdkconfig.local as shown in README.md. The Lark token is in %s.\n' "$env_file"

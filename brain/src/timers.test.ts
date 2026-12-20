@@ -3,11 +3,14 @@ import { test } from "node:test";
 import { LarkDb } from "./db.ts";
 import {
   TIMER_DEDUP_WINDOW_MS,
+  TIMER_TUNE_TEMPO,
   TimerError,
   TimerScheduler,
   formatLocalTime,
   parseTimerAt,
+  timerNotesToTune,
 } from "./timers.ts";
+import { synthesizeTune } from "./edge/synth.ts";
 import type { Timer } from "./timers.ts";
 
 function freshDb(): LarkDb {
@@ -221,4 +224,37 @@ test("recurring timers reschedule on fire and survive offline expiry on start", 
   assert.ok(afterRestart[0]!.fire_at.getTime() > now.getTime());
   restarted.stop();
   db.close();
+});
+
+test("custom timer notes accept plain notes and NOTE:MS and synthesize cleanly", () => {
+  const db = freshDb();
+  const now = new Date("2026-11-26T07:00:00");
+  const scheduler = new TimerScheduler(db, { onFire: () => undefined, now: () => now });
+  try {
+    const plain = scheduler.set({
+      companionId: "cake",
+      inSeconds: 60,
+      label: "melody",
+      notes: ["C5", "F#4", "Bb3", "R", "rest", "G5:150"],
+    });
+    assert.deepEqual(plain.notes, ["C5:250", "F#4:250", "Bb3:250", "R:250", "R:250", "G5:150"]);
+
+    const tune = timerNotesToTune(["C5:150", "E5:150", "R:250", "G5:50", "A5:5000"]);
+    assert.deepEqual(tune, [
+      { note: "C5", beats: 0.3 },
+      { note: "E5", beats: 0.3 },
+      { note: "R", beats: 0.5 },
+      { note: "G5", beats: 0.25 },
+      { note: "A5", beats: 4 },
+    ]);
+    const pcm = synthesizeTune(tune, TIMER_TUNE_TEMPO, "chime");
+    assert.ok(pcm.length > 0);
+
+    assert.throws(() => scheduler.set({ companionId: "cake", inSeconds: 60, label: "bad1", notes: ["C5:0"] }), TimerError);
+    assert.throws(() => scheduler.set({ companionId: "cake", inSeconds: 60, label: "bad2", notes: ["C9:150"] }), TimerError);
+    assert.throws(() => scheduler.set({ companionId: "cake", inSeconds: 60, label: "bad3", notes: ["CB4:150"] }), TimerError);
+  } finally {
+    scheduler.stop();
+    db.close();
+  }
 });

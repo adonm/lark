@@ -12,9 +12,11 @@ enum { TEST_REV = 0xab3e, SENTINEL = 0xa5 };
 static void header(uint8_t *packet, unsigned x, unsigned y, unsigned w, unsigned h, uint8_t codec)
 {
     const uint8_t bytes[] = {
-        FRAME_TAG, x & 0xff, x >> 8, y & 0xff, y >> 8,
-        w & 0xff, w >> 8, h & 0xff, h >> 8, codec, TEST_REV & 0xff, TEST_REV >> 8,
+        x & 0xff, x >> 8, y & 0xff, y >> 8,
+        w & 0xff, w >> 8, h & 0xff, h >> 8,
+        TEST_REV & 0xff, TEST_REV >> 8, codec,
     };
+    _Static_assert(sizeof(bytes) == FRAME_HEADER_SIZE, "Frame header must be 11 bytes");
     memcpy(packet, bytes, sizeof(bytes));
 }
 
@@ -52,7 +54,7 @@ static void expect_rect(unsigned x, unsigned y, unsigned w, unsigned h, const ui
 
 static void test_raw(void)
 {
-    header(raw, 0, 0, FRAME_WIDTH, FRAME_HEIGHT, 0);
+    header(raw, 0, 0, FRAME_WIDTH, FRAME_HEIGHT, LARK_CODEC_RAW);
     for (unsigned i = 0; i < FRAME_PIXELS; ++i) {
         raw[FRAME_HEADER_SIZE + i * 2] = (uint8_t)(i >> 8);
         raw[FRAME_HEADER_SIZE + i * 2 + 1] = (uint8_t)i;
@@ -62,47 +64,11 @@ static void test_raw(void)
 
     const uint8_t pixels[] = { 0xf8, 0x00, 0x07, 0xe0, 0x00, 0x1f, 0xde, 0xad, 0xbe, 0xef, 0xff, 0xff };
     uint8_t packet[FRAME_HEADER_SIZE + sizeof(pixels)];
-    header(packet, FRAME_WIDTH - 3, FRAME_HEIGHT - 2, 3, 2, 0);
+    header(packet, FRAME_WIDTH - 3, FRAME_HEIGHT - 2, 3, 2, LARK_CODEC_RAW);
     memcpy(packet + FRAME_HEADER_SIZE, pixels, sizeof(pixels));
     memset(fb, SENTINEL, sizeof(fb));
     apply(packet, sizeof(packet), FRAME_WIDTH - 3, FRAME_HEIGHT - 2, 3, 2);
     expect_rect(FRAME_WIDTH - 3, FRAME_HEIGHT - 2, 3, 2, pixels);
-}
-
-static void test_rle(void)
-{
-    const uint8_t literal[] = { 0x02, 0xf8, 0x00, 0x07, 0xe0, 0x00, 0x1f };
-    uint8_t packet[FRAME_HEADER_SIZE + 1 + 128 * 2 + 3 + 3 + 3];
-    header(packet, 10, 12, 1, 3, 1);
-    memcpy(packet + FRAME_HEADER_SIZE, literal, sizeof(literal));
-    memset(fb, SENTINEL, sizeof(fb));
-    apply(packet, FRAME_HEADER_SIZE + sizeof(literal), 10, 12, 1, 3);
-    expect_rect(10, 12, 1, 3, literal + 1);
-
-    const uint8_t repeat[] = { 0x82, 0x00, 0x1f };
-    const uint8_t blues[] = { 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x1f };
-    memcpy(packet + FRAME_HEADER_SIZE, repeat, sizeof(repeat));
-    apply(packet, FRAME_HEADER_SIZE + sizeof(repeat), 10, 12, 1, 3);
-    expect_rect(10, 12, 1, 3, blues);
-
-    // Both maximum-length runs cross non-contiguous rows near the framebuffer edge.
-    header(packet, FRAME_WIDTH - 43, FRAME_HEIGHT - 6, 43, 6, 1);
-    uint8_t pixels[43 * 6 * 2];
-    for (unsigned i = 0; i < 128; ++i) {
-        pixels[i * 2] = (uint8_t)(255 - i);
-        pixels[i * 2 + 1] = (uint8_t)i;
-        pixels[256 + i * 2] = 0xf8;
-        pixels[256 + i * 2 + 1] = 0;
-    }
-    packet[FRAME_HEADER_SIZE] = 0x7f;
-    memcpy(packet + FRAME_HEADER_SIZE + 1, pixels, 256);
-    const uint8_t tail[] = { 0xff, 0xf8, 0, 0x00, 0x07, 0xe0, 0x80, 0x00, 0x1f };
-    memcpy(packet + FRAME_HEADER_SIZE + 257, tail, sizeof(tail));
-    memcpy(pixels + 512, tail + 4, 2);
-    memcpy(pixels + 514, tail + 7, 2);
-    memset(fb, SENTINEL, sizeof(fb));
-    apply(packet, sizeof(packet), FRAME_WIDTH - 43, FRAME_HEIGHT - 6, 43, 6);
-    expect_rect(FRAME_WIDTH - 43, FRAME_HEIGHT - 6, 43, 6, pixels);
 }
 
 static void reject(const uint8_t *data, size_t len)
@@ -110,7 +76,7 @@ static void reject(const uint8_t *data, size_t len)
     // Allocate exactly the reported length so ASan can catch physical overreads too.
     uint8_t *packet = malloc(len ? len : 1);
     assert(packet);
-    memcpy(packet, data, len);
+    if (len) memcpy(packet, data, len);
     frame_rect_t dirty = { .x = 1, .y = 2, .w = 3, .h = 4, .rev_lo = 5 };
     assert(!frame_apply(fb, packet, len, &dirty));
     assert(dirty.x == 1 && dirty.y == 2 && dirty.w == 3 && dirty.h == 4 && dirty.rev_lo == 5);
@@ -123,37 +89,23 @@ static void test_malformed(void)
     uint8_t packet[FRAME_HEADER_SIZE + 9] = { 0 };
     memset(fb, SENTINEL, sizeof(fb));
     const struct { unsigned x, y, w, h; uint8_t codec; } invalid[] = {
-        { FRAME_WIDTH, 0, 1, 1, 0 }, { 0, FRAME_HEIGHT, 1, 1, 0 },
-        { 0, 0, 0, 1, 0 }, { 0, 0, 1, 0, 0 },
-        { FRAME_WIDTH - 1, 0, 2, 1, 1 }, { 0, FRAME_HEIGHT - 1, 1, 2, 1 },
-        { 0, 0, FRAME_WIDTH + 1, 1, 0 }, { 0, 0, 1, FRAME_HEIGHT + 1, 0 },
-        { 65535, 65535, 65535, 65535, 0 }, { 0, 0, 1, 1, FRAME_CODEC_JPEG }, { 0, 0, 1, 1, 4 },
+        { FRAME_WIDTH, 0, 1, 1, LARK_CODEC_RAW }, { 0, FRAME_HEIGHT, 1, 1, LARK_CODEC_RAW },
+        { 0, 0, 0, 1, LARK_CODEC_RAW }, { 0, 0, 1, 0, LARK_CODEC_RAW },
+        { FRAME_WIDTH - 1, 0, 2, 1, LARK_CODEC_LZ4 }, { 0, FRAME_HEIGHT - 1, 1, 2, LARK_CODEC_LZ4 },
+        { 0, 0, FRAME_WIDTH + 1, 1, LARK_CODEC_RAW }, { 0, 0, 1, FRAME_HEIGHT + 1, LARK_CODEC_RAW },
+        { 65535, 65535, 65535, 65535, LARK_CODEC_RAW },
+        { 0, 0, 1, 1, 2 }, { 0, 0, 1, 1, 3 }, { 0, 0, 1, 1, 255 },
     };
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
         header(packet, invalid[i].x, invalid[i].y, invalid[i].w, invalid[i].h, invalid[i].codec);
         reject(packet, FRAME_HEADER_SIZE + 2);
     }
 
-    header(packet, FRAME_WIDTH - 1, FRAME_HEIGHT - 1, 1, 1, 0);
-    packet[0] = 0x02;
-    reject(packet, FRAME_HEADER_SIZE + 2);
-    packet[0] = FRAME_TAG;
+    header(packet, FRAME_WIDTH - 1, FRAME_HEIGHT - 1, 1, 1, LARK_CODEC_RAW);
+    for (size_t len = 0; len < FRAME_HEADER_SIZE; ++len) reject(packet, len);
+    reject(packet, FRAME_HEADER_SIZE);
     reject(packet, FRAME_HEADER_SIZE + 1);
     reject(packet, FRAME_HEADER_SIZE + 3);
-
-    header(packet, FRAME_WIDTH - 2, FRAME_HEIGHT - 2, 2, 2, 1);
-    uint8_t mixed[] = { 0x01, 0x12, 0x34, 0x56, 0x78, 0x81, 0x9a, 0xbc };
-    memcpy(packet + FRAME_HEADER_SIZE, mixed, sizeof(mixed));
-    for (size_t len = 0; len < FRAME_HEADER_SIZE + sizeof(mixed); ++len) reject(packet, len);
-    reject(packet, sizeof(packet)); // trailing byte
-    packet[FRAME_HEADER_SIZE + 5] = 0x82;
-    reject(packet, FRAME_HEADER_SIZE + sizeof(mixed)); // repeat overruns rectangle after literal run
-    packet[FRAME_HEADER_SIZE + 5] = 0x80;
-    reject(packet, FRAME_HEADER_SIZE + sizeof(mixed)); // complete runs underfill rectangle
-    packet[FRAME_HEADER_SIZE] = 0x7f;
-    reject(packet, FRAME_HEADER_SIZE + sizeof(mixed)); // overlarge literal run
-    packet[FRAME_HEADER_SIZE] = 0xff;
-    reject(packet, FRAME_HEADER_SIZE + 3); // overlarge repeat at framebuffer edge
 
     frame_rect_t dirty;
     assert(!frame_apply(NULL, packet, sizeof(packet), &dirty));
@@ -169,7 +121,7 @@ static void test_lz4(void)
     size_t match_extra = (match_len - 4 - 15) / 255 + 1;
     uint8_t *full_pkt = malloc(FRAME_HEADER_SIZE + 1 + 4 + 2 + match_extra);
     assert(full_pkt);
-    header(full_pkt, 0, 10, FRAME_WIDTH, FULL_H, FRAME_CODEC_LZ4);
+    header(full_pkt, 0, 10, FRAME_WIDTH, FULL_H, LARK_CODEC_LZ4);
     size_t p = FRAME_HEADER_SIZE;
     full_pkt[p++] = 0x4f; // 4 literals, match_len >= 19
     full_pkt[p++] = 0x12;
@@ -200,7 +152,7 @@ static void test_lz4(void)
     // Sub-rect path (w < FRAME_WIDTH) with literals + match + trailing literals.
     // 12x5 = 60 pixels = 120 bytes: 6 literals + 100 match (offset 6) + 14 trailing literals.
     uint8_t sub_pkt[FRAME_HEADER_SIZE + 1 + 6 + 2 + 1 + 1 + 14];
-    header(sub_pkt, 17, 13, 12, 5, FRAME_CODEC_LZ4);
+    header(sub_pkt, 17, 13, 12, 5, LARK_CODEC_LZ4);
     size_t sp = FRAME_HEADER_SIZE;
     sub_pkt[sp++] = 0x6f; // 6 literals, match_len = 15 + 4 + 81 = 100
     for (int i = 0; i < 6; ++i) sub_pkt[sp++] = (uint8_t)(0x10 + i);
@@ -221,7 +173,7 @@ static void test_lz4(void)
     memset(fb, SENTINEL, sizeof(fb));
     reject(sub_pkt, sp - 1); // truncated trailing literal
     uint8_t bad_offset[FRAME_HEADER_SIZE + 7] = { 0 };
-    header(bad_offset, 0, 0, FRAME_WIDTH, 1, FRAME_CODEC_LZ4);
+    header(bad_offset, 0, 0, FRAME_WIDTH, 1, LARK_CODEC_LZ4);
     bad_offset[FRAME_HEADER_SIZE] = 0x40; // 4 literals, match 4
     bad_offset[FRAME_HEADER_SIZE + 5] = 0x05; // offset 5 > dst_pos(4)
     bad_offset[FRAME_HEADER_SIZE + 6] = 0x00;
@@ -236,35 +188,6 @@ static void test_lz4(void)
         bad_tail[sp] = tok;
         reject(bad_tail, sp + 1);
     }
-}
-
-static void test_jpeg(void)
-{
-    // Minimal Baseline JPEG (SOI + SOF0 64x64 + SOS + EOI).
-    const uint8_t jpeg[] = {
-        0xff, 0xd8,
-        0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x40, 0x00, 0x40, 0x01, 0x01, 0x11, 0x00,
-        0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
-        0xaa, 0xbb,
-        0xff, 0xd9,
-    };
-    uint8_t pkt[FRAME_HEADER_SIZE + sizeof(jpeg)];
-    header(pkt, 0, 0, 64, 64, FRAME_CODEC_JPEG);
-    memcpy(pkt + FRAME_HEADER_SIZE, jpeg, sizeof(jpeg));
-    memset(fb, SENTINEL, sizeof(fb));
-    apply(pkt, sizeof(pkt), 0, 0, 64, 64);
-
-    // Reject wrong dimensions, progressive SOF2, missing EOI, missing SOI.
-    memset(fb, SENTINEL, sizeof(fb));
-    header(pkt, 0, 0, 63, 64, FRAME_CODEC_JPEG);
-    reject(pkt, sizeof(pkt));
-    header(pkt, 0, 0, 64, 64, FRAME_CODEC_JPEG);
-    pkt[FRAME_HEADER_SIZE + 3] = 0xc2; // SOF2 progressive
-    reject(pkt, sizeof(pkt));
-    pkt[FRAME_HEADER_SIZE + 3] = 0xc0;
-    reject(pkt, sizeof(pkt) - 2); // missing EOI
-    pkt[FRAME_HEADER_SIZE] = 0x00; // bad SOI
-    reject(pkt, sizeof(pkt));
 }
 
 static void test_dirty_union(void)
@@ -284,12 +207,12 @@ static void test_dirty_union(void)
 
 static void test_strip_copy(void)
 {
-    // A 120x160 rect (the edge's coarse frame grid) committed at an odd x
-    // coordinate, then copied out strip by strip exactly like the painter.
+    // A 120x160 rect committed at an odd x coordinate, then copied out strip
+    // by strip exactly like the painter.
     enum { ROWS = 24, W = 120, H = 160 };
     const unsigned x = FRAME_WIDTH - W - 3, y = FRAME_HEIGHT - H - 7;
     assert(x < FRAME_WIDTH && x + W <= FRAME_WIDTH && y + H <= FRAME_HEIGHT);
-    header(raw, x, y, W, H, 0);
+    header(raw, x, y, W, H, LARK_CODEC_RAW);
     for (unsigned i = 0; i < W * H; ++i) {
         raw[FRAME_HEADER_SIZE + i * 2] = (uint8_t)(i * 7);
         raw[FRAME_HEADER_SIZE + i * 2 + 1] = (uint8_t)(i * 13);
@@ -340,12 +263,8 @@ int main(void)
 {
     test_raw();
     puts("PASS raw RGB565 full frame and sub-rect, exact wire bytes");
-    test_rle();
-    puts("PASS RLE565 literal, repeat, mixed and 128-pixel runs, sub-rect isolation");
     test_lz4();
     puts("PASS LZ4 full-width fast path, sub-rect, and malformed rejection");
-    test_jpeg();
-    puts("PASS JPEG baseline validation and malformed rejection");
     test_malformed();
     puts("PASS malformed frames rejected without framebuffer or dirty-rect changes");
     test_dirty_union();

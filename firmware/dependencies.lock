@@ -72,7 +72,7 @@ dependencies:
       type: service
     version: 1.1.2
   espressif/esp_lvgl_port:
-    component_hash: d3c020b45c3dfc0d1706a83b63a1c34a6eb444a6e935f9afff79f92b7b94dcef
+    component_hash: d16fdafdd68b6bd55f824fe8b63ccfad459c67edb00442c495666afaf462951b
     dependencies:
     - name: idf
       require: private
@@ -84,26 +84,7 @@ dependencies:
     source:
       registry_url: https://components.espressif.com
       type: service
-    version: 2.9.0
-  espressif/esp_new_jpeg:
-    component_hash: e1e7e6991193c41ed6c9fc386702aa7821433319e7aa9c3147cd3236310cd69c
-    dependencies: []
-    source:
-      registry_url: https://components.espressif.com/
-      type: service
-    targets:
-    - esp32
-    - esp32s2
-    - esp32s3
-    - esp32s31
-    - esp32p4
-    - esp32c2
-    - esp32c3
-    - esp32c5
-    - esp32c6
-    - esp32c61
-    - esp32h4
-    version: 1.0.2
+    version: 2.9.3
   espressif/esp_vocat:
     component_hash: c9d5177f0608ba4a606fe37fdd528b7fcb8f97b08d4a0e2230d9e3e3fb0eb597
     dependencies:
@@ -183,7 +164,7 @@ dependencies:
       type: idf
     version: 5.5.6
   lvgl/lvgl:
-    component_hash: 7d82410747bbfb319531449749e940f440f8414f041f9eaba13f0d1dd7f58cdd
+    component_hash: 86513f796e0ea4ffdff9f59463996e174aa76ffcd45ff2456f425db0ef6c722b
     dependencies:
     - name: espressif/freetype
       registry_url: https://components.espressif.com
@@ -212,13 +193,12 @@ dependencies:
     source:
       registry_url: https://components.espressif.com
       type: service
-    version: 9.6.0~1
+    version: 9.6.1
 direct_dependencies:
 - espressif/esp_lcd_touch
-- espressif/esp_new_jpeg
 - espressif/esp_vocat
 - espressif/lz4
 - idf
-manifest_hash: 82a5f16aa2c2e80d8f93f6f11305abbd138e9bc4404c74c4d7d0b1683adff928
+manifest_hash: 9c6c9107a0147135f7fc54e68aa50b00dfc79d34f24d795ab2f8b5449f56f9f8
 target: esp32s3
 version: 2.0.0

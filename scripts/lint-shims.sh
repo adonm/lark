@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reject compatibility shims, vague deferrals, and error suppression. The
-# repository policy is to fix the root cause or delete the code; see AGENTS.md.
+# repository policy is to fix the root cause or delete the code.
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
@@ -15,8 +15,9 @@ allow=(
     'brain/src/e2e.test.ts:OpenAI-compatible|test model provider name'
     'brain/src/opencode.ts:OpenAI-compatible|provider name'
     'brain/src/opencode.ts:openai-compatible|provider package id'
-    'lark/internal/audio/tts_phonon.go:/v1|Phonon OpenAI speech API path'
-    'lark/internal/audio/tts_phonon_test.go:/v1|Phonon OpenAI speech API path'
+    'brain/src/edge/tts_phonon.ts:/v1|Phonon OpenAI speech API path'
+    'brain/src/edge/audio.test.ts:/v1|Phonon OpenAI speech API path'
+    'brain/src/edge/edge.test.ts:/v1|Phonon OpenAI speech API path'
     'scripts/uvx.sh:shim|uvx executable wrapper, not a compatibility shim'
 )
 
@@ -42,14 +43,14 @@ filter_allowed() {
 
 hits='' rc=0
 raw=$(grep -rniE \
-    --include='*.go' --include='*.ts' --include='*.js' --include='*.mjs' \
+    --include='*.ts' --include='*.js' --include='*.mjs' \
     --include='*.sh' --include='*.py' --include='*.md' \
     --include='*.c' --include='*.h' \
     --exclude-dir=node_modules --exclude-dir=managed_components \
     --exclude-dir=build --exclude-dir=build-box3 --exclude-dir=lark-upgrade \
-    --exclude='lint-shims.sh' --exclude='*_gen.go' --exclude='*_gen.ts' \
+    --exclude='lint-shims.sh' --exclude='*_gen.ts' \
     --exclude='proto.h' -- \
-    "$shim" lark brain scripts web firmware/main firmware/tests agents .github) || rc=$?
+    "$shim" brain scripts web firmware/main firmware/tests agents .github) || rc=$?
 if ((rc > 1)); then
     exit "$rc"
 fi
@@ -66,16 +67,6 @@ if ((rc > 1)); then
 fi
 if [[ -n $suppressed ]]; then
     printf 'Error suppression found in scripts (handle the status instead):\n%s\n' "$suppressed" >&2
-    status=1
-fi
-
-nolint='' rc=0
-nolint=$(grep -rnE --include='*.go' -- '\bnolint\b' lark) || rc=$?
-if ((rc > 1)); then
-    exit "$rc"
-fi
-if [[ -n $nolint ]]; then
-    printf 'nolint directives found (fix the finding or justify it in issues):\n%s\n' "$nolint" >&2
     status=1
 fi
 

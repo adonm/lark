@@ -1,6 +1,5 @@
 # shellcheck shell=bash
-# Gate phases shared by scripts/check.sh and scripts/check-fast.sh. The caller
-# resolves GO_BIN first and exports CGO_ENABLED=1.
+# Gate phases shared by scripts/check.sh and scripts/check-fast.sh.
 host_tests=$(mktemp -d "${TMPDIR:-/tmp}/lark-check.XXXXXXXX")
 trap 'rm -rf -- "$host_tests"' EXIT
 host_cc=("${CC:-gcc}" -std=c11 -Wall -Wextra -Werror -I firmware/main "-fsanitize=address,undefined"
@@ -18,31 +17,18 @@ phase_shell() {
 }
 
 phase_brain() {
-    # Typecheck first, then the whole suite. e2e.test.ts builds and runs the
-    # real Go edge in a separate process, so this covers the IPC seam too.
-    (cd brain && npm run --silent typecheck && node --test src/*.test.ts)
+    # Typecheck first, then the entire unified Node suite (brain + edge + pixel).
+    (cd brain && npm run --silent typecheck && npm test)
     node --check web/remote/app.js
     printf 'PASS brain typecheck and tests\n'
 }
 
 phase_python() { python3 -m unittest discover -s scripts/tests; }
 
-phase_vet() {
-    (
-        cd lark || exit
-        "$GO_BIN" mod verify
-        # No weights or network are needed for the offline suite.
-        "$GO_BIN" vet ./...
-    )
-}
-
-phase_race() { (cd lark && "$GO_BIN" test -race -tags sqlite_fts5 ./...); }
-
 phase_c_host() {
     local entry sources binary
     local -a srcs
     local -a single=(
-        "firmware/tests/vad_test.c firmware/main/vad.c|vad"
         "firmware/tests/touch_gesture_test.c firmware/main/touch_gesture.c|touch_gesture"
         "firmware/tests/proto_test.c|proto"
         "firmware/tests/wake_gate_test.c|wake_gate"
@@ -57,14 +43,14 @@ phase_c_host() {
         "${host_cc[@]}" "${srcs[@]}" -o "$host_tests/$binary"
         "$host_tests/$binary"
     done
-    printf 'PASS host VAD, gesture, protocol, gate, net, telemetry, audio and parse tests\n'
+    printf 'PASS host gesture, protocol, gate, net, telemetry, audio and parse tests\n'
 
     local board flags
     local -a board_tests=(
         "firmware/tests/frame_test.c firmware/main/frame.c|frame"
         "firmware/tests/gfx_test.c firmware/main/gfx.c|gfx"
         "firmware/tests/display_logic_test.c|display_logic"
-        "firmware/tests/pbt_test.c firmware/main/vad.c firmware/main/frame.c firmware/main/touch_gesture.c|pbt"
+        "firmware/tests/pbt_test.c firmware/main/frame.c firmware/main/touch_gesture.c|pbt"
     )
     for board in vocat box3; do
         flags=()
@@ -78,8 +64,6 @@ phase_c_host() {
         done
     done
 }
-
-phase_build() { (cd lark && "$GO_BIN" build ./...); }
 
 phase_diagrams() {
     python3 - <<'PY'

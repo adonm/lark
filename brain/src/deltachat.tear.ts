@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assert, choice, expect, host, test, type Choice } from "@anomaly/tear/mbt";
@@ -158,14 +158,12 @@ interface App {
   remote: RemoteManager;
   dc: DcService;
   turns: Array<{ companionId: string; peer: string; private: boolean; text: string }>;
-  badTweePath: string;
   nowMs: number;
 }
 
 type Act =
   | { op: "sync" }
   | { op: "msg"; contact: "sam@x" | "alex@x"; group: boolean; text: string }
-  | { op: "bad_twee"; contact: "sam@x" }
   | { op: "unpair"; contact: "sam@x" | "alex@x" }
   | { op: "remove_companion" }
   | { op: "add_companion" };
@@ -198,7 +196,7 @@ const dcHost = host<App, Act, Record<string, unknown>, Snap>({
     const turns: App["turns"] = [];
     const dc = new DcService({
       db,
-      edge: { transcribe: async () => "hello" },
+      edge: { transcribeFile: async () => "hello" },
       rpc,
       remote,
       accountsDir: join(dir, "dc"),
@@ -210,9 +208,7 @@ const dcHost = host<App, Act, Record<string, unknown>, Snap>({
       onSay: async () => true,
     });
     await dc.start();
-    const badTweePath = join(dir, "bad.twee");
-    writeFileSync(badTweePath, ":: StoryTitle\nBroken\n\n:: Start\nDead end without end flag.\n");
-    return { dir, db, rpc, remote, dc, turns, badTweePath, nowMs };
+    return { dir, db, rpc, remote, dc, turns, nowMs };
   },
   act: async (app, a) => {
     switch (a.op) {
@@ -231,16 +227,6 @@ const dcHost = host<App, Act, Record<string, unknown>, Snap>({
         const link = replies.find((r) => r.includes("/remote?token="));
         const token = link !== undefined ? new URL(link).searchParams.get("token") ?? "" : "";
         return { ok: true, group: a.group, replies, token };
-      }
-      case "bad_twee": {
-        const accountId = app.dc.accountForCompanion("cake");
-        if (accountId === 0 || !app.rpc.accounts.has(accountId)) return { skipped: true };
-        const { contactId, dmChatId } = app.rpc.ensureContact(accountId, a.contact, true);
-        const beforeSent = app.rpc.sent.length;
-        const msgId = app.rpc.addMsg(accountId, dmChatId, contactId, "", app.badTweePath);
-        await app.dc.handleMessage(accountId, msgId);
-        const stillPaired = app.rpc.accounts.get(accountId)?.contacts.has(contactId) ?? false;
-        return { ok: true, stillPaired, replies: app.rpc.sent.slice(beforeSent).map((s) => s.text) };
       }
       case "unpair": {
         const accountId = app.dc.accountForCompanion("cake");
@@ -293,7 +279,6 @@ export default test<Act, State, { dc: typeof dcHost }>({
       choice<Act>({ op: "msg", contact: "alex@x", group: false, text: "/remote" }),
       choice<Act>({ op: "msg", contact: "sam@x", group: false, text: "/remote off" }),
       choice<Act>({ op: "msg", contact: "sam@x", group: false, text: "/say hi" }),
-      choice<Act>({ op: "bad_twee", contact: "sam@x" }),
       choice<Act>({ op: "unpair", contact: "sam@x" }, 2),
       choice<Act>({ op: "sync" }),
       choice<Act>({ op: "remove_companion" }),
@@ -312,13 +297,6 @@ export default test<Act, State, { dc: typeof dcHost }>({
       if (!r.group && r.token !== undefined && r.token !== "") {
         w.state.issuedTokens[sent.action.contact] = r.token;
       }
-    }
-    if (sent.action.op === "bad_twee" && r.ok && (r as { stillPaired?: boolean }).stillPaired) {
-      assert(
-        (r.replies ?? []).some((text) => text.includes("Couldn't import")),
-        "bad-twee-replies-with-error",
-        "invalid .twee attachment did not send an error reply",
-      );
     }
     if (sent.action.op === "unpair" && r.unpaired !== undefined) {
       const tok = w.state.issuedTokens[r.unpaired];

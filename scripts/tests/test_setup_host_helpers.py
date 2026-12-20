@@ -45,16 +45,15 @@ class SystemdUnitsTest(unittest.TestCase):
             units = tmp / "units"
             units.mkdir()
             repo = tmp / "repo"
-            (repo / "lark").mkdir(parents=True)
+            (repo / "scripts" / "setup").mkdir(parents=True)
             for name in systemd_units.UNIT_NAMES:
-                (repo / "lark" / name).write_text(
-                    (REPO / "lark" / name).read_text())
+                (repo / "scripts" / "setup" / name).write_text(
+                    (REPO / "scripts" / "setup" / name).read_text())
             data_home = tmp / "data home"
-            edge_bin = tmp / "bin" / "lark-edge"
             node_bin = tmp / "bin" / "node"
             env_file = tmp / "custom.env"
             rendered = systemd_units.render_units(
-                repo, data_home, edge_bin, node_bin, units, env_file)
+                repo, data_home, node_bin, units, env_file)
             self.assertEqual(set(rendered), set(systemd_units.UNIT_NAMES))
             for name, text in rendered.items():
                 self.assertIsNone(re.search(r"@[A-Z_]+@", text), name)
@@ -62,14 +61,11 @@ class SystemdUnitsTest(unittest.TestCase):
                 self.assertEqual((units / name).stat().st_mode & 0o777, 0o644)
                 self.assertIn(f"EnvironmentFile={env_file}", text)
                 self.assertIn(f'Environment="LARK_DATA_DIR={data_home}/lark"', text)
-            brain = rendered["lark-brain.service"]
-            self.assertIn("After=network-online.target lark-edge.service", brain)
-            self.assertIn("Wants=network-online.target lark-edge.service", brain)
-            self.assertIn(f'ExecStart="{node_bin}" "{repo}/brain/src/main.ts"', brain)
-            self.assertIn('Environment="MALLOC_ARENA_MAX=2"', brain)
-            edge = rendered["lark-edge.service"]
-            self.assertIn(f'ExecStart="{edge_bin}"', edge)
-            self.assertIn('Environment="MALLOC_ARENA_MAX=2"', edge)
+            unit = rendered["lark.service"]
+            self.assertIn("After=network-online.target", unit)
+            self.assertIn("Wants=network-online.target", unit)
+            self.assertIn(f'ExecStart="{node_bin}" "{repo}/brain/src/main.ts"', unit)
+            self.assertIn('Environment="MALLOC_ARENA_MAX=2"', unit)
 
 
 if __name__ == "__main__":

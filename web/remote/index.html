@@ -20,6 +20,7 @@
           <h1 id="comp-name">{{NAME}}</h1>
           <span id="live-state" class="state-pill" data-state="offline" role="status" aria-live="polite"><span class="state-dot" aria-hidden="true"></span><span id="live-state-text">Connecting…</span></span>
         </div>
+        <p id="comp-owner" class="owner-subtitle" hidden></p>
         <p id="comp-form">Connecting…</p>
       </div>
     </header>
@@ -28,17 +29,15 @@
 
     <nav class="tabs-bar" role="tablist" aria-label="Remote sections">
       <button type="button" id="tab-status" class="tab-btn" role="tab" data-tab="status" aria-controls="panel-status" aria-selected="true" tabindex="0">Status</button>
-      <button type="button" id="tab-stories" class="tab-btn" role="tab" data-tab="stories" aria-controls="panel-stories" aria-selected="false" tabindex="-1">Stories</button>
+      <button type="button" id="tab-memories" class="tab-btn" role="tab" data-tab="memories" aria-controls="panel-memories" aria-selected="false" tabindex="-1">Memories</button>
       <button type="button" id="tab-history" class="tab-btn" role="tab" data-tab="history" aria-controls="panel-history" aria-selected="false" tabindex="-1">History</button>
-      <button type="button" id="tab-diagnostics" class="tab-btn" role="tab" data-tab="diagnostics" aria-controls="panel-diagnostics" aria-selected="false" tabindex="-1">Diagnostics</button>
       <button type="button" id="tab-settings" class="tab-btn" role="tab" data-tab="settings" aria-controls="panel-settings" aria-selected="false" tabindex="-1">Settings</button>
     </nav>
 
     <main>
       <section id="panel-status" role="tabpanel" aria-labelledby="tab-status"><div id="body-status" class="panel-list"></div></section>
-      <section id="panel-stories" role="tabpanel" aria-labelledby="tab-stories" hidden><div id="body-stories" class="panel-list"></div></section>
+      <section id="panel-memories" role="tabpanel" aria-labelledby="tab-memories" hidden><div id="body-memories" class="panel-list"></div></section>
       <section id="panel-history" role="tabpanel" aria-labelledby="tab-history" hidden><div id="body-history" class="panel-list"></div></section>
-      <section id="panel-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden><div id="body-diagnostics" class="panel-list"></div></section>
       <section id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" hidden><div id="body-settings" class="panel-list"></div></section>
     </main>
   </div>

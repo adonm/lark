@@ -2,7 +2,7 @@
 // transcripts, and path scoping by companion.
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import type { EdgeCaptureDone, EdgeCaptureProgress } from "./edge_client.ts";
+import type { CaptureDoneEvent, CaptureProgressEvent, EdgeApi } from "./edge/types.ts";
 import { RemoteError } from "./remote.ts";
 import { Notifier, errMessage, pad2 } from "./util.ts";
 
@@ -14,14 +14,7 @@ export const CAPTURE_PAGE_SECONDS = 60;
 
 // ---- captures ---------------------------------------------------------------
 
-export interface CaptureEdge {
-  captureStart(terminalId: string, outPath: string, seconds: number): Promise<void>;
-  captureStop?(terminalId: string): Promise<void>;
-  on(name: "capture.done", listener: (event: EdgeCaptureDone) => void): () => void;
-  on(name: "capture.progress", listener: (event: EdgeCaptureProgress) => void): () => void;
-  on(name: "disconnected", listener: () => void): () => void;
-  transcribe?(path: string): Promise<string>;
-}
+type CaptureEdgeApi = Pick<EdgeApi, "captureStart" | "captureStop" | "on" | "transcribeFile">;
 
 export interface CaptureItem {
   name: string;
@@ -64,7 +57,7 @@ interface CaptureDone {
 
 export interface CaptureStoreOptions {
   dir: string;
-  edge: CaptureEdge;
+  edge: CaptureEdgeApi;
   terminalForCompanion: (companionId: string) => string | undefined;
   companionForTerminal: (terminalId: string) => string | undefined;
   now?: () => number;
@@ -135,7 +128,7 @@ function statSize(path: string): number {
 
 export class CaptureStore {
   readonly #dir: string;
-  readonly #edge: CaptureEdge;
+  readonly #edge: CaptureEdgeApi;
   readonly #terminalForCompanion: (companionId: string) => string | undefined;
   readonly #companionForTerminal: (terminalId: string) => string | undefined;
   readonly #now: () => number;
@@ -160,7 +153,6 @@ export class CaptureStore {
     mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
     this.#edge.on("capture.progress", (event) => this.#progress(event));
     this.#edge.on("capture.done", (event) => this.#finish(event));
-    (this.#edge.on as ((name: string, listener: () => void) => () => void))("disconnected", () => this.#abortAll("edge disconnected"));
     this.prune();
   }
 
@@ -182,7 +174,7 @@ export class CaptureStore {
     }
   }
 
-  #progress(event: EdgeCaptureProgress): void {
+  #progress(event: CaptureProgressEvent): void {
     const companionId = this.#companionForTerminal(event.terminal_id);
     if (companionId === undefined) return;
     const job = this.#active.get(companionId);
@@ -194,23 +186,11 @@ export class CaptureStore {
     }
   }
 
-  #abortAll(reason: string): void {
-    if (this.#active.size === 0) return;
-    for (const [companionId, job] of this.#active) {
-      this.#active.delete(companionId);
-      const result = { name: job.name, seconds: 0, path: job.outPath, error: reason };
-      this.#done.set(companionId, { name: job.name, ok: false, at: this.#now(), error: reason });
-      this.#recent.set(companionId, { ...result, at: this.#now() });
-      job.resolve(result);
-    }
-    this.#notify();
-  }
-
-  #finish(event: EdgeCaptureDone): void {
+  #finish(event: CaptureDoneEvent): void {
     const companionId = this.#companionForTerminal(event.terminal_id);
     if (companionId === undefined) return;
     const job = this.#active.get(companionId);
-    if (job === undefined || event.path !== job.outPath) return;
+    if (job === undefined || (event.capture_id !== job.name && event.path !== job.outPath)) return;
     this.#active.delete(companionId);
     const name = basename(event.path).replace(/\.wav$/, "");
     const at = this.#now();
@@ -290,7 +270,7 @@ export class CaptureStore {
     this.#done.delete(companionId);
     this.#recent.delete(companionId);
     try {
-      await this.#edge.captureStart(terminalId, outPath, seconds);
+      this.#edge.captureStart(terminalId, name, outPath, seconds);
     } catch (error) {
       this.#active.delete(companionId);
       throw error;
@@ -321,11 +301,16 @@ export class CaptureStore {
       const timer = setTimeout(() => {
         if (this.#active.get(companionId) === job) {
           this.#active.delete(companionId);
-          void this.#edge.captureStop?.(job.terminalId).catch(() => undefined);
+          try {
+            this.#edge.captureStop(job.terminalId);
+          } catch {
+            // Terminal may already be offline.
+          }
           this.#notify();
         }
         reject(new RemoteError(504, "Capture timed out"));
       }, timeoutMs);
+      timer.unref?.();
       void job.promise.then((result) => {
         clearTimeout(timer);
         this.#recent.delete(companionId);
@@ -375,10 +360,9 @@ export class CaptureStore {
   async transcribe(companionId: string, name: string): Promise<{ name: string; transcript: string }> {
     const path = this.resolvePath(companionId, name);
     if (this.#transcribing.has(name)) throw new RemoteError(409, "This capture is already being transcribed");
-    if (this.#edge.transcribe === undefined) throw new RemoteError(503, "Transcription unavailable");
     this.#transcribing.add(name);
     try {
-      const transcript = (await this.#edge.transcribe(path)).trim();
+      const transcript = (await this.#edge.transcribeFile(path)).trim();
       if (!existsSync(path)) throw new RemoteError(404, "Capture not found");
       writeFileSync(join(this.#dir, `${name}.txt`), `${transcript}\n`, { mode: 0o600 });
       return { name, transcript };

@@ -83,12 +83,30 @@ static void test_tts_carry_across_chunks(void)
     assert(empty.calls == 0);
 }
 
+static void test_tts_audio_id_filtering(void)
+{
+    // Closed stream never matches.
+    assert(!audio_tts_id_matches(false, 42u, 42u));
+    assert(!audio_tts_id_matches(false, 42u, 0u));
+
+    // Open stream matches exact audio_id or wildcard 0, and rejects stale IDs.
+    assert(audio_tts_id_matches(true, 42u, 42u));
+    assert(audio_tts_id_matches(true, 42u, 0u));
+    assert(!audio_tts_id_matches(true, 42u, 41u));
+    assert(!audio_tts_id_matches(true, 42u, 43u));
+
+    // Disjoint edge-internal high-bit namespace works cleanly.
+    assert(audio_tts_id_matches(true, 0x80000001u, 0x80000001u));
+    assert(!audio_tts_id_matches(true, 0x80000001u, 1u));
+}
+
 int main(void)
 {
     test_record_limits_and_read_wait();
     test_fade_and_abort_tail();
     test_mix_fade_chime_and_clamp();
     test_tts_carry_across_chunks();
-    puts("PASS audio record limits, abort tail, fade mixing and TTS carry");
+    test_tts_audio_id_filtering();
+    puts("PASS audio record limits, abort tail, fade mixing, audio_id filter and TTS carry");
     return 0;
 }

@@ -2,6 +2,7 @@
 #include "display_logic.h"
 
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "bsp/display.h"
@@ -39,13 +40,21 @@ static SemaphoreHandle_t drawn, fb_lock;
 static TaskHandle_t painter;
 static _Atomic(TaskHandle_t) touch_handle;
 static atomic_uint inject_tap;
+typedef struct {
+    int64_t rx_us;
+    size_t len;
+    uint32_t link_gen;
+    uint16_t w;
+    uint16_t h;
+    uint16_t rev_lo;
+    uint8_t data[];
+} frame_pkt_t;
+
 static uint16_t *fb, *strip[2];
-static uint8_t *pending_pkt, *work_pkt;
-static size_t pending_len;
-static int64_t pending_rx_us, work_rx_us;
-static bool linked;
+static display_pkt_queue_t pkt_queue;
+static display_state_t disp_state;
+static int64_t work_rx_us;
 static bool first_frame;
-static frame_bounds_t dirty_bounds;
 static atomic_int brightness = BRIGHT;
 static atomic_uint last_activity;
 static atomic_uint shown_rev;
@@ -110,46 +119,48 @@ static void sync_wifi_ps(bool *low_latency, bool want)
 
 static void paint_task(void *arg)
 {
+    (void)arg;
     int applied = BRIGHT;
     bool panel_on = true;
     bool low_latency = false;
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
         xSemaphoreTake(fb_lock, portMAX_DELAY);
-        size_t wlen = 0;
-        if (linked && pending_len > 0) {
-            uint8_t *tmp = work_pkt;
-            work_pkt = pending_pkt;
-            pending_pkt = tmp;
-            wlen = pending_len;
-            pending_len = 0;
-            work_rx_us = pending_rx_us;
-            pending_rx_us = 0;
-        }
+        bool has_queued = disp_state.linked && pkt_queue.count > 0;
         xSemaphoreGive(fb_lock);
-        if (wlen > 0) {
+        if (has_queued) {
+            ulTaskNotifyTake(pdTRUE, 0);
+        } else {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
+        }
+        for (size_t drained = 0; drained < DISPLAY_PKT_QUEUE_CAP; ++drained) {
+            xSemaphoreTake(fb_lock, portMAX_DELAY);
+            frame_pkt_t *pkt = disp_state.linked ? (frame_pkt_t *)display_pkt_queue_pop(&pkt_queue) : NULL;
+            xSemaphoreGive(fb_lock);
+            if (!pkt) break;
             frame_decoded_t decoded;
-            if (frame_decode(work_pkt, wlen, &decoded)) {
+            if (frame_decode(pkt->data, pkt->len, &decoded)) {
                 taskYIELD();
                 xSemaphoreTake(fb_lock, portMAX_DELAY);
-                if (linked) {
+                if (display_state_note_frame(&disp_state, pkt->link_gen, decoded.rect.rev_lo)) {
                     frame_commit(fb, &decoded);
-                    frame_union(&dirty_bounds, decoded.rect);
+                    frame_union(&disp_state.dirty_bounds, decoded.rect);
+                    work_rx_us = pkt->rx_us;
                     atomic_store_explicit(&telemetry_io.last_frame_rev, decoded.rect.rev_lo, memory_order_relaxed);
                     if (first_frame) {
                         first_frame = false;
-                        ESP_LOGI(TAG, "Applied edge frame 0x03 %ux%u (codec %u)", decoded.rect.w, decoded.rect.h, work_pkt[9]);
+                        ESP_LOGI(TAG, "Applied edge frame %ux%u (codec %u)", decoded.rect.w, decoded.rect.h, pkt->data[10]);
                     }
                 }
                 xSemaphoreGive(fb_lock);
             } else {
                 ESP_LOGD(TAG, "Ignored invalid display frame");
             }
+            free(pkt);
             taskYIELD();
         }
         xSemaphoreTake(fb_lock, portMAX_DELAY);
         if (!display_level_is_sleeping(atomic_load(&brightness)) &&
-            display_idle_dimmed(BOARD_HAS_BATTERY, linked, media_is_busy(),
+            display_idle_dimmed(BOARD_HAS_BATTERY, disp_state.linked, media_is_busy(),
                                 now_ms(), atomic_load(&last_activity), DISPLAY_IDLE_DIM_MS)) {
             atomic_store(&brightness, DIM);
         }
@@ -163,18 +174,20 @@ static void paint_task(void *arg)
             sync_wifi_ps(&low_latency, false);
             continue;
         }
-        frame_bounds_t area = dirty_bounds;
-        unsigned rev = atomic_load_explicit(&telemetry_io.last_frame_rev, memory_order_relaxed);
-        dirty_bounds = (frame_bounds_t){ 0 };
+        display_blit_plan_t plan = display_state_take_blit(&disp_state);
+        int64_t flush_rx_us = work_rx_us;
+        if (plan.area.x0 < plan.area.x1) work_rx_us = 0;
         xSemaphoreGive(fb_lock);
-        if (area.x0 < area.x1 && blit(area) == ESP_OK) {
-            if (work_rx_us) {
+        if (plan.area.x0 < plan.area.x1 && blit(plan.area) == ESP_OK) {
+            if (flush_rx_us) {
                 atomic_store_explicit(&telemetry_io.frame_flush_us,
-                                      (unsigned)(esp_timer_get_time() - work_rx_us), memory_order_relaxed);
-                work_rx_us = 0;
+                                      (unsigned)(esp_timer_get_time() - flush_rx_us), memory_order_relaxed);
             }
             xSemaphoreTake(fb_lock, portMAX_DELAY);
-            if (linked && dirty_bounds.x0 == dirty_bounds.x1) atomic_store(&shown_rev, rev);
+            uint16_t published_rev = 0;
+            if (display_state_finish_blit(&disp_state, plan, &published_rev)) {
+                atomic_store(&shown_rev, published_rev);
+            }
             xSemaphoreGive(fb_lock);
         }
         if (!panel_on && esp_lcd_panel_disp_on_off(panel, true) == ESP_OK) {
@@ -188,28 +201,67 @@ static void paint_task(void *arg)
 void display_set_link(bool connected)
 {
     xSemaphoreTake(fb_lock, portMAX_DELAY);
-    linked = connected;
+    display_state_set_link(&disp_state, connected);
     first_frame = connected;
-    pending_len = 0;
+    display_pkt_queue_clear(&pkt_queue, free);
+    work_rx_us = 0;
     atomic_store(&shown_rev, 0);
     atomic_store(&last_activity, now_ms());
     if (!connected) {
         gfx_offline(fb);
-        dirty_bounds = (frame_bounds_t){ 0, 0, FRAME_WIDTH, FRAME_HEIGHT };
     }
     xSemaphoreGive(fb_lock);
     if (!connected) xTaskNotifyGive(painter);
 }
 
+static uint16_t frame_le16(const uint8_t *p)
+{
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static frame_pkt_t *alloc_frame_pkt(const uint8_t *data, size_t len, uint16_t w, uint16_t h,
+                                    uint16_t rev_lo, int64_t rx_us)
+{
+    frame_pkt_t *pkt = heap_caps_malloc(sizeof(*pkt) + len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!pkt) {
+        pkt = heap_caps_malloc(sizeof(*pkt) + len, MALLOC_CAP_8BIT);
+    }
+    if (!pkt) return NULL;
+    pkt->rx_us = rx_us;
+    pkt->len = len;
+    pkt->link_gen = 0;
+    pkt->w = w;
+    pkt->h = h;
+    pkt->rev_lo = rev_lo;
+    memcpy(pkt->data, data, len);
+    return pkt;
+}
+
 bool display_apply_frame(const uint8_t *data, size_t len)
 {
-    if (!data || len < FRAME_HEADER_SIZE || len > FRAME_PACKET_CAP || data[0] != 0x03) return false;
+    if (!data || len < FRAME_HEADER_SIZE || len > FRAME_PACKET_CAP ||
+        (data[10] != LARK_CODEC_RAW && data[10] != LARK_CODEC_LZ4)) {
+        return false;
+    }
+    uint16_t x = frame_le16(data + 0);
+    uint16_t y = frame_le16(data + 2);
+    uint16_t w = frame_le16(data + 4);
+    uint16_t h = frame_le16(data + 6);
+    uint16_t rev_lo = frame_le16(data + 8);
+    if (!w || !h || (uint32_t)x + w > FRAME_WIDTH || (uint32_t)y + h > FRAME_HEIGHT) {
+        return false;
+    }
+    bool full_screen = (w == FRAME_WIDTH && h == FRAME_HEIGHT);
+    frame_pkt_t *pkt = alloc_frame_pkt(data, len, w, h, rev_lo, esp_timer_get_time());
+    if (!pkt) return false;
+
     xSemaphoreTake(fb_lock, portMAX_DELAY);
-    bool applied = linked;
-    if (applied) {
-        memcpy(pending_pkt, data, len);
-        pending_len = len;
-        pending_rx_us = esp_timer_get_time();
+    bool applied = false;
+    if (disp_state.linked) {
+        pkt->link_gen = disp_state.link_gen;
+        applied = display_pkt_queue_push(&pkt_queue, pkt, full_screen, free);
+    } else {
+        free(pkt);
     }
     xSemaphoreGive(fb_lock);
     if (applied) {
@@ -282,9 +334,7 @@ static void dispatch_touch(touch_event_t ev, uint16_t *press_rev)
 {
     switch (ev.kind) {
     case TOUCH_PRESS: *press_rev = atomic_load(&shown_rev); display_wake(); break;
-    case TOUCH_TAP: net_client_pointer(LARK_PTR_TAP, ev.x, ev.y, *press_rev); break;
-    case TOUCH_DRAG: net_client_pointer(LARK_PTR_DRAG, ev.x, ev.y, atomic_load(&shown_rev)); break;
-    case TOUCH_UP: net_client_pointer(LARK_PTR_UP, ev.x, ev.y, atomic_load(&shown_rev)); break;
+    case TOUCH_TAP: net_client_tap(ev.x, ev.y, *press_rev); break;
     case TOUCH_NONE: break;
     }
 }
@@ -303,10 +353,10 @@ static void touch_task(void *arg)
         uint32_t inj = atomic_exchange_explicit(&inject_tap, 0, memory_order_acq_rel);
         if (inj & (1u << 31)) {
             dispatch_touch(touch_gesture_update(&gesture, true, (uint16_t)((inj >> 16) & 0x7fff),
-                                                (uint16_t)(inj & 0xffff), now_ms()), &press_rev);
+                                                (uint16_t)(inj & 0xffff)), &press_rev);
             vTaskDelay(pdMS_TO_TICKS(30));
             for (int r = 0; r < 2; ++r) {
-                dispatch_touch(touch_gesture_update(&gesture, false, 0, 0, now_ms()), &press_rev);
+                dispatch_touch(touch_gesture_update(&gesture, false, 0, 0), &press_rev);
             }
             continue;
         }
@@ -315,20 +365,18 @@ static void touch_task(void *arg)
         if (esp_lcd_touch_read_data(touch) != ESP_OK ||
             esp_lcd_touch_get_data(touch, &p, &count, 1) != ESP_OK) continue;
         bool pressed = count && p.x < FRAME_WIDTH && p.y < FRAME_HEIGHT;
-        dispatch_touch(touch_gesture_update(&gesture, pressed, p.x, p.y, now_ms()), &press_rev);
+        dispatch_touch(touch_gesture_update(&gesture, pressed, p.x, p.y), &press_rev);
     }
 }
 
 esp_err_t display_init(void)
 {
     fb = heap_caps_malloc(FRAME_PIXELS * sizeof(*fb), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    pending_pkt = heap_caps_malloc(FRAME_PACKET_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    work_pkt = heap_caps_malloc(FRAME_PACKET_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     strip[0] = heap_caps_malloc(STRIP_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
     strip[1] = heap_caps_malloc(STRIP_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
     drawn = xSemaphoreCreateBinary();
     fb_lock = xSemaphoreCreateMutex();
-    ESP_RETURN_ON_FALSE(fb && pending_pkt && work_pkt && strip[0] && strip[1] && drawn && fb_lock, ESP_ERR_NO_MEM, TAG, "Display buffers");
+    ESP_RETURN_ON_FALSE(fb && strip[0] && strip[1] && drawn && fb_lock, ESP_ERR_NO_MEM, TAG, "Display buffers");
     bsp_display_config_t config = { .max_transfer_sz = STRIP_BYTES };
     esp_lcd_panel_io_handle_t io;
     ESP_RETURN_ON_ERROR(bsp_display_new(&config, &panel, &io), TAG, "Init LCD");

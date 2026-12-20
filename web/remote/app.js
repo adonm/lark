@@ -10,7 +10,7 @@
     history.replaceState(null, "", location.pathname + (rest ? "?" + rest : "") + location.hash);
   }
   const supportsUntilFound = "onbeforematch" in HTMLElement.prototype;
-  const tabs = ["status", "stories", "history", "diagnostics", "settings"];
+  const tabs = ["status", "memories", "history", "settings"];
   const stateLabels = { idle: "Idle", recording: "Recording", thinking: "Thinking", speaking: "Speaking", sleeping: "Sleeping", offline: "Offline" };
   const chanLabels = { in_person: "In person", deltachat: "Delta Chat" };
   const HISTORY_CHANNELS = [
@@ -18,7 +18,8 @@
     { value: "deltachat", label: "My Delta Chat" },
   ];
 
-  let state = { companion: {}, terminals: [], stories: [], voices: [], household: [], models: null };
+  let state = { companion: {}, terminals: [], timers: [], memories: [], voices: [], household: [], models: null };
+  let intercomTarget = "";
   let hist = { loaded: false, loading: false, channel: "all", q: "", items: [], has_more: false, next_cursor: null, seq: 0 };
   let cap = { loaded: false, loading: false, items: [], seq: 0, duration: 60, active: null, event: null };
   let bannerTimer = null, bannerPersistent = false, reconnecting = false;
@@ -70,10 +71,28 @@
       : "";
   }
 
+  function fmtDuration(seconds) {
+    const s = Math.max(0, Math.round(Number(seconds) || 0));
+    if (s < 60) return `${s}s`;
+    const mins = Math.floor(s / 60);
+    const rem = s % 60;
+    if (mins < 60) return rem ? `${mins}m ${rem}s` : `${mins}m`;
+    const hrs = Math.floor(mins / 60);
+    const mRem = mins % 60;
+    return mRem ? `${hrs}h ${mRem}m` : `${hrs}h`;
+  }
+
+  function fmtMemoryValue(value) {
+    if (typeof value === "string") return value;
+    try { return JSON.stringify(value); } catch { return String(value); }
+  }
+
   function makeStatusCard(extraClass) {
     return el("article", { class: extraClass ? `row-card ${extraClass}` : "row-card" }, [
-      el("div", { class: "row-info" }, [el("div", { class: "row-title" }), el("div", { class: "row-sub" })]),
-      el("span", { class: "state-pill" }, [el("span", { class: "state-dot", "aria-hidden": "true" }), el("span")]),
+      el("div", { class: "row-head" }, [
+        el("div", { class: "row-info" }, [el("div", { class: "row-title" }), el("div", { class: "row-sub" })]),
+        el("span", { class: "state-pill" }, [el("span", { class: "state-dot", "aria-hidden": "true" }), el("span")]),
+      ]),
     ]);
   }
 
@@ -171,18 +190,17 @@
   }
 
   function applyState(prev, next) {
-    if (!next) return prev || { companion: {}, terminals: [], stories: [], voices: [] };
+    if (!next) return prev || { companion: {}, terminals: [], timers: [], memories: [], voices: [], household: [], models: null };
     const oldComp = (prev && prev.companion) || {};
     const companion = Object.assign({}, oldComp, next.companion || {});
-    // The portrait URL is compact and stable until the portrait generation
-    // changes; keep the last one when a state push omits it.
     if (!(next.companion && next.companion.portraitUrl) && oldComp.portraitUrl) {
       companion.portraitUrl = oldComp.portraitUrl;
     }
     return {
       companion,
       terminals: Array.isArray(next.terminals) ? next.terminals : [],
-      stories: Array.isArray(next.stories) ? next.stories : [],
+      timers: Array.isArray(next.timers) ? next.timers : [],
+      memories: Array.isArray(next.memories) ? next.memories : [],
       voices: Array.isArray(next.voices) ? next.voices : [],
       household: Array.isArray(next.household) ? next.household : (prev && prev.household) || [],
       models: next.models !== undefined ? next.models : (prev && prev.models) || null,
@@ -198,6 +216,7 @@
   }
 
   function mediaURL(path) {
+    if (String(path).startsWith("data:")) return path;
     const url = new URL(path, location.origin);
     url.searchParams.set("token", token);
     return url.pathname + url.search;
@@ -230,8 +249,6 @@
     return node;
   }
 
-  // One pending/banner lifecycle for every remote action. Pending state is
-  // tracked per control so concurrent actions do not clobber one another.
   async function runCommand(path, body, pendingMsg, btn, options) {
     const opts = options || {};
     if (btn) {
@@ -258,8 +275,17 @@
   function renderHeader() {
     const c = state.companion || {};
     const name = c.name || "Lark";
+    const owner = (c.owner_name || "").trim();
     document.title = name;
     document.getElementById("comp-name").textContent = name;
+    const ownerEl = document.getElementById("comp-owner");
+    if (owner) {
+      ownerEl.textContent = `${owner}'s companion`;
+      ownerEl.hidden = false;
+    } else {
+      ownerEl.textContent = "";
+      ownerEl.hidden = true;
+    }
     document.getElementById("comp-form").textContent = c.form || "Waiting for status…";
     const live = c.live_state || (hasOnlineTerminal() ? "idle" : "offline");
     document.getElementById("live-state").dataset.state = live;
@@ -274,7 +300,8 @@
         img = el("img", { class: "portrait", alt: name + " portrait" });
         wrap.appendChild(img);
       }
-      if (img.getAttribute("src") !== portrait) img.src = portrait;
+      const portraitSrc = mediaURL(portrait);
+      if (img.getAttribute("src") !== portraitSrc) img.src = portraitSrc;
       img.alt = name + " portrait";
       wrap.removeAttribute("aria-hidden");
     } else if (img) {
@@ -296,49 +323,153 @@
     }
   }
 
+  function intercomTargets() {
+    const rooms = Array.isArray(state.household) && state.household.length
+      ? state.household
+      : state.companion.id
+        ? [{ companion_id: state.companion.id, name: state.companion.name || state.companion.id, owner_name: state.companion.owner_name || "", online: hasOnlineTerminal() }]
+        : [];
+    const list = rooms.map((r) => {
+      const owner = (r.owner_name || "").trim();
+      const base = owner ? `${owner} (${r.name || r.companion_id})` : (r.name || r.companion_id);
+      return {
+        value: r.companion_id,
+        label: base,
+        online: !!r.online,
+      };
+    });
+    if (rooms.length > 1) {
+      list.push({
+        value: "all",
+        label: "All rooms",
+        online: rooms.some((r) => r.online),
+      });
+    }
+    return list;
+  }
+
   function renderStatus() {
     const root = document.getElementById("body-status");
     const online = hasOnlineTerminal();
-    const quick = ensure(root, "section.status-quick", () => {
-      const sayInput = el("input", { id: "say-input", name: "text", type: "text", placeholder: "Say something aloud…", maxlength: 500 });
-      const submitSpeech = (endpoint, pendingMsg, btn) => {
-        const text = sayInput.value.trim();
-        if (!text || btn.disabled) return;
-        runCommand(endpoint, { text }, pendingMsg, btn, { disable: true, after: () => { sayInput.value = ""; } });
-      };
-      const sayBtn = el("button", { type: "submit", text: "Say" });
-      const broadcastBtn = el("button", {
-        type: "button",
-        class: "btn-compact btn-ghost broadcast-btn",
-        text: "All rooms",
-        onclick: () => submitSpeech("broadcast", "Announcing to all rooms…", broadcastBtn),
-      });
-      const sayForm = el("form", { class: "inline-form", "aria-labelledby": "quick-actions-heading", onsubmit: (e) => {
-        e.preventDefault();
-        submitSpeech("say", "Speaking on device…", sayBtn);
-      } }, [el("label", { for: "say-input", class: "visually-hidden", text: "Words to say aloud" }), sayInput, sayBtn, broadcastBtn]);
-      const quick = el("section", { class: "card-box status-quick" }, [
-        el("div", { id: "quick-actions-heading", class: "row-title", text: "Quick actions" }), sayForm,
+    const intercomCard = ensure(root, "section.intercom-card", () => {
+      const targetGroup = el("div", { id: "intercom-targets", class: "pill-group", role: "group", "aria-label": "Intercom recipient" });
+      const msgInput = el("input", { id: "intercom-input", name: "text", type: "text", placeholder: "Send a message over intercom…", maxlength: 500 });
+      const sendBtn = el("button", { type: "submit", class: "intercom-send", text: "Send" });
+      const intercomForm = el("form", {
+        class: "inline-form",
+        "aria-labelledby": "intercom-heading",
+        onsubmit: (e) => {
+          e.preventDefault();
+          const text = msgInput.value.trim();
+          if (!text || sendBtn.disabled) return;
+          const target = intercomTarget || state.companion.id || "all";
+          const pendingLabel = target === "all" ? "Announcing to all rooms…" : "Sending intercom…";
+          runCommand("intercom", { to: target, text }, pendingLabel, sendBtn, {
+            disable: true,
+            after: () => { msgInput.value = ""; },
+          });
+        },
+      }, [
+        el("label", { for: "intercom-input", class: "visually-hidden", text: "Intercom message" }),
+        msgInput,
+        sendBtn,
+      ]);
+      const card = el("section", { class: "card-box intercom-card" }, [
+        el("h2", { id: "intercom-heading", class: "card-heading", text: "Intercom" }),
+        targetGroup,
+        intercomForm,
         el("div", { id: "status-offline", class: "row-sub", hidden: "", text: "No device is online right now." }),
         el("div", { id: "volume-rows", class: "volume-rows" }),
       ]);
+
+      const timerLabel = el("input", { id: "timer-label", name: "label", type: "text", placeholder: "Pasta, bedtime…", maxlength: 60 });
+      const timerMins = el("input", { id: "timer-minutes", name: "minutes", type: "number", min: 1, max: 1440, step: 1, inputmode: "numeric", value: "5" });
+      const timerAddBtn = el("button", { type: "submit", class: "btn-compact timer-add", text: "Add timer" });
+      const timerForm = el("form", {
+        class: "timer-form",
+        "aria-labelledby": "timers-heading",
+        onsubmit: (e) => {
+          e.preventDefault();
+          if (timerAddBtn.disabled) return;
+          const minutes = Number(timerMins.value);
+          if (!Number.isFinite(minutes) || minutes <= 0) {
+            showBanner("Enter a positive number of minutes.", "error");
+            return;
+          }
+          const label = timerLabel.value.trim();
+          const payload = { in_seconds: Math.round(minutes * 60) };
+          if (label) payload.label = label;
+          runCommand("timers", payload, "Setting timer…", timerAddBtn, {
+            disable: true,
+            after: () => { timerLabel.value = ""; },
+          });
+        },
+      }, [
+        el("div", { class: "timer-fields" }, [
+          el("div", { class: "field-group" }, [
+            el("label", { for: "timer-label", class: "field-label", text: "Label" }),
+            timerLabel,
+          ]),
+          el("div", { class: "field-group" }, [
+            el("label", { for: "timer-minutes", class: "field-label", text: "Minutes" }),
+            timerMins,
+          ]),
+        ]),
+        timerAddBtn,
+      ]);
+      const timersCard = el("section", { class: "card-box timers-card" }, [
+        el("h2", { id: "timers-heading", class: "card-heading", text: "Timers" }),
+        el("ul", { id: "timer-list", class: "item-list" }),
+        timerForm,
+      ]);
+
       root.append(
-        quick,
+        card,
+        timersCard,
         el("p", { class: "section-label", text: "Devices" }),
         el("div", { id: "device-list", class: "panel-list" }),
         el("p", { id: "household-label", class: "section-label", hidden: "", text: "Household" }),
         el("div", { id: "household-list", class: "panel-list", hidden: "" }),
       );
-      return quick;
+      return card;
     });
-    const sayBtn = quick.querySelector('button[type="submit"]');
-    sayBtn.disabled = !online || isPending(sayBtn);
-    const broadcastBtn = quick.querySelector(".broadcast-btn");
-    const anyRoomOnline = online || (Array.isArray(state.household) && state.household.some((r) => r.online));
-    broadcastBtn.disabled = !anyRoomOnline || isPending(broadcastBtn);
-    broadcastBtn.hidden = !(Array.isArray(state.household) && state.household.length > 1);
-    quick.querySelector("#status-offline").hidden = online;
-    const volumes = quick.querySelector("#volume-rows");
+
+    const targets = intercomTargets();
+    if (!targets.some((t) => t.value === intercomTarget)) {
+      intercomTarget = targets.some((t) => t.value === state.companion.id)
+        ? state.companion.id
+        : (targets[0] ? targets[0].value : "all");
+    }
+    const targetGroup = intercomCard.querySelector("#intercom-targets");
+    const targetKeys = new Set(targets.map((t) => t.value));
+    prune(targetGroup, ".pill-btn", targetKeys);
+    for (const t of targets) {
+      const btn = keyed(targetGroup, ".pill-btn", t.value, () => {
+        const b = el("button", {
+          type: "button",
+          class: "pill-btn",
+          "aria-pressed": "false",
+          onclick: () => { intercomTarget = t.value; renderStatus(); },
+        });
+        b.dataset.value = t.value;
+        return b;
+      });
+      btn.textContent = t.label;
+      btn.setAttribute("aria-pressed", t.value === intercomTarget ? "true" : "false");
+    }
+    const selectedTarget = targets.find((t) => t.value === intercomTarget);
+    const targetOnline = selectedTarget ? selectedTarget.online : online;
+    const sendBtn = intercomCard.querySelector(".intercom-send");
+    sendBtn.disabled = !targetOnline || isPending(sendBtn);
+    const offlineNotice = intercomCard.querySelector("#status-offline");
+    offlineNotice.hidden = targetOnline;
+    if (!targetOnline) {
+      offlineNotice.textContent = selectedTarget && selectedTarget.value !== "all"
+        ? `${selectedTarget.label} is offline right now.`
+        : "No device is online right now.";
+    }
+
+    const volumes = intercomCard.querySelector("#volume-rows");
     const terminalKeys = new Set(state.terminals.map((t) => t.id));
     prune(volumes, ".volume-row", terminalKeys);
     for (const t of state.terminals) {
@@ -358,6 +489,48 @@
       if (document.activeElement !== slider && !isPending(slider)) slider.value = t.volume ?? 60;
       if (valLabel) valLabel.textContent = `${slider.value}%`;
     }
+
+    const timerList = root.querySelector("#timer-list");
+    const timerKeys = new Set(state.timers.map((t) => t.id));
+    prune(timerList, "li.timer-row", timerKeys);
+    timerList.querySelector(".empty-item")?.remove();
+    if (!state.timers.length) {
+      timerList.appendChild(el("li", { class: "empty-item" }, [el("p", { class: "empty", text: "No active timers." })]));
+    } else {
+      for (const tm of state.timers) {
+        const li = keyed(timerList, "li.timer-row", tm.id, () => {
+          const cancelBtn = el("button", {
+            type: "button",
+            class: "btn-compact btn-ghost timer-cancel",
+            text: "Cancel",
+          });
+          bindTwoTapConfirm(cancelBtn, "Cancel", "Tap again to cancel", () => {
+            runCommand("timers/" + encodeURIComponent(tm.id), undefined, "Cancelling timer…", cancelBtn, {
+              method: "DELETE",
+              disable: true,
+            });
+          });
+          return el("li", { class: "timer-row" }, [
+            el("div", { class: "row-head" }, [
+              el("div", { class: "row-info" }, [el("div", { class: "row-title" }), el("div", { class: "row-sub" })]),
+              cancelBtn,
+            ]),
+          ]);
+        });
+        const label = tm.label || "Timer";
+        li.querySelector(".row-title").textContent = label;
+        const meta = [
+          tm.fire_at_local || "",
+          typeof tm.remaining_s === "number" ? `in ${fmtDuration(tm.remaining_s)}` : "",
+          tm.recur ? `repeats ${tm.recur}` : "",
+        ].filter(Boolean);
+        li.querySelector(".row-sub").textContent = meta.join(" · ");
+        const cancelBtn = li.querySelector(".timer-cancel");
+        cancelBtn.setAttribute("aria-label", `Cancel timer ${label}`);
+        cancelBtn.disabled = isPending(cancelBtn);
+      }
+    }
+
     const list = root.querySelector("#device-list");
     prune(list, ".row-card", terminalKeys);
     if (!state.terminals.length) {
@@ -373,6 +546,7 @@
         pill.lastElementChild.textContent = t.online ? "Ready" : "Away";
       }
     }
+
     const rooms = Array.isArray(state.household) ? state.household : [];
     const hhLabel = root.querySelector("#household-label");
     const hhList = root.querySelector("#household-list");
@@ -385,7 +559,19 @@
       for (const r of rooms) {
         const row = keyed(hhList, ".household-row", r.companion_id, () => makeStatusCard("household-row"));
         const meta = [typeof r.volume === "number" ? `Vol ${r.volume}%` : "", fmtBattery(r)].filter(Boolean);
-        row.querySelector(".row-title").textContent = r.name || r.companion_id;
+        const titleNode = row.querySelector(".row-title");
+        titleNode.textContent = r.name || r.companion_id;
+        const owner = (r.owner_name || "").trim();
+        let badge = row.querySelector(".owner-badge");
+        if (owner) {
+          if (!badge) {
+            badge = el("span", { class: "owner-badge" });
+            row.querySelector(".row-info").insertBefore(badge, row.querySelector(".row-sub"));
+          }
+          badge.textContent = owner;
+        } else if (badge) {
+          badge.remove();
+        }
         row.querySelector(".row-sub").textContent = meta.join(" · ") || (r.online ? "Online" : "Offline");
         const rPill = row.querySelector(".state-pill");
         const st = r.live_state || (r.online ? "idle" : "offline");
@@ -395,57 +581,127 @@
     }
   }
 
-  function renderStories() {
-    const root = document.getElementById("body-stories");
-    const online = hasOnlineTerminal();
-    const list = ensure(root, ".panel-list.stories", () => {
-      const hint = el("p", { id: "stories-offline", class: "row-sub", hidden: "", text: "No device is online right now." });
-      const list = el("div", { class: "panel-list stories" });
-      root.append(hint, list);
-      return list;
+  function renderMemories() {
+    const root = document.getElementById("body-memories");
+    const editor = ensure(root, "section.memory-editor", () => {
+      const scopeSel = el("select", { id: "memory-scope", name: "scope" }, [
+        el("option", { value: "companion", text: "This companion" }),
+        el("option", { value: "shared", text: "Shared household" }),
+      ]);
+      const keyInput = el("input", {
+        id: "memory-key",
+        name: "key",
+        type: "text",
+        placeholder: "favorite_color",
+        autocomplete: "off",
+        autocorrect: "off",
+        autocapitalize: "none",
+        spellcheck: "false",
+        maxlength: 128,
+      });
+      const valInput = el("input", {
+        id: "memory-value",
+        name: "value",
+        type: "text",
+        placeholder: "Green",
+        maxlength: 1000,
+      });
+      const saveBtn = el("button", { type: "submit", class: "btn-compact memory-save", text: "Save memory" });
+      const form = el("form", {
+        class: "memory-form",
+        "aria-labelledby": "memory-form-heading",
+        onsubmit: (e) => {
+          e.preventDefault();
+          if (saveBtn.disabled) return;
+          const key = keyInput.value.trim();
+          const rawVal = valInput.value.trim();
+          if (!key || !rawVal) {
+            showBanner("Enter both a key and a value.", "error");
+            return;
+          }
+          const scope = scopeSel.value === "shared" ? "shared" : `companion:${state.companion.id || ""}`;
+          runCommand("memories", { scope, key, value: rawVal }, "Saving memory…", saveBtn, {
+            disable: true,
+            after: () => {
+              keyInput.value = "";
+              valInput.value = "";
+            },
+          });
+        },
+      }, [
+        el("div", { class: "field-group" }, [
+          el("label", { for: "memory-scope", class: "field-label", text: "Scope" }),
+          scopeSel,
+        ]),
+        el("div", { class: "field-group" }, [
+          el("label", { for: "memory-key", class: "field-label", text: "Key" }),
+          keyInput,
+        ]),
+        el("div", { class: "field-group" }, [
+          el("label", { for: "memory-value", class: "field-label", text: "Value" }),
+          valInput,
+        ]),
+        saveBtn,
+      ]);
+      const card = el("section", { class: "card-box memory-editor" }, [
+        el("h2", { id: "memory-form-heading", class: "card-heading", text: "Save a memory" }),
+        form,
+      ]);
+      root.append(
+        card,
+        el("p", { class: "section-label", text: "Saved memories" }),
+        el("ul", { id: "memory-list", class: "item-list" }),
+      );
+      return card;
     });
-    root.querySelector("#stories-offline").hidden = online;
-    const keys = new Set(state.stories.map((s) => s.name));
-    prune(list, "article.story-card", keys);
-    list.querySelector(".empty")?.remove();
-    if (!state.stories.length) {
-      list.appendChild(el("p", { class: "empty", text: "No stories saved yet." }));
+
+    const list = root.querySelector("#memory-list");
+    const keys = new Set(state.memories.map((m) => `${m.scope}/${m.key}`));
+    prune(list, "li.memory-row", keys);
+    list.querySelector(".empty-item")?.remove();
+    if (!state.memories.length) {
+      list.appendChild(el("li", { class: "empty-item" }, [el("p", { class: "empty", text: "No memories saved yet." })]));
       return;
     }
-    for (const s of state.stories) {
-      const card = keyed(list, "article.story-card", s.name, () => {
-        const openBtn = el("button", { type: "button", class: "btn-compact story-open", onclick: () => runCommand("story/open", { story: s.name }, `Opening ${s.title || s.name}…`, openBtn, { disable: true }) });
-        const readBtn = el("button", { type: "button", class: "btn-compact btn-ghost story-read", text: "Read aloud", onclick: () => runCommand("story/open", { story: s.name, read_aloud: true }, `Reading ${s.title || s.name}…`, readBtn, { disable: true }) });
-        return el("article", { class: "card-box story-card" }, [
-          el("div", { class: "row-info" }, [el("div", { class: "row-title" }), el("div", { class: "row-sub" })]),
-          el("progress", { class: "story-bar", max: 100 }),
-          el("div", { class: "btn-row" }, [openBtn, readBtn]),
+    for (const m of state.memories) {
+      const rowKey = `${m.scope}/${m.key}`;
+      const li = keyed(list, "li.memory-row", rowKey, () => {
+        const editBtn = el("button", { type: "button", class: "btn-compact btn-ghost memory-edit", text: "Edit" });
+        const delBtn = el("button", { type: "button", class: "btn-compact btn-ghost memory-delete", text: "Delete" });
+        return el("li", { class: "memory-row" }, [
+          el("div", { class: "row-head" }, [
+            el("div", { class: "row-title" }),
+            el("span", { class: "scope-badge" }),
+          ]),
+          el("div", { class: "memory-val" }),
+          el("div", { class: "btn-row" }, [editBtn, delBtn]),
         ]);
       });
-      const pct = Number(s.progress || 0);
-      const status = pct >= 100 ? "Finished" : pct > 0 ? `In progress · ${pct}%` : "Not started";
-      const title = s.title || s.name;
-      card.querySelector(".row-title").textContent = title;
-      card.querySelector(".row-sub").textContent = `${s.passages ? s.passages + " passages · " : ""}${status}`;
-      const bar = card.querySelector("progress");
-      bar.value = pct;
-      bar.setAttribute("aria-label", `${title} progress: ${pct}%`);
-      const openBtn = card.querySelector(".story-open");
-      openBtn.textContent = pct > 0 ? "Continue on device" : "Open on device";
-      openBtn.disabled = !online || isPending(openBtn);
-      const readBtn = card.querySelector(".story-read");
-      readBtn.disabled = !online || isPending(readBtn);
-      let resetBtn = card.querySelector(".story-reset");
-      if (pct > 0 && !resetBtn) {
-        resetBtn = el("button", { type: "button", class: "btn-compact btn-ghost story-reset", text: "Start over" });
-        bindTwoTapConfirm(resetBtn, "Start over", "Tap again to start over", () =>
-          runCommand("story/restart", { story: s.name }, `Starting ${title} over…`, resetBtn, { disable: true }));
-        card.querySelector(".btn-row").appendChild(resetBtn);
-      } else if (pct === 0 && resetBtn) {
-        resetBtn.remove();
-        resetBtn = null;
+      const valText = fmtMemoryValue(m.value);
+      li.querySelector(".row-title").textContent = m.key;
+      li.querySelector(".scope-badge").textContent = m.scope === "shared" ? "Shared" : (state.companion.name || "Companion");
+      li.querySelector(".memory-val").textContent = valText;
+
+      const editBtn = li.querySelector(".memory-edit");
+      editBtn.setAttribute("aria-label", `Edit memory ${m.key}`);
+      editBtn.onclick = () => {
+        editor.querySelector("#memory-scope").value = m.scope === "shared" ? "shared" : "companion";
+        editor.querySelector("#memory-key").value = m.key;
+        const valInput = editor.querySelector("#memory-value");
+        valInput.value = valText;
+        valInput.focus();
+      };
+
+      const delBtn = li.querySelector(".memory-delete");
+      delBtn.setAttribute("aria-label", `Delete memory ${m.key}`);
+      delBtn.disabled = isPending(delBtn);
+      if (!delBtn.dataset.bound) {
+        delBtn.dataset.bound = "true";
+        bindTwoTapConfirm(delBtn, "Delete", "Tap again to delete", () => {
+          const path = "memories/" + encodeURIComponent(m.scope) + "/" + encodeURIComponent(m.key);
+          runCommand(path, undefined, "Deleting memory…", delBtn, { method: "DELETE", disable: true });
+        });
       }
-      if (resetBtn) resetBtn.disabled = !online || isPending(resetBtn);
     }
   }
 
@@ -470,13 +726,19 @@
     const root = document.getElementById("body-history");
     const controls = ensure(root, "section.hist-controls", () => {
       const chips = pillGroup("Filter by channel", HISTORY_CHANNELS, (ch) => { hist.channel = ch; loadHistory(false); });
-      const qInput = el("input", { id: "hist-search", type: "search", placeholder: "Search history…", maxlength: 100 });
-      const searchForm = el("form", { class: "inline-form", onsubmit: (e) => { e.preventDefault(); hist.q = qInput.value.trim(); loadHistory(false); } }, [
+      const qInput = el("input", { id: "hist-search", name: "q", type: "search", placeholder: "Search history…", maxlength: 100 });
+      const searchForm = el("form", {
+        class: "inline-form",
+        "aria-labelledby": "hist-heading",
+        onsubmit: (e) => { e.preventDefault(); hist.q = qInput.value.trim(); loadHistory(false); },
+      }, [
         el("label", { for: "hist-search", class: "visually-hidden", text: "Search history" }), qInput, el("button", { type: "submit", text: "Find" }),
       ]);
       const controls = el("section", { class: "card-box hist-controls" }, [
-        el("p", { class: "row-sub", text: "Shows in-person notes and your Delta Chat conversation with this contact. Room recordings are under Diagnostics." }),
-        chips, searchForm,
+        el("h2", { id: "hist-heading", class: "card-heading", text: "Conversation history" }),
+        el("p", { class: "row-sub", text: "Shows in-person notes and your Delta Chat conversation with this contact. Room recordings are under Settings." }),
+        chips,
+        el("search", {}, [searchForm]),
       ]);
       root.append(controls, el("ul", { class: "hist-list" }), el("div", { id: "hist-footer" }));
       return controls;
@@ -596,7 +858,8 @@
   }
 
   function renderDiagnostics() {
-    const root = document.getElementById("body-diagnostics");
+    const root = document.getElementById("diagnostics-root");
+    if (!root) return;
     const card = ensure(root, "section.capture-card", () => {
       const durations = pillGroup("Capture duration", [15, 30, 60].map((s) => ({ value: s, label: `${s} s` })), (s) => {
         cap.duration = s;
@@ -605,12 +868,12 @@
       const start = el("button", { type: "button", id: "capture-start", class: "btn-compact", text: "Start capture" });
       start.addEventListener("click", () => startCapture(start));
       const card = el("section", { class: "card-box capture-card" }, [
-        el("div", { class: "row-title", text: "Capture microphone" }),
+        el("h2", { class: "card-heading", text: "Diagnostics" }),
         el("div", { class: "row-sub", text: "Records this companion's microphone through the normal capture path." }),
         durations, start,
         el("div", { id: "capture-progress", class: "row-sub", role: "status", "aria-live": "polite" }),
         el("div", { id: "capture-reason", class: "row-sub" }),
-        el("p", { class: "capture-privacy", text: "Room audio stays on this server and is served only to the holder of this scoped link; clicking Transcribe sends the clip to OpenCode Console for speech recognition." }),
+        el("p", { class: "capture-privacy", text: "Room audio stays on this server and is transcribed locally with Hex STT — nothing leaves your home network." }),
       ]);
       root.append(card, el("p", { class: "section-label", text: "Recent captures" }), el("div", { id: "capture-list", class: "panel-list" }));
       return card;
@@ -680,12 +943,42 @@
   function renderSettings() {
     const root = document.getElementById("body-settings");
     const online = hasOnlineTerminal();
-    const section = ensure(root, "section.voice-section", () => {
-      const section = el("section", { class: "card-box voice-section" }, [
-        el("div", { class: "row-title", text: "Voice" }), el("div", { class: "row-sub", text: "Tap a voice to save and preview it on the device." }),
+    const ownerSection = ensure(root, "section.owner-section", () => {
+      const ownerInput = el("input", {
+        id: "owner-input",
+        name: "owner_name",
+        type: "text",
+        autocomplete: "given-name",
+        placeholder: "e.g. Sam",
+        maxlength: 80,
+      });
+      const ownerSaveBtn = el("button", { type: "submit", class: "btn-compact owner-save", text: "Save" });
+      const ownerForm = el("form", {
+        class: "inline-form owner-form",
+        "aria-labelledby": "owner-heading",
+        onsubmit: (e) => {
+          e.preventDefault();
+          if (ownerSaveBtn.disabled) return;
+          runCommand("owner", { owner_name: ownerInput.value.trim() }, "Saving owner name…", ownerSaveBtn, { disable: true });
+        },
+      }, [
+        el("label", { for: "owner-input", class: "visually-hidden", text: "Primary user name" }),
+        ownerInput,
+        ownerSaveBtn,
+      ]);
+      const ownerBox = el("section", { class: "card-box owner-section" }, [
+        el("h2", { id: "owner-heading", class: "card-heading", text: "Primary user" }),
+        el("div", { class: "row-sub", text: "Who usually talks to this companion in person." }),
+        ownerForm,
+      ]);
+
+      const voiceSection = el("section", { class: "card-box voice-section" }, [
+        el("h2", { class: "card-heading", text: "Voice" }),
+        el("div", { class: "row-sub", text: "Tap a Phonon voice to save and preview it on the device." }),
         el("div", { id: "settings-offline", class: "row-sub", hidden: "", text: "No device is online right now." }),
         el("div", { class: "voice-grid", role: "group", "aria-label": "Voice selection" }),
       ]);
+
       const modelFields = [
         { key: "primary", id: "model-primary", label: "Primary model", hint: "next" },
         { key: "fallback", id: "model-fallback", label: "Fallback model", hint: "next" },
@@ -733,35 +1026,39 @@
         el("div", { class: "btn-row" }, [saveModelsBtn, resetModelsBtn]),
       ]);
       const modelsSection = el("section", { id: "models-section", class: "card-box", hidden: "" }, [
-        el("div", { id: "models-heading", class: "row-title", text: "Models" }),
+        el("h2", { id: "models-heading", class: "card-heading", text: "Models" }),
         el("div", { class: "row-sub", text: "Format: provider/model or provider/model#variant." }),
         modelForm,
       ]);
+
+      const diagRoot = el("div", { id: "diagnostics-root", class: "panel-list" });
+
       const revoke = el("button", { type: "button", class: "btn-compact btn-ghost revoke-link", text: "Forget this link" });
       bindTwoTapConfirm(revoke, "Forget this link", "Tap again to forget", () => {
         runCommand("revoke", {}, "Turning off remote controls…", revoke, { disable: true }).then((data) => {
           if (data && data.ok) window.location.href = "/remote";
         });
       });
-      root.append(section, modelsSection, el("section", { class: "card-box" }, [
-        el("div", { class: "row-title", text: "This link" }),
-        el("div", { class: "row-sub", text: "Ask the companion for /remote again to get a fresh link." }), revoke,
-      ]));
-      return section;
+      const revokeSection = el("section", { class: "card-box" }, [
+        el("h2", { class: "card-heading", text: "This link" }),
+        el("div", { class: "row-sub", text: "Ask the companion for /remote again to get a fresh link." }),
+        revoke,
+      ]);
+
+      root.append(ownerBox, voiceSection, modelsSection, diagRoot, revokeSection);
+      return ownerBox;
     });
-    section.querySelector("#settings-offline").hidden = online;
-    const modelsSection = root.querySelector("#models-section");
-    const m = state.models;
-    modelsSection.hidden = !m;
-    if (m) {
-      for (const key of ["primary", "fallback", "deep"]) {
-        const inp = modelsSection.querySelector(`#model-${key}`);
-        if (inp && document.activeElement !== inp) inp.value = m[key] || "";
-      }
+
+    const ownerInput = ownerSection.querySelector("#owner-input");
+    const ownerSaveBtn = ownerSection.querySelector(".owner-save");
+    if (document.activeElement !== ownerInput && !isPending(ownerSaveBtn)) {
+      ownerInput.value = state.companion.owner_name || "";
     }
-    const revoke = root.querySelector(".revoke-link");
-    revoke.disabled = isPending(revoke);
-    const grid = section.querySelector(".voice-grid");
+    ownerSaveBtn.disabled = isPending(ownerSaveBtn);
+
+    const voiceSection = root.querySelector("section.voice-section");
+    voiceSection.querySelector("#settings-offline").hidden = online;
+    const grid = voiceSection.querySelector(".voice-grid");
     const keys = new Set(state.voices.map((v) => v.id));
     prune(grid, ".voice-btn", keys);
     for (const v of state.voices) {
@@ -776,9 +1073,24 @@
       if (active && !label) btn.appendChild(el("span", { class: "row-sub", text: "Active" }));
       else if (!active && label) label.remove();
     }
+
+    const modelsSection = root.querySelector("#models-section");
+    const m = state.models;
+    modelsSection.hidden = !m;
+    if (m) {
+      for (const key of ["primary", "fallback", "deep"]) {
+        const inp = modelsSection.querySelector(`#model-${key}`);
+        if (inp && document.activeElement !== inp) inp.value = m[key] || "";
+      }
+    }
+
+    const revoke = root.querySelector(".revoke-link");
+    revoke.disabled = isPending(revoke);
+
+    renderDiagnostics();
   }
 
-  function renderAll() { renderHeader(); renderStatus(); renderStories(); renderDiagnostics(); renderSettings(); }
+  function renderAll() { renderHeader(); renderStatus(); renderMemories(); renderSettings(); }
 
   function setPanelHidden(panel, isHidden) {
     if (!isHidden) {
@@ -802,7 +1114,7 @@
       setPanelHidden(document.getElementById("panel-" + id), id !== name);
     }
     if (name === "history" && !hist.loaded && !hist.loading) loadHistory(false);
-    if (name === "diagnostics" && !cap.loaded && !cap.loading) loadCaptures();
+    if (name === "settings" && !cap.loaded && !cap.loading) loadCaptures();
   }
 
   const tabBtns = Array.from(document.querySelectorAll(".tab-btn"));

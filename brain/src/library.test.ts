@@ -11,6 +11,7 @@ import {
   libraryBudget,
   planLibrary,
 } from "./library.ts";
+import { buildGutenberg, buildWikipedia, parseCsv, wikiPlainText } from "./library_build.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "lark-library-test-"));
 let library: Library;
@@ -169,4 +170,73 @@ test("search downranks disambiguation pages and supports random + stats", () => 
   assert.equal(stats.simple.available, true);
   assert.equal(stats.simple.total, 5);
   assert.equal(stats.gutenberg.total, 1);
+});
+
+test("library_build parses wikitext, CSV, and builds searchable Wikipedia and Gutenberg FTS5 DBs", async () => {
+  const plain = wikiPlainText("'''Otters''' are [[river|river animals]]{{cite web|url=x}} in [[Category:Mammals]].");
+  assert.match(plain, /Otters are river animals/);
+  assert.doesNotMatch(plain, /Category:|cite web|\[\[|'''/);
+
+  assert.deepEqual(parseCsv('a,"b,c","d""e"\n1,2,3\n'), [
+    ["a", "b,c", 'd"e'],
+    ["1", "2", "3"],
+  ]);
+
+  const buildDir = mkdtempSync(join(tmpdir(), "lark-lib-build-"));
+  try {
+    const dumpPath = join(buildDir, "simple.xml");
+    writeFileSync(
+      dumpPath,
+      [
+        "<mediawiki>",
+        "<page><title>Badgers</title><ns>0</ns><revision><text>'''Badgers''' are nocturnal burrowing mammals that live in setts and forage at night for earthworms and roots.</text></revision></page>",
+        "<page><title>RedirectPage</title><ns>0</ns><revision><text>#REDIRECT [[Badgers]]</text></revision></page>",
+        "<page><title>Talk:Badgers</title><ns>1</ns><revision><text>Talk page ignored</text></revision></page>",
+        "</mediawiki>",
+      ].join("\n"),
+    );
+    await buildWikipedia(buildDir, "simple", { dumpPath, log: () => undefined });
+
+    const booksDir = join(buildDir, "books");
+    const rawDir = join(buildDir, "raw");
+    mkdirSync(booksDir, { recursive: true });
+    mkdirSync(rawDir, { recursive: true });
+    const bookPath = join(booksDir, "77.txt");
+    writeFileSync(
+      bookPath,
+      "*** START OF THE PROJECT GUTENBERG EBOOK TREASURE ***\nFifteen men on a dead man's chest.\n*** END OF THE PROJECT GUTENBERG EBOOK TREASURE ***\n",
+    );
+    const manifestPath = join(rawDir, "gutenberg.jsonl");
+    writeFileSync(
+      manifestPath,
+      [
+        JSON.stringify({ id: 77, title: "Old Stale Pirate Tale", author: "Old Author", path: bookPath, sha256: "old" }),
+        JSON.stringify({ id: 77, title: "Treasure Island", author: "Robert Louis Stevenson", path: bookPath, sha256: "abc" }),
+      ].join("\n") + "\n",
+    );
+    await buildGutenberg(buildDir, { log: () => undefined });
+
+    const built = new Library(buildDir);
+    try {
+      const hit = built.search("badgers", { source: "simple" });
+      assert.equal(hit.hits[0]?.title, "Badgers");
+      const book = built.read("gutenberg", "77", 0);
+      assert.equal(book.title, "Treasure Island");
+      assert.match(book.text, /Fifteen men/);
+      // Deduplication: last record wins, stale title is not indexed, FTS5 integrity passes.
+      assert.equal(built.stats().gutenberg.total, 1);
+      assert.equal(built.search("Old Stale Pirate", { source: "gutenberg" }).hits.length, 0);
+      assert.equal(built.search("Treasure Island", { source: "gutenberg" }).hits[0]?.title, "Treasure Island");
+      const checkDb = new DatabaseSync(join(buildDir, "gutenberg.db"));
+      try {
+        checkDb.exec(`INSERT INTO books_fts(books_fts) VALUES('integrity-check')`);
+      } finally {
+        checkDb.close();
+      }
+    } finally {
+      built.close();
+    }
+  } finally {
+    rmSync(buildDir, { recursive: true, force: true });
+  }
 });

@@ -16,14 +16,16 @@ import {
 } from "./remote.ts";
 import type { PortraitManager } from "./portraits.ts";
 import type { ModelConfigView, ModelSpecs } from "./opencode.ts";
+import type { RecurKind, TimerScheduler } from "./timers.ts";
 import { errMessage } from "./util.ts";
 import {
   REMOTE_CSP,
   assertIdle,
-  boolean,
   cookieValue,
   fail,
   integer,
+  isJsonContentType,
+  optionalText,
   parseModelPatch,
   readJson,
   requiredText,
@@ -85,12 +87,29 @@ function decodeParam(raw: string): string {
   }
 }
 
-function authToken(req: IncomingMessage, query: URL): string {
+function authToken(req: IncomingMessage, query: URL, headerOnly = false): string {
   const header = req.headers["x-lark-remote-token"];
   if (typeof header === "string" && header !== "") return header;
+  if (headerOnly) return "";
   const fromQuery = query.searchParams.get("token");
   if (fromQuery !== null && fromQuery !== "") return fromQuery;
   return cookieValue(req, REMOTE_COOKIE) ?? "";
+}
+
+function isSecureRequest(req: IncomingMessage): boolean {
+  const forwarded = req.headers["x-forwarded-proto"];
+  const proto = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+  if (typeof proto === "string" && proto.split(",")[0]?.trim().toLowerCase() === "https") return true;
+  return Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+}
+
+function remoteCookieHeader(req: IncomingMessage, value: string, maxAge?: number): string {
+  const parts = [`${REMOTE_COOKIE}=${value}`, `Path=${REMOTE_PATH}`];
+  if (maxAge !== undefined) parts.push(`Max-Age=${maxAge}`);
+  parts.push("HttpOnly");
+  if (isSecureRequest(req)) parts.push("Secure");
+  parts.push("SameSite=Lax");
+  return parts.join("; ");
 }
 
 function cursorFrom(raw: string): { beforeTs: number; beforeId: string } | undefined {
@@ -118,6 +137,7 @@ export interface RemoteRoutesOptions {
   router: Router;
   remote: RemoteManager;
   captures: CaptureStore;
+  timers?: TimerScheduler;
   portraits?: PortraitManager;
   remoteDir?: string;
   models?: {
@@ -131,6 +151,7 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
   handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void>;
 } {
   const { db, router, remote, captures } = options;
+  const timers = options.timers;
   const portraits = options.portraits;
   const modelsApi = options.models;
   const remoteDir = options.remoteDir ?? DEFAULT_REMOTE_DIR;
@@ -161,12 +182,14 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
 
   async function handleRemote(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const path = url.pathname;
+    const method = req.method ?? "GET";
     res.setHeader("referrer-policy", "no-referrer");
-    const raw = authToken(req, url);
+    const isApiMutation = path.startsWith(`${REMOTE_PATH}/api/`) && method !== "GET" && method !== "HEAD";
+    const raw = authToken(req, url, isApiMutation);
     const scope = remote.authorize(raw);
     if (scope === undefined) throw fail(401, "Unauthorized");
 
-    if (path === REMOTE_PATH && req.method === "GET") {
+    if (path === REMOTE_PATH && method === "GET") {
       const companion = db.getCompanion(scope.companionId);
       const name = companion?.name ?? "Lark";
       const body = Buffer.from(remotePage(remoteDir, name, raw));
@@ -175,7 +198,7 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
         "content-length": String(body.length),
         "content-security-policy": REMOTE_CSP,
         "x-content-type-options": "nosniff",
-        "set-cookie": `${REMOTE_COOKIE}=${encodeURIComponent(raw)}; Path=${REMOTE_PATH}; HttpOnly; Secure; SameSite=Lax`,
+        "set-cookie": remoteCookieHeader(req, encodeURIComponent(raw)),
       });
       res.end(body);
       return;
@@ -339,6 +362,12 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
 
   async function handleRemoteApi(req: IncomingMessage, res: ServerResponse, path: string, scope: RemoteTokenScope): Promise<void> {
     const method = req.method ?? "GET";
+    if (method !== "GET" && method !== "HEAD") {
+      const ct = req.headers["content-type"];
+      if (ct !== undefined && !isJsonContentType(ct)) {
+        throw fail(415, "Unsupported media type; expected application/json");
+      }
+    }
     const companionId = scope.companionId;
     const api = `${REMOTE_PATH}/api/`;
     const name = path.slice(api.length);
@@ -362,6 +391,110 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
       okState(res, companionId, `Announced to ${result.count} ${result.count === 1 ? "room" : "rooms"}.`);
       return;
     }
+    if (name === "intercom" && method === "POST") {
+      const body = await readJson(req);
+      const message = requiredText(body.text, "text", 500, "Enter a message to send");
+      const to = optionalText(body.to, "to", 128)?.trim() || companionId;
+      const fromLabel = scope.contactName.trim() || "Remote";
+      const result = await router.deliverIntercom({ fromLabel, target: to, message });
+      if (!result.matched) throw fail(404, "Target companion not found");
+      if (result.count === 0) {
+        throw fail(409, to.toLowerCase() === "all" ? "No devices are online" : `${result.targetLabel} is offline`);
+      }
+      const msg =
+        to.toLowerCase() === "all"
+          ? `Announced to ${result.count} ${result.count === 1 ? "room" : "rooms"}.`
+          : `Sent to ${result.targetLabel}.`;
+      okState(res, companionId, msg);
+      return;
+    }
+    if (name === "owner" && method === "POST") {
+      const body = await readJson(req);
+      const requested = optionalText(body.companion_id, "companion_id", 64)?.trim().toLowerCase();
+      if (requested !== undefined && requested !== "" && requested !== companionId) {
+        throw fail(403, "Companion out of scope");
+      }
+      const ownerName = text(body.owner_name, "owner_name", 80).trim();
+      const saved = db.patchCompanion(companionId, { ownerName });
+      if (saved === undefined) throw fail(404, "Companion not found");
+      await router.refreshCompanion(companionId);
+      okState(res, companionId, ownerName === "" ? "Owner name cleared." : `Primary user set to ${ownerName}.`);
+      return;
+    }
+    if (name === "timers" && method === "POST") {
+      if (timers === undefined) throw fail(503, "Timers unavailable");
+      const body = await readJson(req);
+      const label = optionalText(body.label, "label", 60);
+      const say = optionalText(body.say, "say", 600);
+      const chime = optionalText(body.chime, "chime", 32);
+      const at = optionalText(body.at, "at", 64);
+      const recur = optionalText(body.recur, "recur", 16) as RecurKind | undefined;
+      let inSeconds: number | undefined;
+      if (body.in_seconds !== undefined) {
+        if (typeof body.in_seconds !== "number" || !Number.isFinite(body.in_seconds)) {
+          throw fail(400, "in_seconds must be a number");
+        }
+        inSeconds = body.in_seconds;
+      }
+      const created = timers.set({
+        companionId,
+        ...(inSeconds === undefined ? {} : { inSeconds }),
+        ...(at === undefined ? {} : { at }),
+        ...(label === undefined ? {} : { label }),
+        ...(say === undefined ? {} : { say }),
+        ...(chime === undefined ? {} : { chime }),
+        ...(recur === undefined ? {} : { recur }),
+      });
+      router.notify();
+      sendJson(res, 200, { ok: true, message: "Timer set.", timer: created, state: buildSnapshot(companionId) });
+      return;
+    }
+    if (name.startsWith("timers/") && method === "DELETE") {
+      if (timers === undefined) throw fail(503, "Timers unavailable");
+      const id = decodeParam(name.slice("timers/".length));
+      if (id === "" || id.includes("/")) throw fail(400, "Invalid timer ID");
+      timers.cancel(companionId, { id });
+      router.notify();
+      sendJson(res, 200, { ok: true, message: "Timer cancelled.", state: buildSnapshot(companionId) });
+      return;
+    }
+    if (name === "memories" && method === "POST") {
+      const body = await readJson(req);
+      const rawScope = optionalText(body.scope, "scope", 64)?.trim() || `companion:${companionId}`;
+      const resolvedScope = rawScope === "companion" ? `companion:${companionId}` : rawScope;
+      if (resolvedScope !== "shared" && resolvedScope !== `companion:${companionId}`) {
+        throw fail(403, "Memory scope out of bounds");
+      }
+      const key = requiredText(body.key, "key", 128, "Key is required");
+      if (body.value === undefined) throw fail(400, "value is required");
+      if (JSON.stringify(body.value).length > 4096) throw fail(400, "value is too large");
+      const expectedVersion = body.expected_version === undefined ? undefined : integer(body.expected_version, "expected_version");
+      const saved = db.putMemory({
+        scope: resolvedScope,
+        key,
+        value: body.value,
+        ...(expectedVersion === undefined ? {} : { expectedVersion }),
+      });
+      router.notify();
+      sendJson(res, 200, { ok: true, message: "Memory saved.", memory: saved, state: buildSnapshot(companionId) });
+      return;
+    }
+    if (name.startsWith("memories/") && method === "DELETE") {
+      const rest = name.slice("memories/".length);
+      const slash = rest.indexOf("/");
+      if (slash <= 0 || slash === rest.length - 1) throw fail(400, "Expected scope and key");
+      const rawScope = decodeParam(rest.slice(0, slash));
+      const key = decodeParam(rest.slice(slash + 1));
+      const resolvedScope = rawScope === "companion" ? `companion:${companionId}` : rawScope;
+      if (resolvedScope !== "shared" && resolvedScope !== `companion:${companionId}`) {
+        throw fail(403, "Memory scope out of bounds");
+      }
+      if (key.trim() === "") throw fail(400, "Key is required");
+      db.deleteMemory(resolvedScope, key);
+      router.notify();
+      sendJson(res, 200, { ok: true, message: "Memory deleted.", state: buildSnapshot(companionId) });
+      return;
+    }
     if (name === "models" && method === "POST") {
       if (modelsApi === undefined) throw fail(503, "Model configuration unavailable");
       const patch = parseModelPatch(await readJson(req), true);
@@ -370,6 +503,7 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
       } catch (error) {
         throw fail(400, errMessage(error));
       }
+      router.notify();
       okState(res, companionId, patch.reset ? "Models reset to defaults." : "Models updated.");
       return;
     }
@@ -386,20 +520,6 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
       const body = await readJson(req);
       await router.setVoice(companionId, text(body.voice, "voice", 64), true);
       okState(res, companionId, "Voice updated.");
-      return;
-    }
-    if (name === "story/open" || name === "story/restart") {
-      if (method !== "POST") throw fail(404, "Not found");
-      const body = await readJson(req);
-      const story = requiredText(body.story, "story", 64, "Missing story ID");
-      const readAloud = body.read_aloud === undefined ? false : boolean(body.read_aloud, "read_aloud");
-      if (name.endsWith("restart")) await router.restartStory(companionId, story, readAloud);
-      else await router.openStory(companionId, story, false, readAloud);
-      okState(
-        res,
-        companionId,
-        readAloud ? "Reading aloud on device." : name.endsWith("restart") ? "Started over on device." : "Opened on device.",
-      );
       return;
     }
     if (name === "history" && method === "GET") {
@@ -443,7 +563,7 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
     }
     if (name === "revoke" && method === "POST") {
       await remote.revokeContact(companionId, scope.contact);
-      res.setHeader("set-cookie", `${REMOTE_COOKIE}=; Path=${REMOTE_PATH}; Max-Age=0; HttpOnly; Secure; SameSite=Lax`);
+      res.setHeader("set-cookie", remoteCookieHeader(req, "", 0));
       sendJson(res, 200, { ok: true, message: "Remote controls off." });
       return;
     }

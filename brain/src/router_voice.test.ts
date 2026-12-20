@@ -6,14 +6,26 @@ import { test } from "node:test";
 import { LarkDb } from "./db.ts";
 import { FakeBrain, FakeEdge } from "./testfakes.ts";
 import type { VoiceContext } from "./router_voice.ts";
-import { cancel, commit, formatTurnPrompt, notifyDcTurn, playbackDone, speculate, wakeTimer } from "./router_voice.ts";
+import {
+  cancel,
+  commit,
+  deliverIntercom,
+  formatTurnPrompt,
+  notCaught,
+  notifyDcTurn,
+  playbackDone,
+  resolveCompanionTarget,
+  speakPhrase,
+  speculate,
+  wakeTimer,
+} from "./router_voice.ts";
 import type { Timer } from "./timers.ts";
 import { NOT_CAUGHT_LINE, type TerminalState } from "./router_internal.ts";
-import type { StoryRun } from "./router_internal.ts";
 
 function harness(): {
   ctx: VoiceContext;
   state: TerminalState;
+  mintState: TerminalState;
   edge: FakeEdge;
   brain: FakeBrain;
   db: LarkDb;
@@ -24,7 +36,17 @@ function harness(): {
   db.upsertCompanion({
     id: "greg",
     name: "Greg",
+    ownerName: "",
     form: "a chameleon",
+    voice: "juniper",
+    configured: true,
+  });
+  db.upsertCompanion({
+    id: "mint",
+    name: "Mint",
+    ownerName: "Leo",
+    form: "a moss frog",
+    voice: "sterling",
     configured: true,
   });
   const edge = new FakeEdge();
@@ -33,56 +55,53 @@ function harness(): {
   const state: TerminalState = {
     id: "vocat-1",
     companionId: "greg",
-    info: { terminal_id: "vocat-1", board: "esp-vocat", firmware: "0.24.0", width: 360, height: 360, shape: "round", ip: "" },
+    info: { terminal_id: "vocat-1", board: "esp-vocat", firmware: "0.24.0", width: 360, height: 360, shape: "round", ip: "", reconnects: 0 },
     recording: false,
     page: 0,
     drawer: "",
     busy: false,
     speaking: false,
     caption: "",
-    previousBrightness: 100,
+    previousBrightness: 85,
+    specSeq: 0,
+  };
+  const mintState: TerminalState = {
+    id: "vocat-2",
+    companionId: "mint",
+    info: { terminal_id: "vocat-2", board: "esp-vocat", firmware: "0.24.0", width: 360, height: 360, shape: "round", ip: "", reconnects: 0 },
+    recording: false,
+    page: 0,
+    drawer: "",
+    busy: false,
+    speaking: false,
+    caption: "",
+    previousBrightness: 85,
     specSeq: 0,
   };
   let stream = 0;
+  const all = [state, mintState];
   const ctx: VoiceContext = {
     db,
     edge,
     brain,
     dc: undefined,
-    identifySong: undefined,
-    terminals: () => [state],
-    terminal: (id) => (id === state.id ? state : undefined),
-    onlineTerminals: () => [state],
+    terminals: () => all,
+    terminal: (id) => all.find((t) => t.id === id),
+    onlineTerminals: (companionId) => (companionId === undefined ? all : all.filter((t) => t.companionId === companionId)),
     now: () => now.value,
     log: () => undefined,
     notify: () => undefined,
     closed: () => false,
-    renderHome: (target, status, caption) => edge.render(target.id, { kind: "home", status, caption }),
-    spokenStoryChoice: async () => false,
+    renderHome: async (target, status, caption) => {
+      target.caption = caption ?? "";
+      edge.render(target.id, { kind: "home", status, caption });
+    },
     nextStream: () => ++stream,
   };
-  return { ctx, state, edge, brain, db, now };
+  return { ctx, state, mintState, edge, brain, db, now };
 }
 
-test("the silent story reader matches choices and never synthesizes passages", async () => {
-  const h = harness();
-  h.state.drawer = "story-reader";
-  h.state.story = { id: "lantern" } as unknown as StoryRun;
-  h.ctx.spokenStoryChoice = async (_state, transcript) => transcript === "pick it up";
-  const before = h.edge.spoken.length;
-
-  await commit(h.ctx, { terminal_id: "vocat-1", seq: 1, transcript: "pick it up", speech_at_ms: 0, audio_ms: 400 });
-  assert.equal(h.brain.inputs.length, 0);
-  assert.equal(h.edge.spoken.length, before);
-
-  await commit(h.ctx, { terminal_id: "vocat-1", seq: 2, transcript: "stop", speech_at_ms: 0, audio_ms: 400 });
-  assert.equal(h.state.story, undefined);
-  assert.equal(h.state.drawer, "");
-  assert.equal(h.edge.lastScreen()?.status, "idle");
-  assert.equal(h.edge.spoken.length, before);
-});
-
-test("speculation ignores blank, busy and reader turns and replaces the previous guess", async () => {
+test("speculation ignores blank, busy and screen-intercom turns and replaces the previous guess", async () => {
   const h = harness();
   const base = { terminal_id: "vocat-1", seq: 1, speech_at_ms: 0 };
   await speculate(h.ctx, { ...base, transcript: "   " });
@@ -93,11 +112,11 @@ test("speculation ignores blank, busy and reader turns and replaces the previous
   assert.equal(h.brain.speculated.length, 0);
 
   h.state.busy = false;
-  h.state.drawer = "story-reader";
-  await speculate(h.ctx, { ...base, transcript: "hello" });
+  h.state.intercomTarget = "mint";
+  await speculate(h.ctx, { ...base, transcript: "dinner is ready" });
   assert.equal(h.brain.speculated.length, 0);
 
-  h.state.drawer = "";
+  h.state.intercomTarget = undefined;
   await speculate(h.ctx, { ...base, transcript: " first guess " });
   assert.equal(h.brain.speculated.length, 1);
   assert.equal(h.state.speculation?.transcript, "first guess");
@@ -109,22 +128,123 @@ test("speculation ignores blank, busy and reader turns and replaces the previous
   assert.ok(h.brain.aborted[0]?.includes("first guess"));
 });
 
-test("playback.done ignores stale and identify streams and clears on the live one", async () => {
+test("Entry 1 screen intercom delivers zero-LLM TTS in target Phonon voice and confirms on sender", async () => {
   const h = harness();
-  h.state.audio = "identify";
-  h.state.speaking = true;
-  await playbackDone(h.ctx, { terminal_id: "vocat-1", stream_id: 1, aborted: false, underruns_delta: 0 });
-  assert.equal(h.state.audio, "identify", "identify has no playback stream");
+  h.db.patchCompanion("greg", { ownerName: "Sam" });
+  h.state.intercomTarget = "mint";
+  h.state.recording = true;
 
+  await commit(h.ctx, {
+    terminal_id: "vocat-1",
+    seq: 1,
+    transcript: "Dinner is ready!",
+    speech_at_ms: 0,
+    audio_ms: 600,
+  });
+
+  assert.equal(h.brain.inputs.length, 0, "intercom must make zero LLM calls");
+  assert.equal(h.state.intercomTarget, undefined);
+  assert.ok(h.edge.chimes.some((c) => c.terminalId === "vocat-2" && c.kind === "intercom"));
+  const targetStart = h.edge.starts.find((s) => s.terminalId === "vocat-2");
+  assert.equal(targetStart?.voice, "sterling", "uses target companion's Phonon voice");
+  const targetSpoken = h.edge.spoken.filter((s) => s.terminalId === "vocat-2").map((s) => s.text).join(" ");
+  assert.equal(targetSpoken, "Sam says: Dinner is ready!");
+  assert.equal(h.edge.lastScreen("vocat-2")?.caption, "From Sam");
+  const senderConfirm = h.edge.spoken.filter((s) => s.terminalId === "vocat-1").map((s) => s.text).join(" ");
+  assert.equal(senderConfirm, "Sent to Leo.");
+});
+
+test("Entry 2 voice fast-path intercom handles room/owner/all and falls through for unknown targets", async () => {
+  const h = harness();
+  h.db.patchCompanion("greg", { ownerName: "Sam" });
+
+  // Match by owner name ("Leo") -> zero LLM calls.
+  await commit(h.ctx, {
+    terminal_id: "vocat-1",
+    seq: 1,
+    transcript: "Tell Leo come downstairs",
+    speech_at_ms: 0,
+    audio_ms: 600,
+  });
+  assert.equal(h.brain.inputs.length, 0);
+  const leoText = h.edge.spoken.filter((s) => s.terminalId === "vocat-2").map((s) => s.text).join(" ");
+  assert.equal(leoText, "Sam says: come downstairs");
+
+  // Match "tell everyone ..." -> zero LLM calls, excludes sender companion.
+  h.edge.spoken.length = 0;
+  await commit(h.ctx, {
+    terminal_id: "vocat-1",
+    seq: 2,
+    transcript: "Tell everyone time for bed",
+    speech_at_ms: 0,
+    audio_ms: 600,
+  });
+  assert.equal(h.brain.inputs.length, 0);
+  assert.equal(
+    h.edge.spoken.filter((s) => s.terminalId === "vocat-2").map((s) => s.text).join(" "),
+    "Sam says: time for bed",
+  );
+  assert.equal(
+    h.edge.spoken.filter((s) => s.terminalId === "vocat-1").map((s) => s.text).join(" "),
+    "Sent to all rooms.",
+  );
+
+  // Pronoun ("tell me a joke") and unknown name ("tell Santa hi") fall through to OpenCode!
+  h.brain.nextTurn("Why did the frog cross the road?");
+  await commit(h.ctx, {
+    terminal_id: "vocat-1",
+    seq: 3,
+    transcript: "tell me a joke",
+    speech_at_ms: 0,
+    audio_ms: 600,
+  });
+  assert.equal(h.brain.inputs.length, 1);
+
+  h.brain.nextTurn("Ho ho ho!");
+  await commit(h.ctx, {
+    terminal_id: "vocat-1",
+    seq: 4,
+    transcript: "tell Santa hi",
+    speech_at_ms: 0,
+    audio_ms: 600,
+  });
+  assert.equal(h.brain.inputs.length, 2);
+});
+
+test("deliverIntercom excludes sender when fromCompanionId is set and includes all rooms from remote", async () => {
+  const h = harness();
+  const fromDevice = await deliverIntercom(h.ctx, {
+    fromLabel: "Sam",
+    fromCompanionId: "greg",
+    target: "all",
+    message: "Movie starts in five",
+  });
+  assert.equal(fromDevice.matched, true);
+  assert.equal(fromDevice.count, 1);
+  assert.deepEqual(fromDevice.terminals, ["vocat-2"]);
+
+  const fromRemote = await deliverIntercom(h.ctx, {
+    fromLabel: "Mom",
+    target: "all",
+    message: "Home soon",
+  });
+  assert.equal(fromRemote.matched, true);
+  assert.equal(fromRemote.count, 2);
+  assert.deepEqual(fromRemote.terminals, ["vocat-1", "vocat-2"]);
+});
+
+test("playback.done ignores stale streams and clears on the live one", async () => {
+  const h = harness();
   h.state.audio = "tune";
   h.state.audioStreamId = 7;
+  h.state.speaking = true;
   await playbackDone(h.ctx, { terminal_id: "vocat-1", stream_id: 3, aborted: false, underruns_delta: 0 });
   assert.equal(h.state.audio, "tune", "a replaced stream must not end the tune");
 
   await playbackDone(h.ctx, { terminal_id: "vocat-1", stream_id: 7, aborted: false, underruns_delta: 0 });
   assert.equal(h.state.audio, undefined);
   assert.equal(h.state.speaking, false);
-  assert.equal(h.edge.lastScreen()?.status, "idle");
+  assert.equal(h.edge.lastScreen("vocat-1")?.status, "idle");
 });
 
 test("cancel aborts in-flight speculation and turn work", async () => {
@@ -138,7 +258,7 @@ test("cancel aborts in-flight speculation and turn work", async () => {
   assert.ok(h.brain.aborted[0]?.includes("guess"));
   assert.equal(controller.signal.aborted, true);
   assert.equal(h.state.busy, false);
-  assert.equal(h.edge.lastScreen()?.status, "idle");
+  assert.equal(h.edge.lastScreen("vocat-1")?.status, "idle");
 });
 
 test("overlapping speculation starts only the newest and never after commit", async () => {
@@ -201,15 +321,16 @@ test("an empty reply says it was not caught instead of staying silent", async ()
   assert.ok(h.edge.spoken.some((line) => line.text.includes(NOT_CAUGHT_LINE)));
 });
 
-test("turn prompts carry the live clock, form, volume, battery and timers", () => {
+test("turn prompts carry ownerName when set, live clock, form, volume, battery and timers", async () => {
   const h = harness();
-  h.db.patchCompanion("greg", { voice: "sterling" });
+  h.db.patchCompanion("greg", { voice: "sterling", ownerName: "Sam" });
   h.db.setTerminalVolume("vocat-1", 60);
   h.state.telemetry = {
     terminal_id: "vocat-1",
     wifi_rssi: -40,
     battery_pct: 82,
     charging: true,
+    sleeping: false,
     cpu_pct: 5,
     free_heap: 1,
     uptime_s: 1,
@@ -228,12 +349,18 @@ test("turn prompts carry the live clock, form, volume, battery and timers", () =
   const companion = h.db.getCompanion("greg");
   assert.ok(companion !== undefined);
   const lines = formatTurnPrompt(h.ctx, { text: "what now", companion, state: h.state }).split("\n");
-  assert.equal(lines[0], "Speaker: in person (name unknown)");
+  assert.equal(lines[0], "Speaker: in person (likely Sam, your primary user)");
   assert.equal(lines[1], "what now");
   assert.match(
     lines[2] ?? "",
-    /^\[state: now: \w{3} \d{4}-\d{2}-\d{2} \d{1,2}:\d{2} (AM|PM) \(.+\) · form: a chameleon · voice: sterling · volume: 60% · battery: 82% charging · timers: 1 active: "Pasta" 4m left\]$/,
+    /^\[state: now: \w{3} \d{4}-\d{2}-\d{2} \d{1,2}:\d{2} (AM|PM) \(.+\) · form: a chameleon · voice: sterling · owner: Sam · volume: 60% · battery: 82% charging · timers: 1 active: "Pasta" 4m left\]$/,
   );
+
+  // In-person message rows record ownerName as sender.
+  h.brain.nextTurn("Boiling away!");
+  await commit(h.ctx, { terminal_id: "vocat-1", seq: 1, transcript: "how is pasta", speech_at_ms: 0, audio_ms: 500 });
+  const stored = h.db.listMessages({ companionId: "greg", limit: 5 }).messages.find((m) => m.role === "user");
+  assert.equal(stored?.sender, "Sam");
 });
 
 test("a BOX-3 on USB reports USB instead of a negative battery reading", () => {
@@ -244,6 +371,7 @@ test("a BOX-3 on USB reports USB instead of a negative battery reading", () => {
     wifi_rssi: -40,
     battery_pct: -1,
     charging: false,
+    sleeping: false,
     cpu_pct: 5,
     free_heap: 1,
     uptime_s: 1,
@@ -330,11 +458,11 @@ test("cancel with reason=speech aborts speculation without clearing recording", 
   assert.equal(h.brain.aborted.length, 1);
   assert.ok(h.brain.aborted[0]?.includes("half"));
   assert.equal(h.state.recording, true);
-  assert.equal(h.edge.lastScreen(), undefined);
+  assert.equal(h.edge.lastScreen("vocat-1"), undefined);
 
   await cancel(h.ctx, "vocat-1", "noise");
   assert.equal(h.state.recording, false);
-  assert.equal(h.edge.lastScreen()?.status, "idle");
+  assert.equal(h.edge.lastScreen("vocat-1")?.status, "idle");
 });
 
 test("Delta Chat reply context arms only for the announcement and clears after one reply", async () => {
@@ -366,12 +494,10 @@ test("Delta Chat reply context arms only for the announcement and clears after o
   await playbackDone(h.ctx, { terminal_id: "vocat-1", stream_id: announceStreamId, aborted: false, underruns_delta: 0 });
   assert.ok((h.state.reply?.armedUntil ?? 0) > h.now.value);
 
-  // First voice turn routes once and clears state.reply.
   await commit(h.ctx, { terminal_id: "vocat-1", seq: 1, transcript: "Coming!", speech_at_ms: 0, audio_ms: 400 });
   assert.deepEqual(sent, ["Reply one."]);
   assert.equal(h.state.reply, undefined);
 
-  // Subsequent playback must never re-arm Delta Chat forwarding.
   await playbackDone(h.ctx, {
     terminal_id: "vocat-1",
     stream_id: h.state.audioStreamId ?? 99,
@@ -386,4 +512,150 @@ test("Delta Chat reply context arms only for the announcement and clears after o
     audio_ms: 400,
   });
   assert.deepEqual(sent, ["Reply one."]);
+});
+
+test("notCaught aborts speculation, clears intercomTarget and recording, and speaks recovery line", async () => {
+  const h = harness();
+  h.state.recording = true;
+  await speculate(h.ctx, { terminal_id: "vocat-1", seq: 1, transcript: "half guess", speech_at_ms: 0 });
+  h.state.intercomTarget = "mint";
+  let notified = 0;
+  h.ctx.notify = () => { notified++; };
+
+  await notCaught(h.ctx, "vocat-1");
+
+  assert.equal(h.brain.aborted.length, 1);
+  assert.equal(h.state.speculation, undefined);
+  assert.equal(h.state.intercomTarget, undefined);
+  assert.equal(h.state.recording, false);
+  assert.ok(notified >= 1);
+  assert.ok(h.edge.spoken.some((s) => s.text.includes(NOT_CAUGHT_LINE)));
+});
+
+test("deliverIntercom skips recording targets, stops prior audio, clears drawers, and chimes after speakStart", async () => {
+  const h = harness();
+  // Skip actively recording target cleanly so count stays 0.
+  h.mintState.recording = true;
+  const skipped = await deliverIntercom(h.ctx, {
+    fromLabel: "Sam",
+    fromCompanionId: "greg",
+    target: "mint",
+    message: "Dinner is ready",
+  });
+  assert.equal(skipped.matched, true);
+  assert.equal(skipped.count, 0);
+  assert.equal(h.edge.stopAudios.length, 0);
+  assert.equal(h.edge.starts.length, 0);
+
+  // Ready target in pair drawer: stopAudio -> clear drawer + restore brightness -> speakStart -> chime("intercom").
+  h.mintState.recording = false;
+  h.mintState.drawer = "pair";
+  h.mintState.drawerReturn = "more";
+  h.mintState.previousBrightness = 55;
+  const order: string[] = [];
+  const origStop = h.edge.stopAudio.bind(h.edge);
+  const origStart = h.edge.speakStart.bind(h.edge);
+  const origChime = h.edge.chime.bind(h.edge);
+  h.edge.stopAudio = (id) => { order.push(`stop:${id}`); origStop(id); };
+  h.edge.speakStart = (id, sid, voice) => { order.push(`start:${id}`); origStart(id, sid, voice); };
+  h.edge.chime = (id, kind) => { order.push(`chime:${id}:${kind}`); origChime(id, kind); };
+
+  const ok = await deliverIntercom(h.ctx, {
+    fromLabel: "Sam",
+    fromCompanionId: "greg",
+    target: "mint",
+    message: "Dinner is ready",
+  });
+  assert.equal(ok.count, 1);
+  assert.equal(h.mintState.drawer, "");
+  assert.equal(h.mintState.drawerReturn, undefined);
+  assert.equal(h.edge.powers.at(-1)?.brightness, 55);
+  assert.deepEqual(order, ["stop:vocat-2", "start:vocat-2", "chime:vocat-2:intercom"]);
+
+  // speakPhrase also clears an open pair drawer and restores brightness.
+  h.state.drawer = "pair";
+  h.state.drawerReturn = "more";
+  h.state.previousBrightness = 42;
+  await speakPhrase(h.ctx, "vocat-1", "Hello.");
+  assert.equal(h.state.drawer, "");
+  assert.equal(h.state.drawerReturn, undefined);
+  assert.equal(h.edge.powers.at(-1)?.brightness, 42);
+});
+
+test("voice fast-path supports multi-word/Unicode owner names, disambiguates non-self/online, rejects bare announce, and sleeps without waking", async () => {
+  const h = harness();
+  h.db.patchCompanion("greg", { ownerName: "Sam Smith" });
+  h.db.patchCompanion("mint", { ownerName: "José García" });
+  h.db.upsertCompanion({ id: "cake", name: "Cake", ownerName: "Mary Jane", form: "a cat", voice: "zoey", configured: true });
+
+  // Bare "announce ..." must fall through to OpenCode, not broadcast.
+  h.brain.nextTurn("I will let you know when it finishes.");
+  await commit(h.ctx, { terminal_id: "vocat-1", seq: 1, transcript: "announce when the timer is done", speech_at_ms: 0, audio_ms: 500 });
+  assert.equal(h.brain.inputs.length, 1);
+
+  // Explicit "announce to everyone ..." triggers zero-LLM broadcast.
+  await commit(h.ctx, { terminal_id: "vocat-1", seq: 2, transcript: "announce to everyone snacks are ready", speech_at_ms: 0, audio_ms: 500 });
+  assert.equal(h.brain.inputs.length, 1);
+  assert.ok(h.edge.spoken.some((s) => s.terminalId === "vocat-2" && s.text.includes("snacks are ready")));
+
+  // Multi-word & Unicode owner name matching ("Tell José García ...").
+  h.edge.spoken.length = 0;
+  await commit(h.ctx, { terminal_id: "vocat-1", seq: 3, transcript: "Tell José García dinner is ready", speech_at_ms: 0, audio_ms: 500 });
+  assert.equal(h.brain.inputs.length, 1);
+  assert.equal(
+    h.edge.spoken.filter((s) => s.terminalId === "vocat-2").map((s) => s.text).join(" "),
+    "Sam Smith says: dinner is ready",
+  );
+
+  // Disambiguation: prefer non-self and online when two companions share a first name.
+  h.db.patchCompanion("cake", { ownerName: "Sam Jones" });
+  assert.equal(
+    resolveCompanionTarget(h.db, "Sam", { excludeCompanionId: "greg" })?.id,
+    "cake",
+  );
+  h.db.patchCompanion("mint", { ownerName: "Sam Lee" });
+  assert.equal(
+    resolveCompanionTarget(h.db, "Sam", { excludeCompanionId: "greg", onlineCompanionIds: new Set(["mint"]) })?.id,
+    "mint",
+  );
+
+  // "go to sleep" chimes cancel + dims to 0 without speaking or rendering after power(0).
+  h.edge.spoken.length = 0;
+  h.edge.screens.length = 0;
+  h.edge.chimes.length = 0;
+  h.edge.powers.length = 0;
+  await commit(h.ctx, { terminal_id: "vocat-1", seq: 4, transcript: "go to sleep", speech_at_ms: 0, audio_ms: 400 });
+  assert.equal(h.brain.inputs.length, 1);
+  assert.deepEqual(h.edge.chimes, [{ terminalId: "vocat-1", kind: "cancel" }]);
+  assert.deepEqual(h.edge.powers, [{ terminalId: "vocat-1", brightness: 0 }]);
+  assert.equal(h.edge.spoken.length, 0);
+  assert.equal(h.edge.screens.length, 0);
+});
+
+test("history rows record assistant reply strictly after user message even on a fixed clock", async () => {
+  const h = harness();
+  // Normal LLM turn on fixed clock.
+  h.brain.nextTurn("Hello back.");
+  await commit(h.ctx, { terminal_id: "vocat-1", seq: 1, transcript: "hello", speech_at_ms: 0, audio_ms: 400 });
+  let msgs = h.db.listMessages({ companionId: "greg", limit: 10 }).messages;
+  assert.equal(msgs.length, 2);
+  assert.equal(msgs[0]?.role, "user");
+  assert.equal(msgs[1]?.role, "assistant");
+  assert.ok((msgs[1]?.tsMs ?? 0) > (msgs[0]?.tsMs ?? 0));
+
+  // Fast-path turn on fixed clock.
+  h.now.value += 1000;
+  await commit(h.ctx, { terminal_id: "vocat-1", seq: 2, transcript: "what time is it", speech_at_ms: 0, audio_ms: 400 });
+  msgs = h.db.listMessages({ companionId: "greg", limit: 10 }).messages;
+  assert.equal(msgs.at(-2)?.role, "user");
+  assert.equal(msgs.at(-1)?.role, "assistant");
+  assert.ok((msgs.at(-1)?.tsMs ?? 0) > (msgs.at(-2)?.tsMs ?? 0));
+
+  // Intercom turn on fixed clock.
+  h.now.value += 1000;
+  await commit(h.ctx, { terminal_id: "vocat-1", seq: 3, transcript: "Tell Leo dinner", speech_at_ms: 0, audio_ms: 400 });
+  msgs = h.db.listMessages({ companionId: "greg", limit: 10 }).messages;
+  assert.equal(msgs.at(-2)?.role, "user");
+  assert.equal(msgs.at(-1)?.role, "assistant");
+  assert.ok((msgs.at(-1)?.tsMs ?? 0) > (msgs.at(-2)?.tsMs ?? 0));
 });

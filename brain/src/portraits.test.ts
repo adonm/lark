@@ -54,7 +54,6 @@ test("generation is single-flight, atomic, normalised, announced and cleans supe
       normalizePortrait: async (path: string) => {
         normalizeCalls.push(path);
         writeFileSync(join(path, "pixel_idle.png"), sheet(64));
-        return 12;
       },
     },
     generate: async (prompt) => {
@@ -94,7 +93,7 @@ test("a non-square sheet is rejected before touching the database", async () => 
   const manager = new PortraitManager({
     db,
     dataDir: dir,
-    edge: { normalizePortrait: async () => 0 },
+    edge: { normalizePortrait: async () => undefined },
     generate: async () => sheet(512),
   });
   await assert.rejects(manager.request("greg", { prompt: "x" }), /1024×1024/);
@@ -110,7 +109,7 @@ test("generating a portrait for one companion keeps every other companion's port
   const manager = new PortraitManager({
     db,
     dataDir: dir,
-    edge: { normalizePortrait: async () => 0 },
+    edge: { normalizePortrait: async () => undefined },
     generate: async () => sheet(1024),
   });
   const gregId = await manager.request("greg", { prompt: "chameleon", form: "a green chameleon" });

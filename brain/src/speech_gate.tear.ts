@@ -89,8 +89,7 @@ const gateHost = host<App, Act, Record<string, unknown>, Snap>({
       case "speech_flow": {
         const ops: string[] = [];
         const edge = {
-          speakStart: async () => {
-            await Promise.resolve();
+          speakStart: () => {
             if (a.failStart) throw new Error("edge busy");
             ops.push("start");
           },

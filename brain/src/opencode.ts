@@ -57,7 +57,12 @@ export function formatModelSpec(ref: ModelRef): string {
 }
 
 function toCompanionInstruction(companion: CompanionInstruction): CompanionInstruction {
-  return { id: companion.id.toLowerCase(), name: companion.name, personality: companion.personality };
+  return {
+    id: companion.id.toLowerCase(),
+    name: companion.name,
+    personality: companion.personality,
+    ownerName: companion.ownerName.trim(),
+  };
 }
 
 export interface ModelRef {
@@ -70,6 +75,7 @@ export interface CompanionInstruction {
   id: string;
   name: string;
   personality: string;
+  ownerName: string;
 }
 
 export interface TestProvider {
@@ -594,10 +600,17 @@ export class Brain {
     const value = toCompanionInstruction(companion);
     this.#companions.set(sessionID, value);
     this.#unverified.delete(sessionID);
+    const payload = {
+      id: value.id,
+      name: value.name,
+      personality: value.personality,
+      ownerName: value.ownerName,
+      ...(value.ownerName === "" ? {} : { instruction: `Primary user: ${value.ownerName}` }),
+    };
     await this.#requireOc().experimental.session.instructions.entry.put({
       sessionID,
       key: "lark.companion",
-      value,
+      value: payload,
     });
   }
 
@@ -627,7 +640,8 @@ export class Brain {
     const same = cached !== undefined
       && cached.id === expected.id
       && cached.name === expected.name
-      && cached.personality === expected.personality;
+      && cached.personality === expected.personality
+      && cached.ownerName === expected.ownerName;
     if (same && !this.#unverified.has(sessionID)) return;
     if (same) {
       // The first turn after restart: rewrite only when the stored entry differs.
@@ -640,6 +654,7 @@ export class Brain {
         && (stored as Record<string, unknown>).id === expected.id
         && (stored as Record<string, unknown>).name === expected.name
         && (stored as Record<string, unknown>).personality === expected.personality
+        && (stored as Record<string, unknown>).ownerName === expected.ownerName
       ) return;
     }
     await this.setCompanion(sessionID, expected);

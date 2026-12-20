@@ -7,11 +7,20 @@ import { join } from "node:path";
 import { assert, choice, expect, host, test, type Choice } from "@anomaly/tear/mbt";
 import { CaptureStore } from "./capture.ts";
 import { LarkDb } from "./db.ts";
-import type { EdgeEventMap, Screen } from "./edge_client.ts";
+import type {
+  AmbientSpec,
+  EdgeApi,
+  EdgeEventMap,
+  EdgeEventName,
+  EdgeHealth,
+  HitBox,
+  MetronomeSpec,
+  Screen,
+  TuneNote,
+} from "./edge/types.ts";
 import type { SpeculationHandle, TurnDelta, TurnResult } from "./opencode.ts";
 import { PortraitManager } from "./portraits.ts";
-import { Router, type RouterDc, type RouterEdge, type TurnBrain } from "./router.ts";
-import type { SongMatch } from "./song_id.ts";
+import { Router, type RouterDc, type TurnBrain } from "./router.ts";
 
 async function yieldMicrotasks(turns = 2): Promise<void> {
   for (let i = 0; i < turns; i++) await Promise.resolve();
@@ -35,50 +44,39 @@ function fakePng(width = 1024, height = 1024): Buffer {
 
 const VALID_PNG = fakePng(1024, 1024);
 
-const TWO_BRANCH_STORY = `:: StoryTitle
-Two Paths
-
-:: Start
-You stand at a fork.
-[[Left -> LeftPath]]
-[[Right -> RightPath]]
-
-:: LeftPath {"end": true}
-You went left.
-
-:: RightPath {"end": true}
-You went right.
-`;
-
-class YieldingEdge implements RouterEdge {
+class YieldingEdge implements EdgeApi {
   readonly #listeners = new Map<string, Set<(event: unknown) => void>>();
   readonly screens = new Map<string, Screen[]>();
   readonly spoken: Array<{ terminalId: string; streamId: number; text: string }> = [];
   readonly activeCaptures = new Map<string, string>(); // terminalId -> outPath
   #streamSeq = 100;
 
-  on<K extends keyof EdgeEventMap>(name: K, listener: (event: EdgeEventMap[K]) => void): () => void;
-  on(name: "disconnected", listener: () => void): () => void;
-  on(name: string, listener: (event: never) => void): () => void {
+  on<K extends EdgeEventName>(name: K, listener: (event: EdgeEventMap[K]) => void): () => void {
     const set = this.#listeners.get(name) ?? new Set();
     set.add(listener as (event: unknown) => void);
     this.#listeners.set(name, set);
     return () => set.delete(listener as (event: unknown) => void);
   }
 
-  emit<K extends keyof EdgeEventMap>(name: K, event: EdgeEventMap[K]): void {
+  emit<K extends EdgeEventName>(name: K, event: EdgeEventMap[K]): void {
     for (const fn of [...(this.#listeners.get(name) ?? [])]) fn(event);
   }
 
-  async render(terminalId: string, screen: Screen): Promise<void> {
-    await yieldMicrotasks(2);
+  health(): EdgeHealth {
+    return {
+      ok: true,
+      models: { stt: { state: "ready" }, tts: { state: "ready" }, smart_turn: { state: "ready" }, silero: { state: "ready" } },
+      terminals: 2,
+    };
+  }
+
+  render(terminalId: string, screen: Screen): void {
     const list = this.screens.get(terminalId) ?? [];
     list.push(screen);
     this.screens.set(terminalId, list);
   }
 
-  async speakStart(terminalId: string, streamId: number, _voice: string): Promise<void> {
-    await yieldMicrotasks(2);
+  speakStart(terminalId: string, streamId: number, _voice: string): void {
     this.spoken.push({ terminalId, streamId, text: "" });
   }
 
@@ -87,34 +85,32 @@ class YieldingEdge implements RouterEdge {
   }
 
   speakEnd(_terminalId: string, _streamId: number): void {}
-
-  async stopAudio(_terminalId: string): Promise<void> {
-    await yieldMicrotasks(2);
-  }
-
-  chime(_terminalId: string, _kind: string): void {}
+  filler(_terminalId: string, _voice: string): void {}
+  stopAudio(_terminalId: string): void {}
+  chime(_terminalId: string, _kind: "tap" | "think" | "cancel" | "intercom" | "celebrate" | "ring"): void {}
   power(_terminalId: string, _brightness: number): void {}
   volume(_terminalId: string, _level: number): void {}
-
   previewVoice(_terminalId: string, _voice: string): void {}
+  startRec(_terminalId: string): void {}
+  cancelRec(_terminalId: string): void {}
 
-  async metronome(_terminalId: string, _bpm: number, _beats: number, _durationS: number): Promise<number> {
-    await yieldMicrotasks(3);
-    return ++this.#streamSeq;
+  metronome(_terminalId: string, _spec: MetronomeSpec, streamId?: number): number {
+    return streamId ?? ++this.#streamSeq;
   }
 
-  async playTune(_terminalId: string, _tempo: number, _style: string, _notes: unknown[]): Promise<number> {
-    await yieldMicrotasks(3);
-    return ++this.#streamSeq;
+  playTune(_terminalId: string, _notes: TuneNote[], _tempo: number, _style: "hum" | "chime" | "pluck", streamId?: number): number {
+    return streamId ?? ++this.#streamSeq;
   }
 
-  async captureStart(terminalId: string, outPath: string, _seconds: number): Promise<void> {
-    await yieldMicrotasks(2);
+  ambient(_terminalId: string, _spec: AmbientSpec, streamId?: number): number {
+    return streamId ?? ++this.#streamSeq;
+  }
+
+  captureStart(terminalId: string, _captureId: string, outPath: string, _seconds: number): void {
     this.activeCaptures.set(terminalId, outPath);
   }
 
-  async captureStop(terminalId: string): Promise<void> {
-    await yieldMicrotasks(1);
+  captureStop(terminalId: string): void {
     const outPath = this.activeCaptures.get(terminalId);
     if (outPath !== undefined) {
       this.activeCaptures.delete(terminalId);
@@ -122,15 +118,20 @@ class YieldingEdge implements RouterEdge {
     }
   }
 
-  async transcribe(_path: string): Promise<string> {
+  async transcribeFile(_path: string): Promise<string> {
     await yieldMicrotasks(4);
     return "transcribed clip";
   }
 
-  async normalizePortrait(dir: string): Promise<number> {
+  async ttsWav(): Promise<void> {}
+
+  hits(_terminalId: string): HitBox[] {
+    return [];
+  }
+
+  async normalizePortrait(dir: string): Promise<void> {
     await yieldMicrotasks(3);
     writeFileSync(join(dir, "idle.rgba"), Buffer.from([1, 2, 3, 4]));
-    return 1;
   }
 }
 
@@ -214,24 +215,21 @@ interface AsyncApp {
   cancelledTurnRan: boolean;
   metronomeWipedByStaleDone: boolean;
   homeBackOpenedMenu: boolean;
-  sharedStoryLeakedToT2: boolean;
 }
 
 type AsyncAction =
   | { type: "commit"; terminalId: "t1" | "t2"; text: string }
   | { type: "cancel"; terminalId: "t1" | "t2"; reason: "user" | "speech" }
-  | { type: "tap"; terminalId: "t1" | "t2"; action: "listen" | "stop" | "menu" | "menu-back" | "choice-0" | "choice-1" }
+  | { type: "tap"; terminalId: "t1" | "t2"; action: "listen" | "stop" | "menu-open" | "menu-back"; value?: string }
   | { type: "playback_done"; terminalId: "t1" | "t2"; streamId: number; aborted: boolean }
   | { type: "metronome" }
-  | { type: "identify" }
-  | { type: "finish_identify_capture"; terminalId: "t1" | "t2" }
   | { type: "audio_stop" }
+  | { type: "screen_intercom" }
   | { type: "capture_start" }
   | { type: "capture_finish" }
   | { type: "capture_transcribe_and_remove" }
   | { type: "portrait_request"; companionId: "cake" | "moss"; fail: boolean }
   | { type: "delete_moss" }
-  | { type: "open_story_shared" }
   | { type: "reconnect_t1" }
   | { type: "commit_then_cancel_during_render" }
   | { type: "metronome_during_stale_playback_done" }
@@ -252,43 +250,24 @@ interface AsyncSnap {
   t1StreamId: number | undefined;
   t1Speaking: boolean;
   t1Busy: boolean;
-  t1StoryPassage: number | undefined;
-  t2StoryPassage: number | undefined;
   captureState: string;
   activeCaptureOutPath: string | undefined;
   lastT1ScreenKind: string | undefined;
   cancelledTurnRan: boolean;
   metronomeWipedByStaleDone: boolean;
   homeBackOpenedMenu: boolean;
-  sharedStoryLeakedToT2: boolean;
 }
 
 interface AsyncState {
   t1DrawerBeforeBack: string | undefined;
-  sharedStoryOpened: boolean;
-  t2PassageBeforeT1Choice: number | undefined;
-}
-
-function trackJob(app: AsyncApp, p: Promise<unknown>): Promise<unknown> {
-  const tracked = p.catch(() => undefined).finally(() => app.pendingJobs.delete(tracked));
-  app.pendingJobs.add(tracked);
-  return tracked;
 }
 
 const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap>({
   open() {
     const dir = mkdtempSync(join(tmpdir(), "lark-tear-async-"));
     const db = new LarkDb(join(dir, "lark.db"));
-    db.upsertCompanion({ id: "cake", name: "Cake", form: "cat", personality: "bright", voice: "juniper", configured: true });
-    db.upsertCompanion({ id: "moss", name: "Moss", form: "turtle", personality: "calm", voice: "sterling", configured: true });
-    db.saveStory({
-      id: "two-paths",
-      title: "Two Paths",
-      twee: TWO_BRANCH_STORY,
-      author: "tester",
-      updatedAt: 1,
-      passages: 3,
-    });
+    db.upsertCompanion({ id: "cake", name: "Cake", ownerName: "Sam", form: "cat", personality: "bright", voice: "juniper", configured: true });
+    db.upsertCompanion({ id: "moss", name: "Moss", ownerName: "Leo", form: "turtle", personality: "calm", voice: "sterling", configured: true });
     const edge = new YieldingEdge();
     const brain = new YieldingBrain();
     const dcSent: Array<{ accountId: number; chatId: number; text: string }> = [];
@@ -323,7 +302,6 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
       cancelledTurnRan: false,
       metronomeWipedByStaleDone: false,
       homeBackOpenedMenu: false,
-      sharedStoryLeakedToT2: false,
     };
     const portraits = new PortraitManager({
       db,
@@ -346,10 +324,6 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
       brain,
       dc,
       portraits,
-      identifySong: async (): Promise<SongMatch> => {
-        await yieldMicrotasks(4);
-        return { matched: true, title: "Song", artist: "Artist" };
-      },
       now: () => {
         app.nowMs += 5;
         return app.nowMs;
@@ -375,6 +349,7 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
       width: 360,
       height: 360,
       shape: "round",
+      reconnects: 0,
     });
     edge.emit("terminal.connected", {
       terminal_id: "t2",
@@ -384,6 +359,7 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
       width: 360,
       height: 360,
       shape: "round",
+      reconnects: 0,
     });
     return app;
   },
@@ -416,21 +392,15 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
         }
         case "tap": {
           const t1Before = app.router.onlineTerminals().find((t) => t.id === "t1");
-          const t2Before = app.router.onlineTerminals().find((t) => t.id === "t2");
           const wasHome = action.terminalId === "t1" && action.action === "menu-back" && t1Before?.drawer === "";
-          const wasSharedStart =
-            action.terminalId === "t1" &&
-            action.action === "choice-0" &&
-            t1Before?.drawer === "story-reader" &&
-            t2Before?.drawer === "story-reader" &&
-            t1Before?.story?.passage === 0 &&
-            t2Before?.story?.passage === 0;
-          app.edge.emit("pointer.action", { terminal_id: action.terminalId, action: action.action, value: "" });
+          app.edge.emit("pointer.action", {
+            terminal_id: action.terminalId,
+            action: action.action,
+            value: action.value ?? "",
+          });
           await yieldMicrotasks(4);
           const t1After = app.router.onlineTerminals().find((t) => t.id === "t1");
-          const t2After = app.router.onlineTerminals().find((t) => t.id === "t2");
           if (wasHome && t1After?.drawer === "menu") app.homeBackOpenedMenu = true;
-          if (wasSharedStart && t2After?.story?.passage !== 0) app.sharedStoryLeakedToT2 = true;
           return { ok: true };
         }
         case "playback_done": {
@@ -447,23 +417,24 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
           const result = await app.router.audioMetronome("cake", 100, 4, 10);
           return { streamId: result.stream_id };
         }
-        case "identify": {
-          void trackJob(app, app.router.audioIdentify("cake", 5));
-          await yieldMicrotasks(3);
-          return { started: true };
-        }
-        case "finish_identify_capture": {
-          const outPath = app.edge.activeCaptures.get(action.terminalId);
-          if (outPath !== undefined) {
-            app.edge.activeCaptures.delete(action.terminalId);
-            app.edge.emit("capture.done", { terminal_id: action.terminalId, capture_id: "id", path: outPath, seconds: 5 });
-          }
-          await yieldMicrotasks(2);
-          return { finished: outPath !== undefined };
-        }
         case "audio_stop": {
           await app.router.audioStop("cake");
           return { stopped: true };
+        }
+        case "screen_intercom": {
+          app.edge.emit("pointer.action", { terminal_id: "t1", action: "menu-open", value: "intercom" });
+          await yieldMicrotasks(2);
+          app.edge.emit("pointer.action", { terminal_id: "t1", action: "intercom-all", value: "intercom-all" });
+          await yieldMicrotasks(2);
+          app.edge.emit("turn.commit", {
+            terminal_id: "t1",
+            seq: app.nextToken++,
+            transcript: "Dinner is ready",
+            speech_at_ms: app.nowMs,
+            audio_ms: 400,
+          });
+          await yieldMicrotasks(4);
+          return { ok: true };
         }
         case "capture_start": {
           const started = await app.captures.start("cake", 10);
@@ -510,10 +481,6 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
           }
           return { deleted: true };
         }
-        case "open_story_shared": {
-          await app.router.openStory("cake", "two-paths", true);
-          return { opened: true };
-        }
         case "reconnect_t1": {
           app.edge.emit("terminal.connected", {
             terminal_id: "t1",
@@ -523,13 +490,14 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
             width: 360,
             height: 360,
             shape: "round",
+            reconnects: 1,
           });
           await yieldMicrotasks(2);
           return { reconnected: true };
         }
         case "commit_then_cancel_during_render": {
           const t1 = app.router.onlineTerminals().find((t) => t.id === "t1");
-          if (t1 === undefined || t1.busy || t1.drawer === "story-reader") return { skipped: true };
+          if (t1 === undefined || t1.busy) return { skipped: true };
           const tag = `CANCEL_ME_${app.nextToken++}`;
           app.edge.emit("turn.commit", {
             terminal_id: "t1",
@@ -538,7 +506,7 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
             speech_at_ms: app.nowMs,
             audio_ms: 400,
           });
-          await yieldMicrotasks(1); // commit() is now suspended on await renderHome("thinking")!
+          // commit() is now suspended on await renderHome("thinking")!
           app.edge.emit("turn.cancel", { terminal_id: "t1", seq: app.nextToken++, reason: "user" });
           await yieldMicrotasks(12);
           const ran = app.brain.seenPrompts.some((p) => p.includes(tag));
@@ -547,10 +515,11 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
         }
         case "metronome_during_stale_playback_done": {
           const p = app.router.audioMetronome("cake", 100, 4, 10);
-          await yieldMicrotasks(3); // metronome is awaiting renderHome / edge.metronome
+          await yieldMicrotasks(3);
           const t1 = app.router.onlineTerminals().find((t) => t.id === "t1");
           const wasMetronome = t1?.audio === "metronome" && t1.speaking;
-          app.edge.emit("playback.done", { terminal_id: "t1", stream_id: 1, aborted: false, underruns_delta: 0 });
+          const staleId = (t1?.audioStreamId ?? 1) + 999;
+          app.edge.emit("playback.done", { terminal_id: "t1", stream_id: staleId, aborted: false, underruns_delta: 0 });
           if (wasMetronome && (t1?.audio !== "metronome" || !t1.speaking)) {
             app.metronomeWipedByStaleDone = true;
           }
@@ -602,15 +571,12 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
       t1StreamId: t1?.audioStreamId,
       t1Speaking: t1?.speaking ?? false,
       t1Busy: t1?.busy ?? false,
-      t1StoryPassage: t1?.story?.passage,
-      t2StoryPassage: t2?.story?.passage,
       captureState: app.captures.status("cake").state,
       activeCaptureOutPath: app.edge.activeCaptures.get("t1"),
       lastT1ScreenKind: t1Screens.at(-1)?.kind,
       cancelledTurnRan: app.cancelledTurnRan,
       metronomeWipedByStaleDone: app.metronomeWipedByStaleDone,
       homeBackOpenedMenu: app.homeBackOpenedMenu,
-      sharedStoryLeakedToT2: app.sharedStoryLeakedToT2,
     };
   },
 });
@@ -622,8 +588,6 @@ export default test<AsyncAction, AsyncState, { async: typeof asyncHost }>({
   hosts: { async: asyncHost },
   state: () => ({
     t1DrawerBeforeBack: undefined,
-    sharedStoryOpened: false,
-    t2PassageBeforeT1Choice: undefined,
   }),
   choices(w): Choice<AsyncAction>[] {
     const snap = w.snapshots.async;
@@ -634,16 +598,13 @@ export default test<AsyncAction, AsyncState, { async: typeof asyncHost }>({
       choice({ type: "tap", terminalId: "t1", action: "menu-back" }),
       choice({ type: "playback_done", terminalId: "t1", streamId: 1, aborted: false }),
       choice({ type: "metronome" }, 2),
-      choice({ type: "identify" }, 2),
-      choice({ type: "finish_identify_capture", terminalId: "t1" }),
       choice({ type: "audio_stop" }),
+      choice({ type: "screen_intercom" }, 2),
       choice({ type: "capture_start" }),
       choice({ type: "capture_finish" }),
       choice({ type: "capture_transcribe_and_remove" }),
       choice({ type: "portrait_request", companionId: "cake", fail: false }),
       choice({ type: "portrait_request", companionId: "cake", fail: true }),
-      choice({ type: "open_story_shared" }),
-      choice({ type: "tap", terminalId: "t1", action: "choice-0" }),
       choice({ type: "reconnect_t1" }),
       choice({ type: "commit_then_cancel_during_render" }, 2),
       choice({ type: "metronome_during_stale_playback_done" }, 2),
@@ -660,24 +621,16 @@ export default test<AsyncAction, AsyncState, { async: typeof asyncHost }>({
     if (a.type === "tap" && a.terminalId === "t1" && a.action === "menu-back" && snap.t1Drawer === "") {
       w.state.t1DrawerBeforeBack = "";
     }
-    if (a.type === "open_story_shared") {
-      w.state.sharedStoryOpened = true;
-    }
-    if (a.type === "tap" && a.terminalId === "t1" && a.action === "choice-0" && snap.t2StoryPassage === 0) {
-      w.state.t2PassageBeforeT1Choice = 0;
-    }
     w.hosts.async.send(a);
   },
   check(w) {
     const snap = w.snapshots.async;
-    // 1. No two voice turns may run concurrently on the same terminal/companion from overlapping commits!
     assert(
       snap.maxConcurrentTurns <= 1,
       "no-concurrent-voice-turns",
       `observed ${snap.maxConcurrentTurns} concurrent turns`,
     );
 
-    // 2. Deleting a capture mid-transcription must never leave an orphan .txt without its .wav!
     const wavs = new Set(snap.capFiles.filter((f) => f.endsWith(".wav")).map((f) => f.slice(0, -4)));
     const orphanTxts = snap.capFiles
       .filter((f) => f.endsWith(".txt"))
@@ -685,7 +638,6 @@ export default test<AsyncAction, AsyncState, { async: typeof asyncHost }>({
       .filter((base) => !wavs.has(base));
     expect(orphanTxts, "no-orphan-capture-transcripts").toEqual([]);
 
-    // 3. When no portrait requests are in-flight, no .tmp-* dirs and no unreferenced portrait dirs may exist!
     if (!snap.portraitBusyCake && !snap.portraitBusyMoss) {
       const temps = snap.portraitDirs.filter((d) => d.startsWith(".tmp-"));
       expect(temps, "no-leaked-portrait-temp-dirs").toEqual([]);
@@ -694,13 +646,8 @@ export default test<AsyncAction, AsyncState, { async: typeof asyncHost }>({
       expect(orphans, "no-orphan-portrait-dirs").toEqual([]);
     }
 
-    // 4. Choosing a story branch on t1 must not mutate t2's in-memory passage!
-    expect(snap.sharedStoryLeakedToT2, "multi-terminal-story-isolation").toEqual(false);
-    // 5. Pressing menu-back on Home must never open the menu!
     expect(snap.homeBackOpenedMenu, "home-menu-back-stays-home").toEqual(false);
-    // 6. Cancelling a turn while renderHome("thinking") is awaiting must stop the turn!
     expect(snap.cancelledTurnRan, "cancel-during-render-stops-turn").toEqual(false);
-    // 7. A stale playback.done during metronome startup must not wipe metronome state!
     expect(snap.metronomeWipedByStaleDone, "metronome-survives-stale-playback-done").toEqual(false);
   },
 });

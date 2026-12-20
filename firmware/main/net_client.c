@@ -15,7 +15,6 @@
 #include "esp_timer.h"
 #include "frame.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
@@ -37,24 +36,15 @@ enum {
 
 _Static_assert(FRAME_PACKET_CAP >= FRAME_HEADER_SIZE + FRAME_PIXELS * sizeof(uint16_t),
                "Receive buffer must fit full raw frames");
-_Static_assert((int)AUDIO_RECORD_CHUNK_SAMPLES == (int)LARK_RTP_SAMPLES, "Record cadence must be 20 ms (320 samples)");
+_Static_assert((int)AUDIO_RECORD_CHUNK_SAMPLES == (int)LARK_REC_PCM_SAMPLES,
+               "Record cadence must be 20 ms (320 samples)");
 
 typedef struct {
-    uint8_t kind;
     uint32_t session;
     uint16_t rev_lo;
     int x, y;
     int64_t ts_us;
-} input_t;
-
-typedef enum { CTRL_REC_START, CTRL_REC_END } ctrl_kind_t;
-
-typedef struct {
-    ctrl_kind_t kind;
-    uint32_t session;
-    uint16_t rec_session;
-    bool cancelled;
-} ctrl_msg_t;
+} tap_input_t;
 
 static const char *TAG = "net";
 
@@ -62,29 +52,27 @@ static char edge_host[128];
 static uint16_t edge_port = LARK_DEFAULT_DEVICE_PORT;
 
 static TaskHandle_t service;
-static QueueHandle_t ctrl_queue;
 static SemaphoreHandle_t hello_sem;
 static portMUX_TYPE input_lock = portMUX_INITIALIZER_UNLOCKED;
-static input_t inputs[INPUT_CAP], pending_drag;
-static unsigned input_head, input_count, drag_after;
+static tap_input_t inputs[INPUT_CAP];
+static unsigned input_head, input_count;
 
 static uint8_t *rx_buffer;
+static net_rec_slot_t *rec_tx_slots;
+static net_rec_ring_t rec_tx_ring;
 static bool tts_accepted;
+static uint32_t tts_audio_id;
 static audio_tts_splitter_t tts_split;
 
 static atomic_bool wifi_online;
 static atomic_uint socket_session, ready_session;
 static atomic_uint_fast64_t rec_ctrl_us;
-static atomic_bool rec_first_rtp;
+static atomic_bool rec_first_pcm;
 static uint32_t next_session;
 static uint32_t tcp_sessions;
 static net_backoff_t backoff;
 static portMUX_TYPE ack_lock = portMUX_INITIALIZER_UNLOCKED;
 static net_ack_t pending_ack;
-static bool has_resume_token;
-static uint8_t resume_token[LARK_RESUME_TOKEN_LEN];
-static uint32_t resume_window_ms;
-static int64_t resume_deadline_us;
 
 uint32_t net_client_session(void)
 {
@@ -130,15 +118,12 @@ static void wake_service(void)
     net_transport_kick();
 }
 
-static bool enqueue_session(input_t input)
+static bool enqueue_tap(tap_input_t input)
 {
     if (!input.session || !service) return false;
     bool full = false;
     portENTER_CRITICAL(&input_lock);
-    if (input.kind == LARK_PTR_DRAG) {
-        pending_drag = input;
-        drag_after = input_count;
-    } else if (input_count < INPUT_CAP) {
+    if (input_count < INPUT_CAP) {
         inputs[(input_head + input_count) % INPUT_CAP] = input;
         ++input_count;
     } else {
@@ -150,52 +135,58 @@ static bool enqueue_session(input_t input)
     return !full;
 }
 
-static bool next_input(input_t *input)
+static bool next_input(tap_input_t *input)
 {
-    bool available = true;
+    bool available = false;
     portENTER_CRITICAL(&input_lock);
-    if (pending_drag.session && !drag_after) {
-        *input = pending_drag;
-        pending_drag.session = 0;
-    } else if (input_count) {
+    if (input_count) {
         *input = inputs[input_head];
         input_head = (input_head + 1) % INPUT_CAP;
         --input_count;
-        if (drag_after) --drag_after;
-    } else {
-        available = false;
+        available = true;
     }
     portEXIT_CRITICAL(&input_lock);
     return available;
 }
 
-void net_client_pointer(uint8_t kind, int x, int y, uint16_t rev_lo)
+void net_client_tap(int x, int y, uint16_t rev_lo)
 {
     uint32_t session = ready_socket_session();
     if (!session) return;
-    enqueue_session((input_t){
-        .kind = kind, .session = session, .x = x, .y = y, .rev_lo = rev_lo, .ts_us = esp_timer_get_time(),
+    enqueue_tap((tap_input_t){
+        .session = session, .x = x, .y = y, .rev_lo = rev_lo, .ts_us = esp_timer_get_time(),
     });
 }
 
-bool net_client_rec_start(uint32_t session, uint16_t rec_session)
+bool net_client_rec_pcm(uint32_t session, uint16_t rec_session, const int16_t *pcm, size_t samples)
 {
-    if (!ctrl_queue || !session || ready_socket_session() != session) return false;
-    ctrl_msg_t msg = { .kind = CTRL_REC_START, .session = session, .rec_session = rec_session };
-    if (xQueueSend(ctrl_queue, &msg, 0) != pdPASS) return false;
+    if (!pcm || !samples || samples > LARK_REC_PCM_SAMPLES) return false;
+    if (!session || session != ready_socket_session()) return false;
+    if (!net_rec_ring_push_pcm(&rec_tx_ring, session, rec_session, pcm, samples * sizeof(int16_t))) {
+        atomic_fetch_add_explicit(&telemetry_io.audio_drops, 1, memory_order_relaxed);
+        return true;
+    }
     wake_service();
     return true;
 }
 
 void net_client_rec_end(uint32_t session, uint16_t rec_session, bool cancelled)
 {
-    if (!ctrl_queue || !session) return;
-    ctrl_msg_t msg = {
-        .kind = CTRL_REC_END, .session = session, .rec_session = rec_session, .cancelled = cancelled,
-    };
-    if (xQueueSend(ctrl_queue, &msg, pdMS_TO_TICKS(50)) == pdPASS) {
+    if (!session || session != ready_socket_session()) return;
+    if (net_rec_ring_push_end(&rec_tx_ring, session, rec_session, cancelled)) {
         wake_service();
-    } else {
+        return;
+    }
+    wake_service();
+    int64_t deadline = esp_timer_get_time() + 50000LL;
+    while (session == ready_socket_session() && esp_timer_get_time() < deadline) {
+        vTaskDelay(1);
+        if (net_rec_ring_push_end(&rec_tx_ring, session, rec_session, cancelled)) {
+            wake_service();
+            return;
+        }
+    }
+    if (session == ready_socket_session()) {
         ESP_LOGW(TAG, "Dropped REC_END (session=%" PRIu32 " rec=%u)", session, rec_session);
     }
 }
@@ -203,8 +194,8 @@ void net_client_rec_end(uint32_t session, uint16_t rec_session, bool cancelled)
 void net_client_tts_ack(uint32_t session, uint32_t audio_id, bool aborted)
 {
     if (!session || !audio_id) return;
-    // Acks share no ring with pointer input: the newest stream replaces an
-    // unsent ack, and the service loop retries until the frame is on the wire.
+    // Acks share no ring with tap input: the newest stream replaces an unsent
+    // ack, and the service loop retries until the frame is on the wire.
     portENTER_CRITICAL(&ack_lock);
     net_ack_submit(&pending_ack, session, audio_id, aborted);
     portEXIT_CRITICAL(&ack_lock);
@@ -224,7 +215,7 @@ static bool drain_ack_retry(void)
     portEXIT_CRITICAL(&ack_lock);
     if (!pending) return false;
 
-    lark_tts_ack_t wire = { .aborted = ack.aborted ? 1 : 0, .audio_id = (uint64_t)ack.audio_id };
+    lark_tts_ack_t wire = { .aborted = ack.aborted ? 1 : 0, .audio_id = ack.audio_id };
     if (send_tcp_frame(ack.session, LARK_MSG_TTS_ACK, &wire, sizeof(wire), true)) {
         portENTER_CRITICAL(&ack_lock);
         net_ack_sent(&pending_ack, &ack);
@@ -235,61 +226,61 @@ static bool drain_ack_retry(void)
     return true;
 }
 
-int16_t *net_client_rec_buf(void)
+static void drain_rec_tx(void)
 {
-    return net_transport_rtp_buf();
+    static uint8_t wire[sizeof(lark_rec_pcm_hdr_t) + LARK_REC_PCM_BYTES];
+    const net_rec_slot_t *slot;
+    while (!net_transport_broken() && (slot = net_rec_ring_peek(&rec_tx_ring)) != NULL) {
+        if (slot->session == ready_socket_session()) {
+            if (slot->kind == NET_REC_SLOT_PCM) {
+                size_t len = lark_encode_rec_pcm(wire, sizeof(wire), slot->rec_session, slot->pcm, slot->pcm_bytes);
+                if (len && send_tcp_frame(slot->session, LARK_MSG_REC_PCM, wire, (uint32_t)len, true) &&
+                    atomic_exchange_explicit(&rec_first_pcm, false, memory_order_relaxed)) {
+                    uint64_t dt = (uint64_t)esp_timer_get_time() -
+                                  atomic_load_explicit(&rec_ctrl_us, memory_order_relaxed);
+                    atomic_store_explicit(&telemetry_io.rec_start_us, (unsigned)dt, memory_order_relaxed);
+                }
+            } else if (slot->kind == NET_REC_SLOT_END) {
+                lark_rec_end_t end = { .session = slot->rec_session, .cancelled = slot->cancelled };
+                send_tcp_frame(slot->session, LARK_MSG_REC_END, &end, sizeof(end), true);
+            }
+        }
+        net_rec_ring_consume(&rec_tx_ring);
+    }
 }
 
-bool net_client_rec_pcm(uint32_t session, const int16_t *pcm, size_t samples)
+static void discard_rec_tx(void)
 {
-    if (!samples || samples > LARK_RTP_SAMPLES || !ready_socket_session() || session != net_client_session()) {
-        return false;
+    while (net_rec_ring_peek(&rec_tx_ring) != NULL) {
+        net_rec_ring_consume(&rec_tx_ring);
     }
-    bool sent = net_transport_send_rtp(LARK_RTP_PT_REC_PCM, pcm, samples);
-    if (sent && atomic_exchange_explicit(&rec_first_rtp, false, memory_order_relaxed)) {
-        uint64_t dt = (uint64_t)esp_timer_get_time() - atomic_load_explicit(&rec_ctrl_us, memory_order_relaxed);
-        atomic_store_explicit(&telemetry_io.rec_start_us, (unsigned)dt, memory_order_relaxed);
-    }
-    return sent;
 }
 
-static void send_input(const input_t *input)
+static void send_tap(const tap_input_t *input)
 {
     uint32_t session = input->session;
     if (session != atomic_load(&ready_session)) return;
-    lark_pointer_t ptr = {
-        .kind = input->kind,
-        .pad = 0,
+    lark_tap_t tap = {
         .x = (uint16_t)input->x,
         .y = (uint16_t)input->y,
         .rev_lo = input->rev_lo,
     };
-    if (send_tcp_frame(session, LARK_MSG_POINTER, &ptr, sizeof(ptr), true) && input->ts_us) {
+    if (send_tcp_frame(session, LARK_MSG_TAP, &tap, sizeof(tap), true) && input->ts_us) {
         uint64_t dt = (uint64_t)esp_timer_get_time() - (uint64_t)input->ts_us;
         atomic_store_explicit(&telemetry_io.ptr_send_us, (unsigned)dt, memory_order_relaxed);
     }
 }
 
-static bool send_hello(uint32_t session, uint16_t local_udp_port)
+static bool send_hello(uint32_t session)
 {
-    if (has_resume_token && resume_deadline_us > 0 && esp_timer_get_time() < resume_deadline_us) {
-        uint8_t rbuf[sizeof(lark_resume_t) + 64];
-        lark_resume_t r = { .proto_version = LARK_PROTO_VERSION };
-        memcpy(r.resume_token, resume_token, LARK_RESUME_TOKEN_LEN);
-        size_t rlen = lark_encode_resume(rbuf, sizeof(rbuf), &r, device_id);
-        if (rlen) return send_tcp_frame(session, LARK_MSG_RESUME, rbuf, (uint32_t)rlen, false);
-    }
-    uint32_t caps = LARK_CAP_DRAG | LARK_CAP_POINTER_REV;
-    if (BOARD_HAS_BATTERY) caps |= LARK_CAP_BATTERY | LARK_CAP_PANEL_SLEEP;
-    if (media_audio_ready()) caps |= LARK_CAP_EDGE_ENDPOINT;
+    uint8_t flags = 0;
+    if (BOARD_HAS_BATTERY) flags |= LARK_HELLO_BATTERY;
+    if (media_audio_ready()) flags |= LARK_HELLO_AUDIO;
 
     uint8_t buf[sizeof(lark_hello_t) + 512];
     lark_hello_t hello = {
         .proto_version = LARK_PROTO_VERSION,
-        .kind = LARK_KIND_HARDWARE,
-        .caps_mask = caps,
-        .display_formats = LARK_DISP_RGB565,
-        .frame_codecs = LARK_CODEC_RAW | LARK_CODEC_RLE565 | LARK_CODEC_LZ4 | LARK_CODEC_JPEG,
+        .flags = flags,
         .width = FRAME_WIDTH,
         .height = FRAME_HEIGHT,
 #ifdef LARK_BOX3
@@ -297,11 +288,17 @@ static bool send_hello(uint32_t session, uint16_t local_udp_port)
 #else
         .shape = LARK_SHAPE_ROUND,
 #endif
-        .udp_port = local_udp_port,
     };
-    size_t total = lark_encode_hello(buf, sizeof(buf), &hello, device_id, "", BOARD_NAME,
+    size_t total = lark_encode_hello(buf, sizeof(buf), &hello, device_id, BOARD_NAME,
                                      esp_app_get_description()->version, CONFIG_LARK_TOKEN);
     return total && send_tcp_frame(session, LARK_MSG_HELLO, buf, (uint32_t)total, false);
+}
+
+static int8_t clamp_i8(int v)
+{
+    if (v < -128) return -128;
+    if (v > 127) return 127;
+    return (int8_t)v;
 }
 
 static void send_status(uint32_t session)
@@ -309,14 +306,15 @@ static void send_status(uint32_t session)
     if (media_is_recording()) return;
     telemetry_t hw = telemetry_read();
     battery_status_t battery = battery_status();
+    uint8_t flags = 0;
+    // Lets the edge slow its keepalive and avoid waking a sleeping panel.
+    if (display_is_sleeping()) flags |= LARK_TELEMETRY_SLEEPING;
+    if (BOARD_HAS_BATTERY && battery.charging) flags |= LARK_TELEMETRY_CHARGING;
     lark_telemetry_t st = {
-        .wifi_rssi = (int16_t)hw.wifi_rssi,
-        .battery_pct = (int16_t)(BOARD_HAS_BATTERY ? battery.pct : -1),
-        .charging = (uint8_t)(BOARD_HAS_BATTERY && battery.charging ? 1 : 0),
+        .wifi_rssi = clamp_i8(hw.wifi_rssi),
+        .battery_pct = clamp_i8(BOARD_HAS_BATTERY ? battery.pct : -1),
         .cpu_pct = (uint8_t)(hw.cpu_pct > 100 ? 100 : hw.cpu_pct),
-        // Lets the edge slow its keepalive and the brain avoid waking a
-        // sleeping panel for every status tick.
-        .flags = display_is_sleeping() ? LARK_TELEMETRY_SLEEPING : 0,
+        .flags = flags,
         .free_heap = (uint32_t)hw.free_heap,
         .uptime_s = (uint32_t)hw.uptime_s,
     };
@@ -340,19 +338,12 @@ static void handle_tcp_message(uint32_t session, uint8_t type, const uint8_t *pa
     switch (type) {
     case LARK_MSG_WELCOME: {
         lark_welcome_t w;
-        char tid[32], cid[32];
-        if (!lark_decode_welcome(payload, len, &w, tid, sizeof(tid), cid, sizeof(cid))) return;
-        memcpy(resume_token, w.resume_token, LARK_RESUME_TOKEN_LEN);
-        has_resume_token = true;
-        resume_window_ms = w.resume_window_ms;
-        resume_deadline_us = 0;
-        net_transport_set_udp_peer(w.udp_port, w.ssrc);
+        if (!lark_decode_welcome(payload, len, &w) || w.proto_version != LARK_PROTO_VERSION) return;
         atomic_store(&ready_session, session);
         net_backoff_init(&backoff);
         if (hello_sem) xSemaphoreGive(hello_sem);
         display_set_link(true);
-        ESP_LOGI(TAG, "Edge welcome (id=%s comp=%s udp=%u ssrc=0x%08" PRIx32 ")",
-                 tid, cid, w.udp_port, w.ssrc);
+        ESP_LOGI(TAG, "Edge welcome (proto=%u)", w.proto_version);
         break;
     }
     case LARK_MSG_REJECT: {
@@ -360,10 +351,6 @@ static void handle_tcp_message(uint32_t session, uint8_t type, const uint8_t *pa
         char msg[128];
         if (!lark_decode_reject(payload, len, &reject, msg, sizeof(msg))) return;
         ESP_LOGW(TAG, "Edge rejected connection (reason=%u: %s)", reject.reason, msg);
-        if (reject.reason == LARK_REJECT_UNKNOWN_TERMINAL) {
-            has_resume_token = false;
-            resume_deadline_us = 0;
-        }
         break;
     }
     case LARK_MSG_FRAME:
@@ -374,14 +361,14 @@ static void handle_tcp_message(uint32_t session, uint8_t type, const uint8_t *pa
         break;
     case LARK_MSG_REC_CTRL: {
         lark_rec_ctrl_t ctrl;
-        if (!lark_decode_rec_ctrl(payload, len, &ctrl, NULL, 0)) return;
+        if (!lark_decode_rec_ctrl(payload, len, &ctrl)) return;
         if (ctrl.op == LARK_REC_STOP || ctrl.op == LARK_REC_CANCEL) {
             media_record_stop(ctrl.op == LARK_REC_CANCEL);
         } else if (ctrl.op == LARK_REC_START) {
             atomic_store_explicit(&rec_ctrl_us, (uint64_t)esp_timer_get_time(), memory_order_relaxed);
-            atomic_store_explicit(&rec_first_rtp, true, memory_order_relaxed);
-            if (!media_record_start(ctrl.session, (ctrl.flags & LARK_REC_TARGET_EDGE_EP) != 0)) {
-                lark_rec_end_t wire = { .session = ctrl.session, .cancelled = 1, .target_len = 0 };
+            atomic_store_explicit(&rec_first_pcm, true, memory_order_relaxed);
+            if (!media_record_start(ctrl.session)) {
+                lark_rec_end_t wire = { .session = ctrl.session, .cancelled = 1 };
                 send_tcp_frame(session, LARK_MSG_REC_END, &wire, sizeof(wire), true);
             }
         }
@@ -393,18 +380,22 @@ static void handle_tcp_message(uint32_t session, uint8_t type, const uint8_t *pa
     case LARK_MSG_TTS_CTRL: {
         lark_tts_ctrl_t ctrl;
         if (!lark_decode_tts_ctrl(payload, len, &ctrl)) return;
-        uint32_t audio_id = (uint32_t)ctrl.audio_id;
         if (ctrl.op == LARK_TTS_START) {
             tts_split = (audio_tts_splitter_t){ 0 };
-            tts_accepted = media_tts_start(audio_id);
-            if (!tts_accepted) net_client_tts_ack(session, audio_id, true);
-        } else {
-            // Always close on END: an overflow or interrupt may have stopped
-            // accepting PCM, but the stream still owes its one completion ack.
-            if (ctrl.op == LARK_TTS_END) media_tts_end();
-            else media_interrupt();
-            tts_accepted = false;
-            tts_split = (audio_tts_splitter_t){ 0 };
+            tts_accepted = media_tts_start(ctrl.audio_id);
+            tts_audio_id = tts_accepted ? ctrl.audio_id : 0;
+            if (!tts_accepted) net_client_tts_ack(session, ctrl.audio_id, true);
+        } else if (ctrl.op == LARK_TTS_END || ctrl.op == LARK_TTS_STOP) {
+            // Always close on matching END/STOP: an overflow or interrupt may have
+            // stopped accepting PCM, but the stream still owes its completion ack.
+            // Ignore stale controls carrying a mismatched nonzero audio_id.
+            bool applied = ctrl.op == LARK_TTS_END ? media_tts_end(ctrl.audio_id)
+                                                   : media_tts_stop(ctrl.audio_id);
+            if (applied || ctrl.audio_id == 0 || ctrl.audio_id == tts_audio_id) {
+                tts_accepted = false;
+                tts_audio_id = 0;
+                tts_split = (audio_tts_splitter_t){ 0 };
+            }
         }
         break;
     }
@@ -421,8 +412,7 @@ static void handle_tcp_message(uint32_t session, uint8_t type, const uint8_t *pa
         break;
     }
     case LARK_MSG_VOLUME:
-        if (len >= 1 && payload[0] <= 100 &&
-            audio_set_volume(payload[0], len >= 2 ? payload[1] != 0 : true) != ESP_OK) {
+        if (len >= 1 && payload[0] <= 100 && audio_set_volume(payload[0], true) != ESP_OK) {
             ESP_LOGW(TAG, "Could not set volume");
         }
         break;
@@ -438,30 +428,27 @@ static void close_sockets(void)
 {
     net_transport_close();
     if (atomic_exchange(&socket_session, 0)) {
-        bool was_ready = atomic_exchange(&ready_session, 0) != 0;
-        if (was_ready && has_resume_token && resume_window_ms > 0) {
-            resume_deadline_us = esp_timer_get_time() + (int64_t)resume_window_ms * 1000LL;
-        }
+        atomic_exchange(&ready_session, 0);
         tts_accepted = false;
+        tts_audio_id = 0;
         tts_split = (audio_tts_splitter_t){ 0 };
         media_link_lost();
         display_set_link(false);
     }
+    discard_rec_tx();
 }
 
 static bool open_connection(uint32_t *out_session)
 {
     struct sockaddr_in remote;
     if (!net_transport_resolve(edge_host, edge_port, &remote)) return false;
-
-    uint16_t local_udp_port = 0;
-    if (!net_transport_open(&remote, &local_udp_port)) return false;
+    if (!net_transport_open(&remote)) return false;
 
     if (++next_session == 0) ++next_session;
     uint32_t session = next_session;
 
     atomic_store(&socket_session, session);
-    if (!send_hello(session, local_udp_port)) {
+    if (!send_hello(session)) {
         close_sockets();
         return false;
     }
@@ -472,20 +459,6 @@ static bool open_connection(uint32_t *out_session)
     return true;
 }
 
-static void drain_ctrl(void)
-{
-    ctrl_msg_t msg;
-    while (ctrl_queue && xQueueReceive(ctrl_queue, &msg, 0) == pdPASS) {
-        if (msg.kind == CTRL_REC_START) {
-            lark_rec_start_t wire = { .session = msg.rec_session, .target_len = 0 };
-            send_tcp_frame(msg.session, LARK_MSG_REC_START, &wire, sizeof(wire), true);
-        } else if (msg.kind == CTRL_REC_END) {
-            lark_rec_end_t wire = { .session = msg.rec_session, .cancelled = msg.cancelled ? 1 : 0, .target_len = 0 };
-            send_tcp_frame(msg.session, LARK_MSG_REC_END, &wire, sizeof(wire), true);
-        }
-    }
-}
-
 static void run_session(uint32_t session)
 {
     int interval = telemetry_status_interval_ms(display_is_sleeping());
@@ -494,9 +467,9 @@ static void run_session(uint32_t session)
 
     while (atomic_load(&wifi_online) && net_transport_tcp_fd() >= 0 && !net_transport_broken()) {
         net_transport_drain_wake();
-        drain_ctrl();
-        input_t input;
-        while (next_input(&input)) send_input(&input);
+        drain_rec_tx();
+        tap_input_t input;
+        while (next_input(&input)) send_tap(&input);
         bool ack_waiting = drain_ack_retry();
 
         int64_t now_us = esp_timer_get_time();
@@ -613,11 +586,14 @@ esp_err_t net_client_init(void)
     if (!lark_parse_edge_url(CONFIG_LARK_URL, edge_host, sizeof(edge_host), &edge_port)) {
         return ESP_ERR_INVALID_ARG;
     }
-    net_transport_init();
     rx_buffer = heap_caps_malloc(FRAME_PACKET_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    ctrl_queue = xQueueCreate(16, sizeof(ctrl_msg_t));
+    rec_tx_slots = heap_caps_malloc(NET_REC_RING_CAP * sizeof(*rec_tx_slots), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!rec_tx_slots) {
+        rec_tx_slots = heap_caps_malloc(NET_REC_RING_CAP * sizeof(*rec_tx_slots), MALLOC_CAP_8BIT);
+    }
     hello_sem = xSemaphoreCreateBinary();
-    if (!rx_buffer || !ctrl_queue || !hello_sem ||
+    if (!rx_buffer || !rec_tx_slots || !hello_sem ||
+        !net_rec_ring_init(&rec_tx_ring, rec_tx_slots, NET_REC_RING_CAP) ||
         xTaskCreate(service_task, "net_service", 6144, NULL, 5, &service) != pdPASS) {
         goto fail;
     }
@@ -626,8 +602,8 @@ esp_err_t net_client_init(void)
 fail:
     free(rx_buffer);
     rx_buffer = NULL;
-    if (ctrl_queue) vQueueDelete(ctrl_queue);
-    ctrl_queue = NULL;
+    free(rec_tx_slots);
+    rec_tx_slots = NULL;
     if (hello_sem) vSemaphoreDelete(hello_sem);
     hello_sem = NULL;
     return ESP_ERR_NO_MEM;

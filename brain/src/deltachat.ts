@@ -3,13 +3,13 @@
 // traffic is text-only in both directions (inbound voice notes are decoded
 // with ffmpeg and transcribed, never re-encoded to Opus).
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { StdioDeltaChat, type T as DcTypes } from "@deltachat/jsonrpc-client";
 import type { Companion, LarkDb } from "./db.ts";
-import { parseTwee, slugFromTitle } from "./stories.ts";
+import type { EdgeApi } from "./edge/types.ts";
 import type { RemoteManager } from "./remote.ts";
 import {
   contactKey,
@@ -110,10 +110,9 @@ export type DcTurnHandler = (turn: DcPeerTurn) => Promise<string | undefined>;
 
 export interface DcServiceOptions {
   db: LarkDb;
-  edge: { transcribe(path: string): Promise<string> };
+  edge: Pick<EdgeApi, "transcribeFile">;
   onTurn: DcTurnHandler;
   onSay?: (companionId: string, text: string) => Promise<boolean | void>;
-  onStory?: (companionId: string, storyId: string) => Promise<void>;
   remote?: RemoteManager;
   relay?: string;
   rpc?: DcRpc;
@@ -123,6 +122,8 @@ export interface DcServiceOptions {
   log?: (line: string) => void;
   /** Test hook: return a 16 kHz mono WAV path for an audio attachment. */
   decodeVoice?: (path: string) => Promise<string>;
+  /** Milliseconds to wait after SIGTERM before escalating to SIGKILL in close(). */
+  shutdownTimeoutMs?: number;
 }
 
 export class DeltaChatError extends Error {
@@ -285,7 +286,7 @@ export class DcService {
       this.#ready = false;
       this.#rpc = undefined;
       dc.close();
-      this.#log(`Delta Chat rpc-server exited (${String(code ?? signal)}); restarting`);
+      if (!this.#closed) this.#log(`Delta Chat rpc-server exited (${String(code ?? signal)}); restarting`);
       this.#scheduleRestart();
     });
   }
@@ -308,8 +309,39 @@ export class DcService {
     this.#rpc = undefined;
     const child = this.#child;
     this.#child = undefined;
-    if (child !== undefined) {
-      child.kill("SIGTERM");
+    if (child !== undefined && child.exitCode === null && child.signalCode === null) {
+      const waitMs = this.#options.shutdownTimeoutMs ?? 2_000;
+      await new Promise<void>((resolveExit) => {
+        let settled = false;
+        const finish = (): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(killTimer);
+          child.off("exit", finish);
+          child.off("close", finish);
+          child.off("error", finish);
+          resolveExit();
+        };
+        const killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Child may have exited concurrently.
+            }
+          }
+          finish();
+        }, waitMs);
+        killTimer.unref?.();
+        child.once("exit", finish);
+        child.once("close", finish);
+        child.once("error", finish);
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          finish();
+        }
+      });
     }
     for (const dir of this.#tmpDirs) rmSync(dir, { recursive: true, force: true });
     this.#tmpDirs.clear();
@@ -565,11 +597,6 @@ export class DcService {
     }
     const sender = contactName(contact);
     const peer = normalizeAddress(contact.address);
-    const file = message.file ?? "";
-    if (!voice && file.toLowerCase().endsWith(".twee")) {
-      await this.importTweeAttachment(rpc, accountId, message.chatId, sender, file);
-      return;
-    }
     if (text === "") return;
 
     let privateTurn = false;
@@ -580,7 +607,6 @@ export class DcService {
           db: this.#db,
           ...(this.#options.remote === undefined ? {} : { remote: this.#options.remote }),
           ...(this.#options.onSay === undefined ? {} : { onSay: this.#options.onSay }),
-          ...(this.#options.onStory === undefined ? {} : { onStory: this.#options.onStory }),
         },
         rpc,
         accountId,
@@ -644,7 +670,7 @@ export class DcService {
     const dir = dirname(wav);
     if (wav.startsWith(tmpdir())) this.#tmpDirs.add(dir);
     try {
-      return (await this.#edge.transcribe(wav)).trim();
+      return (await this.#edge.transcribeFile(wav)).trim();
     } finally {
       rmSync(wav, { force: true });
       // Only remove the decoder's own temporary directory; an injected test
@@ -652,35 +678,6 @@ export class DcService {
       if (dir.startsWith(join(tmpdir(), "lark-dc-voice-"))) rmSync(dir, { recursive: true, force: true });
       this.#tmpDirs.delete(dir);
     }
-  }
-
-  async importTweeAttachment(rpc: DcRpc, accountId: number, chatId: number, sender: string, file: string): Promise<void> {
-    if (statSync(file).size > 1 << 20) {
-      await rpc.sendMsg(accountId, chatId, { text: "That story file is too large." });
-      return;
-    }
-    const raw = readFileSync(file, "utf8");
-    let parsed;
-    try {
-      parsed = parseTwee(raw);
-    } catch (error) {
-      await rpc.sendMsg(accountId, chatId, {
-        text: `Couldn't import that story: ${errMessage(error)}`,
-      });
-      return;
-    }
-    const id = slugFromTitle(parsed.title);
-    this.#db.saveStory({
-      id,
-      title: parsed.title,
-      twee: raw,
-      author: sender,
-      updatedAt: this.#now(),
-      passages: parsed.passages.length,
-    });
-    await rpc.sendMsg(accountId, chatId, {
-      text: `Imported “${parsed.title}” (${parsed.passages.length} passages).`,
-    });
   }
 
   async sendText(accountId: number, chatId: number, text: string): Promise<void> {

@@ -1,38 +1,57 @@
-// Deterministic in-process doubles for router, HTTP and portrait tests. They
-// implement only the interfaces the production classes consume; the binary
-// protocol itself is exercised by e2e.test.ts against the real Go edge.
+// Deterministic in-process doubles for router, HTTP, capture, and portrait
+// tests. FakeEdge implements EdgeApi directly with zero sockets.
 import type {
+  AmbientSpec,
+  CaptureDoneEvent,
+  CaptureProgressEvent,
+  EdgeApi,
   EdgeEventMap,
-  EdgeHealthReply,
-  EdgeHit,
+  EdgeEventName,
+  EdgeHealth,
+  HitBox,
+  MetronomeSpec,
   Screen,
-} from "./edge_client.ts";
-import type { EdgeCaptureDone, EdgeCaptureProgress } from "./edge_client.ts";
-import type { RouterEdge, TurnBrain, TurnDelta, TurnHandle, TurnResult } from "./router.ts";
+  TuneNote,
+} from "./edge/types.ts";
+import type { CompanionInstruction } from "./opencode.ts";
+import type { TurnBrain, TurnDelta, TurnHandle, TurnResult } from "./router.ts";
 
 type Listener = (event: unknown) => void;
 
-export class FakeEdge implements RouterEdge {
+export class FakeEdge implements EdgeApi {
   readonly #listeners = new Map<string, Set<Listener>>();
-  readonly screens: Array<{ terminalId: string; screen: Screen }> = [];
+  readonly screens: Array<{ terminalId: string; screen: Screen; full?: boolean }> = [];
   readonly spoken: Array<{ terminalId: string; streamId: number; text: string }> = [];
   readonly starts: Array<{ terminalId: string; streamId: number; voice: string }> = [];
   readonly ends: Array<{ terminalId: string; streamId: number }> = [];
+  readonly fillers: Array<{ terminalId: string; voice: string }> = [];
   readonly volumes: Array<{ terminalId: string; level: number }> = [];
   readonly previews: Array<{ terminalId: string; voice: string }> = [];
   readonly powers: Array<{ terminalId: string; brightness: number }> = [];
   readonly chimes: Array<{ terminalId: string; kind: string }> = [];
-  readonly hitsReply: EdgeHit[] = [];
+  readonly hitsReply: HitBox[] = [];
   readonly metronomes: Array<{ terminalId: string; bpm: number; beats: number; durationS: number }> = [];
-  readonly tunes: Array<{ terminalId: string; tempo: number; style: string; notes: unknown[] }> = [];
+  readonly tunes: Array<{ terminalId: string; tempo: number; style: string; notes: TuneNote[] }> = [];
   readonly ambients: Array<{ terminalId: string; kind: string; durationS: number }> = [];
-  readonly wavs: Array<{ terminalId: string; path: string; chime?: string }> = [];
-  readonly captures: Array<{ terminalId: string; path: string; seconds: number }> = [];
+  readonly recStarts: string[] = [];
+  readonly recCancels: string[] = [];
+  readonly stopAudios: string[] = [];
+  readonly captures: Array<{ terminalId: string; captureId: string; path: string; seconds: number }> = [];
   captureStops = 0;
   transcribeText = "";
   normalizeCalls: string[] = [];
+  healthReply: EdgeHealth = {
+    ok: true,
+    models: {
+      stt: { state: "ready" },
+      tts: { state: "ready" },
+      smart_turn: { state: "ready" },
+      silero: { state: "ready" },
+    },
+    terminals: 0,
+  };
 
-  on<K extends keyof EdgeEventMap>(name: K, listener: (event: EdgeEventMap[K]) => void): () => void {
+  on<K extends EdgeEventName>(name: K, listener: (event: EdgeEventMap[K]) => void): () => void {
     let set = this.#listeners.get(name);
     if (set === undefined) {
       set = new Set();
@@ -42,15 +61,19 @@ export class FakeEdge implements RouterEdge {
     return () => set?.delete(listener as Listener);
   }
 
-  emit<K extends keyof EdgeEventMap>(name: K, event: EdgeEventMap[K]): void {
-    for (const listener of this.#listeners.get(name) ?? []) listener(event);
+  emit<K extends EdgeEventName>(name: K, event: EdgeEventMap[K]): void {
+    for (const listener of [...(this.#listeners.get(name) ?? [])]) listener(event);
   }
 
-  async render(terminalId: string, screen: Screen): Promise<void> {
-    this.screens.push({ terminalId, screen });
+  health(): EdgeHealth {
+    return this.healthReply;
   }
 
-  async speakStart(terminalId: string, streamId: number, voice: string): Promise<void> {
+  render(terminalId: string, screen: Screen, full?: boolean): void {
+    this.screens.push({ terminalId, screen, ...(full === undefined ? {} : { full }) });
+  }
+
+  speakStart(terminalId: string, streamId: number, voice: string): void {
     this.starts.push({ terminalId, streamId, voice });
   }
 
@@ -62,9 +85,15 @@ export class FakeEdge implements RouterEdge {
     this.ends.push({ terminalId, streamId });
   }
 
-  async stopAudio(_terminalId: string): Promise<void> {}
+  filler(terminalId: string, voice: string): void {
+    this.fillers.push({ terminalId, voice });
+  }
 
-  chime(terminalId: string, kind: string): void {
+  stopAudio(terminalId: string): void {
+    this.stopAudios.push(terminalId);
+  }
+
+  chime(terminalId: string, kind: "tap" | "think" | "cancel" | "intercom" | "celebrate" | "ring"): void {
     this.chimes.push({ terminalId, kind });
   }
 
@@ -80,61 +109,72 @@ export class FakeEdge implements RouterEdge {
     this.previews.push({ terminalId, voice });
   }
 
-  async captureStart(terminalId: string, path: string, seconds: number): Promise<void> {
-    this.captures.push({ terminalId, path, seconds });
+  startRec(terminalId: string): void {
+    this.recStarts.push(terminalId);
   }
 
-  async captureStop(_terminalId: string): Promise<void> {
+  cancelRec(terminalId: string): void {
+    this.recCancels.push(terminalId);
+  }
+
+  captureStart(terminalId: string, captureId: string, outPath: string, seconds: number): void {
+    this.captures.push({ terminalId, captureId, path: outPath, seconds });
+  }
+
+  captureStop(_terminalId: string): void {
     this.captureStops++;
   }
 
-  async metronome(terminalId: string, bpm: number, beats: number, durationS: number): Promise<number> {
-    this.metronomes.push({ terminalId, bpm, beats, durationS });
-    return this.metronomes.length;
+  metronome(terminalId: string, spec: MetronomeSpec, streamId?: number): number {
+    this.metronomes.push({ terminalId, bpm: spec.bpm, beats: spec.beats, durationS: spec.durationS });
+    return streamId ?? this.metronomes.length;
   }
 
-  async playTune(terminalId: string, tempo: number, style: string, notes: unknown[]): Promise<number> {
+  playTune(
+    terminalId: string,
+    notes: TuneNote[],
+    tempo: number,
+    style: "hum" | "chime" | "pluck",
+    streamId?: number,
+  ): number {
     this.tunes.push({ terminalId, tempo, style, notes });
-    return this.tunes.length;
+    return streamId ?? this.tunes.length;
   }
 
-  async ambient(terminalId: string, kind: string, durationS: number): Promise<number> {
-    this.ambients.push({ terminalId, kind, durationS });
-    return 1000 + this.ambients.length;
+  ambient(terminalId: string, spec: AmbientSpec, streamId?: number): number {
+    this.ambients.push({ terminalId, kind: spec.kind, durationS: spec.durationS });
+    return streamId ?? 1000 + this.ambients.length;
   }
 
-  async playWav(terminalId: string, path: string, chime?: string): Promise<number> {
-    this.wavs.push({ terminalId, path, ...(chime === undefined ? {} : { chime }) });
-    return 2000 + this.wavs.length;
-  }
-
-  async normalizePortrait(dir: string): Promise<number> {
+  async normalizePortrait(dir: string): Promise<void> {
     this.normalizeCalls.push(dir);
-    return 12;
   }
 
-  async hits(_terminalId: string): Promise<{ rev: number; screen: string; mode: string; hits: EdgeHit[] }> {
-    return { rev: 1, screen: "home", mode: "idle", hits: this.hitsReply };
+  hits(_terminalId: string): HitBox[] {
+    return this.hitsReply;
   }
 
-  async transcribe(_path: string): Promise<string> {
+  async transcribeFile(_wavPath: string): Promise<string> {
     return this.transcribeText;
   }
 
-  async health(): Promise<EdgeHealthReply> {
-    return { models: {}, terminals: 0 };
-  }
+  async ttsWav(_voice: string, _text: string, _outPath: string): Promise<void> {}
 
-  emitCaptureDone(event: EdgeCaptureDone): void {
+  emitCaptureDone(event: CaptureDoneEvent): void {
     this.emit("capture.done", event);
   }
 
-  emitCaptureProgress(event: EdgeCaptureProgress): void {
+  emitCaptureProgress(event: CaptureProgressEvent): void {
     this.emit("capture.progress", event);
   }
 
-  lastScreen(): Screen | undefined {
-    return this.screens.at(-1)?.screen;
+  lastScreen(terminalId?: string): Screen | undefined {
+    if (terminalId === undefined) return this.screens.at(-1)?.screen;
+    for (let i = this.screens.length - 1; i >= 0; i--) {
+      const entry = this.screens[i];
+      if (entry?.terminalId === terminalId) return entry.screen;
+    }
+    return undefined;
   }
 }
 
@@ -145,8 +185,8 @@ export interface FakeTurn {
 }
 
 export class FakeBrain implements TurnBrain {
-  readonly sessions: Array<{ id: string; name: string; personality: string }> = [];
-  readonly companionUpdates: Array<{ sessionID: string; companion: { id: string; name: string; personality: string } }> = [];
+  readonly sessions: CompanionInstruction[] = [];
+  readonly companionUpdates: Array<{ sessionID: string; companion: CompanionInstruction }> = [];
   readonly inputs: Array<{ sessionID: string; text: string }> = [];
   readonly turns: FakeTurn[] = [];
   speculated: Array<TurnHandle & { transcript: string }> = [];
@@ -159,15 +199,12 @@ export class FakeBrain implements TurnBrain {
     this.turns.push({ deltas: deltas ?? [text], text });
   }
 
-  async createSession(companion: { id: string; name: string; personality: string }): Promise<string> {
+  async createSession(companion: CompanionInstruction): Promise<string> {
     this.sessions.push(companion);
     return `sess-${companion.id}`;
   }
 
-  async setCompanion(
-    sessionID: string,
-    companion: { id: string; name: string; personality: string },
-  ): Promise<void> {
+  async setCompanion(sessionID: string, companion: CompanionInstruction): Promise<void> {
     this.companionUpdates.push({ sessionID, companion });
   }
 

@@ -31,7 +31,7 @@ type Act =
   | { op: "metronome" }
   | { op: "tune" }
   | { op: "audio_stop" }
-  | { op: "open_story"; restart: boolean }
+  | { op: "intercom"; text: string }
   | { op: "wake_timer" }
   | { op: "advance"; ms: number }
   | { op: "disconnect" }
@@ -63,6 +63,7 @@ function connectBoard(app: App): void {
     height: 360,
     shape: "round",
     ip: "192.168.8.10",
+    reconnects: 0,
   });
 }
 
@@ -70,15 +71,7 @@ const voiceHost = host<App, Act, Record<string, unknown>, Snap>({
   open: async () => {
     const dir = mkdtempSync(join(tmpdir(), "lark-tear-voice-"));
     const db = new LarkDb(join(dir, "lark.db"));
-    db.upsertCompanion({ id: "greg", name: "Greg", form: "a chameleon", configured: true });
-    db.saveStory({
-      id: "lantern",
-      title: "Lantern",
-      twee: ":: StoryTitle\nLantern\n\n:: Start\nA light.\n[[Open->End]]\n\n:: End {\"end\": true}\nDone.\n",
-      author: "",
-      updatedAt: 1,
-      passages: 2,
-    });
+    db.upsertCompanion({ id: "greg", name: "Greg", ownerName: "Sam", form: "a chameleon", configured: true });
     const edge = new FakeEdge();
     const brain = new FakeBrain();
     const dcSent: Array<{ accountId: number; chatId: number; text: string }> = [];
@@ -207,8 +200,8 @@ const voiceHost = host<App, Act, Record<string, unknown>, Snap>({
         } catch (err) {
           return { error: err instanceof Error ? err.message : String(err) };
         }
-      case "open_story":
-        await app.router.openStory("greg", "lantern", a.restart);
+      case "intercom":
+        await app.router.deliverIntercom({ fromLabel: "Mom", target: "greg", message: a.text });
         return { ok: true };
       case "wake_timer":
         app.brain.nextTurn("Timer is done!");
@@ -298,7 +291,7 @@ export default test<Act, State, { voice: typeof voiceHost }>({
       choice<Act>({ op: "metronome" }),
       choice<Act>({ op: "tune" }),
       choice<Act>({ op: "audio_stop" }),
-      choice<Act>({ op: "open_story", restart: false }),
+      choice<Act>({ op: "intercom", text: "dinner ready" }),
       choice<Act>({ op: "wake_timer" }),
       choice<Act>({ op: "advance", ms: 70_000 }),
       choice<Act>({ op: "disconnect" }),

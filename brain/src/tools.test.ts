@@ -10,27 +10,17 @@ import { SpeculationGate } from "./oc_plugins.ts";
 import type { Library } from "./library.ts";
 import type { TimerScheduler } from "./timers.ts";
 
-const TWEE =
-  ":: StoryTitle\nLantern\n\n:: Start\nA small lantern waits.\n[[Pick it up->Inside]]\n\n:: Inside {\"end\": true}\nThe lantern glows.\n";
-
 const audioCalls: string[] = [];
 
-function deps(): ToolDeps {
+function deps(overrides: Partial<ToolDeps> = {}): ToolDeps {
   const dir = mkdtempSync(join(tmpdir(), "lark-tools-test-"));
   const db = new LarkDb(join(dir, "lark.db"));
-  db.upsertCompanion({ id: "greg", name: "Greg", form: "an old chameleon", configured: true });
-  db.saveStory({ id: "lantern", title: "Lantern", twee: TWEE, author: "", updatedAt: 1, passages: 2 });
+  db.upsertCompanion({ id: "greg", name: "Greg", ownerName: "Sam", form: "an old chameleon", configured: true });
+  db.upsertCompanion({ id: "mint", name: "Mint", ownerName: "Leo", form: "a moss frog", configured: true });
   const library = {
     search: (query: string, options: { source?: string; limit?: number }) => ({ query, ...options, results: [] }),
     read: (source: string, ref: string, section: number) => ({ source, ref, section, text: "text" }),
     list: (source: string, limit: number) => ({ source, limit, results: [] }),
-    sourceText: (source: string, ref: string) => ({
-      title: "Lantern",
-      ref,
-      author: "Sam",
-      text: "A small light.",
-      used: source === "auto" ? "simple" : source,
-    }),
   } as unknown as Library;
   const timers = {
     list: () => [],
@@ -46,10 +36,6 @@ function deps(): ToolDeps {
     tune: async (companionId, tempo, style, notes, title) => {
       audioCalls.push(`tune:${companionId}:${tempo}:${style}:${notes.length}:${title ?? ""}`);
       return { ok: true };
-    },
-    identify: async (companionId, seconds) => {
-      audioCalls.push(`identify:${companionId}:${seconds}`);
-      return { matched: false, terminal_id: "vocat-1", seconds };
     },
     stop: async (companionId) => {
       audioCalls.push(`stop:${companionId}`);
@@ -69,6 +55,7 @@ function deps(): ToolDeps {
     setVolume: (terminalId, volume) => db.setTerminalVolume(terminalId, volume),
     requestPortrait: () => undefined,
     now: () => 1_760_000_000_000,
+    ...overrides,
   };
 }
 
@@ -83,7 +70,7 @@ const VALID: Array<{ name: string; input: unknown }> = [
     name: "state",
     input: {
       companion_id: "Greg",
-      include: ["me", "companions", "terminals", "messages", "memory", "timers", "stories"],
+      include: ["me", "companions", "terminals", "messages", "memory", "timers"],
       messages_limit: 5,
       messages_cursor: { before_ts: 1, before_id: "m1" },
       channel: "in_person",
@@ -96,6 +83,7 @@ const VALID: Array<{ name: string; input: unknown }> = [
       companion_id: "greg",
       companion: {
         name: "Gregory",
+        owner_name: "Sammy",
         personality: "dry",
         voice: "juniper",
         form: "a cat",
@@ -117,7 +105,6 @@ const VALID: Array<{ name: string; input: unknown }> = [
       terminal: { terminal_id: "vocat-1", volume: 55 },
     },
   },
-  { name: "story", input: { op: "create", id: "little-light", twee: TWEE, author: "Sam" } },
   {
     name: "library",
     input: { op: "search", query: "otters", source: "simple", ref: "Otters", section: 0, limit: 5 },
@@ -134,12 +121,11 @@ test("native tools advertise a complete object schema and psychoscript codemode"
   const tools = nativeTools(d);
   assert.deepEqual(
     tools.map((entry) => entry.name),
-    ["state", "patch", "story", "library", "emit", "audio"],
+    ["state", "patch", "library", "emit", "audio"],
   );
   const expected: Record<string, string> = {
     state: "",
     patch: "",
-    story: "op",
     library: "op",
     emit: "",
     audio: "op",
@@ -162,10 +148,8 @@ test("every native tool accepts valid arguments including optional fields", asyn
     const d = deps();
     await tool(d, entry.name).execute(entry.input, { sessionID: "s", signal: new AbortController().signal });
   }
-  // The audio table covers the remaining operations with their optional fields.
   for (const input of [
     { op: "metronome", bpm: 120, beats: 3, duration_s: 10 },
-    { op: "identify", seconds: 8 },
     { op: "stop" },
   ]) {
     const d = deps();
@@ -180,10 +164,9 @@ test("every native tool rejects unknown keys, wrong types and out-of-bound value
     { name: "state", input: { companion_id: "greg", messages_limit: 0 }, message: /integer from 1 to 30/ },
     { name: "patch", input: { companion: { name: "x", bogus: 1 } }, message: /unknown field/ },
     { name: "patch", input: { companion: { voice: "not_a_voice" } }, message: /companion\.voice must be one of/ },
+    { name: "patch", input: { companion: { owner_name: 42 } }, message: /must be a string/ },
     { name: "patch", input: { terminal: { volume: "loud" } }, message: /must be a number/ },
     { name: "patch", input: { terminal: { volume: 101 } }, message: /integer from 0 to 100/ },
-    { name: "story", input: { op: "get", bogus: 1 }, message: /unknown field/ },
-    { name: "story", input: { op: 5 }, message: /must be one of/ },
     { name: "library", input: { op: "search", query: "x", bogus: 1 }, message: /unknown field/ },
     { name: "library", input: { op: "search", query: 5 }, message: /must be a string/ },
     { name: "library", input: { op: "list", limit: 31 }, message: /integer from 1 to 30/ },
@@ -201,6 +184,63 @@ test("every native tool rejects unknown keys, wrong types and out-of-bound value
       `${entry.name} accepted ${JSON.stringify(entry.input)}`,
     );
   }
+});
+
+test("patch companion.owner_name updates DB, session instructions, and SSE notify, without overwriting identity when patching another companion", async () => {
+  const synced: Array<{ sessionID: string; id: string; ownerName: string }> = [];
+  const refreshed: string[] = [];
+  const d = deps({
+    setCompanion: async (sessionID, companion) => {
+      synced.push({ sessionID, id: companion.id, ownerName: companion.ownerName });
+    },
+    refreshCompanion: async (companionId) => {
+      refreshed.push(companionId);
+    },
+  });
+  await tool(d, "patch").execute(
+    { companion: { owner_name: "Jordan" } },
+    { sessionID: "sess-1", signal: new AbortController().signal },
+  );
+  assert.equal(d.db.getCompanion("greg")?.ownerName, "Jordan");
+  assert.deepEqual(synced, [{ sessionID: "sess-1", id: "greg", ownerName: "Jordan" }]);
+  assert.deepEqual(refreshed, ["greg"]);
+
+  // Patching ANOTHER companion (mint) from greg's session must NOT overwrite greg's session instructions,
+  // and patching personality must still trigger refreshCompanion("mint").
+  synced.length = 0;
+  refreshed.length = 0;
+  await tool(d, "patch").execute(
+    { companion_id: "mint", companion: { personality: "extra bouncy" } },
+    { sessionID: "sess-1", signal: new AbortController().signal },
+  );
+  assert.equal(d.db.getCompanion("mint")?.personality, "extra bouncy");
+  assert.deepEqual(synced, [], "patching another companion must not overwrite caller session identity");
+  assert.deepEqual(refreshed, ["mint"]);
+});
+
+test("emit resolves companion id, companion name, owner_name, all/all rooms, and defaults to caller session companion", async () => {
+  const emitted: Array<{ to?: string; say?: string }> = [];
+  const d = deps({
+    companionFor: () => "mint",
+    emit: (event) => {
+      emitted.push({ to: event.to, say: event.say });
+    },
+  });
+  const ctx = { sessionID: "s", signal: new AbortController().signal };
+  await tool(d, "emit").execute({ to: "mint", say: "by id" }, ctx);
+  await tool(d, "emit").execute({ to: "MINT", say: "by name" }, ctx);
+  await tool(d, "emit").execute({ to: "leo", say: "by owner" }, ctx);
+  await tool(d, "emit").execute({ to: "ALL", say: "to all" }, ctx);
+  await tool(d, "emit").execute({ to: "All Rooms", say: "to all rooms" }, ctx);
+  await tool(d, "emit").execute({ say: "default self" }, ctx);
+  assert.deepEqual(emitted, [
+    { to: "mint", say: "by id" },
+    { to: "mint", say: "by name" },
+    { to: "mint", say: "by owner" },
+    { to: "all", say: "to all" },
+    { to: "all", say: "to all rooms" },
+    { to: "mint", say: "default self" },
+  ]);
 });
 
 test("lark.state defaults to the session companion and always reports now", async () => {
@@ -264,18 +304,12 @@ test("patch rejects unavailable portrait generation synchronously without mutati
 test("the speculation gate classifies read-only and mutating tools", async () => {
   const cases: Array<{ name: string; input: unknown; mutating: boolean }> = [
     { name: "state", input: { companion_id: "greg", include: ["me"] }, mutating: false },
-    { name: "story", input: { op: "get", id: "lantern" }, mutating: false },
     { name: "library", input: { op: "search", query: "otters" }, mutating: false },
     { name: "library", input: { op: "read", ref: "otters" }, mutating: false },
     { name: "library", input: { op: "list" }, mutating: false },
     { name: "patch", input: { companion: { name: "Patched" } }, mutating: true },
-    { name: "story", input: { op: "create", twee: TWEE }, mutating: true },
-    { name: "story", input: { op: "update", id: "lantern", twee: TWEE }, mutating: true },
-    { name: "story", input: { op: "delete", id: "lantern" }, mutating: true },
-    { name: "library", input: { op: "import", ref: "otters" }, mutating: true },
     { name: "audio", input: { op: "metronome", bpm: 100 }, mutating: true },
     { name: "audio", input: { op: "tune", notes: [{ note: "C4", beats: 1 }] }, mutating: true },
-    { name: "audio", input: { op: "identify" }, mutating: true },
     { name: "audio", input: { op: "stop" }, mutating: true },
     { name: "emit", input: { say: "hello" }, mutating: true },
   ];

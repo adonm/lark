@@ -3,16 +3,13 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 
 export const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
-  `CREATE TABLE IF NOT EXISTS companions (id TEXT PRIMARY KEY, name TEXT NOT NULL, configured INTEGER NOT NULL DEFAULT 0, personality TEXT NOT NULL DEFAULT '', voice TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, dc_account_id INTEGER NOT NULL DEFAULT 0, form TEXT NOT NULL DEFAULT '', portrait_id TEXT NOT NULL DEFAULT '', identity_version INTEGER NOT NULL DEFAULT 0, identity_synced INTEGER NOT NULL DEFAULT 0)`,
+  `CREATE TABLE IF NOT EXISTS companions (id TEXT PRIMARY KEY, name TEXT NOT NULL, configured INTEGER NOT NULL DEFAULT 0, personality TEXT NOT NULL DEFAULT '', voice TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, dc_account_id INTEGER NOT NULL DEFAULT 0, form TEXT NOT NULL DEFAULT '', portrait_id TEXT NOT NULL DEFAULT '', identity_version INTEGER NOT NULL DEFAULT 0, identity_synced INTEGER NOT NULL DEFAULT 0, owner_name TEXT NOT NULL DEFAULT '')`,
   `CREATE TABLE IF NOT EXISTS terminals (id TEXT PRIMARY KEY, kind TEXT NOT NULL, companion_id TEXT REFERENCES companions(id) ON DELETE SET NULL, ip TEXT NOT NULL DEFAULT '', port INTEGER NOT NULL DEFAULT 0, last_seen INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT '')`,
   `CREATE TABLE IF NOT EXISTS terminal_prefs (terminal_id TEXT PRIMARY KEY, volume INTEGER NOT NULL DEFAULT 55)`,
   `CREATE TABLE IF NOT EXISTS sessions (companion_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, updated_at INTEGER NOT NULL, contract_hash TEXT NOT NULL DEFAULT '', context_after_ms INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, companion_id TEXT NOT NULL, role TEXT NOT NULL, sender TEXT NOT NULL, text TEXT NOT NULL, source TEXT NOT NULL, card_title TEXT NOT NULL DEFAULT '', ts_ms INTEGER NOT NULL, channel TEXT NOT NULL DEFAULT '', peer TEXT NOT NULL DEFAULT '')`,
   `CREATE INDEX IF NOT EXISTS messages_companion_ts_id ON messages (companion_id, ts_ms, id)`,
   `CREATE TABLE IF NOT EXISTS memory (scope TEXT NOT NULL, key TEXT NOT NULL, value_json TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL, PRIMARY KEY (scope, key))`,
-  `CREATE TABLE IF NOT EXISTS stories (id TEXT PRIMARY KEY, title TEXT NOT NULL, twee TEXT NOT NULL, author TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, passages INTEGER NOT NULL DEFAULT 0)`,
-  `CREATE TABLE IF NOT EXISTS story_progress (companion_id TEXT NOT NULL, story_id TEXT NOT NULL, passage TEXT NOT NULL, page INTEGER NOT NULL DEFAULT 0, flags_json TEXT NOT NULL DEFAULT '{}', updated_at INTEGER NOT NULL, PRIMARY KEY (companion_id, story_id))`,
-  `CREATE INDEX IF NOT EXISTS story_progress_story ON story_progress (story_id)`,
   `CREATE TABLE IF NOT EXISTS timers (id TEXT PRIMARY KEY, companion_id TEXT NOT NULL, label TEXT NOT NULL, say TEXT NOT NULL, chime TEXT NOT NULL, wake_agent INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, fire_at TEXT NOT NULL, notes_json TEXT NOT NULL DEFAULT '[]', recur TEXT NOT NULL DEFAULT '')`,
 ] as const;
 
@@ -24,8 +21,6 @@ export const SCHEMA_TABLES = [
   "messages",
   "memory",
   "timers",
-  "stories",
-  "story_progress",
   "meta",
 ] as const;
 
@@ -56,6 +51,7 @@ export interface Companion {
   portraitId: string;
   identityVersion: number;
   identitySynced: boolean;
+  ownerName: string;
 }
 
 export interface CompanionUpsert {
@@ -70,6 +66,7 @@ export interface CompanionUpsert {
   portraitId?: string;
   identityVersion?: number;
   identitySynced?: boolean;
+  ownerName?: string;
 }
 
 export type CompanionPatch = Partial<Omit<Companion, "id">>;
@@ -86,11 +83,6 @@ export interface Terminal {
 
 export interface TerminalWithVolume extends Terminal {
   volume: number;
-}
-
-export interface StoryWithProgress {
-  story: StoryRow;
-  progress?: StoryProgressRow;
 }
 
 export interface SessionRow {
@@ -161,24 +153,6 @@ export interface MemoryRow<T = unknown> {
   updatedAt: number;
 }
 
-export interface StoryRow {
-  id: string;
-  title: string;
-  twee: string;
-  author: string;
-  updatedAt: number;
-  passages: number;
-}
-
-export interface StoryProgressRow {
-  companionId: string;
-  storyId: string;
-  passage: string;
-  page: number;
-  flags: Record<string, boolean | number>;
-  updatedAt: number;
-}
-
 export interface TimerRow {
   id: string;
   companionId: string;
@@ -206,6 +180,7 @@ interface CompanionSqlRow {
   portrait_id: string;
   identity_version: number;
   identity_synced: number;
+  owner_name?: string;
 }
 
 interface TimerSqlRow {
@@ -242,6 +217,7 @@ function companionFrom(row: CompanionSqlRow): Companion {
     portraitId: row.portrait_id,
     identityVersion: num(row.identity_version),
     identitySynced: intFlag(row.identity_synced),
+    ownerName: row.owner_name ?? "",
   };
 }
 
@@ -304,43 +280,6 @@ function sessionFrom(row: Record<string, unknown>): SessionRow {
   };
 }
 
-function storyFrom(row: Record<string, unknown>): StoryRow {
-  return {
-    id: String(row.id),
-    title: String(row.title),
-    twee: String(row.twee),
-    author: String(row.author),
-    updatedAt: num(row.updated_at as number),
-    passages: num(row.passages as number),
-  };
-}
-
-function flagsFrom(raw: unknown): Record<string, boolean | number> {
-  const flags: Record<string, boolean | number> = {};
-  try {
-    const parsed: unknown = JSON.parse(String(raw));
-    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-      for (const [key, value] of Object.entries(parsed)) {
-        if (typeof value === "boolean" || typeof value === "number") flags[key] = value;
-      }
-    }
-  } catch {
-    // A corrupt flags blob is treated as empty progress.
-  }
-  return flags;
-}
-
-function storyProgressFrom(row: Record<string, unknown>, prefix = ""): StoryProgressRow {
-  return {
-    companionId: String(row[`${prefix}companion_id`]),
-    storyId: String(row[`${prefix}story_id`]),
-    passage: String(row[`${prefix}passage`]),
-    page: num(row[`${prefix}page`] as number),
-    flags: flagsFrom(row[`${prefix}flags_json`]),
-    updatedAt: num(row[`${prefix}updated_at`] as number),
-  };
-}
-
 function memoryFrom<T = unknown>(row: Record<string, unknown>): MemoryRow<T> {
   return {
     scope: String(row.scope),
@@ -375,6 +314,12 @@ export class LarkDb {
     if (!timerCols.some((c) => c.name === "recur")) {
       this.#db.exec(`ALTER TABLE timers ADD COLUMN recur TEXT NOT NULL DEFAULT ''`);
     }
+    const companionCols = this.#db.prepare(`PRAGMA table_info(companions)`).all() as Array<{ name: string }>;
+    if (!companionCols.some((c) => c.name === "owner_name")) {
+      this.#db.exec(`ALTER TABLE companions ADD COLUMN owner_name TEXT NOT NULL DEFAULT ''`);
+    }
+    this.#db.exec(`DROP TABLE IF EXISTS story_progress`);
+    this.#db.exec(`DROP TABLE IF EXISTS stories`);
   }
 
   #stmt(sql: string): StatementSync {
@@ -464,11 +409,12 @@ export class LarkDb {
       portraitId: input.portraitId ?? "",
       identityVersion: input.identityVersion ?? 0,
       identitySynced: input.identitySynced ?? false,
+      ownerName: input.ownerName ?? "",
     };
     this.#stmt(
         `INSERT INTO companions
-           (id, name, configured, personality, voice, updated_at, dc_account_id, form, portrait_id, identity_version, identity_synced)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           (id, name, configured, personality, voice, updated_at, dc_account_id, form, portrait_id, identity_version, identity_synced, owner_name)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            name = excluded.name,
            configured = excluded.configured,
@@ -479,7 +425,8 @@ export class LarkDb {
            form = excluded.form,
            portrait_id = excluded.portrait_id,
            identity_version = excluded.identity_version,
-           identity_synced = excluded.identity_synced`,
+           identity_synced = excluded.identity_synced,
+           owner_name = excluded.owner_name`,
       )
       .run(
         saved.id,
@@ -493,6 +440,7 @@ export class LarkDb {
         saved.portraitId,
         saved.identityVersion,
         Number(saved.identitySynced),
+        saved.ownerName,
       );
     return saved;
   }
@@ -510,7 +458,6 @@ export class LarkDb {
       this.#stmt(`DELETE FROM sessions WHERE companion_id = ?`).run(key);
       this.#stmt(`DELETE FROM messages WHERE companion_id = ?`).run(key);
       this.#stmt(`DELETE FROM memory WHERE scope = ?`).run(`companion:${key}`);
-      this.#stmt(`DELETE FROM story_progress WHERE companion_id = ?`).run(key);
       this.#stmt(`DELETE FROM timers WHERE companion_id = ?`).run(key);
       this.#stmt(`DELETE FROM meta WHERE key LIKE ? ESCAPE '\\' OR key LIKE ? ESCAPE '\\' OR key = ?`).run(
         `${escapeLike(`dc_welcome:${key}:`)}%`,
@@ -796,91 +743,6 @@ export class LarkDb {
 
   deleteMemory(scope: string, key: string): void {
     this.#stmt(`DELETE FROM memory WHERE scope = ? AND key = ?`).run(scope, key);
-  }
-
-  // ---- stories ----------------------------------------------------------
-
-  saveStory(story: StoryRow): void {
-    this.#stmt(
-        `INSERT INTO stories (id, title, twee, author, updated_at, passages)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           title = excluded.title,
-           twee = excluded.twee,
-           author = excluded.author,
-           updated_at = excluded.updated_at,
-           passages = excluded.passages`,
-      )
-      .run(story.id, story.title, story.twee, story.author, story.updatedAt, story.passages);
-  }
-
-  getStory(id: string): StoryRow | undefined {
-    const row = this.#stmt(`SELECT * FROM stories WHERE id = ?`).get(id);
-    return row === undefined ? undefined : storyFrom(row);
-  }
-
-  listStories(): StoryRow[] {
-    return this.#stmt(`SELECT * FROM stories ORDER BY updated_at DESC, id`)
-      .all()
-      .map(storyFrom);
-  }
-
-  /** One JOIN for the remote story list instead of a progress query per story. */
-  listStoriesWithProgress(companionId: string): StoryWithProgress[] {
-    const rows = this.#stmt(
-      `SELECT s.*,
-              p.companion_id AS progress_companion_id,
-              p.story_id AS progress_story_id,
-              p.passage AS progress_passage,
-              p.page AS progress_page,
-              p.flags_json AS progress_flags_json,
-              p.updated_at AS progress_updated_at
-       FROM stories s
-       LEFT JOIN story_progress p ON p.story_id = s.id AND p.companion_id = ?
-       ORDER BY s.updated_at DESC, s.id`,
-    ).all(companionId.toLowerCase());
-    return rows.map((row) => ({
-      story: storyFrom(row),
-      ...(row.progress_story_id == null ? {} : { progress: storyProgressFrom(row, "progress_") }),
-    }));
-  }
-
-  deleteStory(id: string): void {
-    this.transaction(() => {
-      this.#stmt(`DELETE FROM story_progress WHERE story_id = ?`).run(id);
-      this.#stmt(`DELETE FROM stories WHERE id = ?`).run(id);
-    });
-  }
-
-  getStoryProgress(companionId: string, storyId: string): StoryProgressRow | undefined {
-    const row = this.#stmt(`SELECT * FROM story_progress WHERE companion_id = ? AND story_id = ?`)
-      .get(companionId.toLowerCase(), storyId);
-    return row === undefined ? undefined : storyProgressFrom(row);
-  }
-
-  saveStoryProgress(progress: StoryProgressRow): void {
-    this.#stmt(
-        `INSERT INTO story_progress (companion_id, story_id, passage, page, flags_json, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(companion_id, story_id) DO UPDATE SET
-           passage = excluded.passage,
-           page = excluded.page,
-           flags_json = excluded.flags_json,
-           updated_at = excluded.updated_at`,
-      )
-      .run(
-        progress.companionId.toLowerCase(),
-        progress.storyId,
-        progress.passage,
-        progress.page,
-        JSON.stringify(progress.flags),
-        progress.updatedAt,
-      );
-  }
-
-  deleteStoryProgress(companionId: string, storyId: string): void {
-    this.#stmt(`DELETE FROM story_progress WHERE companion_id = ? AND story_id = ?`)
-      .run(companionId.toLowerCase(), storyId);
   }
 
   // ---- timers -----------------------------------------------------------
