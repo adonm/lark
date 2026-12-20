@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -458,10 +459,11 @@ func (c *captureState) commit(u *utterance, cached string, reuse bool, inFlight 
 }
 
 func (c *captureState) commitText(text string, u *utterance, speechAt time.Time, seq uint64, specs int, stt time.Duration) {
+	audioMS := pcmDuration(len(u.pcm)).Milliseconds()
+	peak, rms := pcmPeakRMS(u.pcm)
 	if isFillerTranscript(text) {
-		audioMS := pcmDuration(len(u.pcm)).Milliseconds()
-		c.t.deps.e.logf("turn.not_caught terminal=%s audio_ms=%d stt_ms=%d text=%q",
-			c.t.info.id, audioMS, stt.Milliseconds(), text)
+		c.t.deps.e.logf("turn.not_caught terminal=%s audio_ms=%d voiced=%v peak=%d rms=%.0f stt_ms=%d text=%q",
+			c.t.info.id, audioMS, u.policy.voiced, peak, rms, stt.Milliseconds(), text)
 		c.t.deps.e.emit("turn.not_caught", map[string]any{"terminal_id": c.t.info.id})
 		return
 	}
@@ -475,14 +477,30 @@ func (c *captureState) commitText(text string, u *utterance, speechAt time.Time,
 	if !speechAt.IsZero() {
 		speechMS = speechAt.UnixMilli()
 	}
-	audioMS := pcmDuration(len(u.pcm)).Milliseconds()
-	c.t.deps.e.logf("turn.commit terminal=%s audio_ms=%d spec=%d stt_ms=%d",
-		c.t.info.id, audioMS, specs, stt.Milliseconds())
+	c.t.deps.e.logf("turn.commit terminal=%s audio_ms=%d voiced=%v peak=%d rms=%.0f spec=%d stt_ms=%d",
+		c.t.info.id, audioMS, u.policy.voiced, peak, rms, specs, stt.Milliseconds())
 	c.t.deps.e.emit("turn.commit", map[string]any{
 		"terminal_id": c.t.info.id, "seq": seq, "transcript": text,
 		"speech_at_ms": speechMS,
 		"audio_ms":     audioMS,
 	})
+}
+
+func pcmPeakRMS(pcm []byte) (int, float64) {
+	n := len(pcm) / 2
+	if n == 0 {
+		return 0, 0
+	}
+	var peak int
+	var sum float64
+	for i := 0; i+1 < len(pcm); i += 2 {
+		s := int(int16(le.Uint16(pcm[i:])))
+		if a := max(s, -s); a > peak {
+			peak = a
+		}
+		sum += float64(s) * float64(s)
+	}
+	return peak, math.Sqrt(sum / float64(n))
 }
 
 func (c *captureState) emitCancel(seq uint64, reason string) {

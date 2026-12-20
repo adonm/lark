@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -328,5 +329,49 @@ func TestEncodeWAV16MatchesWavHeader(t *testing.T) {
 	hdr := WavHeader(len(pcm))
 	if !bytes.Equal(wav[:44], hdr[:]) || !bytes.Equal(wav[44:], pcm) {
 		t.Fatal("encodeWAV16 mismatch")
+	}
+}
+
+func TestNormalizePCM16ForSTT(t *testing.T) {
+	// Constant DC offset has zero AC energy and is treated as silence.
+	dc := make([]byte, 320)
+	for i := range 160 {
+		binary.LittleEndian.PutUint16(dc[i*2:], uint16(int16(500)))
+	}
+	if got := normalizePCM16ForSTT(dc); got != nil {
+		t.Fatalf("constant DC returned %d bytes, want nil", len(got))
+	}
+
+	// Quiet clip (peak=20, rms~14) with a loud tap spike (20000) boosts cleanly
+	// without overflowing int16.
+	quiet := make([]byte, 1600*2)
+	for i := range 1600 {
+		s := int16(math.Round(20 * math.Sin(2*math.Pi*440*float64(i)/SampleRate)))
+		binary.LittleEndian.PutUint16(quiet[i*2:], uint16(s))
+	}
+	binary.LittleEndian.PutUint16(quiet[20:], uint16(int16(20000)))
+	norm := normalizePCM16ForSTT(quiet)
+	if len(norm) != len(quiet) {
+		t.Fatalf("normalized length = %d, want %d", len(norm), len(quiet))
+	}
+	var sq float64
+	for i := 200; i < 1600; i++ {
+		s := float64(int16(binary.LittleEndian.Uint16(norm[i*2:])))
+		sq += s * s
+	}
+	bodyRMS := math.Sqrt(sq / 1400)
+	if bodyRMS < 2000 {
+		t.Fatalf("normalized quiet body RMS = %.1f, want >= 2000", bodyRMS)
+	}
+
+	// Already-loud zero-DC signal (400 Hz = exact 4 cycles in 160 samples)
+	// passes through unmodified.
+	loud := make([]byte, 320)
+	for i := range 160 {
+		s := int16(math.Round(8000 * math.Sin(2*math.Pi*400*float64(i)/SampleRate)))
+		binary.LittleEndian.PutUint16(loud[i*2:], uint16(s))
+	}
+	if got := normalizePCM16ForSTT(loud); !bytes.Equal(got, loud) {
+		t.Fatal("already-loud zero-DC PCM was unexpectedly modified")
 	}
 }

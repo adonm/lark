@@ -4,15 +4,18 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -425,7 +428,8 @@ func (s *HexSTT) Transcribe(ctx context.Context, pcm []byte) (string, error) {
 		return "", err
 	}
 	pcm = pcm[:len(pcm)&^1]
-	if isSilentPCM(pcm) {
+	norm := normalizePCM16ForSTT(pcm)
+	if len(norm) == 0 {
 		return "", nil
 	}
 
@@ -447,7 +451,7 @@ func (s *HexSTT) Transcribe(ctx context.Context, pcm []byte) (string, error) {
 		return "", err
 	}
 
-	wav := encodeWAV16(pcm)
+	wav := encodeWAV16(norm)
 	q := url.Values{}
 	q.Set("model", s.model)
 	if s.lang != "" {
@@ -566,14 +570,78 @@ func encodeWAV16(pcm []byte) []byte {
 	return out
 }
 
-func isSilentPCM(pcm []byte) bool {
-	if len(pcm) == 0 {
-		return true
+const (
+	sttNormTargetRMS = 3000.0  // ~-20 dBFS speech target so low-gain ESP32 MEMS mics clear Hex's VAD
+	sttNormMaxGain   = 512.0   // caps gain on ultra-quiet clips
+	sttNormKnee      = 27850.0 // linear up to ~-1.4 dBFS; soft-clips stray tap spikes above
+)
+
+// normalizePCM16ForSTT removes DC offset and boosts quiet 16 kHz s16le clips up
+// to sttNormTargetRMS with a smooth soft-clip knee so low-gain hardware mics
+// (e.g. ES7210 at 0 dB gain) aren't rejected as silence by Hex's speech gate.
+// Returns nil for silence / constant-DC clips.
+func normalizePCM16ForSTT(pcm []byte) []byte {
+	n := len(pcm) / 2
+	if n == 0 {
+		return nil
 	}
-	for _, b := range pcm {
-		if b != 0 {
-			return false
+	var sum float64
+	for i := range n {
+		sum += float64(int16(binary.LittleEndian.Uint16(pcm[i*2:])))
+	}
+	mean := sum / float64(n)
+
+	var sqSum float64
+	for i := range n {
+		s := float64(int16(binary.LittleEndian.Uint16(pcm[i*2:]))) - mean
+		sqSum += s * s
+	}
+	rms := math.Sqrt(sqSum / float64(n))
+	if rms < 1e-6 {
+		return nil
+	}
+	if rms >= sttNormTargetRMS && math.Abs(mean) < 32 {
+		return pcm[:n*2]
+	}
+	refRMS := rms
+	// Use 85th-percentile 20 ms frame RMS as an upper bound on refRMS so a
+	// single brief touchscreen tap spike cannot starve quiet speech of gain.
+	const frameSamples = SampleRate / 50
+	if frames := n / frameSamples; frames >= 4 {
+		frameRMS := make([]float64, frames)
+		for f := range frames {
+			var fsq float64
+			base := f * frameSamples
+			for j := range frameSamples {
+				s := float64(int16(binary.LittleEndian.Uint16(pcm[(base+j)*2:]))) - mean
+				fsq += s * s
+			}
+			frameRMS[f] = math.Sqrt(fsq / frameSamples)
+		}
+		slices.Sort(frameRMS)
+		if p75 := frameRMS[((frames-1)*75)/100]; p75 > 1e-6 && p75 < refRMS {
+			refRMS = p75
 		}
 	}
-	return true
+	gain := 1.0
+	if refRMS < sttNormTargetRMS {
+		gain = min(sttNormMaxGain, sttNormTargetRMS/refRMS)
+	}
+	head := 32767.0 - sttNormKnee
+	out := make([]byte, n*2)
+	for i := range n {
+		v := (float64(int16(binary.LittleEndian.Uint16(pcm[i*2:]))) - mean) * gain
+		if v > sttNormKnee {
+			v = sttNormKnee + head*math.Tanh((v-sttNormKnee)/head)
+		} else if v < -sttNormKnee {
+			v = -sttNormKnee - head*math.Tanh((-v-sttNormKnee)/head)
+		}
+		if v > 32767 {
+			v = 32767
+		} else if v < -32768 {
+			v = -32768
+		}
+		binary.LittleEndian.PutUint16(out[i*2:], uint16(int16(math.Round(v))))
+	}
+	return out
 }
