@@ -23,6 +23,7 @@
 #include "display_logic.h"
 #include "frame.h"
 #include "net_logic.h"
+#include "peripherals_logic.h"
 #include "proto.h"
 #include "touch_gesture.h"
 
@@ -203,7 +204,9 @@ int main(int argc, char **argv)
     uint8_t hello_buf[sizeof(lark_hello_t) + 512], hbuf[LARK_PROTO_HDR_SIZE];
     lark_hello_t hello = {
         .proto_version = LARK_PROTO_VERSION,
-        .flags = (uint8_t)((BOARD_HAS_BATTERY ? LARK_HELLO_BATTERY : 0u) | LARK_HELLO_AUDIO),
+        .flags = (uint8_t)(LARK_HELLO_BATTERY | LARK_HELLO_AUDIO | LARK_HELLO_LED |
+                           LARK_HELLO_BUTTONS | LARK_HELLO_IMU | LARK_HELLO_ENV_SENSOR |
+                           LARK_HELLO_MUTE_SWITCH),
         .width = FRAME_WIDTH, .height = FRAME_HEIGHT,
 #ifdef LARK_BOX3
         .shape = LARK_SHAPE_RECT,
@@ -223,6 +226,8 @@ int main(int argc, char **argv)
         goto cleanup;
     }
     display_state_set_link(&dstate, true);
+    lark_sensors_t sensors = peripherals_pack_sensors(true, 23.45f, 51.20f, 4120u, false, true);
+    if (!send_frame(fd, &tx_seq, LARK_MSG_SENSORS, &sensors, sizeof(sensors))) goto cleanup;
 
     touch_gesture_t tg = { 0 };
     net_ack_t pending_ack = { 0 };
@@ -307,6 +312,14 @@ int main(int argc, char **argv)
         case LARK_MSG_TTS_PCM:
             if (tts_open && !audio_tts_feed(&tts_split, rx_buf, hdr.length, tts_pcm_sink, &tts_bytes)) goto cleanup;
             break;
+        case LARK_MSG_LED: {
+            lark_led_t led, norm;
+            if (!lark_decode_led(rx_buf, hdr.length, &led)) goto cleanup;
+            peripherals_led_normalize(&led, &norm);
+            lark_input_t inp = { .kind = LARK_INPUT_BUTTON_CLICK, .id = norm.mode, .value = norm.r };
+            if (!send_frame(fd, &tx_seq, LARK_MSG_INPUT, &inp, sizeof(inp))) goto cleanup;
+            break;
+        }
         default:
             break;
         }

@@ -131,6 +131,22 @@ static void test_tx_fixtures(void)
 
     lark_pong_t pong = { .payload = { 0xAA, 0xBB, 0xCC, 0xDD } };
     assert(sizeof(pong) == PROTO_FIXTURE_PONG_LEN && memcmp(&pong, proto_fixture_pong, sizeof(pong)) == 0);
+
+    lark_input_t inp = {
+        .kind = FIXTURE_INPUT_KIND,
+        .id = FIXTURE_INPUT_ID,
+        .value = FIXTURE_INPUT_VALUE,
+    };
+    assert(sizeof(inp) == PROTO_FIXTURE_INPUT_LEN && memcmp(&inp, proto_fixture_input, sizeof(inp)) == 0);
+
+    lark_sensors_t sens = {
+        .temp_c_x100 = FIXTURE_SENSORS_TEMP_C_X100,
+        .humidity_x100 = FIXTURE_SENSORS_HUMIDITY_X100,
+        .battery_mv = FIXTURE_SENSORS_BATTERY_MV,
+        .flags = FIXTURE_SENSORS_FLAGS,
+        .reserved = 0,
+    };
+    assert(sizeof(sens) == PROTO_FIXTURE_SENSORS_LEN && memcmp(&sens, proto_fixture_sensors, sizeof(sens)) == 0);
 }
 
 static void test_rx_fixtures(void)
@@ -186,6 +202,14 @@ static void test_rx_fixtures(void)
     assert(sizeof(vol) == PROTO_FIXTURE_VOLUME_LEN);
     memcpy(&vol, proto_fixture_volume, sizeof(vol));
     assert(vol.level == FIXTURE_VOLUME_LEVEL);
+
+    lark_led_t led = { 0 };
+    assert(lark_decode_led(proto_fixture_led, sizeof(proto_fixture_led), &led));
+    assert(led.mode == FIXTURE_LED_MODE && led.r == FIXTURE_LED_R &&
+           led.g == FIXTURE_LED_G && led.b == FIXTURE_LED_B &&
+           led.period_ms == FIXTURE_LED_PERIOD_MS);
+    assert(!lark_decode_led(proto_fixture_led, sizeof(proto_fixture_led) - 1, &led));
+    assert(!lark_decode_led(extra, sizeof(led) + 1, &led));
 }
 
 int main(void)
@@ -194,6 +218,6 @@ int main(void)
     test_url_parsing();
     test_tx_fixtures();
     test_rx_fixtures();
-    printf("PASS host proto tests (v2, 17 message layouts)\n");
+    printf("PASS host proto tests (v2, 20 message layouts)\n");
     return 0;
 }

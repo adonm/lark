@@ -30,6 +30,8 @@ export interface ScreenVoice {
   label: string;
 }
 
+export type CustomAccent = "mint" | "peach" | "sky" | "warn" | "danger";
+
 export type ScreenKind =
   | ""
   | "home"
@@ -40,7 +42,9 @@ export type ScreenKind =
   | "volume"
   | "pair_qr"
   | "stats"
-  | "detail";
+  | "detail"
+  | "custom_card"
+  | "custom_canvas";
 
 export interface Screen {
   kind: ScreenKind;
@@ -60,6 +64,14 @@ export interface Screen {
   grade?: number;
   /** When true, show the 1-tap Intercom shortcut on Home (default true on idle Home). */
   show_intercom?: boolean;
+  /** Accent palette key for custom_card / custom_canvas. */
+  accent?: CustomAccent;
+  /** Optional 0..100 progress bar for custom_card. */
+  progress?: number;
+  /** Pixel-art rows (up to 24x24) for custom_canvas. */
+  grid?: string[];
+  /** Optional single-character -> #RRGGBB map for custom_canvas. */
+  palette?: Record<string, string>;
 }
 
 export const STATIC_HIT_IDS = [
@@ -133,6 +145,50 @@ export interface MetronomeSpec {
   durationS: number;
 }
 
+export interface TerminalCapabilities {
+  battery: boolean;
+  audio: boolean;
+  led: boolean;
+  buttons: boolean;
+  imu: boolean;
+  env_sensor: boolean;
+  mute_switch: boolean;
+}
+
+export type TerminalInputKind =
+  | "button_click"
+  | "button_long"
+  | "mute_changed"
+  | "imu_shake"
+  | "imu_flip";
+
+export interface TerminalInputEvent {
+  terminal_id: string;
+  kind: TerminalInputKind;
+  id: number;
+  value: number;
+}
+
+export interface TerminalSensorsEvent {
+  terminal_id: string;
+  temp_c?: number;
+  humidity_pct?: number;
+  battery_mv?: number;
+  muted: boolean;
+  env_valid: boolean;
+  imu_valid: boolean;
+}
+
+export type LedMode = "off" | "on" | "blink_slow" | "blink_fast" | "pulse";
+
+export interface LedCommand {
+  mode: LedMode;
+  r?: number;
+  g?: number;
+  b?: number;
+  period_ms?: number;
+}
+
 export interface TerminalConnectedEvent {
   terminal_id: string;
   board: string;
@@ -142,6 +198,7 @@ export interface TerminalConnectedEvent {
   shape: "round" | "rect";
   ip: string;
   reconnects: number;
+  capabilities?: TerminalCapabilities;
 }
 
 export interface TerminalDisconnectedEvent {
@@ -216,6 +273,8 @@ export interface EdgeEventMap {
   "terminal.connected": TerminalConnectedEvent;
   "terminal.disconnected": TerminalDisconnectedEvent;
   "terminal.telemetry": TerminalTelemetryEvent;
+  "terminal.input": TerminalInputEvent;
+  "terminal.sensors": TerminalSensorsEvent;
   "turn.speculate": TurnSpeculateEvent;
   "turn.commit": TurnCommitEvent;
   "turn.cancel": TurnCancelEvent;
@@ -284,6 +343,7 @@ export interface EdgeApi {
   chime(terminalId: string, kind: "tap" | "think" | "cancel" | "intercom" | "celebrate" | "ring"): void;
   power(terminalId: string, level: number): void;
   volume(terminalId: string, level: number): void;
+  led(terminalId: string, cmd: LedCommand): void;
   metronome(terminalId: string, spec: MetronomeSpec, streamId?: number): number;
   playTune(terminalId: string, notes: TuneNote[], tempo: number, style: "hum" | "chime" | "pluck", streamId?: number): number;
   ambient(terminalId: string, spec: AmbientSpec, streamId?: number): number;

@@ -2,6 +2,7 @@
 #include "display.h"
 #include "media.h"
 #include "ota_server.h"
+#include "peripherals.h"
 #include "power.h"
 #include "wifi.h"
 #include "net_client.h"
@@ -41,9 +42,10 @@ void app_main(void)
     ESP_ERROR_CHECK(wifi_init_identity());
     ESP_ERROR_CHECK(media_init(audio_init() == ESP_OK));
     ESP_ERROR_CHECK(display_init());
+    if (power_start() != ESP_OK) ESP_LOGW(TAG, "Battery monitor unavailable");
+    if (peripherals_start() != ESP_OK) ESP_LOGW(TAG, "Peripherals unavailable");
     esp_err_t net = net_client_init();
     if (net != ESP_OK) ESP_LOGW(TAG, "Edge client unavailable: %s", esp_err_to_name(net));
-    if (power_start() != ESP_OK) ESP_LOGW(TAG, "Battery monitor unavailable");
     ESP_ERROR_CHECK(wifi_start(on_wifi));
     ESP_ERROR_CHECK(ota_server_start());
     ota_check_boot(boot_us);

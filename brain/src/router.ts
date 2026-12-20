@@ -9,8 +9,14 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type {
   EdgeApi,
+  LedCommand,
+  LedMode,
   PointerActionEvent,
+  Screen,
+  TerminalCapabilities,
   TerminalConnectedEvent,
+  TerminalInputEvent,
+  TerminalSensorsEvent,
   TerminalTelemetryEvent,
   TuneNote,
 } from "./edge/types.ts";
@@ -23,9 +29,14 @@ import { sanitizeSpeech } from "./speech.ts";
 import {
   NOT_CAUGHT_LINE,
   abortTerminal,
+  capabilitiesOf,
+  clearCustomTimer,
+  clearLedTimer,
+  defaultCapabilities,
   statusOf,
   transitionMode,
   type DrawerName,
+  type TerminalSensorsSnapshot,
   type TerminalState,
 } from "./router_internal.ts";
 import { Notifier, errMessage } from "./util.ts";
@@ -40,8 +51,48 @@ export type { TurnDelta, TurnResult };
 export type TurnHandle = SpeculationHandle;
 
 export { NOT_CAUGHT_LINE };
+export type { TerminalCapabilities, TerminalSensorsSnapshot };
 const DEFAULT_BRIGHTNESS = 85;
 const PORTRAIT_PATH = "/remote/api/portrait";
+const MAX_CUSTOM_DURATION_S = 300;
+const MAX_LED_DURATION_S = 300;
+const SENSOR_TEMP_NOTIFY_DELTA = 0.2;
+const SENSOR_HUMIDITY_NOTIFY_DELTA = 1;
+
+export interface TerminalHardwareInfo {
+  online: boolean;
+  capabilities: TerminalCapabilities;
+  sensors?: TerminalSensorsSnapshot;
+}
+
+export interface CustomScreenResult {
+  ok: boolean;
+  terminal_id?: string;
+  duration_s?: number;
+  error?: string;
+}
+
+export interface ClearCustomResult {
+  ok: boolean;
+  cleared: boolean;
+  terminal_id?: string;
+  error?: string;
+}
+
+export interface BrightnessResult {
+  ok: boolean;
+  terminal_id?: string;
+  level?: number;
+  error?: string;
+}
+
+export interface LedResult {
+  ok: boolean;
+  terminal_id?: string;
+  mode?: LedMode;
+  duration_s?: number;
+  error?: string;
+}
 
 export interface TurnBrain {
   createSession(companion: CompanionInstruction): Promise<string>;
@@ -66,6 +117,8 @@ export interface RemoteTerminal {
   volume: number;
   battery_pct?: number;
   charging?: boolean;
+  capabilities?: TerminalCapabilities;
+  sensors?: TerminalSensorsSnapshot;
 }
 
 export interface HouseholdRoom {
@@ -77,6 +130,7 @@ export interface HouseholdRoom {
   volume?: number;
   battery_pct?: number;
   charging?: boolean;
+  sensors?: TerminalSensorsSnapshot;
 }
 
 export interface RemoteTimerEntry {
@@ -130,6 +184,9 @@ export interface TerminalDiagnostic {
   busy: boolean;
   speaking: boolean;
   drawer: DrawerName | "";
+  custom: boolean;
+  capabilities: TerminalCapabilities;
+  sensors?: TerminalSensorsSnapshot;
 }
 
 export interface DiagnosticsSnapshot {
@@ -186,6 +243,7 @@ export class Router {
       closed: () => this.#closed,
       clearPortraitCache: () => this.#portraitCache.clear(),
       renderHome: (state, status, caption) => ui.renderHome(this.#ctx, state, status, caption),
+      activatePendingCustom: (state) => this.#activatePendingCustom(state),
       setVolume: (terminalId, level) => this.setVolume(terminalId, level),
       nextStream: () => this.#edge.nextStreamId(),
     };
@@ -207,6 +265,10 @@ export class Router {
       void this.#disconnected(event.terminal_id);
     });
     this.#edge.on("terminal.telemetry", (event) => this.#telemetry(event));
+    this.#edge.on("terminal.sensors", (event) => this.#sensors(event));
+    this.#edge.on("terminal.input", (event) => {
+      void this.#input(event).catch((error: unknown) => this.#log(`input: ${String(error)}`));
+    });
     this.#edge.on("pointer.action", (event) => {
       void this.#pointer(event).catch((error: unknown) => this.#log(`pointer: ${String(error)}`));
     });
@@ -298,6 +360,8 @@ export class Router {
         ...(state.telemetry === undefined
           ? {}
           : { battery_pct: state.telemetry.battery_pct, charging: state.telemetry.charging }),
+        capabilities: { ...capabilitiesOf(state) },
+        ...(state.sensors === undefined ? {} : { sensors: { ...state.sensors } }),
       });
     }
     for (const row of rows) {
@@ -337,6 +401,7 @@ export class Router {
         volume: primary.volume,
         ...(primary.battery_pct === undefined ? {} : { battery_pct: primary.battery_pct }),
         ...(primary.charging === undefined ? {} : { charging: primary.charging }),
+        ...(primary.sensors === undefined ? {} : { sensors: { ...primary.sensors } }),
       });
     }
     return rooms;
@@ -418,9 +483,31 @@ export class Router {
           (state.mode.kind === "speaking" && state.mode.turn !== undefined),
         speaking: state.mode.kind === "speaking",
         drawer: state.mode.kind === "drawer" ? state.mode.drawer : "",
+        custom: state.mode.kind === "custom",
+        capabilities: { ...capabilitiesOf(state) },
+        ...(state.sensors === undefined ? {} : { sensors: { ...state.sensors } }),
       })),
       models: Object.fromEntries(this.#models),
       timers: this.#db.listTimers().length,
+    };
+  }
+
+  stateSummary(terminalId: string): string {
+    const state = this.#terminals.get(terminalId);
+    const companion = this.companionForTerminal(terminalId);
+    if (companion === undefined) {
+      return `[state: ${voice.terminalSummaryParts(this.#ctx, state).join(" · ")}]`;
+    }
+    return voice.formatStateFooter(this.#ctx, companion, state);
+  }
+
+  hardwareInfo(terminalId: string): TerminalHardwareInfo | undefined {
+    const state = this.#terminals.get(terminalId);
+    if (state === undefined) return undefined;
+    return {
+      online: true,
+      capabilities: { ...capabilitiesOf(state) },
+      ...(state.sensors === undefined ? {} : { sensors: { ...state.sensors } }),
     };
   }
 
@@ -441,6 +528,10 @@ export class Router {
       id: info.terminal_id,
       companionId,
       info,
+      capabilities:
+        info.capabilities === undefined
+          ? defaultCapabilities(info.board)
+          : { ...info.capabilities },
       mode: { kind: "idle" },
       idleCaption: "",
       previousBrightness: DEFAULT_BRIGHTNESS,
@@ -472,7 +563,7 @@ export class Router {
     }
     state.companionId = companionId;
     delete state.reply;
-    if (state.mode.kind === "drawer" || state.mode.kind === "recording") {
+    if (state.mode.kind === "drawer" || state.mode.kind === "recording" || state.mode.kind === "custom") {
       transitionMode(this.#ctx, state, { kind: "idle" });
     }
     await ui.renderHome(this.#ctx, state, statusOf(state));
@@ -523,6 +614,275 @@ export class Router {
       state.telemetry = event;
       this.#changes.notify();
     }
+  }
+
+  #sensors(event: TerminalSensorsEvent): void {
+    const state = this.#terminals.get(event.terminal_id);
+    if (state === undefined) return;
+    const prev = state.sensors;
+    const next: TerminalSensorsSnapshot = {
+      ...(event.temp_c === undefined ? {} : { temp_c: event.temp_c }),
+      ...(event.humidity_pct === undefined ? {} : { humidity_pct: event.humidity_pct }),
+      ...(event.battery_mv === undefined ? {} : { battery_mv: event.battery_mv }),
+      muted: event.muted,
+      env_valid: event.env_valid,
+      imu_valid: event.imu_valid,
+      updated_at: new Date(this.#now()).toISOString(),
+    };
+    state.sensors = next;
+    const tempChanged =
+      prev === undefined ||
+      (prev.temp_c === undefined) !== (next.temp_c === undefined) ||
+      (prev.temp_c !== undefined &&
+        next.temp_c !== undefined &&
+        Math.abs(next.temp_c - prev.temp_c) >= SENSOR_TEMP_NOTIFY_DELTA);
+    const humidityChanged =
+      prev === undefined ||
+      (prev.humidity_pct === undefined) !== (next.humidity_pct === undefined) ||
+      (prev.humidity_pct !== undefined &&
+        next.humidity_pct !== undefined &&
+        Math.abs(next.humidity_pct - prev.humidity_pct) >= SENSOR_HUMIDITY_NOTIFY_DELTA);
+    if (
+      prev === undefined ||
+      prev.muted !== next.muted ||
+      prev.env_valid !== next.env_valid ||
+      prev.imu_valid !== next.imu_valid ||
+      tempChanged ||
+      humidityChanged
+    ) {
+      this.#changes.notify();
+    }
+  }
+
+  async #input(event: TerminalInputEvent): Promise<void> {
+    const state = this.#terminals.get(event.terminal_id);
+    if (state === undefined) return;
+    this.#log(`terminal.input id=${state.id} kind=${event.kind} btn=${event.id} value=${event.value}`);
+
+    switch (event.kind) {
+      case "button_click": {
+        if (event.id === 0) {
+          if (state.mode.kind === "speaking" || state.mode.kind === "thinking") {
+            await ui.handlePointer(this.#ctx, state, "stop", "");
+            return;
+          }
+          if (state.mode.kind === "recording") {
+            transitionMode(this.#ctx, state, { kind: "idle" });
+            await ui.renderHome(this.#ctx, state, "idle");
+            this.#changes.notify();
+            return;
+          }
+          if (state.mode.kind === "drawer" || state.mode.kind === "custom") {
+            transitionMode(this.#ctx, state, { kind: "idle" });
+            await ui.renderHome(this.#ctx, state, "idle");
+            this.#changes.notify();
+            return;
+          }
+          if (state.sensors?.muted === true) {
+            this.#edge.chime(state.id, "cancel");
+            await ui.renderHome(this.#ctx, state, "idle", "Mic switch is muted");
+            this.#changes.notify();
+            return;
+          }
+          transitionMode(this.#ctx, state, { kind: "recording" });
+          this.#edge.startRec(state.id);
+          this.#edge.chime(state.id, "tap");
+          await ui.renderHome(this.#ctx, state, "recording");
+          this.#changes.notify();
+          return;
+        }
+        if (event.id === 1) {
+          if (state.mode.kind === "idle") {
+            await ui.handlePointer(this.#ctx, state, "menu-intercom", "");
+            this.#changes.notify();
+            return;
+          }
+          delete state.reply;
+          transitionMode(this.#ctx, state, { kind: "idle" }, "stopped");
+          await ui.renderHome(this.#ctx, state, "idle");
+          this.#changes.notify();
+        }
+        return;
+      }
+      case "button_long": {
+        const stoppedByTransition =
+          state.mode.kind === "speaking" ||
+          (state.mode.kind === "thinking" && state.mode.streamId !== undefined);
+        delete state.reply;
+        transitionMode(this.#ctx, state, { kind: "idle" }, "stopped");
+        if (!stoppedByTransition) this.#edge.stopAudio(state.id);
+        this.#edge.chime(state.id, "cancel");
+        await ui.renderHome(this.#ctx, state, "idle");
+        this.#changes.notify();
+        return;
+      }
+      case "mute_changed": {
+        const muted = event.value !== 0;
+        const prev = state.sensors;
+        state.sensors = {
+          ...(prev?.temp_c === undefined ? {} : { temp_c: prev.temp_c }),
+          ...(prev?.humidity_pct === undefined ? {} : { humidity_pct: prev.humidity_pct }),
+          ...(prev?.battery_mv === undefined ? {} : { battery_mv: prev.battery_mv }),
+          muted,
+          env_valid: prev?.env_valid ?? false,
+          imu_valid: prev?.imu_valid ?? false,
+          updated_at: new Date(this.#now()).toISOString(),
+        };
+        if (muted && state.mode.kind === "recording") {
+          transitionMode(this.#ctx, state, { kind: "idle" });
+          this.#edge.chime(state.id, "cancel");
+          await ui.renderHome(this.#ctx, state, "idle", "Mic switch is muted");
+        }
+        this.#changes.notify();
+        return;
+      }
+      case "imu_shake": {
+        if (state.telemetry?.sleeping === true) {
+          this.#edge.power(state.id, state.previousBrightness || DEFAULT_BRIGHTNESS);
+        }
+        this.#edge.chime(state.id, "tap");
+        return;
+      }
+      case "imu_flip": {
+        if (event.value === 1 && state.mode.kind === "speaking") {
+          delete state.reply;
+          transitionMode(this.#ctx, state, { kind: "idle" }, "stopped");
+          await ui.renderHome(this.#ctx, state, "idle");
+          this.#changes.notify();
+        }
+        return;
+      }
+    }
+  }
+
+  #armCustomTimer(state: TerminalState, durationS: number): void {
+    clearCustomTimer(state);
+    if (durationS <= 0 || this.#closed) return;
+    const terminalId = state.id;
+    const timer = setTimeout(() => {
+      if (state.customTimer === timer) delete state.customTimer;
+      if (this.#closed || this.#terminals.get(terminalId) !== state) return;
+      if (state.mode.kind !== "custom") return;
+      transitionMode(this.#ctx, state, { kind: "idle" });
+      void ui.renderHome(this.#ctx, state, "idle").catch(() => undefined);
+      this.#changes.notify();
+    }, Math.round(durationS * 1000));
+    timer.unref?.();
+    state.customTimer = timer;
+  }
+
+  #activatePendingCustom(state: TerminalState): void {
+    const pending = state.pendingCustom;
+    delete state.pendingCustom;
+    if (pending === undefined || this.#closed || this.#terminals.get(state.id) !== state) return;
+    transitionMode(this.#ctx, state, { kind: "custom", screen: pending.screen }, "turn_complete");
+    this.#edge.render(state.id, pending.screen);
+    this.#armCustomTimer(state, pending.durationS);
+    this.#changes.notify();
+  }
+
+  showCustomScreen(terminalId: string, screen: Screen, durationS = 30): CustomScreenResult {
+    const state = this.#terminals.get(terminalId);
+    if (state === undefined) return { ok: false, error: "terminal is offline" };
+    const clampedDuration = Number.isFinite(durationS)
+      ? Math.max(0, Math.min(MAX_CUSTOM_DURATION_S, durationS))
+      : 30;
+    const companion = this.#db.getCompanion(state.companionId);
+    const dir = ui.portraitDir(this.#ctx, companion);
+    const resolved: Screen =
+      screen.asset_dir !== undefined || dir === undefined
+        ? screen
+        : { ...screen, asset_dir: dir };
+
+    // If an LLM turn is actively running on this terminal, render immediately
+    // without aborting the turn and arm custom mode once the turn settles.
+    const activeTurn =
+      state.mode.kind === "thinking" ||
+      (state.mode.kind === "speaking" && state.mode.turn !== undefined);
+    if (activeTurn) {
+      state.pendingCustom = { screen: resolved, durationS: clampedDuration };
+      this.#edge.render(terminalId, resolved);
+      this.#changes.notify();
+      return { ok: true, terminal_id: terminalId, duration_s: clampedDuration };
+    }
+
+    clearCustomTimer(state);
+    transitionMode(this.#ctx, state, { kind: "custom", screen: resolved });
+    this.#edge.render(terminalId, resolved);
+    this.#armCustomTimer(state, clampedDuration);
+    this.#changes.notify();
+    return { ok: true, terminal_id: terminalId, duration_s: clampedDuration };
+  }
+
+  clearCustomScreen(terminalId: string): ClearCustomResult {
+    const state = this.#terminals.get(terminalId);
+    if (state === undefined) return { ok: false, cleared: false, error: "terminal is offline" };
+    const hadPending = state.pendingCustom !== undefined;
+    delete state.pendingCustom;
+    if (state.mode.kind === "custom") {
+      transitionMode(this.#ctx, state, { kind: "idle" });
+      void ui.renderHome(this.#ctx, state, "idle").catch(() => undefined);
+      this.#changes.notify();
+      return { ok: true, cleared: true, terminal_id: terminalId };
+    }
+    if (hadPending) {
+      void ui.renderHome(this.#ctx, state, statusOf(state)).catch(() => undefined);
+      this.#changes.notify();
+      return { ok: true, cleared: true, terminal_id: terminalId };
+    }
+    return { ok: true, cleared: false, terminal_id: terminalId };
+  }
+
+  setTerminalBrightness(terminalId: string, level: number): BrightnessResult {
+    const state = this.#terminals.get(terminalId);
+    if (state === undefined) return { ok: false, error: "terminal is offline" };
+    const clamped = Math.max(0, Math.min(100, Math.round(level)));
+    if (clamped > 0) state.previousBrightness = clamped;
+    this.#edge.power(terminalId, clamped);
+    this.#changes.notify();
+    return { ok: true, terminal_id: terminalId, level: clamped };
+  }
+
+  setTerminalLed(terminalId: string, cmd: LedCommand, durationS?: number): LedResult {
+    const state = this.#terminals.get(terminalId);
+    if (state === undefined) return { ok: false, error: "terminal is offline" };
+    if (!capabilitiesOf(state).led) {
+      return {
+        ok: false,
+        terminal_id: terminalId,
+        error: "This companion's hardware does not have a controllable LED.",
+      };
+    }
+    clearLedTimer(state);
+    const normalized: LedCommand = {
+      mode: cmd.mode,
+      ...(cmd.r === undefined ? {} : { r: Math.max(0, Math.min(255, Math.round(cmd.r))) }),
+      ...(cmd.g === undefined ? {} : { g: Math.max(0, Math.min(255, Math.round(cmd.g))) }),
+      ...(cmd.b === undefined ? {} : { b: Math.max(0, Math.min(255, Math.round(cmd.b))) }),
+      ...(cmd.period_ms === undefined
+        ? {}
+        : { period_ms: Math.max(100, Math.min(10000, Math.round(cmd.period_ms))) }),
+    };
+    this.#edge.led(terminalId, normalized);
+    const clampedDuration =
+      durationS !== undefined && Number.isFinite(durationS)
+        ? Math.max(0, Math.min(MAX_LED_DURATION_S, durationS))
+        : 0;
+    if (normalized.mode !== "off" && clampedDuration > 0 && !this.#closed) {
+      const timer = setTimeout(() => {
+        if (state.ledTimer === timer) delete state.ledTimer;
+        if (this.#closed || this.#terminals.get(terminalId) !== state) return;
+        this.#edge.led(terminalId, { mode: "off" });
+      }, Math.round(clampedDuration * 1000));
+      timer.unref?.();
+      state.ledTimer = timer;
+    }
+    return {
+      ok: true,
+      terminal_id: terminalId,
+      mode: normalized.mode,
+      ...(clampedDuration > 0 && normalized.mode !== "off" ? { duration_s: clampedDuration } : {}),
+    };
   }
 
   async #pointer(event: PointerActionEvent): Promise<void> {

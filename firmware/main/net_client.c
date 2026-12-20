@@ -21,6 +21,7 @@
 #include "media.h"
 #include "net_logic.h"
 #include "net_transport.h"
+#include "peripherals.h"
 #include "power.h"
 #include "proto.h"
 #include "sdkconfig.h"
@@ -32,6 +33,8 @@ enum {
     WAKE_POLL_MS = 50,
     ACK_RETRY_MS = 20,
     INPUT_CAP = 24,
+    HW_INPUT_CAP = 8,
+    SENSORS_INTERVAL_MS = 30000,
 };
 
 _Static_assert(FRAME_PACKET_CAP >= FRAME_HEADER_SIZE + FRAME_PIXELS * sizeof(uint16_t),
@@ -46,6 +49,11 @@ typedef struct {
     int64_t ts_us;
 } tap_input_t;
 
+typedef struct {
+    uint32_t session;
+    lark_input_t ev;
+} hw_input_t;
+
 static const char *TAG = "net";
 
 static char edge_host[128];
@@ -56,6 +64,11 @@ static SemaphoreHandle_t hello_sem;
 static portMUX_TYPE input_lock = portMUX_INITIALIZER_UNLOCKED;
 static tap_input_t inputs[INPUT_CAP];
 static unsigned input_head, input_count;
+
+static portMUX_TYPE hw_input_lock = portMUX_INITIALIZER_UNLOCKED;
+static hw_input_t hw_inputs[HW_INPUT_CAP];
+static unsigned hw_input_head, hw_input_count;
+static atomic_bool sensors_dirty;
 
 static uint8_t *rx_buffer;
 static net_rec_slot_t *rec_tx_slots;
@@ -156,6 +169,46 @@ void net_client_tap(int x, int y, uint16_t rev_lo)
     enqueue_tap((tap_input_t){
         .session = session, .x = x, .y = y, .rev_lo = rev_lo, .ts_us = esp_timer_get_time(),
     });
+}
+
+static bool next_hw_input(hw_input_t *out)
+{
+    bool available = false;
+    portENTER_CRITICAL(&hw_input_lock);
+    if (hw_input_count) {
+        *out = hw_inputs[hw_input_head];
+        hw_input_head = (hw_input_head + 1) % HW_INPUT_CAP;
+        --hw_input_count;
+        available = true;
+    }
+    portEXIT_CRITICAL(&hw_input_lock);
+    return available;
+}
+
+void net_client_input(uint8_t kind, uint8_t id, uint8_t value)
+{
+    uint32_t session = ready_socket_session();
+    if (!session || !service) return;
+    bool full = false;
+    portENTER_CRITICAL(&hw_input_lock);
+    if (hw_input_count < HW_INPUT_CAP) {
+        hw_inputs[(hw_input_head + hw_input_count) % HW_INPUT_CAP] = (hw_input_t){
+            .session = session,
+            .ev = { .kind = kind, .id = id, .value = value },
+        };
+        ++hw_input_count;
+    } else {
+        full = true;
+    }
+    portEXIT_CRITICAL(&hw_input_lock);
+    if (full) atomic_fetch_add_explicit(&telemetry_io.input_drops, 1, memory_order_relaxed);
+    else wake_service();
+}
+
+void net_client_sensors_dirty(void)
+{
+    atomic_store(&sensors_dirty, true);
+    if (ready_socket_session()) wake_service();
 }
 
 bool net_client_rec_pcm(uint32_t session, uint16_t rec_session, const int16_t *pcm, size_t samples)
@@ -271,9 +324,22 @@ static void send_tap(const tap_input_t *input)
     }
 }
 
+static void send_hw_input(const hw_input_t *input)
+{
+    if (input->session != atomic_load(&ready_session)) return;
+    send_tcp_frame(input->session, LARK_MSG_INPUT, &input->ev, sizeof(input->ev), true);
+}
+
+static void send_sensors(uint32_t session)
+{
+    lark_sensors_t sensors;
+    peripherals_poll_sensors(&sensors);
+    send_tcp_frame(session, LARK_MSG_SENSORS, &sensors, sizeof(sensors), true);
+}
+
 static bool send_hello(uint32_t session)
 {
-    uint8_t flags = 0;
+    uint8_t flags = peripherals_hello_flags();
     if (BOARD_HAS_BATTERY) flags |= LARK_HELLO_BATTERY;
     if (media_audio_ready()) flags |= LARK_HELLO_AUDIO;
 
@@ -344,6 +410,8 @@ static void handle_tcp_message(uint32_t session, uint8_t type, const uint8_t *pa
         if (hello_sem) xSemaphoreGive(hello_sem);
         display_set_link(true);
         ESP_LOGI(TAG, "Edge welcome (proto=%u)", w.proto_version);
+        atomic_store(&sensors_dirty, false);
+        send_sensors(session);
         break;
     }
     case LARK_MSG_REJECT: {
@@ -416,6 +484,11 @@ static void handle_tcp_message(uint32_t session, uint8_t type, const uint8_t *pa
             ESP_LOGW(TAG, "Could not set volume");
         }
         break;
+    case LARK_MSG_LED: {
+        lark_led_t led;
+        if (lark_decode_led(payload, len, &led)) peripherals_set_led(&led);
+        break;
+    }
     case LARK_MSG_PING:
         if (len == 4) send_tcp_frame(session, LARK_MSG_PONG, payload, 4, false);
         break;
@@ -429,11 +502,18 @@ static void close_sockets(void)
     net_transport_close();
     if (atomic_exchange(&socket_session, 0)) {
         atomic_exchange(&ready_session, 0);
+        atomic_store(&sensors_dirty, false);
+        portENTER_CRITICAL(&hw_input_lock);
+        hw_input_head = 0;
+        hw_input_count = 0;
+        portEXIT_CRITICAL(&hw_input_lock);
         tts_accepted = false;
         tts_audio_id = 0;
         tts_split = (audio_tts_splitter_t){ 0 };
         media_link_lost();
         display_set_link(false);
+        const lark_led_t off = { .mode = LARK_LED_OFF };
+        peripherals_set_led(&off);
     }
     discard_rec_tx();
 }
@@ -464,12 +544,15 @@ static void run_session(uint32_t session)
     int interval = telemetry_status_interval_ms(display_is_sleeping());
     int64_t last_rx_us = esp_timer_get_time();
     int64_t after_status = last_rx_us / 1000 + interval;
+    int64_t after_sensors = last_rx_us / 1000 + SENSORS_INTERVAL_MS;
 
     while (atomic_load(&wifi_online) && net_transport_tcp_fd() >= 0 && !net_transport_broken()) {
         net_transport_drain_wake();
         drain_rec_tx();
         tap_input_t input;
         while (next_input(&input)) send_tap(&input);
+        hw_input_t hw_in;
+        while (next_hw_input(&hw_in)) send_hw_input(&hw_in);
         bool ack_waiting = drain_ack_retry();
 
         int64_t now_us = esp_timer_get_time();
@@ -481,10 +564,16 @@ static void run_session(uint32_t session)
                      welcomed ? "RX watchdog" : "Handshake", (now_us - last_rx_us) / 1000);
             return;
         }
-        if (ready_socket_session() && now >= after_status) {
-            send_status(session);
-            interval = telemetry_status_interval_ms(display_is_sleeping());
-            after_status = now + interval;
+        if (ready_socket_session()) {
+            if (now >= after_status) {
+                send_status(session);
+                interval = telemetry_status_interval_ms(display_is_sleeping());
+                after_status = now + interval;
+            }
+            if (atomic_exchange(&sensors_dirty, false) || now >= after_sensors) {
+                send_sensors(session);
+                after_sensors = now + SENSORS_INTERVAL_MS;
+            }
         }
         // Re-check wifi_online after draining wake_gate so a concurrent link
         // drop cannot slip past the loop header into lwip_select().
@@ -503,6 +592,9 @@ static void run_session(uint32_t session)
         int64_t rem_ms = after_status - now;
         if (rem_ms < 1) rem_ms = 1;
         if (rem_ms > interval) rem_ms = interval;
+        int64_t sens_rem_ms = after_sensors - now;
+        if (sens_rem_ms < 1) sens_rem_ms = 1;
+        if (rem_ms > sens_rem_ms) rem_ms = sens_rem_ms;
         int64_t rx_rem_ms = net_rx_timeout_ms(welcomed, sleeping) - (now_us - last_rx_us) / 1000;
         if (rx_rem_ms < 1) rx_rem_ms = 1;
         if (rem_ms > rx_rem_ms) rem_ms = rx_rem_ms;

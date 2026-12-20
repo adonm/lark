@@ -3,10 +3,12 @@
 
 import QRCode from "qrcode";
 import type {
+  CustomAccent,
   HitBox,
   HitId,
   MenuDrawerId,
   PointerActionMapping,
+  Screen,
   ScreenItem,
   ScreenVoice,
   StaticHitId,
@@ -17,6 +19,7 @@ import {
   PixelCanvas,
   rectH,
   rectW,
+  rgba,
   type Rect,
   type RGBA,
   type RGBAImage,
@@ -44,6 +47,8 @@ import {
   PX_PANEL_BG,
   PX_PANEL_BORDER,
   PX_TILE_BG,
+  PX_WARN,
+  SKY,
   STATUS_SPRITES,
 } from "./icons.ts";
 import { GradeDay } from "./lut.ts";
@@ -839,6 +844,411 @@ export function renderPairQR(
         }
       }
     }
+  }
+
+  return {
+    width: phys.width,
+    height: phys.height,
+    rgba: phys.data,
+    hits,
+    actions,
+    grade: GradeDay,
+  };
+}
+
+const MAX_CUSTOM_CANVAS_DIM = 24;
+
+export const CUSTOM_CANVAS_PALETTE: Readonly<Record<string, RGBA>> = {
+  ".": rgba(0, 0, 0, 0),
+  " ": rgba(0, 0, 0, 0),
+  w: rgba(0xf4, 0xf1, 0xea, 255),
+  k: rgba(0x18, 0x1c, 0x22, 255),
+  r: rgba(0xf0, 0x6b, 0x6b, 255),
+  o: rgba(0xf4, 0xa2, 0x7e, 255),
+  y: rgba(0xf2, 0xc1, 0x4e, 255),
+  g: rgba(0x52, 0xd1, 0xa0, 255),
+  b: rgba(0x7c, 0xc4, 0xfa, 255),
+  p: rgba(0xb6, 0x95, 0xf8, 255),
+  c: rgba(0x5c, 0xe1, 0xe6, 255),
+  m: rgba(0xf0, 0x82, 0xc8, 255),
+  s: rgba(0x94, 0xa3, 0xb8, 255),
+};
+
+function customAccentColor(accent: CustomAccent | undefined): RGBA {
+  switch (accent) {
+    case "peach":
+      return PEACH;
+    case "sky":
+      return SKY;
+    case "warn":
+      return PX_WARN;
+    case "danger":
+      return DANGER;
+    case "mint":
+    default:
+      return MINT;
+  }
+}
+
+function parseHexColor(raw: string): RGBA | undefined {
+  const s = raw.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(s)) {
+    const r = Number.parseInt(s.slice(1, 3), 16);
+    const g = Number.parseInt(s.slice(3, 5), 16);
+    const b = Number.parseInt(s.slice(5, 7), 16);
+    return rgba(r, g, b, 255);
+  }
+  if (/^#[0-9a-fA-F]{3}$/.test(s)) {
+    const r = Number.parseInt(s[1]!, 16) * 17;
+    const g = Number.parseInt(s[2]!, 16) * 17;
+    const b = Number.parseInt(s[3]!, 16) * 17;
+    return rgba(r, g, b, 255);
+  }
+  return undefined;
+}
+
+function resolveCanvasColor(
+  ch: string,
+  palette: Readonly<Record<string, string>> | undefined,
+): RGBA | undefined {
+  if (palette !== undefined && Object.hasOwn(palette, ch)) {
+    const raw = palette[ch];
+    if (typeof raw === "string") {
+      const parsed = parseHexColor(raw);
+      if (parsed !== undefined) return parsed;
+    }
+  }
+  if (Object.hasOwn(CUSTOM_CANVAS_PALETTE, ch)) {
+    const col = CUSTOM_CANVAS_PALETTE[ch];
+    return col !== undefined && col.a > 0 ? col : undefined;
+  }
+  return undefined;
+}
+
+function fillPhysicalRect(
+  img: RGBAImage,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  col: RGBA,
+): void {
+  if (w <= 0 || h <= 0 || col.a === 0) return;
+  const x0 = Math.max(0, x);
+  const y0 = Math.max(0, y);
+  const x1 = Math.min(img.width, x + w);
+  const y1 = Math.min(img.height, y + h);
+  if (x0 >= x1 || y0 >= y1) return;
+  const data = img.data;
+  for (let py = y0; py < y1; py++) {
+    let off = (py * img.width + x0) * 4;
+    for (let px = x0; px < x1; px++) {
+      data[off] = col.r;
+      data[off + 1] = col.g;
+      data[off + 2] = col.b;
+      data[off + 3] = 255;
+      off += 4;
+    }
+  }
+}
+
+function drawPhysicalBorder1px(
+  img: RGBAImage,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  col: RGBA,
+): void {
+  if (w < 2 || h < 2) return;
+  fillPhysicalRect(img, x, y, w, 1, col);
+  fillPhysicalRect(img, x, y + h - 1, w, 1, col);
+  fillPhysicalRect(img, x, y + 1, 1, h - 2, col);
+  fillPhysicalRect(img, x + w - 1, y + 1, 1, h - 2, col);
+}
+
+function drawBackHeader(
+  c: PixelCanvas,
+  spec: ScreenSpec,
+  texts: TextOp[],
+  title: string,
+  border: RGBA,
+  titleColor: RGBA,
+): { headerBottom: number; hits: HitBox[]; actions: Record<string, PointerActionMapping> } {
+  const s = spec.artScale;
+  const headerH = spec.round ? 14 : 18;
+  const x0 = spec.safe.x0;
+  const y0 = spec.safe.y0;
+  const x1 = spec.safe.x1;
+  const headerRect = makeRect(x0, y0, x1, y0 + headerH);
+
+  const backW = spec.round ? 14 : 20;
+  const backRect = makeRect(x0, y0, x0 + backW, y0 + headerH);
+  c.panel(backRect.x0, backRect.y0, rectW(backRect), rectH(backRect), PX_TILE_BG, border);
+  addCenteredText(texts, physicalRect(backRect, s), "<", DOGICA_BOLD, spec.bodyTextScale, PX_INK);
+
+  const trimmedTitle = title.trim();
+  if (trimmedTitle !== "") {
+    const titleBox = physicalRect(makeRect(x0 + backW + 2, y0, x1, y0 + headerH), s);
+    const label = truncateEllipsisPx(
+      trimmedTitle,
+      DOGICA_BOLD,
+      spec.bodyTextScale,
+      Math.max(8, rectW(titleBox) - 4),
+    );
+    const thPx = DOGICA_BOLD.ascent * spec.bodyTextScale;
+    texts.push({
+      x: titleBox.x0 + 2,
+      y: titleBox.y0 + Math.trunc((rectH(titleBox) - thPx) / 2),
+      text: label,
+      font: DOGICA_BOLD,
+      scale: spec.bodyTextScale,
+      color: titleColor,
+    });
+  }
+
+  const hits: HitBox[] = [];
+  addHit(hits, spec, "menu-back", headerRect);
+  const actions: Record<string, PointerActionMapping> = {
+    "menu-back": { kind: "menu-back" },
+  };
+  return { headerBottom: y0 + headerH, hits, actions };
+}
+
+export function renderCustomCard(
+  spec: ScreenSpec,
+  screen: Screen,
+  theme: Theme = defaultTheme(),
+): RenderedScreen {
+  const th = theme.border.a === 0 ? defaultTheme() : theme;
+  const accent = customAccentColor(screen.accent);
+  const c = new PixelCanvas(spec.logicalW, spec.logicalH);
+  darkenBackground(c, th.bg);
+  const s = spec.artScale;
+  const texts: TextOp[] = [];
+
+  const { headerBottom, hits, actions } = drawBackHeader(
+    c,
+    spec,
+    texts,
+    screen.title ?? "",
+    th.border,
+    PX_MUTED,
+  );
+
+  const cardRect = makeRect(spec.safe.x0, headerBottom + 2, spec.safe.x1, spec.safe.y1);
+  c.panel(cardRect.x0, cardRect.y0, rectW(cardRect), rectH(cardRect), PX_TILE_BG, accent);
+  c.rect(cardRect.x0 + 1, cardRect.y0 + 1, Math.max(0, rectW(cardRect) - 2), 2, accent);
+
+  const physCard = physicalRect(cardRect, s);
+  const padX = 10;
+  const innerW = Math.max(16, rectW(physCard) - 2 * padX);
+  let curY = physCard.y0 + 3 * s + 6;
+  let contentBottom = physCard.y1 - 8;
+
+  const hasProgress =
+    typeof screen.progress === "number" && Number.isFinite(screen.progress);
+  if (hasProgress) {
+    const pct = Math.max(0, Math.min(100, Math.round(screen.progress!)));
+    const barPadX = 4;
+    const barH = spec.round ? 6 : 8;
+    const barW = Math.max(6, rectW(cardRect) - 2 * barPadX);
+    const barX = cardRect.x0 + barPadX;
+    const barY = cardRect.y1 - 4 - barH;
+    c.panel(barX, barY, barW, barH, PX_PANEL_BG, th.border);
+
+    const innerTrackW = Math.max(0, barW - 2);
+    const fillW = pct === 0 ? 0 : Math.max(1, Math.round((innerTrackW * pct) / 100));
+    if (fillW > 0 && barH > 2) {
+      c.rect(barX + 1, barY + 1, fillW, barH - 2, accent);
+    }
+
+    const pctLabel = `${pct}%`;
+    const pctW = measureTextPx(pctLabel, DOGICA_BOLD, spec.bodyTextScale);
+    const pctH = DOGICA_BOLD.ascent * spec.bodyTextScale;
+    const pctY = barY * s - pctH - 4;
+    texts.push({
+      x: (barX + barW) * s - pctW,
+      y: pctY,
+      text: pctLabel,
+      font: DOGICA_BOLD,
+      scale: spec.bodyTextScale,
+      color: accent,
+    });
+    contentBottom = pctY - 6;
+  }
+
+  const heading = (screen.heading ?? "").trim();
+  if (heading !== "") {
+    const heroScale = 3;
+    const heroW = measureTextPx(heading, DOGICA_BOLD, heroScale);
+    if (heroW <= innerW && curY + DOGICA_BOLD.ascent * heroScale <= contentBottom) {
+      texts.push({
+        x: physCard.x0 + Math.trunc((rectW(physCard) - heroW) / 2),
+        y: curY,
+        text: heading,
+        font: DOGICA_BOLD,
+        scale: heroScale,
+        color: accent,
+      });
+      curY += DOGICA_BOLD.lineHeight * heroScale + 2;
+    } else {
+      const hScale = spec.bodyTextScale;
+      const hLineH = DOGICA_BOLD.lineHeight * hScale;
+      let hLines = wrapTextPx(heading, DOGICA_BOLD, hScale, innerW);
+      if (hLines.length > 2) {
+        hLines = [
+          hLines[0]!,
+          truncateEllipsisPx(`${hLines[1]!} \u2026`, DOGICA_BOLD, hScale, innerW),
+        ];
+      }
+      for (const line of hLines) {
+        if (curY + DOGICA_BOLD.ascent * hScale > contentBottom) break;
+        const lw = measureTextPx(line, DOGICA_BOLD, hScale);
+        texts.push({
+          x: physCard.x0 + Math.trunc((rectW(physCard) - lw) / 2),
+          y: curY,
+          text: line,
+          font: DOGICA_BOLD,
+          scale: hScale,
+          color: accent,
+        });
+        curY += hLineH;
+      }
+      curY += 4;
+    }
+  }
+
+  const body = (screen.body ?? "").trim();
+  if (body !== "" && contentBottom > curY) {
+    const lineH = DOGICA_REGULAR.lineHeight * spec.bodyTextScale;
+    const maxLines = Math.max(0, Math.trunc((contentBottom - curY) / lineH));
+    if (maxLines > 0) {
+      let lines = wrapTextPx(body, DOGICA_REGULAR, spec.bodyTextScale, innerW);
+      if (lines.length > maxLines) {
+        lines = lines.slice(0, maxLines);
+        const last = lines[maxLines - 1] ?? "";
+        lines[maxLines - 1] = truncateEllipsisPx(
+          `${last} \u2026`,
+          DOGICA_REGULAR,
+          spec.bodyTextScale,
+          innerW,
+        );
+      }
+      const centerSingle = lines.length === 1 && heading !== "";
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!;
+        const lx = centerSingle
+          ? physCard.x0 + Math.trunc((rectW(physCard) - measureTextPx(line, DOGICA_REGULAR, spec.bodyTextScale)) / 2)
+          : physCard.x0 + padX;
+        texts.push({
+          x: lx,
+          y: curY + i * lineH,
+          text: line,
+          font: DOGICA_REGULAR,
+          scale: spec.bodyTextScale,
+          color: PX_INK,
+        });
+      }
+    }
+  }
+
+  return finishScreen(c, spec, texts, hits, actions, GradeDay);
+}
+
+export function renderCustomCanvas(
+  spec: ScreenSpec,
+  screen: Screen,
+  theme: Theme = defaultTheme(),
+): RenderedScreen {
+  const th = theme.border.a === 0 ? defaultTheme() : theme;
+  const frameColor = screen.accent !== undefined ? customAccentColor(screen.accent) : th.border;
+  const c = new PixelCanvas(spec.logicalW, spec.logicalH);
+  darkenBackground(c, th.bg);
+  const s = spec.artScale;
+  const texts: TextOp[] = [];
+
+  const { headerBottom, hits, actions } = drawBackHeader(
+    c,
+    spec,
+    texts,
+    screen.title ?? "",
+    th.border,
+    PX_MUTED,
+  );
+
+  const safePhys = physicalRect(spec.safe, s);
+  const caption = (screen.caption ?? "").trim();
+  const captionH = caption !== "" ? DOGICA_REGULAR.lineHeight * spec.bodyTextScale + 4 : 0;
+  const artLeft = safePhys.x0;
+  const artRight = safePhys.x1;
+  const artTop = headerBottom * s + 4;
+  const artBottom = Math.max(artTop + 4, safePhys.y1 - captionH);
+
+  const rawRows = Array.isArray(screen.grid) ? screen.grid : [];
+  const rows: string[] = [];
+  let gridCols = 0;
+  for (let i = 0; i < rawRows.length && i < MAX_CUSTOM_CANVAS_DIM; i++) {
+    const row = typeof rawRows[i] === "string" ? rawRows[i]! : "";
+    const clipped = row.length > MAX_CUSTOM_CANVAS_DIM ? row.slice(0, MAX_CUSTOM_CANVAS_DIM) : row;
+    rows.push(clipped);
+    if (clipped.length > gridCols) gridCols = clipped.length;
+  }
+  const gridRows = rows.length;
+
+  const phys = c.scaleNearest(s);
+  const availW = Math.max(1, artRight - artLeft - 2);
+  const availH = Math.max(1, artBottom - artTop - 2);
+
+  if (gridRows === 0 || gridCols === 0) {
+    const side = Math.max(16, Math.min(availW, availH, 96));
+    const ox = artLeft + Math.trunc((artRight - artLeft - side) / 2);
+    const oy = artTop + Math.trunc((artBottom - artTop - side) / 2);
+    fillPhysicalRect(phys, ox, oy, side, side, PX_TILE_BG);
+    drawPhysicalBorder1px(phys, ox - 1, oy - 1, side + 2, side + 2, frameColor);
+    const placeholder = "Empty";
+    const pw = measureTextPx(placeholder, DOGICA_REGULAR, spec.bodyTextScale);
+    const ph = DOGICA_REGULAR.ascent * spec.bodyTextScale;
+    if (pw <= side - 8) {
+      texts.push({
+        x: ox + Math.trunc((side - pw) / 2),
+        y: oy + Math.trunc((side - ph) / 2),
+        text: placeholder,
+        font: DOGICA_REGULAR,
+        scale: spec.bodyTextScale,
+        color: PX_MUTED,
+      });
+    }
+  } else {
+    const cellPx = Math.max(1, Math.min(Math.trunc(availW / gridCols), Math.trunc(availH / gridRows)));
+    const artW = gridCols * cellPx;
+    const artH = gridRows * cellPx;
+    const ox = artLeft + Math.trunc((artRight - artLeft - artW) / 2);
+    const oy = artTop + Math.trunc((artBottom - artTop - artH) / 2);
+
+    fillPhysicalRect(phys, ox, oy, artW, artH, PX_TILE_BG);
+    drawPhysicalBorder1px(phys, ox - 1, oy - 1, artW + 2, artH + 2, frameColor);
+
+    for (let r = 0; r < gridRows; r++) {
+      const row = rows[r]!;
+      const py = oy + r * cellPx;
+      for (let col = 0; col < row.length; col++) {
+        const color = resolveCanvasColor(row[col]!, screen.palette);
+        if (color !== undefined) {
+          fillPhysicalRect(phys, ox + col * cellPx, py, cellPx, cellPx, color);
+        }
+      }
+    }
+  }
+
+  if (caption !== "") {
+    const capBox = makeRect(safePhys.x0 + 4, artBottom + 2, safePhys.x1 - 4, safePhys.y1);
+    const label = truncateEllipsisPx(caption, DOGICA_REGULAR, spec.bodyTextScale, Math.max(8, rectW(capBox)));
+    addCenteredText(texts, capBox, label, DOGICA_REGULAR, spec.bodyTextScale, PX_INK);
+  }
+
+  for (const t of texts) {
+    drawTextPhysical(phys, t.x, t.y, t.text, t.font, t.scale, t.color);
   }
 
   return {

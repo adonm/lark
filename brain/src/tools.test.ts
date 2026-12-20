@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { AudioOps, NativeTool, ToolDeps } from "./tools.ts";
+import type { AudioOps, DisplayOps, LedOps, NativeTool, ToolDeps } from "./tools.ts";
 import { ToolInputError, nativeTools } from "./tools.ts";
 import { LarkDb } from "./db.ts";
 import { SpeculationGate } from "./oc_plugins.ts";
@@ -42,11 +42,21 @@ function deps(overrides: Partial<ToolDeps> = {}): ToolDeps {
       return { ok: true };
     },
   };
+  const display: DisplayOps = {
+    show: async () => ({ ok: true }),
+    brightness: async (_companionId, level) => ({ ok: true, level }),
+    clear: async () => ({ ok: true, cleared: true }),
+  };
+  const led: LedOps = {
+    set: async (_companionId, cmd) => ({ ok: true, mode: cmd.mode }),
+  };
   return {
     db,
     library,
     timers,
     audio,
+    display,
+    led,
     gate: new SpeculationGate(),
     emit: () => undefined,
     companionFor: () => "greg",
@@ -114,6 +124,14 @@ const VALID: Array<{ name: string; input: unknown }> = [
     name: "audio",
     input: { op: "tune", style: "hum", tempo: 100, notes: [{ note: "C4", beats: 1 }], title: "Twinkle" },
   },
+  {
+    name: "display",
+    input: { action: "card", title: "Quiz", heading: "3 / 5", body: "Nice job!", accent: "mint", progress: 60, duration_s: 20 },
+  },
+  {
+    name: "led",
+    input: { mode: "pulse", r: 40, g: 200, b: 140, period_ms: 1200, duration_s: 15 },
+  },
 ];
 
 test("native tools advertise a complete object schema and psychoscript codemode", () => {
@@ -121,7 +139,7 @@ test("native tools advertise a complete object schema and psychoscript codemode"
   const tools = nativeTools(d);
   assert.deepEqual(
     tools.map((entry) => entry.name),
-    ["state", "patch", "library", "emit", "audio"],
+    ["state", "patch", "library", "emit", "audio", "display", "led"],
   );
   const expected: Record<string, string> = {
     state: "",
@@ -129,6 +147,8 @@ test("native tools advertise a complete object schema and psychoscript codemode"
     library: "op",
     emit: "",
     audio: "op",
+    display: "action",
+    led: "mode",
   };
   for (const entry of tools) {
     const schema = entry.input as { type?: string; properties?: Record<string, unknown>; required?: string[]; additionalProperties?: boolean };
@@ -155,6 +175,21 @@ test("every native tool accepts valid arguments including optional fields", asyn
     const d = deps();
     await tool(d, "audio").execute(input, { sessionID: "s", signal: new AbortController().signal });
   }
+  for (const input of [
+    { action: "canvas", grid: [".r.", "rrr", ".r."], title: "Cross", caption: "Red", accent: "peach", palette: { r: "#ff0055" }, duration_s: 15 },
+    { action: "brightness", level: 70 },
+    { action: "clear" },
+  ]) {
+    const d = deps();
+    await tool(d, "display").execute(input, { sessionID: "s", signal: new AbortController().signal });
+  }
+  for (const input of [
+    { mode: "off" },
+    { mode: "blink_fast", r: 255, g: 0, b: 0, period_ms: 250 },
+  ]) {
+    const d = deps();
+    await tool(d, "led").execute(input, { sessionID: "s", signal: new AbortController().signal });
+  }
 });
 
 test("every native tool rejects unknown keys, wrong types and out-of-bound values", async () => {
@@ -175,6 +210,20 @@ test("every native tool rejects unknown keys, wrong types and out-of-bound value
     { name: "audio", input: { op: "metronome", style: "hum" }, message: /unknown field/ },
     { name: "emit", input: { say: "hi", bogus: 1 }, message: /unknown field/ },
     { name: "emit", input: { say: 5 }, message: /must be a string/ },
+    { name: "display", input: { action: "card" }, message: /heading is required/ },
+    { name: "display", input: { action: "card", heading: "Hi", level: 50 }, message: /unknown field/ },
+    { name: "display", input: { action: "card", heading: "Hi", progress: 101 }, message: /integer from 0 to 100/ },
+    { name: "display", input: { action: "card", heading: "Hi", duration_s: 301 }, message: /number from 0 to 300/ },
+    { name: "display", input: { action: "canvas", grid: ["."] , palette: { ab: "#fff" } }, message: /single character/ },
+    { name: "display", input: { action: "canvas", grid: ["."], palette: { a: "red" } }, message: /hex color/ },
+    { name: "display", input: { action: "canvas", grid: ["x".repeat(25)] }, message: /exceeds 24 characters/ },
+    { name: "display", input: { action: "brightness" }, message: /level is required/ },
+    { name: "display", input: { action: "brightness", level: 120 }, message: /integer from 0 to 100/ },
+    { name: "display", input: { action: "clear", title: "x" }, message: /unknown field/ },
+    { name: "led", input: { mode: "rainbow" }, message: /must be one of/ },
+    { name: "led", input: { mode: "on", r: 300 }, message: /integer from 0 to 255/ },
+    { name: "led", input: { mode: "blink_slow", period_ms: 50 }, message: /integer from 100 to 10000/ },
+    { name: "led", input: { mode: "pulse", duration_s: 301 }, message: /number from 0 to 300/ },
   ];
   for (const entry of rejected) {
     const d = deps();
@@ -315,6 +364,10 @@ test("the speculation gate classifies read-only and mutating tools", async () =>
     { name: "audio", input: { op: "tune", notes: [{ note: "C4", beats: 1 }] }, mutating: true },
     { name: "audio", input: { op: "stop" }, mutating: true },
     { name: "emit", input: { say: "hello" }, mutating: true },
+    { name: "display", input: { action: "card", heading: "Hi" }, mutating: true },
+    { name: "display", input: { action: "brightness", level: 50 }, mutating: true },
+    { name: "display", input: { action: "clear" }, mutating: true },
+    { name: "led", input: { mode: "on", r: 10, g: 20, b: 30 }, mutating: true },
   ];
   for (const entry of cases) {
     const d = deps();

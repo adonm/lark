@@ -78,9 +78,12 @@ import {
 } from "./portrait.ts";
 import {
   computePairQRLayout,
+  CUSTOM_CANVAS_PALETTE,
   hitTest,
   HOME_MENU_ITEMS,
   poseIndexForStatus,
+  renderCustomCanvas,
+  renderCustomCard,
   renderDetail,
   renderHome,
   renderList,
@@ -220,6 +223,10 @@ export class AssetCache {
         return renderStats(spec, screen.items ?? [], screen.page ?? 0, theme);
       case "detail":
         return renderDetail(spec, screen.title ?? "Lark", screen.heading ?? "", screen.body ?? "", theme);
+      case "custom_card":
+        return renderCustomCard(spec, screen, theme);
+      case "custom_canvas":
+        return renderCustomCanvas(spec, screen, theme);
     }
   }
 }
@@ -230,6 +237,7 @@ export {
   computeDirtyRect,
   computePairQRLayout,
   createRGBAImage,
+  CUSTOM_CANVAS_PALETTE,
   DANGER,
   defaultTheme,
   deriveTheme,
@@ -273,6 +281,8 @@ export {
   PX_TILE_BG,
   PX_TILE_BORDER,
   PX_WARN,
+  renderCustomCanvas,
+  renderCustomCard,
   renderDetail,
   renderHome,
   renderList,

@@ -85,6 +85,7 @@ phase_c_host() {
         "firmware/tests/telemetry_logic_test.c|telemetry_logic"
         "firmware/tests/audio_logic_test.c|audio_logic"
         "firmware/tests/debug_parse_test.c|debug_parse"
+        "firmware/tests/peripherals_logic_test.c|peripherals_logic"
     )
     for entry in "${single[@]}"; do
         IFS='|' read -r sources binary <<<"$entry"

@@ -9,6 +9,7 @@ import type {
   EdgeEventName,
   EdgeHealth,
   HitBox,
+  LedCommand,
   MetronomeSpec,
   Screen,
   TuneNote,
@@ -30,6 +31,7 @@ export class FakeEdge implements EdgeApi {
   readonly previews: Array<{ terminalId: string; voice: string }> = [];
   readonly powers: Array<{ terminalId: string; brightness: number }> = [];
   readonly chimes: Array<{ terminalId: string; kind: string }> = [];
+  readonly leds: Array<{ terminalId: string; cmd: LedCommand }> = [];
   readonly hitsReply: HitBox[] = [];
   readonly metronomes: Array<{ terminalId: string; bpm: number; beats: number; durationS: number }> = [];
   readonly tunes: Array<{ terminalId: string; tempo: number; style: string; notes: TuneNote[] }> = [];
@@ -111,6 +113,10 @@ export class FakeEdge implements EdgeApi {
 
   volume(terminalId: string, level: number): void {
     this.volumes.push({ terminalId, level });
+  }
+
+  led(terminalId: string, cmd: LedCommand): void {
+    this.leds.push({ terminalId, cmd });
   }
 
   previewVoice(terminalId: string, voice: string): void {

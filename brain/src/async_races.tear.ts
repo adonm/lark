@@ -14,6 +14,7 @@ import type {
   EdgeEventName,
   EdgeHealth,
   HitBox,
+  LedCommand,
   MetronomeSpec,
   Screen,
   TuneNote,
@@ -97,6 +98,7 @@ class YieldingEdge implements EdgeApi {
   chime(_terminalId: string, _kind: "tap" | "think" | "cancel" | "intercom" | "celebrate" | "ring"): void {}
   power(_terminalId: string, _brightness: number): void {}
   volume(_terminalId: string, _level: number): void {}
+  led(_terminalId: string, _cmd: LedCommand): void {}
   previewVoice(_terminalId: string, _voice: string): void {}
   startRec(_terminalId: string): void {}
   cancelRec(_terminalId: string): void {}

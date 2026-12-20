@@ -236,6 +236,8 @@ class EventQueue {
     const names: readonly EdgeEventName[] = [
       "terminal.connected",
       "terminal.disconnected",
+      "terminal.input",
+      "terminal.sensors",
       "pointer.action",
       "turn.commit",
       "turn.cancel",
@@ -364,6 +366,39 @@ async function runBoardScenario(
     assert.equal(connected.height, scenario.height);
     assert.equal(connected.shape, scenario.shape);
     assert.equal(connected.firmware, "0.28.0");
+    assert.deepEqual(connected.capabilities, {
+      battery: true,
+      audio: true,
+      led: true,
+      buttons: true,
+      imu: true,
+      env_sensor: true,
+      mute_switch: true,
+    });
+
+    // Initial SENSORS telemetry packet sent by virtual_board right after WELCOME
+    const sensors = await events.waitFor("terminal.sensors");
+    assert.equal(sensors.terminal_id, scenario.terminalId);
+    assert.equal(sensors.temp_c, 23.45);
+    assert.equal(sensors.humidity_pct, 51.2);
+    assert.equal(sensors.battery_mv, 4120);
+    assert.equal(sensors.muted, false);
+    assert.equal(sensors.env_valid, true);
+    assert.equal(sensors.imu_valid, true);
+
+    // LED command round-trip: virtual_board acknowledges MsgType.Led by emitting INPUT
+    edge.led(scenario.terminalId, {
+      mode: "blink_fast",
+      r: 0x52,
+      g: 0xd1,
+      b: 0xa0,
+      period_ms: 500,
+    });
+    const input = await events.waitFor("terminal.input");
+    assert.equal(input.terminal_id, scenario.terminalId);
+    assert.equal(input.kind, "button_click");
+    assert.equal(input.id, 3);
+    assert.equal(input.value, 0x52);
 
     // Frame #1: full-screen Home idle (LZ4 compressed)
     const screen1: Screen = { kind: "home", status: "idle", caption: "", grade: GradeDay };

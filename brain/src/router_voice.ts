@@ -13,6 +13,7 @@ import type { DcPeerTurn } from "./deltachat.ts";
 import type { TurnBrain } from "./router.ts";
 import {
   NOT_CAUGHT_LINE,
+  capabilitiesOf,
   clearSpeculation,
   formatRemaining,
   sortedActiveTimers,
@@ -36,6 +37,7 @@ export interface VoiceContext extends BaseRouterContext {
   onlineTerminals: (companionId?: string) => TerminalState[];
   closed: () => boolean;
   renderHome: (state: TerminalState, status: LiveStatus, caption?: string) => Promise<void>;
+  activatePendingCustom?: (state: TerminalState) => void;
   setVolume?: (terminalId: string, level: number) => void;
   nextStream: () => number;
 }
@@ -197,7 +199,7 @@ function timerSummary(ctx: Pick<VoiceContext, "db" | "now">, companionId: string
   return `${timers.length} active: ${shown.join(", ")}${more}`;
 }
 
-function terminalParts(ctx: Pick<VoiceContext, "db">, state: TerminalState | undefined): string[] {
+export function terminalSummaryParts(ctx: Pick<VoiceContext, "db">, state: TerminalState | undefined): string[] {
   if (state === undefined) return ["terminal: offline"];
   const parts = [`volume: ${ctx.db.getTerminalVolume(state.id)}%`];
   const battery = state.telemetry?.battery_pct;
@@ -211,6 +213,14 @@ function terminalParts(ctx: Pick<VoiceContext, "db">, state: TerminalState | und
   } else if (battery !== undefined && battery >= 0) {
     parts.push(`battery: ${battery}%${state.telemetry?.charging ? " charging" : ""}`);
   }
+  if (state.sensors?.env_valid) {
+    const env: string[] = [];
+    if (state.sensors.temp_c !== undefined) env.push(`temp=${state.sensors.temp_c.toFixed(1)}C`);
+    if (state.sensors.humidity_pct !== undefined) env.push(`${Math.round(state.sensors.humidity_pct)}%RH`);
+    if (env.length > 0) parts.push(env.join(" "));
+  }
+  if (state.sensors?.muted) parts.push("MIC MUTED");
+  if (capabilitiesOf(state).led) parts.push("led");
   return parts;
 }
 
@@ -228,9 +238,28 @@ export interface TurnPrompt {
   replyTo?: string;
 }
 
+/** The live `[state: ...]` prompt footer for a companion and optional terminal. */
+export function formatStateFooter(
+  ctx: Pick<VoiceContext, "db" | "now">,
+  companion: Companion,
+  state?: TerminalState,
+): string {
+  const clock = clockParts(ctx.now());
+  const owner = companion.ownerName.trim();
+  const parts = [
+    `now: ${clock.weekdayShort} ${clock.date} ${clock.time} (${clock.timezone})`,
+    `form: ${stateValue(companion.form === "" ? "none" : companion.form)}`,
+    `voice: ${stateValue(companion.voice === "" ? DEFAULT_VOICE : companion.voice)}`,
+  ];
+  if (owner !== "") parts.push(`owner: ${stateValue(owner)}`);
+  if (!companion.configured) parts.push("setup: pending");
+  parts.push(...terminalSummaryParts(ctx, state));
+  parts.push(`timers: ${timerSummary(ctx, companion.id)}`);
+  return `[state: ${parts.join(" · ")}]`;
+}
+
 /** The `Speaker:`/`Event:` header, raw text, and live `[state: ...]` footer. */
 export function formatTurnPrompt(ctx: Pick<VoiceContext, "db" | "now">, turn: TurnPrompt): string {
-  const clock = clockParts(ctx.now());
   const owner = turn.companion.ownerName.trim();
   let header: string;
   if (turn.event !== undefined) {
@@ -241,16 +270,7 @@ export function formatTurnPrompt(ctx: Pick<VoiceContext, "db" | "now">, turn: Tu
       owner !== "" ? `in person (likely ${stateValue(owner)}, your primary user)` : "in person (name unknown)";
     header = `Speaker: ${turn.speaker ?? defaultSpeaker}${reply}`;
   }
-  const parts = [
-    `now: ${clock.weekdayShort} ${clock.date} ${clock.time} (${clock.timezone})`,
-    `form: ${stateValue(turn.companion.form === "" ? "none" : turn.companion.form)}`,
-    `voice: ${stateValue(turn.companion.voice === "" ? DEFAULT_VOICE : turn.companion.voice)}`,
-  ];
-  if (owner !== "") parts.push(`owner: ${stateValue(owner)}`);
-  if (!turn.companion.configured) parts.push("setup: pending");
-  parts.push(...terminalParts(ctx, turn.state));
-  parts.push(`timers: ${timerSummary(ctx, turn.companion.id)}`);
-  return `${header}\n${turn.text}\n[state: ${parts.join(" · ")}]`;
+  return `${header}\n${turn.text}\n${formatStateFooter(ctx, turn.companion, turn.state)}`;
 }
 
 async function sessionFor(ctx: VoiceContext, companionId: string): Promise<string> {
@@ -732,6 +752,10 @@ export async function commit(ctx: VoiceContext, event: TurnCommitEvent): Promise
     });
     if (spoken === "") {
       if (state.mode.kind === "thinking" && state.mode.turn === controller) {
+        if (state.pendingCustom !== undefined && ctx.activatePendingCustom !== undefined) {
+          ctx.activatePendingCustom(state);
+          return;
+        }
         transitionMode(ctx, state, { kind: "idle" }, "turn_complete");
       }
       await ctx.renderHome(state, "idle");
@@ -748,8 +772,9 @@ export async function commit(ctx: VoiceContext, event: TurnCommitEvent): Promise
       text: full,
       tsMs: replyTs,
     });
-    // Only render "speaking" if playback.done has not already settled this stream.
-    if (state.mode.kind === "speaking" && state.mode.streamId === streamId) {
+    // Only render "speaking" if playback.done has not already settled this stream
+    // and the turn has not rendered an active custom display card/canvas.
+    if (state.mode.kind === "speaking" && state.mode.streamId === streamId && state.pendingCustom === undefined) {
       await ctx.renderHome(state, "speaking", state.mode.caption);
     }
 
@@ -774,9 +799,13 @@ export async function commit(ctx: VoiceContext, event: TurnCommitEvent): Promise
       );
       ctx.notify();
     } else if (state.mode.kind === "thinking" && state.mode.turn === controller) {
-      transitionMode(ctx, state, { kind: "idle" }, "turn_complete");
-      if (!ctx.closed()) await ctx.renderHome(state, "idle");
-      ctx.notify();
+      if (!controller.signal.aborted && state.pendingCustom !== undefined && ctx.activatePendingCustom !== undefined) {
+        ctx.activatePendingCustom(state);
+      } else {
+        transitionMode(ctx, state, { kind: "idle" }, "turn_complete");
+        if (!ctx.closed()) await ctx.renderHome(state, "idle");
+        ctx.notify();
+      }
     }
   }
 }
@@ -830,6 +859,10 @@ export async function playbackDone(ctx: VoiceContext, event: PlaybackDoneEvent):
     // Turn is still finishing; retain thinking with its controller until finally settles to idle.
     transitionMode(ctx, state, { kind: "thinking", turn: state.mode.turn }, "playback_done");
     ctx.notify();
+    return;
+  }
+  if (state.pendingCustom !== undefined && ctx.activatePendingCustom !== undefined) {
+    ctx.activatePendingCustom(state);
     return;
   }
   transitionMode(ctx, state, { kind: "idle" }, "playback_done");

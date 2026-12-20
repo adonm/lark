@@ -14,6 +14,8 @@ import {
   computeDirtyRect,
   computePairQRLayout,
   createRGBAImage,
+  CUSTOM_CANVAS_PALETTE,
+  DANGER,
   deriveTheme,
   DOGICA_BOLD,
   DOGICA_REGULAR,
@@ -33,13 +35,19 @@ import {
   lz4CompressBlock,
   measureTextPx,
   MENU_SPRITES,
+  MINT,
   normalizePortraitDir,
   pack565BE,
+  PEACH,
   PixelCanvas,
   placeholderPoses,
   PX_PANEL_BG,
+  PX_WARN,
+  renderCustomCanvas,
+  renderCustomCard,
   resolveHit,
   rgbaToRgb565BE,
+  SKY,
   SpecBox3,
   specForGeometry,
   SpecVoCat,
@@ -516,6 +524,49 @@ test("all 8 screens render cleanly on VoCat (360x360 round) and BOX-3 (320x240 r
         },
         checkSafeOnly: true,
       },
+      {
+        name: "custom_card-progress",
+        screen: {
+          kind: "custom_card",
+          title: "Kitchen",
+          heading: "23.5 C",
+          body: "Comfortable humidity at 51%. Window slightly open.",
+          accent: "mint",
+          progress: 64,
+        },
+        checkSafeOnly: true,
+      },
+      {
+        name: "custom_card-plain",
+        screen: {
+          kind: "custom_card",
+          heading: "Bedtime Story",
+          body: "Once upon a quiet starry night, a tiny owl listened to the wind.",
+          accent: "peach",
+        },
+        checkSafeOnly: true,
+      },
+      {
+        name: "custom_canvas-16x16",
+        screen: {
+          kind: "custom_canvas",
+          title: "Heart",
+          caption: "Pixel badge",
+          grid: Array.from({ length: 16 }, (_, r) =>
+            r === 0 || r === 15 ? "..rrrrrrrrrrrr.." : ".r..wwwwwwww..r.",
+          ),
+        },
+        checkSafeOnly: true,
+      },
+      {
+        name: "custom_canvas-empty",
+        screen: {
+          kind: "custom_canvas",
+          title: "Blank",
+          grid: [],
+        },
+        checkSafeOnly: true,
+      },
     ];
 
     for (const tc of cases) {
@@ -820,5 +871,208 @@ test("portrait normalization, 32-color median cut, deriveTheme, and AssetCache l
     assert.equal(cache.size, 2);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+function hasColorPixel(rgbaData: Uint8Array, r: number, g: number, b: number): boolean {
+  for (let i = 0; i < rgbaData.length; i += 4) {
+    if (rgbaData[i] === r && rgbaData[i + 1] === g && rgbaData[i + 2] === b) {
+      return true;
+    }
+  }
+  return false;
+}
+
+test("custom_card renders accents, progress bar clamping, and safe menu-back hit on VoCat and BOX-3", async () => {
+  const cache = new AssetCache();
+  const noon = new Date(2026, 0, 1, 12, 0, 0);
+  const geometries = [
+    { name: "vocat", w: 360, h: 360, shape: "round" as const, spec: SpecVoCat },
+    { name: "box3", w: 320, h: 240, shape: "rect" as const, spec: SpecBox3 },
+  ];
+  const accents = [
+    ["mint", MINT],
+    ["peach", PEACH],
+    ["sky", SKY],
+    ["warn", PX_WARN],
+    ["danger", DANGER],
+  ] as const;
+
+  for (const g of geometries) {
+    const safePhys = physicalRect(g.spec.safe, g.spec.artScale);
+
+    // Default accent matches explicit "mint" byte-for-byte.
+    const defaultCard = await cache.renderScreen(
+      { kind: "custom_card", title: "Room", heading: "21.0 C", body: "Steady breeze." },
+      g.w,
+      g.h,
+      g.shape,
+      noon,
+    );
+    const mintCard = await cache.renderScreen(
+      { kind: "custom_card", title: "Room", heading: "21.0 C", body: "Steady breeze.", accent: "mint" },
+      g.w,
+      g.h,
+      g.shape,
+      noon,
+    );
+    assert.deepEqual(defaultCard.rgba, mintCard.rgba, `${g.name} default accent should equal mint`);
+
+    // Every accent renders distinct tinted pixels and places menu-back strictly inside safe bounds.
+    for (const [name, col] of accents) {
+      const rendered = renderCustomCard(g.spec, {
+        kind: "custom_card",
+        title: "Status",
+        heading: "42%",
+        body: "Battery charge level looks great.",
+        accent: name,
+        progress: 42,
+      });
+      assert.equal(rendered.width, g.w);
+      assert.equal(rendered.height, g.h);
+      assert.ok(hasColorPixel(rendered.rgba, col.r, col.g, col.b), `${g.name} missing ${name} accent pixel`);
+
+      const back = rendered.hits.find((h) => h.id === "menu-back");
+      assert.ok(back !== undefined, `${g.name} ${name} missing menu-back hit`);
+      assert.ok(
+        back.x >= safePhys.x0 &&
+          back.y >= safePhys.y0 &&
+          back.x + back.w <= safePhys.x1 &&
+          back.y + back.h <= safePhys.y1,
+        `${g.name} ${name} menu-back hit outside safe area`,
+      );
+      if (g.spec.round) {
+        const r = g.w / 2;
+        for (const [px, py] of [
+          [back.x, back.y],
+          [back.x + back.w - 1, back.y],
+          [back.x, back.y + back.h - 1],
+          [back.x + back.w - 1, back.y + back.h - 1],
+        ] as const) {
+          assert.ok(Math.hypot(px - r, py - r) <= r, `${g.name} menu-back corner outside circle`);
+        }
+      }
+      assert.deepEqual(
+        resolveHit(rendered.hits, rendered.actions, back.x + 4, back.y + 4),
+        { id: "menu-back", action: { kind: "menu-back" } },
+      );
+    }
+
+    // Progress bar clamping: -20 equals 0, 150 equals 100, and 0 differs from 100 and from omitted progress.
+    const noProg = renderCustomCard(g.spec, { kind: "custom_card", heading: "Timer", body: "Ready" });
+    const prog0 = renderCustomCard(g.spec, { kind: "custom_card", heading: "Timer", body: "Ready", progress: 0 });
+    const progNeg = renderCustomCard(g.spec, { kind: "custom_card", heading: "Timer", body: "Ready", progress: -25 });
+    const prog100 = renderCustomCard(g.spec, { kind: "custom_card", heading: "Timer", body: "Ready", progress: 100 });
+    const progOver = renderCustomCard(g.spec, { kind: "custom_card", heading: "Timer", body: "Ready", progress: 180 });
+    assert.deepEqual(progNeg.rgba, prog0.rgba, `${g.name} negative progress should clamp to 0`);
+    assert.deepEqual(progOver.rgba, prog100.rgba, `${g.name} >100 progress should clamp to 100`);
+    assert.notEqual(Buffer.compare(prog0.rgba, noProg.rgba), 0, `${g.name} progress=0 should draw bar`);
+    assert.notEqual(Buffer.compare(prog0.rgba, prog100.rgba), 0, `${g.name} progress=100 should fill bar`);
+  }
+});
+
+test("custom_canvas renders 16x16, 24x24, custom palettes, oversized/malformed grids, and safe menu-back", async () => {
+  const cache = new AssetCache();
+  const noon = new Date(2026, 0, 1, 12, 0, 0);
+  const geometries = [
+    { name: "vocat", w: 360, h: 360, shape: "round" as const, spec: SpecVoCat },
+    { name: "box3", w: 320, h: 240, shape: "rect" as const, spec: SpecBox3 },
+  ];
+
+  const grid16 = Array.from({ length: 16 }, (_, r) =>
+    r === 0 ? "wkroygbpcmsXZ..." : r === 1 ? " . . . . . . . ." : ".".repeat(16),
+  );
+  const grid24 = Array.from({ length: 24 }, (_, r) =>
+    Array.from({ length: 24 }, (_, c) => ((r + c) % 2 === 0 ? "g" : "b")).join(""),
+  );
+  const oversized = Array.from({ length: 40 }, () => "r".repeat(40));
+
+  for (const g of geometries) {
+    const safePhys = physicalRect(g.spec.safe, g.spec.artScale);
+
+    // 16x16 with custom #RRGGBB ("X") and #RGB ("Z") palette overrides + built-in colors.
+    const r16 = await cache.renderScreen(
+      {
+        kind: "custom_canvas",
+        title: "Palette",
+        caption: "Custom art",
+        grid: grid16,
+        palette: { X: "#123456", Z: "#f0a", bad: "not-a-hex" },
+      },
+      g.w,
+      g.h,
+      g.shape,
+      noon,
+    );
+    assert.equal(r16.width, g.w);
+    assert.equal(r16.height, g.h);
+    assert.ok(hasColorPixel(r16.rgba, 0x12, 0x34, 0x56), `${g.name} missing custom #RRGGBB pixel`);
+    assert.ok(hasColorPixel(r16.rgba, 0xff, 0x00, 0xaa), `${g.name} missing custom #RGB pixel`);
+    const green = CUSTOM_CANVAS_PALETTE["g"]!;
+    const red = CUSTOM_CANVAS_PALETTE["r"]!;
+    assert.ok(hasColorPixel(r16.rgba, green.r, green.g, green.b), `${g.name} missing built-in g pixel`);
+    assert.ok(hasColorPixel(r16.rgba, red.r, red.g, red.b), `${g.name} missing built-in r pixel`);
+
+    // menu-back hit box is strictly inside safe bounds and round circle.
+    const back = r16.hits.find((h) => h.id === "menu-back");
+    assert.ok(back !== undefined, `${g.name} custom_canvas missing menu-back hit`);
+    assert.ok(
+      back.x >= safePhys.x0 &&
+        back.y >= safePhys.y0 &&
+        back.x + back.w <= safePhys.x1 &&
+        back.y + back.h <= safePhys.y1,
+      `${g.name} custom_canvas menu-back outside safe bounds`,
+    );
+    if (g.spec.round) {
+      const radius = g.w / 2;
+      for (const [px, py] of [
+        [back.x, back.y],
+        [back.x + back.w - 1, back.y],
+        [back.x, back.y + back.h - 1],
+        [back.x + back.w - 1, back.y + back.h - 1],
+      ] as const) {
+        assert.ok(Math.hypot(px - radius, py - radius) <= radius);
+      }
+    }
+
+    // 24x24 grid renders both checkerboard colors and stays inside safe bounds.
+    const r24 = renderCustomCanvas(g.spec, {
+      kind: "custom_canvas",
+      title: "24x24",
+      caption: "Max size",
+      grid: grid24,
+    });
+    const blue = CUSTOM_CANVAS_PALETTE["b"]!;
+    assert.ok(hasColorPixel(r24.rgba, green.r, green.g, green.b));
+    assert.ok(hasColorPixel(r24.rgba, blue.r, blue.g, blue.b));
+
+    // Oversized 40x40 grid clamps to exact same pixels as a 24x24 grid of "r".
+    const rOver = renderCustomCanvas(g.spec, { kind: "custom_canvas", grid: oversized });
+    const rMax = renderCustomCanvas(g.spec, {
+      kind: "custom_canvas",
+      grid: Array.from({ length: 24 }, () => "r".repeat(24)),
+    });
+    assert.deepEqual(rOver.rgba, rMax.rgba, `${g.name} oversized grid must clamp to 24x24`);
+
+    // Malformed / ragged / empty grids render cleanly without throwing and never leak outside safe area.
+    for (const malformed of [
+      { kind: "custom_canvas" as const },
+      { kind: "custom_canvas" as const, grid: [] },
+      { kind: "custom_canvas" as const, grid: ["", "   "] },
+      { kind: "custom_canvas" as const, grid: ["r", "???", "g  b"], palette: { "?": "invalid" } },
+    ]) {
+      const rendered = renderCustomCanvas(g.spec, malformed);
+      assert.equal(rendered.width, g.w);
+      assert.equal(rendered.height, g.h);
+      for (let y = 0; y < g.h; y++) {
+        for (let x = 0; x < g.w; x++) {
+          if (x >= safePhys.x0 && x < safePhys.x1 && y >= safePhys.y0 && y < safePhys.y1) continue;
+          const off = (y * g.w + x) * 4;
+          assert.equal(rendered.rgba[off], PX_PANEL_BG.r);
+          assert.equal(rendered.rgba[off + 1], PX_PANEL_BG.g);
+          assert.equal(rendered.rgba[off + 2], PX_PANEL_BG.b);
+        }
+      }
+    }
   }
 });

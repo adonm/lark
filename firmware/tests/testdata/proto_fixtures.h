@@ -132,3 +132,30 @@ static const uint8_t proto_fixture_volume[] = {
 };
 enum { PROTO_FIXTURE_VOLUME_LEN = 1 };
 #define FIXTURE_VOLUME_LEVEL 60
+
+static const uint8_t proto_fixture_input[] = {
+    0x00, 0x01, 0x01,
+};
+enum { PROTO_FIXTURE_INPUT_LEN = 3 };
+#define FIXTURE_INPUT_KIND 0
+#define FIXTURE_INPUT_ID 1
+#define FIXTURE_INPUT_VALUE 1
+
+static const uint8_t proto_fixture_sensors[] = {
+    0x29, 0x09, 0x00, 0x14, 0x18, 0x10, 0x06, 0x00,
+};
+enum { PROTO_FIXTURE_SENSORS_LEN = 8 };
+#define FIXTURE_SENSORS_TEMP_C_X100 2345
+#define FIXTURE_SENSORS_HUMIDITY_X100 5120u
+#define FIXTURE_SENSORS_BATTERY_MV 4120u
+#define FIXTURE_SENSORS_FLAGS 6u
+
+static const uint8_t proto_fixture_led[] = {
+    0x03, 0x52, 0xD1, 0xA0, 0xF4, 0x01,
+};
+enum { PROTO_FIXTURE_LED_LEN = 6 };
+#define FIXTURE_LED_MODE 3
+#define FIXTURE_LED_R 0x52
+#define FIXTURE_LED_G 0xD1
+#define FIXTURE_LED_B 0xA0
+#define FIXTURE_LED_PERIOD_MS 500u

@@ -78,12 +78,27 @@ export async function refreshCompanion(ctx: UiContext, companionId: string): Pro
   ctx.clearPortraitCache();
   for (const state of ctx.terminals()) {
     if (state.companionId !== companionId) continue;
-    if (state.mode.kind !== "drawer") await renderHome(ctx, state, statusOf(state));
+    if (state.mode.kind !== "drawer" && state.mode.kind !== "custom") {
+      await renderHome(ctx, state, statusOf(state));
+    }
   }
   ctx.notify();
 }
 
 async function handleBack(ctx: UiContext, state: TerminalState): Promise<void> {
+  if (state.mode.kind === "custom") {
+    transitionMode(ctx, state, { kind: "idle" });
+    await renderHome(ctx, state, "idle");
+    ctx.notify();
+    return;
+  }
+  if (state.pendingCustom !== undefined) {
+    delete state.pendingCustom;
+    transitionMode(ctx, state, { kind: "idle" }, "stopped");
+    await renderHome(ctx, state, "idle");
+    ctx.notify();
+    return;
+  }
   if (state.mode.kind !== "drawer") return;
   const { drawer, returnTo } = state.mode;
   if (drawer === "menu" || (drawer === "intercom" && returnTo === "")) {
@@ -131,6 +146,13 @@ async function handleStaticHit(
 ): Promise<void> {
   switch (hit) {
     case "listen":
+      if (state.sensors?.muted === true) {
+        ctx.edge.cancelRec(state.id);
+        ctx.edge.chime(state.id, "cancel");
+        await renderHome(ctx, state, "idle", "Mic switch is muted");
+        ctx.notify();
+        return;
+      }
       // The edge opens the tap-to-talk capture itself; the brain mirrors the
       // recording state so Cancel/Send appear.
       transitionMode(ctx, state, { kind: "recording" }, "rec_ended");
@@ -295,7 +317,7 @@ export async function handlePointer(
     }
   }
   if (actionValue === "companion" || actionValue === "dismiss" || actionValue === "close-card") {
-    if (state.mode.kind === "drawer") {
+    if (state.mode.kind === "drawer" || state.mode.kind === "custom") {
       transitionMode(ctx, state, { kind: "idle" });
     }
     await renderHome(ctx, state, statusOf(state));
@@ -479,6 +501,17 @@ function statsItems(ctx: UiContext, state: TerminalState): ScreenItem[] {
       });
     }
     items.push({ id: "stat-wifi", label: "Wi-Fi", detail: `${state.telemetry.wifi_rssi} dBm`, icon: "stats" });
+  }
+  if (state.sensors?.env_valid) {
+    const env: string[] = [];
+    if (state.sensors.temp_c !== undefined) env.push(`${state.sensors.temp_c.toFixed(1)}C`);
+    if (state.sensors.humidity_pct !== undefined) env.push(`${Math.round(state.sensors.humidity_pct)}%`);
+    if (env.length > 0) {
+      items.push({ id: "stat-env", label: "Room", detail: env.join(" · "), icon: "stats" });
+    }
+  }
+  if (state.sensors?.muted) {
+    items.push({ id: "stat-mic", label: "Mic", detail: "Muted", icon: "stats" });
   }
   return items;
 }

@@ -24,21 +24,30 @@ import {
   ChimeKind,
   DEFAULT_DEVICE_PORT,
   EnvelopeDecoder,
+  HelloFlag,
+  InputKind,
+  LedModeCode,
   MsgType,
   PROTO_VERSION,
   RecOp,
   RejectReason,
+  SENSOR_HUMIDITY_ABSENT,
+  SENSOR_TEMP_ABSENT,
+  SensorFlag,
   Shape,
   TelemetryFlag,
   decodeHello,
+  decodeInput,
   decodeRecEnd,
   decodeRecPCM,
+  decodeSensors,
   decodeTTSAck,
   decodeTap,
   decodeTelemetry,
   encodeChime,
   encodeEnvelope,
   encodeFrame,
+  encodeLed,
   encodePingPong,
   encodePower,
   encodeRecCtrl,
@@ -54,9 +63,14 @@ import type {
   EdgeEventMap,
   EdgeEventName,
   HitBox,
+  LedCommand,
+  LedMode,
   PointerActionMapping,
   Screen,
   Synthesizer,
+  TerminalCapabilities,
+  TerminalInputKind,
+  TerminalSensorsEvent,
   Transcriber,
   TurnDetector,
   VAD,
@@ -136,6 +150,50 @@ function chimeCode(kind: ChimeName): number {
   }
 }
 
+function parseCapabilities(flags: number): TerminalCapabilities {
+  return {
+    battery: (flags & HelloFlag.Battery) !== 0,
+    audio: (flags & HelloFlag.Audio) !== 0,
+    led: (flags & HelloFlag.Led) !== 0,
+    buttons: (flags & HelloFlag.Buttons) !== 0,
+    imu: (flags & HelloFlag.Imu) !== 0,
+    env_sensor: (flags & HelloFlag.EnvSensor) !== 0,
+    mute_switch: (flags & HelloFlag.MuteSwitch) !== 0,
+  };
+}
+
+function inputKindName(code: number): TerminalInputKind | undefined {
+  switch (code) {
+    case InputKind.ButtonClick:
+      return "button_click";
+    case InputKind.ButtonLong:
+      return "button_long";
+    case InputKind.MuteChanged:
+      return "mute_changed";
+    case InputKind.ImuShake:
+      return "imu_shake";
+    case InputKind.ImuFlip:
+      return "imu_flip";
+    default:
+      return undefined;
+  }
+}
+
+function ledModeCode(mode: LedMode): number {
+  switch (mode) {
+    case "off":
+      return LedModeCode.Off;
+    case "on":
+      return LedModeCode.On;
+    case "blink_slow":
+      return LedModeCode.BlinkSlow;
+    case "blink_fast":
+      return LedModeCode.BlinkFast;
+    case "pulse":
+      return LedModeCode.Pulse;
+  }
+}
+
 function msgName(msgType: number): string {
   switch (msgType) {
     case MsgType.Hello:
@@ -150,6 +208,10 @@ function msgName(msgType: number): string {
       return "rec_end";
     case MsgType.TTSAck:
       return "tts_ack";
+    case MsgType.Input:
+      return "input";
+    case MsgType.Sensors:
+      return "sensors";
     case MsgType.Ping:
       return "ping";
     case MsgType.Pong:
@@ -529,6 +591,7 @@ export class Terminal {
   readonly height: number;
   readonly shape: TerminalShape;
   readonly flags: number;
+  readonly capabilities: TerminalCapabilities;
   readonly ip: string;
   readonly reconnects: number;
   readonly closedPromise: Promise<void>;
@@ -577,6 +640,7 @@ export class Terminal {
     this.shape =
       hello.shape === Shape.Rect || hello.width !== hello.height ? "rect" : "round";
     this.flags = hello.flags;
+    this.capabilities = parseCapabilities(hello.flags);
     this.ip = remoteIp;
     this.reconnects = reconnects;
     this.closedPromise = new Promise<void>((resolve) => {
@@ -680,6 +744,7 @@ export class Terminal {
       shape: this.shape,
       ip: this.ip,
       reconnects: this.reconnects,
+      capabilities: { ...this.capabilities },
     };
   }
 
@@ -1012,6 +1077,20 @@ export class Terminal {
   volume(level: number): void {
     const clamped = Math.max(0, Math.min(100, Math.round(level)));
     this.sendCtrl(MsgType.Volume, encodeVolume(clamped));
+  }
+
+  led(cmd: LedCommand): void {
+    const def = cmd.mode === "off" ? 0 : 255;
+    this.sendCtrl(
+      MsgType.Led,
+      encodeLed({
+        mode: ledModeCode(cmd.mode),
+        r: cmd.r ?? def,
+        g: cmd.g ?? def,
+        b: cmd.b ?? def,
+        periodMs: cmd.period_ms ?? 0,
+      }),
+    );
   }
 
   // ---- Lifecycle -----------------------------------------------------------
@@ -1429,6 +1508,46 @@ export class TerminalServer {
           t.handleTTSAck(m);
         } catch {
           // Ignore malformed TTSAck payload.
+        }
+        break;
+      }
+      case MsgType.Input: {
+        try {
+          const m = decodeInput(env.payload);
+          const kind = inputKindName(m.kind);
+          if (kind !== undefined) {
+            this.#host.emit("terminal.input", {
+              terminal_id: t.id,
+              kind,
+              id: m.id,
+              value: m.value,
+            });
+          }
+        } catch {
+          // Ignore malformed input payload.
+        }
+        break;
+      }
+      case MsgType.Sensors: {
+        try {
+          const m = decodeSensors(env.payload);
+          const envValid = (m.flags & SensorFlag.EnvValid) !== 0;
+          const ev: TerminalSensorsEvent = {
+            terminal_id: t.id,
+            muted: (m.flags & SensorFlag.Muted) !== 0,
+            env_valid: envValid,
+            imu_valid: (m.flags & SensorFlag.ImuValid) !== 0,
+            ...(envValid && m.tempCX100 !== SENSOR_TEMP_ABSENT
+              ? { temp_c: Math.round(m.tempCX100) / 100 }
+              : {}),
+            ...(envValid && m.humidityX100 !== SENSOR_HUMIDITY_ABSENT
+              ? { humidity_pct: Math.round(m.humidityX100) / 100 }
+              : {}),
+            ...(m.batteryMv > 0 ? { battery_mv: m.batteryMv } : {}),
+          };
+          this.#host.emit("terminal.sensors", ev);
+        } catch {
+          // Ignore malformed sensors payload.
         }
         break;
       }

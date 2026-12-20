@@ -19,8 +19,9 @@ import {
   sameModel,
   type Speculation,
 } from "./oc_plugins.ts";
-import { toolPlugin, type AudioOps } from "./tools.ts";
+import { toolPlugin, type AudioOps, type DisplayOps, type LedOps } from "./tools.ts";
 import type { PortraitSpec } from "./portraits.ts";
+import type { TerminalHardwareInfo } from "./router.ts";
 
 export { SpeculationAbortedError, SpeculationGate, contextPlugin, modelFallbackPlugin, stripState } from "./oc_plugins.ts";
 export { ToolInputError } from "./tools.ts";
@@ -188,6 +189,9 @@ export interface BrainOptions {
   library?: Library;
   timers?: TimerScheduler;
   audio?: AudioOps;
+  display?: DisplayOps;
+  led?: LedOps;
+  hardwareInfo?: (terminalId: string) => TerminalHardwareInfo | undefined;
   onEmit?: (event: EmitEvent) => void;
   terminalForCompanion?: (companionId: string) => string | undefined;
   setVolume?: (terminalId: string, volume: number) => void;
@@ -470,6 +474,9 @@ export class Brain {
         gate: this.#gate,
         ...(options.onEmit === undefined ? {} : { emit: options.onEmit }),
         ...(options.audio === undefined ? {} : { audio: options.audio }),
+        ...(options.display === undefined ? {} : { display: options.display }),
+        ...(options.led === undefined ? {} : { led: options.led }),
+        ...(options.hardwareInfo === undefined ? {} : { hardwareInfo: options.hardwareInfo }),
         companionFor: (sessionID) => this.companionFor(sessionID)?.id,
         setCompanion: (sessionID, companion) => this.setCompanion(sessionID, companion),
         ...(options.terminalForCompanion === undefined ? {} : { terminalForCompanion: options.terminalForCompanion }),

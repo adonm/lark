@@ -14,6 +14,8 @@ export const MsgType = {
   RecPCM: 0x05,
   RecEnd: 0x07,
   TTSAck: 0x08,
+  Input: 0x09,
+  Sensors: 0x0a,
   Ping: 0x0f,
   Pong: 0x10,
 
@@ -26,6 +28,7 @@ export const MsgType = {
   Chime: 0x8a,
   Power: 0x8b,
   Volume: 0x8c,
+  Led: 0x8d,
 } as const;
 
 export type MsgTypeValue = (typeof MsgType)[keyof typeof MsgType];
@@ -33,11 +36,41 @@ export type MsgTypeValue = (typeof MsgType)[keyof typeof MsgType];
 export const HelloFlag = {
   Battery: 1 << 0,
   Audio: 1 << 1,
+  Led: 1 << 2,
+  Buttons: 1 << 3,
+  Imu: 1 << 4,
+  EnvSensor: 1 << 5,
+  MuteSwitch: 1 << 6,
 } as const;
 
 export const TelemetryFlag = {
   Sleeping: 1 << 0,
   Charging: 1 << 1,
+} as const;
+
+export const InputKind = {
+  ButtonClick: 0,
+  ButtonLong: 1,
+  MuteChanged: 2,
+  ImuShake: 3,
+  ImuFlip: 4,
+} as const;
+
+export const SensorFlag = {
+  Muted: 1 << 0,
+  EnvValid: 1 << 1,
+  ImuValid: 1 << 2,
+} as const;
+
+export const SENSOR_TEMP_ABSENT = -32768;
+export const SENSOR_HUMIDITY_ABSENT = 0xffff;
+
+export const LedModeCode = {
+  Off: 0,
+  On: 1,
+  BlinkSlow: 2,
+  BlinkFast: 3,
+  Pulse: 4,
 } as const;
 
 export const Shape = {
@@ -122,6 +155,28 @@ export interface RecEndMsg {
 export interface TTSAckMsg {
   aborted: boolean;
   audioId: number;
+}
+
+export interface InputMsg {
+  kind: number;
+  id: number;
+  value: number;
+}
+
+export interface SensorsMsg {
+  tempCX100: number;
+  humidityX100: number;
+  batteryMv: number;
+  flags: number;
+  reserved?: number;
+}
+
+export interface LedMsg {
+  mode: number;
+  r: number;
+  g: number;
+  b: number;
+  periodMs: number;
 }
 
 export interface WelcomeMsg {
@@ -356,6 +411,44 @@ export function decodeTTSAck(buf: Buffer): TTSAckMsg {
   };
 }
 
+export function encodeInput(m: InputMsg): Buffer {
+  const out = Buffer.allocUnsafe(3);
+  out[0] = m.kind & 0xff;
+  out[1] = m.id & 0xff;
+  out[2] = m.value & 0xff;
+  return out;
+}
+
+export function decodeInput(buf: Buffer): InputMsg {
+  if (buf.length < 3) throw new Error("INPUT too short");
+  return {
+    kind: buf[0]!,
+    id: buf[1]!,
+    value: buf[2]!,
+  };
+}
+
+export function encodeSensors(m: SensorsMsg): Buffer {
+  const out = Buffer.allocUnsafe(8);
+  out.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(m.tempCX100))), 0);
+  out.writeUInt16LE(Math.max(0, Math.min(0xffff, Math.round(m.humidityX100))), 2);
+  out.writeUInt16LE(Math.max(0, Math.min(0xffff, Math.round(m.batteryMv))), 4);
+  out[6] = m.flags & 0xff;
+  out[7] = (m.reserved ?? 0) & 0xff;
+  return out;
+}
+
+export function decodeSensors(buf: Buffer): SensorsMsg {
+  if (buf.length < 8) throw new Error("SENSORS too short");
+  return {
+    tempCX100: buf.readInt16LE(0),
+    humidityX100: buf.readUInt16LE(2),
+    batteryMv: buf.readUInt16LE(4),
+    flags: buf[6]!,
+    reserved: buf[7]!,
+  };
+}
+
 export function encodePingPong(tsLow32: number): Buffer {
   const out = Buffer.allocUnsafe(4);
   out.writeUInt32LE(tsLow32 >>> 0, 0);
@@ -458,4 +551,25 @@ export function encodePower(level: number): Buffer {
 
 export function encodeVolume(level: number): Buffer {
   return Buffer.from([Math.max(0, Math.min(100, Math.round(level)))]);
+}
+
+export function encodeLed(m: LedMsg): Buffer {
+  const out = Buffer.allocUnsafe(6);
+  out[0] = m.mode & 0xff;
+  out[1] = Math.max(0, Math.min(255, Math.round(m.r)));
+  out[2] = Math.max(0, Math.min(255, Math.round(m.g)));
+  out[3] = Math.max(0, Math.min(255, Math.round(m.b)));
+  out.writeUInt16LE(Math.max(0, Math.min(0xffff, Math.round(m.periodMs))), 4);
+  return out;
+}
+
+export function decodeLed(buf: Buffer): LedMsg {
+  if (buf.length < 6) throw new Error("LED too short");
+  return {
+    mode: buf[0]!,
+    r: buf[1]!,
+    g: buf[2]!,
+    b: buf[3]!,
+    periodMs: buf.readUInt16LE(4),
+  };
 }

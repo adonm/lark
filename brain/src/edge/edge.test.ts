@@ -23,20 +23,28 @@ import {
   EnvelopeDecoder,
   FrameCodec,
   HelloFlag,
+  InputKind,
+  LedModeCode,
   MsgType,
   PROTO_VERSION,
   RecOp,
   RejectReason,
+  SENSOR_HUMIDITY_ABSENT,
+  SENSOR_TEMP_ABSENT,
+  SensorFlag,
   Shape,
   TTSOp,
   TelemetryFlag,
   decodeFrame,
   decodeHello,
+  decodeInput,
+  decodeLed,
   decodePingPong,
   decodeRecCtrl,
   decodeRecEnd,
   decodeRecPCM,
   decodeReject,
+  decodeSensors,
   decodeTTSAck,
   decodeTTSCtrl,
   decodeTap,
@@ -46,12 +54,15 @@ import {
   encodeEnvelope,
   encodeFrame,
   encodeHello,
+  encodeInput,
+  encodeLed,
   encodePingPong,
   encodePower,
   encodeRecCtrl,
   encodeRecEnd,
   encodeRecPCM,
   encodeReject,
+  encodeSensors,
   encodeTTSAck,
   encodeTTSCtrl,
   encodeTap,
@@ -217,6 +228,7 @@ class FakeBoard {
     opts?: {
       token?: string;
       protoVersion?: number;
+      flags?: number;
       width?: number;
       height?: number;
       shape?: number;
@@ -229,7 +241,7 @@ class FakeBoard {
       MsgType.Hello,
       encodeHello({
         protoVersion: opts?.protoVersion ?? PROTO_VERSION,
-        flags: HelloFlag.Battery | HelloFlag.Audio,
+        flags: opts?.flags ?? (HelloFlag.Battery | HelloFlag.Audio),
         width: opts?.width ?? 360,
         height: opts?.height ?? 360,
         shape: opts?.shape ?? Shape.Round,
@@ -349,6 +361,8 @@ class EventCollector {
       "terminal.connected",
       "terminal.disconnected",
       "terminal.telemetry",
+      "terminal.input",
+      "terminal.sensors",
       "turn.speculate",
       "turn.commit",
       "turn.cancel",
@@ -526,6 +540,46 @@ describe("Proto v2 codecs & EnvelopeDecoder cross-check", () => {
     assert.deepEqual(encodeChime(ChimeKind.Intercom), Buffer.from([ChimeKind.Intercom]));
     assert.deepEqual(encodePower(150), Buffer.from([100]));
     assert.deepEqual(encodeVolume(-5), Buffer.from([0]));
+    assert.deepEqual(decodeInput(encodeInput({ kind: InputKind.ImuShake, id: 2, value: 9 })), {
+      kind: InputKind.ImuShake,
+      id: 2,
+      value: 9,
+    });
+    assert.deepEqual(
+      decodeSensors(
+        encodeSensors({
+          tempCX100: 2345,
+          humidityX100: 5120,
+          batteryMv: 4120,
+          flags: SensorFlag.EnvValid | SensorFlag.ImuValid,
+        }),
+      ),
+      {
+        tempCX100: 2345,
+        humidityX100: 5120,
+        batteryMv: 4120,
+        flags: SensorFlag.EnvValid | SensorFlag.ImuValid,
+        reserved: 0,
+      },
+    );
+    assert.deepEqual(
+      decodeLed(
+        encodeLed({
+          mode: LedModeCode.BlinkFast,
+          r: 0x52,
+          g: 0xd1,
+          b: 0xa0,
+          periodMs: 500,
+        }),
+      ),
+      {
+        mode: LedModeCode.BlinkFast,
+        r: 0x52,
+        g: 0xd1,
+        b: 0xa0,
+        periodMs: 500,
+      },
+    );
 
     // Fragmented + coalesced envelope stream decode
     const wire = Buffer.concat([
@@ -1917,8 +1971,23 @@ describe("C firmware proto_fixtures.h byte-parity contract", () => {
       chime: encodeChime(ChimeKind.Intercom),
       power: encodePower(85),
       volume: encodeVolume(60),
+      input: encodeInput({ kind: InputKind.ButtonClick, id: 1, value: 1 }),
+      sensors: encodeSensors({
+        tempCX100: 2345,
+        humidityX100: 5120,
+        batteryMv: 4120,
+        flags: SensorFlag.EnvValid | SensorFlag.ImuValid,
+      }),
+      led: encodeLed({
+        mode: LedModeCode.BlinkFast,
+        r: 0x52,
+        g: 0xd1,
+        b: 0xa0,
+        periodMs: 500,
+      }),
     };
 
+    assert.equal(fixtures.size, 20);
     assert.deepEqual([...fixtures.keys()].sort(), Object.keys(expected).sort());
     for (const [name, want] of Object.entries(expected)) {
       const got = fixtures.get(name);
@@ -1945,5 +2014,219 @@ describe("C firmware proto_fixtures.h byte-parity contract", () => {
     assert.equal(decodeFrame(fixtures.get("frame")!).revLo, 0xab3e);
     assert.equal(decodeRecCtrl(fixtures.get("rec_ctrl")!).op, RecOp.Start);
     assert.equal(decodeTTSCtrl(fixtures.get("tts_ctrl")!).audioId, 0x01020304);
+    assert.deepEqual(decodeInput(fixtures.get("input")!), {
+      kind: InputKind.ButtonClick,
+      id: 1,
+      value: 1,
+    });
+    assert.deepEqual(decodeSensors(fixtures.get("sensors")!), {
+      tempCX100: 2345,
+      humidityX100: 5120,
+      batteryMv: 4120,
+      flags: SensorFlag.EnvValid | SensorFlag.ImuValid,
+      reserved: 0,
+    });
+    assert.deepEqual(decodeLed(fixtures.get("led")!), {
+      mode: LedModeCode.BlinkFast,
+      r: 0x52,
+      g: 0xd1,
+      b: 0xa0,
+      periodMs: 500,
+    });
+  });
+});
+
+describe("Edge HAL: capabilities, INPUT, SENSORS, and LED wire commands", () => {
+  it("parses HELLO.flags into capabilities, emits terminal.input and terminal.sensors, and encodes edge.led()", async () => {
+    const { edge, events } = await startTestEdge();
+    try {
+      // 1. Partial flags -> only matching capabilities are true
+      const partial = await FakeBoard.dialHello(edge.port, "hal-partial", {
+        flags: HelloFlag.Battery | HelloFlag.Audio | HelloFlag.Buttons,
+      });
+      try {
+        const connPartial = await events.waitFor("terminal.connected");
+        assert.deepEqual(connPartial.capabilities, {
+          battery: true,
+          audio: true,
+          led: false,
+          buttons: true,
+          imu: false,
+          env_sensor: false,
+          mute_switch: false,
+        });
+      } finally {
+        partial.board.close();
+        await events.waitFor("terminal.disconnected");
+      }
+
+      // 2. Full 7-flag board -> all capabilities true
+      const allFlags =
+        HelloFlag.Battery |
+        HelloFlag.Audio |
+        HelloFlag.Led |
+        HelloFlag.Buttons |
+        HelloFlag.Imu |
+        HelloFlag.EnvSensor |
+        HelloFlag.MuteSwitch;
+      const { board } = await FakeBoard.dialHello(edge.port, "hal-full", { flags: allFlags });
+      try {
+        const connFull = await events.waitFor("terminal.connected");
+        assert.deepEqual(connFull.capabilities, {
+          battery: true,
+          audio: true,
+          led: true,
+          buttons: true,
+          imu: true,
+          env_sensor: true,
+          mute_switch: true,
+        });
+
+        // 3. INPUT messages map InputKind 0..4 to string kinds and ignore unknown kind codes gracefully
+        const inputCases = [
+          { code: InputKind.ButtonClick, kind: "button_click", id: 1, value: 1 },
+          { code: InputKind.ButtonLong, kind: "button_long", id: 2, value: 0 },
+          { code: InputKind.MuteChanged, kind: "mute_changed", id: 0, value: 1 },
+          { code: InputKind.ImuShake, kind: "imu_shake", id: 0, value: 3 },
+          { code: InputKind.ImuFlip, kind: "imu_flip", id: 0, value: 1 },
+        ] as const;
+
+        for (const tc of inputCases) {
+          board.send(MsgType.Input, encodeInput({ kind: tc.code, id: tc.id, value: tc.value }));
+          const ev = await events.waitFor("terminal.input");
+          assert.deepEqual(ev, {
+            terminal_id: "hal-full",
+            kind: tc.kind,
+            id: tc.id,
+            value: tc.value,
+          });
+        }
+
+        // Unknown input kind and truncated input payload are silently ignored
+        board.send(MsgType.Input, encodeInput({ kind: 99, id: 1, value: 1 }));
+        board.send(MsgType.Input, Buffer.from([0x00]));
+        await sleep(60);
+        assert.equal(events.count("terminal.input"), 0);
+
+        // 4. SENSORS: populated readings
+        board.send(
+          MsgType.Sensors,
+          encodeSensors({
+            tempCX100: 2345,
+            humidityX100: 5120,
+            batteryMv: 4120,
+            flags: SensorFlag.EnvValid | SensorFlag.ImuValid,
+          }),
+        );
+        const sPop = await events.waitFor("terminal.sensors");
+        assert.deepEqual(sPop, {
+          terminal_id: "hal-full",
+          temp_c: 23.45,
+          humidity_pct: 51.2,
+          battery_mv: 4120,
+          muted: false,
+          env_valid: true,
+          imu_valid: true,
+        });
+
+        // SENSORS: absent sentinels & zero batteryMv omit optional properties strictly
+        board.send(
+          MsgType.Sensors,
+          encodeSensors({
+            tempCX100: SENSOR_TEMP_ABSENT,
+            humidityX100: SENSOR_HUMIDITY_ABSENT,
+            batteryMv: 0,
+            flags: SensorFlag.Muted | SensorFlag.EnvValid,
+          }),
+        );
+        const sAbsent = await events.waitFor("terminal.sensors");
+        assert.deepEqual(sAbsent, {
+          terminal_id: "hal-full",
+          muted: true,
+          env_valid: true,
+          imu_valid: false,
+        });
+        assert.equal(Object.hasOwn(sAbsent, "temp_c"), false);
+        assert.equal(Object.hasOwn(sAbsent, "humidity_pct"), false);
+        assert.equal(Object.hasOwn(sAbsent, "battery_mv"), false);
+
+        // SENSORS: env_valid=false omits temp_c and humidity_pct even if raw values are non-sentinel
+        board.send(
+          MsgType.Sensors,
+          encodeSensors({
+            tempCX100: 2100,
+            humidityX100: 4500,
+            batteryMv: 3890,
+            flags: 0,
+          }),
+        );
+        const sNoEnv = await events.waitFor("terminal.sensors");
+        assert.deepEqual(sNoEnv, {
+          terminal_id: "hal-full",
+          battery_mv: 3890,
+          muted: false,
+          env_valid: false,
+          imu_valid: false,
+        });
+        assert.equal(Object.hasOwn(sNoEnv, "temp_c"), false);
+        assert.equal(Object.hasOwn(sNoEnv, "humidity_pct"), false);
+
+        // 5. edge.led() encodes exact MsgType.Led wire bytes & RGB defaults
+        edge.led("hal-full", {
+          mode: "blink_fast",
+          r: 0x52,
+          g: 0xd1,
+          b: 0xa0,
+          period_ms: 500,
+        });
+        const led1 = await board.waitForType(MsgType.Led);
+        assert.deepEqual(led1.payload, Buffer.from([0x03, 0x52, 0xd1, 0xa0, 0xf4, 0x01]));
+
+        edge.led("hal-full", { mode: "off" });
+        const ledOff = await board.waitForType(MsgType.Led);
+        assert.deepEqual(decodeLed(ledOff.payload), {
+          mode: LedModeCode.Off,
+          r: 0,
+          g: 0,
+          b: 0,
+          periodMs: 0,
+        });
+
+        edge.led("hal-full", { mode: "pulse" });
+        const ledPulse = await board.waitForType(MsgType.Led);
+        assert.deepEqual(decodeLed(ledPulse.payload), {
+          mode: LedModeCode.Pulse,
+          r: 255,
+          g: 255,
+          b: 255,
+          periodMs: 0,
+        });
+
+        edge.led("hal-full", { mode: "on", r: 0, g: 128 });
+        const ledOn = await board.waitForType(MsgType.Led);
+        assert.deepEqual(decodeLed(ledOn.payload), {
+          mode: LedModeCode.On,
+          r: 0,
+          g: 128,
+          b: 255,
+          periodMs: 0,
+        });
+
+        edge.led("hal-full", { mode: "blink_slow", period_ms: 1200 });
+        const ledSlow = await board.waitForType(MsgType.Led);
+        assert.deepEqual(decodeLed(ledSlow.payload), {
+          mode: LedModeCode.BlinkSlow,
+          r: 255,
+          g: 255,
+          b: 255,
+          periodMs: 1200,
+        });
+      } finally {
+        board.close();
+      }
+    } finally {
+      events.dispose();
+      await edge.close();
+    }
   });
 });

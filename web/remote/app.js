@@ -5,6 +5,7 @@
  * @typedef {import("../../brain/src/router.ts").RemoteTimerEntry} RemoteTimerSnapshot
  * @typedef {import("../../brain/src/router.ts").RemoteMemoryEntry} RemoteMemorySnapshot
  * @typedef {import("../../brain/src/router.ts").HouseholdRoom} HouseholdCompanion
+ * @typedef {import("../../brain/src/router.ts").TerminalSensorsSnapshot} TerminalSensorsSnapshot
  * @typedef {import("../../brain/src/capture.ts").CaptureItem} CaptureItem
  * @typedef {import("../../brain/src/capture.ts").CaptureStatus} CaptureStatus
  * @typedef {NonNullable<RemoteSnapshot["models"]>} RemoteModelsSnapshot
@@ -194,6 +195,19 @@
       : "";
   }
 
+  /** @param {TerminalSensorsSnapshot | undefined} sensors */
+  function fmtSensors(sensors) {
+    if (!sensors || !sensors.env_valid) return "";
+    const parts = [];
+    if (typeof sensors.temp_c === "number" && Number.isFinite(sensors.temp_c)) {
+      parts.push(`${sensors.temp_c.toFixed(1)}°C`);
+    }
+    if (typeof sensors.humidity_pct === "number" && Number.isFinite(sensors.humidity_pct)) {
+      parts.push(`${Math.round(sensors.humidity_pct)}%`);
+    }
+    return parts.join(" · ");
+  }
+
   /** @param {unknown} seconds */
   function fmtDuration(seconds) {
     const s = Math.max(0, Math.round(Number(seconds) || 0));
@@ -217,7 +231,13 @@
     return el("article", { class: extraClass ? `row-card ${extraClass}` : "row-card" }, [
       el("div", { class: "row-head" }, [
         el("div", { class: "row-info" }, [el("div", { class: "row-title" }), el("div", { class: "row-sub" })]),
-        el("span", { class: "state-pill" }, [el("span", { class: "state-dot", "aria-hidden": "true" }), el("span")]),
+        el("div", { class: "row-pills" }, [
+          el("span", { class: "mute-pill", hidden: "" }, [
+            el("span", { class: "mute-icon", "aria-hidden": "true", text: "!" }),
+            el("span", { text: "Mic muted" }),
+          ]),
+          el("span", { class: "state-pill" }, [el("span", { class: "state-dot", "aria-hidden": "true" }), el("span")]),
+        ]),
       ]),
     ]);
   }
@@ -775,7 +795,15 @@
           const titleEl = card.querySelector(".row-title");
           if (titleEl) titleEl.textContent = t.name || t.id;
           const subEl = card.querySelector(".row-sub");
-          if (subEl) subEl.textContent = [t.online ? "Online" : "Offline", fmtBattery(t)].filter(Boolean).join(" · ");
+          if (subEl) {
+            subEl.textContent = [
+              t.online ? "Online" : "Offline",
+              fmtBattery(t),
+              fmtSensors(t.sensors),
+            ].filter(Boolean).join(" · ");
+          }
+          const mutePill = card.querySelector(".mute-pill");
+          if (mutePill instanceof HTMLElement) mutePill.hidden = !(t.online && t.sensors && t.sensors.muted);
           const pill = card.querySelector(".state-pill");
           if (pill instanceof HTMLElement) {
             pill.dataset.state = t.online ? "idle" : "offline";
@@ -797,7 +825,11 @@
         prune(hhList, ".household-row", roomKeys);
         for (const r of rooms) {
           const row = keyed(hhList, ".household-row", r.companion_id, () => makeStatusCard("household-row"));
-          const meta = [typeof r.volume === "number" ? `Vol ${r.volume}%` : "", fmtBattery(r)].filter(Boolean);
+          const meta = [
+            typeof r.volume === "number" ? `Vol ${r.volume}%` : "",
+            fmtBattery(r),
+            fmtSensors(r.sensors),
+          ].filter(Boolean);
           const titleNode = row.querySelector(".row-title");
           if (titleNode) titleNode.textContent = r.name || r.companion_id;
           const owner = (r.owner_name || "").trim();
@@ -813,6 +845,8 @@
           }
           const subEl = row.querySelector(".row-sub");
           if (subEl) subEl.textContent = meta.join(" · ") || (r.online ? "Online" : "Offline");
+          const mutePill = row.querySelector(".mute-pill");
+          if (mutePill instanceof HTMLElement) mutePill.hidden = !(r.online && r.sensors && r.sensors.muted);
           const rPill = row.querySelector(".state-pill");
           const st = r.live_state || (r.online ? "idle" : "offline");
           if (rPill instanceof HTMLElement) {

@@ -4,6 +4,7 @@
 #include "display_logic.h"
 #include "frame.h"
 #include "net_logic.h"
+#include "peripherals_logic.h"
 #include "proto.h"
 #include "telemetry_logic.h"
 #include "touch_gesture.h"
@@ -940,6 +941,28 @@ static void pbt_proto_codecs(void)
             assert(!lark_decode_tts_ctrl(tct, tl, &tcout));
             free(tct);
         }
+
+        // LED (RX)
+        lark_led_t ld = {
+            .mode = (uint8_t)rng_u32(),
+            .r = (uint8_t)rng_u32(),
+            .g = (uint8_t)rng_u32(),
+            .b = (uint8_t)rng_u32(),
+            .period_ms = (uint16_t)rng_u32(),
+        };
+        uint8_t ldwire[sizeof(ld) + 1];
+        memcpy(ldwire, &ld, sizeof(ld));
+        ldwire[sizeof(ld)] = 0xCC;
+        lark_led_t ldout = { 0 };
+        assert(lark_decode_led(ldwire, sizeof(ld), &ldout));
+        assert(ldout.mode == ld.mode && ldout.r == ld.r && ldout.g == ld.g &&
+               ldout.b == ld.b && ldout.period_ms == ld.period_ms);
+        assert(!lark_decode_led(ldwire, sizeof(ld) + 1, &ldout));
+        for (size_t ll = 0; ll < sizeof(ld); ++ll) {
+            uint8_t *ldt = alloc_exact_copy(ldwire, ll);
+            assert(!lark_decode_led(ldt, ll, &ldout));
+            free(ldt);
+        }
     }
 
     // 3) Arbitrary raw byte fuzzing across lengths 0..300 with exact-sized buffers.
@@ -968,6 +991,9 @@ static void pbt_proto_codecs(void)
 
         lark_tts_ctrl_t tc = { 0 };
         assert(lark_decode_tts_ctrl(raw, len, &tc) == (raw != NULL && len == sizeof(tc)));
+
+        lark_led_t ld = { 0 };
+        assert(lark_decode_led(raw, len, &ld) == (raw != NULL && len == sizeof(ld)));
 
         free(b1);
         free(raw);
@@ -1908,6 +1934,125 @@ static void pbt_display_state_reconnect_race(void)
     }
 }
 
+static void pbt_peripherals_logic(void)
+{
+    // 1) IMU shake cooldown and flip alternation invariants.
+    for (int trial = 0; trial < 500; ++trial) {
+        peripherals_imu_state_t st = { 0 };
+        uint32_t now = (trial % 4 == 0) ? (UINT32_MAX - 500u) : (rng_u32() % 5000u);
+        bool had_shake = false;
+        uint32_t last_shake = 0;
+        bool had_flip = false;
+        uint8_t last_flip = 0;
+
+        for (int step = 0; step < 120; ++step) {
+            now += 10u + (rng_u32() % 400u);
+            float ax = 0.0f, ay = 0.0f, az = 1.0f;
+            switch (rng_u32() % 5u) {
+            case 0: // rest face-up
+                ax = ((int)(rng_u32() % 41u) - 20) * 0.01f;
+                ay = ((int)(rng_u32() % 41u) - 20) * 0.01f;
+                az = 0.80f + (rng_u32() % 30u) * 0.01f;
+                break;
+            case 1: // rest face-down
+                ax = ((int)(rng_u32() % 41u) - 20) * 0.01f;
+                ay = ((int)(rng_u32() % 41u) - 20) * 0.01f;
+                az = -0.80f - (rng_u32() % 30u) * 0.01f;
+                break;
+            case 2: // deadband tilt
+                ax = ((int)(rng_u32() % 101u) - 50) * 0.01f;
+                ay = ((int)(rng_u32() % 101u) - 50) * 0.01f;
+                az = ((int)(rng_u32() % 141u) - 70) * 0.01f;
+                break;
+            case 3: // vigorous shake
+                ax = ((int)(rng_u32() % 1601u) - 800) * 0.01f;
+                ay = ((int)(rng_u32() % 1601u) - 800) * 0.01f;
+                az = ((int)(rng_u32() % 1601u) - 800) * 0.01f;
+                break;
+            default: { // extreme finite floats
+                float big = (rng_u32() & 1u) ? 1e20f : -1e20f;
+                ax = big; ay = big; az = big;
+                break;
+            }
+            }
+
+            lark_input_t ev = { 0 };
+            if (peripherals_imu_update(&st, ax, ay, az, now, &ev)) {
+                assert(ev.id == 0);
+                if (ev.kind == LARK_INPUT_IMU_SHAKE) {
+                    assert(ev.value >= 1 && ev.value <= 255);
+                    if (had_shake) {
+                        assert((uint32_t)(now - last_shake) >= PERIPHERALS_IMU_SHAKE_COOLDOWN_MS);
+                    }
+                    had_shake = true;
+                    last_shake = now;
+                } else {
+                    assert(ev.kind == LARK_INPUT_IMU_FLIP);
+                    assert(ev.value == 0 || ev.value == 1);
+                    assert(st.flip_settled && st.face_down == ev.value);
+                    if (had_flip) {
+                        assert(ev.value != last_flip);
+                    }
+                    had_flip = true;
+                    last_flip = ev.value;
+                }
+            }
+        }
+    }
+
+    // 2) Sensor packing range, sentinel, and flag invariants.
+    for (int trial = 0; trial < 2000; ++trial) {
+        bool has_env = (rng_u32() & 1u) != 0;
+        bool muted = (rng_u32() & 1u) != 0;
+        bool has_imu = (rng_u32() & 1u) != 0;
+        uint16_t mv = (uint16_t)rng_u32();
+        float temp_c = ((int32_t)(rng_u32() % 60001u) - 20000) * 0.01f;   // -200 .. +400 C
+        float hum_pct = ((int32_t)(rng_u32() % 40001u) - 10000) * 0.01f;  // -100 .. +300 %
+
+        lark_sensors_t s = peripherals_pack_sensors(has_env, temp_c, hum_pct, mv, muted, has_imu);
+        assert(s.battery_mv == mv);
+        assert(s.reserved == 0);
+        assert(((s.flags & LARK_SENSOR_MUTED) != 0) == muted);
+        assert(((s.flags & LARK_SENSOR_IMU_VALID) != 0) == has_imu);
+        assert(((s.flags & LARK_SENSOR_ENV_VALID) != 0) == has_env);
+        if (has_env) {
+            assert(s.temp_c_x100 >= -4000 && s.temp_c_x100 <= 12500);
+            assert(s.humidity_x100 <= 10000u);
+        } else {
+            assert(s.temp_c_x100 == LARK_SENSOR_TEMP_ABSENT);
+            assert(s.humidity_x100 == LARK_SENSOR_HUMIDITY_ABSENT);
+        }
+    }
+
+    // 3) LED normalization bounds, RGB preservation, and idempotency.
+    for (int trial = 0; trial < 2000; ++trial) {
+        lark_led_t in = {
+            .mode = (uint8_t)rng_u32(),
+            .r = (uint8_t)rng_u32(),
+            .g = (uint8_t)rng_u32(),
+            .b = (uint8_t)rng_u32(),
+            .period_ms = (trial % 4 == 0) ? 0u : (uint16_t)rng_u32(),
+        };
+        lark_led_t out = { 0 };
+        peripherals_led_normalize(&in, &out);
+        assert(out.mode <= LARK_LED_PULSE);
+        if (in.mode > LARK_LED_PULSE) assert(out.mode == LARK_LED_OFF);
+        else assert(out.mode == in.mode);
+        assert(out.r == in.r && out.g == in.g && out.b == in.b);
+        if (in.period_ms == 0) {
+            if (out.mode == LARK_LED_BLINK_SLOW) assert(out.period_ms == 1000u);
+            else if (out.mode == LARK_LED_BLINK_FAST) assert(out.period_ms == 500u);
+            else if (out.mode == LARK_LED_PULSE) assert(out.period_ms == 1200u);
+            else assert(out.period_ms == 0u);
+        } else {
+            assert(out.period_ms >= 100u && out.period_ms <= 10000u);
+        }
+        lark_led_t again = { 0 };
+        peripherals_led_normalize(&out, &again);
+        assert(memcmp(&out, &again, sizeof(out)) == 0);
+    }
+}
+
 int main(void)
 {
     pbt_audio_tts_feed();
@@ -1924,6 +2069,7 @@ int main(void)
     pbt_display_state_reconnect_race();
     pbt_telemetry_logic();
     pbt_debug_parse_and_wake_gate();
-    puts("PASS firmware PBT (audio/id, net/rec_tx_ring, frame raw/lz4/strips, proto v2, url, display/queue/rev/touch, telemetry, debug/wake)");
+    pbt_peripherals_logic();
+    puts("PASS firmware PBT (audio/id, net/rec_tx_ring, frame raw/lz4/strips, proto v2, url, display/queue/rev/touch, telemetry, debug/wake, peripherals)");
     return 0;
 }

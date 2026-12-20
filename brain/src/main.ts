@@ -19,7 +19,7 @@ import { CaptureStore } from "./capture.ts";
 import { RemoteManager, resolveTunnelBin } from "./remote.ts";
 import { Router, resolveCompanionTarget } from "./router.ts";
 import { startHttp, type RunningHttp } from "./http.ts";
-import type { AudioOps } from "./tools.ts";
+import type { AudioOps, DisplayOps, LedOps } from "./tools.ts";
 import { errMessage } from "./util.ts";
 
 export interface RuntimeConfig {
@@ -197,6 +197,30 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     ambient: (companionId, kind, durationS, sleepDim) => requireRouter().audioAmbient(companionId, kind, durationS, sleepDim),
     stop: (companionId) => requireRouter().audioStop(companionId),
   };
+  const display: DisplayOps = {
+    show: (companionId, screen, durationS) => {
+      const terminalId = requireRouter().terminalForCompanion(companionId);
+      if (terminalId === undefined) return { ok: false, error: "terminal is offline" };
+      return requireRouter().showCustomScreen(terminalId, screen, durationS);
+    },
+    brightness: (companionId, level) => {
+      const terminalId = requireRouter().terminalForCompanion(companionId);
+      if (terminalId === undefined) return { ok: false, error: "terminal is offline" };
+      return requireRouter().setTerminalBrightness(terminalId, level);
+    },
+    clear: (companionId) => {
+      const terminalId = requireRouter().terminalForCompanion(companionId);
+      if (terminalId === undefined) return { ok: false, error: "terminal is offline" };
+      return requireRouter().clearCustomScreen(terminalId);
+    },
+  };
+  const led: LedOps = {
+    set: (companionId, cmd, durationS) => {
+      const terminalId = requireRouter().terminalForCompanion(companionId);
+      if (terminalId === undefined) return { ok: false, error: "terminal is offline" };
+      return requireRouter().setTerminalLed(terminalId, cmd, durationS);
+    },
+  };
   const envModels = {
     ...(config.modelPrimary === undefined ? {} : { primary: config.modelPrimary }),
     ...(config.modelFallback === undefined ? {} : { fallback: config.modelFallback }),
@@ -209,6 +233,9 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     library,
     timers,
     audio,
+    display,
+    led,
+    hardwareInfo: (terminalId) => router?.hardwareInfo(terminalId),
     agentFile: config.agentFile,
     ...(provider === undefined ? {} : { provider }),
     ...(modelSpec !== undefined

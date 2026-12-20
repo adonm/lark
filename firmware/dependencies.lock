@@ -71,22 +71,8 @@ dependencies:
       registry_url: https://components.espressif.com
       type: service
     version: 1.1.2
-  espressif/esp_lvgl_port:
-    component_hash: d16fdafdd68b6bd55f824fe8b63ccfad459c67edb00442c495666afaf462951b
-    dependencies:
-    - name: idf
-      require: private
-      version: '>=5.2'
-    - name: lvgl/lvgl
-      registry_url: https://components.espressif.com
-      require: public
-      version: '>=8,<10'
-    source:
-      registry_url: https://components.espressif.com
-      type: service
-    version: 2.9.3
-  espressif/esp_vocat:
-    component_hash: c9d5177f0608ba4a606fe37fdd528b7fcb8f97b08d4a0e2230d9e3e3fb0eb597
+  espressif/esp_vocat_noglib:
+    component_hash: 783dc8dc017ec7a031ce011cb6de01b82b8ce5c9787fc041a4b4d87bb1ac65b8
     dependencies:
     - name: espressif/button
       registry_url: https://components.espressif.com
@@ -104,10 +90,6 @@ dependencies:
       registry_url: https://components.espressif.com
       require: private
       version: '*'
-    - name: espressif/esp_lvgl_port
-      registry_url: https://components.espressif.com
-      require: public
-      version: ^2
     - name: idf
       require: private
       version: '>=5.5'
@@ -163,42 +145,11 @@ dependencies:
     source:
       type: idf
     version: 5.5.6
-  lvgl/lvgl:
-    component_hash: 86513f796e0ea4ffdff9f59463996e174aa76ffcd45ff2456f425db0ef6c722b
-    dependencies:
-    - name: espressif/freetype
-      registry_url: https://components.espressif.com
-      require: private
-      rules:
-      - if: idf_version >=5.5 && $CONFIG{LV_USE_FREETYPE} == True
-      version: ^2.14.3
-    - name: espressif/libjpeg-turbo
-      registry_url: https://components.espressif.com
-      require: private
-      rules:
-      - if: idf_version >=5.5 && $CONFIG{LV_USE_LIBJPEG_TURBO} == True
-      version: ^3.1.1
-    - name: espressif/libpng
-      registry_url: https://components.espressif.com
-      require: private
-      rules:
-      - if: idf_version >=5.5 && $CONFIG{LV_USE_LIBPNG} == True
-      version: ^1.6.58
-    - name: espressif/lz4
-      registry_url: https://components.espressif.com
-      require: private
-      rules:
-      - if: idf_version >=5.5 && $CONFIG{LV_USE_LZ4} == True && $CONFIG{LV_USE_LZ4_INTERNAL} == False
-      version: ^1.10.0
-    source:
-      registry_url: https://components.espressif.com
-      type: service
-    version: 9.6.1
 direct_dependencies:
 - espressif/esp_lcd_touch
-- espressif/esp_vocat
+- espressif/esp_vocat_noglib
 - espressif/lz4
 - idf
-manifest_hash: 9c6c9107a0147135f7fc54e68aa50b00dfc79d34f24d795ab2f8b5449f56f9f8
+manifest_hash: 93b682dd6661e3c94c9ee1178c3986260549ac4767a9751d7a727cea1489633c
 target: esp32s3
 version: 2.0.0

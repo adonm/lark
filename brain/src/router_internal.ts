@@ -1,7 +1,13 @@
 // State shared by the router facade and its voice/UI modules. Keeping the
 // shapes here avoids a runtime import cycle between router.ts, router_ui.ts
 // and router_voice.ts.
-import type { EdgeApi, TerminalConnectedEvent, TerminalTelemetryEvent } from "./edge/types.ts";
+import type {
+  EdgeApi,
+  Screen,
+  TerminalCapabilities,
+  TerminalConnectedEvent,
+  TerminalTelemetryEvent,
+} from "./edge/types.ts";
 import type { LarkDb } from "./db.ts";
 import type { RouterDc } from "./router.ts";
 import type { DeltaCapture } from "./speech.ts";
@@ -25,9 +31,32 @@ export type DrawerName =
 
 export type AudioKind = "metronome" | "tune" | "ambient" | "intercom";
 
+export interface TerminalSensorsSnapshot {
+  temp_c?: number;
+  humidity_pct?: number;
+  battery_mv?: number;
+  muted: boolean;
+  env_valid: boolean;
+  imu_valid: boolean;
+  updated_at: string;
+}
+
+export function defaultCapabilities(board = ""): TerminalCapabilities {
+  return {
+    battery: board !== "esp-box-3",
+    audio: true,
+    led: false,
+    buttons: false,
+    imu: false,
+    env_sensor: false,
+    mute_switch: false,
+  };
+}
+
 export type TerminalMode =
   | { kind: "idle" }
   | { kind: "drawer"; drawer: DrawerName; returnTo?: DrawerName | ""; page: number }
+  | { kind: "custom"; screen: Screen }
   | { kind: "recording"; intercomTarget?: string }
   | { kind: "thinking"; turn: AbortController; streamId?: number }
   | { kind: "speaking"; streamId: number; audio?: AudioKind; caption: string; turn?: AbortController };
@@ -58,21 +87,49 @@ export interface TerminalState {
   id: string;
   companionId: string;
   info: TerminalConnectedEvent;
+  capabilities?: TerminalCapabilities;
   telemetry?: TerminalTelemetryEvent;
+  sensors?: TerminalSensorsSnapshot;
   mode: TerminalMode;
   /** Last rendered idle timer countdown pill caption (for diffing periodic ticks). */
   idleCaption: string;
   reply?: ReplyContext;
   previousBrightness: number;
+  customTimer?: ReturnType<typeof setTimeout>;
+  ledTimer?: ReturnType<typeof setTimeout>;
+  pendingCustom?: { screen: Screen; durationS: number };
   speculation?: { transcript: string; stream: DeltaCapture; handle: SpeculationHandle };
   /** Bumped by every speculate/commit/cancel/disconnect; stale guesses stop. */
   specSeq: number;
+}
+
+export function capabilitiesOf(
+  state: Pick<TerminalState, "capabilities" | "info">,
+): TerminalCapabilities {
+  if (state.capabilities !== undefined) return state.capabilities;
+  if (state.info.capabilities !== undefined) return state.info.capabilities;
+  return defaultCapabilities(state.info.board);
+}
+
+export function clearCustomTimer(state: TerminalState): void {
+  if (state.customTimer !== undefined) {
+    clearTimeout(state.customTimer);
+    delete state.customTimer;
+  }
+}
+
+export function clearLedTimer(state: TerminalState): void {
+  if (state.ledTimer !== undefined) {
+    clearTimeout(state.ledTimer);
+    delete state.ledTimer;
+  }
 }
 
 export function statusOf(state: Pick<TerminalState, "mode">): LiveStatus {
   switch (state.mode.kind) {
     case "idle":
     case "drawer":
+    case "custom":
       return "idle";
     case "recording":
       return "recording";
@@ -103,6 +160,14 @@ export function transitionMode(
   reason?: string,
 ): void {
   const prev = state.mode;
+
+  // 0. Leaving or replacing a custom screen cancels its auto-dismiss timer.
+  if (prev.kind === "custom") {
+    clearCustomTimer(state);
+  }
+  if (reason !== "turn_complete" && reason !== "playback_done") {
+    delete state.pendingCustom;
+  }
 
   // 1. Leaving the pairing QR drawer restores prior panel brightness.
   if (
@@ -168,6 +233,9 @@ export function transitionMode(
 }
 
 export function abortTerminal(state: TerminalState, reason?: string): void {
+  clearCustomTimer(state);
+  clearLedTimer(state);
+  delete state.pendingCustom;
   clearSpeculation(state, reason);
   if (state.mode.kind === "thinking" || state.mode.kind === "speaking") {
     state.mode.turn?.abort();

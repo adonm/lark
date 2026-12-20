@@ -514,6 +514,57 @@ test("Contract A: Screen reachability, valid bounds/actions, and <=3-tap Back es
       },
       isHome: false,
     },
+    {
+      label: "custom-card",
+      screen: {
+        kind: "custom_card",
+        title: "Weather",
+        heading: "23.5C",
+        body: "Sunny and warm in the living room.",
+        accent: "mint",
+      },
+      isHome: false,
+    },
+    {
+      label: "custom-card-progress",
+      screen: {
+        kind: "custom_card",
+        title: "Reading Goal",
+        heading: "13 / 20 min",
+        body: "Almost there!",
+        accent: "peach",
+        progress: 65,
+      },
+      isHome: false,
+    },
+    {
+      label: "custom-canvas",
+      screen: {
+        kind: "custom_canvas",
+        title: "Heart",
+        caption: "Pixel art",
+        accent: "sky",
+        grid: [
+          ".rr..rr.",
+          "rrrrrrrr",
+          "rrrrrrrr",
+          ".rrrrrr.",
+          "..rrrr..",
+          "...rr...",
+        ],
+        palette: { r: "#ff4d6d" },
+      },
+      isHome: false,
+    },
+    {
+      label: "custom-canvas-empty",
+      screen: {
+        kind: "custom_canvas",
+        title: "Blank",
+        grid: [],
+      },
+      isHome: false,
+    },
   ];
 
   // 1. Every screen variant on both geometries has strictly in-bounds, action-backed,
@@ -677,6 +728,55 @@ test("Contract A: Screen reachability, valid bounds/actions, and <=3-tap Back es
             `${g.name} ${tc.label} must restore previousBrightness (${tc.expectBrightnessRestore}) on exit`,
           );
         }
+      }
+
+      // 2b. Escape proof for custom_card and custom_canvas (1 tap via menu-back, timer cleared).
+      const customCases: ReadonlyArray<{ readonly label: string; readonly screen: Screen }> = [
+        {
+          label: "custom_card",
+          screen: {
+            kind: "custom_card",
+            title: "Scoreboard",
+            heading: "3 - 2",
+            body: "Round 5",
+            accent: "mint",
+            progress: 80,
+          },
+        },
+        {
+          label: "custom_canvas",
+          screen: {
+            kind: "custom_canvas",
+            title: "Star",
+            caption: "Gold star",
+            accent: "peach",
+            grid: ["..y..", ".yyy.", "yyyyy", ".yyy.", "..y.."],
+            palette: { y: "#f2c14e" },
+          },
+        },
+      ];
+      for (const cc of customCases) {
+        state.mode = { kind: "custom", screen: cc.screen };
+        state.customTimer = setTimeout(() => undefined, 60_000);
+        state.customTimer.unref?.();
+        edge.render(state.id, cc.screen);
+
+        const rendered = await cache.renderScreen(cc.screen, g.w, g.h, g.shape, noon);
+        const backHit = rendered.hits.find((hb) => rendered.actions[hb.id]?.kind === "menu-back");
+        assert.ok(backHit !== undefined, `${g.name} ${cc.label} missing menu-back hit`);
+        assert.equal(backHit.id, "menu-back", `${g.name} ${cc.label} expected menu-back hit id`);
+        const resolved = resolveHit(
+          rendered.hits,
+          rendered.actions,
+          backHit.x + Math.trunc(backHit.w / 2),
+          backHit.y + Math.trunc(backHit.h / 2),
+        );
+        assert.ok(resolved !== undefined, `${g.name} ${cc.label} back tap failed to resolve`);
+        await handlePointer(ctx, state, resolved.id, resolved.action.value ?? "");
+
+        assert.equal(currentMode().kind, "idle", `${g.name} ${cc.label} failed to return to idle in 1 tap`);
+        assert.equal(state.customTimer, undefined, `${g.name} ${cc.label} leaked customTimer on back escape`);
+        assert.equal(edge.lastScreen(state.id)?.kind, "home", `${g.name} ${cc.label} must return to Home`);
       }
 
       // 3. Every HOME_MENU_ITEMS tile is reachable via menu pagination and opens a distinct valid DrawerName.

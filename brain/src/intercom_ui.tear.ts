@@ -35,6 +35,7 @@ type Act =
   | { op: "pick_intercom_target"; term: TermId; target: RoomId | "all" }
   | { op: "open_drawer"; term: TermId; drawer: "menu" | "memories" | "voice" | "volume" | "pair" | "unpair" | "stats" }
   | { op: "open_memory_detail"; term: TermId }
+  | { op: "show_custom"; term: TermId }
   | { op: "tap_back"; term: TermId }
   | { op: "tap_listen"; term: TermId }
   | { op: "commit_voice"; term: TermId; transcript: string }
@@ -52,6 +53,7 @@ interface TermSnap {
   busy: boolean;
   speaking: boolean;
   drawer: string;
+  custom: boolean;
   liveState: string;
   lastBrightness: number | null;
   lastScreenKind: string;
@@ -180,6 +182,10 @@ const intercomHost = host<App, Act, Record<string, unknown>, Snap>({
         app.edge.emit("pointer.action", { terminal_id: a.term, action: "memory-0", value: "memory-0" });
         await new Promise((r) => setTimeout(r, 0));
         return { ok: true };
+      case "show_custom":
+        app.router.showCustomScreen(a.term, { kind: "custom_card", heading: "Score", body: "1 - 0" }, 0);
+        await new Promise((r) => setTimeout(r, 0));
+        return { ok: true };
       case "tap_back":
         app.edge.emit("pointer.action", { terminal_id: a.term, action: "menu-back", value: "" });
         await new Promise((r) => setTimeout(r, 0));
@@ -274,6 +280,7 @@ const intercomHost = host<App, Act, Record<string, unknown>, Snap>({
         busy: d?.busy ?? false,
         speaking: d?.speaking ?? false,
         drawer: d?.drawer ?? "",
+        custom: d?.custom ?? false,
         liveState: app.router.liveState(room.companion),
         lastBrightness: lastPower?.brightness ?? null,
         lastScreenKind: lastScreen?.kind ?? "",
@@ -323,7 +330,7 @@ export default test<Act, State, { intercom: typeof intercomHost }>({
       } else if (t.drawer === "memories") {
         out.push(choice<Act>({ op: "open_memory_detail", term: room.term }, 2));
         out.push(choice<Act>({ op: "tap_back", term: room.term }, 2));
-      } else if (t.drawer !== "") {
+      } else if (t.drawer !== "" || t.custom) {
         out.push(choice<Act>({ op: "tap_back", term: room.term }, 3));
       } else if (t.recording) {
         out.push(choice<Act>({ op: "commit_voice", term: room.term, transcript: "Dinner is ready!" }, 3));
@@ -340,6 +347,7 @@ export default test<Act, State, { intercom: typeof intercomHost }>({
         out.push(choice<Act>({ op: "open_drawer", term: room.term, drawer: "memories" }, 1));
         out.push(choice<Act>({ op: "open_drawer", term: room.term, drawer: "pair" }, 2));
         out.push(choice<Act>({ op: "open_drawer", term: room.term, drawer: "stats" }, 1));
+        out.push(choice<Act>({ op: "show_custom", term: room.term }, 1));
         out.push(choice<Act>({ op: "start_ambient", companion: room.companion }, 1));
       }
       if (t.speaking) {
@@ -374,9 +382,9 @@ export default test<Act, State, { intercom: typeof intercomHost }>({
     );
     for (const room of ROOMS) {
       const t = snap.terms[room.term];
-      // 2. Offline terminal cannot remain recording, busy, or speaking.
+      // 2. Offline terminal cannot remain recording, busy, speaking, or custom.
       if (!t.online) {
-        assert(!t.recording && !t.busy && !t.speaking, "offline-terminal-clean", `${room.term} dirty while offline`);
+        assert(!t.recording && !t.busy && !t.speaking && !t.custom, "offline-terminal-clean", `${room.term} dirty while offline`);
       }
       // 3. A terminal cannot simultaneously be recording AND speaking.
       assert(
@@ -384,11 +392,11 @@ export default test<Act, State, { intercom: typeof intercomHost }>({
         "no-simultaneous-recording-and-speaking",
         `${room.term} recording=${t.recording} speaking=${t.speaking}`,
       );
-      // 4. An open drawer cannot coexist with active speaking or recording.
+      // 4. An open drawer or custom screen cannot coexist with active speaking or recording.
       assert(
-        !(t.drawer !== "" && (t.speaking || t.recording)),
+        !((t.drawer !== "" || t.custom) && (t.speaking || t.recording)),
         "no-drawer-during-speaking-or-recording",
-        `${room.term} drawer=${t.drawer} speaking=${t.speaking} recording=${t.recording}`,
+        `${room.term} drawer=${t.drawer} custom=${t.custom} speaking=${t.speaking} recording=${t.recording}`,
       );
       // 5. Leaving pair drawer must never strand brightness at 100 when we saw pair raise it
       //    (checked via drawer === "pair" -> brightness 100; on exit power != 100 unless previously 100).

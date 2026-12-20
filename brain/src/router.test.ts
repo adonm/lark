@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { LarkDb } from "./db.ts";
+import { SpeculationGate } from "./oc_plugins.ts";
 import { Router, sanitizeSpeech, type RouterDc } from "./router.ts";
 import { FakeBrain, FakeEdge, settle } from "./testfakes.ts";
+import { nativeTools, type NativeTool } from "./tools.ts";
 
 const TERMINAL = {
   terminal_id: "vocat-1",
@@ -700,4 +702,410 @@ test("router delegates stream ID allocation exclusively to Edge.nextStreamId()",
   assert.equal(startId, 2);
   const post = h.edge.nextStreamId();
   assert.equal(post, 3);
+});
+
+test("terminal.input routes buttons, long press, mute switch, shake, and flip cleanly", async () => {
+  const h = harness({ ownerName: "Sam", withMint: true });
+  await connect(h, true);
+
+  // Button 1 (id 0) while idle starts listening.
+  h.edge.emit("terminal.input", { terminal_id: "vocat-1", kind: "button_click", id: 0, value: 1 });
+  await settle();
+  assert.deepEqual(h.edge.recStarts, ["vocat-1"]);
+  assert.equal(h.router.liveState("greg"), "recording");
+  assert.equal(h.edge.lastScreen("vocat-1")?.status, "recording");
+
+  // Button 1 while recording stops recording and returns to idle Home.
+  h.edge.emit("terminal.input", { terminal_id: "vocat-1", kind: "button_click", id: 0, value: 1 });
+  await settle();
+  assert.deepEqual(h.edge.recCancels, ["vocat-1"]);
+  assert.equal(h.router.liveState("greg"), "idle");
+  assert.equal(h.edge.lastScreen("vocat-1")?.kind, "home");
+
+  // Button 1 while speaking stops audio and returns to idle Home.
+  await h.router.speakPhrase("vocat-1", "Speaking now.");
+  assert.equal(h.router.liveState("greg"), "speaking");
+  h.edge.stopAudios.length = 0;
+  h.edge.emit("terminal.input", { terminal_id: "vocat-1", kind: "button_click", id: 0, value: 1 });
+  await settle();
+  assert.deepEqual(h.edge.stopAudios, ["vocat-1"]);
+  assert.equal(h.router.liveState("greg"), "idle");
+
+  // Button 1 while in a drawer or custom screen returns to idle Home.
+  h.router.showCustomScreen("vocat-1", { kind: "custom_card", heading: "Hi" }, 0);
+  assert.equal(h.router.diagnostics().terminals.find((t) => t.id === "vocat-1")?.custom, true);
+  h.edge.emit("terminal.input", { terminal_id: "vocat-1", kind: "button_click", id: 0, value: 1 });
+  await settle();
+  assert.equal(h.router.diagnostics().terminals.find((t) => t.id === "vocat-1")?.custom, false);
+  assert.equal(h.edge.lastScreen("vocat-1")?.kind, "home");
+
+  // Button 2 (id 1) while idle opens 1-tap Intercom drawer; pressing again returns Home.
+  h.edge.emit("terminal.input", { terminal_id: "vocat-1", kind: "button_click", id: 1, value: 1 });
+  await settle();
+  assert.equal(h.edge.lastScreen("vocat-1")?.kind, "list");
+  assert.equal(h.edge.lastScreen("vocat-1")?.title, "Intercom");
+  assert.equal(h.router.diagnostics().terminals.find((t) => t.id === "vocat-1")?.drawer, "intercom");
+  h.edge.emit("terminal.input", { terminal_id: "vocat-1", kind: "button_click", id: 1, value: 1 });
+  await settle();
+  assert.equal(h.router.diagnostics().terminals.find((t) => t.id === "vocat-1")?.drawer, "");
+  assert.equal(h.edge.lastScreen("vocat-1")?.kind, "home");
+
+  // Button long press cancels speaking/active turn + chimes cancel.
+  await h.router.speakPhrase("vocat-1", "Long story.");
+  h.edge.stopAudios.length = 0;
+  h.edge.chimes.length = 0;
+  h.edge.emit("terminal.input", { terminal_id: "vocat-1", kind: "button_long", id: 0, value: 1 });
+  await settle();
+  assert.deepEqual(h.edge.stopAudios, ["vocat-1"]);
+  assert.equal(h.edge.chimes.at(-1)?.kind, "cancel");
+  assert.equal(h.router.liveState("greg"), "idle");
+
+  // Mute switch cancels active recording & blocks starting recording with a helpful caption.
+  let sseNotifies = 0;
+  const unsub = h.router.subscribe(() => { sseNotifies++; });
+  h.edge.recStarts.length = 0;
+  h.edge.recCancels.length = 0;
+  h.edge.emit("terminal.input", { terminal_id: "vocat-1", kind: "button_click", id: 0, value: 1 });
+  await settle();
+  assert.equal(h.router.liveState("greg"), "recording");
+
+  h.edge.emit("terminal.input", { terminal_id: "vocat-1", kind: "mute_changed", id: 0, value: 1 });
+  await settle();
+  assert.deepEqual(h.edge.recCancels, ["vocat-1"]);
+  assert.equal(h.router.liveState("greg"), "idle");
+  assert.equal(h.edge.lastScreen("vocat-1")?.caption, "Mic switch is muted");
+  assert.equal(h.router.diagnostics().terminals.find((t) => t.id === "vocat-1")?.sensors?.muted, true);
+  assert.ok(sseNotifies >= 1);
+
+  h.edge.recStarts.length = 0;
+  h.edge.chimes.length = 0;
+  h.edge.emit("terminal.input", { terminal_id: "vocat-1", kind: "button_click", id: 0, value: 1 });
+  await settle();
+  assert.deepEqual(h.edge.recStarts, []);
+  assert.equal(h.edge.chimes.at(-1)?.kind, "cancel");
+  assert.equal(h.edge.lastScreen("vocat-1")?.caption, "Mic switch is muted");
+
+  // Unmuting restores normal button listen.
+  h.edge.emit("terminal.input", { terminal_id: "vocat-1", kind: "mute_changed", id: 0, value: 0 });
+  await settle();
+  assert.equal(h.router.diagnostics().terminals.find((t) => t.id === "vocat-1")?.sensors?.muted, false);
+  unsub();
+
+  // IMU shake wakes sleeping display and plays tap chime.
+  h.edge.powers.length = 0;
+  h.edge.chimes.length = 0;
+  h.edge.emit("terminal.telemetry", {
+    terminal_id: "vocat-1",
+    wifi_rssi: -50,
+    battery_pct: 90,
+    charging: false,
+    sleeping: true,
+    cpu_pct: 5,
+    free_heap: 100000,
+    uptime_s: 100,
+  });
+  h.edge.emit("terminal.input", { terminal_id: "vocat-1", kind: "imu_shake", id: 0, value: 1 });
+  await settle();
+  assert.deepEqual(h.edge.powers, [{ terminalId: "vocat-1", brightness: 85 }]);
+  assert.equal(h.edge.chimes.at(-1)?.kind, "tap");
+
+  // IMU flip face-down (value=1) while speaking stops audio cleanly.
+  await h.router.speakPhrase("vocat-1", "Keep talking.");
+  h.edge.stopAudios.length = 0;
+  h.edge.emit("terminal.input", { terminal_id: "vocat-1", kind: "imu_flip", id: 0, value: 0 });
+  await settle();
+  assert.deepEqual(h.edge.stopAudios, [], "face-up flip does not interrupt speech");
+  h.edge.emit("terminal.input", { terminal_id: "vocat-1", kind: "imu_flip", id: 0, value: 1 });
+  await settle();
+  assert.deepEqual(h.edge.stopAudios, ["vocat-1"]);
+  assert.equal(h.router.liveState("greg"), "idle");
+  await h.router.close();
+});
+
+test("terminal.sensors populates diagnostics, remoteSnapshot, stateSummary, and tools.lark.state", async () => {
+  const h = harness({ ownerName: "Sam" });
+  h.edge.emit("terminal.connected", {
+    ...TERMINAL,
+    capabilities: {
+      battery: true,
+      audio: true,
+      led: true,
+      buttons: true,
+      imu: true,
+      env_sensor: true,
+      mute_switch: true,
+    },
+  });
+  await settle();
+
+  let notifies = 0;
+  const unsub = h.router.subscribe(() => { notifies++; });
+
+  h.edge.emit("terminal.sensors", {
+    terminal_id: "vocat-1",
+    temp_c: 23.5,
+    humidity_pct: 51.2,
+    battery_mv: 4120,
+    muted: false,
+    env_valid: true,
+    imu_valid: true,
+  });
+  assert.equal(notifies, 1);
+
+  // Tiny jitter (<0.2C and <1% RH, same mute) does not churn SSE.
+  h.edge.emit("terminal.sensors", {
+    terminal_id: "vocat-1",
+    temp_c: 23.55,
+    humidity_pct: 51.4,
+    battery_mv: 4120,
+    muted: false,
+    env_valid: true,
+    imu_valid: true,
+  });
+  assert.equal(notifies, 1);
+
+  // Mute toggle or significant temp shift triggers SSE notify.
+  h.edge.emit("terminal.sensors", {
+    terminal_id: "vocat-1",
+    temp_c: 23.5,
+    humidity_pct: 51,
+    battery_mv: 4120,
+    muted: true,
+    env_valid: true,
+    imu_valid: true,
+  });
+  assert.equal(notifies, 2);
+  unsub();
+
+  const diag = h.router.diagnostics().terminals.find((t) => t.id === "vocat-1");
+  assert.equal(diag?.capabilities.led, true);
+  assert.equal(diag?.sensors?.temp_c, 23.5);
+  assert.equal(diag?.sensors?.humidity_pct, 51);
+  assert.equal(diag?.sensors?.battery_mv, 4120);
+  assert.equal(diag?.sensors?.muted, true);
+
+  const snap = h.router.snapshot("greg");
+  const snapTerm = snap.terminals.find((t) => t.id === "vocat-1");
+  assert.equal(snapTerm?.capabilities?.env_sensor, true);
+  assert.equal(snapTerm?.sensors?.temp_c, 23.5);
+  assert.equal(snapTerm?.sensors?.muted, true);
+  assert.equal(snap.household?.[0]?.sensors?.temp_c, 23.5);
+
+  const summary = h.router.stateSummary("vocat-1");
+  assert.match(summary, /temp=23\.5C 51%RH/);
+  assert.match(summary, /MIC MUTED/);
+  assert.match(summary, /· led ·/);
+
+  const tools = nativeTools({
+    db: h.db,
+    gate: new SpeculationGate(),
+    companionFor: () => "greg",
+    setCompanion: async () => undefined,
+    terminalForCompanion: (id) => h.router.terminalForCompanion(id),
+    hardwareInfo: (id) => h.router.hardwareInfo(id),
+    now: () => h.now.value,
+  });
+  const stateTool = tools.find((t) => t.name === "state") as NativeTool;
+  const res = await stateTool.execute(
+    { include: ["me", "terminals"] },
+    { sessionID: "s1", signal: new AbortController().signal },
+  );
+  const parsed = JSON.parse(res.content) as {
+    capabilities?: { led?: boolean };
+    sensors?: { temp_c?: number; humidity_pct?: number; battery_mv?: number; muted?: boolean };
+    terminals?: Array<{ id: string; capabilities?: { led?: boolean }; sensors?: { temp_c?: number } }>;
+  };
+  assert.equal(parsed.capabilities?.led, true);
+  assert.equal(parsed.sensors?.temp_c, 23.5);
+  assert.equal(parsed.sensors?.humidity_pct, 51);
+  assert.equal(parsed.sensors?.battery_mv, 4120);
+  assert.equal(parsed.sensors?.muted, true);
+  assert.equal(parsed.terminals?.[0]?.capabilities?.led, true);
+  assert.equal(parsed.terminals?.[0]?.sensors?.temp_c, 23.5);
+  await h.router.close();
+});
+
+test("tools.lark.display renders cards/canvases, brightness, clear, auto-expiry, and menu-back escape", async () => {
+  const h = harness();
+  await connect(h);
+
+  const tools = nativeTools({
+    db: h.db,
+    gate: new SpeculationGate(),
+    companionFor: () => "greg",
+    setCompanion: async () => undefined,
+    terminalForCompanion: (id) => h.router.terminalForCompanion(id),
+    display: {
+      show: (companionId, screen, durationS) => {
+        const term = h.router.terminalForCompanion(companionId);
+        return term === undefined ? { ok: false, error: "terminal is offline" } : h.router.showCustomScreen(term, screen, durationS);
+      },
+      brightness: (companionId, level) => {
+        const term = h.router.terminalForCompanion(companionId);
+        return term === undefined ? { ok: false, error: "terminal is offline" } : h.router.setTerminalBrightness(term, level);
+      },
+      clear: (companionId) => {
+        const term = h.router.terminalForCompanion(companionId);
+        return term === undefined ? { ok: false, cleared: false, error: "terminal is offline" } : h.router.clearCustomScreen(term);
+      },
+    },
+  });
+  const displayTool = tools.find((t) => t.name === "display") as NativeTool;
+  const ctx = { sessionID: "s1", signal: new AbortController().signal };
+
+  // Card with auto-expiry timer (40 ms).
+  const cardRes = await displayTool.execute(
+    { action: "card", title: "Quiz", heading: "3 / 5", body: "Great work!", accent: "mint", progress: 60, duration_s: 0.04 },
+    ctx,
+  );
+  assert.equal(JSON.parse(cardRes.content).ok, true);
+  assert.equal(h.edge.lastScreen("vocat-1")?.kind, "custom_card");
+  assert.equal(h.edge.lastScreen("vocat-1")?.progress, 60);
+  assert.equal(h.router.diagnostics().terminals.find((t) => t.id === "vocat-1")?.custom, true);
+
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  assert.equal(h.router.diagnostics().terminals.find((t) => t.id === "vocat-1")?.custom, false);
+  assert.equal(h.edge.lastScreen("vocat-1")?.kind, "home");
+
+  // Canvas dismissed by tapping "menu-back".
+  await displayTool.execute(
+    { action: "canvas", title: "Star", caption: "Gold", accent: "peach", grid: [".y.", "yyy", ".y."], palette: { y: "#f2c14e" }, duration_s: 60 },
+    ctx,
+  );
+  assert.equal(h.edge.lastScreen("vocat-1")?.kind, "custom_canvas");
+  assert.equal(h.router.diagnostics().terminals.find((t) => t.id === "vocat-1")?.custom, true);
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-back", value: "" });
+  await settle();
+  assert.equal(h.router.diagnostics().terminals.find((t) => t.id === "vocat-1")?.custom, false);
+  assert.equal(h.edge.lastScreen("vocat-1")?.kind, "home");
+
+  // Brightness & clear actions.
+  h.edge.powers.length = 0;
+  const brRes = await displayTool.execute({ action: "brightness", level: 40 }, ctx);
+  assert.equal(JSON.parse(brRes.content).level, 40);
+  assert.deepEqual(h.edge.powers, [{ terminalId: "vocat-1", brightness: 40 }]);
+
+  await displayTool.execute({ action: "card", heading: "Stay", duration_s: 0 }, ctx);
+  assert.equal(h.router.diagnostics().terminals.find((t) => t.id === "vocat-1")?.custom, true);
+  const clrRes = await displayTool.execute({ action: "clear" }, ctx);
+  await settle();
+  assert.equal(JSON.parse(clrRes.content).cleared, true);
+  assert.equal(h.router.diagnostics().terminals.find((t) => t.id === "vocat-1")?.custom, false);
+  assert.equal(h.edge.lastScreen("vocat-1")?.kind, "home");
+
+  await h.router.close();
+});
+
+test("tools.lark.led emits edge.led, supports auto-off timer, and declines when !capabilities.led", async () => {
+  const h = harness();
+  const makeLedTool = (): NativeTool => {
+    const tools = nativeTools({
+      db: h.db,
+      gate: new SpeculationGate(),
+      companionFor: () => "greg",
+      setCompanion: async () => undefined,
+      terminalForCompanion: (id) => h.router.terminalForCompanion(id),
+      led: {
+        set: (companionId, cmd, durationS) => {
+          const term = h.router.terminalForCompanion(companionId);
+          return term === undefined ? { ok: false, error: "terminal is offline" } : h.router.setTerminalLed(term, cmd, durationS);
+        },
+      },
+    });
+    return tools.find((t) => t.name === "led") as NativeTool;
+  };
+  const ctx = { sessionID: "s1", signal: new AbortController().signal };
+
+  // Device without controllable LED declines gracefully.
+  h.edge.emit("terminal.connected", {
+    ...TERMINAL,
+    board: "esp-box-3",
+    capabilities: {
+      battery: false,
+      audio: true,
+      led: false,
+      buttons: true,
+      imu: true,
+      env_sensor: false,
+      mute_switch: true,
+    },
+  });
+  await settle();
+  const ledTool = makeLedTool();
+  const declined = JSON.parse((await ledTool.execute({ mode: "on", r: 255, g: 0, b: 0 }, ctx)).content) as {
+    ok: boolean;
+    error?: string;
+  };
+  assert.equal(declined.ok, false);
+  assert.match(declined.error ?? "", /LED/i);
+  assert.equal(h.edge.leds.length, 0);
+
+  // Device with LED emits command and auto-turns off after duration_s.
+  h.edge.emit("terminal.connected", {
+    ...TERMINAL,
+    capabilities: {
+      battery: true,
+      audio: true,
+      led: true,
+      buttons: true,
+      imu: false,
+      env_sensor: false,
+      mute_switch: false,
+    },
+  });
+  await settle();
+  const onRes = JSON.parse(
+    (await ledTool.execute({ mode: "pulse", r: 10, g: 220, b: 150, period_ms: 800, duration_s: 0.04 }, ctx)).content,
+  ) as { ok: boolean; mode?: string };
+  assert.equal(onRes.ok, true);
+  assert.equal(onRes.mode, "pulse");
+  assert.deepEqual(h.edge.leds, [{ terminalId: "vocat-1", cmd: { mode: "pulse", r: 10, g: 220, b: 150, period_ms: 800 } }]);
+
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  assert.deepEqual(h.edge.leds.at(-1), { terminalId: "vocat-1", cmd: { mode: "off" } });
+  await h.router.close();
+});
+
+test("showCustomScreen during an active turn keeps the turn running and enters custom mode after playback", async () => {
+  const h = harness();
+  await connect(h);
+
+  const deferred = Promise.withResolvers<void>();
+  const origRunTurn = h.brain.runTurn.bind(h.brain);
+  h.brain.runTurn = async function* (input) {
+    // Simulate tools.lark.display running mid-turn while terminal is in thinking mode.
+    const res = h.router.showCustomScreen("vocat-1", { kind: "custom_card", heading: "Score 5", accent: "mint" }, 0.05);
+    assert.equal(res.ok, true);
+    await deferred.promise;
+    return yield* origRunTurn(input);
+  };
+  h.brain.nextTurn("Here is your score.");
+
+  h.edge.emit("turn.commit", {
+    terminal_id: "vocat-1",
+    seq: 1,
+    transcript: "show my score",
+    speech_at_ms: 0,
+    audio_ms: 500,
+  });
+  await settle();
+  assert.equal(h.edge.lastScreen("vocat-1")?.kind, "custom_card");
+
+  deferred.resolve();
+  await settle(20);
+  // Speech played without clobbering the custom card.
+  assert.match(h.edge.spoken.map((s) => s.text).join(" "), /Here is your score/);
+  assert.equal(h.edge.lastScreen("vocat-1")?.kind, "custom_card");
+
+  const streamId = h.edge.starts.at(-1)?.streamId ?? 1;
+  h.edge.emit("playback.done", { terminal_id: "vocat-1", stream_id: streamId, aborted: false, underruns_delta: 0 });
+  await settle();
+  assert.equal(h.router.diagnostics().terminals.find((t) => t.id === "vocat-1")?.custom, true);
+  assert.equal(h.edge.lastScreen("vocat-1")?.kind, "custom_card");
+
+  // Auto-expiry returns to idle Home cleanly.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(h.router.diagnostics().terminals.find((t) => t.id === "vocat-1")?.custom, false);
+  assert.equal(h.edge.lastScreen("vocat-1")?.kind, "home");
+  await h.router.close();
 });

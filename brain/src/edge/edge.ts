@@ -34,6 +34,7 @@ import type {
   EdgeEventName,
   EdgeHealth,
   HitBox,
+  LedCommand,
   MetronomeSpec,
   ModelName,
   ModelStatus,
@@ -467,6 +468,11 @@ export class Edge implements EdgeApi {
   volume(terminalId: string, level: number): void {
     if (this.#closed) return;
     this.#terminals.get(terminalId)?.volume(level);
+  }
+
+  led(terminalId: string, cmd: LedCommand): void {
+    if (this.#closed) return;
+    this.#terminals.get(terminalId)?.led(cmd);
   }
 
   metronome(terminalId: string, spec: MetronomeSpec, streamId?: number): number {

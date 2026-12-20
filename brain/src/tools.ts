@@ -1,4 +1,4 @@
-// The five native tools handed to the embedded OpenCode host (exposed in
+// The seven native tools handed to the embedded OpenCode host (exposed in
 // psychoscript Code Mode under `tools.lark.*`).
 import { Plugin } from "@opencode/plugin";
 import type { Tool } from "@opencode/schema/tool";
@@ -9,8 +9,9 @@ import type { Library, SourceChoice } from "./library.ts";
 import { formatLocalTime, timerStateFromRow, type TimerEdit, type TimerScheduler } from "./timers.ts";
 import type { CompanionInstruction, EmitEvent } from "./opencode.ts";
 import type { SpeculationGate } from "./oc_plugins.ts";
-import type { TuneNote } from "./edge/types.ts";
+import type { CustomAccent, LedCommand, LedMode, Screen, TuneNote } from "./edge/types.ts";
 import type { PortraitSpec } from "./portraits.ts";
+import type { TerminalHardwareInfo } from "./router.ts";
 import { VOICES } from "./router_ui.ts";
 import { resolveCompanionTarget } from "./router_voice.ts";
 import { clockParts } from "./util.ts";
@@ -212,6 +213,27 @@ export interface AudioOps {
   stop(companionId: string): Promise<Record<string, unknown>>;
 }
 
+export interface DisplayOps {
+  show(
+    companionId: string,
+    screen: Screen,
+    durationS: number,
+  ): Promise<object> | object;
+  brightness(
+    companionId: string,
+    level: number,
+  ): Promise<object> | object;
+  clear(companionId: string): Promise<object> | object;
+}
+
+export interface LedOps {
+  set(
+    companionId: string,
+    cmd: LedCommand,
+    durationS?: number,
+  ): Promise<object> | object;
+}
+
 export interface ToolDeps {
   db: LarkDb;
   library?: Library;
@@ -219,6 +241,9 @@ export interface ToolDeps {
   gate: SpeculationGate;
   emit?: (event: EmitEvent) => void;
   audio?: AudioOps;
+  display?: DisplayOps;
+  led?: LedOps;
+  hardwareInfo?: (terminalId: string) => TerminalHardwareInfo | undefined;
   companionFor: (sessionID: string) => string | undefined;
   setCompanion: (sessionID: string, companion: CompanionInstruction) => Promise<void>;
   terminalForCompanion?: (companionId: string) => string | undefined;
@@ -272,6 +297,8 @@ export function nativeTools(deps: ToolDeps): NativeTool[] {
     libraryTool(deps),
     emitTool(deps),
     audioTool(deps),
+    displayTool(deps),
+    ledTool(deps),
   ];
 }
 
@@ -282,7 +309,7 @@ export function toolPlugin(deps: ToolDeps): Plugin.Plugin {
       await ctx.tool.transform((editor) => {
         editor.namespace({
           name: "lark",
-          description: "Companion state, patches, offline library, speech, and audio tools",
+          description: "Companion state, patches, offline library, speech, audio, display, and LED tools",
         });
         for (const tool of nativeTools(deps)) editor.add(tool);
       });
@@ -334,7 +361,25 @@ function stateTool(deps: ToolDeps): NativeTool {
         out.me = me;
       }
       if (include.includes("companions")) out.companions = deps.db.listCompanions();
-      if (include.includes("terminals")) out.terminals = deps.db.listTerminalsWithVolume(companionId);
+      const activeTermId = deps.terminalForCompanion?.(companionId);
+      const activeHw = activeTermId === undefined ? undefined : deps.hardwareInfo?.(activeTermId);
+      if (activeHw !== undefined) {
+        out.capabilities = activeHw.capabilities;
+        if (activeHw.sensors !== undefined) out.sensors = activeHw.sensors;
+      }
+      if (include.includes("terminals")) {
+        const rows = deps.db.listTerminalsWithVolume(companionId);
+        out.terminals = rows.map((row) => {
+          const hw = deps.hardwareInfo?.(row.id);
+          if (hw === undefined) return row;
+          return {
+            ...row,
+            online: hw.online,
+            capabilities: hw.capabilities,
+            ...(hw.sensors === undefined ? {} : { sensors: hw.sensors }),
+          };
+        });
+      }
       if (include.includes("messages")) {
         const limit = args.messages_limit ?? 10;
         let cursor: { beforeTs: number; beforeId: string } | undefined;
@@ -722,4 +767,148 @@ function emitTool(deps: ToolDeps): NativeTool {
       return textResult({ ok: true, ...event });
     });
   });
+}
+
+const CUSTOM_ACCENTS = ["mint", "peach", "sky", "warn", "danger"] as const satisfies readonly CustomAccent[];
+const LED_MODES = ["off", "on", "blink_slow", "blink_fast", "pulse"] as const satisfies readonly LedMode[];
+const HEX_COLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+
+function paletteField(): Field<Record<string, string>> {
+  return field(
+    {
+      type: "object",
+      additionalProperties: { type: "string" },
+      description: "Optional single-character to #RGB/#RRGGBB color map",
+    },
+    (value, name) => {
+      const raw = expectObject(value, name);
+      const entries = Object.entries(raw);
+      if (entries.length > 32) {
+        throw new ToolInputError(`${name} must contain at most 32 entries`);
+      }
+      const out: Record<string, string> = {};
+      for (const [key, entry] of entries) {
+        if (key.length !== 1) {
+          throw new ToolInputError(`${name} key ${JSON.stringify(key)} must be a single character`);
+        }
+        if (typeof entry !== "string" || !HEX_COLOR.test(entry.trim())) {
+          throw new ToolInputError(`${name}.${key} must be a #RGB or #RRGGBB hex color`);
+        }
+        out[key] = entry.trim();
+      }
+      return out;
+    },
+  );
+}
+
+const DISPLAY_INPUT = obj({
+  action: oneOf(["card", "canvas", "brightness", "clear"]),
+  heading: str({ min: 1, max: 120 }).optional(),
+  title: str({ max: 60 }).optional(),
+  body: str({ max: 500 }).optional(),
+  caption: str({ max: 120 }).optional(),
+  accent: oneOf(CUSTOM_ACCENTS).optional(),
+  progress: int({ min: 0, max: 100 }).optional(),
+  grid: arr(str({ max: 24 }), { min: 1, max: 24 }).optional(),
+  palette: paletteField().optional(),
+  level: int({ min: 0, max: 100 }).optional(),
+  duration_s: num({ min: 0, max: 300 }).optional(),
+});
+
+function displayTool(deps: ToolDeps): NativeTool {
+  return defineTool(
+    "display",
+    "Render a temporary status card or 24x24 pixel-art canvas on the companion screen, set display brightness (0..100), or clear a custom screen.",
+    DISPLAY_INPUT,
+    (args, context, raw) => {
+      const allowedFields: Record<string, readonly string[]> = {
+        card: ["action", "heading", "title", "body", "accent", "progress", "duration_s"],
+        canvas: ["action", "grid", "title", "caption", "accent", "palette", "duration_s"],
+        brightness: ["action", "level"],
+        clear: ["action"],
+      };
+      onlyKeys(expectObject(raw, "display"), allowedFields[args.action] ?? ["action"], "display");
+      const companionId = deps.companionFor(context.sessionID);
+      if (companionId === undefined) throw new ToolInputError("companion_id is required");
+
+      if (args.action === "card") {
+        if (args.heading === undefined || args.heading.trim() === "") {
+          throw new ToolInputError("display.heading is required for card");
+        }
+      } else if (args.action === "canvas") {
+        if (args.grid === undefined || !args.grid.some((row) => row.length > 0)) {
+          throw new ToolInputError("display.grid must contain at least one non-empty row");
+        }
+      } else if (args.action === "brightness") {
+        if (args.level === undefined) {
+          throw new ToolInputError("display.level is required for brightness");
+        }
+      }
+
+      return deps.gate.mutate(context.sessionID, context.signal, async () => {
+        const display = deps.display;
+        if (display === undefined) throw new ToolInputError("display is unavailable");
+        if (args.action === "card") {
+          const screen: Screen = {
+            kind: "custom_card",
+            heading: args.heading!.trim(),
+            ...(args.title === undefined ? {} : { title: args.title }),
+            ...(args.body === undefined ? {} : { body: args.body }),
+            ...(args.accent === undefined ? {} : { accent: args.accent }),
+            ...(args.progress === undefined ? {} : { progress: args.progress }),
+          };
+          return textResult(await display.show(companionId, screen, args.duration_s ?? 30));
+        }
+        if (args.action === "canvas") {
+          const screen: Screen = {
+            kind: "custom_canvas",
+            grid: args.grid!,
+            ...(args.title === undefined ? {} : { title: args.title }),
+            ...(args.caption === undefined ? {} : { caption: args.caption }),
+            ...(args.accent === undefined ? {} : { accent: args.accent }),
+            ...(args.palette === undefined ? {} : { palette: args.palette }),
+          };
+          return textResult(await display.show(companionId, screen, args.duration_s ?? 30));
+        }
+        if (args.action === "brightness") {
+          return textResult(await display.brightness(companionId, args.level!));
+        }
+        return textResult(await display.clear(companionId));
+      });
+    },
+  );
+}
+
+const LED_INPUT = obj({
+  mode: oneOf(LED_MODES),
+  r: int({ min: 0, max: 255 }).optional(),
+  g: int({ min: 0, max: 255 }).optional(),
+  b: int({ min: 0, max: 255 }).optional(),
+  period_ms: int({ min: 100, max: 10000 }).optional(),
+  duration_s: num({ min: 0, max: 300 }).optional(),
+});
+
+function ledTool(deps: ToolDeps): NativeTool {
+  return defineTool(
+    "led",
+    "Control the companion hardware LED (off, on, blink_slow, blink_fast, pulse) with optional RGB color, period_ms, and auto-off duration_s.",
+    LED_INPUT,
+    (args, context) => {
+      const companionId = deps.companionFor(context.sessionID);
+      if (companionId === undefined) throw new ToolInputError("companion_id is required");
+
+      return deps.gate.mutate(context.sessionID, context.signal, async () => {
+        const led = deps.led;
+        if (led === undefined) throw new ToolInputError("led is unavailable");
+        const cmd: LedCommand = {
+          mode: args.mode,
+          ...(args.r === undefined ? {} : { r: args.r }),
+          ...(args.g === undefined ? {} : { g: args.g }),
+          ...(args.b === undefined ? {} : { b: args.b }),
+          ...(args.period_ms === undefined ? {} : { period_ms: args.period_ms }),
+        };
+        return textResult(await led.set(companionId, cmd, args.duration_s));
+      });
+    },
+  );
 }

@@ -394,6 +394,22 @@ test("HTTP admin, remote page, SSE, history, intercom, owner, timers, memories, 
   await reader.cancel();
 
   // State mutations are pushed immediately; a burst coalesces into one frame.
+  const snap = router.snapshot("greg");
+  assert.equal(snap.terminals[0]?.capabilities?.audio, true);
+  edge.emit("terminal.sensors", {
+    terminal_id: "vocat-1",
+    temp_c: 22.8,
+    humidity_pct: 48,
+    battery_mv: 4050,
+    muted: true,
+    env_valid: true,
+    imu_valid: false,
+  });
+  const snapWithSensors = router.snapshot("greg");
+  assert.equal(snapWithSensors.terminals[0]?.sensors?.temp_c, 22.8);
+  assert.equal(snapWithSensors.terminals[0]?.sensors?.humidity_pct, 48);
+  assert.equal(snapWithSensors.terminals[0]?.sensors?.muted, true);
+
   const live = await fetch(`${base}/remote/events?token=${encodeURIComponent(token)}`);
   const liveReader = live.body?.getReader();
   assert.ok(liveReader !== undefined);
