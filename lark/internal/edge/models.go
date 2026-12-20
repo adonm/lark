@@ -11,7 +11,7 @@ import (
 )
 
 // Transcriber is the persistent speech-to-text backend. Production uses
-// OpenCode Console Whisper; tests inject a deterministic fake.
+// local Hex (`hex service --embedded`); tests inject a deterministic fake.
 type Transcriber interface {
 	Transcribe(context.Context, []byte) (string, error)
 	Close()
@@ -50,6 +50,7 @@ const (
 // concurrent; the ready event carries a consistent snapshot.
 type Models struct {
 	mu      sync.RWMutex
+	closed  bool
 	auth    *audio.ConsoleAuth
 	stt     Transcriber
 	tts     Synthesizer
@@ -165,19 +166,18 @@ func (m *Models) consoleAuth(dataDir string) *audio.ConsoleAuth {
 	return m.auth
 }
 
-func (m *Models) load(name, dataDir string) error {
+func (m *Models) load(ctx context.Context, name, dataDir string) error {
 	switch name {
 	case "stt":
 		if m.transcriber() != nil {
 			return nil
 		}
-		auth := m.consoleAuth(dataDir)
-		if err := auth.Ready(); err != nil {
+		stt, err := audio.NewHexSTT(ctx, audio.HexSTTConfig{})
+		if err != nil {
 			return err
 		}
-		stt := audio.NewConsoleSTT(auth, audio.ConsoleSTTConfig{})
 		m.mu.Lock()
-		if m.stt == nil {
+		if !m.closed && m.stt == nil {
 			m.stt = stt
 		} else {
 			stt.Close()
@@ -248,6 +248,7 @@ func (m *Models) load(name, dataDir string) error {
 
 func (m *Models) close() {
 	m.mu.Lock()
+	m.closed = true
 	stt, tts, turn, vadPool, auth := m.stt, m.tts, m.turn, m.vadPool, m.auth
 	m.stt, m.tts, m.turn, m.auth = nil, nil, nil, nil
 	m.mu.Unlock()

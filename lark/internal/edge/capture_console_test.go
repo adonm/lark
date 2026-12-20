@@ -2,10 +2,7 @@ package edge
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -239,64 +236,4 @@ func TestInFlightQuietProbeFallbackAndCancel(t *testing.T) {
 			t.Fatalf("abort took %s, want < 500ms", time.Since(cancelAt))
 		}
 	})
-}
-
-// TestCompanionNamePromptFlowsToConsoleSTT verifies that terminal.render caches
-// the last non-empty CompanionName (surviving subsequent menu renders) and
-// forwards it to ConsoleSTT as the Whisper prompt field.
-func TestCompanionNamePromptFlowsToConsoleSTT(t *testing.T) {
-	t.Setenv("OPENCODE_API_KEY", "test-key")
-	t.Setenv("LARK_STT_PROMPT", "")
-
-	var gotPrompt atomic.Value
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := r.ParseMultipartForm(4 << 20); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		gotPrompt.Store(r.FormValue("prompt"))
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"text": " Hey Cake, good morning.",
-			"segments": []map[string]any{
-				{"text": " Hey Cake, good morning.", "no_speech_prob": 0.05},
-			},
-		})
-	}))
-	defer srv.Close()
-
-	auth := audio.NewConsoleAuth(audio.ConsoleAuthConfig{BaseURL: srv.URL})
-	stt := audio.NewConsoleSTT(auth, audio.ConsoleSTTConfig{})
-	e := startEdgeWithSTT(t, stt)
-
-	b := dialBrain(t, e)
-	b.waitFor("ready")
-	hw := dialHardware(t, e, "vocat-prompt")
-	defer hw.close()
-	b.waitFor("terminal.connected")
-
-	// Render home with CompanionName, then render menu without CompanionName.
-	b.rpc("render-home", map[string]any{
-		"cmd": "terminal.render", "terminal_id": "vocat-prompt",
-		"screen": map[string]any{"kind": "home", "companion_name": "Cake", "status": "idle"},
-	})
-	hw.read(proto.MsgFrame)
-	b.rpc("render-menu", map[string]any{
-		"cmd": "terminal.render", "terminal_id": "vocat-prompt",
-		"screen": map[string]any{"kind": "menu", "page": 0},
-	})
-	hw.read(proto.MsgFrame)
-
-	b.rpc("rec-1", map[string]any{"cmd": "terminal.rec_start", "terminal_id": "vocat-prompt"})
-	hw.readCtrl(t)
-	hw.rtp(tone(audio.SampleRate))
-	hw.rtp(make([]byte, audio.SampleRate*2*50/100))
-
-	commit := b.waitFor("turn.commit")
-	if commit["transcript"] != "Hey Cake, good morning." {
-		t.Fatalf("commit = %v", commit)
-	}
-	if p, _ := gotPrompt.Load().(string); p != "Cake." {
-		t.Fatalf("Whisper prompt = %q, want %q", p, "Cake.")
-	}
 }

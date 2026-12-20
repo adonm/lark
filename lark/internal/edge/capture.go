@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -677,12 +676,6 @@ func (t *Terminal) transcribe(ctx context.Context, pcm []byte) (string, error) {
 	stt := t.deps.e.models.transcriber()
 	if stt == nil {
 		return "", errNoSTT
-	}
-	if name := t.companionName(); name != "" {
-		if !strings.HasSuffix(name, ".") && !strings.HasSuffix(name, "!") && !strings.HasSuffix(name, "?") {
-			name += "."
-		}
-		ctx = audio.WithSTTPrompt(ctx, name)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

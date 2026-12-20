@@ -9,6 +9,7 @@
 package edge
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -27,8 +28,8 @@ const (
 )
 
 // Config controls one edge process. Tests inject fakes; production leaves the
-// model fields nil so Start loads OpenCode Console STT/TTS alongside local
-// Smart Turn and Silero VAD in the background.
+// model fields nil so Start loads local Hex STT, OpenCode Console TTS, and
+// local Smart Turn and Silero VAD in the background.
 type Config struct {
 	Addr    string // TCP terminal address; ":0" picks an ephemeral port
 	Sock    string // Unix IPC path; empty uses LARK_EDGE_SOCK or DefaultSock
@@ -69,6 +70,8 @@ type Edge struct {
 	closed    atomic.Bool
 	closeOnce sync.Once
 	done      chan struct{}
+	lifeCtx   context.Context
+	lifeStop  context.CancelFunc
 }
 
 // New binds the terminal listener and the Unix socket but starts no model
@@ -88,6 +91,7 @@ func New(cfg Config) (*Edge, error) {
 	if logf == nil {
 		logf = log.Printf
 	}
+	lifeCtx, lifeStop := context.WithCancel(context.Background())
 	e := &Edge{
 		cfg:       cfg,
 		logf:      logf,
@@ -97,6 +101,8 @@ func New(cfg Config) (*Edge, error) {
 		assets:    make(map[string]*assetEntry),
 		cache:     newClipCache(24 << 20),
 		done:      make(chan struct{}),
+		lifeCtx:   lifeCtx,
+		lifeStop:  lifeStop,
 	}
 	if err := e.models.install(cfg); err != nil {
 		return nil, err
@@ -130,7 +136,7 @@ func (e *Edge) loadModels() {
 	for _, name := range modelNames {
 		name := name
 		go func() {
-			err := e.models.load(name, e.cfg.DataDir)
+			err := e.models.load(e.lifeCtx, name, e.cfg.DataDir)
 			if err != nil {
 				e.models.setError(name, err)
 				e.logf("lark-edge: %s: %v", name, err)
@@ -145,6 +151,7 @@ func (e *Edge) loadModels() {
 func (e *Edge) close() {
 	e.closeOnce.Do(func() {
 		e.closed.Store(true)
+		e.lifeStop()
 		close(e.done)
 		if e.ipc != nil {
 			e.ipc.close()

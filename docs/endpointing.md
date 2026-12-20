@@ -1,8 +1,8 @@
 # Endpointing
 
 Lark keeps the mic open through thinking pauses, uses local CPU Silero VAD v6.3
-and Smart Turn v3.2 to gate pauses, and submits whole clips to OpenCode Console
-Whisper (`whisper-large-v3-turbo`) once speech pauses. **Send** ends recording
+and Smart Turn v3.2 to gate pauses, and submits clips to local Hex STT
+(`parakeet_unified_en` via `hex service --embedded`) once speech pauses. **Send** ends recording
 now; **Cancel** discards it. Firmware advertises `caps.edge_endpoint` when
 audio is ready, so the edge owns endpointing rather than the board.
 
@@ -23,7 +23,7 @@ the floor only vetoes noise, including VAD false positives and its silence tail.
 
 | Rule | Default | Behaviour |
 | --- | ---: | --- |
-| Quiet probe & speculation | 180 ms | Launch one Whisper probe once speech pauses; emit `turn.speculate` on non-empty text; cancel on new voiced speech |
+| Quiet probe & speculation | 180 ms | Launch one Hex STT probe once speech pauses; emit `turn.speculate` on non-empty text; cancel on new voiced speech |
 | Quiet commit | 400 ms | Gated silence; Smart Turn ≥ 0.90 and no incomplete trailing word |
 | Cap | 1,200 ms | Gated silence; commits regardless of transcript completeness (awaits in-flight quiet probe if it already covers the utterance) |
 | Hesitation cap | 2,200 ms | Short or incomplete text with Smart Turn below 0.25 waits this long |

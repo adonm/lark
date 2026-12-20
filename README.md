@@ -40,12 +40,15 @@ Setup builds `lark-edge` and `lark-library` into `~/.local/share/lark/`, runs
 Smart Turn v3.2 FP32, downloads `deltachat-rpc-server`, and installs and starts
 `lark-edge.service` and `lark-brain.service`.
 
-Speech uses your signed-in OpenCode OAuth session automatically (read-only from
+STT runs locally through Hex (`hex service --embedded`, default model
+`parakeet_unified_en`). Install Hex with
+`curl -fsSL https://anoma.ly/hex/install-linux.sh | sh` (or set `LARK_HEX_BIN`).
+TTS uses your signed-in OpenCode OAuth session automatically (read-only from
 `~/.local/share/lark/opencode/lark-brain.db` or
 `~/.local/share/opencode/opencode.db`), or set `OPENCODE_API_KEY` in
-`~/.config/lark/lark.env`. Optional overrides: `LARK_CONSOLE_BASE_URL`,
-`LARK_STT_MODEL` (`whisper-large-v3-turbo`), `LARK_STT_LANG` (`en`),
-`LARK_STT_PROMPT`, `LARK_TTS_MODEL` (`grok-voice-tts-1.0`), `LARK_TTS_LANG`
+`~/.config/lark/lark.env`. Optional overrides: `LARK_HEX_BIN`,
+`LARK_STT_MODEL` (`parakeet_unified_en`), `LARK_STT_LANG` (`en`),
+`LARK_CONSOLE_BASE_URL`, `LARK_TTS_MODEL` (`grok-voice-tts-1.0`), `LARK_TTS_LANG`
 (`en`), `LARK_TTS_SPEED` (`0.7`–`1.5`). `LARK_REPO_DIR` locates the agent
 prompt and remote assets when the checkout moves; the units set it.
 
