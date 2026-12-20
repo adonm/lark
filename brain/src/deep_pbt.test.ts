@@ -340,7 +340,7 @@ propTest(
           ops.push("end");
         },
       };
-      const stream = new SpeechStream(edge, "t1", "eve", 1);
+      const stream = new SpeechStream(edge, "t1", "juniper", 1);
       const capture = new DeltaCapture();
       const splitAt = Math.min(preCommitPieces, deltas.length);
       for (let i = 0; i < splitAt; i++) capture.push(deltas[i] ?? "");

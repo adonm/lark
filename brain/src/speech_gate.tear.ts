@@ -101,7 +101,7 @@ const gateHost = host<App, Act, Record<string, unknown>, Snap>({
             ops.push("end");
           },
         };
-        const stream = new SpeechStream(edge, "t1", "eve", 1);
+        const stream = new SpeechStream(edge, "t1", "juniper", 1);
         const cap = new DeltaCapture();
         cap.commit(stream);
         for (const chunk of a.chunks) cap.push(chunk);

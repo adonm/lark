@@ -51,7 +51,6 @@ const (
 type Models struct {
 	mu      sync.RWMutex
 	closed  bool
-	auth    *audio.ConsoleAuth
 	stt     Transcriber
 	tts     Synthesizer
 	turn    TurnDetector
@@ -157,15 +156,6 @@ func (m *Models) newVAD() VAD {
 	return f()
 }
 
-func (m *Models) consoleAuth(dataDir string) *audio.ConsoleAuth {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.auth == nil {
-		m.auth = audio.NewConsoleAuth(audio.ConsoleAuthConfig{DataDir: dataDir})
-	}
-	return m.auth
-}
-
 func (m *Models) load(ctx context.Context, name, dataDir string) error {
 	switch name {
 	case "stt":
@@ -187,13 +177,12 @@ func (m *Models) load(ctx context.Context, name, dataDir string) error {
 		if m.synthesizer() != nil {
 			return nil
 		}
-		auth := m.consoleAuth(dataDir)
-		if err := auth.Ready(); err != nil {
+		tts, err := audio.NewPhononTTS(ctx, audio.PhononTTSConfig{DataDir: dataDir})
+		if err != nil {
 			return err
 		}
-		tts := audio.NewConsoleTTS(auth, audio.ConsoleTTSConfig{})
 		m.mu.Lock()
-		if m.tts == nil {
+		if !m.closed && m.tts == nil {
 			m.tts = tts
 		} else {
 			tts.Close()
@@ -249,8 +238,8 @@ func (m *Models) load(ctx context.Context, name, dataDir string) error {
 func (m *Models) close() {
 	m.mu.Lock()
 	m.closed = true
-	stt, tts, turn, vadPool, auth := m.stt, m.tts, m.turn, m.vadPool, m.auth
-	m.stt, m.tts, m.turn, m.auth = nil, nil, nil, nil
+	stt, tts, turn, vadPool := m.stt, m.tts, m.turn, m.vadPool
+	m.stt, m.tts, m.turn = nil, nil, nil
 	m.mu.Unlock()
 	if stt != nil {
 		stt.Close()
@@ -263,8 +252,5 @@ func (m *Models) close() {
 	}
 	if vadPool != nil {
 		vadPool.Close()
-	}
-	if auth != nil {
-		auth.Close()
 	}
 }

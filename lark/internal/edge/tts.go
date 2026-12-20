@@ -15,10 +15,6 @@ const (
 	pcmPacket      = 4 << 10
 	ttsPrefill     = 250 * time.Millisecond
 	ttsPrefillByte = sampleRate * 2 * int(ttsPrefill) / int(time.Second)
-	// Cloud HTTPS synthesis (Console Grok TTS) can pause ~300 ms mid-stream;
-	// buffering 500 ms before starting ESP32 playback absorbs cloud and Wi-Fi jitter.
-	cloudTTSPrefill     = 500 * time.Millisecond
-	cloudTTSPrefillByte = sampleRate * 2 * int(cloudTTSPrefill) / int(time.Second)
 	// Keep at most 6 s of synthesized PCM ahead of real-time playback so the
 	// firmware's 12 s ring buffer (TTS_BUFFER_MS) always has headroom and never
 	// drops packets on long replies, while replies <= 6 s still stream unthrottled.
@@ -231,12 +227,7 @@ func (s *ttsStream) wake() {
 
 func (s *ttsStream) cancel() { s.stop() }
 
-func (s *ttsStream) prefillBytes() int {
-	if _, ok := s.t.deps.e.models.synthesizer().(*audio.ConsoleTTS); ok {
-		return cloudTTSPrefillByte
-	}
-	return ttsPrefillByte
-}
+func (s *ttsStream) prefillBytes() int { return ttsPrefillByte }
 
 func (s *ttsStream) run() {
 	completed := false
@@ -287,9 +278,8 @@ func (s *ttsStream) run() {
 		return true
 	}
 
-	// Pipeline 1-ahead prefetch for streaming synthesizers (Console Grok TTS)
-	// so the next sentence's HTTPS TTFB overlaps with the current sentence
-	// playing on the board, eliminating inter-sentence underruns.
+	// Pipeline 1-ahead prefetch for streaming synthesizers (local Phonon TTS)
+	// so the next sentence overlaps with the current sentence playing on the board.
 	if _, ok := s.t.deps.e.models.synthesizer().(streamingSynthesizer); ok {
 		type synthJob struct {
 			chunks chan []byte
@@ -405,7 +395,7 @@ func (s *ttsStream) run() {
 }
 
 // streamingSynthesizer optionally delivers synthesized samples before the
-// whole utterance is finished. Console Grok TTS implements it; injected test
+// whole utterance is finished. Local Phonon TTS implements it; injected test
 // backends that only implement Generate take the batch path.
 type streamingSynthesizer interface {
 	SampleRate() int

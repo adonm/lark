@@ -40,17 +40,20 @@ Setup builds `lark-edge` and `lark-library` into `~/.local/share/lark/`, runs
 Smart Turn v3.2 FP32, downloads `deltachat-rpc-server`, and installs and starts
 `lark-edge.service` and `lark-brain.service`.
 
-STT runs locally through Hex (`hex service --embedded`, default model
-`parakeet_unified_en`). Install Hex with
-`curl -fsSL https://anoma.ly/hex/install-linux.sh | sh` (or set `LARK_HEX_BIN`).
-TTS uses your signed-in OpenCode OAuth session automatically (read-only from
-`~/.local/share/lark/opencode/lark-brain.db` or
-`~/.local/share/opencode/opencode.db`), or set `OPENCODE_API_KEY` in
-`~/.config/lark/lark.env`. Optional overrides: `LARK_HEX_BIN`,
-`LARK_STT_MODEL` (`parakeet_unified_en`), `LARK_STT_LANG` (`en`),
-`LARK_CONSOLE_BASE_URL`, `LARK_TTS_MODEL` (`grok-voice-tts-1.0`), `LARK_TTS_LANG`
-(`en`), `LARK_TTS_SPEED` (`0.7`–`1.5`). `LARK_REPO_DIR` locates the agent
-prompt and remote assets when the checkout moves; the units set it.
+Speech runs completely locally on the host:
+- **STT:** Hex (`hex service --embedded`, default model `parakeet_unified_en`),
+  installed via `curl -fsSL https://anoma.ly/hex/install-linux.sh | sh` (or set
+  `LARK_HEX_BIN`).
+- **TTS:** Gradium Phonon (`ptts-openai-server`, default `phonon-31m-en` Q8 on
+  CPU, default voice `juniper`, storytelling voice `sterling`), installed into
+  `~/.local/share/lark/bin/ptts-openai-server` (or set `LARK_PHONON_BIN` /
+  `LARK_PHONON_URL`).
+
+Optional overrides: `LARK_HEX_BIN`, `LARK_STT_MODEL` (`parakeet_unified_en`),
+`LARK_STT_LANG` (`en`), `LARK_PHONON_BIN`, `LARK_PHONON_URL`,
+`LARK_PHONON_QUANT` (`q8_0`), `LARK_TTS_MODEL`, `LARK_TTS_LANG` (`en`).
+`LARK_REPO_DIR` locates the agent prompt and remote assets when the checkout
+moves; the units set it.
 
 Rebuild and restart from the checkout with:
 

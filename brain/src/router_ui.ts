@@ -16,20 +16,20 @@ import { evalPassage, flagsMap, flagsSlice, matchChoice, type Story } from "./st
 import { SpeechStream } from "./speech.ts";
 import { errMessage } from "./util.ts";
 
-export const DEFAULT_VOICE = "eve";
-export const STORY_VOICE = "orion";
+export const DEFAULT_VOICE = "juniper";
+export const STORY_VOICE = "sterling";
 
 export const VOICES = [
-  { id: "eve", name: "Eve" },
-  { id: "orion", name: "Orion" },
-  { id: "ara", name: "Ara" },
-  { id: "rex", name: "Rex" },
-  { id: "sal", name: "Sal" },
-  { id: "leo", name: "Leo" },
-  { id: "luna", name: "Luna" },
-  { id: "cosmo", name: "Cosmo" },
-  { id: "rigel", name: "Rigel" },
-  { id: "sirius", name: "Sirius" },
+  { id: "juniper", name: "Juniper" },
+  { id: "sterling", name: "Sterling" },
+  { id: "imogen", name: "Imogen" },
+  { id: "zoey", name: "Zoey" },
+  { id: "pippa", name: "Pippa" },
+  { id: "toby", name: "Toby" },
+  { id: "marlowe", name: "Marlowe" },
+  { id: "hadley", name: "Hadley" },
+  { id: "miles", name: "Miles" },
+  { id: "everly", name: "Everly" },
 ] as const;
 
 export interface UiContext extends BaseRouterContext {

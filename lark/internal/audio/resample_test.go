@@ -34,7 +34,7 @@ func streamResample(raw []float32, rate int, chunks []int) []byte {
 
 func TestResamplerMatchesFullSynthesis(t *testing.T) {
 	raw := testSamples(5000)
-	for _, rate := range []int{ConsoleTTSRate, 44100} {
+	for _, rate := range []int{PhononTTSRate, 44100} {
 		want, err := SynthPCM(raw, rate)
 		if err != nil {
 			t.Fatalf("rate %d: %v", rate, err)
@@ -57,11 +57,11 @@ func TestResamplerMatchesFullSynthesis(t *testing.T) {
 
 func TestResamplerPhaseCarriesAcrossChunks(t *testing.T) {
 	raw := testSamples(1000)
-	want, err := SynthPCM(raw, ConsoleTTSRate)
+	want, err := SynthPCM(raw, PhononTTSRate)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := NewResampler(ConsoleTTSRate)
+	r := NewResampler(PhononTTSRate)
 	var out []byte
 	for i := 0; i < len(raw); i += 3 {
 		end := min(i+3, len(raw))
@@ -81,7 +81,7 @@ func TestResamplerPhaseCarriesAcrossChunks(t *testing.T) {
 
 func TestResamplerFlushIsIdempotent(t *testing.T) {
 	raw := testSamples(200)
-	r := NewResampler(ConsoleTTSRate)
+	r := NewResampler(PhononTTSRate)
 	out := r.Flush(r.Push(nil, raw))
 	if again := r.Flush(out); len(again) != len(out) {
 		t.Fatalf("second flush appended %d bytes", len(again)-len(out))

@@ -16,9 +16,8 @@ usage() {
         '       setup-host.sh --models-only  # Silero v6.3 and Smart Turn v3.2; no service changes' \
         'The library planner keeps 20% of the data volume free (see lark status and' \
         'lark library --plan); run lark library --download --build to provision it.' \
-        'STT runs locally via Hex (hex service --embedded, parakeet_unified_en);' \
-        'TTS (Grok) uses your signed-in OpenCode OAuth session or an optional' \
-        'OPENCODE_API_KEY in ~/.config/lark/lark.env.'
+        'Speech runs locally via Hex STT (hex service --embedded, parakeet_unified_en)' \
+        'and Gradium Phonon TTS (ptts-openai-server, phonon-31m-en).'
 }
 while (($#)); do
     case "$1" in
@@ -138,7 +137,7 @@ wait_for_services() {
 }
 wait_for_services
 
-printf '%s\n' 'Default voices: Eve (eve); Orion (orion) for storytelling.'
-printf '%s\n' 'STT runs locally via Hex (parakeet_unified_en); TTS uses OpenCode Console (Grok TTS) via your OpenCode OAuth login or optional OPENCODE_API_KEY in lark.env.'
+printf '%s\n' 'Default voices: Juniper (juniper); Sterling (sterling) for storytelling.'
+printf '%s\n' 'Speech runs locally via Hex STT (parakeet_unified_en) and Gradium Phonon TTS (ptts-openai-server).'
 printf '%s\n' 'lark-edge owns terminals and local endpointing; lark-brain owns companions, Delta Chat, and OpenCode.'
 printf 'Configure firmware/sdkconfig.local as shown in README.md. The Lark token is in %s.\n' "$env_file"

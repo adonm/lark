@@ -2,26 +2,26 @@ package audio
 
 import "os"
 
-// Voice is one OpenCode Console Grok TTS speaker.
+// Voice is one local Gradium Phonon TTS speaker.
 type Voice struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	Lang string `json:"lang"`
 }
 
-const DefaultVoice = "eve"
+const DefaultVoice = "juniper"
 
 var Catalog = [...]Voice{
-	{DefaultVoice, "Eve", "en"}, // energetic, upbeat (British)
-	{"orion", "Orion", "en"},    // rich, cinematic (audiobooks)
-	{"ara", "Ara", "en"},        // warm, friendly
-	{"rex", "Rex", "en"},        // confident, clear
-	{"sal", "Sal", "en"},        // smooth, balanced
-	{"leo", "Leo", "en"},        // deep, authoritative (British)
-	{"luna", "Luna", "en"},      // gentle, soothing
-	{"cosmo", "Cosmo", "en"},    // bright, curious
-	{"rigel", "Rigel", "en"},    // calm, precise (Australian)
-	{"sirius", "Sirius", "en"},  // playful, quick-witted
+	{DefaultVoice, "Juniper", "en"}, // warm, cheerful, resonant
+	{"sterling", "Sterling", "en"},  // warm, theatrical (stories)
+	{"imogen", "Imogen", "en"},      // bubbly, friendly (British)
+	{"zoey", "Zoey", "en"},          // playful, upbeat
+	{"pippa", "Pippa", "en"},        // confident, upbeat (British)
+	{"toby", "Toby", "en"},          // sparky, attentive (British)
+	{"marlowe", "Marlowe", "en"},    // bubbly, warm young
+	{"hadley", "Hadley", "en"},      // settled, genuinely kind
+	{"miles", "Miles", "en"},        // resonant, dynamic range
+	{"everly", "Everly", "en"},      // soft-edged, gentle, relaxed
 }
 
 // ByID returns the catalog entry for id, or the zero Voice when unknown.

@@ -19,7 +19,7 @@ import (
 // batch SynthPCM for all supported rates (16 kHz, 24 kHz, 44.1 kHz).
 func TestPBTResamplerStreamMatchesBatch(t *testing.T) {
 	rng := rand.New(rand.NewPCG(0x44100000, 0x16000000))
-	rates := []int{SampleRate, ConsoleTTSRate, 44100}
+	rates := []int{SampleRate, PhononTTSRate, 44100}
 
 	for trial := range 300 {
 		rate := rates[rng.IntN(len(rates))]

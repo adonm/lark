@@ -15,7 +15,8 @@ allow=(
     'brain/src/e2e.test.ts:OpenAI-compatible|test model provider name'
     'brain/src/opencode.ts:OpenAI-compatible|provider name'
     'brain/src/opencode.ts:openai-compatible|provider package id'
-    'lark/internal/audio/console_auth.go:/v1|OpenCode Console inference API base path'
+    'lark/internal/audio/tts_phonon.go:/v1|Phonon OpenAI speech API path'
+    'lark/internal/audio/tts_phonon_test.go:/v1|Phonon OpenAI speech API path'
     'scripts/uvx.sh:shim|uvx executable wrapper, not a compatibility shim'
 )
 

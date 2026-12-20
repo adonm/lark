@@ -69,7 +69,7 @@ function harness(options: {
     name: "Greg",
     form: "an old chameleon",
     personality: "dry",
-    voice: "eve",
+    voice: "juniper",
     configured: true,
     portraitId: options.portrait ?? "",
   });
@@ -389,7 +389,7 @@ test("a device reply within the 60 s window is sent back to Delta Chat", async (
   await settle();
   assert.match(
     h.brain.inputs.at(-1)?.text ?? "",
-    /^Speaker: Sam via Delta Chat \(public\)\nhow is the garden\n\[state: now: .* · form: an old chameleon · voice: eve · volume: 55% · timers: none\]$/,
+    /^Speaker: Sam via Delta Chat \(public\)\nhow is the garden\n\[state: now: .* · form: an old chameleon · voice: juniper · volume: 55% · timers: none\]$/,
   );
   h.edge.emit("playback.done", { terminal_id: "vocat-1", stream_id: 1, aborted: false, underruns_delta: 0 });
   await settle();
@@ -448,10 +448,10 @@ test("volume, voice and unpair menus call shared commands", async () => {
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-voice", value: "voice" });
   await settle();
   assert.equal(h.edge.lastScreen()?.kind, "voice");
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "voice-orion", value: "orion" });
+  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "voice-sterling", value: "sterling" });
   await settle();
-  assert.equal(h.db.getCompanion("greg")?.voice, "orion");
-  assert.equal(h.edge.previews.at(-1)?.voice, "orion");
+  assert.equal(h.db.getCompanion("greg")?.voice, "sterling");
+  assert.equal(h.edge.previews.at(-1)?.voice, "sterling");
 
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-back", value: "" });
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-unpair", value: "unpair" });
@@ -563,7 +563,7 @@ test("story read-aloud mode narrates in orion Orion voice and interrupts on choi
   await connect(h);
   await h.router.openStory("greg", "lantern", false, true);
   assert.equal(h.edge.lastScreen()?.kind, "reader");
-  assert.equal(h.edge.starts[0]?.voice, "orion");
+  assert.equal(h.edge.starts[0]?.voice, "sterling");
   assert.match(h.edge.spoken.map((s) => s.text).join(" "), /small lantern/i);
 
   // Tapping a choice stops the current narration and narrates the next passage.

@@ -392,7 +392,7 @@ func TestLongTTSBackpressureDoesNotAbort(t *testing.T) {
 	for range fake.chunks {
 		raw = append(raw, fake.chunk...)
 	}
-	want, err := audio.SynthPCM(raw, audio.ConsoleTTSRate)
+	want, err := audio.SynthPCM(raw, audio.PhononTTSRate)
 	if err != nil {
 		t.Fatal(err)
 	}
