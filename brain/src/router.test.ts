@@ -489,10 +489,6 @@ test("volume, voice and unpair menus call shared commands", async () => {
   h.db.setTerminalVolume("vocat-1", 50);
 
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-open", value: "menu" });
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-open", value: "more" });
-  await settle();
-  assert.equal(h.edge.lastScreen()?.title, "More");
-
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-open", value: "volume" });
   await settle();
   assert.equal(h.edge.lastScreen()?.kind, "volume");
@@ -526,7 +522,6 @@ test("pair menu raises brightness and shows the invite", async () => {
   const h = harness();
   await connect(h);
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-open", value: "menu" });
-  h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-open", value: "more" });
   h.edge.emit("pointer.action", { terminal_id: "vocat-1", action: "menu-open", value: "pair" });
   await settle();
   assert.equal(h.edge.lastScreen()?.kind, "pair_qr");

@@ -7,7 +7,64 @@ them; the v1 record stays in git history.
 
 ---
 
+## 2026-12-20 — Unified Node 26 runtime (`lark.service`), wire protocol v2 (`0.28.0`), local Hex/Phonon speech, 3-way intercom, and `owner_name` (`4eb6821`)
+
+### Affects
+- Host / Systemd: Go `lark-edge` + Unix IPC (`edge.sock`) + `lark-brain` collapsed into one Node 26 service (`lark.service`); `lark-edge.service` and `lark-brain.service` removed.
+- Speech: Local Hex STT (`hex service --embedded`, `parakeet_unified_en`) and local Gradium Phonon TTS (`ptts-openai-server`, `phonon-31m-en`, 10 curated voices) replace OpenCode Console Whisper/Grok.
+- SQLite: Adds `companions.owner_name` and `timers.recur`; drops `stories` and `story_progress`.
+- API / Tools / Web: Deletes Twee stories and Shazam (`shazamio-core`); adds `owner_name`, 3-way zero-LLM Phonon-TTS intercom (`/remote/api/intercom`, `lark intercom`, 1-tap Home `Call`, voice fast-path), and enforces `X-Lark-Remote-Token` header + JSON `Content-Type` CSRF protection on `/remote/api/*` mutations.
+- Firmware: `v0.28.0` switches to TCP-only wire protocol `v2` (drops UDP/RTP, `RESUME`, `vad.c`, `RLE565`/`JPEG`) and configures ES7210 mic gain (+30 dB VoCat, +24 dB BOX-3).
+
+### Breaking Changes
+- Go `lark/` codebase, `lark-edge`, `lark-library`, `lark-ops`, `edge.sock`, and split systemd units are removed; `scripts/setup-host.sh` installs unified `lark.service` only.
+- Wire protocol `v2` is incompatible with firmware `<= 0.27.0`; `lark.service` rejects v1 `HELLO` frames on `:8766` while boards remain reachable on HTTP `:80/ota/upload`.
+- `stories` and `story_progress` SQLite tables, `/remote/api/story/*`, `lark_story`, `/story`, `/stories`, and `lark_audio.identify` (Shazam) are removed.
+- Companion voices use the 10 curated Phonon voices (`juniper` default, `sterling` storytelling, `imogen`, `elise`, `zoey`, `aria`, `gideon`, `noah`, `troy`, `callum`).
+
+### How to Detect
+- `systemctl --user list-unit-files lark-edge.service lark-brain.service` lists old split units.
+- `sqlite3 "file:$HOME/.local/share/lark/lark.db?mode=ro" "PRAGMA table_info(companions);"` lacks `owner_name`, or `sqlite_master` still contains `stories`/`story_progress`.
+- `curl -s http://<board-ip>/status` reports `firmware` older than `0.28.0`.
+
+### Upgrade Steps
+1. Stop old split units and back up `lark.db`:
+   ```sh
+   systemctl --user stop lark-brain.service lark-edge.service
+   systemctl --user disable lark-brain.service lark-edge.service
+   rm -f ~/.config/systemd/user/lark-brain.service ~/.config/systemd/user/lark-edge.service
+   rm -rf ~/.local/share/lark/{lark-edge,lark-library,lark-ops,edge.sock,lib,tts-models}
+   rm -f ~/.local/share/lark/stt-models/{cohere-transcribe-2.0-nano-Q8_0.gguf,silero_vad_v5.onnx,smart-turn-v3.2-cpu.onnx}
+   sqlite3 ~/.local/share/lark/lark.db ".backup '$HOME/.local/share/lark/lark.db.pre-v2.bak'"
+   ```
+2. Update `lark.db` schema and voices offline:
+   ```sql
+   ALTER TABLE companions ADD COLUMN owner_name TEXT NOT NULL DEFAULT '';
+   ALTER TABLE timers ADD COLUMN recur TEXT NOT NULL DEFAULT '';
+   DROP TABLE IF EXISTS story_progress;
+   DROP TABLE IF EXISTS stories;
+   UPDATE companions SET voice = 'juniper'
+   WHERE voice NOT IN ('', 'juniper', 'sterling', 'imogen', 'elise', 'zoey', 'aria', 'gideon', 'noah', 'troy', 'callum');
+   PRAGMA integrity_check;
+   ```
+3. Ensure `hex` (`~/.local/bin/hex`) and `ptts-openai-server` (`~/.local/share/lark/bin/ptts-openai-server`) are installed, then run `./scripts/setup-host.sh` and wait for `lark.service` to report `models_ready: true` and listen on TCP `:8766`.
+4. Build and push `v0.28.0` to each board (`lark.service` must already be listening on `:8766` so `WELCOME` confirms OTA within 45 s):
+   ```sh
+   ./scripts/build.sh vocat && ./scripts/build.sh box3
+   ~/.local/share/lark/lark ota --no-build --board vocat <vocat-ip>
+   ~/.local/share/lark/lark ota --no-build --board box3 <box3-ip>
+   ```
+
+### Verification
+- `~/.local/share/lark/lark doctor` prints `Doctor: all checks passed`.
+- `~/.local/share/lark/lark status` shows `models_ready` (`stt=ready tts=ready smart_turn=ready silero=ready`) and all boards online with `fw=0.28.0`.
+- `curl -s http://<board-ip>/status` reports `"firmware":"0.28.0"`, `"connected":true`, `"ota_pending":false`.
+
+---
+
 ## 2026-12-17 — OpenCode Console Whisper STT and Grok TTS; remove local Parakeet/Supertonic GPU stack
+
+**Superseded — no action.** Replaced by the 2026-12-20 local Hex STT + Gradium Phonon TTS unified runtime entry above.
 
 ### Affects
 - Host: `lark-edge` and `lark-brain` rebuild; Vulkan/GPU build and runtime dependencies removed; local Silero VAD v6.3 and Smart Turn v3.2 remain on CPU.

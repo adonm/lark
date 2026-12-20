@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 710" width="880" height="710" role="img" aria-labelledby="system-title system-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 650" width="880" height="650" role="img" aria-labelledby="system-title system-desc">
   <title id="system-title">Lark system map</title>
-  <desc id="system-desc">Two ESP32 terminals connect over TCP and UDP to the Go edge, which runs local CPU Silero VAD and Smart Turn endpointing, OpenCode Console Whisper speech recognition, OpenCode Console Grok speech synthesis, and the pixel renderer. The edge talks to the Node brain over a Unix socket. The brain owns HTTP, SQLite, OpenCode, Delta Chat, and remote controls, and reaches OpenCode Console, a Chatmail relay, OpenTunnel, and portrait generation over HTTPS. Host-only tools provision the library and push firmware updates.</desc>
+  <desc id="system-desc">ESP32-S3 terminals connect over a single TCP port 8766 (wire protocol v2) to the unified Node 26 TypeScript host service lark.service. The host runs local CPU Silero VAD v6.3 and Smart Turn v3.2 via ONNX Runtime, embedded local Hex Parakeet STT, local Gradium Phonon TTS, the pixel-art LZ4 renderer, HTTP port 8765, SQLite WAL, 3-way zero-LLM intercom, timers, portraits, offline FTS5 library, Delta Chat, and embedded OpenCode SDK. External HTTPS calls reach LLM providers, a Chatmail relay, OpenTunnel, and Nano Banana portrait generation.</desc>
   <style>
     svg {
       --ink: #1f2328;
@@ -60,7 +60,6 @@
     .tool { fill: var(--tool); stroke: var(--tool-line); }
     .chip { fill: var(--card); stroke: var(--line); stroke-width: 1; rx: 7; }
     .arrow { stroke: var(--line); stroke-width: 1.5; fill: none; }
-    .dotted { stroke-dasharray: 5 6; }
     .arrowhead { fill: var(--line); }
   </style>
   <defs>
@@ -69,84 +68,81 @@
     </marker>
   </defs>
 
-  <rect x="0" y="0" width="880" height="710" fill="var(--bg)"/>
+  <rect x="0" y="0" width="880" height="650" fill="var(--bg)"/>
   <text x="32" y="38" class="title">Lark system map</text>
-  <text x="32" y="60" class="sub">Two processes, one household. The edge owns timing; the brain owns state.</text>
+  <text x="32" y="60" class="sub">One unified Node 26 host process; TCP-only ESP32-S3 terminals; local speech on-host.</text>
 
-  <text x="32" y="96" class="tier">TERMINALS</text>
+  <text x="32" y="96" class="tier">TERMINALS · FIRMWARE v0.28.0</text>
   <rect x="32" y="108" width="378" height="72" class="box device"/>
   <text x="48" y="132" class="label">ESP-VoCat v1.2</text>
-  <text x="48" y="152" class="body">360 × 360 round touch panel · battery</text>
+  <text x="48" y="152" class="body">360 × 360 round touch · battery · +30 dB mic</text>
   <text x="48" y="169" class="small mono">vocat-…</text>
 
   <rect x="430" y="108" width="418" height="72" class="box device"/>
   <text x="446" y="132" class="label">ESP32-S3-BOX-3</text>
-  <text x="446" y="152" class="body">320 × 240 rectangular touch panel · USB power</text>
+  <text x="446" y="152" class="body">320 × 240 rectangular touch · USB · +24 dB mic</text>
   <text x="446" y="169" class="small mono">box3-…</text>
 
-  <path d="M221 182 L221 230" class="arrow" marker-start="url(#a)" marker-end="url(#a)"/>
-  <path d="M639 182 L639 230" class="arrow" marker-start="url(#a)" marker-end="url(#a)"/>
-  <text x="430" y="200" text-anchor="middle" class="small">TCP 8766 · frames, control, touch, telemetry</text>
-  <text x="430" y="216" text-anchor="middle" class="small">UDP 8766 · RTP mic, 20 ms packets</text>
+  <path d="M221 182 L221 228" class="arrow" marker-start="url(#a)" marker-end="url(#a)"/>
+  <path d="M639 182 L639 228" class="arrow" marker-start="url(#a)" marker-end="url(#a)"/>
+  <text x="430" y="209" text-anchor="middle" class="small">TCP :8766 · wire protocol v2 (frames, PCM mic/speaker, tap, control, telemetry)</text>
 
-  <rect x="32" y="232" width="816" height="176" class="box edge"/>
-  <text x="48" y="258" class="label">lark-edge · Go</text>
-  <text x="48" y="276" class="small">real-time media and speech</text>
-  <rect x="48" y="292" width="150" height="48" class="chip"/>
-  <text x="123" y="312" text-anchor="middle" class="body">terminal server</text>
-  <text x="123" y="329" text-anchor="middle" class="tiny">TCP + UDP</text>
-  <rect x="210" y="292" width="150" height="48" class="chip"/>
-  <text x="285" y="312" text-anchor="middle" class="body">VAD + Smart Turn</text>
-  <text x="285" y="329" text-anchor="middle" class="tiny">Silero v6.3, CPU</text>
-  <rect x="372" y="292" width="150" height="48" class="chip"/>
-  <text x="447" y="312" text-anchor="middle" class="body">Whisper STT</text>
-  <text x="447" y="329" text-anchor="middle" class="tiny">Console HTTPS</text>
-  <rect x="534" y="292" width="150" height="48" class="chip"/>
-  <text x="609" y="312" text-anchor="middle" class="body">Grok TTS</text>
-  <text x="609" y="329" text-anchor="middle" class="tiny">Console 24 kHz PCM</text>
-  <rect x="696" y="292" width="136" height="48" class="chip"/>
-  <text x="764" y="312" text-anchor="middle" class="body">pixel renderer</text>
-  <text x="764" y="329" text-anchor="middle" class="tiny">RGB565 / RLE / LZ4</text>
-  <text x="48" y="368" class="small">Owns endpointing, capture DSP, playback queueing, and frame encoding.</text>
-  <text x="48" y="388" class="small mono">$LARK_DATA_DIR/edge.sock · 0600</text>
+  <rect x="32" y="232" width="816" height="340" class="box brain"/>
+  <text x="48" y="258" class="label">lark.service · Node 26 TypeScript (unified host)</text>
+  <text x="48" y="276" class="small">in-process media edge, local speech engines, conversation router, and household state</text>
 
-  <path d="M283 410 L283 496" class="arrow" marker-start="url(#a)" marker-end="url(#a)"/>
-  <text x="298" y="456" class="small">Unix socket · NDJSON</text>
+  <rect x="48" y="290" width="784" height="92" class="box edge"/>
+  <text x="64" y="310" class="tiny">IN-PROCESS EDGE (brain/src/edge/)</text>
+  <rect x="64" y="320" width="144" height="48" class="chip"/>
+  <text x="136" y="340" text-anchor="middle" class="body">TCP :8766 v2</text>
+  <text x="136" y="357" text-anchor="middle" class="tiny">priority scheduler</text>
+  <rect x="218" y="320" width="144" height="48" class="chip"/>
+  <text x="290" y="340" text-anchor="middle" class="body">VAD + Smart Turn</text>
+  <text x="290" y="357" text-anchor="middle" class="tiny">onnxruntime-node</text>
+  <rect x="372" y="320" width="144" height="48" class="chip"/>
+  <text x="444" y="340" text-anchor="middle" class="body">Hex STT</text>
+  <text x="444" y="357" text-anchor="middle" class="tiny">parakeet_unified_en</text>
+  <rect x="526" y="320" width="144" height="48" class="chip"/>
+  <text x="598" y="340" text-anchor="middle" class="body">Phonon TTS</text>
+  <text x="598" y="357" text-anchor="middle" class="tiny">local 24 kHz PCM</text>
+  <rect x="680" y="320" width="136" height="48" class="chip"/>
+  <text x="748" y="340" text-anchor="middle" class="body">Pixel + LZ4</text>
+  <text x="748" y="357" text-anchor="middle" class="tiny">Dogica · RGB565</text>
 
-  <rect x="32" y="500" width="500" height="136" class="box brain"/>
-  <text x="48" y="526" class="label">lark-brain · Node 26 TypeScript</text>
-  <text x="48" y="544" class="small">conversation, household state, and outbound services</text>
-  <rect x="48" y="558" width="146" height="40" class="chip"/>
-  <text x="121" y="583" text-anchor="middle" class="body">HTTP :8765</text>
-  <rect x="206" y="558" width="146" height="40" class="chip"/>
-  <text x="279" y="583" text-anchor="middle" class="body">SQLite WAL</text>
-  <rect x="364" y="558" width="152" height="40" class="chip"/>
-  <text x="440" y="583" text-anchor="middle" class="body">OpenCode SDK</text>
-  <rect x="48" y="606" width="146" height="22" class="chip"/>
-  <text x="121" y="622" text-anchor="middle" class="tiny">Delta Chat</text>
-  <rect x="206" y="606" width="146" height="22" class="chip"/>
-  <text x="279" y="622" text-anchor="middle" class="tiny">/remote + SSE</text>
-  <rect x="364" y="606" width="152" height="22" class="chip"/>
-  <text x="440" y="622" text-anchor="middle" class="tiny">stories · timers · portraits</text>
+  <rect x="48" y="398" width="516" height="156" class="chip"/>
+  <text x="64" y="418" class="tiny">BRAIN &amp; STATE (brain/src/)</text>
+  <rect x="64" y="428" width="152" height="44" class="chip"/>
+  <text x="140" y="454" text-anchor="middle" class="body">HTTP :8765</text>
+  <rect x="228" y="428" width="152" height="44" class="chip"/>
+  <text x="304" y="454" text-anchor="middle" class="body">SQLite WAL</text>
+  <rect x="392" y="428" width="156" height="44" class="chip"/>
+  <text x="470" y="454" text-anchor="middle" class="body">OpenCode SDK</text>
+  <rect x="64" y="484" width="152" height="54" class="chip"/>
+  <text x="140" y="506" text-anchor="middle" class="body">3-way Intercom</text>
+  <text x="140" y="523" text-anchor="middle" class="tiny">zero-LLM · Phonon</text>
+  <rect x="228" y="484" width="152" height="54" class="chip"/>
+  <text x="304" y="506" text-anchor="middle" class="body">Delta Chat</text>
+  <text x="304" y="523" text-anchor="middle" class="tiny">/remote + SSE</text>
+  <rect x="392" y="484" width="156" height="54" class="chip"/>
+  <text x="470" y="506" text-anchor="middle" class="body">Library + Timers</text>
+  <text x="470" y="523" text-anchor="middle" class="tiny">FTS5 · portraits</text>
 
-  <path d="M548 536 L586 536" class="arrow" marker-end="url(#a)"/>
-  <path d="M586 570 L548 570" class="arrow" marker-end="url(#a)"/>
-  <text x="567" y="526" text-anchor="middle" class="tiny">network</text>
+  <path d="M568 456 L602 456" class="arrow" marker-end="url(#a)"/>
+  <path d="M602 492 L568 492" class="arrow" marker-end="url(#a)"/>
+  <text x="585" y="446" text-anchor="middle" class="tiny">HTTPS</text>
 
-  <rect x="596" y="500" width="252" height="136" class="box ext"/>
-  <text x="612" y="522" class="tiny">EXTERNAL</text>
-  <text x="612" y="544" class="body">OpenCode Zen</text>
-  <text x="832" y="544" text-anchor="end" class="tiny">models</text>
-  <text x="612" y="568" class="body">Chatmail relay</text>
-  <text x="832" y="568" text-anchor="end" class="tiny">Delta Chat</text>
-  <text x="612" y="592" class="body">OpenTunnel</text>
-  <text x="832" y="592" text-anchor="end" class="tiny">/remote</text>
-  <text x="612" y="616" class="body">Nano Banana</text>
-  <text x="832" y="616" text-anchor="end" class="tiny">portraits</text>
+  <rect x="608" y="398" width="224" height="156" class="box ext"/>
+  <text x="624" y="420" class="tiny">EXTERNAL SERVICES</text>
+  <text x="624" y="446" class="body">LLM Providers</text>
+  <text x="816" y="446" text-anchor="end" class="tiny">OpenCode</text>
+  <text x="624" y="474" class="body">Chatmail relay</text>
+  <text x="816" y="474" text-anchor="end" class="tiny">Delta Chat</text>
+  <text x="624" y="502" class="body">OpenTunnel</text>
+  <text x="816" y="502" text-anchor="end" class="tiny">/remote</text>
+  <text x="624" y="530" class="body">Nano Banana</text>
+  <text x="816" y="530" text-anchor="end" class="tiny">portraits</text>
 
-  <rect x="32" y="654" width="816" height="42" class="box tool"/>
-  <text x="48" y="679" class="small"><tspan class="mono">lark</tspan> CLI → HTTP 8765</text>
-  <text x="300" y="679" class="small"><tspan class="mono">lark-library</tspan> → FTS5 packs</text>
-  <text x="570" y="679" class="small"><tspan class="mono">lark-ops</tspan> → device HTTP :80 OTA</text>
-  <text x="832" y="679" text-anchor="end" class="tiny">host-only</text>
+  <rect x="32" y="590" width="816" height="42" class="box tool"/>
+  <text x="48" y="615" class="small"><tspan class="mono">lark</tspan> CLI → HTTP :8765 · <tspan class="mono">lark owner</tspan> · <tspan class="mono">lark intercom</tspan> · <tspan class="mono">lark library</tspan> (FTS5) · <tspan class="mono">lark ota</tspan> (device :80)</text>
+  <text x="832" y="615" text-anchor="end" class="tiny">host-only</text>
 </svg>

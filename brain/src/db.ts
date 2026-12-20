@@ -310,16 +310,6 @@ export class LarkDb {
     this.#db.exec("PRAGMA foreign_keys = ON");
     this.#db.exec("PRAGMA temp_store = MEMORY");
     for (const statement of SCHEMA_STATEMENTS) this.#db.exec(statement);
-    const timerCols = this.#db.prepare(`PRAGMA table_info(timers)`).all() as Array<{ name: string }>;
-    if (!timerCols.some((c) => c.name === "recur")) {
-      this.#db.exec(`ALTER TABLE timers ADD COLUMN recur TEXT NOT NULL DEFAULT ''`);
-    }
-    const companionCols = this.#db.prepare(`PRAGMA table_info(companions)`).all() as Array<{ name: string }>;
-    if (!companionCols.some((c) => c.name === "owner_name")) {
-      this.#db.exec(`ALTER TABLE companions ADD COLUMN owner_name TEXT NOT NULL DEFAULT ''`);
-    }
-    this.#db.exec(`DROP TABLE IF EXISTS story_progress`);
-    this.#db.exec(`DROP TABLE IF EXISTS stories`);
   }
 
   #stmt(sql: string): StatementSync {

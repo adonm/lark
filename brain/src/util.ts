@@ -79,7 +79,7 @@ export function slugify(text: string, options: SlugOptions = {}): string {
     }
     if (slug.length >= max) break;
   }
-  return slug.replace(/^-+|-+$/g, "") || options.fallback || "story";
+  return slug.replace(/^-+|-+$/g, "") || options.fallback || "item";
 }
 
 /** Serializes async operations per key, removing settled entries so the map never grows unbounded. */

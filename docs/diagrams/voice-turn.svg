@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 560" width="880" height="560" role="img" aria-labelledby="voice-title voice-desc">
   <title id="voice-title">One voice turn</title>
-  <desc id="voice-desc">A voice turn moves from microphone RTP packets to local CPU Silero VAD and Smart Turn endpointing, whole-clip OpenCode Console Whisper recognition, an OpenCode model turn in the brain, streamed OpenCode Console Grok speech synthesis, and playback. Endpointing launches one quiet probe at 180 milliseconds of silence (never while speaking) and commits after 400 milliseconds of gated silence when Smart Turn is at least 0.90, otherwise at the 1.2 second cap while awaiting any in-flight quiet probe.</desc>
+  <desc id="voice-desc">A voice turn streams 20 ms 16 kHz PCM frames over TCP v2 into the unified host's local CPU Silero VAD v6.3 and Smart Turn v3.2 endpointing, local Hex Parakeet STT, fast-path or embedded OpenCode model turn, local streamed Gradium Phonon TTS, and playback. Endpointing launches one quiet Hex STT probe at 180 ms of silence and commits after 400 ms when Smart Turn is at least 0.90, or at the 1.2 s cap while reusing any in-flight probe. Intercom and fast-path commands bypass the LLM entirely.</desc>
   <style>
     svg {
       --ink: #1f2328;
@@ -61,15 +61,15 @@
 
   <rect x="0" y="0" width="880" height="560" fill="var(--bg)"/>
   <text x="30" y="38" class="title">One voice turn</text>
-  <text x="30" y="60" class="sub">The edge spends silence, recognition, and synthesis; the brain spends model time.</text>
+  <text x="30" y="60" class="sub">Local endpointing, Hex STT, and Phonon TTS run in-host; intercom &amp; fast-paths skip the LLM.</text>
 
   <path d="M312 100 L596 100" class="spec" marker-end="url(#a)"/>
-  <text x="454" y="92" text-anchor="middle" class="tiny">one quiet Whisper probe after 180 ms silence; model speculates on its transcript</text>
+  <text x="454" y="92" text-anchor="middle" class="tiny">one quiet Hex STT probe after 180 ms silence; model speculates on non-filler transcript</text>
 
   <rect x="22" y="120" width="130" height="82" class="box device"/>
   <text x="87" y="144" text-anchor="middle" class="label">Mic</text>
   <text x="87" y="163" text-anchor="middle" class="body">tap, then speak</text>
-  <text x="87" y="181" text-anchor="middle" class="small">20 ms RTP packets</text>
+  <text x="87" y="181" text-anchor="middle" class="small">20 ms TCP PCM</text>
 
   <rect x="168" y="120" width="130" height="82" class="box edge"/>
   <text x="233" y="144" text-anchor="middle" class="label">Endpoint</text>
@@ -78,23 +78,23 @@
 
   <rect x="314" y="120" width="130" height="82" class="box edge"/>
   <text x="379" y="144" text-anchor="middle" class="label">STT</text>
-  <text x="379" y="163" text-anchor="middle" class="body">Whisper</text>
-  <text x="379" y="181" text-anchor="middle" class="small">Console HTTPS</text>
+  <text x="379" y="163" text-anchor="middle" class="body">Local Hex</text>
+  <text x="379" y="181" text-anchor="middle" class="small">parakeet_unified</text>
 
   <rect x="460" y="120" width="130" height="82" class="box brain"/>
-  <text x="525" y="144" text-anchor="middle" class="label">Model</text>
-  <text x="525" y="163" text-anchor="middle" class="body">OpenCode turn</text>
-  <text x="525" y="181" text-anchor="middle" class="small">first token</text>
+  <text x="525" y="144" text-anchor="middle" class="label">Router / LLM</text>
+  <text x="525" y="163" text-anchor="middle" class="body">fast-path or</text>
+  <text x="525" y="181" text-anchor="middle" class="small">OpenCode turn</text>
 
   <rect x="606" y="120" width="130" height="82" class="box edge"/>
   <text x="671" y="144" text-anchor="middle" class="label">Speech</text>
-  <text x="671" y="163" text-anchor="middle" class="body">Grok TTS</text>
-  <text x="671" y="181" text-anchor="middle" class="small">streamed 24 kHz</text>
+  <text x="671" y="163" text-anchor="middle" class="body">Phonon TTS</text>
+  <text x="671" y="181" text-anchor="middle" class="small">local 24 kHz PCM</text>
 
   <rect x="752" y="120" width="106" height="82" class="box device"/>
   <text x="805" y="144" text-anchor="middle" class="label">Playback</text>
   <text x="805" y="163" text-anchor="middle" class="body">speaker</text>
-  <text x="805" y="181" text-anchor="middle" class="small">playback.done</text>
+  <text x="805" y="181" text-anchor="middle" class="small">TTS_ACK</text>
 
   <path d="M152 161 L164 161" class="arrow" marker-end="url(#a)"/>
   <path d="M298 161 L310 161" class="arrow" marker-end="url(#a)"/>
@@ -102,31 +102,31 @@
   <path d="M590 161 L602 161" class="arrow" marker-end="url(#a)"/>
   <path d="M736 161 L748 161" class="arrow" marker-end="url(#a)"/>
 
-  <text x="87" y="222" text-anchor="middle" class="tiny">tap → first packet</text>
-  <text x="87" y="236" text-anchor="middle" class="tiny">≈24 ms measured</text>
+  <text x="87" y="222" text-anchor="middle" class="tiny">ES7210 +30/+24 dB</text>
+  <text x="87" y="236" text-anchor="middle" class="tiny">32-slot PSRAM ring</text>
 
-  <text x="233" y="222" text-anchor="middle" class="tiny">mic stays open</text>
+  <text x="233" y="222" text-anchor="middle" class="tiny">onnxruntime-node</text>
   <text x="233" y="236" text-anchor="middle" class="tiny">quiet probe only</text>
-  <text x="233" y="250" text-anchor="middle" class="tiny">400 ms quiet / 1.2 s cap</text>
+  <text x="233" y="250" text-anchor="middle" class="tiny">400 ms / 1.2 s cap</text>
 
-  <text x="379" y="222" text-anchor="middle" class="tiny">whisper-large-v3-turbo</text>
-  <text x="379" y="236" text-anchor="middle" class="tiny">companion prompt</text>
+  <text x="379" y="222" text-anchor="middle" class="tiny">embedded service</text>
+  <text x="379" y="236" text-anchor="middle" class="tiny">~200 ms local</text>
   <text x="379" y="250" text-anchor="middle" class="tiny">in-flight reuse</text>
 
-  <text x="525" y="222" text-anchor="middle" class="tiny">long-lived session</text>
-  <text x="525" y="236" text-anchor="middle" class="tiny">p50 ≈1.47 s</text>
-  <text x="525" y="250" text-anchor="middle" class="tiny">p95 ≈1.90 s</text>
+  <text x="525" y="222" text-anchor="middle" class="tiny">intercom = 0 LLM</text>
+  <text x="525" y="236" text-anchor="middle" class="tiny">owner_name speaker</text>
+  <text x="525" y="250" text-anchor="middle" class="tiny">long-lived session</text>
 
-  <text x="671" y="222" text-anchor="middle" class="tiny">250 ms prefill</text>
-  <text x="671" y="236" text-anchor="middle" class="tiny">sentence chunks</text>
-  <text x="671" y="250" text-anchor="middle" class="tiny">ahead of frames</text>
+  <text x="671" y="222" text-anchor="middle" class="tiny">~35 ms TTFB</text>
+  <text x="671" y="236" text-anchor="middle" class="tiny">250 ms prefill</text>
+  <text x="671" y="250" text-anchor="middle" class="tiny">1-ahead prefetch</text>
 
   <text x="805" y="222" text-anchor="middle" class="tiny">PCM over TCP</text>
   <text x="805" y="236" text-anchor="middle" class="tiny">turn recorded</text>
 
   <rect x="22" y="280" width="836" height="254" class="panel"/>
   <text x="42" y="306" class="label">Endpoint decision clock</text>
-  <text x="42" y="324" class="small">Measured from the last frame that was both VAD-positive and above the adaptive room floor.</text>
+  <text x="42" y="324" class="small">Measured from the last frame that was both Silero VAD-positive and above the adaptive room floor.</text>
 
   <path d="M62 378 L822 378" class="arrow"/>
   <path d="M62 370 L62 386" class="tick"/>
@@ -151,6 +151,6 @@
   <text x="822" y="420" text-anchor="middle" class="tiny">hesitation cap</text>
 
   <text x="42" y="466" class="small">Quiet commit also requires a complete trailing word: function words, articles, possessives, prepositions, auxiliaries, and fillers wait for the cap.</text>
-  <text x="42" y="486" class="small">Continuous speech commits at 20 s. STT and first-token percentiles are reference-host measurements; thresholds are defaults in <tspan class="mono">lark/internal/edge/dsp.go</tspan>.</text>
+  <text x="42" y="486" class="small">Continuous speech commits at 20 s. Endpoint thresholds live in <tspan class="mono">brain/src/edge/dsp.ts</tspan> and <tspan class="mono">brain/src/edge/capture.ts</tspan>.</text>
   <text x="42" y="506" class="small">A stalled primary model is interrupted after 8 s and retried once on the fallback model.</text>
 </svg>

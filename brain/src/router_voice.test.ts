@@ -550,7 +550,7 @@ test("deliverIntercom skips recording targets, stops prior audio, clears drawers
   // Ready target in pair drawer: stopAudio -> clear drawer + restore brightness -> speakStart -> chime("intercom").
   h.mintState.recording = false;
   h.mintState.drawer = "pair";
-  h.mintState.drawerReturn = "more";
+  h.mintState.drawerReturn = "menu";
   h.mintState.previousBrightness = 55;
   const order: string[] = [];
   const origStop = h.edge.stopAudio.bind(h.edge);
@@ -574,7 +574,7 @@ test("deliverIntercom skips recording targets, stops prior audio, clears drawers
 
   // speakPhrase also clears an open pair drawer and restores brightness.
   h.state.drawer = "pair";
-  h.state.drawerReturn = "more";
+  h.state.drawerReturn = "menu";
   h.state.previousBrightness = 42;
   await speakPhrase(h.ctx, "vocat-1", "Hello.");
   assert.equal(h.state.drawer, "");

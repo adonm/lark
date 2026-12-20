@@ -99,15 +99,6 @@ node_bin=$(node -p 'process.execPath')
 python3 "$REPO_DIR/scripts/setup/systemd_units.py" "$REPO_DIR" "$data_home" \
     "$node_bin" "$units" "$env_file"
 
-# Stop and remove prior split-process units/binaries unconditionally.
-for old_unit in lark-brain.service lark-edge.service; do
-    if ! systemctl --user stop "$old_unit" 2>/dev/null; then :; fi
-    if ! systemctl --user disable "$old_unit" 2>/dev/null; then :; fi
-    rm -f -- "$units/$old_unit"
-    if ! systemctl --user reset-failed "$old_unit" 2>/dev/null; then :; fi
-done
-rm -rf -- "${data:?}/lark-edge" "${data:?}/lark-library" "${data:?}/lark-ops" "${data:?}/edge.sock" "${data:?}/lib"
-
 systemctl --user daemon-reload
 systemctl --user enable lark.service
 systemctl --user restart lark.service

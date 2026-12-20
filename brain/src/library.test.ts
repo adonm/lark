@@ -116,9 +116,6 @@ test("gutenberg reads strip the license wrapper and keep attribution", () => {
   assert.equal(read.title, "Moby Dick");
   assert.doesNotMatch(read.text, /Gutenberg header|Footer/);
   assert.match(read.text, /Call me Ishmael/);
-  const loaded = library.sourceText("gutenberg", "42");
-  assert.equal(loaded.used, "gutenberg");
-  assert.equal(loaded.author, "Herman Melville");
 });
 
 test("libraryBudget reserves 20% of the volume and a 10% safety margin", () => {

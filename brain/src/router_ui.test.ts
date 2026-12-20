@@ -71,16 +71,12 @@ test("menu pointer navigation clamps pages and unwinds one drawer at a time", as
   await handlePointer(ctx, state, "menu-page", "-5");
   assert.equal(state.page, 0);
 
-  await handlePointer(ctx, state, "menu-open", "more");
-  assert.equal(state.drawer, "more");
   await handlePointer(ctx, state, "menu-open", "volume");
   assert.equal(state.drawer, "volume");
-  assert.equal(state.drawerReturn, "more");
+  assert.equal(state.drawerReturn, "menu");
 
   await handlePointer(ctx, state, "menu-back", "");
-  assert.equal(state.drawer, "more", "volume backs out to More");
-  await handlePointer(ctx, state, "menu-back", "");
-  assert.equal(state.drawer, "menu");
+  assert.equal(state.drawer, "menu", "volume backs out to Menu");
   await handlePointer(ctx, state, "menu-back", "");
   assert.equal(state.drawer, "");
   assert.equal(edge.lastScreen()?.kind, "home");

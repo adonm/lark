@@ -8,7 +8,6 @@ import { join } from "node:path";
 
 export const READ_CHUNK = 3200;
 export const SNIPPET_WIDTH = 240;
-const IMPORT_TEXT_MAX = 36 << 10;
 const MAX_TEXT = 512 << 10;
 const RANDOM_TEXT_MAX = 1400;
 
@@ -454,28 +453,6 @@ export class Library {
     return { title: row.title, ref: String(row.id), text: gutenbergBody(raw), author: attribution };
   }
 
-  /** Full text used by the Twee importer; capped before it reaches a story. */
-  sourceText(source: SourceChoice, ref: string): { title: string; author: string; text: string; used: SourceName } {
-    return this.#firstAvailable(source, (name) => {
-      if (name === "gutenberg") {
-        const loaded = this.#gutenbergText(ref);
-        return {
-          title: loaded.title,
-          author: loaded.author,
-          text: loaded.text.slice(0, IMPORT_TEXT_MAX),
-          used: name,
-        };
-      }
-      const loaded = this.#wikiText(name, ref);
-      return {
-        title: loaded.title,
-        author: authorFor(name),
-        text: loaded.text.slice(0, IMPORT_TEXT_MAX),
-        used: name,
-      };
-    });
-  }
-
   #bounds(source: SourceName): { min: number; max: number } | undefined {
     const cached = this.#idBounds.get(source);
     if (cached !== undefined) return cached;
@@ -631,12 +608,6 @@ export class Library {
       items: rows.map((row) => ({ ref: row.title, title: row.title })),
     };
   }
-}
-
-function authorFor(source: SourceName): string {
-  return source === "simple"
-    ? "Simple English Wikipedia (CC BY-SA 4.0)"
-    : "Wikipedia (CC BY-SA 4.0)";
 }
 
 export function boundedText(

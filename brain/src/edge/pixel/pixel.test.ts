@@ -257,7 +257,8 @@ test("atmosphere LUT phases, smoothness, monotonicity, and visual contrast", () 
 
 test("icons and HOME_MENU_ITEMS include Intercom first and drop books/stories", () => {
   assert.equal("books" in MENU_SPRITES, false, "books sprite must be removed");
-  for (const name of ["intercom", "memories", "voice", "volume", "pair", "unpair", "stats", "more"]) {
+  assert.equal("more" in MENU_SPRITES, false, "more sprite must be removed");
+  for (const name of ["intercom", "memories", "voice", "volume", "pair", "unpair", "stats"]) {
     const rows = MENU_SPRITES[name];
     assert.ok(rows !== undefined, `missing menu sprite ${name}`);
     assert.equal(rows.length, 12, `${name} height`);

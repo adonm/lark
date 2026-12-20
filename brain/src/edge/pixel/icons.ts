@@ -127,20 +127,6 @@ export const MENU_SPRITES: Readonly<Record<string, readonly string[]>> = {
     "............",
     "............",
   ],
-  more: [
-    "............",
-    "............",
-    "............",
-    "............",
-    ".wp..wm..ws.",
-    ".pp..mm..ss.",
-    ".dd..dd..dd.",
-    "............",
-    "............",
-    "............",
-    "............",
-    "............",
-  ],
 };
 
 // Crisp 8x8 pixel status icons for Home corner.

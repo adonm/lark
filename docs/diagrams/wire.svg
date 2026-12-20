@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 600" width="880" height="600" role="img" aria-labelledby="wire-title wire-desc">
-  <title id="wire-title">Terminal to edge transport</title>
-  <desc id="wire-desc">A terminal opens one TCP connection on port 8766 for HELLO or RESUME, binary frames, control messages, telemetry, touch, and keepalive. The edge replies with WELCOME, display frames, recording and speech control, status, and PONG. Microphone audio travels separately as 20 millisecond RTP packets over UDP, each carrying 320 samples of 16 kHz mono PCM. A fresh HELLO replaces a live session immediately; RESUME within 30 seconds keeps the terminal state and swaps the UDP stream. The firmware retries with bounded backoff from 1 to 30 seconds.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 540" width="880" height="540" role="img" aria-labelledby="wire-title wire-desc">
+  <title id="wire-title">Terminal wire protocol v2</title>
+  <desc id="wire-desc">Each ESP32-S3 terminal opens one TCP connection on port 8766 speaking wire protocol v2. An 8-byte little-endian envelope carries all 17 message types: HELLO, WELCOME, REJECT, TELEMETRY, TAP, REC_CTRL, REC_PCM, REC_END, TTS_CTRL, TTS_PCM, TTS_ACK, FRAME (raw RGB565-BE or LZ4), CHIME, POWER, VOLUME, PING, and PONG. Microphone audio streams strictly FIFO over TCP from a 32-slot PSRAM ring buffer. A fresh HELLO atomically replaces any prior connection; no UDP or RESUME path exists.</desc>
   <style>
     svg {
       --ink: #1f2328;
@@ -41,7 +41,6 @@
     .edge { fill: var(--edge); stroke: var(--edge-line); }
     .panel { fill: var(--card); stroke: var(--line); stroke-width: 1.2; rx: 12; }
     .arrow { stroke: var(--line); stroke-width: 1.5; fill: none; }
-    .pkt { fill: var(--card); stroke: var(--line); stroke-width: 1.2; rx: 4; }
     .arrowhead { fill: var(--line); }
   </style>
   <defs>
@@ -50,83 +49,59 @@
     </marker>
   </defs>
 
-  <rect x="0" y="0" width="880" height="600" fill="var(--bg)"/>
-  <text x="30" y="38" class="title">Terminal ↔ edge transport</text>
-  <text x="30" y="60" class="sub">One TCP session owns control and display; one UDP flow carries the microphone.</text>
+  <rect x="0" y="0" width="880" height="540" fill="var(--bg)"/>
+  <text x="30" y="38" class="title">Terminal wire protocol v2</text>
+  <text x="30" y="60" class="sub">Single TCP connection on :8766 carries all 17 message types — zero UDP, zero RESUME.</text>
 
-  <text x="40" y="92" class="label">TCP :8766</text>
-  <text x="40" y="108" class="small">8-byte envelope: magic 0x4C, type, seq, length · payload cap 320 KiB</text>
+  <text x="40" y="92" class="label">TCP :8766 · 8-byte little-endian envelope</text>
+  <text x="40" y="108" class="small">magic 0x4C ('L') · type (u8) · seq (u16) · length (u32, max 320 KiB)</text>
 
-  <rect x="40" y="122" width="330" height="164" class="box device"/>
-  <text x="56" y="146" class="label">Terminal sends</text>
-  <text x="56" y="168" class="body mono">HELLO · RESUME</text>
-  <text x="56" y="187" class="body mono">TELEMETRY · POINTER</text>
-  <text x="56" y="206" class="body mono">REC_START · REC_END</text>
-  <text x="56" y="225" class="body mono">TTS_ACK · PING</text>
-  <text x="56" y="250" class="small">HELLO carries id, board, firmware, caps, and token.</text>
-  <text x="56" y="266" class="small">RESUME carries the 16-byte token and terminal id.</text>
+  <rect x="40" y="124" width="330" height="196" class="box device"/>
+  <text x="56" y="148" class="label">Terminal → Host (8 messages)</text>
+  <text x="56" y="172" class="body mono">0x01 HELLO · 0x03 TELEMETRY</text>
+  <text x="56" y="192" class="body mono">0x04 TAP</text>
+  <text x="56" y="212" class="body mono">0x05 REC_PCM · 0x07 REC_END</text>
+  <text x="56" y="232" class="body mono">0x08 TTS_ACK</text>
+  <text x="56" y="252" class="body mono">0x0F PING · 0x10 PONG</text>
+  <text x="56" y="278" class="small">REC_PCM streams 20 ms (640 B) 16 kHz PCM FIFO from</text>
+  <text x="56" y="294" class="small">a 32-slot PSRAM SPSC ring, terminated by REC_END.</text>
 
-  <rect x="510" y="122" width="330" height="164" class="box edge"/>
-  <text x="526" y="146" class="label">Edge sends</text>
-  <text x="526" y="168" class="body mono">WELCOME · REJECT</text>
-  <text x="526" y="187" class="body mono">FRAME · REC_CTRL</text>
-  <text x="526" y="206" class="body mono">TTS_CTRL · TTSPCM</text>
-  <text x="526" y="225" class="body mono">STATUS · VOICE_OWNER · PONG</text>
-  <text x="526" y="250" class="small">WELCOME carries UDP port, SSRC, limits, and resume token.</text>
-  <text x="526" y="266" class="small">FRAME carries RGB565, RLE565, LZ4, or JPEG pixels.</text>
+  <rect x="510" y="124" width="330" height="196" class="box edge"/>
+  <text x="526" y="148" class="label">Host → Terminal (9 messages)</text>
+  <text x="526" y="172" class="body mono">0x81 WELCOME · 0x82 REJECT</text>
+  <text x="526" y="192" class="body mono">0x83 FRAME (RAW or LZ4)</text>
+  <text x="526" y="212" class="body mono">0x86 REC_CTRL (Stop/Start/Cancel)</text>
+  <text x="526" y="232" class="body mono">0x87 TTS_CTRL · 0x88 TTS_PCM</text>
+  <text x="526" y="252" class="body mono">0x8A CHIME · 0x8B POWER · 0x8C VOLUME</text>
+  <text x="526" y="278" class="small">Priority scheduler: PING/PONG &gt; control &gt; TTS PCM</text>
+  <text x="526" y="294" class="small">interleaved with latest coalesced dirty-rect FRAME.</text>
 
-  <path d="M378 168 L502 168" class="arrow" marker-end="url(#a)"/>
-  <text x="440" y="160" text-anchor="middle" class="tiny">requests</text>
-  <path d="M502 238 L378 238" class="arrow" marker-end="url(#a)"/>
-  <text x="440" y="256" text-anchor="middle" class="tiny">replies</text>
+  <path d="M378 190 L502 190" class="arrow" marker-end="url(#a)"/>
+  <text x="440" y="182" text-anchor="middle" class="tiny">uplink</text>
+  <path d="M502 256 L378 256" class="arrow" marker-end="url(#a)"/>
+  <text x="440" y="274" text-anchor="middle" class="tiny">downlink</text>
 
-  <text x="40" y="320" class="label">UDP :8766 · microphone uplink</text>
-  <text x="40" y="336" class="small">One RTP packet every 20 ms · payload type 96 · 16 kHz mono s16le</text>
+  <rect x="40" y="348" width="256" height="156" class="panel"/>
+  <text x="56" y="372" class="label">Authoritative HELLO</text>
+  <text x="56" y="394" class="small">Carries version=2, flags, geometry,</text>
+  <text x="56" y="411" class="small">id, board, firmware, and token.</text>
+  <text x="56" y="434" class="small">A fresh HELLO atomically replaces</text>
+  <text x="56" y="451" class="small">any prior socket for the same id.</text>
+  <text x="56" y="474" class="small">WELCOME clears OTA rollback pending.</text>
 
-  <rect x="40" y="352" width="112" height="58" class="box device"/>
-  <text x="96" y="376" text-anchor="middle" class="body">terminal</text>
-  <text x="96" y="394" text-anchor="middle" class="tiny">mic capture</text>
+  <rect x="312" y="348" width="256" height="156" class="panel"/>
+  <text x="328" y="372" class="label">Ordered Audio &amp; Display</text>
+  <text x="328" y="394" class="small">TTS_CTRL carries audio_id; firmware</text>
+  <text x="328" y="411" class="small">ignores stale END/STOP IDs.</text>
+  <text x="328" y="434" class="small">Display holds a 4-slot packet queue;</text>
+  <text x="328" y="451" class="small">full frames supersede queued deltas.</text>
+  <text x="328" y="474" class="small">TAP carries rev_lo to drop stale taps.</text>
 
-  <path d="M160 381 L282 381" class="arrow" marker-end="url(#a)"/>
-  <text x="221" y="372" text-anchor="middle" class="tiny">RTP</text>
-
-  <rect x="290" y="352" width="120" height="58" class="pkt"/>
-  <text x="350" y="374" text-anchor="middle" class="tiny">12 B header</text>
-  <text x="350" y="390" text-anchor="middle" class="tiny">V=2, PT=96, seq, ts,</text>
-  <text x="350" y="404" text-anchor="middle" class="tiny">SSRC</text>
-
-  <rect x="418" y="352" width="182" height="58" class="pkt"/>
-  <text x="509" y="374" text-anchor="middle" class="tiny">640 B PCM</text>
-  <text x="509" y="390" text-anchor="middle" class="tiny">320 samples · 20 ms</text>
-  <text x="509" y="404" text-anchor="middle" class="tiny">652 B on the wire</text>
-
-  <path d="M608 381 L698 381" class="arrow" marker-end="url(#a)"/>
-
-  <rect x="706" y="352" width="134" height="58" class="box edge"/>
-  <text x="773" y="376" text-anchor="middle" class="body">edge</text>
-  <text x="773" y="394" text-anchor="middle" class="tiny">SSRC → terminal</text>
-
-  <rect x="40" y="432" width="256" height="138" class="panel"/>
-  <text x="56" y="456" class="label">Fresh HELLO</text>
-  <text x="56" y="477" class="small">Takes over immediately. Any live</text>
-  <text x="56" y="494" class="small">session closes as replaced; the</text>
-  <text x="56" y="511" class="small">edge issues a new SSRC.</text>
-  <text x="56" y="536" class="small">Used after reboot or a half-open</text>
-  <text x="56" y="553" class="small">TCP connection.</text>
-
-  <rect x="312" y="432" width="256" height="138" class="panel"/>
-  <text x="328" y="456" class="label">RESUME</text>
-  <text x="328" y="477" class="small">Accepted for 30 s after disconnect.</text>
-  <text x="328" y="494" class="small">Keeps terminal state and swaps the</text>
-  <text x="328" y="511" class="small">UDP stream to a new SSRC.</text>
-  <text x="328" y="536" class="small">The terminal ID must match a session</text>
-  <text x="328" y="553" class="small">kept warm after the disconnect.</text>
-
-  <rect x="584" y="432" width="256" height="138" class="panel"/>
-  <text x="600" y="456" class="label">Liveness</text>
-  <text x="600" y="477" class="small">5 s handshake read · 75 s session read.</text>
-  <text x="600" y="494" class="small">Edge PING every 12 s awake, 30 s asleep;</text>
-  <text x="600" y="511" class="small">terminal answers PONG.</text>
-  <text x="600" y="536" class="small">Firmware retries at 1 s, backing off to</text>
-  <text x="600" y="553" class="small">30 s; WELCOME resets the delay.</text>
+  <rect x="584" y="348" width="256" height="156" class="panel"/>
+  <text x="600" y="372" class="label">Liveness &amp; Contract</text>
+  <text x="600" y="394" class="small">5 s handshake · 75 s session timeout.</text>
+  <text x="600" y="411" class="small">Host PING every 12 s awake, 30 s asleep.</text>
+  <text x="600" y="434" class="small">Firmware reconnect backs off 1 s → 30 s.</text>
+  <text x="600" y="457" class="small">Verified byte-for-byte against</text>
+  <text x="600" y="474" class="small mono">proto_fixtures.h (17 fixtures).</text>
 </svg>

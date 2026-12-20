@@ -137,10 +137,6 @@ export async function handlePointer(
       state.drawer = state.drawerReturn ?? "memories";
       state.drawerReturn = undefined;
       state.page = 0;
-    } else if (state.drawerReturn === "more") {
-      state.drawer = "more";
-      state.drawerReturn = undefined;
-      state.page = 0;
     } else {
       state.drawer = "menu";
       state.drawerReturn = undefined;
@@ -220,7 +216,6 @@ export async function handlePointer(
     actionValue === "intercom" ||
     actionValue === "memories" ||
     actionValue === "voice" ||
-    actionValue === "more" ||
     actionValue === "volume" ||
     actionValue === "pair" ||
     actionValue === "unpair" ||
@@ -228,12 +223,7 @@ export async function handlePointer(
   ) {
     const prev = state.drawer;
     state.drawer = actionValue;
-    state.drawerReturn =
-      actionValue === "intercom" && prev === ""
-        ? ""
-        : prev === "more" && ["volume", "pair", "unpair", "stats"].includes(actionValue)
-          ? "more"
-          : "menu";
+    state.drawerReturn = actionValue === "intercom" && prev === "" ? "" : "menu";
     state.page = 0;
     await renderDrawer(ctx, state);
     return;
@@ -303,20 +293,6 @@ export async function renderDrawer(ctx: UiContext, state: TerminalState): Promis
         title: "Intercom",
         page: state.page,
         items: intercomItems(ctx, companion.id),
-      });
-      return;
-    case "more":
-      ctx.edge.render(state.id, {
-        kind: "list",
-        ...asset,
-        title: "More",
-        page: state.page,
-        items: [
-          { id: "volume", label: "Volume", detail: `${ctx.db.getTerminalVolume(state.id)}%`, icon: "volume" },
-          { id: "pair", label: "Pair", detail: "Scan my code", icon: "pair" },
-          { id: "unpair", label: "Unpair", detail: "Remove a contact", icon: "unpair" },
-          { id: "stats", label: "Stats", detail: "Device and brain", icon: "stats" },
-        ],
       });
       return;
     case "volume":

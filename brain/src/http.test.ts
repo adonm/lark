@@ -233,7 +233,7 @@ test("remote API rejects wrong methods, bad filters, out-of-scope resources and 
     403,
   );
   assert.equal(
-    (await fetch(`${s.base}/remote/api/story/open`, { method: "POST", headers: remoteJson, body: "{}" })).status,
+    (await fetch(`${s.base}/remote/api/unknown`, { method: "POST", headers: remoteJson, body: "{}" })).status,
     404,
   );
   assert.equal((await fetch(`${s.base}/remote/api/portrait`, { headers: remote })).status, 404);
