@@ -20,7 +20,14 @@ import type { CompanionInstruction, SpeculationHandle, TurnDelta, TurnResult } f
 import { timerStateFromRow, type Timer } from "./timers.ts";
 import type { PortraitManager } from "./portraits.ts";
 import { sanitizeSpeech } from "./speech.ts";
-import { NOT_CAUGHT_LINE, abortTerminal, statusOf, type TerminalState } from "./router_internal.ts";
+import {
+  NOT_CAUGHT_LINE,
+  abortTerminal,
+  statusOf,
+  transitionMode,
+  type DrawerName,
+  type TerminalState,
+} from "./router_internal.ts";
 import { Notifier, errMessage } from "./util.ts";
 import * as ui from "./router_ui.ts";
 import * as voice from "./router_voice.ts";
@@ -115,6 +122,23 @@ export interface RemoteSnapshot {
   };
 }
 
+export interface TerminalDiagnostic {
+  id: string;
+  companion_id: string;
+  reconnects: number;
+  recording: boolean;
+  busy: boolean;
+  speaking: boolean;
+  drawer: DrawerName | "";
+}
+
+export interface DiagnosticsSnapshot {
+  companions: number;
+  terminals: TerminalDiagnostic[];
+  models: Record<string, string>;
+  timers: number;
+}
+
 export interface RouterOptions {
   db: LarkDb;
   edge: EdgeApi;
@@ -137,7 +161,6 @@ export class Router {
   readonly #portraitCache = new Map<string, boolean>();
   readonly #changes = new Notifier();
   readonly #ctx: ui.UiContext & voice.VoiceContext;
-  #streamSeq = 0;
   #timerTick: ReturnType<typeof setInterval> | undefined;
   #closed = false;
 
@@ -164,7 +187,7 @@ export class Router {
       clearPortraitCache: () => this.#portraitCache.clear(),
       renderHome: (state, status, caption) => ui.renderHome(this.#ctx, state, status, caption),
       setVolume: (terminalId, level) => this.setVolume(terminalId, level),
-      nextStream: () => ++this.#streamSeq,
+      nextStream: () => this.#edge.nextStreamId(),
     };
     this.#bind();
   }
@@ -382,17 +405,19 @@ export class Router {
     };
   }
 
-  diagnostics(): Record<string, unknown> {
+  diagnostics(): DiagnosticsSnapshot {
     return {
       companions: this.#db.listCompanions().length,
-      terminals: [...this.#terminals.values()].map((state) => ({
+      terminals: [...this.#terminals.values()].map((state): TerminalDiagnostic => ({
         id: state.id,
         companion_id: state.companionId,
         reconnects: state.info.reconnects ?? 0,
-        recording: state.recording,
-        busy: state.busy,
-        speaking: state.speaking,
-        drawer: state.drawer,
+        recording: state.mode.kind === "recording",
+        busy:
+          state.mode.kind === "thinking" ||
+          (state.mode.kind === "speaking" && state.mode.turn !== undefined),
+        speaking: state.mode.kind === "speaking",
+        drawer: state.mode.kind === "drawer" ? state.mode.drawer : "",
       })),
       models: Object.fromEntries(this.#models),
       timers: this.#db.listTimers().length,
@@ -411,17 +436,13 @@ export class Router {
     const companionId = this.#terminalCompanion(info.terminal_id);
     if (companionId === undefined) return;
     const previous = this.#terminals.get(info.terminal_id);
-    if (previous !== undefined) abortTerminal(previous);
+    if (previous !== undefined) abortTerminal(previous, "disconnect");
     const state: TerminalState = {
       id: info.terminal_id,
       companionId,
       info,
-      recording: false,
-      page: 0,
-      drawer: "",
-      busy: false,
-      speaking: false,
-      caption: "",
+      mode: { kind: "idle" },
+      idleCaption: "",
       previousBrightness: DEFAULT_BRIGHTNESS,
       specSeq: 0,
     };
@@ -450,10 +471,10 @@ export class Router {
       return;
     }
     state.companionId = companionId;
-    state.drawer = "";
-    state.drawerReturn = undefined;
-    state.intercomTarget = undefined;
-    state.reply = undefined;
+    delete state.reply;
+    if (state.mode.kind === "drawer" || state.mode.kind === "recording") {
+      transitionMode(this.#ctx, state, { kind: "idle" });
+    }
     await ui.renderHome(this.#ctx, state, statusOf(state));
     this.#changes.notify();
   }
@@ -463,7 +484,7 @@ export class Router {
     if (state !== undefined) {
       const fallback = this.defaultCompanion()?.id;
       if (fallback !== undefined) state.companionId = fallback;
-      state.reply = undefined;
+      delete state.reply;
     }
     this.#changes.notify();
   }
@@ -596,7 +617,7 @@ export class Router {
     for (const state of this.#terminals.values()) {
       const timers = this.#db.listTimers(state.companionId);
       if (timers.length > 0) hasActiveTimer = true;
-      if (state.drawer !== "" || statusOf(state) !== "idle") continue;
+      if (state.mode.kind !== "idle") continue;
       // Incoming frames wake the ESP32 panel and disable Wi-Fi modem sleep.
       // Never send periodic background ticks to sleeping or unplugged battery
       // terminals, and skip any redraw when the formatted caption is unchanged.
@@ -605,7 +626,7 @@ export class Router {
         if (state.info.board === "esp-vocat" && state.telemetry?.charging !== true) continue;
       }
       const next = ui.timerCountdownPill(this.#ctx, state.companionId);
-      if (next === state.caption) continue;
+      if (next === state.idleCaption) continue;
       await ui.renderHome(this.#ctx, state, "idle", next);
       this.#changes.notify();
     }

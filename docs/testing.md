@@ -3,14 +3,23 @@
 `./scripts/check.sh` is the gate: shell checks, TypeScript typecheck and the
 unified Node suite (brain + in-process edge + pixel renderer + C↔TS wire fixture
 parity), Python setup tests, host C tests under ASan/UBSan, tracked-file
-hygiene, `scripts/lint-shims.sh`, and SVG diagram hygiene. Run the gate before
-every push.
+hygiene, `scripts/lint-shims.sh`, SVG diagram hygiene, and auto-discovered fast
+Tear stateful property models. Run the gate before every push.
 
 The Node suite includes `brain/src/e2e.test.ts`, which starts the real unified
 host (`Edge` TCP `:8766` + `Brain` HTTP `:8765` + SQLite + OpenCode fake + Delta
 Chat stub) with deterministic fake speech models and drives a virtual terminal
 over real wire protocol **v2**, HTTP API, `/remote`, and CLI. No GPU, model
 weights, relay, or installed service is needed.
+
+The Tear gate in `./scripts/check.sh` and CI automatically discovers and runs
+every fast `*.tear.ts` suite under `brain/src/` (excluding the slower live
+OpenCode suite `brain/src/opencode_brain.tear.ts`, which runs via
+`npm run test:tear:deep`). It defaults to `LARK_TEAR_RUNS=40` runs per model; CI
+installs Bun and sets `LARK_REQUIRE_TEAR=1` so the gate fails if Bun or Tear is
+unavailable, while local runs skip the phase when Bun is not installed. Pin
+failing `tpbt1_` counterexample replay tokens in `brain/tear.pins.json` (via
+`tear pin`) to keep shrunk regressions locked in.
 
 Firmware source is `0.28.0` on both boards. The unified host ships from the
 checkout through `lark deploy`.
@@ -25,7 +34,7 @@ checks on `pre-commit` (`hk check`) and the full `./scripts/check.sh` gate on
 | --- | --- |
 | any brain/edge/pixel module | `cd brain && npm run typecheck && npm test` |
 | one test file | `cd brain && node --test src/edge/edge.test.ts` |
-| Tear stateful property models | `cd brain && npm run test:tear` (and `npm run test:tear:deep`) |
+| Tear stateful property models | `./scripts/check.sh` (auto-discovers fast `*.tear.ts`, 40 runs) or `cd brain && npm run test:tear` (200 runs) / `npm run test:tear:deep` |
 | shell scripts | `bash -n scripts/*.sh scripts/lib/*.sh scripts/lark && shellcheck -x scripts/*.sh scripts/lib/*.sh scripts/lark` |
 | setup Python (`scripts/setup/*.py`) | `python3 -m unittest discover -s scripts/tests` |
 | wire protocol v2 (`proto.ts` / `proto.h`) | `cd brain && node --test --test-name-pattern 'proto_fixtures' src/edge/edge.test.ts` + `./scripts/check.sh --fast` |
@@ -60,6 +69,11 @@ runs only those:
 - `LARK_PLAYWRIGHT_MODULE` points `--remote-ui` at the Playwright module
   directory.
 - `LARK_FAST_BASE` sets the default base for `--fast`.
+- `LARK_TEAR_RUNS` overrides the per-suite Tear run count in `./scripts/check.sh`
+  (default `40`).
+- `LARK_REQUIRE_TEAR=1` requires Bun for the Tear phase in `./scripts/check.sh`
+  (set in CI).
+- `LARK_BUN_BIN` overrides the Bun executable used by the Tear phase.
 
 ## CLI inspection
 

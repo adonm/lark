@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "runner": "vitest",
+  "outDir": "tests/tear-regressions",
+  "pins": [
+    {
+      "id": "intercom-commit-vs-open-drawer",
+      "kind": "property",
+      "file": "src/intercom_ui.tear.ts",
+      "token": "tpbt1_VFBCVAEBsxiADk5zZUMCAAEcAAAAAQACAAACHAAAAAIBAgAQHAAh5R_Q"
+    },
+    {
+      "id": "intercom-remote-vs-listen-race",
+      "kind": "property",
+      "file": "src/intercom_ui.tear.ts",
+      "token": "tpbt1_VFBCVAEBsxiADk5zZUMDAAIcAAAAAQACAAAAFgAAAAIBAgASFgAAACAAAAACAQIACSAA68i13A"
+    }
+  ]
+}

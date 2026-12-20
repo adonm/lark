@@ -10,7 +10,13 @@ export class SpeculationAbortedError extends Error {
   }
 }
 
-export function sameModel(a: ModelRef | undefined, b: ModelRef | undefined): boolean {
+type ModelLike = {
+  readonly providerID: string;
+  readonly id: string;
+  readonly variant?: string | undefined;
+};
+
+export function sameModel(a: ModelLike | undefined, b: ModelLike | undefined): boolean {
   return a !== undefined && b !== undefined && a.providerID === b.providerID && a.id === b.id && a.variant === b.variant;
 }
 
@@ -182,7 +188,7 @@ export function modelFallbackPlugin(
 ): Plugin.Plugin {
   const getPrimary = typeof primary === "function" ? primary : () => primary;
   const getFallback = typeof fallback === "function" ? fallback : () => fallback;
-  const responses = new Map<string, { status: number; model: ModelRef }>();
+  const responses = new Map<string, { status: number; model: ModelLike }>();
   const failedOver = new Set<string>();
   return Plugin.define({
     id: "lark.model-fallback",

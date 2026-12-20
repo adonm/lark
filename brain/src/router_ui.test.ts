@@ -20,12 +20,8 @@ function harness(): { ctx: UiContext; state: TerminalState; mintState: TerminalS
     id: "vocat-1",
     companionId: "greg",
     info: { terminal_id: "vocat-1", board: "esp-vocat", firmware: "0.24.0", width: 360, height: 360, shape: "round", ip: "10.0.0.10", reconnects: 0 },
-    recording: false,
-    page: 0,
-    drawer: "",
-    busy: false,
-    speaking: false,
-    caption: "",
+    mode: { kind: "idle" },
+    idleCaption: "",
     previousBrightness: 85,
     specSeq: 0,
   };
@@ -33,12 +29,8 @@ function harness(): { ctx: UiContext; state: TerminalState; mintState: TerminalS
     id: "vocat-2",
     companionId: "mint",
     info: { terminal_id: "vocat-2", board: "esp-vocat", firmware: "0.24.0", width: 360, height: 360, shape: "round", ip: "10.0.0.11", reconnects: 0 },
-    recording: false,
-    page: 0,
-    drawer: "",
-    busy: false,
-    speaking: false,
-    caption: "",
+    mode: { kind: "idle" },
+    idleCaption: "",
     previousBrightness: 85,
     specSeq: 0,
   };
@@ -59,26 +51,24 @@ function harness(): { ctx: UiContext; state: TerminalState; mintState: TerminalS
 test("menu pointer navigation clamps pages and unwinds one drawer at a time", async () => {
   const { ctx, state, edge } = harness();
   await handlePointer(ctx, state, "menu-open", "menu");
-  assert.equal(state.drawer, "menu");
-  assert.equal(state.page, 0);
+  assert.deepEqual(state.mode, { kind: "drawer", drawer: "menu", page: 0 });
 
   await handlePointer(ctx, state, "menu-prev", "2");
-  assert.equal(state.page, 2);
+  assert.equal(state.mode.kind === "drawer" ? state.mode.page : -1, 2);
   await handlePointer(ctx, state, "menu-next", "");
-  assert.equal(state.page, 3);
+  assert.equal(state.mode.kind === "drawer" ? state.mode.page : -1, 3);
   await handlePointer(ctx, state, "menu-prev", "");
-  assert.equal(state.page, 2);
+  assert.equal(state.mode.kind === "drawer" ? state.mode.page : -1, 2);
   await handlePointer(ctx, state, "menu-page", "-5");
-  assert.equal(state.page, 0);
+  assert.equal(state.mode.kind === "drawer" ? state.mode.page : -1, 0);
 
   await handlePointer(ctx, state, "menu-open", "volume");
-  assert.equal(state.drawer, "volume");
-  assert.equal(state.drawerReturn, "menu");
+  assert.deepEqual(state.mode, { kind: "drawer", drawer: "volume", returnTo: "menu", page: 0 });
 
   await handlePointer(ctx, state, "menu-back", "");
-  assert.equal(state.drawer, "menu", "volume backs out to Menu");
+  assert.deepEqual(state.mode, { kind: "drawer", drawer: "menu", page: 0 }, "volume backs out to Menu");
   await handlePointer(ctx, state, "menu-back", "");
-  assert.equal(state.drawer, "");
+  assert.deepEqual(state.mode, { kind: "idle" });
   assert.equal(edge.lastScreen()?.kind, "home");
 });
 
@@ -100,8 +90,7 @@ test("volume buttons clamp at both ends and mirror the edge", async () => {
 test("1-tap Intercom drawer lists All rooms and household companions and starts recording on tap", async () => {
   const { ctx, state, edge } = harness();
   await handlePointer(ctx, state, "menu-open", "intercom");
-  assert.equal(state.drawer, "intercom");
-  assert.equal(state.drawerReturn, "");
+  assert.deepEqual(state.mode, { kind: "drawer", drawer: "intercom", returnTo: "", page: 0 });
   const screen = edge.lastScreen();
   assert.equal(screen?.kind, "list");
   assert.equal(screen?.title, "Intercom");
@@ -116,17 +105,15 @@ test("1-tap Intercom drawer lists All rooms and household companions and starts 
 
   // Tapping Back when opened from Home returns straight to Home.
   await handlePointer(ctx, state, "menu-back", "");
-  assert.equal(state.drawer, "");
+  assert.deepEqual(state.mode, { kind: "idle" });
   assert.equal(edge.lastScreen()?.kind, "home");
 
   // Reopen from Menu, then tap Leo (Mint) -> arms intercomTarget + starts recording immediately.
   await handlePointer(ctx, state, "menu-open", "menu");
   await handlePointer(ctx, state, "menu-open", "intercom");
-  assert.equal(state.drawerReturn, "menu");
+  assert.deepEqual(state.mode, { kind: "drawer", drawer: "intercom", returnTo: "menu", page: 0 });
   await handlePointer(ctx, state, "intercom-mint", "intercom-mint");
-  assert.equal(state.drawer, "");
-  assert.equal(state.intercomTarget, "mint");
-  assert.equal(state.recording, true);
+  assert.deepEqual(state.mode, { kind: "recording", intercomTarget: "mint" });
   assert.deepEqual(edge.recStarts, ["vocat-1"]);
   assert.equal(edge.chimes.at(-1)?.kind, "tap");
   assert.equal(edge.lastScreen()?.status, "recording");
@@ -144,37 +131,38 @@ test("stats drawer shows owner name and device info as ScreenItem entries", asyn
 
 test("leaving pairing restores brightness (including via close) and tapping Listen shows recording UI", async () => {
   const { ctx, state, edge } = harness();
-  state.drawer = "pair";
+  state.mode = { kind: "drawer", drawer: "pair", page: 0 };
   state.previousBrightness = 40;
   await handlePointer(ctx, state, "pair-close", "");
   assert.equal(edge.powers.at(-1)?.brightness, 40, "leaving pairing restores brightness");
 
-  state.drawer = "pair";
+  state.mode = { kind: "drawer", drawer: "pair", page: 0 };
   state.previousBrightness = 65;
   await handlePointer(ctx, state, "close", "");
-  assert.equal(state.drawer, "menu");
+  assert.deepEqual(state.mode, { kind: "drawer", drawer: "menu", page: 0 });
   assert.equal(edge.powers.at(-1)?.brightness, 65, "close restores brightness from pair drawer");
 
   await handlePointer(ctx, state, "listen", "");
-  assert.equal(state.recording, true);
+  assert.deepEqual(state.mode, { kind: "recording" });
   assert.equal(edge.lastScreen()?.status, "recording");
   await settle();
 });
 
-test("Screen Intercom target selection stops active audio before starting recording", async () => {
+test("opening Intercom or tapping Listen while speaking stops active audio cleanly", async () => {
   const { ctx, state, edge } = harness();
-  state.drawer = "intercom";
-  state.speaking = true;
-  state.audio = "ambient";
-  state.audioStreamId = 9;
+  state.mode = { kind: "speaking", streamId: 9, audio: "ambient", caption: "Rain · 5m" };
+
+  await handlePointer(ctx, state, "intercom", "intercom");
+  assert.deepEqual(edge.stopAudios, ["vocat-1"]);
+  assert.deepEqual(state.mode, { kind: "drawer", drawer: "intercom", returnTo: "", page: 0 });
 
   await handlePointer(ctx, state, "intercom-mint", "intercom-mint");
-
-  assert.deepEqual(edge.stopAudios, ["vocat-1"]);
-  assert.equal(state.speaking, false);
-  assert.equal(state.audio, undefined);
-  assert.equal(state.audioStreamId, undefined);
-  assert.equal(state.recording, true);
-  assert.equal(state.intercomTarget, "mint");
+  assert.deepEqual(state.mode, { kind: "recording", intercomTarget: "mint" });
   assert.deepEqual(edge.recStarts, ["vocat-1"]);
+
+  state.mode = { kind: "speaking", streamId: 10, audio: "intercom", caption: "From Leo" };
+  edge.stopAudios.length = 0;
+  await handlePointer(ctx, state, "listen", "");
+  assert.deepEqual(edge.stopAudios, ["vocat-1"]);
+  assert.deepEqual(state.mode, { kind: "recording" });
 });

@@ -465,11 +465,11 @@ export class Brain {
     plugins.push(
       toolPlugin({
         db: this.#db,
-        library: this.#library,
-        timers: this.#timers,
+        ...(this.#library === undefined ? {} : { library: this.#library }),
+        ...(this.#timers === undefined ? {} : { timers: this.#timers }),
         gate: this.#gate,
-        emit: options.onEmit,
-        audio: options.audio,
+        ...(options.onEmit === undefined ? {} : { emit: options.onEmit }),
+        ...(options.audio === undefined ? {} : { audio: options.audio }),
         companionFor: (sessionID) => this.companionFor(sessionID)?.id,
         setCompanion: (sessionID, companion) => this.setCompanion(sessionID, companion),
         ...(options.terminalForCompanion === undefined ? {} : { terminalForCompanion: options.terminalForCompanion }),

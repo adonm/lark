@@ -231,6 +231,7 @@ export type VADFactory = () => VAD;
 export interface EdgeApi {
   on<K extends EdgeEventName>(name: K, listener: (event: EdgeEventMap[K]) => void): () => void;
   health(): EdgeHealth;
+  nextStreamId(): number;
   render(terminalId: string, screen: Screen, full?: boolean): void;
   speakStart(terminalId: string, streamId: number, voice: string): void;
   speakChunk(terminalId: string, streamId: number, text: string): void;

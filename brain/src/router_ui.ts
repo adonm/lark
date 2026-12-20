@@ -5,11 +5,12 @@ import type { ScreenItem } from "./edge/types.ts";
 import { DEFAULT_VOICE, VOICE_CATALOG } from "./edge/voices.ts";
 import type { Companion } from "./db.ts";
 import {
-  abortTerminal,
   formatRemaining,
   sortedActiveTimers,
   statusOf,
+  transitionMode,
   type BaseRouterContext,
+  type DrawerName,
   type LiveStatus,
   type TerminalState,
 } from "./router_internal.ts";
@@ -51,8 +52,15 @@ export async function renderHome(
   if (companion === undefined) return;
   // Speaking keeps its reply caption; idle shows an active timer countdown pill
   // when no explicit caption overrides it.
-  const text = caption ?? (status === "speaking" ? state.caption : status === "idle" ? timerCountdownPill(ctx, state.companionId) : "");
-  state.caption = text;
+  const speakingCaption = state.mode.kind === "speaking" ? state.mode.caption : "";
+  const text =
+    caption ??
+    (status === "speaking"
+      ? speakingCaption
+      : status === "idle"
+        ? timerCountdownPill(ctx, state.companionId)
+        : "");
+  state.idleCaption = status === "idle" ? text : "";
   const dir = portraitDir(ctx, companion);
   ctx.edge.render(state.id, {
     kind: "home",
@@ -70,7 +78,7 @@ export async function refreshCompanion(ctx: UiContext, companionId: string): Pro
   ctx.clearPortraitCache();
   for (const state of ctx.terminals()) {
     if (state.companionId !== companionId) continue;
-    if (state.drawer === "") await renderHome(ctx, state, statusOf(state));
+    if (state.mode.kind !== "drawer") await renderHome(ctx, state, statusOf(state));
   }
   ctx.notify();
 }
@@ -87,73 +95,62 @@ export async function handlePointer(
   if (hit === "listen") {
     // The edge opens the tap-to-talk capture itself; the brain mirrors the
     // recording state so Cancel/Send appear.
-    state.recording = true;
-    state.drawer = "";
-    state.drawerReturn = undefined;
-    state.intercomTarget = undefined;
+    transitionMode(ctx, state, { kind: "recording" }, "rec_ended");
     await renderHome(ctx, state, "recording");
     ctx.edge.chime(state.id, "tap");
     ctx.notify();
     return;
   }
   if (hit === "stop") {
-    abortTerminal(state, "stopped");
-    state.busy = false;
-    state.speaking = false;
-    state.recording = false;
-    state.audio = undefined;
-    state.audioStreamId = undefined;
-    state.reply = undefined;
-    ctx.edge.stopAudio(state.id);
+    const wasSpeaking = state.mode.kind === "speaking";
+    delete state.reply;
+    transitionMode(ctx, state, { kind: "idle" }, "stopped");
+    if (!wasSpeaking) ctx.edge.stopAudio(state.id);
     await renderHome(ctx, state, "idle");
     ctx.notify();
     return;
   }
   if (hit === "menu" || (hit === "menu-open" && value === "menu")) {
-    state.drawer = "menu";
-    state.drawerReturn = undefined;
-    state.page = 0;
+    transitionMode(ctx, state, { kind: "drawer", drawer: "menu", page: 0 });
     await renderDrawer(ctx, state);
     return;
   }
   if (hit === "intercom" || (hit === "menu-open" && value === "intercom")) {
-    const fromHome = state.drawer === "";
-    state.drawer = "intercom";
-    state.drawerReturn = fromHome ? "" : "menu";
-    state.page = 0;
+    const fromHome = state.mode.kind !== "drawer";
+    transitionMode(ctx, state, {
+      kind: "drawer",
+      drawer: "intercom",
+      returnTo: fromHome ? "" : "menu",
+      page: 0,
+    });
     await renderDrawer(ctx, state);
     return;
   }
   if (hit === "menu-back" || hit === "pair-close" || hit === "close") {
-    if (state.drawer === "") return;
-    if (state.drawer === "pair") ctx.edge.power(state.id, state.previousBrightness);
-    if (state.drawer === "menu" || (state.drawer === "intercom" && state.drawerReturn === "")) {
-      state.drawer = "";
-      state.drawerReturn = undefined;
-      await renderHome(ctx, state, statusOf(state));
+    if (state.mode.kind !== "drawer") return;
+    const { drawer, returnTo } = state.mode;
+    if (drawer === "menu" || (drawer === "intercom" && returnTo === "")) {
+      transitionMode(ctx, state, { kind: "idle" });
+      await renderHome(ctx, state, "idle");
       return;
     }
-    if (state.drawer === "detail") {
-      state.drawer = state.drawerReturn ?? "memories";
-      state.drawerReturn = undefined;
-      state.page = 0;
-    } else {
-      state.drawer = "menu";
-      state.drawerReturn = undefined;
-      state.page = 0;
-    }
+    const nextDrawer: DrawerName =
+      drawer === "detail"
+        ? (returnTo !== undefined && returnTo !== "" ? returnTo : "memories")
+        : "menu";
+    transitionMode(ctx, state, { kind: "drawer", drawer: nextDrawer, page: 0 });
     await renderDrawer(ctx, state);
     return;
   }
   if (hit === "menu-prev" || hit === "menu-next" || hit === "menu-page") {
+    if (state.mode.kind !== "drawer") return;
     const parsed = value === "" ? Number.NaN : Number.parseInt(value, 10);
-    if (Number.isFinite(parsed)) {
-      state.page = Math.max(0, parsed);
-    } else if (hit === "menu-next") {
-      state.page = state.page + 1;
-    } else {
-      state.page = Math.max(0, state.page - 1);
-    }
+    const nextPage = Number.isFinite(parsed)
+      ? Math.max(0, parsed)
+      : hit === "menu-next"
+        ? state.mode.page + 1
+        : Math.max(0, state.mode.page - 1);
+    state.mode = { ...state.mode, page: nextPage };
     await renderDrawer(ctx, state);
     return;
   }
@@ -170,7 +167,7 @@ export async function handlePointer(
   }
 
   // Intercom target selection: 1 tap starts recording immediately for that room or all rooms.
-  if (state.drawer === "intercom") {
+  if (state.mode.kind === "drawer" && state.mode.drawer === "intercom") {
     const raw = value !== "" ? value : hit;
     if (raw === "intercom-all" || raw === "all" || raw.startsWith("intercom-")) {
       const target = raw === "intercom-all" || raw === "all" ? "all" : raw.slice("intercom-".length);
@@ -181,13 +178,7 @@ export async function handlePointer(
         targetLabel = dest.ownerName.trim() !== "" ? dest.ownerName.trim() : dest.name;
       }
       ctx.edge.stopAudio(state.id);
-      state.speaking = false;
-      state.audio = undefined;
-      state.audioStreamId = undefined;
-      state.intercomTarget = target;
-      state.drawer = "";
-      state.drawerReturn = undefined;
-      state.recording = true;
+      transitionMode(ctx, state, { kind: "recording", intercomTarget: target });
       ctx.edge.startRec(state.id);
       ctx.edge.chime(state.id, "tap");
       await renderHome(ctx, state, "recording", `To ${targetLabel}…`);
@@ -196,7 +187,7 @@ export async function handlePointer(
     }
   }
 
-  if (hit === "voice-set" || state.drawer === "voice") {
+  if (hit === "voice-set" || (state.mode.kind === "drawer" && state.mode.drawer === "voice")) {
     const raw = value !== "" ? value : hit;
     const voiceId = raw.startsWith("voice-") ? raw.slice("voice-".length) : raw;
     if (VOICES.some((voice) => voice.id === voiceId)) {
@@ -206,7 +197,7 @@ export async function handlePointer(
     }
   }
 
-  if (state.drawer === "volume" || hit.startsWith("volume")) {
+  if ((state.mode.kind === "drawer" && state.mode.drawer === "volume") || hit.startsWith("volume")) {
     await renderVolume(ctx, state, ctx.db.getTerminalVolume(state.id));
     return;
   }
@@ -221,32 +212,35 @@ export async function handlePointer(
     actionValue === "unpair" ||
     actionValue === "stats"
   ) {
-    const prev = state.drawer;
-    state.drawer = actionValue;
-    state.drawerReturn = actionValue === "intercom" && prev === "" ? "" : "menu";
-    state.page = 0;
+    const fromHome = state.mode.kind !== "drawer";
+    transitionMode(ctx, state, {
+      kind: "drawer",
+      drawer: actionValue,
+      returnTo: actionValue === "intercom" && fromHome ? "" : "menu",
+      page: 0,
+    });
     await renderDrawer(ctx, state);
     return;
   }
 
-  if (state.drawer === "unpair" && (hit.startsWith("unpair-") || value !== "")) {
+  if (state.mode.kind === "drawer" && state.mode.drawer === "unpair" && (hit.startsWith("unpair-") || value !== "")) {
     const raw = value !== "" ? value : hit;
     const contactId = Number.parseInt(raw.replace(/^unpair-/, ""), 10);
     if (Number.isFinite(contactId)) await unpair(ctx, state, contactId);
     return;
   }
-  if (state.drawer === "memories") {
+  if (state.mode.kind === "drawer" && state.mode.drawer === "memories") {
     const memId = hit.startsWith("memory-") ? hit : value;
     if (memId.startsWith("memory-")) {
-      state.drawer = "detail";
-      state.drawerReturn = "memories";
+      transitionMode(ctx, state, { kind: "drawer", drawer: "detail", returnTo: "memories", page: 0 });
       await renderDetail(ctx, state, memId);
       return;
     }
   }
   if (actionValue === "companion" || actionValue === "dismiss" || actionValue === "close-card") {
-    state.drawer = "";
-    state.drawerReturn = undefined;
+    if (state.mode.kind === "drawer") {
+      transitionMode(ctx, state, { kind: "idle" });
+    }
     await renderHome(ctx, state, statusOf(state));
   }
 }
@@ -278,20 +272,22 @@ function intercomItems(ctx: UiContext, senderCompanionId: string): ScreenItem[] 
 }
 
 export async function renderDrawer(ctx: UiContext, state: TerminalState): Promise<void> {
+  if (state.mode.kind !== "drawer") return;
   const companion = ctx.db.getCompanion(state.companionId);
   if (companion === undefined) return;
   const dir = portraitDir(ctx, companion);
   const asset = dir === undefined ? {} : { asset_dir: dir };
-  switch (state.drawer) {
+  const { drawer, page } = state.mode;
+  switch (drawer) {
     case "menu":
-      ctx.edge.render(state.id, { kind: "menu", ...asset, page: state.page });
+      ctx.edge.render(state.id, { kind: "menu", ...asset, page });
       return;
     case "intercom":
       ctx.edge.render(state.id, {
         kind: "list",
         ...asset,
         title: "Intercom",
-        page: state.page,
+        page,
         items: intercomItems(ctx, companion.id),
       });
       return;
@@ -305,7 +301,7 @@ export async function renderDrawer(ctx: UiContext, state: TerminalState): Promis
       ctx.edge.render(state.id, {
         kind: "stats",
         ...asset,
-        page: state.page,
+        page,
         items: statsItems(ctx, state),
       });
       return;
@@ -317,23 +313,26 @@ export async function renderDrawer(ctx: UiContext, state: TerminalState): Promis
       ctx.edge.power(state.id, 100);
       try {
         const invite = await ctx.dc.pairInvite(companion.id);
+        if (state.mode.kind !== "drawer" || state.mode.drawer !== "pair") return;
         ctx.edge.render(state.id, {
           kind: "pair_qr",
           companion_name: companion.name,
           invite,
         });
       } catch (error) {
+        if (state.mode.kind !== "drawer" || state.mode.drawer !== "pair") return;
         await renderDetail(ctx, state, "pair", "Pairing unavailable", errMessage(error));
       }
       return;
     }
     case "unpair": {
       const contacts = ctx.dc === undefined ? [] : await ctx.dc.listPairedContacts(companion.id);
+      if (state.mode.kind !== "drawer" || state.mode.drawer !== "unpair") return;
       ctx.edge.render(state.id, {
         kind: "list",
         ...asset,
         title: "Unpair",
-        page: state.page,
+        page,
         items: contacts.map((contact) => ({
           id: `unpair-${contact.id}`,
           label: contact.name,
@@ -348,13 +347,13 @@ export async function renderDrawer(ctx: UiContext, state: TerminalState): Promis
         kind: "list",
         ...asset,
         title: "Memories",
-        page: state.page,
+        page,
         items: memories(ctx, companion.id),
       });
       return;
-    default:
-      state.drawer = "menu";
-      ctx.edge.render(state.id, { kind: "menu", ...asset, page: 0 });
+    case "detail":
+      await renderDetail(ctx, state, "detail");
+      return;
   }
 }
 
@@ -366,7 +365,7 @@ export async function renderVolume(ctx: UiContext, state: TerminalState, level: 
     kind: "volume",
     ...(dir === undefined ? {} : { asset_dir: dir }),
     level,
-    page: state.page,
+    page: state.mode.kind === "drawer" ? state.mode.page : 0,
   });
 }
 
@@ -377,7 +376,7 @@ export async function renderVoice(ctx: UiContext, state: TerminalState): Promise
     kind: "voice",
     ...(dir === undefined ? {} : { asset_dir: dir }),
     current: companion?.voice === "" ? DEFAULT_VOICE : companion?.voice ?? DEFAULT_VOICE,
-    page: state.page,
+    page: state.mode.kind === "drawer" ? state.mode.page : 0,
     voices: VOICES.map((voice) => ({ id: voice.id, label: voice.name })),
   });
 }
@@ -464,8 +463,9 @@ async function unpair(ctx: UiContext, state: TerminalState, contactId: number): 
   } catch (error) {
     ctx.log(`unpair: ${errMessage(error)}`);
   }
-  state.drawer = "unpair";
-  await renderDrawer(ctx, state);
+  if (state.mode.kind === "drawer" && state.mode.drawer === "unpair") {
+    await renderDrawer(ctx, state);
+  }
 }
 
 export async function setVoice(
@@ -479,7 +479,7 @@ export async function setVoice(
   for (const state of ctx.terminals()) {
     if (state.companionId !== companionId) continue;
     if (preview) ctx.edge.previewVoice(state.id, voiceId);
-    if (state.drawer === "voice") await renderVoice(ctx, state);
+    if (state.mode.kind === "drawer" && state.mode.drawer === "voice") await renderVoice(ctx, state);
   }
   ctx.notify();
 }

@@ -70,6 +70,13 @@ class YieldingEdge implements EdgeApi {
     };
   }
 
+  nextStreamId(): number {
+    let next = (this.#streamSeq + 1) & 0x7fff_ffff;
+    if (next === 0) next = 1;
+    this.#streamSeq = next;
+    return next;
+  }
+
   render(terminalId: string, screen: Screen): void {
     const list = this.screens.get(terminalId) ?? [];
     list.push(screen);
@@ -95,15 +102,15 @@ class YieldingEdge implements EdgeApi {
   cancelRec(_terminalId: string): void {}
 
   metronome(_terminalId: string, _spec: MetronomeSpec, streamId?: number): number {
-    return streamId ?? ++this.#streamSeq;
+    return streamId ?? this.nextStreamId();
   }
 
   playTune(_terminalId: string, _notes: TuneNote[], _tempo: number, _style: "hum" | "chime" | "pluck", streamId?: number): number {
-    return streamId ?? ++this.#streamSeq;
+    return streamId ?? this.nextStreamId();
   }
 
   ambient(_terminalId: string, _spec: AmbientSpec, streamId?: number): number {
-    return streamId ?? ++this.#streamSeq;
+    return streamId ?? this.nextStreamId();
   }
 
   captureStart(terminalId: string, _captureId: string, outPath: string, _seconds: number): void {
@@ -392,7 +399,7 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
         }
         case "tap": {
           const t1Before = app.router.onlineTerminals().find((t) => t.id === "t1");
-          const wasHome = action.terminalId === "t1" && action.action === "menu-back" && t1Before?.drawer === "";
+          const wasHome = action.terminalId === "t1" && action.action === "menu-back" && t1Before?.mode.kind !== "drawer";
           app.edge.emit("pointer.action", {
             terminal_id: action.terminalId,
             action: action.action,
@@ -400,7 +407,7 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
           });
           await yieldMicrotasks(4);
           const t1After = app.router.onlineTerminals().find((t) => t.id === "t1");
-          if (wasHome && t1After?.drawer === "menu") app.homeBackOpenedMenu = true;
+          if (wasHome && t1After?.mode.kind === "drawer" && t1After.mode.drawer === "menu") app.homeBackOpenedMenu = true;
           return { ok: true };
         }
         case "playback_done": {
@@ -497,7 +504,10 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
         }
         case "commit_then_cancel_during_render": {
           const t1 = app.router.onlineTerminals().find((t) => t.id === "t1");
-          if (t1 === undefined || t1.busy) return { skipped: true };
+          const t1Busy =
+            t1?.mode.kind === "thinking" ||
+            (t1?.mode.kind === "speaking" && t1.mode.turn !== undefined);
+          if (t1 === undefined || t1Busy) return { skipped: true };
           const tag = `CANCEL_ME_${app.nextToken++}`;
           app.edge.emit("turn.commit", {
             terminal_id: "t1",
@@ -517,14 +527,17 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
           const p = app.router.audioMetronome("cake", 100, 4, 10);
           await yieldMicrotasks(3);
           const t1 = app.router.onlineTerminals().find((t) => t.id === "t1");
-          const wasMetronome = t1?.audio === "metronome" && t1.speaking;
-          const staleId = (t1?.audioStreamId ?? 1) + 999;
+          const wasMetronome = t1?.mode.kind === "speaking" && t1.mode.audio === "metronome";
+          const staleId = (t1?.mode.kind === "speaking" ? t1.mode.streamId : 1) + 999;
           app.edge.emit("playback.done", { terminal_id: "t1", stream_id: staleId, aborted: false, underruns_delta: 0 });
-          if (wasMetronome && (t1?.audio !== "metronome" || !t1.speaking)) {
+          if (wasMetronome && (t1?.mode.kind !== "speaking" || t1.mode.audio !== "metronome")) {
             app.metronomeWipedByStaleDone = true;
           }
           await p;
-          return { audio: t1?.audio, speaking: t1?.speaking };
+          return {
+            audio: t1?.mode.kind === "speaking" ? t1.mode.audio : undefined,
+            speaking: t1?.mode.kind === "speaking",
+          };
         }
         case "drain": {
           for (let round = 0; round < 4; round++) {
@@ -565,12 +578,15 @@ const asyncHost = host<AsyncApp, AsyncAction, Record<string, unknown>, AsyncSnap
       mossExists: app.db.getCompanion("moss") !== undefined,
       portraitBusyCake: app.portraits.busy("cake"),
       portraitBusyMoss: app.portraits.busy("moss"),
-      t1Drawer: t1?.drawer ?? "",
-      t2Drawer: t2?.drawer ?? "",
-      t1Audio: t1?.audio,
-      t1StreamId: t1?.audioStreamId,
-      t1Speaking: t1?.speaking ?? false,
-      t1Busy: t1?.busy ?? false,
+      t1Drawer: t1?.mode.kind === "drawer" ? t1.mode.drawer : "",
+      t2Drawer: t2?.mode.kind === "drawer" ? t2.mode.drawer : "",
+      t1Audio: t1?.mode.kind === "speaking" ? t1.mode.audio : undefined,
+      t1StreamId:
+        t1?.mode.kind === "speaking" || t1?.mode.kind === "thinking" ? t1.mode.streamId : undefined,
+      t1Speaking: t1?.mode.kind === "speaking",
+      t1Busy:
+        t1?.mode.kind === "thinking" ||
+        (t1?.mode.kind === "speaking" && t1.mode.turn !== undefined),
       captureState: app.captures.status("cake").state,
       activeCaptureOutPath: app.edge.activeCaptures.get("t1"),
       lastT1ScreenKind: t1Screens.at(-1)?.kind,

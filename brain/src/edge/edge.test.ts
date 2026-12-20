@@ -1526,26 +1526,39 @@ describe("Playback: 1-ahead prefetch, pacing, HTTP TTS cancel, deferred TTS behi
         await events.waitFor("terminal.connected");
 
         // 1. Start a tune; speakStart arrives while tune owns the channel.
-        // Edge-allocated stream IDs live in disjoint namespace 0x80000001..0xffffffff.
-        const tuneId = edge.playTune(
-          "vocat-defer",
-          [
-            { note: "C4", beats: 1 },
-            { note: "D4", beats: 1 },
-          ],
-          120,
-          "hum",
+        // Edge owns one strictly positive monotonic stream ID sequence (1..0x7fffffff)
+        // shared across edge.nextStreamId() and internal tune/filler/preview streams.
+        const seenIds = new Set<number>();
+        const recordStreamId = (id: number, prev: number): number => {
+          assert.ok(id >= 1 && id <= 0x7fff_ffff, `expected positive streamId in 1..0x7fffffff, got ${id}`);
+          assert.ok(id > prev, `expected monotonic streamId > ${prev}, got ${id}`);
+          assert.equal(seenIds.has(id), false, `duplicate streamId ${id}`);
+          seenIds.add(id);
+          return id;
+        };
+
+        const tuneId = recordStreamId(
+          edge.playTune(
+            "vocat-defer",
+            [
+              { note: "C4", beats: 1 },
+              { note: "D4", beats: 1 },
+            ],
+            120,
+            "hum",
+          ),
+          0,
         );
-        assert.ok(tuneId >= 0x8000_0001 && tuneId <= 0xffff_ffff, `expected disjoint edge streamId, got 0x${tuneId.toString(16)}`);
 
         const tuneStart = decodeTTSCtrl((await board.waitForType(MsgType.TTSCtrl)).payload);
         assert.equal(tuneStart.op, TTSOp.Start);
         assert.equal(tuneStart.audioId, tuneId);
         await board.waitForType(MsgType.TTSPCM);
 
-        edge.speakStart("vocat-defer", 77, "juniper");
-        edge.speakChunk("vocat-defer", 77, "Short reply.");
-        edge.speakEnd("vocat-defer", 77);
+        const speechId1 = recordStreamId(edge.nextStreamId(), tuneId);
+        edge.speakStart("vocat-defer", speechId1, "juniper");
+        edge.speakChunk("vocat-defer", speechId1, "Short reply.");
+        edge.speakEnd("vocat-defer", speechId1);
 
         // Only tune traffic reaches wire until tune ends!
         while (true) {
@@ -1558,51 +1571,55 @@ describe("Playback: 1-ahead prefetch, pacing, HTTP TTS cancel, deferred TTS behi
         }
         await board.expectQuiet(120);
 
-        // Board acks tune -> deferred speech 77 promotes immediately!
+        // Board acks tune -> deferred speech promotes immediately!
         board.sendTTSAck(tuneId, false);
         const speechStart = decodeTTSCtrl((await board.waitForType(MsgType.TTSCtrl)).payload);
         assert.equal(speechStart.op, TTSOp.Start);
-        assert.equal(speechStart.audioId, 77);
+        assert.equal(speechStart.audioId, speechId1);
         await board.waitForType(MsgType.TTSPCM);
         const speechEnd = decodeTTSCtrl((await board.waitForType(MsgType.TTSCtrl)).payload);
         assert.equal(speechEnd.op, TTSOp.End);
-        assert.equal(speechEnd.audioId, 77);
+        assert.equal(speechEnd.audioId, speechId1);
 
         // Tune's playback.done is held until deferred speech is acked.
         await sleep(100);
         assert.equal(events.count("playback.done"), 0);
 
-        board.sendTTSAck(77, false);
+        board.sendTTSAck(speechId1, false);
         const done1 = await events.waitFor("playback.done");
         const done2 = await events.waitFor("playback.done");
         assert.equal(done1.stream_id, tuneId);
         assert.equal(done1.aborted, false);
-        assert.equal(done2.stream_id, 77);
+        assert.equal(done2.stream_id, speechId1);
         assert.equal(done2.aborted, false);
 
         // 2. stopAudio while tune active + speech deferred drops deferred speech cleanly.
-        const tune2 = edge.playTune(
-          "vocat-defer",
-          [
-            { note: "C4", beats: 1 },
-            { note: "E4", beats: 1 },
-            { note: "G4", beats: 1 },
-          ],
-          120,
-          "chime",
+        const tune2 = recordStreamId(
+          edge.playTune(
+            "vocat-defer",
+            [
+              { note: "C4", beats: 1 },
+              { note: "E4", beats: 1 },
+              { note: "G4", beats: 1 },
+            ],
+            120,
+            "chime",
+          ),
+          speechId1,
         );
         await board.waitForType(MsgType.TTSCtrl);
         await board.waitForType(MsgType.TTSPCM);
-        edge.speakStart("vocat-defer", 91, "juniper");
-        edge.speakChunk("vocat-defer", 91, "Must not play.");
-        edge.speakEnd("vocat-defer", 91);
+        const speechId2 = recordStreamId(edge.nextStreamId(), tune2);
+        edge.speakStart("vocat-defer", speechId2, "juniper");
+        edge.speakChunk("vocat-defer", speechId2, "Must not play.");
+        edge.speakEnd("vocat-defer", speechId2);
 
         edge.stopAudio("vocat-defer");
         while (true) {
           const env = await board.nextEnvelope(3000);
           if (env.type === MsgType.TTSPCM) continue;
           const ctrl = decodeTTSCtrl(env.payload);
-          assert.notEqual(ctrl.audioId, 91, "cancelled deferred speech reached wire");
+          assert.notEqual(ctrl.audioId, speechId2, "cancelled deferred speech reached wire");
           if (ctrl.op === TTSOp.Stop && ctrl.audioId === tune2) break;
         }
         const stopDone = await events.waitFor("playback.done");
@@ -1620,12 +1637,12 @@ describe("Playback: 1-ahead prefetch, pacing, HTTP TTS cancel, deferred TTS behi
         );
 
         // 4. Pinned filler caches on first play and reuses clipCache on second play;
-        // internal filler/preview stream IDs stay in the disjoint >= 0x80000001 namespace.
+        // internal filler/preview stream IDs share the single monotonic counter with zero collisions.
         const callsBeforeFiller = edge.clipCache.size;
         edge.filler("vocat-defer", "juniper");
         const fStart1 = decodeTTSCtrl((await board.waitForType(MsgType.TTSCtrl)).payload);
         assert.equal(fStart1.op, TTSOp.Start);
-        assert.ok(fStart1.audioId >= 0x8000_0001 && fStart1.audioId <= 0xffff_ffff);
+        recordStreamId(fStart1.audioId, speechId2);
         await board.waitForType(MsgType.TTSPCM);
         const fEnd1 = decodeTTSCtrl((await board.waitForType(MsgType.TTSCtrl)).payload);
         assert.equal(fEnd1.op, TTSOp.End);
@@ -1638,7 +1655,7 @@ describe("Playback: 1-ahead prefetch, pacing, HTTP TTS cancel, deferred TTS behi
         edge.filler("vocat-defer", "juniper");
         const fStart2 = decodeTTSCtrl((await board.waitForType(MsgType.TTSCtrl)).payload);
         assert.equal(fStart2.op, TTSOp.Start);
-        assert.ok(fStart2.audioId > fStart1.audioId && fStart2.audioId <= 0xffff_ffff);
+        recordStreamId(fStart2.audioId, fStart1.audioId);
         await board.waitForType(MsgType.TTSPCM);
         const fEnd2 = decodeTTSCtrl((await board.waitForType(MsgType.TTSCtrl)).payload);
         assert.equal(fEnd2.op, TTSOp.End);
@@ -1650,7 +1667,7 @@ describe("Playback: 1-ahead prefetch, pacing, HTTP TTS cancel, deferred TTS behi
         edge.previewVoice("vocat-defer", "juniper");
         const fStart3 = decodeTTSCtrl((await board.waitForType(MsgType.TTSCtrl)).payload);
         assert.equal(fStart3.op, TTSOp.Start);
-        assert.ok(fStart3.audioId > fStart2.audioId && fStart3.audioId <= 0xffff_ffff);
+        recordStreamId(fStart3.audioId, fStart2.audioId);
         await board.waitForType(MsgType.TTSPCM);
         const fEnd3 = decodeTTSCtrl((await board.waitForType(MsgType.TTSCtrl)).payload);
         assert.equal(fEnd3.op, TTSOp.End);
@@ -1658,6 +1675,9 @@ describe("Playback: 1-ahead prefetch, pacing, HTTP TTS cancel, deferred TTS behi
         const fDone3 = await events.waitFor("playback.done");
         assert.equal(fDone3.stream_id, fStart3.audioId);
         assert.equal(fDone3.aborted, false);
+
+        // Next caller-requested streamId advances past internal filler/preview streams with zero collision.
+        recordStreamId(edge.nextStreamId(), fStart3.audioId);
       } finally {
         board.close();
       }

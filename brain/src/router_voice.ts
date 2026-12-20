@@ -13,9 +13,10 @@ import type { DcPeerTurn } from "./deltachat.ts";
 import type { TurnBrain } from "./router.ts";
 import {
   NOT_CAUGHT_LINE,
-  abortTerminal,
+  clearSpeculation,
   formatRemaining,
   sortedActiveTimers,
+  transitionMode,
   type BaseRouterContext,
   type LiveStatus,
   type TerminalState,
@@ -117,11 +118,18 @@ export function resolveCompanionTarget(
   return pickBestCompanion(firstWordMatches, options);
 }
 
-function clearDrawer(ctx: Pick<VoiceContext, "edge">, state: TerminalState): void {
-  if (state.drawer === "") return;
-  if (state.drawer === "pair") ctx.edge.power(state.id, state.previousBrightness);
-  state.drawer = "";
-  state.drawerReturn = undefined;
+function canSpeculate(state: TerminalState): boolean {
+  return (
+    state.mode.kind === "idle" ||
+    (state.mode.kind === "recording" && state.mode.intercomTarget === undefined)
+  );
+}
+
+function isTurnActive(state: TerminalState): boolean {
+  return (
+    state.mode.kind === "thinking" ||
+    (state.mode.kind === "speaking" && state.mode.turn !== undefined)
+  );
 }
 
 function knownIntercomTargets(db: Pick<LarkDb, "listCompanions">): string[] {
@@ -328,26 +336,23 @@ export async function deliverIntercom(
   for (const state of recipients) {
     if (seenTerminals.has(state.id)) continue;
     seenTerminals.add(state.id);
-    if (state.recording) continue;
+    if (state.mode.kind === "recording") continue;
 
     const targetCompanion = ctx.db.getCompanion(state.companionId);
     const voiceId = targetCompanion?.voice === "" ? DEFAULT_VOICE : targetCompanion?.voice ?? DEFAULT_VOICE;
     const streamId = ctx.nextStream();
 
-    ctx.edge.stopAudio(state.id);
-    clearDrawer(ctx, state);
+    const wasSpeaking = state.mode.kind === "speaking";
+    transitionMode(ctx, state, { kind: "speaking", streamId, audio: "intercom", caption });
+    if (!wasSpeaking) ctx.edge.stopAudio(state.id);
     const stream = new SpeechStream(ctx.edge, state.id, voiceId, streamId);
-    state.audio = "intercom";
-    state.audioStreamId = streamId;
-    state.speaking = true;
-    state.caption = caption;
     ctx.notify();
 
     stream.push(spoken);
     await stream.end();
-    if (state.audioStreamId === streamId && state.speaking) {
+    if (state.mode.kind === "speaking" && state.mode.streamId === streamId) {
       ctx.edge.chime(state.id, "intercom");
-      await ctx.renderHome(state, "speaking", state.caption);
+      await ctx.renderHome(state, "speaking", state.mode.caption);
     }
 
     const ts = ctx.now();
@@ -388,11 +393,11 @@ export async function speculate(ctx: VoiceContext, event: TurnSpeculateEvent): P
   // a session; only the newest may start after the await.
   const seq = ++state.specSeq;
   const transcript = event.transcript.trim();
-  if (state.busy || state.intercomTarget !== undefined || transcript === "") return;
+  if (!canSpeculate(state) || transcript === "") return;
   const companion = ctx.db.getCompanion(state.companionId);
   if (companion === undefined) return;
   const sessionID = await sessionFor(ctx, state.companionId);
-  if (state.specSeq !== seq || state.busy || state.intercomTarget !== undefined || ctx.closed()) return;
+  if (state.specSeq !== seq || !canSpeculate(state) || ctx.closed()) return;
   state.speculation?.handle.abort();
   const capture = new DeltaCapture();
   const text = formatTurnPrompt(ctx, {
@@ -457,33 +462,31 @@ async function finishIntercomTurn(
 
 export async function commit(ctx: VoiceContext, event: TurnCommitEvent): Promise<void> {
   const state = ctx.terminal(event.terminal_id);
-  if (state === undefined || ctx.closed() || state.busy) return;
+  if (state === undefined || ctx.closed() || isTurnActive(state)) return;
   // A commit supersedes every speculation that has not started yet.
   state.specSeq++;
   const companion = ctx.db.getCompanion(state.companionId);
   if (companion === undefined) return;
-  state.recording = false;
-  ctx.notify();
 
+  const intercomTarget =
+    state.mode.kind === "recording" ? state.mode.intercomTarget : undefined;
   const transcript = event.transcript.trim();
 
   // Entry 1: 1-tap Screen Intercom — skip OpenCode completely.
-  if (state.intercomTarget !== undefined) {
-    const target = state.intercomTarget;
-    state.intercomTarget = undefined;
-    const speculation = state.speculation;
-    state.speculation = undefined;
-    speculation?.handle.abort();
+  if (intercomTarget !== undefined) {
+    transitionMode(ctx, state, { kind: "idle" }, "rec_ended");
+    ctx.notify();
     if (transcript === "" || /^\[silent\]$/i.test(transcript)) {
       await ctx.renderHome(state, "idle");
       ctx.notify();
       return;
     }
-    await finishIntercomTurn(ctx, state, companion, target, transcript);
+    await finishIntercomTurn(ctx, state, companion, intercomTarget, transcript);
     return;
   }
 
   if (transcript === "" || /^\[silent\]$/i.test(transcript)) {
+    transitionMode(ctx, state, { kind: "idle" }, "rec_ended");
     await ctx.renderHome(state, "idle");
     ctx.notify();
     return;
@@ -510,9 +513,9 @@ export async function commit(ctx: VoiceContext, event: TurnCommitEvent): Promise
       }
     }
     if (fast !== undefined) {
-      const speculation = state.speculation;
-      state.speculation = undefined;
-      speculation?.handle.abort();
+      const wasSpeaking = state.mode.kind === "speaking";
+      transitionMode(ctx, state, { kind: "idle" }, "rec_ended");
+      ctx.notify();
       if (fast.kind === "intercom") {
         ctx.log(`turn.fastpath companion=${state.companionId} kind=intercom target=${fast.target}`);
         await finishIntercomTurn(ctx, state, companion, fast.target, fast.message);
@@ -569,7 +572,7 @@ export async function commit(ctx: VoiceContext, event: TurnCommitEvent): Promise
           replyText = "I'm awake.";
           break;
         case "stop":
-          ctx.edge.stopAudio(state.id);
+          if (!wasSpeaking) ctx.edge.stopAudio(state.id);
           await ctx.renderHome(state, "idle");
           ctx.notify();
           return;
@@ -593,15 +596,14 @@ export async function commit(ctx: VoiceContext, event: TurnCommitEvent): Promise
       : {}),
   });
 
-  const controller = new AbortController();
-  state.busy = true;
-  state.turn = controller;
-  ctx.notify();
-
   const speculation = state.speculation;
-  state.speculation = undefined;
+  delete state.speculation;
   const matching = speculation !== undefined && speculation.transcript === transcript;
   if (speculation !== undefined && !matching) speculation.handle.abort();
+
+  const controller = new AbortController();
+  transitionMode(ctx, state, { kind: "thinking", turn: controller }, "rec_ended");
+  ctx.notify();
 
   let streamId = 0;
   let speech: SpeechStream | undefined;
@@ -617,7 +619,9 @@ export async function commit(ctx: VoiceContext, event: TurnCommitEvent): Promise
     streamId = ctx.nextStream();
     speech = new SpeechStream(ctx.edge, state.id, voiceId, streamId);
     let capture = matching ? speculation.stream : new DeltaCapture();
-    state.audioStreamId = streamId;
+    if (state.mode.kind === "thinking" && state.mode.turn === controller) {
+      state.mode = { kind: "thinking", turn: controller, streamId };
+    }
     if (matching) speculation.handle.promote();
     // Both paths stream through the same sentence splitter: promotion flushes
     // the speculative text already produced, a fresh turn forwards live deltas.
@@ -631,7 +635,9 @@ export async function commit(ctx: VoiceContext, event: TurnCommitEvent): Promise
       streamId = ctx.nextStream();
       speech = new SpeechStream(ctx.edge, state.id, voiceId, streamId);
       capture = new DeltaCapture();
-      state.audioStreamId = streamId;
+      if (state.mode.kind === "thinking" && state.mode.turn === controller) {
+        state.mode = { kind: "thinking", turn: controller, streamId };
+      }
       capture.commit(speech);
     };
     const freshTurn = async (): Promise<string> => {
@@ -682,8 +688,7 @@ export async function commit(ctx: VoiceContext, event: TurnCommitEvent): Promise
     }
 
     if (controller.signal.aborted || ctx.closed()) {
-      if (speech.started) ctx.edge.stopAudio(state.id);
-      if (state.audioStreamId === streamId) state.audioStreamId = undefined;
+      if (speech.started && state.mode.kind !== "speaking") ctx.edge.stopAudio(state.id);
       return;
     }
 
@@ -701,15 +706,19 @@ export async function commit(ctx: VoiceContext, event: TurnCommitEvent): Promise
       spoken = NOT_CAUGHT_LINE;
       capture.push(NOT_CAUGHT_LINE);
     }
-    if (spoken !== "") {
-      state.caption = spoken.slice(0, 120);
-      state.speaking = true;
+    const caption = spoken.slice(0, 120);
+    if (spoken !== "" && state.mode.kind === "thinking" && state.mode.turn === controller) {
+      transitionMode(
+        ctx,
+        state,
+        { kind: "speaking", streamId, caption, turn: controller },
+        "turn_complete",
+      );
       ctx.notify();
     }
     await speech.end();
     if (controller.signal.aborted || ctx.closed()) {
-      if (speech.started) ctx.edge.stopAudio(state.id);
-      if (state.audioStreamId === streamId) state.audioStreamId = undefined;
+      if (speech.started && state.mode.kind !== "speaking") ctx.edge.stopAudio(state.id);
       return;
     }
     const userTs = ctx.now();
@@ -722,8 +731,9 @@ export async function commit(ctx: VoiceContext, event: TurnCommitEvent): Promise
       tsMs: userTs,
     });
     if (spoken === "") {
-      if (state.audioStreamId === streamId) state.audioStreamId = undefined;
-      state.speaking = false;
+      if (state.mode.kind === "thinking" && state.mode.turn === controller) {
+        transitionMode(ctx, state, { kind: "idle" }, "turn_complete");
+      }
       await ctx.renderHome(state, "idle");
       ctx.notify();
       return;
@@ -739,20 +749,33 @@ export async function commit(ctx: VoiceContext, event: TurnCommitEvent): Promise
       tsMs: replyTs,
     });
     // Only render "speaking" if playback.done has not already settled this stream.
-    if (state.audioStreamId === streamId && state.speaking) {
-      await ctx.renderHome(state, "speaking", state.caption);
+    if (state.mode.kind === "speaking" && state.mode.streamId === streamId) {
+      await ctx.renderHome(state, "speaking", state.mode.caption);
     }
 
     if (state.reply !== undefined && ctx.now() <= state.reply.armedUntil) {
       await routeReply(ctx, state, full);
-      state.reply = undefined;
+      delete state.reply;
     } else if (state.reply !== undefined && state.reply.announceStreamId === undefined && ctx.now() > state.reply.armedUntil) {
-      state.reply = undefined;
+      delete state.reply;
     }
   } finally {
-    if (state.turn === controller) {
-      state.turn = undefined;
-      state.busy = false;
+    if (state.mode.kind === "speaking" && state.mode.turn === controller) {
+      transitionMode(
+        ctx,
+        state,
+        {
+          kind: "speaking",
+          streamId: state.mode.streamId,
+          ...(state.mode.audio === undefined ? {} : { audio: state.mode.audio }),
+          caption: state.mode.caption,
+        },
+        "turn_complete",
+      );
+      ctx.notify();
+    } else if (state.mode.kind === "thinking" && state.mode.turn === controller) {
+      transitionMode(ctx, state, { kind: "idle" }, "turn_complete");
+      if (!ctx.closed()) await ctx.renderHome(state, "idle");
       ctx.notify();
     }
   }
@@ -781,24 +804,35 @@ async function routeReply(ctx: VoiceContext, state: TerminalState, text: string)
 export async function playbackDone(ctx: VoiceContext, event: PlaybackDoneEvent): Promise<void> {
   const state = ctx.terminal(event.terminal_id);
   if (state === undefined) return;
-  // A replaced metronome/tune/speech stream must not settle the newer one.
-  if (state.audioStreamId !== undefined && event.stream_id !== state.audioStreamId) return;
-  state.audio = undefined;
-  state.audioStreamId = undefined;
-  state.speaking = false;
+  if (event.aborted && state.mode.kind === "thinking" && state.mode.streamId === event.stream_id) {
+    delete state.reply;
+    transitionMode(ctx, state, { kind: "idle" }, "playback_done");
+    await ctx.renderHome(state, "idle");
+    ctx.notify();
+    return;
+  }
+  // Only settle the active speaking stream; stale/replaced stream IDs and non-speaking modes are ignored.
+  if (state.mode.kind !== "speaking" || state.mode.streamId !== event.stream_id) return;
   if (event.aborted) {
-    state.busy = false;
-    state.reply = undefined;
+    delete state.reply;
+    transitionMode(ctx, state, { kind: "idle" }, "playback_done");
     await ctx.renderHome(state, "idle");
     ctx.notify();
     return;
   }
   if (state.reply !== undefined && state.reply.announceStreamId !== undefined && state.reply.announceStreamId === event.stream_id) {
-    state.reply.announceStreamId = undefined;
+    delete state.reply.announceStreamId;
     state.reply.armedUntil = ctx.now() + REPLY_CONTEXT_MS;
   } else if (state.reply !== undefined && state.reply.announceStreamId === undefined && ctx.now() > state.reply.armedUntil) {
-    state.reply = undefined;
+    delete state.reply;
   }
+  if (state.mode.turn !== undefined) {
+    // Turn is still finishing; retain thinking with its controller until finally settles to idle.
+    transitionMode(ctx, state, { kind: "thinking", turn: state.mode.turn }, "playback_done");
+    ctx.notify();
+    return;
+  }
+  transitionMode(ctx, state, { kind: "idle" }, "playback_done");
   await ctx.renderHome(state, "idle");
   ctx.notify();
 }
@@ -806,9 +840,7 @@ export async function playbackDone(ctx: VoiceContext, event: PlaybackDoneEvent):
 export async function notCaught(ctx: VoiceContext, terminalId: string): Promise<void> {
   const state = ctx.terminal(terminalId);
   if (state === undefined || ctx.closed()) return;
-  abortTerminal(state, "not_caught");
-  state.busy = false;
-  state.recording = false;
+  transitionMode(ctx, state, { kind: "idle" }, "rec_ended");
   ctx.notify();
   await speakPhrase(ctx, terminalId, NOT_CAUGHT_LINE);
 }
@@ -819,17 +851,11 @@ export async function cancel(ctx: VoiceContext, terminalId: string, reason: stri
   // "speech" only aborts a mid-pause speculation when the speaker resumes;
   // keep the recording screen active until the utterance commits or ends.
   if (reason === "speech") {
-    state.specSeq++;
-    state.speculation?.handle.abort(new Error(reason));
-    state.speculation = undefined;
+    clearSpeculation(state, reason);
     return;
   }
-  abortTerminal(state, reason);
-  state.busy = false;
-  state.speaking = false;
-  state.recording = false;
-  state.audioStreamId = undefined;
-  state.reply = undefined;
+  delete state.reply;
+  transitionMode(ctx, state, { kind: "idle" }, "rec_ended");
   await ctx.renderHome(state, "idle");
   ctx.notify();
 }
@@ -848,18 +874,19 @@ async function startAudio(
   start: (streamId: number) => number,
   onStarted?: () => void,
 ): Promise<number> {
-  ctx.edge.stopAudio(state.id);
   const streamId = ctx.nextStream();
-  state.audio = kind;
-  state.audioStreamId = streamId;
-  state.speaking = true;
-  state.recording = false;
-  clearDrawer(ctx, state);
-  state.intercomTarget = undefined;
+  const wasSpeaking = state.mode.kind === "speaking";
+  transitionMode(ctx, state, { kind: "speaking", streamId, audio: kind, caption });
+  if (!wasSpeaking) ctx.edge.stopAudio(state.id);
   await ctx.renderHome(state, "speaking", caption);
+  if (state.mode.kind !== "speaking" || state.mode.streamId !== streamId) {
+    return streamId;
+  }
   const assigned = start(streamId);
-  if (state.audioStreamId === streamId) {
-    state.audioStreamId = assigned;
+  if (state.mode.kind === "speaking" && state.mode.streamId === streamId) {
+    if (assigned !== streamId) {
+      state.mode = { ...state.mode, streamId: assigned };
+    }
     onStarted?.();
   } else {
     ctx.edge.stopAudio(state.id);
@@ -935,12 +962,10 @@ export async function broadcast(
 
 export async function audioStop(ctx: VoiceContext, companionId: string): Promise<Record<string, unknown>> {
   const state = audioTerminal(ctx, companionId);
-  const stopped = state.audio !== undefined;
-  state.audio = undefined;
-  state.audioStreamId = undefined;
-  state.recording = false;
-  state.speaking = false;
-  ctx.edge.stopAudio(state.id);
+  const wasSpeaking = state.mode.kind === "speaking";
+  const stopped = state.mode.kind === "speaking" && state.mode.audio !== undefined;
+  transitionMode(ctx, state, { kind: "idle" }, "stopped");
+  if (!wasSpeaking) ctx.edge.stopAudio(state.id);
   await ctx.renderHome(state, "idle", "");
   ctx.notify();
   return { terminal_id: state.id, stopped };
@@ -979,23 +1004,21 @@ export async function speakPhrase(
 ): Promise<number | undefined> {
   const state = ctx.terminal(terminalId);
   if (state === undefined) return undefined;
-  clearDrawer(ctx, state);
   const companion = ctx.db.getCompanion(state.companionId);
   const streamId = explicitStreamId ?? ctx.nextStream();
+  const caption = sanitizeSpeech(text).slice(0, 120);
+  transitionMode(ctx, state, { kind: "speaking", streamId, caption });
   const stream = new SpeechStream(
     ctx.edge,
     terminalId,
     companion?.voice === "" ? DEFAULT_VOICE : companion?.voice ?? DEFAULT_VOICE,
     streamId,
   );
-  state.audioStreamId = streamId;
-  state.speaking = true;
-  state.caption = sanitizeSpeech(text).slice(0, 120);
   ctx.notify();
   stream.push(text);
   await stream.end();
-  if (state.audioStreamId === streamId && state.speaking) {
-    await ctx.renderHome(state, "speaking", state.caption);
+  if (state.mode.kind === "speaking" && state.mode.streamId === streamId) {
+    await ctx.renderHome(state, "speaking", state.mode.caption);
   }
   return streamId;
 }

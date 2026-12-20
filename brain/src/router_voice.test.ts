@@ -56,12 +56,8 @@ function harness(): {
     id: "vocat-1",
     companionId: "greg",
     info: { terminal_id: "vocat-1", board: "esp-vocat", firmware: "0.24.0", width: 360, height: 360, shape: "round", ip: "", reconnects: 0 },
-    recording: false,
-    page: 0,
-    drawer: "",
-    busy: false,
-    speaking: false,
-    caption: "",
+    mode: { kind: "idle" },
+    idleCaption: "",
     previousBrightness: 85,
     specSeq: 0,
   };
@@ -69,16 +65,11 @@ function harness(): {
     id: "vocat-2",
     companionId: "mint",
     info: { terminal_id: "vocat-2", board: "esp-vocat", firmware: "0.24.0", width: 360, height: 360, shape: "round", ip: "", reconnects: 0 },
-    recording: false,
-    page: 0,
-    drawer: "",
-    busy: false,
-    speaking: false,
-    caption: "",
+    mode: { kind: "idle" },
+    idleCaption: "",
     previousBrightness: 85,
     specSeq: 0,
   };
-  let stream = 0;
   const all = [state, mintState];
   const ctx: VoiceContext = {
     db,
@@ -93,10 +84,10 @@ function harness(): {
     notify: () => undefined,
     closed: () => false,
     renderHome: async (target, status, caption) => {
-      target.caption = caption ?? "";
-      edge.render(target.id, { kind: "home", status, caption });
+      target.idleCaption = status === "idle" ? (caption ?? "") : "";
+      edge.render(target.id, { kind: "home", status, ...(caption === undefined ? {} : { caption }) });
     },
-    nextStream: () => ++stream,
+    nextStream: () => edge.nextStreamId(),
   };
   return { ctx, state, mintState, edge, brain, db, now };
 }
@@ -107,16 +98,15 @@ test("speculation ignores blank, busy and screen-intercom turns and replaces the
   await speculate(h.ctx, { ...base, transcript: "   " });
   assert.equal(h.brain.speculated.length, 0);
 
-  h.state.busy = true;
+  h.state.mode = { kind: "thinking", turn: new AbortController() };
   await speculate(h.ctx, { ...base, transcript: "hello" });
   assert.equal(h.brain.speculated.length, 0);
 
-  h.state.busy = false;
-  h.state.intercomTarget = "mint";
+  h.state.mode = { kind: "recording", intercomTarget: "mint" };
   await speculate(h.ctx, { ...base, transcript: "dinner is ready" });
   assert.equal(h.brain.speculated.length, 0);
 
-  h.state.intercomTarget = undefined;
+  h.state.mode = { kind: "recording" };
   await speculate(h.ctx, { ...base, transcript: " first guess " });
   assert.equal(h.brain.speculated.length, 1);
   assert.equal(h.state.speculation?.transcript, "first guess");
@@ -131,8 +121,7 @@ test("speculation ignores blank, busy and screen-intercom turns and replaces the
 test("Entry 1 screen intercom delivers zero-LLM TTS in target Phonon voice and confirms on sender", async () => {
   const h = harness();
   h.db.patchCompanion("greg", { ownerName: "Sam" });
-  h.state.intercomTarget = "mint";
-  h.state.recording = true;
+  h.state.mode = { kind: "recording", intercomTarget: "mint" };
 
   await commit(h.ctx, {
     terminal_id: "vocat-1",
@@ -143,7 +132,7 @@ test("Entry 1 screen intercom delivers zero-LLM TTS in target Phonon voice and c
   });
 
   assert.equal(h.brain.inputs.length, 0, "intercom must make zero LLM calls");
-  assert.equal(h.state.intercomTarget, undefined);
+  assert.equal(h.state.mode.kind, "speaking");
   assert.ok(h.edge.chimes.some((c) => c.terminalId === "vocat-2" && c.kind === "intercom"));
   const targetStart = h.edge.starts.find((s) => s.terminalId === "vocat-2");
   assert.equal(targetStart?.voice, "sterling", "uses target companion's Phonon voice");
@@ -235,15 +224,13 @@ test("deliverIntercom excludes sender when fromCompanionId is set and includes a
 
 test("playback.done ignores stale streams and clears on the live one", async () => {
   const h = harness();
-  h.state.audio = "tune";
-  h.state.audioStreamId = 7;
-  h.state.speaking = true;
+  h.state.mode = { kind: "speaking", streamId: 7, audio: "tune", caption: "Tune · hum" };
   await playbackDone(h.ctx, { terminal_id: "vocat-1", stream_id: 3, aborted: false, underruns_delta: 0 });
-  assert.equal(h.state.audio, "tune", "a replaced stream must not end the tune");
+  assert.equal(h.state.mode.kind, "speaking", "a replaced stream must not end the tune");
+  assert.equal(h.state.mode.audio, "tune", "a replaced stream must not end the tune");
 
   await playbackDone(h.ctx, { terminal_id: "vocat-1", stream_id: 7, aborted: false, underruns_delta: 0 });
-  assert.equal(h.state.audio, undefined);
-  assert.equal(h.state.speaking, false);
+  assert.deepEqual(h.state.mode, { kind: "idle" });
   assert.equal(h.edge.lastScreen("vocat-1")?.status, "idle");
 });
 
@@ -251,13 +238,12 @@ test("cancel aborts in-flight speculation and turn work", async () => {
   const h = harness();
   await speculate(h.ctx, { terminal_id: "vocat-1", seq: 1, transcript: "guess", speech_at_ms: 0 });
   const controller = new AbortController();
-  h.state.turn = controller;
-  h.state.busy = true;
+  h.state.mode = { kind: "thinking", turn: controller };
   await cancel(h.ctx, "vocat-1", "user stopped");
   assert.equal(h.brain.aborted.length, 1);
   assert.ok(h.brain.aborted[0]?.includes("guess"));
   assert.equal(controller.signal.aborted, true);
-  assert.equal(h.state.busy, false);
+  assert.deepEqual(h.state.mode, { kind: "idle" });
   assert.equal(h.edge.lastScreen("vocat-1")?.status, "idle");
 });
 
@@ -292,7 +278,8 @@ test("an empty matched speculation falls back to a fresh turn", async () => {
   await commit(h.ctx, event);
   assert.equal(h.brain.inputs.length, 2, "the turn was dropped instead of retried");
   assert.ok(h.brain.inputs.at(-1)?.text.includes("what is it"));
-  assert.equal(h.state.caption, "Recovered.");
+  assert.equal(h.state.mode.kind, "speaking");
+  assert.equal(h.state.mode.caption, "Recovered.");
   assert.ok(h.edge.spoken.some((line) => line.text.includes("Recovered")));
 });
 
@@ -304,7 +291,8 @@ test("a failed matched speculation falls back to a fresh turn", async () => {
   h.brain.nextTurn("Recovered after failure.");
   await commit(h.ctx, event);
   assert.equal(h.brain.inputs.length, 2);
-  assert.equal(h.state.caption, "Recovered after failure.");
+  assert.equal(h.state.mode.kind, "speaking");
+  assert.equal(h.state.mode.caption, "Recovered after failure.");
 });
 
 test("an empty reply says it was not caught instead of staying silent", async () => {
@@ -317,7 +305,8 @@ test("an empty reply says it was not caught instead of staying silent", async ()
     speech_at_ms: 0,
     audio_ms: 500,
   });
-  assert.equal(h.state.caption, NOT_CAUGHT_LINE);
+  assert.equal(h.state.mode.kind, "speaking");
+  assert.equal(h.state.mode.caption, NOT_CAUGHT_LINE);
   assert.ok(h.edge.spoken.some((line) => line.text.includes(NOT_CAUGHT_LINE)));
 });
 
@@ -451,17 +440,17 @@ test("a wake-agent timer runs an event turn and falls back to its line", async (
 
 test("cancel with reason=speech aborts speculation without clearing recording", async () => {
   const h = harness();
-  h.state.recording = true;
+  h.state.mode = { kind: "recording" };
   h.brain.nextTurn("Half guess.", ["Half guess."]);
   await speculate(h.ctx, { terminal_id: "vocat-1", seq: 4, transcript: "half", speech_at_ms: 0 });
   await cancel(h.ctx, "vocat-1", "speech");
   assert.equal(h.brain.aborted.length, 1);
   assert.ok(h.brain.aborted[0]?.includes("half"));
-  assert.equal(h.state.recording, true);
+  assert.deepEqual(h.state.mode, { kind: "recording" });
   assert.equal(h.edge.lastScreen("vocat-1"), undefined);
 
   await cancel(h.ctx, "vocat-1", "noise");
-  assert.equal(h.state.recording, false);
+  assert.deepEqual(h.state.mode, { kind: "idle" });
   assert.equal(h.edge.lastScreen("vocat-1")?.status, "idle");
 });
 
@@ -500,7 +489,7 @@ test("Delta Chat reply context arms only for the announcement and clears after o
 
   await playbackDone(h.ctx, {
     terminal_id: "vocat-1",
-    stream_id: h.state.audioStreamId ?? 99,
+    stream_id: h.state.mode.kind === "speaking" ? h.state.mode.streamId : 99,
     aborted: false,
     underruns_delta: 0,
   });
@@ -516,9 +505,9 @@ test("Delta Chat reply context arms only for the announcement and clears after o
 
 test("notCaught aborts speculation, clears intercomTarget and recording, and speaks recovery line", async () => {
   const h = harness();
-  h.state.recording = true;
+  h.state.mode = { kind: "recording" };
   await speculate(h.ctx, { terminal_id: "vocat-1", seq: 1, transcript: "half guess", speech_at_ms: 0 });
-  h.state.intercomTarget = "mint";
+  h.state.mode = { kind: "recording", intercomTarget: "mint" };
   let notified = 0;
   h.ctx.notify = () => { notified++; };
 
@@ -526,8 +515,7 @@ test("notCaught aborts speculation, clears intercomTarget and recording, and spe
 
   assert.equal(h.brain.aborted.length, 1);
   assert.equal(h.state.speculation, undefined);
-  assert.equal(h.state.intercomTarget, undefined);
-  assert.equal(h.state.recording, false);
+  assert.equal(h.state.mode.kind, "speaking");
   assert.ok(notified >= 1);
   assert.ok(h.edge.spoken.some((s) => s.text.includes(NOT_CAUGHT_LINE)));
 });
@@ -535,7 +523,7 @@ test("notCaught aborts speculation, clears intercomTarget and recording, and spe
 test("deliverIntercom skips recording targets, stops prior audio, clears drawers, and chimes after speakStart", async () => {
   const h = harness();
   // Skip actively recording target cleanly so count stays 0.
-  h.mintState.recording = true;
+  h.mintState.mode = { kind: "recording" };
   const skipped = await deliverIntercom(h.ctx, {
     fromLabel: "Sam",
     fromCompanionId: "greg",
@@ -548,9 +536,7 @@ test("deliverIntercom skips recording targets, stops prior audio, clears drawers
   assert.equal(h.edge.starts.length, 0);
 
   // Ready target in pair drawer: stopAudio -> clear drawer + restore brightness -> speakStart -> chime("intercom").
-  h.mintState.recording = false;
-  h.mintState.drawer = "pair";
-  h.mintState.drawerReturn = "menu";
+  h.mintState.mode = { kind: "drawer", drawer: "pair", returnTo: "menu", page: 0 };
   h.mintState.previousBrightness = 55;
   const order: string[] = [];
   const origStop = h.edge.stopAudio.bind(h.edge);
@@ -567,18 +553,15 @@ test("deliverIntercom skips recording targets, stops prior audio, clears drawers
     message: "Dinner is ready",
   });
   assert.equal(ok.count, 1);
-  assert.equal(h.mintState.drawer, "");
-  assert.equal(h.mintState.drawerReturn, undefined);
+  assert.equal(h.mintState.mode.kind, "speaking");
   assert.equal(h.edge.powers.at(-1)?.brightness, 55);
   assert.deepEqual(order, ["stop:vocat-2", "start:vocat-2", "chime:vocat-2:intercom"]);
 
   // speakPhrase also clears an open pair drawer and restores brightness.
-  h.state.drawer = "pair";
-  h.state.drawerReturn = "menu";
+  h.state.mode = { kind: "drawer", drawer: "pair", returnTo: "menu", page: 0 };
   h.state.previousBrightness = 42;
   await speakPhrase(h.ctx, "vocat-1", "Hello.");
-  assert.equal(h.state.drawer, "");
-  assert.equal(h.state.drawerReturn, undefined);
+  assert.equal(h.state.mode.kind, "speaking");
   assert.equal(h.edge.powers.at(-1)?.brightness, 42);
 });
 

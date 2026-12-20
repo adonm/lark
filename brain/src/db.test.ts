@@ -229,6 +229,7 @@ test("messages page by (ts_ms, id) cursor", () => {
   const second = db.listMessages({ companionId: "cake", limit: 2, cursor: first.nextCursor });
   assert.deepEqual(second.messages.map((m) => m.id), ["m3", "m4"]);
   assert.equal(second.hasMore, true);
+  assert.ok(second.nextCursor !== undefined);
 
   const third = db.listMessages({ companionId: "cake", limit: 2, cursor: second.nextCursor });
   assert.deepEqual(third.messages.map((m) => m.id), ["m1", "m2"]);

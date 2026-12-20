@@ -233,9 +233,7 @@ const voiceHost = host<App, Act, Record<string, unknown>, Snap>({
     }
   },
   observe: (app) => {
-    const diag = app.router.diagnostics() as {
-      terminals: Array<{ busy: boolean; speaking: boolean; recording: boolean; drawer: string }>;
-    };
+    const diag = app.router.diagnostics();
     const term = diag.terminals[0];
     const msgs = app.db.listMessages({ companionId: "greg", limit: 100 }).messages;
     const voiceMsgs = msgs.filter((m) => m.source === "voice");

@@ -12,6 +12,26 @@ export const NOT_CAUGHT_LINE = "I didn't catch that.";
 
 export type LiveStatus = "idle" | "recording" | "thinking" | "speaking";
 
+export type DrawerName =
+  | "menu"
+  | "intercom"
+  | "memories"
+  | "voice"
+  | "volume"
+  | "pair"
+  | "unpair"
+  | "stats"
+  | "detail";
+
+export type AudioKind = "metronome" | "tune" | "ambient" | "intercom";
+
+export type TerminalMode =
+  | { kind: "idle" }
+  | { kind: "drawer"; drawer: DrawerName; returnTo?: DrawerName | ""; page: number }
+  | { kind: "recording"; intercomTarget?: string }
+  | { kind: "thinking"; turn: AbortController; streamId?: number }
+  | { kind: "speaking"; streamId: number; audio?: AudioKind; caption: string; turn?: AbortController };
+
 export interface BaseRouterContext {
   db: LarkDb;
   edge: EdgeApi;
@@ -39,40 +59,121 @@ export interface TerminalState {
   companionId: string;
   info: TerminalConnectedEvent;
   telemetry?: TerminalTelemetryEvent;
-  recording: boolean;
-  page: number;
-  drawer: string;
-  /** Drawer to return to on Back when it differs from the default menu parent. */
-  drawerReturn?: string;
-  /** When set, the active recording delivers a zero-LLM intercom to this target ("all" or companion id). */
-  intercomTarget?: string;
-  busy: boolean;
-  speaking: boolean;
-  caption: string;
-  audio?: "metronome" | "tune" | "ambient" | "intercom";
-  audioStreamId?: number;
+  mode: TerminalMode;
+  /** Last rendered idle timer countdown pill caption (for diffing periodic ticks). */
+  idleCaption: string;
   reply?: ReplyContext;
   previousBrightness: number;
   speculation?: { transcript: string; stream: DeltaCapture; handle: SpeculationHandle };
-  turn?: AbortController;
   /** Bumped by every speculate/commit/cancel/disconnect; stale guesses stop. */
   specSeq: number;
 }
 
-export function statusOf(state: Pick<TerminalState, "speaking" | "busy" | "recording">): LiveStatus {
-  if (state.speaking) return "speaking";
-  if (state.busy) return "thinking";
-  if (state.recording) return "recording";
-  return "idle";
+export function statusOf(state: Pick<TerminalState, "mode">): LiveStatus {
+  switch (state.mode.kind) {
+    case "idle":
+    case "drawer":
+      return "idle";
+    case "recording":
+      return "recording";
+    case "thinking":
+      return "thinking";
+    case "speaking":
+      return "speaking";
+  }
+}
+
+export function clearSpeculation(state: TerminalState, reason?: string): void {
+  state.specSeq++;
+  if (state.speculation !== undefined) {
+    state.speculation.handle.abort(reason === undefined ? undefined : new Error(reason));
+    delete state.speculation;
+  }
+}
+
+/**
+ * Single transition gate for `state.mode`. Automatically performs all outgoing
+ * cleanup (pair brightness restore, audio stop, turn abort, speculation/capture
+ * cancellation) whenever a terminal leaves its prior mode.
+ */
+export function transitionMode(
+  ctx: Pick<BaseRouterContext, "edge">,
+  state: TerminalState,
+  next: TerminalMode,
+  reason?: string,
+): void {
+  const prev = state.mode;
+
+  // 1. Leaving the pairing QR drawer restores prior panel brightness.
+  if (
+    prev.kind === "drawer" &&
+    prev.drawer === "pair" &&
+    !(next.kind === "drawer" && next.drawer === "pair") &&
+    reason !== "disconnect"
+  ) {
+    ctx.edge.power(state.id, state.previousBrightness);
+  }
+
+  // 2. Leaving an active audio stream stops hardware playback unless continuing
+  //    the same stream, playback already finished on hardware, or disconnecting.
+  if (prev.kind === "speaking") {
+    const sameStream =
+      (next.kind === "speaking" || next.kind === "thinking") &&
+      next.streamId !== undefined &&
+      next.streamId === prev.streamId;
+    if (!sameStream && reason !== "playback_done" && reason !== "disconnect") {
+      ctx.edge.stopAudio(state.id);
+    }
+  } else if (prev.kind === "thinking" && prev.streamId !== undefined) {
+    const sameStream =
+      (next.kind === "speaking" || next.kind === "thinking") &&
+      next.streamId !== undefined &&
+      next.streamId === prev.streamId;
+    if (
+      !sameStream &&
+      reason !== "playback_done" &&
+      reason !== "turn_complete" &&
+      reason !== "disconnect"
+    ) {
+      ctx.edge.stopAudio(state.id);
+    }
+  }
+
+  // 3. Leaving a mode that owns an active turn aborts it unless the next mode
+  //    retains the same controller or the turn just completed normally.
+  const prevTurn =
+    prev.kind === "thinking" || prev.kind === "speaking" ? prev.turn : undefined;
+  const nextTurn =
+    next.kind === "thinking" || next.kind === "speaking" ? next.turn : undefined;
+  if (prevTurn !== undefined && prevTurn !== nextTurn && reason !== "turn_complete") {
+    prevTurn.abort();
+  }
+
+  // 4. Leaving recording (or entering any non-thinking mode) cancels in-flight
+  //    speculation and stops hardware mic capture unless capture already ended.
+  if (next.kind !== "thinking") {
+    clearSpeculation(state, reason);
+  }
+  if (
+    prev.kind === "recording" &&
+    next.kind !== "thinking" &&
+    next.kind !== "recording" &&
+    reason !== "rec_ended" &&
+    reason !== "disconnect"
+  ) {
+    ctx.edge.cancelRec(state.id);
+  }
+
+  state.mode = next;
 }
 
 export function abortTerminal(state: TerminalState, reason?: string): void {
-  state.specSeq++;
-  state.speculation?.handle.abort(reason === undefined ? undefined : new Error(reason));
-  state.speculation = undefined;
-  state.turn?.abort();
-  state.turn = undefined;
-  state.intercomTarget = undefined;
+  clearSpeculation(state, reason);
+  if (state.mode.kind === "thinking" || state.mode.kind === "speaking") {
+    state.mode.turn?.abort();
+  }
+  state.mode = { kind: "idle" };
+  delete state.reply;
 }
 
 export interface ActiveTimer {

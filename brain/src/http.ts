@@ -7,7 +7,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { extname, join, normalize, sep } from "node:path";
 import type { LarkDb, Terminal } from "./db.ts";
 import type { EdgeApi } from "./edge/types.ts";
-import { DEFAULT_VOICE, type Router } from "./router.ts";
+import { DEFAULT_VOICE, type DiagnosticsSnapshot, type Router } from "./router.ts";
 import { planLibrary } from "./library.ts";
 import { errMessage, slugify } from "./util.ts";
 import { CAPTURE_DEFAULT_SECONDS, type CaptureStore } from "./capture.ts";
@@ -202,8 +202,9 @@ export async function startHttp(options: HttpOptions): Promise<RunningHttp> {
   async function handleAdmin(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
     const method = req.method ?? "GET";
     if (path === "/api/diagnostics" && method === "GET") {
+      const diagnostics: DiagnosticsSnapshot = router.diagnostics();
       sendJson(res, 200, {
-        ...router.diagnostics(),
+        ...diagnostics,
         deltachat: options.dc === undefined ? { ready: false } : await options.dc.reconcile().catch(() => ({ ready: false })),
       });
       return;

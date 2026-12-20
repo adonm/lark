@@ -66,6 +66,7 @@ timeit python phase_python
 timeit c-host phase_c_host
 timeit hygiene phase_hygiene
 timeit diagrams phase_diagrams
+timeit tear phase_tear
 
 phase_remote_ui() {
     # Headless-Chromium DOM tests for the remote page. Dev-only and slower

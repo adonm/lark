@@ -111,6 +111,54 @@ static void pbt_audio_mix_sample(void)
     }
 }
 
+static void pbt_audio_tts_id_matches(void)
+{
+    static const uint32_t edge_ids[] = {
+        0u, 1u, 2u, 3u, 0xffu, 0x100u, 0xffffu, 0x10000u,
+        0x7ffffffeu, 0x7fffffffu, 0x80000000u, 0x80000001u, 0x80000002u,
+        0xfffffffeu, 0xffffffffu,
+    };
+    const size_t n_edge = sizeof(edge_ids) / sizeof(edge_ids[0]);
+    for (size_t i = 0; i < n_edge; ++i) {
+        for (size_t j = 0; j < n_edge; ++j) {
+            uint32_t active = edge_ids[i];
+            uint32_t incoming = edge_ids[j];
+            assert(!audio_tts_id_matches(false, active, incoming));
+            bool want = (incoming == 0u || incoming == active);
+            assert(audio_tts_id_matches(true, active, incoming) == want);
+        }
+    }
+
+    for (int trial = 0; trial < 10000; ++trial) {
+        uint32_t active = rng_u32();
+        uint32_t incoming = rng_u32();
+
+        // Closed stream always rejects, even wildcard 0 and exact active_id.
+        assert(!audio_tts_id_matches(false, active, 0u));
+        assert(!audio_tts_id_matches(false, active, active));
+        assert(!audio_tts_id_matches(false, active, incoming));
+
+        // Open stream always accepts wildcard 0 and exact active_id.
+        assert(audio_tts_id_matches(true, active, 0u));
+        assert(audio_tts_id_matches(true, active, active));
+        assert(audio_tts_id_matches(true, active, incoming) == (incoming == 0u || incoming == active));
+
+        // High-bit toggle, neighbor IDs, and single-bit flips must be rejected whenever non-zero != active.
+        uint32_t probes[4] = {
+            active ^ 0x80000000u,
+            active + 1u,
+            active - 1u,
+            active ^ (1u << (rng_u32() & 31u)),
+        };
+        for (size_t k = 0; k < 4; ++k) {
+            uint32_t p = probes[k];
+            bool expect = (p == 0u || p == active);
+            assert(audio_tts_id_matches(true, active, p) == expect);
+            assert(!audio_tts_id_matches(false, active, p));
+        }
+    }
+}
+
 static void pbt_net_logic(void)
 {
     for (int trial = 0; trial < 1000; ++trial) {
@@ -1539,10 +1587,332 @@ static void pbt_debug_parse_and_wake_gate(void)
     }
 }
 
+typedef struct {
+    uint32_t seq;
+    frame_rect_t rect;
+    bool full_screen;
+} pbt_disp_pkt_t;
+
+static size_t pbt_disp_pkt_live = 0;
+static size_t pbt_disp_pkt_freed_in_op = 0;
+
+static void pbt_disp_pkt_free(void *ptr)
+{
+    assert(ptr != NULL);
+    assert(pbt_disp_pkt_live > 0);
+    --pbt_disp_pkt_live;
+    ++pbt_disp_pkt_freed_in_op;
+    free(ptr);
+}
+
+static pbt_disp_pkt_t *pbt_disp_pkt_alloc(uint32_t seq, bool full_screen)
+{
+    pbt_disp_pkt_t *p = malloc(sizeof(*p));
+    assert(p != NULL);
+    p->seq = seq;
+    p->full_screen = full_screen;
+    if (full_screen) {
+        p->rect = (frame_rect_t){ 0, 0, FRAME_WIDTH, FRAME_HEIGHT, (uint16_t)seq };
+    } else {
+        uint16_t w = (uint16_t)(1u + (rng_u32() % (FRAME_WIDTH - 1u)));
+        uint16_t h = (uint16_t)(1u + (rng_u32() % (FRAME_HEIGHT - 1u)));
+        uint16_t x = (uint16_t)(rng_u32() % (FRAME_WIDTH - w + 1u));
+        uint16_t y = (uint16_t)(rng_u32() % (FRAME_HEIGHT - h + 1u));
+        p->rect = (frame_rect_t){ x, y, w, h, (uint16_t)seq };
+    }
+    ++pbt_disp_pkt_live;
+    return p;
+}
+
+static void pbt_display_pkt_queue(void)
+{
+    pbt_disp_pkt_live = 0;
+    pbt_disp_pkt_freed_in_op = 0;
+
+    // NULL-safety checks.
+    display_pkt_queue_clear(NULL, pbt_disp_pkt_free);
+    assert(display_pkt_queue_pop(NULL) == NULL);
+    {
+        display_pkt_queue_t q0 = { 0 };
+        pbt_disp_pkt_t *dummy = pbt_disp_pkt_alloc(1u, false);
+        assert(!display_pkt_queue_push(NULL, dummy, false, pbt_disp_pkt_free));
+        assert(!display_pkt_queue_push(&q0, NULL, false, pbt_disp_pkt_free));
+        assert(!display_pkt_queue_push(&q0, NULL, true, pbt_disp_pkt_free));
+        pbt_disp_pkt_free(dummy);
+        assert(pbt_disp_pkt_live == 0);
+    }
+
+    for (int trial = 0; trial < 800; ++trial) {
+        display_pkt_queue_t q = { 0 };
+        uint32_t ref_seq[DISPLAY_PKT_QUEUE_CAP] = { 0 };
+        bool ref_full[DISPLAY_PKT_QUEUE_CAP] = { false };
+        size_t ref_count = 0;
+        uint32_t next_seq = 0;
+
+        for (int step = 0; step < 80; ++step) {
+            unsigned op = rng_u32() % 10u;
+            if (op < 4u) {
+                // Push partial dirty rect.
+                pbt_disp_pkt_t *pkt = pbt_disp_pkt_alloc(++next_seq, false);
+                bool is_full = (pkt->rect.x == 0 && pkt->rect.y == 0 &&
+                                pkt->rect.w == FRAME_WIDTH && pkt->rect.h == FRAME_HEIGHT);
+                assert(!is_full);
+                pbt_disp_pkt_freed_in_op = 0;
+                bool ok = display_pkt_queue_push(&q, pkt, is_full, pbt_disp_pkt_free);
+                assert(ok == (ref_count < DISPLAY_PKT_QUEUE_CAP));
+                if (ok) {
+                    assert(pbt_disp_pkt_freed_in_op == 0);
+                    ref_seq[ref_count] = next_seq;
+                    ref_full[ref_count] = false;
+                    ++ref_count;
+                } else {
+                    // Overflow must free the rejected partial without disturbing queued deltas.
+                    assert(pbt_disp_pkt_freed_in_op == 1);
+                }
+            } else if (op < 6u) {
+                // Push full-screen frame (FRAME_WIDTH x FRAME_HEIGHT): supersedes entire queue.
+                pbt_disp_pkt_t *pkt = pbt_disp_pkt_alloc(++next_seq, true);
+                bool is_full = (pkt->rect.x == 0 && pkt->rect.y == 0 &&
+                                pkt->rect.w == FRAME_WIDTH && pkt->rect.h == FRAME_HEIGHT);
+                assert(is_full);
+                size_t prev_count = ref_count;
+                pbt_disp_pkt_freed_in_op = 0;
+                assert(display_pkt_queue_push(&q, pkt, is_full, pbt_disp_pkt_free));
+                assert(pbt_disp_pkt_freed_in_op == prev_count);
+                assert(q.count == 1);
+                ref_seq[0] = next_seq;
+                ref_full[0] = true;
+                ref_count = 1;
+            } else if (op < 9u) {
+                // Pop next FIFO packet.
+                pbt_disp_pkt_t *got = (pbt_disp_pkt_t *)display_pkt_queue_pop(&q);
+                if (ref_count == 0) {
+                    assert(got == NULL);
+                } else {
+                    assert(got != NULL);
+                    assert(got->seq == ref_seq[0] && got->full_screen == ref_full[0]);
+                    if (got->full_screen) {
+                        assert(got->rect.w == FRAME_WIDTH && got->rect.h == FRAME_HEIGHT);
+                    }
+                    for (size_t i = 1; i < ref_count; ++i) {
+                        ref_seq[i - 1] = ref_seq[i];
+                        ref_full[i - 1] = ref_full[i];
+                    }
+                    --ref_count;
+                    pbt_disp_pkt_free(got);
+                }
+            } else {
+                // Clear all queued packets.
+                size_t prev_count = ref_count;
+                pbt_disp_pkt_freed_in_op = 0;
+                display_pkt_queue_clear(&q, pbt_disp_pkt_free);
+                assert(pbt_disp_pkt_freed_in_op == prev_count);
+                assert(q.count == 0 && q.head == 0);
+                ref_count = 0;
+            }
+
+            // Per-step structural, FIFO, and zero-leak conservation invariants.
+            assert(q.count <= DISPLAY_PKT_QUEUE_CAP);
+            assert(q.count == ref_count);
+            assert(pbt_disp_pkt_live == ref_count);
+            for (size_t i = 0; i < q.count; ++i) {
+                pbt_disp_pkt_t *slot = (pbt_disp_pkt_t *)q.slots[(q.head + i) % DISPLAY_PKT_QUEUE_CAP];
+                assert(slot != NULL && slot->seq == ref_seq[i] && slot->full_screen == ref_full[i]);
+            }
+        }
+
+        // End of trial: alternate between FIFO drain and clear, always ending with 0 live allocations.
+        if (trial & 1) {
+            while (ref_count > 0) {
+                pbt_disp_pkt_t *got = (pbt_disp_pkt_t *)display_pkt_queue_pop(&q);
+                assert(got != NULL && got->seq == ref_seq[0] && got->full_screen == ref_full[0]);
+                for (size_t i = 1; i < ref_count; ++i) {
+                    ref_seq[i - 1] = ref_seq[i];
+                    ref_full[i - 1] = ref_full[i];
+                }
+                --ref_count;
+                pbt_disp_pkt_free(got);
+            }
+            assert(display_pkt_queue_pop(&q) == NULL);
+        } else {
+            pbt_disp_pkt_freed_in_op = 0;
+            display_pkt_queue_clear(&q, pbt_disp_pkt_free);
+            assert(pbt_disp_pkt_freed_in_op == ref_count);
+            ref_count = 0;
+        }
+        assert(q.count == 0 && pbt_disp_pkt_live == 0);
+    }
+}
+
+static bool rev_in_list(const uint16_t *list, size_t n, uint16_t rev)
+{
+    for (size_t i = 0; i < n; ++i) {
+        if (list[i] == rev) return true;
+    }
+    return false;
+}
+
+static void pbt_display_state_reconnect_race(void)
+{
+    // NULL-safety checks.
+    {
+        uint16_t shown = 99u;
+        display_state_set_link(NULL, true);
+        assert(!display_state_note_frame(NULL, 1u, 1u));
+        display_blit_plan_t np = display_state_take_blit(NULL);
+        assert(!np.has_rev && np.area.x0 == 0 && np.area.x1 == 0);
+        assert(!display_state_finish_blit(NULL, np, &shown));
+        assert(shown == 99u);
+    }
+
+    for (int trial = 0; trial < 800; ++trial) {
+        display_state_t st = { 0 };
+        uint32_t ref_gen = 0;
+        if (trial % 5 == 0) {
+            // Exercise uint32_t link_gen wraparound near UINT32_MAX.
+            st.link_gen = UINT32_MAX - (rng_u32() % 4u);
+            ref_gen = st.link_gen;
+        }
+        bool ref_linked = false;
+        bool ref_dirty_has_rev = false;
+        uint16_t ref_dirty_rev = 0;
+        bool ref_dirty_nonempty = false;
+
+        uint16_t cur_session_revs[128];
+        size_t cur_session_rev_count = 0;
+
+        uint32_t stale_gens[32];
+        size_t stale_gen_count = 0;
+
+        display_blit_plan_t inflight[16];
+        size_t inflight_count = 0;
+
+        uint16_t shown_rev = 0;
+        uint16_t rev_seq = 0;
+
+        for (int step = 0; step < 80; ++step) {
+            unsigned op = rng_u32() % 10u;
+            if (op < 2u) {
+                // Link disconnect / reconnect transition: bumps link_gen and invalidates prior revs.
+                if (stale_gen_count < sizeof(stale_gens) / sizeof(stale_gens[0])) {
+                    stale_gens[stale_gen_count++] = st.link_gen;
+                } else {
+                    stale_gens[rng_u32() % stale_gen_count] = st.link_gen;
+                }
+                bool connected = (rng_u32() & 1u) != 0;
+                display_state_set_link(&st, connected);
+                ++ref_gen;
+                ref_linked = connected;
+                ref_dirty_has_rev = false;
+                ref_dirty_rev = 0;
+                if (!connected) ref_dirty_nonempty = true;
+                cur_session_rev_count = 0;
+
+                assert(st.link_gen == ref_gen);
+                assert(st.linked == ref_linked);
+                assert(!st.dirty_has_rev && st.dirty_rev == 0);
+                if (!connected) {
+                    assert(st.dirty_bounds.x0 == 0 && st.dirty_bounds.y0 == 0 &&
+                           st.dirty_bounds.x1 == FRAME_WIDTH && st.dirty_bounds.y1 == FRAME_HEIGHT);
+                }
+            } else if (op < 5u) {
+                // Frame note arriving from current link_gen vs stale pre-reconnect or bogus link_gen.
+                uint32_t pkt_gen = st.link_gen;
+                unsigned pick = rng_u32() % 4u;
+                if (pick == 1u && stale_gen_count > 0) {
+                    pkt_gen = stale_gens[rng_u32() % stale_gen_count];
+                } else if (pick == 2u) {
+                    pkt_gen = st.link_gen - 1u;
+                } else if (pick == 3u) {
+                    pkt_gen = st.link_gen + 1u;
+                }
+                uint16_t rev = ++rev_seq; // unique within trial so stale revs never collide with current revs
+                bool ok = display_state_note_frame(&st, pkt_gen, rev);
+                bool want_ok = ref_linked && (pkt_gen == ref_gen);
+                assert(ok == want_ok);
+                if (ok) {
+                    uint16_t w = (uint16_t)(1u + (rng_u32() % FRAME_WIDTH));
+                    uint16_t h = (uint16_t)(1u + (rng_u32() % FRAME_HEIGHT));
+                    uint16_t x = (uint16_t)(rng_u32() % (FRAME_WIDTH - w + 1u));
+                    uint16_t y = (uint16_t)(rng_u32() % (FRAME_HEIGHT - h + 1u));
+                    frame_union(&st.dirty_bounds, (frame_rect_t){ x, y, w, h, rev });
+                    ref_dirty_has_rev = true;
+                    ref_dirty_rev = rev;
+                    ref_dirty_nonempty = true;
+                    assert(cur_session_rev_count < sizeof(cur_session_revs) / sizeof(cur_session_revs[0]));
+                    cur_session_revs[cur_session_rev_count++] = rev;
+                }
+            } else if (op < 7u) {
+                // Take a paint flush plan; either finish it immediately or defer it as in-flight.
+                display_blit_plan_t plan = display_state_take_blit(&st);
+                assert(plan.has_rev == ref_dirty_has_rev);
+                assert(plan.rev == ref_dirty_rev);
+                assert(plan.link_gen == ref_gen);
+                assert(st.dirty_bounds.x0 == 0 && st.dirty_bounds.x1 == 0 &&
+                       st.dirty_bounds.y0 == 0 && st.dirty_bounds.y1 == 0);
+                ref_dirty_nonempty = false;
+
+                if (rng_u32() & 1u) {
+                    uint16_t prev_shown = shown_rev;
+                    bool want_pub = ref_linked && ref_dirty_has_rev && plan.has_rev &&
+                                    (ref_gen == plan.link_gen) && !ref_dirty_nonempty;
+                    bool pub = display_state_finish_blit(&st, plan, &shown_rev);
+                    assert(pub == want_pub);
+                    if (pub) {
+                        ref_dirty_has_rev = false;
+                        assert(shown_rev == plan.rev);
+                        assert(rev_in_list(cur_session_revs, cur_session_rev_count, shown_rev));
+                    } else {
+                        assert(shown_rev == prev_shown);
+                    }
+                } else if (inflight_count < sizeof(inflight) / sizeof(inflight[0])) {
+                    inflight[inflight_count++] = plan;
+                } else {
+                    inflight[rng_u32() % inflight_count] = plan;
+                }
+            } else if (op < 9u && inflight_count > 0) {
+                // Finish a previously deferred in-flight blit plan (may pre-date a reconnect!).
+                size_t idx = rng_u32() % inflight_count;
+                display_blit_plan_t plan = inflight[idx];
+                inflight[idx] = inflight[--inflight_count];
+
+                uint16_t prev_shown = shown_rev;
+                bool want_pub = ref_linked && ref_dirty_has_rev && plan.has_rev &&
+                                (ref_gen == plan.link_gen) && !ref_dirty_nonempty;
+                bool pub = display_state_finish_blit(&st, plan, &shown_rev);
+                assert(pub == want_pub);
+                if (pub) {
+                    ref_dirty_has_rev = false;
+                    assert(plan.link_gen == st.link_gen);
+                    assert(shown_rev == plan.rev);
+                    assert(rev_in_list(cur_session_revs, cur_session_rev_count, shown_rev));
+                } else {
+                    assert(shown_rev == prev_shown);
+                }
+            } else {
+                // Local dirty region (e.g. offline screen / status overlay) without a frame rev.
+                uint16_t w = (uint16_t)(1u + (rng_u32() % FRAME_WIDTH));
+                uint16_t h = (uint16_t)(1u + (rng_u32() % FRAME_HEIGHT));
+                uint16_t x = (uint16_t)(rng_u32() % (FRAME_WIDTH - w + 1u));
+                uint16_t y = (uint16_t)(rng_u32() % (FRAME_HEIGHT - h + 1u));
+                frame_union(&st.dirty_bounds, (frame_rect_t){ x, y, w, h, 0 });
+                ref_dirty_nonempty = true;
+            }
+
+            assert(st.link_gen == ref_gen);
+            assert(st.linked == ref_linked);
+            assert(st.dirty_has_rev == ref_dirty_has_rev);
+            assert(st.dirty_rev == ref_dirty_rev);
+            assert((st.dirty_bounds.x0 != st.dirty_bounds.x1) == ref_dirty_nonempty);
+        }
+    }
+}
+
 int main(void)
 {
     pbt_audio_tts_feed();
     pbt_audio_mix_sample();
+    pbt_audio_tts_id_matches();
     pbt_net_logic();
     pbt_frame_fuzz();
     pbt_frame_raw_lz4_roundtrip_and_truncation();
@@ -1550,8 +1920,10 @@ int main(void)
     pbt_proto_codecs();
     pbt_parse_edge_url();
     pbt_display_and_touch_logic();
+    pbt_display_pkt_queue();
+    pbt_display_state_reconnect_race();
     pbt_telemetry_logic();
     pbt_debug_parse_and_wake_gate();
-    puts("PASS firmware PBT (audio, net/rec_tx_ring, frame raw/lz4/strips, proto v2, url, display/touch, telemetry, debug/wake)");
+    puts("PASS firmware PBT (audio/id, net/rec_tx_ring, frame raw/lz4/strips, proto v2, url, display/queue/rev/touch, telemetry, debug/wake)");
     return 0;
 }

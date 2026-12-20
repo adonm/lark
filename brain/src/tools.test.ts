@@ -223,7 +223,10 @@ test("emit resolves companion id, companion name, owner_name, all/all rooms, and
   const d = deps({
     companionFor: () => "mint",
     emit: (event) => {
-      emitted.push({ to: event.to, say: event.say });
+      emitted.push({
+        ...(event.to === undefined ? {} : { to: event.to }),
+        ...(event.say === undefined ? {} : { say: event.say }),
+      });
     },
   });
   const ctx = { sessionID: "s", signal: new AbortController().signal };

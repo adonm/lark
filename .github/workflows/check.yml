@@ -31,6 +31,7 @@ jobs:
           node-version: '26'
           cache: npm
           cache-dependency-path: brain/package-lock.json
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
       - name: Install host check tools
         run: |
           sudo apt-get update
@@ -39,7 +40,10 @@ jobs:
         run: npm ci --prefix brain --no-audit --no-fund
       - name: Run offline checks
         # Mirrors ./scripts/check.sh: shell, TypeScript brain + edge + pixel,
-        # Python setup helpers, host C tests with ASan/UBSan, hygiene, diagrams.
+        # Python setup helpers, host C tests with ASan/UBSan, hygiene, diagrams,
+        # and Tear stateful property models.
+        env:
+          LARK_REQUIRE_TEAR: '1'
         run: ./scripts/check.sh
 
   remote-ui:

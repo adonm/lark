@@ -20,6 +20,7 @@ type Listener = (event: unknown) => void;
 
 export class FakeEdge implements EdgeApi {
   readonly #listeners = new Map<string, Set<Listener>>();
+  #streamSeq = 0;
   readonly screens: Array<{ terminalId: string; screen: Screen; full?: boolean }> = [];
   readonly spoken: Array<{ terminalId: string; streamId: number; text: string }> = [];
   readonly starts: Array<{ terminalId: string; streamId: number; voice: string }> = [];
@@ -67,6 +68,13 @@ export class FakeEdge implements EdgeApi {
 
   health(): EdgeHealth {
     return this.healthReply;
+  }
+
+  nextStreamId(): number {
+    let next = (this.#streamSeq + 1) & 0x7fff_ffff;
+    if (next === 0) next = 1;
+    this.#streamSeq = next;
+    return next;
   }
 
   render(terminalId: string, screen: Screen, full?: boolean): void {
@@ -127,7 +135,7 @@ export class FakeEdge implements EdgeApi {
 
   metronome(terminalId: string, spec: MetronomeSpec, streamId?: number): number {
     this.metronomes.push({ terminalId, bpm: spec.bpm, beats: spec.beats, durationS: spec.durationS });
-    return streamId ?? this.metronomes.length;
+    return streamId ?? this.nextStreamId();
   }
 
   playTune(
@@ -138,12 +146,12 @@ export class FakeEdge implements EdgeApi {
     streamId?: number,
   ): number {
     this.tunes.push({ terminalId, tempo, style, notes });
-    return streamId ?? this.tunes.length;
+    return streamId ?? this.nextStreamId();
   }
 
   ambient(terminalId: string, spec: AmbientSpec, streamId?: number): number {
     this.ambients.push({ terminalId, kind: spec.kind, durationS: spec.durationS });
-    return streamId ?? 1000 + this.ambients.length;
+    return streamId ?? this.nextStreamId();
   }
 
   async normalizePortrait(dir: string): Promise<void> {

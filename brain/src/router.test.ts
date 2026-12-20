@@ -358,7 +358,7 @@ test("not-caught speaks the fixed recovery line and clears intercom/speculation 
   h.edge.emit("turn.not_caught", { terminal_id: "vocat-1" });
   await settle();
   assert.match(h.edge.spoken.map((chunk) => chunk.text).join(" "), /didn't catch that/);
-  const diag = h.router.diagnostics() as { terminals: Array<{ id: string; recording: boolean }> };
+  const diag = h.router.diagnostics();
   assert.equal(diag.terminals.find((t) => t.id === "vocat-1")?.recording, false);
 
   // Subsequent normal turn must go to OpenCode, not remain stuck in intercom mode.
@@ -657,4 +657,47 @@ test("background timer caption ticks never wake sleeping or unplugged battery te
   await h.router.refreshTimerCaptions(true);
   assert.equal(h.edge.screens.length, afterInitial + 1);
   assert.equal(h.edge.lastScreen()?.caption, "Alarm · 55m");
+});
+
+test("opening intercom/menu or tapping listen while speaking stops audio and keeps modes exclusive", async () => {
+  const h = harness({ ownerName: "Sam", withMint: true });
+  await connect(h, true);
+
+  // Start speaking via intercom on vocat-2, then open intercom drawer on vocat-2 (Bug #1).
+  await h.router.deliverIntercom({ fromLabel: "Sam", fromCompanionId: "greg", target: "mint", message: "Lunch!" });
+  const speakingDiag = h.router.diagnostics().terminals.find((t) => t.id === "vocat-2");
+  assert.equal(speakingDiag?.speaking, true);
+  assert.equal(speakingDiag?.drawer, "");
+
+  h.edge.stopAudios.length = 0;
+  h.edge.emit("pointer.action", { terminal_id: "vocat-2", action: "intercom", value: "intercom" });
+  await settle();
+  assert.deepEqual(h.edge.stopAudios, ["vocat-2"]);
+  const drawerDiag = h.router.diagnostics().terminals.find((t) => t.id === "vocat-2");
+  assert.equal(drawerDiag?.drawer, "intercom");
+  assert.equal(drawerDiag?.speaking, false);
+  assert.equal(drawerDiag?.recording, false);
+
+  // Start speaking again on vocat-2, then tap listen (Bug #2).
+  await h.router.deliverIntercom({ fromLabel: "Sam", fromCompanionId: "greg", target: "mint", message: "Now!" });
+  h.edge.stopAudios.length = 0;
+  h.edge.emit("pointer.action", { terminal_id: "vocat-2", action: "listen", value: "" });
+  await settle();
+  assert.deepEqual(h.edge.stopAudios, ["vocat-2"]);
+  const recDiag = h.router.diagnostics().terminals.find((t) => t.id === "vocat-2");
+  assert.equal(recDiag?.recording, true);
+  assert.equal(recDiag?.speaking, false);
+  assert.equal(recDiag?.drawer, "");
+});
+
+test("router delegates stream ID allocation exclusively to Edge.nextStreamId()", async () => {
+  const h = harness();
+  await connect(h);
+  const pre = h.edge.nextStreamId();
+  assert.equal(pre, 1);
+  await h.router.speakPhrase("vocat-1", "First line.");
+  const startId = h.edge.starts.at(-1)?.streamId;
+  assert.equal(startId, 2);
+  const post = h.edge.nextStreamId();
+  assert.equal(post, 3);
 });

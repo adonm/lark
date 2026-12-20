@@ -7,17 +7,25 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { gen, property } from "@anomaly/tear/pbt";
 import { propTest } from "@anomaly/tear/pbt/node";
-import { captureOwner, pruneCaptures } from "./capture.ts";
+import { CaptureStore, captureOwner, pruneCaptures } from "./capture.ts";
+import { LarkDb } from "./db.ts";
 import { parseSlashCommand } from "./dc_commands.ts";
 import { shortenDeltaChatInvite } from "./deltachat.ts";
+import { AssetCache, HOME_MENU_ITEMS, resolveHit } from "./edge/pixel/index.ts";
 import { TTS_MAX_LEAD_MS } from "./edge/playback.ts";
+import { PROTO_VERSION } from "./edge/proto.ts";
+import type { Screen } from "./edge/types.ts";
 import { VOICE_CATALOG } from "./edge/voices.ts";
 import { matchFastPath } from "./fast_path.ts";
+import { startHttp } from "./http.ts";
 import { formatModelSpec, parseModelSpec } from "./opencode.ts";
-import { parseRouteOutput } from "./remote.ts";
-import { VOICES } from "./router_ui.ts";
+import { RemoteManager, parseRouteOutput } from "./remote.ts";
+import { Router, type RouterDc } from "./router.ts";
+import type { DrawerName, TerminalState } from "./router_internal.ts";
+import { VOICES, handlePointer, renderDrawer, type UiContext } from "./router_ui.ts";
 import { DeltaCapture, SpeechStream, sanitizeSpeech } from "./speech.ts";
-import { formatLocalTime, nextRecurringFireAt, parseTimerAt } from "./timers.ts";
+import { FakeBrain, FakeEdge } from "./testfakes.ts";
+import { TimerScheduler, formatLocalTime, nextRecurringFireAt, parseTimerAt } from "./timers.ts";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
 
@@ -401,3 +409,700 @@ propTest(
     },
   ),
 );
+
+// ---- Poteto Pyramid Architectural Contracts (A, B, C) -----------------------
+
+const VALID_DRAWERS = new Set<DrawerName>([
+  "menu",
+  "intercom",
+  "memories",
+  "voice",
+  "volume",
+  "pair",
+  "unpair",
+  "stats",
+  "detail",
+]);
+
+const SAMPLE_INVITE =
+  "https://i.delta.chat/#72120f6660ef1a2151b318904197b15e&i=abcdef1234567890&s=1234567890abcdef&a=cake%40example.org";
+
+test("Contract A: Screen reachability, valid bounds/actions, and <=3-tap Back escape on VoCat and BOX-3", async () => {
+  const cache = new AssetCache();
+  const noon = new Date(2026, 5, 15, 12, 0, 0);
+  const geometries = [
+    { name: "vocat", board: "esp-vocat", w: 360, h: 360, shape: "round" as const },
+    { name: "box3", board: "esp-box-3", w: 320, h: 240, shape: "rect" as const },
+  ];
+  const voices = VOICES.map((v) => ({ id: v.id, label: v.name }));
+
+  const screenVariants: ReadonlyArray<{ readonly label: string; readonly screen: Screen; readonly isHome: boolean }> = [
+    { label: "home-idle", screen: { kind: "home", status: "idle" }, isHome: true },
+    { label: "home-idle-timer", screen: { kind: "home", status: "idle", caption: "Pasta · 5m", show_intercom: true }, isHome: true },
+    { label: "home-idle-no-intercom", screen: { kind: "home", status: "idle", show_intercom: false }, isHome: true },
+    { label: "home-recording", screen: { kind: "home", status: "recording" }, isHome: true },
+    { label: "home-recording-intercom", screen: { kind: "home", status: "recording", caption: "To Leo…" }, isHome: true },
+    { label: "home-thinking", screen: { kind: "home", status: "thinking" }, isHome: true },
+    { label: "home-speaking", screen: { kind: "home", status: "speaking" }, isHome: true },
+    { label: "home-speaking-caption", screen: { kind: "home", status: "speaking", caption: "Dinner is ready!" }, isHome: true },
+    { label: "menu-p0", screen: { kind: "menu", page: 0 }, isHome: false },
+    { label: "menu-p1", screen: { kind: "menu", page: 1 }, isHome: false },
+    { label: "menu-p2", screen: { kind: "menu", page: 2 }, isHome: false },
+    {
+      label: "list-intercom",
+      screen: {
+        kind: "list",
+        title: "Intercom",
+        page: 0,
+        items: [
+          { id: "intercom-all", label: "All rooms", detail: "1 online", icon: "intercom" },
+          { id: "intercom-mint", label: "Leo (Mint)", detail: "Online", icon: "intercom" },
+        ],
+      },
+      isHome: false,
+    },
+    {
+      label: "list-memories",
+      screen: {
+        kind: "list",
+        title: "Memories",
+        page: 0,
+        items: [
+          { id: "memory-shared-tea", label: "tea", detail: "chamomile", icon: "memories" },
+          { id: "memory-companion:cake-toy", label: "toy", detail: "red ball", icon: "memories" },
+        ],
+      },
+      isHome: false,
+    },
+    { label: "list-memories-empty", screen: { kind: "list", title: "Memories", page: 0, items: [] }, isHome: false },
+    {
+      label: "list-unpair",
+      screen: {
+        kind: "list",
+        title: "Unpair",
+        page: 0,
+        items: [{ id: "unpair-7", label: "Alex", detail: "alex@example.org", icon: "unpair" }],
+      },
+      isHome: false,
+    },
+    { label: "list-unpair-empty", screen: { kind: "list", title: "Unpair", page: 0, items: [] }, isHome: false },
+    { label: "voice-p0", screen: { kind: "voice", current: "juniper", page: 0, voices }, isHome: false },
+    { label: "voice-p1", screen: { kind: "voice", current: "juniper", page: 1, voices }, isHome: false },
+    { label: "volume", screen: { kind: "volume", level: 60, page: 0 }, isHome: false },
+    { label: "pair-qr", screen: { kind: "pair_qr", companion_name: "Cake", invite: SAMPLE_INVITE }, isHome: false },
+    { label: "pair-qr-empty", screen: { kind: "pair_qr", companion_name: "Cake", invite: "" }, isHome: false },
+    {
+      label: "stats",
+      screen: {
+        kind: "stats",
+        page: 0,
+        items: [
+          { id: "stat-companion", label: "Companion", detail: "Cake", icon: "stats" },
+          { id: "stat-voice", label: "Voice", detail: "Juniper", icon: "voice" },
+          { id: "stat-volume", label: "Volume", detail: "60%", icon: "volume" },
+        ],
+      },
+      isHome: false,
+    },
+    {
+      label: "detail",
+      screen: {
+        kind: "detail",
+        title: "tea",
+        heading: "tea",
+        body: "Likes warm chamomile tea before bed.",
+      },
+      isHome: false,
+    },
+  ];
+
+  // 1. Every screen variant on both geometries has strictly in-bounds, action-backed,
+  //    center-resolvable hit boxes and a non-trapping escape path.
+  for (const g of geometries) {
+    for (const variant of screenVariants) {
+      const rendered = await cache.renderScreen(variant.screen, g.w, g.h, g.shape, noon);
+      assert.equal(rendered.width, g.w, `${g.name} ${variant.label} width`);
+      assert.equal(rendered.height, g.h, `${g.name} ${variant.label} height`);
+      assert.ok(rendered.hits.length > 0, `${g.name} ${variant.label} must emit at least one hit box`);
+
+      for (const hb of rendered.hits) {
+        assert.ok(
+          hb.x >= 0 && hb.y >= 0 && hb.w > 0 && hb.h > 0 && hb.x + hb.w <= g.w && hb.y + hb.h <= g.h,
+          `${g.name} ${variant.label} hit ${hb.id} out of bounds: (${hb.x},${hb.y},${hb.w}x${hb.h})`,
+        );
+        assert.ok(
+          Object.hasOwn(rendered.actions, hb.id),
+          `${g.name} ${variant.label} hit ${hb.id} has no entry in rendered.actions`,
+        );
+        const mapping = rendered.actions[hb.id]!;
+        assert.ok(mapping.kind.length > 0, `${g.name} ${variant.label} hit ${hb.id} has empty action kind`);
+        const cx = hb.x + Math.trunc(hb.w / 2);
+        const cy = hb.y + Math.trunc(hb.h / 2);
+        const resolved = resolveHit(rendered.hits, rendered.actions, cx, cy);
+        assert.deepEqual(
+          resolved,
+          { id: hb.id, action: mapping },
+          `${g.name} ${variant.label} center tap on ${hb.id} failed to resolve`,
+        );
+      }
+
+      if (!variant.isHome) {
+        const backHit = rendered.hits.find((hb) => rendered.actions[hb.id]?.kind === "menu-back");
+        assert.ok(
+          backHit !== undefined,
+          `${g.name} ${variant.label} has no escape hit with action kind "menu-back"`,
+        );
+      } else {
+        const status = variant.screen.status ?? "idle";
+        if (status === "recording") {
+          assert.ok(rendered.hits.some((hb) => hb.id === "rec-cancel"), `${g.name} ${variant.label} missing rec-cancel`);
+          assert.ok(rendered.hits.some((hb) => hb.id === "rec-send"), `${g.name} ${variant.label} missing rec-send`);
+        } else if (status === "thinking" || status === "speaking") {
+          assert.ok(rendered.hits.some((hb) => hb.id === "stop"), `${g.name} ${variant.label} missing stop`);
+        } else {
+          assert.ok(rendered.hits.some((hb) => hb.id === "listen"), `${g.name} ${variant.label} missing listen`);
+          assert.ok(rendered.hits.some((hb) => hb.id === "menu"), `${g.name} ${variant.label} missing menu`);
+        }
+      }
+    }
+  }
+
+  // 2 & 3. Real handlePointer + LarkDb + FakeEdge + AssetCache navigation & escape proofs.
+  const dir = mkdtempSync(join(tmpdir(), "lark-contract-a-"));
+  const db = new LarkDb(join(dir, "lark.db"));
+  try {
+    db.upsertCompanion({ id: "cake", name: "Cake", ownerName: "Sam", form: "a cat", voice: "juniper", configured: true });
+    db.upsertCompanion({ id: "mint", name: "Mint", ownerName: "Leo", form: "a frog", voice: "sterling", configured: true });
+    db.putMemory({ scope: "shared", key: "tea", value: "Warm chamomile tea before bed." });
+
+    const dc: RouterDc = {
+      sendText: async () => undefined,
+      listPairedContacts: async () => [{ id: 7, name: "Alex", address: "alex@example.org" }],
+      unpairContact: async () => undefined,
+      pairInvite: async () => SAMPLE_INVITE,
+      accountForCompanion: () => 1,
+    };
+
+    for (const g of geometries) {
+      const edge = new FakeEdge();
+      const state: TerminalState = {
+        id: `${g.name}-1`,
+        companionId: "cake",
+        info: {
+          terminal_id: `${g.name}-1`,
+          board: g.board,
+          firmware: "0.28.0",
+          width: g.w,
+          height: g.h,
+          shape: g.shape,
+          ip: "10.0.0.10",
+          reconnects: 0,
+        },
+        mode: { kind: "idle" },
+        idleCaption: "",
+        previousBrightness: 85,
+        specSeq: 0,
+      };
+      const ctx: UiContext = {
+        db,
+        edge,
+        dc,
+        portraits: undefined,
+        terminals: () => [state],
+        now: () => 1_760_000_000_000,
+        log: () => undefined,
+        notify: () => undefined,
+        clearPortraitCache: () => undefined,
+      };
+
+      // 2. Escape proof for every non-Home drawer screen (including pair brightness restore).
+      const drawerCases: ReadonlyArray<{
+        readonly label: string;
+        readonly initial: Extract<TerminalState["mode"], { kind: "drawer" }>;
+        readonly useDc: boolean;
+        readonly expectBrightnessRestore?: number;
+      }> = [
+        { label: "menu", initial: { kind: "drawer", drawer: "menu", page: 0 }, useDc: true },
+        { label: "intercom-from-home", initial: { kind: "drawer", drawer: "intercom", returnTo: "", page: 0 }, useDc: true },
+        { label: "intercom-from-menu", initial: { kind: "drawer", drawer: "intercom", returnTo: "menu", page: 0 }, useDc: true },
+        { label: "memories", initial: { kind: "drawer", drawer: "memories", returnTo: "menu", page: 0 }, useDc: true },
+        { label: "detail", initial: { kind: "drawer", drawer: "detail", returnTo: "memories", page: 0 }, useDc: true },
+        { label: "voice", initial: { kind: "drawer", drawer: "voice", returnTo: "menu", page: 0 }, useDc: true },
+        { label: "volume", initial: { kind: "drawer", drawer: "volume", returnTo: "menu", page: 0 }, useDc: true },
+        { label: "pair-qr", initial: { kind: "drawer", drawer: "pair", returnTo: "menu", page: 0 }, useDc: true, expectBrightnessRestore: 42 },
+        { label: "pair-no-dc", initial: { kind: "drawer", drawer: "pair", returnTo: "menu", page: 0 }, useDc: false, expectBrightnessRestore: 37 },
+        { label: "unpair", initial: { kind: "drawer", drawer: "unpair", returnTo: "menu", page: 0 }, useDc: true },
+        { label: "stats", initial: { kind: "drawer", drawer: "stats", returnTo: "menu", page: 0 }, useDc: true },
+      ];
+
+      const currentMode = (): TerminalState["mode"] => state.mode;
+
+      for (const tc of drawerCases) {
+        const activeCtx: UiContext = tc.useDc ? ctx : { ...ctx, dc: undefined };
+        state.mode = { ...tc.initial };
+        edge.powers.length = 0;
+        if (tc.expectBrightnessRestore !== undefined) {
+          state.previousBrightness = tc.expectBrightnessRestore;
+        }
+        await renderDrawer(activeCtx, state);
+        if (tc.initial.drawer === "pair" && tc.useDc) {
+          assert.equal(edge.powers.at(-1)?.brightness, 100, `${g.name} pair QR must boost brightness to 100`);
+        }
+
+        let taps = 0;
+        while (currentMode().kind !== "idle" && taps < 3) {
+          const currentScreen = edge.lastScreen(state.id);
+          assert.ok(currentScreen !== undefined, `${g.name} ${tc.label} rendered no screen at tap ${taps}`);
+          const rendered = await cache.renderScreen(currentScreen, g.w, g.h, g.shape, noon);
+          const backHit = rendered.hits.find((hb) => rendered.actions[hb.id]?.kind === "menu-back");
+          assert.ok(backHit !== undefined, `${g.name} ${tc.label} missing menu-back hit at tap ${taps}`);
+          if (currentScreen.kind !== "pair_qr") {
+            assert.equal(backHit.id, "menu-back", `${g.name} ${tc.label} expected menu-back hit id`);
+          }
+          const cx = backHit.x + Math.trunc(backHit.w / 2);
+          const cy = backHit.y + Math.trunc(backHit.h / 2);
+          const resolved = resolveHit(rendered.hits, rendered.actions, cx, cy);
+          assert.ok(resolved !== undefined, `${g.name} ${tc.label} back tap failed to resolve`);
+          await handlePointer(activeCtx, state, resolved.id, resolved.action.value ?? "");
+          taps++;
+        }
+
+        assert.equal(currentMode().kind, "idle", `${g.name} ${tc.label} failed to return to idle within 3 taps`);
+        assert.ok(taps >= 1 && taps <= 3, `${g.name} ${tc.label} took ${taps} taps`);
+        assert.equal(edge.lastScreen(state.id)?.kind, "home", `${g.name} ${tc.label} must return to Home screen`);
+        if (tc.expectBrightnessRestore !== undefined) {
+          assert.equal(
+            edge.powers.at(-1)?.brightness,
+            tc.expectBrightnessRestore,
+            `${g.name} ${tc.label} must restore previousBrightness (${tc.expectBrightnessRestore}) on exit`,
+          );
+        }
+      }
+
+      // 3. Every HOME_MENU_ITEMS tile is reachable via menu pagination and opens a distinct valid DrawerName.
+      const opened = new Set<DrawerName>();
+      for (const item of HOME_MENU_ITEMS) {
+        state.mode = { kind: "drawer", drawer: "menu", page: 0 };
+        await renderDrawer(ctx, state);
+
+        let tileHit: { readonly id: string; readonly x: number; readonly y: number; readonly w: number; readonly h: number } | undefined;
+        let rendered = await cache.renderScreen(edge.lastScreen(state.id)!, g.w, g.h, g.shape, noon);
+        for (let step = 0; step < 5; step++) {
+          tileHit = rendered.hits.find((hb) => hb.id === `menu-${item.id}`);
+          if (tileHit !== undefined) break;
+          const nextHit = rendered.hits.find((hb) => hb.id === "menu-next");
+          assert.ok(nextHit !== undefined, `${g.name} menu pagination ran out before finding menu-${item.id}`);
+          const resolvedNext = resolveHit(
+            rendered.hits,
+            rendered.actions,
+            nextHit.x + Math.trunc(nextHit.w / 2),
+            nextHit.y + Math.trunc(nextHit.h / 2),
+          );
+          assert.ok(resolvedNext !== undefined);
+          await handlePointer(ctx, state, resolvedNext.id, resolvedNext.action.value ?? "");
+          rendered = await cache.renderScreen(edge.lastScreen(state.id)!, g.w, g.h, g.shape, noon);
+        }
+        assert.ok(tileHit !== undefined, `${g.name} menu-${item.id} was never rendered on any menu page`);
+        const resolvedTile = resolveHit(
+          rendered.hits,
+          rendered.actions,
+          tileHit.x + Math.trunc(tileHit.w / 2),
+          tileHit.y + Math.trunc(tileHit.h / 2),
+        );
+        assert.ok(resolvedTile !== undefined, `${g.name} tap on menu-${item.id} failed to resolve`);
+        await handlePointer(ctx, state, resolvedTile.id, resolvedTile.action.value ?? "");
+
+        const after = currentMode();
+        assert.equal(after.kind, "drawer", `${g.name} tapping menu-${item.id} did not stay in drawer mode`);
+        assert.notEqual(after.drawer, "menu", `${g.name} tapping menu-${item.id} remained stuck on menu`);
+        assert.ok(VALID_DRAWERS.has(after.drawer), `${g.name} menu-${item.id} opened invalid drawer ${after.drawer}`);
+        assert.equal(
+          opened.has(after.drawer),
+          false,
+          `${g.name} menu-${item.id} collided with already-opened drawer ${after.drawer}`,
+        );
+        opened.add(after.drawer);
+      }
+      assert.equal(opened.size, HOME_MENU_ITEMS.length, `${g.name} opened drawer count must match HOME_MENU_ITEMS`);
+    }
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+interface DiscoveredRemoteRoute {
+  readonly method: "POST" | "PATCH" | "PUT" | "DELETE";
+  readonly key: string;
+  readonly path: string;
+}
+
+function extractMutatingRemoteRoutes(source: string): DiscoveredRemoteRoute[] {
+  const start = source.indexOf("async function handleRemoteApi(");
+  assert.ok(start !== -1, "handleRemoteApi function not found in brain/src/http_remote.ts");
+  const end = source.indexOf("async function serveCaptureWav(", start);
+  const body = (end === -1 ? source.slice(start) : source.slice(start, end))
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/.*$/gm, "");
+
+  const found: DiscoveredRemoteRoute[] = [];
+  const seen = new Set<string>();
+  const add = (method: DiscoveredRemoteRoute["method"], key: string, path: string): void => {
+    const id = `${method} ${key}`;
+    if (seen.has(id)) return;
+    seen.add(id);
+    found.push({ method, key, path });
+  };
+
+  const samplePathForPrefix = (prefix: string, suffix = ""): string => {
+    if (prefix === "timers/") return `timers/sample-timer-id${suffix}`;
+    if (prefix === "memories/") return `memories/companion%3Acake/sample-key${suffix}`;
+    if (prefix === "captures/") return `captures/capture-cake-20260101-000000${suffix}`;
+    return `${prefix}sample${suffix}`;
+  };
+
+  const lines = body.split("\n");
+  let activePrefix: string | undefined;
+  let prefixDepth = 0;
+
+  for (const line of lines) {
+    if (activePrefix !== undefined) {
+      const nestedSuffix = /rest\.endsWith\(\s*"([^"]+)"\s*\)\s*&&\s*method\s*===\s*"(POST|PATCH|PUT|DELETE)"/.exec(line);
+      if (nestedSuffix !== null) {
+        const suffix = nestedSuffix[1]!;
+        const method = nestedSuffix[2]! as DiscoveredRemoteRoute["method"];
+        add(method, `${activePrefix}*${suffix}`, samplePathForPrefix(activePrefix, suffix));
+      } else {
+        const bareMethod = /if\s*\(\s*method\s*===\s*"(POST|PATCH|PUT|DELETE)"\s*\)/.exec(line);
+        if (bareMethod !== null) {
+          const method = bareMethod[1]! as DiscoveredRemoteRoute["method"];
+          add(method, `${activePrefix}*`, samplePathForPrefix(activePrefix));
+        }
+      }
+      for (const ch of line) {
+        if (ch === "{") prefixDepth++;
+        else if (ch === "}") prefixDepth--;
+      }
+      if (prefixDepth <= 0) {
+        activePrefix = undefined;
+        prefixDepth = 0;
+      }
+      continue;
+    }
+
+    const exact = /name\s*===\s*"([^"]+)"\s*&&\s*method\s*===\s*"(POST|PATCH|PUT|DELETE)"/.exec(line);
+    if (exact !== null) {
+      const name = exact[1]!;
+      const method = exact[2]! as DiscoveredRemoteRoute["method"];
+      add(method, name, name);
+      continue;
+    }
+
+    const prefixWithMethod = /name\.startsWith\(\s*"([^"]+)"\s*\)\s*&&\s*method\s*===\s*"(POST|PATCH|PUT|DELETE)"/.exec(line);
+    if (prefixWithMethod !== null) {
+      const prefix = prefixWithMethod[1]!;
+      const method = prefixWithMethod[2]! as DiscoveredRemoteRoute["method"];
+      add(method, `${prefix}*`, samplePathForPrefix(prefix));
+      continue;
+    }
+
+    const prefixBlock = /if\s*\(\s*name\.startsWith\(\s*"([^"]+)"\s*\)\s*\)\s*\{/.exec(line);
+    if (prefixBlock !== null) {
+      activePrefix = prefixBlock[1]!;
+      prefixDepth = 0;
+      for (const ch of line) {
+        if (ch === "{") prefixDepth++;
+        else if (ch === "}") prefixDepth--;
+      }
+    }
+  }
+
+  return found;
+}
+
+test("Contract B: Exhaustive /remote/api/* CSRF header/Content-Type audit and cross-companion scope isolation", async () => {
+  const httpRemoteSrc = readFileSync(join(REPO_ROOT, "brain/src/http_remote.ts"), "utf8");
+  const routes = extractMutatingRemoteRoutes(httpRemoteSrc);
+  assert.ok(
+    routes.length >= 10,
+    `expected at least 10 mutating /remote/api/* routes, discovered ${routes.length}: ${routes.map((r) => `${r.method} ${r.key}`).join(", ")}`,
+  );
+
+  // Sanity-check that every expected mutating route family was extracted.
+  for (const required of [
+    "POST say",
+    "POST broadcast",
+    "POST intercom",
+    "POST owner",
+    "POST timers",
+    "DELETE timers/*",
+    "POST memories",
+    "DELETE memories/*",
+    "POST models",
+    "POST volume",
+    "POST voice",
+    "POST capture",
+    "POST captures/*/transcribe",
+    "DELETE captures/*",
+    "POST revoke",
+  ]) {
+    assert.ok(
+      routes.some((r) => `${r.method} ${r.key}` === required),
+      `route extractor missed ${required}`,
+    );
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "lark-contract-b-"));
+  const db = new LarkDb(join(dir, "lark.db"));
+  const edge = new FakeEdge();
+  const router = new Router({ db, edge, brain: new FakeBrain(), log: () => undefined });
+  const remote = new RemoteManager({
+    db,
+    localPort: 8765,
+    runner: async () => ({ stdout: "", stderr: "", code: 0 }),
+  });
+  const timers = new TimerScheduler(db, { onFire: () => undefined });
+  const capturesDir = join(dir, "debug");
+  mkdirSync(capturesDir, { recursive: true });
+  const captures = new CaptureStore({
+    dir: capturesDir,
+    edge,
+    terminalForCompanion: (id) => router.terminalForCompanion(id),
+    companionForTerminal: (id) => router.companionForTerminal(id)?.id,
+  });
+
+  let modelsState = {
+    primary: "p/m1",
+    fallback: "p/m2",
+    deep: "p/m3",
+    defaults: { primary: "p/m1", fallback: "p/m2", deep: "p/m3" },
+    overrides: {} as Record<string, string>,
+  };
+
+  db.upsertCompanion({ id: "cake", name: "Cake", ownerName: "Sam", form: "a cat", voice: "juniper", configured: true });
+  db.upsertCompanion({ id: "mint", name: "Mint", ownerName: "Leo", form: "a frog", voice: "sterling", configured: true });
+  db.upsertTerminal({
+    id: "cake-term",
+    kind: "esp-vocat",
+    companionId: "cake",
+    ip: "10.0.0.10",
+    port: 0,
+    lastSeen: Date.now(),
+    createdAt: "2026-01-01T00:00:00Z",
+  });
+  db.upsertTerminal({
+    id: "mint-term",
+    kind: "esp-box-3",
+    companionId: "mint",
+    ip: "10.0.0.11",
+    port: 0,
+    lastSeen: Date.now(),
+    createdAt: "2026-01-01T00:00:00Z",
+  });
+  db.setTerminalVolume("mint-term", 55);
+  db.putMemory({ scope: "companion:mint", key: "secret", value: "mint-only" });
+  const mintTimer = timers.set({ companionId: "mint", inSeconds: 300, label: "Mint Tea" });
+  writeFileSync(join(capturesDir, "capture-mint-20260101-000000.wav"), Buffer.alloc(128));
+
+  const http = await startHttp({
+    host: "127.0.0.1",
+    port: 0,
+    adminToken: "admin-secret",
+    dataDir: dir,
+    db,
+    edge,
+    router,
+    remote,
+    captures,
+    timers,
+    models: {
+      get: () => modelsState,
+      set: (patch) => {
+        modelsState = {
+          ...modelsState,
+          ...(patch.primary === undefined ? {} : { primary: patch.primary }),
+          ...(patch.fallback === undefined ? {} : { fallback: patch.fallback }),
+          ...(patch.deep === undefined ? {} : { deep: patch.deep }),
+        };
+        return modelsState;
+      },
+    },
+  });
+
+  try {
+    const base = `http://127.0.0.1:${http.port}`;
+    const link = await remote.issueLocal("cake", "sam@example.org", "Sam");
+    const token = new URL(link, base).searchParams.get("token") ?? "";
+    assert.ok(token.length > 0, "failed to issue scoped remote token for cake");
+    const cookieHeader = `lark_remote=${encodeURIComponent(token)}`;
+
+    // 1, 2, 3: Every discovered mutating route enforces header-only auth (no cookie/query) and JSON Content-Type.
+    for (const route of routes) {
+      const url = `${base}/remote/api/${route.path}`;
+      const hasBody = route.method !== "DELETE";
+
+      const cookieRes = await fetch(url, {
+        method: route.method,
+        headers: {
+          cookie: cookieHeader,
+          ...(hasBody ? { "content-type": "application/json" } : {}),
+        },
+        ...(hasBody ? { body: "{}" } : {}),
+      });
+      assert.equal(cookieRes.status, 401, `${route.method} /remote/api/${route.path} accepted cookie-only auth`);
+
+      const queryRes = await fetch(`${url}?token=${encodeURIComponent(token)}`, {
+        method: route.method,
+        headers: hasBody ? { "content-type": "application/json" } : {},
+        ...(hasBody ? { body: "{}" } : {}),
+      });
+      assert.equal(queryRes.status, 401, `${route.method} /remote/api/${route.path} accepted query-only auth`);
+
+      const plainRes = await fetch(url, {
+        method: route.method,
+        headers: {
+          "x-lark-remote-token": token,
+          "content-type": "text/plain",
+        },
+        ...(hasBody ? { body: "{}" } : {}),
+      });
+      assert.ok(
+        plainRes.status === 415 || plainRes.status === 401,
+        `${route.method} /remote/api/${route.path} accepted text/plain with HTTP ${plainRes.status}`,
+      );
+      assert.equal(plainRes.status, 415, `${route.method} /remote/api/${route.path} expected 415 for text/plain`);
+    }
+
+    // 4: Cross-companion scope isolation (cake token attempting to mutate mint).
+    const cakeJson = {
+      "x-lark-remote-token": token,
+      "content-type": "application/json",
+    };
+
+    const ownerCross = await fetch(`${base}/remote/api/owner`, {
+      method: "POST",
+      headers: cakeJson,
+      body: JSON.stringify({ companion_id: "mint", owner_name: "Mallory" }),
+    });
+    assert.equal(ownerCross.status, 403, "POST /remote/api/owner must reject cross-companion target with 403");
+    assert.equal(db.getCompanion("mint")?.ownerName, "Leo");
+
+    const memPostCross = await fetch(`${base}/remote/api/memories`, {
+      method: "POST",
+      headers: cakeJson,
+      body: JSON.stringify({ scope: "companion:mint", key: "secret", value: "pwned" }),
+    });
+    assert.equal(memPostCross.status, 403, "POST /remote/api/memories must reject cross-companion scope with 403");
+
+    const memDelCross = await fetch(`${base}/remote/api/memories/companion%3Amint/secret`, {
+      method: "DELETE",
+      headers: { "x-lark-remote-token": token },
+    });
+    assert.equal(memDelCross.status, 403, "DELETE /remote/api/memories/* must reject cross-companion scope with 403");
+    assert.equal(db.listMemory("companion:mint").find((m) => m.key === "secret")?.value, "mint-only");
+
+    const timerDelCross = await fetch(`${base}/remote/api/timers/${encodeURIComponent(mintTimer.id)}`, {
+      method: "DELETE",
+      headers: { "x-lark-remote-token": token },
+    });
+    assert.equal(timerDelCross.status, 403, "DELETE /remote/api/timers/* must reject cancelling mint's timer with 403");
+    assert.ok(db.getTimer(mintTimer.id) !== undefined, "mint's timer must survive cross-companion delete attempt");
+
+    // POST /remote/api/timers ignores client companion_id and scopes strictly to cake (never mutating mint).
+    const mintTimersBefore = db.listTimers("mint").length;
+    const timerPostCross = await fetch(`${base}/remote/api/timers`, {
+      method: "POST",
+      headers: cakeJson,
+      body: JSON.stringify({ companion_id: "mint", in_seconds: 180, label: "Spoof" }),
+    });
+    assert.ok(
+      timerPostCross.status === 403 || timerPostCross.status === 200,
+      `POST /remote/api/timers unexpected status ${timerPostCross.status}`,
+    );
+    assert.equal(db.listTimers("mint").length, mintTimersBefore, "POST /remote/api/timers must never create a timer on mint");
+
+    const volumeCross = await fetch(`${base}/remote/api/volume`, {
+      method: "POST",
+      headers: cakeJson,
+      body: JSON.stringify({ terminal: "mint-term", volume: 10 }),
+    });
+    assert.equal(volumeCross.status, 403, "POST /remote/api/volume must reject mint's terminal with 403");
+    assert.equal(db.getTerminalVolume("mint-term"), 55);
+
+    // POST /remote/api/voice scopes strictly to cake (rejects 403 or updates only cake, never mint).
+    const voiceCross = await fetch(`${base}/remote/api/voice`, {
+      method: "POST",
+      headers: cakeJson,
+      body: JSON.stringify({ companion_id: "mint", voice: "toby" }),
+    });
+    assert.ok(
+      voiceCross.status === 403 || voiceCross.status === 200,
+      `POST /remote/api/voice unexpected status ${voiceCross.status}`,
+    );
+    assert.equal(db.getCompanion("mint")?.voice, "sterling", "POST /remote/api/voice must never mutate mint's voice");
+
+    // Captures belonging to mint are inaccessible to cake's token.
+    const capDelCross = await fetch(`${base}/remote/api/captures/capture-mint-20260101-000000`, {
+      method: "DELETE",
+      headers: { "x-lark-remote-token": token },
+    });
+    assert.ok(capDelCross.status === 403 || capDelCross.status === 404);
+    assert.ok(readdirSync(capturesDir).includes("capture-mint-20260101-000000.wav"));
+  } finally {
+    timers.stop();
+    await http.close();
+    await router.close();
+    await remote.close();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Contract C: Firmware <-> Host protocol version, ES7210 mic gain guard, and single Edge StreamId source", () => {
+  // 1. LARK_PROTO_VERSION in firmware/main/proto.h equals PROTO_VERSION in brain/src/edge/proto.ts.
+  const protoH = readFileSync(join(REPO_ROOT, "firmware/main/proto.h"), "utf8");
+  const verMatch = /\bLARK_PROTO_VERSION\s*=\s*(\d+)/.exec(protoH);
+  assert.ok(verMatch !== null, "LARK_PROTO_VERSION missing from firmware/main/proto.h");
+  assert.equal(
+    Number(verMatch[1]),
+    PROTO_VERSION,
+    `firmware LARK_PROTO_VERSION (${verMatch[1]}) != host PROTO_VERSION (${PROTO_VERSION})`,
+  );
+
+  // 2. BOARD_MIC_GAIN_DB for BOTH BOX-3 and VoCat is in (0, 37.5] and never 33.0 (ES7210 driver bug).
+  const boardH = readFileSync(join(REPO_ROOT, "firmware/main/board.h"), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/.*$/gm, "");
+  const ifdefMatch = /#ifdef\s+LARK_BOX3([\s\S]*?)#else([\s\S]*?)#endif/.exec(boardH);
+  assert.ok(ifdefMatch !== null, "expected #ifdef LARK_BOX3 ... #else ... #endif in firmware/main/board.h");
+  const branches: ReadonlyArray<{ readonly board: string; readonly block: string }> = [
+    { board: "BOX-3", block: ifdefMatch[1]! },
+    { board: "VoCat", block: ifdefMatch[2]! },
+  ];
+  for (const { board, block } of branches) {
+    const gainMatch = /#define\s+BOARD_MIC_GAIN_DB\s+([0-9]+(?:\.[0-9]+)?)f?\b/.exec(block);
+    assert.ok(gainMatch !== null, `BOARD_MIC_GAIN_DB missing for ${board} in firmware/main/board.h`);
+    const gain = Number.parseFloat(gainMatch[1]!);
+    assert.ok(Number.isFinite(gain), `BOARD_MIC_GAIN_DB for ${board} is not a finite number`);
+    assert.ok(gain > 0 && gain <= 37.5, `${board} BOARD_MIC_GAIN_DB (${gain}) must be in (0, 37.5]`);
+    assert.notEqual(
+      gain,
+      33.0,
+      `${board} BOARD_MIC_GAIN_DB must never be 33.0 (ES7210 driver rounds 33 dB down unexpectedly)`,
+    );
+  }
+
+  // 3. brain/src/router.ts has no #streamSeq field; StreamId allocation lives strictly in Edge.
+  const routerTs = readFileSync(join(REPO_ROOT, "brain/src/router.ts"), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/.*$/gm, "");
+  assert.equal(
+    /#streamSeq\b/.test(routerTs),
+    false,
+    "brain/src/router.ts must not define #streamSeq; Edge.nextStreamId() is the single source of truth",
+  );
+  assert.ok(
+    routerTs.includes("this.#edge.nextStreamId()"),
+    "brain/src/router.ts must delegate StreamId allocation to this.#edge.nextStreamId()",
+  );
+});

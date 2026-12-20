@@ -95,3 +95,90 @@ for path in paths:
 print(f"PASS diagrams ({len(paths)} SVGs)")
 PY
 }
+
+resolve_bun() {
+    local candidate mise_dir ver_dir
+    local -a mise_concrete=() mise_links=() mise_sorted=()
+
+    # Always verify --version because version-manager wrappers on PATH can fail
+    # when no default bun version is configured.
+    if [[ -n ${LARK_BUN_BIN:-} && -x $LARK_BUN_BIN ]] && "$LARK_BUN_BIN" --version >/dev/null 2>&1; then
+        printf '%s\n' "$LARK_BUN_BIN"
+        return 0
+    fi
+
+    if candidate=$(command -v bun 2>/dev/null) && [[ -x $candidate ]] && "$candidate" --version >/dev/null 2>&1; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+
+    mise_dir=${MISE_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/mise}
+    for candidate in "$mise_dir"/installs/bun/*/bin/bun; do
+        [[ -x $candidate ]] || continue
+        ver_dir=${candidate%/bin/bun}
+        if [[ -L $ver_dir ]]; then
+            mise_links+=("$candidate")
+        else
+            mise_concrete+=("$candidate")
+        fi
+    done
+    if (( ${#mise_concrete[@]} > 0 )); then
+        mapfile -t mise_sorted < <(printf '%s\n' "${mise_concrete[@]}" | LC_ALL=C sort -Vr)
+        for candidate in "${mise_sorted[@]}"; do
+            if "$candidate" --version >/dev/null 2>&1; then
+                printf '%s\n' "$candidate"
+                return 0
+            fi
+        done
+    fi
+    if (( ${#mise_links[@]} > 0 )); then
+        mapfile -t mise_sorted < <(printf '%s\n' "${mise_links[@]}" | LC_ALL=C sort -Vr)
+        for candidate in "${mise_sorted[@]}"; do
+            if "$candidate" --version >/dev/null 2>&1; then
+                printf '%s\n' "$candidate"
+                return 0
+            fi
+        done
+    fi
+
+    for candidate in "$HOME/.bun/bin/bun" /home/linuxbrew/.linuxbrew/bin/bun /usr/local/bin/bun; do
+        if [[ -x $candidate ]] && "$candidate" --version >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+phase_tear() {
+    local bun_bin bun_dir runs rel
+    local -a models=()
+
+    if ! bun_bin=$(resolve_bun); then
+        if [[ ${LARK_REQUIRE_TEAR:-0} == 1 ]]; then
+            printf 'bun is required for Tear model tests (LARK_REQUIRE_TEAR=1)\n' >&2
+            return 1
+        fi
+        printf 'SKIP tear models (install bun to enable)\n'
+        return 0
+    fi
+
+    while IFS= read -r rel; do
+        [[ $rel == src/opencode_brain.tear.ts ]] && continue
+        models+=("$rel")
+    done < <(cd brain && find src -type f -name '*.tear.ts' | LC_ALL=C sort)
+
+    if (( ${#models[@]} == 0 )); then
+        printf 'no Tear models found under brain/src\n' >&2
+        return 1
+    fi
+
+    runs=${LARK_TEAR_RUNS:-40}
+    bun_dir=$(cd -- "$(dirname -- "$bun_bin")" && pwd) || return 1
+    (
+        cd brain &&
+            PATH="$bun_dir:$PATH" ./node_modules/.bin/tear test "${models[@]}" --runs "$runs"
+    ) || return $?
+    printf 'PASS tear models (%d suites, %s runs each)\n' "${#models[@]}" "$runs"
+}

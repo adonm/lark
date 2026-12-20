@@ -48,7 +48,6 @@ import type {
 import { VOICE_CATALOG } from "./voices.ts";
 
 const MODEL_NAMES: readonly ModelName[] = ["stt", "tts", "smart_turn", "silero"];
-const EDGE_STREAM_ID_BASE = 0x8000_0000;
 
 export interface EdgeConfig {
   host?: string;
@@ -96,7 +95,7 @@ export class Edge implements EdgeApi {
   #sileroEngine: SileroVADEngine | undefined;
   readonly #modelStatus: Record<ModelName, ModelStatus>;
 
-  #streamSeq = EDGE_STREAM_ID_BASE;
+  #streamSeq = 0;
   #started = false;
   #startPromise: Promise<void> | null = null;
   #closed = false;
@@ -129,7 +128,7 @@ export class Edge implements EdgeApi {
       clipCache: this.#clipCache,
       installTerminal: (t) => this.#installTerminal(t),
       unregisterTerminal: (t) => this.#unregisterTerminal(t),
-      nextStreamId: () => this.#nextStreamId(),
+      nextStreamId: () => this.nextStreamId(),
       transcriber: () => this.#stt,
       synthesizer: () => this.#tts,
       turnDetector: () => this.#turnDetector,
@@ -364,13 +363,6 @@ export class Edge implements EdgeApi {
     }
   }
 
-  #nextStreamId(): number {
-    let next = (this.#streamSeq + 1) >>> 0;
-    if (next <= EDGE_STREAM_ID_BASE) next = (EDGE_STREAM_ID_BASE + 1) >>> 0;
-    this.#streamSeq = next;
-    return next;
-  }
-
   async #renderScreen(
     terminal: Terminal,
     screen: Screen,
@@ -418,6 +410,13 @@ export class Edge implements EdgeApi {
       models: this.#modelsSnapshot(),
       terminals: this.#terminals.size,
     };
+  }
+
+  nextStreamId(): number {
+    let next = (this.#streamSeq + 1) & 0x7fff_ffff;
+    if (next === 0) next = 1;
+    this.#streamSeq = next;
+    return next;
   }
 
   render(terminalId: string, screen: Screen, full = false): void {

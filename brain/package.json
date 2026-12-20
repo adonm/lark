@@ -6,7 +6,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "node --test src/*.test.ts src/edge/*.test.ts src/edge/pixel/*.test.ts",
-    "test:tear": "tear test src/router_voice.tear.ts src/remote_capture.tear.ts src/timers.tear.ts src/db_memory.tear.ts src/http_remote.tear.ts src/deltachat.tear.ts src/speech_gate.tear.ts src/async_races.tear.ts --runs 200",
+    "test:tear": "tear test src/router_voice.tear.ts src/remote_capture.tear.ts src/timers.tear.ts src/db_memory.tear.ts src/http_remote.tear.ts src/deltachat.tear.ts src/speech_gate.tear.ts src/async_races.tear.ts src/intercom_ui.tear.ts src/library_build.tear.ts src/edge/edge_transport.tear.ts src/edge/speech_pipeline.tear.ts --runs 200",
     "test:tear:deep": "tear test src/opencode_brain.tear.ts --runs 30",
     "start": "node src/main.ts",
     "cli": "node src/cli.ts"
