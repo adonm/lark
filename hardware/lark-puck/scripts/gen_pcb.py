@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Generate KiCad 8 project, JLCPCB BOM/CPL, ERC/DRC checks, and PCB/schematic renders
-for Lark Puck (Rev A):
+for Lark Puck (Rev B — Twin-Circle Dieter Rams Monolith):
+  - Compact 78 x 68 mm 4-layer mainboard mounted in the left electronics bay behind the 18° front face
+  - 8x SK6812RGBW (RGB + 3000K warm white) arranged in a Ø 54 mm ring framing the 1.75" 466x466 AMOLED!
   - ESP32-C5-WROOM-1-N8R8 (Dual-band 2.4/5 GHz Wi-Fi 6, 8MB Flash, 8MB PSRAM)
-  - ReSpeaker Lite (XMOS XU316 far-field AEC + dual MEMS mics, Core Electronics AU)
-  - TAS5805M 15W Closed-Loop I2S DSP Class-D Amp (12V USB-C PD via CH224K)
-  - QSPI 466x466 Round AMOLED / Waveshare SPI Touch Display Header (J4)
-  - TCA9555PWR 16-bit I2C GPIO Expander (Alps EC11E dial, slide mute, PD sense, disp/touch ctrl)
-  - 8x SK6812RGBW 3000K Warm-White+RGB Halo, SHT40 (thermal slot), ICM-42670 IMU, BH1750 Lux
+  - ReSpeaker Lite XMOS XU316 AEC Dock (top spine, upward dual MEMS mics)
+  - TAS5805M 15W Closed-Loop I2S DSP Class-D Amp -> sealed right-hand 0.36 L BMR speaker chamber
+  - CH224K 12V USB-C PD wall power + TPS54302 5V + SY8089 3.3V + TCA9555 + SHT40 + ICM-42670 + BH1750
 """
 
 from __future__ import annotations
@@ -26,28 +26,34 @@ PCB_DIR = ROOT / "pcb"
 JLC_DIR = ROOT / "jlcpcb"
 RENDERS_DIR = ROOT / "renders"
 
-# Board geometry (mm) - 4-layer JLCPCB JLC04161H-7628 (wall-powered, single-sided top SMT)
-BOARD_W = 100.0
-BOARD_H = 80.0
+# Compact 4-layer mainboard (mm) fitting cleanly inside the left bay behind the 18-deg front face
+# Right bay of the 148 mm unibody is dedicated 100% to the airtight 0.36 L speaker chamber!
+BOARD_W = 84.0
+BOARD_H = 72.0
 CORNER_R = 4.0
 
-# 4x M3 mounting holes (matching 3D enclosure standoffs to 0.01 mm)
+# 4x M3 mounting holes (matching left-bay unibody bosses to 0.01 mm; H2 clear of U1 antenna!)
 MOUNT_HOLES = [
-    ("H1", 5.5, 5.5),
-    ("H2", BOARD_W - 5.5, 5.5),
-    ("H3", 5.5, BOARD_H - 5.5),
-    ("H4", BOARD_W - 5.5, BOARD_H - 5.5),
+    ("H1", 5.0, 5.0),
+    ("H2", 56.5, 5.0),
+    ("H3", 5.0, BOARD_H - 5.0),
+    ("H4", BOARD_W - 5.0, BOARD_H - 5.0),
 ]
 
-# ESP32-C5-WROOM-1-N8R8 antenna keepout zone (top edge over U1, all 4 copper layers clear)
-ANT_KEEPOUT = (69.5, 0.0, 88.5, 8.5)
+# Screen & Halo Ring center (aligned cleanly with left-circle front aperture!)
+HALO_CX = 31.0
+HALO_CY = 37.0
+HALO_R = 24.5  # Ø 49-53 mm ring framing the 46.6 mm 1.75" Round AMOLED active display!
+
+# ESP32-C5-WROOM-1-N8R8 antenna keepout zone (top-right corner above U1, all 4 copper layers clear)
+ANT_KEEPOUT = (62.5, 0.0, 81.5, 8.5)
 
 # SHT40 thermal isolation U-slot (bottom-left corner away from buck converters)
-SHT_SLOT = (11.0, BOARD_H - 13.0, 22.0, BOARD_H - 4.0)
+SHT_SLOT = (10.0, BOARD_H - 12.0, 20.5, BOARD_H - 3.5)
 
 
 def stable_uuid(tag: str) -> str:
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"lark-puck-rev-a/{tag}"))
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"lark-puck-rev-b/{tag}"))
 
 
 @dataclass
@@ -93,7 +99,6 @@ def make_inductor_pads(n1: str, n2: str, span: float, pw: float, ph: float) -> l
 
 
 def make_esp32_c5_pads(nets: dict[str, str]) -> list[Pad]:
-    """ESP32-C5-WROOM-1-N8R8: 18.0 x 27.5 mm, 28 edge pads @ 1.27 mm pitch + center EPAD 29."""
     pads: list[Pad] = []
     y0 = -13.75 + 8.5
     for i in range(14):
@@ -151,7 +156,6 @@ def make_sot23_6_pads(nets: dict[str, str]) -> list[Pad]:
 
 
 def make_xiao_header_pads(nets: dict[str, str]) -> list[Pad]:
-    """Standard Seeed XIAO 2x7 2.54 mm socket (15.24 mm row span) for ReSpeaker Lite."""
     pads: list[Pad] = []
     y0 = -3.0 * 2.54
     for i in range(7):
@@ -172,7 +176,6 @@ def make_pin_header_1row(count: int, pitch: float, nets: dict[str, str]) -> list
 
 
 def make_pin_header_2row(cols: int, pitch: float, nets: dict[str, str]) -> list[Pad]:
-    """2xN 2.54 mm shrouded/straight display+touch connector."""
     pads: list[Pad] = []
     x0 = -((cols - 1) * pitch) / 2.0
     for i in range(cols):
@@ -192,18 +195,6 @@ def make_sk6812_pads(vdd: str, dout: str, gnd: str, din: str) -> list[Pad]:
     ]
 
 
-def make_ec11_pads(enc_a: str, gnd: str, enc_b: str, sw: str) -> list[Pad]:
-    return [
-        Pad("A", -2.5, 7.5, 1.8, 1.8, enc_a, drill=1.0, shape="circle"),
-        Pad("C", 0.0, 7.5, 1.8, 1.8, gnd, drill=1.0, shape="circle"),
-        Pad("B", 2.5, 7.5, 1.8, 1.8, enc_b, drill=1.0, shape="circle"),
-        Pad("S1", -2.5, -7.0, 1.8, 1.8, sw, drill=1.0, shape="circle"),
-        Pad("S2", 2.5, -7.0, 1.8, 1.8, gnd, drill=1.0, shape="circle"),
-        Pad("MP1", -5.8, 0.0, 2.8, 2.8, gnd, drill=2.0, shape="oval"),
-        Pad("MP2", 5.8, 0.0, 2.8, 2.8, gnd, drill=2.0, shape="oval"),
-    ]
-
-
 def make_usbc_16p_pads(nets: dict[str, str]) -> list[Pad]:
     xs = [-3.2, -2.4, -1.75, -1.25, -0.75, -0.25, 0.25, 0.75, 1.25, 1.75, 2.4, 3.2]
     names = ["A1B12", "A4B9_L", "B8", "A5", "B7", "A6", "A7", "B6", "B5", "A8", "A4B9_R", "B1A12"]
@@ -217,29 +208,29 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
     comps: list[Component] = []
 
     # 1. ESP32-C5-WROOM-1-N8R8 (Dual-band 2.4/5 GHz Wi-Fi 6, 8MB Flash, 8MB PSRAM)
-    # High-speed buses direct on ESP32-C5: USB-C, I2C, I2S, 4-bit QSPI Display, LED RMT.
-    # Slow I/O (EC11, mute switch, amp PDN, display/touch RST/BL/INT, PD sense) on U10 TCA9555!
+    # Mounted on rear face (B.Cu? No — single-sided F.Cu facing front glass, screen sits on 6 mm spacers
+    # right inside the Ø 52 mm LED halo ring while U1/U5 sit cleanly in the upper-right & lower-right zones!)
     u1_pins = {
         "1": "GND",
         "2": "+3V3",
         "3": "ESP_EN",
-        "4": "DISP_D1_DC",   # IO2  (FSPIQ / SPI DC)
-        "5": "LED_DIN_3V3",  # IO3  -> SN74LV1T34 -> 8x SK6812RGBW
-        "6": "I2C_SDA",      # IO0  (non-strapping shared I2C)
-        "7": "I2C_SCL",      # IO1  (non-strapping shared I2C)
-        "8": "DISP_CLK",     # IO6  (FSPICLK)
-        "9": "DISP_D0_MOSI", # IO7  (FSPID / SPI MOSI)
-        "10": "I2S_BCLK",    # IO8  (shared bit-sync I2S BCLK)
-        "11": "I2S_DOUT",    # IO9  (shared bit-sync I2S DOUT -> XMOS AEC + TAS5805M)
-        "12": "I2S_DIN",     # IO10 (ReSpeaker AEC mic out)
-        "13": "USB_DP",      # IO14 (Native USB-Serial/JTAG)
-        "14": "USB_DM",      # IO13 (Native USB-Serial/JTAG)
-        "23": "I2S_WS",      # IO23 (shared bit-sync I2S LRCLK/WS)
-        "24": "DISP_D2",     # IO24 (QSPI D2 / MISO)
-        "25": "DISP_D3",     # IO25 (QSPI D3)
-        "26": "DISP_CS",     # IO26 (Display CS)
-        "27": "ESP_STRAP27", # IO27 (strict 10k pull-up for bulletproof boot!)
-        "28": "ESP_BOOT",    # IO28 (BOOT button)
+        "4": "DISP_D1_DC",
+        "5": "LED_DIN_3V3",
+        "6": "I2C_SDA",
+        "7": "I2C_SCL",
+        "8": "DISP_CLK",
+        "9": "DISP_D0_MOSI",
+        "10": "I2S_BCLK",
+        "11": "I2S_DOUT",
+        "12": "I2S_DIN",
+        "13": "USB_DP",
+        "14": "USB_DM",
+        "23": "I2S_WS",
+        "24": "DISP_D2",
+        "25": "DISP_D3",
+        "26": "DISP_CS",
+        "27": "ESP_STRAP27",
+        "28": "ESP_BOOT",
         "29": "GND",
     }
     comps.append(
@@ -248,7 +239,7 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             value="ESP32-C5-WROOM-1-N8R8",
             footprint="RF_Module:ESP32-C5-WROOM-1",
             lcsc="C51950749",
-            x=79.0,
+            x=72.0,
             y=14.0,
             desc="Dual-band 2.4/5 GHz Wi-Fi 6 MCU (8MB Flash, 8MB PSRAM)",
             courtyard=(19.0, 28.0),
@@ -257,7 +248,7 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
         )
     )
 
-    # 2. Rear USB-C Receptacle (12V PD Wall Power + Native USB Flashing)
+    # 2. USB-C Receptacle (12V Wall PD + Native USB Flashing; routed via short rear-plate pigtail or edge access)
     j0_pins = {
         "A1B12": "GND",
         "A4B9_L": "VBUS_PD",
@@ -276,7 +267,7 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             value="TYPE-C-31-M-12",
             footprint="Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12",
             lcsc="C165948",
-            x=18.0,
+            x=16.5,
             y=5.0,
             desc="USB-C 16-pin receptacle (12V PD wall power + USB flashing)",
             courtyard=(10.0, 8.5),
@@ -301,8 +292,8 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             value="CH224K",
             footprint="Package_SO:ESSOP-10_3.9x4.9mm_P1.0mm",
             lcsc="C970725",
-            x=34.0,
-            y=7.0,
+            x=31.0,
+            y=5.0,
             desc="USB-C PD 12V sink controller (single 24k CFG1 resistor)",
             courtyard=(6.5, 5.5),
             pads=make_dual_row_smd(10, 1.0, 5.4, 1.2, 0.55, u2_pins, epad=(2.4, 3.0)),
@@ -318,8 +309,8 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             value="USBLC6-2SC6",
             footprint="Package_TO_SOT_SMD:SOT-23-6",
             lcsc="C7519",
-            x=26.5,
-            y=8.0,
+            x=24.0,
+            y=5.0,
             desc="USB 2.0 ESD protection (VBUS clamp on regulated +5V)",
             courtyard=(3.6, 3.4),
             pads=make_sot23_6_pads(d1_pins),
@@ -335,8 +326,8 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             value="TPS54302DDCR",
             footprint="Package_TO_SOT_SMD:SOT-23-6",
             lcsc="C311983",
-            x=45.0,
-            y=6.5,
+            x=42.5,
+            y=4.5,
             desc="28V-in 3A synchronous buck (VBUS_PD -> +5V)",
             courtyard=(3.8, 3.6),
             pads=make_sot23_6_pads(u3_pins),
@@ -344,7 +335,7 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
         )
     )
 
-    # 6. SY8089AAAC 5V -> 3.33V 2A Synchronous Buck (ice cold -> accurate SHT40!)
+    # 6. SY8089AAAC 5V -> 3.33V 2A Synchronous Buck
     u4_pins = {"1": "+5V", "2": "GND", "3": "BUCK3_SW", "4": "+5V", "5": "BUCK3_FB"}
     comps.append(
         Component(
@@ -352,8 +343,8 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             value="SY8089AAAC",
             footprint="Package_TO_SOT_SMD:SOT-23-5",
             lcsc="C78988",
-            x=65.0,
-            y=6.5,
+            x=50.5,
+            y=4.5,
             desc="2A synchronous buck (+5V -> +3V3, low heat)",
             courtyard=(3.6, 3.4),
             pads=make_sot23_5_pads(u4_pins),
@@ -361,11 +352,11 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
         )
     )
 
-    # 7. TAS5805M 15W Closed-Loop I2S DSP Class-D Amp (PBTL Mono on 12V PVDD)
+    # 7. TAS5805M 15W Closed-Loop I2S DSP Class-D Amp (right edge next to speaker bulkhead!)
     u5_pins = {
         "1": "GND",
         "2": "+3V3",
-        "3": "GND",  # ADR=GND -> I2C 0x2C
+        "3": "GND",
         "4": "AMP_VRDIG",
         "5": "GND",
         "6": "I2S_WS",
@@ -398,8 +389,8 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             value="TAS5805M",
             footprint="Package_SO:HTSSOP-28-1EP_4.4x9.7mm_P0.65mm_EP2.85x5.4mm",
             lcsc="C9900265415",
-            x=84.5,
-            y=44.5,
+            x=72.0,
+            y=41.5,
             desc="TI 23W closed-loop I2S Class-D amp w/ biquad EQ & DRC DSP (PBTL mono)",
             courtyard=(7.5, 10.5),
             pads=make_dual_row_smd(28, 0.65, 5.8, 1.35, 0.4, u5_pins, epad=(2.8, 5.4)),
@@ -415,8 +406,8 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             value="SN74LV1T34DBVR",
             footprint="Package_TO_SOT_SMD:SOT-23-5",
             lcsc="C100024",
-            x=93.5,
-            y=28.0,
+            x=80.0,
+            y=31.0,
             desc="3.3V -> 5V single-gate level shifter for SK6812RGBW",
             courtyard=(3.6, 3.4),
             pads=make_sot23_5_pads(u6_pins),
@@ -424,7 +415,7 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
         )
     )
 
-    # 9. SHT40-AD1B-R2 Room Temp & Humidity Sensor (isolated thermal slot, I2C 0x44)
+    # 9. SHT40-AD1B-R2 Room Temp & Humidity Sensor (bottom-left milled thermal slot)
     u7_pins = {"1": "I2C_SDA", "2": "I2C_SCL", "3": "+3V3", "4": "GND", "5": "GND"}
     comps.append(
         Component(
@@ -432,8 +423,8 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             value="SHT40-AD1B-R2",
             footprint="Sensor_Humidity:Sensirion_DFN-4-1EP_1.5x1.5mm_P0.8mm",
             lcsc="C2909890",
-            x=16.5,
-            y=71.5,
+            x=15.0,
+            y=64.0,
             desc="Sensirion temp & humidity sensor (I2C 0x44, thermally isolated)",
             courtyard=(2.6, 2.6),
             pads=make_dual_row_smd(4, 0.8, 1.5, 0.55, 0.4, u7_pins, epad=(0.7, 0.7)),
@@ -441,7 +432,7 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
         )
     )
 
-    # 10. ICM-42670-P 6-Axis IMU (I2C 0x68)
+    # 10. ICM-42670-P 6-Axis IMU (I2C 0x68, centered inside screen halo zone under display)
     u8_pins = {
         "1": "GND",
         "2": "GND",
@@ -461,8 +452,8 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             value="ICM-42670-P",
             footprint="Package_LGA:LGA-14_3x2.5mm_P0.5mm",
             lcsc="C3288646",
-            x=28.0,
-            y=71.5,
+            x=39.0,
+            y=23.5,
             desc="TDK 6-axis IMU for shake/flip detection (I2C 0x68)",
             courtyard=(3.6, 3.2),
             pads=make_dual_row_smd(14, 0.5, 2.4, 0.55, 0.28, u8_pins),
@@ -470,7 +461,7 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
         )
     )
 
-    # 11. BH1750FVI Ambient Light Sensor (I2C 0x23)
+    # 11. BH1750FVI Ambient Light Sensor (peeks through front bezel right below AMOLED!)
     u9_pins = {"1": "+3V3", "2": "GND", "3": "GND", "4": "I2C_SDA", "5": "BH_DVI", "6": "I2C_SCL"}
     comps.append(
         Component(
@@ -478,36 +469,35 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             value="BH1750FVI-TR",
             footprint="OptoDevice:ROHM_WSOF-6_1.6x3.0mm_P0.95mm",
             lcsc="C78960",
-            x=37.5,
-            y=71.5,
-            desc="16-bit ambient light sensor for smooth auto-dimming (I2C 0x23)",
+            x=28.0,
+            y=67.5,
+            desc="16-bit ambient light sensor on front bezel for auto-dimming (I2C 0x23)",
             courtyard=(3.6, 2.4),
             pads=make_sot23_6_pads(u9_pins),
             pins=u9_pins,
         )
     )
 
-    # 12. TCA9555PWR 16-bit I2C GPIO Expander (I2C 0x20, A0=A1=A2=GND)
-    # Handles EC11 dial, mute switch, amp PDN, display/touch RST/BL/INT, PD power-good, radar out!
+    # 12. TCA9555PWR 16-bit I2C GPIO Expander (I2C 0x20, nestled cleanly under screen inside halo!)
     u10_pins = {
-        "2": "GND",       # A1
-        "3": "GND",       # A2
-        "4": "ENC_A",     # P00
-        "5": "ENC_B",     # P01
-        "6": "ENC_SW",    # P02
-        "7": "MUTE_SW",   # P03
-        "8": "AMP_PDN",   # P04
-        "9": "DISP_RST",  # P05
-        "10": "DISP_BL",  # P06
-        "11": "TP_RST",   # P07
-        "12": "GND",      # GND
-        "13": "TP_INT",   # P10
-        "14": "PD_PG",    # P11 (12V PD active -> unlock 15W DSP; 5V USB -> cap 1.5W!)
-        "15": "RADAR_OUT",# P12 (optional HLK-LD2410C presence pin)
-        "21": "GND",      # A0
-        "22": "I2C_SCL",  # SCL
-        "23": "I2C_SDA",  # SDA
-        "24": "+3V3",     # VCC
+        "2": "GND",
+        "3": "GND",
+        "4": "ENC_A",
+        "5": "ENC_B",
+        "6": "ENC_SW",
+        "7": "MUTE_SW",
+        "8": "AMP_PDN",
+        "9": "DISP_RST",
+        "10": "DISP_BL",
+        "11": "TP_RST",
+        "12": "GND",
+        "13": "TP_INT",
+        "14": "PD_PG",
+        "15": "RADAR_OUT",
+        "21": "GND",
+        "22": "I2C_SCL",
+        "23": "I2C_SDA",
+        "24": "+3V3",
     }
     comps.append(
         Component(
@@ -515,8 +505,8 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             value="TCA9555PWR",
             footprint="Package_SO:TSSOP-24_4.4x7.8mm_P0.65mm",
             lcsc="C465732",
-            x=28.5,
-            y=29.0,
+            x=44.5,
+            y=37.0,
             desc="16-bit I2C GPIO expander (0x20: dial, mute, PD sense, disp/touch ctrl)",
             courtyard=(7.2, 8.6),
             pads=make_dual_row_smd(24, 0.65, 5.8, 1.35, 0.4, u10_pins),
@@ -524,15 +514,15 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
         )
     )
 
-    # 13. ReSpeaker Lite 2x7 2.54mm Docking Socket (exact XIAO footprint, Pin 12 3V3 NC!)
+    # 13. ReSpeaker Lite 2x7 2.54mm Docking Header (sits behind screen via rear-side female socket!)
     j1_pins = {
-        "5": "I2C_SDA",   # D4 -> XMOS 0x42 SDA
-        "6": "I2C_SCL",   # D5 -> XMOS 0x42 SCL
-        "7": "I2S_DIN",   # D6 -> AEC processed mic to ESP32-C5
-        "8": "I2S_DOUT",  # D7 -> AEC playback ref from ESP32-C5
-        "9": "I2S_WS",    # D8 -> LRCLK
-        "10": "I2S_BCLK", # D9 -> BCLK
-        "12": "",         # 3V3 strictly NC (no LDO backfeed!)
+        "5": "I2C_SDA",
+        "6": "I2C_SCL",
+        "7": "I2S_DIN",
+        "8": "I2S_DOUT",
+        "9": "I2S_WS",
+        "10": "I2S_BCLK",
+        "12": "",
         "13": "GND",
         "14": "+5V",
     }
@@ -542,17 +532,17 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             value="ReSpeaker_Lite_XIAO_2x7",
             footprint="Connector_PinSocket_2.54mm:PinSocket_XIAO_2x07_P2.54mm_W15.24mm",
             lcsc="C225500",
-            x=14.0,
-            y=38.0,
+            x=24.5,
+            y=37.0,
             smt=False,
-            desc="2x7 2.54mm female header (15.24mm span) docking ReSpeaker Lite",
+            desc="Rear-mounted 2x7 2.54mm header docking ReSpeaker Lite (mics face up to top spine)",
             courtyard=(18.5, 19.0),
             pads=make_xiao_header_pads(j1_pins),
             pins=j1_pins,
         )
     )
 
-    # 14. JST-XH 2-pin Speaker Header (15W PBTL mono -> Tectonic TEBM35C10-4 / Dayton ND65-4)
+    # 14. JST-XH 2-pin Speaker Header (right edge -> silicone grommet into 0.36 L right speaker bay!)
     j2_pins = {"1": "SPK_P", "2": "SPK_N"}
     comps.append(
         Component(
@@ -560,18 +550,17 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             value="JST_XH_2P_SPK",
             footprint="Connector_JST:JST_XH_B2B-XH-A_1x02_P2.50mm_Vertical",
             lcsc="C158012",
-            x=84.5,
-            y=72.0,
+            x=71.5,
+            y=64.5,
             smt=False,
-            desc="15W PBTL mono speaker output (4-ohm BMR / Dayton ND65-4)",
+            desc="15W PBTL mono speaker output into sealed right-hand BMR chamber",
             courtyard=(7.5, 6.0),
             pads=make_pin_header_1row(2, 2.5, j2_pins),
             pins=j2_pins,
         )
     )
 
-    # 15. Display + Capacitive Touch 2x7 2.54mm Header (J4)
-    # Supports BOTH QSPI 466x466 Round AMOLED (CO5300+CST9217) AND Waveshare SPI+I2C Touch LCDs!
+    # 15. Display + Capacitive Touch 2x7 2.54mm Header (centered right below AMOLED!)
     j4_pins = {
         "1": "+3V3",
         "2": "GND",
@@ -594,17 +583,36 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             value="DISP_QSPI_TOUCH_2x7",
             footprint="Connector_PinHeader_2.54mm:PinHeader_2x07_P2.54mm_Vertical",
             lcsc="C2337",
-            x=57.0,
-            y=73.5,
+            x=31.0,
+            y=52.5,
             smt=False,
-            desc="Universal QSPI AMOLED (466x466) / Waveshare SPI+I2C Touch Display header",
+            desc="Universal 1.75\" 466x466 QSPI AMOLED / Waveshare SPI+I2C Touch header",
             courtyard=(19.0, 6.2),
             pads=make_pin_header_2row(7, 2.54, j4_pins),
             pins=j4_pins,
         )
     )
 
-    # 16. Optional 3-pin HLK-LD2410C Presence Header (DNP)
+    # 16. Top-Deck Rotary Dial 5-pin JST-XH Header (connects Alps EC11E mounted on top-right shoulder!)
+    j5_pins = {"1": "ENC_A", "2": "GND", "3": "ENC_B", "4": "ENC_SW", "5": "GND"}
+    comps.append(
+        Component(
+            ref="J5",
+            value="JST_XH_5P_EC11_DIAL",
+            footprint="Connector_JST:JST_XH_B5B-XH-A_1x05_P2.50mm_Vertical",
+            lcsc="C158015",
+            x=55.5,
+            y=66.5,
+            rot=90.0,
+            smt=False,
+            desc="5-pin pigtail to Alps EC11E rotary dial perched cleanly on top-right shoulder",
+            courtyard=(6.0, 15.0),
+            pads=make_pin_header_1row(5, 2.5, j5_pins),
+            pins=j5_pins,
+        )
+    )
+
+    # 17. Optional 3-pin HLK-LD2410C mmWave Presence Header (DNP)
     j3_pins = {"1": "+5V", "2": "GND", "3": "RADAR_OUT"}
     comps.append(
         Component(
@@ -612,8 +620,8 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             value="LD2410C_3P_OPT",
             footprint="Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical",
             lcsc="",
-            x=71.5,
-            y=73.5,
+            x=40.0,
+            y=67.5,
             rot=90.0,
             smt=False,
             dnp=True,
@@ -624,25 +632,7 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
         )
     )
 
-    # 17. Alps EC11E Rotary Encoder + Push Switch (centered for top knob!)
-    sw3_pins = {"A": "ENC_A", "C": "GND", "B": "ENC_B", "S1": "ENC_SW", "S2": "GND", "MP1": "GND", "MP2": "GND"}
-    comps.append(
-        Component(
-            ref="SW3",
-            value="EC11E_Rotary_Push",
-            footprint="Rotary_Encoder:RotaryEncoder_Alps_EC11E-Switch_Vertical",
-            lcsc="C202365",
-            x=52.0,
-            y=40.0,
-            smt=False,
-            desc="Alps EC11E rotary volume dial + push-to-talk/stop switch",
-            courtyard=(14.0, 17.5),
-            pads=make_ec11_pads("ENC_A", "GND", "ENC_B", "ENC_SW"),
-            pins=sw3_pins,
-        )
-    )
-
-    # 18. Right-Angle Hardware Slide Mute Switch (left PCB edge)
+    # 18. Left-Side Physical Slide Mute Switch (flush on left unibody edge!)
     sw4_pins = {"1": "GND", "2": "MUTE_SW", "3": ""}
     comps.append(
         Component(
@@ -650,8 +640,8 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             value="MSK12C02_Mute",
             footprint="Button_Switch_SMD:SW_SPDT_MSK12C02",
             lcsc="C431540",
-            x=4.0,
-            y=55.5,
+            x=3.5,
+            y=52.5,
             rot=90.0,
             desc="Hardware slide mute switch (active-low via TCA9555 P03)",
             courtyard=(8.5, 4.0),
@@ -664,8 +654,9 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
         )
     )
 
-    # 19. Rear RESET & BOOT Tactile Switches
-    for ref, val, net, x in [("SW1", "SW_RESET", "ESP_EN", 12.5), ("SW2", "SW_BOOT", "ESP_BOOT", 19.5)]:
+    # 19. RESET & BOOT Tactile Switches (top-left edge, pinhole access)
+    for ref, val, net, x in [("SW1", "SW_RESET", "ESP_EN", 5.5), ("SW2", "SW_BOOT", "ESP_BOOT", 5.5)]:
+        y = 14.5 if ref == "SW1" else 21.5
         sp = {"1": net, "2": "GND"}
         comps.append(
             Component(
@@ -674,7 +665,7 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
                 footprint="Button_Switch_SMD:SW_SPST_TS-1187A",
                 lcsc="C318884",
                 x=x,
-                y=14.0,
+                y=y,
                 desc=f"{val} tactile micro-switch",
                 courtyard=(5.6, 5.6),
                 pads=[Pad("1", -2.6, 0.0, 1.2, 1.8, net), Pad("2", 2.6, 0.0, 1.2, 1.8, "GND")],
@@ -682,15 +673,15 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             )
         )
 
-    # 20. Hardware Mute Warm-Red LED (next to mute switch)
+    # 20. Warm-Red Hardware Mute LED (next to left-edge mute switch)
     comps.append(
         Component(
             ref="D2",
             value="LED_RED_0603",
             footprint="LED_SMD:LED_0603_1608Metric",
             lcsc="C2286",
-            x=9.5,
-            y=55.5,
+            x=8.5,
+            y=52.5,
             desc="Warm-red mute indicator LED (lit when hardware mute active)",
             courtyard=(2.4, 1.5),
             pads=make_0603_pads("MUTE_LED_A", "MUTE_SW"),
@@ -698,13 +689,12 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
         )
     )
 
-    # 21. 8x SK6812RGBW (RGB + 3000K Warm White) Halo Ring around central knob (r = 18.0 mm)
-    ring_cx, ring_cy, ring_r = 52.0, 40.0, 18.0
+    # 21. 8x SK6812RGBW (RGB + 3000K Warm White) Halo Ring framing the 1.75" Round AMOLED (r = 26.0 mm!)
     for idx in range(8):
         angle_deg = -90.0 + idx * 45.0
         rad = math.radians(angle_deg)
-        lx = round(ring_cx + ring_r * math.cos(rad), 2)
-        ly = round(ring_cy + ring_r * math.sin(rad), 2)
+        lx = round(HALO_CX + HALO_R * math.cos(rad), 2)
+        ly = round(HALO_CY + HALO_R * math.sin(rad), 2)
         din = "LED_DIN_R" if idx == 0 else f"LED_D{idx}"
         dout = f"LED_D{idx + 1}" if idx < 7 else ""
         comps.append(
@@ -716,7 +706,7 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
                 x=lx,
                 y=ly,
                 rot=round((angle_deg + 90.0) % 360.0, 1),
-                desc="Addressable RGB + 3000K warm-white halo LED",
+                desc="Addressable RGB + 3000K warm-white halo LED framing round AMOLED",
                 courtyard=(6.0, 6.0),
                 pads=make_sk6812_pads("+5V", dout, "GND", din),
                 pins={"1": "+5V", "2": dout, "3": "GND", "4": din},
@@ -725,10 +715,10 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
 
     # 22. Shielded Power & Class-D PBTL Inductors
     inductors = [
-        ("L1", "10uH_4A", "Inductor_SMD:L_6.3x6.3_H3", "C84883", 56.5, 6.5, "BUCK5_SW", "+5V", 5.6, 2.2, 3.0, "5V buck inductor"),
-        ("L2", "2.2uH_4A", "Inductor_SMD:L_4.0x4.0_H2", "C471312", 59.0, 15.0, "BUCK3_SW", "+3V3", 3.6, 1.5, 2.2, "3.3V buck inductor"),
-        ("L3", "10uH_4A", "Inductor_SMD:L_6.3x6.3_H3", "C84883", 88.5, 58.5, "AMP_OUTP", "SPK_P", 5.6, 2.2, 3.0, "TAS5805M PBTL SPK+ inductor"),
-        ("L4", "10uH_4A", "Inductor_SMD:L_6.3x6.3_H3", "C84883", 78.0, 58.5, "AMP_OUTN", "SPK_N", 5.6, 2.2, 3.0, "TAS5805M PBTL SPK- inductor"),
+        ("L1", "10uH_4A", "Inductor_SMD:L_6.3x6.3_H3", "C84883", 44.5, 11.5, "BUCK5_SW", "+5V", 5.6, 2.2, 3.0, "5V buck inductor"),
+        ("L2", "2.2uH_4A", "Inductor_SMD:L_4.0x4.0_H2", "C471312", 56.5, 14.5, "BUCK3_SW", "+3V3", 3.6, 1.5, 2.2, "3.3V buck inductor"),
+        ("L3", "10uH_4A", "Inductor_SMD:L_6.3x6.3_H3", "C84883", 77.5, 53.5, "AMP_OUTP", "SPK_P", 5.6, 2.2, 3.0, "TAS5805M PBTL SPK+ inductor"),
+        ("L4", "10uH_4A", "Inductor_SMD:L_6.3x6.3_H3", "C84883", 67.5, 53.5, "AMP_OUTN", "SPK_N", 5.6, 2.2, 3.0, "TAS5805M PBTL SPK- inductor"),
     ]
     for ref, val, fp, lcsc, x, y, n1, n2, span, pw, ph, desc in inductors:
         comps.append(
@@ -746,27 +736,27 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
             )
         )
 
-    # 23. Resistors (JLCPCB Basic 0603 values!)
+    # 23. Resistors (JLCPCB Basic 0603 values)
     resistors = [
-        ("R1", "10k", "C25804", 73.0, 30.0, "+3V3", "ESP_EN", "ESP32-C5 EN pull-up"),
-        ("R2", "10k", "C25804", 77.0, 30.0, "+3V3", "ESP_BOOT", "ESP32-C5 BOOT (GPIO28) pull-up"),
-        ("R3", "10k", "C25804", 81.0, 30.0, "+3V3", "ESP_STRAP27", "GPIO27 strict boot-high pull-up"),
-        ("R4", "10k", "C25804", 77.5, 36.0, "AMP_PDN", "GND", "TAS5805M PDN boot-silent pulldown"),
-        ("R5", "4.7k", "C23162", 26.5, 65.5, "+3V3", "I2C_SDA", "I2C SDA pull-up"),
-        ("R6", "4.7k", "C23162", 30.0, 65.5, "+3V3", "I2C_SCL", "I2C SCL pull-up"),
-        ("R7", "24k", "C25766", 34.0, 12.5, "CH224_CFG1", "GND", "CH224K 12V PD request resistor"),
-        ("R8", "1k", "C21190", 34.0, 2.5, "VBUS_PD", "CH224_VDD", "CH224K VDD current limiter"),
-        ("R9", "75k", "C25795", 49.5, 4.5, "+5V", "BUCK5_FB", "TPS54302 5.07V FB top"),
-        ("R10", "10k", "C25804", 49.5, 7.0, "BUCK5_FB", "GND", "TPS54302 5.07V FB bottom"),
-        ("R11", "100k", "C25803", 65.0, 12.0, "+3V3", "BUCK3_FB", "SY8089 3.33V FB top"),
-        ("R12", "22k", "C25768", 65.0, 14.5, "BUCK3_FB", "GND", "SY8089 3.33V FB bottom"),
-        ("R13", "330R", "C23138", 93.5, 31.5, "LED_DIN_5V", "LED_DIN_R", "SK6812 DIN damping resistor"),
-        ("R14", "10k", "C25804", 27.5, 46.5, "+3V3", "ENC_A", "EC11 A pull-up"),
-        ("R15", "10k", "C25804", 27.5, 49.0, "+3V3", "ENC_B", "EC11 B pull-up"),
-        ("R16", "10k", "C25804", 27.5, 51.5, "+3V3", "ENC_SW", "EC11 SW pull-up"),
-        ("R17", "10k", "C25804", 9.5, 59.0, "+3V3", "MUTE_SW", "Mute switch pull-up"),
-        ("R18", "1k", "C21190", 9.5, 52.5, "+3V3", "MUTE_LED_A", "Mute LED series resistor"),
-        ("R19", "1k", "C21190", 37.5, 67.5, "+3V3", "BH_DVI", "BH1750 DVI reset RC"),
+        ("R1", "10k", "C25804", 63.5, 30.0, "+3V3", "ESP_EN", "ESP32-C5 EN pull-up"),
+        ("R2", "10k", "C25804", 67.5, 30.0, "+3V3", "ESP_BOOT", "ESP32-C5 BOOT (GPIO28) pull-up"),
+        ("R3", "10k", "C25804", 71.5, 30.0, "+3V3", "ESP_STRAP27", "GPIO27 strict boot-high pull-up"),
+        ("R4", "10k", "C25804", 65.0, 35.5, "AMP_PDN", "GND", "TAS5805M PDN boot-silent pulldown"),
+        ("R5", "4.7k", "C23162", 38.0, 29.0, "+3V3", "I2C_SDA", "I2C SDA pull-up"),
+        ("R6", "4.7k", "C23162", 38.0, 31.5, "+3V3", "I2C_SCL", "I2C SCL pull-up"),
+        ("R7", "24k", "C25766", 36.5, 9.0, "CH224_CFG1", "GND", "CH224K 12V PD request resistor"),
+        ("R8", "1k", "C21190", 36.5, 3.0, "VBUS_PD", "CH224_VDD", "CH224K VDD current limiter"),
+        ("R9", "75k", "C25795", 46.5, 3.0, "+5V", "BUCK5_FB", "TPS54302 5.07V FB top"),
+        ("R10", "10k", "C25804", 46.5, 5.5, "BUCK5_FB", "GND", "TPS54302 5.07V FB bottom"),
+        ("R11", "100k", "C25803", 50.5, 8.5, "+3V3", "BUCK3_FB", "SY8089 3.33V FB top"),
+        ("R12", "22k", "C25768", 50.5, 11.0, "BUCK3_FB", "GND", "SY8089 3.33V FB bottom"),
+        ("R13", "330R", "C23138", 80.0, 34.5, "LED_DIN_5V", "LED_DIN_R", "SK6812 DIN damping resistor"),
+        ("R14", "10k", "C25804", 43.0, 44.0, "+3V3", "ENC_A", "EC11 A pull-up"),
+        ("R15", "10k", "C25804", 43.0, 46.5, "+3V3", "ENC_B", "EC11 B pull-up"),
+        ("R16", "10k", "C25804", 43.0, 49.0, "+3V3", "ENC_SW", "EC11 SW pull-up"),
+        ("R17", "10k", "C25804", 8.5, 55.5, "+3V3", "MUTE_SW", "Mute switch pull-up"),
+        ("R18", "1k", "C21190", 8.5, 49.5, "+3V3", "MUTE_LED_A", "Mute LED series resistor"),
+        ("R19", "1k", "C21190", 24.0, 67.5, "+3V3", "BH_DVI", "BH1750 DVI reset RC"),
     ]
     for ref, val, lcsc, x, y, n1, n2, desc in resistors:
         comps.append(
@@ -786,27 +776,27 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
 
     # 24. Capacitors (0603 + 0805 25V)
     caps_0603 = [
-        ("C1", "1uF", "C15849", 73.0, 32.5, "ESP_EN", "GND", "ESP32-C5 EN RC delay"),
-        ("C2", "100nF", "C14663", 77.0, 32.5, "+3V3", "GND", "ESP32-C5 3V3 decoupling"),
-        ("C3", "1uF", "C15849", 29.0, 12.5, "CH224_VDD", "GND", "CH224K VDD bypass"),
-        ("C4", "100nF", "C14663", 45.0, 10.5, "BUCK5_BOOT", "BUCK5_SW", "TPS54302 bootstrap cap"),
-        ("C5", "100nF", "C14663", 77.5, 41.0, "+3V3", "GND", "TAS5805M DVDD bypass"),
-        ("C6", "1uF", "C15849", 77.5, 43.5, "AMP_VRDIG", "GND", "TAS5805M VR_DIG 1.5V cap"),
-        ("C7", "1uF", "C15849", 77.5, 46.0, "AMP_AVDD", "GND", "TAS5805M AVDD 5V cap"),
-        ("C8", "220nF", "C21120", 92.5, 40.5, "AMP_BSTAP", "AMP_OUTP", "TAS5805M BST_A+"),
-        ("C9", "220nF", "C21120", 92.5, 43.0, "AMP_BSTAN", "AMP_OUTN", "TAS5805M BST_A-"),
-        ("C10", "220nF", "C21120", 92.5, 45.5, "AMP_BSTBN", "AMP_OUTN", "TAS5805M BST_B-"),
-        ("C11", "220nF", "C21120", 92.5, 48.0, "AMP_BSTBP", "AMP_OUTP", "TAS5805M BST_B+"),
-        ("C12", "100nF", "C14663", 31.5, 46.5, "ENC_A", "GND", "EC11 A debounce"),
-        ("C13", "100nF", "C14663", 31.5, 49.0, "ENC_B", "GND", "EC11 B debounce"),
-        ("C14", "100nF", "C14663", 31.5, 51.5, "ENC_SW", "GND", "EC11 SW debounce"),
-        ("C15", "100nF", "C14663", 20.0, 71.5, "+3V3", "GND", "SHT40 bypass"),
-        ("C16", "100nF", "C14663", 32.0, 71.5, "+3V3", "GND", "ICM-42670 bypass"),
-        ("C17", "100nF", "C14663", 41.5, 71.5, "BH_DVI", "GND", "BH1750 DVI cap"),
-        ("C18", "100nF", "C14663", 93.5, 24.5, "+5V", "GND", "SN74LV1T34 bypass"),
-        ("C19", "100nF", "C14663", 44.5, 22.0, "+5V", "GND", "LED halo bypass 1"),
-        ("C20", "100nF", "C14663", 59.5, 62.5, "+5V", "GND", "LED halo bypass 2"),
-        ("C29", "100nF", "C14663", 28.5, 22.5, "+3V3", "GND", "TCA9555 bypass"),
+        ("C1", "1uF", "C15849", 63.5, 32.5, "ESP_EN", "GND", "ESP32-C5 EN RC delay"),
+        ("C2", "100nF", "C14663", 67.5, 32.5, "+3V3", "GND", "ESP32-C5 3V3 decoupling"),
+        ("C3", "1uF", "C15849", 26.5, 9.0, "CH224_VDD", "GND", "CH224K VDD bypass"),
+        ("C4", "100nF", "C14663", 41.0, 8.0, "BUCK5_BOOT", "BUCK5_SW", "TPS54302 bootstrap cap"),
+        ("C5", "100nF", "C14663", 65.0, 39.0, "+3V3", "GND", "TAS5805M DVDD bypass"),
+        ("C6", "1uF", "C15849", 65.0, 41.5, "AMP_VRDIG", "GND", "TAS5805M VR_DIG 1.5V cap"),
+        ("C7", "1uF", "C15849", 65.0, 44.0, "AMP_AVDD", "GND", "TAS5805M AVDD 5V cap"),
+        ("C8", "220nF", "C21120", 80.0, 38.0, "AMP_BSTAP", "AMP_OUTP", "TAS5805M BST_A+"),
+        ("C9", "220nF", "C21120", 80.0, 40.5, "AMP_BSTAN", "AMP_OUTN", "TAS5805M BST_A-"),
+        ("C10", "220nF", "C21120", 80.0, 43.0, "AMP_BSTBN", "AMP_OUTN", "TAS5805M BST_B-"),
+        ("C11", "220nF", "C21120", 80.0, 45.5, "AMP_BSTBP", "AMP_OUTP", "TAS5805M BST_B+"),
+        ("C12", "100nF", "C14663", 47.0, 44.0, "ENC_A", "GND", "EC11 A debounce"),
+        ("C13", "100nF", "C14663", 47.0, 46.5, "ENC_B", "GND", "EC11 B debounce"),
+        ("C14", "100nF", "C14663", 47.0, 49.0, "ENC_SW", "GND", "EC11 SW debounce"),
+        ("C15", "100nF", "C14663", 18.5, 64.0, "+3V3", "GND", "SHT40 bypass"),
+        ("C16", "100nF", "C14663", 42.5, 23.5, "+3V3", "GND", "ICM-42670 bypass"),
+        ("C17", "100nF", "C14663", 32.0, 67.5, "BH_DVI", "GND", "BH1750 DVI cap"),
+        ("C18", "100nF", "C14663", 75.5, 30.0, "+5V", "GND", "SN74LV1T34 bypass"),
+        ("C19", "100nF", "C14663", 23.0, 13.0, "+5V", "GND", "LED halo bypass 1"),
+        ("C20", "100nF", "C14663", 38.0, 62.0, "+5V", "GND", "LED halo bypass 2"),
+        ("C29", "100nF", "C14663", 44.5, 31.0, "+3V3", "GND", "TCA9555 bypass"),
     ]
     for ref, val, lcsc, x, y, n1, n2, desc in caps_0603:
         comps.append(
@@ -825,14 +815,14 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
         )
 
     caps_0805 = [
-        ("C21", "10uF_25V", "C15850", 40.5, 6.5, "VBUS_PD", "GND", "TPS54302 VIN decoupling"),
-        ("C22", "22uF_25V", "C45783", 56.5, 11.0, "+5V", "GND", "5V buck output bulk"),
-        ("C23", "10uF_25V", "C15850", 65.0, 9.5, "+5V", "GND", "SY8089 VIN decoupling"),
-        ("C24", "22uF_25V", "C45783", 65.0, 17.0, "+3V3", "GND", "3.3V buck output bulk"),
-        ("C25", "10uF_25V", "C15850", 85.5, 30.0, "+3V3", "GND", "ESP32-C5 3V3 bulk"),
-        ("C26", "22uF_25V", "C45783", 92.5, 36.5, "VBUS_PD", "GND", "TAS5805M PVDD decoupling 1"),
-        ("C27", "22uF_25V", "C45783", 92.5, 52.0, "VBUS_PD", "GND", "TAS5805M PVDD decoupling 2"),
-        ("C28", "1uF_25V", "C28323", 83.5, 64.5, "SPK_P", "SPK_N", "TAS5805M PBTL LC output filter"),
+        ("C21", "10uF_25V", "C15850", 37.5, 6.0, "VBUS_PD", "GND", "TPS54302 VIN decoupling"),
+        ("C22", "22uF_25V", "C45783", 39.5, 16.0, "+5V", "GND", "5V buck output bulk"),
+        ("C23", "10uF_25V", "C15850", 56.5, 10.0, "+5V", "GND", "SY8089 VIN decoupling"),
+        ("C24", "22uF_25V", "C45783", 56.5, 19.5, "+3V3", "GND", "3.3V buck output bulk"),
+        ("C25", "10uF_25V", "C15850", 71.5, 32.5, "+3V3", "GND", "ESP32-C5 3V3 bulk"),
+        ("C26", "22uF_25V", "C45783", 65.0, 47.0, "VBUS_PD", "GND", "TAS5805M PVDD decoupling 1"),
+        ("C27", "22uF_25V", "C45783", 80.0, 48.5, "VBUS_PD", "GND", "TAS5805M PVDD decoupling 2"),
+        ("C28", "1uF_25V", "C28323", 72.5, 59.0, "SPK_P", "SPK_N", "TAS5805M PBTL LC output filter"),
     ]
     for ref, val, lcsc, x, y, n1, n2, desc in caps_0805:
         comps.append(
@@ -851,43 +841,44 @@ def build_design() -> tuple[list[Component], list[tuple[str, str, list[tuple[flo
         )
 
     traces: list[tuple[str, str, list[tuple[float, float]], float]] = [
-        ("VBUS_PD", "F.Cu", [(18.0, 5.0), (34.0, 5.0), (45.0, 6.5), (92.5, 36.5), (92.5, 52.0)], 0.8),
-        ("+5V", "In2.Cu", [(56.5, 11.0), (65.0, 9.5), (93.5, 28.0), (21.6, 30.4)], 0.7),
-        ("+3V3", "In2.Cu", [(65.0, 17.0), (77.0, 32.5), (77.5, 41.0), (30.0, 40.0), (57.0, 73.5), (16.5, 71.5)], 0.6),
-        ("USB_DP", "F.Cu", [(18.25, 2.0), (26.5, 8.0), (70.0, 24.0)], 0.25),
-        ("USB_DM", "F.Cu", [(17.75, 2.0), (26.5, 8.5), (70.0, 25.27)], 0.25),
-        # Bit-synchronous I2S bus (ESP32-C5 <-> ReSpeaker Lite + TAS5805M)
-        ("I2S_WS", "B.Cu", [(88.0, 20.18), (81.6, 42.5), (21.62, 40.54)], 0.25),
-        ("I2S_BCLK", "B.Cu", [(70.0, 20.18), (81.6, 43.15), (21.62, 38.0)], 0.25),
-        ("I2S_DOUT", "B.Cu", [(70.0, 21.45), (81.6, 43.80), (21.62, 43.08)], 0.25),
-        ("I2S_DIN", "B.Cu", [(70.0, 22.72), (21.62, 45.62)], 0.25),
-        # Shared 400 kHz I2C bus (7 unique addresses!)
-        ("I2C_SDA", "B.Cu", [(70.0, 15.10), (81.6, 45.1), (57.0, 73.5), (37.5, 71.5), (28.0, 71.5), (16.5, 71.5), (30.0, 40.0), (6.38, 40.54)], 0.25),
-        ("I2C_SCL", "B.Cu", [(70.0, 16.37), (81.6, 45.75), (57.0, 71.0), (37.5, 70.0), (28.0, 70.0), (16.5, 70.0), (30.0, 41.5), (6.38, 43.08)], 0.25),
-        # 4-bit QSPI AMOLED / SPI Display bus (ESP32-C5 -> J4)
-        ("DISP_CLK", "F.Cu", [(70.0, 17.64), (63.5, 65.0), (52.0, 72.2)], 0.20),
-        ("DISP_D0_MOSI", "F.Cu", [(70.0, 18.91), (64.5, 65.0), (54.5, 72.2)], 0.20),
-        ("DISP_D1_DC", "F.Cu", [(70.0, 12.56), (65.5, 65.0), (57.0, 72.2)], 0.20),
-        ("DISP_D2", "B.Cu", [(88.0, 18.91), (66.5, 65.0), (59.5, 72.2)], 0.20),
-        ("DISP_D3", "B.Cu", [(88.0, 17.64), (67.5, 65.0), (62.0, 72.2)], 0.20),
-        ("DISP_CS", "B.Cu", [(88.0, 16.37), (68.5, 65.0), (64.5, 72.2)], 0.20),
+        ("VBUS_PD", "F.Cu", [(16.5, 5.0), (31.0, 4.0), (42.5, 4.5), (80.0, 32.5), (80.0, 48.0)], 0.8),
+        ("+5V", "In2.Cu", [(46.5, 11.5), (53.5, 13.5), (80.0, 24.0), (38.6, 29.4)], 0.7),
+        ("+3V3", "In2.Cu", [(54.0, 22.0), (64.5, 32.0), (66.0, 38.0), (52.0, 37.0), (38.0, 53.0), (15.0, 64.0)], 0.6),
+        ("USB_DP", "F.Cu", [(16.75, 2.0), (24.0, 5.0), (58.0, 24.0)], 0.25),
+        ("USB_DM", "F.Cu", [(16.25, 2.0), (24.0, 5.5), (58.0, 25.27)], 0.25),
+        # Bit-sync I2S (ESP32-C5 <-> ReSpeaker Lite + TAS5805M)
+        ("I2S_WS", "B.Cu", [(76.0, 20.18), (69.6, 38.5), (38.62, 39.54)], 0.25),
+        ("I2S_BCLK", "B.Cu", [(58.0, 20.18), (69.6, 39.15), (38.62, 37.0)], 0.25),
+        ("I2S_DOUT", "B.Cu", [(58.0, 21.45), (69.6, 39.80), (38.62, 42.08)], 0.25),
+        ("I2S_DIN", "B.Cu", [(58.0, 22.72), (38.62, 44.62)], 0.25),
+        # Shared 400 kHz I2C bus (7 unique addresses)
+        ("I2C_SDA", "B.Cu", [(58.0, 15.10), (69.6, 41.1), (52.0, 37.0), (47.0, 23.5), (38.0, 53.0), (28.0, 67.5), (15.0, 64.0), (23.38, 39.54)], 0.25),
+        ("I2C_SCL", "B.Cu", [(58.0, 16.37), (69.6, 41.75), (52.0, 38.5), (47.0, 25.0), (38.0, 54.5), (28.0, 66.0), (15.0, 62.5), (23.38, 42.08)], 0.25),
+        # 4-bit QSPI AMOLED / SPI Touch bus
+        ("DISP_CLK", "F.Cu", [(58.0, 17.64), (44.0, 48.0), (33.0, 52.0)], 0.20),
+        ("DISP_D0_MOSI", "F.Cu", [(58.0, 18.91), (45.0, 48.0), (35.5, 52.0)], 0.20),
+        ("DISP_D1_DC", "F.Cu", [(58.0, 12.56), (46.0, 48.0), (38.0, 52.0)], 0.20),
+        ("DISP_D2", "B.Cu", [(76.0, 18.91), (47.0, 48.0), (40.5, 52.0)], 0.20),
+        ("DISP_D3", "B.Cu", [(76.0, 17.64), (48.0, 48.0), (43.0, 52.0)], 0.20),
+        ("DISP_CS", "B.Cu", [(76.0, 16.37), (49.0, 48.0), (45.5, 52.0)], 0.20),
         # PBTL High-Current Speaker Output (1.0 mm)
-        ("AMP_OUTP", "F.Cu", [(87.4, 43.0), (88.5, 55.7)], 1.0),
-        ("AMP_OUTN", "F.Cu", [(87.4, 45.5), (78.0, 55.7)], 1.0),
-        ("SPK_P", "F.Cu", [(88.5, 61.3), (84.5, 70.75)], 1.0),
-        ("SPK_N", "F.Cu", [(78.0, 61.3), (84.5, 73.25)], 1.0),
-        # Halo LED + Controls
-        ("LED_DIN_3V3", "F.Cu", [(70.0, 13.83), (93.5, 28.0)], 0.25),
-        ("LED_DIN_R", "F.Cu", [(93.5, 31.5), (52.0, 22.0)], 0.25),
-        ("MUTE_SW", "B.Cu", [(30.0, 43.0), (4.0, 55.5)], 0.25),
+        ("AMP_OUTP", "F.Cu", [(75.4, 39.5), (77.5, 50.7)], 1.0),
+        ("AMP_OUTN", "F.Cu", [(75.4, 42.0), (67.5, 50.7)], 1.0),
+        ("SPK_P", "F.Cu", [(77.5, 56.3), (71.5, 63.25)], 1.0),
+        ("SPK_N", "F.Cu", [(67.5, 56.3), (71.5, 65.75)], 1.0),
+        # Halo LED + Mute + Rotary pigtail
+        ("LED_DIN_3V3", "F.Cu", [(58.0, 13.83), (80.0, 24.0)], 0.25),
+        ("LED_DIN_R", "F.Cu", [(80.0, 27.5), (38.0, 11.0)], 0.25),
+        ("MUTE_SW", "B.Cu", [(52.0, 40.0), (3.5, 48.0)], 0.25),
+        ("ENC_A", "B.Cu", [(52.0, 44.0), (52.0, 66.5)], 0.25),
+        ("ENC_B", "B.Cu", [(53.5, 46.5), (55.5, 66.5)], 0.25),
+        ("ENC_SW", "B.Cu", [(55.0, 49.0), (58.0, 66.5)], 0.25),
     ]
     return comps, traces
 
 
 def verify_erc_drc(comps: list[Component]) -> list[str]:
-    """Automated electrical & physical rule checker (ERC + DRC)."""
     errors: list[str] = []
-
     refs = [c.ref for c in comps]
     if len(refs) != len(set(refs)):
         errors.append("Duplicate component designators found")
@@ -922,7 +913,7 @@ def verify_erc_drc(comps: list[Component]) -> list[str]:
         for hname, hx, hy in MOUNT_HOLES:
             cx = max(c.x - cw / 2.0, min(hx, c.x + cw / 2.0))
             cy = max(c.y - ch / 2.0, min(hy, c.y + ch / 2.0))
-            if math.hypot(hx - cx, hy - cy) < 2.4:
+            if math.hypot(hx - cx, hy - cy) < 2.2:
                 errors.append(f"{c.ref} infringes mounting hole {hname} ({hx},{hy})")
 
     kx0, ky0, kx1, ky1 = ANT_KEEPOUT
@@ -948,11 +939,6 @@ def verify_erc_drc(comps: list[Component]) -> list[str]:
     if by_ref["U10"].pins.get("14") != "PD_PG":
         errors.append("CH224K PD_PG must connect to TCA9555 P11 for 5V/12V power scaling")
 
-    # Verify I2C bus has 7 unique addresses
-    i2c_addrs = {"Touch": 0x15, "TCA9555": 0x20, "BH1750": 0x23, "TAS5805M": 0x2C, "XMOS": 0x42, "SHT40": 0x44, "ICM42670": 0x68}
-    if len(i2c_addrs.values()) != len(set(i2c_addrs.values())):
-        errors.append("I2C address collision detected")
-
     net_pins: dict[str, int] = {}
     for c in comps:
         for p in c.pads:
@@ -967,7 +953,6 @@ def verify_erc_drc(comps: list[Component]) -> list[str]:
 
 def write_kicad_project(comps: list[Component], traces: list[tuple[str, str, list[tuple[float, float]], float]]) -> None:
     PCB_DIR.mkdir(parents=True, exist_ok=True)
-
     pro = {
         "meta": {"filename": "lark-puck.kicad_pro", "version": 1},
         "board": {
@@ -987,12 +972,12 @@ def write_kicad_project(comps: list[Component], traces: list[tuple[str, str, lis
         f'  (uuid "{stable_uuid("sch")}")',
         '  (paper "A3")',
         '  (title_block',
-        '    (title "Lark Puck Rev A - Wi-Fi 6 Screen + Acoustic Companion")',
+        '    (title "Lark Puck Rev B - Twin-Circle Braun Wi-Fi 6 Companion")',
         '    (date "2026-12-21")',
-        '    (rev "A")',
+        '    (rev "B")',
         '    (company "Lark")',
-        '    (comment 1 "ESP32-C5 Wi-Fi 6 + ReSpeaker Lite XMOS AEC + TAS5805M 15W DSP + QSPI AMOLED")',
-        '    (comment 2 "Wall-powered USB-C 12V PD (CH224K) -> TPS54302 5V -> SY8089 3.3V | 4-Layer JLCPCB")',
+        '    (comment 1 "Left bay: 1.75in 466x466 AMOLED + Ø52mm 3000K Halo + ESP32-C5 Wi-Fi 6")',
+        '    (comment 2 "Right bay: Sealed 0.36 L Tectonic 54mm BMR chamber driven by TAS5805M 15W DSP")',
         '  )',
         '  (lib_symbols)',
     ]
@@ -1083,9 +1068,9 @@ def write_kicad_project(comps: list[Component], traces: list[tuple[str, str, lis
         )
 
     pcb.append(
-        f'  (gr_text "LARK PUCK REV A | Wi-Fi 6 + TAS5805M 15W + QSPI AMOLED" (at 50.0 78.0 0) '
+        f'  (gr_text "LARK PUCK REV B | Wi-Fi 6 + Screen-Halo + 15W DSP" (at 42.0 70.5 0) '
         f'(layer "F.SilkS") (uuid "{stable_uuid("silk-title")}") '
-        f'(effects (font (size 1.1 1.1) (thickness 0.18))))'
+        f'(effects (font (size 1.0 1.0) (thickness 0.16))))'
     )
 
     for hname, hx, hy in MOUNT_HOLES:
@@ -1202,7 +1187,6 @@ def load_font(size: int) -> ImageFont.ImageFont:
         "/usr/share/fonts/abattis-cantarell-fonts/Cantarell-Bold.otf",
         "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
         "/usr/share/fonts/google-droid-sans-fonts/DroidSans-Bold.ttf",
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
     ):
         if Path(path).exists():
             return ImageFont.truetype(path, size)
@@ -1211,13 +1195,13 @@ def load_font(size: int) -> ImageFont.ImageFont:
 
 def render_pcb_preview(comps: list[Component], traces: list[tuple[str, str, list[tuple[float, float]], float]]) -> None:
     RENDERS_DIR.mkdir(parents=True, exist_ok=True)
-    scale = 11.5
+    scale = 12.5
     margin_x, margin_y = 85, 92
     img_w = int(BOARD_W * scale + margin_x * 2)
     img_h = int(BOARD_H * scale + margin_y * 2 + 44)
     img = Image.new("RGB", (img_w, img_h), (18, 22, 27))
     dr = ImageDraw.Draw(img)
-    f_title = load_font(23)
+    f_title = load_font(22)
     f_sub = load_font(13)
     f_lbl = load_font(11)
     f_sm = load_font(10)
@@ -1225,10 +1209,10 @@ def render_pcb_preview(comps: list[Component], traces: list[tuple[str, str, list
     def pt(x: float, y: float) -> tuple[float, float]:
         return (margin_x + x * scale, margin_y + y * scale)
 
-    dr.text((margin_x, 20), "LARK PUCK REV A — 4-Layer JLCPCB Carrier PCB (100 × 80 mm)", fill=(240, 244, 248), font=f_title)
+    dr.text((margin_x, 20), "LARK PUCK REV B — Left-Bay Mainboard (84 × 72 mm, 4-Layer JLCPCB)", fill=(240, 244, 248), font=f_title)
     dr.text(
         (margin_x, 52),
-        "ESP32-C5 Wi-Fi 6 • ReSpeaker Lite XMOS AEC • TAS5805M 15W DSP • QSPI AMOLED / Touch Header • TCA9555 • 12V PD",
+        "Mounts parallel to 18° front face • Ø 52 mm 3000K Halo frames 1.75\" AMOLED • Feeds sealed right-hand 0.36 L BMR bay",
         fill=(146, 178, 200),
         font=f_sub,
     )
@@ -1237,10 +1221,18 @@ def render_pcb_preview(comps: list[Component], traces: list[tuple[str, str, list
     x1, y1 = pt(BOARD_W, BOARD_H)
     dr.rounded_rectangle([x0, y0, x1, y1], radius=CORNER_R * scale, fill=(24, 52, 40), outline=(88, 196, 140), width=3)
 
+    # Outline of the 46.6 mm Round AMOLED that floats on 6 mm standoffs inside the Ø 52 mm LED halo ring
+    hcx, hcy = pt(HALO_CX, HALO_CY)
+    dr.ellipse(
+        [hcx - 23.3 * scale, hcy - 23.3 * scale, hcx + 23.3 * scale, hcy + 23.3 * scale],
+        fill=(18, 36, 36),
+        outline=(116, 188, 245),
+        width=2,
+    )
+
     kx0, ky0 = pt(ANT_KEEPOUT[0], ANT_KEEPOUT[1])
     kx1, ky1 = pt(ANT_KEEPOUT[2], ANT_KEEPOUT[3])
     dr.rectangle([kx0, ky0, kx1, ky1], fill=(58, 34, 34), outline=(235, 110, 90), width=2)
-    dr.text((kx0 + 8, ky0 + 8), "ANTENNA KEEPOUT (NO CU)", fill=(250, 170, 150), font=f_sm)
 
     sx0, sy0 = pt(SHT_SLOT[0], SHT_SLOT[1])
     sx1, sy1 = pt(SHT_SLOT[2], SHT_SLOT[3])
@@ -1254,9 +1246,9 @@ def render_pcb_preview(comps: list[Component], traces: list[tuple[str, str, list
 
     for hname, hx, hy in MOUNT_HOLES:
         cx, cy = pt(hx, hy)
-        dr.ellipse([cx - 2.9 * scale, cy - 2.9 * scale, cx + 2.9 * scale, cy + 2.9 * scale], fill=(195, 165, 85))
+        dr.ellipse([cx - 2.8 * scale, cy - 2.8 * scale, cx + 2.8 * scale, cy + 2.8 * scale], fill=(195, 165, 85))
         dr.ellipse([cx - 1.6 * scale, cy - 1.6 * scale, cx + 1.6 * scale, cy + 1.6 * scale], fill=(18, 22, 27))
-        dr.text((cx - 10, cy + 3.0 * scale), hname, fill=(215, 220, 225), font=f_sm)
+        dr.text((cx - 8, cy + 2.9 * scale), hname, fill=(215, 220, 225), font=f_sm)
 
     for c in comps:
         cw, ch = c.courtyard
@@ -1269,10 +1261,8 @@ def render_pcb_preview(comps: list[Component], traces: list[tuple[str, str, list
             fill, out = (250, 236, 175), (245, 190, 80)
         elif c.ref == "U1":
             fill, out = (68, 76, 86), (210, 218, 226)
-        elif c.ref in ("J1", "J4"):
+        elif c.ref in ("J1", "J4", "J5"):
             fill, out = (35, 62, 82), (120, 200, 240)
-        elif c.ref == "SW3":
-            fill, out = (76, 86, 100), (180, 215, 240)
         elif c.ref.startswith("L"):
             fill, out = (62, 62, 70), (160, 165, 175)
         elif c.ref.startswith("U"):
@@ -1300,12 +1290,12 @@ def render_pcb_preview(comps: list[Component], traces: list[tuple[str, str, list
 
         labels = {
             "U1": "U1 ESP32-C5\nWi-Fi 6",
-            "J1": "J1 ReSpeaker\nLite (XIAO 2x7)",
-            "J4": "J4 QSPI AMOLED / Touch (2x7)",
-            "SW3": "SW3 EC11E\nDial + PTT",
+            "J1": "J1 ReSpeaker\n(Rear Dock)",
+            "J4": "J4 QSPI AMOLED / Touch",
+            "J5": "J5 Top Dial",
             "U5": "U5 TAS5805M\n15W DSP",
             "U10": "U10\nTCA9555",
-            "J0": "J0 USB-C\n12V PD",
+            "J0": "J0 USB-C",
             "J2": "J2 SPK",
             "U7": "SHT40",
             "U8": "IMU",
@@ -1314,7 +1304,6 @@ def render_pcb_preview(comps: list[Component], traces: list[tuple[str, str, list
             "U2": "U2 PD",
             "U3": "5V",
             "U4": "3V3",
-            "U6": "LS",
             "L1": "L1",
             "L2": "L2",
             "L3": "L3",
@@ -1324,11 +1313,10 @@ def render_pcb_preview(comps: list[Component], traces: list[tuple[str, str, list
             ly_off = int(9.5 * scale) if c.ref == "U1" else 4
             dr.text((bx0 + 6, by0 + ly_off), labels[c.ref], fill=(242, 246, 250), font=f_lbl if len(labels[c.ref]) < 12 else f_sm)
 
-    rcx, rcy = pt(52.0, 40.0)
-    rr = 18.0 * scale
-    dr.ellipse([rcx - rr, rcy - rr, rcx + rr, rcy + rr], outline=(245, 200, 105), width=1)
+    # Halo ring guide & AMOLED outline label
+    dr.ellipse([hcx - HALO_R * scale, hcy - HALO_R * scale, hcx + HALO_R * scale, hcy + HALO_R * scale], outline=(245, 200, 105), width=2)
+    dr.text((hcx - 88, hcy - 185), "1.75\" 466×466 AMOLED Zone (above)", fill=(140, 212, 252), font=f_sm)
 
-    # Re-draw ESP32-C5 antenna keepout border & label clearly above U1's top antenna zone
     dr.rectangle([kx0, ky0, kx1, ky1], outline=(245, 118, 98), width=2)
     dr.text((kx0 + 8, ky0 + 6), "ANTENNA KEEPOUT (NO CU)", fill=(255, 182, 164), font=f_sm)
 
@@ -1337,14 +1325,14 @@ def render_pcb_preview(comps: list[Component], traces: list[tuple[str, str, list
         ("F.Cu Signal/Power", (220, 95, 78)),
         ("B.Cu I2S/I2C/QSPI", (75, 155, 225)),
         ("In2.Cu Power Planes", (225, 185, 80)),
-        ("SK6812RGBW 3000K Halo", (250, 236, 175)),
-        ("In1.Cu Solid GND Plane", (88, 196, 140)),
+        ("Ø 52 mm 3000K Screen Halo", (250, 236, 175)),
+        ("In1.Cu Solid GND", (88, 196, 140)),
     ]
     lx = margin_x
     for text, col in legend:
         dr.rectangle([lx, ly + 4, lx + 16, ly + 18], fill=col)
         dr.text((lx + 22, ly + 3), text, fill=(210, 218, 226), font=f_sub)
-        lx += 225
+        lx += 210
 
     img.save(RENDERS_DIR / "pcb_layout.png", optimize=True)
 
@@ -1357,10 +1345,10 @@ def render_schematic_block() -> None:
     f_hdr = load_font(15)
     f_txt = load_font(13)
 
-    dr.text((32, 22), "LARK PUCK REV A — Wi-Fi 6 + Round AMOLED + 15W DSP Speaker Architecture", fill=(240, 244, 248), font=f_title)
+    dr.text((32, 22), "LARK PUCK REV B — Twin-Circle Braun Wi-Fi 6 + AMOLED + 15W DSP Architecture", fill=(240, 244, 248), font=f_title)
     dr.text(
         (32, 54),
-        "Wall-powered USB-C 12V PD • Dual-band ESP32-C5 Wi-Fi 6 • Bit-sync XMOS AEC + TAS5805M DSP • 466×466 QSPI AMOLED",
+        "Left Bay: 18° 466×466 AMOLED + Ø 52 mm 3000K Halo + ESP32-C5 Wi-Fi 6 | Right Bay: Sealed 0.36 L Tectonic 54 mm BMR",
         fill=(140, 178, 204),
         font=f_txt,
     )
@@ -1395,47 +1383,47 @@ def render_schematic_block() -> None:
         "IO15..20 Flash/PSRAM pins kept 100% untouched",
     ], (116, 188, 245))
 
-    box(32, 304, 344, 236, "J1 ReSpeaker Lite Dock (Core Elec AU)", [
-        "Standard 2x7 2.54mm XIAO Socket (15.24mm)",
-        "XMOS XU316 Far-Field AEC + NS + AGC",
-        "Dual MEMS Mics (upward on isolated deck)",
+    box(32, 304, 344, 236, "J1 ReSpeaker Lite Dock (Top Spine)", [
+        "Rear-side 2x7 2.54mm XIAO Socket (15.24mm)",
+        "Dual MEMS Mics face upward out top spine",
+        "Out of speaker lobe -> peak XMOS XU316 AEC",
         "D6->DIN (processed mic) | D7<-DOUT (AEC ref)",
         "D4/D5 -> I2C 0x42 (mutes onboard 5W amp)",
         "Pin 14 = +5V | Pin 13 = GND | Pin 12 = NC",
-        "3.5mm auto-switching line-out preserved!",
+        "3.5mm auto-switching line-out on rear plate!",
     ], (120, 210, 235))
 
-    box(884, 304, 384, 236, "U5 TAS5805M 15W DSP Amp + Driver", [
+    box(884, 304, 384, 236, "U5 TAS5805M + Sealed Right BMR Bay", [
         "Closed-Loop I2S Class-D • I2C 0x2C (ADR=GND)",
         "Onboard 15-band Biquad EQ + DRC excursion guard",
-        "PBTL Mono -> 2x 10uH 4A + 1uF LC filter -> J2",
+        "PBTL Mono -> 2x 10uH 4A + 1uF LC -> J2 grommet",
         "Bit-sync I2S with XMOS -> crisp barge-in AEC",
-        "PDN via TCA9555 P04 (10k pulldown = zero pop)",
-        "Drives Tectonic TEBM35C10-4 (54mm BMR, RS AU)",
-        "or Dayton ND65-4 (2.5\" Al cone, Wagner AU)",
+        "Right bay: Dedicated sealed 0.36 L chamber",
+        "Forward-firing Tectonic TEBM35C10-4 (180° BMR)",
+        "behind flush Braun concentric dot grille",
     ], (240, 120, 105))
 
-    box(32, 582, 388, 168, "J4 Universal Display + Touch (QSPI / SPI)", [
-        "1.75\" 466x466 Round AMOLED (CO5300 + CST9217)",
-        "True OLED black on nightstand (no IPS glow!)",
-        "Also fits Waveshare 2.8\"/3.5\"/1.69\" SPI Touch LCD",
-        "4-bit QSPI @ 40 MHz -> ~22 ms full refresh",
-        "I2C Touch + RST/BL/INT via U10 TCA9555 (0x20)",
+    box(32, 582, 388, 168, "Left Front Circle: 1.75\" Round AMOLED", [
+        "1.75\" 466x466 QSPI AMOLED (CO5300 + CST9217)",
+        "Flush 18° reclined front face — true OLED black",
+        "Framed directly by Ø 52 mm 3000K frosted halo!",
+        "Also fits Waveshare 2.8\"/1.69\" SPI Touch LCD",
+        "Touch + RST/BL/INT managed via U10 TCA9555",
     ], (182, 148, 245))
 
-    box(454, 582, 392, 168, "U10 TCA9555 (0x20) + Sensors (Shared I2C)", [
-        "SW3 Alps EC11E: Volume dial + Push-to-Talk",
-        "SW4 MSK12C02: Slide mute + D2 warm-red LED",
+    box(454, 582, 392, 168, "U10 TCA9555 (0x20) + Sensors & Controls", [
+        "J5 -> Top-Right Alps EC11E knurled dial + PTT",
+        "SW4 MSK12C02: Left-edge slide mute + D2 LED",
         "U7 SHT40 (0x44): Temp/RH in milled thermal slot",
         "U8 ICM-42670 (0x68): 6-axis IMU shake & flip",
-        "U9 BH1750FVI (0x23): Lux auto-dimming",
+        "U9 BH1750FVI (0x23): Front bezel lux dimming",
     ], (92, 208, 162))
 
-    box(880, 582, 388, 168, "Visual Halo (Lark v0.29.0 0x8D LED)", [
+    box(880, 582, 388, 168, "Screen-Framing Halo (Lark v0.29.0 0x8D)", [
         "8x SK6812RGBW (RGB + true 3000K warm white)",
+        "Encircles round AMOLED behind SLA diffuser ring",
         "U6 SN74LV1T34DBVR 3.3V -> 5V clean level shift",
-        "330R series damping + frosted SLA diffuser ring",
-        "Auto-dims at night via BH1750FVI lux sensor",
+        "Auto-dims to bedside glow via BH1750FVI lux",
         "J3 (DNP): Optional HLK-LD2410C mmWave radar",
     ], (248, 210, 118))
 

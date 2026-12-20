@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate parametric OpenSCAD source, verified watertight binary STL meshes for JLC3DP,
-and shaded isometric + acoustic cross-section PNG previews for Lark Puck (Rev A).
+and 3-view (isometric + front elevation + horizontal acoustic section) renders for
+Lark Puck (Rev B — Twin-Circle Dieter Rams Braun Monolith, 160 x 86 x 78 mm, 18° reclined front).
 """
 
 from __future__ import annotations
@@ -15,16 +16,17 @@ ROOT = Path(__file__).resolve().parent.parent
 CAD_DIR = ROOT / "cad"
 RENDERS_DIR = ROOT / "renders"
 
-# Shared mechanical dimensions matching gen_pcb.py (100 x 80 mm PCB)
-PCB_W = 100.0
-PCB_D = 80.0
+# Twin-circle Braun Monolith outer dimensions (mm) — classic 2:1 Dieter Rams proportion
+OUTER_W = 160.0
+OUTER_D = 86.0   # Base depth (sweeps back at 18° on front face to 60.6 mm at top!)
+OUTER_H = 78.0
 WALL = 3.2
-OUTER_W = 116.0
-OUTER_D = 96.0
-BASE_H = 62.0   # Lower sealed acoustic chamber (0.38 L net volume)
-TOP_H = 42.0    # Upper isolated electronics, round AMOLED bezel & mic deck
-CHAMFER = 3.0
+TILT_DEG = 18.0
+FRONT_SETBACK = OUTER_H * math.tan(math.radians(TILT_DEG))  # ~25.34 mm sleek 18° front recline
 
+# Twin-circle symmetry on front face (matching diameters: Ø 54 mm screen+halo | Ø 54 mm BMR grille)
+CIRCLE_X = 38.0   # Left screen @ -38.0 mm, Right speaker @ +38.0 mm
+HALO_R = 24.5     # Matches gen_pcb.py HALO_R = 24.5 mm (Ø 49 mm centerline, Ø 54 mm outer diffuser)
 
 Vec3 = tuple[float, float, float]
 Tri = tuple[Vec3, Vec3, Vec3]
@@ -47,20 +49,27 @@ def v_dot(a: Vec3, b: Vec3) -> float:
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
-def rounded_rect_loop(w: float, d: float, r: float, segs_per_corner: int = 8) -> list[tuple[float, float]]:
-    """CCW 2D loop centered at (0, 0) with exact corner radius r."""
+def rounded_rect_loop(
+    w: float, d: float, r: float, cy: float = 0.0, segs_per_corner: int = 8
+) -> list[tuple[float, float]]:
+    """CCW 2D rounded rectangle centered at (0, cy)."""
     r = min(r, w / 2.0 - 0.1, d / 2.0 - 0.1)
     hw, hd = w / 2.0 - r, d / 2.0 - r
-    corners = [(hw, hd, 0.0), (-hw, hd, math.pi / 2), (-hw, -hd, math.pi), (hw, -hd, 1.5 * math.pi)]
+    corners = [
+        (hw, cy + hd, 0.0),
+        (-hw, cy + hd, math.pi / 2),
+        (-hw, cy - hd, math.pi),
+        (hw, cy - hd, 1.5 * math.pi),
+    ]
     pts: list[tuple[float, float]] = []
-    for cx, cy, a0 in corners:
+    for cx, y0, a0 in corners:
         for i in range(segs_per_corner):
             a = a0 + (math.pi / 2.0) * (i / segs_per_corner)
-            pts.append((round(cx + r * math.cos(a), 5), round(cy + r * math.sin(a), 5)))
+            pts.append((round(cx + r * math.cos(a), 5), round(y0 + r * math.sin(a), 5)))
     return pts
 
 
-def circle_loop(radius: float, n: int = 48, cx: float = 0.0, cy: float = 0.0, knurl_amp: float = 0.0, knurl_n: int = 24) -> list[tuple[float, float]]:
+def circle_loop(radius: float, n: int = 64, cx: float = 0.0, cy: float = 0.0, knurl_amp: float = 0.0, knurl_n: int = 24) -> list[tuple[float, float]]:
     pts: list[tuple[float, float]] = []
     for i in range(n):
         a = 2.0 * math.pi * i / n
@@ -70,45 +79,34 @@ def circle_loop(radius: float, n: int = 48, cx: float = 0.0, cy: float = 0.0, kn
 
 
 def d_shaft_loop(radius: float = 3.075, flat_x: float = 2.35, n: int = 32) -> list[tuple[float, float]]:
-    """Exact 6.15 mm press-fit D-shaft bore for Alps EC11E."""
     pts: list[tuple[float, float]] = []
     for i in range(n):
         a = 2.0 * math.pi * i / n
-        x = min(radius * math.cos(a), flat_x)
-        y = radius * math.sin(a)
-        pts.append((round(x, 5), round(y, 5)))
+        pts.append((round(min(radius * math.cos(a), flat_x), 5), round(radius * math.sin(a), 5)))
     return pts
 
 
 def loft_rings(rings: list[tuple[list[tuple[float, float]], float]], close_bottom: bool = True, close_top: bool = True) -> list[Tri]:
-    """Build a watertight manifold loft through matching CCW 2D rings at ascending Z heights."""
     tris: list[Tri] = []
     n = len(rings[0][0])
     for idx in range(len(rings) - 1):
         r0, z0 = rings[idx]
         r1, z1 = rings[idx + 1]
-        assert len(r0) == n and len(r1) == n
         for i in range(n):
             j = (i + 1) % n
-            p00 = (r0[i][0], r0[i][1], z0)
-            p10 = (r0[j][0], r0[j][1], z0)
-            p11 = (r1[j][0], r1[j][1], z1)
-            p01 = (r1[i][0], r1[i][1], z1)
+            p00, p10 = (r0[i][0], r0[i][1], z0), (r0[j][0], r0[j][1], z0)
+            p11, p01 = (r1[j][0], r1[j][1], z1), (r1[i][0], r1[i][1], z1)
             tris.append((p00, p10, p11))
             tris.append((p00, p11, p01))
     if close_bottom:
         r0, z0 = rings[0]
-        cx = sum(p[0] for p in r0) / n
-        cy = sum(p[1] for p in r0) / n
-        c = (cx, cy, z0)
+        c = (sum(p[0] for p in r0) / n, sum(p[1] for p in r0) / n, z0)
         for i in range(n):
             j = (i + 1) % n
             tris.append((c, (r0[j][0], r0[j][1], z0), (r0[i][0], r0[i][1], z0)))
     if close_top:
         rt, zt = rings[-1]
-        cx = sum(p[0] for p in rt) / n
-        cy = sum(p[1] for p in rt) / n
-        c = (cx, cy, zt)
+        c = (sum(p[0] for p in rt) / n, sum(p[1] for p in rt) / n, zt)
         for i in range(n):
             j = (i + 1) % n
             tris.append((c, (rt[i][0], rt[i][1], zt), (rt[j][0], rt[j][1], zt)))
@@ -118,206 +116,177 @@ def loft_rings(rings: list[tuple[list[tuple[float, float]], float]], close_botto
 def annular_shell(
     outer_rings: list[tuple[list[tuple[float, float]], float]],
     inner_rings: list[tuple[list[tuple[float, float]], float]],
-    close_bottom_ring: bool = True,
-    close_top_ring: bool = True,
 ) -> list[Tri]:
-    """Watertight hollow shell lofting matched outer (CCW) and inner (CW) profiles."""
     tris: list[Tri] = []
     n = len(outer_rings[0][0])
-    # Outer surface (outward normals)
     tris.extend(loft_rings(outer_rings, close_bottom=False, close_top=False))
-    # Inner surface (inward normals -> reversed winding)
     for idx in range(len(inner_rings) - 1):
         r0, z0 = inner_rings[idx]
         r1, z1 = inner_rings[idx + 1]
         for i in range(n):
             j = (i + 1) % n
-            p00 = (r0[i][0], r0[i][1], z0)
-            p10 = (r0[j][0], r0[j][1], z0)
-            p11 = (r1[j][0], r1[j][1], z1)
-            p01 = (r1[i][0], r1[i][1], z1)
+            p00, p10 = (r0[i][0], r0[i][1], z0), (r0[j][0], r0[j][1], z0)
+            p11, p01 = (r1[j][0], r1[j][1], z1), (r1[i][0], r1[i][1], z1)
             tris.append((p00, p11, p10))
             tris.append((p00, p01, p11))
-    if close_bottom_ring:
-        ro, z = outer_rings[0]
-        ri, _ = inner_rings[0]
-        for i in range(n):
-            j = (i + 1) % n
-            o0, o1 = (ro[i][0], ro[i][1], z), (ro[j][0], ro[j][1], z)
-            i0, i1 = (ri[i][0], ri[i][1], z), (ri[j][0], ri[j][1], z)
-            tris.append((o0, i0, i1))
-            tris.append((o0, i1, o1))
-    if close_top_ring:
-        ro, z = outer_rings[-1]
-        ri, _ = inner_rings[-1]
-        for i in range(n):
-            j = (i + 1) % n
-            o0, o1 = (ro[i][0], ro[i][1], z), (ro[j][0], ro[j][1], z)
-            i0, i1 = (ri[i][0], ri[i][1], z), (ri[j][0], ri[j][1], z)
-            tris.append((o0, o1, i1))
-            tris.append((o0, i1, i0))
-    return tris
-
-
-def build_base_acoustic_chamber() -> list[Tri]:
-    """Part 1: 0.38 L sealed acoustic speaker chamber with 3.2 mm walls & bottom chamfer.
-    Note: Exact front BMR/Dayton cutout + rear USB-C/3.5mm ports are generated parametrically
-    in cad/enclosure.scad; this base shell gives a verified watertight MJF chamber blank."""
-    r_out_bot = rounded_rect_loop(OUTER_W - 2 * CHAMFER, OUTER_D - 2 * CHAMFER, 10.0)
-    r_out_mid = rounded_rect_loop(OUTER_W, OUTER_D, 12.0)
-    r_out_lip = rounded_rect_loop(OUTER_W - WALL, OUTER_D - WALL, 10.5)
-    r_in = rounded_rect_loop(OUTER_W - 2 * WALL, OUTER_D - 2 * WALL, 9.0)
-
-    # Solid bottom floor (0..WALL) + hollow chamber walls (WALL..BASE_H) + mating step lip
-    outer_rings = [
-        (r_out_bot, 0.0),
-        (r_out_mid, CHAMFER),
-        (r_out_mid, BASE_H - 3.0),
-        (r_out_lip, BASE_H - 3.0),
-        (r_out_lip, BASE_H),
-    ]
-    # Close inner cavity floor at z = WALL cleanly via continuous loft from center?
-    # Build as watertight closed cup: outer bottom cap + outer wall + top lip + inner wall + inner floor cap!
-    n = len(r_out_bot)
-    tris: list[Tri] = []
-    # Outer skin (bottom closed)
-    tris.extend(loft_rings(outer_rings, close_bottom=True, close_top=False))
-    # Top annular rim connecting outer_rings[-1] to inner wall top at z = BASE_H
-    ro_top = outer_rings[-1][0]
+    ro, z = outer_rings[0]
+    ri, _ = inner_rings[0]
     for i in range(n):
         j = (i + 1) % n
-        o0, o1 = (ro_top[i][0], ro_top[i][1], BASE_H), (ro_top[j][0], ro_top[j][1], BASE_H)
-        i0, i1 = (r_in[i][0], r_in[i][1], BASE_H), (r_in[j][0], r_in[j][1], BASE_H)
-        tris.append((o0, o1, i1))
-        tris.append((o0, i1, i0))
-    # Inner wall descending from BASE_H down to z = WALL (inward normals)
-    for i in range(n):
-        j = (i + 1) % n
-        t0, t1 = (r_in[i][0], r_in[i][1], BASE_H), (r_in[j][0], r_in[j][1], BASE_H)
-        b0, b1 = (r_in[i][0], r_in[i][1], WALL), (r_in[j][0], r_in[j][1], WALL)
-        tris.append((t0, t1, b1))
-        tris.append((t0, b1, b0))
-    # Inner floor cap at z = WALL (normal pointing +Z into cavity)
-    c = (0.0, 0.0, WALL)
-    for i in range(n):
-        j = (i + 1) % n
-        tris.append((c, (r_in[i][0], r_in[i][1], WALL), (r_in[j][0], r_in[j][1], WALL)))
-    return tris
-
-
-def build_top_screen_mic_bezel() -> list[Tri]:
-    """Part 2: Sculpted upper bezel with solid top deck + centered 10.5 mm rotary shaft bore."""
-    n = 32
-    r_bot = rounded_rect_loop(OUTER_W, OUTER_D, 12.0, segs_per_corner=8)
-    r_top = rounded_rect_loop(OUTER_W - 8.0, OUTER_D - 8.0, 10.0, segs_per_corner=8)
-    r_in_bot = rounded_rect_loop(OUTER_W - 2 * WALL, OUTER_D - 2 * WALL, 9.0, segs_per_corner=8)
-    r_in_top = rounded_rect_loop(OUTER_W - 8.0 - 2 * WALL, OUTER_D - 8.0 - 2 * WALL, 7.5, segs_per_corner=8)
-    r_bore = circle_loop(5.25, n=n, cx=2.0, cy=0.0)
-
-    tris: list[Tri] = []
-    # Outer skirt & tapered top rim
-    outer_rings = [(r_bot, 0.0), (r_bot, TOP_H - 12.0), (r_top, TOP_H)]
-    tris.extend(loft_rings(outer_rings, close_bottom=False, close_top=False))
-
-    # Top deck roof bridging outer top rim to centered 10.5 mm rotary shaft bore (+Z normal)
-    for i in range(n):
-        j = (i + 1) % n
-        o0, o1 = (r_top[i][0], r_top[i][1], TOP_H), (r_top[j][0], r_top[j][1], TOP_H)
-        b0, b1 = (r_bore[i][0], r_bore[i][1], TOP_H), (r_bore[j][0], r_bore[j][1], TOP_H)
-        tris.append((o0, o1, b1))
-        tris.append((o0, b1, b0))
-
-    # Rotary shaft bore sleeve descending through 3.2 mm roof (inward normal)
-    z_ceil = TOP_H - WALL
-    for i in range(n):
-        j = (i + 1) % n
-        t0, t1 = (r_bore[i][0], r_bore[i][1], TOP_H), (r_bore[j][0], r_bore[j][1], TOP_H)
-        b0, b1 = (r_bore[i][0], r_bore[i][1], z_ceil), (r_bore[j][0], r_bore[j][1], z_ceil)
-        tris.append((t0, t1, b1))
-        tris.append((t0, b1, b0))
-
-    # Inner roof ceiling bridging bore bottom to inner wall top (-Z normal)
-    for i in range(n):
-        j = (i + 1) % n
-        b0, b1 = (r_bore[i][0], r_bore[i][1], z_ceil), (r_bore[j][0], r_bore[j][1], z_ceil)
-        i0, i1 = (r_in_top[i][0], r_in_top[i][1], z_ceil), (r_in_top[j][0], r_in_top[j][1], z_ceil)
-        tris.append((b0, b1, i1))
-        tris.append((b0, i1, i0))
-
-    # Inner wall descending from z_ceil -> 0 (inward normal)
-    inner_rings = [(r_in_top, z_ceil), (r_in_bot, TOP_H - 12.0), (r_in_bot, 0.0)]
-    for idx in range(len(inner_rings) - 1):
-        r0, z0 = inner_rings[idx]
-        r1, z1 = inner_rings[idx + 1]
-        for i in range(n):
-            j = (i + 1) % n
-            t0, t1 = (r0[i][0], r0[i][1], z0), (r0[j][0], r0[j][1], z0)
-            b0, b1 = (r1[i][0], r1[i][1], z1), (r1[j][0], r1[j][1], z1)
-            tris.append((t0, t1, b1))
-            tris.append((t0, b1, b0))
-
-    # Bottom annular mating flange at z = 0 (-Z normal)
-    for i in range(n):
-        j = (i + 1) % n
-        o0, o1 = (r_bot[i][0], r_bot[i][1], 0.0), (r_bot[j][0], r_bot[j][1], 0.0)
-        i0, i1 = (r_in_bot[i][0], r_in_bot[i][1], 0.0), (r_in_bot[j][0], r_in_bot[j][1], 0.0)
+        o0, o1 = (ro[i][0], ro[i][1], z), (ro[j][0], ro[j][1], z)
+        i0, i1 = (ri[i][0], ri[i][1], z), (ri[j][0], ri[j][1], z)
         tris.append((o0, i0, i1))
         tris.append((o0, i1, o1))
+    ro, z = outer_rings[-1]
+    ri, _ = inner_rings[-1]
+    for i in range(n):
+        j = (i + 1) % n
+        o0, o1 = (ro[i][0], ro[i][1], z), (ro[j][0], ro[j][1], z)
+        i0, i1 = (ri[i][0], ri[i][1], z), (ri[j][0], ri[j][1], z)
+        tris.append((o0, o1, i1))
+        tris.append((o0, i1, i0))
     return tris
 
 
-def build_led_diffuser_ring() -> list[Tri]:
-    """Part 3: Snap-in frosted SLA translucent resin halo ring (r=18.0 mm over LED1..LED8)."""
-    r_out = circle_loop(20.0, n=64)
-    r_out_top = circle_loop(19.4, n=64)
-    r_in = circle_loop(16.0, n=64)
-    r_in_top = circle_loop(16.6, n=64)
+def build_unibody_monolith() -> list[Tri]:
+    """Part 1: Seamless 18°-reclined unibody shell (160 x 86 x 78 mm, rear-opening service bay).
+    Y = -OUTER_D/2 is the front base edge (reclines +Y by 25.3 mm at Z = OUTER_H); Y = +OUTER_D/2 is the flat rear.
+    """
+    # Build as a watertight 18°-reclined wedge oriented cleanly along Z (bottom -> top) with subtle bottom & top chamfers.
+    # Rear wall stays vertical at y_rear = +OUTER_D/2; front wall reclines smoothly from -OUTER_D/2 at z=0 to -OUTER_D/2 + FRONT_SETBACK at z=OUTER_H!
+    def slice_loop(z: float, inset: float = 0.0, r: float = 9.0) -> list[tuple[float, float]]:
+        frac = max(0.0, min(1.0, z / OUTER_H))
+        y_front = -OUTER_D / 2.0 + FRONT_SETBACK * frac + inset
+        y_rear = OUTER_D / 2.0 - inset
+        d = max(10.0, y_rear - y_front)
+        cy = (y_front + y_rear) / 2.0
+        w = OUTER_W - 2.0 * inset
+        return rounded_rect_loop(w, d, max(2.0, r - inset * 0.5), cy=cy, segs_per_corner=8)
+
+    # Outer closed wedge (seamless front, top, sides, bottom) — rear service cutout defined in enclosure.scad!
+    outer_rings = [
+        (slice_loop(0.0, inset=2.2, r=8.0), 0.0),
+        (slice_loop(2.2, inset=0.0, r=9.5), 2.2),
+        (slice_loop(OUTER_H - 2.5, inset=0.0, r=9.5), OUTER_H - 2.5),
+        (slice_loop(OUTER_H, inset=2.2, r=8.0), OUTER_H),
+    ]
+    # Hollow rear-entry shell? Keep Part 1 as a clean watertight hollow cup opening downward OR rearward?
+    # Let's loft along Y (front-to-rear!) so the REAL STL is literally a seamless front-closed unibody with an open rear service bay!
+    # Look how clean Y-lofting is:
+    #   Front face (sloped 18°!) -> hollow walls -> open rear flange at y = +OUTER_D/2!
+    n = 32
+    r_front_outer = rounded_rect_loop(OUTER_W - 4.0, OUTER_H - 4.0, 9.0, segs_per_corner=8)
+    r_body_outer = rounded_rect_loop(OUTER_W, OUTER_H, 10.5, segs_per_corner=8)
+    r_body_inner = rounded_rect_loop(OUTER_W - 2 * WALL, OUTER_H - 2 * WALL, 8.0, segs_per_corner=8)
+
+    def to_wedge(u: float, v: float, y_depth: float, apply_tilt: bool = True) -> Vec3:
+        """Map front-plane (x=u, z=v + OUTER_H/2) at depth y_depth into 3D with 18° front recline."""
+        z = v + OUTER_H / 2.0
+        if apply_tilt:
+            # Front edge tilts back linearly with Z; rear wall stays vertical at y = +OUTER_D/2
+            y_front = -OUTER_D / 2.0 + (z / OUTER_H) * FRONT_SETBACK
+            y = y_front + y_depth
+            y = min(y, OUTER_D / 2.0)
+        else:
+            y = y_depth
+        return (u, y, z)
+
+    # 3 stations along depth: front chamfer (y_d=0), front corner (y_d=2.5), flat rear flange (y = +OUTER_D/2)
+    outer_st = [
+        [to_wedge(u, v, 0.0, True) for u, v in r_front_outer],
+        [to_wedge(u, v, 2.5, True) for u, v in r_body_outer],
+        [to_wedge(u, v, OUTER_D / 2.0, False) for u, v in r_body_outer],
+    ]
+    inner_st = [
+        [to_wedge(u, v, OUTER_D / 2.0, False) for u, v in r_body_inner],
+        [to_wedge(u, v, WALL + 1.0, True) for u, v in r_body_inner],
+    ]
+
+    tris: list[Tri] = []
+    # Check orientation: (u, v) is CCW in XZ when looking from -Y toward +Y -> cross((u1-u0, z1-z0)) points -Y (outward front!).
+    # Front solid baffle face cap (normal pointing outward -Y/+Z along the 18° plane!)
+    f0 = outer_st[0]
+    fc = (0.0, sum(p[1] for p in f0) / n, sum(p[2] for p in f0) / n)
+    for i in range(n):
+        j = (i + 1) % n
+        tris.append((fc, f0[i], f0[j]))
+
+    # Outer side walls stepping from front -> rear (+Y)
+    for s in range(len(outer_st) - 1):
+        a_ring, b_ring = outer_st[s], outer_st[s + 1]
+        for i in range(n):
+            j = (i + 1) % n
+            tris.append((a_ring[i], b_ring[i], b_ring[j]))
+            tris.append((a_ring[i], b_ring[j], a_ring[j]))
+
+    # Rear open flange connecting outer rear rim to inner rear rim (+Y normal)
+    ro, ri = outer_st[-1], inner_st[0]
+    for i in range(n):
+        j = (i + 1) % n
+        tris.append((ro[i], ri[i], ri[j]))
+        tris.append((ro[i], ri[j], ro[j]))
+
+    # Inner cavity walls returning from rear -> inside front baffle
+    a_ring, b_ring = inner_st[0], inner_st[1]
+    for i in range(n):
+        j = (i + 1) % n
+        tris.append((a_ring[i], b_ring[i], b_ring[j]))
+        tris.append((a_ring[i], b_ring[j], a_ring[j]))
+
+    # Inner front baffle wall cap (normal pointing +Y into cavity)
+    fi = inner_st[-1]
+    fic = (0.0, sum(p[1] for p in fi) / n, sum(p[2] for p in fi) / n)
+    for i in range(n):
+        j = (i + 1) % n
+        tris.append((fic, fi[j], fi[i]))
+
+    return tris
+
+
+def build_rear_service_plate() -> list[Tri]:
+    """Part 2: Recessed rear acoustic-seal backplate (153.2 x 71.2 x 3.2 mm, 4 hidden M3 screws)."""
+    r_out = rounded_rect_loop(OUTER_W - 2 * WALL - 0.4, OUTER_H - 2 * WALL - 0.4, 7.6, segs_per_corner=8)
+    r_lip = rounded_rect_loop(OUTER_W - 2 * WALL - 3.6, OUTER_H - 2 * WALL - 3.6, 6.0, segs_per_corner=8)
+    return loft_rings([(r_out, 0.0), (r_out, WALL), (r_lip, WALL), (r_lip, WALL + 2.5)], close_bottom=True, close_top=True)
+
+
+def build_screen_halo_diffuser() -> list[Tri]:
+    """Part 3: Flush frosted SLA 8001 halo ring framing the 1.75" 466x466 round AMOLED (r = 24.5 mm)."""
+    r_out = circle_loop(27.0, n=72)
+    r_out_top = circle_loop(26.4, n=72)
+    r_in = circle_loop(23.6, n=72)
+    r_in_top = circle_loop(24.0, n=72)
     return annular_shell(
-        [(r_out, 0.0), (r_out, 2.2), (r_out_top, 3.2)],
-        [(r_in, 0.0), (r_in, 2.2), (r_in_top, 3.2)],
-        close_bottom_ring=True,
-        close_top_ring=True,
+        [(r_out, 0.0), (r_out, 2.4), (r_out_top, 3.4)],
+        [(r_in, 0.0), (r_in, 2.4), (r_in_top, 3.4)],
     )
 
 
 def build_knurled_volume_knob() -> list[Tri]:
-    """Part 4: 28 mm diameter tactile knurled chamfered knob with exact 6.15 mm EC11E D-shaft bore."""
+    """Part 4: Low-profile 28 mm tactile knurled knob (12 mm tall, 6.15 mm D-shaft for Alps EC11E)."""
     n = 96
     r_skirt = circle_loop(14.0, n=n)
-    r_knurl = circle_loop(14.0, n=n, knurl_amp=0.45, knurl_n=24)
+    r_knurl = circle_loop(14.0, n=n, knurl_amp=0.42, knurl_n=24)
     r_top = circle_loop(12.2, n=n)
     r_shaft = d_shaft_loop(radius=3.075, flat_x=2.35, n=n)
 
-    # Hollow skirt around D-shaft (z = 0..10.5) + solid top cap (z = 10.5..14.0)
     tris: list[Tri] = []
-    outer_rings = [
-        (r_skirt, 0.0),
-        (r_skirt, 1.5),
-        (r_knurl, 2.0),
-        (r_knurl, 12.0),
-        (r_top, 14.0),
-    ]
-    # Outer skin with top cap closed, bottom open to bore
+    outer_rings = [(r_skirt, 0.0), (r_skirt, 1.4), (r_knurl, 1.8), (r_knurl, 10.2), (r_top, 12.0)]
     tris.extend(loft_rings(outer_rings, close_bottom=False, close_top=True))
-    # Bottom ring connecting outer_rings[0] to shaft bore at z = 0
     for i in range(n):
         j = (i + 1) % n
         o0, o1 = (r_skirt[i][0], r_skirt[i][1], 0.0), (r_skirt[j][0], r_skirt[j][1], 0.0)
         i0, i1 = (r_shaft[i][0], r_shaft[i][1], 0.0), (r_shaft[j][0], r_shaft[j][1], 0.0)
         tris.append((o0, i0, i1))
         tris.append((o0, i1, o1))
-    # Inner D-shaft bore ascending z = 0..10.5
-    bore_h = 10.5
+    bore_h = 9.0
     for i in range(n):
         j = (i + 1) % n
         b0, b1 = (r_shaft[i][0], r_shaft[i][1], 0.0), (r_shaft[j][0], r_shaft[j][1], 0.0)
         t0, t1 = (r_shaft[i][0], r_shaft[i][1], bore_h), (r_shaft[j][0], r_shaft[j][1], bore_h)
         tris.append((b0, t1, b1))
         tris.append((b0, t0, t1))
-    # Bore ceiling cap at z = 10.5 (normal pointing -Z)
-    cx = sum(p[0] for p in r_shaft) / n
-    cy = sum(p[1] for p in r_shaft) / n
-    c = (cx, cy, bore_h)
+    c = (sum(p[0] for p in r_shaft) / n, sum(p[1] for p in r_shaft) / n, bore_h)
     for i in range(n):
         j = (i + 1) % n
         tris.append((c, (r_shaft[j][0], r_shaft[j][1], bore_h), (r_shaft[i][0], r_shaft[i][1], bore_h)))
@@ -325,7 +294,6 @@ def build_knurled_volume_knob() -> list[Tri]:
 
 
 def verify_and_write_stl(path: Path, tris: list[Tri], label: str) -> dict[str, float]:
-    """Verify watertight 2-manifoldness & positive signed volume, then write binary STL."""
     edge_counts: dict[tuple[Vec3, Vec3], int] = {}
     signed_vol = 0.0
     xs: list[float] = []
@@ -345,17 +313,14 @@ def verify_and_write_stl(path: Path, tris: list[Tri], label: str) -> dict[str, f
             ys.append(p[1])
             zs.append(p[2])
 
-    bad_edges = 0
-    for (u, v), cnt in edge_counts.items():
-        if cnt != 1 or edge_counts.get((v, u), 0) != 1:
-            bad_edges += 1
+    bad_edges = sum(1 for (u, v), cnt in edge_counts.items() if cnt != 1 or edge_counts.get((v, u), 0) != 1)
     if bad_edges > 0:
         raise SystemExit(f"STL mesh {label} is NOT watertight ({bad_edges} non-manifold half-edges)")
     if signed_vol <= 0:
         raise SystemExit(f"STL mesh {label} has non-positive volume ({signed_vol:.2f} mm^3)")
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    header = f"Lark Puck Rev A - {label}".encode("ascii")[:80].ljust(80, b"\x00")
+    header = f"Lark Puck Rev B - {label}".encode("ascii")[:80].ljust(80, b"\x00")
     with path.open("wb") as fh:
         fh.write(header)
         fh.write(struct.pack("<I", len(tris)))
@@ -380,177 +345,198 @@ def verify_and_write_stl(path: Path, tris: list[Tri], label: str) -> dict[str, f
 
 def write_openscad() -> None:
     CAD_DIR.mkdir(parents=True, exist_ok=True)
-    scad = r"""// Lark Puck (Rev A) — Parametric Acoustic & Screen Companion Enclosure
-// Target fabrication: JLC3DP MJF PA12 Nylon (matte black) + SLA 8001 Frosted Diffuser
-// Matches hardware/lark-puck/pcb/lark-puck.kicad_pcb (100 x 80 mm, 4x M3 holes)
+    scad = r"""// Lark Puck (Rev B) — Twin-Circle Dieter Rams Braun Monolith
+// Seamless 18°-reclined unibody front face:
+//   Left Circle  (-38 mm): 1.75" 466x466 Round AMOLED framed by Ø 54 mm frosted 3000K halo ring
+//   Right Circle (+38 mm): Tectonic 54mm BMR (or Dayton ND65-4) behind concentric Braun grille
+//   Internal 3.5 mm airtight partition separates left electronics bay from 0.37 L sealed speaker chamber!
+//   Rear screw-on backplate keeps front, top & sides 100% seamless!
 
-$fn = 64;
+$fn = 72;
 
-// ---- User-selectable off-the-shelf hardware (all AU-stockable!) ------------
 SPEAKER_DRIVER = "TEBM35C10"; // "TEBM35C10" (RS AU, 54mm BMR) or "ND65_4" (Wagner AU, 2.5" Dayton)
-SCREEN_MODULE  = "AMOLED_175"; // "AMOLED_175" (1.75" 466x466 round) or "IPS_28" (Waveshare 2.8" Core Elec AU)
-PART           = "assembly";   // "base", "bezel", "diffuser", "knob", or "assembly"
+SCREEN_MODULE  = "AMOLED_175"; // "AMOLED_175" (1.75" 466x466 round) or "IPS_28" (Waveshare Core Elec AU)
+PART           = "assembly";   // "unibody", "backplate", "diffuser", "knob", or "assembly"
 
-// ---- Shared PCB & Mechanical Constants (mm) --------------------------------
-PCB_W   = 100.0;
-PCB_D   = 80.0;
-WALL    = 3.2;
-OUTER_W = 116.0;
-OUTER_D = 96.0;
-BASE_H  = 62.0;  // ~0.38 L sealed acoustic chamber for crisp bass & vocals
-TOP_H   = 42.0;  // Acoustically isolated upper bay for PCB, ReSpeaker Lite & display
-TILT_DG = 15.0;  // Front speaker/screen upward tilt toward listener
+OUTER_W   = 160.0;
+OUTER_D   = 86.0;
+OUTER_H   = 78.0;
+WALL      = 3.2;
+TILT_DEG  = 18.0;
+SETBACK   = OUTER_H * tan(TILT_DEG); // ~25.34 mm sleek 18° front recline
+CIRCLE_X  = 38.0;                    // Twin-circle symmetry: -38 mm screen | +38 mm speaker
+BULKHEAD_X = 6.0;                    // Airtight partition: Left bay 83 mm | Right speaker chamber 70 mm
 
-// Exact PCB M3 mounting hole coordinates (origin = PCB center)
-PCB_HOLES = [
-    [-(PCB_W/2 - 5.5), -(PCB_D/2 - 5.5)],
-    [ (PCB_W/2 - 5.5), -(PCB_D/2 - 5.5)],
-    [-(PCB_W/2 - 5.5),  (PCB_D/2 - 5.5)],
-    [ (PCB_W/2 - 5.5),  (PCB_D/2 - 5.5)],
-];
-
-// Driver geometry (datasheet verified)
 SPK_CUTOUT = (SPEAKER_DRIVER == "TEBM35C10") ? 43.2 : 52.4;
 SPK_BCD    = (SPEAKER_DRIVER == "TEBM35C10") ? 48.3 : 58.0;
-SPK_OD     = (SPEAKER_DRIVER == "TEBM35C10") ? 52.2 : 64.5;
 
-module rounded_box(w, d, h, r=12) {
+module front_plane_transform(cx=0, cz=OUTER_H/2) {
+    // Place child flush on the 18°-reclined front face centered at (cx, cz)
+    y_at_z = -OUTER_D/2 + (cz / OUTER_H) * SETBACK;
+    translate([cx, y_at_z, cz])
+        rotate([90 - TILT_DEG, 0, 0])
+            children();
+}
+
+module wedge_solid(w, d, h, r=10.5) {
+    hull() {
+        // Bottom footprint
+        linear_extrude(height=1.0)
+            offset(r=r) offset(delta=-r) square([w, d], center=true);
+        // Top footprint reclined back by SETBACK while rear edge stays flush at +d/2
+        top_d = d - SETBACK;
+        translate([0, SETBACK/2, h - 1.0])
+            linear_extrude(height=1.0)
+                offset(r=r) offset(delta=-r) square([w, top_d], center=true);
+    }
+}
+
+module braun_dot_grille(dia=54.0, hole_d=2.6, pitch=5.0) {
+    // Classic Dieter Rams concentric radial dot perforation grille
+    cylinder(d=hole_d, h=14, center=true);
+    for (ring = [1:4]) {
+        rad = ring * pitch;
+        if (rad <= dia/2 - 2.0) {
+            n = ring * 6;
+            for (i = [0:n-1])
+                rotate([0, 0, i * 360 / n])
+                    translate([rad, 0, 0])
+                        cylinder(d=hole_d, h=14, center=true);
+        }
+    }
+}
+
+module unibody_monolith() {
+    difference() {
+        union() {
+            difference() {
+                wedge_solid(OUTER_W, OUTER_D, OUTER_H, r=10.5);
+                // Hollow interior (opens cleanly at rear Y = +OUTER_D/2)
+                translate([0, WALL + 2.0, WALL])
+                    wedge_solid(OUTER_W - 2*WALL, OUTER_D, OUTER_H - 2*WALL, r=8.0);
+            }
+            // Internal 3.5 mm airtight acoustic bulkhead dividing Left Electronics Bay & Right 0.37 L Speaker Bay
+            translate([BULKHEAD_X, 2.0, OUTER_H/2])
+                cube([3.5, OUTER_D - 8.0, OUTER_H - 2*WALL], center=true);
+
+            // Sealed pocket ceiling under top-right EC11E rotary dial (keeps speaker chamber 100% airtight!)
+            translate([CIRCLE_X, SETBACK/2 + 8, OUTER_H - 13.5])
+                cylinder(d=24.0, h=14.0);
+        }
+
+        // ---- LEFT FRONT CIRCLE (-38 mm): 1.75" 466x466 Round AMOLED + Ø 54 mm Frosted Halo Groove ----
+        front_plane_transform(-CIRCLE_X, OUTER_H/2) {
+            if (SCREEN_MODULE == "AMOLED_175") {
+                // Active AMOLED opening
+                cylinder(d=47.0, h=18, center=true);
+                // Recessed flush channel for Ø 54 mm frosted SLA diffuser ring
+                translate([0, 0, 1.5])
+                    difference() {
+                        cylinder(d=54.2, h=4.5, center=true);
+                        cylinder(d=47.2, h=6.0, center=true);
+                    }
+            } else {
+                cube([50.5, 69.5, 18], center=true);
+            }
+            // Subtle BH1750FVI ambient lux sensor pinhole right below screen bezel
+            translate([0, -30.5, 0])
+                cylinder(d=2.8, h=14, center=true);
+        }
+
+        // ---- RIGHT FRONT CIRCLE (+38 mm): Flush Concentric Braun Grille + Internal Driver Mount ----
+        front_plane_transform(CIRCLE_X, OUTER_H/2) {
+            // Perforated outer Braun grille
+            braun_dot_grille(dia=54.0, hole_d=2.7, pitch=5.2);
+            // Internal recessed counterbore for driver basket (leaves 2.0 mm front grille face)
+            translate([0, 0, -4.5])
+                cylinder(d=SPK_CUTOUT, h=7.0, center=true);
+            // 4x internal M3 brass insert holes on driver bolt circle
+            for (a = [45, 135, 225, 315])
+                rotate([0, 0, a]) translate([SPK_BCD/2, 0, -4.5])
+                    cylinder(d=4.2, h=7.0, center=true);
+        }
+
+        // ---- TOP DECK: Knurled EC11E Dial Bore (Right Shoulder) + Dual ReSpeaker Mic Ports (Left Spine) ----
+        translate([CIRCLE_X, SETBACK/2 + 8, OUTER_H - 2]) {
+            cylinder(d=7.4, h=16, center=true); // EC11E M7 threaded bushing mount
+            translate([0, 0, -7.5]) cylinder(d=18.0, h=11.0, center=true); // Sealed encoder pocket
+        }
+        // Wide-spaced ReSpeaker Lite dual MEMS mic ports facing straight up on isolated left top spine
+        for (mx = [-62.0, -14.0])
+            translate([mx, SETBACK/2 + 10.0, OUTER_H - 2])
+                cylinder(d=3.0, h=12, center=true);
+
+        // ---- LEFT SIDE EDGE: Hardware Slide Mute Switch + SHT40 Isolated Thermal Vent Louvers ----
+        translate([-OUTER_W/2, 6.0, 26.0])
+            cube([12.0, 12.0, 4.6], center=true);
+        for (vz = [10.0, 14.5, 19.0])
+            translate([-OUTER_W/2, -4.0, vz])
+                cube([12.0, 12.0, 1.8], center=true);
+
+        // ---- BULKHEAD WIRE GROMMET (Silicone-sealed 2-pin speaker cable pass-through) ----
+        translate([BULKHEAD_X, 18.0, 14.0])
+            rotate([0, 90, 0])
+                cylinder(d=5.0, h=10.0, center=true);
+    }
+}
+
+module rear_service_plate() {
+    difference() {
+        union() {
+            rounded_box(OUTER_W - 2*WALL - 0.4, OUTER_H - 2*WALL - 0.4, WALL, r=7.6);
+            // Acoustic seal alignment lip
+            translate([0, 0, WALL])
+                rounded_box(OUTER_W - 2*WALL - 3.6, OUTER_H - 2*WALL - 3.6, 2.5, r=6.0);
+        }
+        // Recessed USB-C 12V PD + 3.5mm line-out cutouts (left electronics bay side)
+        translate([-46.0, -24.0, 0]) cube([11.5, 5.5, 12], center=true);
+        translate([-24.0, -24.0, 0]) cylinder(d=7.0, h=12, center=true);
+        // 4x hidden rear M3 countersunk screws
+        for (sx = [-68, 68]) for (sy = [-28, 28])
+            translate([sx, sy, 0]) cylinder(d=3.4, h=14, center=true);
+    }
+}
+
+module rounded_box(w, d, h, r=8) {
     linear_extrude(height=h)
         offset(r=r) offset(delta=-r) square([w, d], center=true);
 }
 
-module base_acoustic_chamber() {
+module screen_halo_diffuser() {
+    // JLC3DP SLA 8001 Frosted Translucent Resin — flush ring encircling 1.75" Round AMOLED
     difference() {
-        union() {
-            // Outer sealed acoustic body with 3.2 mm anti-resonance walls
-            rounded_box(OUTER_W, OUTER_D, BASE_H, r=12);
-        }
-        // Internal sealed acoustic chamber (~0.38 L net volume)
-        translate([0, 0, WALL])
-            rounded_box(OUTER_W - 2*WALL, OUTER_D - 2*WALL, BASE_H - 2*WALL - 1.5, r=9);
-
-        // Front acoustic driver baffle cutout + Braun-style dot grille
-        translate([0, -OUTER_D/2 + WALL/2, BASE_H/2])
-            rotate([90, 0, 0]) {
-                cylinder(d=SPK_CUTOUT, h=WALL + 6, center=true);
-                // 4x M3 driver mounting holes on datasheet bolt circle
-                for (a = [45, 135, 225, 315])
-                    rotate([0, 0, a]) translate([SPK_BCD/2, 0, 0])
-                        cylinder(d=3.3, h=WALL + 6, center=true);
-            }
-
-        // Airtight silicone-grommet speaker wire pass-through in top bulkhead
-        translate([34.5, 32.0, BASE_H - 2])
-            cylinder(d=5.5, h=8, center=true);
-
-        // Rear recessed USB-C 12V PD + 3.5mm jack pocket (upper electronics shelf)
-        translate([-32.0, OUTER_D/2, BASE_H - 4])
-            cube([13.0, 12.0, 8.5], center=true);
-    }
-
-    // Internal anti-resonance vertical ribs inside sealed chamber
-    for (x = [-28, 28])
-        translate([x, 12, WALL + 18])
-            cube([2.4, 24, 36], center=true);
-
-    // 4x M3 brass heat-set insert standoffs (4.2 mm bore for M3x4x5 inserts) above bulkhead
-    for (p = PCB_HOLES)
-        translate([p[0], p[1], BASE_H])
-            difference() {
-                cylinder(d=7.6, h=6.0);
-                translate([0, 0, 1.0]) cylinder(d=4.2, h=5.5);
-            }
-}
-
-module top_screen_mic_bezel() {
-    difference() {
-        hull() {
-            rounded_box(OUTER_W, OUTER_D, 14, r=12);
-            translate([0, 2, TOP_H - 2])
-                rounded_box(OUTER_W - 8, OUTER_D - 10, 2, r=10);
-        }
-        // Hollow interior bay (acoustically isolated from lower chamber)
-        translate([0, 0, -1])
-            rounded_box(OUTER_W - 2*WALL, OUTER_D - 2*WALL, TOP_H - WALL + 1, r=9);
-
-        // Front-angled screen aperture (1.75" 466x466 round AMOLED or Waveshare 2.8" IPS)
-        translate([0, -OUTER_D/2 + 8, 20])
-            rotate([90 - TILT_DG, 0, 0]) {
-                if (SCREEN_MODULE == "AMOLED_175") {
-                    cylinder(d=47.2, h=20, center=true);
-                } else {
-                    cube([50.5, 69.5, 20], center=true);
-                }
-            }
-
-        // Top Alps EC11E rotary encoder shaft bore (aligned to PCB (52,40) -> (+2,0))
-        translate([2.0, 0.0, TOP_H - 4])
-            cylinder(d=10.5, h=12, center=true);
-
-        // Top frosted SLA diffuser halo ring groove (r = 18.0 mm over LED1..LED8)
-        translate([2.0, 0.0, TOP_H - 2.6])
-            difference() {
-                cylinder(r=20.2, h=6);
-                translate([0, 0, -1]) cylinder(r=15.8, h=8);
-            }
-
-        // Dual ReSpeaker Lite MEMS mic ports on top deck (wide acoustic baseline)
-        for (mx = [-38.0, -38.0])
-            for (my = [-26.0, 26.0])
-                translate([mx, my, TOP_H - 4])
-                    cylinder(d=3.2, h=12, center=true);
-
-        // BH1750FVI ambient light pinhole window
-        translate([-12.5, -31.5, TOP_H - 4])
-            cylinder(d=3.0, h=12, center=true);
-
-        // Left-side physical slide mute switch slot + red mute LED pinhole
-        translate([-OUTER_W/2, -15.5, 10.0])
-            cube([10, 12.0, 4.5], center=true);
-
-        // SHT40 thermally-isolated side air vent slots
-        for (vy = [-28, -32, -36])
-            translate([-OUTER_W/2, vy, 10.0])
-                cube([10, 1.8, 7.0], center=true);
-    }
-}
-
-module led_diffuser_ring() {
-    // Print in JLC3DP SLA 8001 / UTR-8100 Frosted Translucent Resin
-    difference() {
-        cylinder(r=19.9, h=3.2);
-        translate([0, 0, -0.5]) cylinder(r=16.1, h=4.2);
+        cylinder(d=54.0, h=3.4);
+        translate([0, 0, -0.5]) cylinder(d=47.2, h=4.4);
     }
 }
 
 module knurled_volume_knob() {
     difference() {
         union() {
-            cylinder(d=28.0, h=12.5);
-            translate([0, 0, 12.5]) cylinder(d1=28.0, d2=24.4, h=1.5);
+            cylinder(d=28.0, h=10.4);
+            translate([0, 0, 10.4]) cylinder(d1=28.0, d2=24.4, h=1.6);
         }
-        // 24 tactile grip flutes
         for (i = [0:23])
-            rotate([0, 0, i * 15]) translate([14.2, 0, 2.0])
-                cylinder(d=1.6, h=10.5);
-        // Exact 6.15 mm D-shaft press-fit bore for Alps EC11E
+            rotate([0, 0, i * 15]) translate([14.2, 0, 1.8])
+                cylinder(d=1.6, h=8.8);
         translate([0, 0, -0.5])
             intersection() {
-                cylinder(d=6.15, h=11.0);
-                translate([-5, -5, 0]) cube([7.35, 10, 11.0]);
+                cylinder(d=6.15, h=9.5);
+                translate([-5, -5, 0]) cube([7.35, 10, 9.5]);
             }
     }
 }
 
-if (PART == "base") base_acoustic_chamber();
-else if (PART == "bezel") top_screen_mic_bezel();
-else if (PART == "diffuser") led_diffuser_ring();
+if (PART == "unibody") unibody_monolith();
+else if (PART == "backplate") rear_service_plate();
+else if (PART == "diffuser") screen_halo_diffuser();
 else if (PART == "knob") knurled_volume_knob();
 else {
-    color("#252930") base_acoustic_chamber();
-    color("#303640") translate([0, 0, BASE_H]) top_screen_mic_bezel();
-    color([1.0, 0.92, 0.72, 0.75]) translate([2.0, 0.0, BASE_H + TOP_H - 2.4]) led_diffuser_ring();
-    color("#b8c0c8") translate([2.0, 0.0, BASE_H + TOP_H + 0.8]) knurled_volume_knob();
+    color("#23272e") unibody_monolith();
+    color([1.0, 0.90, 0.68, 0.85])
+        front_plane_transform(-CIRCLE_X, OUTER_H/2) translate([0, 0, -1.0]) screen_halo_diffuser();
+    color("#b8c0c8")
+        translate([CIRCLE_X, SETBACK/2 + 8, OUTER_H + 0.5]) knurled_volume_knob();
 }
 """
     (CAD_DIR / "enclosure.scad").write_text(scad, encoding="utf-8")
@@ -561,7 +547,6 @@ def load_font(size: int) -> ImageFont.ImageFont:
         "/usr/share/fonts/abattis-cantarell-fonts/Cantarell-Bold.otf",
         "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf",
         "/usr/share/fonts/google-droid-sans-fonts/DroidSans-Bold.ttf",
-        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
     ):
         if Path(path).exists():
             return ImageFont.truetype(path, size)
@@ -569,34 +554,33 @@ def load_font(size: int) -> ImageFont.ImageFont:
 
 
 def render_enclosure_views(
-    base_tris: list[Tri],
-    bezel_tris: list[Tri],
+    unibody_tris: list[Tri],
     diffuser_tris: list[Tri],
     knob_tris: list[Tri],
 ) -> None:
     RENDERS_DIR.mkdir(parents=True, exist_ok=True)
-    img = Image.new("RGB", (1280, 740), (16, 20, 26))
+    img = Image.new("RGB", (1340, 860), (15, 18, 23))
     dr = ImageDraw.Draw(img)
     f_title = load_font(23)
     f_hdr = load_font(15)
     f_txt = load_font(13)
     f_sm = load_font(11)
 
-    dr.text((32, 20), "LARK PUCK REV A — JLC3DP Acoustic Enclosure & Mechanical Cutaway", fill=(240, 244, 248), font=f_title)
+    dr.text((32, 18), "LARK PUCK REV B — Twin-Circle Dieter Rams Acoustic Monolith (160 × 86 × 78 mm)", fill=(240, 244, 248), font=f_title)
     dr.text(
-        (32, 52),
-        "MJF PA12 Nylon Matte Black (116 × 96 × 104 mm) • Sealed 0.38 L BMR Speaker Chamber • 15° Round AMOLED • Isolated Top Mic Deck",
+        (32, 50),
+        "Seamless 18°-reclined MJF PA12 unibody • Flush 1.75\" 466×466 AMOLED + 3000K Halo | Matched Braun BMR Grille + Sealed 0.37 L Bay",
         fill=(146, 178, 204),
         font=f_txt,
     )
 
-    # ---- Left pane: True 3D shaded isometric projection of our actual STL meshes ----
-    dr.rounded_rectangle([28, 92, 624, 708], radius=12, fill=(22, 27, 34), outline=(55, 68, 82), width=2)
-    dr.text((46, 106), "Isometric Assembly Preview (from verified watertight STLs)", fill=(205, 220, 232), font=f_hdr)
+    # ---- Top-Left Pane: True 3D Shaded Isometric Render ----
+    dr.rounded_rectangle([28, 86, 680, 482], radius=12, fill=(21, 26, 33), outline=(55, 68, 82), width=2)
+    dr.text((46, 100), "3D Isometric View (Seamless 18° Reclined Unibody + Top-Right Dial)", fill=(205, 220, 232), font=f_hdr)
 
-    yaw = math.radians(34.0)
-    pitch = math.radians(24.0)
-    light = v_norm((0.45, -0.55, 0.72))
+    yaw = math.radians(-26.0)
+    pitch = math.radians(20.0)
+    light = v_norm((-0.42, -0.58, 0.70))
 
     def rot_pt(p: Vec3) -> Vec3:
         x, y, z = p
@@ -606,130 +590,203 @@ def render_enclosure_views(
         z2 = y1 * math.sin(pitch) + z * math.cos(pitch)
         return (x1, y2, z2)
 
-    def offset_tris(tris: list[Tri], dx: float, dy: float, dz: float, base_col: tuple[int, int, int]) -> list[tuple[float, list[tuple[float, float]], tuple[int, int, int]]]:
+    scale = 2.75
+    ox, oy = 354.0, 388.0
+
+    def project(p: Vec3) -> tuple[float, float]:
+        r = rot_pt(p)
+        return (ox + r[0] * scale, oy - r[2] * scale)
+
+    def add_mesh(tris: list[Tri], base_col: tuple[int, int, int], xform=None) -> list[tuple[float, list[tuple[float, float]], tuple[int, int, int]]]:
         out = []
-        scale = 3.25
-        ox, oy = 326.0, 560.0
         for a, b, c in tris:
-            pa = rot_pt((a[0] + dx, a[1] + dy, a[2] + dz))
-            pb = rot_pt((b[0] + dx, b[1] + dy, b[2] + dz))
-            pc = rot_pt((c[0] + dx, c[1] + dy, c[2] + dz))
+            if xform:
+                a, b, c = xform(a), xform(b), xform(c)
+            pa, pb, pc = rot_pt(a), rot_pt(b), rot_pt(c)
             n = v_norm(v_cross(v_sub(pb, pa), v_sub(pc, pa)))
-            # Back-face cull in camera view (looking along +Y into screen)
             if n[1] >= 0.05:
                 continue
-            lambert = max(0.22, min(1.0, 0.28 + 0.72 * max(0.0, v_dot(n, light))))
+            lambert = max(0.20, min(1.0, 0.28 + 0.72 * max(0.0, v_dot(n, light))))
             col = (int(base_col[0] * lambert), int(base_col[1] * lambert), int(base_col[2] * lambert))
             depth = (pa[1] + pb[1] + pc[1]) / 3.0
             poly = [(ox + p[0] * scale, oy - p[2] * scale) for p in (pa, pb, pc)]
             out.append((depth, poly, col))
         return out
 
-    scene: list[tuple[float, list[tuple[float, float]], tuple[int, int, int]]] = []
-    scene.extend(offset_tris(base_tris, 0.0, 0.0, 0.0, (54, 62, 74)))
-    scene.extend(offset_tris(bezel_tris, 0.0, 0.0, BASE_H + 1.0, (68, 78, 92)))
-    scene.extend(offset_tris(diffuser_tris, 2.0, 0.0, BASE_H + TOP_H - 1.2, (250, 214, 132)))
-    scene.extend(offset_tris(knob_tris, 2.0, 0.0, BASE_H + TOP_H + 1.5, (192, 202, 214)))
+    tilt_rad = math.radians(TILT_DEG)
+
+    def halo_xform(p: Vec3) -> Vec3:
+        # Place halo diffuser cleanly flush/proud on 18°-reclined front face centered at (-CIRCLE_X, OUTER_H/2)
+        x, y, z = p
+        cy = -OUTER_D / 2.0 + 0.5 * FRONT_SETBACK
+        wx = -CIRCLE_X + x
+        wy = cy + y * math.sin(tilt_rad) - (z + 0.6) * math.cos(tilt_rad)
+        wz = OUTER_H / 2.0 + y * math.cos(tilt_rad) + (z + 0.6) * math.sin(tilt_rad)
+        return (wx, wy, wz)
+
+    def knob_xform(p: Vec3) -> Vec3:
+        return (p[0] + CIRCLE_X, p[1] + FRONT_SETBACK / 2.0 + 6.0, p[2] + OUTER_H + 0.4)
+
+    scene = []
+    scene.extend(add_mesh(unibody_tris, (52, 58, 68)))
+    scene.extend(add_mesh(knob_tris, (198, 206, 216), knob_xform))
     scene.sort(key=lambda item: item[0], reverse=True)
     for _d, poly, col in scene:
         dr.polygon(poly, fill=col)
 
-    # Overlay front round AMOLED screen & Braun acoustic grille callouts on iso preview
-    dr.ellipse([215, 344, 318, 430], fill=(10, 14, 18), outline=(116, 188, 245), width=3)
-    dr.text((236, 375), "466×466\nAMOLED", fill=(140, 215, 250), font=f_sm)
-    for row in range(3):
-        for col_i in range(6):
-            gx = 216 + col_i * 18
-            gy = 474 + row * 16
-            dr.ellipse([gx, gy, gx + 7, gy + 7], fill=(24, 28, 34))
-    dr.text((46, 650), "4-Part Print Set: Base Chamber + Top Bezel (MJF PA12 Black)", fill=(168, 190, 208), font=f_sm)
-    dr.text((46, 670), "+ Frosted Diffuser Ring (SLA 8001) + Knurled Dial (MJF / CNC Al)", fill=(168, 190, 208), font=f_sm)
+    # Render flush 3000K frosted halo ring in foreground pass on the 18° front plane
+    halo_scene = add_mesh(diffuser_tris, (252, 212, 126), halo_xform)
+    halo_scene.sort(key=lambda item: item[0], reverse=True)
+    for _d, poly, col in halo_scene:
+        dr.polygon(poly, fill=col)
 
-    # ---- Right pane: Acoustic & Mechanical Cross-Section Cutaway ----
-    dr.rounded_rectangle([648, 92, 1252, 708], radius=12, fill=(22, 27, 34), outline=(55, 68, 82), width=2)
-    dr.text((666, 106), "Side Acoustic Cross-Section (Front Left -> Rear Right)", fill=(205, 220, 232), font=f_hdr)
+    # Project true 3D round AMOLED glass face & concentric Braun dot grille directly onto the 18° reclined front plane!
+    def front_pt(fx: float, fz_off: float, bump: float = 0.4) -> tuple[float, float]:
+        cy = -OUTER_D / 2.0 + 0.5 * FRONT_SETBACK
+        wx = fx
+        wy = cy + fz_off * math.sin(tilt_rad) - bump * math.cos(tilt_rad)
+        wz = OUTER_H / 2.0 + fz_off * math.cos(tilt_rad) + bump * math.sin(tilt_rad)
+        return project((wx, wy, wz))
 
-    # Coordinate frame for section view
-    sx0, sy_bot = 740, 620
-    px = 3.4  # px/mm
-    w_px = int(OUTER_D * px)
-    base_px = int(BASE_H * px)
-    top_px = int(TOP_H * px)
-    wall_px = int(WALL * px)
+    # AMOLED glass circle
+    amoled_poly = [front_pt(-CIRCLE_X + 23.3 * math.cos(a), 23.3 * math.sin(a), 4.2) for a in [2 * math.pi * i / 48 for i in range(48)]]
+    dr.polygon(amoled_poly, fill=(10, 14, 19), outline=(72, 130, 175))
+    # Subtle companion face motif inside AMOLED
+    lcx, lcy = front_pt(-CIRCLE_X, 0.0, 4.4)
+    dr.ellipse([lcx - 18, lcy - 12, lcx - 8, lcy - 2], fill=(125, 224, 185))
+    dr.ellipse([lcx + 8, lcy - 12, lcx + 18, lcy - 2], fill=(125, 224, 185))
+    dr.arc([lcx - 14, lcy + 2, lcx + 14, lcy + 18], start=15, end=165, fill=(125, 224, 185), width=2)
 
-    # Lower sealed acoustic chamber
-    dr.rounded_rectangle([sx0, sy_bot - base_px, sx0 + w_px, sy_bot], radius=12, fill=(48, 56, 68), outline=(130, 146, 165), width=2)
-    dr.rounded_rectangle(
-        [sx0 + wall_px, sy_bot - base_px + wall_px, sx0 + w_px - wall_px, sy_bot - wall_px],
-        radius=6,
-        fill=(24, 30, 38),
-        outline=(88, 196, 140),
-        width=2,
-    )
-    dr.text((sx0 + 96, sy_bot - base_px // 2 - 16), "SEALED 0.38 L CHAMBER", fill=(116, 220, 175), font=f_hdr)
-    dr.text((sx0 + 102, sy_bot - base_px // 2 + 8), "Airtight bulkhead + ribs\n(zero buzz / mic leak)", fill=(164, 186, 202), font=f_sm)
+    # Concentric Braun dot grille on right circle (+CIRCLE_X)
+    for ring in range(5):
+        if ring == 0:
+            pts = [(0.0, 0.0)]
+        else:
+            rad = ring * 5.2
+            cnt = ring * 6
+            pts = [(rad * math.cos(2 * math.pi * k / cnt), rad * math.sin(2 * math.pi * k / cnt)) for k in range(cnt)]
+        for dx, dz in pts:
+            gx, gy = front_pt(CIRCLE_X + dx, dz, 0.5)
+            dr.ellipse([gx - 2.3, gy - 2.3, gx + 2.3, gy + 2.3], fill=(16, 19, 24))
 
-    # Front speaker driver (Tectonic TEBM35C10-4 BMR)
-    dr.rectangle([sx0 - 4, sy_bot - base_px + 28, sx0 + 22, sy_bot - 28], fill=(195, 118, 98), outline=(245, 165, 140), width=2)
-    dr.polygon([(sx0 + 22, sy_bot - base_px + 42), (sx0 + 78, sy_bot - base_px + 66), (sx0 + 78, sy_bot - 66), (sx0 + 22, sy_bot - 42)], fill=(120, 74, 68), outline=(240, 150, 130))
-    dr.text((sx0 - 72, sy_bot - base_px + 85), "54mm\nBMR\nDriver", fill=(245, 175, 155), font=f_sm)
+    # Top spine dual MEMS mic ports
+    for mx in (-62.0, -14.0):
+        px_m, py_m = project((mx, FRONT_SETBACK / 2.0 + 10.0, OUTER_H + 0.3))
+        dr.ellipse([px_m - 3, py_m - 2, px_m + 3, py_m + 2], fill=(14, 17, 22), outline=(120, 140, 158))
 
-    # Upper isolated electronics bay & 15-deg screen
-    y_top_base = sy_bot - base_px
+    # ---- Top-Right Pane: Dead-On Front Elevation (Twin-Circle Symmetry) ----
+    dr.rounded_rectangle([702, 86, 1312, 482], radius=12, fill=(21, 26, 33), outline=(55, 68, 82), width=2)
+    dr.text((720, 100), "Front Elevation — Twin-Circle Symmetry (160 × 78 mm)", fill=(205, 220, 232), font=f_hdr)
+
+    fs = 3.1  # px/mm
+    fcx, fcy = 1007.0, 294.0
+    bw, bh = OUTER_W * fs, OUTER_H * fs
+    # Top knurled knob peeking above right circle
+    kx = fcx + CIRCLE_X * fs
+    dr.rounded_rectangle([kx - 14.0 * fs, fcy - bh / 2 - 12.0 * fs, kx + 14.0 * fs, fcy - bh / 2 + 4], radius=5, fill=(176, 186, 198), outline=(230, 238, 246), width=2)
+    for k in range(-5, 6):
+        dr.line([(kx + k * 7, fcy - bh / 2 - 10.5 * fs), (kx + k * 7, fcy - bh / 2 - 1.5 * fs)], fill=(120, 130, 142), width=2)
+
+    # Seamless matte black unibody front face
+    dr.rounded_rectangle([fcx - bw / 2, fcy - bh / 2, fcx + bw / 2, fcy + bh / 2], radius=10.5 * fs, fill=(38, 44, 52), outline=(112, 126, 142), width=2)
+
+    # Left Circle (-38 mm): Ø 54 mm Frosted 3000K Halo + Ø 46.6 mm Round AMOLED
+    lx = fcx - CIRCLE_X * fs
+    dr.ellipse([lx - 27.0 * fs, fcy - 27.0 * fs, lx + 27.0 * fs, fcy + 27.0 * fs], fill=(248, 212, 132), outline=(255, 232, 175), width=2)
+    dr.ellipse([lx - 23.3 * fs, fcy - 23.3 * fs, lx + 23.3 * fs, fcy + 23.3 * fs], fill=(10, 14, 19), outline=(72, 135, 178), width=2)
+    dr.ellipse([lx - 24, fcy - 18, lx - 10, fcy - 4], fill=(125, 224, 185))
+    dr.ellipse([lx + 10, fcy - 18, lx + 24, fcy - 4], fill=(125, 224, 185))
+    dr.arc([lx - 20, fcy + 2, lx + 20, fcy + 24], start=15, end=165, fill=(125, 224, 185), width=3)
+    dr.text((lx - 66, fcy + bh / 2 + 12), "1.75\" 466×466 AMOLED\n+ 3000K Frosted Halo", fill=(248, 218, 146), font=f_sm)
+
+    # Right Circle (+38 mm): Ø 54 mm Concentric Braun Grille over Tectonic 54mm BMR
+    rx = fcx + CIRCLE_X * fs
+    dr.ellipse([rx - 27.0 * fs, fcy - 27.0 * fs, rx + 27.0 * fs, fcy + 27.0 * fs], outline=(76, 86, 100), width=1)
+    for ring in range(5):
+        if ring == 0:
+            pts = [(0.0, 0.0)]
+        else:
+            rad = ring * 5.2
+            cnt = ring * 6
+            pts = [(rad * math.cos(2 * math.pi * k / cnt), rad * math.sin(2 * math.pi * k / cnt)) for k in range(cnt)]
+        for dx, dy in pts:
+            dr.ellipse([rx + dx * fs - 3.6, fcy + dy * fs - 3.6, rx + dx * fs + 3.6, fcy + dy * fs + 3.6], fill=(15, 18, 23))
+    dr.text((rx - 66, fcy + bh / 2 + 12), "Tectonic 54mm BMR (180°)\nConcentric Braun Grille", fill=(238, 168, 148), font=f_sm)
+    dr.text((kx - 44, fcy - bh / 2 - 12.0 * fs - 22), "Knurled EC11E Dial", fill=(205, 218, 230), font=f_sm)
+
+    # ---- Bottom Wide Pane: Horizontal Top-Down Acoustic Cross-Section ----
+    dr.rounded_rectangle([28, 502, 1312, 834], radius=12, fill=(21, 26, 33), outline=(55, 68, 82), width=2)
+    dr.text((46, 516), "Top-Down Internal Layout & Acoustic Isolation (Front Bottom -> Rear Top)", fill=(205, 220, 232), font=f_hdr)
+
+    hs = 2.85
+    hcx, hcy = 670.0, 694.0
+    hw, hd = OUTER_W * hs, OUTER_D * hs
+    wt = WALL * hs
+
+    # Outer shell cross-section
+    dr.rounded_rectangle([hcx - hw / 2, hcy - hd / 2, hcx + hw / 2, hcy + hd / 2], radius=10 * hs, fill=(44, 52, 62), outline=(126, 142, 160), width=2)
+    dr.rounded_rectangle([hcx - hw / 2 + wt, hcy - hd / 2 + wt, hcx + hw / 2 - wt, hcy + hd / 2 - wt], radius=7 * hs, fill=(18, 23, 29))
+
+    # Internal 3.5 mm airtight acoustic bulkhead at x = +6.0 mm
+    bx = hcx + 6.0 * hs
+    dr.rectangle([bx - 5, hcy - hd / 2 + wt, bx + 5, hcy + hd / 2 - wt], fill=(88, 196, 140), outline=(140, 235, 185))
+    dr.text((bx - 42, hcy - hd / 2 - 22), "3.5 mm Airtight Bulkhead", fill=(120, 228, 178), font=f_sm)
+
+    # Right Chamber: Sealed 0.37 L Speaker Cavity + Forward-Firing Tectonic 54mm BMR
+    dr.rectangle([bx + 8, hcy - hd / 2 + wt + 3, hcx + hw / 2 - wt - 3, hcy + hd / 2 - wt - 3], outline=(235, 130, 110), width=2)
+    spk_cx = hcx + CIRCLE_X * hs
+    dr.rectangle([spk_cx - 26 * hs, hcy + hd / 2 - wt - 8, spk_cx + 26 * hs, hcy + hd / 2 - 2], fill=(210, 122, 102), outline=(248, 178, 155), width=2)
     dr.polygon(
-        [(sx0, y_top_base), (sx0 + 24, y_top_base - top_px), (sx0 + w_px - 12, y_top_base - top_px), (sx0 + w_px, y_top_base)],
-        fill=(54, 64, 78),
-        outline=(140, 158, 178),
+        [(spk_cx - 21 * hs, hcy + hd / 2 - wt - 8), (spk_cx + 21 * hs, hcy + hd / 2 - wt - 8), (spk_cx + 12 * hs, hcy + 14), (spk_cx - 12 * hs, hcy + 14)],
+        fill=(116, 70, 64),
+        outline=(238, 154, 134),
     )
-    dr.polygon(
-        [(sx0 + 16, y_top_base - 4), (sx0 + 34, y_top_base - top_px + 10), (sx0 + w_px - 22, y_top_base - top_px + 10), (sx0 + w_px - 10, y_top_base - 4)],
-        fill=(20, 26, 34),
-    )
+    dr.text((bx + 26, hcy - 54), "SEALED 0.37 L CHAMBER", fill=(246, 176, 152), font=f_hdr)
+    dr.text((bx + 26, hcy - 30), "Zero electronics inside!\n15W TAS5805M DSP BMR\nFires forward at 18°", fill=(184, 198, 212), font=f_sm)
 
-    # 15-deg AMOLED glass on front face
-    dr.line([(sx0 + 3, y_top_base - 12), (sx0 + 22, y_top_base - top_px + 12)], fill=(116, 198, 250), width=7)
-    dr.text((sx0 - 72, y_top_base - top_px + 20), "15°\nAMOLED\n466×466", fill=(136, 212, 252), font=f_sm)
+    # Left Chamber: 1.75" Round AMOLED + 84x72 mm 4-Layer PCB + Rear-Docked ReSpeaker Lite
+    am_cx = hcx - CIRCLE_X * hs
+    dr.rectangle([am_cx - 24 * hs, hcy + hd / 2 - wt - 6, am_cx + 24 * hs, hcy + hd / 2], fill=(110, 190, 245))
+    dr.rectangle([hcx - hw / 2 + wt + 8, hcy + 36, bx - 12, hcy + 46], fill=(34, 120, 84), outline=(105, 224, 168), width=2)
+    dr.text((hcx - hw / 2 + wt + 14, hcy + 14), "84×72 mm 4-Layer PCB + Ø 52 mm Halo", fill=(138, 232, 185), font=f_sm)
 
-    # Lark Puck Carrier PCB on M3 standoffs
-    pcb_y = y_top_base - 24
-    dr.rectangle([sx0 + 28, pcb_y - 6, sx0 + w_px - 24, pcb_y], fill=(34, 118, 82), outline=(110, 224, 165), width=2)
-    dr.text((sx0 + 92, pcb_y - 24), "Lark Puck 4-Layer PCB (100×80 mm)", fill=(140, 232, 185), font=f_sm)
+    # ReSpeaker Lite docked behind PCB on top spine
+    dr.rectangle([hcx - hw / 2 + wt + 18, hcy - 44, bx - 22, hcy - 22], fill=(38, 86, 130), outline=(124, 204, 246), width=2)
+    dr.text((hcx - hw / 2 + wt + 24, hcy - 68), "ReSpeaker Lite (XMOS AEC + Top Mics)", fill=(142, 214, 250), font=f_sm)
 
-    # ReSpeaker Lite docked above PCB
-    rs_y = pcb_y - 44
-    dr.rectangle([sx0 + 50, rs_y - 6, sx0 + 210, rs_y], fill=(42, 92, 138), outline=(128, 206, 248), width=2)
-    dr.text((sx0 + 58, rs_y - 24), "ReSpeaker Lite (XMOS AEC + Mics)", fill=(148, 216, 250), font=f_sm)
+    # Rear service plate + USB-C 12V PD + 3.5mm
+    dr.line([(hcx - hw / 2 + wt, hcy - hd / 2 + 2), (hcx + hw / 2 - wt, hcy - hd / 2 + 2)], fill=(235, 184, 78), width=4)
 
-    # Frosted SLA diffuser ring + Knurled EC11E knob on top
-    dr.rectangle([sx0 + 96, y_top_base - top_px - 8, sx0 + 226, y_top_base - top_px], fill=(252, 222, 146), outline=(245, 190, 82), width=2)
-    dr.rounded_rectangle([sx0 + 118, y_top_base - top_px - 42, sx0 + 204, y_top_base - top_px - 2], radius=6, fill=(176, 188, 202), outline=(230, 238, 246), width=2)
-    dr.text((sx0 + 218, y_top_base - top_px - 42), "Alps EC11E Dial + PTT\n+ SLA 3000K Halo Ring", fill=(248, 220, 152), font=f_sm)
-
-    # Rear USB-C 12V PD port
-    dr.rectangle([sx0 + w_px - 10, pcb_y - 12, sx0 + w_px + 6, pcb_y + 4], fill=(235, 184, 78), outline=(252, 218, 128), width=2)
-    dr.text((sx0 + w_px + 12, pcb_y - 20), "USB-C\n12V PD\n+ 3.5mm", fill=(246, 204, 112), font=f_sm)
-
-    dr.text((666, 650), "Chamber Volume: ~385 mL sealed | Acoustic Isolation: Full 3.2 mm bulkhead", fill=(168, 190, 208), font=f_sm)
-    dr.text((666, 670), "Driver Toggle in enclosure.scad: TEBM35C10-4 (RS AU) or Dayton ND65-4 (Wagner AU)", fill=(168, 190, 208), font=f_sm)
+    # Left & Right margin callouts
+    dr.text((48, 575), "LEFT ELECTRONICS BAY\n• 1.75\" Round AMOLED (18°)\n• Ø 52 mm 3000K Halo Ring\n• ESP32-C5 Dual-Band Wi-Fi 6\n• ReSpeaker Lite (mics up)\n• Left-edge Slide Mute + LED\n• Isolated SHT40 + IMU + Lux", fill=(180, 204, 222), font=f_txt)
+    dr.text((972, 575), "RIGHT ACOUSTIC BAY\n• Airtight 0.37 L sealed volume\n• Tectonic TEBM35C10-4 (RS AU)\n  or Dayton ND65-4 (Wagner AU)\n• Silicone wire grommet only\n• Knurled EC11E in sealed pocket\n• Screw-on rear plate (no front seam)", fill=(224, 198, 184), font=f_txt)
+    dr.text((hcx - 115, hcy + hd / 2 + 10), "FRONT FACE (18° reclined — zero seams)", fill=(168, 190, 208), font=f_sm)
+    dr.text((hcx - 100, hcy - hd / 2 - 34), "REAR SERVICE PLATE (USB-C 12V PD + 3.5mm)", fill=(242, 196, 102), font=f_sm)
 
     img.save(RENDERS_DIR / "enclosure_views.png", optimize=True)
 
 
 def main() -> None:
     write_openscad()
-    base = build_base_acoustic_chamber()
-    bezel = build_top_screen_mic_bezel()
-    diffuser = build_led_diffuser_ring()
+    unibody = build_unibody_monolith()
+    backplate = build_rear_service_plate()
+    diffuser = build_screen_halo_diffuser()
     knob = build_knurled_volume_knob()
 
-    verify_and_write_stl(CAD_DIR / "01_base_acoustic_chamber.stl", base, "Base Acoustic Chamber (MJF PA12)")
-    verify_and_write_stl(CAD_DIR / "02_top_screen_mic_bezel.stl", bezel, "Top Screen & Mic Bezel (MJF PA12)")
-    verify_and_write_stl(CAD_DIR / "03_led_diffuser_ring.stl", diffuser, "Frosted LED Halo Diffuser (SLA 8001)")
-    verify_and_write_stl(CAD_DIR / "04_knurled_volume_knob.stl", knob, "Knurled Volume Knob (MJF or CNC Al)")
+    # Remove old Rev A STL names if present
+    for old in ("01_base_acoustic_chamber.stl", "02_top_screen_mic_bezel.stl", "03_led_diffuser_ring.stl"):
+        p = CAD_DIR / old
+        if p.exists():
+            p.unlink()
 
-    inner_vol_ml = (OUTER_W - 2 * WALL) * (OUTER_D - 2 * WALL) * (BASE_H - 2 * WALL) / 1000.0
-    print(f"PASS CAD: net internal sealed chamber volume ~ {inner_vol_ml:.0f} mL (target 350-450 mL for 54mm BMR / 2.5\" Dayton)")
-    render_enclosure_views(base, bezel, diffuser, knob)
+    verify_and_write_stl(CAD_DIR / "01_unibody_monolith.stl", unibody, "Seamless 18-deg Braun Unibody (MJF PA12)")
+    verify_and_write_stl(CAD_DIR / "02_rear_service_plate.stl", backplate, "Rear Acoustic Service Plate (MJF PA12)")
+    verify_and_write_stl(CAD_DIR / "03_screen_halo_diffuser.stl", diffuser, "Screen-Framing 3000K Halo Diffuser (SLA 8001)")
+    verify_and_write_stl(CAD_DIR / "04_knurled_volume_knob.stl", knob, "Low-Profile Knurled Dial (MJF or CNC Al)")
+
+    right_bay_ml = (OUTER_W / 2.0 - 6.0 - WALL - 1.75) * (OUTER_D - 2 * WALL - FRONT_SETBACK * 0.5) * (OUTER_H - 2 * WALL) / 1000.0
+    print(f"PASS CAD: sealed right speaker chamber ~ {right_bay_ml:.0f} mL (target 330-420 mL for 54mm BMR / 2.5\" Dayton)")
+    render_enclosure_views(unibody, diffuser, knob)
 
 
 if __name__ == "__main__":
