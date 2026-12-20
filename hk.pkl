@@ -3,6 +3,7 @@ import "package://github.com/jdx/hk/releases/download/v2.8.1/hk@2.8.1#/Builtins.
 
 exclude = List(
   "**/*.png",
+  "**/*.stl",
   "**/*.ttf",
   "**/*.wav",
   "**/*.bin",

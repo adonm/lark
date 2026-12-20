@@ -1,0 +1,24 @@
+{
+  "meta": {
+    "filename": "lark-puck.kicad_pro",
+    "version": 1
+  },
+  "board": {
+    "design_settings": {
+      "rules": {
+        "min_clearance": 0.15,
+        "min_track_width": 0.15,
+        "min_via_diameter": 0.45,
+        "min_via_drill": 0.25
+      },
+      "defaults": {
+        "board_outline_line_width": 0.15
+      }
+    }
+  },
+  "schematic": {
+    "drawing": {
+      "default_line_thickness": 6.0
+    }
+  }
+}
