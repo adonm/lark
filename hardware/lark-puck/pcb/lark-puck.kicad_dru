@@ -1,0 +1,5 @@
+(version 1)
+# JLCPCB 4-layer JLC04161H-7628 standard design rules (5 mil = 0.127 mm)
+(rule "JLCPCB_4L_Clearance"
+  (constraint clearance (min 0.127mm))
+)
