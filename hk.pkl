@@ -13,11 +13,15 @@ exclude = List(
   "firmware/managed_components/**",
   "firmware/boards/*/managed_components/**",
   "brain/node_modules/**",
+  "blood/.blood/**",
+  "blood/bin/**",
+  "blood/target/**",
 )
 
 local assetExcludes = List(
   "**/*.svg",
   "brain/package-lock.json",
+  "blood/package.lock",
   "firmware/**/dependencies.lock",
   "firmware/tests/testdata/proto_fixtures.h",
   "firmware/main/proto.h",
@@ -96,6 +100,10 @@ steps {
       "firmware/tests/virtual_board.c",
     )
     check = "bash -c 'cd brain && node --test --test-name-pattern proto_fixtures src/edge/edge.test.ts && if [ -f src/edge/cross_wire.test.ts ]; then node --test src/edge/cross_wire.test.ts; fi'"
+  }
+  ["blood_check"] {
+    glob = List("blood/workspace.blood", "blood/crates/**/package.blood", "blood/crates/**/*.blood", "blood/crates/**/*.c")
+    check = "bash -c 'blood_bin=$(command -v blood 2>/dev/null || echo \"$HOME/.blood/bin/blood\"); if [ -x \"$blood_bin\" ]; then cd blood && unset CC && \"$blood_bin\" load . && \"$blood_bin\" check; else echo \"SKIP blood_check (blood not installed)\"; fi'"
   }
 }
 

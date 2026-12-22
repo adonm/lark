@@ -1,0 +1,782 @@
+/// Scoped `/remote` PWA, static assets, `/remote/events` SSE dispatch, and
+/// CSRF-hardened `/remote/api/*` endpoints matching `brain/src/http_remote.ts`
+/// and `web/remote/app.js` 100%.
+namespace lark_http
+
+// Minimal 1x1 transparent PNG fallback for PWA icons when no companion portrait exists.
+priv const ONE_PIXEL_PNG_B64: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+// ---- Token auth & single centralized CSRF mutation guard --------------------
+
+priv fn extract_remote_token(req: HttpRequest, header_only: bool) -> str {
+    if req.header("x-lark-remote-token") is .Some(h) && !h.is_empty() {
+        return h
+    }
+    if header_only {
+        return ""
+    }
+    if req.query_param("token") is .Some(q) && !q.is_empty() {
+        return q
+    }
+    req.cookie(REMOTE_COOKIE) ?? ""
+}
+
+priv fn authorize_remote_read(
+    router: lark_core.Router,
+    req: HttpRequest,
+) -> (str, lark_core.RemoteTokenScope) fails { HttpError } {
+    let raw = extract_remote_token(req, false)
+    let .Some(scope) = router.remote_verify_token(raw) else {
+        fail http_error(401u16, "Unauthorized")
+    }
+    (raw, scope)
+}
+
+/// Single centralized CSRF guard for ALL non-GET/HEAD `/remote/api/*` endpoints:
+/// 1. Authenticates ONLY via `X-Lark-Remote-Token` header (cookie-only and query-only ALWAYS fail `401`).
+/// 2. On `POST`/`PATCH`/`PUT`, requires `Content-Type` starting with `application/json` (or `*+json`);
+///    any missing or non-JSON `Content-Type` fails `415`.
+/// 3. On `DELETE`, if a `Content-Type` header is sent, it must also be JSON (`415`).
+pub fn enforce_remote_mutation(
+    router: lark_core.Router,
+    req: HttpRequest,
+) -> lark_core.RemoteTokenScope fails { HttpError } {
+    let raw = extract_remote_token(req, true)
+    let .Some(scope) = router.remote_verify_token(raw) else {
+        fail http_error(401u16, "Unauthorized")
+    }
+    let needs_json_ct = req.method == "POST" || req.method == "PATCH" || req.method == "PUT"
+    match req.header("content-type") {
+        .Some(ct) => {
+            if !is_json_content_type(ct) {
+                fail http_error(415u16, "Unsupported media type; expected application/json")
+            }
+        }
+        .None => {
+            if needs_json_ct {
+                fail http_error(415u16, "Unsupported media type; expected application/json")
+            }
+        }
+    }
+    scope
+}
+
+priv fn remote_cookie_header(req: HttpRequest, encoded_val: str, max_age: Option<u64> = .None) -> str {
+    let parts: Vec<str> = ["${REMOTE_COOKIE}=${encoded_val}", "Path=${REMOTE_PATH}"]
+    if max_age is .Some(ma) {
+        parts.push("Max-Age=${ma}")
+    }
+    parts.push("HttpOnly")
+    if req.is_secure() {
+        parts.push("Secure")
+    }
+    parts.push("SameSite=Lax")
+    std.text.join(parts, "; ")
+}
+
+priv fn with_referrer_policy(move resp: HttpResponse) -> HttpResponse {
+    match move resp {
+        .Regular { status, content_type, headers, body } => {
+            headers.push(HttpHeader { name: "Referrer-Policy", value: "no-referrer" })
+            HttpResponse.Regular { status, content_type, headers: move headers, body: move body }
+        }
+        .Sse { companion_id, raw_token } => HttpResponse.Sse { companion_id, raw_token },
+    }
+}
+
+priv fn ok_state_response(
+    router: lark_core.Router,
+    companion_id: str,
+    message: str,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+    let snap = build_remote_snapshot(router, companion_id)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("message", message)
+    write_raw_json_field(mut w, "state", snap.to_json())
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
+// ---- Page rendering & static assets -----------------------------------------
+
+priv fn render_remote_index(remote_dir: str, companion_name: str, raw_token: str) -> str needs { std.sys.Fs } fails { HttpError } {
+    if remote_dir.trim().is_empty() {
+        fail http_error(500u16, "Remote page unavailable")
+    }
+    let file = std.path.join(remote_dir, "index.html")
+    let tmpl = try {
+        std.sys.Fs.read_text(file)?
+    } catch {
+        std.sys.IoError { .. } => fail http_error(500u16, "Remote page unavailable"),
+        std.Malformed { .. } => fail http_error(500u16, "Remote page unavailable"),
+    }
+    let encoded_token = percent_encode(raw_token)
+    let escaped_token_html = escape_html_attr(raw_token)
+    let escaped_name = escape_html_text(companion_name)
+    tmpl
+        .replace("{{TOKEN}}", encoded_token)
+        .replace("{{TOKEN_HTML}}", escaped_token_html)
+        .replace("{{NAME}}", escaped_name)
+}
+
+priv fn serve_remote_static(config: HttpConfig, req: HttpRequest, rel: str) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    if req.method != "GET" && req.method != "HEAD" {
+        fail http_error(404u16, "Not found")
+    }
+    let decoded = percent_decode(rel)?
+    if decoded == "index.html" || decoded.is_empty() {
+        fail http_error(404u16, "Not found")
+    }
+    let real_file = resolve_contained_file(config.remote_dir, decoded)?
+    let kind = content_type_for_path(real_file)
+    serve_file_with_etag(
+        req,
+        real_file,
+        kind,
+        [
+            HttpHeader { name: "Cache-Control", value: "no-cache" },
+            HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
+        ],
+    )?
+}
+
+priv fn serve_portrait(
+    router: lark_core.Router,
+    req: HttpRequest,
+    companion_id: str,
+    extra_csp: bool = false,
+) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    let comp = (try router.get_companion(companion_id)).ok() ?? .None
+    let pid = match comp {
+        .Some(c) => c.portrait_id,
+        .None => "",
+    }
+    let .Some(sheet_path) = router.portrait_sheet_path(pid) else {
+        fail http_error(404u16, "No portrait")
+    }
+    let hdrs: Vec<HttpHeader> = [
+        HttpHeader { name: "Cache-Control", value: "private, max-age=60" },
+    ]
+    if extra_csp {
+        hdrs.push(HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP })
+    }
+    serve_file_with_etag(req, sheet_path, "image/png", hdrs, "No portrait")?
+}
+
+priv fn serve_pwa(
+    router: lark_core.Router,
+    req: HttpRequest,
+    path: str,
+    scope: lark_core.RemoteTokenScope,
+    raw_token: str,
+) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    if req.method != "GET" && req.method != "HEAD" {
+        fail http_error(404u16, "Not found")
+    }
+    let comp = (try router.get_companion(scope.companion_id)).ok() ?? .None
+    let name = match comp {
+        .Some(c) if !c.name.trim().is_empty() => c.name,
+        _ => "Lark",
+    }
+    if path == "${REMOTE_PATH}/pwa/manifest.webmanifest" || path == "${REMOTE_PATH}/pwa/manifest.json" {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("name", name)
+        w.field_str("short_name", name)
+        w.field_str("start_url", "${REMOTE_PATH}?token=${percent_encode(raw_token)}")
+        w.field_str("scope", REMOTE_PATH)
+        w.field_str("display", "standalone")
+        w.field_str("background_color", "#6f5bd3")
+        w.field_str("theme_color", "#6f5bd3")
+        w.key("icons")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("src", "${REMOTE_PATH}/pwa/icon-192.png")
+        w.field_str("sizes", "192x192")
+        w.field_str("type", "image/png")
+        w.field_str("purpose", "any")
+        w.end_object()
+        w.begin_object()
+        w.field_str("src", "${REMOTE_PATH}/pwa/icon-512.png")
+        w.field_str("sizes", "512x512")
+        w.field_str("type", "image/png")
+        w.field_str("purpose", "any")
+        w.end_object()
+        w.end_array()
+        w.end_object()
+        return HttpResponse.bytes(
+            200u16,
+            "application/manifest+json",
+            std.bytes.of_str(w.finish()),
+            [HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP }],
+        )
+    }
+    if path == "${REMOTE_PATH}/pwa/icon-192.png"
+        || path == "${REMOTE_PATH}/pwa/icon-512.png"
+        || path == "${REMOTE_PATH}/pwa/maskable-512.png" {
+        if (try serve_portrait(router, req, scope.companion_id, true)) is .Ok(resp) {
+            return resp
+        }
+        let png = (try std.enc.base64_decode_vec(ONE_PIXEL_PNG_B64, .Standard)).ok() ?? []
+        return HttpResponse.bytes(
+            200u16,
+            "image/png",
+            move png,
+            [HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP }],
+        )
+    }
+    fail http_error(404u16, "Not found")
+}
+
+// ---- /remote/api/* GET routes -----------------------------------------------
+
+priv fn handle_remote_api_get(
+    router: lark_core.Router,
+    req: HttpRequest,
+    name: str,
+) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    let (_, scope) = authorize_remote_read(router, req)?
+    if req.method != "GET" {
+        fail http_error(404u16, "Not found")
+    }
+    let cid = scope.companion_id
+
+    if name == "portrait" {
+        return serve_portrait(router, req, cid, false)?
+    }
+
+    if name == "history" {
+        let channel_raw = req.query_param("channel") ?? "all"
+        let channel = if channel_raw == "all" {
+            lark_db.RemoteHistoryChannel.All
+        } else if channel_raw == "in_person" {
+            lark_db.RemoteHistoryChannel.InPerson
+        } else if channel_raw == "deltachat" {
+            lark_db.RemoteHistoryChannel.DeltaChat
+        } else {
+            fail http_error(400u16, "Unknown history filter")
+        }
+        let limit_i64: i64 = match req.query_param("limit") {
+            .Some(raw) => {
+                let parsed: Option<i64> = try {
+                    .Some(std.num.parse_i64(raw.trim())?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                match parsed {
+                    .Some(v) if v >= 1i64 && v <= 50i64 => v,
+                    .Some(v) if v > 50i64 => 50i64,
+                    .Some(_) => 1i64,
+                    .None => 20i64,
+                }
+            }
+            .None => 20i64,
+        }
+        let q_raw = req.query_param("q") ?? ""
+        let q = if q_raw.len() > 100u64 {
+            let cut = q_raw.floor_char_boundary(100u64)
+            let s: view str = q_raw[0u64..cut]
+            s.to_owned()
+        } else {
+            q_raw
+        }
+        let cursor_raw = req.query_param("cursor") ?? ""
+        let cursor_opt: Option<str> = if cursor_raw.is_empty() {
+            .None
+        } else {
+            if lark_core.decode_history_cursor(cursor_raw).is_none() {
+                fail http_error(400u16, "Invalid history cursor")
+            }
+            .Some(cursor_raw)
+        }
+        let page = router.history(cid, channel, scope.contact, q, limit_i64, cursor_opt)
+        return HttpResponse.json(200u16, page.to_json())
+    }
+
+    if name == "captures" {
+        let items = router.capture_list(cid)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("captures")
+        w.begin_array()
+        for item in items {
+            write_raw_json_elem(mut w, item.to_json())
+        }
+        w.end_array()
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if name.starts_with("captures/") && name.ends_with(".wav") && name.len() > 13u64 {
+        let raw_cap: view str = name[9u64..(name.len() - 4u64)]
+        let cap_name = percent_decode(raw_cap.to_owned())?
+        let wav_path = match (try router.capture_resolve(cid, cap_name)) {
+            .Ok(p) => p,
+            .Err(e) => fail map_capture_error(e),
+        }
+        return serve_wav_file(req, wav_path)?
+    }
+
+    fail http_error(404u16, "Not found")
+}
+
+// ---- /remote/api/* mutating routes (strictly post-CSRF guard) ---------------
+
+priv fn handle_remote_api_mutation(
+    router: lark_core.Router,
+    req: HttpRequest,
+    name: str,
+) -> HttpResponse
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
+    fails { HttpError } {
+    // Single CSRF guard enforced unconditionally before any mutation route executes.
+    let scope = enforce_remote_mutation(router, req)?
+    let cid = scope.companion_id
+    let method = req.method
+
+    // --- POST /remote/api/say ---
+    if name == "say" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let message = json_required_text(body, "text", 500u64, "Enter something to say")?
+        let delivered = router.say_now(cid, message)
+        if !delivered {
+            fail http_error(409u16, "Device is offline")
+        }
+        return ok_state_response(router, cid, "Said it.")
+    }
+
+    // --- POST /remote/api/broadcast ---
+    if name == "broadcast" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let message = json_required_text(body, "text", 500u64, "Enter something to broadcast")?
+        let res = router.broadcast(message)
+        if res.count == 0u64 {
+            fail http_error(409u16, "No devices are online")
+        }
+        let plural = if res.count == 1u64 { "room" } else { "rooms" }
+        return ok_state_response(router, cid, "Announced to ${res.count} ${plural}.")
+    }
+
+    // --- POST /remote/api/intercom ---
+    if name == "intercom" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let message = json_required_text(body, "text", 500u64, "Enter a message to send")?
+        let to_raw = (json_optional_text(body, "to", 128u64)? ?? "").trim()
+        let to = if to_raw.is_empty() { cid.clone() } else { to_raw }
+        let contact_lbl = scope.contact_name.trim()
+        let from_label = if contact_lbl.is_empty() { "Remote" } else { contact_lbl }
+        let res = router.deliver_intercom(lark_core.IntercomRequest {
+            from_label,
+            from_companion_id: .None,
+            target: to.clone(),
+            message,
+        })
+        if !res.matched {
+            fail http_error(404u16, "Target companion not found")
+        }
+        if res.count == 0u64 {
+            let err_msg = if std.text.ascii_lower_str(to) == "all" {
+                "No devices are online"
+            } else {
+                "${res.target_label} is offline"
+            }
+            fail http_error(409u16, err_msg)
+        }
+        let msg = if std.text.ascii_lower_str(to) == "all" {
+            let plural = if res.count == 1u64 { "room" } else { "rooms" }
+            "Announced to ${res.count} ${plural}."
+        } else {
+            "Sent to ${res.target_label}."
+        }
+        return ok_state_response(router, cid, msg)
+    }
+
+    // --- POST /remote/api/owner ---
+    if name == "owner" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        if json_optional_text(body, "companion_id", 64u64)? is .Some(req_cid) {
+            let norm = std.text.ascii_lower_str(req_cid.trim())
+            if !norm.is_empty() && norm != cid {
+                fail http_error(403u16, "Companion out of scope")
+            }
+        }
+        let owner_name = json_text(body, "owner_name", 80u64)?.trim()
+        let saved = match (try router.patch_companion(cid, lark_db.CompanionPatch { owner_name: .Some(owner_name.clone()) })) {
+            .Ok(c) => c,
+            .Err(e) => fail map_db_error(e),
+        }
+        if saved.is_none() {
+            fail http_error(404u16, "Companion not found")
+        }
+        router.refresh_companion(cid)
+        let _ = router.notify()
+        let msg = if owner_name.is_empty() {
+            "Owner name cleared."
+        } else {
+            "Primary user set to ${owner_name}."
+        }
+        return ok_state_response(router, cid, msg)
+    }
+
+    // --- POST /remote/api/voice ---
+    if name == "voice" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let voice = json_text(body, "voice", 64u64)?
+        match (try router.set_voice(cid, voice, true)) {
+            .Ok(_) => (),
+            .Err(e) => fail map_core_error(e),
+        }
+        let _ = router.notify()
+        return ok_state_response(router, cid, "Voice updated.")
+    }
+
+    // --- POST /remote/api/volume ---
+    if name == "volume" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let terminal = json_required_text(body, "terminal", 128u64, "Terminal is required")?
+        let snap = router.snapshot(cid)
+        let owned = false
+        for t in snap.terminals {
+            if t.id == terminal { owned = true }
+        }
+        if !owned {
+            fail http_error(403u16, "Terminal out of scope")
+        }
+        let vol = json_i64(body, "volume")?
+        router.set_volume(terminal, vol)
+        let _ = router.notify()
+        return ok_state_response(router, cid, "Volume updated.")
+    }
+
+    // --- POST /remote/api/timers ---
+    if name == "timers" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let edit = lark_core.TimerEdit {
+            in_seconds: json_optional_f64(body, "in_seconds")?,
+            at: json_optional_text(body, "at", 64u64)?,
+            label: json_optional_text(body, "label", 60u64)?,
+            say: json_optional_text(body, "say", 600u64)?,
+            chime: json_optional_text(body, "chime", 32u64)?,
+            r#recur: json_optional_text(body, "recur", 16u64)?,
+        }
+        let created = match (try router.timer_set(lark_core.SetTimerInput { companion_id: cid.clone(), edit })) {
+            .Ok(ts) => ts,
+            .Err(e) => fail map_timer_error(e),
+        }
+        let _ = router.notify()
+        let snap = build_remote_snapshot(router, cid)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("message", "Timer set.")
+        w.key("timer")
+        write_timer_state_json(mut w, created)
+        write_raw_json_field(mut w, "state", snap.to_json())
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    // --- DELETE /remote/api/timers/:id ---
+    if name.starts_with("timers/") && method == "DELETE" {
+        let id_raw: view str = name[7u64..name.len()]
+        let id = percent_decode(id_raw.to_owned())?
+        if id.is_empty() || id.contains("/") {
+            fail http_error(400u16, "Invalid timer ID")
+        }
+        let _ = match (try router.timer_cancel(cid, .Some(id), false)) {
+            .Ok(ids) => ids,
+            .Err(e) => fail map_timer_error(e),
+        }
+        let _ = router.notify()
+        return ok_state_response(router, cid, "Timer cancelled.")
+    }
+
+    // --- POST /remote/api/memories ---
+    if name == "memories" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let raw_scope = (json_optional_text(body, "scope", 64u64)? ?? "").trim()
+        let default_scope = "companion:${cid}"
+        let resolved_scope = normalize_memory_scope(
+            if raw_scope.is_empty() { default_scope.clone() } else { raw_scope },
+            cid,
+        )
+        if resolved_scope != "shared" && resolved_scope != default_scope {
+            fail http_error(403u16, "Memory scope out of bounds")
+        }
+        let key = json_required_text(body, "key", 128u64, "Key is required")?
+        let .Some(val_v) = body.get_view("value") else {
+            fail http_error(400u16, "value is required")
+        }
+        let val_json = val_v.encode()
+        if val_json.len() > MEMORY_MAX_BYTES {
+            fail http_error(400u16, "value is too large")
+        }
+        let op_raw = (json_optional_text(body, "op", 16u64)? ?? "set").trim()
+        let op = std.text.ascii_lower_str(if op_raw.is_empty() { "set" } else { op_raw })
+        if op != "set" && op != "append" && op != "remove" {
+            fail http_error(400u16, "Unknown memory op")
+        }
+        let expected_version = json_optional_i64(body, "expected_version")?
+        let cn = scope.contact_name.trim()
+        let updated_by = if cn.is_empty() { scope.contact.clone() } else { cn }
+
+        if op == "remove" {
+            let res = match (try router.remove_memory_item(lark_db.MemoryRemove {
+                scope: resolved_scope,
+                key,
+                value_json: val_json,
+                expected_version,
+                updated_by,
+            })) {
+                .Ok(r) => r,
+                .Err(e) => fail map_db_error(e),
+            }
+            let _ = router.notify()
+            let snap = build_remote_snapshot(router, cid)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("message", if res.removed > 0u64 { "Item removed." } else { "Item not found." })
+            w.field_u64("removed", res.removed)
+            if res.row is .Some(row) {
+                w.key("memory")
+                write_memory_row_json(mut w, row)
+            }
+            write_raw_json_field(mut w, "state", snap.to_json())
+            w.end_object()
+            return HttpResponse.json(200u16, w.finish())
+        }
+
+        let saved = if op == "append" {
+            match (try router.append_memory(lark_db.MemoryAppend {
+                scope: resolved_scope,
+                key,
+                value_json: val_json,
+                expected_version,
+                updated_by,
+                max_bytes: .Some(MEMORY_MAX_BYTES),
+            })) {
+                .Ok(r) => r,
+                .Err(e) => fail map_db_error(e),
+            }
+        } else {
+            match (try router.put_memory(lark_db.MemoryPut {
+                scope: resolved_scope,
+                key,
+                value_json: val_json,
+                expected_version,
+                updated_by,
+            })) {
+                .Ok(r) => r,
+                .Err(e) => fail map_db_error(e),
+            }
+        }
+        let _ = router.notify()
+        let snap = build_remote_snapshot(router, cid)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("message", "Memory saved.")
+        w.key("memory")
+        write_memory_row_json(mut w, saved)
+        write_raw_json_field(mut w, "state", snap.to_json())
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    // --- DELETE /remote/api/memories/:scope/:key ---
+    if name.starts_with("memories/") && method == "DELETE" {
+        let rest_view: view str = name[9u64..name.len()]
+        let rest = rest_view.to_owned()
+        let pair = match (try std.text.split_once(rest, "/")) {
+            .Ok(p) => p,
+            .Err(_) => fail http_error(400u16, "Expected scope and key"),
+        }
+        if pair.before.is_empty() || pair.after.is_empty() {
+            fail http_error(400u16, "Expected scope and key")
+        }
+        let raw_scope = percent_decode(pair.before)?
+        let key = percent_decode(pair.after)?
+        let default_scope = "companion:${cid}"
+        let resolved_scope = normalize_memory_scope(raw_scope, cid)
+        if resolved_scope != "shared" && resolved_scope != default_scope {
+            fail http_error(403u16, "Memory scope out of bounds")
+        }
+        if key.trim().is_empty() {
+            fail http_error(400u16, "Key is required")
+        }
+        match (try router.delete_memory(resolved_scope, key)) {
+            .Ok(_) => (),
+            .Err(e) => fail map_db_error(e),
+        }
+        let _ = router.notify()
+        return ok_state_response(router, cid, "Memory deleted.")
+    }
+
+    // --- POST /remote/api/models ---
+    if name == "models" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let patch = parse_model_patch(body, true)?
+        let _ = match (try router.set_models(patch)) {
+            .Ok(v) => v,
+            .Err(e) => fail map_llm_error(e),
+        }
+        let _ = router.notify()
+        let msg = if patch.reset { "Models reset to defaults." } else { "Models updated." }
+        return ok_state_response(router, cid, msg)
+    }
+
+    // --- POST /remote/api/capture ---
+    if name == "capture" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let secs = match json_optional_i64(body, "seconds")? {
+            .Some(v) => v,
+            .None => lark_core.CAPTURE_PAGE_SECONDS.to_i64(),
+        }
+        if secs < 1i64 || secs > 60i64 {
+            fail http_error(400u16, "Expected seconds from 1 to 60")
+        }
+        assert_companion_idle(router, cid)?
+        let st = router.capture_status(cid)
+        if st.state == "recording" {
+            fail http_error(409u16, "A capture is already running for this companion")
+        }
+        if router.terminal_for_companion(cid).is_none() {
+            fail http_error(409u16, "No online device to record from")
+        }
+        fail http_error(503u16, "Live capture recording unavailable")
+    }
+
+    // --- POST /remote/api/captures/:name/transcribe & DELETE /remote/api/captures/:name ---
+    if name.starts_with("captures/") {
+        let rest_view: view str = name[9u64..name.len()]
+        let rest = rest_view.to_owned()
+        if rest.ends_with("/transcribe") && method == "POST" {
+            let cap_raw: view str = rest[0u64..(rest.len() - 11u64)]
+            let cap_name = percent_decode(cap_raw.to_owned())?
+            let wav_path = match (try router.capture_resolve(cid, cap_name)) {
+                .Ok(p) => p,
+                .Err(e) => fail map_capture_error(e),
+            }
+            // Serve cached sidecar `.txt` transcript if already present beside `<name>.wav`.
+            if wav_path.ends_with(".wav") && wav_path.len() > 4u64 {
+                let stem: view str = wav_path[0u64..(wav_path.len() - 4u64)]
+                let txt_path = "${stem}.txt"
+                let raw_txt_opt: Option<str> = try {
+                    .Some(std.sys.Fs.read_text(txt_path)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                    std.Malformed { .. } => .None,
+                }
+                if raw_txt_opt is .Some(raw_txt) {
+                    let trimmed = raw_txt.trim()
+                    if !trimmed.is_empty() {
+                        let w = std.json.Writer.new()
+                        w.begin_object()
+                        w.field_str("transcript", trimmed)
+                        w.end_object()
+                        return HttpResponse.json(200u16, w.finish())
+                    }
+                }
+            }
+            fail http_error(503u16, "STT transcription unavailable")
+        }
+        if method == "DELETE" {
+            let cap_name = percent_decode(rest)?
+            match (try router.capture_remove(cid, cap_name)) {
+                .Ok(_) => (),
+                .Err(e) => fail map_capture_error(e),
+            }
+            let _ = router.notify()
+            return HttpResponse.empty(204u16, [])
+        }
+    }
+
+    // --- POST /remote/api/revoke ---
+    if name == "revoke" && method == "POST" {
+        let _ = parse_json_object(req, true)?
+        let _ = match (try router.remote_revoke(cid, scope.contact)) {
+            .Ok(n) => n,
+            .Err(e) => fail map_remote_error(e),
+        }
+        let _ = router.notify()
+        return HttpResponse.json_with_headers(
+            200u16,
+            "{\"ok\":true,\"message\":\"Remote controls off.\"}",
+            [HttpHeader { name: "Set-Cookie", value: remote_cookie_header(req, "", .Some(0u64)) }],
+        )
+    }
+
+    fail http_error(404u16, "Not found")
+}
+
+// ---- Main /remote entry point -----------------------------------------------
+
+/// Dispatches `/remote` and `/remote/*` routes (PWA shell, static assets, SSE stream, and API).
+pub fn handle_remote(
+    config: HttpConfig,
+    router: lark_core.Router,
+    req: HttpRequest,
+) -> HttpResponse
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
+    fails { HttpError } {
+    let path = req.path
+    let method = req.method
+    let api_prefix = "${REMOTE_PATH}/api/"
+    let pwa_prefix = "${REMOTE_PATH}/pwa/"
+    let events_path = "${REMOTE_PATH}/events"
+
+    if path.starts_with(api_prefix) {
+        let name_view: view str = path[api_prefix.len()..path.len()]
+        let name = name_view.to_owned()
+        let resp = if method == "GET" || method == "HEAD" {
+            handle_remote_api_get(router, req, name)?
+        } else {
+            handle_remote_api_mutation(router, req, name)?
+        }
+        return with_referrer_policy(move resp)
+    }
+
+    // Static assets under /remote/{app.js,page.css,oat.min.css,...} (no token required).
+    let remote_slash = "${REMOTE_PATH}/"
+    if path.starts_with(remote_slash) && path != events_path && !path.starts_with(pwa_prefix) {
+        let rel_view: view str = path[remote_slash.len()..path.len()]
+        let resp = serve_remote_static(config, req, rel_view.to_owned())?
+        return with_referrer_policy(move resp)
+    }
+
+    let (raw_token, scope) = authorize_remote_read(router, req)?
+
+    if path == REMOTE_PATH && method == "GET" {
+        let comp = (try router.get_companion(scope.companion_id)).ok() ?? .None
+        let name = match comp {
+            .Some(c) if !c.name.trim().is_empty() => c.name,
+            _ => "Lark",
+        }
+        let html = render_remote_index(config.remote_dir, name, raw_token)?
+        return HttpResponse.bytes(
+            200u16,
+            "text/html; charset=utf-8",
+            std.bytes.of_str(html),
+            [
+                HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
+                HttpHeader { name: "Referrer-Policy", value: "no-referrer" },
+                HttpHeader { name: "Set-Cookie", value: remote_cookie_header(req, percent_encode(raw_token)) },
+            ],
+        )
+    }
+
+    if path == events_path && method == "GET" {
+        return HttpResponse.sse(scope.companion_id, raw_token)
+    }
+
+    if path.starts_with(pwa_prefix) {
+        let resp = serve_pwa(router, req, path, scope, raw_token)?
+        return with_referrer_policy(move resp)
+    }
+
+    fail http_error(404u16, "Not found")
+}

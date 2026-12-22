@@ -1,0 +1,348 @@
+/// Shared constants, time/formatting helpers, and change notification primitives for `lark_core`.
+namespace lark_core
+
+/// Spoken fallback when a voice turn produces no speakable text.
+pub const NOT_CAUGHT_LINE: str = "I didn't catch that."
+
+/// Default panel backlight brightness percentage when a terminal connects.
+pub const DEFAULT_BRIGHTNESS: u8 = 85u8
+
+/// HTTP endpoint serving the token-scoped companion portrait PNG.
+pub const PORTRAIT_PATH: str = "/remote/api/portrait"
+
+/// HTTP path prefix for the scoped mobile remote web UI.
+pub const REMOTE_PATH: str = "/remote"
+
+/// Cookie name used by the remote web UI after token bootstrap.
+pub const REMOTE_COOKIE: str = "lark_remote"
+
+/// Unified error type surfaced by `lark_core` subsystems with HTTP status mapping.
+@derive(std.Eq, std.Show)
+pub enum CoreError {
+    BadRequest { msg: str },
+    Forbidden { msg: str },
+    NotFound { msg: str },
+    Conflict { msg: str },
+    BadGateway { msg: str },
+    Unavailable { msg: str },
+    Timeout { msg: str },
+    Internal { msg: str },
+}
+
+/// Maps `CoreError` to its canonical HTTP status code.
+pub fn CoreError.status(err: CoreError) -> u16 {
+    match err {
+        .BadRequest { .. } => 400u16,
+        .Forbidden { .. } => 403u16,
+        .NotFound { .. } => 404u16,
+        .Conflict { .. } => 409u16,
+        .BadGateway { .. } => 502u16,
+        .Unavailable { .. } => 503u16,
+        .Timeout { .. } => 504u16,
+        .Internal { .. } => 500u16,
+    }
+}
+
+/// Returns the human-readable error message from a `CoreError`.
+pub fn CoreError.message(err: CoreError) -> str {
+    match err {
+        .BadRequest { msg } => msg.clone(),
+        .Forbidden { msg } => msg.clone(),
+        .NotFound { msg } => msg.clone(),
+        .Conflict { msg } => msg.clone(),
+        .BadGateway { msg } => msg.clone(),
+        .Unavailable { msg } => msg.clone(),
+        .Timeout { msg } => msg.clone(),
+        .Internal { msg } => msg.clone(),
+    }
+}
+
+// ---- Shared formatting & time utilities -------------------------------------
+
+priv fn wall_now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+priv fn pad2_u64(n: u64) -> str {
+    let s: str = ""
+    if n < 10u64 { s.push("0") }
+    std.text.push_u64(mut s, n)
+    s
+}
+
+priv fn pad4_i32(y: i32) -> str {
+    let neg = y < 0i32
+    let mag: u64 = if neg { (-y.to_i64()).to_u64() } else { y.to_u64() }
+    let s: str = ""
+    if neg { s.push("-") }
+    if mag < 1000u64 { s.push("0") }
+    if mag < 100u64 { s.push("0") }
+    if mag < 10u64 { s.push("0") }
+    std.text.push_u64(mut s, mag)
+    s
+}
+
+/// Resolves the active local `time.TimeZone` and human-readable zone name.
+pub fn resolve_local_timezone(
+    ts: std.time.Timestamp,
+    tz_offset_secs: Option<i32> = .None,
+    tz_name: Option<str> = .None,
+) -> (time.TimeZone, str) needs { std.sys.Fs, std.sys.Clock } {
+    if tz_offset_secs is .Some(off) {
+        let label = match tz_name {
+            .Some(n) if !n.trim().is_empty() => n.trim(),
+            _ => "local",
+        }
+        return (time.TimeZone.fixed(off, label), label)
+    }
+    if tz_name is .Some(name) {
+        let trimmed = name.trim()
+        if !trimmed.is_empty() && time.is_valid_zone_name(trimmed) {
+            if (try time.load_system(trimmed)).ok() is .Some(tz) {
+                return (tz, trimmed)
+            }
+        }
+    }
+    let etc_tz: Option<time.TimeZone> = try {
+        let bytes = std.sys.Fs.read("/etc/localtime")?
+        .Some(time.TimeZone.parse(bytes.view_of())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        time.TzError { .. } => .None,
+    }
+    if etc_tz is .Some(tz) {
+        let info = tz.offset_at_timestamp(ts)
+        let label = if info.abbrev.is_empty() { "local" } else { info.abbrev }
+        return (tz, label)
+    }
+    let off_opt: Option<i64> = try {
+        .Some(std.sys.Clock.zone_offset(ts)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if off_opt is .Some(off) {
+        return (time.TimeZone.fixed(off.to_i32(), "local"), "local")
+    }
+    (time.TimeZone.utc(), "UTC")
+}
+
+/// Formats an epoch millisecond timestamp as RFC3339 UTC (`YYYY-MM-DDTHH:MM:SSZ` or fractional).
+pub fn format_rfc3339_ms(epoch_ms: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: epoch_ms * 1_000_000i64 })
+}
+
+/// Formats an epoch millisecond timestamp as local wall-clock `YYYY-MM-DDTHH:MM:SS`.
+pub fn format_local_time(
+    epoch_ms: i64,
+    tz_offset_secs: Option<i32> = .None,
+    tz_name: Option<str> = .None,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: epoch_ms * 1_000_000i64 }
+    let (tz, _) = resolve_local_timezone(ts, tz_offset_secs, tz_name)
+    let dt = tz.date_time_at(ts)
+    let yyyy = pad4_i32(dt.date.year)
+    let mm = pad2_u64(dt.date.month.to_u64())
+    let dd = pad2_u64(dt.date.day.to_u64())
+    let hh = pad2_u64(dt.time.hour.to_u64())
+    let mi = pad2_u64(dt.time.minute.to_u64())
+    let ss = pad2_u64(dt.time.second.to_u64())
+    "${yyyy}-${mm}-${dd}T${hh}:${mi}:${ss}"
+}
+
+/// Formats a remaining millisecond duration as compact `Ns`, `Nm`, `Nh`, or `Nh Mm`.
+pub fn format_remaining(ms: i64, min_seconds: i64 = 0i64) -> str {
+    let ceil_s: i64 = if ms <= 0i64 { 0i64 } else { (ms + 999i64) / 1000i64 }
+    let seconds = if ceil_s < min_seconds { min_seconds } else { ceil_s }
+    if seconds < 60i64 {
+        return "${seconds}s"
+    }
+    let minutes = (seconds + 59i64) / 60i64
+    if minutes < 60i64 {
+        return "${minutes}m"
+    }
+    let hours = minutes / 60i64
+    let rest = minutes % 60i64
+    if rest == 0i64 {
+        "${hours}h"
+    } else {
+        "${hours}h ${rest}m"
+    }
+}
+
+/// Sanitizes a string for inclusion inside the single-line `[state: ...]` prompt footer.
+pub fn state_value(value: str) -> str {
+    let replaced = value.replace("]", ")")
+    let words = std.text.split_whitespace(replaced.trim())
+    std.text.join(words, " ")
+}
+
+priv fn collapse_ws_trim(raw: str) -> str {
+    let words = std.text.split_whitespace(raw.trim())
+    std.text.join(words, " ")
+}
+
+priv fn truncate_chars(s: str, max_chars: u64) -> str {
+    if max_chars == 0u64 || s.is_empty() { return "" }
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    while at < s.len() && count < max_chars {
+        let dec = std.text.decode_char(s, at)
+        at += dec.len
+        count += 1u64
+    }
+    let slice: view str = s[0u64..at]
+    slice.to_owned()
+}
+
+priv fn short_text(raw: str, max_chars: u64) -> str {
+    truncate_chars(collapse_ws_trim(raw), max_chars)
+}
+
+priv fn is_ascii_hex_lower(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+priv fn format_f64_tenths(v: f64) -> str {
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    let tenths = (mag * 10.0 + 0.5).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    let out: str = ""
+    if neg && tenths > 0u64 { out.push("-") }
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    std.text.push_u64(mut out, frac)
+    out
+}
+
+priv const EMPTY_STRS: [str; 0] = []
+
+priv fn round_f64_i64(v: f64) -> i64 {
+    if v >= 0.0 {
+        (v + 0.5).to_i64()
+    } else {
+        (v - 0.5).to_i64()
+    }
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn url_encode_component(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte(((b >> 4) & 0x0fu8).to_u64()))
+            out.push_byte(hex.byte((b & 0x0fu8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// ---- WaitFlag-backed ChangeNotifier for /remote/events SSE ------------------
+
+priv struct NotifierInner {
+    version: u64,
+    closed: bool,
+    flag: Shared<std.sync.WaitFlag>,
+}
+
+/// Thread-safe, zero-polling generation notifier for SSE state push (`/remote/events`).
+/// Structurally linear; clone handles with `share()` and release with `release()`.
+pub linear struct ChangeNotifier {
+    priv inner: Shared<Mutex<NotifierInner>>,
+}
+
+/// Creates a fresh `ChangeNotifier` starting at version `0`.
+pub fn ChangeNotifier.new() -> ChangeNotifier {
+    let inner = NotifierInner {
+        version: 0u64,
+        closed: false,
+        flag: Shared.new(std.sync.WaitFlag.new()),
+    }
+    ChangeNotifier {
+        inner: Shared.new_mutex(move inner),
+    }
+}
+
+/// Shares another reference-counted handle to the same `ChangeNotifier`.
+pub fn ChangeNotifier.share(n: ChangeNotifier) -> ChangeNotifier {
+    ChangeNotifier {
+        inner: n.inner.share(),
+    }
+}
+
+/// Returns the current monotonic change version.
+pub fn ChangeNotifier.version(n: ChangeNotifier) -> u64 {
+    Shared.with_mutex(n.inner) { mut st => st.version }
+}
+
+/// Bumps the generation counter and wakes every thread blocked in `wait_since`.
+pub fn ChangeNotifier.notify(n: ChangeNotifier) -> u64 {
+    let (ver, old_flag) = Shared.with_mutex(n.inner) { mut st =>
+        st.version += 1u64
+        let prev = std.mem.replace(mut st.flag, Shared.new(std.sync.WaitFlag.new()))
+        (st.version, move prev)
+    }
+    Shared.with(old_flag) { f => f.notify_all() }
+    Shared.release(move old_flag)
+    ver
+}
+
+/// Marks the notifier closed and wakes all waiting subscribers immediately.
+pub fn ChangeNotifier.close(n: ChangeNotifier) {
+    let old_flag = Shared.with_mutex(n.inner) { mut st =>
+        st.closed = true
+        st.version += 1u64
+        std.mem.replace(mut st.flag, Shared.new(std.sync.WaitFlag.new()))
+    }
+    Shared.with(old_flag) { f => f.notify_all() }
+    Shared.release(move old_flag)
+}
+
+/// Waits up to `timeout_ns` for `version > since` (or close).
+/// Returns `.Some(new_version)` if an update occurred, or `.None` on timeout/close without change.
+pub fn ChangeNotifier.wait_since(n: ChangeNotifier, since: u64, timeout_ns: u64) -> Option<u64> {
+    let wait_opt: Option<Shared<std.sync.WaitFlag>> = Shared.with_mutex(n.inner) { mut st =>
+        if st.version > since || st.closed {
+            return .None
+        }
+        .Some(st.flag.share())
+    }
+    if move wait_opt is .Some(flag) {
+        let _ = Shared.with(flag) { f => f.wait_timeout(timeout_ns) }
+        Shared.release(move flag)
+    }
+    Shared.with_mutex(n.inner) { mut st =>
+        if st.version > since {
+            .Some(st.version)
+        } else {
+            .None
+        }
+    }
+}
+
+/// Releases this `ChangeNotifier` handle, freeing inner resources on the last reference.
+pub fn ChangeNotifier.release(move n: ChangeNotifier) {
+    let ChangeNotifier { inner } = move n
+    Shared.release_mutex_with(move inner) { move st =>
+        let NotifierInner { flag, .. } = move st
+        Shared.release(move flag)
+    }
+}

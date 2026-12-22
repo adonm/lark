@@ -1,0 +1,354 @@
+namespace lark_db
+
+priv const MEMORY_COLS: str = "scope, key, value_json, version, updated_at, updated_by"
+
+priv fn memory_from_row(row: bsqlite.OutRow) -> MemoryRow {
+    MemoryRow {
+        scope: col_str(row, 0u64),
+        key: col_str(row, 1u64),
+        value_json: col_str(row, 2u64),
+        version: col_i64(row, 3u64),
+        updated_at: col_i64(row, 4u64),
+        updated_by: col_str(row, 5u64),
+    }
+}
+
+priv fn parse_json_value(raw: str) -> std.json.Value fails { DbError } {
+    try { std.json.Value.parse(raw)? } catch {
+        std.json.Bad { .. } => fail DbError.InvalidJson { msg: "invalid JSON value" }
+    }
+}
+
+/// Parses `row.value_json` into a `std.json.Value`.
+pub fn MemoryRow.parse_value(row: MemoryRow) -> std.json.Value fails { DbError } {
+    parse_json_value(row.value_json)?
+}
+
+priv fn check_expected_version(scope: str, key: str, expected: Option<i64>, existing: Option<MemoryRow>) fails { DbError } {
+    let .Some(exp) = expected else { return () }
+    match existing {
+        .Some(ex) => {
+            if ex.version != exp {
+                fail DbError.VersionConflict { scope: scope.clone(), key: key.clone(), expected: exp, actual: ex.version }
+            }
+        }
+        .None => {
+            if exp != 0i64 {
+                fail DbError.VersionConflict { scope: scope.clone(), key: key.clone(), expected: exp, actual: 0i64 }
+            }
+        }
+    }
+}
+
+priv fn clone_json_value(v: std.json.Value) -> std.json.Value fails { DbError } {
+    parse_json_value(v.encode())?
+}
+
+priv fn push_json_list_or_item(mut dst: buf<std.json.Value>, v: std.json.Value) fails { DbError } {
+    match v {
+        .List { items } => {
+            for i in 0..std.buf.len(items) {
+                std.buf.push(mut dst, clone_json_value(std.buf.get(items, i))?)
+            }
+        }
+        _ => {
+            std.buf.push(mut dst, clone_json_value(v)?)
+        }
+    }
+}
+
+priv fn json_item_matches(item: std.json.Value, targets: [std.json.Value]) -> bool {
+    let item_enc = item.encode()
+    for i in 0..targets.len {
+        let t = targets[i]
+        if item is .Str { value: s_item } && t is .Str { value: s_target } {
+            if std.text.lower(s_item.trim()) == std.text.lower(s_target.trim()) {
+                return true
+            }
+        } else if item_enc == t.encode() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn LarkDb.get_memory(mut ldb: LarkDb, scope: str, key: str) -> Option<MemoryRow> needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(scope), val_text(key)]
+    let rows = db_query_params(
+        mut ldb,
+        "SELECT ${MEMORY_COLS} FROM memory WHERE scope = ? AND key = ?",
+        params.view_of(),
+    )?
+    if rows.is_empty() { return .None }
+    .Some(memory_from_row(rows.rows[0]))
+}
+
+pub fn LarkDb.list_memory(mut ldb: LarkDb, scope: str) -> Vec<MemoryRow> needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(scope)]
+    let rows = db_query_params(
+        mut ldb,
+        "SELECT ${MEMORY_COLS} FROM memory WHERE scope = ? ORDER BY key",
+        params.view_of(),
+    )?
+    let out: Vec<MemoryRow> = Vec.with_capacity(rows.len())
+    for row in rows.rows {
+        out.push(memory_from_row(row))
+    }
+    out
+}
+
+pub fn LarkDb.search_memory(mut ldb: LarkDb, scopes: [str], query: str, limit: i64) -> Vec<MemoryRow> needs { std.sys.Fs } fails { DbError } {
+    if scopes.len == 0u64 { return [] }
+    let raw_tokens = std.text.split_whitespace(std.text.lower(query.trim()))
+    let token_count = if raw_tokens.len() > 8u64 { 8u64 } else { raw_tokens.len() }
+
+    let sql: str = "SELECT ${MEMORY_COLS} FROM memory WHERE scope IN ("
+    let params: Vec<bsqlite.OwnedVal> = []
+    for i in 0..scopes.len {
+        if i > 0u64 { sql.push(", ") }
+        sql.push("?")
+        params.push(val_text(scopes[i]))
+    }
+    sql.push(")")
+
+    for i in 0..token_count {
+        let tok = raw_tokens[i]
+        if tok.is_empty() { continue }
+        let pattern = "%${escape_like(tok)}%"
+        sql.push(" AND (LOWER(key) LIKE ? ESCAPE '\\' OR LOWER(value_json) LIKE ? ESCAPE '\\' OR LOWER(updated_by) LIKE ? ESCAPE '\\')")
+        params.push(val_text(pattern))
+        params.push(val_text(pattern))
+        params.push(val_text(pattern))
+    }
+
+    let capped = if limit < 1i64 { 1i64 } else if limit > 50i64 { 50i64 } else { limit }
+    sql.push(" ORDER BY CASE WHEN scope = 'shared' THEN 0 ELSE 1 END, updated_at DESC, key ASC LIMIT ?")
+    params.push(bsqlite.OwnedVal.Int(capped))
+
+    let rows = db_query_params(mut ldb, sql, params.view_of())?
+    let out: Vec<MemoryRow> = Vec.with_capacity(rows.len())
+    for row in rows.rows {
+        out.push(memory_from_row(row))
+    }
+    out
+}
+
+pub fn LarkDb.put_memory(mut ldb: LarkDb, input: MemoryPut) -> MemoryRow needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let parsed = parse_json_value(input.value_json)?
+    let canonical = parsed.encode()
+    let updated_at = match input.updated_at {
+        .Some(v) => v,
+        .None => now_ms(),
+    }
+    let updated_by = input.updated_by.trim()
+    ldb.transaction { mut tx =>
+        let existing = tx.get_memory(input.scope, input.key)?
+        check_expected_version(input.scope, input.key, input.expected_version, existing)?
+        let prev_ver = match existing {
+            .Some(ex) => ex.version,
+            .None => 0i64,
+        }
+        let version = prev_ver + 1i64
+        let params: Vec<bsqlite.OwnedVal> = [
+            val_text(input.scope),
+            val_text(input.key),
+            val_text(canonical),
+            bsqlite.OwnedVal.Int(version),
+            bsqlite.OwnedVal.Int(updated_at),
+            val_text(updated_by),
+        ]
+        let _ = db_exec_params(
+            mut tx,
+            "INSERT INTO memory (scope, key, value_json, version, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(scope, key) DO UPDATE SET value_json = excluded.value_json, version = excluded.version, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+            params.view_of(),
+        )?
+        MemoryRow {
+            scope: input.scope.clone(),
+            key: input.key.clone(),
+            value_json: canonical.clone(),
+            version,
+            updated_at,
+            updated_by: updated_by.clone(),
+        }
+    }?
+}
+
+pub fn LarkDb.append_memory(mut ldb: LarkDb, input: MemoryAppend) -> MemoryRow needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let incoming = parse_json_value(input.value_json)?
+    let updated_at = match input.updated_at {
+        .Some(v) => v,
+        .None => now_ms(),
+    }
+    let updated_by = input.updated_by.trim()
+    ldb.transaction { mut tx =>
+        let existing = tx.get_memory(input.scope, input.key)?
+        check_expected_version(input.scope, input.key, input.expected_version, existing)?
+
+        let next_val: std.json.Value = match existing {
+            .None => {
+                if incoming is .List { .. } {
+                    clone_json_value(incoming)?
+                } else {
+                    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    std.buf.push(mut items, clone_json_value(incoming)?)
+                    std.json.Value.List { items: move items }
+                }
+            }
+            .Some(ex) => {
+                let ex_val = parse_json_value(ex.value_json)?
+                if ex_val is .List { .. } {
+                    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    push_json_list_or_item(mut items, ex_val)?
+                    push_json_list_or_item(mut items, incoming)?
+                    std.json.Value.List { items: move items }
+                } else if ex_val is .Str { value: ex_s } && incoming is .Str { value: inc_s } {
+                    let joined = if ex_s.is_empty() { inc_s.clone() } else { "${ex_s}\n${inc_s}" }
+                    std.json.Value.Str { value: joined }
+                } else {
+                    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    std.buf.push(mut items, clone_json_value(ex_val)?)
+                    push_json_list_or_item(mut items, incoming)?
+                    std.json.Value.List { items: move items }
+                }
+            }
+        }
+
+        let value_json = next_val.encode()
+        if input.max_bytes is .Some(max_b) && value_json.len() > max_b {
+            fail DbError.SizeExceeded { max_bytes: max_b }
+        }
+        let prev_ver = match existing {
+            .Some(ex) => ex.version,
+            .None => 0i64,
+        }
+        let version = prev_ver + 1i64
+        let params: Vec<bsqlite.OwnedVal> = [
+            val_text(input.scope),
+            val_text(input.key),
+            val_text(value_json),
+            bsqlite.OwnedVal.Int(version),
+            bsqlite.OwnedVal.Int(updated_at),
+            val_text(updated_by),
+        ]
+        let _ = db_exec_params(
+            mut tx,
+            "INSERT INTO memory (scope, key, value_json, version, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(scope, key) DO UPDATE SET value_json = excluded.value_json, version = excluded.version, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+            params.view_of(),
+        )?
+        MemoryRow {
+            scope: input.scope.clone(),
+            key: input.key.clone(),
+            value_json,
+            version,
+            updated_at,
+            updated_by: updated_by.clone(),
+        }
+    }?
+}
+
+pub fn LarkDb.remove_memory_item(mut ldb: LarkDb, input: MemoryRemove) -> RemoveMemoryResult needs { std.sys.Fs, std.sys.Clock } fails { DbError } {
+    let target_val = parse_json_value(input.value_json)?
+    let targets: Vec<std.json.Value> = []
+    match target_val {
+        .List { items } => {
+            for i in 0..std.buf.len(items) {
+                targets.push(clone_json_value(std.buf.get(items, i))?)
+            }
+        }
+        _ => targets.push(clone_json_value(target_val)?),
+    }
+    let updated_at = match input.updated_at {
+        .Some(v) => v,
+        .None => now_ms(),
+    }
+    let updated_by = input.updated_by.trim()
+    ldb.transaction { mut tx =>
+        let existing = tx.get_memory(input.scope, input.key)?
+        check_expected_version(input.scope, input.key, input.expected_version, existing)?
+        let .Some(ex) = existing else {
+            return RemoveMemoryResult { row: .None, removed: 0u64 }
+        }
+        let ex_val = parse_json_value(ex.value_json)?
+        let removed: u64 = 0u64
+        let next_json: str = ""
+        let deleted_row = false
+
+        match ex_val {
+            .List { items } => {
+                let kept: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for i in 0..std.buf.len(items) {
+                    let item = std.buf.get(items, i)
+                    if json_item_matches(item, targets.view_of()) {
+                        removed += 1u64
+                    } else {
+                        std.buf.push(mut kept, clone_json_value(item)?)
+                    }
+                }
+                next_json = std.json.Value.List { items: move kept }.encode()
+            }
+            .Str { value: s } => {
+                let lines = s.split("\n")
+                let kept_lines: Vec<str> = []
+                for line in lines {
+                    let line_val = std.json.Value.Str { value: line.clone() }
+                    if json_item_matches(line_val, targets.view_of()) {
+                        removed += 1u64
+                    } else {
+                        kept_lines.push(line.clone())
+                    }
+                }
+                if removed > 0u64 && kept_lines.is_empty() {
+                    tx.delete_memory(input.scope, input.key)?
+                    deleted_row = true
+                } else {
+                    next_json = std.json.Value.Str { value: std.text.join(kept_lines, "\n") }.encode()
+                }
+            }
+            _ => {
+                if json_item_matches(ex_val, targets.view_of()) {
+                    tx.delete_memory(input.scope, input.key)?
+                    removed = 1u64
+                    deleted_row = true
+                }
+            }
+        }
+
+        if deleted_row {
+            return RemoveMemoryResult { row: .None, removed }
+        }
+        if removed == 0u64 {
+            return RemoveMemoryResult { row: .Some(ex), removed: 0u64 }
+        }
+
+        let version = ex.version + 1i64
+        let params: Vec<bsqlite.OwnedVal> = [
+            val_text(next_json),
+            bsqlite.OwnedVal.Int(version),
+            bsqlite.OwnedVal.Int(updated_at),
+            val_text(updated_by),
+            val_text(input.scope),
+            val_text(input.key),
+        ]
+        let _ = db_exec_params(
+            mut tx,
+            "UPDATE memory SET value_json = ?, version = ?, updated_at = ?, updated_by = ? WHERE scope = ? AND key = ?",
+            params.view_of(),
+        )?
+        RemoveMemoryResult {
+            row: .Some(MemoryRow {
+                scope: input.scope.clone(),
+                key: input.key.clone(),
+                value_json: next_json,
+                version,
+                updated_at,
+                updated_by: updated_by.clone(),
+            }),
+            removed,
+        }
+    }?
+}
+
+pub fn LarkDb.delete_memory(mut ldb: LarkDb, scope: str, key: str) needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(scope), val_text(key)]
+    let _ = db_exec_params(mut ldb, "DELETE FROM memory WHERE scope = ? AND key = ?", params.view_of())?
+}

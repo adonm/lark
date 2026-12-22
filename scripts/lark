@@ -1,53 +1,46 @@
 #!/usr/bin/env bash
-# Operator CLI. Talks to the running lark.service over loopback HTTP;
-# deploy refreshes host packages and restarts lark.service.
+# Operator CLI & Blood TUI launcher. Talks to the running lark.service over
+# loopback HTTP; `lark deploy` rebuilds the Blood host binaries and restarts lark.service.
 set -euo pipefail
 
 self=$(readlink -f -- "${BASH_SOURCE[0]}")
 repo=${LARK_REPO_DIR:-$(cd -- "$(dirname -- "$self")/.." && pwd)}
 data_home=${XDG_DATA_HOME:-$HOME/.local/share}
 
-resolve_node() {
-    local candidate mise_data
-    local -a mise_nodes=()
-    if [[ -n ${LARK_NODE_BIN:-} ]]; then
-        if [[ -x $LARK_NODE_BIN ]]; then
-            printf '%s\n' "$LARK_NODE_BIN"
-            return 0
-        fi
-        printf 'lark: LARK_NODE_BIN is not executable: %s\n' "$LARK_NODE_BIN" >&2
-        return 1
+if [[ ${1-} == deploy ]]; then
+    shift
+    exec "$repo/scripts/setup-host.sh" "$@"
+fi
+
+resolve_blood() {
+    local candidate
+    if [[ -n ${LARK_BLOOD_BIN:-} && -x $LARK_BLOOD_BIN ]]; then
+        printf '%s\n' "$LARK_BLOOD_BIN"
+        return 0
     fi
-    if candidate=$(command -v node 2>/dev/null); then
+    if candidate=$(command -v blood 2>/dev/null); then
         printf '%s\n' "$candidate"
         return 0
     fi
-    mise_data=${MISE_DATA_DIR:-$data_home/mise}
-    shopt -s nullglob
-    mise_nodes=("$mise_data"/installs/node/*/bin/node)
-    shopt -u nullglob
-    if ((${#mise_nodes[@]} > 0)); then
-        mapfile -d '' -t mise_nodes < <(printf '%s\0' "${mise_nodes[@]}" | sort -zVr)
-    fi
-    for candidate in \
-        "${mise_nodes[@]}" \
-        /home/linuxbrew/.linuxbrew/bin/node \
-        /usr/local/bin/node \
-        /usr/bin/node; do
+    for candidate in "$HOME/.blood/bin/blood" "$HOME/.local/blood/blood"; do
         if [[ -x $candidate ]]; then
             printf '%s\n' "$candidate"
             return 0
         fi
     done
-    printf 'lark: cannot find node on PATH or in standard locations; install Node.js or set LARK_NODE_BIN\n' >&2
     return 1
 }
 
-node_bin=$(resolve_node)
-if [[ ${1-} == deploy ]]; then
-    shift
-    node_dir=$(dirname -- "$node_bin")
-    export PATH="$node_dir:$PATH"
-    exec "$repo/scripts/setup-host.sh" "$@"
+cli_bin="$repo/blood/bin/lark"
+if [[ ! -x $cli_bin && -x "$data_home/lark/bin/lark" ]]; then
+    cli_bin="$data_home/lark/bin/lark"
 fi
-exec "$node_bin" "$repo/brain/src/cli.ts" "$@"
+if [[ ! -x $cli_bin ]]; then
+    blood_bin=$(resolve_blood) || {
+        printf 'lark: Blood CLI binary not built and blood not found on PATH.\n' >&2
+        exit 1
+    }
+    mkdir -p -- "$repo/blood/bin"
+    (cd "$repo/blood" && unset CC && "$blood_bin" build lark_cli.main -o "$cli_bin")
+fi
+exec "$cli_bin" "$@"

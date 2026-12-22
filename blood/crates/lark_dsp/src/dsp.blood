@@ -1,0 +1,472 @@
+namespace lark_dsp
+
+/// Standard mono capture/playback sample rate in Hz.
+pub const SAMPLE_RATE: u32 = 16000
+
+/// Gradium Phonon TTS native output sample rate in Hz.
+pub const PHONON_TTS_RATE: u32 = 24000
+
+/// Silero VAD v6 window size in 16 kHz PCM samples.
+pub const SILERO_WINDOW: u64 = 512
+
+priv const STT_NORM_TARGET_RMS: f64 = 3000.0
+priv const STT_NORM_MAX_GAIN: f64 = 512.0
+priv const STT_NORM_KNEE: f64 = 27850.0
+
+/// Decoded 16-bit PCM WAV metadata and sample payload.
+@derive(Eq, Show)
+pub struct WavData {
+    pub sample_rate: u32
+    pub channels: u16
+    pub pcm: Vec<u8>
+}
+
+/// Converts a finite float sample to `i16` with IEEE-754 round-half-to-even and saturation clamp.
+priv fn clamp_i16_even(v: f64) -> i16 {
+    if v.is_nan() {
+        return 0
+    }
+    if v >= 32767.0 {
+        return 32767
+    }
+    if v <= -32768.0 {
+        return -32768
+    }
+    let rounded = v.round_ties_even()
+    if rounded >= 32767.0 {
+        32767
+    } else if rounded <= -32768.0 {
+        -32768
+    } else {
+        rounded.to_i16()
+    }
+}
+
+/// Converts a finite float sample to `i16` with round-half-away-from-zero and saturation clamp.
+priv fn clamp_i16_away(v: f64) -> i16 {
+    if v.is_nan() {
+        return 0
+    }
+    if v >= 32767.0 {
+        return 32767
+    }
+    if v <= -32768.0 {
+        return -32768
+    }
+    let rounded = v.round()
+    if rounded >= 32767.0 {
+        32767
+    } else if rounded <= -32768.0 {
+        -32768
+    } else {
+        rounded.to_i16()
+    }
+}
+
+/// Converts little-endian signed 16-bit PCM bytes into normalized `f32` samples in `[-1.0, 1.0)`.
+/// Ignores any trailing incomplete odd byte.
+pub fn pcm16_to_f32(pcm: [u8]) -> Vec<f32> {
+    let n = pcm.len() / 2
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let s = std.bytes.load_i16_le(pcm, i * 2)
+        out.push(s.to_f32() / 32768.0)
+    }
+    out
+}
+
+/// Converts `f32` samples in `[-1.0, 1.0]` into little-endian signed 16-bit PCM bytes with saturation clamp.
+pub fn f32_to_pcm16(samples: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(samples.len() * 2)
+    for i in 0..samples.len() {
+        let v = samples[i]
+        let sample: i16 = if v.is_nan() {
+            0
+        } else if v >= 1.0 {
+            32767
+        } else if v <= -1.0 {
+            -32768
+        } else {
+            clamp_i16_even(v.to_f64() * 32768.0)
+        }
+        out.push_u16_le(sample.to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Wraps mono little-endian signed 16-bit PCM bytes in a 44-byte RIFF/WAVE container.
+pub fn encode_wav16(pcm: [u8], sample_rate: u32) -> Vec<u8> {
+    let data_bytes: u32 = if pcm.len() > std.u32.MAX_U64 {
+        std.u32.MAX
+    } else {
+        pcm.len().to_u32()
+    }
+    let riff_size: u32 = 36u32.saturating_add(data_bytes)
+    let byte_rate: u32 = sample_rate.saturating_mul(2)
+    let out = std.bytes.Bytes.with_capacity(44 + pcm.len())
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+    out.push_bytes(pcm)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn tag_eq(bytes: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    if at + 4 > bytes.len() {
+        return false
+    }
+    bytes[at] == a && bytes[at + 1] == b && bytes[at + 2] == c && bytes[at + 3] == d
+}
+
+/// Parses a RIFF/WAVE 16-bit PCM container, skipping unknown chunks cleanly.
+pub fn decode_wav16(wav: [u8]) -> WavData fails { DspError } {
+    if wav.len() < 12 || !tag_eq(wav, 0, 'R', 'I', 'F', 'F') || !tag_eq(wav, 8, 'W', 'A', 'V', 'E') {
+        fail .InvalidWav { reason: "not a RIFF/WAVE file" }
+    }
+
+    let found_fmt = false
+    let found_data = false
+    let channels: u16 = 0
+    let sample_rate: u32 = 0
+    let data_start: u64 = 0
+    let data_len: u64 = 0
+
+    let off: u64 = 12
+    while off + 8 <= wav.len() {
+        let raw_size = std.bytes.load_u32_le(wav, off + 4).to_u64()
+        let body = off + 8
+        let avail = wav.len() - body
+        let size = if raw_size > avail { avail } else { raw_size }
+
+        if tag_eq(wav, off, 'f', 'm', 't', ' ') {
+            if size < 16 {
+                fail .InvalidWav { reason: "short WAV fmt chunk" }
+            }
+            let audio_format = std.bytes.load_u16_le(wav, body)
+            let ch = std.bytes.load_u16_le(wav, body + 2)
+            let sr = std.bytes.load_u32_le(wav, body + 4)
+            let bits = std.bytes.load_u16_le(wav, body + 14)
+            if audio_format != 1 || bits != 16 {
+                fail .UnsupportedWav { reason: "only 16-bit PCM WAV is supported" }
+            }
+            if ch == 0 || sr == 0 {
+                fail .InvalidWav { reason: "invalid WAV channel count or sample rate" }
+            }
+            channels = ch
+            sample_rate = sr
+            found_fmt = true
+        } else if tag_eq(wav, off, 'd', 'a', 't', 'a') {
+            data_start = body
+            data_len = size
+            found_data = true
+        }
+
+        let next_off = body + size
+        let pad: u64 = size & 1
+        if pad == 1 && next_off < wav.len() {
+            off = next_off + 1
+        } else {
+            off = next_off
+        }
+    }
+
+    if !found_fmt || !found_data {
+        fail .InvalidWav { reason: "WAV missing fmt or data chunk" }
+    }
+
+    let pcm_buf = std.bytes.Bytes.with_capacity(data_len)
+    pcm_buf.push_bytes(wav[data_start..data_start + data_len])
+    WavData {
+        sample_rate,
+        channels,
+        pcm: std.bytes.Bytes.into_vec(move pcm_buf),
+    }
+}
+
+/// Computes root-mean-square amplitude of little-endian signed 16-bit PCM samples.
+pub fn rms_pcm16(pcm: [u8]) -> f64 {
+    let n = pcm.len() / 2
+    if n == 0 {
+        return 0.0
+    }
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let s = std.bytes.load_i16_le(pcm, i * 2).to_f64()
+        sum += s * s
+    }
+    (sum / n.to_f64()).sqrt()
+}
+
+/// Removes DC offset and boosts quiet 16 kHz s16le clips up to 3000 RMS with a
+/// smooth tanh soft-clip knee at 27850 so low-gain hardware mics clear STT VAD.
+/// Returns an empty `Vec<u8>` for empty, silent, or constant-DC clips.
+pub fn normalize_pcm16_for_stt(pcm: [u8]) -> Vec<u8> {
+    let n = pcm.len() / 2
+    if n == 0 {
+        return []
+    }
+
+    let sum: f64 = 0.0
+    for i in 0..n {
+        sum += std.bytes.load_i16_le(pcm, i * 2).to_f64()
+    }
+    let mean = sum / n.to_f64()
+
+    let sq_sum: f64 = 0.0
+    for i in 0..n {
+        let s = std.bytes.load_i16_le(pcm, i * 2).to_f64() - mean
+        sq_sum += s * s
+    }
+    let rms = (sq_sum / n.to_f64()).sqrt()
+    if rms < 1e-6 {
+        return []
+    }
+    if rms >= STT_NORM_TARGET_RMS && mean.abs() < 32.0 {
+        let pass = std.bytes.Bytes.with_capacity(n * 2)
+        pass.push_bytes(pcm[0..n * 2])
+        return std.bytes.Bytes.into_vec(move pass)
+    }
+
+    let ref_rms = rms
+    let frame_samples: u64 = SAMPLE_RATE.to_u64() / 50
+    let frames = n / frame_samples
+    if frames >= 4 {
+        let per_frame: Vec<f64> = Vec.with_capacity(frames)
+        for f in 0..frames {
+            let fsq: f64 = 0.0
+            let base = f * frame_samples
+            for j in 0..frame_samples {
+                let s = std.bytes.load_i16_le(pcm, (base + j) * 2).to_f64() - mean
+                fsq += s * s
+            }
+            per_frame.push((fsq / frame_samples.to_f64()).sqrt())
+        }
+        per_frame.sort_by { a, b =>
+            if a < b {
+                .Less
+            } else if a > b {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        let p75_idx = ((frames - 1) * 75) / 100
+        let p75 = per_frame[p75_idx]
+        if p75 > 1e-6 && p75 < ref_rms {
+            ref_rms = p75
+        }
+    }
+
+    let gain = if ref_rms < STT_NORM_TARGET_RMS {
+        (STT_NORM_TARGET_RMS / ref_rms).min(STT_NORM_MAX_GAIN)
+    } else {
+        1.0
+    }
+    let head = 32767.0 - STT_NORM_KNEE
+    let out = std.bytes.Bytes.with_capacity(n * 2)
+    for i in 0..n {
+        let v0 = (std.bytes.load_i16_le(pcm, i * 2).to_f64() - mean) * gain
+        let v = if v0 > STT_NORM_KNEE {
+            STT_NORM_KNEE + head * ((v0 - STT_NORM_KNEE) / head).tanh()
+        } else if v0 < -STT_NORM_KNEE {
+            -STT_NORM_KNEE - head * ((-v0 - STT_NORM_KNEE) / head).tanh()
+        } else {
+            v0
+        }
+        out.push_u16_le(clamp_i16_away(v).to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Streaming linear PCM16 resampler with exact rational phase carry and odd-byte boundary handling.
+/// Streaming `push(...)` across arbitrary chunk boundaries followed by `flush()` is byte-for-byte
+/// identical to batch `resample_pcm16`.
+@derive(Copy)
+pub struct Resampler {
+    priv in_rate: u32
+    priv out_rate: u32
+    priv has_carry: bool
+    priv carry_byte: u8
+    priv has_prev: bool
+    priv prev_sample: i16
+    priv consumed: u64
+    priv src_idx: u64
+    priv phase_rem: u64
+    priv done: bool
+}
+
+/// Creates a streaming linear PCM16 resampler converting from `in_rate` Hz to `out_rate` Hz.
+pub fn Resampler.new(in_rate: u32, out_rate: u32) -> Resampler {
+    Resampler {
+        in_rate,
+        out_rate,
+        has_carry: false,
+        carry_byte: 0,
+        has_prev: false,
+        prev_sample: 0,
+        consumed: 0,
+        src_idx: 0,
+        phase_rem: 0,
+        done: false,
+    }
+}
+
+/// Interpolates one output sample at fractional offset `phase_rem / out_r` between `s0` and `s1`.
+priv fn interp_pcm16(s0: i16, s1: i16, phase_rem: u64, out_r: u64) -> i16 {
+    if phase_rem == 0 {
+        return s0
+    }
+    let f0 = s0.to_f64()
+    let f1 = s1.to_f64()
+    let frac = phase_rem.to_f64() / out_r.to_f64()
+    clamp_i16_even(f0 + (f1 - f0) * frac)
+}
+
+/// Feeds a chunk of mono s16le PCM bytes and emits all output samples whose interpolation window is complete.
+pub fn Resampler.push(mut r: Resampler, pcm16: [u8]) -> Vec<u8> {
+    if r.done || pcm16.len() == 0 || r.in_rate == 0 || r.out_rate == 0 {
+        return []
+    }
+
+    // Reassemble complete 16-bit samples across arbitrary (including odd) byte boundaries.
+    let total_bytes = pcm16.len() + if r.has_carry { 1 } else { 0 }
+    if total_bytes < 2 {
+        r.has_carry = true
+        r.carry_byte = pcm16[0]
+        return []
+    }
+
+    let sample_count = total_bytes / 2
+    let chunk: Vec<i16> = Vec.with_capacity(sample_count)
+    let pos: u64 = 0
+    if r.has_carry {
+        let lo = r.carry_byte.to_u16()
+        let hi = pcm16[0].to_u16()
+        chunk.push((lo | (hi << 8)).to_i16())
+        r.has_carry = false
+        pos = 1
+    }
+    while pos + 2 <= pcm16.len() {
+        chunk.push(std.bytes.load_i16_le(pcm16, pos))
+        pos += 2
+    }
+    if pos < pcm16.len() {
+        r.has_carry = true
+        r.carry_byte = pcm16[pos]
+    }
+
+    if r.in_rate == r.out_rate {
+        let out = std.bytes.Bytes.with_capacity(chunk.len() * 2)
+        for i in 0..chunk.len() {
+            out.push_u16_le(chunk[i].to_u16())
+        }
+        r.consumed += chunk.len()
+        r.prev_sample = chunk[chunk.len() - 1]
+        r.has_prev = true
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    let base = r.consumed
+    r.consumed += chunk.len()
+
+    let in_r = r.in_rate.to_u64()
+    let out_r = r.out_rate.to_u64()
+    let out = std.bytes.Bytes.new()
+
+    while r.src_idx < r.consumed && (r.phase_rem == 0 || r.src_idx + 1 < r.consumed) {
+        let s0 = if r.src_idx < base {
+            r.prev_sample
+        } else {
+            chunk[r.src_idx - base]
+        }
+        let s1 = if r.phase_rem == 0 {
+            0i16
+        } else if r.src_idx + 1 < base {
+            r.prev_sample
+        } else {
+            chunk[(r.src_idx + 1) - base]
+        }
+        let sample = interp_pcm16(s0, s1, r.phase_rem, out_r)
+        out.push_u16_le(sample.to_u16())
+
+        let next_num = r.phase_rem + in_r
+        r.src_idx += next_num / out_r
+        r.phase_rem = next_num % out_r
+    }
+
+    r.prev_sample = chunk[chunk.len() - 1]
+    r.has_prev = true
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Flushes remaining samples using zero-padded tail interpolation (matching `dsp.ts`). Idempotent.
+pub fn Resampler.flush(mut r: Resampler) -> Vec<u8> {
+    if r.done {
+        return []
+    }
+    r.done = true
+    r.has_carry = false
+    if r.in_rate == 0 || r.out_rate == 0 || r.in_rate == r.out_rate || !r.has_prev {
+        return []
+    }
+
+    let in_r = r.in_rate.to_u64()
+    let out_r = r.out_rate.to_u64()
+    let out = std.bytes.Bytes.new()
+
+    while r.src_idx < r.consumed {
+        let sample = interp_pcm16(r.prev_sample, 0i16, r.phase_rem, out_r)
+        out.push_u16_le(sample.to_u16())
+
+        let next_num = r.phase_rem + in_r
+        r.src_idx += next_num / out_r
+        r.phase_rem = next_num % out_r
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Batch linear PCM16 resampler with exact rational phase stepping.
+pub fn resample_pcm16(pcm16: [u8], in_rate: u32, out_rate: u32) -> Vec<u8> {
+    let n = pcm16.len() / 2
+    if n == 0 || in_rate == 0 || out_rate == 0 {
+        return []
+    }
+    if in_rate == out_rate {
+        let out = std.bytes.Bytes.with_capacity(n * 2)
+        out.push_bytes(pcm16[0..n * 2])
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    let in_r = in_rate.to_u64()
+    let out_r = out_rate.to_u64()
+    let out = std.bytes.Bytes.new()
+    let src_idx: u64 = 0
+    let phase_rem: u64 = 0
+
+    while src_idx < n {
+        let s0 = std.bytes.load_i16_le(pcm16, src_idx * 2)
+        let s1 = if src_idx + 1 < n {
+            std.bytes.load_i16_le(pcm16, (src_idx + 1) * 2)
+        } else {
+            0i16
+        }
+        let sample = interp_pcm16(s0, s1, phase_rem, out_r)
+        out.push_u16_le(sample.to_u16())
+
+        let next_num = phase_rem + in_r
+        src_idx += next_num / out_r
+        phase_rem = next_num % out_r
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}

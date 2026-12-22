@@ -1,0 +1,1326 @@
+/// Admin HTTP API (`/health`, `/api/*`, `/ota/*`) matching both `brain/src/http.ts`
+/// and `crates/lark_cli/src/client.blood` 100%.
+namespace lark_http
+
+// ---- Authentication ---------------------------------------------------------
+
+/// Authenticates an admin request via `Authorization: Bearer <admin_token>` OR `X-Lark-Token: <admin_token>`.
+pub fn require_admin_auth(config: HttpConfig, req: HttpRequest) fails { HttpError } {
+    if req.bearer_token() is .Some(bearer) && token_matches(bearer, config.admin_token) {
+        return
+    }
+    if req.header("x-lark-token") is .Some(hdr) && token_matches(hdr, config.admin_token) {
+        return
+    }
+    fail http_error(401u16, "Unauthorized")
+}
+
+// ---- /health ----------------------------------------------------------------
+
+priv fn write_health_object(
+    mut w: std.json.Writer,
+    config: HttpConfig,
+    router: lark_core.Router,
+) needs { std.sys.Fs } {
+    let diag = router.diagnostics()
+    let stt_ready = (diag.models.lookup("stt") ?? "") == "ready"
+    let tts_ready = (diag.models.lookup("tts") ?? "") == "ready"
+    let smart_turn_ready = (diag.models.lookup("smart_turn") ?? "") == "ready"
+    let all_ready = !diag.models.is_empty()
+    diag.models.for_each { _k, v =>
+        if v != "ready" { all_ready = false }
+    }
+
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("opencode", config.opencode)
+    w.field_bool("stt", stt_ready)
+    w.field_bool("tts", tts_ready)
+    w.field_bool("deltachat", config.deltachat)
+    w.field_bool("smart_turn", smart_turn_ready)
+    w.field_bool("models_ready", all_ready)
+    w.key("models")
+    w.begin_object()
+    diag.models.for_each { name, state =>
+        w.key(name)
+        w.begin_object()
+        w.field_str("state", state)
+        w.end_object()
+    }
+    w.end_object()
+    w.key("library")
+    write_library_overview_json(mut w, effective_library_dir(config))
+    w.field_u64("companions", diag.companions)
+    w.field_u64("terminals", diag.terminals.len())
+    w.end_object()
+}
+
+/// Handles `GET /health` (unauthenticated health summary).
+pub fn handle_health(config: HttpConfig, router: lark_core.Router) -> HttpResponse needs { std.sys.Fs } {
+    let w = std.json.Writer.new()
+    write_health_object(mut w, config, router)
+    HttpResponse.json(200u16, w.finish())
+}
+
+// ---- Companion & Terminal serialization -------------------------------------
+
+priv fn write_companion_entry(
+    mut w: std.json.Writer,
+    router: lark_core.Router,
+    comp: lark_db.Companion,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let snap = router.snapshot(comp.id)
+    let online = false
+    for t in snap.terminals {
+        if t.online { online = true }
+    }
+    let voice = if comp.voice.is_empty() { DEFAULT_VOICE_NAME } else { comp.voice.clone() }
+    w.begin_object()
+    w.field_str("id", comp.id)
+    w.field_str("name", comp.name)
+    w.field_str("owner_name", comp.owner_name)
+    w.field_str("form", comp.form)
+    w.field_str("personality", comp.personality)
+    w.field_str("voice", voice)
+    w.field_str("portrait_id", comp.portrait_id)
+    w.field_i64("dc_account_id", comp.dc_account_id)
+    w.field_bool("online", online)
+    w.field_bool("dormant", !online && !comp.configured)
+    w.field_str("live_state", snap.companion.live_state)
+    w.end_object()
+}
+
+priv struct TerminalSummaryView {
+    id: str,
+    companion_id: str,
+    kind: str,
+    online: bool,
+    ip: str,
+    firmware: str,
+    board: str,
+    volume: i64,
+    battery_pct: Option<i8> = .None,
+    charging: Option<bool> = .None,
+    temp_c: Option<f64> = .None,
+}
+
+priv fn collect_terminal_summaries(router: lark_core.Router) -> Vec<TerminalSummaryView> needs { std.sys.Fs, std.sys.Clock } {
+    let db_terms = (try router.list_terminals()).ok() ?? []
+    let comps = (try router.list_companions()).ok() ?? []
+    let diag = router.diagnostics()
+
+    // Collect rich RemoteTerminal records (volume, online, battery, sensors) per terminal ID.
+    let remote_map: Map<str, (str, lark_core.RemoteTerminal)> = Map.new()
+    for c in comps {
+        let snap = router.snapshot(c.id)
+        for rt in snap.terminals {
+            remote_map.insert(rt.id.clone(), (c.id.clone(), rt.clone()))
+        }
+    }
+
+    let diag_map: Map<str, lark_core.TerminalDiagnostic> = Map.new()
+    for dt in diag.terminals {
+        diag_map.insert(dt.id.clone(), dt.clone())
+    }
+
+    let seen: Set<str> = Set.new()
+    let out: Vec<TerminalSummaryView> = []
+
+    for row in db_terms {
+        let _ = seen.insert(row.id.clone())
+        let online = diag_map.contains(row.id)
+        let cid = match diag_map.get_view(row.id) {
+            .Some(dt) => dt.companion_id.clone(),
+            .None => match row.companion_id {
+                .Some(c) => c.clone(),
+                .None => "",
+            },
+        }
+        let vol = lark_db.DEFAULT_TERMINAL_VOLUME
+        let bat: Option<i8> = .None
+        let chg: Option<bool> = .None
+        let temp: Option<f64> = .None
+        if remote_map.get_view(row.id) is .Some(pair) {
+            vol = pair.1.volume
+            bat = pair.1.battery_pct
+            chg = pair.1.charging
+            if pair.1.sensors is .Some(sens) {
+                temp = sens.temp_c
+            }
+        }
+        let kind = if row.kind.is_empty() { "terminal" } else { row.kind.clone() }
+        let (fw, brd) = match diag_map.get_view(row.id) {
+            .Some(dt) => (
+                dt.firmware.clone(),
+                if !dt.board.is_empty() { dt.board.clone() } else { kind.clone() },
+            ),
+            .None => ("", kind.clone()),
+        }
+        out.push(TerminalSummaryView {
+            id: row.id.clone(),
+            companion_id: cid,
+            kind: kind.clone(),
+            online,
+            ip: row.ip.clone(),
+            firmware: fw,
+            board: brd,
+            volume: vol,
+            battery_pct: bat,
+            charging: chg,
+            temp_c: temp,
+        })
+    }
+
+    // Include any online terminals not yet in DB rows.
+    for dt in diag.terminals {
+        if seen.contains(dt.id) { continue }
+        let vol = lark_db.DEFAULT_TERMINAL_VOLUME
+        let bat: Option<i8> = .None
+        let chg: Option<bool> = .None
+        let temp: Option<f64> = .None
+        if remote_map.get_view(dt.id) is .Some(pair) {
+            vol = pair.1.volume
+            bat = pair.1.battery_pct
+            chg = pair.1.charging
+            if pair.1.sensors is .Some(sens) {
+                temp = sens.temp_c
+            }
+        }
+        out.push(TerminalSummaryView {
+            id: dt.id.clone(),
+            companion_id: dt.companion_id.clone(),
+            kind: "terminal",
+            online: true,
+            ip: "",
+            firmware: "",
+            board: "terminal",
+            volume: vol,
+            battery_pct: bat,
+            charging: chg,
+            temp_c: temp,
+        })
+    }
+
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+priv fn write_terminal_summary(mut w: std.json.Writer, t: TerminalSummaryView) {
+    w.begin_object()
+    w.field_str("id", t.id)
+    w.field_str("companion_id", t.companion_id)
+    w.field_str("kind", t.kind)
+    w.field_bool("online", t.online)
+    w.field_str("ip", t.ip)
+    w.field_str("firmware", t.firmware)
+    w.field_str("board", t.board)
+    w.field_i64("volume", t.volume)
+    if t.battery_pct is .Some(b) { w.field_i64("battery_pct", b.to_i64()) }
+    if t.charging is .Some(c) { w.field_bool("charging", c) }
+    if t.temp_c is .Some(tc) { w.field_f64("temp_c", tc) }
+    w.end_object()
+}
+
+priv fn terminal_entry_json(
+    router: lark_core.Router,
+    terminal_id: str,
+    override_volume: Option<i64> = .None,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let all = collect_terminal_summaries(router)
+    for t in move all {
+        if t.id == terminal_id {
+            let final_t = match override_volume {
+                .Some(v) => TerminalSummaryView { volume: v, ..t },
+                .None => t,
+            }
+            let w = std.json.Writer.new()
+            write_terminal_summary(mut w, final_t)
+            return w.finish()
+        }
+    }
+    let w = std.json.Writer.new()
+    write_terminal_summary(mut w, TerminalSummaryView {
+        id: terminal_id.clone(),
+        companion_id: "",
+        kind: "terminal",
+        online: false,
+        ip: "",
+        firmware: "",
+        board: "terminal",
+        volume: override_volume ?? lark_db.DEFAULT_TERMINAL_VOLUME,
+    })
+    w.finish()
+}
+
+priv fn resolve_terminal_companion(router: lark_core.Router, terminal_id: str) -> Option<str> needs { std.sys.Fs } {
+    let diag = router.diagnostics()
+    for dt in diag.terminals {
+        if dt.id == terminal_id && !dt.companion_id.is_empty() {
+            return .Some(dt.companion_id.clone())
+        }
+    }
+    let rows = (try router.list_terminals()).ok() ?? []
+    for row in rows {
+        if row.id == terminal_id {
+            if row.companion_id is .Some(cid) && !cid.is_empty() {
+                return .Some(cid.clone())
+            }
+        }
+    }
+    .None
+}
+
+// ---- Intercom serialization -------------------------------------------------
+
+priv fn intercom_result_json(res: lark_core.IntercomResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_u64("count", res.count)
+    w.field("companions", res.companions)
+    w.field("terminals", res.terminals)
+    w.field_str("targetLabel", res.target_label)
+    w.field_str("target_label", res.target_label)
+    w.field_bool("matched", res.matched)
+    w.end_object()
+    w.finish()
+}
+
+// ---- Library helpers --------------------------------------------------------
+
+priv fn run_library_stats(
+    config: HttpConfig,
+    lib_shared: Option<view Shared<Mutex<lark_library.Library>>>,
+) -> lark_library.LibraryStats needs { std.sys.Fs } fails { HttpError } {
+    let res: Result<lark_library.LibraryStats, lark_library.LibraryError> = if lib_shared is .Some(shared) {
+        Shared.with_mutex(shared) { mut lib => try lib.stats() }
+    } else {
+        let lib = lark_library.Library.open(effective_library_dir(config))
+        defer lark_library.Library.close(move lib)
+        try lib.stats()
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(e) => fail map_library_error(e),
+    }
+}
+
+priv fn run_library_search(
+    config: HttpConfig,
+    lib_shared: Option<view Shared<Mutex<lark_library.Library>>>,
+    q: str,
+    choice: lark_library.SourceChoice,
+    limit: u64,
+) -> lark_library.SearchResult needs { std.sys.Fs } fails { HttpError } {
+    let res: Result<lark_library.SearchResult, lark_library.LibraryError> = if lib_shared is .Some(shared) {
+        Shared.with_mutex(shared) { mut lib => try lib.search(q, choice, limit) }
+    } else {
+        let lib = lark_library.Library.open(effective_library_dir(config))
+        defer lark_library.Library.close(move lib)
+        try lib.search(q, choice, limit)
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(e) => fail map_library_error(e),
+    }
+}
+
+priv fn run_library_read(
+    config: HttpConfig,
+    lib_shared: Option<view Shared<Mutex<lark_library.Library>>>,
+    choice: lark_library.SourceChoice,
+    ref_key: str,
+    section: u64,
+) -> lark_library.ReadResult needs { std.sys.Fs } fails { HttpError } {
+    let res: Result<lark_library.ReadResult, lark_library.LibraryError> = if lib_shared is .Some(shared) {
+        Shared.with_mutex(shared) { mut lib => try lib.read(choice, ref_key, section) }
+    } else {
+        let lib = lark_library.Library.open(effective_library_dir(config))
+        defer lark_library.Library.close(move lib)
+        try lib.read(choice, ref_key, section)
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(e) => fail map_library_error(e),
+    }
+}
+
+priv fn run_library_list(
+    config: HttpConfig,
+    lib_shared: Option<view Shared<Mutex<lark_library.Library>>>,
+    choice: lark_library.SourceChoice,
+    limit: u64,
+) -> Vec<lark_library.ListResult> needs { std.sys.Fs } fails { HttpError } {
+    let res: Result<Vec<lark_library.ListResult>, lark_library.LibraryError> = if lib_shared is .Some(shared) {
+        Shared.with_mutex(shared) { mut lib => try lib.list(choice, limit) }
+    } else {
+        let lib = lark_library.Library.open(effective_library_dir(config))
+        defer lark_library.Library.close(move lib)
+        try lib.list(choice, limit)
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(e) => fail map_library_error(e),
+    }
+}
+
+priv fn parse_source_choice_param(req: HttpRequest) -> lark_library.SourceChoice fails { HttpError } {
+    let raw = req.query_param("source") ?? "auto"
+    let .Some(choice) = lark_library.SourceChoice.from_str(raw) else {
+        fail http_error(400u16, "Unknown library source")
+    }
+    choice
+}
+
+priv fn parse_limit_param(req: HttpRequest, default_lim: u64, max_lim: u64) -> u64 {
+    let .Some(raw) = req.query_param("limit") else { return default_lim }
+    let .Some(n) = (try std.num.parse_u64(raw.trim())).ok() else { return default_lim }
+    if n == 0u64 { 1u64 } else if n > max_lim { max_lim } else { n }
+}
+
+priv fn handle_library_routes(
+    config: HttpConfig,
+    lib_shared: Option<view Shared<Mutex<lark_library.Library>>>,
+    req: HttpRequest,
+) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    if req.method != "GET" {
+        fail http_error(404u16, "Not found")
+    }
+    if req.path == "/api/library" {
+        let w = std.json.Writer.new()
+        write_library_overview_json(mut w, effective_library_dir(config))
+        return HttpResponse.json(200u16, w.finish())
+    }
+    if req.path == "/api/library/stats" {
+        let stats = run_library_stats(config, lib_shared)?
+        return HttpResponse.json(200u16, std.json.encode(stats))
+    }
+    if req.path == "/api/library/search" {
+        let q = (req.query_param("q") ?? "").trim()
+        if q.is_empty() {
+            fail http_error(400u16, "q query parameter is required")
+        }
+        let choice = parse_source_choice_param(req)?
+        let limit = parse_limit_param(req, 10u64, 50u64)
+        let res = run_library_search(config, lib_shared, q, choice, limit)?
+        // Emit BOTH `results` (expected by lark_cli) and `hits`/`available` (standard SearchResult).
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("results")
+        w.begin_array()
+        for h in res.hits {
+            w.begin_object()
+            w.field_str("source", h.source)
+            w.field_str("title", h.title)
+            w.field_str("ref_key", h.ref_key)
+            w.field_str("snippet", h.snippet)
+            w.field_f64("score", h.rank)
+            w.field_f64("rank", h.rank)
+            w.end_object()
+        }
+        w.end_array()
+        w.field("hits", res.hits)
+        w.field("available", res.available)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+    if req.path == "/api/library/read" {
+        let ref_key = (req.query_param("ref") ?? req.query_param("title") ?? "").trim()
+        if ref_key.is_empty() {
+            fail http_error(400u16, "ref query parameter is required")
+        }
+        let choice = parse_source_choice_param(req)?
+        let section: u64 = match req.query_param("section") {
+            .Some(raw) => (try std.num.parse_u64(raw.trim())).ok() ?? 0u64,
+            .None => 0u64,
+        }
+        let res = run_library_read(config, lib_shared, choice, ref_key, section)?
+        return HttpResponse.json(200u16, std.json.encode(res))
+    }
+    if req.path == "/api/library/list" {
+        let choice = parse_source_choice_param(req)?
+        let limit = parse_limit_param(req, 20u64, 200u64)
+        let lists = run_library_list(config, lib_shared, choice, limit)?
+        if choice is .Auto {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            for item in lists {
+                w.field(item.source, item)
+            }
+            w.end_object()
+            return HttpResponse.json(200u16, w.finish())
+        }
+        if !lists.is_empty() {
+            return HttpResponse.json(200u16, std.json.encode(lists[0u64]))
+        }
+        return HttpResponse.json(200u16, "{\"available\":false,\"total\":0,\"items\":[]}")
+    }
+    fail http_error(404u16, "Not found")
+}
+
+// ---- Timer edit parser (shared by POST/PATCH /api/timers) -------------------
+
+priv fn parse_timer_edit_body(obj: view std.json.Value) -> lark_core.TimerEdit fails { HttpError } {
+    let in_seconds = json_optional_f64(obj, "in_seconds")?
+    let at = json_optional_text(obj, "at", 64u64)?
+    let label = json_optional_text(obj, "label", 60u64)?
+    let say = json_optional_text(obj, "say", 600u64)?
+    let chime = json_optional_text(obj, "chime", 32u64)?
+    let wake_agent = json_optional_bool(obj, "wake_agent")?
+    let r#recur = json_optional_text(obj, "recur", 16u64)?
+    let notes: Option<Vec<str>> = .None
+    let notes_raw: Option<str> = .None
+    if obj.get_view("notes") is .Some(nv) {
+        if nv.is_str() {
+            notes_raw = nv.as_str()
+        } else if nv.is_array() {
+            let arr: Vec<str> = Vec.with_capacity(nv.len())
+            for i in 0u64..nv.len() {
+                if nv.at_view(i) is .Some(elem) {
+                    let .Some(s) = elem.as_str() else {
+                        fail http_error(400u16, "notes entries must be strings")
+                    }
+                    arr.push(s)
+                }
+            }
+            notes = .Some(move arr)
+        } else {
+            fail http_error(400u16, "notes must be a string or array of strings")
+        }
+    }
+    lark_core.TimerEdit {
+        in_seconds,
+        at,
+        label,
+        say,
+        chime,
+        wake_agent,
+        notes,
+        notes_raw,
+        r#recur,
+    }
+}
+
+priv fn find_timer_companion(router: lark_core.Router, timer_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let all = (try router.timer_list(.None)).ok() ?? []
+    for tm in all {
+        if tm.id == timer_id {
+            return .Some(tm.companion_id.clone())
+        }
+    }
+    .None
+}
+
+// ---- OTA route (/ota/*) -----------------------------------------------------
+
+/// Serves firmware OTA artifacts strictly contained under `<data_dir>/ota/`.
+pub fn handle_ota(config: HttpConfig, req: HttpRequest) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+    require_admin_auth(config, req)?
+    if req.method != "GET" {
+        fail http_error(404u16, "Not found")
+    }
+    if config.data_dir.trim().is_empty() {
+        fail http_error(404u16, "Not found")
+    }
+    let root = std.path.join(config.data_dir, "ota")
+    let raw_rel: view str = req.path[5u64..req.path.len()]
+    let decoded = percent_decode(raw_rel.to_owned())?
+    let real_file = resolve_contained_file(root, decoded)?
+    let kind = if std.text.ascii_lower_str(real_file).ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+    let bytes = match (try std.sys.Fs.read(real_file)) {
+        .Ok(b) => b,
+        .Err(_) => fail http_error(404u16, "Not found"),
+    }
+    HttpResponse.bytes(200u16, kind, move bytes, [])
+}
+
+// ---- Main Admin API router (/api/*) -----------------------------------------
+
+/// Dispatches an authenticated `/api/*` request against `Router` and optional `Library`.
+pub fn handle_admin(
+    config: HttpConfig,
+    router: lark_core.Router,
+    lib_shared: Option<view Shared<Mutex<lark_library.Library>>>,
+    req: HttpRequest,
+) -> HttpResponse
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
+    fails { HttpError } {
+    require_admin_auth(config, req)?
+    let path = req.path
+    let method = req.method
+
+    // --- /api/status ---
+    if path == "/api/status" && method == "GET" {
+        let comps = match (try router.list_companions()) {
+            .Ok(c) => c,
+            .Err(e) => fail map_db_error(e),
+        }
+        let terms = collect_terminal_summaries(router)
+        let diag = router.diagnostics()
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.key("health")
+        write_health_object(mut w, config, router)
+        w.key("companions")
+        w.begin_array()
+        for c in comps {
+            write_companion_entry(mut w, router, c)
+        }
+        w.end_array()
+        w.key("terminals")
+        w.begin_array()
+        for t in terms {
+            write_terminal_summary(mut w, t)
+        }
+        w.end_array()
+        w.key("library")
+        write_library_overview_json(mut w, effective_library_dir(config))
+        if (try router.get_models()) is .Ok(mv) {
+            w.key("models")
+            write_model_config_json(mut w, mv)
+        }
+        write_raw_json_field(mut w, "diagnostics", diag.to_json())
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    // --- /api/diagnostics ---
+    if path == "/api/diagnostics" && method == "GET" {
+        let diag = router.diagnostics()
+        let raw_diag = diag.to_json()
+        // Inject `"deltachat": {"ready": ...}` into the top-level diagnostics object.
+        if raw_diag.ends_with("}") && raw_diag.len() >= 2u64 {
+            let prefix: view str = raw_diag[0u64..(raw_diag.len() - 1u64)]
+            let dc_str = if config.deltachat { "true" } else { "false" }
+            let out = "${prefix},\"deltachat\":{\"ready\":${dc_str}}}"
+            return HttpResponse.json(200u16, out)
+        }
+        return HttpResponse.json(200u16, raw_diag)
+    }
+
+    // --- /api/library & /api/library/* ---
+    if path == "/api/library" || path.starts_with("/api/library/") {
+        return handle_library_routes(config, lib_shared, req)?
+    }
+
+    // --- /api/broadcast ---
+    if path == "/api/broadcast" && method == "POST" {
+        let body = parse_json_object(req)?
+        let message = json_required_text(body, "text", 500u64, "text cannot be empty")?
+        let res = router.broadcast(message)
+        if res.count == 0u64 {
+            fail http_error(409u16, "No devices are online")
+        }
+        return HttpResponse.json(200u16, intercom_result_json(res))
+    }
+
+    // --- /api/intercom ---
+    if path == "/api/intercom" && method == "POST" {
+        let body = parse_json_object(req)?
+        let message = json_required_text(body, "text", 500u64, "text cannot be empty")?
+        let to_raw = (json_optional_text(body, "to", 128u64)? ?? "").trim()
+        let to = if to_raw.is_empty() { "all" } else { to_raw }
+        let from_label = (json_optional_text(body, "from", 80u64)? ?? "").trim()
+        let res = router.deliver_intercom(lark_core.IntercomRequest {
+            from_label,
+            from_companion_id: .None,
+            target: to.clone(),
+            message,
+        })
+        if !res.matched {
+            fail http_error(404u16, "Target companion not found")
+        }
+        if res.count == 0u64 {
+            let msg = if std.text.ascii_lower_str(to) == "all" {
+                "No devices are online"
+            } else {
+                "${res.target_label} is offline"
+            }
+            fail http_error(409u16, msg)
+        }
+        return HttpResponse.json(200u16, intercom_result_json(res))
+    }
+
+    // --- /api/models ---
+    if path == "/api/models" {
+        if method == "GET" {
+            let mv = match (try router.get_models()) {
+                .Ok(v) => v,
+                .Err(e) => fail map_llm_error(e),
+            }
+            let w = std.json.Writer.new()
+            write_model_config_json(mut w, mv)
+            return HttpResponse.json(200u16, w.finish())
+        }
+        if method == "PATCH" || method == "PUT" {
+            let body = parse_json_object(req)?
+            let patch = parse_model_patch(body, false)?
+            let updated = match (try router.set_models(patch)) {
+                .Ok(v) => v,
+                .Err(e) => fail map_llm_error(e),
+            }
+            let _ = router.notify()
+            let w = std.json.Writer.new()
+            write_model_config_json(mut w, updated)
+            return HttpResponse.json(200u16, w.finish())
+        }
+        fail http_error(404u16, "Not found")
+    }
+
+    // --- /api/companions & /api/companions/:id(/*) ---
+    if path == "/api/companions" {
+        if method == "GET" {
+            let comps = match (try router.list_companions()) {
+                .Ok(c) => c,
+                .Err(e) => fail map_db_error(e),
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("companions")
+            w.begin_array()
+            for c in comps {
+                write_companion_entry(mut w, router, c)
+            }
+            w.end_array()
+            w.end_object()
+            return HttpResponse.json(200u16, w.finish())
+        }
+        if method == "POST" {
+            let body = parse_json_object(req)?
+            let name = json_required_text(body, "name", 80u64, "name cannot be empty")?
+            let form = json_optional_text(body, "form", 80u64)? ?? ""
+            let owner_name = (json_optional_text(body, "owner_name", 80u64)? ?? "").trim()
+            let personality = json_optional_text(body, "personality", 2000u64)? ?? ""
+            let voice = (json_optional_text(body, "voice", 64u64)? ?? "").trim()
+            let eff_voice = if voice.is_empty() { DEFAULT_VOICE_NAME } else { voice }
+            let id = match json_optional_text(body, "id", 64u64)? {
+                .Some(explicit) if !explicit.trim().is_empty() => validate_companion_id(explicit.trim())?,
+                _ => slugify_companion_name(name, std.time.wall_ns() / 1_000_000i64),
+            }
+            let existing = match (try router.get_companion(id)) {
+                .Ok(c) => c,
+                .Err(e) => fail map_db_error(e),
+            }
+            if existing.is_some() {
+                fail http_error(409u16, "A companion with that name exists")
+            }
+            let created = match (try router.upsert_companion(lark_db.CompanionUpsert {
+                id: id.clone(),
+                name,
+                owner_name,
+                form,
+                personality,
+                configured: true,
+                voice: eff_voice,
+            })) {
+                .Ok(c) => c,
+                .Err(e) => fail map_db_error(e),
+            }
+            let _ = router.notify()
+            let w = std.json.Writer.new()
+            write_companion_entry(mut w, router, created)
+            return HttpResponse.json(201u16, w.finish())
+        }
+        fail http_error(404u16, "Not found")
+    }
+
+    if path.starts_with("/api/companions/") {
+        return handle_companion_item(router, req)?
+    }
+
+    // --- /api/terminals & /api/terminals/:id(/*) ---
+    if path == "/api/terminals" && method == "GET" {
+        let terms = collect_terminal_summaries(router)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.key("terminals")
+        w.begin_array()
+        for t in terms {
+            write_terminal_summary(mut w, t)
+        }
+        w.end_array()
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if path.starts_with("/api/terminals/") {
+        return handle_terminal_item(router, req)?
+    }
+
+    // --- /api/memories & /api/memories/:scope/:key ---
+    if path == "/api/memories" {
+        if method == "GET" {
+            let scope_param = (req.query_param("scope") ?? "").trim()
+            let comp_param = (req.query_param("companion") ?? "").trim()
+            let rows: Vec<lark_db.MemoryRow> = []
+            if !scope_param.is_empty() {
+                let norm = normalize_memory_scope(scope_param, comp_param)
+                let list = match (try router.list_memory(norm)) {
+                    .Ok(ls) => ls,
+                    .Err(e) => fail map_db_error(e),
+                }
+                Vec.append_move(mut rows, move list)
+            } else if !comp_param.is_empty() {
+                let cid = std.text.ascii_lower_str(comp_param)
+                let shared = match (try router.list_memory("shared")) {
+                    .Ok(ls) => ls,
+                    .Err(e) => fail map_db_error(e),
+                }
+                let mine = match (try router.list_memory("companion:${cid}")) {
+                    .Ok(ls) => ls,
+                    .Err(e) => fail map_db_error(e),
+                }
+                Vec.append_move(mut rows, move shared)
+                Vec.append_move(mut rows, move mine)
+            } else {
+                let shared = match (try router.list_memory("shared")) {
+                    .Ok(ls) => ls,
+                    .Err(e) => fail map_db_error(e),
+                }
+                Vec.append_move(mut rows, move shared)
+                let comps = (try router.list_companions()).ok() ?? []
+                for c in comps {
+                    let mine = (try router.list_memory("companion:${std.text.ascii_lower_str(c.id)}")).ok() ?? []
+                    Vec.append_move(mut rows, move mine)
+                }
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("memories")
+            w.begin_array()
+            for r in rows {
+                write_memory_row_json(mut w, r)
+            }
+            w.end_array()
+            w.end_object()
+            return HttpResponse.json(200u16, w.finish())
+        }
+        if method == "POST" {
+            let body = parse_json_object(req)?
+            let raw_scope = (json_optional_text(body, "scope", 64u64)? ?? "shared").trim()
+            let resolved_scope = normalize_memory_scope(
+                if raw_scope.is_empty() { "shared" } else { raw_scope },
+                "",
+            )
+            let key = json_required_text(body, "key", 128u64, "Key is required")?
+            let .Some(val_v) = body.get_view("value") else {
+                fail http_error(400u16, "value is required")
+            }
+            let val_json = val_v.encode()
+            if val_json.len() > MEMORY_MAX_BYTES {
+                fail http_error(400u16, "value is too large")
+            }
+            let op_raw = (json_optional_text(body, "op", 16u64)? ?? "set").trim()
+            let op = std.text.ascii_lower_str(if op_raw.is_empty() { "set" } else { op_raw })
+            if op != "set" && op != "append" && op != "remove" {
+                fail http_error(400u16, "Unknown memory op")
+            }
+            let expected_version = json_optional_i64(body, "expected_version")?
+            let updated_by = (json_optional_text(body, "updated_by", 80u64)? ?? "admin").trim()
+            if op == "remove" {
+                let res = match (try router.remove_memory_item(lark_db.MemoryRemove {
+                    scope: resolved_scope,
+                    key,
+                    value_json: val_json,
+                    expected_version,
+                    updated_by,
+                })) {
+                    .Ok(r) => r,
+                    .Err(e) => fail map_db_error(e),
+                }
+                let _ = router.notify()
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_str("message", if res.removed > 0u64 { "Item removed." } else { "Item not found." })
+                w.field_u64("removed", res.removed)
+                if res.row is .Some(row) {
+                    w.key("memory")
+                    write_memory_row_json(mut w, row)
+                }
+                w.end_object()
+                return HttpResponse.json(200u16, w.finish())
+            }
+            let saved = if op == "append" {
+                match (try router.append_memory(lark_db.MemoryAppend {
+                    scope: resolved_scope,
+                    key,
+                    value_json: val_json,
+                    expected_version,
+                    updated_by,
+                    max_bytes: .Some(MEMORY_MAX_BYTES),
+                })) {
+                    .Ok(r) => r,
+                    .Err(e) => fail map_db_error(e),
+                }
+            } else {
+                match (try router.put_memory(lark_db.MemoryPut {
+                    scope: resolved_scope,
+                    key,
+                    value_json: val_json,
+                    expected_version,
+                    updated_by,
+                })) {
+                    .Ok(r) => r,
+                    .Err(e) => fail map_db_error(e),
+                }
+            }
+            let _ = router.notify()
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("message", "Memory saved.")
+            w.key("memory")
+            write_memory_row_json(mut w, saved)
+            w.end_object()
+            return HttpResponse.json(200u16, w.finish())
+        }
+        fail http_error(404u16, "Not found")
+    }
+
+    if path.starts_with("/api/memories/") && method == "DELETE" {
+        let rest_view: view str = path[14u64..path.len()]
+        let rest = rest_view.to_owned()
+        let pair = match (try std.text.split_once(rest, "/")) {
+            .Ok(p) => p,
+            .Err(_) => fail http_error(400u16, "Expected scope and key"),
+        }
+        if pair.before.is_empty() || pair.after.is_empty() {
+            fail http_error(400u16, "Expected scope and key")
+        }
+        let scope_dec = normalize_memory_scope(percent_decode(pair.before)?, "")
+        let key_dec = percent_decode(pair.after)?
+        if key_dec.trim().is_empty() {
+            fail http_error(400u16, "Key is required")
+        }
+        match (try router.delete_memory(scope_dec, key_dec)) {
+            .Ok(_) => (),
+            .Err(e) => fail map_db_error(e),
+        }
+        let _ = router.notify()
+        return HttpResponse.json(200u16, "{\"ok\":true,\"message\":\"Memory deleted.\"}")
+    }
+
+    // --- /api/timers & /api/timers/:id ---
+    if path == "/api/timers" {
+        if method == "GET" {
+            let comp_opt: Option<str> = match req.query_param("companion") {
+                .Some(c) if !c.trim().is_empty() => .Some(std.text.ascii_lower_str(c.trim())),
+                _ => .None,
+            }
+            let timers = match (try router.timer_list(comp_opt)) {
+                .Ok(ts) => ts,
+                .Err(e) => fail map_timer_error(e),
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("timers")
+            w.begin_array()
+            for tm in timers {
+                write_timer_state_json(mut w, tm)
+            }
+            w.end_array()
+            w.end_object()
+            return HttpResponse.json(200u16, w.finish())
+        }
+        if method == "POST" {
+            let body = parse_json_object(req)?
+            let cid = validate_companion_id(json_text(body, "companion_id", 64u64)?)?
+            let edit = parse_timer_edit_body(body)?
+            let created = match (try router.timer_set(lark_core.SetTimerInput { companion_id: cid, edit })) {
+                .Ok(ts) => ts,
+                .Err(e) => fail map_timer_error(e),
+            }
+            let _ = router.notify()
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("message", "Timer set.")
+            w.key("timer")
+            write_timer_state_json(mut w, created)
+            w.end_object()
+            return HttpResponse.json(200u16, w.finish())
+        }
+        fail http_error(404u16, "Not found")
+    }
+
+    if path.starts_with("/api/timers/") {
+        let id_raw_view: view str = path[12u64..path.len()]
+        let id = percent_decode(id_raw_view.to_owned())?
+        if id.is_empty() || id.contains("/") {
+            fail http_error(400u16, "Invalid timer ID")
+        }
+        if method == "PATCH" || method == "PUT" {
+            let body = parse_json_object(req)?
+            let cid = match json_optional_text(body, "companion_id", 64u64)? {
+                .Some(c) if !c.trim().is_empty() => validate_companion_id(c.trim())?,
+                _ => match find_timer_companion(router, id) {
+                    .Some(found) => found,
+                    .None => fail http_error(404u16, "Timer not found"),
+                },
+            }
+            let edit = parse_timer_edit_body(body)?
+            let updated = match (try router.timer_update(id, cid, edit)) {
+                .Ok(ts) => ts,
+                .Err(e) => fail map_timer_error(e),
+            }
+            let _ = router.notify()
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("message", "Timer updated.")
+            w.key("timer")
+            write_timer_state_json(mut w, updated)
+            w.end_object()
+            return HttpResponse.json(200u16, w.finish())
+        }
+        if method == "DELETE" {
+            let cid = match req.query_param("companion") {
+                .Some(c) if !c.trim().is_empty() => validate_companion_id(c.trim())?,
+                _ => match find_timer_companion(router, id) {
+                    .Some(found) => found,
+                    .None => fail http_error(404u16, "Timer not found"),
+                },
+            }
+            let _ = match (try router.timer_cancel(cid, .Some(id), false)) {
+                .Ok(ids) => ids,
+                .Err(e) => fail map_timer_error(e),
+            }
+            let _ = router.notify()
+            return HttpResponse.json(200u16, "{\"ok\":true,\"message\":\"Timer cancelled.\"}")
+        }
+        fail http_error(404u16, "Not found")
+    }
+
+    // --- /api/remote/tunnels & /api/remote/token ---
+    if path == "/api/remote/tunnels" && method == "GET" {
+        let tunnels = router.remote_list_tunnels()
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field("tunnels", tunnels)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if path == "/api/remote/token" && method == "POST" {
+        let body = parse_json_object(req)?
+        let cid = validate_companion_id(json_text(body, "companion_id", 64u64)?)?
+        let contact = json_required_text(body, "contact", 160u64, "contact is required")?
+        let contact_name = (json_optional_text(body, "contact_name", 80u64)? ?? contact.clone()).trim()
+        let url = match (try router.remote_issue_local(cid, contact, contact_name)) {
+            .Ok(u) => u,
+            .Err(e) => fail map_remote_error(e),
+        }
+        let raw_tok = match (try std.text.split_once(url, "token=")) {
+            .Ok(pair) => (try percent_decode_query(pair.after)).ok() ?? pair.after,
+            .Err(_) => "",
+        }
+        let _ = router.notify()
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("companion_id", cid)
+        w.field_str("url", url)
+        w.field_str("token", raw_tok)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    fail http_error(404u16, "Not found")
+}
+
+// ---- /api/companions/:id(/*) sub-router -------------------------------------
+
+priv fn handle_companion_item(
+    router: lark_core.Router,
+    req: HttpRequest,
+) -> HttpResponse
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
+    fails { HttpError } {
+    let tail_view: view str = req.path[16u64..req.path.len()]
+    let tail = tail_view.to_owned()
+    let method = req.method
+
+    // Sub-actions: /api/companions/:id/{say,ask,reset}
+    if tail.contains("/") {
+        let pair = match (try std.text.split_once(tail, "/")) {
+            .Ok(p) => p,
+            .Err(_) => fail http_error(404u16, "Not found"),
+        }
+        if pair.after.contains("/") {
+            fail http_error(404u16, "Not found")
+        }
+        let id = validate_companion_id(percent_decode(pair.before)?)?
+        let exists = match (try router.get_companion(id)) {
+            .Ok(c) => c,
+            .Err(e) => fail map_db_error(e),
+        }
+        if exists.is_none() {
+            fail http_error(404u16, "Companion not found")
+        }
+        let action = pair.after
+        if action == "say" && method == "POST" {
+            let body = parse_json_object(req)?
+            let text = json_required_text(body, "text", 500u64, "text cannot be empty")?
+            let delivered = router.say_now(id, text)
+            if !delivered {
+                fail http_error(409u16, "Device is offline")
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("message", "Said to ${id}.")
+            w.end_object()
+            return HttpResponse.json(200u16, w.finish())
+        }
+        if action == "ask" && method == "POST" {
+            let body = parse_json_object(req)?
+            let text = json_required_text(body, "text", 2000u64, "text cannot be empty")?
+            let speaker = json_optional_text(body, "speaker", 80u64)?
+            let reply = provide { lark_core.RouterToolHost(router.share()) } {
+                match (try router.ask_companion(id, text, speaker)) {
+                    .Ok(r) => r,
+                    .Err(e) => fail map_llm_error(e),
+                }
+            }
+            let _ = router.notify()
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("reply", reply)
+            w.end_object()
+            return HttpResponse.json(200u16, w.finish())
+        }
+        if action == "reset" && method == "POST" {
+            match (try router.reset_session(id)) {
+                .Ok(_) => (),
+                .Err(e) => fail map_llm_error(e),
+            }
+            let _ = router.notify()
+            return HttpResponse.json(200u16, "{\"ok\":true,\"message\":\"Session reset.\"}")
+        }
+        fail http_error(404u16, "Not found")
+    }
+
+    let id = validate_companion_id(percent_decode(tail)?)?
+    let comp_opt = match (try router.get_companion(id)) {
+        .Ok(c) => c,
+        .Err(e) => fail map_db_error(e),
+    }
+    let .Some(comp) = comp_opt else {
+        fail http_error(404u16, "Companion not found")
+    }
+
+    if method == "GET" {
+        let w = std.json.Writer.new()
+        write_companion_entry(mut w, router, comp)
+        return HttpResponse.json(200u16, w.finish())
+    }
+    if method == "PATCH" || method == "PUT" {
+        let body = parse_json_object(req)?
+        let patch_name: Option<str> = match json_optional_text(body, "name", 80u64)? {
+            .Some(n) => {
+                let t = n.trim()
+                .Some(if t.is_empty() { "Lark" } else { t })
+            }
+            .None => .None,
+        }
+        let patch_owner: Option<str> = match json_optional_text(body, "owner_name", 80u64)? {
+            .Some(o) => .Some(o.trim()),
+            .None => .None,
+        }
+        let patch_personality = json_optional_text(body, "personality", 2000u64)?
+        let patch_voice = json_optional_text(body, "voice", 64u64)?
+        let patch_form = json_optional_text(body, "form", 80u64)?
+        let patch_configured = json_optional_bool(body, "configured")?
+        let patch_portrait = json_optional_text(body, "portrait_id", 128u64)?
+
+        if patch_voice is .Some(v) {
+            match (try router.set_voice(id, v, false)) {
+                .Ok(_) => (),
+                .Err(e) => fail map_core_error(e),
+            }
+        }
+        let saved_opt = match (try router.patch_companion(id, lark_db.CompanionPatch {
+            name: patch_name,
+            owner_name: patch_owner,
+            personality: patch_personality,
+            voice: patch_voice,
+            form: patch_form,
+            configured: patch_configured,
+            portrait_id: patch_portrait,
+        })) {
+            .Ok(c) => c,
+            .Err(e) => fail map_db_error(e),
+        }
+        let .Some(saved) = saved_opt else {
+            fail http_error(404u16, "Companion not found")
+        }
+        router.refresh_companion(id)
+        let _ = router.notify()
+        let w = std.json.Writer.new()
+        write_companion_entry(mut w, router, saved)
+        return HttpResponse.json(200u16, w.finish())
+    }
+    if method == "DELETE" {
+        match (try router.delete_companion(id)) {
+            .Ok(_) => (),
+            .Err(e) => fail map_db_error(e),
+        }
+        let _ = router.notify()
+        return HttpResponse.empty(204u16, [])
+    }
+    fail http_error(404u16, "Not found")
+}
+
+// ---- /api/terminals/:id(/*) sub-router --------------------------------------
+
+priv fn handle_terminal_item(
+    router: lark_core.Router,
+    req: HttpRequest,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { HttpError } {
+    let rest_view: view str = req.path[15u64..req.path.len()]
+    let rest = rest_view.to_owned()
+    let method = req.method
+
+    if rest.ends_with("/attach") && method == "POST" {
+        let tid_raw: view str = rest[0u64..(rest.len() - 7u64)]
+        let tid = percent_decode(tid_raw.to_owned())?
+        let body = parse_json_object(req)?
+        let cid = validate_companion_id(json_text(body, "companion_id", 64u64)?)?
+        let comp = match (try router.get_companion(cid)) {
+            .Ok(c) => c,
+            .Err(e) => fail map_db_error(e),
+        }
+        if comp.is_none() {
+            fail http_error(404u16, "Companion not found")
+        }
+        router.attach_terminal(tid, cid)
+        let _ = router.notify()
+        return HttpResponse.json(200u16, terminal_entry_json(router, tid))
+    }
+
+    if rest.ends_with("/volume") && method == "POST" {
+        let tid_raw: view str = rest[0u64..(rest.len() - 7u64)]
+        let tid = percent_decode(tid_raw.to_owned())?
+        let body = parse_json_object(req)?
+        let vol = json_i64(body, "volume")?
+        let clamped = if vol < 0i64 { 0i64 } else if vol > 100i64 { 100i64 } else { vol }
+        router.set_volume(tid, clamped)
+        let _ = router.notify()
+        return HttpResponse.json(200u16, terminal_entry_json(router, tid, .Some(clamped)))
+    }
+
+    if rest.ends_with("/chime") && method == "POST" {
+        let tid_raw: view str = rest[0u64..(rest.len() - 6u64)]
+        let tid = percent_decode(tid_raw.to_owned())?
+        let body = parse_json_object(req)?
+        let kind = (json_optional_text(body, "kind", 32u64)? ?? "tap").trim()
+        let eff_kind = if kind.is_empty() { "tap" } else { kind }
+        if eff_kind != "tap" && eff_kind != "think" && eff_kind != "intercom" && eff_kind != "celebrate" {
+            fail http_error(400u16, "Unknown chime kind")
+        }
+        let .Some(cid) = resolve_terminal_companion(router, tid) else {
+            fail http_error(409u16, "Terminal is offline")
+        }
+        let notes: [lark_dsp.NoteEvent; 2] = if eff_kind == "celebrate" {
+            [lark_dsp.NoteEvent { note: "C5", beats: 0.5 }, lark_dsp.NoteEvent { note: "G5", beats: 0.75 }]
+        } else if eff_kind == "intercom" {
+            [lark_dsp.NoteEvent { note: "E5", beats: 0.4 }, lark_dsp.NoteEvent { note: "C5", beats: 0.6 }]
+        } else {
+            [lark_dsp.NoteEvent { note: "A4", beats: 0.35 }, lark_dsp.NoteEvent { note: "E5", beats: 0.35 }]
+        }
+        let _ = match (try router.audio_tune(cid, 140i64, "chime", notes, .Some(eff_kind.clone()))) {
+            .Ok(j) => j,
+            .Err(e) => fail map_core_error(e),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("terminal_id", tid)
+        w.field_str("kind", eff_kind)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if rest.ends_with("/power") && method == "POST" {
+        let tid_raw: view str = rest[0u64..(rest.len() - 6u64)]
+        let tid = percent_decode(tid_raw.to_owned())?
+        let body = parse_json_object(req)?
+        let level = match json_optional_i64(body, "level")? {
+            .Some(v) => v,
+            .None => json_i64(body, "brightness")?,
+        }
+        let .Some(cid) = resolve_terminal_companion(router, tid) else {
+            fail http_error(409u16, "Terminal is offline")
+        }
+        let res_json = router.display_brightness(cid, level)
+        if res_json.contains("\"ok\":false") {
+            fail http_error(409u16, "Terminal is offline")
+        }
+        let _ = router.notify()
+        return HttpResponse.json(200u16, res_json)
+    }
+
+    if rest.ends_with("/led") && method == "POST" {
+        let tid_raw: view str = rest[0u64..(rest.len() - 4u64)]
+        let tid = percent_decode(tid_raw.to_owned())?
+        let body = parse_json_object(req)?
+        let mode = json_required_text(body, "mode", 32u64, "mode is required")?
+        if mode != "off" && mode != "on" && mode != "blink_slow" && mode != "blink_fast" && mode != "pulse" {
+            fail http_error(400u16, "Invalid LED mode")
+        }
+        let r = json_optional_i64(body, "r")?
+        let g = json_optional_i64(body, "g")?
+        let b = json_optional_i64(body, "b")?
+        let period_ms = json_optional_i64(body, "period_ms")?
+        let duration_s = json_optional_f64(body, "duration_s")?
+        let .Some(cid) = resolve_terminal_companion(router, tid) else {
+            fail http_error(409u16, "Terminal is offline")
+        }
+        let res_json = router.led_set(
+            cid,
+            lark_llm.LedCommand { mode, r, g, b, period_ms },
+            duration_s,
+        )
+        if res_json.contains("\"ok\":false") {
+            fail http_error(409u16, "Terminal LED unavailable or offline")
+        }
+        let _ = router.notify()
+        return HttpResponse.json(200u16, res_json)
+    }
+
+    if !rest.contains("/") {
+        let tid = percent_decode(rest)?
+        if method == "GET" {
+            return HttpResponse.json(200u16, terminal_entry_json(router, tid))
+        }
+        if method == "PATCH" || method == "PUT" {
+            let body = parse_json_object(req)?
+            let vol_opt = json_optional_i64(body, "volume")?
+            if vol_opt is .Some(v) {
+                router.set_volume(tid, v)
+            }
+            if json_optional_text(body, "companion_id", 64u64)? is .Some(raw_cid) {
+                let cid = validate_companion_id(raw_cid)?
+                let comp = match (try router.get_companion(cid)) {
+                    .Ok(c) => c,
+                    .Err(e) => fail map_db_error(e),
+                }
+                if comp.is_none() {
+                    fail http_error(404u16, "Companion not found")
+                }
+                router.attach_terminal(tid, cid)
+            }
+            let _ = router.notify()
+            return HttpResponse.json(200u16, terminal_entry_json(router, tid, vol_opt))
+        }
+    }
+
+    fail http_error(404u16, "Not found")
+}

@@ -1,0 +1,949 @@
+namespace lark_pixel
+
+/// 8-bit RGBA color.
+@derive(Copy, Eq, Show)
+pub struct Color {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+pub fn Color.rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { r, g, b, a: 255 }
+}
+
+pub fn Color.rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+    Color { r, g, b, a }
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// Parse `#RRGGBB` or `#RGB` hex color strings into opaque `Color`.
+pub fn Color.from_hex(raw: str) -> Option<Color> {
+    let s = raw.trim()
+    if s.len() == 7 && s.byte(0) == '#' {
+        let r0 = hex_nibble(s.byte(1))?
+        let r1 = hex_nibble(s.byte(2))?
+        let g0 = hex_nibble(s.byte(3))?
+        let g1 = hex_nibble(s.byte(4))?
+        let b0 = hex_nibble(s.byte(5))?
+        let b1 = hex_nibble(s.byte(6))?
+        return .Some(Color.rgb(r0 * 16 + r1, g0 * 16 + g1, b0 * 16 + b1))
+    }
+    if s.len() == 4 && s.byte(0) == '#' {
+        let r = hex_nibble(s.byte(1))?
+        let g = hex_nibble(s.byte(2))?
+        let b = hex_nibble(s.byte(3))?
+        return .Some(Color.rgb(r * 17, g * 17, b * 17))
+    }
+    .None
+}
+
+// Lark pixel-art UI palette matching icons.ts and firmware/main/gfx.c.
+pub const COLOR_PANEL_BG: Color = Color { r: 30, g: 26, b: 43, a: 255 }
+pub const COLOR_PANEL_BORDER: Color = Color { r: 141, g: 121, b: 148, a: 255 }
+pub const COLOR_TILE_BG: Color = Color { r: 42, g: 35, b: 56, a: 255 }
+pub const COLOR_TILE_BORDER: Color = Color { r: 112, g: 95, b: 124, a: 255 }
+pub const COLOR_INK: Color = Color { r: 250, g: 240, b: 246, a: 255 }
+pub const COLOR_MUTED: Color = Color { r: 197, g: 182, b: 204, a: 255 }
+pub const COLOR_PEACH: Color = Color { r: 255, g: 193, b: 168, a: 255 }
+pub const COLOR_MINT: Color = Color { r: 154, g: 229, b: 195, a: 255 }
+pub const COLOR_WARN: Color = Color { r: 255, g: 208, b: 142, a: 255 }
+pub const COLOR_DANGER: Color = Color { r: 255, g: 175, b: 194, a: 255 }
+pub const COLOR_SKY: Color = Color { r: 156, g: 191, b: 232, a: 255 }
+pub const COLOR_WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 }
+pub const COLOR_BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 }
+pub const COLOR_TRANSPARENT: Color = Color { r: 0, g: 0, b: 0, a: 0 }
+
+/// Pack 8-bit RGB into 16-bit RGB565 wire value whose big-endian bytes `[hi, lo]`
+/// match ESP32 SPI LCD DMA order (`encode.ts` `pack565BE` and `firmware/main/frame.c`).
+/// Pure red -> 0xf800 ([0xf8, 0x00]); green -> 0x07e0 ([0x07, 0xe0]); blue -> 0x001f ([0x00, 0x1f]).
+pub fn rgb565_be(r: u8, g: u8, b: u8) -> u16 {
+    let hi: u16 = ((r & 0xf8) | (g >> 5)).to_u16()
+    let lo: u16 = (((g & 0x1c) << 3) | (b >> 3)).to_u16()
+    (hi << 8) | lo
+}
+
+/// Pack 8-bit RGB directly into big-endian SPI RGB565 bytes `(hi, lo)`.
+pub fn rgb565_be_bytes(r: u8, g: u8, b: u8) -> (u8, u8) {
+    let hi = (r & 0xf8) | (g >> 5)
+    let lo = ((g & 0x1c) << 3) | (b >> 3)
+    (hi, lo)
+}
+
+/// Decode a 16-bit RGB565 value back into an opaque 8-bit `Color`.
+pub fn rgb565_decode(px: u16) -> Color {
+    let r5 = ((px >> 11) & 0x1f).to_u8()
+    let g6 = ((px >> 5) & 0x3f).to_u8()
+    let b5 = (px & 0x1f).to_u8()
+    Color {
+        r: (r5 << 3) | (r5 >> 2),
+        g: (g6 << 2) | (g6 >> 4),
+        b: (b5 << 3) | (b5 >> 2),
+        a: 255,
+    }
+}
+
+/// Packed big-endian RGB565 framebuffer (2 bytes/pixel, zero-conversion SPI DMA layout).
+@derive(Eq)
+pub struct Framebuffer {
+    pub w: u32
+    pub h: u32
+    pub pixels: Vec<u8>
+}
+
+pub fn Framebuffer.new(w: u32, h: u32) -> Framebuffer {
+    let n = w.to_u64() * h.to_u64() * 2
+    Framebuffer { w, h, pixels: Vec.zeroed_u8(n) }
+}
+
+pub fn Framebuffer.filled(w: u32, h: u32, color: Color) -> Framebuffer {
+    let fb = Framebuffer.new(w, h)
+    fb.fill(color)
+    fb
+}
+
+pub fn Framebuffer.get_pixel_u16(fb: Framebuffer, x: u32, y: u32) -> u16 {
+    if x >= fb.w || y >= fb.h { return 0 }
+    let off = (y.to_u64() * fb.w.to_u64() + x.to_u64()) * 2
+    if off + 1 >= fb.pixels.len() { return 0 }
+    (fb.pixels[off].to_u16() << 8) | fb.pixels[off + 1].to_u16()
+}
+
+pub fn Framebuffer.get_color(fb: Framebuffer, x: u32, y: u32) -> Color {
+    rgb565_decode(fb.get_pixel_u16(x, y))
+}
+
+/// Convert the RGB565-BE framebuffer into an RGBA8 buffer (`w * h * 4` bytes).
+pub fn Framebuffer.to_rgba(fb: Framebuffer) -> Vec<u8> {
+    let count = fb.w.to_u64() * fb.h.to_u64()
+    let out = Vec.zeroed_u8(count * 4)
+    for i in 0..count {
+        let si = i * 2
+        let px = (fb.pixels[si].to_u16() << 8) | fb.pixels[si + 1].to_u16()
+        let c = rgb565_decode(px)
+        let di = i * 4
+        out[di] = c.r
+        out[di + 1] = c.g
+        out[di + 2] = c.b
+        out[di + 3] = 255
+    }
+    out
+}
+
+/// Convert the framebuffer into an `image.Image` ready for `image.png_encode`.
+pub fn Framebuffer.to_image(fb: Framebuffer) -> image.Image {
+    image.Image { w: fb.w, h: fb.h, pixels: fb.to_rgba() }
+}
+
+/// Fill the entire framebuffer with `color` (alpha 0 is a no-op).
+pub fn Framebuffer.fill(mut fb: Framebuffer, color: Color) {
+    if color.a == 0 { return }
+    if color.a < 255 {
+        fb.fill_rect(0, 0, fb.w, fb.h, color)
+        return
+    }
+    let (hi, lo) = rgb565_be_bytes(color.r, color.g, color.b)
+    let count = fb.w.to_u64() * fb.h.to_u64()
+    for i in 0..count {
+        let off = i * 2
+        fb.pixels[off] = hi
+        fb.pixels[off + 1] = lo
+    }
+}
+
+/// Set a single pixel directly (clips out-of-bounds; blends if 0 < a < 255).
+pub fn Framebuffer.set_pixel(mut fb: Framebuffer, x: u32, y: u32, color: Color) {
+    if x >= fb.w || y >= fb.h || color.a == 0 { return }
+    if color.a < 255 {
+        fb.blend_pixel(x, y, color)
+        return
+    }
+    let (hi, lo) = rgb565_be_bytes(color.r, color.g, color.b)
+    let off = (y.to_u64() * fb.w.to_u64() + x.to_u64()) * 2
+    fb.pixels[off] = hi
+    fb.pixels[off + 1] = lo
+}
+
+/// Alpha-blend `color` onto pixel `(x, y)`.
+pub fn Framebuffer.blend_pixel(mut fb: Framebuffer, x: u32, y: u32, color: Color) {
+    if x >= fb.w || y >= fb.h || color.a == 0 { return }
+    let off = (y.to_u64() * fb.w.to_u64() + x.to_u64()) * 2
+    if color.a == 255 {
+        let (hi, lo) = rgb565_be_bytes(color.r, color.g, color.b)
+        fb.pixels[off] = hi
+        fb.pixels[off + 1] = lo
+        return
+    }
+    let old_px = (fb.pixels[off].to_u16() << 8) | fb.pixels[off + 1].to_u16()
+    let dst = rgb565_decode(old_px)
+    let a = color.a.to_u32()
+    let inv = 255u32 - a
+    let nr = ((color.r.to_u32() * a + dst.r.to_u32() * inv + 127) / 255).to_u8()
+    let ng = ((color.g.to_u32() * a + dst.g.to_u32() * inv + 127) / 255).to_u8()
+    let nb = ((color.b.to_u32() * a + dst.b.to_u32() * inv + 127) / 255).to_u8()
+    let (hi, lo) = rgb565_be_bytes(nr, ng, nb)
+    fb.pixels[off] = hi
+    fb.pixels[off + 1] = lo
+}
+
+/// Fill an axis-aligned rectangle clipped to framebuffer bounds.
+pub fn Framebuffer.fill_rect(mut fb: Framebuffer, x: u32, y: u32, w: u32, h: u32, color: Color) {
+    if w == 0 || h == 0 || color.a == 0 || x >= fb.w || y >= fb.h { return }
+    let x1 = if x.saturating_add(w) > fb.w { fb.w } else { x + w }
+    let y1 = if y.saturating_add(h) > fb.h { fb.h } else { y + h }
+    if color.a == 255 {
+        let (hi, lo) = rgb565_be_bytes(color.r, color.g, color.b)
+        let stride = fb.w.to_u64()
+        for py in y..y1 {
+            let row = py.to_u64() * stride
+            for px in x..x1 {
+                let off = (row + px.to_u64()) * 2
+                fb.pixels[off] = hi
+                fb.pixels[off + 1] = lo
+            }
+        }
+    } else {
+        for py in y..y1 {
+            for px in x..x1 {
+                fb.blend_pixel(px, py, color)
+            }
+        }
+    }
+}
+
+priv fn inside_round_rect(px: u32, py: u32, x: u32, y: u32, w: u32, h: u32, r: u32) -> bool {
+    if px < x || py < y || px >= x + w || py >= y + h { return false }
+    if r == 0 { return true }
+    let lx = px - x
+    let ly = py - y
+    // Fast check: inside central cross.
+    if (lx >= r && lx < w - r) || (ly >= r && ly < h - r) { return true }
+    let dx: i64 = if lx < r {
+        (r - lx).to_i64() * 2 - 1
+    } else {
+        (lx - (w - r)).to_i64() * 2 + 1
+    }
+    let dy: i64 = if ly < r {
+        (r - ly).to_i64() * 2 - 1
+    } else {
+        (ly - (h - r)).to_i64() * 2 + 1
+    }
+    let rr = r.to_i64() * 2
+    dx * dx + dy * dy <= rr * rr
+}
+
+/// Fill a rounded rectangle with corner `radius` (clamped to `min(w, h) / 2`).
+pub fn Framebuffer.fill_round_rect(
+    mut fb: Framebuffer,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    radius: u32,
+    color: Color,
+) {
+    if w == 0 || h == 0 || color.a == 0 || x >= fb.w || y >= fb.h { return }
+    let min_dim = if w < h { w } else { h }
+    let r = if radius > min_dim / 2 { min_dim / 2 } else { radius }
+    if r == 0 {
+        fb.fill_rect(x, y, w, h, color)
+        return
+    }
+    // Fast fill for the central full-width band and top/bottom inner bands.
+    if h > r * 2 {
+        fb.fill_rect(x, y + r, w, h - r * 2, color)
+    }
+    if w > r * 2 {
+        fb.fill_rect(x + r, y, w - r * 2, r, color)
+        fb.fill_rect(x + r, y + h - r, w - r * 2, r, color)
+    }
+    // Only test the 4 r x r corner squares.
+    let (hi, lo) = rgb565_be_bytes(color.r, color.g, color.b)
+    let opaque = color.a == 255
+    let stride = fb.w.to_u64()
+    let x1 = if x.saturating_add(w) > fb.w { fb.w } else { x + w }
+    let y1 = if y.saturating_add(h) > fb.h { fb.h } else { y + h }
+    let top_y1 = if y + r > y1 { y1 } else { y + r }
+    let bot_y0 = y + h - r
+    let left_x1 = if x + r > x1 { x1 } else { x + r }
+    let right_x0 = x + w - r
+    for py in y..top_y1 {
+        let row = py.to_u64() * stride
+        for px in x..left_x1 {
+            if inside_round_rect(px, py, x, y, w, h, r) {
+                if opaque {
+                    let off = (row + px.to_u64()) * 2
+                    fb.pixels[off] = hi
+                    fb.pixels[off + 1] = lo
+                } else {
+                    fb.blend_pixel(px, py, color)
+                }
+            }
+        }
+        if right_x0 < x1 {
+            for px in right_x0..x1 {
+                if inside_round_rect(px, py, x, y, w, h, r) {
+                    if opaque {
+                        let off = (row + px.to_u64()) * 2
+                        fb.pixels[off] = hi
+                        fb.pixels[off + 1] = lo
+                    } else {
+                        fb.blend_pixel(px, py, color)
+                    }
+                }
+            }
+        }
+    }
+    if bot_y0 < y1 {
+        for py in bot_y0..y1 {
+            let row = py.to_u64() * stride
+            for px in x..left_x1 {
+                if inside_round_rect(px, py, x, y, w, h, r) {
+                    if opaque {
+                        let off = (row + px.to_u64()) * 2
+                        fb.pixels[off] = hi
+                        fb.pixels[off + 1] = lo
+                    } else {
+                        fb.blend_pixel(px, py, color)
+                    }
+                }
+            }
+            if right_x0 < x1 {
+                for px in right_x0..x1 {
+                    if inside_round_rect(px, py, x, y, w, h, r) {
+                        if opaque {
+                            let off = (row + px.to_u64()) * 2
+                            fb.pixels[off] = hi
+                            fb.pixels[off + 1] = lo
+                        } else {
+                            fb.blend_pixel(px, py, color)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draw the outline of a rounded rectangle with stroke `thickness`.
+pub fn Framebuffer.stroke_round_rect(
+    mut fb: Framebuffer,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    radius: u32,
+    thickness: u32,
+    color: Color,
+) {
+    if w == 0 || h == 0 || thickness == 0 || color.a == 0 || x >= fb.w || y >= fb.h { return }
+    let min_dim = if w < h { w } else { h }
+    let r = if radius > min_dim / 2 { min_dim / 2 } else { radius }
+    if thickness * 2 >= w || thickness * 2 >= h {
+        fb.fill_round_rect(x, y, w, h, r, color)
+        return
+    }
+    // Fast straight edge segments between rounded corners.
+    let corner_span = if r > thickness { r } else { thickness }
+    if w > corner_span * 2 {
+        fb.fill_rect(x + corner_span, y, w - corner_span * 2, thickness, color)
+        fb.fill_rect(x + corner_span, y + h - thickness, w - corner_span * 2, thickness, color)
+    }
+    if h > corner_span * 2 {
+        fb.fill_rect(x, y + corner_span, thickness, h - corner_span * 2, color)
+        fb.fill_rect(x + w - thickness, y + corner_span, thickness, h - corner_span * 2, color)
+    }
+    // Only test the 4 corner_span x corner_span corner boxes.
+    let (hi, lo) = rgb565_be_bytes(color.r, color.g, color.b)
+    let opaque = color.a == 255
+    let stride = fb.w.to_u64()
+    let ix = x + thickness
+    let iy = y + thickness
+    let iw = w - thickness * 2
+    let ih = h - thickness * 2
+    let ir = if r > thickness { r - thickness } else { 0 }
+    let x1 = if x.saturating_add(w) > fb.w { fb.w } else { x + w }
+    let y1 = if y.saturating_add(h) > fb.h { fb.h } else { y + h }
+    let top_y1 = if y + corner_span > y1 { y1 } else { y + corner_span }
+    let bot_y0 = y + h - corner_span
+    let left_x1 = if x + corner_span > x1 { x1 } else { x + corner_span }
+    let right_x0 = x + w - corner_span
+    for py in y..top_y1 {
+        let row = py.to_u64() * stride
+        for px in x..left_x1 {
+            if inside_round_rect(px, py, x, y, w, h, r) && !inside_round_rect(px, py, ix, iy, iw, ih, ir) {
+                if opaque {
+                    let off = (row + px.to_u64()) * 2
+                    fb.pixels[off] = hi
+                    fb.pixels[off + 1] = lo
+                } else {
+                    fb.blend_pixel(px, py, color)
+                }
+            }
+        }
+        if right_x0 < x1 {
+            for px in right_x0..x1 {
+                if inside_round_rect(px, py, x, y, w, h, r) && !inside_round_rect(px, py, ix, iy, iw, ih, ir) {
+                    if opaque {
+                        let off = (row + px.to_u64()) * 2
+                        fb.pixels[off] = hi
+                        fb.pixels[off + 1] = lo
+                    } else {
+                        fb.blend_pixel(px, py, color)
+                    }
+                }
+            }
+        }
+    }
+    if bot_y0 < y1 {
+        for py in bot_y0..y1 {
+            let row = py.to_u64() * stride
+            for px in x..left_x1 {
+                if inside_round_rect(px, py, x, y, w, h, r) && !inside_round_rect(px, py, ix, iy, iw, ih, ir) {
+                    if opaque {
+                        let off = (row + px.to_u64()) * 2
+                        fb.pixels[off] = hi
+                        fb.pixels[off + 1] = lo
+                    } else {
+                        fb.blend_pixel(px, py, color)
+                    }
+                }
+            }
+            if right_x0 < x1 {
+                for px in right_x0..x1 {
+                    if inside_round_rect(px, py, x, y, w, h, r) && !inside_round_rect(px, py, ix, iy, iw, ih, ir) {
+                        if opaque {
+                            let off = (row + px.to_u64()) * 2
+                            fb.pixels[off] = hi
+                            fb.pixels[off + 1] = lo
+                        } else {
+                            fb.blend_pixel(px, py, color)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fill a circle centered at `(cx, cy)` with `radius` clipped to framebuffer bounds.
+pub fn Framebuffer.fill_circle(mut fb: Framebuffer, cx: u32, cy: u32, radius: u32, color: Color) {
+    if radius == 0 || color.a == 0 { return }
+    let y0 = cy.saturating_sub(radius)
+    let y1 = if cy.saturating_add(radius) + 1 > fb.h { fb.h } else { cy + radius + 1 }
+    let cyi = cy.to_i64()
+    let r2 = radius.to_i64() * radius.to_i64()
+    let (hi, lo) = rgb565_be_bytes(color.r, color.g, color.b)
+    let opaque = color.a == 255
+    let stride = fb.w.to_u64()
+    for py in y0..y1 {
+        let dy = py.to_i64() - cyi
+        let rem = (r2 - dy * dy).to_u32()
+        let half = rem.isqrt()
+        let x0 = cx.saturating_sub(half)
+        let x1 = if cx.saturating_add(half) + 1 > fb.w { fb.w } else { cx + half + 1 }
+        if x1 > x0 {
+            if opaque {
+                let row = py.to_u64() * stride
+                for px in x0..x1 {
+                    let off = (row + px.to_u64()) * 2
+                    fb.pixels[off] = hi
+                    fb.pixels[off + 1] = lo
+                }
+            } else {
+                for px in x0..x1 {
+                    fb.blend_pixel(px, py, color)
+                }
+            }
+        }
+    }
+}
+
+/// Rasterize `text` using Dogica 8x8 glyphs starting at `(x, y)` with integer `scale`.
+pub fn Framebuffer.draw_text(
+    mut fb: Framebuffer,
+    x: u32,
+    y: u32,
+    text: str,
+    scale: u32,
+    color: Color,
+) {
+    if text.is_empty() || color.a == 0 { return }
+    let sc = if scale == 0 { 1u32 } else { scale }
+    let (hi, lo) = rgb565_be_bytes(color.r, color.g, color.b)
+    let opaque = color.a == 255
+    let stride = fb.w.to_u64()
+    let cx = x
+    for cp in text.chars() {
+        let ch: u8 = if cp >= 32 && cp <= 126 { cp.to_u8() } else { '?' }
+        for row in 0u8..8 {
+            let bits = glyph_row(ch, row)
+            if bits == 0 { continue }
+            let py = y.saturating_add(row.to_u32() * sc)
+            if py >= fb.h { break }
+            let py_end = if py.saturating_add(sc) > fb.h { fb.h } else { py + sc }
+            for col in 0u8..8 {
+                if (bits & (0x80u8 >> col)) != 0 {
+                    let px = cx.saturating_add(col.to_u32() * sc)
+                    if px >= fb.w { continue }
+                    let px_end = if px.saturating_add(sc) > fb.w { fb.w } else { px + sc }
+                    if opaque {
+                        for yy in py..py_end {
+                            let rbase = yy.to_u64() * stride
+                            for xx in px..px_end {
+                                let off = (rbase + xx.to_u64()) * 2
+                                fb.pixels[off] = hi
+                                fb.pixels[off + 1] = lo
+                            }
+                        }
+                    } else {
+                        for yy in py..py_end {
+                            for xx in px..px_end {
+                                fb.blend_pixel(xx, yy, color)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx = cx.saturating_add(glyph_advance(ch).to_u32() * sc)
+        if cx >= fb.w { break }
+    }
+}
+
+/// Center `text` both horizontally and vertically inside the box `(x, y, w, h)`.
+pub fn Framebuffer.draw_text_centered(
+    mut fb: Framebuffer,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    text: str,
+    scale: u32,
+    color: Color,
+) {
+    if text.is_empty() || color.a == 0 { return }
+    let sc = if scale == 0 { 1u32 } else { scale }
+    let tw = measure_text(text, sc)
+    let th = FONT_ASCENT * sc
+    let tx = if w > tw { x + (w - tw) / 2 } else { x }
+    let ty = if h > th { y + (h - th) / 2 } else { y }
+    fb.draw_text(tx, ty, text, sc, color)
+}
+
+/// Blit an RGB565-BE sprite buffer `(src_w x src_h)` at `(x, y)`.
+/// When `transparent_key` is `.Some(k)`, pixels equal to `k` are skipped.
+pub fn Framebuffer.blit_rgb565(
+    mut fb: Framebuffer,
+    x: u32,
+    y: u32,
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+    transparent_key: Option<u16>,
+) {
+    if src_w == 0 || src_h == 0 || x >= fb.w || y >= fb.h { return }
+    let need = src_w.to_u64() * src_h.to_u64() * 2
+    if src.len() < need { return }
+    let copy_w = if x.saturating_add(src_w) > fb.w { fb.w - x } else { src_w }
+    let copy_h = if y.saturating_add(src_h) > fb.h { fb.h - y } else { src_h }
+    let dst_stride = fb.w.to_u64()
+    let src_stride = src_w.to_u64()
+    match transparent_key {
+        .Some(key) => {
+            let khi = (key >> 8).to_u8()
+            let klo = (key & 0xff).to_u8()
+            for sy in 0..copy_h {
+                let srow = sy.to_u64() * src_stride
+                let drow = (y + sy).to_u64() * dst_stride + x.to_u64()
+                for sx in 0..copy_w {
+                    let si = (srow + sx.to_u64()) * 2
+                    let hi = src[si]
+                    let lo = src[si + 1]
+                    if hi == khi && lo == klo { continue }
+                    let di = (drow + sx.to_u64()) * 2
+                    fb.pixels[di] = hi
+                    fb.pixels[di + 1] = lo
+                }
+            }
+        }
+        .None => {
+            for sy in 0..copy_h {
+                let srow = sy.to_u64() * src_stride
+                let drow = (y + sy).to_u64() * dst_stride + x.to_u64()
+                for sx in 0..copy_w {
+                    let si = (srow + sx.to_u64()) * 2
+                    let di = (drow + sx.to_u64()) * 2
+                    fb.pixels[di] = src[si]
+                    fb.pixels[di + 1] = src[si + 1]
+                }
+            }
+        }
+    }
+}
+
+/// Blit an RGBA8 image buffer `(src_w x src_h)` with alpha blending at `(x, y)`.
+pub fn Framebuffer.blit_rgba(
+    mut fb: Framebuffer,
+    x: u32,
+    y: u32,
+    src: [u8],
+    src_w: u32,
+    src_h: u32,
+) {
+    if src_w == 0 || src_h == 0 || x >= fb.w || y >= fb.h { return }
+    let need = src_w.to_u64() * src_h.to_u64() * 4
+    if src.len() < need { return }
+    let copy_w = if x.saturating_add(src_w) > fb.w { fb.w - x } else { src_w }
+    let copy_h = if y.saturating_add(src_h) > fb.h { fb.h - y } else { src_h }
+    let src_stride = src_w.to_u64()
+    for sy in 0..copy_h {
+        let srow = sy.to_u64() * src_stride
+        let dy = y + sy
+        for sx in 0..copy_w {
+            let si = (srow + sx.to_u64()) * 4
+            let a = src[si + 3]
+            if a == 0 { continue }
+            fb.blend_pixel(x + sx, dy, Color { r: src[si], g: src[si + 1], b: src[si + 2], a })
+        }
+    }
+}
+
+// ---- Wire Frame Codec & Pure-Blood Raw LZ4 Block Compressor ----------------
+
+@derive(Copy, Eq, Show)
+pub enum FrameCodec {
+    Raw
+    Lz4
+}
+
+pub fn FrameCodec.code(c: FrameCodec) -> u8 {
+    match c {
+        .Raw => 0
+        .Lz4 => 1
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DirtyRect {
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+}
+
+/// Encoded display strip ready for Lark v2 `MSG_FRAME` (0x83) wire framing.
+@derive(Eq, Show)
+pub struct EncodedStrip {
+    pub x: u16
+    pub y: u16
+    pub w: u16
+    pub h: u16
+    pub rev_lo: u16
+    pub codec: FrameCodec
+    pub data: Vec<u8>
+}
+
+priv const LZ4_MINMATCH: u64 = 4
+priv const LZ4_LASTLITERALS: u64 = 5
+priv const LZ4_MFLIMIT: u64 = 12
+priv const LZ4_MAX_DISTANCE: u64 = 65535
+priv const LZ4_HASH_LOG: u32 = 14
+priv const LZ4_HASH_SIZE: u64 = 16384
+
+priv fn lz4_hash4(src: [u8], pos: u64) -> u64 {
+    let v: u32 = src[pos].to_u32()
+        | (src[pos + 1].to_u32() << 8)
+        | (src[pos + 2].to_u32() << 16)
+        | (src[pos + 3].to_u32() << 24)
+    (v.wrapping_mul(2654435761u32) >> (32 - LZ4_HASH_LOG)).to_u64()
+}
+
+priv fn lz4_push_len_ext(mut out: Vec<u8>, extra: u64) {
+    let rem = extra
+    while rem >= 255 {
+        out.push(255)
+        rem -= 255
+    }
+    out.push(rem.to_u8())
+}
+
+/// Compress raw bytes using the standard LZ4 block format decoded by ESP32 `LZ4_decompress_safe`.
+pub fn lz4_compress_block(src: [u8]) -> Vec<u8> {
+    let src_len = src.len()
+    if src_len == 0 { return [] }
+    let out: Vec<u8> = Vec.with_capacity(src_len + src_len / 255 + 16)
+    if src_len < LZ4_MFLIMIT {
+        out.push((src_len << 4).to_u8())
+        for i in 0..src_len { out.push(src[i]) }
+        return out
+    }
+    let table: Vec<i64> = Vec.filled(LZ4_HASH_SIZE, -1i64)
+    let mf_limit = src_len - LZ4_MFLIMIT
+    let match_limit = src_len - LZ4_LASTLITERALS
+    table[lz4_hash4(src, 0)] = 0
+    let anchor: u64 = 0
+    let ip: u64 = 1
+
+    while ip <= mf_limit {
+        let h = lz4_hash4(src, ip)
+        let ref_i = table[h]
+        table[h] = ip.to_i64()
+
+        if ref_i < 0 {
+            ip += 1
+            continue
+        }
+        let ref_u = ref_i.to_u64()
+        if ip - ref_u > LZ4_MAX_DISTANCE
+            || src[ref_u] != src[ip]
+            || src[ref_u + 1] != src[ip + 1]
+            || src[ref_u + 2] != src[ip + 2]
+            || src[ref_u + 3] != src[ip + 3]
+        {
+            ip += 1
+            continue
+        }
+
+        // Extend match backward toward anchor while keeping offset constant.
+        while ip > anchor && ref_u > 0 && src[ip - 1] == src[ref_u - 1] {
+            ip -= 1
+            ref_u -= 1
+        }
+
+        // Emit literal length + literals.
+        let lit_len = ip - anchor
+        let token_pos = out.len()
+        out.push(0)
+        let token: u8 = if lit_len >= 15 {
+            lz4_push_len_ext(mut out, lit_len - 15)
+            0xf0
+        } else {
+            (lit_len << 4).to_u8()
+        }
+        for i in anchor..ip { out.push(src[i]) }
+
+        // Emit 16-bit little-endian match offset.
+        let offset = ip - ref_u
+        out.push((offset & 0xff).to_u8())
+        out.push(((offset >> 8) & 0xff).to_u8())
+
+        // Extend match forward up to match_limit.
+        let match_len = LZ4_MINMATCH
+        while ip + match_len < match_limit && src[ref_u + match_len] == src[ip + match_len] {
+            match_len += 1
+        }
+        let ml_code = match_len - LZ4_MINMATCH
+        if ml_code >= 15 {
+            token |= 0x0f
+            lz4_push_len_ext(mut out, ml_code - 15)
+        } else {
+            token |= ml_code.to_u8()
+        }
+        out[token_pos] = token
+
+        ip += match_len
+        anchor = ip
+        if ip <= mf_limit {
+            table[lz4_hash4(src, ip - 2)] = (ip - 2).to_i64()
+            table[lz4_hash4(src, ip - 1)] = (ip - 1).to_i64()
+        }
+    }
+
+    // Trailing literals (low nibble MUST be 0).
+    let last_lit = src_len - anchor
+    if last_lit >= 15 {
+        out.push(0xf0)
+        lz4_push_len_ext(mut out, last_lit - 15)
+    } else {
+        out.push((last_lit << 4).to_u8())
+    }
+    for i in anchor..src_len { out.push(src[i]) }
+    out
+}
+
+/// Strict standard LZ4 block decompressor mirroring `firmware/main/frame.c`.
+pub fn lz4_decompress_block(src: [u8], expected_len: u64) -> Vec<u8> fails { PixelError } {
+    if expected_len == 0 && src.len() == 0 { return [] }
+    let dst = Vec.zeroed_u8(expected_len)
+    let ip: u64 = 0
+    let op: u64 = 0
+    let iend = src.len()
+    while ip < iend {
+        let token = src[ip]
+        ip += 1
+        let lit_len: u64 = (token >> 4).to_u64()
+        if lit_len == 15 {
+            loop {
+                if ip >= iend { fail .Lz4Corrupt }
+                let s = src[ip]
+                ip += 1
+                lit_len += s.to_u64()
+                if s != 255 { break }
+            }
+        }
+        if lit_len > iend - ip || lit_len > expected_len - op { fail .Lz4Corrupt }
+        for i in 0..lit_len {
+            dst[op + i] = src[ip + i]
+        }
+        ip += lit_len
+        op += lit_len
+        if ip == iend {
+            if (token & 0x0f) != 0 { fail .Lz4Corrupt }
+            break
+        }
+        if iend - ip < 2 { fail .Lz4Corrupt }
+        let offset: u64 = src[ip].to_u64() | (src[ip + 1].to_u64() << 8)
+        ip += 2
+        if offset == 0 || offset > op { fail .Lz4Corrupt }
+        let match_len: u64 = (token & 0x0f).to_u64() + 4
+        if (token & 0x0f) == 15 {
+            loop {
+                if ip >= iend { fail .Lz4Corrupt }
+                let s = src[ip]
+                ip += 1
+                match_len += s.to_u64()
+                if s != 255 { break }
+            }
+        }
+        if match_len > expected_len - op { fail .Lz4Corrupt }
+        let mpos = op - offset
+        for i in 0..match_len {
+            dst[op + i] = dst[mpos + i]
+        }
+        op += match_len
+    }
+    if op != expected_len { fail .Lz4Corrupt }
+    dst
+}
+
+/// Compute the even-X-aligned dirty bounding rectangle between two RGB565-BE framebuffers.
+pub fn compute_dirty_rect(prev: [u8], next: [u8], w: u32, h: u32) -> Option<DirtyRect> {
+    let expected = w.to_u64() * h.to_u64() * 2
+    if prev.len() != expected || next.len() != expected {
+        return .Some(DirtyRect { x: 0, y: 0, w, h })
+    }
+    let min_x = w
+    let min_y = h
+    let max_x: u32 = 0
+    let max_y: u32 = 0
+    let wu = w.to_u64()
+    for y in 0..h {
+        let row_off = y.to_u64() * wu * 2
+        for x in 0..w {
+            let off = row_off + x.to_u64() * 2
+            if prev[off] != next[off] || prev[off + 1] != next[off + 1] {
+                if x < min_x { min_x = x }
+                if y < min_y { min_y = y }
+                if x + 1 > max_x { max_x = x + 1 }
+                if y + 1 > max_y { max_y = y + 1 }
+            }
+        }
+    }
+    if min_x >= max_x { return .None }
+    let x0 = min_x & ~1u32
+    let x1_raw = (max_x + 1) & ~1u32
+    let x1 = if x1_raw > w { w } else { x1_raw }
+    .Some(DirtyRect { x: x0, y: min_y, w: x1 - x0, h: max_y - min_y })
+}
+
+/// Encode a single sub-rectangle of `fb` choosing LZ4 when smaller than RAW.
+pub fn encode_rect(fb: Framebuffer, rect: DirtyRect, rev_lo: u16) -> EncodedStrip {
+    let raw_len = rect.w.to_u64() * rect.h.to_u64() * 2
+    let raw = Vec.zeroed_u8(raw_len)
+    let row_bytes = rect.w.to_u64() * 2
+    let fb_stride = fb.w.to_u64() * 2
+    for row in 0..rect.h {
+        let src_off = (rect.y + row).to_u64() * fb_stride + rect.x.to_u64() * 2
+        let dst_off = row.to_u64() * row_bytes
+        for i in 0..row_bytes {
+            raw[dst_off + i] = fb.pixels[src_off + i]
+        }
+    }
+    let raw_view = raw.view_of()
+    let comp = lz4_compress_block(raw_view)
+    if comp.len() < raw_len {
+        EncodedStrip {
+            x: rect.x.to_u16(),
+            y: rect.y.to_u16(),
+            w: rect.w.to_u16(),
+            h: rect.h.to_u16(),
+            rev_lo,
+            codec: .Lz4,
+            data: move comp,
+        }
+    } else {
+        EncodedStrip {
+            x: rect.x.to_u16(),
+            y: rect.y.to_u16(),
+            w: rect.w.to_u16(),
+            h: rect.h.to_u16(),
+            rev_lo,
+            codec: .Raw,
+            data: move raw,
+        }
+    }
+}
+
+/// Split `fb` into horizontal strips of at most `strip_h` rows (0 = single full-frame strip).
+pub fn encode_strips(fb: Framebuffer, rev_lo: u16, strip_h: u32) -> Vec<EncodedStrip> {
+    if fb.w == 0 || fb.h == 0 { return [] }
+    let sh = if strip_h == 0 || strip_h > fb.h { fb.h } else { strip_h }
+    let strips: Vec<EncodedStrip> = []
+    let y: u32 = 0
+    while y < fb.h {
+        let h = if y + sh > fb.h { fb.h - y } else { sh }
+        strips.push(encode_rect(fb, DirtyRect { x: 0, y, w: fb.w, h }, rev_lo))
+        y += h
+    }
+    strips
+}
+
+/// Diff `prev` vs `next` and encode only the even-aligned dirty rectangle in horizontal strips.
+pub fn encode_dirty_strips(
+    prev: Framebuffer,
+    next: Framebuffer,
+    rev_lo: u16,
+    strip_h: u32,
+) -> Vec<EncodedStrip> {
+    if next.w == 0 || next.h == 0 { return [] }
+    let dirty_opt: Option<DirtyRect> = if prev.w != next.w || prev.h != next.h {
+        .Some(DirtyRect { x: 0, y: 0, w: next.w, h: next.h })
+    } else {
+        compute_dirty_rect(prev.pixels.view_of(), next.pixels.view_of(), next.w, next.h)
+    }
+    let .Some(dirty) = dirty_opt else { return [] }
+    let sh = if strip_h == 0 || strip_h > dirty.h { dirty.h } else { strip_h }
+    let strips: Vec<EncodedStrip> = []
+    let dy: u32 = 0
+    while dy < dirty.h {
+        let h = if dy + sh > dirty.h { dirty.h - dy } else { sh }
+        strips.push(encode_rect(
+            next,
+            DirtyRect { x: dirty.x, y: dirty.y + dy, w: dirty.w, h },
+            rev_lo,
+        ))
+        dy += h
+    }
+    strips
+}
+
+/// Serialize an `EncodedStrip` into the exact 11-byte header + payload of Lark v2 `MSG_FRAME`.
+pub fn encode_frame_payload(strip: EncodedStrip) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(11 + strip.data.len())
+    out.push_u16_le(strip.x)
+    out.push_u16_le(strip.y)
+    out.push_u16_le(strip.w)
+    out.push_u16_le(strip.h)
+    out.push_u16_le(strip.rev_lo)
+    out.push(strip.codec.code())
+    out.append_copy(strip.data)
+    out
+}

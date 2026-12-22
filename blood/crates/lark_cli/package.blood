@@ -1,0 +1,10 @@
+Package {
+    name: "lark_cli"
+    entry: "lark_cli.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "lark_proto", source: .Path { path: "../lark_proto" }, caps: [] }
+    ]
+}

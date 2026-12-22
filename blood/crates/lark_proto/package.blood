@@ -1,0 +1,10 @@
+Package {
+    name: "lark_proto"
+    caps: []
+    deps: [
+        Dep { name: "lz4", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+}

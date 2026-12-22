@@ -1,0 +1,444 @@
+namespace lark_db
+
+pub const DB_VERSION: u64 = 1
+pub const DEFAULT_TERMINAL_VOLUME: i64 = 55
+
+pub const SCHEMA_TABLES: [str; 8] = [
+    "companions",
+    "terminals",
+    "terminal_prefs",
+    "sessions",
+    "messages",
+    "memory",
+    "timers",
+    "meta",
+]
+
+priv const SCHEMA_STATEMENTS: [str; 9] = [
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS companions (id TEXT PRIMARY KEY, name TEXT NOT NULL, configured INTEGER NOT NULL DEFAULT 0, personality TEXT NOT NULL DEFAULT '', voice TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, dc_account_id INTEGER NOT NULL DEFAULT 0, form TEXT NOT NULL DEFAULT '', portrait_id TEXT NOT NULL DEFAULT '', identity_version INTEGER NOT NULL DEFAULT 0, identity_synced INTEGER NOT NULL DEFAULT 0, owner_name TEXT NOT NULL DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS terminals (id TEXT PRIMARY KEY, kind TEXT NOT NULL, companion_id TEXT REFERENCES companions(id) ON DELETE SET NULL, ip TEXT NOT NULL DEFAULT '', port INTEGER NOT NULL DEFAULT 0, last_seen INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS terminal_prefs (terminal_id TEXT PRIMARY KEY, volume INTEGER NOT NULL DEFAULT 55)",
+    "CREATE TABLE IF NOT EXISTS sessions (companion_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, updated_at INTEGER NOT NULL, contract_hash TEXT NOT NULL DEFAULT '', context_after_ms INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, companion_id TEXT NOT NULL, role TEXT NOT NULL, sender TEXT NOT NULL, text TEXT NOT NULL, source TEXT NOT NULL, card_title TEXT NOT NULL DEFAULT '', ts_ms INTEGER NOT NULL, channel TEXT NOT NULL DEFAULT '', peer TEXT NOT NULL DEFAULT '')",
+    "CREATE INDEX IF NOT EXISTS messages_companion_ts_id ON messages (companion_id, ts_ms, id)",
+    "CREATE TABLE IF NOT EXISTS memory (scope TEXT NOT NULL, key TEXT NOT NULL, value_json TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL, updated_by TEXT NOT NULL DEFAULT '', PRIMARY KEY (scope, key))",
+    "CREATE TABLE IF NOT EXISTS timers (id TEXT PRIMARY KEY, companion_id TEXT NOT NULL, label TEXT NOT NULL, say TEXT NOT NULL, chime TEXT NOT NULL, wake_agent INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, fire_at TEXT NOT NULL, notes_json TEXT NOT NULL DEFAULT '[]', recur TEXT NOT NULL DEFAULT '')",
+]
+
+@derive(std.Eq, std.Show)
+pub enum DbError {
+    Sql { msg: str },
+    VersionConflict { scope: str, key: str, expected: i64, actual: i64 },
+    SizeExceeded { max_bytes: u64 },
+    InvalidJson { msg: str },
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Companion {
+    pub id: str,
+    pub name: str,
+    pub configured: bool = false,
+    pub personality: str = "",
+    pub voice: str = "",
+    pub updated_at: i64 = 0,
+    pub dc_account_id: i64 = 0,
+    pub form: str = "",
+    pub portrait_id: str = "",
+    pub identity_version: i64 = 0,
+    pub identity_synced: bool = false,
+    pub owner_name: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct CompanionUpsert {
+    pub id: str,
+    pub name: str,
+    pub configured: bool = false,
+    pub personality: str = "",
+    pub voice: str = "",
+    pub updated_at: Option<i64> = .None,
+    pub dc_account_id: i64 = 0,
+    pub form: str = "",
+    pub portrait_id: str = "",
+    pub identity_version: i64 = 0,
+    pub identity_synced: bool = false,
+    pub owner_name: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct CompanionPatch {
+    pub name: Option<str> = .None,
+    pub configured: Option<bool> = .None,
+    pub personality: Option<str> = .None,
+    pub voice: Option<str> = .None,
+    pub updated_at: Option<i64> = .None,
+    pub dc_account_id: Option<i64> = .None,
+    pub form: Option<str> = .None,
+    pub portrait_id: Option<str> = .None,
+    pub identity_version: Option<i64> = .None,
+    pub identity_synced: Option<bool> = .None,
+    pub owner_name: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Terminal {
+    pub id: str,
+    pub kind: str,
+    pub companion_id: Option<str> = .None,
+    pub ip: str = "",
+    pub port: i64 = 0,
+    pub last_seen: i64 = 0,
+    pub created_at: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TerminalWithVolume {
+    pub id: str,
+    pub kind: str,
+    pub companion_id: Option<str> = .None,
+    pub ip: str = "",
+    pub port: i64 = 0,
+    pub last_seen: i64 = 0,
+    pub created_at: str = "",
+    pub volume: i64 = DEFAULT_TERMINAL_VOLUME,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SessionRow {
+    pub companion_id: str,
+    pub session_id: str,
+    pub updated_at: i64 = 0,
+    pub contract_hash: str = "",
+    pub context_after_ms: i64 = 0,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Message {
+    pub id: str,
+    pub companion_id: str,
+    pub role: str,
+    pub sender: str,
+    pub text: str,
+    pub source: str,
+    pub channel: str = "",
+    pub card_title: str = "",
+    pub ts_ms: i64 = 0,
+    pub peer: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MessageCursor {
+    pub before_ts: i64,
+    pub before_id: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct MessageQuery {
+    pub companion_id: str,
+    pub limit: i64 = 10,
+    pub cursor: Option<MessageCursor> = .None,
+    pub channel: Option<str> = .None,
+    pub sender: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MessagePage {
+    pub messages: Vec<Message>,
+    pub has_more: bool,
+    pub next_cursor: Option<MessageCursor> = .None,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RemoteHistoryChannel {
+    All,
+    InPerson,
+    DeltaChat,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RemoteHistoryQuery {
+    pub companion_id: str,
+    pub channel: RemoteHistoryChannel = .All,
+    pub contact: str = "",
+    pub q: str = "",
+    pub limit: i64 = 20,
+    pub cursor: Option<MessageCursor> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MemoryRow {
+    pub scope: str,
+    pub key: str,
+    pub value_json: str,
+    pub version: i64,
+    pub updated_at: i64,
+    pub updated_by: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct MemoryPut {
+    pub scope: str,
+    pub key: str,
+    pub value_json: str,
+    pub expected_version: Option<i64> = .None,
+    pub updated_at: Option<i64> = .None,
+    pub updated_by: str = "",
+}
+
+@derive(std.Eq, std.Show)
+pub struct MemoryAppend {
+    pub scope: str,
+    pub key: str,
+    pub value_json: str,
+    pub expected_version: Option<i64> = .None,
+    pub updated_at: Option<i64> = .None,
+    pub updated_by: str = "",
+    pub max_bytes: Option<u64> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct MemoryRemove {
+    pub scope: str,
+    pub key: str,
+    pub value_json: str,
+    pub expected_version: Option<i64> = .None,
+    pub updated_at: Option<i64> = .None,
+    pub updated_by: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RemoveMemoryResult {
+    pub row: Option<MemoryRow>,
+    pub removed: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TimerRow {
+    pub id: str,
+    pub companion_id: str,
+    pub label: str,
+    pub say: str,
+    pub chime: str,
+    pub wake_agent: bool = false,
+    pub created_at: str,
+    pub fire_at: str,
+    pub notes: Vec<str> = [],
+    pub r#recur: str = "",
+}
+
+/// Escapes SQL LIKE wildcards (`\`, `%`, `_`) for use with `ESCAPE '\'`.
+pub fn escape_like(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '\\' || b == '%' || b == '_' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+/// Typed pure-Blood handle to the Lark household database.
+pub linear struct LarkDb {
+    pub path: str,
+    priv db: bsqlite.Database,
+}
+
+priv fn sql_err(e: bsqlite.Error, ctx: str) -> DbError {
+    let tag = std.text.show(e)
+    DbError.Sql { msg: "${ctx}: ${tag}" }
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000i64
+}
+
+priv fn db_exec(mut ldb: LarkDb, sql: str) needs { std.sys.Fs } fails { DbError } {
+    match (try ldb.db.exec(sql)) {
+        .Ok(_) => (),
+        .Err(e) => fail sql_err(e, sql),
+    }
+}
+
+priv fn db_exec_params(mut ldb: LarkDb, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { DbError } {
+    match (try ldb.db.exec_params(sql, params)) {
+        .Ok(n) => n,
+        .Err(e) => fail sql_err(e, sql),
+    }
+}
+
+priv fn db_query(mut ldb: LarkDb, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } {
+    match (try ldb.db.query(sql)) {
+        .Ok(r) => r,
+        .Err(e) => fail sql_err(e, sql),
+    }
+}
+
+priv fn db_query_params(mut ldb: LarkDb, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } {
+    match (try ldb.db.query_params(sql, params)) {
+        .Ok(r) => r,
+        .Err(e) => fail sql_err(e, sql),
+    }
+}
+
+priv fn db_returning(mut ldb: LarkDb, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } {
+    match (try ldb.db.returning(sql)) {
+        .Ok(r) => r,
+        .Err(e) => fail sql_err(e, sql),
+    }
+}
+
+priv fn db_returning_params(mut ldb: LarkDb, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } {
+    match (try ldb.db.returning_params(sql, params)) {
+        .Ok(r) => r,
+        .Err(e) => fail sql_err(e, sql),
+    }
+}
+
+priv fn val_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn val_opt_text(s: Option<str>) -> bsqlite.OwnedVal {
+    match s {
+        .Some(v) => val_text(v),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn col_str(row: bsqlite.OutRow, idx: u64) -> str {
+    if idx >= row.vals.len() { return "" }
+    match row.vals[idx] {
+        .Text(b) => std.text.from_utf8_slice(b.view_of()) ?? "",
+        .Int(n) => {
+            let s: str = ""
+            std.text.push_i64(mut s, n)
+            s
+        }
+        .Real(f) => std.text.show(f),
+        .Blob(b) => std.text.from_utf8_slice(b.view_of()) ?? "",
+        .Null => "",
+    }
+}
+
+priv fn col_opt_str(row: bsqlite.OutRow, idx: u64) -> Option<str> {
+    if idx >= row.vals.len() { return .None }
+    if row.vals[idx] is .Null { return .None }
+    .Some(col_str(row, idx))
+}
+
+priv fn col_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
+    if idx >= row.vals.len() { return 0i64 }
+    match row.vals[idx] {
+        .Int(n) => n,
+        .Real(f) => f.to_i64(),
+        .Text(b) => {
+            let s = std.text.from_utf8_slice(b.view_of()) ?? ""
+            try { std.num.parse_i64(s)? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+        }
+        _ => 0i64,
+    }
+}
+
+priv fn col_bool(row: bsqlite.OutRow, idx: u64) -> bool {
+    col_i64(row, idx) != 0i64
+}
+
+priv fn ensure_column(mut ldb: LarkDb, table: str, column: str, definition: str) needs { std.sys.Fs } fails { DbError } {
+    let rows = db_returning(mut ldb, "PRAGMA table_info(${table})")?
+    for row in rows.rows {
+        if col_str(row, 1u64) == column {
+            return ()
+        }
+    }
+    db_exec(mut ldb, "ALTER TABLE ${table} ADD COLUMN ${column} ${definition}")?
+}
+
+priv fn init_schema(mut ldb: LarkDb, is_file: bool) needs { std.sys.Fs } fails { DbError } {
+    if is_file {
+        db_exec(mut ldb, "PRAGMA journal_mode = WAL")?
+        db_exec(mut ldb, "PRAGMA synchronous = NORMAL")?
+        db_exec(mut ldb, "PRAGMA busy_timeout = 5000")?
+    }
+    db_exec(mut ldb, "PRAGMA foreign_keys = ON")?
+    for stmt in SCHEMA_STATEMENTS {
+        db_exec(mut ldb, stmt)?
+    }
+    ensure_column(mut ldb, "memory", "updated_by", "TEXT NOT NULL DEFAULT ''")?
+    ensure_column(mut ldb, "companions", "owner_name", "TEXT NOT NULL DEFAULT ''")?
+    ensure_column(mut ldb, "messages", "channel", "TEXT NOT NULL DEFAULT ''")?
+    ensure_column(mut ldb, "messages", "peer", "TEXT NOT NULL DEFAULT ''")?
+    ensure_column(mut ldb, "timers", "recur", "TEXT NOT NULL DEFAULT ''")?
+}
+
+/// Opens (or creates) a file-backed Lark database with WAL mode, foreign keys,
+/// schema initialization, and idempotent column migrations.
+pub fn LarkDb.open(path: str) -> LarkDb needs { std.sys.Fs } fails { DbError } {
+    let raw = match (try bsqlite.Database.open_rw(path)) {
+        .Ok(d) => d,
+        .Err(e) => fail sql_err(e, "open_rw"),
+    }
+    let ldb = LarkDb { path: path.clone(), db: move raw }
+    let res = try init_schema(mut ldb, true)
+    match res {
+        .Ok(_) => ldb,
+        .Err(e) => {
+            LarkDb.close(move ldb)
+            fail e
+        }
+    }
+}
+
+/// Opens an in-memory Lark database with foreign keys and full schema initialized.
+pub fn LarkDb.open_memory() -> LarkDb needs { std.sys.Fs } fails { DbError } {
+    let raw = match (try bsqlite.Database.open_memory_rw()) {
+        .Ok(d) => d,
+        .Err(e) => fail sql_err(e, "open_memory_rw"),
+    }
+    let ldb = LarkDb { path: ":memory:", db: move raw }
+    let res = try init_schema(mut ldb, false)
+    match res {
+        .Ok(_) => ldb,
+        .Err(e) => {
+            LarkDb.close(move ldb)
+            fail e
+        }
+    }
+}
+
+/// Closes the underlying database handle.
+pub fn LarkDb.close(move ldb: LarkDb) needs { std.sys.Fs } {
+    let LarkDb { db, .. } = move ldb
+    bsqlite.Database.close(move db)
+}
+
+/// Runs `body` inside an immediate SQLite transaction (`BEGIN IMMEDIATE` / `COMMIT`),
+/// rolling back on error.
+pub fn LarkDb.transaction<T>(
+    mut ldb: LarkDb,
+    body: |mut LarkDb| -> T from { body } fails E,
+) -> T needs { std.sys.Fs } fails { DbError, E } {
+    db_exec(mut ldb, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed && ldb.db.is_in_transaction() {
+            let _ = try ldb.db.exec("ROLLBACK")
+        }
+    }
+    let val = body(mut ldb)?
+    db_exec(mut ldb, "COMMIT")?
+    committed = true
+    val
+}
+
+/// Executes a raw SQL query or PRAGMA (primarily for schema introspection and diagnostics).
+pub fn LarkDb.query_raw(mut ldb: LarkDb, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { DbError } {
+    db_returning(mut ldb, sql)?
+}
+
+/// Executes a raw SQL statement.
+pub fn LarkDb.exec_raw(mut ldb: LarkDb, sql: str) needs { std.sys.Fs } fails { DbError } {
+    db_exec(mut ldb, sql)?
+}

@@ -1,0 +1,684 @@
+/// Unit and loopback HTTP integration tests for `lark_cli`.
+namespace lark_cli
+
+// ---- Helpers --------------------------------------------------------------
+
+priv fn make_esp_image(ver: str) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(96)
+    for _i in 0u64..96 {
+        buf.push(0u8)
+    }
+    buf[0] = 0xe9
+    buf[32] = 0x32
+    buf[33] = 0x54
+    buf[34] = 0xcd
+    buf[35] = 0xab
+    let vb: [u8] = ver
+    let n: u64 = if vb.len() < 32 { vb.len() } else { 32 }
+    for i in 0u64..n {
+        buf[48 + i] = vb[i]
+    }
+    buf
+}
+
+priv fn make_sample_tui_state() -> TuiState {
+    let s: TuiState = TuiState.new("http://127.0.0.1:8765")
+    let summary: StatusSummary = StatusSummary {
+        health: HealthInfo {
+            ok: true,
+            opencode: true,
+            stt: true,
+            tts: true,
+            deltachat: true,
+            smart_turn: true,
+            models: [
+                ModelHealth { name: "stt", state: "ready" },
+                ModelHealth { name: "tts", state: "ready" },
+            ],
+        },
+        companions: [
+            CompanionInfo {
+                id: "cake",
+                name: "Cake",
+                owner_name: "Alice",
+                voice: "juniper",
+                online: true,
+                live_state: "idle",
+            },
+            CompanionInfo {
+                id: "mint",
+                name: "Mint",
+                owner_name: "Bob",
+                voice: "imogen",
+                online: false,
+                live_state: "offline",
+            },
+        ],
+        terminals: [
+            TerminalInfo {
+                id: "vocat-33d8",
+                companion_id: "cake",
+                online: true,
+                ip: "192.168.8.120",
+                firmware: "0.29.0",
+                board: "esp-vocat",
+                volume: 70,
+                battery_pct: 94,
+                charging: false,
+                rssi: -52,
+                has_rssi: true,
+                temp_c_tenths: 225,
+                has_temp: true,
+            },
+        ],
+        library: LibraryInfo {
+            dir: "/data/library",
+            packs: [
+                LibraryPackInfo { name: "simple", state: "installed", installed_bytes: 563_585_024, has_installed_bytes: true },
+            ],
+        },
+        models: .Some(ModelsInfo {
+            primary: "opencode-go/deepseek-v4.1-flash-fast#max",
+            fallback: "opencode-go/claude-haiku-5-5",
+            deep: "google-ai-plan/gemini-4-hydrogen#high",
+            override_primary: true,
+        }),
+    }
+    s.apply_status(move summary)
+    s.apply_memories(move [
+        MemoryItem {
+            scope: "shared",
+            key: "groceries",
+            value: "milk, eggs, sourdough",
+            version: 2,
+            updated_by: "Mom",
+        },
+        MemoryItem {
+            scope: "companion:cake",
+            key: "favorite_book",
+            value: "Warriors",
+            version: 1,
+            updated_by: "Alice",
+        },
+    ])
+    s.apply_timers(move [
+        TimerItem {
+            id: "tm-1",
+            companion_id: "cake",
+            label: "Pasta",
+            fire_at: "2026-12-22T22:00:00Z",
+            remaining_seconds: 185,
+            has_remaining: true,
+        },
+    ])
+    s
+}
+
+// ---- Config & token tests -------------------------------------------------
+
+test "parse_env_file_token handles quotes, export, comments, and CRLF" {
+    assert parse_env_file_token("LARK_HOST=0.0.0.0\nLARK_TOKEN='abc123'\nLARK_PORT=8765\n") == "abc123"
+    assert parse_env_file_token("# LARK_TOKEN=ignored\r\nexport LARK_TOKEN=\"quoted-tok\"\r\n") == "quoted-tok"
+    assert parse_env_file_token("  LARK_TOKEN=bare-value  \n") == "bare-value"
+    assert parse_env_file_token("LARK_HOST=127.0.0.1\n# no token here\n") == ""
+    assert parse_env_file_token("") == ""
+}
+
+test "env_file_token reads lark.env and tolerates missing file" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/cfg")
+        assert env_file_token() == ""
+        std.sys.Fs.make_dir_all("/cfg/lark")?
+        std.sys.write_text("/cfg/lark/lark.env", "# household config\nLARK_TOKEN='env-secret-42'\n")?
+        assert env_file_token() == "env-secret-42"
+    }
+}
+
+test "resolve_token prefers env var, then data token file, then lark.env" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/root/cfg")
+        std.sys.Env.Test.set("LARK_DATA_DIR", "/root/data")
+        std.sys.Fs.make_dir_all("/root/cfg/lark")?
+        std.sys.Fs.make_dir_all("/root/data")?
+        std.sys.write_text("/root/cfg/lark/lark.env", "LARK_TOKEN=from-env-file\n")?
+
+        assert resolve_token() == "from-env-file"
+
+        std.sys.write_text("/root/data/token", "from-data-file\n")?
+        assert resolve_token() == "from-data-file"
+
+        std.sys.Env.Test.set("LARK_TOKEN", "from-process-env")
+        assert resolve_token() == "from-process-env"
+    }
+}
+
+test "resolve_base_url honors LARK_URL, strips trailing slashes, and defaults to loopback" {
+    provide { std.sys.Env.Test } {
+        assert resolve_base_url() == "http://127.0.0.1:8765"
+        std.sys.Env.Test.set("LARK_HOST", "127.0.0.1")
+        std.sys.Env.Test.set("LARK_PORT", "9999")
+        assert resolve_base_url() == "http://127.0.0.1:9999"
+        std.sys.Env.Test.set("LARK_URL", "http://127.0.0.1:8765///")
+        assert resolve_base_url() == "http://127.0.0.1:8765"
+    }
+}
+
+test "human_bytes formats binary byte units" {
+    assert human_bytes(0) == "0 B"
+    assert human_bytes(512) == "512 B"
+    assert human_bytes(1536) == "1.5 KiB"
+    assert human_bytes(563_585_024) == "537 MiB"
+    assert human_bytes(34_794_643_456) == "32 GiB"
+}
+
+// ---- ESP-IDF binary header & OTA tests ------------------------------------
+
+test "esp_image_version parses valid headers and rejects bad magic or non-ASCII" {
+    let valid: Vec<u8> = make_esp_image("0.27.0")
+    assert esp_image_version(valid.view_of())? == "0.27.0"
+
+    let full32: Vec<u8> = make_esp_image("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert esp_image_version(full32.view_of())? == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    let too_short: Vec<u8> = Vec.with_capacity<u8>(79)
+    for _i in 0u64..79 { too_short.push(0u8) }
+    let short_err: bool = match (try esp_image_version(too_short.view_of())) {
+        .Err(CliError.Firmware { msg }) => msg.contains("descriptor"),
+        _ => false,
+    }
+    assert short_err
+
+    let bad_img: Vec<u8> = make_esp_image("0.27.0")
+    bad_img[0] = 0x00
+    let bad_img_err: bool = match (try esp_image_version(bad_img.view_of())) {
+        .Err(CliError.Firmware { msg }) => msg.contains("descriptor"),
+        _ => false,
+    }
+    assert bad_img_err
+
+    let bad_desc: Vec<u8> = make_esp_image("0.27.0")
+    bad_desc[32] = 0x00
+    let bad_desc_err: bool = match (try esp_image_version(bad_desc.view_of())) {
+        .Err(CliError.Firmware { msg }) => msg.contains("descriptor"),
+        _ => false,
+    }
+    assert bad_desc_err
+
+    let empty_ver: Vec<u8> = make_esp_image("")
+    let empty_err: bool = match (try esp_image_version(empty_ver.view_of())) {
+        .Err(CliError.Firmware { msg }) => msg.contains("invalid firmware version"),
+        _ => false,
+    }
+    assert empty_err
+
+    let ctrl_ver: Vec<u8> = make_esp_image("0.27.0")
+    ctrl_ver[52] = 0x01
+    let ctrl_err: bool = match (try esp_image_version(ctrl_ver.view_of())) {
+        .Err(CliError.Firmware { msg }) => msg.contains("invalid firmware version"),
+        _ => false,
+    }
+    assert ctrl_err
+}
+
+test "ota_confirmed requires matching board, version, connection, cleared pending flag, and flipped slot" {
+    let ok: DeviceOtaStatus = DeviceOtaStatus {
+        board: "esp-vocat",
+        firmware: "0.28.0",
+        running_partition: "ota_1",
+        connected: true,
+        ota_pending: false,
+    }
+    assert ota_confirmed(ok, "esp-vocat", "ota_0", "0.28.0")
+    assert !ota_confirmed(ok, "esp-vocat", "ota_1", "0.28.0")
+    assert !ota_confirmed(DeviceOtaStatus { ota_pending: true, ..ok.clone() }, "esp-vocat", "ota_0", "0.28.0")
+    assert !ota_confirmed(DeviceOtaStatus { connected: false, ..ok.clone() }, "esp-vocat", "ota_0", "0.28.0")
+    assert !ota_confirmed(DeviceOtaStatus { running_partition: "factory", ..ok.clone() }, "esp-vocat", "ota_0", "0.28.0")
+    assert !ota_confirmed(DeviceOtaStatus { board: "esp-box-3", ..ok.clone() }, "esp-vocat", "ota_0", "0.28.0")
+    assert !ota_confirmed(DeviceOtaStatus { firmware: "0.27.0", ..ok }, "esp-vocat", "ota_0", "0.28.0")
+}
+
+// ---- CLI arg parsing & formatting tests -----------------------------------
+
+test "parse_cli_args parses every operator subcommand" {
+    assert parse_cli_args(["status"])? == CliCommand.Status
+    assert parse_cli_args(["companions"])? == CliCommand.Companions
+    assert parse_cli_args(["tui"])? == CliCommand.Tui
+    assert parse_cli_args(["--help"])? == CliCommand.Help
+    assert parse_cli_args(["-h"])? == CliCommand.Help
+    assert parse_cli_args([])? == CliCommand.Help
+
+    assert parse_cli_args(["say", "cake", "hello", "world"])?
+        == CliCommand.Say { companion: "cake", text: "hello world" }
+    assert parse_cli_args(["ask", "mint", "tell", "me", "a", "joke"])?
+        == CliCommand.Ask { companion: "mint", text: "tell me a joke" }
+    assert parse_cli_args(["intercom", "all", "dinner", "time"])?
+        == CliCommand.Intercom { to: "all", text: "dinner time" }
+
+    assert parse_cli_args(["memory"])? == CliCommand.MemoryList { companion: "" }
+    assert parse_cli_args(["memory", "list", "cake"])? == CliCommand.MemoryList { companion: "cake" }
+    assert parse_cli_args(["memory", "set", "shared", "wifi", "guest", "pass"])?
+        == CliCommand.MemoryPut { scope: "shared", key: "wifi", value: "guest pass", op: "set" }
+    assert parse_cli_args(["memory", "append", "shared", "groceries", "oats"])?
+        == CliCommand.MemoryPut { scope: "shared", key: "groceries", value: "oats", op: "append" }
+    assert parse_cli_args(["memory", "remove", "shared", "groceries", "milk"])?
+        == CliCommand.MemoryPut { scope: "shared", key: "groceries", value: "milk", op: "remove" }
+    assert parse_cli_args(["memory", "delete", "shared", "wifi"])?
+        == CliCommand.MemoryDelete { scope: "shared", key: "wifi" }
+
+    assert parse_cli_args(["timers"])? == CliCommand.TimersList { companion: "" }
+    assert parse_cli_args(["timers", "add", "cake", "300", "tea", "ready"])?
+        == CliCommand.TimersAdd { companion: "cake", seconds: 300, label: "tea ready" }
+    assert parse_cli_args(["timers", "cancel", "cake", "tm-9"])?
+        == CliCommand.TimersCancel { companion: "cake", id: "tm-9" }
+
+    assert parse_cli_args(["models"])? == CliCommand.ModelsGet
+    assert parse_cli_args(["models", "set", "primary", "provider/model"])?
+        == CliCommand.ModelsSet { primary: .Some("provider/model"), fallback: .None, deep: .None, reset: false }
+    assert parse_cli_args(["models", "set", "--fallback", "fb/1", "--deep", "dp/2"])?
+        == CliCommand.ModelsSet { primary: .None, fallback: .Some("fb/1"), deep: .Some("dp/2"), reset: false }
+    assert parse_cli_args(["models", "reset"])?
+        == CliCommand.ModelsSet { primary: .None, fallback: .None, deep: .None, reset: true }
+
+    assert parse_cli_args(["owner", "cake", "Alice", "K"])?
+        == CliCommand.Owner { companion: "cake", name: "Alice K" }
+    assert parse_cli_args(["voice", "cake", "juniper"])?
+        == CliCommand.Voice { companion: "cake", voice: "juniper" }
+    assert parse_cli_args(["volume", "vocat-33d8", "75"])?
+        == CliCommand.Volume { terminal: "vocat-33d8", level: 75 }
+    assert parse_cli_args(["library", "search", "--source", "simple", "--limit", "5", "mars", "rovers"])?
+        == CliCommand.LibrarySearch { query: "mars rovers", source: "simple", limit: 5 }
+}
+
+test "parse_cli_args rejects invalid commands and out-of-range arguments" {
+    assert (try parse_cli_args(["unknown-cmd"])) is .Err(_)
+    assert (try parse_cli_args(["volume", "vocat-33d8", "101"])) is .Err(_)
+    assert (try parse_cli_args(["timers", "add", "cake", "0"])) is .Err(_)
+    assert (try parse_cli_args(["say", "cake"])) is .Err(_)
+    assert (try parse_cli_args(["models", "set"])) is .Err(_)
+}
+
+test "format_status matches expected operator sections" {
+    let st: TuiState = make_sample_tui_state()
+    let summary: StatusSummary = StatusSummary {
+        health: st.health,
+        companions: st.companions,
+        terminals: st.terminals,
+        library: LibraryInfo {
+            dir: "/data/library",
+            packs: [LibraryPackInfo { name: "simple", state: "installed", installed_bytes: 563_585_024, has_installed_bytes: true }],
+        },
+        models: .Some(st.models),
+    }
+    let text: str = format_status(summary)
+    assert text.contains("Server: ok=true opencode=true stt=true tts=true deltachat=true")
+    assert text.contains("Models: stt=ready tts=ready")
+    assert text.contains("Library (/data/library):")
+    assert text.contains("  simple installed 537 MiB")
+    assert text.contains("Companions (2):")
+    assert text.contains("cake\tCake\towner=Alice\tonline=true\tdormant=false")
+    assert text.contains("Terminals (1):")
+    assert text.contains("vocat-33d8\tcompanion=cake\tonline=true\tip=192.168.8.120\tfw=0.29.0")
+}
+
+// ---- TUI state, key handling & headless pkg/tui render tests --------------
+
+test "handle_tui_key navigates tabs, companions, input mode, and commands" {
+    let state: TuiState = make_sample_tui_state()
+    assert state.active_tab == TuiTab.Chat
+    assert state.selected_companion == 0
+
+    // Tab cycles Chat -> Memory -> Timers -> Chat
+    let r1: TuiKeyOutcome = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_TAB })
+    assert r1.action == tui.Action.Redraw && state.active_tab == TuiTab.Memory
+    let _ = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_TAB })
+    assert state.active_tab == TuiTab.Timers
+    let _ = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_TAB })
+    assert state.active_tab == TuiTab.Chat
+
+    // Shift+Tab cycles backward
+    let _ = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT })
+    assert state.active_tab == TuiTab.Timers
+    let _ = handle_tui_key(mut state, tui.KeyEvent { code: '1' })
+    assert state.active_tab == TuiTab.Chat
+
+    // Down / Up move companion selection clamped to bounds
+    let _ = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_DOWN })
+    assert state.selected_companion == 1
+    assert state.selected_companion_id() == "mint"
+    let _ = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_DOWN })
+    assert state.selected_companion == 1
+    let _ = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_UP })
+    assert state.selected_companion == 0
+    assert state.selected_companion_id() == "cake"
+
+    // r triggers Refresh
+    let ref_out: TuiKeyOutcome = handle_tui_key(mut state, tui.KeyEvent { code: 'r' })
+    assert ref_out.action == tui.Action.Redraw && ref_out.command == TuiCommand.Refresh
+
+    // i enters input mode; typing 'q' does NOT quit while editing
+    let _ = handle_tui_key(mut state, tui.KeyEvent { code: 'i' })
+    assert state.focus == TuiFocus.Input
+    let q_in: TuiKeyOutcome = handle_tui_key(mut state, tui.KeyEvent { code: 'q' })
+    assert q_in.action == tui.Action.Redraw
+    assert state.prompt_input.text() == "q"
+
+    // Submit /intercom all hello
+    state.prompt_input.set_text("/intercom all dinner is ready")
+    let ic: TuiKeyOutcome = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_ENTER })
+    assert ic.command == TuiCommand.Intercom { to: "all", text: "dinner is ready" }
+    assert state.prompt_input.is_empty()
+
+    // Submit /ask question
+    state.prompt_input.set_text("/ask what is Mars?")
+    let ask_out: TuiKeyOutcome = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_ENTER })
+    assert ask_out.command == TuiCommand.Ask { companion: "cake", text: "what is Mars?" }
+
+    // Submit /mem shared key value
+    state.prompt_input.set_text("/mem shared bedtime 8pm")
+    let mem_out: TuiKeyOutcome = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_ENTER })
+    assert mem_out.command == TuiCommand.PutMemory { scope: "shared", key: "bedtime", value: "8pm", op: "set" }
+
+    // Esc exits input mode, then 'q' quits cleanly
+    let _ = handle_tui_key(mut state, tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    assert state.focus == TuiFocus.Sidebar
+    let quit_out: TuiKeyOutcome = handle_tui_key(mut state, tui.KeyEvent { code: 'q' })
+    assert quit_out.action == tui.Action.Quit
+}
+
+test "render_tui_view renders all three tabs cleanly in headless pkg/tui TestApp" {
+    let app: tui.TestApp<TuiMsg> = tui.TestApp.new<TuiMsg>(120u16, 36u16)
+    let state: TuiState = make_sample_tui_state()
+
+    // Tab 1: Chat / Intercom
+    let n1: u64 = app.draw { v => render_tui_view(mut state, mut v) }
+    assert n1 > 0
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+    assert app.contains("LARK")
+    assert app.contains("Companions & Devices")
+    assert app.contains("Cake")
+    assert app.contains("bat:94%")
+    assert app.contains("-52dBm")
+    assert app.contains("22.5C")
+    assert app.contains("1 Chat / Intercom")
+
+    // Tab 2: Family Board & Memory
+    state.active_tab = TuiTab.Memory
+    let n2: u64 = app.draw { v => render_tui_view(mut state, mut v) }
+    assert n2 > 0
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+    assert app.contains("Shared Family Board")
+    assert app.contains("groceries")
+    assert app.contains("Saved by Mom")
+    assert app.contains("Warriors")
+    assert app.contains("Saved by Alice")
+
+    // Tab 3: Timers & Models
+    state.active_tab = TuiTab.Timers
+    let n3: u64 = app.draw { v => render_tui_view(mut state, mut v) }
+    assert n3 > 0
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+    assert app.contains("Active Countdowns (1)")
+    assert app.contains("Pasta")
+    assert app.contains("3m 5s")
+    assert app.contains("Model Configuration")
+    assert app.contains("deepseek-v4.1-flash-fast")
+}
+
+// ---- Loopback mock HTTP server integration test ---------------------------
+
+priv layer MockLarkAdminEx: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/health", 1u32)?
+        b.add(http.Method.Get, "/api/companions", 2u32)?
+        b.add(http.Method.Get, "/api/terminals", 3u32)?
+        b.add(http.Method.Get, "/api/library", 4u32)?
+        b.add(http.Method.Get, "/api/models", 5u32)?
+        b.add(http.Method.Patch, "/api/models", 6u32)?
+        b.add(http.Method.Post, "/api/companions/{id}/say", 7u32)?
+        b.add(http.Method.Post, "/api/companions/{id}/ask", 8u32)?
+        b.add(http.Method.Post, "/api/intercom", 9u32)?
+        b.add(http.Method.Post, "/api/memories", 10u32)?
+        b.add(http.Method.Get, "/api/memories", 11u32)?
+        b.add(http.Method.Delete, "/api/memories/{scope}/{key}", 12u32)?
+        b.add(http.Method.Get, "/api/timers", 13u32)?
+        b.add(http.Method.Post, "/api/timers", 14u32)?
+        b.add(http.Method.Delete, "/api/timers/{id}", 15u32)?
+        b.add(http.Method.Post, "/api/terminals/{id}/volume", 16u32)?
+        b.add(http.Method.Patch, "/api/companions/{id}", 17u32)?
+        b.add(http.Method.Get, "/api/library/search", 18u32)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rid: u32 = meta.route_id
+        if rid == 1u32 {
+            let body: str = r#"{"ok":true,"opencode":true,"stt":true,"tts":true,"deltachat":true,"models":{"stt":{"state":"ready"},"tts":{"state":"ready"}}}"#
+            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
+        }
+        // Require Bearer auth (and accept X-Lark-Token) on all /api/* routes.
+        let bearer: str = req.bearer() ?? ""
+        let xtok: str = req.header("X-Lark-Token") ?? ""
+        if bearer != "test-secret-token" || xtok != "test-secret-token" {
+            let unauth: str = r#"{"error":"Unauthorized"}"#
+            return http.Outcome.Reply(http.Response.text(401u16, unauth).with_content_type("application/json"))
+        }
+        if rid == 2u32 {
+            let body: str = r#"{"companions":[{"id":"cake","name":"Cake","owner_name":"Alice","voice":"juniper","online":true,"dormant":false,"live_state":"idle","dc_account_id":1}]}"#
+            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
+        }
+        if rid == 3u32 {
+            let body: str = r#"{"terminals":[{"id":"vocat-33d8","companion_id":"cake","online":true,"ip":"192.168.8.120","firmware":"0.29.0","board":"esp-vocat","volume":70,"battery_pct":98,"charging":false}]}"#
+            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
+        }
+        if rid == 4u32 {
+            let body: str = r#"{"dir":"/tmp/lib","packs":[{"name":"simple","state":"installed","installedBytes":1048576}]}"#
+            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
+        }
+        if rid == 5u32 || rid == 6u32 {
+            let body: str = r#"{"primary":"p/1","fallback":"f/1","deep":"d/1","defaults":{"primary":"p/0","fallback":"f/1","deep":"d/1"},"overrides":{"primary":"p/1"}}"#
+            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
+        }
+        if rid == 7u32 {
+            let ct: str = req.header("Content-Type") ?? ""
+            let req_text: str = std.text.from_utf8_lossy(req.body_bytes())
+            if !ct.contains("application/json") || !req_text.contains("Hello Cake") {
+                return http.Outcome.Reply(http.Response.text(400u16, r#"{"error":"bad say body"}"#).with_content_type("application/json"))
+            }
+            return http.Outcome.Reply(http.Response.text(200u16, r#"{"ok":true,"message":"Said to cake."}"#).with_content_type("application/json"))
+        }
+        if rid == 8u32 {
+            return http.Outcome.Reply(http.Response.text(200u16, r#"{"ok":true,"reply":"42 is the answer."}"#).with_content_type("application/json"))
+        }
+        if rid == 9u32 {
+            let req_text: str = std.text.from_utf8_lossy(req.body_bytes())
+            if !req_text.contains("\"to\":\"all\"") || !req_text.contains("Dinner time") {
+                return http.Outcome.Reply(http.Response.text(400u16, r#"{"error":"bad intercom"}"#).with_content_type("application/json"))
+            }
+            return http.Outcome.Reply(http.Response.text(200u16, r#"{"ok":true,"targetLabel":"all rooms","count":3}"#).with_content_type("application/json"))
+        }
+        if rid == 10u32 {
+            let req_text: str = std.text.from_utf8_lossy(req.body_bytes())
+            if !req_text.contains("\"scope\":\"shared\"") || !req_text.contains("\"key\":\"groceries\"") || !req_text.contains("\"op\":\"append\"") {
+                return http.Outcome.Reply(http.Response.text(400u16, r#"{"error":"bad memory payload"}"#).with_content_type("application/json"))
+            }
+            return http.Outcome.Reply(http.Response.text(200u16, r#"{"ok":true,"message":"Memory saved."}"#).with_content_type("application/json"))
+        }
+        if rid == 11u32 {
+            let body: str = r#"{"memories":[{"scope":"shared","key":"groceries","value":"milk","version":1,"updated_by":"Mom"}]}"#
+            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
+        }
+        if rid == 12u32 {
+            return http.Outcome.Reply(http.Response.text(200u16, r#"{"ok":true,"message":"Memory deleted."}"#).with_content_type("application/json"))
+        }
+        if rid == 13u32 {
+            let body: str = r#"{"timers":[{"id":"tm-1","companion_id":"cake","label":"Pasta","fire_at":"2026-12-22T22:00:00Z","remaining_seconds":120}]}"#
+            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
+        }
+        if rid == 14u32 {
+            let body: str = r#"{"ok":true,"timer":{"id":"tm-2","companion_id":"cake","label":"Tea","remaining_seconds":180}}"#
+            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
+        }
+        if rid == 15u32 {
+            return http.Outcome.Reply(http.Response.text(200u16, r#"{"ok":true,"message":"Timer cancelled."}"#).with_content_type("application/json"))
+        }
+        if rid == 16u32 {
+            let body: str = r#"{"id":"vocat-33d8","companion_id":"cake","online":true,"volume":85}"#
+            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
+        }
+        if rid == 17u32 {
+            let body: str = r#"{"id":"cake","name":"Cake","owner_name":"Alice","voice":"sterling","online":true}"#
+            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
+        }
+        if rid == 18u32 {
+            let body: str = r#"{"results":[{"source":"simple","title":"Mars","snippet":"Fourth planet from the Sun","score":0.95}]}"#
+            return http.Outcome.Reply(http.Response.text(200u16, body).with_content_type("application/json"))
+        }
+        http.Outcome.Reply(http.Response.text(404u16, r#"{"error":"Not found"}"#).with_content_type("application/json"))
+    }
+}
+
+priv fn run_loopback_client_checks(port: u16) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { http.LiteralLookup, http.ClientFetch(loopback_fetch_config()) } {
+        let client: LarkClient = LarkClient.new(CliConfig {
+            base_url: "http://127.0.0.1:$port",
+            token: "test-secret-token",
+            timeout_ms: 5_000,
+        })
+        try {
+            let st: StatusSummary = client.get_status()?
+            if !st.health.ok || st.companions.len() != 1 || st.companions[0].id != "cake" {
+                return .Some("unexpected status companions")
+            }
+            if st.terminals.len() != 1 || st.terminals[0].battery_pct != 98 {
+                return .Some("unexpected status terminals")
+            }
+            if st.library.packs.len() != 1 || st.library.packs[0].installed_bytes != 1_048_576 {
+                return .Some("unexpected status library")
+            }
+            let say_ack: ActionAck = client.say("cake", "Hello Cake")?
+            if !say_ack.ok || !say_ack.message.contains("cake") {
+                return .Some("unexpected say ack")
+            }
+            let ic: IntercomResult = client.intercom("all", "Dinner time")?
+            if !ic.ok || ic.count != 3 || ic.target_label != "all rooms" {
+                return .Some("unexpected intercom result")
+            }
+            let ask_r: AskResult = client.ask("cake", "Meaning?")?
+            if !ask_r.ok || ask_r.reply != "42 is the answer." {
+                return .Some("unexpected ask result")
+            }
+            let mem_ack: ActionAck = client.put_memory("shared", "groceries", "oats", "append")?
+            if !mem_ack.ok {
+                return .Some("unexpected put_memory ack")
+            }
+            let mems: Vec<MemoryItem> = client.list_memories("cake")?
+            if mems.len() != 1 || mems[0].updated_by != "Mom" {
+                return .Some("unexpected list_memories result")
+            }
+            let del_ack: ActionAck = client.delete_memory("shared", "groceries")?
+            if !del_ack.ok {
+                return .Some("unexpected delete_memory ack")
+            }
+            let tms: Vec<TimerItem> = client.list_timers("cake")?
+            if tms.len() != 1 || tms[0].label != "Pasta" {
+                return .Some("unexpected list_timers result")
+            }
+            let added: TimerItem = client.add_timer("cake", 180, "Tea")?
+            if added.id != "tm-2" || added.label != "Tea" {
+                return .Some("unexpected add_timer result")
+            }
+            let canc: ActionAck = client.cancel_timer("cake", "tm-2")?
+            if !canc.ok {
+                return .Some("unexpected cancel_timer ack")
+            }
+            let vol: TerminalInfo = client.set_volume("vocat-33d8", 85)?
+            if vol.volume != 85 {
+                return .Some("unexpected set_volume result")
+            }
+            let vcomp: CompanionInfo = client.set_voice("cake", "sterling")?
+            if vcomp.voice != "sterling" {
+                return .Some("unexpected set_voice result")
+            }
+            let ocomp: CompanionInfo = client.set_owner("cake", "Alice")?
+            if ocomp.owner_name != "Alice" {
+                return .Some("unexpected set_owner result")
+            }
+            let mods: ModelsInfo = client.set_models(.Some("p/1"), .None, .None, false)?
+            if mods.primary != "p/1" || !mods.override_primary {
+                return .Some("unexpected set_models result")
+            }
+            let hits: Vec<LibrarySearchHit> = client.library_search("Mars", "simple", 5)?
+            if hits.len() != 1 || hits[0].title != "Mars" {
+                return .Some("unexpected library_search result")
+            }
+            // Exercise TUI live refresh + command execution against loopback mock server.
+            let tui_st: TuiState = TuiState.new("http://127.0.0.1:$port")
+            tui_refresh_from_client(client, mut tui_st)
+            if !tui_st.connected || tui_st.companions.len() != 1 || tui_st.memories.len() != 1 || tui_st.timers.len() != 1 {
+                return .Some("unexpected tui refresh state")
+            }
+            tui_execute_command(client, mut tui_st, TuiCommand.Ask { companion: "cake", text: "Meaning?" })
+            if !tui_st.last_error.is_empty() || tui_st.chat_log.len() < 2 {
+                return .Some("unexpected tui ask state")
+            }
+            tui_execute_command(client, mut tui_st, TuiCommand.Intercom { to: "all", text: "Dinner time" })
+            if !tui_st.last_error.is_empty() || !tui_st.status_notice.contains("3 devices") {
+                return .Some("unexpected tui intercom state")
+            }
+            // Verify wrong token fails with HTTP 401.
+            let bad_client: LarkClient = LarkClient.new(CliConfig {
+                base_url: "http://127.0.0.1:$port",
+                token: "wrong-token",
+                timeout_ms: 5_000,
+            })
+            let got_401: bool = match (try bad_client.list_companions()) {
+                .Err(CliError.Http { status: 401u16, .. }) => true,
+                _ => false,
+            }
+            if !got_401 { .Some("expected HTTP 401 for wrong token") } else { .None }
+        } catch {
+            err => .Some(err.message()),
+        }
+    }
+}
+
+test "LarkClient exercises loopback mock HTTP server for status, say, intercom, memory, timers, and auth" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+    } {
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 50u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let ctrl: http.ServerHandle = handle.share()
+        defer ctrl.release()
+        let (srv_ok, cli_err): (bool, Option<str>) = scope {
+            let t_client = fork {
+                let deadline: u64 = std.sys.Clock.now() + 2_000_000_000u64
+                while !ctrl.is_ready() && std.sys.Clock.now() < deadline {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+                }
+                let err_opt: Option<str> = run_loopback_client_checks(port)
+                ctrl.shutdown()
+                err_opt
+            }
+            let s_ok: bool = provide { MockLarkAdminEx, http.Ticker.None, http.SseHub.None } {
+                let r: Option<()> = try srv.run()
+                r is .Some(())
+            }
+            let c_err: Option<str> = match std.tasks.Task.join<Option<str>, std.tasks.NoError>(move t_client) {
+                .Ok(v) => v,
+                .Err { .. } => .Some("client task failed"),
+            }
+            (s_ok, c_err)
+        }
+        assert srv_ok
+        assert cli_err is .None
+    }
+}

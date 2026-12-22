@@ -1,0 +1,252 @@
+namespace lark_library
+
+priv fn create_wiki_db(path: str, pages: [(i64, str, str)], built_at: Option<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE pages (id INTEGER PRIMARY KEY, title TEXT NOT NULL, text TEXT NOT NULL)")?
+    let _ = db.exec("CREATE INDEX pages_title_nocase ON pages(title COLLATE NOCASE)")?
+    let _ = db.exec("CREATE VIRTUAL TABLE pages_fts USING fts5(title, text, content='pages', content_rowid='id', tokenize='porter unicode61')")?
+    for i in 0..pages.len {
+        let (id, title, text) = pages[i]
+        let p: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(id),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(title)),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(text)),
+        ]
+        let _ = db.exec_params("INSERT INTO pages (id, title, text) VALUES (?, ?, ?)", p.view_of())?
+        let _ = db.exec_params("INSERT INTO pages_fts (rowid, title, text) VALUES (?, ?, ?)", p.view_of())?
+    }
+    if built_at is .Some(ts) {
+        let _ = db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+        let pm: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Text(std.bytes.of_str("built_at")),
+            bsqlite.OwnedVal.Text(std.bytes.of_str(ts)),
+        ]
+        let _ = db.exec_params("INSERT INTO meta (key, value) VALUES (?, ?)", pm.view_of())?
+    }
+}
+
+priv fn create_gutenberg_db(path: str, book_path: str) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    std.sys.write_text(
+        book_path,
+        "Project Gutenberg header\n*** START OF THE PROJECT GUTENBERG EBOOK MOBY DICK ***\nCall me Ishmael. The whale swam across the ocean.\n*** END OF THE PROJECT GUTENBERG EBOOK MOBY DICK ***\nFooter",
+    )?
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL)")?
+    let _ = db.exec("CREATE VIRTUAL TABLE books_fts USING fts5(title, author, content='books', content_rowid='id', tokenize='porter unicode61')")?
+    let p_book: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(42i64),
+        bsqlite.OwnedVal.Text(std.bytes.of_str("Moby Dick")),
+        bsqlite.OwnedVal.Text(std.bytes.of_str("Herman Melville")),
+        bsqlite.OwnedVal.Text(std.bytes.of_str(book_path)),
+        bsqlite.OwnedVal.Text(std.bytes.of_str("deadbeef")),
+    ]
+    let _ = db.exec_params("INSERT INTO books (id, title, author, path, sha256) VALUES (?, ?, ?, ?, ?)", p_book.view_of())?
+    let p_fts: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(42i64),
+        bsqlite.OwnedVal.Text(std.bytes.of_str("Moby Dick")),
+        bsqlite.OwnedVal.Text(std.bytes.of_str("Herman Melville")),
+    ]
+    let _ = db.exec_params("INSERT INTO books_fts (rowid, title, author) VALUES (?, ?, ?)", p_fts.view_of())?
+}
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * count)
+    for _ in 0..count {
+        out.push_str(s)
+    }
+    out.to_str() ?? ""
+}
+
+test "pure helpers: fts_query, preview_text, prefix_upper_bound, disambiguation, bounded_text, gutenberg_body" {
+    assert fts_query("What are the river otters?") == "\"river\" AND \"otters\""
+    assert fts_query_or("What are the river otters?") == "\"river\" OR \"otters\""
+    // Stop-word-only queries fall back to keeping all words
+    assert fts_query("to be or not") == "\"not\""
+    assert fts_query("the and of") == "\"the\" AND \"and\" AND \"of\""
+    assert fts_query("!!!") == ""
+
+    assert prefix_upper_bound("ab") is .None
+    assert prefix_upper_bound("Otter") == .Some("ottes")
+    assert prefix_upper_bound("cat9") == .Some("cat:")
+    assert prefix_upper_bound("café") is .None
+
+    assert is_low_quality_title("Moon (disambiguation)")
+    assert is_low_quality_title("List of birds")
+    assert !is_low_quality_title("The Moon")
+
+    assert is_disambiguation_body("Mercury may refer to:\n* Mercury (planet)")
+    assert is_disambiguation_body("  Bass can refer to: fish or music")
+    assert !is_disambiguation_body("The Moon orbits Earth. It may refer to nothing.")
+    assert !is_disambiguation_body("Otters are playful mammals.")
+
+    let snip = preview_text("First intro sentence. Otters swim quickly in cold rivers and eat fish.", ["otter"])
+    assert snip.contains("Otters")
+    assert snip.len() <= 260u64
+
+    let past = bounded_text(.Simple, "T", "T", "short", 99u64)
+    assert past.text == ""
+    assert past.sections == 1u64
+    assert past.next_section is .None
+    assert past.total_chars == 5u64
+
+    let stripped = gutenberg_body("Header\n*** START OF THIS PROJECT GUTENBERG EBOOK TEST ***\nHello world.\n*** END OF THIS PROJECT GUTENBERG EBOOK TEST ***\nFooter")
+    assert stripped == "Hello world."
+}
+
+test "synthetic bsqlite wiki + gutenberg: search, read paging, list, random, stats" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let dir = "/lib"
+        std.sys.Fs.make_dir_all("/lib/books")?
+
+        let long_body = "Otters are playful river animals. ${repeat_str("They swim and dive. ", 400u64)}"
+        let ptero_body = repeat_str("Pterodactyls were flying reptiles from the Jurassic period. ", 12u64)
+        let simple_pages: Vec<(i64, str, str)> = [
+            (1i64, "Otters", long_body),
+            (2i64, "River Otter Facts", "An otter floats on its back while eating. Otters live in rivers."),
+            (3i64, "The Moon", "The Moon orbits the Earth and has no air. It lights the night sky and pulls the ocean tides every day across the entire planet."),
+            (4i64, "Moon (disambiguation)", "Moon may refer to:\n* The Moon\n* Moon (film)"),
+            (5i64, "Pterodactyl", ptero_body),
+        ]
+        create_wiki_db("/lib/simple.db", simple_pages.view_of(), .Some("2026-11-23T07:31:00Z"))?
+
+        let enwiki_pages: Vec<(i64, str, str)> = [
+            (1i64, "Otter", repeat_str("Otters are carnivorous mammals in the subfamily Lutrinae. ", 8u64)),
+        ]
+        create_wiki_db("/lib/enwiki.db", enwiki_pages.view_of(), .None)?
+
+        create_gutenberg_db("/lib/gutenberg.db", "/lib/books/42.txt")?
+
+        let lib = Library.open(dir)
+        defer Library.close(move lib)
+
+        // 1. Exact title preferred + bounded snippet
+        let res = lib.search("otters", .Simple, 3u64)?
+        assert res.available == ["simple"]
+        assert !res.hits.is_empty()
+        assert res.hits[0].title == "Otters"
+        assert res.hits[0].ref_key == "Otters"
+        assert std.text.lower(res.hits[0].snippet).contains("otter")
+        assert res.hits[0].snippet.len() <= 270u64
+        for h in res.hits {
+            assert h.source == "simple"
+        }
+
+        // 2. Auto search spans installed sources and finds Gutenberg
+        let auto_moby = lib.search("moby", .Auto, 6u64)?
+        assert auto_moby.available.contains("simple")
+        assert auto_moby.available.contains("gutenberg")
+        let found_gut = false
+        for h in auto_moby.hits {
+            if h.source == "gutenberg" && h.ref_key == "42" { found_gut = true }
+        }
+        assert found_gut
+
+        // 3. OR fallback when multi-term AND misses
+        let or_hits = lib.search("otters nonexistentword", .Simple, 3u64)?
+        assert !or_hits.hits.is_empty()
+        assert or_hits.hits[0].title == "Otters"
+
+        // 4. Downranks disambiguation pages
+        let moon = lib.search("moon", .Simple, 3u64)?
+        assert !moon.hits.is_empty()
+        assert moon.hits[0].title == "The Moon"
+
+        // 5. Read section paging (3200 chars)
+        let sec0 = lib.read(.Simple, "Otters", 0u64)?
+        assert sec0.chars == READ_CHUNK
+        assert sec0.sections >= 2u64
+        assert sec0.next_section == .Some(1u64)
+        let sec1 = lib.read(.Simple, "Otters", 1u64)?
+        assert sec1.section == 1u64
+        assert sec1.chars > 0u64 && sec1.chars <= READ_CHUNK
+
+        // 6. Gutenberg read strips license wrapper (by id and by title query fallback)
+        let book = lib.read(.Gutenberg, "42", 0u64)?
+        assert book.title == "Moby Dick"
+        assert !book.text.contains("Gutenberg header")
+        assert !book.text.contains("Footer")
+        assert book.text.contains("Call me Ishmael")
+        let book_by_title = lib.read(.Gutenberg, "Moby Dick", 0u64)?
+        assert book_by_title.ref_key == "42"
+        let auto_book = lib.read(.Auto, "Moby Dick", 0u64)?
+        assert auto_book.source == "gutenberg" && auto_book.ref_key == "42"
+
+        // 7. List single source & Auto
+        let list_simple = lib.list(.Simple, 20u64)?
+        assert list_simple.len() == 1u64
+        assert list_simple[0].available
+        assert list_simple[0].total == 5u64
+        assert list_simple[0].items.len() == 5u64
+        let list_auto = lib.list(.Auto, 10u64)?
+        assert list_auto.len() == 3u64
+
+        // 8. Random (unfiltered, topic, gutenberg, wall-clock random)
+        let r_any = lib.random_with(.Simple, .None, 7u64)?
+        assert r_any.source == "simple"
+        assert !r_any.title.is_empty() && !r_any.text.is_empty()
+        assert !is_low_quality_title(r_any.title)
+
+        let r_topic = lib.random_with(.Simple, .Some("pterodactyl"), 1u64)?
+        assert r_topic.title == "Pterodactyl"
+
+        let r_book = lib.random_with(.Gutenberg, .None, 1u64)?
+        assert r_book.title == "Moby Dick"
+        assert r_book.author == .Some("Herman Melville")
+
+        let r_live = lib.random(.Auto)?
+        assert !r_live.title.is_empty()
+
+        // 9. Stats
+        let st = lib.stats()?
+        assert st.simple.available && st.simple.total == 5u64 && st.simple.built_at == .Some("2026-11-23T07:31:00Z")
+        assert st.enwiki.available && st.enwiki.total == 1u64 && st.enwiki.built_at is .None
+        assert st.gutenberg.available && st.gutenberg.total == 1u64
+    }
+}
+
+test "smoke test against live simple.db on disk when present" {
+    provide { std.sys.Host } {
+        // Always verify empty-directory behavior so this test never passes vacuously.
+        let empty_dir = std.r#test.TempDir.with_prefix("lark-lib-empty-")?
+        defer std.r#test.TempDir.close_quiet(move empty_dir)
+        let empty_lib = Library.open(empty_dir.path())
+        defer Library.close(move empty_lib)
+        let empty_stats = empty_lib.stats()?
+        assert !empty_stats.simple.available && !empty_stats.enwiki.available && !empty_stats.gutenberg.available
+
+        let .Some(home) = std.sys.Env.var("HOME") else { return }
+        let lib_dir = "${home}/.local/share/lark/library"
+        let simple_path = "${lib_dir}/simple.db"
+        let has_simple = try { std.sys.Fs.exists(simple_path)? } catch { std.sys.IoError { .. } => false }
+        if !has_simple { return }
+
+        let lib = Library.open(lib_dir)
+        defer Library.close(move lib)
+
+        let res = lib.search("moon", .Simple, 5u64)?
+        assert res.available == ["simple"]
+        assert !res.hits.is_empty()
+        assert !is_low_quality_title(res.hits[0].title)
+
+        let page = lib.read(.Simple, res.hits[0].ref_key, 0u64)?
+        assert !page.text.is_empty()
+        assert page.chars <= READ_CHUNK
+
+        let rand = lib.random_with(.Simple, .None, 12345u64)?
+        assert !rand.title.is_empty() && !rand.text.is_empty()
+
+        let lst = lib.list_source(.Simple, 5u64)?
+        assert lst.available && lst.total > 1000u64 && lst.items.len() == 5u64
+
+        let gut_path = "${lib_dir}/gutenberg.db"
+        let has_gut = try { std.sys.Fs.exists(gut_path)? } catch { std.sys.IoError { .. } => false }
+        if has_gut {
+            let g_lst = lib.list_source(.Gutenberg, 3u64)?
+            assert g_lst.available && g_lst.total > 0u64 && !g_lst.items.is_empty()
+            let g_hits = lib.search("alice", .Gutenberg, 3u64)?
+            assert g_hits.available == ["gutenberg"]
+        }
+    }
+}

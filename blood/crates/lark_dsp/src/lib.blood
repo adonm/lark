@@ -1,0 +1,10 @@
+namespace lark_dsp
+
+/// Errors returned by DSP codecs, WAV decoding, and musical note parsing.
+@derive(Eq, Show)
+pub enum DspError {
+    InvalidWav { reason: str }
+    UnsupportedWav { reason: str }
+    InvalidNote { input: str }
+    InvalidParam { reason: str }
+}

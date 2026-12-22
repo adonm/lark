@@ -1,0 +1,644 @@
+/// Pure-Blood Whisper 80-mel log-spectrogram feature extractor for Smart Turn v3.2.
+///
+/// Matches `WhisperFeatureExtractor(..., do_normalize=True)` and `brain/src/edge/onnx.ts`:
+/// - Takes the last 8 s (128,000 samples at 16 kHz), left zero-padded if shorter.
+/// - Zero-mean, unit-variance normalization (`sqrt(var + 1e-7)`).
+/// - Center=True STFT with 200-sample reflect padding on each side.
+/// - Periodic 400-sample Hann window, hop 160, exact 400-point 16x5x5 Cooley-Tukey FFT.
+/// - 80-bin Slaney-scaled mel filterbank over 0..8000 Hz.
+/// - `log10(max(energy, 1e-10))`, clamped to `f32(max_log - 8.0)`, scaled `(v + 4.0) * 0.25`.
+namespace lark_onnx
+
+priv const SLANEY_MIN_LOG_HZ: f64 = 1000.0
+priv const SLANEY_MIN_LOG_MEL: f64 = 15.0
+priv const SLANEY_LOG_STEP: f64 = 0.06875177742094912
+
+priv const FFT16_PERM: [u64; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]
+
+/// Converts frequency in Hz to the Slaney mel scale (linear below 1000 Hz, log above).
+pub fn hz_to_mel_slaney(hz: f64) -> f64 {
+    if hz >= SLANEY_MIN_LOG_HZ {
+        SLANEY_MIN_LOG_MEL + std.f64.ln(hz / SLANEY_MIN_LOG_HZ) / SLANEY_LOG_STEP
+    } else {
+        (3.0 * hz) / 200.0
+    }
+}
+
+/// Converts a Slaney mel value back to frequency in Hz.
+pub fn mel_to_hz_slaney(mel: f64) -> f64 {
+    if mel >= SLANEY_MIN_LOG_MEL {
+        SLANEY_MIN_LOG_HZ * std.f64.exp(SLANEY_LOG_STEP * (mel - SLANEY_MIN_LOG_MEL))
+    } else {
+        (200.0 * mel) / 3.0
+    }
+}
+
+priv fn zero_f64_vec(len: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(0.0)
+    }
+    out
+}
+
+priv fn zero_f32_vec(len: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(0.0)
+    }
+    out
+}
+
+/// Builds the Slaney area-normalized triangular mel filterbank of shape `[n_mels, n_fft/2 + 1]`.
+pub fn build_slaney_mel_bank(
+    n_mels: u64,
+    n_fft: u64,
+    sample_rate: u64,
+    f_min: f64,
+    f_max: f64,
+) -> Vec<f64> {
+    let n_bins: u64 = n_fft / 2 + 1
+    let out: Vec<f64> = zero_f64_vec(n_mels * n_bins)
+    let mel_min: f64 = hz_to_mel_slaney(f_min)
+    let mel_max: f64 = hz_to_mel_slaney(f_max)
+
+    let n_pts: u64 = n_mels + 2
+    let pts: Vec<f64> = Vec.with_capacity(n_pts)
+    let denom: f64 = (n_mels + 1).to_f64()
+    for i in 0..n_pts {
+        let m: f64 = mel_min + ((mel_max - mel_min) * i.to_f64()) / denom
+        pts.push(mel_to_hz_slaney(m))
+    }
+
+    let fft_freqs: Vec<f64> = Vec.with_capacity(n_bins)
+    let sr_f: f64 = sample_rate.to_f64()
+    let nfft_f: f64 = n_fft.to_f64()
+    for i in 0..n_bins {
+        fft_freqs.push((i.to_f64() * sr_f) / nfft_f)
+    }
+
+    for m in 0..n_mels {
+        let f_left: f64 = pts[m]
+        let f_center: f64 = pts[m + 1]
+        let f_right: f64 = pts[m + 2]
+        let enorm: f64 = 2.0 / (f_right - f_left)
+        let row_base: u64 = m * n_bins
+        for k in 0..n_bins {
+            let f: f64 = fft_freqs[k]
+            let w: f64 = if f >= f_left && f <= f_center {
+                (f - f_left) / (f_center - f_left)
+            } else if f > f_center && f <= f_right {
+                (f_right - f) / (f_right - f_center)
+            } else {
+                0.0
+            }
+            if w > 0.0 {
+                out[row_base + k] = w * enorm
+            }
+        }
+    }
+    out
+}
+
+/// Reusable Whisper 80x800 log-mel spectrogram extractor with precomputed tables
+/// and zero per-call scratch allocations.
+pub struct WhisperMelExtractor {
+    priv hann: Vec<f64>
+    priv mel_bank: Vec<f64>
+    priv mel_start: Vec<u64>
+    priv mel_end: Vec<u64>
+    priv tw400_re: Vec<f64>
+    priv tw400_im: Vec<f64>
+    priv tw25_re: Vec<f64>
+    priv tw25_im: Vec<f64>
+    priv tw5_re: Vec<f64>
+    priv tw5_im: Vec<f64>
+    priv fft16_tw_re: Vec<f64>
+    priv fft16_tw_im: Vec<f64>
+    priv wave: Vec<f64>
+    priv padded: Vec<f64>
+    priv frame: Vec<f64>
+    priv power: Vec<f64>
+    priv fft16_re: Vec<f64>
+    priv fft16_im: Vec<f64>
+    priv tmp16_re: Vec<f64>
+    priv tmp16_im: Vec<f64>
+    priv grid_re: Vec<f64>
+    priv grid_im: Vec<f64>
+    priv dft5_re: Vec<f64>
+    priv dft5_im: Vec<f64>
+}
+
+pub fn WhisperMelExtractor.new() -> WhisperMelExtractor {
+    let hann: Vec<f64> = Vec.with_capacity(SMART_TURN_NFFT)
+    let nfft_f: f64 = SMART_TURN_NFFT.to_f64()
+    for i in 0..SMART_TURN_NFFT {
+        hann.push(0.5 * (1.0 - std.f64.cos((2.0 * std.f64.PI * i.to_f64()) / nfft_f)))
+    }
+
+    let mel_bank: Vec<f64> = build_slaney_mel_bank(
+        SMART_TURN_MELS,
+        SMART_TURN_NFFT,
+        SMART_TURN_SAMPLE_RATE,
+        0.0,
+        8000.0,
+    )
+
+    // Precompute exact non-zero bin spans per mel row (bit-for-bit identical dot product).
+    let mel_start: Vec<u64> = Vec.with_capacity(SMART_TURN_MELS)
+    let mel_end: Vec<u64> = Vec.with_capacity(SMART_TURN_MELS)
+    for m in 0..SMART_TURN_MELS {
+        let row_base: u64 = m * SMART_TURN_BINS
+        let first: u64 = SMART_TURN_BINS
+        let last: u64 = 0
+        for k in 0..SMART_TURN_BINS {
+            if mel_bank[row_base + k] > 0.0 {
+                if first == SMART_TURN_BINS {
+                    first = k
+                }
+                last = k + 1
+            }
+        }
+        if first == SMART_TURN_BINS {
+            mel_start.push(0)
+            mel_end.push(0)
+        } else {
+            mel_start.push(first)
+            mel_end.push(last)
+        }
+    }
+
+    let tw400_re: Vec<f64> = Vec.with_capacity(SMART_TURN_NFFT)
+    let tw400_im: Vec<f64> = Vec.with_capacity(SMART_TURN_NFFT)
+    for k in 0..SMART_TURN_NFFT {
+        let ang: f64 = (-2.0 * std.f64.PI * k.to_f64()) / nfft_f
+        tw400_re.push(std.f64.cos(ang))
+        tw400_im.push(std.f64.sin(ang))
+    }
+
+    let tw25_re: Vec<f64> = Vec.with_capacity(625)
+    let tw25_im: Vec<f64> = Vec.with_capacity(625)
+    for k in 0..25 {
+        for n in 0..25 {
+            let ang: f64 = (-2.0 * std.f64.PI * k.to_f64() * n.to_f64()) / 25.0
+            tw25_re.push(std.f64.cos(ang))
+            tw25_im.push(std.f64.sin(ang))
+        }
+    }
+
+    let tw5_re: Vec<f64> = Vec.with_capacity(25)
+    let tw5_im: Vec<f64> = Vec.with_capacity(25)
+    for k in 0..5 {
+        for n in 0..5 {
+            let ang: f64 = (-2.0 * std.f64.PI * k.to_f64() * n.to_f64()) / 5.0
+            tw5_re.push(std.f64.cos(ang))
+            tw5_im.push(std.f64.sin(ang))
+        }
+    }
+
+    let fft16_tw_re: Vec<f64> = zero_f64_vec(15)
+    let fft16_tw_im: Vec<f64> = zero_f64_vec(15)
+    let size: u64 = 2
+    while size <= 16 {
+        let half: u64 = size / 2
+        let step: f64 = (-2.0 * std.f64.PI) / size.to_f64()
+        for k in 0..half {
+            let ang: f64 = step * k.to_f64()
+            fft16_tw_re[half - 1 + k] = std.f64.cos(ang)
+            fft16_tw_im[half - 1 + k] = std.f64.sin(ang)
+        }
+        size *= 2
+    }
+
+    WhisperMelExtractor {
+        hann,
+        mel_bank,
+        mel_start,
+        mel_end,
+        tw400_re,
+        tw400_im,
+        tw25_re,
+        tw25_im,
+        tw5_re,
+        tw5_im,
+        fft16_tw_re,
+        fft16_tw_im,
+        wave: zero_f64_vec(SMART_TURN_SAMPLES),
+        padded: zero_f64_vec(SMART_TURN_SAMPLES + 2 * SMART_TURN_PAD),
+        frame: zero_f64_vec(SMART_TURN_NFFT),
+        power: zero_f64_vec(SMART_TURN_BINS),
+        fft16_re: zero_f64_vec(16),
+        fft16_im: zero_f64_vec(16),
+        tmp16_re: zero_f64_vec(16),
+        tmp16_im: zero_f64_vec(16),
+        grid_re: zero_f64_vec(400),
+        grid_im: zero_f64_vec(400),
+        dft5_re: zero_f64_vec(25),
+        dft5_im: zero_f64_vec(25),
+    }
+}
+
+priv fn load_pcm16_into_wave(mut wave: [f64], pcm16: [u8]) {
+    let total_samples: u64 = pcm16.len() / 2
+    let start_sample: u64 = if total_samples > SMART_TURN_SAMPLES {
+        total_samples - SMART_TURN_SAMPLES
+    } else {
+        0
+    }
+    let n_avail: u64 = total_samples - start_sample
+    let pad_samples: u64 = SMART_TURN_SAMPLES - n_avail
+
+    for i in 0..pad_samples {
+        wave[i] = 0.0
+    }
+    for i in 0..n_avail {
+        let s: i16 = read_i16_le(pcm16, (start_sample + i) * 2)
+        wave[pad_samples + i] = s.to_f64() / 32768.0
+    }
+}
+
+priv fn load_samples_into_wave(mut wave: [f64], samples: [f32]) {
+    let total_samples: u64 = samples.len()
+    let start_sample: u64 = if total_samples > SMART_TURN_SAMPLES {
+        total_samples - SMART_TURN_SAMPLES
+    } else {
+        0
+    }
+    let n_avail: u64 = total_samples - start_sample
+    let pad_samples: u64 = SMART_TURN_SAMPLES - n_avail
+
+    for i in 0..pad_samples {
+        wave[i] = 0.0
+    }
+    for i in 0..n_avail {
+        wave[pad_samples + i] = samples[start_sample + i].to_f64()
+    }
+}
+
+/// Extracts an 80x800 Whisper log-mel spectrogram from little-endian 16-bit PCM bytes
+/// into `out` (length must be `SMART_TURN_MEL_LEN` = 64000).
+pub fn WhisperMelExtractor.extract_pcm16_into(
+    mut ext: WhisperMelExtractor,
+    pcm16: [u8],
+    mut out: [f32],
+) -> () fails { OnnxError } {
+    if out.len() != SMART_TURN_MEL_LEN {
+        fail OnnxError.InvalidInput {
+            message: "mel output slice must have length 64000 (80x800)",
+        }
+    }
+    load_pcm16_into_wave(mut ext.wave.slice_mut(0, SMART_TURN_SAMPLES), pcm16)
+    extract_wave_into(mut ext, mut out)
+}
+
+/// Convenience wrapper allocating a fresh 64000-element `Vec<f32>` for `[1, 80, 800]`.
+pub fn WhisperMelExtractor.extract_pcm16(
+    mut ext: WhisperMelExtractor,
+    pcm16: [u8],
+) -> Vec<f32> {
+    let out: Vec<f32> = zero_f32_vec(SMART_TURN_MEL_LEN)
+    load_pcm16_into_wave(mut ext.wave.slice_mut(0, SMART_TURN_SAMPLES), pcm16)
+    extract_wave_into(mut ext, mut out.slice_mut(0, SMART_TURN_MEL_LEN))
+    out
+}
+
+/// Extracts an 80x800 Whisper log-mel spectrogram from normalized `f32` audio samples
+/// into `out` (length must be `SMART_TURN_MEL_LEN` = 64000).
+pub fn WhisperMelExtractor.extract_samples_into(
+    mut ext: WhisperMelExtractor,
+    samples: [f32],
+    mut out: [f32],
+) -> () fails { OnnxError } {
+    if out.len() != SMART_TURN_MEL_LEN {
+        fail OnnxError.InvalidInput {
+            message: "mel output slice must have length 64000 (80x800)",
+        }
+    }
+    load_samples_into_wave(mut ext.wave.slice_mut(0, SMART_TURN_SAMPLES), samples)
+    extract_wave_into(mut ext, mut out)
+}
+
+/// Convenience wrapper allocating a fresh 64000-element `Vec<f32>` from `f32` samples.
+pub fn WhisperMelExtractor.extract_samples(
+    mut ext: WhisperMelExtractor,
+    samples: [f32],
+) -> Vec<f32> {
+    let out: Vec<f32> = zero_f32_vec(SMART_TURN_MEL_LEN)
+    load_samples_into_wave(mut ext.wave.slice_mut(0, SMART_TURN_SAMPLES), samples)
+    extract_wave_into(mut ext, mut out.slice_mut(0, SMART_TURN_MEL_LEN))
+    out
+}
+
+/// Normalizes `wave` in-place to zero-mean, unit-variance and returns whether any sample is non-zero.
+priv fn normalize_and_reflect_pad(mut wave: [f64], mut padded: [f64]) -> bool {
+    let n_f: f64 = SMART_TURN_SAMPLES.to_f64()
+
+    let sum: f64 = 0.0
+    for i in 0..SMART_TURN_SAMPLES {
+        sum += wave[i]
+    }
+    let mean: f64 = sum / n_f
+
+    let sq: f64 = 0.0
+    for i in 0..SMART_TURN_SAMPLES {
+        let d: f64 = wave[i] - mean
+        sq += d * d
+    }
+    if sq == 0.0 {
+        return false
+    }
+
+    let inv_std: f64 = 1.0 / std.f64.sqrt(sq / n_f + 1e-7)
+    for i in 0..SMART_TURN_SAMPLES {
+        let norm: f64 = (wave[i] - mean) * inv_std
+        wave[i] = norm
+        padded[SMART_TURN_PAD + i] = norm
+    }
+    for i in 0..SMART_TURN_PAD {
+        padded[SMART_TURN_PAD - 1 - i] = wave[i + 1]
+        padded[SMART_TURN_PAD + SMART_TURN_SAMPLES + i] = wave[SMART_TURN_SAMPLES - 2 - i]
+    }
+    true
+}
+
+priv fn extract_wave_into(mut ext: WhisperMelExtractor, mut out: [f32]) {
+    let has_signal: bool = normalize_and_reflect_pad(
+        mut ext.wave.slice_mut(0, SMART_TURN_SAMPLES),
+        mut ext.padded.slice_mut(0, SMART_TURN_SAMPLES + 2 * SMART_TURN_PAD),
+    )
+    if !has_signal {
+        // Exact constant output when normalized signal is identically 0:
+        // log10(1e-10) = -10.0, floor = -18.0, (-10.0 + 4.0) * 0.25 = -1.5.
+        for i in 0..SMART_TURN_MEL_LEN {
+            out[i] = -1.5
+        }
+        return
+    }
+
+    let padded: [f64] = ext.padded.view_of()
+    let hann: [f64] = ext.hann.view_of()
+    let mel_bank: [f64] = ext.mel_bank.view_of()
+    let mel_start: [u64] = ext.mel_start.view_of()
+    let mel_end: [u64] = ext.mel_end.view_of()
+    let tw400_re: [f64] = ext.tw400_re.view_of()
+    let tw400_im: [f64] = ext.tw400_im.view_of()
+    let tw25_re: [f64] = ext.tw25_re.view_of()
+    let tw25_im: [f64] = ext.tw25_im.view_of()
+    let tw5_re: [f64] = ext.tw5_re.view_of()
+    let tw5_im: [f64] = ext.tw5_im.view_of()
+    let fft16_tw_re: [f64] = ext.fft16_tw_re.view_of()
+    let fft16_tw_im: [f64] = ext.fft16_tw_im.view_of()
+
+    let frame: [f64] = ext.frame.slice_mut(0, SMART_TURN_NFFT)
+    let power: [f64] = ext.power.slice_mut(0, SMART_TURN_BINS)
+    let fft16_re: [f64] = ext.fft16_re.slice_mut(0, 16)
+    let fft16_im: [f64] = ext.fft16_im.slice_mut(0, 16)
+    let tmp16_re: [f64] = ext.tmp16_re.slice_mut(0, 16)
+    let tmp16_im: [f64] = ext.tmp16_im.slice_mut(0, 16)
+    let grid_re: [f64] = ext.grid_re.slice_mut(0, 400)
+    let grid_im: [f64] = ext.grid_im.slice_mut(0, 400)
+    let dft5_re: [f64] = ext.dft5_re.slice_mut(0, 25)
+    let dft5_im: [f64] = ext.dft5_im.slice_mut(0, 25)
+
+    let max_log: f64 = -std.f64.MAX
+    for t in 0..SMART_TURN_FRAMES {
+        let start: u64 = t * SMART_TURN_HOP
+        let nonzero: bool = false
+        for i in 0..SMART_TURN_NFFT {
+            let v: f64 = padded[start + i] * hann[i]
+            frame[i] = v
+            if v != 0.0 {
+                nonzero = true
+            }
+        }
+        if nonzero {
+            fft400_power_slices(
+                frame,
+                mut power,
+                mut fft16_re,
+                mut fft16_im,
+                mut tmp16_re,
+                mut tmp16_im,
+                mut grid_re,
+                mut grid_im,
+                mut dft5_re,
+                mut dft5_im,
+                tw400_re,
+                tw400_im,
+                tw25_re,
+                tw25_im,
+                tw5_re,
+                tw5_im,
+                fft16_tw_re,
+                fft16_tw_im,
+            )
+        } else {
+            for k in 0..SMART_TURN_BINS {
+                power[k] = 0.0
+            }
+        }
+
+        for mel in 0..SMART_TURN_MELS {
+            let row_base: u64 = mel * SMART_TURN_BINS
+            let k_start: u64 = mel_start[mel]
+            let k_end: u64 = mel_end[mel]
+            let energy: f64 = 0.0
+            for k in k_start..k_end {
+                energy += mel_bank[row_base + k] * power[k]
+            }
+            if energy < 1e-10 {
+                energy = 1e-10
+            }
+            let lg: f64 = std.f64.log10(energy)
+            if lg > max_log {
+                max_log = lg
+            }
+            out[mel * SMART_TURN_FRAMES + t] = lg.to_f32()
+        }
+    }
+
+    let floor: f32 = (max_log - 8.0).to_f32()
+    for i in 0..SMART_TURN_MEL_LEN {
+        let v: f32 = if out[i] < floor { floor } else { out[i] }
+        out[i] = ((v.to_f64() + 4.0) * 0.25).to_f32()
+    }
+}
+
+/// Computes `|DFT(frame)|^2` for bins `0..200` using exact 16x5x5 Cooley-Tukey 400-pt FFT.
+priv fn fft400_power_slices(
+    frame: [f64],
+    mut power: [f64],
+    mut fft16_re: [f64],
+    mut fft16_im: [f64],
+    mut tmp16_re: [f64],
+    mut tmp16_im: [f64],
+    mut grid_re: [f64],
+    mut grid_im: [f64],
+    mut dft5_re: [f64],
+    mut dft5_im: [f64],
+    tw400_re: [f64],
+    tw400_im: [f64],
+    tw25_re: [f64],
+    tw25_im: [f64],
+    tw5_re: [f64],
+    tw5_im: [f64],
+    fft16_tw_re: [f64],
+    fft16_tw_im: [f64],
+) {
+    for n2 in 0..25 {
+        for n1 in 0..16 {
+            fft16_re[n1] = frame[25 * n1 + n2]
+            fft16_im[n1] = 0.0
+        }
+        fft16_in_place_slices(mut fft16_re, mut fft16_im, mut tmp16_re, mut tmp16_im, fft16_tw_re, fft16_tw_im)
+        let g_base: u64 = n2 * 16
+        for k1 in 0..16 {
+            let tw_idx: u64 = (k1 * n2) % SMART_TURN_NFFT
+            let ar: f64 = fft16_re[k1]
+            let ai: f64 = fft16_im[k1]
+            let tr: f64 = tw400_re[tw_idx]
+            let ti: f64 = tw400_im[tw_idx]
+            grid_re[g_base + k1] = ar * tr - ai * ti
+            grid_im[g_base + k1] = ar * ti + ai * tr
+        }
+    }
+
+    // Exact 25-point DFT factored as 5x5 Cooley-Tukey for bins k = k1 + 16 * (r1 + 5 * r2) < 201.
+    for k1 in 0..16 {
+        for m2 in 0..5 {
+            let g0: u64 = m2 * 16 + k1
+            let g1: u64 = (5 + m2) * 16 + k1
+            let g2: u64 = (10 + m2) * 16 + k1
+            let g3: u64 = (15 + m2) * 16 + k1
+            let g4: u64 = (20 + m2) * 16 + k1
+            let x0r: f64 = grid_re[g0]
+            let x0i: f64 = grid_im[g0]
+            let x1r: f64 = grid_re[g1]
+            let x1i: f64 = grid_im[g1]
+            let x2r: f64 = grid_re[g2]
+            let x2i: f64 = grid_im[g2]
+            let x3r: f64 = grid_re[g3]
+            let x3i: f64 = grid_im[g3]
+            let x4r: f64 = grid_re[g4]
+            let x4i: f64 = grid_im[g4]
+
+            for r1 in 0..5 {
+                let w_base: u64 = r1 * 5
+                let w1r: f64 = tw5_re[w_base + 1]
+                let w1i: f64 = tw5_im[w_base + 1]
+                let w2r: f64 = tw5_re[w_base + 2]
+                let w2i: f64 = tw5_im[w_base + 2]
+                let w3r: f64 = tw5_re[w_base + 3]
+                let w3i: f64 = tw5_im[w_base + 3]
+                let w4r: f64 = tw5_re[w_base + 4]
+                let w4i: f64 = tw5_im[w_base + 4]
+
+                let sr: f64 = x0r
+                    + (x1r * w1r - x1i * w1i)
+                    + (x2r * w2r - x2i * w2i)
+                    + (x3r * w3r - x3i * w3i)
+                    + (x4r * w4r - x4i * w4i)
+                let si: f64 = x0i
+                    + (x1r * w1i + x1i * w1r)
+                    + (x2r * w2i + x2i * w2r)
+                    + (x3r * w3i + x3i * w3r)
+                    + (x4r * w4i + x4i * w4r)
+
+                let tw25_idx: u64 = r1 * 25 + m2
+                let tr: f64 = tw25_re[tw25_idx]
+                let ti: f64 = tw25_im[tw25_idx]
+                let d_idx: u64 = r1 * 5 + m2
+                dft5_re[d_idx] = sr * tr - si * ti
+                dft5_im[d_idx] = sr * ti + si * tr
+            }
+        }
+
+        for r2 in 0..3 {
+            let w_base: u64 = r2 * 5
+            let w1r: f64 = tw5_re[w_base + 1]
+            let w1i: f64 = tw5_im[w_base + 1]
+            let w2r: f64 = tw5_re[w_base + 2]
+            let w2i: f64 = tw5_im[w_base + 2]
+            let w3r: f64 = tw5_re[w_base + 3]
+            let w3i: f64 = tw5_im[w_base + 3]
+            let w4r: f64 = tw5_re[w_base + 4]
+            let w4i: f64 = tw5_im[w_base + 4]
+
+            for r1 in 0..5 {
+                let k2: u64 = r1 + 5 * r2
+                let k: u64 = k1 + 16 * k2
+                if k < SMART_TURN_BINS {
+                    let d_base: u64 = r1 * 5
+                    let d0r: f64 = dft5_re[d_base]
+                    let d0i: f64 = dft5_im[d_base]
+                    let d1r: f64 = dft5_re[d_base + 1]
+                    let d1i: f64 = dft5_im[d_base + 1]
+                    let d2r: f64 = dft5_re[d_base + 2]
+                    let d2i: f64 = dft5_im[d_base + 2]
+                    let d3r: f64 = dft5_re[d_base + 3]
+                    let d3i: f64 = dft5_im[d_base + 3]
+                    let d4r: f64 = dft5_re[d_base + 4]
+                    let d4i: f64 = dft5_im[d_base + 4]
+
+                    let acc_re: f64 = d0r
+                        + (d1r * w1r - d1i * w1i)
+                        + (d2r * w2r - d2i * w2i)
+                        + (d3r * w3r - d3i * w3i)
+                        + (d4r * w4r - d4i * w4i)
+                    let acc_im: f64 = d0i
+                        + (d1r * w1i + d1i * w1r)
+                        + (d2r * w2i + d2i * w2r)
+                        + (d3r * w3i + d3i * w3r)
+                        + (d4r * w4i + d4i * w4r)
+                    power[k] = acc_re * acc_re + acc_im * acc_im
+                }
+            }
+        }
+    }
+}
+
+priv fn fft16_in_place_slices(
+    mut x_re: [f64],
+    mut x_im: [f64],
+    mut tmp_re: [f64],
+    mut tmp_im: [f64],
+    tw_re: [f64],
+    tw_im: [f64],
+) {
+    for i in 0..16 {
+        let p: u64 = FFT16_PERM[i]
+        tmp_re[i] = x_re[p]
+        tmp_im[i] = x_im[p]
+    }
+    for i in 0..16 {
+        x_re[i] = tmp_re[i]
+        x_im[i] = tmp_im[i]
+    }
+
+    let size: u64 = 2
+    while size <= 16 {
+        let half: u64 = size / 2
+        let base: u64 = half - 1
+        let start: u64 = 0
+        while start < 16 {
+            for k in 0..half {
+                let wr: f64 = tw_re[base + k]
+                let wi: f64 = tw_im[base + k]
+                let idx2: u64 = start + k + half
+                let xr: f64 = x_re[idx2]
+                let xi: f64 = x_im[idx2]
+                let tr: f64 = wr * xr - wi * xi
+                let ti: f64 = wr * xi + wi * xr
+                let idx1: u64 = start + k
+                let ur: f64 = x_re[idx1]
+                let ui: f64 = x_im[idx1]
+                x_re[idx1] = ur + tr
+                x_im[idx1] = ui + ti
+                x_re[idx2] = ur - tr
+                x_im[idx2] = ui - ti
+            }
+            start += size
+        }
+        size *= 2
+    }
+}

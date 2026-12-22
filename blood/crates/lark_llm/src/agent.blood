@@ -1,0 +1,249 @@
+namespace lark_llm
+
+/// Execution mode for an agent parsed from YAML frontmatter.
+@derive(Copy, std.Eq, std.Show)
+pub enum AgentMode {
+    Primary,
+    Subagent,
+    All,
+}
+
+/// Permission rule effect from an agent's frontmatter.
+@derive(Copy, std.Eq, std.Show)
+pub enum PermissionEffect {
+    Allow,
+    Deny,
+    Ask,
+}
+
+/// One permission entry from `permissions:` in an agent definition.
+@derive(std.Eq, std.Show)
+pub struct AgentPermission {
+    pub action: str,
+    pub resource: str,
+    pub effect: PermissionEffect,
+}
+
+/// Parsed definition of an agent Markdown file such as `agents/lark.md`.
+@derive(std.Eq, std.Show)
+pub struct AgentDefinition {
+    pub description: str,
+    pub mode: AgentMode,
+    pub system: str,
+    pub permissions: Vec<AgentPermission>,
+}
+
+/// Default Lark system prompt fallback when no `agents/lark.md` is provided.
+pub const DEFAULT_AGENT_DESCRIPTION: str = "Playful voice and screen companion"
+
+priv fn unquote_yaml(raw: str) -> str {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if n >= 2u64 {
+        let first = trimmed.byte(0u64)
+        let last = trimmed.byte(n - 1u64)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            let inner: view str = trimmed[1u64..(n - 1u64)]
+            return inner.to_owned()
+        }
+    }
+    trimmed
+}
+
+priv fn parse_permission_line(line: str) -> Option<AgentPermission> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("-") { return .None }
+    let after_dash_v: view str = trimmed[1u64..trimmed.len()]
+    let rest = after_dash_v.to_owned().trim()
+    if rest.len() < 2u64 || rest.byte(0u64) != '{' || rest.byte(rest.len() - 1u64) != '}' {
+        return .None
+    }
+    let body_v: view str = rest[1u64..(rest.len() - 1u64)]
+    let pieces = body_v.to_owned().split(",")
+    let action: Option<str> = .None
+    let resource: Option<str> = .None
+    let effect: Option<PermissionEffect> = .None
+    for piece in pieces {
+        match (try piece.find(":")) {
+            .Err(_) => continue,
+            .Ok(colon) => {
+                let kv: view str = piece[0u64..colon]
+                let vv: view str = piece[(colon + 1u64)..piece.len()]
+                let k = kv.to_owned().trim()
+                let v = unquote_yaml(vv.to_owned())
+                if k == "action" {
+                    action = .Some(v)
+                } else if k == "resource" {
+                    resource = .Some(v)
+                } else if k == "effect" {
+                    if v == "allow" {
+                        effect = .Some(.Allow)
+                    } else if v == "deny" {
+                        effect = .Some(.Deny)
+                    } else if v == "ask" {
+                        effect = .Some(.Ask)
+                    }
+                }
+            }
+        }
+    }
+    let .Some(a) = action else { return .None }
+    let .Some(r) = resource else { return .None }
+    let .Some(e) = effect else { return .None }
+    .Some(AgentPermission { action: a, resource: r, effect: e })
+}
+
+priv fn is_key_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+/// Parses an agent Markdown file (`agents/lark.md`) with optional YAML frontmatter.
+/// Mirrors `parseAgentMarkdown` in `brain/src/opencode.ts`.
+pub fn parse_agent_markdown(markdown: str) -> AgentDefinition fails { LlmError } {
+    let normalized = markdown.replace("\r\n", "\n")
+    let frontmatter: str = ""
+    let body: str = normalized.trim()
+    if normalized.starts_with("---\n") {
+        let end = match (try normalized.find_from("\n---", 3u64)) {
+            .Ok(idx) => idx,
+            .Err(_) => fail LlmError.InvalidAgentMarkdown {
+                msg: "agent markdown has an unterminated frontmatter block",
+            },
+        }
+        let fm_v: view str = normalized[4u64..end]
+        frontmatter = fm_v.to_owned()
+        let body_v: view str = normalized[(end + 4u64)..normalized.len()]
+        body = body_v.to_owned().trim()
+    }
+    let description: str = ""
+    let mode = AgentMode.Primary
+    let permissions: Vec<AgentPermission> = []
+
+    for line in frontmatter.split("\n") {
+        if parse_permission_line(line) is .Some(perm) {
+            permissions.push(perm)
+            continue
+        }
+        match (try line.find(":")) {
+            .Err(_) => continue,
+            .Ok(colon) => {
+                if colon == 0u64 { continue }
+                let valid_key = for i in 0u64..colon {
+                    if !is_key_char(line.byte(i)) { break false }
+                } else {
+                    true
+                }
+                if !valid_key { continue }
+                let kv: view str = line[0u64..colon]
+                let vv: view str = line[(colon + 1u64)..line.len()]
+                let key = kv.to_owned()
+                let raw = vv.to_owned().trim()
+                if key == "description" {
+                    description = unquote_yaml(raw)
+                } else if key == "mode" {
+                    let m = unquote_yaml(raw)
+                    if m == "primary" {
+                        mode = AgentMode.Primary
+                    } else if m == "subagent" {
+                        mode = AgentMode.Subagent
+                    } else if m == "all" {
+                        mode = AgentMode.All
+                    }
+                }
+            }
+        }
+    }
+
+    if description.is_empty() {
+        description = DEFAULT_AGENT_DESCRIPTION
+    }
+    if body.is_empty() {
+        fail LlmError.InvalidAgentMarkdown { msg: "agent markdown has no system prompt" }
+    }
+    AgentDefinition { description, mode, system: body, permissions }
+}
+
+/// Reads and parses an agent Markdown definition from `path`.
+pub fn read_agent_definition(path: str) -> AgentDefinition needs { std.sys.Fs } fails { LlmError } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail LlmError.InvalidAgentMarkdown { msg: "agent definition missing: ${path}" },
+        std.Malformed { .. } => fail LlmError.InvalidAgentMarkdown { msg: "agent definition is not valid UTF-8: ${path}" },
+    }
+    parse_agent_markdown(raw)?
+}
+
+/// Strips every `\n?[state:...]` footer from a historical user turn.
+/// Matches `STATE_PATTERN = /\n?\[state:[^\]]*\]/g` in `brain/src/oc_plugins.ts`.
+pub fn strip_state(text: str) -> str {
+    if !text.contains("[state:") {
+        return text.clone()
+    }
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let copy_from: u64 = 0u64
+    let scan: u64 = 0u64
+    while scan < n {
+        let idx = match (try text.find_from("[state:", scan)) {
+            .Ok(pos) => pos,
+            .Err(_) => break,
+        }
+        let close = match (try text.find_from("]", idx + 7u64)) {
+            .Ok(pos) => pos,
+            .Err(_) => break,
+        }
+        let cut_start = if idx > copy_from && text.byte(idx - 1u64) == '\n' {
+            idx - 1u64
+        } else {
+            idx
+        }
+        if cut_start > copy_from {
+            let chunk: view str = text[copy_from..cut_start]
+            out.push_str(chunk)
+        }
+        copy_from = close + 1u64
+        scan = copy_from
+    }
+    if copy_from < n {
+        let tail: view str = text[copy_from..n]
+        out.push_str(tail)
+    }
+    out.to_str() ?? ""
+}
+
+/// Builds the full system prompt for a companion by appending its identity instructions
+/// (name, primary user / owner name, and personality) to `base_system`.
+pub fn build_companion_system_prompt(
+    base_system: str,
+    name: str,
+    owner_name: str,
+    personality: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(base_system.len() + name.len() + owner_name.len() + personality.len() + 128u64)
+    let trimmed_base = base_system.trim()
+    if !trimmed_base.is_empty() {
+        out.push_str(trimmed_base)
+        out.push_str("\n\n")
+    }
+    out.push_str("## Companion Identity\n")
+    let clean_name = name.trim()
+    if !clean_name.is_empty() {
+        out.push_str("Name: ")
+        out.push_str(clean_name)
+        out.push_byte('\n')
+    }
+    let clean_owner = owner_name.trim()
+    if !clean_owner.is_empty() {
+        out.push_str("Primary user: ")
+        out.push_str(clean_owner)
+        out.push_byte('\n')
+    }
+    let clean_personality = personality.trim()
+    if !clean_personality.is_empty() {
+        out.push_str("Personality: ")
+        out.push_str(clean_personality)
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,247 @@
+/// Safe Blood wrapper over the C11 `dlopen` ONNX Runtime shim (`c/lark_onnx_shim.c`).
+namespace lark_onnx
+
+/// Low-level FFI binding to the C11 ONNX Runtime shim.
+/// Ops are `priv` so callers outside `lark_onnx` use the safe linear `SileroEngine`
+/// and `SmartTurnEngine` wrappers instead of raw handles.
+pub shareable extern service OrtSys {
+    priv fn available(lib_path: std.ffi.CStr) -> i32 = "lark_ort_available";
+    priv fn silero_open(lib_path: std.ffi.CStr, model_path: std.ffi.CStr, mut err_buf: [u8]) -> std.ffi.MutPtr<u8> = "lark_ort_silero_open";
+    priv fn silero_step(handle: std.ffi.MutPtr<u8>, @ptr input576: [f32], @ptr mut state256: [f32]) -> f32 = "lark_ort_silero_step";
+    priv fn silero_close(handle: std.ffi.MutPtr<u8>) = "lark_ort_silero_close";
+    priv fn smart_turn_open(lib_path: std.ffi.CStr, model_path: std.ffi.CStr, mut err_buf: [u8]) -> std.ffi.MutPtr<u8> = "lark_ort_smart_turn_open";
+    priv fn smart_turn_predict(handle: std.ffi.MutPtr<u8>, @ptr mel_80x800: [f32]) -> f32 = "lark_ort_smart_turn_predict";
+    priv fn smart_turn_close(handle: std.ffi.MutPtr<u8>) = "lark_ort_smart_turn_close";
+}
+
+/// Linear token enforcing 1:1 pairing with `close(move engine)` while allowing `mut` methods.
+priv linear struct OrtGuard {}
+priv fn OrtGuard.open() -> OrtGuard { OrtGuard {} }
+priv fn OrtGuard.close(move g: OrtGuard) { let OrtGuard {} = g }
+
+priv fn decode_err_buf(buf: [u8], fallback: str) -> str {
+    let end: u64 = 0
+    while end < buf.len() && buf[end] != 0 {
+        end += 1
+    }
+    if end == 0 {
+        return fallback.clone()
+    }
+    std.text.from_utf8_slice(buf[0..end]) ?? fallback.clone()
+}
+
+priv fn make_err_buf() -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(512)
+    for _ in 0..512 {
+        buf.push(0)
+    }
+    buf
+}
+
+/// Returns `true` if ONNX Runtime (>= API v17) can be loaded from the default search paths.
+pub fn ort_available() -> bool needs { OrtSys } {
+    OrtSys.available(c"") != 0
+}
+
+/// Returns `true` if ONNX Runtime (>= API v17) can be loaded from `lib_path`
+/// (or default search paths when `lib_path` is empty).
+pub fn ort_available_with_lib(lib_path: str) -> bool needs { OrtSys } {
+    if lib_path.is_empty() {
+        return OrtSys.available(c"") != 0
+    }
+    provide { std.mem.Arena } {
+        let c_lib: std.ffi.CStr = try {
+            std.ffi.CStr.from_str(lib_path)?
+        } catch {
+            std.Malformed { .. } => return false
+        }
+        OrtSys.available(c_lib) != 0
+    }
+}
+
+// ---- Silero VAD v6.3 Engine ------------------------------------------------
+
+/// Shared Silero VAD v6.3 ONNX session. Thread-safe internally via mutex in the C shim.
+/// Structurally linear: must be released with `SileroEngine.close(move engine)`.
+pub struct SileroEngine {
+    priv guard: OrtGuard
+    priv handle: std.ffi.MutPtr<u8>
+}
+
+/// Verifies the pinned Silero v6.3 SHA-256 and opens an ONNX Runtime CPU session.
+pub fn SileroEngine.open(model_path: str) -> SileroEngine needs { std.sys.Fs, OrtSys } fails { OnnxError } {
+    SileroEngine.open_with_lib("", model_path)?
+}
+
+/// Verifies the pinned Silero v6.3 SHA-256 and opens a session using an explicit ORT library path
+/// (or default search paths when `lib_path` is empty).
+pub fn SileroEngine.open_with_lib(
+    lib_path: str,
+    model_path: str,
+) -> SileroEngine needs { std.sys.Fs, OrtSys } fails { OnnxError } {
+    verify_file_sha256(model_path, SILERO_SHA256)?
+    SileroEngine.open_unverified(lib_path, model_path)?
+}
+
+/// Opens a Silero ONNX session without checking the pinned SHA-256 hash.
+pub fn SileroEngine.open_unverified(
+    lib_path: str,
+    model_path: str,
+) -> SileroEngine needs { OrtSys } fails { OnnxError } {
+    let err_buf: Vec<u8> = make_err_buf()
+    let handle: std.ffi.MutPtr<u8> = provide { std.mem.Arena } {
+        let c_lib: std.ffi.CStr = if lib_path.is_empty() {
+            c""
+        } else {
+            try { std.ffi.CStr.from_str(lib_path)? } catch {
+                std.Malformed { .. } => fail OnnxError.InvalidInput { message: "lib_path contains interior NUL byte" }
+            }
+        }
+        let c_model: std.ffi.CStr = try { std.ffi.CStr.from_str(model_path)? } catch {
+            std.Malformed { .. } => fail OnnxError.InvalidInput { message: "model_path contains interior NUL byte" }
+        }
+        OrtSys.silero_open(c_lib, c_model, mut err_buf.slice_mut(0, 512))
+    }
+    if handle.is_null() {
+        let msg: str = decode_err_buf(err_buf.view_of(), "failed to open Silero ONNX session")
+        fail OnnxError.SessionFailed { message: msg }
+    }
+    SileroEngine { guard: OrtGuard.open(), handle }
+}
+
+/// Runs a single 576-sample (64 context + 512 window) inference step, updating `state256` in place.
+pub fn SileroEngine.infer_window(
+    engine: SileroEngine,
+    input576: [f32],
+    mut state256: [f32],
+) -> f32 needs { OrtSys } fails { OnnxError } {
+    if input576.len() != SILERO_INPUT_LEN {
+        fail OnnxError.InvalidInput { message: "Silero input slice must have length 576" }
+    }
+    if state256.len() != SILERO_STATE_LEN {
+        fail OnnxError.InvalidInput { message: "Silero state slice must have length 256" }
+    }
+    let prob: f32 = OrtSys.silero_step(engine.handle, input576, mut state256)
+    if prob < 0.0 || !prob.is_finite() {
+        fail OnnxError.InferenceFailed { message: "silero_vad_v6.3 inference failed" }
+    }
+    prob
+}
+
+/// Feeds little-endian 16-bit PCM bytes into `vad`, stepping the shared Silero session
+/// on every full 512-sample window.
+pub fn SileroEngine.detect_pcm16(
+    engine: SileroEngine,
+    mut vad: SileroVadState,
+    pcm16: [u8],
+) -> bool needs { OrtSys } fails { OnnxError } {
+    vad.detect_pcm16_with(pcm16) { input576, mut state256 =>
+        engine.infer_window(input576, mut state256)?
+    }?
+}
+
+/// Releases the Silero ONNX session and consumes the linear engine handle.
+pub fn SileroEngine.close(move engine: SileroEngine) needs { OrtSys } {
+    let handle: std.ffi.MutPtr<u8> = engine.handle
+    let SileroEngine { guard, .. } = engine
+    OrtSys.silero_close(handle)
+    OrtGuard.close(move guard)
+}
+
+// ---- Smart Turn v3.2 Engine ------------------------------------------------
+
+/// Smart Turn v3.2 semantic end-of-turn detector over ONNX Runtime.
+/// Structurally linear: must be released with `SmartTurnEngine.close(move engine)`.
+pub struct SmartTurnEngine {
+    priv guard: OrtGuard
+    priv handle: std.ffi.MutPtr<u8>
+    priv extractor: WhisperMelExtractor
+    priv mel_buf: Vec<f32>
+}
+
+priv fn make_mel_buf() -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(SMART_TURN_MEL_LEN)
+    for _ in 0..SMART_TURN_MEL_LEN {
+        out.push(0.0)
+    }
+    out
+}
+
+/// Verifies the pinned Smart Turn v3.2 SHA-256 and opens an ONNX Runtime CPU session.
+pub fn SmartTurnEngine.open(model_path: str) -> SmartTurnEngine needs { std.sys.Fs, OrtSys } fails { OnnxError } {
+    SmartTurnEngine.open_with_lib("", model_path)?
+}
+
+/// Verifies the pinned Smart Turn v3.2 SHA-256 and opens a session using an explicit ORT library path
+/// (or default search paths when `lib_path` is empty).
+pub fn SmartTurnEngine.open_with_lib(
+    lib_path: str,
+    model_path: str,
+) -> SmartTurnEngine needs { std.sys.Fs, OrtSys } fails { OnnxError } {
+    verify_file_sha256(model_path, SMART_TURN_SHA256)?
+    SmartTurnEngine.open_unverified(lib_path, model_path)?
+}
+
+/// Opens a Smart Turn ONNX session without checking the pinned SHA-256 hash.
+pub fn SmartTurnEngine.open_unverified(
+    lib_path: str,
+    model_path: str,
+) -> SmartTurnEngine needs { OrtSys } fails { OnnxError } {
+    let err_buf: Vec<u8> = make_err_buf()
+    let handle: std.ffi.MutPtr<u8> = provide { std.mem.Arena } {
+        let c_lib: std.ffi.CStr = if lib_path.is_empty() {
+            c""
+        } else {
+            try { std.ffi.CStr.from_str(lib_path)? } catch {
+                std.Malformed { .. } => fail OnnxError.InvalidInput { message: "lib_path contains interior NUL byte" }
+            }
+        }
+        let c_model: std.ffi.CStr = try { std.ffi.CStr.from_str(model_path)? } catch {
+            std.Malformed { .. } => fail OnnxError.InvalidInput { message: "model_path contains interior NUL byte" }
+        }
+        OrtSys.smart_turn_open(c_lib, c_model, mut err_buf.slice_mut(0, 512))
+    }
+    if handle.is_null() {
+        let msg: str = decode_err_buf(err_buf.view_of(), "failed to open Smart Turn ONNX session")
+        fail OnnxError.SessionFailed { message: msg }
+    }
+    SmartTurnEngine {
+        guard: OrtGuard.open(),
+        handle,
+        extractor: WhisperMelExtractor.new(),
+        mel_buf: make_mel_buf(),
+    }
+}
+
+/// Runs Smart Turn inference on a precomputed `[1, 80, 800]` Whisper log-mel tensor.
+pub fn SmartTurnEngine.predict_mel(
+    engine: SmartTurnEngine,
+    mel_80x800: [f32],
+) -> f32 needs { OrtSys } fails { OnnxError } {
+    if mel_80x800.len() != SMART_TURN_MEL_LEN {
+        fail OnnxError.InvalidInput { message: "Smart Turn mel slice must have length 64000 (80x800)" }
+    }
+    let prob: f32 = OrtSys.smart_turn_predict(engine.handle, mel_80x800)
+    if prob < 0.0 || !prob.is_finite() {
+        fail OnnxError.InferenceFailed { message: "smart-turn inference failed" }
+    }
+    prob
+}
+
+/// Extracts exact 80x800 Whisper log-mel features from little-endian 16-bit PCM bytes
+/// and returns Smart Turn's completion probability in `[0.0, 1.0]`.
+pub fn SmartTurnEngine.predict_pcm16(
+    mut engine: SmartTurnEngine,
+    pcm16: [u8],
+) -> f32 needs { OrtSys } fails { OnnxError } {
+    engine.extractor.extract_pcm16_into(pcm16, mut engine.mel_buf.slice_mut(0, SMART_TURN_MEL_LEN))?
+    engine.predict_mel(engine.mel_buf.view_of())?
+}
+
+/// Releases the Smart Turn ONNX session and consumes the linear engine handle.
+pub fn SmartTurnEngine.close(move engine: SmartTurnEngine) needs { OrtSys } {
+    let handle: std.ffi.MutPtr<u8> = engine.handle
+    let SmartTurnEngine { guard, .. } = engine
+    OrtSys.smart_turn_close(handle)
+    OrtGuard.close(move guard)
+}

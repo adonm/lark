@@ -1,0 +1,1025 @@
+/// Native loopback HTTP/1.1 + live SSE integration test suite for `lark_http`.
+/// Mirrors `brain/src/http.test.ts` and verifies 100% wire compatibility with
+/// `web/remote/app.js` and `crates/lark_cli/src/client.blood`.
+namespace lark_http
+
+// ---- Test harness & raw HTTP/SSE loopback client helpers --------------------
+
+priv fn loopback_cfg() -> http.ClientFetchConfig {
+    http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+}
+
+priv fn do_http(
+    method: http.Method,
+    url: str,
+    headers: [(str, str)],
+    body_opt: Option<str>,
+) -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { HttpError } {
+    provide { http.LiteralLookup, http.ClientFetch(loopback_cfg()) } {
+        let req = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout {
+            connect_ms: 5_000u64,
+            headers_ms: 5_000u64,
+            total_ms: 5_000u64,
+            idle_ms: 5_000u64,
+        })
+        for i in 0u64..headers.len() {
+            let (k, v) = headers[i]
+            req = match (try req.with_header(k, v)) {
+                .Ok(r) => r,
+                .Err(e) => fail http_error(500u16, "header error: ${std.text.show(e)}"),
+            }
+        }
+        if body_opt is .Some(payload) {
+            req = req.with_bytes_body(std.bytes.of_str(payload))
+        }
+        match (try http.Client.execute(req)) {
+            .Ok(resp) => resp,
+            .Err(e) => fail http_error(500u16, "client error: ${std.text.show(e)}"),
+        }
+    }
+}
+
+priv fn parse_json_body(resp: http.ClientResponse) -> std.json.Value fails { HttpError } {
+    match (try std.json.Value.parse_bytes(resp.bytes())) {
+        .Ok(v) => v,
+        .Err(e) => fail http_error(500u16, "json parse error: ${std.text.show(e)}"),
+    }
+}
+
+priv fn make_test_remote_dir(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, "web_remote")
+    std.sys.Fs.make_dir_all(dir)?
+    let index_html = """
+        <!doctype html>
+        <html>
+        <head>
+          <title>{{NAME}}</title>
+          <link rel="manifest" href="/remote/pwa/manifest.webmanifest?token={{TOKEN}}">
+          <link rel="stylesheet" href="/remote/page.css">
+        </head>
+        <body data-token="{{TOKEN_HTML}}">
+          <h1>{{NAME}}</h1>
+          <script src="/remote/app.js"></script>
+        </body>
+        </html>
+        """
+    std.sys.write_text(std.path.join(dir, "index.html"), index_html)?
+    std.sys.write_text(std.path.join(dir, "app.js"), "console.log('lark remote');\n")?
+    std.sys.write_text(std.path.join(dir, "page.css"), "body { color: #222; }\n")?
+    std.sys.write_text(std.path.join(dir, "oat.min.css"), "/* oat */\n")?
+    dir
+}
+
+priv fn make_test_library_dir(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let lib_dir = std.path.join(root, "library")
+    std.sys.Fs.make_dir_all(lib_dir)?
+    let db_path = std.path.join(lib_dir, "simple.db")
+    let db = bsqlite.Database.open_rw(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+    let _ = db.exec("INSERT INTO meta (key, value) VALUES ('built_at', '2026-12-01T00:00:00Z')")?
+    let _ = db.exec("CREATE TABLE pages (id INTEGER PRIMARY KEY, title TEXT NOT NULL, text TEXT NOT NULL)")?
+    let _ = db.exec("CREATE INDEX pages_title_nocase ON pages(title COLLATE NOCASE)")?
+    let _ = db.exec("CREATE VIRTUAL TABLE pages_fts USING fts5(title, text, content='pages', content_rowid='id', tokenize='porter unicode61')")?
+    let mars_text = "Mars is the fourth planet from the Sun and is known as the Red Planet because iron oxide on its surface gives it a reddish appearance. Scientists have explored Mars with rovers such as Curiosity and Perseverance for decades."
+    let jup_text = "Jupiter is the largest planet in the Solar System and a gas giant with a famous Great Red Spot storm that has raged for centuries."
+    let p1: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(1i64),
+        bsqlite.OwnedVal.Text(std.bytes.of_str("Mars")),
+        bsqlite.OwnedVal.Text(std.bytes.of_str(mars_text)),
+    ]
+    let _ = db.exec_params("INSERT INTO pages (id, title, text) VALUES (?, ?, ?)", p1.view_of())?
+    let _ = db.exec_params("INSERT INTO pages_fts (rowid, title, text) VALUES (?, ?, ?)", p1.view_of())?
+    let p2: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(2i64),
+        bsqlite.OwnedVal.Text(std.bytes.of_str("Jupiter")),
+        bsqlite.OwnedVal.Text(std.bytes.of_str(jup_text)),
+    ]
+    let _ = db.exec_params("INSERT INTO pages (id, title, text) VALUES (?, ?, ?)", p2.view_of())?
+    let _ = db.exec_params("INSERT INTO pages_fts (rowid, title, text) VALUES (?, ?, ?)", p2.view_of())?
+    lib_dir
+}
+
+priv fn open_seeded_db(db_path: str) -> lark_db.LarkDb
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { lark_db.DbError } {
+    let db = lark_db.LarkDb.open(db_path)?
+    errdefer lark_db.LarkDb.close(move db)
+    let _ = db.upsert_companion(lark_db.CompanionUpsert {
+        id: "greg",
+        name: "Greg",
+        owner_name: "Sam",
+        form: "a chameleon",
+        configured: true,
+        voice: "juniper",
+    })?
+    let _ = db.upsert_companion(lark_db.CompanionUpsert {
+        id: "mint",
+        name: "Mint",
+        owner_name: "Alex",
+        form: "a fox",
+        configured: true,
+        voice: "imogen",
+    })?
+    let _ = db.upsert_terminal(lark_db.Terminal {
+        id: "vocat-1",
+        kind: "esp-vocat",
+        companion_id: .Some("greg"),
+        ip: "127.0.0.1",
+        port: 0i64,
+        last_seen: 1000i64,
+        created_at: "2026-01-01T00:00:00Z",
+    })?
+    let _ = db.upsert_terminal(lark_db.Terminal {
+        id: "vocat-2",
+        kind: "esp-vocat",
+        companion_id: .Some("mint"),
+        ip: "127.0.0.2",
+        port: 0i64,
+        last_seen: 1000i64,
+        created_at: "2026-01-01T00:00:00Z",
+    })?
+    let _ = db.append_message(lark_db.Message {
+        id: "m-1",
+        companion_id: "greg",
+        role: "user",
+        sender: "Sam",
+        text: "Hello Greg from the kitchen",
+        source: "voice",
+        channel: "in_person",
+        ts_ms: 1_700_000_001_000i64,
+    })?
+    let _ = db.append_message(lark_db.Message {
+        id: "m-2",
+        companion_id: "greg",
+        role: "assistant",
+        sender: "Greg",
+        text: "Hello Sam! Nice to hear you.",
+        source: "voice",
+        channel: "in_person",
+        ts_ms: 1_700_000_002_000i64,
+    })?
+    let _ = db.append_message(lark_db.Message {
+        id: "m-3",
+        companion_id: "greg",
+        role: "user",
+        sender: "Sam",
+        text: "Delta chat ping",
+        source: "deltachat",
+        channel: "deltachat",
+        peer: "sam@example.org",
+        ts_ms: 1_700_000_003_000i64,
+    })?
+    db
+}
+
+priv fn build_test_router(data_dir: str) -> (lark_core.Router, str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { lark_db.DbError, lark_core.RemoteError } {
+    let db = open_seeded_db(std.path.join(data_dir, "lark.db"))?
+    let router = lark_core.Router.new(
+        lark_core.RouterConfig {
+            data_dir: data_dir.clone(),
+            http_port: 8765u16,
+            tz_offset_secs: .Some(0i32),
+            tz_name: .Some("UTC"),
+        },
+        move db,
+    )
+    errdefer lark_core.Router.release(move router)
+    router.set_model_status("stt", "ready")
+    router.set_model_status("tts", "ready")
+    router.set_model_status("smart_turn", "loading")
+    let link = router.remote_issue_local("greg", "sam@example.org", "Sam")?
+    let tok = match (try std.text.split_once(link, "token=")) {
+        .Ok(p) => p.after,
+        .Err(_) => "",
+    }
+    (move router, tok)
+}
+
+priv fn make_dummy_wav(size: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(size)
+    // RIFF....WAVE header + deterministic ascending byte pattern for exact byte-range assertions.
+    b.push_str("RIFF")
+    b.push_u32_le((size - 8u64).to_u32())
+    b.push_str("WAVE")
+    while b.len() < size {
+        let idx = b.len()
+        b.push_byte((idx & 0xffu64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---- 1. Pure unit tests for common primitives -------------------------------
+
+test "common: constant-time token compare, query, cookie, percent codec, JSON CT, and byte-range" {
+    assert token_matches("secret-123", "secret-123")
+    assert !token_matches("secret-124", "secret-123")
+    assert !token_matches("", "")
+    assert !token_matches("abc", "")
+    assert !token_matches("", "abc")
+
+    assert is_json_content_type("application/json")
+    assert is_json_content_type("Application/JSON; charset=utf-8")
+    assert is_json_content_type("application/problem+json")
+    assert !is_json_content_type("text/plain")
+    assert !is_json_content_type("application/x-www-form-urlencoded")
+    assert !is_json_content_type("")
+
+    assert percent_decode("hello%20world%2F1")? == "hello world/1"
+    assert (try percent_decode("bad%ZZ")) is .Err(HttpError { status: 400u16, .. })
+    assert (try percent_decode("trunc%2")) is .Err(HttpError { status: 400u16, .. })
+
+    assert query_param("a=1&q=mars+rovers&k=%2Fok", "q") == .Some("mars rovers")
+    assert query_param("a=1&q=mars+rovers&k=%2Fok", "k") == .Some("/ok")
+    assert query_param("a=1", "missing") is .None
+
+    assert parse_cookie_value("foo=bar; lark_remote=tok%2B123; other=x", REMOTE_COOKIE) == .Some("tok+123")
+    assert parse_cookie_value("foo=bar", REMOTE_COOKIE) is .None
+
+    let r1 = parse_byte_range("bytes=0-15", 100u64)?
+    assert r1.start == 0u64 && r1.end == 15u64
+    let r2 = parse_byte_range("bytes=90-", 100u64)?
+    assert r2.start == 90u64 && r2.end == 99u64
+    let r3 = parse_byte_range("bytes=-10", 100u64)?
+    assert r3.start == 90u64 && r3.end == 99u64
+    let r4 = parse_byte_range("bytes=0-999", 100u64)?
+    assert r4.start == 0u64 && r4.end == 99u64
+
+    assert (try parse_byte_range("bytes=100-110", 100u64)) is .Err(HttpError { status: 416u16, .. })
+    assert (try parse_byte_range("bytes=20-10", 100u64)) is .Err(HttpError { status: 416u16, .. })
+    assert (try parse_byte_range("bytes=-", 100u64)) is .Err(HttpError { status: 416u16, .. })
+    assert (try parse_byte_range("bytes=-0", 100u64)) is .Err(HttpError { status: 416u16, .. })
+    assert (try parse_byte_range("items=0-5", 100u64)) is .Err(HttpError { status: 416u16, .. })
+    assert (try parse_byte_range("bytes=0-0", 0u64)) is .Err(HttpError { status: 416u16, .. })
+}
+
+// ---- 2. Loopback Admin API integration test ---------------------------------
+
+priv fn run_admin_checks(port: u16) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let base = "http://127.0.0.1:${port}"
+    let hdr_x = [("X-Lark-Token", "admin-secret")]
+    let hdr_bearer = [("Authorization", "Bearer admin-secret")]
+    let hdr_x_json = [("X-Lark-Token", "admin-secret"), ("Content-Type", "application/json")]
+    let hdr_bearer_json = [("Authorization", "Bearer admin-secret"), ("Content-Type", "application/json")]
+    try {
+        // 1. GET /health (unauthenticated)
+        let h_resp = do_http(.Get, "${base}/health", [], .None)?
+        if h_resp.status != 200u16 { return .Some("health status ${h_resp.status}") }
+        let hj = parse_json_body(h_resp)?
+        if hj.get_view("ok")?.as_bool() != .Some(true) { return .Some("health ok != true") }
+        if hj.get_view("stt")?.as_bool() != .Some(true) { return .Some("health stt != true") }
+        if hj.get_view("tts")?.as_bool() != .Some(true) { return .Some("health tts != true") }
+        if hj.get_view("smart_turn")?.as_bool() != .Some(false) { return .Some("health smart_turn != false") }
+        if hj.get_view("models_ready")?.as_bool() != .Some(false) { return .Some("health models_ready != false") }
+        if hj.get_view("companions")?.as_u64() != .Some(2u64) { return .Some("health companions != 2") }
+
+        // 2. Auth enforcement: missing token 401, wrong token 401, both Bearer & X-Lark-Token 200
+        if (do_http(.Get, "${base}/api/companions", [], .None)?).status != 401u16 {
+            return .Some("missing admin token must be 401")
+        }
+        if (do_http(.Get, "${base}/api/companions", [("X-Lark-Token", "wrong")], .None)?).status != 401u16 {
+            return .Some("wrong X-Lark-Token must be 401")
+        }
+        if (do_http(.Get, "${base}/api/companions", [("Authorization", "Bearer wrong")], .None)?).status != 401u16 {
+            return .Some("wrong Bearer token must be 401")
+        }
+        let c_bearer = do_http(.Get, "${base}/api/companions", hdr_bearer, .None)?
+        if c_bearer.status != 200u16 { return .Some("Bearer auth failed: ${c_bearer.status}") }
+        let c_x = do_http(.Get, "${base}/api/companions", hdr_x, .None)?
+        if c_x.status != 200u16 { return .Some("X-Lark-Token auth failed: ${c_x.status}") }
+
+        // 3. GET /api/status & /api/diagnostics
+        if (do_http(.Get, "${base}/api/status", hdr_bearer, .None)?).status != 200u16 {
+            return .Some("GET /api/status failed")
+        }
+        if (do_http(.Get, "${base}/api/diagnostics", hdr_x, .None)?).status != 200u16 {
+            return .Some("GET /api/diagnostics failed")
+        }
+
+        // 4. Companions CRUD + validation
+        if (do_http(.Get, "${base}/api/companions/No%20Way", hdr_x, .None)?).status != 400u16 {
+            return .Some("invalid companion id must be 400")
+        }
+        if (do_http(.Post, "${base}/api/companions", hdr_x_json, .Some("{"))?).status != 400u16 {
+            return .Some("invalid json must be 400")
+        }
+        if (do_http(.Post, "${base}/api/companions", hdr_x_json, .Some("{\"name\":\"\"}"))?).status != 400u16 {
+            return .Some("empty name must be 400")
+        }
+        if (do_http(.Post, "${base}/api/companions", hdr_x_json, .Some("{\"name\":\"Greg\"}"))?).status != 409u16 {
+            return .Some("duplicate companion must be 409")
+        }
+        let created = do_http(.Post, "${base}/api/companions", hdr_bearer_json, .Some("{\"name\":\"Pip\",\"form\":\"a wren\",\"owner_name\":\"Lee\"}"))?
+        if created.status != 201u16 { return .Some("POST /api/companions status ${created.status}") }
+        let cj = parse_json_body(created)?
+        if cj.get_view("id")?.as_str() != .Some("pip") { return .Some("created id != pip") }
+
+        let patched = do_http(.Patch, "${base}/api/companions/greg", hdr_x_json, .Some("{\"form\":\"a fox\",\"owner_name\":\"Jordan\"}"))?
+        if patched.status != 200u16 { return .Some("PATCH companion failed") }
+        let pj = parse_json_body(patched)?
+        if pj.get_view("form")?.as_str() != .Some("a fox") || pj.get_view("owner_name")?.as_str() != .Some("Jordan") {
+            return .Some("PATCH companion mismatch")
+        }
+        let del_pip = do_http(.Delete, "${base}/api/companions/pip", hdr_x, .None)?
+        if del_pip.status != 204u16 { return .Some("DELETE companion status ${del_pip.status}") }
+        if (do_http(.Get, "${base}/api/companions/pip", hdr_x, .None)?).status != 404u16 {
+            return .Some("deleted companion should be 404")
+        }
+        // Reset session works even without brain
+        if (do_http(.Post, "${base}/api/companions/greg/reset", hdr_x_json, .Some("{}"))?).status != 200u16 {
+            return .Some("POST /api/companions/greg/reset failed")
+        }
+        // Say on offline companion -> 409
+        if (do_http(.Post, "${base}/api/companions/greg/say", hdr_x_json, .Some("{\"text\":\"hi\"}"))?).status != 409u16 {
+            return .Some("offline say should be 409")
+        }
+
+        // 5. Terminals + volume float rejection + attach/chime/power/led
+        let t_list = do_http(.Get, "${base}/api/terminals", hdr_x, .None)?
+        if t_list.status != 200u16 { return .Some("GET /api/terminals failed") }
+        let att_ok = do_http(.Post, "${base}/api/terminals/vocat-1/attach", hdr_x_json, .Some("{\"companion_id\":\"greg\"}"))?
+        if att_ok.status != 200u16 { return .Some("POST attach failed: ${att_ok.status}") }
+        let vol_ok = do_http(.Post, "${base}/api/terminals/vocat-1/volume", hdr_x_json, .Some("{\"volume\":50}"))?
+        if vol_ok.status != 200u16 { return .Some("POST volume failed") }
+        let vj = parse_json_body(vol_ok)?
+        if vj.get_view("volume")?.as_i64() != .Some(50i64) { return .Some("volume != 50") }
+        if (do_http(.Post, "${base}/api/terminals/vocat-1/volume", hdr_x_json, .Some("{\"volume\":1.5}"))?).status != 400u16 {
+            return .Some("float volume must be 400")
+        }
+        // Offline chime / power / led -> 409, invalid chime kind / led mode -> 400
+        if (do_http(.Post, "${base}/api/terminals/vocat-1/chime", hdr_x_json, .Some("{\"kind\":\"bogus\"}"))?).status != 400u16 {
+            return .Some("invalid chime kind must be 400")
+        }
+        if (do_http(.Post, "${base}/api/terminals/vocat-1/chime", hdr_x_json, .Some("{\"kind\":\"tap\"}"))?).status != 409u16 {
+            return .Some("offline chime must be 409")
+        }
+        if (do_http(.Post, "${base}/api/terminals/vocat-1/power", hdr_x_json, .Some("{\"level\":80}"))?).status != 409u16 {
+            return .Some("offline power must be 409")
+        }
+        if (do_http(.Post, "${base}/api/terminals/vocat-1/led", hdr_x_json, .Some("{\"mode\":\"bogus\"}"))?).status != 400u16 {
+            return .Some("invalid led mode must be 400")
+        }
+        if (do_http(.Post, "${base}/api/terminals/vocat-1/led", hdr_x_json, .Some("{\"mode\":\"on\",\"r\":255}"))?).status != 409u16 {
+            return .Some("offline led must be 409")
+        }
+        if (do_http(.Post, "${base}/api/broadcast", hdr_x_json, .Some("{\"text\":\"Dinner\"}"))?).status != 409u16 {
+            return .Some("offline broadcast must be 409")
+        }
+
+        // 6. Intercom 404 unknown / 409 offline
+        if (do_http(.Post, "${base}/api/intercom", hdr_x_json, .Some("{\"to\":\"nobody\",\"text\":\"hi\"}"))?).status != 404u16 {
+            return .Some("intercom unknown must be 404")
+        }
+        if (do_http(.Post, "${base}/api/intercom", hdr_x_json, .Some("{\"to\":\"greg\",\"text\":\"hi\"}"))?).status != 409u16 {
+            return .Some("intercom offline must be 409")
+        }
+
+        // 7. Models GET & PATCH
+        let m_get = do_http(.Get, "${base}/api/models", hdr_x, .None)?
+        if m_get.status != 200u16 { return .Some("GET /api/models failed") }
+        let m_patch = do_http(.Patch, "${base}/api/models", hdr_bearer_json, .Some("{\"primary\":\"opencode-go/test-model\"}"))?
+        if m_patch.status != 200u16 { return .Some("PATCH /api/models status ${m_patch.status}") }
+        let mj = parse_json_body(m_patch)?
+        if mj.get_view("primary")?.as_str() != .Some("opencode-go/test-model") {
+            return .Some("PATCH /api/models did not persist primary")
+        }
+
+        // 8. Admin Memories POST/GET/DELETE
+        let mem_post = do_http(.Post, "${base}/api/memories", hdr_x_json, .Some("{\"scope\":\"family\",\"key\":\"wifi\",\"value\":\"guest42\"}"))?
+        if mem_post.status != 200u16 { return .Some("POST /api/memories failed") }
+        let mem_get = do_http(.Get, "${base}/api/memories?companion=greg", hdr_x, .None)?
+        if mem_get.status != 200u16 { return .Some("GET /api/memories failed") }
+        let mem_txt = std.text.from_utf8_lossy(mem_get.bytes())
+        if !mem_txt.contains("guest42") { return .Some("GET /api/memories missing guest42") }
+        let mem_del = do_http(.Delete, "${base}/api/memories/shared/wifi", hdr_x, .None)?
+        if mem_del.status != 200u16 { return .Some("DELETE /api/memories failed") }
+
+        // 9. Admin Timers POST/GET/PATCH/DELETE
+        let tm_post = do_http(.Post, "${base}/api/timers", hdr_bearer_json, .Some("{\"companion_id\":\"greg\",\"in_seconds\":120,\"label\":\"Pasta\"}"))?
+        if tm_post.status != 200u16 { return .Some("POST /api/timers status ${tm_post.status}") }
+        let tmj = parse_json_body(tm_post)?
+        let .Some(tm_obj) = tmj.get_view("timer") else { return .Some("missing timer object") }
+        let .Some(tm_id) = tm_obj.get_view("id")?.as_str() else { return .Some("missing timer id") }
+        if tm_obj.get_view("remaining_seconds").is_none() { return .Some("missing remaining_seconds") }
+        let tm_patch = do_http(.Patch, "${base}/api/timers/${tm_id}", hdr_x_json, .Some("{\"label\":\"Tea\"}"))?
+        if tm_patch.status != 200u16 { return .Some("PATCH /api/timers failed") }
+        let tm_list = do_http(.Get, "${base}/api/timers?companion=greg", hdr_x, .None)?
+        if tm_list.status != 200u16 || !std.text.from_utf8_lossy(tm_list.bytes()).contains("Tea") {
+            return .Some("GET /api/timers missing updated Tea")
+        }
+        let tm_del = do_http(.Delete, "${base}/api/timers/${tm_id}", hdr_x, .None)?
+        if tm_del.status != 200u16 { return .Some("DELETE /api/timers failed") }
+
+        // 10. Library search, read, list, stats
+        let lib_s = do_http(.Get, "${base}/api/library/search?q=Mars&source=simple&limit=5", hdr_x, .None)?
+        if lib_s.status != 200u16 { return .Some("library search failed: ${lib_s.status}") }
+        let lib_sj = parse_json_body(lib_s)?
+        let .Some(res_arr) = lib_sj.get_view("results") else { return .Some("library search missing results") }
+        if res_arr.len() == 0u64 { return .Some("library search returned 0 results") }
+        let lib_r = do_http(.Get, "${base}/api/library/read?source=simple&ref=Mars", hdr_x, .None)?
+        if lib_r.status != 200u16 || !std.text.from_utf8_lossy(lib_r.bytes()).contains("Red Planet") {
+            return .Some("library read failed")
+        }
+        if (do_http(.Get, "${base}/api/library/list?source=simple&limit=10", hdr_x, .None)?).status != 200u16 {
+            return .Some("library list failed")
+        }
+        if (do_http(.Get, "${base}/api/library/stats", hdr_x, .None)?).status != 200u16 {
+            return .Some("library stats failed")
+        }
+
+        // 11. Remote tunnels & token mint
+        if (do_http(.Get, "${base}/api/remote/tunnels", hdr_x, .None)?).status != 200u16 {
+            return .Some("GET /api/remote/tunnels failed")
+        }
+        let tok_res = do_http(.Post, "${base}/api/remote/token", hdr_x_json, .Some("{\"companion_id\":\"mint\",\"contact\":\"alex@example.org\",\"contact_name\":\"Alex\"}"))?
+        if tok_res.status != 200u16 { return .Some("POST /api/remote/token failed") }
+        let tok_j = parse_json_body(tok_res)?
+        if (tok_j.get_view("token")?.as_str() ?? "").is_empty() { return .Some("minted token empty") }
+
+        // 12. OTA containment & traversal refusal
+        if (do_http(.Get, "${base}/ota/fw.bin", [], .None)?).status != 401u16 {
+            return .Some("OTA without token must be 401")
+        }
+        let ota_ok = do_http(.Get, "${base}/ota/fw.bin", hdr_x, .None)?
+        if ota_ok.status != 200u16 || std.text.from_utf8_lossy(ota_ok.bytes()) != "firmware" {
+            return .Some("OTA valid file failed")
+        }
+        if (do_http(.Get, "${base}/ota/%2e%2e%2flark.db", hdr_x, .None)?).status != 404u16 {
+            return .Some("OTA traversal must be 404")
+        }
+        .None
+    } catch {
+        HttpError { message, .. } => .Some("admin error: ${message}"),
+    }
+}
+
+test "loopback admin API: /health, Bearer & X-Lark-Token auth, companions, terminals, models, memories, timers, library, OTA" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let tmp = std.test.TempDir.with_prefix("lark-http-admin")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let remote_dir = make_test_remote_dir(tmp.path())?
+        let lib_dir = make_test_library_dir(tmp.path())?
+        let ota_dir = std.path.join(tmp.path(), "ota")
+        std.sys.Fs.make_dir_all(ota_dir)?
+        std.sys.write_text(std.path.join(ota_dir, "fw.bin"), "firmware")?
+
+        let (router, _tok) = build_test_router(tmp.path())?
+        let cfg = HttpConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            admin_token: "admin-secret",
+            remote_dir,
+            data_dir: tmp.path().clone(),
+            library_dir: lib_dir,
+        }
+        let srv = HttpServer.start(cfg, move router)?
+        let port = srv.bound_port()
+        assert port > 0u16
+        let handle = srv.handle()
+        defer HttpHandle.release(move handle)
+
+        let ctrl = handle.share()
+        let srv_slot = HttpServer.into_slot(move srv)
+        let err_opt: Option<str> = scope {
+            let t_srv = fork { serve_slot(srv_slot.share()) }
+            assert ctrl.wait_ready(5_000_000_000u64)
+            let check_err = run_admin_checks(port)
+            ctrl.shutdown()
+            std.tasks.Task.join_ok(move t_srv)
+            check_err
+        }
+        release_slot(move srv_slot)
+        HttpHandle.release(move ctrl)
+        assert err_opt is .None
+    }
+}
+
+// ---- 3. Loopback /remote PWA, WAV Byte-Range, CSRF & Scope Isolation test ---
+
+priv fn run_remote_and_csrf_checks(port: u16, token: str, wav_name: str, expected_wav: [u8]) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let base = "http://127.0.0.1:${port}"
+    let cookie_val = "lark_remote=${percent_encode(token)}"
+    let hdr_tok = [("X-Lark-Remote-Token", token.clone())]
+    let hdr_json = [("X-Lark-Remote-Token", token.clone()), ("Content-Type", "application/json")]
+    try {
+        // 1. GET /remote page render + Set-Cookie + CSP
+        let page = do_http(.Get, "${base}/remote?token=${percent_encode(token)}", [], .None)?
+        if page.status != 200u16 { return .Some("GET /remote status ${page.status}") }
+        let html = std.text.from_utf8_lossy(page.bytes())
+        if !html.contains("<title>Greg</title>") { return .Some("GET /remote missing companion title") }
+        if !html.contains("data-token=\"${token}\"") { return .Some("GET /remote missing token attr") }
+        let set_cookie = page.header("set-cookie") ?? ""
+        if !set_cookie.contains("lark_remote=") || !set_cookie.contains("HttpOnly") || !set_cookie.contains("SameSite=Lax") {
+            return .Some("bad Set-Cookie: ${set_cookie}")
+        }
+        let csp = page.header("content-security-policy") ?? ""
+        if !csp.contains("frame-ancestors 'none'") { return .Some("missing CSP") }
+
+        // Static assets & PWA manifest/icons
+        let app_js = do_http(.Get, "${base}/remote/app.js", [], .None)?
+        if app_js.status != 200u16 { return .Some("GET /remote/app.js status ${app_js.status}") }
+        if (do_http(.Get, "${base}/remote/index.html", [], .None)?).status != 404u16 {
+            return .Some("GET /remote/index.html should be 404")
+        }
+        if (do_http(.Get, "${base}/remote/..%2Flark.db", [], .None)?).status != 404u16 {
+            return .Some("GET /remote/ traversal should be 404")
+        }
+        let manifest = do_http(.Get, "${base}/remote/pwa/manifest.json?token=${percent_encode(token)}", [], .None)?
+        if manifest.status != 200u16 { return .Some("manifest.json status ${manifest.status}") }
+        let icon = do_http(.Get, "${base}/remote/pwa/icon-192.png", [("Cookie", cookie_val.clone())], .None)?
+        if icon.status != 200u16 || icon.bytes().len() < 16u64 { return .Some("icon-192 failed") }
+
+        // 2. Cookie & query auth work for GET routes
+        if (do_http(.Get, "${base}/remote/api/captures", [("Cookie", cookie_val.clone())], .None)?).status != 200u16 {
+            return .Some("cookie GET captures failed")
+        }
+        if (do_http(.Get, "${base}/remote/api/captures?token=${percent_encode(token)}", [], .None)?).status != 200u16 {
+            return .Some("query GET captures failed")
+        }
+
+        // 3. History endpoint + bad channel / cursor validation
+        let hist = do_http(.Get, "${base}/remote/api/history?channel=all&limit=10", hdr_tok, .None)?
+        if hist.status != 200u16 { return .Some("GET history failed") }
+        let hj = parse_json_body(hist)?
+        let .Some(items) = hj.get_view("items") else { return .Some("history missing items") }
+        if items.len() != 3u64 { return .Some("expected 3 history items, got ${items.len()}") }
+        if (do_http(.Get, "${base}/remote/api/history?channel=email", hdr_tok, .None)?).status != 400u16 {
+            return .Some("bad channel should be 400")
+        }
+        if (do_http(.Get, "${base}/remote/api/history?cursor=bm90LWEtY3Vyc29y", hdr_tok, .None)?).status != 400u16 {
+            return .Some("bad cursor should be 400")
+        }
+
+        // 4. WAV capture full + Range: bytes=0-15 (206) + invalid Range (416)
+        let wav_url = "${base}/remote/api/captures/${percent_encode(wav_name)}.wav"
+        let wav_full = do_http(.Get, wav_url, hdr_tok, .None)?
+        if wav_full.status != 200u16 || wav_full.bytes().len() != expected_wav.len() {
+            return .Some("WAV full status=${wav_full.status} len=${wav_full.bytes().len()}")
+        }
+        let wav_part = do_http(.Get, wav_url, [("X-Lark-Remote-Token", token.clone()), ("Range", "bytes=0-15")], .None)?
+        if wav_part.status != 206u16 { return .Some("WAV partial expected 206, got ${wav_part.status}") }
+        if wav_part.bytes().len() != 16u64 { return .Some("WAV partial len != 16") }
+        let cr = wav_part.header("content-range") ?? ""
+        if cr != "bytes 0-15/${expected_wav.len()}" { return .Some("bad Content-Range: ${cr}") }
+        for i in 0u64..16u64 {
+            if wav_part.bytes()[i] != expected_wav[i] {
+                return .Some("WAV partial byte mismatch at ${i}")
+            }
+        }
+        let wav_416 = do_http(.Get, wav_url, [("X-Lark-Remote-Token", token.clone()), ("Range", "bytes=99999-100000")], .None)?
+        if wav_416.status != 416u16 { return .Some("WAV invalid range expected 416, got ${wav_416.status}") }
+
+        // 5. Exhaustive CSRF contract tests:
+        //    - cookie-only POST/DELETE -> 401
+        //    - query-only POST -> 401
+        //    - text/plain / form-urlencoded / missing CT -> 415
+        if (do_http(.Post, "${base}/remote/api/owner", [("Cookie", cookie_val.clone()), ("Content-Type", "application/json")], .Some("{\"owner_name\":\"Mallory\"}"))?).status != 401u16 {
+            return .Some("cookie-only POST must be 401")
+        }
+        if (do_http(.Post, "${base}/remote/api/owner?token=${percent_encode(token)}", [("Content-Type", "application/json")], .Some("{\"owner_name\":\"Mallory\"}"))?).status != 401u16 {
+            return .Some("query-only POST must be 401")
+        }
+        if (do_http(.Delete, "${base}/remote/api/timers/nonexistent", [("Cookie", cookie_val.clone())], .None)?).status != 401u16 {
+            return .Some("cookie-only DELETE must be 401")
+        }
+        if (do_http(.Post, "${base}/remote/api/owner", [("X-Lark-Remote-Token", token.clone()), ("Content-Type", "text/plain")], .Some("{\"owner_name\":\"Mallory\"}"))?).status != 415u16 {
+            return .Some("text/plain POST must be 415")
+        }
+        if (do_http(.Post, "${base}/remote/api/owner", [("X-Lark-Remote-Token", token.clone()), ("Content-Type", "application/x-www-form-urlencoded")], .Some("owner_name=Mallory"))?).status != 415u16 {
+            return .Some("form-urlencoded POST must be 415")
+        }
+        if (do_http(.Post, "${base}/remote/api/owner", hdr_tok, .Some("{\"owner_name\":\"Mallory\"}"))?).status != 415u16 {
+            return .Some("missing Content-Type POST must be 415")
+        }
+
+        // 6. Cross-companion scope isolation (403 on owner, volume, memories)
+        if (do_http(.Post, "${base}/remote/api/owner", hdr_json, .Some("{\"companion_id\":\"mint\",\"owner_name\":\"Mallory\"}"))?).status != 403u16 {
+            return .Some("cross-companion owner must be 403")
+        }
+        if (do_http(.Post, "${base}/remote/api/volume", hdr_json, .Some("{\"terminal\":\"vocat-2\",\"volume\":20}"))?).status != 403u16 {
+            return .Some("cross-companion volume must be 403")
+        }
+        if (do_http(.Post, "${base}/remote/api/memories", hdr_json, .Some("{\"scope\":\"companion:mint\",\"key\":\"k\",\"value\":\"v\"}"))?).status != 403u16 {
+            return .Some("cross-companion memory POST must be 403")
+        }
+        if (do_http(.Delete, "${base}/remote/api/memories/companion%3Amint/k", hdr_tok, .None)?).status != 403u16 {
+            return .Some("cross-companion memory DELETE must be 403")
+        }
+
+        // 7. Remote memories API: family->shared, updated_by from contact_name, optimistic 409, case-insensitive remove
+        let app1 = do_http(.Post, "${base}/remote/api/memories", hdr_json, .Some("{\"scope\":\"family\",\"op\":\"append\",\"key\":\"groceries\",\"value\":\"milk\"}"))?
+        if app1.status != 200u16 { return .Some("append1 status ${app1.status}") }
+        let b1 = parse_json_body(app1)?
+        let .Some(m1) = b1.get_view("memory") else { return .Some("append1 missing memory") }
+        if m1.get_view("scope")?.as_str() != .Some("shared") { return .Some("family did not normalize to shared") }
+        if m1.get_view("updated_by")?.as_str() != .Some("Sam") { return .Some("updated_by != Sam") }
+        if m1.get_view("updatedBy")?.as_str() != .Some("Sam") { return .Some("updatedBy != Sam") }
+        if m1.get_view("version")?.as_i64() != .Some(1i64) { return .Some("version != 1") }
+
+        let app2 = do_http(.Post, "${base}/remote/api/memories", hdr_json, .Some("{\"scope\":\"shared\",\"op\":\"append\",\"key\":\"groceries\",\"value\":\"eggs\",\"expected_version\":1}"))?
+        if app2.status != 200u16 { return .Some("append2 status ${app2.status}") }
+
+        // Stale expected_version -> 409 Conflict
+        let stale = do_http(.Post, "${base}/remote/api/memories", hdr_json, .Some("{\"scope\":\"shared\",\"op\":\"append\",\"key\":\"groceries\",\"value\":\"bread\",\"expected_version\":1}"))?
+        if stale.status != 409u16 { return .Some("stale version expected 409, got ${stale.status}") }
+
+        // Oversized memory (> 16_384 UTF-8 bytes) -> 400
+        let big_buf = std.bytes.Bytes.with_capacity(17_000u64)
+        big_buf.push_str("{\"scope\":\"shared\",\"key\":\"huge\",\"value\":\"")
+        for _ in 0u64..16_500u64 { big_buf.push_byte('a') }
+        big_buf.push_str("\"}")
+        let big_str = big_buf.to_str() ?? ""
+        let big_res = do_http(.Post, "${base}/remote/api/memories", hdr_json, .Some(big_str))?
+        if big_res.status != 400u16 { return .Some("oversized memory expected 400, got ${big_res.status}") }
+
+        // Portrait 404 when companion has no portrait
+        if (do_http(.Get, "${base}/remote/api/portrait", hdr_tok, .None)?).status != 404u16 {
+            return .Some("missing portrait expected 404")
+        }
+
+        // Case-insensitive remove ("MILK" removes "milk")
+        let rm = do_http(.Post, "${base}/remote/api/memories", hdr_json, .Some("{\"scope\":\"shared\",\"op\":\"remove\",\"key\":\"groceries\",\"value\":\"MILK\"}"))?
+        if rm.status != 200u16 { return .Some("remove status ${rm.status}") }
+        let rmj = parse_json_body(rm)?
+        if rmj.get_view("removed")?.as_u64() != .Some(1u64) { return .Some("removed != 1") }
+        let .Some(rm_mem) = rmj.get_view("memory") else { return .Some("missing memory on remove") }
+        let .Some(rm_val) = rm_mem.get_view("value") else { return .Some("missing memory.value on remove") }
+        if rm_val.len() != 1u64 || rm_val.at_view(0u64)?.as_str() != .Some("eggs") {
+            return .Some("expected [\"eggs\"] after case-insensitive remove")
+        }
+
+        // Valid remote timers + models + volume + owner mutations
+        if (do_http(.Post, "${base}/remote/api/volume", hdr_json, .Some("{\"terminal\":\"vocat-1\",\"volume\":65}"))?).status != 200u16 {
+            return .Some("in-scope remote volume failed")
+        }
+        if (do_http(.Post, "${base}/remote/api/models", hdr_json, .Some("{\"fallback\":\"opencode-go/fb-model\"}"))?).status != 200u16 {
+            return .Some("remote models POST failed")
+        }
+        let rt = do_http(.Post, "${base}/remote/api/timers", hdr_json, .Some("{\"in_seconds\":300,\"label\":\"Soup\"}"))?
+        if rt.status != 200u16 { return .Some("remote timer POST failed") }
+        let rtj = parse_json_body(rt)?
+        let .Some(rt_id) = rtj.get_view("timer")?.get_view("id")?.as_str() else { return .Some("missing remote timer id") }
+        if (do_http(.Delete, "${base}/remote/api/timers/${rt_id}", hdr_tok, .None)?).status != 200u16 {
+            return .Some("remote timer DELETE failed")
+        }
+
+        // Revoke token clears cookie (Max-Age=0) and invalidates future calls (401)
+        let rev = do_http(.Post, "${base}/remote/api/revoke", hdr_json, .Some("{}"))?
+        if rev.status != 200u16 { return .Some("revoke status ${rev.status}") }
+        let rev_cookie = rev.header("set-cookie") ?? ""
+        if !rev_cookie.contains("Max-Age=0") { return .Some("revoke missing Max-Age=0 cookie") }
+        if (do_http(.Get, "${base}/remote/api/captures", hdr_tok, .None)?).status != 401u16 {
+            return .Some("revoked token must return 401")
+        }
+        .None
+    } catch {
+        HttpError { message, .. } => .Some("remote error: ${message}"),
+    }
+}
+
+test "loopback /remote PWA, byte-range WAV 206/416, CSRF guard 401/415, scope isolation 403, and memories 409" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let tmp = std.test.TempDir.with_prefix("lark-http-remote")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let remote_dir = make_test_remote_dir(tmp.path())?
+        let (router, tok) = build_test_router(tmp.path())?
+        let wav_bytes = make_dummy_wav(256u64)
+        let saved_cap = match (try router.capture_save_wav("greg", .Some("sample1"), wav_bytes.view_of())) {
+            .Ok(c) => c,
+            .Err(e) => {
+                lark_core.Router.release(move router)
+                fail e
+            }
+        }
+
+        let cfg = HttpConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            admin_token: "admin-secret",
+            remote_dir,
+            data_dir: tmp.path().clone(),
+        }
+        let srv = HttpServer.start(cfg, move router)?
+        let port = srv.bound_port()
+        let handle = srv.handle()
+        defer HttpHandle.release(move handle)
+
+        let ctrl = handle.share()
+        let srv_slot = HttpServer.into_slot(move srv)
+        let err_opt: Option<str> = scope {
+            let t_srv = fork { serve_slot(srv_slot.share()) }
+            assert ctrl.wait_ready(5_000_000_000u64)
+            let check_err = run_remote_and_csrf_checks(port, tok, saved_cap.name, wav_bytes.view_of())
+            ctrl.shutdown()
+            std.tasks.Task.join_ok(move t_srv)
+            check_err
+        }
+        release_slot(move srv_slot)
+        HttpHandle.release(move ctrl)
+        assert err_opt is .None
+    }
+}
+
+// ---- 4. Real live /remote/events SSE streaming push test --------------------
+
+priv fn read_sse_until(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    needle: str,
+    timeout_ns: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    defer { if (try std.sys.Poll.close(mut poller)).is_err() { () } }
+    if (try std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Readable),
+    )) is .Err(_) {
+        return .None
+    }
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        let cur = std.text.from_utf8_lossy(buf.view_of())
+        if cur.contains(needle) {
+            return .Some(cur)
+        }
+        if std.sys.Clock.now() >= deadline {
+            return .None
+        }
+        match (try std.sys.Net.recv_upto(fd, mut buf, 8192u64)) {
+            .Ok(0u64) => return .None
+            .Ok(_) => continue
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if (try std.sys.Poll.wait(mut poller, mut events, .Some(25_000_000u64))).is_err() {
+                    return .None
+                }
+            }
+            .Err(_) => return .None
+        }
+    }
+}
+
+priv fn run_live_sse_check(port: u16, token: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    let fd = match (try std.sys.Net.connect(addr, .None)) {
+        .Ok(f) => f,
+        .Err(e) => return .Some("SSE connect failed: ${e.kind.message()}"),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req_text = "GET /remote/events?token=${percent_encode(token)} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAccept: text/event-stream\r\n\r\n"
+    if (try std.sys.Net.send(fd, req_text)) is .Err(e) {
+        return .Some("SSE request write failed: ${e.kind.message()}")
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        return .Some("set_nonblocking failed")
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    // 1. Receive SSE headers, retry directive, and initial `event: state` snapshot.
+    let .Some(initial_stream) = read_sse_until(fd, mut rx, "event: state\ndata:", 5_000_000_000u64) else {
+        return .Some("did not receive initial SSE state event")
+    }
+    if !initial_stream.contains("text/event-stream") || !initial_stream.contains("retry: 2000") {
+        return .Some("missing SSE headers or retry: 2000")
+    }
+    // Wait until the initial event frame completes (ends with \n\n after Greg).
+    let .Some(with_greg) = read_sse_until(fd, mut rx, "\"name\":\"Greg\"", 5_000_000_000u64) else {
+        return .Some("initial SSE state missing Greg")
+    }
+    let _ = with_greg
+
+    // Clear buffer so we ONLY inspect fresh frames pushed AFTER the mutation.
+    rx.clear()
+
+    // 2. Second HTTP client mutates a shared memory via POST /remote/api/memories.
+    let mut_err: Option<str> = try {
+        let r = do_http(
+            .Post,
+            "http://127.0.0.1:${port}/remote/api/memories",
+            [("X-Lark-Remote-Token", token.clone()), ("Content-Type", "application/json")],
+            .Some("{\"scope\":\"family\",\"op\":\"append\",\"key\":\"groceries\",\"value\":\"sourdough\"}"),
+        )?
+        if r.status == 200u16 { .None } else { .Some("memory mutation returned ${r.status}") }
+    } catch {
+        HttpError { message, .. } => .Some("memory mutation error: ${message}"),
+    }
+    if mut_err is .Some(msg) {
+        return .Some(msg)
+    }
+
+    // 3. SSE client must receive the live updated `event: state` containing "sourdough" and "Sam"!
+    let .Some(pushed) = read_sse_until(fd, mut rx, "sourdough", 5_000_000_000u64) else {
+        return .Some("SSE did not push updated state frame with sourdough")
+    }
+    if !pushed.contains("event: state\ndata:") || !pushed.contains("groceries") || !pushed.contains("Sam") {
+        return .Some("pushed SSE frame malformed: ${pushed}")
+    }
+    .None
+}
+
+test "loopback live /remote/events SSE pushes initial snapshot and real-time memory mutation frames" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let tmp = std.test.TempDir.with_prefix("lark-http-sse")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let remote_dir = make_test_remote_dir(tmp.path())?
+        let (router, tok) = build_test_router(tmp.path())?
+        let cfg = HttpConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            admin_token: "admin-secret",
+            remote_dir,
+            data_dir: tmp.path().clone(),
+        }
+        let srv = HttpServer.start(cfg, move router)?
+        let port = srv.bound_port()
+        let handle = srv.handle()
+        defer HttpHandle.release(move handle)
+
+        let ctrl = handle.share()
+        let srv_slot = HttpServer.into_slot(move srv)
+        let err_opt: Option<str> = scope {
+            let t_srv = fork { serve_slot(srv_slot.share()) }
+            assert ctrl.wait_ready(5_000_000_000u64)
+            let sse_err = run_live_sse_check(port, tok)
+            ctrl.shutdown()
+            std.tasks.Task.join_ok(move t_srv)
+            sse_err
+        }
+        release_slot(move srv_slot)
+        HttpHandle.release(move ctrl)
+        assert err_opt is .None
+    }
+}
+
+// ---- 5. Portrait ETag/304, Capture Transcribe/Delete, Keep-Alive & Chunked --
+
+priv fn run_extra_http_checks(port: u16, token: str, wav_name: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let base = "http://127.0.0.1:${port}"
+    let hdr_tok = [("X-Lark-Remote-Token", token.clone())]
+    let hdr_json = [("X-Lark-Remote-Token", token.clone()), ("Content-Type", "application/json")]
+    try {
+        // 1. Portrait 200 + ETag -> 304 Not Modified on If-None-Match
+        let p1 = do_http(.Get, "${base}/remote/api/portrait", hdr_tok, .None)?
+        if p1.status != 200u16 || p1.bytes().len() < 8u64 {
+            return .Some("portrait expected 200 PNG, got ${p1.status}")
+        }
+        let etag = p1.header("etag") ?? ""
+        if etag.is_empty() { return .Some("portrait missing ETag") }
+        let p2 = do_http(.Get, "${base}/remote/api/portrait", [("X-Lark-Remote-Token", token.clone()), ("If-None-Match", etag)], .None)?
+        if p2.status != 304u16 { return .Some("portrait If-None-Match expected 304, got ${p2.status}") }
+
+        // 2. Capture transcribe (cached sidecar .txt) + DELETE capture
+        let tr = do_http(.Post, "${base}/remote/api/captures/${percent_encode(wav_name)}/transcribe", hdr_json, .Some("{}"))?
+        if tr.status != 200u16 { return .Some("transcribe expected 200, got ${tr.status}") }
+        let trj = parse_json_body(tr)?
+        if trj.get_view("transcript")?.as_str() != .Some("hello room test") {
+            return .Some("unexpected cached transcript")
+        }
+        if (do_http(.Post, "${base}/remote/api/captures/missing/transcribe", hdr_json, .Some("{}"))?).status != 404u16 {
+            return .Some("missing capture transcribe expected 404")
+        }
+        let del = do_http(.Delete, "${base}/remote/api/captures/${percent_encode(wav_name)}", hdr_tok, .None)?
+        if del.status != 204u16 { return .Some("DELETE capture expected 204, got ${del.status}") }
+        if (do_http(.Get, "${base}/remote/api/captures/${percent_encode(wav_name)}.wav", hdr_tok, .None)?).status != 404u16 {
+            return .Some("deleted capture wav expected 404")
+        }
+
+        // 3. HTTP/1.1 Keep-Alive (two sequential requests) + Transfer-Encoding: chunked POST
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+        let fd = match (try std.sys.Net.connect(addr, .None)) {
+            .Ok(f) => f,
+            .Err(e) => return .Some("raw connect failed: ${e.kind.message()}"),
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+            return .Some("set_nonblocking failed")
+        }
+        let chunk_payload = "{\"scope\":\"shared\",\"key\":\"chunked_k\",\"value\":\"chunked_v\"}"
+        let chunk_len_hex = std.enc.hex_str([(chunk_payload.len() & 0xffu64).to_u8()])
+        let raw_req1 = "POST /api/memories HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer admin-secret\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n${chunk_len_hex}\r\n${chunk_payload}\r\n0\r\n\r\n"
+        if (try std.sys.Net.send(fd, raw_req1)) is .Err(e) {
+            return .Some("chunked send failed: ${e.kind.message()}")
+        }
+        let rx = std.bytes.Bytes.with_capacity(4096u64)
+        let .Some(r1) = read_sse_until(fd, mut rx, "chunked_v", 5_000_000_000u64) else {
+            return .Some("did not receive chunked POST response")
+        }
+        if !r1.contains("200 OK") { return .Some("chunked POST not 200 OK") }
+        rx.clear()
+        let raw_req2 = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
+        if (try std.sys.Net.send(fd, raw_req2)) is .Err(e) {
+            return .Some("keep-alive second send failed: ${e.kind.message()}")
+        }
+        let .Some(r2) = read_sse_until(fd, mut rx, "\"ok\":true", 5_000_000_000u64) else {
+            return .Some("did not receive second keep-alive response")
+        }
+        if !r2.contains("200 OK") { return .Some("keep-alive GET /health not 200 OK") }
+        .None
+    } catch {
+        HttpError { message, .. } => .Some("extra http error: ${message}"),
+    }
+}
+
+test "loopback portrait ETag/304, capture transcribe/delete, HTTP/1.1 keep-alive, and chunked POST" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let tmp = std.test.TempDir.with_prefix("lark-http-extra")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let remote_dir = make_test_remote_dir(tmp.path())?
+        let (router, tok) = build_test_router(tmp.path())?
+
+        // Create a valid 32-hex portrait directory with sheet.png and attach it to "greg".
+        let pid = "0123456789abcdef0123456789abcdef"
+        let pdir = std.path.join(std.path.join(tmp.path(), "portraits"), pid)
+        if (try std.sys.Fs.make_dir_all(pdir)).is_err() {
+            lark_core.Router.release(move router)
+            assert false
+            return
+        }
+        let png_vec: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+        if (try std.sys.Fs.write(std.path.join(pdir, "sheet.png"), png_vec)).is_err() {
+            lark_core.Router.release(move router)
+            assert false
+            return
+        }
+        if (try router.patch_companion("greg", lark_db.CompanionPatch { portrait_id: .Some(pid) })).is_err() {
+            lark_core.Router.release(move router)
+            assert false
+            return
+        }
+
+        // Save a capture + cached .txt transcript sidecar.
+        let wav_bytes = make_dummy_wav(128u64)
+        let saved_cap = match (try router.capture_save_wav("greg", .Some("clip1"), wav_bytes.view_of())) {
+            .Ok(c) => c,
+            .Err(e) => {
+                lark_core.Router.release(move router)
+                fail e
+            }
+        }
+        let txt_path = std.path.join(std.path.join(std.path.join(tmp.path(), "captures"), "greg"), "${saved_cap.name}.txt")
+        if (try std.sys.write_text(txt_path, "hello room test\n")).is_err() {
+            lark_core.Router.release(move router)
+            assert false
+            return
+        }
+
+        let cfg = HttpConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            admin_token: "admin-secret",
+            remote_dir,
+            data_dir: tmp.path().clone(),
+        }
+        let srv = HttpServer.start(cfg, move router)?
+        let port = srv.bound_port()
+        let handle = srv.handle()
+        defer HttpHandle.release(move handle)
+
+        let ctrl = handle.share()
+        let srv_slot = HttpServer.into_slot(move srv)
+        let err_opt: Option<str> = scope {
+            let t_srv = fork { serve_slot(srv_slot.share()) }
+            assert ctrl.wait_ready(5_000_000_000u64)
+            let check_err = run_extra_http_checks(port, tok, saved_cap.name)
+            ctrl.shutdown()
+            std.tasks.Task.join_ok(move t_srv)
+            check_err
+        }
+        release_slot(move srv_slot)
+        HttpHandle.release(move ctrl)
+        assert err_opt is .None
+    }
+}

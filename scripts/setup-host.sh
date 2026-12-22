@@ -27,13 +27,33 @@ while (($#)); do
     esac
 done
 
+resolve_blood() {
+    local candidate
+    if [[ -n ${LARK_BLOOD_BIN:-} && -x $LARK_BLOOD_BIN ]]; then
+        printf '%s\n' "$LARK_BLOOD_BIN"
+        return 0
+    fi
+    if candidate=$(command -v blood 2>/dev/null); then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    for candidate in "$HOME/.blood/bin/blood" "$HOME/.local/blood/blood"; do
+        if [[ -x $candidate ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 for cmd in curl sha256sum tar; do
     command -v "$cmd" >/dev/null || { echo "Install $cmd before running setup." >&2; exit 1; }
 done
 if ! "$models_only"; then
-    for cmd in node npm python3 systemctl ffmpeg; do
+    for cmd in python3 systemctl ffmpeg; do
         command -v "$cmd" >/dev/null || { echo "Install $cmd before running setup." >&2; exit 1; }
     done
+    blood_bin=$(resolve_blood) || { echo "Install Blood (~/.blood/bin/blood) before running setup." >&2; exit 1; }
     systemctl --user show-environment >/dev/null
 fi
 
@@ -87,17 +107,24 @@ install_deltachat_rpc() (
 )
 install_deltachat_rpc
 
-(cd "$REPO_DIR/brain" && npm ci --no-audit --no-fund)
-(cd "$REPO_DIR/brain" && node -e 'require.resolve("onnxruntime-node"); require.resolve("sharp");') ||
-    { echo 'Required native packages (onnxruntime-node, sharp) are missing.' >&2; exit 1; }
+# Build native Blood daemon (`larkd`) and operator CLI / TUI (`lark`).
+mkdir -p -- "$REPO_DIR/blood/bin" "$data/bin" "$data/lib" "$units" "$config/lark"
+(
+    cd "$REPO_DIR/blood"
+    unset CC
+    "$blood_bin" build lark_daemon.main -o "$REPO_DIR/blood/bin/larkd"
+    "$blood_bin" build lark_cli.main -o "$REPO_DIR/blood/bin/lark"
+)
+install -m 700 "$REPO_DIR/blood/bin/larkd" "$data/bin/larkd.new"
+mv -f "$data/bin/larkd.new" "$data/bin/larkd"
+install -m 755 "$REPO_DIR/blood/bin/lark" "$data/bin/lark.new"
+mv -f "$data/bin/lark.new" "$data/bin/lark"
 
-mkdir -p -- "$data" "$units" "$config/lark"
 wrap="$data/lark"
 ln -sfn -- "$REPO_DIR/scripts/lark" "$wrap"
 python3 "$REPO_DIR/scripts/setup/lark_env.py" "$env_file"
-node_bin=$(node -p 'process.execPath')
 python3 "$REPO_DIR/scripts/setup/systemd_units.py" "$REPO_DIR" "$data_home" \
-    "$node_bin" "$units" "$env_file"
+    "$data/bin/larkd" "$units" "$env_file"
 
 systemctl --user daemon-reload
 systemctl --user enable lark.service
@@ -123,5 +150,5 @@ wait_for_service
 
 printf '%s\n' 'Default voices: Juniper (juniper); Sterling (sterling) for storytelling.'
 printf '%s\n' 'Speech runs locally via Hex STT (parakeet_unified_en) and Gradium Phonon TTS (ptts-openai-server).'
-printf '%s\n' 'lark.service runs the unified Node 26 host (terminals, speech, companions, Delta Chat, OpenCode, HTTP).'
+printf '%s\n' 'lark.service runs the native Blood host (larkd: terminals, speech, companions, Delta Chat, LLM, HTTP/SSE).'
 printf 'Configure firmware/sdkconfig.local as shown in README.md. The Lark token is in %s.\n' "$env_file"

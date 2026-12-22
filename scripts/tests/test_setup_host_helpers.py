@@ -50,10 +50,10 @@ class SystemdUnitsTest(unittest.TestCase):
                 (repo / "scripts" / "setup" / name).write_text(
                     (REPO / "scripts" / "setup" / name).read_text())
             data_home = tmp / "data home"
-            node_bin = tmp / "bin" / "node"
+            larkd_bin = tmp / "bin" / "larkd"
             env_file = tmp / "custom.env"
             rendered = systemd_units.render_units(
-                repo, data_home, node_bin, units, env_file)
+                repo, data_home, larkd_bin, units, env_file)
             self.assertEqual(set(rendered), set(systemd_units.UNIT_NAMES))
             for name, text in rendered.items():
                 self.assertIsNone(re.search(r"@[A-Z_]+@", text), name)
@@ -64,7 +64,7 @@ class SystemdUnitsTest(unittest.TestCase):
             unit = rendered["lark.service"]
             self.assertIn("After=network-online.target", unit)
             self.assertIn("Wants=network-online.target", unit)
-            self.assertIn(f'ExecStart="{node_bin}" "{repo}/brain/src/main.ts"', unit)
+            self.assertIn(f'ExecStart="{larkd_bin}"', unit)
             self.assertIn('Environment="MALLOC_ARENA_MAX=2"', unit)
 
 

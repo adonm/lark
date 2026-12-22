@@ -1,0 +1,104 @@
+namespace lark_pixel
+
+pub const VOCAT_SIDE: u32 = 360
+pub const BOX3_W: u32 = 320
+pub const BOX3_H: u32 = 240
+
+/// Chroma-key RGB565-BE pixel (bright magenta #FF00FF) representing transparency in sprite buffers.
+pub const TRANSPARENT_KEY_565: u16 = 0xf81f
+
+@derive(Copy, Eq, Show)
+pub enum PixelError {
+    InvalidGeometry
+    QrEmpty
+    QrDataTooLong
+    InvalidPortraitSheet
+    ImageDecodeFailed
+    ImageEncodeFailed
+    ImageResizeFailed
+    Lz4Corrupt
+}
+
+/// Physical display geometry and safe-area layout bounds for a Lark terminal.
+@derive(Copy, Eq, Show)
+pub struct DisplaySpec {
+    pub w: u32
+    pub h: u32
+    pub round: bool
+    pub safe_x: u32
+    pub safe_y: u32
+    pub safe_w: u32
+    pub safe_h: u32
+    pub body_scale: u32
+    pub title_scale: u32
+}
+
+/// Geometry spec for VoCat 360x360 circular display (inscribed safe square 54..306).
+pub fn vocat_spec() -> DisplaySpec {
+    DisplaySpec {
+        w: VOCAT_SIDE,
+        h: VOCAT_SIDE,
+        round: true,
+        safe_x: 54,
+        safe_y: 54,
+        safe_w: 252,
+        safe_h: 252,
+        body_scale: 2,
+        title_scale: 3,
+    }
+}
+
+/// Geometry spec for ESP32-S3-BOX-3 320x240 rectangular display (safe margins 8..312 x 8..232).
+pub fn box3_spec() -> DisplaySpec {
+    DisplaySpec {
+        w: BOX3_W,
+        h: BOX3_H,
+        round: false,
+        safe_x: 8,
+        safe_y: 8,
+        safe_w: 304,
+        safe_h: 224,
+        body_scale: 2,
+        title_scale: 2,
+    }
+}
+
+/// Select the canonical display spec for a terminal's reported dimensions and shape.
+pub fn spec_for_geometry(w: u32, h: u32, round: bool) -> DisplaySpec {
+    if round && w == VOCAT_SIDE && h == VOCAT_SIDE {
+        return vocat_spec()
+    }
+    if !round && w == BOX3_W && h == BOX3_H {
+        return box3_spec()
+    }
+    if round {
+        let side = if w < h { w } else { h }
+        // Inscribed square half-side ~ side * 70 / 200 (safe inside side / (2 * sqrt(2))).
+        let inset = (side * 15) / 100
+        let sw = if side > inset * 2 { side - inset * 2 } else { side }
+        return DisplaySpec {
+            w,
+            h,
+            round: true,
+            safe_x: (w - sw) / 2,
+            safe_y: (h - sw) / 2,
+            safe_w: sw,
+            safe_h: sw,
+            body_scale: 2,
+            title_scale: 3,
+        }
+    }
+    let mx: u32 = if w >= 32 { 8 } else { 0 }
+    let my: u32 = if h >= 32 { 8 } else { 0 }
+    DisplaySpec {
+        w,
+        h,
+        round: false,
+        safe_x: mx,
+        safe_y: my,
+        safe_w: w - mx * 2,
+        safe_h: h - my * 2,
+        body_scale: 2,
+        title_scale: 2,
+    }
+}

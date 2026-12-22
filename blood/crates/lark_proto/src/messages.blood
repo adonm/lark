@@ -1,0 +1,603 @@
+/// Terminal <-> Edge message payloads and codecs for Lark wire protocol v2.
+namespace lark_proto
+
+/// Hard upper bound on decoded RGB565 frame buffers (16 MiB) to defend against LZ4 bombs.
+priv const MAX_DECODED_FRAME_BYTES: u64 = 16_777_216
+
+// ---- UTF-8 str8 helpers ----------------------------------------------------
+
+/// Returns the largest valid UTF-8 prefix length of `s` that is at most 255 bytes.
+priv fn clip_str8_len(s: str) -> u64 {
+    if s.len() <= 255 {
+        s.len()
+    } else {
+        s.floor_char_boundary(255)
+    }
+}
+
+/// Decodes a UTF-8 byte slice into an owned `str`, mapping invalid UTF-8 to `ProtoError.InvalidUtf8`.
+priv fn decode_utf8(slice: [u8]) -> str fails { ProtoError } {
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+}
+
+// ---- Terminal -> Edge message structs --------------------------------------
+
+@derive(Eq, Show)
+pub struct HelloMsg {
+    pub proto_version: u8,
+    pub flags: u8,
+    pub width: u16,
+    pub height: u16,
+    pub shape: u8,
+    pub id: str,
+    pub board: str,
+    pub firmware: str,
+    pub token: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TelemetryMsg {
+    pub wifi_rssi: i8,
+    pub battery_pct: i8,
+    pub cpu_pct: u8,
+    pub flags: u8,
+    pub free_heap: u32,
+    pub uptime_s: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TapMsg {
+    pub x: u16,
+    pub y: u16,
+    pub rev_lo: u16,
+}
+
+@derive(Eq, Show)
+pub struct RecPcmMsg {
+    pub session: u16,
+    pub pcm: Vec<u8>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecEndMsg {
+    pub session: u16,
+    pub cancelled: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TtsAckMsg {
+    pub aborted: bool,
+    pub audio_id: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct InputMsg {
+    pub kind: u8,
+    pub id: u8,
+    pub value: u8,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SensorsMsg {
+    pub temp_c_x100: i16,
+    pub humidity_x100: u16,
+    pub battery_mv: u16,
+    pub flags: u8,
+    pub reserved: u8 = 0,
+}
+
+// ---- Edge -> Terminal message structs --------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct WelcomeMsg {
+    pub proto_version: u8 = PROTO_VERSION,
+}
+
+@derive(Eq, Show)
+pub struct RejectMsg {
+    pub reason: u8,
+    pub msg: str,
+}
+
+@derive(Eq, Show)
+pub struct FrameMsg {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+    pub rev_lo: u16,
+    pub codec: u8,
+    pub data: Vec<u8>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecCtrlMsg {
+    pub op: u8,
+    pub session: u16,
+}
+
+@derive(Copy, Eq, Show)
+pub struct TtsCtrlMsg {
+    pub op: u8,
+    pub audio_id: u32,
+}
+
+@derive(Eq, Show)
+pub struct TtsPcmMsg {
+    pub pcm: Vec<u8>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChimeMsg {
+    pub kind: u8,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PowerMsg {
+    pub level: u8,
+}
+
+@derive(Copy, Eq, Show)
+pub struct VolumeMsg {
+    pub level: u8,
+}
+
+@derive(Copy, Eq, Show)
+pub struct LedMsg {
+    pub mode: u8,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub period_ms: u16,
+}
+
+// ---- Terminal -> Edge codecs -----------------------------------------------
+
+pub fn encode_hello(m: HelloMsg) -> Vec<u8> {
+    let id_len = clip_str8_len(m.id)
+    let board_len = clip_str8_len(m.board)
+    let fw_len = clip_str8_len(m.firmware)
+    let tok_len = clip_str8_len(m.token)
+    let out = std.bytes.Bytes.with_capacity(11 + id_len + board_len + fw_len + tok_len)
+    out.push_byte(m.proto_version)
+    out.push_byte(m.flags)
+    out.push_u16_le(m.width)
+    out.push_u16_le(m.height)
+    out.push_byte(m.shape)
+    out.push_byte(id_len.to_u8())
+    out.push_byte(board_len.to_u8())
+    out.push_byte(fw_len.to_u8())
+    out.push_byte(tok_len.to_u8())
+    out.push_str_range(m.id, 0, id_len)
+    out.push_str_range(m.board, 0, board_len)
+    out.push_str_range(m.firmware, 0, fw_len)
+    out.push_str_range(m.token, 0, tok_len)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_hello(buf: [u8]) -> HelloMsg fails { ProtoError } {
+    if buf.len() < 11 {
+        fail .Truncated
+    }
+    let id_len = buf[7].to_u64()
+    let board_len = buf[8].to_u64()
+    let fw_len = buf[9].to_u64()
+    let tok_len = buf[10].to_u64()
+    let need = 11 + id_len + board_len + fw_len + tok_len
+    if buf.len() < need {
+        fail .Truncated
+    }
+    let id_end = 11 + id_len
+    let board_end = id_end + board_len
+    let fw_end = board_end + fw_len
+    let tok_end = fw_end + tok_len
+    HelloMsg {
+        proto_version: buf[0],
+        flags: buf[1],
+        width: std.bytes.load_u16_le(buf, 2),
+        height: std.bytes.load_u16_le(buf, 4),
+        shape: buf[6],
+        id: decode_utf8(buf[11..id_end])?,
+        board: decode_utf8(buf[id_end..board_end])?,
+        firmware: decode_utf8(buf[board_end..fw_end])?,
+        token: decode_utf8(buf[fw_end..tok_end])?,
+    }
+}
+
+pub fn encode_telemetry(m: TelemetryMsg) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(12)
+    out.push_byte(m.wifi_rssi.to_u8())
+    out.push_byte(m.battery_pct.to_u8())
+    out.push_byte(m.cpu_pct)
+    out.push_byte(m.flags)
+    out.push_u32_le(m.free_heap)
+    out.push_u32_le(m.uptime_s)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_telemetry(buf: [u8]) -> TelemetryMsg fails { ProtoError } {
+    if buf.len() < 12 {
+        fail .Truncated
+    }
+    TelemetryMsg {
+        wifi_rssi: buf[0].to_i8(),
+        battery_pct: buf[1].to_i8(),
+        cpu_pct: buf[2],
+        flags: buf[3],
+        free_heap: std.bytes.load_u32_le(buf, 4),
+        uptime_s: std.bytes.load_u32_le(buf, 8),
+    }
+}
+
+pub fn encode_tap(m: TapMsg) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(6)
+    out.push_u16_le(m.x)
+    out.push_u16_le(m.y)
+    out.push_u16_le(m.rev_lo)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_tap(buf: [u8]) -> TapMsg fails { ProtoError } {
+    if buf.len() < 6 {
+        fail .Truncated
+    }
+    TapMsg {
+        x: std.bytes.load_u16_le(buf, 0),
+        y: std.bytes.load_u16_le(buf, 2),
+        rev_lo: std.bytes.load_u16_le(buf, 4),
+    }
+}
+
+pub fn encode_rec_pcm(m: RecPcmMsg) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2 + m.pcm.len())
+    out.push_u16_le(m.session)
+    out.push_bytes(m.pcm.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_rec_pcm(buf: [u8]) -> RecPcmMsg fails { ProtoError } {
+    if buf.len() < 2 {
+        fail .Truncated
+    }
+    RecPcmMsg {
+        session: std.bytes.load_u16_le(buf, 0),
+        pcm: copy_slice(buf[2..buf.len()]),
+    }
+}
+
+pub fn encode_rec_end(m: RecEndMsg) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(3)
+    out.push_u16_le(m.session)
+    out.push_byte(if m.cancelled { 1 } else { 0 })
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_rec_end(buf: [u8]) -> RecEndMsg fails { ProtoError } {
+    if buf.len() < 3 {
+        fail .Truncated
+    }
+    RecEndMsg {
+        session: std.bytes.load_u16_le(buf, 0),
+        cancelled: buf[2] != 0,
+    }
+}
+
+pub fn encode_tts_ack(m: TtsAckMsg) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5)
+    out.push_byte(if m.aborted { 1 } else { 0 })
+    out.push_u32_le(m.audio_id)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_tts_ack(buf: [u8]) -> TtsAckMsg fails { ProtoError } {
+    if buf.len() < 5 {
+        fail .Truncated
+    }
+    TtsAckMsg {
+        aborted: buf[0] != 0,
+        audio_id: std.bytes.load_u32_le(buf, 1),
+    }
+}
+
+pub fn encode_input(m: InputMsg) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(3)
+    out.push_byte(m.kind)
+    out.push_byte(m.id)
+    out.push_byte(m.value)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_input(buf: [u8]) -> InputMsg fails { ProtoError } {
+    if buf.len() < 3 {
+        fail .Truncated
+    }
+    InputMsg {
+        kind: buf[0],
+        id: buf[1],
+        value: buf[2],
+    }
+}
+
+pub fn encode_sensors(m: SensorsMsg) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_u16_le(m.temp_c_x100.to_u16())
+    out.push_u16_le(m.humidity_x100)
+    out.push_u16_le(m.battery_mv)
+    out.push_byte(m.flags)
+    out.push_byte(m.reserved)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_sensors(buf: [u8]) -> SensorsMsg fails { ProtoError } {
+    if buf.len() < 8 {
+        fail .Truncated
+    }
+    SensorsMsg {
+        temp_c_x100: std.bytes.load_i16_le(buf, 0),
+        humidity_x100: std.bytes.load_u16_le(buf, 2),
+        battery_mv: std.bytes.load_u16_le(buf, 4),
+        flags: buf[6],
+        reserved: buf[7],
+    }
+}
+
+pub fn encode_ping_pong(ts_low32: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_u32_le(ts_low32)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_ping_pong(buf: [u8]) -> u32 fails { ProtoError } {
+    if buf.len() < 4 {
+        fail .Truncated
+    }
+    std.bytes.load_u32_le(buf, 0)
+}
+
+// ---- Edge -> Terminal codecs -----------------------------------------------
+
+pub fn encode_welcome(m: WelcomeMsg) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1)
+    out.push_byte(m.proto_version)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_welcome(buf: [u8]) -> WelcomeMsg fails { ProtoError } {
+    if buf.len() < 1 {
+        fail .Truncated
+    }
+    WelcomeMsg { proto_version: buf[0] }
+}
+
+pub fn encode_reject(m: RejectMsg) -> Vec<u8> {
+    let msg_len = clip_str8_len(m.msg)
+    let out = std.bytes.Bytes.with_capacity(2 + msg_len)
+    out.push_byte(m.reason)
+    out.push_byte(msg_len.to_u8())
+    out.push_str_range(m.msg, 0, msg_len)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_reject(buf: [u8]) -> RejectMsg fails { ProtoError } {
+    if buf.len() < 2 {
+        fail .Truncated
+    }
+    let msg_len = buf[1].to_u64()
+    if buf.len() < 2 + msg_len {
+        fail .Truncated
+    }
+    RejectMsg {
+        reason: buf[0],
+        msg: decode_utf8(buf[2..2 + msg_len])?,
+    }
+}
+
+pub fn encode_frame(m: FrameMsg) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(11 + m.data.len())
+    out.push_u16_le(m.x)
+    out.push_u16_le(m.y)
+    out.push_u16_le(m.w)
+    out.push_u16_le(m.h)
+    out.push_u16_le(m.rev_lo)
+    out.push_byte(m.codec)
+    out.push_bytes(m.data.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_frame(buf: [u8]) -> FrameMsg fails { ProtoError } {
+    if buf.len() < 11 {
+        fail .Truncated
+    }
+    FrameMsg {
+        x: std.bytes.load_u16_le(buf, 0),
+        y: std.bytes.load_u16_le(buf, 2),
+        w: std.bytes.load_u16_le(buf, 4),
+        h: std.bytes.load_u16_le(buf, 6),
+        rev_lo: std.bytes.load_u16_le(buf, 8),
+        codec: buf[10],
+        data: copy_slice(buf[11..buf.len()]),
+    }
+}
+
+/// Builds a `FrameMsg` for an RGB565 rectangle, selecting `FRAME_CODEC_LZ4` when
+/// raw LZ4 block compression is strictly smaller than `raw_rgb565`, else `FRAME_CODEC_RAW`.
+pub fn encode_frame_best(
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    rev_lo: u16,
+    raw_rgb565: [u8],
+) -> FrameMsg {
+    let compressed_res = try lz4.compress_block(raw_rgb565)
+    match move compressed_res {
+        .Ok(comp) if comp.len() < raw_rgb565.len() => FrameMsg {
+            x,
+            y,
+            w,
+            h,
+            rev_lo,
+            codec: FRAME_CODEC_LZ4,
+            data: move comp,
+        },
+        _ => FrameMsg {
+            x,
+            y,
+            w,
+            h,
+            rev_lo,
+            codec: FRAME_CODEC_RAW,
+            data: copy_slice(raw_rgb565),
+        },
+    }
+}
+
+/// Decodes a `FrameMsg`'s pixel payload (RAW or LZ4 block) into `w * h * 2` RGB565 bytes.
+pub fn decode_frame_pixels(frame: FrameMsg) -> Vec<u8> fails { ProtoError } {
+    let expected: u64 = frame.w.to_u64() * frame.h.to_u64() * 2
+    if expected > MAX_DECODED_FRAME_BYTES {
+        fail .PayloadTooLarge { len: expected }
+    }
+    match frame.codec {
+        FRAME_CODEC_RAW => {
+            if frame.data.len() < expected {
+                fail .Truncated
+            }
+            if frame.data.len() > expected {
+                fail .BadField { msg: "raw frame data exceeds w * h * 2" }
+            }
+            copy_slice(frame.data.view_of())
+        },
+        FRAME_CODEC_LZ4 => {
+            if expected == 0 {
+                if frame.data.len() == 0 {
+                    return []
+                }
+                fail .Lz4Failed
+            }
+            let pixels = lz4.decompress_block(frame.data.view_of(), expected) catch {
+                lz4.Error.Truncated
+                | lz4.Error.Corrupt
+                | lz4.Error.OutputTooLarge
+                | lz4.Error.BadMagic
+                | lz4.Error.UnsupportedVersion
+                | lz4.Error.UnsupportedFeature
+                | lz4.Error.HeaderChecksumMismatch
+                | lz4.Error.ChecksumMismatch => fail .Lz4Failed
+            }
+            if pixels.len() != expected {
+                fail .Lz4Failed
+            }
+            pixels
+        },
+        _ => fail .BadField { msg: "unknown frame codec" },
+    }
+}
+
+pub fn encode_rec_ctrl(m: RecCtrlMsg) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(3)
+    out.push_byte(m.op)
+    out.push_u16_le(m.session)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_rec_ctrl(buf: [u8]) -> RecCtrlMsg fails { ProtoError } {
+    if buf.len() < 3 {
+        fail .Truncated
+    }
+    RecCtrlMsg {
+        op: buf[0],
+        session: std.bytes.load_u16_le(buf, 1),
+    }
+}
+
+pub fn encode_tts_ctrl(m: TtsCtrlMsg) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5)
+    out.push_byte(m.op)
+    out.push_u32_le(m.audio_id)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_tts_ctrl(buf: [u8]) -> TtsCtrlMsg fails { ProtoError } {
+    if buf.len() < 5 {
+        fail .Truncated
+    }
+    TtsCtrlMsg {
+        op: buf[0],
+        audio_id: std.bytes.load_u32_le(buf, 1),
+    }
+}
+
+pub fn encode_tts_pcm(m: TtsPcmMsg) -> Vec<u8> {
+    copy_slice(m.pcm.view_of())
+}
+
+pub fn decode_tts_pcm(buf: [u8]) -> TtsPcmMsg {
+    TtsPcmMsg { pcm: copy_slice(buf) }
+}
+
+pub fn encode_chime(m: ChimeMsg) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1)
+    out.push_byte(m.kind)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_chime(buf: [u8]) -> ChimeMsg fails { ProtoError } {
+    if buf.len() < 1 {
+        fail .Truncated
+    }
+    ChimeMsg { kind: buf[0] }
+}
+
+pub fn encode_power(m: PowerMsg) -> Vec<u8> {
+    let level: u8 = if m.level > 100 { 100 } else { m.level }
+    let out = std.bytes.Bytes.with_capacity(1)
+    out.push_byte(level)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_power(buf: [u8]) -> PowerMsg fails { ProtoError } {
+    if buf.len() < 1 {
+        fail .Truncated
+    }
+    PowerMsg { level: buf[0] }
+}
+
+pub fn encode_volume(m: VolumeMsg) -> Vec<u8> {
+    let level: u8 = if m.level > 100 { 100 } else { m.level }
+    let out = std.bytes.Bytes.with_capacity(1)
+    out.push_byte(level)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_volume(buf: [u8]) -> VolumeMsg fails { ProtoError } {
+    if buf.len() < 1 {
+        fail .Truncated
+    }
+    VolumeMsg { level: buf[0] }
+}
+
+pub fn encode_led(m: LedMsg) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(6)
+    out.push_byte(m.mode)
+    out.push_byte(m.r)
+    out.push_byte(m.g)
+    out.push_byte(m.b)
+    out.push_u16_le(m.period_ms)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_led(buf: [u8]) -> LedMsg fails { ProtoError } {
+    if buf.len() < 6 {
+        fail .Truncated
+    }
+    LedMsg {
+        mode: buf[0],
+        r: buf[1],
+        g: buf[2],
+        b: buf[3],
+        period_ms: std.bytes.load_u16_le(buf, 4),
+    }
+}

@@ -1,0 +1,1732 @@
+namespace lark_llm
+
+/// Maximum UTF-8 byte length of a serialized JSON memory value (16 KiB).
+pub const MAX_MEMORY_BYTES: u64 = 16_384u64
+
+/// Output returned by every native Lark tool execution.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ToolResult {
+    pub ok: bool,
+    pub json: str,
+}
+
+/// Spoken announcement event emitted by the `emit` tool.
+@derive(std.Eq, std.Show, std.Json)
+pub struct EmitEvent {
+    pub to: Option<str> = .None,
+    pub say: Option<str> = .None,
+}
+
+/// Musical note entry for `audio` (`op: "tune"`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct TuneNote {
+    pub note: str,
+    pub beats: f64,
+}
+
+/// Status card screen payload for `display` (`action: "card"`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct DisplayCard {
+    pub heading: str,
+    pub title: Option<str> = .None,
+    pub body: Option<str> = .None,
+    pub accent: Option<str> = .None,
+    pub progress: Option<i64> = .None,
+}
+
+/// 24x24 pixel-art canvas payload for `display` (`action: "canvas"`).
+@derive(std.Eq, std.Show)
+pub struct DisplayCanvas {
+    pub grid: Vec<str>,
+    pub title: Option<str> = .None,
+    pub caption: Option<str> = .None,
+    pub accent: Option<str> = .None,
+    pub palette: Vec<(str, str)> = [],
+}
+
+/// Status LED command payload for `led`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct LedCommand {
+    pub mode: str,
+    pub r: Option<i64> = .None,
+    pub g: Option<i64> = .None,
+    pub b: Option<i64> = .None,
+    pub period_ms: Option<i64> = .None,
+}
+
+/// Async portrait generation specification for `patch.companion.portrait`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PortraitSpec {
+    pub prompt: str,
+    pub form: Option<str> = .None,
+    pub recolor: Option<str> = .None,
+    pub edit: Option<bool> = .None,
+    pub style: Option<str> = .None,
+}
+
+/// Timer create/update payload for `patch.timer`.
+@derive(std.Eq, std.Show)
+pub struct TimerEdit {
+    pub in_seconds: Option<f64> = .None,
+    pub at: Option<str> = .None,
+    pub label: Option<str> = .None,
+    pub say: Option<str> = .None,
+    pub chime: Option<str> = .None,
+    pub notes: Option<Vec<str>> = .None,
+    pub wake_agent: Option<bool> = .None,
+    pub r#recur: Option<str> = .None,
+}
+
+/// Live terminal hardware capability and sensor snapshot returned by `ToolHost.hardware_info`.
+@derive(std.Eq, std.Show)
+pub struct HardwareInfo {
+    pub online: bool,
+    pub capabilities_json: str,
+    pub sensors_json: Option<str> = .None,
+}
+
+/// Per-call metadata supplied to native tool execution.
+@derive(std.Eq, std.Show)
+pub struct ToolContext {
+    pub session_id: str,
+    pub companion_id: Option<str> = .None,
+    pub now_ms: Option<i64> = .None,
+    pub tz_offset_secs: Option<i32> = .None,
+    pub tz_name: Option<str> = .None,
+}
+
+/// Host callback service wired by `lark_core` (or tests) to handle hardware, timer,
+/// speech, portrait, and change-notification side effects from the 7 native Lark tools.
+pub service ToolHost default ToolHost.Unwired {
+    fn on_emit(event: EmitEvent) fails { LlmError };
+    fn audio_metronome(companion_id: str, bpm: i64, beats: i64, duration_s: i64) -> str fails { LlmError };
+    fn audio_tune(companion_id: str, tempo: i64, style: str, notes: [TuneNote], title: Option<str>) -> str fails { LlmError };
+    fn audio_ambient(companion_id: str, kind: str, duration_s: i64, sleep_dim: bool) -> str fails { LlmError };
+    fn audio_stop(companion_id: str) -> str fails { LlmError };
+    fn display_card(companion_id: str, card: DisplayCard, duration_s: f64) -> str fails { LlmError };
+    fn display_canvas(companion_id: str, canvas: DisplayCanvas, duration_s: f64) -> str fails { LlmError };
+    fn display_brightness(companion_id: str, level: i64) -> str fails { LlmError };
+    fn display_clear(companion_id: str) -> str fails { LlmError };
+    fn led_set(companion_id: str, cmd: LedCommand, duration_s: Option<f64>) -> str fails { LlmError };
+    fn timer_list(companion_id: str) -> Option<str> fails { LlmError };
+    fn timer_set(companion_id: str, edit: TimerEdit) -> str fails { LlmError };
+    fn timer_update(id: str, companion_id: str, edit: TimerEdit) -> str fails { LlmError };
+    fn timer_cancel(companion_id: str, id: Option<str>, all: bool) -> Vec<str> fails { LlmError };
+    fn terminal_for_companion(companion_id: str) -> Option<str>;
+    fn hardware_info(terminal_id: str) -> Option<HardwareInfo>;
+    fn set_volume(terminal_id: str, volume: i64) -> bool;
+    fn refresh_companion(companion_id: str);
+    fn on_memory_change();
+    fn request_portrait(companion_id: str, spec: PortraitSpec) fails { LlmError };
+    fn on_companion_updated(session_id: str, companion: lark_db.Companion);
+}
+
+/// Default `ToolHost` layer where optional hardware/timer/portrait backends report unavailable
+/// and pure DB/memory/library tools operate standalone.
+pub layer ToolHost.Unwired: ToolHost {
+    fn on_emit(_event: EmitEvent) fails { LlmError } {}
+    fn audio_metronome(_companion_id: str, _bpm: i64, _beats: i64, _duration_s: i64) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "audio is unavailable" }
+    }
+    fn audio_tune(_companion_id: str, _tempo: i64, _style: str, _notes: [TuneNote], _title: Option<str>) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "audio is unavailable" }
+    }
+    fn audio_ambient(_companion_id: str, _kind: str, _duration_s: i64, _sleep_dim: bool) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "ambient audio is unavailable" }
+    }
+    fn audio_stop(_companion_id: str) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "audio is unavailable" }
+    }
+    fn display_card(_companion_id: str, _card: DisplayCard, _duration_s: f64) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "display is unavailable" }
+    }
+    fn display_canvas(_companion_id: str, _canvas: DisplayCanvas, _duration_s: f64) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "display is unavailable" }
+    }
+    fn display_brightness(_companion_id: str, _level: i64) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "display is unavailable" }
+    }
+    fn display_clear(_companion_id: str) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "display is unavailable" }
+    }
+    fn led_set(_companion_id: str, _cmd: LedCommand, _duration_s: Option<f64>) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "led is unavailable" }
+    }
+    fn timer_list(_companion_id: str) -> Option<str> fails { LlmError } {
+        .None
+    }
+    fn timer_set(_companion_id: str, _edit: TimerEdit) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "timers are unavailable" }
+    }
+    fn timer_update(_id: str, _companion_id: str, _edit: TimerEdit) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "timers are unavailable" }
+    }
+    fn timer_cancel(_companion_id: str, _id: Option<str>, _all: bool) -> Vec<str> fails { LlmError } {
+        fail LlmError.ToolInput { msg: "timers are unavailable" }
+    }
+    fn terminal_for_companion(_companion_id: str) -> Option<str> { .None }
+    fn hardware_info(_terminal_id: str) -> Option<HardwareInfo> { .None }
+    fn set_volume(_terminal_id: str, _volume: i64) -> bool { false }
+    fn refresh_companion(_companion_id: str) {}
+    fn on_memory_change() {}
+    fn request_portrait(_companion_id: str, _spec: PortraitSpec) fails { LlmError } {
+        fail LlmError.ToolInput { msg: "portrait generation is unavailable" }
+    }
+    fn on_companion_updated(_session_id: str, _companion: lark_db.Companion) {}
+}
+
+// ---- Memory scope & target resolution ---------------------------------------
+
+priv const SHARED_SCOPE_ALIASES: [str; 6] = [
+    "shared", "family", "household", "house", "all", "board",
+]
+
+priv const PERSONAL_SCOPE_ALIASES: [str; 6] = [
+    "", "mine", "self", "personal", "companion", "private",
+]
+
+/// Normalizes a memory scope alias to `"shared"` (family board) or `"companion:<id>"`.
+/// Exact match to `resolveMemoryScope` in `brain/src/tools.ts`.
+pub fn resolve_memory_scope(raw: Option<str>, companion_id: str) -> str fails { LlmError } {
+    let id = std.text.lower(companion_id)
+    let .Some(s) = raw else { return "companion:${id}" }
+    let norm = std.text.lower(s.trim())
+    for alias in SHARED_SCOPE_ALIASES {
+        if norm == alias { return "shared" }
+    }
+    for alias in PERSONAL_SCOPE_ALIASES {
+        if norm == alias { return "companion:${id}" }
+    }
+    if norm == id || norm == "companion:${id}" {
+        return "companion:${id}"
+    }
+    fail LlmError.ToolInput {
+        msg: "memory.scope must be \"shared\" (family board) or \"mine\" (got \"${s}\")",
+    }
+}
+
+priv fn normalize_target_name(raw: str) -> str {
+    let words = std.text.split_whitespace(std.text.lower(raw.trim()))
+    std.text.join(words, " ")
+}
+
+/// Resolves a companion by ID, display name, owner name, or unambiguous owner first name.
+pub fn resolve_companion_target(mut db: lark_db.LarkDb, raw: str) -> Option<lark_db.Companion> needs { std.sys.Fs } fails { LlmError } {
+    let query = normalize_target_name(raw)
+    if query.is_empty() { return .None }
+    let all = match (try db.list_companions()) {
+        .Ok(v) => v,
+        .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+    }
+    for c in all {
+        if std.text.lower(c.id) == query { return .Some(c.clone()) }
+    }
+    let by_name: Vec<lark_db.Companion> = []
+    for c in all {
+        if normalize_target_name(c.name) == query { by_name.push(c.clone()) }
+    }
+    if by_name.len() == 1u64 { return .Some(by_name[0].clone()) }
+    let by_owner: Vec<lark_db.Companion> = []
+    for c in all {
+        if !c.owner_name.trim().is_empty() && normalize_target_name(c.owner_name) == query {
+            by_owner.push(c.clone())
+        }
+    }
+    if by_owner.len() == 1u64 { return .Some(by_owner[0].clone()) }
+    let by_first: Vec<lark_db.Companion> = []
+    for c in all {
+        let norm_owner = normalize_target_name(c.owner_name)
+        let parts = std.text.split_whitespace(norm_owner)
+        if !parts.is_empty() && parts[0] == query {
+            by_first.push(c.clone())
+        }
+    }
+    if by_first.len() == 1u64 { return .Some(by_first[0].clone()) }
+    .None
+}
+
+// ---- Local clock formatting via pkg/time ------------------------------------
+
+/// Local wall-clock breakdown returned in `state.now`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ClockParts {
+    pub local: str,
+    pub weekday: str,
+    pub weekday_short: str,
+    pub date: str,
+    pub time: str,
+    pub timezone: str,
+}
+
+priv fn pad2_u64(n: u64) -> str {
+    let s: str = ""
+    if n < 10u64 { s.push("0") }
+    std.text.push_u64(mut s, n)
+    s
+}
+
+priv fn pad4_i32(y: i32) -> str {
+    let neg = y < 0i32
+    let mag: u64 = if neg { (-y.to_i64()).to_u64() } else { y.to_u64() }
+    let s: str = ""
+    if neg { s.push("-") }
+    if mag < 1000u64 { s.push("0") }
+    if mag < 100u64 { s.push("0") }
+    if mag < 10u64 { s.push("0") }
+    std.text.push_u64(mut s, mag)
+    s
+}
+
+priv fn resolve_local_timezone(
+    ts: std.time.Timestamp,
+    tz_offset_secs: Option<i32>,
+    tz_name: Option<str>,
+) -> (time.TimeZone, str) needs { std.sys.Fs, std.sys.Clock } {
+    if tz_offset_secs is .Some(off) {
+        let label = match tz_name {
+            .Some(n) => n.clone(),
+            .None => "local",
+        }
+        return (time.TimeZone.fixed(off, label), label)
+    }
+    if tz_name is .Some(name) {
+        if !name.is_empty() && time.is_valid_zone_name(name) {
+            if (try time.load_system(name)).ok() is .Some(tz) {
+                return (tz, name.clone())
+            }
+        }
+    }
+    let etc_tz: Option<time.TimeZone> = try {
+        let bytes = std.sys.Fs.read("/etc/localtime")?
+        .Some(time.TimeZone.parse(bytes.view_of())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        time.TzError { .. } => .None,
+    }
+    if etc_tz is .Some(tz) {
+        let info = tz.offset_at_timestamp(ts)
+        let label = if info.abbrev.is_empty() { "local" } else { info.abbrev }
+        return (tz, label)
+    }
+    let off_opt: Option<i64> = try {
+        .Some(std.sys.Clock.zone_offset(ts)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if off_opt is .Some(off) {
+        return (time.TimeZone.fixed(off.to_i32(), "local"), "local")
+    }
+    (time.TimeZone.utc(), "UTC")
+}
+
+/// Computes local wall-clock parts for `epoch_ms` using `pkg/time`.
+pub fn format_clock_parts(
+    epoch_ms: i64,
+    tz_offset_secs: Option<i32> = .None,
+    tz_name: Option<str> = .None,
+) -> ClockParts needs { std.sys.Fs, std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: epoch_ms * 1_000_000i64 }
+    let (tz, label) = resolve_local_timezone(ts, tz_offset_secs, tz_name)
+    let dt = tz.date_time_at(ts)
+    let wd = std.time.weekday(dt.date)
+    let weekday = std.time.weekday_long(wd)
+    let weekday_short = std.time.weekday_short(wd)
+    let yyyy = pad4_i32(dt.date.year)
+    let mm = pad2_u64(dt.date.month.to_u64())
+    let dd = pad2_u64(dt.date.day.to_u64())
+    let hh = dt.time.hour.to_u64()
+    let mi = dt.time.minute.to_u64()
+    let ss = dt.time.second.to_u64()
+    let date = "${yyyy}-${mm}-${dd}"
+    let local = "${date}T${pad2_u64(hh)}:${pad2_u64(mi)}:${pad2_u64(ss)}"
+    let h12 = if hh % 12u64 == 0u64 { 12u64 } else { hh % 12u64 }
+    let ampm = if hh < 12u64 { "AM" } else { "PM" }
+    let h12_str: str = ""
+    std.text.push_u64(mut h12_str, h12)
+    let time_12 = "${h12_str}:${pad2_u64(mi)} ${ampm}"
+    ClockParts {
+        local,
+        weekday,
+        weekday_short,
+        date,
+        time: time_12,
+        timezone: label,
+    }
+}
+
+priv fn current_now_ms(ctx: ToolContext) -> i64 needs { std.sys.Clock } {
+    match ctx.now_ms {
+        .Some(v) => v,
+        .None => std.time.wall_ns() / 1_000_000i64,
+    }
+}
+
+// ---- Strict JSON input validation helpers -----------------------------------
+
+priv fn write_raw_field(mut w: std.json.Writer, key: str, raw_json: str) {
+    let res = try w.field_raw(key, raw_json)
+    if res.is_err() {
+        w.field_str(key, raw_json)
+    }
+}
+
+priv fn write_raw_elem(mut w: std.json.Writer, raw_json: str) {
+    let res = try w.raw(raw_json)
+    if res.is_err() {
+        w.str(raw_json)
+    }
+}
+
+priv fn expect_json_object(raw_json: str, name: str) -> std.json.Value fails { LlmError } {
+    let trimmed = raw_json.trim()
+    let text = if trimmed.is_empty() { "{}" } else { trimmed }
+    let val = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail LlmError.ToolInput { msg: "${name} must be a valid JSON object" },
+    }
+    if !val.is_object() {
+        fail LlmError.ToolInput { msg: "${name} must be an object" }
+    }
+    val
+}
+
+priv fn check_only_keys(obj: std.json.Value, allowed: [str], name: str) fails { LlmError } {
+    if obj is .Object { keys, .. } {
+        let n = std.buf.len(keys)
+        for i in 0u64..n {
+            let k = std.buf.get(keys, i)
+            let ok = for j in 0u64..allowed.len() {
+                if k == allowed[j] { break true }
+            } else {
+                false
+            }
+            if !ok {
+                fail LlmError.ToolInput { msg: "${name} has unknown field \"${k}\"" }
+            }
+        }
+    } else {
+        fail LlmError.ToolInput { msg: "${name} must be an object" }
+    }
+}
+
+priv fn parse_str_val(v: view std.json.Value, name: str, min_len: u64, max_len: u64) -> str fails { LlmError } {
+    let .Some(s) = v.as_str() else {
+        fail LlmError.ToolInput { msg: "${name} must be a string" }
+    }
+    let chars = std.text.char_count(s)
+    if min_len > 0u64 && chars < min_len {
+        fail LlmError.ToolInput { msg: "${name} must be at least ${min_len} characters" }
+    }
+    if max_len > 0u64 && chars > max_len {
+        fail LlmError.ToolInput { msg: "${name} exceeds ${max_len} characters" }
+    }
+    s
+}
+
+priv fn opt_str_field(obj: std.json.Value, key: str, parent: str, min_len: u64, max_len: u64) -> Option<str> fails { LlmError } {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    .Some(parse_str_val(v, "${parent}.${key}", min_len, max_len)?)
+}
+
+priv fn parse_int_val(v: view std.json.Value, name: str, has_min: bool, min_v: i64, has_max: bool, max_v: i64) -> i64 fails { LlmError } {
+    if !v.is_number() {
+        fail LlmError.ToolInput { msg: "${name} must be an integer" }
+    }
+    let n = match v.as_i64() {
+        .Some(iv) => iv,
+        .None => match v.as_f64() {
+            .Some(fv) => {
+                if fv.is_nan() || fv.is_infinite() || fv != fv.to_i64().to_f64() {
+                    fail LlmError.ToolInput { msg: "${name} must be an integer" }
+                }
+                fv.to_i64()
+            }
+            .None => fail LlmError.ToolInput { msg: "${name} must be an integer" },
+        },
+    }
+    if (has_min && n < min_v) || (has_max && n > max_v) {
+        fail LlmError.ToolInput { msg: "${name} out of range (${min_v}..${max_v})" }
+    }
+    n
+}
+
+priv fn opt_int_field(obj: std.json.Value, key: str, parent: str, has_min: bool, min_v: i64, has_max: bool, max_v: i64) -> Option<i64> fails { LlmError } {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    .Some(parse_int_val(v, "${parent}.${key}", has_min, min_v, has_max, max_v)?)
+}
+
+priv fn parse_num_val(v: view std.json.Value, name: str, has_min: bool, min_v: f64, has_max: bool, max_v: f64) -> f64 fails { LlmError } {
+    if !v.is_number() {
+        fail LlmError.ToolInput { msg: "${name} must be a number" }
+    }
+    let n = match v.as_f64() {
+        .Some(fv) => fv,
+        .None => match v.as_i64() {
+            .Some(iv) => iv.to_f64(),
+            .None => fail LlmError.ToolInput { msg: "${name} must be a number" },
+        },
+    }
+    if n.is_nan() || n.is_infinite() {
+        fail LlmError.ToolInput { msg: "${name} must be a finite number" }
+    }
+    if (has_min && n < min_v) || (has_max && n > max_v) {
+        fail LlmError.ToolInput { msg: "${name} out of range" }
+    }
+    n
+}
+
+priv fn opt_num_field(obj: std.json.Value, key: str, parent: str, has_min: bool, min_v: f64, has_max: bool, max_v: f64) -> Option<f64> fails { LlmError } {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    .Some(parse_num_val(v, "${parent}.${key}", has_min, min_v, has_max, max_v)?)
+}
+
+priv fn opt_bool_field(obj: std.json.Value, key: str, parent: str) -> Option<bool> fails { LlmError } {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    let .Some(b) = v.as_bool() else {
+        fail LlmError.ToolInput { msg: "${parent}.${key} must be a boolean" }
+    }
+    .Some(b)
+}
+
+priv fn check_one_of(val: str, choices: [str], name: str) fails { LlmError } {
+    for i in 0u64..choices.len() {
+        if val == choices[i] { return }
+    }
+    fail LlmError.ToolInput { msg: "${name} has invalid value \"${val}\"" }
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_valid_hex_color(raw: str) -> bool {
+    let s = raw.trim()
+    let n = s.len()
+    if n != 4u64 && n != 7u64 { return false }
+    if s.byte(0u64) != '#' { return false }
+    for i in 1u64..n {
+        if !is_hex_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Validates musical note names matching `^(?:[A-Ga-g](?:#|b)?[0-8]|R|rest)$`.
+pub fn is_valid_tune_note(note: str) -> bool {
+    if note == "R" || note == "rest" { return true }
+    let n = note.len()
+    if n < 2u64 || n > 3u64 { return false }
+    let p = note.byte(0u64)
+    let pitch_ok = (p >= 'A' && p <= 'G') || (p >= 'a' && p <= 'g')
+    if !pitch_ok { return false }
+    if n == 2u64 {
+        let oct = note.byte(1u64)
+        return oct >= '0' && oct <= '8'
+    }
+    let acc = note.byte(1u64)
+    let oct = note.byte(2u64)
+    (acc == '#' || acc == 'b') && oct >= '0' && oct <= '8'
+}
+
+priv fn write_memory_row_json(mut w: std.json.Writer, row: lark_db.MemoryRow) {
+    w.begin_object()
+    w.field_str("scope", row.scope)
+    w.field_str("key", row.key)
+    write_raw_field(mut w, "value", row.value_json)
+    w.field_i64("version", row.version)
+    w.field_i64("updated_at", row.updated_at)
+    w.field_str("updated_by", row.updated_by)
+    w.end_object()
+}
+
+priv fn write_timer_row_state_json(
+    mut w: std.json.Writer,
+    row: lark_db.TimerRow,
+    now_ms: i64,
+    tz_offset_secs: Option<i32>,
+    tz_name: Option<str>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let fire_ms: i64 = match (try std.time.parse_rfc3339(row.fire_at)) {
+        .Ok(ts) => ts.ns / 1_000_000i64,
+        .Err(_) => now_ms,
+    }
+    let diff_ms = if fire_ms > now_ms { fire_ms - now_ms } else { 0i64 }
+    let remaining_s = (diff_ms + 999i64) / 1000i64
+    let fire_clock = format_clock_parts(fire_ms, tz_offset_secs, tz_name)
+
+    w.begin_object()
+    w.field_str("id", row.id)
+    w.field_str("companion_id", row.companion_id)
+    w.field_str("label", row.label)
+    w.field_str("say", row.say)
+    w.field("notes", row.notes)
+    if !row.r#recur.is_empty() {
+        w.field_str("recur", row.r#recur)
+    }
+    w.field_bool("wake_agent", row.wake_agent)
+    w.field_str("created_at", row.created_at)
+    w.field_str("chime", row.chime)
+    w.field_str("fire_at", row.fire_at)
+    w.field_str("fire_at_local", fire_clock.local)
+    w.field_i64("remaining_s", remaining_s)
+    w.end_object()
+}
+
+// ---- Tool 1: state (read-only) ----------------------------------------------
+
+priv const STATE_KEYS: [str; 8] = [
+    "companion_id", "include", "messages_limit", "messages_cursor",
+    "channel", "sender", "memory_query", "memory_scope",
+]
+priv const STATE_INCLUDES: [str; 6] = ["me", "companions", "terminals", "messages", "memory", "timers"]
+priv const STATE_MEM_SCOPES: [str; 3] = ["all", "shared", "mine"]
+priv const CURSOR_KEYS: [str; 2] = ["before_ts", "before_id"]
+
+priv fn run_state_tool(
+    args_json: str,
+    ctx: ToolContext,
+    mut db: lark_db.LarkDb,
+) -> ToolResult needs { ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
+    let obj = expect_json_object(args_json, "state")?
+    check_only_keys(obj, STATE_KEYS, "state")?
+
+    let cid_opt = opt_str_field(obj, "companion_id", "state", 0u64, 64u64)?
+    let companion_id = match cid_opt {
+        .Some(v) => std.text.lower(v),
+        .None => match ctx.companion_id {
+            .Some(v) => std.text.lower(v),
+            .None => fail LlmError.ToolInput { msg: "companion_id is required" },
+        },
+    }
+
+    let memory_query = opt_str_field(obj, "memory_query", "state", 0u64, 200u64)?
+    let memory_scope = opt_str_field(obj, "memory_scope", "state", 0u64, 16u64)?
+    if memory_scope is .Some(ms) {
+        check_one_of(ms, STATE_MEM_SCOPES, "state.memory_scope")?
+    }
+
+    let include: Vec<str> = []
+    if obj.get_view("include") is .Some(inc_v) {
+        if !inc_v.is_array() {
+            fail LlmError.ToolInput { msg: "state.include must be an array" }
+        }
+        let n = inc_v.len()
+        if n > 6u64 {
+            fail LlmError.ToolInput { msg: "state.include must contain at most 6 entries" }
+        }
+        for i in 0u64..n {
+            if inc_v.at_view(i) is .Some(item) {
+                let s = parse_str_val(item, "state.include", 1u64, 32u64)?
+                check_one_of(s, STATE_INCLUDES, "state.include")?
+                include.push(s)
+            }
+        }
+    } else if memory_query.is_some() || memory_scope.is_some() {
+        include.push("memory")
+    } else {
+        include.push("me")
+        include.push("messages")
+        include.push("memory")
+        include.push("timers")
+    }
+
+    let msg_limit = opt_int_field(obj, "messages_limit", "state", true, 1i64, true, 30i64)? ?? 10i64
+    let channel = opt_str_field(obj, "channel", "state", 0u64, 64u64)?
+    let sender = opt_str_field(obj, "sender", "state", 0u64, 128u64)?
+    let msg_cursor: Option<lark_db.MessageCursor> = match obj.get_view("messages_cursor") {
+        .None => .None,
+        .Some(cv) => {
+            let cur_obj = expect_json_object(cv.encode(), "state.messages_cursor")?
+            check_only_keys(cur_obj, CURSOR_KEYS, "state.messages_cursor")?
+            let .Some(bts) = opt_int_field(cur_obj, "before_ts", "state.messages_cursor", false, 0i64, false, 0i64)? else {
+                fail LlmError.ToolInput { msg: "messages_cursor requires before_ts and before_id" }
+            }
+            let .Some(bid) = opt_str_field(cur_obj, "before_id", "state.messages_cursor", 0u64, 512u64)? else {
+                fail LlmError.ToolInput { msg: "messages_cursor requires before_ts and before_id" }
+            }
+            if bid.is_empty() {
+                fail LlmError.ToolInput { msg: "messages_cursor requires before_ts and before_id" }
+            }
+            .Some(lark_db.MessageCursor { before_ts: bts, before_id: bid })
+        }
+    }
+
+    let now_ms = current_now_ms(ctx)
+    let clock = format_clock_parts(now_ms, ctx.tz_offset_secs, ctx.tz_name)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("companion_id", companion_id)
+    w.key("now")
+    w.begin_object()
+    w.field_str("local", clock.local)
+    w.field_str("weekday", clock.weekday)
+    w.field_str("date", clock.date)
+    w.field_str("time", clock.time)
+    w.field_str("timezone", clock.timezone)
+    w.end_object()
+
+    if include.contains("me") {
+        let me_opt = match (try db.get_companion(companion_id)) {
+            .Ok(v) => v,
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        }
+        let .Some(me) = me_opt else {
+            fail LlmError.ToolInput { msg: "companion ${companion_id} not found" }
+        }
+        w.field("me", me)
+    }
+
+    if include.contains("companions") {
+        let comps = match (try db.list_companions()) {
+            .Ok(v) => v,
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        }
+        w.field("companions", comps)
+    }
+
+    if ToolHost.terminal_for_companion(companion_id) is .Some(tid) {
+        if ToolHost.hardware_info(tid) is .Some(hw) {
+            write_raw_field(mut w, "capabilities", hw.capabilities_json)
+            if hw.sensors_json is .Some(sj) {
+                write_raw_field(mut w, "sensors", sj)
+            }
+        }
+    }
+
+    if include.contains("terminals") {
+        let rows = match (try db.list_terminals_with_volume(companion_id)) {
+            .Ok(v) => v,
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        }
+        w.key("terminals")
+        w.begin_array()
+        for row in rows {
+            w.begin_object()
+            w.field_str("id", row.id)
+            w.field_str("kind", row.kind)
+            w.field_opt("companion_id", row.companion_id)
+            w.field_str("ip", row.ip)
+            w.field_i64("port", row.port)
+            w.field_i64("last_seen", row.last_seen)
+            w.field_str("created_at", row.created_at)
+            w.field_i64("volume", row.volume)
+            if ToolHost.hardware_info(row.id) is .Some(hw) {
+                w.field_bool("online", hw.online)
+                write_raw_field(mut w, "capabilities", hw.capabilities_json)
+                if hw.sensors_json is .Some(sj) {
+                    write_raw_field(mut w, "sensors", sj)
+                }
+            }
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    if include.contains("messages") {
+        let page = match (try db.list_messages(lark_db.MessageQuery {
+            companion_id: companion_id.clone(),
+            limit: msg_limit,
+            cursor: msg_cursor,
+            channel,
+            sender,
+        })) {
+            .Ok(p) => p,
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        }
+        w.field("messages", page.messages)
+        w.field_bool("messages_has_more", page.has_more)
+        if page.next_cursor is .Some(nc) {
+            w.field("messages_next_cursor", nc)
+        }
+    }
+
+    if include.contains("memory") || memory_query.is_some() || memory_scope.is_some() {
+        let scopes: Vec<str> = match memory_scope {
+            .Some(ms) if ms == "shared" => ["shared"],
+            .Some(ms) if ms == "mine" => ["companion:${companion_id}"],
+            _ => ["shared", "companion:${companion_id}"],
+        }
+        let rows: Vec<lark_db.MemoryRow> = match memory_query {
+            .Some(q) if !q.trim().is_empty() => match (try db.search_memory(scopes.view_of(), q, 20i64)) {
+                .Ok(r) => r,
+                .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+            },
+            _ => {
+                let all_mem: Vec<lark_db.MemoryRow> = []
+                for sc in scopes {
+                    let part = match (try db.list_memory(sc)) {
+                        .Ok(r) => r,
+                        .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+                    }
+                    Vec.append_move(mut all_mem, move part)
+                }
+                all_mem
+            }
+        }
+        w.key("memory")
+        w.begin_array()
+        for row in rows {
+            write_memory_row_json(mut w, row)
+        }
+        w.end_array()
+    }
+
+    if include.contains("timers") {
+        match ToolHost.timer_list(companion_id)? {
+            .Some(raw_timers) => write_raw_field(mut w, "timers", raw_timers),
+            .None => {
+                let rows = match (try db.list_timers(.Some(companion_id))) {
+                    .Ok(r) => r,
+                    .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+                }
+                w.key("timers")
+                w.begin_array()
+                for row in rows {
+                    write_timer_row_state_json(mut w, row, now_ms, ctx.tz_offset_secs, ctx.tz_name)
+                }
+                w.end_array()
+            }
+        }
+    }
+
+    w.end_object()
+    ToolResult { ok: true, json: w.finish() }
+}
+
+// ---- Tool 2: patch (mutating) -----------------------------------------------
+
+priv const PATCH_KEYS: [str; 5] = ["companion_id", "companion", "memory", "timer", "terminal"]
+priv const PATCH_COMP_KEYS: [str; 8] = [
+    "name", "owner_name", "personality", "voice", "form", "portrait_id", "portrait", "configured",
+]
+priv const PATCH_PORTRAIT_KEYS: [str; 5] = ["prompt", "form", "recolor", "edit", "style"]
+priv const PATCH_MEM_KEYS: [str; 5] = ["op", "scope", "key", "value", "expected_version"]
+priv const PATCH_MEM_OPS: [str; 4] = ["set", "append", "remove", "delete"]
+priv const PATCH_TIMER_KEYS: [str; 11] = [
+    "op", "id", "all", "in_seconds", "at", "label", "say", "chime", "notes", "wake_agent", "recur",
+]
+priv const PATCH_TIMER_OPS: [str; 3] = ["set", "update", "cancel"]
+priv const PATCH_CHIMES: [str; 4] = ["tap", "think", "intercom", "celebrate"]
+priv const PATCH_RECURS: [str; 4] = ["", "daily", "weekdays", "weekends"]
+priv const PATCH_TERM_KEYS: [str; 2] = ["terminal_id", "volume"]
+
+priv fn parse_str_or_list(v: view std.json.Value, name: str) -> Vec<str> fails { LlmError } {
+    if v.as_str() is .Some(s) {
+        return [s]
+    }
+    if v.is_array() {
+        let n = v.len()
+        if n > 32u64 {
+            fail LlmError.ToolInput { msg: "${name} must contain at most 32 entries" }
+        }
+        let out: Vec<str> = []
+        for i in 0u64..n {
+            if v.at_view(i) is .Some(item) {
+                out.push(parse_str_val(item, name, 0u64, 512u64)?)
+            }
+        }
+        return out
+    }
+    fail LlmError.ToolInput { msg: "${name} must be a string or string array" }
+}
+
+priv fn run_patch_tool(
+    args_json: str,
+    ctx: ToolContext,
+    mut db: lark_db.LarkDb,
+    gate: SpeculationGate,
+    cancel: Option<std.tasks.CancelToken>,
+) -> ToolResult needs { ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
+    let obj = expect_json_object(args_json, "patch")?
+    check_only_keys(obj, PATCH_KEYS, "patch")?
+
+    let cid_opt = opt_str_field(obj, "companion_id", "patch", 0u64, 64u64)?
+    let companion_id = match cid_opt {
+        .Some(v) => std.text.lower(v),
+        .None => match ctx.companion_id {
+            .Some(v) => std.text.lower(v),
+            .None => fail LlmError.ToolInput { msg: "companion_id is required" },
+        },
+    }
+
+    let has_comp = obj.get_view("companion").is_some()
+    let has_mem = obj.get_view("memory").is_some()
+    let has_timer = obj.get_view("timer").is_some()
+    let has_term = obj.get_view("terminal").is_some()
+    if !has_comp && !has_mem && !has_timer && !has_term {
+        fail LlmError.ToolInput { msg: "patch needs one of companion, memory, timer, or terminal" }
+    }
+
+    // Mutating barrier: park until speculation promotes, or fail SpeculationAborted.
+    gate.gate_mutating(ctx.session_id, cancel)?
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("companion_id", companion_id)
+
+    if obj.get_view("companion") is .Some(cv) {
+        let comp_obj = expect_json_object(cv.encode(), "patch.companion")?
+        check_only_keys(comp_obj, PATCH_COMP_KEYS, "patch.companion")?
+
+        let existing = match (try db.get_companion(companion_id)) {
+            .Ok(v) => v,
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        }
+        if existing.is_none() {
+            fail LlmError.ToolInput { msg: "companion ${companion_id} not found" }
+        }
+
+        let name_opt = opt_str_field(comp_obj, "name", "patch.companion", 0u64, 80u64)?
+        let final_name: Option<str> = match name_opt {
+            .Some(s) => {
+                let t = s.trim()
+                if t.is_empty() { fail LlmError.ToolInput { msg: "companion.name cannot be empty" } }
+                .Some(t)
+            }
+            .None => .None,
+        }
+        let owner_opt: Option<str> = match opt_str_field(comp_obj, "owner_name", "patch.companion", 0u64, 80u64)? {
+            .Some(s) => .Some(s.trim()),
+            .None => .None,
+        }
+        let personality_opt = opt_str_field(comp_obj, "personality", "patch.companion", 0u64, 2000u64)?
+        let voice_opt = opt_str_field(comp_obj, "voice", "patch.companion", 0u64, 64u64)?
+        if voice_opt is .Some(vid) {
+            if lark_dsp.voice_by_id(vid).is_none() {
+                fail LlmError.ToolInput { msg: "companion.voice \"${vid}\" is not a valid voice" }
+            }
+        }
+        let form_opt = opt_str_field(comp_obj, "form", "patch.companion", 0u64, 80u64)?
+        let portrait_id_opt = opt_str_field(comp_obj, "portrait_id", "patch.companion", 0u64, 128u64)?
+        let configured_opt = opt_bool_field(comp_obj, "configured", "patch.companion")?
+
+        if comp_obj.get_view("portrait") is .Some(pv) {
+            let p_obj = expect_json_object(pv.encode(), "patch.companion.portrait")?
+            check_only_keys(p_obj, PATCH_PORTRAIT_KEYS, "patch.companion.portrait")?
+            let .Some(raw_prompt) = opt_str_field(p_obj, "prompt", "patch.companion.portrait", 0u64, 600u64)? else {
+                fail LlmError.ToolInput { msg: "companion.portrait.prompt is required" }
+            }
+            let prompt = raw_prompt.trim()
+            if prompt.is_empty() {
+                fail LlmError.ToolInput { msg: "companion.portrait.prompt cannot be empty" }
+            }
+            let p_form = opt_str_field(p_obj, "form", "patch.companion.portrait", 0u64, 160u64)?
+            let p_recolor = opt_str_field(p_obj, "recolor", "patch.companion.portrait", 0u64, 200u64)?
+            let p_edit = opt_bool_field(p_obj, "edit", "patch.companion.portrait")?
+            let p_style = opt_str_field(p_obj, "style", "patch.companion.portrait", 0u64, 32u64)?
+            if p_style is .Some(st) {
+                if st != "pixel" {
+                    fail LlmError.ToolInput { msg: "companion.portrait.style must be \"pixel\"" }
+                }
+            }
+            let spec = PortraitSpec {
+                prompt,
+                form: p_form.clone(),
+                recolor: p_recolor,
+                edit: p_edit,
+                style: p_style,
+            }
+            ToolHost.request_portrait(companion_id, spec)?
+            w.key("portrait")
+            w.begin_object()
+            w.field_bool("queued", true)
+            w.end_object()
+            if form_opt.is_none() {
+                if p_form is .Some(pf) {
+                    let tf = pf.trim()
+                    if !tf.is_empty() {
+                        form_opt = .Some(tf)
+                    }
+                }
+            }
+        }
+
+        let db_patch = lark_db.CompanionPatch {
+            name: final_name.clone(),
+            owner_name: owner_opt.clone(),
+            personality: personality_opt.clone(),
+            voice: voice_opt.clone(),
+            form: form_opt.clone(),
+            portrait_id: portrait_id_opt.clone(),
+            configured: configured_opt,
+        }
+        let saved_opt = match (try db.patch_companion(companion_id, db_patch)) {
+            .Ok(v) => v,
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        }
+        let .Some(saved) = saved_opt else {
+            fail LlmError.ToolInput { msg: "companion ${companion_id} not found" }
+        }
+        w.field("companion", saved)
+        let identity_changed = final_name.is_some() || personality_opt.is_some() || owner_opt.is_some()
+        if identity_changed {
+            ToolHost.on_companion_updated(ctx.session_id, saved)
+        }
+        if identity_changed || form_opt.is_some() || voice_opt.is_some() || portrait_id_opt.is_some() {
+            ToolHost.refresh_companion(companion_id)
+        }
+    }
+
+    if obj.get_view("memory") is .Some(mv) {
+        let mem_obj = expect_json_object(mv.encode(), "patch.memory")?
+        check_only_keys(mem_obj, PATCH_MEM_KEYS, "patch.memory")?
+        let op = opt_str_field(mem_obj, "op", "patch.memory", 1u64, 16u64)? ?? "set"
+        check_one_of(op, PATCH_MEM_OPS, "patch.memory.op")?
+        let raw_scope = opt_str_field(mem_obj, "scope", "patch.memory", 0u64, 64u64)?
+        let scope = resolve_memory_scope(raw_scope, companion_id)?
+        let .Some(raw_key) = opt_str_field(mem_obj, "key", "patch.memory", 1u64, 128u64)? else {
+            fail LlmError.ToolInput { msg: "memory.key is required" }
+        }
+        let key = raw_key.trim()
+        if key.is_empty() {
+            fail LlmError.ToolInput { msg: "memory.key cannot be empty" }
+        }
+        let expected_version = opt_int_field(mem_obj, "expected_version", "patch.memory", true, 0i64, false, 0i64)?
+        let caller_id = match ctx.companion_id {
+            .Some(c) => std.text.lower(c),
+            .None => companion_id.clone(),
+        }
+        let caller_comp: Option<lark_db.Companion> = match (try db.get_companion(caller_id)) {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        let updated_by = match caller_comp {
+            .Some(c) => {
+                let t = c.name.trim()
+                if t.is_empty() { caller_id.clone() } else { t }
+            }
+            .None => caller_id.clone(),
+        }
+        let now_ms = current_now_ms(ctx)
+
+        if op == "delete" {
+            match (try db.delete_memory(scope, key)) {
+                .Ok(_) => (),
+                .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+            }
+            w.key("memory")
+            w.begin_object()
+            w.field_str("scope", scope)
+            w.field_str("key", key)
+            w.field_bool("deleted", true)
+            w.end_object()
+        } else if op == "append" {
+            let .Some(val_v) = mem_obj.get_view("value") else {
+                fail LlmError.ToolInput { msg: "memory.value is required for append" }
+            }
+            let val_json = val_v.encode()
+            let saved = match (try db.append_memory(lark_db.MemoryAppend {
+                scope: scope.clone(),
+                key: key.clone(),
+                value_json: val_json,
+                expected_version,
+                updated_at: .Some(now_ms),
+                updated_by,
+                max_bytes: .Some(MAX_MEMORY_BYTES),
+            })) {
+                .Ok(r) => r,
+                .Err(lark_db.DbError.SizeExceeded { max_bytes }) => fail LlmError.ToolInput {
+                    msg: "memory.value exceeds ${max_bytes} bytes",
+                },
+                .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+            }
+            w.key("memory")
+            write_memory_row_json(mut w, saved)
+        } else if op == "remove" {
+            let .Some(val_v) = mem_obj.get_view("value") else {
+                fail LlmError.ToolInput { msg: "memory.value is required for remove" }
+            }
+            let val_json = val_v.encode()
+            let res = match (try db.remove_memory_item(lark_db.MemoryRemove {
+                scope: scope.clone(),
+                key: key.clone(),
+                value_json: val_json,
+                expected_version,
+                updated_at: .Some(now_ms),
+                updated_by,
+            })) {
+                .Ok(r) => r,
+                .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+            }
+            w.key("memory")
+            w.begin_object()
+            w.field_str("scope", scope)
+            w.field_str("key", key)
+            w.field_u64("removed", res.removed)
+            match res.row {
+                .Some(row) => {
+                    w.key("entry")
+                    write_memory_row_json(mut w, row)
+                }
+                .None => w.field_bool("deleted", true),
+            }
+            w.end_object()
+        } else {
+            let .Some(val_v) = mem_obj.get_view("value") else {
+                fail LlmError.ToolInput { msg: "memory.value is required for set" }
+            }
+            let val_json = val_v.encode()
+            if val_json.len() > MAX_MEMORY_BYTES {
+                fail LlmError.ToolInput { msg: "memory.value exceeds ${MAX_MEMORY_BYTES} bytes" }
+            }
+            let saved = match (try db.put_memory(lark_db.MemoryPut {
+                scope: scope.clone(),
+                key: key.clone(),
+                value_json: val_json,
+                expected_version,
+                updated_at: .Some(now_ms),
+                updated_by,
+            })) {
+                .Ok(r) => r,
+                .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+            }
+            w.key("memory")
+            write_memory_row_json(mut w, saved)
+        }
+        ToolHost.on_memory_change()
+    }
+
+    if obj.get_view("terminal") is .Some(tv) {
+        let term_obj = expect_json_object(tv.encode(), "patch.terminal")?
+        check_only_keys(term_obj, PATCH_TERM_KEYS, "patch.terminal")?
+        let .Some(vol) = opt_int_field(term_obj, "volume", "patch.terminal", true, 0i64, true, 100i64)? else {
+            fail LlmError.ToolInput { msg: "terminal.volume is required" }
+        }
+        let tid_opt: Option<str> = match opt_str_field(term_obj, "terminal_id", "patch.terminal", 0u64, 128u64)? {
+            .Some(t) => .Some(t),
+            .None => match ToolHost.terminal_for_companion(companion_id) {
+                .Some(t) => .Some(t),
+                .None => {
+                    let terms = match (try db.list_terminals()) {
+                        .Ok(list) => list,
+                        .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+                    }
+                    let found: Option<str> = .None
+                    for t in terms {
+                        if t.companion_id is .Some(tcid) && std.text.lower(tcid) == companion_id {
+                            found = .Some(t.id.clone())
+                            break
+                        }
+                    }
+                    found
+                }
+            },
+        }
+        let .Some(terminal_id) = tid_opt else {
+            fail LlmError.ToolInput { msg: "no terminal attached to this companion" }
+        }
+        if !ToolHost.set_volume(terminal_id, vol) {
+            match (try db.set_terminal_volume(terminal_id, vol)) {
+                .Ok(_) => (),
+                .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+            }
+        }
+        w.key("terminal")
+        w.begin_object()
+        w.field_str("terminal_id", terminal_id)
+        w.field_i64("volume", vol)
+        w.end_object()
+    }
+
+    if obj.get_view("timer") is .Some(tmv) {
+        let timer_obj = expect_json_object(tmv.encode(), "patch.timer")?
+        check_only_keys(timer_obj, PATCH_TIMER_KEYS, "patch.timer")?
+        let op = opt_str_field(timer_obj, "op", "patch.timer", 1u64, 16u64)? ?? "set"
+        check_one_of(op, PATCH_TIMER_OPS, "patch.timer.op")?
+        let id_opt = opt_str_field(timer_obj, "id", "patch.timer", 0u64, 64u64)?
+        let all_opt = opt_bool_field(timer_obj, "all", "patch.timer")?
+        let in_s = opt_num_field(timer_obj, "in_seconds", "patch.timer", true, 1.0, true, 86400.0)?
+        let at_opt = opt_str_field(timer_obj, "at", "patch.timer", 0u64, 64u64)?
+        let label_opt = opt_str_field(timer_obj, "label", "patch.timer", 0u64, 60u64)?
+        let say_opt = opt_str_field(timer_obj, "say", "patch.timer", 0u64, 600u64)?
+        let chime_opt = opt_str_field(timer_obj, "chime", "patch.timer", 0u64, 32u64)?
+        if chime_opt is .Some(ch) {
+            check_one_of(ch, PATCH_CHIMES, "patch.timer.chime")?
+        }
+        let notes_opt: Option<Vec<str>> = match timer_obj.get_view("notes") {
+            .Some(nv) => .Some(parse_str_or_list(nv, "patch.timer.notes")?),
+            .None => .None,
+        }
+        let wake_opt = opt_bool_field(timer_obj, "wake_agent", "patch.timer")?
+        let recur_opt = opt_str_field(timer_obj, "recur", "patch.timer", 0u64, 32u64)?
+        if recur_opt is .Some(rc) {
+            check_one_of(rc, PATCH_RECURS, "patch.timer.recur")?
+        }
+        let edit = TimerEdit {
+            in_seconds: in_s,
+            at: at_opt,
+            label: label_opt,
+            say: say_opt,
+            chime: chime_opt,
+            notes: notes_opt,
+            wake_agent: wake_opt,
+            r#recur: recur_opt,
+        }
+        if op == "set" {
+            let res_json = ToolHost.timer_set(companion_id, edit)?
+            write_raw_field(mut w, "timer", res_json)
+        } else if op == "update" {
+            let .Some(tid) = id_opt else {
+                fail LlmError.ToolInput { msg: "timer.id is required" }
+            }
+            let res_json = ToolHost.timer_update(tid, companion_id, edit)?
+            write_raw_field(mut w, "timer", res_json)
+        } else {
+            let cancelled = ToolHost.timer_cancel(companion_id, id_opt, all_opt ?? false)?
+            w.field("cancelled", cancelled)
+        }
+    }
+
+    w.end_object()
+    ToolResult { ok: true, json: w.finish() }
+}
+
+// ---- Tool 3: library (read-only) --------------------------------------------
+
+priv const LIBRARY_KEYS: [str; 7] = ["op", "query", "topic", "source", "ref", "section", "limit"]
+priv const LIBRARY_OPS: [str; 5] = ["search", "read", "list", "random", "stats"]
+priv const LIBRARY_SOURCES: [str; 4] = ["auto", "simple", "enwiki", "gutenberg"]
+
+priv fn lib_err_to_llm(e: lark_library.LibraryError) -> LlmError {
+    LlmError.Library { msg: std.text.show(e) }
+}
+
+priv fn run_library_tool(
+    args_json: str,
+    mut library: Option<lark_library.Library>,
+) -> ToolResult needs { std.sys.Fs, std.sys.Clock } fails { LlmError } {
+    let obj = expect_json_object(args_json, "library")?
+    check_only_keys(obj, LIBRARY_KEYS, "library")?
+    let .Some(op) = opt_str_field(obj, "op", "library", 1u64, 32u64)? else {
+        fail LlmError.ToolInput { msg: "library.op is required" }
+    }
+    check_one_of(op, LIBRARY_OPS, "library.op")?
+    let source_str = opt_str_field(obj, "source", "library", 1u64, 32u64)? ?? "auto"
+    check_one_of(source_str, LIBRARY_SOURCES, "library.source")?
+    let source = lark_library.SourceChoice.from_str(source_str) ?? lark_library.SourceChoice.Auto
+    let query = opt_str_field(obj, "query", "library", 0u64, 500u64)?
+    let topic = opt_str_field(obj, "topic", "library", 0u64, 200u64)?
+    let ref_key = opt_str_field(obj, "ref", "library", 0u64, 500u64)?
+    let section = opt_int_field(obj, "section", "library", true, 0i64, false, 0i64)?
+    let limit = opt_int_field(obj, "limit", "library", true, 1i64, true, 30i64)?
+
+    let lib_slot = std.mem.replace(mut library, .None)
+    let .Some(lib) = move lib_slot else {
+        fail LlmError.ToolInput { msg: "library is unavailable" }
+    }
+
+    let res: Result<str, LlmError> = try {
+        if op == "search" {
+            let .Some(q) = query else { fail LlmError.ToolInput { msg: "query is required" } }
+            let r = match (try lib.search(q, source, (limit ?? 8i64).to_u64())) {
+                .Ok(v) => v,
+                .Err(e) => fail lib_err_to_llm(e),
+            }
+            std.json.encode(r)
+        } else if op == "read" {
+            let .Some(rk) = ref_key else { fail LlmError.ToolInput { msg: "ref is required" } }
+            let r = match (try lib.read(source, rk, (section ?? 0i64).to_u64())) {
+                .Ok(v) => v,
+                .Err(e) => fail lib_err_to_llm(e),
+            }
+            std.json.encode(r)
+        } else if op == "list" {
+            let r = match (try lib.list(source, (limit ?? 20i64).to_u64())) {
+                .Ok(v) => v,
+                .Err(e) => fail lib_err_to_llm(e),
+            }
+            std.json.encode(r)
+        } else if op == "random" {
+            let seed = std.sys.Clock.now() ^ 0x9e37_79b9_7f4a_7c15u64
+            let r = match (try lib.random_with(source, topic, seed)) {
+                .Ok(v) => v,
+                .Err(e) => fail lib_err_to_llm(e),
+            }
+            std.json.encode(r)
+        } else {
+            let r = match (try lib.stats()) {
+                .Ok(v) => v,
+                .Err(e) => fail lib_err_to_llm(e),
+            }
+            std.json.encode(r)
+        }
+    }
+    let prev_slot = std.mem.replace(mut library, .Some(move lib))
+    match move prev_slot {
+        .None => (),
+        .Some(extra) => lark_library.Library.close(move extra),
+    }
+    match res {
+        .Ok(json) => ToolResult { ok: true, json },
+        .Err(e) => fail e,
+    }
+}
+
+// ---- Tool 4: emit (mutating) ------------------------------------------------
+
+priv const EMIT_KEYS: [str; 2] = ["to", "say"]
+
+priv fn run_emit_tool(
+    args_json: str,
+    ctx: ToolContext,
+    mut db: lark_db.LarkDb,
+    gate: SpeculationGate,
+    cancel: Option<std.tasks.CancelToken>,
+) -> ToolResult needs { ToolHost, std.sys.Fs, std.tasks.Tasks } fails { LlmError } {
+    let obj = expect_json_object(args_json, "emit")?
+    check_only_keys(obj, EMIT_KEYS, "emit")?
+    let raw_to = opt_str_field(obj, "to", "emit", 0u64, 128u64)?
+    let say_opt = opt_str_field(obj, "say", "emit", 0u64, 1000u64)?
+    let .Some(say) = say_opt else {
+        fail LlmError.ToolInput { msg: "emit needs say" }
+    }
+
+    let resolved_to: Option<str> = match raw_to {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            let lower = std.text.lower(trimmed)
+            if lower == "all" || lower == "everyone" || lower == "all rooms" {
+                .Some("all")
+            } else if !trimmed.is_empty() {
+                match resolve_companion_target(mut db, trimmed)? {
+                    .Some(c) => .Some(c.id),
+                    .None => .Some(trimmed),
+                }
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    let final_to: Option<str> = match resolved_to {
+        .Some(t) => .Some(t),
+        .None => ctx.companion_id.clone(),
+    }
+
+    gate.gate_mutating(ctx.session_id, cancel)?
+
+    let ev = EmitEvent { to: final_to.clone(), say: .Some(say.clone()) }
+    ToolHost.on_emit(ev)?
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    if final_to is .Some(t) {
+        w.field_str("to", t)
+    }
+    w.field_str("say", say)
+    w.end_object()
+    ToolResult { ok: true, json: w.finish() }
+}
+
+// ---- Tool 5: audio (mutating) -----------------------------------------------
+
+priv const AUDIO_OPS: [str; 4] = ["metronome", "tune", "ambient", "stop"]
+priv const AUDIO_METRONOME_KEYS: [str; 4] = ["op", "bpm", "beats", "duration_s"]
+priv const AUDIO_TUNE_KEYS: [str; 5] = ["op", "style", "tempo", "notes", "title"]
+priv const AUDIO_AMBIENT_KEYS: [str; 4] = ["op", "kind", "duration_s", "sleep_dim"]
+priv const AUDIO_STOP_KEYS: [str; 1] = ["op"]
+priv const AUDIO_KINDS: [str; 6] = ["rain", "pink", "brown", "ocean", "campfire", "lullaby"]
+priv const AUDIO_STYLES: [str; 3] = ["hum", "chime", "pluck"]
+priv const NOTE_KEYS: [str; 2] = ["note", "beats"]
+
+priv fn run_audio_tool(
+    args_json: str,
+    ctx: ToolContext,
+    gate: SpeculationGate,
+    cancel: Option<std.tasks.CancelToken>,
+) -> ToolResult needs { ToolHost, std.tasks.Tasks } fails { LlmError } {
+    let obj = expect_json_object(args_json, "audio")?
+    let .Some(op) = opt_str_field(obj, "op", "audio", 1u64, 32u64)? else {
+        fail LlmError.ToolInput { msg: "audio.op is required" }
+    }
+    check_one_of(op, AUDIO_OPS, "audio.op")?
+    if op == "metronome" {
+        check_only_keys(obj, AUDIO_METRONOME_KEYS, "audio")?
+    } else if op == "tune" {
+        check_only_keys(obj, AUDIO_TUNE_KEYS, "audio")?
+    } else if op == "ambient" {
+        check_only_keys(obj, AUDIO_AMBIENT_KEYS, "audio")?
+    } else {
+        check_only_keys(obj, AUDIO_STOP_KEYS, "audio")?
+    }
+
+    let .Some(cid) = ctx.companion_id else {
+        fail LlmError.ToolInput { msg: "companion_id is required" }
+    }
+    let companion_id = std.text.lower(cid)
+
+    if op == "metronome" {
+        let .Some(bpm) = opt_int_field(obj, "bpm", "audio", true, 30i64, true, 240i64)? else {
+            fail LlmError.ToolInput { msg: "bpm is required" }
+        }
+        let beats = opt_int_field(obj, "beats", "audio", true, 1i64, true, 12i64)? ?? 4i64
+        let dur = opt_int_field(obj, "duration_s", "audio", true, 5i64, true, 300i64)? ?? 120i64
+        gate.gate_mutating(ctx.session_id, cancel)?
+        let out = ToolHost.audio_metronome(companion_id, bpm, beats, dur)?
+        return ToolResult { ok: true, json: out }
+    }
+
+    if op == "tune" {
+        let style = opt_str_field(obj, "style", "audio", 1u64, 16u64)? ?? "hum"
+        check_one_of(style, AUDIO_STYLES, "audio.style")?
+        let tempo = opt_int_field(obj, "tempo", "audio", true, 40i64, true, 240i64)? ?? 100i64
+        let title = opt_str_field(obj, "title", "audio", 0u64, 80u64)?
+        let .Some(nv) = obj.get_view("notes") else {
+            fail LlmError.ToolInput { msg: "notes must contain 1 to 64 entries" }
+        }
+        if !nv.is_array() {
+            fail LlmError.ToolInput { msg: "audio.notes must be an array" }
+        }
+        let n = nv.len()
+        if n < 1u64 || n > 64u64 {
+            fail LlmError.ToolInput { msg: "notes must contain 1 to 64 entries" }
+        }
+        let notes: Vec<TuneNote> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            if nv.at_view(i) is .Some(item) {
+                let nobj = expect_json_object(item.encode(), "audio.notes")?
+                check_only_keys(nobj, NOTE_KEYS, "audio.notes")?
+                let .Some(note_s) = opt_str_field(nobj, "note", "audio.notes", 1u64, 8u64)? else {
+                    fail LlmError.ToolInput { msg: "notes[${i}].note is required" }
+                }
+                if !is_valid_tune_note(note_s) {
+                    fail LlmError.ToolInput { msg: "notes[${i}].note must look like C4, F#4, Bb3, or R" }
+                }
+                let .Some(beats_f) = opt_num_field(nobj, "beats", "audio.notes", true, 0.25, true, 8.0)? else {
+                    fail LlmError.ToolInput { msg: "notes[${i}].beats is required" }
+                }
+                notes.push(TuneNote { note: note_s, beats: beats_f })
+            }
+        }
+        gate.gate_mutating(ctx.session_id, cancel)?
+        let out = ToolHost.audio_tune(companion_id, tempo, style, notes.view_of(), title)?
+        return ToolResult { ok: true, json: out }
+    }
+
+    if op == "ambient" {
+        let kind = opt_str_field(obj, "kind", "audio", 1u64, 32u64)? ?? "rain"
+        check_one_of(kind, AUDIO_KINDS, "audio.kind")?
+        let dur = opt_int_field(obj, "duration_s", "audio", true, 10i64, true, 3600i64)? ?? 600i64
+        let sleep_dim = opt_bool_field(obj, "sleep_dim", "audio")? ?? false
+        gate.gate_mutating(ctx.session_id, cancel)?
+        let out = ToolHost.audio_ambient(companion_id, kind, dur, sleep_dim)?
+        return ToolResult { ok: true, json: out }
+    }
+
+    gate.gate_mutating(ctx.session_id, cancel)?
+    let out = ToolHost.audio_stop(companion_id)?
+    ToolResult { ok: true, json: out }
+}
+
+// ---- Tool 6: display (mutating) ---------------------------------------------
+
+priv const DISPLAY_ACTIONS: [str; 4] = ["card", "canvas", "brightness", "clear"]
+priv const DISPLAY_CARD_KEYS: [str; 7] = ["action", "heading", "title", "body", "accent", "progress", "duration_s"]
+priv const DISPLAY_CANVAS_KEYS: [str; 7] = ["action", "grid", "title", "caption", "accent", "palette", "duration_s"]
+priv const DISPLAY_BRIGHT_KEYS: [str; 2] = ["action", "level"]
+priv const DISPLAY_CLEAR_KEYS: [str; 1] = ["action"]
+priv const CUSTOM_ACCENTS: [str; 5] = ["mint", "peach", "sky", "warn", "danger"]
+
+priv fn run_display_tool(
+    args_json: str,
+    ctx: ToolContext,
+    gate: SpeculationGate,
+    cancel: Option<std.tasks.CancelToken>,
+) -> ToolResult needs { ToolHost, std.tasks.Tasks } fails { LlmError } {
+    let obj = expect_json_object(args_json, "display")?
+    let .Some(action) = opt_str_field(obj, "action", "display", 1u64, 32u64)? else {
+        fail LlmError.ToolInput { msg: "display.action is required" }
+    }
+    check_one_of(action, DISPLAY_ACTIONS, "display.action")?
+    if action == "card" {
+        check_only_keys(obj, DISPLAY_CARD_KEYS, "display")?
+    } else if action == "canvas" {
+        check_only_keys(obj, DISPLAY_CANVAS_KEYS, "display")?
+    } else if action == "brightness" {
+        check_only_keys(obj, DISPLAY_BRIGHT_KEYS, "display")?
+    } else {
+        check_only_keys(obj, DISPLAY_CLEAR_KEYS, "display")?
+    }
+
+    let .Some(cid) = ctx.companion_id else {
+        fail LlmError.ToolInput { msg: "companion_id is required" }
+    }
+    let companion_id = std.text.lower(cid)
+
+    if action == "card" {
+        let .Some(raw_heading) = opt_str_field(obj, "heading", "display", 1u64, 120u64)? else {
+            fail LlmError.ToolInput { msg: "display.heading is required for card" }
+        }
+        let heading = raw_heading.trim()
+        if heading.is_empty() {
+            fail LlmError.ToolInput { msg: "display.heading is required for card" }
+        }
+        let title = opt_str_field(obj, "title", "display", 0u64, 60u64)?
+        let body = opt_str_field(obj, "body", "display", 0u64, 500u64)?
+        let accent = opt_str_field(obj, "accent", "display", 1u64, 16u64)?
+        if accent is .Some(ac) { check_one_of(ac, CUSTOM_ACCENTS, "display.accent")? }
+        let progress = opt_int_field(obj, "progress", "display", true, 0i64, true, 100i64)?
+        let dur = opt_num_field(obj, "duration_s", "display", true, 0.0, true, 300.0)? ?? 30.0
+        gate.gate_mutating(ctx.session_id, cancel)?
+        let out = ToolHost.display_card(companion_id, DisplayCard { heading, title, body, accent, progress }, dur)?
+        return ToolResult { ok: true, json: out }
+    }
+
+    if action == "canvas" {
+        let .Some(gv) = obj.get_view("grid") else {
+            fail LlmError.ToolInput { msg: "display.grid must contain at least one non-empty row" }
+        }
+        if !gv.is_array() {
+            fail LlmError.ToolInput { msg: "display.grid must be an array" }
+        }
+        let n = gv.len()
+        if n < 1u64 || n > 24u64 {
+            fail LlmError.ToolInput { msg: "display.grid must contain 1 to 24 rows" }
+        }
+        let grid: Vec<str> = Vec.with_capacity(n)
+        let has_non_empty = false
+        for i in 0u64..n {
+            if gv.at_view(i) is .Some(rv) {
+                let row = parse_str_val(rv, "display.grid", 0u64, 24u64)?
+                if !row.is_empty() { has_non_empty = true }
+                grid.push(row)
+            }
+        }
+        if !has_non_empty {
+            fail LlmError.ToolInput { msg: "display.grid must contain at least one non-empty row" }
+        }
+        let title = opt_str_field(obj, "title", "display", 0u64, 60u64)?
+        let caption = opt_str_field(obj, "caption", "display", 0u64, 120u64)?
+        let accent = opt_str_field(obj, "accent", "display", 1u64, 16u64)?
+        if accent is .Some(ac) { check_one_of(ac, CUSTOM_ACCENTS, "display.accent")? }
+        let palette: Vec<(str, str)> = []
+        if obj.get_view("palette") is .Some(pv) {
+            let p_obj = expect_json_object(pv.encode(), "display.palette")?
+            if p_obj is .Object { keys, values } {
+                let pn = std.buf.len(keys)
+                if pn > 32u64 {
+                    fail LlmError.ToolInput { msg: "display.palette must contain at most 32 entries" }
+                }
+                for i in 0u64..pn {
+                    let k = std.buf.get(keys, i)
+                    let v = std.buf.get(values, i)
+                    if std.text.char_count(k) != 1u64 {
+                        fail LlmError.ToolInput { msg: "display.palette key \"${k}\" must be a single character" }
+                    }
+                    let .Some(hex) = v.as_str() else {
+                        fail LlmError.ToolInput { msg: "display.palette.${k} must be a #RGB or #RRGGBB hex color" }
+                    }
+                    if !is_valid_hex_color(hex) {
+                        fail LlmError.ToolInput { msg: "display.palette.${k} must be a #RGB or #RRGGBB hex color" }
+                    }
+                    palette.push((k.clone(), hex.trim()))
+                }
+            }
+        }
+        let dur = opt_num_field(obj, "duration_s", "display", true, 0.0, true, 300.0)? ?? 30.0
+        gate.gate_mutating(ctx.session_id, cancel)?
+        let out = ToolHost.display_canvas(companion_id, DisplayCanvas { grid, title, caption, accent, palette }, dur)?
+        return ToolResult { ok: true, json: out }
+    }
+
+    if action == "brightness" {
+        let .Some(level) = opt_int_field(obj, "level", "display", true, 0i64, true, 100i64)? else {
+            fail LlmError.ToolInput { msg: "display.level is required for brightness" }
+        }
+        gate.gate_mutating(ctx.session_id, cancel)?
+        let out = ToolHost.display_brightness(companion_id, level)?
+        return ToolResult { ok: true, json: out }
+    }
+
+    gate.gate_mutating(ctx.session_id, cancel)?
+    let out = ToolHost.display_clear(companion_id)?
+    ToolResult { ok: true, json: out }
+}
+
+// ---- Tool 7: led (mutating) -------------------------------------------------
+
+priv const LED_KEYS: [str; 6] = ["mode", "r", "g", "b", "period_ms", "duration_s"]
+priv const LED_MODES: [str; 5] = ["off", "on", "blink_slow", "blink_fast", "pulse"]
+
+priv fn run_led_tool(
+    args_json: str,
+    ctx: ToolContext,
+    gate: SpeculationGate,
+    cancel: Option<std.tasks.CancelToken>,
+) -> ToolResult needs { ToolHost, std.tasks.Tasks } fails { LlmError } {
+    let obj = expect_json_object(args_json, "led")?
+    check_only_keys(obj, LED_KEYS, "led")?
+    let .Some(mode) = opt_str_field(obj, "mode", "led", 1u64, 32u64)? else {
+        fail LlmError.ToolInput { msg: "led.mode is required" }
+    }
+    check_one_of(mode, LED_MODES, "led.mode")?
+    let r = opt_int_field(obj, "r", "led", true, 0i64, true, 255i64)?
+    let g = opt_int_field(obj, "g", "led", true, 0i64, true, 255i64)?
+    let b = opt_int_field(obj, "b", "led", true, 0i64, true, 255i64)?
+    let period_ms = opt_int_field(obj, "period_ms", "led", true, 100i64, true, 10000i64)?
+    let duration_s = opt_num_field(obj, "duration_s", "led", true, 0.0, true, 300.0)?
+    let .Some(cid) = ctx.companion_id else {
+        fail LlmError.ToolInput { msg: "companion_id is required" }
+    }
+    let companion_id = std.text.lower(cid)
+
+    gate.gate_mutating(ctx.session_id, cancel)?
+    let out = ToolHost.led_set(companion_id, LedCommand { mode, r, g, b, period_ms }, duration_s)?
+    ToolResult { ok: true, json: out }
+}
+
+// ---- Tool dispatch ----------------------------------------------------------
+
+/// Canonicalizes a tool name (`"lark_state"` or `"state"` -> `"state"`).
+pub fn canonical_tool_name(name: str) -> str {
+    let low = std.text.lower(name.trim())
+    if low.starts_with("lark_") {
+        let rest: view str = low[5u64..low.len()]
+        return rest.to_owned()
+    }
+    low
+}
+
+/// Returns `true` if `name` is a read-only tool (`state` or `library`).
+pub fn is_readonly_tool(name: str) -> bool {
+    let c = canonical_tool_name(name)
+    c == "state" || c == "library"
+}
+
+/// Executes one of the 7 native Lark tools (`state`, `patch`, `library`, `emit`,
+/// `audio`, `display`, `led`, accepting both short and `lark_*` prefixed names).
+pub fn execute_tool(
+    name: str,
+    args_json: str,
+    ctx: ToolContext,
+    mut db: lark_db.LarkDb,
+    mut library: Option<lark_library.Library>,
+    gate: SpeculationGate,
+    cancel: Option<std.tasks.CancelToken>,
+) -> ToolResult needs { ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
+    let canon = canonical_tool_name(name)
+    if canon == "state" {
+        return run_state_tool(args_json, ctx, mut db)?
+    }
+    if canon == "patch" {
+        return run_patch_tool(args_json, ctx, mut db, gate, cancel)?
+    }
+    if canon == "library" {
+        return run_library_tool(args_json, mut library)?
+    }
+    if canon == "emit" {
+        return run_emit_tool(args_json, ctx, mut db, gate, cancel)?
+    }
+    if canon == "audio" {
+        return run_audio_tool(args_json, ctx, gate, cancel)?
+    }
+    if canon == "display" {
+        return run_display_tool(args_json, ctx, gate, cancel)?
+    }
+    if canon == "led" {
+        return run_led_tool(args_json, ctx, gate, cancel)?
+    }
+    fail LlmError.ToolInput { msg: "unknown tool \"${name}\"" }
+}
+
+// ---- Tool JSON Schema emitters (OpenAI, Anthropic, Gemini) ------------------
+
+priv struct ToolSchemaSpec {
+    name: str,
+    description: str,
+    params_json: str,
+}
+
+priv const TOOL_SCHEMA_SPECS: [ToolSchemaSpec; 7] = [
+    ToolSchemaSpec {
+        name: "lark_state",
+        description: "Read companion, terminal, message, memory (shared family board + personal), and timer state. Pass memory_query to search memories.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"companion_id\":{\"type\":\"string\",\"maxLength\":64},\"include\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"me\",\"companions\",\"terminals\",\"messages\",\"memory\",\"timers\"]},\"maxItems\":6},\"messages_limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":30},\"messages_cursor\":{\"type\":\"object\",\"properties\":{\"before_ts\":{\"type\":\"integer\"},\"before_id\":{\"type\":\"string\",\"maxLength\":512}},\"required\":[\"before_ts\",\"before_id\"]},\"channel\":{\"type\":\"string\",\"maxLength\":64},\"sender\":{\"type\":\"string\",\"maxLength\":128},\"memory_query\":{\"type\":\"string\",\"maxLength\":200},\"memory_scope\":{\"type\":\"string\",\"enum\":[\"all\",\"shared\",\"mine\"]}}}",
+    },
+    ToolSchemaSpec {
+        name: "lark_patch",
+        description: "Update a companion, portrait, terminal volume, memory entry, or timer. Every field is validated; unknown fields are rejected.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"companion_id\":{\"type\":\"string\",\"maxLength\":64},\"companion\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"maxLength\":80},\"owner_name\":{\"type\":\"string\",\"maxLength\":80},\"personality\":{\"type\":\"string\",\"maxLength\":2000},\"voice\":{\"type\":\"string\",\"maxLength\":64},\"form\":{\"type\":\"string\",\"maxLength\":80},\"portrait_id\":{\"type\":\"string\",\"maxLength\":128},\"portrait\":{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"maxLength\":600},\"form\":{\"type\":\"string\",\"maxLength\":160},\"recolor\":{\"type\":\"string\",\"maxLength\":200},\"edit\":{\"type\":\"boolean\"},\"style\":{\"type\":\"string\",\"enum\":[\"pixel\"]}},\"required\":[\"prompt\"]},\"configured\":{\"type\":\"boolean\"}}},\"memory\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"set\",\"append\",\"remove\",\"delete\"]},\"scope\":{\"type\":\"string\",\"maxLength\":64},\"key\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128},\"value\":{},\"expected_version\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"key\"]},\"timer\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"set\",\"update\",\"cancel\"]},\"id\":{\"type\":\"string\",\"maxLength\":64},\"all\":{\"type\":\"boolean\"},\"in_seconds\":{\"type\":\"number\",\"minimum\":1,\"maximum\":86400},\"at\":{\"type\":\"string\",\"maxLength\":64},\"label\":{\"type\":\"string\",\"maxLength\":60},\"say\":{\"type\":\"string\",\"maxLength\":600},\"chime\":{\"type\":\"string\",\"enum\":[\"tap\",\"think\",\"intercom\",\"celebrate\"]},\"notes\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"wake_agent\":{\"type\":\"boolean\"},\"recur\":{\"type\":\"string\",\"enum\":[\"\",\"daily\",\"weekdays\",\"weekends\"]}}},\"terminal\":{\"type\":\"object\",\"properties\":{\"terminal_id\":{\"type\":\"string\",\"maxLength\":128},\"volume\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100}},\"required\":[\"volume\"]}}}",
+    },
+    ToolSchemaSpec {
+        name: "lark_library",
+        description: "Search, read, list, sample random/trivia entries, or inspect stats for the offline library (Simple Wikipedia, English Wikipedia, and Project Gutenberg).",
+        params_json: "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"search\",\"read\",\"list\",\"random\",\"stats\"]},\"query\":{\"type\":\"string\",\"maxLength\":500},\"topic\":{\"type\":\"string\",\"maxLength\":200},\"source\":{\"type\":\"string\",\"enum\":[\"auto\",\"simple\",\"enwiki\",\"gutenberg\"]},\"ref\":{\"type\":\"string\",\"maxLength\":500},\"section\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":30}},\"required\":[\"op\"]}",
+    },
+    ToolSchemaSpec {
+        name: "lark_emit",
+        description: "Emit a spoken line to a companion (by ID, name, or owner name) or all rooms.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\",\"maxLength\":128},\"say\":{\"type\":\"string\",\"maxLength\":1000}}}",
+    },
+    ToolSchemaSpec {
+        name: "lark_audio",
+        description: "Play a sample-exact metronome, a short hum/chime/pluck tune, or a procedural ambient soundscape (rain, pink, brown, ocean, campfire, lullaby), or stop current playback.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"metronome\",\"tune\",\"ambient\",\"stop\"]},\"bpm\":{\"type\":\"integer\",\"minimum\":30,\"maximum\":240},\"beats\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":12},\"duration_s\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":3600},\"kind\":{\"type\":\"string\",\"enum\":[\"rain\",\"pink\",\"brown\",\"ocean\",\"campfire\",\"lullaby\"]},\"sleep_dim\":{\"type\":\"boolean\"},\"style\":{\"type\":\"string\",\"enum\":[\"hum\",\"chime\",\"pluck\"]},\"tempo\":{\"type\":\"integer\",\"minimum\":40,\"maximum\":240},\"notes\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"object\",\"properties\":{\"note\":{\"type\":\"string\",\"maxLength\":8},\"beats\":{\"type\":\"number\",\"minimum\":0.25,\"maximum\":8}},\"required\":[\"note\",\"beats\"]}},\"title\":{\"type\":\"string\",\"maxLength\":80}},\"required\":[\"op\"]}",
+    },
+    ToolSchemaSpec {
+        name: "lark_display",
+        description: "Render a temporary status card or 24x24 pixel-art canvas on the companion screen, set display brightness (0..100), or clear a custom screen.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"card\",\"canvas\",\"brightness\",\"clear\"]},\"heading\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":120},\"title\":{\"type\":\"string\",\"maxLength\":60},\"body\":{\"type\":\"string\",\"maxLength\":500},\"caption\":{\"type\":\"string\",\"maxLength\":120},\"accent\":{\"type\":\"string\",\"enum\":[\"mint\",\"peach\",\"sky\",\"warn\",\"danger\"]},\"progress\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"grid\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":24,\"items\":{\"type\":\"string\",\"maxLength\":24}},\"palette\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"level\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"duration_s\":{\"type\":\"number\",\"minimum\":0,\"maximum\":300}},\"required\":[\"action\"]}",
+    },
+    ToolSchemaSpec {
+        name: "lark_led",
+        description: "Control the companion hardware LED (off, on, blink_slow, blink_fast, pulse) with optional RGB color, period_ms, and auto-off duration_s.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"off\",\"on\",\"blink_slow\",\"blink_fast\",\"pulse\"]},\"r\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},\"g\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},\"b\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},\"period_ms\":{\"type\":\"integer\",\"minimum\":100,\"maximum\":10000},\"duration_s\":{\"type\":\"number\",\"minimum\":0,\"maximum\":300}},\"required\":[\"mode\"]}",
+    },
+]
+
+/// Emits the OpenAI Chat Completions `tools` JSON array.
+pub fn tool_schemas_openai_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for spec in TOOL_SCHEMA_SPECS {
+        w.begin_object()
+        w.field_str("type", "function")
+        w.key("function")
+        w.begin_object()
+        w.field_str("name", spec.name)
+        w.field_str("description", spec.description)
+        write_raw_field(mut w, "parameters", spec.params_json)
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Emits the Anthropic Messages `tools` JSON array.
+pub fn tool_schemas_anthropic_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for spec in TOOL_SCHEMA_SPECS {
+        w.begin_object()
+        w.field_str("name", spec.name)
+        w.field_str("description", spec.description)
+        write_raw_field(mut w, "input_schema", spec.params_json)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Emits the Gemini `tools` JSON array (`[{ functionDeclarations: [...] }]`).
+pub fn tool_schemas_gemini_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.begin_object()
+    w.key("functionDeclarations")
+    w.begin_array()
+    for spec in TOOL_SCHEMA_SPECS {
+        w.begin_object()
+        w.field_str("name", spec.name)
+        w.field_str("description", spec.description)
+        write_raw_field(mut w, "parameters", spec.params_json)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.finish()
+}

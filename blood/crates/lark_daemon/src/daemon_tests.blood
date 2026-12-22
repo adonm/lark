@@ -1,0 +1,624 @@
+/// Unit and full end-to-end integration tests for `lark_daemon` (`larkd`):
+/// CLI flag & config resolution, token persistence, real multi-task daemon startup,
+/// ESP32-S3 TCP v2 handshake + initial `MSG_FRAME`, `/health`, `/api/memories`,
+/// `/api/status`, live `/remote/events` SSE push, and deterministic clean shutdown.
+namespace lark_daemon
+
+// ---- Loopback HTTP, SSE, and ESP32-S3 TCP v2 test helpers -------------------
+
+priv fn resp_text(r: http.ClientResponse) -> str {
+    std.text.from_utf8_lossy(r.bytes())
+}
+
+priv fn http_request(
+    method: http.Method,
+    url: str,
+    headers: [(str, str)],
+    body_opt: Option<str>,
+) -> http.ClientResponse
+    needs { http.Client }
+    fails { DaemonError } {
+    let req = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout {
+        connect_ms: 5_000u64,
+        headers_ms: 5_000u64,
+        total_ms: 5_000u64,
+        idle_ms: 5_000u64,
+    })
+    for i in 0u64..headers.len() {
+        let (k, v) = headers[i]
+        req = match (try req.with_header(k, v)) {
+            .Ok(r) => r,
+            .Err(e) => fail DaemonError.Http { msg: "header error: ${std.text.show(e)}" },
+        }
+    }
+    if body_opt is .Some(payload) {
+        req = req.with_bytes_body(std.bytes.of_str(payload))
+    }
+    match (try http.Client.execute(req)) {
+        .Ok(resp) => resp,
+        .Err(e) => fail DaemonError.Http { msg: "client execute failed: ${std.text.show(e)}" },
+    }
+}
+
+priv fn send_board_envelope(fd: view std.os.Fd, msg_type: u8, seq: u16, payload: [u8])
+    needs { std.sys.Net }
+    fails { DaemonError } {
+    let wire = match move (try lark_proto.encode_envelope(msg_type, seq, payload)) {
+        .Ok(b) => move b,
+        .Err(e) => fail DaemonError.Edge { msg: "encode envelope: ${std.text.show(e)}" },
+    }
+    try { std.sys.Net.send(fd, wire.view_of())? } catch {
+        std.sys.IoError { kind, .. } => fail DaemonError.Edge { msg: "board send: ${kind.message()}" },
+    }
+}
+
+priv fn recv_board_envelope_timeout(
+    fd: view std.os.Fd,
+    mut decoder: lark_proto.EnvelopeDecoder,
+    mut pending: Vec<lark_proto.WireEnvelope>,
+    timeout_ns: u64,
+) -> Option<lark_proto.WireEnvelope> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !pending.is_empty() {
+        pending.reverse()
+        let first = (try pending.pop()).ok()
+        pending.reverse()
+        return first
+    }
+    let poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    defer { if (try std.sys.Poll.close(mut poller)).is_err() { () } }
+    if (try std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Readable),
+    )) is .Err(_) {
+        return .None
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(16_384u64)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        if std.sys.Clock.now() >= deadline {
+            return .None
+        }
+        rx.clear()
+        match (try std.sys.Net.recv_upto(fd, mut rx, 16_384u64)) {
+            .Ok(0u64) => return .None,
+            .Ok(_) => {
+                let envs = match move (try decoder.push(rx.view_of())) {
+                    .Ok(v) => move v,
+                    .Err(_) => return .None,
+                }
+                if !envs.is_empty() {
+                    for e in move envs {
+                        pending.push(move e)
+                    }
+                    pending.reverse()
+                    let first = (try pending.pop()).ok()
+                    pending.reverse()
+                    return first
+                }
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if (try std.sys.Poll.wait(mut poller, mut events, .Some(25_000_000u64))).is_err() {
+                    return .None
+                }
+            }
+            .Err(_) => return .None,
+        }
+    }
+}
+
+priv fn read_sse_until(
+    fd: view std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    needle: str,
+    timeout_ns: u64,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poller = match (try std.sys.Poll.open()) {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    defer { if (try std.sys.Poll.close(mut poller)).is_err() { () } }
+    if (try std.sys.Poll.register_fd(
+        mut poller,
+        fd.borrow(),
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Readable),
+    )) is .Err(_) {
+        return .None
+    }
+
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    loop {
+        let cur = std.text.from_utf8_lossy(buf.view_of())
+        if cur.contains(needle) {
+            return .Some(cur)
+        }
+        if std.sys.Clock.now() >= deadline {
+            return .None
+        }
+        match (try std.sys.Net.recv_upto(fd, mut buf, 8_192u64)) {
+            .Ok(0u64) => return .None,
+            .Ok(_) => continue,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if (try std.sys.Poll.wait(mut poller, mut events, .Some(25_000_000u64))).is_err() {
+                    return .None
+                }
+            }
+            .Err(_) => return .None,
+        }
+    }
+}
+
+priv fn setup_test_remote_assets(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, "web_remote")
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(
+        std.path.join(dir, "index.html"),
+        "<!doctype html><html><body><h1>{{NAME}}</h1><script src=\"/remote/app.js\"></script></body></html>\n",
+    )?
+    std.sys.write_text(std.path.join(dir, "app.js"), "console.log('larkd remote');\n")?
+    std.sys.write_text(std.path.join(dir, "page.css"), "body { margin: 0; }\n")?
+    dir
+}
+
+priv fn setup_test_agent_md(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, "lark.md")
+    let content = """
+        ---
+        name: lark
+        description: Lark household companion
+        ---
+        You are a warm, concise voice companion living in a home.
+        """
+    std.sys.write_text(path, content)?
+    path
+}
+
+// ---- 1. CLI flags & lark.env parsing unit tests -----------------------------
+
+test "config: parse_cli_flags supports long/short flags, equals syntax, and rejects invalid inputs" {
+    let f1 = parse_cli_flags(["--help"])?
+    assert f1.show_help && !f1.show_version
+
+    let f2 = parse_cli_flags(["-V"])?
+    assert f2.show_version && !f2.show_help
+
+    let f3 = parse_cli_flags([
+        "--host", "127.0.0.1",
+        "--port=9876",
+        "--edge-host=127.0.0.1",
+        "--edge-port", "9877",
+        "--data-dir", "/tmp/lark-d",
+        "--db-path=/tmp/lark-d/custom.db",
+        "--skip-speech",
+        "--skip-dc",
+    ])?
+    assert f3.host == .Some("127.0.0.1")
+    assert f3.port == .Some(9876u16)
+    assert f3.edge_host == .Some("127.0.0.1")
+    assert f3.edge_port == .Some(9877u16)
+    assert f3.data_dir == .Some("/tmp/lark-d")
+    assert f3.db_path == .Some("/tmp/lark-d/custom.db")
+    assert f3.skip_speech == .Some(true)
+    assert f3.skip_dc == .Some(true)
+
+    assert (try parse_cli_flags(["--port", "99999"])) is .Err(ConfigError { .. })
+    assert (try parse_cli_flags(["--port", "abc"])) is .Err(ConfigError { .. })
+    assert (try parse_cli_flags(["--edge-port"])) is .Err(ConfigError { .. })
+    assert (try parse_cli_flags(["--bogus", "1"])) is .Err(ConfigError { .. })
+    assert (try parse_cli_flags(["stray"])) is .Err(ConfigError { .. })
+
+    let base_cfg = RuntimeConfig {
+        data_dir: "/var/lib/lark",
+        db_path: "/var/lib/lark/lark.db",
+        library_dir: "/var/lib/lark/library",
+        stt_models_dir: "/var/lib/lark/stt-models",
+    }
+    let updated = apply_cli_flags(base_cfg, CliFlags { data_dir: .Some("/srv/lark"), port: .Some(8080u16) })
+    assert updated.data_dir == "/srv/lark"
+    assert updated.db_path == "/srv/lark/lark.db"
+    assert updated.library_dir == "/srv/lark/library"
+    assert updated.stt_models_dir == "/srv/lark/stt-models"
+    assert updated.port == 8080u16
+}
+
+test "config: parse_env_file_value and token resolution priority" {
+    let env_doc = """
+        # Lark household environment
+        export LARK_TOKEN="quoted-admin-tok"
+        LARK_DEVICE_TOKEN='single-device-tok'
+        OTHER_KEY=bare-value
+        """
+    assert parse_env_file_value(env_doc, "LARK_TOKEN") == .Some("quoted-admin-tok")
+    assert parse_env_file_value(env_doc, "LARK_DEVICE_TOKEN") == .Some("single-device-tok")
+    assert parse_env_file_value(env_doc, "OTHER_KEY") == .Some("bare-value")
+    assert parse_env_file_value(env_doc, "MISSING") is .None
+
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lark-daemon-cfg")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let data_dir = std.path.join(tmp.path(), "data")
+        let cfg_home = std.path.join(tmp.path(), "cfg")
+        std.sys.Fs.make_dir_all(std.path.join(cfg_home, "lark"))?
+
+        // 1. No env / no token file / no lark.env -> generates 32-byte (64-char) hex token & persists it.
+        let empty_env = std.sys.EnvMap.from([
+            ("HOME", tmp.path().clone()),
+            ("XDG_CONFIG_HOME", cfg_home.clone()),
+            ("LARK_DATA_DIR", data_dir.clone()),
+            ("LARK_SKIP_SPEECH", "1"),
+            ("LARK_SKIP_DC", "1"),
+        ])?
+        let gen_tok = provide { std.sys.Env.Fixed(move empty_env) } {
+            let cfg = load_runtime_config()?
+            assert cfg.admin_token.len() == 64u64
+            assert cfg.device_token == cfg.admin_token
+            assert cfg.host == "0.0.0.0"
+            assert cfg.port == 8765u16
+            assert cfg.edge_host == "0.0.0.0"
+            assert cfg.edge_port == 8766u16
+            assert cfg.skip_speech && cfg.skip_dc
+            cfg.admin_token
+        }
+
+        // 2. Second load reads the persisted <data_dir>/token identically.
+        let reload_env = std.sys.EnvMap.from([
+            ("HOME", tmp.path().clone()),
+            ("XDG_CONFIG_HOME", cfg_home.clone()),
+            ("LARK_DATA_DIR", data_dir.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move reload_env) } {
+            let tok2 = load_or_create_admin_token(data_dir)?
+            assert tok2 == gen_tok
+        }
+
+        // 3. Dedicated device-token file overrides admin_token for devices.
+        std.sys.write_text(std.path.join(data_dir, "device-token"), "board-only-secret\n")?
+        let dev_env = std.sys.EnvMap.from([
+            ("HOME", tmp.path().clone()),
+            ("XDG_CONFIG_HOME", cfg_home.clone()),
+            ("LARK_DATA_DIR", data_dir.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move dev_env) } {
+            assert load_device_token(data_dir, gen_tok) == "board-only-secret"
+        }
+
+        // 4. LARK_TOKEN env overrides <data_dir>/token; lark.env fallback works in a fresh dir.
+        let fresh_data = std.path.join(tmp.path(), "fresh-data")
+        std.sys.write_text(
+            std.path.join(std.path.join(cfg_home, "lark"), "lark.env"),
+            "export LARK_TOKEN='from-lark-env'\n",
+        )?
+        let lark_env_map = std.sys.EnvMap.from([
+            ("HOME", tmp.path().clone()),
+            ("XDG_CONFIG_HOME", cfg_home.clone()),
+            ("LARK_DATA_DIR", fresh_data.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move lark_env_map) } {
+            assert load_or_create_admin_token(fresh_data)? == "from-lark-env"
+        }
+    }
+}
+
+// ---- 2. Full end-to-end pure-Blood daemon integration test ------------------
+
+priv fn verify_end_to_end_daemon(
+    http_port: u16,
+    edge_port: u16,
+    admin_token: str,
+    device_token: str,
+    router: lark_core.Router,
+) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client } {
+    let base = "http://127.0.0.1:${http_port}"
+    let hdr_auth = [("Authorization", "Bearer ${admin_token}")]
+    let hdr_json = [("Authorization", "Bearer ${admin_token}"), ("Content-Type", "application/json")]
+
+    try {
+        // 1. Create a companion via Admin HTTP API so connecting boards render a live Home frame.
+        let create_resp = http_request(
+            .Post,
+            "${base}/api/companions",
+            hdr_json,
+            .Some("{\"id\":\"mint\",\"name\":\"Mint\",\"owner_name\":\"Sam\",\"form\":\"a fox\",\"voice\":\"juniper\"}"),
+        )?
+        if create_resp.status != 201u16 && create_resp.status != 200u16 {
+            return .Some("POST /api/companions failed with ${create_resp.status}: ${resp_text(create_resp)}")
+        }
+
+        // 2. Verify bad device token is rejected on the real TCP v2 Edge listener.
+        {
+            let bad_fd = match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(edge_port), .None)) {
+                .Ok(f) => f,
+                .Err(e) => return .Some("bad-token board connect failed: ${e.kind.message()}"),
+            }
+            defer std.sys.Net.close_quiet(move bad_fd)
+            let _ = try std.sys.Net.set_nonblocking(bad_fd, true)
+            let bad_hello = lark_proto.encode_hello(lark_proto.HelloMsg {
+                proto_version: lark_proto.PROTO_VERSION,
+                flags: lark_proto.HELLO_FLAG_AUDIO,
+                width: 360u16,
+                height: 360u16,
+                shape: lark_proto.SHAPE_ROUND,
+                id: "rogue-board",
+                board: "esp-vocat",
+                firmware: "2.4.0",
+                token: "wrong-device-token",
+            })
+            send_board_envelope(bad_fd, lark_proto.MSG_HELLO, 1u16, bad_hello.view_of())?
+            let bdec = lark_proto.EnvelopeDecoder.new()
+            let bq: Vec<lark_proto.WireEnvelope> = []
+            let .Some(rej_env) = recv_board_envelope_timeout(bad_fd, mut bdec, mut bq, 5_000_000_000u64) else {
+                return .Some("did not receive MSG_REJECT for bad token")
+            }
+            if rej_env.msg_type != lark_proto.MSG_REJECT {
+                return .Some("expected MSG_REJECT, got msg_type ${rej_env.msg_type}")
+            }
+        }
+
+        // 3. Connect a simulated ESP32-S3 VoCat board over TCP v2 -> Welcome -> initial MSG_FRAME!
+        let board_fd = match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(edge_port), .None)) {
+            .Ok(f) => f,
+            .Err(e) => return .Some("board TCP v2 connect failed: ${e.kind.message()}"),
+        }
+        defer std.sys.Net.close_quiet(move board_fd)
+        if (try std.sys.Net.set_nonblocking(board_fd, true)) is .Err(_) {
+            return .Some("board set_nonblocking failed")
+        }
+
+        let hello_bytes = lark_proto.encode_hello(lark_proto.HelloMsg {
+            proto_version: lark_proto.PROTO_VERSION,
+            flags: lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_BATTERY | lark_proto.HELLO_FLAG_LED | lark_proto.HELLO_FLAG_ENV_SENSOR,
+            width: 360u16,
+            height: 360u16,
+            shape: lark_proto.SHAPE_ROUND,
+            id: "vocat-kitchen-1",
+            board: "esp-vocat",
+            firmware: "2.4.0",
+            token: device_token.clone(),
+        })
+        send_board_envelope(board_fd, lark_proto.MSG_HELLO, 1u16, hello_bytes.view_of())?
+
+        let dec = lark_proto.EnvelopeDecoder.new()
+        let pending: Vec<lark_proto.WireEnvelope> = []
+
+        let .Some(welcome_env) = recv_board_envelope_timeout(board_fd, mut dec, mut pending, 5_000_000_000u64) else {
+            return .Some("timed out waiting for MSG_WELCOME")
+        }
+        if welcome_env.msg_type != lark_proto.MSG_WELCOME {
+            return .Some("expected MSG_WELCOME, got ${welcome_env.msg_type}")
+        }
+
+        // Edge event pump delivers Connected -> Router.on_terminal_connected -> Power + Volume + MSG_FRAME!
+        let saw_frame = false
+        let saw_power = false
+        let saw_volume = false
+        for _ in 0u64..32u64 {
+            let .Some(env) = recv_board_envelope_timeout(board_fd, mut dec, mut pending, 3_000_000_000u64) else {
+                break
+            }
+            if env.msg_type == lark_proto.MSG_FRAME {
+                saw_frame = true
+                break
+            } else if env.msg_type == lark_proto.MSG_POWER {
+                saw_power = true
+            } else if env.msg_type == lark_proto.MSG_VOLUME {
+                saw_volume = true
+            }
+        }
+        if !saw_frame {
+            return .Some("board never received initial MSG_FRAME (saw_power=${saw_power}, saw_volume=${saw_volume})")
+        }
+
+        // Send live telemetry from the simulated board.
+        let tel_bytes = lark_proto.encode_telemetry(lark_proto.TelemetryMsg {
+            wifi_rssi: -52i8,
+            battery_pct: 87i8,
+            flags: lark_proto.TELEMETRY_FLAG_CHARGING,
+            cpu_pct: 18u8,
+            free_heap: 262_144u32,
+            uptime_s: 120u32,
+        })
+        send_board_envelope(board_fd, lark_proto.MSG_TELEMETRY, 2u16, tel_bytes.view_of())?
+
+        // 4. GET /health -> ok: true and connected terminal == 1!
+        let health_resp = http_request(.Get, "${base}/health", [], .None)?
+        if health_resp.status != 200u16 {
+            return .Some("GET /health returned ${health_resp.status}")
+        }
+        let hj = match (try std.json.Value.parse_bytes(health_resp.bytes())) {
+            .Ok(v) => v,
+            .Err(e) => return .Some("health JSON parse error: ${std.text.show(e)}"),
+        }
+        if hj.get_view("ok") is .Some(v) && v.as_bool() == .Some(true) {
+            ()
+        } else {
+            return .Some("health.ok != true: ${resp_text(health_resp)}")
+        }
+        if hj.get_view("terminals") is .Some(v) && v.as_u64() == .Some(1u64) {
+            ()
+        } else {
+            return .Some("health.terminals != 1: ${resp_text(health_resp)}")
+        }
+        if hj.get_view("companions") is .Some(v) && v.as_u64() == .Some(1u64) {
+            ()
+        } else {
+            return .Some("health.companions != 1: ${resp_text(health_resp)}")
+        }
+
+        // 5. POST /api/memories (scope: "shared", key: "groceries", op: "append", value: "oat milk")
+        let mem_resp = http_request(
+            .Post,
+            "${base}/api/memories",
+            hdr_json,
+            .Some("{\"scope\":\"shared\",\"key\":\"groceries\",\"op\":\"append\",\"value\":\"oat milk\"}"),
+        )?
+        if mem_resp.status != 200u16 {
+            return .Some("POST /api/memories returned ${mem_resp.status}: ${resp_text(mem_resp)}")
+        }
+        let mem_body = resp_text(mem_resp)
+        if !mem_body.contains("groceries") || !mem_body.contains("oat milk") {
+            return .Some("POST /api/memories missing groceries/oat milk: ${mem_body}")
+        }
+
+        // 6. GET /api/status + GET /api/memories?scope=shared -> verify companion, terminal, and family board memory!
+        let status_resp = http_request(.Get, "${base}/api/status", hdr_auth, .None)?
+        if status_resp.status != 200u16 {
+            return .Some("GET /api/status returned ${status_resp.status}")
+        }
+        let status_text = resp_text(status_resp)
+        if !status_text.contains("\"id\":\"mint\"") || !status_text.contains("\"online\":true") {
+            return .Some("GET /api/status missing online companion mint: ${status_text}")
+        }
+        if !status_text.contains("\"id\":\"vocat-kitchen-1\"") {
+            return .Some("GET /api/status missing connected terminal vocat-kitchen-1: ${status_text}")
+        }
+
+        let list_mem_resp = http_request(.Get, "${base}/api/memories?scope=shared", hdr_auth, .None)?
+        if list_mem_resp.status != 200u16 {
+            return .Some("GET /api/memories returned ${list_mem_resp.status}")
+        }
+        let list_mem_text = resp_text(list_mem_resp)
+        if !list_mem_text.contains("groceries") || !list_mem_text.contains("oat milk") {
+            return .Some("GET /api/memories missing oat milk: ${list_mem_text}")
+        }
+
+        // 7. Open live /remote/events SSE stream, trigger a mutation, and receive live `event: state` push!
+        let remote_link = match (try router.remote_issue_local("mint", "sam@example.org", "Sam")) {
+            .Ok(link) => link,
+            .Err(e) => return .Some("remote_issue_local failed: ${e.msg}"),
+        }
+        let remote_tok = match (try std.text.split_once(remote_link, "token=")) {
+            .Ok(p) => p.after,
+            .Err(_) => return .Some("remote link missing token=: ${remote_link}"),
+        }
+
+        let sse_fd = match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(http_port), .None)) {
+            .Ok(f) => f,
+            .Err(e) => return .Some("SSE connect failed: ${e.kind.message()}"),
+        }
+        defer std.sys.Net.close_quiet(move sse_fd)
+        let sse_req = "GET /remote/events?token=${lark_http.percent_encode(remote_tok)} HTTP/1.1\r\nHost: 127.0.0.1:${http_port}\r\nAccept: text/event-stream\r\n\r\n"
+        if (try std.sys.Net.send(sse_fd, sse_req)) is .Err(e) {
+            return .Some("SSE write failed: ${e.kind.message()}")
+        }
+        if (try std.sys.Net.set_nonblocking(sse_fd, true)) is .Err(_) {
+            return .Some("SSE set_nonblocking failed")
+        }
+
+        let sse_rx = std.bytes.Bytes.with_capacity(8_192u64)
+        let .Some(init_sse) = read_sse_until(sse_fd, mut sse_rx, "oat milk", 5_000_000_000u64) else {
+            return .Some("initial /remote/events snapshot missing oat milk")
+        }
+        if !init_sse.contains("event: state\ndata:") || !init_sse.contains("vocat-kitchen-1") {
+            return .Some("initial SSE snapshot missing event: state or terminal: ${init_sse}")
+        }
+
+        // Clear buffer so we strictly verify a fresh SSE frame pushed by the mutation below.
+        sse_rx.clear()
+        let mut_resp = http_request(
+            .Post,
+            "${base}/api/memories",
+            hdr_json,
+            .Some("{\"scope\":\"shared\",\"key\":\"groceries\",\"op\":\"append\",\"value\":\"matcha\"}"),
+        )?
+        if mut_resp.status != 200u16 {
+            return .Some("second POST /api/memories returned ${mut_resp.status}")
+        }
+
+        let .Some(live_push) = read_sse_until(sse_fd, mut sse_rx, "matcha", 5_000_000_000u64) else {
+            return .Some("live /remote/events stream did not push updated state with matcha")
+        }
+        if !live_push.contains("event: state\ndata:") || !live_push.contains("groceries") {
+            return .Some("live SSE update frame malformed: ${live_push}")
+        }
+
+        .None
+    } catch {
+        DaemonError.Config { msg }
+        | DaemonError.Db { msg }
+        | DaemonError.Edge { msg }
+        | DaemonError.Http { msg }
+        | DaemonError.Brain { msg }
+        | DaemonError.Signal { msg }
+        | DaemonError.Io { msg } => .Some(msg),
+    }
+}
+
+test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_FRAME, /health, /api/memories, /api/status, live SSE, clean shutdown" {
+    let http_cfg = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Env.Snapshot,
+            std.tasks.Tasks = std.tasks.PoolTasks,
+            lark_onnx.OrtSys,
+            http.DnsLookup,
+            http.ClientFetch(http_cfg),
+        } {
+            let tmp = std.test.TempDir.with_prefix("lark-daemon-e2e")?
+            defer std.test.TempDir.close_quiet(move tmp)
+
+            let data_dir = std.path.join(tmp.path(), "data")
+            let remote_dir = setup_test_remote_assets(tmp.path())?
+            let agent_file = setup_test_agent_md(tmp.path())?
+            let admin_tok = "daemon-e2e-admin-secret"
+            let device_tok = "daemon-e2e-device-secret"
+
+            let cfg = RuntimeConfig {
+                repo_dir: tmp.path().clone(),
+                data_dir: data_dir.clone(),
+                db_path: std.path.join(data_dir, "lark.db"),
+                remote_dir,
+                agent_file,
+                library_dir: std.path.join(data_dir, "library"),
+                stt_models_dir: std.path.join(data_dir, "stt-models"),
+                admin_token: admin_tok.clone(),
+                device_token: device_tok.clone(),
+                host: "127.0.0.1",
+                port: 0u16,
+                edge_host: "127.0.0.1",
+                edge_port: 0u16,
+                skip_speech: true,
+                skip_dc: true,
+            }
+
+            let daemon = start_daemon(cfg)?
+            let http_port = daemon.http_port()
+            let edge_port = daemon.edge_port()
+            assert http_port > 0u16
+            assert edge_port > 0u16
+
+            let handle = daemon.handle()
+            defer DaemonHandle.release(move handle)
+
+            let router = handle.router()
+            defer lark_core.Router.release(move router)
+
+            let slot = daemon.into_slot()
+            defer release_daemon_slot(move slot)
+
+            let err_opt: Option<str> = scope {
+                let t_daemon = fork { run_daemon_slot(slot.share()) }
+                assert handle.wait_ready(5_000_000_000u64)
+                let check_err = verify_end_to_end_daemon(http_port, edge_port, admin_tok, device_tok, router)
+                handle.shutdown()
+                std.tasks.Task.join_ok(move t_daemon)
+                check_err
+            }
+
+            assert handle.is_done()
+            assert err_opt is .None
+        }
+    }
+}

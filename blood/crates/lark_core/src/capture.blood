@@ -1,0 +1,539 @@
+/// Room diagnostic WAV capture store under `<data_dir>/captures/<companion_id>/`.
+/// Handles strict path traversal rejection, WAV storage, cached `.txt` transcript
+/// sidecars, retention/size pruning, and active capture status tracking.
+namespace lark_core
+
+pub const CAPTURE_RETENTION_MS: i64 = 1_209_600_000i64
+pub const CAPTURE_MAX_BYTES: u64 = 1_073_741_824u64
+pub const CAPTURE_DONE_WINDOW_MS: i64 = 20_000i64
+pub const CAPTURE_DEFAULT_SECONDS: u32 = 15u32
+pub const CAPTURE_PAGE_SECONDS: u32 = 60u32
+priv const CAPTURE_LIST_MAX: u64 = 200u64
+
+/// Capture store error carrying its HTTP status code.
+@derive(std.Eq, std.Show)
+pub struct CaptureError {
+    pub status: u16,
+    pub msg: str,
+}
+
+/// One stored diagnostic WAV capture returned by `CaptureStore.list`.
+@derive(std.Eq, std.Show)
+pub struct CaptureItem {
+    pub name: str,
+    pub seconds: u64,
+    pub size: u64,
+    pub created: str,
+    pub transcript: Option<str> = .None,
+}
+
+/// Encodes `CaptureItem` matching `web/remote/app.js` JSON expectations.
+pub fn CaptureItem.to_json(item: CaptureItem) -> str {
+    let w = std.json.Writer.new()
+    write_capture_item_json(mut w, item)
+    w.finish()
+}
+
+priv fn write_capture_item_json(mut w: std.json.Writer, item: CaptureItem) {
+    w.begin_object()
+    w.field_str("name", item.name)
+    w.field_u64("seconds", item.seconds)
+    w.field_u64("size", item.size)
+    w.field_str("created", item.created)
+    if item.transcript is .Some(tr) && !tr.is_empty() {
+        w.field_str("transcript", tr)
+    }
+    w.end_object()
+}
+
+/// Live capture recording status for one companion (`/remote/api/capture`).
+@derive(std.Eq, std.Show)
+pub struct CaptureStatus {
+    pub state: str = "idle",
+    pub id: Option<str> = .None,
+    pub name: Option<str> = .None,
+    pub seconds: Option<u32> = .None,
+    pub remaining: Option<u32> = .None,
+    pub started_at: Option<str> = .None,
+    pub ok: Option<bool> = .None,
+    pub error: Option<str> = .None,
+}
+
+/// Encodes `CaptureStatus` matching `web/remote/app.js`.
+pub fn CaptureStatus.to_json(st: CaptureStatus) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("state", st.state)
+    if st.id is .Some(v) { w.field_str("id", v) }
+    if st.name is .Some(v) { w.field_str("name", v) }
+    if st.seconds is .Some(v) { w.field_u64("seconds", v.to_u64()) }
+    if st.remaining is .Some(v) { w.field_u64("remaining", v.to_u64()) }
+    if st.started_at is .Some(v) { w.field_str("started_at", v) }
+    if st.ok is .Some(v) { w.field_bool("ok", v) }
+    if st.error is .Some(v) { w.field_str("error", v) }
+    w.end_object()
+    w.finish()
+}
+
+priv struct ActiveCaptureJob {
+    name: str,
+    terminal_id: str,
+    seconds: u32,
+    remaining: u32,
+    started_at_ms: i64,
+}
+
+priv struct DoneCaptureJob {
+    name: str,
+    ok: bool,
+    at_ms: i64,
+    error: Option<str>,
+}
+
+/// Manages diagnostic WAV captures and cached `.txt` transcripts under `<base_dir>/<companion_id>/`.
+pub struct CaptureStore {
+    pub base_dir: str,
+    pub retention_ms: i64,
+    pub max_bytes: u64,
+    priv active: Map<str, ActiveCaptureJob>,
+    priv done: Map<str, DoneCaptureJob>,
+}
+
+/// Creates a `CaptureStore` rooted at `base_dir` (typically `<data_dir>/captures`).
+pub fn CaptureStore.new(
+    base_dir: str,
+    retention_ms: i64 = CAPTURE_RETENTION_MS,
+    max_bytes: u64 = CAPTURE_MAX_BYTES,
+) -> CaptureStore {
+    CaptureStore {
+        base_dir: base_dir.clone(),
+        retention_ms,
+        max_bytes,
+        active: Map.new(),
+        done: Map.new(),
+    }
+}
+
+priv fn is_safe_segment(seg: str) -> bool {
+    if seg.is_empty() || seg.len() > 128u64 { return false }
+    if seg == "." || seg == ".." || seg.byte(0u64) == '.' { return false }
+    for i in 0u64..seg.len() {
+        let b = seg.byte(i)
+        if b == '/' || b == '\\' || b == '\0' { return false }
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    if seg.contains("..") { return false }
+    true
+}
+
+/// Strips a trailing `.wav` extension to produce a canonical capture ID.
+pub fn capture_id(name: str) -> str {
+    if name.ends_with(".wav") && name.len() > 4u64 {
+        let base: view str = name[0u64..(name.len() - 4u64)]
+        return base.to_owned()
+    }
+    name.clone()
+}
+
+priv fn companion_capture_dir(store: CaptureStore, companion_id: str) -> str fails { CaptureError } {
+    let cid = std.text.lower(companion_id.trim())
+    if !is_safe_segment(cid) {
+        fail CaptureError { status: 404u16, msg: "Capture not found" }
+    }
+    std.path.join(store.base_dir, cid)
+}
+
+priv fn validate_capture_name(name: str) -> str fails { CaptureError } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() || trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("..") || trimmed.byte(0u64) == '.' {
+        fail CaptureError { status: 404u16, msg: "Capture not found" }
+    }
+    let base = capture_id(trimmed)
+    if !is_safe_segment(base) || base.contains(".") {
+        fail CaptureError { status: 404u16, msg: "Capture not found" }
+    }
+    base
+}
+
+priv fn unique_capture_name(dir: str, companion_id: str, now_ms: i64) -> str needs { std.sys.Fs } {
+    let dt = std.time.utc(std.time.Timestamp { ns: now_ms * 1_000_000i64 })
+    let stamp = "${pad4_i32(dt.date.year)}${pad2_u64(dt.date.month.to_u64())}${pad2_u64(dt.date.day.to_u64())}-${pad2_u64(dt.time.hour.to_u64())}${pad2_u64(dt.time.minute.to_u64())}${pad2_u64(dt.time.second.to_u64())}"
+    let base = "capture-${std.text.lower(companion_id)}-${stamp}"
+    loop (i: u64 = 1u64) {
+        let name = if i == 1u64 { base.clone() } else { "${base}-${i}" }
+        let candidate = std.path.join(dir, "${name}.wav")
+        let exists = (try std.sys.Fs.exists(candidate)).ok() ?? false
+        if !exists { break name }
+        continue(i + 1u64)
+    }
+}
+
+priv fn wav_seconds(size_bytes: u64) -> u64 {
+    if size_bytes <= 44u64 { return 0u64 }
+    let pcm = size_bytes - 44u64
+    (pcm + 16_000u64) / 32_000u64
+}
+
+/// Strictly validates `companion_id` and `name` against path traversal and resolves
+/// `<base_dir>/<companion_id>/<id>.wav`, requiring an existing regular file.
+pub fn CaptureStore.resolve_path(
+    store: CaptureStore,
+    companion_id: str,
+    name: str,
+) -> str needs { std.sys.Fs } fails { CaptureError } {
+    let dir = companion_capture_dir(store, companion_id)?
+    let base = validate_capture_name(name)?
+    let full = std.path.join(dir, "${base}.wav")
+    let st = match (try std.sys.Fs.lstat(full)) {
+        .Ok(info) => info,
+        .Err(_) => fail CaptureError { status: 404u16, msg: "Capture not found" },
+    }
+    if !(st.kind is .File) {
+        fail CaptureError { status: 404u16, msg: "Capture not found" }
+    }
+    full
+}
+
+/// Saves a diagnostic WAV capture under `<base_dir>/<companion_id>/`, prunes excess files,
+/// and returns its `CaptureItem` metadata.
+pub fn CaptureStore.save_wav(
+    store: CaptureStore,
+    companion_id: str,
+    name_opt: Option<str>,
+    wav_bytes: [u8],
+    now_ms: i64,
+) -> CaptureItem needs { std.sys.Fs } fails { CaptureError } {
+    let dir = companion_capture_dir(store, companion_id)?
+    match (try std.sys.Fs.make_dir_all(dir)) {
+        .Ok(_) => (),
+        .Err(e) => fail CaptureError { status: 500u16, msg: "mkdir captures failed: ${e.kind.message()}" },
+    }
+    let id = match name_opt {
+        .Some(raw) if !raw.trim().is_empty() => validate_capture_name(raw)?,
+        _ => unique_capture_name(dir, companion_id, now_ms),
+    }
+    let path = std.path.join(dir, "${id}.wav")
+    match (try std.sys.Fs.write_atomic(path, wav_bytes)) {
+        .Ok(_) => (),
+        .Err(e) => fail CaptureError { status: 500u16, msg: "write capture failed: ${e.kind.message()}" },
+    }
+    let _ = store.prune(companion_id, now_ms)
+    let size = wav_bytes.len()
+    let created = match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => format_rfc3339_ms(st.modified.ns / 1_000_000i64),
+        .Err(_) => format_rfc3339_ms(now_ms),
+    }
+    CaptureItem {
+        name: id,
+        seconds: wav_seconds(size),
+        size,
+        created,
+        transcript: .None,
+    }
+}
+
+/// Lists stored WAV captures for `companion_id`, newest first (up to 200 items),
+/// attaching any cached `.txt` sidecar transcript.
+pub fn CaptureStore.list(
+    store: CaptureStore,
+    companion_id: str,
+) -> Vec<CaptureItem> needs { std.sys.Fs } {
+    let dir = match (try companion_capture_dir(store, companion_id)) {
+        .Ok(d) => d,
+        .Err(_) => return [],
+    }
+    let entries = match (try std.sys.Fs.list(dir)) {
+        .Ok(es) => es,
+        .Err(_) => return [],
+    }
+    let items: Vec<CaptureItem> = []
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(".wav") { continue }
+        if entry.name.byte(0u64) == '.' { continue }
+        let base = capture_id(entry.name)
+        if !is_safe_segment(base) { continue }
+        let wav_path = std.path.join(dir, entry.name)
+        let st = match (try std.sys.Fs.lstat(wav_path)) {
+            .Ok(info) => info,
+            .Err(_) => continue,
+        }
+        let txt_path = std.path.join(dir, "${base}.txt")
+        let transcript: Option<str> = try {
+            let raw = std.sys.Fs.read_text(txt_path)?
+            let t = raw.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        let mtime_ms = st.modified.ns / 1_000_000i64
+        items.push(CaptureItem {
+            name: base,
+            seconds: wav_seconds(st.len),
+            size: st.len,
+            created: format_rfc3339_ms(mtime_ms),
+            transcript,
+        })
+    }
+    items.sort_by { a, b =>
+        let c = b.created.cmp(a.created)
+        if c is .Equal { b.name.cmp(a.name) } else { c }
+    }
+    if items.len() > CAPTURE_LIST_MAX {
+        items.truncate(CAPTURE_LIST_MAX)
+    }
+    items
+}
+
+/// Reads the cached `.txt` transcript sidecar for a capture if present.
+pub fn CaptureStore.read_transcript(
+    store: CaptureStore,
+    companion_id: str,
+    name: str,
+) -> Option<str> needs { std.sys.Fs } fails { CaptureError } {
+    let _ = store.resolve_path(companion_id, name)?
+    let dir = companion_capture_dir(store, companion_id)?
+    let base = validate_capture_name(name)?
+    let txt_path = std.path.join(dir, "${base}.txt")
+    try {
+        let raw = std.sys.Fs.read_text(txt_path)?
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { .None } else { .Some(trimmed) }
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Writes a cached `.txt` transcript sidecar beside `<name>.wav`.
+pub fn CaptureStore.write_transcript(
+    store: CaptureStore,
+    companion_id: str,
+    name: str,
+    transcript: str,
+) needs { std.sys.Fs } fails { CaptureError } {
+    let _ = store.resolve_path(companion_id, name)?
+    let dir = companion_capture_dir(store, companion_id)?
+    let base = validate_capture_name(name)?
+    let txt_path = std.path.join(dir, "${base}.txt")
+    let trimmed = transcript.trim()
+    let payload = "${trimmed}\n"
+    match (try std.sys.Fs.write_atomic(txt_path, payload)) {
+        .Ok(_) => (),
+        .Err(e) => fail CaptureError { status: 500u16, msg: "write transcript failed: ${e.kind.message()}" },
+    }
+}
+
+priv struct CaptureGroup {
+    base: str,
+    paths: Vec<str>,
+    mtime_ms: i64,
+    size: u64,
+}
+
+/// Prunes expired (`now_ms - mtime > retention_ms`) and oldest excess captures exceeding
+/// `max_bytes` inside `<base_dir>/<companion_id>/`, returning total bytes removed.
+pub fn CaptureStore.prune(
+    store: CaptureStore,
+    companion_id: str,
+    now_ms: i64,
+) -> u64 needs { std.sys.Fs } {
+    let dir = match (try companion_capture_dir(store, companion_id)) {
+        .Ok(d) => d,
+        .Err(_) => return 0u64,
+    }
+    prune_capture_dir(dir, now_ms, store.retention_ms, store.max_bytes)
+}
+
+priv fn prune_capture_dir(dir: str, now_ms: i64, retention_ms: i64, max_bytes: u64) -> u64 needs { std.sys.Fs } {
+    let entries = match (try std.sys.Fs.list(dir)) {
+        .Ok(es) => es,
+        .Err(_) => return 0u64,
+    }
+    let groups: Map<str, CaptureGroup> = Map.new()
+    for entry in entries {
+        if !(entry.kind is .File) || entry.name.byte(0u64) == '.' { continue }
+        if !entry.name.ends_with(".wav") && !entry.name.ends_with(".txt") { continue }
+        let base_view: view str = entry.name[0u64..(entry.name.len() - 4u64)]
+        let base = base_view.to_owned()
+        if !is_safe_segment(base) { continue }
+        let full = std.path.join(dir, entry.name)
+        let st = match (try std.sys.Fs.lstat(full)) {
+            .Ok(info) => info,
+            .Err(_) => continue,
+        }
+        let mtime_ms = st.modified.ns / 1_000_000i64
+        if groups.remove(base) is .Some(g) {
+            g.paths.push(full)
+            if mtime_ms > g.mtime_ms { g.mtime_ms = mtime_ms }
+            g.size += st.len
+            groups.insert(base, move g)
+        } else {
+            groups.insert(base.clone(), CaptureGroup {
+                base,
+                paths: [full],
+                mtime_ms,
+                size: st.len,
+            })
+        }
+    }
+
+    let ordered: Vec<CaptureGroup> = Vec.with_capacity(groups.len())
+    let total: u64 = 0u64
+    groups.for_each { _k, g =>
+        total += g.size
+        ordered.push(g.clone())
+    }
+    ordered.sort_by { a, b =>
+        let c = a.mtime_ms.cmp(b.mtime_ms)
+        if c is .Equal { a.base.cmp(b.base) } else { c }
+    }
+
+    let removed: u64 = 0u64
+    for g in ordered {
+        let too_large = total > max_bytes
+        let too_old = retention_ms > 0i64 && (now_ms - g.mtime_ms) > retention_ms
+        if !too_large && !too_old { continue }
+        for path in g.paths {
+            let sz: u64 = match (try std.sys.Fs.lstat(path)) {
+                .Ok(st) => st.len,
+                .Err(_) => 0u64,
+            }
+            if (try std.sys.Fs.remove(path)).is_ok() {
+                removed += sz
+            }
+        }
+        total = if total > g.size { total - g.size } else { 0u64 }
+    }
+    removed
+}
+
+/// Removes a diagnostic WAV capture and its optional `.txt` sidecar.
+pub fn CaptureStore.remove(
+    store: CaptureStore,
+    companion_id: str,
+    name: str,
+) needs { std.sys.Fs } fails { CaptureError } {
+    let wav_path = store.resolve_path(companion_id, name)?
+    let dir = companion_capture_dir(store, companion_id)?
+    let base = validate_capture_name(name)?
+    let txt_path = std.path.join(dir, "${base}.txt")
+    match (try std.sys.Fs.remove(wav_path)) {
+        .Ok(_) => (),
+        .Err(e) => fail CaptureError { status: 500u16, msg: "remove capture failed: ${e.kind.message()}" },
+    }
+    let _ = try std.sys.Fs.remove(txt_path)
+}
+
+// ---- Active capture tracking ------------------------------------------------
+
+/// Returns current recording/done/idle status for `companion_id`.
+pub fn CaptureStore.status(store: CaptureStore, companion_id: str, now_ms: i64) -> CaptureStatus {
+    let cid = std.text.lower(companion_id)
+    if store.active.get_view(cid) is .Some(job) {
+        let elapsed_s = if now_ms > job.started_at_ms {
+            ((now_ms - job.started_at_ms) / 1000i64).to_u32()
+        } else {
+            0u32
+        }
+        let rem = if job.remaining > 0u32 {
+            job.remaining
+        } else if job.seconds > elapsed_s {
+            job.seconds - elapsed_s
+        } else {
+            0u32
+        }
+        return CaptureStatus {
+            state: "recording",
+            id: .Some(job.name.clone()),
+            name: .Some(job.name.clone()),
+            seconds: .Some(job.seconds),
+            remaining: .Some(rem),
+            started_at: .Some(format_rfc3339_ms(job.started_at_ms)),
+        }
+    }
+    if store.done.get_view(cid) is .Some(done) {
+        if now_ms - done.at_ms < CAPTURE_DONE_WINDOW_MS {
+            return CaptureStatus {
+                state: "done",
+                id: .Some(done.name.clone()),
+                name: .Some(done.name.clone()),
+                ok: .Some(done.ok),
+                error: done.error.clone(),
+            }
+        }
+    }
+    CaptureStatus { state: "idle" }
+}
+
+/// Begins tracking a single-flight diagnostic capture for `companion_id`, returning its `(name, out_path)`.
+pub fn CaptureStore.begin_capture(
+    mut store: CaptureStore,
+    companion_id: str,
+    terminal_id: str,
+    seconds: u32,
+    now_ms: i64,
+) -> (str, str) needs { std.sys.Fs } fails { CaptureError } {
+    if seconds < 1u32 || seconds > 60u32 {
+        fail CaptureError { status: 400u16, msg: "Expected seconds from 1 to 60" }
+    }
+    let cid = std.text.lower(companion_id)
+    if store.active.contains(cid) {
+        fail CaptureError { status: 409u16, msg: "A capture is already running for this companion" }
+    }
+    let dir = companion_capture_dir(store, cid)?
+    match (try std.sys.Fs.make_dir_all(dir)) {
+        .Ok(_) => (),
+        .Err(e) => fail CaptureError { status: 500u16, msg: "mkdir captures failed: ${e.kind.message()}" },
+    }
+    let name = unique_capture_name(dir, cid, now_ms)
+    let out_path = std.path.join(dir, "${name}.wav")
+    store.active.insert(cid.clone(), ActiveCaptureJob {
+        name: name.clone(),
+        terminal_id: terminal_id.clone(),
+        seconds,
+        remaining: seconds,
+        started_at_ms: now_ms,
+    })
+    let _ = store.done.remove(cid)
+    (name, out_path)
+}
+
+/// Updates remaining seconds on an active capture job.
+pub fn CaptureStore.update_progress(mut store: CaptureStore, companion_id: str, remaining_s: u32) -> bool {
+    let cid = std.text.lower(companion_id)
+    let .Some(job) = store.active.remove(cid) else { return false }
+    let clamped = if remaining_s > job.seconds { job.seconds } else { remaining_s }
+    let changed = clamped != job.remaining
+    job.remaining = clamped
+    store.active.insert(cid, move job)
+    changed
+}
+
+/// Marks an active capture complete (with optional error) and prunes old captures.
+pub fn CaptureStore.finish_capture(
+    mut store: CaptureStore,
+    companion_id: str,
+    name: str,
+    error: Option<str>,
+    now_ms: i64,
+) needs { std.sys.Fs } {
+    let cid = std.text.lower(companion_id)
+    let _ = store.active.remove(cid)
+    store.done.insert(cid.clone(), DoneCaptureJob {
+        name: capture_id(name),
+        ok: error.is_none(),
+        at_ms: now_ms,
+        error: error.clone(),
+    })
+    let _ = store.prune(cid, now_ms)
+}
+
+/// Returns `true` if `companion_id` currently has an active diagnostic capture.
+pub fn CaptureStore.is_capturing(store: CaptureStore, companion_id: str) -> bool {
+    store.active.contains(std.text.lower(companion_id))
+}

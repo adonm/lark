@@ -1,0 +1,1354 @@
+/// Delta Chat stdio JSON-RPC 2.0 client (via `pkg/jsonrpc`), account lifecycle,
+/// slash commands (`/say`, `/private`, `/help`, `/remote`, `/remote off`),
+/// invite shortening, voice note decoding, pairing QR, and durable removal retry.
+namespace lark_core
+
+pub const DEFAULT_CHATMAIL_RELAY: str = "nine.testrun.org"
+pub const DC_WELCOME_VERSION: str = "3"
+pub const DC_REMOVE_PENDING: str = "dc_remove_pending:"
+pub const DC_WELCOME_PREFIX: str = "dc_welcome:"
+pub const DC_RESTART_DELAY_MS: u64 = 2_000u64
+
+priv const DC_RPC_TIMEOUT_NS: u64 = 30_000_000_000u64
+priv const DC_FFMPEG_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+/// Delta Chat transport or command error.
+@derive(std.Eq, std.Show)
+pub struct DeltaChatError {
+    pub msg: str,
+}
+
+/// Parsed slash command (`name` is lowercased `"/..."` or `""` for normal chat text).
+@derive(std.Eq, std.Show)
+pub struct SlashCommand {
+    pub name: str,
+    pub arg: str,
+}
+
+/// Normalized Delta Chat contact matching both legacy `isVerified` and 2.69 `isKeyContact && e2eeAvail`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DcContact {
+    pub id: i64,
+    pub address: str,
+    pub display_name: str = "",
+    pub name: str = "",
+    pub is_verified: bool = false,
+    pub is_bot: bool = false,
+    pub is_blocked: bool = false,
+}
+
+/// Basic metadata about a Delta Chat conversation.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DcBasicChat {
+    pub id: i64,
+    pub name: str = "",
+    pub is_contact_request: bool = false,
+    pub chat_type: str = "Single",
+}
+
+/// Incoming or outgoing Delta Chat message record.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DcMessage {
+    pub id: i64,
+    pub chat_id: i64,
+    pub from_id: i64,
+    pub text: str = "",
+    pub view_type: str = "Text",
+    pub file: Option<str> = .None,
+    pub is_info: bool = false,
+    pub is_bot: bool = false,
+}
+
+/// Decoded event returned by `deltachat-rpc-server` `get_next_event`.
+@derive(std.Eq, std.Show)
+pub enum DcEvent {
+    IncomingMsg { account_id: i64, msg_id: i64 },
+    SecurejoinInviterProgress { account_id: i64, contact_id: i64, progress: i64 },
+    Other { account_id: i64, kind: str },
+}
+
+/// Outcome of processing an inbound slash command.
+@derive(std.Eq, std.Show)
+pub struct DcCommandOutcome {
+    pub handled: bool,
+    pub is_private: bool,
+    pub text: str,
+    pub reply_text: Option<str> = .None,
+}
+
+/// Routed Delta Chat turn handed to `Router` for LLM reply & optional in-person announcement.
+@derive(std.Eq, std.Show)
+pub struct DcPeerTurn {
+    pub companion_id: str,
+    pub text: str,
+    pub sender: str,
+    pub peer: str,
+    pub is_private: bool,
+    pub account_id: i64,
+    pub chat_id: i64,
+}
+
+/// Reconciliation diagnostic comparing SQLite companion accounts vs Delta Chat accounts on disk.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DcReconcileReport {
+    pub on_disk: u64,
+    pub linked: u64,
+    pub orphans: Vec<i64>,
+    pub pending_removal: u64,
+}
+
+// ---- Stateless command & formatting helpers ---------------------------------
+
+/// Trims and lowercases a Delta Chat address.
+pub fn normalize_address(address: str) -> str {
+    std.text.lower(address.trim())
+}
+
+/// Stable lowercased contact key (email address, falling back to decimal contact ID).
+pub fn contact_key(contact: DcContact) -> str {
+    let addr = normalize_address(contact.address)
+    if addr.is_empty() { "${contact.id}" } else { addr }
+}
+
+/// Best display label for a Delta Chat contact (`display_name` -> `name` -> `address`).
+pub fn contact_name(contact: DcContact) -> str {
+    let disp = contact.display_name.trim()
+    if !disp.is_empty() { return disp }
+    let n = contact.name.trim()
+    if !n.is_empty() { return n }
+    contact.address.trim()
+}
+
+/// Builds the companion's Delta Chat onboarding/help message matching `dc_commands.ts`.
+pub fn welcome_text(name: str, form: str) -> str {
+    let clean_name = if name.trim().is_empty() { "Lark" } else { name.trim() }
+    let clean_form = form.trim()
+    let intro = if clean_form.is_empty() {
+        "Hi! I'm ${clean_name}."
+    } else {
+        "Hi! I'm ${clean_name}, ${clean_form}."
+    }
+    let lines: Vec<str> = [
+        "${intro} Text me anytime — I'll read it out at home and reply.",
+        "/say <words> — I'll say it out loud exactly",
+        "/private <words> — just between us",
+        "/remote — open my remote controls",
+        "/remote off — turn off my remote link",
+        "/help — this message",
+        "Tap the companion to talk; Cancel discards the recording and Send ends it.",
+    ]
+    std.text.join(lines, "\n")
+}
+
+/// Parses a Delta Chat slash command (`/say`, `/private`, `/help`, `/remote`, `/remote off`).
+/// Non-slash text returns `SlashCommand { name: "", arg: trimmed }`.
+pub fn parse_slash_command(text: str) -> SlashCommand {
+    let trimmed = text.trim()
+    if !trimmed.starts_with("/") {
+        return SlashCommand { name: "", arg: trimmed }
+    }
+    let space_opt: Option<u64> = .None
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            space_opt = .Some(i)
+            break
+        }
+    }
+    match space_opt {
+        .None => SlashCommand { name: std.text.lower(trimmed), arg: "" },
+        .Some(idx) => {
+            let cmd_v: view str = trimmed[0u64..idx]
+            let arg_v: view str = trimmed[idx..trimmed.len()]
+            SlashCommand {
+                name: std.text.lower(cmd_v.to_owned()),
+                arg: arg_v.trim(),
+            }
+        }
+    }
+}
+
+/// Shortens a Delta Chat `OPENPGP4FPR:...#...` or `https://i.delta.chat/#...` invite URL
+/// by dropping redundant `&n=` (display name) and `&v=` (version) fragments so the QR code
+/// stays compact on 320×240 / 360×360 screens.
+pub fn shorten_deltachat_invite(raw: str) -> str {
+    let hash_pos = match (try raw.find("#")) {
+        .Ok(idx) => idx,
+        .Err(_) => return raw.clone(),
+    }
+    let head_v: view str = raw[0u64..(hash_pos + 1u64)]
+    let tail_v: view str = raw[(hash_pos + 1u64)..raw.len()]
+    let parts = tail_v.to_owned().split("&")
+    if parts.len() <= 1u64 { return raw.clone() }
+    let kept: Vec<str> = [parts[0u64].clone()]
+    for i in 1u64..parts.len() {
+        let p = parts[i]
+        if p.starts_with("n=") || p.starts_with("v=") { continue }
+        kept.push(p.clone())
+    }
+    "${head_v}${std.text.join(kept, "&")}"
+}
+
+/// Returns `true` when `contact` is a verified, non-blocked, non-bot human contact
+/// (excluding self contact `1` and any companion mesh address).
+pub fn is_verified_human_contact(contact: DcContact, companion_addresses: [str] = EMPTY_STRS) -> bool {
+    if contact.id == 1i64 || !contact.is_verified || contact.is_blocked || contact.is_bot {
+        return false
+    }
+    let norm = normalize_address(contact.address)
+    for i in 0u64..companion_addresses.len() {
+        if normalize_address(companion_addresses[i]) == norm {
+            return false
+        }
+    }
+    true
+}
+
+/// Execution context flags for `dispatch_slash_command`.
+@derive(Copy, std.Eq, std.Show)
+pub struct DcCommandFlags {
+    pub is_group: bool = false,
+    pub remote_enabled: bool = false,
+}
+
+/// Evaluates a slash command with injectable `on_say`, `on_remote_issue`, and `on_remote_revoke`
+/// callbacks, returning the exact reply text or pass-through turn payload.
+pub fn dispatch_slash_command(
+    companion: lark_db.Companion,
+    contact: DcContact,
+    command: SlashCommand,
+    flags: DcCommandFlags,
+    on_say: (str, str) -> bool,
+    on_remote_issue: (str, str, str) -> Result<str, str>,
+    on_remote_revoke: (str, str) -> (),
+) -> DcCommandOutcome {
+    if command.name.is_empty() {
+        return DcCommandOutcome { handled: false, is_private: false, text: command.arg.clone(), reply_text: .None }
+    }
+    if command.name == "/say" {
+        if command.arg.is_empty() {
+            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Usage: /say <words>") }
+        }
+        let delivered = on_say(companion.id, command.arg)
+        let reply = if delivered { "Said it." } else { "Device is offline." }
+        return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some(reply) }
+    }
+    if command.name == "/private" {
+        if flags.is_group {
+            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Use /private in a direct message with me.") }
+        }
+        if command.arg.is_empty() {
+            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Usage: /private <words>") }
+        }
+        return DcCommandOutcome { handled: false, is_private: true, text: command.arg.clone(), reply_text: .None }
+    }
+    if command.name == "/help" {
+        return DcCommandOutcome {
+            handled: true,
+            is_private: false,
+            text: "",
+            reply_text: .Some(welcome_text(companion.name, companion.form)),
+        }
+    }
+    if command.name == "/remote" {
+        if flags.is_group {
+            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Use /remote in a direct message with me.") }
+        }
+        if !flags.remote_enabled {
+            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Remote controls unavailable.") }
+        }
+        let key = contact_key(contact)
+        let arg_low = std.text.lower(command.arg)
+        if arg_low == "off" {
+            on_remote_revoke(companion.id, key)
+            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Remote controls off.") }
+        }
+        if !command.arg.is_empty() {
+            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Usage: /remote [off]") }
+        }
+        let reply = match on_remote_issue(companion.id, key, contact_name(contact)) {
+            .Ok(url) => url,
+            .Err(msg) => msg,
+        }
+        return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some(reply) }
+    }
+    DcCommandOutcome {
+        handled: true,
+        is_private: false,
+        text: "",
+        reply_text: .Some("Unknown command. Try /say <words>, /private <words>, /remote, or /help."),
+    }
+}
+
+// ---- JSON decoders for deltachat-rpc-server payloads ------------------------
+
+priv fn json_str_or(v: view std.json.Value, key: str, fallback: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => f.as_str() ?? fallback.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn json_i64_or(v: view std.json.Value, key: str, fallback: i64) -> i64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_i64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn json_bool_or(v: view std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(f) => f.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+/// Decodes a Delta Chat `Contact` JSON object, supporting both `isVerified` and
+/// Delta Chat 2.69's `isKeyContact && e2eeAvail`.
+pub fn parse_dc_contact_json(v: view std.json.Value) -> DcContact {
+    let verified = if v.get_view("isVerified") is .Some(iv) && iv.as_bool() is .Some(b) {
+        b
+    } else {
+        json_bool_or(v, "isKeyContact", false) && json_bool_or(v, "e2eeAvail", false)
+    }
+    DcContact {
+        id: json_i64_or(v, "id", 0i64),
+        address: json_str_or(v, "address", ""),
+        display_name: json_str_or(v, "displayName", ""),
+        name: json_str_or(v, "name", ""),
+        is_verified: verified,
+        is_bot: json_bool_or(v, "isBot", false),
+        is_blocked: json_bool_or(v, "isBlocked", false),
+    }
+}
+
+/// Decodes a Delta Chat `BasicChat` JSON object.
+pub fn parse_dc_basic_chat_json(v: view std.json.Value) -> DcBasicChat {
+    DcBasicChat {
+        id: json_i64_or(v, "id", 0i64),
+        name: json_str_or(v, "name", ""),
+        is_contact_request: json_bool_or(v, "isContactRequest", false),
+        chat_type: json_str_or(v, "chatType", "Single"),
+    }
+}
+
+/// Decodes a Delta Chat `Message` JSON object.
+pub fn parse_dc_message_json(v: view std.json.Value) -> DcMessage {
+    let file_opt: Option<str> = match v.get_view("file") {
+        .Some(fv) => match fv.as_str() {
+            .Some(s) if !s.is_empty() => .Some(s),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    DcMessage {
+        id: json_i64_or(v, "id", 0i64),
+        chat_id: json_i64_or(v, "chatId", 0i64),
+        from_id: json_i64_or(v, "fromId", 0i64),
+        text: json_str_or(v, "text", ""),
+        view_type: json_str_or(v, "viewType", "Text"),
+        file: file_opt,
+        is_info: json_bool_or(v, "isInfo", false),
+        is_bot: json_bool_or(v, "isBot", false),
+    }
+}
+
+/// Decodes a `get_next_event` JSON object (`{"contextId": N, "event": {"kind": ...}}`).
+pub fn parse_dc_event_json(v: view std.json.Value) -> Option<DcEvent> {
+    let account_id = json_i64_or(v, "contextId", 0i64)
+    let .Some(ev) = v.get_view("event") else { return .None }
+    let kind = json_str_or(ev, "kind", "")
+    if kind == "IncomingMsg" {
+        return .Some(DcEvent.IncomingMsg {
+            account_id,
+            msg_id: json_i64_or(ev, "msgId", 0i64),
+        })
+    }
+    if kind == "SecurejoinInviterProgress" {
+        return .Some(DcEvent.SecurejoinInviterProgress {
+            account_id,
+            contact_id: json_i64_or(ev, "contactId", 0i64),
+            progress: json_i64_or(ev, "progress", 0i64),
+        })
+    }
+    if kind.is_empty() { return .None }
+    .Some(DcEvent.Other { account_id, kind })
+}
+
+// ---- Stdio NDJSON JSON-RPC 2.0 transport via pkg/jsonrpc --------------------
+
+/// Stdio NDJSON JSON-RPC 2.0 client driving `deltachat-rpc-server` via `pkg/jsonrpc`.
+pub linear struct DcStdioClient {
+    priv child: std.sys.IoChild,
+    priv rpc: jsonrpc.Client,
+    priv read_buf: std.bytes.Bytes,
+    priv buffered: Map<i64, jsonrpc.Response>,
+    priv pending_event_id: Option<i64>,
+}
+
+/// Spawns `deltachat-rpc-server` with `DC_ACCOUNTS_PATH=<accounts_dir>` over piped stdio.
+pub fn DcStdioClient.spawn(bin: str, accounts_dir: str) -> DcStdioClient needs { std.sys.Process, std.sys.Fs } fails { DeltaChatError } {
+    let _ = try std.sys.Fs.make_dir_all(accounts_dir)
+    // Use `env DC_ACCOUNTS_PATH=<dir> <bin>` so all inherited PATH/SSL/HOME env vars stay intact.
+    let cmd = std.sys.command("env")
+    cmd.args = ["DC_ACCOUNTS_PATH=${accounts_dir}", bin.clone()]
+    let child = match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
+        .Ok(c) => c,
+        .Err(e) => fail DeltaChatError { msg: "spawn deltachat-rpc-server '${bin}' failed: ${e.kind.message()}" },
+    }
+    DcStdioClient {
+        child: move child,
+        rpc: jsonrpc.Client.new(),
+        read_buf: std.bytes.Bytes.with_capacity(4096u64),
+        buffered: Map.new(),
+        pending_event_id: .None,
+    }
+}
+
+priv fn id_to_i64(id: jsonrpc.Id) -> Option<i64> {
+    match id {
+        .Int { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn extract_rpc_raw(resp: jsonrpc.Response) -> str fails { DeltaChatError } {
+    match resp.outcome {
+        .Result { raw } => raw.clone(),
+        .Error { error } => fail DeltaChatError { msg: "Delta Chat RPC error ${error.code}: ${error.message}" },
+    }
+}
+
+/// Sends one JSON-RPC 2.0 request over stdin and reads NDJSON responses until the matching ID arrives.
+pub fn DcStdioClient.call_raw(
+    mut client: DcStdioClient,
+    method: str,
+    params_json: str,
+    timeout_ns: u64 = DC_RPC_TIMEOUT_NS,
+) -> str needs { std.sys.Clock } fails { DeltaChatError } {
+    let req_buf = std.bytes.Bytes.with_capacity(256u64)
+    let id = match (try client.rpc.call_raw_into(method, .Some(params_json.clone()), mut req_buf)) {
+        .Ok(i) => i,
+        .Err(e) => fail DeltaChatError { msg: "jsonrpc encode '${method}' failed: ${e.message}" },
+    }
+    req_buf.push_byte('\n')
+    match (try client.child.write_all(req_buf.view_of())) {
+        .Ok(_) => (),
+        .Err(e) => fail DeltaChatError { msg: "jsonrpc write '${method}' failed: ${e.kind.message()}" },
+    }
+
+    let want_id = id_to_i64(id) ?? 0i64
+    let deadline_ns = std.sys.Clock.now() + timeout_ns
+    loop {
+        if client.buffered.remove(want_id) is .Some(resp) {
+            return extract_rpc_raw(resp)?
+        }
+        // Scan already-buffered stdout lines first.
+        let nl_opt: Option<u64> = .None
+        let view = client.read_buf.view_of()
+        for i in 0u64..view.len() {
+            if view[i] == '\n' {
+                nl_opt = .Some(i)
+                break
+            }
+        }
+        if nl_opt is .Some(nl) {
+            let line = std.text.from_utf8_lossy(client.read_buf.view_range(0u64, nl))
+            client.read_buf.consume(nl + 1u64)
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            let responses = match (try client.rpc.receive(trimmed)) {
+                .Ok(rs) => rs,
+                .Err(e) => fail DeltaChatError { msg: "jsonrpc decode failed: ${e.message}" },
+            }
+            for r in responses {
+                if id_to_i64(r.id) is .Some(rid) {
+                    if rid == want_id {
+                        return extract_rpc_raw(r)?
+                    }
+                    client.buffered.insert(rid, r.clone())
+                }
+            }
+            continue
+        }
+
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            let _ = client.rpc.cancel(id)
+            fail DeltaChatError { msg: "Delta Chat RPC '${method}' timed out" }
+        }
+        let rem = deadline_ns - now
+        let slice_ns = if rem > 250_000_000u64 { 250_000_000u64 } else { rem }
+        match (try client.child.read_stdout_within(mut client.read_buf, slice_ns)) {
+            .Ok(0u64) => {
+                let exited = (try client.child.try_wait()).ok() ?? .None
+                if exited.is_some() {
+                    fail DeltaChatError { msg: "deltachat-rpc-server exited unexpectedly" }
+                }
+            }
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .TimedOut | .WouldBlock { continue }
+                fail DeltaChatError { msg: "deltachat-rpc-server read failed: ${kind.message()}" }
+            }
+        }
+    }
+}
+
+/// Polls for the next Delta Chat event, keeping a single `get_next_event` RPC
+/// in flight across timeout slices so `deltachat-rpc-server` never receives
+/// duplicate overlapping requests or cancelled response IDs.
+pub fn DcStdioClient.poll_next_event(
+    mut client: DcStdioClient,
+    wait_ns: u64,
+) -> Option<str> needs { std.sys.Clock } fails { DeltaChatError } {
+    let want_id: i64 = match client.pending_event_id {
+        .Some(eid) => eid,
+        .None => {
+            let req_buf = std.bytes.Bytes.with_capacity(128u64)
+            let id = match (try client.rpc.call_raw_into("get_next_event", .Some("[]"), mut req_buf)) {
+                .Ok(i) => i,
+                .Err(e) => fail DeltaChatError { msg: "jsonrpc encode 'get_next_event' failed: ${e.message}" },
+            }
+            req_buf.push_byte('\n')
+            match (try client.child.write_all(req_buf.view_of())) {
+                .Ok(_) => (),
+                .Err(e) => fail DeltaChatError { msg: "jsonrpc write 'get_next_event' failed: ${e.kind.message()}" },
+            }
+            let eid = id_to_i64(id) ?? 0i64
+            client.pending_event_id = .Some(eid)
+            eid
+        }
+    }
+
+    let deadline_ns = std.sys.Clock.now() + wait_ns
+    loop {
+        if client.buffered.remove(want_id) is .Some(resp) {
+            client.pending_event_id = .None
+            return .Some(extract_rpc_raw(resp)?)
+        }
+        let nl_opt: Option<u64> = .None
+        let view = client.read_buf.view_of()
+        for i in 0u64..view.len() {
+            if view[i] == '\n' {
+                nl_opt = .Some(i)
+                break
+            }
+        }
+        if nl_opt is .Some(nl) {
+            let line = std.text.from_utf8_lossy(client.read_buf.view_range(0u64, nl))
+            client.read_buf.consume(nl + 1u64)
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            let responses = match (try client.rpc.receive(trimmed)) {
+                .Ok(rs) => rs,
+                .Err(e) => fail DeltaChatError { msg: "jsonrpc decode failed: ${e.message}" },
+            }
+            for r in responses {
+                if id_to_i64(r.id) is .Some(rid) {
+                    if rid == want_id {
+                        client.pending_event_id = .None
+                        return .Some(extract_rpc_raw(r)?)
+                    }
+                    client.buffered.insert(rid, r.clone())
+                }
+            }
+            continue
+        }
+
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return .None
+        }
+        let rem = deadline_ns - now
+        let slice_ns = if rem > 250_000_000u64 { 250_000_000u64 } else { rem }
+        match (try client.child.read_stdout_within(mut client.read_buf, slice_ns)) {
+            .Ok(0u64) => {
+                let exited = (try client.child.try_wait()).ok() ?? .None
+                if exited.is_some() {
+                    fail DeltaChatError { msg: "deltachat-rpc-server exited unexpectedly" }
+                }
+            }
+            .Ok(_) => (),
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .TimedOut | .WouldBlock { continue }
+                fail DeltaChatError { msg: "deltachat-rpc-server read failed: ${kind.message()}" }
+            }
+        }
+    }
+}
+
+/// Shuts down the `deltachat-rpc-server` subprocess cleanly.
+pub fn DcStdioClient.close(move client: DcStdioClient) needs { std.sys.Process } {
+    let DcStdioClient { child, .. } = move client
+    let mut_c = move child
+    mut_c.close_stdin()
+    let exited = (try mut_c.wait_within(2_000_000_000u64)).ok() ?? .None
+    if exited.is_some() {
+        let _ = try std.sys.IoChild.wait(move mut_c)
+    } else {
+        std.sys.IoChild.abort(move mut_c)
+    }
+}
+
+// ---- Voice note decoding (ffmpeg -> 16 kHz mono WAV) ------------------------
+
+/// Decodes an inbound Delta Chat voice/audio file into a 16 kHz mono WAV file using `ffmpeg`,
+/// returning the raw WAV bytes and cleaning up the temporary directory.
+pub fn decode_voice_note_wav(
+    audio_path: str,
+    tmp_root: str,
+    ffmpeg_bin: str = "ffmpeg",
+) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { DeltaChatError } {
+    let rand_bytes = match (try std.sys.Random.bytes(8u64)) {
+        .Ok(b) => b,
+        .Err(e) => fail DeltaChatError { msg: "random failed: ${std.text.show(e)}" },
+    }
+    let dir = std.path.join(tmp_root, "lark-dc-voice-${std.enc.hex_str(rand_bytes.view_of())}")
+    match (try std.sys.Fs.make_dir_all(dir)) {
+        .Ok(_) => (),
+        .Err(e) => fail DeltaChatError { msg: "mkdir voice tmp failed: ${e.kind.message()}" },
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+
+    let out_wav = std.path.join(dir, "note.wav")
+    let cmd = std.sys.command(ffmpeg_bin)
+    cmd.args = [
+        "-nostdin", "-y", "-i", audio_path.clone(),
+        "-t", "180", "-ac", "1", "-ar", "16000", "-f", "wav", out_wav.clone(),
+    ]
+    cmd.timeout_ns = DC_FFMPEG_TIMEOUT_NS
+    let res = match (try std.sys.Process.run_status(cmd)) {
+        .Ok(o) => o,
+        .Err(e) => fail DeltaChatError { msg: "cannot decode voice note: ${e.kind.message()}" },
+    }
+    if !(res.status is .Code { code: 0u8 }) {
+        fail DeltaChatError { msg: "cannot decode voice note: ffmpeg exited non-zero: ${res.stderr.trim()}" }
+    }
+    match (try std.sys.Fs.read(out_wav)) {
+        .Ok(bytes) => bytes,
+        .Err(e) => fail DeltaChatError { msg: "cannot read decoded voice WAV: ${e.kind.message()}" },
+    }
+}
+
+// ---- DcService: Account provisioning, pairing, welcomes & removal retries ---
+
+priv struct DcAccountEntry {
+    companion_id: str,
+    address: str,
+}
+
+/// Delta Chat service managing one Chatmail account per companion, pairing QR codes,
+/// verified contacts, welcome messages, and durable `dc_remove_pending:*` cleanup.
+pub linear struct DcService {
+    pub accounts_dir: str,
+    pub relay: str,
+    pub bin: Option<str>,
+    priv client: Option<DcStdioClient>,
+    priv accounts: Map<i64, DcAccountEntry>,
+    priv addresses: Map<str, str>,
+    priv ready: bool,
+    priv closed: bool,
+}
+
+/// Constructs an unstarted `DcService`.
+pub fn DcService.new(
+    accounts_dir: str,
+    bin: Option<str> = .None,
+    relay: str = DEFAULT_CHATMAIL_RELAY,
+) -> DcService {
+    let eff_relay = if relay.trim().is_empty() { DEFAULT_CHATMAIL_RELAY } else { relay.trim() }
+    DcService {
+        accounts_dir: accounts_dir.clone(),
+        relay: eff_relay,
+        bin: bin.clone(),
+        client: .None,
+        accounts: Map.new(),
+        addresses: Map.new(),
+        ready: false,
+        closed: false,
+    }
+}
+
+/// Returns `true` when the `deltachat-rpc-server` process is attached and ready.
+pub fn DcService.is_ready(svc: DcService) -> bool {
+    svc.ready && !svc.closed
+}
+
+/// Spawns `deltachat-rpc-server` and invokes `start_io_for_all_accounts`.
+pub fn DcService.start(mut svc: DcService) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { DeltaChatError } {
+    if svc.closed || svc.ready { return }
+    let .Some(bin) = svc.bin else {
+        fail DeltaChatError { msg: "Delta Chat disabled: deltachat-rpc-server not found" }
+    }
+    if bin.trim().is_empty() {
+        fail DeltaChatError { msg: "Delta Chat disabled: deltachat-rpc-server not found" }
+    }
+    let spawned = DcStdioClient.spawn(bin, svc.accounts_dir)?
+    let prev = std.mem.replace(mut svc.client, .Some(move spawned))
+    if move prev is .Some(old) {
+        DcStdioClient.close(move old)
+    }
+    svc.ready = true
+    let _ = try svc.rpc_call("start_io_for_all_accounts", "[]")
+}
+
+/// Stops the `deltachat-rpc-server` child process and releases linear handles.
+pub fn DcService.close(move svc: DcService) needs { std.sys.Process } {
+    let DcService { client, .. } = move svc
+    if move client is .Some(c) {
+        DcStdioClient.close(move c)
+    }
+}
+
+/// Executes a raw JSON-RPC 2.0 call on the attached `deltachat-rpc-server`.
+pub fn DcService.rpc_call(
+    mut svc: DcService,
+    method: str,
+    params_json: str,
+    timeout_ns: u64 = DC_RPC_TIMEOUT_NS,
+) -> str needs { std.sys.Clock, std.sys.Process } fails { DeltaChatError } {
+    let slot = std.mem.replace(mut svc.client, .None)
+    let .Some(c) = move slot else {
+        fail DeltaChatError { msg: "Delta Chat unavailable" }
+    }
+    let res = try c.call_raw(method, params_json, timeout_ns)
+    let prev = std.mem.replace(mut svc.client, .Some(move c))
+    if move prev is .Some(extra) {
+        DcStdioClient.close(move extra)
+    }
+    match res {
+        .Ok(raw) => raw,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn parse_json_value(raw: str) -> std.json.Value fails { DeltaChatError } {
+    match (try std.json.Value.parse(raw)) {
+        .Ok(v) => v,
+        .Err(_) => fail DeltaChatError { msg: "invalid JSON from deltachat-rpc-server" },
+    }
+}
+
+priv fn encode_params_i64(a: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.i64(a)
+    w.end_array()
+    w.finish()
+}
+
+priv fn encode_params_i64_i64(a: i64, b: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.i64(a)
+    w.i64(b)
+    w.end_array()
+    w.finish()
+}
+
+priv fn encode_params_i64_str(a: i64, b: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.i64(a)
+    w.str(b)
+    w.end_array()
+    w.finish()
+}
+
+priv fn encode_params_i64_str_opt(a: i64, k: str, v: Option<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.i64(a)
+    w.str(k)
+    match v {
+        .Some(s) => w.str(s),
+        .None => w.null(),
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Polls the next event from `deltachat-rpc-server` (returns `.None` on timeout).
+pub fn DcService.next_event(
+    mut svc: DcService,
+    timeout_ns: u64 = 1_000_000_000u64,
+) -> Option<DcEvent> needs { std.sys.Clock, std.sys.Process } fails { DeltaChatError } {
+    let raw = svc.rpc_call("get_next_event", "[]", timeout_ns)?
+    let val = parse_json_value(raw)?
+    parse_dc_event_json(val)
+}
+
+/// Looks up the companion ID associated with a Delta Chat email address.
+pub fn DcService.companion_by_address(svc: DcService, address: str) -> Option<str> {
+    svc.addresses.lookup(normalize_address(address))
+}
+
+/// Resolves the Delta Chat account ID for `companion_id` (`0` if unprovisioned).
+pub fn DcService.account_for_companion(svc: DcService, mut db: lark_db.LarkDb, companion_id: str) -> i64 needs { std.sys.Fs } {
+    if ((try db.get_companion(companion_id)).ok() ?? .None) is .Some(c) && c.dc_account_id != 0i64 {
+        return c.dc_account_id
+    }
+    let cid = std.text.lower(companion_id)
+    let found: i64 = 0i64
+    svc.accounts.for_each { aid, entry =>
+        if entry.companion_id == cid { found = aid }
+    }
+    found
+}
+
+/// Ensures `companion` has a provisioned Chatmail account on `svc.relay` using `call` transport.
+pub fn DcService.ensure_companion_with(
+    mut svc: DcService,
+    mut db: lark_db.LarkDb,
+    companion: lark_db.Companion,
+    now_ms: i64,
+    call: (str, str) -> Result<str, DeltaChatError>,
+) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { DeltaChatError } {
+    let account_id = companion.dc_account_id
+    if account_id == 0i64 {
+        let added_raw = match call("add_account", "[]") {
+            .Ok(r) => r,
+            .Err(e) => fail e,
+        }
+        let added_v = parse_json_value(added_raw)?
+        let .Some(aid) = added_v.as_i64() else {
+            fail DeltaChatError { msg: "add_account did not return an integer id" }
+        }
+        account_id = aid
+        let prov_res: Result<(), DeltaChatError> = try {
+            let w = std.json.Writer.new()
+            w.begin_array()
+            w.i64(account_id)
+            w.begin_object()
+            w.field_str("bot", "1")
+            w.field_str("displayname", companion.name)
+            w.end_object()
+            w.end_array()
+            match call("batch_set_config", w.finish()) {
+                .Ok(_) => (),
+                .Err(e) => fail e,
+            }
+            match call("set_config", encode_params_i64_str_opt(account_id, "who_can_call_me", .Some("nobody"))) {
+                .Ok(_) => (),
+                .Err(e) => fail e,
+            }
+            match call("add_transport_from_qr", encode_params_i64_str(account_id, "dcaccount:${svc.relay}")) {
+                .Ok(_) => (),
+                .Err(e) => fail e,
+            }
+            let _ = call("start_io_for_all_accounts", "[]")
+            ()
+        }
+        if prov_res is .Err(err) {
+            svc.drop_account_with(mut db, account_id, now_ms, call)
+            fail err
+        }
+        let _ = try db.patch_companion(companion.id, lark_db.CompanionPatch { dc_account_id: .Some(account_id) })
+    }
+
+    let addr_raw = match call("get_config", encode_params_i64_str(account_id, "addr")) {
+        .Ok(r) => r,
+        .Err(_) => "null",
+    }
+    let addr = match (try std.json.Value.parse(addr_raw)) {
+        .Ok(v) => normalize_address(v.as_str() ?? ""),
+        .Err(_) => "",
+    }
+    let cid = std.text.lower(companion.id)
+    svc.accounts.insert(account_id, DcAccountEntry { companion_id: cid.clone(), address: addr.clone() })
+    if !addr.is_empty() {
+        svc.addresses.insert(addr, cid)
+    }
+    let _ = call("set_config", encode_params_i64_str_opt(account_id, "displayname", .Some(companion.name.clone())))
+    account_id
+}
+
+/// Removes an account via `call`, recording `dc_remove_pending:<account_id>` in `db` on failure
+/// so future startups retry removal durably.
+pub fn DcService.drop_account_with(
+    _svc: DcService,
+    mut db: lark_db.LarkDb,
+    account_id: i64,
+    now_ms: i64,
+    call: (str, str) -> Result<str, DeltaChatError>,
+) needs { std.sys.Fs } {
+    if account_id == 0i64 { return }
+    let key = "${DC_REMOVE_PENDING}${account_id}"
+    if call("remove_account", encode_params_i64(account_id)).is_ok() {
+        let _ = try db.delete_meta(key)
+        return
+    }
+    let _ = try db.set_meta(key, format_rfc3339_ms(now_ms))
+}
+
+/// Retries all durable `dc_remove_pending:*` account deletions, clearing succeeded keys from `db`.
+pub fn DcService.retry_pending_removals_with(
+    _svc: DcService,
+    mut db: lark_db.LarkDb,
+    call: (str, str) -> Result<str, DeltaChatError>,
+) -> u64 needs { std.sys.Fs } {
+    let keys = (try db.list_meta_keys("${DC_REMOVE_PENDING}%")).ok() ?? []
+    let removed: u64 = 0u64
+    for key in keys {
+        if key.len() <= DC_REMOVE_PENDING.len() { continue }
+        let raw_v: view str = key[DC_REMOVE_PENDING.len()..key.len()]
+        let .Some(aid) = parse_i64_opt(raw_v.to_owned()) else { continue }
+        if aid <= 0i64 { continue }
+        if call("remove_account", encode_params_i64(aid)).is_ok() {
+            let _ = try db.delete_meta(key)
+            removed += 1u64
+        }
+    }
+    removed
+}
+
+/// Fetches and shortens the SecureJoin pairing QR invite for `companion_id`.
+pub fn DcService.get_pairing_qr_with(
+    svc: DcService,
+    mut db: lark_db.LarkDb,
+    companion_id: str,
+    call: (str, str) -> Result<str, DeltaChatError>,
+) -> str needs { std.sys.Fs } fails { DeltaChatError } {
+    let account_id = svc.account_for_companion(mut db, companion_id)
+    if account_id == 0i64 {
+        fail DeltaChatError { msg: "Companion has no Delta Chat account" }
+    }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.i64(account_id)
+    w.null()
+    w.end_array()
+    let raw = match call("get_chat_securejoin_qr_code", w.finish()) {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+    let val = parse_json_value(raw)?
+    let .Some(qr) = val.as_str() else {
+        fail DeltaChatError { msg: "invalid pairing QR response" }
+    }
+    shorten_deltachat_invite(qr)
+}
+
+/// Lists verified, non-blocked human paired contacts for `companion_id`, sorted by display name.
+pub fn DcService.list_paired_contacts_with(
+    svc: DcService,
+    mut db: lark_db.LarkDb,
+    companion_id: str,
+    call: (str, str) -> Result<str, DeltaChatError>,
+) -> Vec<DcContact> needs { std.sys.Fs } fails { DeltaChatError } {
+    let account_id = svc.account_for_companion(mut db, companion_id)
+    if account_id == 0i64 {
+        fail DeltaChatError { msg: "Companion has no Delta Chat account" }
+    }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.i64(account_id)
+    w.i64(0i64)
+    w.null()
+    w.end_array()
+    let raw = match call("get_contacts", w.finish()) {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+    let val = parse_json_value(raw)?
+    let out: Vec<DcContact> = []
+    for i in 0u64..val.len() {
+        let .Some(item) = val.at_view(i) else { continue }
+        let c = parse_dc_contact_json(item)
+        if c.id == 1i64 || !c.is_verified || c.is_blocked { continue }
+        if svc.companion_by_address(c.address).is_some() { continue }
+        out.push(c)
+    }
+    out.sort_by { a, b => std.text.lower(contact_name(a)).cmp(std.text.lower(contact_name(b))) }
+    out
+}
+
+/// Unpairs `contact_id` from `companion_id` (deletes chat, deletes contact, and returns the
+/// contact's key so the caller can revoke any scoped remote token).
+pub fn DcService.unpair_contact_with(
+    svc: DcService,
+    mut db: lark_db.LarkDb,
+    companion_id: str,
+    contact_id: i64,
+    call: (str, str) -> Result<str, DeltaChatError>,
+) -> Option<str> needs { std.sys.Fs } fails { DeltaChatError } {
+    let account_id = svc.account_for_companion(mut db, companion_id)
+    if account_id == 0i64 {
+        fail DeltaChatError { msg: "Companion has no Delta Chat account" }
+    }
+    let contact_key_opt: Option<str> = match call("get_contact", encode_params_i64_i64(account_id, contact_id)) {
+        .Ok(raw) => match (try std.json.Value.parse(raw)) {
+            .Ok(v) => .Some(contact_key(parse_dc_contact_json(v))),
+            .Err(_) => .None,
+        },
+        .Err(_) => .None,
+    }
+    if call("get_chat_id_by_contact_id", encode_params_i64_i64(account_id, contact_id)) is .Ok(chat_raw) {
+        if (try std.json.Value.parse(chat_raw)).ok() is .Some(cv) && cv.as_i64() is .Some(chat_id) && chat_id > 0i64 {
+            let _ = call("delete_chat", encode_params_i64_i64(account_id, chat_id))
+        }
+    }
+    match call("delete_contact", encode_params_i64_i64(account_id, contact_id)) {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    contact_key_opt
+}
+
+/// Sends a plain-text message to `(account_id, chat_id)` via `send_msg`.
+pub fn DcService.send_text_with(
+    _svc: DcService,
+    account_id: i64,
+    chat_id: i64,
+    text: str,
+    call: (str, str) -> Result<str, DeltaChatError>,
+) fails { DeltaChatError } {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.i64(account_id)
+    w.i64(chat_id)
+    w.begin_object()
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    match call("send_msg", w.finish()) {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+/// Sends a one-time welcome message to a newly verified human contact if `dc_welcome:*` version is behind.
+pub fn DcService.send_welcome_if_needed_with(
+    svc: DcService,
+    mut db: lark_db.LarkDb,
+    companion: lark_db.Companion,
+    account_id: i64,
+    contact: DcContact,
+    call: (str, str) -> Result<str, DeltaChatError>,
+) -> bool needs { std.sys.Fs } fails { DeltaChatError } {
+    if contact.id == 1i64 || !contact.is_verified || contact.is_blocked || contact.is_bot {
+        return false
+    }
+    if svc.companion_by_address(contact.address).is_some() {
+        return false
+    }
+    let key = "${DC_WELCOME_PREFIX}${companion.id}:${contact_key(contact)}"
+    let existing = ((try db.get_meta(key)).ok() ?? .None) ?? ""
+    if existing == DC_WELCOME_VERSION {
+        return false
+    }
+    let chat_raw = match call("create_chat_by_contact_id", encode_params_i64_i64(account_id, contact.id)) {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+    let chat_v = parse_json_value(chat_raw)?
+    let .Some(chat_id) = chat_v.as_i64() else {
+        fail DeltaChatError { msg: "create_chat_by_contact_id did not return an integer" }
+    }
+    svc.send_text_with(account_id, chat_id, welcome_text(companion.name, companion.form), call)?
+    let _ = try db.set_meta(key, DC_WELCOME_VERSION)
+    true
+}
+
+/// Live convenience wrapper for `get_pairing_qr_with` over the attached `deltachat-rpc-server`.
+pub fn DcService.get_pairing_qr(
+    mut svc: DcService,
+    mut db: lark_db.LarkDb,
+    companion_id: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { DeltaChatError } {
+    let account_id = svc.account_for_companion(mut db, companion_id)
+    if account_id == 0i64 {
+        fail DeltaChatError { msg: "Companion has no Delta Chat account" }
+    }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.i64(account_id)
+    w.null()
+    w.end_array()
+    let raw = svc.rpc_call("get_chat_securejoin_qr_code", w.finish())?
+    let val = parse_json_value(raw)?
+    let .Some(qr) = val.as_str() else {
+        fail DeltaChatError { msg: "invalid pairing QR response" }
+    }
+    shorten_deltachat_invite(qr)
+}
+
+/// Live convenience wrapper for `list_paired_contacts_with` over the attached `deltachat-rpc-server`.
+pub fn DcService.list_paired_contacts(
+    mut svc: DcService,
+    mut db: lark_db.LarkDb,
+    companion_id: str,
+) -> Vec<DcContact> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { DeltaChatError } {
+    let account_id = svc.account_for_companion(mut db, companion_id)
+    if account_id == 0i64 {
+        fail DeltaChatError { msg: "Companion has no Delta Chat account" }
+    }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.i64(account_id)
+    w.i64(0i64)
+    w.null()
+    w.end_array()
+    let raw = svc.rpc_call("get_contacts", w.finish())?
+    let val = parse_json_value(raw)?
+    let out: Vec<DcContact> = []
+    for i in 0u64..val.len() {
+        let .Some(item) = val.at_view(i) else { continue }
+        let c = parse_dc_contact_json(item)
+        if c.id == 1i64 || !c.is_verified || c.is_blocked { continue }
+        if svc.companion_by_address(c.address).is_some() { continue }
+        out.push(c)
+    }
+    out.sort_by { a, b => std.text.lower(contact_name(a)).cmp(std.text.lower(contact_name(b))) }
+    out
+}
+
+/// Live convenience wrapper for `send_text_with` over the attached `deltachat-rpc-server`.
+pub fn DcService.send_text(
+    mut svc: DcService,
+    account_id: i64,
+    chat_id: i64,
+    text: str,
+) needs { std.sys.Clock, std.sys.Process } fails { DeltaChatError } {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.i64(account_id)
+    w.i64(chat_id)
+    w.begin_object()
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    let _ = svc.rpc_call("send_msg", w.finish())?
+}
+
+/// Live convenience wrapper for `unpair_contact_with` over the attached `deltachat-rpc-server`.
+pub fn DcService.unpair_contact(
+    mut svc: DcService,
+    mut db: lark_db.LarkDb,
+    companion_id: str,
+    contact_id: i64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { DeltaChatError } {
+    let account_id = svc.account_for_companion(mut db, companion_id)
+    if account_id == 0i64 {
+        fail DeltaChatError { msg: "Companion has no Delta Chat account" }
+    }
+    let contact_key_opt: Option<str> = match (try svc.rpc_call("get_contact", encode_params_i64_i64(account_id, contact_id))) {
+        .Ok(raw) => match (try std.json.Value.parse(raw)) {
+            .Ok(v) => .Some(contact_key(parse_dc_contact_json(v))),
+            .Err(_) => .None,
+        },
+        .Err(_) => .None,
+    }
+    if (try svc.rpc_call("get_chat_id_by_contact_id", encode_params_i64_i64(account_id, contact_id))) is .Ok(chat_raw) {
+        if (try std.json.Value.parse(chat_raw)).ok() is .Some(cv) && cv.as_i64() is .Some(chat_id) && chat_id > 0i64 {
+            let _ = try svc.rpc_call("delete_chat", encode_params_i64_i64(account_id, chat_id))
+        }
+    }
+    let _ = svc.rpc_call("delete_contact", encode_params_i64_i64(account_id, contact_id))?
+    contact_key_opt
+}
+
+/// Decodes a 16 kHz mono WAV buffer (produced by `decode_voice_note_wav`) and transcribes it
+/// through `edge.transcribe_pcm` (Hex STT).
+pub fn transcribe_voice_wav(
+    edge: lark_edge.Edge,
+    wav_bytes: [u8],
+) -> str needs { http.Client, std.sys.Clock } fails { DeltaChatError } {
+    let wav = match (try lark_dsp.decode_wav16(wav_bytes)) {
+        .Ok(w) => w,
+        .Err(e) => fail DeltaChatError { msg: "invalid decoded voice WAV: ${std.text.show(e)}" },
+    }
+    let pcm16 = if wav.sample_rate != lark_dsp.SAMPLE_RATE {
+        lark_dsp.resample_pcm16(wav.pcm.view_of(), wav.sample_rate, lark_dsp.SAMPLE_RATE)
+    } else {
+        wav.pcm
+    }
+    match (try edge.transcribe_pcm(pcm16.view_of())) {
+        .Ok(text) => text.trim(),
+        .Err(e) => fail DeltaChatError { msg: "voice note STT failed: ${e.message()}" },
+    }
+}
+
+/// Reconciles Delta Chat accounts on disk against SQLite companions and pending removals.
+pub fn DcService.reconcile_with(
+    _svc: DcService,
+    mut db: lark_db.LarkDb,
+    call: (str, str) -> Result<str, DeltaChatError>,
+) -> DcReconcileReport needs { std.sys.Fs } {
+    let comps = (try db.list_companions()).ok() ?? []
+    let linked: Set<i64> = Set.new()
+    for c in comps {
+        if c.dc_account_id != 0i64 {
+            let _ = linked.insert(c.dc_account_id)
+        }
+    }
+    let disk_ids: Vec<i64> = []
+    if call("get_all_account_ids", "[]") is .Ok(raw) {
+        if (try std.json.Value.parse(raw)).ok() is .Some(v) && v.is_array() {
+            for i in 0u64..v.len() {
+                if v.at_view(i) is .Some(it) && it.as_i64() is .Some(aid) {
+                    disk_ids.push(aid)
+                }
+            }
+        }
+    }
+    let orphans: Vec<i64> = []
+    for aid in disk_ids {
+        if !linked.contains(aid) { orphans.push(aid) }
+    }
+    orphans.sort()
+    let pending = ((try db.list_meta_keys("${DC_REMOVE_PENDING}%")).ok() ?? []).len()
+    DcReconcileReport {
+        on_disk: disk_ids.len(),
+        linked: linked.len(),
+        orphans,
+        pending_removal: pending,
+    }
+}
+
+/// Processes one inbound Delta Chat message using injectable RPC, slash-command, voice-STT,
+/// and companion turn callbacks.
+pub fn DcService.handle_message_with(
+    svc: DcService,
+    mut db: lark_db.LarkDb,
+    account_id: i64,
+    message_id: i64,
+    now_ms: i64,
+    remote_enabled: bool,
+    call: (str, str) -> Result<str, DeltaChatError>,
+    on_transcribe: (str) -> Result<str, DeltaChatError>,
+    on_say: (str, str) -> bool,
+    on_remote_issue: (str, str, str) -> Result<str, str>,
+    on_remote_revoke: (str, str) -> (),
+    on_turn: (DcPeerTurn) -> Option<str>,
+) -> bool needs { std.sys.Fs } {
+    let companion_id_opt: Option<str> = match svc.accounts.get_view(account_id) {
+        .Some(entry) => .Some(entry.companion_id.clone()),
+        .None => {
+            let comps = (try db.list_companions()).ok() ?? []
+            let found: Option<str> = .None
+            for c in comps {
+                if c.dc_account_id == account_id {
+                    found = .Some(c.id.clone())
+                    break
+                }
+            }
+            found
+        }
+    }
+    let .Some(cid) = companion_id_opt else { return false }
+    let .Some(companion) = ((try db.get_companion(cid)).ok() ?? .None) else { return false }
+
+    let msg_raw = match call("get_message", encode_params_i64_i64(account_id, message_id)) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    let msg_v = match (try std.json.Value.parse(msg_raw)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let msg = parse_dc_message_json(msg_v)
+    if msg.is_info || msg.from_id == 0i64 || msg.from_id == 1i64 { return false }
+
+    let contact_raw = match call("get_contact", encode_params_i64_i64(account_id, msg.from_id)) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    let contact_v = match (try std.json.Value.parse(contact_raw)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let contact = parse_dc_contact_json(contact_v)
+    if !contact.is_verified || contact.is_blocked { return false }
+
+    let chat_raw = match call("get_basic_chat_info", encode_params_i64_i64(account_id, msg.chat_id)) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    let chat_v = match (try std.json.Value.parse(chat_raw)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let chat = parse_dc_basic_chat_json(chat_v)
+    if chat.is_contact_request { return false }
+
+    // Skip companion-to-companion mesh traffic.
+    if svc.companion_by_address(contact.address).is_some() { return false }
+
+    let is_voice = msg.view_type == "Voice" || msg.view_type == "Audio"
+    let text = if is_voice {
+        match msg.file {
+            .Some(f) => match on_transcribe(f) {
+                .Ok(t) => t.trim(),
+                .Err(_) => return false,
+            },
+            .None => return false,
+        }
+    } else {
+        msg.text.trim()
+    }
+    if text.is_empty() { return false }
+
+    let sender = contact_name(contact)
+    let peer = normalize_address(contact.address)
+    let is_private = false
+    let is_group = !chat.chat_type.is_empty() && chat.chat_type != "Single"
+
+    if !is_voice && text.starts_with("/") {
+        let outcome = dispatch_slash_command(
+            companion,
+            contact,
+            parse_slash_command(text),
+            DcCommandFlags { is_group, remote_enabled },
+            on_say,
+            on_remote_issue,
+            on_remote_revoke,
+        )
+        if outcome.reply_text is .Some(reply) {
+            let _ = try svc.send_text_with(account_id, msg.chat_id, reply, call)
+        }
+        if outcome.handled { return true }
+        is_private = outcome.is_private
+        text = outcome.text
+    }
+
+    let _ = try db.append_message(lark_db.Message {
+        id: "dc:${account_id}:${msg.id}:user",
+        companion_id: companion.id.clone(),
+        role: "user",
+        sender: sender.clone(),
+        text: text.clone(),
+        source: "deltachat",
+        channel: "deltachat",
+        card_title: "",
+        ts_ms: now_ms,
+        peer: peer.clone(),
+    })
+
+    let reply_opt = on_turn(DcPeerTurn {
+        companion_id: companion.id.clone(),
+        text,
+        sender,
+        peer: peer.clone(),
+        is_private,
+        account_id,
+        chat_id: msg.chat_id,
+    })
+    let .Some(reply) = reply_opt else { return true }
+    if reply.trim().is_empty() { return true }
+    let _ = try db.append_message(lark_db.Message {
+        id: "dc:${account_id}:${msg.id}:reply",
+        companion_id: companion.id.clone(),
+        role: "assistant",
+        sender: companion.name.clone(),
+        text: reply.clone(),
+        source: "deltachat",
+        channel: "deltachat",
+        card_title: "",
+        ts_ms: now_ms + 1i64,
+        peer,
+    })
+    let _ = try svc.send_text_with(account_id, msg.chat_id, reply, call)
+    true
+}

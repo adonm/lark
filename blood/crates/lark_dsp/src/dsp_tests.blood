@@ -1,0 +1,703 @@
+namespace lark_dsp
+
+priv fn make_tone_pcm16(samples: u64, freq_hz: f64, amp: f64, sample_rate: u32) -> Vec<u8> {
+    let sr = sample_rate.to_f64()
+    let out = std.bytes.Bytes.with_capacity(samples * 2)
+    for i in 0..samples {
+        let t = i.to_f64() / sr
+        let v = amp * (std.f64.TAU * freq_hz * t).sin()
+        let s = clamp_i16_even(v)
+        out.push_u16_le(s.to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pcm16_peak(pcm: [u8]) -> u32 {
+    let n = pcm.len() / 2
+    let peak: u32 = 0
+    for i in 0..n {
+        let s = std.bytes.load_i16_le(pcm, i * 2).to_i32()
+        let a: u32 = if s < 0 { (-s).to_u32() } else { s.to_u32() }
+        if a > peak {
+            peak = a
+        }
+    }
+    peak
+}
+
+priv fn assert_tape_pbt(seed_base: u64, trials: u64, prop: |mut std.Tape| -> bool) needs { std.test.Asserts } {
+    for i in 0..trials {
+        let seed = seed_base + i
+        let t = if i % 2 == 0 { std.tape.fresh(seed) } else { std.tape.fresh_biased(seed) }
+        assert prop(mut t)
+    }
+}
+
+priv fn join_spaces(parts: [str]) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push_byte(' ')
+        }
+        out.push_str(parts[i])
+    }
+    std.text.Builder.finish(move out)
+}
+
+// ---- 1. Constants & PCM16 <-> f32 -------------------------------------------
+
+test "audio constants match Lark edge specification" {
+    assert SAMPLE_RATE == 16000
+    assert PHONON_TTS_RATE == 24000
+    assert SILERO_WINDOW == 512
+}
+
+test "pcm16_to_f32 and f32_to_pcm16 saturation and exact round-trip" {
+    // Saturation & non-finite safety
+    let edge: Vec<f32> = [
+        -2.5,
+        -1.0,
+        -0.5,
+        0.0,
+        0.5,
+        1.0,
+        2.5,
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+    ]
+    let pcm = f32_to_pcm16(edge.view_of())
+    assert pcm.len() == edge.len() * 2
+    let v = pcm.view_of()
+    assert std.bytes.load_i16_le(v, 0) == -32768
+    assert std.bytes.load_i16_le(v, 2) == -32768
+    assert std.bytes.load_i16_le(v, 4) == -16384
+    assert std.bytes.load_i16_le(v, 6) == 0
+    assert std.bytes.load_i16_le(v, 8) == 16384
+    assert std.bytes.load_i16_le(v, 10) == 32767
+    assert std.bytes.load_i16_le(v, 12) == 32767
+    assert std.bytes.load_i16_le(v, 14) == 0
+    assert std.bytes.load_i16_le(v, 16) == 32767
+    assert std.bytes.load_i16_le(v, 18) == -32768
+
+    // Exact round-trip for extreme and representative i16 values
+    let raw = std.bytes.Bytes.new()
+    let test_vals: Vec<i16> = [-32768, -32767, -12345, -1, 0, 1, 12345, 32766, 32767]
+    for s in test_vals {
+        raw.push_u16_le(s.to_u16())
+    }
+    let raw_vec = std.bytes.Bytes.into_vec(move raw)
+    let floats = pcm16_to_f32(raw_vec.view_of())
+    let back = f32_to_pcm16(floats.view_of())
+    assert back == raw_vec
+}
+
+test "PBT: pcm16 -> f32 -> pcm16 is lossless on arbitrary even PCM16 buffers" {
+    assert_tape_pbt(101, 120) { mut t =>
+        let n_samples = t.uint_span(0, 128)
+        let raw = std.bytes.Bytes.with_capacity(n_samples * 2)
+        for _ in 0..n_samples {
+            let s = t.int_span(-32768, 32767).to_i16()
+            raw.push_u16_le(s.to_u16())
+        }
+        let pcm = std.bytes.Bytes.into_vec(move raw)
+        let floats = pcm16_to_f32(pcm.view_of())
+        let back = f32_to_pcm16(floats.view_of())
+        back == pcm
+    }
+}
+
+// ---- 2. WAV encode/decode ---------------------------------------------------
+
+test "WAV encode/decode round-trip and unknown chunk skipping" {
+    let pcm = make_tone_pcm16(320, 440.0, 12000.0, SAMPLE_RATE)
+    let wav = encode_wav16(pcm.view_of(), SAMPLE_RATE)
+    assert wav.len() == 44 + pcm.len()
+
+    let decoded = decode_wav16(wav.view_of())?
+    assert decoded.sample_rate == SAMPLE_RATE
+    assert decoded.channels == 1
+    assert decoded.pcm == pcm
+
+    // 24 kHz round-trip
+    let wav24 = encode_wav16(pcm.view_of(), PHONON_TTS_RATE)
+    let dec24 = decode_wav16(wav24.view_of())?
+    assert dec24.sample_rate == PHONON_TTS_RATE
+    assert dec24.channels == 1
+    assert dec24.pcm == pcm
+
+    // WAV containing unknown chunks (odd-length JUNK before fmt, LIST between fmt and data, trailing INFO)
+    let custom = std.bytes.Bytes.new()
+    custom.push_str("RIFF")
+    custom.push_u32_le(0) // placeholder
+    custom.push_str("WAVE")
+    // Odd-sized unknown chunk (5 bytes + 1 pad byte)
+    custom.push_str("JUNK")
+    custom.push_u32_le(5)
+    custom.push_str("hello")
+    custom.push_byte(0)
+    // Stereo 48 kHz fmt chunk (18 bytes extended fmt)
+    custom.push_str("fmt ")
+    custom.push_u32_le(18)
+    custom.push_u16_le(1)
+    custom.push_u16_le(2)
+    custom.push_u32_le(48000)
+    custom.push_u32_le(48000 * 4)
+    custom.push_u16_le(4)
+    custom.push_u16_le(16)
+    custom.push_u16_le(0)
+    // Unknown LIST chunk
+    custom.push_str("LIST")
+    custom.push_u32_le(4)
+    custom.push_str("INFO")
+    // Data chunk
+    custom.push_str("data")
+    custom.push_u32_le(8)
+    custom.push_u16_le(1000)
+    custom.push_u16_le(2000)
+    custom.push_u16_le(3000)
+    custom.push_u16_le(4000)
+    // Trailing unknown chunk
+    custom.push_str("TAIL")
+    custom.push_u32_le(3)
+    custom.push_str("end")
+    let total_len = custom.len()
+    custom.put_u32_le(4, (total_len - 8).to_u32())
+
+    let custom_vec = std.bytes.Bytes.into_vec(move custom)
+    let dec_custom = decode_wav16(custom_vec.view_of())?
+    assert dec_custom.sample_rate == 48000
+    assert dec_custom.channels == 2
+    assert dec_custom.pcm.len() == 8
+    assert std.bytes.load_i16_le(dec_custom.pcm.view_of(), 0) == 1000
+    assert std.bytes.load_i16_le(dec_custom.pcm.view_of(), 6) == 4000
+}
+
+test "WAV decode rejects malformed and unsupported inputs cleanly" {
+    // Empty / wrong magic
+    let bad_magic = try {
+        let _ = decode_wav16(std.bytes.of_str("NOT_A_WAV_FILE_AT_ALL").view_of())?
+        false
+    } catch {
+        DspError.InvalidWav { .. } => true,
+        DspError.UnsupportedWav { .. } | DspError.InvalidNote { .. } | DspError.InvalidParam { .. } => false,
+    }
+    assert bad_magic
+
+    // Missing data chunk
+    let no_data = std.bytes.Bytes.new()
+    no_data.push_str("RIFF")
+    no_data.push_u32_le(28)
+    no_data.push_str("WAVEfmt ")
+    no_data.push_u32_le(16)
+    no_data.push_u16_le(1)
+    no_data.push_u16_le(1)
+    no_data.push_u32_le(16000)
+    no_data.push_u32_le(32000)
+    no_data.push_u16_le(2)
+    no_data.push_u16_le(16)
+    let no_data_vec = std.bytes.Bytes.into_vec(move no_data)
+    let missing_ok = try {
+        let _ = decode_wav16(no_data_vec.view_of())?
+        false
+    } catch {
+        DspError.InvalidWav { .. } => true,
+        DspError.UnsupportedWav { .. } | DspError.InvalidNote { .. } | DspError.InvalidParam { .. } => false,
+    }
+    assert missing_ok
+
+    // Unsupported IEEE float format (format = 3, bits = 32)
+    let float_wav = encode_wav16([0u8, 0u8, 0u8, 0u8], 16000)
+    let fbuf = std.bytes.Bytes.from_vec(move float_wav)
+    fbuf.put_u16_le(20, 3)
+    fbuf.put_u16_le(34, 32)
+    let fvec = std.bytes.Bytes.into_vec(move fbuf)
+    let unsup_ok = try {
+        let _ = decode_wav16(fvec.view_of())?
+        false
+    } catch {
+        DspError.UnsupportedWav { .. } => true,
+        DspError.InvalidWav { .. } | DspError.InvalidNote { .. } | DspError.InvalidParam { .. } => false,
+    }
+    assert unsup_ok
+}
+
+test "PBT: WAV encode_wav16 -> decode_wav16 round-trip across random rates and PCM" {
+    let rates: Vec<u32> = [8000, 16000, 22050, 24000, 32000, 44100, 48000]
+    assert_tape_pbt(202, 100) { mut t =>
+        let sr = rates[t.pick(rates.len())]
+        let n_bytes = t.uint_span(0, 160) * 2
+        let pcm = t.bytes(n_bytes)
+        let wav = encode_wav16(pcm.view_of(), sr)
+        let ok = try {
+            let dec = decode_wav16(wav.view_of())?
+            dec.sample_rate == sr && dec.channels == 1 && dec.pcm == pcm
+        } catch {
+            DspError.InvalidWav { .. } | DspError.UnsupportedWav { .. } | DspError.InvalidNote { .. } | DspError.InvalidParam { .. } => false,
+        }
+        ok
+    }
+}
+
+// ---- 3. RMS & STT normalization ---------------------------------------------
+
+test "rms_pcm16 and normalize_pcm16_for_stt handle silence, DC, quiet+spike, and loud pass-through" {
+    assert rms_pcm16([]) == 0.0
+    let empty_norm = normalize_pcm16_for_stt([])
+    assert empty_norm.is_empty()
+
+    // Pure silence -> empty
+    let silence: Vec<u8> = Vec.with_capacity(320)
+    for _ in 0..320 {
+        silence.push(0)
+    }
+    assert rms_pcm16(silence.view_of()) == 0.0
+    assert normalize_pcm16_for_stt(silence.view_of()).is_empty()
+
+    // Constant DC offset has zero AC energy -> empty
+    let dc = std.bytes.Bytes.with_capacity(320)
+    for _ in 0..160 {
+        dc.push_u16_le(500i16.to_u16())
+    }
+    let dc_vec = std.bytes.Bytes.into_vec(move dc)
+    assert normalize_pcm16_for_stt(dc_vec.view_of()).is_empty()
+
+    // Quiet speech clip (amp=20) + touchscreen tap spike (20000) boosts body RMS cleanly
+    let quiet = std.bytes.Bytes.with_capacity(1600 * 2)
+    for i in 0..1600 {
+        let s = (20.0 * (std.f64.TAU * 440.0 * i.to_f64() / 16000.0).sin()).round().to_i16()
+        quiet.push_u16_le(s.to_u16())
+    }
+    quiet.put_u16_le(20, 20000i16.to_u16())
+    let quiet_vec = std.bytes.Bytes.into_vec(move quiet)
+    let norm = normalize_pcm16_for_stt(quiet_vec.view_of())
+    assert norm.len() == quiet_vec.len()
+    let norm_view = norm.view_of()
+    let body_rms = rms_pcm16(norm_view[400..norm_view.len()])
+    assert body_rms >= 2000.0
+
+    // Already-loud zero-DC signal passes through unmodified
+    let loud = make_tone_pcm16(160, 400.0, 8000.0, SAMPLE_RATE)
+    let loud_norm = normalize_pcm16_for_stt(loud.view_of())
+    assert loud_norm == loud
+
+    // Loud signal with large DC offset has DC removed
+    let dc_loud = std.bytes.Bytes.with_capacity(320)
+    for i in 0..160 {
+        let s = 4000 + (8000.0 * (std.f64.TAU * 400.0 * i.to_f64() / 16000.0).sin()).round().to_i16()
+        dc_loud.push_u16_le(s.to_u16())
+    }
+    let dc_loud_vec = std.bytes.Bytes.into_vec(move dc_loud)
+    let dc_fixed = normalize_pcm16_for_stt(dc_loud_vec.view_of())
+    assert dc_fixed.len() == dc_loud_vec.len()
+    let dc_sum: f64 = 0.0
+    for i in 0..160 {
+        dc_sum += std.bytes.load_i16_le(dc_fixed.view_of(), i * 2).to_f64()
+    }
+    assert (dc_sum / 160.0).abs() < 2.0
+}
+
+// ---- 4. Streaming & Batch Resampler -----------------------------------------
+
+priv fn stream_resample_chunks(pcm: [u8], in_rate: u32, out_rate: u32, splits: [u64]) -> Vec<u8> {
+    let r = Resampler.new(in_rate, out_rate)
+    let out: Vec<u8> = []
+    let pos: u64 = 0
+    let si: u64 = 0
+    while pos < pcm.len() {
+        let step = if splits.len() == 0 {
+            pcm.len()
+        } else {
+            let s = splits[si % splits.len()]
+            if s == 0 { 1 } else { s }
+        }
+        let end = if pos + step > pcm.len() { pcm.len() } else { pos + step }
+        let chunk = r.push(pcm[pos..end])
+        out.append_move(move chunk)
+        pos = end
+        si += 1
+    }
+    let tail = r.flush()
+    out.append_move(move tail)
+    // Second flush and post-flush push must be idempotent no-ops
+    let tail2 = r.flush()
+    assert tail2.is_empty()
+    let after_push = r.push([1u8, 2u8, 3u8, 4u8])
+    assert after_push.is_empty()
+    out
+}
+
+test "Resampler deterministic split patterns across downsampling, upsampling, and identity" {
+    let pcm = make_tone_pcm16(600, 440.0, 18000.0, PHONON_TTS_RATE)
+    let pairs: Vec<(u32, u32)> = [
+        (16000, 16000),
+        (24000, 16000),
+        (44100, 16000),
+        (48000, 16000),
+        (16000, 24000),
+        (8000, 16000),
+    ]
+    let split_1: Vec<u64> = [1]
+    let split_3: Vec<u64> = [3]
+    let split_uneven: Vec<u64> = [7, 1, 2, 19, 31, 160, 5, 13]
+
+    for pair in pairs {
+        let in_r = pair.0
+        let out_r = pair.1
+        let want = resample_pcm16(pcm.view_of(), in_r, out_r)
+        assert want.len() % 2 == 0
+        assert stream_resample_chunks(pcm.view_of(), in_r, out_r, split_1.view_of()) == want
+        assert stream_resample_chunks(pcm.view_of(), in_r, out_r, split_3.view_of()) == want
+        assert stream_resample_chunks(pcm.view_of(), in_r, out_r, split_uneven.view_of()) == want
+    }
+
+    // Edge cases: empty input or zero rates
+    assert resample_pcm16([], 24000, 16000).is_empty()
+    assert resample_pcm16(pcm.view_of(), 0, 16000).is_empty()
+    assert resample_pcm16(pcm.view_of(), 24000, 0).is_empty()
+}
+
+test "PBT: streaming Resampler matches batch resample_pcm16 across random rates and random split boundaries" {
+    let rates: Vec<u32> = [8000, 11025, 16000, 16001, 22050, 24000, 27777, 32000, 44100, 48000]
+    assert_tape_pbt(441016, 160) { mut t =>
+        let in_rate = rates[t.pick(rates.len())]
+        let out_rate = rates[t.pick(rates.len())]
+        let n_samples = t.uint_span(0, 180)
+        let odd_extra: u64 = if t.bool() { 1 } else { 0 }
+        let raw = std.bytes.Bytes.with_capacity(n_samples * 2 + odd_extra)
+        for _ in 0..n_samples {
+            let s = t.int_span(-32768, 32767).to_i16()
+            raw.push_u16_le(s.to_u16())
+        }
+        if odd_extra == 1 {
+            raw.push_byte(t.uint_span(0, 255).to_u8())
+        }
+        let pcm = std.bytes.Bytes.into_vec(move raw)
+        let want = resample_pcm16(pcm.view_of(), in_rate, out_rate)
+        if want.len() % 2 != 0 {
+            return false
+        }
+
+        // Generate arbitrary byte-level chunk sizes (including odd 1-byte and 3-byte splits)
+        let r = Resampler.new(in_rate, out_rate)
+        let got: Vec<u8> = []
+        let pos: u64 = 0
+        while pos < pcm.len() {
+            let step = t.uint_span(1, 37)
+            let end = if pos + step > pcm.len() { pcm.len() } else { pos + step }
+            let part = r.push(pcm.view_of()[pos..end])
+            got.append_move(move part)
+            pos = end
+        }
+        let tail = r.flush()
+        got.append_move(move tail)
+        let tail2 = r.flush()
+        tail2.is_empty() && got == want
+    }
+}
+
+// ---- 5. Synth: notes, chimes, tunes, metronome ------------------------------
+
+test "parse_note_hz parses C0..B8, accidentals, rests, and rejects invalid notes" {
+    assert (parse_note_hz("C4")? - 261.625565).abs() < 0.01
+    assert (parse_note_hz("F#4")? - 369.994423).abs() < 0.01
+    assert (parse_note_hz("Bb3")? - 233.081881).abs() < 0.01
+    assert (parse_note_hz("A4")? - 440.0).abs() < 0.001
+    assert (parse_note_hz("C0")? - 16.351598).abs() < 0.01
+    assert (parse_note_hz("B8")? - 7902.13282).abs() < 0.05
+    assert (parse_note_hz("  a4  ")? - 440.0).abs() < 0.001
+    assert parse_note_hz("R")? == 0.0
+    assert parse_note_hz("rest")? == 0.0
+    assert parse_note_hz("REST")? == 0.0
+    assert parse_note_hz("-")? == 0.0
+
+    let bad_notes: Vec<str> = ["", "   ", "H4", "C9", "C", "C#", "C##4", "X4", "C-1", "C4x"]
+    for bad in bad_notes {
+        let rejected = try {
+            let _ = parse_note_hz(bad)?
+            false
+        } catch {
+            DspError.InvalidNote { .. } => true,
+            DspError.InvalidWav { .. } | DspError.UnsupportedWav { .. } | DspError.InvalidParam { .. } => false,
+        }
+        assert rejected
+    }
+}
+
+test "synth_chime produces non-empty bounded PCM16 for all 6 chime kinds" {
+    let kinds: Vec<str> = ["tap", "think", "cancel", "intercom", "celebrate", "ring"]
+    let outputs: Vec<Vec<u8>> = []
+    for kind in kinds {
+        let pcm = synth_chime(kind, SAMPLE_RATE)
+        assert !pcm.is_empty()
+        assert pcm.len() % 2 == 0
+        let peak = pcm16_peak(pcm.view_of())
+        assert peak >= 1000 && peak <= 32767
+        outputs.push(pcm)
+    }
+    // Distinct chime kinds produce distinct waveforms
+    for i in 0..outputs.len() {
+        for j in i + 1..outputs.len() {
+            assert outputs[i] != outputs[j]
+        }
+    }
+    // Works at 24 kHz and handles zero sample rate safely
+    let pcm24 = synth_chime("celebrate", PHONON_TTS_RATE)
+    assert pcm24.len() > outputs[4].len()
+    assert synth_chime("tap", 0).is_empty()
+}
+
+test "synth_tune renders hum, chime, pluck, and whistle with bounded PCM16" {
+    let melody: Vec<NoteEvent> = [
+        NoteEvent { note: "C4", beats: 0.5 },
+        NoteEvent { note: "REST", beats: 0.25 },
+        NoteEvent { note: "F#4", beats: 0.25 },
+        NoteEvent { note: "-", beats: 0.25 },
+        NoteEvent { note: "A4", beats: 0.5 },
+    ]
+    let styles: Vec<str> = ["hum", "chime", "pluck", "whistle"]
+    for style in styles {
+        let pcm = synth_tune(melody.view_of(), 120.0, style, SAMPLE_RATE)
+        assert !pcm.is_empty()
+        assert pcm.len() % 2 == 0
+        let peak = pcm16_peak(pcm.view_of())
+        assert peak >= 10000 && peak <= 32767
+    }
+
+    // All-rest melody stays silent and trap-free
+    let rests: Vec<NoteEvent> = [NoteEvent { note: "REST", beats: 0.5 }]
+    let silent = synth_tune(rests.view_of(), 120.0, "hum", SAMPLE_RATE)
+    assert silent.len() == 8000
+    assert pcm16_peak(silent.view_of()) == 0
+
+    // Edge cases do not trap or produce NaN
+    assert synth_tune([], 120.0, "hum", SAMPLE_RATE).is_empty()
+    assert synth_tune(melody.view_of(), std.f64.NAN, "whistle", SAMPLE_RATE).len() > 0
+    assert synth_tune(melody.view_of(), 120.0, "hum", 0).is_empty()
+}
+
+test "synth_metronome produces exact drift-free clicks with accented downbeats" {
+    let pcm = synth_metronome(120, 4, 2.0, SAMPLE_RATE)
+    assert pcm.len() == 2 * SAMPLE_RATE.to_u64() * 2
+
+    let period: u64 = 8000
+    let accent_peak: u32 = 0
+    let light_peak: u32 = 0
+    let pv = pcm.view_of()
+    for beat in 0u64..4 {
+        let start = beat * period * 2
+        let click_end = start + 960 * 2 // 60 ms window covering 48 ms click
+        let p = pcm16_peak(pv[start..click_end])
+        assert p > 5000
+        if beat % 4 == 0 {
+            if p > accent_peak { accent_peak = p }
+        } else {
+            if p > light_peak { light_peak = p }
+        }
+        // Gap between clicks is completely silent
+        let gap_start = start + 1120 * 2 // 70 ms
+        let gap_end = start + period * 2
+        assert pcm16_peak(pv[gap_start..gap_end]) == 0
+    }
+    assert accent_peak > light_peak
+    assert accent_peak <= 32767
+
+    // Edge inputs handled cleanly without trap
+    assert synth_metronome(120, 4, 0.0, SAMPLE_RATE).is_empty()
+    assert synth_metronome(120, 4, std.f64.NAN, SAMPLE_RATE).is_empty()
+    assert synth_metronome(120, 4, 1.0, 0).is_empty()
+}
+
+test "PBT: synth_chime, synth_tune, and synth_metronome stay bounded and trap-free" {
+    let chime_kinds: Vec<str> = ["tap", "think", "cancel", "intercom", "celebrate", "ring", "other"]
+    let tune_styles: Vec<str> = ["hum", "chime", "pluck", "whistle", ""]
+    let note_pool: Vec<str> = ["C3", "D#4", "Eb4", "G4", "A4", "C5", "REST", "-", "bad"]
+    let rates: Vec<u32> = [8000, 16000]
+
+    assert_tape_pbt(505, 16) { mut t =>
+        let sr = rates[t.pick(rates.len())]
+        let chime = synth_chime(chime_kinds[t.pick(chime_kinds.len())], sr)
+        if chime.is_empty() || chime.len() % 2 != 0 || pcm16_peak(chime.view_of()) == 0 {
+            return false
+        }
+
+        let n_notes = t.uint_span(1, 4)
+        let evs: Vec<NoteEvent> = Vec.with_capacity(n_notes)
+        for _ in 0..n_notes {
+            let note = note_pool[t.pick(note_pool.len())].clone()
+            let beats = t.uint_span(1, 2).to_f64() * 0.25
+            evs.push(NoteEvent { note, beats })
+        }
+        let bpm = t.uint_span(80, 240).to_f64()
+        let style = tune_styles[t.pick(tune_styles.len())]
+        let tune = synth_tune(evs.view_of(), bpm, style, sr)
+        if tune.is_empty() || tune.len() % 2 != 0 {
+            return false
+        }
+
+        let mbpm = t.uint_span(60, 240).to_u32()
+        let mbeats = t.uint_span(1, 12).to_u32()
+        let metro = synth_metronome(mbpm, mbeats, 0.12, sr)
+        !metro.is_empty() && metro.len() % 2 == 0
+    }
+}
+
+// ---- 6. Voice catalog -------------------------------------------------------
+
+test "voice catalog contains all 10 Phonon voices and lookup matches" {
+    assert DEFAULT_VOICE == "juniper"
+    assert STORY_VOICE == "sterling"
+
+    let catalog = voice_catalog()
+    assert catalog.len() == 10
+    let expected_ids: Vec<str> = [
+        "juniper",
+        "sterling",
+        "imogen",
+        "zoey",
+        "pippa",
+        "toby",
+        "marlowe",
+        "hadley",
+        "miles",
+        "everly",
+    ]
+    for i in 0..expected_ids.len() {
+        let v = catalog[i]
+        assert v.id == expected_ids[i]
+        assert !v.name.is_empty()
+        assert v.lang == "en"
+        let found = voice_by_id(v.id)
+        assert found is .Some(f) && f == v
+    }
+    assert voice_by_id("unknown-voice") is .None
+}
+
+// ---- 7. Speech sanitizer & streaming chunker --------------------------------
+
+test "sanitize_speech strips markdown, code blocks, URLs, bullets, and stage directions" {
+    assert sanitize_speech("**Hi** [silent] there") == "Hi there"
+    assert sanitize_speech("```rust\nfn main() {}\n```\nHello *world*!") == "Hello world!"
+    assert sanitize_speech("### Heading\n> quote\n- First item\n- Second item") == "Heading quote First item Second item"
+    assert sanitize_speech("Visit https://example.com/path?a=1 right now.") == "Visit right now."
+    assert sanitize_speech("Check [Lark docs](https://lark.example/docs) today.") == "Check Lark docs today."
+    assert sanitize_speech("Hello [whispers] friend [laughs]!") == "Hello friend !"
+    assert sanitize_speech("[SILENT]   \n\t  ") == ""
+    // Nested / adversarial constructs still converge cleanly and are idempotent
+    let adv1 = sanitize_speech("h*ttp://evil.com [si[silent]lent] -[x] item")
+    assert sanitize_speech(adv1) == adv1
+    assert !adv1.contains("http://")
+    assert !adv1.contains("[silent]")
+}
+
+priv fn has_forbidden_speech_syntax(s: str) -> bool {
+    if s != s.trim() {
+        return true
+    }
+    if s.contains("  ") || s.contains("\t") || s.contains("\n") || s.contains("\r") {
+        return true
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '*' || b == '_' || b == '#' || b == '`' || b == '>' {
+            return true
+        }
+    }
+    let n = s.len()
+    for i in 0..n {
+        if matches_ascii_ci_at(s, i, "[silent]") {
+            return true
+        }
+        if is_url_at(s, i) {
+            return true
+        }
+    }
+    false
+}
+
+test "PBT: sanitize_speech is idempotent and strips forbidden markdown/URL/stage syntax" {
+    let tokens: Vec<str> = [
+        "abc", "XYZ", "0123", " ", "\n", "\t", "*", "_", "#", "`", "```", ">",
+        "[silent]", "[SILENT]", "[pause]", "[whisper]", "[", "]",
+        "- ", "+ ", "http://ex.co/a", "https://ex.co/b", "h", "ttp://x",
+        "(", ")", ".", ",", "!", "?",
+    ]
+    assert_tape_pbt(707, 180) { mut t =>
+        let count = t.uint_span(0, 28)
+        let b = std.text.Builder.new()
+        for _ in 0..count {
+            b.push_str(tokens[t.pick(tokens.len())])
+        }
+        let raw = std.text.Builder.finish(move b)
+        let once = sanitize_speech(raw)
+        let twice = sanitize_speech(once)
+        twice == once && !has_forbidden_speech_syntax(once)
+    }
+}
+
+test "SpeechStream chunks long text on sentence boundaries and flush is idempotent" {
+    let s = SpeechStream.new()
+    let c1 = s.push_delta("Once upon a time, on a sunny green hill overlooking the sea. ")
+    assert c1.len() == 1
+    assert c1[0] == "Once upon a time, on a sunny green hill overlooking the sea."
+    let c2 = s.push_delta("Pip loved collecting shiny pebbles!")
+    assert c2.is_empty()
+    let tail = s.flush()
+    assert tail is .Some(last) && last == "Pip loved collecting shiny pebbles!"
+    // Second flush and post-flush push_delta are no-ops
+    assert s.flush() is .None
+    assert s.push_delta("ignored after close").is_empty()
+}
+
+test "PBT: SpeechStream conserves all spoken words across arbitrary delta splits" {
+    let words: Vec<str> = [
+        "hello", "pterodactyl", "Orca", "Slicer", "3MF", "Printables", "MakerWorld",
+        "world", "compass", "lantern", "clockwork", "friendly", "Bazzite",
+    ]
+    let puncts: Vec<str> = [" ", ", ", "; ", ". ", "! ", "? ", "—", " ", "\n", "” "]
+
+    assert_tape_pbt(909, 60) { mut t =>
+        let n_pairs = t.uint_span(1, 40)
+        let full_b = std.text.Builder.new()
+        for _ in 0..n_pairs {
+            full_b.push_str(words[t.pick(words.len())])
+            full_b.push_str(puncts[t.pick(puncts.len())])
+        }
+        let full = std.text.Builder.finish(move full_b)
+
+        // Split at random UTF-8-valid char boundaries across the full string
+        let stream = SpeechStream.new()
+        let emitted: Vec<str> = []
+        let pos: u64 = 0
+        while pos < full.len() {
+            let step = t.uint_span(1, 35)
+            let raw_end = if pos + step > full.len() { full.len() } else { pos + step }
+            let end = full.floor_char_boundary(raw_end)
+            let safe_end = if end <= pos {
+                let dec = std.text.decode_char(full, pos)
+                pos + dec.len
+            } else {
+                end
+            }
+            let delta: str = full[pos..safe_end]
+            let parts = stream.push_delta(delta)
+            emitted.append_move(move parts)
+            pos = safe_end
+        }
+        if stream.flush() is .Some(last) {
+            emitted.push(last)
+        }
+
+        let expected = sanitize_speech(full)
+        if expected.is_empty() {
+            return emitted.is_empty()
+        }
+        for c in emitted {
+            if c.is_empty() || c != sanitize_speech(c) {
+                return false
+            }
+        }
+        let combined = sanitize_speech(join_spaces(emitted.view_of()))
+        combined == expected
+    }
+}

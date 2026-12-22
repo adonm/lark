@@ -1,0 +1,542 @@
+/// Entrypoint and subcommand dispatcher for the Lark operator CLI (`lark_cli`).
+namespace lark_cli
+
+/// Parsed CLI command ready for execution.
+@derive(Eq, Show)
+pub enum CliCommand {
+    Help,
+    Status,
+    Companions,
+    Say { companion: str, text: str },
+    Ask { companion: str, text: str },
+    Intercom { to: str, text: str },
+    MemoryList { companion: str },
+    MemoryPut { scope: str, key: str, value: str, op: str },
+    MemoryDelete { scope: str, key: str },
+    TimersList { companion: str },
+    TimersAdd { companion: str, seconds: u64, label: str },
+    TimersCancel { companion: str, id: str },
+    ModelsGet,
+    ModelsSet { primary: Option<str>, fallback: Option<str>, deep: Option<str>, reset: bool },
+    Owner { companion: str, name: str },
+    Voice { companion: str, voice: str },
+    Volume { terminal: str, level: u64 },
+    LibrarySearch { query: str, source: str, limit: u64 },
+    OtaInspect { path: str },
+    OtaVerify { host: str, board: str, before_slot: str, version: str },
+    Tui,
+}
+
+priv fn join_args(args: [str], start: u64) -> str {
+    let out: str = ""
+    for i in start..args.len() {
+        if i > start { out.push(" ") }
+        out.push(args[i])
+    }
+    out.trim()
+}
+
+priv fn parse_u64_arg(raw: str, name: str) -> u64 fails { CliError } {
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => fail CliError.Usage { msg: "$name must be a non-negative integer" },
+        std.Overflow { .. } => fail CliError.Usage { msg: "$name is out of range" },
+    }
+}
+
+priv fn parse_models_args(args: [str]) -> CliCommand fails { CliError } {
+    let usage: str = "Usage: lark models [get | set <primary|fallback|deep> <spec> | set --primary <spec> ... | reset]"
+    if args.len() <= 1 {
+        return CliCommand.ModelsGet
+    }
+    let sub: str = args[1]
+    if sub == "get" && args.len() == 2 {
+        return CliCommand.ModelsGet
+    }
+    if sub == "reset" && args.len() == 2 {
+        return CliCommand.ModelsSet { primary: .None, fallback: .None, deep: .None, reset: true }
+    }
+    if sub == "set" {
+        if args.len() == 4 && (args[2] == "primary" || args[2] == "fallback" || args[2] == "deep") {
+            let role: str = args[2]
+            let spec: str = args[3].clone()
+            return CliCommand.ModelsSet {
+                primary: if role == "primary" { .Some(spec.clone()) } else { .None },
+                fallback: if role == "fallback" { .Some(spec.clone()) } else { .None },
+                deep: if role == "deep" { .Some(spec) } else { .None },
+                reset: false,
+            }
+        }
+        let primary: Option<str> = .None
+        let fallback: Option<str> = .None
+        let deep: Option<str> = .None
+        let i: u64 = 2
+        while i < args.len() {
+            if i + 1 >= args.len() {
+                fail CliError.Usage { msg: usage }
+            }
+            let flag: str = args[i]
+            let val: str = args[i + 1].clone()
+            if flag == "--primary" {
+                primary = .Some(val)
+            } else if flag == "--fallback" {
+                fallback = .Some(val)
+            } else if flag == "--deep" {
+                deep = .Some(val)
+            } else {
+                fail CliError.Usage { msg: usage }
+            }
+            i += 2
+        }
+        if primary is .None && fallback is .None && deep is .None {
+            fail CliError.Usage { msg: usage }
+        }
+        return CliCommand.ModelsSet { primary, fallback, deep, reset: false }
+    }
+    fail CliError.Usage { msg: usage }
+}
+
+priv fn parse_memory_args(args: [str]) -> CliCommand fails { CliError } {
+    let usage: str = "Usage: lark memory [list [companion] | set|append|remove <scope> <key> <value...> | delete <scope> <key>]"
+    if args.len() <= 1 {
+        return CliCommand.MemoryList { companion: "" }
+    }
+    let sub: str = args[1]
+    if sub == "list" {
+        let comp: str = if args.len() >= 3 { args[2].clone() } else { "" }
+        return CliCommand.MemoryList { companion: comp }
+    }
+    if sub == "set" || sub == "append" || sub == "remove" {
+        if args.len() < 5 {
+            fail CliError.Usage { msg: usage }
+        }
+        let scope: str = args[2].clone()
+        let key: str = args[3].clone()
+        let value: str = join_args(args, 4)
+        if value.is_empty() {
+            fail CliError.Usage { msg: usage }
+        }
+        return CliCommand.MemoryPut { scope, key, value, op: sub.clone() }
+    }
+    if sub == "delete" || sub == "rm" {
+        if args.len() != 4 {
+            fail CliError.Usage { msg: usage }
+        }
+        return CliCommand.MemoryDelete { scope: args[2].clone(), key: args[3].clone() }
+    }
+    fail CliError.Usage { msg: usage }
+}
+
+priv fn parse_timers_args(args: [str]) -> CliCommand fails { CliError } {
+    let usage: str = "Usage: lark timers [list [companion] | add <companion> <seconds> [label...] | cancel <companion> <id>]"
+    if args.len() <= 1 {
+        return CliCommand.TimersList { companion: "" }
+    }
+    let sub: str = args[1]
+    if sub == "list" {
+        let comp: str = if args.len() >= 3 { args[2].clone() } else { "" }
+        return CliCommand.TimersList { companion: comp }
+    }
+    if sub == "add" {
+        if args.len() < 4 {
+            fail CliError.Usage { msg: usage }
+        }
+        let companion: str = args[2].clone()
+        let seconds: u64 = parse_u64_arg(args[3], "seconds")?
+        if seconds == 0 {
+            fail CliError.Usage { msg: "seconds must be greater than 0" }
+        }
+        let label: str = if args.len() >= 5 { join_args(args, 4) } else { "" }
+        return CliCommand.TimersAdd { companion, seconds, label }
+    }
+    if sub == "cancel" || sub == "rm" {
+        if args.len() == 3 {
+            return CliCommand.TimersCancel { companion: "", id: args[2].clone() }
+        }
+        if args.len() == 4 {
+            return CliCommand.TimersCancel { companion: args[2].clone(), id: args[3].clone() }
+        }
+        fail CliError.Usage { msg: usage }
+    }
+    fail CliError.Usage { msg: usage }
+}
+
+priv fn parse_library_args(args: [str]) -> CliCommand fails { CliError } {
+    let usage: str = "Usage: lark library search [--source <pack>] [--limit <n>] <query...>"
+    if args.len() < 3 || args[1] != "search" {
+        fail CliError.Usage { msg: usage }
+    }
+    let source: str = ""
+    let limit: u64 = 10
+    let query_parts: Vec<str> = []
+    let i: u64 = 2
+    while i < args.len() {
+        let tok: str = args[i]
+        if tok == "--source" && i + 1 < args.len() {
+            source = args[i + 1].clone()
+            i += 2
+        } else if tok == "--limit" && i + 1 < args.len() {
+            limit = parse_u64_arg(args[i + 1], "limit")?
+            i += 2
+        } else {
+            query_parts.push(tok.clone())
+            i += 1
+        }
+    }
+    let query: str = std.text.join(query_parts, " ").trim()
+    if query.is_empty() {
+        fail CliError.Usage { msg: usage }
+    }
+    CliCommand.LibrarySearch { query, source, limit }
+}
+
+/// Parses CLI arguments (excluding argv[0]) into a typed `CliCommand`.
+pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
+    if args.is_empty() {
+        return CliCommand.Help
+    }
+    let cmd: str = args[0]
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        return CliCommand.Help
+    }
+    if cmd == "status" {
+        return CliCommand.Status
+    }
+    if cmd == "companions" {
+        return CliCommand.Companions
+    }
+    if cmd == "tui" {
+        return CliCommand.Tui
+    }
+    if cmd == "say" {
+        if args.len() < 3 {
+            fail CliError.Usage { msg: "Usage: lark say <companion> <text...>" }
+        }
+        let text: str = join_args(args, 2)
+        if text.is_empty() {
+            fail CliError.Usage { msg: "Usage: lark say <companion> <text...>" }
+        }
+        return CliCommand.Say { companion: args[1].clone(), text }
+    }
+    if cmd == "ask" {
+        if args.len() < 3 {
+            fail CliError.Usage { msg: "Usage: lark ask <companion> <text...>" }
+        }
+        let text: str = join_args(args, 2)
+        if text.is_empty() {
+            fail CliError.Usage { msg: "Usage: lark ask <companion> <text...>" }
+        }
+        return CliCommand.Ask { companion: args[1].clone(), text }
+    }
+    if cmd == "intercom" {
+        if args.len() < 3 {
+            fail CliError.Usage { msg: "Usage: lark intercom <to|all> <text...>" }
+        }
+        let text: str = join_args(args, 2)
+        if text.is_empty() {
+            fail CliError.Usage { msg: "Usage: lark intercom <to|all> <text...>" }
+        }
+        return CliCommand.Intercom { to: args[1].clone(), text }
+    }
+    if cmd == "memory" || cmd == "memories" {
+        return parse_memory_args(args)?
+    }
+    if cmd == "timers" || cmd == "timer" {
+        return parse_timers_args(args)?
+    }
+    if cmd == "models" {
+        return parse_models_args(args)?
+    }
+    if cmd == "owner" {
+        if args.len() < 3 {
+            fail CliError.Usage { msg: "Usage: lark owner <companion> <name>" }
+        }
+        return CliCommand.Owner { companion: args[1].clone(), name: join_args(args, 2) }
+    }
+    if cmd == "voice" {
+        if args.len() != 3 {
+            fail CliError.Usage { msg: "Usage: lark voice <companion> <voice>" }
+        }
+        return CliCommand.Voice { companion: args[1].clone(), voice: args[2].clone() }
+    }
+    if cmd == "volume" {
+        if args.len() != 3 {
+            fail CliError.Usage { msg: "Usage: lark volume <terminal> <0-100>" }
+        }
+        let level: u64 = parse_u64_arg(args[2], "volume")?
+        if level > 100 {
+            fail CliError.Usage { msg: "volume must be between 0 and 100" }
+        }
+        return CliCommand.Volume { terminal: args[1].clone(), level }
+    }
+    if cmd == "library" {
+        return parse_library_args(args)?
+    }
+    if cmd == "ota" {
+        let usage: str = "Usage: lark ota inspect <firmware.bin> | lark ota verify <host> <board> <before_slot> <version>"
+        if args.len() == 3 && args[1] == "inspect" {
+            return CliCommand.OtaInspect { path: args[2].clone() }
+        }
+        if args.len() == 6 && args[1] == "verify" {
+            return CliCommand.OtaVerify {
+                host: args[2].clone(),
+                board: args[3].clone(),
+                before_slot: args[4].clone(),
+                version: args[5].clone(),
+            }
+        }
+        fail CliError.Usage { msg: usage }
+    }
+    fail CliError.Usage { msg: "unknown command \"$cmd\" (run 'lark --help')" }
+}
+
+/// Returns the formatted CLI help text.
+pub fn help_text() -> str {
+    let body: str = """
+    Lark operator CLI & interactive TUI (Blood)
+
+    Usage:
+      lark status                                       Show server, models, library, companions, terminals
+      lark companions                                   List registered companions
+      lark say <companion> <text...>                    Speak text on a companion
+      lark ask <companion> <text...>                    Ask a companion a question
+      lark intercom <to|all> <text...>                  Announce to a room or all rooms
+      lark memory [list|set|append|remove|delete ...]   Inspect or edit shared/personal memories
+      lark timers [list|add|cancel ...]                 Inspect, add, or cancel timers
+      lark models [get|set|reset ...]                   Inspect or update LLM model roles
+      lark owner <companion> <name>                     Set companion's primary owner name
+      lark voice <companion> <voice>                    Set companion's TTS voice
+      lark volume <terminal> <0-100>                    Set hardware terminal volume
+      lark library search [--source S] [--limit N] Q    Search offline library packs
+      lark ota inspect <firmware.bin>                   Read ESP-IDF firmware version header
+      lark ota verify <host> <board> <slot> <ver>       Verify device OTA partition confirmation
+      lark tui                                          Launch the interactive Blood TUI dashboard
+      lark --help | -h                                  Show this help
+    """
+    "$body\n"
+}
+
+// ---- Output formatting ----------------------------------------------------
+
+priv fn format_companion_line(c: CompanionInfo) -> str {
+    let out: str = "${c.id}\t${c.name}"
+    if !c.owner_name.is_empty() {
+        out.push("\towner=${c.owner_name}")
+    }
+    out.push("\tonline=${c.online}\tdormant=${c.dormant}")
+    if c.dc_account_id != 0 {
+        out.push("\tdc=${c.dc_account_id}")
+    }
+    out
+}
+
+priv fn format_terminal_line(t: TerminalInfo) -> str {
+    "${t.id}\tcompanion=${t.companion_id}\tonline=${t.online}\tip=${t.ip}\tfw=${t.firmware}"
+}
+
+/// Formats a `StatusSummary` matching `brain/src/cli.ts`'s `lark status` output.
+pub fn format_status(summary: StatusSummary) -> str {
+    let out: str = ""
+    let h: HealthInfo = summary.health
+    out.push("Server: ok=${h.ok} opencode=${h.opencode} stt=${h.stt} tts=${h.tts} deltachat=${h.deltachat}\n")
+    if !h.models.is_empty() {
+        out.push("Models:")
+        for i in 0u64..h.models.len() {
+            out.push(" ${h.models[i].name}=${h.models[i].state}")
+        }
+        out.push("\n")
+    }
+    out.push("Library (${summary.library.dir}):\n")
+    for i in 0u64..summary.library.packs.len() {
+        let p: LibraryPackInfo = summary.library.packs[i]
+        out.push("  ${p.name} ${p.state}")
+        if p.has_installed_bytes {
+            out.push(" ${human_bytes(p.installed_bytes)}")
+        }
+        out.push("\n")
+    }
+    out.push("Companions (${summary.companions.len()}):\n")
+    for i in 0u64..summary.companions.len() {
+        out.push(format_companion_line(summary.companions[i]))
+        out.push("\n")
+    }
+    out.push("Terminals (${summary.terminals.len()}):\n")
+    for i in 0u64..summary.terminals.len() {
+        out.push(format_terminal_line(summary.terminals[i]))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn format_models(m: ModelsInfo, show_overrides: bool) -> str {
+    let p_mark: str = if show_overrides && m.override_primary { " (override)" } else { "" }
+    let f_mark: str = if show_overrides && m.override_fallback { " (override)" } else { "" }
+    let d_mark: str = if show_overrides && m.override_deep { " (override)" } else { "" }
+    "primary\t${m.primary}$p_mark\nfallback\t${m.fallback}$f_mark\ndeep\t${m.deep}$d_mark\n"
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { CliError } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => fail CliError.Io { msg: "failed writing stdout" },
+    }
+}
+
+/// Executes a non-TUI `CliCommand` against `client` and writes formatted output to stdout.
+pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys.Fs, std.sys.Stdio, http.Client } fails { CliError } {
+    match cmd {
+        CliCommand.Help => {
+            write_stdout(help_text())?
+        },
+        CliCommand.Status => {
+            let summary: StatusSummary = client.get_status()?
+            write_stdout(format_status(summary))?
+        },
+        CliCommand.Companions => {
+            let list: Vec<CompanionInfo> = client.list_companions()?
+            let out: str = ""
+            for i in 0u64..list.len() {
+                out.push(format_companion_line(list[i]))
+                out.push("\n")
+            }
+            write_stdout(out)?
+        },
+        CliCommand.Say { companion, text } => {
+            let ack: ActionAck = client.say(companion, text)?
+            write_stdout("${ack.message}\n")?
+        },
+        CliCommand.Ask { companion, text } => {
+            let res: AskResult = client.ask(companion, text)?
+            write_stdout("${res.reply}\n")?
+        },
+        CliCommand.Intercom { to, text } => {
+            let res: IntercomResult = client.intercom(to, text)?
+            let plural: str = if res.count == 1 { "device" } else { "devices" }
+            write_stdout("Intercom sent to ${res.target_label} (${res.count} $plural)\n")?
+        },
+        CliCommand.MemoryList { companion } => {
+            let items: Vec<MemoryItem> = client.list_memories(companion)?
+            let out: str = ""
+            for i in 0u64..items.len() {
+                let m: MemoryItem = items[i]
+                let by: str = if m.updated_by.is_empty() { "" } else { "\tby=${m.updated_by}" }
+                out.push("${m.scope}\t${m.key}\t${m.value}$by\n")
+            }
+            write_stdout(out)?
+        },
+        CliCommand.MemoryPut { scope, key, value, op } => {
+            let ack: ActionAck = client.put_memory(scope, key, value, op)?
+            write_stdout("${ack.message}\n")?
+        },
+        CliCommand.MemoryDelete { scope, key } => {
+            let ack: ActionAck = client.delete_memory(scope, key)?
+            write_stdout("${ack.message}\n")?
+        },
+        CliCommand.TimersList { companion } => {
+            let items: Vec<TimerItem> = client.list_timers(companion)?
+            let out: str = ""
+            for i in 0u64..items.len() {
+                let t: TimerItem = items[i]
+                out.push("${t.id}\t${t.companion_id}\t${t.label}\t${t.fire_at}\n")
+            }
+            write_stdout(out)?
+        },
+        CliCommand.TimersAdd { companion, seconds, label } => {
+            let created: TimerItem = client.add_timer(companion, seconds, label)?
+            write_stdout("Added timer ${created.id} (${created.companion_id}) ${created.label}\n")?
+        },
+        CliCommand.TimersCancel { companion, id } => {
+            let ack: ActionAck = client.cancel_timer(companion, id)?
+            write_stdout("${ack.message}\n")?
+        },
+        CliCommand.ModelsGet => {
+            let m: ModelsInfo = client.get_models()?
+            write_stdout(format_models(m, true))?
+        },
+        CliCommand.ModelsSet { primary, fallback, deep, reset } => {
+            let changed_deep: bool = deep is .Some(_)
+            let m: ModelsInfo = client.set_models(primary, fallback, deep, reset)?
+            write_stdout(format_models(m, false))?
+            if changed_deep {
+                write_stdout("Note: primary and fallback apply immediately; restart lark.service for deep subagent changes.\n")?
+            }
+        },
+        CliCommand.Owner { companion, name } => {
+            let updated: CompanionInfo = client.set_owner(companion, name)?
+            write_stdout("Updated ${updated.id} (${updated.name}) owner=${updated.owner_name}\n")?
+        },
+        CliCommand.Voice { companion, voice } => {
+            let updated: CompanionInfo = client.set_voice(companion, voice)?
+            write_stdout("Updated ${updated.id} (${updated.name}) voice=${updated.voice}\n")?
+        },
+        CliCommand.Volume { terminal, level } => {
+            let updated: TerminalInfo = client.set_volume(terminal, level)?
+            write_stdout("Updated ${updated.id} volume=${updated.volume}\n")?
+        },
+        CliCommand.LibrarySearch { query, source, limit } => {
+            let hits: Vec<LibrarySearchHit> = client.library_search(query, source, limit)?
+            let out: str = ""
+            for i in 0u64..hits.len() {
+                let h: LibrarySearchHit = hits[i]
+                out.push("[${h.source}] ${h.title}\n  ${h.snippet}\n")
+            }
+            write_stdout(out)?
+        },
+        CliCommand.OtaInspect { path } => {
+            let img: Vec<u8> = try {
+                std.sys.Fs.read(path)?
+            } catch {
+                std.sys.IoError { .. } => fail CliError.Io { msg: "unable to read firmware image $path" },
+            }
+            let ver: str = esp_image_version(img.view_of())?
+            write_stdout("$ver\n")?
+        },
+        CliCommand.OtaVerify { host, board, before_slot, version } => {
+            let st: DeviceOtaStatus = fetch_device_ota_status(host, 5_000)?
+            if !ota_confirmed(st, board, before_slot, version) {
+                fail CliError.Firmware { msg: "device at $host did not confirm $board $version on alternate slot" }
+            }
+            write_stdout("OTA confirmed: ${st.board} ${st.firmware} on ${st.running_partition}\n")?
+        },
+        CliCommand.Tui => (),
+    }
+}
+
+/// Binary entry point for `lark`.
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = std.os.args()
+    let cmd: CliCommand = try {
+        parse_cli_args(args.view_of())?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("lark: ${err.message()}")
+            return 1u8
+        },
+    }
+    if cmd is CliCommand.Help {
+        if (try std.sys.Stdio.write_out(help_text())) is .Err(_) {
+            return 1u8
+        }
+        return if args.is_empty() { 1u8 } else { 0u8 }
+    }
+    let client: LarkClient = LarkClient.from_env()
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(loopback_fetch_config()),
+    } {
+        if cmd is CliCommand.Tui {
+            return run_tui_app(client)
+        }
+        try {
+            dispatch_cli_command(client, cmd)?
+            0u8
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("lark: ${err.message()}")
+                1u8
+            },
+        }
+    }
+}

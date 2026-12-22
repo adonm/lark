@@ -1,0 +1,414 @@
+namespace lark_onnx
+
+priv fn push_i16_le(mut out: Vec<u8>, s: i16) {
+    let raw: u16 = s.to_u16()
+    out.push((raw & 0xFF).to_u8())
+    out.push(((raw >> 8) & 0xFF).to_u8())
+}
+
+priv fn make_silence_pcm16(n_samples: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n_samples * 2)
+    for _ in 0..(n_samples * 2) {
+        out.push(0)
+    }
+    out
+}
+
+priv fn make_sine_pcm16(n_samples: u64, freq_hz: f64, amplitude: f64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n_samples * 2)
+    let sr: f64 = SAMPLE_RATE.to_f64()
+    for i in 0..n_samples {
+        let phase: f64 = (2.0 * std.f64.PI * freq_hz * i.to_f64()) / sr
+        let v: f64 = std.f64.sin(phase) * amplitude * 32767.0
+        let sample: i16 = std.f64.round(v).to_i16()
+        push_i16_le(mut out, sample)
+    }
+    out
+}
+
+test "sha256_hex matches standard vectors" {
+    let empty: Vec<u8> = []
+    assert sha256_hex(empty.view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let abc: Vec<u8> = std.bytes.of_str("abc")
+    assert sha256_hex(abc.view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "verify_file_sha256 validates match, uppercase, mismatch, missing, and multi-chunk files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/models")?
+        let data: Vec<u8> = std.bytes.of_str("abc")
+        std.sys.Fs.write("/models/abc.onnx", data)?
+
+        // Exact lowercase match
+        verify_file_sha256(
+            "/models/abc.onnx",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )?
+
+        // Case-insensitive uppercase match
+        verify_file_sha256(
+            "/models/abc.onnx",
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+        )?
+
+        // Hash mismatch returns HashMismatch with actual digest
+        let mismatch_res: Result<(), OnnxError> = try verify_file_sha256(
+            "/models/abc.onnx",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        let mismatch_ok: bool = match mismatch_res {
+            .Err(OnnxError.HashMismatch { actual, .. }) => {
+                actual == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            }
+            _ => false
+        }
+        assert mismatch_ok
+
+        // Missing file returns MissingModel
+        let missing_res: Result<(), OnnxError> = try verify_file_sha256(
+            "/models/does_not_exist.onnx",
+            SILERO_SHA256,
+        )
+        assert missing_res is .Err(OnnxError.MissingModel { .. })
+
+        // Multi-chunk (> 64 KiB) streaming hash verification
+        let big_len: u64 = 150000
+        let big: Vec<u8> = Vec.with_capacity(big_len)
+        for i in 0..big_len {
+            big.push(((i * 31 + 7) & 0xFF).to_u8())
+        }
+        let expected_big: str = sha256_hex(big.view_of())
+        std.sys.Fs.write("/models/big.onnx", big)?
+        verify_file_sha256("/models/big.onnx", expected_big)?
+    }
+}
+
+test "read_i16_le decodes boundary PCM16 samples" {
+    let bytes: Vec<u8> = [
+        0x00, 0x00, // 0
+        0x01, 0x00, // 1
+        0xFF, 0xFF, // -1
+        0xFF, 0x7F, // 32767
+        0x00, 0x80, // -32768
+    ]
+    assert read_i16_le(bytes.view_of(), 0) == 0
+    assert read_i16_le(bytes.view_of(), 2) == 1
+    assert read_i16_le(bytes.view_of(), 4) == -1
+    assert read_i16_le(bytes.view_of(), 6) == 32767
+    assert read_i16_le(bytes.view_of(), 8) == -32768
+}
+
+test "slaney mel scale round-trips and filterbank has expected shape" {
+    // Linear region (< 1000 Hz)
+    assert std.f64.abs(hz_to_mel_slaney(0.0) - 0.0) < 1e-12
+    assert std.f64.abs(hz_to_mel_slaney(500.0) - 7.5) < 1e-12
+    assert std.f64.abs(mel_to_hz_slaney(hz_to_mel_slaney(440.0)) - 440.0) < 1e-9
+
+    // Log region (>= 1000 Hz)
+    assert std.f64.abs(hz_to_mel_slaney(1000.0) - 15.0) < 1e-12
+    assert std.f64.abs(mel_to_hz_slaney(hz_to_mel_slaney(4000.0)) - 4000.0) < 1e-6
+    assert std.f64.abs(mel_to_hz_slaney(hz_to_mel_slaney(8000.0)) - 8000.0) < 1e-6
+
+    let bank: Vec<f64> = build_slaney_mel_bank(
+        SMART_TURN_MELS,
+        SMART_TURN_NFFT,
+        SMART_TURN_SAMPLE_RATE,
+        0.0,
+        8000.0,
+    )
+    assert bank.len() == SMART_TURN_MELS * SMART_TURN_BINS
+    for m in 0..SMART_TURN_MELS {
+        let row_sum: f64 = 0.0
+        for k in 0..SMART_TURN_BINS {
+            let w: f64 = bank[m * SMART_TURN_BINS + k]
+            assert w >= 0.0
+            assert w.is_finite()
+            row_sum += w
+        }
+        assert row_sum > 0.0
+    }
+}
+
+test "whisper mel extractor produces uniform floor for silence" {
+    let ext: WhisperMelExtractor = WhisperMelExtractor.new()
+    let silence_pcm: Vec<u8> = make_silence_pcm16(16000)
+    let mel_silence: Vec<f32> = ext.extract_pcm16(silence_pcm.view_of())
+    assert mel_silence.len() == SMART_TURN_MEL_LEN
+
+    let sil_min: f32 = mel_silence[0]
+    let sil_max: f32 = mel_silence[0]
+    for i in 0..mel_silence.len() {
+        let v: f32 = mel_silence[i]
+        assert v.is_finite()
+        if v < sil_min { sil_min = v }
+        if v > sil_max { sil_max = v }
+    }
+    // Silence yields uniform floor: (log10(1e-10) + 4) / 4 = (-10 + 4) / 4 = -1.5
+    assert std.f32.abs(sil_min - (-1.5)) < 1e-4
+    assert std.f32.abs(sil_max - (-1.5)) < 1e-4
+}
+
+test "whisper mel extractor matches onnx.ts reference on 440hz sine" {
+    let ext: WhisperMelExtractor = WhisperMelExtractor.new()
+
+    // 440 Hz sine wave over 2 seconds (placed in the last 200 frames of the 800-frame window)
+    let sine_pcm: Vec<u8> = make_sine_pcm16(32000, 440.0, 0.5)
+    let mel_sine: Vec<f32> = ext.extract_pcm16(sine_pcm.view_of())
+    assert mel_sine.len() == SMART_TURN_MEL_LEN
+
+    let sine_max: f32 = mel_sine[0]
+    let sine_min: f32 = mel_sine[0]
+    let sum: f64 = 0.0
+    let peak_mel: u64 = 0
+    for m in 0..SMART_TURN_MELS {
+        // Inspect frame 700 (inside the active 2s sine tail at frames 600..800)
+        let v: f32 = mel_sine[m * SMART_TURN_FRAMES + 700]
+        if v > mel_sine[peak_mel * SMART_TURN_FRAMES + 700] {
+            peak_mel = m
+        }
+    }
+    for i in 0..mel_sine.len() {
+        let v: f32 = mel_sine[i]
+        assert v.is_finite()
+        if v < sine_min { sine_min = v }
+        if v > sine_max { sine_max = v }
+        sum += v.to_f64()
+    }
+    let mean: f64 = sum / SMART_TURN_MEL_LEN.to_f64()
+
+    // Exact parity against brain/src/edge/onnx.ts WhisperMelExtractor:
+    assert peak_mel == 11
+    assert std.f32.abs(sine_min - (-0.18550897)) < 1e-4
+    assert std.f32.abs(sine_max - 1.8144910) < 1e-4
+    assert std.f64.abs(mean - (-0.1596050)) < 1e-4
+    assert std.f32.abs(mel_sine[10 * SMART_TURN_FRAMES + 700] - 1.7250249) < 1e-4
+    assert std.f32.abs(mel_sine[12 * SMART_TURN_FRAMES + 700] - 1.6698099) < 1e-4
+    assert std.f32.abs(mel_sine[12 * SMART_TURN_FRAMES + 100] - (-0.18550897)) < 1e-4
+}
+
+test "whisper mel extractor keeps last 8 seconds when input exceeds 8 seconds" {
+    let ext: WhisperMelExtractor = WhisperMelExtractor.new()
+    // 8 seconds + 160 samples: leading loud burst followed by 8 full seconds of silence.
+    // Because WhisperMelExtractor keeps the LAST 8 seconds, the result must match pure silence.
+    let lead_samples: u64 = 160
+    let total_samples: u64 = lead_samples + SMART_TURN_SAMPLES
+    let pcm: Vec<u8> = Vec.with_capacity(total_samples * 2)
+    for i in 0..lead_samples {
+        let s: i16 = if (i & 1) == 0 { 16000 } else { -16000 }
+        push_i16_le(mut pcm, s)
+    }
+    for _ in 0..(SMART_TURN_SAMPLES * 2) {
+        pcm.push(0)
+    }
+
+    let mel: Vec<f32> = ext.extract_pcm16(pcm.view_of())
+    assert mel.len() == SMART_TURN_MEL_LEN
+    for i in 0..mel.len() {
+        assert std.f32.abs(mel[i] - (-1.5)) < 1e-4
+    }
+}
+
+test "whisper mel extractor rejects wrong output buffer length" {
+    let ext: WhisperMelExtractor = WhisperMelExtractor.new()
+    let pcm: Vec<u8> = make_silence_pcm16(160)
+    let short_out: Vec<f32> = [0.0, 0.0, 0.0]
+    let res: Result<(), OnnxError> = try ext.extract_pcm16_into(
+        pcm.view_of(),
+        mut short_out.slice_mut(0, 3),
+    )
+    assert res is .Err(OnnxError.InvalidInput { .. })
+}
+
+test "silero vad context carry and 512-sample windowing across uneven chunks" {
+    let vad: SileroVadState = SileroVadState.new()
+
+    // Build 1024 distinct samples: sample k has value (k + 1) as i16.
+    let pcm: Vec<u8> = Vec.with_capacity(1024 * 2)
+    for k in 0..1024 {
+        push_i16_le(mut pcm, (k + 1).to_i16())
+    }
+
+    let calls: u64 = 0
+    let w0_ctx0: f32 = 999.0
+    let w0_first: f32 = 999.0
+    let w1_ctx0: f32 = 999.0
+    let w1_ctx63: f32 = 999.0
+    let w1_first: f32 = 999.0
+    let state_carry: f32 = 0.0
+
+    // Feed in uneven chunks (300 bytes = 150 samples)
+    let pos: u64 = 0
+    while pos < pcm.len() {
+        let end: u64 = if pos + 300 < pcm.len() { pos + 300 } else { pcm.len() }
+        let chunk: [u8] = pcm.view_of()[pos..end]
+        let _ = vad.detect_pcm16_with(chunk) { input576, mut state256 =>
+            assert input576.len() == SILERO_INPUT_LEN
+            assert state256.len() == SILERO_STATE_LEN
+            if calls == 0 {
+                w0_ctx0 = input576[0]
+                w0_first = input576[SILERO_CONTEXT]
+                state256[0] = 42.5
+            } else if calls == 1 {
+                w1_ctx0 = input576[0]
+                w1_ctx63 = input576[SILERO_CONTEXT - 1]
+                w1_first = input576[SILERO_CONTEXT]
+                state_carry = state256[0]
+            }
+            calls += 1
+            0.1
+        }
+        pos = end
+    }
+
+    assert calls == 2
+    assert vad.window_pos() == 0
+    // Window 0 starts with zero context and sample 1/32768 at index 64.
+    assert w0_ctx0 == 0.0
+    assert std.f32.abs(w0_first - (1.0 / 32768.0)) < 1e-7
+    // Window 1 context[0..64] must be window 0's tail: samples 449..512 (1-based).
+    assert std.f32.abs(w1_ctx0 - (449.0 / 32768.0)) < 1e-7
+    assert std.f32.abs(w1_ctx63 - (512.0 / 32768.0)) < 1e-7
+    // Window 1 first new sample is 513/32768.
+    assert std.f32.abs(w1_first - (513.0 / 32768.0)) < 1e-7
+    // Recurrent state mutated during call 0 must persist into call 1.
+    assert state_carry == 42.5
+}
+
+test "silero vad speech onset, silence offset, max duration, and close hysteresis" {
+    let vad: SileroVadState = SileroVadState.new()
+
+    // 3 speech windows (< min 4) followed by silence must NOT trigger voiced
+    assert !vad.step_prob(0.8)
+    assert !vad.step_prob(0.9)
+    assert !vad.step_prob(0.5) // exact threshold counts as speech
+    assert vad.speech_windows() == 3
+    assert !vad.step_prob(0.49)
+    assert vad.speech_windows() == 0
+    assert !vad.is_voiced()
+
+    // 4 consecutive speech windows trigger voiced with segment_windows == 4
+    assert !vad.step_prob(0.6)
+    assert !vad.step_prob(0.6)
+    assert !vad.step_prob(0.6)
+    assert vad.step_prob(0.6)
+    assert vad.is_voiced()
+    assert vad.segment_windows() == 4
+    assert vad.silence_windows() == 0
+
+    // 9 silence windows keep voiced true; a speech window resets silence_windows to 0
+    for _ in 0..9 {
+        assert vad.step_prob(0.1)
+    }
+    assert vad.silence_windows() == 9
+    assert vad.step_prob(0.75)
+    assert vad.silence_windows() == 0
+    assert vad.is_voiced()
+
+    // 10 consecutive silence windows end the voiced segment and reset counters
+    for _ in 0..9 {
+        assert vad.step_prob(0.05)
+    }
+    assert !vad.step_prob(0.05)
+    assert !vad.is_voiced()
+    assert vad.speech_windows() == 0
+    assert vad.silence_windows() == 0
+    assert vad.segment_windows() == 0
+
+    // Max speech duration forces unvoiced at window 1875
+    for _ in 0..SILERO_MIN_SPEECH_WINDOWS {
+        let _ = vad.step_prob(0.9)
+    }
+    assert vad.is_voiced()
+    assert vad.segment_windows() == SILERO_MIN_SPEECH_WINDOWS
+    let remaining: u64 = SILERO_MAX_SPEECH_WINDOWS - SILERO_MIN_SPEECH_WINDOWS
+    for i in 0..remaining {
+        let v: bool = vad.step_prob(0.9)
+        if i + 1 < remaining {
+            assert v
+        } else {
+            assert !v
+        }
+    }
+    assert !vad.is_voiced()
+    assert vad.segment_windows() == 0
+
+    // Closing zeros state and makes subsequent calls inert
+    for _ in 0..SILERO_MIN_SPEECH_WINDOWS {
+        let _ = vad.step_prob(0.9)
+    }
+    assert vad.is_voiced()
+    vad.close()
+    assert vad.is_closed()
+    assert !vad.is_voiced()
+    let pcm: Vec<u8> = make_silence_pcm16(SILERO_WINDOW)
+    let called: bool = false
+    let res: bool = vad.detect_pcm16_with(pcm.view_of()) { _, mut _ =>
+        called = true
+        0.99
+    }
+    assert !res
+    assert !called
+}
+
+test "ort silero and smart turn native integration" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, OrtSys } {
+        // Invalid explicit library path must report unavailable without poisoning default runtime.
+        assert !ort_available_with_lib("/nonexistent/path/libonnxruntime.so.1")
+
+        let has_ort: bool = ort_available()
+        if std.sys.Env.var("HOME") is .Some(home) {
+            let silero_path: str = "$home/.local/share/lark/stt-models/$SILERO_MODEL"
+            let smart_turn_path: str = "$home/.local/share/lark/stt-models/$SMART_TURN_MODEL"
+
+            let has_silero: bool = std.sys.Fs.exists(silero_path) ?? false
+            let has_smart_turn: bool = std.sys.Fs.exists(smart_turn_path) ?? false
+
+            if has_ort && has_silero {
+                let silero: SileroEngine = SileroEngine.open(silero_path)?
+                defer SileroEngine.close(move silero)
+
+                // Direct single-window silence inference matches onnx.ts (p0 ≈ 0.01082, p1 ≈ 0.01365)
+                let silence_in: Vec<f32> = Vec.with_capacity(SILERO_INPUT_LEN)
+                for _ in 0..SILERO_INPUT_LEN {
+                    silence_in.push(0.0)
+                }
+                let state: Vec<f32> = Vec.with_capacity(SILERO_STATE_LEN)
+                for _ in 0..SILERO_STATE_LEN {
+                    state.push(0.0)
+                }
+                let p0: f32 = silero.infer_window(silence_in.view_of(), mut state.slice_mut(0, SILERO_STATE_LEN))?
+                let p1: f32 = silero.infer_window(silence_in.view_of(), mut state.slice_mut(0, SILERO_STATE_LEN))?
+                assert p0.is_finite() && p0 >= 0.0 && p0 < 0.2
+                assert p1.is_finite() && p1 >= 0.0 && p1 < 0.2
+                assert std.f32.abs(p0 - 0.0108197) < 1e-3
+                assert std.f32.abs(p1 - 0.0136517) < 1e-3
+
+                // Full Silero VAD detector over 10 windows of PCM16 silence
+                let vad: SileroVadState = SileroVadState.new()
+                let silence_pcm: Vec<u8> = make_silence_pcm16(SILERO_WINDOW * 10)
+                let voiced: bool = silero.detect_pcm16(mut vad, silence_pcm.view_of())?
+                assert !voiced
+            }
+
+            if has_ort && has_smart_turn {
+                let turn: SmartTurnEngine = SmartTurnEngine.open(smart_turn_path)?
+                defer SmartTurnEngine.close(move turn)
+
+                let silence_pcm: Vec<u8> = make_silence_pcm16(16000)
+                let p_sil: f32 = turn.predict_pcm16(silence_pcm.view_of())?
+                assert p_sil.is_finite() && p_sil >= 0.0 && p_sil <= 1.0
+                assert std.f32.abs(p_sil - 0.4615034) < 1e-3
+
+                let tone_pcm: Vec<u8> = make_sine_pcm16(16000, 220.0, 0.25)
+                let p_tone: f32 = turn.predict_pcm16(tone_pcm.view_of())?
+                assert p_tone.is_finite() && p_tone >= 0.0 && p_tone <= 1.0
+                assert std.f32.abs(p_tone - 0.0801004) < 1e-3
+
+                let sine440_pcm: Vec<u8> = make_sine_pcm16(32000, 440.0, 0.5)
+                let p_440: f32 = turn.predict_pcm16(sine440_pcm.view_of())?
+                assert p_440.is_finite() && p_440 >= 0.0 && p_440 <= 1.0
+                assert std.f32.abs(p_440 - 0.0168500) < 1e-3
+            }
+        }
+    }
+}

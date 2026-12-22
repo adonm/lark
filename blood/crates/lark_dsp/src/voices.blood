@@ -1,0 +1,48 @@
+namespace lark_dsp
+
+/// Default Phonon TTS voice ID.
+pub const DEFAULT_VOICE: str = "juniper"
+
+/// Default Phonon TTS voice ID for theatrical storytelling.
+pub const STORY_VOICE: str = "sterling"
+
+/// Metadata describing a local Gradium Phonon TTS voice.
+@derive(Eq, Show)
+pub struct Voice {
+    pub id: str
+    pub name: str
+    pub lang: str
+}
+
+/// Returns the canonical catalog of all 10 Phonon voices matching `brain/src/edge/voices.ts`.
+pub fn voice_catalog() -> Vec<Voice> {
+    [
+        Voice { id: DEFAULT_VOICE, name: "Juniper", lang: "en" },
+        Voice { id: STORY_VOICE, name: "Sterling", lang: "en" },
+        Voice { id: "imogen", name: "Imogen", lang: "en" },
+        Voice { id: "zoey", name: "Zoey", lang: "en" },
+        Voice { id: "pippa", name: "Pippa", lang: "en" },
+        Voice { id: "toby", name: "Toby", lang: "en" },
+        Voice { id: "marlowe", name: "Marlowe", lang: "en" },
+        Voice { id: "hadley", name: "Hadley", lang: "en" },
+        Voice { id: "miles", name: "Miles", lang: "en" },
+        Voice { id: "everly", name: "Everly", lang: "en" },
+    ]
+}
+
+/// Looks up a voice entry by ID, returning `.None` when unknown.
+pub fn voice_by_id(id: str) -> Option<Voice> {
+    match id {
+        "juniper" => .Some(Voice { id: DEFAULT_VOICE, name: "Juniper", lang: "en" }),
+        "sterling" => .Some(Voice { id: STORY_VOICE, name: "Sterling", lang: "en" }),
+        "imogen" => .Some(Voice { id: "imogen", name: "Imogen", lang: "en" }),
+        "zoey" => .Some(Voice { id: "zoey", name: "Zoey", lang: "en" }),
+        "pippa" => .Some(Voice { id: "pippa", name: "Pippa", lang: "en" }),
+        "toby" => .Some(Voice { id: "toby", name: "Toby", lang: "en" }),
+        "marlowe" => .Some(Voice { id: "marlowe", name: "Marlowe", lang: "en" }),
+        "hadley" => .Some(Voice { id: "hadley", name: "Hadley", lang: "en" }),
+        "miles" => .Some(Voice { id: "miles", name: "Miles", lang: "en" }),
+        "everly" => .Some(Voice { id: "everly", name: "Everly", lang: "en" }),
+        _ => .None,
+    }
+}

@@ -1,0 +1,1183 @@
+namespace lark_llm
+
+// ---- Test helpers & mock ToolHost -------------------------------------------
+
+priv fn assert_tape_pbt(seed_base: u64, trials: u64, prop: |mut std.Tape| -> bool) needs { std.test.Asserts } {
+    for i in 0u64..trials {
+        let seed = seed_base + i
+        let t = if i % 2u64 == 0u64 { std.tape.fresh(seed) } else { std.tape.fresh_biased(seed) }
+        assert prop(mut t)
+    }
+}
+
+priv fn draw_token_str(mut t: std.Tape, max_len: u64, allow_slash: bool) -> str {
+    let alpha = if allow_slash {
+        "abcdefghijklmnopqrstuvwxyz0123456789-_./"
+    } else {
+        "abcdefghijklmnopqrstuvwxyz0123456789-_."
+    }
+    let n = t.uint_span(1u64, max_len)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        let idx = t.pick(alpha.len())
+        out.push_byte(alpha.byte(idx))
+    }
+    out.to_str() ?? "a"
+}
+
+priv struct TestToolLog {
+    emits: Vec<EmitEvent>,
+    audio_calls: Vec<str>,
+    display_calls: Vec<str>,
+    led_calls: Vec<str>,
+    timer_calls: Vec<str>,
+    volume_calls: Vec<(str, i64)>,
+    refreshes: Vec<str>,
+    memory_changes: u64,
+    portraits: Vec<(str, str)>,
+    companion_updates: Vec<str>,
+    terminal_map: Map<str, str>,
+    hw_map: Map<str, HardwareInfo>,
+}
+
+priv fn test_tool_log_new() -> TestToolLog {
+    TestToolLog {
+        emits: [],
+        audio_calls: [],
+        display_calls: [],
+        led_calls: [],
+        timer_calls: [],
+        volume_calls: [],
+        refreshes: [],
+        memory_changes: 0u64,
+        portraits: [],
+        companion_updates: [],
+        terminal_map: Map.new(),
+        hw_map: Map.new(),
+    }
+}
+
+priv layer RecordingToolHost(move log: std.sync.Shared<std.sync.Mutex<TestToolLog>>): ToolHost {
+    fn on_emit(event: EmitEvent) fails { LlmError } {
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.emits.push(event.clone())
+        }
+    }
+    fn audio_metronome(companion_id: str, bpm: i64, beats: i64, duration_s: i64) -> str fails { LlmError } {
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.audio_calls.push("metronome:${companion_id}:${bpm}:${beats}:${duration_s}")
+        }
+        "{\"ok\":true,\"op\":\"metronome\",\"bpm\":${bpm}}"
+    }
+    fn audio_tune(companion_id: str, tempo: i64, style: str, notes: [TuneNote], title: Option<str>) -> str fails { LlmError } {
+        let t = title ?? ""
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.audio_calls.push("tune:${companion_id}:${tempo}:${style}:${notes.len()}:${t}")
+        }
+        "{\"ok\":true,\"op\":\"tune\",\"notes\":${notes.len()}}"
+    }
+    fn audio_ambient(companion_id: str, kind: str, duration_s: i64, sleep_dim: bool) -> str fails { LlmError } {
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.audio_calls.push("ambient:${companion_id}:${kind}:${duration_s}:${sleep_dim}")
+        }
+        "{\"ok\":true,\"op\":\"ambient\",\"kind\":\"${kind}\"}"
+    }
+    fn audio_stop(companion_id: str) -> str fails { LlmError } {
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.audio_calls.push("stop:${companion_id}")
+        }
+        "{\"ok\":true,\"op\":\"stop\"}"
+    }
+    fn display_card(companion_id: str, card: DisplayCard, duration_s: f64) -> str fails { LlmError } {
+        let dur_i = duration_s.to_i64()
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.display_calls.push("card:${companion_id}:${card.heading}:${dur_i}")
+        }
+        "{\"ok\":true,\"action\":\"card\"}"
+    }
+    fn display_canvas(companion_id: str, canvas: DisplayCanvas, duration_s: f64) -> str fails { LlmError } {
+        let dur_i = duration_s.to_i64()
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.display_calls.push("canvas:${companion_id}:${canvas.grid.len()}:${canvas.palette.len()}:${dur_i}")
+        }
+        "{\"ok\":true,\"action\":\"canvas\"}"
+    }
+    fn display_brightness(companion_id: str, level: i64) -> str fails { LlmError } {
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.display_calls.push("brightness:${companion_id}:${level}")
+        }
+        "{\"ok\":true,\"action\":\"brightness\",\"level\":${level}}"
+    }
+    fn display_clear(companion_id: str) -> str fails { LlmError } {
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.display_calls.push("clear:${companion_id}")
+        }
+        "{\"ok\":true,\"action\":\"clear\"}"
+    }
+    fn led_set(companion_id: str, cmd: LedCommand, duration_s: Option<f64>) -> str fails { LlmError } {
+        let d = match duration_s { .Some(v) => v.to_i64(), .None => -1i64 }
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.led_calls.push("led:${companion_id}:${cmd.mode}:${d}")
+        }
+        "{\"ok\":true,\"mode\":\"${cmd.mode}\"}"
+    }
+    fn timer_list(_companion_id: str) -> Option<str> fails { LlmError } {
+        .None
+    }
+    fn timer_set(companion_id: str, edit: TimerEdit) -> str fails { LlmError } {
+        let lbl = edit.label ?? "Timer"
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.timer_calls.push("set:${companion_id}:${lbl}")
+        }
+        "{\"id\":\"t-1\",\"label\":\"${lbl}\"}"
+    }
+    fn timer_update(id: str, companion_id: str, edit: TimerEdit) -> str fails { LlmError } {
+        let lbl = edit.label ?? ""
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.timer_calls.push("update:${companion_id}:${id}:${lbl}")
+        }
+        "{\"id\":\"${id}\",\"label\":\"${lbl}\"}"
+    }
+    fn timer_cancel(companion_id: str, id: Option<str>, all: bool) -> Vec<str> fails { LlmError } {
+        let target: str = match id {
+            .Some(v) => v.clone(),
+            .None => if all { "all" } else { "" },
+        }
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.timer_calls.push("cancel:${companion_id}:${target}")
+        }
+        if all { ["t-1", "t-2"] } else { [target] }
+    }
+    fn terminal_for_companion(companion_id: str) -> Option<str> {
+        std.sync.Shared.with_mutex<TestToolLog, Option<str>>(log) { mut st =>
+            st.terminal_map.lookup(companion_id)
+        }
+    }
+    fn hardware_info(terminal_id: str) -> Option<HardwareInfo> {
+        std.sync.Shared.with_mutex<TestToolLog, Option<HardwareInfo>>(log) { mut st =>
+            st.hw_map.lookup(terminal_id)
+        }
+    }
+    fn set_volume(terminal_id: str, volume: i64) -> bool {
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.volume_calls.push((terminal_id.clone(), volume))
+        }
+        true
+    }
+    fn refresh_companion(companion_id: str) {
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.refreshes.push(companion_id.clone())
+        }
+    }
+    fn on_memory_change() {
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.memory_changes += 1u64
+        }
+    }
+    fn request_portrait(companion_id: str, spec: PortraitSpec) fails { LlmError } {
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.portraits.push((companion_id.clone(), spec.prompt.clone()))
+        }
+    }
+    fn on_companion_updated(session_id: str, companion: lark_db.Companion) {
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.companion_updates.push("${session_id}:${companion.name}")
+        }
+    }
+}
+
+priv fn close_opt_library(move opt: Option<lark_library.Library>) needs { std.sys.Fs } {
+    match move opt {
+        .None => (),
+        .Some(l) => lark_library.Library.close(move l),
+    }
+}
+
+priv fn seed_test_db() -> lark_db.LarkDb needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
+    let db = lark_db.LarkDb.open_memory()?
+    errdefer lark_db.LarkDb.close(move db)
+    let _ = db.upsert_companion(lark_db.CompanionUpsert {
+        id: "pip",
+        name: "Pip",
+        configured: true,
+        personality: "Curious little red fox.",
+        voice: "juniper",
+        form: "red fox",
+        owner_name: "Maya Chen",
+    })?
+    let _ = db.upsert_companion(lark_db.CompanionUpsert {
+        id: "boba",
+        name: "Boba",
+        configured: true,
+        personality: "Sleepy owl.",
+        voice: "sterling",
+        form: "barn owl",
+        owner_name: "Leo Chen",
+    })?
+    let _ = db.upsert_terminal(lark_db.Terminal {
+        id: "term-pip-1",
+        kind: "esp-box-3",
+        companion_id: .Some("pip"),
+        ip: "192.168.1.50",
+        port: 8765i64,
+    })?
+    db
+}
+
+// ---- 1. model_spec unit & PBT tests -----------------------------------------
+
+test "model_spec parses formats and rejects invalid specs" {
+    let p = parse_model_spec(DEFAULT_PRIMARY)?
+    assert p.provider_id == "opencode-go"
+    assert p.id == "deepseek-v4.1-flash-fast"
+    assert p.variant == .Some("max")
+    assert format_model_spec(p) == DEFAULT_PRIMARY
+
+    let f = parse_model_spec(DEFAULT_FALLBACK)?
+    assert f.provider_id == "opencode-go"
+    assert f.id == "claude-haiku-5-5"
+    assert f.variant is .None
+    assert format_model_spec(f) == DEFAULT_FALLBACK
+
+    let d = parse_model_spec(DEFAULT_DEEP)?
+    assert d.provider_id == "google-ai-plan"
+    assert d.id == "gemini-4-hydrogen"
+    assert d.variant == .Some("high")
+    assert !same_model(p, f)
+    assert same_model(d, parse_model_spec(DEFAULT_DEEP)?)
+
+    let nested = parse_model_spec("openrouter/anthropic/claude-3.5#fast")?
+    assert nested.provider_id == "openrouter"
+    assert nested.id == "anthropic/claude-3.5"
+    assert nested.variant == .Some("fast")
+
+    let invalid: Vec<str> = [
+        "", "no-slash", "/leading-slash", "trailing/", "a/b#",
+        "a/b#c#d", "a#b/c", "a /b", "a/b c", "a/b#c d", "a/b\nc",
+    ]
+    for bad in invalid {
+        let res = try parse_model_spec(bad)
+        assert res.is_err()
+    }
+}
+
+test "model_spec round-trip property test with std.Tape" {
+    assert_tape_pbt(0x1a2b_3c4du64, 64u64) { mut t =>
+        let provider_id = draw_token_str(mut t, 14u64, false)
+        let id = draw_token_str(mut t, 20u64, true)
+        let has_var = t.bool()
+        let variant: Option<str> = if has_var { .Some(draw_token_str(mut t, 10u64, false)) } else { .None }
+        let orig = ModelRef { provider_id, id, variant }
+        let formatted = format_model_spec(orig)
+        match (try parse_model_spec(formatted)) {
+            .Ok(parsed) => same_model(orig, parsed) && format_model_spec(parsed) == formatted,
+            .Err(_) => false,
+        }
+    }
+}
+
+test "model_spec load save and reset on LarkDb" {
+    provide { std.sys.Host } {
+        let db = lark_db.LarkDb.open_memory()?
+        defer lark_db.LarkDb.close(move db)
+
+        let v0 = load_model_config(mut db, ModelPatch {})?
+        assert v0.primary == DEFAULT_PRIMARY
+        assert v0.fallback == DEFAULT_FALLBACK
+        assert v0.deep == DEFAULT_DEEP
+        assert v0.overrides.primary is .None
+
+        let v1 = save_model_patch(mut db, ModelPatch {
+            primary: .Some("openai/gpt-5#high"),
+            fallback: .Some("anthropic/claude-haiku-4"),
+        })?
+        assert v1.primary == "openai/gpt-5#high"
+        assert v1.fallback == "anthropic/claude-haiku-4"
+        assert v1.deep == DEFAULT_DEEP
+        assert v1.overrides.primary == .Some("openai/gpt-5#high")
+        assert v1.overrides.fallback == .Some("anthropic/claude-haiku-4")
+
+        // Atomic validation: invalid fallback must leave primary untouched.
+        let bad = try save_model_patch(mut db, ModelPatch {
+            primary: .Some("openai/gpt-6"),
+            fallback: .Some("bad-no-slash"),
+        })
+        assert bad.is_err()
+        let v_after_bad = load_model_config(mut db, ModelPatch {})?
+        assert v_after_bad.primary == "openai/gpt-5#high"
+
+        // Reset restores defaults and clears overrides.
+        let v_reset = save_model_patch(mut db, ModelPatch { reset: true })?
+        assert v_reset.primary == DEFAULT_PRIMARY
+        assert v_reset.fallback == DEFAULT_FALLBACK
+        assert v_reset.overrides.primary is .None
+        assert v_reset.overrides.fallback is .None
+    }
+}
+
+// ---- 2. agent markdown & strip_state unit & PBT tests -----------------------
+
+priv const SAMPLE_LARK_MD: str = """
+---
+description: Playful voice and screen companion
+mode: primary
+permissions:
+  - {action: "*", resource: "*", effect: deny}
+  - {action: websearch, resource: "*", effect: allow}
+  - {action: lark_*, resource: "*", effect: allow}
+  - {action: subagent, resource: "deep", effect: allow}
+---
+
+You're a Lark companion: playful, curious, child-led.
+Only final prose is spoken.
+"""
+
+test "parse_agent_markdown parses frontmatter permissions and body" {
+    let def = parse_agent_markdown(SAMPLE_LARK_MD)?
+    assert def.description == "Playful voice and screen companion"
+    assert def.mode == AgentMode.Primary
+    assert def.permissions.len() == 4u64
+    assert def.permissions[0] == AgentPermission { action: "*", resource: "*", effect: .Deny }
+    assert def.permissions[1] == AgentPermission { action: "websearch", resource: "*", effect: .Allow }
+    assert def.permissions[2] == AgentPermission { action: "lark_*", resource: "*", effect: .Allow }
+    assert def.permissions[3] == AgentPermission { action: "subagent", resource: "deep", effect: .Allow }
+    assert def.system.starts_with("You're a Lark companion:")
+
+    // CRLF and default description
+    let def_crlf = parse_agent_markdown("---\r\nmode: subagent\r\n---\r\nHelper body.")?
+    assert def_crlf.description == DEFAULT_AGENT_DESCRIPTION
+    assert def_crlf.mode == AgentMode.Subagent
+    assert def_crlf.system == "Helper body."
+
+    // Unterminated frontmatter and empty body fail
+    assert (try parse_agent_markdown("---\ndescription: oops\nno end")).is_err()
+    assert (try parse_agent_markdown("---\ndescription: ok\n---\n   ")).is_err()
+
+    let sys = build_companion_system_prompt(def.system, "Pip", "Maya", "Playful fox.")
+    assert sys.contains("Name: Pip")
+    assert sys.contains("Primary user: Maya")
+    assert sys.contains("Personality: Playful fox.")
+}
+
+test "strip_state removes state footers cleanly and is idempotent under std.Tape PBT" {
+    assert strip_state("Hello\n[state: now: Mon 9:00 AM · form: fox]") == "Hello"
+    assert strip_state("[state: a: 1]Hello\n[state: b: 2] world") == "Hello world"
+    assert strip_state("No state here.") == "No state here."
+    assert strip_state("Broken [state: unterminated") == "Broken [state: unterminated"
+
+    assert_tape_pbt(0x55aa_9911u64, 64u64) { mut t =>
+        let prefix = draw_token_str(mut t, 20u64, false)
+        let state_body = draw_token_str(mut t, 24u64, false)
+        let suffix = draw_token_str(mut t, 12u64, false)
+        let with_footer = "${prefix}\n[state: ${state_body}]"
+        let stripped = strip_state(with_footer)
+        let twice = strip_state(stripped)
+        let mid = strip_state("${prefix}\n[state: ${state_body}]${suffix}")
+        stripped == prefix && twice == stripped && mid == "${prefix}${suffix}" && !mid.contains("[state:")
+    }
+}
+
+// ---- 3. auth: bsqlite credential loading, auth.json, & endpoint resolution --
+
+test "auth loads credentials from bsqlite opencode.db and auth.json and resolves endpoints" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lark-llm-auth")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let db_path = std.path.join(tmp.path(), "opencode.db")
+        {
+            let oc_db = bsqlite.Database.open_rw(db_path)?
+            defer bsqlite.Database.close(move oc_db)
+            let _ = oc_db.exec("CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT NOT NULL, label TEXT, value TEXT NOT NULL, active INTEGER NOT NULL, time_created INTEGER NOT NULL)")?
+            let _ = oc_db.exec("INSERT INTO credential VALUES ('c1', 'opencode', 'Work', '{\"type\":\"oauth\",\"methodID\":\"device\",\"refresh\":\"ref-1\",\"access\":\"acc-oc-1\",\"expires\":9999999999999,\"metadata\":{\"orgID\":\"org-42\"}}', 1, 200)")?
+            let _ = oc_db.exec("INSERT INTO credential VALUES ('c2', 'opencode', 'Old', '{\"type\":\"key\",\"key\":\"stale-key\"}', 0, 300)")?
+            let _ = oc_db.exec("INSERT INTO credential VALUES ('c3', 'google-ai-plan', 'Google', '{\"type\":\"oauth\",\"methodID\":\"google\",\"refresh\":\"g-ref\",\"access\":\"g-acc\",\"expires\":9999999999999}', 1, 100)")?
+        }
+
+        let json_path = std.path.join(tmp.path(), "auth.json")
+        std.sys.write_text(json_path, "{\"openai\":{\"type\":\"api\",\"key\":\"sk-json-1\"},\"opencode\":{\"type\":\"key\",\"key\":\"should-not-override-db\"}}")?
+
+        let store = AuthStore.load_from_paths(.Some(db_path), .Some(json_path))
+        let oc_cred = store.get_credential("opencode-go")
+        assert oc_cred.is_some()
+        if oc_cred is .Some(c) {
+            assert c.value is .OAuth { access: "acc-oc-1", .. }
+        }
+        let oai_cred = store.get_credential("openai")
+        assert oai_cred.is_some()
+
+        // opencode-go DeepSeek -> OpenAI chat completions + x-opencode-org-id
+        let ep_go_ds = resolve_endpoint(parse_model_spec(DEFAULT_PRIMARY)?, oc_cred, .None, .None)?
+        assert ep_go_ds.url == "https://opencode.ai/zen/go/v1/chat/completions"
+        assert ep_go_ds.protocol == ProviderProtocol.OpenAiChat
+        assert ep_go_ds.bearer == .Some("acc-oc-1")
+        assert ep_go_ds.headers.contains(("x-opencode-org-id", "org-42"))
+
+        // opencode-go Claude -> Anthropic messages + x-opencode-org-id
+        let ep_go_cl = resolve_endpoint(parse_model_spec(DEFAULT_FALLBACK)?, oc_cred, .None, .None)?
+        assert ep_go_cl.url == "https://opencode.ai/zen/go/v1/messages"
+        assert ep_go_cl.protocol == ProviderProtocol.AnthropicMessages
+        assert ep_go_cl.headers.contains(("x-opencode-org-id", "org-42"))
+        assert ep_go_cl.headers.contains(("anthropic-version", "2023-06-01"))
+
+        // opencode Zen
+        let ep_zen = resolve_endpoint(parse_model_spec("opencode/gpt-5")?, oc_cred, .None, .None)?
+        assert ep_zen.url == "https://opencode.ai/zen/v1/chat/completions"
+
+        // google-ai-plan OAuth -> Gemini streamGenerateContent?alt=sse with Bearer
+        let g_cred = store.get_credential("google-ai-plan")
+        let ep_gem = resolve_endpoint(parse_model_spec(DEFAULT_DEEP)?, g_cred, .None, .None)?
+        assert ep_gem.url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse"
+        assert ep_gem.protocol == ProviderProtocol.GeminiStream
+        assert ep_gem.bearer == .Some("g-acc")
+
+        // Custom loopback override
+        let ov = ProviderOverride {
+            provider_id: "local",
+            base_url: "http://127.0.0.1:9999/v1/",
+            api_key: .Some("local-key"),
+        }
+        let ep_local = resolve_endpoint(parse_model_spec("local/test-model")?, .None, .Some(ov), .None)?
+        assert ep_local.url == "http://127.0.0.1:9999/v1/chat/completions"
+        assert ep_local.bearer == .Some("local-key")
+    }
+}
+
+// ---- 4. tools: resolve_memory_scope & all 7 native tools --------------------
+
+test "resolve_memory_scope matches all shared and personal aliases" {
+    let shared_aliases: Vec<str> = ["shared", "family", "household", "house", "all", "board", " FAMILY "]
+    for a in shared_aliases {
+        assert resolve_memory_scope(.Some(a.clone()), "Pip")? == "shared"
+    }
+    assert resolve_memory_scope(.None, "Pip")? == "companion:pip"
+    let personal_aliases: Vec<str> = ["", "mine", "self", "personal", "companion", "private", "pip", "PIP", "companion:pip"]
+    for a in personal_aliases {
+        assert resolve_memory_scope(.Some(a.clone()), "Pip")? == "companion:pip"
+    }
+    assert (try resolve_memory_scope(.Some("companion:boba"), "pip")).is_err()
+    assert (try resolve_memory_scope(.Some("neighbors"), "pip")).is_err()
+}
+
+test "all 7 native tools execute with validation, family board memory, library, and callbacks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = seed_test_db()?
+        defer lark_db.LarkDb.close(move db)
+
+        // Build a temp offline library simple.db for the library tool
+        let tmp = std.test.TempDir.with_prefix("lark-llm-lib")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let lib_db_path = std.path.join(tmp.path(), "simple.db")
+        {
+            let ldb = bsqlite.Database.open_rw(lib_db_path)?
+            defer bsqlite.Database.close(move ldb)
+            let _ = ldb.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+            let _ = ldb.exec("INSERT INTO meta VALUES ('built_at', '2026-01-01T00:00:00Z')")?
+            let _ = ldb.exec("CREATE TABLE pages (id INTEGER PRIMARY KEY, title TEXT NOT NULL, text TEXT NOT NULL)")?
+            let _ = ldb.exec("CREATE INDEX pages_title_nocase ON pages(title COLLATE NOCASE)")?
+            let _ = ldb.exec("CREATE VIRTUAL TABLE pages_fts USING fts5(title, text, content='pages', content_rowid='id', tokenize='porter unicode61')")?
+            let _ = ldb.exec("INSERT INTO pages (id, title, text) VALUES (1, 'Red fox', 'The red fox is the largest of the true foxes and lives across the Northern Hemisphere.')")?
+            let _ = ldb.exec("INSERT INTO pages_fts (rowid, title, text) VALUES (1, 'Red fox', 'The red fox is the largest of the true foxes and lives across the Northern Hemisphere.')")?
+        }
+        let library: Option<lark_library.Library> = .Some(lark_library.Library.open(tmp.path()))
+        defer close_opt_library(move library)
+
+        let gate = SpeculationGate.new()
+        defer SpeculationGate.close(move gate)
+
+        let log = std.sync.Shared.new_mutex<TestToolLog>(test_tool_log_new())
+        defer std.sync.Shared.release_mutex(move log)
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.terminal_map.insert("pip", "term-pip-1")
+            st.hw_map.insert("term-pip-1", HardwareInfo {
+                online: true,
+                capabilities_json: "{\"led\":true,\"display\":true}",
+                sensors_json: .Some("{\"temp_c\":22.5}"),
+            })
+        }
+
+        // Fixed UTC timestamp: 2026-11-28T16:35:00Z (Saturday)
+        // With tz_offset_secs = -18000 (EST) -> 2026-11-28T11:35:00 (11:35 AM)
+        let fixed_ts = std.time.parse_rfc3339("2026-11-28T16:35:00Z")?
+        let fixed_ms = fixed_ts.ns / 1_000_000i64
+        let ctx = ToolContext {
+            session_id: "sess-1",
+            companion_id: .Some("pip"),
+            now_ms: .Some(fixed_ms),
+            tz_offset_secs: .Some(-18000i32),
+            tz_name: .Some("America/New_York"),
+        }
+
+        let log_host = std.sync.Shared.share(log)
+        provide { RecordingToolHost(move log_host) } {
+            // 1. patch.memory: family board set -> append -> remove -> search -> delete
+            let r_set = execute_tool(
+                "lark_patch",
+                "{\"memory\":{\"scope\":\"family\",\"key\":\"groceries\",\"value\":[\"apples\"]}}",
+                ctx, mut db, mut library, gate, .None,
+            )?
+            assert r_set.ok && r_set.json.contains("\"scope\":\"shared\"") && r_set.json.contains("\"updated_by\":\"Pip\"")
+
+            let r_app = execute_tool(
+                "patch",
+                "{\"memory\":{\"op\":\"append\",\"scope\":\"board\",\"key\":\"groceries\",\"value\":\"milk\"}}",
+                ctx, mut db, mut library, gate, .None,
+            )?
+            assert r_app.json.contains("apples") && r_app.json.contains("milk") && r_app.json.contains("\"version\":2")
+
+            let r_rem = execute_tool(
+                "patch",
+                "{\"memory\":{\"op\":\"remove\",\"scope\":\"shared\",\"key\":\"groceries\",\"value\":\"APPLES\"}}",
+                ctx, mut db, mut library, gate, .None,
+            )?
+            assert r_rem.json.contains("\"removed\":1") && r_rem.json.contains("milk")
+
+            // 16 KiB UTF-8 memory cap enforced
+            let huge = std.text.repeat("x", 16_400u64)
+            let cap_res = try execute_tool(
+                "patch",
+                "{\"memory\":{\"scope\":\"mine\",\"key\":\"big\",\"value\":\"${huge}\"}}",
+                ctx, mut db, mut library, gate, .None,
+            )
+            assert cap_res.is_err()
+
+            // 2. state: clock, me, memory_query, terminals + hardware capabilities
+            let r_state = execute_tool(
+                "lark_state",
+                "{\"include\":[\"me\",\"terminals\",\"memory\",\"timers\"],\"memory_query\":\"milk\"}",
+                ctx, mut db, mut library, gate, .None,
+            )?
+            assert r_state.json.contains("\"local\":\"2026-11-28T11:35:00\"")
+            assert r_state.json.contains("\"weekday\":\"Saturday\"")
+            assert r_state.json.contains("\"time\":\"11:35 AM\"")
+            assert r_state.json.contains("\"timezone\":\"America/New_York\"")
+            assert r_state.json.contains("\"name\":\"Pip\"")
+            assert r_state.json.contains("\"groceries\"")
+            assert r_state.json.contains("\"temp_c\":22.5")
+
+            // Unknown field rejected strictly
+            assert (try execute_tool("state", "{\"bogus\":1}", ctx, mut db, mut library, gate, .None)).is_err()
+
+            // patch.companion + voice validation + portrait + terminal + timer
+            let r_comp = execute_tool(
+                "patch",
+                "{\"companion\":{\"voice\":\"zoey\",\"portrait\":{\"prompt\":\"pixel fox\",\"form\":\"snow fox\",\"style\":\"pixel\"}},\"terminal\":{\"volume\":70},\"timer\":{\"op\":\"set\",\"in_seconds\":60,\"label\":\"Tea\"}}",
+                ctx, mut db, mut library, gate, .None,
+            )?
+            assert r_comp.json.contains("\"queued\":true")
+            assert r_comp.json.contains("\"form\":\"snow fox\"")
+            assert r_comp.json.contains("\"volume\":70")
+            assert r_comp.json.contains("\"label\":\"Tea\"")
+            assert (try execute_tool("patch", "{\"companion\":{\"voice\":\"nonexistent-voice\"}}", ctx, mut db, mut library, gate, .None)).is_err()
+
+            // 3. library: search, read, stats
+            let r_lib_s = execute_tool(
+                "lark_library",
+                "{\"op\":\"search\",\"query\":\"red fox\",\"source\":\"simple\"}",
+                ctx, mut db, mut library, gate, .None,
+            )?
+            assert r_lib_s.json.contains("Red fox")
+            let r_lib_r = execute_tool(
+                "library",
+                "{\"op\":\"read\",\"source\":\"simple\",\"ref\":\"Red fox\"}",
+                ctx, mut db, mut library, gate, .None,
+            )?
+            assert r_lib_r.json.contains("Northern Hemisphere")
+            let r_lib_st = execute_tool(
+                "library",
+                "{\"op\":\"stats\"}",
+                ctx, mut db, mut library, gate, .None,
+            )?
+            assert r_lib_st.json.contains("\"available\":true")
+
+            // 4. emit: resolve by owner first name ("Leo" -> "boba") and "all"
+            let r_emit = execute_tool(
+                "emit",
+                "{\"to\":\"Leo\",\"say\":\"Dinner is ready!\"}",
+                ctx, mut db, mut library, gate, .None,
+            )?
+            assert r_emit.json.contains("\"to\":\"boba\"")
+            let r_emit_all = execute_tool(
+                "lark_emit",
+                "{\"to\":\"everyone\",\"say\":\"Movie time!\"}",
+                ctx, mut db, mut library, gate, .None,
+            )?
+            assert r_emit_all.json.contains("\"to\":\"all\"")
+
+            // 5. audio: metronome, tune, ambient, stop + strict validation
+            let r_met = execute_tool("audio", "{\"op\":\"metronome\",\"bpm\":120,\"beats\":4}", ctx, mut db, mut library, gate, .None)?
+            assert r_met.json.contains("\"bpm\":120")
+            let r_tune = execute_tool("audio", "{\"op\":\"tune\",\"style\":\"chime\",\"notes\":[{\"note\":\"C4\",\"beats\":1},{\"note\":\"F#4\",\"beats\":0.5},{\"note\":\"R\",\"beats\":0.5}]}", ctx, mut db, mut library, gate, .None)?
+            assert r_tune.json.contains("\"notes\":3")
+            assert (try execute_tool("audio", "{\"op\":\"tune\",\"notes\":[{\"note\":\"Z9\",\"beats\":1}]}", ctx, mut db, mut library, gate, .None)).is_err()
+            assert (try execute_tool("audio", "{\"op\":\"stop\",\"bpm\":120}", ctx, mut db, mut library, gate, .None)).is_err()
+            let r_amb = execute_tool("audio", "{\"op\":\"ambient\",\"kind\":\"rain\",\"duration_s\":60,\"sleep_dim\":true}", ctx, mut db, mut library, gate, .None)?
+            assert r_amb.json.contains("\"kind\":\"rain\"")
+
+            // 6. display: card, canvas + hex palette validation, brightness, clear
+            let r_card = execute_tool("display", "{\"action\":\"card\",\"heading\":\"Timer\",\"accent\":\"mint\",\"progress\":50}", ctx, mut db, mut library, gate, .None)?
+            assert r_card.json.contains("\"action\":\"card\"")
+            let r_canv = execute_tool("display", "{\"action\":\"canvas\",\"grid\":[\".#.\",\"###\"],\"palette\":{\"#\":\"#ff8800\"}}", ctx, mut db, mut library, gate, .None)?
+            assert r_canv.json.contains("\"action\":\"canvas\"")
+            assert (try execute_tool("display", "{\"action\":\"canvas\",\"grid\":[\"#\"],\"palette\":{\"#\":\"not-hex\"}}", ctx, mut db, mut library, gate, .None)).is_err()
+            let r_br = execute_tool("display", "{\"action\":\"brightness\",\"level\":80}", ctx, mut db, mut library, gate, .None)?
+            assert r_br.json.contains("\"level\":80")
+            let r_cl = execute_tool("display", "{\"action\":\"clear\"}", ctx, mut db, mut library, gate, .None)?
+            assert r_cl.json.contains("\"action\":\"clear\"")
+
+            // 7. led
+            let r_led = execute_tool("led", "{\"mode\":\"pulse\",\"r\":10,\"g\":200,\"b\":120,\"period_ms\":1500,\"duration_s\":10}", ctx, mut db, mut library, gate, .None)?
+            assert r_led.json.contains("\"mode\":\"pulse\"")
+            assert (try execute_tool("led", "{\"mode\":\"strobe\"}", ctx, mut db, mut library, gate, .None)).is_err()
+        }
+
+        // Verify recorded callbacks
+        let (mem_changes, emit_cnt, audio_cnt, disp_cnt, led_cnt, port_cnt) = std.sync.Shared.with_mutex<TestToolLog, (u64, u64, u64, u64, u64, u64)>(log) { mut st =>
+            (st.memory_changes, st.emits.len(), st.audio_calls.len(), st.display_calls.len(), st.led_calls.len(), st.portraits.len())
+        }
+        assert mem_changes == 3u64
+        assert emit_cnt == 2u64
+        assert audio_cnt == 3u64
+        assert disp_cnt == 4u64
+        assert led_cnt == 1u64
+        assert port_cnt == 1u64
+
+        // Tool schema emitters produce valid JSON containing all 7 tools
+        let oai_s = std.json.Value.parse(tool_schemas_openai_json())?
+        let ant_s = std.json.Value.parse(tool_schemas_anthropic_json())?
+        let gem_s = std.json.Value.parse(tool_schemas_gemini_json())?
+        assert oai_s.is_array() && oai_s.len() == 7u64
+        assert ant_s.is_array() && ant_s.len() == 7u64
+        assert gem_s.is_array() && gem_s.len() == 1u64
+    }
+}
+
+// ---- 5. SpeculationGate concurrency tests -----------------------------------
+
+priv fn spec_worker_mutate_promote(
+    move g: SpeculationGate,
+    move entered: std.sync.Shared<std.sync.Atomic<bool>>,
+    move done: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.tasks.Tasks } {
+    defer SpeculationGate.release(move g)
+    defer std.sync.Shared.release_atomic(move entered)
+    defer std.sync.Shared.release_atomic(move done)
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(entered) { a =>
+        a.store(true, std.sync.Ordering.Release)
+    }
+    let ok = match (try g.gate_mutating("spec-sess-1", .None)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(done) { a =>
+        a.store(true, std.sync.Ordering.Release)
+    }
+    ok
+}
+
+priv fn spec_worker_mutate_abort(
+    move g: SpeculationGate,
+    move entered: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.tasks.Tasks } {
+    defer SpeculationGate.release(move g)
+    defer std.sync.Shared.release_atomic(move entered)
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(entered) { a =>
+        a.store(true, std.sync.Ordering.Release)
+    }
+    match (try g.gate_mutating("spec-sess-2", .None)) {
+        .Ok(_) => false,
+        .Err(LlmError.SpeculationAborted { .. }) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn atomic_load_bool(a: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(a) { x => x.load(std.sync.Ordering.Acquire) }
+}
+
+test "SpeculationGate allows read-only tools immediately and blocks mutating tools until promote or abort" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = seed_test_db()?
+        defer lark_db.LarkDb.close(move db)
+        let library: Option<lark_library.Library> = .None
+        defer close_opt_library(move library)
+        let gate = SpeculationGate.new()
+        defer SpeculationGate.close(move gate)
+
+        // 1. Read-only `state` executes immediately while speculation is pending.
+        let tok1 = gate.begin("spec-sess-1")?
+        let ctx1 = ToolContext { session_id: "spec-sess-1", companion_id: .Some("pip") }
+        provide { ToolHost.Unwired } {
+            let st_res = execute_tool("state", "{\"include\":[\"me\"]}", ctx1, mut db, mut library, gate, .None)?
+            assert st_res.ok && st_res.json.contains("\"name\":\"Pip\"")
+        }
+
+        // 2. Mutating waiter parks on WaitFlag until promote().
+        let entered1 = std.sync.Shared.new_atomic(false)
+        let done1 = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move entered1)
+        defer std.sync.Shared.release_atomic(move done1)
+
+        let promote_ok = scope {
+            let task = fork {
+                let g_child = gate.share()
+                let e_child = std.sync.Shared.share(entered1)
+                let d_child = std.sync.Shared.share(done1)
+                spec_worker_mutate_promote(move g_child, move e_child, move d_child)
+            }
+            while !atomic_load_bool(entered1) {
+                std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000i64 })
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 15_000_000i64 })
+            // Still blocked while pending!
+            assert !atomic_load_bool(done1)
+            gate.promote(tok1)
+            task.join_ok()
+        }
+        assert promote_ok
+        assert atomic_load_bool(done1)
+
+        // 3. Mutating waiter fails immediately with SpeculationAborted on abort().
+        let tok2 = gate.begin("spec-sess-2")?
+        let entered2 = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move entered2)
+
+        let abort_ok = scope {
+            let task = fork {
+                let g_child = gate.share()
+                let e_child = std.sync.Shared.share(entered2)
+                spec_worker_mutate_abort(move g_child, move e_child)
+            }
+            while !atomic_load_bool(entered2) {
+                std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000i64 })
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+            gate.abort(tok2, "superseded")
+            task.join_ok()
+        }
+        assert abort_ok
+
+        // Late mutating tool arriving after abort() but before release_token() STILL fails!
+        let late = try gate.gate_mutating("spec-sess-2", .None)
+        assert late is .Err(LlmError.SpeculationAborted { .. })
+        gate.release_token(tok2)
+        // After release_token(), session is clear again.
+        gate.gate_mutating("spec-sess-2", .None)?
+    }
+}
+
+// ---- 6. SSE accumulator unit tests (OpenAI, Anthropic, Gemini) --------------
+
+test "SSE accumulators parse streaming text and fragmented tool calls across all 3 protocols" {
+    // OpenAI
+    let oai = OpenAiSseAcc.new()
+    let oai_deltas: Vec<str> = []
+    oai.feed_event(http.SseEvent { data: "{\"choices\":[{\"delta\":{\"content\":\"Hi \"}}]}" }) { d => oai_deltas.push(d.clone()) }
+    oai.feed_event(http.SseEvent { data: "{\"choices\":[{\"delta\":{\"content\":\"there!\"}}]}" }) { d => oai_deltas.push(d.clone()) }
+    oai.feed_event(http.SseEvent { data: "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_abc\",\"function\":{\"name\":\"lark_state\",\"arguments\":\"{\\\"incl\"}}]}}]}" }) { d => oai_deltas.push(d.clone()) }
+    oai.feed_event(http.SseEvent { data: "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"ude\\\":[\\\"me\\\"]}\"}}]}}]}" }) { d => oai_deltas.push(d.clone()) }
+    oai.feed_event(http.SseEvent { data: "[DONE]" }) { d => oai_deltas.push(d.clone()) }
+    assert oai.done && oai.text == "Hi there!" && oai_deltas.len() == 2u64
+    assert oai.tool_calls.len() == 1u64
+    assert oai.tool_calls[0].id == "call_abc"
+    assert oai.tool_calls[0].name == "lark_state"
+    assert oai.tool_calls[0].arguments_json == "{\"include\":[\"me\"]}"
+
+    // Anthropic
+    let ant = AnthropicSseAcc.new()
+    let ant_deltas: Vec<str> = []
+    ant.feed_event(http.SseEvent { event: "content_block_start", data: "{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}" }) { d => ant_deltas.push(d.clone()) }
+    ant.feed_event(http.SseEvent { event: "content_block_delta", data: "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Let me check.\"}}" }) { d => ant_deltas.push(d.clone()) }
+    ant.feed_event(http.SseEvent { event: "content_block_start", data: "{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"lark_emit\",\"input\":{}}}" }) { d => ant_deltas.push(d.clone()) }
+    ant.feed_event(http.SseEvent { event: "content_block_delta", data: "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"say\\\":\"}}" }) { d => ant_deltas.push(d.clone()) }
+    ant.feed_event(http.SseEvent { event: "content_block_delta", data: "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"boo\\\"}\"}}" }) { d => ant_deltas.push(d.clone()) }
+    ant.feed_event(http.SseEvent { event: "content_block_stop", data: "{\"type\":\"content_block_stop\"}" }) { d => ant_deltas.push(d.clone()) }
+    ant.feed_event(http.SseEvent { event: "message_stop", data: "{\"type\":\"message_stop\"}" }) { d => ant_deltas.push(d.clone()) }
+    assert ant.done && ant.text == "Let me check." && ant_deltas.len() == 1u64
+    assert ant.tool_calls.len() == 1u64
+    assert ant.tool_calls[0].id == "toolu_1"
+    assert ant.tool_calls[0].name == "lark_emit"
+    assert ant.tool_calls[0].arguments_json == "{\"say\":\"boo\"}"
+
+    // Gemini
+    let gem = GeminiSseAcc.new()
+    let gem_deltas: Vec<str> = []
+    gem.feed_event(http.SseEvent { data: "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello \"},{\"functionCall\":{\"name\":\"lark_state\",\"args\":{\"include\":[\"memory\"]}}}]}}]}" }) { d => gem_deltas.push(d.clone()) }
+    gem.feed_event(http.SseEvent { data: "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Pip!\"}]}}]}" }) { d => gem_deltas.push(d.clone()) }
+    assert gem.text == "Hello Pip!" && gem_deltas.len() == 2u64
+    assert gem.tool_calls.len() == 1u64
+    assert gem.tool_calls[0].name == "lark_state"
+    assert gem.tool_calls[0].arguments_json.contains("memory")
+}
+
+// ---- 7. Real loopback mock HTTP/SSE server & Brain end-to-end tests ---------
+
+priv fn read_http_request_raw(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    let header_end: Option<u64> = .None
+    let content_len: u64 = 0u64
+    for _ in 0u64..128u64 {
+        let got = match (try std.sys.Net.recv(fd, mut rx)) {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        if got == 0u64 { break }
+        if header_end.is_none() {
+            let text = std.text.from_utf8_lossy(rx.view_of())
+            if (try text.find("\r\n\r\n")).ok() is .Some(pos) {
+                header_end = .Some(pos + 4u64)
+                let head_v: view str = text[0u64..pos]
+                for line in head_v.to_owned().split("\r\n") {
+                    let low = std.text.lower(line)
+                    if low.starts_with("content-length:") {
+                        let vv: view str = line[15u64..line.len()]
+                        content_len = (try std.num.parse_u64(vv.to_owned().trim())).ok() ?? 0u64
+                    }
+                }
+            }
+        }
+        if header_end is .Some(he) && rx.len() >= he + content_len {
+            break
+        }
+    }
+    std.text.from_utf8_lossy(rx.view_of())
+}
+
+priv fn split_http_body(raw: str) -> str {
+    match (try raw.find("\r\n\r\n")) {
+        .Ok(pos) => {
+            let v: view str = raw[(pos + 4u64)..raw.len()]
+            v.to_owned()
+        }
+        .Err(_) => "",
+    }
+}
+
+priv fn push_sse_chunk(mut out: std.bytes.Bytes, data: str) {
+    let ev = http.format_sse_event(.None, .None, data, .None)
+    http.encode_chunk(mut out, ev)
+}
+
+priv fn send_sse_response(fd: std.os.Fd, events: [str]) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+    for i in 0u64..events.len() {
+        push_sse_chunk(mut out, events[i])
+    }
+    http.encode_final_chunk(mut out)
+    let _ = try std.sys.Net.send(fd, out.view_of())
+}
+
+priv fn send_json_response(fd: std.os.Fd, status_line: str, body: str) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ")
+    out.push_str(status_line)
+    out.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    out.push_str(body)
+    let _ = try std.sys.Net.send(fd, out.view_of())
+}
+
+priv struct MockServerRecord {
+    bodies: Vec<str>,
+}
+
+priv fn run_mock_sse_server(
+    max_requests: u64,
+    move port_out: std.sync.Shared<std.sync.Atomic<u64>>,
+    move ready: std.sync.Shared<std.sync.WaitFlag>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    move rec: std.sync.Shared<std.sync.Mutex<MockServerRecord>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    defer std.sync.Shared.release_atomic(move port_out)
+    defer std.sync.Shared.release(move ready)
+    defer std.sync.Shared.release_atomic(move stop)
+    defer std.sync.Shared.release_mutex(move rec)
+
+    let listener = match (try http.listen_on(http.LOOPBACK, 0u16)) {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            std.sync.Shared.with<std.sync.WaitFlag, ()>(ready) { f => f.notify_all() }
+            return
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let bound_port = (try std.sys.Net.local_port(listener)).ok() ?? 0u16
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(port_out) { a =>
+        a.store(bound_port.to_u64(), std.sync.Ordering.Release)
+    }
+    std.sync.Shared.with<std.sync.WaitFlag, ()>(ready) { f => f.notify_all() }
+
+    let parked: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    defer Vec.drain_with(move parked) { move fd => std.sys.Net.close_quiet(move fd) }
+
+    let handled: u64 = 0u64
+    while handled < max_requests {
+        if atomic_load_bool(stop) { break }
+        let acc_res = try std.sys.Net.accept(listener)
+        let client_fd = match acc_res {
+            .Ok(fd) => fd,
+            .Err(std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. }) => {
+                std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+                continue
+            }
+            .Err(_) => break,
+        }
+        handled += 1u64
+        let raw_req = read_http_request_raw(client_fd)
+        let body = split_http_body(raw_req)
+        std.sync.Shared.with_mutex<MockServerRecord, ()>(rec) { mut st =>
+            st.bodies.push(body.clone())
+        }
+
+        if raw_req.starts_with("POST /oauth/token") {
+            send_json_response(
+                client_fd,
+                "200 OK",
+                "{\"access_token\":\"refreshed-tok-99\",\"refresh_token\":\"ref-99\",\"expires_in\":7200}",
+            )
+            std.sys.Net.close_quiet(move client_fd)
+            continue
+        }
+
+        // Stall scenario: hold the primary socket open without answering so the client
+        // hits stall_ms while the server immediately remains free to accept the fallback!
+        if body.contains("\"model\":\"slow-primary\"") {
+            Vec.push_linear(mut parked, move client_fd)
+            continue
+        }
+
+        if body.contains("\"model\":\"fast-fallback\"") {
+            let evs: Vec<str> = [
+                "{\"choices\":[{\"delta\":{\"content\":\"Fallback \"}}]}",
+                "{\"choices\":[{\"delta\":{\"content\":\"answered!\"}}]}",
+                "[DONE]",
+            ]
+            send_sse_response(client_fd, evs.view_of())
+            std.sys.Net.close_quiet(move client_fd)
+            continue
+        }
+
+        // Multi-step tool call scenario:
+        // Step 1: stream "Checking " + "now." and invoke lark_state({"include":["me"]}).
+        // Step 2 (once role:"tool" with "Pip" is in body): stream "Your name is " + "Pip.".
+        if body.contains("\"role\":\"tool\"") && body.contains("Pip") {
+            let evs: Vec<str> = [
+                "{\"choices\":[{\"delta\":{\"content\":\"Your name is \"}}]}",
+                "{\"choices\":[{\"delta\":{\"content\":\"Pip.\"}}]}",
+                "[DONE]",
+            ]
+            send_sse_response(client_fd, evs.view_of())
+            std.sys.Net.close_quiet(move client_fd)
+            continue
+        }
+
+        if body.contains("Who am I") {
+            let evs: Vec<str> = [
+                "{\"choices\":[{\"delta\":{\"content\":\"Checking \"}}]}",
+                "{\"choices\":[{\"delta\":{\"content\":\"now.\"}}]}",
+                "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"function\":{\"name\":\"lark_state\",\"arguments\":\"{\\\"in\"}}]}}]}",
+                "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"clude\\\":[\\\"me\\\"]}\"}}]}}]}",
+                "[DONE]",
+            ]
+            send_sse_response(client_fd, evs.view_of())
+            std.sys.Net.close_quiet(move client_fd)
+            continue
+        }
+
+        let evs: Vec<str> = [
+            "{\"choices\":[{\"delta\":{\"content\":\"Hello back!\"}}]}",
+            "[DONE]",
+        ]
+        send_sse_response(client_fd, evs.view_of())
+        std.sys.Net.close_quiet(move client_fd)
+    }
+}
+
+test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, step-gap, stall failover, strip_state, and OAuth refresh" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port_cell = std.sync.Shared.new_atomic(0u64)
+        let ready_flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let stop_flag = std.sync.Shared.new_atomic(false)
+        let rec = std.sync.Shared.new_mutex<MockServerRecord>(MockServerRecord { bodies: [] })
+        defer std.sync.Shared.release_atomic(move port_cell)
+        defer std.sync.Shared.release(move ready_flag)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+        defer std.sync.Shared.release_mutex(move rec)
+
+        // Expected requests:
+        // 1-2: tool call step 1 + step 2
+        // 3-4: stall primary + fallback
+        // 5-6: two-turn strip_state check
+        // 7: OAuth refresh via ClientFetch
+        let total_requests: u64 = 7u64
+
+        let client_err: Option<LlmError> = scope {
+            let server_task = fork {
+                let p_srv = std.sync.Shared.share(port_cell)
+                let r_srv = std.sync.Shared.share(ready_flag)
+                let s_srv = std.sync.Shared.share(stop_flag)
+                let rec_srv = std.sync.Shared.share(rec)
+                run_mock_sse_server(total_requests, move p_srv, move r_srv, move s_srv, move rec_srv)
+            }
+            let _ = std.sync.Shared.with<std.sync.WaitFlag, bool>(ready_flag) { f =>
+                f.wait_timeout(5_000_000_000u64)
+            }
+            let port = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(port_cell) { a =>
+                a.load(std.sync.Ordering.Acquire)
+            }
+            assert port > 0u64
+            let base_url = "http://127.0.0.1:${port}/v1"
+
+            let run_res: Result<(), LlmError> = try {
+                let db = match (try seed_test_db()) {
+                    .Ok(d) => d,
+                    .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+                }
+                defer lark_db.LarkDb.close(move db)
+                let library: Option<lark_library.Library> = .None
+                defer close_opt_library(move library)
+
+                let auth = AuthStore.new()
+                auth.add_override(ProviderOverride {
+                    provider_id: "mock",
+                    base_url: base_url.clone(),
+                    api_key: .Some("test-token"),
+                    protocol: .OpenAiChat,
+                })
+
+                let gate = SpeculationGate.new()
+                let brain = Brain.from_agent_markdown(
+                    SAMPLE_LARK_MD,
+                    auth,
+                    move gate,
+                    ModelPatch {
+                        primary: .Some("mock/tool-model"),
+                        fallback: .Some("mock/fast-fallback"),
+                    },
+                    150u64,
+                )?
+                defer Brain.close(move brain)
+
+                provide { ToolHost.Unwired } {
+                    // --- Scenario 1: Streaming + lark_state tool round-trip + step-gap spacing ---
+                    let deltas1: Vec<str> = []
+                    let r1 = brain.run_turn(
+                        TurnInput {
+                            companion_id: "pip",
+                            text: "Who am I?",
+                            now_ms: .Some(1_795_797_300_000i64),
+                        },
+                        mut db,
+                        mut library,
+                        .None,
+                    ) { d => deltas1.push(d.clone()) }?
+
+                    assert r1.steps == 2u64
+                    assert !r1.failed_over
+                    // Step boundary space prevents "now.Your" -> "now. Your"!
+                    assert r1.text == "Checking now. Your name is Pip."
+                    assert deltas1.len() == 4u64
+                    assert deltas1[0] == "Checking "
+                    assert deltas1[1] == "now."
+                    assert deltas1[2] == " Your name is "
+                    assert deltas1[3] == "Pip."
+
+                    // --- Scenario 2: Stall timeout failover without duplicating user turn ---
+                    brain.reset_session(mut db, "pip")?
+                    let deltas2: Vec<str> = []
+                    let r2 = brain.run_turn(
+                        TurnInput {
+                            companion_id: "pip",
+                            text: "Tell me a joke",
+                            model_override: .Some(parse_model_spec("mock/slow-primary")?),
+                        },
+                        mut db,
+                        mut library,
+                        .None,
+                    ) { d => deltas2.push(d.clone()) }?
+
+                    assert r2.failed_over
+                    assert r2.model.id == "fast-fallback"
+                    assert r2.text == "Fallback answered!"
+                    assert deltas2.len() == 2u64
+
+                    // Verify user turn appears exactly once in session history (never duplicated!)
+                    let hist2 = brain.session_history(r2.session_id)
+                    let user_count: u64 = 0u64
+                    for m in hist2 {
+                        if m is .User { text } && text == "Tell me a joke" {
+                            user_count += 1u64
+                        }
+                    }
+                    assert user_count == 1u64
+
+                    // --- Scenario 3: strip_state strips historical turn footer on Turn 2 ---
+                    brain.reset_session(mut db, "boba")?
+                    let _ = brain.run_turn(
+                        TurnInput {
+                            companion_id: "boba",
+                            text: "First turn\n[state: now: Mon 9:00 AM · form: old-owl]",
+                        },
+                        mut db,
+                        mut library,
+                        .None,
+                    ) { _ => () }?
+                    let _ = brain.run_turn(
+                        TurnInput {
+                            companion_id: "boba",
+                            text: "Second turn\n[state: now: Mon 9:05 AM · form: barn-owl]",
+                        },
+                        mut db,
+                        mut library,
+                        .None,
+                    ) { _ => () }?
+
+                    // --- Scenario 4: OAuth token refresh over http.ClientFetch ---
+                    let oauth_store = AuthStore.new()
+                    oauth_store.allow_http_private = true
+                    oauth_store.put_credential(StoredCredential {
+                        integration_id: "opencode",
+                        label: "TestOAuth",
+                        value: StoredCredentialValue.OAuth {
+                            method_id: "device",
+                            refresh: "old-ref",
+                            access: "expired-tok",
+                            expires: 1000i64,
+                            metadata_json: "{\"token_url\":\"http://127.0.0.1:${port}/oauth/token\"}",
+                        },
+                    })
+                    let fresh = oauth_store.resolve_fresh_credential_fetch("opencode-go", 5000i64)?
+                    assert fresh.is_some()
+                    if fresh is .Some(c) {
+                        assert c.value is .OAuth { access: "refreshed-tok-99", refresh: "ref-99", .. }
+                    }
+                }
+            }
+
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop_flag) { a =>
+                a.store(true, std.sync.Ordering.Release)
+            }
+            server_task.join_ok()
+            match run_res {
+                .Ok(_) => .None,
+                .Err(err) => .Some(err),
+            }
+        }
+        assert client_err is .None
+
+        // Verify server saw Turn 2 with Turn 1's [state: old-owl] stripped and live [state: barn-owl] kept!
+        let bodies = std.sync.Shared.with_mutex<MockServerRecord, Vec<str>>(rec) { mut st =>
+            st.bodies.clone()
+        }
+        assert bodies.len() == 7u64
+        // Request 4 (index 3) is fallback: user prompt must appear once.
+        assert bodies[3].split("Tell me a joke").len() == 2u64
+        // Request 6 (index 5) is Boba's Turn 2: old-owl stripped, barn-owl kept.
+        assert !bodies[5].contains("old-owl")
+        assert bodies[5].contains("barn-owl")
+        assert bodies[5].contains("First turn")
+    }
+}

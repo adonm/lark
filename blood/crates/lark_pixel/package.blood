@@ -1,0 +1,8 @@
+Package {
+    name: "lark_pixel"
+    caps: []
+    deps: [
+        Dep { name: "lark_proto", source: .Path { path: "../lark_proto" }, caps: [] }
+        Dep { name: "image", source: .Blood, caps: [] }
+    ]
+}

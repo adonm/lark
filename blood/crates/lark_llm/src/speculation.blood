@@ -1,0 +1,349 @@
+namespace lark_llm
+
+priv const SPEC_PENDING: u32 = 0u32
+priv const SPEC_PROMOTED: u32 = 1u32
+priv const SPEC_ABORTED: u32 = 2u32
+priv const SPEC_CANCEL_SLICE_NS: u64 = 20_000_000u64
+
+/// Opaque token identifying one speculative turn registered on a `SpeculationGate`.
+@derive(std.Eq, std.Show)
+pub struct SpecToken {
+    pub id: u64,
+    pub session_id: str,
+}
+
+priv struct SpecSlot {
+    id: u64,
+    session_id: str,
+    status: std.sync.Atomic<u32>,
+    flag: std.sync.WaitFlag,
+}
+
+priv linear struct SpecEntry {
+    slot: std.sync.Shared<SpecSlot>,
+    abort_reason: str,
+}
+
+priv struct SpecGateState {
+    next_id: u64,
+    entries: Vec<SpecEntry>,
+}
+
+/// Barrier that lets read-only tools (`state`, `library`) run immediately during a
+/// speculative turn while parking mutating tools (`patch`, `emit`, `audio`, `display`, `led`)
+/// on a `std.sync.WaitFlag` until promoted or aborted.
+///
+/// Structurally non-`Discard` via `std.sync.Shared`: clone with `SpeculationGate.share`
+/// and release every handle with `SpeculationGate.release` or `SpeculationGate.close`.
+pub struct SpeculationGate {
+    priv state: std.sync.Shared<std.sync.Mutex<SpecGateState>>,
+}
+
+priv fn spec_entry_drop(move entry: SpecEntry) {
+    let SpecEntry { slot, .. } = move entry
+    std.sync.Shared.release(move slot)
+}
+
+priv fn spec_state_drop(move st: SpecGateState) {
+    let SpecGateState { entries, .. } = move st
+    Vec.drain_with(move entries) { move entry => spec_entry_drop(move entry) }
+}
+
+priv fn spec_slot_status(slot: std.sync.Shared<SpecSlot>) -> u32 {
+    std.sync.Shared.with<SpecSlot, u32>(slot) { s => s.status.load(std.sync.Ordering.Acquire) }
+}
+
+priv fn spec_slot_notify(slot: std.sync.Shared<SpecSlot>) {
+    std.sync.Shared.with<SpecSlot, ()>(slot) { s => s.flag.notify_all() }
+}
+
+priv fn spec_slot_transition(slot: std.sync.Shared<SpecSlot>, next_state: u32) {
+    std.sync.Shared.with<SpecSlot, ()>(slot) { s =>
+        let _ = s.status.compare_exchange(SPEC_PENDING, next_state, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        s.flag.notify_all()
+    }
+}
+
+priv fn spec_slot_wait(slot: std.sync.Shared<SpecSlot>, timeout_ns: Option<u64>) -> bool {
+    std.sync.Shared.with<SpecSlot, bool>(slot) { s => s.flag.wait_cancel(timeout_ns) }
+}
+
+priv fn spec_slot_wait_timeout(slot: std.sync.Shared<SpecSlot>, timeout_ns: u64) -> bool {
+    std.sync.Shared.with<SpecSlot, bool>(slot) { s => s.flag.wait_timeout(timeout_ns) }
+}
+
+priv fn spec_slot_id(slot: std.sync.Shared<SpecSlot>) -> u64 {
+    std.sync.Shared.with<SpecSlot, u64>(slot) { s => s.id }
+}
+
+priv fn spec_slot_session(slot: std.sync.Shared<SpecSlot>) -> str {
+    std.sync.Shared.with<SpecSlot, str>(slot) { s => s.session_id.clone() }
+}
+
+/// Creates a new `SpeculationGate`.
+pub fn SpeculationGate.new() -> SpeculationGate {
+    let st = SpecGateState {
+        next_id: 1u64,
+        entries: Vec.new_linear<SpecEntry>(),
+    }
+    SpeculationGate {
+        state: std.sync.Shared.new_mutex<SpecGateState>(move st),
+    }
+}
+
+/// Clones a shared handle to the same underlying gate for concurrent tasks.
+pub fn SpeculationGate.share(gate: SpeculationGate) -> SpeculationGate {
+    SpeculationGate {
+        state: std.sync.Shared.share(gate.state),
+    }
+}
+
+/// Releases this handle without aborting active speculations held by siblings.
+pub fn SpeculationGate.release(move gate: SpeculationGate) {
+    let SpeculationGate { state } = move gate
+    std.sync.Shared.release_mutex_with(move state) { move st => spec_state_drop(move st) }
+}
+
+/// Aborts all active speculations on this gate and wakes every parked mutating tool.
+pub fn SpeculationGate.close_all(gate: SpeculationGate) {
+    let to_notify = std.sync.Shared.with_mutex<SpecGateState, Vec<std.sync.Shared<SpecSlot>>>(gate.state) { mut st =>
+        let notify: Vec<std.sync.Shared<SpecSlot>> = Vec.new_linear<std.sync.Shared<SpecSlot>>()
+        let drained = std.mem.replace(mut st.entries, Vec.new_linear<SpecEntry>())
+        Vec.drain_with(move drained) { move entry =>
+            let SpecEntry { slot, .. } = move entry
+            Vec.push_linear(mut notify, move slot)
+        }
+        notify
+    }
+    Vec.drain_with(move to_notify) { move slot =>
+        spec_slot_transition(slot, SPEC_ABORTED)
+        std.sync.Shared.release(move slot)
+    }
+}
+
+/// Aborts all active speculations and consumes this gate handle.
+pub fn SpeculationGate.close(move gate: SpeculationGate) {
+    gate.close_all()
+    SpeculationGate.release(move gate)
+}
+
+/// Registers a speculative turn for `session_id`. Fails if another un-aborted speculation
+/// is already active for the same session.
+pub fn SpeculationGate.begin(gate: SpeculationGate, session_id: str) -> SpecToken fails { LlmError } {
+    let res = std.sync.Shared.with_mutex<SpecGateState, Result<SpecToken, LlmError>>(gate.state) { mut st =>
+        let count = Vec.len_linear(st.entries)
+        let replace_idx: Option<u64> = .None
+        for i in 0u64..count {
+            let view_entries = Vec.view_linear(st.entries)
+            if spec_slot_session(view_entries[i].slot) == session_id {
+                let status = spec_slot_status(view_entries[i].slot)
+                if status != SPEC_ABORTED {
+                    return .Err(LlmError.SpeculationAborted {
+                        msg: "a speculative turn is already active for ${session_id}",
+                    })
+                }
+                replace_idx = .Some(i)
+                break
+            }
+        }
+        if replace_idx is .Some(idx) {
+            if (try Vec.swap_remove(mut st.entries, idx)).ok() is .Some(old) {
+                spec_entry_drop(move old)
+            }
+        }
+        let id = st.next_id
+        st.next_id += 1u64
+        let slot = std.sync.Shared.new(SpecSlot {
+            id,
+            session_id: session_id.clone(),
+            status: std.sync.Atomic.new(SPEC_PENDING),
+            flag: std.sync.WaitFlag.new(),
+        })
+        Vec.push_linear(mut st.entries, SpecEntry { slot: move slot, abort_reason: "" })
+        .Ok(SpecToken { id, session_id: session_id.clone() })
+    }
+    match res {
+        .Ok(tok) => tok,
+        .Err(e) => fail e,
+    }
+}
+
+/// Promotes `token`, unblocking every mutating tool waiting on its session.
+pub fn SpeculationGate.promote(gate: SpeculationGate, token: SpecToken) {
+    let found = std.sync.Shared.with_mutex<SpecGateState, Option<std.sync.Shared<SpecSlot>>>(gate.state) { mut st =>
+        let count = Vec.len_linear(st.entries)
+        let hit: Option<u64> = .None
+        for i in 0u64..count {
+            let view_entries = Vec.view_linear(st.entries)
+            if spec_slot_id(view_entries[i].slot) == token.id {
+                hit = .Some(i)
+                break
+            }
+        }
+        match hit {
+            .None => .None,
+            .Some(idx) => match (try Vec.swap_remove(mut st.entries, idx)) {
+                .Ok(entry) => {
+                    let SpecEntry { slot, .. } = move entry
+                    .Some(move slot)
+                }
+                .Err(_) => .None,
+            },
+        }
+    }
+    if move found is .Some(slot) {
+        spec_slot_transition(slot, SPEC_PROMOTED)
+        std.sync.Shared.release(move slot)
+    }
+}
+
+/// Aborts `token`, waking every parked mutating tool with `LlmError.SpeculationAborted`.
+/// Keeps the aborted slot registered until `release_token` or the next `begin` so late
+/// mutating tool calls from the dying turn still hit the barrier.
+pub fn SpeculationGate.abort(gate: SpeculationGate, token: SpecToken, reason: str = "speculative turn aborted") {
+    let found = std.sync.Shared.with_mutex<SpecGateState, Option<std.sync.Shared<SpecSlot>>>(gate.state) { mut st =>
+        let count = Vec.len_linear(st.entries)
+        for i in 0u64..count {
+            let view_entries = Vec.view_linear(st.entries)
+            if spec_slot_id(view_entries[i].slot) == token.id {
+                let s = std.sync.Shared.share(view_entries[i].slot)
+                if (try Vec.swap_remove(mut st.entries, i)).ok() is .Some(entry) {
+                    let SpecEntry { slot, .. } = move entry
+                    Vec.push_linear(mut st.entries, SpecEntry { slot: move slot, abort_reason: reason.clone() })
+                }
+                return .Some(move s)
+            }
+        }
+        .None
+    }
+    if move found is .Some(slot) {
+        spec_slot_transition(slot, SPEC_ABORTED)
+        std.sync.Shared.release(move slot)
+    }
+}
+
+/// Removes an aborted token entry once the speculative turn has fully stopped.
+pub fn SpeculationGate.release_token(gate: SpeculationGate, token: SpecToken) {
+    let dropped = std.sync.Shared.with_mutex<SpecGateState, Option<std.sync.Shared<SpecSlot>>>(gate.state) { mut st =>
+        let count = Vec.len_linear(st.entries)
+        let hit: Option<u64> = .None
+        for i in 0u64..count {
+            let view_entries = Vec.view_linear(st.entries)
+            if spec_slot_id(view_entries[i].slot) == token.id {
+                hit = .Some(i)
+                break
+            }
+        }
+        match hit {
+            .None => .None,
+            .Some(idx) => match (try Vec.swap_remove(mut st.entries, idx)) {
+                .Ok(entry) => {
+                    let SpecEntry { slot, .. } = move entry
+                    .Some(move slot)
+                }
+                .Err(_) => .None,
+            },
+        }
+    }
+    if move dropped is .Some(slot) {
+        std.sync.Shared.release(move slot)
+    }
+}
+
+/// Returns `true` if `session_id` currently has an active (pending or aborted) speculation entry.
+pub fn SpeculationGate.is_active(gate: SpeculationGate, session_id: str) -> bool {
+    std.sync.Shared.with_mutex<SpecGateState, bool>(gate.state) { mut st =>
+        let count = Vec.len_linear(st.entries)
+        let view_entries = Vec.view_linear(st.entries)
+        for i in 0u64..count {
+            if spec_slot_session(view_entries[i].slot) == session_id {
+                return true
+            }
+        }
+        false
+    }
+}
+
+priv fn spec_lookup_slot(gate: SpeculationGate, session_id: str) -> Option<std.sync.Shared<SpecSlot>> {
+    std.sync.Shared.with_mutex<SpecGateState, Option<std.sync.Shared<SpecSlot>>>(gate.state) { mut st =>
+        let count = Vec.len_linear(st.entries)
+        let view_entries = Vec.view_linear(st.entries)
+        for i in 0u64..count {
+            if spec_slot_session(view_entries[i].slot) == session_id {
+                return .Some(std.sync.Shared.share(view_entries[i].slot))
+            }
+        }
+        .None
+    }
+}
+
+priv fn spec_lookup_reason(gate: SpeculationGate, token_id: u64) -> str {
+    std.sync.Shared.with_mutex<SpecGateState, str>(gate.state) { mut st =>
+        let count = Vec.len_linear(st.entries)
+        let view_entries = Vec.view_linear(st.entries)
+        for i in 0u64..count {
+            if spec_slot_id(view_entries[i].slot) == token_id {
+                if !view_entries[i].abort_reason.is_empty() {
+                    return view_entries[i].abort_reason.clone()
+                }
+            }
+        }
+        "speculative turn aborted"
+    }
+}
+
+/// Blocks a mutating tool on `session_id` until its active speculation is promoted,
+/// or fails immediately with `LlmError.SpeculationAborted` on abort or cancellation.
+/// Returns immediately if no speculation is active for `session_id`.
+pub fn SpeculationGate.gate_mutating(
+    gate: SpeculationGate,
+    session_id: str,
+    cancel: Option<std.tasks.CancelToken>,
+) needs { std.tasks.Tasks } fails { LlmError } {
+    let slot_opt = spec_lookup_slot(gate, session_id)
+    let .Some(slot) = move slot_opt else { return }
+    defer std.sync.Shared.release(move slot)
+
+    let token_id = spec_slot_id(slot)
+    loop {
+        let status = spec_slot_status(slot)
+        if status == SPEC_PROMOTED { return }
+        if status == SPEC_ABORTED {
+            let msg = spec_lookup_reason(gate, token_id)
+            fail LlmError.SpeculationAborted { msg }
+        }
+        if std.tasks.scope_cancelled() {
+            fail LlmError.SpeculationAborted { msg: "turn cancelled" }
+        }
+        if cancel is .Some(tok) {
+            if std.tasks.CancelToken.is_cancelled(tok) {
+                fail LlmError.SpeculationAborted { msg: "turn cancelled" }
+            }
+            if std.tasks.scope_watches(tok) {
+                let _ = spec_slot_wait(slot, .None)
+            } else {
+                let _ = spec_slot_wait(slot, .Some(SPEC_CANCEL_SLICE_NS))
+            }
+        } else {
+            let _ = spec_slot_wait(slot, .None)
+        }
+    }
+}
+
+/// Blocking variant of `gate_mutating` for callers without `std.tasks.Tasks`.
+pub fn SpeculationGate.gate_mutating_blocking(gate: SpeculationGate, session_id: str) fails { LlmError } {
+    let slot_opt = spec_lookup_slot(gate, session_id)
+    let .Some(slot) = move slot_opt else { return }
+    defer std.sync.Shared.release(move slot)
+
+    let token_id = spec_slot_id(slot)
+    loop {
+        let status = spec_slot_status(slot)
+        if status == SPEC_PROMOTED { return }
+        if status == SPEC_ABORTED {
+            let msg = spec_lookup_reason(gate, token_id)
+            fail LlmError.SpeculationAborted { msg }
+        }
+        let _ = spec_slot_wait_timeout(slot, 60_000_000_000u64)
+    }
+}

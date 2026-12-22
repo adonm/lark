@@ -1,0 +1,22 @@
+Workspace {
+    members: [
+        "crates/lark_proto"
+        "crates/lark_dsp"
+        "crates/lark_pixel"
+        "crates/lark_db"
+        "crates/lark_library"
+        "crates/lark_onnx"
+        "crates/lark_edge"
+        "crates/lark_llm"
+        "crates/lark_core"
+        "crates/lark_http"
+        "crates/lark_daemon"
+        "crates/lark_cli"
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }
+    ]
+}

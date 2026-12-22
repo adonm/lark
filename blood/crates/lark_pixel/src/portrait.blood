@@ -1,0 +1,502 @@
+namespace lark_pixel
+
+/// Normalized companion portrait sprites packed in RGB565-BE with `TRANSPARENT_KEY_565` chroma key.
+@derive(Eq)
+pub struct PortraitPoses {
+    pub idle: Vec<u8>
+    pub blink: Vec<u8>
+    pub talk: Vec<u8>
+    pub think: Vec<u8>
+    pub side: u32
+}
+
+/// Normalized companion portrait sprites encoded as RGBA PNG bytes via `image.png_encode`.
+@derive(Eq)
+pub struct PortraitPngs {
+    pub idle: Vec<u8>
+    pub blink: Vec<u8>
+    pub talk: Vec<u8>
+    pub think: Vec<u8>
+    pub side: u32
+}
+
+priv fn color_dist_sq(r0: u8, g0: u8, b0: u8, r1: u8, g1: u8, b1: u8) -> u32 {
+    let dr = if r0 >= r1 { (r0 - r1).to_u32() } else { (r1 - r0).to_u32() }
+    let dg = if g0 >= g1 { (g0 - g1).to_u32() } else { (g1 - g0).to_u32() }
+    let db = if b0 >= b1 { (b0 - b1).to_u32() } else { (b1 - b0).to_u32() }
+    dr * dr + dg * dg + db * db
+}
+
+/// Detect the flat corner background color of a quadrant `(qx0..qx0+qw, qy0..qy0+qh)`.
+/// Returns `(Color, corners_are_transparent)`.
+priv fn detect_quadrant_bg(
+    img: view image.Image,
+    qx0: u32,
+    qy0: u32,
+    qw: u32,
+    qh: u32,
+) -> (Color, bool) {
+    let rs: Vec<u8> = []
+    let gs: Vec<u8> = []
+    let bs: Vec<u8> = []
+    let transparent_cnt: u32 = 0
+    let total_cnt: u32 = 0
+
+    let patch: u32 = if qw >= 32 && qh >= 32 { 5 } else { 2 }
+    let inset: u32 = if qw >= 64 && qh >= 64 { 8 } else if qw >= 16 && qh >= 16 { 1 } else { 0 }
+    let x_right = if qw > inset + patch { qx0 + qw - inset - patch } else { qx0 }
+    let y_bot = if qh > inset + patch { qy0 + qh - inset - patch } else { qy0 }
+    let xs = [qx0 + inset, x_right]
+    let ys = [qy0 + inset, y_bot]
+    let stride = img.w.to_u64()
+
+    for bx in xs {
+        for by in ys {
+            for dy in 0..patch {
+                for dx in 0..patch {
+                    let px = bx + dx
+                    let py = by + dy
+                    if px >= qx0 + qw || py >= qy0 + qh { continue }
+                    let off = (py.to_u64() * stride + px.to_u64()) * 4
+                    total_cnt += 1
+                    if img.pixels[off + 3] < 128 {
+                        transparent_cnt += 1
+                    } else {
+                        rs.push(img.pixels[off])
+                        gs.push(img.pixels[off + 1])
+                        bs.push(img.pixels[off + 2])
+                    }
+                }
+            }
+        }
+    }
+    if total_cnt == 0 || transparent_cnt * 2 >= total_cnt || rs.is_empty() {
+        return (COLOR_TRANSPARENT, true)
+    }
+    rs.sort()
+    gs.sort()
+    bs.sort()
+    let mid = rs.len() / 2
+    (Color.rgb(rs[mid], gs[mid], bs[mid]), false)
+}
+
+/// Crop, strip flat background via border flood-fill, resize, and center one quadrant into
+/// a `target_side x target_side` RGBA `image.Image`.
+priv fn normalize_one_quadrant(
+    img: view image.Image,
+    qx0: u32,
+    qy0: u32,
+    qw: u32,
+    qh: u32,
+    target_side: u32,
+) -> image.Image fails { PixelError } {
+    let (bg, bg_is_alpha) = detect_quadrant_bg(img, qx0, qy0, qw, qh)
+    let q_pixels = qw.to_u64() * qh.to_u64()
+    let stride = img.w.to_u64()
+    let thresh: u32 = 18 * 18
+
+    // 1. Mark foreground candidates (pixels significantly different from corner bg).
+    let fg = Vec.filled(q_pixels, false)
+    for ly in 0..qh {
+        let row = (qy0 + ly).to_u64() * stride + qx0.to_u64()
+        let lrow = ly.to_u64() * qw.to_u64()
+        for lx in 0..qw {
+            let off = (row + lx.to_u64()) * 4
+            let a = img.pixels[off + 3]
+            if a < 128 { continue }
+            if bg_is_alpha {
+                fg[lrow + lx.to_u64()] = true
+            } else {
+                let d2 = color_dist_sq(img.pixels[off], img.pixels[off + 1], img.pixels[off + 2], bg.r, bg.g, bg.b)
+                if d2 > thresh {
+                    fg[lrow + lx.to_u64()] = true
+                }
+            }
+        }
+    }
+
+    // 2. Flood-fill background from all 4 quadrant borders through non-fg pixels.
+    let bg_mask = Vec.filled(q_pixels, false)
+    let queue: Vec<u32> = Vec.with_capacity(q_pixels)
+    let qwu = qw.to_u64()
+    for lx in 0..qw {
+        let top_i = lx.to_u64()
+        if !fg[top_i] && !bg_mask[top_i] {
+            bg_mask[top_i] = true
+            queue.push(top_i.to_u32())
+        }
+        let bot_i = (qh - 1).to_u64() * qwu + lx.to_u64()
+        if !fg[bot_i] && !bg_mask[bot_i] {
+            bg_mask[bot_i] = true
+            queue.push(bot_i.to_u32())
+        }
+    }
+    for ly in 0..qh {
+        let left_i = ly.to_u64() * qwu
+        if !fg[left_i] && !bg_mask[left_i] {
+            bg_mask[left_i] = true
+            queue.push(left_i.to_u32())
+        }
+        let right_i = ly.to_u64() * qwu + (qw - 1).to_u64()
+        if !fg[right_i] && !bg_mask[right_i] {
+            bg_mask[right_i] = true
+            queue.push(right_i.to_u32())
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let pos = queue[head].to_u64()
+        head += 1
+        let lx = pos % qwu
+        let ly = pos / qwu
+        if lx > 0 {
+            let n = pos - 1
+            if !bg_mask[n] && !fg[n] { bg_mask[n] = true; queue.push(n.to_u32()) }
+        }
+        if lx + 1 < qwu {
+            let n = pos + 1
+            if !bg_mask[n] && !fg[n] { bg_mask[n] = true; queue.push(n.to_u32()) }
+        }
+        if ly > 0 {
+            let n = pos - qwu
+            if !bg_mask[n] && !fg[n] { bg_mask[n] = true; queue.push(n.to_u32()) }
+        }
+        if ly + 1 < qh.to_u64() {
+            let n = pos + qwu
+            if !bg_mask[n] && !fg[n] { bg_mask[n] = true; queue.push(n.to_u32()) }
+        }
+    }
+
+    // 3. Find tight bounding box of non-background pixels.
+    let min_x = qw
+    let min_y = qh
+    let max_x: u32 = 0
+    let max_y: u32 = 0
+    for ly in 0..qh {
+        let lrow = ly.to_u64() * qwu
+        for lx in 0..qw {
+            if !bg_mask[lrow + lx.to_u64()] {
+                if lx < min_x { min_x = lx }
+                if ly < min_y { min_y = ly }
+                if lx + 1 > max_x { max_x = lx + 1 }
+                if ly + 1 > max_y { max_y = ly + 1 }
+            }
+        }
+    }
+
+    // Fallback: if quadrant was completely flat (no foreground detected), keep entire quadrant.
+    let keep_all = min_x >= max_x
+    let x0 = if keep_all { 0u32 } else { min_x }
+    let y0 = if keep_all { 0u32 } else { min_y }
+    let x1 = if keep_all { qw } else { max_x }
+    let y1 = if keep_all { qh } else { max_y }
+    let crop_w = x1 - x0
+    let crop_h = y1 - y0
+
+    // 4. Extract masked RGBA crop.
+    let crop_px = Vec.zeroed_u8(crop_w.to_u64() * crop_h.to_u64() * 4)
+    for dy in 0..crop_h {
+        let ly = y0 + dy
+        let srow = (qy0 + ly).to_u64() * stride + qx0.to_u64()
+        let lrow = ly.to_u64() * qwu
+        let drow = dy.to_u64() * crop_w.to_u64()
+        for dx in 0..crop_w {
+            let lx = x0 + dx
+            if !keep_all && bg_mask[lrow + lx.to_u64()] { continue }
+            let soff = (srow + lx.to_u64()) * 4
+            let a = img.pixels[soff + 3]
+            if a < 128 { continue }
+            let doff = (drow + dx.to_u64()) * 4
+            crop_px[doff] = img.pixels[soff]
+            crop_px[doff + 1] = img.pixels[soff + 1]
+            crop_px[doff + 2] = img.pixels[soff + 2]
+            crop_px[doff + 3] = 255
+        }
+    }
+    let crop_img = image.Image { w: crop_w, h: crop_h, pixels: move crop_px }
+
+    // 5. Scale preserving aspect ratio to fit inside target_side x target_side.
+    let scaled_w: u32 = if crop_w >= crop_h {
+        target_side
+    } else {
+        let w_calc = (crop_w.to_u64() * target_side.to_u64() + crop_h.to_u64() / 2) / crop_h.to_u64()
+        if w_calc == 0 { 1 } else if w_calc > target_side.to_u64() { target_side } else { w_calc.to_u32() }
+    }
+    let scaled_h: u32 = if crop_h >= crop_w {
+        target_side
+    } else {
+        let h_calc = (crop_h.to_u64() * target_side.to_u64() + crop_w.to_u64() / 2) / crop_w.to_u64()
+        if h_calc == 0 { 1 } else if h_calc > target_side.to_u64() { target_side } else { h_calc.to_u32() }
+    }
+
+    let resized = if scaled_w == crop_w && scaled_h == crop_h {
+        move crop_img
+    } else {
+        try { image.resize(crop_img, scaled_w, scaled_h)? } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail .ImageResizeFailed
+        }
+    }
+
+    // 6. Center onto transparent target_side x target_side square and snap alpha cleanly.
+    let out_px = Vec.zeroed_u8(target_side.to_u64() * target_side.to_u64() * 4)
+    let ox = (target_side - resized.w) / 2
+    let oy = (target_side - resized.h) / 2
+    for sy in 0..resized.h {
+        let srow = sy.to_u64() * resized.w.to_u64()
+        let drow = (oy + sy).to_u64() * target_side.to_u64() + ox.to_u64()
+        for sx in 0..resized.w {
+            let soff = (srow + sx.to_u64()) * 4
+            let a = resized.pixels[soff + 3]
+            if a < 128 { continue }
+            let doff = (drow + sx.to_u64()) * 4
+            out_px[doff] = resized.pixels[soff]
+            out_px[doff + 1] = resized.pixels[soff + 1]
+            out_px[doff + 2] = resized.pixels[soff + 2]
+            out_px[doff + 3] = 255
+        }
+    }
+    image.Image { w: target_side, h: target_side, pixels: move out_px }
+}
+
+priv fn rgba_image_to_rgb565_keyed(img: view image.Image) -> Vec<u8> {
+    let n = img.w.to_u64() * img.h.to_u64()
+    let out = Vec.zeroed_u8(n * 2)
+    let khi = (TRANSPARENT_KEY_565 >> 8).to_u8()
+    let klo = (TRANSPARENT_KEY_565 & 0xff).to_u8()
+    for i in 0..n {
+        let si = i * 4
+        let di = i * 2
+        if img.pixels[si + 3] < 128 {
+            out[di] = khi
+            out[di + 1] = klo
+        } else {
+            let (hi, lo) = rgb565_be_bytes(img.pixels[si], img.pixels[si + 1], img.pixels[si + 2])
+            if hi == khi && lo == klo {
+                // Avoid colliding opaque pixels with the chroma key.
+                out[di] = hi
+                out[di + 1] = lo ^ 1
+            } else {
+                out[di] = hi
+                out[di + 1] = lo
+            }
+        }
+    }
+    out
+}
+
+/// Decode a 4-quadrant PNG sheet (e.g. 1024x1024 or any even-dimensioned sheet >= 4x4) via
+/// `image.decode`, strip background, trim/center each quadrant (TL idle, TR blink, BL talk,
+/// BR think) to `target_side x target_side`, and return both RGB565-BE poses and PNG outputs.
+pub fn normalize_portrait_sheet_with_pngs(
+    png_bytes: [u8],
+    target_side: u32,
+) -> (PortraitPoses, PortraitPngs) fails { PixelError } {
+    if target_side < 4 { fail .InvalidGeometry }
+    let img = try {
+        image.decode(png_bytes, image.Caps.default())?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail .ImageDecodeFailed
+    }
+    if img.w < 4 || img.h < 4 || img.w % 2 != 0 || img.h % 2 != 0 {
+        fail .InvalidPortraitSheet
+    }
+    let qw = img.w / 2
+    let qh = img.h / 2
+
+    let img_idle = normalize_one_quadrant(img, 0, 0, qw, qh, target_side)?
+    let img_blink = normalize_one_quadrant(img, qw, 0, qw, qh, target_side)?
+    let img_talk = normalize_one_quadrant(img, 0, qh, qw, qh, target_side)?
+    let img_think = normalize_one_quadrant(img, qw, qh, qw, qh, target_side)?
+
+    let poses = PortraitPoses {
+        idle: rgba_image_to_rgb565_keyed(img_idle),
+        blink: rgba_image_to_rgb565_keyed(img_blink),
+        talk: rgba_image_to_rgb565_keyed(img_talk),
+        think: rgba_image_to_rgb565_keyed(img_think),
+        side: target_side,
+    }
+    let png_idle = try { image.png_encode(img_idle)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail .ImageEncodeFailed
+    }
+    let png_blink = try { image.png_encode(img_blink)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail .ImageEncodeFailed
+    }
+    let png_talk = try { image.png_encode(img_talk)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail .ImageEncodeFailed
+    }
+    let png_think = try { image.png_encode(img_think)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail .ImageEncodeFailed
+    }
+
+    let pngs = PortraitPngs {
+        idle: move png_idle,
+        blink: move png_blink,
+        talk: move png_talk,
+        think: move png_think,
+        side: target_side,
+    }
+    (move poses, move pngs)
+}
+
+/// Normalize a 4-quadrant PNG portrait sheet into `PortraitPoses` (RGB565-BE with chroma key).
+pub fn normalize_portrait_sheet(png_bytes: [u8], target_side: u32) -> PortraitPoses fails { PixelError } {
+    let (poses, _) = normalize_portrait_sheet_with_pngs(png_bytes, target_side)?
+    poses
+}
+
+/// Encode a keyed RGB565-BE pose buffer back into an RGBA PNG via `image.png_encode`.
+pub fn pose_rgb565_to_png(
+    rgb565: [u8],
+    side: u32,
+    transparent_key: Option<u16>,
+) -> Vec<u8> fails { PixelError } {
+    let n = side.to_u64() * side.to_u64()
+    if side == 0 || rgb565.len() < n * 2 { fail .InvalidGeometry }
+    let rgba = Vec.zeroed_u8(n * 4)
+    for i in 0..n {
+        let si = i * 2
+        let px = (rgb565[si].to_u16() << 8) | rgb565[si + 1].to_u16()
+        let is_transparent = match transparent_key {
+            .Some(k) => px == k
+            .None => false
+        }
+        if !is_transparent {
+            let c = rgb565_decode(px)
+            let di = i * 4
+            rgba[di] = c.r
+            rgba[di + 1] = c.g
+            rgba[di + 2] = c.b
+            rgba[di + 3] = 255
+        }
+    }
+    let img = image.Image { w: side, h: side, pixels: move rgba }
+    try { image.png_encode(img)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail .ImageEncodeFailed
+    }
+}
+
+/// Convert all four poses of `PortraitPoses` to RGBA PNG byte vectors.
+pub fn PortraitPoses.to_pngs(poses: PortraitPoses) -> PortraitPngs fails { PixelError } {
+    PortraitPngs {
+        idle: pose_rgb565_to_png(poses.idle.view_of(), poses.side, .Some(TRANSPARENT_KEY_565))?,
+        blink: pose_rgb565_to_png(poses.blink.view_of(), poses.side, .Some(TRANSPARENT_KEY_565))?,
+        talk: pose_rgb565_to_png(poses.talk.view_of(), poses.side, .Some(TRANSPARENT_KEY_565))?,
+        think: pose_rgb565_to_png(poses.think.view_of(), poses.side, .Some(TRANSPARENT_KEY_565))?,
+        side: poses.side,
+    }
+}
+
+priv fn render_placeholder_sprite(rows: [str], side: u32) -> Vec<u8> {
+    let fb = Framebuffer.filled(side, side, Color.rgb(255, 0, 255))
+    let cell = if side >= 16 { side / 16 } else { 1 }
+    let art = cell * 16
+    let ox = if side > art { (side - art) / 2 } else { 0 }
+    let oy = if side > art { (side - art) / 2 } else { 0 }
+    let col_k = Color.rgb(52, 40, 58)
+    let col_m = Color.rgb(154, 229, 195)
+    let col_w = Color.rgb(235, 252, 245)
+    let col_p = Color.rgb(255, 193, 168)
+    let col_r = Color.rgb(235, 130, 145)
+    for r in 0..rows.len() {
+        let row = rows[r]
+        for c in 0..row.len() {
+            let ch = row.byte(c)
+            let col_opt: Option<Color> = match ch {
+                'k' => .Some(col_k)
+                'm' => .Some(col_m)
+                'w' => .Some(col_w)
+                'p' => .Some(col_p)
+                'r' => .Some(col_r)
+                _ => .None
+            }
+            if col_opt is .Some(col) {
+                fb.fill_rect(ox + c.to_u32() * cell, oy + r.to_u32() * cell, cell, cell, col)
+            }
+        }
+    }
+    fb.pixels
+}
+
+/// Built-in 16x16 pixel-art placeholder companion poses scaled to `side x side`.
+pub fn placeholder_poses(side: u32) -> PortraitPoses {
+    let s = if side < 16 { 64u32 } else { side }
+    let idle_rows = [
+        "....kkkkkkkk....",
+        "..kkmmmmmmmmkk..",
+        ".kmmmmmmmmmmmmk.",
+        ".kmmwwwwmmmmmmk.",
+        "kmmwmmmmmmmmmmmk",
+        "kmmmkmmmmmmkmmmk",
+        "kmmmkmmmmmmkmmmk",
+        "kmmmmmmmmmmmmmmk",
+        "kmmmmppmmppmmmmk",
+        "kmmmmmmkkmmmmmmk",
+        ".kmmmmmmmmmmmmk.",
+        ".kmmmmmmmmmmmmk.",
+        "..kkmmmmmmmmkk..",
+        "...kmmk..kmmk...",
+        "...kkk....kkk...",
+        "................",
+    ]
+    let blink_rows = [
+        "....kkkkkkkk....",
+        "..kkmmmmmmmmkk..",
+        ".kmmmmmmmmmmmmk.",
+        ".kmmwwwwmmmmmmk.",
+        "kmmwmmmmmmmmmmmk",
+        "kmmkkmmmmmmkkmmk",
+        "kmmmmmmmmmmmmmmk",
+        "kmmmmmmmmmmmmmmk",
+        "kmmmmppmmppmmmmk",
+        "kmmmmmmkkmmmmmmk",
+        ".kmmmmmmmmmmmmk.",
+        ".kmmmmmmmmmmmmk.",
+        "..kkmmmmmmmmkk..",
+        "...kmmk..kmmk...",
+        "...kkk....kkk...",
+        "................",
+    ]
+    let talk_rows = [
+        "....kkkkkkkk....",
+        "..kkmmmmmmmmkk..",
+        ".kmmmmmmmmmmmmk.",
+        ".kmmwwwwmmmmmmk.",
+        "kmmwmmmmmmmmmmmk",
+        "kmmmkmmmmmmkmmmk",
+        "kmmmkmmmmmmkmmmk",
+        "kmmmmmmmmmmmmmmk",
+        "kmmmmppmmppmmmmk",
+        "kmmmmmkkkkmmmmmk",
+        ".kmmmmkrrkmmmmk.",
+        ".kmmmmmmmmmmmmk.",
+        "..kkmmmmmmmmkk..",
+        "...kmmk..kmmk...",
+        "...kkk....kkk...",
+        "................",
+    ]
+    let think_rows = [
+        "....kkkkkkkk....",
+        "..kkmmmmmmmmkk..",
+        ".kmmmmmmmmmmmmk.",
+        ".kmmwwwwmmmmmmk.",
+        "kmmwmmmmmmmmmmmk",
+        "kmmmmkmmmmmmkmmk",
+        "kmmmmkmmmmmmkmmk",
+        "kmmmmmmmmmmmmmmk",
+        "kmmmmppmmppmmmmk",
+        "kmmmmmmkmmmmmmmk",
+        ".kmmmmmmmmmmmmk.",
+        ".kmmmmmmmmmmmmk.",
+        "..kkmmmmmmmmkk..",
+        "...kmmk..kmmk...",
+        "...kkk....kkk...",
+        "................",
+    ]
+    PortraitPoses {
+        idle: render_placeholder_sprite(idle_rows, s),
+        blink: render_placeholder_sprite(blink_rows, s),
+        talk: render_placeholder_sprite(talk_rows, s),
+        think: render_placeholder_sprite(think_rows, s),
+        side: s,
+    }
+}

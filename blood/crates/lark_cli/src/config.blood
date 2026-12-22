@@ -1,0 +1,267 @@
+/// Configuration, token resolution, byte formatting, and ESP-IDF OTA binary header inspection
+/// for the Lark operator CLI (`lark_cli`).
+namespace lark_cli
+
+/// Default loopback base URL when neither `LARK_URL` nor `LARK_HOST`/`LARK_PORT` is set.
+pub const DEFAULT_BASE_URL: str = "http://127.0.0.1:8765"
+
+/// Default HTTP request timeout in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 15_000
+
+/// Typed failure returned by CLI configuration, HTTP API, firmware parsing, and command handlers.
+@derive(Eq, Show)
+pub enum CliError {
+    Usage { msg: str },
+    Config { msg: str },
+    Http { status: u16, msg: str },
+    Transport { msg: str },
+    Json { msg: str },
+    Firmware { msg: str },
+    Io { msg: str },
+}
+
+/// Human-readable error message for stderr reporting.
+pub fn CliError.message(e: CliError) -> str {
+    match e {
+        CliError.Usage { msg } => msg.clone(),
+        CliError.Config { msg } => msg.clone(),
+        CliError.Http { status, msg } => if msg.is_empty() { "HTTP $status" } else { msg.clone() },
+        CliError.Transport { msg } => msg.clone(),
+        CliError.Json { msg } => msg.clone(),
+        CliError.Firmware { msg } => msg.clone(),
+        CliError.Io { msg } => msg.clone(),
+    }
+}
+
+/// Resolved CLI runtime configuration.
+@derive(Eq, Show)
+pub struct CliConfig {
+    pub base_url: str = DEFAULT_BASE_URL,
+    pub token: str = "",
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS,
+}
+
+/// Removes trailing `/` characters from a base URL.
+pub fn trim_trailing_slashes(url: str) -> str {
+    let end: u64 = url.len()
+    while end > 0 && url.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == url.len() {
+        url.clone()
+    } else {
+        url[0..end].clone()
+    }
+}
+
+/// Strips optional leading `export` + ASCII whitespace from an env file line.
+priv fn strip_export_prefix(line: str) -> str {
+    if !line.starts_with("export") || line.len() <= 6 {
+        return line.clone()
+    }
+    let b: u8 = line.byte(6)
+    if b != ' ' && b != '\t' {
+        return line.clone()
+    }
+    line[6..].trim()
+}
+
+/// Extracts `LARK_TOKEN` from the contents of a `lark.env` file, stripping optional `export`
+/// prefixes and matching surrounding single or double quotes. Returns `""` when absent.
+pub fn parse_env_file_token(content: str) -> str {
+    let lines: Vec<str> = content.lines()
+    for line in lines {
+        let trimmed: str = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let body: str = strip_export_prefix(trimmed)
+        if !body.starts_with("LARK_TOKEN=") {
+            continue
+        }
+        let val: str = body[11..].trim()
+        if val.len() >= 2 {
+            let first: u8 = val.byte(0)
+            let last: u8 = val.byte(val.len() - 1)
+            if (first == '"' || first == '\'') && first == last {
+                return val[1..val.len() - 1].clone()
+            }
+        }
+        return val
+    }
+    ""
+}
+
+/// Resolves the Lark data directory (`LARK_DATA_DIR`, else `$HOME/.local/share/lark`).
+pub fn resolve_data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LARK_DATA_DIR") is .Some(dir) {
+        if !dir.is_empty() {
+            return dir
+        }
+    }
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() {
+        return ""
+    }
+    std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "lark")
+}
+
+/// Reads `LARK_TOKEN` from `$XDG_CONFIG_HOME/lark/lark.env` (default `~/.config/lark/lark.env`).
+/// Returns `""` if the file does not exist or cannot be read.
+pub fn env_file_token() -> str needs { std.sys.Env, std.sys.Fs } {
+    let config_dir: str = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(v) if !v.is_empty() => v,
+        _ => {
+            let home: str = std.sys.Env.var("HOME") ?? ""
+            if home.is_empty() { return "" }
+            std.path.join(home, ".config")
+        },
+    }
+    let env_path: str = std.path.join(std.path.join(config_dir, "lark"), "lark.env")
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(env_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match text_opt {
+        .Some(text) => parse_env_file_token(text),
+        .None => "",
+    }
+}
+
+/// Resolves the admin bearer token in priority order:
+/// 1. `LARK_TOKEN` environment variable
+/// 2. `<data_dir>/token` file
+/// 3. `~/.config/lark/lark.env` (`XDG_CONFIG_HOME` honored)
+pub fn resolve_token() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("LARK_TOKEN") is .Some(tok) {
+        if !tok.is_empty() {
+            return tok
+        }
+    }
+    let data_dir: str = resolve_data_dir()
+    if !data_dir.is_empty() {
+        let token_path: str = std.path.join(data_dir, "token")
+        let stored_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(token_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if stored_opt is .Some(stored) {
+            let trimmed: str = stored.trim()
+            if !trimmed.is_empty() {
+                return trimmed
+            }
+        }
+    }
+    env_file_token()
+}
+
+/// Resolves the Lark server base URL (`LARK_URL`, else `http://$LARK_HOST:$LARK_PORT`,
+/// defaulting to `http://127.0.0.1:8765`).
+pub fn resolve_base_url() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LARK_URL") is .Some(url) {
+        let trimmed: str = trim_trailing_slashes(url.trim())
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    let host: str = match std.sys.Env.var("LARK_HOST") {
+        .Some(h) if !h.is_empty() => h,
+        _ => "127.0.0.1",
+    }
+    let port: str = match std.sys.Env.var("LARK_PORT") {
+        .Some(p) if !p.is_empty() => p,
+        _ => "8765",
+    }
+    "http://$host:$port"
+}
+
+/// Loads `CliConfig` from process environment and config files.
+pub fn load_config() -> CliConfig needs { std.sys.Env, std.sys.Fs } {
+    CliConfig {
+        base_url: resolve_base_url(),
+        token: resolve_token(),
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+    }
+}
+
+/// Extracts the ASCII firmware version string from an ESP-IDF application binary header.
+///
+/// Layout: ESP-IDF image header (24 bytes, magic `0xe9` at offset 0), first segment header
+/// (8 bytes), `esp_app_desc_t` magic (`0xabcd5432` LE at offset 32), and a NUL-terminated
+/// 32-byte ASCII version field at offset 48..80.
+pub fn esp_image_version(bytes: [u8]) -> str fails { CliError } {
+    if bytes.len() < 80
+        || bytes[0] != 0xe9
+        || bytes[32] != 0x32
+        || bytes[33] != 0x54
+        || bytes[34] != 0xcd
+        || bytes[35] != 0xab {
+        fail CliError.Firmware { msg: "missing ESP-IDF app image descriptor" }
+    }
+    let ver_len: u64 = loop (i: u64 = 0) {
+        if i >= 32 { break 32u64 }
+        if bytes[48 + i] == 0 { break i }
+        continue(i + 1)
+    }
+    if ver_len == 0 {
+        fail CliError.Firmware { msg: "invalid firmware version in app image" }
+    }
+    for i in 0u64..ver_len {
+        let b: u8 = bytes[48 + i]
+        if b < 0x20 || b > 0x7e {
+            fail CliError.Firmware { msg: "invalid firmware version in app image" }
+        }
+    }
+    try {
+        std.text.from_utf8_slice(bytes[48..48 + ver_len])?
+    } catch {
+        std.Malformed { .. } => fail CliError.Firmware { msg: "invalid firmware version in app image" },
+    }
+}
+
+/// Parsed device `/status` snapshot used to verify post-reboot OTA partition switchover.
+@derive(Eq, Show)
+pub struct DeviceOtaStatus {
+    pub board: str = "",
+    pub firmware: str = "",
+    pub running_partition: str = "",
+    pub connected: bool = false,
+    pub ota_pending: bool = false,
+}
+
+/// Confirms that an OTA device rebooted onto the alternate `ota_0`/`ota_1` slot running the
+/// expected board & version, reconnected to the brain, and cleared `ota_pending`.
+pub fn ota_confirmed(status: DeviceOtaStatus, board_name: str, before_slot: str, version: str) -> bool {
+    status.board == board_name
+        && status.firmware == version
+        && status.connected
+        && !status.ota_pending
+        && status.running_partition != before_slot
+        && (status.running_partition == "ota_0" || status.running_partition == "ota_1")
+}
+
+/// Formats a byte count into human-readable binary units (`B`, `KiB`, `MiB`, `GiB`, `TiB`),
+/// matching `brain/src/util.ts`'s `humanBytes`.
+pub fn human_bytes(bytes: u64) -> str {
+    let units: [str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"]
+    let value: f64 = bytes.to_f64()
+    let unit: u64 = 0
+    while value >= 1024.0 && unit < 4 {
+        value = value / 1024.0
+        unit += 1
+    }
+    let suffix: str = units[unit]
+    if unit == 0 || value >= 10.0 {
+        let rounded: u64 = (value + 0.5).to_u64()
+        "$rounded $suffix"
+    } else {
+        let tenths: u64 = (value * 10.0 + 0.5).to_u64()
+        let whole: u64 = tenths / 10
+        let frac: u64 = tenths % 10
+        "$whole.$frac $suffix"
+    }
+}

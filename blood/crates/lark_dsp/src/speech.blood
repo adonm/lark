@@ -1,0 +1,406 @@
+namespace lark_dsp
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+priv fn is_md_strip_char(b: u8) -> bool {
+    b == '*' || b == '_' || b == '#' || b == '`' || b == '>'
+}
+
+priv fn matches_ascii_ci_at(s: str, at: u64, lower_needle: str) -> bool {
+    if at + lower_needle.len() > s.len() {
+        return false
+    }
+    for i in 0..lower_needle.len() {
+        let b = s.byte(at + i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if lb != lower_needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_url_at(s: str, at: u64) -> bool {
+    matches_ascii_ci_at(s, at, "http://") || matches_ascii_ci_at(s, at, "https://")
+}
+
+/// Strips fenced code blocks (```...```) replacing each with a single space.
+priv fn strip_code_fences(s: str) -> (str, bool) {
+    if !s.contains("```") {
+        return (s.clone(), false)
+    }
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let changed = false
+    let i: u64 = 0
+    while i < n {
+        if i + 3 <= n && s.byte(i) == '`' && s.byte(i + 1) == '`' && s.byte(i + 2) == '`' {
+            let close = try { s.find_from("```", i + 3)? } catch {
+                NotFound { .. } => n,
+            }
+            if close < n {
+                out.push_byte(' ')
+                i = close + 3
+                changed = true
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    let res = try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+    (res, changed)
+}
+
+/// Unwraps markdown links `[label](http://...)` / `[label](https://...)` into `label`.
+priv fn unwrap_md_links(s: str) -> (str, bool) {
+    if !s.contains("](") {
+        return (s.clone(), false)
+    }
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let changed = false
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == '[' {
+            let j = i + 1
+            let found_close = false
+            while j < n {
+                let b = s.byte(j)
+                if b == ']' {
+                    found_close = true
+                    break
+                }
+                if b == '[' || b == '\n' || b == '\r' {
+                    break
+                }
+                j += 1
+            }
+            if found_close && j + 2 < n && s.byte(j + 1) == '(' && is_url_at(s, j + 2) {
+                let k = j + 2
+                let found_paren = false
+                while k < n {
+                    let b = s.byte(k)
+                    if b == ')' {
+                        found_paren = true
+                        break
+                    }
+                    if is_ascii_ws(b) {
+                        break
+                    }
+                    k += 1
+                }
+                if found_paren {
+                    for p in i + 1..j {
+                        out.push_byte(s.byte(p))
+                    }
+                    i = k + 1
+                    changed = true
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    let res = try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+    (res, changed)
+}
+
+/// Strips markdown formatting characters (`*`, `_`, `#`, `` ` ``, `>`), bare HTTP(S) URLs,
+/// line-leading bullet markers (`- `, `+ `, `• `), and single-line bracketed stage directions (`[...]`).
+priv fn strip_inline_syntax(s: str) -> (str, bool) {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let changed = false
+    let at_line_start = true
+    let i: u64 = 0
+
+    while i < n {
+        let b = s.byte(i)
+
+        // Track line starts through leading spaces/tabs and strip markdown bullets.
+        if at_line_start {
+            if b == ' ' || b == '\t' {
+                out.push_byte(b)
+                i += 1
+                continue
+            }
+            if (b == '-' || b == '+') && i + 1 < n && (s.byte(i + 1) == ' ' || s.byte(i + 1) == '\t') {
+                i += 2
+                changed = true
+                continue
+            }
+            // UTF-8 bullet '•' (U+2022 = E2 80 A2) followed by space/tab.
+            if b == 0xE2 && i + 3 < n && s.byte(i + 1) == 0x80 && s.byte(i + 2) == 0xA2
+                && (s.byte(i + 3) == ' ' || s.byte(i + 3) == '\t')
+            {
+                i += 4
+                changed = true
+                continue
+            }
+        }
+
+        if b == '\n' || b == '\r' {
+            out.push_byte(b)
+            at_line_start = true
+            i += 1
+            continue
+        }
+
+        if is_md_strip_char(b) {
+            i += 1
+            changed = true
+            continue
+        }
+
+        // Bare http:// or https:// URLs.
+        if (b == 'h' || b == 'H') && is_url_at(s, i) {
+            let j = i
+            while j < n && !is_ascii_ws(s.byte(j)) {
+                j += 1
+            }
+            out.push_byte(' ')
+            at_line_start = false
+            i = j
+            changed = true
+            continue
+        }
+
+        // Single-line bracketed stage directions such as `[silent]`, `[whisper]`, `[pause]`.
+        if b == '[' {
+            let j = i + 1
+            let found_close = false
+            while j < n {
+                let c = s.byte(j)
+                if c == ']' {
+                    found_close = true
+                    break
+                }
+                if c == '[' || c == '\n' || c == '\r' {
+                    break
+                }
+                j += 1
+            }
+            if found_close {
+                i = j + 1
+                changed = true
+                continue
+            }
+        }
+
+        at_line_start = false
+        out.push_byte(b)
+        i += 1
+    }
+
+    let res = try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+    (res, changed)
+}
+
+/// Collapses all runs of ASCII or Unicode whitespace into a single ASCII space and trims both ends.
+priv fn collapse_whitespace(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let in_ws = true
+    let i: u64 = 0
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        let c = dec.c
+        let next_i = i + dec.len
+        let ws = std.text.is_whitespace(c)
+        if ws {
+            if !in_ws {
+                out.push_byte(' ')
+                in_ws = true
+            }
+        } else {
+            for p in i..next_i {
+                out.push_byte(s.byte(p))
+            }
+            in_ws = false
+        }
+        i = next_i
+    }
+    if out.len() > 0 && out.byte(out.len() - 1) == ' ' {
+        out.truncate(out.len() - 1)
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => s.trim(),
+    }
+}
+
+/// Sanitizes LLM reply text for TTS playback: strips fenced code blocks, markdown links/URLs,
+/// formatting symbols (`*_#`>`), line bullets, and bracketed stage directions (`[silent]`, etc.),
+/// then collapses and trims whitespace. Guaranteed idempotent.
+pub fn sanitize_speech(text: str) -> str {
+    let cur = text.clone()
+    let max_iters = cur.len() + 2
+    for iter in 0..max_iters {
+        let (s1, c1) = strip_code_fences(cur)
+        let (s2, c2) = unwrap_md_links(s1)
+        let (s3, c3) = strip_inline_syntax(s2)
+        let next = collapse_whitespace(s3)
+        if !c1 && !c2 && !c3 && (iter > 0 || (!cur.contains("\n") && !cur.contains("\r"))) {
+            return next
+        }
+        if next == cur {
+            return next
+        }
+        cur = next
+    }
+    collapse_whitespace(cur)
+}
+
+priv fn is_closing_quote_at(s: str, at: u64) -> u64 {
+    if at >= s.len() {
+        return 0
+    }
+    let b = s.byte(at)
+    if b == '"' || b == '\'' || b == ')' {
+        return 1
+    }
+    // UTF-8 right single quote '’' (E2 80 99) or right double quote '”' (E2 80 9D).
+    if b == 0xE2 && at + 3 <= s.len() && s.byte(at + 1) == 0x80
+        && (s.byte(at + 2) == 0x99 || s.byte(at + 2) == 0x9D)
+    {
+        return 3
+    }
+    0
+}
+
+priv fn ws_len_at(s: str, at: u64) -> u64 {
+    if at >= s.len() {
+        return 0
+    }
+    let b = s.byte(at)
+    if is_ascii_ws(b) {
+        return 1
+    }
+    if b < 128 {
+        return 0
+    }
+    let dec = std.text.decode_char(s, at)
+    if std.text.is_whitespace(dec.c) {
+        dec.len
+    } else {
+        0
+    }
+}
+
+/// Finds the byte index (guaranteed UTF-8 char boundary) at which to cut `buffer` into a speech chunk.
+/// Matches `SpeechStream.#cut` in `brain/src/speech.ts`.
+priv fn find_speech_cut(buffer: str) -> Option<u64> {
+    let n = buffer.len()
+
+    // Sentence boundary once buffer has at least 40 bytes, scanning from >= 24.
+    if n >= 40 {
+        let i = buffer.floor_char_boundary(24)
+        while i < n {
+            let b = buffer.byte(i)
+            if b == '.' || b == '!' || b == '?' {
+                let j = i + 1
+                while j < n {
+                    let step = is_closing_quote_at(buffer, j)
+                    if step == 0 {
+                        break
+                    }
+                    j += step
+                }
+                let ws = ws_len_at(buffer, j)
+                if ws > 0 {
+                    return .Some(j + ws)
+                }
+            }
+            let dec = std.text.decode_char(buffer, i)
+            i += dec.len
+        }
+    }
+
+    // Clause boundary or word space fallback once buffer reaches 140 bytes.
+    if n >= 140 {
+        let i = buffer.floor_char_boundary(40)
+        while i < n {
+            let b = buffer.byte(i)
+            if b == ',' || b == ';' || b == ':' {
+                let ws = ws_len_at(buffer, i + 1)
+                if ws > 0 {
+                    return .Some(i + 1 + ws)
+                }
+            }
+            let dec = std.text.decode_char(buffer, i)
+            i += dec.len
+        }
+
+        // Last ASCII space after byte 60.
+        let last_space: Option<u64> = .None
+        for p in 0..n {
+            if buffer.byte(p) == ' ' {
+                last_space = .Some(p)
+            }
+        }
+        if last_space is .Some(sp) && sp > 60 {
+            return .Some(sp + 1)
+        }
+    }
+
+    .None
+}
+
+/// Incremental sentence-boundary chunker and sanitizer for streaming TTS deltas.
+pub struct SpeechStream {
+    priv buffer: str
+    priv closed: bool
+}
+
+/// Creates a fresh streaming speech chunker.
+pub fn SpeechStream.new() -> SpeechStream {
+    SpeechStream {
+        buffer: "",
+        closed: false,
+    }
+}
+
+/// Appends a text delta and returns any completed, sanitized speech chunks ready for TTS.
+pub fn SpeechStream.push_delta(mut s: SpeechStream, delta: str) -> Vec<str> {
+    if s.closed || delta.is_empty() {
+        return []
+    }
+    s.buffer.push(delta)
+    let chunks: Vec<str> = []
+    loop {
+        let .Some(cut) = find_speech_cut(s.buffer) else { break }
+        let old = std.mem.replace(mut s.buffer, "")
+        let head: str = old[0..cut].clone()
+        let tail: str = old[cut..old.len()].clone()
+        s.buffer = tail
+        let clean = sanitize_speech(head)
+        if !clean.is_empty() {
+            chunks.push(clean)
+        }
+    }
+    chunks
+}
+
+/// Closes the stream and returns the final sanitized chunk, or `.None` if nothing speakable remains.
+pub fn SpeechStream.flush(mut s: SpeechStream) -> Option<str> {
+    if s.closed {
+        return .None
+    }
+    s.closed = true
+    let rest = std.mem.replace(mut s.buffer, "")
+    let clean = sanitize_speech(rest)
+    if clean.is_empty() {
+        .None
+    } else {
+        .Some(clean)
+    }
+}

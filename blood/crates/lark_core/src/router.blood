@@ -1,0 +1,3453 @@
+/// Central Lark Router: thread-safe companion/terminal orchestration, prompt
+/// `[state: ...]` formatting, zero-LLM intercom delivery, procedural audio,
+/// `/remote` & `/api/*` snapshots, SSE `ChangeNotifier`, and `lark_llm.ToolHost` layer.
+namespace lark_core
+
+pub const REPLY_CONTEXT_MS: i64 = 60_000i64
+priv const MAX_CUSTOM_DURATION_S: f64 = 300.0
+priv const MAX_LED_DURATION_S: f64 = 300.0
+priv const SENSOR_TEMP_NOTIFY_DELTA: f64 = 0.2
+priv const SENSOR_HUMIDITY_NOTIFY_DELTA: f64 = 1.0
+
+// ---- Exact JSON snapshot types for /remote (app.js) and /api/* (lark_cli) ---
+
+/// Voice option entry exposed in `RemoteSnapshot.voices`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct VoiceOption {
+    pub id: str,
+    pub name: str,
+}
+
+/// Companion summary block inside `RemoteSnapshot`.
+@derive(std.Eq, std.Show)
+pub struct RemoteCompanion {
+    pub id: str,
+    pub name: str,
+    pub owner_name: str,
+    pub form: str,
+    pub voice: str,
+    pub live_state: str,
+    pub portrait_url: Option<str> = .None,
+}
+
+/// Terminal entry inside `RemoteSnapshot.terminals`.
+@derive(std.Eq, std.Show)
+pub struct RemoteTerminal {
+    pub id: str,
+    pub name: str,
+    pub online: bool,
+    pub volume: i64,
+    pub battery_pct: Option<i8> = .None,
+    pub charging: Option<bool> = .None,
+    pub capabilities: Option<lark_edge.TerminalCapabilities> = .None,
+    pub sensors: Option<TerminalSensorsSnapshot> = .None,
+}
+
+/// Active timer entry inside `RemoteSnapshot.timers`.
+@derive(std.Eq, std.Show)
+pub struct RemoteTimerEntry {
+    pub id: str,
+    pub label: str,
+    pub say: str,
+    pub chime: str,
+    pub fire_at: str,
+    pub fire_at_local: str,
+    pub remaining_s: i64,
+    pub r#recur: Option<str> = .None,
+}
+
+/// Memory row entry inside `RemoteSnapshot.memories` (preserves raw JSON `value` & `updated_by`).
+@derive(std.Eq, std.Show)
+pub struct RemoteMemoryEntry {
+    pub scope: str,
+    pub key: str,
+    pub value_json: str,
+    pub version: i64,
+    pub updated_at: i64,
+    pub updated_by: Option<str> = .None,
+}
+
+/// Household room summary entry inside `RemoteSnapshot.household`.
+@derive(std.Eq, std.Show)
+pub struct HouseholdRoom {
+    pub companion_id: str,
+    pub name: str,
+    pub owner_name: str,
+    pub online: bool,
+    pub live_state: str,
+    pub volume: Option<i64> = .None,
+    pub battery_pct: Option<i8> = .None,
+    pub charging: Option<bool> = .None,
+    pub sensors: Option<TerminalSensorsSnapshot> = .None,
+}
+
+/// Active model roles block inside `RemoteSnapshot.models`.
+@derive(std.Eq, std.Show)
+pub struct RemoteModelsSnapshot {
+    pub primary: str,
+    pub fallback: str,
+    pub deep: str,
+    pub defaults: lark_llm.ModelSpecs,
+}
+
+/// Full mobile `/remote` & SSE state snapshot matching `web/remote/app.js` byte-for-byte.
+@derive(std.Eq, std.Show)
+pub struct RemoteSnapshot {
+    pub companion: RemoteCompanion,
+    pub terminals: Vec<RemoteTerminal>,
+    pub timers: Vec<RemoteTimerEntry>,
+    pub memories: Vec<RemoteMemoryEntry>,
+    pub voices: Vec<VoiceOption>,
+    pub household: Vec<HouseholdRoom> = [],
+    pub models: Option<RemoteModelsSnapshot> = .None,
+}
+
+/// One conversation history message inside `HistoryPage`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct HistoryItem {
+    pub id: str,
+    pub role: str,
+    pub speaker: str,
+    pub channel: str,
+    pub text: str,
+    pub ts_ms: i64,
+}
+
+/// Paginated conversation history matching `/remote/api/history`.
+@derive(std.Eq, std.Show)
+pub struct HistoryPage {
+    pub items: Vec<HistoryItem>,
+    pub has_more: bool,
+    pub next_cursor: Option<str> = .None,
+}
+
+/// Per-terminal diagnostic record returned by `Router.diagnostics`.
+@derive(std.Eq, std.Show)
+pub struct TerminalDiagnostic {
+    pub id: str,
+    pub companion_id: str,
+    pub board: str = "",
+    pub firmware: str = "",
+    pub reconnects: u64,
+    pub recording: bool,
+    pub busy: bool,
+    pub speaking: bool,
+    pub drawer: str,
+    pub custom: bool,
+    pub capabilities: lark_edge.TerminalCapabilities,
+    pub sensors: Option<TerminalSensorsSnapshot> = .None,
+}
+
+/// Daemon diagnostics snapshot returned by `/api/diagnostics`.
+@derive(std.Eq, std.Show)
+pub struct DiagnosticsSnapshot {
+    pub companions: u64,
+    pub terminals: Vec<TerminalDiagnostic>,
+    pub models: Map<str, str>,
+    pub timers: u64,
+}
+
+/// Request payload for zero-LLM intercom delivery.
+@derive(std.Eq, std.Show)
+pub struct IntercomRequest {
+    pub from_label: str,
+    pub from_companion_id: Option<str> = .None,
+    pub target: str,
+    pub message: str,
+}
+
+/// Delivery outcome returned by `deliver_intercom`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct IntercomResult {
+    pub count: u64,
+    pub companions: Vec<str>,
+    pub terminals: Vec<str>,
+    pub target_label: str,
+    pub matched: bool,
+}
+
+/// Prompt assembly input for `format_turn_prompt`.
+@derive(std.Eq, std.Show)
+pub struct TurnPromptInput {
+    pub text: str,
+    pub companion: lark_db.Companion,
+    pub speaker: Option<str> = .None,
+    pub event: Option<str> = .None,
+    pub reply_to: Option<str> = .None,
+}
+
+/// Hardware summary returned by `Router.hardware_info`.
+@derive(std.Eq, std.Show)
+pub struct TerminalHardwareInfo {
+    pub online: bool,
+    pub capabilities: lark_edge.TerminalCapabilities,
+    pub sensors: Option<TerminalSensorsSnapshot> = .None,
+}
+
+// ---- Exact JSON serializers -------------------------------------------------
+
+priv fn write_sensors_json(mut w: std.json.Writer, s: TerminalSensorsSnapshot) {
+    w.begin_object()
+    if s.temp_c is .Some(v) { w.field_f64("temp_c", v) }
+    if s.humidity_pct is .Some(v) { w.field_f64("humidity_pct", v) }
+    if s.battery_mv is .Some(v) { w.field_u64("battery_mv", v.to_u64()) }
+    w.field_bool("muted", s.muted)
+    w.field_bool("env_valid", s.env_valid)
+    w.field_bool("imu_valid", s.imu_valid)
+    w.field_str("updated_at", s.updated_at)
+    w.end_object()
+}
+
+priv fn write_raw_or_str_field(mut w: std.json.Writer, key: str, raw_json: str) {
+    if (try w.field_raw(key, raw_json)).is_err() {
+        w.field_str(key, raw_json)
+    }
+}
+
+/// Serializes `RemoteSnapshot` with exact `web/remote/app.js` JSON keys
+/// (`portraitUrl`, `recur`, `updated_by`, raw JSON `value`, omitting empty optional fields).
+pub fn RemoteSnapshot.to_json(snap: RemoteSnapshot) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+
+    w.key("companion")
+    w.begin_object()
+    w.field_str("id", snap.companion.id)
+    w.field_str("name", snap.companion.name)
+    w.field_str("owner_name", snap.companion.owner_name)
+    w.field_str("form", snap.companion.form)
+    w.field_str("voice", snap.companion.voice)
+    w.field_str("live_state", snap.companion.live_state)
+    if snap.companion.portrait_url is .Some(url) && !url.is_empty() {
+        w.field_str("portraitUrl", url)
+    }
+    w.end_object()
+
+    w.key("terminals")
+    w.begin_array()
+    for t in snap.terminals {
+        w.begin_object()
+        w.field_str("id", t.id)
+        w.field_str("name", t.name)
+        w.field_bool("online", t.online)
+        w.field_i64("volume", t.volume)
+        if t.battery_pct is .Some(b) { w.field_i64("battery_pct", b.to_i64()) }
+        if t.charging is .Some(c) { w.field_bool("charging", c) }
+        if t.capabilities is .Some(caps) { w.field("capabilities", caps) }
+        if t.sensors is .Some(sens) {
+            w.key("sensors")
+            write_sensors_json(mut w, sens)
+        }
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("timers")
+    w.begin_array()
+    for tm in snap.timers {
+        w.begin_object()
+        w.field_str("id", tm.id)
+        w.field_str("label", tm.label)
+        w.field_str("say", tm.say)
+        w.field_str("chime", tm.chime)
+        w.field_str("fire_at", tm.fire_at)
+        w.field_str("fire_at_local", tm.fire_at_local)
+        w.field_i64("remaining_s", tm.remaining_s)
+        if tm.r#recur is .Some(rc) && !rc.is_empty() {
+            w.field_str("recur", rc)
+        }
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("memories")
+    w.begin_array()
+    for m in snap.memories {
+        w.begin_object()
+        w.field_str("scope", m.scope)
+        w.field_str("key", m.key)
+        write_raw_or_str_field(mut w, "value", m.value_json)
+        w.field_i64("version", m.version)
+        w.field_i64("updated_at", m.updated_at)
+        if m.updated_by is .Some(ub) && !ub.is_empty() {
+            w.field_str("updated_by", ub)
+        }
+        w.end_object()
+    }
+    w.end_array()
+
+    w.field("voices", snap.voices)
+
+    if !snap.household.is_empty() {
+        w.key("household")
+        w.begin_array()
+        for room in snap.household {
+            w.begin_object()
+            w.field_str("companion_id", room.companion_id)
+            w.field_str("name", room.name)
+            w.field_str("owner_name", room.owner_name)
+            w.field_bool("online", room.online)
+            w.field_str("live_state", room.live_state)
+            if room.volume is .Some(v) { w.field_i64("volume", v) }
+            if room.battery_pct is .Some(b) { w.field_i64("battery_pct", b.to_i64()) }
+            if room.charging is .Some(c) { w.field_bool("charging", c) }
+            if room.sensors is .Some(sens) {
+                w.key("sensors")
+                write_sensors_json(mut w, sens)
+            }
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    if snap.models is .Some(ms) {
+        w.key("models")
+        w.begin_object()
+        w.field_str("primary", ms.primary)
+        w.field_str("fallback", ms.fallback)
+        w.field_str("deep", ms.deep)
+        w.field("defaults", ms.defaults)
+        w.end_object()
+    }
+
+    w.end_object()
+    w.finish()
+}
+
+/// Serializes `HistoryPage` matching `/remote/api/history`.
+pub fn HistoryPage.to_json(page: HistoryPage) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("items", page.items)
+    w.field_bool("has_more", page.has_more)
+    if page.next_cursor is .Some(c) && !c.is_empty() {
+        w.field_str("next_cursor", c)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a `lark_db.MessageCursor` into the base64url `next_cursor` token.
+pub fn encode_history_cursor(cursor: lark_db.MessageCursor) -> str {
+    let raw = "${cursor.before_ts}:${cursor.before_id}"
+    std.enc.base64_str(raw, .UrlNoPad)
+}
+
+/// Decodes a base64url `next_cursor` token back into a `lark_db.MessageCursor`.
+pub fn decode_history_cursor(raw: str) -> Option<lark_db.MessageCursor> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let bytes = match (try std.enc.base64_decode_vec(trimmed, .UrlNoPad)) {
+        .Ok(b) => b,
+        .Err(_) => match (try std.enc.base64_decode_vec(trimmed, .Url)) {
+            .Ok(b) => b,
+            .Err(_) => return .None,
+        },
+    }
+    let decoded = match (try std.text.from_utf8_slice(bytes.view_of())) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    let pair = match (try std.text.split_once(decoded, ":")) {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    let .Some(ts) = parse_i64_opt(pair.before) else { return .None }
+    if pair.after.is_empty() { return .None }
+    .Some(lark_db.MessageCursor { before_ts: ts, before_id: pair.after })
+}
+
+/// Serializes `DiagnosticsSnapshot` matching `/api/diagnostics`.
+pub fn DiagnosticsSnapshot.to_json(d: DiagnosticsSnapshot) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("companions", d.companions)
+    w.key("terminals")
+    w.begin_array()
+    for t in d.terminals {
+        w.begin_object()
+        w.field_str("id", t.id)
+        w.field_str("companion_id", t.companion_id)
+        w.field_u64("reconnects", t.reconnects)
+        w.field_bool("recording", t.recording)
+        w.field_bool("busy", t.busy)
+        w.field_bool("speaking", t.speaking)
+        w.field_str("drawer", t.drawer)
+        w.field_bool("custom", t.custom)
+        w.field("capabilities", t.capabilities)
+        if t.sensors is .Some(sens) {
+            w.key("sensors")
+            write_sensors_json(mut w, sens)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.key("models")
+    w.begin_object()
+    d.models.for_each { k, v => w.field_str(k, v) }
+    w.end_object()
+    w.field_u64("timers", d.timers)
+    w.end_object()
+    w.finish()
+}
+
+// ---- Exact [state: ...] prompt footer & turn prompt builder -----------------
+
+priv fn memory_index_summary(rows: [lark_db.MemoryRow], limit: u64) -> Option<str> {
+    if rows.is_empty() { return .None }
+    let shown_count = if rows.len() < limit { rows.len() } else { limit }
+    let shown: Vec<str> = Vec.with_capacity(shown_count)
+    for i in 0u64..shown_count {
+        shown.push(state_value(rows[i].key))
+    }
+    let base = std.text.join(shown, ", ")
+    if rows.len() > limit {
+        .Some("${base} +${rows.len() - limit} more")
+    } else {
+        .Some(base)
+    }
+}
+
+priv fn timer_summary_str(mut db: lark_db.LarkDb, companion_id: str, now_ms: i64) -> str needs { std.sys.Fs } {
+    let timers = sorted_active_timer_list(mut db, companion_id, .None)
+    if timers.is_empty() { return "none" }
+    let limit = if timers.len() < 3u64 { timers.len() } else { 3u64 }
+    let shown: Vec<str> = Vec.with_capacity(limit)
+    for i in 0u64..limit {
+        let (lbl, fire_ms) = timers[i]
+        let name = if lbl.is_empty() { "timer" } else { state_value(lbl) }
+        shown.push("\"${name}\" ${format_remaining(fire_ms - now_ms, 0i64)} left")
+    }
+    let more = if timers.len() > 3u64 { " +${timers.len() - 3u64} more" } else { "" }
+    "${timers.len()} active: ${std.text.join(shown, ", ")}${more}"
+}
+
+/// Formats the terminal-specific segment of the `[state: ...]` footer.
+pub fn terminal_summary_parts(
+    mut db: lark_db.LarkDb,
+    state_opt: Option<view TerminalState>,
+) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(state) = state_opt else { return ["terminal: offline"] }
+    let vol = (try db.get_terminal_volume(state.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME
+    let parts: Vec<str> = ["volume: ${vol}%"]
+    if state.info.board == "esp-box-3" {
+        if state.telemetry is .Some(tel) && tel.battery_pct >= 0i8 {
+            let chg = if tel.charging { " charging" } else { "" }
+            parts.push("battery: ${tel.battery_pct}%${chg}")
+        } else {
+            parts.push("battery: USB")
+        }
+    } else if state.telemetry is .Some(tel) && tel.battery_pct >= 0i8 {
+        let chg = if tel.charging { " charging" } else { "" }
+        parts.push("battery: ${tel.battery_pct}%${chg}")
+    }
+    if state.sensors is .Some(sens) {
+        if sens.env_valid {
+            let env_parts: Vec<str> = []
+            if sens.temp_c is .Some(tc) { env_parts.push("temp=${format_f64_tenths(tc)}C") }
+            if sens.humidity_pct is .Some(rh) { env_parts.push("${round_f64_i64(rh)}%RH") }
+            if !env_parts.is_empty() {
+                parts.push(std.text.join(env_parts, " "))
+            }
+        }
+        if sens.muted {
+            parts.push("MIC MUTED")
+        }
+    }
+    if state.capabilities.led {
+        parts.push("led")
+    }
+    parts
+}
+
+/// Builds the exact single-line `[state: ...]` prompt footer matching `brain/src/router_voice.ts`.
+/// Indexes up to 12 `family:` keys and 8 `mem:` keys, omitting both when empty and never dumping values.
+pub fn format_state_footer(
+    mut db: lark_db.LarkDb,
+    companion: lark_db.Companion,
+    terminal: Option<view TerminalState>,
+    now_ms: i64,
+    tz_offset_secs: Option<i32> = .None,
+    tz_name: Option<str> = .None,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let clock = lark_llm.format_clock_parts(now_ms, tz_offset_secs, tz_name)
+    let form_s = if companion.form.is_empty() { "none" } else { state_value(companion.form) }
+    let voice_s = if companion.voice.is_empty() { lark_dsp.DEFAULT_VOICE } else { state_value(companion.voice) }
+    let parts: Vec<str> = [
+        "now: ${clock.weekday_short} ${clock.date} ${clock.time} (${clock.timezone})",
+        "form: ${form_s}",
+        "voice: ${voice_s}",
+    ]
+    let owner = companion.owner_name.trim()
+    if !owner.is_empty() {
+        parts.push("owner: ${state_value(owner)}")
+    }
+    if !companion.configured {
+        parts.push("setup: pending")
+    }
+    let term_parts = terminal_summary_parts(mut db, terminal)
+    Vec.append_move(mut parts, move term_parts)
+    parts.push("timers: ${timer_summary_str(mut db, companion.id, now_ms)}")
+
+    let shared_rows = (try db.list_memory("shared")).ok() ?? []
+    if memory_index_summary(shared_rows.view_of(), 12u64) is .Some(fk) {
+        parts.push("family: ${fk}")
+    }
+    let personal_rows = (try db.list_memory("companion:${std.text.lower(companion.id)}")).ok() ?? []
+    if memory_index_summary(personal_rows.view_of(), 8u64) is .Some(pk) {
+        parts.push("mem: ${pk}")
+    }
+    "[state: ${std.text.join(parts, " · ")}]"
+}
+
+/// Builds the full turn prompt (`Speaker:`/`Event:` header, raw text, and live `[state: ...]` footer).
+pub fn format_turn_prompt(
+    mut db: lark_db.LarkDb,
+    turn: TurnPromptInput,
+    terminal: Option<view TerminalState>,
+    now_ms: i64,
+    tz_offset_secs: Option<i32> = .None,
+    tz_name: Option<str> = .None,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let header = match turn.event {
+        .Some(ev) => "Event: ${ev}",
+        .None => {
+            let reply_suffix = match turn.reply_to {
+                .Some(rt) => ", replying to ${rt} (Delta Chat)",
+                .None => "",
+            }
+            let owner = turn.companion.owner_name.trim()
+            let default_speaker = if !owner.is_empty() {
+                "in person (likely ${state_value(owner)}, your primary user)"
+            } else {
+                "in person (name unknown)"
+            }
+            let speaker = turn.speaker ?? default_speaker
+            "Speaker: ${speaker}${reply_suffix}"
+        }
+    }
+    let footer = format_state_footer(mut db, turn.companion, terminal, now_ms, tz_offset_secs, tz_name)
+    "${header}\n${turn.text}\n${footer}"
+}
+
+/// Spoken confirmation phrase returned to the intercom sender room.
+pub fn intercom_confirmation(target: str, target_label: str, count: u64) -> str {
+    let is_all = std.text.lower(target.trim()) == "all"
+    let label = if is_all { "all rooms" } else { target_label }
+    if count > 0u64 {
+        "Sent to ${label}."
+    } else if is_all {
+        "No other rooms are online right now."
+    } else {
+        "${label} isn't online right now."
+    }
+}
+
+// ---- Procedural ambient soundscape synthesis (16 kHz mono s16le) ------------
+
+/// Generates procedural 16 kHz mono s16le ambient PCM (`rain`, `pink`, `brown`, `ocean`,
+/// `campfire`, `lullaby`), capped at 30 seconds per buffer chunk for responsive playback.
+@overflow(wrap)
+pub fn synth_ambient_pcm16(kind: str, duration_s: i64) -> Vec<u8> {
+    let clamped_s: u64 = if duration_s < 1i64 {
+        1u64
+    } else if duration_s > 30i64 {
+        30u64
+    } else {
+        duration_s.to_u64()
+    }
+    if kind == "lullaby" {
+        let notes = [
+            lark_dsp.NoteEvent { note: "C4", beats: 1.0 },
+            lark_dsp.NoteEvent { note: "E4", beats: 1.0 },
+            lark_dsp.NoteEvent { note: "G4", beats: 1.0 },
+            lark_dsp.NoteEvent { note: "E4", beats: 1.0 },
+            lark_dsp.NoteEvent { note: "F4", beats: 1.0 },
+            lark_dsp.NoteEvent { note: "A4", beats: 1.0 },
+            lark_dsp.NoteEvent { note: "G4", beats: 2.0 },
+        ]
+        return lark_dsp.synth_tune(notes, 72.0, "hum", lark_dsp.SAMPLE_RATE)
+    }
+    let total_samples = clamped_s * lark_dsp.SAMPLE_RATE.to_u64()
+    let out = Vec.zeroed_u8(total_samples * 2u64)
+    let state: u64 = 0x5eed_cafe_1234_5678u64
+    let lp: f64 = 0.0
+    let lp2: f64 = 0.0
+    let alpha = if kind == "brown" {
+        0.04
+    } else if kind == "ocean" {
+        0.06
+    } else if kind == "campfire" {
+        0.09
+    } else if kind == "pink" {
+        0.15
+    } else {
+        // rain
+        0.24
+    }
+    for i in 0u64..total_samples {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        let raw_i32 = (state >> 32u64).to_i32()
+        let white = raw_i32.to_f64() / 2147483648.0
+        lp = lp + alpha * (white - lp)
+        lp2 = lp2 + (alpha * 0.5) * (lp - lp2)
+        let sample = lp2 * 0.35
+        // Gentle 0.5s fade-in and fade-out to avoid clicks.
+        let fade_n: u64 = 8000u64
+        let env = if i < fade_n {
+            i.to_f64() / fade_n.to_f64()
+        } else if i + fade_n > total_samples {
+            (total_samples - i).to_f64() / fade_n.to_f64()
+        } else {
+            1.0
+        }
+        let s16 = (sample * env * 32767.0).to_i16()
+        let u = s16.to_u16()
+        out[i * 2u64] = (u & 0xffu16).to_u8()
+        out[i * 2u64 + 1u64] = (u >> 8u16).to_u8()
+    }
+    out
+}
+
+// ---- Thread-safe Router -----------------------------------------------------
+
+/// Runtime configuration options for `Router`.
+@derive(std.Eq, std.Show)
+pub struct RouterConfig {
+    pub data_dir: str = "",
+    pub http_port: u16 = 8765u16,
+    pub opentunnel_bin: Option<str> = .None,
+    pub dc_bin: Option<str> = .None,
+    pub dc_relay: str = DEFAULT_CHATMAIL_RELAY,
+    pub portrait_endpoint: str = PORTRAIT_ENDPOINT,
+    pub portrait_api_key: Option<str> = .None,
+    pub tz_offset_secs: Option<i32> = .None,
+    pub tz_name: Option<str> = .None,
+    pub timer_min_seconds: f64 = 1.0,
+}
+
+priv struct RouterState {
+    db: lark_db.LarkDb,
+    db_path: str,
+    library: Option<lark_library.Library>,
+    brain: Option<lark_llm.Brain>,
+    timers: TimerScheduler,
+    captures: CaptureStore,
+    remote: RemoteManager,
+    portraits: PortraitManager,
+    dc: Option<DcService>,
+    terminals: Map<str, TerminalState>,
+    models: Map<str, str>,
+    portrait_cache: Map<str, bool>,
+    next_stream: u32,
+    tz_offset_secs: Option<i32>,
+    tz_name: Option<str>,
+    closed: bool,
+}
+
+/// Thread-safe facade coordinating `LarkDb`, `Library`, `Edge`, `Brain`, `TimerScheduler`,
+/// `CaptureStore`, `RemoteManager`, `PortraitManager`, `DcService`, and SSE `ChangeNotifier`.
+/// Structurally linear; clone handles with `Router.share(r)` and release with `Router.release(move r)`.
+pub linear struct Router {
+    priv state: Shared<Mutex<RouterState>>,
+    priv edge: Shared<Mutex<Option<lark_edge.Edge>>>,
+    priv notifier: ChangeNotifier,
+}
+
+/// Constructs a new `Router` taking ownership of `db` and optional `edge`, `library`, and `brain`.
+pub fn Router.new(
+    config: RouterConfig,
+    move db: lark_db.LarkDb,
+    move edge: Option<lark_edge.Edge> = .None,
+    move library: Option<lark_library.Library> = .None,
+    move brain: Option<lark_llm.Brain> = .None,
+) -> Router needs { std.sys.Fs } {
+    let db_path = db.path.clone()
+    let remote = RemoteManager.new(mut db, config.http_port, config.opentunnel_bin)
+    let captures = CaptureStore.new(std.path.join(config.data_dir, "captures"))
+    let portraits = PortraitManager.new(config.data_dir, config.portrait_endpoint, config.portrait_api_key)
+    let timers = TimerScheduler.new(TimerSchedulerConfig {
+        min_seconds: config.timer_min_seconds,
+        tz_offset_secs: config.tz_offset_secs,
+        tz_name: config.tz_name.clone(),
+    })
+    let dc_opt: Option<DcService> = if !config.data_dir.is_empty() {
+        .Some(DcService.new(
+            std.path.join(config.data_dir, "deltachat"),
+            config.dc_bin,
+            config.dc_relay,
+        ))
+    } else {
+        .None
+    }
+
+    let st = RouterState {
+        db: move db,
+        db_path,
+        library: move library,
+        brain: move brain,
+        timers,
+        captures,
+        remote,
+        portraits,
+        dc: move dc_opt,
+        terminals: Map.new(),
+        models: Map.new(),
+        portrait_cache: Map.new(),
+        next_stream: 1u32,
+        tz_offset_secs: config.tz_offset_secs,
+        tz_name: config.tz_name.clone(),
+        closed: false,
+    }
+    Router {
+        state: Shared.new_mutex(move st),
+        edge: Shared.new_mutex(move edge),
+        notifier: ChangeNotifier.new(),
+    }
+}
+
+/// Shares another thread-safe handle to the same live `Router`.
+pub fn Router.share(r: Router) -> Router {
+    Router {
+        state: r.state.share(),
+        edge: r.edge.share(),
+        notifier: r.notifier.share(),
+    }
+}
+
+/// Marks `Router` closed, aborts active terminal modes, closes `Edge` & `RemoteManager`, and wakes SSE waiters.
+pub fn Router.close(r: Router) {
+    Shared.with_mutex(r.state) { mut st =>
+        st.closed = true
+        st.timers.stop()
+        st.remote.close()
+        let tids: Vec<str> = []
+        st.terminals.for_each { k, _v => tids.push(k.clone()) }
+        for tid in tids {
+            if st.terminals.remove(tid) is .Some(t) {
+                abort_terminal(mut t)
+            }
+        }
+    }
+    Shared.with_mutex(r.edge) { mut edge_opt =>
+        if edge_opt is .Some(e) {
+            e.close()
+        }
+    }
+    r.notifier.close()
+}
+
+/// Releases this `Router` handle, cleanly closing linear resources on the last reference.
+pub fn Router.release(move r: Router) needs { std.sys.Fs, std.sys.Process } {
+    let Router { state, edge, notifier } = move r
+    Shared.release_mutex_with(move edge) { move edge_opt =>
+        if move edge_opt is .Some(e) {
+            lark_edge.Edge.release(move e)
+        }
+    }
+    Shared.release_mutex_with(move state) { move st =>
+        let RouterState { db, library, brain, dc, .. } = move st
+        if move dc is .Some(d) { DcService.close(move d) }
+        if move brain is .Some(b) { lark_llm.Brain.close(move b) }
+        if move library is .Some(l) { lark_library.Library.close(move l) }
+        lark_db.LarkDb.close(move db)
+    }
+    ChangeNotifier.release(move notifier)
+}
+
+// ---- SSE ChangeNotifier forwarding ------------------------------------------
+
+/// Returns the current monotonic state change version for SSE `/remote/events`.
+pub fn Router.subscribe_version(r: Router) -> u64 {
+    r.notifier.version()
+}
+
+/// Notifies all SSE listeners that companion/terminal/timer/memory/model state changed.
+pub fn Router.notify(r: Router) -> u64 {
+    r.notifier.notify()
+}
+
+/// Blocks up to `timeout_ns` until state version advances past `since`.
+pub fn Router.wait_change(r: Router, since: u64, timeout_ns: u64) -> Option<u64> {
+    r.notifier.wait_since(since, timeout_ns)
+}
+
+// ---- Internal Effect & Edge dispatch ----------------------------------------
+
+priv fn alloc_stream_id(r: Router) -> u32 {
+    let from_edge: Option<u32> = Shared.with_mutex(r.edge) { mut edge_opt =>
+        match edge_opt {
+            .Some(e) => .Some(e.next_stream_id()),
+            .None => .None,
+        }
+    }
+    if from_edge is .Some(sid) { return sid }
+    Shared.with_mutex(r.state) { mut st =>
+        let sid = st.next_stream
+        st.next_stream += 1u32
+        sid
+    }
+}
+
+priv fn apply_ui_effects(r: Router, effects: Vec<UiEffect>) {
+    let should_notify = false
+    for eff in effects {
+        match eff {
+            .Render { terminal_id, screen } => {
+                Shared.with_mutex(r.edge) { mut edge_opt =>
+                    if edge_opt is .Some(e) {
+                        let _ = try e.render(terminal_id, screen)
+                    }
+                }
+            }
+            .Power { terminal_id, level } => {
+                Shared.with_mutex(r.edge) { mut edge_opt =>
+                    if edge_opt is .Some(e) {
+                        let _ = try e.power(terminal_id, level)
+                    }
+                }
+            }
+            .Volume { terminal_id, level } => {
+                Shared.with_mutex(r.edge) { mut edge_opt =>
+                    if edge_opt is .Some(e) {
+                        let _ = try e.volume(terminal_id, level)
+                    }
+                }
+            }
+            .Chime { terminal_id, kind } => {
+                Shared.with_mutex(r.edge) { mut edge_opt =>
+                    if edge_opt is .Some(e) {
+                        let _ = try e.chime(terminal_id, kind)
+                    }
+                }
+            }
+            .StartRec { terminal_id } => {
+                Shared.with_mutex(r.edge) { mut edge_opt =>
+                    if edge_opt is .Some(e) {
+                        let _ = try e.rec_start(terminal_id)
+                    }
+                }
+            }
+            .CancelRec { terminal_id } => {
+                Shared.with_mutex(r.edge) { mut edge_opt =>
+                    if edge_opt is .Some(e) {
+                        let _ = try e.rec_cancel(terminal_id)
+                    }
+                }
+            }
+            .StopAudio { terminal_id } => {
+                Shared.with_mutex(r.edge) { mut edge_opt =>
+                    if edge_opt is .Some(e) {
+                        let _ = try e.stop_audio(terminal_id)
+                    }
+                }
+            }
+            .PreviewVoice { terminal_id, voice_id } => {
+                let sid = alloc_stream_id(r)
+                Shared.with_mutex(r.edge) { mut edge_opt =>
+                    if edge_opt is .Some(e) {
+                        let _ = try e.speak_start(terminal_id, sid, voice_id)
+                    }
+                }
+            }
+            .UnpairContact { .. } => ()
+            .Notify => { should_notify = true }
+        }
+    }
+    if should_notify {
+        let _ = r.notifier.notify()
+    }
+}
+
+priv fn build_ui_env(mut st: RouterState, companion_id: str, now_ms: i64) -> UiRenderEnv needs { std.sys.Fs } {
+    let online_ids: Vec<str> = []
+    st.terminals.for_each { _tid, t =>
+        online_ids.push(t.companion_id.clone())
+    }
+    let portrait_rgb565: Option<Vec<u8>> = .None
+    let portrait_side: u32 = 0u32
+    if ((try st.db.get_companion(companion_id)).ok() ?? .None) is .Some(comp) && !comp.portrait_id.is_empty() {
+        if st.portraits.load_pose_rgb565(comp.portrait_id, "idle") is .Some(bytes) {
+            portrait_rgb565 = .Some(bytes)
+            portrait_side = lark_edge.DEFAULT_PORTRAIT_SIDE
+        }
+    }
+    UiRenderEnv {
+        now_ms,
+        online_companion_ids: online_ids,
+        portrait_rgb565,
+        portrait_side,
+    }
+}
+
+priv fn default_companion_locked(mut st: RouterState) -> Option<lark_db.Companion> needs { std.sys.Fs } {
+    let list = (try st.db.list_companions()).ok() ?? []
+    list.get_cloned(0u64)
+}
+
+priv fn terminal_companion_locked(mut st: RouterState, terminal_id: str) -> Option<str> needs { std.sys.Fs } {
+    if ((try st.db.get_terminal(terminal_id)).ok() ?? .None) is .Some(row) {
+        if row.companion_id is .Some(cid) {
+            if ((try st.db.get_companion(cid)).ok() ?? .None).is_some() {
+                return .Some(cid)
+            }
+        }
+    }
+    match default_companion_locked(mut st) {
+        .Some(c) => .Some(c.id),
+        .None => .None,
+    }
+}
+
+priv fn live_state_locked(st: RouterState, companion_id: str) -> str {
+    let cid = std.text.lower(companion_id)
+    let found: Option<str> = .None
+    st.terminals.for_each { _tid, t =>
+        if found.is_none() && std.text.lower(t.companion_id) == cid {
+            found = .Some(status_of(t).as_str())
+        }
+    }
+    found ?? "offline"
+}
+
+priv fn remote_terminals_locked(mut st: RouterState, companion_id: str) -> Vec<RemoteTerminal> needs { std.sys.Fs } {
+    let cid = std.text.lower(companion_id)
+    let rows = (try st.db.list_terminals_with_volume(cid)).ok() ?? []
+    let vol_map: Map<str, i64> = Map.new()
+    for row in rows {
+        vol_map.insert(row.id.clone(), row.volume)
+    }
+    let missing: Vec<str> = []
+    st.terminals.for_each { tid, t =>
+        if std.text.lower(t.companion_id) == cid && !vol_map.contains(tid) {
+            missing.push(tid.clone())
+        }
+    }
+    if !missing.is_empty() {
+        let extra = (try st.db.get_terminal_volumes(missing.view_of())).ok() ?? Map.new()
+        extra.for_each { k, v => vol_map.insert(k.clone(), v) }
+    }
+
+    let seen: Set<str> = Set.new()
+    let out: Vec<RemoteTerminal> = []
+    st.terminals.for_each { tid, t =>
+        if std.text.lower(t.companion_id) != cid { return }
+        let _ = seen.insert(tid.clone())
+        let vol = vol_map.lookup(tid) ?? lark_db.DEFAULT_TERMINAL_VOLUME
+        let (bat, chg): (Option<i8>, Option<bool>) = match t.telemetry {
+            .Some(tel) => (.Some(tel.battery_pct), .Some(tel.charging)),
+            .None => (.None, .None),
+        }
+        out.push(RemoteTerminal {
+            id: tid.clone(),
+            name: tid.clone(),
+            online: true,
+            volume: vol,
+            battery_pct: bat,
+            charging: chg,
+            capabilities: .Some(t.capabilities),
+            sensors: t.sensors.clone(),
+        })
+    }
+    for row in rows {
+        if seen.contains(row.id) { continue }
+        out.push(RemoteTerminal {
+            id: row.id.clone(),
+            name: row.id.clone(),
+            online: false,
+            volume: row.volume,
+        })
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+priv fn portrait_url_locked(mut st: RouterState, comp: lark_db.Companion) -> Option<str> needs { std.sys.Fs } {
+    if comp.portrait_id.is_empty() { return .None }
+    let pid = comp.portrait_id.clone()
+    let present: bool = match st.portrait_cache.lookup(pid) {
+        .Some(v) => v,
+        .None => {
+            let exists = match st.portraits.sheet_path(pid) {
+                .Some(p) => (try std.sys.Fs.exists(p)).ok() ?? false,
+                .None => false,
+            }
+            st.portrait_cache.insert(pid.clone(), exists)
+            exists
+        }
+    }
+    if !present { return .None }
+    .Some("${PORTRAIT_PATH}?v=${url_encode_component(pid)}")
+}
+
+priv fn voice_options_all() -> Vec<VoiceOption> {
+    let catalog = lark_dsp.voice_catalog()
+    let out: Vec<VoiceOption> = Vec.with_capacity(catalog.len())
+    for v in catalog {
+        out.push(VoiceOption { id: v.id.clone(), name: v.name.clone() })
+    }
+    out
+}
+
+// ---- Public snapshots, history, diagnostics ---------------------------------
+
+/// Builds the full `/remote` snapshot for `companion_id` at `now_ms`.
+pub fn Router.snapshot(
+    r: Router,
+    companion_id: str,
+    now_ms_opt: Option<i64> = .None,
+) -> RemoteSnapshot needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    Shared.with_mutex(r.state) { mut st =>
+        let all_comps = (try st.db.list_companions()).ok() ?? []
+        let household: Vec<HouseholdRoom> = []
+        for c in all_comps {
+            let terms = remote_terminals_locked(mut st, c.id)
+            if terms.is_empty() { continue }
+            let primary_idx: u64 = 0u64
+            let any_online = false
+            for i in 0u64..terms.len() {
+                if terms[i].online {
+                    if !any_online { primary_idx = i }
+                    any_online = true
+                }
+            }
+            let primary = terms[primary_idx].clone()
+            household.push(HouseholdRoom {
+                companion_id: c.id.clone(),
+                name: c.name.clone(),
+                owner_name: c.owner_name.clone(),
+                online: any_online,
+                live_state: live_state_locked(st, c.id),
+                volume: .Some(primary.volume),
+                battery_pct: primary.battery_pct,
+                charging: primary.charging,
+                sensors: primary.sensors,
+            })
+        }
+
+        let comp_opt: Option<lark_db.Companion> = match ((try st.db.get_companion(companion_id)).ok() ?? .None) {
+            .Some(c) => .Some(c),
+            .None => default_companion_locked(mut st),
+        }
+        let voices = voice_options_all()
+
+        let models_opt: Option<RemoteModelsSnapshot> = match st.brain {
+            .Some(b) => match (try b.get_models(mut st.db)) {
+                .Ok(mv) => .Some(RemoteModelsSnapshot {
+                    primary: mv.primary,
+                    fallback: mv.fallback,
+                    deep: mv.deep,
+                    defaults: mv.defaults,
+                }),
+                .Err(_) => .None,
+            },
+            .None => .None,
+        }
+
+        let .Some(comp) = comp_opt else {
+            return RemoteSnapshot {
+                companion: RemoteCompanion {
+                    id: companion_id.clone(),
+                    name: "Lark",
+                    owner_name: "",
+                    form: "",
+                    voice: lark_dsp.DEFAULT_VOICE,
+                    live_state: "offline",
+                },
+                terminals: [],
+                timers: [],
+                memories: [],
+                voices,
+                household,
+                models: models_opt,
+            }
+        }
+
+        let portrait_url = portrait_url_locked(mut st, comp)
+        let timer_rows = (try st.db.list_timers(.Some(comp.id.clone()))).ok() ?? []
+        let timers: Vec<RemoteTimerEntry> = Vec.with_capacity(timer_rows.len())
+        for row in timer_rows {
+            let ts = timer_state_from_row(row, now_ms, st.tz_offset_secs, st.tz_name)
+            timers.push(RemoteTimerEntry {
+                id: ts.id,
+                label: ts.label,
+                say: ts.say,
+                chime: ts.chime,
+                fire_at: ts.fire_at,
+                fire_at_local: ts.fire_at_local,
+                remaining_s: ts.remaining_s,
+                r#recur: ts.r#recur,
+            })
+        }
+
+        let shared_mem = (try st.db.list_memory("shared")).ok() ?? []
+        let personal_mem = (try st.db.list_memory("companion:${std.text.lower(comp.id)}")).ok() ?? []
+        let memories: Vec<RemoteMemoryEntry> = Vec.with_capacity(shared_mem.len() + personal_mem.len())
+        for m in shared_mem {
+            memories.push(RemoteMemoryEntry {
+                scope: m.scope.clone(),
+                key: m.key.clone(),
+                value_json: m.value_json.clone(),
+                version: m.version,
+                updated_at: m.updated_at,
+                updated_by: if m.updated_by.is_empty() { .None } else { .Some(m.updated_by.clone()) },
+            })
+        }
+        for m in personal_mem {
+            memories.push(RemoteMemoryEntry {
+                scope: m.scope.clone(),
+                key: m.key.clone(),
+                value_json: m.value_json.clone(),
+                version: m.version,
+                updated_at: m.updated_at,
+                updated_by: if m.updated_by.is_empty() { .None } else { .Some(m.updated_by.clone()) },
+            })
+        }
+
+        RemoteSnapshot {
+            companion: RemoteCompanion {
+                id: comp.id.clone(),
+                name: comp.name.clone(),
+                owner_name: comp.owner_name.clone(),
+                form: comp.form.clone(),
+                voice: if comp.voice.is_empty() { lark_dsp.DEFAULT_VOICE } else { comp.voice.clone() },
+                live_state: live_state_locked(st, comp.id),
+                portrait_url,
+            },
+            terminals: remote_terminals_locked(mut st, comp.id),
+            timers,
+            memories,
+            voices,
+            household,
+            models: models_opt,
+        }
+    }
+}
+
+/// Returns paginated history matching `/remote/api/history`.
+pub fn Router.history(
+    r: Router,
+    companion_id: str,
+    channel: lark_db.RemoteHistoryChannel,
+    contact: str,
+    q: str,
+    limit: i64,
+    cursor_token: Option<str> = .None,
+) -> HistoryPage needs { std.sys.Fs } {
+    let cursor: Option<lark_db.MessageCursor> = match cursor_token {
+        .Some(tok) => decode_history_cursor(tok),
+        .None => .None,
+    }
+    Shared.with_mutex(r.state) { mut st =>
+        let page = (try st.db.list_remote_messages(lark_db.RemoteHistoryQuery {
+            companion_id: companion_id.clone(),
+            channel,
+            contact: contact.clone(),
+            q: q.clone(),
+            limit,
+            cursor,
+        })).ok() ?? lark_db.MessagePage { messages: [], has_more: false }
+        let comp_name = match ((try st.db.get_companion(companion_id)).ok() ?? .None) {
+            .Some(c) => c.name,
+            .None => "Companion",
+        }
+        let items: Vec<HistoryItem> = Vec.with_capacity(page.messages.len())
+        for msg in page.messages {
+            let speaker = if msg.role == "assistant" || msg.role == "companion" {
+                comp_name.clone()
+            } else {
+                msg.sender.clone()
+            }
+            items.push(HistoryItem {
+                id: msg.id.clone(),
+                role: msg.role.clone(),
+                speaker,
+                channel: msg.channel.clone(),
+                text: msg.text.trim(),
+                ts_ms: msg.ts_ms,
+            })
+        }
+        let next_cursor: Option<str> = match page.next_cursor {
+            .Some(nc) => .Some(encode_history_cursor(nc)),
+            .None => .None,
+        }
+        HistoryPage {
+            items,
+            has_more: page.has_more,
+            next_cursor,
+        }
+    }
+}
+
+/// Builds a live daemon diagnostics snapshot.
+pub fn Router.diagnostics(r: Router) -> DiagnosticsSnapshot needs { std.sys.Fs } {
+    Shared.with_mutex(r.state) { mut st =>
+        let comps = ((try st.db.list_companions()).ok() ?? []).len()
+        let timers = ((try st.db.list_timers(.None)).ok() ?? []).len()
+        let terms: Vec<TerminalDiagnostic> = []
+        st.terminals.for_each { _tid, t =>
+            let drawer_s = match t.mode {
+                .Drawer { drawer, .. } => drawer.as_str(),
+                _ => "",
+            }
+            let busy = (t.mode is .Thinking { .. }) || (t.mode is .Speaking { active_turn: true, .. })
+            terms.push(TerminalDiagnostic {
+                id: t.id.clone(),
+                companion_id: t.companion_id.clone(),
+                board: t.info.board.clone(),
+                firmware: t.info.firmware.clone(),
+                reconnects: t.info.reconnects,
+                recording: t.mode is .Recording { .. },
+                busy,
+                speaking: t.mode is .Speaking { .. },
+                drawer: drawer_s,
+                custom: t.mode is .Custom { .. },
+                capabilities: t.capabilities,
+                sensors: t.sensors.clone(),
+            })
+        }
+        DiagnosticsSnapshot {
+            companions: comps,
+            terminals: terms,
+            models: st.models.clone(),
+            timers,
+        }
+    }
+}
+
+/// Returns the `[state: ...]` summary line for `terminal_id`.
+pub fn Router.state_summary(
+    r: Router,
+    terminal_id: str,
+    now_ms_opt: Option<i64> = .None,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    Shared.with_mutex(r.state) { mut st =>
+        let comp_opt: Option<lark_db.Companion> = match st.terminals.get_view(terminal_id) {
+            .Some(t) => (try st.db.get_companion(t.companion_id)).ok() ?? .None,
+            .None => match ((try st.db.get_terminal(terminal_id)).ok() ?? .None) {
+                .Some(row) => match row.companion_id {
+                    .Some(cid) => (try st.db.get_companion(cid)).ok() ?? .None,
+                    .None => default_companion_locked(mut st),
+                },
+                .None => default_companion_locked(mut st),
+            },
+        }
+        let t_view = st.terminals.get_view(terminal_id)
+        match comp_opt {
+            .Some(comp) => format_state_footer(mut st.db, comp, t_view, now_ms, st.tz_offset_secs, st.tz_name),
+            .None => "[state: ${std.text.join(terminal_summary_parts(mut st.db, t_view), " · ")}]",
+        }
+    }
+}
+
+/// Returns live hardware capabilities and sensors for `terminal_id`, if online.
+pub fn Router.hardware_info(r: Router, terminal_id: str) -> Option<TerminalHardwareInfo> {
+    Shared.with_mutex(r.state) { mut st =>
+        let .Some(t) = st.terminals.get_view(terminal_id) else { return .None }
+        .Some(TerminalHardwareInfo {
+            online: true,
+            capabilities: t.capabilities,
+            sensors: t.sensors.clone(),
+        })
+    }
+}
+
+/// Finds the first online terminal attached to `companion_id`.
+pub fn Router.terminal_for_companion(r: Router, companion_id: str) -> Option<str> {
+    let cid = std.text.lower(companion_id)
+    Shared.with_mutex(r.state) { mut st =>
+        let found: Option<str> = .None
+        st.terminals.for_each { tid, t =>
+            if found.is_none() && std.text.lower(t.companion_id) == cid {
+                found = .Some(tid.clone())
+            }
+        }
+        found
+    }
+}
+
+/// Lists all companions persisted in `LarkDb`.
+pub fn Router.list_companions(r: Router) -> Vec<lark_db.Companion> needs { std.sys.Fs } fails { lark_db.DbError } {
+    Shared.with_mutex(r.state) { mut st => st.db.list_companions()? }
+}
+
+/// Fetches a single companion by ID.
+pub fn Router.get_companion(r: Router, id: str) -> Option<lark_db.Companion> needs { std.sys.Fs } fails { lark_db.DbError } {
+    Shared.with_mutex(r.state) { mut st => st.db.get_companion(id)? }
+}
+
+/// Inserts or updates a companion record and notifies SSE listeners.
+pub fn Router.upsert_companion(r: Router, input: lark_db.CompanionUpsert) -> lark_db.Companion needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
+    let comp = Shared.with_mutex(r.state) { mut st => st.db.upsert_companion(input)? }
+    let _ = r.notifier.notify()
+    comp
+}
+
+/// Patches a companion record and notifies SSE listeners.
+pub fn Router.patch_companion(r: Router, id: str, patch: lark_db.CompanionPatch) -> Option<lark_db.Companion> needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
+    let comp = Shared.with_mutex(r.state) { mut st => st.db.patch_companion(id, patch)? }
+    let _ = r.notifier.notify()
+    comp
+}
+
+/// Deletes a companion record and notifies SSE listeners.
+pub fn Router.delete_companion(r: Router, id: str) needs { std.sys.Fs } fails { lark_db.DbError } {
+    Shared.with_mutex(r.state) { mut st => st.db.delete_companion(id)? }
+    let _ = r.notifier.notify()
+}
+
+/// Lists all persisted hardware terminals.
+pub fn Router.list_terminals(r: Router) -> Vec<lark_db.Terminal> needs { std.sys.Fs } fails { lark_db.DbError } {
+    Shared.with_mutex(r.state) { mut st => st.db.list_terminals()? }
+}
+
+/// Lists memory rows for `scope` (`"shared"` or `"companion:<id>"`).
+pub fn Router.list_memory(r: Router, scope: str) -> Vec<lark_db.MemoryRow> needs { std.sys.Fs } fails { lark_db.DbError } {
+    Shared.with_mutex(r.state) { mut st => st.db.list_memory(scope)? }
+}
+
+/// Writes or updates a memory entry and notifies SSE listeners.
+pub fn Router.put_memory(r: Router, input: lark_db.MemoryPut) -> lark_db.MemoryRow needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
+    let row = Shared.with_mutex(r.state) { mut st => st.db.put_memory(input)? }
+    let _ = r.notifier.notify()
+    row
+}
+
+/// Appends to a list memory entry and notifies SSE listeners.
+pub fn Router.append_memory(r: Router, input: lark_db.MemoryAppend) -> lark_db.MemoryRow needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
+    let row = Shared.with_mutex(r.state) { mut st => st.db.append_memory(input)? }
+    let _ = r.notifier.notify()
+    row
+}
+
+/// Removes an item from a list memory entry and notifies SSE listeners.
+pub fn Router.remove_memory_item(r: Router, input: lark_db.MemoryRemove) -> lark_db.RemoveMemoryResult needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
+    let res = Shared.with_mutex(r.state) { mut st => st.db.remove_memory_item(input)? }
+    let _ = r.notifier.notify()
+    res
+}
+
+/// Deletes a memory entry and notifies SSE listeners.
+pub fn Router.delete_memory(r: Router, scope: str, key: str) needs { std.sys.Fs } fails { lark_db.DbError } {
+    Shared.with_mutex(r.state) { mut st => st.db.delete_memory(scope, key)? }
+    let _ = r.notifier.notify()
+}
+
+/// Updates a model health state entry (e.g. `"stt": "ready"`, `"tts": "ready"`).
+pub fn Router.set_model_status(r: Router, name: str, status: str) {
+    Shared.with_mutex(r.state) { mut st =>
+        st.models.insert(name.clone(), status.clone())
+    }
+    let _ = r.notifier.notify()
+}
+
+// ---- Terminal lifecycle & UI pointer/input handlers -------------------------
+
+/// Registers a newly connected hardware terminal, restores volume/brightness, and renders Home.
+pub fn Router.on_terminal_connected(
+    r: Router,
+    info: lark_edge.TerminalInfo,
+    now_ms_opt: Option<i64> = .None,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let effects: Vec<UiEffect> = []
+    Shared.with_mutex(r.state) { mut st =>
+        let .Some(cid) = terminal_companion_locked(mut st, info.id) else { return }
+        if st.terminals.remove(info.id) is .Some(prev) {
+            abort_terminal(mut prev)
+        }
+        let caps = if info.flags == 0u8 { default_capabilities(info.board) } else { info.capabilities }
+        let tstate = TerminalState {
+            id: info.id.clone(),
+            companion_id: cid.clone(),
+            info: info.clone(),
+            capabilities: caps,
+            mode: TerminalMode.Idle,
+            previous_brightness: DEFAULT_BRIGHTNESS,
+        }
+        let prev_term = (try st.db.get_terminal(info.id)).ok() ?? .None
+        let saved_ip = if !info.ip.is_empty() {
+            info.ip.clone()
+        } else {
+            match prev_term {
+                .Some(p) => p.ip.clone(),
+                .None => "",
+            }
+        }
+        let saved_created = match prev_term {
+            .Some(p) if !p.created_at.is_empty() => p.created_at.clone(),
+            _ => format_rfc3339_ms(now_ms),
+        }
+        let kind = if info.board.is_empty() { "terminal" } else { info.board.clone() }
+        let _ = try st.db.upsert_terminal(lark_db.Terminal {
+            id: info.id.clone(),
+            kind,
+            companion_id: .Some(cid.clone()),
+            ip: saved_ip,
+            port: 0i64,
+            last_seen: now_ms,
+            created_at: saved_created,
+        })
+        let saved_vol = (try st.db.get_terminal_volume(info.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME
+        let _ = try st.db.set_terminal_volume(info.id, saved_vol)
+        let clamped_vol: u8 = if saved_vol < 0i64 { 0u8 } else if saved_vol > 100i64 { 100u8 } else { saved_vol.to_u8() }
+        effects.push(UiEffect.Power { terminal_id: info.id.clone(), level: DEFAULT_BRIGHTNESS })
+        effects.push(UiEffect.Volume { terminal_id: info.id.clone(), level: clamped_vol })
+        let env = build_ui_env(mut st, cid, now_ms)
+        emit_render_home(mut st.db, mut tstate, LiveStatus.Idle, .None, env, mut effects)
+        st.terminals.insert(info.id.clone(), move tstate)
+        effects.push(UiEffect.Notify)
+    }
+    apply_ui_effects(r, effects)
+}
+
+/// Handles terminal disconnection, persisting `last_seen` and resetting runtime state.
+pub fn Router.on_terminal_disconnected(
+    r: Router,
+    terminal_id: str,
+    now_ms_opt: Option<i64> = .None,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    Shared.with_mutex(r.state) { mut st =>
+        if st.terminals.remove(terminal_id) is .Some(t) {
+            abort_terminal(mut t)
+            let existing = (try st.db.get_terminal(t.id)).ok() ?? .None
+            let cid_opt: Option<str> = match existing {
+                .Some(e) => e.companion_id,
+                .None => .Some(t.companion_id.clone()),
+            }
+            let created = match existing {
+                .Some(e) if !e.created_at.is_empty() => e.created_at,
+                _ => format_rfc3339_ms(now_ms),
+            }
+            let keep_ip = if !t.info.ip.is_empty() {
+                t.info.ip
+            } else {
+                match existing {
+                    .Some(e) => e.ip,
+                    .None => "",
+                }
+            }
+            let _ = try st.db.upsert_terminal(lark_db.Terminal {
+                id: t.id,
+                kind: t.info.board,
+                companion_id: cid_opt,
+                ip: keep_ip,
+                port: 0i64,
+                last_seen: now_ms,
+                created_at: created,
+            })
+        }
+    }
+    let _ = r.notifier.notify()
+}
+
+/// Updates terminal telemetry (`MSG_TELEMETRY`) and notifies subscribers.
+pub fn Router.on_telemetry(r: Router, terminal_id: str, tel: lark_edge.TerminalTelemetry) {
+    let updated = Shared.with_mutex(r.state) { mut st =>
+        let .Some(t) = st.terminals.remove(terminal_id) else { return false }
+        t.telemetry = .Some(tel)
+        st.terminals.insert(terminal_id.clone(), move t)
+        true
+    }
+    if updated { let _ = r.notifier.notify() }
+}
+
+/// Updates terminal sensors (`MSG_SENSORS`), coalescing sub-threshold temperature/humidity jitter.
+pub fn Router.on_sensors(
+    r: Router,
+    terminal_id: str,
+    sensors: lark_edge.TerminalSensors,
+    now_ms_opt: Option<i64> = .None,
+) needs { std.sys.Clock } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let should_notify = Shared.with_mutex(r.state) { mut st =>
+        let .Some(t) = st.terminals.remove(terminal_id) else { return false }
+        let prev_opt = t.sensors.clone()
+        let next = TerminalSensorsSnapshot {
+            temp_c: sensors.temp_c,
+            humidity_pct: sensors.humidity_pct,
+            battery_mv: sensors.battery_mv,
+            muted: sensors.muted,
+            env_valid: sensors.env_valid,
+            imu_valid: sensors.imu_valid,
+            updated_at: format_rfc3339_ms(now_ms),
+        }
+        t.sensors = .Some(next.clone())
+        st.terminals.insert(terminal_id.clone(), move t)
+        match prev_opt {
+            .None => true,
+            .Some(prev) => {
+                let temp_changed = match (prev.temp_c, next.temp_c) {
+                    (.Some(a), .Some(b)) => {
+                        let d = if a >= b { a - b } else { b - a }
+                        d >= SENSOR_TEMP_NOTIFY_DELTA
+                    }
+                    (.None, .None) => false,
+                    _ => true,
+                }
+                let hum_changed = match (prev.humidity_pct, next.humidity_pct) {
+                    (.Some(a), .Some(b)) => {
+                        let d = if a >= b { a - b } else { b - a }
+                        d >= SENSOR_HUMIDITY_NOTIFY_DELTA
+                    }
+                    (.None, .None) => false,
+                    _ => true,
+                }
+                prev.muted != next.muted || prev.env_valid != next.env_valid || prev.imu_valid != next.imu_valid || temp_changed || hum_changed
+            }
+        }
+    }
+    if should_notify { let _ = r.notifier.notify() }
+}
+
+/// Handles an on-device touch pointer event `(action, arg)` on `terminal_id`.
+pub fn Router.on_pointer(
+    r: Router,
+    terminal_id: str,
+    action: str,
+    arg: str,
+    now_ms_opt: Option<i64> = .None,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let effects: Vec<UiEffect> = []
+    Shared.with_mutex(r.state) { mut st =>
+        let .Some(t) = st.terminals.remove(terminal_id) else { return }
+        let env = build_ui_env(mut st, t.companion_id, now_ms)
+        handle_pointer(mut st.db, mut t, action, arg, env, mut effects)
+        st.terminals.insert(terminal_id.clone(), move t)
+    }
+    apply_ui_effects(r, effects)
+}
+
+/// Handles a physical button, mute switch, or IMU input event on `terminal_id`.
+pub fn Router.on_input(
+    r: Router,
+    terminal_id: str,
+    kind: u8,
+    btn_id: u8,
+    value: u8,
+    now_ms_opt: Option<i64> = .None,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let effects: Vec<UiEffect> = []
+    Shared.with_mutex(r.state) { mut st =>
+        let .Some(t) = st.terminals.remove(terminal_id) else { return }
+        let env = build_ui_env(mut st, t.companion_id, now_ms)
+        handle_terminal_input(mut st.db, mut t, kind, btn_id, value, env, mut effects)
+        st.terminals.insert(terminal_id.clone(), move t)
+    }
+    apply_ui_effects(r, effects)
+}
+
+/// Reattaches an online terminal to `companion_id` and re-renders Home.
+pub fn Router.attach_terminal(
+    r: Router,
+    terminal_id: str,
+    companion_id: str,
+    now_ms_opt: Option<i64> = .None,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let effects: Vec<UiEffect> = []
+    Shared.with_mutex(r.state) { mut st =>
+        let .Some(t) = st.terminals.remove(terminal_id) else {
+            effects.push(UiEffect.Notify)
+            return
+        }
+        t.companion_id = std.text.lower(companion_id)
+        t.reply = .None
+        if (t.mode is .Drawer { .. }) || (t.mode is .Recording { .. }) || (t.mode is .Custom { .. }) {
+            transition_mode(mut t, TerminalMode.Idle, "", mut effects)
+        }
+        let env = build_ui_env(mut st, t.companion_id, now_ms)
+        emit_render_home(mut st.db, mut t, status_of(t), .None, env, mut effects)
+        st.terminals.insert(terminal_id.clone(), move t)
+        effects.push(UiEffect.Notify)
+    }
+    apply_ui_effects(r, effects)
+}
+
+/// Sets terminal speaker volume (`0..=100`), persists in `db`, pushes `MSG_VOLUME`, and notifies.
+pub fn Router.set_volume(r: Router, terminal_id: str, level: i64) needs { std.sys.Fs } {
+    let clamped = if level < 0i64 { 0i64 } else if level > 100i64 { 100i64 } else { level }
+    Shared.with_mutex(r.state) { mut st =>
+        let _ = try st.db.set_terminal_volume(terminal_id, clamped)
+    }
+    Shared.with_mutex(r.edge) { mut edge_opt =>
+        if edge_opt is .Some(e) {
+            let _ = try e.volume(terminal_id, clamped.to_u8())
+        }
+    }
+    let _ = r.notifier.notify()
+}
+
+/// Updates a companion's Phonon TTS voice (validating against `lark_dsp.voice_by_id`) and optionally previews.
+pub fn Router.set_voice(
+    r: Router,
+    companion_id: str,
+    voice_id: str,
+    preview: bool,
+    now_ms_opt: Option<i64> = .None,
+) needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    if lark_dsp.voice_by_id(voice_id).is_none() {
+        fail CoreError.BadRequest { msg: "Unknown voice" }
+    }
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let effects: Vec<UiEffect> = []
+    Shared.with_mutex(r.state) { mut st =>
+        let _ = try st.db.patch_companion(companion_id, lark_db.CompanionPatch { voice: .Some(voice_id.clone()) })
+        let cid = std.text.lower(companion_id)
+        let tids: Vec<str> = []
+        st.terminals.for_each { tid, t =>
+            if std.text.lower(t.companion_id) == cid { tids.push(tid.clone()) }
+        }
+        for tid in tids {
+            if st.terminals.remove(tid) is .Some(t) {
+                if preview {
+                    effects.push(UiEffect.PreviewVoice { terminal_id: tid.clone(), voice_id: voice_id.clone() })
+                }
+                if t.mode is .Drawer { drawer: .Voice, .. } {
+                    let env = build_ui_env(mut st, cid, now_ms)
+                    emit_render_drawer(mut st.db, mut t, env, mut effects)
+                }
+                st.terminals.insert(tid.clone(), move t)
+            }
+        }
+        effects.push(UiEffect.Notify)
+    }
+    apply_ui_effects(r, effects)
+}
+
+/// Refreshes attached screens for `companion_id` (dropping portrait existence cache).
+pub fn Router.refresh_companion(
+    r: Router,
+    companion_id: str,
+    now_ms_opt: Option<i64> = .None,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let cid = std.text.lower(companion_id)
+    let effects: Vec<UiEffect> = []
+    Shared.with_mutex(r.state) { mut st =>
+        st.portrait_cache = Map.new()
+        let tids: Vec<str> = []
+        st.terminals.for_each { tid, t =>
+            if std.text.lower(t.companion_id) == cid { tids.push(tid.clone()) }
+        }
+        for tid in tids {
+            if st.terminals.remove(tid) is .Some(t) {
+                if !(t.mode is .Drawer { .. }) && !(t.mode is .Custom { .. }) {
+                    let env = build_ui_env(mut st, cid, now_ms)
+                    emit_render_home(mut st.db, mut t, status_of(t), .None, env, mut effects)
+                }
+                st.terminals.insert(tid.clone(), move t)
+            }
+        }
+        effects.push(UiEffect.Notify)
+    }
+    apply_ui_effects(r, effects)
+}
+
+// ---- Zero-LLM Intercom & Speech Playback ------------------------------------
+
+/// Zero-LLM Phonon-TTS intercom delivery: speaks `"<from_label> says: <message>"` in each
+/// recipient companion's voice with `ChimeKind.Intercom` and `"From <from_label>"` caption.
+/// Excludes `req.from_companion_id` on broadcast; includes all online rooms when `None` (e.g. `/remote`).
+/// Never invokes `lark_llm.Brain`.
+pub fn Router.deliver_intercom(
+    r: Router,
+    req: IntercomRequest,
+    now_ms_opt: Option<i64> = .None,
+) -> IntercomResult needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let clean = lark_dsp.sanitize_speech(req.message)
+    let raw_target = req.target.trim()
+    let lower_target = std.text.lower(raw_target)
+    let is_all = lower_target == "all" || lower_target == "everyone" || lower_target == "all rooms"
+
+    if clean.is_empty() {
+        return IntercomResult {
+            count: 0u64,
+            companions: [],
+            terminals: [],
+            target_label: if is_all { "all rooms" } else { raw_target },
+            matched: is_all,
+        }
+    }
+
+    let from_label = req.from_label.trim()
+    let spoken = if from_label.is_empty() { clean.clone() } else { "${from_label} says: ${clean}" }
+    let caption = if from_label.is_empty() { "Intercom" } else { "From ${from_label}" }
+
+    // Plan deliveries and transition recipient terminals under the state lock.
+    let plan: Vec<(str, str, str, u32)> = [] // (terminal_id, companion_id, voice_id, stream_id)
+    let effects: Vec<UiEffect> = []
+    let target_label = if is_all { "all rooms" } else { raw_target.clone() }
+    let matched = true
+
+    Shared.with_mutex(r.state) { mut st =>
+        let online_cids: Vec<str> = []
+        st.terminals.for_each { _tid, t => online_cids.push(t.companion_id.clone()) }
+
+        let target_tids: Vec<str> = []
+        if is_all {
+            let excl_opt: Option<str> = match req.from_companion_id {
+                .Some(s) => .Some(std.text.lower(s)),
+                .None => .None,
+            }
+            st.terminals.for_each { tid, t =>
+                let skip = match excl_opt {
+                    .Some(ex) => std.text.lower(t.companion_id) == ex,
+                    .None => false,
+                }
+                if !skip { target_tids.push(tid.clone()) }
+            }
+        } else {
+            let comps = (try st.db.list_companions()).ok() ?? []
+            let dest_opt = resolve_companion_in_list(
+                comps.view_of(),
+                raw_target,
+                req.from_companion_id,
+                online_cids.view_of(),
+            )
+            let .Some(dest) = dest_opt else {
+                matched = false
+                return
+            }
+            let own = dest.owner_name.trim()
+            target_label = if !own.is_empty() { own } else { dest.name.clone() }
+            let dest_id = std.text.lower(dest.id)
+            st.terminals.for_each { tid, t =>
+                if std.text.lower(t.companion_id) == dest_id {
+                    target_tids.push(tid.clone())
+                }
+            }
+        }
+
+        for tid in target_tids {
+            let .Some(t) = st.terminals.remove(tid) else { continue }
+            if t.mode is .Recording { .. } {
+                st.terminals.insert(tid.clone(), move t)
+                continue
+            }
+            let comp_opt = (try st.db.get_companion(t.companion_id)).ok() ?? .None
+            let voice_id = match comp_opt {
+                .Some(c) if !c.voice.is_empty() => c.voice.clone(),
+                _ => lark_dsp.DEFAULT_VOICE,
+            }
+            let sid = st.next_stream
+            st.next_stream += 1u32
+            let was_speaking = t.mode is .Speaking { .. }
+            transition_mode(
+                mut t,
+                TerminalMode.Speaking {
+                    stream_id: sid,
+                    audio: .Some(AudioKind.Intercom),
+                    caption: caption.clone(),
+                    active_turn: false,
+                },
+                "",
+                mut effects,
+            )
+            if !was_speaking {
+                effects.push(UiEffect.StopAudio { terminal_id: tid.clone() })
+            }
+            effects.push(UiEffect.Chime { terminal_id: tid.clone(), kind: lark_edge.ChimeKind.Intercom })
+            let env = build_ui_env(mut st, t.companion_id, now_ms)
+            emit_render_home(mut st.db, mut t, LiveStatus.Speaking, .Some(caption.clone()), env, mut effects)
+
+            let _ = try st.db.append_message(lark_db.Message {
+                id: "intercom:${tid}:${now_ms}:${sid}",
+                companion_id: t.companion_id.clone(),
+                role: "user",
+                sender: if from_label.is_empty() { "Intercom" } else { from_label.clone() },
+                text: clean.clone(),
+                source: "intercom",
+                channel: "in_person",
+                card_title: "Intercom",
+                ts_ms: now_ms,
+            })
+            plan.push((tid.clone(), t.companion_id.clone(), voice_id, sid))
+            st.terminals.insert(tid.clone(), move t)
+        }
+        if !plan.is_empty() {
+            effects.push(UiEffect.Notify)
+        }
+    }
+
+    if !matched {
+        return IntercomResult {
+            count: 0u64,
+            companions: [],
+            terminals: [],
+            target_label,
+            matched: false,
+        }
+    }
+
+    apply_ui_effects(r, effects)
+
+    let delivered_terms: Vec<str> = []
+    let delivered_comps: Vec<str> = []
+    let seen_comps: Set<str> = Set.new()
+    for (tid, cid, voice_id, sid) in plan {
+        Shared.with_mutex(r.edge) { mut edge_opt =>
+            if edge_opt is .Some(e) {
+                if (try e.speak_start(tid, sid, voice_id)).is_ok() {
+                    let _ = try e.speak_chunk(tid, sid, spoken)
+                    let _ = try e.speak_end(tid, sid)
+                }
+            }
+        }
+        delivered_terms.push(tid.clone())
+        if seen_comps.insert(cid.clone()) {
+            delivered_comps.push(cid.clone())
+        }
+    }
+
+    IntercomResult {
+        count: delivered_terms.len(),
+        companions: delivered_comps,
+        terminals: delivered_terms,
+        target_label,
+        matched: true,
+    }
+}
+
+/// Broadcasts an announcement to all online rooms using `deliver_intercom`.
+pub fn Router.broadcast(
+    r: Router,
+    text: str,
+    now_ms_opt: Option<i64> = .None,
+) -> IntercomResult needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    r.deliver_intercom(IntercomRequest {
+        from_label: "",
+        from_companion_id: .None,
+        target: "all",
+        message: text.clone(),
+    }, now_ms_opt)
+}
+
+/// Speaks a phrase directly on `terminal_id` in its companion's Phonon voice.
+pub fn Router.speak_phrase(
+    r: Router,
+    terminal_id: str,
+    text: str,
+    now_ms_opt: Option<i64> = .None,
+) -> Option<u32> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let clean = lark_dsp.sanitize_speech(text)
+    if clean.is_empty() { return .None }
+    let caption = truncate_chars(clean, 120u64)
+    let effects: Vec<UiEffect> = []
+    let plan: Option<(str, u32)> = Shared.with_mutex(r.state) { mut st =>
+        let .Some(t) = st.terminals.remove(terminal_id) else { return .None }
+        let comp_opt = (try st.db.get_companion(t.companion_id)).ok() ?? .None
+        let voice_id = match comp_opt {
+            .Some(c) if !c.voice.is_empty() => c.voice.clone(),
+            _ => lark_dsp.DEFAULT_VOICE,
+        }
+        let sid = st.next_stream
+        st.next_stream += 1u32
+        transition_mode(
+            mut t,
+            TerminalMode.Speaking { stream_id: sid, audio: .None, caption: caption.clone(), active_turn: false },
+            "",
+            mut effects,
+        )
+        let env = build_ui_env(mut st, t.companion_id, now_ms)
+        emit_render_home(mut st.db, mut t, LiveStatus.Speaking, .Some(caption), env, mut effects)
+        st.terminals.insert(terminal_id.clone(), move t)
+        effects.push(UiEffect.Notify)
+        .Some((voice_id, sid))
+    }
+    apply_ui_effects(r, effects)
+    let .Some((voice_id, sid)) = plan else { return .None }
+    Shared.with_mutex(r.edge) { mut edge_opt =>
+        if edge_opt is .Some(e) {
+            if (try e.speak_start(terminal_id, sid, voice_id)).is_ok() {
+                let _ = try e.speak_chunk(terminal_id, sid, clean)
+                let _ = try e.speak_end(terminal_id, sid)
+            }
+        }
+    }
+    .Some(sid)
+}
+
+/// Speaks `text` immediately on `companion_id`'s online terminal (`false` if offline).
+pub fn Router.say_now(
+    r: Router,
+    companion_id: str,
+    text: str,
+    now_ms_opt: Option<i64> = .None,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let .Some(tid) = r.terminal_for_companion(companion_id) else { return false }
+    r.speak_phrase(tid, text, now_ms_opt).is_some()
+}
+
+// ---- Voice Commit & Fast-path Execution -------------------------------------
+
+/// Handles a committed speech transcript from `terminal_id`:
+/// 1) 1-tap Intercom recording target -> `deliver_intercom` + confirmation (zero LLM).
+/// 2) Unambiguous local fast-path (time, date, volume, timers, sleep, wake, stop, intercom) -> zero LLM.
+/// 3) Conversational utterance -> `Brain.run_turn` (when attached) with streaming TTS.
+pub fn Router.on_commit(
+    r: Router,
+    terminal_id: str,
+    transcript_raw: str,
+    now_ms_opt: Option<i64> = .None,
+) -> Option<str>
+    needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let transcript = transcript_raw.trim()
+
+    let prep: Option<(lark_db.Companion, Option<str>, bool, Vec<str>, Vec<lark_db.Companion>, Vec<str>, u8, Option<i32>, Option<str>)> =
+        Shared.with_mutex(r.state) { mut st =>
+            if st.closed { return .None }
+            let .Some(t) = st.terminals.remove(terminal_id) else { return .None }
+            let busy = (t.mode is .Thinking { .. }) || (t.mode is .Speaking { active_turn: true, .. })
+            if busy {
+                st.terminals.insert(terminal_id.clone(), move t)
+                return .None
+            }
+            t.spec_seq += 1u64
+            let ic_target: Option<str> = match t.mode {
+                .Recording { intercom_target } => intercom_target.clone(),
+                _ => .None,
+            }
+            let armed_reply = match t.reply {
+                .Some(rep) => now_ms <= rep.armed_until,
+                .None => false,
+            }
+            let prev_bright = t.previous_brightness
+            let comp_opt = (try st.db.get_companion(t.companion_id)).ok() ?? .None
+            st.terminals.insert(terminal_id.clone(), move t)
+            let .Some(comp) = comp_opt else { return .None }
+            let all_comps = (try st.db.list_companions()).ok() ?? []
+            let known = known_intercom_targets(all_comps.view_of())
+            let online_cids: Vec<str> = []
+            st.terminals.for_each { _k, term => online_cids.push(term.companion_id.clone()) }
+            .Some((comp, ic_target, armed_reply, known, all_comps, online_cids, prev_bright, st.tz_offset_secs, st.tz_name.clone()))
+        }
+    let .Some((comp, ic_target, armed_reply, known, all_comps, online_cids, prev_bright, tz_off, tz_name)) = prep else {
+        return .None
+    }
+
+    let is_silent = transcript.is_empty() || std.text.lower(transcript) == "[silent]"
+
+    // Entry 1: 1-tap Screen Intercom.
+    if ic_target is .Some(target) {
+        let effects: Vec<UiEffect> = []
+        Shared.with_mutex(r.state) { mut st =>
+            if st.terminals.remove(terminal_id) is .Some(t) {
+                transition_mode(mut t, TerminalMode.Idle, "rec_ended", mut effects)
+                if is_silent {
+                    let env = build_ui_env(mut st, comp.id, now_ms)
+                    emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+                }
+                st.terminals.insert(terminal_id.clone(), move t)
+                effects.push(UiEffect.Notify)
+            }
+        }
+        apply_ui_effects(r, effects)
+        if is_silent { return .None }
+        let conf = finish_intercom_turn(r, terminal_id, comp, target, transcript, now_ms)
+        return .Some(conf)
+    }
+
+    if is_silent {
+        let effects: Vec<UiEffect> = []
+        Shared.with_mutex(r.state) { mut st =>
+            if st.terminals.remove(terminal_id) is .Some(t) {
+                transition_mode(mut t, TerminalMode.Idle, "rec_ended", mut effects)
+                let env = build_ui_env(mut st, comp.id, now_ms)
+                emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+                st.terminals.insert(terminal_id.clone(), move t)
+                effects.push(UiEffect.Notify)
+            }
+        }
+        apply_ui_effects(r, effects)
+        return .None
+    }
+
+    // Entry 2: Zero-LLM local fast-path when not replying to an armed Delta Chat message.
+    if !armed_reply {
+        let fast = match_fast_path(transcript, known.view_of())
+        if fast is .Some(.Intercom { target, message }) && target != "all" {
+            let resolved = resolve_companion_in_list(
+                all_comps.view_of(),
+                target,
+                .Some(comp.id.clone()),
+                online_cids.view_of(),
+            )
+            fast = match resolved {
+                .Some(dest) if std.text.lower(dest.id) != std.text.lower(comp.id) => {
+                    .Some(FastPathCommand.Intercom { target: dest.id, message: message.clone() })
+                }
+                _ => .None,
+            }
+        }
+        if fast is .Some(cmd) {
+            let effects: Vec<UiEffect> = []
+            let was_speaking = Shared.with_mutex(r.state) { mut st =>
+                let .Some(t) = st.terminals.remove(terminal_id) else { return false }
+                let sp = t.mode is .Speaking { .. }
+                transition_mode(mut t, TerminalMode.Idle, "rec_ended", mut effects)
+                st.terminals.insert(terminal_id.clone(), move t)
+                effects.push(UiEffect.Notify)
+                sp
+            }
+            apply_ui_effects(r, effects)
+
+            match cmd {
+                .Intercom { target, message } => {
+                    let conf = finish_intercom_turn(r, terminal_id, comp, target, message, now_ms)
+                    return .Some(conf)
+                }
+                .Sleep => {
+                    // Silent sleep: cancel chime + power(0), no wake/speech!
+                    apply_ui_effects(r, [
+                        UiEffect.Chime { terminal_id: terminal_id.clone(), kind: lark_edge.ChimeKind.Cancel },
+                        UiEffect.Power { terminal_id: terminal_id.clone(), level: 0u8 },
+                        UiEffect.Notify,
+                    ])
+                    return .None
+                }
+                .Stop => {
+                    let stop_effects: Vec<UiEffect> = []
+                    if !was_speaking {
+                        stop_effects.push(UiEffect.StopAudio { terminal_id: terminal_id.clone() })
+                    }
+                    Shared.with_mutex(r.state) { mut st =>
+                        if st.terminals.remove(terminal_id) is .Some(t) {
+                            let env = build_ui_env(mut st, comp.id, now_ms)
+                            emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut stop_effects)
+                            st.terminals.insert(terminal_id.clone(), move t)
+                        }
+                    }
+                    stop_effects.push(UiEffect.Notify)
+                    apply_ui_effects(r, stop_effects)
+                    return .None
+                }
+                _ => {
+                    let reply_text = match cmd {
+                        .Time => format_spoken_time(now_ms, tz_off, tz_name),
+                        .Date => format_spoken_date(now_ms, tz_off, tz_name),
+                        .VolumeDelta { delta } => {
+                            let cur = Shared.with_mutex(r.state) { mut st =>
+                                (try st.db.get_terminal_volume(terminal_id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME
+                            }
+                            let next_v = if cur + delta < 0i64 { 0i64 } else if cur + delta > 100i64 { 100i64 } else { cur + delta }
+                            r.set_volume(terminal_id, next_v)
+                            "Volume ${next_v} percent."
+                        }
+                        .VolumeSet { level } => {
+                            let clamped = if level < 0i64 { 0i64 } else if level > 100i64 { 100i64 } else { level }
+                            r.set_volume(terminal_id, clamped)
+                            "Volume ${clamped} percent."
+                        }
+                        .Timers => {
+                            let timers = Shared.with_mutex(r.state) { mut st =>
+                                sorted_active_timer_list(mut st.db, comp.id, .None)
+                            }
+                            if timers.is_empty() {
+                                "You have no active timers."
+                            } else {
+                                let (lbl, fire_ms) = timers[0u64]
+                                let name = if lbl.is_empty() { "Your timer" } else { "Your ${lbl} timer" }
+                                let extra = if timers.len() > 1u64 { " You also have ${timers.len() - 1u64} more." } else { "" }
+                                "${name} has ${format_remaining(fire_ms - now_ms, 0i64)} left.${extra}"
+                            }
+                        }
+                        .Wake => {
+                            let lvl = if prev_bright > 0u8 { prev_bright } else { DEFAULT_BRIGHTNESS }
+                            apply_ui_effects(r, [UiEffect.Power { terminal_id: terminal_id.clone(), level: lvl }])
+                            "I'm awake."
+                        }
+                        _ => "",
+                    }
+                    let _ = r.speak_phrase(terminal_id, reply_text, .Some(now_ms))
+                    let sender = if comp.owner_name.trim().is_empty() { "Someone" } else { comp.owner_name.trim() }
+                    Shared.with_mutex(r.state) { mut st =>
+                        let _ = try st.db.append_message(lark_db.Message {
+                            id: "turn:${terminal_id}:${now_ms}:user",
+                            companion_id: comp.id.clone(),
+                            role: "user",
+                            sender,
+                            text: transcript.clone(),
+                            source: "voice",
+                            channel: "in_person",
+                            ts_ms: now_ms,
+                        })
+                        let _ = try st.db.append_message(lark_db.Message {
+                            id: "turn:${terminal_id}:${now_ms + 1i64}:reply",
+                            companion_id: comp.id.clone(),
+                            role: "assistant",
+                            sender: comp.name.clone(),
+                            text: reply_text.clone(),
+                            source: "voice",
+                            channel: "in_person",
+                            ts_ms: now_ms + 1i64,
+                        })
+                    }
+                    return .Some(reply_text)
+                }
+            }
+        }
+    }
+
+    // Entry 3: Conversational LLM turn via Brain (when configured).
+    let prompt = Shared.with_mutex(r.state) { mut st =>
+        let reply_to: Option<str> = match st.terminals.get_view(terminal_id) {
+            .Some(t) => match t.reply {
+                .Some(rep) if now_ms <= rep.armed_until => .Some(rep.contact.clone()),
+                _ => .None,
+            },
+            .None => .None,
+        }
+        format_turn_prompt(
+            mut st.db,
+            TurnPromptInput { text: transcript.clone(), companion: comp.clone(), reply_to },
+            st.terminals.get_view(terminal_id),
+            now_ms,
+            st.tz_offset_secs,
+            st.tz_name,
+        )
+    }
+
+    let think_effects: Vec<UiEffect> = []
+    Shared.with_mutex(r.state) { mut st =>
+        if st.terminals.remove(terminal_id) is .Some(t) {
+            transition_mode(mut t, TerminalMode.Thinking { stream_id: .None }, "rec_ended", mut think_effects)
+            let env = build_ui_env(mut st, comp.id, now_ms)
+            emit_render_home(mut st.db, mut t, LiveStatus.Thinking, .None, env, mut think_effects)
+            think_effects.push(UiEffect.Chime { terminal_id: terminal_id.clone(), kind: lark_edge.ChimeKind.Think })
+            st.terminals.insert(terminal_id.clone(), move t)
+            think_effects.push(UiEffect.Notify)
+        }
+    }
+    apply_ui_effects(r, think_effects)
+
+    let reply_res = try r.run_brain_prompt(comp.id, prompt, .Some(now_ms))
+    let full = match reply_res {
+        .Ok(txt) => txt,
+        .Err(_) => "",
+    }
+    let spoken = lark_dsp.sanitize_speech(full)
+    let final_spoken = if spoken.is_empty() && !std.text.lower(full).contains("[silent]") {
+        NOT_CAUGHT_LINE
+    } else {
+        spoken
+    }
+    let final_text = if final_spoken == NOT_CAUGHT_LINE && full.is_empty() {
+        NOT_CAUGHT_LINE
+    } else {
+        full
+    }
+    let sender = if comp.owner_name.trim().is_empty() { "Someone" } else { comp.owner_name.trim() }
+    Shared.with_mutex(r.state) { mut st =>
+        let _ = try st.db.append_message(lark_db.Message {
+            id: "turn:${terminal_id}:${now_ms}:user",
+            companion_id: comp.id.clone(),
+            role: "user",
+            sender,
+            text: transcript.clone(),
+            source: "voice",
+            channel: "in_person",
+            ts_ms: now_ms,
+        })
+        if !final_spoken.is_empty() {
+            let _ = try st.db.append_message(lark_db.Message {
+                id: "turn:${terminal_id}:${now_ms + 1i64}:reply",
+                companion_id: comp.id.clone(),
+                role: "assistant",
+                sender: comp.name.clone(),
+                text: final_text.clone(),
+                source: "voice",
+                channel: "in_person",
+                ts_ms: now_ms + 1i64,
+            })
+        }
+    }
+    if final_spoken.is_empty() {
+        let idle_effects: Vec<UiEffect> = []
+        Shared.with_mutex(r.state) { mut st =>
+            if st.terminals.remove(terminal_id) is .Some(t) {
+                transition_mode(mut t, TerminalMode.Idle, "turn_complete", mut idle_effects)
+                let env = build_ui_env(mut st, comp.id, now_ms)
+                emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut idle_effects)
+                st.terminals.insert(terminal_id.clone(), move t)
+                idle_effects.push(UiEffect.Notify)
+            }
+        }
+        apply_ui_effects(r, idle_effects)
+        return .None
+    }
+    let _ = r.speak_phrase(terminal_id, final_spoken, .Some(now_ms))
+    .Some(final_text)
+}
+
+priv fn finish_intercom_turn(
+    r: Router,
+    terminal_id: str,
+    companion: lark_db.Companion,
+    target: str,
+    message: str,
+    now_ms: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let own = companion.owner_name.trim()
+    let from_label = if !own.is_empty() { own.clone() } else { companion.name.clone() }
+    let res = r.deliver_intercom(IntercomRequest {
+        from_label,
+        from_companion_id: .Some(companion.id.clone()),
+        target: target.clone(),
+        message: message.clone(),
+    }, .Some(now_ms))
+    let label = if target == "all" { "all rooms" } else { res.target_label.clone() }
+    let confirmation = intercom_confirmation(target, res.target_label, res.count)
+    let _ = r.speak_phrase(terminal_id, confirmation, .Some(now_ms))
+    let sender = if !own.is_empty() { own } else { "Someone" }
+    Shared.with_mutex(r.state) { mut st =>
+        let _ = try st.db.append_message(lark_db.Message {
+            id: "turn:${terminal_id}:${now_ms}:user",
+            companion_id: companion.id.clone(),
+            role: "user",
+            sender,
+            text: "[Intercom to ${label}] ${message}",
+            source: "intercom",
+            channel: "in_person",
+            card_title: "Intercom",
+            ts_ms: now_ms,
+        })
+        let _ = try st.db.append_message(lark_db.Message {
+            id: "turn:${terminal_id}:${now_ms + 1i64}:reply",
+            companion_id: companion.id.clone(),
+            role: "assistant",
+            sender: companion.name.clone(),
+            text: confirmation.clone(),
+            source: "intercom",
+            channel: "in_person",
+            card_title: "Intercom",
+            ts_ms: now_ms + 1i64,
+        })
+    }
+    confirmation
+}
+
+/// Handles `playback.done` from `Edge`, settling Speaking back to Idle and arming reply windows.
+pub fn Router.on_playback_done(
+    r: Router,
+    terminal_id: str,
+    stream_id: u32,
+    aborted: bool,
+    now_ms_opt: Option<i64> = .None,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let effects: Vec<UiEffect> = []
+    Shared.with_mutex(r.state) { mut st =>
+        let .Some(t) = st.terminals.remove(terminal_id) else { return }
+        if aborted && (t.mode is .Thinking { stream_id: .Some(sid) }) && sid == stream_id {
+            t.reply = .None
+            transition_mode(mut t, TerminalMode.Idle, "playback_done", mut effects)
+            let env = build_ui_env(mut st, t.companion_id, now_ms)
+            emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+            st.terminals.insert(terminal_id.clone(), move t)
+            effects.push(UiEffect.Notify)
+            return
+        }
+        let .Speaking { stream_id: cur_sid, active_turn, .. } = t.mode else {
+            st.terminals.insert(terminal_id.clone(), move t)
+            return
+        }
+        if cur_sid != stream_id {
+            st.terminals.insert(terminal_id.clone(), move t)
+            return
+        }
+        if aborted {
+            t.reply = .None
+            transition_mode(mut t, TerminalMode.Idle, "playback_done", mut effects)
+            let env = build_ui_env(mut st, t.companion_id, now_ms)
+            emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+            st.terminals.insert(terminal_id.clone(), move t)
+            effects.push(UiEffect.Notify)
+            return
+        }
+        let prev_reply = std.mem.replace(mut t.reply, .None)
+        if move prev_reply is .Some(rep) {
+            if rep.announce_stream_id is .Some(asid) && asid == stream_id {
+                t.reply = .Some(ReplyContext {
+                    account_id: rep.account_id,
+                    chat_id: rep.chat_id,
+                    contact: rep.contact,
+                    peer: rep.peer,
+                    armed_until: now_ms + REPLY_CONTEXT_MS,
+                    announce_stream_id: .None,
+                })
+            } else if rep.announce_stream_id.is_none() && now_ms > rep.armed_until {
+                t.reply = .None
+            } else {
+                t.reply = .Some(move rep)
+            }
+        }
+        if active_turn {
+            transition_mode(mut t, TerminalMode.Thinking { stream_id: .None }, "playback_done", mut effects)
+            st.terminals.insert(terminal_id.clone(), move t)
+            effects.push(UiEffect.Notify)
+            return
+        }
+        transition_mode(mut t, TerminalMode.Idle, "playback_done", mut effects)
+        let env = build_ui_env(mut st, t.companion_id, now_ms)
+        emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+        st.terminals.insert(terminal_id.clone(), move t)
+        effects.push(UiEffect.Notify)
+    }
+    apply_ui_effects(r, effects)
+}
+
+/// Handles `not_caught` from `Edge`: returns to Idle and speaks `NOT_CAUGHT_LINE`.
+pub fn Router.on_not_caught(
+    r: Router,
+    terminal_id: str,
+    now_ms_opt: Option<i64> = .None,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let effects: Vec<UiEffect> = []
+    Shared.with_mutex(r.state) { mut st =>
+        if st.terminals.remove(terminal_id) is .Some(t) {
+            transition_mode(mut t, TerminalMode.Idle, "rec_ended", mut effects)
+            st.terminals.insert(terminal_id.clone(), move t)
+            effects.push(UiEffect.Notify)
+        }
+    }
+    apply_ui_effects(r, effects)
+    let _ = r.speak_phrase(terminal_id, NOT_CAUGHT_LINE, .Some(now_ms))
+}
+
+/// Dispatches a single `lark_edge.EdgeEvent` onto `Router`.
+pub fn Router.handle_edge_event(
+    r: Router,
+    event: lark_edge.EdgeEvent,
+) needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    match event {
+        .Connected { info } => r.on_terminal_connected(info),
+        .Disconnected { terminal_id, .. } => r.on_terminal_disconnected(terminal_id),
+        .Telemetry { terminal_id, telemetry } => r.on_telemetry(terminal_id, telemetry),
+        .Sensors { terminal_id, sensors } => r.on_sensors(terminal_id, sensors),
+        .Tap { terminal_id, action, arg, .. } => r.on_pointer(terminal_id, action, arg),
+        .Input { terminal_id, kind, id, value } => r.on_input(terminal_id, kind, id, value),
+        .Commit { terminal_id, transcript, .. } => { let _ = r.on_commit(terminal_id, transcript) }
+        .NotCaught { terminal_id } => r.on_not_caught(terminal_id),
+        .PlaybackDone { terminal_id, stream_id, aborted } => r.on_playback_done(terminal_id, stream_id, aborted),
+        .RecEnd { terminal_id, cancelled, .. } => {
+            if cancelled {
+                let now_ms = wall_now_ms()
+                let effects: Vec<UiEffect> = []
+                Shared.with_mutex(r.state) { mut st =>
+                    if st.terminals.remove(terminal_id) is .Some(t) {
+                        t.reply = .None
+                        transition_mode(mut t, TerminalMode.Idle, "rec_ended", mut effects)
+                        let env = build_ui_env(mut st, t.companion_id, now_ms)
+                        emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+                        st.terminals.insert(terminal_id.clone(), move t)
+                        effects.push(UiEffect.Notify)
+                    }
+                }
+                apply_ui_effects(r, effects)
+            }
+        }
+        _ => ()
+    }
+}
+
+// ---- Procedural audio, custom display, brightness, LED ----------------------
+
+priv fn parse_accent(raw: Option<str>) -> lark_pixel.CardAccent {
+    match raw {
+        .Some("peach") => lark_pixel.CardAccent.Peach,
+        .Some("sky") => lark_pixel.CardAccent.Sky,
+        .Some("warn") => lark_pixel.CardAccent.Warn,
+        .Some("danger") => lark_pixel.CardAccent.Danger,
+        _ => lark_pixel.CardAccent.Mint,
+    }
+}
+
+priv fn clamp_opt_u8(v: Option<i64>) -> u8 {
+    match v {
+        .Some(n) => if n < 0i64 { 0u8 } else if n > 255i64 { 255u8 } else { n.to_u8() },
+        .None => 0u8,
+    }
+}
+
+priv fn parse_led_mode(raw: str) -> lark_edge.LedMode {
+    if raw == "on" { return lark_edge.LedMode.On }
+    if raw == "blink_slow" { return lark_edge.LedMode.BlinkSlow }
+    if raw == "blink_fast" { return lark_edge.LedMode.BlinkFast }
+    if raw == "pulse" { return lark_edge.LedMode.Pulse }
+    lark_edge.LedMode.Off
+}
+
+/// Plays a sample-exact metronome on `companion_id`'s online terminal.
+pub fn Router.audio_metronome(
+    r: Router,
+    companion_id: str,
+    bpm: i64,
+    beats: i64,
+    duration_s: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { CoreError } {
+    let .Some(tid) = r.terminal_for_companion(companion_id) else {
+        fail CoreError.Conflict { msg: "terminal is offline" }
+    }
+    let sid = alloc_stream_id(r)
+    let caption = "Metronome · ${bpm} BPM (${beats}/4)"
+    let now_ms = wall_now_ms()
+    let effects: Vec<UiEffect> = []
+    Shared.with_mutex(r.state) { mut st =>
+        if st.terminals.remove(tid) is .Some(t) {
+            let was_sp = t.mode is .Speaking { .. }
+            transition_mode(
+                mut t,
+                TerminalMode.Speaking { stream_id: sid, audio: .Some(AudioKind.Metronome), caption: caption.clone(), active_turn: false },
+                "",
+                mut effects,
+            )
+            if !was_sp { effects.push(UiEffect.StopAudio { terminal_id: tid.clone() }) }
+            let env = build_ui_env(mut st, companion_id, now_ms)
+            emit_render_home(mut st.db, mut t, LiveStatus.Speaking, .Some(caption.clone()), env, mut effects)
+            st.terminals.insert(tid.clone(), move t)
+            effects.push(UiEffect.Notify)
+        }
+    }
+    apply_ui_effects(r, effects)
+    Shared.with_mutex(r.edge) { mut edge_opt =>
+        if edge_opt is .Some(e) {
+            let _ = try e.play_metronome(tid, bpm.to_u32(), beats.to_u32(), duration_s.to_f64())
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("terminal_id", tid)
+    w.field_str("caption", caption)
+    w.field_i64("bpm", bpm)
+    w.field_i64("beats", beats)
+    w.field_i64("duration_s", duration_s)
+    w.field_u64("stream_id", sid.to_u64())
+    w.end_object()
+    w.finish()
+}
+
+/// Plays a short melody (`hum`, `chime`, `pluck`) on `companion_id`'s online terminal.
+pub fn Router.audio_tune(
+    r: Router,
+    companion_id: str,
+    tempo: i64,
+    style: str,
+    notes: [lark_dsp.NoteEvent],
+    title: Option<str> = .None,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { CoreError } {
+    let .Some(tid) = r.terminal_for_companion(companion_id) else {
+        fail CoreError.Conflict { msg: "terminal is offline" }
+    }
+    let eff_style = if style == "chime" || style == "pluck" { style.clone() } else { "hum" }
+    let caption = match title {
+        .Some(tl) if !tl.is_empty() => "Tune · ${tl} (${eff_style})",
+        _ => "Tune · ${eff_style}",
+    }
+    let sid = alloc_stream_id(r)
+    let now_ms = wall_now_ms()
+    let effects: Vec<UiEffect> = []
+    Shared.with_mutex(r.state) { mut st =>
+        if st.terminals.remove(tid) is .Some(t) {
+            let was_sp = t.mode is .Speaking { .. }
+            transition_mode(
+                mut t,
+                TerminalMode.Speaking { stream_id: sid, audio: .Some(AudioKind.Tune), caption: caption.clone(), active_turn: false },
+                "",
+                mut effects,
+            )
+            if !was_sp { effects.push(UiEffect.StopAudio { terminal_id: tid.clone() }) }
+            let env = build_ui_env(mut st, companion_id, now_ms)
+            emit_render_home(mut st.db, mut t, LiveStatus.Speaking, .Some(caption.clone()), env, mut effects)
+            st.terminals.insert(tid.clone(), move t)
+            effects.push(UiEffect.Notify)
+        }
+    }
+    apply_ui_effects(r, effects)
+    Shared.with_mutex(r.edge) { mut edge_opt =>
+        if edge_opt is .Some(e) {
+            let _ = try e.play_tune(tid, notes, tempo.to_f64(), eff_style)
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("terminal_id", tid)
+    w.field_str("caption", caption)
+    w.field_i64("tempo", tempo)
+    w.field_str("style", eff_style)
+    w.field_u64("notes", notes.len())
+    w.field_u64("stream_id", sid.to_u64())
+    w.end_object()
+    w.finish()
+}
+
+/// Plays a procedural ambient soundscape (`rain`, `pink`, `brown`, `ocean`, `campfire`, `lullaby`).
+pub fn Router.audio_ambient(
+    r: Router,
+    companion_id: str,
+    kind: str,
+    duration_s: i64,
+    sleep_dim: bool = false,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { CoreError } {
+    let .Some(tid) = r.terminal_for_companion(companion_id) else {
+        fail CoreError.Conflict { msg: "terminal is offline" }
+    }
+    let mins = if duration_s >= 60i64 {
+        let m = (duration_s + 30i64) / 60i64
+        if m < 1i64 { 1i64 } else { m }
+    } else {
+        0i64
+    }
+    let caption = if duration_s >= 60i64 { "${kind} · ${mins}m" } else { "${kind} · ${duration_s}s" }
+    let sid = alloc_stream_id(r)
+    let now_ms = wall_now_ms()
+    let effects: Vec<UiEffect> = []
+    Shared.with_mutex(r.state) { mut st =>
+        if st.terminals.remove(tid) is .Some(t) {
+            let was_sp = t.mode is .Speaking { .. }
+            transition_mode(
+                mut t,
+                TerminalMode.Speaking { stream_id: sid, audio: .Some(AudioKind.Ambient), caption: caption.clone(), active_turn: false },
+                "",
+                mut effects,
+            )
+            if !was_sp { effects.push(UiEffect.StopAudio { terminal_id: tid.clone() }) }
+            let env = build_ui_env(mut st, companion_id, now_ms)
+            emit_render_home(mut st.db, mut t, LiveStatus.Speaking, .Some(caption.clone()), env, mut effects)
+            if sleep_dim {
+                effects.push(UiEffect.Power { terminal_id: tid.clone(), level: 0u8 })
+            }
+            st.terminals.insert(tid.clone(), move t)
+            effects.push(UiEffect.Notify)
+        }
+    }
+    apply_ui_effects(r, effects)
+    let pcm = synth_ambient_pcm16(kind, duration_s)
+    Shared.with_mutex(r.edge) { mut edge_opt =>
+        if edge_opt is .Some(e) {
+            let _ = try e.play_pcm(tid, pcm.view_of())
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("terminal_id", tid)
+    w.field_str("caption", caption)
+    w.field_str("kind", kind)
+    w.field_i64("duration_s", duration_s)
+    w.field_bool("sleep_dim", sleep_dim)
+    w.field_u64("stream_id", sid.to_u64())
+    w.end_object()
+    w.finish()
+}
+
+/// Stops any active procedural/TTS audio on `companion_id`'s online terminal.
+pub fn Router.audio_stop(r: Router, companion_id: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let .Some(tid) = r.terminal_for_companion(companion_id) else {
+        fail CoreError.Conflict { msg: "terminal is offline" }
+    }
+    let now_ms = wall_now_ms()
+    let effects: Vec<UiEffect> = []
+    let stopped = Shared.with_mutex(r.state) { mut st =>
+        let .Some(t) = st.terminals.remove(tid) else { return false }
+        let was_sp = t.mode is .Speaking { .. }
+        let had_audio = t.mode is .Speaking { audio: .Some(_), .. }
+        transition_mode(mut t, TerminalMode.Idle, "stopped", mut effects)
+        if !was_sp { effects.push(UiEffect.StopAudio { terminal_id: tid.clone() }) }
+        let env = build_ui_env(mut st, companion_id, now_ms)
+        emit_render_home(mut st.db, mut t, LiveStatus.Idle, .Some(""), env, mut effects)
+        st.terminals.insert(tid.clone(), move t)
+        effects.push(UiEffect.Notify)
+        had_audio
+    }
+    apply_ui_effects(r, effects)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("terminal_id", tid)
+    w.field_bool("stopped", stopped)
+    w.end_object()
+    w.finish()
+}
+
+/// Renders a custom card screen on `companion_id`'s online terminal.
+pub fn Router.display_card(
+    r: Router,
+    companion_id: str,
+    card: lark_llm.DisplayCard,
+    duration_s: f64 = 30.0,
+) -> str needs { std.sys.Clock } {
+    let clamped = if duration_s.is_nan() || duration_s.is_infinite() {
+        30.0
+    } else if duration_s < 0.0 {
+        0.0
+    } else if duration_s > MAX_CUSTOM_DURATION_S {
+        MAX_CUSTOM_DURATION_S
+    } else {
+        duration_s
+    }
+    let title = card.title ?? card.heading.clone()
+    let prog_opt: Option<u8> = match card.progress {
+        .Some(p) => {
+            let cp = if p < 0i64 { 0i64 } else if p > 100i64 { 100i64 } else { p }
+            .Some(cp.to_u8())
+        }
+        .None => .None,
+    }
+    let screen = lark_edge.ScreenSpec.CustomCard {
+        params: lark_pixel.CustomCardParams {
+            title: title.clone(),
+            heading: card.heading.clone(),
+            body: match card.body { .Some(b) => b.clone(), .None => "" },
+            accent: parse_accent(card.accent),
+            progress: prog_opt,
+        },
+    }
+    show_custom_screen_inner(r, companion_id, title, move screen, clamped)
+}
+
+/// Renders a 24x24 pixel-art custom canvas screen on `companion_id`'s online terminal.
+pub fn Router.display_canvas(
+    r: Router,
+    companion_id: str,
+    canvas: lark_llm.DisplayCanvas,
+    duration_s: f64 = 30.0,
+) -> str needs { std.sys.Clock } {
+    let clamped = if duration_s.is_nan() || duration_s.is_infinite() {
+        30.0
+    } else if duration_s < 0.0 {
+        0.0
+    } else if duration_s > MAX_CUSTOM_DURATION_S {
+        MAX_CUSTOM_DURATION_S
+    } else {
+        duration_s
+    }
+    let pal: Map<str, str> = Map.new()
+    for (k, v) in canvas.palette {
+        pal.insert(k.clone(), v.clone())
+    }
+    let title = match canvas.title { .Some(tl) => tl.clone(), .None => "Canvas" }
+    let screen = lark_edge.ScreenSpec.CustomCanvas {
+        params: lark_pixel.CustomCanvasParams {
+            title: title.clone(),
+            caption: match canvas.caption { .Some(cp) => cp.clone(), .None => "" },
+            accent: parse_accent(canvas.accent),
+            grid: canvas.grid.clone(),
+            palette: pal,
+        },
+    }
+    show_custom_screen_inner(r, companion_id, title, move screen, clamped)
+}
+
+priv fn show_custom_screen_inner(
+    r: Router,
+    companion_id: str,
+    title: str,
+    move screen: lark_edge.ScreenSpec,
+    duration_s: f64,
+) -> str needs { std.sys.Clock } {
+    let .Some(tid) = r.terminal_for_companion(companion_id) else {
+        return "{\"ok\":false,\"error\":\"terminal is offline\"}"
+    }
+    let now_ms = wall_now_ms()
+    let effects: Vec<UiEffect> = []
+    let screen_slot: Option<lark_edge.ScreenSpec> = .Some(move screen)
+    Shared.with_mutex(r.state) { mut st =>
+        if st.terminals.remove(tid) is .Some(t) {
+            let active_turn = (t.mode is .Thinking { .. }) || (t.mode is .Speaking { active_turn: true, .. })
+            if active_turn {
+                t.has_pending_custom = true
+                t.pending_custom_title = title.clone()
+                t.pending_custom_duration_s = duration_s
+            } else {
+                transition_mode(mut t, TerminalMode.Custom { title: title.clone() }, "", mut effects)
+                t.custom_expires_ms = if duration_s > 0.0 {
+                    .Some(now_ms + round_f64_i64(duration_s * 1000.0))
+                } else {
+                    .None
+                }
+            }
+            if move (std.mem.replace(mut screen_slot, .None)) is .Some(sc) {
+                effects.push(UiEffect.Render { terminal_id: tid.clone(), screen: move sc })
+            }
+            st.terminals.insert(tid.clone(), move t)
+            effects.push(UiEffect.Notify)
+        }
+    }
+    apply_ui_effects(r, effects)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("terminal_id", tid)
+    w.field_f64("duration_s", duration_s)
+    w.end_object()
+    w.finish()
+}
+
+/// Clears any active or pending custom display screen on `companion_id`'s online terminal.
+pub fn Router.display_clear(r: Router, companion_id: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(tid) = r.terminal_for_companion(companion_id) else {
+        return "{\"ok\":false,\"cleared\":false,\"error\":\"terminal is offline\"}"
+    }
+    let now_ms = wall_now_ms()
+    let effects: Vec<UiEffect> = []
+    let cleared = Shared.with_mutex(r.state) { mut st =>
+        let .Some(t) = st.terminals.remove(tid) else { return false }
+        let had_pending = t.has_pending_custom
+        t.has_pending_custom = false
+        let did_clear = if t.mode is .Custom { .. } {
+            transition_mode(mut t, TerminalMode.Idle, "", mut effects)
+            let env = build_ui_env(mut st, companion_id, now_ms)
+            emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+            effects.push(UiEffect.Notify)
+            true
+        } else if had_pending {
+            let env = build_ui_env(mut st, companion_id, now_ms)
+            emit_render_home(mut st.db, mut t, status_of(t), .None, env, mut effects)
+            effects.push(UiEffect.Notify)
+            true
+        } else {
+            false
+        }
+        st.terminals.insert(tid.clone(), move t)
+        did_clear
+    }
+    apply_ui_effects(r, effects)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_bool("cleared", cleared)
+    w.field_str("terminal_id", tid)
+    w.end_object()
+    w.finish()
+}
+
+/// Sets backlight brightness (`0..=100`) on `companion_id`'s online terminal.
+pub fn Router.display_brightness(r: Router, companion_id: str, level: i64) -> str {
+    let .Some(tid) = r.terminal_for_companion(companion_id) else {
+        return "{\"ok\":false,\"error\":\"terminal is offline\"}"
+    }
+    let clamped = if level < 0i64 { 0i64 } else if level > 100i64 { 100i64 } else { level }
+    let lvl = clamped.to_u8()
+    Shared.with_mutex(r.state) { mut st =>
+        if st.terminals.remove(tid) is .Some(t) {
+            if lvl > 0u8 { t.previous_brightness = lvl }
+            st.terminals.insert(tid.clone(), move t)
+        }
+    }
+    apply_ui_effects(r, [UiEffect.Power { terminal_id: tid.clone(), level: lvl }, UiEffect.Notify])
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("terminal_id", tid)
+    w.field_i64("level", clamped)
+    w.end_object()
+    w.finish()
+}
+
+/// Controls the RGB status LED on `companion_id`'s online terminal.
+pub fn Router.led_set(
+    r: Router,
+    companion_id: str,
+    cmd: lark_llm.LedCommand,
+    duration_s: Option<f64> = .None,
+) -> str needs { std.sys.Clock } {
+    let .Some(tid) = r.terminal_for_companion(companion_id) else {
+        return "{\"ok\":false,\"error\":\"terminal is offline\"}"
+    }
+    let now_ms = wall_now_ms()
+    let clamped_dur = match duration_s {
+        .Some(d) if !d.is_nan() && !d.is_infinite() => {
+            if d < 0.0 { 0.0 } else if d > MAX_LED_DURATION_S { MAX_LED_DURATION_S } else { d }
+        }
+        _ => 0.0,
+    }
+    let has_led = Shared.with_mutex(r.state) { mut st =>
+        let .Some(t) = st.terminals.remove(tid) else { return false }
+        let ok = t.capabilities.led
+        if ok {
+            t.led_expires_ms = if cmd.mode != "off" && clamped_dur > 0.0 {
+                .Some(now_ms + round_f64_i64(clamped_dur * 1000.0))
+            } else {
+                .None
+            }
+        }
+        st.terminals.insert(tid.clone(), move t)
+        ok
+    }
+    if !has_led {
+        return "{\"ok\":false,\"terminal_id\":\"${tid}\",\"error\":\"This companion's hardware does not have a controllable LED.\"}"
+    }
+    let period = match cmd.period_ms {
+        .Some(p) => if p < 100i64 { 100u16 } else if p > 10000i64 { 10000u16 } else { p.to_u16() },
+        .None => 0u16,
+    }
+    let edge_cmd = lark_edge.LedCommand {
+        mode: parse_led_mode(cmd.mode),
+        r: clamp_opt_u8(cmd.r),
+        g: clamp_opt_u8(cmd.g),
+        b: clamp_opt_u8(cmd.b),
+        period_ms: period,
+    }
+    Shared.with_mutex(r.edge) { mut edge_opt =>
+        if edge_opt is .Some(e) {
+            let _ = try e.led(tid, edge_cmd)
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("terminal_id", tid)
+    w.field_str("mode", cmd.mode)
+    if clamped_dur > 0.0 && cmd.mode != "off" {
+        w.field_f64("duration_s", clamped_dur)
+    }
+    w.end_object()
+    w.finish()
+}
+
+// ---- Timers, Captures, Remote, Portraits, Models facade ---------------------
+
+/// Lists active timers for `companion_id` (or all companions if `.None`).
+pub fn Router.timer_list(
+    r: Router,
+    companion_id: Option<str> = .None,
+    now_ms_opt: Option<i64> = .None,
+) -> Vec<TimerState> needs { std.sys.Fs, std.sys.Clock } fails { TimerError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    Shared.with_mutex(r.state) { mut st =>
+        st.timers.list(mut st.db, companion_id, now_ms)?
+    }
+}
+
+/// Sets a timer (with 2-min dedup and 8-per-device cap) and notifies SSE subscribers.
+pub fn Router.timer_set(
+    r: Router,
+    input: SetTimerInput,
+    now_ms_opt: Option<i64> = .None,
+) -> TimerState needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { TimerError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let ts = Shared.with_mutex(r.state) { mut st =>
+        st.timers.set(mut st.db, input, now_ms)?
+    }
+    let _ = r.notifier.notify()
+    ts
+}
+
+/// Updates an existing timer and notifies SSE subscribers.
+pub fn Router.timer_update(
+    r: Router,
+    id: str,
+    companion_id: str,
+    edit: TimerEdit,
+    now_ms_opt: Option<i64> = .None,
+) -> TimerState needs { std.sys.Fs, std.sys.Clock } fails { TimerError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let ts = Shared.with_mutex(r.state) { mut st =>
+        st.timers.update(mut st.db, id, companion_id, edit, now_ms)?
+    }
+    let _ = r.notifier.notify()
+    ts
+}
+
+/// Cancels one or all timers for `companion_id` and notifies SSE subscribers.
+pub fn Router.timer_cancel(
+    r: Router,
+    companion_id: str,
+    id: Option<str>,
+    all: bool,
+    now_ms_opt: Option<i64> = .None,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { TimerError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let ids = Shared.with_mutex(r.state) { mut st =>
+        st.timers.cancel(mut st.db, companion_id, id, all, now_ms)?
+    }
+    if !ids.is_empty() { let _ = r.notifier.notify() }
+    ids
+}
+
+/// Claims all due timers via `TimerScheduler.tick_due`, reschedules recurring timers,
+/// chimes/speaks on recipient terminals, and returns the fired timers.
+pub fn Router.tick_timers(
+    r: Router,
+    now_ms_opt: Option<i64> = .None,
+) -> Vec<Timer>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+    fails { TimerError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let fired = Shared.with_mutex(r.state) { mut st =>
+        st.timers.tick_due(mut st.db, now_ms)?
+    }
+    if !fired.is_empty() {
+        let _ = r.notifier.notify()
+    }
+    for t in fired {
+        if r.terminal_for_companion(t.companion_id) is .Some(tid) {
+            let chime_kind = if t.chime == "tap" {
+                lark_edge.ChimeKind.Tap
+            } else if t.chime == "think" {
+                lark_edge.ChimeKind.Think
+            } else if t.chime == "intercom" {
+                lark_edge.ChimeKind.Intercom
+            } else {
+                lark_edge.ChimeKind.Celebrate
+            }
+            apply_ui_effects(r, [UiEffect.Chime { terminal_id: tid.clone(), kind: chime_kind }])
+            if !t.notes.is_empty() {
+                let tune = timer_notes_to_tune(t.notes.view_of())
+                if !tune.is_empty() {
+                    let _ = try r.audio_tune(t.companion_id, TIMER_TUNE_TEMPO.to_i64(), "chime", tune.view_of(), .Some(t.label.clone()))
+                }
+            }
+            let spoken = if !t.say.trim().is_empty() { t.say.clone() } else { "${t.label} is done." }
+            let _ = r.speak_phrase(tid, spoken, .Some(now_ms))
+        }
+    }
+    fired
+}
+
+/// Redraws idle Home screens whose timer countdown pill changed (skipping sleeping / unplugged VoCat on background ticks).
+pub fn Router.refresh_timer_captions(
+    r: Router,
+    background: bool = false,
+    now_ms_opt: Option<i64> = .None,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let effects: Vec<UiEffect> = []
+    Shared.with_mutex(r.state) { mut st =>
+        if st.closed { return }
+        let tids: Vec<str> = []
+        st.terminals.for_each { tid, _t => tids.push(tid.clone()) }
+        for tid in tids {
+            let .Some(t) = st.terminals.remove(tid) else { continue }
+            if !(t.mode is .Idle) {
+                st.terminals.insert(tid.clone(), move t)
+                continue
+            }
+            if background {
+                let sleeping = match t.telemetry { .Some(tel) => tel.sleeping, .None => false }
+                let unplugged_vocat = t.info.board == "esp-vocat" && !(match t.telemetry { .Some(tel) => tel.charging, .None => false })
+                if sleeping || unplugged_vocat {
+                    st.terminals.insert(tid.clone(), move t)
+                    continue
+                }
+            }
+            let next_cap = timer_countdown_pill(mut st.db, t.companion_id, now_ms)
+            if next_cap != t.idle_caption {
+                let env = build_ui_env(mut st, t.companion_id, now_ms)
+                emit_render_home(mut st.db, mut t, LiveStatus.Idle, .Some(next_cap), env, mut effects)
+                effects.push(UiEffect.Notify)
+            }
+            st.terminals.insert(tid.clone(), move t)
+        }
+    }
+    apply_ui_effects(r, effects)
+}
+
+/// Verifies a scoped remote bearer/cookie token in constant time.
+pub fn Router.remote_verify_token(r: Router, raw: str) -> Option<RemoteTokenScope> {
+    Shared.with_mutex(r.state) { mut st =>
+        st.remote.verify_token(raw)
+    }
+}
+
+/// Issues a local `/remote?token=...` link.
+pub fn Router.remote_issue_local(
+    r: Router,
+    companion_id: str,
+    contact: str,
+    contact_name: str,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { RemoteError } {
+    Shared.with_mutex(r.state) { mut st =>
+        st.remote.issue_local(mut st.db, companion_id, contact, contact_name)?
+    }
+}
+
+/// Lists active/persisted OpenTunnel routes.
+pub fn Router.remote_list_tunnels(r: Router) -> Vec<TunnelInfo> {
+    Shared.with_mutex(r.state) { mut st =>
+        st.remote.list_tunnels()
+    }
+}
+
+/// Lists diagnostic WAV captures for `companion_id`.
+pub fn Router.capture_list(r: Router, companion_id: str) -> Vec<CaptureItem> needs { std.sys.Fs } {
+    Shared.with_mutex(r.state) { mut st =>
+        st.captures.list(companion_id)
+    }
+}
+
+/// Resolves a capture WAV path safely with traversal rejection.
+pub fn Router.capture_resolve(r: Router, companion_id: str, name: str) -> str needs { std.sys.Fs } fails { CaptureError } {
+    Shared.with_mutex(r.state) { mut st =>
+        st.captures.resolve_path(companion_id, name)?
+    }
+}
+
+/// Returns current diagnostic capture status for `companion_id`.
+pub fn Router.capture_status(r: Router, companion_id: str, now_ms_opt: Option<i64> = .None) -> CaptureStatus needs { std.sys.Clock } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    Shared.with_mutex(r.state) { mut st =>
+        st.captures.status(companion_id, now_ms)
+    }
+}
+
+/// Saves a diagnostic WAV capture for `companion_id` and notifies SSE listeners.
+pub fn Router.capture_save_wav(
+    r: Router,
+    companion_id: str,
+    name_opt: Option<str>,
+    wav_bytes: [u8],
+    now_ms_opt: Option<i64> = .None,
+) -> CaptureItem needs { std.sys.Fs, std.sys.Clock } fails { CaptureError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let item = Shared.with_mutex(r.state) { mut st =>
+        st.captures.save_wav(companion_id, name_opt, wav_bytes, now_ms)?
+    }
+    let _ = r.notifier.notify()
+    item
+}
+
+/// Removes a diagnostic WAV capture and notifies SSE listeners.
+pub fn Router.capture_remove(r: Router, companion_id: str, name: str) needs { std.sys.Fs } fails { CaptureError } {
+    Shared.with_mutex(r.state) { mut st =>
+        st.captures.remove(companion_id, name)?
+    }
+    let _ = r.notifier.notify()
+}
+
+/// Resolves `<portraits_dir>/<portrait_id>` if valid.
+pub fn Router.portrait_dir_for(r: Router, portrait_id: str) -> Option<str> {
+    Shared.with_mutex(r.state) { mut st =>
+        st.portraits.dir_for(portrait_id)
+    }
+}
+
+/// Resolves `<portraits_dir>/<portrait_id>/sheet.png` if valid.
+pub fn Router.portrait_sheet_path(r: Router, portrait_id: str) -> Option<str> {
+    Shared.with_mutex(r.state) { mut st =>
+        st.portraits.sheet_path(portrait_id)
+    }
+}
+
+/// Revokes a remote contact token and notifies SSE listeners.
+pub fn Router.remote_revoke(r: Router, companion_id: str, contact: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { RemoteError } {
+    let left = Shared.with_mutex(r.state) { mut st =>
+        st.remote.revoke(mut st.db, companion_id, contact)?
+    }
+    let _ = r.notifier.notify()
+    left
+}
+
+/// Fires a `wake_agent` timer by running a companion LLM turn with an `Event:` prompt,
+/// falling back to `timer.say` or `timer.label` if the LLM fails.
+pub fn Router.wake_timer(
+    r: Router,
+    timer: Timer,
+    now_ms_opt: Option<i64> = .None,
+) -> Option<str>
+    needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let .Some(tid) = r.terminal_for_companion(timer.companion_id) else { return .None }
+    let fallback = if timer.say.trim().is_empty() { timer.label.clone() } else { timer.say.clone() }
+    let event_desc = if timer.say.is_empty() {
+        "timer \"${state_value(timer.label)}\" fired"
+    } else {
+        "timer \"${state_value(timer.label)}\" fired: ${state_value(timer.say)}"
+    }
+    let prompt_opt: Option<str> = Shared.with_mutex(r.state) { mut st =>
+        let .Some(comp) = ((try st.db.get_companion(timer.companion_id)).ok() ?? .None) else { return .None }
+        .Some(format_turn_prompt(
+            mut st.db,
+            TurnPromptInput { text: "", companion: comp, event: .Some(event_desc.clone()) },
+            st.terminals.get_view(tid),
+            now_ms,
+            st.tz_offset_secs,
+            st.tz_name,
+        ))
+    }
+    let spoken = match prompt_opt {
+        .Some(p) => match (try r.run_brain_prompt(timer.companion_id, p, .Some(now_ms))) {
+            .Ok(raw) => {
+                let clean = lark_dsp.sanitize_speech(raw)
+                if clean.is_empty() { fallback } else { clean }
+            }
+            .Err(_) => fallback,
+        },
+        .None => fallback,
+    }
+    let _ = r.speak_phrase(tid, spoken, .Some(now_ms))
+    .Some(spoken)
+}
+
+/// Returns active LLM model configuration view.
+pub fn Router.get_models(r: Router) -> lark_llm.ModelConfigView needs { std.sys.Fs } fails { lark_llm.LlmError } {
+    Shared.with_mutex(r.state) { mut st =>
+        match st.brain {
+            .Some(b) => b.get_models(mut st.db)?,
+            .None => lark_llm.load_model_config(mut st.db, lark_llm.ModelPatch {})?,
+        }
+    }
+}
+
+/// Updates persisted LLM model overrides and notifies SSE listeners.
+pub fn Router.set_models(r: Router, patch: lark_llm.ModelPatch) -> lark_llm.ModelConfigView needs { std.sys.Fs } fails { lark_llm.LlmError } {
+    let view = Shared.with_mutex(r.state) { mut st =>
+        match st.brain {
+            .Some(b) => b.set_models(mut st.db, patch)?,
+            .None => lark_llm.save_model_patch(mut st.db, patch)?,
+        }
+    }
+    let _ = r.notifier.notify()
+    view
+}
+
+/// Resets the conversation session for `companion_id`.
+pub fn Router.reset_session(r: Router, companion_id: str) needs { std.sys.Fs } fails { lark_llm.LlmError } {
+    Shared.with_mutex(r.state) { mut st =>
+        let b_slot = std.mem.replace(mut st.brain, .None)
+        match move b_slot {
+            .Some(b) => {
+                let res = try b.reset_session(mut st.db, companion_id)
+                let prev = std.mem.replace(mut st.brain, .Some(move b))
+                if move prev is .Some(extra) { lark_llm.Brain.close(move extra) }
+                if res is .Err(e) { fail e }
+            }
+            .None => {
+                match (try st.db.delete_session(companion_id)) {
+                    .Ok(_) => (),
+                    .Err(e) => fail lark_llm.LlmError.Db { msg: std.text.show(e) },
+                }
+            }
+        }
+    }
+    let _ = r.notifier.notify()
+}
+
+/// Runs a formatted prompt through the attached `lark_llm.Brain` using the active `lark_llm.ToolHost` layer
+/// (provide `lark_core.RouterToolHost(router.share())` at the daemon/HTTP entry point).
+/// Uses a dedicated WAL SQLite handle for file-backed DBs so `RouterToolHost`, `/remote` snapshots,
+/// and timers never contend or deadlock with an in-flight LLM turn.
+pub fn Router.run_brain_prompt(
+    r: Router,
+    companion_id: str,
+    prompt: str,
+    now_ms_opt: Option<i64> = .None,
+) -> str
+    needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+    fails { lark_llm.LlmError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    // Extract brain, library, and db_path out of the mutex before running HTTPS/ToolHost I/O.
+    let (brain_opt, lib_opt, db_path) = Shared.with_mutex(r.state) { mut st =>
+        let b = std.mem.replace(mut st.brain, .None)
+        let l = std.mem.replace(mut st.library, .None)
+        (move b, move l, st.db_path.clone())
+    }
+    let .Some(brain) = move brain_opt else {
+        if move lib_opt is .Some(l) {
+            Shared.with_mutex(r.state) { mut st =>
+                let prev = std.mem.replace(mut st.library, .Some(move l))
+                if move prev is .Some(extra) { lark_library.Library.close(move extra) }
+            }
+        }
+        fail lark_llm.LlmError.ToolInput { msg: "LLM brain is not attached" }
+    }
+
+    let turn_db = if !db_path.is_empty() && db_path != ":memory:" {
+        match (try lark_db.LarkDb.open(db_path)) {
+            .Ok(d) => d,
+            .Err(e) => {
+                Shared.with_mutex(r.state) { mut st =>
+                    let pb = std.mem.replace(mut st.brain, .Some(move brain))
+                    if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
+                    if move lib_opt is .Some(l) {
+                        let pl = std.mem.replace(mut st.library, .Some(move l))
+                        if move pl is .Some(el) { lark_library.Library.close(move el) }
+                    }
+                }
+                fail lark_llm.LlmError.Db { msg: std.text.show(e) }
+            }
+        }
+    } else {
+        match (try lark_db.LarkDb.open_memory()) {
+            .Ok(d) => d,
+            .Err(e) => {
+                Shared.with_mutex(r.state) { mut st =>
+                    let pb = std.mem.replace(mut st.brain, .Some(move brain))
+                    if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
+                    if move lib_opt is .Some(l) {
+                        let pl = std.mem.replace(mut st.library, .Some(move l))
+                        if move pl is .Some(el) { lark_library.Library.close(move el) }
+                    }
+                }
+                fail lark_llm.LlmError.Db { msg: std.text.show(e) }
+            }
+        }
+    }
+
+    let turn_res = try brain.run_turn(
+        lark_llm.TurnInput {
+            companion_id: companion_id.clone(),
+            text: prompt.clone(),
+            now_ms: .Some(now_ms),
+        },
+        mut turn_db,
+        mut lib_opt,
+        .None,
+        { _delta => () },
+    )
+
+    lark_db.LarkDb.close(move turn_db)
+    Shared.with_mutex(r.state) { mut st =>
+        let pb = std.mem.replace(mut st.brain, .Some(move brain))
+        if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
+        if move lib_opt is .Some(l) {
+            let pl = std.mem.replace(mut st.library, .Some(move l))
+            if move pl is .Some(el) { lark_library.Library.close(move el) }
+        }
+    }
+    match turn_res {
+        .Ok(res) => res.text,
+        .Err(e) => fail e,
+    }
+}
+
+/// Runs a text question against `companion_id` (used by `/api/companions/:id/ask` and Delta Chat).
+pub fn Router.ask_companion(
+    r: Router,
+    companion_id: str,
+    question: str,
+    speaker: Option<str> = .None,
+    now_ms_opt: Option<i64> = .None,
+) -> str
+    needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+    fails { lark_llm.LlmError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let prompt: Option<str> = Shared.with_mutex(r.state) { mut st =>
+        let comp_opt = (try st.db.get_companion(companion_id)).ok() ?? .None
+        let .Some(comp) = comp_opt else {
+            return .None
+        }
+        let tid_opt: Option<str> = .None
+        let cid_low = std.text.lower(comp.id)
+        st.terminals.for_each { tid, t =>
+            if tid_opt.is_none() && std.text.lower(t.companion_id) == cid_low {
+                tid_opt = .Some(tid.clone())
+            }
+        }
+        let term_v: Option<view TerminalState> = match tid_opt {
+            .Some(tid) => st.terminals.get_view(tid),
+            .None => .None,
+        }
+        .Some(format_turn_prompt(
+            mut st.db,
+            TurnPromptInput { text: question.clone(), companion: comp, speaker: speaker.clone() },
+            term_v,
+            now_ms,
+            st.tz_offset_secs,
+            st.tz_name,
+        ))
+    }
+    let .Some(p) = prompt else {
+        fail lark_llm.LlmError.ToolInput { msg: "companion ${companion_id} not found" }
+    }
+    r.run_brain_prompt(companion_id, p, .Some(now_ms))?
+}
+
+// ---- lark_llm.ToolHost live Router layer ------------------------------------
+
+priv fn timer_edit_from_llm(edit: lark_llm.TimerEdit) -> TimerEdit {
+    TimerEdit {
+        in_seconds: edit.in_seconds,
+        at: edit.at.clone(),
+        label: edit.label.clone(),
+        say: edit.say.clone(),
+        chime: edit.chime.clone(),
+        wake_agent: edit.wake_agent,
+        notes: edit.notes.clone(),
+        r#recur: edit.r#recur.clone(),
+    }
+}
+
+priv fn portrait_spec_from_llm(spec: lark_llm.PortraitSpec) -> PortraitSpec {
+    let style = match spec.style {
+        .Some("pixel") => PortraitStyle.Pixel,
+        _ => PortraitStyle.Storybook,
+    }
+    PortraitSpec {
+        prompt: spec.prompt.clone(),
+        form: spec.form.clone(),
+        recolor: spec.recolor.clone(),
+        style,
+        edit: spec.edit ?? false,
+    }
+}
+
+/// Live `lark_llm.ToolHost` layer driving `Router` and `Edge` directly from native LLM tool calls.
+pub layer RouterToolHost(move router: Router): lark_llm.ToolHost
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
+    defer Router.release(move router)
+
+    fn on_emit(event: lark_llm.EmitEvent) fails { lark_llm.LlmError } {
+        let .Some(say) = event.say else { return }
+        let target = match event.to {
+            .Some(t) => t.clone(),
+            .None => "all",
+        }
+        let _ = router.deliver_intercom(IntercomRequest {
+            from_label: "",
+            from_companion_id: .None,
+            target,
+            message: say.clone(),
+        })
+    }
+
+    fn audio_metronome(companion_id: str, bpm: i64, beats: i64, duration_s: i64) -> str fails { lark_llm.LlmError } {
+        match (try router.audio_metronome(companion_id, bpm, beats, duration_s)) {
+            .Ok(j) => j,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+    }
+
+    fn audio_tune(companion_id: str, tempo: i64, style: str, notes: [lark_llm.TuneNote], title: Option<str>) -> str fails { lark_llm.LlmError } {
+        let dsp_notes: Vec<lark_dsp.NoteEvent> = Vec.with_capacity(notes.len())
+        for i in 0u64..notes.len() {
+            dsp_notes.push(lark_dsp.NoteEvent { note: notes[i].note.clone(), beats: notes[i].beats })
+        }
+        match (try router.audio_tune(companion_id, tempo, style, dsp_notes.view_of(), title)) {
+            .Ok(j) => j,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+    }
+
+    fn audio_ambient(companion_id: str, kind: str, duration_s: i64, sleep_dim: bool) -> str fails { lark_llm.LlmError } {
+        match (try router.audio_ambient(companion_id, kind, duration_s, sleep_dim)) {
+            .Ok(j) => j,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+    }
+
+    fn audio_stop(companion_id: str) -> str fails { lark_llm.LlmError } {
+        match (try router.audio_stop(companion_id)) {
+            .Ok(j) => j,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+    }
+
+    fn display_card(companion_id: str, card: lark_llm.DisplayCard, duration_s: f64) -> str fails { lark_llm.LlmError } {
+        router.display_card(companion_id, card, duration_s)
+    }
+
+    fn display_canvas(companion_id: str, canvas: lark_llm.DisplayCanvas, duration_s: f64) -> str fails { lark_llm.LlmError } {
+        router.display_canvas(companion_id, canvas, duration_s)
+    }
+
+    fn display_brightness(companion_id: str, level: i64) -> str fails { lark_llm.LlmError } {
+        router.display_brightness(companion_id, level)
+    }
+
+    fn display_clear(companion_id: str) -> str fails { lark_llm.LlmError } {
+        router.display_clear(companion_id)
+    }
+
+    fn led_set(companion_id: str, cmd: lark_llm.LedCommand, duration_s: Option<f64>) -> str fails { lark_llm.LlmError } {
+        router.led_set(companion_id, cmd, duration_s)
+    }
+
+    fn timer_list(companion_id: str) -> Option<str> fails { lark_llm.LlmError } {
+        let list = match (try router.timer_list(.Some(companion_id.clone()))) {
+            .Ok(v) => v,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.msg },
+        }
+        let w = std.json.Writer.new()
+        w.begin_array()
+        for t in list {
+            write_timer_state_json(mut w, t)
+        }
+        w.end_array()
+        .Some(w.finish())
+    }
+
+    fn timer_set(companion_id: str, edit: lark_llm.TimerEdit) -> str fails { lark_llm.LlmError } {
+        let res = match (try router.timer_set(SetTimerInput { companion_id: companion_id.clone(), edit: timer_edit_from_llm(edit) })) {
+            .Ok(ts) => ts,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.msg },
+        }
+        res.to_json()
+    }
+
+    fn timer_update(id: str, companion_id: str, edit: lark_llm.TimerEdit) -> str fails { lark_llm.LlmError } {
+        let res = match (try router.timer_update(id, companion_id, timer_edit_from_llm(edit))) {
+            .Ok(ts) => ts,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.msg },
+        }
+        res.to_json()
+    }
+
+    fn timer_cancel(companion_id: str, id: Option<str>, all: bool) -> Vec<str> fails { lark_llm.LlmError } {
+        match (try router.timer_cancel(companion_id, id, all)) {
+            .Ok(ids) => ids,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.msg },
+        }
+    }
+
+    fn terminal_for_companion(companion_id: str) -> Option<str> {
+        router.terminal_for_companion(companion_id)
+    }
+
+    fn hardware_info(terminal_id: str) -> Option<lark_llm.HardwareInfo> {
+        let .Some(hw) = router.hardware_info(terminal_id) else { return .None }
+        let caps_json = std.json.encode(hw.capabilities)
+        let sens_json: Option<str> = match hw.sensors {
+            .Some(s) => {
+                let w = std.json.Writer.new()
+                write_sensors_json(mut w, s)
+                .Some(w.finish())
+            }
+            .None => .None,
+        }
+        .Some(lark_llm.HardwareInfo {
+            online: hw.online,
+            capabilities_json: caps_json,
+            sensors_json: sens_json,
+        })
+    }
+
+    fn set_volume(terminal_id: str, volume: i64) -> bool {
+        router.set_volume(terminal_id, volume)
+        true
+    }
+
+    fn refresh_companion(companion_id: str) {
+        router.refresh_companion(companion_id)
+    }
+
+    fn on_memory_change() {
+        let _ = router.notify()
+    }
+
+    fn request_portrait(companion_id: str, spec: lark_llm.PortraitSpec) fails { lark_llm.LlmError } {
+        let pspec = portrait_spec_from_llm(spec)
+        let res: Result<str, PortraitError> = Shared.with_mutex(router.state) { mut st =>
+            try st.portraits.generate(mut st.db, companion_id, pspec)
+        }
+        match res {
+            .Ok(_) => {
+                router.refresh_companion(companion_id)
+                let _ = router.say_now(companion_id, PORTRAIT_READY_NOTICE)
+            }
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.msg },
+        }
+    }
+
+    fn on_companion_updated(_session_id: str, companion: lark_db.Companion) {
+        router.refresh_companion(companion.id)
+    }
+}

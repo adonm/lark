@@ -1,0 +1,47 @@
+/// Top-level Lark HTTP dispatcher uniting `/health`, `/api/*`, `/ota/*`, and `/remote*`.
+namespace lark_http
+
+/// Dispatches one parsed `HttpRequest` through the admin, OTA, health, and remote routers,
+/// converting any `HttpError` into a standard JSON `{ "error": "..." }` response.
+pub fn dispatch_request(
+    config: HttpConfig,
+    router: lark_core.Router,
+    lib_shared: Option<view Shared<Mutex<lark_library.Library>>>,
+    req: HttpRequest,
+) -> HttpResponse
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
+    let res = try dispatch_inner(config, router, lib_shared, req)
+    match move res {
+        .Ok(resp) => resp,
+        .Err(err) => HttpResponse.from_error(err),
+    }
+}
+
+priv fn dispatch_inner(
+    config: HttpConfig,
+    router: lark_core.Router,
+    lib_shared: Option<view Shared<Mutex<lark_library.Library>>>,
+    req: HttpRequest,
+) -> HttpResponse
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
+    fails { HttpError } {
+    let path = req.path
+
+    if path == REMOTE_PATH || path.starts_with("${REMOTE_PATH}/") {
+        return handle_remote(config, router, req)?
+    }
+
+    if path.starts_with("/api/") {
+        return handle_admin(config, router, lib_shared, req)?
+    }
+
+    if path.starts_with("/ota/") {
+        return handle_ota(config, req)?
+    }
+
+    if path == "/health" && (req.method == "GET" || req.method == "HEAD") {
+        return handle_health(config, router)
+    }
+
+    fail http_error(404u16, "Not found")
+}

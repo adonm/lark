@@ -1,0 +1,573 @@
+/// Runtime configuration, token discovery, and CLI flag parsing for `larkd` (`lark_daemon`).
+namespace lark_daemon
+
+/// Semantic version reported by `larkd --version`.
+pub const DAEMON_VERSION: str = "0.1.0"
+
+/// Default HTTP/SSE listen host (matches `lark.service` & container host binding).
+pub const DEFAULT_HTTP_HOST: str = "0.0.0.0"
+
+/// Default HTTP/SSE listen port.
+pub const DEFAULT_HTTP_PORT: u16 = 8765u16
+
+/// Default ESP32-S3 TCP v2 listen host.
+pub const DEFAULT_EDGE_HOST: str = "0.0.0.0"
+
+/// Default ESP32-S3 TCP v2 listen port.
+pub const DEFAULT_EDGE_PORT: u16 = lark_edge.DEFAULT_DEVICE_PORT
+
+/// Default Delta Chat chatmail relay.
+pub const DEFAULT_CHATMAIL_RELAY: str = lark_core.DEFAULT_CHATMAIL_RELAY
+
+/// Structured configuration or CLI parsing error.
+@derive(std.Eq, std.Show)
+pub struct ConfigError {
+    pub msg: str,
+}
+
+/// Complete runtime configuration for the unified pure-Blood Lark daemon.
+@derive(std.Eq, std.Show)
+pub struct RuntimeConfig {
+    pub repo_dir: str = ".",
+    pub data_dir: str = "",
+    pub db_path: str = "",
+    pub remote_dir: str = "",
+    pub agent_file: str = "",
+    pub library_dir: str = "",
+    pub stt_models_dir: str = "",
+    pub admin_token: str = "",
+    pub device_token: str = "",
+    pub host: str = DEFAULT_HTTP_HOST,
+    pub port: u16 = DEFAULT_HTTP_PORT,
+    pub edge_host: str = DEFAULT_EDGE_HOST,
+    pub edge_port: u16 = DEFAULT_EDGE_PORT,
+    pub relay: str = DEFAULT_CHATMAIL_RELAY,
+    pub dc_bin: Option<str> = .None,
+    pub hex_bin: str = "hex",
+    pub phonon_bin: str = "",
+    pub opentunnel_bin: Option<str> = .None,
+    pub model_primary: Option<str> = .None,
+    pub model_fallback: Option<str> = .None,
+    pub model_deep: Option<str> = .None,
+    pub llm_base_url: Option<str> = .None,
+    pub llm_model: Option<str> = .None,
+    pub image_api_key: Option<str> = .None,
+    pub skip_speech: bool = false,
+    pub skip_dc: bool = false,
+}
+
+/// Parsed command-line flags accepted by `larkd`.
+@derive(std.Eq, std.Show)
+pub struct CliFlags {
+    pub show_help: bool = false,
+    pub show_version: bool = false,
+    pub host: Option<str> = .None,
+    pub port: Option<u16> = .None,
+    pub edge_host: Option<str> = .None,
+    pub edge_port: Option<u16> = .None,
+    pub data_dir: Option<str> = .None,
+    pub db_path: Option<str> = .None,
+    pub skip_speech: Option<bool> = .None,
+    pub skip_dc: Option<bool> = .None,
+}
+
+/// Returns the formatted version string printed by `--version`.
+pub fn version_text() -> str {
+    "larkd ${DAEMON_VERSION} (blood)"
+}
+
+/// Returns the CLI help summary printed by `--help`.
+pub fn usage_text() -> str {
+    """
+    larkd ${DAEMON_VERSION} (blood) — Unified Lark companion host daemon
+
+    Usage:
+      larkd [OPTIONS]
+
+    Options:
+      -h, --help                Show this help text and exit
+      -V, --version             Print version and exit
+          --host <ADDR>         HTTP/SSE bind address (default: 0.0.0.0; env: LARK_HOST)
+          --port <PORT>         HTTP/SSE TCP port (default: 8765; env: LARK_PORT)
+          --edge-host <ADDR>    Device TCP v2 bind address (default: 0.0.0.0; env: LARK_EDGE_HOST)
+          --edge-port <PORT>    Device TCP v2 port (default: 8766; env: LARK_EDGE_PORT)
+          --data-dir <PATH>     Persistent data directory (default: ~/.local/share/lark; env: LARK_DATA_DIR)
+          --db-path <PATH>      SQLite database path (default: <data-dir>/lark.db; env: LARK_DB_PATH)
+          --skip-speech         Skip local Hex STT, Phonon TTS, and ONNX warmup (env: LARK_SKIP_SPEECH=1)
+          --skip-dc             Skip Delta Chat RPC supervisor (env: LARK_SKIP_DC=1)
+    """
+}
+
+// ---- Environment & file helpers ---------------------------------------------
+
+priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn env_bool(name: str) -> bool needs { std.sys.Env } {
+    let .Some(v) = env_non_empty(name) else { return false }
+    let low = std.text.ascii_lower_str(v)
+    low == "1" || low == "true" || low == "yes" || low == "on"
+}
+
+priv fn parse_port_str(raw: str, flag_name: str) -> u16 fails { ConfigError } {
+    let trimmed = raw.trim()
+    let parsed: u64 = try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } => fail ConfigError { msg: "invalid ${flag_name} port: ${trimmed}" },
+        std.Overflow { .. } => fail ConfigError { msg: "invalid ${flag_name} port: ${trimmed}" },
+    }
+    if parsed > 65535u64 {
+        fail ConfigError { msg: "${flag_name} port out of range (0..=65535): ${trimmed}" }
+    }
+    parsed.to_u16()
+}
+
+priv fn env_port(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
+    let .Some(raw) = env_non_empty(name) else { return fallback }
+    (try parse_port_str(raw, name)).ok() ?? fallback
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.trim().is_empty() { return false }
+    (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
+priv fn read_trimmed_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match text_opt {
+        .Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn strip_export_prefix(line: str) -> str {
+    if !line.starts_with("export") || line.len() <= 6u64 {
+        return line.clone()
+    }
+    let b = line.byte(6u64)
+    if b != ' ' && b != '\t' {
+        return line.clone()
+    }
+    let rest: view str = line[6u64..]
+    rest.trim()
+}
+
+/// Extracts `key` from a dotenv-style `lark.env` file, stripping comments, optional `export`
+/// prefixes, and matching single/double quotes.
+pub fn parse_env_file_value(content: str, key: str) -> Option<str> {
+    let prefix = "${key}="
+    let lines = content.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let body = strip_export_prefix(trimmed)
+        if !body.starts_with(prefix) {
+            continue
+        }
+        let val_view: view str = body[prefix.len()..]
+        let val = val_view.trim()
+        if val.len() >= 2u64 {
+            let first = val.byte(0u64)
+            let last = val.byte(val.len() - 1u64)
+            if (first == '"' || first == '\'') && first == last {
+                let unquoted: view str = val[1u64..(val.len() - 1u64)]
+                let cleaned = unquoted.trim()
+                if !cleaned.is_empty() { return .Some(cleaned) }
+                return .None
+            }
+        }
+        if !val.is_empty() {
+            return .Some(val)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn read_lark_env_value(key: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let config_dir: str = match env_non_empty("XDG_CONFIG_HOME") {
+        .Some(v) => v,
+        .None => {
+            let .Some(home) = env_non_empty("HOME") else { return .None }
+            std.path.join(home, ".config")
+        }
+    }
+    let env_path = std.path.join(std.path.join(config_dir, "lark"), "lark.env")
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(env_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match raw_opt {
+        .Some(raw) => parse_env_file_value(raw, key),
+        .None => .None,
+    }
+}
+
+priv fn resolve_abs_dir(raw: str) -> str needs { std.sys.Fs } {
+    match (try std.sys.Fs.resolve(raw)) {
+        .Ok(abs) => abs,
+        .Err(_) => std.path.normalize(raw),
+    }
+}
+
+priv fn resolve_repo_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if env_non_empty("LARK_REPO_DIR") is .Some(d) {
+        return resolve_abs_dir(d)
+    }
+    if env_non_empty("LARK_DIRECTORY") is .Some(d) {
+        return resolve_abs_dir(d)
+    }
+    resolve_abs_dir(".")
+}
+
+priv fn resolve_default_data_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if env_non_empty("LARK_DATA_DIR") is .Some(d) {
+        return resolve_abs_dir(d)
+    }
+    if env_non_empty("HOME") is .Some(home) {
+        let base = std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "lark")
+        return resolve_abs_dir(base)
+    }
+    resolve_abs_dir(".lark-data")
+}
+
+priv fn generate_random_hex_token() -> str needs { std.sys.Random } fails { ConfigError } {
+    let raw = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        std.os.Errno { code } => fail ConfigError { msg: "failed to generate random token (errno ${code})" },
+    }
+    std.enc.hex_str(raw.view_of())
+}
+
+/// Resolves or generates the admin bearer token in priority order:
+/// 1. `LARK_TOKEN` environment variable
+/// 2. `<data_dir>/token`
+/// 3. `$XDG_CONFIG_HOME/lark/lark.env` (default `~/.config/lark/lark.env`)
+/// 4. Generate 32 random bytes (64 hex chars) and persist to `<data_dir>/token`
+pub fn load_or_create_admin_token(data_dir: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { ConfigError } {
+    if env_non_empty("LARK_TOKEN") is .Some(tok) {
+        return tok
+    }
+    let token_path = std.path.join(data_dir, "token")
+    if read_trimmed_file(token_path) is .Some(stored) {
+        return stored
+    }
+    if read_lark_env_value("LARK_TOKEN") is .Some(from_env_file) {
+        return from_env_file
+    }
+    let generated = generate_random_hex_token()?
+    if (try std.sys.Fs.make_dir_all(data_dir)) is .Err(std.sys.IoError { kind, .. }) {
+        fail ConfigError { msg: "failed to create ${data_dir}: ${kind.message()}" }
+    }
+    let write_res = try std.sys.write_text(token_path, "${generated}\n")
+    if write_res is .Err(std.sys.IoError { kind, .. }) {
+        fail ConfigError { msg: "failed to write ${token_path}: ${kind.message()}" }
+    }
+    generated
+}
+
+/// Resolves the ESP32-S3 device auth token in priority order:
+/// 1. `LARK_DEVICE_TOKEN` environment variable
+/// 2. `<data_dir>/device-token`
+/// 3. `$XDG_CONFIG_HOME/lark/lark.env` (`LARK_DEVICE_TOKEN=...`)
+/// 4. `admin_token` (matching `brain/src/main.ts`)
+pub fn load_device_token(data_dir: str, admin_token: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if env_non_empty("LARK_DEVICE_TOKEN") is .Some(tok) {
+        return tok
+    }
+    let dev_path = std.path.join(data_dir, "device-token")
+    if read_trimmed_file(dev_path) is .Some(stored) {
+        return stored
+    }
+    if read_lark_env_value("LARK_DEVICE_TOKEN") is .Some(from_env_file) {
+        return from_env_file
+    }
+    admin_token.clone()
+}
+
+priv fn resolve_dc_bin(data_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if env_non_empty("LARK_DC_RPC_BIN") is .Some(explicit) {
+        return .Some(explicit)
+    }
+    let in_data = std.path.join(std.path.join(data_dir, "bin"), "deltachat-rpc-server")
+    if path_exists(in_data) {
+        return .Some(in_data)
+    }
+    if path_exists("/usr/local/bin/deltachat-rpc-server") {
+        return .Some("/usr/local/bin/deltachat-rpc-server")
+    }
+    .None
+}
+
+priv fn resolve_hex_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    if env_non_empty("LARK_HEX_BIN") is .Some(explicit) {
+        return explicit
+    }
+    if env_non_empty("HOME") is .Some(home) {
+        let local_hex = std.path.join(std.path.join(std.path.join(home, ".local"), "bin"), "hex")
+        if path_exists(local_hex) {
+            return local_hex
+        }
+    }
+    "hex"
+}
+
+priv fn resolve_phonon_bin(data_dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if env_non_empty("LARK_PHONON_BIN") is .Some(explicit) {
+        return explicit
+    }
+    let in_data = std.path.join(std.path.join(data_dir, "bin"), "ptts-openai-server")
+    if path_exists(in_data) {
+        return in_data
+    }
+    if env_non_empty("HOME") is .Some(home) {
+        let local_bin = std.path.join(std.path.join(std.path.join(home, ".local"), "bin"), "ptts-openai-server")
+        if path_exists(local_bin) {
+            return local_bin
+        }
+    }
+    in_data
+}
+
+priv fn resolve_opentunnel_bin(data_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if env_bool("LARK_DISABLE_TUNNELS") {
+        return .None
+    }
+    if env_non_empty("LARK_OPENTUNNEL_BIN") is .Some(explicit) {
+        return .Some(explicit)
+    }
+    let in_data = std.path.join(std.path.join(data_dir, "bin"), "opentunnel")
+    if path_exists(in_data) {
+        return .Some(in_data)
+    }
+    if env_non_empty("HOME") is .Some(home) {
+        let local_ot = std.path.join(std.path.join(std.path.join(home, ".local"), "bin"), "opentunnel")
+        if path_exists(local_ot) {
+            return .Some(local_ot)
+        }
+    }
+    .None
+}
+
+// ---- CLI flag parsing -------------------------------------------------------
+
+/// Parses `larkd` CLI arguments (`--help`, `--version`, `--host`, `--port`, `--edge-host`,
+/// `--edge-port`, `--data-dir`, `--db-path`, `--skip-speech`, `--skip-dc`).
+pub fn parse_cli_flags(args: [str]) -> CliFlags fails { ConfigError } {
+    let flags = CliFlags {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let raw = args[i]
+        if raw == "-h" || raw == "--help" {
+            flags.show_help = true
+            i += 1u64
+            continue
+        }
+        if raw == "-V" || raw == "--version" {
+            flags.show_version = true
+            i += 1u64
+            continue
+        }
+        if raw == "--skip-speech" {
+            flags.skip_speech = .Some(true)
+            i += 1u64
+            continue
+        }
+        if raw == "--skip-dc" {
+            flags.skip_dc = .Some(true)
+            i += 1u64
+            continue
+        }
+
+        // Split `--flag=value` or read next argv element.
+        let (opt_name, opt_val): (str, str) = match (try std.text.split_once(raw, "=")) {
+            .Ok(pair) => (pair.before, pair.after),
+            .Err(_) => {
+                if !raw.starts_with("-") {
+                    fail ConfigError { msg: "unexpected positional argument: ${raw}" }
+                }
+                if i + 1u64 >= args.len() {
+                    fail ConfigError { msg: "missing value for option ${raw}" }
+                }
+                i += 1u64
+                (raw.clone(), args[i].clone())
+            }
+        }
+
+        if opt_name == "--host" {
+            let trimmed = opt_val.trim()
+            if trimmed.is_empty() { fail ConfigError { msg: "--host cannot be empty" } }
+            flags.host = .Some(trimmed)
+        } else if opt_name == "--port" {
+            flags.port = .Some(parse_port_str(opt_val, "--port")?)
+        } else if opt_name == "--edge-host" {
+            let trimmed = opt_val.trim()
+            if trimmed.is_empty() { fail ConfigError { msg: "--edge-host cannot be empty" } }
+            flags.edge_host = .Some(trimmed)
+        } else if opt_name == "--edge-port" {
+            flags.edge_port = .Some(parse_port_str(opt_val, "--edge-port")?)
+        } else if opt_name == "--data-dir" {
+            let trimmed = opt_val.trim()
+            if trimmed.is_empty() { fail ConfigError { msg: "--data-dir cannot be empty" } }
+            flags.data_dir = .Some(trimmed)
+        } else if opt_name == "--db-path" {
+            let trimmed = opt_val.trim()
+            if trimmed.is_empty() { fail ConfigError { msg: "--db-path cannot be empty" } }
+            flags.db_path = .Some(trimmed)
+        } else {
+            fail ConfigError { msg: "unknown option: ${opt_name}" }
+        }
+        i += 1u64
+    }
+    flags
+}
+
+/// Applies parsed `CliFlags` overrides onto an existing `RuntimeConfig`.
+pub fn apply_cli_flags(cfg: RuntimeConfig, flags: CliFlags) -> RuntimeConfig {
+    let next = cfg.clone()
+    let prev_data_dir = cfg.data_dir.clone()
+    if flags.data_dir is .Some(d) {
+        next.data_dir = d.clone()
+        if next.db_path == std.path.join(prev_data_dir, "lark.db") {
+            next.db_path = std.path.join(d, "lark.db")
+        }
+        if next.library_dir == std.path.join(prev_data_dir, "library") {
+            next.library_dir = std.path.join(d, "library")
+        }
+        if next.stt_models_dir == std.path.join(prev_data_dir, "stt-models") {
+            next.stt_models_dir = std.path.join(d, "stt-models")
+        }
+    }
+    if flags.db_path is .Some(p) {
+        next.db_path = p.clone()
+    }
+    if flags.host is .Some(h) {
+        next.host = h.clone()
+    }
+    if flags.port is .Some(p) {
+        next.port = p
+    }
+    if flags.edge_host is .Some(eh) {
+        next.edge_host = eh.clone()
+    }
+    if flags.edge_port is .Some(ep) {
+        next.edge_port = ep
+    }
+    if flags.skip_speech is .Some(v) {
+        next.skip_speech = v
+    }
+    if flags.skip_dc is .Some(v) {
+        next.skip_dc = v
+    }
+    next
+}
+
+/// Loads `RuntimeConfig` from process environment variables, config files, and optional CLI flags.
+pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { ConfigError } {
+    let repo_dir = resolve_repo_dir()
+    let data_dir = match flags.data_dir {
+        .Some(d) => resolve_abs_dir(d),
+        .None => resolve_default_data_dir(),
+    }
+    if (try std.sys.Fs.make_dir_all(data_dir)) is .Err(std.sys.IoError { kind, .. }) {
+        fail ConfigError { msg: "failed to create ${data_dir}: ${kind.message()}" }
+    }
+
+    let db_path = match flags.db_path {
+        .Some(p) => p.clone(),
+        .None => env_non_empty("LARK_DB_PATH") ?? std.path.join(data_dir, "lark.db"),
+    }
+    let remote_dir = env_non_empty("LARK_REMOTE_DIR")
+        ?? std.path.join(std.path.join(repo_dir, "web"), "remote")
+    let agent_file = env_non_empty("LARK_AGENT_FILE")
+        ?? std.path.join(std.path.join(repo_dir, "agents"), "lark.md")
+    let library_dir = env_non_empty("LARK_LIBRARY_DIR")
+        ?? std.path.join(data_dir, "library")
+    let stt_models_dir = env_non_empty("LARK_STT_MODELS_DIR")
+        ?? std.path.join(data_dir, "stt-models")
+
+    let admin_token = load_or_create_admin_token(data_dir)?
+    let device_token = load_device_token(data_dir, admin_token)
+
+    let host = match flags.host {
+        .Some(h) => h.clone(),
+        .None => env_non_empty("LARK_HOST") ?? DEFAULT_HTTP_HOST,
+    }
+    let port = flags.port ?? env_port("LARK_PORT", DEFAULT_HTTP_PORT)
+    let edge_host = match flags.edge_host {
+        .Some(eh) => eh.clone(),
+        .None => env_non_empty("LARK_EDGE_HOST") ?? DEFAULT_EDGE_HOST,
+    }
+    let default_edge_port = if env_non_empty("LARK_DEVICE_PORT").is_some() {
+        env_port("LARK_DEVICE_PORT", DEFAULT_EDGE_PORT)
+    } else {
+        env_port("LARK_EDGE_PORT", DEFAULT_EDGE_PORT)
+    }
+    let edge_port = flags.edge_port ?? default_edge_port
+
+    let relay = env_non_empty("LARK_CHATMAIL_RELAY") ?? DEFAULT_CHATMAIL_RELAY
+    let skip_speech = flags.skip_speech ?? (env_bool("LARK_SKIP_SPEECH") || env_bool("LARK_DISABLE_SPEECH"))
+    let skip_dc = flags.skip_dc ?? (env_bool("LARK_SKIP_DC") || env_bool("LARK_DISABLE_DC"))
+    let dc_bin: Option<str> = if skip_dc { .None } else { resolve_dc_bin(data_dir) }
+
+    RuntimeConfig {
+        repo_dir,
+        data_dir: data_dir.clone(),
+        db_path,
+        remote_dir,
+        agent_file,
+        library_dir,
+        stt_models_dir,
+        admin_token,
+        device_token,
+        host,
+        port,
+        edge_host,
+        edge_port,
+        relay,
+        dc_bin,
+        hex_bin: resolve_hex_bin(),
+        phonon_bin: resolve_phonon_bin(data_dir),
+        opentunnel_bin: resolve_opentunnel_bin(data_dir),
+        model_primary: env_non_empty("LARK_MODEL_PRIMARY"),
+        model_fallback: env_non_empty("LARK_MODEL_FALLBACK"),
+        model_deep: env_non_empty("LARK_MODEL_DEEP"),
+        llm_base_url: env_non_empty("LARK_LLM_BASE_URL"),
+        llm_model: env_non_empty("LARK_LLM_MODEL"),
+        image_api_key: env_non_empty("LARK_IMAGE_API_KEY"),
+        skip_speech,
+        skip_dc,
+    }
+}
+
+/// Loads `RuntimeConfig` from environment variables and config files with default CLI flags.
+pub fn load_runtime_config() -> RuntimeConfig
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random }
+    fails { ConfigError } {
+    load_runtime_config_with_flags(CliFlags {})?
+}

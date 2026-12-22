@@ -1,0 +1,179 @@
+/// Pure-Blood Silero VAD v6.3 windowing and speech/silence hysteresis state machine.
+///
+/// Decoupled from ONNX Runtime so unit tests can drive windowing, 64-sample context
+/// carry, recurrent state buffers, and hysteresis deterministically in the VM.
+namespace lark_onnx
+
+@derive(Copy, std.Eq, std.Show)
+pub struct VadConfig {
+    pub threshold: f32 = SILERO_THRESHOLD
+    pub min_speech_windows: u64 = SILERO_MIN_SPEECH_WINDOWS
+    pub min_silence_windows: u64 = SILERO_MIN_SILENCE_WINDOWS
+    pub max_speech_windows: u64 = SILERO_MAX_SPEECH_WINDOWS
+}
+
+pub struct SileroVadState {
+    priv config: VadConfig
+    priv context: Vec<f32>
+    priv state: Vec<f32>
+    priv window: Vec<f32>
+    priv input576: Vec<f32>
+    priv window_pos: u64
+    priv voiced: bool
+    priv speech_windows: u64
+    priv silence_windows: u64
+    priv segment_windows: u64
+    priv closed: bool
+}
+
+priv fn make_zero_f32_vec(len: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(0.0)
+    }
+    out
+}
+
+pub fn SileroVadState.new() -> SileroVadState {
+    SileroVadState.with_config(VadConfig {})
+}
+
+pub fn SileroVadState.with_config(config: VadConfig) -> SileroVadState {
+    SileroVadState {
+        config,
+        context: make_zero_f32_vec(SILERO_CONTEXT),
+        state: make_zero_f32_vec(SILERO_STATE_LEN),
+        window: make_zero_f32_vec(SILERO_WINDOW),
+        input576: make_zero_f32_vec(SILERO_INPUT_LEN),
+        window_pos: 0,
+        voiced: false,
+        speech_windows: 0,
+        silence_windows: 0,
+        segment_windows: 0,
+        closed: false,
+    }
+}
+
+pub fn SileroVadState.config(vad: SileroVadState) -> VadConfig { vad.config }
+pub fn SileroVadState.is_voiced(vad: SileroVadState) -> bool { vad.voiced }
+pub fn SileroVadState.is_closed(vad: SileroVadState) -> bool { vad.closed }
+pub fn SileroVadState.speech_windows(vad: SileroVadState) -> u64 { vad.speech_windows }
+pub fn SileroVadState.silence_windows(vad: SileroVadState) -> u64 { vad.silence_windows }
+pub fn SileroVadState.segment_windows(vad: SileroVadState) -> u64 { vad.segment_windows }
+pub fn SileroVadState.window_pos(vad: SileroVadState) -> u64 { vad.window_pos }
+pub fn SileroVadState.context_view(vad: SileroVadState) -> [f32] { vad.context.view_of() }
+pub fn SileroVadState.state_view(vad: SileroVadState) -> [f32] { vad.state.view_of() }
+pub fn SileroVadState.input_view(vad: SileroVadState) -> [f32] { vad.input576.view_of() }
+
+/// Applies one hysteresis step from a speech probability in `[0.0, 1.0]`.
+pub fn SileroVadState.step_prob(mut vad: SileroVadState, prob: f32) -> bool {
+    vad.step_hysteresis(prob >= vad.config.threshold)
+}
+
+/// Applies one Silero VAD speech/silence hysteresis step, returning the new `voiced` state.
+pub fn SileroVadState.step_hysteresis(mut vad: SileroVadState, is_speech: bool) -> bool {
+    if vad.closed {
+        return false
+    }
+    if !vad.voiced {
+        if is_speech {
+            vad.speech_windows += 1
+            if vad.speech_windows >= vad.config.min_speech_windows {
+                vad.voiced = true
+                vad.silence_windows = 0
+                vad.segment_windows = vad.speech_windows
+            }
+        } else {
+            vad.speech_windows = 0
+        }
+        return vad.voiced
+    }
+
+    vad.segment_windows += 1
+    if is_speech {
+        vad.silence_windows = 0
+    } else {
+        vad.silence_windows += 1
+        if vad.silence_windows >= vad.config.min_silence_windows {
+            vad.voiced = false
+            vad.speech_windows = 0
+            vad.silence_windows = 0
+            vad.segment_windows = 0
+            return false
+        }
+    }
+
+    if vad.segment_windows >= vad.config.max_speech_windows {
+        vad.voiced = false
+        vad.speech_windows = 0
+        vad.silence_windows = 0
+        vad.segment_windows = 0
+    }
+    vad.voiced
+}
+
+/// Feeds little-endian 16-bit PCM bytes through 512-sample windowing with 64-sample
+/// context carry, invoking `infer(input576, mut state256)` on every full window.
+pub fn SileroVadState.detect_pcm16_with(
+    mut vad: SileroVadState,
+    pcm16: [u8],
+    infer: ([f32], mut [f32]) -> f32 fails E,
+) -> bool fails E {
+    if vad.closed {
+        return false
+    }
+    let i: u64 = 0
+    while i + 1 < pcm16.len() {
+        let sample: i16 = read_i16_le(pcm16, i)
+        vad.window[vad.window_pos] = sample.to_f32() / 32768.0
+        vad.window_pos += 1
+        if vad.window_pos == SILERO_WINDOW {
+            for j in 0..SILERO_CONTEXT {
+                vad.input576[j] = vad.context[j]
+            }
+            for j in 0..SILERO_WINDOW {
+                vad.input576[SILERO_CONTEXT + j] = vad.window[j]
+            }
+            let ctx_start: u64 = SILERO_WINDOW - SILERO_CONTEXT
+            for j in 0..SILERO_CONTEXT {
+                vad.context[j] = vad.window[ctx_start + j]
+            }
+            vad.window_pos = 0
+
+            let prob: f32 = infer(vad.input576.view_of(), mut vad.state.slice_mut(0, SILERO_STATE_LEN))?
+            if vad.closed {
+                return false
+            }
+            let _ = vad.step_hysteresis(prob >= vad.config.threshold)
+        }
+        i += 2
+    }
+    vad.voiced
+}
+
+/// Resets counters and recurrent buffers to initial silence while keeping the detector open.
+pub fn SileroVadState.reset(mut vad: SileroVadState) {
+    vad.voiced = false
+    vad.window_pos = 0
+    vad.speech_windows = 0
+    vad.silence_windows = 0
+    vad.segment_windows = 0
+    for i in 0..SILERO_CONTEXT {
+        vad.context[i] = 0.0
+    }
+    for i in 0..SILERO_STATE_LEN {
+        vad.state[i] = 0.0
+    }
+    for i in 0..SILERO_WINDOW {
+        vad.window[i] = 0.0
+    }
+    for i in 0..SILERO_INPUT_LEN {
+        vad.input576[i] = 0.0
+    }
+}
+
+/// Closes the detector and zeros its context and recurrent state buffers.
+pub fn SileroVadState.close(mut vad: SileroVadState) {
+    vad.reset()
+    vad.closed = true
+}

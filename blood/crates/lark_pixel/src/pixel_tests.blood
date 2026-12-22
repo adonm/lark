@@ -1,0 +1,573 @@
+namespace lark_pixel
+
+priv fn assert_no_overlap(targets: [HitTarget]) {
+    let n = targets.len()
+    for i in 0..n {
+        let a = targets[i]
+        for j in (i + 1)..n {
+            let b = targets[j]
+            let overlap = a.x < b.x + b.w
+                && a.x + a.w > b.x
+                && a.y < b.y + b.h
+                && a.y + a.h > b.y
+            assert !overlap
+        }
+    }
+}
+
+priv fn assert_screen_contract(spec: DisplaySpec, screen: RenderedScreen, require_back: bool) {
+    assert screen.fb.w == spec.w
+    assert screen.fb.h == spec.h
+    assert screen.fb.pixels.len() == spec.w.to_u64() * spec.h.to_u64() * 2
+    assert !screen.targets.is_empty()
+
+    let cx = (spec.w / 2).to_i64()
+    let cy = (spec.h / 2).to_i64()
+    let rad2 = cx * cx
+    let targets_view = screen.targets.view_of()
+
+    let found_back = false
+    for t in screen.targets {
+        assert t.w > 0 && t.h > 0
+        assert t.x + t.w <= spec.w
+        assert t.y + t.h <= spec.h
+        // Strictly inside display safe area.
+        assert t.x >= spec.safe_x
+        assert t.y >= spec.safe_y
+        assert t.x + t.w <= spec.safe_x + spec.safe_w
+        assert t.y + t.h <= spec.safe_y + spec.safe_h
+
+        // On round VoCat display, all 4 corners must lie inside the display circle.
+        if spec.round {
+            let corners = [
+                (t.x, t.y),
+                (t.x + t.w - 1, t.y),
+                (t.x, t.y + t.h - 1),
+                (t.x + t.w - 1, t.y + t.h - 1),
+            ]
+            for c in corners {
+                let dx = c.0.to_i64() - cx
+                let dy = c.1.to_i64() - cy
+                assert dx * dx + dy * dy <= rad2
+            }
+        }
+
+        // Target center must resolve cleanly via hit_test.
+        let hit = hit_test(targets_view, t.x + t.w / 2, t.y + t.h / 2)
+        assert hit is .Some(h) && h.id == t.id
+
+        if t.action == "menu-back" {
+            found_back = true
+        }
+    }
+
+    assert_no_overlap(targets_view)
+    if require_back {
+        assert found_back
+    }
+}
+
+priv fn count_dark(qr: QrMatrix) -> u32 {
+    let n: u32 = 0
+    for m in qr.modules {
+        if m { n += 1 }
+    }
+    n
+}
+
+test "dogica 8x8 glyphs, measurement, truncation, and wrapping" {
+    for r in 0u8..8 {
+        assert glyph_row(' ', r) == 0
+    }
+    assert glyph_row('!', 0) == 0x40
+    assert glyph_row('!', 5) == 0x00
+    assert glyph_row('!', 6) == 0x40
+    assert glyph_row('A', 0) == 0x38
+    assert glyph_row('A', 4) == 0x7c
+    assert glyph_row('A', 7) == 0x00
+    assert glyph_row('A', 8) == 0x00
+    assert glyph_row(1, 0) == glyph_row('?', 0)
+
+    // Matches dogica.ts: "Menu" -> (8 + 7 + 7 + 7) * 2 = 58.
+    assert measure_text("Menu", 2) == 58
+    assert measure_text("", 2) == 0
+
+    let wrapped = wrap_text("Hello brave new world supercalifragilistic", 80, 2, 10)
+    assert wrapped.len() >= 4
+    for line in wrapped {
+        assert measure_text(line, 2) <= 80
+    }
+
+    let capped = wrap_text("one two three four five six seven eight nine ten", 60, 2, 2)
+    assert capped.len() == 2
+    assert capped[1].ends_with("...")
+    assert measure_text(capped[1], 2) <= 60
+
+    let trunc = truncate_text("Very long companion label", 80, 2)
+    assert trunc.ends_with("...")
+    assert measure_text(trunc, 2) <= 80
+}
+
+test "rgb565 big-endian packing, decoding, and canvas drawing primitives" {
+    assert rgb565_be(255, 0, 0) == 0xf800
+    assert rgb565_be(0, 255, 0) == 0x07e0
+    assert rgb565_be(0, 0, 255) == 0x001f
+    assert rgb565_be(255, 255, 255) == 0xffff
+    assert rgb565_be(0, 0, 0) == 0x0000
+    // Matches firmware/tests/gfx_test.c: #1E1A2B -> 0x18C5 ([0x18, 0xc5]).
+    assert rgb565_be(30, 26, 43) == 0x18c5
+    let (hi, lo) = rgb565_be_bytes(30, 26, 43)
+    assert hi == 0x18 && lo == 0xc5
+
+    let fb = Framebuffer.filled(64, 48, COLOR_PANEL_BG)
+    assert fb.pixels[0] == 0x18 && fb.pixels[1] == 0xc5
+    assert fb.get_pixel_u16(0, 0) == 0x18c5
+
+    // Alpha blend onto black background: 50% red -> ~127 red.
+    fb.fill(COLOR_BLACK)
+    fb.blend_pixel(5, 5, Color.rgba(255, 0, 0, 128))
+    let blended = fb.get_color(5, 5)
+    assert blended.r >= 115 && blended.r <= 140 && blended.g == 0 && blended.b == 0
+
+    // Rect, round rect, stroke round rect, circle, and centered text.
+    fb.fill_rect(2, 2, 10, 10, COLOR_MINT)
+    assert fb.get_pixel_u16(5, 5) == rgb565_be(COLOR_MINT.r, COLOR_MINT.g, COLOR_MINT.b)
+
+    fb.fill(COLOR_BLACK)
+    fb.fill_round_rect(10, 10, 20, 20, 6, COLOR_PEACH)
+    assert fb.get_pixel_u16(10, 10) == 0x0000
+    assert fb.get_pixel_u16(20, 20) == rgb565_be(COLOR_PEACH.r, COLOR_PEACH.g, COLOR_PEACH.b)
+
+    fb.fill(COLOR_BLACK)
+    fb.stroke_round_rect(10, 10, 20, 20, 4, 2, COLOR_SKY)
+    assert fb.get_pixel_u16(20, 10) == rgb565_be(COLOR_SKY.r, COLOR_SKY.g, COLOR_SKY.b)
+    assert fb.get_pixel_u16(20, 20) == 0x0000
+
+    fb.fill(COLOR_BLACK)
+    fb.fill_circle(32, 24, 10, COLOR_WARN)
+    assert fb.get_pixel_u16(32, 24) == rgb565_be(COLOR_WARN.r, COLOR_WARN.g, COLOR_WARN.b)
+    assert fb.get_pixel_u16(0, 0) == 0x0000
+
+    fb.fill(COLOR_BLACK)
+    fb.draw_text_centered(0, 0, 64, 48, "HI", 2, COLOR_WHITE)
+    let lit: u32 = 0
+    for y in 0u32..48 {
+        for x in 0u32..64 {
+            if fb.get_pixel_u16(x, y) == 0xffff { lit += 1 }
+        }
+    }
+    assert lit > 20
+
+    // blit_rgb565 transparent chroma-key test.
+    let sprite = Framebuffer.filled(4, 4, Color.rgb(255, 0, 255))
+    sprite.set_pixel(1, 1, Color.rgb(255, 0, 0))
+    fb.fill(COLOR_BLACK)
+    fb.blit_rgb565(10, 10, sprite.pixels.view_of(), 4, 4, .Some(TRANSPARENT_KEY_565))
+    assert fb.get_pixel_u16(10, 10) == 0x0000
+    assert fb.get_pixel_u16(11, 11) == 0xf800
+}
+
+test "lz4 block compression, dirty rect even alignment, and strip encoder" {
+    let solid: Vec<u8> = Vec.filled(4096, 0xab)
+    let comp = lz4_compress_block(solid.view_of())
+    assert comp.len() < 100
+    let dec = lz4_decompress_block(comp.view_of(), solid.len())?
+    assert dec == solid
+
+    let tiny: Vec<u8> = [1, 2, 3, 4, 5, 6, 7]
+    let comp_tiny = lz4_compress_block(tiny.view_of())
+    let dec_tiny = lz4_decompress_block(comp_tiny.view_of(), tiny.len())?
+    assert dec_tiny == tiny
+
+    let fb_a = Framebuffer.filled(64, 48, COLOR_PANEL_BG)
+    let strips = encode_strips(fb_a, 7, 16)
+    assert strips.len() == 3
+    for i in 0..strips.len() {
+        let s = strips[i]
+        assert s.x == 0 && s.w == 64 && s.h == 16 && s.rev_lo == 7
+        assert s.y == (i.to_u16() * 16)
+        assert s.codec == .Lz4
+        let raw_back = lz4_decompress_block(s.data.view_of(), 64 * 16 * 2)?
+        assert raw_back.len() == 64 * 16 * 2
+        assert raw_back[0] == 0x18 && raw_back[1] == 0xc5
+    }
+
+    let fb_b = fb_a.clone()
+    assert encode_dirty_strips(fb_a, fb_b, 8, 16).is_empty()
+
+    // Single odd-X pixel change at (5, 17) rounds outward to even X=4, W=2, Raw codec (4 bytes).
+    fb_b.set_pixel(5, 17, Color.rgb(255, 0, 0))
+    let dirty = encode_dirty_strips(fb_a, fb_b, 9, 16)
+    assert dirty.len() == 1
+    assert dirty[0].x == 4 && dirty[0].y == 17 && dirty[0].w == 2 && dirty[0].h == 1
+    assert dirty[0].codec == .Raw && dirty[0].data.len() == 4
+    let wire = encode_frame_payload(dirty[0])
+    assert wire.len() == 15
+    assert wire[0] == 4 && wire[1] == 0 && wire[10] == 0
+
+    // Real rendered BOX-3 screen compresses strongly (< 25% of RAW).
+    let rendered = render_home(box3_spec(), HomeState { status: .Idle })
+    let full = encode_strips(rendered.fb, 1, 0)
+    assert full.len() == 1 && full[0].codec == .Lz4
+    let raw_bytes: u64 = 320 * 240 * 2
+    assert full[0].data.len() * 4 < raw_bytes
+    let roundtrip = lz4_decompress_block(full[0].data.view_of(), raw_bytes)?
+    assert roundtrip == rendered.fb.pixels
+}
+
+test "qr code ISO/IEC 18004 golden verification, versions 1..10, and draw_qr" {
+    assert (try qr_encode_str("", .Low)).is_err()
+    let huge = Vec.filled(300, 'a')
+    assert (try qr_encode(huge.view_of(), .Low)).is_err()
+
+    // Exact bit-for-bit verification of "hello" ECC L (Version 1, 21x21, 228 dark modules).
+    let hello_l = qr_encode_str("hello", .Low)?
+    assert hello_l.version == 1 && hello_l.size == 21
+    let golden_l = [
+        "111111100101101111111",
+        "100000101101001000001",
+        "101110101100101011101",
+        "101110100101001011101",
+        "101110101000101011101",
+        "100000101001101000001",
+        "111111101010101111111",
+        "000000001111100000000",
+        "110100110110001110110",
+        "011111011100001000011",
+        "001101111010110001101",
+        "000101001001000001011",
+        "000010110110101010000",
+        "000000001111000110101",
+        "111111101110010101110",
+        "100000100111110110000",
+        "101110100101001110001",
+        "101110101011000101111",
+        "101110100110100010101",
+        "100000101110011000000",
+        "111111101011100101010",
+    ]
+    for y in 0u32..21 {
+        let row = golden_l[y.to_u64()]
+        for x in 0u32..21 {
+            let want = row.byte(x.to_u64()) == '1'
+            assert hello_l.get(x, y) == want
+        }
+    }
+
+    // Exact verification of "hello" ECC M (Version 1, 21x21, 214 dark modules).
+    let hello_m = qr_encode_str("hello", .Medium)?
+    assert hello_m.version == 1 && hello_m.size == 21
+    assert count_dark(hello_m) == 214
+    assert hello_m.get(0, 0) && hello_m.get(6, 0) && !hello_m.get(1, 1) && hello_m.get(3, 3)
+    assert hello_m.get(8, 13)
+
+    // Real Delta Chat secure-join invite URL (108 bytes -> Version 6, 41x41, 817 dark modules).
+    let invite = "https://i.delta.chat/#72120f6660ef1a2151b318904197b15e&i=abcdef1234567890&s=1234567890abcdef&a=greg%40example.org"
+    let dc_qr = qr_encode_str(invite, .Low)?
+    assert dc_qr.version == 6 && dc_qr.size == 41
+    assert count_dark(dc_qr) == 817
+
+    // Version 7 ECC L (140 bytes -> 45x45, 1033 dark modules, exercises 18-bit version info).
+    let v7_buf = Vec.filled(140, 'a')
+    let v7 = qr_encode(v7_buf.view_of(), .Low)?
+    assert v7.version == 7 && v7.size == 45
+    assert count_dark(v7) == 1033
+
+    // Version 10 ECC L & M (exercises 16-bit byte length + multi-group RS block interleaving).
+    let v10_l_buf = Vec.filled(240, 'x')
+    let v10_l = qr_encode(v10_l_buf.view_of(), .Low)?
+    assert v10_l.version == 10 && v10_l.size == 57
+    assert count_dark(v10_l) == 1710
+
+    let v10_m_buf = Vec.filled(200, 'm')
+    let v10_m = qr_encode(v10_m_buf.view_of(), .Medium)?
+    assert v10_m.version == 10 && v10_m.size == 57
+    assert count_dark(v10_m) == 1701
+
+    // draw_qr renders pure white quiet zone + pure black finder modules.
+    let fb = Framebuffer.filled(200, 200, COLOR_PANEL_BG)
+    draw_qr(mut fb, hello_l, 10, 10, 180)
+    assert fb.get_pixel_u16(12, 12) == 0xffff
+    assert fb.get_pixel_u16(12 + 2 * 7, 12 + 2 * 7) == 0x0000
+    assert fb.get_pixel_u16(12 + 3 * 7, 12 + 3 * 7) == 0xffff
+    assert fb.get_pixel_u16(12 + 5 * 7, 12 + 5 * 7) == 0x0000
+}
+
+test "portrait 4-quadrant 64x64 PNG decode, normalize, and PNG re-encode round-trip" {
+    let side: u32 = 64
+    let px = Vec.zeroed_u8(side.to_u64() * side.to_u64() * 4)
+    for i in 0..(side.to_u64() * side.to_u64()) {
+        px[i * 4] = 240
+        px[i * 4 + 1] = 244
+        px[i * 4 + 2] = 248
+        px[i * 4 + 3] = 255
+    }
+    let quad_colors = [
+        Color.rgb(220, 30, 30),  // idle: red
+        Color.rgb(30, 200, 50),  // blink: green
+        Color.rgb(30, 60, 230),  // talk: blue
+        Color.rgb(235, 200, 30), // think: yellow
+    ]
+    for q in 0u32..4 {
+        let qx0 = (q % 2) * 32
+        let qy0 = (q / 2) * 32
+        let col = quad_colors[q.to_u64()]
+        for ly in 8u32..24 {
+            for lx in 10u32..22 {
+                let off = ((qy0 + ly).to_u64() * side.to_u64() + (qx0 + lx).to_u64()) * 4
+                px[off] = col.r
+                px[off + 1] = col.g
+                px[off + 2] = col.b
+                px[off + 3] = 255
+            }
+        }
+    }
+    let sheet_img = image.Image { w: side, h: side, pixels: move px }
+    let sheet_png = try {
+        image.png_encode(sheet_img)?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail PixelError.ImageEncodeFailed
+    }
+
+    let (poses, pngs) = normalize_portrait_sheet_with_pngs(sheet_png.view_of(), 32)?
+    assert poses.side == 32
+    assert poses.idle.len() == 32 * 32 * 2
+    assert poses.blink.len() == 32 * 32 * 2
+    assert poses.talk.len() == 32 * 32 * 2
+    assert poses.think.len() == 32 * 32 * 2
+
+    let center_off: u64 = (16 * 32 + 16) * 2
+    let edge_off: u64 = (16 * 32 + 0) * 2
+
+    let idle_c = rgb565_decode((poses.idle[center_off].to_u16() << 8) | poses.idle[center_off + 1].to_u16())
+    assert idle_c.r > 180 && idle_c.g < 60 && idle_c.b < 60
+    assert ((poses.idle[edge_off].to_u16() << 8) | poses.idle[edge_off + 1].to_u16()) == TRANSPARENT_KEY_565
+
+    let blink_c = rgb565_decode((poses.blink[center_off].to_u16() << 8) | poses.blink[center_off + 1].to_u16())
+    assert blink_c.g > 160 && blink_c.r < 60 && blink_c.b < 80
+
+    let talk_c = rgb565_decode((poses.talk[center_off].to_u16() << 8) | poses.talk[center_off + 1].to_u16())
+    assert talk_c.b > 180 && talk_c.r < 60 && talk_c.g < 90
+
+    let think_c = rgb565_decode((poses.think[center_off].to_u16() << 8) | poses.think[center_off + 1].to_u16())
+    assert think_c.r > 190 && think_c.g > 160 && think_c.b < 60
+
+    let decoded_idle = try {
+        image.decode(pngs.idle.view_of(), image.Caps.default())?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail PixelError.ImageDecodeFailed
+    }
+    assert decoded_idle.w == 32 && decoded_idle.h == 32
+    assert decoded_idle.pixels[edge_off * 2 + 3] == 0
+    assert decoded_idle.pixels[center_off * 2 + 3] == 255
+
+    let ph = placeholder_poses(64)
+    assert ph.side == 64 && ph.idle.len() == 64 * 64 * 2
+    let ph_pngs = ph.to_pngs()?
+    assert ph_pngs.idle.len() > 8 && ph_pngs.blink.len() > 8
+}
+
+test "home screen layout contracts on VoCat 360x360 round and BOX-3 320x240 rect" {
+    let specs = [vocat_spec(), box3_spec()]
+    let ph = placeholder_poses(64)
+    for spec in specs {
+        let home_idle = render_home(spec, HomeState { status: .Idle, caption: "Pasta - 5m", show_intercom: true })
+        assert_screen_contract(spec, home_idle, false)
+        assert home_idle.targets.len() == 3
+
+        let home_sprite = render_home(spec, HomeState {
+            status: .Idle,
+            show_intercom: false,
+            portrait_rgb565: .Some(ph.idle.clone()),
+            portrait_side: ph.side,
+        })
+        assert_screen_contract(spec, home_sprite, false)
+        assert home_sprite.targets.len() == 2
+
+        let home_rec = render_home(spec, HomeState { status: .Recording, caption: "To Leo..." })
+        assert_screen_contract(spec, home_rec, false)
+        assert home_rec.targets.len() == 2
+
+        let home_think = render_home(spec, HomeState { status: .Thinking })
+        assert_screen_contract(spec, home_think, false)
+        assert home_think.targets.len() == 1 && home_think.targets[0].id == "stop"
+
+        let home_speak = render_home(spec, HomeState { status: .Speaking, caption: "Dinner is ready!" })
+        assert_screen_contract(spec, home_speak, false)
+
+        let home_sleep = render_home(spec, HomeState { status: .Sleeping })
+        assert_screen_contract(spec, home_sleep, false)
+    }
+}
+
+test "list and detail screen layout contracts on VoCat and BOX-3" {
+    let specs = [vocat_spec(), box3_spec()]
+    let menu_items = [
+        ListItem { id: "menu-intercom", label: "Intercom", detail: "2 online", action: "menu-open", arg: "intercom" },
+        ListItem { id: "menu-memories", label: "Memories", action: "menu-open", arg: "memories" },
+        ListItem { id: "menu-voice", label: "Voice", action: "menu-open", arg: "voice" },
+        ListItem { id: "menu-volume", label: "Volume", action: "menu-open", arg: "volume" },
+        ListItem { id: "menu-pair", label: "Pair", action: "menu-open", arg: "pair" },
+        ListItem { id: "menu-unpair", label: "Unpair", action: "menu-open", arg: "unpair" },
+        ListItem { id: "menu-stats", label: "Stats", action: "menu-open", arg: "stats" },
+    ]
+    let empty_items: Vec<ListItem> = []
+
+    for spec in specs {
+        let list_p0 = render_list(spec, "Menu", menu_items, "Empty", 0)
+        assert_screen_contract(spec, list_p0, true)
+        assert list_p0.targets.any { t => t.id == "menu-next" }
+
+        let list_p2 = render_list(spec, "Menu", menu_items, "Empty", 2)
+        assert_screen_contract(spec, list_p2, true)
+        assert list_p2.targets.any { t => t.id == "menu-prev" }
+
+        let list_empty = render_list(spec, "Memories", empty_items.view_of(), "No memories yet", 0)
+        assert_screen_contract(spec, list_empty, true)
+
+        let long_body = "Loves crunchy apples and warm cinnamon toast on rainy mornings. Always enjoys hot chocolate after sledding in winter with friends and family around the fireplace. Stories about stars and oceans before bedtime."
+        let detail_p0 = render_detail(spec, "Favourite Food", long_body, 0)
+        assert_screen_contract(spec, detail_p0, true)
+        let detail_p1 = render_detail(spec, "Favourite Food", long_body, 1)
+        assert_screen_contract(spec, detail_p1, true)
+    }
+}
+
+test "volume, voice, and stats screen layout contracts on VoCat and BOX-3" {
+    let specs = [vocat_spec(), box3_spec()]
+    let voices = [
+        VoiceItem { id: "juniper", label: "Juniper" },
+        VoiceItem { id: "sterling", label: "Sterling" },
+        VoiceItem { id: "imogen", label: "Imogen" },
+        VoiceItem { id: "zoey", label: "Zoey" },
+        VoiceItem { id: "pippa", label: "Pippa" },
+        VoiceItem { id: "toby", label: "Toby" },
+        VoiceItem { id: "marlowe", label: "Marlowe" },
+    ]
+    let stats = [
+        StatItem { label: "Companion", value: "Greg" },
+        StatItem { label: "Battery", value: "88%" },
+        StatItem { label: "Wi-Fi", value: "-54 dBm" },
+        StatItem { label: "Uptime", value: "14h 22m" },
+        StatItem { label: "Firmware", value: "v2.0" },
+    ]
+    let empty_stats: Vec<StatItem> = []
+
+    for spec in specs {
+        let vol = render_volume(spec, 65)
+        assert_screen_contract(spec, vol, true)
+        assert vol.targets.len() == 3
+        assert vol.targets.any { t => t.id == "vol-down" }
+        assert vol.targets.any { t => t.id == "vol-up" }
+
+        let voice_p0 = render_voice(spec, voices, "juniper", 0)
+        assert_screen_contract(spec, voice_p0, true)
+        assert voice_p0.targets.any { t => t.id == "voice-juniper" }
+        let voice_p1 = render_voice(spec, voices, "marlowe", 1)
+        assert_screen_contract(spec, voice_p1, true)
+
+        let stats_p0 = render_stats(spec, stats, 0)
+        assert_screen_contract(spec, stats_p0, true)
+        let stats_empty = render_stats(spec, empty_stats.view_of(), 0)
+        assert_screen_contract(spec, stats_empty, true)
+    }
+}
+
+test "pair QR screen layout contracts on VoCat and BOX-3" {
+    let specs = [vocat_spec(), box3_spec()]
+    let invite = "https://i.delta.chat/#72120f6660ef1a2151b318904197b15e&i=abcdef1234567890&s=1234567890abcdef&a=greg%40example.org"
+
+    for spec in specs {
+        let pair_ok = render_pair(spec, "Greg", invite)
+        assert_screen_contract(spec, pair_ok, true)
+        assert pair_ok.targets.any { t => t.id == "pair-close" }
+
+        // Confirm pure white quiet zone and pure black modules are rendered on screen.
+        let white_px: u32 = 0
+        let black_px: u32 = 0
+        let w_u64 = spec.w.to_u64()
+        let pbuf = pair_ok.fb.pixels.view_of()
+        for y in spec.safe_y..(spec.safe_y + spec.safe_h) {
+            let rbase = y.to_u64() * w_u64
+            for x in spec.safe_x..(spec.safe_x + spec.safe_w) {
+                let off = (rbase + x.to_u64()) * 2
+                let hi = pbuf[off]
+                let lo = pbuf[off + 1]
+                if hi == 0xff && lo == 0xff { white_px += 1 }
+                if hi == 0x00 && lo == 0x00 { black_px += 1 }
+            }
+        }
+        assert white_px > 5000 && black_px > 5000
+
+        let pair_empty = render_pair(spec, "Greg", "")
+        assert_screen_contract(spec, pair_empty, true)
+    }
+}
+
+test "custom card and custom canvas layout contracts on VoCat and BOX-3" {
+    let specs = [vocat_spec(), box3_spec()]
+    let orange_565 = rgb565_be(0xff, 0x66, 0x00)
+
+    for spec in specs {
+        let card_prog = render_custom_card(spec, CustomCardParams {
+            title: "Kitchen",
+            heading: "23.5 C",
+            body: "Comfortable humidity at 51%. Window slightly open.",
+            accent: .Mint,
+            progress: .Some(64),
+        })
+        assert_screen_contract(spec, card_prog, true)
+
+        let card_plain = render_custom_card(spec, CustomCardParams {
+            title: "Story",
+            heading: "Bedtime Story",
+            body: "Once upon a quiet starry night, a tiny owl listened to the wind.",
+            accent: .Peach,
+            progress: .None,
+        })
+        assert_screen_contract(spec, card_plain, true)
+
+        let pal: Map<str, str> = []
+        pal.insert("x", "#ff6600")
+        pal.insert("z", "#0f0")
+        let grid: Vec<str> = [
+            "..xxxx..",
+            ".xzzzzx.",
+            "xzrrrrzx",
+            "xzrwwrzx",
+            "xzrrrrzx",
+            ".xzzzzx.",
+            "..xxxx..",
+        ]
+        let canvas_art = render_custom_canvas(spec, CustomCanvasParams {
+            title: "Badge",
+            caption: "Pixel gem",
+            accent: .Sky,
+            grid: move grid,
+            palette: move pal,
+        })
+        assert_screen_contract(spec, canvas_art, true)
+
+        // Verify custom hex palette color #ff6600 actually rendered into framebuffer.
+        let found_orange = false
+        let ohi = (orange_565 >> 8).to_u8()
+        let olo = (orange_565 & 0xff).to_u8()
+        let w_u64 = spec.w.to_u64()
+        let pbuf = canvas_art.fb.pixels.view_of()
+        for y in spec.safe_y..(spec.safe_y + spec.safe_h) {
+            let rbase = y.to_u64() * w_u64
+            for x in spec.safe_x..(spec.safe_x + spec.safe_w) {
+                let off = (rbase + x.to_u64()) * 2
+                if pbuf[off] == ohi && pbuf[off + 1] == olo {
+                    found_orange = true
+                    break
+                }
+            }
+            if found_orange { break }
+        }
+        assert found_orange
+
+        let canvas_empty = render_custom_canvas(spec, CustomCanvasParams { title: "Blank" })
+        assert_screen_contract(spec, canvas_empty, true)
+    }
+}

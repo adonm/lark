@@ -1,0 +1,920 @@
+/// Loopback HTTP admin API client for the Lark daemon, built over `http.Client` / `http.ClientFetch`.
+namespace lark_cli
+
+// ---- Domain response structs ----------------------------------------------
+
+/// Health status for one speech/turn/VAD model reported by `/health`.
+@derive(Eq, Show)
+pub struct ModelHealth {
+    pub name: str = "",
+    pub state: str = "unknown",
+}
+
+/// Daemon `/health` response summary.
+@derive(Eq, Show)
+pub struct HealthInfo {
+    pub ok: bool = false,
+    pub opencode: bool = false,
+    pub stt: bool = false,
+    pub tts: bool = false,
+    pub deltachat: bool = false,
+    pub smart_turn: bool = false,
+    pub models: Vec<ModelHealth> = [],
+}
+
+/// Companion record returned by `/api/companions`.
+@derive(Eq, Show)
+pub struct CompanionInfo {
+    pub id: str = "",
+    pub name: str = "",
+    pub owner_name: str = "",
+    pub form: str = "",
+    pub personality: str = "",
+    pub voice: str = "",
+    pub portrait_id: str = "",
+    pub dc_account_id: i64 = 0,
+    pub online: bool = false,
+    pub dormant: bool = false,
+    pub live_state: str = "offline",
+}
+
+/// Hardware terminal record returned by `/api/terminals`.
+@derive(Eq, Show)
+pub struct TerminalInfo {
+    pub id: str = "",
+    pub companion_id: str = "",
+    pub kind: str = "terminal",
+    pub online: bool = false,
+    pub ip: str = "",
+    pub firmware: str = "",
+    pub board: str = "",
+    pub volume: i64 = 0,
+    pub battery_pct: i64 = -1,
+    pub charging: bool = false,
+    pub rssi: i64 = 0,
+    pub has_rssi: bool = false,
+    pub temp_c_tenths: i64 = 0,
+    pub has_temp: bool = false,
+}
+
+/// Offline library pack status entry returned by `/api/library`.
+@derive(Eq, Show)
+pub struct LibraryPackInfo {
+    pub name: str = "",
+    pub label: str = "",
+    pub state: str = "",
+    pub installed_bytes: u64 = 0,
+    pub has_installed_bytes: bool = false,
+}
+
+/// Offline library overview returned by `/api/library`.
+@derive(Eq, Show)
+pub struct LibraryInfo {
+    pub dir: str = "",
+    pub packs: Vec<LibraryPackInfo> = [],
+}
+
+/// Active LLM model configuration returned by `/api/models`.
+@derive(Eq, Show)
+pub struct ModelsInfo {
+    pub primary: str = "",
+    pub fallback: str = "",
+    pub deep: str = "",
+    pub default_primary: str = "",
+    pub default_fallback: str = "",
+    pub default_deep: str = "",
+    pub override_primary: bool = false,
+    pub override_fallback: bool = false,
+    pub override_deep: bool = false,
+}
+
+/// Combined status snapshot for `lark status` and the interactive TUI.
+@derive(Eq, Show)
+pub struct StatusSummary {
+    pub health: HealthInfo = HealthInfo {},
+    pub companions: Vec<CompanionInfo> = [],
+    pub terminals: Vec<TerminalInfo> = [],
+    pub library: LibraryInfo = LibraryInfo {},
+    pub models: Option<ModelsInfo> = .None,
+}
+
+/// Response from `POST /api/intercom`.
+@derive(Eq, Show)
+pub struct IntercomResult {
+    pub ok: bool = false,
+    pub target_label: str = "",
+    pub count: u64 = 0,
+}
+
+/// Response from `POST /api/companions/:id/ask`.
+@derive(Eq, Show)
+pub struct AskResult {
+    pub ok: bool = false,
+    pub reply: str = "",
+}
+
+/// Persistent family-board or companion memory entry.
+@derive(Eq, Show)
+pub struct MemoryItem {
+    pub scope: str = "",
+    pub key: str = "",
+    pub value: str = "",
+    pub version: i64 = 0,
+    pub updated_by: str = "",
+    pub updated_at: str = "",
+}
+
+/// Scheduled timer or reminder record.
+@derive(Eq, Show)
+pub struct TimerItem {
+    pub id: str = "",
+    pub companion_id: str = "",
+    pub label: str = "",
+    pub say: str = "",
+    pub fire_at: str = "",
+    pub remaining_seconds: i64 = 0,
+    pub has_remaining: bool = false,
+    pub recurrence: str = "",
+}
+
+/// Search hit returned by `/api/library/search`.
+@derive(Eq, Show)
+pub struct LibrarySearchHit {
+    pub source: str = "",
+    pub title: str = "",
+    pub snippet: str = "",
+    pub score: f64 = 0.0,
+}
+
+/// Generic acknowledgement response for mutating admin endpoints.
+@derive(Eq, Show)
+pub struct ActionAck {
+    pub ok: bool = true,
+    pub message: str = "",
+}
+
+// ---- URL & JSON helpers ---------------------------------------------------
+
+priv fn hex_upper(nibble: u8) -> u8 {
+    if nibble < 10 { '0' + nibble } else { 'A' + (nibble - 10) }
+}
+
+/// Percent-encodes one URI path segment or query parameter value (RFC 3986 unreserved set).
+pub fn percent_encode(s: str) -> str {
+    let bs: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        let unreserved: bool = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper(b >> 4))
+            out.push_byte(hex_upper(b & 0x0f))
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn json_push_kv_str(mut out: std.bytes.Bytes, first: bool, key: str, value: str) {
+    if !first { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    std.json.push_str(mut out, value)
+}
+
+priv fn json_push_kv_u64(mut out: std.bytes.Bytes, first: bool, key: str, value: u64) {
+    if !first { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_u64(value)
+}
+
+priv fn json_push_kv_bool(mut out: std.bytes.Bytes, first: bool, key: str, value: bool) {
+    if !first { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_str(if value { "true" } else { "false" })
+}
+
+priv fn bytes_to_str_json(b: std.bytes.Bytes) -> str fails { CliError } {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => fail CliError.Json { msg: "failed to encode JSON payload" },
+    }
+}
+
+priv fn cursor_field_str(cur: std.json.Cursor, key: str, fallback: str) -> str {
+    let f_opt: Option<std.json.Cursor> = try { cur.get_field(key)? } catch { std.json.Bad { .. } => .None }
+    let .Some(f) = f_opt else { return fallback.clone() }
+    let k: std.json.Kind = try { f.kind()? } catch { std.json.Bad { .. } => return fallback.clone() }
+    match k {
+        std.json.Kind.Str => try { f.as_str()? } catch { std.json.Bad { .. } => fallback.clone() },
+        std.json.Kind.Number => {
+            let raw: [u8] = try { f.raw()? } catch { std.json.Bad { .. } => return fallback.clone() }
+            try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => fallback.clone() }
+        },
+        std.json.Kind.Bool => {
+            let b: bool = try { f.as_bool()? } catch { std.json.Bad { .. } => return fallback.clone() }
+            if b { "true" } else { "false" }
+        },
+        std.json.Kind.Null => fallback.clone(),
+        _ => {
+            let raw: [u8] = try { f.raw()? } catch { std.json.Bad { .. } => return fallback.clone() }
+            try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => fallback.clone() }
+        },
+    }
+}
+
+priv fn cursor_field_bool(cur: std.json.Cursor, key: str, fallback: bool) -> bool {
+    try { cur.bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn cursor_field_i64(cur: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    try { cur.i64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn cursor_field_u64(cur: std.json.Cursor, key: str, fallback: u64) -> u64 {
+    try { cur.u64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn cursor_field_f64(cur: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    try { cur.f64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn cursor_has_non_null(cur: std.json.Cursor, key: str) -> bool {
+    let f_opt: Option<std.json.Cursor> = try { cur.get_field(key)? } catch { std.json.Bad { .. } => .None }
+    let .Some(f) = f_opt else { return false }
+    let k: std.json.Kind = try { f.kind()? } catch { std.json.Bad { .. } => return false }
+    !(k is std.json.Kind.Null)
+}
+
+// ---- JSON response parsers ------------------------------------------------
+
+priv fn parse_health(bytes: [u8]) -> HealthInfo {
+    if bytes.is_empty() {
+        return HealthInfo {}
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let models: Vec<ModelHealth> = []
+    let models_opt: Option<std.json.Cursor> = try { root.get_field("models")? } catch { std.json.Bad { .. } => .None }
+    if models_opt is .Some(mcur) {
+        let names: [str; 4] = ["stt", "tts", "smart_turn", "silero"]
+        for name in names {
+            let entry_opt: Option<std.json.Cursor> = try { mcur.get_field(name)? } catch { std.json.Bad { .. } => .None }
+            if entry_opt is .Some(ecur) {
+                let state: str = cursor_field_str(ecur, "state", "unknown")
+                models.push(ModelHealth { name: name.clone(), state })
+            }
+        }
+    }
+    HealthInfo {
+        ok: cursor_field_bool(root, "ok", false),
+        opencode: cursor_field_bool(root, "opencode", false),
+        stt: cursor_field_bool(root, "stt", false),
+        tts: cursor_field_bool(root, "tts", false),
+        deltachat: cursor_field_bool(root, "deltachat", false),
+        smart_turn: cursor_field_bool(root, "smart_turn", false),
+        models,
+    }
+}
+
+priv fn parse_companion_cursor(cur: std.json.Cursor) -> CompanionInfo {
+    CompanionInfo {
+        id: cursor_field_str(cur, "id", ""),
+        name: cursor_field_str(cur, "name", ""),
+        owner_name: cursor_field_str(cur, "owner_name", ""),
+        form: cursor_field_str(cur, "form", ""),
+        personality: cursor_field_str(cur, "personality", ""),
+        voice: cursor_field_str(cur, "voice", ""),
+        portrait_id: cursor_field_str(cur, "portrait_id", ""),
+        dc_account_id: cursor_field_i64(cur, "dc_account_id", 0),
+        online: cursor_field_bool(cur, "online", false),
+        dormant: cursor_field_bool(cur, "dormant", false),
+        live_state: cursor_field_str(cur, "live_state", "offline"),
+    }
+}
+
+priv fn parse_companions(bytes: [u8]) -> Vec<CompanionInfo> {
+    let out: Vec<CompanionInfo> = []
+    if bytes.is_empty() { return out }
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let arr_opt: Option<std.json.Cursor> = try { root.get_field("companions")? } catch { std.json.Bad { .. } => .None }
+    let .Some(arr) = arr_opt else { return out }
+    loop {
+        let elem_opt: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(elem) = elem_opt else { break }
+        out.push(parse_companion_cursor(elem))
+    }
+    out
+}
+
+priv fn parse_terminal_cursor(cur: std.json.Cursor) -> TerminalInfo {
+    let has_rssi: bool = cursor_has_non_null(cur, "rssi")
+    let has_temp: bool = cursor_has_non_null(cur, "temp_c_tenths") || cursor_has_non_null(cur, "temp_c")
+    let temp_tenths: i64 = if cursor_has_non_null(cur, "temp_c_tenths") {
+        cursor_field_i64(cur, "temp_c_tenths", 0)
+    } else if cursor_has_non_null(cur, "temp_c") {
+        (cursor_field_f64(cur, "temp_c", 0.0) * 10.0).to_i64()
+    } else {
+        0i64
+    }
+    TerminalInfo {
+        id: cursor_field_str(cur, "id", ""),
+        companion_id: cursor_field_str(cur, "companion_id", ""),
+        kind: cursor_field_str(cur, "kind", "terminal"),
+        online: cursor_field_bool(cur, "online", false),
+        ip: cursor_field_str(cur, "ip", ""),
+        firmware: cursor_field_str(cur, "firmware", ""),
+        board: cursor_field_str(cur, "board", ""),
+        volume: cursor_field_i64(cur, "volume", 0),
+        battery_pct: cursor_field_i64(cur, "battery_pct", -1),
+        charging: cursor_field_bool(cur, "charging", false),
+        rssi: if has_rssi { cursor_field_i64(cur, "rssi", 0) } else { 0 },
+        has_rssi,
+        temp_c_tenths: temp_tenths,
+        has_temp,
+    }
+}
+
+priv fn parse_terminals(bytes: [u8]) -> Vec<TerminalInfo> {
+    let out: Vec<TerminalInfo> = []
+    if bytes.is_empty() { return out }
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let arr_opt: Option<std.json.Cursor> = try { root.get_field("terminals")? } catch { std.json.Bad { .. } => .None }
+    let .Some(arr) = arr_opt else { return out }
+    loop {
+        let elem_opt: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(elem) = elem_opt else { break }
+        out.push(parse_terminal_cursor(elem))
+    }
+    out
+}
+
+priv fn parse_library(bytes: [u8]) -> LibraryInfo {
+    if bytes.is_empty() { return LibraryInfo {} }
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let dir: str = cursor_field_str(root, "dir", "")
+    let packs: Vec<LibraryPackInfo> = []
+    let arr_opt: Option<std.json.Cursor> = try { root.get_field("packs")? } catch { std.json.Bad { .. } => .None }
+    if arr_opt is .Some(arr) {
+        loop {
+            let elem_opt: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(elem) = elem_opt else { break }
+            let has_bytes: bool = cursor_has_non_null(elem, "installedBytes")
+            packs.push(LibraryPackInfo {
+                name: cursor_field_str(elem, "name", ""),
+                label: cursor_field_str(elem, "label", ""),
+                state: cursor_field_str(elem, "state", ""),
+                installed_bytes: if has_bytes { cursor_field_u64(elem, "installedBytes", 0) } else { 0 },
+                has_installed_bytes: has_bytes,
+            })
+        }
+    }
+    LibraryInfo { dir, packs }
+}
+
+priv fn parse_models(bytes: [u8]) -> ModelsInfo {
+    if bytes.is_empty() { return ModelsInfo {} }
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let def_primary: str = ""
+    let def_fallback: str = ""
+    let def_deep: str = ""
+    let defs_opt: Option<std.json.Cursor> = try { root.get_field("defaults")? } catch { std.json.Bad { .. } => .None }
+    if defs_opt is .Some(dc) {
+        def_primary = cursor_field_str(dc, "primary", "")
+        def_fallback = cursor_field_str(dc, "fallback", "")
+        def_deep = cursor_field_str(dc, "deep", "")
+    }
+    let ov_primary: bool = false
+    let ov_fallback: bool = false
+    let ov_deep: bool = false
+    let ov_opt: Option<std.json.Cursor> = try { root.get_field("overrides")? } catch { std.json.Bad { .. } => .None }
+    if ov_opt is .Some(oc) {
+        ov_primary = cursor_has_non_null(oc, "primary")
+        ov_fallback = cursor_has_non_null(oc, "fallback")
+        ov_deep = cursor_has_non_null(oc, "deep")
+    }
+    ModelsInfo {
+        primary: cursor_field_str(root, "primary", ""),
+        fallback: cursor_field_str(root, "fallback", ""),
+        deep: cursor_field_str(root, "deep", ""),
+        default_primary: def_primary,
+        default_fallback: def_fallback,
+        default_deep: def_deep,
+        override_primary: ov_primary,
+        override_fallback: ov_fallback,
+        override_deep: ov_deep,
+    }
+}
+
+priv fn parse_memories(bytes: [u8]) -> Vec<MemoryItem> {
+    let out: Vec<MemoryItem> = []
+    if bytes.is_empty() { return out }
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let arr_opt: Option<std.json.Cursor> = try { root.get_field("memories")? } catch { std.json.Bad { .. } => .None }
+    let .Some(arr) = arr_opt else { return out }
+    loop {
+        let elem_opt: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(elem) = elem_opt else { break }
+        out.push(MemoryItem {
+            scope: cursor_field_str(elem, "scope", "shared"),
+            key: cursor_field_str(elem, "key", ""),
+            value: cursor_field_str(elem, "value", ""),
+            version: cursor_field_i64(elem, "version", 0),
+            updated_by: cursor_field_str(elem, "updated_by", ""),
+            updated_at: cursor_field_str(elem, "updated_at", ""),
+        })
+    }
+    out
+}
+
+priv fn parse_timer_cursor(cur: std.json.Cursor) -> TimerItem {
+    let has_rem: bool = cursor_has_non_null(cur, "remaining_seconds")
+    TimerItem {
+        id: cursor_field_str(cur, "id", ""),
+        companion_id: cursor_field_str(cur, "companion_id", ""),
+        label: cursor_field_str(cur, "label", ""),
+        say: cursor_field_str(cur, "say", ""),
+        fire_at: cursor_field_str(cur, "fire_at", ""),
+        remaining_seconds: if has_rem { cursor_field_i64(cur, "remaining_seconds", 0) } else { 0 },
+        has_remaining: has_rem,
+        recurrence: cursor_field_str(cur, "recur", ""),
+    }
+}
+
+priv fn parse_timers(bytes: [u8]) -> Vec<TimerItem> {
+    let out: Vec<TimerItem> = []
+    if bytes.is_empty() { return out }
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let arr_opt: Option<std.json.Cursor> = try { root.get_field("timers")? } catch { std.json.Bad { .. } => .None }
+    let .Some(arr) = arr_opt else { return out }
+    loop {
+        let elem_opt: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(elem) = elem_opt else { break }
+        out.push(parse_timer_cursor(elem))
+    }
+    out
+}
+
+priv fn parse_library_search(bytes: [u8]) -> Vec<LibrarySearchHit> {
+    let out: Vec<LibrarySearchHit> = []
+    if bytes.is_empty() { return out }
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let arr_opt: Option<std.json.Cursor> = try { root.get_field("results")? } catch { std.json.Bad { .. } => .None }
+    let .Some(arr) = arr_opt else { return out }
+    loop {
+        let elem_opt: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(elem) = elem_opt else { break }
+        out.push(LibrarySearchHit {
+            source: cursor_field_str(elem, "source", ""),
+            title: cursor_field_str(elem, "title", ""),
+            snippet: cursor_field_str(elem, "snippet", ""),
+            score: cursor_field_f64(elem, "score", 0.0),
+        })
+    }
+    out
+}
+
+priv fn parse_ack(bytes: [u8], fallback_msg: str) -> ActionAck {
+    if bytes.is_empty() {
+        return ActionAck { ok: true, message: fallback_msg.clone() }
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    ActionAck {
+        ok: cursor_field_bool(root, "ok", true),
+        message: cursor_field_str(root, "message", fallback_msg),
+    }
+}
+
+// ---- HTTP client wrapper --------------------------------------------------
+
+/// Standard `http.ClientFetchConfig` permitting loopback HTTP requests (`allow_http: true`,
+/// `allow_private_ips: true`).
+pub fn loopback_fetch_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+}
+
+/// Loopback admin API client for the Lark daemon.
+pub struct LarkClient {
+    pub config: CliConfig,
+}
+
+/// Constructs a `LarkClient` for the given `CliConfig`.
+pub fn LarkClient.new(config: CliConfig) -> LarkClient {
+    LarkClient { config: config.clone() }
+}
+
+/// Constructs a `LarkClient` using environment variables and `~/.config/lark/lark.env`.
+pub fn LarkClient.from_env() -> LarkClient needs { std.sys.Env, std.sys.Fs } {
+    LarkClient.new(load_config())
+}
+
+priv fn map_client_err(err: http.ClientError) -> CliError {
+    let s: str = ""
+    err.show(mut s)
+    CliError.Transport { msg: s }
+}
+
+priv fn map_header_err(err: http.InvalidHeader) -> CliError {
+    let s: str = ""
+    err.show(mut s)
+    CliError.Config { msg: "invalid header: $s" }
+}
+
+/// Executes one admin HTTP request, sending `Authorization: Bearer <token>`, `X-Lark-Token: <token>`,
+/// and `Content-Type: application/json` when a body is present.
+priv fn LarkClient.request_bytes(
+    c: LarkClient,
+    method: http.Method,
+    path: str,
+    body_json: Option<str>,
+) -> Vec<u8> needs { http.Client } fails { CliError } {
+    let base: str = trim_trailing_slashes(c.config.base_url)
+    let url: str = "$base$path"
+    let req: http.ClientRequest = http.ClientRequest.new(method, url)
+    req = req.with_timeout(http.ClientTimeout {
+        connect_ms: 5_000,
+        headers_ms: c.config.timeout_ms,
+        total_ms: c.config.timeout_ms,
+        idle_ms: c.config.timeout_ms,
+    })
+    if !c.config.token.is_empty() {
+        req = try {
+            req.with_bearer(c.config.token)?
+        } catch {
+            err => fail map_header_err(err),
+        }
+        req = try {
+            req.with_header("X-Lark-Token", c.config.token)?
+        } catch {
+            err => fail map_header_err(err),
+        }
+    }
+    if body_json is .Some(payload) {
+        req = try {
+            req.with_header("Content-Type", "application/json")?
+        } catch {
+            err => fail map_header_err(err),
+        }
+        req = req.with_json_body(payload)
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail map_client_err(err),
+    }
+    if !resp.is_ok() {
+        let raw_bytes: [u8] = resp.bytes()
+        let err_msg: str = if !raw_bytes.is_empty() {
+            let root: std.json.Cursor = std.json.Cursor.new(raw_bytes)
+            let from_json: str = cursor_field_str(root, "error", "")
+            if !from_json.is_empty() {
+                from_json
+            } else {
+                let raw_txt: str = std.text.from_utf8_lossy(raw_bytes)
+                let trimmed: str = raw_txt.trim()
+                if trimmed.is_empty() { "HTTP ${resp.status}" } else { "HTTP ${resp.status}: $trimmed" }
+            }
+        } else {
+            "HTTP ${resp.status}"
+        }
+        fail CliError.Http { status: resp.status, msg: err_msg }
+    }
+    resp.body
+}
+
+/// Fetches combined daemon health, companions, terminals, library packs, and optional models.
+pub fn LarkClient.get_status(c: LarkClient) -> StatusSummary needs { http.Client } fails { CliError } {
+    let health_bytes: Vec<u8> = c.request_bytes(http.Method.Get, "/health", .None)?
+    let comp_bytes: Vec<u8> = c.request_bytes(http.Method.Get, "/api/companions", .None)?
+    let term_bytes: Vec<u8> = c.request_bytes(http.Method.Get, "/api/terminals", .None)?
+    let lib_bytes: Vec<u8> = c.request_bytes(http.Method.Get, "/api/library", .None)?
+    let models: Option<ModelsInfo> = try {
+        let mb: Vec<u8> = c.request_bytes(http.Method.Get, "/api/models", .None)?
+        .Some(parse_models(mb.view_of()))
+    } catch {
+        CliError.Http { .. } | CliError.Transport { .. } | CliError.Json { .. }
+            | CliError.Usage { .. } | CliError.Config { .. } | CliError.Firmware { .. }
+            | CliError.Io { .. } => .None,
+    }
+    StatusSummary {
+        health: parse_health(health_bytes.view_of()),
+        companions: parse_companions(comp_bytes.view_of()),
+        terminals: parse_terminals(term_bytes.view_of()),
+        library: parse_library(lib_bytes.view_of()),
+        models,
+    }
+}
+
+/// Lists all registered companions (`GET /api/companions`).
+pub fn LarkClient.list_companions(c: LarkClient) -> Vec<CompanionInfo> needs { http.Client } fails { CliError } {
+    let body: Vec<u8> = c.request_bytes(http.Method.Get, "/api/companions", .None)?
+    parse_companions(body.view_of())
+}
+
+/// Lists all known hardware terminals (`GET /api/terminals`).
+pub fn LarkClient.list_terminals(c: LarkClient) -> Vec<TerminalInfo> needs { http.Client } fails { CliError } {
+    let body: Vec<u8> = c.request_bytes(http.Method.Get, "/api/terminals", .None)?
+    parse_terminals(body.view_of())
+}
+
+/// Speaks `text` directly through `companion` (`POST /api/companions/:id/say`).
+pub fn LarkClient.say(c: LarkClient, companion: str, text: str) -> ActionAck needs { http.Client } fails { CliError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('{')
+    json_push_kv_str(mut out, true, "text", text)
+    out.push_byte('}')
+    let payload: str = bytes_to_str_json(out)?
+    let path: str = "/api/companions/${percent_encode(companion)}/say"
+    let body: Vec<u8> = c.request_bytes(http.Method.Post, path, .Some(payload))?
+    parse_ack(body.view_of(), "Said it.")
+}
+
+/// Sends an intercom announcement to `to` (companion ID/name or `"all"`, `POST /api/intercom`).
+pub fn LarkClient.intercom(c: LarkClient, to: str, text: str) -> IntercomResult needs { http.Client } fails { CliError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('{')
+    json_push_kv_str(mut out, true, "to", to)
+    json_push_kv_str(mut out, false, "text", text)
+    out.push_byte('}')
+    let payload: str = bytes_to_str_json(out)?
+    let body: Vec<u8> = c.request_bytes(http.Method.Post, "/api/intercom", .Some(payload))?
+    let view: [u8] = body.view_of()
+    if view.is_empty() {
+        return IntercomResult { ok: true, target_label: to.clone(), count: 0 }
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(view)
+    let label: str = cursor_field_str(root, "targetLabel", to)
+    IntercomResult {
+        ok: cursor_field_bool(root, "ok", true),
+        target_label: if label.is_empty() { to.clone() } else { label },
+        count: cursor_field_u64(root, "count", 0),
+    }
+}
+
+/// Sends a text turn to `companion` (`POST /api/companions/:id/ask`).
+pub fn LarkClient.ask(c: LarkClient, companion: str, text: str) -> AskResult needs { http.Client } fails { CliError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('{')
+    json_push_kv_str(mut out, true, "text", text)
+    out.push_byte('}')
+    let payload: str = bytes_to_str_json(out)?
+    let path: str = "/api/companions/${percent_encode(companion)}/ask"
+    let body: Vec<u8> = c.request_bytes(http.Method.Post, path, .Some(payload))?
+    let view: [u8] = body.view_of()
+    if view.is_empty() {
+        return AskResult { ok: true, reply: "" }
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(view)
+    let reply: str = cursor_field_str(root, "reply", "")
+    let final_reply: str = if !reply.is_empty() {
+        reply
+    } else {
+        let t: str = cursor_field_str(root, "text", "")
+        if !t.is_empty() { t } else { cursor_field_str(root, "message", "") }
+    }
+    AskResult {
+        ok: cursor_field_bool(root, "ok", true),
+        reply: final_reply,
+    }
+}
+
+/// Updates a terminal's speaker volume (`0..=100`, `POST /api/terminals/:id/volume`).
+pub fn LarkClient.set_volume(c: LarkClient, terminal: str, level: u64) -> TerminalInfo needs { http.Client } fails { CliError } {
+    if level > 100 {
+        fail CliError.Usage { msg: "volume must be between 0 and 100" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('{')
+    json_push_kv_u64(mut out, true, "volume", level)
+    out.push_byte('}')
+    let payload: str = bytes_to_str_json(out)?
+    let path: str = "/api/terminals/${percent_encode(terminal)}/volume"
+    let body: Vec<u8> = c.request_bytes(http.Method.Post, path, .Some(payload))?
+    let view: [u8] = body.view_of()
+    if view.is_empty() {
+        return TerminalInfo { id: terminal.clone(), volume: level.to_i64() }
+    }
+    parse_terminal_cursor(std.json.Cursor.new(view))
+}
+
+/// Updates a companion's TTS voice (`PATCH /api/companions/:id`).
+pub fn LarkClient.set_voice(c: LarkClient, companion: str, voice: str) -> CompanionInfo needs { http.Client } fails { CliError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('{')
+    json_push_kv_str(mut out, true, "voice", voice)
+    out.push_byte('}')
+    let payload: str = bytes_to_str_json(out)?
+    let path: str = "/api/companions/${percent_encode(companion)}"
+    let body: Vec<u8> = c.request_bytes(http.Method.Patch, path, .Some(payload))?
+    let view: [u8] = body.view_of()
+    if view.is_empty() {
+        return CompanionInfo { id: companion.clone(), voice: voice.clone() }
+    }
+    parse_companion_cursor(std.json.Cursor.new(view))
+}
+
+/// Updates a companion's primary owner name (`PATCH /api/companions/:id`).
+pub fn LarkClient.set_owner(c: LarkClient, companion: str, owner_name: str) -> CompanionInfo needs { http.Client } fails { CliError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('{')
+    json_push_kv_str(mut out, true, "owner_name", owner_name)
+    out.push_byte('}')
+    let payload: str = bytes_to_str_json(out)?
+    let path: str = "/api/companions/${percent_encode(companion)}"
+    let body: Vec<u8> = c.request_bytes(http.Method.Patch, path, .Some(payload))?
+    let view: [u8] = body.view_of()
+    if view.is_empty() {
+        return CompanionInfo { id: companion.clone(), owner_name: owner_name.clone() }
+    }
+    parse_companion_cursor(std.json.Cursor.new(view))
+}
+
+/// Fetches current model role assignments (`GET /api/models`).
+pub fn LarkClient.get_models(c: LarkClient) -> ModelsInfo needs { http.Client } fails { CliError } {
+    let body: Vec<u8> = c.request_bytes(http.Method.Get, "/api/models", .None)?
+    parse_models(body.view_of())
+}
+
+/// Updates or resets model role overrides (`PATCH /api/models`).
+pub fn LarkClient.set_models(
+    c: LarkClient,
+    primary: Option<str>,
+    fallback: Option<str>,
+    deep: Option<str>,
+    reset: bool,
+) -> ModelsInfo needs { http.Client } fails { CliError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first: bool = true
+    if reset {
+        json_push_kv_bool(mut out, first, "reset", true)
+        first = false
+    } else {
+        if primary is .Some(v) {
+            json_push_kv_str(mut out, first, "primary", v)
+            first = false
+        }
+        if fallback is .Some(v) {
+            json_push_kv_str(mut out, first, "fallback", v)
+            first = false
+        }
+        if deep is .Some(v) {
+            json_push_kv_str(mut out, first, "deep", v)
+            first = false
+        }
+    }
+    if first {
+        fail CliError.Usage { msg: "provide primary, fallback, deep, or reset" }
+    }
+    out.push_byte('}')
+    let payload: str = bytes_to_str_json(out)?
+    let body: Vec<u8> = c.request_bytes(http.Method.Patch, "/api/models", .Some(payload))?
+    parse_models(body.view_of())
+}
+
+/// Lists persistent memories (`GET /api/memories`, optionally scoped to `companion`).
+pub fn LarkClient.list_memories(c: LarkClient, companion: str) -> Vec<MemoryItem> needs { http.Client } fails { CliError } {
+    let path: str = if companion.is_empty() {
+        "/api/memories"
+    } else {
+        "/api/memories?companion=${percent_encode(companion)}"
+    }
+    let body: Vec<u8> = c.request_bytes(http.Method.Get, path, .None)?
+    parse_memories(body.view_of())
+}
+
+/// Creates, updates, appends to, or removes an item from a memory entry (`POST /api/memories`).
+pub fn LarkClient.put_memory(
+    c: LarkClient,
+    scope: str,
+    key: str,
+    value: str,
+    op: str,
+) -> ActionAck needs { http.Client } fails { CliError } {
+    let resolved_op: str = if op.is_empty() { "set" } else { op.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('{')
+    json_push_kv_str(mut out, true, "scope", scope)
+    json_push_kv_str(mut out, false, "key", key)
+    json_push_kv_str(mut out, false, "value", value)
+    json_push_kv_str(mut out, false, "op", resolved_op)
+    out.push_byte('}')
+    let payload: str = bytes_to_str_json(out)?
+    let body: Vec<u8> = c.request_bytes(http.Method.Post, "/api/memories", .Some(payload))?
+    parse_ack(body.view_of(), "Memory saved.")
+}
+
+/// Deletes a memory entry by `scope` and `key` (`DELETE /api/memories/:scope/:key`).
+pub fn LarkClient.delete_memory(c: LarkClient, scope: str, key: str) -> ActionAck needs { http.Client } fails { CliError } {
+    let path: str = "/api/memories/${percent_encode(scope)}/${percent_encode(key)}"
+    let body: Vec<u8> = c.request_bytes(http.Method.Delete, path, .None)?
+    parse_ack(body.view_of(), "Memory deleted.")
+}
+
+/// Lists active timers (`GET /api/timers`, optionally filtered by `companion`).
+pub fn LarkClient.list_timers(c: LarkClient, companion: str) -> Vec<TimerItem> needs { http.Client } fails { CliError } {
+    let path: str = if companion.is_empty() {
+        "/api/timers"
+    } else {
+        "/api/timers?companion=${percent_encode(companion)}"
+    }
+    let body: Vec<u8> = c.request_bytes(http.Method.Get, path, .None)?
+    parse_timers(body.view_of())
+}
+
+/// Schedules a new timer (`POST /api/timers`).
+pub fn LarkClient.add_timer(
+    c: LarkClient,
+    companion: str,
+    seconds: u64,
+    label: str,
+) -> TimerItem needs { http.Client } fails { CliError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('{')
+    json_push_kv_str(mut out, true, "companion_id", companion)
+    json_push_kv_u64(mut out, false, "in_seconds", seconds)
+    if !label.is_empty() {
+        json_push_kv_str(mut out, false, "label", label)
+    }
+    out.push_byte('}')
+    let payload: str = bytes_to_str_json(out)?
+    let body: Vec<u8> = c.request_bytes(http.Method.Post, "/api/timers", .Some(payload))?
+    let view: [u8] = body.view_of()
+    if view.is_empty() {
+        return TimerItem { companion_id: companion.clone(), label: label.clone(), remaining_seconds: seconds.to_i64(), has_remaining: true }
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(view)
+    let nested_opt: Option<std.json.Cursor> = try { root.get_field("timer")? } catch { std.json.Bad { .. } => .None }
+    match nested_opt {
+        .Some(tcur) => parse_timer_cursor(tcur),
+        .None => parse_timer_cursor(root),
+    }
+}
+
+/// Cancels a scheduled timer by ID (`DELETE /api/timers/:id`).
+pub fn LarkClient.cancel_timer(c: LarkClient, companion: str, id: str) -> ActionAck needs { http.Client } fails { CliError } {
+    let path: str = if companion.is_empty() {
+        "/api/timers/${percent_encode(id)}"
+    } else {
+        "/api/timers/${percent_encode(id)}?companion=${percent_encode(companion)}"
+    }
+    let body: Vec<u8> = c.request_bytes(http.Method.Delete, path, .None)?
+    parse_ack(body.view_of(), "Timer cancelled.")
+}
+
+/// Searches the offline household library (`GET /api/library/search`).
+pub fn LarkClient.library_search(
+    c: LarkClient,
+    query: str,
+    source: str,
+    limit: u64,
+) -> Vec<LibrarySearchHit> needs { http.Client } fails { CliError } {
+    let lim: u64 = if limit == 0 { 10 } else { limit }
+    let path: str = if source.is_empty() {
+        "/api/library/search?q=${percent_encode(query)}&limit=$lim"
+    } else {
+        "/api/library/search?q=${percent_encode(query)}&source=${percent_encode(source)}&limit=$lim"
+    }
+    let body: Vec<u8> = c.request_bytes(http.Method.Get, path, .None)?
+    parse_library_search(body.view_of())
+}
+
+/// Fetches a device's live `/status` JSON directly over HTTP (`http://<host>/status`) for OTA checks.
+pub fn fetch_device_ota_status(host: str, timeout_ms: u64) -> DeviceOtaStatus needs { http.Client } fails { CliError } {
+    let req: http.ClientRequest = http.ClientRequest.get("http://$host/status").with_timeout(http.ClientTimeout {
+        connect_ms: 5_000,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    })
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail map_client_err(err),
+    }
+    if !resp.is_ok() {
+        fail CliError.Http { status: resp.status, msg: "GET http://$host/status: HTTP ${resp.status}" }
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(resp.bytes())
+    DeviceOtaStatus {
+        board: cursor_field_str(root, "board", ""),
+        firmware: cursor_field_str(root, "firmware", ""),
+        running_partition: cursor_field_str(root, "running_partition", ""),
+        connected: cursor_field_bool(root, "connected", false),
+        ota_pending: cursor_field_bool(root, "ota_pending", false),
+    }
+}

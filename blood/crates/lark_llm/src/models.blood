@@ -1,0 +1,313 @@
+namespace lark_llm
+
+/// Default primary model for interactive Lark voice and chat turns.
+pub const DEFAULT_PRIMARY: str = "opencode-go/deepseek-v4.1-flash-fast#max"
+
+/// Alias preserved for callers expecting `DEFAULT_PRIMARY_MODEL`.
+pub const DEFAULT_PRIMARY_MODEL: str = DEFAULT_PRIMARY
+
+/// Default fallback model used on stall timeout or transient 403/429/503 responses.
+pub const DEFAULT_FALLBACK: str = "opencode-go/claude-haiku-5-5"
+
+/// Default deep reasoning model for hard or multi-step subagent requests.
+pub const DEFAULT_DEEP: str = "google-ai-plan/gemini-4-hydrogen#high"
+
+priv const MODEL_META_PRIMARY: str = "model:primary"
+priv const MODEL_META_FALLBACK: str = "model:fallback"
+priv const MODEL_META_DEEP: str = "model:deep"
+
+/// Unified error type for `lark_llm` operations.
+@derive(std.Eq, std.Show)
+pub enum LlmError {
+    InvalidModelSpec { spec: str, msg: str },
+    InvalidAgentMarkdown { msg: str },
+    MissingCredential { provider: str, msg: str },
+    AuthRefreshFailed { provider: str, msg: str },
+    SpeculationAborted { msg: str },
+    ToolInput { msg: str },
+    Http { status: u16, msg: str },
+    Stream { msg: str },
+    StallTimeout { ms: u64 },
+    Cancelled,
+    Db { msg: str },
+    Library { msg: str },
+    Io { msg: str },
+    Json { msg: str },
+}
+
+/// Parsed `provider/model` or `provider/model#variant` specification.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModelRef {
+    pub provider_id: str,
+    pub id: str,
+    pub variant: Option<str> = .None,
+}
+
+/// Resolved model specs for the three Lark roles.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModelSpecs {
+    pub primary: str = DEFAULT_PRIMARY,
+    pub fallback: str = DEFAULT_FALLBACK,
+    pub deep: str = DEFAULT_DEEP,
+}
+
+/// Persisted per-role model overrides stored in `lark_db` `meta`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModelOverrides {
+    pub primary: Option<str> = .None,
+    pub fallback: Option<str> = .None,
+    pub deep: Option<str> = .None,
+}
+
+/// Full view of active models, effective defaults, and DB overrides.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModelConfigView {
+    pub primary: str,
+    pub fallback: str,
+    pub deep: str,
+    pub defaults: ModelSpecs,
+    pub overrides: ModelOverrides,
+}
+
+/// Patch used for environment defaults or runtime model updates (`reset: true` clears DB overrides).
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModelPatch {
+    pub primary: Option<str> = .None,
+    pub fallback: Option<str> = .None,
+    pub deep: Option<str> = .None,
+    pub reset: bool = false,
+}
+
+/// Returns the default `ModelSpecs`.
+pub fn default_model_specs() -> ModelSpecs {
+    ModelSpecs {}
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+/// Parses `provider/model` or `provider/model#variant` matching `brain/src/opencode.ts`.
+/// Rejects whitespace, empty segments, missing `/`, or multiple `#` delimiters.
+pub fn parse_model_spec(raw: str) -> ModelRef fails { LlmError } {
+    let n = raw.len()
+    if n == 0u64 {
+        fail LlmError.InvalidModelSpec {
+            spec: raw.clone(),
+            msg: "model must be provider/model or provider/model#variant: ${raw}",
+        }
+    }
+    let slash_pos: Option<u64> = .None
+    let hash_pos: Option<u64> = .None
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if is_ascii_ws(b) {
+            fail LlmError.InvalidModelSpec {
+                spec: raw.clone(),
+                msg: "model must be provider/model or provider/model#variant: ${raw}",
+            }
+        }
+        if b == '/' && slash_pos.is_none() {
+            if hash_pos.is_some() {
+                fail LlmError.InvalidModelSpec {
+                    spec: raw.clone(),
+                    msg: "model must be provider/model or provider/model#variant: ${raw}",
+                }
+            }
+            slash_pos = .Some(i)
+        } else if b == '#' {
+            if hash_pos.is_some() || slash_pos.is_none() {
+                fail LlmError.InvalidModelSpec {
+                    spec: raw.clone(),
+                    msg: "model must be provider/model or provider/model#variant: ${raw}",
+                }
+            }
+            hash_pos = .Some(i)
+        }
+    }
+    let .Some(sp) = slash_pos else {
+        fail LlmError.InvalidModelSpec {
+            spec: raw.clone(),
+            msg: "model must be provider/model or provider/model#variant: ${raw}",
+        }
+    }
+    if sp == 0u64 {
+        fail LlmError.InvalidModelSpec {
+            spec: raw.clone(),
+            msg: "model must be provider/model or provider/model#variant: ${raw}",
+        }
+    }
+    let prov_view: view str = raw[0u64..sp]
+    let provider_id = prov_view.to_owned()
+    match hash_pos {
+        .None => {
+            if sp + 1u64 >= n {
+                fail LlmError.InvalidModelSpec {
+                    spec: raw.clone(),
+                    msg: "model must be provider/model or provider/model#variant: ${raw}",
+                }
+            }
+            let id_view: view str = raw[(sp + 1u64)..n]
+            ModelRef { provider_id, id: id_view.to_owned(), variant: .None }
+        }
+        .Some(hp) => {
+            if hp <= sp + 1u64 || hp + 1u64 >= n {
+                fail LlmError.InvalidModelSpec {
+                    spec: raw.clone(),
+                    msg: "model must be provider/model or provider/model#variant: ${raw}",
+                }
+            }
+            let id_view: view str = raw[(sp + 1u64)..hp]
+            let var_view: view str = raw[(hp + 1u64)..n]
+            ModelRef {
+                provider_id,
+                id: id_view.to_owned(),
+                variant: .Some(var_view.to_owned()),
+            }
+        }
+    }
+}
+
+/// Formats `m` back into `provider/model` or `provider/model#variant`.
+pub fn format_model_spec(m: ModelRef) -> str {
+    match m.variant {
+        .Some(v) => "${m.provider_id}/${m.id}#${v}",
+        .None => "${m.provider_id}/${m.id}",
+    }
+}
+
+/// Returns `true` when `a` and `b` refer to the exact same provider, model ID, and variant.
+pub fn same_model(a: ModelRef, b: ModelRef) -> bool {
+    a.provider_id == b.provider_id && a.id == b.id && a.variant == b.variant
+}
+
+priv fn db_err_to_llm(e: lark_db.DbError) -> LlmError {
+    LlmError.Db { msg: std.text.show(e) }
+}
+
+priv fn read_meta_trimmed(mut db: lark_db.LarkDb, key: str) -> Option<str> needs { std.sys.Fs } fails { LlmError } {
+    let raw = match (try db.get_meta(key)) {
+        .Ok(v) => v,
+        .Err(e) => fail db_err_to_llm(e),
+    }
+    match raw {
+        .Some(s) => {
+            let trimmed = s.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn resolve_default_role(override_opt: Option<str>, builtin: str) -> str fails { LlmError } {
+    match override_opt {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if trimmed.is_empty() {
+                builtin.clone()
+            } else {
+                format_model_spec(parse_model_spec(trimmed)?)
+            }
+        }
+        .None => builtin.clone(),
+    }
+}
+
+priv fn resolve_active_role(db_override: Option<str>, default_spec: str) -> str fails { LlmError } {
+    match db_override {
+        .Some(v) => format_model_spec(parse_model_spec(v)?),
+        .None => default_spec.clone(),
+    }
+}
+
+/// Loads effective model configuration by combining built-in defaults, `env_overrides`,
+/// and any persisted `model:*` overrides in `db`.
+pub fn load_model_config(mut db: lark_db.LarkDb, env_overrides: ModelPatch) -> ModelConfigView needs { std.sys.Fs } fails { LlmError } {
+    let defaults = ModelSpecs {
+        primary: resolve_default_role(env_overrides.primary, DEFAULT_PRIMARY)?,
+        fallback: resolve_default_role(env_overrides.fallback, DEFAULT_FALLBACK)?,
+        deep: resolve_default_role(env_overrides.deep, DEFAULT_DEEP)?,
+    }
+    let ov_primary = read_meta_trimmed(mut db, MODEL_META_PRIMARY)?
+    let ov_fallback = read_meta_trimmed(mut db, MODEL_META_FALLBACK)?
+    let ov_deep = read_meta_trimmed(mut db, MODEL_META_DEEP)?
+
+    let primary = resolve_active_role(ov_primary, defaults.primary)?
+    let fallback = resolve_active_role(ov_fallback, defaults.fallback)?
+    let deep = resolve_active_role(ov_deep, defaults.deep)?
+
+    ModelConfigView {
+        primary,
+        fallback,
+        deep,
+        defaults,
+        overrides: ModelOverrides {
+            primary: ov_primary,
+            fallback: ov_fallback,
+            deep: ov_deep,
+        },
+    }
+}
+
+/// Validates and persists `patch` onto `db`'s `meta` table, returning the updated view
+/// relative to `env_overrides`.
+pub fn save_model_patch_with_defaults(
+    mut db: lark_db.LarkDb,
+    env_overrides: ModelPatch,
+    patch: ModelPatch,
+) -> ModelConfigView needs { std.sys.Fs } fails { LlmError } {
+    if patch.reset {
+        let _ = match (try db.delete_meta(MODEL_META_PRIMARY)) {
+            .Ok(_) => (),
+            .Err(e) => fail db_err_to_llm(e),
+        }
+        let _ = match (try db.delete_meta(MODEL_META_FALLBACK)) {
+            .Ok(_) => (),
+            .Err(e) => fail db_err_to_llm(e),
+        }
+        let _ = match (try db.delete_meta(MODEL_META_DEEP)) {
+            .Ok(_) => (),
+            .Err(e) => fail db_err_to_llm(e),
+        }
+        return load_model_config(mut db, env_overrides)?
+    }
+
+    // Validate all supplied specs before mutating any DB rows.
+    let parsed_primary: Option<str> = match patch.primary {
+        .Some(v) => .Some(format_model_spec(parse_model_spec(v)?)),
+        .None => .None,
+    }
+    let parsed_fallback: Option<str> = match patch.fallback {
+        .Some(v) => .Some(format_model_spec(parse_model_spec(v)?)),
+        .None => .None,
+    }
+    let parsed_deep: Option<str> = match patch.deep {
+        .Some(v) => .Some(format_model_spec(parse_model_spec(v)?)),
+        .None => .None,
+    }
+
+    if parsed_primary is .Some(v) {
+        match (try db.set_meta(MODEL_META_PRIMARY, v)) {
+            .Ok(_) => (),
+            .Err(e) => fail db_err_to_llm(e),
+        }
+    }
+    if parsed_fallback is .Some(v) {
+        match (try db.set_meta(MODEL_META_FALLBACK, v)) {
+            .Ok(_) => (),
+            .Err(e) => fail db_err_to_llm(e),
+        }
+    }
+    if parsed_deep is .Some(v) {
+        match (try db.set_meta(MODEL_META_DEEP, v)) {
+            .Ok(_) => (),
+            .Err(e) => fail db_err_to_llm(e),
+        }
+    }
+    load_model_config(mut db, env_overrides)?
+}
+
+/// Validates and persists `patch` onto `db`'s `meta` table using built-in defaults.
+pub fn save_model_patch(mut db: lark_db.LarkDb, patch: ModelPatch) -> ModelConfigView needs { std.sys.Fs } fails { LlmError } {
+    save_model_patch_with_defaults(mut db, ModelPatch {}, patch)?
+}

@@ -1,0 +1,470 @@
+namespace lark_dsp
+
+/// A single musical note or rest event for melody synthesis.
+@derive(Show)
+pub struct NoteEvent {
+    pub note: str
+    pub beats: f64
+}
+
+priv const TUNE_MIN_TEMPO: f64 = 40.0
+priv const TUNE_MAX_TEMPO: f64 = 240.0
+priv const TUNE_DEFAULT_TEMPO: f64 = 100.0
+priv const TUNE_MAX_NOTES: u64 = 64
+priv const TUNE_MAX_SECONDS: u64 = 30
+
+priv const METRONOME_MIN_BPM: u32 = 30
+priv const METRONOME_MAX_BPM: u32 = 240
+priv const METRONOME_DEFAULT_BPM: u32 = 100
+priv const METRONOME_MIN_BEATS: u32 = 1
+priv const METRONOME_MAX_BEATS: u32 = 12
+priv const METRONOME_DEFAULT_BEATS: u32 = 4
+priv const METRONOME_MAX_SECONDS: f64 = 300.0
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_eq_ignore_case(s: str, target_lower: str) -> bool {
+    if s.len() != target_lower.len() {
+        return false
+    }
+    for i in 0..s.len() {
+        if ascii_lower_byte(s.byte(i)) != target_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a musical note name (`C0`..`B8` with optional `#`/`b`) or rest (`R`, `REST`, `-`) into Hz.
+/// Returns `0.0` for rests; fails with `DspError.InvalidNote` on invalid syntax or octave out of range.
+pub fn parse_note_hz(name: str) -> f64 fails { DspError } {
+    let raw = name.trim()
+    if raw.is_empty() {
+        fail .InvalidNote { input: name.clone() }
+    }
+    if raw == "-" || ascii_eq_ignore_case(raw, "r") || ascii_eq_ignore_case(raw, "rest") {
+        return 0.0
+    }
+    if raw.len() < 2 || raw.len() > 4 {
+        fail .InvalidNote { input: name.clone() }
+    }
+
+    let letter = ascii_lower_byte(raw.byte(0))
+    let semitones: i64 = match letter {
+        'c' => 0,
+        'd' => 2,
+        'e' => 4,
+        'f' => 5,
+        'g' => 7,
+        'a' => 9,
+        'b' => 11,
+        _ => fail .InvalidNote { input: name.clone() },
+    }
+
+    let pos: u64 = 1
+    let acc = raw.byte(1)
+    if acc == '#' {
+        semitones += 1
+        pos = 2
+    } else if acc == 'b' {
+        semitones -= 1
+        pos = 2
+    }
+
+    if pos >= raw.len() {
+        fail .InvalidNote { input: name.clone() }
+    }
+
+    let octave: i64 = 0
+    for i in pos..raw.len() {
+        let d = raw.byte(i)
+        if d < '0' || d > '9' {
+            fail .InvalidNote { input: name.clone() }
+        }
+        octave = octave * 10 + (d - '0').to_i64()
+        if octave > 8 {
+            fail .InvalidNote { input: name.clone() }
+        }
+    }
+
+    let midi: i64 = 12 * (octave + 1) + semitones
+    440.0 * (((midi - 69).to_f64()) / 12.0).exp2()
+}
+
+priv fn clamp_unit(v: f64) -> f64 {
+    if !v.is_finite() {
+        0.0
+    } else if v > 0.98 {
+        0.98
+    } else if v < -0.98 {
+        -0.98
+    } else {
+        v
+    }
+}
+
+@overflow(wrap)
+priv fn lcg_next(seed: u32) -> u32 {
+    seed * 1664525u32 + 1013904223u32
+}
+
+priv fn synth_chime_beats(freqs: [f64], beat_ms: u64, amp: f64, sample_rate: u32) -> Vec<u8> {
+    let sr = sample_rate.to_u64()
+    let sr_f = sample_rate.to_f64()
+    let beat_samples = (sr * beat_ms) / 1000
+    let beat_n: u64 = if beat_samples == 0 { 1 } else { beat_samples }
+    let fade_samples = (sr * 3) / 1000
+    let fade: u64 = if fade_samples == 0 { 1 } else { fade_samples }
+    let total = beat_n * freqs.len()
+    let out = std.bytes.Bytes.with_capacity(total * 2)
+
+    for b in 0..freqs.len() {
+        let hz = freqs[b]
+        for k in 0..beat_n {
+            let edge_end = beat_n - 1 - k
+            let edge = if k < edge_end { k } else { edge_end }
+            let gain = if edge == 0 {
+                0.0
+            } else if edge < fade {
+                edge.to_f64() / fade.to_f64()
+            } else {
+                1.0
+            }
+            let phase = (k.to_f64() * std.f64.TAU * hz) / sr_f
+            let v = amp * gain * phase.sin()
+            out.push_u16_le(clamp_i16_even(v).to_u16())
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Synthesizes a Lark confirmation/notification chime (`tap`, `think`, `cancel`, `intercom`, `celebrate`, `ring`)
+/// as mono little-endian signed 16-bit PCM at `sample_rate` Hz.
+pub fn synth_chime(kind: str, sample_rate: u32) -> Vec<u8> {
+    if sample_rate == 0 {
+        return []
+    }
+    let k = kind.trim()
+    if ascii_eq_ignore_case(k, "think") {
+        let freqs: [f64; 2] = [370.0, 493.9]
+        synth_chime_beats(freqs, 40, 4700.0, sample_rate)
+    } else if ascii_eq_ignore_case(k, "cancel") {
+        let freqs: [f64; 2] = [440.0, 293.7]
+        synth_chime_beats(freqs, 40, 2700.0, sample_rate)
+    } else if ascii_eq_ignore_case(k, "intercom") {
+        let freqs: [f64; 2] = [659.25, 880.0]
+        synth_chime_beats(freqs, 50, 4400.0, sample_rate)
+    } else if ascii_eq_ignore_case(k, "celebrate") {
+        let freqs: [f64; 4] = [523.25, 659.25, 783.99, 1046.5]
+        synth_chime_beats(freqs, 60, 5200.0, sample_rate)
+    } else if ascii_eq_ignore_case(k, "ring") {
+        let freqs: [f64; 2] = [660.0, 880.0]
+        synth_chime_beats(freqs, 70, 4700.0, sample_rate)
+    } else {
+        // Default / "tap"
+        let freqs: [f64; 1] = [740.0]
+        synth_chime_beats(freqs, 40, 4700.0, sample_rate)
+    }
+}
+
+priv fn render_hum(mut buf: Vec<f64>, offset: u64, n: u64, freq: f64, sr: f64) {
+    let dur = n.to_f64() / sr
+    let attack: f64 = (0.025f64).min(dur * 0.3)
+    let release: f64 = (0.04f64).min(dur * 0.3)
+    let phase: f64 = 0.0
+    let lfo: f64 = 0.0
+    let lp: f64 = 0.0
+    let alpha: f64 = (std.f64.TAU * (4000.0f64).min(freq * 3.0) / sr).min(1.0)
+
+    for i in 0..n {
+        let t = i.to_f64() / sr
+        let env = 1.0
+        if attack > 0.0 && t < attack {
+            env = t / attack
+        }
+        let remain = dur - t
+        if release > 0.0 && remain < release {
+            env = env.min(remain / release)
+        }
+        lfo += (std.f64.TAU * 5.5) / sr
+        phase += (std.f64.TAU * freq * (1.0 + 0.006 * lfo.sin())) / sr
+        let u = phase / std.f64.TAU
+        let tri = 4.0 * (u - (u + 0.75).floor() + 0.25).abs() - 1.0
+        let v = 0.62 * tri + 0.38 * phase.sin()
+        lp += alpha * (v - lp)
+        buf[offset + i] = 0.7 * env * lp
+    }
+}
+
+priv fn render_chime(mut buf: Vec<f64>, offset: u64, n: u64, freq: f64, sr: f64) {
+    let r0 = 1.0
+    let r1 = 2.0
+    let r2 = 3.0
+    let r3 = 4.2
+    let a0 = 1.0
+    let a1 = 0.42
+    let a2 = 0.20
+    let a3 = 0.10
+    let s0 = (-1.0 / (0.62 * sr)).exp()
+    let s1 = (-1.0 / (0.34 * sr)).exp()
+    let s2 = (-1.0 / (0.22 * sr)).exp()
+    let s3 = (-1.0 / (0.14 * sr)).exp()
+
+    for i in 0..n {
+        let t = i.to_f64() / sr
+        let attack = if t < 0.002 { t / 0.002 } else { 1.0 }
+        let base = std.f64.TAU * freq * t
+        let v = a0 * (base * r0).sin()
+            + a1 * (base * r1).sin()
+            + a2 * (base * r2).sin()
+            + a3 * (base * r3).sin()
+        a0 *= s0
+        a1 *= s1
+        a2 *= s2
+        a3 *= s3
+        buf[offset + i] = 0.58 * attack * v
+    }
+}
+
+priv fn render_pluck(mut buf: Vec<f64>, offset: u64, n: u64, freq: f64, sr: f64) {
+    let delay_f = (sr / freq).round()
+    let delay: u64 = if delay_f < 2.0 { 2 } else { delay_f.to_u64() }
+    let line: Vec<f64> = Vec.with_capacity(delay)
+    let seed: u32 = ((freq * 1000.0).trunc().to_i64().to_u32()) & 0x7fff_ffffu32
+    for _ in 0..delay {
+        seed = lcg_next(seed)
+        let signed = seed.cast_signed().to_f64()
+        line.push(signed / 2147483647.0)
+    }
+
+    let fade_raw = (sr * 0.010).floor().to_u64()
+    let fade = if fade_raw > n { n } else { fade_raw }
+    let attack_samples = (sr * 0.002).floor().to_u64()
+    let idx: u64 = 0
+
+    for i in 0..n {
+        let v = line[idx]
+        let next_idx = if idx + 1 == delay { 0 } else { idx + 1 }
+        let next_v = line[next_idx]
+        line[idx] = 0.996 * 0.5 * (v + next_v)
+        idx = next_idx
+
+        let env = 1.0
+        if attack_samples > 0 && i < attack_samples {
+            env = i.to_f64() / attack_samples.to_f64()
+        }
+        if fade > 0 && i >= n - fade {
+            env = env.min((n - i).to_f64() / fade.to_f64())
+        }
+        buf[offset + i] = 0.55 * env * v
+    }
+}
+
+priv fn render_whistle(mut buf: Vec<f64>, offset: u64, n: u64, freq: f64, sr: f64) {
+    let dur = n.to_f64() / sr
+    let attack: f64 = (0.030f64).min(dur * 0.35)
+    let release: f64 = (0.045f64).min(dur * 0.35)
+    let phase: f64 = 0.0
+    let lfo: f64 = 0.0
+    let breath_lp: f64 = 0.0
+    let seed: u32 = ((freq * 1000.0).trunc().to_i64().to_u32()) ^ 0x5a5a_1234u32
+
+    for i in 0..n {
+        let t = i.to_f64() / sr
+        let env = 1.0
+        if attack > 0.0 && t < attack {
+            env = t / attack
+        }
+        let remain = dur - t
+        if release > 0.0 && remain < release {
+            env = env.min(remain / release)
+        }
+        lfo += (std.f64.TAU * 5.2) / sr
+        phase += (std.f64.TAU * freq * (1.0 + 0.008 * lfo.sin())) / sr
+        seed = lcg_next(seed)
+        let white = seed.cast_signed().to_f64() / 2147483647.0
+        breath_lp += 0.18 * (white - breath_lp)
+        let tone = 0.88 * phase.sin() + 0.12 * (2.0 * phase).sin() + 0.03 * breath_lp
+        buf[offset + i] = 0.72 * env * tone
+    }
+}
+
+/// Synthesizes a melody into mono little-endian signed 16-bit PCM using style `hum`, `chime`, `pluck`, or `whistle`.
+pub fn synth_tune(notes: [NoteEvent], tempo_bpm: f64, style: str, sample_rate: u32) -> Vec<u8> {
+    if sample_rate == 0 || notes.len() == 0 {
+        return []
+    }
+    let eff_tempo = if !tempo_bpm.is_finite() || tempo_bpm <= 0.0 {
+        TUNE_DEFAULT_TEMPO
+    } else if tempo_bpm < TUNE_MIN_TEMPO {
+        TUNE_MIN_TEMPO
+    } else if tempo_bpm > TUNE_MAX_TEMPO {
+        TUNE_MAX_TEMPO
+    } else {
+        tempo_bpm
+    }
+
+    let sr_f = sample_rate.to_f64()
+    let sec_per_beat = 60.0 / eff_tempo
+    let max_samples = TUNE_MAX_SECONDS * sample_rate.to_u64()
+    let note_limit = if notes.len() > TUNE_MAX_NOTES { TUNE_MAX_NOTES } else { notes.len() }
+
+    let freqs: Vec<f64> = Vec.with_capacity(note_limit)
+    let counts: Vec<u64> = Vec.with_capacity(note_limit)
+    let total: u64 = 0
+
+    for i in 0..note_limit {
+        let ev = notes[i]
+        if !ev.beats.is_finite() || ev.beats <= 0.0 {
+            continue
+        }
+        let beats = if ev.beats > 8.0 { 8.0 } else { ev.beats }
+        let freq = try { parse_note_hz(ev.note)? } catch {
+            DspError.InvalidNote { .. } => 0.0,
+            DspError.InvalidWav { .. } | DspError.UnsupportedWav { .. } | DspError.InvalidParam { .. } => 0.0,
+        }
+        let raw_samples = (beats * sec_per_beat * sr_f).round()
+        let samples: u64 = if raw_samples < 1.0 { 1 } else { raw_samples.to_u64() }
+        if total >= max_samples {
+            break
+        }
+        let clipped = if samples > max_samples - total { max_samples - total } else { samples }
+        freqs.push(freq)
+        counts.push(clipped)
+        total += clipped
+    }
+
+    if total == 0 {
+        return []
+    }
+
+    let buf: Vec<f64> = Vec.with_capacity(total)
+    for _ in 0..total {
+        buf.push(0.0)
+    }
+
+    let style_trimmed = style.trim()
+    let offset: u64 = 0
+    for i in 0..freqs.len() {
+        let f = freqs[i]
+        let n = counts[i]
+        if f > 0.0 && n > 0 {
+            if ascii_eq_ignore_case(style_trimmed, "chime") {
+                render_chime(mut buf, offset, n, f, sr_f)
+            } else if ascii_eq_ignore_case(style_trimmed, "pluck") {
+                render_pluck(mut buf, offset, n, f, sr_f)
+            } else if ascii_eq_ignore_case(style_trimmed, "whistle") {
+                render_whistle(mut buf, offset, n, f, sr_f)
+            } else {
+                render_hum(mut buf, offset, n, f, sr_f)
+            }
+        }
+        offset += n
+    }
+
+    let peak: f64 = 0.0
+    for i in 0..total {
+        let a = buf[i].abs()
+        if a > peak {
+            peak = a
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(total * 2)
+    if peak < 1e-6 || !peak.is_finite() {
+        for _ in 0..total {
+            out.push_u16_le(0)
+        }
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    let gain = 0.82 / peak
+    for i in 0..total {
+        let s = clamp_i16_even(clamp_unit(buf[i] * gain) * 32767.0)
+        out.push_u16_le(s.to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn metronome_click(accent: bool, sample_rate: u32) -> Vec<f64> {
+    let freq = if accent { 1200.0 } else { 800.0 }
+    let amp = if accent { 1.0 } else { 0.52 }
+    let sr = sample_rate.to_u64()
+    let sr_f = sample_rate.to_f64()
+    let raw_n = (sr * 48) / 1000
+    let n: u64 = if raw_n == 0 { 1 } else { raw_n }
+    let out: Vec<f64> = Vec.with_capacity(n)
+
+    for i in 0..n {
+        let t = i.to_f64() / sr_f
+        let env = (-t / 0.013).exp()
+        if t < 0.0015 {
+            env *= t / 0.0015
+        }
+        let v = 0.82 * (std.f64.TAU * freq * t).sin() + 0.18 * (2.0 * std.f64.TAU * freq * t).sin()
+        out.push(amp * env * v)
+    }
+    out
+}
+
+/// Synthesizes a drift-free metronome click track into mono little-endian signed 16-bit PCM.
+pub fn synth_metronome(bpm: u32, beats: u32, duration_s: f64, sample_rate: u32) -> Vec<u8> {
+    if sample_rate == 0 || !duration_s.is_finite() || duration_s <= 0.0 {
+        return []
+    }
+    let eff_bpm = if bpm == 0 {
+        METRONOME_DEFAULT_BPM
+    } else if bpm < METRONOME_MIN_BPM {
+        METRONOME_MIN_BPM
+    } else if bpm > METRONOME_MAX_BPM {
+        METRONOME_MAX_BPM
+    } else {
+        bpm
+    }
+    let eff_beats = if beats == 0 {
+        METRONOME_DEFAULT_BEATS
+    } else if beats < METRONOME_MIN_BEATS {
+        METRONOME_MIN_BEATS
+    } else if beats > METRONOME_MAX_BEATS {
+        METRONOME_MAX_BEATS
+    } else {
+        beats
+    }
+    let eff_dur = if duration_s > METRONOME_MAX_SECONDS {
+        METRONOME_MAX_SECONDS
+    } else {
+        duration_s
+    }
+
+    let sr_f = sample_rate.to_f64()
+    let period_f = (sr_f * 60.0 / eff_bpm.to_f64()).round()
+    let period: u64 = if period_f < 1.0 { 1 } else { period_f.to_u64() }
+    let total_f = (eff_dur * sr_f).round()
+    let total: u64 = if total_f < 1.0 { 0 } else { total_f.to_u64() }
+    if total == 0 {
+        return []
+    }
+
+    let accent = metronome_click(true, sample_rate)
+    let light = metronome_click(false, sample_rate)
+    let click_len = accent.len()
+    let beats_u64 = eff_beats.to_u64()
+
+    let out = std.bytes.Bytes.with_capacity(total * 2)
+    for pos in 0..total {
+        let beat = pos / period
+        let offset = pos - beat * period
+        let sample = if offset >= click_len {
+            0.0
+        } else if beat % beats_u64 == 0 {
+            accent[offset]
+        } else {
+            light[offset]
+        }
+        let pcm_s = clamp_i16_even(clamp_unit(sample) * 32767.0)
+        out.push_u16_le(pcm_s.to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,21 @@
+Package {
+    name: "lark_core"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "lark_proto", source: .Path { path: "../lark_proto" }, caps: [] }
+        Dep { name: "lark_dsp", source: .Path { path: "../lark_dsp" }, caps: [] }
+        Dep { name: "lark_pixel", source: .Path { path: "../lark_pixel" }, caps: [] }
+        Dep { name: "lark_db", source: .Path { path: "../lark_db" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "lark_library", source: .Path { path: "../lark_library" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "lark_onnx", source: .Path { path: "../lark_onnx" }, caps: [.Fs], allow_ffi: true }
+        Dep { name: "lark_edge", source: .Path { path: "../lark_edge" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "lark_llm", source: .Path { path: "../lark_llm" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jsonrpc", source: .Blood, caps: [] }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}

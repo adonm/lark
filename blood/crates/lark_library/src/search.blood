@@ -1,0 +1,828 @@
+namespace lark_library
+
+priv struct WikiCandidate {
+    id: i64,
+    title: str,
+    rank: f64,
+}
+
+@derive(Copy)
+priv struct BookCandidate {
+    id: i64,
+    rank: f64,
+    matched_terms: u64,
+}
+
+priv fn cmp_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_wiki_candidate(a: WikiCandidate, b: WikiCandidate) -> std.Ordering {
+    match cmp_f64(a.rank, b.rank) {
+        .Equal => a.id.cmp(b.id),
+        ord => ord,
+    }
+}
+
+priv fn cmp_hit(a: Hit, b: Hit) -> std.Ordering {
+    match cmp_f64(a.rank, b.rank) {
+        .Equal => a.title.cmp(b.title),
+        ord => ord,
+    }
+}
+
+priv fn strip_leading_the(s: str) -> str {
+    if s.len() >= 4u64 {
+        let b0 = std.text.ascii_lower(s.byte(0u64))
+        let b1 = std.text.ascii_lower(s.byte(1u64))
+        let b2 = std.text.ascii_lower(s.byte(2u64))
+        let b3 = s.byte(3u64)
+        if b0 == 't' && b1 == 'h' && b2 == 'e' && (b3 == ' ' || b3 == '\t') {
+            let i: u64 = 3u64
+            while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+                i += 1u64
+            }
+            let tail: view str = s[i..s.len()]
+            return tail.to_owned()
+        }
+    }
+    s.clone()
+}
+
+priv fn count_occurrences(haystack: str, needle: str, cap: u64) -> u64 {
+    if needle.is_empty() || haystack.is_empty() { return 0u64 }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < haystack.len() && count < cap {
+        match (try haystack.find_from(needle, pos)) {
+            .Ok(idx) => {
+                count += 1u64
+                pos = idx + needle.len()
+            }
+            .Err(_) => break,
+        }
+    }
+    count
+}
+
+priv fn add_wiki_candidate(
+    mut seen: Map<i64, u64>,
+    mut cands: Vec<WikiCandidate>,
+    id: i64,
+    title: str,
+    rank: f64,
+) {
+    match seen.lookup(id) {
+        .Some(idx) => {
+            if rank < cands[idx].rank {
+                cands[idx].rank = rank
+            }
+        }
+        .None => {
+            let idx = cands.len()
+            seen.insert(id, idx)
+            cands.push(WikiCandidate { id, title: title.clone(), rank })
+        }
+    }
+}
+
+priv fn fetch_page_title(mut db: bsqlite.Database, id: i64) -> Option<str> needs { std.sys.Fs } fails { LibraryError } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let rows = lib_query_params(mut db, "SELECT title FROM pages WHERE id = ?", params.view_of())?
+    if rows.is_empty() { return .None }
+    .Some(lib_col_str(rows.rows[0], 0u64))
+}
+
+priv fn fts_rowids(mut db: bsqlite.Database, sql: str, match_expr: str, limit: i64) -> Vec<i64> needs { std.sys.Fs } {
+    if match_expr.trim().is_empty() { return [] }
+    let params: Vec<bsqlite.OwnedVal> = [lib_val_text(match_expr), bsqlite.OwnedVal.Int(limit)]
+    let rows = match (try db.query_params(sql, params.view_of())) {
+        .Ok(r) => r,
+        .Err(_) => return [],
+    }
+    let out: Vec<i64> = Vec.with_capacity(rows.len())
+    for row in rows.rows {
+        out.push(lib_col_i64(row, 0u64))
+    }
+    out
+}
+
+priv fn search_wiki_db(
+    mut db: bsqlite.Database,
+    source: SourceName,
+    query: str,
+    limit: u64,
+) -> Vec<Hit> needs { std.sys.Fs } fails { LibraryError } {
+    let terms = fts_terms(query)
+    if terms.is_empty() { return [] }
+    let and_match = fts_query(query)
+    if and_match.trim().is_empty() { return [] }
+
+    let seen: Map<i64, u64> = Map.new()
+    let cands: Vec<WikiCandidate> = []
+    let trimmed = query.trim()
+    let trimmed_low = std.text.lower(trimmed)
+    let stripped = strip_leading_the(trimmed)
+
+    // Tier 1: exact + indexed NOCASE prefix range on pages_title_nocase.
+    let probes: Vec<str> = [trimmed.clone()]
+    if stripped != trimmed && !stripped.is_empty() {
+        probes.push(stripped)
+    }
+    for title_probe in probes {
+        if title_probe.is_empty() { continue }
+        let p_exact: Vec<bsqlite.OwnedVal> = [lib_val_text(title_probe)]
+        let exact_rows = lib_query_params(
+            mut db,
+            "SELECT id, title FROM pages WHERE title = ? COLLATE NOCASE LIMIT 2",
+            p_exact.view_of(),
+        )?
+        for row in exact_rows.rows {
+            add_wiki_candidate(mut seen, mut cands, lib_col_i64(row, 0u64), lib_col_str(row, 1u64), -100.0)
+        }
+        if prefix_upper_bound(title_probe) is .Some(upper) {
+            let p_pref: Vec<bsqlite.OwnedVal> = [lib_val_text(std.text.lower(title_probe)), lib_val_text(upper)]
+            let pref_rows = lib_query_params(
+                mut db,
+                "SELECT id, title FROM pages WHERE title >= ? COLLATE NOCASE AND title < ? COLLATE NOCASE LIMIT 6",
+                p_pref.view_of(),
+            )?
+            for row in pref_rows.rows {
+                let t = lib_col_str(row, 1u64)
+                let len_pen = t.len().to_f64() * 0.04
+                add_wiki_candidate(mut seen, mut cands, lib_col_i64(row, 0u64), t, -12.0 + len_pen)
+            }
+        }
+    }
+
+    // Tier 2: title-only FTS5 match (all terms via AND).
+    let title_lim: i64 = if limit * 4u64 > 24u64 { (limit * 4u64).to_i64() } else { 24i64 }
+    let title_ids = fts_rowids(mut db, "SELECT rowid FROM pages_fts WHERE title MATCH ? LIMIT ?", and_match, title_lim)
+    for id in title_ids {
+        if seen.lookup(id) is .Some(idx) {
+            if cands[idx].rank > -10.0 {
+                cands[idx].rank = -10.0
+            }
+            continue
+        }
+        if fetch_page_title(mut db, id)? is .Some(title) {
+            let low_t = std.text.lower(title)
+            let bonus = if !trimmed_low.is_empty() && low_t.contains(trimmed_low) { -2.5 } else { 0.0 }
+            let len_pen = title.len().to_f64() * 0.05
+            add_wiki_candidate(mut seen, mut cands, id, title, -10.0 + bonus + len_pen)
+        }
+    }
+
+    // Tier 3: full-body FTS5 match when non-low-quality title hits < limit.
+    let good_title_hits: u64 = 0u64
+    for c in cands {
+        if !is_low_quality_title(c.title) {
+            good_title_hits += 1u64
+        }
+    }
+    if good_title_hits < limit {
+        let body_lim: i64 = (limit * 4u64 + 12u64).to_i64()
+        let body_ids = fts_rowids(mut db, "SELECT rowid FROM pages_fts WHERE pages_fts MATCH ? LIMIT ?", and_match, body_lim)
+        for id in body_ids {
+            if seen.contains(id) { continue }
+            if fetch_page_title(mut db, id)? is .Some(title) {
+                add_wiki_candidate(mut seen, mut cands, id, title, -2.0 + title.len().to_f64() * 0.02)
+            }
+        }
+    }
+
+    // Tier 4: per-term OR fallback in Blood when AND returned zero candidates.
+    if cands.is_empty() && terms.len() > 1u64 {
+        let max_terms = if terms.len() > 6u64 { 6u64 } else { terms.len() }
+        let per_lim: i64 = (limit * 3u64 + 6u64).to_i64()
+        let term_hits: Map<i64, u64> = Map.new()
+        for ti in 0..max_terms {
+            let q_term = "\"${terms[ti].replace("\"", "")}\""
+            let t_ids = fts_rowids(mut db, "SELECT rowid FROM pages_fts WHERE title MATCH ? LIMIT ?", q_term, per_lim)
+            for id in t_ids {
+                let prev = term_hits.lookup(id) ?? 0u64
+                term_hits.insert(id, prev + 1u64)
+                let score = -4.0 - (prev.to_f64() * 1.5)
+                if seen.lookup(id) is .Some(idx) {
+                    if score < cands[idx].rank { cands[idx].rank = score }
+                } else if fetch_page_title(mut db, id)? is .Some(title) {
+                    add_wiki_candidate(mut seen, mut cands, id, title, score + title.len().to_f64() * 0.03)
+                }
+            }
+            let b_ids = fts_rowids(mut db, "SELECT rowid FROM pages_fts WHERE pages_fts MATCH ? LIMIT ?", q_term, per_lim)
+            for id in b_ids {
+                let prev = term_hits.lookup(id) ?? 0u64
+                term_hits.insert(id, prev + 1u64)
+                let score = -0.5 - (prev.to_f64() * 0.5)
+                if seen.lookup(id) is .Some(idx) {
+                    if score < cands[idx].rank { cands[idx].rank = score }
+                } else if fetch_page_title(mut db, id)? is .Some(title) {
+                    add_wiki_candidate(mut seen, mut cands, id, title, score)
+                }
+            }
+        }
+    }
+
+    // Penalize disambiguation & list titles before selecting top candidates for body fetch.
+    for i in 0..cands.len() {
+        let low_t = std.text.lower(cands[i].title)
+        if low_t.ends_with("(disambiguation)") {
+            cands[i].rank = cands[i].rank + 12.0
+        } else if low_t.starts_with("list of ") {
+            cands[i].rank = cands[i].rank + 6.0
+        }
+    }
+    cands.sort_by(cmp_wiki_candidate)
+
+    let eval_cap = if limit * 2u64 > limit + 4u64 { limit * 2u64 } else { limit + 4u64 }
+    let eval_n = if cands.len() < eval_cap { cands.len() } else { eval_cap }
+    let weight = source.weight()
+    let scored: Vec<Hit> = Vec.with_capacity(eval_n)
+
+    for i in 0..eval_n {
+        let cand = cands[i]
+        let p_id: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(cand.id)]
+        let body_rows = lib_query_params(mut db, "SELECT text FROM pages WHERE id = ?", p_id.view_of())?
+        if body_rows.is_empty() { continue }
+        let body = lib_col_str(body_rows.rows[0], 0u64)
+
+        let penalty: f64 = 0.0
+        if body.len() < 180u64 { penalty = penalty + 6.0 }
+        if is_disambiguation_body(body) { penalty = penalty + 90.0 }
+
+        // Light TF bonus from title and opening 4 KiB of body.
+        let low_t = std.text.lower(cand.title)
+        let prefix_len = if body.len() < 4096u64 { body.len() } else { body.floor_char_boundary(4096u64) }
+        let body_head_view: view str = body[0u64..prefix_len]
+        let low_b = std.text.lower(body_head_view.to_owned())
+        let tf_bonus: f64 = 0.0
+        for term in terms {
+            if low_t.contains(term) { tf_bonus = tf_bonus + 1.5 }
+            let occ = count_occurrences(low_b, term, 8u64)
+            tf_bonus = tf_bonus + (occ.to_f64() * 0.2)
+        }
+
+        scored.push(Hit {
+            source: source.as_str(),
+            title: cand.title.clone(),
+            ref_key: cand.title.clone(),
+            snippet: preview_text(body, terms.view_of()),
+            rank: (cand.rank + penalty - tf_bonus) * weight,
+        })
+    }
+
+    scored.sort_by(cmp_hit)
+    if scored.len() > limit {
+        scored.truncate(limit)
+    }
+    scored
+}
+
+priv fn add_book_cand(mut seen: Map<i64, u64>, mut cands: Vec<BookCandidate>, id: i64, rank: f64, bump: u64) {
+    match seen.lookup(id) {
+        .Some(idx) => {
+            cands[idx].matched_terms += bump
+            if rank < cands[idx].rank {
+                cands[idx].rank = rank
+            }
+        }
+        .None => {
+            let idx = cands.len()
+            seen.insert(id, idx)
+            cands.push(BookCandidate { id, rank, matched_terms: bump })
+        }
+    }
+}
+
+priv fn search_gutenberg_db(
+    mut db: bsqlite.Database,
+    query: str,
+    limit: u64,
+) -> Vec<Hit> needs { std.sys.Fs } fails { LibraryError } {
+    let terms = fts_terms(query)
+    if terms.is_empty() { return [] }
+    let and_match = fts_query(query)
+    if and_match.trim().is_empty() { return [] }
+
+    let seen: Map<i64, u64> = Map.new()
+    let cands: Vec<BookCandidate> = []
+    let fetch_lim: i64 = (limit * 4u64 + 8u64).to_i64()
+
+    // Title-only FTS5 match first, then all-column (title + author) FTS5 match.
+    let title_ids = fts_rowids(mut db, "SELECT rowid FROM books_fts WHERE title MATCH ? LIMIT ?", and_match, fetch_lim)
+    for id in title_ids {
+        add_book_cand(mut seen, mut cands, id, -20.0, terms.len())
+    }
+    let all_ids = fts_rowids(mut db, "SELECT rowid FROM books_fts WHERE books_fts MATCH ? LIMIT ?", and_match, fetch_lim)
+    for id in all_ids {
+        add_book_cand(mut seen, mut cands, id, -6.0, terms.len())
+    }
+
+    // OR fallback when AND matched nothing and multiple terms exist.
+    if cands.is_empty() && terms.len() > 1u64 {
+        let max_terms = if terms.len() > 6u64 { 6u64 } else { terms.len() }
+        for ti in 0..max_terms {
+            let q_term = "\"${terms[ti].replace("\"", "")}\""
+            let t_ids = fts_rowids(mut db, "SELECT rowid FROM books_fts WHERE title MATCH ? LIMIT ?", q_term, fetch_lim)
+            for id in t_ids {
+                add_book_cand(mut seen, mut cands, id, -8.0, 1u64)
+            }
+            let b_ids = fts_rowids(mut db, "SELECT rowid FROM books_fts WHERE books_fts MATCH ? LIMIT ?", q_term, fetch_lim)
+            for id in b_ids {
+                add_book_cand(mut seen, mut cands, id, -2.0, 1u64)
+            }
+        }
+    }
+
+    let trimmed_low = std.text.lower(query.trim())
+    let weight = SourceName.Gutenberg.weight()
+    let hits: Vec<Hit> = Vec.with_capacity(cands.len())
+    for c in cands {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(c.id)]
+        let rows = lib_query_params(mut db, "SELECT id, title, author FROM books WHERE id = ?", p.view_of())?
+        if rows.is_empty() { continue }
+        let id = lib_col_i64(rows.rows[0], 0u64)
+        let title = lib_col_str(rows.rows[0], 1u64)
+        let author = lib_col_str(rows.rows[0], 2u64)
+
+        let score = c.rank - (c.matched_terms.to_f64() * 1.5)
+        let low_t = std.text.lower(title)
+        if !trimmed_low.is_empty() && low_t == trimmed_low {
+            score = -100.0
+        } else if !trimmed_low.is_empty() && low_t.contains(trimmed_low) {
+            score = score - 4.0
+        }
+
+        let raw_snip = if author.is_empty() { title.clone() } else { "${title} — ${author}" }
+        let snip = std.text.join(std.text.split_whitespace(raw_snip), " ")
+        let ref_s: str = ""
+        std.text.push_i64(mut ref_s, id)
+        hits.push(Hit {
+            source: "gutenberg",
+            title,
+            ref_key: ref_s,
+            snippet: snip,
+            rank: score * weight,
+        })
+    }
+
+    hits.sort_by(cmp_hit)
+    if hits.len() > limit {
+        hits.truncate(limit)
+    }
+    hits
+}
+
+priv fn choice_sources(source: SourceChoice) -> Vec<SourceName> {
+    match source {
+        .Auto => [SourceName.Simple, SourceName.Enwiki, SourceName.Gutenberg],
+        .Simple => [SourceName.Simple],
+        .Enwiki => [SourceName.Enwiki],
+        .Gutenberg => [SourceName.Gutenberg],
+    }
+}
+
+/// Searches across the chosen offline source(s), ranking exact/prefix titles,
+/// title FTS matches, body FTS matches, and disambiguation/stub penalties.
+pub fn Library.search(
+    mut lib: Library,
+    query: str,
+    source: SourceChoice,
+    limit: u64,
+) -> SearchResult needs { std.sys.Fs } fails { LibraryError } {
+    let capped = if limit < 1u64 { 1u64 } else if limit > 30u64 { 30u64 } else { limit }
+    let names = choice_sources(source)
+    let hits: Vec<Hit> = []
+    let available: Vec<str> = []
+
+    for name in names {
+        if !lib.installed(name) { continue }
+        available.push(name.as_str())
+        let sub_hits = with_source_db(mut lib, name) { mut db =>
+            match name {
+                .Gutenberg => search_gutenberg_db(mut db, query, capped)?,
+                _ => search_wiki_db(mut db, name, query, capped)?,
+            }
+        }?
+        hits.append_move(move sub_hits)
+    }
+
+    hits.sort_by(cmp_hit)
+
+    // In Auto mode with >= 3 limit, preserve one best hit per installed source for diversity.
+    if source is .Auto && hits.len() > 3u64 && capped >= 3u64 {
+        let merged: Vec<Hit> = Vec.with_capacity(capped)
+        let seen_keys: Set<str> = Set.new()
+        for src in SOURCE_ORDER {
+            let src_name = src.as_str()
+            for h in hits {
+                if h.source == src_name {
+                    let k = "${h.source}\0${h.ref_key}"
+                    if seen_keys.insert(k) {
+                        merged.push(h.clone())
+                    }
+                    break
+                }
+            }
+        }
+        for h in hits {
+            if merged.len() >= capped { break }
+            let k = "${h.source}\0${h.ref_key}"
+            if seen_keys.insert(k) {
+                merged.push(h.clone())
+            }
+        }
+        if merged.len() > capped {
+            merged.truncate(capped)
+        }
+        return SearchResult { hits: move merged, available }
+    }
+
+    if hits.len() > capped {
+        hits.truncate(capped)
+    }
+    SearchResult { hits, available }
+}
+
+priv struct LoadedText {
+    title: str,
+    ref_key: str,
+    text: str,
+    author: Option<str>,
+}
+
+priv fn load_wiki_text(mut db: bsqlite.Database, source: SourceName, ref_key: str) -> LoadedText needs { std.sys.Fs } fails { LibraryError } {
+    let p: Vec<bsqlite.OwnedVal> = [lib_val_text(ref_key)]
+    let rows = lib_query_params(mut db, "SELECT title, text FROM pages WHERE title = ? COLLATE NOCASE LIMIT 1", p.view_of())?
+    if !rows.is_empty() {
+        let title = lib_col_str(rows.rows[0], 0u64)
+        let text = lib_col_str(rows.rows[0], 1u64)
+        return LoadedText { title: title.clone(), ref_key: title, text, author: .None }
+    }
+    let hits = search_wiki_db(mut db, source, ref_key, 1u64)?
+    if hits.is_empty() {
+        fail LibraryError.NotFound { msg: "article not found: ${ref_key}" }
+    }
+    let p2: Vec<bsqlite.OwnedVal> = [lib_val_text(hits[0].ref_key)]
+    let rows2 = lib_query_params(mut db, "SELECT title, text FROM pages WHERE title = ? COLLATE NOCASE LIMIT 1", p2.view_of())?
+    if rows2.is_empty() {
+        fail LibraryError.NotFound { msg: "article not found: ${ref_key}" }
+    }
+    let title = lib_col_str(rows2.rows[0], 0u64)
+    let text = lib_col_str(rows2.rows[0], 1u64)
+    LoadedText { title: title.clone(), ref_key: title, text, author: .None }
+}
+
+priv fn load_gutenberg_text(mut db: bsqlite.Database, ref_key: str) -> LoadedText needs { std.sys.Fs } fails { LibraryError } {
+    let book_row: Option<(i64, str, str, str)> = .None
+    let parsed_id = try { std.num.parse_i64(ref_key.trim())? } catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
+    if parsed_id >= 0i64 {
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(parsed_id)]
+        let rows = lib_query_params(mut db, "SELECT id, title, author, path FROM books WHERE id = ?", p.view_of())?
+        if !rows.is_empty() {
+            book_row = .Some((
+                lib_col_i64(rows.rows[0], 0u64),
+                lib_col_str(rows.rows[0], 1u64),
+                lib_col_str(rows.rows[0], 2u64),
+                lib_col_str(rows.rows[0], 3u64),
+            ))
+        }
+    }
+    if book_row is .None {
+        let hits = search_gutenberg_db(mut db, ref_key, 1u64)?
+        if !hits.is_empty() {
+            let hit_id = try { std.num.parse_i64(hits[0].ref_key)? } catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
+            if hit_id >= 0i64 {
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(hit_id)]
+                let rows = lib_query_params(mut db, "SELECT id, title, author, path FROM books WHERE id = ?", p.view_of())?
+                if !rows.is_empty() {
+                    book_row = .Some((
+                        lib_col_i64(rows.rows[0], 0u64),
+                        lib_col_str(rows.rows[0], 1u64),
+                        lib_col_str(rows.rows[0], 2u64),
+                        lib_col_str(rows.rows[0], 3u64),
+                    ))
+                }
+            }
+        }
+    }
+    let .Some((id, title, author, path)) = book_row else {
+        fail LibraryError.NotFound { msg: "book not found: ${ref_key}" }
+    }
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => fail LibraryError.Io { msg: "book text unavailable: ${path}" }
+    }
+    if st.len > 16_777_216u64 {
+        fail LibraryError.TooLarge { msg: "book text exceeds 16 MiB: ${path}" }
+    }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail LibraryError.Io { msg: "failed to read book: ${path}" },
+        std.Malformed { .. } => fail LibraryError.Io { msg: "invalid UTF-8 in book: ${path}" },
+    }
+    let id_s: str = ""
+    std.text.push_i64(mut id_s, id)
+    let attr = if author.is_empty() { "Project Gutenberg #${id_s}" } else { author }
+    LoadedText { title, ref_key: id_s, text: gutenberg_body(raw), author: .Some(attr) }
+}
+
+priv fn read_one_source(
+    mut lib: Library,
+    source: SourceName,
+    ref_key: str,
+    section: u64,
+) -> ReadResult needs { std.sys.Fs } fails { LibraryError } {
+    if !lib.installed(source) {
+        fail LibraryError.NotFound { msg: "source not installed: ${source.as_str()}" }
+    }
+    let loaded = with_source_db(mut lib, source) { mut db =>
+        match source {
+            .Gutenberg => load_gutenberg_text(mut db, ref_key)?,
+            _ => load_wiki_text(mut db, source, ref_key)?,
+        }
+    }?
+    bounded_text(source, loaded.title, loaded.ref_key, loaded.text, section)
+}
+
+/// Reads one `READ_CHUNK`-character section of an article or book.
+pub fn Library.read(
+    mut lib: Library,
+    source: SourceChoice,
+    ref_key: str,
+    section: u64,
+) -> ReadResult needs { std.sys.Fs } fails { LibraryError } {
+    let names = choice_sources(source)
+    for name in names {
+        if !lib.installed(name) { continue }
+        let res = try read_one_source(mut lib, name, ref_key, section)
+        if res is .Err(.NotFound { .. }) { continue }
+        return res?
+    }
+    fail LibraryError.NotFound { msg: "library text not found: ${ref_key}" }
+}
+
+priv fn count_source_rows(mut db: bsqlite.Database, source: SourceName) -> u64 needs { std.sys.Fs } fails { LibraryError } {
+    let table = match source {
+        .Gutenberg => "books",
+        _ => "pages",
+    }
+    let rows = lib_query(mut db, "SELECT count(*) FROM ${table}")?
+    if rows.is_empty() { return 0u64 }
+    let n = lib_col_i64(rows.rows[0], 0u64)
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+/// Lists up to `limit` (clamped 1..=200) entries from one specific source.
+pub fn Library.list_source(
+    mut lib: Library,
+    source: SourceName,
+    limit: u64,
+) -> ListResult needs { std.sys.Fs } fails { LibraryError } {
+    let capped = if limit < 1u64 { 1u64 } else if limit > 200u64 { 200u64 } else { limit }
+    if !lib.installed(source) {
+        return ListResult { source: source.as_str(), available: false, total: 0u64, items: [] }
+    }
+    with_source_db(mut lib, source) { mut db =>
+        let total = count_source_rows(mut db, source)?
+        let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(capped.to_i64())]
+        match source {
+            .Gutenberg => {
+                let rows = lib_query_params(mut db, "SELECT id, title, author FROM books ORDER BY title LIMIT ?", p.view_of())?
+                let items: Vec<ListItem> = Vec.with_capacity(rows.len())
+                for row in rows.rows {
+                    let id_s: str = ""
+                    std.text.push_i64(mut id_s, lib_col_i64(row, 0u64))
+                    items.push(ListItem {
+                        ref_key: id_s,
+                        title: lib_col_str(row, 1u64),
+                        author: .Some(lib_col_str(row, 2u64)),
+                    })
+                }
+                ListResult { source: "gutenberg", available: true, total, items }
+            }
+            _ => {
+                let rows = lib_query_params(mut db, "SELECT title FROM pages ORDER BY title LIMIT ?", p.view_of())?
+                let items: Vec<ListItem> = Vec.with_capacity(rows.len())
+                for row in rows.rows {
+                    let t = lib_col_str(row, 0u64)
+                    items.push(ListItem { ref_key: t.clone(), title: t, author: .None })
+                }
+                ListResult { source: source.as_str(), available: true, total, items }
+            }
+        }
+    }?
+}
+
+/// Lists entries from the selected source (1 result) or all three sources when `SourceChoice.Auto`.
+pub fn Library.list(
+    mut lib: Library,
+    source: SourceChoice,
+    limit: u64,
+) -> Vec<ListResult> needs { std.sys.Fs } fails { LibraryError } {
+    let names = choice_sources(source)
+    let out: Vec<ListResult> = Vec.with_capacity(names.len())
+    for name in names {
+        out.push(lib.list_source(name, limit)?)
+    }
+    out
+}
+
+priv fn get_bounds(mut lib: Library, source: SourceName) -> Option<IdBounds> needs { std.sys.Fs } fails { LibraryError } {
+    let cached = match source {
+        .Simple => lib.simple_bounds,
+        .Enwiki => lib.enwiki_bounds,
+        .Gutenberg => lib.gutenberg_bounds,
+    }
+    if cached is .Some { return cached }
+    let table = match source {
+        .Gutenberg => "books",
+        _ => "pages",
+    }
+    let found = with_source_db(mut lib, source) { mut db =>
+        let rows = lib_query(mut db, "SELECT min(id), max(id) FROM ${table}")?
+        if rows.is_empty() { return Option<IdBounds>.None }
+        let r = rows.rows[0]
+        if r.vals.len() < 2u64 || r.vals[0] is .Null || r.vals[1] is .Null {
+            return Option<IdBounds>.None
+        }
+        Option<IdBounds>.Some(IdBounds { min: lib_col_i64(r, 0u64), max: lib_col_i64(r, 1u64) })
+    }?
+    match source {
+        .Simple => lib.simple_bounds = found,
+        .Enwiki => lib.enwiki_bounds = found,
+        .Gutenberg => lib.gutenberg_bounds = found,
+    }
+    found
+}
+
+@overflow(wrap)
+priv fn splitmix64(mut state: u64) -> u64 {
+    state = state + 0x9e3779b97f4a7c15u64
+    let z = state
+    z = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+priv fn pick_in_range(mut rng: u64, lo: i64, hi: i64) -> i64 {
+    if hi <= lo { return lo }
+    let span = (hi - lo).to_u64() + 1u64
+    let r = splitmix64(mut rng) % span
+    lo + r.to_i64()
+}
+
+/// Picks a random substantive article or book using a deterministic PRNG seed,
+/// optionally filtered to a `topic`.
+pub fn Library.random_with(
+    mut lib: Library,
+    source: SourceChoice,
+    topic: Option<str>,
+    seed: u64,
+) -> RandomResult needs { std.sys.Fs } fails { LibraryError } {
+    let rng = if seed == 0u64 { 0x243f6a8885a308d3u64 } else { seed }
+    if topic is .Some(raw_topic) {
+        let t = raw_topic.trim()
+        if !t.is_empty() {
+            let found = lib.search(t, source, 24u64)?
+            let pool: Vec<Hit> = []
+            for h in found.hits {
+                if !is_low_quality_title(h.title) {
+                    pool.push(h.clone())
+                }
+            }
+            if pool.is_empty() {
+                for h in found.hits {
+                    pool.push(h.clone())
+                }
+            }
+            if pool.is_empty() {
+                fail LibraryError.NotFound { msg: "no library entries found for topic: ${t}" }
+            }
+            let idx = splitmix64(mut rng) % pool.len()
+            let picked = pool[idx]
+            let src = SourceName.from_str(picked.source) ?? SourceName.Simple
+            let loaded = read_one_source(mut lib, src, picked.ref_key, 0u64)?
+            return RandomResult {
+                source: picked.source,
+                title: loaded.title,
+                ref_key: loaded.ref_key,
+                author: .None,
+                snippet: picked.snippet,
+                text: truncate_chars(loaded.text, RANDOM_TEXT_MAX),
+            }
+        }
+    }
+
+    let chosen: Option<SourceName> = .None
+    for name in choice_sources(source) {
+        if lib.installed(name) {
+            chosen = .Some(name)
+            break
+        }
+    }
+    let .Some(src) = chosen else {
+        fail LibraryError.NotFound { msg: "no library packs installed" }
+    }
+    let .Some(bounds) = get_bounds(mut lib, src)? else {
+        fail LibraryError.NotFound { msg: "${src.as_str()} library is empty" }
+    }
+
+    if src is .Gutenberg {
+        let probe = pick_in_range(mut rng, bounds.min, bounds.max)
+        let loaded = with_source_db(mut lib, .Gutenberg) { mut db =>
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(probe)]
+            let rows = lib_query_params(mut db, "SELECT id FROM books WHERE id >= ? ORDER BY id LIMIT 1", p.view_of())?
+            let book_id = if !rows.is_empty() {
+                lib_col_i64(rows.rows[0], 0u64)
+            } else {
+                let first = lib_query(mut db, "SELECT id FROM books ORDER BY id LIMIT 1")?
+                if first.is_empty() { fail LibraryError.NotFound { msg: "gutenberg library is empty" } }
+                lib_col_i64(first.rows[0], 0u64)
+            }
+            let id_s: str = ""
+            std.text.push_i64(mut id_s, book_id)
+            load_gutenberg_text(mut db, id_s)?
+        }?
+        let empty_words: Vec<str> = []
+        return RandomResult {
+            source: "gutenberg",
+            title: loaded.title,
+            ref_key: loaded.ref_key,
+            author: loaded.author,
+            snippet: preview_text(loaded.text, empty_words.view_of()),
+            text: truncate_chars(loaded.text, RANDOM_TEXT_MAX),
+        }
+    }
+
+    let (title, body) = with_source_db(mut lib, src) { mut db =>
+        let found_row: Option<(str, str)> = .None
+        for _attempt in 0..4u64 {
+            let probe = pick_in_range(mut rng, bounds.min, bounds.max)
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(probe)]
+            let rows = lib_query_params(
+                mut db,
+                "SELECT title, text FROM pages WHERE id >= ? AND length(text) >= 400 AND title NOT LIKE '%(disambiguation)' AND title NOT LIKE 'List of %' ORDER BY id LIMIT 1",
+                p.view_of(),
+            )?
+            if !rows.is_empty() {
+                found_row = .Some((lib_col_str(rows.rows[0], 0u64), lib_col_str(rows.rows[0], 1u64)))
+                break
+            }
+        }
+        if found_row is .None {
+            let probe = pick_in_range(mut rng, bounds.min, bounds.max)
+            let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(probe)]
+            let rows = lib_query_params(mut db, "SELECT title, text FROM pages WHERE id >= ? ORDER BY id LIMIT 1", p.view_of())?
+            if !rows.is_empty() {
+                found_row = .Some((lib_col_str(rows.rows[0], 0u64), lib_col_str(rows.rows[0], 1u64)))
+            } else {
+                let p2: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(bounds.min)]
+                let rows2 = lib_query_params(mut db, "SELECT title, text FROM pages WHERE id >= ? ORDER BY id LIMIT 1", p2.view_of())?
+                if !rows2.is_empty() {
+                    found_row = .Some((lib_col_str(rows2.rows[0], 0u64), lib_col_str(rows2.rows[0], 1u64)))
+                }
+            }
+        }
+        let .Some(pair) = found_row else {
+            fail LibraryError.NotFound { msg: "${src.as_str()} library is empty" }
+        }
+        pair
+    }?
+    let empty_words: Vec<str> = []
+    RandomResult {
+        source: src.as_str(),
+        title: title.clone(),
+        ref_key: title,
+        author: .None,
+        snippet: preview_text(body, empty_words.view_of()),
+        text: truncate_chars(body, RANDOM_TEXT_MAX),
+    }
+}
+
+/// Picks a random substantive article or book using the wall clock as seed.
+pub fn Library.random(mut lib: Library, source: SourceChoice) -> RandomResult needs { std.sys.Fs, std.sys.Clock } fails { LibraryError } {
+    let seed = std.time.wall_ns().to_u64()
+    lib.random_with(source, .None, seed)?
+}
+
+priv fn stats_one(mut lib: Library, source: SourceName) -> SourceStats needs { std.sys.Fs } fails { LibraryError } {
+    if !lib.installed(source) {
+        return SourceStats { source: source.as_str(), available: false, total: 0u64, built_at: .None }
+    }
+    with_source_db(mut lib, source) { mut db =>
+        let total = count_source_rows(mut db, source)?
+        let built_at: Option<str> = match (try db.query("SELECT value FROM meta WHERE key = 'built_at'")) {
+            .Ok(rows) => if rows.is_empty() { .None } else { .Some(lib_col_str(rows.rows[0], 0u64)) },
+            .Err(_) => .None,
+        }
+        SourceStats { source: source.as_str(), available: true, total, built_at }
+    }?
+}
+
+/// Returns installation status, row counts, and build timestamps for all three packs.
+pub fn Library.stats(mut lib: Library) -> LibraryStats needs { std.sys.Fs } fails { LibraryError } {
+    LibraryStats {
+        simple: stats_one(mut lib, .Simple)?,
+        enwiki: stats_one(mut lib, .Enwiki)?,
+        gutenberg: stats_one(mut lib, .Gutenberg)?,
+    }
+}
