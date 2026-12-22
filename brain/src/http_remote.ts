@@ -5,7 +5,7 @@ import { open, type FileHandle } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { LarkDb } from "./db.ts";
+import { VersionConflictError, type LarkDb } from "./db.ts";
 import type { RemoteSnapshot, Router } from "./router.ts";
 import { CAPTURE_PAGE_SECONDS, type CaptureStore } from "./capture.ts";
 import {
@@ -533,25 +533,67 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
     },
     {
       match: (name, method) => name === "memories" && method === "POST",
-      handle: async ({ req, res, companionId }) => {
+      handle: async ({ req, res, scope, companionId }) => {
         const body = await readJson(req);
         const rawScope = optionalText(body.scope, "scope", 64)?.trim() || `companion:${companionId}`;
-        const resolvedScope = rawScope === "companion" ? `companion:${companionId}` : rawScope;
+        const lowerScope = rawScope.toLowerCase();
+        const resolvedScope =
+          lowerScope === "shared" || lowerScope === "family" || lowerScope === "household"
+            ? "shared"
+            : lowerScope === "companion" || lowerScope === "mine"
+              ? `companion:${companionId}`
+              : rawScope;
         if (resolvedScope !== "shared" && resolvedScope !== `companion:${companionId}`) {
           throw fail(403, "Memory scope out of bounds");
         }
         const key = requiredText(body.key, "key", 128, "Key is required");
         if (body.value === undefined) throw fail(400, "value is required");
-        if (JSON.stringify(body.value).length > 4096) throw fail(400, "value is too large");
+        if (Buffer.byteLength(JSON.stringify(body.value), "utf8") > 16_384) throw fail(400, "value is too large");
+        const op = optionalText(body.op, "op", 16)?.trim().toLowerCase() || "set";
+        if (op !== "set" && op !== "append" && op !== "remove") throw fail(400, "Unknown memory op");
         const expectedVersion = body.expected_version === undefined ? undefined : integer(body.expected_version, "expected_version");
-        const saved = db.putMemory({
-          scope: resolvedScope,
-          key,
-          value: body.value,
-          ...(expectedVersion === undefined ? {} : { expectedVersion }),
-        });
-        router.notify();
-        sendJson(res, 200, { ok: true, message: "Memory saved.", memory: saved, state: buildSnapshot(companionId) });
+        const updatedBy = scope.contactName.trim() || scope.contact;
+        try {
+          if (op === "remove") {
+            const result = db.removeMemoryItem({
+              scope: resolvedScope,
+              key,
+              value: body.value,
+              updatedBy,
+              ...(expectedVersion === undefined ? {} : { expectedVersion }),
+            });
+            router.notify();
+            sendJson(res, 200, {
+              ok: true,
+              message: result.removed > 0 ? "Item removed." : "Item not found.",
+              removed: result.removed,
+              ...(result.row === undefined ? {} : { memory: result.row }),
+              state: buildSnapshot(companionId),
+            });
+            return;
+          }
+          const saved = op === "append"
+            ? db.appendMemory({
+                scope: resolvedScope,
+                key,
+                value: body.value,
+                updatedBy,
+                maxBytes: 16_384,
+                ...(expectedVersion === undefined ? {} : { expectedVersion }),
+              })
+            : db.putMemory({
+                scope: resolvedScope,
+                key,
+                value: body.value,
+                updatedBy,
+                ...(expectedVersion === undefined ? {} : { expectedVersion }),
+              });
+          router.notify();
+          sendJson(res, 200, { ok: true, message: "Memory saved.", memory: saved, state: buildSnapshot(companionId) });
+        } catch (error) {
+          if (error instanceof VersionConflictError) throw fail(409, errMessage(error));
+          throw fail(400, errMessage(error));
+        }
       },
     },
     {
@@ -562,7 +604,13 @@ export function createRemoteRoutes(options: RemoteRoutesOptions): {
         if (slash <= 0 || slash === rest.length - 1) throw fail(400, "Expected scope and key");
         const rawScope = decodeParam(rest.slice(0, slash));
         const key = decodeParam(rest.slice(slash + 1));
-        const resolvedScope = rawScope === "companion" ? `companion:${companionId}` : rawScope;
+        const lowerScope = rawScope.toLowerCase();
+        const resolvedScope =
+          lowerScope === "shared" || lowerScope === "family" || lowerScope === "household"
+            ? "shared"
+            : lowerScope === "companion" || lowerScope === "mine"
+              ? `companion:${companionId}`
+              : rawScope;
         if (resolvedScope !== "shared" && resolvedScope !== `companion:${companionId}`) {
           throw fail(403, "Memory scope out of bounds");
         }

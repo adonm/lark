@@ -196,6 +196,7 @@ export interface BrainOptions {
   terminalForCompanion?: (companionId: string) => string | undefined;
   setVolume?: (terminalId: string, volume: number) => void;
   refreshCompanion?: (companionId: string) => Promise<void>;
+  onMemoryChange?: () => void;
   requestPortrait?: (companionId: string, spec: PortraitSpec) => Promise<void> | void;
   /** Diagnostic lines; defaults to silence. */
   onLog?: (line: string) => void;
@@ -482,6 +483,7 @@ export class Brain {
         ...(options.terminalForCompanion === undefined ? {} : { terminalForCompanion: options.terminalForCompanion }),
         ...(options.setVolume === undefined ? {} : { setVolume: options.setVolume }),
         ...(options.refreshCompanion === undefined ? {} : { refreshCompanion: options.refreshCompanion }),
+        ...(options.onMemoryChange === undefined ? {} : { onMemoryChange: options.onMemoryChange }),
         ...(options.requestPortrait === undefined ? {} : { requestPortrait: options.requestPortrait }),
       }),
       contextPlugin,

@@ -234,6 +234,22 @@ export interface LedOps {
   ): Promise<object> | object;
 }
 
+const SHARED_SCOPE_ALIASES = new Set(["shared", "family", "household", "house", "all", "board"]);
+const PERSONAL_SCOPE_ALIASES = new Set(["", "mine", "self", "personal", "companion", "private"]);
+const MAX_MEMORY_BYTES = 16_384;
+
+/** Normalize a memory scope to either `"shared"` (family board) or `"companion:<id>"`. */
+export function resolveMemoryScope(raw: string | undefined, companionId: string): string {
+  const id = companionId.toLowerCase();
+  if (raw === undefined) return `companion:${id}`;
+  const normalized = raw.trim().toLowerCase();
+  if (SHARED_SCOPE_ALIASES.has(normalized)) return "shared";
+  if (PERSONAL_SCOPE_ALIASES.has(normalized) || normalized === id || normalized === `companion:${id}`) {
+    return `companion:${id}`;
+  }
+  throw new ToolInputError(`memory.scope must be "shared" (family board) or "mine" (got ${JSON.stringify(raw)})`);
+}
+
 export interface ToolDeps {
   db: LarkDb;
   library?: Library;
@@ -249,6 +265,7 @@ export interface ToolDeps {
   terminalForCompanion?: (companionId: string) => string | undefined;
   setVolume?: (terminalId: string, volume: number) => void;
   refreshCompanion?: (companionId: string) => Promise<void>;
+  onMemoryChange?: () => void;
   requestPortrait?: (companionId: string, spec: PortraitSpec) => Promise<void> | void;
   /** Injectable clock so state reads stay deterministic in tests. */
   now?: () => number;
@@ -330,19 +347,25 @@ const STATE_INPUT = obj({
   }).optional(),
   channel: str({ max: 64 }).optional(),
   sender: str({ max: 128 }).optional(),
+  memory_query: str({ max: 200 }).optional(),
+  memory_scope: oneOf(["all", "shared", "mine"]).optional(),
 });
 
 function stateTool(deps: ToolDeps): NativeTool {
   return defineTool(
     "state",
-    "Read companion, terminal, message, memory, and timer state. Message pages use a (before_ts, before_id) cursor.",
+    "Read companion, terminal, message, memory (shared family board + personal), and timer state. Pass memory_query to search memories.",
     STATE_INPUT,
     (args, context) => {
       const companionId = args.companion_id === undefined
         ? deps.companionFor(context.sessionID)
         : args.companion_id.toLowerCase();
       if (companionId === undefined) throw new ToolInputError("companion_id is required");
-      const include = args.include ?? ["me", "messages", "memory", "timers"];
+      const include = args.include ?? (
+        args.memory_query !== undefined || args.memory_scope !== undefined
+          ? ["memory"]
+          : ["me", "messages", "memory", "timers"]
+      );
       const nowDate = new Date((deps.now ?? (() => Date.now()))());
       const clock = clockParts(nowDate.getTime());
       const out: Record<string, unknown> = {
@@ -401,11 +424,18 @@ function stateTool(deps: ToolDeps): NativeTool {
           out.messages_next_cursor = { before_ts: page.nextCursor.beforeTs, before_id: page.nextCursor.beforeId };
         }
       }
-      if (include.includes("memory")) {
-        out.memory = [
-          ...deps.db.listMemory("shared"),
-          ...deps.db.listMemory(`companion:${companionId}`),
-        ];
+      if (include.includes("memory") || args.memory_query !== undefined || args.memory_scope !== undefined) {
+        const scopes =
+          args.memory_scope === "shared"
+            ? ["shared"]
+            : args.memory_scope === "mine"
+              ? [`companion:${companionId}`]
+              : ["shared", `companion:${companionId}`];
+        if (args.memory_query !== undefined && args.memory_query.trim() !== "") {
+          out.memory = deps.db.searchMemory(scopes, args.memory_query);
+        } else {
+          out.memory = scopes.flatMap((scope) => deps.db.listMemory(scope));
+        }
       }
       if (include.includes("timers")) {
         out.timers = deps.timers?.list(companionId) ?? deps.db.listTimers(companionId).map((row) => timerStateFromRow(row, nowDate));
@@ -448,9 +478,9 @@ const PATCH_INPUT = obj({
     configured: bool().optional(),
   }).optional(),
   memory: obj({
-    op: oneOf(["set", "delete"]).optional(),
-    scope: str({ max: 64 }),
-    key: str({ max: 128 }),
+    op: oneOf(["set", "append", "remove", "delete"]).optional(),
+    scope: str({ max: 64 }).optional(),
+    key: str({ min: 1, max: 128 }),
     value: json().optional(),
     expected_version: int({ min: 0 }).optional(),
   }).optional(),
@@ -564,20 +594,61 @@ function patchTool(deps: ToolDeps): NativeTool {
         }
 
         if (args.memory !== undefined) {
-          const { scope, key } = args.memory;
-          if (args.memory.op === "delete") {
+          const scope = resolveMemoryScope(args.memory.scope, companionId);
+          const key = args.memory.key.trim();
+          if (key === "") throw new ToolInputError("memory.key cannot be empty");
+          const op = args.memory.op ?? "set";
+          const callerId = deps.companionFor(context.sessionID) ?? companionId;
+          const updatedBy = deps.db.getCompanion(callerId)?.name.trim() || callerId;
+          const now = (deps.now ?? (() => Date.now()))();
+          if (op === "delete") {
             deps.db.deleteMemory(scope, key);
             out.memory = { scope, key, deleted: true };
+          } else if (op === "append") {
+            if (args.memory.value === undefined) throw new ToolInputError("memory.value is required for append");
+            try {
+              out.memory = deps.db.appendMemory({
+                scope,
+                key,
+                value: args.memory.value,
+                updatedAt: now,
+                updatedBy,
+                maxBytes: MAX_MEMORY_BYTES,
+                ...(args.memory.expected_version === undefined ? {} : { expectedVersion: args.memory.expected_version }),
+              });
+            } catch (error) {
+              if (error instanceof Error && error.message.includes("exceeds")) {
+                throw new ToolInputError(error.message);
+              }
+              throw error;
+            }
+          } else if (op === "remove") {
+            if (args.memory.value === undefined) throw new ToolInputError("memory.value is required for remove");
+            const res = deps.db.removeMemoryItem({
+              scope,
+              key,
+              value: args.memory.value,
+              updatedAt: now,
+              updatedBy,
+              ...(args.memory.expected_version === undefined ? {} : { expectedVersion: args.memory.expected_version }),
+            });
+            out.memory = { scope, key, removed: res.removed, ...(res.row === undefined ? { deleted: true } : { entry: res.row }) };
           } else {
             if (args.memory.value === undefined) throw new ToolInputError("memory.value is required for set");
+            if (Buffer.byteLength(JSON.stringify(args.memory.value), "utf8") > MAX_MEMORY_BYTES) {
+              throw new ToolInputError(`memory.value exceeds ${MAX_MEMORY_BYTES} bytes`);
+            }
             const saved = deps.db.putMemory({
               scope,
               key,
               value: args.memory.value,
+              updatedAt: now,
+              updatedBy,
               ...(args.memory.expected_version === undefined ? {} : { expectedVersion: args.memory.expected_version }),
             });
             out.memory = saved;
           }
+          deps.onMemoryChange?.();
         }
 
         if (args.terminal !== undefined) {

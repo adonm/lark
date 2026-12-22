@@ -324,3 +324,53 @@ test("remote API enforces CSRF header auth and JSON Content-Type, and model edit
     unsub();
   }
 });
+
+test("remote memories API stamps updated_by, supports append/remove, and enforces optimistic versions", async (t) => {
+  const s = await server();
+  t.after(async () => {
+    s.timers.stop();
+    await s.http.close();
+  });
+  const headers = { "x-lark-remote-token": s.token, "content-type": "application/json" };
+
+  const append1 = await fetch(`${s.base}/remote/api/memories`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ scope: "family", op: "append", key: "groceries", value: "milk" }),
+  });
+  assert.equal(append1.status, 200);
+  const body1 = (await append1.json()) as {
+    memory: { scope: string; value: unknown; version: number; updatedBy: string };
+    state: { memories: Array<{ scope: string; key: string; updated_by?: string }> };
+  };
+  assert.equal(body1.memory.scope, "shared");
+  assert.deepEqual(body1.memory.value, ["milk"]);
+  assert.equal(body1.memory.updatedBy, "Sam");
+  assert.equal(body1.state.memories.find((m) => m.key === "groceries")?.updated_by, "Sam");
+
+  const append2 = await fetch(`${s.base}/remote/api/memories`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ scope: "shared", op: "append", key: "groceries", value: "eggs", expected_version: 1 }),
+  });
+  assert.equal(append2.status, 200);
+
+  // Stale version returns 409 Conflict.
+  const stale = await fetch(`${s.base}/remote/api/memories`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ scope: "shared", op: "append", key: "groceries", value: "bread", expected_version: 1 }),
+  });
+  assert.equal(stale.status, 409);
+
+  // Remove item updates list and returns removed: 1.
+  const rm = await fetch(`${s.base}/remote/api/memories`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ scope: "shared", op: "remove", key: "groceries", value: "MILK" }),
+  });
+  assert.equal(rm.status, 200);
+  const rmBody = (await rm.json()) as { removed: number; memory: { value: unknown } };
+  assert.equal(rmBody.removed, 1);
+  assert.deepEqual(rmBody.memory.value, ["eggs"]);
+});

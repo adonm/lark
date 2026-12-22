@@ -371,6 +371,50 @@ test("Memories tab lists, adds, edits, and deletes memories", async () => {
   } finally { await p.close(); }
 });
 
+test("Memories tab filters by scope/search, displays updated_by, and focuses invalid inputs", async () => {
+  const p = await open();
+  try {
+    p.deliver(stateUpdate({
+      memories: [
+        { scope: "shared", key: "groceries", value: ["oat milk", "eggs"], version: 2, updated_at: 1760000002000, updated_by: "Mint" },
+        { scope: "companion:greg", key: "favorite_tea", value: "earl grey", version: 1, updated_at: 1760000001000, updated_by: "Greg" },
+      ],
+    }));
+    await p.tab("memories");
+    await p.page.waitForFunction(() => document.querySelector("#memory-list")?.textContent?.includes("Saved by Mint"));
+    const rowsLoc = p.page.locator("#memory-list li.memory-row");
+    assert.equal(await rowsLoc.count(), 2);
+    assert.match(await rowsLoc.nth(0).innerText(), /Saved by Mint/);
+    assert.match(await rowsLoc.nth(0).innerText(), /oat milk/);
+
+    // Scope pills filter Shared vs Companion.
+    await p.page.click('.memory-filter-bar .pill-btn[data-value="shared"]');
+    assert.equal(await rowsLoc.count(), 1);
+    assert.match(await rowsLoc.nth(0).innerText(), /groceries/);
+
+    await p.page.click('.memory-filter-bar .pill-btn[data-value="companion"]');
+    assert.equal(await rowsLoc.count(), 1);
+    assert.match(await rowsLoc.nth(0).innerText(), /favorite_tea/);
+
+    await p.page.click('.memory-filter-bar .pill-btn[data-value="all"]');
+    assert.equal(await rowsLoc.count(), 2);
+
+    // Search input filters by attribution/value inside <search>.
+    await p.page.fill("#memory-filter", "mint eggs");
+    assert.equal(await rowsLoc.count(), 1);
+    assert.match(await rowsLoc.nth(0).innerText(), /groceries/);
+    await p.page.fill("#memory-filter", "");
+    assert.equal(await rowsLoc.count(), 2);
+
+    // Submitting empty form marks invalid field and moves focus to #memory-key; typing clears aria-invalid.
+    await p.page.click(".memory-save");
+    assert.equal(await p.page.getAttribute("#memory-key", "aria-invalid"), "true");
+    assert.equal(await p.page.evaluate(() => document.activeElement?.id), "memory-key");
+    await p.page.fill("#memory-key", "bins");
+    assert.equal(await p.page.getAttribute("#memory-key", "aria-invalid"), null);
+  } finally { await p.close(); }
+});
+
 test("History lists rows, pages, filters, and searches", async () => {
   const p = await open();
   try {

@@ -460,12 +460,29 @@ export async function renderVoice(ctx: UiContext, state: TerminalState): Promise
   });
 }
 
+function formatMemoryPreview(value: unknown): string {
+  if (typeof value === "string") return value.slice(0, 80);
+  if (Array.isArray(value)) {
+    const joined = value.map((item) => (typeof item === "string" ? item : JSON.stringify(item))).join(", ");
+    return joined.slice(0, 80);
+  }
+  return JSON.stringify(value).slice(0, 80);
+}
+
+function formatMemoryDetail(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => `- ${typeof item === "string" ? item : JSON.stringify(item)}`).join("\n");
+  }
+  return JSON.stringify(value, null, 2);
+}
+
 function memories(ctx: UiContext, companionId: string): ScreenItem[] {
   const rows = [...ctx.db.listMemory("shared"), ...ctx.db.listMemory(`companion:${companionId}`)];
   return rows.slice(0, 24).map((row) => ({
     id: `memory-${row.scope}-${row.key}`,
-    label: row.key,
-    detail: typeof row.value === "string" ? row.value.slice(0, 80) : JSON.stringify(row.value).slice(0, 80),
+    label: row.scope === "shared" ? `Family: ${row.key}` : row.key,
+    detail: formatMemoryPreview(row.value),
     icon: "memories",
   }));
 }
@@ -532,8 +549,9 @@ export async function renderDetail(
       (memory) => `memory-${memory.scope}-${memory.key}` === id,
     );
     if (row !== undefined) {
-      title = row.key;
-      text = typeof row.value === "string" ? row.value : JSON.stringify(row.value, null, 2);
+      title = row.scope === "shared" ? `Family: ${row.key}` : row.key;
+      const attribution = row.updatedBy === "" ? "" : `Saved by ${row.updatedBy}\n\n`;
+      text = `${attribution}${formatMemoryDetail(row.value)}`;
     }
   }
   ctx.edge.render(state.id, {

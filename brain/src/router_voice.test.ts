@@ -642,3 +642,30 @@ test("history rows record assistant reply strictly after user message even on a 
   assert.equal(msgs.at(-1)?.role, "assistant");
   assert.ok((msgs.at(-1)?.tsMs ?? 0) > (msgs.at(-2)?.tsMs ?? 0));
 });
+
+test("turn prompt footer indexes active family and personal memory keys without dumping values", () => {
+  const h = harness();
+  const companion = h.db.getCompanion("greg");
+  assert.ok(companion !== undefined);
+
+  // Empty DB omits family: and mem: completely.
+  const emptyFooter = formatTurnPrompt(h.ctx, { text: "hi", companion, state: h.state });
+  assert.doesNotMatch(emptyFooter, /family:/);
+  assert.doesNotMatch(emptyFooter, /mem:/);
+
+  h.db.putMemory({ scope: "shared", key: "groceries", value: ["milk", "eggs"], updatedBy: "Mint" });
+  h.db.putMemory({ scope: "shared", key: "wifi_guest", value: "sunflower", updatedBy: "Sam" });
+  h.db.putMemory({ scope: "companion:greg", key: "favorite_tea", value: "earl grey", updatedBy: "Greg" });
+
+  const footer = formatTurnPrompt(h.ctx, { text: "what is on the grocery list", companion, state: h.state });
+  assert.match(footer, /family: groceries, wifi_guest/);
+  assert.match(footer, /mem: favorite_tea/);
+  assert.doesNotMatch(footer, /sunflower|earl grey/, "values must stay out of the compact index");
+
+  // Long family list caps at 12 keys with +N more.
+  for (let i = 1; i <= 12; i++) {
+    h.db.putMemory({ scope: "shared", key: `z_note_${String(i).padStart(2, "0")}`, value: i });
+  }
+  const capped = formatTurnPrompt(h.ctx, { text: "hi", companion, state: h.state });
+  assert.match(capped, /family: .*\+2 more/);
+});

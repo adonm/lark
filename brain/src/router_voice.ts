@@ -238,6 +238,13 @@ export interface TurnPrompt {
   replyTo?: string;
 }
 
+function memoryIndexSummary(rows: readonly { key: string }[], limit: number): string | undefined {
+  if (rows.length === 0) return undefined;
+  const shown = rows.slice(0, limit).map((row) => stateValue(row.key));
+  const more = rows.length > limit ? ` +${rows.length - limit} more` : "";
+  return `${shown.join(", ")}${more}`;
+}
+
 /** The live `[state: ...]` prompt footer for a companion and optional terminal. */
 export function formatStateFooter(
   ctx: Pick<VoiceContext, "db" | "now">,
@@ -255,6 +262,10 @@ export function formatStateFooter(
   if (!companion.configured) parts.push("setup: pending");
   parts.push(...terminalSummaryParts(ctx, state));
   parts.push(`timers: ${timerSummary(ctx, companion.id)}`);
+  const familyKeys = memoryIndexSummary(ctx.db.listMemory("shared"), 12);
+  if (familyKeys !== undefined) parts.push(`family: ${familyKeys}`);
+  const personalKeys = memoryIndexSummary(ctx.db.listMemory(`companion:${companion.id}`), 8);
+  if (personalKeys !== undefined) parts.push(`mem: ${personalKeys}`);
   return `[state: ${parts.join(" · ")}]`;
 }
 

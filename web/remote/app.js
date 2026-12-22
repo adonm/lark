@@ -121,6 +121,8 @@
   /** @type {RemoteState} */
   let state = emptyState();
   let intercomTarget = "";
+  /** @type {{ scope: "all" | "shared" | "companion", q: string }} */
+  let memFilter = { scope: "all", q: "" };
   /** @type {HistoryBox} */
   let hist = { loaded: false, loading: false, channel: "all", q: "", items: [], has_more: false, next_cursor: null, seq: 0 };
   /** @type {CaptureBox} */
@@ -223,7 +225,24 @@
   /** @param {unknown} value */
   function fmtMemoryValue(value) {
     if (typeof value === "string") return value;
+    if (Array.isArray(value) && value.every((item) => typeof item === "string" || typeof item === "number" || typeof item === "boolean")) {
+      return value.map((item) => `• ${String(item)}`).join("\n");
+    }
     try { return JSON.stringify(value); } catch { return String(value); }
+  }
+
+  /** @param {unknown} value */
+  function fmtMemoryEditable(value) {
+    if (typeof value === "string") return value;
+    try { return JSON.stringify(value); } catch { return String(value); }
+  }
+
+  /** @param {string} raw */
+  function parseMemoryInput(raw) {
+    if ((raw.startsWith("[") && raw.endsWith("]")) || (raw.startsWith("{") && raw.endsWith("}"))) {
+      try { return JSON.parse(raw); } catch { return raw; }
+    }
+    return raw;
   }
 
   /** @param {string} extraClass */
@@ -870,7 +889,7 @@
         id: "memory-key",
         name: "key",
         type: "text",
-        placeholder: "favorite_color",
+        placeholder: "groceries, wifi_guest…",
         autocomplete: "off",
         autocorrect: "off",
         autocapitalize: "none",
@@ -881,8 +900,14 @@
         id: "memory-value",
         name: "value",
         type: "text",
-        placeholder: "Green",
-        maxlength: 1000,
+        placeholder: "milk, eggs — or JSON list",
+        maxlength: 2000,
+      });
+      keyInput.addEventListener("input", () => {
+        if (keyInput.value.trim()) keyInput.removeAttribute("aria-invalid");
+      });
+      valInput.addEventListener("input", () => {
+        if (valInput.value.trim()) valInput.removeAttribute("aria-invalid");
       });
       const saveBtn = el("button", { type: "submit", class: "btn-compact memory-save", text: "Save memory" });
       const form = el("form", {
@@ -894,11 +919,18 @@
           const key = keyInput.value.trim();
           const rawVal = valInput.value.trim();
           if (!key || !rawVal) {
+            if (!key) keyInput.setAttribute("aria-invalid", "true");
+            else keyInput.removeAttribute("aria-invalid");
+            if (!rawVal) valInput.setAttribute("aria-invalid", "true");
+            else valInput.removeAttribute("aria-invalid");
             showBanner("Enter both a key and a value.", "error");
+            (!key ? keyInput : valInput).focus();
             return;
           }
+          keyInput.removeAttribute("aria-invalid");
+          valInput.removeAttribute("aria-invalid");
           const scope = scopeSel.value === "shared" ? "shared" : `companion:${state.companion.id || ""}`;
-          runCommand("memories", { scope, key, value: rawVal }, "Saving memory…", saveBtn, {
+          runCommand("memories", { scope, key, value: parseMemoryInput(rawVal) }, "Saving memory…", saveBtn, {
             disable: true,
             after: () => {
               keyInput.value = "";
@@ -925,24 +957,80 @@
         el("h2", { id: "memory-form-heading", class: "card-heading", text: "Save a memory" }),
         form,
       ]);
+
+      const filterPills = pillGroup("Filter memories by scope", [
+        { value: "all", label: "All" },
+        { value: "shared", label: "Shared" },
+        { value: "companion", label: "Personal" },
+      ], (val) => {
+        if (val === "all" || val === "shared" || val === "companion") {
+          memFilter.scope = val;
+          renderMemories();
+        }
+      });
+      const filterInput = el("input", {
+        id: "memory-filter",
+        name: "memory_filter",
+        type: "search",
+        placeholder: "Filter memories…",
+        autocomplete: "off",
+        autocorrect: "off",
+        autocapitalize: "none",
+        spellcheck: "false",
+        maxlength: 100,
+      });
+      filterInput.addEventListener("input", () => {
+        memFilter.q = filterInput.value.trim();
+        renderMemories();
+      });
+      const filterBar = el("search", { class: "card-box memory-filter-bar", "aria-label": "Filter saved memories" }, [
+        filterPills,
+        el("div", { class: "field-group" }, [
+          el("label", { for: "memory-filter", class: "visually-hidden", text: "Filter saved memories" }),
+          filterInput,
+        ]),
+      ]);
+
       root.append(
         card,
         el("p", { class: "section-label", text: "Saved memories" }),
+        filterBar,
         el("ul", { id: "memory-list", class: "item-list" }),
       );
       return card;
     });
 
+    const filterBar = root.querySelector("search.memory-filter-bar");
+    if (filterBar) {
+      syncPills(filterBar, memFilter.scope);
+      const personalBtn = filterBar.querySelector('.pill-btn[data-value="companion"]');
+      if (personalBtn) personalBtn.textContent = state.companion.name || "Personal";
+      const filterInput = filterBar.querySelector("#memory-filter");
+      if (filterInput instanceof HTMLInputElement && document.activeElement !== filterInput && filterInput.value !== memFilter.q) {
+        filterInput.value = memFilter.q;
+      }
+    }
+
     const list = root.querySelector("#memory-list");
     if (!list) return;
-    const keys = new Set(state.memories.map((m) => `${m.scope}/${m.key}`));
+    const tokens = memFilter.q.toLowerCase().split(/\s+/).filter(Boolean);
+    const visible = state.memories.filter((m) => {
+      if (memFilter.scope === "shared" && m.scope !== "shared") return false;
+      if (memFilter.scope === "companion" && m.scope === "shared") return false;
+      if (!tokens.length) return true;
+      const hay = `${m.key} ${fmtMemoryEditable(m.value)} ${m.updated_by || ""}`.toLowerCase();
+      return tokens.every((tok) => hay.includes(tok));
+    });
+
+    const keys = new Set(visible.map((m) => `${m.scope}/${m.key}`));
     prune(list, "li.memory-row", keys);
     list.querySelector(".empty-item")?.remove();
-    if (!state.memories.length) {
-      list.appendChild(el("li", { class: "empty-item" }, [el("p", { class: "empty", text: "No memories saved yet." })]));
+    if (!visible.length) {
+      const emptyText = state.memories.length ? "No matching memories." : "No memories saved yet.";
+      list.appendChild(el("li", { class: "empty-item" }, [el("p", { class: "empty", text: emptyText })]));
       return;
     }
-    for (const m of state.memories) {
+    for (const m of visible) {
       const rowKey = `${m.scope}/${m.key}`;
       const li = keyed(list, "li.memory-row", rowKey, () => {
         const editBtn = el("button", { type: "button", class: "btn-compact btn-ghost memory-edit", text: "Edit" });
@@ -953,16 +1041,33 @@
             el("span", { class: "scope-badge" }),
           ]),
           el("div", { class: "memory-val" }),
+          el("div", { class: "row-sub memory-meta", hidden: "" }),
           el("div", { class: "btn-row" }, [editBtn, delBtn]),
         ]);
       });
+      list.appendChild(li);
       const valText = fmtMemoryValue(m.value);
+      const editText = fmtMemoryEditable(m.value);
       const titleEl = li.querySelector(".row-title");
       if (titleEl) titleEl.textContent = m.key;
       const scopeBadge = li.querySelector(".scope-badge");
-      if (scopeBadge) scopeBadge.textContent = m.scope === "shared" ? "Shared" : (state.companion.name || "Companion");
+      if (scopeBadge) {
+        scopeBadge.textContent = m.scope === "shared" ? "Shared" : (state.companion.name || "Companion");
+        if (scopeBadge instanceof HTMLElement) scopeBadge.dataset.scope = m.scope === "shared" ? "shared" : "companion";
+      }
       const valEl = li.querySelector(".memory-val");
       if (valEl) valEl.textContent = valText;
+      const metaEl = li.querySelector(".memory-meta");
+      if (metaEl instanceof HTMLElement) {
+        const by = (m.updated_by || "").trim();
+        if (by) {
+          metaEl.textContent = `Saved by ${by}`;
+          metaEl.hidden = false;
+        } else {
+          metaEl.textContent = "";
+          metaEl.hidden = true;
+        }
+      }
 
       const editBtn = li.querySelector(".memory-edit");
       if (editBtn instanceof HTMLButtonElement) {
@@ -971,10 +1076,14 @@
           const scopeEl = editor.querySelector("#memory-scope");
           if (scopeEl instanceof HTMLSelectElement) scopeEl.value = m.scope === "shared" ? "shared" : "companion";
           const keyEl = editor.querySelector("#memory-key");
-          if (keyEl instanceof HTMLInputElement) keyEl.value = m.key;
+          if (keyEl instanceof HTMLInputElement) {
+            keyEl.value = m.key;
+            keyEl.removeAttribute("aria-invalid");
+          }
           const valInput = editor.querySelector("#memory-value");
           if (valInput instanceof HTMLInputElement) {
-            valInput.value = valText;
+            valInput.value = editText;
+            valInput.removeAttribute("aria-invalid");
             valInput.focus();
           }
         };

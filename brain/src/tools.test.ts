@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { AudioOps, DisplayOps, LedOps, NativeTool, ToolDeps } from "./tools.ts";
-import { ToolInputError, nativeTools } from "./tools.ts";
+import { ToolInputError, nativeTools, resolveMemoryScope } from "./tools.ts";
 import { LarkDb } from "./db.ts";
 import { SpeculationGate } from "./oc_plugins.ts";
 import type { Library } from "./library.ts";
@@ -381,4 +381,72 @@ test("the speculation gate classifies read-only and mutating tools", async () =>
     await pending.catch(() => undefined);
     assert.equal(outcome, entry.mutating ? "blocked" : "ran", `${entry.name} gate classification`);
   }
+});
+
+test("resolveMemoryScope normalizes family/mine aliases and rejects unknown or other-companion scopes", () => {
+  for (const alias of ["shared", "Shared", "family", "household", "house", "all", "board"]) {
+    assert.equal(resolveMemoryScope(alias, "greg"), "shared", alias);
+  }
+  for (const alias of [undefined, "", "mine", "self", "personal", "companion", "private", "greg", "companion:greg"]) {
+    assert.equal(resolveMemoryScope(alias, "greg"), "companion:greg", String(alias));
+  }
+  for (const bad of ["companion:mint", "mint", "kitchen", "public"]) {
+    assert.throws(() => resolveMemoryScope(bad, "greg"), ToolInputError, bad);
+  }
+});
+
+test("memory tools support family board append/remove/search, updatedBy stamping, and live notify", async () => {
+  let changes = 0;
+  const d = deps({
+    onMemoryChange: () => { changes++; },
+  });
+  const ctx = { sessionID: "s", signal: new AbortController().signal };
+
+  // "family" normalizes to "shared", stamps updatedBy = "Greg", and fires onMemoryChange.
+  await tool(d, "patch").execute(
+    { memory: { op: "append", scope: "family", key: "groceries", value: "oat milk" } },
+    ctx,
+  );
+  await tool(d, "patch").execute(
+    { memory: { op: "append", scope: "shared", key: "groceries", value: ["apples", "eggs"] } },
+    ctx,
+  );
+  // Default omitted scope writes to companion:greg.
+  await tool(d, "patch").execute(
+    { memory: { key: "favorite_book", value: "Frog and Toad" } },
+    ctx,
+  );
+  assert.equal(changes, 3);
+  assert.deepEqual(d.db.getMemory("shared", "groceries")?.value, ["oat milk", "apples", "eggs"]);
+  assert.equal(d.db.getMemory("shared", "groceries")?.updatedBy, "Greg");
+  assert.equal(d.db.getMemory("companion:greg", "favorite_book")?.value, "Frog and Toad");
+
+  // Search via state({ memory_query, memory_scope }) auto-includes memory.
+  const searchShared = JSON.parse(
+    (await tool(d, "state").execute({ memory_query: "oat", memory_scope: "shared" }, ctx)).content,
+  ) as { memory: Array<{ scope: string; key: string; updatedBy: string }> };
+  assert.deepEqual(
+    searchShared.memory.map((m) => ({ scope: m.scope, key: m.key, updatedBy: m.updatedBy })),
+    [{ scope: "shared", key: "groceries", updatedBy: "Greg" }],
+  );
+
+  // Scoped "mine" only returns companion:greg rows.
+  const mineOnly = JSON.parse(
+    (await tool(d, "state").execute({ memory_scope: "mine" }, ctx)).content,
+  ) as { memory: Array<{ scope: string; key: string }> };
+  assert.deepEqual(mineOnly.memory.map((m) => m.key), ["favorite_book"]);
+
+  // Remove single item from shared list.
+  const rmRes = JSON.parse(
+    (await tool(d, "patch").execute({ memory: { op: "remove", scope: "household", key: "groceries", value: "APPLES" } }, ctx)).content,
+  ) as { memory: { removed: number; entry?: { value: unknown } } };
+  assert.equal(rmRes.memory.removed, 1);
+  assert.deepEqual(rmRes.memory.entry?.value, ["oat milk", "eggs"]);
+  assert.equal(changes, 4);
+
+  // Rejects invalid scope on patch.
+  await assert.rejects(
+    tool(d, "patch").execute({ memory: { scope: "companion:mint", key: "k", value: "v" } }, ctx),
+    ToolInputError,
+  );
 });

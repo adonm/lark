@@ -150,6 +150,7 @@ export interface RemoteMemoryEntry {
   value: unknown;
   version: number;
   updated_at: number;
+  updated_by?: string;
 }
 
 export interface RemoteSnapshot {
@@ -451,6 +452,7 @@ export class Router {
       value: row.value,
       version: row.version,
       updated_at: row.updatedAt,
+      ...(row.updatedBy === "" ? {} : { updated_by: row.updatedBy }),
     }));
     return {
       companion: {

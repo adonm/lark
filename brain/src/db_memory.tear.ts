@@ -13,7 +13,9 @@ interface App {
 
 type Act =
   | { op: "put_mem"; scope: "shared" | "companion:cake"; key: "fav" | "mood"; val: string; useCurrent: boolean; stale: boolean }
-  | { op: "del_mem"; scope: "shared" | "companion:cake"; key: "fav" | "mood" }
+  | { op: "append_mem"; scope: "shared" | "companion:cake"; key: "list"; val: string; stale: boolean }
+  | { op: "remove_mem"; scope: "shared" | "companion:cake"; key: "list"; val: string; stale: boolean }
+  | { op: "del_mem"; scope: "shared" | "companion:cake"; key: "fav" | "mood" | "list" }
   | { op: "append_msg"; companion: "cake" | "greg"; channel: "in_person" | "deltachat"; peer: "" | "sam@x" | "alex@x"; sameTs: boolean }
   | { op: "seed_companion_state"; companion: "cake" | "greg"; ownerName: string }
   | { op: "delete_companion"; companion: "cake" | "greg" }
@@ -48,9 +50,48 @@ const dbHost = host<App, Act, Record<string, unknown>, Snap>({
             scope: a.scope,
             key: a.key,
             value: a.val,
+            updatedBy: a.scope === "shared" ? "Cake" : "Greg",
             ...(expectedVersion === undefined ? {} : { expectedVersion }),
           });
           return { ok: true, version: saved.version, prevVersion: cur?.version ?? 0, stale: a.stale };
+        } catch (err) {
+          return { ok: false, conflict: err instanceof VersionConflictError, stale: a.stale };
+        }
+      }
+      case "append_mem": {
+        const cur = app.db.getMemory(a.scope, a.key);
+        const expectedVersion = a.stale ? (cur?.version ?? 0) + 1 : cur?.version;
+        try {
+          const saved = app.db.appendMemory({
+            scope: a.scope,
+            key: a.key,
+            value: a.val,
+            updatedBy: "Cake",
+            ...(expectedVersion === undefined ? {} : { expectedVersion }),
+          });
+          return { ok: true, version: saved.version, prevVersion: cur?.version ?? 0, stale: a.stale };
+        } catch (err) {
+          return { ok: false, conflict: err instanceof VersionConflictError, stale: a.stale };
+        }
+      }
+      case "remove_mem": {
+        const cur = app.db.getMemory(a.scope, a.key);
+        const expectedVersion = a.stale ? (cur?.version ?? 0) + 1 : cur?.version;
+        try {
+          const res = app.db.removeMemoryItem({
+            scope: a.scope,
+            key: a.key,
+            value: a.val,
+            updatedBy: "Greg",
+            ...(expectedVersion === undefined ? {} : { expectedVersion }),
+          });
+          return {
+            ok: true,
+            removed: res.removed,
+            version: res.row?.version,
+            prevVersion: cur?.version ?? 0,
+            stale: a.stale,
+          };
         } catch (err) {
           return { ok: false, conflict: err instanceof VersionConflictError, stale: a.stale };
         }
@@ -139,8 +180,13 @@ export default test<Act, Record<string, never>, { db: typeof dbHost }>({
     return [
       choice<Act>({ op: "put_mem", scope: "shared", key: "fav", val: "fox", useCurrent: true, stale: false }, 2),
       choice<Act>({ op: "put_mem", scope: "shared", key: "fav", val: "owl", useCurrent: false, stale: true }),
+      choice<Act>({ op: "append_mem", scope: "shared", key: "list", val: "milk", stale: false }, 2),
+      choice<Act>({ op: "append_mem", scope: "shared", key: "list", val: "eggs", stale: true }),
+      choice<Act>({ op: "remove_mem", scope: "shared", key: "list", val: "MILK", stale: false }),
+      choice<Act>({ op: "remove_mem", scope: "shared", key: "list", val: "milk", stale: true }),
       choice<Act>({ op: "put_mem", scope: "companion:cake", key: "mood", val: "happy", useCurrent: false, stale: false }),
       choice<Act>({ op: "del_mem", scope: "shared", key: "fav" }),
+      choice<Act>({ op: "del_mem", scope: "shared", key: "list" }),
       choice<Act>({ op: "append_msg", companion: "cake", channel: "in_person", peer: "", sameTs: false }, 2),
       choice<Act>({ op: "append_msg", companion: "cake", channel: "in_person", peer: "", sameTs: true }),
       choice<Act>({ op: "append_msg", companion: "cake", channel: "deltachat", peer: "sam@x", sameTs: false }),
@@ -154,13 +200,22 @@ export default test<Act, Record<string, never>, { db: typeof dbHost }>({
     w.hosts.db.send(a);
   },
   reply(_w, sent, reply) {
-    if (sent.action.op === "put_mem") {
+    if (sent.action.op === "put_mem" || sent.action.op === "append_mem") {
       const r = reply as { ok?: boolean; conflict?: boolean; stale?: boolean; version?: number; prevVersion?: number };
       if (r.stale) {
         assert(r.ok === false && r.conflict === true, "stale-version-rejected", "stale expectedVersion was accepted");
       }
       if (r.ok) {
         assert((r.version ?? 0) > (r.prevVersion ?? 0), "memory-version-monotonic", "version did not increase");
+      }
+    }
+    if (sent.action.op === "remove_mem") {
+      const r = reply as { ok?: boolean; conflict?: boolean; stale?: boolean; removed?: number; version?: number; prevVersion?: number };
+      if (r.stale) {
+        assert(r.ok === false && r.conflict === true, "stale-remove-version-rejected", "stale expectedVersion on remove was accepted");
+      }
+      if (r.ok && (r.removed ?? 0) > 0 && r.version !== undefined) {
+        assert(r.version > (r.prevVersion ?? 0), "remove-version-monotonic", "remove did not increment version");
       }
     }
     if (sent.action.op === "delete_companion") {
@@ -206,5 +261,23 @@ export default test<Act, Record<string, never>, { db: typeof dbHost }>({
     }
     expect(seen.length, "cursor-pagination-exact-count").toEqual(all.length);
     expect(new Set(seen).size, "cursor-pagination-no-duplicates").toEqual(seen.length);
+    // 4. searchMemory must find every live row by key and always order shared before companion:* rows.
+    const scopes = ["shared", "companion:cake"];
+    for (const scope of scopes) {
+      for (const row of db.listMemory(scope)) {
+        const hits = db.searchMemory(scopes, row.key);
+        assert(
+          hits.some((h) => h.scope === row.scope && h.key === row.key),
+          "search-finds-stored-key",
+          `searchMemory missed ${row.scope}/${row.key}`,
+        );
+      }
+    }
+    const allHits = db.searchMemory(scopes, "");
+    let seenNonShared = false;
+    for (const hit of allHits) {
+      if (hit.scope !== "shared") seenNonShared = true;
+      else assert(!seenNonShared, "search-shared-first", "shared memory appeared after companion memory");
+    }
   },
 });

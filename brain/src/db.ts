@@ -9,7 +9,7 @@ export const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS sessions (companion_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, updated_at INTEGER NOT NULL, contract_hash TEXT NOT NULL DEFAULT '', context_after_ms INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, companion_id TEXT NOT NULL, role TEXT NOT NULL, sender TEXT NOT NULL, text TEXT NOT NULL, source TEXT NOT NULL, card_title TEXT NOT NULL DEFAULT '', ts_ms INTEGER NOT NULL, channel TEXT NOT NULL DEFAULT '', peer TEXT NOT NULL DEFAULT '')`,
   `CREATE INDEX IF NOT EXISTS messages_companion_ts_id ON messages (companion_id, ts_ms, id)`,
-  `CREATE TABLE IF NOT EXISTS memory (scope TEXT NOT NULL, key TEXT NOT NULL, value_json TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL, PRIMARY KEY (scope, key))`,
+  `CREATE TABLE IF NOT EXISTS memory (scope TEXT NOT NULL, key TEXT NOT NULL, value_json TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL, updated_by TEXT NOT NULL DEFAULT '', PRIMARY KEY (scope, key))`,
   `CREATE TABLE IF NOT EXISTS timers (id TEXT PRIMARY KEY, companion_id TEXT NOT NULL, label TEXT NOT NULL, say TEXT NOT NULL, chime TEXT NOT NULL, wake_agent INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, fire_at TEXT NOT NULL, notes_json TEXT NOT NULL DEFAULT '[]', recur TEXT NOT NULL DEFAULT '')`,
 ] as const;
 
@@ -151,6 +151,7 @@ export interface MemoryRow<T = unknown> {
   value: T;
   version: number;
   updatedAt: number;
+  updatedBy: string;
 }
 
 export interface TimerRow {
@@ -287,6 +288,7 @@ function memoryFrom<T = unknown>(row: Record<string, unknown>): MemoryRow<T> {
     value: JSON.parse(String(row.value_json)) as T,
     version: num(row.version as number),
     updatedAt: num(row.updated_at as number),
+    updatedBy: String(row.updated_by ?? ""),
   };
 }
 
@@ -310,6 +312,13 @@ export class LarkDb {
     this.#db.exec("PRAGMA foreign_keys = ON");
     this.#db.exec("PRAGMA temp_store = MEMORY");
     for (const statement of SCHEMA_STATEMENTS) this.#db.exec(statement);
+    this.#ensureColumn("memory", "updated_by", "TEXT NOT NULL DEFAULT ''");
+  }
+
+  #ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.#db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: unknown }>;
+    if (cols.some((c) => c.name === column)) return;
+    this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   }
 
   #stmt(sql: string): StatementSync {
@@ -694,6 +703,32 @@ export class LarkDb {
       .map((row) => memoryFrom(row));
   }
 
+  searchMemory(scopes: readonly string[], query: string, limit = 20): MemoryRow[] {
+    if (scopes.length === 0) return [];
+    const tokens = query
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((t) => t.length > 0)
+      .slice(0, 8);
+    const scopePlaceholders = scopes.map(() => "?").join(", ");
+    const where: string[] = [`scope IN (${scopePlaceholders})`];
+    const args: Array<string | number> = [...scopes];
+    for (const token of tokens) {
+      const pattern = `%${escapeLike(token)}%`;
+      where.push(
+        `(LOWER(key) LIKE ? ESCAPE '\\' OR LOWER(value_json) LIKE ? ESCAPE '\\' OR LOWER(updated_by) LIKE ? ESCAPE '\\')`,
+      );
+      args.push(pattern, pattern, pattern);
+    }
+    const capped = Math.max(1, Math.min(limit, 50));
+    const sql = `SELECT * FROM memory WHERE ${where.join(" AND ")} ORDER BY CASE WHEN scope = 'shared' THEN 0 ELSE 1 END, updated_at DESC, key ASC LIMIT ?`;
+    return this.#db
+      .prepare(sql)
+      .all(...args, capped)
+      .map((row) => memoryFrom(row));
+  }
+
   /** Upserts with optimistic concurrency; omit `expectedVersion` to write unconditionally. */
   putMemory(input: {
     scope: string;
@@ -701,6 +736,7 @@ export class LarkDb {
     value: unknown;
     expectedVersion?: number;
     updatedAt?: number;
+    updatedBy?: string;
   }): MemoryRow {
     return this.transaction(() => {
       const existing = this.getMemory(input.scope, input.key);
@@ -712,21 +748,153 @@ export class LarkDb {
       }
       const version = (existing?.version ?? 0) + 1;
       const updatedAt = input.updatedAt ?? Date.now();
+      const updatedBy = (input.updatedBy ?? "").trim();
       const valueJson = JSON.stringify(input.value);
       this.#stmt(
-          `INSERT INTO memory (scope, key, value_json, version, updated_at) VALUES (?, ?, ?, ?, ?)
+          `INSERT INTO memory (scope, key, value_json, version, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?)
            ON CONFLICT(scope, key) DO UPDATE SET
              value_json = excluded.value_json,
              version = excluded.version,
-             updated_at = excluded.updated_at`,
+             updated_at = excluded.updated_at,
+             updated_by = excluded.updated_by`,
         )
-        .run(input.scope, input.key, valueJson, version, updatedAt);
+        .run(input.scope, input.key, valueJson, version, updatedAt, updatedBy);
       return {
         scope: input.scope,
         key: input.key,
         value: JSON.parse(valueJson),
         version,
         updatedAt,
+        updatedBy,
+      };
+    });
+  }
+
+  /** Atomically appends item(s) to a list or line-joins onto a string memory. */
+  appendMemory(input: {
+    scope: string;
+    key: string;
+    value: unknown;
+    expectedVersion?: number;
+    updatedAt?: number;
+    updatedBy?: string;
+    maxBytes?: number;
+  }): MemoryRow {
+    return this.transaction(() => {
+      const existing = this.getMemory(input.scope, input.key);
+      if (input.expectedVersion !== undefined && existing !== undefined && existing.version !== input.expectedVersion) {
+        throw new VersionConflictError(input.scope, input.key, input.expectedVersion, existing.version);
+      }
+      if (input.expectedVersion !== undefined && existing === undefined && input.expectedVersion !== 0) {
+        throw new VersionConflictError(input.scope, input.key, input.expectedVersion, 0);
+      }
+      let next: unknown;
+      if (existing === undefined) {
+        next = Array.isArray(input.value) ? input.value : [input.value];
+      } else if (Array.isArray(existing.value)) {
+        next = Array.isArray(input.value) ? [...existing.value, ...input.value] : [...existing.value, input.value];
+      } else if (typeof existing.value === "string" && typeof input.value === "string") {
+        next = existing.value === "" ? input.value : `${existing.value}\n${input.value}`;
+      } else {
+        next = [existing.value, ...(Array.isArray(input.value) ? input.value : [input.value])];
+      }
+      const valueJson = JSON.stringify(next);
+      if (input.maxBytes !== undefined && Buffer.byteLength(valueJson, "utf8") > input.maxBytes) {
+        throw new Error(`memory value exceeds ${input.maxBytes} bytes`);
+      }
+      const version = (existing?.version ?? 0) + 1;
+      const updatedAt = input.updatedAt ?? Date.now();
+      const updatedBy = (input.updatedBy ?? "").trim();
+      this.#stmt(
+          `INSERT INTO memory (scope, key, value_json, version, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(scope, key) DO UPDATE SET
+             value_json = excluded.value_json,
+             version = excluded.version,
+             updated_at = excluded.updated_at,
+             updated_by = excluded.updated_by`,
+        )
+        .run(input.scope, input.key, valueJson, version, updatedAt, updatedBy);
+      return {
+        scope: input.scope,
+        key: input.key,
+        value: JSON.parse(valueJson),
+        version,
+        updatedAt,
+        updatedBy,
+      };
+    });
+  }
+
+  /** Atomically removes matching item(s) from a list (case-insensitive for strings) or matching lines from a string. */
+  removeMemoryItem(input: {
+    scope: string;
+    key: string;
+    value: unknown;
+    expectedVersion?: number;
+    updatedAt?: number;
+    updatedBy?: string;
+  }): { row: MemoryRow | undefined; removed: number } {
+    return this.transaction(() => {
+      const existing = this.getMemory(input.scope, input.key);
+      if (input.expectedVersion !== undefined && existing !== undefined && existing.version !== input.expectedVersion) {
+        throw new VersionConflictError(input.scope, input.key, input.expectedVersion, existing.version);
+      }
+      if (input.expectedVersion !== undefined && existing === undefined && input.expectedVersion !== 0) {
+        throw new VersionConflictError(input.scope, input.key, input.expectedVersion, 0);
+      }
+      if (existing === undefined) return { row: undefined, removed: 0 };
+      const targets = Array.isArray(input.value) ? input.value : [input.value];
+      const matches = (item: unknown): boolean =>
+        targets.some((target) => {
+          if (typeof item === "string" && typeof target === "string") {
+            return item.trim().toLowerCase() === target.trim().toLowerCase();
+          }
+          return JSON.stringify(item) === JSON.stringify(target);
+        });
+      let next: unknown = existing.value;
+      let removed = 0;
+      if (Array.isArray(existing.value)) {
+        const filtered = existing.value.filter((item) => {
+          const hit = matches(item);
+          if (hit) removed++;
+          return !hit;
+        });
+        next = filtered;
+      } else if (typeof existing.value === "string") {
+        const lines = existing.value.split("\n");
+        const filtered = lines.filter((line) => {
+          const hit = matches(line);
+          if (hit) removed++;
+          return !hit;
+        });
+        if (removed > 0 && filtered.length === 0) {
+          this.deleteMemory(input.scope, input.key);
+          return { row: undefined, removed };
+        }
+        next = filtered.join("\n");
+      } else if (matches(existing.value)) {
+        this.deleteMemory(input.scope, input.key);
+        return { row: undefined, removed: 1 };
+      }
+      if (removed === 0) return { row: existing, removed: 0 };
+      const version = existing.version + 1;
+      const updatedAt = input.updatedAt ?? Date.now();
+      const updatedBy = (input.updatedBy ?? "").trim();
+      const valueJson = JSON.stringify(next);
+      this.#stmt(
+          `UPDATE memory SET value_json = ?, version = ?, updated_at = ?, updated_by = ? WHERE scope = ? AND key = ?`,
+        )
+        .run(valueJson, version, updatedAt, updatedBy, input.scope, input.key);
+      return {
+        row: {
+          scope: input.scope,
+          key: input.key,
+          value: JSON.parse(valueJson),
+          version,
+          updatedAt,
+          updatedBy,
+        },
+        removed,
       };
     });
   }

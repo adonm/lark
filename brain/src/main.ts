@@ -249,6 +249,9 @@ export async function startRuntime(options: RuntimeOptions): Promise<Runtime> {
     refreshCompanion: async (companionId) => {
       await router?.refreshCompanion(companionId);
     },
+    onMemoryChange: () => {
+      router?.notify();
+    },
     requestPortrait: (companionId, spec) => {
       if (portraitsRef === undefined || !portraitsRef.available) {
         throw new Error("portrait generation is unavailable; set LARK_IMAGE_API_KEY");

@@ -203,6 +203,104 @@ test("memory versions are optimistic and monotonic", () => {
   assert.equal(db.getMemory("shared", "bins"), undefined);
 });
 
+test("memory supports updatedBy, atomic append/remove, search, and in-place schema upgrade", () => {
+  // Existing DB without updated_by column upgrades in place without losing rows.
+  const priorDir = mkdtempSync(join(tmpdir(), "lark-db-prior-mem-"));
+  const priorPath = join(priorDir, "lark.db");
+  try {
+    const raw = new DatabaseSync(priorPath);
+    raw.exec(`
+      CREATE TABLE memory (
+        scope TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value_json TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (scope, key)
+      );
+      INSERT INTO memory (scope, key, value_json, version, updated_at)
+      VALUES ('shared', 'wifi', '"sunflower"', 3, 1000);
+    `);
+    raw.close();
+
+    const upgraded = new LarkDb(priorPath);
+    try {
+      const row = upgraded.getMemory("shared", "wifi");
+      assert.ok(row !== undefined);
+      assert.equal(row.value, "sunflower");
+      assert.equal(row.version, 3);
+      assert.equal(row.updatedBy, "");
+    } finally {
+      upgraded.close();
+    }
+  } finally {
+    rmSync(priorDir, { recursive: true, force: true });
+  }
+
+  // Atomic append builds and grows arrays, stamps updatedBy, and enforces version & maxBytes.
+  const a1 = db.appendMemory({ scope: "shared", key: "groceries", value: "milk", updatedBy: "Cake", updatedAt: 10 });
+  assert.deepEqual(a1.value, ["milk"]);
+  assert.equal(a1.version, 1);
+  assert.equal(a1.updatedBy, "Cake");
+
+  const a2 = db.appendMemory({
+    scope: "shared",
+    key: "groceries",
+    value: ["eggs", "oats"],
+    expectedVersion: 1,
+    updatedBy: "Greg",
+    updatedAt: 20,
+  });
+  assert.deepEqual(a2.value, ["milk", "eggs", "oats"]);
+  assert.equal(a2.version, 2);
+  assert.equal(a2.updatedBy, "Greg");
+
+  assert.throws(
+    () => db.appendMemory({ scope: "shared", key: "groceries", value: "bread", expectedVersion: 1 }),
+    VersionConflictError,
+  );
+  assert.throws(
+    () => db.appendMemory({ scope: "shared", key: "groceries", value: "x".repeat(200), maxBytes: 100 }),
+    /exceeds/,
+  );
+
+  // Appending to a string value joins by newline.
+  db.putMemory({ scope: "shared", key: "notes", value: "Line 1", updatedBy: "Sam", updatedAt: 30 });
+  const n2 = db.appendMemory({ scope: "shared", key: "notes", value: "Line 2", updatedBy: "Leo", updatedAt: 40 });
+  assert.equal(n2.value, "Line 1\nLine 2");
+
+  // Case-insensitive remove from arrays and lines; deleting matching scalar removes row.
+  const r1 = db.removeMemoryItem({ scope: "shared", key: "groceries", value: "EGGS", updatedBy: "Cake", updatedAt: 50 });
+  assert.equal(r1.removed, 1);
+  assert.deepEqual(r1.row?.value, ["milk", "oats"]);
+  assert.equal(r1.row?.version, 3);
+  assert.equal(r1.row?.updatedBy, "Cake");
+
+  const rMiss = db.removeMemoryItem({ scope: "shared", key: "groceries", value: "bananas" });
+  assert.equal(rMiss.removed, 0);
+  assert.equal(rMiss.row?.version, 3);
+
+  const rLine = db.removeMemoryItem({ scope: "shared", key: "notes", value: "line 1", updatedBy: "Leo", updatedAt: 60 });
+  assert.equal(rLine.removed, 1);
+  assert.equal(rLine.row?.value, "Line 2");
+
+  const rScalar = db.removeMemoryItem({ scope: "shared", key: "notes", value: "line 2", updatedBy: "Leo", updatedAt: 70 });
+  assert.equal(rScalar.removed, 1);
+  assert.equal(rScalar.row, undefined);
+  assert.equal(db.getMemory("shared", "notes"), undefined);
+
+  // Search matches multi-token queries across key, value, and updatedBy, with shared first and wildcard escaping.
+  db.putMemory({ scope: "companion:cake", key: "milk_snack", value: "warm milk 100%", updatedBy: "Cake", updatedAt: 80 });
+  const hits = db.searchMemory(["shared", "companion:cake"], "milk cake");
+  assert.deepEqual(hits.map((h) => `${h.scope}/${h.key}`), ["shared/groceries", "companion:cake/milk_snack"]);
+
+  const pctHits = db.searchMemory(["companion:cake"], "100%");
+  assert.deepEqual(pctHits.map((h) => h.key), ["milk_snack"]);
+
+  db.deleteMemory("shared", "groceries");
+  db.deleteMemory("companion:cake", "milk_snack");
+});
+
 function message(id: string, tsMs: number, extra: Partial<Message> = {}): Message {
   return {
     id,

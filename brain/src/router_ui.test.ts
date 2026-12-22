@@ -166,3 +166,26 @@ test("opening Intercom or tapping Listen while speaking stops active audio clean
   assert.deepEqual(edge.stopAudios, ["vocat-1"]);
   assert.deepEqual(state.mode, { kind: "recording" });
 });
+
+test("memories drawer distinguishes Family board entries and detail view shows attribution and list bullets", async () => {
+  const { ctx, state, edge, db } = harness();
+  db.putMemory({ scope: "shared", key: "groceries", value: ["milk", "eggs"], updatedBy: "Mint" });
+  db.putMemory({ scope: "companion:greg", key: "favorite_tea", value: "jasmine", updatedBy: "Greg" });
+
+  await handlePointer(ctx, state, "menu-open", "memories");
+  const listScreen = edge.lastScreen();
+  assert.equal(listScreen?.kind, "list");
+  assert.deepEqual(
+    listScreen?.items?.map((item) => ({ id: item.id, label: item.label, detail: item.detail })),
+    [
+      { id: "memory-shared-groceries", label: "Family: groceries", detail: "milk, eggs" },
+      { id: "memory-companion:greg-favorite_tea", label: "favorite_tea", detail: "jasmine" },
+    ],
+  );
+
+  await handlePointer(ctx, state, "memory-shared-groceries", "memory-shared-groceries");
+  const detailScreen = edge.lastScreen();
+  assert.equal(detailScreen?.kind, "detail");
+  assert.equal(detailScreen?.title, "Family: groceries");
+  assert.equal(detailScreen?.body, "Saved by Mint\n\n- milk\n- eggs");
+});
