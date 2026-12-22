@@ -16,12 +16,16 @@ priv fn run_edge_runner_box(move box: Shared<Mutex<Option<EdgeRunner>>>)
 }
 
 priv fn serve_mock_hex_http_box(move box: Shared<Mutex<Option<std.os.Fd>>>) needs { std.sys.Net } {
+    serve_mock_hex_n_http_box(move box, 2u64)
+}
+
+priv fn serve_mock_hex_n_http_box(move box: Shared<Mutex<Option<std.os.Fd>>>, count: u64) needs { std.sys.Net } {
     defer Shared.release_mutex_with(move box) { move opt =>
         if move opt is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     }
     let taken = Shared.with_mutex(box) { mut opt => std.mem.replace(mut opt, .None) }
     if move taken is .Some(listener) {
-        serve_mock_hex_http(move listener)
+        serve_mock_hex_http_count(move listener, count)
     }
 }
 
@@ -174,10 +178,9 @@ priv fn read_http_request(fd: view std.os.Fd) -> (str, str, Vec<u8>) needs { std
     (req_line, hdr_str, std.bytes.Bytes.into_vec(move body_out))
 }
 
-priv fn serve_mock_hex_http(move listener: std.os.Fd) needs { std.sys.Net } {
+priv fn serve_mock_hex_http_count(move listener: std.os.Fd, count: u64) needs { std.sys.Net } {
     defer std.sys.Net.close_quiet(move listener)
-    // Handle 2 requests: POST /v2/models/prepare and POST /v2/transcribe.
-    for _ in 0u64..2 {
+    for _ in 0u64..count {
         let acc = try std.sys.Net.accept(listener)
         let .Ok(fd) = move acc else { break }
         let req_res = try read_http_request(fd)
@@ -409,7 +412,15 @@ test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong
             assert pong_env.msg_type == lark_proto.MSG_PONG
             assert lark_proto.decode_ping_pong(pong_env.payload.view_of())? == ping_ts
 
-            // 6. Verify incremental dirty render (only changed region strips sent).
+            // 6. Verify identical re-render does NOT advance action_rev (taps stay valid!),
+            //    and incremental dirty render DOES advance rev_lo.
+            let rev_same = edge.render("vocat-1", .Home { state: lark_pixel.HomeState {} })?
+            assert rev_same == rev_lo
+            let tap_after_noop = lark_proto.encode_tap(lark_proto.TapMsg { x: menu_x, y: menu_y, rev_lo })
+            send_board_envelope(fd, lark_proto.MSG_TAP, 99, tap_after_noop.view_of())?
+            let tap_ev2 = edge.recv_event_timeout(2000)
+            assert tap_ev2 is .Some(.Tap { action: "menu-open", .. })
+
             let rev2 = edge.render("vocat-1", .Home { state: lark_pixel.HomeState { caption: "Listening..." } })?
             assert rev2 == 2
             let dirty_env = read_one_envelope(fd, mut dec, mut pending)?
@@ -464,6 +475,11 @@ test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong
             let rec_start_ev = edge.recv_event_timeout(2000)
             assert rec_start_ev is .Some(.RecStart { .. })
             let rec_ctrl_env = read_one_envelope(fd, mut dec, mut pending)?
+            while rec_ctrl_env.msg_type == lark_proto.MSG_FRAME {
+                let extra_f = lark_proto.decode_frame(rec_ctrl_env.payload.view_of())?
+                assert extra_f.rev_lo == rev2
+                rec_ctrl_env = read_one_envelope(fd, mut dec, mut pending)?
+            }
             assert rec_ctrl_env.msg_type == lark_proto.MSG_REC_CTRL
             let rec_ctrl = lark_proto.decode_rec_ctrl(rec_ctrl_env.payload.view_of())?
             assert rec_ctrl.op == lark_proto.REC_OP_START && rec_ctrl.session == rec_sid
@@ -472,6 +488,8 @@ test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong
             send_board_envelope(fd, lark_proto.MSG_REC_END, 8, rec_end_payload.view_of())?
             let rec_end_ev = edge.recv_event_timeout(2000)
             assert rec_end_ev is .Some(.RecEnd { .. })
+            let nc_ev = edge.recv_event_timeout(2000)
+            assert nc_ev is .Some(.NotCaught { .. })
 
             // Play a short chime over TCP v2 and verify Start -> TTSPCM -> End -> TTSAck -> PlaybackDone.
             let chime_pcm = synth_chime_pcm16(.Tap)
@@ -823,4 +841,130 @@ test "clip cache lru eviction preserves pinned clips and portrait normalization 
     let poses = Edge.normalize_portrait(png.view_of())?
     assert poses.side == DEFAULT_PORTRAIT_SIDE
     assert poses.idle.len() == DEFAULT_PORTRAIT_SIDE.to_u64() * DEFAULT_PORTRAIT_SIDE.to_u64() * 2
+}
+
+test "default strip height sends single full-screen MSG_FRAME packet and rec-send commits on MSG_REC_END" {
+    assert DEFAULT_STRIP_HEIGHT == 0u32
+    provide { std.sys.Host, std.tasks.PoolTasks, LoopbackHostLookup, http.ClientFetch(loopback_http_config()) } {
+        let hex_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        let hex_port_res = try std.sys.Net.local_port(hex_listener)
+        let hex_port: u16 = match hex_port_res {
+            .Ok(p) => p
+            .Err(e) => {
+                std.sys.Net.close_quiet(move hex_listener)
+                fail e
+            }
+        }
+        let hex_box: Shared<Mutex<Option<std.os.Fd>>> = Shared.new_mutex(.Some(move hex_listener))
+        defer Shared.release_mutex_with(move hex_box) { move opt =>
+            if move opt is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        }
+
+        let cfg = EdgeConfig {
+            host: "127.0.0.1",
+            port: 0,
+            device_token: "tok-single-pkt",
+            hex_base_url: "http://127.0.0.1:${hex_port}",
+            hex_token: "hex-tok-99",
+            disable_models: true,
+            max_connections: 4,
+        }
+        let edge = Edge.new(cfg)
+        defer Edge.release(move edge)
+
+        let runner = edge.start()?
+        let port = edge.bound_port()
+        let runner_box: Shared<Mutex<Option<EdgeRunner>>> = Shared.new_mutex(.Some(move runner))
+        defer Shared.release_mutex_with(move runner_box) { move opt =>
+            if move opt is .Some(r) { EdgeRunner.close(move r) }
+        }
+
+        scope {
+            let srv_task = fork { run_edge_runner_box(runner_box.share()) }
+            defer std.tasks.Task.join_ok(move srv_task)
+            let hex_task = fork { serve_mock_hex_n_http_box(hex_box.share(), 1u64) }
+            defer std.tasks.Task.join_ok(move hex_task)
+            defer edge.close()
+
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            let hello = lark_proto.encode_hello(lark_proto.HelloMsg {
+                proto_version: lark_proto.PROTO_VERSION,
+                flags: lark_proto.HELLO_FLAG_AUDIO,
+                width: 360,
+                height: 360,
+                shape: lark_proto.SHAPE_ROUND,
+                id: "vocat-single",
+                board: "esp-vocat",
+                firmware: "2.1.0",
+                token: "tok-single-pkt",
+            })
+            send_board_envelope(fd, lark_proto.MSG_HELLO, 1, hello.view_of())?
+            let dec = lark_proto.EnvelopeDecoder.new()
+            let pending: Vec<lark_proto.WireEnvelope> = []
+            let w_env = read_one_envelope(fd, mut dec, mut pending)?
+            assert w_env.msg_type == lark_proto.MSG_WELCOME
+            assert edge.recv_event_timeout(2000) is .Some(.Connected { .. })
+
+            // Render full 360x360 Home -> MUST arrive as ONE single full-screen MSG_FRAME!
+            let rev1 = edge.render("vocat-single", .Home { state: lark_pixel.HomeState { status: .Recording } })?
+            assert rev1 == 1
+            let f_env = read_one_envelope(fd, mut dec, mut pending)?
+            assert f_env.msg_type == lark_proto.MSG_FRAME
+            let frame = lark_proto.decode_frame(f_env.payload.view_of())?
+            assert frame.x == 0 && frame.y == 0 && frame.w == 360 && frame.h == 360 && frame.rev_lo == 1
+            let px = lark_proto.decode_frame_pixels(frame)?
+            assert px.len() == 360 * 360 * 2
+
+            // Start recording, send a short PCM clip, tap Send (`rec-send`), reply MSG_REC_END(cancelled=false) -> MUST emit Commit!
+            let rec_sess = edge.rec_start("vocat-single")?
+            let rec_ctrl_env = read_one_envelope(fd, mut dec, mut pending)?
+            assert rec_ctrl_env.msg_type == lark_proto.MSG_REC_CTRL
+            assert edge.recv_event_timeout(2000) is .Some(.RecStart { .. })
+
+            let pcm_chunk = make_sine_pcm16(lark_dsp.SAMPLE_RATE, 200, 300.0, 5000.0)
+            let pcm_wire = lark_proto.encode_rec_pcm(lark_proto.RecPcmMsg { session: rec_sess, pcm: move pcm_chunk })
+            send_board_envelope(fd, lark_proto.MSG_REC_PCM, 2, pcm_wire.view_of())?
+
+            // Find Send button and tap it.
+            let hits = edge.hits("vocat-single")
+            let send_x: u16 = 0
+            let send_y: u16 = 0
+            let found_send = false
+            for h in hits {
+                if h.id == "rec-send" {
+                    send_x = (h.x + h.w / 2).to_u16()
+                    send_y = (h.y + h.h / 2).to_u16()
+                    found_send = true
+                    break
+                }
+            }
+            assert found_send
+            let tap_send = lark_proto.encode_tap(lark_proto.TapMsg { x: send_x, y: send_y, rev_lo: rev1 })
+            send_board_envelope(fd, lark_proto.MSG_TAP, 3, tap_send.view_of())?
+            let stop_env = read_one_envelope(fd, mut dec, mut pending)?
+            assert stop_env.msg_type == lark_proto.MSG_REC_CTRL
+            let stop_ctrl = lark_proto.decode_rec_ctrl(stop_env.payload.view_of())?
+            assert stop_ctrl.op == lark_proto.REC_OP_STOP
+            assert edge.recv_event_timeout(2000) is .Some(.Tap { action: "rec-send", .. })
+
+            // Board finishes capture and sends MSG_REC_END(cancelled=false) -> Edge transcribes and emits Commit!
+            let rec_end = lark_proto.encode_rec_end(lark_proto.RecEndMsg { session: rec_sess, cancelled: false })
+            send_board_envelope(fd, lark_proto.MSG_REC_END, 4, rec_end.view_of())?
+
+            let saw_commit = false
+            for _ in 0u64..4 {
+                match edge.recv_event_timeout(2000) {
+                    .Some(.Commit { transcript, .. }) => {
+                        assert transcript == "hello from lark"
+                        saw_commit = true
+                        break
+                    }
+                    .Some(_) => continue
+                    .None => break
+                }
+            }
+            assert saw_commit
+        }
+    }
 }

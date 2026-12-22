@@ -139,13 +139,59 @@ pub fn glyph_advance(ch: u8) -> u8 {
     GLYPH_ADVANCE[glyph_index(ch)]
 }
 
+/// Return the 8-pixel row bitmask for a Unicode codepoint `cp` at `row` (0..8).
+/// Supports printable ASCII plus common Lark UI punctuation (`·`, `…`, `—`, `–`, `°`, curly quotes).
+pub fn glyph_row_cp(cp: u32, row: u8) -> u8 {
+    if row >= 8 { return 0 }
+    if cp >= 32 && cp <= 126 {
+        return glyph_row(cp.to_u8(), row)
+    }
+    match cp {
+        0x00b7 | 0x2022 => { // '·' middle dot / '•' bullet
+            if row == 3 || row == 4 { 0x60 } else { 0x00 }
+        }
+        0x2026 => { // '…' horizontal ellipsis
+            if row == 6 { 0xa8 } else { 0x00 }
+        }
+        0x2013 | 0x2014 => { // '–' en-dash / '—' em-dash
+            if row == 4 { 0x7e } else { 0x00 }
+        }
+        0x00b0 => { // '°' degree sign
+            match row {
+                0 => 0x60
+                1 => 0x90
+                2 => 0x60
+                _ => 0x00
+            }
+        }
+        0x2018 | 0x2019 => glyph_row('\'', row)
+        0x201c | 0x201d => glyph_row('"', row)
+        _ => glyph_row('?', row)
+    }
+}
+
+/// Return the proportional 1x horizontal advance width in pixels for Unicode codepoint `cp`.
+pub fn glyph_advance_cp(cp: u32) -> u8 {
+    if cp >= 32 && cp <= 126 {
+        return glyph_advance(cp.to_u8())
+    }
+    match cp {
+        0x00b7 | 0x2022 => 4
+        0x2026 => 7
+        0x2013 | 0x2014 => 7
+        0x00b0 => 5
+        0x2018 | 0x2019 => glyph_advance('\'')
+        0x201c | 0x201d => glyph_advance('"')
+        _ => glyph_advance('?')
+    }
+}
+
 /// Measure pixel width of `text` rendered at integer `scale` (>= 1).
 pub fn measure_text(text: str, scale: u32) -> u32 {
     let sc = if scale == 0 { 1u32 } else { scale }
     let width: u32 = 0
     for cp in text.chars() {
-        let ch: u8 = if cp >= 32 && cp <= 126 { cp.to_u8() } else { '?' }
-        width = width.saturating_add(glyph_advance(ch).to_u32() * sc)
+        width = width.saturating_add(glyph_advance_cp(cp).to_u32() * sc)
     }
     width
 }
@@ -163,8 +209,7 @@ pub fn truncate_text(text: str, max_px: u32, scale: u32) -> str {
     let out: Vec<u8> = []
     let cur_w: u32 = 0
     for cp in trimmed.chars() {
-        let ch: u8 = if cp >= 32 && cp <= 126 { cp.to_u8() } else { '?' }
-        let cw = glyph_advance(ch).to_u32() * sc
+        let cw = glyph_advance_cp(cp).to_u32() * sc
         if cur_w + cw > budget { break }
         out.push_scalar(cp)
         cur_w += cw
@@ -238,8 +283,7 @@ pub fn wrap_text(text: str, max_px: u32, scale: u32, max_lines: u64) -> Vec<str>
             let chunk: Vec<u8> = []
             let chunk_w: u32 = 0
             for cp in word.chars() {
-                let ch: u8 = if cp >= 32 && cp <= 126 { cp.to_u8() } else { '?' }
-                let cw = glyph_advance(ch).to_u32() * sc
+                let cw = glyph_advance_cp(cp).to_u32() * sc
                 if chunk_w + cw > max_px && !chunk.is_empty() {
                     if (try chunk.to_str()) is .Ok(seg) { all.push(move seg) }
                     chunk.clear()

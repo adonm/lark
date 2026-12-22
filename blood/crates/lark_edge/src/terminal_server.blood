@@ -406,15 +406,29 @@ priv fn registry_render_screen(
             st.info.round,
         )
         let rendered = render_screen_spec(spec, screen)
-        st.rev += 1
-        let rev_lo: u16 = (st.rev & 0xffffu32).to_u16()
-        let strips = if force_full {
+        let cand_rev = st.rev + 1u32
+        let rev_lo_raw: u16 = (cand_rev & 0xffffu32).to_u16()
+        let next_rev = if rev_lo_raw == 0u16 { cand_rev + 1u32 } else { cand_rev }
+        let rev_lo: u16 = (next_rev & 0xffffu32).to_u16()
+
+        // If an older unsent frame is still queued, upgrading a partial diff to a full frame
+        // ensures superseding `pending_frames` never drops previously dirty regions.
+        let need_full = force_full || !st.pending_frames.is_empty()
+        let strips = if need_full {
             lark_pixel.encode_strips(rendered.fb, rev_lo, r.strip_height)
         } else {
             match st.last_fb {
                 .Some(prev_fb) => lark_pixel.encode_dirty_strips(prev_fb, rendered.fb, rev_lo, r.strip_height)
                 .None => lark_pixel.encode_strips(rendered.fb, rev_lo, r.strip_height)
             }
+        }
+        if strips.is_empty() {
+            // No pixel delta -> nothing sent to board; keep `rev` and `action_rev` aligned
+            // with the revision actually displayed on the board so taps are never dropped!
+            st.targets = move rendered.targets
+            let cur_rev = st.action_rev
+            r.terminals.insert(terminal_id.clone(), move st)
+            return .Ok((0u64, cur_rev))
         }
         let envelopes: Vec<Vec<u8>> = Vec.with_capacity(strips.len())
         for strip in strips {
@@ -428,10 +442,9 @@ priv fn registry_render_screen(
                 }
             }
         }
-        if !envelopes.is_empty() {
-            // Latest-wins screen coalescing: replace any unsent older screen strips.
-            st.pending_frames = move envelopes
-        }
+        st.rev = next_rev
+        // Latest-wins screen coalescing: replace any unsent older screen strips.
+        st.pending_frames = move envelopes
         st.last_fb = .Some(move rendered.fb)
         st.targets = move rendered.targets
         st.action_rev = rev_lo
@@ -441,7 +454,9 @@ priv fn registry_render_screen(
         .Ok((cid, rev_lo))
     }
     let (conn_id, rev_lo) = unwrap_edge(move res)?
-    wake_conn(wakers, conn_id)
+    if conn_id != 0u64 {
+        wake_conn(wakers, conn_id)
+    }
     rev_lo
 }
 
@@ -1083,23 +1098,75 @@ priv fn handle_device_envelope(
         }
         lark_proto.MSG_REC_END => {
             if (try lark_proto.decode_rec_end(env.payload.view_of())) is .Ok(m) {
-                Shared.with_mutex(reg) { mut r =>
-                    if r.terminals.remove(terminal_id) is .Some(st) {
-                        if st.conn_id == conn_id {
-                            if st.active_capture is .Some(cap) {
-                                if cap.session == m.session {
-                                    st.active_capture = .None
-                                }
-                            }
+                let (commit_clip, speech_at, audio_ms, seq_for_turn, stt_info):
+                    (Option<Vec<u8>>, u64, u64, u64, (str, str, str, str)) =
+                    Shared.with_mutex(reg) { mut r =>
+                        let empty_stt = (r.stt_base_url.clone(), r.stt_token.clone(), r.stt_model.clone(), r.stt_lang.clone())
+                        let .Some(st) = r.terminals.remove(terminal_id) else {
+                            return (Option<Vec<u8>>.None, 0u64, 0u64, 0u64, empty_stt)
                         }
+                        if st.conn_id != conn_id {
+                            r.terminals.insert(terminal_id.clone(), move st)
+                            return (Option<Vec<u8>>.None, 0u64, 0u64, 0u64, empty_stt)
+                        }
+                        let cap_opt = std.mem.replace(mut st.active_capture, .None)
+                        let .Some(cap) = move cap_opt else {
+                            r.terminals.insert(terminal_id.clone(), move st)
+                            return (Option<Vec<u8>>.None, 0u64, 0u64, 0u64, empty_stt)
+                        }
+                        if cap.session != m.session {
+                            st.active_capture = .Some(move cap)
+                            r.terminals.insert(terminal_id.clone(), move st)
+                            return (Option<Vec<u8>>.None, 0u64, 0u64, 0u64, empty_stt)
+                        }
+                        if m.cancelled {
+                            cap.close()
+                            r.terminals.insert(terminal_id.clone(), move st)
+                            return (Option<Vec<u8>>.None, 0u64, 0u64, 0u64, empty_stt)
+                        }
+                        let pcm_copy = copy_pcm_bytes(cap.pcm_bytes())
+                        let sp_at = cap.speech_at_ms()
+                        let aud_ms = cap.audio_ms()
+                        let turn_seq = if cap.spec_seq() != 0 {
+                            cap.spec_seq()
+                        } else {
+                            r.next_turn_seq += 1
+                            r.next_turn_seq
+                        }
+                        cap.close()
                         r.terminals.insert(terminal_id.clone(), move st)
+                        (Option<Vec<u8>>.Some(move pcm_copy), sp_at, aud_ms, turn_seq, empty_stt)
                     }
-                }
                 emit_event(events, .RecEnd {
                     terminal_id: terminal_id.clone(),
                     session: m.session,
                     cancelled: m.cancelled,
                 })
+                if !m.cancelled && commit_clip is .Some(pcm_all) {
+                    let (stt_url, stt_tok, stt_model, stt_lang) = stt_info
+                    if !pcm_all.is_empty() && !stt_url.is_empty() {
+                        let stt_ep = HexEndpoint {
+                            base_url: stt_url,
+                            token: stt_tok,
+                            model: stt_model,
+                            lang: stt_lang,
+                        }
+                        let text = (try hex_transcribe_url(stt_ep, pcm_all.view_of(), 15000)).ok() ?? ""
+                        if is_filler_transcript(text) {
+                            emit_event(events, .NotCaught { terminal_id: terminal_id.clone() })
+                        } else {
+                            emit_event(events, .Commit {
+                                terminal_id: terminal_id.clone(),
+                                seq: seq_for_turn,
+                                transcript: text,
+                                speech_at_ms: speech_at,
+                                audio_ms,
+                            })
+                        }
+                    } else {
+                        emit_event(events, .NotCaught { terminal_id: terminal_id.clone() })
+                    }
+                }
             }
         }
         lark_proto.MSG_TTS_ACK => {

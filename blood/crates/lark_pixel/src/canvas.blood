@@ -90,6 +90,232 @@ pub fn rgb565_decode(px: u16) -> Color {
     }
 }
 
+/// Decoded RGBA8 pixel-art image (`w * h * 4` bytes) for companion portraits and habitat scenes.
+@derive(Eq)
+pub struct PixelImage {
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+}
+
+/// Companion-derived visual theme for pixel-art drawers and cards.
+@derive(Eq)
+pub struct PixelTheme {
+    pub bg: Option<PixelImage> = .None
+    pub accent: Color = COLOR_PEACH
+    pub accent2: Color = COLOR_MINT
+    pub border: Color = COLOR_TILE_BORDER
+}
+
+/// Returns the default dark-plum / peach / mint pixel-art UI theme.
+pub fn default_theme() -> PixelTheme {
+    PixelTheme {
+        bg: .None,
+        accent: COLOR_PEACH,
+        accent2: COLOR_MINT,
+        border: COLOR_TILE_BORDER,
+    }
+}
+
+/// Logical-resolution RGBA8 pixel-art canvas (120x120 @ 3x on VoCat, 160x120 @ 2x on BOX-3)
+/// mirroring `brain/src/edge/pixel/canvas.ts` so every sprite, habitat background, and panel
+/// snaps cleanly to the square pixel grid.
+pub struct PixelCanvas {
+    pub w: u32
+    pub h: u32
+    pub pixels: Vec<u8>
+}
+
+pub fn PixelCanvas.new(w: u32, h: u32) -> PixelCanvas {
+    PixelCanvas {
+        w,
+        h,
+        pixels: Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4),
+    }
+}
+
+pub fn PixelCanvas.fill(mut c: PixelCanvas, col: Color) {
+    c.rect(0, 0, c.w.to_i32(), c.h.to_i32(), col)
+}
+
+pub fn PixelCanvas.set(mut c: PixelCanvas, x: i32, y: i32, col: Color) {
+    if x < 0 || y < 0 || x >= c.w.to_i32() || y >= c.h.to_i32() || col.a == 0 {
+        return
+    }
+    let off = (y.to_u64() * c.w.to_u64() + x.to_u64()) * 4
+    if col.a == 255 {
+        c.pixels[off] = col.r
+        c.pixels[off + 1] = col.g
+        c.pixels[off + 2] = col.b
+        c.pixels[off + 3] = 255
+        return
+    }
+    let a = col.a.to_u32()
+    let inv = 255u32 - a
+    c.pixels[off] = ((col.r.to_u32() * a + c.pixels[off].to_u32() * inv + 127u32) / 255u32).to_u8()
+    c.pixels[off + 1] = ((col.g.to_u32() * a + c.pixels[off + 1].to_u32() * inv + 127u32) / 255u32).to_u8()
+    c.pixels[off + 2] = ((col.b.to_u32() * a + c.pixels[off + 2].to_u32() * inv + 127u32) / 255u32).to_u8()
+    c.pixels[off + 3] = 255
+}
+
+pub fn PixelCanvas.rect(mut c: PixelCanvas, x: i32, y: i32, w: i32, h: i32, col: Color) {
+    if w <= 0 || h <= 0 || col.a == 0 { return }
+    let x0 = if x < 0 { 0i32 } else { x }
+    let y0 = if y < 0 { 0i32 } else { y }
+    let cw = c.w.to_i32()
+    let ch = c.h.to_i32()
+    let x1 = if x + w > cw { cw } else { x + w }
+    let y1 = if y + h > ch { ch } else { y + h }
+    if x0 >= x1 || y0 >= y1 { return }
+    let stride = c.w.to_u64()
+    if col.a == 255 {
+        for py in y0..y1 {
+            let row = py.to_u64() * stride
+            for px in x0..x1 {
+                let off = (row + px.to_u64()) * 4
+                c.pixels[off] = col.r
+                c.pixels[off + 1] = col.g
+                c.pixels[off + 2] = col.b
+                c.pixels[off + 3] = 255
+            }
+        }
+    } else {
+        for py in y0..y1 {
+            for px in x0..x1 {
+                c.set(px, py, col)
+            }
+        }
+    }
+}
+
+/// Crisp 1-logical-pixel-bordered panel with cut pixel corners matching `canvas.ts`.
+pub fn PixelCanvas.panel(mut c: PixelCanvas, x: i32, y: i32, w: i32, h: i32, bg: Color, border: Color) {
+    if w < 2 || h < 2 { return }
+    c.rect(x + 1, y + 1, w - 2, h - 2, bg)
+    c.rect(x + 1, y, w - 2, 1, border)
+    c.rect(x + 1, y + h - 1, w - 2, 1, border)
+    c.rect(x, y + 1, 1, h - 2, border)
+    c.rect(x + w - 1, y + 1, 1, h - 2, border)
+}
+
+/// Blit a `PixelImage` at signed logical coordinates `(x, y)` with alpha blending.
+pub fn PixelCanvas.blit_image(mut c: PixelCanvas, x: i32, y: i32, img: PixelImage) {
+    if img.w == 0 || img.h == 0 { return }
+    let need = img.w.to_u64() * img.h.to_u64() * 4
+    if img.rgba.len() < need { return }
+    let sw = img.w.to_i32()
+    let sh = img.h.to_i32()
+    let cw = c.w.to_i32()
+    let ch = c.h.to_i32()
+    let s_stride = img.w.to_u64()
+    for sy in 0i32..sh {
+        let dy = y + sy
+        if dy < 0 || dy >= ch { continue }
+        let srow = sy.to_u64() * s_stride
+        for sx in 0i32..sw {
+            let dx = x + sx
+            if dx < 0 || dx >= cw { continue }
+            let off = (srow + sx.to_u64()) * 4
+            let a = img.rgba[off + 3]
+            if a > 0 {
+                c.set(dx, dy, Color {
+                    r: img.rgba[off],
+                    g: img.rgba[off + 1],
+                    b: img.rgba[off + 2],
+                    a,
+                })
+            }
+        }
+    }
+}
+
+/// Blit an ASCII-mapped icon sprite (`MENU_SPRITES`, `STATUS_SPRITES`, `MINI_INTERCOM_SPRITE`).
+pub fn PixelCanvas.blit_sprite(mut c: PixelCanvas, x: i32, y: i32, rows: [str], scale: i32) {
+    let sc = if scale < 1 { 1i32 } else { scale }
+    for j in 0u64..rows.len() {
+        let row = rows[j]
+        for i in 0u64..row.len() {
+            if icon_palette_color(row.byte(i)) is .Some(col) {
+                c.rect(x + i.to_i32() * sc, y + j.to_i32() * sc, sc, sc, col)
+            }
+        }
+    }
+}
+
+/// Center-crop `bg` to `c` and darken toward `COLOR_PANEL_BG` (26% bg / 74% panel) for readable drawers.
+pub fn PixelCanvas.darken_background(mut c: PixelCanvas, bg_opt: Option<PixelImage>) {
+    let .Some(bg) = bg_opt else {
+        c.fill(COLOR_PANEL_BG)
+        return
+    }
+    if bg.w == 0 || bg.h == 0 || bg.rgba.len() < bg.w.to_u64() * bg.h.to_u64() * 4 {
+        c.fill(COLOR_PANEL_BG)
+        return
+    }
+    let bw = bg.w.to_i32()
+    let bh = bg.h.to_i32()
+    let cw = c.w.to_i32()
+    let ch = c.h.to_i32()
+    let ox = (bw - cw) / 2
+    let oy = (bh - ch) / 2
+    let b_stride = bg.w.to_u64()
+    let c_stride = c.w.to_u64()
+    let pr = COLOR_PANEL_BG.r.to_u32() * 74u32
+    let pg = COLOR_PANEL_BG.g.to_u32() * 74u32
+    let pb = COLOR_PANEL_BG.b.to_u32() * 74u32
+    for y in 0i32..ch {
+        let sy_raw = oy + y
+        let sy = if sy_raw < 0 { 0i32 } else if sy_raw >= bh { bh - 1 } else { sy_raw }
+        let srow = sy.to_u64() * b_stride
+        let drow = y.to_u64() * c_stride
+        for x in 0i32..cw {
+            let sx_raw = ox + x
+            let sx = if sx_raw < 0 { 0i32 } else if sx_raw >= bw { bw - 1 } else { sx_raw }
+            let soff = (srow + sx.to_u64()) * 4
+            let doff = (drow + x.to_u64()) * 4
+            c.pixels[doff] = ((bg.rgba[soff].to_u32() * 26u32 + pr) / 100u32).to_u8()
+            c.pixels[doff + 1] = ((bg.rgba[soff + 1].to_u32() * 26u32 + pg) / 100u32).to_u8()
+            c.pixels[doff + 2] = ((bg.rgba[soff + 2].to_u32() * 26u32 + pb) / 100u32).to_u8()
+            c.pixels[doff + 3] = 255
+        }
+    }
+}
+
+/// Apply time-of-day atmosphere LUT to the logical canvas in-place.
+pub fn PixelCanvas.apply_lut(mut c: PixelCanvas, grade: u8) {
+    apply_atmosphere_lut(mut c.pixels, grade)
+}
+
+/// Nearest-neighbor scale logical `PixelCanvas` by `art_scale` directly into a big-endian RGB565 `Framebuffer`.
+pub fn PixelCanvas.scale_nearest_to_fb(c: PixelCanvas, art_scale: u32, out_w: u32, out_h: u32) -> Framebuffer {
+    let fb = Framebuffer.new(out_w, out_h)
+    let sc = if art_scale == 0 { 1u32 } else { art_scale }
+    let src_stride = c.w.to_u64()
+    let dst_stride = out_w.to_u64()
+    for ly in 0u32..c.h {
+        let py0 = ly * sc
+        if py0 >= out_h { break }
+        let py1 = if py0 + sc > out_h { out_h } else { py0 + sc }
+        let srow = ly.to_u64() * src_stride
+        for lx in 0u32..c.w {
+            let px0 = lx * sc
+            if px0 >= out_w { break }
+            let px1 = if px0 + sc > out_w { out_w } else { px0 + sc }
+            let soff = (srow + lx.to_u64()) * 4
+            let (hi, lo) = rgb565_be_bytes(c.pixels[soff], c.pixels[soff + 1], c.pixels[soff + 2])
+            for py in py0..py1 {
+                let drow = py.to_u64() * dst_stride
+                for px in px0..px1 {
+                    let doff = (drow + px.to_u64()) * 2
+                    fb.pixels[doff] = hi
+                    fb.pixels[doff + 1] = lo
+                }
+            }
+        }
+    }
+    fb
+}
+
 /// Packed big-endian RGB565 framebuffer (2 bytes/pixel, zero-conversion SPI DMA layout).
 @derive(Eq)
 pub struct Framebuffer {
@@ -482,9 +708,8 @@ pub fn Framebuffer.draw_text(
     let stride = fb.w.to_u64()
     let cx = x
     for cp in text.chars() {
-        let ch: u8 = if cp >= 32 && cp <= 126 { cp.to_u8() } else { '?' }
         for row in 0u8..8 {
-            let bits = glyph_row(ch, row)
+            let bits = glyph_row_cp(cp, row)
             if bits == 0 { continue }
             let py = y.saturating_add(row.to_u32() * sc)
             if py >= fb.h { break }
@@ -513,9 +738,23 @@ pub fn Framebuffer.draw_text(
                 }
             }
         }
-        cx = cx.saturating_add(glyph_advance(ch).to_u32() * sc)
+        cx = cx.saturating_add(glyph_advance_cp(cp).to_u32() * sc)
         if cx >= fb.w { break }
     }
+}
+
+/// Rasterize bold `text` by double-striking 1 physical pixel right (matching Dogica Bold weight).
+pub fn Framebuffer.draw_text_bold(
+    mut fb: Framebuffer,
+    x: u32,
+    y: u32,
+    text: str,
+    scale: u32,
+    color: Color,
+) {
+    fb.draw_text(x, y, text, scale, color)
+    let dx: u32 = if scale >= 2 { 1u32 } else { 1u32 }
+    fb.draw_text(x.saturating_add(dx), y, text, scale, color)
 }
 
 /// Center `text` both horizontally and vertically inside the box `(x, y, w, h)`.
@@ -536,6 +775,26 @@ pub fn Framebuffer.draw_text_centered(
     let tx = if w > tw { x + (w - tw) / 2 } else { x }
     let ty = if h > th { y + (h - th) / 2 } else { y }
     fb.draw_text(tx, ty, text, sc, color)
+}
+
+/// Center bold `text` both horizontally and vertically inside the box `(x, y, w, h)`.
+pub fn Framebuffer.draw_text_centered_bold(
+    mut fb: Framebuffer,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    text: str,
+    scale: u32,
+    color: Color,
+) {
+    if text.is_empty() || color.a == 0 { return }
+    let sc = if scale == 0 { 1u32 } else { scale }
+    let tw = measure_text(text, sc)
+    let th = FONT_ASCENT * sc
+    let tx = if w > tw { x + (w - tw) / 2 } else { x }
+    let ty = if h > th { y + (h - th) / 2 } else { y }
+    fb.draw_text_bold(tx, ty, text, sc, color)
 }
 
 /// Blit an RGB565-BE sprite buffer `(src_w x src_h)` at `(x, y)`.

@@ -306,6 +306,14 @@ pub fn PortraitManager.busy(mgr: PortraitManager, companion_id: str) -> bool {
     mgr.inflight.contains(std.text.lower(companion_id))
 }
 
+/// Decoded RGBA companion poses (`[idle, blink, talk, think]`), optional `160x120` habitat
+/// background, and derived pixel-art drawer theme ready for `lark_pixel` rendering.
+pub struct LoadedPortraitAssets {
+    pub poses: Vec<lark_pixel.PixelImage>,
+    pub bg: Option<lark_pixel.PixelImage>,
+    pub theme: lark_pixel.PixelTheme,
+}
+
 /// Loads a normalized RGB565 pose sprite (`idle`, `blink`, `talk`, `think`) for `portrait_id`, if present.
 pub fn PortraitManager.load_pose_rgb565(
     mgr: PortraitManager,
@@ -315,6 +323,68 @@ pub fn PortraitManager.load_pose_rgb565(
     let dir = mgr.dir_for(portrait_id)?
     let path = std.path.join(dir, "${pose}.rgb565")
     (try std.sys.Fs.read(path)).ok()
+}
+
+priv fn load_pixel_poses_from_dir(dir: str) -> Option<Vec<lark_pixel.PixelImage>> needs { std.sys.Fs } {
+    let names = ["pixel_idle.png", "pixel_blink.png", "pixel_talk.png", "pixel_think.png"]
+    let out: Vec<lark_pixel.PixelImage> = Vec.with_capacity(4u64)
+    for name in names {
+        let raw = (try std.sys.Fs.read(std.path.join(dir, name))).ok()?
+        let decoded = (try lark_pixel.decode_png_rgba(raw.view_of())).ok()?
+        out.push(move decoded)
+    }
+    .Some(move out)
+}
+
+/// Loads (or normalizes on demand from `sheet.png`) the four pixel-art RGBA poses
+/// (`pixel_{idle,blink,talk,think}.png`), optional `bg.png` cover-resized to `160x120`,
+/// and companion-derived `PixelTheme` for `portrait_id`.
+pub fn PortraitManager.load_assets(
+    mgr: PortraitManager,
+    portrait_id: str,
+) -> Option<LoadedPortraitAssets> needs { std.sys.Fs } {
+    let dir = mgr.dir_for(portrait_id)?
+    let poses_opt: Option<Vec<lark_pixel.PixelImage>> = match load_pixel_poses_from_dir(dir) {
+        .Some(ps) => .Some(move ps),
+        .None => {
+            let sheet_opt = (try std.sys.Fs.read(std.path.join(dir, "sheet.png"))).ok()
+            match sheet_opt {
+                .Some(sheet_bytes) => {
+                    match (try lark_pixel.normalize_portrait_sheet_pixel_poses(sheet_bytes.view_of(), lark_pixel.PORTRAIT_HEIGHT)) {
+                        .Ok((ps, pngs)) => {
+                            let names = ["pixel_idle.png", "pixel_blink.png", "pixel_talk.png", "pixel_think.png"]
+                            for i in 0u64..4u64 {
+                                if i < pngs.len() {
+                                    let _ = try std.sys.Fs.write_atomic(std.path.join(dir, names[i]), pngs[i].view_of())
+                                }
+                            }
+                            .Some(move ps)
+                        }
+                        .Err(_) => .None,
+                    }
+                }
+                .None => .None,
+            }
+        }
+    }
+    let .Some(poses) = move poses_opt else { return .None }
+
+    let bg: Option<lark_pixel.PixelImage> = match (try std.sys.Fs.read(std.path.join(dir, "bg.png"))).ok() {
+        .Some(raw_bg) => match (try lark_pixel.decode_png_rgba(raw_bg.view_of())).ok() {
+            .Some(img) => {
+                if img.w == 160u32 && img.h == 120u32 {
+                    .Some(move img)
+                } else {
+                    (try lark_pixel.resize_cover_rgba(img, 160u32, 120u32)).ok()
+                }
+            }
+            .None => .None,
+        }
+        .None => .None,
+    }
+
+    let theme = lark_pixel.derive_theme(poses.view_of(), bg.clone())
+    .Some(LoadedPortraitAssets { poses: move poses, bg: move bg, theme: move theme })
 }
 
 /// Generates, normalizes (`lark_pixel.normalize_portrait_sheet_with_pngs`), atomically installs,
@@ -379,10 +449,15 @@ pub fn PortraitManager.generate_with(
     }
     let bg_opt: Option<Vec<u8>> = generator(background_prompt(bg_form, spec.prompt), .None).ok()
 
-    // Normalize 4-quadrant PNG sheet into RGB565 poses + RGBA PNG poses via pure-Blood lark_pixel.
+    // Normalize 4-quadrant PNG sheet into crisp pixel-art RGBA PNGs (`pixel_*.png`, <=84x80)
+    // plus RGB565 poses + RGBA PNG poses via pure-Blood lark_pixel.
     let (poses, pngs) = match (try lark_pixel.normalize_portrait_sheet_with_pngs(sheet.view_of(), lark_edge.DEFAULT_PORTRAIT_SIDE)) {
         .Ok(pair) => pair,
         .Err(e) => fail PortraitError { msg: "portrait normalization failed: ${std.text.show(e)}" },
+    }
+    let pixel_pngs_opt: Option<Vec<Vec<u8>>> = match (try lark_pixel.normalize_portrait_sheet_pixel_poses(sheet.view_of(), lark_pixel.PORTRAIT_HEIGHT)) {
+        .Ok((_pimgs, ppngs)) => .Some(move ppngs),
+        .Err(_) => .None,
     }
 
     match (try std.sys.Fs.make_dir_all(mgr.portraits_dir)) {
@@ -411,7 +486,20 @@ pub fn PortraitManager.generate_with(
 
     write_portrait_file(std.path.join(temp, "sheet.png"), sheet.view_of())?
     if bg_opt is .Some(bg) && png_size(bg.view_of()).is_some() {
-        write_portrait_file(std.path.join(temp, "bg.png"), bg.view_of())?
+        let bg_to_write: Vec<u8> = match (try lark_pixel.decode_png_rgba(bg.view_of())).ok() {
+            .Some(bg_img) => match (try lark_pixel.resize_cover_rgba(bg_img, 160u32, 120u32)).ok() {
+                .Some(resized) => (try lark_pixel.encode_png_rgba(resized)).ok() ?? bg.clone(),
+                .None => bg.clone(),
+            }
+            .None => bg.clone(),
+        }
+        write_portrait_file(std.path.join(temp, "bg.png"), bg_to_write.view_of())?
+    }
+    if pixel_pngs_opt is .Some(ppngs) && ppngs.len() >= 4u64 {
+        write_portrait_file(std.path.join(temp, "pixel_idle.png"), ppngs[0u64].view_of())?
+        write_portrait_file(std.path.join(temp, "pixel_blink.png"), ppngs[1u64].view_of())?
+        write_portrait_file(std.path.join(temp, "pixel_talk.png"), ppngs[2u64].view_of())?
+        write_portrait_file(std.path.join(temp, "pixel_think.png"), ppngs[3u64].view_of())?
     }
     write_portrait_file(std.path.join(temp, "idle.png"), pngs.idle.view_of())?
     write_portrait_file(std.path.join(temp, "blink.png"), pngs.blink.view_of())?

@@ -26,42 +26,57 @@ priv fn assert_screen_contract(spec: DisplaySpec, screen: RenderedScreen, requir
     let rad2 = cx * cx
     let targets_view = screen.targets.view_of()
 
+    // Separate full-screen background catch-all targets (e.g., idle Home `listen`)
+    // from foreground interactive buttons, which must stay strictly inside `spec.safe`
+    // and mutually non-overlapping.
+    let foreground: Vec<HitTarget> = []
     let found_back = false
-    for t in screen.targets {
+    for idx in 0u64..screen.targets.len() {
+        let t = screen.targets[idx]
         assert t.w > 0 && t.h > 0
         assert t.x + t.w <= spec.w
         assert t.y + t.h <= spec.h
-        // Strictly inside display safe area.
-        assert t.x >= spec.safe_x
-        assert t.y >= spec.safe_y
-        assert t.x + t.w <= spec.safe_x + spec.safe_w
-        assert t.y + t.h <= spec.safe_y + spec.safe_h
 
-        // On round VoCat display, all 4 corners must lie inside the display circle.
-        if spec.round {
-            let corners = [
-                (t.x, t.y),
-                (t.x + t.w - 1, t.y),
-                (t.x, t.y + t.h - 1),
-                (t.x + t.w - 1, t.y + t.h - 1),
-            ]
-            for c in corners {
-                let dx = c.0.to_i64() - cx
-                let dy = c.1.to_i64() - cy
-                assert dx * dx + dy * dy <= rad2
+        let is_bg_catchall = idx == 0 && t.x == 0 && t.y == 0 && t.w == spec.w && t.h == spec.h
+        if !is_bg_catchall {
+            // Strictly inside display safe area.
+            assert t.x >= spec.safe_x
+            assert t.y >= spec.safe_y
+            assert t.x + t.w <= spec.safe_x + spec.safe_w
+            assert t.y + t.h <= spec.safe_y + spec.safe_h
+
+            // On round VoCat display, all 4 corners must lie inside the display circle.
+            if spec.round {
+                let corners = [
+                    (t.x, t.y),
+                    (t.x + t.w - 1, t.y),
+                    (t.x, t.y + t.h - 1),
+                    (t.x + t.w - 1, t.y + t.h - 1),
+                ]
+                for c in corners {
+                    let dx = c.0.to_i64() - cx
+                    let dy = c.1.to_i64() - cy
+                    assert dx * dx + dy * dy <= rad2
+                }
             }
-        }
 
-        // Target center must resolve cleanly via hit_test.
-        let hit = hit_test(targets_view, t.x + t.w / 2, t.y + t.h / 2)
-        assert hit is .Some(h) && h.id == t.id
+            // Target center must resolve cleanly via hit_test.
+            let hit = hit_test(targets_view, t.x + t.w / 2, t.y + t.h / 2)
+            assert hit is .Some(h) && h.id == t.id
+
+            foreground.push(t.clone())
+        } else {
+            // Center of screen (above bottom button bar) must resolve to the background catch-all.
+            let hit = hit_test(targets_view, spec.w / 2, spec.safe_y + 20)
+            assert hit is .Some(h) && h.id == t.id
+        }
 
         if t.action == "menu-back" {
             found_back = true
         }
     }
 
-    assert_no_overlap(targets_view)
+    assert_no_overlap(foreground.view_of())
     if require_back {
         assert found_back
     }
@@ -569,5 +584,63 @@ test "custom card and custom canvas layout contracts on VoCat and BOX-3" {
 
         let canvas_empty = render_custom_canvas(spec, CustomCanvasParams { title: "Blank" })
         assert_screen_contract(spec, canvas_empty, true)
+    }
+}
+
+test "pixel art portraits, habitat bg, atmosphere LUT, menu grid icons, and Unicode punctuation" {
+    // 1. Unicode UI punctuation glyphs must NOT fall back to '?'.
+    assert glyph_row_cp(0x00b7, 3) != glyph_row('?', 3)
+    assert glyph_row_cp(0x2026, 6) != glyph_row('?', 6)
+    assert glyph_row_cp(0x00b0, 0) != glyph_row('?', 0)
+
+    // 2. Time-of-day atmosphere LUT transitions across night, dawn, day, dusk.
+    assert grade_for_minutes(12 * 60) == GRADE_DAY
+    assert grade_for_minutes(2 * 60) == GRADE_NIGHT
+    let night_px: Vec<u8> = [200, 200, 200, 255]
+    apply_atmosphere_lut(mut night_px, GRADE_NIGHT)
+    assert night_px[0] < 100 && night_px[2] > night_px[0]
+
+    // 3. Built-in RGBA placeholder poses + theme derivation + cover resize + Home/Menu rendering.
+    let ph_poses = placeholder_poses_rgba()
+    assert ph_poses.len() == 4
+    assert ph_poses[0].w == 64 && ph_poses[0].h == 64
+
+    let bg_raw = PixelImage {
+        w: 40,
+        h: 40,
+        rgba: Vec.filled(40 * 40 * 4, 180),
+    }
+    let bg_cover = resize_cover_rgba(bg_raw, 160, 120)?
+    assert bg_cover.w == 160 && bg_cover.h == 120
+
+    let theme = derive_theme(ph_poses.view_of(), .Some(bg_cover.clone()))
+    assert theme.bg is .Some(_)
+
+    let menu_items = [
+        ListItem { id: "menu-intercom", label: "Intercom", action: "menu-intercom", arg: "intercom", icon: "intercom" },
+        ListItem { id: "menu-memories", label: "Memories", action: "menu-memories", arg: "memories", icon: "memories" },
+        ListItem { id: "menu-voice", label: "Voice", action: "menu-voice", arg: "voice", icon: "voice" },
+        ListItem { id: "menu-volume", label: "Volume", action: "menu-volume", arg: "volume", icon: "volume" },
+        ListItem { id: "menu-pair", label: "Pair", action: "menu-pair", arg: "pair", icon: "pair" },
+        ListItem { id: "menu-unpair", label: "Unpair", action: "menu-unpair", arg: "unpair", icon: "unpair" },
+        ListItem { id: "menu-stats", label: "Stats", action: "menu-stats", arg: "stats", icon: "stats" },
+    ]
+
+    for spec in [vocat_spec(), box3_spec()] {
+        let home = render_home(spec, HomeState {
+            status: .Idle,
+            caption: "Pasta · 5m",
+            show_intercom: true,
+            bg_rgba: .Some(bg_cover.clone()),
+            pose_rgba: .Some(ph_poses[0].clone()),
+            grade: GRADE_DAY,
+        })
+        assert_screen_contract(spec, home, false)
+        // Edge tap outside safe box still hits full-screen `listen`.
+        let edge_hit = hit_test(home.targets.view_of(), 5, 5)
+        assert edge_hit is .Some(h) && h.action == "listen"
+
+        let menu = render_menu_grid(spec, "Menu", menu_items, 0, theme.clone(), "")
+        assert_screen_contract(spec, menu, true)
     }
 }

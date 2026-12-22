@@ -516,6 +516,9 @@ priv fn run_edge_event_pump(
                     .Disconnected { terminal_id, reason } => {
                         log_daemon("terminal disconnected: ${terminal_id} (${reason})")
                     }
+                    .Tap { terminal_id, action, arg, x, y } => {
+                        log_daemon("tap: ${terminal_id} (${x},${y}) -> ${action} ${arg}")
+                    }
                     _ => ()
                 }
                 router.handle_edge_event(ev)

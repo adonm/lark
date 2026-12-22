@@ -253,16 +253,16 @@ pub fn abort_terminal(mut state: TerminalState) {
 
 // ---- Menu, Intercom, Memories, Stats screen builders ------------------------
 
-/// Returns the 7 top-level on-device Menu drawer entries.
+/// Returns the 7 top-level on-device Menu drawer entries with pixel icon identifiers.
 pub fn menu_drawer_items() -> Vec<lark_pixel.ListItem> {
     [
-        lark_pixel.ListItem { id: "menu-intercom", label: "Intercom", detail: "Call rooms", action: "menu-intercom", arg: "intercom" },
-        lark_pixel.ListItem { id: "menu-memories", label: "Memories", detail: "Family & notes", action: "menu-memories", arg: "memories" },
-        lark_pixel.ListItem { id: "menu-voice", label: "Voice", detail: "Speaker voice", action: "menu-voice", arg: "voice" },
-        lark_pixel.ListItem { id: "menu-volume", label: "Volume", detail: "Speaker level", action: "menu-volume", arg: "volume" },
-        lark_pixel.ListItem { id: "menu-pair", label: "Pair", detail: "Delta Chat QR", action: "menu-pair", arg: "pair" },
-        lark_pixel.ListItem { id: "menu-unpair", label: "Unpair", detail: "Paired contacts", action: "menu-unpair", arg: "unpair" },
-        lark_pixel.ListItem { id: "menu-stats", label: "Stats", detail: "Device status", action: "menu-stats", arg: "stats" },
+        lark_pixel.ListItem { id: "menu-intercom", label: "Intercom", detail: "Call rooms", action: "menu-intercom", arg: "intercom", icon: "intercom" },
+        lark_pixel.ListItem { id: "menu-memories", label: "Memories", detail: "Family & notes", action: "menu-memories", arg: "memories", icon: "memories" },
+        lark_pixel.ListItem { id: "menu-voice", label: "Voice", detail: "Speaker voice", action: "menu-voice", arg: "voice", icon: "voice" },
+        lark_pixel.ListItem { id: "menu-volume", label: "Volume", detail: "Speaker level", action: "menu-volume", arg: "volume", icon: "volume" },
+        lark_pixel.ListItem { id: "menu-pair", label: "Pair", detail: "Delta Chat QR", action: "menu-pair", arg: "pair", icon: "pair" },
+        lark_pixel.ListItem { id: "menu-unpair", label: "Unpair", detail: "Paired contacts", action: "menu-unpair", arg: "unpair", icon: "unpair" },
+        lark_pixel.ListItem { id: "menu-stats", label: "Stats", detail: "Device status", action: "menu-stats", arg: "stats", icon: "stats" },
     ]
 }
 
@@ -383,6 +383,7 @@ pub fn build_intercom_items(
             detail: if online_others > 0u64 { "${online_others} online" } else { "Offline" },
             action: "intercom-all",
             arg: "intercom-all",
+            icon: "intercom",
         },
     ]
     for c in others {
@@ -395,6 +396,7 @@ pub fn build_intercom_items(
             detail: if is_on { "Online" } else { "Offline" },
             action: "intercom-${c.id}",
             arg: "intercom-${c.id}",
+            icon: "intercom",
         })
     }
     items
@@ -420,6 +422,7 @@ pub fn build_memories_items(mut db: lark_db.LarkDb, companion_id: str) -> Vec<la
             detail: format_memory_preview(row.value_json),
             action: mem_id.clone(),
             arg: mem_id,
+            icon: "memories",
         })
     }
     out
@@ -521,6 +524,9 @@ pub struct UiRenderEnv {
     pub pair_invite: Option<str> = .None,
     pub pair_error: Option<str> = .None,
     pub paired_contacts: Vec<PairedContactItem> = [],
+    pub poses: Vec<lark_pixel.PixelImage> = [],
+    pub theme: lark_pixel.PixelTheme = lark_pixel.default_theme(),
+    pub grade: u8 = lark_pixel.GRADE_DAY,
     pub portrait_rgb565: Option<Vec<u8>> = .None,
     pub portrait_side: u32 = 0u32,
 }
@@ -541,15 +547,16 @@ priv fn drawer_max_page(
         _ => 1u32,
     }
     let per_page: u32 = match drawer {
-        .Stats => 4u32,
-        .Voice => if state.info.round { 3u32 } else { 6u32 },
+        .Menu | .Voice => if state.info.round { 3u32 } else { 6u32 },
+        .Stats => if state.info.round { 3u32 } else { 4u32 },
+        .Intercom | .Memories | .Unpair => if state.info.round { 2u32 } else { 3u32 },
         _ => 3u32,
     }
     if count <= per_page { return 0u32 }
     (count - 1u32) / per_page
 }
 
-/// Emits a `UiEffect.Render` for the terminal's Home screen with portrait and timer countdown pill.
+/// Emits a `UiEffect.Render` for the terminal's Home screen with pixel-art portrait, habitat bg, and timer countdown pill.
 pub fn emit_render_home(
     mut db: lark_db.LarkDb,
     mut state: TerminalState,
@@ -572,14 +579,26 @@ pub fn emit_render_home(
         },
     }
     state.idle_caption = if status is .Idle { text.clone() } else { "" }
+    let home_status = status.to_home_status()
+    let pose_idx = lark_pixel.pose_index_for_status(home_status)
+    let pose_rgba: Option<lark_pixel.PixelImage> = if pose_idx < env.poses.len() {
+        .Some(env.poses[pose_idx].clone())
+    } else if !env.poses.is_empty() {
+        .Some(env.poses[0u64].clone())
+    } else {
+        .None
+    }
     effects.push(UiEffect.Render {
         terminal_id: state.id.clone(),
         screen: lark_edge.ScreenSpec.Home {
             state: lark_pixel.HomeState {
-                status: status.to_home_status(),
+                status: home_status,
                 caption: text,
                 show_intercom: status is .Idle,
                 companion_name: comp.name,
+                bg_rgba: env.theme.bg.clone(),
+                pose_rgba,
+                grade: env.grade,
                 portrait_rgb565: env.portrait_rgb565.clone(),
                 portrait_side: env.portrait_side,
             },
@@ -606,11 +625,11 @@ pub fn emit_render_drawer(
         .Menu => {
             effects.push(UiEffect.Render {
                 terminal_id: state.id.clone(),
-                screen: lark_edge.ScreenSpec.List {
+                screen: lark_edge.ScreenSpec.Menu {
                     title: "Menu",
                     items: menu_drawer_items(),
-                    empty_text: "",
                     page: clamped_page,
+                    theme: env.theme.clone(),
                 },
             })
         }
@@ -622,6 +641,7 @@ pub fn emit_render_drawer(
                     items: build_intercom_items(mut db, comp.id, env.online_companion_ids.view_of()),
                     empty_text: "No rooms",
                     page: clamped_page,
+                    theme: env.theme.clone(),
                 },
             })
         }
@@ -633,6 +653,7 @@ pub fn emit_render_drawer(
                     items: build_memories_items(mut db, comp.id),
                     empty_text: "No memories yet",
                     page: clamped_page,
+                    theme: env.theme.clone(),
                 },
             })
         }
@@ -642,7 +663,7 @@ pub fn emit_render_drawer(
             effects.push(UiEffect.Volume { terminal_id: state.id.clone(), level: clamped })
             effects.push(UiEffect.Render {
                 terminal_id: state.id.clone(),
-                screen: lark_edge.ScreenSpec.Volume { level: clamped },
+                screen: lark_edge.ScreenSpec.Volume { level: clamped, theme: env.theme.clone() },
             })
         }
         .Voice => {
@@ -654,7 +675,7 @@ pub fn emit_render_drawer(
             }
             effects.push(UiEffect.Render {
                 terminal_id: state.id.clone(),
-                screen: lark_edge.ScreenSpec.Voice { voices, active_id: active, page: clamped_page },
+                screen: lark_edge.ScreenSpec.Voice { voices, active_id: active, page: clamped_page, theme: env.theme.clone() },
             })
         }
         .Stats => {
@@ -663,6 +684,7 @@ pub fn emit_render_drawer(
                 screen: lark_edge.ScreenSpec.Stats {
                     stats: build_stats_items(mut db, state),
                     page: clamped_page,
+                    theme: env.theme.clone(),
                 },
             })
         }
@@ -687,6 +709,7 @@ pub fn emit_render_drawer(
                         title: "Pairing unavailable",
                         body: err_body,
                         page: 0u32,
+                        theme: env.theme.clone(),
                     },
                 })
             }
@@ -701,6 +724,7 @@ pub fn emit_render_drawer(
                     detail: c.address.clone(),
                     action: cid_str.clone(),
                     arg: cid_str,
+                    icon: "unpair",
                 })
             }
             effects.push(UiEffect.Render {
@@ -710,6 +734,7 @@ pub fn emit_render_drawer(
                     items,
                     empty_text: "No paired contacts",
                     page: clamped_page,
+                    theme: env.theme.clone(),
                 },
             })
         }
@@ -721,7 +746,7 @@ pub fn emit_render_drawer(
             }
             effects.push(UiEffect.Render {
                 terminal_id: state.id.clone(),
-                screen: lark_edge.ScreenSpec.Detail { title, body, page: clamped_page },
+                screen: lark_edge.ScreenSpec.Detail { title, body, page: clamped_page, theme: env.theme.clone() },
             })
         }
     }
@@ -806,9 +831,8 @@ priv fn handle_volume_step(
     effects.push(UiEffect.Volume { terminal_id: state.id.clone(), level: lvl })
     effects.push(UiEffect.Render {
         terminal_id: state.id.clone(),
-        screen: lark_edge.ScreenSpec.Volume { level: lvl },
+        screen: lark_edge.ScreenSpec.Volume { level: lvl, theme: env.theme.clone() },
     })
-    let _ = env
     effects.push(UiEffect.Notify)
 }
 
@@ -849,8 +873,9 @@ pub fn handle_pointer(
             effects.push(UiEffect.Notify)
             return
         }
-        // Stop active audio cleanly when barging in from Speaking/Thinking.
+        // Stop active audio cleanly when barging in from Speaking/Thinking, then start hardware mic capture.
         transition_mode(mut state, TerminalMode.Recording { intercom_target: .None }, "rec_ended", mut effects)
+        effects.push(UiEffect.StartRec { terminal_id: state.id.clone() })
         emit_render_home(mut db, mut state, LiveStatus.Recording, .None, env, mut effects)
         effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Tap })
         effects.push(UiEffect.Notify)
@@ -919,7 +944,15 @@ pub fn handle_pointer(
         }
         return
     }
-    if action == "rec-cancel" || action == "rec-send" {
+    if action == "rec-cancel" {
+        state.reply = .None
+        transition_mode(mut state, TerminalMode.Idle, "cancelled", mut effects)
+        effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Cancel })
+        emit_render_home(mut db, mut state, LiveStatus.Idle, .None, env, mut effects)
+        effects.push(UiEffect.Notify)
+        return
+    }
+    if action == "rec-send" {
         return
     }
 
@@ -978,7 +1011,7 @@ pub fn handle_pointer(
         effects.push(UiEffect.Volume { terminal_id: state.id.clone(), level: clamped })
         effects.push(UiEffect.Render {
             terminal_id: state.id.clone(),
-            screen: lark_edge.ScreenSpec.Volume { level: clamped },
+            screen: lark_edge.ScreenSpec.Volume { level: clamped, theme: env.theme.clone() },
         })
         return
     }

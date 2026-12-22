@@ -1,0 +1,125 @@
+namespace lark_pixel
+
+/// Time-of-day atmosphere grading matching `brain/src/edge/pixel/lut.ts`.
+/// Applied only to world background + companion sprite so UI chrome stays crisp.
+pub const GRADE_DAY: u8 = 0
+pub const GRADE_DAWN: u8 = 1
+pub const GRADE_DUSK: u8 = 2
+pub const GRADE_NIGHT: u8 = 3
+pub const GRADE_BLEND: u8 = 4
+
+priv fn phase_endpoints(phase: u8) -> ((u32, u32, u32), (u32, u32, u32)) {
+    match phase {
+        1 => ((22, 8, 10), (255, 224, 194))     // Dawn
+        2 => ((26, 8, 18), (255, 198, 152))     // Dusk
+        3 => ((2, 4, 24), (105, 125, 195))      // Night
+        _ => ((0, 0, 0), (255, 255, 255))       // Day
+    }
+}
+
+priv fn eval_phase_channel(phase: u8, ch: u8, val: u8) -> u8 {
+    let (sh, li) = phase_endpoints(phase)
+    let s: u32 = match ch { 0 => sh.0, 1 => sh.1, _ => sh.2 }
+    let l: u32 = match ch { 0 => li.0, 1 => li.1, _ => li.2 }
+    let i = val.to_u32()
+    ((s * (255u32 - i) + l * i + 127u32) / 255u32).to_u8()
+}
+
+/// Returns the atmosphere grade key (`0..51`) for local `minute_of_day` in `0..1440`.
+pub fn grade_for_minutes(minute_of_day: i32) -> u8 {
+    let wrapped = ((minute_of_day % 1440) + 1440) % 1440
+    let slot = wrapped / 30
+    let m = slot * 30 + 15
+    let edges: [(i32, u8, u8); 4] = [
+        (5i32 * 60 + 30, GRADE_NIGHT, GRADE_DAWN),
+        (8i32 * 60 + 30, GRADE_DAWN, GRADE_DAY),
+        (17i32 * 60, GRADE_DAY, GRADE_DUSK),
+        (20i32 * 60 + 30, GRADE_DUSK, GRADE_NIGHT),
+    ]
+    let phase: u8 = GRADE_NIGHT
+    for e in edges {
+        if m >= e.0 {
+            phase = e.2
+        }
+        let weight = m - e.0 + 60
+        if weight > 0 && weight < 120 {
+            return GRADE_BLEND + slot.to_u8()
+        }
+    }
+    phase
+}
+
+priv fn build_grade_luts(grade: u8) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let r_lut = Vec.zeroed_u8(256)
+    let g_lut = Vec.zeroed_u8(256)
+    let b_lut = Vec.zeroed_u8(256)
+    if grade < GRADE_BLEND {
+        for i in 0u32..256 {
+            let v = i.to_u8()
+            r_lut[i.to_u64()] = eval_phase_channel(grade, 0, v)
+            g_lut[i.to_u64()] = eval_phase_channel(grade, 1, v)
+            b_lut[i.to_u64()] = eval_phase_channel(grade, 2, v)
+        }
+        return (move r_lut, move g_lut, move b_lut)
+    }
+    let slot = (grade - GRADE_BLEND).to_i32()
+    let m = slot * 30 + 15
+    let edges: [(i32, u8, u8); 4] = [
+        (5i32 * 60 + 30, GRADE_NIGHT, GRADE_DAWN),
+        (8i32 * 60 + 30, GRADE_DAWN, GRADE_DAY),
+        (17i32 * 60, GRADE_DAY, GRADE_DUSK),
+        (20i32 * 60 + 30, GRADE_DUSK, GRADE_NIGHT),
+    ]
+    let before_p: u8 = GRADE_DAY
+    let after_p: u8 = GRADE_DAY
+    let weight: u32 = 0
+    let matched = false
+    for e in edges {
+        let w = m - e.0 + 60
+        if w > 0 && w < 120 {
+            before_p = e.1
+            after_p = e.2
+            weight = w.to_u32()
+            matched = true
+            break
+        }
+    }
+    if !matched {
+        for i in 0u32..256 {
+            let v = i.to_u8()
+            r_lut[i.to_u64()] = v
+            g_lut[i.to_u64()] = v
+            b_lut[i.to_u64()] = v
+        }
+        return (move r_lut, move g_lut, move b_lut)
+    }
+    let inv_w = 120u32 - weight
+    for i in 0u32..256 {
+        let v = i.to_u8()
+        let r0 = eval_phase_channel(before_p, 0, v).to_u32()
+        let r1 = eval_phase_channel(after_p, 0, v).to_u32()
+        r_lut[i.to_u64()] = ((r0 * inv_w + r1 * weight + 60u32) / 120u32).to_u8()
+
+        let g0 = eval_phase_channel(before_p, 1, v).to_u32()
+        let g1 = eval_phase_channel(after_p, 1, v).to_u32()
+        g_lut[i.to_u64()] = ((g0 * inv_w + g1 * weight + 60u32) / 120u32).to_u8()
+
+        let b0 = eval_phase_channel(before_p, 2, v).to_u32()
+        let b1 = eval_phase_channel(after_p, 2, v).to_u32()
+        b_lut[i.to_u64()] = ((b0 * inv_w + b1 * weight + 60u32) / 120u32).to_u8()
+    }
+    (move r_lut, move g_lut, move b_lut)
+}
+
+/// Applies the atmosphere LUT in-place to an RGBA8 pixel buffer (`4 * pixels` bytes).
+pub fn apply_atmosphere_lut(mut rgba: Vec<u8>, grade: u8) {
+    if grade == GRADE_DAY || grade >= GRADE_BLEND + 48 { return }
+    let (r_lut, g_lut, b_lut) = build_grade_luts(grade)
+    let i: u64 = 0
+    while i + 2 < rgba.len() {
+        rgba[i] = r_lut[rgba[i].to_u64()]
+        rgba[i + 1] = g_lut[rgba[i + 1].to_u64()]
+        rgba[i + 2] = b_lut[rgba[i + 2].to_u64()]
+        i += 4
+    }
+}

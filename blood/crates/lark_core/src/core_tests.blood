@@ -521,12 +521,19 @@ test "ui: 1-tap intercom drawer, memories detail with Saved by + bullets, stats,
         assert has_preview_voice_effect(effs.view_of(), "box3-1", "zoey")
         assert (db.get_companion("ember")?) is .Some(c) && c.voice == "zoey"
 
-        // 6. Listen barge-in while Speaking stops audio cleanly.
+        // 6. Listen barge-in while Speaking stops audio cleanly AND starts hardware mic capture!
         tstate.mode = TerminalMode.Speaking { stream_id: 9u32, audio: .None, caption: "Hello", active_turn: false }
         effs.clear()
         handle_pointer(mut db, mut tstate, "listen", "", env, mut effs)
         assert has_stop_audio_effect(effs.view_of(), "box3-1")
+        assert has_start_rec_effect(effs.view_of(), "box3-1")
         assert tstate.mode == TerminalMode.Recording { intercom_target: .None }
+
+        // 6b. Tapping rec-cancel while Recording immediately cancels capture and returns to Idle Home.
+        effs.clear()
+        handle_pointer(mut db, mut tstate, "rec-cancel", "", env, mut effs)
+        assert tstate.mode == TerminalMode.Idle
+        assert has_chime_effect(effs.view_of(), "box3-1", lark_edge.ChimeKind.Cancel)
 
         // 7. Muted mic rejects listen cleanly with Cancel chime.
         tstate.sensors = .Some(TerminalSensorsSnapshot { muted: true, env_valid: false, imu_valid: false })

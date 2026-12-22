@@ -34,17 +34,21 @@ pub struct HomeState {
     pub caption: str = ""
     pub show_intercom: bool = true
     pub companion_name: str = "Lark"
+    pub bg_rgba: Option<PixelImage> = .None
+    pub pose_rgba: Option<PixelImage> = .None
+    pub grade: u8 = GRADE_DAY
     pub portrait_rgb565: Option<Vec<u8>> = .None
     pub portrait_side: u32 = 0
 }
 
-/// Item entry for `render_list` (Menu, Intercom, Memories, Unpair).
+/// Item entry for `render_list` and `render_menu_grid` (Menu, Intercom, Memories, Unpair).
 pub struct ListItem {
     pub id: str
     pub label: str
     pub detail: str = ""
     pub action: str = ""
     pub arg: str = ""
+    pub icon: str = ""
 }
 
 /// Voice option for `render_voice`.
@@ -104,6 +108,130 @@ pub fn hit_test(targets: [HitTarget], x: u32, y: u32) -> Option<HitTarget> {
     .None
 }
 
+/// Returns the pose tuple index (`0=idle`, `2=talk`, `3=think`) for `status`.
+pub fn pose_index_for_status(status: HomeStatus) -> u64 {
+    match status {
+        .Thinking => 3u64
+        .Speaking => 2u64
+        _ => 0u64
+    }
+}
+
+priv struct LogicalSpec {
+    pub lw: u32
+    pub lh: u32
+    pub art_scale: u32
+    pub sx0: i32
+    pub sy0: i32
+    pub sx1: i32
+    pub sy1: i32
+    pub sw: i32
+    pub sh: i32
+}
+
+priv fn logical_spec(spec: DisplaySpec) -> LogicalSpec {
+    if spec.round && spec.w == VOCAT_SIDE && spec.h == VOCAT_SIDE {
+        return LogicalSpec {
+            lw: 120, lh: 120, art_scale: 3,
+            sx0: 18, sy0: 18, sx1: 102, sy1: 102,
+            sw: 84, sh: 84,
+        }
+    }
+    if !spec.round && spec.w == BOX3_W && spec.h == BOX3_H {
+        return LogicalSpec {
+            lw: 160, lh: 120, art_scale: 2,
+            sx0: 4, sy0: 4, sx1: 156, sy1: 116,
+            sw: 152, sh: 112,
+        }
+    }
+    let scale: u32 = if spec.round && spec.w >= 300 && spec.w % 3 == 0 && spec.h % 3 == 0 {
+        3
+    } else if spec.w >= 240 && spec.w % 2 == 0 && spec.h % 2 == 0 {
+        2
+    } else {
+        1
+    }
+    let lw = spec.w / scale
+    let lh = spec.h / scale
+    let sx0 = (spec.safe_x / scale).to_i32()
+    let sy0 = (spec.safe_y / scale).to_i32()
+    let sx1 = ((spec.safe_x + spec.safe_w) / scale).to_i32()
+    let sy1 = ((spec.safe_y + spec.safe_h) / scale).to_i32()
+    LogicalSpec { lw, lh, art_scale: scale, sx0, sy0, sx1, sy1, sw: sx1 - sx0, sh: sy1 - sy0 }
+}
+
+priv struct TextOp {
+    pub x: u32
+    pub y: u32
+    pub w: u32
+    pub h: u32
+    pub centered: bool
+    pub bold: bool
+    pub text: str
+    pub scale: u32
+    pub color: Color
+}
+
+priv fn push_text(mut ops: Vec<TextOp>, x: u32, y: u32, text: str, scale: u32, bold: bool, color: Color) {
+    if text.is_empty() { return }
+    ops.push(TextOp { x, y, w: 0, h: 0, centered: false, bold, text: text.clone(), scale, color })
+}
+
+priv fn push_centered_text(
+    mut ops: Vec<TextOp>,
+    lx: i32,
+    ly: i32,
+    lw: i32,
+    lh: i32,
+    art_scale: u32,
+    text: str,
+    scale: u32,
+    bold: bool,
+    color: Color,
+) {
+    if text.is_empty() || lw <= 0 || lh <= 0 { return }
+    let s = art_scale
+    ops.push(TextOp {
+        x: (if lx < 0 { 0u32 } else { lx.to_u32() }) * s,
+        y: (if ly < 0 { 0u32 } else { ly.to_u32() }) * s,
+        w: lw.to_u32() * s,
+        h: lh.to_u32() * s,
+        centered: true,
+        bold,
+        text: text.clone(),
+        scale,
+        color,
+    })
+}
+
+priv fn apply_text_ops(mut fb: Framebuffer, ops: [TextOp]) {
+    for op in ops {
+        if op.centered {
+            if op.bold {
+                fb.draw_text_centered_bold(op.x, op.y, op.w, op.h, op.text, op.scale, op.color)
+            } else {
+                fb.draw_text_centered(op.x, op.y, op.w, op.h, op.text, op.scale, op.color)
+            }
+        } else if op.bold {
+            fb.draw_text_bold(op.x, op.y, op.text, op.scale, op.color)
+        } else {
+            fb.draw_text(op.x, op.y, op.text, op.scale, op.color)
+        }
+    }
+}
+
+priv fn finish_screen(
+    c: PixelCanvas,
+    spec: DisplaySpec,
+    ls: LogicalSpec,
+    ops: [TextOp],
+    move targets: Vec<HitTarget>,
+) -> RenderedScreen {
+    let fb = c.scale_nearest_to_fb(ls.art_scale, spec.w, spec.h)
+    apply_text_ops(mut fb, ops)
+    RenderedScreen { fb: move fb, targets: move targets }
+}
+
 priv fn accent_color(accent: CardAccent) -> Color {
     match accent {
         .Mint => COLOR_MINT
@@ -114,18 +242,8 @@ priv fn accent_color(accent: CardAccent) -> Color {
     }
 }
 
-priv fn draw_panel(
-    mut fb: Framebuffer,
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-    bg: Color,
-    border: Color,
-) {
-    let r: u32 = if w >= 16 && h >= 16 { 6 } else { 2 }
-    fb.fill_round_rect(x, y, w, h, r, bg)
-    fb.stroke_round_rect(x, y, w, h, r, 2, border)
+priv fn effective_theme(theme: PixelTheme) -> PixelTheme {
+    if theme.border.a == 0 { default_theme() } else { theme }
 }
 
 priv fn push_target(
@@ -150,288 +268,433 @@ priv fn push_target(
     })
 }
 
-priv fn nav_bar_height(spec: DisplaySpec) -> u32 {
-    if spec.round { 42 } else { 40 }
+priv fn push_logical_target(
+    mut targets: Vec<HitTarget>,
+    art_scale: u32,
+    id: str,
+    action: str,
+    arg: str,
+    lx: i32,
+    ly: i32,
+    lw: i32,
+    lh: i32,
+) {
+    if lw <= 0 || lh <= 0 || lx < 0 || ly < 0 { return }
+    push_target(
+        mut targets,
+        id,
+        action,
+        arg,
+        lx.to_u32() * art_scale,
+        ly.to_u32() * art_scale,
+        lw.to_u32() * art_scale,
+        lh.to_u32() * art_scale,
+    )
 }
 
-/// Draw standard paginated bottom nav bar (`< Prev`, `Back`, `Next >`) inside `spec.safe`.
+priv fn nav_height_logical(spec: DisplaySpec) -> i32 {
+    if spec.round { 16 } else { 24 } // 48 px physical on both VoCat (3x) and BOX-3 (2x)
+}
+
+/// Draw crisp pixel-art paginated bottom nav bar (`< Prev`, `Back`, `Next >`) matching `screens.ts`.
 priv fn draw_nav_bar(
-    mut fb: Framebuffer,
+    mut c: PixelCanvas,
+    mut ops: Vec<TextOp>,
     mut targets: Vec<HitTarget>,
     spec: DisplaySpec,
+    ls: LogicalSpec,
     page: u32,
     total_pages: u32,
+    border: Color,
 ) {
-    let nav_h = nav_bar_height(spec)
-    let y = spec.safe_y + spec.safe_h - nav_h
-    let x0 = spec.safe_x
-    let gap: u32 = 6
-    let btn_w = (spec.safe_w - gap * 2) / 3
+    let nav_h = nav_height_logical(spec)
+    let y = ls.sy1 - nav_h
+    let x0 = ls.sx0
+    let w = ls.sw
+    let gap: i32 = 3
+    let btn_w = (w - 2 * gap) / 3
+
     let left_x = x0
     let mid_x = x0 + btn_w + gap
-    let right_x = x0 + (btn_w + gap) * 2
-    let right_w = spec.safe_x + spec.safe_w - right_x
+    let right_x = x0 + 2 * (btn_w + gap)
+    let right_w = ls.sx1 - right_x
 
     if page > 0 {
-        draw_panel(mut fb, left_x, y, btn_w, nav_h, COLOR_TILE_BG, COLOR_TILE_BORDER)
-        fb.draw_text_centered(left_x, y, btn_w, nav_h, "< Prev", spec.body_scale, COLOR_INK)
+        c.panel(left_x, y, btn_w, nav_h, COLOR_TILE_BG, border)
+        push_centered_text(mut ops, left_x, y, btn_w, nav_h, ls.art_scale, "< Prev", spec.body_scale, false, COLOR_INK)
         let prev_arg = std.text.show(page - 1)
-        push_target(mut targets, "menu-prev", "menu-page", prev_arg, left_x, y, btn_w, nav_h)
+        push_logical_target(mut targets, ls.art_scale, "menu-prev", "menu-page", prev_arg, left_x, y, btn_w, nav_h)
     } else if total_pages > 1 {
         let p_str = "${page + 1}/${total_pages}"
-        fb.draw_text_centered(left_x, y, btn_w, nav_h, p_str, spec.body_scale, COLOR_MUTED)
+        push_centered_text(mut ops, left_x, y, btn_w, nav_h, ls.art_scale, p_str, spec.body_scale, false, COLOR_MUTED)
     }
 
-    draw_panel(mut fb, mid_x, y, btn_w, nav_h, COLOR_TILE_BG, COLOR_TILE_BORDER)
-    fb.draw_text_centered(mid_x, y, btn_w, nav_h, "Back", spec.body_scale, COLOR_INK)
-    push_target(mut targets, "menu-back", "menu-back", "", mid_x, y, btn_w, nav_h)
+    c.panel(mid_x, y, btn_w, nav_h, COLOR_TILE_BG, border)
+    push_centered_text(mut ops, mid_x, y, btn_w, nav_h, ls.art_scale, "Back", spec.body_scale, false, COLOR_INK)
+    push_logical_target(mut targets, ls.art_scale, "menu-back", "menu-back", "", mid_x, y, btn_w, nav_h)
 
     if page + 1 < total_pages {
-        draw_panel(mut fb, right_x, y, right_w, nav_h, COLOR_TILE_BG, COLOR_TILE_BORDER)
-        fb.draw_text_centered(right_x, y, right_w, nav_h, "Next >", spec.body_scale, COLOR_INK)
+        c.panel(right_x, y, right_w, nav_h, COLOR_TILE_BG, border)
+        push_centered_text(mut ops, right_x, y, right_w, nav_h, ls.art_scale, "Next >", spec.body_scale, false, COLOR_INK)
         let next_arg = std.text.show(page + 1)
-        push_target(mut targets, "menu-next", "menu-page", next_arg, right_x, y, right_w, nav_h)
+        push_logical_target(mut targets, ls.art_scale, "menu-next", "menu-page", next_arg, right_x, y, right_w, nav_h)
     } else if page > 0 && total_pages > 1 {
         let p_str = "${page + 1}/${total_pages}"
-        fb.draw_text_centered(right_x, y, right_w, nav_h, p_str, spec.body_scale, COLOR_MUTED)
+        push_centered_text(mut ops, right_x, y, right_w, nav_h, ls.art_scale, p_str, spec.body_scale, false, COLOR_MUTED)
     }
 }
 
-priv fn draw_default_sky_bg(mut fb: Framebuffer) {
-    let horizon = (fb.h * 2) / 3
-    let bands = [
-        Color.rgb(154, 198, 236),
-        Color.rgb(175, 214, 242),
-        Color.rgb(198, 228, 246),
-        Color.rgb(222, 239, 247),
-        Color.rgb(242, 242, 234),
-    ]
-    let band_h = if horizon >= 5 { horizon / 5 } else { 1 }
-    for b in 0u32..5 {
-        let by = b * band_h
-        let bh = if b == 4 { horizon - by } else { band_h }
-        fb.fill_rect(0, by, fb.w, bh, bands[b.to_u64()])
+priv fn blit_centered_bg(mut c: PixelCanvas, bg_opt: Option<PixelImage>) {
+    let .Some(bg) = bg_opt else {
+        draw_default_pixel_background(mut c)
+        return
     }
-    // Soft rolling meadow below horizon.
-    fb.fill_rect(0, horizon, fb.w, 12, Color.rgb(132, 184, 132))
-    fb.fill_rect(0, horizon + 12, fb.w, fb.h - horizon - 12, Color.rgb(96, 148, 108))
-    // Subtle pixel clouds.
-    let cloud = Color.rgb(252, 250, 246)
-    fb.fill_round_rect(fb.w / 6, fb.h / 6, 48, 14, 5, cloud)
-    fb.fill_round_rect((fb.w * 2) / 3, fb.h / 4, 56, 16, 6, cloud)
+    if bg.w == 0 || bg.h == 0 || bg.rgba.len() < bg.w.to_u64() * bg.h.to_u64() * 4 {
+        draw_default_pixel_background(mut c)
+        return
+    }
+    let ox = (c.w.to_i32() - bg.w.to_i32()) / 2
+    let oy = (c.h.to_i32() - bg.h.to_i32()) / 2
+    c.blit_image(ox, oy, bg)
 }
 
-priv fn draw_fallback_face(mut fb: Framebuffer, cx: u32, cy: u32, r: u32, status: HomeStatus) {
-    let body = match status {
-        .Sleeping => Color.rgb(122, 145, 178)
-        .Recording => COLOR_PEACH
-        .Thinking => COLOR_WARN
-        .Speaking => COLOR_MINT
-        .Idle => COLOR_MINT
-    }
-    let outline = Color.rgb(52, 40, 58)
-    let cheek = COLOR_PEACH
-    fb.fill_circle(cx, cy, r + 4, outline)
-    fb.fill_circle(cx, cy, r, body)
-    // Highlight.
-    fb.fill_circle(cx - r / 3, cy - r / 3, r / 6, Color.rgb(240, 252, 248))
-    let eye_dx = r / 3
-    let eye_y = cy - r / 8
-    match status {
-        .Sleeping => {
-            fb.fill_rect(cx - eye_dx - 7, eye_y, 14, 4, outline)
-            fb.fill_rect(cx + eye_dx - 7, eye_y, 14, 4, outline)
-            fb.draw_text(cx + r / 2, cy - r, "Zzz", 2, COLOR_INK)
-        }
-        .Thinking => {
-            fb.fill_circle(cx - eye_dx + 3, eye_y - 3, 5, outline)
-            fb.fill_circle(cx + eye_dx + 3, eye_y - 3, 5, outline)
-            fb.fill_rect(cx - 6, cy + r / 3, 12, 4, outline)
-        }
-        .Speaking => {
-            fb.fill_circle(cx - eye_dx, eye_y, 6, outline)
-            fb.fill_circle(cx + eye_dx, eye_y, 6, outline)
-            fb.fill_round_rect(cx - 12, cy + r / 4, 24, 14, 6, outline)
-            fb.fill_round_rect(cx - 8, cy + r / 4 + 3, 16, 8, 4, Color.rgb(235, 130, 145))
-        }
-        _ => {
-            fb.fill_circle(cx - eye_dx, eye_y, 6, outline)
-            fb.fill_circle(cx + eye_dx, eye_y, 6, outline)
-            fb.fill_circle(cx - eye_dx - 8, cy + r / 6, 5, cheek)
-            fb.fill_circle(cx + eye_dx + 8, cy + r / 6, 5, cheek)
-            fb.fill_round_rect(cx - 10, cy + r / 3, 20, 5, 2, outline)
-        }
-    }
-}
-
-/// Render the Home screen (Idle, Recording, Thinking, Speaking, Sleeping).
-/// All hit targets remain strictly inside `spec.safe` and non-overlapping.
+/// Render the pixel-art Home screen (Idle, Recording, Thinking, Speaking, Sleeping)
+/// matching `brain/src/edge/pixel/screens.ts` (`120x120 @ 3x` on VoCat, `160x120 @ 2x` on BOX-3).
 pub fn render_home(spec: DisplaySpec, state: HomeState) -> RenderedScreen {
-    let fb = Framebuffer.new(spec.w, spec.h)
-    if state.status is .Sleeping {
-        fb.fill(COLOR_PANEL_BG)
-    } else {
-        draw_default_sky_bg(mut fb)
-    }
-    let targets: Vec<HitTarget> = []
-    let btn_h = nav_bar_height(spec)
-    let gap: u32 = 8
-    let btn_y = spec.safe_y + spec.safe_h - btn_h
-    let top_h = spec.safe_h - btn_h - gap
+    let ls = logical_spec(spec)
+    let c = PixelCanvas.new(ls.lw, ls.lh)
+    let caption = state.caption.trim()
+    let is_compact_top = !caption.is_empty()
+        && ((state.status is .Idle) || (state.status is .Recording) || (state.status is .Sleeping))
 
-    // Draw companion portrait or procedural fallback face centered in upper safe area.
-    let face_cx = spec.safe_x + spec.safe_w / 2
-    let face_cy = spec.safe_y + top_h / 2
-    let drew_portrait = match state.portrait_rgb565 {
-        .Some(buf) => {
+    if state.status is .Sleeping {
+        c.fill(COLOR_PANEL_BG)
+    } else {
+        blit_centered_bg(mut c, state.bg_rgba.clone())
+    }
+
+    // Companion pose sprite on the logical pixel grid.
+    let use_legacy_rgb565 = state.pose_rgba.is_none() && state.portrait_rgb565.is_some() && state.portrait_side > 0
+    if !use_legacy_rgb565 {
+        let pose = match state.pose_rgba {
+            .Some(img) if img.w > 0 && img.h > 0 => img.clone()
+            _ => {
+                let ph = placeholder_poses_rgba()
+                ph[pose_index_for_status(state.status)].clone()
+            }
+        }
+        let px = (ls.lw.to_i32() - pose.w.to_i32()) / 2
+        let py = if !caption.is_empty() && !is_compact_top {
+            let cand = ls.sy0 - 4
+            if cand < 4 { 4i32 } else { cand }
+        } else if is_compact_top {
+            ls.sy0 + 8
+        } else {
+            ls.sy0 + 2
+        }
+        c.blit_image(px, py, pose)
+    }
+
+    // Atmosphere time-of-day grade applies ONLY to world + companion, never UI chrome.
+    if !(state.status is .Sleeping) {
+        c.apply_lut(state.grade)
+    }
+
+    let ops: Vec<TextOp> = []
+    let targets: Vec<HitTarget> = []
+    let btn_h = nav_height_logical(spec)
+
+    // 8x8 pixel status badge in top-right safe corner (recording, thinking, speaking).
+    let status_spr_opt = status_sprite(state.status)
+    if status_spr_opt is .Some(spr) {
+        let sx = ls.sx1 - 11
+        let sy = ls.sy0 + 1
+        c.panel(sx - 1, sy - 1, 10, 10, COLOR_PANEL_BG, COLOR_PANEL_BORDER)
+        c.blit_sprite(sx, sy, spr.view_of(), 1)
+    }
+
+    // Interactive action controls.
+    match state.status {
+        .Recording => {
+            let y = ls.sy1 - btn_h
+            let gap: i32 = 4
+            let bw = (ls.sw - gap) / 2
+            let rx = ls.sx0 + bw + gap
+            let rw = ls.sx1 - rx
+            c.panel(ls.sx0, y, bw, btn_h, COLOR_TILE_BG, COLOR_DANGER)
+            c.panel(rx, y, rw, btn_h, COLOR_TILE_BG, COLOR_MINT)
+            push_centered_text(mut ops, ls.sx0, y, bw, btn_h, ls.art_scale, "Cancel", spec.body_scale, false, COLOR_DANGER)
+            push_centered_text(mut ops, rx, y, rw, btn_h, ls.art_scale, "Send", spec.body_scale, true, COLOR_MINT)
+            push_logical_target(mut targets, ls.art_scale, "rec-cancel", "rec-cancel", "", ls.sx0, y, bw, btn_h)
+            push_logical_target(mut targets, ls.art_scale, "rec-send", "rec-send", "", rx, y, rw, btn_h)
+        }
+        .Thinking | .Speaking => {
+            let btn_w: i32 = if spec.round { 42 } else { 48 }
+            let bx0 = (ls.lw.to_i32() - btn_w) / 2
+            let by0 = ls.sy1 - btn_h
+            if caption.is_empty() {
+                c.panel(bx0, by0, btn_w, btn_h, COLOR_PANEL_BG, COLOR_DANGER)
+                push_centered_text(mut ops, bx0, by0, btn_w, btn_h, ls.art_scale, "Stop", spec.body_scale, false, COLOR_DANGER)
+                push_logical_target(mut targets, ls.art_scale, "stop", "stop", "", bx0, by0, btn_w, btn_h)
+            } else {
+                // Full-width bottom speech bubble; tapping anywhere on the bottom panel stops playback.
+                let box_h: i32 = if spec.round { 30 } else { 34 }
+                push_logical_target(mut targets, ls.art_scale, "stop", "stop", "", ls.sx0, ls.sy1 - box_h, ls.sw, box_h)
+            }
+        }
+        .Idle | .Sleeping => {
+            // Full-screen listen/wake hit box FIRST (lowest priority in reverse-scan hit_test),
+            // so tapping anywhere outside Call/Menu starts listening.
+            push_target(mut targets, "listen", "listen", "", 0, 0, spec.w, spec.h)
+
+            let y = ls.sy1 - btn_h
+            if state.show_intercom {
+                let ic_w: i32 = if spec.round { 36 } else { 54 }
+                c.panel(ls.sx0, y, ic_w, btn_h, COLOR_PANEL_BG, COLOR_PEACH)
+                let text_x0 = if spec.round {
+                    let mini = mini_intercom_sprite()
+                    c.blit_sprite(ls.sx0 + 3, y + (btn_h - 8) / 2, mini.view_of(), 1)
+                    ls.sx0 + 12
+                } else {
+                    if menu_sprite("intercom") is .Some(spr) {
+                        c.blit_sprite(ls.sx0 + 4, y + (btn_h - 12) / 2, spr.view_of(), 1)
+                    }
+                    ls.sx0 + 17
+                }
+                push_centered_text(
+                    mut ops,
+                    text_x0,
+                    y,
+                    ls.sx0 + ic_w - 2 - text_x0,
+                    btn_h,
+                    ls.art_scale,
+                    "Call",
+                    spec.body_scale,
+                    false,
+                    COLOR_PEACH,
+                )
+                push_logical_target(mut targets, ls.art_scale, "intercom", "menu-open", "intercom", ls.sx0, y, ic_w, btn_h)
+            }
+
+            let menu_w: i32 = if spec.round { 28 } else { 40 }
+            let menu_x = ls.sx1 - menu_w
+            c.panel(menu_x, y, menu_w, btn_h, COLOR_PANEL_BG, COLOR_PANEL_BORDER)
+            push_centered_text(mut ops, menu_x, y, menu_w, btn_h, ls.art_scale, "Menu", spec.body_scale, false, COLOR_INK)
+            push_logical_target(mut targets, ls.art_scale, "menu", "menu-open", "menu", menu_x, y, menu_w, btn_h)
+        }
+    }
+
+    // Caption pill (top compact for Idle/Recording; bottom speech panel for Thinking/Speaking).
+    if is_compact_top {
+        let pill_h: i32 = if spec.round { 10 } else { 12 }
+        let pill_x1 = if status_spr_opt.is_some() { ls.sx1 - 13 } else { ls.sx1 }
+        let pill_w = pill_x1 - ls.sx0
+        let border = if state.status is .Recording { COLOR_PEACH } else { COLOR_PANEL_BORDER }
+        let ink = if state.status is .Recording { COLOR_PEACH } else { COLOR_INK }
+        c.panel(ls.sx0, ls.sy0, pill_w, pill_h, COLOR_PANEL_BG, border)
+        let phys_w = pill_w.to_u32() * ls.art_scale
+        let max_w = if phys_w > 10 { phys_w - 10 } else { 8 }
+        let label = truncate_text(caption, max_w, spec.body_scale)
+        push_centered_text(mut ops, ls.sx0, ls.sy0, pill_w, pill_h, ls.art_scale, label, spec.body_scale, false, ink)
+    } else if !caption.is_empty() {
+        let box_h: i32 = if spec.round { 30 } else { 34 }
+        let box_y = ls.sy1 - box_h
+        c.panel(ls.sx0, box_y, ls.sw, box_h, COLOR_PANEL_BG, COLOR_PANEL_BORDER)
+        let phys_x0 = ls.sx0.to_u32() * ls.art_scale
+        let phys_y0 = box_y.to_u32() * ls.art_scale
+        let phys_w = ls.sw.to_u32() * ls.art_scale
+        let phys_h = box_h.to_u32() * ls.art_scale
+        let pad_x: u32 = 8
+        let pad_y: u32 = 8
+        let max_w = if phys_w > pad_x * 2 { phys_w - pad_x * 2 } else { 16 }
+        let line_h = FONT_LINE_HEIGHT * spec.body_scale
+        let max_lines: u64 = if phys_h > pad_y * 2 {
+            let m = ((phys_h - pad_y * 2) / line_h).to_u64()
+            if m == 0 { 1 } else { m }
+        } else {
+            1
+        }
+        let lines = wrap_text(caption, max_w, spec.body_scale, max_lines)
+        for i in 0u64..lines.len() {
+            push_text(mut ops, phys_x0 + pad_x, phys_y0 + pad_y + i.to_u32() * line_h, lines[i], spec.body_scale, false, COLOR_INK)
+        }
+    }
+
+    let fb = c.scale_nearest_to_fb(ls.art_scale, spec.w, spec.h)
+    if use_legacy_rgb565 {
+        if state.portrait_rgb565 is .Some(buf) {
             let ps = state.portrait_side
             if ps > 0 && buf.len() >= ps.to_u64() * ps.to_u64() * 2 {
                 let px = if spec.w > ps { (spec.w - ps) / 2 } else { 0 }
-                let py = if face_cy > ps / 2 { face_cy - ps / 2 } else { spec.safe_y }
+                let py = spec.safe_y + 10
                 fb.blit_rgb565(px, py, buf.view_of(), ps, ps, .Some(TRANSPARENT_KEY_565))
-                true
-            } else {
-                false
             }
         }
-        .None => false
     }
-    if !drew_portrait {
-        let face_r: u32 = if spec.round { 56 } else { 44 }
-        draw_fallback_face(mut fb, face_cx, face_cy, face_r, state.status)
-    }
-
-    // Status pill at top of safe area when caption is provided or status is active.
-    let pill_text = if !state.caption.is_empty() {
-        state.caption.clone()
-    } else {
-        match state.status {
-            .Recording => "Listening..."
-            .Thinking => "Thinking..."
-            .Speaking => "Speaking..."
-            .Sleeping => "Sleeping"
-            .Idle => ""
-        }
-    }
-    if !pill_text.is_empty() {
-        let pill_h: u32 = 28
-        let pill_border = match state.status {
-            .Recording => COLOR_PEACH
-            .Thinking => COLOR_WARN
-            .Speaking => COLOR_MINT
-            _ => COLOR_PANEL_BORDER
-        }
-        draw_panel(mut fb, spec.safe_x, spec.safe_y, spec.safe_w, pill_h, COLOR_PANEL_BG, pill_border)
-        let clipped = truncate_text(pill_text, spec.safe_w - 16, spec.body_scale)
-        fb.draw_text_centered(spec.safe_x, spec.safe_y, spec.safe_w, pill_h, clipped, spec.body_scale, COLOR_INK)
-    }
-
-    // Interactive action controls strictly inside safe area.
-    match state.status {
-        .Recording => {
-            let bw = (spec.safe_w - gap) / 2
-            let rx = spec.safe_x + bw + gap
-            let rw = spec.safe_x + spec.safe_w - rx
-            draw_panel(mut fb, spec.safe_x, btn_y, bw, btn_h, COLOR_TILE_BG, COLOR_DANGER)
-            fb.draw_text_centered(spec.safe_x, btn_y, bw, btn_h, "Cancel", spec.body_scale, COLOR_DANGER)
-            push_target(mut targets, "rec-cancel", "rec-cancel", "", spec.safe_x, btn_y, bw, btn_h)
-
-            draw_panel(mut fb, rx, btn_y, rw, btn_h, COLOR_TILE_BG, COLOR_MINT)
-            fb.draw_text_centered(rx, btn_y, rw, btn_h, "Send", spec.body_scale, COLOR_MINT)
-            push_target(mut targets, "rec-send", "rec-send", "", rx, btn_y, rw, btn_h)
-        }
-        .Thinking | .Speaking => {
-            let bw: u32 = if spec.round { 120 } else { 112 }
-            let bx = spec.safe_x + (spec.safe_w - bw) / 2
-            draw_panel(mut fb, bx, btn_y, bw, btn_h, COLOR_PANEL_BG, COLOR_DANGER)
-            fb.draw_text_centered(bx, btn_y, bw, btn_h, "Stop", spec.body_scale, COLOR_DANGER)
-            push_target(mut targets, "stop", "stop", "", bx, btn_y, bw, btn_h)
-        }
-        .Idle | .Sleeping => {
-            // Non-overlapping main listen/wake area above the bottom button bar.
-            push_target(mut targets, "listen", "listen", "", spec.safe_x, spec.safe_y, spec.safe_w, top_h)
-            if state.show_intercom {
-                let ic_w: u32 = if spec.round { 108 } else { 116 }
-                draw_panel(mut fb, spec.safe_x, btn_y, ic_w, btn_h, COLOR_PANEL_BG, COLOR_PEACH)
-                fb.draw_text_centered(spec.safe_x, btn_y, ic_w, btn_h, "Call", spec.body_scale, COLOR_PEACH)
-                push_target(mut targets, "intercom", "menu-open", "intercom", spec.safe_x, btn_y, ic_w, btn_h)
-            }
-            let menu_w: u32 = if spec.round { 92 } else { 96 }
-            let menu_x = spec.safe_x + spec.safe_w - menu_w
-            draw_panel(mut fb, menu_x, btn_y, menu_w, btn_h, COLOR_PANEL_BG, COLOR_PANEL_BORDER)
-            fb.draw_text_centered(menu_x, btn_y, menu_w, btn_h, "Menu", spec.body_scale, COLOR_INK)
-            push_target(mut targets, "menu", "menu-open", "menu", menu_x, btn_y, menu_w, btn_h)
-        }
-    }
-
+    apply_text_ops(mut fb, ops.view_of())
     RenderedScreen { fb: move fb, targets: move targets }
 }
 
-/// Render a paginated list drawer (Menu, Intercom, Memories, Unpair) with Back, Prev/Next, and item targets.
+/// Render the pixel-art icon tile grid (Menu: 1x3 on VoCat, 2x3 on BOX-3) matching `screens.ts`.
+pub fn render_menu_grid(
+    spec: DisplaySpec,
+    title: str,
+    items: [ListItem],
+    page_in: u32,
+    theme_in: PixelTheme = default_theme(),
+    active_id: str = "",
+) -> RenderedScreen {
+    let th = effective_theme(theme_in)
+    let ls = logical_spec(spec)
+    let c = PixelCanvas.new(ls.lw, ls.lh)
+    c.darken_background(th.bg.clone())
+    let ops: Vec<TextOp> = []
+    let targets: Vec<HitTarget> = []
+
+    let title_h: i32 = 12
+    push_centered_text(mut ops, ls.sx0, ls.sy0, ls.sw, title_h, ls.art_scale, title, spec.title_scale, true, th.accent)
+
+    let cols: u32 = if spec.round { 1 } else { 2 }
+    let rows: u32 = 3
+    let per_page = cols * rows
+    let count = items.len().to_u32()
+    let total_pages: u32 = if count == 0 { 1 } else { (count + per_page - 1) / per_page }
+    let page = if page_in >= total_pages { total_pages - 1 } else { page_in }
+
+    let nav_h = nav_height_logical(spec)
+    draw_nav_bar(mut c, mut ops, mut targets, spec, ls, page, total_pages, th.border)
+
+    let grid_top = ls.sy0 + title_h + 2
+    let grid_bottom = ls.sy1 - nav_h - 2
+    let gap_x: i32 = if spec.round { 4 } else { 2 }
+    let gap_y: i32 = 2
+    let tile_w = (ls.sw - (cols.to_i32() - 1) * gap_x) / cols.to_i32()
+    let tile_h = (grid_bottom - grid_top - (rows.to_i32() - 1) * gap_y) / rows.to_i32()
+    let start = page * per_page
+
+    for idx in 0u32..per_page {
+        let item_i = start + idx
+        if item_i >= count { break }
+        let it = items[item_i.to_u64()]
+        let col = (idx % cols).to_i32()
+        let row = (idx / cols).to_i32()
+        let tx = ls.sx0 + col * (tile_w + gap_x)
+        let ty = grid_top + row * (tile_h + gap_y)
+        let active = !active_id.is_empty() && (it.id == active_id || it.arg == active_id)
+        let border = if active { COLOR_MINT } else { th.border }
+        let ink = if active { COLOR_MINT } else { COLOR_INK }
+
+        c.panel(tx, ty, tile_w, tile_h, COLOR_TILE_BG, border)
+        let act = if it.action.is_empty() { it.id.clone() } else { it.action.clone() }
+        let arg = if it.arg.is_empty() { it.id.clone() } else { it.arg.clone() }
+        push_logical_target(mut targets, ls.art_scale, it.id, act, arg, tx, ty, tile_w, tile_h)
+
+        let icon_x = if spec.round { tx + 4 } else { tx + 3 }
+        let label_x = if spec.round { tx + 19 } else { tx + 17 }
+        if !it.icon.is_empty() {
+            if menu_sprite(it.icon) is .Some(spr) {
+                c.blit_sprite(icon_x, ty + (tile_h - 12) / 2, spr.view_of(), 1)
+            }
+        }
+        let phys_lx = label_x.to_u32() * ls.art_scale
+        let phys_lw = (tx + tile_w - 2 - label_x).to_u32() * ls.art_scale
+        let phys_ty = (ty + 1).to_u32() * ls.art_scale
+        let phys_th = (tile_h - 2).to_u32() * ls.art_scale
+        let lbl = truncate_text(it.label, phys_lw, spec.body_scale)
+        let text_h = FONT_ASCENT * spec.body_scale
+        let y_pos = phys_ty + (if phys_th > text_h { (phys_th - text_h) / 2 } else { 0 })
+        push_text(mut ops, phys_lx, y_pos, lbl, spec.body_scale, false, ink)
+    }
+
+    finish_screen(c, spec, ls, ops.view_of(), move targets)
+}
+
+/// Render a paginated list drawer (Intercom, Memories, Unpair) with icons, darkened habitat bg, and nav bar.
 pub fn render_list(
     spec: DisplaySpec,
     title: str,
     items: [ListItem],
     empty_text: str,
     page_in: u32,
+    theme_in: PixelTheme = default_theme(),
 ) -> RenderedScreen {
-    let fb = Framebuffer.filled(spec.w, spec.h, COLOR_PANEL_BG)
+    let th = effective_theme(theme_in)
+    let ls = logical_spec(spec)
+    let c = PixelCanvas.new(ls.lw, ls.lh)
+    c.darken_background(th.bg.clone())
+    let ops: Vec<TextOp> = []
     let targets: Vec<HitTarget> = []
-    let title_h: u32 = 28
-    let clipped_title = truncate_text(title, spec.safe_w, spec.title_scale)
-    fb.draw_text_centered(spec.safe_x, spec.safe_y, spec.safe_w, title_h, clipped_title, spec.title_scale, COLOR_PEACH)
 
-    let nav_h = nav_bar_height(spec)
-    let per_page: u32 = if spec.round { 3 } else { 3 }
+    let title_h: i32 = 12
+    let clipped_title = truncate_text(title, ls.sw.to_u32() * ls.art_scale, spec.title_scale)
+    push_centered_text(mut ops, ls.sx0, ls.sy0, ls.sw, title_h, ls.art_scale, clipped_title, spec.title_scale, true, th.accent2)
+
+    let per_page: u32 = if spec.round { 2 } else { 3 }
+    let nav_h = nav_height_logical(spec)
     let count = items.len().to_u32()
     let total_pages: u32 = if count == 0 { 1 } else { (count + per_page - 1) / per_page }
     let page = if page_in >= total_pages { total_pages - 1 } else { page_in }
 
-    draw_nav_bar(mut fb, mut targets, spec, page, total_pages)
+    draw_nav_bar(mut c, mut ops, mut targets, spec, ls, page, total_pages, th.border)
 
-    let list_top = spec.safe_y + title_h + 6
-    let list_bottom = spec.safe_y + spec.safe_h - nav_h - 6
+    let list_top = ls.sy0 + title_h + 2
+    let list_bottom = ls.sy1 - nav_h - 3
     let list_h = list_bottom - list_top
 
     if count == 0 {
-        draw_panel(mut fb, spec.safe_x, list_top, spec.safe_w, list_h, COLOR_TILE_BG, COLOR_TILE_BORDER)
+        c.panel(ls.sx0, list_top, ls.sw, list_h, COLOR_TILE_BG, th.border)
         let msg = if empty_text.is_empty() { "Empty" } else { empty_text }
-        fb.draw_text_centered(spec.safe_x, list_top, spec.safe_w, list_h, msg, spec.body_scale, COLOR_MUTED)
-        return RenderedScreen { fb: move fb, targets: move targets }
+        push_centered_text(mut ops, ls.sx0, list_top, ls.sw, list_h, ls.art_scale, msg, spec.body_scale, false, COLOR_MUTED)
+        return finish_screen(c, spec, ls, ops.view_of(), move targets)
     }
 
-    let gap_y: u32 = 6
-    let row_h = (list_h - gap_y * (per_page - 1)) / per_page
+    let gap_y: i32 = 3
+    let row_h = (list_h - (per_page.to_i32() - 1) * gap_y) / per_page.to_i32()
     let start = page * per_page
 
-    for i in 0..per_page {
+    for i in 0u32..per_page {
         let idx = start + i
         if idx >= count { break }
         let it = items[idx.to_u64()]
-        let ry = list_top + i * (row_h + gap_y)
-        draw_panel(mut fb, spec.safe_x, ry, spec.safe_w, row_h, COLOR_TILE_BG, COLOR_TILE_BORDER)
+        let ry = list_top + i.to_i32() * (row_h + gap_y)
+        c.panel(ls.sx0, ry, ls.sw, row_h, COLOR_TILE_BG, th.border)
 
         let act = if it.action.is_empty() { it.id.clone() } else { it.action.clone() }
         let arg = if it.arg.is_empty() { it.id.clone() } else { it.arg.clone() }
-        push_target(mut targets, it.id, act, arg, spec.safe_x, ry, spec.safe_w, row_h)
+        push_logical_target(mut targets, ls.art_scale, it.id, act, arg, ls.sx0, ry, ls.sw, row_h)
 
-        let text_x = spec.safe_x + 12
-        let text_w = spec.safe_w - 24
-        let lbl = truncate_text(it.label, text_w, spec.body_scale)
-        if !it.detail.is_empty() && row_h >= 42 {
-            let det = truncate_text(it.detail, text_w, spec.body_scale)
-            let line_h = FONT_LINE_HEIGHT * spec.body_scale
-            let top_y = ry + (row_h - line_h * 2) / 2
-            fb.draw_text(text_x, top_y, lbl, spec.body_scale, COLOR_INK)
-            fb.draw_text(text_x, top_y + line_h, det, spec.body_scale, COLOR_MUTED)
+        let has_icon = if !it.icon.is_empty() {
+            if menu_sprite(it.icon) is .Some(spr) {
+                c.blit_sprite(ls.sx0 + 4, ry + (row_h - 12) / 2, spr.view_of(), 1)
+                true
+            } else {
+                false
+            }
         } else {
-            let th = FONT_ASCENT * spec.body_scale
-            let ty = ry + (row_h - th) / 2
-            fb.draw_text(text_x, ty, lbl, spec.body_scale, COLOR_INK)
+            false
+        }
+        let text_lx = if has_icon { ls.sx0 + 19 } else { ls.sx0 + 4 }
+        let text_lw = ls.sx1 - 3 - text_lx
+        let phys_x = text_lx.to_u32() * ls.art_scale
+        let phys_w = text_lw.to_u32() * ls.art_scale
+        let phys_y = (ry + 2).to_u32() * ls.art_scale
+        let phys_h = (row_h - 4).to_u32() * ls.art_scale
+
+        let lbl = truncate_text(it.label, phys_w, spec.body_scale)
+        let line_h = FONT_LINE_HEIGHT * spec.body_scale
+        if !it.detail.is_empty() && phys_h >= line_h * 2 {
+            let det = truncate_text(it.detail, phys_w, spec.body_scale)
+            let top_y = phys_y + (phys_h - line_h * 2) / 2
+            push_text(mut ops, phys_x, top_y, lbl, spec.body_scale, true, COLOR_INK)
+            push_text(mut ops, phys_x, top_y + line_h, det, spec.body_scale, false, COLOR_MUTED)
+        } else {
+            let text_h = FONT_ASCENT * spec.body_scale
+            let ty = phys_y + (if phys_h > text_h { (phys_h - text_h) / 2 } else { 0 })
+            push_text(mut ops, phys_x, ty, lbl, spec.body_scale, true, COLOR_INK)
         }
     }
 
-    RenderedScreen { fb: move fb, targets: move targets }
+    finish_screen(c, spec, ls, ops.view_of(), move targets)
 }
 
 /// Render a title + scrollable/wrapped body detail view with Back (and Prev/Next if paginated).
@@ -440,158 +703,137 @@ pub fn render_detail(
     title: str,
     body: str,
     page_in: u32,
+    theme_in: PixelTheme = default_theme(),
 ) -> RenderedScreen {
-    let fb = Framebuffer.filled(spec.w, spec.h, COLOR_PANEL_BG)
+    let th = effective_theme(theme_in)
+    let ls = logical_spec(spec)
+    let c = PixelCanvas.new(ls.lw, ls.lh)
+    c.darken_background(th.bg.clone())
+    let ops: Vec<TextOp> = []
     let targets: Vec<HitTarget> = []
-    let title_h: u32 = 28
+
+    let title_h: i32 = 12
     let header = if title.is_empty() { "Lark" } else { title }
-    let clipped = truncate_text(header, spec.safe_w, spec.title_scale)
-    fb.draw_text_centered(spec.safe_x, spec.safe_y, spec.safe_w, title_h, clipped, spec.title_scale, COLOR_PEACH)
+    let clipped = truncate_text(header, ls.sw.to_u32() * ls.art_scale, spec.body_scale)
+    push_centered_text(mut ops, ls.sx0, ls.sy0, ls.sw, title_h, ls.art_scale, clipped, spec.body_scale, true, th.accent)
 
-    let nav_h = nav_bar_height(spec)
-    let panel_y = spec.safe_y + title_h + 6
-    let panel_h = spec.safe_h - title_h - nav_h - 12
-    draw_panel(mut fb, spec.safe_x, panel_y, spec.safe_w, panel_h, COLOR_TILE_BG, COLOR_TILE_BORDER)
+    let nav_h = nav_height_logical(spec)
+    let panel_y = ls.sy0 + title_h + 2
+    let panel_h = ls.sy1 - nav_h - 3 - panel_y
+    c.panel(ls.sx0, panel_y, ls.sw, panel_h, COLOR_TILE_BG, th.border)
 
-    let pad: u32 = 10
+    let phys_x = ls.sx0.to_u32() * ls.art_scale
+    let phys_y = panel_y.to_u32() * ls.art_scale
+    let phys_w = ls.sw.to_u32() * ls.art_scale
+    let phys_h = panel_h.to_u32() * ls.art_scale
+    let pad: u32 = 8
     let line_h = FONT_LINE_HEIGHT * spec.body_scale
-    let lines_per_page: u64 = if panel_h > pad * 2 {
-        let c = ((panel_h - pad * 2) / line_h).to_u64()
-        if c == 0 { 1 } else { c }
+    let lines_per_page: u64 = if phys_h > pad * 2 {
+        let cnt = ((phys_h - pad * 2) / line_h).to_u64()
+        if cnt == 0 { 1 } else { cnt }
     } else {
         1
     }
-    let all_lines = wrap_text(body, spec.safe_w - pad * 2, spec.body_scale, 200)
+    let all_lines = wrap_text(body, if phys_w > pad * 2 { phys_w - pad * 2 } else { 16 }, spec.body_scale, 200)
     let total_pages: u32 = if all_lines.is_empty() {
         1
     } else {
         ((all_lines.len() + lines_per_page - 1) / lines_per_page).to_u32()
     }
     let page = if page_in >= total_pages { total_pages - 1 } else { page_in }
-    draw_nav_bar(mut fb, mut targets, spec, page, total_pages)
+    draw_nav_bar(mut c, mut ops, mut targets, spec, ls, page, total_pages, th.border)
 
     let start = page.to_u64() * lines_per_page
-    for i in 0..lines_per_page {
+    for i in 0u64..lines_per_page {
         let idx = start + i
         if idx >= all_lines.len() { break }
-        fb.draw_text(
-            spec.safe_x + pad,
-            panel_y + pad + i.to_u32() * line_h,
-            all_lines[idx],
-            spec.body_scale,
-            COLOR_INK,
-        )
+        push_text(mut ops, phys_x + pad, phys_y + pad + i.to_u32() * line_h, all_lines[idx], spec.body_scale, false, COLOR_INK)
     }
 
-    RenderedScreen { fb: move fb, targets: move targets }
+    finish_screen(c, spec, ls, ops.view_of(), move targets)
 }
 
-/// Render the Volume screen with percentage bar, `-` / `+` step buttons, and Back target.
-pub fn render_volume(spec: DisplaySpec, level: u8) -> RenderedScreen {
+/// Render the Volume screen with pixel progress bar, `-` / `+` buttons, and Back target.
+pub fn render_volume(
+    spec: DisplaySpec,
+    level: u8,
+    theme_in: PixelTheme = default_theme(),
+) -> RenderedScreen {
+    let th = effective_theme(theme_in)
     let vol: u32 = if level > 100 { 100 } else { level.to_u32() }
-    let fb = Framebuffer.filled(spec.w, spec.h, COLOR_PANEL_BG)
+    let ls = logical_spec(spec)
+    let c = PixelCanvas.new(ls.lw, ls.lh)
+    c.darken_background(th.bg.clone())
+    let ops: Vec<TextOp> = []
     let targets: Vec<HitTarget> = []
 
-    let title_h: u32 = 28
-    fb.draw_text_centered(spec.safe_x, spec.safe_y, spec.safe_w, title_h, "Volume", spec.title_scale, COLOR_MINT)
+    let title_h: i32 = 12
+    push_centered_text(mut ops, ls.sx0, ls.sy0, ls.sw, title_h, ls.art_scale, "Volume", spec.title_scale, true, th.accent2)
 
-    let nav_h = nav_bar_height(spec)
-    let back_y = spec.safe_y + spec.safe_h - nav_h
-    let back_w: u32 = if spec.round { 112 } else { 116 }
-    let back_x = spec.safe_x + (spec.safe_w - back_w) / 2
-    draw_panel(mut fb, back_x, back_y, back_w, nav_h, COLOR_TILE_BG, COLOR_TILE_BORDER)
-    fb.draw_text_centered(back_x, back_y, back_w, nav_h, "Back", spec.body_scale, COLOR_INK)
-    push_target(mut targets, "menu-back", "menu-back", "", back_x, back_y, back_w, nav_h)
+    let nav_h = nav_height_logical(spec)
+    let back_y = ls.sy1 - nav_h
+    let back_w: i32 = if spec.round { 36 } else { 56 }
+    let back_x = ls.sx0 + (ls.sw - back_w) / 2
+    c.panel(back_x, back_y, back_w, nav_h, COLOR_TILE_BG, th.border)
+    push_centered_text(mut ops, back_x, back_y, back_w, nav_h, ls.art_scale, "Back", spec.body_scale, false, COLOR_INK)
+    push_logical_target(mut targets, ls.art_scale, "menu-back", "menu-back", "", back_x, back_y, back_w, nav_h)
 
-    // Percentage readout + visual bar.
-    let mid_top = spec.safe_y + title_h + 10
+    // Percentage readout + pixel progress bar.
+    let pct_y = ls.sy0 + title_h + 4
+    let pct_h: i32 = 12
     let pct_str = "${vol}%"
-    fb.draw_text_centered(spec.safe_x, mid_top, spec.safe_w, 28, pct_str, 3, COLOR_INK)
+    push_centered_text(mut ops, ls.sx0, pct_y, ls.sw, pct_h, ls.art_scale, pct_str, 3, true, COLOR_INK)
 
-    let bar_y = mid_top + 34
-    let bar_h: u32 = 22
-    draw_panel(mut fb, spec.safe_x, bar_y, spec.safe_w, bar_h, COLOR_TILE_BG, COLOR_TILE_BORDER)
-    let inner_w = spec.safe_w - 8
-    let fill_w = (inner_w * vol) / 100
-    if fill_w > 0 {
-        fb.fill_round_rect(spec.safe_x + 4, bar_y + 4, fill_w, bar_h - 8, 4, COLOR_MINT)
+    let bar_y = pct_y + pct_h + 3
+    let bar_h: i32 = if spec.round { 8 } else { 10 }
+    c.panel(ls.sx0, bar_y, ls.sw, bar_h, COLOR_PANEL_BG, th.border)
+    let inner_w = ls.sw - 2
+    let fill_w = ((inner_w.to_u32() * vol) / 100).to_i32()
+    if fill_w > 0 && bar_h > 2 {
+        c.rect(ls.sx0 + 1, bar_y + 1, fill_w, bar_h - 2, COLOR_MINT)
     }
 
     // `-` and `+` control buttons above Back.
-    let ctrl_y = bar_y + bar_h + 14
-    let ctrl_h = if back_y > ctrl_y + 10 { back_y - ctrl_y - 10 } else { 36 }
-    let gap: u32 = 12
-    let btn_w = (spec.safe_w - gap) / 2
-    let right_x = spec.safe_x + btn_w + gap
-    let right_w = spec.safe_x + spec.safe_w - right_x
+    let ctrl_y = bar_y + bar_h + 5
+    let ctrl_h = back_y - ctrl_y - 4
+    let gap: i32 = 4
+    let btn_w = (ls.sw - gap) / 2
+    let right_x = ls.sx0 + btn_w + gap
+    let right_w = ls.sx1 - right_x
 
-    draw_panel(mut fb, spec.safe_x, ctrl_y, btn_w, ctrl_h, COLOR_TILE_BG, COLOR_SKY)
-    fb.draw_text_centered(spec.safe_x, ctrl_y, btn_w, ctrl_h, "-", 3, COLOR_SKY)
-    push_target(mut targets, "vol-down", "volume-step", "-10", spec.safe_x, ctrl_y, btn_w, ctrl_h)
+    c.panel(ls.sx0, ctrl_y, btn_w, ctrl_h, COLOR_TILE_BG, COLOR_SKY)
+    push_centered_text(mut ops, ls.sx0, ctrl_y, btn_w, ctrl_h, ls.art_scale, "-", 3, true, COLOR_SKY)
+    push_logical_target(mut targets, ls.art_scale, "vol-down", "volume-step", "-10", ls.sx0, ctrl_y, btn_w, ctrl_h)
 
-    draw_panel(mut fb, right_x, ctrl_y, right_w, ctrl_h, COLOR_TILE_BG, COLOR_MINT)
-    fb.draw_text_centered(right_x, ctrl_y, right_w, ctrl_h, "+", 3, COLOR_MINT)
-    push_target(mut targets, "vol-up", "volume-step", "10", right_x, ctrl_y, right_w, ctrl_h)
+    c.panel(right_x, ctrl_y, right_w, ctrl_h, COLOR_TILE_BG, COLOR_MINT)
+    push_centered_text(mut ops, right_x, ctrl_y, right_w, ctrl_h, ls.art_scale, "+", 3, true, COLOR_MINT)
+    push_logical_target(mut targets, ls.art_scale, "vol-up", "volume-step", "10", right_x, ctrl_y, right_w, ctrl_h)
 
-    RenderedScreen { fb: move fb, targets: move targets }
+    finish_screen(c, spec, ls, ops.view_of(), move targets)
 }
 
-/// Render the paginated Voice selector with an active indicator and Back target.
+/// Render the paginated Voice selector grid with `voice` pixel icon and active highlight.
 pub fn render_voice(
     spec: DisplaySpec,
     voices: [VoiceItem],
     active_id: str,
     page_in: u32,
+    theme_in: PixelTheme = default_theme(),
 ) -> RenderedScreen {
-    let fb = Framebuffer.filled(spec.w, spec.h, COLOR_PANEL_BG)
-    let targets: Vec<HitTarget> = []
-
-    let title_h: u32 = 28
-    fb.draw_text_centered(spec.safe_x, spec.safe_y, spec.safe_w, title_h, "Voice", spec.title_scale, COLOR_PEACH)
-
-    let nav_h = nav_bar_height(spec)
-    let cols: u32 = if spec.round { 1 } else { 2 }
-    let rows: u32 = 3
-    let per_page = cols * rows
-    let count = voices.len().to_u32()
-    let total_pages: u32 = if count == 0 { 1 } else { (count + per_page - 1) / per_page }
-    let page = if page_in >= total_pages { total_pages - 1 } else { page_in }
-
-    draw_nav_bar(mut fb, mut targets, spec, page, total_pages)
-
-    let grid_top = spec.safe_y + title_h + 6
-    let grid_bottom = spec.safe_y + spec.safe_h - nav_h - 6
-    let gap_x: u32 = 8
-    let gap_y: u32 = 6
-    let tile_w = (spec.safe_w - gap_x * (cols - 1)) / cols
-    let tile_h = (grid_bottom - grid_top - gap_y * (rows - 1)) / rows
-    let start = page * per_page
-
-    for idx in 0..per_page {
-        let item_i = start + idx
-        if item_i >= count { break }
-        let v = voices[item_i.to_u64()]
-        let col = idx % cols
-        let row = idx / cols
-        let tx = spec.safe_x + col * (tile_w + gap_x)
-        let ty = grid_top + row * (tile_h + gap_y)
-        let active = !active_id.is_empty() && v.id == active_id
-        let border = if active { COLOR_MINT } else { COLOR_TILE_BORDER }
-        let ink = if active { COLOR_MINT } else { COLOR_INK }
-
-        draw_panel(mut fb, tx, ty, tile_w, tile_h, COLOR_TILE_BG, border)
-        let hit_id = "voice-${v.id}"
-        push_target(mut targets, hit_id, "voice-set", v.id, tx, ty, tile_w, tile_h)
-
-        let raw_lbl = if active { "* ${v.label}" } else { v.label.clone() }
-        let lbl = truncate_text(raw_lbl, tile_w - 16, spec.body_scale)
-        fb.draw_text_centered(tx, ty, tile_w, tile_h, lbl, spec.body_scale, ink)
+    let items: Vec<ListItem> = Vec.with_capacity(voices.len())
+    for v in voices {
+        items.push(ListItem {
+            id: "voice-${v.id}",
+            label: v.label.clone(),
+            action: "voice-set",
+            arg: v.id.clone(),
+            icon: "voice",
+        })
     }
-
-    RenderedScreen { fb: move fb, targets: move targets }
+    render_menu_grid(spec, "Voice", items.view_of(), page_in, theme_in, active_id)
 }
 
-/// Render the Pairing QR screen with QR code, short instructions, and Close target.
+/// Render the Pairing QR screen with pure white quiet zone, black modules, and Close target.
 pub fn render_pair(spec: DisplaySpec, companion_name: str, invite: str) -> RenderedScreen {
     let fb = Framebuffer.filled(spec.w, spec.h, COLOR_PANEL_BG)
     let targets: Vec<HitTarget> = []
@@ -603,7 +845,6 @@ pub fn render_pair(spec: DisplaySpec, companion_name: str, invite: str) -> Rende
     }
 
     if spec.round {
-        // VoCat 360x360: top caption + centered QR + bottom Close button strictly in safe box.
         let hdr_h: u32 = 20
         let close_h: u32 = 36
         let close_w: u32 = 112
@@ -612,7 +853,7 @@ pub fn render_pair(spec: DisplaySpec, companion_name: str, invite: str) -> Rende
 
         let prompt = if companion_name.is_empty() { "Scan to pair" } else { "Pair ${companion_name}" }
         let hdr = truncate_text(prompt, spec.safe_w, spec.body_scale)
-        fb.draw_text_centered(spec.safe_x, spec.safe_y, spec.safe_w, hdr_h, hdr, spec.body_scale, COLOR_INK)
+        fb.draw_text_centered_bold(spec.safe_x, spec.safe_y, spec.safe_w, hdr_h, hdr, spec.body_scale, COLOR_INK)
 
         let qr_top = spec.safe_y + hdr_h + 4
         let qr_avail = close_y - qr_top - 4
@@ -621,16 +862,19 @@ pub fn render_pair(spec: DisplaySpec, companion_name: str, invite: str) -> Rende
         match qr_opt {
             .Some(qr) => draw_qr(mut fb, qr, qr_x, qr_top, qr_side)
             .None => {
-                draw_panel(mut fb, qr_x, qr_top, qr_side, qr_side, COLOR_TILE_BG, COLOR_TILE_BORDER)
+                fb.fill_rect(qr_x, qr_top, qr_side, qr_side, COLOR_TILE_BG)
                 fb.draw_text_centered(qr_x, qr_top, qr_side, qr_side, "No invite", spec.body_scale, COLOR_MUTED)
             }
         }
 
-        draw_panel(mut fb, close_x, close_y, close_w, close_h, COLOR_TILE_BG, COLOR_TILE_BORDER)
+        fb.fill_rect(close_x + 3, close_y + 3, close_w - 6, close_h - 6, COLOR_TILE_BG)
+        fb.fill_rect(close_x + 3, close_y, close_w - 6, 3, COLOR_TILE_BORDER)
+        fb.fill_rect(close_x + 3, close_y + close_h - 3, close_w - 6, 3, COLOR_TILE_BORDER)
+        fb.fill_rect(close_x, close_y + 3, 3, close_h - 6, COLOR_TILE_BORDER)
+        fb.fill_rect(close_x + close_w - 3, close_y + 3, 3, close_h - 6, COLOR_TILE_BORDER)
         fb.draw_text_centered(close_x, close_y, close_w, close_h, "Close", spec.body_scale, COLOR_INK)
         push_target(mut targets, "pair-close", "menu-back", "", close_x, close_y, close_w, close_h)
     } else {
-        // BOX-3 320x240: left instructions + Close button, right large scannable QR.
         let left_w: u32 = 104
         let gap: u32 = 8
         let close_h: u32 = 38
@@ -638,7 +882,7 @@ pub fn render_pair(spec: DisplaySpec, companion_name: str, invite: str) -> Rende
 
         let heading = if companion_name.is_empty() { "Pair" } else { companion_name }
         let h_lbl = truncate_text(heading, left_w, spec.body_scale)
-        fb.draw_text(spec.safe_x, spec.safe_y + 6, h_lbl, spec.body_scale, COLOR_PEACH)
+        fb.draw_text_bold(spec.safe_x, spec.safe_y + 6, h_lbl, spec.body_scale, COLOR_PEACH)
 
         let lines = wrap_text("Scan with Delta Chat", left_w, spec.body_scale, 4)
         let line_h = FONT_LINE_HEIGHT * spec.body_scale
@@ -646,7 +890,11 @@ pub fn render_pair(spec: DisplaySpec, companion_name: str, invite: str) -> Rende
             fb.draw_text(spec.safe_x, spec.safe_y + 34 + i.to_u32() * line_h, lines[i], spec.body_scale, COLOR_MUTED)
         }
 
-        draw_panel(mut fb, spec.safe_x, close_y, left_w, close_h, COLOR_TILE_BG, COLOR_TILE_BORDER)
+        fb.fill_rect(spec.safe_x + 2, close_y + 2, left_w - 4, close_h - 4, COLOR_TILE_BG)
+        fb.fill_rect(spec.safe_x + 2, close_y, left_w - 4, 2, COLOR_TILE_BORDER)
+        fb.fill_rect(spec.safe_x + 2, close_y + close_h - 2, left_w - 4, 2, COLOR_TILE_BORDER)
+        fb.fill_rect(spec.safe_x, close_y + 2, 2, close_h - 4, COLOR_TILE_BORDER)
+        fb.fill_rect(spec.safe_x + left_w - 2, close_y + 2, 2, close_h - 4, COLOR_TILE_BORDER)
         fb.draw_text_centered(spec.safe_x, close_y, left_w, close_h, "Close", spec.body_scale, COLOR_INK)
         push_target(mut targets, "pair-close", "menu-back", "", spec.safe_x, close_y, left_w, close_h)
 
@@ -657,7 +905,7 @@ pub fn render_pair(spec: DisplaySpec, companion_name: str, invite: str) -> Rende
         match qr_opt {
             .Some(qr) => draw_qr(mut fb, qr, qr_x, qr_y, qr_side)
             .None => {
-                draw_panel(mut fb, qr_x, qr_y, qr_side, qr_side, COLOR_TILE_BG, COLOR_TILE_BORDER)
+                fb.fill_rect(qr_x, qr_y, qr_side, qr_side, COLOR_TILE_BG)
                 fb.draw_text_centered(qr_x, qr_y, qr_side, qr_side, "No invite", spec.body_scale, COLOR_MUTED)
             }
         }
@@ -666,118 +914,164 @@ pub fn render_pair(spec: DisplaySpec, companion_name: str, invite: str) -> Rende
     RenderedScreen { fb: move fb, targets: move targets }
 }
 
-/// Render a key/value Stats list with paginated Back/Prev/Next controls.
-pub fn render_stats(spec: DisplaySpec, stats: [StatItem], page_in: u32) -> RenderedScreen {
-    let fb = Framebuffer.filled(spec.w, spec.h, COLOR_PANEL_BG)
+/// Render a key/value Stats list with darkened habitat background and paginated nav bar.
+pub fn render_stats(
+    spec: DisplaySpec,
+    stats: [StatItem],
+    page_in: u32,
+    theme_in: PixelTheme = default_theme(),
+) -> RenderedScreen {
+    let th = effective_theme(theme_in)
+    let ls = logical_spec(spec)
+    let c = PixelCanvas.new(ls.lw, ls.lh)
+    c.darken_background(th.bg.clone())
+    let ops: Vec<TextOp> = []
     let targets: Vec<HitTarget> = []
-    let title_h: u32 = 28
-    fb.draw_text_centered(spec.safe_x, spec.safe_y, spec.safe_w, title_h, "Stats", spec.title_scale, COLOR_MINT)
 
-    let nav_h = nav_bar_height(spec)
-    let per_page: u32 = 4
+    let title_h: i32 = 12
+    push_centered_text(mut ops, ls.sx0, ls.sy0, ls.sw, title_h, ls.art_scale, "Stats", spec.title_scale, true, th.accent2)
+
+    let nav_h = nav_height_logical(spec)
+    let per_page: u32 = if spec.round { 3 } else { 4 }
     let count = stats.len().to_u32()
     let total_pages: u32 = if count == 0 { 1 } else { (count + per_page - 1) / per_page }
     let page = if page_in >= total_pages { total_pages - 1 } else { page_in }
-    draw_nav_bar(mut fb, mut targets, spec, page, total_pages)
+    draw_nav_bar(mut c, mut ops, mut targets, spec, ls, page, total_pages, th.border)
 
-    let list_top = spec.safe_y + title_h + 6
-    let list_bottom = spec.safe_y + spec.safe_h - nav_h - 6
+    let list_top = ls.sy0 + title_h + 2
+    let list_bottom = ls.sy1 - nav_h - 3
     let list_h = list_bottom - list_top
     if count == 0 {
-        draw_panel(mut fb, spec.safe_x, list_top, spec.safe_w, list_h, COLOR_TILE_BG, COLOR_TILE_BORDER)
-        fb.draw_text_centered(spec.safe_x, list_top, spec.safe_w, list_h, "No stats", spec.body_scale, COLOR_MUTED)
-        return RenderedScreen { fb: move fb, targets: move targets }
+        c.panel(ls.sx0, list_top, ls.sw, list_h, COLOR_TILE_BG, th.border)
+        push_centered_text(mut ops, ls.sx0, list_top, ls.sw, list_h, ls.art_scale, "No stats", spec.body_scale, false, COLOR_MUTED)
+        return finish_screen(c, spec, ls, ops.view_of(), move targets)
     }
 
-    let gap_y: u32 = 4
-    let row_h = (list_h - gap_y * (per_page - 1)) / per_page
+    let gap_y: i32 = 2
+    let row_h = (list_h - (per_page.to_i32() - 1) * gap_y) / per_page.to_i32()
     let start = page * per_page
-    for i in 0..per_page {
+    let pad_x: u32 = 8
+    let phys_x0 = ls.sx0.to_u32() * ls.art_scale
+    let phys_w = ls.sw.to_u32() * ls.art_scale
+    let text_h = FONT_ASCENT * spec.body_scale
+
+    for i in 0u32..per_page {
         let idx = start + i
         if idx >= count { break }
         let st = stats[idx.to_u64()]
-        let ry = list_top + i * (row_h + gap_y)
-        draw_panel(mut fb, spec.safe_x, ry, spec.safe_w, row_h, COLOR_TILE_BG, COLOR_TILE_BORDER)
-        let pad_x: u32 = 10
+        let ry = list_top + i.to_i32() * (row_h + gap_y)
+        c.panel(ls.sx0, ry, ls.sw, row_h, COLOR_TILE_BG, th.border)
+
+        let phys_ry = ry.to_u32() * ls.art_scale
+        let phys_rh = row_h.to_u32() * ls.art_scale
+        let ty = phys_ry + (if phys_rh > text_h { (phys_rh - text_h) / 2 } else { 0 })
+
+        let max_val_w = phys_w / 2
         let val_w = measure_text(st.value, spec.body_scale)
-        let max_val_w = spec.safe_w / 2
         let val_str = if val_w > max_val_w {
             truncate_text(st.value, max_val_w, spec.body_scale)
         } else {
             st.value.clone()
         }
         let actual_vw = measure_text(val_str, spec.body_scale)
-        let max_lbl_w = if spec.safe_w > actual_vw + pad_x * 2 + 8 {
-            spec.safe_w - actual_vw - pad_x * 2 - 8
+        let max_lbl_w = if phys_w > actual_vw + pad_x * 2 + 8 {
+            phys_w - actual_vw - pad_x * 2 - 8
         } else {
             40
         }
         let lbl_str = truncate_text(st.label, max_lbl_w, spec.body_scale)
-        let th = FONT_ASCENT * spec.body_scale
-        let ty = ry + (row_h - th) / 2
-        fb.draw_text(spec.safe_x + pad_x, ty, lbl_str, spec.body_scale, COLOR_MUTED)
-        let vx = spec.safe_x + spec.safe_w - pad_x - actual_vw
-        fb.draw_text(vx, ty, val_str, spec.body_scale, COLOR_INK)
+        push_text(mut ops, phys_x0 + pad_x, ty, lbl_str, spec.body_scale, false, COLOR_MUTED)
+        let vx = phys_x0 + phys_w - pad_x - actual_vw
+        push_text(mut ops, vx, ty, val_str, spec.body_scale, true, COLOR_INK)
     }
 
-    RenderedScreen { fb: move fb, targets: move targets }
+    finish_screen(c, spec, ls, ops.view_of(), move targets)
 }
 
 priv fn draw_back_header(
-    mut fb: Framebuffer,
+    mut c: PixelCanvas,
+    mut ops: Vec<TextOp>,
     mut targets: Vec<HitTarget>,
     spec: DisplaySpec,
+    ls: LogicalSpec,
     title: str,
-) -> u32 {
-    let hdr_h: u32 = if spec.round { 36 } else { 34 }
-    let back_w: u32 = 40
-    draw_panel(mut fb, spec.safe_x, spec.safe_y, back_w, hdr_h, COLOR_TILE_BG, COLOR_TILE_BORDER)
-    fb.draw_text_centered(spec.safe_x, spec.safe_y, back_w, hdr_h, "<", spec.body_scale, COLOR_INK)
-    push_target(mut targets, "menu-back", "menu-back", "", spec.safe_x, spec.safe_y, spec.safe_w, hdr_h)
+    border: Color,
+) -> i32 {
+    let hdr_h: i32 = if spec.round { 14 } else { 18 }
+    let back_w: i32 = if spec.round { 14 } else { 20 }
+    c.panel(ls.sx0, ls.sy0, back_w, hdr_h, COLOR_TILE_BG, border)
+    push_centered_text(mut ops, ls.sx0, ls.sy0, back_w, hdr_h, ls.art_scale, "<", spec.body_scale, true, COLOR_INK)
+    push_logical_target(mut targets, ls.art_scale, "menu-back", "menu-back", "", ls.sx0, ls.sy0, ls.sw, hdr_h)
 
     let trimmed = title.trim()
     if !trimmed.is_empty() {
-        let tx = spec.safe_x + back_w + 8
-        let tw = spec.safe_w - back_w - 8
-        let lbl = truncate_text(trimmed, tw, spec.body_scale)
-        let th = FONT_ASCENT * spec.body_scale
-        fb.draw_text(tx, spec.safe_y + (hdr_h - th) / 2, lbl, spec.body_scale, COLOR_MUTED)
+        let tx = (ls.sx0 + back_w + 2).to_u32() * ls.art_scale + 2
+        let tw = (ls.sw - back_w - 2).to_u32() * ls.art_scale
+        let lbl = truncate_text(trimmed, if tw > 4 { tw - 4 } else { 8 }, spec.body_scale)
+        let th_px = FONT_ASCENT * spec.body_scale
+        let hdr_px = hdr_h.to_u32() * ls.art_scale
+        let ty = ls.sy0.to_u32() * ls.art_scale + (if hdr_px > th_px { (hdr_px - th_px) / 2 } else { 0 })
+        push_text(mut ops, tx, ty, lbl, spec.body_scale, true, COLOR_MUTED)
     }
-    spec.safe_y + hdr_h
+    ls.sy0 + hdr_h
 }
 
 /// Render a custom card screen (title, heading, wrapped body, accent color, optional progress 0..100).
-pub fn render_custom_card(spec: DisplaySpec, params: CustomCardParams) -> RenderedScreen {
-    let fb = Framebuffer.filled(spec.w, spec.h, COLOR_PANEL_BG)
+pub fn render_custom_card(
+    spec: DisplaySpec,
+    params: CustomCardParams,
+    theme_in: PixelTheme = default_theme(),
+) -> RenderedScreen {
+    let th = effective_theme(theme_in)
+    let ls = logical_spec(spec)
+    let c = PixelCanvas.new(ls.lw, ls.lh)
+    c.darken_background(th.bg.clone())
+    let ops: Vec<TextOp> = []
     let targets: Vec<HitTarget> = []
     let accent = accent_color(params.accent)
 
-    let hdr_bottom = draw_back_header(mut fb, mut targets, spec, params.title)
-    let card_y = hdr_bottom + 6
-    let card_h = spec.safe_y + spec.safe_h - card_y
-    draw_panel(mut fb, spec.safe_x, card_y, spec.safe_w, card_h, COLOR_TILE_BG, accent)
-    // Top accent stripe inside card.
-    fb.fill_rect(spec.safe_x + 4, card_y + 3, spec.safe_w - 8, 4, accent)
+    let hdr_bottom = draw_back_header(mut c, mut ops, mut targets, spec, ls, params.title, th.border)
+    let card_y = hdr_bottom + 2
+    let card_h = ls.sy1 - card_y
+    c.panel(ls.sx0, card_y, ls.sw, card_h, COLOR_TILE_BG, accent)
+    if ls.sw > 2 {
+        c.rect(ls.sx0 + 1, card_y + 1, ls.sw - 2, 2, accent)
+    }
 
+    let phys_x0 = ls.sx0.to_u32() * ls.art_scale
+    let phys_y0 = card_y.to_u32() * ls.art_scale
+    let phys_w = ls.sw.to_u32() * ls.art_scale
+    let phys_h = card_h.to_u32() * ls.art_scale
     let pad_x: u32 = 10
-    let inner_w = spec.safe_w - pad_x * 2
-    let cur_y = card_y + 14
-    let content_bottom = card_y + card_h - 10
+    let inner_w = if phys_w > pad_x * 2 { phys_w - pad_x * 2 } else { 16 }
+    let cur_y = phys_y0 + 3 * ls.art_scale + 6
+    let content_bottom = phys_y0 + phys_h - 8
 
     if params.progress is .Some(raw_pct) {
         let pct: u32 = if raw_pct > 100 { 100 } else { raw_pct.to_u32() }
-        let bar_h: u32 = 16
-        let bar_y = card_y + card_h - 10 - bar_h
-        draw_panel(mut fb, spec.safe_x + pad_x, bar_y, inner_w, bar_h, COLOR_PANEL_BG, COLOR_TILE_BORDER)
-        let fill_w = ((inner_w - 6) * pct) / 100
-        if fill_w > 0 {
-            fb.fill_round_rect(spec.safe_x + pad_x + 3, bar_y + 3, fill_w, bar_h - 6, 3, accent)
+        let bar_pad: i32 = 4
+        let bar_h: i32 = if spec.round { 6 } else { 8 }
+        let bar_w = ls.sw - 2 * bar_pad
+        let bar_x = ls.sx0 + bar_pad
+        let bar_y = ls.sy1 - 4 - bar_h
+        c.panel(bar_x, bar_y, bar_w, bar_h, COLOR_PANEL_BG, th.border)
+        let track_w = bar_w - 2
+        let fill_w = if pct == 0 {
+            0i32
+        } else {
+            let f = ((track_w.to_u32() * pct + 50) / 100).to_i32()
+            if f < 1 { 1i32 } else if f > track_w { track_w } else { f }
+        }
+        if fill_w > 0 && bar_h > 2 {
+            c.rect(bar_x + 1, bar_y + 1, fill_w, bar_h - 2, accent)
         }
         let pct_lbl = "${pct}%"
         let pw = measure_text(pct_lbl, spec.body_scale)
         let ph = FONT_ASCENT * spec.body_scale
-        let py = if bar_y > ph + 4 { bar_y - ph - 4 } else { bar_y }
-        fb.draw_text(spec.safe_x + pad_x + inner_w - pw, py, pct_lbl, spec.body_scale, accent)
+        let bar_py = bar_y.to_u32() * ls.art_scale
+        let py = if bar_py > ph + 4 { bar_py - ph - 4 } else { bar_py }
+        let px_right = (bar_x + bar_w).to_u32() * ls.art_scale
+        push_text(mut ops, if px_right > pw { px_right - pw } else { phys_x0 }, py, pct_lbl, spec.body_scale, true, accent)
         content_bottom = if py > 6 { py - 6 } else { cur_y }
     }
 
@@ -786,16 +1080,16 @@ pub fn render_custom_card(spec: DisplaySpec, params: CustomCardParams) -> Render
         let hero_scale: u32 = 3
         let hw = measure_text(heading, hero_scale)
         if hw <= inner_w && cur_y + FONT_ASCENT * hero_scale <= content_bottom {
-            let hx = spec.safe_x + (spec.safe_w - hw) / 2
-            fb.draw_text(hx, cur_y, heading, hero_scale, accent)
-            cur_y += FONT_LINE_HEIGHT * hero_scale + 4
+            let hx = phys_x0 + (phys_w - hw) / 2
+            push_text(mut ops, hx, cur_y, heading, hero_scale, true, accent)
+            cur_y += FONT_LINE_HEIGHT * hero_scale + 2
         } else {
             let h_lines = wrap_text(heading, inner_w, spec.body_scale, 2)
             let hlh = FONT_LINE_HEIGHT * spec.body_scale
             for line in h_lines {
                 if cur_y + FONT_ASCENT * spec.body_scale > content_bottom { break }
                 let lw = measure_text(line, spec.body_scale)
-                fb.draw_text(spec.safe_x + (spec.safe_w - lw) / 2, cur_y, line, spec.body_scale, accent)
+                push_text(mut ops, phys_x0 + (phys_w - lw) / 2, cur_y, line, spec.body_scale, true, accent)
                 cur_y += hlh
             }
             cur_y += 4
@@ -808,13 +1102,20 @@ pub fn render_custom_card(spec: DisplaySpec, params: CustomCardParams) -> Render
         let max_lines = ((content_bottom - cur_y) / line_h).to_u64()
         if max_lines > 0 {
             let lines = wrap_text(body, inner_w, spec.body_scale, max_lines)
-            for i in 0..lines.len() {
-                fb.draw_text(spec.safe_x + pad_x, cur_y + i.to_u32() * line_h, lines[i], spec.body_scale, COLOR_INK)
+            let center_single = lines.len() == 1 && !heading.is_empty()
+            for i in 0u64..lines.len() {
+                let lx = if center_single {
+                    let lw = measure_text(lines[i], spec.body_scale)
+                    phys_x0 + (if phys_w > lw { (phys_w - lw) / 2 } else { 0 })
+                } else {
+                    phys_x0 + pad_x
+                }
+                push_text(mut ops, lx, cur_y + i.to_u32() * line_h, lines[i], spec.body_scale, false, COLOR_INK)
             }
         }
     }
 
-    RenderedScreen { fb: move fb, targets: move targets }
+    finish_screen(c, spec, ls, ops.view_of(), move targets)
 }
 
 priv fn builtin_canvas_color(ch: u8) -> Option<Color> {
@@ -846,29 +1147,37 @@ priv fn resolve_canvas_color(ch: u8, palette: Map<str, str>) -> Option<Color> {
     builtin_canvas_color(ch)
 }
 
-/// Render a custom pixel-art canvas (up to 24x24 grid) with hex palette + title/caption + Close.
-pub fn render_custom_canvas(spec: DisplaySpec, params: CustomCanvasParams) -> RenderedScreen {
-    let fb = Framebuffer.filled(spec.w, spec.h, COLOR_PANEL_BG)
+/// Render a custom pixel-art canvas (up to 24x24 grid) with hex palette + title/caption + Back.
+pub fn render_custom_canvas(
+    spec: DisplaySpec,
+    params: CustomCanvasParams,
+    theme_in: PixelTheme = default_theme(),
+) -> RenderedScreen {
+    let th = effective_theme(theme_in)
+    let ls = logical_spec(spec)
+    let c = PixelCanvas.new(ls.lw, ls.lh)
+    c.darken_background(th.bg.clone())
+    let ops: Vec<TextOp> = []
     let targets: Vec<HitTarget> = []
     let frame_col = accent_color(params.accent)
 
-    let hdr_bottom = draw_back_header(mut fb, mut targets, spec, params.title)
-    let caption = params.caption.trim()
-    let cap_h: u32 = if !caption.is_empty() { FONT_LINE_HEIGHT * spec.body_scale + 6 } else { 0 }
-    let art_top = hdr_bottom + 6
-    let art_bottom = if spec.safe_y + spec.safe_h > art_top + cap_h + 8 {
-        spec.safe_y + spec.safe_h - cap_h
-    } else {
-        art_top + 8
-    }
-    let avail_w = spec.safe_w - 4
-    let avail_h = art_bottom - art_top - 4
+    let hdr_bottom = draw_back_header(mut c, mut ops, mut targets, spec, ls, params.title, th.border)
+    let fb = c.scale_nearest_to_fb(ls.art_scale, spec.w, spec.h)
 
-    // Clip grid to max 24x24.
+    let caption = params.caption.trim()
+    let cap_h: u32 = if !caption.is_empty() { FONT_LINE_HEIGHT * spec.body_scale + 4 } else { 0 }
+    let art_top = hdr_bottom.to_u32() * ls.art_scale + 4
+    let safe_y1 = ls.sy1.to_u32() * ls.art_scale
+    let art_bottom = if safe_y1 > art_top + cap_h + 4 { safe_y1 - cap_h } else { art_top + 4 }
+    let safe_x0 = ls.sx0.to_u32() * ls.art_scale
+    let safe_w = ls.sw.to_u32() * ls.art_scale
+    let avail_w = if safe_w > 2 { safe_w - 2 } else { 1 }
+    let avail_h = if art_bottom > art_top + 2 { art_bottom - art_top - 2 } else { 1 }
+
     let max_dim: u64 = 24
     let grid_rows: u64 = if params.grid.len() > max_dim { max_dim } else { params.grid.len() }
     let grid_cols: u64 = 0
-    for r in 0..grid_rows {
+    for r in 0u64..grid_rows {
         let row_len = params.grid[r].len()
         let clipped_len = if row_len > max_dim { max_dim } else { row_len }
         if clipped_len > grid_cols { grid_cols = clipped_len }
@@ -876,10 +1185,14 @@ pub fn render_custom_canvas(spec: DisplaySpec, params: CustomCanvasParams) -> Re
 
     if grid_rows == 0 || grid_cols == 0 {
         let side = if avail_w < avail_h { avail_w } else { avail_h }
-        let box_s = if side > 96 { 96u32 } else { side }
-        let ox = spec.safe_x + (spec.safe_w - box_s) / 2
+        let box_s = if side > 96 { 96u32 } else if side < 16 { 16u32 } else { side }
+        let ox = safe_x0 + (safe_w - box_s) / 2
         let oy = art_top + (art_bottom - art_top - box_s) / 2
-        draw_panel(mut fb, ox, oy, box_s, box_s, COLOR_TILE_BG, frame_col)
+        fb.fill_rect(ox, oy, box_s, box_s, COLOR_TILE_BG)
+        fb.fill_rect(ox - 1, oy - 1, box_s + 2, 1, frame_col)
+        fb.fill_rect(ox - 1, oy + box_s, box_s + 2, 1, frame_col)
+        fb.fill_rect(ox - 1, oy, 1, box_s, frame_col)
+        fb.fill_rect(ox + box_s, oy, 1, box_s, frame_col)
         fb.draw_text_centered(ox, oy, box_s, box_s, "Empty", spec.body_scale, COLOR_MUTED)
     } else {
         let cw = avail_w / grid_cols.to_u32()
@@ -888,28 +1201,32 @@ pub fn render_custom_canvas(spec: DisplaySpec, params: CustomCanvasParams) -> Re
         let cell_px = if cell == 0 { 1u32 } else { cell }
         let art_w = grid_cols.to_u32() * cell_px
         let art_h = grid_rows.to_u32() * cell_px
-        let ox = spec.safe_x + (spec.safe_w - art_w) / 2
+        let ox = safe_x0 + (safe_w - art_w) / 2
         let oy = art_top + (art_bottom - art_top - art_h) / 2
 
         fb.fill_rect(ox, oy, art_w, art_h, COLOR_TILE_BG)
-        fb.stroke_round_rect(ox - 2, oy - 2, art_w + 4, art_h + 4, 2, 2, frame_col)
+        fb.fill_rect(ox - 1, oy - 1, art_w + 2, 1, frame_col)
+        fb.fill_rect(ox - 1, oy + art_h, art_w + 2, 1, frame_col)
+        fb.fill_rect(ox - 1, oy, 1, art_h, frame_col)
+        fb.fill_rect(ox + art_w, oy, 1, art_h, frame_col)
 
-        for r in 0..grid_rows {
+        for r in 0u64..grid_rows {
             let row = params.grid[r]
             let rlen = if row.len() > max_dim { max_dim } else { row.len() }
             let py = oy + r.to_u32() * cell_px
-            for c in 0..rlen {
-                if resolve_canvas_color(row.byte(c), params.palette) is .Some(col) {
-                    fb.fill_rect(ox + c.to_u32() * cell_px, py, cell_px, cell_px, col)
+            for col in 0u64..rlen {
+                if resolve_canvas_color(row.byte(col), params.palette) is .Some(col_val) {
+                    fb.fill_rect(ox + col.to_u32() * cell_px, py, cell_px, cell_px, col_val)
                 }
             }
         }
     }
 
     if !caption.is_empty() {
-        let lbl = truncate_text(caption, spec.safe_w - 8, spec.body_scale)
-        fb.draw_text_centered(spec.safe_x, art_bottom, spec.safe_w, cap_h, lbl, spec.body_scale, COLOR_INK)
+        let lbl = truncate_text(caption, if safe_w > 8 { safe_w - 8 } else { 8 }, spec.body_scale)
+        fb.draw_text_centered(safe_x0 + 4, art_bottom + 2, if safe_w > 8 { safe_w - 8 } else { safe_w }, cap_h, lbl, spec.body_scale, COLOR_INK)
     }
 
+    apply_text_ops(mut fb, ops.view_of())
     RenderedScreen { fb: move fb, targets: move targets }
 }

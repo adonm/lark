@@ -639,6 +639,7 @@ priv struct RouterState {
     terminals: Map<str, TerminalState>,
     models: Map<str, str>,
     portrait_cache: Map<str, bool>,
+    portrait_assets: Map<str, LoadedPortraitAssets>,
     next_stream: u32,
     tz_offset_secs: Option<i32>,
     tz_name: Option<str>,
@@ -694,6 +695,7 @@ pub fn Router.new(
         terminals: Map.new(),
         models: Map.new(),
         portrait_cache: Map.new(),
+        portrait_assets: Map.new(),
         next_stream: 1u32,
         tz_offset_secs: config.tz_offset_secs,
         tz_name: config.tz_name.clone(),
@@ -789,8 +791,9 @@ priv fn alloc_stream_id(r: Router) -> u32 {
     }
 }
 
-priv fn apply_ui_effects(r: Router, effects: Vec<UiEffect>) {
+priv fn apply_ui_effects_collecting_previews(r: Router, effects: Vec<UiEffect>) -> Vec<(str, str)> {
     let should_notify = false
+    let previews: Vec<(str, str)> = []
     for eff in effects {
         match eff {
             .Render { terminal_id, screen } => {
@@ -843,12 +846,7 @@ priv fn apply_ui_effects(r: Router, effects: Vec<UiEffect>) {
                 }
             }
             .PreviewVoice { terminal_id, voice_id } => {
-                let sid = alloc_stream_id(r)
-                Shared.with_mutex(r.edge) { mut edge_opt =>
-                    if edge_opt is .Some(e) {
-                        let _ = try e.speak_start(terminal_id, sid, voice_id)
-                    }
-                }
+                previews.push((terminal_id.clone(), voice_id.clone()))
             }
             .UnpairContact { .. } => ()
             .Notify => { should_notify = true }
@@ -857,26 +855,81 @@ priv fn apply_ui_effects(r: Router, effects: Vec<UiEffect>) {
     if should_notify {
         let _ = r.notifier.notify()
     }
+    previews
 }
 
-priv fn build_ui_env(mut st: RouterState, companion_id: str, now_ms: i64) -> UiRenderEnv needs { std.sys.Fs } {
+priv fn apply_ui_effects(r: Router, effects: Vec<UiEffect>) {
+    let _ = apply_ui_effects_collecting_previews(r, effects)
+}
+
+priv fn run_voice_previews(r: Router, previews: [(str, str)])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    for (tid, voice_id) in previews {
+        let edge_handle: Option<lark_edge.Edge> = Shared.with_mutex(r.edge) { mut edge_opt =>
+            match edge_opt {
+                .Some(e) => .Some(e.share()),
+                .None => .None,
+            }
+        }
+        let .Some(e) = move edge_handle else { continue }
+        defer lark_edge.Edge.release(move e)
+        let sid = e.next_stream_id()
+        if (try e.speak_start(tid, sid, voice_id)).is_ok() {
+            let _ = try e.speak_chunk(tid, sid, "Hi! This is my voice.")
+            let _ = try e.speak_end(tid, sid)
+        }
+    }
+}
+
+priv fn parse_local_minutes(local_iso: str) -> i32 {
+    // Format: "YYYY-MM-DDTHH:MM:SS"
+    if local_iso.len() < 16u64 { return 12i32 * 60i32 }
+    let hh_v: view str = local_iso[11u64..13u64]
+    let mm_v: view str = local_iso[14u64..16u64]
+    let hh = parse_i64_opt(hh_v.to_owned()) ?? 12i64
+    let mm = parse_i64_opt(mm_v.to_owned()) ?? 0i64
+    (hh * 60i64 + mm).to_i32()
+}
+
+priv fn load_cached_assets_locked(
+    mut st: RouterState,
+    portrait_id: str,
+) -> (Vec<lark_pixel.PixelImage>, lark_pixel.PixelTheme) needs { std.sys.Fs } {
+    if portrait_id.is_empty() {
+        return (lark_pixel.placeholder_poses_rgba(), lark_pixel.placeholder_theme())
+    }
+    if st.portrait_assets.get_view(portrait_id) is .Some(cached) {
+        return (cached.poses.clone(), cached.theme.clone())
+    }
+    match st.portraits.load_assets(portrait_id) {
+        .Some(loaded) => {
+            let poses_copy = loaded.poses.clone()
+            let theme_copy = loaded.theme.clone()
+            st.portrait_assets.insert(portrait_id.clone(), move loaded)
+            (move poses_copy, move theme_copy)
+        }
+        .None => (lark_pixel.placeholder_poses_rgba(), lark_pixel.placeholder_theme()),
+    }
+}
+
+priv fn build_ui_env(mut st: RouterState, companion_id: str, now_ms: i64) -> UiRenderEnv needs { std.sys.Fs, std.sys.Clock } {
     let online_ids: Vec<str> = []
     st.terminals.for_each { _tid, t =>
         online_ids.push(t.companion_id.clone())
     }
-    let portrait_rgb565: Option<Vec<u8>> = .None
-    let portrait_side: u32 = 0u32
-    if ((try st.db.get_companion(companion_id)).ok() ?? .None) is .Some(comp) && !comp.portrait_id.is_empty() {
-        if st.portraits.load_pose_rgb565(comp.portrait_id, "idle") is .Some(bytes) {
-            portrait_rgb565 = .Some(bytes)
-            portrait_side = lark_edge.DEFAULT_PORTRAIT_SIDE
-        }
+    let portrait_id = match ((try st.db.get_companion(companion_id)).ok() ?? .None) {
+        .Some(comp) => comp.portrait_id,
+        .None => "",
     }
+    let (poses, theme) = load_cached_assets_locked(mut st, portrait_id)
+    let clock = lark_llm.format_clock_parts(now_ms, st.tz_offset_secs, st.tz_name)
+    let grade = lark_pixel.grade_for_minutes(parse_local_minutes(clock.local))
     UiRenderEnv {
         now_ms,
         online_companion_ids: online_ids,
-        portrait_rgb565,
-        portrait_side,
+        poses,
+        theme,
+        grade,
     }
 }
 
@@ -1620,7 +1673,7 @@ pub fn Router.set_voice(
     apply_ui_effects(r, effects)
 }
 
-/// Refreshes attached screens for `companion_id` (dropping portrait existence cache).
+/// Refreshes attached screens for `companion_id` (dropping portrait existence and asset caches).
 pub fn Router.refresh_companion(
     r: Router,
     companion_id: str,
@@ -1631,6 +1684,7 @@ pub fn Router.refresh_companion(
     let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
         st.portrait_cache = Map.new()
+        st.portrait_assets = Map.new()
         let tids: Vec<str> = []
         st.terminals.for_each { tid, t =>
             if std.text.lower(t.companion_id) == cid { tids.push(tid.clone()) }
@@ -2334,7 +2388,20 @@ pub fn Router.handle_edge_event(
         .Disconnected { terminal_id, .. } => r.on_terminal_disconnected(terminal_id),
         .Telemetry { terminal_id, telemetry } => r.on_telemetry(terminal_id, telemetry),
         .Sensors { terminal_id, sensors } => r.on_sensors(terminal_id, sensors),
-        .Tap { terminal_id, action, arg, .. } => r.on_pointer(terminal_id, action, arg),
+        .Tap { terminal_id, action, arg, .. } => {
+            let now_ms = wall_now_ms()
+            let effects: Vec<UiEffect> = []
+            Shared.with_mutex(r.state) { mut st =>
+                let .Some(t) = st.terminals.remove(terminal_id) else { return }
+                let env = build_ui_env(mut st, t.companion_id, now_ms)
+                handle_pointer(mut st.db, mut t, action, arg, env, mut effects)
+                st.terminals.insert(terminal_id.clone(), move t)
+            }
+            let previews = apply_ui_effects_collecting_previews(r, effects)
+            if !previews.is_empty() {
+                run_voice_previews(r, previews.view_of())
+            }
+        }
         .Input { terminal_id, kind, id, value } => r.on_input(terminal_id, kind, id, value),
         .Commit { terminal_id, transcript, .. } => { let _ = r.on_commit(terminal_id, transcript) }
         .NotCaught { terminal_id } => r.on_not_caught(terminal_id),

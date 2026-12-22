@@ -28,7 +28,9 @@ pub const DEFAULT_HEX_STT_LANG: str = "en"
 pub const PHONON_TTS_RATE: u32 = 24000u32
 
 /// Default horizontal strip height (pixels) for incremental RGB565 frame updates.
-pub const DEFAULT_STRIP_HEIGHT: u32 = 40u32
+/// `0` sends one single LZ4-compressed full-frame or dirty-rect `MSG_FRAME` packet per update,
+/// matching `firmware/main/display_logic.h` (`DISPLAY_PKT_QUEUE_CAP = 4`, `full_screen` check).
+pub const DEFAULT_STRIP_HEIGHT: u32 = 0u32
 
 /// Default square side length (pixels) for normalized companion portraits.
 pub const DEFAULT_PORTRAIT_SIDE: u32 = 128u32
@@ -274,14 +276,15 @@ pub struct CaptureResult {
 /// High-level screen specification wrapping `lark_pixel` screen renderers.
 pub enum ScreenSpec {
     Home { state: lark_pixel.HomeState }
-    List { title: str, items: Vec<lark_pixel.ListItem>, empty_text: str = "", page: u32 = 0 }
-    Detail { title: str, body: str, page: u32 = 0 }
-    Volume { level: u8 }
-    Voice { voices: Vec<lark_pixel.VoiceItem>, active_id: str = "", page: u32 = 0 }
+    Menu { title: str = "Menu", items: Vec<lark_pixel.ListItem>, page: u32 = 0, theme: lark_pixel.PixelTheme = lark_pixel.default_theme() }
+    List { title: str, items: Vec<lark_pixel.ListItem>, empty_text: str = "", page: u32 = 0, theme: lark_pixel.PixelTheme = lark_pixel.default_theme() }
+    Detail { title: str, body: str, page: u32 = 0, theme: lark_pixel.PixelTheme = lark_pixel.default_theme() }
+    Volume { level: u8, theme: lark_pixel.PixelTheme = lark_pixel.default_theme() }
+    Voice { voices: Vec<lark_pixel.VoiceItem>, active_id: str = "", page: u32 = 0, theme: lark_pixel.PixelTheme = lark_pixel.default_theme() }
     Pair { companion_name: str = "Lark", invite: str = "" }
-    Stats { stats: Vec<lark_pixel.StatItem>, page: u32 = 0 }
-    CustomCard { params: lark_pixel.CustomCardParams }
-    CustomCanvas { params: lark_pixel.CustomCanvasParams }
+    Stats { stats: Vec<lark_pixel.StatItem>, page: u32 = 0, theme: lark_pixel.PixelTheme = lark_pixel.default_theme() }
+    CustomCard { params: lark_pixel.CustomCardParams, theme: lark_pixel.PixelTheme = lark_pixel.default_theme() }
+    CustomCanvas { params: lark_pixel.CustomCanvasParams, theme: lark_pixel.PixelTheme = lark_pixel.default_theme() }
 }
 
 /// Renders a `ScreenSpec` into a `lark_pixel.RenderedScreen` for the target display geometry.
@@ -289,27 +292,30 @@ pub enum ScreenSpec {
 pub fn render_screen_spec(spec: lark_pixel.DisplaySpec, screen: ScreenSpec) -> lark_pixel.RenderedScreen {
     match screen {
         .Home { state } => lark_pixel.render_home(spec, state)
-        .List { title, items, empty_text, page } => {
-            lark_pixel.render_list(spec, title, items.view_of(), empty_text, page)
+        .Menu { title, items, page, theme } => {
+            lark_pixel.render_menu_grid(spec, title, items.view_of(), page, theme, "")
         }
-        .Detail { title, body, page } => lark_pixel.render_detail(spec, title, body, page)
-        .Volume { level } => lark_pixel.render_volume(spec, level)
-        .Voice { voices, active_id, page } => {
+        .List { title, items, empty_text, page, theme } => {
+            lark_pixel.render_list(spec, title, items.view_of(), empty_text, page, theme)
+        }
+        .Detail { title, body, page, theme } => lark_pixel.render_detail(spec, title, body, page, theme)
+        .Volume { level, theme } => lark_pixel.render_volume(spec, level, theme)
+        .Voice { voices, active_id, page, theme } => {
             if voices.is_empty() {
                 let catalog = lark_dsp.voice_catalog()
                 let items: Vec<lark_pixel.VoiceItem> = Vec.with_capacity(catalog.len())
                 for v in catalog {
                     items.push(lark_pixel.VoiceItem { id: v.id.clone(), label: v.name.clone() })
                 }
-                lark_pixel.render_voice(spec, items.view_of(), active_id, page)
+                lark_pixel.render_voice(spec, items.view_of(), active_id, page, theme)
             } else {
-                lark_pixel.render_voice(spec, voices.view_of(), active_id, page)
+                lark_pixel.render_voice(spec, voices.view_of(), active_id, page, theme)
             }
         }
         .Pair { companion_name, invite } => lark_pixel.render_pair(spec, companion_name, invite)
-        .Stats { stats, page } => lark_pixel.render_stats(spec, stats.view_of(), page)
-        .CustomCard { params } => lark_pixel.render_custom_card(spec, params)
-        .CustomCanvas { params } => lark_pixel.render_custom_canvas(spec, params)
+        .Stats { stats, page, theme } => lark_pixel.render_stats(spec, stats.view_of(), page, theme)
+        .CustomCard { params, theme } => lark_pixel.render_custom_card(spec, params, theme)
+        .CustomCanvas { params, theme } => lark_pixel.render_custom_canvas(spec, params, theme)
     }
 }
 
