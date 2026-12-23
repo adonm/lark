@@ -753,9 +753,13 @@ priv fn blit_raster_glyph_clipped(
 
 priv fn draw_ttf_line_clipped(
     mut fb: Framebuffer,
-    mut fonts: BoardFontSet,
+    fonts: BoardFontSet,
+    mut cache_opt: Option<cache.Lru<u64, RasterGlyph>>,
     slot: u8,
     f: TtfFont,
+    face: shape.Face,
+    mut shape_buf: shape.Buffer,
+    mut shaped: Vec<ShapedGlyph>,
     x: f32,
     baseline_y: i32,
     text: str,
@@ -764,32 +768,42 @@ priv fn draw_ttf_line_clipped(
     clip: PixClip,
 ) {
     if text.is_empty() || col.a == 0 { return }
-    let sc = f.scale_for_px(px_size)
+    let _ = shape_str_with_face(f, face, mut shape_buf, text, px_size, mut shaped)
     let pen_x = x
-    let prev_gid: u16 = 0u16
-    let has_prev = false
-    for cp in text.chars() {
-        let gid = f.glyph_id(cp)
-        if has_prev {
-            let k = f.kern_advance(prev_gid, gid)
-            if k != 0i16 { pen_x += k.to_f32() * sc }
+    for g in shaped {
+        let draw_slot = slot
+        let draw_gid = g.gid
+        if draw_gid == 0u16 {
+            let cl = g.cluster.to_u64()
+            if cl < text.len() && text.is_char_boundary(cl) {
+                let cp = std.text.decode_char(text, cl).c
+                if fonts.fallback_glyph(slot, cp) is .Some((fb_slot, fb_gid)) {
+                    draw_slot = fb_slot
+                    draw_gid = fb_gid
+                }
+            }
         }
-        let glyph = fonts.get_or_rasterize(slot, px_size, gid)
-        if glyph.w > 0 && glyph.h > 0 {
-            blit_raster_glyph_clipped(mut fb, ui.snapped_edge(pen_x).to_i32(), baseline_y, glyph, col, clip)
+        if draw_gid != 0u16 {
+            let glyph = fonts.get_or_rasterize_with_cache(mut cache_opt, draw_slot, px_size, draw_gid)
+            if glyph.w > 0 && glyph.h > 0 {
+                let gx = ui.snapped_edge(pen_x + g.x_offset).to_i32()
+                let gy = baseline_y - ui.snapped_edge(g.y_offset).to_i32()
+                blit_raster_glyph_clipped(mut fb, gx, gy, glyph, col, clip)
+            }
         }
-        let (adv, _) = f.hmetrics(gid)
-        pen_x += adv.to_f32() * sc
-        prev_gid = gid
-        has_prev = true
+        pen_x += g.x_advance
     }
 }
 
 priv fn rasterize_text_run_ttf(
     mut fb: Framebuffer,
-    mut fonts: BoardFontSet,
+    fonts: BoardFontSet,
+    mut cache_opt: Option<cache.Lru<u64, RasterGlyph>>,
     slot: u8,
     f: TtfFont,
+    face: shape.Face,
+    mut shape_buf: shape.Buffer,
+    mut shaped: Vec<ShapedGlyph>,
     txt: str,
     rx: i32,
     ry: i32,
@@ -804,11 +818,11 @@ priv fn rasterize_text_run_ttf(
     let rw_f = rw.to_f32()
     let rh_f = rh.to_f32()
     let has_nl = txt.contains("\n")
-    let tw = f.measure_str(txt, px_size)
+    let tw = measure_str_with_face(f, face, mut shape_buf, txt, px_size)
 
     if !has_nl && (tw <= rw_f || rh_f < line_h * 1.8) {
-        let draw_s = if tw > rw_f { f.truncate_str(txt, rw_f, px_size) } else { txt }
-        let dw = f.measure_str(draw_s, px_size)
+        let draw_s = if tw > rw_f { truncate_str_with_face(f, face, mut shape_buf, txt, rw_f, px_size) } else { txt }
+        let dw = measure_str_with_face(f, face, mut shape_buf, draw_s, px_size)
         let dx: f32 = match align {
             1u8 => rx.to_f32() + (if rw_f > dw { (rw_f - dw) * 0.5 } else { 0.0 })
             2u8 => rx.to_f32() + (if rw_f > dw { rw_f - dw } else { 0.0 })
@@ -816,24 +830,24 @@ priv fn rasterize_text_run_ttf(
         }
         // Optical cap-height vertical centering inside single-line boxes & buttons.
         let base_y = ui.snapped_edge(ry.to_f32() + (rh_f + cap_h) * 0.5).to_i32()
-        draw_ttf_line_clipped(mut fb, mut fonts, slot, f, dx, base_y, draw_s, px_size, col, clip)
+        draw_ttf_line_clipped(mut fb, fonts, mut cache_opt, slot, f, face, mut shape_buf, mut shaped, dx, base_y, draw_s, px_size, col, clip)
     } else {
         let max_lines: u64 = if line_h > 0.5 && rh_f >= line_h {
             (rh_f / line_h).to_u64()
         } else {
             1u64
         }
-        let lines = f.wrap_str(txt, rw_f, px_size, if max_lines == 0 { 1u64 } else { max_lines })
+        let lines = wrap_str_with_face(f, face, mut shape_buf, txt, rw_f, px_size, if max_lines == 0 { 1u64 } else { max_lines })
         for i in 0u64..lines.len() {
             let ln = lines[i]
-            let dw = f.measure_str(ln, px_size)
+            let dw = measure_str_with_face(f, face, mut shape_buf, ln, px_size)
             let dx: f32 = match align {
                 1u8 => rx.to_f32() + (if rw_f > dw { (rw_f - dw) * 0.5 } else { 0.0 })
                 2u8 => rx.to_f32() + (if rw_f > dw { rw_f - dw } else { 0.0 })
                 _ => rx.to_f32()
             }
             let base_y = ui.snapped_edge(ry.to_f32() + asc + i.to_f32() * line_h).to_i32()
-            draw_ttf_line_clipped(mut fb, mut fonts, slot, f, dx, base_y, ln, px_size, col, clip)
+            draw_ttf_line_clipped(mut fb, fonts, mut cache_opt, slot, f, face, mut shape_buf, mut shaped, dx, base_y, ln, px_size, col, clip)
         }
     }
 }
@@ -843,7 +857,13 @@ priv fn rasterize_text_run(
     run: ui.engine.TextRun,
     text_bytes: Vec<u8>,
     clips: [ui.engine.ClipRect],
-    mut fonts: BoardFontSet,
+    fonts: BoardFontSet,
+    mut cache_opt: Option<cache.Lru<u64, RasterGlyph>>,
+    reg_face: Option<shape.Face>,
+    bold_face: Option<shape.Face>,
+    mono_face: Option<shape.Face>,
+    mut shape_buf: shape.Buffer,
+    mut shaped: Vec<ShapedGlyph>,
 ) {
     let col = Color.rgba(run.rgba[0u64], run.rgba[1u64], run.rgba[2u64], run.rgba[3u64])
     if col.a == 0 || run.byte_len == 0u32 { return }
@@ -864,24 +884,20 @@ priv fn rasterize_text_run(
     let align = run.align & 3u8
     let px_size = run.size_milli.to_f32() / 16.0
 
-    // Prefer loaded pure-Blood TrueType face when available; fall back cleanly to Dogica bitmap.
+    // Prefer loaded pure-Blood WOFF/TrueType face shaped with fibrin; fall back cleanly to Dogica bitmap.
     if fonts.select_face_slot(run.face) is .Some(slot) {
-        let face_opt: Option<TtfFont> = match slot {
-            1u8 => match fonts.bold {
-                .Some(f) => .Some(f.clone())
-                .None => .None
+        if slot == 1u8 {
+            if fonts.bold is .Some(ttf_f) && bold_face is .Some(sf) {
+                rasterize_text_run_ttf(mut fb, fonts, mut cache_opt, slot, ttf_f, sf, mut shape_buf, mut shaped, txt, rx, ry, rw, rh, px_size, align, col, clip)
+                return
             }
-            2u8 => match fonts.mono {
-                .Some(f) => .Some(f.clone())
-                .None => .None
+        } else if slot == 2u8 {
+            if fonts.mono is .Some(ttf_f) && mono_face is .Some(sf) {
+                rasterize_text_run_ttf(mut fb, fonts, mut cache_opt, slot, ttf_f, sf, mut shape_buf, mut shaped, txt, rx, ry, rw, rh, px_size, align, col, clip)
+                return
             }
-            _ => match fonts.regular {
-                .Some(f) => .Some(f.clone())
-                .None => .None
-            }
-        }
-        if face_opt is .Some(ttf_f) {
-            rasterize_text_run_ttf(mut fb, mut fonts, slot, ttf_f, txt, rx, ry, rw, rh, px_size, align, col, clip)
+        } else if fonts.regular is .Some(ttf_f) && reg_face is .Some(sf) {
+            rasterize_text_run_ttf(mut fb, fonts, mut cache_opt, slot, ttf_f, sf, mut shape_buf, mut shaped, txt, rx, ry, rw, rh, px_size, align, col, clip)
             return
         }
     }
@@ -920,19 +936,24 @@ priv fn rasterize_text_run(
     }
 }
 
-/// Rasterizes `pkg/ui`'s encoded `FrameBuffers` directly into a big-endian RGB565 `Framebuffer`,
-/// honoring base/overlay layers, ascending 8-bit draw bands, clip rects, pixel-art borders,
-/// nearest-neighbor RGBA images, vector strokes/triangles, and pure-Blood TrueType / Dogica text runs.
-pub fn rasterize_frame(
+/// Rasterizes `pkg/ui`'s encoded `FrameBuffers` directly into a big-endian RGB565 `Framebuffer`
+/// using pre-opened `fibrin` `shape.Face`s (one open per frame, one reused `shape.Buffer`).
+pub fn rasterize_frame_shaped(
     fb_ui: ui.engine.FrameBuffers,
     text_bytes: Vec<u8>,
     bank: BoardImageBank,
-    mut fonts: BoardFontSet,
+    fonts: BoardFontSet,
+    mut cache_opt: Option<cache.Lru<u64, RasterGlyph>>,
+    reg_face: Option<shape.Face>,
+    bold_face: Option<shape.Face>,
+    mono_face: Option<shape.Face>,
     w: u32,
     h: u32,
 ) -> Framebuffer {
     let out = Framebuffer.filled(w, h, COLOR_PANEL_BG)
     let clips = fb_ui.clips.view_of()
+    let shape_buf = shape.Buffer.new()
+    let shaped: Vec<ShapedGlyph> = Vec.with_capacity(64)
 
     // Determine highest active draw band across all primitives.
     let max_band: u32 = 0u32
@@ -996,11 +1017,39 @@ pub fn rasterize_frame(
                 let ov = (r.align & 128u8) != 0u8
                 let (b, _) = run_band_and_clip(r, clips, w, h)
                 if ov == want_ov && b == band {
-                    rasterize_text_run(mut out, r, text_bytes, clips, mut fonts)
+                    rasterize_text_run(mut out, r, text_bytes, clips, fonts, mut cache_opt, reg_face, bold_face, mono_face, mut shape_buf, mut shaped)
                 }
             }
         }
     }
 
+    out
+}
+
+/// Rasterizes `pkg/ui`'s encoded `FrameBuffers` directly into a big-endian RGB565 `Framebuffer`,
+/// opening `fibrin` `shape.Face`s once for the frame.
+pub fn rasterize_frame(
+    fb_ui: ui.engine.FrameBuffers,
+    text_bytes: Vec<u8>,
+    bank: BoardImageBank,
+    mut fonts: BoardFontSet,
+    w: u32,
+    h: u32,
+) -> Framebuffer {
+    let cache_opt = std.mem.replace(mut fonts.cache, .None)
+    let reg_face: Option<shape.Face> = match fonts.regular {
+        .Some(f) => try { .Some(shape.Face.open(f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
+        .None => .None
+    }
+    let bold_face: Option<shape.Face> = match fonts.bold {
+        .Some(f) => try { .Some(shape.Face.open(f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
+        .None => .None
+    }
+    let mono_face: Option<shape.Face> = match fonts.mono {
+        .Some(f) => try { .Some(shape.Face.open(f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
+        .None => .None
+    }
+    let out = rasterize_frame_shaped(fb_ui, text_bytes, bank, fonts, mut cache_opt, reg_face, bold_face, mono_face, w, h)
+    fonts.cache = move cache_opt
     out
 }

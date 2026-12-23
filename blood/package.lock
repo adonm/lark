@@ -26,6 +26,15 @@ Lock {
       path: "pkg/blas"
     }
     LockedDep {
+      name: "brotli"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:60c90751a33aba6f16304a24cd10843a12816315ed9767ff87b9b66dadfc4f4f"
+      path: "pkg/brotli"
+    }
+    LockedDep {
       name: "bsqlite"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -54,6 +63,14 @@ Lock {
       path: "pkg/config"
       deps: ["toml"]
       caps: [.Env, .Fs]
+    }
+    LockedDep {
+      name: "font"
+      url: "https://knot1.tangled.sh/rockorager.dev/fibrin"
+      version: "0.1.0"
+      commit: "ae37ad24cc92e8dc81012828b6f8009e7d03afa7"
+      hash: "blake3:3442397286260f9b81493ed72c11276d9fd7cba5206f11df76e5af12447243af"
+      path: "font"
     }
     LockedDep {
       name: "fuzzy"
@@ -128,6 +145,15 @@ Lock {
       hash: "blake3:55e17b3475c7b70dd1545d79f9794cc14362ebdd2c1f3b3d2cac5577b8d0fa9a"
       path: "pkg/schedule"
       caps: [.Clock]
+    }
+    LockedDep {
+      name: "shape"
+      url: "https://knot1.tangled.sh/rockorager.dev/fibrin"
+      version: "0.1.0"
+      commit: "ae37ad24cc92e8dc81012828b6f8009e7d03afa7"
+      hash: "blake3:0c3104d6e93a63b4f503a0997263179236a33f50c1d2bbc922052bb1a72553c2"
+      path: "shape"
+      deps: ["font"]
     }
     LockedDep {
       name: "terminal"
@@ -250,6 +276,15 @@ Lock {
       hash: "blake3:bb86ae2aaf9c1f2d3bfd1e104877c48ea7acab8fa62a836935cc54aeada63147"
       path: "pkg/verify"
       test_only: true
+    }
+    LockedDep {
+      name: "woff"
+      url: "https://github.com/adonm/blood-woff.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "61bfcf454654c8c01757fb8395e7e2436270a25f"
+      hash: "blake3:c1e192c02213f15159817d182b6fa486f00e9029689709d53546406f120f2b92"
+      deps: ["brotli"]
     }
     LockedDep {
       name: "xml"

@@ -1,4 +1,4 @@
-/// Pure-Blood TrueType (`.ttf`) system/user font loader for ESP32-S3 board UIs.
+/// Pure-Blood WOFF2/WOFF/TrueType system/user font loader for ESP32-S3 board UIs.
 namespace lark_edge
 
 priv fn try_read_ttf(path: str) -> Option<lark_pixel.TtfFont> needs { std.sys.Fs } {
@@ -27,10 +27,10 @@ priv fn basename_of(path: str) -> str {
     }
 }
 
-/// Discovers and parses Regular + Bold TrueType (`.ttf`) faces for board rendering.
+/// Discovers and parses Regular + Bold WOFF2/WOFF/TrueType faces for board rendering.
 /// Priority:
 /// 1. `LARK_FONT_REGULAR` / `LARK_FONT_BOLD` env vars (`"dogica"` or `"bitmap"` forces built-in 8x8 bitmap).
-/// 2. `<data_dir>/fonts/regular.ttf` + `<data_dir>/fonts/bold.ttf` user drop-in fonts.
+/// 2. `<data_dir>/fonts/regular.{woff2,woff,ttf}` + `<data_dir>/fonts/bold.{woff2,woff,ttf}` user drop-in fonts.
 /// 3. System humanist sans TrueType fonts (`Lato`, `Noto Sans`, `Liberation Sans`, `DejaVu Sans`, `Droid Sans`).
 pub fn discover_board_fonts(data_dir: str) -> (Option<lark_pixel.TtfFont>, Option<lark_pixel.TtfFont>, str)
     needs { std.sys.Fs, std.sys.Env } {
@@ -50,7 +50,11 @@ pub fn discover_board_fonts(data_dir: str) -> (Option<lark_pixel.TtfFont>, Optio
         bold_candidates.push(env_bold.clone())
     }
     if !data_dir.is_empty() {
+        reg_candidates.push("${data_dir}/fonts/regular.woff2")
+        reg_candidates.push("${data_dir}/fonts/regular.woff")
         reg_candidates.push("${data_dir}/fonts/regular.ttf")
+        bold_candidates.push("${data_dir}/fonts/bold.woff2")
+        bold_candidates.push("${data_dir}/fonts/bold.woff")
         bold_candidates.push("${data_dir}/fonts/bold.ttf")
     }
 
@@ -101,9 +105,9 @@ pub fn discover_board_fonts(data_dir: str) -> (Option<lark_pixel.TtfFont>, Optio
     }
 
     let desc: str = match (reg_font is .Some(_), bold_font is .Some(_)) {
-        (true, true) => "${reg_name} + ${bold_name} (pure-Blood TrueType)"
-        (true, false) => "${reg_name} (pure-Blood TrueType)"
-        (false, true) => "${bold_name} (pure-Blood TrueType)"
+        (true, true) => "${reg_name} + ${bold_name} (pure-Blood WOFF/TTF + fibrin)"
+        (true, false) => "${reg_name} (pure-Blood WOFF/TTF + fibrin)"
+        (false, true) => "${bold_name} (pure-Blood WOFF/TTF + fibrin)"
         (false, false) => "Dogica 8x8 bitmap fallback"
     }
     (move reg_font, move bold_font, desc)

@@ -875,8 +875,9 @@ priv fn build_synthetic_ttf() -> Vec<u8> {
     out
 }
 
-test "pure-Blood TrueType parser, cmap/hmtx/kern, analytical AA rasterizer, and compound glyphs" {
+test "pure-Blood WOFF/TrueType parser (blood-woff + fibrin shaping), analytical AA rasterizer, and compound glyphs" {
     let raw = build_synthetic_ttf()
+    let raw_for_woff = raw.clone()
     let font = TtfFont.parse(move raw)?
     assert font.units_per_em == 1000u16
     assert font.ascent == 800i16 && font.descent == -200i16 && font.cap_height == 700i16
@@ -884,13 +885,76 @@ test "pure-Blood TrueType parser, cmap/hmtx/kern, analytical AA rasterizer, and 
     assert font.glyph_id('B') == 2u16
     assert font.glyph_id(0x00c1u32) == 3u16 // 'Á'
     assert font.glyph_id('Z') == 0u16
-    assert font.kern_advance(1u16, 2u16) == -100i16
-    assert font.kern_advance(2u16, 1u16) == 0i16
 
-    // Kerning reduces "AB" width relative to 2 * advance.
+    // Fibrin shaping applies kerning table adjustments on "AB" relative to "AA".
+    let shaped_ab = font.shape_str("AB", 20.0)
+    assert shaped_ab.len() == 2u64
+    assert shaped_ab[0u64].gid == 1u16 && shaped_ab[1u64].gid == 2u16
     let w_aa = font.measure_str("AA", 20.0)
     let w_ab = font.measure_str("AB", 20.0)
     assert w_aa > w_ab + 1.5
+
+    // Wrap the exact same SFNT into a valid WOFF 1.0 (`wOFF`) container and decode via adonm/blood-woff.
+    let ntables = ((raw_for_woff[4u64].to_u16() << 8u16) | raw_for_woff[5u64].to_u16()).to_u64()
+    let woff_buf: Vec<u8> = []
+    let body_offset: u32 = (44u64 + ntables * 20u64).to_u32()
+    let table_blobs: Vec<Vec<u8>> = []
+    let dir_entries: Vec<(u32, u32, u32, u32, u32)> = []
+    let cur_off = body_offset
+    for i in 0u64..ntables {
+        let rec = 12u64 + i * 16u64
+        let tag = (raw_for_woff[rec].to_u32() << 24u32)
+            | (raw_for_woff[rec + 1u64].to_u32() << 16u32)
+            | (raw_for_woff[rec + 2u64].to_u32() << 8u32)
+            | raw_for_woff[rec + 3u64].to_u32()
+        let csum = (raw_for_woff[rec + 4u64].to_u32() << 24u32)
+            | (raw_for_woff[rec + 5u64].to_u32() << 16u32)
+            | (raw_for_woff[rec + 6u64].to_u32() << 8u32)
+            | raw_for_woff[rec + 7u64].to_u32()
+        let off = ((raw_for_woff[rec + 8u64].to_u32() << 24u32)
+            | (raw_for_woff[rec + 9u64].to_u32() << 16u32)
+            | (raw_for_woff[rec + 10u64].to_u32() << 8u32)
+            | raw_for_woff[rec + 11u64].to_u32()).to_u64()
+        let len = ((raw_for_woff[rec + 12u64].to_u32() << 24u32)
+            | (raw_for_woff[rec + 13u64].to_u32() << 16u32)
+            | (raw_for_woff[rec + 14u64].to_u32() << 8u32)
+            | raw_for_woff[rec + 15u64].to_u32()).to_u64()
+        let tbl: Vec<u8> = Vec.with_capacity(len)
+        for k in 0u64..len { tbl.push(raw_for_woff[off + k]) }
+        let comp = std.compress.deflate.deflate_zlib(tbl.view_of())
+        let use_comp = comp.len() < tbl.len()
+        let stored: Vec<u8> = if use_comp { move comp } else { move tbl }
+        let comp_len = stored.len().to_u32()
+        dir_entries.push((tag, cur_off, comp_len, len.to_u32(), csum))
+        let padded = ((comp_len + 3u32) / 4u32) * 4u32
+        cur_off += padded
+        table_blobs.push(move stored)
+    }
+    push_be32(mut woff_buf, 0x774f4646u32) // 'wOFF'
+    push_be32(mut woff_buf, 0x00010000u32) // TrueType flavor
+    push_be32(mut woff_buf, cur_off)
+    push_be16(mut woff_buf, ntables.to_u16())
+    push_be16(mut woff_buf, 0u16)
+    push_be32(mut woff_buf, raw_for_woff.len().to_u32())
+    push_be16(mut woff_buf, 1u16); push_be16(mut woff_buf, 0u16)
+    push_be32(mut woff_buf, 0u32); push_be32(mut woff_buf, 0u32); push_be32(mut woff_buf, 0u32)
+    push_be32(mut woff_buf, 0u32); push_be32(mut woff_buf, 0u32)
+    for e in dir_entries {
+        push_be32(mut woff_buf, e.0)
+        push_be32(mut woff_buf, e.1)
+        push_be32(mut woff_buf, e.2)
+        push_be32(mut woff_buf, e.3)
+        push_be32(mut woff_buf, e.4)
+    }
+    for blob in table_blobs {
+        woff_buf.push_bytes(blob.view_of())
+        while (woff_buf.len() % 4) != 0 { woff_buf.push(0u8) }
+    }
+    assert woff.is_woff1(woff_buf.view_of())
+    let woff_font = TtfFont.parse(move woff_buf)?
+    assert woff_font.units_per_em == font.units_per_em
+    assert woff_font.glyph_id('A') == 1u16 && woff_font.glyph_id(0x00c1u32) == 3u16
+    assert (woff_font.measure_str("AB", 20.0) - w_ab).abs() < 0.01
 
     // Slanted triangle 'A' rasterizes with smooth intermediate AA coverage AND full interior pixels.
     let ga = font.rasterize_glyph(1u16, 24.0)
@@ -907,7 +971,7 @@ test "pure-Blood TrueType parser, cmap/hmtx/kern, analytical AA rasterizer, and 
     let g_comp = font.rasterize_glyph(3u16, 24.0)
     assert g_comp.h > ga.h + 2
 
-    // BoardUiSession.with_fonts runs zero-alloc pkg/ui layout + TrueType rendering cleanly.
+    // BoardUiSession.with_fonts runs fibrin-shaped pkg/ui layout + TrueType rendering cleanly.
     let fonts = BoardFontSet.from_ttf(move font, .None)
     let sess = BoardUiSession.with_fonts(vocat_spec(), move fonts)
     let scr = sess.render(.Home { state: HomeState { status: .Idle, caption: "ABÁ" } })

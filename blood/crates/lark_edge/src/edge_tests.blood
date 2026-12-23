@@ -981,6 +981,11 @@ test "pure-Blood TrueType system font discovery renders anti-aliased Unicode cle
                 assert rf.glyph_id(0x00e9u32) != 0u16 // 'é'
                 assert rf.glyph_id(0x00b0u32) != 0u16 // '°'
                 assert rf.glyph_id(0x2014u32) != 0u16 // '—'
+                // Verify real GPOS kerning via fibrin on system sans font ("AV" tighter than "A" + "V").
+                let w_a = rf.measure_str("A", 32.0)
+                let w_v = rf.measure_str("V", 32.0)
+                let w_av = rf.measure_str("AV", 32.0)
+                assert w_av < w_a + w_v
             }
             let sess = lark_pixel.BoardUiSession.with_fonts(lark_pixel.vocat_spec(), move fonts)
             let scr = sess.render(.Detail {

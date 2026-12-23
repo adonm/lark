@@ -7,5 +7,8 @@ Package {
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "lz4", source: .Blood }
         Dep { name: "cache", source: .Blood }
+        Dep { name: "woff", source: .Git { url: "https://github.com/adonm/blood-woff.git", tag: "v0.1.0" }, caps: [] }
+        Dep { name: "font", source: .Git { url: "https://knot1.tangled.sh/rockorager.dev/fibrin", rev: "ae37ad24cc92e8dc81012828b6f8009e7d03afa7", path: "font" }, caps: [] }
+        Dep { name: "shape", source: .Git { url: "https://knot1.tangled.sh/rockorager.dev/fibrin", rev: "ae37ad24cc92e8dc81012828b6f8009e7d03afa7", path: "shape" }, caps: [] }
     ]
 }

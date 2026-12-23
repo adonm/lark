@@ -1426,14 +1426,66 @@ pub fn BoardUiSession.hits(s: BoardUiSession) -> Vec<HitTarget> {
     out
 }
 
-/// Renders `screen` through `pkg/ui`'s layout + encode pipeline and software-rasterizes to RGB565-BE.
+/// Renders `screen` through `pkg/ui`'s layout + encode pipeline and software-rasterizes to RGB565-BE,
+/// opening `fibrin` `shape.Face`s once per frame for both layout and rasterization.
 pub fn BoardUiSession.render(mut s: BoardUiSession, screen: BoardScreen) -> RenderedScreen {
-    let prepared = prepare_screen(s.spec, s.model.art_scale, s.fonts, screen, mut s.images, mut s.model.actions)
+    let fonts = std.mem.replace(mut s.fonts, BoardFontSet.bitmap_only())
+    let prepared = prepare_screen(s.spec, s.model.art_scale, fonts, screen, mut s.images, mut s.model.actions)
     s.model.screen = move prepared
     s.model.last_clicked = .None
     s.scene.invalidate()
-    let _ = s.scene.step_with(s.model, mut s.backend, s.fonts, draw_board_model)
-    let fb = rasterize_frame(s.backend.fb, s.backend.text_bytes, s.images, mut s.fonts, s.spec.w, s.spec.h)
+
+    let cache_opt = std.mem.replace(mut fonts.cache, .None)
+    let reg_m: Option<FaceMetrics> = match fonts.regular { .Some(f) => .Some(face_metrics_of(f)), .None => .None }
+    let bold_m: Option<FaceMetrics> = match fonts.bold { .Some(f) => .Some(face_metrics_of(f)), .None => .None }
+    let mono_m: Option<FaceMetrics> = match fonts.mono { .Some(f) => .Some(face_metrics_of(f)), .None => .None }
+    let reg_font: Option<font.Font> = match fonts.regular {
+        .Some(f) => try { .Some(font.Font.open(f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
+        .None => .None
+    }
+    let bold_font: Option<font.Font> = match fonts.bold {
+        .Some(f) => try { .Some(font.Font.open(f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
+        .None => .None
+    }
+    let mono_font: Option<font.Font> = match fonts.mono {
+        .Some(f) => try { .Some(font.Font.open(f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
+        .None => .None
+    }
+    let shaper = FrameTextShaper {
+        reg_m,
+        bold_m,
+        mono_m,
+        reg_font,
+        bold_font,
+        mono_font,
+    }
+    let _ = s.scene.step_with(s.model, mut s.backend, shaper, draw_board_model)
+    let reg_face: Option<shape.Face> = match fonts.regular {
+        .Some(f) => try { .Some(shape.Face.open(f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
+        .None => .None
+    }
+    let bold_face: Option<shape.Face> = match fonts.bold {
+        .Some(f) => try { .Some(shape.Face.open(f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
+        .None => .None
+    }
+    let mono_face: Option<shape.Face> = match fonts.mono {
+        .Some(f) => try { .Some(shape.Face.open(f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
+        .None => .None
+    }
+    let fb = rasterize_frame_shaped(
+        s.backend.fb,
+        s.backend.text_bytes,
+        s.images,
+        fonts,
+        mut cache_opt,
+        reg_face,
+        bold_face,
+        mono_face,
+        s.spec.w,
+        s.spec.h,
+    )
+    fonts.cache = move cache_opt
+    s.fonts = move fonts
     let targets = s.hits()
     RenderedScreen { fb: move fb, targets: move targets }
 }
