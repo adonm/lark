@@ -1172,6 +1172,12 @@ pub fn handle_terminal_input(
     mut effects: Vec<UiEffect>,
 ) needs { std.sys.Fs, std.sys.Clock } {
     if kind == lark_proto.INPUT_KIND_BUTTON_CLICK {
+        // ESP-VoCat's BSP_BUTTON_1/2 are hypersensitive (1.5% threshold) capacitive shell pads
+        // that false-trigger from speaker EMI, LED PWM, and holding the device; VoCat uses its
+        // CST816S touchscreen for all controls.
+        if state.info.board == "esp-vocat" {
+            return
+        }
         if btn_id == 0u8 {
             if (state.mode is .Speaking { .. }) || (state.mode is .Thinking { .. }) {
                 handle_pointer(mut db, mut state, "stop", "", env, mut effects)
@@ -1220,6 +1226,9 @@ pub fn handle_terminal_input(
         return
     }
     if kind == lark_proto.INPUT_KIND_BUTTON_LONG {
+        if state.info.board == "esp-vocat" {
+            return
+        }
         let stopped_by_tr = (state.mode is .Speaking { .. }) || (state.mode is .Thinking { stream_id: .Some(_) })
         state.reply = .None
         transition_mode(mut state, TerminalMode.Idle, "stopped", mut effects)

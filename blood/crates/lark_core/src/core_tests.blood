@@ -1219,3 +1219,61 @@ test "follow-up auto-listen guards, silent NotCaught, Menu toggle, and two-phase
         }
     }
 }
+
+test "esp-vocat ignores phantom capacitive shell buttons while non-vocat boards keep physical buttons" {
+    provide { std.sys.Host } {
+        let db = lark_db.LarkDb.open_memory()?
+        defer lark_db.LarkDb.close(move db)
+        let _ = db.upsert_companion(lark_db.CompanionUpsert {
+            id: "greg", name: "Greg", owner_name: "Sam", form: "a chameleon", voice: "juniper", configured: true,
+        })?
+
+        let env = UiRenderEnv { now_ms: 1_795_651_200_000i64 }
+
+        // 1. ESP-VoCat ignores BUTTON_CLICK (btn 0 & 1) and BUTTON_LONG in Speaking, Recording, and Idle.
+        let vocat_info = make_test_terminal_info("vocat-34c4", "esp-vocat", true)
+        let vocat = TerminalState {
+            id: vocat_info.id.clone(),
+            companion_id: "greg",
+            capabilities: vocat_info.capabilities,
+            info: vocat_info,
+        }
+        vocat.mode = TerminalMode.Speaking { stream_id: 42u32, caption: "Knock knock!", follow_up_eligible: true }
+        let eff_v1: Vec<UiEffect> = []
+        handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_BUTTON_CLICK, 0u8, 1u8, env, mut eff_v1)
+        handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_BUTTON_CLICK, 1u8, 1u8, env, mut eff_v1)
+        handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_BUTTON_LONG, 0u8, 1u8, env, mut eff_v1)
+        assert eff_v1.is_empty()
+        assert vocat.mode is .Speaking { stream_id: 42u32, .. }
+
+        vocat.mode = TerminalMode.Idle
+        let eff_v2: Vec<UiEffect> = []
+        handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_BUTTON_CLICK, 0u8, 1u8, env, mut eff_v2)
+        handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_BUTTON_CLICK, 1u8, 1u8, env, mut eff_v2)
+        assert eff_v2.is_empty()
+        assert vocat.mode is .Idle
+
+        // Hardware mute switch still works on esp-vocat.
+        let eff_vm: Vec<UiEffect> = []
+        handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_MUTE_CHANGED, 0u8, 1u8, env, mut eff_vm)
+        assert vocat.sensors is .Some(TerminalSensorsSnapshot { muted: true, .. })
+
+        // 2. Non-VoCat boards retain physical button behavior (btn 0 starts recording, btn 1 opens Intercom).
+        let puck_info = make_test_terminal_info("puck-1", "esp-puck", true)
+        let puck = TerminalState {
+            id: puck_info.id.clone(),
+            companion_id: "greg",
+            capabilities: puck_info.capabilities,
+            info: puck_info,
+        }
+        let eff_p1: Vec<UiEffect> = []
+        handle_terminal_input(mut db, mut puck, lark_proto.INPUT_KIND_BUTTON_CLICK, 0u8, 1u8, env, mut eff_p1)
+        assert puck.mode is .Recording { .. }
+        assert !eff_p1.is_empty()
+
+        puck.mode = TerminalMode.Idle
+        let eff_p2: Vec<UiEffect> = []
+        handle_terminal_input(mut db, mut puck, lark_proto.INPUT_KIND_BUTTON_CLICK, 1u8, 1u8, env, mut eff_p2)
+        assert puck.mode is .Drawer { drawer: .Intercom, .. }
+    }
+}

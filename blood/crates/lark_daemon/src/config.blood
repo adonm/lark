@@ -53,6 +53,7 @@ pub struct RuntimeConfig {
     pub image_api_key: Option<str> = .None,
     pub skip_speech: bool = false,
     pub skip_dc: bool = false,
+    pub debug_audio_ring: bool = false,
 }
 
 /// Parsed command-line flags accepted by `larkd`.
@@ -109,10 +110,19 @@ priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
     }
 }
 
+priv fn parse_bool_str(v: str) -> bool {
+    let low = std.text.ascii_lower_str(v.trim())
+    low == "1" || low == "true" || low == "yes" || low == "on"
+}
+
 priv fn env_bool(name: str) -> bool needs { std.sys.Env } {
     let .Some(v) = env_non_empty(name) else { return false }
-    let low = std.text.ascii_lower_str(v)
-    low == "1" || low == "true" || low == "yes" || low == "on"
+    parse_bool_str(v)
+}
+
+priv fn lark_env_bool(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(v) = read_lark_env_value(name) else { return false }
+    parse_bool_str(v)
 }
 
 priv fn parse_port_str(raw: str, flag_name: str) -> u16 fails { ConfigError } {
@@ -499,6 +509,10 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
     let relay = env_non_empty("LARK_CHATMAIL_RELAY") ?? DEFAULT_CHATMAIL_RELAY
     let skip_speech = flags.skip_speech ?? (env_bool("LARK_SKIP_SPEECH") || env_bool("LARK_DISABLE_SPEECH"))
     let skip_dc = flags.skip_dc ?? (env_bool("LARK_SKIP_DC") || env_bool("LARK_DISABLE_DC"))
+    let debug_audio_ring = match env_non_empty("LARK_DEBUG_AUDIO_RING") {
+        .Some(v) => parse_bool_str(v),
+        .None => lark_env_bool("LARK_DEBUG_AUDIO_RING"),
+    }
     let dc_bin: Option<str> = if skip_dc { .None } else { resolve_dc_bin(data_dir) }
 
     RuntimeConfig {
@@ -527,6 +541,7 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
         image_api_key: env_non_empty("LARK_IMAGE_API_KEY"),
         skip_speech,
         skip_dc,
+        debug_audio_ring,
     }
 }
 

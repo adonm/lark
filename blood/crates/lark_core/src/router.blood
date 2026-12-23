@@ -787,6 +787,34 @@ priv fn share_edge(r: Router) -> Option<lark_edge.Edge> {
     }
 }
 
+/// Returns metadata for clips held in the opt-in 15-minute in-memory debug audio ring.
+pub fn Router.debug_audio_status(r: Router) -> lark_edge.DebugAudioStatus needs { std.sys.Clock } {
+    let edge_opt = share_edge(r)
+    defer {
+        if move edge_opt is .Some(e) {
+            lark_edge.Edge.release(move e)
+        }
+    }
+    if edge_opt is .Some(e) {
+        return e.debug_audio_status()
+    }
+    lark_edge.DebugAudioStatus {}
+}
+
+/// Encodes one clip from the in-memory debug audio ring as 16 kHz mono s16le WAV bytes.
+pub fn Router.debug_audio_wav(r: Router, clip_id: u64) -> Option<Vec<u8>> needs { std.sys.Clock } {
+    let edge_opt = share_edge(r)
+    defer {
+        if move edge_opt is .Some(e) {
+            lark_edge.Edge.release(move e)
+        }
+    }
+    if edge_opt is .Some(e) {
+        return e.debug_audio_wav(clip_id)
+    }
+    .None
+}
+
 priv fn alloc_stream_id(r: Router) -> u32 {
     let from_edge: Option<u32> = Shared.with_mutex(r.edge) { mut edge_opt =>
         match edge_opt {

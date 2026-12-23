@@ -604,6 +604,32 @@ pub fn handle_admin(
         return HttpResponse.json(200u16, raw_diag)
     }
 
+    // --- /api/debug/audio & /api/debug/audio/:id.wav ---
+    if path == "/api/debug/audio" && method == "GET" {
+        let status = router.debug_audio_status()
+        return HttpResponse.json(200u16, std.json.encode(status))
+    }
+    if path.starts_with("/api/debug/audio/") && method == "GET" {
+        let tail_view: view str = path[17u64..path.len()]
+        let tail = tail_view.to_owned()
+        if !tail.ends_with(".wav") || tail.len() <= 4u64 {
+            fail http_error(404u16, "Not found")
+        }
+        let id_view: view str = tail[0u64..(tail.len() - 4u64)]
+        let .Some(clip_id) = (try std.num.parse_u64(id_view.to_owned())).ok() else {
+            fail http_error(400u16, "Invalid debug clip ID")
+        }
+        let .Some(wav) = router.debug_audio_wav(clip_id) else {
+            fail http_error(404u16, "Debug audio clip not found")
+        }
+        return HttpResponse.bytes(
+            200u16,
+            "audio/wav",
+            move wav,
+            [HttpHeader { name: "Cache-Control", value: "no-store" }],
+        )
+    }
+
     // --- /api/library & /api/library/* ---
     if path == "/api/library" || path.starts_with("/api/library/") {
         return handle_library_routes(config, lib_shared, req)?

@@ -259,6 +259,23 @@ priv fn run_admin_checks(port: u16) -> Option<str>
         if (do_http(.Get, "${base}/api/companions", [], .None)?).status != 401u16 {
             return .Some("missing admin token must be 401")
         }
+        if (do_http(.Get, "${base}/api/debug/audio", [], .None)?).status != 401u16 {
+            return .Some("missing admin token on /api/debug/audio must be 401")
+        }
+        let dbg_resp = do_http(.Get, "${base}/api/debug/audio", hdr_bearer, .None)?
+        if dbg_resp.status != 200u16 {
+            return .Some("/api/debug/audio status ${dbg_resp.status}")
+        }
+        let dbgj = parse_json_body(dbg_resp)?
+        if dbgj.get_view("enabled")?.as_bool() != .Some(false) {
+            return .Some("/api/debug/audio enabled != false")
+        }
+        if (do_http(.Get, "${base}/api/debug/audio/999.wav", hdr_bearer, .None)?).status != 404u16 {
+            return .Some("missing debug wav must be 404")
+        }
+        if (do_http(.Get, "${base}/api/debug/audio/notanumber.wav", hdr_bearer, .None)?).status != 400u16 {
+            return .Some("invalid debug wav id must be 400")
+        }
         if (do_http(.Get, "${base}/api/companions", [("X-Lark-Token", "wrong")], .None)?).status != 401u16 {
             return .Some("wrong X-Lark-Token must be 401")
         }

@@ -164,6 +164,45 @@ pub fn Edge.bound_port(edge: Edge) -> u16 {
     Shared.with_mutex(edge.reg) { mut r => r.bound_port }
 }
 
+/// Returns metadata for clips currently held in the opt-in 15-minute in-memory debug audio ring.
+pub fn Edge.debug_audio_status(edge: Edge) -> DebugAudioStatus needs { std.sys.Clock } {
+    let now_wall_ms = std.time.wall_ns() / 1_000_000i64
+    Shared.with_mutex(edge.reg) { mut r =>
+        prune_debug_audio_locked(mut r, now_wall_ms)
+        let clips: Vec<DebugAudioClipMeta> = Vec.with_capacity(r.debug_clips.len())
+        let i = r.debug_clips.len()
+        while i > 0u64 {
+            i -= 1u64
+            clips.push(r.debug_clips[i].meta.clone())
+        }
+        DebugAudioStatus {
+            enabled: r.debug_audio_enabled,
+            ttl_s: (DEBUG_AUDIO_TTL_MS / 1000i64).to_u64(),
+            max_bytes: DEBUG_AUDIO_MAX_BYTES,
+            used_bytes: r.debug_audio_bytes,
+            clips,
+        }
+    }
+}
+
+/// Encodes one clip from the in-memory debug audio ring as 16 kHz mono s16le WAV bytes.
+pub fn Edge.debug_audio_wav(edge: Edge, clip_id: u64) -> Option<Vec<u8>> needs { std.sys.Clock } {
+    let now_wall_ms = std.time.wall_ns() / 1_000_000i64
+    let pcm_opt: Option<Vec<u8>> = Shared.with_mutex(edge.reg) { mut r =>
+        prune_debug_audio_locked(mut r, now_wall_ms)
+        for c in r.debug_clips {
+            if c.meta.id == clip_id {
+                return .Some(c.pcm.clone())
+            }
+        }
+        .None
+    }
+    match move pcm_opt {
+        .Some(pcm) => .Some(lark_dsp.encode_wav16(pcm.view_of(), lark_dsp.SAMPLE_RATE))
+        .None => .None
+    }
+}
+
 /// Shares the edge's event `Channel<EdgeEvent>` directly for `recv` / `try_recv` / `recv_timeout`.
 pub fn Edge.events(edge: Edge) -> Shared<std.sync.Channel<EdgeEvent>> {
     edge.event_chan.share()

@@ -382,6 +382,7 @@ pub fn CaptureSession.speech_frames(s: CaptureSession) -> u64 { s.speech_frames 
 pub fn CaptureSession.voiced_ms(s: CaptureSession) -> u64 { s.speech_frames * ENDPOINT_FRAME_MS }
 pub fn CaptureSession.speech_rms(s: CaptureSession) -> f64 { s.speech_rms }
 pub fn CaptureSession.last_voiced_at_ms(s: CaptureSession) -> u64 { s.last_voiced_at_ms }
+pub fn CaptureSession.last_smart_turn_prob(s: CaptureSession) -> f32 { s.smart_turn_prob }
 pub fn CaptureSession.room_floor(s: CaptureSession) -> Option<f64> {
     if s.gate.ready && s.gate.floor > 0.0 { .Some(s.gate.floor) } else { .None }
 }

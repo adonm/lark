@@ -229,6 +229,7 @@ pub struct EdgeConfig {
     pub tts_lang: str = "en"
     pub tts_quant: str = "q8_0"
     pub disable_models: bool = false
+    pub debug_audio_ring: bool = false
     pub strip_height: u32 = DEFAULT_STRIP_HEIGHT
     pub max_connections: u64 = 16
     pub handshake_timeout_ms: u64 = 5000
@@ -269,6 +270,34 @@ pub struct CaptureResult {
     pub voiced: bool = false
     pub aborted: bool = false
     pub pcm_bytes: u64 = 0
+}
+
+/// Metadata for one captured audio clip retained in the opt-in 15-minute in-memory debug ring.
+@derive(Eq, Show, std.Json)
+pub struct DebugAudioClipMeta {
+    pub id: u64
+    pub terminal_id: str
+    pub session: u16
+    pub ts_ms: i64
+    pub audio_ms: u64
+    pub voiced_ms: u64
+    pub speech_rms: f64
+    pub room_floor: f64
+    pub smart_turn_prob: f32
+    pub follow_up: bool
+    pub outcome: str
+    pub transcript: str
+    pub pcm_bytes: u64
+}
+
+/// Snapshot of the opt-in in-memory debug audio ring buffer (`GET /api/debug/audio`).
+@derive(Eq, Show, std.Json)
+pub struct DebugAudioStatus {
+    pub enabled: bool = false
+    pub ttl_s: u64 = 900
+    pub max_bytes: u64 = 28_800_000
+    pub used_bytes: u64 = 0
+    pub clips: Vec<DebugAudioClipMeta> = []
 }
 
 // ---- High-level screen descriptor & renderer -------------------------------

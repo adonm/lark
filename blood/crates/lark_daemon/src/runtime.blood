@@ -322,8 +322,12 @@ pub fn start_daemon(cfg: RuntimeConfig) -> Daemon
         hex_bin: cfg.hex_bin.clone(),
         phonon_bin: cfg.phonon_bin.clone(),
         disable_models: cfg.skip_speech,
+        debug_audio_ring: cfg.debug_audio_ring,
     }
     let edge = lark_edge.Edge.new(edge_cfg)
+    if cfg.debug_audio_ring {
+        log_daemon("debug audio ring enabled (15 min / 28 MB in memory)")
+    }
     let font_desc = edge.load_fonts()
     log_daemon("fonts ready (${font_desc})")
 
@@ -637,6 +641,16 @@ priv fn run_edge_event_pump(
                             arg: arg.clone(),
                             x,
                             y,
+                        })
+                        enqueue_fast_work(turn_sink, work)
+                    }
+                    .Input { terminal_id, kind, id, value } => {
+                        log_daemon("input: ${terminal_id} kind=${kind} id=${id} value=${value}")
+                        let work = router.handle_fast_edge_event(.Input {
+                            terminal_id: terminal_id.clone(),
+                            kind,
+                            id,
+                            value,
                         })
                         enqueue_fast_work(turn_sink, work)
                     }
