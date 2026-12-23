@@ -769,7 +769,8 @@ priv fn draw_ttf_line_clipped(
 ) {
     if text.is_empty() || col.a == 0 { return }
     let _ = shape_str_with_face(f, face, mut shape_buf, text, px_size, mut shaped)
-    let pen_x = x
+    let grid_snap = f.pixel_grid_px > 0u16
+    let pen_x = if grid_snap { std.f32.round(x) } else { x }
     for g in shaped {
         let draw_slot = slot
         let draw_gid = g.gid
@@ -786,12 +787,20 @@ priv fn draw_ttf_line_clipped(
         if draw_gid != 0u16 {
             let glyph = fonts.get_or_rasterize_with_cache(mut cache_opt, draw_slot, px_size, draw_gid)
             if glyph.w > 0 && glyph.h > 0 {
-                let gx = ui.snapped_edge(pen_x + g.x_offset).to_i32()
-                let gy = baseline_y - ui.snapped_edge(g.y_offset).to_i32()
+                let gx = if grid_snap {
+                    std.f32.round(pen_x + g.x_offset).to_i32()
+                } else {
+                    ui.snapped_edge(pen_x + g.x_offset).to_i32()
+                }
+                let gy = baseline_y - (if grid_snap {
+                    std.f32.round(g.y_offset).to_i32()
+                } else {
+                    ui.snapped_edge(g.y_offset).to_i32()
+                })
                 blit_raster_glyph_clipped(mut fb, gx, gy, glyph, col, clip)
             }
         }
-        pen_x += g.x_advance
+        pen_x += if grid_snap { std.f32.round(g.x_advance) } else { g.x_advance }
     }
 }
 

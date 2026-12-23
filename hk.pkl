@@ -5,6 +5,8 @@ exclude = List(
   "**/*.png",
   "**/*.stl",
   "**/*.ttf",
+  "**/*.woff",
+  "**/*.woff2",
   "**/*.wav",
   "**/*.bin",
   "**/*.onnx",

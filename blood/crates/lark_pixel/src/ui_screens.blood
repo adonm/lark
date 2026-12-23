@@ -50,6 +50,8 @@ priv struct PreparedHome {
     pub pose_w: f32
     pub pose_h: f32
     pub pose_y: f32
+    pub pill_h: f32
+    pub speech_box_h: f32
     pub status_img: Option<ui.ImageId> = .None
     pub status: HomeStatus
     pub caption: str
@@ -76,6 +78,7 @@ priv struct PreparedMenuGrid {
     pub bg_id: ui.ImageId
     pub title: str
     pub title_color: Color
+    pub title_h: f32
     pub border: Color
     pub cols: u32
     pub rows: u32
@@ -94,6 +97,8 @@ priv struct PreparedList {
     pub bg_id: ui.ImageId
     pub title: str
     pub title_color: Color
+    pub title_h: f32
+    pub line_h: f32
     pub border: Color
     pub empty_text: str
     pub per_page: u32
@@ -105,6 +110,8 @@ priv struct PreparedDetail {
     pub bg_id: ui.ImageId
     pub title: str
     pub title_color: Color
+    pub title_h: f32
+    pub line_h: f32
     pub border: Color
     pub lines: Vec<str>
     pub nav: PreparedNav
@@ -113,6 +120,8 @@ priv struct PreparedDetail {
 priv struct PreparedVolume {
     pub bg_id: ui.ImageId
     pub title_color: Color
+    pub title_h: f32
+    pub pct_h: f32
     pub border: Color
     pub level: u32
     pub down_msg: BoardMsg
@@ -122,6 +131,8 @@ priv struct PreparedVolume {
 
 priv struct PreparedPair {
     pub companion_name: str
+    pub hdr_h: f32
+    pub close_h: f32
     pub qr_img: Option<ui.ImageId> = .None
     pub qr_side: f32 = 0.0
     pub close_msg: BoardMsg
@@ -130,11 +141,13 @@ priv struct PreparedPair {
 priv struct PreparedStatRow {
     pub label: str
     pub value: str
+    pub lbl_w: f32
 }
 
 priv struct PreparedStats {
     pub bg_id: ui.ImageId
     pub title_color: Color
+    pub title_h: f32
     pub border: Color
     pub per_page: u32
     pub rows: Vec<PreparedStatRow>
@@ -148,6 +161,10 @@ priv struct PreparedCustomCard {
     pub body: str
     pub accent: Color
     pub border: Color
+    pub hero_fits: bool
+    pub hero_h: f32
+    pub sub_h: f32
+    pub pct_h: f32
     pub progress: Option<u32> = .None
     pub back_msg: BoardMsg
 }
@@ -156,6 +173,7 @@ priv struct PreparedCustomCanvas {
     pub bg_id: ui.ImageId
     pub title: str
     pub caption: str
+    pub cap_h: f32
     pub accent: Color
     pub border: Color
     pub art_img: Option<ui.ImageId> = .None
@@ -205,6 +223,31 @@ priv fn safe_insets(spec: DisplaySpec) -> ui.Insets {
 priv fn nav_bar_px(spec: DisplaySpec, art_scale: u32) -> f32 {
     let logical: u32 = if spec.round { 16 } else { 24 }
     (logical * art_scale).to_f32()
+}
+
+priv fn font_line_h(fonts: BoardFontSet, scale: u32) -> f32 {
+    let pt = dogica_pt_for_scale(scale)
+    match fonts.regular {
+        .Some(f) => {
+            let (_, _, lh, _) = f.vmetrics(pt)
+            if lh > 1.0 { lh } else { (FONT_LINE_HEIGHT * scale).to_f32() }
+        }
+        .None => (FONT_LINE_HEIGHT * scale).to_f32()
+    }
+}
+
+priv fn font_measure_width(fonts: BoardFontSet, text: str, scale: u32) -> f32 {
+    let pt = dogica_pt_for_scale(scale)
+    match fonts.regular {
+        .Some(f) => f.measure_str(text, pt)
+        .None => measure_text(text, scale).to_f32()
+    }
+}
+
+priv fn screen_title_h(fonts: BoardFontSet, art_scale: u32, scale: u32) -> f32 {
+    let base = (12 * art_scale).to_f32()
+    let lh = font_line_h(fonts, scale)
+    if lh > base { lh } else { base }
 }
 
 priv fn panel_style<Msg>(mut v: ui.View<Msg>, bg: Color, border: Color, art_scale: u32, pad: ui.Insets) -> ui.StyleId {
@@ -342,7 +385,7 @@ priv fn prepare_screen(
                         let cand = sy0_l - 4
                         if cand < 4 { 4i32 } else { cand }
                     } else if is_compact_top {
-                        sy0_l + 8
+                        sy0_l + 9
                     } else {
                         sy0_l + 2
                     }
@@ -392,12 +435,20 @@ priv fn prepare_screen(
                 }
             }
 
+            let body_lh = font_line_h(fonts, spec.body_scale)
+            let base_pill_h = (if spec.round { 10.0 } else { 12.0 }) * s_f
+            let pill_h = std.num.max<f32>(base_pill_h, body_lh + 2.0 * s_f)
+            let base_speech_h = (if spec.round { 30.0 } else { 34.0 }) * s_f
+            let speech_box_h = std.num.max<f32>(base_speech_h, body_lh * 3.0 + 2.0 * s_f + 12.0)
+
             .Home(PreparedHome {
                 bg_id,
                 pose_id,
                 pose_w: pose_w_px,
                 pose_h: pose_h_px,
                 pose_y: pose_y_px,
+                pill_h,
+                speech_box_h,
                 status_img,
                 status: state.status,
                 caption,
@@ -455,6 +506,7 @@ priv fn prepare_screen(
                 bg_id,
                 title: title.clone(),
                 title_color: th.accent,
+                title_h: screen_title_h(fonts, art_scale, spec.title_scale),
                 border: th.border,
                 cols,
                 rows,
@@ -522,6 +574,8 @@ priv fn prepare_screen(
                 bg_id,
                 title: title.clone(),
                 title_color: th.accent2,
+                title_h: screen_title_h(fonts, art_scale, spec.title_scale),
+                line_h: font_line_h(fonts, spec.body_scale),
                 border: th.border,
                 empty_text: if empty_text.is_empty() { "Empty" } else { empty_text.clone() },
                 per_page,
@@ -533,21 +587,26 @@ priv fn prepare_screen(
         .Detail { title, body, page: page_in, theme } => {
             let th = effective_theme(theme)
             let bg_id = bank.register(make_darkened_bg_image(spec, art_scale, th.bg.clone()))
-            let title_h_px = 12 * art_scale
+            let line_h_f = font_line_h(fonts, spec.body_scale)
+            let title_h_f = std.num.max<f32>(28.0, line_h_f)
+            let title_h_px = title_h_f.to_u32()
             let nav_h_px = (if spec.round { 16u32 } else { 24u32 }) * art_scale
-            let panel_h = if spec.safe_h > title_h_px + nav_h_px + 5 * art_scale {
-                spec.safe_h - title_h_px - nav_h_px - 5 * art_scale
+            let chrome_gaps_px = 4 * art_scale
+            let border_px = 2 * art_scale
+            let pad_x: u32 = 8
+            let pad_y: u32 = 6
+            let used_h = title_h_px + nav_h_px + chrome_gaps_px + border_px + pad_y * 2
+            let inner_h = if spec.safe_h > used_h { spec.safe_h - used_h } else { 28u32 }
+            let max_w = if spec.safe_w > border_px + pad_x * 2 {
+                spec.safe_w - border_px - pad_x * 2
             } else {
-                32u32
+                16u32
             }
-            let pad: u32 = 8
-            let max_w = if spec.safe_w > pad * 2 { spec.safe_w - pad * 2 } else { 16 }
             let body_pt = dogica_pt_for_scale(spec.body_scale)
             let (all_lines, lines_per_page): (Vec<str>, u64) = match fonts.regular {
                 .Some(f) => {
-                    let (_, _, lh, _) = f.vmetrics(body_pt)
-                    let cnt: u64 = if panel_h > pad * 2 && lh > 0.5 {
-                        let c = ((panel_h - pad * 2).to_f32() / lh).to_u64()
+                    let cnt: u64 = if line_h_f > 0.5 {
+                        let c = (inner_h.to_f32() / line_h_f).to_u64()
                         if c == 0 { 1 } else { c }
                     } else {
                         1
@@ -556,11 +615,9 @@ priv fn prepare_screen(
                 }
                 .None => {
                     let line_h = FONT_LINE_HEIGHT * spec.body_scale
-                    let cnt: u64 = if panel_h > pad * 2 {
-                        let c = ((panel_h - pad * 2) / line_h).to_u64()
+                    let cnt: u64 = {
+                        let c = (inner_h / line_h).to_u64()
                         if c == 0 { 1 } else { c }
-                    } else {
-                        1
                     }
                     (wrap_text(body, max_w, spec.body_scale, 200), cnt)
                 }
@@ -585,6 +642,8 @@ priv fn prepare_screen(
                 bg_id,
                 title: if title.is_empty() { "Lark" } else { title.clone() },
                 title_color: th.accent,
+                title_h: title_h_f,
+                line_h: line_h_f,
                 border: th.border,
                 lines: move visible,
                 nav,
@@ -601,6 +660,8 @@ priv fn prepare_screen(
             .Volume(PreparedVolume {
                 bg_id,
                 title_color: th.accent2,
+                title_h: screen_title_h(fonts, art_scale, spec.title_scale),
+                pct_h: screen_title_h(fonts, art_scale, 3),
                 border: th.border,
                 level: vol,
                 down_msg,
@@ -612,8 +673,12 @@ priv fn prepare_screen(
         .Pair { companion_name, invite } => {
             let close_msg = add_action(mut actions, "pair-close", "menu-back", "")
             let trimmed = invite.trim()
+            let body_lh = font_line_h(fonts, spec.body_scale)
+            let hdr_h = std.num.max<f32>(if spec.round { 20.0 } else { 22.0 }, body_lh)
+            let close_h = std.num.max<f32>(if spec.round { 36.0 } else { 38.0 }, body_lh + 2.0 * s_f + 4.0)
             let max_qr: u32 = if spec.round {
-                let avail = spec.safe_h - 20 - 36 - 8
+                let used = hdr_h.to_u32() + close_h.to_u32() + 8
+                let avail = if spec.safe_h > used { spec.safe_h - used } else { 64u32 }
                 if avail < spec.safe_w { avail } else { spec.safe_w }
             } else {
                 let avail_w = spec.safe_w - 104 - 8
@@ -633,6 +698,8 @@ priv fn prepare_screen(
             }
             .Pair(PreparedPair {
                 companion_name: companion_name.clone(),
+                hdr_h,
+                close_h,
                 qr_img,
                 qr_side,
                 close_msg,
@@ -649,20 +716,30 @@ priv fn prepare_screen(
             let nav = prepare_nav(mut actions, page, total_pages, th.border)
 
             let rows: Vec<PreparedStatRow> = []
+            let inner_row_w = if spec.safe_w > art_scale * 2 + 22 {
+                (spec.safe_w - art_scale * 2 - 22).to_f32()
+            } else {
+                64.0
+            }
+            let max_lbl_w = inner_row_w * 0.48
             let start = page * per_page
             for i in 0u32..per_page {
                 let idx = start + i
                 if idx >= count { break }
                 let st = stats[idx.to_u64()]
+                let raw_lw = font_measure_width(fonts, st.label, spec.body_scale) + 2.0
+                let lbl_w = if raw_lw > max_lbl_w { max_lbl_w } else if raw_lw < 24.0 { 24.0 } else { raw_lw }
                 rows.push(PreparedStatRow {
                     label: st.label.clone(),
                     value: st.value.clone(),
+                    lbl_w,
                 })
             }
 
             .Stats(PreparedStats {
                 bg_id,
                 title_color: th.accent2,
+                title_h: screen_title_h(fonts, art_scale, spec.title_scale),
                 border: th.border,
                 per_page,
                 rows: move rows,
@@ -678,13 +755,25 @@ priv fn prepare_screen(
                 .Some(p) => .Some(if p > 100 { 100u32 } else { p.to_u32() })
                 .None => .None
             }
+            let heading = params.heading.trim()
+            let inner_w = if spec.safe_w > 20 + art_scale * 2 {
+                spec.safe_w - 20 - art_scale * 2
+            } else {
+                16u32
+            }
+            let hero_fits = !heading.is_empty() && font_measure_width(fonts, heading, 3) <= inner_w.to_f32()
+            let body_lh = font_line_h(fonts, spec.body_scale)
             .CustomCard(PreparedCustomCard {
                 bg_id,
                 title: params.title.trim(),
-                heading: params.heading.trim(),
+                heading,
                 body: params.body.trim(),
                 accent: accent_color(params.accent),
                 border: th.border,
+                hero_fits,
+                hero_h: font_line_h(fonts, 3),
+                sub_h: body_lh * 2.0,
+                pct_h: body_lh,
                 progress: prog,
                 back_msg,
             })
@@ -696,7 +785,8 @@ priv fn prepare_screen(
             let back_msg = add_action(mut actions, "menu-back", "menu-back", "")
             let caption = params.caption.trim()
             let hdr_h_px = (if spec.round { 14u32 } else { 18u32 }) * art_scale
-            let cap_h: u32 = if !caption.is_empty() { FONT_LINE_HEIGHT * spec.body_scale + 4 } else { 0 }
+            let cap_h_f: f32 = if !caption.is_empty() { font_line_h(fonts, spec.body_scale) + 4.0 } else { 0.0 }
+            let cap_h: u32 = cap_h_f.to_u32()
             let avail_w = if spec.safe_w > 6 { spec.safe_w - 6 } else { 16 }
             let avail_h = if spec.safe_h > hdr_h_px + cap_h + 10 {
                 spec.safe_h - hdr_h_px - cap_h - 10
@@ -752,6 +842,7 @@ priv fn prepare_screen(
                 bg_id,
                 title: params.title.trim(),
                 caption,
+                cap_h: cap_h_f,
                 accent: accent_color(params.accent),
                 border: th.border,
                 art_img,
@@ -777,11 +868,14 @@ priv fn draw_nav_bar_ui(
     let ink_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_INK)
     let muted_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_MUTED)
 
+    let prev_lbl = if spec.round { "Prev" } else { "< Prev" }
+    let next_lbl = if spec.round { "Next" } else { "Next >" }
+
     v.row("nav", ui.Box { w: .Fill, h: .Fixed(nav_h), gap, align: .Center }) { mut v =>
         if nav.prev_msg is .Some(msg) {
             v.col("nav_prev", ui.Box { style: btn_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 v.on_click(msg)
-                v.text_box("lbl", "< Prev", .Fill, .Fill, ink_st)
+                v.text_box("lbl", prev_lbl, .Fill, .Fill, ink_st)
             }
         } else if nav.total_pages > 1 {
             let p_str = "${nav.page + 1}/${nav.total_pages}"
@@ -800,7 +894,7 @@ priv fn draw_nav_bar_ui(
         if nav.next_msg is .Some(msg) {
             v.col("nav_next", ui.Box { style: btn_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 v.on_click(msg)
-                v.text_box("lbl", "Next >", .Fill, .Fill, ink_st)
+                v.text_box("lbl", next_lbl, .Fill, .Fill, ink_st)
             }
         } else if nav.page > 0 && nav.total_pages > 1 {
             let p_str = "${nav.page + 1}/${nav.total_pages}"
@@ -879,7 +973,7 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                 v.col("chrome", ui.Box { w: .Fill, h: .Fill, pad: safe_pad }) { mut v =>
                     let badge_size = 10.0 * s_f
                     let spr_size = 8.0 * s_f
-                    let pill_h = (if spec.round { 10.0 } else { 12.0 }) * s_f
+                    let pill_h = h.pill_h
 
                     // Top bar (compact caption pill and/or 8x8 status badge).
                     if h.is_compact_top || h.status_img.is_some() {
@@ -971,10 +1065,9 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                                         }
                                     }
                                 } else {
-                                    let box_h = (if spec.round { 30.0 } else { 34.0 }) * s_f
-                                    let bub_st = panel_style(mut v, COLOR_PANEL_BG, COLOR_PANEL_BORDER, art_scale, ui.Insets.all(8.0))
+                                    let bub_st = panel_style(mut v, COLOR_PANEL_BG, COLOR_PANEL_BORDER, art_scale, ui.Insets.xy(8.0, 6.0))
                                     let bub_txt = text_style(mut v, spec.body_scale, false, .Left, COLOR_INK)
-                                    v.col("speech_box", ui.Box { style: bub_st, w: .Fill, h: .Fixed(box_h) }) { mut v =>
+                                    v.col("speech_box", ui.Box { style: bub_st, w: .Fill, h: .Fixed(h.speech_box_h) }) { mut v =>
                                         v.on_click(st_msg)
                                         v.text_box("speech_txt", h.caption, .Fill, .Fill, bub_txt)
                                     }
@@ -987,7 +1080,7 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
         }
 
         .MenuGrid(g) => {
-            let title_h = 12.0 * s_f
+            let title_h = g.title_h
             let gap_x = (if spec.round { 4.0 } else { 2.0 }) * s_f
             let gap_y = 2.0 * s_f
             let title_st = text_style(mut v, spec.title_scale, true, .Center, g.title_color)
@@ -1034,13 +1127,13 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
         }
 
         .List(lst) => {
-            let title_h = 12.0 * s_f
+            let title_h = lst.title_h
             let title_st = text_style(mut v, spec.title_scale, true, .Center, lst.title_color)
             let muted_center = text_style(mut v, spec.body_scale, false, .Center, COLOR_MUTED)
             let lbl_st = text_style(mut v, spec.body_scale, true, .Left, COLOR_INK)
             let det_st = text_style(mut v, spec.body_scale, false, .Left, COLOR_MUTED)
             let icon_px = 12.0 * s_f
-            let row_pad = ui.Insets { left: 4.0 * s_f, top: 2.0 * s_f, right: 3.0 * s_f, bottom: 2.0 * s_f }
+            let row_pad = ui.Insets { left: 4.0 * s_f, top: s_f, right: 3.0 * s_f, bottom: s_f }
             let row_st = panel_style(mut v, COLOR_TILE_BG, lst.border, art_scale, row_pad)
             let empty_st = panel_style(mut v, COLOR_TILE_BG, lst.border, art_scale, ui.Insets.zero())
 
@@ -1054,7 +1147,7 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                             v.text_box("empty_lbl", lst.empty_text, .Fill, .Fill, muted_center)
                         }
                     } else {
-                        let gap_y = 3.0 * s_f
+                        let gap_y = 2.0 * s_f
                         v.col("rows", ui.Box { w: .Fill, h: .Fill, gap: gap_y }) { mut v =>
                             for i in 0u32..lst.per_page {
                                 let idx = i.to_u64()
@@ -1066,10 +1159,9 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                                             v.image("icon", ui.Size { w: icon_px, h: icon_px }, iid)
                                         }
                                         if !row.detail.is_empty() {
-                                            let line_h = (FONT_LINE_HEIGHT * spec.body_scale).to_f32()
                                             v.col("txt", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
-                                                v.text_box("lbl", row.label, .Fill, .Fixed(line_h), lbl_st)
-                                                v.text_box("det", row.detail, .Fill, .Fixed(line_h), det_st)
+                                                v.text_box("lbl", row.label, .Fill, .Fixed(lst.line_h), lbl_st)
+                                                v.text_box("det", row.detail, .Fill, .Fixed(lst.line_h), det_st)
                                             }
                                         } else {
                                             v.text_box("lbl", row.label, .Fill, .Fill, lbl_st)
@@ -1088,19 +1180,17 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
         }
 
         .Detail(d) => {
-            let title_h = 12.0 * s_f
             let title_st = text_style(mut v, spec.body_scale, true, .Center, d.title_color)
             let body_st = text_style(mut v, spec.body_scale, false, .Left, COLOR_INK)
-            let panel_st = panel_style(mut v, COLOR_TILE_BG, d.border, art_scale, ui.Insets.all(8.0))
-            let line_h = (FONT_LINE_HEIGHT * spec.body_scale).to_f32()
+            let panel_st = panel_style(mut v, COLOR_TILE_BG, d.border, art_scale, ui.Insets.xy(8.0, 6.0))
 
             v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
                 v.image("bg", ui.Size { w: wf, h: hf }, d.bg_id)
                 v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 2.0 * s_f, pad: safe_pad }) { mut v =>
-                    v.text_box("title", d.title, .Fill, .Fixed(title_h), title_st)
+                    v.text_box("title", d.title, .Fill, .Fixed(d.title_h), title_st)
                     v.col("detail_panel", ui.Box { style: panel_st, w: .Fill, h: .Fill }) { mut v =>
                         for i in 0u64..d.lines.len() {
-                            v.text_box("ln_${i}", d.lines[i], .Fill, .Fixed(line_h), body_st)
+                            v.text_box("ln_${i}", d.lines[i], .Fill, .Fixed(d.line_h), body_st)
                         }
                     }
                     draw_nav_bar_ui(mut v, spec, art_scale, d.nav)
@@ -1109,8 +1199,8 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
         }
 
         .Volume(vol) => {
-            let title_h = 12.0 * s_f
-            let pct_h = 12.0 * s_f
+            let title_h = vol.title_h
+            let pct_h = vol.pct_h
             let bar_h = (if spec.round { 8.0 } else { 10.0 }) * s_f
             let nav_h = nav_bar_px(spec, art_scale)
             let title_st = text_style(mut v, spec.title_scale, true, .Center, vol.title_color)
@@ -1130,7 +1220,7 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
 
             v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
                 v.image("bg", ui.Size { w: wf, h: hf }, vol.bg_id)
-                v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 4.0 * s_f, pad: safe_pad }) { mut v =>
+                v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 3.0 * s_f, pad: safe_pad }) { mut v =>
                     v.text_box("title", "Volume", .Fill, .Fixed(title_h), title_st)
                     v.text_box("pct", "${vol.level}%", .Fill, .Fixed(pct_h), pct_st)
                     v.row("bar", ui.Box { style: bar_outer_st, w: .Fill, h: .Fixed(bar_h) }) { mut v =>
@@ -1169,7 +1259,7 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                 let hdr_st = text_style(mut v, spec.body_scale, true, .Center, COLOR_INK)
                 let prompt = if p.companion_name.is_empty() { "Scan to pair" } else { "Pair ${p.companion_name}" }
                 v.col("root", ui.Box { style: bg_st, w: .Fixed(wf), h: .Fixed(hf), gap: 4.0, align: .Center, pad: safe_pad }) { mut v =>
-                    v.text_box("hdr", prompt, .Fill, .Fixed(20.0), hdr_st)
+                    v.text_box("hdr", prompt, .Fill, .Fixed(p.hdr_h), hdr_st)
                     v.col("qr_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                         if p.qr_img is .Some(qid) {
                             v.image("qr", ui.Size { w: p.qr_side, h: p.qr_side }, qid)
@@ -1179,7 +1269,7 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                             }
                         }
                     }
-                    v.col("pair_close", ui.Box { style: close_st, w: .Fixed(112.0), h: .Fixed(36.0), align: .Center, justify: .Center }) { mut v =>
+                    v.col("pair_close", ui.Box { style: close_st, w: .Fixed(112.0), h: .Fixed(p.close_h), align: .Center, justify: .Center }) { mut v =>
                         v.on_click(p.close_msg)
                         v.text_box("lbl", "Close", .Fill, .Fill, close_txt)
                     }
@@ -1190,9 +1280,9 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                 let heading = if p.companion_name.is_empty() { "Pair" } else { p.companion_name }
                 v.row("root", ui.Box { style: bg_st, w: .Fixed(wf), h: .Fixed(hf), gap: 8.0, pad: safe_pad }) { mut v =>
                     v.col("left", ui.Box { w: .Fixed(104.0), h: .Fill, gap: 8.0 }) { mut v =>
-                        v.text_box("hdr", heading, .Fill, .Fixed(22.0), h_st)
+                        v.text_box("hdr", heading, .Fill, .Fixed(p.hdr_h), h_st)
                         v.text_box("sub", "Scan with Delta Chat", .Fill, .Fill, sub_st)
-                        v.col("pair_close", ui.Box { style: close_st, w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center }) { mut v =>
+                        v.col("pair_close", ui.Box { style: close_st, w: .Fill, h: .Fixed(p.close_h), align: .Center, justify: .Center }) { mut v =>
                             v.on_click(p.close_msg)
                             v.text_box("lbl", "Close", .Fill, .Fill, close_txt)
                         }
@@ -1211,7 +1301,7 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
         }
 
         .Stats(st) => {
-            let title_h = 12.0 * s_f
+            let title_h = st.title_h
             let title_st = text_style(mut v, spec.title_scale, true, .Center, st.title_color)
             let empty_st = panel_style(mut v, COLOR_TILE_BG, st.border, art_scale, ui.Insets.zero())
             let muted_center = text_style(mut v, spec.body_scale, false, .Center, COLOR_MUTED)
@@ -1235,7 +1325,7 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                                 if idx < st.rows.len() {
                                     let r = st.rows[idx]
                                     v.row_ix(idx, ui.Box { style: row_st, w: .Fill, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
-                                        v.text_box("lbl", r.label, .Fill, .Fill, lbl_st)
+                                        v.text_box("lbl", r.label, .Fixed(r.lbl_w), .Fill, lbl_st)
                                         v.text_box("val", r.value, .Fill, .Fill, val_st)
                                     }
                                 } else {
@@ -1260,9 +1350,6 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
             let bar_outer_st = panel_style(mut v, COLOR_PANEL_BG, cc.border, art_scale, ui.Insets.all(s_f))
             let bar_fill_st = sharp_style(mut v, cc.accent, .None, 0.0)
 
-            let inner_w = if spec.safe_w > 20 { spec.safe_w - 20 } else { 16 }
-            let hero_fits = !cc.heading.is_empty() && measure_text(cc.heading, 3) <= inner_w
-
             v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
                 v.image("bg", ui.Size { w: wf, h: hf }, cc.bg_id)
                 v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 2.0 * s_f, pad: safe_pad }) { mut v =>
@@ -1271,12 +1358,10 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                         v.rect("stripe", ui.Box { style: stripe_st, w: .Fill, h: .Fixed(2.0 * s_f) })
                         v.col("content", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
                             if !cc.heading.is_empty() {
-                                if hero_fits {
-                                    let hh = (FONT_LINE_HEIGHT * 3).to_f32()
-                                    v.text_box("heading", cc.heading, .Fill, .Fixed(hh), hero_st)
+                                if cc.hero_fits {
+                                    v.text_box("heading", cc.heading, .Fill, .Fixed(cc.hero_h), hero_st)
                                 } else {
-                                    let hh = (FONT_LINE_HEIGHT * spec.body_scale * 2).to_f32()
-                                    v.text_box("heading", cc.heading, .Fill, .Fixed(hh), sub_h_st)
+                                    v.text_box("heading", cc.heading, .Fill, .Fixed(cc.sub_h), sub_h_st)
                                 }
                             }
                             if !cc.body.is_empty() {
@@ -1298,7 +1383,7 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                                     let clamped = if fw < 1 { 1u32 } else if fw > track_w_px { track_w_px } else { fw }
                                     clamped.to_f32()
                                 }
-                                v.text_box("pct_lbl", "${pct}%", .Fill, .Fixed((FONT_ASCENT * spec.body_scale).to_f32()), pct_st)
+                                v.text_box("pct_lbl", "${pct}%", .Fill, .Fixed(cc.pct_h), pct_st)
                                 v.row("prog_bar", ui.Box { style: bar_outer_st, w: .Fill, h: .Fixed(bar_h) }) { mut v =>
                                     if fill_w > 0.0 {
                                         v.rect("prog_fill", ui.Box { style: bar_fill_st, w: .Fixed(fill_w), h: .Fill })
@@ -1315,7 +1400,7 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
             let frame_st = sharp_style(mut v, COLOR_TILE_BG, .Some(cv.accent), 1.0)
             let cap_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_INK)
             let muted_center = text_style(mut v, spec.body_scale, false, .Center, COLOR_MUTED)
-            let cap_h = (FONT_LINE_HEIGHT * spec.body_scale + 4).to_f32()
+            let cap_h = cv.cap_h
 
             v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
                 v.image("bg", ui.Size { w: wf, h: hf }, cv.bg_id)

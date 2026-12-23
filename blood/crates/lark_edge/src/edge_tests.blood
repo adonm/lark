@@ -969,52 +969,113 @@ test "default strip height sends single full-screen MSG_FRAME packet and rec-sen
     }
 }
 
-test "pure-Blood TrueType system font discovery renders anti-aliased Unicode cleanly on VoCat" {
+test "pure-Blood Departure Mono WOFF2 + fibrin shaping renders crisp grid-locked Unicode on VoCat" {
     provide { std.sys.Host } {
         let (reg_opt, bold_opt, desc) = discover_board_fonts("")
-        assert !desc.is_empty()
+        assert desc.contains("DepartureMono-Regular.woff2")
+        assert desc.contains("11px grid")
         let fonts = make_font_set(reg_opt, bold_opt)
-        if fonts.has_ttf() {
-            // Confirm Unicode accented chars & punctuation resolve to real glyphs (not .notdef=0).
-            if fonts.regular is .Some(rf) {
-                assert rf.glyph_id('A') != 0u16
-                assert rf.glyph_id(0x00e9u32) != 0u16 // 'é'
-                assert rf.glyph_id(0x00b0u32) != 0u16 // '°'
-                assert rf.glyph_id(0x2014u32) != 0u16 // '—'
-                // Verify real GPOS kerning via fibrin on system sans font ("AV" tighter than "A" + "V").
-                let w_a = rf.measure_str("A", 32.0)
-                let w_v = rf.measure_str("V", 32.0)
-                let w_av = rf.measure_str("AV", 32.0)
-                assert w_av < w_a + w_v
+        assert fonts.has_ttf()
+        if fonts.regular is .Some(rf) {
+            assert rf.is_cff && rf.pixel_grid_px == 11u16
+            assert rf.glyph_id('A') != 0u16
+            assert rf.glyph_id(0x00e9u32) != 0u16 // 'é'
+            assert rf.glyph_id(0x00b0u32) != 0u16 // '°'
+            assert rf.glyph_id(0x2014u32) != 0u16 // '—'
+            // Verify exact 11px pixel grid snapping: 16pt -> 2x (14px char width, 16px cap height).
+            assert (rf.measure_str("A", 16.0) - 14.0).abs() < 0.01
+            assert (rf.measure_str("ABCD", 16.0) - 56.0).abs() < 0.01
+            assert (rf.measure_str("A", 8.0) - 7.0).abs() < 0.01
+            assert (rf.measure_str("A", 24.0) - 21.0).abs() < 0.01
+            // Verify crisp binary 0/255 raster pixels (zero grey blur) on grid-snapped Departure Mono.
+            let ga = rf.rasterize_glyph(rf.glyph_id('A'), 16.0)
+            assert ga.w > 0 && ga.h == 16u32
+            let solid_px: u32 = 0
+            for a in ga.alpha {
+                assert a == 0u8 || a == 255u8
+                if a == 255u8 { solid_px += 1 }
             }
-            let sess = lark_pixel.BoardUiSession.with_fonts(lark_pixel.vocat_spec(), move fonts)
-            let scr = sess.render(.Detail {
-                title: "Café · 23°",
-                body: "Naïve résumé — crisp pure-Blood TrueType rendering with smooth anti-aliasing!",
-                page: 0,
-                theme: lark_pixel.default_theme(),
-            })
-            assert scr.fb.w == 360 && scr.fb.h == 360
-            assert scr.targets.any { t => t.action == "menu-back" }
-
-            // Verify smooth anti-aliasing produced > 3 distinct RGB565 colors inside the text card.
-            let distinct: Set<u16> = Set.new()
-            let stride = scr.fb.w.to_u64()
-            for y in 100u32..240u32 {
-                let row = y.to_u64() * stride
-                for x in 70u32..290u32 {
-                    let off = (row + x.to_u64()) * 2
-                    let px = (scr.fb.pixels[off].to_u16() << 8u16) | scr.fb.pixels[off + 1].to_u16()
-                    let _ = distinct.insert(px)
-                }
-            }
-            assert distinct.len() > 6
-
-            // LZ4 full frame still compresses well below 40% of raw RGB565.
-            let strips = lark_pixel.encode_strips(scr.fb, 1, 0)
-            assert strips.len() == 1 && strips[0].codec == .Lz4
-            assert strips[0].data.len() * 5 < 360 * 360 * 2 * 2
+            assert solid_px > 40
         }
+        let sess = lark_pixel.BoardUiSession.with_fonts(lark_pixel.vocat_spec(), move fonts)
+        let scr_detail = sess.render(.Detail {
+            title: "Café · 23°",
+            body: "Departure Mono — crisp 11px pixel-grid WOFF2 via blood-woff + fibrin! Page wrapping, descenders (gypq), and clean buttons.",
+            page: 0,
+            theme: lark_pixel.default_theme(),
+        })
+        assert scr_detail.fb.w == 360 && scr_detail.fb.h == 360
+        assert scr_detail.targets.any { t => t.action == "menu-back" }
+        assert scr_detail.targets.any { t => t.id == "menu-next" }
+
+        let scr_home_idle = sess.render(.Home {
+            state: lark_pixel.HomeState {
+                status: .Idle,
+                caption: "George · Ready",
+                show_intercom: true,
+                companion_name: "George",
+            },
+        })
+        assert scr_home_idle.targets.any { t => t.id == "menu" }
+        assert scr_home_idle.targets.any { t => t.id == "intercom" }
+
+        let scr_home_speak = sess.render(.Home {
+            state: lark_pixel.HomeState {
+                status: .Speaking,
+                caption: "Sure! Here is a crisp Departure Mono reply locked to the 11px grid.",
+                show_intercom: true,
+                companion_name: "George",
+            },
+        })
+        assert scr_home_speak.targets.any { t => t.id == "stop" }
+
+        let scr_menu = sess.render(.Menu {
+            title: "Menu",
+            items: [
+                lark_pixel.ListItem { id: "intercom", label: "Intercom", icon: "intercom" },
+                lark_pixel.ListItem { id: "volume", label: "Volume", icon: "volume" },
+                lark_pixel.ListItem { id: "voice", label: "Voice", icon: "voice" },
+                lark_pixel.ListItem { id: "stats", label: "Stats", icon: "stats" },
+            ],
+            page: 0,
+            theme: lark_pixel.default_theme(),
+            active_id: "volume",
+        })
+        assert scr_menu.targets.any { t => t.id == "menu-next" }
+
+        let scr_list = sess.render(.List {
+            title: "Intercom",
+            items: [
+                lark_pixel.ListItem { id: "mint", label: "Mint", detail: "Kitchen · Ready", icon: "intercom" },
+                lark_pixel.ListItem { id: "greg", label: "Greg", detail: "Office · Playing", icon: "intercom" },
+                lark_pixel.ListItem { id: "cake", label: "Cake", detail: "Lounge · Idle", icon: "intercom" },
+            ],
+            page: 0,
+            theme: lark_pixel.default_theme(),
+        })
+        assert scr_list.targets.any { t => t.id == "mint" }
+
+        let scr_vol = sess.render(.Volume {
+            level: 70u8,
+            theme: lark_pixel.default_theme(),
+        })
+        assert scr_vol.targets.any { t => t.id == "vol-up" }
+
+        let scr_stats = sess.render(.Stats {
+            stats: [
+                lark_pixel.StatItem { label: "Board", value: "VoCat" },
+                lark_pixel.StatItem { label: "Font", value: "11px Grid" },
+                lark_pixel.StatItem { label: "Uptime", value: "4h 12m" },
+            ],
+            page: 0,
+            theme: lark_pixel.default_theme(),
+        })
+        assert scr_stats.targets.any { t => t.action == "menu-back" }
+
+        // LZ4 full frame compresses well below 40% of raw RGB565.
+        let strips = lark_pixel.encode_strips(scr_detail.fb, 1, 0)
+        assert strips.len() == 1 && strips[0].codec == .Lz4
+        assert strips[0].data.len() * 5 < 360 * 360 * 2 * 2
     }
 }
 

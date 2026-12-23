@@ -27,11 +27,12 @@ priv fn basename_of(path: str) -> str {
     }
 }
 
-/// Discovers and parses Regular + Bold WOFF2/WOFF/TrueType faces for board rendering.
+/// Discovers and parses Regular (+ optional Bold) WOFF2/WOFF/TrueType faces for board rendering.
 /// Priority:
 /// 1. `LARK_FONT_REGULAR` / `LARK_FONT_BOLD` env vars (`"dogica"` or `"bitmap"` forces built-in 8x8 bitmap).
 /// 2. `<data_dir>/fonts/regular.{woff2,woff,ttf}` + `<data_dir>/fonts/bold.{woff2,woff,ttf}` user drop-in fonts.
-/// 3. System humanist sans TrueType fonts (`Lato`, `Noto Sans`, `Liberation Sans`, `DejaVu Sans`, `Droid Sans`).
+/// 3. Bundled grid-tuned `assets/fonts/DepartureMono-Regular.woff2` (SIL OFL pixel-mono).
+/// 4. System humanist sans TrueType fonts (`Lato`, `Noto Sans`, `Liberation Sans`, `DejaVu Sans`, `Droid Sans`).
 pub fn discover_board_fonts(data_dir: str) -> (Option<lark_pixel.TtfFont>, Option<lark_pixel.TtfFont>, str)
     needs { std.sys.Fs, std.sys.Env } {
     let env_reg = env_nonempty("LARK_FONT_REGULAR")
@@ -39,26 +40,36 @@ pub fn discover_board_fonts(data_dir: str) -> (Option<lark_pixel.TtfFont>, Optio
         return (.None, .None, "Dogica 8x8 bitmap (env override)")
     }
     let env_bold = env_nonempty("LARK_FONT_BOLD")
+    let repo_dir = env_nonempty("LARK_REPO_DIR")
+    if repo_dir.is_empty() {
+        repo_dir = env_nonempty("LARK_DIRECTORY")
+    }
 
-    let reg_candidates: Vec<str> = []
-    let bold_candidates: Vec<str> = []
-
+    let user_reg: Vec<str> = []
+    let user_bold: Vec<str> = []
     if !env_reg.is_empty() {
-        reg_candidates.push(env_reg.clone())
+        user_reg.push(env_reg.clone())
     }
     if !env_bold.is_empty() {
-        bold_candidates.push(env_bold.clone())
+        user_bold.push(env_bold.clone())
     }
     if !data_dir.is_empty() {
-        reg_candidates.push("${data_dir}/fonts/regular.woff2")
-        reg_candidates.push("${data_dir}/fonts/regular.woff")
-        reg_candidates.push("${data_dir}/fonts/regular.ttf")
-        bold_candidates.push("${data_dir}/fonts/bold.woff2")
-        bold_candidates.push("${data_dir}/fonts/bold.woff")
-        bold_candidates.push("${data_dir}/fonts/bold.ttf")
+        user_reg.push("${data_dir}/fonts/regular.woff2")
+        user_reg.push("${data_dir}/fonts/regular.woff")
+        user_reg.push("${data_dir}/fonts/regular.ttf")
+        user_bold.push("${data_dir}/fonts/bold.woff2")
+        user_bold.push("${data_dir}/fonts/bold.woff")
+        user_bold.push("${data_dir}/fonts/bold.ttf")
     }
 
-    // Humanist / clean sans system TrueType pairs (Fedora/Bazzite, Ubuntu/Debian, Arch).
+    let bundled_reg: Vec<str> = []
+    if !repo_dir.is_empty() {
+        bundled_reg.push("${repo_dir}/assets/fonts/DepartureMono-Regular.woff2")
+    }
+    bundled_reg.push("assets/fonts/DepartureMono-Regular.woff2")
+    bundled_reg.push("../assets/fonts/DepartureMono-Regular.woff2")
+
+    // Humanist / clean sans system TrueType pairs (fallback if bundled font unavailable).
     let sys_reg = [
         "/usr/share/fonts/lato-fonts/Lato-Regular.ttf",
         "/usr/share/fonts/truetype/lato/Lato-Regular.ttf",
@@ -81,32 +92,64 @@ pub fn discover_board_fonts(data_dir: str) -> (Option<lark_pixel.TtfFont>, Optio
         "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/google-droid-sans-fonts/DroidSans-Bold.ttf",
     ]
-    for p in sys_reg { reg_candidates.push(p.clone()) }
-    for p in sys_bold { bold_candidates.push(p.clone()) }
 
     let reg_font: Option<lark_pixel.TtfFont> = .None
     let reg_name: str = ""
-    for p in reg_candidates {
+    let used_sys_reg = false
+    for p in user_reg {
         if try_read_ttf(p) is .Some(f) {
             reg_font = .Some(move f)
             reg_name = basename_of(p)
             break
         }
     }
+    if reg_font.is_none() {
+        for p in bundled_reg {
+            if try_read_ttf(p) is .Some(f) {
+                reg_font = .Some(move f)
+                reg_name = basename_of(p)
+                break
+            }
+        }
+    }
+    if reg_font.is_none() {
+        for p in sys_reg {
+            if try_read_ttf(p) is .Some(f) {
+                reg_font = .Some(move f)
+                reg_name = basename_of(p)
+                used_sys_reg = true
+                break
+            }
+        }
+    }
 
     let bold_font: Option<lark_pixel.TtfFont> = .None
     let bold_name: str = ""
-    for p in bold_candidates {
+    for p in user_bold {
         if try_read_ttf(p) is .Some(f) {
             bold_font = .Some(move f)
             bold_name = basename_of(p)
             break
         }
     }
+    // Only pair a system Bold face when Regular also came from system fonts (avoid mixing families).
+    if bold_font.is_none() && used_sys_reg {
+        for p in sys_bold {
+            if try_read_ttf(p) is .Some(f) {
+                bold_font = .Some(move f)
+                bold_name = basename_of(p)
+                break
+            }
+        }
+    }
 
+    let grid_note = match reg_font {
+        .Some(rf) if rf.pixel_grid_px > 0u16 => ", ${rf.pixel_grid_px}px grid"
+        _ => ""
+    }
     let desc: str = match (reg_font is .Some(_), bold_font is .Some(_)) {
-        (true, true) => "${reg_name} + ${bold_name} (pure-Blood WOFF/TTF + fibrin)"
-        (true, false) => "${reg_name} (pure-Blood WOFF/TTF + fibrin)"
+        (true, true) => "${reg_name} + ${bold_name} (pure-Blood WOFF/TTF + fibrin${grid_note})"
+        (true, false) => "${reg_name} (pure-Blood WOFF/TTF + fibrin${grid_note})"
         (false, true) => "${bold_name} (pure-Blood WOFF/TTF + fibrin)"
         (false, false) => "Dogica 8x8 bitmap fallback"
     }
