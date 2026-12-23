@@ -1,0 +1,6 @@
+{
+  "allow": [
+    "silent_try_discard",
+    "swappable_str_params"
+  ]
+}

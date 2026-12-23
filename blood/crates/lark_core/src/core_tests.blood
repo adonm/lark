@@ -634,35 +634,7 @@ test "deltachat: single household bot provisioning, slash commands, voice note &
     }
 }
 
-// ---- 8. CaptureStore tests --------------------------------------------------
-
-test "capture: save_wav, list, sidecar transcript, prune max_bytes, remove, traversal guard" {
-    provide { std.sys.Host } {
-        let tmp = std.test.TempDir.with_prefix("lark-captures")?
-        defer std.test.TempDir.close_quiet(move tmp)
-
-        let store = CaptureStore.new(tmp.path(), CAPTURE_RETENTION_MS, 2500u64)
-        let wav1 = lark_dsp.encode_wav16(Vec.zeroed_u8(1000u64).view_of(), 16000u32)
-        let wav2 = lark_dsp.encode_wav16(Vec.zeroed_u8(1000u64).view_of(), 16000u32)
-        let wav3 = lark_dsp.encode_wav16(Vec.zeroed_u8(1000u64).view_of(), 16000u32)
-
-        let item1 = store.save_wav("kitchen", .Some("cap-001"), wav1.view_of(), 1_700_000_001_000i64)?
-        assert item1.name == "cap-001"
-        store.write_transcript("kitchen", "cap-001", "hello room")?
-        assert store.read_transcript("kitchen", "cap-001")? == .Some("hello room")
-
-        let _ = store.save_wav("kitchen", .Some("cap-002"), wav2.view_of(), 1_700_000_002_000i64)?
-        let _ = store.save_wav("kitchen", .Some("cap-003"), wav3.view_of(), 1_700_000_003_000i64)?
-        assert store.list("kitchen").len() <= 2u64
-
-        assert (try store.resolve_path("kitchen", "../etc/passwd")) is .Err(CaptureError { status: 404u16, .. })
-        assert (try store.resolve_path("../other", "cap-003")) is .Err(CaptureError { status: 404u16, .. })
-        store.remove("kitchen", "cap-003")?
-        assert (try store.resolve_path("kitchen", "cap-003")) is .Err(CaptureError { status: 404u16, .. })
-    }
-}
-
-// ---- 9. Router: Household + Stations, Intercom, Weather, Equalizer, TimerAlert, ToolHost ---
+// ---- 8. Router: Household + Stations, Intercom, Weather, Equalizer, TimerAlert, ToolHost ---
 
 test "router: household snapshot, intercom, weather, live audio bars, TimerAlert, [confirm] & ToolHost" {
     provide { std.sys.Host, std.tasks.PoolTasks } {

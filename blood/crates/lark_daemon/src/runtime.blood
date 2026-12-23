@@ -294,7 +294,7 @@ pub linear struct Daemon {
 /// Initializes all Lark subsystems (SQLite DB, Library, Brain, Edge TCP v2 listener,
 /// Router, and HTTP/SSE listener) and returns a bound `Daemon` ready to run.
 pub fn start_daemon(cfg: RuntimeConfig) -> Daemon
-    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio }
+    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process }
     fails { DaemonError } {
     if !cfg.data_dir.trim().is_empty() {
         if (try std.sys.Fs.make_dir_all(cfg.data_dir)) is .Err(std.sys.IoError { kind, .. }) {
@@ -507,7 +507,7 @@ priv fn execute_turn_job(
         }
         .NotCaught { terminal_id, had_speech, follow_up } => {
             log_daemon("not_caught: ${terminal_id} had_speech=${had_speech} follow_up=${follow_up}")
-            router.on_not_caught(terminal_id, .None, had_speech, follow_up)
+            router.on_not_caught(terminal_id, .None, lark_core.NotCaughtOptions { had_speech, follow_up })
         }
         .DelayedRec { terminal_id, follow_up, expected_gen } => {
             router.complete_delayed_rec(terminal_id, follow_up, expected_gen)
@@ -831,7 +831,7 @@ priv fn run_speech_warmup(
 priv fn run_timer_tick_loop(
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
-) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
     release_router_slot(move router_slot)
     defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
@@ -841,16 +841,14 @@ priv fn run_timer_tick_loop(
     }
     defer lark_core.Router.release(move router)
 
-    provide { lark_core.RouterToolHost(router.share()) } {
-        while !flags_stopping(flags) {
-            if wait_stop_slice(flags, TIMER_TICK_NS) {
-                break
-            }
-            if flags_stopping(flags) {
-                break
-            }
-            router.tick_clock_and_timers(true)
+    while !flags_stopping(flags) {
+        if wait_stop_slice(flags, TIMER_TICK_NS) {
+            break
         }
+        if flags_stopping(flags) {
+            break
+        }
+        router.tick_clock_and_timers(true)
     }
 }
 
@@ -858,7 +856,7 @@ priv fn run_weather_loop(
     cfg: RuntimeConfig,
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
-) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
+) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process } {
     let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
     release_router_slot(move router_slot)
     defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
@@ -945,11 +943,19 @@ priv fn run_dc_session(
     match aid_res {
         .Ok(aid) => {
             let addr = dc.household_address()
-            if !addr.is_empty() {
-                let _ = try db.set_meta("dc_address", addr.clone())
+            let qr_opt = (try dc.get_pairing_qr_with(mut db) { m, p => try client.call_raw(m, p) }).ok()
+            if qr_opt is .Some(qr) {
+                if addr.is_empty() {
+                    addr = lark_core.extract_addr_from_qr(qr)
+                }
+                if (try db.set_meta("dc_pairing_qr", qr)) is .Err(e) {
+                    log_daemon("Delta Chat meta dc_pairing_qr write warning: ${std.text.show(e)}")
+                }
             }
-            if (try dc.get_pairing_qr_with(mut db) { m, p => try client.call_raw(m, p) }) is .Ok(qr) {
-                let _ = try db.set_meta("dc_pairing_qr", qr)
+            if !addr.is_empty() {
+                if (try db.set_meta("dc_address", addr.clone())) is .Err(e) {
+                    log_daemon("Delta Chat meta dc_address write warning: ${std.text.show(e)}")
+                }
             }
             let _ = router.notify()
             log_daemon("Delta Chat household bot ready (account=${aid}, addr=${addr})")
@@ -1073,7 +1079,7 @@ priv fn run_dc_supervisor(
 /// `DaemonHandle.shutdown()` is invoked, cleanly joining all background tasks and
 /// closing every linear resource before returning.
 pub fn Daemon.run(move d: Daemon)
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, http.Client } {
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.tasks.Tasks, http.Client } {
     let Daemon { config, router, edge, edge_runner, http_srv, http_handle, flags } = move d
     defer {
         Shared.with(flags) { f =>
@@ -1155,7 +1161,7 @@ pub fn Daemon.run(move d: Daemon)
 
 /// Takes and runs a `Daemon` out of a shared slot (designed for `fork { run_daemon_slot(slot.share()) }`).
 pub fn run_daemon_slot(move slot: Shared<Mutex<Option<Daemon>>>)
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, http.Client } {
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.tasks.Tasks, http.Client } {
     let taken = Shared.with_mutex(slot) { mut opt => std.mem.replace(mut opt, .None) }
     release_daemon_slot(move slot)
     if move taken is .Some(d) {

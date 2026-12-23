@@ -1,12 +1,12 @@
 # Lark
 
-Lark is a tap-to-talk companion for a child's room. A single native **Blood**
-daemon (`larkd`, run by `lark.service`) owns the terminal server, local speech
-pipeline, headless `pkg/ui` board UI & pure-Blood TrueType/pixel-art rasterizer,
-conversation engine, and household state; ESP-VoCat terminals provide the
-microphone, speaker, touchscreen, and round display. Companions keep memories,
-run timers and soundscapes, pass instant room-to-room intercoms, exchange Delta
-Chat messages, and can be controlled from a phone.
+Lark is a Braun / Teenage Engineering-inspired household voice & screen
+instrument. A single native **Blood** daemon (`larkd`, managed by
+`lark.service`) owns the terminal server, local speech pipeline, headless
+`pkg/ui` board UI & pure-Blood `Departure Mono` WOFF2/TTF rasterizer, live
+Open-Meteo weather, shared household assistant brain, and household state.
+ESP-VoCat v1.2 room stations provide the microphone, speaker, touchscreen, and
+360 × 360 round display.
 
 ![Lark system map](docs/diagrams/system.svg)
 
@@ -18,11 +18,13 @@ Chat messages, and can be controlled from a phone.
 
 ESP-VoCat speaks wire protocol **v2** over a single TCP connection on port
 `:8766` (16 kHz mono microphone and speaker). The host runs a headless `pkg/ui`
-scene per connected board (`120 × 120 @ 3x`), renders crisp anti-aliased text
-with a pure-Blood TrueType (`.ttf`) engine and pixel-art sprites to big-endian
-RGB565 with LZ4 dirty-rect compression, and routes board taps directly through
-`pkg/ui`. An unlinked board draws a local fallback face and dims after 120
-seconds; touch wakes it.
+scene per connected station, renders crisp pixel-grid typography with bundled
+`Departure Mono` WOFF2 (`adonm/blood-woff` + `rockorager.dev/fibrin` +
+`pkg/cache` LRU) to big-endian RGB565 with `pkg/lz4` dirty-rect compression,
+and routes taps directly through `pkg/ui`. Fresh VoCats auto-register as
+`station-<4hex>` (`Station <4HEX>`) and can be renamed anytime by voice,
+`/remote`, or CLI. An unlinked board draws a local fallback face and dims after
+120 seconds; touch wakes it.
 
 ## Quick start
 
@@ -45,16 +47,17 @@ Speech runs completely locally on the host:
   installed via `curl -fsSL https://anoma.ly/hex/install-linux.sh | sh` (or set
   `LARK_HEX_BIN`).
 - **TTS:** Gradium Phonon (`ptts-openai-server`, default `phonon-31m-en` Q8 on
-  CPU, default voice `juniper`, storytelling voice `sterling`, 10 curated voices),
-  installed into `~/.local/share/lark/bin/ptts-openai-server` (or set
-  `LARK_PHONON_BIN` / `LARK_PHONON_URL`).
+  CPU, default household voice `juniper`, 10 curated voices with optional
+  per-station override), installed into `~/.local/share/lark/bin/ptts-openai-server`
+  (or set `LARK_PHONON_BIN` / `LARK_PHONON_URL`).
 
 Optional overrides: `LARK_HEX_BIN`, `LARK_STT_MODEL` (`parakeet_unified_en`),
 `LARK_STT_LANG` (`en`), `LARK_PHONON_BIN`, `LARK_PHONON_URL`,
 `LARK_PHONON_QUANT` (`q8_0`), `LARK_TTS_MODEL`, `LARK_TTS_LANG` (`en`),
-`LARK_FONT_REGULAR`, `LARK_FONT_BOLD` (pure-Blood TrueType `.ttf` font paths;
-set `dogica` for the built-in 8×8 bitmap fallback). `LARK_REPO_DIR` locates the
-agent prompt when the checkout moves; `lark.service` sets it.
+`LARK_WEATHER_LOCATION` (default `Perth`), `LARK_FONT_REGULAR`,
+`LARK_FONT_BOLD` (defaults to bundled `assets/fonts/DepartureMono-Regular.woff2`;
+set `dogica` for the built-in 8×8 bitmap fallback). `LARK_REPO_DIR` locates
+`agents/lark.md` and bundled assets; `lark.service` sets it.
 
 Rebuild and restart from the checkout with:
 
@@ -104,11 +107,16 @@ Firmware marks the new OTA partition valid only after receiving `WELCOME` on
 TCP `:8766` (otherwise rolling back after 45 seconds). OTA is push-only; boards
 never pull.
 
-### 5. Pair a contact
+### 5. Pair a Delta Chat contact
 
-On the companion: **Menu → Pair**. Scan the QR code with Delta Chat on the
-phone. The QR is the only pairing path; there is no host-side pairing form.
-`/help` lists every command.
+Lark provisions a single shared household Delta Chat bot (`Lark`). Get the
+pairing QR link from the host CLI (or `/remote` → **System**):
+
+```sh
+~/.local/share/lark/lark pair
+```
+
+Open or scan the link in Delta Chat on your phone. `/help` lists every command.
 
 ### 6. Check the install
 
@@ -116,14 +124,10 @@ phone. The QR is the only pairing path; there is no host-side pairing form.
 ./scripts/check.sh
 ```
 
-The gate covers shell checks, the full 12-crate Blood workspace check and test
-suite (including wire protocol, pure-Blood TrueType font rendering, `pkg/ui`
-board layout & touch routing, `pkg/proto` + `pkg/blas` ONNX inference,
-`pkg/bsqlite` stateful verification, DSP, `pkg/http` HTTP/SSE & server-rendered
-`/remote` UI, CLI host setup helpers, and end-to-end daemon tests), host C
-tests under ASan/UBSan, `pkg/xml` SVG diagram checks, and tracked-file hygiene.
-`--fast` runs only areas touched by the current diff. See
-[docs/testing.md](docs/testing.md).
+The gate covers shell checks, the full 12-crate Blood workspace check, lint,
+tests, and native builds, host C tests under ASan/UBSan, `pkg/xml` SVG diagram
+checks, and tracked-file hygiene. `--fast` runs only areas touched by the
+current diff. See [docs/testing.md](docs/testing.md).
 
 ## Operator commands
 
@@ -132,18 +136,21 @@ Use `~/.local/share/lark/lark` (or `./scripts/lark` from the checkout), or put
 
 | Command | Purpose |
 | --- | --- |
-| `lark status` | Health, model states, library packs, companions (with owners), and terminals. |
-| `lark companions` | List registered companions. |
-| `lark terminals [list\|attach <id> <comp>\|rm <id>]` | List, reattach (persisted to SQLite), or disconnect & remove hardware terminals. |
-| `lark say <companion> <text...>` | Speak text aloud on a companion. |
-| `lark ask <companion> <text...>` | Send a text turn to a companion and print its reply. |
-| `lark intercom <target\|all> <message>` | Send a zero-LLM room-to-room intercom spoken in the target companion's voice. |
-| `lark owner <companion> <name>` | Set or update a companion's primary user name (`owner_name`). |
-| `lark voice <companion> <voice>` | Set a companion's Phonon TTS voice. |
+| `lark status` | Health, household voice/weather/DC bot, models, library packs, stations, and terminals. |
+| `lark stations` | List registered room stations. |
+| `lark rename <station> <name...>` | Rename a station (e.g. `lark rename station-33d8 Kitchen`). |
+| `lark weather [location...]` | Show live weather or geocode & update the household weather location. |
+| `lark pair` | Print the household Delta Chat bot address and pairing QR link. |
+| `lark terminals [list\|attach <id> <station>\|rm <id>]` | List, reattach (persisted to SQLite), or disconnect & remove hardware terminals. |
+| `lark say <station> <text...>` | Speak text aloud on a station. |
+| `lark ask [--station <id>] <text...>` | Ask the shared household assistant a question and print its reply. |
+| `lark intercom <target\|all> <message>` | Send a zero-LLM room-to-room intercom spoken in the target station's voice. |
+| `lark owner <station> <name>` | Set or update a station's primary user name (`owner_name`). |
+| `lark voice <voice> \| <station> <voice\|default>` | Set the household default voice or a per-station override. |
 | `lark volume <terminal> <0-100>` | Set a hardware terminal's speaker volume. |
-| `lark memory [list\|set\|append\|remove\|delete ...]` | Inspect or edit shared family or personal companion memories. |
-| `lark timers [list\|add\|cancel ...]` | Inspect, add, or cancel timers. |
-| `lark models [get\|set ...\|reset]` | Show or hot-swap primary, fallback, and deep companion models (persisted in SQLite; also overridable via `LARK_MODEL_*`). |
+| `lark notes [list\|set\|append\|remove\|delete ...]` | Inspect or edit shared household notes (alias: `lark memory`). |
+| `lark timers [list\|add [station] <secs> [label]\|cancel <id>]` | Inspect, add, or cancel household timers. |
+| `lark models [get\|set ...\|reset]` | Show or hot-swap primary, fallback, and deep models (persisted in SQLite; also overridable via `LARK_MODEL_*`). |
 | `lark library search [--source S] [--limit N] <query>` | Search local offline FTS5 library packs. |
 | `lark ota inspect <firmware.bin>` | Read the ESP-IDF app descriptor version from a built firmware binary. |
 | `lark ota verify <host> <board> <slot> <ver>` | Verify device OTA slot flip and connection confirmation. |
@@ -152,89 +159,81 @@ Use `~/.local/share/lark/lark` (or `./scripts/lark` from the checkout), or put
 
 ## Using Lark
 
-### Voice, touch, and 3-way intercom
+### Instrument face, voice, and 3-way intercom
 
-Tap the face, wait for the tone, and speak. Pause to send automatically, or tap
-**Send** to finish early, **Cancel** to discard, and **Stop** to interrupt a
-reply. The host owns endpointing: it keeps the mic open through thinking pauses
-and commits on gated silence. See [docs/endpointing.md](docs/endpointing.md).
+- **Idle face:** room label + status LED at top, large 5× `Departure Mono` clock,
+  live active timer countdown (`04:32 · PASTA` in Signal Orange) or keyless
+  Open-Meteo weather (`25° CLEAR` + `TUE 23 DEC`), bottom **Call** and **Menu**.
+- **Tap to talk:** tap anywhere on the face, wait for the crisp tone, and speak.
+  A symmetrical 12-bar audio equalizer updates at ~12 Hz during both listening
+  and speaking; tool execution displays live phase readouts (`THINKING`, `WIKI`,
+  `TIMER`, `NOTE`, `INTERCOM`, `CARD`). Pause to send automatically, or tap
+  **Send**, **Cancel**, or **Stop**. See [docs/endpointing.md](docs/endpointing.md).
+- **Instrument-first confirmations:** questions get terse 1–2 sentence spoken
+  answers; utility actions (timers, notes, volume, rename, intercom) confirm via
+  a crisp tap chime and brief structured card without verbose voice chatter.
+- **Timer alerts:** when a timer completes, the station switches to a full-face
+  Signal Orange alert (`00:00 · PASTA`); tap anywhere to stop audio and dismiss.
 
-**Room-to-room intercom (zero-LLM, spoken in the target companion's Phonon voice):**
-- **1-tap screen button:** tap **Call** on the Home screen (or **Menu → Intercom**),
-  pick `"All rooms"` or `"<Owner> (<Companion>)"`, and speak.
-- **Voice fast-path:** say `"tell <name> <message>"`, `"intercom <name> <message>"`,
+**Room-to-room intercom (zero-LLM, spoken in the target station's Phonon voice):**
+- **1-tap screen button:** tap **Call** on the idle face (or **Menu → 01 Intercom**),
+  pick `All Rooms` or a room/user, and speak.
+- **Voice fast-path:** say `"tell <room/name> <message>"`, `"intercom <room> <message>"`,
   `"announce <message>"`, or `"tell everyone <message>"`.
 - **Phone remote:** use the **Intercom** card on `/remote`.
 
-**Primary user (`owner_name`):** each companion stores its primary user's name
-(set by voice, `/remote`, or `lark owner <companion> <name>`). The companion
-assumes in-person speech is from its primary user unless someone else introduces
-themselves, and uses the name as an intercom target.
-
-Tap **Menu**:
-
-- **Intercom** picks a room or `"All rooms"` to page.
-- **Memories** lists saved memories (both shared family board and personal).
-- **Voice** pages through ten curated Phonon voices and previews each on the device.
-- **Volume**, **Pair**, **Unpair**, and **Stats**.
-
-**Stats** shows the companion, primary user, voice, board, firmware, volume,
-timers, battery, and Wi-Fi signal. `GET /api/diagnostics` returns live router
-state, and firmware reports CPU, heap, RSSI, battery, and uptime every 5 seconds
-(15 seconds while the panel sleeps).
+**Ultra-minimal 4-item Menu (fits on one screen, zero pagination):**
+- **01 Intercom** — page one room or all rooms.
+- **02 Timers** — view active countdowns; tap any timer to cancel.
+- **03 Volume** — step speaker level (`-` / `+`).
+- **04 Stats** — station, primary user, voice, volume, timers, weather, battery, Wi-Fi RSSI.
 
 ### Delta Chat
 
-Each companion has its own Chatmail account and talks to verified contacts. All
+A single household Chatmail bot (`Lark`) serves all verified contacts. All
 off-device traffic is text: incoming voice notes are decoded with `ffmpeg` and
 transcribed locally with Hex, and replies are sent as text. Lark never sends an
 audio attachment.
 
 | Command | Effect |
 | --- | --- |
-| `/say <words>` | Speak the words aloud exactly. |
-| `/private <words>` | Reply just to the sender; do not speak in the room. |
-| `/remote` | Reply with a scoped phone control link. |
+| `/say <words>` | Speak the words aloud across online stations. |
+| `/private <words>` | Reply just to the sender; do not speak in any room. |
+| `/remote` | Reply with a scoped household phone control link. |
 | `/remote off` | Stop the link and revoke its tokens. |
 | `/help` | Show the command list. |
 
-### Phone controls
+### Phone controls (`/remote`)
 
-`/remote` returns one tappable link. It opens a phone-first page over an
-OpenTunnel HTTPS subdomain with four tabs: **Status** (live state, **Say**,
-1-tap **Intercom**, per-terminal volume, active timers, household overview),
-**Memories**, **History**, and **Settings** (primary user name, voice preview,
-model switcher, and Diagnostics for opt-in 15/30/60-second room captures with
-playback and local transcription). It installs to a home screen with the
-companion's name and portrait.
+`/remote` returns one tappable HTTPS link (via OpenTunnel) rendering a pure-Blood
+Braun/TE dark-mode mobile UI with four tabs: **Stations** (intercom, live
+station status, volume sliders, room rename, primary user, auto-listen toggle,
+active timers), **Notes** (shared household notes/lists), **Log** (searchable
+in-person + Delta Chat transcript), and **System** (household default voice,
+weather location, single-bot Delta Chat pairing QR, LLM model roles, revoke).
 
-Captures live under `~/.local/share/lark/debug/` (directory `0700`, files
-`0600`) and are pruned after 14 days or 1 GiB. They stay on disk and are never
-used as fixtures; only the host or a scoped `/remote` link holder can play,
-delete, or transcribe them with local Hex STT.
-
-A link is scoped to one companion and one Delta Chat contact. Each `/remote`
-mints a new token and invalidates the previous one; `/remote off` revokes it and
-stops the tunnel. See [ARCHITECTURE.md](ARCHITECTURE.md#security-and-privacy).
+A link is scoped to the household and one verified contact. Each `/remote` mints
+a new token and invalidates the previous one; `/remote off` revokes it and stops
+the tunnel. See [ARCHITECTURE.md](ARCHITECTURE.md#security-and-privacy).
 
 ### Agent and models
 
 `lark_llm` streams directly to OpenCode Go, OpenCode Zen, OpenAI, Anthropic, and
 Google AI Plan over Blood's pure `pkg/http` + `pkg/tls` client, executing
 `lark_state`, `lark_patch`, `lark_library`, `lark_emit`, `lark_audio`, and
-`lark_board` tools in-process. The default companion model is
-`opencode-go/deepseek-v4.1-flash-fast#max`, with one fallback retry on
-`opencode-go/claude-haiku-5-5` and a `deep` subagent on
-`google-ai-plan/gemini-4-hydrogen#high`. Switch models anytime with
-`lark models set primary <provider/model[#variant]>`, the `/remote` Settings
-tab, or `LARK_MODEL_PRIMARY` / `LARK_MODEL_FALLBACK` / `LARK_MODEL_DEEP` in
+`lark_board` tools in-process. Default models:
+`opencode-go/deepseek-v4.1-flash-fast#max` (primary),
+`opencode-go/claude-haiku-5-5` (fallback), and
+`google-ai-plan/gemini-4-hydrogen#high` (deep subagent). Switch models anytime
+with `lark models set`, `/remote` → **System**, or `LARK_MODEL_*` in
 `~/.config/lark/lark.env`.
 
 ## Where next
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — runtime map, voice pipeline, wire
   protocol v2, data model, invariants, and security boundaries.
-- [docs/README.md](docs/README.md) — documentation index.
+- [docs/README.md](docs/README.md) — documentation index (including experimental
+  `hardware/lark-puck/` R&D track).
 - [docs/protocol.md](docs/protocol.md) — terminal wire protocol v2 catalogue.
 - [docs/endpointing.md](docs/endpointing.md) — endpoint policy and measurements.
 - [docs/testing.md](docs/testing.md) — gate phases, `--fast`, and Blood test suites.
@@ -245,4 +244,4 @@ unencrypted; keep configs and firmware images private.
 ## License
 
 Lark's source code is [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for
-third-party software and model licenses.
+third-party software, font, and model licenses.

@@ -118,7 +118,7 @@ pub fn fetch_open_meteo_current(
     lat: str,
     lon: str,
 ) -> Option<WeatherSnapshot>
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let url = "https://api.open-meteo.com/v1/forecast?latitude=${url_encode_component(lat)}&longitude=${url_encode_component(lon)}&current=temperature_2m,weather_code&timezone=auto"
     let now_ms = wall_now_ms()
     provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
@@ -142,7 +142,7 @@ pub fn fetch_open_meteo_current(
 pub fn geocode_weather_location(
     query: str,
 ) -> Option<(str, str, str)>
-    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let trimmed = query.trim()
     if trimmed.is_empty() { return .None }
     // Direct "lat,lon" coordinates shortcut (e.g. "-31.9505,115.8605").

@@ -592,11 +592,6 @@ pub fn map_remote_error(err: lark_core.RemoteError) -> HttpError {
     http_error(err.status, err.msg)
 }
 
-/// Maps a `lark_core.CaptureError` to an `HttpError`.
-pub fn map_capture_error(err: lark_core.CaptureError) -> HttpError {
-    http_error(err.status, err.msg)
-}
-
 /// Maps a `lark_core.CoreError` to an `HttpError`.
 pub fn map_core_error(err: lark_core.CoreError) -> HttpError {
     http_error(err.status(), err.message())

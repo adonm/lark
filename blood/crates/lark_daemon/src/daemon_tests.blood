@@ -529,6 +529,82 @@ priv fn verify_end_to_end_daemon(
             return .Some("live SSE update frame malformed: ${live_push}")
         }
 
+        // 8. Verify fresh VoCat auto-registration -> rename -> Braun/TE /remote HTML + QR address extraction.
+        let fresh_fd = match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(edge_port), .None)) {
+            .Ok(f) => f,
+            .Err(e) => return .Some("fresh TCP v2 connect failed: ${e.kind.message()}"),
+        }
+        defer std.sys.Net.close_quiet(move fresh_fd)
+        if (try std.sys.Net.set_nonblocking(fresh_fd, true)) is .Err(_) {
+            return .Some("fresh set_nonblocking failed")
+        }
+        let fresh_hello = lark_proto.encode_hello(lark_proto.HelloMsg {
+            proto_version: lark_proto.PROTO_VERSION,
+            flags: lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LED,
+            width: 360u16,
+            height: 360u16,
+            shape: lark_proto.SHAPE_ROUND,
+            id: "vocat-99ab",
+            board: "esp-vocat",
+            firmware: "0.29.0",
+            token: device_token.clone(),
+        })
+        send_board_envelope(fresh_fd, lark_proto.MSG_HELLO, 1u16, fresh_hello.view_of())?
+        let fresh_dec = lark_proto.EnvelopeDecoder.new()
+        let fresh_pending: Vec<lark_proto.WireEnvelope> = []
+        let .Some(fresh_welcome) = recv_board_envelope_timeout(fresh_fd, mut fresh_dec, mut fresh_pending, 5_000_000_000u64) else {
+            return .Some("timed out waiting for WELCOME on vocat-99ab")
+        }
+        if fresh_welcome.msg_type != lark_proto.MSG_WELCOME {
+            return .Some("expected WELCOME for vocat-99ab")
+        }
+        let saw_fresh_frame = false
+        for _ in 0u64..32u64 {
+            let .Some(env) = recv_board_envelope_timeout(fresh_fd, mut fresh_dec, mut fresh_pending, 3_000_000_000u64) else {
+                break
+            }
+            if env.msg_type == lark_proto.MSG_FRAME {
+                saw_fresh_frame = true
+                break
+            }
+        }
+        if !saw_fresh_frame {
+            return .Some("expected initial MSG_FRAME for vocat-99ab")
+        }
+
+        // Confirm auto-registered station-99ab and rename it to "Living Room".
+        let rename_resp = http_request(
+            .Patch,
+            "${base}/api/stations/station-99ab",
+            hdr_json,
+            .Some("{\"name\":\"Living Room\"}"),
+        )?
+        if rename_resp.status != 200u16 {
+            return .Some("PATCH /api/stations/station-99ab returned ${rename_resp.status}")
+        }
+        let rename_body = resp_text(rename_resp)
+        if !rename_body.contains("\"name\":\"Living Room\"") {
+            return .Some("station rename body missing Living Room: ${rename_body}")
+        }
+
+        // Verify /remote renders the Braun/TE pure-Blood SSR HTML with Living Room & no legacy companion copy.
+        let remote_html_resp = http_request(
+            .Get,
+            "${base}/remote?token=${lark_http.percent_encode(remote_tok)}",
+            [],
+            .None,
+        )?
+        if remote_html_resp.status != 200u16 {
+            return .Some("GET /remote returned ${remote_html_resp.status}")
+        }
+        let remote_html = resp_text(remote_html_resp)
+        if !remote_html.contains("Living Room") || !remote_html.contains("color-scheme") || !remote_html.contains("Stations") {
+            return .Some("GET /remote HTML missing Braun/TE Stations content")
+        }
+        if lark_core.extract_addr_from_qr("https://i.delta.chat/#abc&a=lark%40nine.testrun.org") != "lark@nine.testrun.org" {
+            return .Some("extract_addr_from_qr failed to decode bot email")
+        }
+
         .None
     } catch {
         DaemonError.Config { msg }

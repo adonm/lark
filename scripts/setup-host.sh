@@ -149,5 +149,5 @@ wait_for_service
 
 printf '%s\n' 'Default voices: Juniper (juniper); Sterling (sterling) for storytelling.'
 printf '%s\n' 'Speech runs locally via Hex STT (parakeet_unified_en) and Gradium Phonon TTS (ptts-openai-server).'
-printf '%s\n' 'lark.service runs the native Blood host (larkd: terminals, speech, companions, Delta Chat, LLM, HTTP/SSE).'
+printf '%s\n' 'lark.service runs the native Blood host (larkd: stations, terminals, speech, weather, Delta Chat, LLM, HTTP/SSE).'
 printf 'Configure firmware/sdkconfig.local as shown in README.md. The Lark token is in %s.\n' "$env_file"

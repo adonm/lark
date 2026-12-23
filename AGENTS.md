@@ -1,24 +1,27 @@
 # Lark Agent Guide
 
-Unified native Blood host (`lark.service` running `larkd`: `pkg/http` `BoundServer` HTTP `:8765` + pure-Blood `http.HtmlBuf` `/remote` UI, TCP `:8766`, `pkg/bsqlite`, `pkg/http` + `pkg/tls`, `pkg/ui` headless board renderer + pure-Blood TrueType font engine + `pkg/lz4` + `pkg/cache`, pure-Blood `pkg/proto` + `pkg/blas` ONNX VAD/Smart Turn, `pkg/config`, `pkg/log`, Delta Chat, LLM) + ESP-VoCat v1.2 firmware (`v0.29.0`) over wire protocol `v2`.
+Unified native Blood household voice & screen instrument (`lark.service` running `larkd`: `pkg/http` `BoundServer` HTTP `:8765` + pure-Blood `http.HtmlBuf` Braun/TE `/remote` UI, TCP `:8766`, `pkg/bsqlite` v2, `pkg/http` + `pkg/tls` LLM + Open-Meteo weather, `pkg/ui` headless board renderer + bundled `Departure Mono` WOFF2 via `adonm/blood-woff` & `rockorager.dev/fibrin` + `pkg/lz4` + `pkg/cache`, pure-Blood `pkg/proto` + `pkg/blas` ONNX VAD/Smart Turn, `pkg/config`, `pkg/log`, single household Delta Chat bot) + ESP-VoCat v1.2 firmware (`v0.29.0`) over wire protocol `v2`.
 
 ## Verification Gates
 
-- `./scripts/check.sh` — full gate (shell, Blood workspace `load`/`check`/`test` + native builds including pure-Blood `/remote` UI and ONNX parity tests, host C ASan/UBSan, hygiene, `pkg/xml` SVG diagrams).
-- `hk check` (`pre-commit`) — fast shifted-left checks (`blood_check`, `proto`, `c_host`, `shim_lint`, `shellcheck`, `actionlint`, diagrams).
+- `./scripts/check.sh` — full gate (shell, Blood workspace `load`/`check`/`lint`/`test` + native builds including pure-Blood `/remote` UI and ONNX parity tests, host C ASan/UBSan, hygiene, `pkg/xml` SVG diagrams).
+- `hk check` (`pre-commit`) — fast shifted-left checks (`blood_check`, `blood_lint`, `proto`, `c_host`, `shim_lint`, `shellcheck`, `actionlint`, diagrams).
 - `./scripts/check.sh --fast [ref]` — diff-scoped inner loop (never the push gate).
 
 ## Host Environment
 
 - ASan/UBSan host C compiler is auto-detected (`CC` -> `gcc` -> `/home/linuxbrew/.linuxbrew/bin/gcc-16` -> `clang`); no manual `CC=` needed.
 - `LARK_BLOOD_BIN` / `LARK_REQUIRE_BLOOD=1` — Blood toolchain overrides.
-- `LARK_FONT_REGULAR` / `LARK_FONT_BOLD` — override board TrueType `.ttf` fonts (or `dogica` for built-in bitmap fallback).
+- `LARK_WEATHER_LOCATION` — default household weather city or `"lat,lon"` (default: `Perth`).
+- `LARK_FONT_REGULAR` / `LARK_FONT_BOLD` — override board font (defaults to bundled `assets/fonts/DepartureMono-Regular.woff2`; set `dogica` for 8×8 bitmap fallback).
 
 ## Deploy & Operations
 
 - `~/.local/share/lark/lark deploy` — build native Blood `larkd` + `lark` CLI, refresh `lark.service`, restart, verify `/health`.
-- `~/.local/share/lark/lark status` — verify server health, local models, library packs, companions, and online terminals.
-- `~/.local/share/lark/lark terminals [list|attach <id> <companion>|rm <id>]` — manage hardware terminals.
+- `~/.local/share/lark/lark status` — verify server health, household voice/weather/DC bot, local models, library packs, stations, and online terminals.
+- `~/.local/share/lark/lark stations` & `lark rename <station> <name...>` — list and name room stations.
+- `~/.local/share/lark/lark pair` — print the household Delta Chat bot pairing QR link.
+- `~/.local/share/lark/lark terminals [list|attach <id> <station>|rm <id>]` — manage hardware terminals.
 - `./scripts/build.sh` & `./scripts/flash-usb.sh [serial-device]` — build and flash ESP-VoCat firmware.
 
 ## Policy & Docs

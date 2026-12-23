@@ -519,7 +519,7 @@ priv fn run_sse_notifier_watcher(
     move ctrl: http.ServerHandle,
     move ready: Shared<ReadySync>,
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+) needs { std.sys.Fs, std.sys.Process } {
     defer ctrl.release()
     defer Shared.release_with(move ready) { move rs => release_ready_sync(move rs) }
     let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }

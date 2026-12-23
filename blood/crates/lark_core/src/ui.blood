@@ -740,7 +740,7 @@ pub fn handle_pointer(
     arg: str,
     env: UiRenderEnv,
     mut effects: Vec<UiEffect>,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Fs } {
     if action == "listen" {
         let is_muted = match state.sensors {
             .Some(s) => s.muted,
@@ -956,7 +956,7 @@ pub fn handle_terminal_input(
     value: u8,
     env: UiRenderEnv,
     mut effects: Vec<UiEffect>,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Fs } {
     if kind == lark_proto.INPUT_KIND_BUTTON_CLICK {
         if state.info.board == "esp-vocat" { return }
         if btn_id == 0u8 {

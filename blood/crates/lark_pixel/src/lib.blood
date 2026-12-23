@@ -10,7 +10,6 @@ pub enum PixelError {
     InvalidGeometry
     QrEmpty
     QrDataTooLong
-    InvalidPortraitSheet
     ImageDecodeFailed
     ImageEncodeFailed
     ImageResizeFailed

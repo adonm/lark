@@ -444,7 +444,14 @@ priv fn format_station_line(s: StationInfo) -> str {
 }
 
 priv fn format_terminal_line(t: TerminalInfo) -> str {
-    "${t.id}\tstation=${t.station_id}\tonline=${t.online}\tip=${t.ip}\tfw=${t.firmware}"
+    let out: str = "${t.id}\tstation=${t.station_id}\tonline=${t.online}"
+    if !t.ip.is_empty() {
+        out.push("\tip=${t.ip}")
+    }
+    if !t.firmware.is_empty() {
+        out.push("\tfw=${t.firmware}")
+    }
+    out
 }
 
 /// Formats a `StatusSummary` for `lark status`.

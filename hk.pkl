@@ -73,8 +73,8 @@ steps {
     check = "bash -c 'source scripts/lib/phases.sh && blood_bin=$(resolve_blood) && (cd blood && unset CC && \"$blood_bin\" test --release crates/lark_proto/)'"
   }
   ["blood_check"] {
-    glob = List("blood/workspace.blood", "blood/crates/**/package.blood", "blood/crates/**/*.blood", "blood/crates/**/*.c")
-    check = "bash -c 'source scripts/lib/phases.sh && if blood_bin=$(resolve_blood); then cd blood && unset CC && \"$blood_bin\" load . && \"$blood_bin\" check; else echo \"SKIP blood_check (blood not installed)\"; fi'"
+    glob = List("blood/workspace.blood", "blood/blood-lint.json", "blood/crates/**/package.blood", "blood/crates/**/*.blood", "blood/crates/**/*.c")
+    check = "bash -c 'source scripts/lib/phases.sh && if blood_bin=$(resolve_blood); then cd blood && unset CC && \"$blood_bin\" load . && \"$blood_bin\" check && \"$blood_bin\" lint crates/; else echo \"SKIP blood_check (blood not installed)\"; fi'"
   }
 }
 

@@ -1,11 +1,10 @@
 Lark
 
 Lark's source code is licensed under the Apache License, Version 2.0
-(see LICENSE). Third-party software and model weights keep their own terms.
+(see LICENSE). Third-party software, fonts, data, and model weights keep their
+own terms.
 
 Speech & Endpointing:
-* ONNX Runtime — MIT.
-  https://github.com/microsoft/onnxruntime
 * Silero VAD v6.3 — MIT.
   https://github.com/snakers4/silero-vad
 * Smart Turn v3.2 — BSD-2-Clause.
@@ -14,7 +13,7 @@ Speech & Endpointing:
 * Hex local STT (`parakeet_unified_en`) — local speech recognition engine.
 * Gradium Phonon TTS (`ptts-openai-server`, `phonon-31m-en`) — local neural TTS.
 
-Offline content library:
+Offline content & weather data:
 * Wikipedia and Simple English Wikipedia article text — Creative Commons
   Attribution-ShareAlike 4.0 International (CC BY-SA 4.0), © Wikimedia
   Foundation and Wikipedia contributors. Dumps from
@@ -25,11 +24,25 @@ Offline content library:
   https://gutenberg.pglaf.org/ ; remove the Project Gutenberg header only
   as its licence allows and keep attribution when redistributing.
   https://www.gutenberg.org/policy/license.html
+* Open-Meteo Weather & Geocoding APIs — Creative Commons Attribution 4.0
+  International (CC BY 4.0).
+  https://open-meteo.com/
 
 Fonts & Runtime:
-* Dogica / Dogica Pixel, Copyright (c) 2020 Roberto Mocci, Reserved Font Name "Dogica", SIL OFL 1.1.
+* Departure Mono, Copyright (c) Helena Zhang, SIL Open Font License 1.1
+  (see assets/fonts/DepartureMono-LICENSE.txt).
+  https://departuremono.com/
+* Dogica / Dogica Pixel, Copyright (c) 2020 Roberto Mocci, Reserved Font Name
+  "Dogica", SIL OFL 1.1.
   https://github.com/roberto-mocci/dogica
-* Blood language and standard packages (`pkg/bsqlite`, `pkg/http`, `pkg/tls`, `pkg/ui`, `pkg/tui`, `pkg/image`, `pkg/lz4`, `pkg/jsonrpc`, `pkg/time`, `pkg/verify`).
+* Blood language and standard packages (`pkg/bsqlite`, `pkg/http`, `pkg/tls`,
+  `pkg/ui`, `pkg/tui`, `pkg/image`, `pkg/lz4`, `pkg/jsonrpc`, `pkg/time`,
+  `pkg/verify`, `pkg/proto`, `pkg/blas`, `pkg/cache`, `pkg/config`, `pkg/log`,
+  `pkg/xml`).
   https://github.com/anomalyco/blood
+* blood-woff (`adonm/blood-woff`) — pure-Blood WOFF 1.0 / WOFF 2.0 decoder.
+  https://github.com/adonm/blood-woff
+* fibrin (`rockorager.dev/fibrin`) — pure-Blood OpenType font parser & shaper.
+  https://tangled.org/rockorager.dev/fibrin
 * Delta Chat RPC server (`deltachat-rpc-server`) — MPL-2.0.
   https://github.com/deltachat/deltachat-core-rust

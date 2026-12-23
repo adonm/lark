@@ -460,7 +460,7 @@ test "BoardUiSession stateful pkg/ui rendering and Scene.input_with touch routin
     }
 
     // 2. Menu Grid: all 4 tiles and Back route cleanly.
-    let menu = sess.render(.Menu { title: "Menu", items: menu_items.clone(), page: 0, active_id: "" })
+    let menu = sess.render(.Menu { title: "Menu", items: menu_items, page: 0, active_id: "" })
     assert_screen_contract(spec, menu, true)
     for t in menu.targets {
         let hit = sess.tap(t.x + t.w / 2, t.y + t.h / 2)
@@ -739,4 +739,143 @@ test "pure-Blood WOFF/TrueType parser (blood-woff + fibrin shaping), analytical 
     let sess = BoardUiSession.with_fonts(vocat_spec(), move fonts)
     let scr = sess.render(.Home { state: HomeState { status: .Idle, caption: "ABÁ" } })
     assert_screen_contract(vocat_spec(), scr, false)
+}
+
+priv fn assert_round_bezel_clean(spec: DisplaySpec, scr: RenderedScreen) {
+    let bg_u16 = rgb565_be(COLOR_PANEL_BG.r, COLOR_PANEL_BG.g, COLOR_PANEL_BG.b)
+    let cx = (spec.w.to_f64() - 1.0) * 0.5
+    let cy = (spec.h.to_f64() - 1.0) * 0.5
+    let r2_outer = (spec.w.to_f64() * 0.5) * (spec.w.to_f64() * 0.5)
+    let lit_inside: u64 = 0u64
+    let bleed_outside: u64 = 0u64
+    for y in 0u32..spec.h {
+        let dy = y.to_f64() - cy
+        for x in 0u32..spec.w {
+            let dx = x.to_f64() - cx
+            let px = scr.fb.get_pixel_u16(x, y)
+            if dx * dx + dy * dy > r2_outer {
+                if px != bg_u16 { bleed_outside += 1u64 }
+            } else if px != bg_u16 {
+                lit_inside += 1u64
+            }
+        }
+    }
+    assert bleed_outside == 0u64
+    assert lit_inside > 400u64
+}
+
+test "Braun/TE round-bezel visual contract: all instrument screens stay inside 360x360 circle with contrast" {
+    let spec = vocat_spec()
+    let sess = BoardUiSession.new(spec)
+
+    let idle_wx = sess.render(.Home {
+        state: HomeState {
+            status: .Idle,
+            station_name: "Kitchen",
+            clock_text: "23:18",
+            date_text: "TUE 23 DEC",
+            weather_text: "25° CLEAR",
+            show_intercom: true,
+        },
+    })
+    assert_screen_contract(spec, idle_wx, false)
+    assert_round_bezel_clean(spec, idle_wx)
+
+    let idle_tm = sess.render(.Home {
+        state: HomeState {
+            status: .Idle,
+            station_name: "Kitchen",
+            clock_text: "23:18",
+            timer_text: "04:32 · PASTA",
+            weather_text: "25° CLEAR",
+            show_intercom: true,
+        },
+    })
+    assert_screen_contract(spec, idle_tm, false)
+    assert_round_bezel_clean(spec, idle_tm)
+
+    let listen = sess.render(.Home {
+        state: HomeState {
+            status: .Recording,
+            station_name: "Kitchen",
+            status_label: "LISTENING",
+            audio_bars: [18, 35, 58, 84, 96, 72, 88, 94, 62, 40, 26, 15],
+        },
+    })
+    assert_screen_contract(spec, listen, false)
+    assert_round_bezel_clean(spec, listen)
+
+    let working = sess.render(.Home {
+        state: HomeState {
+            status: .Thinking,
+            station_name: "Kitchen",
+            status_label: "WIKI",
+        },
+    })
+    assert_screen_contract(spec, working, false)
+    assert_round_bezel_clean(spec, working)
+
+    let speaking = sess.render(.Home {
+        state: HomeState {
+            status: .Speaking,
+            station_name: "Kitchen",
+            caption: "It's 25 degrees and clear in Perth.",
+            audio_bars: [22, 48, 70, 62, 90, 82, 74, 92, 58, 44, 30, 18],
+        },
+    })
+    assert_screen_contract(spec, speaking, false)
+    assert_round_bezel_clean(spec, speaking)
+
+    let alert = sess.render(.TimerAlert { label: "PASTA", remaining: "00:00", ringing: true })
+    assert_screen_contract(spec, alert, false)
+    assert_round_bezel_clean(spec, alert)
+
+    let menu = sess.render(.Menu {
+        title: "Menu",
+        items: [
+            ListItem { id: "menu-intercom", label: "Intercom", action: "menu-intercom", arg: "intercom", tag: "01" },
+            ListItem { id: "menu-timers", label: "Timers", action: "menu-timers", arg: "timers", tag: "02" },
+            ListItem { id: "menu-volume", label: "Volume", action: "menu-volume", arg: "volume", tag: "03" },
+            ListItem { id: "menu-stats", label: "Stats", action: "menu-stats", arg: "stats", tag: "04" },
+        ],
+        page: 0,
+        active_id: "",
+    })
+    assert_screen_contract(spec, menu, true)
+    assert_round_bezel_clean(spec, menu)
+
+    // Ensure Timers cancel detail ("04:32 · CANCEL") fits cleanly without ellipsis in VoCat list width.
+    let detail_fit = truncate_text("04:32 · CANCEL", spec.safe_w - 30u32, spec.body_scale)
+    assert !detail_fit.ends_with("...")
+    let timers = sess.render(.List {
+        title: "Timers",
+        items: [
+            ListItem { id: "tm-1", label: "Pasta", detail: "04:32 · CANCEL", action: "timer-cancel-1", arg: "1", tag: "alert" },
+        ],
+        empty_text: "No active timers",
+        page: 0,
+    })
+    assert_screen_contract(spec, timers, true)
+    assert_round_bezel_clean(spec, timers)
+
+    let vol = sess.render(.Volume { level: 70 })
+    assert_screen_contract(spec, vol, true)
+    assert_round_bezel_clean(spec, vol)
+
+    let stats = sess.render(.Stats {
+        stats: [
+            StatItem { label: "Station", value: "Kitchen" },
+            StatItem { label: "Weather", value: "25° CLEAR" },
+            StatItem { label: "Battery", value: "94%" },
+        ],
+        page: 0,
+    })
+    assert_screen_contract(spec, stats, true)
+    assert_round_bezel_clean(spec, stats)
+
+    let card = sess.render(.CustomCard {
+        params: CustomCardParams { title: "TIMER SET", heading: "10:00", body: "Pasta", accent: .Peach },
+    })
+    assert_screen_contract(spec, card, true)
+    assert_round_bezel_clean(spec, card)
 }

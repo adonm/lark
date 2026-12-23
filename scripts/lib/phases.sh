@@ -83,6 +83,7 @@ phase_blood() {
             unset CC &&
             "$blood_bin" load . &&
             "$blood_bin" check &&
+            "$blood_bin" lint crates/ &&
             "$blood_bin" test --release \
                 crates/lark_proto/ \
                 crates/lark_dsp/ \

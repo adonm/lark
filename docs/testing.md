@@ -1,17 +1,17 @@
 # Testing
 
 `./scripts/check.sh` is the gate: shell checks, the full 12-crate Blood
-workspace (`blood load . && blood check && blood test` + native `larkd`/`lark`
-builds), host C tests under ASan/UBSan, tracked-file hygiene,
+workspace (`blood load . && blood check && blood lint` + `blood test` + native
+`larkd`/`lark` builds), host C tests under ASan/UBSan, tracked-file hygiene,
 `scripts/lint-shims.sh`, and `pkg/xml` SVG diagram hygiene. Run the gate before
 every push.
 
 The Blood workspace suite includes:
 - `lark_proto` — wire protocol v2 golden fixtures and `pkg/verify` property tests matching `firmware/tests/testdata/proto_fixtures.h`.
-- `lark_dsp` — Blackman-sinc resampler, room floor, speech chunking, synth, and voices.
-- `lark_pixel` — pure-Blood TrueType (`.ttf`) parser/anti-aliased rasterizer (`pkg/cache` LRU) + Dogica bitmap fallback, ISO/IEC 18004 QR golden vectors, `pkg/lz4` block compression, portrait sheet normalizer, headless `pkg/ui` layout contracts on VoCat (`360×360` round), and `Scene.input_with` touch routing.
-- `lark_db` & `lark_library` — `pkg/bsqlite` WAL database, stateful `pkg/verify` memory/versioning simulation, and FTS5 library tests.
-- `lark_onnx`, `lark_edge`, `lark_llm`, `lark_core`, `lark_http`, `lark_daemon`, `lark_cli` — pure-Blood `pkg/proto` + `pkg/blas` ONNX inference parity (Silero VAD v6.3 & Smart Turn v3.2), Whisper mel parity, real TCP v2 terminal server, system TrueType font discovery, SSE LLM streaming, router voice/intercom/UI/timer state machines, `pkg/http` `BoundServer` HTTP/SSE & pure-Blood `http.HtmlBuf` `/remote` UI tests (all 4 tabs, XSS escaping, CSRF + Fetch Metadata, PRG actions, revoke), CLI host env/systemd/SVG checks, and full end-to-end daemon tests.
+- `lark_dsp` — Blackman-sinc resampler, room floor, speech chunking, synth, and Phonon voices.
+- `lark_pixel` — pure-Blood WOFF/TTF parser & `fibrin` shaper (`adonm/blood-woff`, `pkg/cache` LRU), ISO/IEC 18004 QR golden vectors, `pkg/lz4` block compression, headless `pkg/ui` Braun/TE layout contracts & round-bezel (`360×360`) visual assertions on Departure Mono, and `Scene.input_with` touch routing.
+- `lark_db` & `lark_library` — `pkg/bsqlite` WAL v2 database (`stations` + household `meta`), stateful `pkg/verify` memory/versioning simulation, and FTS5 library tests.
+- `lark_onnx`, `lark_edge`, `lark_llm`, `lark_core`, `lark_http`, `lark_daemon`, `lark_cli` — pure-Blood `pkg/proto` + `pkg/blas` ONNX inference parity (Silero VAD v6.3 & Smart Turn v3.2), Whisper mel parity, real TCP v2 terminal server with ~12 Hz `AudioLevel` equalizer metering, bundled Departure Mono font loader, Open-Meteo weather parser, SSE LLM streaming, household/station router & UI state machines (4-item menu, Timers cancel, TimerAlert), `pkg/http` `BoundServer` HTTP/SSE & pure-Blood `http.HtmlBuf` `/remote` UI tests (all 4 tabs, XSS escaping, CSRF + Fetch Metadata, PRG actions, revoke), CLI host env/systemd/SVG checks, and full end-to-end daemon tests.
 
 Host C tests (`phase_c_host`) auto-detect a working ASan/UBSan C compiler via
 `resolve_asan_cc()` (`$CC`, `gcc`, `/home/linuxbrew/.linuxbrew/bin/gcc-16`,
@@ -24,8 +24,8 @@ manual dispatch, and the nightly schedule so firmware compile breaks never reach
 `main`. The unified Blood host ships from the checkout through `lark deploy`.
 
 [hk](https://hk.jdx.dev/) (`hk.pkl`) shifts fast, high-signal checks left onto
-`pre-commit` (`hk check`): `blood_check`, `proto` (`lark_proto` tests),
-`c_host` (auto-detected ASan/UBSan compiler), `shim_lint`, `shellcheck`,
+`pre-commit` (`hk check`): `blood_check`, `blood_lint`, `proto` (`lark_proto`
+tests), `c_host` (auto-detected ASan/UBSan compiler), `shim_lint`, `shellcheck`,
 `actionlint`, and `pkg/xml` diagram hygiene. `pre-push` runs the full
 `./scripts/check.sh` gate.
 
@@ -33,7 +33,7 @@ manual dispatch, and the nightly schedule so firmware compile breaks never reach
 
 | Area | Smallest meaningful check |
 | --- | --- |
-| any Blood crate | `cd blood && unset CC && blood load . && blood check && blood test` |
+| any Blood crate | `cd blood && unset CC && blood load . && blood check && blood lint crates/ && blood test` |
 | one Blood crate | `cd blood && unset CC && blood test --release crates/lark_pixel/` |
 | `/remote` UI & HTTP/SSE | `cd blood && unset CC && blood test --release crates/lark_http/` |
 | shell scripts | `bash -n scripts/*.sh scripts/lib/*.sh scripts/lark && shellcheck -x scripts/*.sh scripts/lib/*.sh scripts/lark` |
@@ -52,7 +52,7 @@ runs only those:
 - Base: explicit `ref`, else `LARK_FAST_BASE`, else the commit of the last
   green full gate (`.git/lark-check-green`, written by a bare
   `./scripts/check.sh`), else `origin/main`. The diff runs from the merge base.
-- `blood/**` → `phase_blood` (`blood load . && blood check && blood test` + native builds).
+- `blood/**` → `phase_blood` (`blood load . && blood check && blood lint` + tests + native builds).
 - `firmware/**` → `phase_c_host` (auto-detected ASan CC).
 - `docs/diagrams/**` → `phase_diagrams` (`lark check-diagrams`).
 - `scripts/**` → shell checks.
@@ -72,17 +72,20 @@ runs only those:
 
 ## CLI inspection
 
-- `lark status` prints health, model states, library packs, companions (with
-  primary users), and terminals.
-- `lark companions` lists registered companions; `lark terminals [list | attach
-  <id> <companion> | rm <id>]` lists, reattaches, or removes hardware terminals.
-- `lark owner <companion> <name>` sets a companion's primary user name;
-  `lark voice <companion> <voice>` and `lark volume <terminal> <0-100>` update
-  voice and volume.
+- `lark status` prints health, household voice/weather/Delta Chat bot, model
+  states, library packs, stations, and terminals.
+- `lark stations` lists registered stations; `lark rename <station> <name...>`
+  renames a station; `lark weather [location...]` inspects or updates household
+  weather; `lark pair` prints the household Delta Chat pairing link.
+- `lark terminals [list | attach <id> <station> | rm <id>]` lists, reattaches,
+  or removes hardware terminals.
+- `lark owner <station> <name>` sets a station's primary user name;
+  `lark voice <voice>` / `lark voice <station> <voice|default>` and
+  `lark volume <terminal> <0-100>` update voice and volume.
 - `lark intercom <target|all> <message>` sends a zero-LLM spoken intercom;
-  `lark say` / `lark ask` speak or query a companion directly.
-- `lark memory`, `lark timers`, `lark models`, and `lark library search`
-  inspect or update household state and offline FTS5 packs.
+  `lark say` / `lark ask` speak on a station or query the household assistant.
+- `lark notes` (`lark memory`), `lark timers`, `lark models`, and
+  `lark library search` inspect or update household state and offline FTS5 packs.
 - `lark ota inspect <firmware.bin>` and `lark ota verify <host> <board> <slot>
   <ver>` verify firmware images and OTA rollouts.
 - `lark tui` opens the interactive Blood terminal dashboard.

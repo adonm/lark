@@ -207,7 +207,7 @@ priv struct IntercomBody {
     text: str,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct VolumeBody {
     volume: u64,
 }
@@ -227,7 +227,7 @@ priv struct OwnerBody {
     owner_name: str,
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct ResetModelsBody {
     reset: bool,
 }

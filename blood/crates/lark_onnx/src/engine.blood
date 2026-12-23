@@ -485,7 +485,7 @@ pub fn compile_onnx_graph(
             let want_attr = if select_if_then { "then_branch" } else { "else_branch" }
             for j in 0u64..graph.nodes[i].attrs.len() {
                 if graph.nodes[i].attrs[j].name == want_attr && !graph.nodes[i].attrs[j].graphs.is_empty() {
-                    return compile_graph_direct(graph.nodes[i].attrs[j].graphs[0], graph.inputs.clone())?
+                    return compile_graph_direct(graph.nodes[i].attrs[j].graphs[0], graph.inputs)?
                 }
             }
             fail OnnxError.SessionFailed { message: "If node missing ${want_attr} subgraph" }

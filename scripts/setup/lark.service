@@ -1,5 +1,5 @@
 [Unit]
-Description=Lark (pure-Blood voice companions, terminals, speech, Delta Chat, remote controls)
+Description=Lark (pure-Blood household voice & screen instrument: stations, speech, Delta Chat, remote controls)
 Wants=network-online.target
 After=network-online.target
 

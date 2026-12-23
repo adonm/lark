@@ -1,0 +1,1105 @@
+/// Router voice pipeline: zero-LLM intercom, TTS playback, commit/fast-path, and follow-up.
+namespace lark_core
+
+// ---- Zero-LLM Intercom & Speech Playback ------------------------------------
+
+/// Zero-LLM Phonon-TTS intercom delivery: speaks `"<from_label> says: <message>"` on each
+/// recipient room station with `ChimeKind.Intercom` and `"From <from_label>"` caption.
+/// Excludes `req.from_station_id` on broadcast; includes all online rooms when `None`.
+pub fn Router.deliver_intercom(
+    r: Router,
+    req: IntercomRequest,
+    now_ms_opt: Option<i64> = .None,
+) -> IntercomResult needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let clean = lark_dsp.sanitize_speech(req.message)
+    let raw_target = req.target.trim()
+    let lower_target = std.text.lower(raw_target)
+    let is_all = lower_target == "all" || lower_target == "everyone" || lower_target == "all rooms"
+
+    if clean.is_empty() {
+        return IntercomResult {
+            count: 0u64,
+            stations: [],
+            terminals: [],
+            target_label: if is_all { "all rooms" } else { raw_target },
+            matched: is_all,
+        }
+    }
+
+    let from_label = req.from_label.trim()
+    let spoken = if from_label.is_empty() { clean.clone() } else { "${from_label} says: ${clean}" }
+    let caption = if from_label.is_empty() { "INTERCOM" } else { "FROM ${std.text.upper(from_label)}" }
+
+    let plan: Vec<(str, str, str, u32)> = []
+    let effects: Vec<UiEffect> = []
+    let target_label = if is_all { "all rooms" } else { raw_target.clone() }
+    let matched = true
+
+    Shared.with_mutex(r.state) { mut st =>
+        let online_sids: Vec<str> = []
+        st.terminals.for_each { _tid, t => online_sids.push(t.station_id.clone()) }
+
+        let target_tids: Vec<str> = []
+        if is_all {
+            let excl_opt: Option<str> = match req.from_station_id {
+                .Some(s) => .Some(std.text.lower(s)),
+                .None => .None,
+            }
+            st.terminals.for_each { tid, t =>
+                let skip = match excl_opt {
+                    .Some(ex) => std.text.lower(t.station_id) == ex,
+                    .None => false,
+                }
+                if !skip { target_tids.push(tid.clone()) }
+            }
+        } else {
+            let stations = (try st.db.list_stations()).ok() ?? []
+            let dest_opt = resolve_station_in_list(
+                stations.view_of(),
+                raw_target,
+                req.from_station_id,
+                online_sids.view_of(),
+            )
+            let .Some(dest) = dest_opt else {
+                matched = false
+                return
+            }
+            target_label = dest.name.clone()
+            let dest_id = std.text.lower(dest.id)
+            st.terminals.for_each { tid, t =>
+                if std.text.lower(t.station_id) == dest_id {
+                    target_tids.push(tid.clone())
+                }
+            }
+        }
+
+        let env = build_ui_env(st, now_ms)
+        for tid in target_tids {
+            let .Some(t) = st.terminals.remove(tid) else { continue }
+            if t.mode is .Recording { .. } {
+                st.terminals.insert(tid.clone(), move t)
+                continue
+            }
+            let voice_id = effective_voice_locked(mut st, t.station_id)
+            let sid = st.next_stream
+            st.next_stream += 1u32
+            let was_speaking = t.mode is .Speaking { .. }
+            transition_mode(
+                mut t,
+                TerminalMode.Speaking {
+                    stream_id: sid,
+                    audio: .Some(AudioKind.Intercom),
+                    caption: caption.clone(),
+                    active_turn: false,
+                },
+                "",
+                mut effects,
+            )
+            if !was_speaking {
+                effects.push(UiEffect.StopAudio { terminal_id: tid.clone() })
+            }
+            effects.push(UiEffect.Chime { terminal_id: tid.clone(), kind: lark_edge.ChimeKind.Intercom })
+            emit_render_home(mut st.db, mut t, LiveStatus.Speaking, .Some(caption.clone()), env, mut effects)
+
+            let _ = try st.db.append_message(lark_db.Message {
+                id: "intercom:${tid}:${now_ms}:${sid}",
+                station_id: t.station_id.clone(),
+                role: "user",
+                sender: if from_label.is_empty() { "Intercom" } else { from_label.clone() },
+                text: clean.clone(),
+                source: "intercom",
+                channel: "in_person",
+                card_title: "Intercom",
+                ts_ms: now_ms,
+            })
+            plan.push((tid.clone(), t.station_id.clone(), voice_id, sid))
+            st.terminals.insert(tid.clone(), move t)
+        }
+        if !plan.is_empty() {
+            effects.push(UiEffect.Notify)
+        }
+    }
+
+    if !matched {
+        return IntercomResult {
+            count: 0u64,
+            stations: [],
+            terminals: [],
+            target_label,
+            matched: false,
+        }
+    }
+
+    apply_ui_effects(r, effects)
+
+    let delivered_terms: Vec<str> = []
+    let delivered_stations: Vec<str> = []
+    let seen_stations: Set<str> = Set.new()
+    let edge_opt = share_edge(r)
+    defer {
+        if move edge_opt is .Some(e) {
+            lark_edge.Edge.release(move e)
+        }
+    }
+    for (tid, st_id, voice_id, sid) in plan {
+        if edge_opt is .Some(e) {
+            if (try e.speak_start(tid, sid, voice_id)).is_ok() {
+                let _ = try e.speak_chunk(tid, sid, spoken)
+                let _ = try e.speak_end(tid, sid)
+            }
+        }
+        delivered_terms.push(tid.clone())
+        if seen_stations.insert(st_id.clone()) {
+            delivered_stations.push(st_id.clone())
+        }
+    }
+
+    IntercomResult {
+        count: delivered_terms.len(),
+        stations: delivered_stations,
+        terminals: delivered_terms,
+        target_label,
+        matched: true,
+    }
+}
+
+/// Broadcasts an announcement to all online rooms using `deliver_intercom`.
+pub fn Router.broadcast(
+    r: Router,
+    text: str,
+    now_ms_opt: Option<i64> = .None,
+) -> IntercomResult needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    r.deliver_intercom(IntercomRequest {
+        from_label: "",
+        from_station_id: .None,
+        target: "all",
+        message: text.clone(),
+    }, now_ms_opt)
+}
+
+priv fn speak_phrase_inner(
+    r: Router,
+    terminal_id: str,
+    text: str,
+    now_ms_opt: Option<i64>,
+    follow_up_eligible: bool,
+    expected_gen: Option<u64>,
+) -> Option<u32> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let clean = lark_dsp.sanitize_speech(text)
+    if clean.is_empty() { return .None }
+    let caption = truncate_chars(clean, 120u64)
+    let effects: Vec<UiEffect> = []
+    let plan: Option<(str, u32)> = Shared.with_mutex(r.state) { mut st =>
+        let .Some(t) = st.terminals.remove(terminal_id) else { return .None }
+        if expected_gen is .Some(g) && t.listen_gen != g {
+            st.terminals.insert(terminal_id.clone(), move t)
+            return .None
+        }
+        let voice_id = effective_voice_locked(mut st, t.station_id)
+        let sid = st.next_stream
+        st.next_stream += 1u32
+        transition_mode(
+            mut t,
+            TerminalMode.Speaking {
+                stream_id: sid,
+                audio: .None,
+                caption: caption.clone(),
+                active_turn: false,
+                follow_up_eligible,
+            },
+            "",
+            mut effects,
+        )
+        let env = build_ui_env(st, now_ms)
+        emit_render_home(mut st.db, mut t, LiveStatus.Speaking, .Some(caption), env, mut effects)
+        st.terminals.insert(terminal_id.clone(), move t)
+        effects.push(UiEffect.Notify)
+        .Some((voice_id, sid))
+    }
+    apply_ui_effects(r, effects)
+    let .Some((voice_id, sid)) = plan else { return .None }
+    let edge_opt = share_edge(r)
+    defer {
+        if move edge_opt is .Some(e) {
+            lark_edge.Edge.release(move e)
+        }
+    }
+    if edge_opt is .Some(e) {
+        if (try e.speak_start(terminal_id, sid, voice_id)).is_ok() {
+            let _ = try e.speak_chunk(terminal_id, sid, clean)
+            let _ = try e.speak_end(terminal_id, sid)
+        }
+    }
+    .Some(sid)
+}
+
+/// Speaks a phrase directly on `terminal_id` in its station's effective Phonon voice.
+pub fn Router.speak_phrase(
+    r: Router,
+    terminal_id: str,
+    text: str,
+    now_ms_opt: Option<i64> = .None,
+) -> Option<u32> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    speak_phrase_inner(r, terminal_id, text, now_ms_opt, false, .None)
+}
+
+/// Speaks `text` immediately on `station_id`'s online terminal (`false` if offline).
+pub fn Router.say_now(
+    r: Router,
+    station_id: str,
+    text: str,
+    now_ms_opt: Option<i64> = .None,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let .Some(tid) = r.terminal_for_station(station_id) else { return false }
+    r.speak_phrase(tid, text, now_ms_opt).is_some()
+}
+
+// ---- Voice Commit, Instrument Confirm, Follow-Up Guard & Fast-path ----------
+
+priv fn normalize_phrase_for_match(raw: str) -> str {
+    let trimmed = std.text.lower(raw.trim())
+    let end = trimmed.len()
+    while end > 0u64 {
+        let b = trimmed.byte(end - 1u64)
+        if b == '.' || b == '!' || b == '?' || b == ',' || b == ';' || b == ':' || b == '"' || b == '\'' || b == ' ' || b == '\t' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    let start: u64 = 0u64
+    while start < end {
+        let b = trimmed.byte(start)
+        if b == '"' || b == '\'' || b == ' ' || b == '\t' {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    let s: view str = trimmed[start..end]
+    s.to_owned()
+}
+
+priv fn ends_with_word_phrase(hay: str, phrase: str) -> bool {
+    if !hay.ends_with(phrase) { return false }
+    if hay.len() == phrase.len() { return true }
+    let prev = hay.byte(hay.len() - phrase.len() - 1u64)
+    prev == ' ' || prev == ',' || prev == '.' || prev == '!' || prev == '?' || prev == '-'
+}
+
+priv fn starts_with_word_phrase(hay: str, phrase: str) -> bool {
+    if !hay.starts_with(phrase) { return false }
+    if hay.len() == phrase.len() { return true }
+    let next = hay.byte(phrase.len())
+    next == ' ' || next == ',' || next == '.' || next == '!' || next == '?' || next == '-'
+}
+
+/// Returns `true` when the reply explicitly closes the conversation (`[done]` or goodbye),
+/// suppressing follow-up auto-listen.
+pub fn is_closing_reply(raw_reply: str, spoken: str) -> bool {
+    if std.text.lower(raw_reply).contains("[done]") {
+        return true
+    }
+    let norm = normalize_phrase_for_match(spoken)
+    if norm.is_empty() { return true }
+    let closers: [str; 13] = [
+        "goodnight", "good night", "sweet dreams", "sleep tight", "night night",
+        "goodbye", "good bye", "bye bye", "bye", "see you later",
+        "talk later", "talk soon", "have a good night",
+    ]
+    for p in closers {
+        if ends_with_word_phrase(norm, p) || starts_with_word_phrase(norm, p) {
+            return true
+        }
+    }
+    false
+}
+
+/// Strips leading `[confirm]` instrument-action marker (returns `.Some(summary)` if present).
+pub fn parse_confirm_reply(raw_reply: str) -> Option<str> {
+    let trimmed = raw_reply.trim()
+    let low = std.text.lower(trimmed)
+    if !low.starts_with("[confirm]") { return .None }
+    let rest_v: view str = trimmed[9u64..trimmed.len()]
+    let rest = rest_v.to_owned().trim()
+    .Some(if rest.is_empty() { "Done." } else { rest })
+}
+
+/// Returns `true` when a hands-free follow-up utterance is a short dismissal
+/// that should silently return to Idle without invoking the LLM.
+pub fn is_follow_up_closer(transcript: str) -> bool {
+    let norm = normalize_phrase_for_match(transcript)
+    match norm {
+        "never mind" | "nevermind" | "that's all" | "thats all"
+        | "nothing" | "cancel" | "no thanks" | "no thank you"
+        | "all good" | "all done" | "i'm good" | "im good"
+        | "i'm done" | "im done" | "thanks" | "thank you"
+        | "okay thanks" | "ok thanks" => true,
+        _ => false,
+    }
+}
+
+priv struct ConfirmCardSpec {
+    title: str,
+    heading: str,
+    body: str,
+    progress: Option<u8> = .None,
+    duration_s: f64 = 3.5,
+}
+
+priv fn confirm_action_card(
+    r: Router,
+    terminal_id: str,
+    card: ConfirmCardSpec,
+    now_ms: i64,
+) {
+    let screen = lark_edge.ScreenSpec.CustomCard {
+        params: lark_pixel.CustomCardParams {
+            title: card.title.clone(),
+            heading: card.heading.clone(),
+            body: card.body.clone(),
+            accent: lark_pixel.CardAccent.Mint,
+            progress: card.progress,
+        },
+    }
+    let effects: Vec<UiEffect> = []
+    let screen_slot: Option<lark_edge.ScreenSpec> = .Some(move screen)
+    Shared.with_mutex(r.state) { mut st =>
+        if st.terminals.remove(terminal_id) is .Some(t) {
+            transition_mode(mut t, TerminalMode.Custom { title: card.title.clone() }, "", mut effects)
+            t.custom_expires_ms = .Some(now_ms + round_f64_i64(card.duration_s * 1000.0))
+            effects.push(UiEffect.Chime { terminal_id: terminal_id.clone(), kind: lark_edge.ChimeKind.Tap })
+            if move (std.mem.replace(mut screen_slot, .None)) is .Some(sc) {
+                effects.push(UiEffect.Render { terminal_id: terminal_id.clone(), screen: move sc })
+            }
+            st.terminals.insert(terminal_id.clone(), move t)
+            effects.push(UiEffect.Notify)
+        }
+    }
+    apply_ui_effects(r, effects)
+}
+
+/// Handles a committed speech transcript from `terminal_id`:
+/// 1) 1-tap Intercom recording target -> `deliver_intercom` + crisp chime/card confirmation (zero LLM).
+/// 2) Unambiguous local fast-path (time, date, weather, volume, timers, sleep, wake, stop, intercom) -> zero LLM.
+/// 3) Conversational utterance -> shared household `Brain.run_turn` with live tool phase + `[confirm]` card or terse TTS.
+pub fn Router.on_commit(
+    r: Router,
+    terminal_id: str,
+    transcript_raw: str,
+    now_ms_opt: Option<i64> = .None,
+    follow_up: bool = false,
+) -> Option<str>
+    needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let transcript = transcript_raw.trim()
+
+    let prep: Option<(lark_db.Station, Option<str>, bool, bool, Vec<str>, Vec<lark_db.Station>, Vec<str>, u8, Option<i32>, Option<str>, Option<WeatherSnapshot>)> =
+        Shared.with_mutex(r.state) { mut st =>
+            if st.closed { return .None }
+            let .Some(t) = st.terminals.remove(terminal_id) else { return .None }
+            let busy = (t.mode is .Thinking { .. }) || (t.mode is .Speaking { active_turn: true, .. })
+            if busy {
+                st.terminals.insert(terminal_id.clone(), move t)
+                return .None
+            }
+            t.spec_seq += 1u64
+            let (ic_target, mode_follow_up): (Option<str>, bool) = match t.mode {
+                .Recording { intercom_target, follow_up: fu } => (intercom_target.clone(), fu),
+                _ => (.None, false),
+            }
+            let eff_follow_up = follow_up || mode_follow_up
+            let armed_reply = match t.reply {
+                .Some(rep) => now_ms <= rep.armed_until,
+                .None => false,
+            }
+            let prev_bright = t.previous_brightness
+            let st_opt = (try st.db.get_station(t.station_id)).ok() ?? .None
+            st.terminals.insert(terminal_id.clone(), move t)
+            let .Some(station) = st_opt else { return .None }
+            let all_stations = (try st.db.list_stations()).ok() ?? []
+            let known = known_intercom_targets(all_stations.view_of())
+            let online_sids: Vec<str> = []
+            st.terminals.for_each { _k, term => online_sids.push(term.station_id.clone()) }
+            .Some((station, ic_target, eff_follow_up, armed_reply, known, all_stations, online_sids, prev_bright, st.tz_offset_secs, st.tz_name.clone(), st.weather.clone()))
+        }
+    let .Some((station, ic_target, eff_follow_up, armed_reply, known, all_stations, online_sids, prev_bright, tz_off, tz_name, wx_opt)) = prep else {
+        return .None
+    }
+
+    let is_silent = transcript.is_empty()
+        || std.text.lower(transcript) == "[silent]"
+        || (eff_follow_up && is_follow_up_closer(transcript))
+
+    // Entry 1: 1-tap Screen Intercom.
+    if ic_target is .Some(target) {
+        let effects: Vec<UiEffect> = []
+        Shared.with_mutex(r.state) { mut st =>
+            if st.terminals.remove(terminal_id) is .Some(t) {
+                transition_mode(mut t, TerminalMode.Idle, "rec_ended", mut effects)
+                if is_silent {
+                    let env = build_ui_env(st, now_ms)
+                    emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+                }
+                st.terminals.insert(terminal_id.clone(), move t)
+                effects.push(UiEffect.Notify)
+            }
+        }
+        apply_ui_effects(r, effects)
+        if is_silent { return .None }
+        let conf = finish_intercom_turn(r, terminal_id, station, target, transcript, now_ms)
+        return .Some(conf)
+    }
+
+    if is_silent {
+        let effects: Vec<UiEffect> = []
+        Shared.with_mutex(r.state) { mut st =>
+            if st.terminals.remove(terminal_id) is .Some(t) {
+                transition_mode(mut t, TerminalMode.Idle, "rec_ended", mut effects)
+                let env = build_ui_env(st, now_ms)
+                emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+                st.terminals.insert(terminal_id.clone(), move t)
+                effects.push(UiEffect.Notify)
+            }
+        }
+        apply_ui_effects(r, effects)
+        return .None
+    }
+
+    // Entry 2: Zero-LLM local fast-path when not replying to an armed Delta Chat message.
+    if !armed_reply {
+        let fast = match_fast_path(transcript, known.view_of())
+        if fast is .Some(.Intercom { target, message }) && target != "all" {
+            let resolved = resolve_station_in_list(
+                all_stations.view_of(),
+                target,
+                .Some(station.id.clone()),
+                online_sids.view_of(),
+            )
+            fast = match resolved {
+                .Some(dest) if std.text.lower(dest.id) != std.text.lower(station.id) => {
+                    .Some(FastPathCommand.Intercom { target: dest.id, message: message.clone() })
+                }
+                _ => .None,
+            }
+        }
+        if fast is .Some(cmd) {
+            let effects: Vec<UiEffect> = []
+            let was_speaking = Shared.with_mutex(r.state) { mut st =>
+                let .Some(t) = st.terminals.remove(terminal_id) else { return false }
+                let sp = t.mode is .Speaking { .. }
+                transition_mode(mut t, TerminalMode.Idle, "rec_ended", mut effects)
+                st.terminals.insert(terminal_id.clone(), move t)
+                effects.push(UiEffect.Notify)
+                sp
+            }
+            apply_ui_effects(r, effects)
+
+            match cmd {
+                .Intercom { target, message } => {
+                    let conf = finish_intercom_turn(r, terminal_id, station, target, message, now_ms)
+                    return .Some(conf)
+                }
+                .Sleep => {
+                    apply_ui_effects(r, [
+                        UiEffect.Chime { terminal_id: terminal_id.clone(), kind: lark_edge.ChimeKind.Cancel },
+                        UiEffect.Power { terminal_id: terminal_id.clone(), level: 0u8 },
+                        UiEffect.Notify,
+                    ])
+                    return .None
+                }
+                .Stop => {
+                    let stop_effects: Vec<UiEffect> = []
+                    if !was_speaking {
+                        stop_effects.push(UiEffect.StopAudio { terminal_id: terminal_id.clone() })
+                    }
+                    Shared.with_mutex(r.state) { mut st =>
+                        if st.terminals.remove(terminal_id) is .Some(t) {
+                            let env = build_ui_env(st, now_ms)
+                            emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut stop_effects)
+                            st.terminals.insert(terminal_id.clone(), move t)
+                        }
+                    }
+                    stop_effects.push(UiEffect.Notify)
+                    apply_ui_effects(r, stop_effects)
+                    return .None
+                }
+                .VolumeDelta { delta } => {
+                    let cur = Shared.with_mutex(r.state) { mut st =>
+                        (try st.db.get_terminal_volume(terminal_id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME
+                    }
+                    let next_v = if cur + delta < 0i64 { 0i64 } else if cur + delta > 100i64 { 100i64 } else { cur + delta }
+                    r.set_volume(terminal_id, next_v)
+                    let msg = "Volume ${next_v}%."
+                    confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "VOLUME", heading: "${next_v}%", body: station.name, progress: .Some(next_v.to_u8()), duration_s: 4.0 }, now_ms)
+                    return .Some(msg)
+                }
+                .VolumeSet { level } => {
+                    let clamped = if level < 0i64 { 0i64 } else if level > 100i64 { 100i64 } else { level }
+                    r.set_volume(terminal_id, clamped)
+                    let msg = "Volume ${clamped}%."
+                    confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "VOLUME", heading: "${clamped}%", body: station.name, progress: .Some(clamped.to_u8()), duration_s: 4.0 }, now_ms)
+                    return .Some(msg)
+                }
+                .Wake => {
+                    let lvl = if prev_bright > 0u8 { prev_bright } else { DEFAULT_BRIGHTNESS }
+                    let wake_effects: Vec<UiEffect> = [
+                        UiEffect.Power { terminal_id: terminal_id.clone(), level: lvl },
+                        UiEffect.Chime { terminal_id: terminal_id.clone(), kind: lark_edge.ChimeKind.Tap },
+                    ]
+                    Shared.with_mutex(r.state) { mut st =>
+                        if st.terminals.remove(terminal_id) is .Some(t) {
+                            let env = build_ui_env(st, now_ms)
+                            emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut wake_effects)
+                            st.terminals.insert(terminal_id.clone(), move t)
+                        }
+                    }
+                    wake_effects.push(UiEffect.Notify)
+                    apply_ui_effects(r, wake_effects)
+                    return .Some("Awake.")
+                }
+                _ => {
+                    let reply_text = match cmd {
+                        .Time => format_spoken_time(now_ms, tz_off, tz_name),
+                        .Date => format_spoken_date(now_ms, tz_off, tz_name),
+                        .Weather => match wx_opt {
+                            .Some(wx) => wx.to_spoken(),
+                            .None => "Weather is updating.",
+                        },
+                        .Timers => {
+                            let timers = Shared.with_mutex(r.state) { mut st =>
+                                sorted_active_timer_list(mut st.db, .None)
+                            }
+                            if timers.is_empty() {
+                                "No active timers."
+                            } else {
+                                let (lbl, fire_ms) = timers[0u64]
+                                let name = if lbl.is_empty() { "Timer" } else { "${lbl} timer" }
+                                let extra = if timers.len() > 1u64 { " Plus ${timers.len() - 1u64} more." } else { "" }
+                                "${name}: ${format_remaining(fire_ms - now_ms, 0i64)} left.${extra}"
+                            }
+                        }
+                        _ => "",
+                    }
+                    let _ = r.speak_phrase(terminal_id, reply_text, .Some(now_ms))
+                    let sender = if station.owner_name.trim().is_empty() { station.name.clone() } else { station.owner_name.trim() }
+                    Shared.with_mutex(r.state) { mut st =>
+                        let _ = try st.db.append_message(lark_db.Message {
+                            id: "turn:${terminal_id}:${now_ms}:user",
+                            station_id: station.id.clone(),
+                            role: "user",
+                            sender,
+                            text: transcript.clone(),
+                            source: "voice",
+                            channel: "in_person",
+                            ts_ms: now_ms,
+                        })
+                        let _ = try st.db.append_message(lark_db.Message {
+                            id: "turn:${terminal_id}:${now_ms + 1i64}:reply",
+                            station_id: station.id.clone(),
+                            role: "assistant",
+                            sender: "Lark",
+                            text: reply_text.clone(),
+                            source: "voice",
+                            channel: "in_person",
+                            ts_ms: now_ms + 1i64,
+                        })
+                    }
+                    return .Some(reply_text)
+                }
+            }
+        }
+    }
+
+    // Entry 3: Shared household LLM turn via Brain.
+    let prompt = Shared.with_mutex(r.state) { mut st =>
+        let reply_to: Option<str> = match st.terminals.get_view(terminal_id) {
+            .Some(t) => match t.reply {
+                .Some(rep) if now_ms <= rep.armed_until => .Some(rep.contact.clone()),
+                _ => .None,
+            },
+            .None => .None,
+        }
+        format_turn_prompt(
+            mut st.db,
+            TurnPromptInput { text: transcript.clone(), station: .Some(station.clone()), reply_to },
+            st.terminals.get_view(terminal_id),
+            st.weather.clone(),
+            now_ms,
+            st.tz_offset_secs,
+            st.tz_name,
+        )
+    }
+
+    let think_effects: Vec<UiEffect> = []
+    let turn_gen_opt: Option<u64> = Shared.with_mutex(r.state) { mut st =>
+        let .Some(t) = st.terminals.remove(terminal_id) else { return .None }
+        transition_mode(mut t, TerminalMode.Thinking { stream_id: .None }, "rec_ended", mut think_effects)
+        t.work_phase = "THINKING"
+        let my_gen = t.listen_gen
+        let env = build_ui_env(st, now_ms)
+        emit_render_home(mut st.db, mut t, LiveStatus.Thinking, .None, env, mut think_effects)
+        think_effects.push(UiEffect.Chime { terminal_id: terminal_id.clone(), kind: lark_edge.ChimeKind.Think })
+        st.terminals.insert(terminal_id.clone(), move t)
+        think_effects.push(UiEffect.Notify)
+        .Some(my_gen)
+    }
+    apply_ui_effects(r, think_effects)
+    let .Some(turn_gen) = turn_gen_opt else { return .None }
+
+    let reply_res = try r.run_brain_prompt(station.id, prompt, .Some(now_ms))
+    let full = match reply_res {
+        .Ok(txt) => txt,
+        .Err(_) => "",
+    }
+
+    let (still_active, has_pending_custom) = Shared.with_mutex(r.state) { mut st =>
+        match st.terminals.get_view(terminal_id) {
+            .Some(t) => (t.listen_gen == turn_gen, t.has_pending_custom),
+            .None => (false, false),
+        }
+    }
+    if !still_active {
+        return .None
+    }
+
+    let sender = if station.owner_name.trim().is_empty() { station.name.clone() } else { station.owner_name.trim() }
+
+    // Instrument-first silent utility confirmation (`[confirm] ...`): chime + brief card, no chatter.
+    if parse_confirm_reply(full) is .Some(conf_text) {
+        Shared.with_mutex(r.state) { mut st =>
+            let _ = try st.db.append_message(lark_db.Message {
+                id: "turn:${terminal_id}:${now_ms}:user",
+                station_id: station.id.clone(),
+                role: "user",
+                sender,
+                text: transcript.clone(),
+                source: "voice",
+                channel: "in_person",
+                ts_ms: now_ms,
+            })
+            let _ = try st.db.append_message(lark_db.Message {
+                id: "turn:${terminal_id}:${now_ms + 1i64}:reply",
+                station_id: station.id.clone(),
+                role: "assistant",
+                sender: "Lark",
+                text: conf_text.clone(),
+                source: "voice",
+                channel: "in_person",
+                ts_ms: now_ms + 1i64,
+            })
+        }
+        if !has_pending_custom {
+            confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "CONFIRMED", heading: truncate_chars(conf_text, 48u64), body: "", duration_s: 5.0 }, now_ms)
+        } else {
+            apply_ui_effects(r, [UiEffect.Chime { terminal_id: terminal_id.clone(), kind: lark_edge.ChimeKind.Tap }, UiEffect.Notify])
+        }
+        return .Some(conf_text)
+    }
+
+    let spoken = lark_dsp.sanitize_speech(full)
+    let is_explicit_silent = std.text.lower(full).contains("[silent]")
+    let final_spoken = if spoken.is_empty() && !is_explicit_silent {
+        if eff_follow_up { "" } else { NOT_CAUGHT_LINE }
+    } else {
+        spoken
+    }
+    let final_text = if final_spoken == NOT_CAUGHT_LINE && full.is_empty() {
+        NOT_CAUGHT_LINE
+    } else {
+        full.clone()
+    }
+    Shared.with_mutex(r.state) { mut st =>
+        let _ = try st.db.append_message(lark_db.Message {
+            id: "turn:${terminal_id}:${now_ms}:user",
+            station_id: station.id.clone(),
+            role: "user",
+            sender,
+            text: transcript.clone(),
+            source: "voice",
+            channel: "in_person",
+            ts_ms: now_ms,
+        })
+        if !final_spoken.is_empty() {
+            let _ = try st.db.append_message(lark_db.Message {
+                id: "turn:${terminal_id}:${now_ms + 1i64}:reply",
+                station_id: station.id.clone(),
+                role: "assistant",
+                sender: "Lark",
+                text: final_text.clone(),
+                source: "voice",
+                channel: "in_person",
+                ts_ms: now_ms + 1i64,
+            })
+        }
+    }
+    if final_spoken.is_empty() {
+        let idle_effects: Vec<UiEffect> = []
+        Shared.with_mutex(r.state) { mut st =>
+            if st.terminals.remove(terminal_id) is .Some(t) {
+                if t.listen_gen == turn_gen {
+                    transition_mode(mut t, TerminalMode.Idle, "turn_complete", mut idle_effects)
+                    let env = build_ui_env(st, now_ms)
+                    emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut idle_effects)
+                    idle_effects.push(UiEffect.Notify)
+                }
+                st.terminals.insert(terminal_id.clone(), move t)
+            }
+        }
+        apply_ui_effects(r, idle_effects)
+        return .None
+    }
+    let follow_up_eligible = final_spoken != NOT_CAUGHT_LINE
+        && !has_pending_custom
+        && !is_closing_reply(full, final_spoken)
+    let _ = speak_phrase_inner(r, terminal_id, final_spoken, .Some(now_ms), follow_up_eligible, .Some(turn_gen))
+    .Some(final_text)
+}
+
+priv fn finish_intercom_turn(
+    r: Router,
+    terminal_id: str,
+    station: lark_db.Station,
+    target: str,
+    message: str,
+    now_ms: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let own = station.owner_name.trim()
+    let from_label = if !own.is_empty() { own.clone() } else { station.name.clone() }
+    let res = r.deliver_intercom(IntercomRequest {
+        from_label,
+        from_station_id: .Some(station.id.clone()),
+        target: target.clone(),
+        message: message.clone(),
+    }, .Some(now_ms))
+    let label = if target == "all" { "all rooms" } else { res.target_label.clone() }
+    let confirmation = intercom_confirmation(target, res.target_label, res.count)
+    if res.count > 0u64 {
+        confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "INTERCOM", heading: "SENT", body: label.clone(), duration_s: 4.0 }, now_ms)
+    } else {
+        let _ = r.speak_phrase(terminal_id, confirmation, .Some(now_ms))
+    }
+    let sender = if !own.is_empty() { own } else { station.name.clone() }
+    Shared.with_mutex(r.state) { mut st =>
+        let _ = try st.db.append_message(lark_db.Message {
+            id: "turn:${terminal_id}:${now_ms}:user",
+            station_id: station.id.clone(),
+            role: "user",
+            sender,
+            text: "[Intercom to ${label}] ${message}",
+            source: "intercom",
+            channel: "in_person",
+            card_title: "Intercom",
+            ts_ms: now_ms,
+        })
+        let _ = try st.db.append_message(lark_db.Message {
+            id: "turn:${terminal_id}:${now_ms + 1i64}:reply",
+            station_id: station.id.clone(),
+            role: "assistant",
+            sender: "Lark",
+            text: confirmation.clone(),
+            source: "intercom",
+            channel: "in_person",
+            card_title: "Intercom",
+            ts_ms: now_ms + 1i64,
+        })
+    }
+    confirmation
+}
+
+/// Handles `playback.done` from `Edge`, settling Speaking back to Idle, arming reply windows,
+/// and returning `Some(expected_listen_gen)` when guarded hands-free follow-up should open.
+pub fn Router.on_playback_done_sched(
+    r: Router,
+    terminal_id: str,
+    stream_id: u32,
+    aborted: bool,
+    now_ms_opt: Option<i64> = .None,
+) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let effects: Vec<UiEffect> = []
+    let sched_gen: Option<u64> = Shared.with_mutex(r.state) { mut st =>
+        let .Some(t) = st.terminals.remove(terminal_id) else { return .None }
+        if aborted && (t.mode is .Thinking { stream_id: .Some(sid) }) && sid == stream_id {
+            t.reply = .None
+            transition_mode(mut t, TerminalMode.Idle, "playback_done", mut effects)
+            let env = build_ui_env(st, now_ms)
+            emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+            st.terminals.insert(terminal_id.clone(), move t)
+            effects.push(UiEffect.Notify)
+            return .None
+        }
+        let .Speaking { stream_id: cur_sid, active_turn, follow_up_eligible, .. } = t.mode else {
+            st.terminals.insert(terminal_id.clone(), move t)
+            return .None
+        }
+        if cur_sid != stream_id {
+            st.terminals.insert(terminal_id.clone(), move t)
+            return .None
+        }
+        if aborted {
+            t.reply = .None
+            transition_mode(mut t, TerminalMode.Idle, "playback_done", mut effects)
+            let env = build_ui_env(st, now_ms)
+            emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+            st.terminals.insert(terminal_id.clone(), move t)
+            effects.push(UiEffect.Notify)
+            return .None
+        }
+        let prev_reply = std.mem.replace(mut t.reply, .None)
+        if move prev_reply is .Some(rep) {
+            if rep.announce_stream_id is .Some(asid) && asid == stream_id {
+                t.reply = .Some(ReplyContext {
+                    account_id: rep.account_id,
+                    chat_id: rep.chat_id,
+                    contact: rep.contact,
+                    peer: rep.peer,
+                    armed_until: now_ms + REPLY_CONTEXT_MS,
+                    announce_stream_id: .None,
+                })
+            } else if rep.announce_stream_id.is_none() && now_ms > rep.armed_until {
+                t.reply = .None
+            } else {
+                t.reply = .Some(move rep)
+            }
+        }
+        if active_turn {
+            transition_mode(mut t, TerminalMode.Thinking { stream_id: .None }, "playback_done", mut effects)
+            st.terminals.insert(terminal_id.clone(), move t)
+            effects.push(UiEffect.Notify)
+            return .None
+        }
+        transition_mode(mut t, TerminalMode.Idle, "playback_done", mut effects)
+        let is_muted = match t.sensors {
+            .Some(s) => s.muted,
+            .None => false,
+        }
+        let auto_on = get_auto_listen_db(mut st.db, t.station_id)
+        let next_follow: Option<u64> = if follow_up_eligible
+            && auto_on
+            && !is_muted
+            && t.reply.is_none()
+            && t.follow_up_streak < MAX_FOLLOW_UP_TURNS {
+            .Some(t.listen_gen)
+        } else {
+            .None
+        }
+        let env = build_ui_env(st, now_ms)
+        emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+        st.terminals.insert(terminal_id.clone(), move t)
+        effects.push(UiEffect.Notify)
+        next_follow
+    }
+    apply_ui_effects(r, effects)
+    sched_gen
+}
+
+/// Handles `playback.done` from `Edge`, settling Speaking back to Idle and arming reply windows.
+pub fn Router.on_playback_done(
+    r: Router,
+    terminal_id: str,
+    stream_id: u32,
+    aborted: bool,
+    now_ms_opt: Option<i64> = .None,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = r.on_playback_done_sched(terminal_id, stream_id, aborted, now_ms_opt)
+}
+
+/// Opens guarded hands-free follow-up listening after the acoustic settle delay ONLY if
+/// the terminal is still untouched (`listen_gen == expected_gen`), Idle, unmuted, enabled,
+/// and below `MAX_FOLLOW_UP_TURNS`.
+pub fn Router.try_begin_follow_up(
+    r: Router,
+    terminal_id: str,
+    expected_gen: u64,
+    now_ms_opt: Option<i64> = .None,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let effects: Vec<UiEffect> = []
+    let started = Shared.with_mutex(r.state) { mut st =>
+        if st.closed { return false }
+        let .Some(t) = st.terminals.remove(terminal_id) else { return false }
+        let is_muted = match t.sensors {
+            .Some(s) => s.muted,
+            .None => false,
+        }
+        let ok = t.listen_gen == expected_gen
+            && (t.mode is .Idle)
+            && !is_muted
+            && t.reply.is_none()
+            && t.follow_up_streak < MAX_FOLLOW_UP_TURNS
+            && get_auto_listen_db(mut st.db, t.station_id)
+        if !ok {
+            st.terminals.insert(terminal_id.clone(), move t)
+            return false
+        }
+        t.follow_up_streak += 1u32
+        transition_mode(mut t, TerminalMode.Recording { intercom_target: .None, follow_up: true }, "follow_up", mut effects)
+        let env = build_ui_env(st, now_ms)
+        emit_render_home(mut st.db, mut t, LiveStatus.Recording, .Some("LISTENING"), env, mut effects)
+        if t.capabilities.led {
+            t.follow_up_led_active = true
+            effects.push(UiEffect.Led {
+                terminal_id: terminal_id.clone(),
+                cmd: lark_edge.LedCommand {
+                    mode: lark_edge.LedMode.Pulse,
+                    r: 255u8,
+                    g: 90u8,
+                    b: 31u8,
+                    period_ms: 1400u16,
+                },
+            })
+        }
+        effects.push(UiEffect.StartRec {
+            terminal_id: terminal_id.clone(),
+            follow_up: true,
+            tap_chime: false,
+            listen_gen: t.listen_gen,
+        })
+        effects.push(UiEffect.Notify)
+        st.terminals.insert(terminal_id.clone(), move t)
+        true
+    }
+    if started {
+        apply_ui_effects(r, effects)
+    }
+    started
+}
+
+/// Options for `Router.on_not_caught`.
+@derive(Copy, Eq, Show)
+pub struct NotCaughtOptions {
+    pub had_speech: bool = true,
+    pub follow_up: bool = false,
+}
+
+/// Handles `not_caught` from `Edge`: returns to Idle cleanly.
+pub fn Router.on_not_caught(
+    r: Router,
+    terminal_id: str,
+    now_ms_opt: Option<i64> = .None,
+    opts: NotCaughtOptions = NotCaughtOptions {},
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let should_speak = !opts.follow_up && opts.had_speech
+    let effects: Vec<UiEffect> = []
+    Shared.with_mutex(r.state) { mut st =>
+        if st.terminals.remove(terminal_id) is .Some(t) {
+            transition_mode(mut t, TerminalMode.Idle, "rec_ended", mut effects)
+            if !should_speak {
+                let env = build_ui_env(st, now_ms)
+                emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+            }
+            st.terminals.insert(terminal_id.clone(), move t)
+            effects.push(UiEffect.Notify)
+        }
+    }
+    apply_ui_effects(r, effects)
+    if should_speak {
+        let _ = r.speak_phrase(terminal_id, NOT_CAUGHT_LINE, .Some(now_ms))
+    }
+}
+
+/// Handles fast (non-blocking) `EdgeEvent`s immediately on the event pump and returns
+/// any follow-up async tasks (chime-delayed `StartRec` or follow-up auto-listen).
+pub fn Router.handle_fast_edge_event(
+    r: Router,
+    event: lark_edge.EdgeEvent,
+) -> FastEventWork needs { std.sys.Fs, std.sys.Clock } {
+    match event {
+        .Connected { info } => {
+            r.on_terminal_connected(info)
+            FastEventWork {}
+        }
+        .Disconnected { terminal_id, .. } => {
+            r.on_terminal_disconnected(terminal_id)
+            FastEventWork {}
+        }
+        .Telemetry { terminal_id, telemetry } => {
+            r.on_telemetry(terminal_id, telemetry)
+            FastEventWork {}
+        }
+        .Sensors { terminal_id, sensors } => {
+            r.on_sensors(terminal_id, sensors)
+            FastEventWork {}
+        }
+        .AudioLevel { terminal_id, speaking, bars } => {
+            r.on_audio_level(terminal_id, speaking, bars)
+            FastEventWork {}
+        }
+        .Tap { terminal_id, action, arg, .. } => {
+            let now_ms = wall_now_ms()
+            let effects: Vec<UiEffect> = []
+            Shared.with_mutex(r.state) { mut st =>
+                let .Some(t) = st.terminals.remove(terminal_id) else { return }
+                let env = build_ui_env(st, now_ms)
+                handle_pointer(mut st.db, mut t, action, arg, env, mut effects)
+                st.terminals.insert(terminal_id.clone(), move t)
+            }
+            let delayed_recs = apply_ui_effects_detailed(r, effects, true)
+            FastEventWork { delayed_recs, follow_up: .None }
+        }
+        .Input { terminal_id, kind, id, value } => {
+            let now_ms = wall_now_ms()
+            let effects: Vec<UiEffect> = []
+            Shared.with_mutex(r.state) { mut st =>
+                let .Some(t) = st.terminals.remove(terminal_id) else { return }
+                let env = build_ui_env(st, now_ms)
+                handle_terminal_input(mut st.db, mut t, kind, id, value, env, mut effects)
+                st.terminals.insert(terminal_id.clone(), move t)
+            }
+            let delayed_recs = apply_ui_effects_detailed(r, effects, true)
+            FastEventWork { delayed_recs, follow_up: .None }
+        }
+        .PlaybackDone { terminal_id, stream_id, aborted } => {
+            let sched = r.on_playback_done_sched(terminal_id, stream_id, aborted)
+            let fu: Option<(str, u64)> = match sched {
+                .Some(gen) => .Some((terminal_id.clone(), gen)),
+                .None => .None,
+            }
+            FastEventWork { follow_up: fu }
+        }
+        .RecEnd { terminal_id, cancelled, .. } => {
+            if cancelled {
+                let now_ms = wall_now_ms()
+                let effects: Vec<UiEffect> = []
+                Shared.with_mutex(r.state) { mut st =>
+                    if st.terminals.remove(terminal_id) is .Some(t) {
+                        t.reply = .None
+                        transition_mode(mut t, TerminalMode.Idle, "rec_ended", mut effects)
+                        let env = build_ui_env(st, now_ms)
+                        emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+                        st.terminals.insert(terminal_id.clone(), move t)
+                        effects.push(UiEffect.Notify)
+                    }
+                }
+                apply_ui_effects(r, effects)
+            }
+            FastEventWork {}
+        }
+        _ => FastEventWork {},
+    }
+}
+
+/// Dispatches a single `lark_edge.EdgeEvent` onto `Router`.
+pub fn Router.handle_edge_event(
+    r: Router,
+    event: lark_edge.EdgeEvent,
+) needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    match event {
+        .Commit { terminal_id, transcript, follow_up, .. } => {
+            let _ = r.on_commit(terminal_id, transcript, .None, follow_up)
+        }
+        .NotCaught { terminal_id, had_speech, follow_up } => {
+            r.on_not_caught(terminal_id, .None, NotCaughtOptions { had_speech, follow_up })
+        }
+        _ => {
+            let work = r.handle_fast_edge_event(event)
+            for (tid, fu, gen) in work.delayed_recs {
+                r.complete_delayed_rec(tid, fu, gen)
+            }
+        }
+    }
+}

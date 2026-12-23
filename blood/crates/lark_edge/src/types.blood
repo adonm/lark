@@ -32,9 +32,6 @@ pub const PHONON_TTS_RATE: u32 = 24000u32
 /// matching `firmware/main/display_logic.h` (`DISPLAY_PKT_QUEUE_CAP = 4`, `full_screen` check).
 pub const DEFAULT_STRIP_HEIGHT: u32 = 0u32
 
-/// Default square side length (pixels) for normalized companion portraits.
-pub const DEFAULT_PORTRAIT_SIDE: u32 = 128u32
-
 // ---- Errors ----------------------------------------------------------------
 
 /// Unified error type returned by `lark_edge` operations.

@@ -793,7 +793,7 @@ pub fn DcService.ensure_household_with(
     mut db: lark_db.LarkDb,
     now_ms: i64,
     call: (str, str) -> Result<str, DeltaChatError>,
-) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { DeltaChatError } {
+) -> i64 needs { std.sys.Fs } fails { DeltaChatError } {
     let hh = (try db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
     let account_id = hh.dc_account_id
     if account_id == 0i64 {
@@ -837,7 +837,7 @@ pub fn DcService.ensure_household_with(
         let _ = try db.patch_household_settings(lark_db.HouseholdPatch { dc_account_id: .Some(account_id) })
     }
 
-    let addr_raw = match call("get_config", encode_params_i64_str(account_id, "addr")) {
+    let addr_raw = match call("get_config", encode_params_i64_str(account_id, "configured_addr")) {
         .Ok(r) => r,
         .Err(_) => "null",
     }
@@ -845,10 +845,32 @@ pub fn DcService.ensure_household_with(
         .Ok(v) => normalize_address(v.as_str() ?? ""),
         .Err(_) => "",
     }
+    if addr.is_empty() {
+        let addr_fb = match call("get_config", encode_params_i64_str(account_id, "addr")) {
+            .Ok(r) => r,
+            .Err(_) => "null",
+        }
+        addr = match (try std.json.Value.parse(addr_fb)) {
+            .Ok(v) => normalize_address(v.as_str() ?? ""),
+            .Err(_) => "",
+        }
+    }
     svc.account_id = account_id
     svc.address = addr
     let _ = call("set_config", encode_params_i64_str_opt(account_id, "displayname", .Some("Lark")))
     account_id
+}
+
+/// Extracts and decodes the bot email address from a Delta Chat invite URL (`&a=user%40host`).
+pub fn extract_addr_from_qr(qr: str) -> str {
+    if (try std.text.split_once(qr, "&a=")) is .Ok(pair) {
+        let tail = match (try std.text.split_once(pair.after, "&")) {
+            .Ok(p2) => p2.before,
+            .Err(_) => pair.after,
+        }
+        return normalize_address(tail.replace("%40", "@").replace("%2B", "+").replace("%2b", "+"))
+    }
+    ""
 }
 
 /// Live convenience wrapper for `ensure_household_with` over the attached `deltachat-rpc-server`.
