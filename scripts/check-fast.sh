@@ -64,7 +64,7 @@ fast_mode() {
     if ((shell)); then timeit shell phase_shell; else printf 'fast: skip shell checks (no scripts/*.sh change)\n'; fi
     if ((c_host)); then timeit c-host phase_c_host; else printf 'fast: skip host C tests (firmware unchanged)\n'; fi
     if ((diagrams)); then timeit diagrams phase_diagrams; else printf 'fast: skip diagrams (no docs/diagrams/ change)\n'; fi
-    if ((policy_lint)); then timeit lint-shims ./scripts/lint-shims.sh; else printf 'fast: skip policy lint (no code/scripts change)\n'; fi
+    if ((policy_lint)); then timeit lint-shims phase_shims; else printf 'fast: skip policy lint (no code/scripts change)\n'; fi
 
     printf 'fast: subset only, not the gate; run ./scripts/check.sh before push\n'
 }

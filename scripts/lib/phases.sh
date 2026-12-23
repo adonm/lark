@@ -142,52 +142,41 @@ phase_c_host() {
     done
 }
 
-phase_diagrams() {
+ensure_lark_cli() {
     local cli_bin="blood/bin/lark" blood_bin
-    if [[ ! -x $cli_bin ]]; then
-        blood_bin=$(resolve_blood) || {
-            printf 'SKIP diagrams (blood/bin/lark not built and blood not installed)\n'
-            return 0
-        }
-        mkdir -p blood/bin
-        (cd blood && unset CC && "$blood_bin" build lark_cli.main -o bin/lark) || return $?
+    if [[ -x $cli_bin ]]; then
+        printf '%s\n' "$cli_bin"
+        return 0
     fi
+    blood_bin=$(resolve_blood) || return 1
+    mkdir -p blood/bin
+    (cd blood && unset CC && "$blood_bin" build lark_cli.main -o bin/lark) || return $?
+    printf '%s\n' "$cli_bin"
+}
+
+phase_diagrams() {
+    local cli_bin
+    cli_bin=$(ensure_lark_cli) || {
+        printf 'SKIP diagrams (blood/bin/lark not built and blood not installed)\n'
+        return 0
+    }
     "$cli_bin" check-diagrams docs/diagrams
 }
 
-phase_doc_sync() {
-    local crate msg name help_out subcmd
-    # 1. Every workspace crate in blood/workspace.blood must be documented in ARCHITECTURE.md.
-    while IFS= read -r crate; do
-        [[ -n $crate ]] || continue
-        if ! grep -Fq "$crate" ARCHITECTURE.md; then
-            printf 'doc-sync: crate %s in blood/workspace.blood is missing from ARCHITECTURE.md\n' "$crate" >&2
-            return 1
-        fi
-    done < <(grep -oE 'crates/lark_[a-z0-9_]+' blood/workspace.blood | sort -u)
+phase_shims() {
+    local cli_bin
+    cli_bin=$(ensure_lark_cli) || {
+        printf 'SKIP policy lint (blood/bin/lark not built and blood not installed)\n'
+        return 0
+    }
+    "$cli_bin" check-repo --shims-only .
+}
 
-    # 2. Every MSG_<NAME> wire constant in lark_proto must be documented in docs/protocol.md.
-    while IFS= read -r msg; do
-        [[ -n $msg ]] || continue
-        name=${msg#MSG_}
-        if ! grep -Fq "$name" docs/protocol.md; then
-            printf 'doc-sync: wire message %s (%s) is missing from docs/protocol.md\n' "$msg" "$name" >&2
-            return 1
-        fi
-    done < <(grep -oE 'MSG_[A-Z0-9_]+' blood/crates/lark_proto/src/lib.blood | sort -u)
-
-    # 3. Every `lark <subcmd>` in README.md Operator commands must appear in `blood/bin/lark --help`
-    #    (excluding `deploy`, which is a host wrapper in scripts/lark).
-    if [[ -x blood/bin/lark ]]; then
-        help_out=$(blood/bin/lark --help) || return $?
-        while IFS= read -r subcmd; do
-            [[ -n $subcmd && $subcmd != deploy ]] || continue
-            if ! grep -Fq "$subcmd" <<<"$help_out"; then
-                printf 'doc-sync: README command "lark %s" is missing from "lark --help"\n' "$subcmd" >&2
-                return 1
-            fi
-        done < <(sed -n '/^## Operator commands/,/^## /p' README.md | grep -oE '^\| `lark [a-z0-9-]+' | awk '{print $3}' | sort -u)
-    fi
-
-    printf 'PASS doc-sync (workspace crates, wire messages, CLI help)\n'
+phase_repo_checks() {
+    local cli_bin
+    cli_bin=$(ensure_lark_cli) || {
+        printf 'SKIP repo checks (blood/bin/lark not built and blood not installed)\n'
+        return 0
+    }
+    "$cli_bin" check-repo .
 }

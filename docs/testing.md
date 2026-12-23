@@ -2,16 +2,15 @@
 
 `./scripts/check.sh` is the gate: shell checks, the full 11-crate Blood
 workspace (`blood load . && blood check && blood lint` with zero suppressed
-lints in `blood/blood-lint.json` + `blood test` + native `larkd`
+lints in `blood/blood-lint.json` + `blood test` + native zero-FFI `larkd`
 `--opt 3 --lto thin` / `lark` builds), host C tests under ASan/UBSan,
-tracked-file hygiene, `scripts/lint-shims.sh`, `pkg/xml` SVG diagram hygiene,
-and executable doc-sync checks (`phase_doc_sync`). Run the gate before every
-push.
+pure-Blood `lark check-repo` (tracked-file hygiene, shim bans, and doc-sync),
+and `pkg/xml` SVG diagram hygiene. Run the gate before every push.
 
 The Blood workspace suite includes:
 - `lark_proto` — wire protocol v2 golden fixtures, `pkg/verify` property tests matching `firmware/tests/testdata/proto_fixtures.h`, `@budget(max_heap_allocs: 0)` fixed-frame decode tests, and `blood bench` round-trip benchmarks.
 - `lark_dsp` — Blackman-sinc resampler, room floor, speech chunking, synth, Phonon voices, `@budget(max_heap_allocs: 0)` hot-path PCM RMS verification, and `blood bench` DSP benchmarks.
-- `lark_pixel` — pure-Blood WOFF/TTF/CFF/glyf parser & `fibrin` shaper (`adonm/blood-woff`, `pkg/cache` LRU), `adonm/blood-qr` QR matrix & `draw_qr` verification, `pkg/lz4` block compression, `@budget(max_heap_allocs: 0)` framebuffer/dirty-rect verification, `blood bench` VoCat render + LZ4 benchmarks, headless `pkg/ui` Braun/TE layout contracts & round-bezel (`360×360`) visual assertions on Departure Mono, and `Scene.input_with` touch routing.
+- `lark_pixel` — zero-FFI pure-Blood WOFF/TTF/CFF/glyf parser & `fibrin` shaper (`adonm/blood-woff`, `pkg/cache` LRU), `adonm/blood-qr` QR matrix & `draw_qr` verification, `pkg/lz4` block compression, `@budget(max_heap_allocs: 0)` framebuffer/dirty-rect verification, `blood bench` VoCat render + LZ4 benchmarks, pure-Blood `UiView` Braun/TE layout contracts & round-bezel (`360×360`) visual assertions on Departure Mono, and direct `HitTarget` touch routing.
 - `lark_db` — `pkg/bsqlite` WAL v2 database (`stations` + household `meta`) and stateful `pkg/verify` memory/versioning simulation.
 - `lark_onnx`, `lark_edge`, `lark_llm`, `lark_core`, `lark_http`, `lark_daemon`, `lark_cli` — pure-Blood `pkg/proto` + `pkg/blas` ONNX inference parity (Silero VAD v6.3 & Smart Turn v3.2), `@budget(max_heap_allocs: 0)` VAD/mel & audio-bar hot-path checks, `blood bench` Whisper mel benchmark, exhaustive `pkg/verify` BFS & stateful model proofs (Edge capture/playback/barge-in FSM, VoCat UI mode & `transition_mode` effects, and `SpeculationGate` promote/abort/isolation), `verify.property` PBT on HTML stripping & SSRF guard, real TCP v2 terminal server with ~12 Hz `AudioLevel` equalizer metering, bundled Departure Mono font loader, Open-Meteo weather parser, SSE LLM streaming & `lark_web` online search/Wikipedia/SSRF-safe fetch + `pkg/cache` TTL tests, household/station router with timer restore + `pkg/metrics` JSON/Prometheus telemetry, `pkg/http` `BoundServer` HTTP/SSE with lock-free `pkg/ratelimit` `429` enforcement & `/api/metrics` + `/api/auth` + `/remote` UI tests, `adonm/blood-qr` terminal QR pairing, CLI host env/systemd/SVG checks, TUI telemetry card rendering, and full end-to-end daemon tests.
 
@@ -60,7 +59,7 @@ runs only those:
 - `docs/diagrams/**` → `phase_diagrams` (`lark check-diagrams`).
 - `scripts/**` → shell checks.
 - Any code, scripts, `agents/**`, or `.github/**` change →
-  `./scripts/lint-shims.sh`.
+  `phase_shims` (`lark check-repo --shims-only .`).
 - No diff since the base means no work. CI never uses `--fast`.
 
 ## Flags and environment

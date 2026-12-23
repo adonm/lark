@@ -372,12 +372,20 @@ pub linear struct DcStdioClient {
     priv pending_event_id: Option<i64>,
 }
 
-/// Spawns `deltachat-rpc-server` with `DC_ACCOUNTS_PATH=<accounts_dir>` over piped stdio.
-pub fn DcStdioClient.spawn(bin: str, accounts_dir: str) -> DcStdioClient needs { std.sys.Process, std.sys.Fs } fails { DeltaChatError } {
+/// Spawns `deltachat-rpc-server` directly with `DC_ACCOUNTS_PATH=<accounts_dir>` merged into
+/// the inherited process environment (no `env` wrapper subprocess).
+pub fn DcStdioClient.spawn(bin: str, accounts_dir: str) -> DcStdioClient needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { DeltaChatError } {
     if (try std.sys.Fs.make_dir_all(accounts_dir)) is .Err(_) { () }
-    // Use `env DC_ACCOUNTS_PATH=<dir> <bin>` so all inherited PATH/SSL/HOME env vars stay intact.
-    let cmd = std.sys.command("env")
-    cmd.args = ["DC_ACCOUNTS_PATH=${accounts_dir}", bin.clone()]
+    let env_entries: Vec<str> = []
+    let inherited = std.sys.Env.vars()
+    for (k, v) in inherited {
+        if k != "DC_ACCOUNTS_PATH" && !k.is_empty() {
+            env_entries.push("${k}=${v}")
+        }
+    }
+    env_entries.push("DC_ACCOUNTS_PATH=${accounts_dir}")
+    let cmd = std.sys.command(bin)
+    cmd.env = .Some(move env_entries)
     let child = match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
         .Ok(c) => c,
         .Err(e) => fail DeltaChatError { msg: "spawn deltachat-rpc-server '${bin}' failed: ${e.kind.message()}" },
@@ -577,15 +585,64 @@ pub fn DcStdioClient.close(move client: DcStdioClient) needs { std.sys.Process }
     }
 }
 
-// ---- Voice note decoding (ffmpeg -> 16 kHz mono WAV) ------------------------
+// ---- Voice note decoding (pure-Blood WAV fast-path + ffmpeg fallback) -------
 
-/// Decodes an inbound Delta Chat voice/audio file into a 16 kHz mono WAV file using `ffmpeg`,
-/// returning the raw WAV bytes and cleaning up the temporary directory.
+priv fn try_decode_wav_pure_blood(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() < 44u64 { return .None }
+    if raw[0u64] != 'R' || raw[1u64] != 'I' || raw[2u64] != 'F' || raw[3u64] != 'F' {
+        return .None
+    }
+    if raw[8u64] != 'W' || raw[9u64] != 'A' || raw[10u64] != 'V' || raw[11u64] != 'E' {
+        return .None
+    }
+    let decoded = match (try lark_dsp.decode_wav16(raw)) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    // Cap to 180 seconds matching the ffmpeg `-t 180` limit.
+    let max_samples = decoded.sample_rate.to_u64() * 180u64
+    let mono_pcm: Vec<u8> = if decoded.channels == 1u16 {
+        let cap_bytes = max_samples * 2u64
+        let n = if decoded.pcm.len() > cap_bytes { cap_bytes } else { decoded.pcm.len() }
+        let out = std.bytes.Bytes.with_capacity(n)
+        out.push_bytes(decoded.pcm.view_of()[0u64..n])
+        std.bytes.Bytes.into_vec(move out)
+    } else if decoded.channels == 2u16 {
+        let frames = decoded.pcm.len() / 4u64
+        let take = if frames > max_samples { max_samples } else { frames }
+        let out = std.bytes.Bytes.with_capacity(take * 2u64)
+        let v = decoded.pcm.view_of()
+        for i in 0u64..take {
+            let l = std.bytes.load_i16_le(v, i * 4u64).to_i32()
+            let r = std.bytes.load_i16_le(v, i * 4u64 + 2u64).to_i32()
+            let avg = ((l + r) / 2i32).to_i16()
+            out.push_u16_le(avg.to_u16())
+        }
+        std.bytes.Bytes.into_vec(move out)
+    } else {
+        return .None
+    }
+    let pcm_16k = if decoded.sample_rate == lark_dsp.SAMPLE_RATE {
+        move mono_pcm
+    } else {
+        lark_dsp.resample_pcm16(mono_pcm.view_of(), decoded.sample_rate, lark_dsp.SAMPLE_RATE)
+    }
+    .Some(lark_dsp.encode_wav16(pcm_16k.view_of(), lark_dsp.SAMPLE_RATE))
+}
+
+/// Decodes an inbound Delta Chat voice/audio file into a 16 kHz mono WAV buffer.
+/// Handles RIFF/WAVE inputs in pure Blood (`lark_dsp`) without spawning `ffmpeg`; falls back
+/// to `ffmpeg` only for compressed containers (`.ogg`, `.aac`, `.m4a`).
 pub fn decode_voice_note_wav(
     audio_path: str,
     tmp_root: str,
     ffmpeg_bin: str = "ffmpeg",
 ) -> Vec<u8> needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { DeltaChatError } {
+    if (try std.sys.Fs.read(audio_path)) is .Ok(raw_bytes) {
+        if try_decode_wav_pure_blood(raw_bytes.view_of()) is .Some(wav) {
+            return wav
+        }
+    }
     let rand_bytes = match (try std.sys.Random.bytes(8u64)) {
         .Ok(b) => b,
         .Err(e) => fail DeltaChatError { msg: "random failed: ${std.text.show(e)}" },

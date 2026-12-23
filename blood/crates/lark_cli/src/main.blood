@@ -7,6 +7,7 @@ pub enum CliCommand {
     Help,
     Status,
     Auth,
+    AuthLogin { extra_args: Vec<str> },
     Stations,
     Rename { station: str, name: str },
     WeatherGet,
@@ -34,7 +35,10 @@ pub enum CliCommand {
     OtaVerify { host: str, board: str, before_slot: str, version: str },
     HostEnv { path: str },
     HostUnits { repo: str, data_home: str, larkd_bin: str, units_dir: str, env_file: str },
+    Setup { models_only: bool },
+    Deploy,
     CheckDiagrams { dir: str },
+    CheckRepo { dir: str, mode: RepoCheckMode },
     Tui,
 }
 
@@ -219,6 +223,13 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
         if args.len() <= 1 || args[1] == "status" {
             return CliCommand.Auth
         }
+        if args[1] == "login" {
+            let extra: Vec<str> = []
+            for i in 2u64..args.len() {
+                extra.push(args[i].clone())
+            }
+            return CliCommand.AuthLogin { extra_args: move extra }
+        }
         fail CliError.Usage { msg: "Usage: lark auth [status | login [provider]]" }
     }
     if cmd == "stations" || cmd == "station" {
@@ -359,9 +370,46 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
         }
         fail CliError.Usage { msg: usage }
     }
+    if cmd == "deploy" {
+        if args.len() == 2 && args[1] == "--models-only" {
+            return CliCommand.Setup { models_only: true }
+        }
+        if args.len() != 1 {
+            fail CliError.Usage { msg: "Usage: lark deploy [--models-only]" }
+        }
+        return CliCommand.Deploy
+    }
+    if cmd == "setup" {
+        if args.len() == 2 && args[1] == "--models-only" {
+            return CliCommand.Setup { models_only: true }
+        }
+        if args.len() != 1 {
+            fail CliError.Usage { msg: "Usage: lark setup [--models-only]" }
+        }
+        return CliCommand.Setup { models_only: false }
+    }
     if cmd == "check-diagrams" {
         let dir: str = if args.len() >= 2 { args[1].clone() } else { "docs/diagrams" }
         return CliCommand.CheckDiagrams { dir }
+    }
+    if cmd == "check-repo" {
+        let mode: RepoCheckMode = RepoCheckMode.All
+        let dir: str = "."
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--shims-only" {
+                mode = RepoCheckMode.ShimsOnly
+            } else if a == "--hygiene-only" {
+                mode = RepoCheckMode.HygieneOnly
+            } else if a == "--doc-sync-only" {
+                mode = RepoCheckMode.DocSyncOnly
+            } else {
+                dir = a.clone()
+            }
+            i += 1u64
+        }
+        return CliCommand.CheckRepo { dir, mode }
     }
     fail CliError.Usage { msg: "unknown command \"$cmd\" (run 'lark --help')" }
 }
@@ -392,7 +440,10 @@ pub fn help_text() -> str {
       lark ota verify <host> <board> <slot> <ver>       Verify device OTA partition confirmation
       lark host env <env-file>                          Create or update lark.env atomically
       lark host units <repo> <data> <bin> <units> <env> Render systemd user unit (lark.service)
+      lark setup [--models-only]                        Download verified models/binaries, build, install & restart lark.service
+      lark deploy                                       Rebuild native Blood larkd + lark, restart lark.service, verify /health
       lark check-diagrams [dir]                         Validate SVG diagram XML and safety rules
+      lark check-repo [--shims-only|--hygiene-only|--doc-sync-only] [dir]  Verify repo hygiene, shim bans, and doc sync
       lark tui                                          Launch the interactive Blood TUI dashboard
       lark --help | -h                                  Show this help
     """
@@ -536,7 +587,7 @@ priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { CliError } {
 }
 
 /// Executes a non-TUI `CliCommand` against `client` and writes formatted output to stdout.
-pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, http.Client } fails { CliError } {
+pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio, http.Client } fails { CliError } {
     match cmd {
         CliCommand.Help => {
             write_stdout(help_text())?
@@ -548,6 +599,10 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
         CliCommand.Auth => {
             let info: AuthInfo = client.get_auth()?
             write_stdout(format_auth(info))?
+        },
+        CliCommand.AuthLogin { extra_args } => {
+            let out = run_auth_login(client, extra_args)?
+            write_stdout(out)?
         },
         CliCommand.Stations => {
             let list: Vec<StationInfo> = client.list_stations()?
@@ -703,9 +758,21 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
                 env_file: env_file.clone(),
             })?
         },
+        CliCommand.Setup { models_only } => {
+            let out = run_host_deploy(models_only)?
+            write_stdout(out)?
+        },
+        CliCommand.Deploy => {
+            let out = run_host_deploy(false)?
+            write_stdout(out)?
+        },
         CliCommand.CheckDiagrams { dir } => {
             let count: u64 = check_svg_diagrams(dir)?
             write_stdout("PASS diagrams ($count SVGs)\n")?
+        },
+        CliCommand.CheckRepo { dir, mode } => {
+            let out = run_repo_checks(dir, mode)?
+            write_stdout(out)?
         },
         CliCommand.Tui => (),
     }

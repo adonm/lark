@@ -41,7 +41,7 @@ pub fn DcService.is_ready(svc: DcService) -> bool {
 }
 
 /// Spawns `deltachat-rpc-server` and invokes `start_io_for_all_accounts`.
-pub fn DcService.start(mut svc: DcService) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { DeltaChatError } {
+pub fn DcService.start(mut svc: DcService) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { DeltaChatError } {
     if svc.closed || svc.ready { return }
     let .Some(bin) = svc.bin else {
         fail DeltaChatError { msg: "Delta Chat disabled: deltachat-rpc-server not found" }

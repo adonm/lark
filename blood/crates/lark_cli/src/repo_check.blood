@@ -1,0 +1,333 @@
+/// Pure-Blood repository policy, tracked-file hygiene, and doc-sync verification (`lark check-repo`).
+/// Replaces `scripts/lint-shims.sh`, `phase_hygiene`, and `phase_doc_sync` with native Blood code.
+namespace lark_cli
+
+@derive(Copy, Eq, Show)
+pub enum RepoCheckMode {
+    All,
+    ShimsOnly,
+    HygieneOnly,
+    DocSyncOnly,
+}
+
+priv fn is_word_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn contains_word(hay: str, needle: str) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() { return false }
+    let n = hay.len()
+    let m = needle.len()
+    let pos: u64 = 0u64
+    loop {
+        if pos + m > n { return false }
+        match (try hay.find_from(needle, pos)) {
+            .Ok(at) => {
+                let left_ok = at == 0u64 || !is_word_char(hay.byte(at - 1u64))
+                let right_ok = at + m == n || !is_word_char(hay.byte(at + m))
+                if left_ok && right_ok { return true }
+                pos = at + 1u64
+            }
+            .Err(_) => return false,
+        }
+    }
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn contains_spaced_pair(hay_low: str, a: str, b: str) -> bool {
+    let pos: u64 = 0u64
+    let n = hay_low.len()
+    loop {
+        match (try hay_low.find_from(a, pos)) {
+            .Ok(at) => {
+                let j = at + a.len()
+                if j < n && is_ws_byte(hay_low.byte(j)) {
+                    while j < n && is_ws_byte(hay_low.byte(j)) {
+                        j += 1u64
+                    }
+                    if j + b.len() <= n {
+                        let tail: view str = hay_low[j..(j + b.len())]
+                        if tail.to_owned() == b {
+                            return true
+                        }
+                    }
+                }
+                pos = at + 1u64
+            }
+            .Err(_) => return false,
+        }
+    }
+}
+
+/// Checks one source line for forbidden shim / deferral markers (mirroring `scripts/lint-shims.sh`).
+pub fn line_matches_shim_marker(line: str) -> bool {
+    let low = std.text.lower(line)
+    let sub_markers: [str; 10] = [
+        "legacy", "compatib", "deprecat", "migrat", "retired",
+        "older server", "echoear", "@ts-ignore", "@ts-expect-error", "eslint-disable",
+    ]
+    for m in sub_markers {
+        if low.contains(m) { return true }
+    }
+    let word_markers: [str; 8] = [
+        "v1", "shim", "todo", "fixme", "hack", "xxx", "for now", "workaround",
+    ]
+    for w in word_markers {
+        if contains_word(low, w) { return true }
+    }
+    if contains_spaced_pair(low, "backward", "compat") || contains_spaced_pair(low, "backwards", "compat") {
+        return true
+    }
+    let temp_nouns: [str; 6] = ["fix", "hack", "shim", "workaround", "patch", "solution"]
+    for noun in temp_nouns {
+        if contains_spaced_pair(low, "temporary", noun) || contains_spaced_pair(low, "temporarily", noun) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_checked_extension(rel: str) -> bool {
+    rel.ends_with(".ts") || rel.ends_with(".js") || rel.ends_with(".mjs")
+        || rel.ends_with(".sh") || rel.ends_with(".py") || rel.ends_with(".md")
+        || rel.ends_with(".c") || rel.ends_with(".h")
+}
+
+priv fn walk_files_rec(base_dir: str, rel_prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let dir = if rel_prefix.is_empty() { base_dir.clone() } else { std.path.join(base_dir, rel_prefix) }
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
+    for e in entries {
+        if e.name == "node_modules" || e.name == "managed_components" || e.name == "build" || e.name == "lark-upgrade" {
+            continue
+        }
+        let child_rel = if rel_prefix.is_empty() { e.name.clone() } else { "${rel_prefix}/${e.name}" }
+        if e.kind is .Dir {
+            walk_files_rec(base_dir, child_rel, mut out)
+        } else if e.kind is .File {
+            out.push(child_rel)
+        }
+    }
+}
+
+/// Checks shim/deferral policy across `scripts`, `firmware/main`, `firmware/tests`, `agents`, `.github`.
+pub fn check_repo_shims(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let roots: [str; 5] = ["scripts", "firmware/main", "firmware/tests", "agents", ".github"]
+    let files: Vec<str> = []
+    for r in roots {
+        let full = std.path.join(repo_dir, r)
+        if (try std.sys.Fs.exists(full)).ok() ?? false {
+            walk_files_rec(repo_dir, r, mut files)
+        }
+    }
+    files.sort()
+
+    let hits: Vec<str> = []
+    let suppressed: Vec<str> = []
+    for rel in files {
+        if rel.ends_with("/lint-shims.sh") || rel == "scripts/lint-shims.sh"
+            || rel.ends_with("_gen.ts") || rel.ends_with("/proto.h") || rel == "proto.h" {
+            continue
+        }
+        let check_shim = has_checked_extension(rel)
+        let check_suppress = rel.starts_with("scripts/")
+        if !check_shim && !check_suppress { continue }
+        let full = std.path.join(repo_dir, rel)
+        let text_opt: Option<str> = try std.sys.Fs.read_text(full)
+        let .Some(text) = text_opt else { continue }
+        let line_no: u64 = 0u64
+        for line in text.lines() {
+            line_no += 1u64
+            if check_shim && line_matches_shim_marker(line) {
+                let allowed = rel == "scripts/uvx.sh" && std.text.lower(line).contains("shim")
+                if !allowed {
+                    hits.push("${rel}:${line_no}:${line}")
+                }
+            }
+            if check_suppress && line.contains("|| true") {
+                suppressed.push("${rel}:${line_no}:${line}")
+            }
+        }
+    }
+
+    if !hits.is_empty() {
+        let msg = "Shim markers found (fix or delete instead):\n${std.text.join(hits, "\n")}"
+        fail CliError.Io { msg }
+    }
+    if !suppressed.is_empty() {
+        let msg = "Error suppression found in scripts (handle the status instead):\n${std.text.join(suppressed, "\n")}"
+        fail CliError.Io { msg }
+    }
+    "PASS shim lint\n"
+}
+
+priv fn has_forbidden_binary_magic(bytes: [u8]) -> Option<str> {
+    if bytes.len() < 4u64 { return .None }
+    let hex = std.enc.hex_str(bytes[0u64..4u64])
+    if hex == "7f454c46" || hex == "feedface" || hex == "cefaedfe"
+        || hex == "feedfacf" || hex == "cffaedfe" || hex == "cafebabe"
+        || hex.starts_with("4d5a") {
+        return .Some(hex)
+    }
+    .None
+}
+
+/// Verifies tracked-file hygiene (no secrets, Blood build artifacts, ostree host paths, >2 MiB files, or binaries).
+pub fn check_repo_hygiene(repo_dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = repo_dir.clone()
+    cmd.args = ["ls-files"]
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "git ls-files failed: ${kind.message()}" },
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        fail CliError.Io { msg: "git ls-files exited non-zero" }
+    }
+
+    let forbidden_path_prefix = "/var/"
+    let forbidden_path_needle = "${forbidden_path_prefix}home/"
+    let max_bytes: u64 = 2u64 * 1024u64 * 1024u64
+
+    for rel in out.stdout.lines() {
+        if rel.is_empty() { continue }
+        if rel.ends_with("/sdkconfig.local") || rel == "sdkconfig.local"
+            || rel.ends_with("/lark.env") || rel == "lark.env" {
+            fail CliError.Io { msg: "sdkconfig.local and lark.env must not be tracked ($rel)" }
+        }
+        if rel.starts_with("blood/.blood/") || rel.starts_with("blood/bin/") || rel.starts_with("blood/target/") {
+            fail CliError.Io { msg: "Blood build artifacts must not be tracked ($rel)" }
+        }
+        let full = std.path.join(repo_dir, rel)
+        let bytes = match (try std.sys.Fs.read(full)) {
+            .Ok(b) => b,
+            .Err(_) => continue,
+        }
+        if bytes.len() > max_bytes {
+            fail CliError.Io { msg: "tracked file $rel is ${bytes.len()} bytes; keep files over 2 MiB out of git" }
+        }
+        if has_forbidden_binary_magic(bytes.view_of()) is .Some(magic) {
+            fail CliError.Io { msg: "tracked binary $rel (magic $magic) must not be committed" }
+        }
+        if (try std.text.from_utf8_slice(bytes.view_of())) is .Ok(text) {
+            if text.contains(forbidden_path_needle) {
+                fail CliError.Io { msg: "tracked file $rel contains forbidden host path" }
+            }
+        }
+    }
+    let _ = check_repo_shims(repo_dir)?
+    "PASS tracked-file hygiene\n"
+}
+
+/// Verifies docs stay in sync with workspace crates, `lark_proto` wire v2 messages, and CLI `--help`.
+pub fn check_repo_doc_sync(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let ws_text = try {
+        std.sys.Fs.read_text(std.path.join(repo_dir, "blood/workspace.blood"))?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read blood/workspace.blood" },
+    }
+    let arch_text = try {
+        std.sys.Fs.read_text(std.path.join(repo_dir, "ARCHITECTURE.md"))?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read ARCHITECTURE.md" },
+    }
+    for line in ws_text.lines() {
+        if (try line.find("crates/lark_")).ok() is .Some(start) {
+            let end = start
+            while end < line.len() {
+                let b = line.byte(end)
+                if b == '"' || b == ' ' || b == '\t' || b == '\r' { break }
+                end += 1u64
+            }
+            let crate_v: view str = line[start..end]
+            let crate_path = crate_v.to_owned()
+            if !arch_text.contains(crate_path) {
+                fail CliError.Io { msg: "doc-sync: crate $crate_path in blood/workspace.blood is missing from ARCHITECTURE.md" }
+            }
+        }
+    }
+
+    let proto_text = try {
+        std.sys.Fs.read_text(std.path.join(repo_dir, "blood/crates/lark_proto/src/lib.blood"))?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read blood/crates/lark_proto/src/lib.blood" },
+    }
+    let doc_proto = try {
+        std.sys.Fs.read_text(std.path.join(repo_dir, "docs/protocol.md"))?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read docs/protocol.md" },
+    }
+    for line in proto_text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("pub const MSG_") {
+            let after: view str = trimmed[10u64..trimmed.len()]
+            let rest = after.to_owned()
+            let end: u64 = 0u64
+            while end < rest.len() && is_word_char(rest.byte(end)) {
+                end += 1u64
+            }
+            let msg_v: view str = rest[0u64..end]
+            let msg_const = msg_v.to_owned()
+            if msg_const.len() > 4u64 {
+                let name_v: view str = msg_const[4u64..msg_const.len()]
+                let name = name_v.to_owned()
+                if !doc_proto.contains(name) {
+                    fail CliError.Io { msg: "doc-sync: wire message $msg_const ($name) is missing from docs/protocol.md" }
+                }
+            }
+        }
+    }
+
+    let readme_text = try {
+        std.sys.Fs.read_text(std.path.join(repo_dir, "README.md"))?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read README.md" },
+    }
+    let help = help_text()
+    let in_ops = false
+    for line in readme_text.lines() {
+        if line.starts_with("## Operator commands") {
+            in_ops = true
+            continue
+        }
+        if in_ops && line.starts_with("## ") {
+            break
+        }
+        if in_ops && line.starts_with("| `lark ") {
+            let rest_v: view str = line[8u64..line.len()]
+            let rest = rest_v.to_owned()
+            let end: u64 = 0u64
+            while end < rest.len() {
+                let b = rest.byte(end)
+                if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' {
+                    end += 1u64
+                } else {
+                    break
+                }
+            }
+            let sub_v: view str = rest[0u64..end]
+            let subcmd = sub_v.to_owned()
+            if !subcmd.is_empty() && !help.contains(subcmd) {
+                fail CliError.Io { msg: "doc-sync: README command \"lark $subcmd\" is missing from lark --help" }
+            }
+        }
+    }
+    "PASS doc-sync (workspace crates, wire messages, CLI help)\n"
+}
+
+/// Runs repository checks according to `mode`.
+pub fn run_repo_checks(repo_dir: str, mode: RepoCheckMode) -> str needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    match mode {
+        .ShimsOnly => check_repo_shims(repo_dir)?,
+        .HygieneOnly => check_repo_hygiene(repo_dir)?,
+        .DocSyncOnly => check_repo_doc_sync(repo_dir)?,
+        .All => {
+            let a = check_repo_hygiene(repo_dir)?
+            let b = check_repo_doc_sync(repo_dir)?
+            "${a}${b}"
+        }
+    }
+}

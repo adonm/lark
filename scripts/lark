@@ -1,60 +1,18 @@
 #!/usr/bin/env bash
-# Operator CLI & Blood TUI launcher. Talks to the running lark.service over
-# loopback HTTP; `lark deploy` rebuilds the Blood host binaries and restarts lark.service.
+# Thin checkout bootstrapper for the native Blood operator CLI (`blood/bin/lark`).
 set -euo pipefail
 
 self=$(readlink -f -- "${BASH_SOURCE[0]}")
 repo=${LARK_REPO_DIR:-$(cd -- "$(dirname -- "$self")/.." && pwd)}
 data_home=${XDG_DATA_HOME:-$HOME/.local/share}
 
-if [[ ${1-} == deploy ]]; then
-    shift
-    exec "$repo/scripts/setup-host.sh" "$@"
-fi
-
-resolve_opencode() {
-    local candidate
-    if [[ -n ${LARK_OPENCODE_BIN:-} && -x $LARK_OPENCODE_BIN ]]; then
-        printf '%s\n' "$LARK_OPENCODE_BIN"
-        return 0
-    fi
-    if candidate=$(command -v opencode 2>/dev/null); then
-        printf '%s\n' "$candidate"
-        return 0
-    fi
-    for candidate in "$HOME/.opencode/bin/opencode" "$HOME/.local/bin/opencode"; do
-        if [[ -x $candidate ]]; then
-            printf '%s\n' "$candidate"
-            return 0
-        fi
-    done
-    return 1
-}
-
-resolve_blood() {
-    local candidate
-    if [[ -n ${LARK_BLOOD_BIN:-} && -x $LARK_BLOOD_BIN ]]; then
-        printf '%s\n' "$LARK_BLOOD_BIN"
-        return 0
-    fi
-    if candidate=$(command -v blood 2>/dev/null); then
-        printf '%s\n' "$candidate"
-        return 0
-    fi
-    for candidate in "$HOME/.blood/bin/blood" "$HOME/.local/blood/blood"; do
-        if [[ -x $candidate ]]; then
-            printf '%s\n' "$candidate"
-            return 0
-        fi
-    done
-    return 1
-}
-
 cli_bin="$repo/blood/bin/lark"
 if [[ ! -x $cli_bin && -x "$data_home/lark/bin/lark" ]]; then
     cli_bin="$data_home/lark/bin/lark"
 fi
 if [[ ! -x $cli_bin ]]; then
+    # shellcheck source=scripts/lib/phases.sh
+    source "$repo/scripts/lib/phases.sh"
     blood_bin=$(resolve_blood) || {
         printf 'lark: Blood CLI binary not built and blood not found on PATH.\n' >&2
         exit 1
@@ -62,13 +20,5 @@ if [[ ! -x $cli_bin ]]; then
     mkdir -p -- "$repo/blood/bin"
     (cd "$repo/blood" && unset CC && "$blood_bin" build lark_cli.main -o "$cli_bin")
 fi
-if [[ ${1-} == auth && ${2-} == login ]]; then
-    opencode_bin=$(resolve_opencode) || {
-        printf 'lark: opencode CLI not found (install opencode or set LARK_OPENCODE_BIN / provider API key in ~/.config/lark/lark.env).\n' >&2
-        exit 1
-    }
-    shift 2
-    "$opencode_bin" auth login "$@"
-    exec "$cli_bin" auth
-fi
+export LARK_REPO_DIR="$repo"
 exec "$cli_bin" "$@"

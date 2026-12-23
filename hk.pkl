@@ -44,6 +44,7 @@ steps {
   }
   ["actionlint"] = Builtins.actionlint
   ["shim_lint"] {
+    depends = List("blood_check")
     glob = List(
       "firmware/**/*.c",
       "firmware/**/*.h",
@@ -52,7 +53,7 @@ steps {
       "agents/*.md",
       ".github/**/*",
     )
-    check = "./scripts/lint-shims.sh"
+    check = "bash -c 'source scripts/lib/phases.sh && phase_shims'"
   }
   ["diagrams"] {
     depends = List("blood_check")

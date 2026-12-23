@@ -1,12 +1,12 @@
 # Lark
 
 Lark is a Braun / Teenage Engineering-inspired household voice & screen
-instrument. A single native **Blood** daemon (`larkd`, managed by
-`lark.service`) owns the terminal server, local speech pipeline, headless
-`pkg/ui` board UI & pure-Blood `Departure Mono` WOFF2/TTF rasterizer, live
-Open-Meteo weather, shared household assistant brain, and household state.
-ESP-VoCat v1.2 room stations provide the microphone, speaker, touchscreen, and
-360 × 360 round display.
+instrument. A single zero-FFI native **Blood** daemon (`larkd`, managed by
+`lark.service`) owns the terminal server, local speech pipeline, pure-Blood
+board UI layout & `Departure Mono` WOFF2/TTF rasterizer, live Open-Meteo
+weather, shared household assistant brain, and household state. ESP-VoCat v1.2
+room stations provide the microphone, speaker, touchscreen, and 360 × 360 round
+display.
 
 ![Lark system map](docs/diagrams/system.svg)
 
@@ -17,14 +17,14 @@ ESP-VoCat v1.2 room stations provide the microphone, speaker, touchscreen, and
 | ESP-VoCat v1.2 | 360 × 360 round touch (ST77916 / CST816S) | Battery (BQ27220) | ES7210 mic gain +30 dB, status LED, buttons |
 
 ESP-VoCat speaks wire protocol **v2** over a single TCP connection on port
-`:8766` (16 kHz mono microphone and speaker). The host runs a headless `pkg/ui`
-scene per connected station, renders crisp pixel-grid typography with bundled
-`Departure Mono` WOFF2 (`adonm/blood-woff` + `rockorager.dev/fibrin` +
-`pkg/cache` LRU) to big-endian RGB565 with `pkg/lz4` dirty-rect compression,
-and routes taps directly through `pkg/ui`. Fresh VoCats auto-register as
-`station-<4hex>` (`Station <4HEX>`) and can be renamed anytime by voice,
-`/remote`, or CLI. An unlinked board draws a local fallback face and dims after
-120 seconds; touch wakes it.
+`:8766` (16 kHz mono microphone and speaker). The host runs a zero-FFI
+pure-Blood UI layout & hit-test session per connected station, renders crisp
+pixel-grid typography with bundled `Departure Mono` WOFF2 (`adonm/blood-woff` +
+`rockorager.dev/fibrin` + `pkg/cache` LRU) to big-endian RGB565 with `pkg/lz4`
+dirty-rect compression, and routes taps directly in pure Blood. Fresh VoCats
+auto-register as `station-<4hex>` (`Station <4HEX>`) and can be renamed anytime
+by voice, `/remote`, or CLI. An unlinked board draws a local fallback face and
+dims after 120 seconds; touch wakes it.
 
 ## Quick start
 

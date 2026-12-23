@@ -1,13 +1,14 @@
 # Architecture
 
-Lark runs as **one native Blood daemon (`larkd`, managed by `lark.service`)** on
-a Linux host, owning room stations, hardware terminals, local speech models,
-endpointing, headless `pkg/ui` Braun/Teenage Engineering board UI & pure-Blood
-`Departure Mono` WOFF2/TTF rasterization, live Open-Meteo weather, pure-Blood
-SQLite (`pkg/bsqlite`), pure-Blood HTTPS/TLS LLM streaming (`pkg/http` +
-`pkg/tls`), a single household Delta Chat bot, HTTP & SSE, timers, intercom,
-and remote controls. ESP32-S3 terminals connect over a single TCP port
-(`:8766`) speaking wire protocol **v2**.
+Lark runs as **one zero-FFI native Blood daemon (`larkd`, managed by
+`lark.service`)** on a Linux host (`ldd larkd` links only `libc` and `libm`),
+owning room stations, hardware terminals, local speech models, endpointing,
+pure-Blood Braun/Teenage Engineering board UI layout & `Departure Mono`
+WOFF2/TTF rasterization, live Open-Meteo weather, pure-Blood SQLite
+(`pkg/bsqlite`), pure-Blood HTTPS/TLS LLM streaming (`pkg/http` + `pkg/tls`), a
+single household Delta Chat bot, HTTP & SSE, timers, intercom, and remote
+controls. ESP32-S3 terminals connect over a single TCP port (`:8766`) speaking
+wire protocol **v2**.
 
 ## Process and code map
 
@@ -19,10 +20,11 @@ and remote controls. ESP32-S3 terminals connect over a single TCP port
   (`hex service --embedded`, `parakeet_unified_en`) and Gradium Phonon TTS
   (`ptts-openai-server`, `phonon-31m-en` Q8 CPU), owns capture DSP/endpointing,
   playback pacing & prefetch, ~12 Hz live mic/TTS equalizer bar emission,
-  headless `pkg/ui` scenes (`BoardUiSession`) with bundled `Departure Mono`
-  WOFF2 (`adonm/blood-woff` + `rockorager.dev/fibrin` shaping + analytical
-  scanline anti-aliasing + `pkg/cache` LRU), pure-Blood `Framebuffer` RGB565-BE
-  software rasterization, and `pkg/lz4` dirty-rect frame encoding.
+  zero-FFI pure-Blood `UiView` scenes (`BoardUiSession`) with bundled
+  `Departure Mono` WOFF2 (`adonm/blood-woff` + `rockorager.dev/fibrin` shaping
+  + analytical scanline anti-aliasing + `pkg/cache` LRU), pure-Blood
+  `Framebuffer` RGB565-BE software rasterization, and `pkg/lz4` dirty-rect
+  frame encoding.
 - **Database, LLM, Core & HTTP (`blood/crates/lark_{db,llm,core,http,daemon,cli}`):**
   Owns HTTP `:8765` built directly on `pkg/http` `BoundServer` with lock-free
   `pkg/ratelimit` guards (admin API, pure-Blood server-rendered `/remote` UI via
@@ -50,7 +52,7 @@ confirmation.
 | --- | --- |
 | `blood/crates/lark_proto/` | Wire protocol v2 codec (`0x4C` envelope, 20 message types, LZ4 frame packing). |
 | `blood/crates/lark_dsp/` | Polyphase Blackman-sinc resampler, adaptive room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog. |
-| `blood/crates/lark_pixel/` | Pure-Blood WOFF/TTF/CFF/glyf parser, `fibrin` shaper & analytical rasterizer (`ttf.blood`, `ttf_{glyf,cff,raster}.blood`, `adonm/blood-woff`, `pkg/cache` LRU), headless `pkg/ui` Braun/TE `BoardUiSession`, RGB565-BE software rasterizer, `adonm/blood-qr` QR rendering, `pkg/lz4` frame compression. |
+| `blood/crates/lark_pixel/` | Zero-FFI pure-Blood WOFF/TTF/CFF/glyf parser, `fibrin` shaper & analytical rasterizer (`ttf.blood`, `ttf_{glyf,cff,raster}.blood`, `adonm/blood-woff`, `pkg/cache` LRU), pure-Blood `UiView` Braun/TE `BoardUiSession`, RGB565-BE software rasterizer, `adonm/blood-qr` QR rendering, `pkg/lz4` frame compression. |
 | `blood/crates/lark_onnx/` | Pure-Blood ONNX protobuf parser (`pkg/proto`) + cache-blocked `pkg/blas` tensor executor (`onnx_{blas,compile,ops}.blood`, `engine.blood`) + Whisper mel spectrogram extractor for Silero VAD v6.3 and Smart Turn v3.2 (zero C / zero FFI). |
 | `blood/crates/lark_edge/` | Concurrent TCP `:8766` terminal server (`terminal_{registry,protocol,server,capture_jobs}.blood`), `BoardUiSession` touch routing, bundled `Departure Mono` WOFF2 font loader (`fonts.blood`), Hex STT, Phonon TTS, ~12 Hz mic/TTS `AudioLevel` bar metering, opt-in 15-min RAM debug audio ring. |
 | `blood/crates/lark_db/` | Pure-Blood `pkg/bsqlite` WAL household database v2 (`stations`, `terminals`, `terminal_prefs`, `sessions`, `messages`, versioned `memory`, `timers`, `meta`). |
@@ -58,12 +60,14 @@ confirmation.
 | `blood/crates/lark_core/` | Household & station router, lock-free `pkg/metrics` telemetry (`metrics.blood`), zero-LLM voice/weather/intercom fast-paths, keyless Open-Meteo client, board UI state machine (4-item Menu, Timers cancel, TimerAlert), shared timers (boot restore + `wake_agent`), single-bot Delta Chat RPC (`dc_rpc.blood`, `deltachat.blood`), OpenTunnel remote manager. |
 | `blood/crates/lark_http/` | `pkg/http` `BoundServer` HTTP `:8765` admin API (`/api/household/*`, `/api/stations/*`, `/api/auth`, `/api/metrics`) with lock-free `pkg/ratelimit` guards, pure-Blood `http.HtmlBuf` server-rendered `/remote` Braun/TE UI (`remote_{assets,ui,actions}.blood`, zero Node/CDN), CSRF-hardened `/remote/api/*`, live SSE streams, push OTA uploader. |
 | `blood/crates/lark_daemon/` | `larkd` single-binary entry point (`pkg/config`, `pkg/log`, `pkg/schedule`) and structured task lifecycle orchestrator (edge, HTTP, weather loop, timer/clock tick loop, single DC bot). |
-| `blood/crates/lark_cli/` | `lark` operator CLI (`adonm/blood-qr` terminal QR pairing), interactive `pkg/tui` dashboard, `pkg/xml` diagram checker, and host env/systemd setup helpers. |
+| `blood/crates/lark_cli/` | `lark` operator CLI (`adonm/blood-qr` terminal QR pairing), interactive `pkg/tui` dashboard, native `setup` / `deploy` / `auth login` (`pkg/http` + `std.crypto.sha256`), `pkg/xml` SVG checker, and `check-repo` policy/hygiene/doc-sync verifier. |
 | `firmware/main/` | ESP32-S3 board drivers, wire protocol v2 (`proto.h`), TCP transport, media pipeline, display/frame decoder, push OTA server. |
 | `hardware/lark-puck/` | Experimental custom-hardware R&D track (OpenSCAD enclosure, KiCad PCB, JLCPCB BOM/CPL) — independent of the shipping VoCat software. |
 
-`scripts/lark` invokes the native Blood CLI (`blood/bin/lark` or
-`~/.local/share/lark/bin/lark`, plus `deploy` running `scripts/setup-host.sh`).
+`scripts/lark` is a thin checkout bootstrapper into the native Blood CLI
+(`blood/bin/lark` or `~/.local/share/lark/bin/lark`); `lark deploy`, `lark setup`,
+`lark auth login`, `lark check-diagrams`, and `lark check-repo` all execute
+natively in Blood.
 
 ## Voice turn and zero-LLM intercom
 

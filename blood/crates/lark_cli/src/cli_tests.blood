@@ -836,3 +836,32 @@ test "tui: Timers & Models tab renders live pkg/metrics latency card" {
     assert screen.contains("turns=12")
     assert screen.contains("p50=750ms")
 }
+
+test "repo_check and deploy_ops: shim markers, sha256_file_hex, and CLI arg parsing" {
+    assert line_matches_shim_marker("// TODO: remove this")
+    assert line_matches_shim_marker("backward compat layer")
+    assert line_matches_shim_marker("temporary hack for now")
+    assert !line_matches_shim_marker("clean pure-Blood implementation")
+    assert !line_matches_shim_marker("version v2 wire protocol")
+
+    assert parse_cli_args(["deploy"])? == CliCommand.Deploy
+    assert parse_cli_args(["setup", "--models-only"])? == CliCommand.Setup { models_only: true }
+    assert parse_cli_args(["auth", "login", "opencode-go"])? == CliCommand.AuthLogin { extra_args: ["opencode-go"] }
+    assert parse_cli_args(["check-repo", "--shims-only", "/tmp"])? == CliCommand.CheckRepo { dir: "/tmp", mode: RepoCheckMode.ShimsOnly }
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lark-repo-chk-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = tmp.join("abc.txt")?
+        std.sys.Fs.write(f, std.bytes.of_str("abc"))?
+        assert sha256_file_hex(f) == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+        let scripts_dir = std.path.join(tmp.path(), "scripts")
+        std.sys.Fs.make_dir_all(scripts_dir)?
+        std.sys.Fs.write(std.path.join(scripts_dir, "ok.sh"), std.bytes.of_str("#!/usr/bin/env bash\necho ok\n"))?
+        assert check_repo_shims(tmp.path())?.contains("PASS shim lint")
+
+        std.sys.Fs.write(std.path.join(scripts_dir, "bad.sh"), std.bytes.of_str("#!/usr/bin/env bash\ncmd || true\n"))?
+        assert (try check_repo_shims(tmp.path())).is_err()
+    }
+}

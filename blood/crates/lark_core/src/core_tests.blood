@@ -1020,3 +1020,18 @@ test "timers: Router.restore_timers prunes expired one-shots, advances recurring
         assert router.metrics_summary().terminals_online == 0i64
     }
 }
+
+test "dc: decode_voice_note_wav resamples WAV in pure Blood without spawning ffmpeg" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lark-dc-wav-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // Build a 24 kHz mono WAV clip and verify pure-Blood resample -> 16 kHz WAV.
+        let pcm24 = Vec.filled(960u64, 0x18u8)
+        let wav24 = lark_dsp.encode_wav16(pcm24.view_of(), 24_000u32)
+        let in_path = tmp.join("note.wav")?
+        std.sys.Fs.write(in_path, wav24)?
+        let out_wav = decode_voice_note_wav(in_path, tmp.path(), "/nonexistent/ffmpeg")?
+        let dec = lark_dsp.decode_wav16(out_wav.view_of())?
+        assert dec.sample_rate == lark_dsp.SAMPLE_RATE && dec.channels == 1u16 && !dec.pcm.is_empty()
+    }
+}

@@ -1,7 +1,6 @@
-/// Declarative Braun / Teenage Engineering `pkg/ui` instrument screens and live `BoardUiSession`.
-/// Every screen lays out via `pkg/ui` (`View.{stack,col,row,rect,image,text_box,spacer,on_click}`),
-/// encodes through `ui.engine.encode_gpu`, rasterizes to big-endian RGB565 on Departure Mono's
-/// 11px pixel grid, and routes board taps through `ui.Scene.input_with(.Move/.Down/.Up)`.
+/// Declarative Braun / Teenage Engineering pure-Blood instrument screens and live `BoardUiSession`.
+/// Every screen lays out via our zero-FFI `UiView` engine, rasterizes to big-endian RGB565 on
+/// Departure Mono's 11px pixel grid, and routes board taps directly against laid-out `HitTarget`s.
 namespace lark_pixel
 
 // ---- Action messages and screen union --------------------------------------
@@ -132,7 +131,7 @@ priv struct PreparedPair {
     pub label: str
     pub hdr_h: f32
     pub close_h: f32
-    pub qr_img: Option<ui.ImageId> = .None
+    pub qr_img: Option<UiImageId> = .None
     pub qr_side: f32 = 0.0
     pub close_msg: BoardMsg
 }
@@ -193,12 +192,12 @@ priv fn board_art_scale(spec: DisplaySpec) -> u32 {
     1
 }
 
-priv fn safe_insets(spec: DisplaySpec) -> ui.Insets {
+priv fn safe_insets(spec: DisplaySpec) -> UiInsets {
     let sx = spec.safe_x.to_f32()
     let sy = spec.safe_y.to_f32()
     let rx = (spec.w - spec.safe_x - spec.safe_w).to_f32()
     let ry = (spec.h - spec.safe_y - spec.safe_h).to_f32()
-    ui.Insets { left: sx, top: sy, right: rx, bottom: ry }
+    UiInsets { left: sx, top: sy, right: rx, bottom: ry }
 }
 
 priv fn nav_bar_px(spec: DisplaySpec, art_scale: u32) -> f32 {
@@ -231,36 +230,32 @@ priv fn screen_title_h(fonts: BoardFontSet, art_scale: u32, scale: u32) -> f32 {
     if lh > base { lh } else { base }
 }
 
-priv fn panel_style<Msg>(mut v: ui.View<Msg>, bg: Color, border: Color, border_w: f32, pad: ui.Insets) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(to_ui_color(bg)),
-        border: .Some(to_ui_color(border)),
+priv fn panel_style(mut _v: UiView, bg: Color, border: Color, border_w: f32, pad: UiInsets) -> UiStyle {
+    UiStyle {
+        bg: .Some(bg),
+        border: .Some(border),
         border_w,
-        radius: 0.0,
         pad,
-    })
+    }
 }
 
-priv fn sharp_style<Msg>(mut v: ui.View<Msg>, bg: Color, border: Option<Color>, border_w: f32) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(to_ui_color(bg)),
-        border: match border {
-            .Some(c) => .Some(to_ui_color(c))
-            .None => .None
-        },
+priv fn sharp_style(mut _v: UiView, bg: Color, border: Option<Color>, border_w: f32) -> UiStyle {
+    UiStyle {
+        bg: .Some(bg),
+        border,
         border_w,
-        radius: 0.0,
-        pad: ui.Insets.zero(),
-    })
+        pad: UiInsets.zero(),
+    }
 }
 
-priv fn text_style<Msg>(mut v: ui.View<Msg>, scale: u32, bold: bool, align: ui.TextAlign, color: Color) -> ui.StyleId {
-    v.style(ui.Style {
-        color: .Some(to_ui_color(color)),
-        font: dogica_font(scale, bold, align),
-        text_align: .Some(align),
-        pad: ui.Insets.zero(),
-    })
+priv fn text_style(mut _v: UiView, scale: u32, bold: bool, align: UiTextAlign, color: Color) -> UiStyle {
+    UiStyle {
+        color: .Some(color),
+        scale,
+        bold,
+        align,
+        pad: UiInsets.zero(),
+    }
 }
 
 priv fn add_action(mut actions: Vec<BoardActionEntry>, id: str, action: str, arg: str) -> BoardMsg {
@@ -557,7 +552,7 @@ priv fn prepare_screen(
                 let avail_w = spec.safe_w - 104 - 8
                 if avail_w < spec.safe_h { avail_w } else { spec.safe_h }
             }
-            let (qr_img, qr_side): (Option<ui.ImageId>, f32) = if trimmed.is_empty() {
+            let (qr_img, qr_side): (Option<UiImageId>, f32) = if trimmed.is_empty() {
                 (.None, max_qr.to_f32())
             } else {
                 match (try qr_encode_str(trimmed, .Low)).ok() {
@@ -639,47 +634,47 @@ priv fn prepare_screen(
 // ---- Reusable Braun / TE instrument chrome components ----------------------
 
 priv fn draw_nav_bar_ui(
-    mut v: ui.View<BoardMsg>,
+    mut v: UiView,
     spec: DisplaySpec,
     art_scale: u32,
     nav: PreparedNav,
 ) {
     let nav_h = nav_bar_px(spec, art_scale)
     let gap = 8.0
-    let btn_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, ui.Insets.zero())
+    let btn_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.zero())
     let ink_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_INK)
     let muted_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_MUTED)
     let prev_lbl = if spec.round { "Prev" } else { "< Prev" }
     let next_lbl = if spec.round { "Next" } else { "Next >" }
 
-    v.row("nav", ui.Box { w: .Fill, h: .Fixed(nav_h), gap, align: .Center }) { mut v =>
+    v.row("nav", UiBox { w: .Fill, h: .Fixed(nav_h), gap, align: .Center }) { mut v =>
         if nav.prev_msg is .Some(msg) {
-            v.col("nav_prev", ui.Box { style: btn_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("nav_prev", UiBox { style: btn_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 v.on_click(msg)
                 v.text_box("lbl", prev_lbl, .Fill, .Fill, ink_st)
             }
         } else if nav.total_pages > 1 {
             let p_str = "${nav.page + 1}/${nav.total_pages}"
-            v.col("nav_page_l", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("nav_page_l", UiBox { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 v.text_box("lbl", p_str, .Fill, .Fill, muted_st)
             }
         } else {
             v.spacer("nav_l_sp", .Fill, .Fill)
         }
 
-        v.col("nav_back", ui.Box { style: btn_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("nav_back", UiBox { style: btn_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.on_click(nav.back_msg)
             v.text_box("lbl", "Back", .Fill, .Fill, ink_st)
         }
 
         if nav.next_msg is .Some(msg) {
-            v.col("nav_next", ui.Box { style: btn_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("nav_next", UiBox { style: btn_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 v.on_click(msg)
                 v.text_box("lbl", next_lbl, .Fill, .Fill, ink_st)
             }
         } else if nav.page > 0 && nav.total_pages > 1 {
             let p_str = "${nav.page + 1}/${nav.total_pages}"
-            v.col("nav_page_r", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("nav_page_r", UiBox { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                 v.text_box("lbl", p_str, .Fill, .Fill, muted_st)
             }
         } else {
@@ -689,20 +684,20 @@ priv fn draw_nav_bar_ui(
 }
 
 priv fn draw_back_header_ui(
-    mut v: ui.View<BoardMsg>,
+    mut v: UiView,
     spec: DisplaySpec,
     title: str,
     back_msg: BoardMsg,
 ) {
     let hdr_h = 36.0
     let back_w = 36.0
-    let btn_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, ui.Insets.zero())
+    let btn_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.zero())
     let back_lbl_st = text_style(mut v, spec.body_scale, true, .Center, COLOR_INK)
     let title_st = text_style(mut v, spec.body_scale, true, .Left, COLOR_MUTED)
 
-    v.row("hdr_bar", ui.Box { w: .Fill, h: .Fixed(hdr_h), gap: 8.0, align: .Center }) { mut v =>
+    v.row("hdr_bar", UiBox { w: .Fill, h: .Fixed(hdr_h), gap: 8.0, align: .Center }) { mut v =>
         v.on_click(back_msg)
-        v.col("hdr_back", ui.Box { style: btn_st, w: .Fixed(back_w), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("hdr_back", UiBox { style: btn_st, w: .Fixed(back_w), h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.text_box("lbl", "<", .Fill, .Fill, back_lbl_st)
         }
         if !title.is_empty() {
@@ -715,7 +710,7 @@ priv fn draw_back_header_ui(
 
 /// Renders a symmetrical 12-bar Braun / TE geometric audio equalizer centered inside `height_px`.
 priv fn draw_audio_bars_ui(
-    mut v: ui.View<BoardMsg>,
+    mut v: UiView,
     id: str,
     bars: Vec<u8>,
     height_px: f32,
@@ -728,7 +723,7 @@ priv fn draw_audio_bars_ui(
     let pk_st = sharp_style(mut v, peak_color, .None, 0.0)
     let span = if height_px > min_bar_px { height_px - min_bar_px } else { 0.0 }
 
-    v.row(id, ui.Box { w: .Fill, h: .Fixed(height_px), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+    v.row(id, UiBox { w: .Fill, h: .Fixed(height_px), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
         for i in 0u64..AUDIO_BAR_COUNT {
             let lvl: u8 = if i < bars.len() { bars[i] } else { 0u8 }
             let bh = min_bar_px + (lvl.to_f32() / 100.0) * span
@@ -740,14 +735,14 @@ priv fn draw_audio_bars_ui(
             } else {
                 dim_st
             }
-            v.rect("b_${i}", ui.Box { style: st, w: .Fill, h: .Fixed(snapped_h) })
+            v.rect("b_${i}", UiBox { style: st, w: .Fill, h: .Fixed(snapped_h) })
         }
     }
 }
 
 // ---- Master pkg/ui declarative draw() for all instrument screens -----------
 
-priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
+priv fn draw_board_model(m: BoardDrawModel, mut v: UiView) {
     let spec = m.spec
     let art_scale = m.art_scale
     let wf = spec.w.to_f32()
@@ -758,19 +753,19 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
 
     match m.screen {
         .Empty => {
-            v.rect("empty_bg", ui.Box { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
+            v.rect("empty_bg", UiBox { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
         }
 
         .Home(h) => {
             let btn_h = nav_bar_px(spec, art_scale)
-            v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
+            v.stack("root", UiBox { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
                 // Full-screen dark charcoal instrument canvas (tap anywhere to listen when Idle/Sleeping).
-                v.rect("bg", ui.Box { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
+                v.rect("bg", UiBox { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
                 if h.listen_msg is .Some(lmsg) {
                     v.on_click(lmsg)
                 }
 
-                v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: safe_pad }) { mut v =>
+                v.col("chrome", UiBox { w: .Fill, h: .Fill, gap: 6.0, pad: safe_pad }) { mut v =>
                     match h.status {
                         .Idle | .Sleeping => {
                             let dot_col = if h.status is .Sleeping { COLOR_BAR_DIM } else { COLOR_MINT }
@@ -781,21 +776,21 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                             let date_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_MUTED)
                             let timer_txt_st = text_style(mut v, spec.body_scale, true, .Center, COLOR_SIGNAL)
                             let timer_bar_st = sharp_style(mut v, COLOR_SIGNAL, .None, 0.0)
-                            let timer_box_st = panel_style(mut v, COLOR_TILE_BG, COLOR_SIGNAL, 2.0, ui.Insets.xy(6.0, 0.0))
+                            let timer_box_st = panel_style(mut v, COLOR_TILE_BG, COLOR_SIGNAL, 2.0, UiInsets.xy(6.0, 0.0))
 
                             // Top station header + ready LED square.
-                            v.row("hdr", ui.Box { w: .Fill, h: .Fixed(h.body_lh), gap: 8.0, align: .Center }) { mut v =>
-                                v.rect("led", ui.Box { style: dot_st, w: .Fixed(8.0), h: .Fixed(8.0) })
+                            v.row("hdr", UiBox { w: .Fill, h: .Fixed(h.body_lh), gap: 8.0, align: .Center }) { mut v =>
+                                v.rect("led", UiBox { style: dot_st, w: .Fixed(8.0), h: .Fixed(8.0) })
                                 v.text_box("room", h.station_name, .Fill, .Fill, room_st)
                             }
-                            v.rect("rule", ui.Box { style: rule_st, w: .Fill, h: .Fixed(2.0) })
+                            v.rect("rule", UiBox { style: rule_st, w: .Fill, h: .Fixed(2.0) })
 
                             // Center hero clock + glanceable strip (timer / weather / date).
-                            v.col("face", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+                            v.col("face", UiBox { w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
                                 v.text_box("clock", h.clock_text, .Fill, .Fixed(h.clock_h), clock_st)
                                 if !h.timer_text.is_empty() {
-                                    v.row("tmr_pill", ui.Box { style: timer_box_st, w: .Fill, h: .Fixed(h.body_lh + 4.0), gap: 6.0, align: .Center }) { mut v =>
-                                        v.rect("tmr_mark", ui.Box { style: timer_bar_st, w: .Fixed(4.0), h: .Fixed(16.0) })
+                                    v.row("tmr_pill", UiBox { style: timer_box_st, w: .Fill, h: .Fixed(h.body_lh + 4.0), gap: 6.0, align: .Center }) { mut v =>
+                                        v.rect("tmr_mark", UiBox { style: timer_bar_st, w: .Fixed(4.0), h: .Fixed(16.0) })
                                         v.text_box("tmr_txt", h.timer_text, .Fill, .Fill, timer_txt_st)
                                     }
                                     if !h.weather_text.is_empty() {
@@ -812,12 +807,12 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                             }
 
                             // Bottom controls: Call + Menu.
-                            v.row("home_btns", ui.Box { w: .Fill, h: .Fixed(btn_h), gap: 8.0, align: .Center }) { mut v =>
+                            v.row("home_btns", UiBox { w: .Fill, h: .Fixed(btn_h), gap: 8.0, align: .Center }) { mut v =>
                                 if h.show_intercom {
                                     if h.intercom_msg is .Some(ic_msg) {
-                                        let ic_st = panel_style(mut v, COLOR_TILE_BG, COLOR_SIGNAL, 2.0, ui.Insets.zero())
+                                        let ic_st = panel_style(mut v, COLOR_TILE_BG, COLOR_SIGNAL, 2.0, UiInsets.zero())
                                         let ic_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_SIGNAL)
-                                        v.col("btn_intercom", ui.Box { style: ic_st, w: .Fixed(96.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                        v.col("btn_intercom", UiBox { style: ic_st, w: .Fixed(96.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
                                             v.on_click(ic_msg)
                                             v.text_box("ic_lbl", "Call", .Fill, .Fill, ic_txt)
                                         }
@@ -825,9 +820,9 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                                 }
                                 v.spacer("btn_gap", .Fill, .Fixed(1.0))
                                 if h.menu_msg is .Some(m_msg) {
-                                    let m_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, ui.Insets.zero())
+                                    let m_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.zero())
                                     let m_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_INK)
-                                    v.col("btn_menu", ui.Box { style: m_st, w: .Fixed(96.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                    v.col("btn_menu", UiBox { style: m_st, w: .Fixed(96.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
                                         v.on_click(m_msg)
                                         v.text_box("menu_lbl", "Menu", .Fill, .Fill, m_txt)
                                     }
@@ -838,30 +833,30 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                         .Recording => {
                             let led_st = sharp_style(mut v, COLOR_SIGNAL, .None, 0.0)
                             let rec_lbl_st = text_style(mut v, spec.body_scale, true, .Left, COLOR_SIGNAL)
-                            let c_st = panel_style(mut v, COLOR_TILE_BG, COLOR_DANGER, 2.0, ui.Insets.zero())
-                            let s_st = panel_style(mut v, COLOR_TILE_BG, COLOR_MINT, 2.0, ui.Insets.zero())
+                            let c_st = panel_style(mut v, COLOR_TILE_BG, COLOR_DANGER, 2.0, UiInsets.zero())
+                            let s_st = panel_style(mut v, COLOR_TILE_BG, COLOR_MINT, 2.0, UiInsets.zero())
                             let c_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_DANGER)
                             let s_txt = text_style(mut v, spec.body_scale, true, .Center, COLOR_MINT)
 
-                            v.row("hdr", ui.Box { w: .Fill, h: .Fixed(h.body_lh), gap: 8.0, align: .Center }) { mut v =>
-                                v.rect("led", ui.Box { style: led_st, w: .Fixed(8.0), h: .Fixed(8.0) })
+                            v.row("hdr", UiBox { w: .Fill, h: .Fixed(h.body_lh), gap: 8.0, align: .Center }) { mut v =>
+                                v.rect("led", UiBox { style: led_st, w: .Fixed(8.0), h: .Fixed(8.0) })
                                 v.text_box("lbl", "LISTENING", .Fill, .Fill, rec_lbl_st)
                             }
-                            v.rect("rule", ui.Box { style: rule_st, w: .Fill, h: .Fixed(2.0) })
+                            v.rect("rule", UiBox { style: rule_st, w: .Fill, h: .Fixed(2.0) })
 
-                            v.col("meter_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.col("meter_wrap", UiBox { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                                 draw_audio_bars_ui(mut v, "mic_bars", h.audio_bars, 108.0, 6.0, COLOR_SIGNAL, COLOR_INK)
                             }
 
-                            v.row("rec_btns", ui.Box { w: .Fill, h: .Fixed(btn_h), gap: 10.0, align: .Center }) { mut v =>
+                            v.row("rec_btns", UiBox { w: .Fill, h: .Fixed(btn_h), gap: 10.0, align: .Center }) { mut v =>
                                 if h.cancel_msg is .Some(cmsg) {
-                                    v.col("btn_cancel", ui.Box { style: c_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                    v.col("btn_cancel", UiBox { style: c_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                                         v.on_click(cmsg)
                                         v.text_box("lbl", "Cancel", .Fill, .Fill, c_txt)
                                     }
                                 }
                                 if h.send_msg is .Some(smsg) {
-                                    v.col("btn_send", ui.Box { style: s_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                    v.col("btn_send", UiBox { style: s_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                                         v.on_click(smsg)
                                         v.text_box("lbl", "Send", .Fill, .Fill, s_txt)
                                     }
@@ -875,25 +870,25 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                             let phase_st = text_style(mut v, spec.title_scale, true, .Center, COLOR_SIGNAL)
                             let track_st = sharp_style(mut v, COLOR_TILE_BG, .Some(COLOR_TILE_BORDER), 2.0)
                             let fill_st = sharp_style(mut v, COLOR_SIGNAL, .None, 0.0)
-                            let stop_st = panel_style(mut v, COLOR_TILE_BG, COLOR_DANGER, 2.0, ui.Insets.zero())
+                            let stop_st = panel_style(mut v, COLOR_TILE_BG, COLOR_DANGER, 2.0, UiInsets.zero())
                             let stop_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_DANGER)
 
-                            v.row("hdr", ui.Box { w: .Fill, h: .Fixed(h.body_lh), gap: 8.0, align: .Center }) { mut v =>
-                                v.rect("led", ui.Box { style: led_st, w: .Fixed(8.0), h: .Fixed(8.0) })
+                            v.row("hdr", UiBox { w: .Fill, h: .Fixed(h.body_lh), gap: 8.0, align: .Center }) { mut v =>
+                                v.rect("led", UiBox { style: led_st, w: .Fixed(8.0), h: .Fixed(8.0) })
                                 v.text_box("room", h.station_name, .Fill, .Fill, room_st)
                             }
-                            v.rect("rule", ui.Box { style: rule_st, w: .Fill, h: .Fixed(2.0) })
+                            v.rect("rule", UiBox { style: rule_st, w: .Fill, h: .Fixed(2.0) })
 
-                            v.col("work_body", ui.Box { w: .Fill, h: .Fill, gap: 14.0, align: .Center, justify: .Center }) { mut v =>
+                            v.col("work_body", UiBox { w: .Fill, h: .Fill, gap: 14.0, align: .Center, justify: .Center }) { mut v =>
                                 v.text_box("phase", h.status_label, .Fill, .Fixed(h.title_lh), phase_st)
-                                v.row("track", ui.Box { style: track_st, w: .Fixed(160.0), h: .Fixed(10.0), justify: .Center, align: .Center }) { mut v =>
-                                    v.rect("bar", ui.Box { style: fill_st, w: .Fixed(56.0), h: .Fill })
+                                v.row("track", UiBox { style: track_st, w: .Fixed(160.0), h: .Fixed(10.0), justify: .Center, align: .Center }) { mut v =>
+                                    v.rect("bar", UiBox { style: fill_st, w: .Fixed(56.0), h: .Fill })
                                 }
                             }
 
                             if h.stop_msg is .Some(st_msg) {
-                                v.row("stop_row", ui.Box { w: .Fill, h: .Fixed(btn_h), justify: .Center, align: .Center }) { mut v =>
-                                    v.col("btn_stop", ui.Box { style: stop_st, w: .Fixed(126.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                v.row("stop_row", UiBox { w: .Fill, h: .Fixed(btn_h), justify: .Center, align: .Center }) { mut v =>
+                                    v.col("btn_stop", UiBox { style: stop_st, w: .Fixed(126.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
                                         v.on_click(st_msg)
                                         v.text_box("lbl", "Stop", .Fill, .Fill, stop_txt)
                                     }
@@ -904,19 +899,19 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                         .Speaking => {
                             let led_st = sharp_style(mut v, COLOR_MINT, .None, 0.0)
                             let spk_lbl_st = text_style(mut v, spec.body_scale, true, .Left, COLOR_MINT)
-                            let card_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, ui.Insets.xy(8.0, 6.0))
+                            let card_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.xy(8.0, 6.0))
                             let body_txt = text_style(mut v, spec.body_scale, false, .Left, COLOR_INK)
-                            let stop_st = panel_style(mut v, COLOR_TILE_BG, COLOR_DANGER, 2.0, ui.Insets.zero())
+                            let stop_st = panel_style(mut v, COLOR_TILE_BG, COLOR_DANGER, 2.0, UiInsets.zero())
                             let stop_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_DANGER)
 
-                            v.row("hdr", ui.Box { w: .Fill, h: .Fixed(h.body_lh), gap: 8.0, align: .Center }) { mut v =>
-                                v.rect("led", ui.Box { style: led_st, w: .Fixed(8.0), h: .Fixed(8.0) })
+                            v.row("hdr", UiBox { w: .Fill, h: .Fixed(h.body_lh), gap: 8.0, align: .Center }) { mut v =>
+                                v.rect("led", UiBox { style: led_st, w: .Fixed(8.0), h: .Fixed(8.0) })
                                 v.text_box("lbl", h.station_name, .Fill, .Fill, spk_lbl_st)
                             }
                             draw_audio_bars_ui(mut v, "tts_bars", h.audio_bars, 28.0, 4.0, COLOR_MINT, COLOR_INK)
 
                             if !h.caption.is_empty() {
-                                v.col("speech_box", ui.Box { style: card_st, w: .Fill, h: .Fill }) { mut v =>
+                                v.col("speech_box", UiBox { style: card_st, w: .Fill, h: .Fill }) { mut v =>
                                     if h.stop_msg is .Some(st_msg) {
                                         v.on_click(st_msg)
                                     }
@@ -927,8 +922,8 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                             }
 
                             if h.stop_msg is .Some(st_msg) {
-                                v.row("stop_row", ui.Box { w: .Fill, h: .Fixed(btn_h), justify: .Center, align: .Center }) { mut v =>
-                                    v.col("btn_stop", ui.Box { style: stop_st, w: .Fixed(126.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                v.row("stop_row", UiBox { w: .Fill, h: .Fixed(btn_h), justify: .Center, align: .Center }) { mut v =>
+                                    v.col("btn_stop", UiBox { style: stop_st, w: .Fixed(126.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
                                         v.on_click(st_msg)
                                         v.text_box("lbl", "Stop", .Fill, .Fill, stop_txt)
                                     }
@@ -943,24 +938,24 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
         .TimerAlert(ta) => {
             let btn_h = nav_bar_px(spec, art_scale)
             let accent = if ta.ringing { COLOR_SIGNAL } else { COLOR_WARN }
-            let frame_st = panel_style(mut v, COLOR_PANEL_BG, accent, 4.0, ui.Insets.all(10.0))
+            let frame_st = panel_style(mut v, COLOR_PANEL_BG, accent, 4.0, UiInsets.all(10.0))
             let tag_st = text_style(mut v, spec.body_scale, true, .Center, accent)
             let rem_st = text_style(mut v, ta.clock_scale, true, .Center, COLOR_INK)
             let lbl_st = text_style(mut v, spec.body_scale, true, .Center, COLOR_MUTED)
-            let dis_st = panel_style(mut v, COLOR_TILE_BG, accent, 2.0, ui.Insets.zero())
+            let dis_st = panel_style(mut v, COLOR_TILE_BG, accent, 2.0, UiInsets.zero())
             let dis_txt = text_style(mut v, spec.body_scale, true, .Center, accent)
 
-            v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
-                v.rect("bg", ui.Box { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
+            v.stack("root", UiBox { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
+                v.rect("bg", UiBox { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
                 v.on_click(ta.dismiss_msg)
-                v.col("chrome", ui.Box { w: .Fill, h: .Fill, pad: safe_pad }) { mut v =>
-                    v.col("alert_frame", ui.Box { style: frame_st, w: .Fill, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                v.col("chrome", UiBox { w: .Fill, h: .Fill, pad: safe_pad }) { mut v =>
+                    v.col("alert_frame", UiBox { style: frame_st, w: .Fill, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
                         v.text_box("tag", if ta.ringing { "TIMER DONE" } else { "TIMER" }, .Fill, .Fixed(ta.body_lh), tag_st)
-                        v.col("center", ui.Box { w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
+                        v.col("center", UiBox { w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
                             v.text_box("rem", ta.remaining, .Fill, .Fixed(ta.clock_h), rem_st)
                             v.text_box("lbl", ta.label, .Fill, .Fixed(ta.body_lh), lbl_st)
                         }
-                        v.col("btn_dismiss", ui.Box { style: dis_st, w: .Fixed(140.0), h: .Fixed(btn_h), align: .Center, justify: .Center }) { mut v =>
+                        v.col("btn_dismiss", UiBox { style: dis_st, w: .Fixed(140.0), h: .Fixed(btn_h), align: .Center, justify: .Center }) { mut v =>
                             v.on_click(ta.dismiss_msg)
                             v.text_box("lbl", "Dismiss", .Fill, .Fill, dis_txt)
                         }
@@ -971,14 +966,14 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
 
         .MenuGrid(g) => {
             let title_st = text_style(mut v, spec.body_scale, true, .Center, COLOR_SIGNAL)
-            let tile_pad = ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 }
+            let tile_pad = UiInsets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 }
 
-            v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
-                v.rect("bg", ui.Box { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
-                v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: safe_pad }) { mut v =>
+            v.stack("root", UiBox { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
+                v.rect("bg", UiBox { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
+                v.col("chrome", UiBox { w: .Fill, h: .Fill, gap: 6.0, pad: safe_pad }) { mut v =>
                     v.text_box("title", g.title, .Fill, .Fixed(g.title_h), title_st)
 
-                    v.col("grid", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                    v.col("grid", UiBox { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
                         for row_i in 0u32..g.rows {
                             let idx = row_i.to_u64()
                             if idx < g.tiles.len() {
@@ -989,7 +984,7 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                                 let t_st = panel_style(mut v, COLOR_TILE_BG, bcol, 2.0, tile_pad)
                                 let tag_st = text_style(mut v, spec.body_scale, true, .Left, tag_col)
                                 let lbl_st = text_style(mut v, spec.body_scale, false, .Left, tcol)
-                                v.row_ix(idx, ui.Box { style: t_st, w: .Fill, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                                v.row_ix(idx, UiBox { style: t_st, w: .Fill, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
                                     v.on_click(tile.msg)
                                     v.text_box("tag", tile.index_tag, .Fixed(30.0), .Fill, tag_st)
                                     v.text_box("lbl", tile.label, .Fill, .Fill, lbl_st)
@@ -1010,24 +1005,24 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
             let muted_center = text_style(mut v, spec.body_scale, false, .Center, COLOR_MUTED)
             let lbl_st = text_style(mut v, spec.body_scale, true, .Left, COLOR_INK)
             let det_st = text_style(mut v, spec.body_scale, false, .Left, COLOR_MUTED)
-            let row_pad = ui.Insets { left: 10.0, top: 3.0, right: 8.0, bottom: 3.0 }
+            let row_pad = UiInsets { left: 10.0, top: 3.0, right: 8.0, bottom: 3.0 }
             let row_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, row_pad)
-            let empty_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, ui.Insets.zero())
+            let empty_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.zero())
             let accent_bar_st = sharp_style(mut v, COLOR_SIGNAL, .None, 0.0)
             let mint_bar_st = sharp_style(mut v, COLOR_MINT, .None, 0.0)
             let dim_bar_st = sharp_style(mut v, COLOR_BAR_DIM, .None, 0.0)
 
-            v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
-                v.rect("bg", ui.Box { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
-                v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: safe_pad }) { mut v =>
+            v.stack("root", UiBox { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
+                v.rect("bg", UiBox { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
+                v.col("chrome", UiBox { w: .Fill, h: .Fill, gap: 6.0, pad: safe_pad }) { mut v =>
                     v.text_box("title", lst.title, .Fill, .Fixed(lst.title_h), title_st)
 
                     if lst.rows.is_empty() {
-                        v.col("empty_panel", ui.Box { style: empty_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.col("empty_panel", UiBox { style: empty_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                             v.text_box("empty_lbl", lst.empty_text, .Fill, .Fill, muted_center)
                         }
                     } else {
-                        v.col("rows", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                        v.col("rows", UiBox { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
                             for i in 0u32..lst.per_page {
                                 let idx = i.to_u64()
                                 if idx < lst.rows.len() {
@@ -1039,11 +1034,11 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                                     } else {
                                         dim_bar_st
                                     }
-                                    v.row_ix(idx, ui.Box { style: row_st, w: .Fill, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                                    v.row_ix(idx, UiBox { style: row_st, w: .Fill, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
                                         v.on_click(row.msg)
-                                        v.rect("mark", ui.Box { style: bar_st, w: .Fixed(4.0), h: .Fixed(36.0) })
+                                        v.rect("mark", UiBox { style: bar_st, w: .Fixed(4.0), h: .Fixed(36.0) })
                                         if !row.detail.is_empty() {
-                                            v.col("txt", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+                                            v.col("txt", UiBox { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
                                                 v.text_box("lbl", row.label, .Fill, .Fixed(lst.line_h), lbl_st)
                                                 v.text_box("det", row.detail, .Fill, .Fixed(lst.line_h), det_st)
                                             }
@@ -1066,13 +1061,13 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
         .Detail(d) => {
             let title_st = text_style(mut v, spec.body_scale, true, .Center, COLOR_SIGNAL)
             let body_st = text_style(mut v, spec.body_scale, false, .Left, COLOR_INK)
-            let panel_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, ui.Insets.xy(8.0, 6.0))
+            let panel_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.xy(8.0, 6.0))
 
-            v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
-                v.rect("bg", ui.Box { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
-                v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: safe_pad }) { mut v =>
+            v.stack("root", UiBox { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
+                v.rect("bg", UiBox { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
+                v.col("chrome", UiBox { w: .Fill, h: .Fill, gap: 6.0, pad: safe_pad }) { mut v =>
                     v.text_box("title", d.title, .Fill, .Fixed(d.title_h), title_st)
-                    v.col("detail_panel", ui.Box { style: panel_st, w: .Fill, h: .Fill }) { mut v =>
+                    v.col("detail_panel", UiBox { style: panel_st, w: .Fill, h: .Fill }) { mut v =>
                         for i in 0u64..d.lines.len() {
                             v.text_box("ln_${i}", d.lines[i], .Fill, .Fixed(d.line_h), body_st)
                         }
@@ -1087,40 +1082,40 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
             let nav_h = nav_bar_px(spec, art_scale)
             let title_st = text_style(mut v, spec.title_scale, true, .Center, COLOR_SIGNAL)
             let pct_st = text_style(mut v, 3, true, .Center, COLOR_INK)
-            let bar_outer_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, ui.Insets.all(2.0))
+            let bar_outer_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.all(2.0))
             let bar_fill_st = sharp_style(mut v, COLOR_MINT, .None, 0.0)
-            let minus_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, ui.Insets.zero())
-            let plus_st = panel_style(mut v, COLOR_TILE_BG, COLOR_MINT, 2.0, ui.Insets.zero())
+            let minus_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.zero())
+            let plus_st = panel_style(mut v, COLOR_TILE_BG, COLOR_MINT, 2.0, UiInsets.zero())
             let minus_txt = text_style(mut v, 3, true, .Center, COLOR_INK)
             let plus_txt = text_style(mut v, 3, true, .Center, COLOR_MINT)
-            let back_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, ui.Insets.zero())
+            let back_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.zero())
             let back_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_INK)
 
             let inner_w_px = if spec.safe_w > 8 { spec.safe_w - 8 } else { 0u32 }
             let fill_w = ((inner_w_px * vol.level) / 100u32).to_f32()
 
-            v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
-                v.rect("bg", ui.Box { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
-                v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 9.0, pad: safe_pad }) { mut v =>
+            v.stack("root", UiBox { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
+                v.rect("bg", UiBox { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
+                v.col("chrome", UiBox { w: .Fill, h: .Fill, gap: 9.0, pad: safe_pad }) { mut v =>
                     v.text_box("title", "VOLUME", .Fill, .Fixed(vol.title_h), title_st)
                     v.text_box("pct", "${vol.level}%", .Fill, .Fixed(vol.pct_h), pct_st)
-                    v.row("bar", ui.Box { style: bar_outer_st, w: .Fill, h: .Fixed(bar_h) }) { mut v =>
+                    v.row("bar", UiBox { style: bar_outer_st, w: .Fill, h: .Fixed(bar_h) }) { mut v =>
                         if fill_w > 0.0 {
-                            v.rect("fill", ui.Box { style: bar_fill_st, w: .Fixed(fill_w), h: .Fill })
+                            v.rect("fill", UiBox { style: bar_fill_st, w: .Fixed(fill_w), h: .Fill })
                         }
                     }
-                    v.row("ctrl", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
-                        v.col("vol_down", ui.Box { style: minus_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.row("ctrl", UiBox { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                        v.col("vol_down", UiBox { style: minus_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                             v.on_click(vol.down_msg)
                             v.text_box("lbl", "-", .Fill, .Fill, minus_txt)
                         }
-                        v.col("vol_up", ui.Box { style: plus_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.col("vol_up", UiBox { style: plus_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                             v.on_click(vol.up_msg)
                             v.text_box("lbl", "+", .Fill, .Fill, plus_txt)
                         }
                     }
-                    v.row("back_row", ui.Box { w: .Fill, h: .Fixed(nav_h), justify: .Center, align: .Center }) { mut v =>
-                        v.col("vol_back", ui.Box { style: back_st, w: .Fixed(112.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.row("back_row", UiBox { w: .Fill, h: .Fixed(nav_h), justify: .Center, align: .Center }) { mut v =>
+                        v.col("vol_back", UiBox { style: back_st, w: .Fixed(112.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
                             v.on_click(vol.back_msg)
                             v.text_box("lbl", "Back", .Fill, .Fill, back_txt)
                         }
@@ -1130,24 +1125,24 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
         }
 
         .Pair(p) => {
-            let close_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, ui.Insets.zero())
+            let close_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.zero())
             let close_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_INK)
             let no_inv_st = sharp_style(mut v, COLOR_TILE_BG, .None, 0.0)
             let muted_center = text_style(mut v, spec.body_scale, false, .Center, COLOR_MUTED)
             let hdr_st = text_style(mut v, spec.body_scale, true, .Center, COLOR_SIGNAL)
 
-            v.col("root", ui.Box { style: bg_st, w: .Fixed(wf), h: .Fixed(hf), gap: 4.0, align: .Center, pad: safe_pad }) { mut v =>
+            v.col("root", UiBox { style: bg_st, w: .Fixed(wf), h: .Fixed(hf), gap: 4.0, align: .Center, pad: safe_pad }) { mut v =>
                 v.text_box("hdr", p.label, .Fill, .Fixed(p.hdr_h), hdr_st)
-                v.col("qr_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.col("qr_wrap", UiBox { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                     if p.qr_img is .Some(qid) {
-                        v.image("qr", ui.Size { w: p.qr_side, h: p.qr_side }, qid)
+                        v.image("qr", UiSize { w: p.qr_side, h: p.qr_side }, qid)
                     } else {
-                        v.col("no_qr", ui.Box { style: no_inv_st, w: .Fixed(p.qr_side), h: .Fixed(p.qr_side), align: .Center, justify: .Center }) { mut v =>
+                        v.col("no_qr", UiBox { style: no_inv_st, w: .Fixed(p.qr_side), h: .Fixed(p.qr_side), align: .Center, justify: .Center }) { mut v =>
                             v.text_box("lbl", "No invite", .Fill, .Fill, muted_center)
                         }
                     }
                 }
-                v.col("pair_close", ui.Box { style: close_st, w: .Fixed(112.0), h: .Fixed(p.close_h), align: .Center, justify: .Center }) { mut v =>
+                v.col("pair_close", UiBox { style: close_st, w: .Fixed(112.0), h: .Fixed(p.close_h), align: .Center, justify: .Center }) { mut v =>
                     v.on_click(p.close_msg)
                     v.text_box("lbl", "Close", .Fill, .Fill, close_txt)
                 }
@@ -1156,28 +1151,28 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
 
         .Stats(st) => {
             let title_st = text_style(mut v, spec.title_scale, true, .Center, COLOR_SIGNAL)
-            let empty_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, ui.Insets.zero())
+            let empty_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.zero())
             let muted_center = text_style(mut v, spec.body_scale, false, .Center, COLOR_MUTED)
-            let row_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, ui.Insets.xy(8.0, 0.0))
+            let row_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.xy(8.0, 0.0))
             let lbl_st = text_style(mut v, spec.body_scale, false, .Left, COLOR_MUTED)
             let val_st = text_style(mut v, spec.body_scale, true, .Right, COLOR_INK)
 
-            v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
-                v.rect("bg", ui.Box { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
-                v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: safe_pad }) { mut v =>
+            v.stack("root", UiBox { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
+                v.rect("bg", UiBox { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
+                v.col("chrome", UiBox { w: .Fill, h: .Fill, gap: 6.0, pad: safe_pad }) { mut v =>
                     v.text_box("title", "STATS", .Fill, .Fixed(st.title_h), title_st)
 
                     if st.rows.is_empty() {
-                        v.col("empty_panel", ui.Box { style: empty_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.col("empty_panel", UiBox { style: empty_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
                             v.text_box("lbl", "No stats", .Fill, .Fill, muted_center)
                         }
                     } else {
-                        v.col("rows", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                        v.col("rows", UiBox { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
                             for i in 0u32..st.per_page {
                                 let idx = i.to_u64()
                                 if idx < st.rows.len() {
                                     let r = st.rows[idx]
-                                    v.row_ix(idx, ui.Box { style: row_st, w: .Fill, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                                    v.row_ix(idx, UiBox { style: row_st, w: .Fill, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
                                         v.text_box("lbl", r.label, .Fixed(r.lbl_w), .Fill, lbl_st)
                                         v.text_box("val", r.value, .Fill, .Fill, val_st)
                                     }
@@ -1194,23 +1189,23 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
         }
 
         .CustomCard(cc) => {
-            let card_st = panel_style(mut v, COLOR_TILE_BG, cc.accent, 2.0, ui.Insets.zero())
+            let card_st = panel_style(mut v, COLOR_TILE_BG, cc.accent, 2.0, UiInsets.zero())
             let stripe_st = sharp_style(mut v, cc.accent, .None, 0.0)
             let hero_st = text_style(mut v, 3, true, .Center, cc.accent)
             let sub_h_st = text_style(mut v, spec.body_scale, true, .Center, cc.accent)
             let body_st = text_style(mut v, spec.body_scale, false, .Left, COLOR_INK)
             let pct_st = text_style(mut v, spec.body_scale, true, .Right, cc.accent)
-            let bar_outer_st = panel_style(mut v, COLOR_PANEL_BG, COLOR_TILE_BORDER, 2.0, ui.Insets.all(2.0))
+            let bar_outer_st = panel_style(mut v, COLOR_PANEL_BG, COLOR_TILE_BORDER, 2.0, UiInsets.all(2.0))
             let bar_fill_st = sharp_style(mut v, cc.accent, .None, 0.0)
 
-            v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
-                v.rect("bg", ui.Box { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
-                v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: safe_pad }) { mut v =>
+            v.stack("root", UiBox { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
+                v.rect("bg", UiBox { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
+                v.col("chrome", UiBox { w: .Fill, h: .Fill, gap: 6.0, pad: safe_pad }) { mut v =>
                     draw_back_header_ui(mut v, spec, cc.title, cc.back_msg)
-                    v.col("card", ui.Box { style: card_st, w: .Fill, h: .Fill }) { mut v =>
+                    v.col("card", UiBox { style: card_st, w: .Fill, h: .Fill }) { mut v =>
                         v.on_click(cc.back_msg)
-                        v.rect("stripe", ui.Box { style: stripe_st, w: .Fill, h: .Fixed(4.0) })
-                        v.col("content", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                        v.rect("stripe", UiBox { style: stripe_st, w: .Fill, h: .Fixed(4.0) })
+                        v.col("content", UiBox { w: .Fill, h: .Fill, gap: 6.0, pad: UiInsets.xy(10.0, 6.0) }) { mut v =>
                             if !cc.heading.is_empty() {
                                 if cc.hero_fits {
                                     v.text_box("heading", cc.heading, .Fill, .Fixed(cc.hero_h), hero_st)
@@ -1234,9 +1229,9 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
                                     clamped.to_f32()
                                 }
                                 v.text_box("pct_lbl", "${pct}%", .Fill, .Fixed(cc.pct_h), pct_st)
-                                v.row("prog_bar", ui.Box { style: bar_outer_st, w: .Fill, h: .Fixed(bar_h) }) { mut v =>
+                                v.row("prog_bar", UiBox { style: bar_outer_st, w: .Fill, h: .Fixed(bar_h) }) { mut v =>
                                     if fill_w > 0.0 {
-                                        v.rect("prog_fill", ui.Box { style: bar_fill_st, w: .Fixed(fill_w), h: .Fill })
+                                        v.rect("prog_fill", UiBox { style: bar_fill_st, w: .Fixed(fill_w), h: .Fill })
                                     }
                                 }
                             }
@@ -1248,38 +1243,28 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
     }
 }
 
-priv fn on_board_msg(mut m: BoardDrawModel, move msg: BoardMsg, move cmds: ui.Cmds<BoardMsg>) -> ui.Cmds<BoardMsg> {
-    m.last_clicked = .Some(msg)
-    cmds
-}
+// ---- Live per-terminal pure-Blood board UI session -------------------------
 
-// ---- Live per-terminal headless pkg/ui session -----------------------------
-
-/// Stateful headless `pkg/ui` board UI session owning a `ui.Scene<BoardMsg>`, `BoardBackend`,
-/// image bank, pure-Blood `BoardFontSet`, and declarative action table.
+/// Stateful headless pure-Blood board UI session owning an image bank, `BoardFontSet`,
+/// and current laid-out `HitTarget`s (zero FFI).
 pub struct BoardUiSession {
     pub spec: DisplaySpec
-    scene: ui.Scene<BoardMsg>
-    backend: BoardBackend
     images: BoardImageBank
     fonts: BoardFontSet
     model: BoardDrawModel
+    last_hits: Vec<HitTarget>
 }
 
-/// Creates a new headless `pkg/ui` session sized to `spec` with built-in Dogica bitmap fallback.
+/// Creates a new pure-Blood session sized to `spec` with built-in Dogica bitmap fallback.
 pub fn BoardUiSession.new(spec: DisplaySpec) -> BoardUiSession {
     BoardUiSession.with_fonts(spec, BoardFontSet.bitmap_only())
 }
 
-/// Creates a new headless `pkg/ui` session sized to `spec` using a loaded pure-Blood `BoardFontSet`.
+/// Creates a new pure-Blood session sized to `spec` using a loaded `BoardFontSet`.
 pub fn BoardUiSession.with_fonts(spec: DisplaySpec, move fonts: BoardFontSet) -> BoardUiSession {
-    let scene = ui.Scene.open<BoardMsg>(128, spec.w.to_f32(), spec.h.to_f32())
-    scene.prefer(.Instant)
     let art_scale = board_art_scale(spec)
     BoardUiSession {
         spec,
-        scene: move scene,
-        backend: BoardBackend.new(),
         images: BoardImageBank.new(),
         fonts: move fonts,
         model: BoardDrawModel {
@@ -1289,141 +1274,32 @@ pub fn BoardUiSession.with_fonts(spec: DisplaySpec, move fonts: BoardFontSet) ->
             actions: [],
             last_clicked: .None,
         },
+        last_hits: [],
     }
 }
 
-priv fn resolve_slot_msg(scene: ui.Scene<BoardMsg>, slot: u32) -> Option<BoardMsg> {
-    let idx = slot.to_u64()
-    if scene.routing.current is .Some(blk) {
-        if blk < scene.bindings.len() && idx < scene.bindings[blk].msgs.len() {
-            return .Some(scene.bindings[blk].msgs[idx])
-        }
-    }
-    if idx < scene.slab.v.msgs.len() {
-        return .Some(scene.slab.v.msgs[idx])
-    }
-    .None
-}
-
-/// Extracts current laid-out `HitTarget`s directly from `pkg/ui`'s committed `Projected.hits`.
+/// Returns the current laid-out `HitTarget`s in paint order.
 pub fn BoardUiSession.hits(s: BoardUiSession) -> Vec<HitTarget> {
-    let out: Vec<HitTarget> = Vec.with_capacity(s.backend.hits.len())
-    for h in s.backend.hits {
-        if resolve_slot_msg(s.scene, h.msg_slot) is .Some(msg) {
-            let idx = msg.action_idx.to_u64()
-            if idx < s.model.actions.len() {
-                let act = s.model.actions[idx]
-                out.push(HitTarget {
-                    id: act.id.clone(),
-                    action: act.action.clone(),
-                    arg: act.arg.clone(),
-                    x: h.x,
-                    y: h.y,
-                    w: h.w,
-                    h: h.h,
-                })
-            }
-        }
-    }
-    out
+    s.last_hits.clone()
 }
 
-/// Renders `screen` through `pkg/ui`'s layout + encode pipeline and software-rasterizes to RGB565-BE.
+/// Renders `screen` through our pure-Blood layout & RGB565-BE software rasterizer.
 pub fn BoardUiSession.render(mut s: BoardUiSession, screen: BoardScreen) -> RenderedScreen {
     let fonts = std.mem.replace(mut s.fonts, BoardFontSet.bitmap_only())
     let prepared = prepare_screen(s.spec, s.model.art_scale, fonts, screen, mut s.images, mut s.model.actions)
     s.model.screen = move prepared
     s.model.last_clicked = .None
-    s.scene.invalidate()
 
-    let cache_opt = std.mem.replace(mut fonts.cache, .None)
-    let reg_m: Option<FaceMetrics> = match fonts.regular { .Some(f) => .Some(face_metrics_of(f)), .None => .None }
-    let bold_m: Option<FaceMetrics> = match fonts.bold { .Some(f) => .Some(face_metrics_of(f)), .None => .None }
-    let mono_m: Option<FaceMetrics> = match fonts.mono { .Some(f) => .Some(face_metrics_of(f)), .None => .None }
-    let reg_font: Option<font.Font> = match fonts.regular {
-        .Some(f) => try { .Some(font.Font.open(f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
-        .None => .None
-    }
-    let bold_font: Option<font.Font> = match fonts.bold {
-        .Some(f) => try { .Some(font.Font.open(f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
-        .None => .None
-    }
-    let mono_font: Option<font.Font> = match fonts.mono {
-        .Some(f) => try { .Some(font.Font.open(f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
-        .None => .None
-    }
-    let shaper = FrameTextShaper {
-        reg_m,
-        bold_m,
-        mono_m,
-        reg_font,
-        bold_font,
-        mono_font,
-    }
-    let _ = s.scene.step_with(s.model, mut s.backend, shaper, draw_board_model)
-    let reg_face: Option<shape.Face> = match fonts.regular {
-        .Some(f) => try { .Some(shape.Face.open(f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
-        .None => .None
-    }
-    let bold_face: Option<shape.Face> = match fonts.bold {
-        .Some(f) => try { .Some(shape.Face.open(f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
-        .None => .None
-    }
-    let mono_face: Option<shape.Face> = match fonts.mono {
-        .Some(f) => try { .Some(shape.Face.open(f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
-        .None => .None
-    }
-    let fb = rasterize_frame_shaped(
-        s.backend.fb,
-        s.backend.text_bytes,
-        s.images,
-        fonts,
-        mut cache_opt,
-        reg_face,
-        bold_face,
-        mono_face,
-        s.spec.w,
-        s.spec.h,
-    )
-    fonts.cache = move cache_opt
+    let view = UiView.new()
+    draw_board_model(s.model, mut view)
+    let rendered = render_ui_view(mut view, s.spec.w, s.spec.h, s.images, mut fonts, s.model.actions.view_of())
     s.fonts = move fonts
-    let targets = s.hits()
-    RenderedScreen { fb: move fb, targets: move targets }
+    s.last_hits = rendered.targets.clone()
+    rendered
 }
 
-/// Routes a physical board touch `(x, y)` directly through `pkg/ui`'s `Scene.input_with`
-/// (`.Move -> .Down -> .Up`), returning the clicked `HitTarget` resolved by `View.on_click`.
+/// Routes a physical board touch `(x, y)` against the currently rendered screen's `HitTarget`s
+/// (topmost painted target wins).
 pub fn BoardUiSession.tap(mut s: BoardUiSession, x: u32, y: u32) -> Option<HitTarget> {
-    let fx = x.to_f32() + 0.5
-    let fy = y.to_f32() + 0.5
-    s.model.last_clicked = .None
-    s.scene.input_with(mut s.model, .Move { x: fx, y: fy }, draw_board_model, on_board_msg)
-    s.scene.input_with(mut s.model, .Down { x: fx, y: fy }, draw_board_model, on_board_msg)
-    s.scene.input_with(mut s.model, .Up { x: fx, y: fy }, draw_board_model, on_board_msg)
-    let .Some(msg) = s.model.last_clicked else { return .None }
-    let idx = msg.action_idx.to_u64()
-    if idx >= s.model.actions.len() { return .None }
-    let act = s.model.actions[idx]
-    let rx: u32 = 0
-    let ry: u32 = 0
-    let rw: u32 = 0
-    let rh: u32 = 0
-    for h in s.backend.hits {
-        if resolve_slot_msg(s.scene, h.msg_slot) is .Some(hm) && hm.action_idx == msg.action_idx {
-            rx = h.x
-            ry = h.y
-            rw = h.w
-            rh = h.h
-            break
-        }
-    }
-    .Some(HitTarget {
-        id: act.id.clone(),
-        action: act.action.clone(),
-        arg: act.arg.clone(),
-        x: rx,
-        y: ry,
-        w: rw,
-        h: rh,
-    })
+    hit_test(s.last_hits.view_of(), x, y)
 }

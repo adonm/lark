@@ -1,192 +1,104 @@
-/// Pure-Blood `pkg/ui` headless backend and software RGB565-BE rasterizer for ESP32-S3 boards.
+/// Pure-Blood zero-FFI retained layout engine and software RGB565-BE rasterizer for ESP32-S3 boards.
+/// Replaces desktop `pkg/ui` inside `lark_pixel` so `larkd` has zero FFI across all 9 daemon crates.
 namespace lark_pixel
 
-// ---- Color conversion between lark_pixel.Color and pkg/ui linear Color -----
+// ---- Layout & style primitives (pure Blood, zero FFI) ----------------------
 
-/// Converts an 8-bit sRGB `Color` into a `pkg/ui` linear sRGB `ui.Color`.
-pub fn to_ui_color(c: Color) -> ui.Color {
-    ui.Color.srgb(c.r, c.g, c.b, c.a.to_f32() / 255.0)
+pub const FACE_REGULAR: u8 = 0u8
+pub const FACE_BOLD: u8 = 1u8
+pub const FACE_MONO: u8 = 2u8
+
+@derive(Copy, Eq)
+pub enum UiAlign {
+    Start,
+    Center,
+    End,
 }
 
-/// Unpacks a linear-premultiplied `simd<f16, 4>` GPU instance color back to sRGB 8-bit `Color`.
-priv fn unpack_premul_f16(v: simd<f16, 4>) -> Color {
-    let arr = std.simd.f16x4.to_array(v)
-    let a = arr[3u64].to_f32()
-    if !(a > 0.0005) || !std.f32.is_finite(a) {
-        return COLOR_TRANSPARENT
-    }
-    let inv_a = 1.0 / a
-    let r = ui.linear_to_srgb_u8(arr[0u64].to_f32() * inv_a)
-    let g = ui.linear_to_srgb_u8(arr[1u64].to_f32() * inv_a)
-    let b = ui.linear_to_srgb_u8(arr[2u64].to_f32() * inv_a)
-    let a_u8 = (ui.clamp01(a) * 255.0 + 0.5).to_u8()
-    Color.rgba(r, g, b, a_u8)
+@derive(Copy, Eq)
+pub enum UiTextAlign {
+    Left,
+    Center,
+    Right,
 }
 
-// ---- Dogica TextSystem for pkg/ui layout -----------------------------------
+@derive(Copy, Eq)
+pub enum UiLen {
+    Fixed(f32),
+    Fill,
+}
 
-/// Maps an integer Dogica pixel scale (`1`, `2`, `3`, ...) to the canonical `pkg/ui` point size.
+@derive(Copy, Eq)
+pub struct UiInsets {
+    pub left: f32 = 0.0,
+    pub top: f32 = 0.0,
+    pub right: f32 = 0.0,
+    pub bottom: f32 = 0.0,
+}
+
+pub fn UiInsets.zero() -> UiInsets {
+    UiInsets {}
+}
+
+pub fn UiInsets.all(v: f32) -> UiInsets {
+    UiInsets { left: v, top: v, right: v, bottom: v }
+}
+
+pub fn UiInsets.xy(x: f32, y: f32) -> UiInsets {
+    UiInsets { left: x, top: y, right: x, bottom: y }
+}
+
+@derive(Copy, Eq)
+pub struct UiSize {
+    pub w: f32,
+    pub h: f32,
+}
+
+@derive(Copy, Eq)
+pub struct UiImageId {
+    pub raw: u32,
+}
+
+@derive(Copy, Eq)
+pub struct UiStyle {
+    pub bg: Option<Color> = .None,
+    pub border: Option<Color> = .None,
+    pub border_w: f32 = 0.0,
+    pub pad: UiInsets = UiInsets {},
+    pub color: Option<Color> = .None,
+    pub scale: u32 = 2u32,
+    pub bold: bool = false,
+    pub align: UiTextAlign = .Left,
+}
+
+@derive(Eq)
+pub struct UiBox {
+    pub style: UiStyle = UiStyle {},
+    pub w: UiLen = .Fill,
+    pub h: UiLen = .Fill,
+    pub gap: f32 = 0.0,
+    pub pad: UiInsets = UiInsets {},
+    pub align: UiAlign = .Start,
+    pub justify: UiAlign = .Start,
+}
+
+/// Maps an integer Dogica pixel scale (`1`, `2`, `3`, ...) to the canonical pixel height (`8 * scale`).
 pub fn dogica_pt_for_scale(scale: u32) -> f32 {
     let sc = if scale == 0 { 1u32 } else { scale }
     (sc * FONT_HEIGHT).to_f32()
 }
 
-/// Recovers the integer Dogica pixel scale from a `pkg/ui` point size (`8pt -> 1x`, `16pt -> 2x`, `24pt -> 3x`).
-pub fn dogica_scale_from_pt(pt: f32) -> u32 {
-    if !std.f32.is_finite(pt) || !(pt > 0.0) { return 1u32 }
-    let sc = ((pt + 4.0) / 8.0).to_i32()
-    if sc < 1 { 1u32 } else { sc.to_u32() }
+/// Snaps a layout coordinate cleanly to the nearest integer pixel edge.
+priv fn snap_px(v: f32) -> i32 {
+    if !std.f32.is_finite(v) { return 0i32 }
+    std.f32.round(v).to_i32()
 }
 
-/// Recovers the integer Dogica pixel scale from `TextRun.size_milli` (points * 16).
-priv fn dogica_scale_from_milli(size_milli: u16) -> u32 {
-    let pt = size_milli.to_f32() / 16.0
-    dogica_scale_from_pt(pt)
-}
+// ---- In-memory RGBA image bank ---------------------------------------------
 
-/// Convenience `ui.Font` constructor using exact Dogica pixel scale, boldness, and alignment.
-pub fn dogica_font(scale: u32, bold: bool, align: ui.TextAlign) -> ui.Font {
-    let face = if bold { ui.FACE_BOLD } else { ui.FACE_REGULAR }
-    ui.Font.aligned(dogica_pt_for_scale(scale), face, align)
-}
-
-priv fn slice_utf8(bytes: Vec<u8>, at: u32, len: u32) -> str {
-    let start = at.to_u64()
-    let count = len.to_u64()
-    if count == 0 || start >= bytes.len() { return "" }
-    let end = if start + count > bytes.len() { bytes.len() } else { start + count }
-    let sub: Vec<u8> = Vec.with_capacity(end - start)
-    sub.push_bytes(bytes[start..end])
-    (try sub.to_str()).ok() ?? ""
-}
-
-/// Zero-allocation UTF-8 scalar decoder over `bytes[pos..end]`, returning `(codepoint, next_pos)`.
-@budget(max_heap_allocs: 0)
-fn next_utf8_cp(bytes: Vec<u8>, pos: u64, end: u64) -> (u32, u64) {
-    let b0 = bytes[pos].to_u32()
-    if b0 < 0x80u32 {
-        return (b0, pos + 1u64)
-    }
-    if (b0 & 0xe0u32) == 0xc0u32 && pos + 1u64 < end {
-        let b1 = bytes[pos + 1u64].to_u32()
-        return (((b0 & 0x1fu32) << 6u32) | (b1 & 0x3fu32), pos + 2u64)
-    }
-    if (b0 & 0xf0u32) == 0xe0u32 && pos + 2u64 < end {
-        let b1 = bytes[pos + 1u64].to_u32()
-        let b2 = bytes[pos + 2u64].to_u32()
-        return (((b0 & 0x0fu32) << 12u32) | ((b1 & 0x3fu32) << 6u32) | (b2 & 0x3fu32), pos + 3u64)
-    }
-    if (b0 & 0xf8u32) == 0xf0u32 && pos + 3u64 < end {
-        let b1 = bytes[pos + 1u64].to_u32()
-        let b2 = bytes[pos + 2u64].to_u32()
-        let b3 = bytes[pos + 3u64].to_u32()
-        return (((b0 & 0x07u32) << 18u32) | ((b1 & 0x3fu32) << 12u32) | ((b2 & 0x3fu32) << 6u32) | (b3 & 0x3fu32), pos + 4u64)
-    }
-    (0x3fu32, pos + 1u64)
-}
-
-@budget(max_heap_allocs: 0)
-priv fn measure_utf8_span(bytes: Vec<u8>, start: u64, end: u64, sc: u32) -> u32 {
-    let w: u32 = 0
-    let p = start
-    while p < end {
-        let (cp, np) = next_utf8_cp(bytes, p, end)
-        p = np
-        if cp == '\n' { continue }
-        w = w.saturating_add(glyph_advance_cp(cp).to_u32() * sc)
-    }
-    w
-}
-
-/// Exact Dogica 8x8 pixel-font text metrics implementation for `pkg/ui`'s zero-alloc layout engine.
-@derive(Copy)
-pub struct DogicaText {}
-
-impl ui.engine.TextSystem for DogicaText {
-    @budget(max_heap_allocs: 0)
-    fn line(_t: DogicaText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
-        let sc = dogica_scale_from_pt(font.effective_pt())
-        let start = at.to_u64()
-        let end = if start + len.to_u64() > bytes.len() { bytes.len() } else { start + len.to_u64() }
-        let w = if start < end { measure_utf8_span(bytes, start, end, sc).to_f32() } else { 0.0 }
-        let h = (FONT_ASCENT * sc).to_f32()
-        ui.engine.GlyphMetrics { w, h, base: h, cap: h }
-    }
-
-    @budget(max_heap_allocs: 0)
-    fn wrap(_t: DogicaText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
-        let sc = dogica_scale_from_pt(font.effective_pt())
-        let start = at.to_u64()
-        let end = if start + len.to_u64() > bytes.len() { bytes.len() } else { start + len.to_u64() }
-        let ascent = (FONT_ASCENT * sc).to_f32()
-        if start >= end {
-            return ui.engine.GlyphMetrics { w: 0.0, h: ascent, base: ascent, cap: ascent }
-        }
-        let max_px: u32 = if !std.f32.is_finite(width) || !(width > 1.0) { 1u32 } else { width.to_u32() }
-        let space_w = glyph_advance_cp(' ').to_u32() * sc
-        let lines: u32 = 1
-        let max_w: u32 = 0
-        let cur_w: u32 = 0
-        let p = start
-        while p < end {
-            let (cp, np) = next_utf8_cp(bytes, p, end)
-            if cp == '\n' {
-                if cur_w > max_w { max_w = cur_w }
-                cur_w = 0
-                lines += 1
-                p = np
-                continue
-            }
-            if cp == ' ' || cp == '\t' || cp == '\r' {
-                p = np
-                continue
-            }
-            // Scan one word without allocating.
-            let word_w: u32 = 0
-            let wp = p
-            while wp < end {
-                let (wcp, nwp) = next_utf8_cp(bytes, wp, end)
-                if wcp == ' ' || wcp == '\t' || wcp == '\r' || wcp == '\n' { break }
-                word_w = word_w.saturating_add(glyph_advance_cp(wcp).to_u32() * sc)
-                wp = nwp
-            }
-            p = wp
-            let add_w = if cur_w == 0 { word_w } else { space_w + word_w }
-            if cur_w > 0 && cur_w + add_w > max_px {
-                if cur_w > max_w { max_w = cur_w }
-                lines += 1
-                cur_w = word_w
-            } else {
-                cur_w += add_w
-            }
-            while cur_w > max_px {
-                if max_px > max_w { max_w = max_px }
-                cur_w -= max_px
-                if cur_w > 0 { lines += 1 }
-            }
-        }
-        if cur_w > max_w { max_w = cur_w }
-        let total_h = if lines <= 1 {
-            ascent
-        } else {
-            ascent + ((lines - 1) * FONT_LINE_HEIGHT * sc).to_f32()
-        }
-        ui.engine.GlyphMetrics { w: max_w.to_f32(), h: total_h, base: ascent, cap: ascent }
-    }
-
-    @budget(max_heap_allocs: 0)
-    fn empty(_t: DogicaText, font: ui.Font) -> ui.engine.GlyphMetrics {
-        let sc = dogica_scale_from_pt(font.effective_pt())
-        let h = (FONT_ASCENT * sc).to_f32()
-        ui.engine.GlyphMetrics { w: 0.0, h, base: h, cap: h }
-    }
-}
-
-// ---- In-memory RGBA image bank for pkg/ui View.image -----------------------
-
-/// Per-frame table mapping `ui.ImageId` (1-based) to RGBA8 `PixelImage` sprites and scenes.
+/// Per-frame table mapping `UiImageId` (1-based) to RGBA8 `PixelImage` sprites and QR codes.
 pub struct BoardImageBank {
-    pub images: Vec<PixelImage>
+    pub images: Vec<PixelImage>,
 }
 
 pub fn BoardImageBank.new() -> BoardImageBank {
@@ -197,10 +109,10 @@ pub fn BoardImageBank.clear(mut bank: BoardImageBank) {
     bank.images.clear()
 }
 
-pub fn BoardImageBank.register(mut bank: BoardImageBank, move img: PixelImage) -> ui.ImageId {
+pub fn BoardImageBank.register(mut bank: BoardImageBank, move img: PixelImage) -> UiImageId {
     let idx = bank.images.len().to_u32() + 1u32
     bank.images.push(move img)
-    ui.ImageId { raw: idx }
+    UiImageId { raw: idx }
 }
 
 pub fn BoardImageBank.get(bank: BoardImageBank, raw_id: u32) -> Option<PixelImage> {
@@ -254,137 +166,255 @@ pub fn qr_to_image(qr: QrMatrix, max_px: u32) -> PixelImage {
     PixelImage { w: side_px, h: side_px, rgba: move rgba }
 }
 
-// ---- Pure-Blood pkg/ui Backend capturing encoded FrameBuffers + hits -------
+// ---- Flat pure-Blood UI tree builder & 2-pass layout engine ----------------
 
-/// Laid-out clickable hit rectangle recorded from `pkg/ui` projection.
 @derive(Copy, Eq)
-pub struct BoardHitRect {
-    pub msg_slot: u32
-    pub x: u32
-    pub y: u32
-    pub w: u32
-    pub h: u32
+priv enum UiNodeKind {
+    Stack,
+    Col,
+    Row,
+    Rect,
+    Text,
+    Image,
+    Spacer,
 }
 
-/// Pure-Blood `ui.engine.Backend` encoding committed `pkg/ui` frames directly into `FrameBuffers`.
-pub struct BoardBackend {
-    pub fb: ui.engine.FrameBuffers
-    pub text_bytes: Vec<u8>
-    pub hits: Vec<BoardHitRect>
+priv struct UiNode {
+    pub kind: UiNodeKind,
+    pub bx: UiBox,
+    pub text: str = "",
+    pub img_id: u32 = 0u32,
+    pub click_msg: Option<BoardMsg> = .None,
+    pub children: Vec<u64> = [],
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub w: f32 = 0.0,
+    pub h: f32 = 0.0,
 }
 
-pub fn BoardBackend.new() -> BoardBackend {
-    BoardBackend {
-        fb: ui.engine.FrameBuffers.new(),
-        text_bytes: Vec.with_capacity(4096),
-        hits: Vec.with_capacity(64),
+/// Pure-Blood declarative UI tree builder matching Lark's board layout DSL.
+pub struct UiView {
+    priv nodes: Vec<UiNode>,
+    priv roots: Vec<u64>,
+    priv stack: Vec<u64>,
+}
+
+pub fn UiView.new() -> UiView {
+    UiView {
+        nodes: Vec.with_capacity(64),
+        roots: [],
+        stack: [],
     }
 }
 
-priv fn clamp_rect_u32(r: ui.Rect) -> (u32, u32, u32, u32) {
-    let x0 = ui.snapped_edge(r.x)
-    let y0 = ui.snapped_edge(r.y)
-    let x1 = ui.snapped_edge(r.x + r.w)
-    let y1 = ui.snapped_edge(r.y + r.h)
-    let cx0: i64 = if x0 < 0 { 0 } else { x0 }
-    let cy0: i64 = if y0 < 0 { 0 } else { y0 }
-    let cw: i64 = if x1 > cx0 { x1 - cx0 } else { 0 }
-    let ch: i64 = if y1 > cy0 { y1 - cy0 } else { 0 }
-    (cx0.to_u32(), cy0.to_u32(), cw.to_u32(), ch.to_u32())
+priv fn UiView.push_node(mut v: UiView, move node: UiNode) -> u64 {
+    let idx = v.nodes.len()
+    v.nodes.push(move node)
+    if v.stack.is_empty() {
+        v.roots.push(idx)
+    } else {
+        let p = v.stack[v.stack.len() - 1u64]
+        v.nodes[p].children.push(idx)
+    }
+    idx
 }
 
-impl ui.engine.Backend for BoardBackend {
-    fn present(
-        mut b: BoardBackend,
-        decl: ui.engine.Decl,
-        shown: ui.engine.Shown,
-        out: ui.engine.Projected,
-        _kind: ui.engine.FrameKind,
-    ) {
-        b.fb.ensure_for(decl, shown)
-        ui.engine.encode_gpu(decl, shown, ui.tokens.Theme.Dark, mut b.fb)
-        b.text_bytes.clear()
-        if b.fb.text.len() > 0 {
-            b.text_bytes.push_bytes(b.fb.text.view_of())
-        } else {
-            b.text_bytes.push_bytes(decl.bytes.view_of())
-        }
-        b.hits.clear()
-        let n_decl = decl.len()
-        for h in out.hits {
-            let node = h.node.to_u64()
-            if node < n_decl {
-                if decl.msg[node] is .Some(slot) {
-                    let (hx, hy, hw, hh) = clamp_rect_u32(h.at)
-                    if hw > 0 && hh > 0 {
-                        b.hits.push(BoardHitRect { msg_slot: slot, x: hx, y: hy, w: hw, h: hh })
-                    }
-                }
+pub fn UiView.stack(mut v: UiView, _id: str, bx: UiBox, body: (mut UiView) -> ()) {
+    let idx = v.push_node(UiNode { kind: .Stack, bx: bx.clone() })
+    v.stack.push(idx)
+    body(mut v)
+    if !v.stack.is_empty() { v.stack.truncate(v.stack.len() - 1u64) }
+}
+
+pub fn UiView.col(mut v: UiView, _id: str, bx: UiBox, body: (mut UiView) -> ()) {
+    let idx = v.push_node(UiNode { kind: .Col, bx: bx.clone() })
+    v.stack.push(idx)
+    body(mut v)
+    if !v.stack.is_empty() { v.stack.truncate(v.stack.len() - 1u64) }
+}
+
+pub fn UiView.row(mut v: UiView, _id: str, bx: UiBox, body: (mut UiView) -> ()) {
+    let idx = v.push_node(UiNode { kind: .Row, bx: bx.clone() })
+    v.stack.push(idx)
+    body(mut v)
+    if !v.stack.is_empty() { v.stack.truncate(v.stack.len() - 1u64) }
+}
+
+pub fn UiView.row_ix(mut v: UiView, _ix: u64, bx: UiBox, body: (mut UiView) -> ()) {
+    let idx = v.push_node(UiNode { kind: .Row, bx: bx.clone() })
+    v.stack.push(idx)
+    body(mut v)
+    if !v.stack.is_empty() { v.stack.truncate(v.stack.len() - 1u64) }
+}
+
+pub fn UiView.rect(mut v: UiView, _id: str, bx: UiBox) {
+    let _ = v.push_node(UiNode { kind: .Rect, bx: bx.clone() })
+}
+
+pub fn UiView.text_box(mut v: UiView, _id: str, text: str, w: UiLen, h: UiLen, style: UiStyle) {
+    let _ = v.push_node(UiNode {
+        kind: .Text,
+        bx: UiBox { style, w, h },
+        text: text.clone(),
+    })
+}
+
+pub fn UiView.image(mut v: UiView, _id: str, sz: UiSize, img: UiImageId) {
+    let _ = v.push_node(UiNode {
+        kind: .Image,
+        bx: UiBox { w: .Fixed(sz.w), h: .Fixed(sz.h) },
+        img_id: img.raw,
+    })
+}
+
+pub fn UiView.spacer(mut v: UiView, _id: str, w: UiLen, h: UiLen) {
+    let _ = v.push_node(UiNode {
+        kind: .Spacer,
+        bx: UiBox { w, h },
+    })
+}
+
+pub fn UiView.on_click(mut v: UiView, msg: BoardMsg) {
+    if !v.stack.is_empty() {
+        let p = v.stack[v.stack.len() - 1u64]
+        v.nodes[p].click_msg = .Some(msg)
+    }
+}
+
+priv fn total_insets(bx: UiBox) -> UiInsets {
+    let bw = bx.style.border_w
+    UiInsets {
+        left: bx.pad.left + bx.style.pad.left + bw,
+        top: bx.pad.top + bx.style.pad.top + bw,
+        right: bx.pad.right + bx.style.pad.right + bw,
+        bottom: bx.pad.bottom + bx.style.pad.bottom + bw,
+    }
+}
+
+priv fn resolve_len(len: UiLen, avail: f32) -> f32 {
+    match len {
+        .Fixed(px) => if px < 0.0 { 0.0 } else { px },
+        .Fill => if avail < 0.0 { 0.0 } else { avail },
+    }
+}
+
+priv fn align_offset(align: UiAlign, avail: f32, size: f32) -> f32 {
+    if avail <= size { return 0.0 }
+    match align {
+        .Start => 0.0,
+        .Center => (avail - size) * 0.5,
+        .End => avail - size,
+    }
+}
+
+priv fn layout_node(mut nodes: Vec<UiNode>, idx: u64, x: f32, y: f32, w: f32, h: f32) {
+    nodes[idx].x = x
+    nodes[idx].y = y
+    nodes[idx].w = w
+    nodes[idx].h = h
+
+    let kind = nodes[idx].kind
+    let bx = nodes[idx].bx
+    let children = nodes[idx].children.clone()
+    let n = children.len()
+    if n == 0u64 { return }
+
+    let ins = total_insets(bx)
+    let cx = x + ins.left
+    let cy = y + ins.top
+    let cw = if w > ins.left + ins.right { w - ins.left - ins.right } else { 0.0 }
+    let ch = if h > ins.top + ins.bottom { h - ins.top - ins.bottom } else { 0.0 }
+
+    match kind {
+        .Stack => {
+            for i in 0u64..n {
+                let ci = children[i]
+                let cb = nodes[ci].bx
+                let child_w = resolve_len(cb.w, cw)
+                let child_h = resolve_len(cb.h, ch)
+                let ox = align_offset(bx.align, cw, child_w)
+                let oy = align_offset(bx.justify, ch, child_h)
+                layout_node(mut nodes, ci, cx + ox, cy + oy, child_w, child_h)
             }
         }
+        .Col => {
+            let total_gap = if n > 1u64 { bx.gap * (n - 1u64).to_f32() } else { 0.0 }
+            let fixed_sum: f32 = 0.0
+            let fill_count: u64 = 0u64
+            for i in 0u64..n {
+                match nodes[children[i]].bx.h {
+                    .Fixed(px) => { fixed_sum += if px < 0.0 { 0.0 } else { px } }
+                    .Fill => { fill_count += 1u64 }
+                }
+            }
+            let rem = if ch > fixed_sum + total_gap { ch - fixed_sum - total_gap } else { 0.0 }
+            let fill_each = if fill_count > 0u64 { rem / fill_count.to_f32() } else { 0.0 }
+            let used = fixed_sum + total_gap + fill_each * fill_count.to_f32()
+            let cur_y = cy + align_offset(bx.justify, ch, used)
+            for i in 0u64..n {
+                let ci = children[i]
+                let cb = nodes[ci].bx
+                let child_h = match cb.h {
+                    .Fixed(px) => if px < 0.0 { 0.0 } else { px },
+                    .Fill => fill_each,
+                }
+                let child_w = resolve_len(cb.w, cw)
+                let ox = align_offset(bx.align, cw, child_w)
+                layout_node(mut nodes, ci, cx + ox, cur_y, child_w, child_h)
+                cur_y += child_h + bx.gap
+            }
+        }
+        .Row => {
+            let total_gap = if n > 1u64 { bx.gap * (n - 1u64).to_f32() } else { 0.0 }
+            let fixed_sum: f32 = 0.0
+            let fill_count: u64 = 0u64
+            for i in 0u64..n {
+                match nodes[children[i]].bx.w {
+                    .Fixed(px) => { fixed_sum += if px < 0.0 { 0.0 } else { px } }
+                    .Fill => { fill_count += 1u64 }
+                }
+            }
+            let rem = if cw > fixed_sum + total_gap { cw - fixed_sum - total_gap } else { 0.0 }
+            let fill_each = if fill_count > 0u64 { rem / fill_count.to_f32() } else { 0.0 }
+            let used = fixed_sum + total_gap + fill_each * fill_count.to_f32()
+            let cur_x = cx + align_offset(bx.justify, cw, used)
+            for i in 0u64..n {
+                let ci = children[i]
+                let cb = nodes[ci].bx
+                let child_w = match cb.w {
+                    .Fixed(px) => if px < 0.0 { 0.0 } else { px },
+                    .Fill => fill_each,
+                }
+                let child_h = resolve_len(cb.h, ch)
+                let oy = align_offset(bx.align, ch, child_h)
+                layout_node(mut nodes, ci, cur_x, cy + oy, child_w, child_h)
+                cur_x += child_w + bx.gap
+            }
+        }
+        _ => ()
     }
-
-    fn access(mut _b: BoardBackend, _a: ui.engine.Access) {}
-
-    fn fullscreen(mut _b: BoardBackend) {}
-
-    fn projects_paint() -> bool { false }
 }
 
-// ---- Software Rasterizer: FrameBuffers -> big-endian RGB565 Framebuffer ----
+// ---- Software Rasterizer: UiTree -> big-endian RGB565 Framebuffer ----------
 
 @derive(Copy, Eq)
 priv struct PixClip {
-    pub x0: i32
-    pub y0: i32
-    pub x1: i32
-    pub y1: i32
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
 }
 
-priv fn full_clip(w: u32, h: u32) -> PixClip {
-    PixClip { x0: 0, y0: 0, x1: w.to_i32(), y1: h.to_i32() }
-}
-
-priv fn empty_pix_clip() -> PixClip {
-    PixClip { x0: 0, y0: 0, x1: 0, y1: 0 }
-}
-
-priv fn resolve_inline_clip(c: simd<f32, 4>, w: u32, h: u32) -> PixClip {
-    let a = std.simd.f32x4.to_array(c)
-    let cx = a[0u64]
-    let cy = a[1u64]
-    let cw = a[2u64]
-    let ch = a[3u64]
-    if cx == 0.0 && cy == 0.0 && cw == 0.0 && ch == 0.0 {
-        return full_clip(w, h)
-    }
-    if !(cw > 0.0 && ch > 0.0) || !std.f32.is_finite(cx) || !std.f32.is_finite(cy) {
-        return empty_pix_clip()
-    }
-    let x0 = ui.snapped_edge(cx).to_i32()
-    let y0 = ui.snapped_edge(cy).to_i32()
-    let x1 = ui.snapped_edge(cx + cw).to_i32()
-    let y1 = ui.snapped_edge(cy + ch).to_i32()
-    let fx0 = if x0 < 0 { 0i32 } else { x0 }
-    let fy0 = if y0 < 0 { 0i32 } else { y0 }
-    let fx1 = if x1 > w.to_i32() { w.to_i32() } else { x1 }
-    let fy1 = if y1 > h.to_i32() { h.to_i32() } else { y1 }
-    if fx0 >= fx1 || fy0 >= fy1 {
-        empty_pix_clip()
+priv fn intersect_clip(a: PixClip, b: PixClip) -> PixClip {
+    let x0 = if a.x0 > b.x0 { a.x0 } else { b.x0 }
+    let y0 = if a.y0 > b.y0 { a.y0 } else { b.y0 }
+    let x1 = if a.x1 < b.x1 { a.x1 } else { b.x1 }
+    let y1 = if a.y1 < b.y1 { a.y1 } else { b.y1 }
+    if x0 >= x1 || y0 >= y1 {
+        PixClip { x0: 0, y0: 0, x1: 0, y1: 0 }
     } else {
-        PixClip { x0: fx0, y0: fy0, x1: fx1, y1: fy1 }
+        PixClip { x0, y0, x1, y1 }
     }
-}
-
-priv fn resolve_indexed_clip(clips: [ui.engine.ClipRect], cix: u32, w: u32, h: u32) -> PixClip {
-    if cix == ui.engine.NO_CLIP {
-        return full_clip(w, h)
-    }
-    let idx = cix.to_u64()
-    if idx >= clips.len() {
-        return empty_pix_clip()
-    }
-    resolve_inline_clip(clips[idx].rect, w, h)
 }
 
 priv fn fill_clipped_rect(mut fb: Framebuffer, x0: i32, y0: i32, x1: i32, y1: i32, clip: PixClip, col: Color) {
@@ -394,237 +424,86 @@ priv fn fill_clipped_rect(mut fb: Framebuffer, x0: i32, y0: i32, x1: i32, y1: i3
     let rx1 = if x1 < clip.x1 { x1 } else { clip.x1 }
     let ry1 = if y1 < clip.y1 { y1 } else { clip.y1 }
     if rx0 >= rx1 || ry0 >= ry1 { return }
-    fb.fill_rect(rx0.to_u32(), ry0.to_u32(), (rx1 - rx0).to_u32(), (ry1 - ry0).to_u32(), col)
-}
-
-priv fn rasterize_quad(mut fb: Framebuffer, q: ui.engine.QuadInst, clips: [ui.engine.ClipRect]) {
-    let clip = if (q.flags & ui.engine.QUAD_CLIP_INDEX) != 0u32 {
-        resolve_indexed_clip(clips, (q.flags >> 16u32) & 0xFFFFu32, fb.w, fb.h)
-    } else {
-        resolve_inline_clip(q.clip, fb.w, fb.h)
-    }
-    if clip.x0 >= clip.x1 || clip.y0 >= clip.y1 { return }
-
-    let r = std.simd.f32x4.to_array(q.rect)
-    let x0 = ui.snapped_edge(r[0u64]).to_i32()
-    let y0 = ui.snapped_edge(r[1u64]).to_i32()
-    let x1 = ui.snapped_edge(r[0u64] + r[2u64]).to_i32()
-    let y1 = ui.snapped_edge(r[1u64] + r[3u64]).to_i32()
-    if x0 >= x1 || y0 >= y1 { return }
-
-    let fill = unpack_premul_f16(q.fill)
-    let second = unpack_premul_f16(q.second_ink)
-    let b_arr = std.simd.f16x4.to_array(q.border)
-    let r_arr = std.simd.f16x4.to_array(q.radii)
-    let bw_f = b_arr[0u64].to_f32()
-    let rad_f = r_arr[0u64].to_f32()
-    let bw = if bw_f >= 0.5 { ui.snapped_edge(bw_f).to_i32() } else { 0i32 }
-    let rad = if rad_f >= 0.5 { ui.snapped_edge(rad_f).to_i32() } else { 0i32 }
-
-    if q.kind == ui.engine.QUAD_GRADIENT {
-        let sh = std.simd.f16x4.to_array(q.shadow)
-        let vertical = sh[0u64].to_f32() > 0.5
-        let rx0 = if x0 > clip.x0 { x0 } else { clip.x0 }
-        let ry0 = if y0 > clip.y0 { y0 } else { clip.y0 }
-        let rx1 = if x1 < clip.x1 { x1 } else { clip.x1 }
-        let ry1 = if y1 < clip.y1 { y1 } else { clip.y1 }
-        let span = if vertical { (y1 - y0).to_i64() } else { (x1 - x0).to_i64() }
-        if span <= 0 || rx0 >= rx1 || ry0 >= ry1 { return }
+    if col.a == 255 {
+        let (hi, lo) = rgb565_be_bytes(col.r, col.g, col.b)
+        let stride = fb.w.to_u64()
         for py in ry0..ry1 {
+            let row = py.to_u64() * stride
             for px in rx0..rx1 {
-                let pos = if vertical { (py - y0).to_i64() } else { (px - x0).to_i64() }
-                let t = pos * 255 / span
-                let inv = 255 - t
-                let cr = ((fill.r.to_i64() * inv + second.r.to_i64() * t + 127) / 255).to_u8()
-                let cg = ((fill.g.to_i64() * inv + second.g.to_i64() * t + 127) / 255).to_u8()
-                let cb = ((fill.b.to_i64() * inv + second.b.to_i64() * t + 127) / 255).to_u8()
-                let ca = ((fill.a.to_i64() * inv + second.a.to_i64() * t + 127) / 255).to_u8()
-                fb.set_pixel(px.to_u32(), py.to_u32(), Color.rgba(cr, cg, cb, ca))
+                let off = (row + px.to_u64()) * 2
+                fb.pixels[off] = hi
+                fb.pixels[off + 1] = lo
             }
         }
-        return
-    }
-
-    let w = x1 - x0
-    let h = y1 - y0
-    if bw > 0 && bw * 2 < w && bw * 2 < h {
-        // Interior fill inside border.
-        if fill.a > 0 {
-            fill_clipped_rect(mut fb, x0 + bw, y0 + bw, x1 - bw, y1 - bw, clip, fill)
-        }
-        // Crisp pixel-art border: cut corners by `min(rad, bw)` when radius > 0 (exact match to PixelCanvas.panel).
-        if second.a > 0 {
-            let cut = if rad > 0 { if rad < bw { rad } else { bw } } else { 0i32 }
-            fill_clipped_rect(mut fb, x0 + cut, y0, x1 - cut, y0 + bw, clip, second)
-            fill_clipped_rect(mut fb, x0 + cut, y1 - bw, x1 - cut, y1, clip, second)
-            fill_clipped_rect(mut fb, x0, y0 + cut, x0 + bw, y1 - cut, clip, second)
-            fill_clipped_rect(mut fb, x1 - bw, y0 + cut, x1, y1 - cut, clip, second)
-        }
-    } else if bw > 0 && second.a > 0 {
-        fill_clipped_rect(mut fb, x0, y0, x1, y1, clip, second)
-    } else if fill.a > 0 {
-        if rad > 0 && rad * 2 < w && rad * 2 < h {
-            fill_clipped_rect(mut fb, x0 + rad, y0, x1 - rad, y0 + rad, clip, fill)
-            fill_clipped_rect(mut fb, x0, y0 + rad, x1, y1 - rad, clip, fill)
-            fill_clipped_rect(mut fb, x0 + rad, y1 - rad, x1 - rad, y1, clip, fill)
-        } else {
-            fill_clipped_rect(mut fb, x0, y0, x1, y1, clip, fill)
+    } else {
+        for py in ry0..ry1 {
+            for px in rx0..rx1 {
+                fb.blend_pixel(px.to_u32(), py.to_u32(), col)
+            }
         }
     }
 }
 
-priv fn rasterize_image(mut fb: Framebuffer, im: ui.engine.ImageInst, clips: [ui.engine.ClipRect], bank: BoardImageBank) {
-    let .Some(img) = bank.get(im.image) else { return }
-    if img.w == 0 || img.h == 0 || img.rgba.len() < img.w.to_u64() * img.h.to_u64() * 4 { return }
-
-    let clip = if (im.flags & ui.engine.IMAGE_CLIP_INDEX) != 0u32 {
-        resolve_indexed_clip(clips, (im.flags >> 16u32) & 0xFFFFu32, fb.w, fb.h)
-    } else {
-        resolve_inline_clip(im.clip, fb.w, fb.h)
+priv fn paint_box_chrome(mut fb: Framebuffer, x0: i32, y0: i32, x1: i32, y1: i32, style: UiStyle, clip: PixClip) {
+    if style.bg is .Some(bg) {
+        fill_clipped_rect(mut fb, x0, y0, x1, y1, clip, bg)
     }
-    if clip.x0 >= clip.x1 || clip.y0 >= clip.y1 { return }
+    if style.border is .Some(bc) && style.border_w > 0.0 {
+        let bw = snap_px(style.border_w)
+        let eff_bw = if bw < 1 { 1i32 } else { bw }
+        fill_clipped_rect(mut fb, x0, y0, x1, y0 + eff_bw, clip, bc)
+        fill_clipped_rect(mut fb, x0, y1 - eff_bw, x1, y1, clip, bc)
+        fill_clipped_rect(mut fb, x0, y0 + eff_bw, x0 + eff_bw, y1 - eff_bw, clip, bc)
+        fill_clipped_rect(mut fb, x1 - eff_bw, y0 + eff_bw, x1, y1 - eff_bw, clip, bc)
+    }
+}
 
-    let r = std.simd.f32x4.to_array(im.rect)
-    let x0 = ui.snapped_edge(r[0u64]).to_i32()
-    let y0 = ui.snapped_edge(r[1u64]).to_i32()
-    let x1 = ui.snapped_edge(r[0u64] + r[2u64]).to_i32()
-    let y1 = ui.snapped_edge(r[1u64] + r[3u64]).to_i32()
+priv fn draw_image_clipped(
+    mut fb: Framebuffer,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    img: PixelImage,
+    clip: PixClip,
+) {
     let dw = x1 - x0
     let dh = y1 - y0
-    if dw <= 0 || dh <= 0 { return }
-
-    let t_arr = std.simd.f16x4.to_array(im.tint)
-    let alpha_mul = (ui.clamp01(t_arr[3u64].to_f32()) * 255.0 + 0.5).to_u32()
-    if alpha_mul == 0u32 { return }
-
+    if dw <= 0 || dh <= 0 || img.w == 0 || img.h == 0 { return }
     let rx0 = if x0 > clip.x0 { x0 } else { clip.x0 }
     let ry0 = if y0 > clip.y0 { y0 } else { clip.y0 }
     let rx1 = if x1 < clip.x1 { x1 } else { clip.x1 }
     let ry1 = if y1 < clip.y1 { y1 } else { clip.y1 }
     if rx0 >= rx1 || ry0 >= ry1 { return }
 
-    let uv = std.simd.f32x4.to_array(im.uv)
     let sw = img.w.to_i64()
     let sh = img.h.to_i64()
     let dw64 = dw.to_i64()
     let dh64 = dh.to_i64()
-    let full_uv = uv[0u64] == 0.0 && uv[1u64] == 0.0 && uv[2u64] == 1.0 && uv[3u64] == 1.0
     let stride_fb = fb.w.to_u64()
     let stride_img = img.w.to_u64()
 
     for py in ry0..ry1 {
-        let sy_i64 = if full_uv {
-            ((py - y0).to_i64() * sh) / dh64
-        } else {
-            let v = uv[1u64] + ((py - y0).to_f32() + 0.5) / dh.to_f32() * (uv[3u64] - uv[1u64])
-            (v * sh.to_f32()).to_i64()
-        }
+        let sy_i64 = ((py - y0).to_i64() * sh) / dh64
         let sy: u64 = if sy_i64 < 0 { 0 } else if sy_i64 >= sh { (sh - 1).to_u64() } else { sy_i64.to_u64() }
         let srow = sy * stride_img
         let drow = py.to_u64() * stride_fb
         for px in rx0..rx1 {
-            let sx_i64 = if full_uv {
-                ((px - x0).to_i64() * sw) / dw64
-            } else {
-                let u = uv[0u64] + ((px - x0).to_f32() + 0.5) / dw.to_f32() * (uv[2u64] - uv[0u64])
-                (u * sw.to_f32()).to_i64()
-            }
+            let sx_i64 = ((px - x0).to_i64() * sw) / dw64
             let sx: u64 = if sx_i64 < 0 { 0 } else if sx_i64 >= sw { (sw - 1).to_u64() } else { sx_i64.to_u64() }
             let soff = (srow + sx) * 4
-            let sa = img.rgba[soff + 3].to_u32()
-            if sa == 0u32 { continue }
-            let eff_a = if alpha_mul == 255u32 { sa } else { (sa * alpha_mul + 127u32) / 255u32 }
-            if eff_a == 0u32 { continue }
+            let sa = img.rgba[soff + 3]
+            if sa == 0u8 { continue }
             let sr = img.rgba[soff]
             let sg = img.rgba[soff + 1]
             let sb = img.rgba[soff + 2]
-            if eff_a == 255u32 {
+            if sa == 255u8 {
                 let (hi, lo) = rgb565_be_bytes(sr, sg, sb)
                 let doff = (drow + px.to_u64()) * 2
                 fb.pixels[doff] = hi
                 fb.pixels[doff + 1] = lo
             } else {
-                fb.blend_pixel(px.to_u32(), py.to_u32(), Color.rgba(sr, sg, sb, eff_a.to_u8()))
-            }
-        }
-    }
-}
-
-priv fn draw_line_clipped(mut fb: Framebuffer, x0: i32, y0: i32, x1: i32, y1: i32, half_w: i32, clip: PixClip, col: Color) {
-    if col.a == 0 { return }
-    let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
-    let dy = if y1 >= y0 { y1 - y0 } else { y0 - y1 }
-    let sx: i32 = if x0 < x1 { 1 } else { -1 }
-    let sy: i32 = if y0 < y1 { 1 } else { -1 }
-    let err = dx - dy
-    let cx = x0
-    let cy = y0
-    let r = if half_w < 0 { 0i32 } else { half_w }
-    loop {
-        fill_clipped_rect(mut fb, cx - r, cy - r, cx + r + 1, cy + r + 1, clip, col)
-        if cx == x1 && cy == y1 { break }
-        let e2 = err * 2
-        if e2 > -dy {
-            err -= dy
-            cx += sx
-        }
-        if e2 < dx {
-            err += dx
-            cy += sy
-        }
-    }
-}
-
-priv fn rasterize_stroke(mut fb: Framebuffer, s: ui.engine.StrokeInst, clips: [ui.engine.ClipRect]) {
-    let m = std.simd.u32x4.to_array(s.meta)
-    let clip = resolve_indexed_clip(clips, m[0u64], fb.w, fb.h)
-    if clip.x0 >= clip.x1 || clip.y0 >= clip.y1 { return }
-    let col = unpack_premul_f16(s.ink)
-    if col.a == 0 { return }
-    let c = std.simd.f32x4.to_array(s.ctrl)
-    let ew = std.simd.f32x4.to_array(s.end_w)
-    let hw = ui.snapped_edge(ew[2u64]).to_i32()
-    draw_line_clipped(
-        mut fb,
-        ui.snapped_edge(c[0u64]).to_i32(),
-        ui.snapped_edge(c[1u64]).to_i32(),
-        ui.snapped_edge(ew[0u64]).to_i32(),
-        ui.snapped_edge(ew[1u64]).to_i32(),
-        hw,
-        clip,
-        col,
-    )
-}
-
-priv fn rasterize_tri(mut fb: Framebuffer, t: ui.engine.TriInst, clips: [ui.engine.ClipRect]) {
-    let m = std.simd.u32x4.to_array(t.meta)
-    let clip = resolve_indexed_clip(clips, m[0u64], fb.w, fb.h)
-    if clip.x0 >= clip.x1 || clip.y0 >= clip.y1 { return }
-    let col = unpack_premul_f16(t.ink_a)
-    if col.a == 0 { return }
-    let a = std.simd.f32x2.to_array(t.a)
-    let b = std.simd.f32x2.to_array(t.b)
-    let c = std.simd.f32x2.to_array(t.c)
-    let min_x = ui.snapped_edge(std.num.min<f32>(a[0u64], std.num.min<f32>(b[0u64], c[0u64]))).to_i32()
-    let max_x = ui.snapped_edge(std.num.max<f32>(a[0u64], std.num.max<f32>(b[0u64], c[0u64]))).to_i32()
-    let min_y = ui.snapped_edge(std.num.min<f32>(a[1u64], std.num.min<f32>(b[1u64], c[1u64]))).to_i32()
-    let max_y = ui.snapped_edge(std.num.max<f32>(a[1u64], std.num.max<f32>(b[1u64], c[1u64]))).to_i32()
-    let rx0 = if min_x > clip.x0 { min_x } else { clip.x0 }
-    let ry0 = if min_y > clip.y0 { min_y } else { clip.y0 }
-    let rx1 = if max_x < clip.x1 { max_x } else { clip.x1 }
-    let ry1 = if max_y < clip.y1 { max_y } else { clip.y1 }
-    let area = (b[0u64] - a[0u64]) * (c[1u64] - a[1u64]) - (b[1u64] - a[1u64]) * (c[0u64] - a[0u64])
-    if area == 0.0 { return }
-    let sign: f32 = if area > 0.0 { 1.0 } else { -1.0 }
-    for py in ry0..ry1 {
-        let fy = py.to_f32() + 0.5
-        for px in rx0..rx1 {
-            let fx = px.to_f32() + 0.5
-            let w0 = ((b[0u64] - a[0u64]) * (fy - a[1u64]) - (b[1u64] - a[1u64]) * (fx - a[0u64])) * sign
-            let w1 = ((c[0u64] - b[0u64]) * (fy - b[1u64]) - (c[1u64] - b[1u64]) * (fx - b[0u64])) * sign
-            let w2 = ((a[0u64] - c[0u64]) * (fy - c[1u64]) - (a[1u64] - c[1u64]) * (fx - c[0u64])) * sign
-            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
-                fb.set_pixel(px.to_u32(), py.to_u32(), col)
+                fb.blend_pixel(px.to_u32(), py.to_u32(), Color.rgba(sr, sg, sb, sa))
             }
         }
     }
@@ -654,20 +533,6 @@ priv fn draw_dogica_clipped(mut fb: Framebuffer, x: i32, y: i32, text: str, scal
         }
         cx += adv
     }
-}
-
-priv fn run_band_and_clip(run: ui.engine.TextRun, clips: [ui.engine.ClipRect], w: u32, h: u32) -> (u32, PixClip) {
-    let c = std.simd.f32x4.to_array(run.clip)
-    if (run.align & ui.engine.RUN_BANDED) != 0u8 {
-        let cix = c[0u64].to_bits()
-        let band = c[1u64].to_bits() & ui.engine.MAX_DRAW_BAND
-        return (band, resolve_indexed_clip(clips, cix, w, h))
-    }
-    if (run.align & ui.engine.RUN_CLIP_INDEX) != 0u8 {
-        let cix = c[0u64].to_bits()
-        return (0u32, resolve_indexed_clip(clips, cix, w, h))
-    }
-    (0u32, resolve_inline_clip(run.clip, w, h))
 }
 
 priv fn blit_raster_glyph_clipped(
@@ -739,16 +604,8 @@ priv fn draw_ttf_line_clipped(
         if draw_gid != 0u16 {
             let glyph = fonts.get_or_rasterize_with_cache(mut cache_opt, draw_slot, px_size, draw_gid)
             if glyph.w > 0 && glyph.h > 0 {
-                let gx = if grid_snap {
-                    std.f32.round(pen_x + g.x_offset).to_i32()
-                } else {
-                    ui.snapped_edge(pen_x + g.x_offset).to_i32()
-                }
-                let gy = baseline_y - (if grid_snap {
-                    std.f32.round(g.y_offset).to_i32()
-                } else {
-                    ui.snapped_edge(g.y_offset).to_i32()
-                })
+                let gx = snap_px(pen_x + g.x_offset)
+                let gy = baseline_y - snap_px(g.y_offset)
                 blit_raster_glyph_clipped(mut fb, gx, gy, glyph, col, clip)
             }
         }
@@ -756,7 +613,7 @@ priv fn draw_ttf_line_clipped(
     }
 }
 
-priv fn rasterize_text_run_ttf(
+priv fn rasterize_text_ttf(
     mut fb: Framebuffer,
     fonts: BoardFontSet,
     mut cache_opt: Option<cache.Lru<u64, RasterGlyph>>,
@@ -771,7 +628,7 @@ priv fn rasterize_text_run_ttf(
     rw: i32,
     rh: i32,
     px_size: f32,
-    align: u8,
+    align: UiTextAlign,
     col: Color,
     clip: PixClip,
 ) {
@@ -785,12 +642,11 @@ priv fn rasterize_text_run_ttf(
         let draw_s = if tw > rw_f { truncate_str_with_face(f, face, mut shape_buf, txt, rw_f, px_size) } else { txt }
         let dw = measure_str_with_face(f, face, mut shape_buf, draw_s, px_size)
         let dx: f32 = match align {
-            1u8 => rx.to_f32() + (if rw_f > dw { (rw_f - dw) * 0.5 } else { 0.0 })
-            2u8 => rx.to_f32() + (if rw_f > dw { rw_f - dw } else { 0.0 })
-            _ => rx.to_f32()
+            .Center => rx.to_f32() + (if rw_f > dw { (rw_f - dw) * 0.5 } else { 0.0 }),
+            .Right => rx.to_f32() + (if rw_f > dw { rw_f - dw } else { 0.0 }),
+            .Left => rx.to_f32(),
         }
-        // Optical cap-height vertical centering inside single-line boxes & buttons.
-        let base_y = ui.snapped_edge(ry.to_f32() + (rh_f + cap_h) * 0.5).to_i32()
+        let base_y = snap_px(ry.to_f32() + (rh_f + cap_h) * 0.5)
         draw_ttf_line_clipped(mut fb, fonts, mut cache_opt, slot, f, face, mut shape_buf, mut shaped, dx, base_y, draw_s, px_size, col, clip)
     } else {
         let max_lines: u64 = if line_h > 0.5 && rh_f >= line_h {
@@ -803,21 +659,25 @@ priv fn rasterize_text_run_ttf(
             let ln = lines[i]
             let dw = measure_str_with_face(f, face, mut shape_buf, ln, px_size)
             let dx: f32 = match align {
-                1u8 => rx.to_f32() + (if rw_f > dw { (rw_f - dw) * 0.5 } else { 0.0 })
-                2u8 => rx.to_f32() + (if rw_f > dw { rw_f - dw } else { 0.0 })
-                _ => rx.to_f32()
+                .Center => rx.to_f32() + (if rw_f > dw { (rw_f - dw) * 0.5 } else { 0.0 }),
+                .Right => rx.to_f32() + (if rw_f > dw { rw_f - dw } else { 0.0 }),
+                .Left => rx.to_f32(),
             }
-            let base_y = ui.snapped_edge(ry.to_f32() + asc + i.to_f32() * line_h).to_i32()
+            let base_y = snap_px(ry.to_f32() + asc + i.to_f32() * line_h)
             draw_ttf_line_clipped(mut fb, fonts, mut cache_opt, slot, f, face, mut shape_buf, mut shaped, dx, base_y, ln, px_size, col, clip)
         }
     }
 }
 
-priv fn rasterize_text_run(
+priv fn paint_text_node(
     mut fb: Framebuffer,
-    run: ui.engine.TextRun,
-    text_bytes: Vec<u8>,
-    clips: [ui.engine.ClipRect],
+    txt: str,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    style: UiStyle,
+    clip: PixClip,
     fonts: BoardFontSet,
     mut cache_opt: Option<cache.Lru<u64, RasterGlyph>>,
     reg_face: Option<shape.Face>,
@@ -826,177 +686,163 @@ priv fn rasterize_text_run(
     mut shape_buf: shape.Buffer,
     mut shaped: Vec<ShapedGlyph>,
 ) {
-    let col = Color.rgba(run.rgba[0u64], run.rgba[1u64], run.rgba[2u64], run.rgba[3u64])
-    if col.a == 0 || run.byte_len == 0u32 { return }
-    let (_, clip) = run_band_and_clip(run, clips, fb.w, fb.h)
-    if clip.x0 >= clip.x1 || clip.y0 >= clip.y1 { return }
+    let col = style.color ?? COLOR_INK
+    if col.a == 0 || txt.is_empty() || rw <= 0 || rh <= 0 { return }
+    let face_id = if style.bold { FACE_BOLD } else { FACE_REGULAR }
+    let px_size = dogica_pt_for_scale(style.scale)
 
-    let txt = slice_utf8(text_bytes, run.byte_off, run.byte_len)
-    if txt.is_empty() { return }
-
-    let r = std.simd.f32x4.to_array(run.rect)
-    let sh = std.simd.f32x2.to_array(run.shift)
-    let rx = ui.snapped_edge(r[0u64] + sh[0u64]).to_i32()
-    let ry = ui.snapped_edge(r[1u64] + sh[1u64]).to_i32()
-    let rw = ui.snapped_edge(r[2u64]).to_i32()
-    let rh = ui.snapped_edge(r[3u64]).to_i32()
-    if rw <= 0 || rh <= 0 { return }
-
-    let align = run.align & 3u8
-    let px_size = run.size_milli.to_f32() / 16.0
-
-    // Prefer loaded pure-Blood WOFF/TrueType face shaped with fibrin; fall back cleanly to Dogica bitmap.
-    if fonts.select_face_slot(run.face) is .Some(slot) {
+    if fonts.select_face_slot(face_id) is .Some(slot) {
         if slot == 1u8 {
             if fonts.bold is .Some(ttf_f) && bold_face is .Some(sf) {
-                rasterize_text_run_ttf(mut fb, fonts, mut cache_opt, slot, ttf_f, sf, mut shape_buf, mut shaped, txt, rx, ry, rw, rh, px_size, align, col, clip)
+                rasterize_text_ttf(mut fb, fonts, mut cache_opt, slot, ttf_f, sf, mut shape_buf, mut shaped, txt, rx, ry, rw, rh, px_size, style.align, col, clip)
                 return
             }
         } else if slot == 2u8 {
             if fonts.mono is .Some(ttf_f) && mono_face is .Some(sf) {
-                rasterize_text_run_ttf(mut fb, fonts, mut cache_opt, slot, ttf_f, sf, mut shape_buf, mut shaped, txt, rx, ry, rw, rh, px_size, align, col, clip)
+                rasterize_text_ttf(mut fb, fonts, mut cache_opt, slot, ttf_f, sf, mut shape_buf, mut shaped, txt, rx, ry, rw, rh, px_size, style.align, col, clip)
                 return
             }
         } else if fonts.regular is .Some(ttf_f) && reg_face is .Some(sf) {
-            rasterize_text_run_ttf(mut fb, fonts, mut cache_opt, slot, ttf_f, sf, mut shape_buf, mut shaped, txt, rx, ry, rw, rh, px_size, align, col, clip)
+            rasterize_text_ttf(mut fb, fonts, mut cache_opt, slot, ttf_f, sf, mut shape_buf, mut shaped, txt, rx, ry, rw, rh, px_size, style.align, col, clip)
             return
         }
     }
 
-    let scale = dogica_scale_from_milli(run.size_milli)
-    let bold = run.face == ui.FACE_BOLD
+    let scale = if style.scale == 0 { 1u32 } else { style.scale }
     let ascent = (FONT_ASCENT * scale).to_i32()
     let line_h = (FONT_LINE_HEIGHT * scale).to_i32()
-
     let has_nl = txt.contains("\n")
     let tw = measure_text(txt, scale).to_i32()
     if !has_nl && (tw <= rw || rh < line_h * 2) {
         let draw_s = if tw > rw { truncate_text(txt, rw.to_u32(), scale) } else { txt }
         let dw = measure_text(draw_s, scale).to_i32()
-        let dx = match align {
-            1u8 => rx + (if rw > dw { (rw - dw) / 2 } else { 0 })
-            2u8 => rx + (if rw > dw { rw - dw } else { 0 })
-            _ => rx
+        let dx = match style.align {
+            .Center => rx + (if rw > dw { (rw - dw) / 2 } else { 0 }),
+            .Right => rx + (if rw > dw { rw - dw } else { 0 }),
+            .Left => rx,
         }
         let dy = ry + (if rh > ascent { (rh - ascent) / 2 } else { 0 })
-        draw_dogica_clipped(mut fb, dx, dy, draw_s, scale, bold, col, clip)
+        draw_dogica_clipped(mut fb, dx, dy, draw_s, scale, style.bold, col, clip)
     } else {
         let max_lines: u64 = if rh >= line_h { (rh / line_h).to_u64() } else { 1u64 }
         let lines = wrap_text(txt, rw.to_u32(), scale, max_lines)
         for i in 0u64..lines.len() {
             let ln = lines[i]
             let dw = measure_text(ln, scale).to_i32()
-            let dx = match align {
-                1u8 => rx + (if rw > dw { (rw - dw) / 2 } else { 0 })
-                2u8 => rx + (if rw > dw { rw - dw } else { 0 })
-                _ => rx
+            let dx = match style.align {
+                .Center => rx + (if rw > dw { (rw - dw) / 2 } else { 0 }),
+                .Right => rx + (if rw > dw { rw - dw } else { 0 }),
+                .Left => rx,
             }
             let dy = ry + i.to_i32() * line_h
-            draw_dogica_clipped(mut fb, dx, dy, ln, scale, bold, col, clip)
+            draw_dogica_clipped(mut fb, dx, dy, ln, scale, style.bold, col, clip)
         }
     }
 }
 
-/// Rasterizes `pkg/ui`'s encoded `FrameBuffers` directly into a big-endian RGB565 `Framebuffer`
-/// using pre-opened `fibrin` `shape.Face`s (one open per frame, one reused `shape.Buffer`).
-pub fn rasterize_frame_shaped(
-    fb_ui: ui.engine.FrameBuffers,
-    text_bytes: Vec<u8>,
+priv fn paint_node(
+    nodes: [UiNode],
+    idx: u64,
+    clip: PixClip,
+    mut fb: Framebuffer,
     bank: BoardImageBank,
     fonts: BoardFontSet,
     mut cache_opt: Option<cache.Lru<u64, RasterGlyph>>,
     reg_face: Option<shape.Face>,
     bold_face: Option<shape.Face>,
     mono_face: Option<shape.Face>,
-    w: u32,
-    h: u32,
-) -> Framebuffer {
-    let out = Framebuffer.filled(w, h, COLOR_PANEL_BG)
-    let clips = fb_ui.clips.view_of()
-    let shape_buf = shape.Buffer.new()
-    let shaped: Vec<ShapedGlyph> = Vec.with_capacity(64)
+    mut shape_buf: shape.Buffer,
+    mut shaped: Vec<ShapedGlyph>,
+    actions: [BoardActionEntry],
+    mut hits: Vec<HitTarget>,
+) {
+    let node = nodes[idx]
+    let x0 = snap_px(node.x)
+    let y0 = snap_px(node.y)
+    let x1 = snap_px(node.x + node.w)
+    let y1 = snap_px(node.y + node.h)
+    let node_clip = intersect_clip(clip, PixClip { x0, y0, x1, y1 })
 
-    // Determine highest active draw band across all primitives.
-    let max_band: u32 = 0u32
-    for q in fb_ui.quads {
-        let b = (q.flags & ui.engine.QUAD_DRAW_BAND_MASK) >> ui.engine.QUAD_DRAW_BAND_SHIFT
-        if b > max_band { max_band = b }
-    }
-    for im in fb_ui.images {
-        let b = (im.flags & ui.engine.IMAGE_DRAW_BAND_MASK) >> ui.engine.IMAGE_DRAW_BAND_SHIFT
-        if b > max_band { max_band = b }
-    }
-    for t in fb_ui.tris {
-        let b = (std.simd.u32x4.to_array(t.meta)[1u64] & ui.engine.TRI_BAND_MASK) >> ui.engine.TRI_BAND_SHIFT
-        if b > max_band { max_band = b }
-    }
-    for s in fb_ui.strokes {
-        let b = (std.simd.u32x4.to_array(s.meta)[2u64] & ui.engine.STROKE_BAND_MASK) >> ui.engine.STROKE_BAND_SHIFT
-        if b > max_band { max_band = b }
-    }
-    for r in fb_ui.runs {
-        let (b, _) = run_band_and_clip(r, clips, w, h)
-        if b > max_band { max_band = b }
-    }
-
-    // Paint base layer (0) then overlay layer (1), band 0..=max_band,
-    // strictly in pkg/ui rank order: quad -> tri -> image -> stroke -> text.
-    for layer in 0u8..2u8 {
-        let want_ov = layer == 1u8
-        for band in 0u32..(max_band + 1u32) {
-            for q in fb_ui.quads {
-                let ov = (q.flags & ui.engine.QUAD_OVERLAY) != 0u32
-                let b = (q.flags & ui.engine.QUAD_DRAW_BAND_MASK) >> ui.engine.QUAD_DRAW_BAND_SHIFT
-                if ov == want_ov && b == band {
-                    rasterize_quad(mut out, q, clips)
-                }
-            }
-            for t in fb_ui.tris {
-                let fl = std.simd.u32x4.to_array(t.meta)[1u64]
-                let ov = (fl & ui.engine.QUAD_OVERLAY) != 0u32
-                let b = (fl & ui.engine.TRI_BAND_MASK) >> ui.engine.TRI_BAND_SHIFT
-                if ov == want_ov && b == band {
-                    rasterize_tri(mut out, t, clips)
-                }
-            }
-            for im in fb_ui.images {
-                let ov = (im.flags & ui.engine.QUAD_OVERLAY) != 0u32
-                let b = (im.flags & ui.engine.IMAGE_DRAW_BAND_MASK) >> ui.engine.IMAGE_DRAW_BAND_SHIFT
-                if ov == want_ov && b == band {
-                    rasterize_image(mut out, im, clips, bank)
-                }
-            }
-            for s in fb_ui.strokes {
-                let fl = std.simd.u32x4.to_array(s.meta)[2u64]
-                let ov = (fl & ui.engine.QUAD_OVERLAY) != 0u32
-                let b = (fl & ui.engine.STROKE_BAND_MASK) >> ui.engine.STROKE_BAND_SHIFT
-                if ov == want_ov && b == band {
-                    rasterize_stroke(mut out, s, clips)
-                }
-            }
-            for r in fb_ui.runs {
-                let ov = (r.align & 128u8) != 0u8
-                let (b, _) = run_band_and_clip(r, clips, w, h)
-                if ov == want_ov && b == band {
-                    rasterize_text_run(mut out, r, text_bytes, clips, fonts, mut cache_opt, reg_face, bold_face, mono_face, mut shape_buf, mut shaped)
-                }
-            }
+    if node.click_msg is .Some(msg) {
+        let ai = msg.action_idx.to_u64()
+        if ai < actions.len() && node_clip.x1 > node_clip.x0 && node_clip.y1 > node_clip.y0 {
+            let act = actions[ai]
+            hits.push(HitTarget {
+                id: act.id.clone(),
+                action: act.action.clone(),
+                arg: act.arg.clone(),
+                x: node_clip.x0.to_u32(),
+                y: node_clip.y0.to_u32(),
+                w: (node_clip.x1 - node_clip.x0).to_u32(),
+                h: (node_clip.y1 - node_clip.y0).to_u32(),
+            })
         }
     }
 
-    out
+    if node_clip.x0 >= node_clip.x1 || node_clip.y0 >= node_clip.y1 {
+        return
+    }
+
+    match node.kind {
+        .Stack | .Col | .Row | .Rect => {
+            paint_box_chrome(mut fb, x0, y0, x1, y1, node.bx.style, clip)
+        }
+        .Text => {
+            paint_text_node(
+                mut fb,
+                node.text,
+                x0, y0, x1 - x0, y1 - y0,
+                node.bx.style,
+                node_clip,
+                fonts,
+                mut cache_opt,
+                reg_face,
+                bold_face,
+                mono_face,
+                mut shape_buf,
+                mut shaped,
+            )
+        }
+        .Image => {
+            if bank.get(node.img_id) is .Some(img) {
+                draw_image_clipped(mut fb, x0, y0, x1, y1, img, node_clip)
+            }
+        }
+        .Spacer => ()
+    }
+
+    for ci in node.children {
+        paint_node(
+            nodes, ci, node_clip, mut fb, bank, fonts, mut cache_opt,
+            reg_face, bold_face, mono_face, mut shape_buf, mut shaped,
+            actions, mut hits,
+        )
+    }
 }
 
-/// Rasterizes `pkg/ui`'s encoded `FrameBuffers` directly into a big-endian RGB565 `Framebuffer`,
-/// opening `fibrin` `shape.Face`s once for the frame.
-pub fn rasterize_frame(
-    fb_ui: ui.engine.FrameBuffers,
-    text_bytes: Vec<u8>,
-    bank: BoardImageBank,
-    mut fonts: BoardFontSet,
+/// Lays out `view` inside `(w, h)` and directly rasterizes it into an RGB565-BE `Framebuffer`
+/// alongside paint-ordered `HitTarget`s (pure Blood, zero FFI).
+pub fn render_ui_view(
+    mut view: UiView,
     w: u32,
     h: u32,
-) -> Framebuffer {
+    bank: BoardImageBank,
+    mut fonts: BoardFontSet,
+    actions: [BoardActionEntry],
+) -> RenderedScreen {
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    for ri in view.roots {
+        let rb = view.nodes[ri].bx
+        let rw = resolve_len(rb.w, wf)
+        let rh = resolve_len(rb.h, hf)
+        layout_node(mut view.nodes, ri, 0.0, 0.0, rw, rh)
+    }
+
+    let fb = Framebuffer.filled(w, h, COLOR_PANEL_BG)
+    let hits: Vec<HitTarget> = Vec.with_capacity(16)
+    let root_clip = PixClip { x0: 0, y0: 0, x1: w.to_i32(), y1: h.to_i32() }
+
     let cache_opt = std.mem.replace(mut fonts.cache, .None)
     let reg_face: Option<shape.Face> = match fonts.regular {
         .Some(f) => try { .Some(shape.Face.open(f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
@@ -1010,7 +856,18 @@ pub fn rasterize_frame(
         .Some(f) => try { .Some(shape.Face.open(f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
         .None => .None
     }
-    let out = rasterize_frame_shaped(fb_ui, text_bytes, bank, fonts, mut cache_opt, reg_face, bold_face, mono_face, w, h)
+    let shape_buf = shape.Buffer.new()
+    let shaped: Vec<ShapedGlyph> = Vec.with_capacity(64)
+
+    let nodes_view = view.nodes.view_of()
+    for ri in view.roots {
+        paint_node(
+            nodes_view, ri, root_clip, mut fb, bank, fonts, mut cache_opt,
+            reg_face, bold_face, mono_face, mut shape_buf, mut shaped,
+            actions, mut hits,
+        )
+    }
+
     fonts.cache = move cache_opt
-    out
+    RenderedScreen { fb: move fb, targets: move hits }
 }
