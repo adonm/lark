@@ -7,6 +7,34 @@ them; the v1 record stays in git history.
 
 ---
 
+## 2026-12-23 — Pure-Blood host (`larkd`), pure-Blood TrueType fonts, and ESP-VoCat-only firmware
+
+### Affects
+- Host / Systemd / CLI: Native Blood daemon (`larkd`) and CLI/TUI (`lark`) replace the Node 26 TypeScript host (`brain/`). `larkd` runs headless `pkg/ui` board screens with a pure-Blood TrueType (`.ttf`) rasterizer (`LARK_FONT_REGULAR` / `LARK_FONT_BOLD`, Dogica fallback), `pkg/bsqlite` WAL, and direct `pkg/http` + `pkg/tls` LLM streaming.
+- API & CLI: Adds `DELETE /api/terminals/:id`, SQLite persistence for `POST /api/terminals/:id/attach`, and `lark terminals [list|attach <id> <companion>|rm <id>]`.
+- Firmware & Build: Drops ESP32-S3-BOX-3 (`firmware/boards/box3/`, `LARK_BOX3`, `scripts/board.sh`, `box3_spec`); ESP-VoCat v1.2 (`360×360` round, battery, +30 dB mic) is the sole supported firmware target.
+
+### Breaking Changes
+- `brain/` (Node/TypeScript host) and `firmware/boards/box3/` (`BOARD=box3` / `lark_box3.bin`) are removed.
+- `scripts/build.sh` and `scripts/flash-usb.sh` target ESP-VoCat only.
+
+### How to Detect
+- `lark terminals` lists any `box3-*` terminal row.
+- `systemctl --user cat lark.service` points `ExecStart` at Node/tsx instead of `~/.local/share/lark/bin/larkd`.
+
+### Upgrade Steps
+1. Unplug any retired BOX-3 board, run `./scripts/setup-host.sh` (or `~/.local/share/lark/lark deploy`), and confirm `lark.service` starts `larkd`.
+2. Remove retired BOX-3 terminal rows:
+   ```sh
+   ~/.local/share/lark/lark terminals rm box3-<id>
+   ```
+
+### Verification
+- `curl -s http://127.0.0.1:8765/health` reports `"ok": true`, `"stt": true`, `"tts": true`, `"smart_turn": true`.
+- `~/.local/share/lark/lark status` lists only active `vocat-*` terminals online.
+
+---
+
 ## 2026-12-20 — Unified Node 26 runtime (`lark.service`), wire protocol v2 (`0.28.0`), local Hex/Phonon speech, 3-way intercom, and `owner_name` (`4eb6821`)
 
 ### Affects

@@ -383,7 +383,6 @@ esp_err_t display_init(void)
     const esp_lcd_panel_io_callbacks_t callbacks = { .on_color_trans_done = color_done };
     ESP_RETURN_ON_ERROR(esp_lcd_panel_io_register_event_callbacks(io, &callbacks, drawn), TAG, "LCD DMA callback");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "Enable LCD");
-    // BOX-3's BSP sets the panel to landscape and already aligns GT911 coordinates.
     ESP_RETURN_ON_ERROR(bsp_touch_new(NULL, &touch), TAG, "Init " BOARD_TOUCH);
     gfx_offline(fb);
     ESP_RETURN_ON_ERROR(blit((frame_bounds_t){ 0, 0, FRAME_WIDTH, FRAME_HEIGHT }), TAG, "First frame");

@@ -23,7 +23,7 @@ in the codebase.
    - Inspect the running service (`systemctl --user status lark.service`), config (`~/.config/lark/lark.env`), and DB (`~/.local/share/lark/lark.db`).
    - Stop the service before copying or editing SQLite files:
      `systemctl --user stop lark.service`.
-   - Back up the database (`sqlite3 ~/.local/share/lark/lark.db ".backup '<backup-path>'"`) and copy `lark.env` and `~/.local/share/lark/opencode/lark-brain.db`.
+   - Back up the database (`cp ~/.local/share/lark/lark.db "<backup-path>"`) and copy `~/.config/lark/lark.env`.
 
 2. **Read `references/changelog.md` newest first, apply bottom-up**
    - Entries are ordered newest first; apply them from the oldest applicable entry up to the newest.
@@ -45,14 +45,12 @@ in the codebase.
      - `GET /api/library`
      - `GET /api/remote/tunnels`
    - Companion changes use `patch` (or `PATCH /api/companions/<id>`): `name`, `owner_name`, `form` (regenerates the background), `personality`, `voice`, `portrait`, and `memory` entries. Preserve user-chosen values unless a changelog entry explicitly replaces them.
-   - OpenCode sessions live in `~/.local/share/lark/opencode/lark-brain.db` inside `lark.service`. A stale session binding is replaced on the next user turn that needs the model.
-   - Delete companions with `DELETE /api/companions/<id>`; detach or remove their terminals first (`DELETE /api/terminals/<id>`). Deletion removes history, timers, memory scope, Delta Chat welcome state, remote links, and the portrait directory.
+   - Delete companions with `DELETE /api/companions/<id>`; remove their terminals first (`DELETE /api/terminals/<id>` or `lark terminals rm <id>`). Deletion removes history, timers, memory scope, Delta Chat welcome state, remote links, and the portrait directory.
 
 5. **Verify**
-   - Confirm `GET /health` reports `"ok": true`, `"opencode": true`, `"stt": true`, `"tts": true`, `"smart_turn": true`, `"models_ready": true`.
-   - Confirm `~/.local/share/lark/lark doctor` exits `0` and `~/.local/share/lark/lark status` shows all expected companions, owners, and terminals online.
-   - After an OpenCode upgrade, confirm `PUT /api/experimental/session/<sid>/instructions/entries/lark.companion` returns `204`.
-   - Note any firmware OTA step (`~/.local/share/lark/lark ota [--board box3] <ip>`).
+   - Confirm `GET /health` reports `"ok": true`, `"stt": true`, `"tts": true`, `"smart_turn": true`, `"models_ready": true`.
+   - Confirm `~/.local/share/lark/lark status` shows all expected companions, owners, and terminals online.
+   - Note any VoCat firmware build/flash step (`./scripts/build.sh`, `./scripts/flash-usb.sh`, or HTTP OTA + `lark ota verify`).
 
 ## Record a New Breaking Change
 

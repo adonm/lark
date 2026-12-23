@@ -349,11 +349,7 @@ static bool send_hello(uint32_t session)
         .flags = flags,
         .width = FRAME_WIDTH,
         .height = FRAME_HEIGHT,
-#ifdef LARK_BOX3
-        .shape = LARK_SHAPE_RECT,
-#else
         .shape = LARK_SHAPE_ROUND,
-#endif
     };
     size_t total = lark_encode_hello(buf, sizeof(buf), &hello, device_id, BOARD_NAME,
                                      esp_app_get_description()->version, CONFIG_LARK_TOKEN);

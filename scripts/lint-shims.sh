@@ -39,7 +39,7 @@ raw=$(grep -rniE \
     --include='*.sh' --include='*.py' --include='*.md' \
     --include='*.c' --include='*.h' \
     --exclude-dir=node_modules --exclude-dir=managed_components \
-    --exclude-dir=build --exclude-dir=build-box3 --exclude-dir=lark-upgrade \
+    --exclude-dir=build --exclude-dir=lark-upgrade \
     --exclude='lint-shims.sh' --exclude='*_gen.ts' \
     --exclude='proto.h' -- \
     "$shim" scripts web firmware/main firmware/tests agents .github) || rc=$?

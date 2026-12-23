@@ -4,27 +4,27 @@ set -euo pipefail
 scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 firmware=$(cd -- "$scripts/../firmware" && pwd -P)
 force=false
-board_arg=""
 for arg in "$@"; do
     case $arg in
-        vocat|box3) board_arg=$arg ;;
+        vocat) ;;
         --force) force=true ;;
+        -h|--help)
+            printf 'Usage: %s [--force]\n' "$0"
+            exit 0
+            ;;
         *)
-            printf 'Usage: %s [vocat|box3] [--force]\n' "$0" >&2
+            printf 'Usage: %s [--force]\n' "$0" >&2
             exit 2
             ;;
     esac
 done
-BOARD=${board_arg:-${BOARD:-vocat}}
-# shellcheck source=scripts/board.sh
-source "$scripts/board.sh"
 if [[ ! -f "$firmware/sdkconfig.local" ]]; then
     echo "Copy firmware/sdkconfig.local.example to firmware/sdkconfig.local and fill in your credentials." >&2
     exit 1
 fi
 idf_image=docker.io/espressif/idf:release-v5.5
 # Incremental builds reuse ccache across runs; the managed components and
-# build*/ directories already live in the repo tree.
+# build/ directory already live in the repo tree.
 ccache_dir=${XDG_CACHE_HOME:-$HOME/.cache}/lark-ccache
 
 if command -v podman >/dev/null 2>&1; then
@@ -49,7 +49,7 @@ fi
 
 # Everything that changes the image: tracked board sources and config, any
 # new unignored source, the local credentials, and this recipe. Generated
-# directories (managed_components, build*) are ignored by git and stay out.
+# directories (managed_components, build) are ignored by git and stay out.
 source_hash() {
     {
         cd -- "$firmware"
@@ -58,17 +58,17 @@ source_hash() {
                 main boards CMakeLists.txt partitions.csv dependencies.lock sdkconfig.defaults
             if [[ -f sdkconfig.local ]]; then printf 'sdkconfig.local\0'; fi
         } | sort -zu | while IFS= read -r -d '' file; do sha256sum -- "$file"; done
-        sha256sum -- "$scripts/build.sh" "$scripts/board.sh"
-        printf 'board=%s image=%s\n' "$BOARD" "$idf_image"
+        sha256sum -- "$scripts/build.sh"
+        printf 'board=vocat image=%s\n' "$idf_image"
     } | sha256sum | cut -d' ' -f1
 }
 
 build_once() {
     local started=$SECONDS hash stamp
     hash=$(source_hash)
-    stamp="$firmware/$build_dir/.lark-source-hash"
-    if ! "$force" && [[ -f $stamp && $(<"$stamp") == "$hash" && -f "$firmware/$build_dir/$board_image" ]]; then
-        printf '%s: up to date (%s, source %s)\n' "$BOARD" "$board_image" "${hash:0:12}"
+    stamp="$firmware/build/.lark-source-hash"
+    if ! "$force" && [[ -f $stamp && $(<"$stamp") == "$hash" && -f "$firmware/build/lark.bin" ]]; then
+        printf 'vocat: up to date (lark.bin, source %s)\n' "${hash:0:12}"
         return 0
     fi
     install -d -m 700 -- "$ccache_dir"
@@ -80,11 +80,8 @@ build_once() {
         "$idf_image" \
         bash -ec '
             umask 077
-            build="/project/$1"
-            project="/project/$2"
-            defaults=(/project/sdkconfig.defaults)
-            if [[ $2 != . ]]; then defaults+=("$project/sdkconfig.defaults"); fi
-            defaults+=(/project/sdkconfig.local)
+            build=/project/build
+            defaults=(/project/sdkconfig.defaults /project/sdkconfig.local)
             # Kconfig defaults do not override an existing sdkconfig.
             actions=(build)
             for file in "${defaults[@]}"; do
@@ -95,11 +92,11 @@ build_once() {
                 fi
             done
             IFS=";"
-            idf.py -C "$project" -B "$build" -D "SDKCONFIG=$build/sdkconfig" \
+            idf.py -C /project -B "$build" -D "SDKCONFIG=$build/sdkconfig" \
                 -D "SDKCONFIG_DEFAULTS=${defaults[*]}" "${actions[@]}"
-        ' -- "$build_dir" "$project_dir"
+        '
     printf '%s' "$hash" > "$stamp"
-    printf '%s: built in %ss (%s)\n' "$BOARD" "$((SECONDS - started))" "$board_image"
+    printf 'vocat: built in %ss (lark.bin)\n' "$((SECONDS - started))"
 }
 
 build_once

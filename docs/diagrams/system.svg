@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 650" width="880" height="650" role="img" aria-labelledby="system-title system-desc">
   <title id="system-title">Lark system map</title>
-  <desc id="system-desc">ESP32-S3 terminals connect over a single TCP port 8766 (wire protocol v2) to the unified Node 26 TypeScript host service lark.service. The host runs local CPU Silero VAD v6.3 and Smart Turn v3.2 via ONNX Runtime, embedded local Hex Parakeet STT, local Gradium Phonon TTS, the pixel-art LZ4 renderer, HTTP port 8765, SQLite WAL, 3-way zero-LLM intercom, timers, portraits, offline FTS5 library, Delta Chat, and embedded OpenCode SDK. External HTTPS calls reach LLM providers, a Chatmail relay, OpenTunnel, and Nano Banana portrait generation.</desc>
+  <desc id="system-desc">ESP-VoCat v1.2 terminals connect over a single TCP port 8766 (wire protocol v2) to the unified native Blood host service lark.service (larkd). The host runs local CPU Silero VAD v6.3 and Smart Turn v3.2 via ONNX Runtime, embedded local Hex Parakeet STT, local Gradium Phonon TTS, headless pkg/ui with pure-Blood TrueType fonts and LZ4 RGB565 rendering, HTTP port 8765, pkg/bsqlite WAL, 3-way zero-LLM intercom, timers, portraits, offline FTS5 library, Delta Chat, and direct pkg/http + pkg/tls LLM streaming. External HTTPS calls reach LLM providers, a Chatmail relay, OpenTunnel, and Nano Banana portrait generation.</desc>
   <style>
     svg {
       --ink: #1f2328;
@@ -70,22 +70,16 @@
 
   <rect x="0" y="0" width="880" height="650" fill="var(--bg)"/>
   <text x="32" y="38" class="title">Lark system map</text>
-  <text x="32" y="60" class="sub">One unified Node 26 host process; TCP-only ESP32-S3 terminals; local speech on-host.</text>
+  <text x="32" y="60" class="sub">One unified native Blood host process (larkd); TCP-only ESP-VoCat terminals; local speech on-host.</text>
 
-  <text x="32" y="96" class="tier">TERMINALS · FIRMWARE v0.28.0</text>
-  <rect x="32" y="108" width="378" height="72" class="box device"/>
-  <text x="48" y="132" class="label">ESP-VoCat v1.2</text>
-  <text x="48" y="152" class="body">360 × 360 round touch · battery · +30 dB mic</text>
-  <text x="48" y="169" class="small mono">vocat-…</text>
+  <text x="32" y="96" class="tier">TERMINALS · FIRMWARE v0.29.0</text>
+  <rect x="190" y="108" width="500" height="72" class="box device"/>
+  <text x="440" y="132" text-anchor="middle" class="label">ESP-VoCat v1.2</text>
+  <text x="440" y="152" text-anchor="middle" class="body">360 × 360 round touch (ST77916 / CST816S) · BQ27220 battery · +30 dB mic</text>
+  <text x="440" y="169" text-anchor="middle" class="small mono">vocat-…</text>
 
-  <rect x="430" y="108" width="418" height="72" class="box device"/>
-  <text x="446" y="132" class="label">ESP32-S3-BOX-3</text>
-  <text x="446" y="152" class="body">320 × 240 rectangular touch · USB · +24 dB mic</text>
-  <text x="446" y="169" class="small mono">box3-…</text>
-
-  <path d="M221 182 L221 228" class="arrow" marker-start="url(#a)" marker-end="url(#a)"/>
-  <path d="M639 182 L639 228" class="arrow" marker-start="url(#a)" marker-end="url(#a)"/>
-  <text x="430" y="209" text-anchor="middle" class="small">TCP :8766 · wire protocol v2 (frames, PCM mic/speaker, tap, control, telemetry)</text>
+  <path d="M440 182 L440 228" class="arrow" marker-start="url(#a)" marker-end="url(#a)"/>
+  <text x="454" y="209" class="small">TCP :8766 · wire protocol v2 (frames, PCM, tap, input, sensors, LED)</text>
 
   <rect x="32" y="232" width="816" height="340" class="box brain"/>
   <text x="48" y="258" class="label">lark.service · Native Blood Host (larkd)</text>
@@ -143,6 +137,6 @@
   <text x="816" y="530" text-anchor="end" class="tiny">portraits</text>
 
   <rect x="32" y="590" width="816" height="42" class="box tool"/>
-  <text x="48" y="615" class="small"><tspan class="mono">lark</tspan> CLI → HTTP :8765 · <tspan class="mono">lark owner</tspan> · <tspan class="mono">lark intercom</tspan> · <tspan class="mono">lark library</tspan> (FTS5) · <tspan class="mono">lark ota</tspan> (device :80)</text>
+  <text x="48" y="615" class="small"><tspan class="mono">lark</tspan> CLI / TUI → HTTP :8765 · <tspan class="mono">status</tspan> · <tspan class="mono">terminals</tspan> · <tspan class="mono">owner</tspan> · <tspan class="mono">intercom</tspan> · <tspan class="mono">models</tspan> · <tspan class="mono">deploy</tspan></text>
   <text x="832" y="615" text-anchor="end" class="tiny">host-only</text>
 </svg>

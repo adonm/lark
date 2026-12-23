@@ -969,7 +969,7 @@ test "default strip height sends single full-screen MSG_FRAME packet and rec-sen
     }
 }
 
-test "pure-Blood TrueType system font discovery renders anti-aliased Unicode cleanly on VoCat and BOX-3" {
+test "pure-Blood TrueType system font discovery renders anti-aliased Unicode cleanly on VoCat" {
     provide { std.sys.Host } {
         let (reg_opt, bold_opt, desc) = discover_board_fonts("")
         assert !desc.is_empty()

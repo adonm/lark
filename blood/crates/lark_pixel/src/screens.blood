@@ -191,7 +191,7 @@ pub fn render_home(spec: DisplaySpec, state: HomeState) -> RenderedScreen {
     sess.render(.Home { state: state.clone() })
 }
 
-/// Render the pixel-art icon tile grid (Menu: 1x3 VoCat, 2x3 BOX-3) via headless `pkg/ui`.
+/// Render the pixel-art icon tile grid (Menu) via headless `pkg/ui`.
 pub fn render_menu_grid(
     spec: DisplaySpec,
     title: str,

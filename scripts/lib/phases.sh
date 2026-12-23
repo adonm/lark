@@ -141,24 +141,18 @@ phase_c_host() {
     done
     printf 'PASS host gesture, protocol, gate, net, telemetry, audio and parse tests (%s)\n' "$cc"
 
-    local board
-    local -a flags=()
     local -a board_tests=(
         "firmware/tests/frame_test.c firmware/main/frame.c|frame"
         "firmware/tests/gfx_test.c firmware/main/gfx.c|gfx"
         "firmware/tests/display_logic_test.c|display_logic"
         "firmware/tests/pbt_test.c firmware/main/frame.c firmware/main/touch_gesture.c|pbt"
     )
-    for board in vocat box3; do
-        flags=()
-        if [[ "$board" == box3 ]]; then flags+=(-DLARK_BOX3=1); fi
-        printf 'Host frame and graphics tests (%s)\n' "$board"
-        for entry in "${board_tests[@]}"; do
-            IFS='|' read -r sources binary <<<"$entry"
-            read -r -a srcs <<<"$sources"
-            "${host_cc[@]}" "${flags[@]}" "${srcs[@]}" -o "$host_tests/$binary" || return $?
-            "$host_tests/$binary" || return $?
-        done
+    printf 'Host frame and graphics tests (vocat)\n'
+    for entry in "${board_tests[@]}"; do
+        IFS='|' read -r sources binary <<<"$entry"
+        read -r -a srcs <<<"$sources"
+        "${host_cc[@]}" "${srcs[@]}" -o "$host_tests/$binary" || return $?
+        "$host_tests/$binary" || return $?
     done
 }
 

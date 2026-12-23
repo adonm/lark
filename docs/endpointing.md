@@ -17,9 +17,9 @@ server never downloads models at runtime.
 Silero v6.3 runs on CPU with 512-sample windows (plus 64-sample context), a 0.50
 speech threshold, 120 ms minimum speech, and a 320 ms silence tail. A frame only
 counts as speech when Silero VAD is positive **and** its RMS clears an adaptive
-room floor (`blood/crates/lark_dsp/src/floor.blood`). The floor is the 10th percentile of the
+room floor (`blood/crates/lark_dsp/src/dsp.blood`). The floor is the 10th percentile of the
 first second of non-speech frames, then tracks upward slowly and downward
-instantly during non-speech. Before calling Hex STT, `normalizePcm16ForStt`
+instantly during non-speech. Before calling Hex STT, `normalize_pcm16_for_stt`
 removes DC offset and normalizes quiet clips against `min(overallRMS, p75RMS)`.
 
 | Rule | Default | Behaviour |
@@ -51,7 +51,7 @@ that."`, resets recording/speculation cleanly, and never creates an agent turn.
 - Every voice turn starts from a tap on the Home screen face (or from picking a
   room in 1-tap **Call** / **Intercom**).
 - Host sends `REC_CTRL(Start, session)`. Firmware configures ES7210 mic gain
-  (+30 dB VoCat, +24 dB BOX-3) and streams 20 ms (640 B) 16 kHz mono s16le
+  (+30 dB) and streams 20 ms (640 B) 16 kHz mono s16le
   `REC_PCM` frames strictly FIFO from a 32-slot PSRAM SPSC ring over TCP `:8766`,
   terminating with `REC_END(session, cancelled)` (the last slot is reserved for
   `REC_END`).

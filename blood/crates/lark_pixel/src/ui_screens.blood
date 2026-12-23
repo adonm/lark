@@ -189,7 +189,6 @@ priv struct BoardDrawModel {
 
 priv fn board_art_scale(spec: DisplaySpec) -> u32 {
     if spec.round && spec.w == VOCAT_SIDE && spec.h == VOCAT_SIDE { return 3 }
-    if !spec.round && spec.w == BOX3_W && spec.h == BOX3_H { return 2 }
     if spec.round && spec.w >= 300 && spec.w % 3 == 0 && spec.h % 3 == 0 { return 3 }
     if spec.w >= 240 && spec.w % 2 == 0 && spec.h % 2 == 0 { return 2 }
     1

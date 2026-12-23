@@ -1,8 +1,6 @@
 namespace lark_pixel
 
 pub const VOCAT_SIDE: u32 = 360
-pub const BOX3_W: u32 = 320
-pub const BOX3_H: u32 = 240
 
 /// Chroma-key RGB565-BE pixel (bright magenta #FF00FF) representing transparency in sprite buffers.
 pub const TRANSPARENT_KEY_565: u16 = 0xf81f
@@ -48,28 +46,10 @@ pub fn vocat_spec() -> DisplaySpec {
     }
 }
 
-/// Geometry spec for ESP32-S3-BOX-3 320x240 rectangular display (safe margins 8..312 x 8..232).
-pub fn box3_spec() -> DisplaySpec {
-    DisplaySpec {
-        w: BOX3_W,
-        h: BOX3_H,
-        round: false,
-        safe_x: 8,
-        safe_y: 8,
-        safe_w: 304,
-        safe_h: 224,
-        body_scale: 2,
-        title_scale: 2,
-    }
-}
-
 /// Select the canonical display spec for a terminal's reported dimensions and shape.
 pub fn spec_for_geometry(w: u32, h: u32, round: bool) -> DisplaySpec {
     if round && w == VOCAT_SIDE && h == VOCAT_SIDE {
         return vocat_spec()
-    }
-    if !round && w == BOX3_W && h == BOX3_H {
-        return box3_spec()
     }
     if round {
         let side = if w < h { w } else { h }

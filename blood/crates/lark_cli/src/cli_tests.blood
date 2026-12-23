@@ -233,7 +233,7 @@ test "ota_confirmed requires matching board, version, connection, cleared pendin
     assert !ota_confirmed(DeviceOtaStatus { ota_pending: true, ..ok.clone() }, "esp-vocat", "ota_0", "0.28.0")
     assert !ota_confirmed(DeviceOtaStatus { connected: false, ..ok.clone() }, "esp-vocat", "ota_0", "0.28.0")
     assert !ota_confirmed(DeviceOtaStatus { running_partition: "factory", ..ok.clone() }, "esp-vocat", "ota_0", "0.28.0")
-    assert !ota_confirmed(DeviceOtaStatus { board: "esp-box-3", ..ok.clone() }, "esp-vocat", "ota_0", "0.28.0")
+    assert !ota_confirmed(DeviceOtaStatus { board: "esp-other", ..ok.clone() }, "esp-vocat", "ota_0", "0.28.0")
     assert !ota_confirmed(DeviceOtaStatus { firmware: "0.27.0", ..ok }, "esp-vocat", "ota_0", "0.28.0")
 }
 
@@ -246,8 +246,8 @@ test "parse_cli_args parses every operator subcommand" {
     assert parse_cli_args(["terminals", "list"])? == CliCommand.TerminalsList
     assert parse_cli_args(["terminals", "attach", "vocat-34c4", "greg"])?
         == CliCommand.TerminalsAttach { terminal: "vocat-34c4", companion: "greg" }
-    assert parse_cli_args(["terminals", "rm", "box3-b324"])?
-        == CliCommand.TerminalsDelete { terminal: "box3-b324" }
+    assert parse_cli_args(["terminals", "rm", "vocat-34c4"])?
+        == CliCommand.TerminalsDelete { terminal: "vocat-34c4" }
     assert parse_cli_args(["tui"])? == CliCommand.Tui
     assert parse_cli_args(["--help"])? == CliCommand.Help
     assert parse_cli_args(["-h"])? == CliCommand.Help

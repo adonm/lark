@@ -14,10 +14,9 @@ models_only=false
 usage() {
     printf '%s\n' 'Usage: setup-host.sh' \
         '       setup-host.sh --models-only  # Silero v6.3 and Smart Turn v3.2; no service changes' \
-        'The library planner keeps 20% of the data volume free (see lark status and' \
-        'lark library --plan); run lark library --download --build to provision it.' \
-        'Speech runs locally via Hex STT (hex service --embedded, parakeet_unified_en)' \
-        'and Gradium Phonon TTS (ptts-openai-server, phonon-31m-en).'
+        'Compiles native Blood larkd + lark, installs deltachat-rpc-server and ONNX models,' \
+        'and enables/restarts lark.service. Speech runs locally via Hex STT' \
+        '(parakeet_unified_en) and Gradium Phonon TTS (phonon-31m-en).'
 }
 while (($#)); do
     case "$1" in

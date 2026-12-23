@@ -2,11 +2,11 @@
 
 Lark is a tap-to-talk companion for a child's room. A single native **Blood**
 daemon (`larkd`, run by `lark.service`) owns the terminal server, local speech
-pipeline, headless `pkg/ui` board UI & pixel-art rasterizer, conversation
-engine, and household state; ESP32-S3 terminals provide the microphone, speaker,
-touchscreen, and display. Companions keep memories, run timers and soundscapes,
-pass instant room-to-room intercoms, exchange Delta Chat messages, and can be
-controlled from a phone.
+pipeline, headless `pkg/ui` board UI & pure-Blood TrueType/pixel-art rasterizer,
+conversation engine, and household state; ESP-VoCat terminals provide the
+microphone, speaker, touchscreen, and round display. Companions keep memories,
+run timers and soundscapes, pass instant room-to-room intercoms, exchange Delta
+Chat messages, and can be controlled from a phone.
 
 ![Lark system map](docs/diagrams/system.svg)
 
@@ -14,16 +14,15 @@ controlled from a phone.
 
 | Board | Display | Power | Notes |
 | --- | --- | --- | --- |
-| ESP-VoCat v1.2 | 360 × 360 round touch | Battery | `BOARD=vocat` (default), ES7210 mic gain +30 dB |
-| ESP32-S3-BOX-3 | 320 × 240 rectangular touch | USB | `BOARD=box3`, no battery gauge, ES7210 mic gain +24 dB |
+| ESP-VoCat v1.2 | 360 × 360 round touch (ST77916 / CST816S) | Battery (BQ27220) | ES7210 mic gain +30 dB, status LED, buttons |
 
-Both boards are ESP32-S3 with a 16 kHz mono microphone and speaker, speaking
-wire protocol **v2** over a single TCP connection on port `:8766`. The host
-runs a headless `pkg/ui` scene per connected board (`120 × 120 @ 3x` on VoCat,
-`160 × 120 @ 2x` on BOX-3), software-rasterizes to big-endian RGB565 with LZ4
-dirty-rect compression, and routes board taps directly through `pkg/ui`. An
-unlinked board draws a local fallback face and dims after 120 seconds; touch
-wakes it.
+ESP-VoCat speaks wire protocol **v2** over a single TCP connection on port
+`:8766` (16 kHz mono microphone and speaker). The host runs a headless `pkg/ui`
+scene per connected board (`120 × 120 @ 3x`), renders crisp anti-aliased text
+with a pure-Blood TrueType (`.ttf`) engine and pixel-art sprites to big-endian
+RGB565 with LZ4 dirty-rect compression, and routes board taps directly through
+`pkg/ui`. An unlinked board draws a local fallback face and dims after 120
+seconds; touch wakes it.
 
 ## Quick start
 
@@ -73,43 +72,38 @@ chmod 600 firmware/sdkconfig.local
 
 Set `CONFIG_LARK_WIFI_SSID`, `CONFIG_LARK_WIFI_PASSWORD`, `CONFIG_LARK_URL`
 (`lark://<host>:8766`, `http://<host>:8765`, or bare `<host>[:port]`), and
-`CONFIG_LARK_TOKEN` (copy `LARK_TOKEN` from `~/.config/lark/lark.env`). Both
-board builds read the same file. Never commit it or share the resulting
-binaries.
+`CONFIG_LARK_TOKEN` (copy `LARK_TOKEN` from `~/.config/lark/lark.env`). Never
+commit it or share the resulting binaries.
 
 ### 3. Build and flash
 
 ```sh
-./scripts/build.sh vocat
+./scripts/build.sh
 ./scripts/flash-usb.sh /dev/ttyACM0
 ./scripts/monitor.sh /dev/ttyACM0
 ```
 
-BOX-3:
-
-```sh
-./scripts/build.sh box3
-BOARD=box3 ./scripts/flash-usb.sh /dev/ttyACM0
-```
-
 Builds run the ESP-IDF 5.5 container through Podman or Docker, keep `ccache` in
-`~/.cache/lark-ccache`, and write `firmware/build/` or `firmware/build-box3/`.
-An unchanged board prints `up to date`; `--force` rebuilds.
+`~/.cache/lark-ccache`, and write `firmware/build/lark.bin`. An unchanged build
+prints `up to date`; `--force` rebuilds.
 
-The board sets its DHCP hostname to its terminal id (`vocat-…` or `box3-…`).
-Check your router's lease table for the address.
+The board sets its DHCP hostname to its terminal id (`vocat-…`). Check your
+router's lease table for the address.
 
 ### 4. Update over the network
 
+Push OTA uploads `firmware/build/lark.bin` directly to the device's HTTP `:80`
+`/ota/upload` endpoint (gated by `LARK_TOKEN`). Inspect an image version or
+verify an OTA slot flip with:
+
 ```sh
-~/.local/share/lark/lark ota <ip|host>
-BOARD=box3 ~/.local/share/lark/lark ota <ip|host>
+~/.local/share/lark/lark ota inspect firmware/build/lark.bin
+~/.local/share/lark/lark ota verify <ip|host> esp-vocat <before_slot> <version>
 ```
 
-`--no-build` reuses the current image and `--board box3` selects the board.
-The command refuses a board mismatch, uploads the image, and waits for the
-device to boot the new version on the other OTA partition and reconnect. OTA is
-push-only; boards never pull.
+Firmware marks the new OTA partition valid only after receiving `WELCOME` on
+TCP `:8766` (otherwise rolling back after 45 seconds). OTA is push-only; boards
+never pull.
 
 ### 5. Pair a contact
 
@@ -124,37 +118,37 @@ phone. The QR is the only pairing path; there is no host-side pairing form.
 ```
 
 The gate covers shell checks, the full 12-crate Blood workspace check and test
-suite (including wire protocol, `pkg/ui` board layout & touch routing, `bsqlite`
-stateful verification, DSP, HTTP/SSE, and end-to-end daemon tests), web remote
-syntax checks, Python setup tests, host C tests for both boards under
-ASan/UBSan, diagram hygiene, and tracked-file hygiene. `--remote-ui` adds the
-headless-Chromium remote-page tests. `--fast` runs only areas touched by the
-current diff. See [docs/testing.md](docs/testing.md).
+suite (including wire protocol, pure-Blood TrueType font rendering, `pkg/ui`
+board layout & touch routing, `bsqlite` stateful verification, DSP, HTTP/SSE,
+and end-to-end daemon tests), web remote syntax checks, Python setup tests,
+host C tests under ASan/UBSan, diagram hygiene, and tracked-file hygiene.
+`--remote-ui` adds the headless-Chromium remote-page tests. `--fast` runs only
+areas touched by the current diff. See [docs/testing.md](docs/testing.md).
 
 ## Operator commands
 
-Use `~/.local/share/lark/lark`, or put that directory on `PATH`.
+Use `~/.local/share/lark/lark` (or `./scripts/lark` from the checkout), or put
+`~/.local/share/lark` on `PATH`.
 
 | Command | Purpose |
 | --- | --- |
-| `lark status` | Health, model states, library plan, companions (with owners), and terminals. |
-| `lark doctor` | HTTP API, local speech & ONNX model states, Delta Chat readiness, and orphaned accounts. Exits non-zero on failure. |
-| `lark owner <companion> <name>` | Set or update a companion's primary user name (`owner_name`). |
+| `lark status` | Health, model states, library packs, companions (with owners), and terminals. |
+| `lark companions` | List registered companions. |
+| `lark terminals [list\|attach <id> <comp>\|rm <id>]` | List, reattach (persisted to SQLite), or disconnect & remove hardware terminals. |
+| `lark say <companion> <text...>` | Speak text aloud on a companion. |
+| `lark ask <companion> <text...>` | Send a text turn to a companion and print its reply. |
 | `lark intercom <target\|all> <message>` | Send a zero-LLM room-to-room intercom spoken in the target companion's voice. |
-| `lark models [set ...\|reset]` | Show or hot-swap primary, fallback, and deep companion models (persisted in SQLite; also overridable via `LARK_MODEL_*`). |
+| `lark owner <companion> <name>` | Set or update a companion's primary user name (`owner_name`). |
+| `lark voice <companion> <voice>` | Set a companion's Phonon TTS voice. |
+| `lark volume <terminal> <0-100>` | Set a hardware terminal's speaker volume. |
+| `lark memory [list\|set\|append\|remove\|delete ...]` | Inspect or edit shared family or personal companion memories. |
+| `lark timers [list\|add\|cancel ...]` | Inspect, add, or cancel timers. |
+| `lark models [get\|set ...\|reset]` | Show or hot-swap primary, fallback, and deep companion models (persisted in SQLite; also overridable via `LARK_MODEL_*`). |
+| `lark library search [--source S] [--limit N] <query>` | Search local offline FTS5 library packs. |
+| `lark ota inspect <firmware.bin>` | Read the ESP-IDF app descriptor version from a built firmware binary. |
+| `lark ota verify <host> <board> <slot> <ver>` | Verify device OTA slot flip and connection confirmation. |
+| `lark tui` | Launch the interactive Blood TUI dashboard (`pkg/tui`). |
 | `lark deploy` | Rebuild native Blood `larkd` + `lark`, refresh systemd unit, restart `lark.service`, and verify readiness. |
-| `lark ota <ip\|host>` | Build and push firmware; `--no-build`, `--board box3`. |
-| `lark tunnels [stop <companion>]` | List or stop saved `/remote` tunnels. |
-| `lark capture <companion> [seconds]` | Record the voice-owner mic to a local 16 kHz WAV. |
-| `lark library [--plan\|--status]` | Show the disk-aware library plan. |
-| `lark library --download --build` | Download and build offline FTS5 library packs. |
-| `lark companions [add <name> <form>\|rm <id>]` | List or edit companions. |
-| `lark terminals [attach\|detach\|rm]` | List or edit terminals. |
-
-Captures live under `~/.local/share/lark/debug/` (directory `0700`, files
-`0600`) and are pruned after 14 days or 1 GiB. They stay on disk and are never
-used as fixtures; only the host or a scoped `/remote` link holder can play,
-delete, or transcribe them with local Hex STT.
 
 ## Using Lark
 
@@ -180,7 +174,7 @@ themselves, and uses the name as an intercom target.
 Tap **Menu**:
 
 - **Intercom** picks a room or `"All rooms"` to page.
-- **Memories** lists saved memories.
+- **Memories** lists saved memories (both shared family board and personal).
 - **Voice** pages through ten curated Phonon voices and previews each on the device.
 - **Volume**, **Pair**, **Unpair**, and **Stats**.
 
@@ -213,6 +207,11 @@ OpenTunnel HTTPS subdomain with four tabs: **Status** (live state, **Say**,
 model switcher, and Diagnostics for opt-in 15/30/60-second room captures with
 playback and local transcription). It installs to a home screen with the
 companion's name and portrait.
+
+Captures live under `~/.local/share/lark/debug/` (directory `0700`, files
+`0600`) and are pruned after 14 days or 1 GiB. They stay on disk and are never
+used as fixtures; only the host or a scoped `/remote` link holder can play,
+delete, or transcribe them with local Hex STT.
 
 A link is scoped to one companion and one Delta Chat contact. Each `/remote`
 mints a new token and invalidates the previous one; `/remote off` revokes it and

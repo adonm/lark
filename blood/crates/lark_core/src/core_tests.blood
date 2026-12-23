@@ -37,7 +37,7 @@ priv fn make_test_terminal_info(id: str, board: str = "esp-vocat", round: bool =
         ip: "192.168.1.42",
         reconnects: 1u64,
         capabilities: lark_edge.TerminalCapabilities {
-            battery: board != "esp-box-3",
+            battery: true,
             audio: true,
             led: true,
             buttons: true,
@@ -448,10 +448,10 @@ test "ui: 1-tap intercom drawer, memories detail with Saved by + bullets, stats,
         })?
 
         let tstate = TerminalState {
-            id: "box3-1",
+            id: "vocat-2",
             companion_id: "ember",
-            info: make_test_terminal_info("box3-1", "esp-box-3", false),
-            capabilities: default_capabilities("esp-box-3"),
+            info: make_test_terminal_info("vocat-2", "esp-vocat", true),
+            capabilities: default_capabilities("esp-vocat"),
             telemetry: .Some(lark_edge.TerminalTelemetry { wifi_rssi: -52i8, battery_pct: 84i8, charging: true }),
             sensors: .Some(TerminalSensorsSnapshot {
                 temp_c: .Some(21.5),
@@ -479,9 +479,9 @@ test "ui: 1-tap intercom drawer, memories detail with Saved by + bullets, stats,
         effs.clear()
         handle_pointer(mut db, mut tstate, "intercom-mint", "intercom-mint", env, mut effs)
         assert tstate.mode == TerminalMode.Recording { intercom_target: .Some("mint") }
-        assert has_stop_audio_effect(effs.view_of(), "box3-1")
-        assert has_start_rec_effect(effs.view_of(), "box3-1")
-        assert has_chime_effect(effs.view_of(), "box3-1", lark_edge.ChimeKind.Tap)
+        assert has_stop_audio_effect(effs.view_of(), "vocat-2")
+        assert has_start_rec_effect(effs.view_of(), "vocat-2")
+        assert has_chime_effect(effs.view_of(), "vocat-2", lark_edge.ChimeKind.Tap)
 
         // 2. Memories drawer & Detail view ("Family: groceries", "Saved by Mom", "- milk\n- eggs").
         let mem_items = build_memories_items(mut db, "ember")
@@ -505,41 +505,41 @@ test "ui: 1-tap intercom drawer, memories detail with Saved by + bullets, stats,
         assert saw_owner && saw_room && saw_bat
 
         // 4. Volume clamping 0..=100.
-        db.set_terminal_volume("box3-1", 95i64)?
+        db.set_terminal_volume("vocat-2", 95i64)?
         effs.clear()
         handle_pointer(mut db, mut tstate, "vol-up", "", env, mut effs)
-        assert db.get_terminal_volume("box3-1")? == 100i64
-        db.set_terminal_volume("box3-1", 5i64)?
+        assert db.get_terminal_volume("vocat-2")? == 100i64
+        db.set_terminal_volume("vocat-2", 5i64)?
         handle_pointer(mut db, mut tstate, "vol-down", "", env, mut effs)
-        assert db.get_terminal_volume("box3-1")? == 0i64
+        assert db.get_terminal_volume("vocat-2")? == 0i64
 
         // 5. Voice selection updates DB and emits PreviewVoice!
         effs.clear()
         handle_pointer(mut db, mut tstate, "menu-voice", "voice", env, mut effs)
         effs.clear()
         handle_pointer(mut db, mut tstate, "voice-set", "zoey", env, mut effs)
-        assert has_preview_voice_effect(effs.view_of(), "box3-1", "zoey")
+        assert has_preview_voice_effect(effs.view_of(), "vocat-2", "zoey")
         assert (db.get_companion("ember")?) is .Some(c) && c.voice == "zoey"
 
         // 6. Listen barge-in while Speaking stops audio cleanly AND starts hardware mic capture!
         tstate.mode = TerminalMode.Speaking { stream_id: 9u32, audio: .None, caption: "Hello", active_turn: false }
         effs.clear()
         handle_pointer(mut db, mut tstate, "listen", "", env, mut effs)
-        assert has_stop_audio_effect(effs.view_of(), "box3-1")
-        assert has_start_rec_effect(effs.view_of(), "box3-1")
+        assert has_stop_audio_effect(effs.view_of(), "vocat-2")
+        assert has_start_rec_effect(effs.view_of(), "vocat-2")
         assert tstate.mode == TerminalMode.Recording { intercom_target: .None }
 
         // 6b. Tapping rec-cancel while Recording immediately cancels capture and returns to Idle Home.
         effs.clear()
         handle_pointer(mut db, mut tstate, "rec-cancel", "", env, mut effs)
         assert tstate.mode == TerminalMode.Idle
-        assert has_chime_effect(effs.view_of(), "box3-1", lark_edge.ChimeKind.Cancel)
+        assert has_chime_effect(effs.view_of(), "vocat-2", lark_edge.ChimeKind.Cancel)
 
         // 7. Muted mic rejects listen cleanly with Cancel chime.
         tstate.sensors = .Some(TerminalSensorsSnapshot { muted: true, env_valid: false, imu_valid: false })
         effs.clear()
         handle_pointer(mut db, mut tstate, "listen", "", env, mut effs)
-        assert has_chime_effect(effs.view_of(), "box3-1", lark_edge.ChimeKind.Cancel)
+        assert has_chime_effect(effs.view_of(), "vocat-2", lark_edge.ChimeKind.Cancel)
         assert tstate.mode == TerminalMode.Idle
     }
 }
@@ -972,7 +972,7 @@ test "router: deliver_intercom scoping, RemoteSnapshot JSON contract for web/rem
         let v0 = router.subscribe_version()
         router.on_terminal_connected(make_test_terminal_info("term-mint", "esp-vocat", true), .Some(1_795_651_200_000i64))
         router.attach_terminal("term-mint", "mint", .Some(1_795_651_200_000i64))
-        router.on_terminal_connected(make_test_terminal_info("term-ember", "esp-box-3", false), .Some(1_795_651_200_000i64))
+        router.on_terminal_connected(make_test_terminal_info("term-ember", "esp-vocat", true), .Some(1_795_651_200_000i64))
         router.attach_terminal("term-ember", "ember", .Some(1_795_651_200_000i64))
         // Verify attach_terminal persists the updated companion_id in SQLite.
         let persisted_terms = router.list_terminals()?

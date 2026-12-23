@@ -220,11 +220,11 @@ test "lz4 block compression, dirty rect even alignment, and strip encoder" {
     assert wire.len() == 15
     assert wire[0] == 4 && wire[1] == 0 && wire[10] == 0
 
-    // Real rendered BOX-3 screen compresses strongly (< 25% of RAW).
-    let rendered = render_home(box3_spec(), HomeState { status: .Idle })
+    // Real rendered VoCat screen compresses strongly (< 25% of RAW).
+    let rendered = render_home(vocat_spec(), HomeState { status: .Idle })
     let full = encode_strips(rendered.fb, 1, 0)
     assert full.len() == 1 && full[0].codec == .Lz4
-    let raw_bytes: u64 = 320 * 240 * 2
+    let raw_bytes: u64 = 360 * 360 * 2
     assert full[0].data.len() * 4 < raw_bytes
     let roundtrip = lz4_decompress_block(full[0].data.view_of(), raw_bytes)?
     assert roundtrip == rendered.fb.pixels
@@ -382,8 +382,8 @@ test "portrait 4-quadrant 64x64 PNG decode, normalize, and PNG re-encode round-t
     assert ph_pngs.idle.len() > 8 && ph_pngs.blink.len() > 8
 }
 
-test "home screen layout contracts on VoCat 360x360 round and BOX-3 320x240 rect" {
-    let specs = [vocat_spec(), box3_spec()]
+test "home screen layout contracts on VoCat 360x360 round" {
+    let specs = [vocat_spec()]
     let ph = placeholder_poses(64)
     for spec in specs {
         let home_idle = render_home(spec, HomeState { status: .Idle, caption: "Pasta - 5m", show_intercom: true })
@@ -415,8 +415,8 @@ test "home screen layout contracts on VoCat 360x360 round and BOX-3 320x240 rect
     }
 }
 
-test "list and detail screen layout contracts on VoCat and BOX-3" {
-    let specs = [vocat_spec(), box3_spec()]
+test "list and detail screen layout contracts on VoCat" {
+    let specs = [vocat_spec()]
     let menu_items = [
         ListItem { id: "menu-intercom", label: "Intercom", detail: "2 online", action: "menu-open", arg: "intercom" },
         ListItem { id: "menu-memories", label: "Memories", action: "menu-open", arg: "memories" },
@@ -448,8 +448,8 @@ test "list and detail screen layout contracts on VoCat and BOX-3" {
     }
 }
 
-test "volume, voice, and stats screen layout contracts on VoCat and BOX-3" {
-    let specs = [vocat_spec(), box3_spec()]
+test "volume, voice, and stats screen layout contracts on VoCat" {
+    let specs = [vocat_spec()]
     let voices = [
         VoiceItem { id: "juniper", label: "Juniper" },
         VoiceItem { id: "sterling", label: "Sterling" },
@@ -488,8 +488,8 @@ test "volume, voice, and stats screen layout contracts on VoCat and BOX-3" {
     }
 }
 
-test "pair QR screen layout contracts on VoCat and BOX-3" {
-    let specs = [vocat_spec(), box3_spec()]
+test "pair QR screen layout contracts on VoCat" {
+    let specs = [vocat_spec()]
     let invite = "https://i.delta.chat/#72120f6660ef1a2151b318904197b15e&i=abcdef1234567890&s=1234567890abcdef&a=greg%40example.org"
 
     for spec in specs {
@@ -519,8 +519,8 @@ test "pair QR screen layout contracts on VoCat and BOX-3" {
     }
 }
 
-test "custom card and custom canvas layout contracts on VoCat and BOX-3" {
-    let specs = [vocat_spec(), box3_spec()]
+test "custom card and custom canvas layout contracts on VoCat" {
+    let specs = [vocat_spec()]
     let orange_565 = rgb565_be(0xff, 0x66, 0x00)
 
     for spec in specs {
@@ -626,7 +626,7 @@ test "pixel art portraits, habitat bg, atmosphere LUT, menu grid icons, and Unic
         ListItem { id: "menu-stats", label: "Stats", action: "menu-stats", arg: "stats", icon: "stats" },
     ]
 
-    for spec in [vocat_spec(), box3_spec()] {
+    for spec in [vocat_spec()] {
         let home = render_home(spec, HomeState {
             status: .Idle,
             caption: "Pasta · 5m",
@@ -656,7 +656,7 @@ test "BoardUiSession stateful pkg/ui rendering and Scene.input_with touch routin
         ListItem { id: "menu-stats", label: "Stats", action: "menu-open", arg: "stats", icon: "stats" },
     ]
 
-    for spec in [vocat_spec(), box3_spec()] {
+    for spec in [vocat_spec()] {
         let sess = BoardUiSession.new(spec)
 
         // 1. Home Idle: edge + center taps resolve to `listen`; Call & Menu take priority.

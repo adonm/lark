@@ -216,7 +216,7 @@ priv fn seed_test_db() -> lark_db.LarkDb needs { std.sys.Fs, std.sys.Clock } fai
     })?
     let _ = db.upsert_terminal(lark_db.Terminal {
         id: "term-pip-1",
-        kind: "esp-box-3",
+        kind: "esp-vocat",
         companion_id: .Some("pip"),
         ip: "192.168.1.50",
         port: 8765i64,

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 580" width="880" height="580" role="img" aria-labelledby="data-title data-desc">
   <title id="data-title">Lark data model</title>
-  <desc id="data-desc">Companions (including primary user owner_name) are the root of the household SQLite database. Each companion owns terminals, one OpenCode session, messages, and timers; terminals carry one volume preference. Memory is keyed by a text scope rather than a foreign key, and meta stores small server keys such as model overrides, saved remote routes, and token hashes.</desc>
+  <desc id="data-desc">Companions (including primary user owner_name) are the root of the household SQLite WAL database (pkg/bsqlite). Each companion owns terminals, one conversation session, messages, and timers; terminals carry one volume preference. Memory is keyed by a text scope rather than a foreign key, and meta stores small server keys such as model overrides, saved remote routes, and token hashes.</desc>
   <style>
     svg {
       --ink: #1f2328;
@@ -103,7 +103,7 @@
   <rect x="242" y="438" width="286" height="72" class="box tool"/>
   <text x="258" y="458" class="label">memory</text>
   <text x="258" y="475" class="pk mono">scope + key PK</text>
-  <text x="258" y="490" class="field mono">value_json · version</text>
+  <text x="258" y="490" class="field mono">value_json · version · updated_by</text>
 
   <rect x="548" y="438" width="296" height="72" class="box tool"/>
   <text x="564" y="458" class="label">meta</text>

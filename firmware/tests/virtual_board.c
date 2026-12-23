@@ -208,11 +208,7 @@ int main(int argc, char **argv)
                            LARK_HELLO_BUTTONS | LARK_HELLO_IMU | LARK_HELLO_ENV_SENSOR |
                            LARK_HELLO_MUTE_SWITCH),
         .width = FRAME_WIDTH, .height = FRAME_HEIGHT,
-#ifdef LARK_BOX3
-        .shape = LARK_SHAPE_RECT,
-#else
         .shape = LARK_SHAPE_ROUND,
-#endif
     };
     size_t hlen = lark_encode_hello(hello_buf, sizeof(hello_buf), &hello, argv[2], BOARD_NAME, "0.28.0", argv[3]);
     lark_hdr_t hdr;

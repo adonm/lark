@@ -145,10 +145,10 @@ pub enum UiEffect {
     Notify,
 }
 
-/// Default hardware capabilities inferred from board model when `HELLO_FLAG_*` is absent.
-pub fn default_capabilities(board: str) -> lark_edge.TerminalCapabilities {
+/// Default hardware capabilities inferred when `HELLO_FLAG_*` is absent.
+pub fn default_capabilities(_board: str) -> lark_edge.TerminalCapabilities {
     lark_edge.TerminalCapabilities {
-        battery: board != "esp-box-3",
+        battery: true,
         audio: true,
         led: false,
         buttons: false,

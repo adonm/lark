@@ -1,11 +1,5 @@
 #include "power.h"
 
-#include "board.h"
-
-#if !BOARD_HAS_BATTERY
-battery_status_t battery_status(void) { return (battery_status_t){ .pct = -1 }; }
-esp_err_t power_start(void) { return ESP_OK; }
-#else
 #include "bsp/display.h"
 #include "bsp/esp_vocat.h"
 #include "display.h"
@@ -106,4 +100,3 @@ esp_err_t power_start(void)
     }
     return xTaskCreate(power_task, "power", 3072, NULL, 3, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }
-#endif

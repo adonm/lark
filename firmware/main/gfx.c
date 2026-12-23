@@ -66,10 +66,10 @@ void gfx_offline(uint16_t *fb)
 
     rect(fb, 0, 0, FRAME_WIDTH, FRAME_HEIGHT, bg);
 
-    int scale = FRAME_WIDTH > 320 ? 6 : 4;
+    int scale = 6;
     int icon_w = 12 * scale;
     int icon_h = 10 * scale;
-    int text_scale = FRAME_WIDTH > 320 ? 4 : 3;
+    int text_scale = 4;
     int text_w = (7 * 6 - 1) * text_scale;
     int text_h = 7 * text_scale;
     int gap = 3 * scale;

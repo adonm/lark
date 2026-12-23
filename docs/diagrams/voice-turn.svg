@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 560" width="880" height="560" role="img" aria-labelledby="voice-title voice-desc">
   <title id="voice-title">One voice turn</title>
-  <desc id="voice-desc">A voice turn streams 20 ms 16 kHz PCM frames over TCP v2 into the unified host's local CPU Silero VAD v6.3 and Smart Turn v3.2 endpointing, local Hex Parakeet STT, fast-path or embedded OpenCode model turn, local streamed Gradium Phonon TTS, and playback. Endpointing launches one quiet Hex STT probe at 180 ms of silence and commits after 400 ms when Smart Turn is at least 0.90, or at the 1.2 s cap while reusing any in-flight probe. Intercom and fast-path commands bypass the LLM entirely.</desc>
+  <desc id="voice-desc">A voice turn streams 20 ms 16 kHz PCM frames over TCP v2 into the native Blood host's local CPU Silero VAD v6.3 and Smart Turn v3.2 endpointing, local Hex Parakeet STT, fast-path or direct lark_llm model turn, local streamed Gradium Phonon TTS, and playback. Endpointing launches one quiet Hex STT probe at 180 ms of silence and commits after 400 ms when Smart Turn is at least 0.90, or at the 1.2 s cap while reusing any in-flight probe. Intercom and fast-path commands bypass the LLM entirely.</desc>
   <style>
     svg {
       --ink: #1f2328;
@@ -84,7 +84,7 @@
   <rect x="460" y="120" width="130" height="82" class="box brain"/>
   <text x="525" y="144" text-anchor="middle" class="label">Router / LLM</text>
   <text x="525" y="163" text-anchor="middle" class="body">fast-path or</text>
-  <text x="525" y="181" text-anchor="middle" class="small">OpenCode turn</text>
+  <text x="525" y="181" text-anchor="middle" class="small">lark_llm SSE</text>
 
   <rect x="606" y="120" width="130" height="82" class="box edge"/>
   <text x="671" y="144" text-anchor="middle" class="label">Speech</text>
@@ -102,10 +102,10 @@
   <path d="M590 161 L602 161" class="arrow" marker-end="url(#a)"/>
   <path d="M736 161 L748 161" class="arrow" marker-end="url(#a)"/>
 
-  <text x="87" y="222" text-anchor="middle" class="tiny">ES7210 +30/+24 dB</text>
+  <text x="87" y="222" text-anchor="middle" class="tiny">ES7210 +30 dB</text>
   <text x="87" y="236" text-anchor="middle" class="tiny">32-slot PSRAM ring</text>
 
-  <text x="233" y="222" text-anchor="middle" class="tiny">onnxruntime-node</text>
+  <text x="233" y="222" text-anchor="middle" class="tiny">lark_onnx (ORT)</text>
   <text x="233" y="236" text-anchor="middle" class="tiny">quiet probe only</text>
   <text x="233" y="250" text-anchor="middle" class="tiny">400 ms / 1.2 s cap</text>
 
@@ -151,6 +151,6 @@
   <text x="822" y="420" text-anchor="middle" class="tiny">hesitation cap</text>
 
   <text x="42" y="466" class="small">Quiet commit also requires a complete trailing word: function words, articles, possessives, prepositions, auxiliaries, and fillers wait for the cap.</text>
-  <text x="42" y="486" class="small">Continuous speech commits at 20 s. Endpoint thresholds live in <tspan class="mono">blood/crates/lark_dsp/src/floor.blood</tspan> and <tspan class="mono">blood/crates/lark_edge/src/capture.blood</tspan>.</text>
+  <text x="42" y="486" class="small">Continuous speech commits at 20 s. Endpoint thresholds live in <tspan class="mono">blood/crates/lark_dsp/src/dsp.blood</tspan> and <tspan class="mono">blood/crates/lark_edge/src/capture.blood</tspan>.</text>
   <text x="42" y="506" class="small">A stalled primary model is interrupted after 8 s and retried once on the fallback model.</text>
 </svg>

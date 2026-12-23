@@ -117,7 +117,7 @@ pub fn default_theme() -> PixelTheme {
     }
 }
 
-/// Logical-resolution RGBA8 pixel-art canvas (120x120 @ 3x on VoCat, 160x120 @ 2x on BOX-3)
+/// Logical-resolution RGBA8 pixel-art canvas (120x120 @ 3x on VoCat)
 /// mirroring `brain/src/edge/pixel/canvas.ts` so every sprite, habitat background, and panel
 /// snaps cleanly to the square pixel grid.
 pub struct PixelCanvas {

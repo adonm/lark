@@ -29,7 +29,7 @@ Fixed prefix: 11 bytes, followed by four `str8` strings (`id`, `board`, `firmwar
 | 1 | `flags` | u8 | Capability bitmask: `bit0` (`0x01`): battery, `bit1` (`0x02`): audio, `bit2` (`0x04`): led, `bit3` (`0x08`): buttons, `bit4` (`0x10`): imu, `bit5` (`0x20`): env_sensor, `bit6` (`0x40`): mute_switch |
 | 2 | `width` | u16 | Panel width in physical pixels |
 | 4 | `height` | u16 | Panel height in physical pixels |
-| 6 | `shape` | u8 | `0`: round (VoCat), `1`: rect (BOX-3) |
+| 6 | `shape` | u8 | `0`: round (VoCat), `1`: rect |
 | 7 | `id_len` | u8 | Length of `id` string |
 | 8 | `board_len` | u8 | Length of `board` string |
 | 9 | `fw_len` | u8 | Length of `firmware` string |

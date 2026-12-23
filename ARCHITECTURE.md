@@ -16,9 +16,10 @@ connect over a single TCP port (`:8766`) speaking wire protocol **v2**.
   (`hex service --embedded`, `parakeet_unified_en`) and Gradium Phonon TTS
   (`ptts-openai-server`, `phonon-31m-en` Q8 CPU), owns capture DSP/endpointing,
   playback pacing & prefetch, headless `pkg/ui` scenes (`BoardUiSession`) with
-  Dogica pixel metrics, pure-Blood `FrameBuffers` RGB565-BE software
-  rasterization, `pkg/image` portrait normalization, and raw LZ4 dirty-rect
-  frame encoding.
+  a zero-allocation pure-Blood TrueType (`.ttf`) font engine (`ttf.blood`,
+  analytical scanline anti-aliasing, Dogica 8×8 fallback), pure-Blood
+  `FrameBuffers` RGB565-BE software rasterization, `pkg/image` portrait
+  normalization, and raw LZ4 dirty-rect frame encoding.
 - **Database, Library, LLM, Core & HTTP (`blood/crates/lark_{db,library,llm,core,http,daemon,cli}`):**
   Owns HTTP `:8765` (admin API, `/remote`, and live SSE), household SQLite
   (`pkg/bsqlite` WAL), one `deltachat-rpc-server` child per companion, timers,
@@ -26,20 +27,21 @@ connect over a single TCP port (`:8766`) speaking wire protocol **v2**.
   (`owner_name`), offline FTS5 library reader/builder, portraits, direct LLM
   tool-calling client, and the `lark` CLI / Blood TUI (`pkg/tui`).
 
-**Firmware (`firmware/`).** ESP-IDF 5.5 C (`v0.29.0`) for ESP-VoCat v1.2 and
-ESP32-S3-BOX-3. Captures 16 kHz mono PCM (with ES7210 mic gain configured per
-board: +30 dB VoCat, +24 dB BOX-3) into an ordered PSRAM SPSC ring drained FIFO
-over TCP, plays 16 kHz mono PCM, renders RGB565-BE RAW/LZ4 dirty rects, draws a
-local fallback face when offline, reports telemetry and sensors, and accepts
-pushed HTTP OTA with 45 s rollback confirmation.
+**Firmware (`firmware/`).** ESP-IDF 5.5 C (`v0.29.0`) for ESP-VoCat v1.2
+(360 × 360 round ST77916 display, CST816S touch, BQ27220 battery gauge, status
+LED, and buttons). Captures 16 kHz mono PCM (ES7210 mic gain +30 dB) into an
+ordered PSRAM SPSC ring drained FIFO over TCP, plays 16 kHz mono PCM, renders
+RGB565-BE RAW/LZ4 dirty rects, draws a local fallback face when offline, reports
+telemetry and sensors, and accepts pushed HTTP OTA with 45 s rollback
+confirmation.
 
 | Path | Contents |
 | --- | --- |
 | `blood/crates/lark_proto/` | Wire protocol v2 codec (`0x4C` envelope, 20 message types, LZ4 frame packing). |
 | `blood/crates/lark_dsp/` | Polyphase Blackman-sinc resampler, adaptive room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog. |
-| `blood/crates/lark_pixel/` | Headless `pkg/ui` `BoardUiSession`, `DogicaText`, pure-Blood `FrameBuffers` RGB565-BE rasterizer, pixel sprites, 48-slot atmosphere LUT, QR encoder, portrait normalizer. |
+| `blood/crates/lark_pixel/` | Pure-Blood TrueType (`.ttf`) parser/anti-aliased rasterizer (`ttf.blood`, Dogica fallback), headless `pkg/ui` `BoardUiSession`, RGB565-BE software rasterizer, pixel sprites, 48-slot atmosphere LUT, QR encoder, portrait normalizer. |
 | `blood/crates/lark_onnx/` | Minimal `dlopen` ONNX Runtime binding + Whisper mel spectrogram extractor for Silero VAD v6.3 and Smart Turn v3.2. |
-| `blood/crates/lark_edge/` | Concurrent TCP `:8766` terminal server, `BoardUiSession` touch routing, Hex STT, Phonon TTS, capture & playback schedulers. |
+| `blood/crates/lark_edge/` | Concurrent TCP `:8766` terminal server, `BoardUiSession` touch routing, system/custom `.ttf` font discovery (`fonts.blood`), Hex STT, Phonon TTS, capture & playback schedulers. |
 | `blood/crates/lark_db/` | Pure-Blood `pkg/bsqlite` WAL household database (companions, terminals, messages, versioned memory, timers, meta). |
 | `blood/crates/lark_library/` | Offline FTS5 library planner, Gutenberg/Wikipedia builder, and search/read engine. |
 | `blood/crates/lark_llm/` | Direct SSE LLM client (`pkg/http` + `pkg/tls`), credential resolution, model overrides, companion tool executor. |

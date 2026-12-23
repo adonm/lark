@@ -430,14 +430,7 @@ pub fn terminal_summary_parts(
     let .Some(state) = state_opt else { return ["terminal: offline"] }
     let vol = (try db.get_terminal_volume(state.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME
     let parts: Vec<str> = ["volume: ${vol}%"]
-    if state.info.board == "esp-box-3" {
-        if state.telemetry is .Some(tel) && tel.battery_pct >= 0i8 {
-            let chg = if tel.charging { " charging" } else { "" }
-            parts.push("battery: ${tel.battery_pct}%${chg}")
-        } else {
-            parts.push("battery: USB")
-        }
-    } else if state.telemetry is .Some(tel) && tel.battery_pct >= 0i8 {
+    if state.telemetry is .Some(tel) && tel.battery_pct >= 0i8 {
         let chg = if tel.charging { " charging" } else { "" }
         parts.push("battery: ${tel.battery_pct}%${chg}")
     }

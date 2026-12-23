@@ -132,10 +132,8 @@ jobs:
       - name: Restore managed components
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: |
-            firmware/managed_components
-            firmware/boards/box3/managed_components
-          key: idf-components-${{ hashFiles('firmware/dependencies.lock', 'firmware/boards/box3/dependencies.lock') }}
+          path: firmware/managed_components
+          key: idf-components-${{ hashFiles('firmware/dependencies.lock') }}
       - name: Restore idf.py ccache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -145,15 +143,11 @@ jobs:
             ccache-idf-v5.5-
       - name: Use placeholder build credentials
         run: cp firmware/sdkconfig.local.example firmware/sdkconfig.local
-      - name: Build vocat and box3
-        run: |
-          ./scripts/build.sh vocat
-          ./scripts/build.sh box3
+      - name: Build vocat firmware
+        run: ./scripts/build.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: firmware
           retention-days: 7
-          path: |
-            firmware/build/lark.bin
-            firmware/build-box3/lark_box3.bin
+          path: firmware/build/lark.bin
           if-no-files-found: error
