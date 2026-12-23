@@ -15,10 +15,10 @@ pub struct BrainConfig {
     pub tz_name: Option<str> = .None,
 }
 
-/// Input parameters for a single companion turn.
+/// Input parameters for a single household/station turn.
 @derive(std.Eq, std.Show)
 pub struct TurnInput {
-    pub companion_id: str,
+    pub station_id: str,
     pub session_id: Option<str> = .None,
     pub text: str,
     pub model_override: Option<ModelRef> = .None,
@@ -38,11 +38,11 @@ pub struct TurnResult {
 }
 
 priv struct SessionState {
-    companion_id: str,
+    scope_id: str,
     messages: Vec<ChatMessage>,
 }
 
-/// Pure-Blood Lark LLM brain managing per-companion sessions, system prompts,
+/// Pure-Blood Lark LLM brain managing the shared household session, station prompts,
 /// model failover, native tools, and speculative turn barriers.
 pub linear struct Brain {
     pub config: BrainConfig,
@@ -111,26 +111,26 @@ pub fn Brain.set_models(
     save_model_patch_with_defaults(mut db, brain.config.env_models, patch)?
 }
 
-/// Clears both the in-memory conversation state and the persisted `sessions` row for `companion_id`.
+/// Clears both the in-memory conversation state and the persisted `sessions` row for the household.
 pub fn Brain.reset_session(
     mut brain: Brain,
     mut db: lark_db.LarkDb,
-    companion_id: str,
+    scope_id: str = lark_db.HOUSEHOLD_SCOPE,
 ) needs { std.sys.Fs } fails { LlmError } {
-    let cid = std.text.lower(companion_id)
-    if (try db.get_session(cid)).ok() is .Some(Some(row)) {
+    let sc = if scope_id.trim().is_empty() { lark_db.HOUSEHOLD_SCOPE } else { std.text.lower(scope_id) }
+    if (try db.get_session(sc)).ok() is .Some(Some(row)) {
         let _ = brain.sessions.remove(row.session_id)
     }
     let to_drop: Vec<str> = []
     brain.sessions.for_each { sid, st =>
-        if st.companion_id == cid {
+        if st.scope_id == sc {
             to_drop.push(sid.clone())
         }
     }
     for sid in to_drop {
         let _ = brain.sessions.remove(sid)
     }
-    match (try db.delete_session(cid)) {
+    match (try db.delete_session(sc)) {
         .Ok(_) => (),
         .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
     }
@@ -167,27 +167,30 @@ pub fn strip_history_state(mut messages: Vec<ChatMessage>, keep_last: bool) {
     }
 }
 
-priv fn build_system_for_companion(
+priv fn build_system_for_station(
     base_system: str,
     mut db: lark_db.LarkDb,
-    companion_id: str,
+    station_id: str,
 ) -> str needs { std.sys.Fs } {
-    let comp_opt = (try db.get_companion(companion_id)).ok() ?? .None
-    match comp_opt {
-        .Some(c) => build_companion_system_prompt(base_system, c.name, c.owner_name, c.personality),
-        .None => base_system.clone(),
+    let hh = (try db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
+    let st_opt = (try db.get_station(station_id)).ok() ?? .None
+    match st_opt {
+        .Some(s) => {
+            let eff_voice = if s.voice.trim().is_empty() { hh.voice } else { s.voice }
+            build_station_system_prompt(base_system, s.name, s.owner_name, eff_voice, hh.weather_location)
+        }
+        .None => build_station_system_prompt(base_system, "Household", "", hh.voice, hh.weather_location),
     }
 }
 
 priv fn rehydrate_history(
     mut db: lark_db.LarkDb,
-    companion_id: str,
     limit: i64,
 ) -> Vec<ChatMessage> needs { std.sys.Fs } {
     let out: Vec<ChatMessage> = []
     if limit <= 0i64 { return out }
     let page = match (try db.list_messages(lark_db.MessageQuery {
-        companion_id: companion_id.clone(),
+        station_id: .None,
         limit,
     })) {
         .Ok(p) => p,
@@ -203,26 +206,25 @@ priv fn rehydrate_history(
     out
 }
 
-/// Ensures `companion_id` has an active session ID, rehydrating recent turns from `db`
-/// on first access and syncing the companion's system prompt.
+/// Ensures the shared household session has an active session ID, rehydrating recent turns from `db`.
 pub fn Brain.ensure_session(
     mut brain: Brain,
     mut db: lark_db.LarkDb,
-    companion_id: str,
+    _station_id: str = lark_db.HOUSEHOLD_SCOPE,
     explicit_session_id: Option<str> = .None,
 ) -> str needs { std.sys.Fs, std.sys.Clock } fails { LlmError } {
-    let cid = std.text.lower(companion_id)
+    let sc = lark_db.HOUSEHOLD_SCOPE
     let session_id = match explicit_session_id {
         .Some(sid) if !sid.trim().is_empty() => sid.trim(),
-        _ => match (try db.get_session(cid)) {
+        _ => match (try db.get_session(sc)) {
             .Ok(.Some(row)) if !row.session_id.is_empty() => row.session_id,
             .Ok(_) => {
                 let seq = brain.next_session_seq
                 brain.next_session_seq += 1u64
                 let now_ms = std.time.wall_ns() / 1_000_000i64
-                let sid = "lark:${cid}:${now_ms}:${seq}"
+                let sid = "lark:${sc}:${now_ms}:${seq}"
                 let put_res = try db.put_session(lark_db.SessionRow {
-                    companion_id: cid.clone(),
+                    scope_id: sc.clone(),
                     session_id: sid.clone(),
                     updated_at: now_ms,
                 })
@@ -236,9 +238,9 @@ pub fn Brain.ensure_session(
     }
 
     if !brain.sessions.contains(session_id) {
-        let hist = rehydrate_history(mut db, cid, brain.config.rehydrate_limit)
+        let hist = rehydrate_history(mut db, brain.config.rehydrate_limit)
         brain.sessions.insert(session_id.clone(), SessionState {
-            companion_id: cid,
+            scope_id: sc,
             messages: hist,
         })
     }
@@ -269,8 +271,9 @@ pub fn Brain.run_turn_with_client(
     cancel: Option<std.tasks.CancelToken>,
     on_delta: str -> (),
 ) -> TurnResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
-    let cid = std.text.lower(input.companion_id)
-    let session_id = brain.ensure_session(mut db, cid, input.session_id)?
+    let sid_raw = std.text.lower(input.station_id)
+    let station_id = if sid_raw.is_empty() { lark_db.HOUSEHOLD_SCOPE } else { sid_raw }
+    let session_id = brain.ensure_session(mut db, station_id, input.session_id)?
     let model_view = brain.get_models(mut db)?
     let primary = match input.model_override {
         .Some(m) => m,
@@ -278,7 +281,7 @@ pub fn Brain.run_turn_with_client(
     }
     let fallback = parse_model_spec(model_view.fallback)?
 
-    let system_prompt = build_system_for_companion(brain.config.system_prompt, mut db, cid)
+    let system_prompt = build_system_for_station(brain.config.system_prompt, mut db, station_id)
 
     let prior: Vec<ChatMessage> = match brain.sessions.get_view(session_id) {
         .Some(st) => st.messages.clone(),
@@ -295,7 +298,7 @@ pub fn Brain.run_turn_with_client(
 
     let tool_ctx = ToolContext {
         session_id: session_id.clone(),
-        companion_id: .Some(cid.clone()),
+        station_id: .Some(station_id.clone()),
         now_ms: input.now_ms,
         tz_offset_secs: brain.config.tz_offset_secs,
         tz_name: brain.config.tz_name.clone(),
@@ -316,8 +319,6 @@ pub fn Brain.run_turn_with_client(
         on_delta,
     )?
 
-    // Persist the updated conversation (without the leading System prompt) in memory,
-    // stripping state from older user turns.
     let updated: Vec<ChatMessage> = Vec.with_capacity(request_msgs.len())
     for i in 0u64..request_msgs.len() {
         if i == 0u64 && request_msgs[i] is .System { .. } { continue }
@@ -326,7 +327,7 @@ pub fn Brain.run_turn_with_client(
     strip_history_state(mut updated, true)
     trim_session_messages(mut updated)
     brain.sessions.insert(session_id.clone(), SessionState {
-        companion_id: cid,
+        scope_id: lark_db.HOUSEHOLD_SCOPE,
         messages: updated,
     })
 
@@ -377,7 +378,7 @@ pub fn Brain.speculate_with_client(
     on_delta: str -> (),
 ) -> TurnResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
     let spec_input = TurnInput {
-        companion_id: input.companion_id.clone(),
+        station_id: input.station_id.clone(),
         session_id: .Some(token.session_id.clone()),
         text: input.text.clone(),
         model_override: input.model_override.clone(),
@@ -393,7 +394,7 @@ pub fn Brain.speculate_with_client(
         .Err(e) => {
             // Roll back speculative history so the next committed turn sees a clean session.
             brain.sessions.insert(token.session_id.clone(), SessionState {
-                companion_id: std.text.lower(spec_input.companion_id),
+                scope_id: lark_db.HOUSEHOLD_SCOPE,
                 messages: saved_history,
             })
             brain.gate.release_token(token)

@@ -474,6 +474,8 @@ pub fn Edge.speak_chunk(
     let pacer = TtsPacer.new(TTS_MAX_LEAD_MS)
     let pending = std.bytes.Bytes.new()
     let sent_bytes: u64 = 0
+    let meter_frames: u64 = 0
+    let meter_pcm = std.bytes.Bytes.new()
 
     let _ = phonon_stream_pcm16_url(
         PhononEndpoint { base_url: tts_url, lang: tts_lang },
@@ -490,6 +492,18 @@ pub fn Edge.speak_chunk(
             let frame = pending.view_range(0, TTS_FRAME_BYTES)
             if !registry_send_pcm_ordered(edge.reg, edge.wakers, terminal_id, lark_proto.MSG_TTS_PCM, frame, false) {
                 return false
+            }
+            meter_pcm.push_bytes(frame)
+            meter_frames += 1
+            if meter_frames >= 4u64 {
+                let bars = pcm16_audio_bars(meter_pcm.view_of())
+                emit_event(edge.event_sink, .AudioLevel {
+                    terminal_id: terminal_id.clone(),
+                    speaking: true,
+                    bars: move bars,
+                })
+                meter_pcm.clear()
+                meter_frames = 0
             }
             pending.consume(TTS_FRAME_BYTES)
             sent_bytes += TTS_FRAME_BYTES
@@ -631,7 +645,7 @@ pub fn Edge.play_metronome(
     edge.play_pcm(terminal_id, pcm.view_of())?
 }
 
-// ---- STT & Portrait utilities ----------------------------------------------
+// ---- STT utilities ---------------------------------------------------------
 
 /// Transcribes raw 16 kHz mono s16le PCM bytes through the configured Hex STT endpoint.
 pub fn Edge.transcribe_pcm(edge: Edge, pcm16: [u8]) -> str
@@ -653,20 +667,4 @@ pub fn Edge.transcribe_pcm(edge: Edge, pcm16: [u8]) -> str
         fail .Stt { msg: "STT endpoint not configured" }
     }
     hex_transcribe_url(endpoint, pcm16, 15000)?
-}
-
-/// Normalizes a 4-quadrant PNG companion portrait sheet into RGB565-BE sprites (`DEFAULT_PORTRAIT_SIDE`).
-pub fn Edge.normalize_portrait(png_bytes: [u8]) -> lark_pixel.PortraitPoses fails { EdgeError } {
-    Edge.normalize_portrait_sized(png_bytes, DEFAULT_PORTRAIT_SIDE)?
-}
-
-/// Normalizes a 4-quadrant PNG companion portrait sheet into RGB565-BE sprites of `target_side x target_side`.
-pub fn Edge.normalize_portrait_sized(
-    png_bytes: [u8],
-    target_side: u32,
-) -> lark_pixel.PortraitPoses fails { EdgeError } {
-    match (try lark_pixel.normalize_portrait_sheet(png_bytes, target_side)) {
-        .Ok(poses) => poses
-        .Err(e) => fail .Pixel { msg: std.text.show(e) }
-    }
 }

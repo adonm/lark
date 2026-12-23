@@ -33,8 +33,8 @@ pub struct AgentDefinition {
     pub permissions: Vec<AgentPermission>,
 }
 
-/// Default Lark system prompt fallback when no `agents/lark.md` is provided.
-pub const DEFAULT_AGENT_DESCRIPTION: str = "Playful voice and screen companion"
+/// Default Lark system prompt description when no `agents/lark.md` is provided.
+pub const DEFAULT_AGENT_DESCRIPTION: str = "Terse household voice and screen instrument"
 
 priv fn unquote_yaml(raw: str) -> str {
     let trimmed = raw.trim()
@@ -212,24 +212,27 @@ pub fn strip_state(text: str) -> str {
     out.to_str() ?? ""
 }
 
-/// Builds the full system prompt for a companion by appending its identity instructions
-/// (name, primary user / owner name, and personality) to `base_system`.
-pub fn build_companion_system_prompt(
+/// Builds the full system prompt for a household station turn by appending live
+/// station/household context (room name, optional primary user, voice, weather city) to `base_system`.
+pub fn build_station_system_prompt(
     base_system: str,
-    name: str,
+    station_name: str,
     owner_name: str,
-    personality: str,
+    household_voice: str,
+    weather_location: str,
 ) -> str {
-    let out = std.bytes.Bytes.with_capacity(base_system.len() + name.len() + owner_name.len() + personality.len() + 128u64)
+    let out = std.bytes.Bytes.with_capacity(
+        base_system.len() + station_name.len() + owner_name.len() + household_voice.len() + weather_location.len() + 160u64,
+    )
     let trimmed_base = base_system.trim()
     if !trimmed_base.is_empty() {
         out.push_str(trimmed_base)
         out.push_str("\n\n")
     }
-    out.push_str("## Companion Identity\n")
-    let clean_name = name.trim()
+    out.push_str("## Active Station Context\n")
+    let clean_name = station_name.trim()
     if !clean_name.is_empty() {
-        out.push_str("Name: ")
+        out.push_str("Station: ")
         out.push_str(clean_name)
         out.push_byte('\n')
     }
@@ -239,10 +242,16 @@ pub fn build_companion_system_prompt(
         out.push_str(clean_owner)
         out.push_byte('\n')
     }
-    let clean_personality = personality.trim()
-    if !clean_personality.is_empty() {
-        out.push_str("Personality: ")
-        out.push_str(clean_personality)
+    let clean_voice = household_voice.trim()
+    if !clean_voice.is_empty() {
+        out.push_str("Voice: ")
+        out.push_str(clean_voice)
+        out.push_byte('\n')
+    }
+    let clean_wx = weather_location.trim()
+    if !clean_wx.is_empty() {
+        out.push_str("Location: ")
+        out.push_str(clean_wx)
         out.push_byte('\n')
     }
     out.to_str() ?? ""

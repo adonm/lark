@@ -229,6 +229,7 @@ priv struct TerminalState {
     pub active_stream_id: u32
     pub active_voice: str
     pub await_ack_id: u32
+    pub last_meter_ms: u64
     pub last_telemetry: Option<TerminalTelemetry>
     pub last_sensors: Option<TerminalSensors>
 }
@@ -1078,6 +1079,7 @@ priv fn handle_handshake_envelope(
             active_stream_id: 0,
             active_voice: lark_dsp.DEFAULT_VOICE,
             await_ack_id: 0,
+            last_meter_ms: 0,
             last_telemetry: .None,
             last_sensors: .None,
         }
@@ -1407,9 +1409,19 @@ priv fn handle_device_envelope(
                         } else {
                             .None
                         }
+                        let meter_ev: Option<EdgeEvent> = if now_ms >= st.last_meter_ms + 80u64 {
+                            st.last_meter_ms = now_ms
+                            .Some(.AudioLevel {
+                                terminal_id: terminal_id.clone(),
+                                speaking: false,
+                                bars: pcm16_audio_bars(m.pcm.view_of()),
+                            })
+                        } else {
+                            .None
+                        }
                         st.active_capture = .Some(move cap)
                         r.terminals.insert(terminal_id.clone(), move st)
-                        (false, Option<EdgeEvent>.None, move probe_job)
+                        (false, move meter_ev, move probe_job)
                     }
 
                 if wake_needed {

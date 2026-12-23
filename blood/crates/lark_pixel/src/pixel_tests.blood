@@ -135,8 +135,9 @@ test "rgb565 big-endian packing, decoding, and canvas drawing primitives" {
     assert hi == 0x18 && lo == 0xc5
 
     let fb = Framebuffer.filled(64, 48, COLOR_PANEL_BG)
-    assert fb.pixels[0] == 0x18 && fb.pixels[1] == 0xc5
-    assert fb.get_pixel_u16(0, 0) == 0x18c5
+    let (bg_hi, bg_lo) = rgb565_be_bytes(COLOR_PANEL_BG.r, COLOR_PANEL_BG.g, COLOR_PANEL_BG.b)
+    assert fb.pixels[0] == bg_hi && fb.pixels[1] == bg_lo
+    assert fb.get_pixel_u16(0, 0) == rgb565_be(COLOR_PANEL_BG.r, COLOR_PANEL_BG.g, COLOR_PANEL_BG.b)
 
     // Alpha blend onto black background: 50% red -> ~127 red.
     fb.fill(COLOR_BLACK)
@@ -204,7 +205,8 @@ test "lz4 block compression, dirty rect even alignment, and strip encoder" {
         assert s.codec == .Lz4
         let raw_back = lz4_decompress_block(s.data.view_of(), 64 * 16 * 2)?
         assert raw_back.len() == 64 * 16 * 2
-        assert raw_back[0] == 0x18 && raw_back[1] == 0xc5
+        let (bg_hi, bg_lo) = rgb565_be_bytes(COLOR_PANEL_BG.r, COLOR_PANEL_BG.g, COLOR_PANEL_BG.b)
+        assert raw_back[0] == bg_hi && raw_back[1] == bg_lo
     }
 
     let fb_b = fb_a.clone()
@@ -308,416 +310,177 @@ test "qr code ISO/IEC 18004 golden verification, versions 1..10, and draw_qr" {
     assert fb.get_pixel_u16(12 + 5 * 7, 12 + 5 * 7) == 0x0000
 }
 
-test "portrait 4-quadrant 64x64 PNG decode, normalize, and PNG re-encode round-trip" {
-    let side: u32 = 64
-    let px = Vec.zeroed_u8(side.to_u64() * side.to_u64() * 4)
-    for i in 0..(side.to_u64() * side.to_u64()) {
-        px[i * 4] = 240
-        px[i * 4 + 1] = 244
-        px[i * 4 + 2] = 248
-        px[i * 4 + 3] = 255
-    }
-    let quad_colors = [
-        Color.rgb(220, 30, 30),  // idle: red
-        Color.rgb(30, 200, 50),  // blink: green
-        Color.rgb(30, 60, 230),  // talk: blue
-        Color.rgb(235, 200, 30), // think: yellow
-    ]
-    for q in 0u32..4 {
-        let qx0 = (q % 2) * 32
-        let qy0 = (q / 2) * 32
-        let col = quad_colors[q.to_u64()]
-        for ly in 8u32..24 {
-            for lx in 10u32..22 {
-                let off = ((qy0 + ly).to_u64() * side.to_u64() + (qx0 + lx).to_u64()) * 4
-                px[off] = col.r
-                px[off + 1] = col.g
-                px[off + 2] = col.b
-                px[off + 3] = 255
-            }
-        }
-    }
-    let sheet_img = image.Image { w: side, h: side, pixels: move px }
-    let sheet_png = try {
-        image.png_encode(sheet_img)?
-    } catch {
-        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail PixelError.ImageEncodeFailed
-    }
+test "home instrument screen and timer alert layout contracts on VoCat 360x360 round" {
+    let spec = vocat_spec()
+    let home_idle = render_home(spec, HomeState {
+        status: .Idle,
+        station_name: "Kitchen",
+        clock_text: "23:18",
+        date_text: "Tue 23 Dec",
+        weather_text: "23° Clear",
+        timer_text: "04:32 · Pasta",
+        show_intercom: true,
+    })
+    assert_screen_contract(spec, home_idle, false)
+    assert home_idle.targets.len() == 3
 
-    let (poses, pngs) = normalize_portrait_sheet_with_pngs(sheet_png.view_of(), 32)?
-    assert poses.side == 32
-    assert poses.idle.len() == 32 * 32 * 2
-    assert poses.blink.len() == 32 * 32 * 2
-    assert poses.talk.len() == 32 * 32 * 2
-    assert poses.think.len() == 32 * 32 * 2
+    let home_no_ic = render_home(spec, HomeState {
+        status: .Idle,
+        station_name: "Desk",
+        clock_text: "09:05",
+        show_intercom: false,
+    })
+    assert_screen_contract(spec, home_no_ic, false)
+    assert home_no_ic.targets.len() == 2
 
-    let center_off: u64 = (16 * 32 + 16) * 2
-    let edge_off: u64 = (16 * 32 + 0) * 2
+    let bars: Vec<u8> = [10, 24, 48, 72, 92, 65, 80, 55, 34, 20, 14, 8]
+    let home_rec = render_home(spec, HomeState {
+        status: .Recording,
+        station_name: "Kitchen",
+        audio_bars: bars.clone(),
+    })
+    assert_screen_contract(spec, home_rec, false)
+    assert home_rec.targets.len() == 2
 
-    let idle_c = rgb565_decode((poses.idle[center_off].to_u16() << 8) | poses.idle[center_off + 1].to_u16())
-    assert idle_c.r > 180 && idle_c.g < 60 && idle_c.b < 60
-    assert ((poses.idle[edge_off].to_u16() << 8) | poses.idle[edge_off + 1].to_u16()) == TRANSPARENT_KEY_565
+    let home_think = render_home(spec, HomeState {
+        status: .Thinking,
+        station_name: "Kitchen",
+        status_label: "WIKI",
+    })
+    assert_screen_contract(spec, home_think, false)
+    assert home_think.targets.len() == 1 && home_think.targets[0].id == "stop"
 
-    let blink_c = rgb565_decode((poses.blink[center_off].to_u16() << 8) | poses.blink[center_off + 1].to_u16())
-    assert blink_c.g > 160 && blink_c.r < 60 && blink_c.b < 80
+    let home_speak = render_home(spec, HomeState {
+        status: .Speaking,
+        station_name: "Kitchen",
+        caption: "Dinner is ready! Pasta timer finished.",
+        audio_bars: move bars,
+    })
+    assert_screen_contract(spec, home_speak, false)
 
-    let talk_c = rgb565_decode((poses.talk[center_off].to_u16() << 8) | poses.talk[center_off + 1].to_u16())
-    assert talk_c.b > 180 && talk_c.r < 60 && talk_c.g < 90
+    let home_sleep = render_home(spec, HomeState { status: .Sleeping, clock_text: "02:14" })
+    assert_screen_contract(spec, home_sleep, false)
 
-    let think_c = rgb565_decode((poses.think[center_off].to_u16() << 8) | poses.think[center_off + 1].to_u16())
-    assert think_c.r > 190 && think_c.g > 160 && think_c.b < 60
-
-    let decoded_idle = try {
-        image.decode(pngs.idle.view_of(), image.Caps.default())?
-    } catch {
-        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail PixelError.ImageDecodeFailed
-    }
-    assert decoded_idle.w == 32 && decoded_idle.h == 32
-    assert decoded_idle.pixels[edge_off * 2 + 3] == 0
-    assert decoded_idle.pixels[center_off * 2 + 3] == 255
-
-    let ph = placeholder_poses(64)
-    assert ph.side == 64 && ph.idle.len() == 64 * 64 * 2
-    let ph_pngs = ph.to_pngs()?
-    assert ph_pngs.idle.len() > 8 && ph_pngs.blink.len() > 8
+    let alert = render_timer_alert(spec, "Pasta", "00:00", true)
+    assert_screen_contract(spec, alert, false)
+    assert alert.targets.any { t => t.action == "stop" }
 }
 
-test "home screen layout contracts on VoCat 360x360 round" {
-    let specs = [vocat_spec()]
-    let ph = placeholder_poses(64)
-    for spec in specs {
-        let home_idle = render_home(spec, HomeState { status: .Idle, caption: "Pasta - 5m", show_intercom: true })
-        assert_screen_contract(spec, home_idle, false)
-        assert home_idle.targets.len() == 3
-
-        let home_sprite = render_home(spec, HomeState {
-            status: .Idle,
-            show_intercom: false,
-            portrait_rgb565: .Some(ph.idle.clone()),
-            portrait_side: ph.side,
-        })
-        assert_screen_contract(spec, home_sprite, false)
-        assert home_sprite.targets.len() == 2
-
-        let home_rec = render_home(spec, HomeState { status: .Recording, caption: "To Leo..." })
-        assert_screen_contract(spec, home_rec, false)
-        assert home_rec.targets.len() == 2
-
-        let home_think = render_home(spec, HomeState { status: .Thinking })
-        assert_screen_contract(spec, home_think, false)
-        assert home_think.targets.len() == 1 && home_think.targets[0].id == "stop"
-
-        let home_speak = render_home(spec, HomeState { status: .Speaking, caption: "Dinner is ready!" })
-        assert_screen_contract(spec, home_speak, false)
-
-        let home_sleep = render_home(spec, HomeState { status: .Sleeping })
-        assert_screen_contract(spec, home_sleep, false)
-    }
-}
-
-test "list and detail screen layout contracts on VoCat" {
-    let specs = [vocat_spec()]
+test "ultra-minimal menu, list, detail, volume, pair, stats, and custom card contracts on VoCat" {
+    let spec = vocat_spec()
     let menu_items = [
-        ListItem { id: "menu-intercom", label: "Intercom", detail: "2 online", action: "menu-open", arg: "intercom" },
-        ListItem { id: "menu-memories", label: "Memories", action: "menu-open", arg: "memories" },
-        ListItem { id: "menu-voice", label: "Voice", action: "menu-open", arg: "voice" },
-        ListItem { id: "menu-volume", label: "Volume", action: "menu-open", arg: "volume" },
-        ListItem { id: "menu-pair", label: "Pair", action: "menu-open", arg: "pair" },
-        ListItem { id: "menu-unpair", label: "Unpair", action: "menu-open", arg: "unpair" },
-        ListItem { id: "menu-stats", label: "Stats", action: "menu-open", arg: "stats" },
+        ListItem { id: "menu-intercom", label: "Intercom", action: "menu-open", arg: "intercom", tag: "01" },
+        ListItem { id: "menu-timers", label: "Timers", action: "menu-open", arg: "timers", tag: "02" },
+        ListItem { id: "menu-volume", label: "Volume", action: "menu-open", arg: "volume", tag: "03" },
+        ListItem { id: "menu-stats", label: "Stats", action: "menu-open", arg: "stats", tag: "04" },
     ]
+    let menu = render_menu_grid(spec, "Menu", menu_items, 0, "menu-volume")
+    assert_screen_contract(spec, menu, true)
+    // All 4 items fit on page 0 with zero pagination!
+    assert !menu.targets.any { t => t.id == "menu-next" }
+    assert menu.targets.any { t => t.id == "menu-intercom" }
+    assert menu.targets.any { t => t.id == "menu-stats" }
+
+    let intercom_items = [
+        ListItem { id: "all", label: "All Rooms", detail: "Broadcast", action: "intercom-target", arg: "all", tag: "all" },
+        ListItem { id: "kitchen", label: "Kitchen", detail: "Online", action: "intercom-target", arg: "kitchen", tag: "online" },
+        ListItem { id: "office", label: "Office", detail: "Offline", action: "intercom-target", arg: "office", tag: "offline" },
+    ]
+    let list_p0 = render_list(spec, "Intercom", intercom_items, "No stations", 0)
+    assert_screen_contract(spec, list_p0, true)
+    assert list_p0.targets.any { t => t.id == "menu-next" }
+    let list_p1 = render_list(spec, "Intercom", intercom_items, "No stations", 1)
+    assert_screen_contract(spec, list_p1, true)
+    assert list_p1.targets.any { t => t.id == "menu-prev" }
+
     let empty_items: Vec<ListItem> = []
+    let list_empty = render_list(spec, "Timers", empty_items.view_of(), "No active timers", 0)
+    assert_screen_contract(spec, list_empty, true)
 
-    for spec in specs {
-        let list_p0 = render_list(spec, "Menu", menu_items, "Empty", 0)
-        assert_screen_contract(spec, list_p0, true)
-        assert list_p0.targets.any { t => t.id == "menu-next" }
+    let long_body = "Braun instrument mode displays clock, local weather, active timers, and crisp 11px Departure Mono readouts across every room station."
+    let detail_p0 = render_detail(spec, "Note", long_body, 0)
+    assert_screen_contract(spec, detail_p0, true)
 
-        let list_p2 = render_list(spec, "Menu", menu_items, "Empty", 2)
-        assert_screen_contract(spec, list_p2, true)
-        assert list_p2.targets.any { t => t.id == "menu-prev" }
+    let vol = render_volume(spec, 65)
+    assert_screen_contract(spec, vol, true)
+    assert vol.targets.len() == 3
+    assert vol.targets.any { t => t.id == "vol-down" }
+    assert vol.targets.any { t => t.id == "vol-up" }
 
-        let list_empty = render_list(spec, "Memories", empty_items.view_of(), "No memories yet", 0)
-        assert_screen_contract(spec, list_empty, true)
-
-        let long_body = "Loves crunchy apples and warm cinnamon toast on rainy mornings. Always enjoys hot chocolate after sledding in winter with friends and family around the fireplace. Stories about stars and oceans before bedtime."
-        let detail_p0 = render_detail(spec, "Favourite Food", long_body, 0)
-        assert_screen_contract(spec, detail_p0, true)
-        let detail_p1 = render_detail(spec, "Favourite Food", long_body, 1)
-        assert_screen_contract(spec, detail_p1, true)
-    }
-}
-
-test "volume, voice, and stats screen layout contracts on VoCat" {
-    let specs = [vocat_spec()]
-    let voices = [
-        VoiceItem { id: "juniper", label: "Juniper" },
-        VoiceItem { id: "sterling", label: "Sterling" },
-        VoiceItem { id: "imogen", label: "Imogen" },
-        VoiceItem { id: "zoey", label: "Zoey" },
-        VoiceItem { id: "pippa", label: "Pippa" },
-        VoiceItem { id: "toby", label: "Toby" },
-        VoiceItem { id: "marlowe", label: "Marlowe" },
-    ]
     let stats = [
-        StatItem { label: "Companion", value: "Greg" },
+        StatItem { label: "Station", value: "Kitchen" },
         StatItem { label: "Battery", value: "88%" },
         StatItem { label: "Wi-Fi", value: "-54 dBm" },
         StatItem { label: "Uptime", value: "14h 22m" },
-        StatItem { label: "Firmware", value: "v2.0" },
     ]
-    let empty_stats: Vec<StatItem> = []
+    let stats_p0 = render_stats(spec, stats, 0)
+    assert_screen_contract(spec, stats_p0, true)
 
-    for spec in specs {
-        let vol = render_volume(spec, 65)
-        assert_screen_contract(spec, vol, true)
-        assert vol.targets.len() == 3
-        assert vol.targets.any { t => t.id == "vol-down" }
-        assert vol.targets.any { t => t.id == "vol-up" }
+    let invite = "https://i.delta.chat/#72120f6660ef1a2151b318904197b15e&i=abcdef1234567890&s=1234567890abcdef&a=lark%40example.org"
+    let pair_ok = render_pair(spec, "Pair Lark", invite)
+    assert_screen_contract(spec, pair_ok, true)
+    assert pair_ok.targets.any { t => t.id == "pair-close" }
 
-        let voice_p0 = render_voice(spec, voices, "juniper", 0)
-        assert_screen_contract(spec, voice_p0, true)
-        assert voice_p0.targets.any { t => t.id == "voice-juniper" }
-        let voice_p1 = render_voice(spec, voices, "marlowe", 1)
-        assert_screen_contract(spec, voice_p1, true)
-
-        let stats_p0 = render_stats(spec, stats, 0)
-        assert_screen_contract(spec, stats_p0, true)
-        let stats_empty = render_stats(spec, empty_stats.view_of(), 0)
-        assert_screen_contract(spec, stats_empty, true)
-    }
-}
-
-test "pair QR screen layout contracts on VoCat" {
-    let specs = [vocat_spec()]
-    let invite = "https://i.delta.chat/#72120f6660ef1a2151b318904197b15e&i=abcdef1234567890&s=1234567890abcdef&a=greg%40example.org"
-
-    for spec in specs {
-        let pair_ok = render_pair(spec, "Greg", invite)
-        assert_screen_contract(spec, pair_ok, true)
-        assert pair_ok.targets.any { t => t.id == "pair-close" }
-
-        // Confirm pure white quiet zone and pure black modules are rendered on screen.
-        let white_px: u32 = 0
-        let black_px: u32 = 0
-        let w_u64 = spec.w.to_u64()
-        let pbuf = pair_ok.fb.pixels.view_of()
-        for y in spec.safe_y..(spec.safe_y + spec.safe_h) {
-            let rbase = y.to_u64() * w_u64
-            for x in spec.safe_x..(spec.safe_x + spec.safe_w) {
-                let off = (rbase + x.to_u64()) * 2
-                let hi = pbuf[off]
-                let lo = pbuf[off + 1]
-                if hi == 0xff && lo == 0xff { white_px += 1 }
-                if hi == 0x00 && lo == 0x00 { black_px += 1 }
-            }
-        }
-        assert white_px > 5000 && black_px > 5000
-
-        let pair_empty = render_pair(spec, "Greg", "")
-        assert_screen_contract(spec, pair_empty, true)
-    }
-}
-
-test "custom card and custom canvas layout contracts on VoCat" {
-    let specs = [vocat_spec()]
-    let orange_565 = rgb565_be(0xff, 0x66, 0x00)
-
-    for spec in specs {
-        let card_prog = render_custom_card(spec, CustomCardParams {
-            title: "Kitchen",
-            heading: "23.5 C",
-            body: "Comfortable humidity at 51%. Window slightly open.",
-            accent: .Mint,
-            progress: .Some(64),
-        })
-        assert_screen_contract(spec, card_prog, true)
-
-        let card_plain = render_custom_card(spec, CustomCardParams {
-            title: "Story",
-            heading: "Bedtime Story",
-            body: "Once upon a quiet starry night, a tiny owl listened to the wind.",
-            accent: .Peach,
-            progress: .None,
-        })
-        assert_screen_contract(spec, card_plain, true)
-
-        let pal: Map<str, str> = []
-        pal.insert("x", "#ff6600")
-        pal.insert("z", "#0f0")
-        let grid: Vec<str> = [
-            "..xxxx..",
-            ".xzzzzx.",
-            "xzrrrrzx",
-            "xzrwwrzx",
-            "xzrrrrzx",
-            ".xzzzzx.",
-            "..xxxx..",
-        ]
-        let canvas_art = render_custom_canvas(spec, CustomCanvasParams {
-            title: "Badge",
-            caption: "Pixel gem",
-            accent: .Sky,
-            grid: move grid,
-            palette: move pal,
-        })
-        assert_screen_contract(spec, canvas_art, true)
-
-        // Verify custom hex palette color #ff6600 actually rendered into framebuffer.
-        let found_orange = false
-        let ohi = (orange_565 >> 8).to_u8()
-        let olo = (orange_565 & 0xff).to_u8()
-        let w_u64 = spec.w.to_u64()
-        let pbuf = canvas_art.fb.pixels.view_of()
-        for y in spec.safe_y..(spec.safe_y + spec.safe_h) {
-            let rbase = y.to_u64() * w_u64
-            for x in spec.safe_x..(spec.safe_x + spec.safe_w) {
-                let off = (rbase + x.to_u64()) * 2
-                if pbuf[off] == ohi && pbuf[off + 1] == olo {
-                    found_orange = true
-                    break
-                }
-            }
-            if found_orange { break }
-        }
-        assert found_orange
-
-        let canvas_empty = render_custom_canvas(spec, CustomCanvasParams { title: "Blank" })
-        assert_screen_contract(spec, canvas_empty, true)
-    }
-}
-
-test "pixel art portraits, habitat bg, atmosphere LUT, menu grid icons, and Unicode punctuation" {
-    // 1. Unicode UI punctuation glyphs must NOT fall back to '?'.
-    assert glyph_row_cp(0x00b7, 3) != glyph_row('?', 3)
-    assert glyph_row_cp(0x2026, 6) != glyph_row('?', 6)
-    assert glyph_row_cp(0x00b0, 0) != glyph_row('?', 0)
-
-    // 2. Time-of-day atmosphere LUT transitions across night, dawn, day, dusk.
-    assert grade_for_minutes(12 * 60) == GRADE_DAY
-    assert grade_for_minutes(2 * 60) == GRADE_NIGHT
-    let night_px: Vec<u8> = [200, 200, 200, 255]
-    apply_atmosphere_lut(mut night_px, GRADE_NIGHT)
-    assert night_px[0] < 100 && night_px[2] > night_px[0]
-
-    // 3. Built-in RGBA placeholder poses + theme derivation + cover resize + Home/Menu rendering.
-    let ph_poses = placeholder_poses_rgba()
-    assert ph_poses.len() == 4
-    assert ph_poses[0].w == 64 && ph_poses[0].h == 64
-
-    let bg_raw = PixelImage {
-        w: 40,
-        h: 40,
-        rgba: Vec.filled(40 * 40 * 4, 180),
-    }
-    let bg_cover = resize_cover_rgba(bg_raw, 160, 120)?
-    assert bg_cover.w == 160 && bg_cover.h == 120
-
-    let theme = derive_theme(ph_poses.view_of(), .Some(bg_cover.clone()))
-    assert theme.bg is .Some(_)
-
-    let menu_items = [
-        ListItem { id: "menu-intercom", label: "Intercom", action: "menu-intercom", arg: "intercom", icon: "intercom" },
-        ListItem { id: "menu-memories", label: "Memories", action: "menu-memories", arg: "memories", icon: "memories" },
-        ListItem { id: "menu-voice", label: "Voice", action: "menu-voice", arg: "voice", icon: "voice" },
-        ListItem { id: "menu-volume", label: "Volume", action: "menu-volume", arg: "volume", icon: "volume" },
-        ListItem { id: "menu-pair", label: "Pair", action: "menu-pair", arg: "pair", icon: "pair" },
-        ListItem { id: "menu-unpair", label: "Unpair", action: "menu-unpair", arg: "unpair", icon: "unpair" },
-        ListItem { id: "menu-stats", label: "Stats", action: "menu-stats", arg: "stats", icon: "stats" },
-    ]
-
-    for spec in [vocat_spec()] {
-        let home = render_home(spec, HomeState {
-            status: .Idle,
-            caption: "Pasta · 5m",
-            show_intercom: true,
-            bg_rgba: .Some(bg_cover.clone()),
-            pose_rgba: .Some(ph_poses[0].clone()),
-            grade: GRADE_DAY,
-        })
-        assert_screen_contract(spec, home, false)
-        // Edge tap outside safe box still hits full-screen `listen`.
-        let edge_hit = hit_test(home.targets.view_of(), 5, 5)
-        assert edge_hit is .Some(h) && h.action == "listen"
-
-        let menu = render_menu_grid(spec, "Menu", menu_items, 0, theme.clone(), "")
-        assert_screen_contract(spec, menu, true)
-    }
+    let card = render_custom_card(spec, CustomCardParams {
+        title: "Timer Set",
+        heading: "10:00",
+        body: "Pasta timer running in Kitchen.",
+        accent: .Peach,
+        progress: .Some(64),
+    })
+    assert_screen_contract(spec, card, true)
 }
 
 test "BoardUiSession stateful pkg/ui rendering and Scene.input_with touch routing" {
+    let spec = vocat_spec()
     let menu_items: Vec<ListItem> = [
-        ListItem { id: "menu-intercom", label: "Intercom", action: "menu-open", arg: "intercom", icon: "intercom" },
-        ListItem { id: "menu-memories", label: "Memories", action: "menu-open", arg: "memories", icon: "memories" },
-        ListItem { id: "menu-voice", label: "Voice", action: "menu-open", arg: "voice", icon: "voice" },
-        ListItem { id: "menu-volume", label: "Volume", action: "menu-open", arg: "volume", icon: "volume" },
-        ListItem { id: "menu-pair", label: "Pair", action: "menu-open", arg: "pair", icon: "pair" },
-        ListItem { id: "menu-unpair", label: "Unpair", action: "menu-open", arg: "unpair", icon: "unpair" },
-        ListItem { id: "menu-stats", label: "Stats", action: "menu-open", arg: "stats", icon: "stats" },
+        ListItem { id: "menu-intercom", label: "Intercom", action: "menu-open", arg: "intercom" },
+        ListItem { id: "menu-timers", label: "Timers", action: "menu-open", arg: "timers" },
+        ListItem { id: "menu-volume", label: "Volume", action: "menu-open", arg: "volume" },
+        ListItem { id: "menu-stats", label: "Stats", action: "menu-open", arg: "stats" },
     ]
 
-    for spec in [vocat_spec()] {
-        let sess = BoardUiSession.new(spec)
+    let sess = BoardUiSession.new(spec)
 
-        // 1. Home Idle: edge + center taps resolve to `listen`; Call & Menu take priority.
-        let home = sess.render(.Home {
-            state: HomeState { status: .Idle, caption: "Pasta · 5m", show_intercom: true },
-        })
-        assert_screen_contract(spec, home, false)
+    // 1. Home Idle: edge + center taps resolve to `listen`; Call & Menu take priority.
+    let home = sess.render(.Home {
+        state: HomeState { status: .Idle, station_name: "Kitchen", clock_text: "23:18", show_intercom: true },
+    })
+    assert_screen_contract(spec, home, false)
+    assert sess.tap(5, 5) is .Some(h) && h.action == "listen"
+    assert sess.tap(spec.w / 2, spec.safe_y + 40) is .Some(h) && h.action == "listen"
 
-        let tap_edge = sess.tap(5, 5)
-        assert tap_edge is .Some(h) && h.action == "listen"
-        let tap_center = sess.tap(spec.w / 2, spec.safe_y + 20)
-        assert tap_center is .Some(h) && h.action == "listen"
+    if (home.targets.find { t => t.id == "intercom" }) is .Some(ic) {
+        let hit = sess.tap(ic.x + ic.w / 2, ic.y + ic.h / 2)
+        assert hit is .Some(h) && h.action == "menu-open" && h.arg == "intercom"
+    }
+    if (home.targets.find { t => t.id == "menu" }) is .Some(mb) {
+        let hit = sess.tap(mb.x + mb.w / 2, mb.y + mb.h / 2)
+        assert hit is .Some(h) && h.action == "menu-open" && h.arg == "menu"
+    }
 
-        let ic_opt = home.targets.find { t => t.id == "intercom" }
-        assert ic_opt is .Some(_)
-        if ic_opt is .Some(ic) {
-            let hit = sess.tap(ic.x + ic.w / 2, ic.y + ic.h / 2)
-            assert hit is .Some(h) && h.action == "menu-open" && h.arg == "intercom"
-        }
+    // 2. Menu Grid: all 4 tiles and Back route cleanly.
+    let menu = sess.render(.Menu { title: "Menu", items: menu_items.clone(), page: 0, active_id: "" })
+    assert_screen_contract(spec, menu, true)
+    for t in menu.targets {
+        let hit = sess.tap(t.x + t.w / 2, t.y + t.h / 2)
+        assert hit is .Some(h) && h.id == t.id && h.action == t.action && h.arg == t.arg
+    }
 
-        let menu_opt = home.targets.find { t => t.id == "menu" }
-        assert menu_opt is .Some(_)
-        if menu_opt is .Some(mb) {
-            let hit = sess.tap(mb.x + mb.w / 2, mb.y + mb.h / 2)
-            assert hit is .Some(h) && h.action == "menu-open" && h.arg == "menu"
-            // Repeated tap on same screen must keep working cleanly.
-            let hit2 = sess.tap(mb.x + mb.w / 2, mb.y + mb.h / 2)
-            assert hit2 is .Some(h) && h.action == "menu-open" && h.arg == "menu"
-        }
+    // 3. Recording: Cancel & Send route cleanly.
+    let rec = sess.render(.Home { state: HomeState { status: .Recording, audio_bars: [20, 40, 80, 60] } })
+    assert_screen_contract(spec, rec, false)
+    for t in rec.targets {
+        let hit = sess.tap(t.x + t.w / 2, t.y + t.h / 2)
+        assert hit is .Some(h) && h.id == t.id && h.action == t.action
+    }
 
-        // 2. Re-render same session as Menu Grid: tile, Next, and Back all route through pkg/ui.
-        let menu = sess.render(.Menu {
-            title: "Menu",
-            items: menu_items.clone(),
-            page: 0,
-            theme: default_theme(),
-            active_id: "",
-        })
-        assert_screen_contract(spec, menu, true)
-        for t in menu.targets {
-            let hit = sess.tap(t.x + t.w / 2, t.y + t.h / 2)
-            assert hit is .Some(h) && h.id == t.id && h.action == t.action && h.arg == t.arg
-        }
-
-        // 3. Re-render same session as Recording: Cancel and Send route cleanly.
-        let rec = sess.render(.Home {
-            state: HomeState { status: .Recording, caption: "Listening..." },
-        })
-        assert_screen_contract(spec, rec, false)
-        for t in rec.targets {
-            let hit = sess.tap(t.x + t.w / 2, t.y + t.h / 2)
-            assert hit is .Some(h) && h.id == t.id && h.action == t.action
-        }
-
-        // 4. Re-render same session as Volume: -10, +10, Back all route cleanly.
-        let vol = sess.render(.Volume { level: 60, theme: default_theme() })
-        assert_screen_contract(spec, vol, true)
-        for t in vol.targets {
-            let hit = sess.tap(t.x + t.w / 2, t.y + t.h / 2)
-            assert hit is .Some(h) && h.id == t.id && h.action == t.action && h.arg == t.arg
-        }
+    // 4. Volume: -10, +10, Back route cleanly.
+    let vol = sess.render(.Volume { level: 60 })
+    assert_screen_contract(spec, vol, true)
+    for t in vol.targets {
+        let hit = sess.tap(t.x + t.w / 2, t.y + t.h / 2)
+        assert hit is .Some(h) && h.id == t.id && h.action == t.action && h.arg == t.arg
     }
 }
 

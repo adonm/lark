@@ -264,11 +264,10 @@ pub fn HttpServer.close(move srv: HttpServer) needs { std.sys.Net, std.sys.Fs, s
 
 priv struct SseStreamState {
     conn_raw: u64,
-    companion_id: str,
+    scope_id: str,
     raw_token: str,
     sent_init: bool,
     last_state: str,
-    last_cap: str,
     last_activity_ms: u64,
 }
 
@@ -437,17 +436,16 @@ priv layer LarkExchange(
         let lark_req = from_pkg_request(req)
         let resp = dispatch_request(config, r, .Some(library), lark_req)
         match move resp {
-            .Sse { companion_id, raw_token } => {
+            .Sse { scope_id, raw_token } => {
                 let fid = meta.conn_id.raw()
                 let now_ms = std.sys.Clock.now() / 1_000_000u64
                 Shared.with_mutex(streams) { mut m =>
                     m.insert(fid, SseStreamState {
                         conn_raw: fid,
-                        companion_id,
+                        scope_id,
                         raw_token,
                         sent_init: false,
                         last_state: "",
-                        last_cap: "",
                         last_activity_ms: now_ms,
                     })
                 }
@@ -473,33 +471,20 @@ priv layer LarkExchange(
         }
         let now_ms = std.sys.Clock.now() / 1_000_000u64
         if !st.sent_init {
-            let init_state = build_remote_snapshot(r, st.companion_id).to_json()
-            let init_cap = r.capture_status(st.companion_id).to_json()
+            let init_state = build_remote_snapshot(r).to_json()
             out.push_str("retry: 2000\n\n")
             http.sse_event(mut out, "state", "", init_state)
-            http.sse_event(mut out, "capture", "", init_cap)
             st.sent_init = true
             st.last_state = init_state
-            st.last_cap = init_cap
             st.last_activity_ms = now_ms
             Shared.with_mutex(streams) { mut m => m.insert(fid, move st) }
             return http.PullStep.More
         }
 
-        let wrote = false
-        let next_state = build_remote_snapshot(r, st.companion_id).to_json()
+        let next_state = build_remote_snapshot(r).to_json()
         if next_state != st.last_state {
             st.last_state = next_state
             http.sse_event(mut out, "state", "", st.last_state)
-            wrote = true
-        }
-        let next_cap = r.capture_status(st.companion_id).to_json()
-        if next_cap != st.last_cap {
-            st.last_cap = next_cap
-            http.sse_event(mut out, "capture", "", st.last_cap)
-            wrote = true
-        }
-        if wrote {
             st.last_activity_ms = now_ms
             Shared.with_mutex(streams) { mut m => m.insert(fid, move st) }
             return http.PullStep.More

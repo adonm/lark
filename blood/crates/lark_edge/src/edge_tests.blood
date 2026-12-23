@@ -421,7 +421,7 @@ test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong
             let tap_ev2 = edge.recv_event_timeout(2000)
             assert tap_ev2 is .Some(.Tap { action: "menu-open", .. })
 
-            let rev2 = edge.render("vocat-1", .Home { state: lark_pixel.HomeState { caption: "Listening..." } })?
+            let rev2 = edge.render("vocat-1", .Home { state: lark_pixel.HomeState { clock_text: "23:19" } })?
             assert rev2 == 2
             let dirty_env = read_one_envelope(fd, mut dec, mut pending)?
             assert dirty_env.msg_type == lark_proto.MSG_FRAME
@@ -831,16 +831,15 @@ test "clip cache lru eviction preserves pinned clips and portrait normalization 
     assert cache.get(clip_cache_key("juniper", "a")) is .None
     assert cache.get(clip_cache_key("juniper", "b")) is .Some(_)
 
-    // Build a valid 16x16 4-quadrant PNG and normalize via Edge.normalize_portrait.
-    let sheet = lark_pixel.Framebuffer.filled(16, 16, lark_pixel.Color.rgb(240, 240, 240))
-    sheet.fill_rect(2, 2, 4, 4, lark_pixel.Color.rgb(20, 180, 120))
-    sheet.fill_rect(10, 2, 4, 4, lark_pixel.Color.rgb(20, 180, 120))
-    sheet.fill_rect(2, 10, 4, 4, lark_pixel.Color.rgb(20, 180, 120))
-    sheet.fill_rect(10, 10, 4, 4, lark_pixel.Color.rgb(20, 180, 120))
-    let png = lark_pixel.pose_rgb565_to_png(sheet.pixels.view_of(), 16, .None)?
-    let poses = Edge.normalize_portrait(png.view_of())?
-    assert poses.side == DEFAULT_PORTRAIT_SIDE
-    assert poses.idle.len() == DEFAULT_PORTRAIT_SIDE.to_u64() * DEFAULT_PORTRAIT_SIDE.to_u64() * 2
+    // Verify pcm16_audio_bars produces 12 bounded bars responding cleanly to loud vs quiet PCM.
+    let quiet_pcm = Vec.zeroed_u8(2560)
+    let quiet_bars = pcm16_audio_bars(quiet_pcm.view_of())
+    assert quiet_bars.len() == 12u64
+    for b in quiet_bars { assert b == 0u8 }
+    let loud_pcm = make_sine_pcm16(lark_dsp.SAMPLE_RATE, 80, 440.0, 5000.0)
+    let loud_bars = pcm16_audio_bars(loud_pcm.view_of())
+    assert loud_bars.len() == 12u64
+    assert loud_bars[5u64] > 40u8 && loud_bars[5u64] <= 100u8
 }
 
 test "default strip height sends single full-screen MSG_FRAME packet and rec-send commits on MSG_REC_END" {
@@ -946,7 +945,19 @@ test "default strip height sends single full-screen MSG_FRAME packet and rec-sen
             assert stop_env.msg_type == lark_proto.MSG_REC_CTRL
             let stop_ctrl = lark_proto.decode_rec_ctrl(stop_env.payload.view_of())?
             assert stop_ctrl.op == lark_proto.REC_OP_STOP
-            assert edge.recv_event_timeout(2000) is .Some(.Tap { action: "rec-send", .. })
+            let saw_send_tap = false
+            for _ in 0u64..8 {
+                let ev = edge.recv_event_timeout(2000)
+                if ev is .Some(.Tap { action: "rec-send", .. }) {
+                    saw_send_tap = true
+                    break
+                } else if ev is .Some(.AudioLevel { .. }) {
+                    continue
+                } else {
+                    break
+                }
+            }
+            assert saw_send_tap
 
             // Board finishes capture and sends MSG_REC_END(cancelled=false) -> Edge transcribes and emits Commit!
             let rec_end = lark_proto.encode_rec_end(lark_proto.RecEndMsg { session: rec_sess, cancelled: false })
@@ -1002,7 +1013,6 @@ test "pure-Blood Departure Mono WOFF2 + fibrin shaping renders crisp grid-locked
             title: "Café · 23°",
             body: "Departure Mono — crisp 11px pixel-grid WOFF2 via blood-woff + fibrin! Page wrapping, descenders (gypq), and clean buttons.",
             page: 0,
-            theme: lark_pixel.default_theme(),
         })
         assert scr_detail.fb.w == 360 && scr_detail.fb.h == 360
         assert scr_detail.targets.any { t => t.action == "menu-back" }
@@ -1011,64 +1021,78 @@ test "pure-Blood Departure Mono WOFF2 + fibrin shaping renders crisp grid-locked
         let scr_home_idle = sess.render(.Home {
             state: lark_pixel.HomeState {
                 status: .Idle,
-                caption: "George · Ready",
+                station_name: "Kitchen",
+                clock_text: "23:18",
+                date_text: "Tue 23 Dec",
+                weather_text: "23° Clear",
+                timer_text: "04:32 · Pasta",
                 show_intercom: true,
-                companion_name: "George",
             },
         })
         assert scr_home_idle.targets.any { t => t.id == "menu" }
         assert scr_home_idle.targets.any { t => t.id == "intercom" }
 
+        let bars: Vec<u8> = [14, 28, 52, 76, 94, 82, 88, 70, 56, 38, 22, 12]
+        let scr_home_rec = sess.render(.Home {
+            state: lark_pixel.HomeState {
+                status: .Recording,
+                station_name: "Kitchen",
+                audio_bars: bars.clone(),
+            },
+        })
+        assert scr_home_rec.targets.any { t => t.id == "rec-send" }
+
         let scr_home_speak = sess.render(.Home {
             state: lark_pixel.HomeState {
                 status: .Speaking,
+                station_name: "Kitchen",
                 caption: "Sure! Here is a crisp Departure Mono reply locked to the 11px grid.",
-                show_intercom: true,
-                companion_name: "George",
+                audio_bars: move bars,
             },
         })
         assert scr_home_speak.targets.any { t => t.id == "stop" }
 
+        let scr_alert = sess.render(.TimerAlert {
+            label: "Pasta",
+            remaining: "00:00",
+            ringing: true,
+        })
+        assert scr_alert.targets.any { t => t.action == "stop" }
+
         let scr_menu = sess.render(.Menu {
             title: "Menu",
             items: [
-                lark_pixel.ListItem { id: "intercom", label: "Intercom", icon: "intercom" },
-                lark_pixel.ListItem { id: "volume", label: "Volume", icon: "volume" },
-                lark_pixel.ListItem { id: "voice", label: "Voice", icon: "voice" },
-                lark_pixel.ListItem { id: "stats", label: "Stats", icon: "stats" },
+                lark_pixel.ListItem { id: "intercom", label: "Intercom", tag: "01" },
+                lark_pixel.ListItem { id: "timers", label: "Timers", tag: "02" },
+                lark_pixel.ListItem { id: "volume", label: "Volume", tag: "03" },
+                lark_pixel.ListItem { id: "stats", label: "Stats", tag: "04" },
             ],
             page: 0,
-            theme: lark_pixel.default_theme(),
             active_id: "volume",
         })
-        assert scr_menu.targets.any { t => t.id == "menu-next" }
+        assert !scr_menu.targets.any { t => t.id == "menu-next" }
 
         let scr_list = sess.render(.List {
             title: "Intercom",
             items: [
-                lark_pixel.ListItem { id: "mint", label: "Mint", detail: "Kitchen · Ready", icon: "intercom" },
-                lark_pixel.ListItem { id: "greg", label: "Greg", detail: "Office · Playing", icon: "intercom" },
-                lark_pixel.ListItem { id: "cake", label: "Cake", detail: "Lounge · Idle", icon: "intercom" },
+                lark_pixel.ListItem { id: "all", label: "All Rooms", detail: "Broadcast", tag: "all" },
+                lark_pixel.ListItem { id: "office", label: "Office", detail: "Online", tag: "online" },
+                lark_pixel.ListItem { id: "lounge", label: "Lounge", detail: "Idle", tag: "offline" },
             ],
             page: 0,
-            theme: lark_pixel.default_theme(),
         })
-        assert scr_list.targets.any { t => t.id == "mint" }
+        assert scr_list.targets.any { t => t.id == "all" }
 
-        let scr_vol = sess.render(.Volume {
-            level: 70u8,
-            theme: lark_pixel.default_theme(),
-        })
+        let scr_vol = sess.render(.Volume { level: 70u8 })
         assert scr_vol.targets.any { t => t.id == "vol-up" }
 
         let scr_stats = sess.render(.Stats {
             stats: [
-                lark_pixel.StatItem { label: "Board", value: "VoCat" },
-                lark_pixel.StatItem { label: "Font", value: "11px Grid" },
+                lark_pixel.StatItem { label: "Station", value: "Kitchen" },
+                lark_pixel.StatItem { label: "Weather", value: "23° Clear" },
                 lark_pixel.StatItem { label: "Uptime", value: "4h 12m" },
             ],
             page: 0,
-            theme: lark_pixel.default_theme(),
         })
         assert scr_stats.targets.any { t => t.action == "menu-back" }
 

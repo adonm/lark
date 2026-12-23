@@ -31,7 +31,7 @@ pub struct TimerError {
 @derive(std.Eq, std.Show)
 pub struct Timer {
     pub id: str,
-    pub companion_id: str,
+    pub station_id: str,
     pub label: str,
     pub say: str,
     pub chime: str,
@@ -46,7 +46,7 @@ pub struct Timer {
 @derive(std.Eq, std.Show)
 pub struct TimerState {
     pub id: str,
-    pub companion_id: str,
+    pub station_id: str,
     pub label: str,
     pub say: str,
     pub notes: Vec<str>,
@@ -69,7 +69,7 @@ pub fn TimerState.to_json(st: TimerState) -> str {
 priv fn write_timer_state_json(mut w: std.json.Writer, st: TimerState) {
     w.begin_object()
     w.field_str("id", st.id)
-    w.field_str("companion_id", st.companion_id)
+    w.field_str("station_id", st.station_id)
     w.field_str("label", st.label)
     w.field_str("say", st.say)
     w.field("notes", st.notes)
@@ -102,7 +102,7 @@ pub struct TimerEdit {
 /// Input to `TimerScheduler.set`.
 @derive(std.Eq, std.Show)
 pub struct SetTimerInput {
-    pub companion_id: str,
+    pub station_id: str,
     pub edit: TimerEdit = TimerEdit {},
 }
 
@@ -119,7 +119,7 @@ pub struct TimerSchedulerConfig {
 
 priv struct RecentlyFired {
     id: str,
-    companion_id: str,
+    station_id: str,
     label: str,
     fired_at_ms: i64,
 }
@@ -473,7 +473,7 @@ priv fn row_to_timer(row: lark_db.TimerRow) -> Timer {
     }
     Timer {
         id: row.id.clone(),
-        companion_id: row.companion_id.clone(),
+        station_id: row.station_id.clone(),
         label: row.label.clone(),
         say: row.say.clone(),
         chime: row.chime.clone(),
@@ -488,7 +488,7 @@ priv fn row_to_timer(row: lark_db.TimerRow) -> Timer {
 priv fn timer_to_row(timer: Timer) -> lark_db.TimerRow {
     lark_db.TimerRow {
         id: timer.id.clone(),
-        companion_id: timer.companion_id.clone(),
+        station_id: timer.station_id.clone(),
         label: timer.label.clone(),
         say: timer.say.clone(),
         chime: timer.chime.clone(),
@@ -511,7 +511,7 @@ pub fn timer_state(
     let rem_s = if rem_ms == 0i64 { 0i64 } else { (rem_ms + 999i64) / 1000i64 }
     TimerState {
         id: timer.id.clone(),
-        companion_id: timer.companion_id.clone(),
+        station_id: timer.station_id.clone(),
         label: timer.label.clone(),
         say: timer.say.clone(),
         notes: timer.notes.clone(),
@@ -594,7 +594,7 @@ priv fn remember_fired(mut sched: TimerScheduler, timer: Timer, now_ms: i64) {
     }
     keep.push(RecentlyFired {
         id: timer.id.clone(),
-        companion_id: timer.companion_id.clone(),
+        station_id: timer.station_id.clone(),
         label: timer.label.clone(),
         fired_at_ms: now_ms,
     })
@@ -610,8 +610,7 @@ priv fn remember_fired(mut sched: TimerScheduler, timer: Timer, now_ms: i64) {
     }
 }
 
-priv fn missing_timer_err(mut sched: TimerScheduler, id: str, companion_id: str, now_ms: i64) -> TimerError {
-    let cid = std.text.lower(companion_id)
+priv fn missing_timer_err(mut sched: TimerScheduler, id: str, now_ms: i64) -> TimerError {
     let found_idx: Option<u64> = .None
     for i in 0u64..sched.recently_fired.len() {
         if sched.recently_fired[i].id == id {
@@ -626,9 +625,6 @@ priv fn missing_timer_err(mut sched: TimerScheduler, id: str, companion_id: str,
     let age_ms = now_ms - rec.fired_at_ms
     if age_ms > TIMER_RECENT_MS {
         let _ = try sched.recently_fired.remove(idx)
-        return TimerError { status: 404u16, msg: "Timer not found" }
-    }
-    if rec.companion_id != cid {
         return TimerError { status: 404u16, msg: "Timer not found" }
     }
     let ago = if age_ms <= 0i64 { 0i64 } else { (age_ms + 500i64) / 1000i64 }
@@ -681,10 +677,10 @@ pub fn TimerScheduler.restore(
 pub fn TimerScheduler.list(
     sched: TimerScheduler,
     mut db: lark_db.LarkDb,
-    companion_id: Option<str>,
+    station_id: Option<str>,
     now_ms: i64,
 ) -> Vec<TimerState> needs { std.sys.Fs, std.sys.Clock } fails { TimerError } {
-    let rows = match (try db.list_timers(companion_id)) {
+    let rows = match (try db.list_timers(station_id)) {
         .Ok(r) => r,
         .Err(e) => fail timer_db_err(e),
     }
@@ -727,7 +723,7 @@ pub fn TimerScheduler.set(
     if sched.closed {
         fail TimerError { status: 503u16, msg: "Timers unavailable" }
     }
-    let companion_id = std.text.lower(input.companion_id)
+    let station_id = std.text.lower(input.station_id)
     let fire_at_ms = compute_deadline(sched, input.edit, now_ms)?
     let raw_label = short_text(input.edit.label ?? "Timer", 60u64)
     let label = if raw_label.is_empty() { "Timer" } else { raw_label }
@@ -738,10 +734,10 @@ pub fn TimerScheduler.set(
     let notes = resolve_edit_notes(input.edit)? ?? []
     let recur_val = parse_recur(input.edit.r#recur ?? "")?
 
-    // 2-minute same-label dedup collapse for the same companion.
+    // 2-minute same-label dedup collapse across the household.
     let norm = normalize_label(label)
     if !norm.is_empty() {
-        let existing_rows = match (try db.list_timers(.Some(companion_id.clone()))) {
+        let existing_rows = match (try db.list_timers(.None)) {
             .Ok(r) => r,
             .Err(e) => fail timer_db_err(e),
         }
@@ -756,7 +752,7 @@ pub fn TimerScheduler.set(
             if diff > sched.config.dedup_window_ms { continue }
             let updated = Timer {
                 id: other.id.clone(),
-                companion_id: other.companion_id.clone(),
+                station_id: other.station_id.clone(),
                 label,
                 say,
                 chime,
@@ -774,7 +770,7 @@ pub fn TimerScheduler.set(
         }
     }
 
-    let dev_count = match (try db.count_timers(.Some(companion_id.clone()))) {
+    let dev_count = match (try db.count_timers(.Some(station_id.clone()))) {
         .Ok(c) => c,
         .Err(e) => fail timer_db_err(e),
     }
@@ -785,13 +781,13 @@ pub fn TimerScheduler.set(
     if dev_count >= sched.config.max_per_device || total_count >= sched.config.max_total {
         fail TimerError {
             status: 409u16,
-            msg: "Timer limit reached (${sched.config.max_per_device} per device, ${sched.config.max_total} total)",
+            msg: "Timer limit reached (${sched.config.max_per_device} per station, ${sched.config.max_total} total)",
         }
     }
 
     let timer = Timer {
         id: random_timer_id()?,
-        companion_id,
+        station_id,
         label,
         say,
         chime,
@@ -808,12 +804,12 @@ pub fn TimerScheduler.set(
     timer_state(timer, now_ms, sched.config.tz_offset_secs, sched.config.tz_name)
 }
 
-/// Updates an existing timer belonging to `companion_id`.
+/// Updates an existing household timer by ID.
 pub fn TimerScheduler.update(
     mut sched: TimerScheduler,
     mut db: lark_db.LarkDb,
     id: str,
-    companion_id: str,
+    _station_id: str,
     edit: TimerEdit,
     now_ms: i64,
 ) -> TimerState needs { std.sys.Fs, std.sys.Clock } fails { TimerError } {
@@ -821,10 +817,7 @@ pub fn TimerScheduler.update(
         fail TimerError { status: 503u16, msg: "Timers unavailable" }
     }
     let .Some(existing) = sched.get(mut db, id)? else {
-        fail missing_timer_err(mut sched, id, companion_id, now_ms)
-    }
-    if existing.companion_id != std.text.lower(companion_id) {
-        fail TimerError { status: 403u16, msg: "Companion out of scope" }
+        fail missing_timer_err(mut sched, id, now_ms)
     }
 
     let fire_at_ms = if edit.in_seconds.is_some() || edit.at.is_some() {
@@ -860,7 +853,7 @@ pub fn TimerScheduler.update(
 
     let updated = Timer {
         id: existing.id.clone(),
-        companion_id: existing.companion_id.clone(),
+        station_id: existing.station_id.clone(),
         label,
         say,
         chime,
@@ -877,11 +870,11 @@ pub fn TimerScheduler.update(
     timer_state(updated, now_ms, sched.config.tz_offset_secs, sched.config.tz_name)
 }
 
-/// Cancels either one timer (`id: .Some(...)`, `all: false`) or all timers for `companion_id` (`all: true`).
+/// Cancels either one timer (`id: .Some(...)`, `all: false`) or all household timers (`all: true`).
 pub fn TimerScheduler.cancel(
     mut sched: TimerScheduler,
     mut db: lark_db.LarkDb,
-    companion_id: str,
+    station_id: str,
     id: Option<str>,
     all: bool,
     now_ms: i64,
@@ -896,16 +889,12 @@ pub fn TimerScheduler.cancel(
     if all == has_id {
         fail TimerError { status: 400u16, msg: "Provide exactly one of id or all=true" }
     }
-    let cid = std.text.lower(companion_id)
     if !all {
         let .Some(tid) = id else {
             fail TimerError { status: 400u16, msg: "Provide exactly one of id or all=true" }
         }
-        let .Some(timer) = sched.get(mut db, tid)? else {
-            fail missing_timer_err(mut sched, tid, cid, now_ms)
-        }
-        if timer.companion_id != cid {
-            fail TimerError { status: 403u16, msg: "Companion out of scope" }
+        let .Some(_) = sched.get(mut db, tid)? else {
+            fail missing_timer_err(mut sched, tid, now_ms)
         }
         match (try db.delete_timer(tid)) {
             .Ok(_) => (),
@@ -914,7 +903,13 @@ pub fn TimerScheduler.cancel(
         return [tid.clone()]
     }
 
-    let rows = match (try db.list_timers(.Some(cid))) {
+    let sid = std.text.lower(station_id.trim())
+    let scope_filter: Option<str> = if sid.is_empty() || sid == lark_db.HOUSEHOLD_SCOPE {
+        .None
+    } else {
+        .Some(sid)
+    }
+    let rows = match (try db.list_timers(scope_filter)) {
         .Ok(r) => r,
         .Err(e) => fail timer_db_err(e),
     }
@@ -969,7 +964,7 @@ pub fn TimerScheduler.tick_due(
             )
             let next = Timer {
                 id: fired.id.clone(),
-                companion_id: fired.companion_id.clone(),
+                station_id: fired.station_id.clone(),
                 label: fired.label.clone(),
                 say: fired.say.clone(),
                 chime: fired.chime.clone(),

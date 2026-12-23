@@ -60,14 +60,14 @@ priv fn run_cli_daemon(
     defer DaemonHandle.release(move handle)
 
     let router = handle.router()
-    let companion_count = ((try router.list_companions()).ok() ?? []).len()
+    let station_count = ((try router.list_stations()).ok() ?? []).len()
     lark_core.Router.release(move router)
 
     let slot = daemon.into_slot()
     defer release_daemon_slot(move slot)
 
     std.Log.info(
-        "larkd: listening on http://${cfg.host}:${http_port}, devices tcp ${cfg.edge_host}:${edge_port} (${companion_count} companion(s))",
+        "larkd: listening on http://${cfg.host}:${http_port}, devices tcp ${cfg.edge_host}:${edge_port} (${station_count} station(s))",
     )
 
     scope {

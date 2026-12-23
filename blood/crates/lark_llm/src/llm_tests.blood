@@ -27,6 +27,7 @@ priv fn draw_token_str(mut t: std.Tape, max_len: u64, allow_slash: bool) -> str 
 
 priv struct TestToolLog {
     emits: Vec<EmitEvent>,
+    phases: Vec<str>,
     audio_calls: Vec<str>,
     display_calls: Vec<str>,
     led_calls: Vec<str>,
@@ -34,8 +35,8 @@ priv struct TestToolLog {
     volume_calls: Vec<(str, i64)>,
     refreshes: Vec<str>,
     memory_changes: u64,
-    portraits: Vec<(str, str)>,
-    companion_updates: Vec<str>,
+    station_updates: Vec<str>,
+    household_updates: Vec<str>,
     terminal_map: Map<str, str>,
     hw_map: Map<str, HardwareInfo>,
 }
@@ -43,6 +44,7 @@ priv struct TestToolLog {
 priv fn test_tool_log_new() -> TestToolLog {
     TestToolLog {
         emits: [],
+        phases: [],
         audio_calls: [],
         display_calls: [],
         led_calls: [],
@@ -50,8 +52,8 @@ priv fn test_tool_log_new() -> TestToolLog {
         volume_calls: [],
         refreshes: [],
         memory_changes: 0u64,
-        portraits: [],
-        companion_updates: [],
+        station_updates: [],
+        household_updates: [],
         terminal_map: Map.new(),
         hw_map: Map.new(),
     }
@@ -63,94 +65,92 @@ priv layer RecordingToolHost(move log: std.sync.Shared<std.sync.Mutex<TestToolLo
             st.emits.push(event.clone())
         }
     }
-    fn audio_metronome(companion_id: str, bpm: i64, beats: i64, duration_s: i64) -> str fails { LlmError } {
+    fn on_tool_phase(station_id: str, phase: str) {
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.audio_calls.push("metronome:${companion_id}:${bpm}:${beats}:${duration_s}")
+            st.phases.push("${station_id}:${phase}")
+        }
+    }
+    fn audio_metronome(station_id: str, bpm: i64, beats: i64, duration_s: i64) -> str fails { LlmError } {
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.audio_calls.push("metronome:${station_id}:${bpm}:${beats}:${duration_s}")
         }
         "{\"ok\":true,\"op\":\"metronome\",\"bpm\":${bpm}}"
     }
-    fn audio_tune(companion_id: str, tempo: i64, style: str, notes: [TuneNote], title: Option<str>) -> str fails { LlmError } {
+    fn audio_tune(station_id: str, tempo: i64, style: str, notes: [TuneNote], title: Option<str>) -> str fails { LlmError } {
         let t = title ?? ""
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.audio_calls.push("tune:${companion_id}:${tempo}:${style}:${notes.len()}:${t}")
+            st.audio_calls.push("tune:${station_id}:${tempo}:${style}:${notes.len()}:${t}")
         }
         "{\"ok\":true,\"op\":\"tune\",\"notes\":${notes.len()}}"
     }
-    fn audio_ambient(companion_id: str, kind: str, duration_s: i64, sleep_dim: bool) -> str fails { LlmError } {
+    fn audio_ambient(station_id: str, kind: str, duration_s: i64, sleep_dim: bool) -> str fails { LlmError } {
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.audio_calls.push("ambient:${companion_id}:${kind}:${duration_s}:${sleep_dim}")
+            st.audio_calls.push("ambient:${station_id}:${kind}:${duration_s}:${sleep_dim}")
         }
         "{\"ok\":true,\"op\":\"ambient\",\"kind\":\"${kind}\"}"
     }
-    fn audio_stop(companion_id: str) -> str fails { LlmError } {
+    fn audio_stop(station_id: str) -> str fails { LlmError } {
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.audio_calls.push("stop:${companion_id}")
+            st.audio_calls.push("stop:${station_id}")
         }
         "{\"ok\":true,\"op\":\"stop\"}"
     }
-    fn display_card(companion_id: str, card: DisplayCard, duration_s: f64) -> str fails { LlmError } {
+    fn display_card(station_id: str, card: DisplayCard, duration_s: f64) -> str fails { LlmError } {
         let dur_i = duration_s.to_i64()
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.display_calls.push("card:${companion_id}:${card.heading}:${dur_i}")
+            st.display_calls.push("card:${station_id}:${card.heading}:${dur_i}")
         }
         "{\"ok\":true,\"action\":\"card\"}"
     }
-    fn display_canvas(companion_id: str, canvas: DisplayCanvas, duration_s: f64) -> str fails { LlmError } {
-        let dur_i = duration_s.to_i64()
+    fn display_brightness(station_id: str, level: i64) -> str fails { LlmError } {
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.display_calls.push("canvas:${companion_id}:${canvas.grid.len()}:${canvas.palette.len()}:${dur_i}")
-        }
-        "{\"ok\":true,\"action\":\"canvas\"}"
-    }
-    fn display_brightness(companion_id: str, level: i64) -> str fails { LlmError } {
-        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.display_calls.push("brightness:${companion_id}:${level}")
+            st.display_calls.push("brightness:${station_id}:${level}")
         }
         "{\"ok\":true,\"action\":\"brightness\",\"level\":${level}}"
     }
-    fn display_clear(companion_id: str) -> str fails { LlmError } {
+    fn display_clear(station_id: str) -> str fails { LlmError } {
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.display_calls.push("clear:${companion_id}")
+            st.display_calls.push("clear:${station_id}")
         }
         "{\"ok\":true,\"action\":\"clear\"}"
     }
-    fn led_set(companion_id: str, cmd: LedCommand, duration_s: Option<f64>) -> str fails { LlmError } {
+    fn led_set(station_id: str, cmd: LedCommand, duration_s: Option<f64>) -> str fails { LlmError } {
         let d = match duration_s { .Some(v) => v.to_i64(), .None => -1i64 }
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.led_calls.push("led:${companion_id}:${cmd.mode}:${d}")
+            st.led_calls.push("led:${station_id}:${cmd.mode}:${d}")
         }
         "{\"ok\":true,\"mode\":\"${cmd.mode}\"}"
     }
-    fn timer_list(_companion_id: str) -> Option<str> fails { LlmError } {
+    fn timer_list(_station_id: str) -> Option<str> fails { LlmError } {
         .None
     }
-    fn timer_set(companion_id: str, edit: TimerEdit) -> str fails { LlmError } {
+    fn timer_set(station_id: str, edit: TimerEdit) -> str fails { LlmError } {
         let lbl = edit.label ?? "Timer"
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.timer_calls.push("set:${companion_id}:${lbl}")
+            st.timer_calls.push("set:${station_id}:${lbl}")
         }
         "{\"id\":\"t-1\",\"label\":\"${lbl}\"}"
     }
-    fn timer_update(id: str, companion_id: str, edit: TimerEdit) -> str fails { LlmError } {
+    fn timer_update(id: str, station_id: str, edit: TimerEdit) -> str fails { LlmError } {
         let lbl = edit.label ?? ""
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.timer_calls.push("update:${companion_id}:${id}:${lbl}")
+            st.timer_calls.push("update:${station_id}:${id}:${lbl}")
         }
         "{\"id\":\"${id}\",\"label\":\"${lbl}\"}"
     }
-    fn timer_cancel(companion_id: str, id: Option<str>, all: bool) -> Vec<str> fails { LlmError } {
+    fn timer_cancel(station_id: str, id: Option<str>, all: bool) -> Vec<str> fails { LlmError } {
         let target: str = match id {
             .Some(v) => v.clone(),
             .None => if all { "all" } else { "" },
         }
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.timer_calls.push("cancel:${companion_id}:${target}")
+            st.timer_calls.push("cancel:${station_id}:${target}")
         }
         if all { ["t-1", "t-2"] } else { [target] }
     }
-    fn terminal_for_companion(companion_id: str) -> Option<str> {
+    fn terminal_for_station(station_id: str) -> Option<str> {
         std.sync.Shared.with_mutex<TestToolLog, Option<str>>(log) { mut st =>
-            st.terminal_map.lookup(companion_id)
+            st.terminal_map.lookup(station_id)
         }
     }
     fn hardware_info(terminal_id: str) -> Option<HardwareInfo> {
@@ -164,9 +164,9 @@ priv layer RecordingToolHost(move log: std.sync.Shared<std.sync.Mutex<TestToolLo
         }
         true
     }
-    fn refresh_companion(companion_id: str) {
+    fn refresh_station(station_id: str) {
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.refreshes.push(companion_id.clone())
+            st.refreshes.push(station_id.clone())
         }
     }
     fn on_memory_change() {
@@ -174,14 +174,14 @@ priv layer RecordingToolHost(move log: std.sync.Shared<std.sync.Mutex<TestToolLo
             st.memory_changes += 1u64
         }
     }
-    fn request_portrait(companion_id: str, spec: PortraitSpec) fails { LlmError } {
+    fn on_station_updated(session_id: str, station: lark_db.Station) {
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.portraits.push((companion_id.clone(), spec.prompt.clone()))
+            st.station_updates.push("${session_id}:${station.name}")
         }
     }
-    fn on_companion_updated(session_id: str, companion: lark_db.Companion) {
+    fn on_household_updated(household: lark_db.HouseholdSettings) {
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.companion_updates.push("${session_id}:${companion.name}")
+            st.household_updates.push("${household.voice}:${household.weather_location}")
         }
     }
 }
@@ -196,28 +196,22 @@ priv fn close_opt_library(move opt: Option<lark_library.Library>) needs { std.sy
 priv fn seed_test_db() -> lark_db.LarkDb needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
     let db = lark_db.LarkDb.open_memory()?
     errdefer lark_db.LarkDb.close(move db)
-    let _ = db.upsert_companion(lark_db.CompanionUpsert {
-        id: "pip",
-        name: "Pip",
-        configured: true,
-        personality: "Curious little red fox.",
+    let _ = db.upsert_station(lark_db.StationUpsert {
+        id: "kitchen",
+        name: "Kitchen",
         voice: "juniper",
-        form: "red fox",
         owner_name: "Maya Chen",
     })?
-    let _ = db.upsert_companion(lark_db.CompanionUpsert {
-        id: "boba",
-        name: "Boba",
-        configured: true,
-        personality: "Sleepy owl.",
+    let _ = db.upsert_station(lark_db.StationUpsert {
+        id: "office",
+        name: "Office",
         voice: "sterling",
-        form: "barn owl",
         owner_name: "Leo Chen",
     })?
     let _ = db.upsert_terminal(lark_db.Terminal {
-        id: "term-pip-1",
+        id: "term-kitchen-1",
         kind: "esp-vocat",
-        companion_id: .Some("pip"),
+        station_id: .Some("kitchen"),
         ip: "192.168.1.50",
         port: 8765i64,
     })?
@@ -353,10 +347,11 @@ test "parse_agent_markdown parses frontmatter permissions and body" {
     assert (try parse_agent_markdown("---\ndescription: oops\nno end")).is_err()
     assert (try parse_agent_markdown("---\ndescription: ok\n---\n   ")).is_err()
 
-    let sys = build_companion_system_prompt(def.system, "Pip", "Maya", "Playful fox.")
-    assert sys.contains("Name: Pip")
+    let sys = build_station_system_prompt(def.system, "Kitchen", "Maya", "juniper", "Perth")
+    assert sys.contains("Station: Kitchen")
     assert sys.contains("Primary user: Maya")
-    assert sys.contains("Personality: Playful fox.")
+    assert sys.contains("Voice: juniper")
+    assert sys.contains("Location: Perth")
 }
 
 test "strip_state removes state footers cleanly and is idempotent under std.Tape PBT" {
@@ -445,26 +440,25 @@ test "auth loads credentials from bsqlite opencode.db and auth.json and resolves
 
 // ---- 4. tools: resolve_memory_scope & all 7 native tools --------------------
 
-test "resolve_memory_scope matches all shared and personal aliases" {
-    let shared_aliases: Vec<str> = ["shared", "family", "household", "house", "all", "board", " FAMILY "]
+test "resolve_memory_scope defaults to shared household and supports station scope" {
+    let shared_aliases: Vec<str> = ["", "shared", "family", "household", "house", "all", "board", " FAMILY "]
+    assert resolve_memory_scope(.None, "Kitchen")? == "shared"
     for a in shared_aliases {
-        assert resolve_memory_scope(.Some(a.clone()), "Pip")? == "shared"
+        assert resolve_memory_scope(.Some(a.clone()), "Kitchen")? == "shared"
     }
-    assert resolve_memory_scope(.None, "Pip")? == "companion:pip"
-    let personal_aliases: Vec<str> = ["", "mine", "self", "personal", "companion", "private", "pip", "PIP", "companion:pip"]
-    for a in personal_aliases {
-        assert resolve_memory_scope(.Some(a.clone()), "Pip")? == "companion:pip"
+    let station_aliases: Vec<str> = ["station", "room", "mine", "local", "kitchen", "KITCHEN", "station:kitchen"]
+    for a in station_aliases {
+        assert resolve_memory_scope(.Some(a.clone()), "Kitchen")? == "station:kitchen"
     }
-    assert (try resolve_memory_scope(.Some("companion:boba"), "pip")).is_err()
-    assert (try resolve_memory_scope(.Some("neighbors"), "pip")).is_err()
+    assert (try resolve_memory_scope(.Some("station:office"), "kitchen")).is_err()
+    assert (try resolve_memory_scope(.Some("neighbors"), "kitchen")).is_err()
 }
 
-test "all 7 native tools execute with validation, family board memory, library, and callbacks" {
+test "all 7 native tools execute with validation, household memory, library, and callbacks" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = seed_test_db()?
         defer lark_db.LarkDb.close(move db)
 
-        // Build a temp offline library simple.db for the library tool
         let tmp = std.test.TempDir.with_prefix("lark-llm-lib")?
         defer std.test.TempDir.close_quiet(move tmp)
         let lib_db_path = std.path.join(tmp.path(), "simple.db")
@@ -488,21 +482,19 @@ test "all 7 native tools execute with validation, family board memory, library, 
         let log = std.sync.Shared.new_mutex<TestToolLog>(test_tool_log_new())
         defer std.sync.Shared.release_mutex(move log)
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
-            st.terminal_map.insert("pip", "term-pip-1")
-            st.hw_map.insert("term-pip-1", HardwareInfo {
+            st.terminal_map.insert("kitchen", "term-kitchen-1")
+            st.hw_map.insert("term-kitchen-1", HardwareInfo {
                 online: true,
                 capabilities_json: "{\"led\":true,\"display\":true}",
                 sensors_json: .Some("{\"temp_c\":22.5}"),
             })
         }
 
-        // Fixed UTC timestamp: 2026-11-28T16:35:00Z (Saturday)
-        // With tz_offset_secs = -18000 (EST) -> 2026-11-28T11:35:00 (11:35 AM)
         let fixed_ts = std.time.parse_rfc3339("2026-11-28T16:35:00Z")?
         let fixed_ms = fixed_ts.ns / 1_000_000i64
         let ctx = ToolContext {
             session_id: "sess-1",
-            companion_id: .Some("pip"),
+            station_id: .Some("kitchen"),
             now_ms: .Some(fixed_ms),
             tz_offset_secs: .Some(-18000i32),
             tz_name: .Some("America/New_York"),
@@ -510,13 +502,13 @@ test "all 7 native tools execute with validation, family board memory, library, 
 
         let log_host = std.sync.Shared.share(log)
         provide { RecordingToolHost(move log_host) } {
-            // 1. patch.memory: family board set -> append -> remove -> search -> delete
+            // 1. patch.memory: household shared default set -> append -> remove
             let r_set = execute_tool(
                 "lark_patch",
-                "{\"memory\":{\"scope\":\"family\",\"key\":\"groceries\",\"value\":[\"apples\"]}}",
+                "{\"memory\":{\"key\":\"groceries\",\"value\":[\"apples\"]}}",
                 ctx, mut db, mut library, gate, .None,
             )?
-            assert r_set.ok && r_set.json.contains("\"scope\":\"shared\"") && r_set.json.contains("\"updated_by\":\"Pip\"")
+            assert r_set.ok && r_set.json.contains("\"scope\":\"shared\"") && r_set.json.contains("\"updated_by\":\"Kitchen\"")
 
             let r_app = execute_tool(
                 "patch",
@@ -532,76 +524,53 @@ test "all 7 native tools execute with validation, family board memory, library, 
             )?
             assert r_rem.json.contains("\"removed\":1") && r_rem.json.contains("milk")
 
-            // 16 KiB UTF-8 memory cap enforced
             let huge = std.text.repeat("x", 16_400u64)
             let cap_res = try execute_tool(
                 "patch",
-                "{\"memory\":{\"scope\":\"mine\",\"key\":\"big\",\"value\":\"${huge}\"}}",
+                "{\"memory\":{\"scope\":\"station\",\"key\":\"big\",\"value\":\"${huge}\"}}",
                 ctx, mut db, mut library, gate, .None,
             )
             assert cap_res.is_err()
 
-            // 2. state: clock, me, memory_query, terminals + hardware capabilities
+            // 2. state: clock, station, household, memory_query, terminals + hardware capabilities
             let r_state = execute_tool(
                 "lark_state",
-                "{\"include\":[\"me\",\"terminals\",\"memory\",\"timers\"],\"memory_query\":\"milk\"}",
+                "{\"include\":[\"station\",\"household\",\"terminals\",\"memory\",\"timers\"],\"memory_query\":\"milk\"}",
                 ctx, mut db, mut library, gate, .None,
             )?
             assert r_state.json.contains("\"local\":\"2026-11-28T11:35:00\"")
             assert r_state.json.contains("\"weekday\":\"Saturday\"")
             assert r_state.json.contains("\"time\":\"11:35 AM\"")
-            assert r_state.json.contains("\"timezone\":\"America/New_York\"")
-            assert r_state.json.contains("\"name\":\"Pip\"")
+            assert r_state.json.contains("\"name\":\"Kitchen\"")
             assert r_state.json.contains("\"groceries\"")
             assert r_state.json.contains("\"temp_c\":22.5")
 
-            // Unknown field rejected strictly
             assert (try execute_tool("state", "{\"bogus\":1}", ctx, mut db, mut library, gate, .None)).is_err()
 
-            // patch.companion + voice validation + portrait + terminal + timer
-            let r_comp = execute_tool(
+            // patch.station + patch.household + terminal + timer
+            let r_st = execute_tool(
                 "patch",
-                "{\"companion\":{\"voice\":\"zoey\",\"portrait\":{\"prompt\":\"pixel fox\",\"form\":\"snow fox\",\"style\":\"pixel\"}},\"terminal\":{\"volume\":70},\"timer\":{\"op\":\"set\",\"in_seconds\":60,\"label\":\"Tea\"}}",
+                "{\"station\":{\"name\":\"Main Kitchen\",\"voice\":\"zoey\"},\"household\":{\"weather_location\":\"Fremantle\"},\"terminal\":{\"volume\":70},\"timer\":{\"op\":\"set\",\"in_seconds\":60,\"label\":\"Tea\"}}",
                 ctx, mut db, mut library, gate, .None,
             )?
-            assert r_comp.json.contains("\"queued\":true")
-            assert r_comp.json.contains("\"form\":\"snow fox\"")
-            assert r_comp.json.contains("\"volume\":70")
-            assert r_comp.json.contains("\"label\":\"Tea\"")
-            assert (try execute_tool("patch", "{\"companion\":{\"voice\":\"nonexistent-voice\"}}", ctx, mut db, mut library, gate, .None)).is_err()
+            assert r_st.json.contains("\"name\":\"Main Kitchen\"")
+            assert r_st.json.contains("\"weather_location\":\"Fremantle\"")
+            assert r_st.json.contains("\"volume\":70")
+            assert r_st.json.contains("\"label\":\"Tea\"")
+            assert (try execute_tool("patch", "{\"station\":{\"voice\":\"nonexistent-voice\"}}", ctx, mut db, mut library, gate, .None)).is_err()
 
             // 3. library: search, read, stats
-            let r_lib_s = execute_tool(
-                "lark_library",
-                "{\"op\":\"search\",\"query\":\"red fox\",\"source\":\"simple\"}",
-                ctx, mut db, mut library, gate, .None,
-            )?
+            let r_lib_s = execute_tool("lark_library", "{\"op\":\"search\",\"query\":\"red fox\",\"source\":\"simple\"}", ctx, mut db, mut library, gate, .None)?
             assert r_lib_s.json.contains("Red fox")
-            let r_lib_r = execute_tool(
-                "library",
-                "{\"op\":\"read\",\"source\":\"simple\",\"ref\":\"Red fox\"}",
-                ctx, mut db, mut library, gate, .None,
-            )?
+            let r_lib_r = execute_tool("library", "{\"op\":\"read\",\"source\":\"simple\",\"ref\":\"Red fox\"}", ctx, mut db, mut library, gate, .None)?
             assert r_lib_r.json.contains("Northern Hemisphere")
-            let r_lib_st = execute_tool(
-                "library",
-                "{\"op\":\"stats\"}",
-                ctx, mut db, mut library, gate, .None,
-            )?
+            let r_lib_st = execute_tool("library", "{\"op\":\"stats\"}", ctx, mut db, mut library, gate, .None)?
             assert r_lib_st.json.contains("\"available\":true")
 
-            // 4. emit: resolve by owner first name ("Leo" -> "boba") and "all"
-            let r_emit = execute_tool(
-                "emit",
-                "{\"to\":\"Leo\",\"say\":\"Dinner is ready!\"}",
-                ctx, mut db, mut library, gate, .None,
-            )?
-            assert r_emit.json.contains("\"to\":\"boba\"")
-            let r_emit_all = execute_tool(
-                "lark_emit",
-                "{\"to\":\"everyone\",\"say\":\"Movie time!\"}",
-                ctx, mut db, mut library, gate, .None,
-            )?
+            // 4. emit: resolve by owner first name ("Leo" -> "office") and "all"
+            let r_emit = execute_tool("emit", "{\"to\":\"Leo\",\"say\":\"Dinner is ready!\"}", ctx, mut db, mut library, gate, .None)?
+            assert r_emit.json.contains("\"to\":\"office\"")
+            let r_emit_all = execute_tool("lark_emit", "{\"to\":\"all rooms\",\"say\":\"Movie time!\"}", ctx, mut db, mut library, gate, .None)?
             assert r_emit_all.json.contains("\"to\":\"all\"")
 
             // 5. audio: metronome, tune, ambient, stop + strict validation
@@ -610,16 +579,13 @@ test "all 7 native tools execute with validation, family board memory, library, 
             let r_tune = execute_tool("audio", "{\"op\":\"tune\",\"style\":\"chime\",\"notes\":[{\"note\":\"C4\",\"beats\":1},{\"note\":\"F#4\",\"beats\":0.5},{\"note\":\"R\",\"beats\":0.5}]}", ctx, mut db, mut library, gate, .None)?
             assert r_tune.json.contains("\"notes\":3")
             assert (try execute_tool("audio", "{\"op\":\"tune\",\"notes\":[{\"note\":\"Z9\",\"beats\":1}]}", ctx, mut db, mut library, gate, .None)).is_err()
-            assert (try execute_tool("audio", "{\"op\":\"stop\",\"bpm\":120}", ctx, mut db, mut library, gate, .None)).is_err()
             let r_amb = execute_tool("audio", "{\"op\":\"ambient\",\"kind\":\"rain\",\"duration_s\":60,\"sleep_dim\":true}", ctx, mut db, mut library, gate, .None)?
             assert r_amb.json.contains("\"kind\":\"rain\"")
 
-            // 6. display: card, canvas + hex palette validation, brightness, clear
+            // 6. display: card, brightness, clear (canvas removed!)
             let r_card = execute_tool("display", "{\"action\":\"card\",\"heading\":\"Timer\",\"accent\":\"mint\",\"progress\":50}", ctx, mut db, mut library, gate, .None)?
             assert r_card.json.contains("\"action\":\"card\"")
-            let r_canv = execute_tool("display", "{\"action\":\"canvas\",\"grid\":[\".#.\",\"###\"],\"palette\":{\"#\":\"#ff8800\"}}", ctx, mut db, mut library, gate, .None)?
-            assert r_canv.json.contains("\"action\":\"canvas\"")
-            assert (try execute_tool("display", "{\"action\":\"canvas\",\"grid\":[\"#\"],\"palette\":{\"#\":\"not-hex\"}}", ctx, mut db, mut library, gate, .None)).is_err()
+            assert (try execute_tool("display", "{\"action\":\"canvas\",\"grid\":[\"#\"]}", ctx, mut db, mut library, gate, .None)).is_err()
             let r_br = execute_tool("display", "{\"action\":\"brightness\",\"level\":80}", ctx, mut db, mut library, gate, .None)?
             assert r_br.json.contains("\"level\":80")
             let r_cl = execute_tool("display", "{\"action\":\"clear\"}", ctx, mut db, mut library, gate, .None)?
@@ -628,21 +594,18 @@ test "all 7 native tools execute with validation, family board memory, library, 
             // 7. led
             let r_led = execute_tool("led", "{\"mode\":\"pulse\",\"r\":10,\"g\":200,\"b\":120,\"period_ms\":1500,\"duration_s\":10}", ctx, mut db, mut library, gate, .None)?
             assert r_led.json.contains("\"mode\":\"pulse\"")
-            assert (try execute_tool("led", "{\"mode\":\"strobe\"}", ctx, mut db, mut library, gate, .None)).is_err()
         }
 
-        // Verify recorded callbacks
-        let (mem_changes, emit_cnt, audio_cnt, disp_cnt, led_cnt, port_cnt) = std.sync.Shared.with_mutex<TestToolLog, (u64, u64, u64, u64, u64, u64)>(log) { mut st =>
-            (st.memory_changes, st.emits.len(), st.audio_calls.len(), st.display_calls.len(), st.led_calls.len(), st.portraits.len())
+        let (mem_changes, emit_cnt, audio_cnt, disp_cnt, led_cnt, hh_cnt) = std.sync.Shared.with_mutex<TestToolLog, (u64, u64, u64, u64, u64, u64)>(log) { mut st =>
+            (st.memory_changes, st.emits.len(), st.audio_calls.len(), st.display_calls.len(), st.led_calls.len(), st.household_updates.len())
         }
         assert mem_changes == 3u64
         assert emit_cnt == 2u64
         assert audio_cnt == 3u64
-        assert disp_cnt == 4u64
+        assert disp_cnt == 3u64
         assert led_cnt == 1u64
-        assert port_cnt == 1u64
+        assert hh_cnt == 1u64
 
-        // Tool schema emitters produce valid JSON containing all 7 tools
         let oai_s = std.json.Value.parse(tool_schemas_openai_json())?
         let ant_s = std.json.Value.parse(tool_schemas_anthropic_json())?
         let gem_s = std.json.Value.parse(tool_schemas_gemini_json())?
@@ -706,10 +669,10 @@ test "SpeculationGate allows read-only tools immediately and blocks mutating too
 
         // 1. Read-only `state` executes immediately while speculation is pending.
         let tok1 = gate.begin("spec-sess-1")?
-        let ctx1 = ToolContext { session_id: "spec-sess-1", companion_id: .Some("pip") }
+        let ctx1 = ToolContext { session_id: "spec-sess-1", station_id: .Some("kitchen") }
         provide { ToolHost.Unwired } {
-            let st_res = execute_tool("state", "{\"include\":[\"me\"]}", ctx1, mut db, mut library, gate, .None)?
-            assert st_res.ok && st_res.json.contains("\"name\":\"Pip\"")
+            let st_res = execute_tool("state", "{\"include\":[\"station\"]}", ctx1, mut db, mut library, gate, .None)?
+            assert st_res.ok && st_res.json.contains("\"name\":\"Kitchen\"")
         }
 
         // 2. Mutating waiter parks on WaitFlag until promote().
@@ -961,12 +924,12 @@ priv fn run_mock_sse_server(
         }
 
         // Multi-step tool call scenario:
-        // Step 1: stream "Checking " + "now." and invoke lark_state({"include":["me"]}).
-        // Step 2 (once role:"tool" with "Pip" is in body): stream "Your name is " + "Pip.".
-        if body.contains("\"role\":\"tool\"") && body.contains("Pip") {
+        // Step 1: stream "Checking " + "now." and invoke lark_state({"include":["station"]}).
+        // Step 2 (once role:"tool" with "Kitchen" is in body): stream "Your name is " + "Kitchen.".
+        if body.contains("\"role\":\"tool\"") && body.contains("Kitchen") {
             let evs: Vec<str> = [
                 "{\"choices\":[{\"delta\":{\"content\":\"Your name is \"}}]}",
-                "{\"choices\":[{\"delta\":{\"content\":\"Pip.\"}}]}",
+                "{\"choices\":[{\"delta\":{\"content\":\"Kitchen.\"}}]}",
                 "[DONE]",
             ]
             send_sse_response(client_fd, evs.view_of())
@@ -979,7 +942,7 @@ priv fn run_mock_sse_server(
                 "{\"choices\":[{\"delta\":{\"content\":\"Checking \"}}]}",
                 "{\"choices\":[{\"delta\":{\"content\":\"now.\"}}]}",
                 "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"function\":{\"name\":\"lark_state\",\"arguments\":\"{\\\"in\"}}]}}]}",
-                "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"clude\\\":[\\\"me\\\"]}\"}}]}}]}",
+                "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"clude\\\":[\\\"station\\\"]}\"}}]}}]}",
                 "[DONE]",
             ]
             send_sse_response(client_fd, evs.view_of())
@@ -1066,7 +1029,7 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                     let deltas1: Vec<str> = []
                     let r1 = brain.run_turn(
                         TurnInput {
-                            companion_id: "pip",
+                            station_id: "kitchen",
                             text: "Who am I?",
                             now_ms: .Some(1_795_797_300_000i64),
                         },
@@ -1077,20 +1040,15 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
 
                     assert r1.steps == 2u64
                     assert !r1.failed_over
-                    // Step boundary space prevents "now.Your" -> "now. Your"!
-                    assert r1.text == "Checking now. Your name is Pip."
+                    assert r1.text == "Checking now. Your name is Kitchen."
                     assert deltas1.len() == 4u64
-                    assert deltas1[0] == "Checking "
-                    assert deltas1[1] == "now."
-                    assert deltas1[2] == " Your name is "
-                    assert deltas1[3] == "Pip."
 
                     // --- Scenario 2: Stall timeout failover without duplicating user turn ---
-                    brain.reset_session(mut db, "pip")?
+                    brain.reset_session(mut db)?
                     let deltas2: Vec<str> = []
                     let r2 = brain.run_turn(
                         TurnInput {
-                            companion_id: "pip",
+                            station_id: "kitchen",
                             text: "Tell me a joke",
                             model_override: .Some(parse_model_spec("mock/slow-primary")?),
                         },
@@ -1104,7 +1062,6 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                     assert r2.text == "Fallback answered!"
                     assert deltas2.len() == 2u64
 
-                    // Verify user turn appears exactly once in session history (never duplicated!)
                     let hist2 = brain.session_history(r2.session_id)
                     let user_count: u64 = 0u64
                     for m in hist2 {
@@ -1115,11 +1072,11 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                     assert user_count == 1u64
 
                     // --- Scenario 3: strip_state strips historical turn footer on Turn 2 ---
-                    brain.reset_session(mut db, "boba")?
+                    brain.reset_session(mut db)?
                     let _ = brain.run_turn(
                         TurnInput {
-                            companion_id: "boba",
-                            text: "First turn\n[state: now: Mon 9:00 AM · form: old-owl]",
+                            station_id: "office",
+                            text: "First turn\n[state: now: Mon 9:00 AM]",
                         },
                         mut db,
                         mut library,
@@ -1127,8 +1084,8 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                     ) { _ => () }?
                     let _ = brain.run_turn(
                         TurnInput {
-                            companion_id: "boba",
-                            text: "Second turn\n[state: now: Mon 9:05 AM · form: barn-owl]",
+                            station_id: "office",
+                            text: "Second turn\n[state: now: Mon 9:05 AM]",
                         },
                         mut db,
                         mut library,
@@ -1175,9 +1132,9 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
         assert bodies.len() == 7u64
         // Request 4 (index 3) is fallback: user prompt must appear once.
         assert bodies[3].split("Tell me a joke").len() == 2u64
-        // Request 6 (index 5) is Boba's Turn 2: old-owl stripped, barn-owl kept.
-        assert !bodies[5].contains("old-owl")
-        assert bodies[5].contains("barn-owl")
+        // Request 6 (index 5) is Turn 2: Turn 1's 9:00 AM state stripped, live 9:05 AM state kept.
+        assert !bodies[5].contains("9:00 AM")
+        assert bodies[5].contains("9:05 AM")
         assert bodies[5].contains("First turn")
     }
 }

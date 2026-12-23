@@ -4,7 +4,7 @@
 namespace lark_core
 
 pub const DEFAULT_CHATMAIL_RELAY: str = "nine.testrun.org"
-pub const DC_WELCOME_VERSION: str = "3"
+pub const DC_WELCOME_VERSION: str = "4"
 pub const DC_REMOVE_PENDING: str = "dc_remove_pending:"
 pub const DC_WELCOME_PREFIX: str = "dc_welcome:"
 pub const DC_RESTART_DELAY_MS: u64 = 2_000u64
@@ -76,10 +76,9 @@ pub struct DcCommandOutcome {
     pub reply_text: Option<str> = .None,
 }
 
-/// Routed Delta Chat turn handed to `Router` for LLM reply & optional in-person announcement.
+/// Routed Delta Chat turn handed to `Router` for shared household LLM reply.
 @derive(std.Eq, std.Show)
 pub struct DcPeerTurn {
-    pub companion_id: str,
     pub text: str,
     pub sender: str,
     pub peer: str,
@@ -88,7 +87,7 @@ pub struct DcPeerTurn {
     pub chat_id: i64,
 }
 
-/// Reconciliation diagnostic comparing SQLite companion accounts vs Delta Chat accounts on disk.
+/// Reconciliation diagnostic comparing the single household SQLite account vs Delta Chat accounts on disk.
 @derive(std.Eq, std.Show, std.Json)
 pub struct DcReconcileReport {
     pub on_disk: u64,
@@ -119,23 +118,15 @@ pub fn contact_name(contact: DcContact) -> str {
     contact.address.trim()
 }
 
-/// Builds the companion's Delta Chat onboarding/help message matching `dc_commands.ts`.
-pub fn welcome_text(name: str, form: str) -> str {
-    let clean_name = if name.trim().is_empty() { "Lark" } else { name.trim() }
-    let clean_form = form.trim()
-    let intro = if clean_form.is_empty() {
-        "Hi! I'm ${clean_name}."
-    } else {
-        "Hi! I'm ${clean_name}, ${clean_form}."
-    }
+/// Builds the single household Lark Delta Chat onboarding/help message.
+pub fn welcome_text() -> str {
     let lines: Vec<str> = [
-        "${intro} Text me anytime — I'll read it out at home and reply.",
-        "/say <words> — I'll say it out loud exactly",
-        "/private <words> — just between us",
-        "/remote — open my remote controls",
-        "/remote off — turn off my remote link",
-        "/help — this message",
-        "Tap the companion to talk; Cancel discards the recording and Send ends it.",
+        "Lark household instrument ready. Text or send a voice note anytime.",
+        "/say <words> — announce out loud on online rooms",
+        "/private <words> — reply here only",
+        "/remote — open household remote controls",
+        "/remote off — revoke your remote link",
+        "/help — show these commands",
     ]
     std.text.join(lines, "\n")
 }
@@ -190,16 +181,14 @@ pub fn shorten_deltachat_invite(raw: str) -> str {
 }
 
 /// Returns `true` when `contact` is a verified, non-blocked, non-bot human contact
-/// (excluding self contact `1` and any companion mesh address).
-pub fn is_verified_human_contact(contact: DcContact, companion_addresses: [str] = EMPTY_STRS) -> bool {
+/// (excluding self contact `1` and the household bot's own address).
+pub fn is_verified_human_contact(contact: DcContact, bot_address: str = "") -> bool {
     if contact.id == 1i64 || !contact.is_verified || contact.is_blocked || contact.is_bot {
         return false
     }
-    let norm = normalize_address(contact.address)
-    for i in 0u64..companion_addresses.len() {
-        if normalize_address(companion_addresses[i]) == norm {
-            return false
-        }
+    let self_norm = normalize_address(bot_address)
+    if !self_norm.is_empty() && normalize_address(contact.address) == self_norm {
+        return false
     }
     true
 }
@@ -211,16 +200,15 @@ pub struct DcCommandFlags {
     pub remote_enabled: bool = false,
 }
 
-/// Evaluates a slash command with injectable `on_say`, `on_remote_issue`, and `on_remote_revoke`
-/// callbacks, returning the exact reply text or pass-through turn payload.
+/// Evaluates a household slash command with injectable `on_say`, `on_remote_issue`, and
+/// `on_remote_revoke` callbacks, returning the exact reply text or pass-through turn payload.
 pub fn dispatch_slash_command(
-    companion: lark_db.Companion,
     contact: DcContact,
     command: SlashCommand,
     flags: DcCommandFlags,
-    on_say: (str, str) -> bool,
-    on_remote_issue: (str, str, str) -> Result<str, str>,
-    on_remote_revoke: (str, str) -> (),
+    on_say: (str) -> bool,
+    on_remote_issue: (str, str) -> Result<str, str>,
+    on_remote_revoke: (str) -> (),
 ) -> DcCommandOutcome {
     if command.name.is_empty() {
         return DcCommandOutcome { handled: false, is_private: false, text: command.arg.clone(), reply_text: .None }
@@ -229,13 +217,13 @@ pub fn dispatch_slash_command(
         if command.arg.is_empty() {
             return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Usage: /say <words>") }
         }
-        let delivered = on_say(companion.id, command.arg)
-        let reply = if delivered { "Said it." } else { "Device is offline." }
+        let delivered = on_say(command.arg)
+        let reply = if delivered { "Announced." } else { "No stations online." }
         return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some(reply) }
     }
     if command.name == "/private" {
         if flags.is_group {
-            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Use /private in a direct message with me.") }
+            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Use /private in a direct message.") }
         }
         if command.arg.is_empty() {
             return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Usage: /private <words>") }
@@ -247,12 +235,12 @@ pub fn dispatch_slash_command(
             handled: true,
             is_private: false,
             text: "",
-            reply_text: .Some(welcome_text(companion.name, companion.form)),
+            reply_text: .Some(welcome_text()),
         }
     }
     if command.name == "/remote" {
         if flags.is_group {
-            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Use /remote in a direct message with me.") }
+            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Use /remote in a direct message.") }
         }
         if !flags.remote_enabled {
             return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Remote controls unavailable.") }
@@ -260,13 +248,13 @@ pub fn dispatch_slash_command(
         let key = contact_key(contact)
         let arg_low = std.text.lower(command.arg)
         if arg_low == "off" {
-            on_remote_revoke(companion.id, key)
+            on_remote_revoke(key)
             return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Remote controls off.") }
         }
         if !command.arg.is_empty() {
             return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Usage: /remote [off]") }
         }
-        let reply = match on_remote_issue(companion.id, key, contact_name(contact)) {
+        let reply = match on_remote_issue(key, contact_name(contact)) {
             .Ok(url) => url,
             .Err(msg) => msg,
         }
@@ -631,22 +619,17 @@ pub fn decode_voice_note_wav(
     }
 }
 
-// ---- DcService: Account provisioning, pairing, welcomes & removal retries ---
+// ---- DcService: Single household Chatmail bot, pairing, welcomes & retries ---
 
-priv struct DcAccountEntry {
-    companion_id: str,
-    address: str,
-}
-
-/// Delta Chat service managing one Chatmail account per companion, pairing QR codes,
+/// Delta Chat service managing one shared household Chatmail bot account, pairing QR code,
 /// verified contacts, welcome messages, and durable `dc_remove_pending:*` cleanup.
 pub linear struct DcService {
     pub accounts_dir: str,
     pub relay: str,
     pub bin: Option<str>,
     priv client: Option<DcStdioClient>,
-    priv accounts: Map<i64, DcAccountEntry>,
-    priv addresses: Map<str, str>,
+    priv account_id: i64,
+    priv address: str,
     priv ready: bool,
     priv closed: bool,
 }
@@ -663,8 +646,8 @@ pub fn DcService.new(
         relay: eff_relay,
         bin: bin.clone(),
         client: .None,
-        accounts: Map.new(),
-        addresses: Map.new(),
+        account_id: 0i64,
+        address: "",
         ready: false,
         closed: false,
     }
@@ -774,38 +757,45 @@ pub fn DcService.next_event(
     mut svc: DcService,
     timeout_ns: u64 = 1_000_000_000u64,
 ) -> Option<DcEvent> needs { std.sys.Clock, std.sys.Process } fails { DeltaChatError } {
-    let raw = svc.rpc_call("get_next_event", "[]", timeout_ns)?
+    let slot = std.mem.replace(mut svc.client, .None)
+    let .Some(c) = move slot else {
+        fail DeltaChatError { msg: "Delta Chat unavailable" }
+    }
+    let res = try c.poll_next_event(timeout_ns)
+    let prev = std.mem.replace(mut svc.client, .Some(move c))
+    if move prev is .Some(extra) {
+        DcStdioClient.close(move extra)
+    }
+    let raw_opt = match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    let .Some(raw) = raw_opt else { return .None }
     let val = parse_json_value(raw)?
     parse_dc_event_json(val)
 }
 
-/// Looks up the companion ID associated with a Delta Chat email address.
-pub fn DcService.companion_by_address(svc: DcService, address: str) -> Option<str> {
-    svc.addresses.lookup(normalize_address(address))
+/// Returns the household bot's Chatmail address if provisioned.
+pub fn DcService.household_address(svc: DcService) -> str {
+    svc.address.clone()
 }
 
-/// Resolves the Delta Chat account ID for `companion_id` (`0` if unprovisioned).
-pub fn DcService.account_for_companion(svc: DcService, mut db: lark_db.LarkDb, companion_id: str) -> i64 needs { std.sys.Fs } {
-    if ((try db.get_companion(companion_id)).ok() ?? .None) is .Some(c) && c.dc_account_id != 0i64 {
-        return c.dc_account_id
-    }
-    let cid = std.text.lower(companion_id)
-    let found: i64 = 0i64
-    svc.accounts.for_each { aid, entry =>
-        if entry.companion_id == cid { found = aid }
-    }
-    found
+/// Resolves the single household Delta Chat account ID (`0` if unprovisioned).
+pub fn DcService.account_for_household(svc: DcService, mut db: lark_db.LarkDb) -> i64 needs { std.sys.Fs } {
+    if svc.account_id != 0i64 { return svc.account_id }
+    let hh = (try db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
+    hh.dc_account_id
 }
 
-/// Ensures `companion` has a provisioned Chatmail account on `svc.relay` using `call` transport.
-pub fn DcService.ensure_companion_with(
+/// Ensures the household has a single provisioned Chatmail bot account on `svc.relay`.
+pub fn DcService.ensure_household_with(
     mut svc: DcService,
     mut db: lark_db.LarkDb,
-    companion: lark_db.Companion,
     now_ms: i64,
     call: (str, str) -> Result<str, DeltaChatError>,
 ) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { DeltaChatError } {
-    let account_id = companion.dc_account_id
+    let hh = (try db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
+    let account_id = hh.dc_account_id
     if account_id == 0i64 {
         let added_raw = match call("add_account", "[]") {
             .Ok(r) => r,
@@ -822,7 +812,7 @@ pub fn DcService.ensure_companion_with(
             w.i64(account_id)
             w.begin_object()
             w.field_str("bot", "1")
-            w.field_str("displayname", companion.name)
+            w.field_str("displayname", "Lark")
             w.end_object()
             w.end_array()
             match call("batch_set_config", w.finish()) {
@@ -844,7 +834,7 @@ pub fn DcService.ensure_companion_with(
             svc.drop_account_with(mut db, account_id, now_ms, call)
             fail err
         }
-        let _ = try db.patch_companion(companion.id, lark_db.CompanionPatch { dc_account_id: .Some(account_id) })
+        let _ = try db.patch_household_settings(lark_db.HouseholdPatch { dc_account_id: .Some(account_id) })
     }
 
     let addr_raw = match call("get_config", encode_params_i64_str(account_id, "addr")) {
@@ -855,12 +845,57 @@ pub fn DcService.ensure_companion_with(
         .Ok(v) => normalize_address(v.as_str() ?? ""),
         .Err(_) => "",
     }
-    let cid = std.text.lower(companion.id)
-    svc.accounts.insert(account_id, DcAccountEntry { companion_id: cid.clone(), address: addr.clone() })
-    if !addr.is_empty() {
-        svc.addresses.insert(addr, cid)
+    svc.account_id = account_id
+    svc.address = addr
+    let _ = call("set_config", encode_params_i64_str_opt(account_id, "displayname", .Some("Lark")))
+    account_id
+}
+
+/// Live convenience wrapper for `ensure_household_with` over the attached `deltachat-rpc-server`.
+pub fn DcService.ensure_household(
+    mut svc: DcService,
+    mut db: lark_db.LarkDb,
+    now_ms: i64,
+) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { DeltaChatError } {
+    let hh = (try db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
+    let account_id = hh.dc_account_id
+    if account_id == 0i64 {
+        let added_raw = svc.rpc_call("add_account", "[]")?
+        let added_v = parse_json_value(added_raw)?
+        let .Some(aid) = added_v.as_i64() else {
+            fail DeltaChatError { msg: "add_account did not return an integer id" }
+        }
+        account_id = aid
+        let prov_res: Result<(), DeltaChatError> = try {
+            let w = std.json.Writer.new()
+            w.begin_array()
+            w.i64(account_id)
+            w.begin_object()
+            w.field_str("bot", "1")
+            w.field_str("displayname", "Lark")
+            w.end_object()
+            w.end_array()
+            let _ = svc.rpc_call("batch_set_config", w.finish())?
+            let _ = svc.rpc_call("set_config", encode_params_i64_str_opt(account_id, "who_can_call_me", .Some("nobody")))?
+            let _ = svc.rpc_call("add_transport_from_qr", encode_params_i64_str(account_id, "dcaccount:${svc.relay}"))?
+            let _ = try svc.rpc_call("start_io_for_all_accounts", "[]")
+            ()
+        }
+        if prov_res is .Err(err) {
+            let _ = try svc.rpc_call("remove_account", encode_params_i64(account_id))
+            let _ = try db.set_meta("${DC_REMOVE_PENDING}${account_id}", format_rfc3339_ms(now_ms))
+            fail err
+        }
+        let _ = try db.patch_household_settings(lark_db.HouseholdPatch { dc_account_id: .Some(account_id) })
     }
-    let _ = call("set_config", encode_params_i64_str_opt(account_id, "displayname", .Some(companion.name.clone())))
+    let addr_raw = (try svc.rpc_call("get_config", encode_params_i64_str(account_id, "addr"))).ok() ?? "null"
+    let addr = match (try std.json.Value.parse(addr_raw)) {
+        .Ok(v) => normalize_address(v.as_str() ?? ""),
+        .Err(_) => "",
+    }
+    svc.account_id = account_id
+    svc.address = addr
+    let _ = try svc.rpc_call("set_config", encode_params_i64_str_opt(account_id, "displayname", .Some("Lark")))
     account_id
 }
 
@@ -903,16 +938,15 @@ pub fn DcService.retry_pending_removals_with(
     removed
 }
 
-/// Fetches and shortens the SecureJoin pairing QR invite for `companion_id`.
+/// Fetches and shortens the SecureJoin pairing QR invite for the household bot.
 pub fn DcService.get_pairing_qr_with(
     svc: DcService,
     mut db: lark_db.LarkDb,
-    companion_id: str,
     call: (str, str) -> Result<str, DeltaChatError>,
 ) -> str needs { std.sys.Fs } fails { DeltaChatError } {
-    let account_id = svc.account_for_companion(mut db, companion_id)
+    let account_id = svc.account_for_household(mut db)
     if account_id == 0i64 {
-        fail DeltaChatError { msg: "Companion has no Delta Chat account" }
+        fail DeltaChatError { msg: "Household has no Delta Chat account" }
     }
     let w = std.json.Writer.new()
     w.begin_array()
@@ -930,16 +964,15 @@ pub fn DcService.get_pairing_qr_with(
     shorten_deltachat_invite(qr)
 }
 
-/// Lists verified, non-blocked human paired contacts for `companion_id`, sorted by display name.
+/// Lists verified, non-blocked human paired contacts for the household bot, sorted by display name.
 pub fn DcService.list_paired_contacts_with(
     svc: DcService,
     mut db: lark_db.LarkDb,
-    companion_id: str,
     call: (str, str) -> Result<str, DeltaChatError>,
 ) -> Vec<DcContact> needs { std.sys.Fs } fails { DeltaChatError } {
-    let account_id = svc.account_for_companion(mut db, companion_id)
+    let account_id = svc.account_for_household(mut db)
     if account_id == 0i64 {
-        fail DeltaChatError { msg: "Companion has no Delta Chat account" }
+        fail DeltaChatError { msg: "Household has no Delta Chat account" }
     }
     let w = std.json.Writer.new()
     w.begin_array()
@@ -956,26 +989,24 @@ pub fn DcService.list_paired_contacts_with(
     for i in 0u64..val.len() {
         let .Some(item) = val.at_view(i) else { continue }
         let c = parse_dc_contact_json(item)
-        if c.id == 1i64 || !c.is_verified || c.is_blocked { continue }
-        if svc.companion_by_address(c.address).is_some() { continue }
+        if !is_verified_human_contact(c, svc.address) { continue }
         out.push(c)
     }
     out.sort_by { a, b => std.text.lower(contact_name(a)).cmp(std.text.lower(contact_name(b))) }
     out
 }
 
-/// Unpairs `contact_id` from `companion_id` (deletes chat, deletes contact, and returns the
-/// contact's key so the caller can revoke any scoped remote token).
+/// Unpairs `contact_id` from the household bot (deletes chat, deletes contact, and returns
+/// the contact's key so the caller can revoke any scoped remote token).
 pub fn DcService.unpair_contact_with(
     svc: DcService,
     mut db: lark_db.LarkDb,
-    companion_id: str,
     contact_id: i64,
     call: (str, str) -> Result<str, DeltaChatError>,
 ) -> Option<str> needs { std.sys.Fs } fails { DeltaChatError } {
-    let account_id = svc.account_for_companion(mut db, companion_id)
+    let account_id = svc.account_for_household(mut db)
     if account_id == 0i64 {
-        fail DeltaChatError { msg: "Companion has no Delta Chat account" }
+        fail DeltaChatError { msg: "Household has no Delta Chat account" }
     }
     let contact_key_opt: Option<str> = match call("get_contact", encode_params_i64_i64(account_id, contact_id)) {
         .Ok(raw) => match (try std.json.Value.parse(raw)) {
@@ -1022,18 +1053,14 @@ pub fn DcService.send_text_with(
 pub fn DcService.send_welcome_if_needed_with(
     svc: DcService,
     mut db: lark_db.LarkDb,
-    companion: lark_db.Companion,
     account_id: i64,
     contact: DcContact,
     call: (str, str) -> Result<str, DeltaChatError>,
 ) -> bool needs { std.sys.Fs } fails { DeltaChatError } {
-    if contact.id == 1i64 || !contact.is_verified || contact.is_blocked || contact.is_bot {
+    if !is_verified_human_contact(contact, svc.address) {
         return false
     }
-    if svc.companion_by_address(contact.address).is_some() {
-        return false
-    }
-    let key = "${DC_WELCOME_PREFIX}${companion.id}:${contact_key(contact)}"
+    let key = "${DC_WELCOME_PREFIX}${lark_db.HOUSEHOLD_SCOPE}:${contact_key(contact)}"
     let existing = ((try db.get_meta(key)).ok() ?? .None) ?? ""
     if existing == DC_WELCOME_VERSION {
         return false
@@ -1046,7 +1073,7 @@ pub fn DcService.send_welcome_if_needed_with(
     let .Some(chat_id) = chat_v.as_i64() else {
         fail DeltaChatError { msg: "create_chat_by_contact_id did not return an integer" }
     }
-    svc.send_text_with(account_id, chat_id, welcome_text(companion.name, companion.form), call)?
+    svc.send_text_with(account_id, chat_id, welcome_text(), call)?
     let _ = try db.set_meta(key, DC_WELCOME_VERSION)
     true
 }
@@ -1055,11 +1082,10 @@ pub fn DcService.send_welcome_if_needed_with(
 pub fn DcService.get_pairing_qr(
     mut svc: DcService,
     mut db: lark_db.LarkDb,
-    companion_id: str,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { DeltaChatError } {
-    let account_id = svc.account_for_companion(mut db, companion_id)
+    let account_id = svc.account_for_household(mut db)
     if account_id == 0i64 {
-        fail DeltaChatError { msg: "Companion has no Delta Chat account" }
+        fail DeltaChatError { msg: "Household has no Delta Chat account" }
     }
     let w = std.json.Writer.new()
     w.begin_array()
@@ -1078,11 +1104,10 @@ pub fn DcService.get_pairing_qr(
 pub fn DcService.list_paired_contacts(
     mut svc: DcService,
     mut db: lark_db.LarkDb,
-    companion_id: str,
 ) -> Vec<DcContact> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { DeltaChatError } {
-    let account_id = svc.account_for_companion(mut db, companion_id)
+    let account_id = svc.account_for_household(mut db)
     if account_id == 0i64 {
-        fail DeltaChatError { msg: "Companion has no Delta Chat account" }
+        fail DeltaChatError { msg: "Household has no Delta Chat account" }
     }
     let w = std.json.Writer.new()
     w.begin_array()
@@ -1096,8 +1121,7 @@ pub fn DcService.list_paired_contacts(
     for i in 0u64..val.len() {
         let .Some(item) = val.at_view(i) else { continue }
         let c = parse_dc_contact_json(item)
-        if c.id == 1i64 || !c.is_verified || c.is_blocked { continue }
-        if svc.companion_by_address(c.address).is_some() { continue }
+        if !is_verified_human_contact(c, svc.address) { continue }
         out.push(c)
     }
     out.sort_by { a, b => std.text.lower(contact_name(a)).cmp(std.text.lower(contact_name(b))) }
@@ -1126,12 +1150,11 @@ pub fn DcService.send_text(
 pub fn DcService.unpair_contact(
     mut svc: DcService,
     mut db: lark_db.LarkDb,
-    companion_id: str,
     contact_id: i64,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { DeltaChatError } {
-    let account_id = svc.account_for_companion(mut db, companion_id)
+    let account_id = svc.account_for_household(mut db)
     if account_id == 0i64 {
-        fail DeltaChatError { msg: "Companion has no Delta Chat account" }
+        fail DeltaChatError { msg: "Household has no Delta Chat account" }
     }
     let contact_key_opt: Option<str> = match (try svc.rpc_call("get_contact", encode_params_i64_i64(account_id, contact_id))) {
         .Ok(raw) => match (try std.json.Value.parse(raw)) {
@@ -1170,18 +1193,16 @@ pub fn transcribe_voice_wav(
     }
 }
 
-/// Reconciles Delta Chat accounts on disk against SQLite companions and pending removals.
+/// Reconciles Delta Chat accounts on disk against the single household SQLite account and pending removals.
 pub fn DcService.reconcile_with(
     _svc: DcService,
     mut db: lark_db.LarkDb,
     call: (str, str) -> Result<str, DeltaChatError>,
 ) -> DcReconcileReport needs { std.sys.Fs } {
-    let comps = (try db.list_companions()).ok() ?? []
+    let hh = (try db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
     let linked: Set<i64> = Set.new()
-    for c in comps {
-        if c.dc_account_id != 0i64 {
-            let _ = linked.insert(c.dc_account_id)
-        }
+    if hh.dc_account_id != 0i64 {
+        let _ = linked.insert(hh.dc_account_id)
     }
     let disk_ids: Vec<i64> = []
     if call("get_all_account_ids", "[]") is .Ok(raw) {
@@ -1207,8 +1228,8 @@ pub fn DcService.reconcile_with(
     }
 }
 
-/// Processes one inbound Delta Chat message using injectable RPC, slash-command, voice-STT,
-/// and companion turn callbacks.
+/// Processes one inbound Delta Chat message on the household bot using injectable RPC,
+/// slash-command, voice-STT, and household turn callbacks.
 pub fn DcService.handle_message_with(
     svc: DcService,
     mut db: lark_db.LarkDb,
@@ -1218,27 +1239,13 @@ pub fn DcService.handle_message_with(
     remote_enabled: bool,
     call: (str, str) -> Result<str, DeltaChatError>,
     on_transcribe: (str) -> Result<str, DeltaChatError>,
-    on_say: (str, str) -> bool,
-    on_remote_issue: (str, str, str) -> Result<str, str>,
-    on_remote_revoke: (str, str) -> (),
+    on_say: (str) -> bool,
+    on_remote_issue: (str, str) -> Result<str, str>,
+    on_remote_revoke: (str) -> (),
     on_turn: (DcPeerTurn) -> Option<str>,
 ) -> bool needs { std.sys.Fs } {
-    let companion_id_opt: Option<str> = match svc.accounts.get_view(account_id) {
-        .Some(entry) => .Some(entry.companion_id.clone()),
-        .None => {
-            let comps = (try db.list_companions()).ok() ?? []
-            let found: Option<str> = .None
-            for c in comps {
-                if c.dc_account_id == account_id {
-                    found = .Some(c.id.clone())
-                    break
-                }
-            }
-            found
-        }
-    }
-    let .Some(cid) = companion_id_opt else { return false }
-    let .Some(companion) = ((try db.get_companion(cid)).ok() ?? .None) else { return false }
+    let hh_aid = svc.account_for_household(mut db)
+    if hh_aid == 0i64 || account_id != hh_aid { return false }
 
     let msg_raw = match call("get_message", encode_params_i64_i64(account_id, message_id)) {
         .Ok(r) => r,
@@ -1260,7 +1267,7 @@ pub fn DcService.handle_message_with(
         .Err(_) => return false,
     }
     let contact = parse_dc_contact_json(contact_v)
-    if !contact.is_verified || contact.is_blocked { return false }
+    if !is_verified_human_contact(contact, svc.address) { return false }
 
     let chat_raw = match call("get_basic_chat_info", encode_params_i64_i64(account_id, msg.chat_id)) {
         .Ok(r) => r,
@@ -1272,9 +1279,6 @@ pub fn DcService.handle_message_with(
     }
     let chat = parse_dc_basic_chat_json(chat_v)
     if chat.is_contact_request { return false }
-
-    // Skip companion-to-companion mesh traffic.
-    if svc.companion_by_address(contact.address).is_some() { return false }
 
     let is_voice = msg.view_type == "Voice" || msg.view_type == "Audio"
     let text = if is_voice {
@@ -1297,7 +1301,6 @@ pub fn DcService.handle_message_with(
 
     if !is_voice && text.starts_with("/") {
         let outcome = dispatch_slash_command(
-            companion,
             contact,
             parse_slash_command(text),
             DcCommandFlags { is_group, remote_enabled },
@@ -1315,7 +1318,7 @@ pub fn DcService.handle_message_with(
 
     let _ = try db.append_message(lark_db.Message {
         id: "dc:${account_id}:${msg.id}:user",
-        companion_id: companion.id.clone(),
+        station_id: lark_db.HOUSEHOLD_SCOPE,
         role: "user",
         sender: sender.clone(),
         text: text.clone(),
@@ -1327,7 +1330,6 @@ pub fn DcService.handle_message_with(
     })
 
     let reply_opt = on_turn(DcPeerTurn {
-        companion_id: companion.id.clone(),
         text,
         sender,
         peer: peer.clone(),
@@ -1339,9 +1341,9 @@ pub fn DcService.handle_message_with(
     if reply.trim().is_empty() { return true }
     let _ = try db.append_message(lark_db.Message {
         id: "dc:${account_id}:${msg.id}:reply",
-        companion_id: companion.id.clone(),
+        station_id: lark_db.HOUSEHOLD_SCOPE,
         role: "assistant",
-        sender: companion.name.clone(),
+        sender: "Lark",
         text: reply.clone(),
         source: "deltachat",
         channel: "deltachat",

@@ -1,4 +1,4 @@
-/// Room diagnostic WAV capture store under `<data_dir>/captures/<companion_id>/`.
+/// Room diagnostic WAV capture store under `<data_dir>/captures/<station_id>/`.
 /// Handles strict path traversal rejection, WAV storage, cached `.txt` transcript
 /// sidecars, retention/size pruning, and active capture status tracking.
 namespace lark_core
@@ -46,7 +46,7 @@ priv fn write_capture_item_json(mut w: std.json.Writer, item: CaptureItem) {
     w.end_object()
 }
 
-/// Live capture recording status for one companion (`/remote/api/capture`).
+/// Live capture recording status for one station (`/remote/api/capture`).
 @derive(std.Eq, std.Show)
 pub struct CaptureStatus {
     pub state: str = "idle",
@@ -90,7 +90,7 @@ priv struct DoneCaptureJob {
     error: Option<str>,
 }
 
-/// Manages diagnostic WAV captures and cached `.txt` transcripts under `<base_dir>/<companion_id>/`.
+/// Manages diagnostic WAV captures and cached `.txt` transcripts under `<base_dir>/<station_id>/`.
 pub struct CaptureStore {
     pub base_dir: str,
     pub retention_ms: i64,
@@ -139,12 +139,12 @@ pub fn capture_id(name: str) -> str {
     name.clone()
 }
 
-priv fn companion_capture_dir(store: CaptureStore, companion_id: str) -> str fails { CaptureError } {
-    let cid = std.text.lower(companion_id.trim())
-    if !is_safe_segment(cid) {
+priv fn station_capture_dir(store: CaptureStore, station_id: str) -> str fails { CaptureError } {
+    let sid = std.text.lower(station_id.trim())
+    if !is_safe_segment(sid) {
         fail CaptureError { status: 404u16, msg: "Capture not found" }
     }
-    std.path.join(store.base_dir, cid)
+    std.path.join(store.base_dir, sid)
 }
 
 priv fn validate_capture_name(name: str) -> str fails { CaptureError } {
@@ -159,10 +159,10 @@ priv fn validate_capture_name(name: str) -> str fails { CaptureError } {
     base
 }
 
-priv fn unique_capture_name(dir: str, companion_id: str, now_ms: i64) -> str needs { std.sys.Fs } {
+priv fn unique_capture_name(dir: str, station_id: str, now_ms: i64) -> str needs { std.sys.Fs } {
     let dt = std.time.utc(std.time.Timestamp { ns: now_ms * 1_000_000i64 })
     let stamp = "${pad4_i32(dt.date.year)}${pad2_u64(dt.date.month.to_u64())}${pad2_u64(dt.date.day.to_u64())}-${pad2_u64(dt.time.hour.to_u64())}${pad2_u64(dt.time.minute.to_u64())}${pad2_u64(dt.time.second.to_u64())}"
-    let base = "capture-${std.text.lower(companion_id)}-${stamp}"
+    let base = "capture-${std.text.lower(station_id)}-${stamp}"
     loop (i: u64 = 1u64) {
         let name = if i == 1u64 { base.clone() } else { "${base}-${i}" }
         let candidate = std.path.join(dir, "${name}.wav")
@@ -182,10 +182,10 @@ priv fn wav_seconds(size_bytes: u64) -> u64 {
 /// `<base_dir>/<companion_id>/<id>.wav`, requiring an existing regular file.
 pub fn CaptureStore.resolve_path(
     store: CaptureStore,
-    companion_id: str,
+    station_id: str,
     name: str,
 ) -> str needs { std.sys.Fs } fails { CaptureError } {
-    let dir = companion_capture_dir(store, companion_id)?
+    let dir = station_capture_dir(store, station_id)?
     let base = validate_capture_name(name)?
     let full = std.path.join(dir, "${base}.wav")
     let st = match (try std.sys.Fs.lstat(full)) {
@@ -202,26 +202,26 @@ pub fn CaptureStore.resolve_path(
 /// and returns its `CaptureItem` metadata.
 pub fn CaptureStore.save_wav(
     store: CaptureStore,
-    companion_id: str,
+    station_id: str,
     name_opt: Option<str>,
     wav_bytes: [u8],
     now_ms: i64,
 ) -> CaptureItem needs { std.sys.Fs } fails { CaptureError } {
-    let dir = companion_capture_dir(store, companion_id)?
+    let dir = station_capture_dir(store, station_id)?
     match (try std.sys.Fs.make_dir_all(dir)) {
         .Ok(_) => (),
         .Err(e) => fail CaptureError { status: 500u16, msg: "mkdir captures failed: ${e.kind.message()}" },
     }
     let id = match name_opt {
         .Some(raw) if !raw.trim().is_empty() => validate_capture_name(raw)?,
-        _ => unique_capture_name(dir, companion_id, now_ms),
+        _ => unique_capture_name(dir, station_id, now_ms),
     }
     let path = std.path.join(dir, "${id}.wav")
     match (try std.sys.Fs.write_atomic(path, wav_bytes)) {
         .Ok(_) => (),
         .Err(e) => fail CaptureError { status: 500u16, msg: "write capture failed: ${e.kind.message()}" },
     }
-    let _ = store.prune(companion_id, now_ms)
+    let _ = store.prune(station_id, now_ms)
     let size = wav_bytes.len()
     let created = match (try std.sys.Fs.lstat(path)) {
         .Ok(st) => format_rfc3339_ms(st.modified.ns / 1_000_000i64),
@@ -240,9 +240,9 @@ pub fn CaptureStore.save_wav(
 /// attaching any cached `.txt` sidecar transcript.
 pub fn CaptureStore.list(
     store: CaptureStore,
-    companion_id: str,
+    station_id: str,
 ) -> Vec<CaptureItem> needs { std.sys.Fs } {
-    let dir = match (try companion_capture_dir(store, companion_id)) {
+    let dir = match (try station_capture_dir(store, station_id)) {
         .Ok(d) => d,
         .Err(_) => return [],
     }
@@ -292,11 +292,11 @@ pub fn CaptureStore.list(
 /// Reads the cached `.txt` transcript sidecar for a capture if present.
 pub fn CaptureStore.read_transcript(
     store: CaptureStore,
-    companion_id: str,
+    station_id: str,
     name: str,
 ) -> Option<str> needs { std.sys.Fs } fails { CaptureError } {
-    let _ = store.resolve_path(companion_id, name)?
-    let dir = companion_capture_dir(store, companion_id)?
+    let _ = store.resolve_path(station_id, name)?
+    let dir = station_capture_dir(store, station_id)?
     let base = validate_capture_name(name)?
     let txt_path = std.path.join(dir, "${base}.txt")
     try {
@@ -312,12 +312,12 @@ pub fn CaptureStore.read_transcript(
 /// Writes a cached `.txt` transcript sidecar beside `<name>.wav`.
 pub fn CaptureStore.write_transcript(
     store: CaptureStore,
-    companion_id: str,
+    station_id: str,
     name: str,
     transcript: str,
 ) needs { std.sys.Fs } fails { CaptureError } {
-    let _ = store.resolve_path(companion_id, name)?
-    let dir = companion_capture_dir(store, companion_id)?
+    let _ = store.resolve_path(station_id, name)?
+    let dir = station_capture_dir(store, station_id)?
     let base = validate_capture_name(name)?
     let txt_path = std.path.join(dir, "${base}.txt")
     let trimmed = transcript.trim()
@@ -339,10 +339,10 @@ priv struct CaptureGroup {
 /// `max_bytes` inside `<base_dir>/<companion_id>/`, returning total bytes removed.
 pub fn CaptureStore.prune(
     store: CaptureStore,
-    companion_id: str,
+    station_id: str,
     now_ms: i64,
 ) -> u64 needs { std.sys.Fs } {
-    let dir = match (try companion_capture_dir(store, companion_id)) {
+    let dir = match (try station_capture_dir(store, station_id)) {
         .Ok(d) => d,
         .Err(_) => return 0u64,
     }
@@ -415,11 +415,11 @@ priv fn prune_capture_dir(dir: str, now_ms: i64, retention_ms: i64, max_bytes: u
 /// Removes a diagnostic WAV capture and its optional `.txt` sidecar.
 pub fn CaptureStore.remove(
     store: CaptureStore,
-    companion_id: str,
+    station_id: str,
     name: str,
 ) needs { std.sys.Fs } fails { CaptureError } {
-    let wav_path = store.resolve_path(companion_id, name)?
-    let dir = companion_capture_dir(store, companion_id)?
+    let wav_path = store.resolve_path(station_id, name)?
+    let dir = station_capture_dir(store, station_id)?
     let base = validate_capture_name(name)?
     let txt_path = std.path.join(dir, "${base}.txt")
     match (try std.sys.Fs.remove(wav_path)) {
@@ -432,8 +432,8 @@ pub fn CaptureStore.remove(
 // ---- Active capture tracking ------------------------------------------------
 
 /// Returns current recording/done/idle status for `companion_id`.
-pub fn CaptureStore.status(store: CaptureStore, companion_id: str, now_ms: i64) -> CaptureStatus {
-    let cid = std.text.lower(companion_id)
+pub fn CaptureStore.status(store: CaptureStore, station_id: str, now_ms: i64) -> CaptureStatus {
+    let cid = std.text.lower(station_id)
     if store.active.get_view(cid) is .Some(job) {
         let elapsed_s = if now_ms > job.started_at_ms {
             ((now_ms - job.started_at_ms) / 1000i64).to_u32()
@@ -473,7 +473,7 @@ pub fn CaptureStore.status(store: CaptureStore, companion_id: str, now_ms: i64) 
 /// Begins tracking a single-flight diagnostic capture for `companion_id`, returning its `(name, out_path)`.
 pub fn CaptureStore.begin_capture(
     mut store: CaptureStore,
-    companion_id: str,
+    station_id: str,
     terminal_id: str,
     seconds: u32,
     now_ms: i64,
@@ -481,11 +481,11 @@ pub fn CaptureStore.begin_capture(
     if seconds < 1u32 || seconds > 60u32 {
         fail CaptureError { status: 400u16, msg: "Expected seconds from 1 to 60" }
     }
-    let cid = std.text.lower(companion_id)
+    let cid = std.text.lower(station_id)
     if store.active.contains(cid) {
-        fail CaptureError { status: 409u16, msg: "A capture is already running for this companion" }
+        fail CaptureError { status: 409u16, msg: "A capture is already running for this station" }
     }
-    let dir = companion_capture_dir(store, cid)?
+    let dir = station_capture_dir(store, cid)?
     match (try std.sys.Fs.make_dir_all(dir)) {
         .Ok(_) => (),
         .Err(e) => fail CaptureError { status: 500u16, msg: "mkdir captures failed: ${e.kind.message()}" },
@@ -504,8 +504,8 @@ pub fn CaptureStore.begin_capture(
 }
 
 /// Updates remaining seconds on an active capture job.
-pub fn CaptureStore.update_progress(mut store: CaptureStore, companion_id: str, remaining_s: u32) -> bool {
-    let cid = std.text.lower(companion_id)
+pub fn CaptureStore.update_progress(mut store: CaptureStore, station_id: str, remaining_s: u32) -> bool {
+    let cid = std.text.lower(station_id)
     let .Some(job) = store.active.remove(cid) else { return false }
     let clamped = if remaining_s > job.seconds { job.seconds } else { remaining_s }
     let changed = clamped != job.remaining
@@ -517,12 +517,12 @@ pub fn CaptureStore.update_progress(mut store: CaptureStore, companion_id: str, 
 /// Marks an active capture complete (with optional error) and prunes old captures.
 pub fn CaptureStore.finish_capture(
     mut store: CaptureStore,
-    companion_id: str,
+    station_id: str,
     name: str,
     error: Option<str>,
     now_ms: i64,
 ) needs { std.sys.Fs } {
-    let cid = std.text.lower(companion_id)
+    let cid = std.text.lower(station_id)
     let _ = store.active.remove(cid)
     store.done.insert(cid.clone(), DoneCaptureJob {
         name: capture_id(name),
@@ -533,7 +533,7 @@ pub fn CaptureStore.finish_capture(
     let _ = store.prune(cid, now_ms)
 }
 
-/// Returns `true` if `companion_id` currently has an active diagnostic capture.
-pub fn CaptureStore.is_capturing(store: CaptureStore, companion_id: str) -> bool {
-    store.active.contains(std.text.lower(companion_id))
+/// Returns `true` if `station_id` currently has an active diagnostic capture.
+pub fn CaptureStore.is_capturing(store: CaptureStore, station_id: str) -> bool {
+    store.active.contains(std.text.lower(station_id))
 }

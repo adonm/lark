@@ -6,23 +6,28 @@ namespace lark_cli
 pub enum CliCommand {
     Help,
     Status,
-    Companions,
+    Stations,
+    Rename { station: str, name: str },
+    WeatherGet,
+    WeatherSet { location: str },
+    Pair,
     TerminalsList,
-    TerminalsAttach { terminal: str, companion: str },
+    TerminalsAttach { terminal: str, station: str },
     TerminalsDelete { terminal: str },
-    Say { companion: str, text: str },
-    Ask { companion: str, text: str },
+    Say { station: str, text: str },
+    Ask { station: str, text: str },
     Intercom { to: str, text: str },
-    MemoryList { companion: str },
+    MemoryList { station: str },
     MemoryPut { scope: str, key: str, value: str, op: str },
     MemoryDelete { scope: str, key: str },
-    TimersList { companion: str },
-    TimersAdd { companion: str, seconds: u64, label: str },
-    TimersCancel { companion: str, id: str },
+    TimersList { station: str },
+    TimersAdd { station: str, seconds: u64, label: str },
+    TimersCancel { id: str },
     ModelsGet,
     ModelsSet { primary: Option<str>, fallback: Option<str>, deep: Option<str>, reset: bool },
-    Owner { companion: str, name: str },
-    Voice { companion: str, voice: str },
+    Owner { station: str, name: str },
+    HouseholdVoice { voice: str },
+    StationVoice { station: str, voice: str },
     Volume { terminal: str, level: u64 },
     LibrarySearch { query: str, source: str, limit: u64 },
     OtaInspect { path: str },
@@ -104,14 +109,14 @@ priv fn parse_models_args(args: [str]) -> CliCommand fails { CliError } {
 }
 
 priv fn parse_memory_args(args: [str]) -> CliCommand fails { CliError } {
-    let usage: str = "Usage: lark memory [list [companion] | set|append|remove <scope> <key> <value...> | delete <scope> <key>]"
+    let usage: str = "Usage: lark notes [list [station] | set|append|remove <scope> <key> <value...> | delete <scope> <key>]"
     if args.len() <= 1 {
-        return CliCommand.MemoryList { companion: "" }
+        return CliCommand.MemoryList { station: "" }
     }
     let sub: str = args[1]
     if sub == "list" {
-        let comp: str = if args.len() >= 3 { args[2].clone() } else { "" }
-        return CliCommand.MemoryList { companion: comp }
+        let st: str = if args.len() >= 3 { args[2].clone() } else { "" }
+        return CliCommand.MemoryList { station: st }
     }
     if sub == "set" || sub == "append" || sub == "remove" {
         if args.len() < 5 {
@@ -135,33 +140,45 @@ priv fn parse_memory_args(args: [str]) -> CliCommand fails { CliError } {
 }
 
 priv fn parse_timers_args(args: [str]) -> CliCommand fails { CliError } {
-    let usage: str = "Usage: lark timers [list [companion] | add <companion> <seconds> [label...] | cancel <companion> <id>]"
+    let usage: str = "Usage: lark timers [list [station] | add [station] <seconds> [label...] | cancel <id>]"
     if args.len() <= 1 {
-        return CliCommand.TimersList { companion: "" }
+        return CliCommand.TimersList { station: "" }
     }
     let sub: str = args[1]
     if sub == "list" {
-        let comp: str = if args.len() >= 3 { args[2].clone() } else { "" }
-        return CliCommand.TimersList { companion: comp }
+        let st: str = if args.len() >= 3 { args[2].clone() } else { "" }
+        return CliCommand.TimersList { station: st }
     }
     if sub == "add" {
+        if args.len() < 3 {
+            fail CliError.Usage { msg: usage }
+        }
+        // Allow `lark timers add <seconds> [label...]` or `lark timers add <station> <seconds> [label...]`.
+        let parsed_secs: Option<u64> = try std.num.parse_u64(args[2])
+        if parsed_secs is .Some(secs) {
+            if secs == 0 {
+                fail CliError.Usage { msg: "seconds must be greater than 0" }
+            }
+            let label: str = if args.len() >= 4 { join_args(args, 3) } else { "" }
+            return CliCommand.TimersAdd { station: "", seconds: secs, label }
+        }
         if args.len() < 4 {
             fail CliError.Usage { msg: usage }
         }
-        let companion: str = args[2].clone()
+        let station: str = args[2].clone()
         let seconds: u64 = parse_u64_arg(args[3], "seconds")?
         if seconds == 0 {
             fail CliError.Usage { msg: "seconds must be greater than 0" }
         }
         let label: str = if args.len() >= 5 { join_args(args, 4) } else { "" }
-        return CliCommand.TimersAdd { companion, seconds, label }
+        return CliCommand.TimersAdd { station, seconds, label }
     }
     if sub == "cancel" || sub == "rm" {
         if args.len() == 3 {
-            return CliCommand.TimersCancel { companion: "", id: args[2].clone() }
+            return CliCommand.TimersCancel { id: args[2].clone() }
         }
         if args.len() == 4 {
-            return CliCommand.TimersCancel { companion: args[2].clone(), id: args[3].clone() }
+            return CliCommand.TimersCancel { id: args[3].clone() }
         }
         fail CliError.Usage { msg: usage }
     }
@@ -198,7 +215,7 @@ priv fn parse_library_args(args: [str]) -> CliCommand fails { CliError } {
 }
 
 priv fn parse_terminals_args(args: [str]) -> CliCommand fails { CliError } {
-    let usage: str = "Usage: lark terminals [list | attach <terminal> <companion> | rm <terminal>]"
+    let usage: str = "Usage: lark terminals [list | attach <terminal> <station> | rm <terminal>]"
     if args.len() <= 1 {
         return CliCommand.TerminalsList
     }
@@ -207,7 +224,7 @@ priv fn parse_terminals_args(args: [str]) -> CliCommand fails { CliError } {
         return CliCommand.TerminalsList
     }
     if sub == "attach" && args.len() == 4 {
-        return CliCommand.TerminalsAttach { terminal: args[2].clone(), companion: args[3].clone() }
+        return CliCommand.TerminalsAttach { terminal: args[2].clone(), station: args[3].clone() }
     }
     if (sub == "rm" || sub == "remove" || sub == "delete") && args.len() == 3 {
         return CliCommand.TerminalsDelete { terminal: args[2].clone() }
@@ -227,8 +244,31 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
     if cmd == "status" {
         return CliCommand.Status
     }
-    if cmd == "companions" {
-        return CliCommand.Companions
+    if cmd == "stations" || cmd == "station" {
+        return CliCommand.Stations
+    }
+    if cmd == "rename" {
+        if args.len() < 3 {
+            fail CliError.Usage { msg: "Usage: lark rename <station> <name...>" }
+        }
+        let name: str = join_args(args, 2)
+        if name.is_empty() {
+            fail CliError.Usage { msg: "Usage: lark rename <station> <name...>" }
+        }
+        return CliCommand.Rename { station: args[1].clone(), name }
+    }
+    if cmd == "weather" {
+        if args.len() <= 1 {
+            return CliCommand.WeatherGet
+        }
+        let loc: str = join_args(args, 1)
+        if loc.is_empty() {
+            return CliCommand.WeatherGet
+        }
+        return CliCommand.WeatherSet { location: loc }
+    }
+    if cmd == "pair" {
+        return CliCommand.Pair
     }
     if cmd == "terminals" || cmd == "terminal" {
         return parse_terminals_args(args)?
@@ -238,23 +278,33 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
     }
     if cmd == "say" {
         if args.len() < 3 {
-            fail CliError.Usage { msg: "Usage: lark say <companion> <text...>" }
+            fail CliError.Usage { msg: "Usage: lark say <station> <text...>" }
         }
         let text: str = join_args(args, 2)
         if text.is_empty() {
-            fail CliError.Usage { msg: "Usage: lark say <companion> <text...>" }
+            fail CliError.Usage { msg: "Usage: lark say <station> <text...>" }
         }
-        return CliCommand.Say { companion: args[1].clone(), text }
+        return CliCommand.Say { station: args[1].clone(), text }
     }
     if cmd == "ask" {
-        if args.len() < 3 {
-            fail CliError.Usage { msg: "Usage: lark ask <companion> <text...>" }
+        if args.len() < 2 {
+            fail CliError.Usage { msg: "Usage: lark ask [--station <id>] <text...>" }
         }
-        let text: str = join_args(args, 2)
+        if args[1] == "--station" || args[1] == "-s" {
+            if args.len() < 4 {
+                fail CliError.Usage { msg: "Usage: lark ask [--station <id>] <text...>" }
+            }
+            let text: str = join_args(args, 3)
+            if text.is_empty() {
+                fail CliError.Usage { msg: "Usage: lark ask [--station <id>] <text...>" }
+            }
+            return CliCommand.Ask { station: args[2].clone(), text }
+        }
+        let text: str = join_args(args, 1)
         if text.is_empty() {
-            fail CliError.Usage { msg: "Usage: lark ask <companion> <text...>" }
+            fail CliError.Usage { msg: "Usage: lark ask [--station <id>] <text...>" }
         }
-        return CliCommand.Ask { companion: args[1].clone(), text }
+        return CliCommand.Ask { station: "", text }
     }
     if cmd == "intercom" {
         if args.len() < 3 {
@@ -266,7 +316,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
         }
         return CliCommand.Intercom { to: args[1].clone(), text }
     }
-    if cmd == "memory" || cmd == "memories" {
+    if cmd == "notes" || cmd == "note" || cmd == "memory" || cmd == "memories" {
         return parse_memory_args(args)?
     }
     if cmd == "timers" || cmd == "timer" {
@@ -277,15 +327,19 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
     }
     if cmd == "owner" {
         if args.len() < 3 {
-            fail CliError.Usage { msg: "Usage: lark owner <companion> <name>" }
+            fail CliError.Usage { msg: "Usage: lark owner <station> <name>" }
         }
-        return CliCommand.Owner { companion: args[1].clone(), name: join_args(args, 2) }
+        return CliCommand.Owner { station: args[1].clone(), name: join_args(args, 2) }
     }
     if cmd == "voice" {
-        if args.len() != 3 {
-            fail CliError.Usage { msg: "Usage: lark voice <companion> <voice>" }
+        if args.len() == 2 {
+            return CliCommand.HouseholdVoice { voice: args[1].clone() }
         }
-        return CliCommand.Voice { companion: args[1].clone(), voice: args[2].clone() }
+        if args.len() == 3 {
+            let v: str = if args[2] == "default" || args[2] == "clear" { "" } else { args[2].clone() }
+            return CliCommand.StationVoice { station: args[1].clone(), voice: v }
+        }
+        fail CliError.Usage { msg: "Usage: lark voice <voice> | lark voice <station> <voice|default>" }
     }
     if cmd == "volume" {
         if args.len() != 3 {
@@ -341,20 +395,23 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
 /// Returns the formatted CLI help text.
 pub fn help_text() -> str {
     let body: str = """
-    Lark operator CLI & interactive TUI (Blood)
+    Lark household instrument CLI & TUI (Blood)
 
     Usage:
-      lark status                                       Show server, models, library, companions, terminals
-      lark companions                                   List registered companions
-      lark terminals [list|attach <id> <comp>|rm <id>]  List, attach, or remove hardware terminals
-      lark say <companion> <text...>                    Speak text on a companion
-      lark ask <companion> <text...>                    Ask a companion a question
+      lark status                                       Show server, household, models, library, stations, terminals
+      lark stations                                     List registered stations
+      lark rename <station> <name...>                   Rename a room station
+      lark weather [location...]                        Show or update household weather location
+      lark pair                                         Print household Delta Chat pairing QR link
+      lark terminals [list|attach <id> <st>|rm <id>]    List, attach, or remove hardware terminals
+      lark say <station> <text...>                      Speak text on a station
+      lark ask [--station <id>] <text...>               Ask the household assistant a question
       lark intercom <to|all> <text...>                  Announce to a room or all rooms
-      lark memory [list|set|append|remove|delete ...]   Inspect or edit shared/personal memories
+      lark notes [list|set|append|remove|delete ...]    Inspect or edit shared household notes
       lark timers [list|add|cancel ...]                 Inspect, add, or cancel timers
       lark models [get|set|reset ...]                   Inspect or update LLM model roles
-      lark owner <companion> <name>                     Set companion's primary owner name
-      lark voice <companion> <voice>                    Set companion's TTS voice
+      lark owner <station> <name>                       Set station's primary user name
+      lark voice <voice> | <station> <voice|default>    Set household voice or per-station override
       lark volume <terminal> <0-100>                    Set hardware terminal volume
       lark library search [--source S] [--limit N] Q    Search offline library packs
       lark ota inspect <firmware.bin>                   Read ESP-IDF firmware version header
@@ -370,27 +427,43 @@ pub fn help_text() -> str {
 
 // ---- Output formatting ----------------------------------------------------
 
-priv fn format_companion_line(c: CompanionInfo) -> str {
-    let out: str = "${c.id}\t${c.name}"
-    if !c.owner_name.is_empty() {
-        out.push("\towner=${c.owner_name}")
+priv fn format_station_line(s: StationInfo) -> str {
+    let out: str = "${s.id}\t${s.name}"
+    if !s.owner_name.is_empty() {
+        out.push("\towner=${s.owner_name}")
     }
-    out.push("\tonline=${c.online}\tdormant=${c.dormant}")
-    if c.dc_account_id != 0 {
-        out.push("\tdc=${c.dc_account_id}")
+    let eff_voice: str = if !s.effective_voice.is_empty() { s.effective_voice } else { s.voice }
+    if !eff_voice.is_empty() {
+        out.push("\tvoice=$eff_voice")
+    }
+    out.push("\tonline=${s.online}\tstate=${s.live_state}")
+    if !s.terminal_id.is_empty() {
+        out.push("\tterm=${s.terminal_id}")
     }
     out
 }
 
 priv fn format_terminal_line(t: TerminalInfo) -> str {
-    "${t.id}\tcompanion=${t.companion_id}\tonline=${t.online}\tip=${t.ip}\tfw=${t.firmware}"
+    "${t.id}\tstation=${t.station_id}\tonline=${t.online}\tip=${t.ip}\tfw=${t.firmware}"
 }
 
-/// Formats a `StatusSummary` matching `brain/src/cli.ts`'s `lark status` output.
+/// Formats a `StatusSummary` for `lark status`.
 pub fn format_status(summary: StatusSummary) -> str {
     let out: str = ""
     let h: HealthInfo = summary.health
     out.push("Server: ok=${h.ok} opencode=${h.opencode} stt=${h.stt} tts=${h.tts} deltachat=${h.deltachat}\n")
+    let hh: HouseholdInfo = summary.household
+    out.push("Household: voice=${hh.voice}")
+    if !hh.weather_location.is_empty() {
+        out.push(" weather=${hh.weather_location}")
+        if !hh.weather_line.is_empty() {
+            out.push(" (${hh.weather_line})")
+        }
+    }
+    if !hh.dc_address.is_empty() {
+        out.push(" dc=${hh.dc_address}")
+    }
+    out.push("\n")
     if !h.models.is_empty() {
         out.push("Models:")
         for i in 0u64..h.models.len() {
@@ -407,9 +480,9 @@ pub fn format_status(summary: StatusSummary) -> str {
         }
         out.push("\n")
     }
-    out.push("Companions (${summary.companions.len()}):\n")
-    for i in 0u64..summary.companions.len() {
-        out.push(format_companion_line(summary.companions[i]))
+    out.push("Stations (${summary.stations.len()}):\n")
+    for i in 0u64..summary.stations.len() {
+        out.push(format_station_line(summary.stations[i]))
         out.push("\n")
     }
     out.push("Terminals (${summary.terminals.len()}):\n")
@@ -445,13 +518,36 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
             let summary: StatusSummary = client.get_status()?
             write_stdout(format_status(summary))?
         },
-        CliCommand.Companions => {
-            let list: Vec<CompanionInfo> = client.list_companions()?
+        CliCommand.Stations => {
+            let list: Vec<StationInfo> = client.list_stations()?
             let out: str = ""
             for i in 0u64..list.len() {
-                out.push(format_companion_line(list[i]))
+                out.push(format_station_line(list[i]))
                 out.push("\n")
             }
+            write_stdout(out)?
+        },
+        CliCommand.Rename { station, name } => {
+            let updated: StationInfo = client.rename_station(station, name)?
+            write_stdout("Renamed ${updated.id} -> ${updated.name}\n")?
+        },
+        CliCommand.WeatherGet => {
+            let hh: HouseholdInfo = client.get_household()?
+            let wx: str = if hh.weather_line.is_empty() { "unavailable" } else { hh.weather_line }
+            write_stdout("${hh.weather_location}: $wx (${hh.weather_lat}, ${hh.weather_lon})\n")?
+        },
+        CliCommand.WeatherSet { location } => {
+            let hh: HouseholdInfo = client.set_household(.None, .Some(location.clone()))?
+            let wx: str = if hh.weather_line.is_empty() { "pending" } else { hh.weather_line }
+            write_stdout("Weather location set to ${hh.weather_location} (${hh.weather_lat}, ${hh.weather_lon}): $wx\n")?
+        },
+        CliCommand.Pair => {
+            let p: PairInfo = client.get_pair_qr()?
+            let out: str = ""
+            if !p.address.is_empty() {
+                out.push("Address: ${p.address}\n")
+            }
+            out.push("QR: ${p.qr}\n")
             write_stdout(out)?
         },
         CliCommand.TerminalsList => {
@@ -463,20 +559,20 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
             }
             write_stdout(out)?
         },
-        CliCommand.TerminalsAttach { terminal, companion } => {
-            let updated: TerminalInfo = client.attach_terminal(terminal, companion)?
-            write_stdout("Attached ${updated.id} -> ${updated.companion_id}\n")?
+        CliCommand.TerminalsAttach { terminal, station } => {
+            let updated: TerminalInfo = client.attach_terminal(terminal, station)?
+            write_stdout("Attached ${updated.id} -> ${updated.station_id}\n")?
         },
         CliCommand.TerminalsDelete { terminal } => {
             let ack: ActionAck = client.delete_terminal(terminal)?
             write_stdout("${ack.message}\n")?
         },
-        CliCommand.Say { companion, text } => {
-            let ack: ActionAck = client.say(companion, text)?
+        CliCommand.Say { station, text } => {
+            let ack: ActionAck = client.say(station, text)?
             write_stdout("${ack.message}\n")?
         },
-        CliCommand.Ask { companion, text } => {
-            let res: AskResult = client.ask(companion, text)?
+        CliCommand.Ask { station, text } => {
+            let res: AskResult = client.ask(station, text)?
             write_stdout("${res.reply}\n")?
         },
         CliCommand.Intercom { to, text } => {
@@ -484,8 +580,8 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
             let plural: str = if res.count == 1 { "device" } else { "devices" }
             write_stdout("Intercom sent to ${res.target_label} (${res.count} $plural)\n")?
         },
-        CliCommand.MemoryList { companion } => {
-            let items: Vec<MemoryItem> = client.list_memories(companion)?
+        CliCommand.MemoryList { station } => {
+            let items: Vec<MemoryItem> = client.list_memories(station)?
             let out: str = ""
             for i in 0u64..items.len() {
                 let m: MemoryItem = items[i]
@@ -502,21 +598,21 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
             let ack: ActionAck = client.delete_memory(scope, key)?
             write_stdout("${ack.message}\n")?
         },
-        CliCommand.TimersList { companion } => {
-            let items: Vec<TimerItem> = client.list_timers(companion)?
+        CliCommand.TimersList { station } => {
+            let items: Vec<TimerItem> = client.list_timers(station)?
             let out: str = ""
             for i in 0u64..items.len() {
                 let t: TimerItem = items[i]
-                out.push("${t.id}\t${t.companion_id}\t${t.label}\t${t.fire_at}\n")
+                out.push("${t.id}\t${t.station_id}\t${t.label}\t${t.fire_at}\n")
             }
             write_stdout(out)?
         },
-        CliCommand.TimersAdd { companion, seconds, label } => {
-            let created: TimerItem = client.add_timer(companion, seconds, label)?
-            write_stdout("Added timer ${created.id} (${created.companion_id}) ${created.label}\n")?
+        CliCommand.TimersAdd { station, seconds, label } => {
+            let created: TimerItem = client.add_timer(station, seconds, label)?
+            write_stdout("Added timer ${created.id} (${created.station_id}) ${created.label}\n")?
         },
-        CliCommand.TimersCancel { companion, id } => {
-            let ack: ActionAck = client.cancel_timer(companion, id)?
+        CliCommand.TimersCancel { id } => {
+            let ack: ActionAck = client.cancel_timer(id)?
             write_stdout("${ack.message}\n")?
         },
         CliCommand.ModelsGet => {
@@ -531,13 +627,18 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
                 write_stdout("Note: primary and fallback apply immediately; restart lark.service for deep subagent changes.\n")?
             }
         },
-        CliCommand.Owner { companion, name } => {
-            let updated: CompanionInfo = client.set_owner(companion, name)?
+        CliCommand.Owner { station, name } => {
+            let updated: StationInfo = client.set_owner(station, name)?
             write_stdout("Updated ${updated.id} (${updated.name}) owner=${updated.owner_name}\n")?
         },
-        CliCommand.Voice { companion, voice } => {
-            let updated: CompanionInfo = client.set_voice(companion, voice)?
-            write_stdout("Updated ${updated.id} (${updated.name}) voice=${updated.voice}\n")?
+        CliCommand.HouseholdVoice { voice } => {
+            let hh: HouseholdInfo = client.set_household(.Some(voice.clone()), .None)?
+            write_stdout("Updated household default voice=${hh.voice}\n")?
+        },
+        CliCommand.StationVoice { station, voice } => {
+            let updated: StationInfo = client.set_station_voice(station, voice)?
+            let eff: str = if !updated.effective_voice.is_empty() { updated.effective_voice } else { updated.voice }
+            write_stdout("Updated ${updated.id} (${updated.name}) voice=$eff\n")?
         },
         CliCommand.Volume { terminal, level } => {
             let updated: TerminalInfo = client.set_volume(terminal, level)?

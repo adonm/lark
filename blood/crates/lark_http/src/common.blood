@@ -18,7 +18,7 @@ pub const JSON_BODY_LIMIT: u64 = 1_048_576u64
 /// Maximum UTF-8 encoded JSON byte size for a single memory entry (16 KiB).
 pub const MEMORY_MAX_BYTES: u64 = 16_384u64
 
-/// Default Phonon TTS voice name when a companion has no explicit voice stored.
+/// Default Phonon TTS voice name when neither station nor household specifies one.
 pub const DEFAULT_VOICE_NAME: str = "juniper"
 
 /// Configuration for `HttpServer` and route handlers.
@@ -74,7 +74,7 @@ pub enum HttpResponse {
         body: Vec<u8> = [],
     },
     Sse {
-        companion_id: str,
+        scope_id: str,
         raw_token: str,
     },
 }
@@ -189,9 +189,9 @@ pub fn HttpResponse.from_error(err: HttpError) -> HttpResponse {
 }
 
 /// Creates a live SSE stream response for `/remote/events`.
-pub fn HttpResponse.sse(companion_id: str, raw_token: str) -> HttpResponse {
+pub fn HttpResponse.sse(scope_id: str, raw_token: str) -> HttpResponse {
     HttpResponse.Sse {
-        companion_id: companion_id.clone(),
+        scope_id: scope_id.clone(),
         raw_token: raw_token.clone(),
     }
 }
@@ -457,26 +457,26 @@ priv fn is_ascii_alnum(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
-/// Validates and lowercases a companion ID (`^[a-z0-9][a-z0-9_-]{0,63}$`).
-pub fn validate_companion_id(raw: str) -> str fails { HttpError } {
+/// Validates and lowercases a station ID (`^[a-z0-9][a-z0-9_-]{0,63}$`).
+pub fn validate_station_id(raw: str) -> str fails { HttpError } {
     let n = raw.len()
     if n == 0u64 || n > 64u64 {
-        fail http_error(400u16, "Invalid companion ID")
+        fail http_error(400u16, "Invalid station ID")
     }
     if !is_ascii_alnum(raw.byte(0u64)) {
-        fail http_error(400u16, "Invalid companion ID")
+        fail http_error(400u16, "Invalid station ID")
     }
     for i in 1u64..n {
         let b = raw.byte(i)
         if !is_ascii_alnum(b) && b != '_' && b != '-' {
-            fail http_error(400u16, "Invalid companion ID")
+            fail http_error(400u16, "Invalid station ID")
         }
     }
     std.text.ascii_lower_str(raw)
 }
 
-/// Slugifies a human companion name into a safe lowercase ID (max 48 chars).
-pub fn slugify_companion_name(name: str, now_ms: i64) -> str {
+/// Slugifies a human room/station name into a safe lowercase ID (max 48 chars).
+pub fn slugify_station_name(name: str, now_ms: i64) -> str {
     let out = std.bytes.Bytes.with_capacity(48u64)
     let prev_dash = false
     for i in 0u64..name.len() {
@@ -496,22 +496,26 @@ pub fn slugify_companion_name(name: str, now_ms: i64) -> str {
     let s = out.to_str() ?? ""
     if s.is_empty() {
         let ts = if now_ms < 0i64 { 0u64 } else { now_ms.to_u64() }
-        "companion-${ts}"
+        "station-${ts}"
     } else {
         s
     }
 }
 
-/// Normalizes a memory scope string (`shared`/`family`/`household` -> `"shared"`,
-/// `companion`/`mine` -> `"companion:<companion_id>"`).
-pub fn normalize_memory_scope(raw: str, companion_id: str) -> str {
+/// Normalizes a memory scope string (`""`/`shared`/`family`/`household` -> `"shared"`,
+/// `station`/`room`/`mine` -> `"station:<station_id>"` if provided else `"shared"`).
+pub fn normalize_memory_scope(raw: str, station_id: str) -> str {
     let trimmed = raw.trim()
     let low = std.text.ascii_lower_str(trimmed)
-    if low == "shared" || low == "family" || low == "household" {
+    if low.is_empty() || low == "shared" || low == "family" || low == "household" {
         return "shared"
     }
-    if low == "companion" || low == "mine" {
-        return "companion:${std.text.ascii_lower_str(companion_id)}"
+    if low == "station" || low == "room" || low == "mine" {
+        let sid = std.text.ascii_lower_str(station_id.trim())
+        if sid.is_empty() || sid == lark_db.HOUSEHOLD_SCOPE {
+            return "shared"
+        }
+        return "station:${sid}"
     }
     trimmed
 }
@@ -547,7 +551,7 @@ pub fn write_memory_row_json(mut w: std.json.Writer, row: lark_db.MemoryRow) {
 pub fn write_timer_state_json(mut w: std.json.Writer, st: lark_core.TimerState) {
     w.begin_object()
     w.field_str("id", st.id)
-    w.field_str("companion_id", st.companion_id)
+    w.field_str("station_id", st.station_id)
     w.field_str("label", st.label)
     w.field_str("say", st.say)
     w.field("notes", st.notes)
@@ -716,13 +720,12 @@ pub fn write_library_overview_json(mut w: std.json.Writer, dir: str) needs { std
     w.end_object()
 }
 
-/// Builds a `lark_core.RemoteSnapshot` for `companion_id`, filling `models` from `Router.get_models`
-/// when no live `Brain` is attached (matching `http_remote.ts`).
+/// Builds the household `lark_core.RemoteSnapshot`, filling `models` from `Router.get_models`
+/// when no live `Brain` is attached.
 pub fn build_remote_snapshot(
     router: lark_core.Router,
-    companion_id: str,
 ) -> lark_core.RemoteSnapshot needs { std.sys.Fs, std.sys.Clock } {
-    let snap = router.snapshot(companion_id)
+    let snap = router.snapshot()
     if snap.models.is_none() {
         if (try router.get_models()) is .Ok(mv) {
             snap.models = .Some(lark_core.RemoteModelsSnapshot {
@@ -734,18 +737,6 @@ pub fn build_remote_snapshot(
         }
     }
     snap
-}
-
-/// Fails with HTTP `409 Conflict` if `companion_id` is currently in an active voice turn.
-pub fn assert_companion_idle(
-    router: lark_core.Router,
-    companion_id: str,
-) needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
-    let snap = router.snapshot(companion_id)
-    let st = snap.companion.live_state
-    if st == "recording" || st == "thinking" || st == "speaking" {
-        fail http_error(409u16, "The companion is busy; try again when the turn ends")
-    }
 }
 
 // ---- HTTP Byte-Range parser & file serving ----------------------------------

@@ -1,4 +1,4 @@
-/// Native OpenCode-style interactive TUI dashboard for Lark (`lark tui`), built with `pkg/tui`.
+/// Native interactive TUI dashboard for Lark (`lark tui`), built with `pkg/tui`.
 ///
 /// The state model (`TuiState`), key dispatcher (`handle_tui_key`), and declarative view builder
 /// (`render_tui_view`) are completely pure and decoupled from terminal I/O so they can be
@@ -25,7 +25,7 @@ pub enum TuiFocus {
 @derive(Copy, Eq, Show)
 pub enum TuiMsg {
     SelectTab(u64),
-    SelectCompanion(u64),
+    SelectStation(u64),
     SendPrompt,
     Refresh,
     Quit,
@@ -45,8 +45,8 @@ pub struct ChatLine {
 pub enum TuiCommand {
     None,
     Refresh,
-    Say { companion: str, text: str },
-    Ask { companion: str, text: str },
+    Say { station: str, text: str },
+    Ask { station: str, text: str },
     Intercom { to: str, text: str },
     PutMemory { scope: str, key: str, value: str, op: str },
 }
@@ -62,15 +62,16 @@ pub struct TuiKeyOutcome {
 pub struct TuiState {
     pub server_url: str,
     pub health: HealthInfo,
+    pub household: HouseholdInfo,
     pub models: ModelsInfo,
-    pub companions: Vec<CompanionInfo>,
+    pub stations: Vec<StationInfo>,
     pub terminals: Vec<TerminalInfo>,
     pub memories: Vec<MemoryItem>,
     pub timers: Vec<TimerItem>,
     pub chat_log: Vec<ChatLine>,
     pub active_tab: TuiTab,
     pub focus: TuiFocus,
-    pub selected_companion: u64,
+    pub selected_station: u64,
     pub selected_memory: u64,
     pub selected_timer: u64,
     pub memory_filter: str,
@@ -87,22 +88,23 @@ pub fn TuiState.new(server_url: str) -> TuiState {
         ChatLine {
             sender: "system",
             target: "all",
-            text: "Welcome to Lark TUI. Press i or / to type (/say, /ask, /intercom all <msg>, /mem shared <key> <val>).",
+            text: "Lark Instrument TUI. Press i or / to type (/say, /ask, /intercom all <msg>, /mem shared <key> <val>).",
             kind: "system",
         },
     ]
     TuiState {
         server_url: server_url.clone(),
         health: HealthInfo {},
+        household: HouseholdInfo {},
         models: ModelsInfo {},
-        companions: [],
+        stations: [],
         terminals: [],
         memories: [],
         timers: [],
         chat_log: log,
         active_tab: TuiTab.Chat,
         focus: TuiFocus.Sidebar,
-        selected_companion: 0,
+        selected_station: 0,
         selected_memory: 0,
         selected_timer: 0,
         memory_filter: "",
@@ -141,20 +143,20 @@ pub fn TuiTab.prev(tab: TuiTab) -> TuiTab {
     }
 }
 
-/// ID of the currently selected companion, or `""` when no companions exist.
-pub fn TuiState.selected_companion_id(s: TuiState) -> str {
-    if s.selected_companion < s.companions.len() {
-        s.companions[s.selected_companion].id.clone()
+/// ID of the currently selected station, or `""` when no stations exist.
+pub fn TuiState.selected_station_id(s: TuiState) -> str {
+    if s.selected_station < s.stations.len() {
+        s.stations[s.selected_station].id.clone()
     } else {
         ""
     }
 }
 
-/// Display name of the currently selected companion, or `"all"` when none exist.
-pub fn TuiState.selected_companion_name(s: TuiState) -> str {
-    if s.selected_companion < s.companions.len() {
-        let name: str = s.companions[s.selected_companion].name
-        if !name.is_empty() { name.clone() } else { s.companions[s.selected_companion].id.clone() }
+/// Display name of the currently selected station, or `"all"` when none exist.
+pub fn TuiState.selected_station_name(s: TuiState) -> str {
+    if s.selected_station < s.stations.len() {
+        let name: str = s.stations[s.selected_station].name
+        if !name.is_empty() { name.clone() } else { s.stations[s.selected_station].id.clone() }
     } else {
         "all"
     }
@@ -162,17 +164,18 @@ pub fn TuiState.selected_companion_name(s: TuiState) -> str {
 
 /// Applies a fetched `StatusSummary` snapshot into `s`, clamping selection bounds cleanly.
 pub fn TuiState.apply_status(mut s: TuiState, move summary: StatusSummary) {
-    let StatusSummary { health, companions, terminals, library: _, models } = move summary
+    let StatusSummary { health, household, stations, terminals, library: _, models } = move summary
     s.health = health
-    s.companions = companions
+    s.household = household
+    s.stations = stations
     s.terminals = terminals
     if models is .Some(m) {
         s.models = m
     }
-    if s.companions.is_empty() {
-        s.selected_companion = 0
-    } else if s.selected_companion >= s.companions.len() {
-        s.selected_companion = s.companions.len() - 1
+    if s.stations.is_empty() {
+        s.selected_station = 0
+    } else if s.selected_station >= s.stations.len() {
+        s.selected_station = s.stations.len() - 1
     }
     s.connected = s.health.ok
     s.last_error = ""
@@ -231,14 +234,14 @@ priv fn submit_prompt(mut state: TuiState) -> TuiKeyOutcome {
     if raw.is_empty() {
         return TuiKeyOutcome { action: tui.Action.Redraw, command: TuiCommand.None }
     }
-    let comp_id: str = state.selected_companion_id()
-    let comp_label: str = state.selected_companion_name()
+    let st_id: str = state.selected_station_id()
+    let st_label: str = state.selected_station_name()
 
     if raw.starts_with("/intercom ") {
         let rest: str = raw[10..].trim()
         let (to, msg): (str, str) = split_first_word(rest)
         if to.is_empty() || msg.is_empty() {
-            state.last_error = "Usage: /intercom <target|all> <message>"
+            state.last_error = "Usage: /intercom <station|all> <message>"
             return TuiKeyOutcome { action: tui.Action.Redraw, command: TuiCommand.None }
         }
         state.last_error = ""
@@ -253,26 +256,27 @@ priv fn submit_prompt(mut state: TuiState) -> TuiKeyOutcome {
             state.last_error = "Usage: /say <message>"
             return TuiKeyOutcome { action: tui.Action.Redraw, command: TuiCommand.None }
         }
-        let target: str = if comp_id.is_empty() { "all" } else { comp_id.clone() }
+        let target: str = if st_id.is_empty() { "all" } else { st_id.clone() }
         state.last_error = ""
-        state.status_notice = "Saying to $comp_label..."
-        state.push_chat(ChatLine { sender: "you", target: comp_label.clone(), text: msg.clone(), kind: "say" })
-        if comp_id.is_empty() {
+        state.status_notice = "Saying to $st_label..."
+        state.push_chat(ChatLine { sender: "you", target: st_label.clone(), text: msg.clone(), kind: "say" })
+        if st_id.is_empty() {
             return TuiKeyOutcome { action: tui.Action.Redraw, command: TuiCommand.Intercom { to: "all", text: msg } }
         }
-        return TuiKeyOutcome { action: tui.Action.Redraw, command: TuiCommand.Say { companion: target, text: msg } }
+        return TuiKeyOutcome { action: tui.Action.Redraw, command: TuiCommand.Say { station: target, text: msg } }
     }
 
     if raw.starts_with("/ask ") {
         let msg: str = raw[5..].trim()
-        if msg.is_empty() || comp_id.is_empty() {
-            state.last_error = "Select a companion and enter: /ask <question>"
+        if msg.is_empty() {
+            state.last_error = "Usage: /ask <question>"
             return TuiKeyOutcome { action: tui.Action.Redraw, command: TuiCommand.None }
         }
+        let target_label: str = if st_id.is_empty() { "household" } else { st_label.clone() }
         state.last_error = ""
-        state.status_notice = "Asking $comp_label..."
-        state.push_chat(ChatLine { sender: "you", target: comp_label.clone(), text: msg.clone(), kind: "ask" })
-        return TuiKeyOutcome { action: tui.Action.Redraw, command: TuiCommand.Ask { companion: comp_id, text: msg } }
+        state.status_notice = "Asking Lark ($target_label)..."
+        state.push_chat(ChatLine { sender: "you", target: target_label, text: msg.clone(), kind: "ask" })
+        return TuiKeyOutcome { action: tui.Action.Redraw, command: TuiCommand.Ask { station: st_id, text: msg } }
     }
 
     if raw.starts_with("/mem ") {
@@ -280,7 +284,7 @@ priv fn submit_prompt(mut state: TuiState) -> TuiKeyOutcome {
         let (scope, tail): (str, str) = split_first_word(rest)
         let (key, val): (str, str) = split_first_word(tail)
         if scope.is_empty() || key.is_empty() || val.is_empty() {
-            state.last_error = "Usage: /mem <shared|companion:id> <key> <value>"
+            state.last_error = "Usage: /mem <shared|station:id> <key> <value>"
             return TuiKeyOutcome { action: tui.Action.Redraw, command: TuiCommand.None }
         }
         state.last_error = ""
@@ -296,9 +300,9 @@ priv fn submit_prompt(mut state: TuiState) -> TuiKeyOutcome {
         state.memory_filter = q
         state.last_error = ""
         state.status_notice = if state.memory_filter.is_empty() {
-            "Cleared memory filter"
+            "Cleared note filter"
         } else {
-            "Filtered memories by '${state.memory_filter}'"
+            "Filtered notes by '${state.memory_filter}'"
         }
         return TuiKeyOutcome { action: tui.Action.Redraw, command: TuiCommand.None }
     }
@@ -313,14 +317,14 @@ priv fn submit_prompt(mut state: TuiState) -> TuiKeyOutcome {
         },
         _ => {
             state.last_error = ""
-            if comp_id.is_empty() {
+            if st_id.is_empty() {
                 state.status_notice = "Broadcasting to all rooms..."
                 state.push_chat(ChatLine { sender: "you", target: "all", text: raw.clone(), kind: "intercom" })
                 TuiKeyOutcome { action: tui.Action.Redraw, command: TuiCommand.Intercom { to: "all", text: raw } }
             } else {
-                state.status_notice = "Saying to $comp_label..."
-                state.push_chat(ChatLine { sender: "you", target: comp_label.clone(), text: raw.clone(), kind: "say" })
-                TuiKeyOutcome { action: tui.Action.Redraw, command: TuiCommand.Say { companion: comp_id, text: raw } }
+                state.status_notice = "Saying to $st_label..."
+                state.push_chat(ChatLine { sender: "you", target: st_label.clone(), text: raw.clone(), kind: "say" })
+                TuiKeyOutcome { action: tui.Action.Redraw, command: TuiCommand.Say { station: st_id, text: raw } }
             }
         },
     }
@@ -349,12 +353,12 @@ priv fn move_selection(mut state: TuiState, down: bool) {
         }
         return
     }
-    let n: u64 = state.companions.len()
+    let n: u64 = state.stations.len()
     if n == 0 { return }
     if down {
-        if state.selected_companion + 1 < n { state.selected_companion += 1 }
+        if state.selected_station + 1 < n { state.selected_station += 1 }
     } else {
-        if state.selected_companion > 0 { state.selected_companion -= 1 }
+        if state.selected_station > 0 { state.selected_station -= 1 }
     }
 }
 
@@ -509,7 +513,7 @@ priv fn render_sidebar(state: TuiState, mut v: tui.View<TuiMsg>) {
     tui.kit.panel(
         mut v,
         "sidebar",
-        "Companions & Devices",
+        "Stations & Devices",
         width: .fixed(34),
         height: .Fill,
         border: .Rounded,
@@ -517,32 +521,32 @@ priv fn render_sidebar(state: TuiState, mut v: tui.View<TuiMsg>) {
         padding: .x(1),
         gap: 1,
     ) { v =>
-        if state.companions.is_empty() {
-            v.text("No companions registered.", foreground: th.quiet.foreground)
+        if state.stations.is_empty() {
+            v.text("No stations registered.", foreground: th.quiet.foreground)
             v.text("Press r to refresh.", foreground: th.faint.foreground)
         } else {
-            for i in 0u64..state.companions.len() {
-                let c: CompanionInfo = state.companions[i]
-                let selected: bool = i == state.selected_companion
+            for i in 0u64..state.stations.len() {
+                let s: StationInfo = state.stations[i]
+                let selected: bool = i == state.selected_station
                 let bg: tui.Color = if selected { th.selected } else { tui.Color {} }
                 v.indexed(i) { v =>
-                    v.col_keyed("comp", width: .Fill, background: bg, padding: .x(1)) { v =>
+                    v.col_keyed("st", width: .Fill, background: bg, padding: .x(1)) { v =>
                         v.row(width: .Fill, gap: 1) { v =>
-                            let dot: str = if c.online { "●" } else { "○" }
-                            let dot_fg: tui.Color = if c.online { th.ok.foreground } else { th.faint.foreground }
-                            v.text(dot, foreground: dot_fg, bold: c.online)
-                            let title: str = if !c.name.is_empty() { c.name } else { c.id }
+                            let dot: str = if s.online { "●" } else { "○" }
+                            let dot_fg: tui.Color = if s.online { th.ok.foreground } else { th.faint.foreground }
+                            v.text(dot, foreground: dot_fg, bold: s.online)
+                            let title: str = if !s.name.is_empty() { s.name } else { s.id }
                             v.text_untrusted(title, foreground: th.text.foreground, bold: selected)
                             v.spacer(.Fill, .fixed(1))
-                            let state_fg: tui.Color = if c.online { th.accent.foreground } else { th.quiet.foreground }
-                            v.text_untrusted(c.live_state, foreground: state_fg)
+                            let state_fg: tui.Color = if s.online { th.accent.foreground } else { th.quiet.foreground }
+                            v.text_untrusted(s.live_state, foreground: state_fg)
                         }
-                        if !c.owner_name.is_empty() {
-                            v.text_untrusted("  owner: ${c.owner_name}", foreground: th.quiet.foreground)
+                        if !s.owner_name.is_empty() {
+                            v.text_untrusted("  user: ${s.owner_name}", foreground: th.quiet.foreground)
                         }
                         for ti in 0u64..state.terminals.len() {
                             let t: TerminalInfo = state.terminals[ti]
-                            if t.companion_id == c.id {
+                            if t.station_id == s.id {
                                 let dev: str = if !t.board.is_empty() { t.board } else { t.id }
                                 let vol_str: str = if t.volume > 0 { " vol:${t.volume}%" } else { "" }
                                 let tfg: tui.Color = if t.online { th.quiet.foreground } else { th.faint.foreground }
@@ -554,14 +558,14 @@ priv fn render_sidebar(state: TuiState, mut v: tui.View<TuiMsg>) {
                             }
                         }
                     }
-                    v.on_click(TuiMsg.SelectCompanion(i))
+                    v.on_click(TuiMsg.SelectStation(i))
                 }
             }
         }
         // Also surface unattached terminals if any exist.
         let unattached: u64 = 0
         for ti in 0u64..state.terminals.len() {
-            if state.terminals[ti].companion_id.is_empty() {
+            if state.terminals[ti].station_id.is_empty() {
                 unattached += 1
             }
         }
@@ -570,7 +574,7 @@ priv fn render_sidebar(state: TuiState, mut v: tui.View<TuiMsg>) {
             v.text("Unattached ($unattached)", foreground: th.quiet.foreground, bold: true)
             for ti in 0u64..state.terminals.len() {
                 let t: TerminalInfo = state.terminals[ti]
-                if t.companion_id.is_empty() {
+                if t.station_id.is_empty() {
                     v.text_untrusted("  ${t.id} ${t.ip}", foreground: th.faint.foreground)
                 }
             }
@@ -580,8 +584,8 @@ priv fn render_sidebar(state: TuiState, mut v: tui.View<TuiMsg>) {
 
 priv fn render_chat_tab(mut state: TuiState, mut v: tui.View<TuiMsg>) {
     let th: tui.Theme = v.theme()
-    let target_name: str = state.selected_companion_name()
-    let target_id: str = state.selected_companion_id()
+    let target_name: str = state.selected_station_name()
+    let target_id: str = state.selected_station_id()
     let target_line: str = if target_id.is_empty() {
         "Target: all rooms (broadcast)"
     } else {
@@ -632,18 +636,17 @@ priv fn render_chat_tab(mut state: TuiState, mut v: tui.View<TuiMsg>) {
 
 priv fn render_memory_tab(mut state: TuiState, mut v: tui.View<TuiMsg>) {
     let th: tui.Theme = v.theme()
-    let comp_id: str = state.selected_companion_id()
+    let st_id: str = state.selected_station_id()
     let filter_label: str = if state.memory_filter.is_empty() {
-        "Family Board & Personal Memory  ·  /mem shared <key> <val>  ·  /filter <q>"
+        "Shared Household Notes  ·  /mem shared <key> <val>  ·  /filter <q>"
     } else {
-        "Family Board & Memory (filter: '${state.memory_filter}')"
+        "Shared Household Notes (filter: '${state.memory_filter}')"
     }
     v.text_untrusted(filter_label, foreground: th.accent.foreground, bold: true)
     v.divider(foreground: th.border, border: .Single)
     v.col_keyed("mem_list", width: .Fill, height: .Fill, gap: 1) { v =>
-        // Shared Family Board section
         tui.kit.card(mut v, "shared_board", width: .Fill, gap: 0) { v =>
-            v.text("Shared Family Board", foreground: th.title.foreground, bold: true)
+            v.text("Shared Household Notes", foreground: th.title.foreground, bold: true)
             let shared_shown: u64 = 0
             for i in 0u64..state.memories.len() {
                 let m: MemoryItem = state.memories[i]
@@ -654,30 +657,29 @@ priv fn render_memory_tab(mut state: TuiState, mut v: tui.View<TuiMsg>) {
                 }
             }
             if shared_shown == 0 {
-                v.text("  (no shared memories matching filter)", foreground: th.faint.foreground)
+                v.text("  (no shared notes matching filter)", foreground: th.faint.foreground)
             }
         }
-        // Personal companion memory section
-        let personal_scope: str = if comp_id.is_empty() { "" } else { "companion:$comp_id" }
-        let personal_title: str = if comp_id.is_empty() {
-            "Personal Memories"
+        let st_scope: str = if st_id.is_empty() { "" } else { "station:$st_id" }
+        let st_title: str = if st_id.is_empty() {
+            "Station Notes"
         } else {
-            "Personal Memories (${state.selected_companion_name()})"
+            "Station Notes (${state.selected_station_name()})"
         }
-        tui.kit.card(mut v, "personal_board", width: .Fill, gap: 0) { v =>
-            v.text_untrusted(personal_title, foreground: th.title.foreground, bold: true)
-            let personal_shown: u64 = 0
+        tui.kit.card(mut v, "station_board", width: .Fill, gap: 0) { v =>
+            v.text_untrusted(st_title, foreground: th.title.foreground, bold: true)
+            let st_shown: u64 = 0
             for i in 0u64..state.memories.len() {
                 let m: MemoryItem = state.memories[i]
-                let is_personal: bool = m.scope != "shared" && (personal_scope.is_empty() || m.scope == personal_scope)
-                if is_personal && memory_matches_filter(m, state.memory_filter) {
+                let is_st: bool = m.scope != "shared" && (st_scope.is_empty() || m.scope == st_scope)
+                if is_st && memory_matches_filter(m, state.memory_filter) {
                     let by: str = if m.updated_by.is_empty() { "" } else { "  (Saved by ${m.updated_by})" }
                     v.text_untrusted("  • [${m.scope}] ${m.key}: ${m.value}$by", foreground: th.text.foreground, wrap: true)
-                    personal_shown += 1
+                    st_shown += 1
                 }
             }
-            if personal_shown == 0 {
-                v.text("  (no personal memories)", foreground: th.faint.foreground)
+            if st_shown == 0 {
+                v.text("  (no station notes)", foreground: th.faint.foreground)
             }
         }
         v.spacer(.Fill, .Fill)
@@ -722,7 +724,7 @@ priv fn render_timers_tab(state: TuiState, mut v: tui.View<TuiMsg>) {
                     let cd: str = format_countdown(t)
                     let lbl: str = if t.label.is_empty() { t.id } else { t.label }
                     let rec: str = if t.recurrence.is_empty() { "" } else { " [${t.recurrence}]" }
-                    v.text_untrusted("  ⏱ $lbl (${t.companion_id}) — $cd$rec", foreground: th.text.foreground)
+                    v.text_untrusted("  ⏱ $lbl (${t.station_id}) — $cd$rec", foreground: th.text.foreground)
                 }
             }
         }
@@ -758,9 +760,9 @@ priv fn render_timers_tab(state: TuiState, mut v: tui.View<TuiMsg>) {
 /// Testable headless via `tui.TestApp<TuiMsg>.draw { v => render_tui_view(mut state, mut v) }`.
 pub fn render_tui_view(mut state: TuiState, mut v: tui.View<TuiMsg>) {
     let th: tui.Theme = v.theme()
-    let online_comps: u64 = 0
-    for i in 0u64..state.companions.len() {
-        if state.companions[i].online { online_comps += 1 }
+    let online_stations: u64 = 0
+    for i in 0u64..state.stations.len() {
+        if state.stations[i].online { online_stations += 1 }
     }
     let online_terms: u64 = 0
     for i in 0u64..state.terminals.len() {
@@ -771,8 +773,13 @@ pub fn render_tui_view(mut state: TuiState, mut v: tui.View<TuiMsg>) {
     let stt_str: str = bool_badge_text("stt", state.health.stt)
     let tts_str: str = bool_badge_text("tts", state.health.tts)
     let dc_str: str = bool_badge_text("dc", state.health.deltachat)
-    let left_status: str = "◆ LARK  $ok_str $stt_str $tts_str $dc_str  │  $model_short"
-    let right_status: str = "${online_comps}/${state.companions.len()} companions · ${online_terms}/${state.terminals.len()} terminals"
+    let wx_seg: str = if !state.household.weather_line.is_empty() {
+        "  │  ${state.household.weather_line}"
+    } else {
+        ""
+    }
+    let left_status: str = "◆ LARK  $ok_str $stt_str $tts_str $dc_str$wx_seg  │  $model_short"
+    let right_status: str = "${online_stations}/${state.stations.len()} stations · ${online_terms}/${state.terminals.len()} terminals"
 
     v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { v =>
         tui.kit.status_bar(mut v, "top_bar", left_status, right_status)
@@ -782,7 +789,7 @@ pub fn render_tui_view(mut state: TuiState, mut v: tui.View<TuiMsg>) {
             v.col_keyed("main_pane", width: .Fill, height: .Fill, border: .Rounded, border_color: main_border, padding: .x(1), gap: 1) { v =>
                 let tab_items: Vec<tui.kit.TabItem> = [
                     tui.kit.TabItem { label: "1 Chat / Intercom" },
-                    tui.kit.TabItem { label: "2 Family Board & Memory" },
+                    tui.kit.TabItem { label: "2 Shared Notes" },
                     tui.kit.TabItem { label: "3 Timers & Models" },
                 ]
                 tui.kit.tabs(mut v, "main_tabs", tab_items, state.active_tab.index())
@@ -816,16 +823,16 @@ pub fn render_tui_view(mut state: TuiState, mut v: tui.View<TuiMsg>) {
 
 // ---- Live daemon synchronization & TUI loop -------------------------------
 
-/// Refreshes status, memories, and timers from the live daemon into `state`.
+/// Refreshes status, notes, and timers from the live daemon into `state`.
 pub fn tui_refresh_from_client(client: LarkClient, mut state: TuiState) needs { http.Client } {
     try {
         let summary: StatusSummary = client.get_status()?
         state.apply_status(move summary)
-        let sel: str = state.selected_companion_id()
+        let sel: str = state.selected_station_id()
         if (try client.list_memories(sel)) is .Ok(mems) {
             state.apply_memories(move mems)
         }
-        if (try client.list_timers(sel)) is .Ok(tms) {
+        if (try client.list_timers("")) is .Ok(tms) {
             state.apply_timers(move tms)
         }
         state.status_notice = "Synced with ${state.server_url}"
@@ -842,23 +849,24 @@ pub fn tui_execute_command(client: LarkClient, mut state: TuiState, cmd: TuiComm
     match cmd {
         TuiCommand.None => (),
         TuiCommand.Refresh => tui_refresh_from_client(client, mut state),
-        TuiCommand.Say { companion, text } => {
+        TuiCommand.Say { station, text } => {
             try {
-                let ack: ActionAck = client.say(companion, text)?
+                let ack: ActionAck = client.say(station, text)?
                 state.last_error = ""
                 state.status_notice = ack.message
             } catch {
                 err => { state.last_error = err.message() },
             }
         },
-        TuiCommand.Ask { companion, text } => {
+        TuiCommand.Ask { station, text } => {
             try {
-                let res: AskResult = client.ask(companion, text)?
+                let res: AskResult = client.ask(station, text)?
                 state.last_error = ""
                 if !res.reply.is_empty() {
-                    state.push_chat(ChatLine { sender: companion.clone(), target: "you", text: res.reply, kind: "reply" })
+                    let from: str = if station.is_empty() { "lark" } else { station.clone() }
+                    state.push_chat(ChatLine { sender: from, target: "you", text: res.reply, kind: "reply" })
                 }
-                state.status_notice = "Reply received from $companion"
+                state.status_notice = "Reply received"
             } catch {
                 err => { state.last_error = err.message() },
             }
@@ -878,7 +886,7 @@ pub fn tui_execute_command(client: LarkClient, mut state: TuiState, cmd: TuiComm
                 let ack: ActionAck = client.put_memory(scope, key, value, op)?
                 state.last_error = ""
                 state.status_notice = ack.message
-                let sel: str = state.selected_companion_id()
+                let sel: str = state.selected_station_id()
                 if (try client.list_memories(sel)) is .Ok(mems) {
                     state.apply_memories(move mems)
                 }

@@ -311,15 +311,15 @@ priv fn verify_end_to_end_daemon(
     let hdr_json = [("Authorization", "Bearer ${admin_token}"), ("Content-Type", "application/json")]
 
     try {
-        // 1. Create a companion via Admin HTTP API so connecting boards render a live Home frame.
+        // 1. Create a room station via Admin HTTP API so connecting boards render a live Home frame.
         let create_resp = http_request(
             .Post,
-            "${base}/api/companions",
+            "${base}/api/stations",
             hdr_json,
-            .Some("{\"id\":\"mint\",\"name\":\"Mint\",\"owner_name\":\"Sam\",\"form\":\"a fox\",\"voice\":\"juniper\"}"),
+            .Some("{\"id\":\"kitchen\",\"name\":\"Kitchen\",\"owner_name\":\"Sam\",\"voice\":\"juniper\"}"),
         )?
         if create_resp.status != 201u16 && create_resp.status != 200u16 {
-            return .Some("POST /api/companions failed with ${create_resp.status}: ${resp_text(create_resp)}")
+            return .Some("POST /api/stations failed with ${create_resp.status}: ${resp_text(create_resp)}")
         }
 
         // 2. Verify bad device token is rejected on the real TCP v2 Edge listener.
@@ -436,10 +436,10 @@ priv fn verify_end_to_end_daemon(
         } else {
             return .Some("health.terminals != 1: ${resp_text(health_resp)}")
         }
-        if hj.get_view("companions") is .Some(v) && v.as_u64() == .Some(1u64) {
+        if hj.get_view("stations") is .Some(v) && v.as_u64() == .Some(1u64) {
             ()
         } else {
-            return .Some("health.companions != 1: ${resp_text(health_resp)}")
+            return .Some("health.stations != 1: ${resp_text(health_resp)}")
         }
 
         // 5. POST /api/memories (scope: "shared", key: "groceries", op: "append", value: "oat milk")
@@ -463,8 +463,8 @@ priv fn verify_end_to_end_daemon(
             return .Some("GET /api/status returned ${status_resp.status}")
         }
         let status_text = resp_text(status_resp)
-        if !status_text.contains("\"id\":\"mint\"") || !status_text.contains("\"online\":true") {
-            return .Some("GET /api/status missing online companion mint: ${status_text}")
+        if !status_text.contains("\"id\":\"kitchen\"") || !status_text.contains("\"online\":true") {
+            return .Some("GET /api/status missing online station kitchen: ${status_text}")
         }
         if !status_text.contains("\"id\":\"vocat-kitchen-1\"") {
             return .Some("GET /api/status missing connected terminal vocat-kitchen-1: ${status_text}")
@@ -480,7 +480,7 @@ priv fn verify_end_to_end_daemon(
         }
 
         // 7. Open live /remote/events SSE stream, trigger a mutation, and receive live `event: state` push!
-        let remote_link = match (try router.remote_issue_local("mint", "sam@example.org", "Sam")) {
+        let remote_link = match (try router.remote_issue_local("sam@example.org", "Sam")) {
             .Ok(link) => link,
             .Err(e) => return .Some("remote_issue_local failed: ${e.msg}"),
         }

@@ -1,0 +1,176 @@
+/// Keyless Open-Meteo weather client and formatter for the Braun / TE idle instrument face.
+namespace lark_core
+
+/// Default refresh interval for cached Open-Meteo weather (15 minutes).
+pub const WEATHER_REFRESH_MS: i64 = 900_000i64
+
+/// Current local weather snapshot rendered on Idle faces and spoken on fast-path queries.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WeatherSnapshot {
+    pub location: str,
+    pub temp_c: i32,
+    pub code: i32,
+    pub summary: str,
+    pub updated_ms: i64,
+}
+
+/// Maps WMO weather interpretation code (`0..=99`) to a terse Braun instrument label.
+pub fn wmo_code_summary(code: i32) -> str {
+    if code == 0i32 { return "CLEAR" }
+    if code == 1i32 || code == 2i32 { return "PTLY CLDY" }
+    if code == 3i32 { return "CLOUDY" }
+    if code == 45i32 || code == 48i32 { return "FOG" }
+    if code >= 51i32 && code <= 57i32 { return "DRIZZLE" }
+    if code >= 61i32 && code <= 67i32 { return "RAIN" }
+    if code >= 71i32 && code <= 77i32 { return "SNOW" }
+    if code >= 80i32 && code <= 82i32 { return "SHOWERS" }
+    if code >= 85i32 && code <= 86i32 { return "SNOW" }
+    if code >= 95i32 { return "STORM" }
+    "FAIR"
+}
+
+/// Formats `snap` for the VoCat Idle glanceable line (e.g. `"23° CLEAR"`).
+pub fn WeatherSnapshot.to_display_line(snap: WeatherSnapshot) -> str {
+    "${snap.temp_c}° ${snap.summary}"
+}
+
+/// Formats `snap` as a terse spoken response (e.g. `"23 degrees and clear in Perth."`).
+pub fn WeatherSnapshot.to_spoken(snap: WeatherSnapshot) -> str {
+    let cond = std.text.lower(snap.summary)
+    if snap.location.trim().is_empty() {
+        "${snap.temp_c} degrees and ${cond}."
+    } else {
+        "${snap.temp_c} degrees and ${cond} in ${snap.location}."
+    }
+}
+
+/// Parses an Open-Meteo `/v1/forecast?...&current=temperature_2m,weather_code` JSON response.
+pub fn parse_open_meteo_current(body: str, location: str, now_ms: i64) -> Option<WeatherSnapshot> {
+    let root = (try std.json.Value.parse(body)).ok()?
+    let cur = root.get_view("current")?
+    let temp_f: f64 = match cur.get_view("temperature_2m") {
+        .Some(v) => v.as_f64()?,
+        .None => return .None,
+    }
+    let code_i: i32 = match cur.get_view("weather_code") {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => n.to_i32(),
+            .None => match v.as_f64() {
+                .Some(f) => f.to_i32(),
+                .None => 0i32,
+            },
+        },
+        .None => 0i32,
+    }
+    let temp_c = round_f64_i64(temp_f).to_i32()
+    .Some(WeatherSnapshot {
+        location: location.trim(),
+        temp_c,
+        code: code_i,
+        summary: wmo_code_summary(code_i),
+        updated_ms: now_ms,
+    })
+}
+
+/// Parses Open-Meteo geocoding response (`/v1/search?name=...&count=1`) into `(name, lat, lon)`.
+pub fn parse_open_meteo_geocode(body: str) -> Option<(str, str, str)> {
+    let root = (try std.json.Value.parse(body)).ok()?
+    let results = root.get_view("results")?
+    if !results.is_array() || results.len() == 0u64 { return .None }
+    let first = results.at_view(0u64)?
+    let name = match first.get_view("name") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let lat_f = match first.get_view("latitude") {
+        .Some(v) => v.as_f64()?,
+        .None => return .None,
+    }
+    let lon_f = match first.get_view("longitude") {
+        .Some(v) => v.as_f64()?,
+        .None => return .None,
+    }
+    let lat_s = format_f64_coord(lat_f)
+    let lon_s = format_f64_coord(lon_f)
+    .Some((name, lat_s, lon_s))
+}
+
+priv fn format_f64_coord(v: f64) -> str {
+    let neg = v < 0.0
+    let mag = if neg { -v } else { v }
+    let scaled = (mag * 10000.0 + 0.5).to_u64()
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    let out: str = ""
+    if neg && scaled > 0u64 { out.push("-") }
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    if frac < 1000u64 { out.push("0") }
+    if frac < 100u64 { out.push("0") }
+    if frac < 10u64 { out.push("0") }
+    std.text.push_u64(mut out, frac)
+    out
+}
+
+/// Fetches current weather from keyless Open-Meteo using Blood's native TLS 1.3 `http.ClientFetch`.
+pub fn fetch_open_meteo_current(
+    location: str,
+    lat: str,
+    lon: str,
+) -> Option<WeatherSnapshot>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let url = "https://api.open-meteo.com/v1/forecast?latitude=${url_encode_component(lat)}&longitude=${url_encode_component(lon)}&current=temperature_2m,weather_code&timezone=auto"
+    let now_ms = wall_now_ms()
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout {
+            connect_ms: 5_000,
+            headers_ms: 8_000,
+            total_ms: 8_000,
+            idle_ms: 8_000,
+        })
+        let resp = match (try http.Client.execute(req)) {
+            .Ok(r) => r,
+            .Err(_) => return .None,
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 { return .None }
+        let body = std.text.from_utf8_slice(resp.bytes()) ?? ""
+        parse_open_meteo_current(body, location, now_ms)
+    }
+}
+
+/// Resolves a city name (or `"lat,lon"`) via Open-Meteo geocoding into `(display_name, lat, lon)`.
+pub fn geocode_weather_location(
+    query: str,
+) -> Option<(str, str, str)>
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    let trimmed = query.trim()
+    if trimmed.is_empty() { return .None }
+    // Direct "lat,lon" coordinates shortcut (e.g. "-31.9505,115.8605").
+    if (try trimmed.find(",")).ok() is .Some(comma) {
+        let a_v: view str = trimmed[0u64..comma]
+        let b_v: view str = trimmed[(comma + 1u64)..trimmed.len()]
+        let a = a_v.to_owned().trim()
+        let b = b_v.to_owned().trim()
+        let a_ok = (try std.num.parse_f64(a)).is_ok()
+        let b_ok = (try std.num.parse_f64(b)).is_ok()
+        if a_ok && b_ok {
+            return .Some((trimmed, a, b))
+        }
+    }
+    let url = "https://geocoding-api.open-meteo.com/v1/search?name=${url_encode_component(trimmed)}&count=1&language=en&format=json"
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout {
+            connect_ms: 5_000,
+            headers_ms: 8_000,
+            total_ms: 8_000,
+            idle_ms: 8_000,
+        })
+        let resp = match (try http.Client.execute(req)) {
+            .Ok(r) => r,
+            .Err(_) => return .None,
+        }
+        if resp.status < 200u16 || resp.status >= 300u16 { return .None }
+        let body = std.text.from_utf8_slice(resp.bytes()) ?? ""
+        parse_open_meteo_geocode(body)
+    }
+}

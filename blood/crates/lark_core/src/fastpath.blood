@@ -19,6 +19,7 @@ pub const INTERCOM_SKIP_TARGETS: [str; 31] = [
 pub enum FastPathCommand {
     Time,
     Date,
+    Weather,
     VolumeDelta { delta: i64 },
     VolumeSet { level: i64 },
     Timers,
@@ -373,7 +374,32 @@ priv fn match_intercom(raw: str, intercom_targets: [str]) -> Option<FastPathComm
     .None
 }
 
-/// Matches unambiguous device, clock, timer, and intercom voice commands locally with zero LLM calls.
+priv fn is_weather_command(norm: str) -> bool {
+    let base = strip_opt_suffix(
+        strip_opt_suffix(
+            strip_opt_suffix(
+                strip_opt_suffix(norm, " please"),
+                " right now",
+            ),
+            " today",
+        ),
+        " outside",
+    )
+    base == "weather"
+        || base == "what's the weather"
+        || base == "what is the weather"
+        || base == "what's the weather like"
+        || base == "what is the weather like"
+        || base == "how's the weather"
+        || base == "how is the weather"
+        || base == "what's the temperature"
+        || base == "what is the temperature"
+        || base == "temperature"
+        || base == "how hot is it"
+        || base == "how cold is it"
+}
+
+/// Matches unambiguous device, clock, weather, timer, and intercom voice commands locally with zero LLM calls.
 pub fn match_fast_path(
     transcript: str,
     intercom_targets: [str] = EMPTY_STRS,
@@ -385,6 +411,7 @@ pub fn match_fast_path(
     if normalized.len() <= 80u64 {
         if is_time_command(normalized) { return .Some(FastPathCommand.Time) }
         if is_date_command(normalized) { return .Some(FastPathCommand.Date) }
+        if is_weather_command(normalized) { return .Some(FastPathCommand.Weather) }
         if is_volume_up(normalized) { return .Some(FastPathCommand.VolumeDelta { delta: 10i64 }) }
         if is_volume_down(normalized) { return .Some(FastPathCommand.VolumeDelta { delta: -10i64 }) }
         if parse_volume_set(normalized) is .Some(level) {
@@ -436,20 +463,20 @@ pub fn format_spoken_date(
     "Today is ${weekday}, ${month} ${day}."
 }
 
-// ---- Companion target resolution --------------------------------------------
+// ---- Station target resolution ----------------------------------------------
 
-/// Collects known companion IDs, display names, full owner names, and owner first names
+/// Collects known station IDs, room names, full owner names, and owner first names
 /// for multi-word / Unicode intercom prefix matching.
-pub fn known_intercom_targets(companions: [lark_db.Companion]) -> Vec<str> {
+pub fn known_intercom_targets(stations: [lark_db.Station]) -> Vec<str> {
     let targets: Vec<str> = []
-    for i in 0u64..companions.len() {
-        let c = companions[i]
-        targets.push(c.id.clone())
-        let name = c.name.trim()
+    for i in 0u64..stations.len() {
+        let s = stations[i]
+        targets.push(s.id.clone())
+        let name = s.name.trim()
         if !name.is_empty() {
             targets.push(name)
         }
-        let owner = c.owner_name.trim()
+        let owner = s.owner_name.trim()
         if !owner.is_empty() {
             targets.push(owner.clone())
             let parts = std.text.split_whitespace(owner)
@@ -468,30 +495,30 @@ priv fn list_contains_ci(haystack: [str], needle_lower: str) -> bool {
     false
 }
 
-priv fn pick_best_companion(
-    matches: Vec<lark_db.Companion>,
+priv fn pick_best_station(
+    matches: Vec<lark_db.Station>,
     exclude_id: Option<str>,
     online_ids: [str],
-) -> Option<lark_db.Companion> {
+) -> Option<lark_db.Station> {
     if matches.is_empty() { return .None }
     if matches.len() == 1u64 { return .Some(matches[0u64].clone()) }
     let candidates = matches.clone()
     if exclude_id is .Some(excl) {
         let excl_low = std.text.lower(excl)
-        let non_self: Vec<lark_db.Companion> = []
-        for c in candidates {
-            if std.text.lower(c.id) != excl_low {
-                non_self.push(c.clone())
+        let non_self: Vec<lark_db.Station> = []
+        for s in candidates {
+            if std.text.lower(s.id) != excl_low {
+                non_self.push(s.clone())
             }
         }
         if non_self.len() == 1u64 { return .Some(non_self[0u64].clone()) }
         if non_self.len() > 1u64 { candidates = non_self }
     }
     if !online_ids.is_empty() {
-        let online: Vec<lark_db.Companion> = []
-        for c in candidates {
-            if list_contains_ci(online_ids, std.text.lower(c.id)) {
-                online.push(c.clone())
+        let online: Vec<lark_db.Station> = []
+        for s in candidates {
+            if list_contains_ci(online_ids, std.text.lower(s.id)) {
+                online.push(s.clone())
             }
         }
         if online.len() == 1u64 { return .Some(online[0u64].clone()) }
@@ -499,70 +526,66 @@ priv fn pick_best_companion(
     .None
 }
 
-/// Resolves a companion from `companions` by exact ID -> display name -> full `owner_name`
+/// Resolves a station from `stations` by exact ID -> room name -> full `owner_name`
 /// -> unambiguous owner first name, preferring non-self (`exclude_id`) and online targets.
-pub fn resolve_companion_in_list(
-    companions: [lark_db.Companion],
+pub fn resolve_station_in_list(
+    stations: [lark_db.Station],
     query_raw: str,
     exclude_id: Option<str> = .None,
     online_ids: [str] = EMPTY_STRS,
-) -> Option<lark_db.Companion> {
+) -> Option<lark_db.Station> {
     let query = normalize_target_name(query_raw)
     if query.is_empty() { return .None }
 
-    // 1. Exact ID match.
-    for i in 0u64..companions.len() {
-        if std.text.lower(companions[i].id) == query {
-            return .Some(companions[i].clone())
+    for i in 0u64..stations.len() {
+        if std.text.lower(stations[i].id) == query {
+            return .Some(stations[i].clone())
         }
     }
 
-    // 2. Display name match.
-    let by_name: Vec<lark_db.Companion> = []
-    for i in 0u64..companions.len() {
-        if normalize_target_name(companions[i].name) == query {
-            by_name.push(companions[i].clone())
+    let by_name: Vec<lark_db.Station> = []
+    for i in 0u64..stations.len() {
+        if normalize_target_name(stations[i].name) == query {
+            by_name.push(stations[i].clone())
         }
     }
     if !by_name.is_empty() {
-        if pick_best_companion(by_name, exclude_id, online_ids) is .Some(picked) {
+        if pick_best_station(by_name, exclude_id, online_ids) is .Some(picked) {
             return .Some(picked)
         }
     }
 
-    // 3. Full owner_name match.
-    let by_owner: Vec<lark_db.Companion> = []
-    for i in 0u64..companions.len() {
-        let owner = companions[i].owner_name.trim()
+    let by_owner: Vec<lark_db.Station> = []
+    for i in 0u64..stations.len() {
+        let owner = stations[i].owner_name.trim()
         if !owner.is_empty() && normalize_target_name(owner) == query {
-            by_owner.push(companions[i].clone())
+            by_owner.push(stations[i].clone())
         }
     }
     if !by_owner.is_empty() {
-        if pick_best_companion(by_owner, exclude_id, online_ids) is .Some(picked) {
+        if pick_best_station(by_owner, exclude_id, online_ids) is .Some(picked) {
             return .Some(picked)
         }
     }
 
-    // 4. First word of owner_name.
-    let by_first: Vec<lark_db.Companion> = []
-    for i in 0u64..companions.len() {
-        let norm_owner = normalize_target_name(companions[i].owner_name)
+    let by_first: Vec<lark_db.Station> = []
+    for i in 0u64..stations.len() {
+        let norm_owner = normalize_target_name(stations[i].owner_name)
         let parts = std.text.split_whitespace(norm_owner)
         if !parts.is_empty() && parts[0u64] == query {
-            by_first.push(companions[i].clone())
+            by_first.push(stations[i].clone())
         }
     }
-    pick_best_companion(by_first, exclude_id, online_ids)
+    pick_best_station(by_first, exclude_id, online_ids)
 }
 
-/// Database-backed companion target lookup matching ID -> companion name -> owner_name.
-pub fn resolve_companion_target(
+/// Database-backed station target lookup matching ID -> room name -> owner_name.
+pub fn resolve_station_target(
     mut db: lark_db.LarkDb,
     query: str,
     exclude_id: Option<str> = .None,
     online_ids: [str] = EMPTY_STRS,
-) -> Option<lark_db.Companion> needs { std.sys.Fs } fails { lark_db.DbError } {
-    let all = db.list_companions()?
-    resolve_companion_in_list(all.view_of(), query, exclude_id, online_ids)
+) -> Option<lark_db.Station> needs { std.sys.Fs } fails { lark_db.DbError } {
+    let all = db.list_stations()?
+    resolve_station_in_list(all.view_of(), query, exclude_id, online_ids)
 }

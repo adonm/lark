@@ -841,7 +841,7 @@ pub fn run_agentic_loop(
             let p_lower = std.text.lower(current.provider_id)
             if p_lower == "opencode-go" || p_lower == "opencode" {
                 let sid = if tool_ctx.session_id.is_empty() {
-                    "lark-${tool_ctx.companion_id}"
+                    "lark-household"
                 } else {
                     tool_ctx.session_id.clone()
                 }
@@ -889,6 +889,25 @@ pub fn run_agentic_loop(
             }
 
             for tc in step.tool_calls {
+                if tool_ctx.station_id is .Some(st_id) {
+                    let canon = canonical_tool_name(tc.name)
+                    let phase = if canon == "library" {
+                        "WIKI"
+                    } else if canon == "emit" {
+                        "INTERCOM"
+                    } else if canon == "audio" {
+                        "AUDIO"
+                    } else if canon == "display" {
+                        "CARD"
+                    } else if canon == "patch" {
+                        if tc.arguments_json.contains("\"timer\"") { "TIMER" }
+                        else if tc.arguments_json.contains("\"memory\"") { "NOTE" }
+                        else { "UPDATE" }
+                    } else {
+                        "WORKING"
+                    }
+                    ToolHost.on_tool_phase(st_id, phase)
+                }
                 let exec_res = try execute_tool(
                     tc.name,
                     tc.arguments_json,

@@ -204,9 +204,6 @@ pub fn DaemonHandle.release(move h: DaemonHandle) needs { std.sys.Fs, std.sys.Pr
 priv fn build_auth_and_models(cfg: RuntimeConfig) -> (lark_llm.AuthStore, lark_llm.ModelPatch)
     needs { std.sys.Env, std.sys.Fs } {
     let auth = lark_llm.AuthStore.load_default()
-    if cfg.image_api_key is .Some(img_key) && !img_key.trim().is_empty() {
-        auth.image_api_key = .Some(img_key.trim())
-    }
     let env_models = lark_llm.ModelPatch {
         primary: cfg.model_primary.clone(),
         fallback: cfg.model_fallback.clone(),
@@ -350,7 +347,6 @@ pub fn start_daemon(cfg: RuntimeConfig) -> Daemon
         opentunnel_bin: cfg.opentunnel_bin.clone(),
         dc_bin: if dc_enabled { cfg.dc_bin.clone() } else { .None },
         dc_relay: cfg.relay.clone(),
-        portrait_api_key: cfg.image_api_key.clone(),
     }
     let router = lark_core.Router.new(
         router_cfg,
@@ -496,7 +492,6 @@ priv enum TurnJob {
     Commit { terminal_id: str, transcript: str, follow_up: bool },
     NotCaught { terminal_id: str, had_speech: bool, follow_up: bool },
     DelayedRec { terminal_id: str, follow_up: bool, expected_gen: u64 },
-    VoicePreview { terminal_id: str, voice_id: str },
     ScheduleFollowUp { terminal_id: str, expected_gen: u64 },
 }
 
@@ -516,9 +511,6 @@ priv fn execute_turn_job(
         }
         .DelayedRec { terminal_id, follow_up, expected_gen } => {
             router.complete_delayed_rec(terminal_id, follow_up, expected_gen)
-        }
-        .VoicePreview { terminal_id, voice_id } => {
-            router.play_voice_preview(terminal_id, voice_id)
         }
         .ScheduleFollowUp { terminal_id, expected_gen } => {
             let elapsed: u64 = 0u64
@@ -576,9 +568,6 @@ priv fn run_turn_worker(
 priv fn enqueue_fast_work(turn_sink: view std.sync.Sink<TurnJob>, work: lark_core.FastEventWork) {
     for (tid, fu, gen) in work.delayed_recs {
         let _ = turn_sink.try_send(.DelayedRec { terminal_id: tid.clone(), follow_up: fu, expected_gen: gen })
-    }
-    for (tid, vid) in work.previews {
-        let _ = turn_sink.try_send(.VoicePreview { terminal_id: tid.clone(), voice_id: vid.clone() })
     }
     if work.follow_up is .Some((tid, gen)) {
         let _ = turn_sink.try_send(.ScheduleFollowUp { terminal_id: tid.clone(), expected_gen: gen })
@@ -860,20 +849,50 @@ priv fn run_timer_tick_loop(
             if flags_stopping(flags) {
                 break
             }
-            match (try router.tick_timers()) {
-                .Ok(fired) => {
-                    for t in fired {
-                        log_daemon("timer fired: ${t.id} (${t.label}) for ${t.companion_id}")
-                        if t.wake_agent {
-                            let _ = router.wake_timer(t)
-                        }
-                    }
-                }
-                .Err(e) => {
-                    log_daemon("timer tick error: ${e.msg}")
-                }
+            router.tick_clock_and_timers(true)
+        }
+    }
+}
+
+priv fn run_weather_loop(
+    cfg: RuntimeConfig,
+    move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
+    move flags: Shared<DaemonFlags>,
+) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
+    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
+    release_router_slot(move router_slot)
+    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
+
+    let .Some(router) = move router_opt else { return }
+    defer lark_core.Router.release(move router)
+
+    // Skip outbound Open-Meteo calls during offline test runs (`skip_speech && skip_dc`).
+    if cfg.skip_speech && cfg.skip_dc {
+        return
+    }
+
+    if cfg.weather_location is .Some(loc_override) && !loc_override.trim().is_empty() {
+        let cur = (try router.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
+        if std.text.lower(cur.weather_location) != std.text.lower(loc_override.trim()) {
+            if lark_core.geocode_weather_location(loc_override) is .Some((gn, glat, glon)) {
+                let _ = try router.patch_household_settings(lark_db.HouseholdPatch {
+                    weather_location: .Some(if !gn.is_empty() { gn } else { loc_override.trim() }),
+                    weather_lat: .Some(glat),
+                    weather_lon: .Some(glon),
+                })
             }
-            router.refresh_timer_captions(true)
+        }
+    }
+
+    let refresh_ns = lark_core.WEATHER_REFRESH_MS.to_u64() * 1_000_000u64
+    while !flags_stopping(flags) {
+        let hh = (try router.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
+        if lark_core.fetch_open_meteo_current(hh.weather_location, hh.weather_lat, hh.weather_lon) is .Some(wx) {
+            log_daemon("weather ready: ${wx.to_display_line()} (${wx.location})")
+            router.set_weather(.Some(wx))
+        }
+        if wait_stop_slice(flags, refresh_ns) {
+            break
         }
     }
 }
@@ -922,15 +941,25 @@ priv fn run_dc_session(
     let _ = dc.retry_pending_removals_with(mut db) { m, p => try client.call_raw(m, p) }
 
     let now_ms = std.time.wall_ns() / 1_000_000i64
-    let comps = (try db.list_companions()).ok() ?? []
-    for comp in comps {
-        if flags_stopping(flags) { return }
-        if (try dc.ensure_companion_with(mut db, comp, now_ms) { m, p => try client.call_raw(m, p) }) is .Err(e) {
-            log_daemon("Delta Chat ensure companion ${comp.id} failed: ${e.msg}")
+    let aid_res = try dc.ensure_household_with(mut db, now_ms) { m, p => try client.call_raw(m, p) }
+    match aid_res {
+        .Ok(aid) => {
+            let addr = dc.household_address()
+            if !addr.is_empty() {
+                let _ = try db.set_meta("dc_address", addr.clone())
+            }
+            if (try dc.get_pairing_qr_with(mut db) { m, p => try client.call_raw(m, p) }) is .Ok(qr) {
+                let _ = try db.set_meta("dc_pairing_qr", qr)
+            }
+            let _ = router.notify()
+            log_daemon("Delta Chat household bot ready (account=${aid}, addr=${addr})")
+        }
+        .Err(e) => {
+            log_daemon("Delta Chat ensure household failed: ${e.msg}")
         }
     }
     let rep = dc.reconcile_with(mut db) { m, p => try client.call_raw(m, p) }
-    log_daemon("Delta Chat ready (${rep.linked} linked, ${rep.on_disk} on disk, ${rep.orphans.len()} orphan)")
+    log_daemon("Delta Chat reconcile (${rep.linked} linked, ${rep.on_disk} on disk, ${rep.orphans.len()} orphan)")
 
     let tmp_dir = std.path.join(cfg.data_dir, "tmp")
     provide { lark_core.RouterToolHost(router.share()) } {
@@ -967,20 +996,20 @@ priv fn run_dc_session(
                                 lark_core.transcribe_voice_wav(edge, wav.view_of())?
                             }
                         },
-                        { cid, words => router.say_now(cid, words) },
-                        { cid, key, cname =>
-                            match (try router.remote_issue(cid, key, cname)) {
+                        { words => router.broadcast(words).count > 0u64 },
+                        { key, cname =>
+                            match (try router.remote_issue(key, cname)) {
                                 .Ok(url) => .Ok(url),
                                 .Err(err) => .Err(err.msg),
                             }
                         },
-                        { cid, key =>
-                            if (try router.remote_revoke(cid, key)) is .Err(err) {
-                                log_daemon("Delta Chat remote revoke failed for ${cid}: ${err.msg}")
+                        { key =>
+                            if (try router.remote_revoke(key)) is .Err(err) {
+                                log_daemon("Delta Chat remote revoke failed: ${err.msg}")
                             }
                         },
                         { turn =>
-                            (try router.ask_companion(turn.companion_id, turn.text, .Some(turn.sender.clone()))).ok()
+                            (try router.ask(turn.text, .None, .Some(turn.sender.clone()))).ok()
                         },
                     )
                 }
@@ -989,16 +1018,10 @@ priv fn run_dc_session(
                         if (try client.call_raw("get_contact", encode_dc_pair_i64(account_id, contact_id))) is .Ok(craw) {
                             if (try std.json.Value.parse(craw)).ok() is .Some(cv) {
                                 let contact = lark_core.parse_dc_contact_json(cv)
-                                let cur_comps = (try db.list_companions()).ok() ?? []
-                                for c in cur_comps {
-                                    if c.dc_account_id == account_id {
-                                        if (try dc.send_welcome_if_needed_with(mut db, c, account_id, contact) { m, p =>
-                                            try client.call_raw(m, p)
-                                        }) is .Err(err) {
-                                            log_daemon("Delta Chat welcome send failed: ${err.msg}")
-                                        }
-                                        break
-                                    }
+                                if (try dc.send_welcome_if_needed_with(mut db, account_id, contact) { m, p =>
+                                    try client.call_raw(m, p)
+                                }) is .Err(err) {
+                                    log_daemon("Delta Chat welcome send failed: ${err.msg}")
                                 }
                             }
                         }
@@ -1091,6 +1114,9 @@ pub fn Daemon.run(move d: Daemon)
     let router_timer_slot: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
     defer release_router_slot(move router_timer_slot)
 
+    let router_weather_slot: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
+    defer release_router_slot(move router_weather_slot)
+
     let edge_dc_slot: Shared<Mutex<Option<lark_edge.Edge>>> = Shared.new_mutex(.Some(edge.share()))
     defer release_edge_slot(move edge_dc_slot)
     let router_dc_slot: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
@@ -1102,6 +1128,7 @@ pub fn Daemon.run(move d: Daemon)
         let t_pump = fork { run_edge_event_pump(edge_pump_slot.share(), router_pump_slot.share(), flags.share()) }
         let t_speech = fork { run_speech_warmup(config.clone(), edge_speech_slot.share(), router_speech_slot.share(), flags.share()) }
         let t_timers = fork { run_timer_tick_loop(router_timer_slot.share(), flags.share()) }
+        let t_weather = fork { run_weather_loop(config.clone(), router_weather_slot.share(), flags.share()) }
         let t_dc = fork { run_dc_supervisor(config.clone(), edge_dc_slot.share(), router_dc_slot.share(), flags.share()) }
 
         let _ = http_handle.wait_ready(5_000_000_000u64)
@@ -1120,6 +1147,7 @@ pub fn Daemon.run(move d: Daemon)
         std.tasks.Task.join_ok(move t_edge)
         std.tasks.Task.join_ok(move t_pump)
         std.tasks.Task.join_ok(move t_timers)
+        std.tasks.Task.join_ok(move t_weather)
         std.tasks.Task.join_ok(move t_dc)
         std.tasks.Task.join_ok(move t_speech)
     }

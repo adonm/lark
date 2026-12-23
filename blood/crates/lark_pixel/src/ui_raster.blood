@@ -210,54 +210,6 @@ pub fn BoardImageBank.get(bank: BoardImageBank, raw_id: u32) -> Option<PixelImag
     .Some(bank.images[ix].clone())
 }
 
-/// Converts an ASCII icon sprite (`MENU_SPRITES`, `STATUS_SPRITES`, `MINI_INTERCOM_SPRITE`) into RGBA8.
-pub fn sprite_to_image(rows: [str]) -> PixelImage {
-    let h = rows.len().to_u32()
-    let w: u32 = 0
-    for row in rows {
-        let rl = row.len().to_u32()
-        if rl > w { w = rl }
-    }
-    if w == 0 || h == 0 {
-        return PixelImage { w: 1, h: 1, rgba: Vec.zeroed_u8(4) }
-    }
-    let rgba = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
-    for y in 0u64..rows.len() {
-        let row = rows[y]
-        for x in 0u64..row.len() {
-            if icon_palette_color(row.byte(x)) is .Some(col) {
-                let off = (y * w.to_u64() + x) * 4
-                rgba[off] = col.r
-                rgba[off + 1] = col.g
-                rgba[off + 2] = col.b
-                rgba[off + 3] = col.a
-            }
-        }
-    }
-    PixelImage { w, h, rgba: move rgba }
-}
-
-/// Converts a chroma-keyed big-endian RGB565 portrait buffer into an RGBA8 `PixelImage`.
-pub fn rgb565_sprite_to_image(buf: [u8], side: u32, key: u16) -> PixelImage {
-    let count = side.to_u64() * side.to_u64()
-    let rgba = Vec.zeroed_u8(count * 4)
-    if side == 0 || buf.len() < count * 2 {
-        return PixelImage { w: side, h: side, rgba: move rgba }
-    }
-    for i in 0u64..count {
-        let si = i * 2
-        let px = (buf[si].to_u16() << 8) | buf[si + 1].to_u16()
-        if px == key { continue }
-        let c = rgb565_decode(px)
-        let di = i * 4
-        rgba[di] = c.r
-        rgba[di + 1] = c.g
-        rgba[di + 2] = c.b
-        rgba[di + 3] = 255
-    }
-    PixelImage { w: side, h: side, rgba: move rgba }
-}
-
 /// Renders a `QrMatrix` with pure white quiet zone and pure black modules into an RGBA8 `PixelImage`.
 pub fn qr_to_image(qr: QrMatrix, max_px: u32) -> PixelImage {
     if qr.size == 0 || max_px < qr.size {

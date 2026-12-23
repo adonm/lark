@@ -45,18 +45,21 @@ pub fn Color.from_hex(raw: str) -> Option<Color> {
     .None
 }
 
-// Lark pixel-art UI palette matching icons.ts and firmware/main/gfx.c.
-pub const COLOR_PANEL_BG: Color = Color { r: 30, g: 26, b: 43, a: 255 }
-pub const COLOR_PANEL_BORDER: Color = Color { r: 141, g: 121, b: 148, a: 255 }
-pub const COLOR_TILE_BG: Color = Color { r: 42, g: 35, b: 56, a: 255 }
-pub const COLOR_TILE_BORDER: Color = Color { r: 112, g: 95, b: 124, a: 255 }
-pub const COLOR_INK: Color = Color { r: 250, g: 240, b: 246, a: 255 }
-pub const COLOR_MUTED: Color = Color { r: 197, g: 182, b: 204, a: 255 }
-pub const COLOR_PEACH: Color = Color { r: 255, g: 193, b: 168, a: 255 }
-pub const COLOR_MINT: Color = Color { r: 154, g: 229, b: 195, a: 255 }
-pub const COLOR_WARN: Color = Color { r: 255, g: 208, b: 142, a: 255 }
-pub const COLOR_DANGER: Color = Color { r: 255, g: 175, b: 194, a: 255 }
-pub const COLOR_SKY: Color = Color { r: 156, g: 191, b: 232, a: 255 }
+// Braun / Teenage Engineering dark instrument palette.
+pub const COLOR_PANEL_BG: Color = Color { r: 14, g: 15, b: 18, a: 255 }
+pub const COLOR_PANEL_BORDER: Color = Color { r: 46, g: 49, b: 59, a: 255 }
+pub const COLOR_RULE: Color = Color { r: 34, g: 37, b: 46, a: 255 }
+pub const COLOR_TILE_BG: Color = Color { r: 24, g: 26, b: 32, a: 255 }
+pub const COLOR_TILE_BORDER: Color = Color { r: 52, g: 56, b: 68, a: 255 }
+pub const COLOR_BAR_DIM: Color = Color { r: 44, g: 48, b: 60, a: 255 }
+pub const COLOR_INK: Color = Color { r: 242, g: 239, b: 233, a: 255 }
+pub const COLOR_MUTED: Color = Color { r: 139, g: 144, b: 156, a: 255 }
+pub const COLOR_PEACH: Color = Color { r: 255, g: 90, b: 31, a: 255 }
+pub const COLOR_SIGNAL: Color = Color { r: 255, g: 90, b: 31, a: 255 }
+pub const COLOR_MINT: Color = Color { r: 78, g: 224, b: 168, a: 255 }
+pub const COLOR_WARN: Color = Color { r: 245, g: 183, b: 79, a: 255 }
+pub const COLOR_DANGER: Color = Color { r: 242, g: 78, b: 78, a: 255 }
+pub const COLOR_SKY: Color = Color { r: 104, g: 168, b: 245, a: 255 }
 pub const COLOR_WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 }
 pub const COLOR_BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 }
 pub const COLOR_TRANSPARENT: Color = Color { r: 0, g: 0, b: 0, a: 0 }
@@ -90,31 +93,12 @@ pub fn rgb565_decode(px: u16) -> Color {
     }
 }
 
-/// Decoded RGBA8 pixel-art image (`w * h * 4` bytes) for companion portraits and habitat scenes.
+/// Decoded RGBA8 image (`w * h * 4` bytes) used for QR codes and board image assets.
 @derive(Eq)
 pub struct PixelImage {
     pub w: u32
     pub h: u32
     pub rgba: Vec<u8>
-}
-
-/// Companion-derived visual theme for pixel-art drawers and cards.
-@derive(Eq)
-pub struct PixelTheme {
-    pub bg: Option<PixelImage> = .None
-    pub accent: Color = COLOR_PEACH
-    pub accent2: Color = COLOR_MINT
-    pub border: Color = COLOR_TILE_BORDER
-}
-
-/// Returns the default dark-plum / peach / mint pixel-art UI theme.
-pub fn default_theme() -> PixelTheme {
-    PixelTheme {
-        bg: .None,
-        accent: COLOR_PEACH,
-        accent2: COLOR_MINT,
-        border: COLOR_TILE_BORDER,
-    }
 }
 
 /// Logical-resolution RGBA8 pixel-art canvas (120x120 @ 3x on VoCat)
@@ -227,63 +211,6 @@ pub fn PixelCanvas.blit_image(mut c: PixelCanvas, x: i32, y: i32, img: PixelImag
             }
         }
     }
-}
-
-/// Blit an ASCII-mapped icon sprite (`MENU_SPRITES`, `STATUS_SPRITES`, `MINI_INTERCOM_SPRITE`).
-pub fn PixelCanvas.blit_sprite(mut c: PixelCanvas, x: i32, y: i32, rows: [str], scale: i32) {
-    let sc = if scale < 1 { 1i32 } else { scale }
-    for j in 0u64..rows.len() {
-        let row = rows[j]
-        for i in 0u64..row.len() {
-            if icon_palette_color(row.byte(i)) is .Some(col) {
-                c.rect(x + i.to_i32() * sc, y + j.to_i32() * sc, sc, sc, col)
-            }
-        }
-    }
-}
-
-/// Center-crop `bg` to `c` and darken toward `COLOR_PANEL_BG` (26% bg / 74% panel) for readable drawers.
-pub fn PixelCanvas.darken_background(mut c: PixelCanvas, bg_opt: Option<PixelImage>) {
-    let .Some(bg) = bg_opt else {
-        c.fill(COLOR_PANEL_BG)
-        return
-    }
-    if bg.w == 0 || bg.h == 0 || bg.rgba.len() < bg.w.to_u64() * bg.h.to_u64() * 4 {
-        c.fill(COLOR_PANEL_BG)
-        return
-    }
-    let bw = bg.w.to_i32()
-    let bh = bg.h.to_i32()
-    let cw = c.w.to_i32()
-    let ch = c.h.to_i32()
-    let ox = (bw - cw) / 2
-    let oy = (bh - ch) / 2
-    let b_stride = bg.w.to_u64()
-    let c_stride = c.w.to_u64()
-    let pr = COLOR_PANEL_BG.r.to_u32() * 74u32
-    let pg = COLOR_PANEL_BG.g.to_u32() * 74u32
-    let pb = COLOR_PANEL_BG.b.to_u32() * 74u32
-    for y in 0i32..ch {
-        let sy_raw = oy + y
-        let sy = if sy_raw < 0 { 0i32 } else if sy_raw >= bh { bh - 1 } else { sy_raw }
-        let srow = sy.to_u64() * b_stride
-        let drow = y.to_u64() * c_stride
-        for x in 0i32..cw {
-            let sx_raw = ox + x
-            let sx = if sx_raw < 0 { 0i32 } else if sx_raw >= bw { bw - 1 } else { sx_raw }
-            let soff = (srow + sx.to_u64()) * 4
-            let doff = (drow + x.to_u64()) * 4
-            c.pixels[doff] = ((bg.rgba[soff].to_u32() * 26u32 + pr) / 100u32).to_u8()
-            c.pixels[doff + 1] = ((bg.rgba[soff + 1].to_u32() * 26u32 + pg) / 100u32).to_u8()
-            c.pixels[doff + 2] = ((bg.rgba[soff + 2].to_u32() * 26u32 + pb) / 100u32).to_u8()
-            c.pixels[doff + 3] = 255
-        }
-    }
-}
-
-/// Apply time-of-day atmosphere LUT to the logical canvas in-place.
-pub fn PixelCanvas.apply_lut(mut c: PixelCanvas, grade: u8) {
-    apply_atmosphere_lut(mut c.pixels, grade)
 }
 
 /// Nearest-neighbor scale logical `PixelCanvas` by `art_scale` directly into a big-endian RGB565 `Framebuffer`.

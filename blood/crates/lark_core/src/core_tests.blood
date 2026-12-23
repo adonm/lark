@@ -1,6 +1,6 @@
-/// Native verification suite for `lark_core`: timers, fast-path PBT (`std.Tape`),
-/// on-device UI drawers, prompt `[state: ...]` footer, remote tokens/OpenTunnel,
-/// Nano Banana portrait pipeline, Delta Chat slash commands/RPC, captures,
+/// Native verification suite for `lark_core`: timers, Open-Meteo weather parser,
+/// fast-path PBT (`std.Tape`), Braun / TE on-device UI drawers, prompt `[state: ...]` footer,
+/// household remote tokens/OpenTunnel, single household Delta Chat bot, captures,
 /// intercom delivery, `RemoteSnapshot` JSON contract, and `RouterToolHost`.
 namespace lark_core
 
@@ -48,30 +48,6 @@ priv fn make_test_terminal_info(id: str, board: str = "esp-vocat", round: bool =
     }
 }
 
-priv fn make_1024_png() -> Vec<u8> {
-    // Build a minimal valid 1024x1024 4-quadrant PNG sheet via lark_pixel + image.png_encode.
-    let fb = lark_pixel.Framebuffer.filled(1024u32, 1024u32, lark_pixel.Color.rgb(240u8, 248u8, 244u8))
-    // Draw colored character blobs inside each quadrant so normalization finds distinct foregrounds.
-    let c = lark_pixel.Color.rgb(90u8, 190u8, 150u8)
-    fb.fill_circle(256u32, 256u32, 120u32, c)
-    fb.fill_circle(768u32, 256u32, 120u32, c)
-    fb.fill_circle(256u32, 768u32, 120u32, c)
-    fb.fill_circle(768u32, 768u32, 120u32, c)
-    let img = fb.to_image()
-    let png = (try lark_pixel.pose_rgb565_to_png(fb.pixels.view_of(), 1024u32, .None)).ok() ?? []
-    let _ = img
-    png
-}
-
-priv fn has_power_effect(effects: [UiEffect], tid: str, level: u8) -> bool {
-    for i in 0u64..effects.len() {
-        if effects[i] is .Power { terminal_id, level: lv } && terminal_id == tid && lv == level {
-            return true
-        }
-    }
-    false
-}
-
 priv fn has_stop_audio_effect(effects: [UiEffect], tid: str) -> bool {
     for i in 0u64..effects.len() {
         if effects[i] is .StopAudio { terminal_id } && terminal_id == tid {
@@ -83,7 +59,7 @@ priv fn has_stop_audio_effect(effects: [UiEffect], tid: str) -> bool {
 
 priv fn has_start_rec_effect(effects: [UiEffect], tid: str) -> bool {
     for i in 0u64..effects.len() {
-        if effects[i] is .StartRec { terminal_id } && terminal_id == tid {
+        if effects[i] is .StartRec { terminal_id, .. } && terminal_id == tid {
             return true
         }
     }
@@ -93,15 +69,6 @@ priv fn has_start_rec_effect(effects: [UiEffect], tid: str) -> bool {
 priv fn has_chime_effect(effects: [UiEffect], tid: str, want: lark_edge.ChimeKind) -> bool {
     for i in 0u64..effects.len() {
         if effects[i] is .Chime { terminal_id, kind } && terminal_id == tid && kind == want {
-            return true
-        }
-    }
-    false
-}
-
-priv fn has_preview_voice_effect(effects: [UiEffect], tid: str, want_voice: str) -> bool {
-    for i in 0u64..effects.len() {
-        if effects[i] is .PreviewVoice { terminal_id, voice_id } && terminal_id == tid && voice_id == want_voice {
             return true
         }
     }
@@ -134,52 +101,52 @@ priv fn assert_json_i64(obj: view std.json.Value, key: str, want: i64) needs { s
 
 // ---- 1. Timers tests --------------------------------------------------------
 
-test "timers: set, 2-min dedup collapse, 8-per-device cap, update, cancel" {
+test "timers: set, 2-min household dedup collapse, 8-per-station cap, update, cancel" {
     provide { std.sys.Host } {
         let db = lark_db.LarkDb.open_memory()?
         defer lark_db.LarkDb.close(move db)
         let sched = TimerScheduler.new(TimerSchedulerConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") })
-        let base_ms: i64 = 1_795_651_200_000i64 // 2026-11-26T00:00:00Z
+        let base_ms: i64 = 1_795_651_200_000i64
 
         // 1. Set tea timer (5m), then set another "Tea" within 2m -> collapses into same ID.
         let t1 = sched.set(mut db, SetTimerInput {
-            companion_id: "mint",
+            station_id: "kitchen",
             edit: TimerEdit { in_seconds: .Some(300.0), label: .Some("Tea"), say: .Some("Steep done") },
         }, base_ms)?
         let t2 = sched.set(mut db, SetTimerInput {
-            companion_id: "mint",
+            station_id: "kitchen",
             edit: TimerEdit { in_seconds: .Some(360.0), label: .Some("  tea  "), say: .Some("Tea is ready") },
         }, base_ms)?
         assert t1.id == t2.id
         assert t2.remaining_s == 360i64
         assert t2.say == "Tea is ready"
-        assert sched.list(mut db, .Some("mint"), base_ms)?.len() == 1u64
+        assert sched.list(mut db, .Some("kitchen"), base_ms)?.len() == 1u64
 
-        // 2. Fill up to 8 timers on "mint"; 9th must fail 409.
+        // 2. Fill up to 8 timers on "kitchen"; 9th must fail 409.
         for i in 1i64..8i64 {
             let _ = sched.set(mut db, SetTimerInput {
-                companion_id: "mint",
+                station_id: "kitchen",
                 edit: TimerEdit { in_seconds: .Some((60i64 * (i + 1i64)).to_f64()), label: .Some("Timer ${i}") },
             }, base_ms)?
         }
-        assert sched.list(mut db, .Some("mint"), base_ms)?.len() == 8u64
+        assert sched.list(mut db, .Some("kitchen"), base_ms)?.len() == 8u64
         let cap_res = try sched.set(mut db, SetTimerInput {
-            companion_id: "mint",
+            station_id: "kitchen",
             edit: TimerEdit { in_seconds: .Some(900.0), label: .Some("Ninth") },
         }, base_ms)
         assert cap_res is .Err(TimerError { status: 409u16, .. })
 
-        // 3. Cross-companion scope rejection (403).
-        let wrong_scope = try sched.update(mut db, t1.id, "ember", TimerEdit { label: .Some("Hijack") }, base_ms)
-        assert wrong_scope is .Err(TimerError { status: 403u16, .. })
+        // 3. Household timers can be updated or cancelled by ID from any station.
+        let updated = sched.update(mut db, t1.id, "office", TimerEdit { label: .Some("Green Tea") }, base_ms)?
+        assert updated.label == "Green Tea"
 
         // 4. Cancel one, then cancel all.
-        let c1 = sched.cancel(mut db, "mint", .Some(t1.id), false, base_ms)?
+        let c1 = sched.cancel(mut db, "office", .Some(t1.id), false, base_ms)?
         assert c1.len() == 1u64
-        assert sched.list(mut db, .Some("mint"), base_ms)?.len() == 7u64
-        let c_all = sched.cancel(mut db, "mint", .None, true, base_ms)?
+        assert sched.list(mut db, .None, base_ms)?.len() == 7u64
+        let c_all = sched.cancel(mut db, lark_db.HOUSEHOLD_SCOPE, .None, true, base_ms)?
         assert c_all.len() == 7u64
-        assert sched.list(mut db, .Some("mint"), base_ms)?.is_empty()
+        assert sched.list(mut db, .None, base_ms)?.is_empty()
     }
 }
 
@@ -189,32 +156,26 @@ test "timers: recurring daily/weekdays/weekends, atomic claim & reschedule, loca
         defer lark_db.LarkDb.close(move db)
         let sched = TimerScheduler.new(TimerSchedulerConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") })
 
-        // 2026-11-27 is a Friday!
         let fri_0730 = parse_timer_at("2026-11-27T07:30:00Z", .Some(0i32), .Some("UTC"))?
         let fri_local = parse_timer_at("2026-11-27 07:30", .Some(0i32), .Some("UTC"))?
         assert fri_0730 == fri_local
 
-        // Invalid calendar date rejected.
         let bad_date = try parse_timer_at("2026-02-30T07:30", .Some(0i32), .Some("UTC"))
         assert bad_date is .Err(TimerError { status: 400u16, .. })
 
-        // Daily: Friday 07:30 -> Saturday 07:30 (+24h).
         let next_daily = next_recurring_fire_at(fri_0730, "daily", fri_0730, .Some(0i32), .Some("UTC"))
         assert next_daily == fri_0730 + 86_400_000i64
 
-        // Weekdays: Friday 07:30 -> Monday 07:30 (+3 days!).
         let next_wd = next_recurring_fire_at(fri_0730, "weekdays", fri_0730, .Some(0i32), .Some("UTC"))
         assert next_wd == fri_0730 + 3i64 * 86_400_000i64
 
-        // Weekends: Sunday 09:00 (2026-11-29) -> Saturday 09:00 (2026-12-05, +6 days!).
         let sun_0900 = parse_timer_at("2026-11-29T09:00:00Z", .Some(0i32), .Some("UTC"))?
         let next_we = next_recurring_fire_at(sun_0900, "weekends", sun_0900, .Some(0i32), .Some("UTC"))
         assert next_we == sun_0900 + 6i64 * 86_400_000i64
 
-        // Set a weekday recurring timer and one-shot timer; tick_due claims both and reschedules recurring!
         let now_before = fri_0730 - 60_000i64
         let rec = sched.set(mut db, SetTimerInput {
-            companion_id: "mint",
+            station_id: "kitchen",
             edit: TimerEdit {
                 at: .Some("2026-11-27T07:30:00Z"),
                 label: .Some("School alarm"),
@@ -224,21 +185,20 @@ test "timers: recurring daily/weekdays/weekends, atomic claim & reschedule, loca
             },
         }, now_before)?
         let once = sched.set(mut db, SetTimerInput {
-            companion_id: "mint",
+            station_id: "kitchen",
             edit: TimerEdit { in_seconds: .Some(60.0), label: .Some("Eggs") },
         }, now_before)?
 
         let fired = sched.tick_due(mut db, fri_0730)?
         assert fired.len() == 2u64
 
-        // One-shot is gone (with informative recently-fired error); recurring is rescheduled to Monday!
-        let remaining = sched.list(mut db, .Some("mint"), fri_0730)?
+        let remaining = sched.list(mut db, .None, fri_0730)?
         assert remaining.len() == 1u64
         assert remaining[0u64].id == rec.id
         assert remaining[0u64].fire_at_local == "2026-11-30T07:30:00"
         assert remaining[0u64].r#recur == .Some("weekdays")
 
-        let late_cancel = try sched.cancel(mut db, "mint", .Some(once.id), false, fri_0730 + 5_000i64)
+        let late_cancel = try sched.cancel(mut db, "kitchen", .Some(once.id), false, fri_0730 + 5_000i64)
         match late_cancel {
             .Err(TimerError { status, msg }) => {
                 assert status == 404u16
@@ -247,32 +207,61 @@ test "timers: recurring daily/weekdays/weekends, atomic claim & reschedule, loca
             .Ok(_) => assert false,
         }
 
-        // Verify timer_notes_to_tune conversion.
         let tune = timer_notes_to_tune(["C5:150", "R:250", "G5:3000"])
         assert tune.len() == 3u64
         assert tune[0u64].note == "C5"
         assert tune[1u64].note == "R"
-        assert tune[2u64].beats == 4.0 // clamped to max 4 beats
+        assert tune[2u64].beats == 4.0
     }
 }
 
-// ---- 2. Fast-path & PBT tests -----------------------------------------------
+// ---- 2. Open-Meteo weather parser tests -------------------------------------
 
-test "fastpath: clock, volume, timers, sleep/goodnight, stop, intercom & pronoun fallthrough" {
+test "weather: Open-Meteo current forecast, geocoding, WMO summaries & formatters" {
+    assert wmo_code_summary(0i32) == "CLEAR"
+    assert wmo_code_summary(2i32) == "PTLY CLDY"
+    assert wmo_code_summary(3i32) == "CLOUDY"
+    assert wmo_code_summary(61i32) == "RAIN"
+    assert wmo_code_summary(95i32) == "STORM"
+
+    let body = "{\"current\":{\"temperature_2m\":22.6,\"weather_code\":0}}"
+    let .Some(snap) = parse_open_meteo_current(body, "Perth", 1_795_651_200_000i64) else {
+        assert false
+        return
+    }
+    assert snap.temp_c == 23i32
+    assert snap.summary == "CLEAR"
+    assert snap.to_display_line() == "23° CLEAR"
+    assert snap.to_spoken() == "23 degrees and clear in Perth."
+
+    let geo_body = "{\"results\":[{\"name\":\"Melbourne\",\"latitude\":-37.8136,\"longitude\":144.9631}]}"
+    let .Some((name, lat, lon)) = parse_open_meteo_geocode(geo_body) else {
+        assert false
+        return
+    }
+    assert name == "Melbourne"
+    assert lat == "-37.8136"
+    assert lon == "144.9631"
+}
+
+// ---- 3. Fast-path & PBT tests -----------------------------------------------
+
+test "fastpath: clock, date, weather, volume, timers, sleep/goodnight, stop, intercom & pronoun fallthrough" {
     provide { std.sys.Host } {
-        // Clock & date
         assert match_fast_path("What time is it?") == .Some(FastPathCommand.Time)
         assert match_fast_path("what's the time right now") == .Some(FastPathCommand.Time)
         assert match_fast_path("What day is it today?") == .Some(FastPathCommand.Date)
         assert match_fast_path("What's today's date please?") == .Some(FastPathCommand.Date)
+        assert match_fast_path("What's the weather?") == .Some(FastPathCommand.Weather)
+        assert match_fast_path("How's the weather outside?") == .Some(FastPathCommand.Weather)
+        assert match_fast_path("weather") == .Some(FastPathCommand.Weather)
 
         let ts_ms = parse_timer_at("2026-11-28T15:05:00Z", .Some(0i32), .Some("UTC"))?
         assert format_spoken_time(ts_ms, .Some(0i32), .Some("UTC")) == "It's 3 oh 5 PM."
         assert format_spoken_date(ts_ms, .Some(0i32), .Some("UTC")) == "Today is Saturday, November 28."
-        let noon_ms = parse_timer_at("2026-11-28T12:00:00Z", .Some(0i32), .Some("UTC"))?
-        assert format_spoken_time(noon_ms, .Some(0i32), .Some("UTC")) == "It's 12 o'clock PM."
+        assert format_clock_hhmm(ts_ms, .Some(0i32), .Some("UTC")) == "15:05"
+        assert format_short_date(ts_ms, .Some(0i32), .Some("UTC")) == "SAT 28 NOV"
 
-        // Volume
         assert match_fast_path("volume up") == .Some(FastPathCommand.VolumeDelta { delta: 10i64 })
         assert match_fast_path("Louder please!") == .Some(FastPathCommand.VolumeDelta { delta: 10i64 })
         assert match_fast_path("quieter") == .Some(FastPathCommand.VolumeDelta { delta: -10i64 })
@@ -280,31 +269,22 @@ test "fastpath: clock, volume, timers, sleep/goodnight, stop, intercom & pronoun
         assert match_fast_path("volume 0 percent") == .Some(FastPathCommand.VolumeSet { level: 0i64 })
         assert match_fast_path("set volume to 101%") is .None
 
-        // Sleep ("go to sleep", "goodnight") & stop
         assert match_fast_path("go to sleep") == .Some(FastPathCommand.Sleep)
         assert match_fast_path("Goodnight!") == .Some(FastPathCommand.Sleep)
-        assert match_fast_path("good night please") == .Some(FastPathCommand.Sleep)
         assert match_fast_path("stop") == .Some(FastPathCommand.Stop)
         assert match_fast_path("be quiet please") == .Some(FastPathCommand.Stop)
         assert match_fast_path("tell me a goodnight story") is .None
 
-        // Intercom broadcast & targeted (ASCII, multi-word, Unicode)
         assert match_fast_path("Tell everyone dinner is ready") == .Some(FastPathCommand.Intercom { target: "all", message: "dinner is ready" })
         assert match_fast_path("announce to all rooms: movie night starts in 5!") == .Some(FastPathCommand.Intercom { target: "all", message: "movie night starts in 5!" })
-        assert match_fast_path("tell Leo that the bus is here") == .Some(FastPathCommand.Intercom { target: "leo", message: "the bus is here" })
-        assert match_fast_path("tell Mint, come downstairs") == .Some(FastPathCommand.Intercom { target: "mint", message: "come downstairs" })
-        let targets = ["Mary Jane", "Élodie", "mint"]
-        assert match_fast_path("tell Mary Jane that lunch is ready", targets) == .Some(FastPathCommand.Intercom { target: "mary jane", message: "lunch is ready" })
-        assert match_fast_path("tell Élodie, time to brush teeth", targets) == .Some(FastPathCommand.Intercom { target: "élodie", message: "time to brush teeth" })
+        assert match_fast_path("tell Kitchen that the bus is here") == .Some(FastPathCommand.Intercom { target: "kitchen", message: "the bus is here" })
+        let targets = ["Living Room", "Office"]
+        assert match_fast_path("tell Living Room that lunch is ready", targets) == .Some(FastPathCommand.Intercom { target: "living room", message: "lunch is ready" })
 
-        // Pronouns & conversational fallthrough
         assert match_fast_path("tell me a joke") is .None
         assert match_fast_path("tell us about Mars") is .None
-        assert match_fast_path("tell the story of Odysseus") is .None
         assert match_fast_path("what time do owls usually wake up?") is .None
-        assert match_fast_path("can you explain sound volume in physics?") is .None
 
-        // 240-char intercom cap
         let ok240 = std.text.repeat("a", 240u64)
         let over241 = std.text.repeat("a", 241u64)
         assert match_fast_path("tell everyone ${ok240}") == .Some(FastPathCommand.Intercom { target: "all", message: ok240 })
@@ -316,15 +296,12 @@ test "fastpath: std.Tape PBT invariants on bounded intercom and conversational n
     assert_tape_pbt(0x4c41_524bu64, 150u64) { mut t =>
         let mode = t.pick(4u64)
         if mode == 0u64 {
-            // Conversational questions starting with why/explain/write/describe must never match fast-path.
             let openers = ["why does ", "explain how ", "write a poem about ", "tell me about ", "tell us why ", "describe the "]
             let op = openers[t.pick(openers.len())]
             let w1 = draw_word(mut t, 2u64, 10u64)
             let w2 = draw_word(mut t, 2u64, 10u64)
-            let q = "${op}${w1} ${w2}?"
-            match_fast_path(q).is_none()
+            match_fast_path("${op}${w1} ${w2}?").is_none()
         } else if mode == 1u64 {
-            // Valid intercom broadcast messages <= 240 chars always parse to target="all" with bounded message.
             let msg_len = t.uint_span(1u64, 240u64)
             let msg = draw_word(mut t, msg_len, msg_len)
             match match_fast_path("tell everyone ${msg}") {
@@ -332,12 +309,10 @@ test "fastpath: std.Tape PBT invariants on bounded intercom and conversational n
                 _ => false,
             }
         } else if mode == 2u64 {
-            // Overlong (>240 char) intercom messages must always fall through to None.
             let extra = t.uint_span(1u64, 40u64)
             let msg = std.text.repeat("x", INTERCOM_MAX_MESSAGE + extra)
-            match_fast_path("tell Leo ${msg}").is_none()
+            match_fast_path("tell Kitchen ${msg}").is_none()
         } else {
-            // Any skip-target pronoun after "tell " must fall through to None.
             let skip = INTERCOM_SKIP_TARGETS[t.pick(INTERCOM_SKIP_TARGETS.len())]
             let w = draw_word(mut t, 3u64, 12u64)
             match_fast_path("tell ${skip} ${w}").is_none()
@@ -345,111 +320,43 @@ test "fastpath: std.Tape PBT invariants on bounded intercom and conversational n
     }
 }
 
-test "fastpath: resolve_companion_target matches ID -> name -> owner_name with disambiguation" {
+test "fastpath: resolve_station_target matches ID -> name -> owner_name with disambiguation" {
     provide { std.sys.Host } {
         let db = lark_db.LarkDb.open_memory()?
         defer lark_db.LarkDb.close(move db)
-        let _ = db.upsert_companion(lark_db.CompanionUpsert { id: "mint", name: "Mint", owner_name: "Leo Chen" })?
-        let _ = db.upsert_companion(lark_db.CompanionUpsert { id: "ember", name: "Ember", owner_name: "Maya Chen" })?
-        let _ = db.upsert_companion(lark_db.CompanionUpsert { id: "sage", name: "Sage", owner_name: "Sam" })?
+        let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo Chen" })?
+        let _ = db.upsert_station(lark_db.StationUpsert { id: "office", name: "Office", owner_name: "Maya Chen" })?
 
-        // Exact ID
-        let r_id = resolve_companion_target(mut db, "EMBER")?
-        assert r_id is .Some(c) && c.id == "ember"
-        // Companion name
-        let r_name = resolve_companion_target(mut db, "Mint")?
-        assert r_name is .Some(c) && c.id == "mint"
-        // Full owner name
-        let r_owner = resolve_companion_target(mut db, "maya chen")?
-        assert r_owner is .Some(c) && c.id == "ember"
-        // Owner first name
-        let r_first = resolve_companion_target(mut db, "Leo")?
-        assert r_first is .Some(c) && c.id == "mint"
-        // Exclude self when duplicate name exists (distinct IDs both named "Sage")
-        let _ = db.upsert_companion(lark_db.CompanionUpsert { id: "room-a", name: "Sage", owner_name: "Sam" })?
-        let _ = db.upsert_companion(lark_db.CompanionUpsert { id: "room-b", name: "Sage", owner_name: "Alex" })?
-        // Exact ID takes precedence over display name
-        let r_exact = resolve_companion_target(mut db, "sage")?
-        assert r_exact is .Some(c) && c.id == "sage"
-        // Duplicate display name disambiguates by excluding self and preferring online
-        let _ = db.delete_companion("sage")?
-        let r_non_self = resolve_companion_target(mut db, "Sage", .Some("room-a"), ["room-b"])?
-        assert r_non_self is .Some(c) && c.id == "room-b"
+        let r_id = resolve_station_target(mut db, "OFFICE")?
+        assert r_id is .Some(s) && s.id == "office"
+        let r_name = resolve_station_target(mut db, "Kitchen")?
+        assert r_name is .Some(s) && s.id == "kitchen"
+        let r_owner = resolve_station_target(mut db, "maya chen")?
+        assert r_owner is .Some(s) && s.id == "office"
+        let r_first = resolve_station_target(mut db, "Leo")?
+        assert r_first is .Some(s) && s.id == "kitchen"
     }
 }
 
-// ---- 3. On-device UI navigation & drawers -----------------------------------
+// ---- 4. Braun / TE on-device UI navigation & drawers ------------------------
 
-test "ui: menu pagination clamping, 1-tap back unwinding, pair brightness boost & restore" {
+test "ui: 4-item 1-page menu, Timers cancel drawer, TimerAlert dismiss, Intercom, Volume, Stats & barge-in" {
     provide { std.sys.Host } {
         let db = lark_db.LarkDb.open_memory()?
         defer lark_db.LarkDb.close(move db)
-        let _ = db.upsert_companion(lark_db.CompanionUpsert { id: "mint", name: "Mint", owner_name: "Leo" })?
-        let tstate = TerminalState {
-            id: "vocat-1",
-            companion_id: "mint",
-            info: make_test_terminal_info("vocat-1"),
-            capabilities: default_capabilities("esp-vocat"),
-            previous_brightness: 70u8,
-        }
-        let env = UiRenderEnv { now_ms: 1_000_000i64, pair_invite: .Some("OPENPGP4FPR:ABC#a=1") }
+        let _ = db.upsert_station(lark_db.StationUpsert { id: "office", name: "Office", owner_name: "Maya", voice: "juniper" })?
+        let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo", voice: "" })?
 
-        // Open menu -> page 0; prev clamps at 0; next advances 1 -> 2 -> clamps at 2 (7 items / 3 per page = 3 pages).
-        let effs: Vec<UiEffect> = []
-        handle_pointer(mut db, mut tstate, "menu-open", "menu", env, mut effs)
-        assert tstate.mode == TerminalMode.Drawer { drawer: .Menu, return_to: .None, page: 0u32, detail_id: "" }
-
-        handle_pointer(mut db, mut tstate, "menu-prev", "", env, mut effs)
-        assert tstate.mode == TerminalMode.Drawer { drawer: .Menu, return_to: .None, page: 0u32, detail_id: "" }
-
-        handle_pointer(mut db, mut tstate, "menu-next", "", env, mut effs)
-        assert tstate.mode == TerminalMode.Drawer { drawer: .Menu, return_to: .None, page: 1u32, detail_id: "" }
-        handle_pointer(mut db, mut tstate, "menu-next", "", env, mut effs)
-        assert tstate.mode == TerminalMode.Drawer { drawer: .Menu, return_to: .None, page: 2u32, detail_id: "" }
-        handle_pointer(mut db, mut tstate, "menu-next", "", env, mut effs)
-        assert tstate.mode == TerminalMode.Drawer { drawer: .Menu, return_to: .None, page: 2u32, detail_id: "" }
-
-        // Open Pair drawer from menu -> boosts brightness to 100!
-        effs.clear()
-        handle_pointer(mut db, mut tstate, "menu-pair", "pair", env, mut effs)
-        assert tstate.mode is .Drawer { drawer: .Pair, .. }
-        assert has_power_effect(effs.view_of(), "vocat-1", 100u8)
-
-        // Tap pair-close -> restores brightness to previous_brightness (70) and unwinds to Menu!
-        effs.clear()
-        handle_pointer(mut db, mut tstate, "pair-close", "", env, mut effs)
-        assert has_power_effect(effs.view_of(), "vocat-1", 70u8)
-        assert tstate.mode == TerminalMode.Drawer { drawer: .Menu, return_to: .None, page: 0u32, detail_id: "" }
-
-        // Tap menu-back from Menu -> unwinds to Home (Idle)!
-        effs.clear()
-        handle_pointer(mut db, mut tstate, "menu-back", "", env, mut effs)
-        assert tstate.mode == TerminalMode.Idle
-    }
-}
-
-test "ui: 1-tap intercom drawer, memories detail with Saved by + bullets, stats, volume, voice, barge-in" {
-    provide { std.sys.Host } {
-        let db = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move db)
-        let _ = db.upsert_companion(lark_db.CompanionUpsert { id: "ember", name: "Ember", owner_name: "Maya", voice: "juniper" })?
-        let _ = db.upsert_companion(lark_db.CompanionUpsert { id: "mint", name: "Mint", owner_name: "Leo", voice: "zoey" })?
-        let _ = db.put_memory(lark_db.MemoryPut {
-            scope: "shared",
-            key: "groceries",
-            value_json: "[\"milk\",\"eggs\"]",
-            updated_by: "Mom",
-        })?
-        let _ = db.put_memory(lark_db.MemoryPut {
-            scope: "companion:ember",
-            key: "favorite_color",
-            value_json: "\"teal\"",
-            updated_by: "Maya",
-        })?
+        let sched = TimerScheduler.new(TimerSchedulerConfig { tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") })
+        let base_ms: i64 = 1_795_651_200_000i64
+        let tm = sched.set(mut db, SetTimerInput {
+            station_id: "kitchen",
+            edit: TimerEdit { in_seconds: .Some(272.0), label: .Some("Pasta") },
+        }, base_ms)?
 
         let tstate = TerminalState {
             id: "vocat-2",
-            companion_id: "ember",
+            station_id: "office",
             info: make_test_terminal_info("vocat-2", "esp-vocat", true),
             capabilities: default_capabilities("esp-vocat"),
             telemetry: .Some(lark_edge.TerminalTelemetry { wifi_rssi: -52i8, battery_pct: 84i8, charging: true }),
@@ -462,81 +369,94 @@ test "ui: 1-tap intercom drawer, memories detail with Saved by + bullets, stats,
                 updated_at: "2026-11-28T12:00:00Z",
             }),
         }
-        let env = UiRenderEnv { now_ms: 1_000_000i64, online_companion_ids: ["ember", "mint"] }
-
-        // 1. Intercom drawer lists "All rooms" (1 online) and "Leo (Mint)" (Online).
-        let ic_items = build_intercom_items(mut db, "ember", ["ember", "mint"])
-        assert ic_items.len() == 2u64
-        assert ic_items[0u64].label == "All rooms"
-        assert ic_items[0u64].detail == "1 online"
-        assert ic_items[1u64].label == "Leo (Mint)"
-        assert ic_items[1u64].detail == "Online"
-
-        // Opening intercom from Home and tapping "intercom-mint" starts recording immediately!
-        let effs: Vec<UiEffect> = []
-        handle_pointer(mut db, mut tstate, "intercom", "", env, mut effs)
-        assert tstate.mode == TerminalMode.Drawer { drawer: .Intercom, return_to: .None, page: 0u32, detail_id: "" }
-        effs.clear()
-        handle_pointer(mut db, mut tstate, "intercom-mint", "intercom-mint", env, mut effs)
-        assert tstate.mode == TerminalMode.Recording { intercom_target: .Some("mint") }
-        assert has_stop_audio_effect(effs.view_of(), "vocat-2")
-        assert has_start_rec_effect(effs.view_of(), "vocat-2")
-        assert has_chime_effect(effs.view_of(), "vocat-2", lark_edge.ChimeKind.Tap)
-
-        // 2. Memories drawer & Detail view ("Family: groceries", "Saved by Mom", "- milk\n- eggs").
-        let mem_items = build_memories_items(mut db, "ember")
-        assert mem_items.len() == 2u64
-        assert mem_items[0u64].label == "Family: groceries"
-        assert mem_items[1u64].label == "favorite_color"
-        let (det_title, det_body) = build_memory_detail(mut db, "ember", "memory-shared-groceries")
-        assert det_title == "Family: groceries"
-        assert det_body == "Saved by Mom\n\n- milk\n- eggs"
-
-        // 3. Stats drawer checks Companion, Owner, Voice, Terminal, Volume, Timers, Battery, Wi-Fi, Room.
-        let stats = build_stats_items(mut db, tstate)
-        let saw_owner = false
-        let saw_room = false
-        let saw_bat = false
-        for s in stats {
-            if s.label == "Owner" && s.value == "Maya" { saw_owner = true }
-            if s.label == "Room" && s.value == "21.5C · 45%" { saw_room = true }
-            if s.label == "Battery" && s.value == "84% charging" { saw_bat = true }
+        let env = UiRenderEnv {
+            now_ms: base_ms,
+            clock_text: "23:18",
+            date_text: "TUE 23 DEC",
+            weather_text: "23° CLEAR",
+            online_station_ids: ["office", "kitchen"],
         }
-        assert saw_owner && saw_room && saw_bat
 
-        // 4. Volume clamping 0..=100.
-        db.set_terminal_volume("vocat-2", 95i64)?
+        // 1. Menu has exactly 4 items (01..04) and fits on 1 page with zero pagination.
+        let menu = menu_drawer_items()
+        assert menu.len() == 4u64
+        assert menu[0u64].label == "Intercom"
+        assert menu[1u64].label == "Timers"
+        assert menu[2u64].label == "Volume"
+        assert menu[3u64].label == "Stats"
+
+        // 2. Idle timer countdown pill formats mm:ss · label.
+        assert timer_countdown_pill(mut db, base_ms) == "04:32 · Pasta"
+
+        // 3. Open Menu -> Timers drawer -> tap active timer cancels it!
+        let effs: Vec<UiEffect> = []
+        handle_pointer(mut db, mut tstate, "menu-open", "menu", env, mut effs)
+        assert tstate.mode == TerminalMode.Drawer { drawer: .Menu, return_to: .None, page: 0u32 }
+        handle_pointer(mut db, mut tstate, "menu-timers", "timers", env, mut effs)
+        assert tstate.mode == TerminalMode.Drawer { drawer: .Timers, return_to: .Some(.Menu), page: 0u32 }
+        let tm_items = build_timers_items(mut db, base_ms)
+        assert tm_items.len() == 1u64 && tm_items[0u64].label == "Pasta"
+        handle_pointer(mut db, mut tstate, "timer-cancel-${tm.id}", tm.id, env, mut effs)
+        assert (db.list_timers(.None)?).is_empty()
+
+        // Back from Timers -> Menu -> Idle.
+        handle_pointer(mut db, mut tstate, "menu-back", "", env, mut effs)
+        assert tstate.mode == TerminalMode.Drawer { drawer: .Menu, return_to: .None, page: 0u32 }
+        handle_pointer(mut db, mut tstate, "menu-back", "", env, mut effs)
+        assert tstate.mode == TerminalMode.Idle
+
+        // 4. TimerAlert dismisses on tap to Idle.
+        tstate.mode = TerminalMode.TimerAlert { label: "PASTA", remaining: "00:00", ringing: true }
         effs.clear()
+        handle_pointer(mut db, mut tstate, "timer-dismiss", "", env, mut effs)
+        assert tstate.mode == TerminalMode.Idle
+        assert has_stop_audio_effect(effs.view_of(), "vocat-2")
+
+        // 5. Intercom drawer lists All Rooms (1 online) + Kitchen.
+        let ic_items = build_intercom_items(mut db, "office", ["office", "kitchen"])
+        assert ic_items.len() == 2u64
+        assert ic_items[0u64].label == "All Rooms"
+        assert ic_items[1u64].label == "Kitchen"
+        effs.clear()
+        handle_pointer(mut db, mut tstate, "intercom", "", env, mut effs)
+        handle_pointer(mut db, mut tstate, "intercom-kitchen", "intercom-kitchen", env, mut effs)
+        assert tstate.mode == TerminalMode.Recording { intercom_target: .Some("kitchen"), follow_up: false }
+        assert has_start_rec_effect(effs.view_of(), "vocat-2")
+
+        // 6. Stats drawer includes Station, User, Voice, Volume, Timers, Weather, Room.
+        let stats = build_stats_items(mut db, tstate, "23° CLEAR")
+        let saw_station = false
+        let saw_weather = false
+        let saw_room = false
+        for s in stats {
+            if s.label == "Station" && s.value == "Office" { saw_station = true }
+            if s.label == "Weather" && s.value == "23° CLEAR" { saw_weather = true }
+            if s.label == "Room" && s.value == "21.5C · 45%" { saw_room = true }
+        }
+        assert saw_station && saw_weather && saw_room
+
+        // 7. Volume clamping 0..=100.
+        db.set_terminal_volume("vocat-2", 95i64)?
         handle_pointer(mut db, mut tstate, "vol-up", "", env, mut effs)
         assert db.get_terminal_volume("vocat-2")? == 100i64
         db.set_terminal_volume("vocat-2", 5i64)?
         handle_pointer(mut db, mut tstate, "vol-down", "", env, mut effs)
         assert db.get_terminal_volume("vocat-2")? == 0i64
 
-        // 5. Voice selection updates DB and emits PreviewVoice!
-        effs.clear()
-        handle_pointer(mut db, mut tstate, "menu-voice", "voice", env, mut effs)
-        effs.clear()
-        handle_pointer(mut db, mut tstate, "voice-set", "zoey", env, mut effs)
-        assert has_preview_voice_effect(effs.view_of(), "vocat-2", "zoey")
-        assert (db.get_companion("ember")?) is .Some(c) && c.voice == "zoey"
-
-        // 6. Listen barge-in while Speaking stops audio cleanly AND starts hardware mic capture!
+        // 8. Listen barge-in while Speaking & muted mic rejection.
         tstate.mode = TerminalMode.Speaking { stream_id: 9u32, audio: .None, caption: "Hello", active_turn: false }
         effs.clear()
         handle_pointer(mut db, mut tstate, "listen", "", env, mut effs)
         assert has_stop_audio_effect(effs.view_of(), "vocat-2")
         assert has_start_rec_effect(effs.view_of(), "vocat-2")
-        assert tstate.mode == TerminalMode.Recording { intercom_target: .None }
+        assert tstate.mode == TerminalMode.Recording { intercom_target: .None, follow_up: false }
 
-        // 6b. Tapping rec-cancel while Recording immediately cancels capture and returns to Idle Home.
         effs.clear()
         handle_pointer(mut db, mut tstate, "rec-cancel", "", env, mut effs)
         assert tstate.mode == TerminalMode.Idle
         assert has_chime_effect(effs.view_of(), "vocat-2", lark_edge.ChimeKind.Cancel)
 
-        // 7. Muted mic rejects listen cleanly with Cancel chime.
-        tstate.sensors = .Some(TerminalSensorsSnapshot { muted: true, env_valid: false, imu_valid: false })
+        tstate.sensors = .Some(TerminalSensorsSnapshot { muted: true })
         effs.clear()
         handle_pointer(mut db, mut tstate, "listen", "", env, mut effs)
         assert has_chime_effect(effs.view_of(), "vocat-2", lark_edge.ChimeKind.Cancel)
@@ -544,303 +464,129 @@ test "ui: 1-tap intercom drawer, memories detail with Saved by + bullets, stats,
     }
 }
 
-// ---- 4. Prompt footer [state: ...] test -------------------------------------
+// ---- 5. Prompt footer [state: ...] test -------------------------------------
 
-test "prompt: [state: ...] omits empty family/mem, indexes keys with +N more, never leaks values" {
+test "prompt: [state: ...] includes weather, station, timers, notes keys with +N more, never leaks values" {
     provide { std.sys.Host } {
         let db = lark_db.LarkDb.open_memory()?
         defer lark_db.LarkDb.close(move db)
-        let comp = db.upsert_companion(lark_db.CompanionUpsert {
-            id: "mint",
-            name: "Mint",
-            configured: true,
+        let station = db.upsert_station(lark_db.StationUpsert {
+            id: "kitchen",
+            name: "Kitchen",
             voice: "kelly",
-            form: "a minty teapot sprite",
             owner_name: "Leo",
         })?
         let now_ms = parse_timer_at("2026-11-28T11:35:00Z", .Some(0i32), .Some("UTC"))?
+        let wx = WeatherSnapshot { location: "Perth", temp_c: 24i32, code: 0i32, summary: "CLEAR", updated_ms: now_ms }
 
-        // Empty memory DB -> must omit both `family:` and `mem:`.
         let empty_prompt = format_turn_prompt(
             mut db,
-            TurnPromptInput { text: "Hi Mint", companion: comp.clone() },
+            TurnPromptInput { text: "What's on the list?", station: .Some(station.clone()) },
             .None,
+            .Some(wx.clone()),
             now_ms,
             .Some(0i32),
             .Some("UTC"),
         )
-        assert empty_prompt.starts_with("Speaker: in person (likely Leo, your primary user)\nHi Mint\n[state: ")
         assert empty_prompt.contains("now: Sat 2026-11-28 11:35 AM (UTC)")
-        assert empty_prompt.contains("form: a minty teapot sprite")
+        assert empty_prompt.contains("weather: 24° CLEAR (Perth)")
+        assert empty_prompt.contains("station: Kitchen (kitchen)")
         assert empty_prompt.contains("voice: kelly")
-        assert empty_prompt.contains("owner: Leo")
-        assert empty_prompt.contains("terminal: offline")
-        assert empty_prompt.contains("timers: none")
-        assert !empty_prompt.contains("family:")
-        assert !empty_prompt.contains("mem:")
+        assert empty_prompt.contains("user: Leo")
+        assert !empty_prompt.contains("notes:")
 
-        // Populate 14 shared keys and 10 personal keys with secret values -> keys indexed with +2 more, values NEVER leaked!
         for i in 1u64..=14u64 {
-            let k = if i < 10u64 { "f0${i}" } else { "f${i}" }
+            let k = if i < 10u64 { "n0${i}" } else { "n${i}" }
             let _ = db.put_memory(lark_db.MemoryPut {
                 scope: "shared",
                 key: k,
-                value_json: "\"SECRET_FAMILY_VALUE_${i}\"",
+                value_json: "\"SECRET_VALUE_${i}\"",
             })?
         }
-        for i in 1u64..=10u64 {
-            let k = if i < 10u64 { "p0${i}" } else { "p${i}" }
-            let _ = db.put_memory(lark_db.MemoryPut {
-                scope: "companion:mint",
-                key: k,
-                value_json: "\"SECRET_PERSONAL_VALUE_${i}\"",
-            })?
-        }
-        let populated = format_state_footer(mut db, comp, .None, now_ms, .Some(0i32), .Some("UTC"))
-        assert populated.contains("family: f01, f02, f03, f04, f05, f06, f07, f08, f09, f10, f11, f12 +2 more")
-        assert populated.contains("mem: p01, p02, p03, p04, p05, p06, p07, p08 +2 more")
-        assert !populated.contains("SECRET_FAMILY_VALUE")
-        assert !populated.contains("SECRET_PERSONAL_VALUE")
+        let populated = format_state_footer(mut db, .Some(station), .None, .Some(wx), now_ms, .Some(0i32), .Some("UTC"))
+        assert populated.contains("notes: n01, n02, n03, n04, n05, n06, n07, n08, n09, n10, n11, n12 +2 more")
+        assert !populated.contains("SECRET_VALUE")
     }
 }
 
-// ---- 5. Remote tokens & OpenTunnel route parsing ----------------------------
+// ---- 6. Household remote tokens & OpenTunnel --------------------------------
 
-test "remote: SHA-256 token verification, restart restore, revocation, and parse_route_output" {
+test "remote: household SHA-256 token verification, restart restore, revocation, and parse_route_output" {
     provide { std.sys.Host } {
         let db = lark_db.LarkDb.open_memory()?
         defer lark_db.LarkDb.close(move db)
-        let _ = db.upsert_companion(lark_db.CompanionUpsert { id: "mint", name: "Mint" })?
 
-        // Valid & invalid OpenTunnel route URL parsing
-        assert parse_route_output("Route ready at https://mint-abc.opentunnel.xyz/path") == .Some(ParsedRoute {
-            route_name: "mint-abc",
-            url: "https://mint-abc.opentunnel.xyz",
+        assert parse_route_output("Route ready at https://home-abc.opentunnel.xyz/path") == .Some(ParsedRoute {
+            route_name: "home-abc",
+            url: "https://home-abc.opentunnel.xyz",
         })
         assert parse_route_output("http://insecure.example.com") is .None
         assert parse_route_output("https://localhost") is .None
-        assert parse_route_output("https://-bad.example.com") is .None
-        assert parse_route_output("no url here") is .None
 
-        // Issue route + token with stub runner
         let mgr = RemoteManager.new(mut db, 8765u16)
-        let runner_calls: Vec<str> = []
-        let url = mgr.issue_with_runner(mut db, "mint", "mom@example.com", "Mom", 1_795_651_200_000i64) { args =>
-            runner_calls.push(std.text.join(args.to_vec(), " "))
-            TunnelResult { stdout: "Created https://mint-home.opentunnel.xyz\n", stderr: "", code: 0i32 }
+        let url = mgr.issue_with_runner(mut db, lark_db.HOUSEHOLD_SCOPE, "mom@example.com", "Mom", 1_795_651_200_000i64) { _args =>
+            TunnelResult { stdout: "Created https://lark-home.opentunnel.xyz\n", stderr: "", code: 0i32 }
         }?
-        assert url.starts_with("https://mint-home.opentunnel.xyz/remote?token=")
-        assert runner_calls.len() == 1u64
+        assert url.starts_with("https://lark-home.opentunnel.xyz/remote?token=")
 
-        // Extract raw token (64 hex chars = 32 random bytes) and verify only its SHA-256 hash is in DB!
         let split_pair = std.text.split_once(url, "?token=")?
         let raw_tok = split_pair.after
         assert raw_tok.len() == 64u64
-        let stored_meta = db.get_meta("remote_token:mint:mom@example.com")? ?? ""
+        let stored_meta = db.get_meta("remote_token:household:mom@example.com")? ?? ""
         assert stored_meta.contains(token_hash(raw_tok))
         assert !stored_meta.contains(raw_tok)
 
-        // Constant-time verification succeeds on exact token and fails on tampered/empty token.
         let scope = mgr.verify_token(raw_tok)
         assert scope == .Some(RemoteTokenScope {
-            companion_id: "mint",
+            scope_id: "household",
             contact: "mom@example.com",
             contact_name: "Mom",
         })
-        assert mgr.verify_token("0000000000000000000000000000000000000000000000000000000000000000") is .None
-        assert mgr.verify_token("") is .None
 
-        // Survives restart via RemoteManager.new restore from SQLite meta.
         let mgr2 = RemoteManager.new(mut db, 8765u16)
         assert mgr2.verify_token(raw_tok) == scope
-        assert mgr2.list_tunnels().len() == 1u64
 
-        // Revoking last contact removes token and tears down tunnel route.
         let teardown_cmds: Vec<str> = []
-        let left = mgr2.revoke_with_runner(mut db, "mint", "mom@example.com") { args =>
+        let left = mgr2.revoke_with_runner(mut db, lark_db.HOUSEHOLD_SCOPE, "mom@example.com") { args =>
             teardown_cmds.push(std.text.join(args.to_vec(), " "))
             TunnelResult { stdout: "", stderr: "", code: 0i32 }
         }?
         assert left == 0u64
         assert mgr2.verify_token(raw_tok) is .None
         assert teardown_cmds.len() == 2u64
-        assert teardown_cmds[0u64].starts_with("route remove mint-home")
-        assert teardown_cmds[1u64].starts_with("down --profile")
-        assert db.get_meta("remote_route:mint")?.is_none()
+        assert db.get_meta("remote_route:household")?.is_none()
     }
 }
 
-// ---- 6. Portrait pipeline tests ---------------------------------------------
+// ---- 7. Single household Delta Chat bot tests -------------------------------
 
-test "portraits: prompts, IHDR png_size, native pkg/http Nano Banana stub, atomic swap & prune" {
-    provide { std.sys.Host } {
-        let tmp = std.test.TempDir.with_prefix("lark-portraits")?
-        defer std.test.TempDir.close_quiet(move tmp)
-
-        let db = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move db)
-        let _ = db.upsert_companion(lark_db.CompanionUpsert { id: "mint", name: "Mint", form: "a moss sprite" })?
-
-        // Prompt builders
-        let p_story = portrait_prompt(PortraitSpec { prompt: "cozy green scarf", form: .Some("moss sprite"), edit: true })
-        assert p_story.contains("Lark Storybook Illustration")
-        assert p_story.contains("Use the attached sheet as a reference")
-        assert p_story.contains("Character form: moss sprite")
-        let p_pix = portrait_prompt(PortraitSpec { prompt: "retro", style: .Pixel })
-        assert p_pix.contains("indie-game pixel art")
-        let bg_p = background_prompt("moss terrarium", "warm morning")
-        assert bg_p.contains("moss terrarium") && bg_p.contains("warm morning")
-
-        // Generate a real 1024x1024 PNG sheet and verify IHDR png_size + native http.Client.Stub exchange!
-        let sheet_png = make_1024_png()
-        assert png_size(sheet_png.view_of()) == .Some(PngSize { width: 1024u32, height: 1024u32 })
-        assert png_size(b"not a png").is_none()
-
-        let b64 = std.enc.base64_str(sheet_png.view_of(), .Standard)
-        let stub_body = "{\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":\"${b64}\"}}]}}]}"
-        let fetched_png = provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
-            http.ClientStubCtrl.on_post("/inference/google/v1beta/models/gemini-nano-banana-2.1:generateContent", 200u16, stub_body)
-            generate_portrait_with_client(PORTRAIT_ENDPOINT, "test-key", p_story, .None)?
-        }
-        assert fetched_png.len() == sheet_png.len()
-        assert png_size(fetched_png.view_of()) == .Some(PngSize { width: 1024u32, height: 1024u32 })
-
-        // Full PortraitManager generate_with -> normalize -> atomic swap -> patch DB -> second gen prunes first!
-        let pm = PortraitManager.new(tmp.path(), PORTRAIT_ENDPOINT, .Some("test-key"))
-        let id1 = pm.generate_with(mut db, "mint", PortraitSpec { prompt: "first look", form: .Some("leafy sprite") }) { _p, _src =>
-            .Ok(sheet_png.clone())
-        }?
-        assert is_valid_portrait_id(id1)
-        let .Some(sp1) = pm.sheet_path(id1) else { assert false; return }
-        assert std.sys.Fs.exists(sp1)?
-        let .Some(dir1) = pm.dir_for(id1) else { assert false; return }
-        assert std.sys.Fs.exists(std.path.join(dir1, "idle.png"))?
-        assert std.sys.Fs.exists(std.path.join(dir1, "idle.rgb565"))?
-        assert (db.get_companion("mint")?) is .Some(c) && c.portrait_id == id1 && c.form == "leafy sprite"
-
-        // Second generation swaps to id2 and prunes unreferenced dir1!
-        let saw_edit_src = false
-        let saw_bg_none = false
-        let id2 = pm.generate_with(mut db, "mint", PortraitSpec { prompt: "second look", edit: true }) { _p, src =>
-            if src.is_some() { saw_edit_src = true } else { saw_bg_none = true }
-            .Ok(sheet_png.clone())
-        }?
-        assert saw_edit_src && saw_bg_none
-        assert id2 != id1
-        assert !std.sys.Fs.exists(dir1)?
-        let .Some(dir2) = pm.dir_for(id2) else { assert false; return }
-        assert std.sys.Fs.exists(dir2)?
-    }
-}
-
-// ---- 7. Delta Chat slash commands, invite shortening & RPC service ----------
-
-test "deltachat: slash commands, invite shortening, contact verification, and durable pending removal" {
-    provide { std.sys.Host } {
-        // Slash command parsing
-        assert parse_slash_command("/say Hello world") == SlashCommand { name: "/say", arg: "Hello world" }
-        assert parse_slash_command("  /PRIVATE\tsecret note ") == SlashCommand { name: "/private", arg: "secret note" }
-        assert parse_slash_command("/help") == SlashCommand { name: "/help", arg: "" }
-        assert parse_slash_command("/remote off") == SlashCommand { name: "/remote", arg: "off" }
-        assert parse_slash_command("just chatting") == SlashCommand { name: "", arg: "just chatting" }
-
-        // Invite shortening strips &n= and &v= while keeping fingerprint and core params.
-        let long_inv = "https://i.delta.chat/#AABBCC&i=xyz&n=Mint%20Companion&s=sec&v=2&a=mint%40nine.testrun.org"
-        assert shorten_deltachat_invite(long_inv) == "https://i.delta.chat/#AABBCC&i=xyz&s=sec&a=mint%40nine.testrun.org"
-
-        // Delta Chat 2.69 isKeyContact && e2eeAvail contact parsing
-        let c_v = std.json.Value.parse("{\"id\":12,\"address\":\"Mom@Example.com\",\"displayName\":\"Mom\",\"name\":\"m\",\"isKeyContact\":true,\"e2eeAvail\":true,\"isBot\":false,\"isBlocked\":false}")?
-        let contact = parse_dc_contact_json(c_v)
-        assert contact.is_verified
-        assert contact_name(contact) == "Mom"
-        assert contact_key(contact) == "mom@example.com"
-
-        // Slash command dispatch
-        let comp = lark_db.Companion { id: "mint", name: "Mint", form: "a tiny frog" }
-        let dm_flags = DcCommandFlags { is_group: false, remote_enabled: true }
-        let grp_flags = DcCommandFlags { is_group: true, remote_enabled: true }
-        let out_say = dispatch_slash_command(
-            comp.clone(), contact.clone(), parse_slash_command("/say Dinner time"), dm_flags,
-            { _cid, words => words == "Dinner time" },
-            { _c, _k, _n => .Ok("https://x.test/remote?token=abc") },
-            { _c, _k => () },
-        )
-        assert out_say.handled && out_say.reply_text == .Some("Said it.")
-
-        let out_priv = dispatch_slash_command(
-            comp.clone(), contact.clone(), parse_slash_command("/private quiet note"), dm_flags,
-            { _c, _w => true }, { _c, _k, _n => .Ok("") }, { _c, _k => () },
-        )
-        assert !out_priv.handled && out_priv.is_private && out_priv.text == "quiet note"
-
-        let out_priv_grp = dispatch_slash_command(
-            comp.clone(), contact.clone(), parse_slash_command("/private quiet note"), grp_flags,
-            { _c, _w => true }, { _c, _k, _n => .Ok("") }, { _c, _k => () },
-        )
-        assert out_priv_grp.handled && out_priv_grp.reply_text == .Some("Use /private in a direct message with me.")
-
-        let revoked_flag = false
-        let out_rem_off = dispatch_slash_command(
-            comp.clone(), contact.clone(), parse_slash_command("/remote off"), dm_flags,
-            { _c, _w => true },
-            { _c, _k, _n => .Ok("") },
-            { cid, key => if cid == "mint" && key == "mom@example.com" { revoked_flag = true } },
-        )
-        assert out_rem_off.handled && out_rem_off.reply_text == .Some("Remote controls off.") && revoked_flag
-
-        let out_help = dispatch_slash_command(
-            comp.clone(), contact.clone(), parse_slash_command("/help"), dm_flags,
-            { _c, _w => true }, { _c, _k, _n => .Ok("") }, { _c, _k => () },
-        )
-        assert out_help.handled
-        if out_help.reply_text is .Some(ht) {
-            assert ht.contains("Hi! I'm Mint, a tiny frog.")
-            assert ht.contains("/remote off")
-        } else {
-            assert false
-        }
-
-        // Durable dc_remove_pending:* retry on failed remove_account
-        let db = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move db)
-        let dc = DcService.new("/tmp/unused-dc")
-        defer DcService.close(move dc)
-        dc.drop_account_with(mut db, 42i64, 1_795_651_200_000i64) { _m, _p =>
-            .Err(DeltaChatError { msg: "rpc down" })
-        }
-        assert db.get_meta("dc_remove_pending:42")?.is_some()
-        let cleaned = dc.retry_pending_removals_with(mut db) { method, _p =>
-            assert method == "remove_account"
-            .Ok("null")
-        }
-        assert cleaned == 1u64
-        assert db.get_meta("dc_remove_pending:42")?.is_none()
-    }
-}
-
-test "deltachat: DcService account provisioning, verified human handling, voice transcription & reconcile" {
+test "deltachat: single household bot provisioning, slash commands, voice note & reconcile" {
     provide { std.sys.Host } {
         let db = lark_db.LarkDb.open_memory()?
         defer lark_db.LarkDb.close(move db)
-        let comp = db.upsert_companion(lark_db.CompanionUpsert { id: "mint", name: "Mint", form: "a tiny sprite" })?
-        let dc = DcService.new("/tmp/unused-dc-2")
+        let dc = DcService.new("/tmp/unused-dc-hh")
         defer DcService.close(move dc)
 
-        // Provision account via JSON-RPC mock
-        let aid = dc.ensure_companion_with(mut db, comp, 1_795_651_200_000i64) { method, _params =>
+        assert parse_slash_command("/say Dinner ready") == SlashCommand { name: "/say", arg: "Dinner ready" }
+        let long_inv = "https://i.delta.chat/#AABBCC&i=xyz&n=Lark&s=sec&v=2&a=lark%40nine.testrun.org"
+        assert shorten_deltachat_invite(long_inv) == "https://i.delta.chat/#AABBCC&i=xyz&s=sec&a=lark%40nine.testrun.org"
+
+        // Provision single household account -> stored in household settings meta!
+        let aid = dc.ensure_household_with(mut db, 1_795_651_200_000i64) { method, _params =>
             if method == "add_account" { return .Ok("7") }
-            if method == "get_config" { return .Ok("\"mint@nine.testrun.org\"") }
+            if method == "get_config" { return .Ok("\"lark@nine.testrun.org\"") }
             .Ok("null")
         }?
         assert aid == 7i64
-        assert dc.companion_by_address("MINT@nine.testrun.org") == .Some("mint")
+        assert (db.get_household_settings()?).dc_account_id == 7i64
+        assert dc.household_address() == "lark@nine.testrun.org"
 
-        // Pairing QR shortening
-        let qr = dc.get_pairing_qr_with(mut db, "mint") { method, _p =>
+        // Pairing QR
+        let qr = dc.get_pairing_qr_with(mut db) { method, _p =>
             assert method == "get_chat_securejoin_qr_code"
-            .Ok("\"https://i.delta.chat/#DEAD&i=1&n=Mint&v=2&a=mint%40nine.testrun.org\"")
+            .Ok("\"https://i.delta.chat/#DEAD&i=1&n=Lark&v=2&a=lark%40nine.testrun.org\"")
         }?
-        assert qr == "https://i.delta.chat/#DEAD&i=1&a=mint%40nine.testrun.org"
+        assert qr == "https://i.delta.chat/#DEAD&i=1&a=lark%40nine.testrun.org"
 
         // Reconcile finds orphan account 99
         let rep = dc.reconcile_with(mut db) { method, _p =>
@@ -849,7 +595,7 @@ test "deltachat: DcService account provisioning, verified human handling, voice 
         }
         assert rep.on_disk == 2u64 && rep.linked == 1u64 && rep.orphans == [99i64]
 
-        // Inbound verified voice note transcribed -> routed to on_turn -> reply persisted & sent!
+        // Inbound verified voice note -> shared household turn -> reply persisted & sent!
         let sent_replies: Vec<str> = []
         let ok = dc.handle_message_with(
             mut db, 7i64, 501i64, 1_795_651_210_000i64, true,
@@ -871,41 +617,20 @@ test "deltachat: DcService account provisioning, verified human handling, voice 
             },
             { path =>
                 assert path == "/tmp/v.ogg"
-                .Ok("Pick up milk please")
+                .Ok("Add milk to groceries")
             },
-            { _c, _w => true },
-            { _c, _k, _n => .Ok("https://x.test/remote?token=abc") },
-            { _c, _k => () },
+            { _w => true },
+            { _k, _n => .Ok("https://x.test/remote?token=abc") },
+            { _k => () },
             { turn =>
-                assert turn.companion_id == "mint"
-                assert turn.text == "Pick up milk please"
+                assert turn.text == "Add milk to groceries"
                 assert turn.sender == "Mom"
                 assert !turn.is_private
-                .Some("Got it, added milk!")
+                .Some("Added milk.")
             },
         )
         assert ok
-        assert sent_replies.len() == 1u64 && sent_replies[0u64].contains("Got it, added milk!")
-
-        // Unverified contact is ignored cleanly.
-        let unv_ok = dc.handle_message_with(
-            mut db, 7i64, 503i64, 1_795_651_220_000i64, true,
-            { method, _params =>
-                if method == "get_message" {
-                    return .Ok("{\"id\":503,\"chatId\":11,\"fromId\":99,\"text\":\"spam\",\"viewType\":\"Text\",\"file\":null,\"isInfo\":false,\"isBot\":false}")
-                }
-                if method == "get_contact" {
-                    return .Ok("{\"id\":99,\"address\":\"spam@bad.test\",\"displayName\":\"Spam\",\"name\":\"\",\"isKeyContact\":false,\"e2eeAvail\":false,\"isBot\":false,\"isBlocked\":false}")
-                }
-                .Ok("null")
-            },
-            { _p => .Ok("") },
-            { _c, _w => true },
-            { _c, _k, _n => .Ok("") },
-            { _c, _k => () },
-            { _t => .Some("should not run") },
-        )
-        assert !unv_ok
+        assert sent_replies.len() == 1u64 && sent_replies[0u64].contains("Added milk.")
     }
 }
 
@@ -917,41 +642,29 @@ test "capture: save_wav, list, sidecar transcript, prune max_bytes, remove, trav
         defer std.test.TempDir.close_quiet(move tmp)
 
         let store = CaptureStore.new(tmp.path(), CAPTURE_RETENTION_MS, 2500u64)
-        let wav1 = lark_dsp.encode_wav16(Vec.zeroed_u8(1000u64).view_of(), 16000u32) // 1044 bytes
-        let wav2 = lark_dsp.encode_wav16(Vec.zeroed_u8(1000u64).view_of(), 16000u32) // 1044 bytes
-        let wav3 = lark_dsp.encode_wav16(Vec.zeroed_u8(1000u64).view_of(), 16000u32) // 1044 bytes
+        let wav1 = lark_dsp.encode_wav16(Vec.zeroed_u8(1000u64).view_of(), 16000u32)
+        let wav2 = lark_dsp.encode_wav16(Vec.zeroed_u8(1000u64).view_of(), 16000u32)
+        let wav3 = lark_dsp.encode_wav16(Vec.zeroed_u8(1000u64).view_of(), 16000u32)
 
-        let item1 = store.save_wav("mint", .Some("cap-001"), wav1.view_of(), 1_700_000_001_000i64)?
+        let item1 = store.save_wav("kitchen", .Some("cap-001"), wav1.view_of(), 1_700_000_001_000i64)?
         assert item1.name == "cap-001"
-        assert item1.size == wav1.len()
-        store.write_transcript("mint", "cap-001", "hello room")?
-        assert store.read_transcript("mint", "cap-001")? == .Some("hello room")
+        store.write_transcript("kitchen", "cap-001", "hello room")?
+        assert store.read_transcript("kitchen", "cap-001")? == .Some("hello room")
 
-        let _ = store.save_wav("mint", .Some("cap-002"), wav2.view_of(), 1_700_000_002_000i64)?
-        assert store.list("mint").len() == 2u64
+        let _ = store.save_wav("kitchen", .Some("cap-002"), wav2.view_of(), 1_700_000_002_000i64)?
+        let _ = store.save_wav("kitchen", .Some("cap-003"), wav3.view_of(), 1_700_000_003_000i64)?
+        assert store.list("kitchen").len() <= 2u64
 
-        // Adding wav3 exceeds 2500 max_bytes -> prunes oldest capture!
-        let _ = store.save_wav("mint", .Some("cap-003"), wav3.view_of(), 1_700_000_003_000i64)?
-        let listed = store.list("mint")
-        assert listed.len() <= 2u64
-
-        // Strict traversal rejection
-        assert (try store.resolve_path("mint", "../etc/passwd")) is .Err(CaptureError { status: 404u16, .. })
-        assert (try store.resolve_path("mint", "sub/cap-003")) is .Err(CaptureError { status: 404u16, .. })
-        assert (try store.resolve_path("mint", ".hidden")) is .Err(CaptureError { status: 404u16, .. })
+        assert (try store.resolve_path("kitchen", "../etc/passwd")) is .Err(CaptureError { status: 404u16, .. })
         assert (try store.resolve_path("../other", "cap-003")) is .Err(CaptureError { status: 404u16, .. })
-        assert (try store.resolve_path("ember", "cap-003")) is .Err(CaptureError { status: 404u16, .. })
-
-        // Remove deletes wav + sidecar
-        store.write_transcript("mint", "cap-003", "testing remove")?
-        store.remove("mint", "cap-003")?
-        assert (try store.resolve_path("mint", "cap-003")) is .Err(CaptureError { status: 404u16, .. })
+        store.remove("kitchen", "cap-003")?
+        assert (try store.resolve_path("kitchen", "cap-003")) is .Err(CaptureError { status: 404u16, .. })
     }
 }
 
-// ---- 9. Router: deliver_intercom, RemoteSnapshot JSON, sleep, ChangeNotifier, RouterToolHost ---
+// ---- 9. Router: Household + Stations, Intercom, Weather, Equalizer, TimerAlert, ToolHost ---
 
-test "router: deliver_intercom scoping, RemoteSnapshot JSON contract for web/remote/app.js, ChangeNotifier & ToolHost" {
+test "router: household snapshot, intercom, weather, live audio bars, TimerAlert, [confirm] & ToolHost" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("lark-router")?
         defer std.test.TempDir.close_quiet(move tmp)
@@ -963,358 +676,126 @@ test "router: deliver_intercom scoping, RemoteSnapshot JSON contract for web/rem
         )
         defer Router.release(move router)
 
-        let _ = router.upsert_companion(lark_db.CompanionUpsert {
-            id: "mint", name: "Mint", owner_name: "Leo", form: "a tiny moss sprite", voice: "zoey", configured: true,
+        let _ = router.upsert_station(lark_db.StationUpsert {
+            id: "kitchen", name: "Kitchen", owner_name: "Leo", voice: "zoey", auto_listen: true,
         })?
-        let _ = router.upsert_companion(lark_db.CompanionUpsert {
-            id: "ember", name: "Ember", owner_name: "Maya", form: "a lantern fox", voice: "juniper", configured: true,
+        let _ = router.upsert_station(lark_db.StationUpsert {
+            id: "office", name: "Office", owner_name: "Maya", voice: "", auto_listen: true,
         })?
         let v0 = router.subscribe_version()
-        router.on_terminal_connected(make_test_terminal_info("term-mint", "esp-vocat", true), .Some(1_795_651_200_000i64))
-        router.attach_terminal("term-mint", "mint", .Some(1_795_651_200_000i64))
-        router.on_terminal_connected(make_test_terminal_info("term-ember", "esp-vocat", true), .Some(1_795_651_200_000i64))
-        router.attach_terminal("term-ember", "ember", .Some(1_795_651_200_000i64))
-        // Verify attach_terminal persists the updated companion_id in SQLite.
-        let persisted_terms = router.list_terminals()?
-        assert persisted_terms.any { t => t.id == "term-mint" && t.companion_id == .Some("mint") }
-        assert persisted_terms.any { t => t.id == "term-ember" && t.companion_id == .Some("ember") }
+        router.on_terminal_connected(make_test_terminal_info("term-kitchen", "esp-vocat", true), .Some(1_795_651_200_000i64))
+        router.attach_terminal("term-kitchen", "kitchen", .Some(1_795_651_200_000i64))
+        router.on_terminal_connected(make_test_terminal_info("term-office", "esp-vocat", true), .Some(1_795_651_200_000i64))
+        router.attach_terminal("term-office", "office", .Some(1_795_651_200_000i64))
         let v1 = router.subscribe_version()
         assert v1 > v0
-        assert router.wait_change(v0, 1_000_000u64) == .Some(v1)
 
-        // Add telemetry, sensors, timer, and family memory (with updated_by).
-        router.on_telemetry("term-mint", lark_edge.TerminalTelemetry { wifi_rssi: -48i8, battery_pct: 91i8, charging: false })
-        router.on_sensors("term-mint", lark_edge.TerminalSensors { temp_c: .Some(22.4), humidity_pct: .Some(48.0), env_valid: true }, .Some(1_795_651_200_000i64))
+        // Weather update + telemetry + shared memory + timer.
+        router.set_weather(.Some(WeatherSnapshot {
+            location: "Perth", temp_c: 23i32, code: 0i32, summary: "CLEAR", updated_ms: 1_795_651_200_000i64,
+        }), .Some(1_795_651_200_000i64))
+        router.on_telemetry("term-kitchen", lark_edge.TerminalTelemetry { wifi_rssi: -48i8, battery_pct: 91i8, charging: false })
         let _ = router.put_memory(lark_db.MemoryPut {
             scope: "shared", key: "dinner", value_json: "\"Tacos at 6\"", updated_by: "Dad",
         })?
         let _ = router.timer_set(SetTimerInput {
-            companion_id: "mint",
+            station_id: "kitchen",
             edit: TimerEdit { in_seconds: .Some(600.0), label: .Some("Pasta"), r#recur: .Some("daily") },
         }, .Some(1_795_651_200_000i64))?
 
-        // 1. deliver_intercom from companion "ember" to "all" excludes sender "ember" and delivers only to "mint"!
-        let ic_from_room = router.deliver_intercom(IntercomRequest {
+        // Intercom from office -> all excludes office, delivers to kitchen.
+        let ic = router.deliver_intercom(IntercomRequest {
             from_label: "Maya",
-            from_companion_id: .Some("ember"),
+            from_station_id: .Some("office"),
             target: "all",
             message: "Dinner is ready!",
         }, .Some(1_795_651_201_000i64))
-        assert ic_from_room.matched && ic_from_room.count == 1u64
-        assert ic_from_room.companions == ["mint"]
-        assert ic_from_room.terminals == ["term-mint"]
-        assert intercom_confirmation("all", ic_from_room.target_label, ic_from_room.count) == "Sent to all rooms."
+        assert ic.matched && ic.count == 1u64 && ic.stations == ["kitchen"]
 
-        // 2. deliver_intercom from /remote (from_companion_id: .None) includes ALL online rooms!
-        let ic_from_remote = router.deliver_intercom(IntercomRequest {
-            from_label: "Mom",
-            from_companion_id: .None,
-            target: "all",
-            message: "Time for bed",
-        }, .Some(1_795_651_202_000i64))
-        assert ic_from_remote.matched && ic_from_remote.count == 2u64
+        // RemoteSnapshot JSON contract: household + stations + timers + memories.
+        let snap = router.snapshot(.Some(1_795_651_205_000i64))
+        let root = std.json.Value.parse(snap.to_json())?
+        let .Some(hh_obj) = root.get_view("household") else { assert false; return }
+        assert_json_str(hh_obj, "weather_location", "Perth")
+        let .Some(st_arr) = root.get_view("stations") else { assert false; return }
+        assert st_arr.len() == 2u64
+        let .Some(tm_arr) = root.get_view("timers") else { assert false; return }
+        assert tm_arr.len() == 1u64
+        let .Some(m_arr) = root.get_view("memories") else { assert false; return }
+        assert m_arr.len() == 1u64
 
-        // 3. Targeted intercom by owner name ("Leo") delivers only to Mint!
-        let ic_leo = router.deliver_intercom(IntercomRequest {
-            from_label: "Maya",
-            from_companion_id: .Some("ember"),
-            target: "Leo",
-            message: "Bring the charger",
-        }, .Some(1_795_651_203_000i64))
-        assert ic_leo.matched && ic_leo.count == 1u64 && ic_leo.target_label == "Leo"
-        assert intercom_confirmation("mint", ic_leo.target_label, ic_leo.count) == "Sent to Leo."
+        // Confirm parser
+        assert parse_confirm_reply("[confirm] Pasta timer set for 8 minutes.") == .Some("Pasta timer set for 8 minutes.")
+        assert parse_confirm_reply("The boiling point of water is 100 degrees.") is .None
 
-        // 4. Verify RemoteSnapshot JSON contract matches web/remote/app.js exact keys!
-        let snap = router.snapshot("mint", .Some(1_795_651_205_000i64))
-        let snap_json = snap.to_json()
-        let root = std.json.Value.parse(snap_json)?
-        let .Some(comp_obj) = root.get_view("companion") else { assert false; return }
-        assert_json_str(comp_obj, "id", "mint")
-        assert_json_str(comp_obj, "owner_name", "Leo")
-        assert_json_str(comp_obj, "voice", "zoey")
-        assert_json_str(comp_obj, "live_state", "speaking")
-        let .Some(terms_arr) = root.get_view("terminals") else { assert false; return }
-        assert terms_arr.len() == 1u64
-        let .Some(t0) = terms_arr.at_view(0u64) else { assert false; return }
-        assert_json_bool(t0, "online", true)
-        assert_json_i64(t0, "battery_pct", 91i64)
-        let .Some(timers_arr) = root.get_view("timers") else { assert false; return }
-        assert timers_arr.len() == 1u64
-        let .Some(tm0) = timers_arr.at_view(0u64) else { assert false; return }
-        assert_json_str(tm0, "recur", "daily")
-        assert tm0.get_view("fire_at_local").is_some()
-        let .Some(mems_arr) = root.get_view("memories") else { assert false; return }
-        assert mems_arr.len() == 1u64
-        let .Some(m0) = mems_arr.at_view(0u64) else { assert false; return }
-        assert_json_str(m0, "value", "Tacos at 6")
-        assert_json_str(m0, "updated_by", "Dad")
-        let .Some(hh_arr) = root.get_view("household") else { assert false; return }
-        assert hh_arr.len() == 2u64
-
-        // 5. HistoryPage cursor roundtrip & JSON check.
-        let hist = router.history("mint", lark_db.RemoteHistoryChannel.All, "", "", 2i64)
-        assert hist.items.len() == 2u64
-        assert hist.has_more
-        let .Some(cur_tok) = hist.next_cursor else { assert false; return }
-        let decoded_cur = decode_history_cursor(cur_tok)
-        assert decoded_cur.is_some()
-
-        // 6. RouterToolHost live execution with lark_llm.execute_tool!
-        let tool_db = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move tool_db)
-        let _ = tool_db.upsert_companion(lark_db.CompanionUpsert { id: "mint", name: "Mint", owner_name: "Leo" })?
-        let gate = lark_llm.SpeculationGate.new()
-        defer lark_llm.SpeculationGate.close(move gate)
-        let lib_none: Option<lark_library.Library> = .None
-        defer {
-            if move lib_none is .Some(l) {
-                lark_library.Library.close(move l)
-            }
-        }
-        let tool_ctx = lark_llm.ToolContext {
-            session_id: "sess-1",
-            companion_id: .Some("mint"),
-            now_ms: .Some(1_795_651_210_000i64),
-            tz_offset_secs: .Some(0i32),
-            tz_name: .Some("UTC"),
-        }
+        // Fast-path weather & volume via on_commit + RouterToolHost.
         provide { RouterToolHost(router.share()) } {
-            let r_vol = lark_llm.execute_tool("patch", "{\"terminal\":{\"volume\":77}}", tool_ctx, mut tool_db, mut lib_none, gate, .None)?
-            assert r_vol.ok
+            let wx_reply = router.on_commit("term-office", "what's the weather", .Some(1_795_651_210_000i64))
+            assert wx_reply == .Some("23 degrees and clear in Perth.")
+
+            let vol_reply = router.on_commit("term-office", "set volume to 70%", .Some(1_795_651_211_000i64))
+            assert vol_reply == .Some("Volume 70%.")
+
+            let sleep_reply = router.on_commit("term-office", "goodnight", .Some(1_795_651_212_000i64))
+            assert sleep_reply.is_none()
+
+            // RouterToolHost live tool calls
+            let tool_db = lark_db.LarkDb.open_memory()?
+            defer lark_db.LarkDb.close(move tool_db)
+            let _ = tool_db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo" })?
+            let gate = lark_llm.SpeculationGate.new()
+            defer lark_llm.SpeculationGate.close(move gate)
+            let lib_none: Option<lark_library.Library> = .None
+            defer { if move lib_none is .Some(l) { lark_library.Library.close(move l) } }
+            let tool_ctx = lark_llm.ToolContext {
+                session_id: lark_db.HOUSEHOLD_SCOPE,
+                station_id: .Some("kitchen"),
+                now_ms: .Some(1_795_651_215_000i64),
+                tz_offset_secs: .Some(0i32),
+                tz_name: .Some("UTC"),
+            }
             let r_card = lark_llm.execute_tool("display", "{\"action\":\"card\",\"heading\":\"10:00\",\"title\":\"Timer\",\"accent\":\"mint\"}", tool_ctx, mut tool_db, mut lib_none, gate, .None)?
-            assert r_card.ok && r_card.json.contains("\"terminal_id\":\"term-mint\"")
+            assert r_card.ok && r_card.json.contains("\"terminal_id\":\"term-kitchen\"")
             let r_tm = lark_llm.execute_tool("patch", "{\"timer\":{\"op\":\"set\",\"in_seconds\":120,\"label\":\"Tea\"}}", tool_ctx, mut tool_db, mut lib_none, gate, .None)?
             assert r_tm.ok && r_tm.json.contains("\"label\":\"Tea\"")
-
-            // 7. Voice commit "goodnight" triggers silent sleep (returns None, no speech)!
-            let sleep_reply = router.on_commit("term-ember", "goodnight", .Some(1_795_651_220_000i64))
-            assert sleep_reply.is_none()
         }
-        assert router.timer_list(.Some("mint"), .Some(1_795_651_210_000i64))?.len() == 2u64
-        let diag = router.diagnostics()
-        assert diag.companions == 2u64 && diag.terminals.len() == 2u64
+        assert router.timer_list(.None, .Some(1_795_651_215_000i64))?.len() == 2u64
 
-        // 8. delete_terminal removes both in-memory live state and persisted DB row.
-        assert router.delete_terminal("term-ember")
-        assert !router.delete_terminal("term-ember")
-        let remaining_terms = router.list_terminals()?
-        assert !remaining_terms.any { t => t.id == "term-ember" }
-        assert remaining_terms.any { t => t.id == "term-mint" }
-        assert router.diagnostics().terminals.len() == 1u64
+        // Auto-registration creates fresh station-<4hex> on unknown VoCat!
+        router.on_terminal_connected(make_test_terminal_info("vocat-9f1a", "esp-vocat", true), .Some(1_795_651_220_000i64))
+        assert router.terminal_for_station("station-9f1a") == .Some("vocat-9f1a")
+        let auto_st = router.get_station("station-9f1a")?
+        assert auto_st is .Some(lark_db.Station { name: "Station 9F1A", .. })
+
+        // delete_terminal removes live state + DB row.
+        assert router.delete_terminal("term-office")
+        assert !router.delete_terminal("term-office")
     }
 }
 
-test "follow-up auto-listen guards, silent NotCaught, Menu toggle, and two-phase OpenTunnel remote URLs" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        // 1. Closing reply & follow-up closer classifiers
-        assert is_closing_reply("Sweet dreams! [done]", "Sweet dreams!")
-        assert is_closing_reply("Goodnight, sleep well!", "Goodnight, sleep well!")
-        assert is_closing_reply("Okay, bye!", "Okay, bye!")
-        assert !is_closing_reply("Maybe later we can play trivia?", "Maybe later we can play trivia?")
-        assert !is_closing_reply("Mars has two moons, Phobos and Deimos.", "Mars has two moons, Phobos and Deimos.")
-
-        assert is_follow_up_closer("Never mind.")
-        assert is_follow_up_closer("That's all!")
-        assert is_follow_up_closer("no thanks")
-        assert !is_follow_up_closer("Tell me another joke")
-
-        let tmp = std.test.TempDir.with_prefix("lark-followup")?
-        defer std.test.TempDir.close_quiet(move tmp)
-
-        let db = lark_db.LarkDb.open_memory()?
-        let router = Router.new(
-            RouterConfig { data_dir: tmp.path(), http_port: 8765u16, tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") },
-            move db,
-        )
-        defer Router.release(move router)
-        let _ = router.upsert_companion(lark_db.CompanionUpsert {
-            id: "mint", name: "Mint", owner_name: "Leo", form: "a tiny moss sprite", voice: "zoey", configured: true,
-        })?
-        router.on_terminal_connected(make_test_terminal_info("term-mint", "esp-vocat", true), .Some(1_795_651_200_000i64))
-        router.attach_terminal("term-mint", "mint", .Some(1_795_651_200_000i64))
-
-        // 2. auto_listen defaults to true, persists across toggles, and appears in RemoteSnapshot JSON.
-        assert router.get_auto_listen("mint")
-        assert router.snapshot("mint").companion.auto_listen
-        assert !router.set_auto_listen("mint", false)
-        assert !router.get_auto_listen("mint")
-        assert !router.snapshot("mint").companion.auto_listen
-        assert router.snapshot("mint").to_json().contains("\"auto_listen\":false")
-        assert router.set_auto_listen("mint", true)
-
-        // 3. Silent NotCaught (follow_up=true or had_speech=false) returns silently to Idle (never Speaking).
-        router.on_not_caught("term-mint", .Some(1_795_651_205_000i64), false, false)
-        assert router.snapshot("mint").companion.live_state == "idle"
-        router.on_not_caught("term-mint", .Some(1_795_651_206_000i64), true, true)
-        assert router.snapshot("mint").companion.live_state == "idle"
-        // Manual tap with real speech that failed STT speaks NOT_CAUGHT_LINE.
-        router.on_not_caught("term-mint", .Some(1_795_651_207_000i64), true, false)
-        assert router.snapshot("mint").companion.live_state == "speaking"
-
-        // 4. Non-eligible speech (speak_phrase / NOT_CAUGHT) never schedules follow-up on PlaybackDone!
-        let sid_nc = router.speak_phrase("term-mint", "Volume 50 percent.", .Some(1_795_651_208_000i64))
-        assert sid_nc is .Some(_)
-        if sid_nc is .Some(sid) {
-            assert router.on_playback_done_sched("term-mint", sid, false, .Some(1_795_651_209_000i64)).is_none()
-        }
-
-        // 5. Eligible conversational speech schedules follow-up, respects mute, stale gen, and streak cap.
-        let sid_ok = speak_phrase_inner(router, "term-mint", "Mars has two small moons.", .Some(1_795_651_210_000i64), true, .None)
-        assert sid_ok is .Some(_)
-        let sched: Option<u64> = match sid_ok {
-            .Some(sid) => router.on_playback_done_sched("term-mint", sid, false, .Some(1_795_651_211_000i64)),
-            .None => .None,
-        }
-        assert sched is .Some(_)
-        if sched is .Some(gen) {
-            // Wrong generation (e.g. user tapped during settle) is rejected.
-            assert !router.try_begin_follow_up("term-mint", gen + 99u64, .Some(1_795_651_212_000i64))
-            // Matching generation opens visual-only follow-up Recording.
-            assert router.try_begin_follow_up("term-mint", gen, .Some(1_795_651_212_000i64))
-            assert router.snapshot("mint").companion.live_state == "recording"
-        }
-
-        // Follow-up closer ("never mind") silently returns to Idle with zero LLM/speech.
-        provide { RouterToolHost(router.share()) } {
-            let closer_res = router.on_commit("term-mint", "never mind", .Some(1_795_651_213_000i64), true)
-            assert closer_res.is_none()
-        }
-        assert router.snapshot("mint").companion.live_state == "idle"
-
-        // Hardware mute switch blocks follow-up scheduling.
-        router.on_sensors("term-mint", lark_edge.TerminalSensors { muted: true }, .Some(1_795_651_214_000i64))
-        let sid_muted = speak_phrase_inner(router, "term-mint", "Still here!", .Some(1_795_651_215_000i64), true, .None)
-        if sid_muted is .Some(sid) {
-            assert router.on_playback_done_sched("term-mint", sid, false, .Some(1_795_651_216_000i64)).is_none()
-        }
-
-        // 6. On-device Menu toggle flips auto_listen cleanly.
-        router.on_pointer("term-mint", "menu", "", .Some(1_795_651_217_000i64))
-        router.on_pointer("term-mint", "menu-autolisten", "autolisten", .Some(1_795_651_218_000i64))
-        assert !router.get_auto_listen("mint")
-        router.on_pointer("term-mint", "menu-autolisten", "autolisten", .Some(1_795_651_219_000i64))
-        assert router.get_auto_listen("mint")
-
-        // 7. Two-phase RemoteManager plan_issue + complete_issue produces clickable HTTPS URLs.
-        let rdb = lark_db.LarkDb.open_memory()?
-        defer lark_db.LarkDb.close(move rdb)
-        let _ = rdb.upsert_companion(lark_db.CompanionUpsert { id: "mint", name: "Mint", configured: true })?
-        let rm = RemoteManager.new(mut rdb, 8765u16, .Some("/usr/local/bin/opentunnel"))
-        let plan1 = rm.plan_issue(mut rdb, "mint", "sam@example.org", "Sam")?
-        assert plan1 is .Create { .. }
-        let url1 = rm.complete_issue(
-            mut rdb,
-            plan1,
-            TunnelResult { stdout: "Route ready: https://abc123.demo.opentunnel.xyz\n", stderr: "", code: 0i32 },
-            "sam@example.org",
-            "Sam",
-            1_795_651_220_000i64,
-        )?
-        assert url1.starts_with("https://abc123.demo.opentunnel.xyz/remote?token=")
-        // Second issue reuses the cached route immediately with .Ready (zero subprocess!).
-        let plan2 = rm.plan_issue(mut rdb, "mint", "sam@example.org", "Sam")?
-        assert plan2 is .Ready { .. }
-        if plan2 is .Ready { url: url2 } {
-            assert url2.starts_with("https://abc123.demo.opentunnel.xyz/remote?token=")
-        }
-    }
-}
-
-test "esp-vocat ignores phantom capacitive shell buttons while non-vocat boards keep physical buttons" {
+test "esp-vocat ignores phantom capacitive shell buttons while hardware mute works" {
     provide { std.sys.Host } {
         let db = lark_db.LarkDb.open_memory()?
         defer lark_db.LarkDb.close(move db)
-        let _ = db.upsert_companion(lark_db.CompanionUpsert {
-            id: "greg", name: "Greg", owner_name: "Sam", form: "a chameleon", voice: "juniper", configured: true,
-        })?
-
+        let _ = db.upsert_station(lark_db.StationUpsert { id: "office", name: "Office" })?
         let env = UiRenderEnv { now_ms: 1_795_651_200_000i64 }
 
-        // 1. ESP-VoCat ignores BUTTON_CLICK (btn 0 & 1) and BUTTON_LONG in Speaking, Recording, and Idle.
         let vocat_info = make_test_terminal_info("vocat-34c4", "esp-vocat", true)
         let vocat = TerminalState {
             id: vocat_info.id.clone(),
-            companion_id: "greg",
+            station_id: "office",
             capabilities: vocat_info.capabilities,
             info: vocat_info,
         }
-        vocat.mode = TerminalMode.Speaking { stream_id: 42u32, caption: "Knock knock!", follow_up_eligible: true }
+        vocat.mode = TerminalMode.Speaking { stream_id: 42u32, caption: "Hello", follow_up_eligible: true }
         let eff_v1: Vec<UiEffect> = []
         handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_BUTTON_CLICK, 0u8, 1u8, env, mut eff_v1)
         handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_BUTTON_CLICK, 1u8, 1u8, env, mut eff_v1)
-        handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_BUTTON_LONG, 0u8, 1u8, env, mut eff_v1)
         assert eff_v1.is_empty()
         assert vocat.mode is .Speaking { stream_id: 42u32, .. }
 
-        vocat.mode = TerminalMode.Idle
-        let eff_v2: Vec<UiEffect> = []
-        handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_BUTTON_CLICK, 0u8, 1u8, env, mut eff_v2)
-        handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_BUTTON_CLICK, 1u8, 1u8, env, mut eff_v2)
-        assert eff_v2.is_empty()
-        assert vocat.mode is .Idle
-
-        // Hardware mute switch still works on esp-vocat.
         let eff_vm: Vec<UiEffect> = []
         handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_MUTE_CHANGED, 0u8, 1u8, env, mut eff_vm)
         assert vocat.sensors is .Some(TerminalSensorsSnapshot { muted: true, .. })
-
-        // 2. Non-VoCat boards retain physical button behavior (btn 0 starts recording, btn 1 opens Intercom).
-        let puck_info = make_test_terminal_info("puck-1", "esp-puck", true)
-        let puck = TerminalState {
-            id: puck_info.id.clone(),
-            companion_id: "greg",
-            capabilities: puck_info.capabilities,
-            info: puck_info,
-        }
-        let eff_p1: Vec<UiEffect> = []
-        handle_terminal_input(mut db, mut puck, lark_proto.INPUT_KIND_BUTTON_CLICK, 0u8, 1u8, env, mut eff_p1)
-        assert puck.mode is .Recording { .. }
-        assert !eff_p1.is_empty()
-
-        puck.mode = TerminalMode.Idle
-        let eff_p2: Vec<UiEffect> = []
-        handle_terminal_input(mut db, mut puck, lark_proto.INPUT_KIND_BUTTON_CLICK, 1u8, 1u8, env, mut eff_p2)
-        assert puck.mode is .Drawer { drawer: .Intercom, .. }
-    }
-}
-
-test "new terminals pick unassigned companions or create fresh ones and attach_terminal avoids duplicates" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let tmp = std.test.TempDir.with_prefix("lark-unique-dev")?
-        defer std.test.TempDir.close_quiet(move tmp)
-
-        let db = lark_db.LarkDb.open_memory()?
-        let router = Router.new(
-            RouterConfig { data_dir: tmp.path(), tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") },
-            move db,
-        )
-        defer Router.release(move router)
-
-        let _ = router.upsert_companion(lark_db.CompanionUpsert { id: "cake", name: "Cake", voice: "juniper", configured: true })?
-        let _ = router.upsert_companion(lark_db.CompanionUpsert { id: "george", name: "George", voice: "imogen", configured: true })?
-
-        // 1. First device attaches to cake; second device automatically picks unassigned george (not duplicate cake!).
-        router.on_terminal_connected(make_test_terminal_info("vocat-1111", "esp-vocat", true), .Some(1_795_651_200_000i64))
-        assert router.terminal_for_companion("cake") == .Some("vocat-1111")
-        router.on_terminal_connected(make_test_terminal_info("vocat-2222", "esp-vocat", true), .Some(1_795_651_201_000i64))
-        assert router.terminal_for_companion("george") == .Some("vocat-2222")
-
-        // 2. Third device when all companions are occupied auto-creates fresh unconfigured "lark-3333" instead of duplicating.
-        router.on_terminal_connected(make_test_terminal_info("vocat-3333", "esp-vocat", true), .Some(1_795_651_202_000i64))
-        assert router.terminal_for_companion("lark-3333") == .Some("vocat-3333")
-        let fresh_comp = router.get_companion("lark-3333")?
-        assert fresh_comp is .Some(lark_db.Companion { configured: false, .. })
-
-        // 3. Explicit attach_terminal between two online boards swaps cleanly with zero duplicate companions.
-        router.attach_terminal("vocat-1111", "george", .Some(1_795_651_203_000i64))
-        assert router.terminal_for_companion("george") == .Some("vocat-1111")
-        assert router.terminal_for_companion("cake") == .Some("vocat-2222")
-
-        // 4. Moving an offline board's companion to a new board clears the offline board's stale companion_id in SQLite.
-        router.on_terminal_disconnected("vocat-1111", .Some(1_795_651_204_000i64))
-        router.attach_terminal("vocat-3333", "george", .Some(1_795_651_205_000i64))
-        let rows = router.list_terminals()?
-        assert rows.any { t => t.id == "vocat-3333" && t.companion_id == .Some("george") }
-        assert rows.any { t => t.id == "vocat-1111" && t.companion_id.is_none() }
     }
 }

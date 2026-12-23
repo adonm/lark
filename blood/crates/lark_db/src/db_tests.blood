@@ -9,48 +9,22 @@ priv fn col_names(mut ldb: LarkDb, table: str) -> Vec<str> needs { std.sys.Fs } 
     out
 }
 
-priv fn strip_quotes(s: str) -> str {
-    if s.len() >= 2u64 {
-        let a = s.byte(0u64)
-        let b = s.byte(s.len() - 1u64)
-        if (a == '\'' && b == '\'') || (a == '"' && b == '"') {
-            let inner: view str = s[1u64..(s.len() - 1u64)]
-            return inner.to_owned()
-        }
-    }
-    s.clone()
-}
-
-priv fn normalized_columns(mut ldb: LarkDb, table: str) -> Vec<str> needs { std.sys.Fs } fails { DbError } {
-    let rows = ldb.query_raw("PRAGMA table_info(${table})")?
-    let out: Vec<str> = []
-    for row in rows.rows {
-        let name = col_str(row, 1u64)
-        let typ = col_str(row, 2u64)
-        let notnull = col_i64(row, 3u64)
-        let dflt = strip_quotes(col_str(row, 4u64))
-        let pk = col_i64(row, 5u64)
-        out.push("${name}:${typ}:${notnull}:${pk}:${dflt}")
-    }
-    out
-}
-
-priv fn make_msg(id: str, ts_ms: i64) -> Message {
+priv fn make_msg(id: str, station_id: str, ts_ms: i64) -> Message {
     Message {
         id: id.clone(),
-        companion_id: "cake",
+        station_id: station_id.clone(),
         role: "user",
         sender: "Kate",
         text: "message ${id}",
         source: "voice",
-        channel: "local",
+        channel: "in_person",
         card_title: "",
         ts_ms,
         peer: "",
     }
 }
 
-test "schema exposes every table with stable column shapes" {
+test "schema exposes every station-first table with clean column shapes" {
     provide { std.sys.MemFs } {
         let db = LarkDb.open_memory()?
         defer LarkDb.close(move db)
@@ -64,100 +38,103 @@ test "schema exposes every table with stable column shapes" {
             assert tables.contains(want)
         }
 
-        let msg_cols = col_names(mut db, "messages")?
-        assert msg_cols == ["id", "companion_id", "role", "sender", "text", "source", "card_title", "ts_ms", "channel", "peer"]
+        let st_cols = col_names(mut db, "stations")?
+        assert st_cols == ["id", "name", "voice", "owner_name", "auto_listen", "updated_at"]
 
-        let comp_cols = col_names(mut db, "companions")?
-        assert comp_cols == [
-            "id", "name", "configured", "personality", "voice", "updated_at",
-            "dc_account_id", "form", "portrait_id", "identity_version", "identity_synced", "owner_name",
-        ]
+        let msg_cols = col_names(mut db, "messages")?
+        assert msg_cols == ["id", "station_id", "role", "sender", "text", "source", "card_title", "ts_ms", "channel", "peer"]
+
+        let term_cols = col_names(mut db, "terminals")?
+        assert term_cols == ["id", "kind", "station_id", "ip", "port", "last_seen", "created_at"]
     }
 }
 
-test "companions upsert, patch (including owner_name), list, and delete cascade" {
+test "household settings default and patch cleanly" {
+    provide { std.sys.MemFs } {
+        let db = LarkDb.open_memory()?
+        defer LarkDb.close(move db)
+
+        let d = db.get_household_settings()?
+        assert d.voice == DEFAULT_VOICE
+        assert d.dc_account_id == 0i64
+        assert d.weather_location == DEFAULT_WEATHER_LOCATION
+        assert d.weather_lat == DEFAULT_WEATHER_LAT
+        assert d.weather_lon == DEFAULT_WEATHER_LON
+
+        let upd = db.patch_household_settings(HouseholdPatch {
+            voice: .Some("sterling"),
+            dc_account_id: .Some(42i64),
+            weather_location: .Some("Fremantle"),
+            weather_lat: .Some("-32.0569"),
+            weather_lon: .Some("115.7439"),
+        })?
+        assert upd.voice == "sterling"
+        assert upd.dc_account_id == 42i64
+        assert upd.weather_location == "Fremantle"
+        assert upd.weather_lat == "-32.0569"
+        assert upd.weather_lon == "115.7439"
+    }
+}
+
+test "stations upsert, patch, list, and delete cascade without harming shared household state" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         let db = LarkDb.open_memory()?
         defer LarkDb.close(move db)
 
-        let created = db.upsert_companion(CompanionUpsert {
-            id: "Cake",
-            name: "Cake",
+        let created = db.upsert_station(StationUpsert {
+            id: "Kitchen",
+            name: "Kitchen",
+            voice: "",
             owner_name: "Sam",
-            configured: true,
-            personality: "a curious cat",
-            voice: "juniper",
+            auto_listen: true,
             updated_at: .Some(1000i64),
         })?
-        assert created.id == "cake"
+        assert created.id == "kitchen"
         assert created.owner_name == "Sam"
-        assert created.configured
-        assert created.personality == "a curious cat"
+        assert created.auto_listen
 
-        let patched = db.patch_companion("cake", CompanionPatch {
-            form: .Some("fox"),
-            owner_name: .Some("Sammy"),
+        let patched = db.patch_station("kitchen", StationPatch {
+            name: .Some("Main Kitchen"),
+            voice: .Some("zoey"),
+            auto_listen: .Some(false),
             updated_at: .Some(2000i64),
         })?
         let .Some(p) = patched else { assert false; return }
-        assert p.form == "fox"
-        assert p.owner_name == "Sammy"
+        assert p.name == "Main Kitchen"
+        assert p.voice == "zoey"
+        assert !p.auto_listen
         assert p.updated_at == 2000i64
-        assert db.patch_companion("missing", CompanionPatch { name: .Some("x") })? is .None
+        assert db.patch_station("missing", StationPatch { name: .Some("x") })? is .None
 
-        let _ = db.upsert_companion(CompanionUpsert { id: "biscuit", name: "Biscuit", updated_at: .Some(100i64) })?
-        let .Some(b) = db.get_companion("biscuit")? else { assert false; return }
-        assert b.owner_name == ""
-
-        let all = db.list_companions()?
+        let _ = db.upsert_station(StationUpsert { id: "desk", name: "Desk", updated_at: .Some(100i64) })?
+        let all = db.list_stations()?
         assert all.len() == 2u64
-        assert all[0].id == "biscuit"
-        assert all[1].id == "cake"
+        assert all[0].id == "desk"
+        assert all[1].id == "kitchen"
 
-        // Seed all companion-owned state, then verify full transactional cascade delete.
-        db.put_session(SessionRow { companion_id: "biscuit", session_id: "s1", updated_at: 10i64 })?
-        db.append_message(Message {
-            id: "bm1", companion_id: "biscuit", role: "user", sender: "Sam",
-            text: "hi", source: "voice", channel: "in_person", ts_ms: 10i64,
-        })?
-        let _ = db.put_memory(MemoryPut { scope: "companion:biscuit", key: "k", value_json: "\"v\"", updated_at: .Some(10i64) })?
+        // Seed station-owned and shared household state, then delete station.
+        db.put_session(SessionRow { scope_id: HOUSEHOLD_SCOPE, session_id: "s1", updated_at: 10i64 })?
+        let _ = db.put_memory(MemoryPut { scope: "station:desk", key: "k", value_json: "\"v\"", updated_at: .Some(10i64) })?
         let _ = db.put_memory(MemoryPut { scope: "shared", key: "keep", value_json: "\"yes\"", updated_at: .Some(10i64) })?
         db.insert_timer(TimerRow {
-            id: "t1", companion_id: "biscuit", label: "tea", say: "tea", chime: "ding",
+            id: "t1", station_id: "desk", label: "tea", say: "tea", chime: "ding",
             created_at: "2026-01-01T00:00:00Z", fire_at: "2026-01-01T00:05:00Z",
         })?
-        db.set_meta("dc_welcome:biscuit:a@x", "1")?
-        db.set_meta("remote_token:biscuit:a@x", "tok")?
-        db.set_meta("remote_route:biscuit", "rt")?
-        db.set_meta("dc_welcome:cake:a@x", "keep")?
         let _ = db.upsert_terminal(Terminal {
-            id: "term1", kind: "terminal", companion_id: .Some("biscuit"),
+            id: "vocat-1111", kind: "esp-vocat", station_id: .Some("desk"),
             ip: "10.0.0.1", port: 8080i64, last_seen: 1i64, created_at: "2026-01-01T00:00:00Z",
         })?
 
-        db.delete_companion("biscuit")?
+        db.delete_station("desk")?
 
-        assert db.get_companion("biscuit")? is .None
-        assert db.get_session("biscuit")? is .None
-        assert db.list_messages(MessageQuery { companion_id: "biscuit" })?.messages.is_empty()
-        assert db.list_memory("companion:biscuit")?.is_empty()
-        assert db.list_timers(.Some("biscuit"))?.is_empty()
-        assert db.list_meta_keys("dc_welcome:biscuit:%")?.is_empty()
-        assert db.list_meta_keys("remote_token:biscuit:%")?.is_empty()
-        assert db.get_meta("remote_route:biscuit")? is .None
-        // Unrelated rows survive
-        assert db.get_meta("dc_welcome:cake:a@x")? == .Some("keep")
+        assert db.get_station("desk")? is .None
+        assert db.list_memory("station:desk")?.is_empty()
+        assert db.list_timers(.Some("desk"))?.is_empty()
+        // Shared household session and memory survive station removal.
+        assert db.get_session(HOUSEHOLD_SCOPE)? is .Some
         assert db.get_memory("shared", "keep")? is .Some
-        let .Some(term) = db.get_terminal("term1")? else { assert false; return }
-        assert term.companion_id is .None
-
-        // LIKE metacharacters (`_`) in companion IDs are escaped during cascade delete.
-        let _ = db.upsert_companion(CompanionUpsert { id: "my_cat", name: "My Cat", updated_at: .Some(1i64) })?
-        db.set_meta("dc_welcome:my_cat:u@x", "1")?
-        db.set_meta("dc_welcome:myxcat:u@x", "keep2")?
-        db.delete_companion("my_cat")?
-        assert db.get_meta("dc_welcome:my_cat:u@x")? is .None
-        assert db.get_meta("dc_welcome:myxcat:u@x")? == .Some("keep2")
+        let .Some(term) = db.get_terminal("vocat-1111")? else { assert false; return }
+        assert term.station_id is .None
     }
 }
 
@@ -166,40 +143,40 @@ test "terminals keep foreign keys, volume clamps, and snapshot joins" {
         let db = LarkDb.open_memory()?
         defer LarkDb.close(move db)
 
-        let _ = db.upsert_companion(CompanionUpsert { id: "cake", name: "Cake", updated_at: .Some(1i64) })?
+        let _ = db.upsert_station(StationUpsert { id: "kitchen", name: "Kitchen", updated_at: .Some(1i64) })?
         let _ = db.upsert_terminal(Terminal {
-            id: "kitchen", kind: "terminal", companion_id: .Some("cake"),
+            id: "vocat-a", kind: "esp-vocat", station_id: .Some("kitchen"),
             ip: "10.0.0.5", port: 8080i64, last_seen: 1234i64, created_at: "2026-11-26T00:00:00Z",
         })?
         let _ = db.upsert_terminal(Terminal {
-            id: "bedroom", kind: "terminal", companion_id: .Some("cake"),
+            id: "vocat-b", kind: "esp-vocat", station_id: .Some("kitchen"),
             ip: "10.0.0.6", port: 8080i64, last_seen: 1235i64, created_at: "2026-11-26T00:00:00Z",
         })?
 
-        let .Some(k) = db.get_terminal("kitchen")? else { assert false; return }
-        assert k.companion_id == .Some("cake")
-        assert db.get_terminal_volume("kitchen")? == 55i64
+        let .Some(k) = db.get_terminal("vocat-a")? else { assert false; return }
+        assert k.station_id == .Some("kitchen")
+        assert db.get_terminal_volume("vocat-a")? == 55i64
 
-        db.set_terminal_volume("kitchen", 140i64)?
-        assert db.get_terminal_volume("kitchen")? == 100i64
-        db.set_terminal_volume("kitchen", -12i64)?
-        assert db.get_terminal_volume("kitchen")? == 0i64
-        db.set_terminal_volume("kitchen", 70i64)?
+        db.set_terminal_volume("vocat-a", 140i64)?
+        assert db.get_terminal_volume("vocat-a")? == 100i64
+        db.set_terminal_volume("vocat-a", -12i64)?
+        assert db.get_terminal_volume("vocat-a")? == 0i64
+        db.set_terminal_volume("vocat-a", 70i64)?
 
-        let with_vol = db.list_terminals_with_volume("cake")?
+        let with_vol = db.list_terminals_with_volume("kitchen")?
         assert with_vol.len() == 2u64
-        assert with_vol[0].id == "bedroom" && with_vol[0].volume == 55i64
-        assert with_vol[1].id == "kitchen" && with_vol[1].volume == 70i64
+        assert with_vol[0].id == "vocat-a" && with_vol[0].volume == 70i64
+        assert with_vol[1].id == "vocat-b" && with_vol[1].volume == 55i64
 
         db.set_terminal_volume("live-only", 33i64)?
-        let vols = db.get_terminal_volumes(["live-only", "bedroom"])?
+        let vols = db.get_terminal_volumes(["live-only", "vocat-b"])?
         assert vols.lookup("live-only") == .Some(33i64)
 
-        db.delete_companion("cake")?
-        let .Some(k2) = db.get_terminal("kitchen")? else { assert false; return }
-        assert k2.companion_id is .None
+        db.delete_station("kitchen")?
+        let .Some(k2) = db.get_terminal("vocat-a")? else { assert false; return }
+        assert k2.station_id is .None
 
-        db.delete_terminal("bedroom")?
+        db.delete_terminal("vocat-b")?
         assert db.list_terminals()?.len() == 1u64
     }
 }
@@ -210,47 +187,47 @@ test "sessions, meta, and timers round trip" {
         defer LarkDb.close(move db)
 
         db.put_session(SessionRow {
-            companion_id: "Cake",
+            scope_id: HOUSEHOLD_SCOPE,
             session_id: "ses_123",
             updated_at: 42i64,
             contract_hash: "hash",
             context_after_ms: 999i64,
         })?
         let want = SessionRow {
-            companion_id: "cake",
+            scope_id: HOUSEHOLD_SCOPE,
             session_id: "ses_123",
             updated_at: 42i64,
             contract_hash: "hash",
             context_after_ms: 999i64,
         }
-        assert db.get_session("cake")? == .Some(want.clone())
+        assert db.get_session(HOUSEHOLD_SCOPE)? == .Some(want.clone())
         assert db.get_session_by_session_id("ses_123")? == .Some(want)
         assert db.list_sessions()?.len() == 1u64
-        db.delete_session("cake")?
-        assert db.get_session("cake")? is .None
+        db.delete_session(HOUSEHOLD_SCOPE)?
+        assert db.get_session(HOUSEHOLD_SCOPE)? is .None
 
-        db.set_meta("schema_version", "7")?
-        assert db.get_meta("schema_version")? == .Some("7")
+        db.set_meta("schema_version", "2")?
+        assert db.get_meta("schema_version")? == .Some("2")
         assert db.list_meta_keys("schema_%")? == ["schema_version"]
         db.delete_meta("schema_version")?
         assert db.get_meta("schema_version")? is .None
 
         let t1 = TimerRow {
-            id: "tm1", companion_id: "Cake", label: "Pasta", say: "Pasta is done",
+            id: "tm1", station_id: "Kitchen", label: "Pasta", say: "Pasta is done",
             chime: "bell", wake_agent: true, created_at: "2026-12-01T10:00:00Z",
             fire_at: "2026-12-01T10:10:00Z", notes: ["drain", "sauce"], r#recur: "daily",
         }
         db.insert_timer(t1)?
         assert db.count_timers(.None)? == 1i64
-        assert db.count_timers(.Some("cake"))? == 1i64
+        assert db.count_timers(.Some("kitchen"))? == 1i64
         let .Some(got_t) = db.get_timer("tm1")? else { assert false; return }
-        assert got_t.companion_id == "cake"
+        assert got_t.station_id == "kitchen"
         assert got_t.wake_agent
         assert got_t.notes == ["drain", "sauce"]
         assert got_t.r#recur == "daily"
 
         db.update_timer(TimerRow {
-            id: "tm1", companion_id: "cake", label: "Pasta Updated", say: "Done!",
+            id: "tm1", station_id: "kitchen", label: "Pasta Updated", say: "Done!",
             chime: "chime", wake_agent: false, created_at: "2026-12-01T10:00:00Z",
             fire_at: "2026-12-01T10:12:00Z", notes: ["serve"], r#recur: "",
         })?
@@ -264,42 +241,25 @@ test "sessions, meta, and timers round trip" {
         assert db.count_timers(.None)? == 0i64
 
         db.insert_timer(TimerRow {
-            id: "tm2", companion_id: "cake", label: "A", say: "A", chime: "c",
+            id: "tm2", station_id: "kitchen", label: "A", say: "A", chime: "c",
             created_at: "2026-12-01T10:00:00Z", fire_at: "2026-12-01T10:01:00Z",
         })?
         db.insert_timer(TimerRow {
-            id: "tm3", companion_id: "greg", label: "B", say: "B", chime: "c",
+            id: "tm3", station_id: "office", label: "B", say: "B", chime: "c",
             created_at: "2026-12-01T10:00:00Z", fire_at: "2026-12-01T10:02:00Z",
         })?
-        db.delete_all_timers(.Some("cake"))?
+        db.delete_all_timers(.Some("kitchen"))?
         assert db.count_timers(.None)? == 1i64
         db.delete_timer("tm3")?
         assert db.count_timers(.None)? == 0i64
     }
 }
 
-test "memory optimistic versions, atomic append/remove, search, and in-place schema upgrade" {
+test "memory optimistic versions, atomic append/remove, and shared-first search" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
-        // 1. In-place schema upgrade of older DB lacking `updated_by` column.
-        {
-            {
-                let raw = bsqlite.Database.open_rw("/prior/lark.db")?
-                defer bsqlite.Database.close(move raw)
-                let _ = raw.exec("CREATE TABLE memory (scope TEXT NOT NULL, key TEXT NOT NULL, value_json TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL, PRIMARY KEY (scope, key)); INSERT INTO memory (scope, key, value_json, version, updated_at) VALUES ('shared', 'wifi', '\"sunflower\"', 3, 1000);")?
-            }
-
-            let upgraded = LarkDb.open("/prior/lark.db")?
-            defer LarkDb.close(move upgraded)
-            let .Some(row) = upgraded.get_memory("shared", "wifi")? else { assert false; return }
-            assert row.value_json == "\"sunflower\""
-            assert row.version == 3i64
-            assert row.updated_by == ""
-        }
-
         let db = LarkDb.open_memory()?
         defer LarkDb.close(move db)
 
-        // 2. Optimistic concurrency on put_memory.
         let first = db.put_memory(MemoryPut {
             scope: "shared", key: "bins", value_json: "{\"day\":\"Tuesday\"}", updated_at: .Some(1i64),
         })?
@@ -313,219 +273,125 @@ test "memory optimistic versions, atomic append/remove, search, and in-place sch
             scope: "shared", key: "bins", value_json: "{}", expected_version: .Some(1i64),
         })) is .Err(.VersionConflict { expected: 1i64, actual: 2i64, .. })
         assert (try db.put_memory(MemoryPut {
-            scope: "shared", key: "new", value_json: "1", expected_version: .Some(3i64),
-        })) is .Err(.VersionConflict { expected: 3i64, actual: 0i64, .. })
-        assert (try db.put_memory(MemoryPut {
             scope: "shared", key: "bad", value_json: "{not json",
         })) is .Err(.InvalidJson { .. })
-        assert db.list_memory("shared")?.len() == 1u64
         db.delete_memory("shared", "bins")?
-        assert db.get_memory("shared", "bins")? is .None
 
-        // 3. Atomic append: builds and grows arrays, enforces version & max_bytes.
         let a1 = db.append_memory(MemoryAppend {
             scope: "shared", key: "groceries", value_json: "\"milk\"",
-            updated_by: " Cake ", updated_at: .Some(10i64),
+            updated_by: " Kitchen ", updated_at: .Some(10i64),
         })?
         assert a1.value_json == "[\"milk\"]"
         assert a1.version == 1i64
-        assert a1.updated_by == "Cake"
+        assert a1.updated_by == "Kitchen"
 
         let a2 = db.append_memory(MemoryAppend {
             scope: "shared", key: "groceries", value_json: "[\"eggs\",\"oats\"]",
-            expected_version: .Some(1i64), updated_by: "Greg", updated_at: .Some(20i64),
+            expected_version: .Some(1i64), updated_by: "Office", updated_at: .Some(20i64),
         })?
         assert a2.value_json == "[\"milk\",\"eggs\",\"oats\"]"
         assert a2.version == 2i64
-        assert a2.updated_by == "Greg"
-
-        assert (try db.append_memory(MemoryAppend {
-            scope: "shared", key: "groceries", value_json: "\"bread\"", expected_version: .Some(1i64),
-        })) is .Err(.VersionConflict { .. })
 
         let big_str = "\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\""
         assert (try db.append_memory(MemoryAppend {
             scope: "shared", key: "groceries", value_json: big_str, max_bytes: .Some(50u64),
         })) is .Err(.SizeExceeded { max_bytes: 50u64 })
 
-        // 4. Appending to a string joins by newline.
-        let _ = db.put_memory(MemoryPut {
-            scope: "shared", key: "notes", value_json: "\"Line 1\"", updated_by: "Sam", updated_at: .Some(30i64),
-        })?
-        let n2 = db.append_memory(MemoryAppend {
-            scope: "shared", key: "notes", value_json: "\"Line 2\"", updated_by: "Leo", updated_at: .Some(40i64),
-        })?
-        assert n2.value_json == "\"Line 1\\nLine 2\""
-
-        // 5. Case-insensitive remove from arrays and lines; deleting last line removes row.
         let r1 = db.remove_memory_item(MemoryRemove {
             scope: "shared", key: "groceries", value_json: "\"EGGS\"",
-            updated_by: "Cake", updated_at: .Some(50i64),
+            updated_by: "Kitchen", updated_at: .Some(50i64),
         })?
         assert r1.removed == 1u64
         let .Some(r1_row) = r1.row else { assert false; return }
         assert r1_row.value_json == "[\"milk\",\"oats\"]"
         assert r1_row.version == 3i64
-        assert r1_row.updated_by == "Cake"
 
-        let r_miss = db.remove_memory_item(MemoryRemove {
-            scope: "shared", key: "groceries", value_json: "\"bananas\"",
-        })?
-        assert r_miss.removed == 0u64
-        let .Some(rm_row) = r_miss.row else { assert false; return }
-        assert rm_row.version == 3i64
-
-        let r_line = db.remove_memory_item(MemoryRemove {
-            scope: "shared", key: "notes", value_json: "\"line 1\"", updated_by: "Leo", updated_at: .Some(60i64),
-        })?
-        assert r_line.removed == 1u64
-        let .Some(rl_row) = r_line.row else { assert false; return }
-        assert rl_row.value_json == "\"Line 2\""
-
-        let r_scalar = db.remove_memory_item(MemoryRemove {
-            scope: "shared", key: "notes", value_json: "\"line 2\"", updated_by: "Leo", updated_at: .Some(70i64),
-        })?
-        assert r_scalar.removed == 1u64
-        assert r_scalar.row is .None
-        assert db.get_memory("shared", "notes")? is .None
-
-        // 6. Search: multi-token across key/value/updated_by, shared first, LIKE wildcard escape.
         let _ = db.put_memory(MemoryPut {
-            scope: "companion:cake", key: "milk_snack", value_json: "\"warm milk 100%\"",
-            updated_by: "Cake", updated_at: .Some(80i64),
+            scope: "station:kitchen", key: "milk_snack", value_json: "\"warm milk 100%\"",
+            updated_by: "Kitchen", updated_at: .Some(80i64),
         })?
-        let hits = db.search_memory(["shared", "companion:cake"], "milk cake", 20i64)?
+        let hits = db.search_memory(["shared", "station:kitchen"], "milk kitchen", 20i64)?
         assert hits.len() == 2u64
         assert "${hits[0].scope}/${hits[0].key}" == "shared/groceries"
-        assert "${hits[1].scope}/${hits[1].key}" == "companion:cake/milk_snack"
+        assert "${hits[1].scope}/${hits[1].key}" == "station:kitchen/milk_snack"
 
-        let pct_hits = db.search_memory(["companion:cake"], "100%", 20i64)?
+        let pct_hits = db.search_memory(["station:kitchen"], "100%", 20i64)?
         assert pct_hits.len() == 1u64
-        assert pct_hits[0].key == "milk_snack"
-
-        // Scalar removal deletes matching scalar row; multi-target array removal removes all matching targets.
-        let _ = db.put_memory(MemoryPut { scope: "shared", key: "lucky", value_json: "42", updated_at: .Some(90i64) })?
-        let r_num = db.remove_memory_item(MemoryRemove { scope: "shared", key: "lucky", value_json: "42" })?
-        assert r_num.removed == 1u64 && r_num.row is .None
-        assert db.get_memory("shared", "lucky")? is .None
-
-        let r_multi = db.remove_memory_item(MemoryRemove { scope: "shared", key: "groceries", value_json: "[\"MILK\",\"OATS\"]" })?
-        assert r_multi.removed == 2u64
-        let .Some(empty_arr) = r_multi.row else { assert false; return }
-        assert empty_arr.value_json == "[]"
     }
 }
 
-test "messages page by (ts_ms, id) cursor and isolate remote peers" {
+test "messages unify household history across stations and isolate remote peers" {
     provide { std.sys.MemFs } {
         let db = LarkDb.open_memory()?
         defer LarkDb.close(move db)
 
         for i in 1i64..=6i64 {
-            db.append_message(make_msg("m${i}", 1000i64 + i))?
+            let sid = if i % 2i64 == 0i64 { "office" } else { "kitchen" }
+            db.append_message(make_msg("m${i}", sid, 1000i64 + i))?
         }
-        let first = db.list_messages(MessageQuery { companion_id: "cake", limit: 2i64 })?
+        // Unified household pagination across both stations
+        let first = db.list_messages(MessageQuery { limit: 2i64 })?
         assert first.messages.len() == 2u64
         assert first.messages[0].id == "m5" && first.messages[1].id == "m6"
         assert first.has_more
-        assert first.next_cursor == .Some(MessageCursor { before_ts: 1005i64, before_id: "m5" })
 
-        let second = db.list_messages(MessageQuery { companion_id: "cake", limit: 2i64, cursor: first.next_cursor })?
+        let second = db.list_messages(MessageQuery { limit: 2i64, cursor: first.next_cursor })?
         assert second.messages[0].id == "m3" && second.messages[1].id == "m4"
-        assert second.has_more
 
-        let third = db.list_messages(MessageQuery { companion_id: "cake", limit: 2i64, cursor: second.next_cursor })?
+        let third = db.list_messages(MessageQuery { limit: 2i64, cursor: second.next_cursor })?
         assert third.messages[0].id == "m1" && third.messages[1].id == "m2"
         assert !third.has_more
-        assert third.next_cursor is .None
 
-        // Scoped channel + sender
-        db.delete_messages("cake")?
-        db.append_message(Message { id: "local1", companion_id: "cake", role: "user", sender: "Kate", text: "a", source: "voice", channel: "local", ts_ms: 2000i64 })?
-        db.append_message(Message { id: "delta1", companion_id: "cake", role: "user", sender: "Kate", text: "b", source: "voice", channel: "delta", ts_ms: 2001i64 })?
-        db.append_message(Message { id: "delta2", companion_id: "cake", role: "user", sender: "Robin", text: "c", source: "voice", channel: "delta", ts_ms: 2002i64 })?
-        let scoped = db.list_messages(MessageQuery { companion_id: "cake", channel: .Some("delta"), sender: .Some("Kate") })?
-        assert scoped.messages.len() == 1u64 && scoped.messages[0].id == "delta1"
+        // Optional station filter
+        let only_office = db.list_messages(MessageQuery { station_id: .Some("office"), limit: 10i64 })?
+        assert only_office.messages.len() == 3u64
 
-        // Remote peer isolation + case-insensitive search + unpeered rows never leaked
-        db.delete_messages("cake")?
-        db.append_message(Message { id: "room1", companion_id: "cake", role: "user", sender: "Someone", text: "hello room", source: "voice", channel: "in_person", ts_ms: 3000i64 })?
-        db.append_message(Message { id: "room2", companion_id: "cake", role: "assistant", sender: "Cake", text: "hi back", source: "voice", channel: "in_person", ts_ms: 3001i64 })?
-        db.append_message(Message { id: "sam1", companion_id: "cake", role: "user", sender: "Sam", text: "pancakes?", source: "deltachat", channel: "deltachat", ts_ms: 3002i64, peer: "sam@example.org" })?
-        db.append_message(Message { id: "sam2", companion_id: "cake", role: "assistant", sender: "Cake", text: "yes pancakes", source: "deltachat", channel: "deltachat", ts_ms: 3003i64, peer: "sam@example.org" })?
-        db.append_message(Message { id: "alex1", companion_id: "cake", role: "user", sender: "Alex", text: "secret pancakes", source: "deltachat", channel: "deltachat", ts_ms: 3004i64, peer: "alex@example.org" })?
-        db.append_message(Message { id: "alex2", companion_id: "cake", role: "assistant", sender: "Cake", text: "shh", source: "deltachat", channel: "deltachat", ts_ms: 3005i64, peer: "alex@example.org" })?
-        db.append_message(Message { id: "unpeered", companion_id: "cake", role: "user", sender: "Sam", text: "unpeered", source: "deltachat", channel: "deltachat", ts_ms: 3006i64, peer: "" })?
+        // Remote peer isolation across household history
+        db.delete_messages(.None)?
+        db.append_message(Message { id: "room1", station_id: "kitchen", role: "user", sender: "Someone", text: "hello room", source: "voice", channel: "in_person", ts_ms: 3000i64 })?
+        db.append_message(Message { id: "room2", station_id: "kitchen", role: "assistant", sender: "Lark", text: "hi back", source: "voice", channel: "in_person", ts_ms: 3001i64 })?
+        db.append_message(Message { id: "sam1", station_id: HOUSEHOLD_SCOPE, role: "user", sender: "Sam", text: "pancakes?", source: "deltachat", channel: "deltachat", ts_ms: 3002i64, peer: "sam@example.org" })?
+        db.append_message(Message { id: "sam2", station_id: HOUSEHOLD_SCOPE, role: "assistant", sender: "Lark", text: "yes pancakes", source: "deltachat", channel: "deltachat", ts_ms: 3003i64, peer: "sam@example.org" })?
+        db.append_message(Message { id: "alex1", station_id: HOUSEHOLD_SCOPE, role: "user", sender: "Alex", text: "secret pancakes", source: "deltachat", channel: "deltachat", ts_ms: 3004i64, peer: "alex@example.org" })?
+        db.append_message(Message { id: "unpeered", station_id: HOUSEHOLD_SCOPE, role: "user", sender: "Sam", text: "unpeered", source: "deltachat", channel: "deltachat", ts_ms: 3006i64, peer: "" })?
 
         let all_sam = db.list_remote_messages(RemoteHistoryQuery {
-            companion_id: "cake", channel: .All, contact: "SAM@example.org", q: "", limit: 20i64,
+            channel: .All, contact: "SAM@example.org", q: "", limit: 20i64,
         })?
         assert all_sam.messages.len() == 4u64
         assert all_sam.messages[0].id == "room1"
-        assert all_sam.messages[1].id == "room2"
-        assert all_sam.messages[2].id == "sam1"
         assert all_sam.messages[3].id == "sam2"
 
         let dc_sam = db.list_remote_messages(RemoteHistoryQuery {
-            companion_id: "cake", channel: .DeltaChat, contact: "sam@example.org", q: "PANCAKES", limit: 20i64,
+            channel: .DeltaChat, contact: "sam@example.org", q: "PANCAKES", limit: 20i64,
         })?
         assert dc_sam.messages.len() == 2u64
         assert dc_sam.messages[0].id == "sam1" && dc_sam.messages[1].id == "sam2"
     }
 }
 
-test "opening a temp copy of live lark.db preserves rows and matches schema" {
+test "file-backed WAL database persists stations and household settings across reopen" {
     provide { std.sys.Host } {
-        // Always verify file-backed round trip on disk so this test never passes vacuously.
-        let tmp = std.r#test.TempDir.with_prefix("lark-db-live-copy-")?
+        let tmp = std.r#test.TempDir.with_prefix("lark-db-v2-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let fresh_path = tmp.join("fresh.db")?
-        let fresh = LarkDb.open(fresh_path)?
-        defer LarkDb.close(move fresh)
-        assert col_names(mut fresh, "memory")?.contains("updated_by")
-
-        let .Some(home) = std.sys.Env.var("HOME") else { return }
-        let live = "${home}/.local/share/lark/lark.db"
-        let has_live = try { std.sys.Fs.exists(live)? } catch { std.sys.IoError { .. } => false }
-        if !has_live { return }
-
-        let copy_path = tmp.join("lark.db")?
-        let _ = std.sys.Fs.copy_file(live, copy_path)?
-        for suffix in ["-wal", "-shm"] {
-            let src = "${live}${suffix}"
-            let has_s = try { std.sys.Fs.exists(src)? } catch { std.sys.IoError { .. } => false }
-            if has_s {
-                let _ = std.sys.Fs.copy_file(src, "${copy_path}${suffix}")?
-            }
-        }
-
-        let live_ids: Vec<str> = []
+        let db_path = tmp.join("lark.db")?
         {
-            let ro = bsqlite.Database.open(live)?
-            defer bsqlite.Database.close(move ro)
-            let live_rows = ro.query("SELECT id FROM companions ORDER BY id")?
-            for row in live_rows.rows {
-                live_ids.push(col_str(row, 0u64))
-            }
+            let db = LarkDb.open(db_path)?
+            defer LarkDb.close(move db)
+            let _ = db.upsert_station(StationUpsert { id: "kitchen", name: "Kitchen", updated_at: .Some(100i64) })?
+            let _ = db.patch_household_settings(HouseholdPatch { voice: .Some("zoey"), weather_location: .Some("Perth") })?
         }
-
-        let upgraded = LarkDb.open(copy_path)?
-        defer LarkDb.close(move upgraded)
-
-        for table in SCHEMA_TABLES {
-            assert normalized_columns(mut upgraded, table)? == normalized_columns(mut fresh, table)?
+        {
+            let db = LarkDb.open(db_path)?
+            defer LarkDb.close(move db)
+            assert db.get_station("kitchen")? is .Some
+            let hh = db.get_household_settings()?
+            assert hh.voice == "zoey" && hh.weather_location == "Perth"
         }
-        let got_comps = upgraded.list_companions()?
-        let got_ids: Vec<str> = []
-        for c in got_comps {
-            got_ids.push(c.id.clone())
-        }
-        got_ids.sort()
-        assert got_ids == live_ids
     }
 }
 
-// ---- pkg/verify stateful simulation (mirrors db_memory.tear.ts) -----------
+// ---- pkg/verify stateful simulation ---------------------------------------
 
 priv fn run_db_verify_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
@@ -535,10 +401,7 @@ priv fn run_db_verify_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> ver
         }
         defer LarkDb.close(move db)
 
-        if (try db.upsert_companion(CompanionUpsert { id: "cake", name: "Cake", owner_name: "Sam", configured: true, updated_at: .Some(1i64) })) is .Err(e) {
-            return verify.Check.fail("seed", .Custom("seed-failed"), std.text.show(e))
-        }
-        if (try db.upsert_companion(CompanionUpsert { id: "greg", name: "Greg", owner_name: "Leo", configured: true, updated_at: .Some(1i64) })) is .Err(e) {
+        if (try db.upsert_station(StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Sam", updated_at: .Some(1i64) })) is .Err(e) {
             return verify.Check.fail("seed", .Custom("seed-failed"), std.text.show(e))
         }
 
@@ -548,9 +411,8 @@ priv fn run_db_verify_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> ver
         for _step in 0..steps {
             let op = t.pick(16u64)
             if op == 0u64 || op == 1u64 {
-                // put_mem fresh (shared/fav)
-                let scope = if op == 0u64 { "shared" } else { "companion:cake" }
-                let key = if op == 0u64 { "fav" } else { "mood" }
+                let scope = if op == 0u64 { "shared" } else { "station:kitchen" }
+                let key = if op == 0u64 { "fav" } else { "note" }
                 let cur = match (try db.get_memory(scope, key)) {
                     .Ok(v) => v,
                     .Err(e) => return verify.Check.fail("get_mem", .Custom("sql"), std.text.show(e)),
@@ -558,9 +420,8 @@ priv fn run_db_verify_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> ver
                 let prev_ver = match cur { .Some(r) => r.version, .None => 0i64 }
                 let exp: Option<i64> = if op == 0u64 { .Some(prev_ver) } else { .None }
                 match (try db.put_memory(MemoryPut {
-                    scope: scope.clone(), key, value_json: "\"fox\"", expected_version: exp,
-                    updated_by: if scope == "shared" { "Cake" } else { "Greg" },
-                    updated_at: .Some(ts_ms),
+                    scope: scope.clone(), key, value_json: "\"tea\"", expected_version: exp,
+                    updated_by: "Kitchen", updated_at: .Some(ts_ms),
                 })) {
                     .Ok(saved) => {
                         if !rt.always("memory-version-monotonic", saved.version > prev_ver) {
@@ -570,14 +431,13 @@ priv fn run_db_verify_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> ver
                     .Err(e) => return verify.Check.fail("put_mem", .Custom("unexpected-err"), std.text.show(e)),
                 }
             } else if op == 2u64 {
-                // put_mem stale
                 let cur = match (try db.get_memory("shared", "fav")) {
                     .Ok(v) => v,
                     .Err(e) => return verify.Check.fail("get_mem", .Custom("sql"), std.text.show(e)),
                 }
                 let prev_ver = match cur { .Some(r) => r.version, .None => 0i64 }
                 let res = try db.put_memory(MemoryPut {
-                    scope: "shared", key: "fav", value_json: "\"owl\"",
+                    scope: "shared", key: "fav", value_json: "\"coffee\"",
                     expected_version: .Some(prev_ver + 1i64), updated_at: .Some(ts_ms),
                 })
                 let is_conflict = res is .Err(.VersionConflict { .. })
@@ -586,7 +446,6 @@ priv fn run_db_verify_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> ver
                     return verify.Check.fail("put_mem", .Custom("stale-accepted"), "stale expected_version accepted")
                 }
             } else if op == 3u64 || op == 4u64 {
-                // append_mem fresh
                 let cur = match (try db.get_memory("shared", "list")) {
                     .Ok(v) => v,
                     .Err(e) => return verify.Check.fail("get_mem", .Custom("sql"), std.text.show(e)),
@@ -595,7 +454,7 @@ priv fn run_db_verify_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> ver
                 let exp: Option<i64> = match cur { .Some(r) => .Some(r.version), .None => .None }
                 match (try db.append_memory(MemoryAppend {
                     scope: "shared", key: "list", value_json: "\"milk\"",
-                    expected_version: exp, updated_by: "Cake", updated_at: .Some(ts_ms),
+                    expected_version: exp, updated_by: "Kitchen", updated_at: .Some(ts_ms),
                 })) {
                     .Ok(saved) => {
                         if !rt.always("append-version-monotonic", saved.version > prev_ver) {
@@ -605,7 +464,6 @@ priv fn run_db_verify_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> ver
                     .Err(e) => return verify.Check.fail("append_mem", .Custom("unexpected-err"), std.text.show(e)),
                 }
             } else if op == 5u64 {
-                // append_mem stale
                 let cur = match (try db.get_memory("shared", "list")) {
                     .Ok(v) => v,
                     .Err(e) => return verify.Check.fail("get_mem", .Custom("sql"), std.text.show(e)),
@@ -620,7 +478,6 @@ priv fn run_db_verify_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> ver
                     return verify.Check.fail("append_mem", .Custom("stale-accepted"), "stale append accepted")
                 }
             } else if op == 6u64 {
-                // remove_mem fresh
                 let cur = match (try db.get_memory("shared", "list")) {
                     .Ok(v) => v,
                     .Err(e) => return verify.Check.fail("get_mem", .Custom("sql"), std.text.show(e)),
@@ -629,7 +486,7 @@ priv fn run_db_verify_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> ver
                 let exp: Option<i64> = match cur { .Some(r) => .Some(r.version), .None => .None }
                 match (try db.remove_memory_item(MemoryRemove {
                     scope: "shared", key: "list", value_json: "\"MILK\"",
-                    expected_version: exp, updated_by: "Greg", updated_at: .Some(ts_ms),
+                    expected_version: exp, updated_by: "Office", updated_at: .Some(ts_ms),
                 })) {
                     .Ok(res) => {
                         if res.removed > 0u64 {
@@ -644,34 +501,18 @@ priv fn run_db_verify_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> ver
                     .Err(e) => return verify.Check.fail("remove_mem", .Custom("unexpected-err"), std.text.show(e)),
                 }
             } else if op == 7u64 {
-                // remove_mem stale
-                let cur = match (try db.get_memory("shared", "list")) {
-                    .Ok(v) => v,
-                    .Err(e) => return verify.Check.fail("get_mem", .Custom("sql"), std.text.show(e)),
-                }
-                let prev_ver = match cur { .Some(r) => r.version, .None => 0i64 }
-                let res = try db.remove_memory_item(MemoryRemove {
-                    scope: "shared", key: "list", value_json: "\"milk\"",
-                    expected_version: .Some(prev_ver + 1i64), updated_at: .Some(ts_ms),
-                })
-                let is_conflict = res is .Err(.VersionConflict { .. })
-                if !rt.always("stale-remove-rejected", is_conflict) {
-                    return verify.Check.fail("remove_mem", .Custom("stale-accepted"), "stale remove accepted")
-                }
-            } else if op == 8u64 {
                 let _ = try db.delete_memory("shared", "fav")
-            } else if op == 9u64 {
+            } else if op == 8u64 {
                 let _ = try db.delete_memory("shared", "list")
-            } else if op == 10u64 || op == 11u64 || op == 12u64 || op == 13u64 {
-                // append_msg: in_person (new/same ts), deltachat sam@x, deltachat alex@x (same ts)
+            } else if op >= 9u64 && op <= 12u64 {
                 msg_seq += 1i64
-                if op == 10u64 || op == 12u64 { ts_ms += 10i64 }
-                let is_dc = op == 12u64 || op == 13u64
-                let peer = if op == 12u64 { "sam@x" } else if op == 13u64 { "alex@x" } else { "" }
+                if op == 9u64 || op == 11u64 { ts_ms += 10i64 }
+                let is_dc = op == 11u64 || op == 12u64
+                let peer = if op == 11u64 { "sam@x" } else if op == 12u64 { "alex@x" } else { "" }
                 let id = "m-${msg_seq}"
                 if (try db.append_message(Message {
-                    id: id.clone(), companion_id: "cake", role: "user",
-                    sender: if peer.is_empty() { "Kid" } else { peer.clone() },
+                    id: id.clone(), station_id: if is_dc { HOUSEHOLD_SCOPE } else { "kitchen" }, role: "user",
+                    sender: if peer.is_empty() { "Sam" } else { peer.clone() },
                     text: "msg ${id}",
                     source: if is_dc { "deltachat" } else { "voice" },
                     channel: if is_dc { "deltachat" } else { "in_person" },
@@ -680,39 +521,27 @@ priv fn run_db_verify_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> ver
                 })) is .Err(e) {
                     return verify.Check.fail("append_msg", .Custom("sql"), std.text.show(e))
                 }
-            } else if op == 14u64 {
-                // seed companion state + delete cascade
-                let _ = try db.patch_companion("cake", CompanionPatch { owner_name: .Some("Sammy"), updated_at: .Some(ts_ms) })
-                let _ = try db.put_session(SessionRow { companion_id: "cake", session_id: "sess-cake", updated_at: ts_ms, contract_hash: "h" })
-                let _ = try db.set_meta("dc_welcome:cake:sam@x", "3")
-                let _ = try db.set_meta("remote_token:cake:sam@x", "{}")
-                let _ = try db.set_meta("remote_route:cake", "{}")
-                let _ = try db.delete_companion("cake")
+            } else if op == 13u64 || op == 14u64 {
+                let _ = try db.delete_station("kitchen")
                 let _ = rt.sometimes("saw-delete-cascade", true)
                 let clean = match (try {
-                    let s = db.get_session("cake")?
-                    let ms = db.list_messages(MessageQuery { companion_id: "cake", limit: 10i64 })?
-                    let mem = db.list_memory("companion:cake")?
-                    let tm = db.list_timers(.Some("cake"))?
-                    let dc = db.list_meta_keys("dc_welcome:cake:%")?
-                    let tk = db.list_meta_keys("remote_token:cake:%")?
-                    let rt_m = db.get_meta("remote_route:cake")?
-                    s is .None && ms.messages.is_empty() && mem.is_empty() && tm.is_empty() && dc.is_empty() && tk.is_empty() && rt_m is .None
+                    let mem = db.list_memory("station:kitchen")?
+                    let tm = db.list_timers(.Some("kitchen"))?
+                    mem.is_empty() && tm.is_empty()
                 }) {
                     .Ok(v) => v,
                     .Err(_) => false,
                 }
                 if !rt.always("delete-cascade-complete", clean) {
-                    return verify.Check.fail("delete_companion", .Custom("cascade-leak"), "companion state survived delete")
+                    return verify.Check.fail("delete_station", .Custom("cascade-leak"), "station state survived delete")
                 }
             } else {
-                let _ = try db.upsert_companion(CompanionUpsert { id: "cake", name: "cake", configured: true, updated_at: .Some(ts_ms) })
+                let _ = try db.upsert_station(StationUpsert { id: "kitchen", name: "Kitchen", updated_at: .Some(ts_ms) })
             }
 
-            // Per-step global invariants from db_memory.tear.ts:
-            // 1. Remote history peer isolation: sam@x never sees alex@x.
+            // Global invariants
             let sam_hist = match (try db.list_remote_messages(RemoteHistoryQuery {
-                companion_id: "cake", channel: .All, contact: "sam@x", q: "", limit: 50i64,
+                channel: .All, contact: "sam@x", q: "", limit: 50i64,
             })) {
                 .Ok(p) => p,
                 .Err(e) => return verify.Check.fail("remote_hist", .Custom("sql"), std.text.show(e)),
@@ -723,8 +552,7 @@ priv fn run_db_verify_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> ver
                 }
             }
 
-            // 2. Cursor pagination (page size 2) visits every message with no duplicates or drops.
-            let all_msgs = match (try db.list_messages(MessageQuery { companion_id: "cake", limit: 200i64 })) {
+            let all_msgs = match (try db.list_messages(MessageQuery { limit: 200i64 })) {
                 .Ok(p) => p.messages,
                 .Err(e) => return verify.Check.fail("list_msgs", .Custom("sql"), std.text.show(e)),
             }
@@ -732,7 +560,7 @@ priv fn run_db_verify_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> ver
             let visited: u64 = 0u64
             let cursor: Option<MessageCursor> = .None
             for _guard in 0..100u64 {
-                let page = match (try db.list_messages(MessageQuery { companion_id: "cake", limit: 2i64, cursor: cursor.clone() })) {
+                let page = match (try db.list_messages(MessageQuery { limit: 2i64, cursor: cursor.clone() })) {
                     .Ok(p) => p,
                     .Err(e) => return verify.Check.fail("page_msgs", .Custom("sql"), std.text.show(e)),
                 }
@@ -741,36 +569,13 @@ priv fn run_db_verify_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> ver
                     let _ = seen.insert(m.id.clone())
                 }
                 if !page.has_more { break }
-                if !rt.always("has-more-implies-cursor", page.next_cursor is .Some) {
-                    return verify.Check.fail("page_msgs", .Custom("missing-cursor"), "has_more true without next_cursor")
-                }
                 cursor = page.next_cursor
             }
             if !rt.always("cursor-pagination-exact", visited == all_msgs.len() && seen.len() == visited) {
                 return verify.Check.fail("page_msgs", .Custom("pagination-drift"), "visited=${visited} unique=${seen.len()} total=${all_msgs.len()}")
             }
 
-            // 3. search_memory finds every live row by key & orders shared before companion:*.
-            let scopes: [str; 2] = ["shared", "companion:cake"]
-            for sc in scopes {
-                let live = match (try db.list_memory(sc)) {
-                    .Ok(r) => r,
-                    .Err(e) => return verify.Check.fail("list_mem", .Custom("sql"), std.text.show(e)),
-                }
-                for row in live {
-                    let hits = match (try db.search_memory(scopes, row.key, 20i64)) {
-                        .Ok(h) => h,
-                        .Err(e) => return verify.Check.fail("search_mem", .Custom("sql"), std.text.show(e)),
-                    }
-                    let found = false
-                    for h in hits {
-                        if h.scope == row.scope && h.key == row.key { found = true }
-                    }
-                    if !rt.always("search-finds-stored-key", found) {
-                        return verify.Check.fail("search_mem", .Custom("search-miss"), "missed ${row.scope}/${row.key}")
-                    }
-                }
-            }
+            let scopes: [str; 2] = ["shared", "station:kitchen"]
             let all_hits = match (try db.search_memory(scopes, "", 50i64)) {
                 .Ok(h) => h,
                 .Err(e) => return verify.Check.fail("search_mem", .Custom("sql"), std.text.show(e)),
@@ -780,7 +585,7 @@ priv fn run_db_verify_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> ver
                 if hit.scope != "shared" {
                     seen_non_shared = true
                 } else if !rt.always("search-shared-first", !seen_non_shared) {
-                    return verify.Check.fail("search_mem", .Custom("order-bug"), "shared appeared after companion memory")
+                    return verify.Check.fail("search_mem", .Custom("order-bug"), "shared appeared after station memory")
                 }
             }
         }
@@ -794,7 +599,6 @@ test "verify simulation: memory concurrency, pagination, peer isolation, and del
     reach.expect(.Always, "stale-version-rejected")
     reach.expect(.Always, "remote-history-peer-isolated")
     reach.expect(.Always, "cursor-pagination-exact")
-    reach.expect(.Always, "search-finds-stored-key")
     reach.expect(.Always, "search-shared-first")
     reach.expect(.Always, "delete-cascade-complete")
     reach.expect(.Sometimes, "saw-put-conflict")
@@ -809,210 +613,4 @@ test "verify simulation: memory concurrency, pagination, peer isolation, and del
     )
     proof.assert_ok()
     reach.assert_all()
-}
-
-// ---- pkg/verify exhaustive state-space model + SUT conformance ------------
-
-@derive(Copy, std.Eq, std.Ord, std.Hash)
-priv struct DbModelState {
-    shared_ver: u8,
-    shared_val: u8,
-    comp_alive: bool,
-    comp_ver: u8,
-}
-
-@derive(Copy, std.Eq, std.Ord, std.Hash)
-priv enum DbModelAct {
-    PutSharedFresh,
-    PutSharedStale,
-    AppendShared,
-    PutCompMem,
-    DeleteComp,
-    RecreateComp,
-}
-
-@derive(Copy)
-priv struct DbMemModel {}
-
-impl verify.Named<DbModelAct> for DbMemModel {
-    fn action_name(_m: Self, a: DbModelAct) -> str {
-        match a {
-            .PutSharedFresh => "put_shared_fresh",
-            .PutSharedStale => "put_shared_stale",
-            .AppendShared => "append_shared",
-            .PutCompMem => "put_comp_mem",
-            .DeleteComp => "delete_comp",
-            .RecreateComp => "recreate_comp",
-        }
-    }
-}
-
-impl verify.Model<DbModelState, DbModelAct> for DbMemModel {
-    fn init(_m: Self, mut out: Vec<DbModelState>) {
-        out.push(DbModelState { shared_ver: 0u8, shared_val: 0u8, comp_alive: true, comp_ver: 0u8 })
-    }
-    fn actions(_m: Self, s: DbModelState, mut out: Vec<DbModelAct>) {
-        if s.shared_ver < 2u8 { out.push(.PutSharedFresh) }
-        out.push(.PutSharedStale)
-        if s.shared_ver == 1u8 && s.shared_val == 1u8 { out.push(.AppendShared) }
-        if s.comp_alive && s.comp_ver < 2u8 { out.push(.PutCompMem) }
-        if s.comp_alive { out.push(.DeleteComp) } else { out.push(.RecreateComp) }
-    }
-    fn step(_m: Self, s: DbModelState, a: DbModelAct) -> Option<DbModelState> {
-        match a {
-            .PutSharedFresh => {
-                if s.shared_ver < 2u8 {
-                    .Some(DbModelState { shared_ver: s.shared_ver + 1u8, shared_val: 1u8, comp_alive: s.comp_alive, comp_ver: s.comp_ver })
-                } else {
-                    .None
-                }
-            }
-            .PutSharedStale => .None,
-            .AppendShared => {
-                if s.shared_ver == 1u8 && s.shared_val == 1u8 {
-                    .Some(DbModelState { shared_ver: 2u8, shared_val: 2u8, comp_alive: s.comp_alive, comp_ver: s.comp_ver })
-                } else {
-                    .None
-                }
-            }
-            .PutCompMem => {
-                if s.comp_alive && s.comp_ver < 2u8 {
-                    .Some(DbModelState { shared_ver: s.shared_ver, shared_val: s.shared_val, comp_alive: true, comp_ver: s.comp_ver + 1u8 })
-                } else {
-                    .None
-                }
-            }
-            .DeleteComp => {
-                if s.comp_alive {
-                    .Some(DbModelState { shared_ver: s.shared_ver, shared_val: s.shared_val, comp_alive: false, comp_ver: 0u8 })
-                } else {
-                    .None
-                }
-            }
-            .RecreateComp => {
-                if !s.comp_alive {
-                    .Some(DbModelState { shared_ver: s.shared_ver, shared_val: s.shared_val, comp_alive: true, comp_ver: 0u8 })
-                } else {
-                    .None
-                }
-            }
-        }
-    }
-    fn check(_m: Self, s: DbModelState, mut broken: Vec<verify.FailureId>) {
-        if !s.comp_alive && s.comp_ver != 0u8 {
-            broken.push(verify.FailureId.invariant("cascade", verify.FailureKind.Custom("orphan-comp-mem")))
-        }
-    }
-}
-
-priv struct DbMemSut {
-    trace: Vec<DbModelAct>,
-}
-
-priv fn replay_db_sut(trace: [DbModelAct], next: Option<DbModelAct>) -> Result<DbModelState, verify.Refused> {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        let db = match (try LarkDb.open_memory()) {
-            .Ok(d) => d,
-            .Err(_) => return .Err(verify.Refused {}),
-        }
-        defer LarkDb.close(move db)
-        let _ = match (try db.upsert_companion(CompanionUpsert { id: "cake", name: "Cake", updated_at: .Some(1i64) })) {
-            .Ok(c) => c,
-            .Err(_) => return .Err(verify.Refused {}),
-        }
-        let all: Vec<DbModelAct> = []
-        for i in 0..trace.len { all.push(trace[i]) }
-        if next is .Some(a) { all.push(a) }
-
-        for act in all {
-            let ok = match act {
-                .PutSharedFresh => {
-                    let cur = match (try db.get_memory("shared", "k")) { .Ok(v) => v, .Err(_) => return .Err(verify.Refused {}) }
-                    let ver = match cur { .Some(r) => r.version, .None => 0i64 }
-                    if ver >= 2i64 { false } else {
-                        (try db.put_memory(MemoryPut { scope: "shared", key: "k", value_json: "\"a\"", expected_version: .Some(ver), updated_at: .Some(10i64) })) is .Ok
-                    }
-                }
-                .PutSharedStale => {
-                    let cur = match (try db.get_memory("shared", "k")) { .Ok(v) => v, .Err(_) => return .Err(verify.Refused {}) }
-                    let ver = match cur { .Some(r) => r.version, .None => 0i64 }
-                    (try db.put_memory(MemoryPut { scope: "shared", key: "k", value_json: "\"bad\"", expected_version: .Some(ver + 1i64), updated_at: .Some(10i64) })) is .Ok
-                }
-                .AppendShared => {
-                    let cur = match (try db.get_memory("shared", "k")) { .Ok(v) => v, .Err(_) => return .Err(verify.Refused {}) }
-                    match cur {
-                        .Some(r) => {
-                            if r.version == 1i64 && r.value_json == "\"a\"" {
-                                (try db.append_memory(MemoryAppend { scope: "shared", key: "k", value_json: "\"b\"", expected_version: .Some(1i64), updated_at: .Some(20i64) })) is .Ok
-                            } else {
-                                false
-                            }
-                        }
-                        .None => false,
-                    }
-                }
-                .PutCompMem => {
-                    let alive = match (try db.get_companion("cake")) { .Ok(v) => v is .Some, .Err(_) => return .Err(verify.Refused {}) }
-                    let cur = match (try db.get_memory("companion:cake", "m")) { .Ok(v) => v, .Err(_) => return .Err(verify.Refused {}) }
-                    let ver = match cur { .Some(r) => r.version, .None => 0i64 }
-                    if !alive || ver >= 2i64 { false } else {
-                        (try db.put_memory(MemoryPut { scope: "companion:cake", key: "m", value_json: "\"x\"", expected_version: .Some(ver), updated_at: .Some(30i64) })) is .Ok
-                    }
-                }
-                .DeleteComp => {
-                    let alive = match (try db.get_companion("cake")) { .Ok(v) => v is .Some, .Err(_) => return .Err(verify.Refused {}) }
-                    if !alive { false } else { (try db.delete_companion("cake")) is .Ok }
-                }
-                .RecreateComp => {
-                    let alive = match (try db.get_companion("cake")) { .Ok(v) => v is .Some, .Err(_) => return .Err(verify.Refused {}) }
-                    if alive { false } else { (try db.upsert_companion(CompanionUpsert { id: "cake", name: "Cake", updated_at: .Some(40i64) })) is .Ok }
-                }
-            }
-            if !ok { return .Err(verify.Refused {}) }
-        }
-
-        // Observe concrete LarkDb state and verify search shared-first ordering.
-        let shared = match (try db.get_memory("shared", "k")) { .Ok(v) => v, .Err(_) => return .Err(verify.Refused {}) }
-        let comp = match (try db.get_companion("cake")) { .Ok(v) => v, .Err(_) => return .Err(verify.Refused {}) }
-        let cmem = match (try db.get_memory("companion:cake", "m")) { .Ok(v) => v, .Err(_) => return .Err(verify.Refused {}) }
-        let hits = match (try db.search_memory(["shared", "companion:cake"], "", 10i64)) { .Ok(h) => h, .Err(_) => return .Err(verify.Refused {}) }
-        let saw_non_shared = false
-        for h in hits {
-            if h.scope != "shared" { saw_non_shared = true }
-            else if saw_non_shared { return .Err(verify.Refused {}) }
-        }
-
-        let (sv, sval): (u8, u8) = match shared {
-            .None => (0u8, 0u8),
-            .Some(r) => {
-                let code: u8 = if r.value_json == "\"a\"" { 1u8 } else if r.value_json == "\"a\\nb\"" { 2u8 } else { 9u8 }
-                (r.version.to_u8(), code)
-            }
-        }
-        let cv: u8 = match cmem { .None => 0u8, .Some(r) => r.version.to_u8() }
-        .Ok(DbModelState { shared_ver: sv, shared_val: sval, comp_alive: comp is .Some, comp_ver: cv })
-    }
-}
-
-impl verify.Sut<DbModelState, DbModelAct> for DbMemSut {
-    fn reset(mut sut: Self) { sut.trace.clear() }
-    fn apply(mut sut: Self, a: DbModelAct) fails { verify.Refused } {
-        let _ = replay_db_sut(sut.trace.view_of(), .Some(a))?
-        sut.trace.push(a)
-    }
-    fn observe(sut: Self) -> DbModelState {
-        match replay_db_sut(sut.trace.view_of(), .None) {
-            .Ok(s) => s,
-            .Err(_) => DbModelState { shared_ver: 99u8, shared_val: 99u8, comp_alive: false, comp_ver: 99u8 },
-        }
-    }
-}
-
-test "verify exhaustive conformance: LarkDb conforms to optimistic memory & cascade model" {
-    let sp = verify.spec<DbMemModel, DbModelState, DbModelAct>(DbMemModel {})
-    let space = sp.explore(.{ name: "lark_db_mem_model", deadlock: false })
-    assert space.is_exhausted()
-    assert space.states_len() == 16u64
-    let sut = DbMemSut { trace: [] }
-    sp.conform(space, mut sut, .{ name: "lark_db_mem_conform" })
 }

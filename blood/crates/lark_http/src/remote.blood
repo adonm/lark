@@ -1,9 +1,8 @@
-/// Scoped `/remote` pure-Blood mobile UI, `/remote/events` SSE dispatch, PWA assets,
-/// and CSRF-hardened `/remote/api/*` endpoints.
+/// Scoped household `/remote` pure-Blood Braun/TE control surface, `/remote/events` SSE dispatch,
+/// PWA assets, and CSRF-hardened `/remote/api/*` endpoints.
 namespace lark_http
 
-// Minimal 1x1 transparent PNG fallback for PWA icons when no companion portrait exists.
-priv const ONE_PIXEL_PNG_B64: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+priv const BRAUN_PWA_ICON_SVG: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 192 192\"><rect width=\"192\" height=\"192\" rx=\"36\" fill=\"#0E0F12\"/><rect x=\"28\" y=\"28\" width=\"136\" height=\"136\" rx=\"22\" fill=\"#181A20\" stroke=\"#2E313B\" stroke-width=\"4\"/><circle cx=\"62\" cy=\"62\" r=\"10\" fill=\"#FF5A1F\"/><rect x=\"48\" y=\"106\" width=\"14\" height=\"34\" rx=\"2\" fill=\"#F2EFE9\"/><rect x=\"74\" y=\"88\" width=\"14\" height=\"52\" rx=\"2\" fill=\"#FF5A1F\"/><rect x=\"100\" y=\"76\" width=\"14\" height=\"64\" rx=\"2\" fill=\"#FF5A1F\"/><rect x=\"126\" y=\"96\" width=\"14\" height=\"44\" rx=\"2\" fill=\"#4EE0A8\"/></svg>"
 
 // ---- Token auth & single centralized CSRF mutation guard --------------------
 
@@ -79,16 +78,15 @@ priv fn with_referrer_policy(move resp: HttpResponse) -> HttpResponse {
             headers.push(HttpHeader { name: "Referrer-Policy", value: "no-referrer" })
             HttpResponse.Regular { status, content_type, headers: move headers, body: move body }
         }
-        .Sse { companion_id, raw_token } => HttpResponse.Sse { companion_id, raw_token },
+        .Sse { scope_id, raw_token } => HttpResponse.Sse { scope_id, raw_token },
     }
 }
 
 priv fn ok_state_response(
     router: lark_core.Router,
-    companion_id: str,
     message: str,
 ) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
-    let snap = build_remote_snapshot(router, companion_id)
+    let snap = build_remote_snapshot(router)
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_bool("ok", true)
@@ -132,66 +130,30 @@ priv fn serve_embedded_asset(req: HttpRequest, rel: str) -> HttpResponse fails {
     fail http_error(404u16, "Not found")
 }
 
-priv fn serve_portrait(
-    router: lark_core.Router,
-    req: HttpRequest,
-    companion_id: str,
-    extra_csp: bool = false,
-) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
-    let comp = (try router.get_companion(companion_id)).ok() ?? .None
-    let pid = match comp {
-        .Some(c) => c.portrait_id,
-        .None => "",
-    }
-    let .Some(sheet_path) = router.portrait_sheet_path(pid) else {
-        fail http_error(404u16, "No portrait")
-    }
-    let hdrs: Vec<HttpHeader> = [
-        HttpHeader { name: "Cache-Control", value: "private, max-age=60" },
-    ]
-    if extra_csp {
-        hdrs.push(HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP })
-    }
-    serve_file_with_etag(req, sheet_path, "image/png", hdrs, "No portrait")?
-}
-
 priv fn serve_pwa(
-    router: lark_core.Router,
     req: HttpRequest,
     path: str,
-    scope: lark_core.RemoteTokenScope,
     raw_token: str,
-) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+) -> HttpResponse fails { HttpError } {
     if req.method != "GET" && req.method != "HEAD" {
         fail http_error(404u16, "Not found")
-    }
-    let comp = (try router.get_companion(scope.companion_id)).ok() ?? .None
-    let name = match comp {
-        .Some(c) if !c.name.trim().is_empty() => c.name,
-        _ => "Lark",
     }
     if path == "${REMOTE_PATH}/pwa/manifest.webmanifest" || path == "${REMOTE_PATH}/pwa/manifest.json" {
         let w = std.json.Writer.new()
         w.begin_object()
-        w.field_str("name", name)
-        w.field_str("short_name", name)
+        w.field_str("name", "Lark Household")
+        w.field_str("short_name", "Lark")
         w.field_str("start_url", "${REMOTE_PATH}?token=${percent_encode(raw_token)}")
         w.field_str("scope", REMOTE_PATH)
         w.field_str("display", "standalone")
-        w.field_str("background_color", "#6f5bd3")
-        w.field_str("theme_color", "#6f5bd3")
+        w.field_str("background_color", "#0E0F12")
+        w.field_str("theme_color", "#FF5A1F")
         w.key("icons")
         w.begin_array()
         w.begin_object()
-        w.field_str("src", "${REMOTE_PATH}/pwa/icon-192.png")
-        w.field_str("sizes", "192x192")
-        w.field_str("type", "image/png")
-        w.field_str("purpose", "any")
-        w.end_object()
-        w.begin_object()
-        w.field_str("src", "${REMOTE_PATH}/pwa/icon-512.png")
-        w.field_str("sizes", "512x512")
-        w.field_str("type", "image/png")
+        w.field_str("src", "${REMOTE_PATH}/pwa/icon.svg")
+        w.field_str("sizes", "any")
+        w.field_str("type", "image/svg+xml")
         w.field_str("purpose", "any")
         w.end_object()
         w.end_array()
@@ -203,17 +165,11 @@ priv fn serve_pwa(
             [HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP }],
         )
     }
-    if path == "${REMOTE_PATH}/pwa/icon-192.png"
-        || path == "${REMOTE_PATH}/pwa/icon-512.png"
-        || path == "${REMOTE_PATH}/pwa/maskable-512.png" {
-        if (try serve_portrait(router, req, scope.companion_id, true)) is .Ok(resp) {
-            return resp
-        }
-        let png = (try std.enc.base64_decode_vec(ONE_PIXEL_PNG_B64, .Standard)).ok() ?? []
+    if path == "${REMOTE_PATH}/pwa/icon.svg" {
         return HttpResponse.bytes(
             200u16,
-            "image/png",
-            move png,
+            "image/svg+xml",
+            std.bytes.of_str(BRAUN_PWA_ICON_SVG),
             [HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP }],
         )
     }
@@ -226,15 +182,31 @@ priv fn handle_remote_api_get(
     router: lark_core.Router,
     req: HttpRequest,
     name: str,
-) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
+) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { HttpError } {
     let (_, scope) = authorize_remote_read(router, req)?
     if req.method != "GET" {
         fail http_error(404u16, "Not found")
     }
-    let cid = scope.companion_id
 
-    if name == "portrait" {
-        return serve_portrait(router, req, cid, false)?
+    if name == "state" {
+        let snap = build_remote_snapshot(router)
+        return HttpResponse.json(200u16, snap.to_json())
+    }
+
+    if name == "pair" {
+        let qr = match (try router.dc_pairing_qr()) {
+            .Ok(q) => q,
+            .Err(e) => fail http_error(503u16, e.msg),
+        }
+        let contacts = (try router.dc_list_contacts()).ok() ?? []
+        let snap = router.snapshot()
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("qr", qr)
+        w.field_str("address", snap.household.dc_address)
+        w.field("contacts", contacts)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
     }
 
     if name == "history" {
@@ -247,6 +219,10 @@ priv fn handle_remote_api_get(
             lark_db.RemoteHistoryChannel.DeltaChat
         } else {
             fail http_error(400u16, "Unknown history filter")
+        }
+        let station_opt: Option<str> = match req.query_param("station") {
+            .Some(s) if !s.trim().is_empty() => .Some(std.text.ascii_lower_str(s.trim())),
+            _ => .None,
         }
         let limit_i64: i64 = match req.query_param("limit") {
             .Some(raw) => {
@@ -282,32 +258,8 @@ priv fn handle_remote_api_get(
             }
             .Some(cursor_raw)
         }
-        let page = router.history(cid, channel, scope.contact, q, limit_i64, cursor_opt)
+        let page = router.history(station_opt, channel, scope.contact, q, limit_i64, cursor_opt)
         return HttpResponse.json(200u16, page.to_json())
-    }
-
-    if name == "captures" {
-        let items = router.capture_list(cid)
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.key("captures")
-        w.begin_array()
-        for item in items {
-            write_raw_json_elem(mut w, item.to_json())
-        }
-        w.end_array()
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
-    }
-
-    if name.starts_with("captures/") && name.ends_with(".wav") && name.len() > 13u64 {
-        let raw_cap: view str = name[9u64..(name.len() - 4u64)]
-        let cap_name = percent_decode(raw_cap.to_owned())?
-        let wav_path = match (try router.capture_resolve(cid, cap_name)) {
-            .Ok(p) => p,
-            .Err(e) => fail map_capture_error(e),
-        }
-        return serve_wav_file(req, wav_path)?
     }
 
     fail http_error(404u16, "Not found")
@@ -320,22 +272,21 @@ priv fn handle_remote_api_mutation(
     req: HttpRequest,
     name: str,
 ) -> HttpResponse
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
     fails { HttpError } {
-    // Single CSRF guard enforced unconditionally before any mutation route executes.
     let scope = enforce_remote_mutation(router, req)?
-    let cid = scope.companion_id
     let method = req.method
 
     // --- POST /remote/api/say ---
     if name == "say" && method == "POST" {
         let body = parse_json_object(req, true)?
+        let station_id = validate_station_id(json_required_text(body, "station_id", 64u64, "station_id is required")?)?
         let message = json_required_text(body, "text", 500u64, "Enter something to say")?
-        let delivered = router.say_now(cid, message)
+        let delivered = router.say_now(station_id, message)
         if !delivered {
-            fail http_error(409u16, "Device is offline")
+            fail http_error(409u16, "Station is offline")
         }
-        return ok_state_response(router, cid, "Said it.")
+        return ok_state_response(router, "Spoken.")
     }
 
     // --- POST /remote/api/broadcast ---
@@ -347,25 +298,25 @@ priv fn handle_remote_api_mutation(
             fail http_error(409u16, "No devices are online")
         }
         let plural = if res.count == 1u64 { "room" } else { "rooms" }
-        return ok_state_response(router, cid, "Announced to ${res.count} ${plural}.")
+        return ok_state_response(router, "Announced to ${res.count} ${plural}.")
     }
 
     // --- POST /remote/api/intercom ---
     if name == "intercom" && method == "POST" {
         let body = parse_json_object(req, true)?
         let message = json_required_text(body, "text", 500u64, "Enter a message to send")?
-        let to_raw = (json_optional_text(body, "to", 128u64)? ?? "").trim()
-        let to = if to_raw.is_empty() { cid.clone() } else { to_raw }
+        let to_raw = (json_optional_text(body, "to", 128u64)? ?? "all").trim()
+        let to = if to_raw.is_empty() { "all" } else { to_raw }
         let contact_lbl = scope.contact_name.trim()
         let from_label = if contact_lbl.is_empty() { "Remote" } else { contact_lbl }
         let res = router.deliver_intercom(lark_core.IntercomRequest {
             from_label,
-            from_companion_id: .None,
+            from_station_id: .None,
             target: to.clone(),
             message,
         })
         if !res.matched {
-            fail http_error(404u16, "Target companion not found")
+            fail http_error(404u16, "Target station not found")
         }
         if res.count == 0u64 {
             let err_msg = if std.text.ascii_lower_str(to) == "all" {
@@ -381,80 +332,94 @@ priv fn handle_remote_api_mutation(
         } else {
             "Sent to ${res.target_label}."
         }
-        return ok_state_response(router, cid, msg)
+        return ok_state_response(router, msg)
     }
 
-    // --- POST /remote/api/owner ---
-    if name == "owner" && method == "POST" {
+    // --- POST /remote/api/station ---
+    if name == "station" && method == "POST" {
         let body = parse_json_object(req, true)?
-        if json_optional_text(body, "companion_id", 64u64)? is .Some(req_cid) {
-            let norm = std.text.ascii_lower_str(req_cid.trim())
-            if !norm.is_empty() && norm != cid {
-                fail http_error(403u16, "Companion out of scope")
+        let sid = validate_station_id(json_required_text(body, "station_id", 64u64, "station_id is required")?)?
+        let name_opt = json_optional_text(body, "name", 80u64)?
+        let owner_opt = json_optional_text(body, "owner_name", 80u64)?
+        let voice_opt = json_optional_text(body, "voice", 64u64)?
+        let auto_opt = json_optional_bool(body, "auto_listen")?
+
+        if voice_opt is .Some(v) {
+            match (try router.set_station_voice(sid, v)) {
+                .Ok(_) => (),
+                .Err(e) => fail map_core_error(e),
             }
         }
-        let owner_name = json_text(body, "owner_name", 80u64)?.trim()
-        let saved = match (try router.patch_companion(cid, lark_db.CompanionPatch { owner_name: .Some(owner_name.clone()) })) {
-            .Ok(c) => c,
+        let saved = match (try router.patch_station(sid, lark_db.StationPatch {
+            name: name_opt,
+            owner_name: owner_opt,
+            voice: voice_opt,
+            auto_listen: auto_opt,
+        })) {
+            .Ok(s) => s,
             .Err(e) => fail map_db_error(e),
         }
         if saved.is_none() {
-            fail http_error(404u16, "Companion not found")
+            fail http_error(404u16, "Station not found")
         }
-        router.refresh_companion(cid)
-        let _ = router.notify()
-        let msg = if owner_name.is_empty() {
-            "Owner name cleared."
-        } else {
-            "Primary user set to ${owner_name}."
-        }
-        return ok_state_response(router, cid, msg)
+        return ok_state_response(router, "Station updated.")
     }
 
-    // --- POST /remote/api/voice ---
-    if name == "voice" && method == "POST" {
+    // --- POST /remote/api/household ---
+    if name == "household" && method == "POST" {
         let body = parse_json_object(req, true)?
-        let voice = json_text(body, "voice", 64u64)?
-        match (try router.set_voice(cid, voice, true)) {
-            .Ok(_) => (),
-            .Err(e) => fail map_core_error(e),
+        let voice = json_optional_text(body, "voice", 64u64)?
+        let loc = json_optional_text(body, "weather_location", 120u64)?
+        let lat = json_optional_text(body, "weather_lat", 32u64)?
+        let lon = json_optional_text(body, "weather_lon", 32u64)?
+        if voice is .Some(v) {
+            match (try router.set_household_voice(v)) {
+                .Ok(_) => (),
+                .Err(e) => fail map_core_error(e),
+            }
         }
-        let _ = router.notify()
-        return ok_state_response(router, cid, "Voice updated.")
-    }
-
-    // --- POST /remote/api/auto_listen ---
-    if name == "auto_listen" && method == "POST" {
-        let body = parse_json_object(req, true)?
-        let .Some(enabled) = json_optional_bool(body, "enabled")? else {
-            fail http_error(400u16, "enabled boolean is required")
+        let eff_loc = loc.clone()
+        let eff_lat = lat.clone()
+        let eff_lon = lon.clone()
+        if eff_loc is .Some(q) && !q.trim().is_empty() && eff_lat.is_none() && eff_lon.is_none() {
+            if lark_core.geocode_weather_location(q) is .Some((gn, glat, glon)) {
+                eff_loc = .Some(if !gn.is_empty() { gn } else { q.trim() })
+                eff_lat = .Some(glat)
+                eff_lon = .Some(glon)
+            }
         }
-        let _ = router.set_auto_listen(cid, enabled)
-        let msg = if enabled { "Hands-free follow-up enabled." } else { "Hands-free follow-up disabled." }
-        return ok_state_response(router, cid, msg)
+        let updated = match (try router.patch_household_settings(lark_db.HouseholdPatch {
+            weather_location: eff_loc,
+            weather_lat: eff_lat,
+            weather_lon: eff_lon,
+        })) {
+            .Ok(hh) => hh,
+            .Err(e) => fail map_db_error(e),
+        }
+        if loc.is_some() || lat.is_some() || lon.is_some() {
+            if lark_core.fetch_open_meteo_current(updated.weather_location, updated.weather_lat, updated.weather_lon) is .Some(wx) {
+                router.set_weather(.Some(wx))
+            }
+        }
+        return ok_state_response(router, "Household updated.")
     }
 
     // --- POST /remote/api/volume ---
     if name == "volume" && method == "POST" {
         let body = parse_json_object(req, true)?
         let terminal = json_required_text(body, "terminal", 128u64, "Terminal is required")?
-        let snap = router.snapshot(cid)
-        let owned = false
-        for t in snap.terminals {
-            if t.id == terminal { owned = true }
-        }
-        if !owned {
-            fail http_error(403u16, "Terminal out of scope")
-        }
         let vol = json_i64(body, "volume")?
         router.set_volume(terminal, vol)
-        let _ = router.notify()
-        return ok_state_response(router, cid, "Volume updated.")
+        return ok_state_response(router, "Volume updated.")
     }
 
     // --- POST /remote/api/timers ---
     if name == "timers" && method == "POST" {
         let body = parse_json_object(req, true)?
+        let sid = match json_optional_text(body, "station_id", 64u64)? {
+            .Some(s) if !s.trim().is_empty() => validate_station_id(s.trim())?,
+            _ => lark_db.HOUSEHOLD_SCOPE,
+        }
         let edit = lark_core.TimerEdit {
             in_seconds: json_optional_f64(body, "in_seconds")?,
             at: json_optional_text(body, "at", 64u64)?,
@@ -463,12 +428,11 @@ priv fn handle_remote_api_mutation(
             chime: json_optional_text(body, "chime", 32u64)?,
             r#recur: json_optional_text(body, "recur", 16u64)?,
         }
-        let created = match (try router.timer_set(lark_core.SetTimerInput { companion_id: cid.clone(), edit })) {
+        let created = match (try router.timer_set(lark_core.SetTimerInput { station_id: sid, edit })) {
             .Ok(ts) => ts,
             .Err(e) => fail map_timer_error(e),
         }
-        let _ = router.notify()
-        let snap = build_remote_snapshot(router, cid)
+        let snap = build_remote_snapshot(router)
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_bool("ok", true)
@@ -487,26 +451,18 @@ priv fn handle_remote_api_mutation(
         if id.is_empty() || id.contains("/") {
             fail http_error(400u16, "Invalid timer ID")
         }
-        let _ = match (try router.timer_cancel(cid, .Some(id), false)) {
+        let _ = match (try router.timer_cancel(lark_db.HOUSEHOLD_SCOPE, .Some(id), false)) {
             .Ok(ids) => ids,
             .Err(e) => fail map_timer_error(e),
         }
-        let _ = router.notify()
-        return ok_state_response(router, cid, "Timer cancelled.")
+        return ok_state_response(router, "Timer cancelled.")
     }
 
     // --- POST /remote/api/memories ---
     if name == "memories" && method == "POST" {
         let body = parse_json_object(req, true)?
-        let raw_scope = (json_optional_text(body, "scope", 64u64)? ?? "").trim()
-        let default_scope = "companion:${cid}"
-        let resolved_scope = normalize_memory_scope(
-            if raw_scope.is_empty() { default_scope.clone() } else { raw_scope },
-            cid,
-        )
-        if resolved_scope != "shared" && resolved_scope != default_scope {
-            fail http_error(403u16, "Memory scope out of bounds")
-        }
+        let raw_scope = (json_optional_text(body, "scope", 64u64)? ?? "shared").trim()
+        let resolved_scope = normalize_memory_scope(raw_scope, "")
         let key = json_required_text(body, "key", 128u64, "Key is required")?
         let .Some(val_v) = body.get_view("value") else {
             fail http_error(400u16, "value is required")
@@ -535,8 +491,7 @@ priv fn handle_remote_api_mutation(
                 .Ok(r) => r,
                 .Err(e) => fail map_db_error(e),
             }
-            let _ = router.notify()
-            let snap = build_remote_snapshot(router, cid)
+            let snap = build_remote_snapshot(router)
             let w = std.json.Writer.new()
             w.begin_object()
             w.field_bool("ok", true)
@@ -575,12 +530,11 @@ priv fn handle_remote_api_mutation(
                 .Err(e) => fail map_db_error(e),
             }
         }
-        let _ = router.notify()
-        let snap = build_remote_snapshot(router, cid)
+        let snap = build_remote_snapshot(router)
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_bool("ok", true)
-        w.field_str("message", "Memory saved.")
+        w.field_str("message", "Note saved.")
         w.key("memory")
         write_memory_row_json(mut w, saved)
         write_raw_json_field(mut w, "state", snap.to_json())
@@ -601,11 +555,7 @@ priv fn handle_remote_api_mutation(
         }
         let raw_scope = percent_decode(pair.before)?
         let key = percent_decode(pair.after)?
-        let default_scope = "companion:${cid}"
-        let resolved_scope = normalize_memory_scope(raw_scope, cid)
-        if resolved_scope != "shared" && resolved_scope != default_scope {
-            fail http_error(403u16, "Memory scope out of bounds")
-        }
+        let resolved_scope = normalize_memory_scope(raw_scope, "")
         if key.trim().is_empty() {
             fail http_error(400u16, "Key is required")
         }
@@ -613,8 +563,7 @@ priv fn handle_remote_api_mutation(
             .Ok(_) => (),
             .Err(e) => fail map_db_error(e),
         }
-        let _ = router.notify()
-        return ok_state_response(router, cid, "Memory deleted.")
+        return ok_state_response(router, "Note deleted.")
     }
 
     // --- POST /remote/api/models ---
@@ -625,85 +574,17 @@ priv fn handle_remote_api_mutation(
             .Ok(v) => v,
             .Err(e) => fail map_llm_error(e),
         }
-        let _ = router.notify()
         let msg = if patch.reset { "Models reset to defaults." } else { "Models updated." }
-        return ok_state_response(router, cid, msg)
-    }
-
-    // --- POST /remote/api/capture ---
-    if name == "capture" && method == "POST" {
-        let body = parse_json_object(req, true)?
-        let secs = match json_optional_i64(body, "seconds")? {
-            .Some(v) => v,
-            .None => lark_core.CAPTURE_PAGE_SECONDS.to_i64(),
-        }
-        if secs < 1i64 || secs > 60i64 {
-            fail http_error(400u16, "Expected seconds from 1 to 60")
-        }
-        assert_companion_idle(router, cid)?
-        let st = router.capture_status(cid)
-        if st.state == "recording" {
-            fail http_error(409u16, "A capture is already running for this companion")
-        }
-        if router.terminal_for_companion(cid).is_none() {
-            fail http_error(409u16, "No online device to record from")
-        }
-        fail http_error(503u16, "Live capture recording unavailable")
-    }
-
-    // --- POST /remote/api/captures/:name/transcribe & DELETE /remote/api/captures/:name ---
-    if name.starts_with("captures/") {
-        let rest_view: view str = name[9u64..name.len()]
-        let rest = rest_view.to_owned()
-        if rest.ends_with("/transcribe") && method == "POST" {
-            let cap_raw: view str = rest[0u64..(rest.len() - 11u64)]
-            let cap_name = percent_decode(cap_raw.to_owned())?
-            let wav_path = match (try router.capture_resolve(cid, cap_name)) {
-                .Ok(p) => p,
-                .Err(e) => fail map_capture_error(e),
-            }
-            // Serve cached sidecar `.txt` transcript if already present beside `<name>.wav`.
-            if wav_path.ends_with(".wav") && wav_path.len() > 4u64 {
-                let stem: view str = wav_path[0u64..(wav_path.len() - 4u64)]
-                let txt_path = "${stem}.txt"
-                let raw_txt_opt: Option<str> = try {
-                    .Some(std.sys.Fs.read_text(txt_path)?)
-                } catch {
-                    std.sys.IoError { .. } => .None,
-                    std.Malformed { .. } => .None,
-                }
-                if raw_txt_opt is .Some(raw_txt) {
-                    let trimmed = raw_txt.trim()
-                    if !trimmed.is_empty() {
-                        let w = std.json.Writer.new()
-                        w.begin_object()
-                        w.field_str("transcript", trimmed)
-                        w.end_object()
-                        return HttpResponse.json(200u16, w.finish())
-                    }
-                }
-            }
-            fail http_error(503u16, "STT transcription unavailable")
-        }
-        if method == "DELETE" {
-            let cap_name = percent_decode(rest)?
-            match (try router.capture_remove(cid, cap_name)) {
-                .Ok(_) => (),
-                .Err(e) => fail map_capture_error(e),
-            }
-            let _ = router.notify()
-            return HttpResponse.empty(204u16, [])
-        }
+        return ok_state_response(router, msg)
     }
 
     // --- POST /remote/api/revoke ---
     if name == "revoke" && method == "POST" {
         let _ = parse_json_object(req, true)?
-        let _ = match (try router.remote_revoke(cid, scope.contact)) {
+        let _ = match (try router.remote_revoke(scope.contact)) {
             .Ok(n) => n,
             .Err(e) => fail map_remote_error(e),
         }
-        let _ = router.notify()
         return HttpResponse.json_with_headers(
             200u16,
             "{\"ok\":true,\"message\":\"Remote controls off.\"}",
@@ -719,13 +600,13 @@ priv fn handle_remote_api_mutation(
 
 // ---- Main /remote entry point -----------------------------------------------
 
-/// Dispatches `/remote` and `/remote/*` routes (pure-Blood SSR UI, form actions, SSE, PWA, and JSON API).
+/// Dispatches `/remote` and `/remote/*` routes (pure-Blood Braun/TE SSR UI, form actions, SSE, PWA, and JSON API).
 pub fn handle_remote(
     _config: HttpConfig,
     router: lark_core.Router,
     req: HttpRequest,
 ) -> HttpResponse
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
     fails { HttpError } {
     let path = req.path
     let method = req.method
@@ -745,13 +626,11 @@ pub fn handle_remote(
         return with_referrer_policy(move resp)
     }
 
-    // Server-rendered HTML form actions (CSRF + Fetch Metadata enforced internally).
     if path == action_path {
         let resp = handle_remote_form_action(router, req)?
         return with_referrer_policy(move resp)
     }
 
-    // Embedded assets (/remote/page.css and /remote/live.js; no token required).
     let remote_slash = "${REMOTE_PATH}/"
     if path.starts_with(remote_slash) && path != events_path && !path.starts_with(pwa_prefix) {
         let rel_view: view str = path[remote_slash.len()..path.len()]
@@ -775,11 +654,11 @@ pub fn handle_remote(
     }
 
     if path == events_path && method == "GET" {
-        return HttpResponse.sse(scope.companion_id, raw_token)
+        return HttpResponse.sse(scope.scope_id, raw_token)
     }
 
     if path.starts_with(pwa_prefix) {
-        let resp = serve_pwa(router, req, path, scope, raw_token)?
+        let resp = serve_pwa(req, path, raw_token)?
         return with_referrer_policy(move resp)
     }
 

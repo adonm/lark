@@ -1,80 +1,80 @@
-/// Pure-Blood server-rendered `/remote` mobile UI built directly on `pkg/http`'s
-/// `http.HtmlBuf` and `http.SafeHtml`. Zero Node, zero CDN, zero static files on disk.
+/// Pure-Blood Braun / Teenage Engineering server-rendered `/remote` control surface
+/// built directly on `pkg/http`'s `http.HtmlBuf` and `http.SafeHtml`.
+/// Zero Node, zero CDN, zero static files on disk.
 namespace lark_http
 
-/// Maximum size for URL-encoded HTML form submissions to `POST /remote/action` (64 KiB).
 priv const FORM_BODY_LIMIT: u64 = 65_536u64
 
-/// Self-contained phone-first CSS served at `GET /remote/page.css`.
-/// Follows modern CSS color-scheme (`light dark`), `light-dark()` with `prefers-color-scheme`
-/// fallbacks, `accent-color` with `@supports not` range-slider fallback, 48px touch targets,
-/// and accessible `:focus-visible` / `:user-invalid` / `forced-colors` rules.
-pub const REMOTE_CSS: str = r#"/* Lark pure-Blood mobile remote stylesheet (zero external CDN). */
+/// Self-contained Braun/TE instrument CSS served at `GET /remote/page.css`.
+pub const REMOTE_CSS: str = r#"/* Lark Household Instrument — pure-Blood stylesheet (zero external CDN). */
 :root {
-  --bg-light: #f8f7fc;
-  --bg-dark: #121118;
+  --bg-light: #f2efe9;
+  --bg-dark: #0e0f12;
   --surface-light: #ffffff;
-  --surface-dark: #1c1a26;
-  --fg-light: #18181b;
-  --fg-dark: #f4f4f5;
-  --muted-fg-light: #52525b;
-  --muted-fg-dark: #a1a1aa;
-  --muted-bg-light: #ede9fe;
-  --muted-bg-dark: #2c2640;
-  --border-light: #d4d4d8;
-  --border-dark: #3f3a52;
-  --brand-light: #5b45c6;
-  --brand-dark: #a78bfa;
+  --surface-dark: #181a20;
+  --surface-alt-light: #e6e2d8;
+  --surface-alt-dark: #22252e;
+  --fg-light: #141518;
+  --fg-dark: #f2efe9;
+  --muted-fg-light: #525660;
+  --muted-fg-dark: #8b909c;
+  --border-light: #cbc6bc;
+  --border-dark: #2e313b;
+  /* Braun Signal Orange tuned for >= 4.5:1 text/control contrast in both schemes */
+  --brand-light: #c83e0b;
+  --brand-dark: #ff6b35;
   --brand-fg-light: #ffffff;
-  --brand-fg-dark: #121118;
-  --danger-bg-light: #fee2e2;
-  --danger-bg-dark: #450a0a;
-  --danger-fg-light: #991b1b;
-  --danger-fg-dark: #fecaca;
+  --brand-fg-dark: #0e0f12;
   --ok-bg-light: #dcfce7;
-  --ok-bg-dark: #052e16;
-  --ok-fg-light: #166534;
-  --ok-fg-dark: #bbf7d0;
-  --info-bg-light: #e0f2fe;
-  --info-bg-dark: #082f49;
-  --info-fg-light: #075985;
-  --info-fg-dark: #bae6fd;
+  --ok-bg-dark: #0b2b1f;
+  --ok-fg-light: #14532d;
+  --ok-fg-dark: #4ee0a8;
+  --danger-bg-light: #fee2e2;
+  --danger-bg-dark: #3b1014;
+  --danger-fg-light: #991b1b;
+  --danger-fg-dark: #ff9e9e;
+  --scroll-track-light: #e6e2d8;
+  --scroll-track-dark: #181a20;
+  --scroll-thumb-light: #6b6f78;
+  --scroll-thumb-dark: #6e7380;
 
   --bg: var(--bg-light);
   --surface: var(--surface-light);
+  --surface-alt: var(--surface-alt-light);
   --fg: var(--fg-light);
   --muted-fg: var(--muted-fg-light);
-  --muted-bg: var(--muted-bg-light);
   --border: var(--border-light);
   --brand: var(--brand-light);
   --brand-fg: var(--brand-fg-light);
-  --danger-bg: var(--danger-bg-light);
-  --danger-fg: var(--danger-fg-light);
   --ok-bg: var(--ok-bg-light);
   --ok-fg: var(--ok-fg-light);
-  --info-bg: var(--info-bg-light);
-  --info-fg: var(--info-fg-light);
+  --danger-bg: var(--danger-bg-light);
+  --danger-fg: var(--danger-fg-light);
+  --scroll-track: var(--scroll-track-light);
+  --scroll-thumb: var(--scroll-thumb-light);
 
+  --target-size: 24px;
   color-scheme: light dark;
   accent-color: var(--brand);
+  scrollbar-color: var(--scroll-thumb) var(--scroll-track);
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: var(--bg-dark);
     --surface: var(--surface-dark);
+    --surface-alt: var(--surface-alt-dark);
     --fg: var(--fg-dark);
     --muted-fg: var(--muted-fg-dark);
-    --muted-bg: var(--muted-bg-dark);
     --border: var(--border-dark);
     --brand: var(--brand-dark);
     --brand-fg: var(--brand-fg-dark);
-    --danger-bg: var(--danger-bg-dark);
-    --danger-fg: var(--danger-fg-dark);
     --ok-bg: var(--ok-bg-dark);
     --ok-fg: var(--ok-fg-dark);
-    --info-bg: var(--info-bg-dark);
-    --info-fg: var(--info-fg-dark);
+    --danger-bg: var(--danger-bg-dark);
+    --danger-fg: var(--danger-fg-dark);
+    --scroll-track: var(--scroll-track-dark);
+    --scroll-thumb: var(--scroll-thumb-dark);
   }
 }
 
@@ -82,270 +82,51 @@ pub const REMOTE_CSS: str = r#"/* Lark pure-Blood mobile remote stylesheet (zero
   :root {
     --bg: light-dark(var(--bg-light), var(--bg-dark));
     --surface: light-dark(var(--surface-light), var(--surface-dark));
+    --surface-alt: light-dark(var(--surface-alt-light), var(--surface-alt-dark));
     --fg: light-dark(var(--fg-light), var(--fg-dark));
     --muted-fg: light-dark(var(--muted-fg-light), var(--muted-fg-dark));
-    --muted-bg: light-dark(var(--muted-bg-light), var(--muted-bg-dark));
     --border: light-dark(var(--border-light), var(--border-dark));
     --brand: light-dark(var(--brand-light), var(--brand-dark));
     --brand-fg: light-dark(var(--brand-fg-light), var(--brand-fg-dark));
-    --danger-bg: light-dark(var(--danger-bg-light), var(--danger-bg-dark));
-    --danger-fg: light-dark(var(--danger-fg-light), var(--danger-fg-dark));
     --ok-bg: light-dark(var(--ok-bg-light), var(--ok-bg-dark));
     --ok-fg: light-dark(var(--ok-fg-light), var(--ok-fg-dark));
-    --info-bg: light-dark(var(--info-bg-light), var(--info-bg-dark));
-    --info-fg: light-dark(var(--info-fg-light), var(--info-fg-dark));
+    --danger-bg: light-dark(var(--danger-bg-light), var(--danger-bg-dark));
+    --danger-fg: light-dark(var(--danger-fg-light), var(--danger-fg-dark));
+    --scroll-track: light-dark(var(--scroll-track-light), var(--scroll-track-dark));
+    --scroll-thumb: light-dark(var(--scroll-thumb-light), var(--scroll-thumb-dark));
   }
 }
 
+@supports not (scrollbar-color: auto) {
+  :root { scrollbar-width: auto; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-thumb { background: var(--scroll-thumb); }
+  ::-webkit-scrollbar-track { background: var(--scroll-track); }
+}
+
+@media (pointer: coarse) {
+  :root { --target-size: 44px; }
+}
+
 *, *::before, *::after { box-sizing: border-box; }
-html { font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; line-height: 1.45; }
-body { margin: 0; background: var(--bg); color: var(--fg); -webkit-text-size-adjust: 100%; }
-
-.shell {
-  max-width: 460px;
-  margin: 0 auto;
-  padding: 1.1rem 1rem 2.5rem;
-  display: flex;
-  flex-direction: column;
-  gap: 1rem;
+html {
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  line-height: 1.45;
+  scroll-padding-bottom: calc(2rem + env(safe-area-inset-bottom, 0px));
 }
-
-.hero { display: flex; align-items: center; gap: 0.9rem; }
-.hero-meta { min-width: 0; flex: 1; }
-.hero-top { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
-.hero-meta h1 { margin: 0; font-size: 1.25rem; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hero-meta p { margin: 0.2rem 0 0; color: var(--muted-fg); font-size: 0.9rem; }
-.owner-subtitle { font-size: 0.85rem; font-weight: 600; color: var(--brand); }
-.portrait, .portrait-placeholder { width: 64px; height: 64px; border-radius: 14px; flex: 0 0 auto; object-fit: cover; image-rendering: pixelated; }
-.portrait-placeholder { background: var(--muted-bg); border: 1px solid var(--border); }
-
-.tabs-bar { display: flex; overflow-x: auto; gap: 0.25rem; border-bottom: 1px solid var(--border); }
-.tab-link {
-  flex: 1 0 auto;
-  min-height: 48px;
-  padding: 0.6rem 0.55rem;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 0.9rem;
-  font-weight: 600;
-  color: var(--muted-fg);
-  text-decoration: none;
-  white-space: nowrap;
-  border-bottom: 3px solid transparent;
-}
-.tab-link[aria-current="page"] { color: var(--brand); border-bottom-color: var(--brand); }
-
-.panel-list { display: flex; flex-direction: column; gap: 0.9rem; }
-.card-box, .row-card, .capture-row, .hist-item, .timer-row, .memory-row {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 0.7rem;
-  padding: 1rem;
-}
-.row-card, .capture-row, .hist-item, .timer-row, .memory-row { gap: 0.5rem; }
-.card-heading { margin: 0; font-size: 1rem; font-weight: 650; line-height: 1.3; }
-.section-label { font-size: 0.85rem; font-weight: 700; color: var(--muted-fg); margin: 0.25rem 0 0; text-transform: uppercase; letter-spacing: 0.03em; }
-.row-info { min-width: 0; flex: 1; }
-.row-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; }
-.row-title { font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.row-sub { font-size: 0.86rem; color: var(--muted-fg); margin: 0; }
-.empty { text-align: center; color: var(--muted-fg); padding: 1.1rem 0.5rem; margin: 0; }
-
-.owner-badge, .scope-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 0.15rem 0.55rem;
-  border-radius: 999px;
-  font-size: 0.74rem;
-  font-weight: 650;
-  background: var(--muted-bg);
-  color: var(--fg);
-}
-.scope-badge[data-scope="shared"] { background: #ede9fe; color: #4c1d95; }
-@media (prefers-color-scheme: dark) {
-  .scope-badge[data-scope="shared"] { background: #3b0764; color: #e9d5ff; }
-}
-
-.status-banner { padding: 0.7rem 0.95rem; border-radius: 12px; font-size: 0.88rem; font-weight: 500; }
-.status-banner[data-tone="ok"] { background: var(--ok-bg); color: var(--ok-fg); }
-.status-banner[data-tone="error"] { background: var(--danger-bg); color: var(--danger-fg); }
-.status-banner[data-tone="info"] { background: var(--info-bg); color: var(--info-fg); }
-
-.inline-form { display: flex; gap: 0.5rem; align-items: stretch; }
-.inline-form input[type="text"], .inline-form input[type="search"] { flex: 1; min-width: 0; }
-.stack-form { display: flex; flex-direction: column; gap: 0.75rem; }
-.timer-fields { display: flex; gap: 0.5rem; }
-.timer-fields .field-group:first-child { flex: 2; min-width: 0; }
-.timer-fields .field-group:last-child { flex: 1; min-width: 90px; }
-.field-group { display: flex; flex-direction: column; gap: 0.25rem; }
-.field-label { font-size: 0.85rem; font-weight: 600; }
-
-input[type="text"], input[type="search"], input[type="number"], select {
-  font: inherit;
-  font-size: max(1rem, 1em);
-  min-height: 48px;
-  padding: 0.6rem 0.75rem;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--fg);
-  width: 100%;
-}
-input:user-invalid, select:user-invalid { border-color: var(--danger-fg); }
-
-button, .btn-link {
-  font: inherit;
-  font-size: 0.92rem;
-  font-weight: 600;
-  min-height: 48px;
-  padding: 0.55rem 0.95rem;
-  border-radius: 10px;
-  border: 1px solid transparent;
-  background: var(--brand);
-  color: var(--brand-fg);
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  text-decoration: none;
-  gap: 0.35rem;
-}
-button:disabled { opacity: 0.5; cursor: not-allowed; }
-.btn-ghost { background: transparent; color: var(--fg); border-color: var(--border); }
-.btn-danger { background: var(--danger-bg); color: var(--danger-fg); border-color: var(--danger-fg); }
-.btn-row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
-
-:focus-visible { outline: 3px solid var(--brand); outline-offset: 2px; }
-
-fieldset.radio-pills { border: 0; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.45rem; }
-fieldset.radio-pills legend { font-size: 0.85rem; font-weight: 600; margin-block-end: 0.4rem; width: 100%; }
-.radio-pill { display: inline-flex; align-items: center; gap: 0.4rem; min-height: 44px; padding: 0.35rem 0.75rem; border-radius: 999px; border: 1px solid var(--border); background: var(--bg); cursor: pointer; font-size: 0.88rem; }
-.radio-pill:has(input:checked) { border-color: var(--brand); background: var(--muted-bg); font-weight: 650; }
-.radio-pill input { margin: 0; min-height: auto; width: 1.05rem; height: 1.05rem; }
-
-.checkbox-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.65rem;
-  min-block-size: 48px;
-  cursor: pointer;
-  font-size: 0.94rem;
-  font-weight: 600;
-}
-.checkbox-native {
-  accent-color: var(--brand);
-  inline-size: 1.25em;
-  aspect-ratio: 1;
+body {
   margin: 0;
-  cursor: pointer;
-}
-.checkbox-native:focus-visible { outline: 3px solid var(--brand); outline-offset: 2px; }
-.checkbox-native:disabled { opacity: 0.5; cursor: not-allowed; }
-
-.pill-nav { display: flex; flex-wrap: wrap; gap: 0.45rem; }
-.pill-link {
-  min-height: 44px;
-  padding: 0.35rem 0.8rem;
-  border-radius: 999px;
-  border: 1px solid var(--border);
   background: var(--bg);
   color: var(--fg);
-  text-decoration: none;
-  font-size: 0.86rem;
-  display: inline-flex;
-  align-items: center;
+  overflow-wrap: break-word;
+  -webkit-text-size-adjust: 100%;
 }
-.pill-link[aria-current="true"] { border-color: var(--brand); background: var(--muted-bg); font-weight: 700; }
+h1, h2, h3 { text-wrap: balance; margin: 0; }
+p, li { text-wrap: pretty; }
+:where(a, code) { overflow-wrap: anywhere; }
+img, svg { max-inline-size: 100%; block-size: auto; }
 
-.voice-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0.5rem; }
-.voice-grid form { display: contents; }
-.voice-btn {
-  width: 100%;
-  justify-content: space-between;
-  background: var(--bg);
-  color: var(--fg);
-  border: 1px solid var(--border);
-}
-.voice-btn[aria-pressed="true"] { border-color: var(--brand); background: var(--muted-bg); font-weight: 700; }
-
-.range-row { display: flex; align-items: center; gap: 0.65rem; }
-.range-row input[type="range"] { flex: 1; min-height: 48px; }
-.range-row output { min-width: 3ch; text-align: end; font-size: 0.88rem; font-variant-numeric: tabular-nums; }
-@supports not (accent-color: auto) {
-  input[type="range"] { -webkit-appearance: none; appearance: none; background: transparent; }
-  input[type="range"]::-webkit-slider-runnable-track { width: 100%; height: 8px; background: var(--border); border-radius: 4px; }
-  input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; height: 20px; width: 20px; border-radius: 50%; background: var(--brand); margin-top: -6px; }
-  input[type="range"]::-moz-range-track { width: 100%; height: 8px; background: var(--border); border-radius: 4px; }
-  input[type="range"]::-moz-range-thumb { height: 20px; width: 20px; border-radius: 50%; background: var(--brand); border: 0; }
-}
-
-.hist-list, .item-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.65rem; }
-.hist-meta { display: flex; justify-content: space-between; gap: 0.5rem; font-size: 0.8rem; color: var(--muted-fg); }
-.hist-speaker { font-weight: 700; color: var(--fg); }
-.hist-text, .memory-val { font-size: 0.94rem; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
-
-details.confirm-box { display: inline-block; }
-details.confirm-box > summary {
-  list-style: none;
-  min-height: 48px;
-  padding: 0.55rem 0.9rem;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  font-size: 0.9rem;
-  font-weight: 600;
-}
-details.confirm-box > summary::-webkit-details-marker { display: none; }
-details.confirm-box[open] > summary { margin-block-end: 0.45rem; }
-.capture-transcript summary { cursor: pointer; font-weight: 600; min-height: 44px; display: flex; align-items: center; }
-.capture-transcript p { margin: 0.35rem 0 0; white-space: pre-wrap; word-break: break-word; }
-.capture-row audio { width: 100%; }
-
-.row-pills { display: inline-flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
-.state-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-  padding: 0.22rem 0.6rem;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  font-size: 0.76rem;
-  font-weight: 650;
-}
-.state-dot { width: 8px; height: 8px; border-radius: 50%; background: #6b7280; }
-.state-pill[data-state="idle"] .state-dot { background: #16a34a; }
-.state-pill[data-state="recording"] .state-dot { background: #dc2626; }
-.state-pill[data-state="thinking"] .state-dot { background: #d97706; }
-.state-pill[data-state="speaking"] .state-dot { background: #7c3aed; }
-.state-pill[data-state="sleeping"] .state-dot { background: #64748b; }
-
-.mute-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.3rem;
-  padding: 0.2rem 0.55rem;
-  border-radius: 999px;
-  border: 1px solid #b45309;
-  background: #fef3c7;
-  color: #78350f;
-  font-size: 0.75rem;
-  font-weight: 700;
-}
-@media (prefers-color-scheme: dark) {
-  .mute-pill { background: #451a03; color: #fde68a; border-color: #f59e0b; }
-}
-@media (forced-colors: active) {
-  .mute-pill, .state-pill { border-color: CanvasText; color: CanvasText; background: Canvas; }
-}
-
-.visually-hidden {
+.visually-hidden:where(:not(:focus-within, :active)) {
   position: absolute !important;
   clip-path: inset(50%) !important;
   overflow: hidden !important;
@@ -356,130 +137,370 @@ details.confirm-box[open] > summary { margin-block-end: 0.45rem; }
   border: 0 !important;
   white-space: nowrap !important;
 }
+.skip-link:focus-visible {
+  position: fixed;
+  top: max(0.75rem, env(safe-area-inset-top, 0px));
+  left: max(0.75rem, env(safe-area-inset-left, 0px));
+  z-index: 100;
+  padding: 0.6rem 0.9rem;
+  background: var(--brand);
+  color: var(--brand-fg);
+  border-radius: 6px;
+  text-decoration: none;
+  font-weight: 700;
+}
+
+.shell {
+  max-width: 720px;
+  margin: 0 auto;
+  padding:
+    max(1rem, env(safe-area-inset-top, 0px))
+    max(1rem, env(safe-area-inset-right, 0px))
+    max(2.5rem, env(safe-area-inset-bottom, 0px))
+    max(1rem, env(safe-area-inset-left, 0px));
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.top-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding-bottom: 0.75rem;
+  border-bottom: 1px solid var(--border);
+}
+.brand-mark {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+.led-dot {
+  inline-size: 10px;
+  block-size: 10px;
+  border-radius: 2px;
+  background: var(--brand);
+  flex: 0 0 auto;
+}
+.led-dot[data-online="true"] { background: var(--ok-fg); }
+.led-dot[data-online="false"] { background: var(--muted-fg); }
+
+.brand-mark h1 { font-size: 1.15rem; letter-spacing: 0.06em; text-transform: uppercase; }
+.weather-chip {
+  font-size: 0.85rem;
+  font-weight: 700;
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  letter-spacing: 0.04em;
+}
+
+nav.tabs-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.5rem;
+}
+.tab-link {
+  min-block-size: var(--target-size);
+  min-inline-size: var(--target-size);
+  padding: 0.5rem 0.8rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.86rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted-fg);
+  text-decoration: none;
+  border: 1px solid transparent;
+  border-radius: 6px;
+}
+.tab-link[aria-current="page"] {
+  color: var(--brand-fg);
+  background: var(--brand);
+}
+
+main { display: flex; flex-direction: column; gap: 1rem; }
+
+.status-banner {
+  padding: 0.65rem 0.85rem;
+  border-radius: 6px;
+  font-size: 0.86rem;
+  font-weight: 600;
+  border: 1px solid var(--border);
+}
+.status-banner[data-tone="ok"] { background: var(--ok-bg); color: var(--ok-fg); border-color: var(--ok-fg); }
+.status-banner[data-tone="error"] { background: var(--danger-bg); color: var(--danger-fg); border-color: var(--danger-fg); }
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.95rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.card-title { font-size: 0.92rem; letter-spacing: 0.05em; text-transform: uppercase; }
+.meta-line { font-size: 0.82rem; color: var(--muted-fg); margin: 0; }
+.empty { font-size: 0.86rem; color: var(--muted-fg); margin: 0; padding: 0.5rem 0; }
+
+.stations-grid {
+  container: stations-grid / inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+.stations-inner {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.85rem;
+}
+@container stations-grid (inline-size > 36rem) {
+  .stations-inner { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.15rem 0.5rem;
+  border-radius: 4px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  background: var(--surface-alt);
+  color: var(--fg);
+}
+.badge[data-state="online"] { background: var(--ok-bg); color: var(--ok-fg); }
+.badge[data-state="signal"] { background: var(--brand); color: var(--brand-fg); }
+
+.stack-form { display: flex; flex-direction: column; gap: 0.65rem; }
+.row-form { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: end; }
+.row-form > .field-group { flex: 1 1 11rem; min-inline-size: 0; }
+.field-group { display: flex; flex-direction: column; gap: 0.25rem; }
+.field-label { font-size: 0.78rem; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted-fg); }
+
+:where(button, select, textarea, input:not([type="checkbox"], [type="radio"]), nav a, label:has(input[type="checkbox"], input[type="radio"])) {
+  min-block-size: var(--target-size);
+  min-inline-size: var(--target-size);
+}
+input[type="text"], input[type="search"], input[type="number"], select {
+  font: inherit;
+  font-size: 0.92rem;
+  padding: 0.45rem 0.65rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  inline-size: 100%;
+}
+input:user-invalid, select:user-invalid { border-color: var(--danger-fg); }
+
+button {
+  font: inherit;
+  font-size: 0.84rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 0.5rem 0.9rem;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: var(--brand);
+  color: var(--brand-fg);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+}
+.btn-ghost { background: transparent; color: var(--fg); border-color: var(--border); }
+.btn-danger { background: var(--danger-bg); color: var(--danger-fg); border-color: var(--danger-fg); }
+.btn-row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+
+:focus-visible { outline: 3px solid var(--brand); outline-offset: 2px; }
+
+.check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  cursor: pointer;
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+.check-native {
+  accent-color: var(--brand);
+  inline-size: 1.2rem;
+  block-size: 1.2rem;
+  margin: 0;
+}
+
+.range-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.65rem; }
+.range-row input[type="range"] { flex: 1 1 8rem; accent-color: var(--brand); }
+.range-readout { font-size: 0.86rem; font-weight: 700; min-inline-size: 3.2rem; text-align: end; }
+
+@supports not (accent-color: var(--brand)) {
+  .check-label { position: relative; padding-inline-start: 1.85rem; }
+  .check-label input[type="checkbox"].check-native {
+    position: absolute !important;
+    clip-path: inset(50%) !important;
+    overflow: hidden !important;
+    width: 1px !important;
+    height: 1px !important;
+    margin: -1px !important;
+  }
+  .check-label input[type="checkbox"] + span::before {
+    content: "";
+    position: absolute;
+    inset-inline-start: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    inline-size: 1.2rem;
+    block-size: 1.2rem;
+    border: 2px solid var(--border);
+    background: var(--bg);
+    border-radius: 4px;
+  }
+  .check-label input[type="checkbox"]:checked + span::before {
+    background: var(--brand);
+    border-color: var(--brand);
+  }
+  .check-label input[type="checkbox"]:checked + span::after {
+    content: "✓";
+    position: absolute;
+    inset-inline-start: 0.22rem;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--brand-fg);
+    font-weight: 700;
+    font-size: 0.85rem;
+  }
+  input[type="range"] { -webkit-appearance: none; appearance: none; background: transparent; }
+  input[type="range"]::-webkit-slider-runnable-track {
+    inline-size: 100%;
+    block-size: 8px;
+    border-radius: 4px;
+    background: linear-gradient(to right, var(--brand) var(--progress, 50%), var(--border) var(--progress, 50%));
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    inline-size: 18px;
+    block-size: 18px;
+    border-radius: 50%;
+    background: var(--brand);
+    margin-top: -5px;
+  }
+}
+
+.item-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.65rem; }
+.item-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+}
+.item-main { min-inline-size: 0; flex: 1 1 12rem; }
+.item-title { font-weight: 700; font-size: 0.9rem; }
+.item-detail { font-size: 0.82rem; color: var(--muted-fg); margin: 0.15rem 0 0; }
+.qr-box {
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+.site-footer {
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.76rem;
+  color: var(--muted-fg);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
 "#
 
-/// Minimal progressive-enhancement live SSE & slider output updater served at `GET /remote/live.js`.
-/// Uses only safe DOM sinks (`textContent`, `dataset`), zero `innerHTML`, zero external build tools.
-pub const REMOTE_LIVE_JS: str = r#"(() => {
-  const labels = {
-    idle: "Ready",
-    recording: "Listening",
-    thinking: "Thinking",
-    speaking: "Speaking",
-    sleeping: "Asleep",
-    offline: "Offline",
-  };
-  for (const input of document.querySelectorAll('input[type="range"][data-output]')) {
-    const out = document.getElementById(input.dataset.output || "");
-    if (!out) continue;
-    input.addEventListener("input", () => { out.textContent = input.value + "%"; });
-  }
+/// Minimal progressive-enhancement SSE & range-slider script served at `GET /remote/live.js`.
+pub const REMOTE_LIVE_JS: str = r#"/* Lark Household Instrument — progressive SSE sync + range readout (zero dependencies). */
+(function () {
+  "use strict";
+  var supportsAccent = typeof CSS !== "undefined" && CSS.supports && CSS.supports("accent-color", "auto");
+  document.querySelectorAll('input[type="range"][data-readout]').forEach(function (el) {
+    var out = document.getElementById(el.getAttribute("data-readout"));
+    var sync = function () {
+      if (out) out.textContent = el.value + "%";
+      if (!supportsAccent) el.style.setProperty("--progress", el.value + "%");
+    };
+    sync();
+    el.addEventListener("input", sync);
+  });
+
   if (typeof EventSource === "undefined") return;
-  const pill = document.getElementById("live-state");
-  const text = document.getElementById("live-state-text");
-  if (!pill || !text) return;
-  const es = new EventSource("/remote/events");
-  es.addEventListener("state", (ev) => {
-    try {
-      const data = JSON.parse(ev.data);
-      const live = data && data.companion && data.companion.live_state;
-      if (typeof live === "string" && live) {
-        pill.dataset.state = live;
-        text.textContent = labels[live] || live;
-      }
-    } catch (_) {}
+  var lastPayload = "";
+  var es = new EventSource("/remote/events");
+  es.addEventListener("state", function (ev) {
+    if (!lastPayload) {
+      lastPayload = ev.data;
+      return;
+    }
+    if (ev.data === lastPayload) return;
+    lastPayload = ev.data;
+    var active = document.activeElement;
+    if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT")) {
+      return;
+    }
+    window.location.reload();
   });
 })();
 "#
 
-// ---- Formatting helpers for SSR HTML ----------------------------------------
+// ---- Safe HTML helpers (pkg/http HtmlBuf) -----------------------------------
 
-priv fn live_state_label(st: str) -> str {
-    if st == "idle" { return "Ready" }
-    if st == "recording" { return "Listening" }
-    if st == "thinking" { return "Thinking" }
-    if st == "speaking" { return "Speaking" }
-    if st == "sleeping" { return "Asleep" }
-    if st == "offline" { return "Offline" }
-    st.clone()
+priv fn append_hidden_csrf(mut h: http.HtmlBuf, csrf_token: str, action: str, tab: str) {
+    h.void_elem("input", [("type", "hidden"), ("name", "csrf_token"), ("value", csrf_token.clone())])
+    h.void_elem("input", [("type", "hidden"), ("name", "action"), ("value", action.clone())])
+    h.void_elem("input", [("type", "hidden"), ("name", "tab"), ("value", tab.clone())])
 }
 
-priv fn fmt_duration(total_s: i64) -> str {
-    let s = if total_s < 0i64 { 0i64 } else { total_s }
-    let hrs = s / 3600i64
-    let mins = (s % 3600i64) / 60i64
-    let secs = s % 60i64
-    if hrs > 0i64 { return "${hrs}h ${mins}m" }
-    if mins > 0i64 { return "${mins}m ${secs}s" }
-    "${secs}s"
-}
-
-priv fn fmt_bytes(n: u64) -> str {
-    if n >= 1_048_576u64 {
-        let tenths = (n * 10u64) / 1_048_576u64
-        return "${tenths / 10u64}.${tenths % 10u64} MB"
-    }
-    if n >= 1024u64 {
-        return "${(n + 512u64) / 1024u64} KB"
-    }
-    "${n} B"
-}
-
-priv fn fmt_battery(pct: Option<i8>, charging: Option<bool>) -> str {
-    let .Some(p) = pct else { return "" }
-    if charging == .Some(true) {
-        return "Battery ${p}% (charging)"
-    }
-    "Battery ${p}%"
-}
-
-priv fn fmt_sensors(s_opt: Option<lark_core.TerminalSensorsSnapshot>) -> str {
-    let .Some(s) = s_opt else { return "" }
-    let parts: Vec<str> = []
-    if s.temp_c is .Some(t) {
-        let tenths = (t * 10.0).to_i64()
-        let abs_t = if tenths < 0i64 { -tenths } else { tenths }
-        let sign = if tenths < 0i64 { "-" } else { "" }
-        parts.push("${sign}${abs_t / 10i64}.${abs_t % 10i64}°C")
-    }
-    if s.humidity_pct is .Some(h) {
-        parts.push("${h.to_i64()}% RH")
-    }
-    std.text.join(parts, " · ")
-}
-
-priv fn fmt_memory_display(raw_json: str) -> str {
-    let parsed = match (try std.json.Value.parse(raw_json)) {
-        .Ok(v) => v,
-        .Err(_) => return raw_json.clone(),
-    }
-    if parsed.as_str() is .Some(s) {
-        return s
-    }
-    if parsed.is_array() {
-        let items: Vec<str> = []
-        for i in 0u64..parsed.len() {
-            if parsed.at_view(i) is .Some(el) {
-                match el.as_str() {
-                    .Some(s) => items.push(s),
-                    .None => items.push(el.encode()),
+priv fn format_memory_value_display(raw_json: str) -> str {
+    match (try std.json.Value.parse(raw_json)) {
+        .Ok(v) => {
+            if v.as_str() is .Some(s) { return s }
+            if v.is_array() {
+                let parts: Vec<str> = []
+                for i in 0u64..v.len() {
+                    if v.at_view(i) is .Some(elem) {
+                        parts.push(elem.as_str() ?? elem.encode())
+                    }
                 }
+                return std.text.join(parts, ", ")
             }
+            raw_json.clone()
         }
-        return std.text.join(items, ", ")
+        .Err(_) => raw_json.clone(),
     }
-    raw_json.clone()
-}
-
-priv fn fmt_memory_editable(raw_json: str) -> str {
-    let parsed = match (try std.json.Value.parse(raw_json)) {
-        .Ok(v) => v,
-        .Err(_) => return raw_json.clone(),
-    }
-    if parsed.as_str() is .Some(s) {
-        return s
-    }
-    raw_json.clone()
 }
 
 priv fn parse_memory_form_value(raw: str) -> str {
@@ -489,475 +510,275 @@ priv fn parse_memory_form_value(raw: str) -> str {
             return trimmed
         }
     }
-    std.json.encode(trimmed)
+    let w = std.json.Writer.new()
+    w.str(trimmed)
+    w.finish()
 }
 
-priv fn join_non_empty(parts: Vec<str>, sep: str) -> str {
-    let kept: Vec<str> = []
-    for p in parts {
-        if !p.is_empty() { kept.push(p.clone()) }
-    }
-    std.text.join(kept, sep)
-}
-
-priv fn has_online_terminal(snap: lark_core.RemoteSnapshot) -> bool {
-    for t in snap.terminals {
-        if t.online { return true }
-    }
-    false
-}
-
-priv fn push_hidden_csrf(mut h: http.HtmlBuf, raw_token: str, action: str, tab: str) {
-    h.void_elem("input", [("type", "hidden"), ("name", "csrf_token"), ("value", raw_token.clone())])
-    h.void_elem("input", [("type", "hidden"), ("name", "action"), ("value", action.clone())])
-    h.void_elem("input", [("type", "hidden"), ("name", "tab"), ("value", tab.clone())])
-}
-
-priv fn render_state_pill(mut h: http.HtmlBuf, id_opt: Option<str>, st: str) {
-    let attrs: Vec<(str, str)> = [("class", "state-pill"), ("data-state", st.clone())]
-    if id_opt is .Some(id) {
-        attrs.push(("id", id.clone()))
-        attrs.push(("role", "status"))
-        attrs.push(("aria-live", "polite"))
-    }
-    h.open("span", attrs.view_of())
-    h.elem("span", [("class", "state-dot"), ("aria-hidden", "true")], "")
-    if id_opt.is_some() {
-        h.elem("span", [("id", "live-state-text")], live_state_label(st))
-    } else {
-        h.elem("span", [], live_state_label(st))
-    }
-    h.close("span")
-}
-
-// ---- Section renderers ------------------------------------------------------
-
-priv fn render_status_tab(
+priv fn render_stations_tab(
     mut h: http.HtmlBuf,
     snap: lark_core.RemoteSnapshot,
-    raw_token: str,
+    csrf_token: str,
 ) {
-    let online = has_online_terminal(snap)
-
-    // 1. Intercom + Volume card
-    h.open("section", [("class", "card-box")])
-    h.elem("h2", [("id", "intercom-heading"), ("class", "card-heading")], "Intercom")
-    h.open("form", [
-        ("class", "stack-form"),
-        ("method", "POST"),
-        ("action", "${REMOTE_PATH}/action"),
-        ("aria-labelledby", "intercom-heading"),
-    ])
-    push_hidden_csrf(mut h, raw_token, "intercom", "status")
-
-    h.open("fieldset", [("class", "radio-pills")])
-    h.elem("legend", [], "Recipient")
-    let room_count = snap.household.len()
-    if room_count == 0u64 {
-        let lbl = if snap.companion.owner_name.trim().is_empty() {
-            snap.companion.name.clone()
-        } else {
-            "${snap.companion.owner_name.trim()} (${snap.companion.name})"
-        }
-        h.open("label", [("class", "radio-pill")])
-        h.void_elem("input", [("type", "radio"), ("name", "to"), ("value", snap.companion.id.clone()), ("checked", "checked")])
-        h.elem("span", [], lbl)
-        h.close("label")
-    } else {
-        for r in snap.household {
-            let lbl = if r.owner_name.trim().is_empty() {
-                r.name.clone()
-            } else {
-                "${r.owner_name.trim()} (${r.name})"
-            }
-            let r_attrs: Vec<(str, str)> = [("type", "radio"), ("name", "to"), ("value", r.companion_id.clone())]
-            if r.companion_id == snap.companion.id {
-                r_attrs.push(("checked", "checked"))
-            }
-            h.open("label", [("class", "radio-pill")])
-            h.void_elem("input", r_attrs.view_of())
-            h.elem("span", [], lbl)
-            h.close("label")
-        }
-        if room_count > 1u64 {
-            h.open("label", [("class", "radio-pill")])
-            h.void_elem("input", [("type", "radio"), ("name", "to"), ("value", "all")])
-            h.elem("span", [], "All rooms")
-            h.close("label")
-        }
-    }
-    h.close("fieldset")
-
-    h.open("div", [("class", "inline-form")])
-    h.elem("label", [("for", "intercom-input"), ("class", "visually-hidden")], "Intercom message")
-    h.void_elem("input", [
-        ("id", "intercom-input"),
-        ("name", "text"),
-        ("type", "text"),
-        ("placeholder", "Send a message over intercom…"),
-        ("maxlength", "500"),
-        ("enterkeyhint", "send"),
-        ("required", "required"),
-    ])
-    h.elem("button", [("type", "submit")], "Send")
-    h.close("div")
-    h.close("form")
-
-    if !online {
-        h.elem("p", [("class", "row-sub")], "No device is online right now.")
-    }
-
-    for i in 0u64..snap.terminals.len() {
-        let t = snap.terminals[i]
-        let slider_id = "vol-${i}"
-        let out_id = "vol-out-${i}"
-        h.open("form", [("class", "stack-form"), ("method", "POST"), ("action", "${REMOTE_PATH}/action")])
-        push_hidden_csrf(mut h, raw_token, "volume", "status")
-        h.void_elem("input", [("type", "hidden"), ("name", "terminal"), ("value", t.id.clone())])
-        let tname = if t.name.is_empty() { t.id.clone() } else { t.name.clone() }
-        h.elem("label", [("for", slider_id.clone()), ("class", "row-sub")], "Volume · ${tname}")
-        h.open("div", [("class", "range-row")])
-        let sl_attrs: Vec<(str, str)> = [
-            ("id", slider_id),
-            ("name", "volume"),
-            ("type", "range"),
-            ("min", "0"),
-            ("max", "100"),
-            ("step", "5"),
-            ("value", "${t.volume}"),
-            ("data-output", out_id.clone()),
-        ]
-        if !t.online {
-            sl_attrs.push(("disabled", "disabled"))
-        }
-        h.void_elem("input", sl_attrs.view_of())
-        h.elem("output", [("id", out_id)], "${t.volume}%")
-        let btn_attrs: Vec<(str, str)> = [("type", "submit"), ("class", "btn-ghost")]
-        if !t.online { btn_attrs.push(("disabled", "disabled")) }
-        h.elem("button", btn_attrs.view_of(), "Set")
-        h.close("div")
-        h.close("form")
-    }
-    h.close("section")
-
-    // 2. Timers card
-    h.open("section", [("class", "card-box")])
-    h.elem("h2", [("id", "timers-heading"), ("class", "card-heading")], "Timers")
-    h.open("ul", [("class", "item-list")])
-    if snap.timers.is_empty() {
-        h.open("li", [])
-        h.elem("p", [("class", "empty")], "No active timers.")
-        h.close("li")
-    } else {
-        for tm in snap.timers {
-            let lbl = if tm.label.trim().is_empty() { "Timer" } else { tm.label.clone() }
-            let meta = join_non_empty([
-                tm.fire_at_local.clone(),
-                "in ${fmt_duration(tm.remaining_s)}",
-                match tm.r#recur {
-                    .Some(rc) if !rc.is_empty() => "repeats ${rc}",
-                    _ => "",
-                },
-            ], " · ")
-            h.open("li", [("class", "timer-row")])
-            h.open("div", [("class", "row-head")])
-            h.open("div", [("class", "row-info")])
-            h.elem("div", [("class", "row-title")], lbl)
-            h.elem("div", [("class", "row-sub")], meta)
-            h.close("div")
-            h.open("details", [("class", "confirm-box")])
-            h.elem("summary", [], "Cancel")
-            h.open("form", [("method", "POST"), ("action", "${REMOTE_PATH}/action")])
-            push_hidden_csrf(mut h, raw_token, "timer_cancel", "status")
-            h.void_elem("input", [("type", "hidden"), ("name", "timer_id"), ("value", tm.id.clone())])
-            h.elem("button", [("type", "submit"), ("class", "btn-danger")], "Confirm cancel")
-            h.close("form")
-            h.close("details")
-            h.close("div")
-            h.close("li")
-        }
-    }
-    h.close("ul")
-
-    h.open("form", [
-        ("class", "stack-form"),
-        ("method", "POST"),
-        ("action", "${REMOTE_PATH}/action"),
-        ("aria-labelledby", "timers-heading"),
-    ])
-    push_hidden_csrf(mut h, raw_token, "timer_add", "status")
-    h.open("div", [("class", "timer-fields")])
+    // 1. Intercom broadcast / room announcement
+    h.open("section", [("class", "card")])
+    h.open("h2", [("class", "card-title")])
+    h.text("Intercom")
+    h.close("h2")
+    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "row-form")])
+    append_hidden_csrf(mut h, csrf_token, "intercom", "status")
     h.open("div", [("class", "field-group")])
-    h.elem("label", [("for", "timer-label"), ("class", "field-label")], "Label")
-    h.void_elem("input", [
-        ("id", "timer-label"),
-        ("name", "label"),
-        ("type", "text"),
-        ("placeholder", "Pasta, bedtime…"),
-        ("maxlength", "60"),
-    ])
-    h.close("div")
-    h.open("div", [("class", "field-group")])
-    h.elem("label", [("for", "timer-minutes"), ("class", "field-label")], "Minutes")
-    h.void_elem("input", [
-        ("id", "timer-minutes"),
-        ("name", "minutes"),
-        ("type", "number"),
-        ("min", "1"),
-        ("max", "1440"),
-        ("step", "1"),
-        ("inputmode", "numeric"),
-        ("value", "5"),
-        ("required", "required"),
-    ])
-    h.close("div")
-    h.close("div")
-    h.elem("button", [("type", "submit")], "Add timer")
-    h.close("form")
-    h.close("section")
-
-    // 3. Attached devices
-    h.elem("p", [("class", "section-label")], "Devices")
-    if snap.terminals.is_empty() {
-        h.elem("p", [("class", "empty")], "No devices attached.")
-    } else {
-        for t in snap.terminals {
-            let tname = if t.name.is_empty() { t.id.clone() } else { t.name.clone() }
-            let sub = join_non_empty([
-                if t.online { "Online" } else { "Offline" },
-                fmt_battery(t.battery_pct, t.charging),
-                fmt_sensors(t.sensors),
-            ], " · ")
-            h.open("div", [("class", "row-card")])
-            h.open("div", [("class", "row-head")])
-            h.open("div", [("class", "row-info")])
-            h.elem("div", [("class", "row-title")], tname)
-            h.elem("div", [("class", "row-sub")], sub)
-            h.close("div")
-            h.open("div", [("class", "row-pills")])
-            if t.online && t.sensors is .Some(sen) && sen.muted {
-                h.elem("span", [("class", "mute-pill")], "Muted")
-            }
-            render_state_pill(mut h, .None, if t.online { "idle" } else { "offline" })
-            h.close("div")
-            h.close("div")
-            h.close("div")
-        }
+    h.open("label", [("class", "field-label"), ("for", "ic-to")])
+    h.text("Target")
+    h.close("label")
+    h.open("select", [("id", "ic-to"), ("name", "to")])
+    h.open("option", [("value", "all")])
+    h.text("All Rooms")
+    h.close("option")
+    for s in snap.stations {
+        h.open("option", [("value", s.id.clone())])
+        h.text(s.name)
+        h.close("option")
     }
-
-    // 4. Household overview (when > 1 companion)
-    if snap.household.len() > 1u64 {
-        h.elem("p", [("class", "section-label")], "Household")
-        for r in snap.household {
-            let rname = if r.name.is_empty() { r.companion_id.clone() } else { r.name.clone() }
-            let vol_str = match r.volume {
-                .Some(v) => "Vol ${v}%",
-                .None => "",
-            }
-            let sub = join_non_empty([
-                vol_str,
-                fmt_battery(r.battery_pct, r.charging),
-                fmt_sensors(r.sensors),
-            ], " · ")
-            let sub_text = if sub.is_empty() {
-                if r.online { "Online" } else { "Offline" }
-            } else {
-                sub
-            }
-            h.open("div", [("class", "row-card")])
-            h.open("div", [("class", "row-head")])
-            h.open("div", [("class", "row-info")])
-            h.elem("div", [("class", "row-title")], rname)
-            if !r.owner_name.trim().is_empty() {
-                h.elem("span", [("class", "owner-badge")], r.owner_name.trim())
-            }
-            h.elem("div", [("class", "row-sub")], sub_text)
-            h.close("div")
-            h.open("div", [("class", "row-pills")])
-            if r.online && r.sensors is .Some(sen) && sen.muted {
-                h.elem("span", [("class", "mute-pill")], "Muted")
-            }
-            let st = if r.live_state.is_empty() {
-                if r.online { "idle" } else { "offline" }
-            } else {
-                r.live_state.clone()
-            }
-            render_state_pill(mut h, .None, st)
-            h.close("div")
-            h.close("div")
-            h.close("div")
-        }
-    }
-}
-
-priv fn render_memories_tab(
-    mut h: http.HtmlBuf,
-    snap: lark_core.RemoteSnapshot,
-    req: HttpRequest,
-    raw_token: str,
-) {
-    let filter_scope = req.query_param("scope") ?? "all"
-    let filter_q = (req.query_param("q") ?? "").trim()
-    let edit_scope = req.query_param("edit_scope") ?? ""
-    let edit_key = req.query_param("edit_key") ?? ""
-    let prefill_val = ""
-    if !edit_key.is_empty() {
-        for m in snap.memories {
-            if m.scope == edit_scope && m.key == edit_key {
-                prefill_val = fmt_memory_editable(m.value_json)
-                break
-            }
-        }
-    }
-
-    // 1. Save / edit memory card
-    h.open("section", [("class", "card-box")])
-    h.elem("h2", [("id", "memory-form-heading"), ("class", "card-heading")], "Save a memory")
-    h.open("form", [
-        ("class", "stack-form"),
-        ("method", "POST"),
-        ("action", "${REMOTE_PATH}/action"),
-        ("aria-labelledby", "memory-form-heading"),
-    ])
-    push_hidden_csrf(mut h, raw_token, "memory_save", "memories")
-
-    h.open("div", [("class", "field-group")])
-    h.elem("label", [("for", "memory-scope"), ("class", "field-label")], "Scope")
-    h.open("select", [("id", "memory-scope"), ("name", "scope")])
-    let comp_opt_attrs: Vec<(str, str)> = [("value", "companion")]
-    let shared_opt_attrs: Vec<(str, str)> = [("value", "shared")]
-    if edit_scope == "shared" {
-        shared_opt_attrs.push(("selected", "selected"))
-    } else {
-        comp_opt_attrs.push(("selected", "selected"))
-    }
-    h.elem("option", comp_opt_attrs.view_of(), "This companion")
-    h.elem("option", shared_opt_attrs.view_of(), "Shared household")
     h.close("select")
     h.close("div")
-
     h.open("div", [("class", "field-group")])
-    h.elem("label", [("for", "memory-key"), ("class", "field-label")], "Key")
-    h.void_elem("input", [
-        ("id", "memory-key"),
-        ("name", "key"),
-        ("type", "text"),
-        ("value", edit_key),
-        ("placeholder", "groceries, wifi_guest…"),
-        ("autocomplete", "off"),
-        ("autocorrect", "off"),
-        ("autocapitalize", "none"),
-        ("spellcheck", "false"),
-        ("maxlength", "128"),
-        ("required", "required"),
-    ])
+    h.open("label", [("class", "field-label"), ("for", "ic-text")])
+    h.text("Message")
+    h.close("label")
+    h.void_elem("input", [("id", "ic-text"), ("name", "text"), ("type", "text"), ("required", ""), ("maxlength", "500"), ("placeholder", "Dinner is ready")])
     h.close("div")
-
-    h.open("div", [("class", "field-group")])
-    h.elem("label", [("for", "memory-value"), ("class", "field-label")], "Value")
-    h.void_elem("input", [
-        ("id", "memory-value"),
-        ("name", "value"),
-        ("type", "text"),
-        ("value", prefill_val),
-        ("placeholder", "milk, eggs — or JSON list"),
-        ("maxlength", "2000"),
-        ("required", "required"),
-    ])
-    h.close("div")
-
-    h.elem("button", [("type", "submit")], "Save memory")
+    h.open("button", [("type", "submit")])
+    h.text("Send")
+    h.close("button")
     h.close("form")
     h.close("section")
 
-    // 2. Filter bar
-    h.elem("p", [("class", "section-label")], "Saved memories")
-    h.open("search", [("class", "card-box"), ("aria-label", "Filter saved memories")])
-    h.open("div", [("class", "pill-nav")])
-    let personal_lbl = if snap.companion.name.is_empty() { "Personal" } else { snap.companion.name.clone() }
-    let scopes: [(str, str); 3] = [("all", "All"), ("shared", "Shared"), ("companion", personal_lbl)]
-    for (val, lbl) in scopes {
-        let q_part = if filter_q.is_empty() { "" } else { "&q=${percent_encode(filter_q)}" }
-        let href = "${REMOTE_PATH}?tab=memories&scope=${val}${q_part}"
-        let attrs: Vec<(str, str)> = [("class", "pill-link"), ("href", href)]
-        if filter_scope == val { attrs.push(("aria-current", "true")) }
-        h.elem("a", attrs.view_of(), lbl)
-    }
-    h.close("div")
-    h.open("form", [("class", "inline-form"), ("method", "GET"), ("action", REMOTE_PATH)])
-    h.void_elem("input", [("type", "hidden"), ("name", "tab"), ("value", "memories")])
-    h.void_elem("input", [("type", "hidden"), ("name", "scope"), ("value", filter_scope.clone())])
-    h.elem("label", [("for", "memory-filter"), ("class", "visually-hidden")], "Filter saved memories")
-    h.void_elem("input", [
-        ("id", "memory-filter"),
-        ("name", "q"),
-        ("type", "search"),
-        ("value", filter_q.clone()),
-        ("placeholder", "Filter memories…"),
-        ("autocorrect", "off"),
-        ("autocapitalize", "none"),
-        ("spellcheck", "false"),
-        ("maxlength", "100"),
-    ])
-    h.elem("button", [("type", "submit"), ("class", "btn-ghost")], "Filter")
-    h.close("form")
-    h.close("search")
-
-    // 3. Filtered memory rows
-    let q_low = std.text.ascii_lower_str(filter_q)
-    let visible: Vec<lark_core.RemoteMemoryEntry> = []
-    for m in snap.memories {
-        if filter_scope == "shared" && m.scope != "shared" { continue }
-        if filter_scope == "companion" && m.scope == "shared" { continue }
-        if !q_low.is_empty() {
-            let hay = std.text.ascii_lower_str("${m.key} ${m.value_json} ${m.updated_by ?? ""}")
-            if !hay.contains(q_low) { continue }
-        }
-        visible.push(m.clone())
-    }
-
-    h.open("ul", [("class", "item-list")])
-    if visible.is_empty() {
-        h.open("li", [])
-        let empty_msg = if snap.memories.is_empty() { "No memories saved yet." } else { "No matching memories." }
-        h.elem("p", [("class", "empty")], empty_msg)
-        h.close("li")
+    // 2. Room Stations grid
+    h.open("section", [("class", "stations-grid")])
+    h.open("h2", [("class", "card-title")])
+    h.text("Room Stations (${snap.stations.len()})")
+    h.close("h2")
+    if snap.stations.is_empty() {
+        h.open("p", [("class", "empty")])
+        h.text("No stations registered yet. Power on a VoCat board to auto-register.")
+        h.close("p")
     } else {
-        for m in visible {
-            let is_shared = m.scope == "shared"
-            let badge_txt = if is_shared {
-                "Shared"
-            } else if snap.companion.name.is_empty() {
-                "Companion"
+        h.open("div", [("class", "stations-inner")])
+        for s in snap.stations {
+            let sid = s.id.clone()
+            h.open("article", [("class", "card")])
+            h.open("div", [("class", "card-head")])
+            h.open("h3", [("class", "card-title")])
+            h.text(s.name)
+            h.close("h3")
+            let st_badge = if s.online { "online" } else { "offline" }
+            let st_label = if s.online { std.text.upper(s.live_state) } else { "OFFLINE" }
+            h.open("span", [("class", "badge"), ("data-state", st_badge)])
+            h.text(st_label)
+            h.close("span")
+            h.close("div")
+
+            let meta_parts: Vec<str> = [sid.clone()]
+            if !s.owner_name.is_empty() { meta_parts.push("User: ${s.owner_name}") }
+            meta_parts.push("Voice: ${s.effective_voice}")
+            if s.battery_pct is .Some(b) {
+                let chg = if (s.charging ?? false) { " chg" } else { "" }
+                meta_parts.push("Bat: ${b}%${chg}")
+            }
+            h.open("p", [("class", "meta-line")])
+            h.text(std.text.join(meta_parts, " · "))
+            h.close("p")
+
+            if s.terminal_id is .Some(tid) {
+                let cur_vol = s.volume ?? 70i64
+                let vol_id = "vol-${sid}"
+                let out_id = "vol-out-${sid}"
+                h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "range-row")])
+                append_hidden_csrf(mut h, csrf_token, "volume", "status")
+                h.void_elem("input", [("type", "hidden"), ("name", "terminal"), ("value", tid.clone())])
+                h.open("label", [("class", "field-label"), ("for", vol_id.clone())])
+                h.text("Vol")
+                h.close("label")
+                h.void_elem("input", [
+                    ("id", vol_id),
+                    ("name", "volume"),
+                    ("type", "range"),
+                    ("min", "0"),
+                    ("max", "100"),
+                    ("value", "${cur_vol}"),
+                    ("data-readout", out_id.clone()),
+                ])
+                h.open("span", [("id", out_id), ("class", "range-readout")])
+                h.text("${cur_vol}%")
+                h.close("span")
+                h.open("button", [("type", "submit"), ("class", "btn-ghost"), ("aria-label", "Set volume for ${s.name}")])
+                h.text("Set")
+                h.close("button")
+                h.close("form")
+            }
+
+            // Station rename, primary user, and auto-listen toggle
+            let name_id = "st-name-${sid}"
+            let owner_id = "st-owner-${sid}"
+            let auto_id = "st-auto-${sid}"
+            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "stack-form")])
+            append_hidden_csrf(mut h, csrf_token, "station_save", "status")
+            h.void_elem("input", [("type", "hidden"), ("name", "station_id"), ("value", sid.clone())])
+            h.open("div", [("class", "row-form")])
+            h.open("div", [("class", "field-group")])
+            h.open("label", [("class", "field-label"), ("for", name_id.clone())])
+            h.text("Room Name")
+            h.close("label")
+            h.void_elem("input", [("id", name_id), ("name", "name"), ("type", "text"), ("required", ""), ("maxlength", "80"), ("value", s.name.clone())])
+            h.close("div")
+            h.open("div", [("class", "field-group")])
+            h.open("label", [("class", "field-label"), ("for", owner_id.clone())])
+            h.text("Primary User")
+            h.close("label")
+            h.void_elem("input", [("id", owner_id), ("name", "owner_name"), ("type", "text"), ("maxlength", "80"), ("autocomplete", "given-name"), ("value", s.owner_name.clone())])
+            h.close("div")
+            h.close("div")
+            h.open("div", [("class", "card-head")])
+            h.open("label", [("class", "check-label"), ("for", auto_id.clone())])
+            if s.auto_listen {
+                h.void_elem("input", [("id", auto_id), ("name", "auto_listen"), ("type", "checkbox"), ("value", "true"), ("class", "check-native"), ("checked", "")])
             } else {
-                snap.companion.name.clone()
+                h.void_elem("input", [("id", auto_id), ("name", "auto_listen"), ("type", "checkbox"), ("value", "true"), ("class", "check-native")])
             }
-            h.open("li", [("class", "memory-row")])
-            h.open("div", [("class", "row-head")])
-            h.elem("div", [("class", "row-title")], m.key)
-            h.elem("span", [("class", "scope-badge"), ("data-scope", if is_shared { "shared" } else { "companion" })], badge_txt)
+            h.open("span", [])
+            h.text("Auto-listen")
+            h.close("span")
+            h.close("label")
+            h.open("button", [("type", "submit"), ("class", "btn-ghost"), ("aria-label", "Save ${s.name} settings")])
+            h.text("Save")
+            h.close("button")
             h.close("div")
-            h.elem("div", [("class", "memory-val")], fmt_memory_display(m.value_json))
-            if m.updated_by is .Some(by) && !by.trim().is_empty() {
-                h.elem("div", [("class", "row-sub")], "Saved by ${by.trim()}")
-            }
-            h.open("div", [("class", "btn-row")])
-            let edit_href = "${REMOTE_PATH}?tab=memories&edit_scope=${percent_encode(m.scope)}&edit_key=${percent_encode(m.key)}"
-            h.elem("a", [("class", "btn-link btn-ghost"), ("href", edit_href)], "Edit")
-            h.open("details", [("class", "confirm-box")])
-            h.elem("summary", [], "Delete")
-            h.open("form", [("method", "POST"), ("action", "${REMOTE_PATH}/action")])
-            push_hidden_csrf(mut h, raw_token, "memory_delete", "memories")
-            h.void_elem("input", [("type", "hidden"), ("name", "scope"), ("value", m.scope.clone())])
-            h.void_elem("input", [("type", "hidden"), ("name", "key"), ("value", m.key.clone())])
-            h.elem("button", [("type", "submit"), ("class", "btn-danger")], "Confirm delete")
             h.close("form")
-            h.close("details")
+            h.close("article")
+        }
+        h.close("div")
+    }
+    h.close("section")
+
+    // 3. Household Timers
+    h.open("section", [("class", "card")])
+    h.open("h2", [("class", "card-title")])
+    h.text("Timers (${snap.timers.len()})")
+    h.close("h2")
+    if snap.timers.is_empty() {
+        h.open("p", [("class", "empty")])
+        h.text("No active timers.")
+        h.close("p")
+    } else {
+        h.open("ul", [("class", "item-list"), ("role", "list")])
+        for tm in snap.timers {
+            let mins = tm.remaining_s / 60i64
+            let secs = tm.remaining_s % 60i64
+            let rem_s = if mins > 0i64 { "${mins}m ${secs}s" } else { "${secs}s" }
+            h.open("li", [("class", "item-row")])
+            h.open("div", [("class", "item-main")])
+            h.open("div", [("class", "item-title")])
+            h.text(tm.label)
             h.close("div")
+            h.open("p", [("class", "item-detail")])
+            h.text("${rem_s} remaining · ${tm.fire_at_local}")
+            h.close("p")
+            h.close("div")
+            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action")])
+            append_hidden_csrf(mut h, csrf_token, "timer_cancel", "status")
+            h.void_elem("input", [("type", "hidden"), ("name", "timer_id"), ("value", tm.id.clone())])
+            h.open("button", [("type", "submit"), ("class", "btn-danger"), ("aria-label", "Cancel ${tm.label} timer")])
+            h.text("Cancel")
+            h.close("button")
+            h.close("form")
             h.close("li")
         }
+        h.close("ul")
     }
-    h.close("ul")
+    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "row-form")])
+    append_hidden_csrf(mut h, csrf_token, "timer_add", "status")
+    h.open("div", [("class", "field-group")])
+    h.open("label", [("class", "field-label"), ("for", "tm-label")])
+    h.text("Label")
+    h.close("label")
+    h.void_elem("input", [("id", "tm-label"), ("name", "label"), ("type", "text"), ("maxlength", "60"), ("placeholder", "Pasta")])
+    h.close("div")
+    h.open("div", [("class", "field-group")])
+    h.open("label", [("class", "field-label"), ("for", "tm-mins")])
+    h.text("Minutes")
+    h.close("label")
+    h.void_elem("input", [("id", "tm-mins"), ("name", "minutes"), ("type", "number"), ("min", "1"), ("max", "1440"), ("step", "1"), ("required", ""), ("value", "10")])
+    h.close("div")
+    h.open("button", [("type", "submit")])
+    h.text("Start Timer")
+    h.close("button")
+    h.close("form")
+    h.close("section")
+}
+
+priv fn render_notes_tab(
+    mut h: http.HtmlBuf,
+    snap: lark_core.RemoteSnapshot,
+    csrf_token: str,
+) {
+    h.open("section", [("class", "card")])
+    h.open("h2", [("class", "card-title")])
+    h.text("Add Shared Note or List")
+    h.close("h2")
+    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "row-form")])
+    append_hidden_csrf(mut h, csrf_token, "memory_save", "notes")
+    h.open("div", [("class", "field-group")])
+    h.open("label", [("class", "field-label"), ("for", "note-key")])
+    h.text("Key")
+    h.close("label")
+    h.void_elem("input", [("id", "note-key"), ("name", "key"), ("type", "text"), ("required", ""), ("maxlength", "128"), ("placeholder", "groceries")])
+    h.close("div")
+    h.open("div", [("class", "field-group")])
+    h.open("label", [("class", "field-label"), ("for", "note-val")])
+    h.text("Value")
+    h.close("label")
+    h.void_elem("input", [("id", "note-val"), ("name", "value"), ("type", "text"), ("required", ""), ("placeholder", "milk, bread")])
+    h.close("div")
+    h.open("button", [("type", "submit")])
+    h.text("Save Note")
+    h.close("button")
+    h.close("form")
+    h.close("section")
+
+    h.open("section", [("class", "card")])
+    h.open("h2", [("class", "card-title")])
+    h.text("Shared Household Notes (${snap.memories.len()})")
+    h.close("h2")
+    if snap.memories.is_empty() {
+        h.open("p", [("class", "empty")])
+        h.text("No shared notes saved yet.")
+        h.close("p")
+    } else {
+        h.open("ul", [("class", "item-list"), ("role", "list")])
+        for m in snap.memories {
+            h.open("li", [("class", "item-row")])
+            h.open("div", [("class", "item-main")])
+            h.open("div", [("class", "item-title")])
+            h.text(m.key)
+            h.close("div")
+            h.open("p", [("class", "item-detail")])
+            h.text(format_memory_value_display(m.value_json))
+            h.close("p")
+            h.close("div")
+            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action")])
+            append_hidden_csrf(mut h, csrf_token, "memory_delete", "notes")
+            h.void_elem("input", [("type", "hidden"), ("name", "scope"), ("value", m.scope.clone())])
+            h.void_elem("input", [("type", "hidden"), ("name", "key"), ("value", m.key.clone())])
+            h.open("button", [("type", "submit"), ("class", "btn-danger"), ("aria-label", "Delete ${m.key} note")])
+            h.text("Delete")
+            h.close("button")
+            h.close("form")
+            h.close("li")
+        }
+        h.close("ul")
+    }
+    h.close("section")
 }
 
 priv fn render_history_tab(
@@ -966,436 +787,363 @@ priv fn render_history_tab(
     scope: lark_core.RemoteTokenScope,
     req: HttpRequest,
 ) needs { std.sys.Fs } {
-    let ch_raw = req.query_param("channel") ?? "all"
-    let (ch_str, ch_enum) = if ch_raw == "in_person" {
-        ("in_person", lark_db.RemoteHistoryChannel.InPerson)
+    let q = (req.query_param("q") ?? "").trim()
+    let ch_raw = (req.query_param("channel") ?? "all").trim()
+    let channel = if ch_raw == "in_person" {
+        lark_db.RemoteHistoryChannel.InPerson
     } else if ch_raw == "deltachat" {
-        ("deltachat", lark_db.RemoteHistoryChannel.DeltaChat)
+        lark_db.RemoteHistoryChannel.DeltaChat
     } else {
-        ("all", lark_db.RemoteHistoryChannel.All)
+        lark_db.RemoteHistoryChannel.All
     }
-    let q_raw = (req.query_param("q") ?? "").trim()
-    let q = if q_raw.len() > 100u64 {
-        let cut = q_raw.floor_char_boundary(100u64)
-        let v: view str = q_raw[0u64..cut]
-        v.to_owned()
-    } else {
-        q_raw
-    }
-    let cur_raw = req.query_param("cursor") ?? ""
-    let cursor_opt: Option<str> = if !cur_raw.is_empty() && lark_core.decode_history_cursor(cur_raw).is_some() {
-        .Some(cur_raw)
-    } else {
-        .None
-    }
-    let page = router.history(scope.companion_id, ch_enum, scope.contact, q.clone(), 20i64, cursor_opt)
+    let page = router.history(.None, channel, scope.contact, q, 30i64, .None)
 
-    h.open("section", [("class", "card-box")])
-    h.elem("h2", [("id", "hist-heading"), ("class", "card-heading")], "Conversation history")
-    h.elem("p", [("class", "row-sub")], "Shows in-person notes and your Delta Chat conversation with this contact. Room recordings are under Settings.")
-    h.open("div", [("class", "pill-nav")])
-    let channels: [(str, str); 3] = [("all", "All"), ("in_person", "In person"), ("deltachat", "Delta Chat")]
-    for (val, lbl) in channels {
-        let q_part = if q.is_empty() { "" } else { "&q=${percent_encode(q)}" }
-        let href = "${REMOTE_PATH}?tab=history&channel=${val}${q_part}"
-        let attrs: Vec<(str, str)> = [("class", "pill-link"), ("href", href)]
-        if ch_str == val { attrs.push(("aria-current", "true")) }
-        h.elem("a", attrs.view_of(), lbl)
-    }
-    h.close("div")
-    h.open("search", [])
-    h.open("form", [
-        ("class", "inline-form"),
-        ("method", "GET"),
-        ("action", REMOTE_PATH),
-        ("aria-labelledby", "hist-heading"),
-    ])
+    h.open("section", [("class", "card")])
+    h.open("h2", [("class", "card-title")])
+    h.text("Household Log")
+    h.close("h2")
+    h.open("form", [("method", "get"), ("action", REMOTE_PATH), ("class", "row-form")])
     h.void_elem("input", [("type", "hidden"), ("name", "tab"), ("value", "history")])
-    h.void_elem("input", [("type", "hidden"), ("name", "channel"), ("value", ch_str.clone())])
-    h.elem("label", [("for", "hist-search"), ("class", "visually-hidden")], "Search history")
-    h.void_elem("input", [
-        ("id", "hist-search"),
-        ("name", "q"),
-        ("type", "search"),
-        ("value", q.clone()),
-        ("placeholder", "Search history…"),
-        ("autocorrect", "off"),
-        ("autocapitalize", "none"),
-        ("spellcheck", "false"),
-        ("maxlength", "100"),
-    ])
-    h.elem("button", [("type", "submit")], "Find")
+    h.open("div", [("class", "field-group")])
+    h.open("label", [("class", "field-label"), ("for", "hist-q")])
+    h.text("Search")
+    h.close("label")
+    h.void_elem("input", [("id", "hist-q"), ("name", "q"), ("type", "search"), ("value", q), ("placeholder", "Search transcript")])
+    h.close("div")
+    h.open("div", [("class", "field-group")])
+    h.open("label", [("class", "field-label"), ("for", "hist-ch")])
+    h.text("Channel")
+    h.close("label")
+    h.open("select", [("id", "hist-ch"), ("name", "channel")])
+    let chs: [(str, str); 3] = [("all", "All"), ("in_person", "Voice & Intercom"), ("deltachat", "Delta Chat")]
+    for (val, lbl) in chs {
+        if val == ch_raw || (val == "all" && ch_raw != "in_person" && ch_raw != "deltachat") {
+            h.open("option", [("value", val.clone()), ("selected", "")])
+        } else {
+            h.open("option", [("value", val.clone())])
+        }
+        h.text(lbl)
+        h.close("option")
+    }
+    h.close("select")
+    h.close("div")
+    h.open("button", [("type", "submit")])
+    h.text("Filter")
+    h.close("button")
     h.close("form")
-    h.close("search")
-    h.close("section")
 
-    h.open("ul", [("class", "hist-list")])
     if page.items.is_empty() {
-        h.open("li", [])
-        h.elem("p", [("class", "empty")], "No matching messages.")
-        h.close("li")
+        h.open("p", [("class", "empty")])
+        h.text("No matching messages yet.")
+        h.close("p")
     } else {
+        h.open("ul", [("class", "item-list"), ("role", "list")])
         for item in page.items {
-            let ch_lbl = if item.channel == "in_person" {
-                "In person"
-            } else if item.channel == "deltachat" {
-                "Delta Chat"
-            } else {
-                item.channel.clone()
-            }
-            h.open("li", [("class", "hist-item")])
-            h.open("div", [("class", "hist-meta")])
-            h.elem("span", [("class", "hist-speaker")], if item.speaker.is_empty() { "Unknown" } else { item.speaker.clone() })
-            h.elem("span", [], ch_lbl)
+            h.open("li", [("class", "item-row")])
+            h.open("div", [("class", "item-main")])
+            h.open("div", [("class", "item-title")])
+            h.text("${item.speaker} (${item.station_id})")
             h.close("div")
-            h.elem("div", [("class", "hist-text")], item.text)
+            h.open("p", [("class", "item-detail")])
+            h.text(item.text)
+            h.close("p")
+            h.close("div")
+            h.open("span", [("class", "badge")])
+            h.text(item.channel)
+            h.close("span")
             h.close("li")
         }
+        h.close("ul")
     }
-    h.close("ul")
-
-    if page.has_more && page.next_cursor is .Some(next_cur) {
-        let q_part = if q.is_empty() { "" } else { "&q=${percent_encode(q)}" }
-        let more_href = "${REMOTE_PATH}?tab=history&channel=${ch_str}${q_part}&cursor=${percent_encode(next_cur)}"
-        h.elem("a", [("class", "btn-link btn-ghost"), ("href", more_href)], "Load older")
-    }
+    h.close("section")
 }
 
 priv fn render_settings_tab(
     mut h: http.HtmlBuf,
     router: lark_core.Router,
     snap: lark_core.RemoteSnapshot,
-    raw_token: str,
-) needs { std.sys.Fs } {
-    let online = has_online_terminal(snap)
-
-    // 1. Primary user (owner_name)
-    h.open("section", [("class", "card-box")])
-    h.elem("h2", [("id", "owner-heading"), ("class", "card-heading")], "Primary user")
-    h.elem("p", [("class", "row-sub")], "Who usually talks to this companion in person.")
-    h.open("form", [
-        ("class", "inline-form"),
-        ("method", "POST"),
-        ("action", "${REMOTE_PATH}/action"),
-        ("aria-labelledby", "owner-heading"),
-    ])
-    push_hidden_csrf(mut h, raw_token, "owner", "settings")
-    h.elem("label", [("for", "owner-input"), ("class", "visually-hidden")], "Primary user name")
-    h.void_elem("input", [
-        ("id", "owner-input"),
-        ("name", "owner_name"),
-        ("type", "text"),
-        ("autocomplete", "given-name"),
-        ("placeholder", "e.g. Sam"),
-        ("maxlength", "80"),
-        ("value", snap.companion.owner_name.clone()),
-    ])
-    h.elem("button", [("type", "submit")], "Save")
-    h.close("form")
-    h.close("section")
-
-    // 1b. Hands-free follow-up listening toggle
-    h.open("section", [("class", "card-box")])
-    h.elem("h2", [("id", "auto-listen-heading"), ("class", "card-heading")], "Hands-free follow-up")
-    h.elem("p", [("class", "row-sub")], "Briefly listen again after spoken replies without re-tapping (visual-only cue; silent on timeout or goodbye).")
-    h.open("form", [
-        ("class", "stack-form"),
-        ("method", "POST"),
-        ("action", "${REMOTE_PATH}/action"),
-        ("aria-labelledby", "auto-listen-heading"),
-    ])
-    push_hidden_csrf(mut h, raw_token, "auto_listen", "settings")
-    h.open("label", [("class", "checkbox-row"), ("for", "auto-listen-toggle")])
-    let cb_attrs: Vec<(str, str)> = [
-        ("id", "auto-listen-toggle"),
-        ("class", "checkbox-native"),
-        ("type", "checkbox"),
-        ("name", "enabled"),
-        ("value", "true"),
-    ]
-    if snap.companion.auto_listen {
-        cb_attrs.push(("checked", "checked"))
-    }
-    h.void_elem("input", cb_attrs.view_of())
-    h.elem("span", [], "Listen for follow-ups")
+    csrf_token: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    // 1. Household Voice & Weather Location
+    h.open("section", [("class", "card")])
+    h.open("h2", [("class", "card-title")])
+    h.text("Household Instrument")
+    h.close("h2")
+    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "stack-form")])
+    append_hidden_csrf(mut h, csrf_token, "household_save", "settings")
+    h.open("div", [("class", "row-form")])
+    h.open("div", [("class", "field-group")])
+    h.open("label", [("class", "field-label"), ("for", "hh-voice")])
+    h.text("Default Voice")
     h.close("label")
-    h.elem("button", [("type", "submit")], "Save")
+    h.open("select", [("id", "hh-voice"), ("name", "voice")])
+    for v in snap.voices {
+        if v.id == snap.household.voice {
+            h.open("option", [("value", v.id.clone()), ("selected", "")])
+        } else {
+            h.open("option", [("value", v.id.clone())])
+        }
+        h.text(v.name)
+        h.close("option")
+    }
+    h.close("select")
+    h.close("div")
+    h.open("div", [("class", "field-group")])
+    h.open("label", [("class", "field-label"), ("for", "hh-loc")])
+    h.text("Weather Location")
+    h.close("label")
+    h.void_elem("input", [("id", "hh-loc"), ("name", "weather_location"), ("type", "text"), ("maxlength", "120"), ("value", snap.household.weather_location.clone()), ("placeholder", "Perth")])
+    h.close("div")
+    h.open("button", [("type", "submit")])
+    h.text("Update")
+    h.close("button")
+    h.close("div")
     h.close("form")
     h.close("section")
 
-    // 2. Phonon Voice selector
-    h.open("section", [("class", "card-box")])
-    h.elem("h2", [("class", "card-heading")], "Voice")
-    h.elem("p", [("class", "row-sub")], "Tap a Phonon voice to save and preview it on the device.")
-    if !online {
-        h.elem("p", [("class", "row-sub")], "No device is online right now.")
+    // 2. Single Household Delta Chat Bot Pairing
+    h.open("section", [("class", "card")])
+    h.open("h2", [("class", "card-title")])
+    h.text("Delta Chat Household Bot")
+    h.close("h2")
+    if !snap.household.dc_address.is_empty() {
+        h.open("p", [("class", "meta-line")])
+        h.text("Address: ${snap.household.dc_address}")
+        h.close("p")
     }
-    h.open("div", [("class", "voice-grid"), ("role", "group"), ("aria-label", "Voice selection")])
-    for v in snap.voices {
-        let active = v.id == snap.companion.voice
-        h.open("form", [("method", "POST"), ("action", "${REMOTE_PATH}/action")])
-        push_hidden_csrf(mut h, raw_token, "voice", "settings")
-        h.void_elem("input", [("type", "hidden"), ("name", "voice"), ("value", v.id.clone())])
-        let btn_attrs: Vec<(str, str)> = [
-            ("type", "submit"),
-            ("class", "voice-btn"),
-            ("aria-pressed", if active { "true" } else { "false" }),
-        ]
-        if !online { btn_attrs.push(("disabled", "disabled")) }
-        h.open("button", btn_attrs.view_of())
-        h.elem("span", [], v.name)
-        if active {
-            h.elem("span", [("class", "row-sub")], "Active")
-        }
-        h.close("button")
-        h.close("form")
-    }
-    h.close("div")
-    h.close("section")
-
-    // 3. Models config
-    if snap.models is .Some(m) {
-        h.open("section", [("class", "card-box")])
-        h.elem("h2", [("id", "models-heading"), ("class", "card-heading")], "Models")
-        h.elem("p", [("class", "row-sub")], "Format: provider/model or provider/model#variant.")
-        h.open("form", [
-            ("class", "stack-form"),
-            ("method", "POST"),
-            ("action", "${REMOTE_PATH}/action"),
-            ("aria-labelledby", "models-heading"),
-        ])
-        push_hidden_csrf(mut h, raw_token, "models_save", "settings")
-        let fields: [(str, str, str, str); 3] = [
-            ("primary", "model-primary", "Primary model", m.primary.clone()),
-            ("fallback", "model-fallback", "Fallback model", m.fallback.clone()),
-            ("deep", "model-deep", "Deep helper model", m.deep.clone()),
-        ]
-        for (fname, fid, flbl, fval) in fields {
-            h.open("div", [("class", "field-group")])
-            h.elem("label", [("for", fid.clone()), ("class", "field-label")], flbl)
-            h.void_elem("input", [
-                ("id", fid.clone()),
-                ("name", fname.clone()),
-                ("type", "text"),
-                ("value", fval.clone()),
-                ("autocomplete", "off"),
-                ("autocorrect", "off"),
-                ("autocapitalize", "none"),
-                ("spellcheck", "false"),
-                ("maxlength", "160"),
-            ])
+    match (try router.dc_pairing_qr()) {
+        .Ok(qr) => {
+            h.open("p", [("class", "meta-line")])
+            h.text("Paste or open this SecureJoin invite link in Delta Chat to pair:")
+            h.close("p")
+            h.open("div", [("class", "qr-box")])
+            h.open("code", [])
+            h.text(qr)
+            h.close("code")
             h.close("div")
         }
-        h.elem("button", [("type", "submit")], "Save models")
+        .Err(_) => {
+            h.open("p", [("class", "meta-line")])
+            h.text("Delta Chat bot is initializing or disabled.")
+            h.close("p")
+        }
+    }
+    h.close("section")
+
+    // 3. LLM Model Roles
+    if snap.models is .Some(ms) {
+        h.open("section", [("class", "card")])
+        h.open("h2", [("class", "card-title")])
+        h.text("Model Roles")
+        h.close("h2")
+        h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "stack-form")])
+        append_hidden_csrf(mut h, csrf_token, "models_save", "settings")
+        h.open("div", [("class", "field-group")])
+        h.open("label", [("class", "field-label"), ("for", "mod-primary")])
+        h.text("Primary")
+        h.close("label")
+        h.void_elem("input", [("id", "mod-primary"), ("name", "primary"), ("type", "text"), ("value", ms.primary.clone())])
+        h.close("div")
+        h.open("div", [("class", "field-group")])
+        h.open("label", [("class", "field-label"), ("for", "mod-fallback")])
+        h.text("Fallback")
+        h.close("label")
+        h.void_elem("input", [("id", "mod-fallback"), ("name", "fallback"), ("type", "text"), ("value", ms.fallback.clone())])
+        h.close("div")
+        h.open("div", [("class", "field-group")])
+        h.open("label", [("class", "field-label"), ("for", "mod-deep")])
+        h.text("Deep")
+        h.close("label")
+        h.void_elem("input", [("id", "mod-deep"), ("name", "deep"), ("type", "text"), ("value", ms.deep.clone())])
+        h.close("div")
+        h.open("div", [("class", "btn-row")])
+        h.open("button", [("type", "submit")])
+        h.text("Save Models")
+        h.close("button")
+        h.close("div")
         h.close("form")
-        h.open("details", [("class", "confirm-box")])
-        h.elem("summary", [], "Reset defaults")
-        h.open("form", [("method", "POST"), ("action", "${REMOTE_PATH}/action")])
-        push_hidden_csrf(mut h, raw_token, "models_reset", "settings")
-        h.elem("button", [("type", "submit"), ("class", "btn-danger")], "Confirm reset")
+        h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action")])
+        append_hidden_csrf(mut h, csrf_token, "models_reset", "settings")
+        h.open("button", [("type", "submit"), ("class", "btn-ghost")])
+        h.text("Reset Defaults")
+        h.close("button")
         h.close("form")
-        h.close("details")
         h.close("section")
     }
 
-    // 4. Diagnostics captures
-    let captures = router.capture_list(snap.companion.id)
-    h.open("section", [("class", "card-box")])
-    h.elem("h2", [("class", "card-heading")], "Diagnostics")
-    h.elem("p", [("class", "row-sub")], "Room audio stays on this server and is transcribed locally with Hex STT — nothing leaves your home network.")
-    if captures.is_empty() {
-        h.elem("p", [("class", "empty")], "No captures yet.")
-    } else {
-        for c in captures {
-            let meta = join_non_empty([
-                if c.seconds > 0u64 { "${c.seconds} s" } else { "" },
-                fmt_bytes(c.size),
-            ], " · ")
-            let wav_src = "${REMOTE_PATH}/api/captures/${percent_encode(c.name)}.wav"
-            h.open("article", [("class", "capture-row")])
-            h.open("div", [("class", "row-info")])
-            h.elem("div", [("class", "row-title")], c.name)
-            h.elem("div", [("class", "row-sub")], meta)
-            h.close("div")
-            h.open("audio", [("controls", "controls"), ("preload", "none"), ("src", wav_src), ("aria-label", "Recording ${c.name}")])
-            h.close("audio")
-            h.open("div", [("class", "btn-row")])
-            h.open("details", [("class", "confirm-box")])
-            h.elem("summary", [], "Delete")
-            h.open("form", [("method", "POST"), ("action", "${REMOTE_PATH}/action")])
-            push_hidden_csrf(mut h, raw_token, "capture_delete", "settings")
-            h.void_elem("input", [("type", "hidden"), ("name", "name"), ("value", c.name.clone())])
-            h.elem("button", [("type", "submit"), ("class", "btn-danger")], "Confirm delete")
-            h.close("form")
-            h.close("details")
-            h.close("div")
-            if c.transcript is .Some(tr) && !tr.trim().is_empty() {
-                h.open("details", [("class", "capture-transcript")])
-                h.elem("summary", [], "Transcript")
-                h.elem("p", [], tr.trim())
-                h.close("details")
-            }
-            h.close("article")
-        }
-    }
-    h.close("section")
-
-    // 5. Revoke link
-    h.open("section", [("class", "card-box")])
-    h.elem("h2", [("class", "card-heading")], "This link")
-    h.elem("p", [("class", "row-sub")], "Ask the companion for /remote again to get a fresh link.")
-    h.open("details", [("class", "confirm-box")])
-    h.elem("summary", [], "Forget this link")
-    h.open("form", [("method", "POST"), ("action", "${REMOTE_PATH}/action")])
-    push_hidden_csrf(mut h, raw_token, "revoke", "settings")
-    h.elem("button", [("type", "submit"), ("class", "btn-danger")], "Confirm forget")
+    // 4. Revoke Link
+    h.open("section", [("class", "card")])
+    h.open("h2", [("class", "card-title")])
+    h.text("Remote Access")
+    h.close("h2")
+    h.open("p", [("class", "meta-line")])
+    h.text("Revoking turns off this remote link immediately. Request a fresh link anytime with /remote in Delta Chat.")
+    h.close("p")
+    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action")])
+    append_hidden_csrf(mut h, csrf_token, "revoke", "settings")
+    h.open("button", [("type", "submit"), ("class", "btn-danger")])
+    h.text("Revoke Remote Link")
+    h.close("button")
     h.close("form")
-    h.close("details")
     h.close("section")
 }
 
-// ---- Top-level HTML page renderer -------------------------------------------
-
-/// Renders the complete mobile `/remote` HTML document safely via `http.HtmlBuf`.
+/// Renders the pure-Blood Braun/TE `/remote` control page for the household.
 pub fn render_remote_page(
     router: lark_core.Router,
     scope: lark_core.RemoteTokenScope,
     req: HttpRequest,
     raw_token: str,
-) -> http.SafeHtml needs { std.sys.Fs, std.sys.Clock } {
-    let snap = build_remote_snapshot(router, scope.companion_id)
-    let tab_raw = req.query_param("tab") ?? "status"
-    let tab = if tab_raw == "memories" || tab_raw == "history" || tab_raw == "settings" {
-        tab_raw
+) -> http.SafeHtml needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let snap = build_remote_snapshot(router)
+    let tab_raw = (req.query_param("tab") ?? "status").trim()
+    let active_tab = if tab_raw == "notes" || tab_raw == "memories" {
+        "notes"
+    } else if tab_raw == "history" {
+        "history"
+    } else if tab_raw == "settings" {
+        "settings"
     } else {
         "status"
     }
-    let name = if snap.companion.name.trim().is_empty() {
-        "Lark"
+    let page_title = if active_tab == "notes" {
+        "Notes | Lark Household"
+    } else if active_tab == "history" {
+        "Log | Lark Household"
+    } else if active_tab == "settings" {
+        "System | Lark Household"
     } else {
-        snap.companion.name.clone()
+        "Stations | Lark Household"
     }
-    let enc_tok = percent_encode(raw_token)
-    let live = if snap.companion.live_state.is_empty() {
-        if has_online_terminal(snap) { "idle" } else { "offline" }
-    } else {
-        snap.companion.live_state.clone()
+    let flash_tone = (req.query_param("flash") ?? "").trim()
+    let flash_msg = (req.query_param("msg") ?? "").trim()
+
+    let online_cnt: u64 = 0u64
+    for s in snap.stations {
+        if s.online { online_cnt += 1u64 }
     }
 
-    let h = http.HtmlBuf.with_capacity(8192u64)
-    h.raw("<!doctype html>\n")
+    let h = http.HtmlBuf.new()
+    h.raw("<!DOCTYPE html>")
     h.open("html", [("lang", "en")])
     h.open("head", [])
     h.void_elem("meta", [("charset", "utf-8")])
-    h.void_elem("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1")])
+    h.void_elem("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1, viewport-fit=cover")])
     h.void_elem("meta", [("name", "color-scheme"), ("content", "light dark")])
-    h.elem("title", [], name)
-    h.void_elem("meta", [("name", "theme-color"), ("content", "#6f5bd3")])
-    h.void_elem("link", [
-        ("rel", "manifest"),
-        ("href", "${REMOTE_PATH}/pwa/manifest.webmanifest?token=${enc_tok}"),
-        ("crossorigin", "use-credentials"),
-    ])
-    h.void_elem("link", [("rel", "icon"), ("type", "image/png"), ("href", "${REMOTE_PATH}/pwa/icon-192.png?token=${enc_tok}")])
-    h.void_elem("link", [("rel", "apple-touch-icon"), ("href", "${REMOTE_PATH}/pwa/icon-192.png?token=${enc_tok}")])
+    h.void_elem("meta", [("name", "theme-color"), ("content", "#0E0F12")])
+    h.open("title", [])
+    h.text(page_title)
+    h.close("title")
+    h.void_elem("link", [("rel", "manifest"), ("href", "${REMOTE_PATH}/pwa/manifest.webmanifest")])
+    h.void_elem("link", [("rel", "icon"), ("type", "image/svg+xml"), ("href", "${REMOTE_PATH}/pwa/icon.svg")])
     h.void_elem("link", [("rel", "stylesheet"), ("href", "${REMOTE_PATH}/page.css")])
     h.close("head")
-
     h.open("body", [])
     h.open("div", [("class", "shell")])
 
-    // Header hero
-    h.open("header", [("class", "hero")])
-    if snap.companion.portrait_url is .Some(_) {
-        h.void_elem("img", [
-            ("class", "portrait"),
-            ("src", "${REMOTE_PATH}/api/portrait"),
-            ("alt", "${name} portrait"),
-        ])
-    } else {
-        h.elem("div", [("class", "portrait-placeholder"), ("aria-hidden", "true")], "")
-    }
-    h.open("div", [("class", "hero-meta")])
-    h.open("div", [("class", "hero-top")])
-    h.elem("h1", [("id", "comp-name")], name)
-    render_state_pill(mut h, .Some("live-state"), live)
+    // Header landmark with skip link
+    h.open("header", [("class", "top-header")])
+    h.open("a", [("href", "#main-heading"), ("class", "skip-link visually-hidden")])
+    h.text("Skip to content")
+    h.close("a")
+    h.open("div", [("class", "brand-mark")])
+    let any_on = if online_cnt > 0u64 { "true" } else { "false" }
+    h.open("span", [("class", "led-dot"), ("data-online", any_on), ("aria-hidden", "true")])
+    h.close("span")
+    h.open("h1", [("id", "main-heading"), ("tabindex", "-1")])
+    h.text("Lark Household")
+    h.close("h1")
     h.close("div")
-    if !snap.companion.owner_name.trim().is_empty() {
-        h.elem("p", [("class", "owner-subtitle")], "${snap.companion.owner_name.trim()}'s companion")
+    let wx_label = match snap.household.weather {
+        .Some(wx) => "${wx.to_display_line()} · ${wx.location}",
+        .None => snap.household.weather_location.clone(),
     }
-    let form_desc = if snap.companion.form.trim().is_empty() {
-        "Lark companion"
-    } else {
-        snap.companion.form.clone()
-    }
-    h.elem("p", [], form_desc)
-    h.close("div")
+    h.open("span", [("class", "weather-chip")])
+    h.text(wx_label)
+    h.close("span")
     h.close("header")
 
-    // Flash banner (PRG feedback)
-    if req.query_param("msg") is .Some(msg) && !msg.trim().is_empty() {
-        let tone_raw = req.query_param("flash") ?? "info"
-        let tone = if tone_raw == "ok" || tone_raw == "error" { tone_raw } else { "info" }
-        h.elem("div", [
-            ("class", "status-banner"),
-            ("data-tone", tone),
-            ("role", "status"),
-            ("aria-live", "polite"),
-        ], msg.trim())
-    }
-
-    // Navigation tabs
-    h.open("nav", [("class", "tabs-bar"), ("aria-label", "Remote sections")])
+    // Primary navigation landmark
+    h.open("nav", [("class", "tabs-bar"), ("aria-label", "Primary")])
     let tabs: [(str, str); 4] = [
-        ("status", "Status"),
-        ("memories", "Memories"),
-        ("history", "History"),
-        ("settings", "Settings"),
+        ("status", "Stations"),
+        ("notes", "Notes"),
+        ("history", "Log"),
+        ("settings", "System"),
     ]
-    for (tid, tlbl) in tabs {
-        let attrs: Vec<(str, str)> = [("class", "tab-link"), ("href", "${REMOTE_PATH}?tab=${tid}")]
-        if tab == tid { attrs.push(("aria-current", "page")) }
-        h.elem("a", attrs.view_of(), tlbl)
+    for (tid, tlabel) in tabs {
+        if tid == active_tab {
+            h.open("a", [("class", "tab-link"), ("href", "${REMOTE_PATH}?tab=${tid}"), ("aria-current", "page")])
+        } else {
+            h.open("a", [("class", "tab-link"), ("href", "${REMOTE_PATH}?tab=${tid}")])
+        }
+        h.text(tlabel)
+        h.close("a")
     }
     h.close("nav")
 
-    // Active tab panel
-    h.open("main", [("class", "panel-list")])
-    if tab == "memories" {
-        render_memories_tab(mut h, snap, req, raw_token)
-    } else if tab == "history" {
+    // Main landmark
+    h.open("main", [])
+    if !flash_msg.is_empty() {
+        let tone = if flash_tone == "error" { "error" } else { "ok" }
+        let live_role = if tone == "error" { "alert" } else { "status" }
+        h.open("div", [("class", "status-banner"), ("data-tone", tone), ("role", live_role)])
+        h.text(flash_msg)
+        h.close("div")
+    }
+
+    if active_tab == "notes" {
+        render_notes_tab(mut h, snap, raw_token)
+    } else if active_tab == "history" {
         render_history_tab(mut h, router, scope, req)
-    } else if tab == "settings" {
+    } else if active_tab == "settings" {
         render_settings_tab(mut h, router, snap, raw_token)
     } else {
-        render_status_tab(mut h, snap, raw_token)
+        render_stations_tab(mut h, snap, raw_token)
     }
     h.close("main")
-    h.close("div")
 
-    h.raw("<script src=\"/remote/live.js\" defer></script>")
+    // Footer landmark
+    h.open("footer", [("class", "site-footer")])
+    h.open("span", [])
+    h.text("${online_cnt}/${snap.stations.len()} stations online")
+    h.close("span")
+    h.open("span", [])
+    h.text("Signed in as ${scope.contact_name}")
+    h.close("span")
+    h.close("footer")
+
+    h.close("div")
+    h.open("script", [("src", "${REMOTE_PATH}/live.js"), ("defer", "")])
+    h.close("script")
     h.close("body")
     h.close("html")
     h.finish()
 }
 
-/// Renders a clean confirmation page after revoking the remote link.
+/// Renders the confirmation page after revoking a remote link.
 pub fn render_revoked_page() -> http.SafeHtml {
-    let h = http.HtmlBuf.with_capacity(1024u64)
-    h.raw("<!doctype html>\n")
+    let h = http.HtmlBuf.new()
+    h.raw("<!DOCTYPE html>")
     h.open("html", [("lang", "en")])
     h.open("head", [])
     h.void_elem("meta", [("charset", "utf-8")])
-    h.void_elem("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1")])
+    h.void_elem("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1, viewport-fit=cover")])
     h.void_elem("meta", [("name", "color-scheme"), ("content", "light dark")])
-    h.elem("title", [], "Remote controls off")
+    h.open("title", [])
+    h.text("Remote Revoked | Lark Household")
+    h.close("title")
     h.void_elem("link", [("rel", "stylesheet"), ("href", "${REMOTE_PATH}/page.css")])
     h.close("head")
     h.open("body", [])
     h.open("main", [("class", "shell")])
-    h.open("section", [("class", "card-box")])
-    h.elem("h1", [("class", "card-heading")], "Remote controls off")
-    h.elem("p", [("class", "row-sub")], "This link has been forgotten. Ask your companion for /remote again whenever you want a fresh link.")
+    h.open("section", [("class", "card")])
+    h.open("h1", [("class", "card-title")])
+    h.text("Remote Controls Off")
+    h.close("h1")
+    h.open("p", [("class", "meta-line")])
+    h.text("This remote link has been revoked. Send /remote in Delta Chat to issue a new link.")
+    h.close("p")
     h.close("section")
     h.close("main")
     h.close("body")
@@ -1438,7 +1186,13 @@ priv fn is_form_urlencoded(raw: str) -> bool {
 }
 
 priv fn prg_redirect(tab: str, tone: str, msg: str) -> HttpResponse {
-    let safe_tab = if tab == "memories" || tab == "history" || tab == "settings" { tab } else { "status" }
+    let safe_tab = if tab == "notes" || tab == "memories" {
+        "notes"
+    } else if tab == "history" || tab == "settings" {
+        tab
+    } else {
+        "status"
+    }
     let loc = "${REMOTE_PATH}?tab=${safe_tab}&flash=${tone}&msg=${percent_encode(msg)}"
     HttpResponse.empty(303u16, [
         HttpHeader { name: "Location", value: loc },
@@ -1453,9 +1207,8 @@ pub fn handle_remote_form_action(
     router: lark_core.Router,
     req: HttpRequest,
 ) -> HttpResponse
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
     fails { HttpError } {
-    // 1. Fetch Metadata resource isolation BEFORE auth/state checks.
     if req.header("sec-fetch-site") is .Some(site_raw) {
         let site = std.text.ascii_lower_str(site_raw.trim())
         if !site.is_empty() && site != "same-origin" && site != "none" {
@@ -1478,8 +1231,6 @@ pub fn handle_remote_form_action(
     }
     let fields = parse_query_params(body_str)
 
-    // 2. Anti-CSRF token verification: token MUST be in POST form body (cookie alone is rejected)
-    //    and if the session cookie is present it must match in constant time.
     let csrf_tok = form_field(fields.view_of(), "csrf_token")
     if csrf_tok.is_empty() {
         fail http_error(401u16, "Unauthorized")
@@ -1492,7 +1243,6 @@ pub fn handle_remote_form_action(
     let .Some(scope) = router.remote_verify_token(csrf_tok) else {
         fail http_error(401u16, "Unauthorized")
     }
-    let cid = scope.companion_id
     let action = form_field(fields.view_of(), "action")
     let tab = form_field(fields.view_of(), "tab")
 
@@ -1500,18 +1250,18 @@ pub fn handle_remote_form_action(
         let text = form_field(fields.view_of(), "text").trim()
         if text.is_empty() { return prg_redirect(tab, "error", "Enter a message to send.") }
         let to_raw = form_field(fields.view_of(), "to").trim()
-        let to = if to_raw.is_empty() { cid.clone() } else { to_raw }
+        let to = if to_raw.is_empty() { "all" } else { to_raw }
         let from_lbl = if scope.contact_name.trim().is_empty() { "Remote" } else { scope.contact_name.trim() }
         let res = router.deliver_intercom(lark_core.IntercomRequest {
             from_label: from_lbl,
-            from_companion_id: .None,
+            from_station_id: .None,
             target: to.clone(),
             message: text,
         })
-        if !res.matched { return prg_redirect(tab, "error", "Target companion not found.") }
+        if !res.matched { return prg_redirect(tab, "error", "Target station not found.") }
         if res.count == 0u64 {
             let err_msg = if std.text.ascii_lower_str(to) == "all" {
-                "No devices are online."
+                "No stations are online."
             } else {
                 "${res.target_label} is offline."
             }
@@ -1528,12 +1278,7 @@ pub fn handle_remote_form_action(
 
     if action == "volume" {
         let terminal = form_field(fields.view_of(), "terminal").trim()
-        let snap = router.snapshot(cid)
-        let owned = false
-        for t in snap.terminals {
-            if t.id == terminal { owned = true }
-        }
-        if !owned { fail http_error(403u16, "Terminal out of scope") }
+        if terminal.is_empty() { return prg_redirect(tab, "error", "Missing terminal ID.") }
         let vol_raw = form_field(fields.view_of(), "volume").trim()
         let vol_opt: Option<i64> = try {
             .Some(std.num.parse_i64(vol_raw)?)
@@ -1543,8 +1288,61 @@ pub fn handle_remote_form_action(
         }
         let .Some(vol) = vol_opt else { return prg_redirect(tab, "error", "Invalid volume value.") }
         router.set_volume(terminal, vol)
-        let _ = router.notify()
         return prg_redirect(tab, "ok", "Volume updated.")
+    }
+
+    if action == "station_save" {
+        let sid_raw = form_field(fields.view_of(), "station_id").trim()
+        let sid = match (try validate_station_id(sid_raw)) {
+            .Ok(v) => v,
+            .Err(_) => return prg_redirect(tab, "error", "Invalid station ID."),
+        }
+        let name = form_field(fields.view_of(), "name").trim()
+        let owner_name = form_field(fields.view_of(), "owner_name").trim()
+        let auto_listen = form_field(fields.view_of(), "auto_listen") == "true"
+        let patch = lark_db.StationPatch {
+            name: if name.is_empty() { .None } else { .Some(name) },
+            owner_name: .Some(owner_name),
+            auto_listen: .Some(auto_listen),
+        }
+        match (try router.patch_station(sid, patch)) {
+            .Ok(.Some(_)) => return prg_redirect(tab, "ok", "Station saved."),
+            .Ok(.None) => return prg_redirect(tab, "error", "Station not found."),
+            .Err(e) => return prg_redirect(tab, "error", map_db_error(e).message),
+        }
+    }
+
+    if action == "household_save" {
+        let voice = form_field(fields.view_of(), "voice").trim()
+        let loc = form_field(fields.view_of(), "weather_location").trim()
+        if !voice.is_empty() {
+            if (try router.set_household_voice(voice)) is .Err(e) {
+                return prg_redirect("settings", "error", map_core_error(e).message)
+            }
+        }
+        if !loc.is_empty() {
+            let eff_loc = loc.clone()
+            let eff_lat: Option<str> = .None
+            let eff_lon: Option<str> = .None
+            if lark_core.geocode_weather_location(loc) is .Some((gn, glat, glon)) {
+                if !gn.is_empty() { eff_loc = gn }
+                eff_lat = .Some(glat)
+                eff_lon = .Some(glon)
+            }
+            match (try router.patch_household_settings(lark_db.HouseholdPatch {
+                weather_location: .Some(eff_loc),
+                weather_lat: eff_lat,
+                weather_lon: eff_lon,
+            })) {
+                .Ok(hh) => {
+                    if lark_core.fetch_open_meteo_current(hh.weather_location, hh.weather_lat, hh.weather_lon) is .Some(wx) {
+                        router.set_weather(.Some(wx))
+                    }
+                }
+                .Err(e) => return prg_redirect("settings", "error", map_db_error(e).message),
+            }
+        }
+        return prg_redirect("settings", "ok", "Household settings updated.")
     }
 
     if action == "timer_add" {
@@ -1563,11 +1361,8 @@ pub fn handle_remote_form_action(
             in_seconds: .Some(mins * 60.0),
             label: if label_raw.is_empty() { .None } else { .Some(label_raw) },
         }
-        match (try router.timer_set(lark_core.SetTimerInput { companion_id: cid.clone(), edit })) {
-            .Ok(_) => {
-                let _ = router.notify()
-                return prg_redirect(tab, "ok", "Timer set.")
-            }
+        match (try router.timer_set(lark_core.SetTimerInput { station_id: lark_db.HOUSEHOLD_SCOPE, edit })) {
+            .Ok(_) => return prg_redirect(tab, "ok", "Timer set."),
             .Err(e) => return prg_redirect(tab, "error", e.msg),
         }
     }
@@ -1575,33 +1370,21 @@ pub fn handle_remote_form_action(
     if action == "timer_cancel" {
         let tid = form_field(fields.view_of(), "timer_id").trim()
         if tid.is_empty() { return prg_redirect(tab, "error", "Missing timer ID.") }
-        match (try router.timer_cancel(cid, .Some(tid), false)) {
-            .Ok(_) => {
-                let _ = router.notify()
-                return prg_redirect(tab, "ok", "Timer cancelled.")
-            }
+        match (try router.timer_cancel(lark_db.HOUSEHOLD_SCOPE, .Some(tid), false)) {
+            .Ok(_) => return prg_redirect(tab, "ok", "Timer cancelled."),
             .Err(e) => return prg_redirect(tab, "error", e.msg),
         }
     }
 
     if action == "memory_save" {
-        let raw_scope = form_field(fields.view_of(), "scope").trim()
-        let default_scope = "companion:${cid}"
-        let resolved_scope = normalize_memory_scope(
-            if raw_scope.is_empty() { default_scope.clone() } else { raw_scope },
-            cid,
-        )
-        if resolved_scope != "shared" && resolved_scope != default_scope {
-            fail http_error(403u16, "Memory scope out of bounds")
-        }
         let key = form_field(fields.view_of(), "key").trim()
         let val_raw = form_field(fields.view_of(), "value").trim()
         if key.is_empty() || val_raw.is_empty() {
-            return prg_redirect("memories", "error", "Enter both a key and a value.")
+            return prg_redirect("notes", "error", "Enter both a key and a value.")
         }
         let val_json = parse_memory_form_value(val_raw)
         if val_json.len() > MEMORY_MAX_BYTES {
-            return prg_redirect("memories", "error", "Memory value is too large.")
+            return prg_redirect("notes", "error", "Note value is too large.")
         }
         let updated_by = if scope.contact_name.trim().is_empty() {
             scope.contact.clone()
@@ -1609,72 +1392,26 @@ pub fn handle_remote_form_action(
             scope.contact_name.trim()
         }
         match (try router.put_memory(lark_db.MemoryPut {
-            scope: resolved_scope,
+            scope: "shared",
             key,
             value_json: val_json,
             expected_version: .None,
             updated_by,
         })) {
-            .Ok(_) => {
-                let _ = router.notify()
-                return prg_redirect("memories", "ok", "Memory saved.")
-            }
-            .Err(e) => return prg_redirect("memories", "error", map_db_error(e).message),
+            .Ok(_) => return prg_redirect("notes", "ok", "Note saved."),
+            .Err(e) => return prg_redirect("notes", "error", map_db_error(e).message),
         }
     }
 
     if action == "memory_delete" {
         let raw_scope = form_field(fields.view_of(), "scope").trim()
         let key = form_field(fields.view_of(), "key").trim()
-        let default_scope = "companion:${cid}"
-        let resolved_scope = normalize_memory_scope(raw_scope, cid)
-        if resolved_scope != "shared" && resolved_scope != default_scope {
-            fail http_error(403u16, "Memory scope out of bounds")
-        }
-        if key.is_empty() { return prg_redirect("memories", "error", "Key is required.") }
+        let resolved_scope = normalize_memory_scope(raw_scope, "")
+        if key.is_empty() { return prg_redirect("notes", "error", "Key is required.") }
         match (try router.delete_memory(resolved_scope, key)) {
-            .Ok(_) => {
-                let _ = router.notify()
-                return prg_redirect("memories", "ok", "Memory deleted.")
-            }
-            .Err(e) => return prg_redirect("memories", "error", map_db_error(e).message),
+            .Ok(_) => return prg_redirect("notes", "ok", "Note deleted."),
+            .Err(e) => return prg_redirect("notes", "error", map_db_error(e).message),
         }
-    }
-
-    if action == "owner" {
-        let owner_name = form_field(fields.view_of(), "owner_name").trim()
-        match (try router.patch_companion(cid, lark_db.CompanionPatch { owner_name: .Some(owner_name.clone()) })) {
-            .Ok(.Some(_)) => {
-                router.refresh_companion(cid)
-                let _ = router.notify()
-                let msg = if owner_name.is_empty() {
-                    "Owner name cleared."
-                } else {
-                    "Primary user set to ${owner_name}."
-                }
-                return prg_redirect("settings", "ok", msg)
-            }
-            .Ok(.None) => return prg_redirect("settings", "error", "Companion not found."),
-            .Err(e) => return prg_redirect("settings", "error", map_db_error(e).message),
-        }
-    }
-
-    if action == "voice" {
-        let voice = form_field(fields.view_of(), "voice").trim()
-        match (try router.set_voice(cid, voice, true)) {
-            .Ok(_) => {
-                let _ = router.notify()
-                return prg_redirect("settings", "ok", "Voice updated.")
-            }
-            .Err(e) => return prg_redirect("settings", "error", map_core_error(e).message),
-        }
-    }
-
-    if action == "auto_listen" {
-        let enabled = form_field(fields.view_of(), "enabled") == "true"
-        let _ = router.set_auto_listen(cid, enabled)
-        let msg = if enabled { "Hands-free follow-up enabled." } else { "Hands-free follow-up disabled." }
-        return prg_redirect("settings", "ok", msg)
     }
 
     if action == "models_save" {
@@ -1691,41 +1428,23 @@ pub fn handle_remote_form_action(
             return prg_redirect("settings", "error", "Enter at least one model spec.")
         }
         match (try router.set_models(patch)) {
-            .Ok(_) => {
-                let _ = router.notify()
-                return prg_redirect("settings", "ok", "Models updated.")
-            }
+            .Ok(_) => return prg_redirect("settings", "ok", "Models updated."),
             .Err(e) => return prg_redirect("settings", "error", map_llm_error(e).message),
         }
     }
 
     if action == "models_reset" {
         match (try router.set_models(lark_llm.ModelPatch { reset: true })) {
-            .Ok(_) => {
-                let _ = router.notify()
-                return prg_redirect("settings", "ok", "Models reset to defaults.")
-            }
+            .Ok(_) => return prg_redirect("settings", "ok", "Models reset to defaults."),
             .Err(e) => return prg_redirect("settings", "error", map_llm_error(e).message),
         }
     }
 
-    if action == "capture_delete" {
-        let cap_name = form_field(fields.view_of(), "name").trim()
-        match (try router.capture_remove(cid, cap_name)) {
-            .Ok(_) => {
-                let _ = router.notify()
-                return prg_redirect("settings", "ok", "Capture deleted.")
-            }
-            .Err(e) => return prg_redirect("settings", "error", map_capture_error(e).message),
-        }
-    }
-
     if action == "revoke" {
-        let _ = match (try router.remote_revoke(cid, scope.contact)) {
+        let _ = match (try router.remote_revoke(scope.contact)) {
             .Ok(n) => n,
             .Err(e) => fail map_remote_error(e),
         }
-        let _ = router.notify()
         let html = render_revoked_page().into_str()
         let hdrs = remote_html_headers([
             HttpHeader { name: "Set-Cookie", value: remote_cookie_header(req, "", .Some(0u64)) },

@@ -7,9 +7,6 @@ pub const NOT_CAUGHT_LINE: str = "I didn't catch that."
 /// Default panel backlight brightness percentage when a terminal connects.
 pub const DEFAULT_BRIGHTNESS: u8 = 85u8
 
-/// HTTP endpoint serving the token-scoped companion portrait PNG.
-pub const PORTRAIT_PATH: str = "/remote/api/portrait"
-
 /// HTTP path prefix for the scoped mobile remote web UI.
 pub const REMOTE_PATH: str = "/remote"
 
@@ -147,6 +144,48 @@ pub fn format_local_time(
     let mi = pad2_u64(dt.time.minute.to_u64())
     let ss = pad2_u64(dt.time.second.to_u64())
     "${yyyy}-${mm}-${dd}T${hh}:${mi}:${ss}"
+}
+
+/// Formats an epoch millisecond timestamp as local 24h clock `HH:MM` (e.g. `"23:25"`).
+pub fn format_clock_hhmm(
+    epoch_ms: i64,
+    tz_offset_secs: Option<i32> = .None,
+    tz_name: Option<str> = .None,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: epoch_ms * 1_000_000i64 }
+    let (tz, _) = resolve_local_timezone(ts, tz_offset_secs, tz_name)
+    let dt = tz.date_time_at(ts)
+    let hh = pad2_u64(dt.time.hour.to_u64())
+    let mi = pad2_u64(dt.time.minute.to_u64())
+    "${hh}:${mi}"
+}
+
+/// Formats an epoch millisecond timestamp as terse Braun date `"TUE 23 DEC"`.
+pub fn format_short_date(
+    epoch_ms: i64,
+    tz_offset_secs: Option<i32> = .None,
+    tz_name: Option<str> = .None,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: epoch_ms * 1_000_000i64 }
+    let (tz, _) = resolve_local_timezone(ts, tz_offset_secs, tz_name)
+    let dt = tz.date_time_at(ts)
+    let wd = std.text.upper(std.time.weekday_short(std.time.weekday(dt.date)))
+    let mon = std.text.upper(std.time.month_short(dt.date.month))
+    let day = dt.date.day.to_u64()
+    "${wd} ${day} ${mon}"
+}
+
+/// Formats a remaining millisecond duration as digital countdown `"MM:SS"` or `"H:MM:SS"`.
+pub fn format_timer_mmss(ms: i64) -> str {
+    let secs = if ms <= 0i64 { 0u64 } else { ((ms + 999i64) / 1000i64).to_u64() }
+    let h = secs / 3600u64
+    let m = (secs % 3600u64) / 60u64
+    let s = secs % 60u64
+    if h > 0u64 {
+        "${h}:${pad2_u64(m)}:${pad2_u64(s)}"
+    } else {
+        "${pad2_u64(m)}:${pad2_u64(s)}"
+    }
 }
 
 /// Formats a remaining millisecond duration as compact `Ns`, `Nm`, `Nh`, or `Nh Mm`.

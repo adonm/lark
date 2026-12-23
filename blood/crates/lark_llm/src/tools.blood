@@ -34,16 +34,6 @@ pub struct DisplayCard {
     pub progress: Option<i64> = .None,
 }
 
-/// 24x24 pixel-art canvas payload for `display` (`action: "canvas"`).
-@derive(std.Eq, std.Show)
-pub struct DisplayCanvas {
-    pub grid: Vec<str>,
-    pub title: Option<str> = .None,
-    pub caption: Option<str> = .None,
-    pub accent: Option<str> = .None,
-    pub palette: Vec<(str, str)> = [],
-}
-
 /// Status LED command payload for `led`.
 @derive(std.Eq, std.Show, std.Json)
 pub struct LedCommand {
@@ -52,16 +42,6 @@ pub struct LedCommand {
     pub g: Option<i64> = .None,
     pub b: Option<i64> = .None,
     pub period_ms: Option<i64> = .None,
-}
-
-/// Async portrait generation specification for `patch.companion.portrait`.
-@derive(std.Eq, std.Show, std.Json)
-pub struct PortraitSpec {
-    pub prompt: str,
-    pub form: Option<str> = .None,
-    pub recolor: Option<str> = .None,
-    pub edit: Option<bool> = .None,
-    pub style: Option<str> = .None,
 }
 
 /// Timer create/update payload for `patch.timer`.
@@ -89,119 +69,117 @@ pub struct HardwareInfo {
 @derive(std.Eq, std.Show)
 pub struct ToolContext {
     pub session_id: str,
-    pub companion_id: Option<str> = .None,
+    pub station_id: Option<str> = .None,
     pub now_ms: Option<i64> = .None,
     pub tz_offset_secs: Option<i32> = .None,
     pub tz_name: Option<str> = .None,
 }
 
 /// Host callback service wired by `lark_core` (or tests) to handle hardware, timer,
-/// speech, portrait, and change-notification side effects from the 7 native Lark tools.
+/// speech, phase indicator, and change-notification side effects from the 7 native Lark tools.
 pub service ToolHost default ToolHost.Unwired {
     fn on_emit(event: EmitEvent) fails { LlmError };
-    fn audio_metronome(companion_id: str, bpm: i64, beats: i64, duration_s: i64) -> str fails { LlmError };
-    fn audio_tune(companion_id: str, tempo: i64, style: str, notes: [TuneNote], title: Option<str>) -> str fails { LlmError };
-    fn audio_ambient(companion_id: str, kind: str, duration_s: i64, sleep_dim: bool) -> str fails { LlmError };
-    fn audio_stop(companion_id: str) -> str fails { LlmError };
-    fn display_card(companion_id: str, card: DisplayCard, duration_s: f64) -> str fails { LlmError };
-    fn display_canvas(companion_id: str, canvas: DisplayCanvas, duration_s: f64) -> str fails { LlmError };
-    fn display_brightness(companion_id: str, level: i64) -> str fails { LlmError };
-    fn display_clear(companion_id: str) -> str fails { LlmError };
-    fn led_set(companion_id: str, cmd: LedCommand, duration_s: Option<f64>) -> str fails { LlmError };
-    fn timer_list(companion_id: str) -> Option<str> fails { LlmError };
-    fn timer_set(companion_id: str, edit: TimerEdit) -> str fails { LlmError };
-    fn timer_update(id: str, companion_id: str, edit: TimerEdit) -> str fails { LlmError };
-    fn timer_cancel(companion_id: str, id: Option<str>, all: bool) -> Vec<str> fails { LlmError };
-    fn terminal_for_companion(companion_id: str) -> Option<str>;
+    fn on_tool_phase(station_id: str, phase: str);
+    fn audio_metronome(station_id: str, bpm: i64, beats: i64, duration_s: i64) -> str fails { LlmError };
+    fn audio_tune(station_id: str, tempo: i64, style: str, notes: [TuneNote], title: Option<str>) -> str fails { LlmError };
+    fn audio_ambient(station_id: str, kind: str, duration_s: i64, sleep_dim: bool) -> str fails { LlmError };
+    fn audio_stop(station_id: str) -> str fails { LlmError };
+    fn display_card(station_id: str, card: DisplayCard, duration_s: f64) -> str fails { LlmError };
+    fn display_brightness(station_id: str, level: i64) -> str fails { LlmError };
+    fn display_clear(station_id: str) -> str fails { LlmError };
+    fn led_set(station_id: str, cmd: LedCommand, duration_s: Option<f64>) -> str fails { LlmError };
+    fn timer_list(station_id: str) -> Option<str> fails { LlmError };
+    fn timer_set(station_id: str, edit: TimerEdit) -> str fails { LlmError };
+    fn timer_update(id: str, station_id: str, edit: TimerEdit) -> str fails { LlmError };
+    fn timer_cancel(station_id: str, id: Option<str>, all: bool) -> Vec<str> fails { LlmError };
+    fn terminal_for_station(station_id: str) -> Option<str>;
     fn hardware_info(terminal_id: str) -> Option<HardwareInfo>;
     fn set_volume(terminal_id: str, volume: i64) -> bool;
-    fn refresh_companion(companion_id: str);
+    fn refresh_station(station_id: str);
     fn on_memory_change();
-    fn request_portrait(companion_id: str, spec: PortraitSpec) fails { LlmError };
-    fn on_companion_updated(session_id: str, companion: lark_db.Companion);
+    fn on_station_updated(session_id: str, station: lark_db.Station);
+    fn on_household_updated(household: lark_db.HouseholdSettings);
 }
 
-/// Default `ToolHost` layer where optional hardware/timer/portrait backends report unavailable
+/// Default `ToolHost` layer where optional hardware/timer backends report unavailable
 /// and pure DB/memory/library tools operate standalone.
 pub layer ToolHost.Unwired: ToolHost {
     fn on_emit(_event: EmitEvent) fails { LlmError } {}
-    fn audio_metronome(_companion_id: str, _bpm: i64, _beats: i64, _duration_s: i64) -> str fails { LlmError } {
+    fn on_tool_phase(_station_id: str, _phase: str) {}
+    fn audio_metronome(_station_id: str, _bpm: i64, _beats: i64, _duration_s: i64) -> str fails { LlmError } {
         fail LlmError.ToolInput { msg: "audio is unavailable" }
     }
-    fn audio_tune(_companion_id: str, _tempo: i64, _style: str, _notes: [TuneNote], _title: Option<str>) -> str fails { LlmError } {
+    fn audio_tune(_station_id: str, _tempo: i64, _style: str, _notes: [TuneNote], _title: Option<str>) -> str fails { LlmError } {
         fail LlmError.ToolInput { msg: "audio is unavailable" }
     }
-    fn audio_ambient(_companion_id: str, _kind: str, _duration_s: i64, _sleep_dim: bool) -> str fails { LlmError } {
+    fn audio_ambient(_station_id: str, _kind: str, _duration_s: i64, _sleep_dim: bool) -> str fails { LlmError } {
         fail LlmError.ToolInput { msg: "ambient audio is unavailable" }
     }
-    fn audio_stop(_companion_id: str) -> str fails { LlmError } {
+    fn audio_stop(_station_id: str) -> str fails { LlmError } {
         fail LlmError.ToolInput { msg: "audio is unavailable" }
     }
-    fn display_card(_companion_id: str, _card: DisplayCard, _duration_s: f64) -> str fails { LlmError } {
+    fn display_card(_station_id: str, _card: DisplayCard, _duration_s: f64) -> str fails { LlmError } {
         fail LlmError.ToolInput { msg: "display is unavailable" }
     }
-    fn display_canvas(_companion_id: str, _canvas: DisplayCanvas, _duration_s: f64) -> str fails { LlmError } {
+    fn display_brightness(_station_id: str, _level: i64) -> str fails { LlmError } {
         fail LlmError.ToolInput { msg: "display is unavailable" }
     }
-    fn display_brightness(_companion_id: str, _level: i64) -> str fails { LlmError } {
+    fn display_clear(_station_id: str) -> str fails { LlmError } {
         fail LlmError.ToolInput { msg: "display is unavailable" }
     }
-    fn display_clear(_companion_id: str) -> str fails { LlmError } {
-        fail LlmError.ToolInput { msg: "display is unavailable" }
-    }
-    fn led_set(_companion_id: str, _cmd: LedCommand, _duration_s: Option<f64>) -> str fails { LlmError } {
+    fn led_set(_station_id: str, _cmd: LedCommand, _duration_s: Option<f64>) -> str fails { LlmError } {
         fail LlmError.ToolInput { msg: "led is unavailable" }
     }
-    fn timer_list(_companion_id: str) -> Option<str> fails { LlmError } {
+    fn timer_list(_station_id: str) -> Option<str> fails { LlmError } {
         .None
     }
-    fn timer_set(_companion_id: str, _edit: TimerEdit) -> str fails { LlmError } {
+    fn timer_set(_station_id: str, _edit: TimerEdit) -> str fails { LlmError } {
         fail LlmError.ToolInput { msg: "timers are unavailable" }
     }
-    fn timer_update(_id: str, _companion_id: str, _edit: TimerEdit) -> str fails { LlmError } {
+    fn timer_update(_id: str, _station_id: str, _edit: TimerEdit) -> str fails { LlmError } {
         fail LlmError.ToolInput { msg: "timers are unavailable" }
     }
-    fn timer_cancel(_companion_id: str, _id: Option<str>, _all: bool) -> Vec<str> fails { LlmError } {
+    fn timer_cancel(_station_id: str, _id: Option<str>, _all: bool) -> Vec<str> fails { LlmError } {
         fail LlmError.ToolInput { msg: "timers are unavailable" }
     }
-    fn terminal_for_companion(_companion_id: str) -> Option<str> { .None }
+    fn terminal_for_station(_station_id: str) -> Option<str> { .None }
     fn hardware_info(_terminal_id: str) -> Option<HardwareInfo> { .None }
     fn set_volume(_terminal_id: str, _volume: i64) -> bool { false }
-    fn refresh_companion(_companion_id: str) {}
+    fn refresh_station(_station_id: str) {}
     fn on_memory_change() {}
-    fn request_portrait(_companion_id: str, _spec: PortraitSpec) fails { LlmError } {
-        fail LlmError.ToolInput { msg: "portrait generation is unavailable" }
-    }
-    fn on_companion_updated(_session_id: str, _companion: lark_db.Companion) {}
+    fn on_station_updated(_session_id: str, _station: lark_db.Station) {}
+    fn on_household_updated(_household: lark_db.HouseholdSettings) {}
 }
 
-// ---- Memory scope & target resolution ---------------------------------------
+// ---- Memory scope & station target resolution -------------------------------
 
-priv const SHARED_SCOPE_ALIASES: [str; 6] = [
-    "shared", "family", "household", "house", "all", "board",
+priv const SHARED_SCOPE_ALIASES: [str; 7] = [
+    "", "shared", "family", "household", "house", "all", "board",
 ]
 
-priv const PERSONAL_SCOPE_ALIASES: [str; 6] = [
-    "", "mine", "self", "personal", "companion", "private",
+priv const STATION_SCOPE_ALIASES: [str; 4] = [
+    "station", "room", "mine", "local",
 ]
 
-/// Normalizes a memory scope alias to `"shared"` (family board) or `"companion:<id>"`.
-/// Exact match to `resolveMemoryScope` in `brain/src/tools.ts`.
-pub fn resolve_memory_scope(raw: Option<str>, companion_id: str) -> str fails { LlmError } {
-    let id = std.text.lower(companion_id)
-    let .Some(s) = raw else { return "companion:${id}" }
+/// Normalizes a memory scope alias to `"shared"` (default household notes/lists) or `"station:<id>"`.
+pub fn resolve_memory_scope(raw: Option<str>, station_id: str) -> str fails { LlmError } {
+    let id = std.text.lower(station_id)
+    let .Some(s) = raw else { return "shared" }
     let norm = std.text.lower(s.trim())
     for alias in SHARED_SCOPE_ALIASES {
         if norm == alias { return "shared" }
     }
-    for alias in PERSONAL_SCOPE_ALIASES {
-        if norm == alias { return "companion:${id}" }
+    for alias in STATION_SCOPE_ALIASES {
+        if norm == alias {
+            if id.is_empty() || id == lark_db.HOUSEHOLD_SCOPE { return "shared" }
+            return "station:${id}"
+        }
     }
-    if norm == id || norm == "companion:${id}" {
-        return "companion:${id}"
+    if norm == id || norm == "station:${id}" {
+        return "station:${id}"
     }
     fail LlmError.ToolInput {
-        msg: "memory.scope must be \"shared\" (family board) or \"mine\" (got \"${s}\")",
+        msg: "memory.scope must be \"shared\" or \"station\" (got \"${s}\")",
     }
 }
 
@@ -210,35 +188,35 @@ priv fn normalize_target_name(raw: str) -> str {
     std.text.join(words, " ")
 }
 
-/// Resolves a companion by ID, display name, owner name, or unambiguous owner first name.
-pub fn resolve_companion_target(mut db: lark_db.LarkDb, raw: str) -> Option<lark_db.Companion> needs { std.sys.Fs } fails { LlmError } {
+/// Resolves a station by ID, room name, owner name, or unambiguous owner first name.
+pub fn resolve_station_target(mut db: lark_db.LarkDb, raw: str) -> Option<lark_db.Station> needs { std.sys.Fs } fails { LlmError } {
     let query = normalize_target_name(raw)
     if query.is_empty() { return .None }
-    let all = match (try db.list_companions()) {
+    let all = match (try db.list_stations()) {
         .Ok(v) => v,
         .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
     }
-    for c in all {
-        if std.text.lower(c.id) == query { return .Some(c.clone()) }
+    for s in all {
+        if std.text.lower(s.id) == query { return .Some(s.clone()) }
     }
-    let by_name: Vec<lark_db.Companion> = []
-    for c in all {
-        if normalize_target_name(c.name) == query { by_name.push(c.clone()) }
+    let by_name: Vec<lark_db.Station> = []
+    for s in all {
+        if normalize_target_name(s.name) == query { by_name.push(s.clone()) }
     }
     if by_name.len() == 1u64 { return .Some(by_name[0].clone()) }
-    let by_owner: Vec<lark_db.Companion> = []
-    for c in all {
-        if !c.owner_name.trim().is_empty() && normalize_target_name(c.owner_name) == query {
-            by_owner.push(c.clone())
+    let by_owner: Vec<lark_db.Station> = []
+    for s in all {
+        if !s.owner_name.trim().is_empty() && normalize_target_name(s.owner_name) == query {
+            by_owner.push(s.clone())
         }
     }
     if by_owner.len() == 1u64 { return .Some(by_owner[0].clone()) }
-    let by_first: Vec<lark_db.Companion> = []
-    for c in all {
-        let norm_owner = normalize_target_name(c.owner_name)
+    let by_first: Vec<lark_db.Station> = []
+    for s in all {
+        let norm_owner = normalize_target_name(s.owner_name)
         let parts = std.text.split_whitespace(norm_owner)
         if !parts.is_empty() && parts[0] == query {
-            by_first.push(c.clone())
+            by_first.push(s.clone())
         }
     }
     if by_first.len() == 1u64 { return .Some(by_first[0].clone()) }
@@ -556,7 +534,7 @@ priv fn write_timer_row_state_json(
 
     w.begin_object()
     w.field_str("id", row.id)
-    w.field_str("companion_id", row.companion_id)
+    w.field_str("station_id", row.station_id)
     w.field_str("label", row.label)
     w.field_str("say", row.say)
     w.field("notes", row.notes)
@@ -575,11 +553,11 @@ priv fn write_timer_row_state_json(
 // ---- Tool 1: state (read-only) ----------------------------------------------
 
 priv const STATE_KEYS: [str; 8] = [
-    "companion_id", "include", "messages_limit", "messages_cursor",
+    "station_id", "include", "messages_limit", "messages_cursor",
     "channel", "sender", "memory_query", "memory_scope",
 ]
-priv const STATE_INCLUDES: [str; 6] = ["me", "companions", "terminals", "messages", "memory", "timers"]
-priv const STATE_MEM_SCOPES: [str; 3] = ["all", "shared", "mine"]
+priv const STATE_INCLUDES: [str; 7] = ["station", "stations", "household", "terminals", "messages", "memory", "timers"]
+priv const STATE_MEM_SCOPES: [str; 3] = ["all", "shared", "station"]
 priv const CURSOR_KEYS: [str; 2] = ["before_ts", "before_id"]
 
 priv fn run_state_tool(
@@ -590,12 +568,12 @@ priv fn run_state_tool(
     let obj = expect_json_object(args_json, "state")?
     check_only_keys(obj, STATE_KEYS, "state")?
 
-    let cid_opt = opt_str_field(obj, "companion_id", "state", 0u64, 64u64)?
-    let companion_id = match cid_opt {
+    let sid_opt = opt_str_field(obj, "station_id", "state", 0u64, 64u64)?
+    let station_id = match sid_opt {
         .Some(v) => std.text.lower(v),
-        .None => match ctx.companion_id {
+        .None => match ctx.station_id {
             .Some(v) => std.text.lower(v),
-            .None => fail LlmError.ToolInput { msg: "companion_id is required" },
+            .None => lark_db.HOUSEHOLD_SCOPE,
         },
     }
 
@@ -611,8 +589,8 @@ priv fn run_state_tool(
             fail LlmError.ToolInput { msg: "state.include must be an array" }
         }
         let n = inc_v.len()
-        if n > 6u64 {
-            fail LlmError.ToolInput { msg: "state.include must contain at most 6 entries" }
+        if n > 7u64 {
+            fail LlmError.ToolInput { msg: "state.include must contain at most 7 entries" }
         }
         for i in 0u64..n {
             if inc_v.at_view(i) is .Some(item) {
@@ -624,7 +602,8 @@ priv fn run_state_tool(
     } else if memory_query.is_some() || memory_scope.is_some() {
         include.push("memory")
     } else {
-        include.push("me")
+        include.push("station")
+        include.push("household")
         include.push("messages")
         include.push("memory")
         include.push("timers")
@@ -656,7 +635,7 @@ priv fn run_state_tool(
 
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field_str("companion_id", companion_id)
+    w.field_str("station_id", station_id)
     w.key("now")
     w.begin_object()
     w.field_str("local", clock.local)
@@ -666,26 +645,33 @@ priv fn run_state_tool(
     w.field_str("timezone", clock.timezone)
     w.end_object()
 
-    if include.contains("me") {
-        let me_opt = match (try db.get_companion(companion_id)) {
+    if include.contains("station") && station_id != lark_db.HOUSEHOLD_SCOPE {
+        let st_opt = match (try db.get_station(station_id)) {
             .Ok(v) => v,
             .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
         }
-        let .Some(me) = me_opt else {
-            fail LlmError.ToolInput { msg: "companion ${companion_id} not found" }
+        if st_opt is .Some(st) {
+            w.field("station", st)
         }
-        w.field("me", me)
     }
 
-    if include.contains("companions") {
-        let comps = match (try db.list_companions()) {
+    if include.contains("household") {
+        let hh = match (try db.get_household_settings()) {
             .Ok(v) => v,
             .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
         }
-        w.field("companions", comps)
+        w.field("household", hh)
     }
 
-    if ToolHost.terminal_for_companion(companion_id) is .Some(tid) {
+    if include.contains("stations") {
+        let all_st = match (try db.list_stations()) {
+            .Ok(v) => v,
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        }
+        w.field("stations", all_st)
+    }
+
+    if ToolHost.terminal_for_station(station_id) is .Some(tid) {
         if ToolHost.hardware_info(tid) is .Some(hw) {
             write_raw_field(mut w, "capabilities", hw.capabilities_json)
             if hw.sensors_json is .Some(sj) {
@@ -695,7 +681,7 @@ priv fn run_state_tool(
     }
 
     if include.contains("terminals") {
-        let rows = match (try db.list_terminals_with_volume(companion_id)) {
+        let rows = match (try db.list_terminals_with_volume(station_id)) {
             .Ok(v) => v,
             .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
         }
@@ -705,7 +691,7 @@ priv fn run_state_tool(
             w.begin_object()
             w.field_str("id", row.id)
             w.field_str("kind", row.kind)
-            w.field_opt("companion_id", row.companion_id)
+            w.field_opt("station_id", row.station_id)
             w.field_str("ip", row.ip)
             w.field_i64("port", row.port)
             w.field_i64("last_seen", row.last_seen)
@@ -725,7 +711,7 @@ priv fn run_state_tool(
 
     if include.contains("messages") {
         let page = match (try db.list_messages(lark_db.MessageQuery {
-            companion_id: companion_id.clone(),
+            station_id: .None,
             limit: msg_limit,
             cursor: msg_cursor,
             channel,
@@ -744,8 +730,8 @@ priv fn run_state_tool(
     if include.contains("memory") || memory_query.is_some() || memory_scope.is_some() {
         let scopes: Vec<str> = match memory_scope {
             .Some(ms) if ms == "shared" => ["shared"],
-            .Some(ms) if ms == "mine" => ["companion:${companion_id}"],
-            _ => ["shared", "companion:${companion_id}"],
+            .Some(ms) if ms == "station" && station_id != lark_db.HOUSEHOLD_SCOPE => ["station:${station_id}"],
+            _ => if station_id == lark_db.HOUSEHOLD_SCOPE { ["shared"] } else { ["shared", "station:${station_id}"] },
         }
         let rows: Vec<lark_db.MemoryRow> = match memory_query {
             .Some(q) if !q.trim().is_empty() => match (try db.search_memory(scopes.view_of(), q, 20i64)) {
@@ -773,10 +759,10 @@ priv fn run_state_tool(
     }
 
     if include.contains("timers") {
-        match ToolHost.timer_list(companion_id)? {
+        match ToolHost.timer_list(station_id)? {
             .Some(raw_timers) => write_raw_field(mut w, "timers", raw_timers),
             .None => {
-                let rows = match (try db.list_timers(.Some(companion_id))) {
+                let rows = match (try db.list_timers(.None)) {
                     .Ok(r) => r,
                     .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
                 }
@@ -796,11 +782,9 @@ priv fn run_state_tool(
 
 // ---- Tool 2: patch (mutating) -----------------------------------------------
 
-priv const PATCH_KEYS: [str; 5] = ["companion_id", "companion", "memory", "timer", "terminal"]
-priv const PATCH_COMP_KEYS: [str; 8] = [
-    "name", "owner_name", "personality", "voice", "form", "portrait_id", "portrait", "configured",
-]
-priv const PATCH_PORTRAIT_KEYS: [str; 5] = ["prompt", "form", "recolor", "edit", "style"]
+priv const PATCH_KEYS: [str; 6] = ["station_id", "station", "household", "memory", "timer", "terminal"]
+priv const PATCH_STATION_KEYS: [str; 4] = ["name", "owner_name", "voice", "auto_listen"]
+priv const PATCH_HOUSEHOLD_KEYS: [str; 2] = ["voice", "weather_location"]
 priv const PATCH_MEM_KEYS: [str; 5] = ["op", "scope", "key", "value", "expected_version"]
 priv const PATCH_MEM_OPS: [str; 4] = ["set", "append", "remove", "delete"]
 priv const PATCH_TIMER_KEYS: [str; 11] = [
@@ -841,21 +825,22 @@ priv fn run_patch_tool(
     let obj = expect_json_object(args_json, "patch")?
     check_only_keys(obj, PATCH_KEYS, "patch")?
 
-    let cid_opt = opt_str_field(obj, "companion_id", "patch", 0u64, 64u64)?
-    let companion_id = match cid_opt {
+    let sid_opt = opt_str_field(obj, "station_id", "patch", 0u64, 64u64)?
+    let station_id = match sid_opt {
         .Some(v) => std.text.lower(v),
-        .None => match ctx.companion_id {
+        .None => match ctx.station_id {
             .Some(v) => std.text.lower(v),
-            .None => fail LlmError.ToolInput { msg: "companion_id is required" },
+            .None => lark_db.HOUSEHOLD_SCOPE,
         },
     }
 
-    let has_comp = obj.get_view("companion").is_some()
+    let has_station = obj.get_view("station").is_some()
+    let has_hh = obj.get_view("household").is_some()
     let has_mem = obj.get_view("memory").is_some()
     let has_timer = obj.get_view("timer").is_some()
     let has_term = obj.get_view("terminal").is_some()
-    if !has_comp && !has_mem && !has_timer && !has_term {
-        fail LlmError.ToolInput { msg: "patch needs one of companion, memory, timer, or terminal" }
+    if !has_station && !has_hh && !has_mem && !has_timer && !has_term {
+        fail LlmError.ToolInput { msg: "patch needs one of station, household, memory, timer, or terminal" }
     }
 
     // Mutating barrier: park until speculation promotes, or fail SpeculationAborted.
@@ -863,109 +848,78 @@ priv fn run_patch_tool(
 
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field_str("companion_id", companion_id)
+    w.field_str("station_id", station_id)
 
-    if obj.get_view("companion") is .Some(cv) {
-        let comp_obj = expect_json_object(cv.encode(), "patch.companion")?
-        check_only_keys(comp_obj, PATCH_COMP_KEYS, "patch.companion")?
+    if obj.get_view("station") is .Some(sv) {
+        let st_obj = expect_json_object(sv.encode(), "patch.station")?
+        check_only_keys(st_obj, PATCH_STATION_KEYS, "patch.station")?
 
-        let existing = match (try db.get_companion(companion_id)) {
+        let existing = match (try db.get_station(station_id)) {
             .Ok(v) => v,
             .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
         }
         if existing.is_none() {
-            fail LlmError.ToolInput { msg: "companion ${companion_id} not found" }
+            fail LlmError.ToolInput { msg: "station ${station_id} not found" }
         }
 
-        let name_opt = opt_str_field(comp_obj, "name", "patch.companion", 0u64, 80u64)?
+        let name_opt = opt_str_field(st_obj, "name", "patch.station", 0u64, 80u64)?
         let final_name: Option<str> = match name_opt {
             .Some(s) => {
                 let t = s.trim()
-                if t.is_empty() { fail LlmError.ToolInput { msg: "companion.name cannot be empty" } }
+                if t.is_empty() { fail LlmError.ToolInput { msg: "station.name cannot be empty" } }
                 .Some(t)
             }
             .None => .None,
         }
-        let owner_opt: Option<str> = match opt_str_field(comp_obj, "owner_name", "patch.companion", 0u64, 80u64)? {
+        let owner_opt: Option<str> = match opt_str_field(st_obj, "owner_name", "patch.station", 0u64, 80u64)? {
             .Some(s) => .Some(s.trim()),
             .None => .None,
         }
-        let personality_opt = opt_str_field(comp_obj, "personality", "patch.companion", 0u64, 2000u64)?
-        let voice_opt = opt_str_field(comp_obj, "voice", "patch.companion", 0u64, 64u64)?
+        let voice_opt = opt_str_field(st_obj, "voice", "patch.station", 0u64, 64u64)?
         if voice_opt is .Some(vid) {
-            if lark_dsp.voice_by_id(vid).is_none() {
-                fail LlmError.ToolInput { msg: "companion.voice \"${vid}\" is not a valid voice" }
+            if !vid.is_empty() && lark_dsp.voice_by_id(vid).is_none() {
+                fail LlmError.ToolInput { msg: "station.voice \"${vid}\" is not a valid voice" }
             }
         }
-        let form_opt = opt_str_field(comp_obj, "form", "patch.companion", 0u64, 80u64)?
-        let portrait_id_opt = opt_str_field(comp_obj, "portrait_id", "patch.companion", 0u64, 128u64)?
-        let configured_opt = opt_bool_field(comp_obj, "configured", "patch.companion")?
+        let auto_opt = opt_bool_field(st_obj, "auto_listen", "patch.station")?
 
-        if comp_obj.get_view("portrait") is .Some(pv) {
-            let p_obj = expect_json_object(pv.encode(), "patch.companion.portrait")?
-            check_only_keys(p_obj, PATCH_PORTRAIT_KEYS, "patch.companion.portrait")?
-            let .Some(raw_prompt) = opt_str_field(p_obj, "prompt", "patch.companion.portrait", 0u64, 600u64)? else {
-                fail LlmError.ToolInput { msg: "companion.portrait.prompt is required" }
-            }
-            let prompt = raw_prompt.trim()
-            if prompt.is_empty() {
-                fail LlmError.ToolInput { msg: "companion.portrait.prompt cannot be empty" }
-            }
-            let p_form = opt_str_field(p_obj, "form", "patch.companion.portrait", 0u64, 160u64)?
-            let p_recolor = opt_str_field(p_obj, "recolor", "patch.companion.portrait", 0u64, 200u64)?
-            let p_edit = opt_bool_field(p_obj, "edit", "patch.companion.portrait")?
-            let p_style = opt_str_field(p_obj, "style", "patch.companion.portrait", 0u64, 32u64)?
-            if p_style is .Some(st) {
-                if st != "pixel" {
-                    fail LlmError.ToolInput { msg: "companion.portrait.style must be \"pixel\"" }
-                }
-            }
-            let spec = PortraitSpec {
-                prompt,
-                form: p_form.clone(),
-                recolor: p_recolor,
-                edit: p_edit,
-                style: p_style,
-            }
-            ToolHost.request_portrait(companion_id, spec)?
-            w.key("portrait")
-            w.begin_object()
-            w.field_bool("queued", true)
-            w.end_object()
-            if form_opt.is_none() {
-                if p_form is .Some(pf) {
-                    let tf = pf.trim()
-                    if !tf.is_empty() {
-                        form_opt = .Some(tf)
-                    }
-                }
-            }
-        }
-
-        let db_patch = lark_db.CompanionPatch {
+        let db_patch = lark_db.StationPatch {
             name: final_name.clone(),
             owner_name: owner_opt.clone(),
-            personality: personality_opt.clone(),
             voice: voice_opt.clone(),
-            form: form_opt.clone(),
-            portrait_id: portrait_id_opt.clone(),
-            configured: configured_opt,
+            auto_listen: auto_opt,
         }
-        let saved_opt = match (try db.patch_companion(companion_id, db_patch)) {
+        let saved_opt = match (try db.patch_station(station_id, db_patch)) {
             .Ok(v) => v,
             .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
         }
         let .Some(saved) = saved_opt else {
-            fail LlmError.ToolInput { msg: "companion ${companion_id} not found" }
+            fail LlmError.ToolInput { msg: "station ${station_id} not found" }
         }
-        w.field("companion", saved)
-        let identity_changed = final_name.is_some() || personality_opt.is_some() || owner_opt.is_some()
-        if identity_changed {
-            ToolHost.on_companion_updated(ctx.session_id, saved)
+        w.field("station", saved)
+        ToolHost.on_station_updated(ctx.session_id, saved)
+        ToolHost.refresh_station(station_id)
+    }
+
+    if obj.get_view("household") is .Some(hv) {
+        let hh_obj = expect_json_object(hv.encode(), "patch.household")?
+        check_only_keys(hh_obj, PATCH_HOUSEHOLD_KEYS, "patch.household")?
+        let voice_opt = opt_str_field(hh_obj, "voice", "patch.household", 0u64, 64u64)?
+        if voice_opt is .Some(vid) {
+            if lark_dsp.voice_by_id(vid).is_none() {
+                fail LlmError.ToolInput { msg: "household.voice \"${vid}\" is not a valid voice" }
+            }
         }
-        if identity_changed || form_opt.is_some() || voice_opt.is_some() || portrait_id_opt.is_some() {
-            ToolHost.refresh_companion(companion_id)
+        let wx_loc = opt_str_field(hh_obj, "weather_location", "patch.household", 0u64, 80u64)?
+        let saved = match (try db.patch_household_settings(lark_db.HouseholdPatch {
+            voice: voice_opt,
+            weather_location: wx_loc,
+        })) {
+            .Ok(v) => v,
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
         }
+        w.field("household", saved)
+        ToolHost.on_household_updated(saved)
     }
 
     if obj.get_view("memory") is .Some(mv) {
@@ -974,7 +928,7 @@ priv fn run_patch_tool(
         let op = opt_str_field(mem_obj, "op", "patch.memory", 1u64, 16u64)? ?? "set"
         check_one_of(op, PATCH_MEM_OPS, "patch.memory.op")?
         let raw_scope = opt_str_field(mem_obj, "scope", "patch.memory", 0u64, 64u64)?
-        let scope = resolve_memory_scope(raw_scope, companion_id)?
+        let scope = resolve_memory_scope(raw_scope, station_id)?
         let .Some(raw_key) = opt_str_field(mem_obj, "key", "patch.memory", 1u64, 128u64)? else {
             fail LlmError.ToolInput { msg: "memory.key is required" }
         }
@@ -983,17 +937,17 @@ priv fn run_patch_tool(
             fail LlmError.ToolInput { msg: "memory.key cannot be empty" }
         }
         let expected_version = opt_int_field(mem_obj, "expected_version", "patch.memory", true, 0i64, false, 0i64)?
-        let caller_id = match ctx.companion_id {
+        let caller_id = match ctx.station_id {
             .Some(c) => std.text.lower(c),
-            .None => companion_id.clone(),
+            .None => station_id.clone(),
         }
-        let caller_comp: Option<lark_db.Companion> = match (try db.get_companion(caller_id)) {
+        let caller_st: Option<lark_db.Station> = match (try db.get_station(caller_id)) {
             .Ok(v) => v,
             .Err(_) => .None,
         }
-        let updated_by = match caller_comp {
-            .Some(c) => {
-                let t = c.name.trim()
+        let updated_by = match caller_st {
+            .Some(s) => {
+                let t = s.name.trim()
                 if t.is_empty() { caller_id.clone() } else { t }
             }
             .None => caller_id.clone(),
@@ -1095,7 +1049,7 @@ priv fn run_patch_tool(
         }
         let tid_opt: Option<str> = match opt_str_field(term_obj, "terminal_id", "patch.terminal", 0u64, 128u64)? {
             .Some(t) => .Some(t),
-            .None => match ToolHost.terminal_for_companion(companion_id) {
+            .None => match ToolHost.terminal_for_station(station_id) {
                 .Some(t) => .Some(t),
                 .None => {
                     let terms = match (try db.list_terminals()) {
@@ -1104,7 +1058,7 @@ priv fn run_patch_tool(
                     }
                     let found: Option<str> = .None
                     for t in terms {
-                        if t.companion_id is .Some(tcid) && std.text.lower(tcid) == companion_id {
+                        if t.station_id is .Some(tsid) && std.text.lower(tsid) == station_id {
                             found = .Some(t.id.clone())
                             break
                         }
@@ -1114,7 +1068,7 @@ priv fn run_patch_tool(
             },
         }
         let .Some(terminal_id) = tid_opt else {
-            fail LlmError.ToolInput { msg: "no terminal attached to this companion" }
+            fail LlmError.ToolInput { msg: "no terminal attached to this station" }
         }
         if !ToolHost.set_volume(terminal_id, vol) {
             match (try db.set_terminal_volume(terminal_id, vol)) {
@@ -1164,16 +1118,16 @@ priv fn run_patch_tool(
             r#recur: recur_opt,
         }
         if op == "set" {
-            let res_json = ToolHost.timer_set(companion_id, edit)?
+            let res_json = ToolHost.timer_set(station_id, edit)?
             write_raw_field(mut w, "timer", res_json)
         } else if op == "update" {
             let .Some(tid) = id_opt else {
                 fail LlmError.ToolInput { msg: "timer.id is required" }
             }
-            let res_json = ToolHost.timer_update(tid, companion_id, edit)?
+            let res_json = ToolHost.timer_update(tid, station_id, edit)?
             write_raw_field(mut w, "timer", res_json)
         } else {
-            let cancelled = ToolHost.timer_cancel(companion_id, id_opt, all_opt ?? false)?
+            let cancelled = ToolHost.timer_cancel(station_id, id_opt, all_opt ?? false)?
             w.field("cancelled", cancelled)
         }
     }
@@ -1289,8 +1243,8 @@ priv fn run_emit_tool(
             if lower == "all" || lower == "everyone" || lower == "all rooms" {
                 .Some("all")
             } else if !trimmed.is_empty() {
-                match resolve_companion_target(mut db, trimmed)? {
-                    .Some(c) => .Some(c.id),
+                match resolve_station_target(mut db, trimmed)? {
+                    .Some(s) => .Some(s.id),
                     .None => .Some(trimmed),
                 }
             } else {
@@ -1301,7 +1255,7 @@ priv fn run_emit_tool(
     }
     let final_to: Option<str> = match resolved_to {
         .Some(t) => .Some(t),
-        .None => ctx.companion_id.clone(),
+        .None => ctx.station_id.clone(),
     }
 
     gate.gate_mutating(ctx.session_id, cancel)?
@@ -1352,10 +1306,10 @@ priv fn run_audio_tool(
         check_only_keys(obj, AUDIO_STOP_KEYS, "audio")?
     }
 
-    let .Some(cid) = ctx.companion_id else {
-        fail LlmError.ToolInput { msg: "companion_id is required" }
+    let .Some(sid) = ctx.station_id else {
+        fail LlmError.ToolInput { msg: "station_id is required" }
     }
-    let companion_id = std.text.lower(cid)
+    let station_id = std.text.lower(sid)
 
     if op == "metronome" {
         let .Some(bpm) = opt_int_field(obj, "bpm", "audio", true, 30i64, true, 240i64)? else {
@@ -1364,7 +1318,7 @@ priv fn run_audio_tool(
         let beats = opt_int_field(obj, "beats", "audio", true, 1i64, true, 12i64)? ?? 4i64
         let dur = opt_int_field(obj, "duration_s", "audio", true, 5i64, true, 300i64)? ?? 120i64
         gate.gate_mutating(ctx.session_id, cancel)?
-        let out = ToolHost.audio_metronome(companion_id, bpm, beats, dur)?
+        let out = ToolHost.audio_metronome(station_id, bpm, beats, dur)?
         return ToolResult { ok: true, json: out }
     }
 
@@ -1401,7 +1355,7 @@ priv fn run_audio_tool(
             }
         }
         gate.gate_mutating(ctx.session_id, cancel)?
-        let out = ToolHost.audio_tune(companion_id, tempo, style, notes.view_of(), title)?
+        let out = ToolHost.audio_tune(station_id, tempo, style, notes.view_of(), title)?
         return ToolResult { ok: true, json: out }
     }
 
@@ -1411,20 +1365,19 @@ priv fn run_audio_tool(
         let dur = opt_int_field(obj, "duration_s", "audio", true, 10i64, true, 3600i64)? ?? 600i64
         let sleep_dim = opt_bool_field(obj, "sleep_dim", "audio")? ?? false
         gate.gate_mutating(ctx.session_id, cancel)?
-        let out = ToolHost.audio_ambient(companion_id, kind, dur, sleep_dim)?
+        let out = ToolHost.audio_ambient(station_id, kind, dur, sleep_dim)?
         return ToolResult { ok: true, json: out }
     }
 
     gate.gate_mutating(ctx.session_id, cancel)?
-    let out = ToolHost.audio_stop(companion_id)?
+    let out = ToolHost.audio_stop(station_id)?
     ToolResult { ok: true, json: out }
 }
 
 // ---- Tool 6: display (mutating) ---------------------------------------------
 
-priv const DISPLAY_ACTIONS: [str; 4] = ["card", "canvas", "brightness", "clear"]
+priv const DISPLAY_ACTIONS: [str; 3] = ["card", "brightness", "clear"]
 priv const DISPLAY_CARD_KEYS: [str; 7] = ["action", "heading", "title", "body", "accent", "progress", "duration_s"]
-priv const DISPLAY_CANVAS_KEYS: [str; 7] = ["action", "grid", "title", "caption", "accent", "palette", "duration_s"]
 priv const DISPLAY_BRIGHT_KEYS: [str; 2] = ["action", "level"]
 priv const DISPLAY_CLEAR_KEYS: [str; 1] = ["action"]
 priv const CUSTOM_ACCENTS: [str; 5] = ["mint", "peach", "sky", "warn", "danger"]
@@ -1442,18 +1395,16 @@ priv fn run_display_tool(
     check_one_of(action, DISPLAY_ACTIONS, "display.action")?
     if action == "card" {
         check_only_keys(obj, DISPLAY_CARD_KEYS, "display")?
-    } else if action == "canvas" {
-        check_only_keys(obj, DISPLAY_CANVAS_KEYS, "display")?
     } else if action == "brightness" {
         check_only_keys(obj, DISPLAY_BRIGHT_KEYS, "display")?
     } else {
         check_only_keys(obj, DISPLAY_CLEAR_KEYS, "display")?
     }
 
-    let .Some(cid) = ctx.companion_id else {
-        fail LlmError.ToolInput { msg: "companion_id is required" }
+    let .Some(sid) = ctx.station_id else {
+        fail LlmError.ToolInput { msg: "station_id is required" }
     }
-    let companion_id = std.text.lower(cid)
+    let station_id = std.text.lower(sid)
 
     if action == "card" {
         let .Some(raw_heading) = opt_str_field(obj, "heading", "display", 1u64, 120u64)? else {
@@ -1470,64 +1421,7 @@ priv fn run_display_tool(
         let progress = opt_int_field(obj, "progress", "display", true, 0i64, true, 100i64)?
         let dur = opt_num_field(obj, "duration_s", "display", true, 0.0, true, 300.0)? ?? 30.0
         gate.gate_mutating(ctx.session_id, cancel)?
-        let out = ToolHost.display_card(companion_id, DisplayCard { heading, title, body, accent, progress }, dur)?
-        return ToolResult { ok: true, json: out }
-    }
-
-    if action == "canvas" {
-        let .Some(gv) = obj.get_view("grid") else {
-            fail LlmError.ToolInput { msg: "display.grid must contain at least one non-empty row" }
-        }
-        if !gv.is_array() {
-            fail LlmError.ToolInput { msg: "display.grid must be an array" }
-        }
-        let n = gv.len()
-        if n < 1u64 || n > 24u64 {
-            fail LlmError.ToolInput { msg: "display.grid must contain 1 to 24 rows" }
-        }
-        let grid: Vec<str> = Vec.with_capacity(n)
-        let has_non_empty = false
-        for i in 0u64..n {
-            if gv.at_view(i) is .Some(rv) {
-                let row = parse_str_val(rv, "display.grid", 0u64, 24u64)?
-                if !row.is_empty() { has_non_empty = true }
-                grid.push(row)
-            }
-        }
-        if !has_non_empty {
-            fail LlmError.ToolInput { msg: "display.grid must contain at least one non-empty row" }
-        }
-        let title = opt_str_field(obj, "title", "display", 0u64, 60u64)?
-        let caption = opt_str_field(obj, "caption", "display", 0u64, 120u64)?
-        let accent = opt_str_field(obj, "accent", "display", 1u64, 16u64)?
-        if accent is .Some(ac) { check_one_of(ac, CUSTOM_ACCENTS, "display.accent")? }
-        let palette: Vec<(str, str)> = []
-        if obj.get_view("palette") is .Some(pv) {
-            let p_obj = expect_json_object(pv.encode(), "display.palette")?
-            if p_obj is .Object { keys, values } {
-                let pn = std.buf.len(keys)
-                if pn > 32u64 {
-                    fail LlmError.ToolInput { msg: "display.palette must contain at most 32 entries" }
-                }
-                for i in 0u64..pn {
-                    let k = std.buf.get(keys, i)
-                    let v = std.buf.get(values, i)
-                    if std.text.char_count(k) != 1u64 {
-                        fail LlmError.ToolInput { msg: "display.palette key \"${k}\" must be a single character" }
-                    }
-                    let .Some(hex) = v.as_str() else {
-                        fail LlmError.ToolInput { msg: "display.palette.${k} must be a #RGB or #RRGGBB hex color" }
-                    }
-                    if !is_valid_hex_color(hex) {
-                        fail LlmError.ToolInput { msg: "display.palette.${k} must be a #RGB or #RRGGBB hex color" }
-                    }
-                    palette.push((k.clone(), hex.trim()))
-                }
-            }
-        }
-        let dur = opt_num_field(obj, "duration_s", "display", true, 0.0, true, 300.0)? ?? 30.0
-        gate.gate_mutating(ctx.session_id, cancel)?
-        let out = ToolHost.display_canvas(companion_id, DisplayCanvas { grid, title, caption, accent, palette }, dur)?
+        let out = ToolHost.display_card(station_id, DisplayCard { heading, title, body, accent, progress }, dur)?
         return ToolResult { ok: true, json: out }
     }
 
@@ -1536,12 +1430,12 @@ priv fn run_display_tool(
             fail LlmError.ToolInput { msg: "display.level is required for brightness" }
         }
         gate.gate_mutating(ctx.session_id, cancel)?
-        let out = ToolHost.display_brightness(companion_id, level)?
+        let out = ToolHost.display_brightness(station_id, level)?
         return ToolResult { ok: true, json: out }
     }
 
     gate.gate_mutating(ctx.session_id, cancel)?
-    let out = ToolHost.display_clear(companion_id)?
+    let out = ToolHost.display_clear(station_id)?
     ToolResult { ok: true, json: out }
 }
 
@@ -1567,13 +1461,13 @@ priv fn run_led_tool(
     let b = opt_int_field(obj, "b", "led", true, 0i64, true, 255i64)?
     let period_ms = opt_int_field(obj, "period_ms", "led", true, 100i64, true, 10000i64)?
     let duration_s = opt_num_field(obj, "duration_s", "led", true, 0.0, true, 300.0)?
-    let .Some(cid) = ctx.companion_id else {
-        fail LlmError.ToolInput { msg: "companion_id is required" }
+    let .Some(sid) = ctx.station_id else {
+        fail LlmError.ToolInput { msg: "station_id is required" }
     }
-    let companion_id = std.text.lower(cid)
+    let station_id = std.text.lower(sid)
 
     gate.gate_mutating(ctx.session_id, cancel)?
-    let out = ToolHost.led_set(companion_id, LedCommand { mode, r, g, b, period_ms }, duration_s)?
+    let out = ToolHost.led_set(station_id, LedCommand { mode, r, g, b, period_ms }, duration_s)?
     ToolResult { ok: true, json: out }
 }
 
@@ -1642,22 +1536,22 @@ priv struct ToolSchemaSpec {
 priv const TOOL_SCHEMA_SPECS: [ToolSchemaSpec; 7] = [
     ToolSchemaSpec {
         name: "lark_state",
-        description: "Read companion, terminal, message, memory (shared family board + personal), and timer state. Pass memory_query to search memories.",
-        params_json: "{\"type\":\"object\",\"properties\":{\"companion_id\":{\"type\":\"string\",\"maxLength\":64},\"include\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"me\",\"companions\",\"terminals\",\"messages\",\"memory\",\"timers\"]},\"maxItems\":6},\"messages_limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":30},\"messages_cursor\":{\"type\":\"object\",\"properties\":{\"before_ts\":{\"type\":\"integer\"},\"before_id\":{\"type\":\"string\",\"maxLength\":512}},\"required\":[\"before_ts\",\"before_id\"]},\"channel\":{\"type\":\"string\",\"maxLength\":64},\"sender\":{\"type\":\"string\",\"maxLength\":128},\"memory_query\":{\"type\":\"string\",\"maxLength\":200},\"memory_scope\":{\"type\":\"string\",\"enum\":[\"all\",\"shared\",\"mine\"]}}}",
+        description: "Read station, household, terminal, message, shared memory, and timer state. Pass memory_query to search notes/lists.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"station_id\":{\"type\":\"string\",\"maxLength\":64},\"include\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"station\",\"stations\",\"household\",\"terminals\",\"messages\",\"memory\",\"timers\"]},\"maxItems\":7},\"messages_limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":30},\"messages_cursor\":{\"type\":\"object\",\"properties\":{\"before_ts\":{\"type\":\"integer\"},\"before_id\":{\"type\":\"string\",\"maxLength\":512}},\"required\":[\"before_ts\",\"before_id\"]},\"channel\":{\"type\":\"string\",\"maxLength\":64},\"sender\":{\"type\":\"string\",\"maxLength\":128},\"memory_query\":{\"type\":\"string\",\"maxLength\":200},\"memory_scope\":{\"type\":\"string\",\"enum\":[\"all\",\"shared\",\"station\"]}}}",
     },
     ToolSchemaSpec {
         name: "lark_patch",
-        description: "Update a companion, portrait, terminal volume, memory entry, or timer. Every field is validated; unknown fields are rejected.",
-        params_json: "{\"type\":\"object\",\"properties\":{\"companion_id\":{\"type\":\"string\",\"maxLength\":64},\"companion\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"maxLength\":80},\"owner_name\":{\"type\":\"string\",\"maxLength\":80},\"personality\":{\"type\":\"string\",\"maxLength\":2000},\"voice\":{\"type\":\"string\",\"maxLength\":64},\"form\":{\"type\":\"string\",\"maxLength\":80},\"portrait_id\":{\"type\":\"string\",\"maxLength\":128},\"portrait\":{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"maxLength\":600},\"form\":{\"type\":\"string\",\"maxLength\":160},\"recolor\":{\"type\":\"string\",\"maxLength\":200},\"edit\":{\"type\":\"boolean\"},\"style\":{\"type\":\"string\",\"enum\":[\"pixel\"]}},\"required\":[\"prompt\"]},\"configured\":{\"type\":\"boolean\"}}},\"memory\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"set\",\"append\",\"remove\",\"delete\"]},\"scope\":{\"type\":\"string\",\"maxLength\":64},\"key\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128},\"value\":{},\"expected_version\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"key\"]},\"timer\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"set\",\"update\",\"cancel\"]},\"id\":{\"type\":\"string\",\"maxLength\":64},\"all\":{\"type\":\"boolean\"},\"in_seconds\":{\"type\":\"number\",\"minimum\":1,\"maximum\":86400},\"at\":{\"type\":\"string\",\"maxLength\":64},\"label\":{\"type\":\"string\",\"maxLength\":60},\"say\":{\"type\":\"string\",\"maxLength\":600},\"chime\":{\"type\":\"string\",\"enum\":[\"tap\",\"think\",\"intercom\",\"celebrate\"]},\"notes\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"wake_agent\":{\"type\":\"boolean\"},\"recur\":{\"type\":\"string\",\"enum\":[\"\",\"daily\",\"weekdays\",\"weekends\"]}}},\"terminal\":{\"type\":\"object\",\"properties\":{\"terminal_id\":{\"type\":\"string\",\"maxLength\":128},\"volume\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100}},\"required\":[\"volume\"]}}}",
+        description: "Update a room station, household setting (voice/weather), terminal volume, shared memory note/list, or timer.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"station_id\":{\"type\":\"string\",\"maxLength\":64},\"station\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"maxLength\":80},\"owner_name\":{\"type\":\"string\",\"maxLength\":80},\"voice\":{\"type\":\"string\",\"maxLength\":64},\"auto_listen\":{\"type\":\"boolean\"}}},\"household\":{\"type\":\"object\",\"properties\":{\"voice\":{\"type\":\"string\",\"maxLength\":64},\"weather_location\":{\"type\":\"string\",\"maxLength\":80}}},\"memory\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"set\",\"append\",\"remove\",\"delete\"]},\"scope\":{\"type\":\"string\",\"maxLength\":64},\"key\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128},\"value\":{},\"expected_version\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"key\"]},\"timer\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"set\",\"update\",\"cancel\"]},\"id\":{\"type\":\"string\",\"maxLength\":64},\"all\":{\"type\":\"boolean\"},\"in_seconds\":{\"type\":\"number\",\"minimum\":1,\"maximum\":86400},\"at\":{\"type\":\"string\",\"maxLength\":64},\"label\":{\"type\":\"string\",\"maxLength\":60},\"say\":{\"type\":\"string\",\"maxLength\":600},\"chime\":{\"type\":\"string\",\"enum\":[\"tap\",\"think\",\"intercom\",\"celebrate\"]},\"notes\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"wake_agent\":{\"type\":\"boolean\"},\"recur\":{\"type\":\"string\",\"enum\":[\"\",\"daily\",\"weekdays\",\"weekends\"]}}},\"terminal\":{\"type\":\"object\",\"properties\":{\"terminal_id\":{\"type\":\"string\",\"maxLength\":128},\"volume\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100}},\"required\":[\"volume\"]}}}",
     },
     ToolSchemaSpec {
         name: "lark_library",
-        description: "Search, read, list, sample random/trivia entries, or inspect stats for the offline library (Simple Wikipedia, English Wikipedia, and Project Gutenberg).",
+        description: "Search, read, list, sample random entries, or inspect stats for the offline library (Simple Wikipedia, English Wikipedia, and Project Gutenberg).",
         params_json: "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"search\",\"read\",\"list\",\"random\",\"stats\"]},\"query\":{\"type\":\"string\",\"maxLength\":500},\"topic\":{\"type\":\"string\",\"maxLength\":200},\"source\":{\"type\":\"string\",\"enum\":[\"auto\",\"simple\",\"enwiki\",\"gutenberg\"]},\"ref\":{\"type\":\"string\",\"maxLength\":500},\"section\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":30}},\"required\":[\"op\"]}",
     },
     ToolSchemaSpec {
         name: "lark_emit",
-        description: "Emit a spoken line to a companion (by ID, name, or owner name) or all rooms.",
+        description: "Announce a spoken line to a room station (by ID, name, or owner name) or all rooms.",
         params_json: "{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\",\"maxLength\":128},\"say\":{\"type\":\"string\",\"maxLength\":1000}}}",
     },
     ToolSchemaSpec {
@@ -1667,12 +1561,12 @@ priv const TOOL_SCHEMA_SPECS: [ToolSchemaSpec; 7] = [
     },
     ToolSchemaSpec {
         name: "lark_display",
-        description: "Render a temporary status card or 24x24 pixel-art canvas on the companion screen, set display brightness (0..100), or clear a custom screen.",
-        params_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"card\",\"canvas\",\"brightness\",\"clear\"]},\"heading\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":120},\"title\":{\"type\":\"string\",\"maxLength\":60},\"body\":{\"type\":\"string\",\"maxLength\":500},\"caption\":{\"type\":\"string\",\"maxLength\":120},\"accent\":{\"type\":\"string\",\"enum\":[\"mint\",\"peach\",\"sky\",\"warn\",\"danger\"]},\"progress\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"grid\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":24,\"items\":{\"type\":\"string\",\"maxLength\":24}},\"palette\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"level\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"duration_s\":{\"type\":\"number\",\"minimum\":0,\"maximum\":300}},\"required\":[\"action\"]}",
+        description: "Render a structured readout card on the station screen, set display brightness (0..100), or clear a custom card.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"card\",\"brightness\",\"clear\"]},\"heading\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":120},\"title\":{\"type\":\"string\",\"maxLength\":60},\"body\":{\"type\":\"string\",\"maxLength\":500},\"accent\":{\"type\":\"string\",\"enum\":[\"mint\",\"peach\",\"sky\",\"warn\",\"danger\"]},\"progress\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"level\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"duration_s\":{\"type\":\"number\",\"minimum\":0,\"maximum\":300}},\"required\":[\"action\"]}",
     },
     ToolSchemaSpec {
         name: "lark_led",
-        description: "Control the companion hardware LED (off, on, blink_slow, blink_fast, pulse) with optional RGB color, period_ms, and auto-off duration_s.",
+        description: "Control the station hardware LED (off, on, blink_slow, blink_fast, pulse) with optional RGB color, period_ms, and auto-off duration_s.",
         params_json: "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"off\",\"on\",\"blink_slow\",\"blink_fast\",\"pulse\"]},\"r\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},\"g\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},\"b\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},\"period_ms\":{\"type\":\"integer\",\"minimum\":100,\"maximum\":10000},\"duration_s\":{\"type\":\"number\",\"minimum\":0,\"maximum\":300}},\"required\":[\"mode\"]}",
     },
 ]

@@ -1,5 +1,8 @@
-/// Public screen descriptors and stateless convenience wrappers delegating to `BoardUiSession` (`pkg/ui`).
+/// Public Braun / Teenage Engineering instrument screen descriptors and stateless render wrappers.
 namespace lark_pixel
+
+/// Number of geometric equalizer bars rendered during live Listening & Speaking feedback.
+pub const AUDIO_BAR_COUNT: u64 = 12
 
 /// Touch hit target in physical framebuffer coordinates.
 @derive(Eq, Show)
@@ -19,7 +22,7 @@ pub struct RenderedScreen {
     pub targets: Vec<HitTarget>
 }
 
-/// Companion state shown on the Home screen.
+/// Station operational state shown on the Home instrument face.
 @derive(Copy, Eq, Show)
 pub enum HomeStatus {
     Idle
@@ -29,33 +32,29 @@ pub enum HomeStatus {
     Sleeping
 }
 
-/// Parameters for `render_home`.
+/// Parameters for `render_home` (Braun / TE instrument face: clock, weather, timer, live audio bars).
 pub struct HomeState {
     pub status: HomeStatus = .Idle
+    pub station_name: str = "Lark"
+    pub clock_text: str = "--:--"
+    pub date_text: str = ""
+    pub weather_text: str = ""
+    pub timer_text: str = ""
+    pub status_label: str = ""
     pub caption: str = ""
+    pub audio_bars: Vec<u8> = []
     pub show_intercom: bool = true
-    pub companion_name: str = "Lark"
-    pub bg_rgba: Option<PixelImage> = .None
-    pub pose_rgba: Option<PixelImage> = .None
-    pub grade: u8 = GRADE_DAY
-    pub portrait_rgb565: Option<Vec<u8>> = .None
-    pub portrait_side: u32 = 0
+    pub auto_listen: bool = true
 }
 
-/// Item entry for `render_list` and `render_menu_grid` (Menu, Intercom, Memories, Unpair).
+/// Item entry for `render_list` and `render_menu_grid` (Menu, Intercom, Timers).
 pub struct ListItem {
     pub id: str
     pub label: str
     pub detail: str = ""
     pub action: str = ""
     pub arg: str = ""
-    pub icon: str = ""
-}
-
-/// Voice option for `render_voice`.
-pub struct VoiceItem {
-    pub id: str
-    pub label: str
+    pub tag: str = ""
 }
 
 /// Key/value entry for `render_stats`.
@@ -64,7 +63,7 @@ pub struct StatItem {
     pub value: str
 }
 
-/// Accent palette selector for custom cards and canvases.
+/// Accent palette selector for structured `CustomCard` readouts.
 @derive(Copy, Eq, Show)
 pub enum CardAccent {
     Mint
@@ -79,21 +78,8 @@ pub struct CustomCardParams {
     pub title: str = ""
     pub heading: str = ""
     pub body: str = ""
-    pub accent: CardAccent = .Mint
+    pub accent: CardAccent = .Peach
     pub progress: Option<u8> = .None
-}
-
-pub fn empty_grid() -> Vec<str> { [] }
-
-pub fn empty_palette() -> Map<str, str> { Map.new() }
-
-/// Parameters for `render_custom_canvas`.
-pub struct CustomCanvasParams {
-    pub title: str = ""
-    pub caption: str = ""
-    pub accent: CardAccent = .Mint
-    pub grid: Vec<str> = empty_grid()
-    pub palette: Map<str, str> = empty_palette()
 }
 
 /// Reverse-scan hit test: returns the topmost target containing `(x, y)`.
@@ -109,70 +95,20 @@ pub fn hit_test(targets: [HitTarget], x: u32, y: u32) -> Option<HitTarget> {
     .None
 }
 
-/// Returns the pose tuple index (`0=idle`, `2=talk`, `3=think`) for `status`.
-pub fn pose_index_for_status(status: HomeStatus) -> u64 {
-    match status {
-        .Thinking => 3u64
-        .Speaking => 2u64
-        _ => 0u64
-    }
-}
-
 fn accent_color(accent: CardAccent) -> Color {
     match accent {
         .Mint => COLOR_MINT
-        .Peach => COLOR_PEACH
+        .Peach => COLOR_SIGNAL
         .Sky => COLOR_SKY
         .Warn => COLOR_WARN
         .Danger => COLOR_DANGER
     }
 }
 
-fn effective_theme(theme: PixelTheme) -> PixelTheme {
-    if theme.border.a == 0 { default_theme() } else { theme }
-}
-
-priv fn builtin_canvas_color(ch: u8) -> Option<Color> {
-    match ch {
-        'w' => .Some(Color.rgb(0xf4, 0xf1, 0xea))
-        'k' => .Some(Color.rgb(0x18, 0x1c, 0x22))
-        'r' => .Some(Color.rgb(0xf0, 0x6b, 0x6b))
-        'o' => .Some(Color.rgb(0xf4, 0xa2, 0x7e))
-        'y' => .Some(Color.rgb(0xf2, 0xc1, 0x4e))
-        'g' => .Some(Color.rgb(0x52, 0xd1, 0xa0))
-        'b' => .Some(Color.rgb(0x7c, 0xc4, 0xfa))
-        'p' => .Some(Color.rgb(0xb6, 0x95, 0xf8))
-        'c' => .Some(Color.rgb(0x5c, 0xe1, 0xe6))
-        'm' => .Some(Color.rgb(0xf0, 0x82, 0xc8))
-        's' => .Some(Color.rgb(0x94, 0xa3, 0xb8))
-        _ => .None
-    }
-}
-
-fn resolve_canvas_color(ch: u8, palette: Map<str, str>) -> Option<Color> {
-    if !palette.is_empty() {
-        let key_bytes: Vec<u8> = [ch]
-        if (try key_bytes.to_str()) is .Ok(key) {
-            if palette.get_view(key) is .Some(hex) {
-                if Color.from_hex(hex.to_owned()) is .Some(c) { return .Some(c) }
-            }
-        }
-    }
-    builtin_canvas_color(ch)
-}
-
 priv fn clone_list_items(items: [ListItem]) -> Vec<ListItem> {
     let out: Vec<ListItem> = Vec.with_capacity(items.len())
     for it in items {
         out.push(it.clone())
-    }
-    out
-}
-
-priv fn clone_voice_items(voices: [VoiceItem]) -> Vec<VoiceItem> {
-    let out: Vec<VoiceItem> = Vec.with_capacity(voices.len())
-    for v in voices {
-        out.push(v.clone())
     }
     out
 }
@@ -185,19 +121,28 @@ priv fn clone_stat_items(stats: [StatItem]) -> Vec<StatItem> {
     out
 }
 
-/// Render the Home screen via headless `pkg/ui`.
+/// Render the Braun / TE Home instrument screen via headless `pkg/ui`.
 pub fn render_home(spec: DisplaySpec, state: HomeState) -> RenderedScreen {
     let sess = BoardUiSession.new(spec)
     sess.render(.Home { state: state.clone() })
 }
 
-/// Render the pixel-art icon tile grid (Menu) via headless `pkg/ui`.
+/// Render the full-face TimerAlert countdown/ringing screen via headless `pkg/ui`.
+pub fn render_timer_alert(spec: DisplaySpec, label: str, remaining: str, ringing: bool) -> RenderedScreen {
+    let sess = BoardUiSession.new(spec)
+    sess.render(.TimerAlert {
+        label: label.clone(),
+        remaining: remaining.clone(),
+        ringing,
+    })
+}
+
+/// Render the ultra-minimal 4-item instrument Menu via headless `pkg/ui`.
 pub fn render_menu_grid(
     spec: DisplaySpec,
     title: str,
     items: [ListItem],
     page_in: u32,
-    theme_in: PixelTheme = default_theme(),
     active_id: str = "",
 ) -> RenderedScreen {
     let sess = BoardUiSession.new(spec)
@@ -205,19 +150,17 @@ pub fn render_menu_grid(
         title: title.clone(),
         items: clone_list_items(items),
         page: page_in,
-        theme: theme_in.clone(),
         active_id: active_id.clone(),
     })
 }
 
-/// Render a paginated list drawer (Intercom, Memories, Unpair) via headless `pkg/ui`.
+/// Render a paginated list drawer (Intercom, Timers) via headless `pkg/ui`.
 pub fn render_list(
     spec: DisplaySpec,
     title: str,
     items: [ListItem],
     empty_text: str,
     page_in: u32,
-    theme_in: PixelTheme = default_theme(),
 ) -> RenderedScreen {
     let sess = BoardUiSession.new(spec)
     sess.render(.List {
@@ -225,7 +168,6 @@ pub fn render_list(
         items: clone_list_items(items),
         empty_text: empty_text.clone(),
         page: page_in,
-        theme: theme_in.clone(),
     })
 }
 
@@ -235,84 +177,41 @@ pub fn render_detail(
     title: str,
     body: str,
     page_in: u32,
-    theme_in: PixelTheme = default_theme(),
 ) -> RenderedScreen {
     let sess = BoardUiSession.new(spec)
     sess.render(.Detail {
         title: title.clone(),
         body: body.clone(),
         page: page_in,
-        theme: theme_in.clone(),
     })
 }
 
 /// Render the Volume screen via headless `pkg/ui`.
-pub fn render_volume(
-    spec: DisplaySpec,
-    level: u8,
-    theme_in: PixelTheme = default_theme(),
-) -> RenderedScreen {
+pub fn render_volume(spec: DisplaySpec, level: u8) -> RenderedScreen {
     let sess = BoardUiSession.new(spec)
-    sess.render(.Volume { level, theme: theme_in.clone() })
-}
-
-/// Render the paginated Voice selector grid via headless `pkg/ui`.
-pub fn render_voice(
-    spec: DisplaySpec,
-    voices: [VoiceItem],
-    active_id: str,
-    page_in: u32,
-    theme_in: PixelTheme = default_theme(),
-) -> RenderedScreen {
-    let sess = BoardUiSession.new(spec)
-    sess.render(.Voice {
-        voices: clone_voice_items(voices),
-        active_id: active_id.clone(),
-        page: page_in,
-        theme: theme_in.clone(),
-    })
+    sess.render(.Volume { level })
 }
 
 /// Render the Pairing QR screen via headless `pkg/ui`.
-pub fn render_pair(spec: DisplaySpec, companion_name: str, invite: str) -> RenderedScreen {
+pub fn render_pair(spec: DisplaySpec, label: str, invite: str) -> RenderedScreen {
     let sess = BoardUiSession.new(spec)
     sess.render(.Pair {
-        companion_name: companion_name.clone(),
+        label: label.clone(),
         invite: invite.clone(),
     })
 }
 
 /// Render a key/value Stats list via headless `pkg/ui`.
-pub fn render_stats(
-    spec: DisplaySpec,
-    stats: [StatItem],
-    page_in: u32,
-    theme_in: PixelTheme = default_theme(),
-) -> RenderedScreen {
+pub fn render_stats(spec: DisplaySpec, stats: [StatItem], page_in: u32) -> RenderedScreen {
     let sess = BoardUiSession.new(spec)
     sess.render(.Stats {
         stats: clone_stat_items(stats),
         page: page_in,
-        theme: theme_in.clone(),
     })
 }
 
-/// Render a custom card screen via headless `pkg/ui`.
-pub fn render_custom_card(
-    spec: DisplaySpec,
-    params: CustomCardParams,
-    theme_in: PixelTheme = default_theme(),
-) -> RenderedScreen {
+/// Render a structured `CustomCard` screen via headless `pkg/ui`.
+pub fn render_custom_card(spec: DisplaySpec, params: CustomCardParams) -> RenderedScreen {
     let sess = BoardUiSession.new(spec)
-    sess.render(.CustomCard { params: params.clone(), theme: theme_in.clone() })
-}
-
-/// Render a custom pixel-art canvas screen via headless `pkg/ui`.
-pub fn render_custom_canvas(
-    spec: DisplaySpec,
-    params: CustomCanvasParams,
-    theme_in: PixelTheme = default_theme(),
-) -> RenderedScreen {
-    let sess = BoardUiSession.new(spec)
-    sess.render(.CustomCanvas { params: params.clone(), theme: theme_in.clone() })
+    sess.render(.CustomCard { params: params.clone() })
 }
