@@ -631,6 +631,29 @@ pub fn LarkClient.list_terminals(c: LarkClient) -> Vec<TerminalInfo> needs { htt
     parse_terminals(body.view_of())
 }
 
+/// Attaches `terminal` to `companion` (`POST /api/terminals/:id/attach`).
+pub fn LarkClient.attach_terminal(c: LarkClient, terminal: str, companion: str) -> TerminalInfo needs { http.Client } fails { CliError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('{')
+    json_push_kv_str(mut out, true, "companion_id", companion)
+    out.push_byte('}')
+    let payload: str = bytes_to_str_json(out)?
+    let path: str = "/api/terminals/${percent_encode(terminal)}/attach"
+    let body: Vec<u8> = c.request_bytes(http.Method.Post, path, .Some(payload))?
+    let view: [u8] = body.view_of()
+    if view.is_empty() {
+        return TerminalInfo { id: terminal.clone(), companion_id: companion.clone() }
+    }
+    parse_terminal_cursor(std.json.Cursor.new(view))
+}
+
+/// Removes `terminal` from the daemon (`DELETE /api/terminals/:id`).
+pub fn LarkClient.delete_terminal(c: LarkClient, terminal: str) -> ActionAck needs { http.Client } fails { CliError } {
+    let path: str = "/api/terminals/${percent_encode(terminal)}"
+    let body: Vec<u8> = c.request_bytes(http.Method.Delete, path, .None)?
+    parse_ack(body.view_of(), "Removed terminal $terminal.")
+}
+
 /// Speaks `text` directly through `companion` (`POST /api/companions/:id/say`).
 pub fn LarkClient.say(c: LarkClient, companion: str, text: str) -> ActionAck needs { http.Client } fails { CliError } {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()

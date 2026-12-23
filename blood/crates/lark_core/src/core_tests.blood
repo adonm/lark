@@ -974,6 +974,10 @@ test "router: deliver_intercom scoping, RemoteSnapshot JSON contract for web/rem
         router.attach_terminal("term-mint", "mint", .Some(1_795_651_200_000i64))
         router.on_terminal_connected(make_test_terminal_info("term-ember", "esp-box-3", false), .Some(1_795_651_200_000i64))
         router.attach_terminal("term-ember", "ember", .Some(1_795_651_200_000i64))
+        // Verify attach_terminal persists the updated companion_id in SQLite.
+        let persisted_terms = router.list_terminals()?
+        assert persisted_terms.any { t => t.id == "term-mint" && t.companion_id == .Some("mint") }
+        assert persisted_terms.any { t => t.id == "term-ember" && t.companion_id == .Some("ember") }
         let v1 = router.subscribe_version()
         assert v1 > v0
         assert router.wait_change(v0, 1_000_000u64) == .Some(v1)
@@ -1089,5 +1093,13 @@ test "router: deliver_intercom scoping, RemoteSnapshot JSON contract for web/rem
         assert router.timer_list(.Some("mint"), .Some(1_795_651_210_000i64))?.len() == 2u64
         let diag = router.diagnostics()
         assert diag.companions == 2u64 && diag.terminals.len() == 2u64
+
+        // 8. delete_terminal removes both in-memory live state and persisted DB row.
+        assert router.delete_terminal("term-ember")
+        assert !router.delete_terminal("term-ember")
+        let remaining_terms = router.list_terminals()?
+        assert !remaining_terms.any { t => t.id == "term-ember" }
+        assert remaining_terms.any { t => t.id == "term-mint" }
+        assert router.diagnostics().terminals.len() == 1u64
     }
 }

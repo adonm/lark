@@ -1595,7 +1595,8 @@ pub fn Router.on_input(
     apply_ui_effects(r, effects)
 }
 
-/// Reattaches an online terminal to `companion_id` and re-renders Home.
+/// Reattaches a terminal (online or offline) to `companion_id`, persisting the mapping to SQLite
+/// and re-rendering Home when online.
 pub fn Router.attach_terminal(
     r: Router,
     terminal_id: str,
@@ -1603,23 +1604,85 @@ pub fn Router.attach_terminal(
     now_ms_opt: Option<i64> = .None,
 ) needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = now_ms_opt ?? wall_now_ms()
+    let cid = std.text.lower(companion_id)
     let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else {
-            effects.push(UiEffect.Notify)
-            return
+        let prev_term = (try st.db.get_terminal(terminal_id)).ok() ?? .None
+        if st.terminals.remove(terminal_id) is .Some(t) {
+            t.companion_id = cid.clone()
+            t.reply = .None
+            if (t.mode is .Drawer { .. }) || (t.mode is .Recording { .. }) || (t.mode is .Custom { .. }) {
+                transition_mode(mut t, TerminalMode.Idle, "", mut effects)
+            }
+            let saved_ip = if !t.info.ip.is_empty() {
+                t.info.ip.clone()
+            } else {
+                match prev_term {
+                    .Some(p) => p.ip.clone(),
+                    .None => "",
+                }
+            }
+            let saved_created = match prev_term {
+                .Some(p) if !p.created_at.is_empty() => p.created_at.clone(),
+                _ => format_rfc3339_ms(now_ms),
+            }
+            let kind = if !t.info.board.is_empty() {
+                t.info.board.clone()
+            } else {
+                match prev_term {
+                    .Some(p) if !p.kind.is_empty() => p.kind.clone(),
+                    _ => "terminal",
+                }
+            }
+            let _ = try st.db.upsert_terminal(lark_db.Terminal {
+                id: terminal_id.clone(),
+                kind,
+                companion_id: .Some(cid.clone()),
+                ip: saved_ip,
+                port: 0i64,
+                last_seen: now_ms,
+                created_at: saved_created,
+            })
+            let env = build_ui_env(mut st, t.companion_id, now_ms)
+            emit_render_home(mut st.db, mut t, status_of(t), .None, env, mut effects)
+            st.terminals.insert(terminal_id.clone(), move t)
+        } else if prev_term is .Some(p) {
+            let _ = try st.db.upsert_terminal(lark_db.Terminal {
+                companion_id: .Some(cid.clone()),
+                ..p
+            })
         }
-        t.companion_id = std.text.lower(companion_id)
-        t.reply = .None
-        if (t.mode is .Drawer { .. }) || (t.mode is .Recording { .. }) || (t.mode is .Custom { .. }) {
-            transition_mode(mut t, TerminalMode.Idle, "", mut effects)
-        }
-        let env = build_ui_env(mut st, t.companion_id, now_ms)
-        emit_render_home(mut st.db, mut t, status_of(t), .None, env, mut effects)
-        st.terminals.insert(terminal_id.clone(), move t)
         effects.push(UiEffect.Notify)
     }
     apply_ui_effects(r, effects)
+}
+
+/// Removes a terminal from SQLite (`terminals` and `terminal_prefs`), aborts any live turn, and
+/// closes its active TCP connection if online. Returns `true` if the terminal existed.
+pub fn Router.delete_terminal(r: Router, terminal_id: str) -> bool needs { std.sys.Fs } {
+    let existed = Shared.with_mutex(r.state) { mut st =>
+        let was_online = if st.terminals.remove(terminal_id) is .Some(prev) {
+            abort_terminal(mut prev)
+            true
+        } else {
+            false
+        }
+        let was_in_db = ((try st.db.get_terminal(terminal_id)).ok() ?? .None).is_some()
+        if was_in_db || was_online {
+            let _ = try st.db.delete_terminal(terminal_id)
+        }
+        was_online || was_in_db
+    }
+    let disconnected = Shared.with_mutex(r.edge) { mut edge_opt =>
+        match edge_opt {
+            .Some(e) => e.disconnect_terminal(terminal_id),
+            .None => false,
+        }
+    }
+    if existed || disconnected {
+        let _ = r.notifier.notify()
+    }
+    existed || disconnected
 }
 
 /// Sets terminal speaker volume (`0..=100`), persists in `db`, pushes `MSG_VOLUME`, and notifies.

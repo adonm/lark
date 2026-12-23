@@ -1258,6 +1258,27 @@ priv fn unregister_connection(
     }
 }
 
+/// Removes `terminal_id` from the live registry and wakes its connection task to close its socket.
+fn registry_disconnect_terminal(
+    reg: view Shared<Mutex<ServerRegistry>>,
+    wakers: view Shared<Mutex<WakerTable>>,
+    cancels: view Shared<Mutex<PlaybackCancelTable>>,
+    terminal_id: str,
+) -> bool {
+    let cid_opt: Option<u64> = Shared.with_mutex(reg) { mut r =>
+        match r.terminals.remove(terminal_id) {
+            .Some(st) => .Some(st.conn_id),
+            .None => .None,
+        }
+    }
+    if cid_opt is .Some(cid) {
+        cancel_playback_for(cancels, terminal_id)
+        wake_conn(wakers, cid)
+        return true
+    }
+    false
+}
+
 priv fn serve_one_connection(
     move fd: std.os.Fd,
     conn_id: u64,

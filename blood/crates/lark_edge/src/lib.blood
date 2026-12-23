@@ -204,6 +204,11 @@ pub fn Edge.hits(edge: Edge, terminal_id: str) -> Vec<lark_pixel.HitTarget> {
     }
 }
 
+/// Disconnects an active terminal connection (if online), closing its TCP socket cleanly.
+pub fn Edge.disconnect_terminal(edge: Edge, terminal_id: str) -> bool {
+    registry_disconnect_terminal(edge.reg, edge.wakers, edge.cancels, terminal_id)
+}
+
 /// Configures (or updates) the Hex STT loopback endpoint used by `transcribe_pcm` and capture commits.
 pub fn Edge.configure_stt(edge: Edge, endpoint: HexEndpoint) {
     Shared.with_mutex(edge.reg) { mut r =>

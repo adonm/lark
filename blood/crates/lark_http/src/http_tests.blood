@@ -373,6 +373,10 @@ priv fn run_admin_checks(port: u16) -> Option<str>
         if (do_http(.Post, "${base}/api/broadcast", hdr_x_json, .Some("{\"text\":\"Dinner\"}"))?).status != 409u16 {
             return .Some("offline broadcast must be 409")
         }
+        // DELETE missing terminal -> 404
+        if (do_http(.Delete, "${base}/api/terminals/missing-term", hdr_x, .None)?).status != 404u16 {
+            return .Some("DELETE missing terminal must be 404")
+        }
 
         // 6. Intercom 404 unknown / 409 offline
         if (do_http(.Post, "${base}/api/intercom", hdr_x_json, .Some("{\"to\":\"nobody\",\"text\":\"hi\"}"))?).status != 404u16 {

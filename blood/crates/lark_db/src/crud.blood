@@ -228,6 +228,7 @@ pub fn LarkDb.upsert_terminal(mut ldb: LarkDb, input: Terminal) -> Terminal need
 pub fn LarkDb.delete_terminal(mut ldb: LarkDb, id: str) needs { std.sys.Fs } fails { DbError } {
     let params: Vec<bsqlite.OwnedVal> = [val_text(id)]
     let _ = db_exec_params(mut ldb, "DELETE FROM terminals WHERE id = ?", params.view_of())?
+    let _ = db_exec_params(mut ldb, "DELETE FROM terminal_prefs WHERE terminal_id = ?", params.view_of())?
 }
 
 pub fn LarkDb.get_terminal_volume(mut ldb: LarkDb, terminal_id: str) -> i64 needs { std.sys.Fs } fails { DbError } {

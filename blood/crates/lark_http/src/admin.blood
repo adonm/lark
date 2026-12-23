@@ -1300,6 +1300,19 @@ priv fn handle_terminal_item(
         if method == "GET" {
             return HttpResponse.json(200u16, terminal_entry_json(router, tid))
         }
+        if method == "DELETE" {
+            let removed = router.delete_terminal(tid)
+            if !removed {
+                fail http_error(404u16, "Terminal not found")
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("id", tid)
+            w.field_bool("deleted", true)
+            w.end_object()
+            return HttpResponse.json(200u16, w.finish())
+        }
         if method == "PATCH" || method == "PUT" {
             let body = parse_json_object(req)?
             let vol_opt = json_optional_i64(body, "volume")?

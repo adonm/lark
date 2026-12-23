@@ -7,6 +7,9 @@ pub enum CliCommand {
     Help,
     Status,
     Companions,
+    TerminalsList,
+    TerminalsAttach { terminal: str, companion: str },
+    TerminalsDelete { terminal: str },
     Say { companion: str, text: str },
     Ask { companion: str, text: str },
     Intercom { to: str, text: str },
@@ -191,6 +194,24 @@ priv fn parse_library_args(args: [str]) -> CliCommand fails { CliError } {
     CliCommand.LibrarySearch { query, source, limit }
 }
 
+priv fn parse_terminals_args(args: [str]) -> CliCommand fails { CliError } {
+    let usage: str = "Usage: lark terminals [list | attach <terminal> <companion> | rm <terminal>]"
+    if args.len() <= 1 {
+        return CliCommand.TerminalsList
+    }
+    let sub: str = args[1]
+    if sub == "list" && args.len() == 2 {
+        return CliCommand.TerminalsList
+    }
+    if sub == "attach" && args.len() == 4 {
+        return CliCommand.TerminalsAttach { terminal: args[2].clone(), companion: args[3].clone() }
+    }
+    if (sub == "rm" || sub == "remove" || sub == "delete") && args.len() == 3 {
+        return CliCommand.TerminalsDelete { terminal: args[2].clone() }
+    }
+    fail CliError.Usage { msg: usage }
+}
+
 /// Parses CLI arguments (excluding argv[0]) into a typed `CliCommand`.
 pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
     if args.is_empty() {
@@ -205,6 +226,9 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
     }
     if cmd == "companions" {
         return CliCommand.Companions
+    }
+    if cmd == "terminals" || cmd == "terminal" {
+        return parse_terminals_args(args)?
     }
     if cmd == "tui" {
         return CliCommand.Tui
@@ -299,6 +323,7 @@ pub fn help_text() -> str {
     Usage:
       lark status                                       Show server, models, library, companions, terminals
       lark companions                                   List registered companions
+      lark terminals [list|attach <id> <comp>|rm <id>]  List, attach, or remove hardware terminals
       lark say <companion> <text...>                    Speak text on a companion
       lark ask <companion> <text...>                    Ask a companion a question
       lark intercom <to|all> <text...>                  Announce to a room or all rooms
@@ -402,6 +427,23 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
                 out.push("\n")
             }
             write_stdout(out)?
+        },
+        CliCommand.TerminalsList => {
+            let list: Vec<TerminalInfo> = client.list_terminals()?
+            let out: str = ""
+            for i in 0u64..list.len() {
+                out.push(format_terminal_line(list[i]))
+                out.push("\n")
+            }
+            write_stdout(out)?
+        },
+        CliCommand.TerminalsAttach { terminal, companion } => {
+            let updated: TerminalInfo = client.attach_terminal(terminal, companion)?
+            write_stdout("Attached ${updated.id} -> ${updated.companion_id}\n")?
+        },
+        CliCommand.TerminalsDelete { terminal } => {
+            let ack: ActionAck = client.delete_terminal(terminal)?
+            write_stdout("${ack.message}\n")?
         },
         CliCommand.Say { companion, text } => {
             let ack: ActionAck = client.say(companion, text)?
