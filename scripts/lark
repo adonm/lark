@@ -12,6 +12,25 @@ if [[ ${1-} == deploy ]]; then
     exec "$repo/scripts/setup-host.sh" "$@"
 fi
 
+resolve_opencode() {
+    local candidate
+    if [[ -n ${LARK_OPENCODE_BIN:-} && -x $LARK_OPENCODE_BIN ]]; then
+        printf '%s\n' "$LARK_OPENCODE_BIN"
+        return 0
+    fi
+    if candidate=$(command -v opencode 2>/dev/null); then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    for candidate in "$HOME/.opencode/bin/opencode" "$HOME/.local/bin/opencode"; do
+        if [[ -x $candidate ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 resolve_blood() {
     local candidate
     if [[ -n ${LARK_BLOOD_BIN:-} && -x $LARK_BLOOD_BIN ]]; then
@@ -42,5 +61,14 @@ if [[ ! -x $cli_bin ]]; then
     }
     mkdir -p -- "$repo/blood/bin"
     (cd "$repo/blood" && unset CC && "$blood_bin" build lark_cli.main -o "$cli_bin")
+fi
+if [[ ${1-} == auth && ${2-} == login ]]; then
+    opencode_bin=$(resolve_opencode) || {
+        printf 'lark: opencode CLI not found (install opencode or set LARK_OPENCODE_BIN / provider API key in ~/.config/lark/lark.env).\n' >&2
+        exit 1
+    }
+    shift 2
+    "$opencode_bin" auth login "$@"
+    exec "$cli_bin" auth
 fi
 exec "$cli_bin" "$@"

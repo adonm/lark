@@ -18,7 +18,8 @@ Unified native Blood household voice & screen instrument (`lark.service` running
 ## Deploy & Operations
 
 - `~/.local/share/lark/lark deploy` — build native Blood `larkd` + `lark` CLI, refresh `lark.service`, restart, verify `/health`.
-- `~/.local/share/lark/lark status` — verify server health, household voice/weather/DC bot, local models, stations, and online terminals.
+- `~/.local/share/lark/lark status` — verify server health, household voice/weather/DC bot, auth health, local models, stations, and online terminals.
+- `~/.local/share/lark/lark auth [login [provider]]` — inspect non-secret LLM provider auth state or sign in via `opencode auth login` (hot-reloaded by `larkd` without restart).
 - `~/.local/share/lark/lark stations` & `lark rename <station> <name...>` — list and name room stations.
 - `~/.local/share/lark/lark pair` — print the household Delta Chat bot address, pairing link, and scannable terminal QR code.
 - `~/.local/share/lark/lark terminals [list|attach <id> <station>|rm <id>]` — manage hardware terminals.

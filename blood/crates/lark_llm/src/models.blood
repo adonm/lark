@@ -10,7 +10,7 @@ pub const DEFAULT_PRIMARY_MODEL: str = DEFAULT_PRIMARY
 pub const DEFAULT_FALLBACK: str = "opencode-go/claude-haiku-5-5"
 
 /// Default deep reasoning model for hard or multi-step subagent requests.
-pub const DEFAULT_DEEP: str = "google-ai-plan/gemini-4-hydrogen#high"
+pub const DEFAULT_DEEP: str = "opencode/gemini-4-neon#high"
 
 priv const MODEL_META_PRIMARY: str = "model:primary"
 priv const MODEL_META_FALLBACK: str = "model:fallback"

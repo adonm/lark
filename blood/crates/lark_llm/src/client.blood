@@ -240,7 +240,7 @@ pub enum GeminiToolsMode {
 
 /// Serializes a Gemini `streamGenerateContent?alt=sse` request body.
 pub fn build_gemini_request_json(
-    _model: ModelRef,
+    model: ModelRef,
     messages: [ChatMessage],
     tools_mode: GeminiToolsMode = .Functions,
 ) -> str {
@@ -334,6 +334,29 @@ pub fn build_gemini_request_json(
         }
     }
     w.end_array()
+    if model.variant is .Some(v) {
+        let vl = std.text.lower(v.trim())
+        let level: str = if vl == "minimal" {
+            "MINIMAL"
+        } else if vl == "low" {
+            "LOW"
+        } else if vl == "medium" {
+            "MEDIUM"
+        } else if vl == "high" || vl == "max" {
+            "HIGH"
+        } else {
+            ""
+        }
+        if !level.is_empty() {
+            w.key("generationConfig")
+            w.begin_object()
+            w.key("thinkingConfig")
+            w.begin_object()
+            w.field_str("thinkingLevel", level)
+            w.end_object()
+            w.end_object()
+        }
+    }
     match tools_mode {
         .None => (),
         .Functions => write_raw_field(mut w, "tools", tool_schemas_gemini_json()),
@@ -849,6 +872,7 @@ pub fn run_agentic_loop(
         let need_step_gap = false
         let steps: u64 = 0u64
         let emitted_any_delta = false
+        let retried_401 = false
         let attempt_err: Option<LlmError> = .None
 
         while steps < MAX_AGENT_STEPS {
@@ -893,6 +917,15 @@ pub fn run_agentic_loop(
             }
             let step = match step_res {
                 .Ok(s) => s,
+                .Err(LlmError.Http { status: 401u16, msg }) => {
+                    if !emitted_any_delta && !retried_401 {
+                        retried_401 = true
+                        let _ = auth.reload_from_disk(true)
+                        continue
+                    }
+                    attempt_err = .Some(LlmError.Http { status: 401u16, msg })
+                    break
+                }
                 .Err(e) => {
                     attempt_err = .Some(e)
                     break

@@ -6,6 +6,7 @@ namespace lark_cli
 pub enum CliCommand {
     Help,
     Status,
+    Auth,
     Stations,
     Rename { station: str, name: str },
     WeatherGet,
@@ -214,6 +215,12 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
     if cmd == "status" {
         return CliCommand.Status
     }
+    if cmd == "auth" {
+        if args.len() <= 1 || args[1] == "status" {
+            return CliCommand.Auth
+        }
+        fail CliError.Usage { msg: "Usage: lark auth [status | login [provider]]" }
+    }
     if cmd == "stations" || cmd == "station" {
         return CliCommand.Stations
     }
@@ -365,7 +372,8 @@ pub fn help_text() -> str {
     Lark household instrument CLI & TUI (Blood)
 
     Usage:
-      lark status                                       Show server, household, models, stations, terminals
+      lark status                                       Show server, household, auth, models, stations, terminals
+      lark auth [status|login [provider]]               Inspect LLM provider auth health or sign in via opencode
       lark stations                                     List registered stations
       lark rename <station> <name...>                   Rename a room station
       lark weather [location...]                        Show or update household weather location
@@ -444,6 +452,14 @@ pub fn format_status(summary: StatusSummary) -> str {
         }
         out.push("\n")
     }
+    if !summary.auth.providers.is_empty() {
+        out.push("Auth:")
+        for i in 0u64..summary.auth.providers.len() {
+            let p: AuthProviderInfo = summary.auth.providers[i]
+            out.push(" ${p.provider}=${p.state}")
+        }
+        out.push("\n")
+    }
     out.push("Stations (${summary.stations.len()}):\n")
     for i in 0u64..summary.stations.len() {
         out.push(format_station_line(summary.stations[i]))
@@ -462,6 +478,34 @@ priv fn format_models(m: ModelsInfo, show_overrides: bool) -> str {
     let f_mark: str = if show_overrides && m.override_fallback { " (override)" } else { "" }
     let d_mark: str = if show_overrides && m.override_deep { " (override)" } else { "" }
     "primary\t${m.primary}$p_mark\nfallback\t${m.fallback}$f_mark\ndeep\t${m.deep}$d_mark\n"
+}
+
+/// Formats non-secret LLM provider authentication health for `lark auth`.
+pub fn format_auth(info: AuthInfo) -> str {
+    let out: str = "Auth: ok=${info.ok}\n"
+    for i in 0u64..info.providers.len() {
+        let p: AuthProviderInfo = info.providers[i]
+        out.push("  ${p.provider}\t${p.state}\t${p.kind}")
+        if p.has_ttl {
+            if p.ttl_minutes >= 1440i64 {
+                out.push("\tttl=${p.ttl_minutes / 1440i64}d")
+            } else if p.ttl_minutes >= 60i64 {
+                out.push("\tttl=${p.ttl_minutes / 60i64}h")
+            } else if p.ttl_minutes > 0i64 {
+                out.push("\tttl=${p.ttl_minutes}m")
+            } else {
+                out.push("\tttl=expired")
+            }
+        }
+        if p.can_refresh {
+            out.push("\tauto-refresh")
+        }
+        out.push("\n")
+    }
+    if !info.ok {
+        out.push("Run `lark auth login` to refresh credentials (larkd hot-reloads automatically).\n")
+    }
+    out
 }
 
 /// Formats `lark pair` output including a scannable UTF-8 half-block terminal QR code via `adonm/blood-qr`.
@@ -500,6 +544,10 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
         CliCommand.Status => {
             let summary: StatusSummary = client.get_status()?
             write_stdout(format_status(summary))?
+        },
+        CliCommand.Auth => {
+            let info: AuthInfo = client.get_auth()?
+            write_stdout(format_auth(info))?
         },
         CliCommand.Stations => {
             let list: Vec<StationInfo> = client.list_stations()?

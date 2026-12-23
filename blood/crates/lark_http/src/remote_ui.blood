@@ -930,12 +930,31 @@ priv fn render_settings_tab(
     }
     h.close("section")
 
-    // 3. LLM Model Roles
+    // 3. LLM Model Roles & Provider Auth
     if snap.models is .Some(ms) {
         h.open("section", [("class", "card")])
         h.open("h2", [("class", "card-title")])
         h.text("Model Roles")
         h.close("h2")
+        if router.auth_health() is .Some(ah) && !ah.providers.is_empty() {
+            let parts: Vec<str> = []
+            for p in ah.providers {
+                let ttl_s = match p.ttl_minutes {
+                    .Some(m) if m >= 1440i64 => " (${m / 1440i64}d)"
+                    .Some(m) if m >= 60i64 => " (${m / 60i64}h)"
+                    .Some(m) if m > 0i64 => " (${m}m)"
+                    .Some(_) => " (expired)"
+                    .None => ""
+                }
+                parts.push("${p.provider}: ${p.state}${ttl_s}")
+            }
+            h.open("p", [("class", "meta-line")])
+            h.text("Auth: ${std.text.join(parts, " · ")}")
+            if !ah.ok {
+                h.text(" — run `lark auth login` on host to refresh.")
+            }
+            h.close("p")
+        }
         h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "stack-form")])
         append_hidden_csrf(mut h, csrf_token, "models_save", "settings")
         h.open("div", [("class", "field-group")])

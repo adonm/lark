@@ -164,7 +164,7 @@ pub fn TuiState.selected_station_name(s: TuiState) -> str {
 
 /// Applies a fetched `StatusSummary` snapshot into `s`, clamping selection bounds cleanly.
 pub fn TuiState.apply_status(mut s: TuiState, move summary: StatusSummary) {
-    let StatusSummary { health, household, stations, terminals, models } = move summary
+    let StatusSummary { health, household, stations, terminals, auth: _, models } = move summary
     s.health = health
     s.household = household
     s.stations = stations

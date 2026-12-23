@@ -93,6 +93,24 @@ pub struct ModelsInfo {
     pub override_deep: bool = false,
 }
 
+/// Non-secret auth status for one LLM provider returned by `/api/auth`.
+@derive(Eq, Show)
+pub struct AuthProviderInfo {
+    pub provider: str = "",
+    pub state: str = "missing",
+    pub kind: str = "none",
+    pub ttl_minutes: i64 = 0,
+    pub has_ttl: bool = false,
+    pub can_refresh: bool = false,
+}
+
+/// Aggregate LLM provider authentication summary returned by `/api/auth`.
+@derive(Eq, Show)
+pub struct AuthInfo {
+    pub ok: bool = false,
+    pub providers: Vec<AuthProviderInfo> = [],
+}
+
 /// Combined status snapshot for `lark status` and the interactive TUI.
 @derive(Eq, Show)
 pub struct StatusSummary {
@@ -100,6 +118,7 @@ pub struct StatusSummary {
     pub household: HouseholdInfo = HouseholdInfo {},
     pub stations: Vec<StationInfo> = [],
     pub terminals: Vec<TerminalInfo> = [],
+    pub auth: AuthInfo = AuthInfo {},
     pub models: Option<ModelsInfo> = .None,
 }
 
@@ -412,6 +431,30 @@ priv fn parse_terminals(bytes: [u8]) -> Vec<TerminalInfo> {
     out
 }
 
+priv fn parse_auth(bytes: [u8]) -> AuthInfo {
+    if bytes.is_empty() { return AuthInfo {} }
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let ok: bool = cursor_field_bool(root, "ok", false)
+    let providers: Vec<AuthProviderInfo> = []
+    let arr_opt: Option<std.json.Cursor> = try { root.get_field("providers")? } catch { std.json.Bad { .. } => .None }
+    if arr_opt is .Some(arr) {
+        loop {
+            let elem_opt: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(elem) = elem_opt else { break }
+            let has_ttl: bool = cursor_has_non_null(elem, "ttl_minutes")
+            providers.push(AuthProviderInfo {
+                provider: cursor_field_str(elem, "provider", ""),
+                state: cursor_field_str(elem, "state", "missing"),
+                kind: cursor_field_str(elem, "kind", "none"),
+                ttl_minutes: if has_ttl { cursor_field_i64(elem, "ttl_minutes", 0) } else { 0 },
+                has_ttl,
+                can_refresh: cursor_field_bool(elem, "can_refresh", false),
+            })
+        }
+    }
+    AuthInfo { ok, providers }
+}
+
 priv fn parse_models(bytes: [u8]) -> ModelsInfo {
     if bytes.is_empty() { return ModelsInfo {} }
     let root: std.json.Cursor = std.json.Cursor.new(bytes)
@@ -618,6 +661,13 @@ pub fn LarkClient.get_status(c: LarkClient) -> StatusSummary needs { http.Client
     }
     let station_bytes: Vec<u8> = c.request_bytes(http.Method.Get, "/api/stations", .None)?
     let term_bytes: Vec<u8> = c.request_bytes(http.Method.Get, "/api/terminals", .None)?
+    let auth_bytes: Vec<u8> = try {
+        c.request_bytes(http.Method.Get, "/api/auth", .None)?
+    } catch {
+        CliError.Http { .. } | CliError.Transport { .. } | CliError.Json { .. }
+            | CliError.Usage { .. } | CliError.Config { .. } | CliError.Firmware { .. }
+            | CliError.Io { .. } => [],
+    }
     let models: Option<ModelsInfo> = try {
         let mb: Vec<u8> = c.request_bytes(http.Method.Get, "/api/models", .None)?
         .Some(parse_models(mb.view_of()))
@@ -631,8 +681,15 @@ pub fn LarkClient.get_status(c: LarkClient) -> StatusSummary needs { http.Client
         household: parse_household(hh_bytes.view_of()),
         stations: parse_stations(station_bytes.view_of()),
         terminals: parse_terminals(term_bytes.view_of()),
+        auth: parse_auth(auth_bytes.view_of()),
         models,
     }
+}
+
+/// Fetches non-secret LLM provider authentication health (`GET /api/auth`).
+pub fn LarkClient.get_auth(c: LarkClient) -> AuthInfo needs { http.Client } fails { CliError } {
+    let body: Vec<u8> = c.request_bytes(http.Method.Get, "/api/auth", .None)?
+    parse_auth(body.view_of())
 }
 
 /// Fetches household configuration and live weather (`GET /api/household`).

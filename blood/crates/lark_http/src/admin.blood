@@ -20,8 +20,13 @@ priv fn write_health_object(
     mut w: std.json.Writer,
     config: HttpConfig,
     router: lark_core.Router,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, std.sys.Clock } {
     let diag = router.diagnostics()
+    let auth_opt = router.auth_health()
+    let opencode_ok = match auth_opt {
+        .Some(ah) => ah.ok,
+        .None => config.opencode,
+    }
     let stt_ready = (diag.models.lookup("stt") ?? "") == "ready"
     let tts_ready = (diag.models.lookup("tts") ?? "") == "ready"
     let smart_turn_ready = (diag.models.lookup("smart_turn") ?? "") == "ready"
@@ -32,7 +37,7 @@ priv fn write_health_object(
 
     w.begin_object()
     w.field_bool("ok", true)
-    w.field_bool("opencode", config.opencode)
+    w.field_bool("opencode", opencode_ok)
     w.field_bool("stt", stt_ready)
     w.field_bool("tts", tts_ready)
     w.field_bool("deltachat", config.deltachat)
@@ -47,6 +52,9 @@ priv fn write_health_object(
         w.end_object()
     }
     w.end_object()
+    if auth_opt is .Some(ah) {
+        w.field("auth", ah)
+    }
     w.field_u64("stations", diag.stations)
     w.field_u64("terminals", diag.terminals.len())
     if diag.weather is .Some(wx) {
@@ -56,7 +64,7 @@ priv fn write_health_object(
 }
 
 /// Handles `GET /health` (unauthenticated health summary).
-pub fn handle_health(config: HttpConfig, router: lark_core.Router) -> HttpResponse needs { std.sys.Fs } {
+pub fn handle_health(config: HttpConfig, router: lark_core.Router) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
     let w = std.json.Writer.new()
     write_health_object(mut w, config, router)
     HttpResponse.json(200u16, w.finish())
@@ -396,6 +404,15 @@ pub fn handle_admin(
     require_admin_auth(config, req)?
     let path = req.path
     let method = req.method
+
+    // --- /api/auth ---
+    if path == "/api/auth" && method == "GET" {
+        let summary = router.auth_health() ?? lark_llm.AuthHealthSummary {
+            ok: config.opencode,
+            providers: [],
+        }
+        return HttpResponse.json(200u16, std.json.encode(summary))
+    }
 
     // --- /api/status ---
     if path == "/api/status" && method == "GET" {

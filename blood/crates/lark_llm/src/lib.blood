@@ -105,6 +105,27 @@ pub fn Brain.get_models(brain: Brain, mut db: lark_db.LarkDb) -> ModelConfigView
     load_model_config(mut db, brain.config.env_models)?
 }
 
+/// Evaluates non-secret provider authentication health for the active `primary`, `fallback`,
+/// and `deep` model roles (automatically hot-reloading disk credential files if modified).
+pub fn Brain.auth_health(
+    mut brain: Brain,
+    mut db: lark_db.LarkDb,
+    now_ms: i64,
+) -> AuthHealthSummary needs { std.sys.Fs } {
+    let mv = (try load_model_config(mut db, brain.config.env_models)).ok() ?? ModelConfigView {
+        primary: DEFAULT_PRIMARY,
+        fallback: DEFAULT_FALLBACK,
+        deep: DEFAULT_DEEP,
+        defaults: default_model_specs(),
+        overrides: ModelOverrides {},
+    }
+    let providers: Vec<str> = []
+    if (try parse_model_spec(mv.primary)).ok() is .Some(m) { providers.push(m.provider_id) }
+    if (try parse_model_spec(mv.fallback)).ok() is .Some(m) { providers.push(m.provider_id) }
+    if (try parse_model_spec(mv.deep)).ok() is .Some(m) { providers.push(m.provider_id) }
+    brain.auth.health_summary(now_ms, providers.view_of())
+}
+
 /// Validates and persists a model override patch (or reset) in `db`.
 pub fn Brain.set_models(
     brain: Brain,

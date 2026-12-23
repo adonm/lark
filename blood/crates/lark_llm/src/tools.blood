@@ -1149,7 +1149,7 @@ priv fn run_web_tool(
     web_cache: WebCache,
     wiki_base: str,
     exa_url: str,
-) -> ToolResult needs { http.Client, std.sys.Clock } fails { LlmError } {
+) -> ToolResult needs { http.Client, std.sys.Fs, std.sys.Clock } fails { LlmError } {
     let obj = expect_json_object(args_json, "web")?
     check_only_keys(obj, WEB_KEYS, "web")?
     let .Some(action) = opt_str_field(obj, "action", "web", 1u64, 16u64)? else {

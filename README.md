@@ -136,7 +136,8 @@ Use `~/.local/share/lark/lark` (or `./scripts/lark` from the checkout), or put
 
 | Command | Purpose |
 | --- | --- |
-| `lark status` | Health, household voice/weather/DC bot, models, stations, and terminals. |
+| `lark status` | Health, household voice/weather/DC bot, auth, models, stations, and terminals. |
+| `lark auth [status\|login [provider]]` | Inspect LLM provider auth health (TTL, refresh state) or run `opencode auth login` (auto hot-reloaded by `larkd`). |
 | `lark stations` | List registered room stations. |
 | `lark rename <station> <name...>` | Rename a station (e.g. `lark rename station-33d8 Kitchen`). |
 | `lark weather [location...]` | Show live weather or geocode & update the household weather location. |
@@ -225,9 +226,11 @@ fetch backed by a 10-minute `pkg/cache` LRU), `lark_emit`, `lark_audio`, `lark_d
 `lark_led` tools in-process. Default models:
 `opencode-go/deepseek-v4.1-flash-fast#max` (primary),
 `opencode-go/claude-haiku-5-5` (fallback), and
-`google-ai-plan/gemini-4-hydrogen#high` (deep subagent). Switch models anytime
-with `lark models set`, `/remote` → **System**, or `LARK_MODEL_*` in
-`~/.config/lark/lark.env`.
+`opencode/gemini-4-neon#high` (deep subagent). `AuthStore` hot-reloads
+`opencode.db` / `auth.json` on change, persists refreshed OAuth tokens to
+`~/.local/share/lark/auth-cache.json`, and retries once after reload on HTTP
+`401`. Switch models anytime with `lark models set`, `/remote` → **System**, or
+`LARK_MODEL_*` in `~/.config/lark/lark.env`.
 
 ## Where next
 

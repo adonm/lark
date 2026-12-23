@@ -887,7 +887,7 @@ pub fn web_search(
     now_ms: i64,
     wiki_base: str = WIKIPEDIA_BASE_URL,
     exa_url: str = EXA_MCP_URL,
-) -> str needs { http.Client, std.sys.Clock } fails { LlmError } {
+) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } fails { LlmError } {
     let trimmed = query.trim()
     if trimmed.is_empty() {
         fail LlmError.ToolInput { msg: "web.query is required for search" }
@@ -919,10 +919,13 @@ pub fn web_search(
     // 2. Secondary: Gemini Google Search grounding when a valid Gemini credential is available.
     let candidate_models: Vec<ModelRef> = []
     let dp = std.text.lower(deep_model.provider_id)
-    if dp == "google-ai-plan" || dp == "google" {
+    if dp == "google-ai-plan" || dp == "google" || deep_model.id.starts_with("gemini-") {
         candidate_models.push(deep_model.clone())
-    } else {
+    }
+    if dp != "google-ai-plan" {
         candidate_models.push(ModelRef { provider_id: "google-ai-plan", id: "gemini-2.5-flash" })
+    }
+    if dp != "google" {
         candidate_models.push(ModelRef { provider_id: "google", id: "gemini-2.5-flash" })
     }
 

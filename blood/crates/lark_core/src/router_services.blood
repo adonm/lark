@@ -818,6 +818,24 @@ pub fn Router.get_models(r: Router) -> lark_llm.ModelConfigView needs { std.sys.
     }
 }
 
+/// Evaluates non-secret LLM provider authentication health for the attached `Brain`
+/// (hot-reloading `opencode.db` / `auth.json` if modified on disk).
+pub fn Router.auth_health(r: Router) -> Option<lark_llm.AuthHealthSummary> needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_now_ms()
+    Shared.with_mutex(r.state) { mut st =>
+        let b_slot = std.mem.replace(mut st.brain, .None)
+        match move b_slot {
+            .Some(b) => {
+                let summary = b.auth_health(mut st.db, now_ms)
+                let prev = std.mem.replace(mut st.brain, .Some(move b))
+                if move prev is .Some(extra) { lark_llm.Brain.close(move extra) }
+                .Some(summary)
+            }
+            .None => .None,
+        }
+    }
+}
+
 /// Updates persisted LLM model overrides and notifies SSE listeners.
 pub fn Router.set_models(r: Router, patch: lark_llm.ModelPatch) -> lark_llm.ModelConfigView needs { std.sys.Fs } fails { lark_llm.LlmError } {
     let view = Shared.with_mutex(r.state) { mut st =>
