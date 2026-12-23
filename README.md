@@ -225,7 +225,7 @@ Gemini `googleSearch` and Wikipedia REST fallbacks, plus SSRF-safe HTML-to-text
 fetch backed by a 10-minute `pkg/cache` LRU), `lark_emit`, `lark_audio`, `lark_display`, and
 `lark_led` tools in-process. Default models:
 `opencode-go/deepseek-v4.1-flash-fast#max` (primary),
-`opencode-go/claude-haiku-5-5` (fallback), and
+`opencode-go/glm-5.3-fast` (fallback), and
 `opencode/gemini-4-neon#high` (deep subagent). `AuthStore` hot-reloads
 `opencode.db` / `auth.json` on change, persists refreshed OAuth tokens to
 `~/.local/share/lark/auth-cache.json`, and retries once after reload on HTTP

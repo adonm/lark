@@ -85,8 +85,8 @@ priv fn make_sample_tui_state() -> TuiState {
         ],
         models: .Some(ModelsInfo {
             primary: "opencode-go/deepseek-v4.1-flash-fast#max",
-            fallback: "opencode-go/claude-haiku-5-5",
-            deep: "google-ai-plan/gemini-4-hydrogen#high",
+            fallback: "opencode-go/glm-5.3-fast",
+            deep: "opencode/gemini-4-neon#high",
             override_primary: true,
         }),
     }

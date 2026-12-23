@@ -129,7 +129,7 @@ On disk under `~/.local/share/lark/`:
 | Role | Default model |
 | --- | --- |
 | Primary (`lark`) | `opencode-go/deepseek-v4.1-flash-fast#max` |
-| Fallback | `opencode-go/claude-haiku-5-5` |
+| Fallback | `opencode-go/glm-5.3-fast` |
 | Deep subagent (`deep`) | `opencode/gemini-4-neon#high` |
 
 | Tool | Purpose |

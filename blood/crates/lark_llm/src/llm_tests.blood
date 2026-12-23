@@ -222,7 +222,7 @@ test "model_spec parses formats and rejects invalid specs" {
 
     let f = parse_model_spec(DEFAULT_FALLBACK)?
     assert f.provider_id == "opencode-go"
-    assert f.id == "claude-haiku-5-5"
+    assert f.id == "glm-5.3-fast"
     assert f.variant is .None
     assert format_model_spec(f) == DEFAULT_FALLBACK
 
@@ -402,11 +402,16 @@ test "auth loads credentials from bsqlite opencode.db and auth.json and resolves
         assert ep_go_ds.headers.contains(("x-opencode-org-id", "org-42"))
 
         // opencode-go Claude -> Anthropic messages + x-opencode-org-id
-        let ep_go_cl = resolve_endpoint(parse_model_spec(DEFAULT_FALLBACK)?, oc_cred, .None, .None)?
+        let ep_go_cl = resolve_endpoint(parse_model_spec("opencode-go/claude-haiku-5-5")?, oc_cred, .None, .None)?
         assert ep_go_cl.url == "https://opencode.ai/zen/go/v1/messages"
         assert ep_go_cl.protocol == ProviderProtocol.AnthropicMessages
         assert ep_go_cl.headers.contains(("x-opencode-org-id", "org-42"))
         assert ep_go_cl.headers.contains(("anthropic-version", "2023-06-01"))
+
+        // opencode-go open-weight fallback (GLM 5.3 Fast) -> OpenAI chat completions
+        let ep_go_fb = resolve_endpoint(parse_model_spec(DEFAULT_FALLBACK)?, oc_cred, .None, .None)?
+        assert ep_go_fb.url == "https://opencode.ai/zen/go/v1/chat/completions"
+        assert ep_go_fb.protocol == ProviderProtocol.OpenAiChat
 
         // opencode Zen OpenAI
         let ep_zen = resolve_endpoint(parse_model_spec("opencode/gpt-5")?, oc_cred, .None, .None)?

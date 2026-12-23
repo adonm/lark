@@ -7,7 +7,7 @@ pub const DEFAULT_PRIMARY: str = "opencode-go/deepseek-v4.1-flash-fast#max"
 pub const DEFAULT_PRIMARY_MODEL: str = DEFAULT_PRIMARY
 
 /// Default fallback model used on stall timeout or transient 403/429/503 responses.
-pub const DEFAULT_FALLBACK: str = "opencode-go/claude-haiku-5-5"
+pub const DEFAULT_FALLBACK: str = "opencode-go/glm-5.3-fast"
 
 /// Default deep reasoning model for hard or multi-step subagent requests.
 pub const DEFAULT_DEEP: str = "opencode/gemini-4-neon#high"
