@@ -219,9 +219,9 @@ the tunnel. See [ARCHITECTURE.md](ARCHITECTURE.md#security-and-privacy).
 
 `lark_llm` streams directly to OpenCode Go, OpenCode Zen, OpenAI, Anthropic, and
 Google AI Plan over Blood's pure `pkg/http` + `pkg/tls` client, executing
-`lark_state`, `lark_patch`, `lark_web` (provider-native Google Search grounding,
-Wikipedia REST Summary + OpenSearch, and SSRF-safe HTML-to-text fetch backed by
-a 10-minute `pkg/cache` LRU), `lark_emit`, `lark_audio`, `lark_display`, and
+`lark_state`, `lark_patch`, `lark_web` (fast keyless Exa MCP web search with
+Gemini `googleSearch` and Wikipedia REST fallbacks, plus SSRF-safe HTML-to-text
+fetch backed by a 10-minute `pkg/cache` LRU), `lark_emit`, `lark_audio`, `lark_display`, and
 `lark_led` tools in-process. Default models:
 `opencode-go/deepseek-v4.1-flash-fast#max` (primary),
 `opencode-go/claude-haiku-5-5` (fallback), and

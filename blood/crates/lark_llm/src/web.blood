@@ -2,6 +2,9 @@
 /// Wikipedia REST Summary + OpenSearch, SSRF-safe HTML-to-text fetch, and 10-minute `pkg/cache` LRU.
 namespace lark_llm
 
+/// Default Exa MCP endpoint for fast keyless web search (~350ms, matching OpenCode `websearch`).
+pub const EXA_MCP_URL: str = "https://mcp.exa.ai/mcp"
+
 /// Default Wikipedia base URL (overridable in tests for loopback mock servers).
 pub const WIKIPEDIA_BASE_URL: str = "https://en.wikipedia.org"
 
@@ -669,7 +672,106 @@ pub fn web_fetch(
     out
 }
 
-// ---- Provider-native grounded web search (Gemini Google Search / Anthropic) -
+// ---- Exa MCP fast web search (keyless, ~350ms) ------------------------------
+
+/// Extracts the text payload from an Exa MCP JSON-RPC / SSE (`event: message\ndata: {...}`) response.
+pub fn parse_exa_mcp_response(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let json_candidates: Vec<str> = []
+    if trimmed.starts_with("{") {
+        json_candidates.push(trimmed)
+    } else {
+        for line in raw.lines() {
+            let l = line.trim()
+            if l.starts_with("data:") {
+                let rest: view str = l[5u64..l.len()]
+                let payload = rest.to_owned().trim()
+                if !payload.is_empty() && payload != "[DONE]" {
+                    json_candidates.push(payload)
+                }
+            }
+        }
+    }
+    for cand in json_candidates {
+        let val = match (try std.json.Value.parse(cand)) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        let .Some(res) = val.get_view("result") else { continue }
+        let .Some(content) = res.get_view("content") else { continue }
+        if !content.is_array() { continue }
+        let parts: Vec<str> = []
+        for i in 0u64..content.len() {
+            if content.at_view(i) is .Some(item) {
+                if item.get_view("text") is .Some(tv) {
+                    if tv.as_str() is .Some(s) && !s.trim().is_empty() {
+                        parts.push(s.trim())
+                    }
+                }
+            }
+        }
+        if !parts.is_empty() {
+            return .Some(std.text.join(parts, "\n\n"))
+        }
+    }
+    .None
+}
+
+priv fn run_exa_web_search(
+    query: str,
+    exa_url: str,
+) -> str needs { http.Client } fails { LlmError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", 1u64)
+    w.field_str("method", "tools/call")
+    w.key("params")
+    w.begin_object()
+    w.field_str("name", "web_search_exa")
+    w.key("arguments")
+    w.begin_object()
+    w.field_str("query", query)
+    w.field_u64("numResults", 4u64)
+    w.field_str("type", "fast")
+    w.field_str("livecrawl", "fallback")
+    w.field_u64("contextMaxCharacters", 3_000u64)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    let body_json = w.finish()
+
+    let req0 = http.ClientRequest.post(exa_url)
+        .with_json_body(body_json)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 2_500u64,
+            headers_ms: 5_000u64,
+            total_ms: 6_000u64,
+            idle_ms: 5_000u64,
+        })
+    let req = try {
+        let r1 = req0.with_header("User-Agent", WEB_USER_AGENT)?
+        r1.with_header("Accept", "application/json, text/event-stream")?
+    } catch {
+        err => fail LlmError.Web { msg: "invalid exa request header: ${std.text.show(err)}" },
+    }
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail LlmError.Web { msg: "exa search failed: ${err.describe()}" },
+    }
+    if !resp.is_ok() {
+        fail LlmError.Web { msg: "exa search HTTP ${resp.status}" }
+    }
+    let raw = std.text.from_utf8_lossy(resp.bytes())
+    let .Some(text) = parse_exa_mcp_response(raw) else {
+        fail LlmError.Web { msg: "exa search returned empty results" }
+    }
+    clamp_text_chars(text, 3_200u64)
+}
+
+// ---- Provider-native grounded web search (Gemini Google Search) -------------
 
 priv struct SearchSource {
     title: str,
@@ -774,9 +876,9 @@ priv fn run_gemini_grounded_search(
     (answer.trim(), sources)
 }
 
-/// Runs a live web search using provider-native search grounding (Gemini `googleSearch`)
-/// when configured, falling back seamlessly to `web_wiki` otherwise. Results are cached
-/// for 10 minutes in `web_cache`.
+/// Runs a live web search via fast keyless Exa MCP (`web_search_exa`), falling back to
+/// Gemini `googleSearch` grounding (when configured) and then Wikipedia REST API.
+/// Results are cached for 10 minutes in `web_cache`.
 pub fn web_search(
     query: str,
     mut auth: AuthStore,
@@ -784,18 +886,37 @@ pub fn web_search(
     web_cache: WebCache,
     now_ms: i64,
     wiki_base: str = WIKIPEDIA_BASE_URL,
+    exa_url: str = EXA_MCP_URL,
 ) -> str needs { http.Client, std.sys.Clock } fails { LlmError } {
     let trimmed = query.trim()
     if trimmed.is_empty() {
         fail LlmError.ToolInput { msg: "web.query is required for search" }
     }
     let now_ns = std.sys.Clock.now()
-    let cache_key = "search:${std.text.lower(trimmed)}"
+    let cache_key = "search:${exa_url}:${std.text.lower(trimmed)}"
     if web_cache.get(cache_key, now_ns) is .Some(hit) {
         return hit
     }
 
-    // Prefer the configured deep model when it is a Gemini provider; otherwise probe google-ai-plan / google.
+    // 1. Primary: fast keyless Exa MCP web search (~350ms, matching OpenCode websearch).
+    if !exa_url.trim().is_empty() {
+        if (try run_exa_web_search(trimmed, exa_url)).ok() is .Some(results_text) {
+            if !results_text.is_empty() {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_str("source", "web_search")
+                w.field_str("query", trimmed)
+                w.field_str("results", results_text)
+                w.end_object()
+                let out = w.finish()
+                web_cache.put(cache_key, out, now_ns)
+                return out
+            }
+        }
+    }
+
+    // 2. Secondary: Gemini Google Search grounding when a valid Gemini credential is available.
     let candidate_models: Vec<ModelRef> = []
     let dp = std.text.lower(deep_model.provider_id)
     if dp == "google-ai-plan" || dp == "google" {

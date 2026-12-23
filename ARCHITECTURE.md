@@ -136,7 +136,7 @@ On disk under `~/.local/share/lark/`:
 | --- | --- |
 | `lark_state` | Read household settings, stations (including `owner_name`), terminals, messages, timers, and notes. |
 | `lark_patch` | Update terminal volume, household voice/weather, station fields (`name`, `owner_name`, `voice`, `auto_listen`), atomic versioned notes, or timers. |
-| `lark_web` | Fast online lookup: live Google Search grounding (`action="search"`), Wikipedia REST Summary + OpenSearch (`action="wiki"`), or SSRF-safe HTML-to-text fetch (`action="fetch"`), cached in `pkg/cache` (10 min TTL). |
+| `lark_web` | Fast online lookup: keyless Exa MCP live web search (~350 ms, with Gemini `googleSearch` fallback), Wikipedia REST Summary + OpenSearch (`action="wiki"`), or SSRF-safe HTML-to-text fetch (`action="fetch"`), cached in `pkg/cache` (10 min TTL). |
 | `lark_emit` | Speak a line on a station or send a room-to-room intercom. |
 | `lark_audio` | Sample-exact metronome, short hum/chime/pluck tune, ambient soundscape, or stop. |
 | `lark_display` | Render structured `CustomCard` readouts, adjust brightness, or clear custom cards. |

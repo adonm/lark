@@ -1148,6 +1148,7 @@ priv fn run_web_tool(
     deep_model: ModelRef,
     web_cache: WebCache,
     wiki_base: str,
+    exa_url: str,
 ) -> ToolResult needs { http.Client, std.sys.Clock } fails { LlmError } {
     let obj = expect_json_object(args_json, "web")?
     check_only_keys(obj, WEB_KEYS, "web")?
@@ -1170,7 +1171,7 @@ priv fn run_web_tool(
     }
     let .Some(q) = query else { fail LlmError.ToolInput { msg: "web.query is required for search" } }
     let now_ms = current_now_ms(ctx)
-    let json = web_search(q, mut auth, deep_model, web_cache, now_ms, wiki_base)?
+    let json = web_search(q, mut auth, deep_model, web_cache, now_ms, wiki_base, exa_url)?
     ToolResult { ok: true, json }
 }
 
@@ -1459,6 +1460,7 @@ pub fn execute_tool(
     gate: SpeculationGate,
     cancel: Option<std.tasks.CancelToken>,
     wiki_base: str = WIKIPEDIA_BASE_URL,
+    exa_url: str = EXA_MCP_URL,
 ) -> ToolResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
     let canon = canonical_tool_name(name)
     if canon == "state" {
@@ -1468,7 +1470,7 @@ pub fn execute_tool(
         return run_patch_tool(args_json, ctx, mut db, gate, cancel)?
     }
     if canon == "web" {
-        return run_web_tool(args_json, ctx, mut auth, deep_model, web_cache, wiki_base)?
+        return run_web_tool(args_json, ctx, mut auth, deep_model, web_cache, wiki_base, exa_url)?
     }
     if canon == "emit" {
         return run_emit_tool(args_json, ctx, mut db, gate, cancel)?

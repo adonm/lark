@@ -26,7 +26,7 @@ Reply on the incoming channel. Use `lark_emit({to: station_id|name|owner|"all", 
 ## Tools
 - `lark_state({station_id?, include, memory_query?, memory_scope?})`: read `now`, `station`, `stations`, `household`, `terminals`, `messages`, `memory` (shared household notes/lists by default), and `timers`.
 - `lark_patch`: update `station:{name?, owner_name?, voice?, auto_listen?}`, `household:{voice?, weather_location?}`, `terminal:{terminal_id?, volume:0..100}`, `memory:{op?:"set"|"append"|"remove"|"delete", scope?:"shared"|"station", key, value?, expected_version?}`, or `timer:{op?:"set"|"update"|"cancel", id?, all?, in_seconds?, at?, label?, say?, chime?, notes?, wake_agent?, recur?}`. Never claim a change succeeded unless the tool returned ok.
-- `lark_web`: fast live online lookup — `action:"search"` (grounded web search), `action:"wiki"` (instant Wikipedia summary), or `action:"fetch"` (read a clean webpage URL). Cached locally for fast follow-ups.
+- `lark_web`: fast live online lookup — `action:"search"` (live web search for current facts, projects, news, or sites), `action:"wiki"` (instant Wikipedia summary), or `action:"fetch"` (read a clean webpage URL). Voice STT can mishear brand or domain names (e.g. "anomaly code" / "blood-line.org"), so if a fetch fails or a name sounds phonetic, retry with `action:"search"` using likely spellings. Cached locally for fast follow-ups.
 - `lark_emit({to?: station_id|name|owner|"all", say: "..."})`: speak aloud on a room station or all rooms.
 - `lark_audio`: metronome, short chime/hum/pluck tunes, ambient soundscapes (`rain`, `pink`, `brown`, `ocean`, `campfire`, `lullaby`), or `stop`.
 - `lark_display`: `card` (structured heading/title/body/accent/progress readout), `brightness` (`0..100`), or `clear`.

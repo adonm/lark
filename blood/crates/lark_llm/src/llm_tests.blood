@@ -909,6 +909,15 @@ priv fn run_mock_sse_server(
             continue
         }
 
+        if raw_req.starts_with("POST /exa/mcp") {
+            let evs: Vec<str> = [
+                "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Title: anomalyco/blood\\nURL: https://github.com/anomalyco/blood\\nA stupidly fast systems programming language.\"}]}}",
+            ]
+            send_sse_response(client_fd, evs.view_of())
+            std.sys.Net.close_quiet(move client_fd)
+            continue
+        }
+
         if raw_req.starts_with("POST /gemini/models/") {
             let evs: Vec<str> = [
                 "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Perth is currently sunny.\"}]},\"groundingMetadata\":{\"groundingChunks\":[{\"web\":{\"title\":\"BOM Perth\",\"uri\":\"https://bom.gov.au/perth\"}}]}}]}",
@@ -990,8 +999,9 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
         // 7: OAuth refresh via ClientFetch
         // 8: lark_web wiki (second call hits cache!)
         // 9: lark_web fetch HTML->text (second call hits cache!)
-        // 10: lark_web search via Gemini googleSearch grounding
-        let total_requests: u64 = 10u64
+        // 10: lark_web search via Exa MCP primary (second call hits cache!)
+        // 11: lark_web search fallback via Gemini googleSearch grounding (when exa_url="")
+        let total_requests: u64 = 11u64
 
         let client_err: Option<LlmError> = scope {
             let server_task = fork {
@@ -1169,10 +1179,26 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                         )?
                         assert rf2.json == rf1.json
 
+                        let exa_mock = "http://127.0.0.1:${port}/exa/mcp"
+                        let re1 = execute_tool(
+                            "lark_web",
+                            "{\"action\":\"search\",\"query\":\"anomalyco blood language\"}",
+                            w_ctx, mut db, mut web_auth, deep_m, wc, web_gate, .None, wiki_base, exa_mock,
+                        )?
+                        assert re1.json.contains("web_search")
+                        assert re1.json.contains("anomalyco/blood")
+                        // Second identical Exa search hits pkg/cache!
+                        let re2 = execute_tool(
+                            "lark_web",
+                            "{\"action\":\"search\",\"query\":\"anomalyco blood language\"}",
+                            w_ctx, mut db, mut web_auth, deep_m, wc, web_gate, .None, wiki_base, exa_mock,
+                        )?
+                        assert re2.json == re1.json
+
                         let rs1 = execute_tool(
                             "lark_web",
                             "{\"action\":\"search\",\"query\":\"Perth weather news\"}",
-                            w_ctx, mut db, mut web_auth, deep_m, wc, web_gate, .None, wiki_base,
+                            w_ctx, mut db, mut web_auth, deep_m, wc, web_gate, .None, wiki_base, "",
                         )?
                         assert rs1.json.contains("google_search")
                         assert rs1.json.contains("Perth is currently sunny.")
@@ -1196,19 +1222,21 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
         let bodies = std.sync.Shared.with_mutex<MockServerRecord, Vec<str>>(rec) { mut st =>
             st.bodies.clone()
         }
-        assert bodies.len() == 10u64
+        assert bodies.len() == 11u64
         // Request 4 (index 3) is fallback: user prompt must appear once.
         assert bodies[3].split("Tell me a joke").len() == 2u64
         // Request 6 (index 5) is Turn 2: Turn 1's 9:00 AM state stripped, live 9:05 AM state kept.
         assert !bodies[5].contains("9:00 AM")
         assert bodies[5].contains("9:05 AM")
         assert bodies[5].contains("First turn")
-        // Request 10 (index 9) is Gemini grounded search with googleSearch tool enabled.
-        assert bodies[9].contains("\"googleSearch\":{}")
+        // Request 10 (index 9) is Exa MCP fast search.
+        assert bodies[9].contains("\"web_search_exa\"")
+        // Request 11 (index 10) is Gemini grounded search fallback with googleSearch tool enabled.
+        assert bodies[10].contains("\"googleSearch\":{}")
     }
 }
 
-test "web html stripping, SSRF guard, and Gemini googleSearch request builder" {
+test "web html stripping, SSRF guard, Exa MCP parser, and Gemini googleSearch request builder" {
     let (title, body) = strip_html_to_text(
         "<html><head><title>A &amp; B</title><style>body{}</style></head><body><!-- secret --><nav>Skip</nav><p>Hello&nbsp;world&#33;</p><script>x=1</script><footer>End</footer></body></html>",
         100u64,
@@ -1231,4 +1259,8 @@ test "web html stripping, SSRF guard, and Gemini googleSearch request builder" {
         GeminiToolsMode.GoogleSearch,
     )
     assert gem_json.contains("\"tools\":[{\"googleSearch\":{}}]")
+
+    let exa_parsed = parse_exa_mcp_response("event: message\ndata: {\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Blood language\"}]}}\n\n")
+    assert exa_parsed == .Some("Blood language")
+    assert parse_exa_mcp_response("{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Plain JSON\"}]}}") == .Some("Plain JSON")
 }
