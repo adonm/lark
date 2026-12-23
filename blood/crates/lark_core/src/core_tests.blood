@@ -1103,3 +1103,119 @@ test "router: deliver_intercom scoping, RemoteSnapshot JSON contract for web/rem
         assert router.diagnostics().terminals.len() == 1u64
     }
 }
+
+test "follow-up auto-listen guards, silent NotCaught, Menu toggle, and two-phase OpenTunnel remote URLs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Closing reply & follow-up closer classifiers
+        assert is_closing_reply("Sweet dreams! [done]", "Sweet dreams!")
+        assert is_closing_reply("Goodnight, sleep well!", "Goodnight, sleep well!")
+        assert is_closing_reply("Okay, bye!", "Okay, bye!")
+        assert !is_closing_reply("Maybe later we can play trivia?", "Maybe later we can play trivia?")
+        assert !is_closing_reply("Mars has two moons, Phobos and Deimos.", "Mars has two moons, Phobos and Deimos.")
+
+        assert is_follow_up_closer("Never mind.")
+        assert is_follow_up_closer("That's all!")
+        assert is_follow_up_closer("no thanks")
+        assert !is_follow_up_closer("Tell me another joke")
+
+        let tmp = std.test.TempDir.with_prefix("lark-followup")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let db = lark_db.LarkDb.open_memory()?
+        let router = Router.new(
+            RouterConfig { data_dir: tmp.path(), http_port: 8765u16, tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") },
+            move db,
+        )
+        defer Router.release(move router)
+        let _ = router.upsert_companion(lark_db.CompanionUpsert {
+            id: "mint", name: "Mint", owner_name: "Leo", form: "a tiny moss sprite", voice: "zoey", configured: true,
+        })?
+        router.on_terminal_connected(make_test_terminal_info("term-mint", "esp-vocat", true), .Some(1_795_651_200_000i64))
+        router.attach_terminal("term-mint", "mint", .Some(1_795_651_200_000i64))
+
+        // 2. auto_listen defaults to true, persists across toggles, and appears in RemoteSnapshot JSON.
+        assert router.get_auto_listen("mint")
+        assert router.snapshot("mint").companion.auto_listen
+        assert !router.set_auto_listen("mint", false)
+        assert !router.get_auto_listen("mint")
+        assert !router.snapshot("mint").companion.auto_listen
+        assert router.snapshot("mint").to_json().contains("\"auto_listen\":false")
+        assert router.set_auto_listen("mint", true)
+
+        // 3. Silent NotCaught (follow_up=true or had_speech=false) returns silently to Idle (never Speaking).
+        router.on_not_caught("term-mint", .Some(1_795_651_205_000i64), false, false)
+        assert router.snapshot("mint").companion.live_state == "idle"
+        router.on_not_caught("term-mint", .Some(1_795_651_206_000i64), true, true)
+        assert router.snapshot("mint").companion.live_state == "idle"
+        // Manual tap with real speech that failed STT speaks NOT_CAUGHT_LINE.
+        router.on_not_caught("term-mint", .Some(1_795_651_207_000i64), true, false)
+        assert router.snapshot("mint").companion.live_state == "speaking"
+
+        // 4. Non-eligible speech (speak_phrase / NOT_CAUGHT) never schedules follow-up on PlaybackDone!
+        let sid_nc = router.speak_phrase("term-mint", "Volume 50 percent.", .Some(1_795_651_208_000i64))
+        assert sid_nc is .Some(_)
+        if sid_nc is .Some(sid) {
+            assert router.on_playback_done_sched("term-mint", sid, false, .Some(1_795_651_209_000i64)).is_none()
+        }
+
+        // 5. Eligible conversational speech schedules follow-up, respects mute, stale gen, and streak cap.
+        let sid_ok = speak_phrase_inner(router, "term-mint", "Mars has two small moons.", .Some(1_795_651_210_000i64), true, .None)
+        assert sid_ok is .Some(_)
+        let sched: Option<u64> = match sid_ok {
+            .Some(sid) => router.on_playback_done_sched("term-mint", sid, false, .Some(1_795_651_211_000i64)),
+            .None => .None,
+        }
+        assert sched is .Some(_)
+        if sched is .Some(gen) {
+            // Wrong generation (e.g. user tapped during settle) is rejected.
+            assert !router.try_begin_follow_up("term-mint", gen + 99u64, .Some(1_795_651_212_000i64))
+            // Matching generation opens visual-only follow-up Recording.
+            assert router.try_begin_follow_up("term-mint", gen, .Some(1_795_651_212_000i64))
+            assert router.snapshot("mint").companion.live_state == "recording"
+        }
+
+        // Follow-up closer ("never mind") silently returns to Idle with zero LLM/speech.
+        provide { RouterToolHost(router.share()) } {
+            let closer_res = router.on_commit("term-mint", "never mind", .Some(1_795_651_213_000i64), true)
+            assert closer_res.is_none()
+        }
+        assert router.snapshot("mint").companion.live_state == "idle"
+
+        // Hardware mute switch blocks follow-up scheduling.
+        router.on_sensors("term-mint", lark_edge.TerminalSensors { muted: true }, .Some(1_795_651_214_000i64))
+        let sid_muted = speak_phrase_inner(router, "term-mint", "Still here!", .Some(1_795_651_215_000i64), true, .None)
+        if sid_muted is .Some(sid) {
+            assert router.on_playback_done_sched("term-mint", sid, false, .Some(1_795_651_216_000i64)).is_none()
+        }
+
+        // 6. On-device Menu toggle flips auto_listen cleanly.
+        router.on_pointer("term-mint", "menu", "", .Some(1_795_651_217_000i64))
+        router.on_pointer("term-mint", "menu-autolisten", "autolisten", .Some(1_795_651_218_000i64))
+        assert !router.get_auto_listen("mint")
+        router.on_pointer("term-mint", "menu-autolisten", "autolisten", .Some(1_795_651_219_000i64))
+        assert router.get_auto_listen("mint")
+
+        // 7. Two-phase RemoteManager plan_issue + complete_issue produces clickable HTTPS URLs.
+        let rdb = lark_db.LarkDb.open_memory()?
+        defer lark_db.LarkDb.close(move rdb)
+        let _ = rdb.upsert_companion(lark_db.CompanionUpsert { id: "mint", name: "Mint", configured: true })?
+        let rm = RemoteManager.new(mut rdb, 8765u16, .Some("/usr/local/bin/opentunnel"))
+        let plan1 = rm.plan_issue(mut rdb, "mint", "sam@example.org", "Sam")?
+        assert plan1 is .Create { .. }
+        let url1 = rm.complete_issue(
+            mut rdb,
+            plan1,
+            TunnelResult { stdout: "Route ready: https://abc123.demo.opentunnel.xyz\n", stderr: "", code: 0i32 },
+            "sam@example.org",
+            "Sam",
+            1_795_651_220_000i64,
+        )?
+        assert url1.starts_with("https://abc123.demo.opentunnel.xyz/remote?token=")
+        // Second issue reuses the cached route immediately with .Ready (zero subprocess!).
+        let plan2 = rm.plan_issue(mut rdb, "mint", "sam@example.org", "Sam")?
+        assert plan2 is .Ready { .. }
+        if plan2 is .Ready { url: url2 } {
+            assert url2.starts_with("https://abc123.demo.opentunnel.xyz/remote?token=")
+        }
+    }
+}

@@ -371,7 +371,7 @@ pub enum EdgeEvent {
     RecStart { terminal_id: str, session: u16 }
     RecEnd { terminal_id: str, session: u16, cancelled: bool }
     Speculate { terminal_id: str, seq: u64, transcript: str, speech_at_ms: u64 }
-    Commit { terminal_id: str, seq: u64, transcript: str, speech_at_ms: u64, audio_ms: u64 }
-    NotCaught { terminal_id: str }
+    Commit { terminal_id: str, seq: u64, transcript: str, speech_at_ms: u64, audio_ms: u64, follow_up: bool = false }
+    NotCaught { terminal_id: str, had_speech: bool = true, follow_up: bool = false }
     PlaybackDone { terminal_id: str, stream_id: u32, aborted: bool }
 }

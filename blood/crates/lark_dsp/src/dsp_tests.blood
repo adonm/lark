@@ -582,6 +582,7 @@ test "sanitize_speech strips markdown, code blocks, URLs, bullets, and stage dir
     assert sanitize_speech("Visit https://example.com/path?a=1 right now.") == "Visit right now."
     assert sanitize_speech("Check [Lark docs](https://lark.example/docs) today.") == "Check Lark docs today."
     assert sanitize_speech("Hello [whispers] friend [laughs]!") == "Hello friend !"
+    assert sanitize_speech("Sweet dreams! [done]") == "Sweet dreams!"
     assert sanitize_speech("[SILENT]   \n\t  ") == ""
     // Nested / adversarial constructs still converge cleanly and are idempotent
     let adv1 = sanitize_speech("h*ttp://evil.com [si[silent]lent] -[x] item")

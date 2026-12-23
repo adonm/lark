@@ -87,6 +87,7 @@ priv fn write_companion_entry(
     w.field_bool("online", online)
     w.field_bool("dormant", !online && !comp.configured)
     w.field_str("live_state", snap.companion.live_state)
+    w.field_bool("auto_listen", snap.companion.auto_listen)
     w.end_object()
 }
 
@@ -1138,6 +1139,7 @@ priv fn handle_companion_item(
         let patch_voice = json_optional_text(body, "voice", 64u64)?
         let patch_form = json_optional_text(body, "form", 80u64)?
         let patch_configured = json_optional_bool(body, "configured")?
+        let patch_auto_listen = json_optional_bool(body, "auto_listen")?
         let patch_portrait = json_optional_text(body, "portrait_id", 128u64)?
 
         if patch_voice is .Some(v) {
@@ -1145,6 +1147,9 @@ priv fn handle_companion_item(
                 .Ok(_) => (),
                 .Err(e) => fail map_core_error(e),
             }
+        }
+        if patch_auto_listen is .Some(al) {
+            let _ = router.set_auto_listen(id, al)
         }
         let saved_opt = match (try router.patch_companion(id, lark_db.CompanionPatch {
             name: patch_name,

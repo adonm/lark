@@ -4,6 +4,9 @@
 namespace lark_daemon
 
 priv const EDGE_PUMP_TIMEOUT_MS: u64 = 100u64
+priv const TURN_JOB_CHAN_CAP: u64 = 64u64
+priv const TURN_WORKER_COUNT: u64 = 6u64
+priv const TURN_POLL_NS: u64 = 50_000_000u64
 priv const TIMER_TICK_NS: u64 = 1_000_000_000u64
 priv const STOP_POLL_NS: u64 = 200_000_000u64
 priv const DC_POLL_TIMEOUT_NS: u64 = 250_000_000u64
@@ -485,6 +488,96 @@ priv fn release_router_slot(move slot: Shared<Mutex<Option<lark_core.Router>>>)
     }
 }
 
+priv enum TurnJob {
+    Commit { terminal_id: str, transcript: str, follow_up: bool },
+    NotCaught { terminal_id: str, had_speech: bool, follow_up: bool },
+    DelayedRec { terminal_id: str, follow_up: bool, expected_gen: u64 },
+    VoicePreview { terminal_id: str, voice_id: str },
+    ScheduleFollowUp { terminal_id: str, expected_gen: u64 },
+}
+
+priv fn execute_turn_job(
+    job: TurnJob,
+    router: lark_core.Router,
+    flags: view Shared<DaemonFlags>,
+) needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    match job {
+        .Commit { terminal_id, transcript, follow_up } => {
+            let _ = router.on_commit(terminal_id, transcript, .None, follow_up)
+        }
+        .NotCaught { terminal_id, had_speech, follow_up } => {
+            router.on_not_caught(terminal_id, .None, had_speech, follow_up)
+        }
+        .DelayedRec { terminal_id, follow_up, expected_gen } => {
+            router.complete_delayed_rec(terminal_id, follow_up, expected_gen)
+        }
+        .VoicePreview { terminal_id, voice_id } => {
+            router.play_voice_preview(terminal_id, voice_id)
+        }
+        .ScheduleFollowUp { terminal_id, expected_gen } => {
+            let elapsed: u64 = 0u64
+            let slice_ms: u64 = 20u64
+            while elapsed < lark_core.FOLLOW_UP_SETTLE_MS {
+                if flags_stopping(flags) { return }
+                let rem = lark_core.FOLLOW_UP_SETTLE_MS - elapsed
+                let wait_ms = if rem < slice_ms { rem } else { slice_ms }
+                if wait_stop_slice(flags, wait_ms * 1_000_000u64) { return }
+                elapsed += wait_ms
+            }
+            if !flags_stopping(flags) {
+                let _ = router.try_begin_follow_up(terminal_id, expected_gen)
+            }
+        }
+    }
+}
+
+priv fn run_turn_worker(
+    move ch: Shared<std.sync.Channel<TurnJob>>,
+    move router_box: Shared<Mutex<Option<lark_core.Router>>>,
+    move flags: Shared<DaemonFlags>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
+    defer Shared.release_with(move ch) { move c =>
+        std.sync.Channel.close(c)
+        std.sync.Channel.release(move c)
+    }
+    let router_opt: Option<lark_core.Router> = Shared.with_mutex(router_box) { mut opt =>
+        match opt {
+            .Some(r) => .Some(r.share()),
+            .None => .None,
+        }
+    }
+    release_router_slot(move router_box)
+    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
+
+    let .Some(router) = move router_opt else { return }
+    defer lark_core.Router.release(move router)
+
+    provide { lark_core.RouterToolHost(router.share()) } {
+        while !flags_stopping(flags) {
+            let recv_res: std.Result<TurnJob, std.sync.RecvTimeoutError> = Shared.with(ch) { c =>
+                c.recv_timeout(TURN_POLL_NS)
+            }
+            match recv_res {
+                .Ok(job) => execute_turn_job(job, router, flags),
+                .Err(.Timeout) => continue,
+                .Err(.Closed) => break,
+            }
+        }
+    }
+}
+
+priv fn enqueue_fast_work(turn_sink: view std.sync.Sink<TurnJob>, work: lark_core.FastEventWork) {
+    for (tid, fu, gen) in work.delayed_recs {
+        let _ = turn_sink.try_send(.DelayedRec { terminal_id: tid.clone(), follow_up: fu, expected_gen: gen })
+    }
+    for (tid, vid) in work.previews {
+        let _ = turn_sink.try_send(.VoicePreview { terminal_id: tid.clone(), voice_id: vid.clone() })
+    }
+    if work.follow_up is .Some((tid, gen)) {
+        let _ = turn_sink.try_send(.ScheduleFollowUp { terminal_id: tid.clone(), expected_gen: gen })
+    }
+}
+
 priv fn run_edge_event_pump(
     move edge_slot: Shared<Mutex<Option<lark_edge.Edge>>>,
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
@@ -507,24 +600,73 @@ priv fn run_edge_event_pump(
     }
     defer lark_core.Router.release(move router)
 
-    provide { lark_core.RouterToolHost(router.share()) } {
+    let turn_chan: std.sync.Channel<TurnJob> = std.sync.Channel.new(TURN_JOB_CHAN_CAP)
+    let turn_sink = turn_chan.sink()
+    let shared_turn_chan: Shared<std.sync.Channel<TurnJob>> = Shared.new(move turn_chan)
+    let shared_router_box: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
+    defer release_router_slot(move shared_router_box)
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0u64..TURN_WORKER_COUNT {
+            let t = fork {
+                run_turn_worker(shared_turn_chan.share(), shared_router_box.share(), flags.share())
+            }
+            workers.push_linear(move t)
+        }
+
         while !flags_stopping(flags) {
             if edge.recv_event_timeout(EDGE_PUMP_TIMEOUT_MS) is .Some(ev) {
                 match ev {
                     .Connected { info } => {
                         log_daemon("terminal connected: ${info.id} (${info.board} ${info.width}x${info.height})")
+                        let _ = router.handle_fast_edge_event(.Connected { info: info.clone() })
                     }
                     .Disconnected { terminal_id, reason } => {
                         log_daemon("terminal disconnected: ${terminal_id} (${reason})")
+                        let _ = router.handle_fast_edge_event(.Disconnected { terminal_id: terminal_id.clone(), reason: reason.clone() })
                     }
                     .Tap { terminal_id, action, arg, x, y } => {
                         log_daemon("tap: ${terminal_id} (${x},${y}) -> ${action} ${arg}")
+                        let work = router.handle_fast_edge_event(.Tap {
+                            terminal_id: terminal_id.clone(),
+                            action: action.clone(),
+                            arg: arg.clone(),
+                            x,
+                            y,
+                        })
+                        enqueue_fast_work(turn_sink, work)
                     }
-                    _ => ()
+                    .Commit { terminal_id, transcript, follow_up, .. } => {
+                        let _ = turn_sink.try_send(.Commit {
+                            terminal_id: terminal_id.clone(),
+                            transcript: transcript.clone(),
+                            follow_up,
+                        })
+                    }
+                    .NotCaught { terminal_id, had_speech, follow_up } => {
+                        let _ = turn_sink.try_send(.NotCaught {
+                            terminal_id: terminal_id.clone(),
+                            had_speech,
+                            follow_up,
+                        })
+                    }
+                    _ => {
+                        let work = router.handle_fast_edge_event(ev)
+                        enqueue_fast_work(turn_sink, work)
+                    }
                 }
-                router.handle_edge_event(ev)
             }
         }
+
+        std.sync.Sink.close(turn_sink)
+        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+
+    std.sync.Sink.release(move turn_sink)
+    Shared.release_with(move shared_turn_chan) { move ch =>
+        std.sync.Channel.close(ch)
+        std.sync.Channel.release(move ch)
     }
 }
 
@@ -621,50 +763,34 @@ priv fn run_speech_warmup(
         }
     }
 
-    // 3. Pure-Blood Silero VAD & Smart Turn ONNX engines (pkg/proto + pkg/blas)
-    let silero_engine: Option<lark_onnx.SileroEngine> = if !flags_stopping(flags) {
+    // 3. Pure-Blood Silero VAD & Smart Turn ONNX engines (pkg/proto + pkg/blas), wired directly into Edge
+    if !flags_stopping(flags) {
         let silero_path = std.path.join(cfg.stt_models_dir, lark_onnx.SILERO_MODEL)
         match (try lark_onnx.SileroEngine.open(silero_path)) {
             .Ok(eng) => {
+                edge.configure_silero(move eng)
                 router.set_model_status("silero", "ready")
                 log_daemon("Silero VAD ready (${silero_path})")
-                .Some(move eng)
             }
             .Err(e) => {
                 router.set_model_status("silero", "disabled")
                 log_daemon("Silero VAD skipped: ${std.text.show(e)}")
-                .None
             }
-        }
-    } else {
-        .None
-    }
-    defer {
-        if move silero_engine is .Some(s) {
-            lark_onnx.SileroEngine.close(move s)
         }
     }
 
-    let smart_turn_engine: Option<lark_onnx.SmartTurnEngine> = if !flags_stopping(flags) {
+    if !flags_stopping(flags) {
         let st_path = std.path.join(cfg.stt_models_dir, lark_onnx.SMART_TURN_MODEL)
         match (try lark_onnx.SmartTurnEngine.open(st_path)) {
             .Ok(eng) => {
+                edge.configure_smart_turn(move eng)
                 router.set_model_status("smart_turn", "ready")
                 log_daemon("Smart Turn ready (${st_path})")
-                .Some(move eng)
             }
             .Err(e) => {
                 router.set_model_status("smart_turn", "disabled")
                 log_daemon("Smart Turn skipped: ${std.text.show(e)}")
-                .None
             }
-        }
-    } else {
-        .None
-    }
-    defer {
-        if move smart_turn_engine is .Some(st) {
-            lark_onnx.SmartTurnEngine.close(move st)
         }
     }
 
@@ -804,7 +930,7 @@ priv fn run_dc_session(
                         },
                         { cid, words => router.say_now(cid, words) },
                         { cid, key, cname =>
-                            match (try router.remote_issue_local(cid, key, cname)) {
+                            match (try router.remote_issue(cid, key, cname)) {
                                 .Ok(url) => .Ok(url),
                                 .Err(err) => .Err(err.msg),
                             }

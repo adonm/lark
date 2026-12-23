@@ -227,6 +227,25 @@ fieldset.radio-pills legend { font-size: 0.85rem; font-weight: 600; margin-block
 .radio-pill:has(input:checked) { border-color: var(--brand); background: var(--muted-bg); font-weight: 650; }
 .radio-pill input { margin: 0; min-height: auto; width: 1.05rem; height: 1.05rem; }
 
+.checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+  min-block-size: 48px;
+  cursor: pointer;
+  font-size: 0.94rem;
+  font-weight: 600;
+}
+.checkbox-native {
+  accent-color: var(--brand);
+  inline-size: 1.25em;
+  aspect-ratio: 1;
+  margin: 0;
+  cursor: pointer;
+}
+.checkbox-native:focus-visible { outline: 3px solid var(--brand); outline-offset: 2px; }
+.checkbox-native:disabled { opacity: 0.5; cursor: not-allowed; }
+
 .pill-nav { display: flex; flex-wrap: wrap; gap: 0.45rem; }
 .pill-link {
   min-height: 44px;
@@ -1075,6 +1094,35 @@ priv fn render_settings_tab(
     h.close("form")
     h.close("section")
 
+    // 1b. Hands-free follow-up listening toggle
+    h.open("section", [("class", "card-box")])
+    h.elem("h2", [("id", "auto-listen-heading"), ("class", "card-heading")], "Hands-free follow-up")
+    h.elem("p", [("class", "row-sub")], "Briefly listen again after spoken replies without re-tapping (visual-only cue; silent on timeout or goodbye).")
+    h.open("form", [
+        ("class", "stack-form"),
+        ("method", "POST"),
+        ("action", "${REMOTE_PATH}/action"),
+        ("aria-labelledby", "auto-listen-heading"),
+    ])
+    push_hidden_csrf(mut h, raw_token, "auto_listen", "settings")
+    h.open("label", [("class", "checkbox-row"), ("for", "auto-listen-toggle")])
+    let cb_attrs: Vec<(str, str)> = [
+        ("id", "auto-listen-toggle"),
+        ("class", "checkbox-native"),
+        ("type", "checkbox"),
+        ("name", "enabled"),
+        ("value", "true"),
+    ]
+    if snap.companion.auto_listen {
+        cb_attrs.push(("checked", "checked"))
+    }
+    h.void_elem("input", cb_attrs.view_of())
+    h.elem("span", [], "Listen for follow-ups")
+    h.close("label")
+    h.elem("button", [("type", "submit")], "Save")
+    h.close("form")
+    h.close("section")
+
     // 2. Phonon Voice selector
     h.open("section", [("class", "card-box")])
     h.elem("h2", [("class", "card-heading")], "Voice")
@@ -1620,6 +1668,13 @@ pub fn handle_remote_form_action(
             }
             .Err(e) => return prg_redirect("settings", "error", map_core_error(e).message),
         }
+    }
+
+    if action == "auto_listen" {
+        let enabled = form_field(fields.view_of(), "enabled") == "true"
+        let _ = router.set_auto_listen(cid, enabled)
+        let msg = if enabled { "Hands-free follow-up enabled." } else { "Hands-free follow-up disabled." }
+        return prg_redirect("settings", "ok", msg)
     }
 
     if action == "models_save" {

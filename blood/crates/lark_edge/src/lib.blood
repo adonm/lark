@@ -8,6 +8,8 @@ namespace lark_edge
 pub linear struct Edge {
     priv config: EdgeConfig
     priv reg: Shared<Mutex<ServerRegistry>>
+    priv silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>>
+    priv smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>
     priv wakers: Shared<Mutex<WakerTable>>
     priv cancels: Shared<Mutex<PlaybackCancelTable>>
     priv event_chan: Shared<std.sync.Channel<EdgeEvent>>
@@ -22,6 +24,8 @@ pub fn Edge.new(config: EdgeConfig) -> Edge {
     let event_sink = raw_chan.sink()
     let event_chan = Shared.new(move raw_chan)
     let reg = Shared.new_mutex(new_server_registry(config))
+    let silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>> = Shared.new_mutex(.None)
+    let smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>> = Shared.new_mutex(.None)
     let wakers = Shared.new_mutex(new_waker_table())
     let cancels = Shared.new_mutex(new_playback_cancel_table())
     let cancel_src = std.tasks.CancelSource.new()
@@ -29,6 +33,8 @@ pub fn Edge.new(config: EdgeConfig) -> Edge {
     Edge {
         config: config.clone(),
         reg: move reg,
+        silero: move silero,
+        smart_turn: move smart_turn,
         wakers: move wakers,
         cancels: move cancels,
         event_chan: move event_chan,
@@ -43,6 +49,8 @@ pub fn Edge.share(edge: Edge) -> Edge {
     Edge {
         config: edge.config.clone(),
         reg: edge.reg.share(),
+        silero: edge.silero.share(),
+        smart_turn: edge.smart_turn.share(),
         wakers: edge.wakers.share(),
         cancels: edge.cancels.share(),
         event_chan: edge.event_chan.share(),
@@ -90,6 +98,8 @@ pub fn Edge.start(edge: Edge) -> EdgeRunner needs { std.sys.Net } fails { EdgeEr
     EdgeRunner {
         listener: move listener,
         reg: edge.reg.share(),
+        silero: edge.silero.share(),
+        smart_turn: edge.smart_turn.share(),
         wakers: edge.wakers.share(),
         cancels: edge.cancels.share(),
         events: edge.event_sink.share(),
@@ -115,11 +125,17 @@ pub fn Edge.close(edge: Edge) {
 /// Releases this `Edge` handle, freeing owned linear resources on the last reference.
 /// Call `Edge.close(edge)` explicitly before releasing to shut down active sockets.
 pub fn Edge.release(move edge: Edge) {
-    let Edge { reg, wakers, cancels, event_chan, event_sink, cancel_src, stream_ids, .. } = edge
+    let Edge { reg, silero, smart_turn, wakers, cancels, event_chan, event_sink, cancel_src, stream_ids, .. } = edge
     std.sync.Sink.release(move event_sink)
     Shared.release_with(move event_chan) { move ch =>
         std.sync.Channel.close(ch)
         std.sync.Channel.release(move ch)
+    }
+    Shared.release_mutex_with(move silero) { move opt =>
+        if move opt is .Some(eng) { lark_onnx.SileroEngine.close(move eng) }
+    }
+    Shared.release_mutex_with(move smart_turn) { move opt =>
+        if move opt is .Some(eng) { lark_onnx.SmartTurnEngine.close(move eng) }
     }
     Shared.release_mutex(move reg)
     Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
@@ -243,6 +259,32 @@ pub fn Edge.configure_tts(edge: Edge, endpoint: PhononEndpoint) {
     }
 }
 
+/// Attaches the pure-Blood Silero VAD v6.3 engine used to drive live voice capture endpointing.
+pub fn Edge.configure_silero(edge: Edge, move engine: lark_onnx.SileroEngine) {
+    Shared.with_mutex(edge.silero) { mut opt =>
+        let prev = std.mem.replace(mut opt, .Some(move engine))
+        if move prev is .Some(old) {
+            lark_onnx.SileroEngine.close(move old)
+        }
+    }
+    Shared.with_mutex(edge.reg) { mut r =>
+        r.silero_status = ModelStatus { state: "ready" }
+    }
+}
+
+/// Attaches the pure-Blood Smart Turn v3.2 semantic end-of-turn engine used on quiet probes.
+pub fn Edge.configure_smart_turn(edge: Edge, move engine: lark_onnx.SmartTurnEngine) {
+    Shared.with_mutex(edge.smart_turn) { mut opt =>
+        let prev = std.mem.replace(mut opt, .Some(move engine))
+        if move prev is .Some(old) {
+            lark_onnx.SmartTurnEngine.close(move old)
+        }
+    }
+    Shared.with_mutex(edge.reg) { mut r =>
+        r.smart_turn_status = ModelStatus { state: "ready" }
+    }
+}
+
 // ---- Display rendering & hardware control ----------------------------------
 
 /// Renders `screen` via `lark_pixel`, diffs dirty horizontal strips against the terminal's
@@ -298,7 +340,13 @@ pub fn Edge.led(edge: Edge, terminal_id: str, cmd: LedCommand) -> () fails { Edg
 
 /// Starts a new voice capture session on `terminal_id` (`REC_OP_START`), returning its session ID.
 pub fn Edge.rec_start(edge: Edge, terminal_id: str) -> u16 fails { EdgeError } {
-    registry_rec_start(edge.reg, edge.wakers, edge.event_sink, terminal_id)?
+    registry_rec_start_mode(edge.reg, edge.wakers, edge.event_sink, terminal_id, false)?
+}
+
+/// Starts a new voice capture session in either manual-tap (`follow_up: false`) or
+/// guarded hands-free follow-up (`follow_up: true`) mode, seeding room-floor & proximity gates.
+pub fn Edge.rec_start_mode(edge: Edge, terminal_id: str, follow_up: bool) -> u16 fails { EdgeError } {
+    registry_rec_start_mode(edge.reg, edge.wakers, edge.event_sink, terminal_id, follow_up)?
 }
 
 /// Gracefully stops microphone recording on `terminal_id` (`REC_OP_STOP`).

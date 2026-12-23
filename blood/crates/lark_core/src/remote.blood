@@ -538,6 +538,125 @@ pub fn RemoteManager.issue_with_runner(
     "${trim_trailing_slashes(route.url)}${REMOTE_PATH}?token=${url_encode_component(raw)}"
 }
 
+/// Two-phase OpenTunnel plan so `Router.remote_issue` runs the CLI outside any state mutex.
+@derive(std.Eq, std.Show)
+pub enum TunnelIssuePlan {
+    Ready { url: str },
+    Create { bin: str, cid: str, profile: str, args: Vec<str> },
+    Update { bin: str, cid: str, existing: RemoteRoute, args: Vec<str> },
+}
+
+/// Phase 1 of `Router.remote_issue` (fast, under mutex): reuses an active matching route
+/// immediately or returns the `opentunnel` invocation to execute outside the mutex.
+pub fn RemoteManager.plan_issue(
+    mut mgr: RemoteManager,
+    mut db: lark_db.LarkDb,
+    companion_id: str,
+    contact: str,
+    contact_name: str,
+) -> TunnelIssuePlan needs { std.sys.Fs, std.sys.Random } fails { RemoteError } {
+    if mgr.closed {
+        fail RemoteError { status: 503u16, msg: "Remote controls shutting down" }
+    }
+    let .Some(bin) = mgr.bin else {
+        fail RemoteError { status: 503u16, msg: "Remote controls need opentunnel; install it from opentunnel.xyz" }
+    }
+    if bin.trim().is_empty() {
+        fail RemoteError { status: 503u16, msg: "Remote controls need opentunnel; install it from opentunnel.xyz" }
+    }
+    let cid = std.text.lower(companion_id.trim())
+    let comp = match (try db.get_companion(cid)) {
+        .Ok(c) => c,
+        .Err(e) => fail RemoteError { status: 500u16, msg: std.text.show(e) },
+    }
+    if comp.is_none() {
+        fail RemoteError { status: 404u16, msg: "Companion not found" }
+    }
+    match mgr.routes.lookup(cid) {
+        .Some(existing) if existing.local_port == mgr.local_port => {
+            let raw = random_hex_bytes(32u64)?
+            store_token(mut mgr, mut db, RemoteTokenScope {
+                companion_id: cid,
+                contact: contact.clone(),
+                contact_name: contact_name.clone(),
+            }, raw)?
+            .Ready {
+                url: "${trim_trailing_slashes(existing.url)}${REMOTE_PATH}?token=${url_encode_component(raw)}",
+            }
+        }
+        .Some(existing) => {
+            let args: Vec<str> = [
+                "route", "add", "127.0.0.1:${mgr.local_port}",
+                "--name", existing.route_name.clone(),
+                "--profile", existing.profile.clone(),
+            ]
+            .Update { bin: bin.clone(), cid, existing, args }
+        }
+        .None => {
+            let profile = "lark-${random_hex_bytes(12u64)?}"
+            let args: Vec<str> = ["route", "add", "127.0.0.1:${mgr.local_port}", "--profile", profile.clone()]
+            .Create { bin: bin.clone(), cid, profile, args }
+        }
+    }
+}
+
+/// Phase 2 of `Router.remote_issue` (fast, under mutex): persists the provisioned OpenTunnel
+/// route, stores the hashed contact token, and returns the full clickable HTTPS remote URL.
+pub fn RemoteManager.complete_issue(
+    mut mgr: RemoteManager,
+    mut db: lark_db.LarkDb,
+    plan: TunnelIssuePlan,
+    res: TunnelResult,
+    contact: str,
+    contact_name: str,
+    now_ms: i64,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { RemoteError } {
+    if mgr.closed {
+        fail RemoteError { status: 503u16, msg: "Remote controls shutting down" }
+    }
+    let (cid, route): (str, RemoteRoute) = match plan {
+        .Ready { url } => return url.clone(),
+        .Update { cid, existing, .. } => {
+            if res.code != 0i32 {
+                fail RemoteError { status: 502u16, msg: "OpenTunnel could not update the remote route: ${first_line(res.stderr, res.stdout)}" }
+            }
+            let updated = RemoteRoute { local_port: mgr.local_port, ..existing.clone() }
+            match (try db.set_meta(route_meta_key(cid), std.json.encode(updated))) {
+                .Ok(_) => (),
+                .Err(e) => fail RemoteError { status: 500u16, msg: std.text.show(e) },
+            }
+            mgr.routes.insert(cid.clone(), updated.clone())
+            (cid.clone(), updated)
+        }
+        .Create { cid, profile, .. } => {
+            let .Some(parsed) = parse_route_output(res.stdout) else {
+                fail RemoteError { status: 502u16, msg: "OpenTunnel did not return a usable remote URL: ${first_line(res.stderr, res.stdout)}" }
+            }
+            let created = RemoteRoute {
+                companion_id: cid.clone(),
+                route_name: parsed.route_name,
+                url: parsed.url,
+                local_port: mgr.local_port,
+                profile: profile.clone(),
+                created_at: format_rfc3339_ms(now_ms),
+            }
+            match (try db.set_meta(route_meta_key(cid), std.json.encode(created))) {
+                .Ok(_) => (),
+                .Err(e) => fail RemoteError { status: 500u16, msg: std.text.show(e) },
+            }
+            mgr.routes.insert(cid.clone(), created.clone())
+            (cid.clone(), created)
+        }
+    }
+    let raw = random_hex_bytes(32u64)?
+    store_token(mut mgr, mut db, RemoteTokenScope {
+        companion_id: cid,
+        contact: contact.clone(),
+        contact_name: contact_name.clone(),
+    }, raw)?
+    "${trim_trailing_slashes(route.url)}${REMOTE_PATH}?token=${url_encode_component(raw)}"
+}
+
 /// Lazily provisions an OpenTunnel route using the configured `opentunnel` binary.
 pub fn RemoteManager.issue(
     mut mgr: RemoteManager,

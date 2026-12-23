@@ -423,6 +423,17 @@ priv fn handle_remote_api_mutation(
         return ok_state_response(router, cid, "Voice updated.")
     }
 
+    // --- POST /remote/api/auto_listen ---
+    if name == "auto_listen" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let .Some(enabled) = json_optional_bool(body, "enabled")? else {
+            fail http_error(400u16, "enabled boolean is required")
+        }
+        let _ = router.set_auto_listen(cid, enabled)
+        let msg = if enabled { "Hands-free follow-up enabled." } else { "Hands-free follow-up disabled." }
+        return ok_state_response(router, cid, msg)
+    }
+
     // --- POST /remote/api/volume ---
     if name == "volume" && method == "POST" {
         let body = parse_json_object(req, true)?

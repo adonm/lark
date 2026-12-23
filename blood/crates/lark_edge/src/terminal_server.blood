@@ -4,6 +4,8 @@ namespace lark_edge
 priv const CTRL_QUEUE_CAP: u64 = 64
 priv const PCM_QUEUE_CAP: u64 = 256
 priv const ACCEPT_CHAN_CAP: u64 = 64
+priv const CAPTURE_JOB_CHAN_CAP: u64 = 32
+priv const CAPTURE_WORKER_COUNT: u64 = 4
 priv const POLL_TICK_NS: u64 = 25_000_000
 priv const TOKEN_FD: u64 = 1
 priv const TOKEN_WAKER: u64 = 2
@@ -210,11 +212,51 @@ priv struct TerminalState {
     pub interleave_frame: bool
     pub rec_seq: u16
     pub active_capture: Option<CaptureSession>
+    pub room_floor: f64
+    pub room_floor_ready: bool
+    pub last_tap_speech_rms: f64
     pub active_stream_id: u32
     pub active_voice: str
     pub await_ack_id: u32
     pub last_telemetry: Option<TerminalTelemetry>
     pub last_sensors: Option<TerminalSensors>
+}
+
+priv enum CaptureJob {
+    QuietProbe {
+        terminal_id: str
+        conn_id: u64
+        session: u16
+        probed_voiced_at_ms: u64
+        audio_ms: u64
+        pcm: Vec<u8>
+        run_smart_turn: bool
+        run_stt: bool
+        spec_seq: u64
+        stt: HexEndpoint
+    }
+    FinalTranscribe {
+        terminal_id: str
+        conn_id: u64
+        session: u16
+        pcm: Vec<u8>
+        speech_at_ms: u64
+        audio_ms: u64
+        turn_seq: u64
+        had_speech: bool
+        follow_up: bool
+        stt: HexEndpoint
+    }
+}
+
+priv fn save_capture_stats(mut st: TerminalState, cap: CaptureSession) {
+    if cap.room_floor() is .Some(rf) {
+        st.room_floor = rf
+        st.room_floor_ready = true
+    }
+    if !cap.follow_up() && cap.is_voiced() && cap.speech_rms() > 0.0 {
+        st.last_tap_speech_rms = cap.speech_rms()
+    }
 }
 
 priv struct ServerRegistry {
@@ -531,11 +573,12 @@ priv fn registry_send_pcm_ordered(
     }
 }
 
-priv fn registry_rec_start(
+priv fn registry_rec_start_mode(
     reg: view Shared<Mutex<ServerRegistry>>,
     wakers: view Shared<Mutex<WakerTable>>,
     events: view std.sync.Sink<EdgeEvent>,
     terminal_id: str,
+    follow_up: bool,
 ) -> u16 fails { EdgeError } {
     let res: Result<(u64, u16), EdgeError> = Shared.with_mutex(reg) { mut r =>
         if r.closed {
@@ -545,7 +588,17 @@ priv fn registry_rec_start(
             return .Err(.NotFound { id: terminal_id.clone() })
         }
         let session = next_rec_session(mut st)
-        st.active_capture = .Some(CaptureSession.new(terminal_id, session, CaptureConfig {}))
+        let floor_opt: Option<f64> = if st.room_floor_ready && st.room_floor > 0.0 {
+            .Some(st.room_floor)
+        } else {
+            .None
+        }
+        let cap_cfg = if follow_up {
+            CaptureConfig.follow_up_profile(floor_opt, st.last_tap_speech_rms)
+        } else {
+            CaptureConfig { initial_room_floor: floor_opt }
+        }
+        st.active_capture = .Some(CaptureSession.new(terminal_id, session, cap_cfg))
         let payload = lark_proto.encode_rec_ctrl(lark_proto.RecCtrlMsg {
             op: lark_proto.REC_OP_START,
             session,
@@ -828,6 +881,9 @@ priv fn handle_handshake_envelope(
             interleave_frame: false,
             rec_seq: 0,
             active_capture: .None,
+            room_floor: 0.0,
+            room_floor_ready: false,
+            last_tap_speech_rms: 0.0,
             active_stream_id: 0,
             active_voice: lark_dsp.DEFAULT_VOICE,
             await_ack_id: 0,
@@ -862,16 +918,35 @@ priv fn handle_handshake_envelope(
     .None
 }
 
+priv fn step_capture_with_silero(
+    silero: view Shared<Mutex<Option<lark_onnx.SileroEngine>>>,
+    mut cap: CaptureSession,
+    pcm: [u8],
+    now_ms: u64,
+) -> CaptureStep {
+    Shared.with_mutex(silero) { mut eng_opt =>
+        match eng_opt {
+            .Some(eng) => match (try cap.ingest_pcm_with_silero(pcm, now_ms, eng)) {
+                .Ok(s) => s
+                .Err(_) => cap.ingest_pcm_energy(pcm, now_ms)
+            }
+            .None => cap.ingest_pcm_energy(pcm, now_ms)
+        }
+    }
+}
+
 priv fn handle_device_envelope(
     terminal_id: str,
     conn_id: u64,
     env: lark_proto.WireEnvelope,
     now_ms: u64,
     reg: view Shared<Mutex<ServerRegistry>>,
+    silero: view Shared<Mutex<Option<lark_onnx.SileroEngine>>>,
     wakers: view Shared<Mutex<WakerTable>>,
     cancels: view Shared<Mutex<PlaybackCancelTable>>,
     events: view std.sync.Sink<EdgeEvent>,
-) needs { http.Client, std.sys.Clock } {
+    jobs: view std.sync.Sink<CaptureJob>,
+) {
     match env.msg_type {
         lark_proto.MSG_PING => {
             if env.payload.len() == 4 {
@@ -996,32 +1071,39 @@ priv fn handle_device_envelope(
         }
         lark_proto.MSG_REC_PCM => {
             if (try lark_proto.decode_rec_pcm(env.payload.view_of())) is .Ok(m) {
-                // Step active capture session; extract optional speculation or commit PCM outside lock.
-                let (spec_clip, commit_clip, discarded, speech_at, audio_ms, seq_for_turn, stt_info):
-                    (Option<Vec<u8>>, Option<Vec<u8>>, bool, u64, u64, u64, (str, str, str, str)) =
+                let (wake_needed, immediate_ev, job_opt): (bool, Option<EdgeEvent>, Option<CaptureJob>) =
                     Shared.with_mutex(reg) { mut r =>
-                        let empty_stt = (r.stt_base_url.clone(), r.stt_token.clone(), r.stt_model.clone(), r.stt_lang.clone())
+                        let stt_ep = HexEndpoint {
+                            base_url: r.stt_base_url.clone(),
+                            token: r.stt_token.clone(),
+                            model: r.stt_model.clone(),
+                            lang: r.stt_lang.clone(),
+                        }
+                        let has_smart_turn_ready = r.smart_turn_status.state == "ready"
                         let .Some(st) = r.terminals.remove(terminal_id) else {
-                            return (Option<Vec<u8>>.None, Option<Vec<u8>>.None, false, 0u64, 0u64, 0u64, empty_stt)
+                            return (false, Option<EdgeEvent>.None, Option<CaptureJob>.None)
                         }
                         if st.conn_id != conn_id {
                             r.terminals.insert(terminal_id.clone(), move st)
-                            return (Option<Vec<u8>>.None, Option<Vec<u8>>.None, false, 0u64, 0u64, 0u64, empty_stt)
+                            return (false, Option<EdgeEvent>.None, Option<CaptureJob>.None)
                         }
                         let mut_cap_opt = std.mem.replace(mut st.active_capture, .None)
                         let .Some(cap) = mut_cap_opt else {
                             r.terminals.insert(terminal_id.clone(), move st)
-                            return (Option<Vec<u8>>.None, Option<Vec<u8>>.None, false, 0u64, 0u64, 0u64, empty_stt)
+                            return (false, Option<EdgeEvent>.None, Option<CaptureJob>.None)
                         }
                         if cap.session != m.session {
                             st.active_capture = .Some(move cap)
                             r.terminals.insert(terminal_id.clone(), move st)
-                            return (Option<Vec<u8>>.None, Option<Vec<u8>>.None, false, 0u64, 0u64, 0u64, empty_stt)
+                            return (false, Option<EdgeEvent>.None, Option<CaptureJob>.None)
                         }
-                        let step = cap.ingest_pcm_energy(m.pcm.view_of(), now_ms)
+                        let step = step_capture_with_silero(silero, mut cap, m.pcm.view_of(), now_ms)
                         let sp_at = cap.speech_at_ms()
                         let aud_ms = step.audio_ms
+                        let is_follow_up = cap.follow_up()
+                        let had_speech = cap.voiced_ms() >= 500
                         if step.decision.stops() {
+                            save_capture_stats(mut st, cap)
                             let stop_payload = lark_proto.encode_rec_ctrl(lark_proto.RecCtrlMsg {
                                 op: lark_proto.REC_OP_STOP,
                                 session: cap.session,
@@ -1030,91 +1112,132 @@ priv fn handle_device_envelope(
                             if step.decision.discards() {
                                 cap.close()
                                 r.terminals.insert(terminal_id.clone(), move st)
-                                return (Option<Vec<u8>>.None, Option<Vec<u8>>.None, true, sp_at, aud_ms, 0u64, empty_stt)
+                                return (
+                                    true,
+                                    .Some(.NotCaught {
+                                        terminal_id: terminal_id.clone(),
+                                        had_speech: false,
+                                        follow_up: is_follow_up,
+                                    }),
+                                    Option<CaptureJob>.None,
+                                )
                             }
-                            let pcm_copy = copy_pcm_bytes(cap.pcm_bytes())
                             let turn_seq = if cap.spec_seq() != 0 {
                                 cap.spec_seq()
                             } else {
                                 r.next_turn_seq += 1
                                 r.next_turn_seq
                             }
+                            if cap.cached_transcript_for_commit() is .Some(cached_text) && !is_filler_transcript(cached_text) {
+                                cap.close()
+                                r.terminals.insert(terminal_id.clone(), move st)
+                                return (
+                                    true,
+                                    .Some(.Commit {
+                                        terminal_id: terminal_id.clone(),
+                                        seq: turn_seq,
+                                        transcript: cached_text,
+                                        speech_at_ms: sp_at,
+                                        audio_ms: aud_ms,
+                                        follow_up: is_follow_up,
+                                    }),
+                                    Option<CaptureJob>.None,
+                                )
+                            }
+                            if stt_ep.base_url.is_empty() {
+                                cap.close()
+                                r.terminals.insert(terminal_id.clone(), move st)
+                                return (
+                                    true,
+                                    .Some(.NotCaught {
+                                        terminal_id: terminal_id.clone(),
+                                        had_speech,
+                                        follow_up: is_follow_up,
+                                    }),
+                                    Option<CaptureJob>.None,
+                                )
+                            }
+                            let pcm_copy = copy_pcm_bytes(cap.pcm_bytes())
+                            let sess_id = cap.session
                             cap.close()
                             r.terminals.insert(terminal_id.clone(), move st)
-                            return (Option<Vec<u8>>.None, Option<Vec<u8>>.Some(move pcm_copy), false, sp_at, aud_ms, turn_seq, empty_stt)
+                            return (
+                                true,
+                                Option<EdgeEvent>.None,
+                                .Some(.FinalTranscribe {
+                                    terminal_id: terminal_id.clone(),
+                                    conn_id,
+                                    session: sess_id,
+                                    pcm: move pcm_copy,
+                                    speech_at_ms: sp_at,
+                                    audio_ms: aud_ms,
+                                    turn_seq,
+                                    had_speech,
+                                    follow_up: is_follow_up,
+                                    stt: move stt_ep,
+                                }),
+                            )
                         }
-                        let spec_opt: Option<Vec<u8>> = if step.should_speculate && !r.stt_base_url.is_empty() {
-                            .Some(copy_pcm_bytes(cap.pcm_bytes()))
+
+                        let run_st = step.should_check_smart_turn && has_smart_turn_ready
+                        let run_stt = step.should_speculate && !stt_ep.base_url.is_empty()
+                        let probe_job: Option<CaptureJob> = if (run_st || run_stt) && cap.begin_quiet_probe() {
+                            let spec_seq = if run_stt {
+                                r.next_turn_seq += 1
+                                r.next_turn_seq
+                            } else {
+                                0u64
+                            }
+                            .Some(.QuietProbe {
+                                terminal_id: terminal_id.clone(),
+                                conn_id,
+                                session: cap.session,
+                                probed_voiced_at_ms: cap.last_voiced_at_ms(),
+                                audio_ms: aud_ms,
+                                pcm: copy_pcm_bytes(cap.pcm_bytes()),
+                                run_smart_turn: run_st,
+                                run_stt,
+                                spec_seq,
+                                stt: move stt_ep,
+                            })
                         } else {
                             .None
                         }
-                        let spec_seq = if spec_opt is .Some(_) {
-                            r.next_turn_seq += 1
-                            r.next_turn_seq
-                        } else {
-                            0u64
-                        }
                         st.active_capture = .Some(move cap)
                         r.terminals.insert(terminal_id.clone(), move st)
-                        (move spec_opt, Option<Vec<u8>>.None, false, sp_at, aud_ms, spec_seq, empty_stt)
+                        (false, Option<EdgeEvent>.None, move probe_job)
                     }
 
-                let (stt_url, stt_tok, stt_model, stt_lang) = stt_info
-                let stt_ep = HexEndpoint {
-                    base_url: stt_url.clone(),
-                    token: stt_tok,
-                    model: stt_model,
-                    lang: stt_lang,
+                if wake_needed {
+                    wake_conn(wakers, conn_id)
                 }
-                if discarded {
-                    wake_conn(wakers, conn_id)
-                    emit_event(events, .NotCaught { terminal_id: terminal_id.clone() })
-                } else if commit_clip is .Some(pcm_all) {
-                    wake_conn(wakers, conn_id)
-                    if !stt_url.is_empty() {
-                        let text = (try hex_transcribe_url(stt_ep, pcm_all.view_of(), 15000)).ok() ?? ""
-                        if is_filler_transcript(text) {
-                            emit_event(events, .NotCaught { terminal_id: terminal_id.clone() })
-                        } else {
-                            emit_event(events, .Commit {
-                                terminal_id: terminal_id.clone(),
-                                seq: seq_for_turn,
-                                transcript: text,
-                                speech_at_ms: speech_at,
-                                audio_ms,
-                            })
-                        }
-                    } else {
-                        emit_event(events, .NotCaught { terminal_id: terminal_id.clone() })
-                    }
-                } else if spec_clip is .Some(pcm_part) {
-                    if !stt_url.is_empty() {
-                        let text = (try hex_transcribe_url(stt_ep, pcm_part.view_of(), 10000)).ok() ?? ""
-                        if !is_filler_transcript(text) {
-                            let should_emit = Shared.with_mutex(reg) { mut r =>
-                                if r.terminals.remove(terminal_id) is .Some(st) {
-                                    let cap_taken = std.mem.replace(mut st.active_capture, .None)
-                                    let ok = match move cap_taken {
-                                        .Some(cap) => {
-                                            let res = cap.observe_speculation(seq_for_turn, text, audio_ms)
-                                            st.active_capture = .Some(move cap)
-                                            res
+                if move immediate_ev is .Some(ev) {
+                    emit_event(events, move ev)
+                }
+                if move job_opt is .Some(job) {
+                    match jobs.try_send(move job) {
+                        .Ok(()) => {}
+                        .Err(.Full { item }) | .Err(.Closed { item }) => {
+                            match move item {
+                                .QuietProbe { terminal_id: tid, conn_id: cid, session: sess, probed_voiced_at_ms, .. } => {
+                                    Shared.with_mutex(reg) { mut r =>
+                                        if r.terminals.remove(tid) is .Some(st) {
+                                            if st.conn_id == cid {
+                                                let cap_opt = std.mem.replace(mut st.active_capture, .None)
+                                                if move cap_opt is .Some(cap) {
+                                                    if cap.session == sess {
+                                                        cap.finish_quiet_probe(probed_voiced_at_ms)
+                                                    }
+                                                    st.active_capture = .Some(move cap)
+                                                }
+                                            }
+                                            r.terminals.insert(tid.clone(), move st)
                                         }
-                                        .None => false
                                     }
-                                    r.terminals.insert(terminal_id.clone(), move st)
-                                    ok
-                                } else {
-                                    false
                                 }
-                            }
-                            if should_emit {
-                                emit_event(events, .Speculate {
-                                    terminal_id: terminal_id.clone(),
-                                    seq: seq_for_turn,
-                                    transcript: text,
-                                    speech_at_ms: speech_at,
-                                })
+                                .FinalTranscribe { terminal_id: tid, had_speech, follow_up, .. } => {
+                                    emit_event(events, .NotCaught { terminal_id: tid, had_speech, follow_up })
+                                }
                             }
                         }
                     }
@@ -1123,73 +1246,108 @@ priv fn handle_device_envelope(
         }
         lark_proto.MSG_REC_END => {
             if (try lark_proto.decode_rec_end(env.payload.view_of())) is .Ok(m) {
-                let (commit_clip, speech_at, audio_ms, seq_for_turn, stt_info):
-                    (Option<Vec<u8>>, u64, u64, u64, (str, str, str, str)) =
+                let (immediate_ev, job_opt): (Option<EdgeEvent>, Option<CaptureJob>) =
                     Shared.with_mutex(reg) { mut r =>
-                        let empty_stt = (r.stt_base_url.clone(), r.stt_token.clone(), r.stt_model.clone(), r.stt_lang.clone())
+                        let stt_ep = HexEndpoint {
+                            base_url: r.stt_base_url.clone(),
+                            token: r.stt_token.clone(),
+                            model: r.stt_model.clone(),
+                            lang: r.stt_lang.clone(),
+                        }
                         let .Some(st) = r.terminals.remove(terminal_id) else {
-                            return (Option<Vec<u8>>.None, 0u64, 0u64, 0u64, empty_stt)
+                            return (Option<EdgeEvent>.None, Option<CaptureJob>.None)
                         }
                         if st.conn_id != conn_id {
                             r.terminals.insert(terminal_id.clone(), move st)
-                            return (Option<Vec<u8>>.None, 0u64, 0u64, 0u64, empty_stt)
+                            return (Option<EdgeEvent>.None, Option<CaptureJob>.None)
                         }
                         let cap_opt = std.mem.replace(mut st.active_capture, .None)
                         let .Some(cap) = move cap_opt else {
                             r.terminals.insert(terminal_id.clone(), move st)
-                            return (Option<Vec<u8>>.None, 0u64, 0u64, 0u64, empty_stt)
+                            return (Option<EdgeEvent>.None, Option<CaptureJob>.None)
                         }
                         if cap.session != m.session {
                             st.active_capture = .Some(move cap)
                             r.terminals.insert(terminal_id.clone(), move st)
-                            return (Option<Vec<u8>>.None, 0u64, 0u64, 0u64, empty_stt)
+                            return (Option<EdgeEvent>.None, Option<CaptureJob>.None)
                         }
+                        save_capture_stats(mut st, cap)
                         if m.cancelled {
                             cap.close()
                             r.terminals.insert(terminal_id.clone(), move st)
-                            return (Option<Vec<u8>>.None, 0u64, 0u64, 0u64, empty_stt)
+                            return (Option<EdgeEvent>.None, Option<CaptureJob>.None)
                         }
-                        let pcm_copy = copy_pcm_bytes(cap.pcm_bytes())
                         let sp_at = cap.speech_at_ms()
                         let aud_ms = cap.audio_ms()
+                        let is_follow_up = cap.follow_up()
+                        let had_speech = cap.voiced_ms() >= 500
                         let turn_seq = if cap.spec_seq() != 0 {
                             cap.spec_seq()
                         } else {
                             r.next_turn_seq += 1
                             r.next_turn_seq
                         }
+                        if cap.cached_transcript_for_commit() is .Some(cached_text) && !is_filler_transcript(cached_text) {
+                            cap.close()
+                            r.terminals.insert(terminal_id.clone(), move st)
+                            return (
+                                .Some(.Commit {
+                                    terminal_id: terminal_id.clone(),
+                                    seq: turn_seq,
+                                    transcript: cached_text,
+                                    speech_at_ms: sp_at,
+                                    audio_ms: aud_ms,
+                                    follow_up: is_follow_up,
+                                }),
+                                Option<CaptureJob>.None,
+                            )
+                        }
+                        let pcm_copy = copy_pcm_bytes(cap.pcm_bytes())
+                        let sess_id = cap.session
                         cap.close()
                         r.terminals.insert(terminal_id.clone(), move st)
-                        (Option<Vec<u8>>.Some(move pcm_copy), sp_at, aud_ms, turn_seq, empty_stt)
+                        if pcm_copy.is_empty() || stt_ep.base_url.is_empty() {
+                            return (
+                                .Some(.NotCaught {
+                                    terminal_id: terminal_id.clone(),
+                                    had_speech,
+                                    follow_up: is_follow_up,
+                                }),
+                                Option<CaptureJob>.None,
+                            )
+                        }
+                        (
+                            Option<EdgeEvent>.None,
+                            .Some(.FinalTranscribe {
+                                terminal_id: terminal_id.clone(),
+                                conn_id,
+                                session: sess_id,
+                                pcm: move pcm_copy,
+                                speech_at_ms: sp_at,
+                                audio_ms: aud_ms,
+                                turn_seq,
+                                had_speech,
+                                follow_up: is_follow_up,
+                                stt: move stt_ep,
+                            }),
+                        )
                     }
                 emit_event(events, .RecEnd {
                     terminal_id: terminal_id.clone(),
                     session: m.session,
                     cancelled: m.cancelled,
                 })
-                if !m.cancelled && commit_clip is .Some(pcm_all) {
-                    let (stt_url, stt_tok, stt_model, stt_lang) = stt_info
-                    if !pcm_all.is_empty() && !stt_url.is_empty() {
-                        let stt_ep = HexEndpoint {
-                            base_url: stt_url,
-                            token: stt_tok,
-                            model: stt_model,
-                            lang: stt_lang,
+                if move immediate_ev is .Some(ev) {
+                    emit_event(events, move ev)
+                }
+                if move job_opt is .Some(job) {
+                    match jobs.try_send(move job) {
+                        .Ok(()) => {}
+                        .Err(.Full { item }) | .Err(.Closed { item }) => {
+                            if move item is .FinalTranscribe { terminal_id: tid, had_speech, follow_up, .. } {
+                                emit_event(events, .NotCaught { terminal_id: tid, had_speech, follow_up })
+                            }
                         }
-                        let text = (try hex_transcribe_url(stt_ep, pcm_all.view_of(), 15000)).ok() ?? ""
-                        if is_filler_transcript(text) {
-                            emit_event(events, .NotCaught { terminal_id: terminal_id.clone() })
-                        } else {
-                            emit_event(events, .Commit {
-                                terminal_id: terminal_id.clone(),
-                                seq: seq_for_turn,
-                                transcript: text,
-                                speech_at_ms: speech_at,
-                                audio_ms,
-                            })
-                        }
-                    } else {
-                        emit_event(events, .NotCaught { terminal_id: terminal_id.clone() })
                     }
                 }
             }
@@ -1283,11 +1441,13 @@ priv fn serve_one_connection(
     move fd: std.os.Fd,
     conn_id: u64,
     reg: view Shared<Mutex<ServerRegistry>>,
+    silero: view Shared<Mutex<Option<lark_onnx.SileroEngine>>>,
     wakers: view Shared<Mutex<WakerTable>>,
     cancels: view Shared<Mutex<PlaybackCancelTable>>,
     events: view std.sync.Sink<EdgeEvent>,
+    jobs: view std.sync.Sink<CaptureJob>,
     cancel: std.tasks.CancelToken,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move fd)
 
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
@@ -1453,9 +1613,11 @@ priv fn serve_one_connection(
                                         env,
                                         now_ms,
                                         reg,
+                                        silero,
                                         wakers,
                                         cancels,
                                         events,
+                                        jobs,
                                     )
                                 }
                             }
@@ -1506,6 +1668,8 @@ priv fn serve_one_connection(
 pub linear struct EdgeRunner {
     priv listener: std.os.Fd
     priv reg: Shared<Mutex<ServerRegistry>>
+    priv silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>>
+    priv smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>
     priv wakers: Shared<Mutex<WakerTable>>
     priv cancels: Shared<Mutex<PlaybackCancelTable>>
     priv events: std.sync.Sink<EdgeEvent>
@@ -1514,8 +1678,14 @@ pub linear struct EdgeRunner {
 
 /// Consumes `runner` without serving (e.g. if startup aborts before entering `serve`).
 pub fn EdgeRunner.close(move runner: EdgeRunner) needs { std.sys.Net } {
-    let EdgeRunner { listener, reg, wakers, cancels, events, cancel_src } = runner
+    let EdgeRunner { listener, reg, silero, smart_turn, wakers, cancels, events, cancel_src } = runner
     std.sys.Net.close_quiet(move listener)
+    Shared.release_mutex_with(move silero) { move opt =>
+        if move opt is .Some(eng) { lark_onnx.SileroEngine.close(move eng) }
+    }
+    Shared.release_mutex_with(move smart_turn) { move opt =>
+        if move opt is .Some(eng) { lark_onnx.SmartTurnEngine.close(move eng) }
+    }
     Shared.release_mutex(move reg)
     Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
     Shared.release_mutex_with(move cancels) { move tbl => release_playback_cancel_table(move tbl) }
@@ -1526,8 +1696,14 @@ pub fn EdgeRunner.close(move runner: EdgeRunner) needs { std.sys.Net } {
 /// Runs the concurrent TCP v2 terminal server until `Edge.close()` is called.
 pub fn EdgeRunner.serve(move runner: EdgeRunner)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, std.tasks.Tasks } {
-    let EdgeRunner { listener, reg, wakers, cancels, events, cancel_src } = runner
+    let EdgeRunner { listener, reg, silero, smart_turn, wakers, cancels, events, cancel_src } = runner
     defer std.sys.Net.close_quiet(move listener)
+    defer Shared.release_mutex_with(move silero) { move opt =>
+        if move opt is .Some(eng) { lark_onnx.SileroEngine.close(move eng) }
+    }
+    defer Shared.release_mutex_with(move smart_turn) { move opt =>
+        if move opt is .Some(eng) { lark_onnx.SmartTurnEngine.close(move eng) }
+    }
     defer Shared.release_mutex(move reg)
     defer Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
     defer Shared.release_mutex_with(move cancels) { move tbl => release_playback_cancel_table(move tbl) }
@@ -1562,6 +1738,11 @@ pub fn EdgeRunner.serve(move runner: EdgeRunner)
     let fd_chan: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(ACCEPT_CHAN_CAP)
     let fd_sink = fd_chan.sink()
     let shared_chan: Shared<std.sync.Channel<std.os.Fd>> = Shared.new(move fd_chan)
+
+    let job_chan: std.sync.Channel<CaptureJob> = std.sync.Channel.new(CAPTURE_JOB_CHAN_CAP)
+    let job_sink = job_chan.sink()
+    let shared_job_chan: Shared<std.sync.Channel<CaptureJob>> = Shared.new(move job_chan)
+
     let tok = cancel_src.token()
 
     scope {
@@ -1572,13 +1753,30 @@ pub fn EdgeRunner.serve(move runner: EdgeRunner)
                 conn_worker_shared(
                     shared_chan.share(),
                     reg.share(),
+                    silero.share(),
                     wakers.share(),
                     cancels.share(),
                     events.share(),
+                    job_sink.share(),
                     cancel_src.share(),
                 )
             }
             workers.push_linear(move t)
+        }
+
+        let cap_workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..CAPTURE_WORKER_COUNT {
+            let t = fork {
+                capture_worker_shared(
+                    shared_job_chan.share(),
+                    reg.share(),
+                    smart_turn.share(),
+                    wakers.share(),
+                    events.share(),
+                    cancel_src.share(),
+                )
+            }
+            cap_workers.push_linear(move t)
         }
 
         let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
@@ -1611,39 +1809,346 @@ pub fn EdgeRunner.serve(move runner: EdgeRunner)
             }
         }
 
-        // Wake all workers and close accept channel before joining.
+        // Wake all workers and close accept + capture job channels before joining.
         std.sync.Sink.close(fd_sink)
         std.sync.Sink.release(move fd_sink)
+        std.sync.Sink.close(job_sink)
         wake_all(wakers)
 
         workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        cap_workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
+
+    std.sync.Sink.release(move job_sink)
 
     Shared.release_with(move shared_chan) { move ch =>
         std.sync.Channel.close_drain(move ch) { move fd =>
             std.sys.Net.close_quiet(move fd)
         }
     }
+    Shared.release_with(move shared_job_chan) { move ch =>
+        std.sync.Channel.close(ch)
+        std.sync.Channel.release(move ch)
+    }
 
     clear_accept_waker(wakers)
     close_poller_quiet(mut poller)
 }
 
+priv fn predict_smart_turn_tail(
+    smart_turn: view Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>,
+    tail: [u8],
+) -> Option<f32> {
+    Shared.with_mutex(smart_turn) { mut eng_opt =>
+        let taken = std.mem.replace(mut eng_opt, .None)
+        match move taken {
+            .Some(eng) => {
+                let res = (try eng.predict_pcm16(tail)).ok()
+                let extra = std.mem.replace(mut eng_opt, .Some(move eng))
+                if move extra is .Some(old) { lark_onnx.SmartTurnEngine.close(move old) }
+                res
+            }
+            .None => .None
+        }
+    }
+}
+
+priv fn run_smart_turn_probe_task(
+    move smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>,
+    move pcm: Shared<Vec<u8>>,
+    move out: Shared<Mutex<Option<f32>>>,
+) {
+    defer Shared.release_mutex_with(move smart_turn) { move opt =>
+        if move opt is .Some(eng) { lark_onnx.SmartTurnEngine.close(move eng) }
+    }
+    defer Shared.release(move pcm)
+    defer Shared.release_mutex(move out)
+
+    let prob_opt: Option<f32> = Shared.with(pcm) { buf =>
+        let total = buf.len()
+        if total < SMART_TURN_MIN_BYTES {
+            return .None
+        }
+        let start = if total > SMART_TURN_WINDOW_BYTES { total - SMART_TURN_WINDOW_BYTES } else { 0 }
+        let tail = buf.view_of()[start..total]
+        predict_smart_turn_tail(smart_turn, tail)
+    }
+    if prob_opt is .Some(p) {
+        Shared.with_mutex(out) { mut slot => slot = .Some(p) }
+    }
+}
+
+priv fn run_hex_stt_probe_task(
+    move endpoint: Shared<HexEndpoint>,
+    move pcm: Shared<Vec<u8>>,
+    move out: Shared<Mutex<Option<str>>>,
+) needs { http.Client, std.sys.Clock } {
+    defer Shared.release(move endpoint)
+    defer Shared.release(move pcm)
+    defer Shared.release_mutex(move out)
+
+    let ep = Shared.with(endpoint) { e => e.clone() }
+    let text_opt: Option<str> = Shared.with(pcm) { buf =>
+        (try hex_transcribe_url(ep, buf.view_of(), 10000)).ok()
+    }
+    if text_opt is .Some(t) {
+        Shared.with_mutex(out) { mut slot => slot = .Some(t) }
+    }
+}
+
+priv fn run_capture_job(
+    job: CaptureJob,
+    reg: view Shared<Mutex<ServerRegistry>>,
+    smart_turn: view Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>,
+    wakers: view Shared<Mutex<WakerTable>>,
+    events: view std.sync.Sink<EdgeEvent>,
+) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    match job {
+        .FinalTranscribe { terminal_id, pcm, speech_at_ms, audio_ms, turn_seq, had_speech, follow_up, stt, .. } => {
+            if pcm.is_empty() || stt.base_url.is_empty() {
+                emit_event(events, .NotCaught { terminal_id: terminal_id.clone(), had_speech, follow_up })
+                return
+            }
+            let text = (try hex_transcribe_url(stt, pcm.view_of(), 15000)).ok() ?? ""
+            if is_filler_transcript(text) {
+                emit_event(events, .NotCaught { terminal_id: terminal_id.clone(), had_speech, follow_up })
+            } else {
+                emit_event(events, .Commit {
+                    terminal_id: terminal_id.clone(),
+                    seq: turn_seq,
+                    transcript: text,
+                    speech_at_ms,
+                    audio_ms,
+                    follow_up,
+                })
+            }
+        }
+        .QuietProbe { terminal_id, conn_id, session, probed_voiced_at_ms, audio_ms, pcm, run_smart_turn, run_stt, spec_seq, stt } => {
+            let pcm_shared = Shared.new(pcm.clone())
+            defer Shared.release(move pcm_shared)
+            let stt_shared = Shared.new(stt.clone())
+            defer Shared.release(move stt_shared)
+            let st_out: Shared<Mutex<Option<f32>>> = Shared.new_mutex(.None)
+            defer Shared.release_mutex(move st_out)
+            let stt_out: Shared<Mutex<Option<str>>> = Shared.new_mutex(.None)
+            defer Shared.release_mutex(move stt_out)
+
+            scope {
+                let t_st: Option<std.tasks.Task<(), std.tasks.NoError>> = if run_smart_turn {
+                    .Some(fork {
+                        run_smart_turn_probe_task(smart_turn.share(), pcm_shared.share(), st_out.share())
+                    })
+                } else {
+                    .None
+                }
+                let t_stt: Option<std.tasks.Task<(), std.tasks.NoError>> = if run_stt && !stt.base_url.is_empty() {
+                    .Some(fork {
+                        run_hex_stt_probe_task(stt_shared.share(), pcm_shared.share(), stt_out.share())
+                    })
+                } else {
+                    .None
+                }
+                if move t_st is .Some(t) { std.tasks.Task.join_ok(move t) }
+                if move t_stt is .Some(t) { std.tasks.Task.join_ok(move t) }
+            }
+
+            let prob_opt = Shared.with_mutex(st_out) { mut slot => slot }
+            let text_opt = Shared.with_mutex(stt_out) { mut slot => slot.clone() }
+
+            let (wake_needed, spec_ev, commit_ev, fallback_pcm):
+                (bool, Option<EdgeEvent>, Option<EdgeEvent>, Option<(Vec<u8>, u64, u64, u64, bool, bool)>) =
+                Shared.with_mutex(reg) { mut r =>
+                    let .Some(st) = r.terminals.remove(terminal_id) else {
+                        return (false, Option<EdgeEvent>.None, Option<EdgeEvent>.None, .None)
+                    }
+                    if st.conn_id != conn_id {
+                        r.terminals.insert(terminal_id.clone(), move st)
+                        return (false, Option<EdgeEvent>.None, Option<EdgeEvent>.None, .None)
+                    }
+                    let cap_opt = std.mem.replace(mut st.active_capture, .None)
+                    let .Some(cap) = move cap_opt else {
+                        r.terminals.insert(terminal_id.clone(), move st)
+                        return (false, Option<EdgeEvent>.None, Option<EdgeEvent>.None, .None)
+                    }
+                    if cap.session != session {
+                        st.active_capture = .Some(move cap)
+                        r.terminals.insert(terminal_id.clone(), move st)
+                        return (false, Option<EdgeEvent>.None, Option<EdgeEvent>.None, .None)
+                    }
+
+                    cap.finish_quiet_probe(probed_voiced_at_ms)
+                    if prob_opt is .Some(prob) {
+                        let _ = cap.observe_smart_turn_prob_for(prob, probed_voiced_at_ms)
+                    }
+                    let emitted_spec: Option<EdgeEvent> = if text_opt is .Some(txt) && !is_filler_transcript(txt) {
+                        if cap.observe_speculation_for(spec_seq, txt, audio_ms, probed_voiced_at_ms) {
+                            .Some(.Speculate {
+                                terminal_id: terminal_id.clone(),
+                                seq: spec_seq,
+                                transcript: txt,
+                                speech_at_ms: cap.speech_at_ms(),
+                            })
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+
+                    // Re-evaluate endpointing immediately now that Smart Turn & STT finished.
+                    let post = cap.poll_silence(0)
+                    if post.decision.stops() {
+                        save_capture_stats(mut st, cap)
+                        let stop_payload = lark_proto.encode_rec_ctrl(lark_proto.RecCtrlMsg {
+                            op: lark_proto.REC_OP_STOP,
+                            session: cap.session,
+                        })
+                        let _ = push_ctrl_packet(mut st, lark_proto.MSG_REC_CTRL, stop_payload.view_of())
+                        let is_follow_up = cap.follow_up()
+                        let had_speech = cap.voiced_ms() >= 500
+                        let sp_at = cap.speech_at_ms()
+                        let aud_ms = post.audio_ms
+                        if post.decision.discards() {
+                            cap.close()
+                            r.terminals.insert(terminal_id.clone(), move st)
+                            return (
+                                true,
+                                move emitted_spec,
+                                .Some(.NotCaught {
+                                    terminal_id: terminal_id.clone(),
+                                    had_speech: false,
+                                    follow_up: is_follow_up,
+                                }),
+                                .None,
+                            )
+                        }
+                        let turn_seq = if cap.spec_seq() != 0 {
+                            cap.spec_seq()
+                        } else {
+                            r.next_turn_seq += 1
+                            r.next_turn_seq
+                        }
+                        if cap.cached_transcript_for_commit() is .Some(cached_text) && !is_filler_transcript(cached_text) {
+                            cap.close()
+                            r.terminals.insert(terminal_id.clone(), move st)
+                            return (
+                                true,
+                                move emitted_spec,
+                                .Some(.Commit {
+                                    terminal_id: terminal_id.clone(),
+                                    seq: turn_seq,
+                                    transcript: cached_text,
+                                    speech_at_ms: sp_at,
+                                    audio_ms: aud_ms,
+                                    follow_up: is_follow_up,
+                                }),
+                                .None,
+                            )
+                        }
+                        let pcm_copy = copy_pcm_bytes(cap.pcm_bytes())
+                        cap.close()
+                        r.terminals.insert(terminal_id.clone(), move st)
+                        return (
+                            true,
+                            move emitted_spec,
+                            Option<EdgeEvent>.None,
+                            .Some((move pcm_copy, sp_at, aud_ms, turn_seq, had_speech, is_follow_up)),
+                        )
+                    }
+
+                    st.active_capture = .Some(move cap)
+                    r.terminals.insert(terminal_id.clone(), move st)
+                    (false, move emitted_spec, Option<EdgeEvent>.None, .None)
+                }
+
+            if wake_needed {
+                wake_conn(wakers, conn_id)
+            }
+            if move spec_ev is .Some(ev) {
+                emit_event(events, move ev)
+            }
+            if move commit_ev is .Some(ev) {
+                emit_event(events, move ev)
+            } else if move fallback_pcm is .Some((pcm_all, sp_at, aud_ms, turn_seq, had_speech, is_follow_up)) {
+                if !pcm_all.is_empty() && !stt.base_url.is_empty() {
+                    let text = (try hex_transcribe_url(stt, pcm_all.view_of(), 15000)).ok() ?? ""
+                    if is_filler_transcript(text) {
+                        emit_event(events, .NotCaught { terminal_id: terminal_id.clone(), had_speech, follow_up: is_follow_up })
+                    } else {
+                        emit_event(events, .Commit {
+                            terminal_id: terminal_id.clone(),
+                            seq: turn_seq,
+                            transcript: text,
+                            speech_at_ms: sp_at,
+                            audio_ms: aud_ms,
+                            follow_up: is_follow_up,
+                        })
+                    }
+                } else {
+                    emit_event(events, .NotCaught { terminal_id: terminal_id.clone(), had_speech, follow_up: is_follow_up })
+                }
+            }
+        }
+    }
+}
+
+priv fn capture_worker_shared(
+    move ch: Shared<std.sync.Channel<CaptureJob>>,
+    move reg: Shared<Mutex<ServerRegistry>>,
+    move smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>,
+    move wakers: Shared<Mutex<WakerTable>>,
+    move events: std.sync.Sink<EdgeEvent>,
+    move cancel_src: std.tasks.CancelSource,
+) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    defer Shared.release_with(move ch) { move c =>
+        std.sync.Channel.close(c)
+        std.sync.Channel.release(move c)
+    }
+    defer Shared.release_mutex(move reg)
+    defer Shared.release_mutex_with(move smart_turn) { move opt =>
+        if move opt is .Some(eng) { lark_onnx.SmartTurnEngine.close(move eng) }
+    }
+    defer Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
+    defer std.sync.Sink.release(move events)
+    defer std.tasks.CancelSource.close(move cancel_src)
+
+    let tok = cancel_src.token()
+    loop {
+        if tok.is_cancelled() {
+            break
+        }
+        let recv_res: std.Result<CaptureJob, std.sync.RecvTimeoutError> = Shared.with(ch) { c =>
+            c.recv_timeout(POLL_TICK_NS)
+        }
+        match recv_res {
+            .Ok(job) => run_capture_job(job, reg, smart_turn, wakers, events)
+            .Err(.Timeout) => continue
+            .Err(.Closed) => break
+        }
+    }
+}
+
 priv fn conn_worker_shared(
     move ch: Shared<std.sync.Channel<std.os.Fd>>,
     move reg: Shared<Mutex<ServerRegistry>>,
+    move silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>>,
     move wakers: Shared<Mutex<WakerTable>>,
     move cancels: Shared<Mutex<PlaybackCancelTable>>,
     move events: std.sync.Sink<EdgeEvent>,
+    move jobs: std.sync.Sink<CaptureJob>,
     move cancel_src: std.tasks.CancelSource,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     defer Shared.release_with(move ch) { move c =>
         std.sync.Channel.close_drain(move c) { move fd => std.sys.Net.close_quiet(move fd) }
     }
     defer Shared.release_mutex(move reg)
+    defer Shared.release_mutex_with(move silero) { move opt =>
+        if move opt is .Some(eng) { lark_onnx.SileroEngine.close(move eng) }
+    }
     defer Shared.release_mutex_with(move wakers) { move tbl => release_waker_table(move tbl) }
     defer Shared.release_mutex_with(move cancels) { move tbl => release_playback_cancel_table(move tbl) }
     defer std.sync.Sink.release(move events)
+    defer std.sync.Sink.release(move jobs)
     defer std.tasks.CancelSource.close(move cancel_src)
 
     let tok = cancel_src.token()
@@ -1660,7 +2165,7 @@ priv fn conn_worker_shared(
                     r.next_conn_id += 1
                     r.next_conn_id
                 }
-                serve_one_connection(move fd, conn_id, reg, wakers, cancels, events, tok)
+                serve_one_connection(move fd, conn_id, reg, silero, wakers, cancels, events, jobs, tok)
             }
             .Err(.Timeout) => continue
             .Err(.Closed) => break

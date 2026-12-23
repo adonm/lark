@@ -1012,3 +1012,53 @@ test "pure-Blood TrueType system font discovery renders anti-aliased Unicode cle
         }
     }
 }
+
+test "capture follow-up profile: proximity RMS rejection, short-blip discard, seeded room floor, and cached quiet-probe reuse" {
+    let cfg = CaptureConfig.follow_up_profile(.Some(40.0), 4000.0)
+    assert cfg.follow_up
+    assert cfg.idle_timeout_ms == FOLLOW_UP_IDLE_MS
+    assert cfg.min_speech_windows == FOLLOW_UP_MIN_SPEECH_WINDOWS
+    assert cfg.min_voiced_frames == FOLLOW_UP_MIN_VOICED_FRAMES
+    assert cfg.min_speech_rms_floor == FOLLOW_UP_PROX_MAX_RMS
+
+    // 1. Seeded room floor is ready immediately on frame 1; distant quiet chatter (~250 RMS) is rejected.
+    let cap_bg = CaptureSession.new("vocat-fu", 1, cfg.clone())
+    assert cap_bg.room_floor() == .Some(40.0)
+    let quiet_tv = make_sine_pcm16(lark_dsp.SAMPLE_RATE, 600, 300.0, 350.0)
+    let st_bg = cap_bg.ingest_pcm_energy(quiet_tv.view_of(), 1000)
+    assert !st_bg.voiced && !st_bg.in_voice
+    cap_bg.close()
+
+    // 2. Brief 160 ms loud cough (< 240 ms min_voiced_frames) discards as noise after cap_ms.
+    let cap_blip = CaptureSession.new("vocat-fu", 2, cfg.clone())
+    let cough = make_sine_pcm16(lark_dsp.SAMPLE_RATE, 160, 300.0, 5000.0)
+    let _ = cap_blip.ingest_pcm_energy(cough.view_of(), 2000)
+    let silence_long = Vec.zeroed_u8(40000) // 1250 ms
+    let st_blip = cap_blip.ingest_pcm_energy(silence_long.view_of(), 3250)
+    assert st_blip.decision is .DiscardNoise
+    cap_blip.close()
+
+    // 3. Real nearby speech + 180 ms quiet triggers ONE probe, caches transcript, and commits without duplicate STT.
+    let cap_ok = CaptureSession.new("vocat-fu", 3, cfg)
+    let speech = make_sine_pcm16(lark_dsp.SAMPLE_RATE, 500, 300.0, 5000.0)
+    let st_sp = cap_ok.ingest_pcm_energy(speech.view_of(), 4000)
+    assert st_sp.voiced && st_sp.in_voice
+    let q200 = Vec.zeroed_u8(6400)
+    let st_q1 = cap_ok.ingest_pcm_energy(q200.view_of(), 4700)
+    assert st_q1.should_speculate
+    assert cap_ok.begin_quiet_probe()
+    assert !cap_ok.begin_quiet_probe()
+    let probed_at = cap_ok.last_voiced_at_ms()
+    cap_ok.finish_quiet_probe(probed_at)
+    assert cap_ok.observe_speculation_for(7, "tell me more", st_q1.audio_ms, probed_at)
+    assert cap_ok.observe_smart_turn_prob_for(0.91, probed_at)
+    assert cap_ok.cached_transcript_for_commit() == .Some("tell me more")
+    let st_commit = cap_ok.poll_silence(220)
+    assert st_commit.decision is .CommitQuiet
+
+    // 4. Further speech after the probe invalidates the cached transcript automatically.
+    let more = make_sine_pcm16(lark_dsp.SAMPLE_RATE, 200, 300.0, 5000.0)
+    let _ = cap_ok.ingest_pcm_energy(more.view_of(), 5100)
+    assert cap_ok.cached_transcript_for_commit() is .None
+    cap_ok.close()
+}

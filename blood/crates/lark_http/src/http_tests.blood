@@ -1114,8 +1114,28 @@ priv fn run_ssr_remote_ui_checks(port: u16, token: str) -> Option<str>
         let set_page = do_http(.Get, "${base}/remote?tab=settings", [("Cookie", cookie_val.clone())], .None)?
         if set_page.status != 200u16 { return .Some("settings tab status ${set_page.status}") }
         let set_html = std.text.from_utf8_lossy(set_page.bytes())
-        if !set_html.contains("Casey&#39;s companion") || !set_html.contains("opencode-go/custom-ssr") || !set_html.contains("Juniper") {
-            return .Some("settings tab missing updated owner, model, or voice grid")
+        if !set_html.contains("Casey&#39;s companion") || !set_html.contains("opencode-go/custom-ssr") || !set_html.contains("Juniper") || !set_html.contains("auto-listen-toggle") {
+            return .Some("settings tab missing updated owner, model, voice grid, or auto-listen toggle")
+        }
+
+        // 6b. Toggle hands-free follow-up off via SSR form + verify checkbox renders unchecked, then re-enable via API.
+        let al_off = do_http(.Post, "${base}/remote/action", form_hdr, .Some(
+            "csrf_token=${tok_enc}&action=auto_listen&tab=settings",
+        ))?
+        if al_off.status != 303u16 { return .Some("auto_listen off expected 303, got ${al_off.status}") }
+        let set_after_off = do_http(.Get, "${base}/remote?tab=settings", [("Cookie", cookie_val.clone())], .None)?
+        let set_off_html = std.text.from_utf8_lossy(set_after_off.bytes())
+        if set_off_html.contains("id=\"auto-listen-toggle\" class=\"checkbox-native\" type=\"checkbox\" name=\"enabled\" value=\"true\" checked") {
+            return .Some("auto-listen toggle should be unchecked after disabling")
+        }
+        let al_api_on = do_http(.Post, "${base}/remote/api/auto_listen", [
+            ("X-Lark-Remote-Token", token.clone()),
+            ("Content-Type", "application/json"),
+        ], .Some("{\"enabled\":true}"))?
+        if al_api_on.status != 200u16 { return .Some("auto_listen api expected 200, got ${al_api_on.status}") }
+        let al_json = parse_json_body(al_api_on)?
+        if al_json.get_view("state")?.get_view("companion")?.get_view("auto_listen")?.as_bool() != .Some(true) {
+            return .Some("auto_listen api did not re-enable auto_listen in state")
         }
 
         // 7. Revoke via HTML form -> 200 revoked HTML + Clear-Site-Data + subsequent GET /remote is 401

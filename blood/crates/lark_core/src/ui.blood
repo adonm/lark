@@ -73,11 +73,34 @@ pub enum AudioKind {
 @derive(std.Eq, std.Show)
 pub enum TerminalMode {
     Idle,
-    Recording { intercom_target: Option<str> = .None },
+    Recording { intercom_target: Option<str> = .None, follow_up: bool = false },
     Thinking { stream_id: Option<u32> = .None },
-    Speaking { stream_id: u32, audio: Option<AudioKind> = .None, caption: str = "", active_turn: bool = false },
+    Speaking { stream_id: u32, audio: Option<AudioKind> = .None, caption: str = "", active_turn: bool = false, follow_up_eligible: bool = false },
     Drawer { drawer: DrawerName, return_to: Option<DrawerName> = .None, page: u32 = 0u32, detail_id: str = "" },
     Custom { title: str = "" },
+}
+
+pub const AUTO_LISTEN_META_PREFIX: str = "auto_listen:"
+pub const MAX_FOLLOW_UP_TURNS: u32 = 5u32
+pub const FOLLOW_UP_SETTLE_MS: u64 = 280u64
+pub const TAP_CHIME_SETTLE_MS: u64 = 135u64
+
+/// Reads a companion's persisted hands-free follow-up setting (defaults to `true`).
+pub fn get_auto_listen_db(mut db: lark_db.LarkDb, companion_id: str) -> bool needs { std.sys.Fs } {
+    let key = "${AUTO_LISTEN_META_PREFIX}${std.text.lower(companion_id.trim())}"
+    match ((try db.get_meta(key)).ok() ?? .None) {
+        .Some(raw) => {
+            let low = std.text.lower(raw.trim())
+            low != "false" && low != "0" && low != "off" && low != "no"
+        }
+        .None => true,
+    }
+}
+
+/// Persists a companion's hands-free follow-up setting in SQLite `meta`.
+pub fn set_auto_listen_db(mut db: lark_db.LarkDb, companion_id: str, enabled: bool) needs { std.sys.Fs } {
+    let key = "${AUTO_LISTEN_META_PREFIX}${std.text.lower(companion_id.trim())}"
+    let _ = try db.set_meta(key, if enabled { "true" } else { "false" })
 }
 
 /// Sensor snapshot attached to a live terminal for UI stats, prompt footer, and `/remote`.
@@ -124,6 +147,9 @@ pub struct TerminalState {
     pub reply: Option<ReplyContext> = .None,
     pub previous_brightness: u8 = DEFAULT_BRIGHTNESS,
     pub spec_seq: u64 = 0u64,
+    pub listen_gen: u64 = 0u64,
+    pub follow_up_streak: u32 = 0u32,
+    pub follow_up_led_active: bool = false,
     pub has_pending_custom: bool = false,
     pub pending_custom_title: str = "",
     pub pending_custom_duration_s: f64 = 0.0,
@@ -137,7 +163,8 @@ pub enum UiEffect {
     Power { terminal_id: str, level: u8 },
     Volume { terminal_id: str, level: u8 },
     Chime { terminal_id: str, kind: lark_edge.ChimeKind },
-    StartRec { terminal_id: str },
+    Led { terminal_id: str, cmd: lark_edge.LedCommand },
+    StartRec { terminal_id: str, follow_up: bool = false, tap_chime: bool = false, listen_gen: u64 = 0u64 },
     CancelRec { terminal_id: str },
     StopAudio { terminal_id: str },
     PreviewVoice { terminal_id: str, voice_id: str },
@@ -238,6 +265,18 @@ pub fn transition_mode(
         effects.push(UiEffect.CancelRec { terminal_id: state.id.clone() })
     }
 
+    // 4. Leaving hands-free follow-up recording clears its subtle status LED cue.
+    if state.follow_up_led_active && !(next is .Recording { follow_up: true, .. }) {
+        state.follow_up_led_active = false
+        if reason != "disconnect" {
+            effects.push(UiEffect.Led {
+                terminal_id: state.id.clone(),
+                cmd: lark_edge.LedCommand { mode: lark_edge.LedMode.Off },
+            })
+        }
+    }
+
+    state.listen_gen += 1u64
     state.mode = next.clone()
 }
 
@@ -247,23 +286,32 @@ pub fn abort_terminal(mut state: TerminalState) {
     state.led_expires_ms = .None
     state.has_pending_custom = false
     state.spec_seq += 1u64
+    state.listen_gen += 1u64
+    state.follow_up_streak = 0u32
+    state.follow_up_led_active = false
     state.mode = TerminalMode.Idle
     state.reply = .None
 }
 
 // ---- Menu, Intercom, Memories, Stats screen builders ------------------------
 
-/// Returns the 7 top-level on-device Menu drawer entries with pixel icon identifiers.
-pub fn menu_drawer_items() -> Vec<lark_pixel.ListItem> {
+/// Returns the top-level on-device Menu drawer entries reflecting `auto_listen` state.
+pub fn menu_drawer_items_for(auto_listen: bool) -> Vec<lark_pixel.ListItem> {
     [
         lark_pixel.ListItem { id: "menu-intercom", label: "Intercom", detail: "Call rooms", action: "menu-intercom", arg: "intercom", icon: "intercom" },
         lark_pixel.ListItem { id: "menu-memories", label: "Memories", detail: "Family & notes", action: "menu-memories", arg: "memories", icon: "memories" },
         lark_pixel.ListItem { id: "menu-voice", label: "Voice", detail: "Speaker voice", action: "menu-voice", arg: "voice", icon: "voice" },
         lark_pixel.ListItem { id: "menu-volume", label: "Volume", detail: "Speaker level", action: "menu-volume", arg: "volume", icon: "volume" },
+        lark_pixel.ListItem { id: "menu-autolisten", label: "Follow-up", detail: if auto_listen { "Auto-listen: On" } else { "Auto-listen: Off" }, action: "menu-autolisten", arg: "autolisten", icon: "voice" },
         lark_pixel.ListItem { id: "menu-pair", label: "Pair", detail: "Delta Chat QR", action: "menu-pair", arg: "pair", icon: "pair" },
         lark_pixel.ListItem { id: "menu-unpair", label: "Unpair", detail: "Paired contacts", action: "menu-unpair", arg: "unpair", icon: "unpair" },
         lark_pixel.ListItem { id: "menu-stats", label: "Stats", detail: "Device status", action: "menu-stats", arg: "stats", icon: "stats" },
     ]
+}
+
+/// Returns the default top-level on-device Menu drawer entries.
+pub fn menu_drawer_items() -> Vec<lark_pixel.ListItem> {
+    menu_drawer_items_for(true)
 }
 
 priv fn sorted_active_timer_list(
@@ -485,7 +533,9 @@ pub fn build_stats_items(
     }
     let vol = (try db.get_terminal_volume(state.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME
     let timer_cnt = (try db.count_timers(.Some(state.companion_id.clone()))).ok() ?? 0i64
+    let auto_on = get_auto_listen_db(mut db, state.companion_id)
     items.push(lark_pixel.StatItem { label: "Voice", value: voice_name })
+    items.push(lark_pixel.StatItem { label: "Follow-up", value: if auto_on { "On" } else { "Off" } })
     items.push(lark_pixel.StatItem { label: "Terminal", value: term_desc })
     items.push(lark_pixel.StatItem { label: "Volume", value: "${vol}%" })
     items.push(lark_pixel.StatItem { label: "Timers", value: "${timer_cnt}" })
@@ -623,11 +673,12 @@ pub fn emit_render_drawer(
 
     match drawer {
         .Menu => {
+            let auto_on = get_auto_listen_db(mut db, comp.id)
             effects.push(UiEffect.Render {
                 terminal_id: state.id.clone(),
                 screen: lark_edge.ScreenSpec.Menu {
                     title: "Menu",
-                    items: menu_drawer_items(),
+                    items: menu_drawer_items_for(auto_on),
                     page: clamped_page,
                     theme: env.theme.clone(),
                 },
@@ -873,22 +924,38 @@ pub fn handle_pointer(
             effects.push(UiEffect.Notify)
             return
         }
-        // Stop active audio cleanly when barging in from Speaking/Thinking, then start hardware mic capture.
-        transition_mode(mut state, TerminalMode.Recording { intercom_target: .None }, "rec_ended", mut effects)
-        effects.push(UiEffect.StartRec { terminal_id: state.id.clone() })
+        // Stop active audio cleanly when barging in from Speaking/Thinking, play Tap chime,
+        // wait briefly for speaker PA mute, then start hardware mic capture.
+        state.follow_up_streak = 0u32
+        transition_mode(mut state, TerminalMode.Recording { intercom_target: .None, follow_up: false }, "rec_ended", mut effects)
         emit_render_home(mut db, mut state, LiveStatus.Recording, .None, env, mut effects)
         effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Tap })
+        effects.push(UiEffect.StartRec {
+            terminal_id: state.id.clone(),
+            follow_up: false,
+            tap_chime: true,
+            listen_gen: state.listen_gen,
+        })
         effects.push(UiEffect.Notify)
         return
     }
     if action == "stop" {
         let was_speaking = state.mode is .Speaking { .. }
         state.reply = .None
+        state.follow_up_streak = 0u32
         transition_mode(mut state, TerminalMode.Idle, "stopped", mut effects)
         if !was_speaking {
             effects.push(UiEffect.StopAudio { terminal_id: state.id.clone() })
         }
         emit_render_home(mut db, mut state, LiveStatus.Idle, .None, env, mut effects)
+        effects.push(UiEffect.Notify)
+        return
+    }
+    if action == "menu-autolisten" || arg == "autolisten" {
+        let next = !get_auto_listen_db(mut db, comp.id)
+        set_auto_listen_db(mut db, comp.id, next)
+        effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Tap })
+        emit_render_drawer(mut db, mut state, env, mut effects)
         effects.push(UiEffect.Notify)
         return
     }
@@ -946,6 +1013,7 @@ pub fn handle_pointer(
     }
     if action == "rec-cancel" {
         state.reply = .None
+        state.follow_up_streak = 0u32
         transition_mode(mut state, TerminalMode.Idle, "cancelled", mut effects)
         effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Cancel })
         emit_render_home(mut db, mut state, LiveStatus.Idle, .None, env, mut effects)
@@ -974,13 +1042,19 @@ pub fn handle_pointer(
                 if !own.is_empty() { own } else { dest.name.clone() }
             }
             let was_speaking = state.mode is .Speaking { .. }
-            transition_mode(mut state, TerminalMode.Recording { intercom_target: .Some(target) }, "", mut effects)
+            state.follow_up_streak = 0u32
+            transition_mode(mut state, TerminalMode.Recording { intercom_target: .Some(target), follow_up: false }, "", mut effects)
             if !was_speaking {
                 effects.push(UiEffect.StopAudio { terminal_id: state.id.clone() })
             }
-            effects.push(UiEffect.StartRec { terminal_id: state.id.clone() })
-            effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Tap })
             emit_render_home(mut db, mut state, LiveStatus.Recording, .Some("To ${target_label}…"), env, mut effects)
+            effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Tap })
+            effects.push(UiEffect.StartRec {
+                terminal_id: state.id.clone(),
+                follow_up: false,
+                tap_chime: true,
+                listen_gen: state.listen_gen,
+            })
             effects.push(UiEffect.Notify)
             return
         }
@@ -1119,10 +1193,16 @@ pub fn handle_terminal_input(
                 effects.push(UiEffect.Notify)
                 return
             }
-            transition_mode(mut state, TerminalMode.Recording { intercom_target: .None }, "", mut effects)
-            effects.push(UiEffect.StartRec { terminal_id: state.id.clone() })
-            effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Tap })
+            state.follow_up_streak = 0u32
+            transition_mode(mut state, TerminalMode.Recording { intercom_target: .None, follow_up: false }, "", mut effects)
             emit_render_home(mut db, mut state, LiveStatus.Recording, .None, env, mut effects)
+            effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Tap })
+            effects.push(UiEffect.StartRec {
+                terminal_id: state.id.clone(),
+                follow_up: false,
+                tap_chime: true,
+                listen_gen: state.listen_gen,
+            })
             effects.push(UiEffect.Notify)
             return
         }
