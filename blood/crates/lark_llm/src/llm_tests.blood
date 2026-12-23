@@ -660,45 +660,57 @@ test "all 7 native tools execute with validation, household memory, web, and cal
 
 // ---- 5. SpeculationGate concurrency tests -----------------------------------
 
+priv fn release_wait_flag(move f: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.release_with<std.sync.WaitFlag>(move f) { move wf =>
+        std.sync.WaitFlag.close(move wf)
+    }
+}
+
+priv fn notify_wait_flag(f: std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.with<std.sync.WaitFlag, ()>(f) { wf => wf.notify_all() }
+}
+
+priv fn wait_flag_timeout(f: std.sync.Shared<std.sync.WaitFlag>, ns: u64) -> bool {
+    std.sync.Shared.with<std.sync.WaitFlag, bool>(f) { wf => wf.wait_timeout(ns) }
+}
+
+priv fn wait_flag_is_set(f: std.sync.Shared<std.sync.WaitFlag>) -> bool {
+    std.sync.Shared.with<std.sync.WaitFlag, bool>(f) { wf => wf.is_set() }
+}
+
+priv fn atomic_load_bool(a: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(a) { x => x.load(std.sync.Ordering.Acquire) }
+}
+
 priv fn spec_worker_mutate_promote(
     move g: SpeculationGate,
-    move entered: std.sync.Shared<std.sync.Atomic<bool>>,
-    move done: std.sync.Shared<std.sync.Atomic<bool>>,
+    move entered: std.sync.Shared<std.sync.WaitFlag>,
+    move done: std.sync.Shared<std.sync.WaitFlag>,
 ) -> bool needs { std.tasks.Tasks } {
     defer SpeculationGate.release(move g)
-    defer std.sync.Shared.release_atomic(move entered)
-    defer std.sync.Shared.release_atomic(move done)
-    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(entered) { a =>
-        a.store(true, std.sync.Ordering.Release)
-    }
+    defer release_wait_flag(move entered)
+    defer release_wait_flag(move done)
+    notify_wait_flag(entered)
     let ok = match (try g.gate_mutating("spec-sess-1", .None)) {
         .Ok(_) => true,
         .Err(_) => false,
     }
-    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(done) { a =>
-        a.store(true, std.sync.Ordering.Release)
-    }
+    notify_wait_flag(done)
     ok
 }
 
 priv fn spec_worker_mutate_abort(
     move g: SpeculationGate,
-    move entered: std.sync.Shared<std.sync.Atomic<bool>>,
+    move entered: std.sync.Shared<std.sync.WaitFlag>,
 ) -> bool needs { std.tasks.Tasks } {
     defer SpeculationGate.release(move g)
-    defer std.sync.Shared.release_atomic(move entered)
-    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(entered) { a =>
-        a.store(true, std.sync.Ordering.Release)
-    }
+    defer release_wait_flag(move entered)
+    notify_wait_flag(entered)
     match (try g.gate_mutating("spec-sess-2", .None)) {
         .Ok(_) => false,
         .Err(LlmError.SpeculationAborted { .. }) => true,
         .Err(_) => false,
     }
-}
-
-priv fn atomic_load_bool(a: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
-    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(a) { x => x.load(std.sync.Ordering.Acquire) }
 }
 
 test "SpeculationGate allows read-only tools immediately and blocks mutating tools until promote or abort" {
@@ -721,10 +733,10 @@ test "SpeculationGate allows read-only tools immediately and blocks mutating too
         }
 
         // 2. Mutating waiter parks on WaitFlag until promote().
-        let entered1 = std.sync.Shared.new_atomic(false)
-        let done1 = std.sync.Shared.new_atomic(false)
-        defer std.sync.Shared.release_atomic(move entered1)
-        defer std.sync.Shared.release_atomic(move done1)
+        let entered1 = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let done1 = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer release_wait_flag(move entered1)
+        defer release_wait_flag(move done1)
 
         let promote_ok = scope {
             let task = fork {
@@ -733,22 +745,19 @@ test "SpeculationGate allows read-only tools immediately and blocks mutating too
                 let d_child = std.sync.Shared.share(done1)
                 spec_worker_mutate_promote(move g_child, move e_child, move d_child)
             }
-            while !atomic_load_bool(entered1) {
-                std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000i64 })
-            }
-            std.sys.Clock.sleep(std.time.Duration { ns: 15_000_000i64 })
+            assert wait_flag_timeout(entered1, 2_000_000_000u64)
             // Still blocked while pending!
-            assert !atomic_load_bool(done1)
+            assert !wait_flag_timeout(done1, 15_000_000u64)
             gate.promote(tok1)
             task.join_ok()
         }
         assert promote_ok
-        assert atomic_load_bool(done1)
+        assert wait_flag_is_set(done1)
 
         // 3. Mutating waiter fails immediately with SpeculationAborted on abort().
         let tok2 = gate.begin("spec-sess-2")?
-        let entered2 = std.sync.Shared.new_atomic(false)
-        defer std.sync.Shared.release_atomic(move entered2)
+        let entered2 = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer release_wait_flag(move entered2)
 
         let abort_ok = scope {
             let task = fork {
@@ -756,10 +765,7 @@ test "SpeculationGate allows read-only tools immediately and blocks mutating too
                 let e_child = std.sync.Shared.share(entered2)
                 spec_worker_mutate_abort(move g_child, move e_child)
             }
-            while !atomic_load_bool(entered2) {
-                std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000i64 })
-            }
-            std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000i64 })
+            assert wait_flag_timeout(entered2, 2_000_000_000u64)
             gate.abort(tok2, "superseded")
             task.join_ok()
         }

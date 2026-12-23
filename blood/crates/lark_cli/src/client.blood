@@ -460,7 +460,8 @@ priv fn parse_auth(bytes: [u8]) -> AuthInfo {
     let ok: bool = cursor_field_bool(root, "ok", false)
     let providers: Vec<AuthProviderInfo> = []
     let arr_opt: Option<std.json.Cursor> = try { root.get_field("providers")? } catch { std.json.Bad { .. } => .None }
-    if arr_opt is .Some(arr) {
+    if arr_opt is .Some(raw_arr) {
+        let arr: std.json.Cursor = raw_arr
         loop {
             let elem_opt: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
             let .Some(elem) = elem_opt else { break }
