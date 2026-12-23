@@ -350,12 +350,19 @@ test "silero vad speech onset, silence offset, max duration, and close hysteresi
     assert !called
 }
 
-test "ort silero and smart turn native integration" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, OrtSys } {
-        // Invalid explicit library path must report unavailable without poisoning default runtime.
-        assert !ort_available_with_lib("/nonexistent/path/libonnxruntime.so.1")
+test "pure-Blood SileroEngine and SmartTurnEngine native integration & golden parity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        // Missing model path must fail cleanly with MissingModel
+        let missing_ok: bool = match (try SileroEngine.open("/nonexistent/silero.onnx")) {
+            .Ok(s) => {
+                SileroEngine.close(move s)
+                false
+            }
+            .Err(OnnxError.MissingModel { .. }) => true
+            .Err(_) => false
+        }
+        assert missing_ok
 
-        let has_ort: bool = ort_available()
         if std.sys.Env.var("HOME") is .Some(home) {
             let silero_path: str = "$home/.local/share/lark/stt-models/$SILERO_MODEL"
             let smart_turn_path: str = "$home/.local/share/lark/stt-models/$SMART_TURN_MODEL"
@@ -363,11 +370,11 @@ test "ort silero and smart turn native integration" {
             let has_silero: bool = std.sys.Fs.exists(silero_path) ?? false
             let has_smart_turn: bool = std.sys.Fs.exists(smart_turn_path) ?? false
 
-            if has_ort && has_silero {
+            if has_silero {
                 let silero: SileroEngine = SileroEngine.open(silero_path)?
                 defer SileroEngine.close(move silero)
 
-                // Direct single-window silence inference matches onnx.ts (p0 ≈ 0.01082, p1 ≈ 0.01365)
+                // Direct single-window silence inference matches golden ORT values (p0 ≈ 0.0108197, p1 ≈ 0.0136517)
                 let silence_in: Vec<f32> = Vec.with_capacity(SILERO_INPUT_LEN)
                 for _ in 0..SILERO_INPUT_LEN {
                     silence_in.push(0.0)
@@ -380,8 +387,8 @@ test "ort silero and smart turn native integration" {
                 let p1: f32 = silero.infer_window(silence_in.view_of(), mut state.slice_mut(0, SILERO_STATE_LEN))?
                 assert p0.is_finite() && p0 >= 0.0 && p0 < 0.2
                 assert p1.is_finite() && p1 >= 0.0 && p1 < 0.2
-                assert std.f32.abs(p0 - 0.0108197) < 1e-3
-                assert std.f32.abs(p1 - 0.0136517) < 1e-3
+                assert std.f32.abs(p0 - 0.0108197) < 1e-4
+                assert std.f32.abs(p1 - 0.0136517) < 1e-4
 
                 // Full Silero VAD detector over 10 windows of PCM16 silence
                 let vad: SileroVadState = SileroVadState.new()
@@ -390,24 +397,24 @@ test "ort silero and smart turn native integration" {
                 assert !voiced
             }
 
-            if has_ort && has_smart_turn {
+            if has_smart_turn {
                 let turn: SmartTurnEngine = SmartTurnEngine.open(smart_turn_path)?
                 defer SmartTurnEngine.close(move turn)
 
                 let silence_pcm: Vec<u8> = make_silence_pcm16(16000)
                 let p_sil: f32 = turn.predict_pcm16(silence_pcm.view_of())?
                 assert p_sil.is_finite() && p_sil >= 0.0 && p_sil <= 1.0
-                assert std.f32.abs(p_sil - 0.4615034) < 1e-3
+                assert std.f32.abs(p_sil - 0.4615034) < 1e-4
 
                 let tone_pcm: Vec<u8> = make_sine_pcm16(16000, 220.0, 0.25)
                 let p_tone: f32 = turn.predict_pcm16(tone_pcm.view_of())?
                 assert p_tone.is_finite() && p_tone >= 0.0 && p_tone <= 1.0
-                assert std.f32.abs(p_tone - 0.0801004) < 1e-3
+                assert std.f32.abs(p_tone - 0.0801004) < 1e-4
 
                 let sine440_pcm: Vec<u8> = make_sine_pcm16(32000, 440.0, 0.5)
                 let p_440: f32 = turn.predict_pcm16(sine440_pcm.view_of())?
                 assert p_440.is_finite() && p_440 >= 0.0 && p_440 <= 1.0
-                assert std.f32.abs(p_440 - 0.0168500) < 1e-3
+                assert std.f32.abs(p_440 - 0.0168500) < 1e-4
             }
         }
     }

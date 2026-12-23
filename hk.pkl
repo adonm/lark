@@ -41,29 +41,19 @@ steps {
     fix = "sh -c 'shellcheck -x --format=diff \"$@\" | git apply --allow-empty' sh {{files}}"
   }
   ["actionlint"] = Builtins.actionlint
-  ["python_check_ast"] = Builtins.python_check_ast
-  ["python_debug_statements"] = Builtins.python_debug_statements
-  ["web_check"] {
-    glob = List("web/remote/*.js", "web/remote-ui/*.mjs")
-    check = "bash -c 'source scripts/lib/phases.sh && phase_web_check'"
-  }
   ["shim_lint"] {
     glob = List(
       "firmware/**/*.c",
       "firmware/**/*.h",
       "scripts/**/*",
       "scripts/*",
-      "web/**/*",
       "agents/*.md",
       ".github/**/*",
     )
     check = "./scripts/lint-shims.sh"
   }
-  ["python_tests"] {
-    glob = List("scripts/**/*.py", "scripts/setup-host.sh", "scripts/setup/lark.service")
-    check = "python3 -m unittest discover -s scripts/tests"
-  }
   ["diagrams"] {
+    depends = List("blood_check")
     glob = List("docs/diagrams/*.svg", "scripts/lib/phases.sh")
     check = "bash -c 'source scripts/lib/phases.sh && phase_diagrams'"
   }

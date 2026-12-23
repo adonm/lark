@@ -155,62 +155,68 @@ pub struct ActionAck {
 
 // ---- URL & JSON helpers ---------------------------------------------------
 
-priv fn hex_upper(nibble: u8) -> u8 {
-    if nibble < 10 { '0' + nibble } else { 'A' + (nibble - 10) }
-}
-
-/// Percent-encodes one URI path segment or query parameter value (RFC 3986 unreserved set).
+/// Percent-encodes one URI path segment or query parameter value (RFC 3986 unreserved set via `std.enc`).
 pub fn percent_encode(s: str) -> str {
-    let bs: [u8] = s
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len())
-    for i in 0u64..bs.len() {
-        let b: u8 = bs[i]
-        let unreserved: bool = (b >= 'A' && b <= 'Z')
-            || (b >= 'a' && b <= 'z')
-            || (b >= '0' && b <= '9')
-            || b == '-' || b == '_' || b == '.' || b == '~'
-        if unreserved {
-            out.push_byte(b)
-        } else {
-            out.push_byte('%')
-            out.push_byte(hex_upper(b >> 4))
-            out.push_byte(hex_upper(b & 0x0f))
-        }
-    }
-    try {
-        out.to_str()?
-    } catch {
-        std.Malformed { .. } => s.clone(),
-    }
+    let out: str = ""
+    std.enc.push_percent(mut out, s, std.enc.PercentSet.Component)
+    out
 }
 
-priv fn json_push_kv_str(mut out: std.bytes.Bytes, first: bool, key: str, value: str) {
-    if !first { out.push_byte(',') }
-    std.json.push_str(mut out, key)
-    out.push_byte(':')
-    std.json.push_str(mut out, value)
+@derive(std.Json)
+priv struct AttachTerminalBody {
+    companion_id: str,
 }
 
-priv fn json_push_kv_u64(mut out: std.bytes.Bytes, first: bool, key: str, value: u64) {
-    if !first { out.push_byte(',') }
-    std.json.push_str(mut out, key)
-    out.push_byte(':')
-    out.push_u64(value)
+@derive(std.Json)
+priv struct TextBody {
+    text: str,
 }
 
-priv fn json_push_kv_bool(mut out: std.bytes.Bytes, first: bool, key: str, value: bool) {
-    if !first { out.push_byte(',') }
-    std.json.push_str(mut out, key)
-    out.push_byte(':')
-    out.push_str(if value { "true" } else { "false" })
+@derive(std.Json)
+priv struct IntercomBody {
+    to: str,
+    text: str,
 }
 
-priv fn bytes_to_str_json(b: std.bytes.Bytes) -> str fails { CliError } {
-    try {
-        b.to_str()?
-    } catch {
-        std.Malformed { .. } => fail CliError.Json { msg: "failed to encode JSON payload" },
-    }
+@derive(std.Json)
+priv struct VolumeBody {
+    volume: u64,
+}
+
+@derive(std.Json)
+priv struct VoiceBody {
+    voice: str,
+}
+
+@derive(std.Json)
+priv struct OwnerBody {
+    owner_name: str,
+}
+
+@derive(std.Json)
+priv struct ResetModelsBody {
+    reset: bool,
+}
+
+@derive(std.Json)
+priv struct MemoryPutBody {
+    scope: str,
+    key: str,
+    value: str,
+    op: str,
+}
+
+@derive(std.Json)
+priv struct TimerAddBody {
+    companion_id: str,
+    in_seconds: u64,
+}
+
+@derive(std.Json)
+priv struct TimerAddLabeledBody {
+    companion_id: str,
+    in_seconds: u64,
+    label: str,
 }
 
 priv fn cursor_field_str(cur: std.json.Cursor, key: str, fallback: str) -> str {
@@ -633,11 +639,7 @@ pub fn LarkClient.list_terminals(c: LarkClient) -> Vec<TerminalInfo> needs { htt
 
 /// Attaches `terminal` to `companion` (`POST /api/terminals/:id/attach`).
 pub fn LarkClient.attach_terminal(c: LarkClient, terminal: str, companion: str) -> TerminalInfo needs { http.Client } fails { CliError } {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte('{')
-    json_push_kv_str(mut out, true, "companion_id", companion)
-    out.push_byte('}')
-    let payload: str = bytes_to_str_json(out)?
+    let payload: str = std.json.encode(AttachTerminalBody { companion_id: companion.clone() })
     let path: str = "/api/terminals/${percent_encode(terminal)}/attach"
     let body: Vec<u8> = c.request_bytes(http.Method.Post, path, .Some(payload))?
     let view: [u8] = body.view_of()
@@ -656,11 +658,7 @@ pub fn LarkClient.delete_terminal(c: LarkClient, terminal: str) -> ActionAck nee
 
 /// Speaks `text` directly through `companion` (`POST /api/companions/:id/say`).
 pub fn LarkClient.say(c: LarkClient, companion: str, text: str) -> ActionAck needs { http.Client } fails { CliError } {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte('{')
-    json_push_kv_str(mut out, true, "text", text)
-    out.push_byte('}')
-    let payload: str = bytes_to_str_json(out)?
+    let payload: str = std.json.encode(TextBody { text: text.clone() })
     let path: str = "/api/companions/${percent_encode(companion)}/say"
     let body: Vec<u8> = c.request_bytes(http.Method.Post, path, .Some(payload))?
     parse_ack(body.view_of(), "Said it.")
@@ -668,12 +666,7 @@ pub fn LarkClient.say(c: LarkClient, companion: str, text: str) -> ActionAck nee
 
 /// Sends an intercom announcement to `to` (companion ID/name or `"all"`, `POST /api/intercom`).
 pub fn LarkClient.intercom(c: LarkClient, to: str, text: str) -> IntercomResult needs { http.Client } fails { CliError } {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte('{')
-    json_push_kv_str(mut out, true, "to", to)
-    json_push_kv_str(mut out, false, "text", text)
-    out.push_byte('}')
-    let payload: str = bytes_to_str_json(out)?
+    let payload: str = std.json.encode(IntercomBody { to: to.clone(), text: text.clone() })
     let body: Vec<u8> = c.request_bytes(http.Method.Post, "/api/intercom", .Some(payload))?
     let view: [u8] = body.view_of()
     if view.is_empty() {
@@ -690,11 +683,7 @@ pub fn LarkClient.intercom(c: LarkClient, to: str, text: str) -> IntercomResult 
 
 /// Sends a text turn to `companion` (`POST /api/companions/:id/ask`).
 pub fn LarkClient.ask(c: LarkClient, companion: str, text: str) -> AskResult needs { http.Client } fails { CliError } {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte('{')
-    json_push_kv_str(mut out, true, "text", text)
-    out.push_byte('}')
-    let payload: str = bytes_to_str_json(out)?
+    let payload: str = std.json.encode(TextBody { text: text.clone() })
     let path: str = "/api/companions/${percent_encode(companion)}/ask"
     let body: Vec<u8> = c.request_bytes(http.Method.Post, path, .Some(payload))?
     let view: [u8] = body.view_of()
@@ -720,11 +709,7 @@ pub fn LarkClient.set_volume(c: LarkClient, terminal: str, level: u64) -> Termin
     if level > 100 {
         fail CliError.Usage { msg: "volume must be between 0 and 100" }
     }
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte('{')
-    json_push_kv_u64(mut out, true, "volume", level)
-    out.push_byte('}')
-    let payload: str = bytes_to_str_json(out)?
+    let payload: str = std.json.encode(VolumeBody { volume: level })
     let path: str = "/api/terminals/${percent_encode(terminal)}/volume"
     let body: Vec<u8> = c.request_bytes(http.Method.Post, path, .Some(payload))?
     let view: [u8] = body.view_of()
@@ -736,11 +721,7 @@ pub fn LarkClient.set_volume(c: LarkClient, terminal: str, level: u64) -> Termin
 
 /// Updates a companion's TTS voice (`PATCH /api/companions/:id`).
 pub fn LarkClient.set_voice(c: LarkClient, companion: str, voice: str) -> CompanionInfo needs { http.Client } fails { CliError } {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte('{')
-    json_push_kv_str(mut out, true, "voice", voice)
-    out.push_byte('}')
-    let payload: str = bytes_to_str_json(out)?
+    let payload: str = std.json.encode(VoiceBody { voice: voice.clone() })
     let path: str = "/api/companions/${percent_encode(companion)}"
     let body: Vec<u8> = c.request_bytes(http.Method.Patch, path, .Some(payload))?
     let view: [u8] = body.view_of()
@@ -752,11 +733,7 @@ pub fn LarkClient.set_voice(c: LarkClient, companion: str, voice: str) -> Compan
 
 /// Updates a companion's primary owner name (`PATCH /api/companions/:id`).
 pub fn LarkClient.set_owner(c: LarkClient, companion: str, owner_name: str) -> CompanionInfo needs { http.Client } fails { CliError } {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte('{')
-    json_push_kv_str(mut out, true, "owner_name", owner_name)
-    out.push_byte('}')
-    let payload: str = bytes_to_str_json(out)?
+    let payload: str = std.json.encode(OwnerBody { owner_name: owner_name.clone() })
     let path: str = "/api/companions/${percent_encode(companion)}"
     let body: Vec<u8> = c.request_bytes(http.Method.Patch, path, .Some(payload))?
     let view: [u8] = body.view_of()
@@ -780,31 +757,30 @@ pub fn LarkClient.set_models(
     deep: Option<str>,
     reset: bool,
 ) -> ModelsInfo needs { http.Client } fails { CliError } {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte('{')
-    let first: bool = true
-    if reset {
-        json_push_kv_bool(mut out, first, "reset", true)
-        first = false
+    let payload: str = if reset {
+        std.json.encode(ResetModelsBody { reset: true })
     } else {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        let any_set = false
         if primary is .Some(v) {
-            json_push_kv_str(mut out, first, "primary", v)
-            first = false
+            w.field_str("primary", v)
+            any_set = true
         }
         if fallback is .Some(v) {
-            json_push_kv_str(mut out, first, "fallback", v)
-            first = false
+            w.field_str("fallback", v)
+            any_set = true
         }
         if deep is .Some(v) {
-            json_push_kv_str(mut out, first, "deep", v)
-            first = false
+            w.field_str("deep", v)
+            any_set = true
         }
+        if !any_set {
+            fail CliError.Usage { msg: "provide primary, fallback, deep, or reset" }
+        }
+        w.end_object()
+        w.finish()
     }
-    if first {
-        fail CliError.Usage { msg: "provide primary, fallback, deep, or reset" }
-    }
-    out.push_byte('}')
-    let payload: str = bytes_to_str_json(out)?
     let body: Vec<u8> = c.request_bytes(http.Method.Patch, "/api/models", .Some(payload))?
     parse_models(body.view_of())
 }
@@ -829,14 +805,12 @@ pub fn LarkClient.put_memory(
     op: str,
 ) -> ActionAck needs { http.Client } fails { CliError } {
     let resolved_op: str = if op.is_empty() { "set" } else { op.clone() }
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte('{')
-    json_push_kv_str(mut out, true, "scope", scope)
-    json_push_kv_str(mut out, false, "key", key)
-    json_push_kv_str(mut out, false, "value", value)
-    json_push_kv_str(mut out, false, "op", resolved_op)
-    out.push_byte('}')
-    let payload: str = bytes_to_str_json(out)?
+    let payload: str = std.json.encode(MemoryPutBody {
+        scope: scope.clone(),
+        key: key.clone(),
+        value: value.clone(),
+        op: resolved_op,
+    })
     let body: Vec<u8> = c.request_bytes(http.Method.Post, "/api/memories", .Some(payload))?
     parse_ack(body.view_of(), "Memory saved.")
 }
@@ -866,15 +840,11 @@ pub fn LarkClient.add_timer(
     seconds: u64,
     label: str,
 ) -> TimerItem needs { http.Client } fails { CliError } {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte('{')
-    json_push_kv_str(mut out, true, "companion_id", companion)
-    json_push_kv_u64(mut out, false, "in_seconds", seconds)
-    if !label.is_empty() {
-        json_push_kv_str(mut out, false, "label", label)
+    let payload: str = if label.is_empty() {
+        std.json.encode(TimerAddBody { companion_id: companion.clone(), in_seconds: seconds })
+    } else {
+        std.json.encode(TimerAddLabeledBody { companion_id: companion.clone(), in_seconds: seconds, label: label.clone() })
     }
-    out.push_byte('}')
-    let payload: str = bytes_to_str_json(out)?
     let body: Vec<u8> = c.request_bytes(http.Method.Post, "/api/timers", .Some(payload))?
     let view: [u8] = body.view_of()
     if view.is_empty() {

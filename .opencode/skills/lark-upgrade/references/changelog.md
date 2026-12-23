@@ -7,6 +7,29 @@ them; the v1 record stays in git history.
 
 ---
 
+## 2026-12-23 — Zero-Python, zero-Node, zero-C host: pure-Blood ONNX (`pkg/proto` + `pkg/blas`), `pkg/http` `BoundServer` + `http.HtmlBuf` `/remote` UI, and built-in Blood packages
+
+### Affects
+- Host / ONNX (`lark_onnx`): Replaces `blood/crates/lark_onnx/c/lark_onnx_shim.c` and the `libonnxruntime.so.1` runtime dependency with a 100% pure-Blood ONNX protobuf parser (`pkg/proto`) and cache-blocked `pkg/blas` tensor executor for Silero VAD v6.3 and Smart Turn v3.2. Removes `LARK_ORT_LIB` from `lark.service` and `allow_ffi` for `lark_onnx` across the workspace.
+- HTTP & `/remote` (`lark_http`): Replaces the hand-rolled HTTP/1.1 socket reactor with Blood's `pkg/http` (`BoundServer`, `Exchange`, `Outcome.Pull`, `sse_event`, `sse_keepalive`, `Ticker`), replaces `web/remote/` (`app.js`, `index.html`, `page.css`, CDN `oat.min.css`) and `web/remote-ui/remote.test.mjs` (Node 26 + Playwright) with a pure-Blood server-rendered `/remote` UI (`http.HtmlBuf` / `http.SafeHtml`) + CSRF/Fetch-Metadata-hardened `POST /remote/action` form handler, and keeps all `/remote/api/*`, `/remote/events` SSE, and `/remote/pwa/*` endpoints intact.
+- Built-in Blood packages & zero Python: Adopts `pkg/lz4` (`lark_pixel` canvas), `pkg/cache` LRU (`ttf.blood` glyph cache), `std.enc` percent codecs (`lark_http`/`lark_cli`), `@derive(std.Json)` (`lark_cli`), `pkg/config` dotenv parser (`lark_daemon`/`lark_cli`), `pkg/log` structured stderr logger (`lark_daemon`), and `pkg/xml` SVG validation (`lark check-diagrams`). Deletes `scripts/setup/lark_env.py`, `scripts/setup/systemd_units.py`, and `scripts/tests/test_setup_host_helpers.py` in favor of `lark host env|units` and `lark check-diagrams`.
+
+### Breaking Changes
+- `web/remote/`, `web/remote-ui/`, `scripts/setup/*.py`, `scripts/tests/`, and `blood/crates/lark_onnx/c/lark_onnx_shim.c` are removed; `./scripts/check.sh --remote-ui` and `LARK_ORT_LIB` / `LARK_REMOTE_DIR` are removed.
+
+### How to Detect
+- `systemctl --user cat lark.service` still contains `LARK_ORT_LIB=...`.
+
+### Upgrade Steps
+1. Run `./scripts/setup-host.sh` (or `~/.local/share/lark/lark deploy`) to rebuild `larkd`/`lark`, refresh `lark.service`, and restart the daemon.
+2. Optional cleanup: remove unused `~/.local/share/lark/lib/libonnxruntime.so.1` if nothing else uses it.
+
+### Verification
+- `curl -s http://127.0.0.1:8765/health` reports `"ok": true`, `"stt": true`, `"tts": true`, `"smart_turn": true`.
+- `~/.local/share/lark/lark status` shows `silero: ready`, `smart_turn: ready`, `stt: ready`, `tts: ready`, and all VoCat terminals online.
+
+---
+
 ## 2026-12-23 — Pure-Blood host (`larkd`), pure-Blood TrueType fonts, and ESP-VoCat-only firmware
 
 ### Affects

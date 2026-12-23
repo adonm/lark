@@ -1,6 +1,4 @@
-/// Native loopback HTTP/1.1 + live SSE integration test suite for `lark_http`.
-/// Mirrors `brain/src/http.test.ts` and verifies 100% wire compatibility with
-/// `web/remote/app.js` and `crates/lark_cli/src/client.blood`.
+/// Native loopback HTTP/1.1 + live SSE + pure-Blood `/remote` UI integration test suite.
 namespace lark_http
 
 // ---- Test harness & raw HTTP/SSE loopback client helpers --------------------
@@ -49,30 +47,6 @@ priv fn parse_json_body(resp: http.ClientResponse) -> std.json.Value fails { Htt
         .Ok(v) => v,
         .Err(e) => fail http_error(500u16, "json parse error: ${std.text.show(e)}"),
     }
-}
-
-priv fn make_test_remote_dir(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let dir = std.path.join(root, "web_remote")
-    std.sys.Fs.make_dir_all(dir)?
-    let index_html = """
-        <!doctype html>
-        <html>
-        <head>
-          <title>{{NAME}}</title>
-          <link rel="manifest" href="/remote/pwa/manifest.webmanifest?token={{TOKEN}}">
-          <link rel="stylesheet" href="/remote/page.css">
-        </head>
-        <body data-token="{{TOKEN_HTML}}">
-          <h1>{{NAME}}</h1>
-          <script src="/remote/app.js"></script>
-        </body>
-        </html>
-        """
-    std.sys.write_text(std.path.join(dir, "index.html"), index_html)?
-    std.sys.write_text(std.path.join(dir, "app.js"), "console.log('lark remote');\n")?
-    std.sys.write_text(std.path.join(dir, "page.css"), "body { color: #222; }\n")?
-    std.sys.write_text(std.path.join(dir, "oat.min.css"), "/* oat */\n")?
-    dir
 }
 
 priv fn make_test_library_dir(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
@@ -456,8 +430,9 @@ priv fn run_admin_checks(port: u16) -> Option<str>
         if ota_ok.status != 200u16 || std.text.from_utf8_lossy(ota_ok.bytes()) != "firmware" {
             return .Some("OTA valid file failed")
         }
-        if (do_http(.Get, "${base}/ota/%2e%2e%2flark.db", hdr_x, .None)?).status != 404u16 {
-            return .Some("OTA traversal must be 404")
+        let ota_trav = (do_http(.Get, "${base}/ota/%2e%2e%2flark.db", hdr_x, .None)?).status
+        if ota_trav != 400u16 && ota_trav != 404u16 {
+            return .Some("OTA traversal must be 400 or 404, got ${ota_trav}")
         }
         .None
     } catch {
@@ -473,7 +448,6 @@ test "loopback admin API: /health, Bearer & X-Lark-Token auth, companions, termi
         let tmp = std.test.TempDir.with_prefix("lark-http-admin")?
         defer std.test.TempDir.close_quiet(move tmp)
 
-        let remote_dir = make_test_remote_dir(tmp.path())?
         let lib_dir = make_test_library_dir(tmp.path())?
         let ota_dir = std.path.join(tmp.path(), "ota")
         std.sys.Fs.make_dir_all(ota_dir)?
@@ -484,7 +458,6 @@ test "loopback admin API: /health, Bearer & X-Lark-Token auth, companions, termi
             host: "127.0.0.1",
             port: 0u16,
             admin_token: "admin-secret",
-            remote_dir,
             data_dir: tmp.path().clone(),
             library_dir: lib_dir,
         }
@@ -506,7 +479,10 @@ test "loopback admin API: /health, Bearer & X-Lark-Token auth, companions, termi
         }
         release_slot(move srv_slot)
         HttpHandle.release(move ctrl)
-        assert err_opt is .None
+        if err_opt is .Some(msg) {
+            std.sys.Stdio.eprintln("check failed: ${msg}")
+            assert false
+        }
     }
 }
 
@@ -519,27 +495,39 @@ priv fn run_remote_and_csrf_checks(port: u16, token: str, wav_name: str, expecte
     let hdr_tok = [("X-Lark-Remote-Token", token.clone())]
     let hdr_json = [("X-Lark-Remote-Token", token.clone()), ("Content-Type", "application/json")]
     try {
-        // 1. GET /remote page render + Set-Cookie + CSP
+        // 1. GET /remote pure-Blood SSR HTML render + Set-Cookie + security headers
         let page = do_http(.Get, "${base}/remote?token=${percent_encode(token)}", [], .None)?
         if page.status != 200u16 { return .Some("GET /remote status ${page.status}") }
         let html = std.text.from_utf8_lossy(page.bytes())
         if !html.contains("<title>Greg</title>") { return .Some("GET /remote missing companion title") }
-        if !html.contains("data-token=\"${token}\"") { return .Some("GET /remote missing token attr") }
+        if !html.contains("name=\"color-scheme\" content=\"light dark\"") { return .Some("GET /remote missing color-scheme meta") }
+        if !html.contains("name=\"csrf_token\" value=\"${token}\"") { return .Some("GET /remote missing csrf_token input") }
         let set_cookie = page.header("set-cookie") ?? ""
         if !set_cookie.contains("lark_remote=") || !set_cookie.contains("HttpOnly") || !set_cookie.contains("SameSite=Lax") {
             return .Some("bad Set-Cookie: ${set_cookie}")
         }
         let csp = page.header("content-security-policy") ?? ""
-        if !csp.contains("frame-ancestors 'none'") { return .Some("missing CSP") }
+        if !csp.contains("frame-ancestors 'none'") || !csp.contains("object-src 'none'") || csp.contains("jsdelivr") {
+            return .Some("bad CSP: ${csp}")
+        }
+        if (page.header("x-frame-options") ?? "") != "DENY" { return .Some("missing X-Frame-Options: DENY") }
+        if (page.header("cross-origin-resource-policy") ?? "") != "same-origin" { return .Some("missing CORP same-origin") }
 
-        // Static assets & PWA manifest/icons
-        let app_js = do_http(.Get, "${base}/remote/app.js", [], .None)?
-        if app_js.status != 200u16 { return .Some("GET /remote/app.js status ${app_js.status}") }
+        // Embedded CSS + live.js & PWA manifest/icons
+        let page_css = do_http(.Get, "${base}/remote/page.css", [], .None)?
+        if page_css.status != 200u16 || !std.text.from_utf8_lossy(page_css.bytes()).contains("color-scheme: light dark") {
+            return .Some("GET /remote/page.css failed")
+        }
+        let live_js = do_http(.Get, "${base}/remote/live.js", [], .None)?
+        if live_js.status != 200u16 || !std.text.from_utf8_lossy(live_js.bytes()).contains("EventSource") {
+            return .Some("GET /remote/live.js failed")
+        }
         if (do_http(.Get, "${base}/remote/index.html", [], .None)?).status != 404u16 {
             return .Some("GET /remote/index.html should be 404")
         }
-        if (do_http(.Get, "${base}/remote/..%2Flark.db", [], .None)?).status != 404u16 {
-            return .Some("GET /remote/ traversal should be 404")
+        let rem_trav = (do_http(.Get, "${base}/remote/..%2Flark.db", [], .None)?).status
+        if rem_trav != 400u16 && rem_trav != 404u16 {
+            return .Some("GET /remote/ traversal should be 400 or 404, got ${rem_trav}")
         }
         let manifest = do_http(.Get, "${base}/remote/pwa/manifest.json?token=${percent_encode(token)}", [], .None)?
         if manifest.status != 200u16 { return .Some("manifest.json status ${manifest.status}") }
@@ -680,11 +668,12 @@ priv fn run_remote_and_csrf_checks(port: u16, token: str, wav_name: str, expecte
             return .Some("remote timer DELETE failed")
         }
 
-        // Revoke token clears cookie (Max-Age=0) and invalidates future calls (401)
+        // Revoke token clears cookie (Max-Age=0), sends Clear-Site-Data, and invalidates future calls (401)
         let rev = do_http(.Post, "${base}/remote/api/revoke", hdr_json, .Some("{}"))?
         if rev.status != 200u16 { return .Some("revoke status ${rev.status}") }
         let rev_cookie = rev.header("set-cookie") ?? ""
         if !rev_cookie.contains("Max-Age=0") { return .Some("revoke missing Max-Age=0 cookie") }
+        if !(rev.header("clear-site-data") ?? "").contains("cookies") { return .Some("revoke missing Clear-Site-Data") }
         if (do_http(.Get, "${base}/remote/api/captures", hdr_tok, .None)?).status != 401u16 {
             return .Some("revoked token must return 401")
         }
@@ -702,7 +691,6 @@ test "loopback /remote PWA, byte-range WAV 206/416, CSRF guard 401/415, scope is
         let tmp = std.test.TempDir.with_prefix("lark-http-remote")?
         defer std.test.TempDir.close_quiet(move tmp)
 
-        let remote_dir = make_test_remote_dir(tmp.path())?
         let (router, tok) = build_test_router(tmp.path())?
         let wav_bytes = make_dummy_wav(256u64)
         let saved_cap = match (try router.capture_save_wav("greg", .Some("sample1"), wav_bytes.view_of())) {
@@ -717,7 +705,6 @@ test "loopback /remote PWA, byte-range WAV 206/416, CSRF guard 401/415, scope is
             host: "127.0.0.1",
             port: 0u16,
             admin_token: "admin-secret",
-            remote_dir,
             data_dir: tmp.path().clone(),
         }
         let srv = HttpServer.start(cfg, move router)?
@@ -737,7 +724,10 @@ test "loopback /remote PWA, byte-range WAV 206/416, CSRF guard 401/415, scope is
         }
         release_slot(move srv_slot)
         HttpHandle.release(move ctrl)
-        assert err_opt is .None
+        if err_opt is .Some(msg) {
+            std.sys.Stdio.eprintln("check failed: ${msg}")
+            assert false
+        }
     }
 }
 
@@ -853,13 +843,11 @@ test "loopback live /remote/events SSE pushes initial snapshot and real-time mem
         let tmp = std.test.TempDir.with_prefix("lark-http-sse")?
         defer std.test.TempDir.close_quiet(move tmp)
 
-        let remote_dir = make_test_remote_dir(tmp.path())?
         let (router, tok) = build_test_router(tmp.path())?
         let cfg = HttpConfig {
             host: "127.0.0.1",
             port: 0u16,
             admin_token: "admin-secret",
-            remote_dir,
             data_dir: tmp.path().clone(),
         }
         let srv = HttpServer.start(cfg, move router)?
@@ -879,7 +867,10 @@ test "loopback live /remote/events SSE pushes initial snapshot and real-time mem
         }
         release_slot(move srv_slot)
         HttpHandle.release(move ctrl)
-        assert err_opt is .None
+        if err_opt is .Some(msg) {
+            std.sys.Stdio.eprintln("check failed: ${msg}")
+            assert false
+        }
     }
 }
 
@@ -961,7 +952,6 @@ test "loopback portrait ETag/304, capture transcribe/delete, HTTP/1.1 keep-alive
         let tmp = std.test.TempDir.with_prefix("lark-http-extra")?
         defer std.test.TempDir.close_quiet(move tmp)
 
-        let remote_dir = make_test_remote_dir(tmp.path())?
         let (router, tok) = build_test_router(tmp.path())?
 
         // Create a valid 32-hex portrait directory with sheet.png and attach it to "greg".
@@ -1004,7 +994,6 @@ test "loopback portrait ETag/304, capture transcribe/delete, HTTP/1.1 keep-alive
             host: "127.0.0.1",
             port: 0u16,
             admin_token: "admin-secret",
-            remote_dir,
             data_dir: tmp.path().clone(),
         }
         let srv = HttpServer.start(cfg, move router)?
@@ -1024,6 +1013,166 @@ test "loopback portrait ETag/304, capture transcribe/delete, HTTP/1.1 keep-alive
         }
         release_slot(move srv_slot)
         HttpHandle.release(move ctrl)
-        assert err_opt is .None
+        if err_opt is .Some(msg) {
+            std.sys.Stdio.eprintln("check failed: ${msg}")
+            assert false
+        }
+    }
+}
+
+// ---- 6. Pure-Blood SSR /remote UI: all 4 tabs, XSS escaping, CSRF, & PRG ----
+
+priv fn run_ssr_remote_ui_checks(port: u16, token: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let base = "http://127.0.0.1:${port}"
+    let cookie_val = "lark_remote=${percent_encode(token)}"
+    let form_hdr = [
+        ("Cookie", cookie_val.clone()),
+        ("Content-Type", "application/x-www-form-urlencoded"),
+        ("Sec-Fetch-Site", "same-origin"),
+    ]
+    let tok_enc = percent_encode(token)
+    try {
+        // 1. All 4 tabs render with expected semantic controls + household + history + settings
+        let st_page = do_http(.Get, "${base}/remote?tab=status", [("Cookie", cookie_val.clone())], .None)?
+        if st_page.status != 200u16 { return .Some("status tab status ${st_page.status}") }
+        let st_html = std.text.from_utf8_lossy(st_page.bytes())
+        if !st_html.contains("Intercom") || !st_html.contains("All rooms") || !st_html.contains("Household") {
+            return .Some("status tab missing intercom/household sections")
+        }
+        if !st_html.contains("Sam&#39;s companion") {
+            return .Some("status tab missing escaped owner subtitle")
+        }
+
+        // 2. CSRF & Fetch Metadata guards on POST /remote/action
+        let cross = do_http(.Post, "${base}/remote/action", [
+            ("Cookie", cookie_val.clone()),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+            ("Sec-Fetch-Site", "cross-site"),
+        ], .Some("csrf_token=${tok_enc}&action=owner&tab=settings&owner_name=Mallory"))?
+        if cross.status != 403u16 { return .Some("cross-site form must be 403, got ${cross.status}") }
+
+        let no_csrf = do_http(.Post, "${base}/remote/action", form_hdr, .Some("action=owner&tab=settings&owner_name=Mallory"))?
+        if no_csrf.status != 401u16 { return .Some("missing csrf_token must be 401, got ${no_csrf.status}") }
+
+        let bad_ct = do_http(.Post, "${base}/remote/action", [
+            ("Cookie", cookie_val.clone()),
+            ("Content-Type", "application/json"),
+        ], .Some("{}"))?
+        if bad_ct.status != 415u16 { return .Some("non-form CT must be 415, got ${bad_ct.status}") }
+
+        // 3. Save memory with XSS payload & verify strict HTML escaping in Memories tab
+        let xss_val = percent_encode("<script>alert(1)</script>")
+        let save_mem = do_http(.Post, "${base}/remote/action", form_hdr, .Some(
+            "csrf_token=${tok_enc}&action=memory_save&tab=memories&scope=shared&key=xss_note&value=${xss_val}",
+        ))?
+        if save_mem.status != 303u16 { return .Some("memory_save expected 303, got ${save_mem.status}") }
+        let mem_page = do_http(.Get, "${base}/remote?tab=memories&scope=shared&q=xss", [("Cookie", cookie_val.clone())], .None)?
+        if mem_page.status != 200u16 { return .Some("memories tab status ${mem_page.status}") }
+        let mem_html = std.text.from_utf8_lossy(mem_page.bytes())
+        if mem_html.contains("<script>alert(1)</script>") {
+            return .Some("XSS payload was not escaped in memories tab!")
+        }
+        if !mem_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;") || !mem_html.contains("Saved by Sam") {
+            return .Some("memories tab missing escaped value or updated_by")
+        }
+
+        // Delete memory via form action
+        let del_mem = do_http(.Post, "${base}/remote/action", form_hdr, .Some(
+            "csrf_token=${tok_enc}&action=memory_delete&tab=memories&scope=shared&key=xss_note",
+        ))?
+        if del_mem.status != 303u16 { return .Some("memory_delete expected 303, got ${del_mem.status}") }
+
+        // 4. Add timer via form action and verify it renders in Status tab
+        let add_tm = do_http(.Post, "${base}/remote/action", form_hdr, .Some(
+            "csrf_token=${tok_enc}&action=timer_add&tab=status&label=Tea&minutes=7",
+        ))?
+        if add_tm.status != 303u16 { return .Some("timer_add expected 303, got ${add_tm.status}") }
+        let st_after = do_http(.Get, "${base}/remote?tab=status", [("Cookie", cookie_val.clone())], .None)?
+        if !std.text.from_utf8_lossy(st_after.bytes()).contains("Tea") {
+            return .Some("added timer Tea not rendered on status tab")
+        }
+
+        // 5. History tab channel filter + search
+        let hist_page = do_http(.Get, "${base}/remote?tab=history&channel=deltachat&q=ping", [("Cookie", cookie_val.clone())], .None)?
+        if hist_page.status != 200u16 { return .Some("history tab status ${hist_page.status}") }
+        let hist_html = std.text.from_utf8_lossy(hist_page.bytes())
+        if !hist_html.contains("Delta chat ping") || hist_html.contains("Hello Greg from the kitchen") {
+            return .Some("history tab filter/search mismatch")
+        }
+
+        // 6. Settings tab: update owner_name & models, then verify rendered Settings HTML
+        let set_owner = do_http(.Post, "${base}/remote/action", form_hdr, .Some(
+            "csrf_token=${tok_enc}&action=owner&tab=settings&owner_name=Casey",
+        ))?
+        if set_owner.status != 303u16 { return .Some("owner form expected 303, got ${set_owner.status}") }
+        let set_models = do_http(.Post, "${base}/remote/action", form_hdr, .Some(
+            "csrf_token=${tok_enc}&action=models_save&tab=settings&primary=opencode-go%2Fcustom-ssr",
+        ))?
+        if set_models.status != 303u16 { return .Some("models_save expected 303, got ${set_models.status}") }
+
+        let set_page = do_http(.Get, "${base}/remote?tab=settings", [("Cookie", cookie_val.clone())], .None)?
+        if set_page.status != 200u16 { return .Some("settings tab status ${set_page.status}") }
+        let set_html = std.text.from_utf8_lossy(set_page.bytes())
+        if !set_html.contains("Casey&#39;s companion") || !set_html.contains("opencode-go/custom-ssr") || !set_html.contains("Juniper") {
+            return .Some("settings tab missing updated owner, model, or voice grid")
+        }
+
+        // 7. Revoke via HTML form -> 200 revoked HTML + Clear-Site-Data + subsequent GET /remote is 401
+        let rev_form = do_http(.Post, "${base}/remote/action", form_hdr, .Some(
+            "csrf_token=${tok_enc}&action=revoke&tab=settings",
+        ))?
+        if rev_form.status != 200u16 { return .Some("revoke form expected 200, got ${rev_form.status}") }
+        if !std.text.from_utf8_lossy(rev_form.bytes()).contains("Remote controls off") {
+            return .Some("revoke form missing confirmation text")
+        }
+        if !(rev_form.header("clear-site-data") ?? "").contains("cookies") {
+            return .Some("revoke form missing Clear-Site-Data")
+        }
+        if (do_http(.Get, "${base}/remote", [("Cookie", cookie_val.clone())], .None)?).status != 401u16 {
+            return .Some("revoked remote page must return 401")
+        }
+        .None
+    } catch {
+        HttpError { message, .. } => .Some("ssr remote ui error: ${message}"),
+    }
+}
+
+test "pure-Blood SSR /remote UI: all 4 tabs, XSS escaping, CSRF + Fetch Metadata guards, PRG forms, and revoke" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let tmp = std.test.TempDir.with_prefix("lark-http-ssr-ui")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let (router, tok) = build_test_router(tmp.path())?
+        let cfg = HttpConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            admin_token: "admin-secret",
+            data_dir: tmp.path().clone(),
+        }
+        let srv = HttpServer.start(cfg, move router)?
+        let port = srv.bound_port()
+        let handle = srv.handle()
+        defer HttpHandle.release(move handle)
+
+        let ctrl = handle.share()
+        let srv_slot = HttpServer.into_slot(move srv)
+        let err_opt: Option<str> = scope {
+            let t_srv = fork { serve_slot(srv_slot.share()) }
+            assert ctrl.wait_ready(5_000_000_000u64)
+            let check_err = run_ssr_remote_ui_checks(port, tok)
+            ctrl.shutdown()
+            std.tasks.Task.join_ok(move t_srv)
+            check_err
+        }
+        release_slot(move srv_slot)
+        HttpHandle.release(move ctrl)
+        if err_opt is .Some(msg) {
+            std.sys.Stdio.eprintln("check failed: ${msg}")
+            assert false
+        }
     }
 }

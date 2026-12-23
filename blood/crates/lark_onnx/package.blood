@@ -2,13 +2,8 @@ Package {
     name: "lark_onnx"
     caps: [.Fs]
     test_caps: [.Fs, .Env]
-    ffi: Ffi {
-        symbols: ["lark_ort_*"]
-        common: Link {
-            c_sources: ["c/lark_onnx_shim.c"]
-        }
-        linux: Link {
-            libs: ["dl", "pthread"]
-        }
-    }
+    deps: [
+        Dep { name: "proto", source: .Blood, caps: [] }
+        Dep { name: "blas", source: .Blood, caps: [] }
+    ]
 }

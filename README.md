@@ -28,7 +28,7 @@ seconds; touch wakes it.
 
 ### 1. Host
 
-Install Blood (`~/.blood/bin/blood`), Clang 16+, Python 3, Podman or Docker
+Install Blood (`~/.blood/bin/blood`), Clang 16+, Podman or Docker
 (firmware builds only), `ffmpeg`, `curl`, and `uvx` (USB flashing only). Use a
 systemd user session.
 
@@ -52,10 +52,9 @@ Speech runs completely locally on the host:
 Optional overrides: `LARK_HEX_BIN`, `LARK_STT_MODEL` (`parakeet_unified_en`),
 `LARK_STT_LANG` (`en`), `LARK_PHONON_BIN`, `LARK_PHONON_URL`,
 `LARK_PHONON_QUANT` (`q8_0`), `LARK_TTS_MODEL`, `LARK_TTS_LANG` (`en`),
-`LARK_ORT_LIB`, `LARK_FONT_REGULAR`, `LARK_FONT_BOLD` (pure-Blood TrueType
-`.ttf` font paths; set `dogica` for the built-in 8×8 bitmap fallback).
-`LARK_REPO_DIR` locates the agent prompt and remote assets when the checkout
-moves; `lark.service` sets it.
+`LARK_FONT_REGULAR`, `LARK_FONT_BOLD` (pure-Blood TrueType `.ttf` font paths;
+set `dogica` for the built-in 8×8 bitmap fallback). `LARK_REPO_DIR` locates the
+agent prompt when the checkout moves; `lark.service` sets it.
 
 Rebuild and restart from the checkout with:
 
@@ -119,11 +118,12 @@ phone. The QR is the only pairing path; there is no host-side pairing form.
 
 The gate covers shell checks, the full 12-crate Blood workspace check and test
 suite (including wire protocol, pure-Blood TrueType font rendering, `pkg/ui`
-board layout & touch routing, `bsqlite` stateful verification, DSP, HTTP/SSE,
-and end-to-end daemon tests), web remote syntax checks, Python setup tests,
-host C tests under ASan/UBSan, diagram hygiene, and tracked-file hygiene.
-`--remote-ui` adds the headless-Chromium remote-page tests. `--fast` runs only
-areas touched by the current diff. See [docs/testing.md](docs/testing.md).
+board layout & touch routing, `pkg/proto` + `pkg/blas` ONNX inference,
+`pkg/bsqlite` stateful verification, DSP, `pkg/http` HTTP/SSE & server-rendered
+`/remote` UI, CLI host setup helpers, and end-to-end daemon tests), host C
+tests under ASan/UBSan, `pkg/xml` SVG diagram checks, and tracked-file hygiene.
+`--fast` runs only areas touched by the current diff. See
+[docs/testing.md](docs/testing.md).
 
 ## Operator commands
 

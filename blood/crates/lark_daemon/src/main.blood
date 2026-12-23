@@ -27,7 +27,7 @@ priv fn run_cli_daemon(
     flags: CliFlags,
     move sig_watcher: Option<std.sys.SignalWatcher>,
 ) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.Client, lark_onnx.OrtSys } {
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.Client } {
     defer close_signal_watcher_opt(move sig_watcher)
 
     let cfg_res = if flags.data_dir.is_some() {
@@ -66,7 +66,7 @@ priv fn run_cli_daemon(
     let slot = daemon.into_slot()
     defer release_daemon_slot(move slot)
 
-    std.sys.Stdio.eprintln(
+    std.Log.info(
         "larkd: listening on http://${cfg.host}:${http_port}, devices tcp ${cfg.edge_host}:${edge_port} (${companion_count} companion(s))",
     )
 
@@ -81,7 +81,7 @@ priv fn run_cli_daemon(
             if sig_watcher is .Some(w) {
                 match (try std.sys.Signals.wait(w, .Some(SIGNAL_WAIT_SLICE_NS))) {
                     .Ok(.Some(sig)) => {
-                        std.sys.Stdio.eprintln("larkd: ${signal_label(sig)}, shutting down")
+                        std.Log.info("larkd: ${signal_label(sig)}, shutting down")
                         handle.shutdown()
                         break
                     }
@@ -99,7 +99,7 @@ priv fn run_cli_daemon(
         std.tasks.Task.join_ok(move t_daemon)
     }
 
-    std.sys.Stdio.eprintln("larkd: shutdown complete")
+    std.Log.info("larkd: shutdown complete")
     0u8
 }
 
@@ -142,13 +142,17 @@ pub fn main() -> u8 {
             allow_private_ips: true,
         }
         provide {
-            std.sys.Env.Snapshot,
-            std.tasks.Tasks = std.tasks.PoolTasks,
-            lark_onnx.OrtSys,
-            http.DnsLookup,
-            http.ClientFetch(http_cfg),
+            std.Log.Null,
         } {
-            run_cli_daemon(flags, move sig_watcher)
+            provide {
+                log.Stderr(log.Stderr.Config { format: .Text, min_level: .Info }),
+                std.sys.Env.Snapshot,
+                std.tasks.Tasks = std.tasks.PoolTasks,
+                http.DnsLookup,
+                http.ClientFetch(http_cfg),
+            } {
+                run_cli_daemon(flags, move sig_watcher)
+            }
         }
     }
 }

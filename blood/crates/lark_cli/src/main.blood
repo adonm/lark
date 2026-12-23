@@ -27,6 +27,9 @@ pub enum CliCommand {
     LibrarySearch { query: str, source: str, limit: u64 },
     OtaInspect { path: str },
     OtaVerify { host: str, board: str, before_slot: str, version: str },
+    HostEnv { path: str },
+    HostUnits { repo: str, data_home: str, larkd_bin: str, units_dir: str, env_file: str },
+    CheckDiagrams { dir: str },
     Tui,
 }
 
@@ -312,6 +315,26 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
         }
         fail CliError.Usage { msg: usage }
     }
+    if cmd == "host" {
+        let usage: str = "Usage: lark host env <env-file> | lark host units <repo> <data-home> <larkd-bin> <units-dir> <env-file>"
+        if args.len() == 3 && args[1] == "env" {
+            return CliCommand.HostEnv { path: args[2].clone() }
+        }
+        if args.len() == 7 && args[1] == "units" {
+            return CliCommand.HostUnits {
+                repo: args[2].clone(),
+                data_home: args[3].clone(),
+                larkd_bin: args[4].clone(),
+                units_dir: args[5].clone(),
+                env_file: args[6].clone(),
+            }
+        }
+        fail CliError.Usage { msg: usage }
+    }
+    if cmd == "check-diagrams" {
+        let dir: str = if args.len() >= 2 { args[1].clone() } else { "docs/diagrams" }
+        return CliCommand.CheckDiagrams { dir }
+    }
     fail CliError.Usage { msg: "unknown command \"$cmd\" (run 'lark --help')" }
 }
 
@@ -336,6 +359,9 @@ pub fn help_text() -> str {
       lark library search [--source S] [--limit N] Q    Search offline library packs
       lark ota inspect <firmware.bin>                   Read ESP-IDF firmware version header
       lark ota verify <host> <board> <slot> <ver>       Verify device OTA partition confirmation
+      lark host env <env-file>                          Create or update lark.env atomically
+      lark host units <repo> <data> <bin> <units> <env> Render systemd user unit (lark.service)
+      lark check-diagrams [dir]                         Validate SVG diagram XML and safety rules
       lark tui                                          Launch the interactive Blood TUI dashboard
       lark --help | -h                                  Show this help
     """
@@ -410,7 +436,7 @@ priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { CliError } {
 }
 
 /// Executes a non-TUI `CliCommand` against `client` and writes formatted output to stdout.
-pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys.Fs, std.sys.Stdio, http.Client } fails { CliError } {
+pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, http.Client } fails { CliError } {
     match cmd {
         CliCommand.Help => {
             write_stdout(help_text())?
@@ -541,6 +567,16 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
                 fail CliError.Firmware { msg: "device at $host did not confirm $board $version on alternate slot" }
             }
             write_stdout("OTA confirmed: ${st.board} ${st.firmware} on ${st.running_partition}\n")?
+        },
+        CliCommand.HostEnv { path } => {
+            let _ = write_env_file(path)?
+        },
+        CliCommand.HostUnits { repo, data_home, larkd_bin, units_dir, env_file } => {
+            let _ = render_systemd_unit(repo, data_home, larkd_bin, units_dir, env_file)?
+        },
+        CliCommand.CheckDiagrams { dir } => {
+            let count: u64 = check_svg_diagrams(dir)?
+            write_stdout("PASS diagrams ($count SVGs)\n")?
         },
         CliCommand.Tui => (),
     }

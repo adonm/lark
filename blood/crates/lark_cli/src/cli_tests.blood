@@ -688,3 +688,70 @@ test "LarkClient exercises loopback mock HTTP server for status, say, intercom, 
         assert cli_err is .None
     }
 }
+
+test "write_env_file generates defaults and preserves existing keys via pkg/config" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lark-env-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let env_path = std.path.join(tmp.path(), "lark.env")
+
+        // New file gets defaults + 64-hex token + chatmail relay.
+        let created = write_env_file(env_path)?
+        assert created.contains("LARK_HOST=0.0.0.0\n")
+        assert created.contains("LARK_CHATMAIL_RELAY=nine.testrun.org\n")
+        let tok = parse_env_file_token(created)
+        assert tok.len() == 64
+
+        // Existing values are preserved while missing defaults are added.
+        let custom_path = std.path.join(tmp.path(), "custom.env")
+        std.sys.Fs.write_atomic(custom_path, std.bytes.of_str("LARK_HOST=127.0.0.1\nLARK_TOKEN=abc\nOPENCODE_API_KEY=key-123\n").view_of())?
+        let updated = write_env_file(custom_path)?
+        assert updated.contains("LARK_HOST=127.0.0.1\n")
+        assert updated.contains("LARK_TOKEN=abc\n")
+        assert updated.contains("OPENCODE_API_KEY=key-123\n")
+        assert updated.contains("LARK_CHATMAIL_RELAY=nine.testrun.org\n")
+    }
+}
+
+test "render_systemd_unit escapes special characters and rewrites template placeholders" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lark-unit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let tmpl_dir = std.path.join(std.path.join(repo, "scripts"), "setup")
+        std.sys.Fs.make_dir_all(tmpl_dir)?
+        let tmpl = "[Unit]\nWants=network-online.target\nAfter=network-online.target\n[Service]\nEnvironment=\"MALLOC_ARENA_MAX=2\"\nEnvironmentFile=@ENV_FILE@\nEnvironment=\"LARK_DATA_DIR=@DATA_HOME@/lark\"\nEnvironment=\"LARK_REPO_DIR=@REPO_DIR@\"\nExecStart=\"@LARKD_BIN@\"\n"
+        std.sys.Fs.write_atomic(std.path.join(tmpl_dir, "lark.service"), std.bytes.of_str(tmpl).view_of())?
+
+        let units_dir = std.path.join(tmp.path(), "units")
+        let data_home = std.path.join(tmp.path(), "data home")
+        let larkd_bin = std.path.join(tmp.path(), "bin/larkd")
+        let env_file = std.path.join(tmp.path(), "custom.env")
+
+        let rendered = render_systemd_unit(repo, data_home, larkd_bin, units_dir, env_file)?
+        assert !rendered.contains("@REPO_DIR@") && !rendered.contains("@DATA_HOME@")
+        assert !rendered.contains("@LARKD_BIN@") && !rendered.contains("@ENV_FILE@")
+        assert rendered.contains("EnvironmentFile=${env_file}")
+        assert rendered.contains("Environment=\"LARK_DATA_DIR=${data_home}/lark\"")
+        assert rendered.contains("ExecStart=\"${larkd_bin}\"")
+        assert std.sys.Fs.read_text(std.path.join(units_dir, "lark.service"))? == rendered
+        assert escape_systemd_value("a%b\"c\\d") == "a%%b\\\"c\\\\d"
+    }
+}
+
+test "validate_svg_bytes enforces XML well-formedness, title/desc, and safety rules via pkg/xml" {
+    let valid = "<svg xmlns=\"http://www.w3.org/2000/svg\"><title>T</title><desc>D</desc><a href=\"#ok\"><rect/></a></svg>"
+    validate_svg_bytes("ok.svg", std.bytes.of_str(valid).view_of())?
+
+    let missing_desc = "<svg><title>T</title></svg>"
+    assert (try validate_svg_bytes("no_desc.svg", std.bytes.of_str(missing_desc).view_of())).is_err()
+
+    let with_script = "<svg><title>T</title><desc>D</desc><script>alert(1)</script></svg>"
+    assert (try validate_svg_bytes("xss.svg", std.bytes.of_str(with_script).view_of())).is_err()
+
+    let with_onclick = "<svg><title>T</title><desc>D</desc><rect onclick=\"x()\"/></svg>"
+    assert (try validate_svg_bytes("on.svg", std.bytes.of_str(with_onclick).view_of())).is_err()
+
+    let with_ext_href = "<svg><title>T</title><desc>D</desc><a href=\"https://evil.example\"/></svg>"
+    assert (try validate_svg_bytes("href.svg", std.bytes.of_str(with_ext_href).view_of())).is_err()
+}

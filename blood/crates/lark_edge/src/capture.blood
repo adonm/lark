@@ -488,7 +488,7 @@ pub fn CaptureSession.ingest_pcm_with_silero(
     pcm: [u8],
     now_ms: u64,
     engine: lark_onnx.SileroEngine,
-) -> CaptureStep needs { lark_onnx.OrtSys } fails { EdgeError } {
+) -> CaptureStep fails { EdgeError } {
     if s.closed {
         return CaptureStep {
             decision: .DiscardNoise,
@@ -524,7 +524,7 @@ pub fn CaptureSession.ingest_pcm_with_silero(
 pub fn CaptureSession.evaluate_smart_turn(
     mut s: CaptureSession,
     mut engine: lark_onnx.SmartTurnEngine,
-) -> f32 needs { lark_onnx.OrtSys } fails { EdgeError } {
+) -> f32 fails { EdgeError } {
     let total = s.pcm_buf.len()
     if total < SMART_TURN_MIN_BYTES {
         s.observe_smart_turn_prob(-1.0)

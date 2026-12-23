@@ -1,20 +1,18 @@
 # Lark Agent Guide
 
-Unified native Blood host (`lark.service` running `larkd`: HTTP `:8765`, TCP `:8766`, `pkg/bsqlite`, `pkg/http` + `pkg/tls`, `pkg/ui` headless board renderer + pure-Blood TrueType font engine, ONNX VAD/Smart Turn, Delta Chat, LLM) + ESP-VoCat v1.2 firmware (`v0.29.0`) over wire protocol `v2`.
+Unified native Blood host (`lark.service` running `larkd`: `pkg/http` `BoundServer` HTTP `:8765` + pure-Blood `http.HtmlBuf` `/remote` UI, TCP `:8766`, `pkg/bsqlite`, `pkg/http` + `pkg/tls`, `pkg/ui` headless board renderer + pure-Blood TrueType font engine + `pkg/lz4` + `pkg/cache`, pure-Blood `pkg/proto` + `pkg/blas` ONNX VAD/Smart Turn, `pkg/config`, `pkg/log`, Delta Chat, LLM) + ESP-VoCat v1.2 firmware (`v0.29.0`) over wire protocol `v2`.
 
 ## Verification Gates
 
-- `./scripts/check.sh` — full gate (shell, Blood workspace `load`/`check`/`test` + native builds, web remote syntax, Python setup tests, host C ASan/UBSan, hygiene, diagrams).
-- `hk check` (`pre-commit`) — fast shifted-left checks (`blood_check`, `proto`, `web_check`, `c_host`, `shim_lint`, `shellcheck`, `actionlint`, Python tests, diagrams).
+- `./scripts/check.sh` — full gate (shell, Blood workspace `load`/`check`/`test` + native builds including pure-Blood `/remote` UI and ONNX parity tests, host C ASan/UBSan, hygiene, `pkg/xml` SVG diagrams).
+- `hk check` (`pre-commit`) — fast shifted-left checks (`blood_check`, `proto`, `c_host`, `shim_lint`, `shellcheck`, `actionlint`, diagrams).
 - `./scripts/check.sh --fast [ref]` — diff-scoped inner loop (never the push gate).
-- `./scripts/check.sh --remote-ui` — full gate + headless Chromium Playwright remote UI suite.
 
 ## Host Environment
 
 - ASan/UBSan host C compiler is auto-detected (`CC` -> `gcc` -> `/home/linuxbrew/.linuxbrew/bin/gcc-16` -> `clang`); no manual `CC=` needed.
 - `LARK_BLOOD_BIN` / `LARK_REQUIRE_BLOOD=1` — Blood toolchain overrides.
 - `LARK_FONT_REGULAR` / `LARK_FONT_BOLD` — override board TrueType `.ttf` fonts (or `dogica` for built-in bitmap fallback).
-- `LARK_PLAYWRIGHT_MODULE` — path to `playwright` / `playwright-core` for `--remote-ui`.
 
 ## Deploy & Operations
 

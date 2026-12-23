@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 650" width="880" height="650" role="img" aria-labelledby="system-title system-desc">
   <title id="system-title">Lark system map</title>
-  <desc id="system-desc">ESP-VoCat v1.2 terminals connect over a single TCP port 8766 (wire protocol v2) to the unified native Blood host service lark.service (larkd). The host runs local CPU Silero VAD v6.3 and Smart Turn v3.2 via ONNX Runtime, embedded local Hex Parakeet STT, local Gradium Phonon TTS, headless pkg/ui with pure-Blood TrueType fonts and LZ4 RGB565 rendering, HTTP port 8765, pkg/bsqlite WAL, 3-way zero-LLM intercom, timers, portraits, offline FTS5 library, Delta Chat, and direct pkg/http + pkg/tls LLM streaming. External HTTPS calls reach LLM providers, a Chatmail relay, OpenTunnel, and Nano Banana portrait generation.</desc>
+  <desc id="system-desc">ESP-VoCat v1.2 terminals connect over a single TCP port 8766 (wire protocol v2) to the unified native Blood host service lark.service (larkd). The host runs local pure-Blood CPU Silero VAD v6.3 and Smart Turn v3.2 via pkg/proto and pkg/blas, embedded local Hex Parakeet STT, local Gradium Phonon TTS, headless pkg/ui with pure-Blood TrueType fonts and pkg/lz4 RGB565 rendering, pkg/http BoundServer port 8765 with pure-Blood HtmlBuf /remote UI, pkg/bsqlite WAL, 3-way zero-LLM intercom, timers, portraits, offline FTS5 library, Delta Chat, and direct pkg/http + pkg/tls LLM streaming. External HTTPS calls reach LLM providers, a Chatmail relay, OpenTunnel, and Nano Banana portrait generation.</desc>
   <style>
     svg {
       --ink: #1f2328;
@@ -92,7 +92,7 @@
   <text x="136" y="357" text-anchor="middle" class="tiny">priority scheduler</text>
   <rect x="218" y="320" width="144" height="48" class="chip"/>
   <text x="290" y="340" text-anchor="middle" class="body">VAD + Smart Turn</text>
-  <text x="290" y="357" text-anchor="middle" class="tiny">libonnxruntime</text>
+  <text x="290" y="357" text-anchor="middle" class="tiny">pkg/proto · pkg/blas</text>
   <rect x="372" y="320" width="144" height="48" class="chip"/>
   <text x="444" y="340" text-anchor="middle" class="body">Hex STT</text>
   <text x="444" y="357" text-anchor="middle" class="tiny">parakeet_unified_en</text>

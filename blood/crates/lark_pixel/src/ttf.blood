@@ -1058,12 +1058,12 @@ pub fn TtfFont.rasterize_glyph(f: TtfFont, gid: u16, px_size: f32) -> RasterGlyp
 // ---- BoardFontSet: cached Regular/Bold/Mono TrueType + Dogica fallback -----
 
 /// Pure-Blood font collection combining optional loaded TrueType faces (`regular`, `bold`, `mono`)
-/// with an in-memory glyph bitmap cache and built-in Dogica bitmap fallback.
+/// with a bounded `pkg/cache` LRU glyph bitmap cache and built-in Dogica bitmap fallback.
 pub struct BoardFontSet {
     pub regular: Option<TtfFont> = .None
     pub bold: Option<TtfFont> = .None
     pub mono: Option<TtfFont> = .None
-    pub cache: Map<u64, RasterGlyph>
+    pub cache: Option<cache.Lru<u64, RasterGlyph>> = .None
 }
 
 /// Creates a zero-dependency bitmap-only `BoardFontSet` (Dogica 8x8 fallback).
@@ -1072,7 +1072,7 @@ pub fn BoardFontSet.bitmap_only() -> BoardFontSet {
         regular: .None,
         bold: .None,
         mono: .None,
-        cache: Map.new(),
+        cache: .None,
     }
 }
 
@@ -1082,7 +1082,7 @@ pub fn BoardFontSet.from_ttf(move regular: TtfFont, move bold: Option<TtfFont>) 
         regular: .Some(move regular),
         bold: move bold,
         mono: .None,
-        cache: Map.new(),
+        cache: (try cache.Lru.new<u64, RasterGlyph>(2048u64)).ok(),
     }
 }
 
@@ -1109,12 +1109,16 @@ fn BoardFontSet.select_face_slot(fs: BoardFontSet, face: u8) -> Option<u8> {
     .None
 }
 
-/// Looks up or rasterizes-and-caches `(slot, size_q4, gid)`.
+/// Looks up or rasterizes-and-caches `(slot, size_q4, gid)` via bounded `pkg/cache` LRU.
 pub fn BoardFontSet.get_or_rasterize(mut fs: BoardFontSet, slot: u8, px_size: f32, gid: u16) -> RasterGlyph {
     let q4: u64 = ((px_size * 4.0 + 0.5).to_i32().to_u64()) & 0xFFFFu64
     let key: u64 = (slot.to_u64() << 48u64) | (q4 << 16u64) | gid.to_u64()
-    if fs.cache.get_view(key) is .Some(cached) {
-        return cached.to_owned()
+    if std.mem.replace(mut fs.cache, .None) is .Some(c) {
+        let hit = c.get(key)
+        fs.cache = .Some(move c)
+        if hit is .Some(cached) {
+            return cached
+        }
     }
     let snapped_px = q4.to_f32() * 0.25
     let glyph = match slot {
@@ -1131,11 +1135,10 @@ pub fn BoardFontSet.get_or_rasterize(mut fs: BoardFontSet, slot: u8, px_size: f3
             .None => RasterGlyph { w: 0, h: 0, offset_x: 0, offset_y: 0, alpha: [] }
         }
     }
-    // Bound cache size so long-running daemons stay flat in memory.
-    if fs.cache.len() >= 2048 {
-        fs.cache.clear()
+    if std.mem.replace(mut fs.cache, .None) is .Some(c) {
+        let _ = c.put(key, glyph.clone())
+        fs.cache = .Some(move c)
     }
-    fs.cache.insert(key, glyph.clone())
     glyph
 }
 

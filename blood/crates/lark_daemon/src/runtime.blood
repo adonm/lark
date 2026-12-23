@@ -34,8 +34,8 @@ pub fn DaemonError.message(err: DaemonError) -> str {
     }
 }
 
-priv fn log_daemon(msg: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("larkd: ${msg}")
+priv fn log_daemon(msg: str) needs { std.Log } {
+    std.Log.info("larkd: ${msg}")
 }
 
 // ---- Shared lifecycle flags & DaemonHandle ----------------------------------
@@ -234,7 +234,7 @@ priv fn build_auth_and_models(cfg: RuntimeConfig) -> (lark_llm.AuthStore, lark_l
 }
 
 priv fn open_brain(cfg: RuntimeConfig) -> lark_llm.Brain
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    needs { std.Log, std.sys.Env, std.sys.Fs } {
     let (auth, env_models) = build_auth_and_models(cfg)
     let gate = lark_llm.SpeculationGate.new()
 
@@ -294,7 +294,7 @@ pub linear struct Daemon {
 /// Initializes all Lark subsystems (SQLite DB, Library, Brain, Edge TCP v2 listener,
 /// Router, and HTTP/SSE listener) and returns a bound `Daemon` ready to run.
 pub fn start_daemon(cfg: RuntimeConfig) -> Daemon
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio }
+    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio }
     fails { DaemonError } {
     if !cfg.data_dir.trim().is_empty() {
         if (try std.sys.Fs.make_dir_all(cfg.data_dir)) is .Err(std.sys.IoError { kind, .. }) {
@@ -363,7 +363,6 @@ pub fn start_daemon(cfg: RuntimeConfig) -> Daemon
         host: cfg.host.clone(),
         port: cfg.port,
         admin_token: cfg.admin_token.clone(),
-        remote_dir: cfg.remote_dir.clone(),
         data_dir: cfg.data_dir.clone(),
         library_dir: cfg.library_dir.clone(),
         opencode: true,
@@ -490,7 +489,7 @@ priv fn run_edge_event_pump(
     move edge_slot: Shared<Mutex<Option<lark_edge.Edge>>>,
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
     let edge_opt = Shared.with_mutex(edge_slot) { mut opt => std.mem.replace(mut opt, .None) }
     let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
     release_edge_slot(move edge_slot)
@@ -534,7 +533,7 @@ priv fn run_speech_warmup(
     move edge_slot: Shared<Mutex<Option<lark_edge.Edge>>>,
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
-) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client, lark_onnx.OrtSys } {
+) needs { std.Log, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Client } {
     let edge_opt = Shared.with_mutex(edge_slot) { mut opt => std.mem.replace(mut opt, .None) }
     let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
     release_edge_slot(move edge_slot)
@@ -622,15 +621,8 @@ priv fn run_speech_warmup(
         }
     }
 
-    // 3. Silero VAD & Smart Turn ONNX engines
-    let ort_ok = !flags_stopping(flags) && lark_onnx.ort_available()
-    if !flags_stopping(flags) && !ort_ok {
-        router.set_model_status("silero", "disabled")
-        router.set_model_status("smart_turn", "disabled")
-        log_daemon("ONNX Runtime library unavailable; Silero VAD and Smart Turn disabled")
-    }
-
-    let silero_engine: Option<lark_onnx.SileroEngine> = if ort_ok && !flags_stopping(flags) {
+    // 3. Pure-Blood Silero VAD & Smart Turn ONNX engines (pkg/proto + pkg/blas)
+    let silero_engine: Option<lark_onnx.SileroEngine> = if !flags_stopping(flags) {
         let silero_path = std.path.join(cfg.stt_models_dir, lark_onnx.SILERO_MODEL)
         match (try lark_onnx.SileroEngine.open(silero_path)) {
             .Ok(eng) => {
@@ -653,7 +645,7 @@ priv fn run_speech_warmup(
         }
     }
 
-    let smart_turn_engine: Option<lark_onnx.SmartTurnEngine> = if ort_ok && !flags_stopping(flags) {
+    let smart_turn_engine: Option<lark_onnx.SmartTurnEngine> = if !flags_stopping(flags) {
         let st_path = std.path.join(cfg.stt_models_dir, lark_onnx.SMART_TURN_MODEL)
         match (try lark_onnx.SmartTurnEngine.open(st_path)) {
             .Ok(eng) => {
@@ -685,7 +677,7 @@ priv fn run_speech_warmup(
 priv fn run_timer_tick_loop(
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
     let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
     release_router_slot(move router_slot)
     defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
@@ -736,7 +728,7 @@ priv fn run_dc_session(
     edge: lark_edge.Edge,
     router: lark_core.Router,
     flags: view Shared<DaemonFlags>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, http.Client, std.tasks.Tasks } {
     let accounts_dir = std.path.join(cfg.data_dir, "deltachat")
     let client = match (try lark_core.DcStdioClient.spawn(dc_bin, accounts_dir)) {
         .Ok(c) => move c,
@@ -858,7 +850,7 @@ priv fn run_dc_supervisor(
     move edge_slot: Shared<Mutex<Option<lark_edge.Edge>>>,
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, http.Client, std.tasks.Tasks } {
     let edge_opt = Shared.with_mutex(edge_slot) { mut opt => std.mem.replace(mut opt, .None) }
     let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
     release_edge_slot(move edge_slot)
@@ -893,7 +885,7 @@ priv fn run_dc_supervisor(
 /// `DaemonHandle.shutdown()` is invoked, cleanly joining all background tasks and
 /// closing every linear resource before returning.
 pub fn Daemon.run(move d: Daemon)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, http.Client, lark_onnx.OrtSys } {
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, http.Client } {
     let Daemon { config, router, edge, edge_runner, http_srv, http_handle, flags } = move d
     defer {
         Shared.with(flags) { f =>
@@ -970,7 +962,7 @@ pub fn Daemon.run(move d: Daemon)
 
 /// Takes and runs a `Daemon` out of a shared slot (designed for `fork { run_daemon_slot(slot.share()) }`).
 pub fn run_daemon_slot(move slot: Shared<Mutex<Option<Daemon>>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, http.Client, lark_onnx.OrtSys } {
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, http.Client } {
     let taken = Shared.with_mutex(slot) { mut opt => std.mem.replace(mut opt, .None) }
     release_daemon_slot(move slot)
     if move taken is .Some(d) {

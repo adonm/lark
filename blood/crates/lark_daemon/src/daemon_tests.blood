@@ -156,18 +156,6 @@ priv fn read_sse_until(
     }
 }
 
-priv fn setup_test_remote_assets(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let dir = std.path.join(root, "web_remote")
-    std.sys.Fs.make_dir_all(dir)?
-    std.sys.write_text(
-        std.path.join(dir, "index.html"),
-        "<!doctype html><html><body><h1>{{NAME}}</h1><script src=\"/remote/app.js\"></script></body></html>\n",
-    )?
-    std.sys.write_text(std.path.join(dir, "app.js"), "console.log('larkd remote');\n")?
-    std.sys.write_text(std.path.join(dir, "page.css"), "body { margin: 0; }\n")?
-    dir
-}
-
 priv fn setup_test_agent_md(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = std.path.join(root, "lark.md")
     let content = """
@@ -560,9 +548,9 @@ test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_FRAME, /health, /a
     }
     provide { std.sys.Host } {
         provide {
+            std.Log.Null,
             std.sys.Env.Snapshot,
             std.tasks.Tasks = std.tasks.PoolTasks,
-            lark_onnx.OrtSys,
             http.DnsLookup,
             http.ClientFetch(http_cfg),
         } {
@@ -570,7 +558,6 @@ test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_FRAME, /health, /a
             defer std.test.TempDir.close_quiet(move tmp)
 
             let data_dir = std.path.join(tmp.path(), "data")
-            let remote_dir = setup_test_remote_assets(tmp.path())?
             let agent_file = setup_test_agent_md(tmp.path())?
             let admin_tok = "daemon-e2e-admin-secret"
             let device_tok = "daemon-e2e-device-secret"
@@ -579,7 +566,6 @@ test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_FRAME, /health, /a
                 repo_dir: tmp.path().clone(),
                 data_dir: data_dir.clone(),
                 db_path: std.path.join(data_dir, "lark.db"),
-                remote_dir,
                 agent_file,
                 library_dir: std.path.join(data_dir, "library"),
                 stt_models_dir: std.path.join(data_dir, "stt-models"),

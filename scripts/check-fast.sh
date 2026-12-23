@@ -31,7 +31,7 @@ fast_base() {
 fast_mode() {
     local base merge f
     local -a changed=()
-    local blood=0 shell=0 python=0 c_host=0 web=0 diagrams=0 policy_lint=0
+    local blood=0 shell=0 c_host=0 diagrams=0 policy_lint=0
 
     base=$(fast_base "${1-}")
     merge=$(git merge-base "$base" HEAD) || {
@@ -49,9 +49,8 @@ fast_mode() {
         case $f in
             blood/*) blood=1; policy_lint=1 ;;
             firmware/*) c_host=1; policy_lint=1 ;;
-            web/*) web=1; policy_lint=1 ;;
-            scripts/*.sh|scripts/lark) shell=1; python=1; policy_lint=1 ;;
-            scripts/*) python=1; policy_lint=1 ;;
+            scripts/*.sh|scripts/lark) shell=1; policy_lint=1 ;;
+            scripts/*) policy_lint=1 ;;
             agents/*|.github/*) policy_lint=1 ;;
             docs/diagrams/*) diagrams=1 ;;
         esac
@@ -62,16 +61,10 @@ fast_mode() {
     else
         printf 'fast: skip Blood checks (no blood/ change)\n'
     fi
-    if ((web)); then
-        timeit web phase_web_check
-    else
-        printf 'fast: skip web syntax check (no web/ change)\n'
-    fi
     if ((shell)); then timeit shell phase_shell; else printf 'fast: skip shell checks (no scripts/*.sh change)\n'; fi
-    if ((python)); then timeit python phase_python; else printf 'fast: skip Python tests (scripts/ unchanged)\n'; fi
     if ((c_host)); then timeit c-host phase_c_host; else printf 'fast: skip host C tests (firmware unchanged)\n'; fi
     if ((diagrams)); then timeit diagrams phase_diagrams; else printf 'fast: skip diagrams (no docs/diagrams/ change)\n'; fi
-    if ((policy_lint)); then timeit lint-shims ./scripts/lint-shims.sh; else printf 'fast: skip policy lint (no code/scripts/web change)\n'; fi
+    if ((policy_lint)); then timeit lint-shims ./scripts/lint-shims.sh; else printf 'fast: skip policy lint (no code/scripts change)\n'; fi
 
     printf 'fast: subset only, not the gate; run ./scripts/check.sh before push\n'
 }

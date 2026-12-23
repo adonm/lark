@@ -49,7 +49,7 @@ for cmd in curl sha256sum tar; do
     command -v "$cmd" >/dev/null || { echo "Install $cmd before running setup." >&2; exit 1; }
 done
 if ! "$models_only"; then
-    for cmd in python3 systemctl ffmpeg; do
+    for cmd in systemctl ffmpeg; do
         command -v "$cmd" >/dev/null || { echo "Install $cmd before running setup." >&2; exit 1; }
     done
     blood_bin=$(resolve_blood) || { echo "Install Blood (~/.blood/bin/blood) before running setup." >&2; exit 1; }
@@ -121,9 +121,9 @@ mv -f "$data/bin/lark.new" "$data/bin/lark"
 
 wrap="$data/lark"
 ln -sfn -- "$REPO_DIR/scripts/lark" "$wrap"
-python3 "$REPO_DIR/scripts/setup/lark_env.py" "$env_file"
-python3 "$REPO_DIR/scripts/setup/systemd_units.py" "$REPO_DIR" "$data_home" \
-    "$data/bin/larkd" "$units" "$env_file"
+"$data/bin/lark" host env "$env_file"
+"$data/bin/lark" host units "$REPO_DIR" "$data_home" "$data/bin/larkd" "$units" "$env_file"
+chmod 644 "$units/lark.service"
 
 systemctl --user daemon-reload
 systemctl --user enable lark.service

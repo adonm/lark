@@ -31,7 +31,6 @@ pub struct RuntimeConfig {
     pub repo_dir: str = ".",
     pub data_dir: str = "",
     pub db_path: str = "",
-    pub remote_dir: str = "",
     pub agent_file: str = "",
     pub library_dir: str = "",
     pub stt_models_dir: str = "",
@@ -156,48 +155,17 @@ priv fn read_trimmed_file(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-priv fn strip_export_prefix(line: str) -> str {
-    if !line.starts_with("export") || line.len() <= 6u64 {
-        return line.clone()
-    }
-    let b = line.byte(6u64)
-    if b != ' ' && b != '\t' {
-        return line.clone()
-    }
-    let rest: view str = line[6u64..]
-    rest.trim()
-}
-
-/// Extracts `key` from a dotenv-style `lark.env` file, stripping comments, optional `export`
-/// prefixes, and matching single/double quotes.
+/// Extracts `key` from a dotenv-style `lark.env` file via Blood's `pkg/config`.
 pub fn parse_env_file_value(content: str, key: str) -> Option<str> {
-    let prefix = "${key}="
-    let lines = content.lines()
-    for line in lines {
-        let trimmed = line.trim()
-        if trimmed.is_empty() || trimmed.starts_with("#") {
-            continue
-        }
-        let body = strip_export_prefix(trimmed)
-        if !body.starts_with(prefix) {
-            continue
-        }
-        let val_view: view str = body[prefix.len()..]
-        let val = val_view.trim()
-        if val.len() >= 2u64 {
-            let first = val.byte(0u64)
-            let last = val.byte(val.len() - 1u64)
-            if (first == '"' || first == '\'') && first == last {
-                let unquoted: view str = val[1u64..(val.len() - 1u64)]
-                let cleaned = unquoted.trim()
-                if !cleaned.is_empty() { return .Some(cleaned) }
-                return .None
+    let entries = (try config.dotenv.parse(content, "lark.env")).ok() ?? []
+    for entry in entries {
+        if entry.key == key {
+            let cleaned = entry.value.trim()
+            if !cleaned.is_empty() {
+                return .Some(cleaned)
             }
+            return .None
         }
-        if !val.is_empty() {
-            return .Some(val)
-        }
-        return .None
     }
     .None
 }
@@ -502,8 +470,6 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
         .Some(p) => p.clone(),
         .None => env_non_empty("LARK_DB_PATH") ?? std.path.join(data_dir, "lark.db"),
     }
-    let remote_dir = env_non_empty("LARK_REMOTE_DIR")
-        ?? std.path.join(std.path.join(repo_dir, "web"), "remote")
     let agent_file = env_non_empty("LARK_AGENT_FILE")
         ?? std.path.join(std.path.join(repo_dir, "agents"), "lark.md")
     let library_dir = env_non_empty("LARK_LIBRARY_DIR")
@@ -539,7 +505,6 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
         repo_dir,
         data_dir: data_dir.clone(),
         db_path,
-        remote_dir,
         agent_file,
         library_dir,
         stt_models_dir,

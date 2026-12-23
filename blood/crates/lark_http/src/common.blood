@@ -9,8 +9,8 @@ pub const REMOTE_PATH: str = "/remote"
 /// Cookie name issued on `GET /remote` for GET/SSE/media bootstrap.
 pub const REMOTE_COOKIE: str = "lark_remote"
 
-/// Strict Content-Security-Policy matching `brain/src/http_common.ts`.
-pub const REMOTE_CSP: str = "default-src 'none'; script-src 'self'; style-src 'self' https://cdn.jsdelivr.net; img-src 'self' data:; media-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+/// Strict Content-Security-Policy for the pure-Blood `/remote` mobile UI (zero CDN, zero inline JS).
+pub const REMOTE_CSP: str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
 /// Maximum JSON request body size accepted by admin and remote endpoints (1 MiB).
 pub const JSON_BODY_LIMIT: u64 = 1_048_576u64
@@ -27,7 +27,6 @@ pub struct HttpConfig {
     pub host: str = "127.0.0.1",
     pub port: u16 = 8765u16,
     pub admin_token: str = "",
-    pub remote_dir: str = "",
     pub data_dir: str = "",
     pub library_dir: str = "",
     pub opencode: bool = true,
@@ -228,70 +227,33 @@ priv fn hex_val(b: u8) -> Option<u8> {
     .None
 }
 
-priv fn hex_upper_char(nibble: u8) -> u8 {
-    if nibble < 10u8 { '0' + nibble } else { 'A' + (nibble - 10u8) }
-}
-
-/// Percent-encodes a URI path segment or query parameter (RFC 3986 unreserved set).
+/// Percent-encodes a URI path segment or query parameter (RFC 3986 unreserved set via `std.enc`).
 pub fn percent_encode(raw: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
-    for i in 0u64..raw.len() {
-        let b = raw.byte(i)
-        let ok = (b >= 'A' && b <= 'Z')
-            || (b >= 'a' && b <= 'z')
-            || (b >= '0' && b <= '9')
-            || b == '-' || b == '_' || b == '.' || b == '~'
-        if ok {
-            out.push_byte(b)
-        } else {
-            out.push_byte('%')
-            out.push_byte(hex_upper_char((b >> 4) & 0x0fu8))
-            out.push_byte(hex_upper_char(b & 0x0fu8))
-        }
-    }
-    out.to_str() ?? ""
+    let out: str = ""
+    std.enc.push_percent(mut out, raw, std.enc.PercentSet.Component)
+    out
 }
 
-priv fn percent_decode_inner(raw: str, plus_as_space: bool) -> str fails { HttpError } {
-    let n = raw.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0u64
-    while i < n {
-        let b = raw.byte(i)
-        if b == '%' {
-            if i + 2u64 >= n {
-                fail http_error(400u16, "Invalid path encoding")
-            }
-            let .Some(hi) = hex_val(raw.byte(i + 1u64)) else {
-                fail http_error(400u16, "Invalid path encoding")
-            }
-            let .Some(lo) = hex_val(raw.byte(i + 2u64)) else {
-                fail http_error(400u16, "Invalid path encoding")
-            }
-            out.push_byte((hi << 4) | lo)
-            i += 3u64
-        } else if plus_as_space && b == '+' {
-            out.push_byte(' ')
-            i += 1u64
-        } else {
-            out.push_byte(b)
-            i += 1u64
-        }
-    }
-    match (try out.to_str()) {
-        .Ok(s) => s,
-        .Err(_) => fail http_error(400u16, "Invalid UTF-8 encoding"),
-    }
-}
-
-/// Strictly percent-decodes a URI path segment (`%XX` -> UTF-8), failing `400` on invalid escapes.
+/// Strictly percent-decodes a URI path segment (`%XX` -> UTF-8 via `std.enc`), failing `400` on invalid escapes.
 pub fn percent_decode(raw: str) -> str fails { HttpError } {
-    percent_decode_inner(raw, false)?
+    let out: str = ""
+    try {
+        std.enc.push_percent_decode(mut out, raw)?
+    } catch {
+        std.Malformed { .. } => fail http_error(400u16, "Invalid path encoding"),
+    }
+    out
 }
 
-/// Decodes a query component (`+` -> space and `%XX` -> UTF-8), failing `400` on invalid escapes.
+/// Decodes a query component (`+` -> space and `%XX` -> UTF-8 via `std.enc`), failing `400` on invalid escapes.
 pub fn percent_decode_query(raw: str) -> str fails { HttpError } {
-    percent_decode_inner(raw, true)?
+    let out: str = ""
+    try {
+        std.enc.push_percent_decode_form(mut out, raw)?
+    } catch {
+        std.Malformed { .. } => fail http_error(400u16, "Invalid query encoding"),
+    }
+    out
 }
 
 /// Parses an HTTP query string (`a=1&b=two`) into percent-decoded `(key, value)` pairs.
@@ -347,16 +309,6 @@ pub fn parse_cookie_value(cookie_header: str, name: str) -> Option<str> {
         }
     }
     .None
-}
-
-/// Escapes `&`, `<`, `>` for safe HTML text interpolation (`{{NAME}}`).
-pub fn escape_html_text(raw: str) -> str {
-    raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-}
-
-/// Escapes `&`, `"`, `<` for safe HTML attribute interpolation (`{{TOKEN_HTML}}`).
-pub fn escape_html_attr(raw: str) -> str {
-    raw.replace("&", "&amp;").replace("\"", "&#34;").replace("<", "&lt;")
 }
 
 // ---- Strict Content-Type & JSON body parsing --------------------------------
@@ -1025,78 +977,4 @@ pub fn serve_wav_file(req: HttpRequest, file_path: str) -> HttpResponse needs { 
             HttpHeader { name: "Accept-Ranges", value: "bytes" },
         ],
     )
-}
-
-// ---- HTTP/1.1 wire response serialization -----------------------------------
-
-/// Returns the HTTP/1.1 status line (`HTTP/1.1 <code> <reason>\r\n`).
-pub fn status_line_for(status: u16) -> str {
-    if status == 416u16 {
-        return "HTTP/1.1 416 Range Not Satisfiable\r\n"
-    }
-    let known = http.status_line(status)
-    if !known.is_empty() {
-        return known
-    }
-    "HTTP/1.1 ${status} Error\r\n"
-}
-
-priv fn has_header(headers: [HttpHeader], name_lower: str) -> bool {
-    for i in 0u64..headers.len() {
-        if std.text.ascii_lower_str(headers[i].name) == name_lower {
-            return true
-        }
-    }
-    false
-}
-
-/// Wire-framing flags for `write_http_response`.
-@derive(Copy, std.Eq, std.Show)
-pub struct ResponseWriteOptions {
-    pub keep_alive: bool = false,
-    pub head_only: bool = false,
-}
-
-/// Serializes a buffered `HttpResponse.Regular` onto `out` in HTTP/1.1 wire format.
-pub fn write_http_response(
-    mut out: std.bytes.Bytes,
-    status: u16,
-    content_type: str,
-    headers: [HttpHeader],
-    body: [u8],
-    options: ResponseWriteOptions = ResponseWriteOptions {},
-) {
-    out.push_str(status_line_for(status))
-    if !content_type.is_empty() && !has_header(headers, "content-type") {
-        out.push_str("Content-Type: ")
-        out.push_str(content_type)
-        out.push_str("\r\n")
-    }
-    if !has_header(headers, "cache-control") {
-        out.push_str("Cache-Control: no-store\r\n")
-    }
-    if !has_header(headers, "x-content-type-options") {
-        out.push_str("X-Content-Type-Options: nosniff\r\n")
-    }
-    for i in 0u64..headers.len() {
-        let h = headers[i]
-        out.push_str(h.name)
-        out.push_str(": ")
-        out.push_str(h.value)
-        out.push_str("\r\n")
-    }
-    if status != 204u16 && status != 304u16 {
-        out.push_str("Content-Length: ")
-        out.push_u64(body.len())
-        out.push_str("\r\n")
-    }
-    if options.keep_alive {
-        out.push_str("Connection: keep-alive\r\n")
-    } else {
-        out.push_str("Connection: close\r\n")
-    }
-    out.push_str("\r\n")
-    if !options.head_only && status != 204u16 && status != 304u16 && !body.is_empty() {
-        out.push_bytes(body)
-    }
 }

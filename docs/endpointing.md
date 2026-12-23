@@ -1,8 +1,8 @@
 # Endpointing
 
-Lark keeps the mic open through thinking pauses, uses local CPU Silero VAD v6.3
-and Smart Turn v3.2 (`lark_onnx` / `libonnxruntime.so.1`) to gate pauses, and
-submits normalized clips to local Hex STT (`parakeet_unified_en` via
+Lark keeps the mic open through thinking pauses, uses local pure-Blood CPU
+Silero VAD v6.3 and Smart Turn v3.2 (`lark_onnx` over `pkg/proto` + `pkg/blas`)
+to gate pauses, and submits normalized clips to local Hex STT (`parakeet_unified_en` via
 `hex service --embedded`) once speech pauses. **Send** ends recording
 immediately; **Cancel** discards it. The unified Blood host owns endpointing;
 firmware `v0.29.0` streams raw 16 kHz mono PCM strictly FIFO over TCP `v2`.

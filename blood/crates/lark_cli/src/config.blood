@@ -54,40 +54,13 @@ pub fn trim_trailing_slashes(url: str) -> str {
     }
 }
 
-/// Strips optional leading `export` + ASCII whitespace from an env file line.
-priv fn strip_export_prefix(line: str) -> str {
-    if !line.starts_with("export") || line.len() <= 6 {
-        return line.clone()
-    }
-    let b: u8 = line.byte(6)
-    if b != ' ' && b != '\t' {
-        return line.clone()
-    }
-    line[6..].trim()
-}
-
-/// Extracts `LARK_TOKEN` from the contents of a `lark.env` file, stripping optional `export`
-/// prefixes and matching surrounding single or double quotes. Returns `""` when absent.
+/// Extracts `LARK_TOKEN` from a `lark.env` file via Blood's `pkg/config`. Returns `""` when absent.
 pub fn parse_env_file_token(content: str) -> str {
-    let lines: Vec<str> = content.lines()
-    for line in lines {
-        let trimmed: str = line.trim()
-        if trimmed.is_empty() || trimmed.starts_with("#") {
-            continue
+    let entries = (try config.dotenv.parse(content, "lark.env")).ok() ?? []
+    for entry in entries {
+        if entry.key == "LARK_TOKEN" {
+            return entry.value.clone()
         }
-        let body: str = strip_export_prefix(trimmed)
-        if !body.starts_with("LARK_TOKEN=") {
-            continue
-        }
-        let val: str = body[11..].trim()
-        if val.len() >= 2 {
-            let first: u8 = val.byte(0)
-            let last: u8 = val.byte(val.len() - 1)
-            if (first == '"' || first == '\'') && first == last {
-                return val[1..val.len() - 1].clone()
-            }
-        }
-        return val
     }
     ""
 }

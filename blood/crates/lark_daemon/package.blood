@@ -6,12 +6,14 @@ Package {
         Dep { name: "lark_proto", source: .Path { path: "../lark_proto" }, caps: [] }
         Dep { name: "lark_db", source: .Path { path: "../lark_db" }, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "lark_library", source: .Path { path: "../lark_library" }, caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "lark_onnx", source: .Path { path: "../lark_onnx" }, caps: [.Fs], allow_ffi: true }
+        Dep { name: "lark_onnx", source: .Path { path: "../lark_onnx" }, caps: [.Fs] }
         Dep { name: "lark_edge", source: .Path { path: "../lark_edge" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "lark_llm", source: .Path { path: "../lark_llm" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "lark_core", source: .Path { path: "../lark_core" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "lark_http", source: .Path { path: "../lark_http" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
     ]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }

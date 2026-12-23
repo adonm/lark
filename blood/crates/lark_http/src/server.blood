@@ -1,169 +1,111 @@
-/// Concurrent HTTP/1.1 + live SSE TCP server built on `std.sys.Net`, `std.sys.Poll`,
-/// `http.next_head`, and `std.tasks` structured concurrency.
+/// Concurrent HTTP/1.1 + live SSE server built directly on Blood's `pkg/http`
+/// (`http.BoundServer`, `http.Exchange`, `http.Outcome.Pull`, `http.sse_event`,
+/// `http.sse_keepalive`, and `http.Ticker`).
 namespace lark_http
 
-priv const ACCEPT_CHAN_CAP: u64 = 128u64
-priv const POLL_TICK_NS: u64 = 25_000_000u64
-priv const READ_IDLE_TIMEOUT_NS: u64 = 15_000_000_000u64
-priv const WRITE_TIMEOUT_NS: u64 = 5_000_000_000u64
-priv const SSE_KEEPALIVE_NS: u64 = 15_000_000_000u64
-priv const SSE_WAIT_SLICE_NS: u64 = 200_000_000u64
-priv const TOKEN_FD: u64 = 1u64
-priv const TOKEN_WAKER: u64 = 2u64
-priv const MAX_HEAD_BYTES: u64 = 16_384u64
-priv const MAX_HEADER_COUNT: u64 = 64u64
+priv const SSE_KEEPALIVE_MS: u64 = 15_000u64
+priv const SSE_TICK_MS: u64 = 100u64
+priv const SSE_WATCH_SLICE_NS: u64 = 100_000_000u64
+priv const SERVER_DRAIN_MS: u64 = 150u64
 
-// ---- Shareable server flags & accept waker ----------------------------------
-
-priv struct ServerFlags {
-    bound_port: u16,
-    stopping: std.sync.Atomic<bool>,
+priv struct ReadySync {
     ready: std.sync.Atomic<bool>,
-    done: std.sync.Atomic<bool>,
-    ready_flag: std.sync.WaitFlag,
-    done_flag: std.sync.WaitFlag,
+    flag: std.sync.WaitFlag,
 }
 
-priv fn release_server_flags(move flags: ServerFlags) {
-    let ServerFlags { ready_flag, done_flag, .. } = move flags
-    std.sync.WaitFlag.close(move ready_flag)
-    std.sync.WaitFlag.close(move done_flag)
+priv fn release_ready_sync(move rs: ReadySync) {
+    let ReadySync { flag, .. } = move rs
+    std.sync.WaitFlag.close(move flag)
 }
 
-priv fn release_waker_slot(move slot: Option<std.sys.Waker>) {
-    if move slot is .Some(w) {
-        std.sys.Waker.release(move w)
+priv fn mark_ready_sync(rs: view Shared<ReadySync>) {
+    Shared.with(rs) { s =>
+        s.ready.store(true, .Release)
+        s.flag.notify_all()
     }
 }
 
-priv fn set_accept_waker(slot: view Shared<Mutex<Option<std.sys.Waker>>>, move waker: std.sys.Waker) {
-    Shared.with_mutex(slot) { mut w_opt =>
-        let prev = std.mem.replace(mut w_opt, .Some(move waker))
-        if move prev is .Some(old) {
-            std.sys.Waker.release(move old)
-        }
-    }
-}
-
-priv fn clear_accept_waker(slot: view Shared<Mutex<Option<std.sys.Waker>>>) {
-    Shared.with_mutex(slot) { mut w_opt =>
-        let prev = std.mem.replace(mut w_opt, .None)
-        if move prev is .Some(old) {
-            std.sys.Waker.release(move old)
-        }
-    }
-}
-
-priv fn signal_stop(
-    flags: view Shared<ServerFlags>,
-    accept_waker: view Shared<Mutex<Option<std.sys.Waker>>>,
-    router: lark_core.Router,
-) {
-    Shared.with(flags) { f => f.stopping.store(true, .Release) }
-    Shared.with_mutex(accept_waker) { mut w_opt =>
-        if w_opt is .Some(w) {
-            w.wake()
-        }
-    }
-    let _ = router.notify()
-}
-
-priv fn is_stopping_flags(flags: view Shared<ServerFlags>) -> bool {
-    Shared.with(flags) { f => f.stopping.load(.Acquire) }
-}
-
-/// Shareable, thread-safe control handle for a running `HttpServer`.
+/// Shareable, thread-safe control handle for a running `HttpServer` wrapping `http.ServerHandle`.
 /// Clone with `HttpHandle.share(h)` and release every handle with `HttpHandle.release(move h)`.
 pub linear struct HttpHandle {
-    priv flags: Shared<ServerFlags>,
-    priv accept_waker: Shared<Mutex<Option<std.sys.Waker>>>,
+    priv inner: http.ServerHandle,
+    priv ready: Shared<ReadySync>,
     priv router: lark_core.Router,
 }
 
 /// Shares another handle referencing the same `HttpServer`.
 pub fn HttpHandle.share(h: HttpHandle) -> HttpHandle {
     HttpHandle {
-        flags: h.flags.share(),
-        accept_waker: h.accept_waker.share(),
+        inner: h.inner.share(),
+        ready: h.ready.share(),
         router: h.router.share(),
     }
 }
 
 /// Returns the resolved TCP port the server is bound to (useful when `config.port == 0`).
 pub fn HttpHandle.bound_port(h: HttpHandle) -> u16 {
-    Shared.with(h.flags) { f => f.bound_port }
+    h.inner.port()
 }
 
-/// Returns `true` once the accept loop is running and ready to serve connections.
+/// Returns `true` once the reactor is running and ready to accept connections.
 pub fn HttpHandle.is_ready(h: HttpHandle) -> bool {
-    Shared.with(h.flags) { f => f.ready.load(.Acquire) }
+    h.inner.is_ready()
 }
 
 /// Returns `true` once `shutdown()` has been requested.
 pub fn HttpHandle.is_stopping(h: HttpHandle) -> bool {
-    is_stopping_flags(h.flags)
+    h.inner.is_stopping()
 }
 
-/// Returns `true` once `HttpServer.serve()` has exited and joined all workers.
+/// Returns `true` once `HttpServer.serve()` has exited and drained all connections.
 pub fn HttpHandle.is_done(h: HttpHandle) -> bool {
-    Shared.with(h.flags) { f => f.done.load(.Acquire) }
+    h.inner.is_done()
 }
 
-/// Blocks up to `timeout_ns` until the accept loop marks the server ready.
+/// Blocks up to `timeout_ns` until the reactor marks the server ready.
 pub fn HttpHandle.wait_ready(h: HttpHandle, timeout_ns: u64 = 5_000_000_000u64) -> bool {
-    Shared.with(h.flags) { f =>
-        if f.ready.load(.Acquire) { return true }
-        let _ = f.ready_flag.wait_timeout(timeout_ns)
-        f.ready.load(.Acquire)
+    if h.inner.is_ready() { return true }
+    Shared.with(h.ready) { s =>
+        if s.ready.load(.Acquire) { return true }
+        let _ = s.flag.wait_timeout(timeout_ns)
+        s.ready.load(.Acquire) || h.inner.is_ready()
     }
 }
 
-/// Requests a clean shutdown, waking both the accept poller and all live SSE subscribers immediately.
+/// Requests a clean shutdown, waking both the `pkg/http` reactor and SSE notifier immediately.
 pub fn HttpHandle.shutdown(h: HttpHandle) {
-    signal_stop(h.flags, h.accept_waker, h.router)
+    h.inner.shutdown()
+    let _ = h.router.notify()
 }
 
-/// Blocks until `HttpServer.serve()` finishes draining all workers.
+/// Blocks until `HttpServer.serve()` finishes draining all connections.
 pub fn HttpHandle.wait(h: HttpHandle) {
-    loop {
-        let finished = Shared.with(h.flags) { f =>
-            if f.done.load(.Acquire) { return true }
-            let _ = f.done_flag.wait_timeout(1_000_000_000u64)
-            f.done.load(.Acquire)
-        }
-        if finished { break }
-    }
+    h.inner.wait()
 }
 
-/// Blocks up to `timeout_ns` until `HttpServer.serve()` finishes draining all workers.
+/// Blocks up to `timeout_ns` until `HttpServer.serve()` finishes draining.
 pub fn HttpHandle.wait_timeout(h: HttpHandle, timeout_ns: u64) -> bool {
-    Shared.with(h.flags) { f =>
-        if f.done.load(.Acquire) { return true }
-        let _ = f.done_flag.wait_timeout(timeout_ns)
-        f.done.load(.Acquire)
-    }
+    h.inner.wait_timeout(timeout_ns)
 }
 
 /// Releases this `HttpHandle`, freeing control resources on the last reference.
 pub fn HttpHandle.release(move h: HttpHandle) needs { std.sys.Fs, std.sys.Process } {
-    let HttpHandle { flags, accept_waker, router } = move h
-    Shared.release_with(move flags) { move f => release_server_flags(move f) }
-    Shared.release_mutex_with(move accept_waker) { move s => release_waker_slot(move s) }
+    let HttpHandle { inner, ready, router } = move h
+    inner.release()
+    Shared.release_with(move ready) { move rs => release_ready_sync(move rs) }
     lark_core.Router.release(move router)
 }
 
-// ---- HttpServer lifecycle ---------------------------------------------------
+// ---- HttpServer lifecycle (wrapping `http.BoundServer`) ---------------------
 
-/// Linear owner of a bound HTTP/1.1 + SSE TCP listener and its shared `Router`/`Library` state.
-/// Construct with `HttpServer.start(config, move router)`, inspect `bound_port()` / `handle()`,
-/// then consume via `serve(move srv)` (inside a `scope` or `fork`) or `close(move srv)`.
+/// Linear owner of a bound `http.BoundServer` and its shared `Router`/`Library` state.
 pub linear struct HttpServer {
-    priv listener: std.os.Fd,
+    priv bound: http.BoundServer,
+    priv handle: http.ServerHandle,
+    priv ready: Shared<ReadySync>,
     priv config: HttpConfig,
     priv router: lark_core.Router,
     priv library: Shared<Mutex<lark_library.Library>>,
-    priv flags: Shared<ServerFlags>,
-    priv accept_waker: Shared<Mutex<Option<std.sys.Waker>>>,
 }
 
 priv fn parse_bind_addr(host: str, port: u16) -> std.sys.SocketAddr fails { std.sys.IoError } {
@@ -187,7 +129,7 @@ priv fn parse_bind_addr(host: str, port: u16) -> std.sys.SocketAddr fails { std.
 }
 
 /// Binds a TCP listener on `config.host:config.port` (supporting ephemeral `port: 0`)
-/// and returns the live `HttpServer` ready for `serve()`.
+/// and wraps it in Blood's `http.BoundServer`.
 pub fn HttpServer.start(
     config: HttpConfig,
     move router: lark_core.Router,
@@ -214,55 +156,67 @@ pub fn HttpServer.start(
             fail e
         }
     }
+    let max_conns: u64 = if config.max_connections < 16u64 {
+        64u64
+    } else {
+        config.max_connections
+    }
+    let srv_cfg = http.ServerConfig {
+        port,
+        config: http.Config {
+            max_body: JSON_BODY_LIMIT + 65_536u64,
+            idle_ms: 15_000u64,
+            write_ms: 5_000u64,
+            linger_ms: 100u64,
+        },
+        max_conns,
+        tick_ms: .Some(SSE_TICK_MS),
+        drain_ms: SERVER_DRAIN_MS,
+    }
+    let (bound, handle) = http.BoundServer.from_listener(
+        move listener,
+        http.BoundAddr.Tcp { addr: 0u32, port },
+        move srv_cfg,
+    )
     let lib_dir = effective_library_dir(config)
     let lib = lark_library.Library.open(lib_dir)
-    let flags_inner = ServerFlags {
-        bound_port: port,
-        stopping: std.sync.Atomic.new(false),
+    let ready_sync = ReadySync {
         ready: std.sync.Atomic.new(false),
-        done: std.sync.Atomic.new(false),
-        ready_flag: std.sync.WaitFlag.new(),
-        done_flag: std.sync.WaitFlag.new(),
+        flag: std.sync.WaitFlag.new(),
     }
     HttpServer {
-        listener: move listener,
+        bound: move bound,
+        handle: move handle,
+        ready: Shared.new(move ready_sync),
         config: config.clone(),
         router: move router,
         library: Shared.new_mutex(move lib),
-        flags: Shared.new(move flags_inner),
-        accept_waker: Shared.new_mutex(.None),
     }
 }
 
 /// Returns the resolved TCP port bound by this `HttpServer`.
 pub fn HttpServer.bound_port(srv: HttpServer) -> u16 {
-    Shared.with(srv.flags) { f => f.bound_port }
+    srv.handle.port()
 }
 
 /// Returns a shareable `HttpHandle` for coordinating `wait_ready`, `shutdown`, and `wait`.
 pub fn HttpServer.handle(srv: HttpServer) -> HttpHandle {
     HttpHandle {
-        flags: srv.flags.share(),
-        accept_waker: srv.accept_waker.share(),
+        inner: srv.handle.share(),
+        ready: srv.ready.share(),
         router: srv.router.share(),
     }
 }
 
 /// Signals this `HttpServer` to stop accepting new connections and close SSE streams.
 pub fn HttpServer.shutdown(srv: HttpServer) {
-    signal_stop(srv.flags, srv.accept_waker, srv.router)
+    srv.handle.shutdown()
+    let _ = srv.router.notify()
 }
 
-/// Blocks until `HttpServer.serve()` finishes draining all workers.
+/// Blocks until `HttpServer.serve()` finishes draining all connections.
 pub fn HttpServer.wait(srv: HttpServer) {
-    loop {
-        let finished = Shared.with(srv.flags) { f =>
-            if f.done.load(.Acquire) { return true }
-            let _ = f.done_flag.wait_timeout(1_000_000_000u64)
-            f.done.load(.Acquire)
-        }
-        if finished { break }
-    }
+    srv.handle.wait()
 }
 
 /// Moves `srv` into a `Shareable` slot so a caller can run `serve_slot(slot.share())` inside a `fork`.
@@ -293,257 +247,30 @@ pub fn release_slot(move slot: Shared<Mutex<Option<HttpServer>>>) needs { std.sy
 
 /// Closes an unserved `HttpServer`, releasing its listener socket, `Library`, and `Router`.
 pub fn HttpServer.close(move srv: HttpServer) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
-    let HttpServer { listener, router, library, flags, accept_waker, .. } = move srv
-    signal_stop(flags, accept_waker, router)
-    Shared.with(flags) { f =>
-        f.done.store(true, .Release)
-        f.done_flag.notify_all()
-    }
-    std.sys.Net.close_quiet(move listener)
+    let HttpServer { bound, handle, ready, router, library, .. } = move srv
+    handle.shutdown()
+    let _ = router.notify()
+    bound.close()
+    handle.release()
+    mark_ready_sync(ready)
+    Shared.release_with(move ready) { move rs => release_ready_sync(move rs) }
     Shared.release_mutex_with(move library) { move lib =>
         lark_library.Library.close(move lib)
     }
     lark_core.Router.release(move router)
-    Shared.release_mutex_with(move accept_waker) { move s => release_waker_slot(move s) }
-    Shared.release_with(move flags) { move f => release_server_flags(move f) }
 }
 
-priv fn close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
-    if (try std.sys.Poll.close(mut p)).is_err() {
-        return
-    }
+// ---- `http.Exchange` adapter + live `/remote/events` SSE pull streams -------
+
+priv struct SseStreamState {
+    conn_raw: u64,
+    companion_id: str,
+    raw_token: str,
+    sent_init: bool,
+    last_state: str,
+    last_cap: str,
+    last_activity_ms: u64,
 }
-
-/// Runs the concurrent HTTP/1.1 + SSE server accept loop and worker pool until `shutdown()`.
-pub fn HttpServer.serve(move srv: HttpServer)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
-    let HttpServer { listener, config, router, library, flags, accept_waker } = move srv
-    defer std.sys.Net.close_quiet(move listener)
-    defer Shared.release_mutex_with(move library) { move lib =>
-        lark_library.Library.close(move lib)
-    }
-    defer lark_core.Router.release(move router)
-    defer Shared.release_mutex_with(move accept_waker) { move s => release_waker_slot(move s) }
-    defer Shared.release_with(move flags) { move f => release_server_flags(move f) }
-
-    defer {
-        Shared.with(flags) { f =>
-            f.done.store(true, .Release)
-            f.done_flag.notify_all()
-        }
-    }
-
-    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(_) {
-        return
-    }
-    let worker_count: u64 = if config.max_connections < 4u64 {
-        4u64
-    } else if config.max_connections > 64u64 {
-        64u64
-    } else {
-        config.max_connections
-    }
-
-    let poller_res = try std.sys.Poll.open()
-    let .Ok(poller) = poller_res else { return }
-
-    if (try poller.waker(std.sys.Token { raw: TOKEN_WAKER })) is .Ok(w) {
-        set_accept_waker(accept_waker, move w)
-    }
-    let reg_res = try std.sys.Poll.register_fd(
-        mut poller,
-        listener.borrow(),
-        std.sys.Token { raw: TOKEN_FD },
-        std.sys.Interest.of(.Readable),
-    )
-    if reg_res is .Err(_) {
-        clear_accept_waker(accept_waker)
-        close_poller_quiet(mut poller)
-        return
-    }
-
-    let fd_chan: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(ACCEPT_CHAN_CAP)
-    let fd_sink = fd_chan.sink()
-    let shared_chan: Shared<std.sync.Channel<std.os.Fd>> = Shared.new(move fd_chan)
-    let router_box: Shared<Mutex<lark_core.Router>> = Shared.new_mutex(router.share())
-
-    Shared.with(flags) { f =>
-        f.ready.store(true, .Release)
-        f.ready_flag.notify_all()
-    }
-
-    scope {
-        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-
-        for _ in 0u64..worker_count {
-            let t = fork {
-                http_worker_loop(
-                    config.clone(),
-                    shared_chan.share(),
-                    router_box.share(),
-                    library.share(),
-                    flags.share(),
-                )
-            }
-            workers.push_linear(move t)
-        }
-
-        let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
-        while !is_stopping_flags(flags) {
-            if (try std.sys.Poll.wait(mut poller, mut poll_events, .Some(POLL_TICK_NS))) is .Err(std.sys.IoError { kind, .. }) {
-                if !kind.is_interrupted() {
-                    break
-                }
-            }
-            if is_stopping_flags(flags) {
-                break
-            }
-            loop {
-                let acc = try std.sys.Net.accept_nonblocking(listener)
-                match move acc {
-                    .Ok(client_fd) => {
-                        let send_res = fd_sink.try_send(move client_fd)
-                        match move send_res {
-                            .Ok(()) => {}
-                            .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
-                            .Err(.Closed { item }) => {
-                                std.sys.Net.close_quiet(move item)
-                                break
-                            }
-                        }
-                    }
-                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => break
-                    .Err(_) => break
-                }
-            }
-        }
-
-        std.sync.Sink.close(fd_sink)
-        std.sync.Sink.release(move fd_sink)
-        signal_stop(flags, accept_waker, router)
-
-        workers.drain_with { move t => std.tasks.Task.join_ok(move t) }
-    }
-
-    Shared.release_mutex_with(move router_box) { move r =>
-        lark_core.Router.release(move r)
-    }
-    Shared.release_with(move shared_chan) { move ch =>
-        std.sync.Channel.close_drain(move ch) { move fd =>
-            std.sys.Net.close_quiet(move fd)
-        }
-    }
-
-    clear_accept_waker(accept_waker)
-    close_poller_quiet(mut poller)
-}
-
-priv fn http_worker_loop(
-    config: HttpConfig,
-    move ch: Shared<std.sync.Channel<std.os.Fd>>,
-    move router_box: Shared<Mutex<lark_core.Router>>,
-    move library: Shared<Mutex<lark_library.Library>>,
-    move flags: Shared<ServerFlags>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
-    let router = Shared.with_mutex(router_box) { mut root => root.share() }
-    Shared.release_mutex_with(move router_box) { move r =>
-        lark_core.Router.release(move r)
-    }
-    defer Shared.release_with(move ch) { move c =>
-        std.sync.Channel.close_drain(move c) { move fd => std.sys.Net.close_quiet(move fd) }
-    }
-    defer Shared.release_mutex_with(move library) { move lib =>
-        lark_library.Library.close(move lib)
-    }
-    defer lark_core.Router.release(move router)
-    defer Shared.release_with(move flags) { move f => release_server_flags(move f) }
-
-    loop {
-        if is_stopping_flags(flags) {
-            break
-        }
-        let recv_res: std.Result<std.os.Fd, std.sync.RecvTimeoutError> = Shared.with(ch) { c =>
-            c.recv_timeout(POLL_TICK_NS)
-        }
-        match move recv_res {
-            .Ok(fd) => {
-                serve_http_connection(move fd, config, router, library, flags)
-            }
-            .Err(.Timeout) => continue
-            .Err(.Closed) => break
-        }
-    }
-}
-
-// ---- Non-blocking socket I/O helpers ----------------------------------------
-
-priv fn send_all_nb(
-    fd: std.os.Fd,
-    mut poller: std.sys.Poller,
-    data: std.bytes.Bytes,
-    flags: view Shared<ServerFlags>,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if data.is_empty() { return true }
-    let pos: u64 = 0u64
-    let deadline = std.sys.Clock.now() + WRITE_TIMEOUT_NS
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-    let watching_write = false
-    defer {
-        if watching_write {
-            if (try std.sys.Poll.modify_fd(
-                mut poller,
-                fd.borrow(),
-                std.sys.Token { raw: TOKEN_FD },
-                std.sys.Interest.of(.Readable),
-            )).is_err() {
-                ()
-            }
-        }
-    }
-
-    while pos < data.len() {
-        if is_stopping_flags(flags) {
-            return false
-        }
-        match (try std.sys.Net.send_from(fd, data, pos)) {
-            .Ok(0u64) => return false
-            .Ok(n) => { pos += n }
-            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
-                let now = std.sys.Clock.now()
-                if now >= deadline { return false }
-                if !watching_write {
-                    if (try std.sys.Poll.modify_fd(
-                        mut poller,
-                        fd.borrow(),
-                        std.sys.Token { raw: TOKEN_FD },
-                        std.sys.Interest.of(.Writable),
-                    )) is .Err(_) {
-                        return false
-                    }
-                    watching_write = true
-                }
-                if (try std.sys.Poll.wait(mut poller, mut events, .Some(POLL_TICK_NS))) is .Err(std.sys.IoError { kind, .. }) {
-                    if !kind.is_interrupted() { return false }
-                }
-            }
-            .Err(_) => return false
-        }
-    }
-    true
-}
-
-priv fn send_str_nb(
-    fd: std.os.Fd,
-    mut poller: std.sys.Poller,
-    text: str,
-    flags: view Shared<ServerFlags>,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let b = std.bytes.Bytes.with_capacity(text.len())
-    b.push_str(text)
-    send_all_nb(fd, mut poller, b, flags)
-}
-
-// ---- HTTP/1.1 request parsing (Content-Length + chunked) --------------------
 
 priv fn method_to_str(m: http.Method) -> str {
     match m {
@@ -601,194 +328,9 @@ priv fn parse_headers_from_span(rx: [u8], span: std.bytes.Span) -> Vec<HttpHeade
     out
 }
 
-priv enum ChunkDecodeStep {
-    More,
-    Done { body: Vec<u8>, consumed: u64 },
-    Error { status: u16 },
-}
-
-priv fn parse_hex_chunk_size(line: [u8]) -> Option<u64> {
-    let end = line.len()
-    for i in 0u64..line.len() {
-        if line[i] == ';' {
-            end = i
-            break
-        }
-    }
-    let start: u64 = 0u64
-    while start < end && (line[start] == ' ' || line[start] == '\t') { start += 1u64 }
-    while end > start && (line[end - 1u64] == ' ' || line[end - 1u64] == '\t') { end -= 1u64 }
-    if start >= end { return .None }
-    let acc: u64 = 0u64
-    for i in start..end {
-        let b = line[i]
-        let d: u64 = if b >= '0' && b <= '9' {
-            (b - '0').to_u64()
-        } else if b >= 'a' && b <= 'f' {
-            (10u8 + (b - 'a')).to_u64()
-        } else if b >= 'A' && b <= 'F' {
-            (10u8 + (b - 'A')).to_u64()
-        } else {
-            return .None
-        }
-        if acc > 0x0fff_ffff_ffff_ffffu64 { return .None }
-        acc = (acc << 4u64) | d
-    }
-    .Some(acc)
-}
-
-priv fn find_crlf(buf: [u8], from: u64) -> Option<u64> {
-    let i = from
-    while i + 1u64 < buf.len() {
-        if buf[i] == '\r' && buf[i + 1u64] == '\n' {
-            return .Some(i)
-        }
-        i += 1u64
-    }
-    .None
-}
-
-priv fn try_decode_chunked(rx: [u8], body_start: u64, max_body: u64) -> ChunkDecodeStep {
-    let out = std.bytes.Bytes.new()
-    let pos = body_start
-    loop {
-        let .Some(crlf) = find_crlf(rx, pos) else {
-            return ChunkDecodeStep.More
-        }
-        let .Some(chunk_len) = parse_hex_chunk_size(rx[pos..crlf]) else {
-            return ChunkDecodeStep.Error { status: 400u16 }
-        }
-        pos = crlf + 2u64
-        if chunk_len == 0u64 {
-            loop {
-                let .Some(tr_end) = find_crlf(rx, pos) else {
-                    return ChunkDecodeStep.More
-                }
-                if tr_end == pos {
-                    return ChunkDecodeStep.Done {
-                        body: std.bytes.Bytes.into_vec(move out),
-                        consumed: tr_end + 2u64,
-                    }
-                }
-                pos = tr_end + 2u64
-            }
-        }
-        if out.len() + chunk_len > max_body {
-            return ChunkDecodeStep.Error { status: 413u16 }
-        }
-        if pos + chunk_len + 2u64 > rx.len() {
-            return ChunkDecodeStep.More
-        }
-        out.push_bytes(rx[pos..(pos + chunk_len)])
-        pos += chunk_len
-        if rx[pos] != '\r' || rx[pos + 1u64] != '\n' {
-            return ChunkDecodeStep.Error { status: 400u16 }
-        }
-        pos += 2u64
-    }
-}
-
-priv enum ReadRequestResult {
-    Ready { req: HttpRequest, keep_alive: bool, consumed: u64 },
-    ErrorStatus { status: u16 },
-    Closed,
-}
-
-priv fn read_one_http_request(
-    fd: std.os.Fd,
-    mut poller: std.sys.Poller,
-    mut rx: std.bytes.Bytes,
-    flags: view Shared<ServerFlags>,
-) -> ReadRequestResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let limits = http.ConnLimits {
-        max_head: MAX_HEAD_BYTES,
-        max_headers: MAX_HEADER_COUNT,
-        max_body: JSON_BODY_LIMIT,
-    }
-    let last_scan: u64 = 0u64
-    let parsed_head: Option<(http.RequestHead, u64)> = .None
-    let sent_continue = false
-    let deadline = std.sys.Clock.now() + READ_IDLE_TIMEOUT_NS
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-
-    loop {
-        if is_stopping_flags(flags) {
-            return ReadRequestResult.Closed
-        }
-
-        if parsed_head.is_none() && !rx.is_empty() {
-            match http.next_head(rx.view_of(), mut last_scan, limits) {
-                .More => ()
-                .Refused { status, .. } => return ReadRequestResult.ErrorStatus { status }
-                .Whole { head, end } => {
-                    if !head.chunked && head.content_length > JSON_BODY_LIMIT {
-                        return ReadRequestResult.ErrorStatus { status: 413u16 }
-                    }
-                    if head.expect_continue && !sent_continue {
-                        sent_continue = true
-                        if !send_str_nb(fd, mut poller, "HTTP/1.1 100 Continue\r\n\r\n", flags) {
-                            return ReadRequestResult.Closed
-                        }
-                    }
-                    parsed_head = .Some((head, end))
-                }
-            }
-        }
-
-        if parsed_head is .Some((head, head_end)) {
-            if head.chunked {
-                match try_decode_chunked(rx.view_of(), head_end, JSON_BODY_LIMIT) {
-                    .More => ()
-                    .Error { status } => return ReadRequestResult.ErrorStatus { status }
-                    .Done { body, consumed } => {
-                        let req = build_http_request(rx.view_of(), head, move body)
-                        return ReadRequestResult.Ready { req, keep_alive: head.keep_alive, consumed }
-                    }
-                }
-            } else {
-                let total_needed = head_end + head.content_length
-                if rx.len() >= total_needed {
-                    let body: Vec<u8> = if head.content_length > 0u64 {
-                        let b = std.bytes.Bytes.with_capacity(head.content_length)
-                        b.push_bytes(rx.view_of()[head_end..total_needed])
-                        std.bytes.Bytes.into_vec(move b)
-                    } else {
-                        []
-                    }
-                    let req = build_http_request(rx.view_of(), head, move body)
-                    return ReadRequestResult.Ready { req, keep_alive: head.keep_alive, consumed: total_needed }
-                }
-            }
-        }
-
-        let recv_res = try std.sys.Net.recv_upto(fd, mut rx, 16_384u64)
-        match recv_res {
-            .Ok(0u64) => return ReadRequestResult.Closed
-            .Ok(_) => {
-                deadline = std.sys.Clock.now() + READ_IDLE_TIMEOUT_NS
-                if parsed_head.is_none() && rx.len() > MAX_HEAD_BYTES + 4u64 {
-                    return ReadRequestResult.ErrorStatus { status: 431u16 }
-                }
-                if rx.len() > MAX_HEAD_BYTES + JSON_BODY_LIMIT + 65_536u64 {
-                    return ReadRequestResult.ErrorStatus { status: 413u16 }
-                }
-            }
-            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
-                if std.sys.Clock.now() >= deadline {
-                    return ReadRequestResult.Closed
-                }
-                if (try std.sys.Poll.wait(mut poller, mut events, .Some(POLL_TICK_NS))) is .Err(std.sys.IoError { kind, .. }) {
-                    if !kind.is_interrupted() {
-                        return ReadRequestResult.Closed
-                    }
-                }
-            }
-            .Err(_) => return ReadRequestResult.Closed
-        }
-    }
-}
-
-priv fn build_http_request(rx: [u8], head: http.RequestHead, move body: Vec<u8>) -> HttpRequest {
+priv fn from_pkg_request(req: http.Request) -> HttpRequest {
+    let rx = req.rx.view_of()
+    let head = req.head
     let t_start = head.target.off.to_u64()
     let t_end = t_start + head.target.len.to_u64()
     let raw_target = if t_end <= rx.len() {
@@ -801,186 +343,265 @@ priv fn build_http_request(rx: [u8], head: http.RequestHead, move body: Vec<u8>)
         .Err(_) => (raw_target.clone(), ""),
     }
     let headers = parse_headers_from_span(rx, head.headers)
+    let body_slice = req.body_bytes()
+    let body_buf = std.bytes.Bytes.with_capacity(body_slice.len())
+    body_buf.push_bytes(body_slice)
     HttpRequest {
         method: method_to_str(head.method),
         raw_target,
         path,
         query_raw,
         headers,
-        body: move body,
+        body: std.bytes.Bytes.into_vec(move body_buf),
     }
 }
 
-// ---- Live SSE streaming (/remote/events) ------------------------------------
-
-priv fn sse_frame_str(event_name: str, data_json: str) -> str {
-    "event: ${event_name}\ndata: ${data_json}\n\n"
+priv fn has_resp_header(headers: [HttpHeader], name_lower: str) -> bool {
+    for i in 0u64..headers.len() {
+        if std.text.ascii_lower_str(headers[i].name) == name_lower {
+            return true
+        }
+    }
+    false
 }
 
-priv fn peer_is_closed(fd: std.os.Fd) -> bool needs { std.sys.Net } {
-    let probe = std.bytes.Bytes.with_capacity(16u64)
-    match (try std.sys.Net.recv_upto(fd, mut probe, 16u64)) {
-        .Ok(0u64) => true
-        .Ok(_) => false
-        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => false
-        .Err(_) => true
-    }
-}
-
-priv fn serve_sse_stream(
-    fd: std.os.Fd,
-    mut poller: std.sys.Poller,
-    router: lark_core.Router,
-    flags: view Shared<ServerFlags>,
-    companion_id: str,
-    raw_token: str,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
-    // Capture change version BEFORE snapshotting so no concurrent mutation is missed.
-    let ver = router.subscribe_version()
-    let last_state = build_remote_snapshot(router, companion_id).to_json()
-    let last_cap = router.capture_status(companion_id).to_json()
-
-    let init = std.bytes.Bytes.with_capacity(last_state.len() + 512u64)
-    init.push_str("HTTP/1.1 200 OK\r\n")
-    init.push_str("Content-Type: text/event-stream; charset=utf-8\r\n")
-    init.push_str("Cache-Control: no-cache\r\n")
-    init.push_str("Connection: keep-alive\r\n")
-    init.push_str("X-Accel-Buffering: no\r\n")
-    init.push_str("Referrer-Policy: no-referrer\r\n")
-    init.push_str("\r\n")
-    init.push_str("retry: 2000\n\n")
-    init.push_str(sse_frame_str("state", last_state))
-    init.push_str(sse_frame_str("capture", last_cap))
-
-    if !send_all_nb(fd, mut poller, init, flags) {
-        return
-    }
-
-    let last_keepalive_ns = std.sys.Clock.now()
-
-    loop {
-        if is_stopping_flags(flags) || peer_is_closed(fd) {
-            break
-        }
-        if router.wait_change(ver, SSE_WAIT_SLICE_NS) is .Some(next_ver) {
-            ver = next_ver
-        }
-        if is_stopping_flags(flags) || peer_is_closed(fd) {
-            break
-        }
-        // Disconnect immediately if the remote token has been revoked.
-        if router.remote_verify_token(raw_token).is_none() {
-            break
-        }
-
-        let sent_frame = false
-        let next_state = build_remote_snapshot(router, companion_id).to_json()
-        if next_state != last_state {
-            last_state = next_state
-            if !send_str_nb(fd, mut poller, sse_frame_str("state", last_state), flags) {
-                break
+priv fn to_pkg_response(move resp: HttpResponse) -> http.Response {
+    match move resp {
+        .Regular { status, content_type, headers, body } => {
+            let add_cc = !has_resp_header(headers.view_of(), "cache-control")
+            let add_nosniff = !has_resp_header(headers.view_of(), "x-content-type-options")
+            let r = http.Response.bytes(status, move body)
+            let r2 = if !content_type.is_empty() {
+                r.with_content_type(content_type)
+            } else {
+                move r
             }
-            sent_frame = true
-        }
-        let next_cap = router.capture_status(companion_id).to_json()
-        if next_cap != last_cap {
-            last_cap = next_cap
-            if !send_str_nb(fd, mut poller, sse_frame_str("capture", last_cap), flags) {
-                break
+            if add_cc {
+                r2 = r2.with_added_header("Cache-Control", "no-store")
             }
-            sent_frame = true
-        }
-
-        let now_ns = std.sys.Clock.now()
-        if sent_frame {
-            last_keepalive_ns = now_ns
-        } else if now_ns >= last_keepalive_ns && (now_ns - last_keepalive_ns) >= SSE_KEEPALIVE_NS {
-            if !send_str_nb(fd, mut poller, ": keepalive\n\n", flags) {
-                break
+            if add_nosniff {
+                r2 = r2.with_added_header("X-Content-Type-Options", "nosniff")
             }
-            last_keepalive_ns = now_ns
+            for h in move headers {
+                r2 = r2.with_added_header(h.name, h.value)
+            }
+            move r2
         }
+        .Sse { .. } => http.Response.status(500u16),
     }
 }
 
-// ---- Per-connection HTTP/1.1 loop -------------------------------------------
+priv fn make_sse_head() -> http.ResponseHead {
+    let h = http.ResponseHead.sse()
+    let h2 = match (try h.with_header("X-Accel-Buffering", "no")) {
+        .Ok(x) => move x,
+        .Err(_) => http.ResponseHead.sse(),
+    }
+    match (try h2.with_header("Referrer-Policy", "no-referrer")) {
+        .Ok(x) => move x,
+        .Err(_) => http.ResponseHead.sse(),
+    }
+}
 
-priv fn serve_http_connection(
-    move fd: std.os.Fd,
+priv layer LarkExchange(
     config: HttpConfig,
-    router: lark_core.Router,
-    library: view Shared<Mutex<lark_library.Library>>,
-    flags: view Shared<ServerFlags>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
-    defer std.sys.Net.close_quiet(move fd)
+    router_box: Shared<Mutex<lark_core.Router>>,
+    library: Shared<Mutex<lark_library.Library>>,
+    ctrl: http.ServerHandle,
+    streams: Shared<Mutex<Map<u64, SseStreamState>>>,
+): http.Exchange
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
 
-    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
-        return
-    }
-    let poller_res = try std.sys.Poll.open()
-    let .Ok(poller) = poller_res else { return }
-    defer close_poller_quiet(mut poller)
-
-    if (try std.sys.Poll.register_fd(
-        mut poller,
-        fd.borrow(),
-        std.sys.Token { raw: TOKEN_FD },
-        std.sys.Interest.of(.Readable),
-    )) is .Err(_) {
-        return
-    }
-
-    let rx = std.bytes.Bytes.with_capacity(4096u64)
-    let tx = std.bytes.Bytes.with_capacity(4096u64)
-
-    loop {
-        if is_stopping_flags(flags) {
-            break
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let methods: [http.Method; 7] = [
+            http.Method.Get,
+            http.Method.Head,
+            http.Method.Post,
+            http.Method.Put,
+            http.Method.Patch,
+            http.Method.Delete,
+            http.Method.Options,
+        ]
+        let rid: u32 = 1u32
+        for m in methods {
+            b.add(m, "/", rid)?
+            rid += 1u32
+            b.add(m, "/*rest", rid)?
+            rid += 1u32
         }
-        match read_one_http_request(fd, mut poller, mut rx, flags) {
-            .Closed => break
-            .ErrorStatus { status } => {
-                tx.clear()
-                let err_body = std.bytes.of_str(error_json("HTTP ${status}"))
-                write_http_response(
-                    mut tx,
-                    status,
-                    "application/json; charset=utf-8",
-                    [],
-                    err_body.view_of(),
-                    ResponseWriteOptions { keep_alive: false, head_only: false },
-                )
-                let _ = send_all_nb(fd, mut poller, tx, flags)
-                break
-            }
-            .Ready { req, keep_alive, consumed } => {
-                rx.consume(consumed)
-                let is_head = req.method == "HEAD"
-                let resp = dispatch_request(config, router, .Some(library), req)
-                match move resp {
-                    .Sse { companion_id, raw_token } => {
-                        serve_sse_stream(fd, mut poller, router, flags, companion_id, raw_token)
-                        break
-                    }
-                    .Regular { status, content_type, headers, body } => {
-                        tx.clear()
-                        write_http_response(
-                            mut tx,
-                            status,
-                            content_type,
-                            headers.view_of(),
-                            body.view_of(),
-                            ResponseWriteOptions { keep_alive, head_only: is_head },
-                        )
-                        if !send_all_nb(fd, mut poller, tx, flags) {
-                            break
-                        }
-                        if !keep_alive {
-                            break
-                        }
-                    }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let r = Shared.with_mutex(router_box) { mut rb => rb.share() }
+        defer lark_core.Router.release(move r)
+        let lark_req = from_pkg_request(req)
+        let resp = dispatch_request(config, r, .Some(library), lark_req)
+        match move resp {
+            .Sse { companion_id, raw_token } => {
+                let fid = meta.conn_id.raw()
+                let now_ms = std.sys.Clock.now() / 1_000_000u64
+                Shared.with_mutex(streams) { mut m =>
+                    m.insert(fid, SseStreamState {
+                        conn_raw: fid,
+                        companion_id,
+                        raw_token,
+                        sent_init: false,
+                        last_state: "",
+                        last_cap: "",
+                        last_activity_ms: now_ms,
+                    })
+                }
+                http.Outcome.Pull {
+                    head: make_sse_head(),
+                    flight: http.FlightId.new(fid),
                 }
             }
+            other => http.Outcome.Reply(to_pkg_response(move other)),
         }
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let fid = flight.raw()
+        let st_opt = Shared.with_mutex(streams) { mut m => m.remove(fid) }
+        let .Some(st) = move st_opt else {
+            return http.PullStep.Done
+        }
+        let r = Shared.with_mutex(router_box) { mut rb => rb.share() }
+        defer lark_core.Router.release(move r)
+        if ctrl.is_stopping() || r.remote_verify_token(st.raw_token).is_none() {
+            return http.PullStep.Done
+        }
+        let now_ms = std.sys.Clock.now() / 1_000_000u64
+        if !st.sent_init {
+            let init_state = build_remote_snapshot(r, st.companion_id).to_json()
+            let init_cap = r.capture_status(st.companion_id).to_json()
+            out.push_str("retry: 2000\n\n")
+            http.sse_event(mut out, "state", "", init_state)
+            http.sse_event(mut out, "capture", "", init_cap)
+            st.sent_init = true
+            st.last_state = init_state
+            st.last_cap = init_cap
+            st.last_activity_ms = now_ms
+            Shared.with_mutex(streams) { mut m => m.insert(fid, move st) }
+            return http.PullStep.More
+        }
+
+        let wrote = false
+        let next_state = build_remote_snapshot(r, st.companion_id).to_json()
+        if next_state != st.last_state {
+            st.last_state = next_state
+            http.sse_event(mut out, "state", "", st.last_state)
+            wrote = true
+        }
+        let next_cap = r.capture_status(st.companion_id).to_json()
+        if next_cap != st.last_cap {
+            st.last_cap = next_cap
+            http.sse_event(mut out, "capture", "", st.last_cap)
+            wrote = true
+        }
+        if wrote {
+            st.last_activity_ms = now_ms
+            Shared.with_mutex(streams) { mut m => m.insert(fid, move st) }
+            return http.PullStep.More
+        }
+        if now_ms >= st.last_activity_ms && (now_ms - st.last_activity_ms) >= SSE_KEEPALIVE_MS {
+            http.sse_keepalive(mut out)
+            st.last_activity_ms = now_ms
+            Shared.with_mutex(streams) { mut m => m.insert(fid, move st) }
+            return http.PullStep.More
+        }
+        Shared.with_mutex(streams) { mut m => m.insert(fid, move st) }
+        http.PullStep.Wait
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let _ = Shared.with_mutex(streams) { mut m => m.remove(meta.conn_id.raw()) }
+    }
+}
+
+priv layer LarkTicker(ready: Shared<ReadySync>, ctrl: http.ServerHandle): http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        mark_ready_sync(ready)
+        if ctrl.is_stopping() {
+            http.TickAction.Stop
+        } else {
+            http.TickAction.Continue
+        }
+    }
+}
+
+priv fn run_sse_notifier_watcher(
+    move ctrl: http.ServerHandle,
+    move ready: Shared<ReadySync>,
+    move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    defer ctrl.release()
+    defer Shared.release_with(move ready) { move rs => release_ready_sync(move rs) }
+    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
+    Shared.release_mutex_with(move router_slot) { move opt =>
+        if move opt is .Some(r) { lark_core.Router.release(move r) }
+    }
+    let .Some(router) = move router_opt else {
+        mark_ready_sync(ready)
+        return
+    }
+    defer lark_core.Router.release(move router)
+
+    // Signal `wait_ready` as soon as `BoundServer` enters its serving loop.
+    let signaled = false
+    let ver = router.subscribe_version()
+    while !ctrl.is_stopping() && !ctrl.is_done() {
+        if !signaled && ctrl.is_ready() {
+            signaled = true
+            mark_ready_sync(ready)
+        }
+        if router.wait_change(ver, if signaled { SSE_WATCH_SLICE_NS } else { 2_000_000u64 }) is .Some(next_ver) {
+            ver = next_ver
+            ctrl.wake()
+        }
+    }
+    mark_ready_sync(ready)
+}
+
+/// Runs the `pkg/http` `BoundServer` reactor and SSE change-notifier until `shutdown()`.
+pub fn HttpServer.serve(move srv: HttpServer)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
+    let HttpServer { bound, handle, ready, config, router, library } = move srv
+    defer {
+        mark_ready_sync(ready)
+        handle.release()
+        Shared.release_with(move ready) { move rs => release_ready_sync(move rs) }
+        Shared.release_mutex_with(move library) { move lib =>
+            lark_library.Library.close(move lib)
+        }
+        lark_core.Router.release(move router)
+    }
+
+    let streams: Shared<Mutex<Map<u64, SseStreamState>>> = Shared.new_mutex(Map.new())
+    defer Shared.release_mutex(move streams)
+    let router_box: Shared<Mutex<lark_core.Router>> = Shared.new_mutex(router.share())
+    defer Shared.release_mutex_with(move router_box) { move r =>
+        lark_core.Router.release(move r)
+    }
+    let watch_router_slot: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
+    defer Shared.release_mutex_with(move watch_router_slot) { move opt =>
+        if move opt is .Some(r) { lark_core.Router.release(move r) }
+    }
+
+    scope {
+        let t_watch = fork {
+            run_sse_notifier_watcher(handle.share(), ready.share(), watch_router_slot.share())
+        }
+        provide {
+            LarkExchange(config, router_box, library, handle, streams),
+            LarkTicker(ready, handle),
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            let _: Option<()> = try bound.run()
+        }
+        let _ = router.notify()
+        std.tasks.Task.join_ok(move t_watch)
     }
 }

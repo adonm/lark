@@ -64,44 +64,11 @@ jobs:
           blood pkg fetch
       - name: Run offline checks
         # Mirrors ./scripts/check.sh: shell, Blood 12-crate workspace + native
-        # builds, web syntax, Python setup helpers, host C tests with ASan/UBSan,
-        # hygiene, and SVG diagrams.
+        # builds (including pure-Blood /remote UI tests), host C tests with
+        # ASan/UBSan, hygiene, and SVG diagrams.
         env:
           LARK_REQUIRE_BLOOD: '1'
         run: ./scripts/check.sh
-
-  remote-ui:
-    name: Remote UI (Playwright)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '26'
-      - name: Cache Playwright browsers
-        id: pw-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-1.65.1-chromium
-      - name: Install Playwright and Chromium
-        env:
-          CACHE_HIT: ${{ steps.pw-cache.outputs.cache-hit }}
-        run: |
-          npm install --prefix "$RUNNER_TEMP/pw" --no-audit --no-fund playwright@1.65.1
-          if [[ "$CACHE_HIT" == "true" ]]; then
-            "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install-deps chromium
-          else
-            "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
-          fi
-      - name: Run remote UI tests
-        env:
-          LARK_PLAYWRIGHT_MODULE: ${{ runner.temp }}/pw/node_modules/playwright
-          NODE_PATH: ${{ runner.temp }}/pw/node_modules
-        run: node --test web/remote-ui/remote.test.mjs
 
   firmware:
     name: Firmware build

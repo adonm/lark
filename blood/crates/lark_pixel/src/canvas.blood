@@ -919,176 +919,25 @@ pub struct EncodedStrip {
     pub data: Vec<u8>
 }
 
-priv const LZ4_MINMATCH: u64 = 4
-priv const LZ4_LASTLITERALS: u64 = 5
-priv const LZ4_MFLIMIT: u64 = 12
-priv const LZ4_MAX_DISTANCE: u64 = 65535
-priv const LZ4_HASH_LOG: u32 = 14
-priv const LZ4_HASH_SIZE: u64 = 16384
-
-priv fn lz4_hash4(src: [u8], pos: u64) -> u64 {
-    let v: u32 = src[pos].to_u32()
-        | (src[pos + 1].to_u32() << 8)
-        | (src[pos + 2].to_u32() << 16)
-        | (src[pos + 3].to_u32() << 24)
-    (v.wrapping_mul(2654435761u32) >> (32 - LZ4_HASH_LOG)).to_u64()
-}
-
-priv fn lz4_push_len_ext(mut out: Vec<u8>, extra: u64) {
-    let rem = extra
-    while rem >= 255 {
-        out.push(255)
-        rem -= 255
-    }
-    out.push(rem.to_u8())
-}
-
-/// Compress raw bytes using the standard LZ4 block format decoded by ESP32 `LZ4_decompress_safe`.
+/// Compress raw bytes using Blood's `pkg/lz4` block format decoded by ESP32 `LZ4_decompress_safe`.
 pub fn lz4_compress_block(src: [u8]) -> Vec<u8> {
-    let src_len = src.len()
-    if src_len == 0 { return [] }
-    let out: Vec<u8> = Vec.with_capacity(src_len + src_len / 255 + 16)
-    if src_len < LZ4_MFLIMIT {
-        out.push((src_len << 4).to_u8())
-        for i in 0..src_len { out.push(src[i]) }
-        return out
+    if src.is_empty() { return [] }
+    match (try lz4.compress_block(src)) {
+        .Ok(out) => move out
+        .Err(_) => []
     }
-    let table: Vec<i64> = Vec.filled(LZ4_HASH_SIZE, -1i64)
-    let mf_limit = src_len - LZ4_MFLIMIT
-    let match_limit = src_len - LZ4_LASTLITERALS
-    table[lz4_hash4(src, 0)] = 0
-    let anchor: u64 = 0
-    let ip: u64 = 1
-
-    while ip <= mf_limit {
-        let h = lz4_hash4(src, ip)
-        let ref_i = table[h]
-        table[h] = ip.to_i64()
-
-        if ref_i < 0 {
-            ip += 1
-            continue
-        }
-        let ref_u = ref_i.to_u64()
-        if ip - ref_u > LZ4_MAX_DISTANCE
-            || src[ref_u] != src[ip]
-            || src[ref_u + 1] != src[ip + 1]
-            || src[ref_u + 2] != src[ip + 2]
-            || src[ref_u + 3] != src[ip + 3]
-        {
-            ip += 1
-            continue
-        }
-
-        // Extend match backward toward anchor while keeping offset constant.
-        while ip > anchor && ref_u > 0 && src[ip - 1] == src[ref_u - 1] {
-            ip -= 1
-            ref_u -= 1
-        }
-
-        // Emit literal length + literals.
-        let lit_len = ip - anchor
-        let token_pos = out.len()
-        out.push(0)
-        let token: u8 = if lit_len >= 15 {
-            lz4_push_len_ext(mut out, lit_len - 15)
-            0xf0
-        } else {
-            (lit_len << 4).to_u8()
-        }
-        for i in anchor..ip { out.push(src[i]) }
-
-        // Emit 16-bit little-endian match offset.
-        let offset = ip - ref_u
-        out.push((offset & 0xff).to_u8())
-        out.push(((offset >> 8) & 0xff).to_u8())
-
-        // Extend match forward up to match_limit.
-        let match_len = LZ4_MINMATCH
-        while ip + match_len < match_limit && src[ref_u + match_len] == src[ip + match_len] {
-            match_len += 1
-        }
-        let ml_code = match_len - LZ4_MINMATCH
-        if ml_code >= 15 {
-            token |= 0x0f
-            lz4_push_len_ext(mut out, ml_code - 15)
-        } else {
-            token |= ml_code.to_u8()
-        }
-        out[token_pos] = token
-
-        ip += match_len
-        anchor = ip
-        if ip <= mf_limit {
-            table[lz4_hash4(src, ip - 2)] = (ip - 2).to_i64()
-            table[lz4_hash4(src, ip - 1)] = (ip - 1).to_i64()
-        }
-    }
-
-    // Trailing literals (low nibble MUST be 0).
-    let last_lit = src_len - anchor
-    if last_lit >= 15 {
-        out.push(0xf0)
-        lz4_push_len_ext(mut out, last_lit - 15)
-    } else {
-        out.push((last_lit << 4).to_u8())
-    }
-    for i in anchor..src_len { out.push(src[i]) }
-    out
 }
 
-/// Strict standard LZ4 block decompressor mirroring `firmware/main/frame.c`.
+/// Strict standard LZ4 block decompressor backed by Blood's `pkg/lz4` mirroring `firmware/main/frame.c`.
 pub fn lz4_decompress_block(src: [u8], expected_len: u64) -> Vec<u8> fails { PixelError } {
-    if expected_len == 0 && src.len() == 0 { return [] }
+    if expected_len == 0 && src.is_empty() { return [] }
     let dst = Vec.zeroed_u8(expected_len)
-    let ip: u64 = 0
-    let op: u64 = 0
-    let iend = src.len()
-    while ip < iend {
-        let token = src[ip]
-        ip += 1
-        let lit_len: u64 = (token >> 4).to_u64()
-        if lit_len == 15 {
-            loop {
-                if ip >= iend { fail .Lz4Corrupt }
-                let s = src[ip]
-                ip += 1
-                lit_len += s.to_u64()
-                if s != 255 { break }
-            }
-        }
-        if lit_len > iend - ip || lit_len > expected_len - op { fail .Lz4Corrupt }
-        for i in 0..lit_len {
-            dst[op + i] = src[ip + i]
-        }
-        ip += lit_len
-        op += lit_len
-        if ip == iend {
-            if (token & 0x0f) != 0 { fail .Lz4Corrupt }
-            break
-        }
-        if iend - ip < 2 { fail .Lz4Corrupt }
-        let offset: u64 = src[ip].to_u64() | (src[ip + 1].to_u64() << 8)
-        ip += 2
-        if offset == 0 || offset > op { fail .Lz4Corrupt }
-        let match_len: u64 = (token & 0x0f).to_u64() + 4
-        if (token & 0x0f) == 15 {
-            loop {
-                if ip >= iend { fail .Lz4Corrupt }
-                let s = src[ip]
-                ip += 1
-                match_len += s.to_u64()
-                if s != 255 { break }
-            }
-        }
-        if match_len > expected_len - op { fail .Lz4Corrupt }
-        let mpos = op - offset
-        for i in 0..match_len {
-            dst[op + i] = dst[mpos + i]
-        }
-        op += match_len
+    let written = try {
+        lz4.decompress_block_slice_at(src, mut dst.items.slice_mut(0u64, expected_len), 0u64)?
+    } catch {
+        _ => fail .Lz4Corrupt
     }
-    if op != expected_len { fail .Lz4Corrupt }
+    if written != expected_len { fail .Lz4Corrupt }
     dst
 }
 

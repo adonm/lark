@@ -42,7 +42,7 @@ raw=$(grep -rniE \
     --exclude-dir=build --exclude-dir=lark-upgrade \
     --exclude='lint-shims.sh' --exclude='*_gen.ts' \
     --exclude='proto.h' -- \
-    "$shim" scripts web firmware/main firmware/tests agents .github) || rc=$?
+    "$shim" scripts firmware/main firmware/tests agents .github) || rc=$?
 if ((rc > 1)); then
     exit "$rc"
 fi

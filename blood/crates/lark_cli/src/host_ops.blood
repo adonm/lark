@@ -1,0 +1,202 @@
+/// Pure-Blood host setup & hygiene helpers replacing `scripts/setup/*.py` and Python SVG checks:
+/// - `write_env_file`: atomic `lark.env` creation/update using `pkg/config` and `std.sys.Random`.
+/// - `render_systemd_units`: renders `scripts/setup/lark.service` with systemd escaping.
+/// - `check_svg_diagrams`: validates `docs/diagrams/*.svg` using Blood's `pkg/xml`.
+namespace lark_cli
+
+priv const DEFAULT_CHATMAIL_RELAY: str = "nine.testrun.org"
+
+/// Creates or updates `lark.env` atomically, generating a 64-hex `LARK_TOKEN` when creating
+/// a new file and preserving all existing keys while ensuring `LARK_CHATMAIL_RELAY` is set.
+pub fn write_env_file(path: str) -> str needs { std.sys.Fs, std.sys.Random } fails { CliError } {
+    let existing_opt: Option<str> = try {
+        if std.sys.Fs.exists(path)? {
+            .Some(std.sys.Fs.read_text(path)?)
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to read env file $path" },
+        std.Malformed { .. } => fail CliError.Io { msg: "invalid UTF-8 in env file $path" },
+    }
+
+    let base: str = match existing_opt {
+        .Some(text) => text,
+        .None => {
+            let tok_bytes: Vec<u8> = try {
+                std.sys.Random.bytes(32u64)?
+            } catch {
+                std.os.Errno { .. } => fail CliError.Io { msg: "failed to generate random token" },
+            }
+            let tok_hex: str = std.enc.hex_str(tok_bytes.view_of())
+            "LARK_HOST=0.0.0.0\nLARK_PORT=8765\nLARK_DEVICE_PORT=8766\nLARK_TOKEN=${tok_hex}\n"
+        }
+    }
+
+    let entries = (try config.dotenv.parse(base, "lark.env")).ok() ?? []
+    let has_relay = entries.any { e => e.key == "LARK_CHATMAIL_RELAY" }
+
+    let out: str = base.clone()
+    if !out.is_empty() && !out.ends_with("\n") {
+        out.push("\n")
+    }
+    if !has_relay {
+        out.push("LARK_CHATMAIL_RELAY=${DEFAULT_CHATMAIL_RELAY}\n")
+    }
+
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { .. } => fail CliError.Io { msg: "unable to create directory $parent" },
+        }
+    }
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to write env file $path" },
+    }
+    out
+}
+
+/// Escapes a value for systemd unit directives (`\`, `"`, `%`, `\n`, `\r`, `\t`).
+pub fn escape_systemd_value(value: str) -> str {
+    let out: str = ""
+    let bs: [u8] = value
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b == '\\' {
+            out.push("\\\\")
+        } else if b == '"' {
+            out.push("\\\"")
+        } else if b == '%' {
+            out.push("%%")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else {
+            let chunk: [u8; 1] = [b]
+            out.push(std.text.from_utf8_lossy(chunk))
+        }
+    }
+    out
+}
+
+/// Renders `scripts/setup/lark.service` into `units_dir/lark.service` with escaped paths.
+pub fn render_systemd_unit(
+    repo: str,
+    data_home: str,
+    larkd_bin: str,
+    units_dir: str,
+    env_file: str,
+) -> str needs { std.sys.Fs } fails { CliError } {
+    let tmpl_path: str = std.path.join(std.path.join(std.path.join(repo, "scripts"), "setup"), "lark.service")
+    let tmpl: str = try {
+        std.sys.Fs.read_text(tmpl_path)?
+    } catch {
+        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to read unit template $tmpl_path" },
+        std.Malformed { .. } => fail CliError.Io { msg: "invalid UTF-8 in unit template $tmpl_path" },
+    }
+    let rendered: str = tmpl
+        .replace("@REPO_DIR@", escape_systemd_value(repo))
+        .replace("@DATA_HOME@", escape_systemd_value(data_home))
+        .replace("@LARKD_BIN@", escape_systemd_value(larkd_bin))
+        .replace("@ENV_FILE@", escape_systemd_value(env_file))
+
+    try {
+        std.sys.Fs.make_dir_all(units_dir)?
+        let dest: str = std.path.join(units_dir, "lark.service")
+        std.sys.Fs.write_atomic(dest, std.bytes.of_str(rendered).view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to write unit into $units_dir" },
+    }
+    rendered
+}
+
+/// Validates one SVG document's XML structure, accessibility tags (`<title>`, `<desc>`),
+/// and safety rules (no `<script>`, `<foreignObject>`, `on*` handlers, or external `href`).
+pub fn validate_svg_bytes(path: str, data: [u8]) fails { CliError } {
+    let sc = xml.Scanner.new()
+    sc.push(data)
+    sc.finish()
+
+    let has_title = false
+    let has_desc = false
+    let saw_root = false
+
+    loop {
+        let step = try {
+            sc.next()?
+        } catch {
+            err => fail CliError.Io { msg: "$path: XML error: ${std.text.show(err)}" },
+        }
+        match step {
+            .NeedMore | .Eof => break,
+            .Token { token } => {
+                if token.kind == .StartTag || token.kind == .EmptyTag {
+                    saw_root = true
+                    let buf = sc.buffer()
+                    let tag = std.text.from_utf8_lossy(token.local(buf))
+                    if tag == "title" { has_title = true }
+                    if tag == "desc" { has_desc = true }
+                    if tag == "script" || tag == "foreignObject" {
+                        fail CliError.Io { msg: "$path: forbidden <$tag>" }
+                    }
+                    let attrs = token.attrs(buf)
+                    loop {
+                        let .Some(attr) = attrs.next(buf) else { break }
+                        let name = std.text.lower(std.text.from_utf8_lossy(attr.local(buf)))
+                        if name.starts_with("on") {
+                            fail CliError.Io { msg: "$path: forbidden event handler $name" }
+                        }
+                        if name == "href" {
+                            let val = attr.value(buf)
+                            if !val.starts_with("#") && !val.starts_with("data:") {
+                                fail CliError.Io { msg: "$path: external href" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !saw_root {
+        fail CliError.Io { msg: "$path: empty SVG document" }
+    }
+    if !has_title || !has_desc {
+        fail CliError.Io { msg: "$path: missing <title> or <desc>" }
+    }
+}
+
+/// Validates every `*.svg` file inside `dir`, returning the number of checked diagrams.
+pub fn check_svg_diagrams(dir: str) -> u64 needs { std.sys.Fs } fails { CliError } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to list diagrams directory $dir" },
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".svg") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    if names.is_empty() {
+        fail CliError.Io { msg: "no $dir/*.svg files" }
+    }
+    for name in names {
+        let full = std.path.join(dir, name)
+        let bytes = try {
+            std.sys.Fs.read(full)?
+        } catch {
+            std.sys.IoError { .. } => fail CliError.Io { msg: "unable to read $full" },
+        }
+        validate_svg_bytes(full, bytes.view_of())?
+    }
+    names.len()
+}
