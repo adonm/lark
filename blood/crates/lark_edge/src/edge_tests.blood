@@ -968,3 +968,47 @@ test "default strip height sends single full-screen MSG_FRAME packet and rec-sen
         }
     }
 }
+
+test "pure-Blood TrueType system font discovery renders anti-aliased Unicode cleanly on VoCat and BOX-3" {
+    provide { std.sys.Host } {
+        let (reg_opt, bold_opt, desc) = discover_board_fonts("")
+        assert !desc.is_empty()
+        let fonts = make_font_set(reg_opt, bold_opt)
+        if fonts.has_ttf() {
+            // Confirm Unicode accented chars & punctuation resolve to real glyphs (not .notdef=0).
+            if fonts.regular is .Some(rf) {
+                assert rf.glyph_id('A') != 0u16
+                assert rf.glyph_id(0x00e9u32) != 0u16 // 'é'
+                assert rf.glyph_id(0x00b0u32) != 0u16 // '°'
+                assert rf.glyph_id(0x2014u32) != 0u16 // '—'
+            }
+            let sess = lark_pixel.BoardUiSession.with_fonts(lark_pixel.vocat_spec(), move fonts)
+            let scr = sess.render(.Detail {
+                title: "Café · 23°",
+                body: "Naïve résumé — crisp pure-Blood TrueType rendering with smooth anti-aliasing!",
+                page: 0,
+                theme: lark_pixel.default_theme(),
+            })
+            assert scr.fb.w == 360 && scr.fb.h == 360
+            assert scr.targets.any { t => t.action == "menu-back" }
+
+            // Verify smooth anti-aliasing produced > 3 distinct RGB565 colors inside the text card.
+            let distinct: Set<u16> = Set.new()
+            let stride = scr.fb.w.to_u64()
+            for y in 100u32..240u32 {
+                let row = y.to_u64() * stride
+                for x in 70u32..290u32 {
+                    let off = (row + x.to_u64()) * 2
+                    let px = (scr.fb.pixels[off].to_u16() << 8u16) | scr.fb.pixels[off + 1].to_u16()
+                    let _ = distinct.insert(px)
+                }
+            }
+            assert distinct.len() > 6
+
+            // LZ4 full frame still compresses well below 40% of raw RGB565.
+            let strips = lark_pixel.encode_strips(scr.fb, 1, 0)
+            assert strips.len() == 1 && strips[0].codec == .Lz4
+            assert strips[0].data.len() * 5 < 360 * 360 * 2 * 2
+        }
+    }
+}

@@ -299,6 +299,7 @@ priv fn prepare_nav(mut actions: Vec<BoardActionEntry>, page: u32, total_pages: 
 priv fn prepare_screen(
     spec: DisplaySpec,
     art_scale: u32,
+    fonts: BoardFontSet,
     screen: BoardScreen,
     mut bank: BoardImageBank,
     mut actions: Vec<BoardActionEntry>,
@@ -477,6 +478,7 @@ priv fn prepare_screen(
             prepare_screen(
                 spec,
                 art_scale,
+                fonts,
                 BoardScreen.Menu { title: "Voice", items: move items, page: page_in, theme: theme.clone(), active_id: active_id.clone() },
                 mut bank,
                 mut actions,
@@ -540,15 +542,30 @@ priv fn prepare_screen(
                 32u32
             }
             let pad: u32 = 8
-            let line_h = FONT_LINE_HEIGHT * spec.body_scale
-            let lines_per_page: u64 = if panel_h > pad * 2 {
-                let cnt = ((panel_h - pad * 2) / line_h).to_u64()
-                if cnt == 0 { 1 } else { cnt }
-            } else {
-                1
-            }
             let max_w = if spec.safe_w > pad * 2 { spec.safe_w - pad * 2 } else { 16 }
-            let all_lines = wrap_text(body, max_w, spec.body_scale, 200)
+            let body_pt = dogica_pt_for_scale(spec.body_scale)
+            let (all_lines, lines_per_page): (Vec<str>, u64) = match fonts.regular {
+                .Some(f) => {
+                    let (_, _, lh, _) = f.vmetrics(body_pt)
+                    let cnt: u64 = if panel_h > pad * 2 && lh > 0.5 {
+                        let c = ((panel_h - pad * 2).to_f32() / lh).to_u64()
+                        if c == 0 { 1 } else { c }
+                    } else {
+                        1
+                    }
+                    (f.wrap_str(body, max_w.to_f32(), body_pt, 200), cnt)
+                }
+                .None => {
+                    let line_h = FONT_LINE_HEIGHT * spec.body_scale
+                    let cnt: u64 = if panel_h > pad * 2 {
+                        let c = ((panel_h - pad * 2) / line_h).to_u64()
+                        if c == 0 { 1 } else { c }
+                    } else {
+                        1
+                    }
+                    (wrap_text(body, max_w, spec.body_scale, 200), cnt)
+                }
+            }
             let total_pages: u32 = if all_lines.is_empty() {
                 1
             } else {
@@ -1338,17 +1355,23 @@ priv fn on_board_msg(mut m: BoardDrawModel, move msg: BoardMsg, move cmds: ui.Cm
 // ---- Live per-terminal headless pkg/ui session -----------------------------
 
 /// Stateful headless `pkg/ui` board UI session owning a `ui.Scene<BoardMsg>`, `BoardBackend`,
-/// image bank, and declarative action table. One instance runs per connected ESP32-S3 board.
+/// image bank, pure-Blood `BoardFontSet`, and declarative action table. One instance runs per connected ESP32-S3 board.
 pub struct BoardUiSession {
     pub spec: DisplaySpec
     scene: ui.Scene<BoardMsg>
     backend: BoardBackend
     images: BoardImageBank
+    fonts: BoardFontSet
     model: BoardDrawModel
 }
 
-/// Creates a new headless `pkg/ui` session sized to `spec`.
+/// Creates a new headless `pkg/ui` session sized to `spec` with built-in Dogica bitmap fallback.
 pub fn BoardUiSession.new(spec: DisplaySpec) -> BoardUiSession {
+    BoardUiSession.with_fonts(spec, BoardFontSet.bitmap_only())
+}
+
+/// Creates a new headless `pkg/ui` session sized to `spec` using a loaded pure-Blood `BoardFontSet`.
+pub fn BoardUiSession.with_fonts(spec: DisplaySpec, move fonts: BoardFontSet) -> BoardUiSession {
     let scene = ui.Scene.open<BoardMsg>(128, spec.w.to_f32(), spec.h.to_f32())
     scene.prefer(.Instant)
     let art_scale = board_art_scale(spec)
@@ -1357,6 +1380,7 @@ pub fn BoardUiSession.new(spec: DisplaySpec) -> BoardUiSession {
         scene: move scene,
         backend: BoardBackend.new(),
         images: BoardImageBank.new(),
+        fonts: move fonts,
         model: BoardDrawModel {
             spec,
             art_scale,
@@ -1405,12 +1429,12 @@ pub fn BoardUiSession.hits(s: BoardUiSession) -> Vec<HitTarget> {
 
 /// Renders `screen` through `pkg/ui`'s layout + encode pipeline and software-rasterizes to RGB565-BE.
 pub fn BoardUiSession.render(mut s: BoardUiSession, screen: BoardScreen) -> RenderedScreen {
-    let prepared = prepare_screen(s.spec, s.model.art_scale, screen, mut s.images, mut s.model.actions)
+    let prepared = prepare_screen(s.spec, s.model.art_scale, s.fonts, screen, mut s.images, mut s.model.actions)
     s.model.screen = move prepared
     s.model.last_clicked = .None
     s.scene.invalidate()
-    let _ = s.scene.step_with(s.model, mut s.backend, DogicaText {}, draw_board_model)
-    let fb = rasterize_frame(s.backend.fb, s.backend.text_bytes, s.images, s.spec.w, s.spec.h)
+    let _ = s.scene.step_with(s.model, mut s.backend, s.fonts, draw_board_model)
+    let fb = rasterize_frame(s.backend.fb, s.backend.text_bytes, s.images, mut s.fonts, s.spec.w, s.spec.h)
     let targets = s.hits()
     RenderedScreen { fb: move fb, targets: move targets }
 }

@@ -74,6 +74,7 @@ steps {
     check = "bash -c 'source scripts/lib/phases.sh && phase_c_host'"
   }
   ["proto"] {
+    depends = List("blood_check")
     glob = List(
       "blood/crates/lark_proto/**/*.blood",
       "firmware/main/proto.h",

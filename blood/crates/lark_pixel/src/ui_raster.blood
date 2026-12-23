@@ -62,7 +62,7 @@ priv fn slice_utf8(bytes: Vec<u8>, at: u32, len: u32) -> str {
 
 /// Zero-allocation UTF-8 scalar decoder over `bytes[pos..end]`, returning `(codepoint, next_pos)`.
 @budget(max_heap_allocs: 0)
-priv fn next_utf8_cp(bytes: Vec<u8>, pos: u64, end: u64) -> (u32, u64) {
+fn next_utf8_cp(bytes: Vec<u8>, pos: u64, end: u64) -> (u32, u64) {
     let b0 = bytes[pos].to_u32()
     if b0 < 0x80u32 {
         return (b0, pos + 1u64)
@@ -718,7 +718,133 @@ priv fn run_band_and_clip(run: ui.engine.TextRun, clips: [ui.engine.ClipRect], w
     (0u32, resolve_inline_clip(run.clip, w, h))
 }
 
-priv fn rasterize_text_run(mut fb: Framebuffer, run: ui.engine.TextRun, text_bytes: Vec<u8>, clips: [ui.engine.ClipRect]) {
+priv fn blit_raster_glyph_clipped(
+    mut fb: Framebuffer,
+    pen_x: i32,
+    baseline_y: i32,
+    glyph: RasterGlyph,
+    col: Color,
+    clip: PixClip,
+) {
+    if glyph.w == 0 || glyph.h == 0 || col.a == 0 { return }
+    let gx0 = pen_x + glyph.offset_x
+    let gy0 = baseline_y + glyph.offset_y
+    let gx1 = gx0 + glyph.w.to_i32()
+    let gy1 = gy0 + glyph.h.to_i32()
+    let rx0 = if gx0 > clip.x0 { gx0 } else { clip.x0 }
+    let ry0 = if gy0 > clip.y0 { gy0 } else { clip.y0 }
+    let rx1 = if gx1 < clip.x1 { gx1 } else { clip.x1 }
+    let ry1 = if gy1 < clip.y1 { gy1 } else { clip.y1 }
+    if rx0 >= rx1 || ry0 >= ry1 { return }
+
+    let gw = glyph.w.to_u64()
+    let base_a = col.a.to_u32()
+    for py in ry0..ry1 {
+        let srow = (py - gy0).to_u64() * gw
+        for px in rx0..rx1 {
+            let cov = glyph.alpha[srow + (px - gx0).to_u64()].to_u32()
+            if cov == 0u32 { continue }
+            let eff_a = if base_a == 255u32 { cov } else { (cov * base_a + 127u32) / 255u32 }
+            if eff_a == 0u32 { continue }
+            fb.blend_pixel(px.to_u32(), py.to_u32(), Color.rgba(col.r, col.g, col.b, eff_a.to_u8()))
+        }
+    }
+}
+
+priv fn draw_ttf_line_clipped(
+    mut fb: Framebuffer,
+    mut fonts: BoardFontSet,
+    slot: u8,
+    f: TtfFont,
+    x: f32,
+    baseline_y: i32,
+    text: str,
+    px_size: f32,
+    col: Color,
+    clip: PixClip,
+) {
+    if text.is_empty() || col.a == 0 { return }
+    let sc = f.scale_for_px(px_size)
+    let pen_x = x
+    let prev_gid: u16 = 0u16
+    let has_prev = false
+    for cp in text.chars() {
+        let gid = f.glyph_id(cp)
+        if has_prev {
+            let k = f.kern_advance(prev_gid, gid)
+            if k != 0i16 { pen_x += k.to_f32() * sc }
+        }
+        let glyph = fonts.get_or_rasterize(slot, px_size, gid)
+        if glyph.w > 0 && glyph.h > 0 {
+            blit_raster_glyph_clipped(mut fb, ui.snapped_edge(pen_x).to_i32(), baseline_y, glyph, col, clip)
+        }
+        let (adv, _) = f.hmetrics(gid)
+        pen_x += adv.to_f32() * sc
+        prev_gid = gid
+        has_prev = true
+    }
+}
+
+priv fn rasterize_text_run_ttf(
+    mut fb: Framebuffer,
+    mut fonts: BoardFontSet,
+    slot: u8,
+    f: TtfFont,
+    txt: str,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    px_size: f32,
+    align: u8,
+    col: Color,
+    clip: PixClip,
+) {
+    let (asc, _, line_h, cap_h) = f.vmetrics(px_size)
+    let rw_f = rw.to_f32()
+    let rh_f = rh.to_f32()
+    let has_nl = txt.contains("\n")
+    let tw = f.measure_str(txt, px_size)
+
+    if !has_nl && (tw <= rw_f || rh_f < line_h * 1.8) {
+        let draw_s = if tw > rw_f { f.truncate_str(txt, rw_f, px_size) } else { txt }
+        let dw = f.measure_str(draw_s, px_size)
+        let dx: f32 = match align {
+            1u8 => rx.to_f32() + (if rw_f > dw { (rw_f - dw) * 0.5 } else { 0.0 })
+            2u8 => rx.to_f32() + (if rw_f > dw { rw_f - dw } else { 0.0 })
+            _ => rx.to_f32()
+        }
+        // Optical cap-height vertical centering inside single-line boxes & buttons.
+        let base_y = ui.snapped_edge(ry.to_f32() + (rh_f + cap_h) * 0.5).to_i32()
+        draw_ttf_line_clipped(mut fb, mut fonts, slot, f, dx, base_y, draw_s, px_size, col, clip)
+    } else {
+        let max_lines: u64 = if line_h > 0.5 && rh_f >= line_h {
+            (rh_f / line_h).to_u64()
+        } else {
+            1u64
+        }
+        let lines = f.wrap_str(txt, rw_f, px_size, if max_lines == 0 { 1u64 } else { max_lines })
+        for i in 0u64..lines.len() {
+            let ln = lines[i]
+            let dw = f.measure_str(ln, px_size)
+            let dx: f32 = match align {
+                1u8 => rx.to_f32() + (if rw_f > dw { (rw_f - dw) * 0.5 } else { 0.0 })
+                2u8 => rx.to_f32() + (if rw_f > dw { rw_f - dw } else { 0.0 })
+                _ => rx.to_f32()
+            }
+            let base_y = ui.snapped_edge(ry.to_f32() + asc + i.to_f32() * line_h).to_i32()
+            draw_ttf_line_clipped(mut fb, mut fonts, slot, f, dx, base_y, ln, px_size, col, clip)
+        }
+    }
+}
+
+priv fn rasterize_text_run(
+    mut fb: Framebuffer,
+    run: ui.engine.TextRun,
+    text_bytes: Vec<u8>,
+    clips: [ui.engine.ClipRect],
+    mut fonts: BoardFontSet,
+) {
     let col = Color.rgba(run.rgba[0u64], run.rgba[1u64], run.rgba[2u64], run.rgba[3u64])
     if col.a == 0 || run.byte_len == 0u32 { return }
     let (_, clip) = run_band_and_clip(run, clips, fb.w, fb.h)
@@ -735,9 +861,33 @@ priv fn rasterize_text_run(mut fb: Framebuffer, run: ui.engine.TextRun, text_byt
     let rh = ui.snapped_edge(r[3u64]).to_i32()
     if rw <= 0 || rh <= 0 { return }
 
+    let align = run.align & 3u8
+    let px_size = run.size_milli.to_f32() / 16.0
+
+    // Prefer loaded pure-Blood TrueType face when available; fall back cleanly to Dogica bitmap.
+    if fonts.select_face_slot(run.face) is .Some(slot) {
+        let face_opt: Option<TtfFont> = match slot {
+            1u8 => match fonts.bold {
+                .Some(f) => .Some(f.clone())
+                .None => .None
+            }
+            2u8 => match fonts.mono {
+                .Some(f) => .Some(f.clone())
+                .None => .None
+            }
+            _ => match fonts.regular {
+                .Some(f) => .Some(f.clone())
+                .None => .None
+            }
+        }
+        if face_opt is .Some(ttf_f) {
+            rasterize_text_run_ttf(mut fb, mut fonts, slot, ttf_f, txt, rx, ry, rw, rh, px_size, align, col, clip)
+            return
+        }
+    }
+
     let scale = dogica_scale_from_milli(run.size_milli)
     let bold = run.face == ui.FACE_BOLD
-    let align = run.align & 3u8
     let ascent = (FONT_ASCENT * scale).to_i32()
     let line_h = (FONT_LINE_HEIGHT * scale).to_i32()
 
@@ -772,11 +922,12 @@ priv fn rasterize_text_run(mut fb: Framebuffer, run: ui.engine.TextRun, text_byt
 
 /// Rasterizes `pkg/ui`'s encoded `FrameBuffers` directly into a big-endian RGB565 `Framebuffer`,
 /// honoring base/overlay layers, ascending 8-bit draw bands, clip rects, pixel-art borders,
-/// nearest-neighbor RGBA images, vector strokes/triangles, and Dogica bitmap text runs.
+/// nearest-neighbor RGBA images, vector strokes/triangles, and pure-Blood TrueType / Dogica text runs.
 pub fn rasterize_frame(
     fb_ui: ui.engine.FrameBuffers,
     text_bytes: Vec<u8>,
     bank: BoardImageBank,
+    mut fonts: BoardFontSet,
     w: u32,
     h: u32,
 ) -> Framebuffer {
@@ -845,7 +996,7 @@ pub fn rasterize_frame(
                 let ov = (r.align & 128u8) != 0u8
                 let (b, _) = run_band_and_clip(r, clips, w, h)
                 if ov == want_ov && b == band {
-                    rasterize_text_run(mut out, r, text_bytes, clips)
+                    rasterize_text_run(mut out, r, text_bytes, clips, mut fonts)
                 }
             }
         }

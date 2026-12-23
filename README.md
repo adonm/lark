@@ -53,8 +53,10 @@ Speech runs completely locally on the host:
 Optional overrides: `LARK_HEX_BIN`, `LARK_STT_MODEL` (`parakeet_unified_en`),
 `LARK_STT_LANG` (`en`), `LARK_PHONON_BIN`, `LARK_PHONON_URL`,
 `LARK_PHONON_QUANT` (`q8_0`), `LARK_TTS_MODEL`, `LARK_TTS_LANG` (`en`),
-`LARK_ORT_LIB`. `LARK_REPO_DIR` locates the agent prompt and remote assets when
-the checkout moves; `lark.service` sets it.
+`LARK_ORT_LIB`, `LARK_FONT_REGULAR`, `LARK_FONT_BOLD` (pure-Blood TrueType
+`.ttf` font paths; set `dogica` for the built-in 8×8 bitmap fallback).
+`LARK_REPO_DIR` locates the agent prompt and remote assets when the checkout
+moves; `lark.service` sets it.
 
 Rebuild and restart from the checkout with:
 

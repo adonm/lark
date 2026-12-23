@@ -368,6 +368,15 @@ pub fn Framebuffer.to_image(fb: Framebuffer) -> image.Image {
     image.Image { w: fb.w, h: fb.h, pixels: fb.to_rgba() }
 }
 
+/// Encode `fb` directly to PNG bytes (useful for diagnostics and visual inspection).
+pub fn fb_to_png(fb: Framebuffer) -> Vec<u8> fails { PixelError } {
+    try {
+        image.png_encode(fb.to_image())?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail PixelError.ImageEncodeFailed
+    }
+}
+
 /// Fill the entire framebuffer with `color` (alpha 0 is a no-op).
 pub fn Framebuffer.fill(mut fb: Framebuffer, color: Color) {
     if color.a == 0 { return }

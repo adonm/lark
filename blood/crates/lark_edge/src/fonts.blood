@@ -1,0 +1,127 @@
+/// Pure-Blood TrueType (`.ttf`) system/user font loader for ESP32-S3 board UIs.
+namespace lark_edge
+
+priv fn try_read_ttf(path: str) -> Option<lark_pixel.TtfFont> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let bytes = match (try std.sys.Fs.read(path)) {
+        .Ok(b) => move b
+        .Err(_) => return .None
+    }
+    match (try lark_pixel.TtfFont.parse(move bytes)) {
+        .Ok(font) => .Some(move font)
+        .Err(_) => .None
+    }
+}
+
+priv fn env_nonempty(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v.trim()
+        .None => ""
+    }
+}
+
+priv fn basename_of(path: str) -> str {
+    match (try std.path.file_name(path)) {
+        .Ok(n) if !n.is_empty() => n
+        _ => path.clone()
+    }
+}
+
+/// Discovers and parses Regular + Bold TrueType (`.ttf`) faces for board rendering.
+/// Priority:
+/// 1. `LARK_FONT_REGULAR` / `LARK_FONT_BOLD` env vars (`"dogica"` or `"bitmap"` forces built-in 8x8 bitmap).
+/// 2. `<data_dir>/fonts/regular.ttf` + `<data_dir>/fonts/bold.ttf` user drop-in fonts.
+/// 3. System humanist sans TrueType fonts (`Lato`, `Noto Sans`, `Liberation Sans`, `DejaVu Sans`, `Droid Sans`).
+pub fn discover_board_fonts(data_dir: str) -> (Option<lark_pixel.TtfFont>, Option<lark_pixel.TtfFont>, str)
+    needs { std.sys.Fs, std.sys.Env } {
+    let env_reg = env_nonempty("LARK_FONT_REGULAR")
+    if env_reg == "dogica" || env_reg == "bitmap" {
+        return (.None, .None, "Dogica 8x8 bitmap (env override)")
+    }
+    let env_bold = env_nonempty("LARK_FONT_BOLD")
+
+    let reg_candidates: Vec<str> = []
+    let bold_candidates: Vec<str> = []
+
+    if !env_reg.is_empty() {
+        reg_candidates.push(env_reg.clone())
+    }
+    if !env_bold.is_empty() {
+        bold_candidates.push(env_bold.clone())
+    }
+    if !data_dir.is_empty() {
+        reg_candidates.push("${data_dir}/fonts/regular.ttf")
+        bold_candidates.push("${data_dir}/fonts/bold.ttf")
+    }
+
+    // Humanist / clean sans system TrueType pairs (Fedora/Bazzite, Ubuntu/Debian, Arch).
+    let sys_reg = [
+        "/usr/share/fonts/lato-fonts/Lato-Regular.ttf",
+        "/usr/share/fonts/truetype/lato/Lato-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/google-droid-sans-fonts/DroidSans.ttf",
+    ]
+    let sys_bold = [
+        "/usr/share/fonts/lato-fonts/Lato-Bold.ttf",
+        "/usr/share/fonts/truetype/lato/Lato-Bold.ttf",
+        "/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/google-droid-sans-fonts/DroidSans-Bold.ttf",
+    ]
+    for p in sys_reg { reg_candidates.push(p.clone()) }
+    for p in sys_bold { bold_candidates.push(p.clone()) }
+
+    let reg_font: Option<lark_pixel.TtfFont> = .None
+    let reg_name: str = ""
+    for p in reg_candidates {
+        if try_read_ttf(p) is .Some(f) {
+            reg_font = .Some(move f)
+            reg_name = basename_of(p)
+            break
+        }
+    }
+
+    let bold_font: Option<lark_pixel.TtfFont> = .None
+    let bold_name: str = ""
+    for p in bold_candidates {
+        if try_read_ttf(p) is .Some(f) {
+            bold_font = .Some(move f)
+            bold_name = basename_of(p)
+            break
+        }
+    }
+
+    let desc: str = match (reg_font is .Some(_), bold_font is .Some(_)) {
+        (true, true) => "${reg_name} + ${bold_name} (pure-Blood TrueType)"
+        (true, false) => "${reg_name} (pure-Blood TrueType)"
+        (false, true) => "${bold_name} (pure-Blood TrueType)"
+        (false, false) => "Dogica 8x8 bitmap fallback"
+    }
+    (move reg_font, move bold_font, desc)
+}
+
+/// Builds a fresh `BoardFontSet` from cached parsed faces stored in `ServerRegistry`.
+pub fn make_font_set(
+    reg: Option<lark_pixel.TtfFont>,
+    bold: Option<lark_pixel.TtfFont>,
+) -> lark_pixel.BoardFontSet {
+    match reg {
+        .Some(rf) => lark_pixel.BoardFontSet.from_ttf(rf.clone(), match bold {
+            .Some(bf) => .Some(bf.clone())
+            .None => .None
+        })
+        .None => match bold {
+            .Some(bf) => lark_pixel.BoardFontSet.from_ttf(bf.clone(), .None)
+            .None => lark_pixel.BoardFontSet.bitmap_only()
+        }
+    }
+}

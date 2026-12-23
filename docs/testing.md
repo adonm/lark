@@ -9,7 +9,7 @@ every push.
 The Blood workspace suite includes:
 - `lark_proto` — wire protocol v2 golden fixtures and `pkg/verify` property tests matching `firmware/tests/testdata/proto_fixtures.h`.
 - `lark_dsp` — Blackman-sinc resampler, room floor, speech chunking, synth, and voices.
-- `lark_pixel` — Dogica bitmap font, ISO/IEC 18004 QR golden vectors, LZ4 block compression, portrait sheet normalizer, headless `pkg/ui` layout contracts on VoCat (`360×360` round) and BOX-3 (`320×240` rect), and `Scene.input_with` touch routing.
+- `lark_pixel` — pure-Blood TrueType (`.ttf`) parser/anti-aliased rasterizer + Dogica bitmap fallback, ISO/IEC 18004 QR golden vectors, LZ4 block compression, portrait sheet normalizer, headless `pkg/ui` layout contracts on VoCat (`360×360` round) and BOX-3 (`320×240` rect), and `Scene.input_with` touch routing.
 - `lark_db` & `lark_library` — `pkg/bsqlite` WAL database, stateful `pkg/verify` memory/versioning simulation, and FTS5 library tests.
 - `lark_onnx`, `lark_edge`, `lark_llm`, `lark_core`, `lark_http`, `lark_daemon`, `lark_cli` — Whisper mel parity, real TCP v2 terminal server, SSE LLM streaming, router voice/intercom/UI/timer state machines, HTTP/SSE server, and full end-to-end daemon tests.
 

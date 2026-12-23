@@ -242,6 +242,8 @@ priv struct ServerRegistry {
     pub tts_status: ModelStatus
     pub silero_status: ModelStatus
     pub smart_turn_status: ModelStatus
+    pub font_regular: Option<lark_pixel.TtfFont>
+    pub font_bold: Option<lark_pixel.TtfFont>
 }
 
 priv fn new_server_registry(cfg: EdgeConfig) -> ServerRegistry {
@@ -289,6 +291,8 @@ priv fn new_server_registry(cfg: EdgeConfig) -> ServerRegistry {
         tts_status: tts_state,
         silero_status: onnx_state.clone(),
         smart_turn_status: onnx_state,
+        font_regular: .None,
+        font_bold: .None,
     }
 }
 
@@ -408,7 +412,10 @@ priv fn registry_render_screen(
         )
         let sess = match std.mem.replace(mut st.ui_session, .None) {
             .Some(s) => s
-            .None => lark_pixel.BoardUiSession.new(spec)
+            .None => lark_pixel.BoardUiSession.with_fonts(
+                spec,
+                make_font_set(r.font_regular, r.font_bold),
+            )
         }
         let rendered = sess.render(screen_spec_to_board(screen))
         st.ui_session = .Some(move sess)

@@ -1,0 +1,1243 @@
+/// Pure-Blood TrueType (`.ttf`) font parser, zero-allocation `pkg/ui` metrics,
+/// and analytical anti-aliased scanline coverage rasterizer.
+/// Supports `head`, `hhea`, `maxp`, `OS/2`, `hmtx`, `loca` (short/long), `glyf`
+/// (simple & compound glyphs with quadratic Bézier outlines), `cmap` (Format 4 & 12),
+/// and `kern` (Format 0) with zero C/FFI dependencies.
+namespace lark_pixel
+
+// ---- Big-endian readers (zero-alloc) ---------------------------------------
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn be_u16(b: [u8], off: u64) -> u16 {
+    if off + 2 > b.len() { return 0u16 }
+    (b[off].to_u16() << 8u16) | b[off + 1].to_u16()
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn be_i16(b: [u8], off: u64) -> i16 {
+    let v = be_u16(b, off).to_i32()
+    if v >= 32768 { (v - 65536).to_i16() } else { v.to_i16() }
+}
+
+@inline(always)
+@budget(max_heap_allocs: 0)
+priv fn be_u32(b: [u8], off: u64) -> u32 {
+    if off + 4 > b.len() { return 0u32 }
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1].to_u32() << 16u32)
+        | (b[off + 2].to_u32() << 8u32)
+        | b[off + 3].to_u32()
+}
+
+priv fn tag4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32()
+}
+
+// ---- Parsed TrueType face --------------------------------------------------
+
+/// Parsed TrueType font holding its owned `.ttf` byte buffer and pre-indexed table offsets.
+pub struct TtfFont {
+    pub data: Vec<u8>
+    pub units_per_em: u16
+    pub ascent: i16
+    pub descent: i16
+    pub line_gap: i16
+    pub cap_height: i16
+    pub num_glyphs: u16
+    pub num_hmetrics: u16
+    pub loca_format: i16
+    pub loca_off: u64
+    pub loca_len: u64
+    pub glyf_off: u64
+    pub glyf_len: u64
+    pub hmtx_off: u64
+    pub hmtx_len: u64
+    pub cmap_sub_off: u64
+    pub cmap_format: u16
+    pub kern_sub_off: u64
+    pub kern_npairs: u16
+}
+
+/// Parses an in-memory TrueType `.ttf` binary into a validated `TtfFont`.
+pub fn TtfFont.parse(move data: Vec<u8>) -> TtfFont fails { PixelError } {
+    let b = data.view_of()
+    if b.len() < 12 { fail .InvalidGeometry }
+    let sfnt = be_u32(b, 0)
+    // Accept standard TrueType (0x00010000) and Apple 'true' (0x74727565).
+    if sfnt != 0x00010000u32 && sfnt != 0x74727565u32 {
+        fail .InvalidGeometry
+    }
+    let ntables = be_u16(b, 4).to_u64()
+    if 12 + ntables * 16 > b.len() { fail .InvalidGeometry }
+
+    let t_head = tag4('h', 'e', 'a', 'd')
+    let t_hhea = tag4('h', 'h', 'e', 'a')
+    let t_maxp = tag4('m', 'a', 'x', 'p')
+    let t_hmtx = tag4('h', 'm', 't', 'x')
+    let t_loca = tag4('l', 'o', 'c', 'a')
+    let t_glyf = tag4('g', 'l', 'y', 'f')
+    let t_cmap = tag4('c', 'm', 'a', 'p')
+    let t_os2 = tag4('O', 'S', '/', '2')
+    let t_kern = tag4('k', 'e', 'r', 'n')
+
+    let head_off: u64 = 0
+    let head_len: u64 = 0
+    let hhea_off: u64 = 0
+    let hhea_len: u64 = 0
+    let maxp_off: u64 = 0
+    let maxp_len: u64 = 0
+    let hmtx_off: u64 = 0
+    let hmtx_len: u64 = 0
+    let loca_off: u64 = 0
+    let loca_len: u64 = 0
+    let glyf_off: u64 = 0
+    let glyf_len: u64 = 0
+    let cmap_off: u64 = 0
+    let cmap_len: u64 = 0
+    let os2_off: u64 = 0
+    let os2_len: u64 = 0
+    let kern_off: u64 = 0
+    let kern_len: u64 = 0
+
+    for i in 0u64..ntables {
+        let rec = 12 + i * 16
+        let tag = be_u32(b, rec)
+        let off = be_u32(b, rec + 8).to_u64()
+        let len = be_u32(b, rec + 12).to_u64()
+        if off > b.len() || len > b.len() - off { continue }
+        if tag == t_head { head_off = off; head_len = len }
+        else if tag == t_hhea { hhea_off = off; hhea_len = len }
+        else if tag == t_maxp { maxp_off = off; maxp_len = len }
+        else if tag == t_hmtx { hmtx_off = off; hmtx_len = len }
+        else if tag == t_loca { loca_off = off; loca_len = len }
+        else if tag == t_glyf { glyf_off = off; glyf_len = len }
+        else if tag == t_cmap { cmap_off = off; cmap_len = len }
+        else if tag == t_os2 { os2_off = off; os2_len = len }
+        else if tag == t_kern { kern_off = off; kern_len = len }
+    }
+
+    if head_len < 54 || hhea_len < 36 || maxp_len < 6 || hmtx_len < 4 || loca_len < 4 || glyf_len == 0 || cmap_len < 4 {
+        fail .InvalidGeometry
+    }
+
+    let units_per_em = be_u16(b, head_off + 18)
+    if units_per_em == 0 { fail .InvalidGeometry }
+    let loca_format = be_i16(b, head_off + 50)
+    if loca_format != 0i16 && loca_format != 1i16 { fail .InvalidGeometry }
+
+    let ascent = be_i16(b, hhea_off + 4)
+    let descent = be_i16(b, hhea_off + 6)
+    let line_gap = be_i16(b, hhea_off + 8)
+    let num_hmetrics = be_u16(b, hhea_off + 34)
+    let num_glyphs = be_u16(b, maxp_off + 4)
+    if num_hmetrics == 0 || num_glyphs == 0 { fail .InvalidGeometry }
+
+    // OS/2 v2+ sCapHeight at offset 88; fallback to 72% of ascent.
+    let cap_height: i16 = if os2_len >= 90 && be_u16(b, os2_off) >= 2u16 {
+        let ch = be_i16(b, os2_off + 88)
+        if ch > 0i16 { ch } else { ((ascent.to_i32() * 72) / 100).to_i16() }
+    } else {
+        ((ascent.to_i32() * 72) / 100).to_i16()
+    }
+
+    // Select best Unicode cmap subtable: prefer Format 12 (full Unicode), else Format 4 (BMP).
+    let cmap_n = be_u16(b, cmap_off + 2).to_u64()
+    let best_sub: u64 = 0
+    let best_fmt: u16 = 0
+    for i in 0u64..cmap_n {
+        let rec = cmap_off + 4 + i * 8
+        if rec + 8 > cmap_off + cmap_len { break }
+        let pid = be_u16(b, rec)
+        let eid = be_u16(b, rec + 2)
+        let rel = be_u32(b, rec + 4).to_u64()
+        if rel + 2 > cmap_len { continue }
+        let sub = cmap_off + rel
+        let fmt = be_u16(b, sub)
+        let is_unicode = pid == 0u16 || (pid == 3u16 && (eid == 1u16 || eid == 10u16))
+        if !is_unicode { continue }
+        if fmt == 12u16 && rel + 16 <= cmap_len {
+            best_sub = sub
+            best_fmt = 12u16
+            break
+        }
+        if fmt == 4u16 && best_fmt != 12u16 && rel + 14 <= cmap_len {
+            best_sub = sub
+            best_fmt = 4u16
+        }
+    }
+    if best_fmt == 0u16 { fail .InvalidGeometry }
+
+    // Optional Format 0 horizontal kerning subtable.
+    let kern_sub_off: u64 = 0
+    let kern_npairs: u16 = 0
+    if kern_len >= 18 {
+        let k_ver = be_u16(b, kern_off)
+        if k_ver == 0u16 {
+            let nsub = be_u16(b, kern_off + 2).to_u64()
+            let cur = kern_off + 4
+            for _ in 0u64..nsub {
+                if cur + 6 > kern_off + kern_len { break }
+                let slen = be_u16(b, cur + 2).to_u64()
+                let cov = be_u16(b, cur + 4)
+                let fmt = cov >> 8u16
+                let is_horiz = (cov & 1u16) != 0u16
+                let is_cross = (cov & 4u16) != 0u16
+                if fmt == 0u16 && is_horiz && !is_cross && slen >= 14 && cur + slen <= kern_off + kern_len {
+                    let np = be_u16(b, cur + 6)
+                    if cur + 14 + np.to_u64() * 6 <= kern_off + kern_len {
+                        kern_sub_off = cur + 14
+                        kern_npairs = np
+                        break
+                    }
+                }
+                if slen < 6 { break }
+                cur += slen
+            }
+        }
+    }
+
+    TtfFont {
+        data: move data,
+        units_per_em,
+        ascent,
+        descent,
+        line_gap,
+        cap_height,
+        num_glyphs,
+        num_hmetrics,
+        loca_format,
+        loca_off,
+        loca_len,
+        glyf_off,
+        glyf_len,
+        hmtx_off,
+        hmtx_len,
+        cmap_sub_off: best_sub,
+        cmap_format: best_fmt,
+        kern_sub_off,
+        kern_npairs,
+    }
+}
+
+// ---- Zero-allocation cmap, hmtx, kern, and layout metrics ------------------
+
+/// Maps a Unicode scalar `cp` to its TrueType glyph index (`0` = `.notdef`), zero-alloc.
+@budget(max_heap_allocs: 0)
+pub fn TtfFont.glyph_id(f: TtfFont, cp: u32) -> u16 {
+    let b = f.data.view_of()
+    if f.cmap_format == 12u16 {
+        let sub = f.cmap_sub_off
+        let ngroups = be_u32(b, sub + 12).to_u64()
+        let lo: u64 = 0
+        let hi: u64 = ngroups
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let rec = sub + 16 + mid * 12
+            let start_c = be_u32(b, rec)
+            let end_c = be_u32(b, rec + 4)
+            if cp < start_c {
+                hi = mid
+            } else if cp > end_c {
+                lo = mid + 1
+            } else {
+                let start_g = be_u32(b, rec + 8)
+                return (start_g + (cp - start_c)).to_u16()
+            }
+        }
+        return 0u16
+    }
+    if f.cmap_format == 4u16 && cp <= 0xFFFFu32 {
+        let sub = f.cmap_sub_off
+        let seg_count = (be_u16(b, sub + 6) >> 1u16).to_u64()
+        if seg_count == 0 { return 0u16 }
+        let end_arr = sub + 14
+        let start_arr = end_arr + seg_count * 2 + 2
+        let delta_arr = start_arr + seg_count * 2
+        let range_arr = delta_arr + seg_count * 2
+        let cp16 = cp.to_u16()
+
+        // Binary search first segment where endCode >= cp16.
+        let lo: u64 = 0
+        let hi: u64 = seg_count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if be_u16(b, end_arr + mid * 2) < cp16 {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo >= seg_count { return 0u16 }
+        let start_c = be_u16(b, start_arr + lo * 2)
+        if cp16 < start_c { return 0u16 }
+        let id_delta = be_u16(b, delta_arr + lo * 2).to_u32()
+        let range_pos = range_arr + lo * 2
+        let range_off = be_u16(b, range_pos).to_u64()
+        if range_off == 0u64 {
+            return ((cp + id_delta) & 0xFFFFu32).to_u16()
+        }
+        let g_addr = range_pos + range_off + (cp16 - start_c).to_u64() * 2
+        let raw_gid = be_u16(b, g_addr)
+        if raw_gid == 0u16 { return 0u16 }
+        return ((raw_gid.to_u32() + id_delta) & 0xFFFFu32).to_u16()
+    }
+    0u16
+}
+
+/// Returns `(advance_width, left_side_bearing)` in font units for glyph `gid`, zero-alloc.
+@budget(max_heap_allocs: 0)
+pub fn TtfFont.hmetrics(f: TtfFont, gid: u16) -> (u16, i16) {
+    let b = f.data.view_of()
+    let nh = f.num_hmetrics.to_u64()
+    let g = gid.to_u64()
+    if g < nh {
+        let off = f.hmtx_off + g * 4
+        (be_u16(b, off), be_i16(b, off + 2))
+    } else {
+        let adv = be_u16(b, f.hmtx_off + (nh - 1) * 4)
+        let lsb_off = f.hmtx_off + nh * 4 + (g - nh) * 2
+        let lsb = if lsb_off + 2 <= f.hmtx_off + f.hmtx_len { be_i16(b, lsb_off) } else { 0i16 }
+        (adv, lsb)
+    }
+}
+
+/// Returns horizontal kerning adjustment in font units for `(left_gid, right_gid)`, zero-alloc.
+@budget(max_heap_allocs: 0)
+pub fn TtfFont.kern_advance(f: TtfFont, left_gid: u16, right_gid: u16) -> i16 {
+    if f.kern_npairs == 0u16 { return 0i16 }
+    let b = f.data.view_of()
+    let target = (left_gid.to_u32() << 16u32) | right_gid.to_u32()
+    let lo: u64 = 0
+    let hi: u64 = f.kern_npairs.to_u64()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let rec = f.kern_sub_off + mid * 6
+        let k = be_u32(b, rec)
+        if k < target {
+            lo = mid + 1
+        } else if k > target {
+            hi = mid
+        } else {
+            return be_i16(b, rec + 4)
+        }
+    }
+    0i16
+}
+
+/// Scale factor converting font units to pixels for EM size `px_size`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn TtfFont.scale_for_px(f: TtfFont, px_size: f32) -> f32 {
+    let s = if std.f32.is_finite(px_size) && px_size > 1.0 { px_size } else { 1.0 }
+    s / f.units_per_em.to_f32()
+}
+
+/// Vertical line metrics `(ascent_px, descent_px, line_h_px, cap_h_px)` for `px_size`, zero-alloc.
+@budget(max_heap_allocs: 0)
+pub fn TtfFont.vmetrics(f: TtfFont, px_size: f32) -> (f32, f32, f32, f32) {
+    let sc = f.scale_for_px(px_size)
+    let asc = f.ascent.to_f32() * sc
+    let desc = (-f.descent.to_i32()).to_f32() * sc
+    let gap = f.line_gap.to_f32() * sc
+    let line_h = asc + desc + (if gap > 0.0 { gap } else { 0.0 })
+    let cap_h = f.cap_height.to_f32() * sc
+    (asc, desc, line_h, cap_h)
+}
+
+/// Measures single-line width in pixels of UTF-8 slice `bytes[start..end]`, zero-alloc.
+@budget(max_heap_allocs: 0)
+pub fn TtfFont.measure_utf8(f: TtfFont, bytes: Vec<u8>, start: u64, end: u64, px_size: f32) -> f32 {
+    let sc = f.scale_for_px(px_size)
+    let w: f32 = 0.0
+    let prev_gid: u16 = 0u16
+    let has_prev = false
+    let p = start
+    while p < end {
+        let (cp, np) = next_utf8_cp(bytes, p, end)
+        p = np
+        if cp == '\n' || cp == '\r' { continue }
+        let gid = f.glyph_id(cp)
+        if has_prev {
+            let k = f.kern_advance(prev_gid, gid)
+            if k != 0i16 { w += k.to_f32() * sc }
+        }
+        let (adv, _) = f.hmetrics(gid)
+        w += adv.to_f32() * sc
+        prev_gid = gid
+        has_prev = true
+    }
+    w
+}
+
+/// Measures single-line width in pixels of a `str`.
+pub fn TtfFont.measure_str(f: TtfFont, text: str, px_size: f32) -> f32 {
+    let sc = f.scale_for_px(px_size)
+    let w: f32 = 0.0
+    let prev_gid: u16 = 0u16
+    let has_prev = false
+    for cp in text.chars() {
+        if cp == '\n' || cp == '\r' { continue }
+        let gid = f.glyph_id(cp)
+        if has_prev {
+            let k = f.kern_advance(prev_gid, gid)
+            if k != 0i16 { w += k.to_f32() * sc }
+        }
+        let (adv, _) = f.hmetrics(gid)
+        w += adv.to_f32() * sc
+        prev_gid = gid
+        has_prev = true
+    }
+    w
+}
+
+/// Zero-allocation wrapped text measurement `(max_line_w, line_count)` for `pkg/ui`'s layout pass.
+@budget(max_heap_allocs: 0)
+pub fn TtfFont.wrap_utf8_metrics(
+    f: TtfFont,
+    bytes: Vec<u8>,
+    start: u64,
+    end: u64,
+    px_size: f32,
+    max_w: f32,
+) -> (f32, u32) {
+    if start >= end { return (0.0, 1u32) }
+    let limit = if std.f32.is_finite(max_w) && max_w > 1.0 { max_w } else { 1.0 }
+    let sc = f.scale_for_px(px_size)
+    let sp_gid = f.glyph_id(' ')
+    let (sp_adv, _) = f.hmetrics(sp_gid)
+    let space_w = sp_adv.to_f32() * sc
+
+    let lines: u32 = 1u32
+    let best_w: f32 = 0.0
+    let cur_w: f32 = 0.0
+    let p = start
+    while p < end {
+        let (cp, np) = next_utf8_cp(bytes, p, end)
+        if cp == '\n' {
+            if cur_w > best_w { best_w = cur_w }
+            cur_w = 0.0
+            lines += 1u32
+            p = np
+            continue
+        }
+        if cp == ' ' || cp == '\t' || cp == '\r' {
+            p = np
+            continue
+        }
+        // Measure one word without allocating.
+        let word_w: f32 = 0.0
+        let prev_gid: u16 = 0u16
+        let has_prev = false
+        let wp = p
+        while wp < end {
+            let (wcp, nwp) = next_utf8_cp(bytes, wp, end)
+            if wcp == ' ' || wcp == '\t' || wcp == '\r' || wcp == '\n' { break }
+            let gid = f.glyph_id(wcp)
+            if has_prev {
+                let k = f.kern_advance(prev_gid, gid)
+                if k != 0i16 { word_w += k.to_f32() * sc }
+            }
+            let (adv, _) = f.hmetrics(gid)
+            word_w += adv.to_f32() * sc
+            prev_gid = gid
+            has_prev = true
+            wp = nwp
+        }
+        p = wp
+        let add_w = if cur_w == 0.0 { word_w } else { space_w + word_w }
+        if cur_w > 0.0 && cur_w + add_w > limit {
+            if cur_w > best_w { best_w = cur_w }
+            lines += 1u32
+            cur_w = word_w
+        } else {
+            cur_w += add_w
+        }
+        while cur_w > limit {
+            if limit > best_w { best_w = limit }
+            cur_w -= limit
+            if cur_w > 0.0 { lines += 1u32 }
+        }
+    }
+    if cur_w > best_w { best_w = cur_w }
+    (best_w, lines)
+}
+
+/// Truncates `text` with `"..."` to fit within `max_px` using exact TrueType metrics.
+pub fn TtfFont.truncate_str(f: TtfFont, text: str, max_px: f32, px_size: f32) -> str {
+    let trimmed = text.trim()
+    if !(max_px > 0.0) || trimmed.is_empty() { return "" }
+    if f.measure_str(trimmed, px_size) <= max_px { return trimmed }
+    let ell = "..."
+    let ell_w = f.measure_str(ell, px_size)
+    if ell_w > max_px { return "" }
+    let budget = max_px - ell_w
+    let sc = f.scale_for_px(px_size)
+    let out: Vec<u8> = []
+    let cur_w: f32 = 0.0
+    let prev_gid: u16 = 0u16
+    let has_prev = false
+    for cp in trimmed.chars() {
+        let gid = f.glyph_id(cp)
+        let k = if has_prev { f.kern_advance(prev_gid, gid).to_f32() * sc } else { 0.0 }
+        let (adv, _) = f.hmetrics(gid)
+        let step = k + adv.to_f32() * sc
+        if cur_w + step > budget { break }
+        out.push_scalar(cp)
+        cur_w += step
+        prev_gid = gid
+        has_prev = true
+    }
+    let prefix = (try out.to_str()).ok() ?? ""
+    let clean = prefix.trim()
+    let res: str = ""
+    res.push(clean)
+    res.push(ell)
+    res
+}
+
+/// Word-wraps `text` into at most `max_lines` lines fitting within `max_px` using TrueType metrics.
+pub fn TtfFont.wrap_str(f: TtfFont, text: str, max_px: f32, px_size: f32, max_lines: u64) -> Vec<str> {
+    if !(max_px > 0.0) || max_lines == 0 { return [] }
+    let all: Vec<str> = []
+    let paras = text.split("\n")
+    for raw_para in paras {
+        let para = raw_para.trim()
+        if para.is_empty() {
+            all.push("")
+            continue
+        }
+        // Split words on ASCII whitespace.
+        let words: Vec<str> = []
+        let cur_w_buf: Vec<u8> = []
+        for cp in para.chars() {
+            if cp == ' ' || cp == '\t' || cp == '\r' {
+                if !cur_w_buf.is_empty() {
+                    if (try cur_w_buf.to_str()) is .Ok(w) { words.push(move w) }
+                    cur_w_buf.clear()
+                }
+            } else {
+                cur_w_buf.push_scalar(cp)
+            }
+        }
+        if !cur_w_buf.is_empty() {
+            if (try cur_w_buf.to_str()) is .Ok(w) { words.push(move w) }
+        }
+
+        let cur: str = ""
+        for word in words {
+            if cur.is_empty() {
+                if f.measure_str(word, px_size) <= max_px {
+                    cur = word.clone()
+                    continue
+                }
+            } else {
+                let cand: str = ""
+                cand.push(cur)
+                cand.push(" ")
+                cand.push(word)
+                if f.measure_str(cand, px_size) <= max_px {
+                    cur = move cand
+                    continue
+                }
+                all.push(move cur)
+                cur = ""
+                if f.measure_str(word, px_size) <= max_px {
+                    cur = word.clone()
+                    continue
+                }
+            }
+            // Hard-break a single word wider than max_px.
+            let chunk: Vec<u8> = []
+            let chunk_w: f32 = 0.0
+            let sc = f.scale_for_px(px_size)
+            for cp in word.chars() {
+                let gid = f.glyph_id(cp)
+                let (adv, _) = f.hmetrics(gid)
+                let cw = adv.to_f32() * sc
+                if chunk_w + cw > max_px && !chunk.is_empty() {
+                    if (try chunk.to_str()) is .Ok(seg) { all.push(move seg) }
+                    chunk.clear()
+                    chunk_w = 0.0
+                }
+                chunk.push_scalar(cp)
+                chunk_w += cw
+            }
+            if !chunk.is_empty() {
+                cur = (try chunk.to_str()).ok() ?? ""
+            }
+        }
+        if !cur.is_empty() {
+            all.push(move cur)
+        }
+    }
+    if all.len() <= max_lines { return all }
+    let out: Vec<str> = Vec.with_capacity(max_lines)
+    for i in 0u64..max_lines {
+        if i + 1 == max_lines {
+            let last: str = ""
+            last.push(all[i])
+            last.push(" ...")
+            out.push(f.truncate_str(last, max_px, px_size))
+        } else {
+            out.push(all[i].clone())
+        }
+    }
+    out
+}
+
+// ---- Glyph outline decoding (glyf simple + compound) -----------------------
+
+@derive(Copy)
+priv struct TtfEdge {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+    pub dir: f32
+}
+
+@derive(Copy)
+priv struct Affine2D {
+    pub a: f32 = 1.0
+    pub b: f32 = 0.0
+    pub c: f32 = 0.0
+    pub d: f32 = 1.0
+    pub tx: f32 = 0.0
+    pub ty: f32 = 0.0
+}
+
+priv fn Affine2D.apply(m: Affine2D, x: f32, y: f32) -> (f32, f32) {
+    (m.a * x + m.c * y + m.tx, m.b * x + m.d * y + m.ty)
+}
+
+priv fn Affine2D.compose(outer: Affine2D, inner: Affine2D) -> Affine2D {
+    Affine2D {
+        a: outer.a * inner.a + outer.c * inner.b,
+        b: outer.b * inner.a + outer.d * inner.b,
+        c: outer.a * inner.c + outer.c * inner.d,
+        d: outer.b * inner.c + outer.d * inner.d,
+        tx: outer.a * inner.tx + outer.c * inner.ty + outer.tx,
+        ty: outer.b * inner.tx + outer.d * inner.ty + outer.ty,
+    }
+}
+
+priv fn push_oriented_edge(mut edges: Vec<TtfEdge>, x0: f32, y0: f32, x1: f32, y1: f32) {
+    let dy = y1 - y0
+    if dy.abs() <= 1.0e-5 { return }
+    if y0 < y1 {
+        edges.push(TtfEdge { x0, y0, x1, y1, dir: 1.0 })
+    } else {
+        edges.push(TtfEdge { x0: x1, y0: y1, x1: x0, y1: y0, dir: -1.0 })
+    }
+}
+
+/// Adaptively flattens quadratic Bézier `(x0, y0) - (cx, cy) - (x1, y1)` in pixel space.
+priv fn flatten_quad_bezier(
+    mut edges: Vec<TtfEdge>,
+    x0: f32,
+    y0: f32,
+    cx: f32,
+    cy: f32,
+    x1: f32,
+    y1: f32,
+    depth: u32,
+) {
+    // Deviation of curve midpoint from chord midpoint = 0.25 * |(p0 + p2) - 2*p1|.
+    let dx = (x0 + x1) * 0.5 - cx
+    let dy = (y0 + y1) * 0.5 - cy
+    let dist2 = dx * dx + dy * dy
+    // Threshold: 0.12 px deviation => dist2 <= (0.24)^2 = 0.0576.
+    if depth >= 6u32 || dist2 <= 0.0576 {
+        push_oriented_edge(mut edges, x0, y0, x1, y1)
+        return
+    }
+    let m0x = (x0 + cx) * 0.5
+    let m0y = (y0 + cy) * 0.5
+    let m1x = (cx + x1) * 0.5
+    let m1y = (cy + y1) * 0.5
+    let midx = (m0x + m1x) * 0.5
+    let midy = (m0y + m1y) * 0.5
+    flatten_quad_bezier(mut edges, x0, y0, m0x, m0y, midx, midy, depth + 1u32)
+    flatten_quad_bezier(mut edges, midx, midy, m1x, m1y, x1, y1, depth + 1u32)
+}
+
+priv fn TtfFont.glyph_span(f: TtfFont, gid: u16) -> Option<(u64, u64)> {
+    if gid >= f.num_glyphs { return .None }
+    let b = f.data.view_of()
+    let g = gid.to_u64()
+    let (off0, off1): (u64, u64) = if f.loca_format == 0i16 {
+        let p = f.loca_off + g * 2
+        if p + 4 > f.loca_off + f.loca_len { return .None }
+        (be_u16(b, p).to_u64() * 2, be_u16(b, p + 2).to_u64() * 2)
+    } else {
+        let p = f.loca_off + g * 4
+        if p + 8 > f.loca_off + f.loca_len { return .None }
+        (be_u32(b, p).to_u64(), be_u32(b, p + 4).to_u64())
+    }
+    if off1 <= off0 || off1 > f.glyf_len { return .None }
+    .Some((f.glyf_off + off0, f.glyf_off + off1))
+}
+
+priv fn collect_glyph_edges(
+    f: TtfFont,
+    gid: u16,
+    scale: f32,
+    xf: Affine2D,
+    depth: u32,
+    mut edges: Vec<TtfEdge>,
+) {
+    if depth > 8u32 { return }
+    let .Some((g_start, g_end)) = f.glyph_span(gid) else { return }
+    if g_end < g_start + 10 { return }
+    let b = f.data.view_of()
+    let n_contours = be_i16(b, g_start)
+
+    if n_contours > 0i16 {
+        let nc = n_contours.to_u64()
+        let end_pts_off = g_start + 10
+        if end_pts_off + nc * 2 + 2 > g_end { return }
+        let last_pt = be_u16(b, end_pts_off + (nc - 1) * 2).to_u64()
+        let n_pts = last_pt + 1
+        let ins_len = be_u16(b, end_pts_off + nc * 2).to_u64()
+        let cur = end_pts_off + nc * 2 + 2 + ins_len
+        if cur > g_end { return }
+
+        // Decode point flags.
+        let flags: Vec<u8> = Vec.with_capacity(n_pts)
+        while flags.len() < n_pts && cur < g_end {
+            let fl = b[cur]
+            cur += 1
+            flags.push(fl)
+            if (fl & 0x08u8) != 0u8 && cur < g_end {
+                let rep = b[cur].to_u64()
+                cur += 1
+                for _ in 0u64..rep {
+                    if flags.len() >= n_pts { break }
+                    flags.push(fl)
+                }
+            }
+        }
+        if flags.len() < n_pts { return }
+
+        // Decode X coordinates.
+        let xs: Vec<f32> = Vec.with_capacity(n_pts)
+        let cx: i32 = 0
+        for i in 0u64..n_pts {
+            let fl = flags[i]
+            let x_short = (fl & 0x02u8) != 0u8
+            let x_same = (fl & 0x10u8) != 0u8
+            if x_short {
+                if cur >= g_end { return }
+                let d = b[cur].to_i32()
+                cur += 1
+                cx += if x_same { d } else { -d }
+            } else if !x_same {
+                if cur + 2 > g_end { return }
+                cx += be_i16(b, cur).to_i32()
+                cur += 2
+            }
+            xs.push(cx.to_f32())
+        }
+
+        // Decode Y coordinates.
+        let ys: Vec<f32> = Vec.with_capacity(n_pts)
+        let cy: i32 = 0
+        for i in 0u64..n_pts {
+            let fl = flags[i]
+            let y_short = (fl & 0x04u8) != 0u8
+            let y_same = (fl & 0x20u8) != 0u8
+            if y_short {
+                if cur >= g_end { return }
+                let d = b[cur].to_i32()
+                cur += 1
+                cy += if y_same { d } else { -d }
+            } else if !y_same {
+                if cur + 2 > g_end { return }
+                cy += be_i16(b, cur).to_i32()
+                cur += 2
+            }
+            ys.push(cy.to_f32())
+        }
+
+        // Transform points into screen pixel space (Y-down, origin on baseline).
+        let px: Vec<f32> = Vec.with_capacity(n_pts)
+        let py: Vec<f32> = Vec.with_capacity(n_pts)
+        for i in 0u64..n_pts {
+            let (tx, ty) = xf.apply(xs[i], ys[i])
+            px.push(tx * scale)
+            py.push(-ty * scale)
+        }
+
+        // Walk each contour emitting straight lines and flattened quadratic Béziers.
+        let c_start: u64 = 0
+        for ci in 0u64..nc {
+            let c_end = be_u16(b, end_pts_off + ci * 2).to_u64()
+            if c_end < c_start || c_end >= n_pts { break }
+            let count = c_end - c_start + 1
+            if count < 2 {
+                c_start = c_end + 1
+                continue
+            }
+
+            // Pick a guaranteed on-curve starting point for this contour.
+            let first_on = (flags[c_start] & 1u8) != 0u8
+            let last_on = (flags[c_end] & 1u8) != 0u8
+            let (sx, sy, start_idx): (f32, f32, u64) = if first_on {
+                (px[c_start], py[c_start], 1u64)
+            } else if last_on {
+                (px[c_end], py[c_end], 0u64)
+            } else {
+                (
+                    (px[c_start] + px[c_end]) * 0.5,
+                    (py[c_start] + py[c_end]) * 0.5,
+                    0u64,
+                )
+            }
+
+            let cur_x = sx
+            let cur_y = sy
+            let has_ctrl = false
+            let ctrl_x: f32 = 0.0
+            let ctrl_y: f32 = 0.0
+
+            let step = start_idx
+            while step < count {
+                let idx = c_start + step
+                let on = (flags[idx] & 1u8) != 0u8
+                let nx = px[idx]
+                let ny = py[idx]
+                if on {
+                    if has_ctrl {
+                        flatten_quad_bezier(mut edges, cur_x, cur_y, ctrl_x, ctrl_y, nx, ny, 0u32)
+                        has_ctrl = false
+                    } else {
+                        push_oriented_edge(mut edges, cur_x, cur_y, nx, ny)
+                    }
+                    cur_x = nx
+                    cur_y = ny
+                } else {
+                    if has_ctrl {
+                        let mx = (ctrl_x + nx) * 0.5
+                        let my = (ctrl_y + ny) * 0.5
+                        flatten_quad_bezier(mut edges, cur_x, cur_y, ctrl_x, ctrl_y, mx, my, 0u32)
+                        cur_x = mx
+                        cur_y = my
+                    }
+                    ctrl_x = nx
+                    ctrl_y = ny
+                    has_ctrl = true
+                }
+                step += 1
+            }
+
+            // Close contour back to (sx, sy).
+            if has_ctrl {
+                flatten_quad_bezier(mut edges, cur_x, cur_y, ctrl_x, ctrl_y, sx, sy, 0u32)
+            } else {
+                push_oriented_edge(mut edges, cur_x, cur_y, sx, sy)
+            }
+            c_start = c_end + 1
+        }
+    } else if n_contours < 0i16 {
+        // Compound glyph (e.g. accented Latin characters: é = e + acute).
+        let cur = g_start + 10
+        loop {
+            if cur + 4 > g_end { break }
+            let fl = be_u16(b, cur)
+            let comp_gid = be_u16(b, cur + 2)
+            cur += 4
+
+            let args_words = (fl & 0x0001u16) != 0u16
+            let args_xy = (fl & 0x0002u16) != 0u16
+            let have_scale = (fl & 0x0008u16) != 0u16
+            let more = (fl & 0x0020u16) != 0u16
+            let have_xy_scale = (fl & 0x0040u16) != 0u16
+            let have_2x2 = (fl & 0x0080u16) != 0u16
+
+            let tx: f32 = 0.0
+            let ty: f32 = 0.0
+            if args_words {
+                if cur + 4 > g_end { break }
+                if args_xy {
+                    tx = be_i16(b, cur).to_f32()
+                    ty = be_i16(b, cur + 2).to_f32()
+                }
+                cur += 4
+            } else {
+                if cur + 2 > g_end { break }
+                if args_xy {
+                    let bx = b[cur].to_i32()
+                    let by = b[cur + 1].to_i32()
+                    tx = (if bx >= 128 { bx - 256 } else { bx }).to_f32()
+                    ty = (if by >= 128 { by - 256 } else { by }).to_f32()
+                }
+                cur += 2
+            }
+
+            let ma: f32 = 1.0
+            let mb: f32 = 0.0
+            let mc: f32 = 0.0
+            let md: f32 = 1.0
+            if have_scale {
+                if cur + 2 > g_end { break }
+                let s = be_i16(b, cur).to_f32() / 16384.0
+                ma = s
+                md = s
+                cur += 2
+            } else if have_xy_scale {
+                if cur + 4 > g_end { break }
+                ma = be_i16(b, cur).to_f32() / 16384.0
+                md = be_i16(b, cur + 2).to_f32() / 16384.0
+                cur += 4
+            } else if have_2x2 {
+                if cur + 8 > g_end { break }
+                ma = be_i16(b, cur).to_f32() / 16384.0
+                mb = be_i16(b, cur + 2).to_f32() / 16384.0
+                mc = be_i16(b, cur + 4).to_f32() / 16384.0
+                md = be_i16(b, cur + 6).to_f32() / 16384.0
+                cur += 8
+            }
+
+            let comp_xf = Affine2D.compose(xf, Affine2D { a: ma, b: mb, c: mc, d: md, tx, ty })
+            collect_glyph_edges(f, comp_gid, scale, comp_xf, depth + 1u32, mut edges)
+            if !more { break }
+        }
+    }
+}
+
+// ---- Analytical anti-aliased scanline rasterizer ---------------------------
+
+/// Cached anti-aliased glyph bitmap (`0..255` alpha coverage) positioned relative to pen `(x, baseline)`.
+pub struct RasterGlyph {
+    pub w: u32
+    pub h: u32
+    pub offset_x: i32
+    pub offset_y: i32
+    pub alpha: Vec<u8>
+}
+
+priv fn floor_i32(v: f32) -> i32 {
+    std.f32.floor(v).to_i32()
+}
+
+priv fn ceil_i32(v: f32) -> i32 {
+    std.f32.ceil(v).to_i32()
+}
+
+/// Rasterizes glyph `gid` at EM height `px_size` using exact analytical trapezoid coverage.
+pub fn TtfFont.rasterize_glyph(f: TtfFont, gid: u16, px_size: f32) -> RasterGlyph {
+    let sc = f.scale_for_px(px_size)
+    let edges: Vec<TtfEdge> = Vec.with_capacity(64)
+    collect_glyph_edges(f, gid, sc, Affine2D {}, 0u32, mut edges)
+    if edges.is_empty() {
+        return RasterGlyph { w: 0, h: 0, offset_x: 0, offset_y: 0, alpha: [] }
+    }
+
+    let min_x = edges[0].x0
+    let max_x = edges[0].x0
+    let min_y = edges[0].y0
+    let max_y = edges[0].y0
+    for e in edges {
+        if e.x0 < min_x { min_x = e.x0 }
+        if e.x1 < min_x { min_x = e.x1 }
+        if e.x0 > max_x { max_x = e.x0 }
+        if e.x1 > max_x { max_x = e.x1 }
+        if e.y0 < min_y { min_y = e.y0 }
+        if e.y1 < min_y { min_y = e.y1 }
+        if e.y0 > max_y { max_y = e.y0 }
+        if e.y1 > max_y { max_y = e.y1 }
+    }
+
+    let ix0 = floor_i32(min_x)
+    let iy0 = floor_i32(min_y)
+    let ix1 = ceil_i32(max_x)
+    let iy1 = ceil_i32(max_y)
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return RasterGlyph { w: 0, h: 0, offset_x: 0, offset_y: 0, alpha: [] }
+    }
+    let w = (ix1 - ix0).to_u32()
+    let h = (iy1 - iy0).to_u32()
+    // Defensive cap for huge/corrupt glyphs.
+    if w > 256u32 || h > 256u32 {
+        return RasterGlyph { w: 0, h: 0, offset_x: 0, offset_y: 0, alpha: [] }
+    }
+
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let cov_stride = wu + 1
+    let area: Vec<f32> = Vec.filled(wu * hu, 0.0)
+    let cover: Vec<f32> = Vec.filled(cov_stride * hu, 0.0)
+    let ox_f = ix0.to_f32()
+    let oy_f = iy0.to_f32()
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+
+    for e in edges {
+        let ex0 = e.x0 - ox_f
+        let ey0 = e.y0 - oy_f
+        let ex1 = e.x1 - ox_f
+        let ey1 = e.y1 - oy_f
+        let dy_tot = ey1 - ey0
+        if !(dy_tot > 1.0e-5) { continue }
+        let dx_per_y = (ex1 - ex0) / dy_tot
+        let dir = e.dir
+
+        let y_start = floor_i32(ey0)
+        let y_end = floor_i32(ey1)
+        let r0 = if y_start < 0 { 0i32 } else { y_start }
+        let r1 = if y_end >= hi { hi - 1 } else { y_end }
+
+        for y in r0..(r1 + 1) {
+            let yf = y.to_f32()
+            let sy0 = if ey0 > yf { ey0 } else { yf }
+            let sy1 = if ey1 < yf + 1.0 { ey1 } else { yf + 1.0 }
+            let dy = sy1 - sy0
+            if !(dy > 1.0e-6) { continue }
+
+            let sx0 = ex0 + (sy0 - ey0) * dx_per_y
+            let sx1 = ex0 + (sy1 - ey0) * dx_per_y
+            let a_row = y.to_u64() * wu
+            let c_row = y.to_u64() * cov_stride
+
+            let x_lo = if sx0 < sx1 { sx0 } else { sx1 }
+            let x_hi = if sx0 > sx1 { sx0 } else { sx1 }
+            let col0 = floor_i32(x_lo)
+            let col1 = floor_i32(x_hi)
+
+            if col0 == col1 {
+                if col0 < 0 {
+                    cover[c_row] += dir * dy
+                } else if col0 < wi {
+                    let mid = (sx0 + sx1) * 0.5 - col0.to_f32()
+                    let cu = col0.to_u64()
+                    area[a_row + cu] += dir * dy * (1.0 - mid)
+                    cover[c_row + cu + 1] += dir * dy
+                }
+            } else {
+                // Edge crosses multiple pixel columns within row `y`: clip analytically to each column.
+                let span_x = sx1 - sx0
+                let inv_span_x = if span_x.abs() > 1.0e-6 { 1.0 / span_x } else { 0.0 }
+                for col in col0..(col1 + 1) {
+                    let cf = col.to_f32()
+                    let cx0 = if x_lo > cf { x_lo } else { cf }
+                    let cx1 = if x_hi < cf + 1.0 { x_hi } else { cf + 1.0 }
+                    let seg_w = cx1 - cx0
+                    if !(seg_w > 1.0e-6) { continue }
+                    let cdy = dy * (seg_w * inv_span_x.abs())
+                    if col < 0 {
+                        cover[c_row] += dir * cdy
+                    } else if col < wi {
+                        let mid = (cx0 + cx1) * 0.5 - cf
+                        let cu = col.to_u64()
+                        area[a_row + cu] += dir * cdy * (1.0 - mid)
+                        cover[c_row + cu + 1] += dir * cdy
+                    }
+                }
+            }
+        }
+    }
+
+    let alpha = Vec.zeroed_u8(wu * hu)
+    for y in 0u64..hu {
+        let acc: f32 = 0.0
+        let a_row = y * wu
+        let c_row = y * cov_stride
+        for x in 0u64..wu {
+            acc += cover[c_row + x]
+            let raw = (acc + area[a_row + x]).abs()
+            let cov = if raw > 1.0 { 1.0 } else { raw }
+            alpha[a_row + x] = (cov * 255.0 + 0.5).to_u8()
+        }
+    }
+
+    RasterGlyph { w, h, offset_x: ix0, offset_y: iy0, alpha: move alpha }
+}
+
+// ---- BoardFontSet: cached Regular/Bold/Mono TrueType + Dogica fallback -----
+
+/// Pure-Blood font collection combining optional loaded TrueType faces (`regular`, `bold`, `mono`)
+/// with an in-memory glyph bitmap cache and built-in Dogica bitmap fallback.
+pub struct BoardFontSet {
+    pub regular: Option<TtfFont> = .None
+    pub bold: Option<TtfFont> = .None
+    pub mono: Option<TtfFont> = .None
+    pub cache: Map<u64, RasterGlyph>
+}
+
+/// Creates a zero-dependency bitmap-only `BoardFontSet` (Dogica 8x8 fallback).
+pub fn BoardFontSet.bitmap_only() -> BoardFontSet {
+    BoardFontSet {
+        regular: .None,
+        bold: .None,
+        mono: .None,
+        cache: Map.new(),
+    }
+}
+
+/// Creates a `BoardFontSet` backed by parsed TrueType faces (with automatic fallback to `regular`).
+pub fn BoardFontSet.from_ttf(move regular: TtfFont, move bold: Option<TtfFont>) -> BoardFontSet {
+    BoardFontSet {
+        regular: .Some(move regular),
+        bold: move bold,
+        mono: .None,
+        cache: Map.new(),
+    }
+}
+
+/// True when at least one TrueType face is loaded.
+@budget(max_heap_allocs: 0)
+pub fn BoardFontSet.has_ttf(fs: BoardFontSet) -> bool {
+    fs.regular is .Some(_) || fs.bold is .Some(_) || fs.mono is .Some(_)
+}
+
+/// Selects the active face slot `(0=regular, 1=bold, 2=mono)` for a `pkg/ui` face id.
+@budget(max_heap_allocs: 0)
+fn BoardFontSet.select_face_slot(fs: BoardFontSet, face: u8) -> Option<u8> {
+    if face == ui.FACE_MONO || face == ui.FACE_TABULAR_MONO {
+        if fs.mono is .Some(_) { return .Some(2u8) }
+        return .None // Let mono fall back to crisp Dogica bitmap when no mono TTF is loaded.
+    }
+    if face == ui.FACE_BOLD || face == ui.FACE_SEMIBOLD {
+        if fs.bold is .Some(_) { return .Some(1u8) }
+        if fs.regular is .Some(_) { return .Some(0u8) }
+        return .None
+    }
+    if fs.regular is .Some(_) { return .Some(0u8) }
+    if fs.bold is .Some(_) { return .Some(1u8) }
+    .None
+}
+
+/// Looks up or rasterizes-and-caches `(slot, size_q4, gid)`.
+pub fn BoardFontSet.get_or_rasterize(mut fs: BoardFontSet, slot: u8, px_size: f32, gid: u16) -> RasterGlyph {
+    let q4: u64 = ((px_size * 4.0 + 0.5).to_i32().to_u64()) & 0xFFFFu64
+    let key: u64 = (slot.to_u64() << 48u64) | (q4 << 16u64) | gid.to_u64()
+    if fs.cache.get_view(key) is .Some(cached) {
+        return cached.to_owned()
+    }
+    let snapped_px = q4.to_f32() * 0.25
+    let glyph = match slot {
+        1u8 => match fs.bold {
+            .Some(f) => f.rasterize_glyph(gid, snapped_px)
+            .None => RasterGlyph { w: 0, h: 0, offset_x: 0, offset_y: 0, alpha: [] }
+        }
+        2u8 => match fs.mono {
+            .Some(f) => f.rasterize_glyph(gid, snapped_px)
+            .None => RasterGlyph { w: 0, h: 0, offset_x: 0, offset_y: 0, alpha: [] }
+        }
+        _ => match fs.regular {
+            .Some(f) => f.rasterize_glyph(gid, snapped_px)
+            .None => RasterGlyph { w: 0, h: 0, offset_x: 0, offset_y: 0, alpha: [] }
+        }
+    }
+    // Bound cache size so long-running daemons stay flat in memory.
+    if fs.cache.len() >= 2048 {
+        fs.cache.clear()
+    }
+    fs.cache.insert(key, glyph.clone())
+    glyph
+}
+
+/// Zero-allocation `ui.engine.TextSystem` implementation supporting both TrueType and Dogica bitmap fallback!
+impl ui.engine.TextSystem for BoardFontSet {
+    @budget(max_heap_allocs: 0)
+    fn line(fs: BoardFontSet, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        let pt = font.effective_pt()
+        let start = at.to_u64()
+        let end = if start + len.to_u64() > bytes.len() { bytes.len() } else { start + len.to_u64() }
+        match fs.select_face_slot(font.face) {
+            .Some(1u8) => match fs.bold {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    let w = if start < end { f.measure_utf8(bytes, start, end, pt) } else { 0.0 }
+                    return ui.engine.GlyphMetrics { w, h: lh, base: asc, cap }
+                }
+                .None => {}
+            }
+            .Some(2u8) => match fs.mono {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    let w = if start < end { f.measure_utf8(bytes, start, end, pt) } else { 0.0 }
+                    return ui.engine.GlyphMetrics { w, h: lh, base: asc, cap }
+                }
+                .None => {}
+            }
+            .Some(_) => match fs.regular {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    let w = if start < end { f.measure_utf8(bytes, start, end, pt) } else { 0.0 }
+                    return ui.engine.GlyphMetrics { w, h: lh, base: asc, cap }
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        ui.engine.TextSystem.line(DogicaText {}, font, bytes, at, len)
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn wrap(fs: BoardFontSet, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
+        let pt = font.effective_pt()
+        let start = at.to_u64()
+        let end = if start + len.to_u64() > bytes.len() { bytes.len() } else { start + len.to_u64() }
+        match fs.select_face_slot(font.face) {
+            .Some(1u8) => match fs.bold {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    let (w, lines) = f.wrap_utf8_metrics(bytes, start, end, pt, width)
+                    return ui.engine.GlyphMetrics { w, h: lh * lines.to_f32(), base: asc, cap }
+                }
+                .None => {}
+            }
+            .Some(2u8) => match fs.mono {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    let (w, lines) = f.wrap_utf8_metrics(bytes, start, end, pt, width)
+                    return ui.engine.GlyphMetrics { w, h: lh * lines.to_f32(), base: asc, cap }
+                }
+                .None => {}
+            }
+            .Some(_) => match fs.regular {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    let (w, lines) = f.wrap_utf8_metrics(bytes, start, end, pt, width)
+                    return ui.engine.GlyphMetrics { w, h: lh * lines.to_f32(), base: asc, cap }
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        ui.engine.TextSystem.wrap(DogicaText {}, font, bytes, at, len, width)
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn empty(fs: BoardFontSet, font: ui.Font) -> ui.engine.GlyphMetrics {
+        let pt = font.effective_pt()
+        match fs.select_face_slot(font.face) {
+            .Some(1u8) => match fs.bold {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    return ui.engine.GlyphMetrics { w: 0.0, h: lh, base: asc, cap }
+                }
+                .None => {}
+            }
+            .Some(2u8) => match fs.mono {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    return ui.engine.GlyphMetrics { w: 0.0, h: lh, base: asc, cap }
+                }
+                .None => {}
+            }
+            .Some(_) => match fs.regular {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    return ui.engine.GlyphMetrics { w: 0.0, h: lh, base: asc, cap }
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        ui.engine.TextSystem.empty(DogicaText {}, font)
+    }
+}

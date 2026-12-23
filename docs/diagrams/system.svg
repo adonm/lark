@@ -107,7 +107,7 @@
   <text x="598" y="357" text-anchor="middle" class="tiny">local 24 kHz PCM</text>
   <rect x="680" y="320" width="136" height="48" class="chip"/>
   <text x="748" y="340" text-anchor="middle" class="body">pkg/ui + LZ4</text>
-  <text x="748" y="357" text-anchor="middle" class="tiny">Dogica · RGB565</text>
+  <text x="748" y="357" text-anchor="middle" class="tiny">TrueType · RGB565</text>
 
   <rect x="48" y="398" width="516" height="156" class="chip"/>
   <text x="64" y="418" class="tiny">CORE &amp; STATE (blood/crates/lark_{db,library,llm,core,http,daemon})</text>

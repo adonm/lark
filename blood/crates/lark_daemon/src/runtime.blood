@@ -321,6 +321,8 @@ pub fn start_daemon(cfg: RuntimeConfig) -> Daemon
         disable_models: cfg.skip_speech,
     }
     let edge = lark_edge.Edge.new(edge_cfg)
+    let font_desc = edge.load_fonts()
+    log_daemon("fonts ready (${font_desc})")
 
     let edge_runner = match (try edge.start()) {
         .Ok(r) => move r,
