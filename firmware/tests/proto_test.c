@@ -78,7 +78,7 @@ static void test_url_parsing(void)
     assert(!lark_parse_edge_url("lark://[::1]:+7777", host, sizeof(host), &port));
 }
 
-// Each fixture matches brain/src/edge/proto.ts byte-for-byte.
+// Each fixture matches blood/crates/lark_proto/src/lib.blood byte-for-byte.
 static void test_tx_fixtures(void)
 {
     uint8_t buf[128];

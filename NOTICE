@@ -4,7 +4,7 @@ Lark's source code is licensed under the Apache License, Version 2.0
 (see LICENSE). Third-party software and model weights keep their own terms.
 
 Speech & Endpointing:
-* ONNX Runtime (`onnxruntime-node`) — MIT.
+* ONNX Runtime — MIT.
   https://github.com/microsoft/onnxruntime
 * Silero VAD v6.3 — MIT.
   https://github.com/snakers4/silero-vad
@@ -26,19 +26,10 @@ Offline content library:
   as its licence allows and keep attribution when redistributing.
   https://www.gutenberg.org/policy/license.html
 
-Fonts & Imaging:
+Fonts & Runtime:
 * Dogica / Dogica Pixel, Copyright (c) 2020 Roberto Mocci, Reserved Font Name "Dogica", SIL OFL 1.1.
   https://github.com/roberto-mocci/dogica
-* sharp / libvips — Apache-2.0 / LGPL-3.0.
-  https://github.com/lovell/sharp
-
-Node dependencies (`brain/package.json`):
-* @deltachat/jsonrpc-client — MPL-2.0.
+* Blood language and standard packages (`pkg/bsqlite`, `pkg/http`, `pkg/tls`, `pkg/ui`, `pkg/tui`, `pkg/image`, `pkg/lz4`, `pkg/jsonrpc`, `pkg/time`, `pkg/verify`).
+  https://github.com/anomalyco/blood
+* Delta Chat RPC server (`deltachat-rpc-server`) — MPL-2.0.
   https://github.com/deltachat/deltachat-core-rust
-* @opencode/sdk — MIT.
-  https://github.com/sst/opencode
-* onnxruntime-node — MIT.
-* qrcode — MIT.
-* sharp — Apache-2.0.
-* typescript (development only) — Apache-2.0.
-  https://github.com/microsoft/TypeScript

@@ -1,45 +1,58 @@
 # Architecture
 
-Lark runs as **one Node 26 TypeScript process (`lark.service`)** on a Linux host,
-owning terminals, local speech models, endpointing, pixel-art rendering,
-SQLite, OpenCode, Delta Chat, HTTP, timers, intercom, portraits, and remote
-controls. ESP32-S3 terminals connect over a single TCP port (`:8766`) speaking
-wire protocol **v2**.
+Lark runs as **one native Blood daemon (`larkd`, managed by `lark.service`)** on
+a Linux host, owning terminals, local speech models, endpointing, headless
+`pkg/ui` board UI & pixel-art rasterization, pure-Blood SQLite (`pkg/bsqlite`),
+pure-Blood HTTPS/TLS LLM streaming (`pkg/http` + `pkg/tls`), Delta Chat, HTTP &
+SSE, timers, intercom, portraits, and remote controls. ESP32-S3 terminals
+connect over a single TCP port (`:8766`) speaking wire protocol **v2**.
 
 ## Process and code map
 
-**`lark.service` — unified host.**
-- **In-process Edge (`brain/src/edge/`):** Binds TCP `:8766`, loads local ONNX
-  Silero VAD v6.3 and Smart Turn v3.2 directly through `onnxruntime-node`,
-  manages embedded local Hex STT (`hex service --embedded`,
-  `parakeet_unified_en`) and Gradium Phonon TTS (`ptts-openai-server`,
-  `phonon-31m-en` Q8 CPU), owns capture DSP/endpointing, playback pacing &
-  prefetch, Dogica pixel-art screen rendering, `sharp` portrait normalization,
-  and RGB565-BE / raw LZ4 dirty-rect frame encoding.
-- **Brain & State (`brain/src/`):** Owns HTTP `:8765` (admin API and `/remote`),
-  household SQLite (`node:sqlite` WAL), one `deltachat-rpc-server` child per
-  companion, timers, 3-way zero-LLM Phonon-TTS intercom, per-companion primary
-  user name (`owner_name`), offline FTS5 library reader/builder, portraits, and
-  embedded `@opencode/sdk`.
+**`lark.service` (`larkd`) — unified native Blood host.**
+- **Protocol, DSP, Pixel UI & Edge (`blood/crates/lark_{proto,dsp,pixel,onnx,edge}`):**
+  Binds TCP `:8766`, loads local ONNX Silero VAD v6.3 and Smart Turn v3.2 via
+  `dlopen` (`libonnxruntime.so.1`), manages embedded local Hex STT
+  (`hex service --embedded`, `parakeet_unified_en`) and Gradium Phonon TTS
+  (`ptts-openai-server`, `phonon-31m-en` Q8 CPU), owns capture DSP/endpointing,
+  playback pacing & prefetch, headless `pkg/ui` scenes (`BoardUiSession`) with
+  Dogica pixel metrics, pure-Blood `FrameBuffers` RGB565-BE software
+  rasterization, `pkg/image` portrait normalization, and raw LZ4 dirty-rect
+  frame encoding.
+- **Database, Library, LLM, Core & HTTP (`blood/crates/lark_{db,library,llm,core,http,daemon,cli}`):**
+  Owns HTTP `:8765` (admin API, `/remote`, and live SSE), household SQLite
+  (`pkg/bsqlite` WAL), one `deltachat-rpc-server` child per companion, timers,
+  3-way zero-LLM Phonon-TTS intercom, per-companion primary user name
+  (`owner_name`), offline FTS5 library reader/builder, portraits, direct LLM
+  tool-calling client, and the `lark` CLI / Blood TUI (`pkg/tui`).
 
-**Firmware (`firmware/`).** ESP-IDF 5.5 C (`v0.28.0`) for ESP-VoCat v1.2 and
+**Firmware (`firmware/`).** ESP-IDF 5.5 C (`v0.29.0`) for ESP-VoCat v1.2 and
 ESP32-S3-BOX-3. Captures 16 kHz mono PCM (with ES7210 mic gain configured per
 board: +30 dB VoCat, +24 dB BOX-3) into an ordered PSRAM SPSC ring drained FIFO
 over TCP, plays 16 kHz mono PCM, renders RGB565-BE RAW/LZ4 dirty rects, draws a
-local fallback face when offline, reports telemetry, and accepts pushed HTTP OTA
-with 45 s rollback confirmation.
+local fallback face when offline, reports telemetry and sensors, and accepts
+pushed HTTP OTA with 45 s rollback confirmation.
 
 | Path | Contents |
 | --- | --- |
-| `brain/src/edge/` | TCP v2 wire codec & server, Silero/Smart Turn ONNX, Hex STT, Phonon TTS, DSP/resampler, synth, capture & playback schedulers, `Edge` facade. |
-| `brain/src/edge/pixel/` | Baked Dogica Regular/Bold fonts, 48-slot atmosphere LUT, pixel sprites, screen renderers, `sharp` portrait normalizer, dirty-rect RGB565-BE / LZ4 encoder. |
-| `brain/src/` | HTTP admin & `/remote` APIs, SQLite DB, router (voice, intercom, UI, timers), Delta Chat, OpenCode plugins, offline library reader & FTS5 builder, portraits, CLI, E2E & Tear models. |
+| `blood/crates/lark_proto/` | Wire protocol v2 codec (`0x4C` envelope, 20 message types, LZ4 frame packing). |
+| `blood/crates/lark_dsp/` | Polyphase Blackman-sinc resampler, adaptive room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog. |
+| `blood/crates/lark_pixel/` | Headless `pkg/ui` `BoardUiSession`, `DogicaText`, pure-Blood `FrameBuffers` RGB565-BE rasterizer, pixel sprites, 48-slot atmosphere LUT, QR encoder, portrait normalizer. |
+| `blood/crates/lark_onnx/` | Minimal `dlopen` ONNX Runtime binding + Whisper mel spectrogram extractor for Silero VAD v6.3 and Smart Turn v3.2. |
+| `blood/crates/lark_edge/` | Concurrent TCP `:8766` terminal server, `BoardUiSession` touch routing, Hex STT, Phonon TTS, capture & playback schedulers. |
+| `blood/crates/lark_db/` | Pure-Blood `pkg/bsqlite` WAL household database (companions, terminals, messages, versioned memory, timers, meta). |
+| `blood/crates/lark_library/` | Offline FTS5 library planner, Gutenberg/Wikipedia builder, and search/read engine. |
+| `blood/crates/lark_llm/` | Direct SSE LLM client (`pkg/http` + `pkg/tls`), credential resolution, model overrides, companion tool executor. |
+| `blood/crates/lark_core/` | Companion router, zero-LLM voice/intercom fast-paths, board UI state machine, timers, Delta Chat RPC, portraits, OpenTunnel remote manager. |
+| `blood/crates/lark_http/` | HTTP `:8765` admin API, CSRF-hardened `/remote` API, live SSE streams, push OTA uploader. |
+| `blood/crates/lark_daemon/` | `larkd` single-binary entry point and structured task lifecycle orchestrator. |
+| `blood/crates/lark_cli/` | `lark` operator CLI and interactive `pkg/tui` dashboard. |
 | `firmware/main/` | ESP32-S3 board drivers, wire protocol v2 (`proto.h`), TCP transport, media pipeline, display/frame decoder, push OTA server. |
-| `web/remote/` | Phone-first `/remote` control page assets served by the host. |
+| `web/remote/` | Phone-first `/remote` control page assets served by `lark_http`. |
 | `web/remote-ui/` | Headless-Chromium Playwright suite for `/remote`. |
 
-`scripts/lark` is the operator CLI (`brain/src/cli.ts`, plus `deploy` running
-`scripts/setup-host.sh`).
+`scripts/lark` invokes the native Blood CLI (`blood/bin/lark` or
+`~/.local/share/lark/bin/lark`, plus `deploy` running `scripts/setup-host.sh`).
 
 ## Voice turn and zero-LLM intercom
 
@@ -60,18 +73,18 @@ with 45 s rollback confirmation.
      (~35 ms) — zero LLM call.
    - Voice commands like `"tell <name/owner> <msg>"`, `"intercom ..."`, or
      `"announce ..."` resolve matching companions/owners and take the same
-     zero-LLM intercom path (unmatched names fall through to OpenCode).
-4. **Model turn.** Normal speech routes to the companion's long-lived OpenCode
-   session with `[Speaker: in person (likely <owner_name>, your primary user)]`.
-   An 8 s stall or `429`/`503`/`403` before output retries once on fallback.
+     zero-LLM intercom path (unmatched names fall through to the companion LLM).
+4. **Model turn.** Normal speech routes to `lark_llm` with
+   `[Speaker: in person (likely <owner_name>, your primary user)]`. An 8 s stall
+   or `429`/`503`/`403` before output retries once on fallback.
 5. **Speech & playback.** Streaming sentences go straight to local Phonon TTS
    (24 kHz PCM → polyphase Blackman sinc 16 kHz PCM), 1-ahead prefetched, with
-   250 ms prefill and `ttsMaxLead` pacing. Outbound wire priority is always
+   250 ms prefill and `TTS_MAX_LEAD_MS` pacing. Outbound wire priority is always
    keepalive > control > PCM interleaved with latest coalesced display frame.
 
 ## Wire protocol v2
 
-One TCP connection on `:8766` carries all 17 message types inside an 8-byte
+One TCP connection on `:8766` carries all 20 message types inside an 8-byte
 little-endian envelope (`0x4C`, `type`, `seq`, `length`; max 320 KiB). No UDP,
 no RTP, no `RESUME`. Reconnect simply sends `HELLO` and atomically replaces any
 prior session for that terminal ID. Keepalive `PING` runs every **12 s** awake
@@ -87,25 +100,22 @@ and **30 s** asleep, with a **75 s** read timeout. See
 | `companions` | Name, `owner_name`, setup state, personality, voice, form, portrait id, Delta Chat account id, identity sync state. |
 | `terminals` | Connected board id, kind, attached companion, last IP/port, last-seen time. |
 | `terminal_prefs` | Per-terminal volume level. |
-| `sessions` | Companion → OpenCode session id, contract hash, last binding write, context cutoff. |
+| `sessions` | Companion conversation session state, contract hash, context cutoff. |
 | `messages` | Canonical history (voice, intercom, Delta Chat, timers) with `peer` scoping. |
 | `memory` | Versioned key/value notes in `companion:<id>` or `shared` scopes. |
 | `timers` | One-shot timers: label, speech, chime, wake-agent flag, fire time, notes. |
 | `meta` | Server settings (model overrides, saved `/remote` routes and token hashes). |
 
 On disk under `~/.local/share/lark/`:
-- `portraits/` — 4-pose PNG sheets and derived backgrounds.
+- `portraits/` — 4-pose PNG sheets (`pixel_{idle,blink,talk,think}.png`) and habitat backgrounds (`bg.png`).
 - `library/` — offline FTS5 packs (`gutenberg.db`, `simple.db`, `enwiki.db`, `books/`, `raw/`).
 - `deltachat/` — one RPC account directory per companion.
-- `opencode/` — embedded OpenCode session DB (`lark-brain.db`) and credentials.
-- `stt-models/`, `bin/` — Silero VAD & Smart Turn ONNX models, `deltachat-rpc-server`, `ptts-openai-server`.
+- `stt-models/`, `bin/`, `lib/` — Silero VAD & Smart Turn ONNX models, `larkd`, `lark`, `deltachat-rpc-server`, `ptts-openai-server`, `libonnxruntime.so.1`.
 - `debug/` — local opt-in microphone captures and transcripts.
 
 ## Agent and tools
 
-Embedded `@opencode/sdk` runs in-process with `lark.context`,
-`lark.model-fallback`, and `lark.tools` (`tools.lark.*` in psychoscript Code
-Mode):
+`lark_llm` runs in-process inside `larkd` with direct tool execution:
 
 | Role | Default model |
 | --- | --- |
@@ -120,6 +130,7 @@ Mode):
 | `lark_library` | Search, read, list, or import from the local offline FTS5 library. |
 | `lark_emit` | Speak a line on a terminal or send a room-to-room intercom. |
 | `lark_audio` | Sample-exact metronome, short hum/chime/pluck tune, ambient soundscape, or stop. |
+| `lark_board` | Render custom cards/canvases or drive board LED/brightness/HAL peripherals. |
 
 ## Security and privacy
 
@@ -137,12 +148,12 @@ Mode):
 
 ## Invariants
 
-- **Single runtime, zero IPC hop.** Edge and brain share one Node process via
-  typed direct calls and `TypedEmitter` events.
-- **One session per companion.** Identity and `owner_name` updates refresh the
-  `lark.companion` session instruction without rotating conversation history.
+- **Single native Blood process, zero IPC hop.** Edge, pixel UI, DB, LLM,
+  router, and HTTP share one `larkd` process with structured Blood concurrency.
+- **Headless `pkg/ui` layout & touch authority.** Every board screen lays out
+  and routes taps through `pkg/ui`'s `Scene` — eliminating manual hit-box drift.
 - **Audio and control beat frames.** Outbound wire order is keepalive > control
-  > PCM interleaved with latest coalesced display frame.
+  > PCM interleaved with latest coalesced single-packet display frame.
 - **Tap to talk.** Capture starts from a tap and ends on Send, Cancel, endpoint
   policy, 6 s no-speech discard, or 60 s cap.
 - **OTA is push-only with 45 s rollback.** Firmware marks the new OTA slot valid

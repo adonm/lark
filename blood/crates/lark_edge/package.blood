@@ -4,7 +4,7 @@ Package {
     deps: [
         Dep { name: "lark_proto", source: .Path { path: "../lark_proto" }, caps: [] }
         Dep { name: "lark_dsp", source: .Path { path: "../lark_dsp" }, caps: [] }
-        Dep { name: "lark_pixel", source: .Path { path: "../lark_pixel" }, caps: [] }
+        Dep { name: "lark_pixel", source: .Path { path: "../lark_pixel" }, caps: [], allow_ffi: true }
         Dep { name: "lark_onnx", source: .Path { path: "../lark_onnx" }, caps: [.Fs], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

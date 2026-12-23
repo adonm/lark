@@ -349,9 +349,8 @@ static int ensure_ort_loaded_locked(const char* lib_path, char* err_buf, size_t 
         return 1;
     }
 
-    const char* candidates[6];
+    const char* candidates[4];
     char home_candidate[1024];
-    char repo_candidate[1024];
     size_t n_cand = 0;
 
     if (lib_path != NULL && lib_path[0] != '\0') {
@@ -373,16 +372,8 @@ static int ensure_ort_loaded_locked(const char* lib_path, char* err_buf, size_t 
             }
         }
 #ifndef __APPLE__
-        const char* repo = getenv("LARK_REPO_DIR");
-        if (repo != NULL && repo[0] != '\0') {
-            int rw = snprintf(repo_candidate, sizeof(repo_candidate), "%s/brain/node_modules/onnxruntime-node/bin/napi-v6/linux/x64/libonnxruntime.so.1", repo);
-            if (rw > 0 && (size_t)rw < sizeof(repo_candidate)) {
-                candidates[n_cand++] = repo_candidate;
-            }
-        }
         candidates[n_cand++] = "libonnxruntime.so.1";
 #else
-        (void)repo_candidate;
         candidates[n_cand++] = "libonnxruntime.dylib";
 #endif
     }

@@ -26,8 +26,8 @@ phase_hygiene() {
         printf 'sdkconfig.local and lark.env must not be tracked\n' >&2
         exit 1
     fi
-    if [[ -n $(git ls-files -- ':(glob)brain/node_modules/**') ]]; then
-        printf 'brain/node_modules must not be tracked\n' >&2
+    if [[ -n $(git ls-files -- ':(glob)blood/.blood/**' ':(glob)blood/bin/**' ':(glob)blood/target/**') ]]; then
+        printf 'Blood build artifacts must not be tracked\n' >&2
         exit 1
     fi
     for view in --cached --; do
@@ -61,12 +61,12 @@ phase_hygiene() {
 }
 
 timeit shell phase_shell
-timeit brain phase_brain
+timeit blood phase_blood
+timeit web phase_web_check
 timeit python phase_python
 timeit c-host phase_c_host
 timeit hygiene phase_hygiene
 timeit diagrams phase_diagrams
-timeit tear phase_tear
 
 phase_remote_ui() {
     # Headless-Chromium DOM tests for the remote page. Dev-only and slower

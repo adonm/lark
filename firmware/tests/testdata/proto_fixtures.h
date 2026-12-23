@@ -1,4 +1,4 @@
-// Wire protocol v2 fixtures matching brain/src/edge/proto.ts byte-for-byte.
+// Wire protocol v2 fixtures matching blood/crates/lark_proto/src/lib.blood byte-for-byte.
 #pragma once
 
 #include <stdint.h>

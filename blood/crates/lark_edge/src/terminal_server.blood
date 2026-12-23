@@ -200,6 +200,7 @@ priv struct TerminalState {
     pub rev: u32
     pub action_rev: u16
     pub has_action_rev: bool
+    pub ui_session: Option<lark_pixel.BoardUiSession>
     pub last_fb: Option<lark_pixel.Framebuffer>
     pub targets: Vec<lark_pixel.HitTarget>
     pub tx_seq: u16
@@ -405,7 +406,12 @@ priv fn registry_render_screen(
             st.info.height.to_u32(),
             st.info.round,
         )
-        let rendered = render_screen_spec(spec, screen)
+        let sess = match std.mem.replace(mut st.ui_session, .None) {
+            .Some(s) => s
+            .None => lark_pixel.BoardUiSession.new(spec)
+        }
+        let rendered = sess.render(screen_spec_to_board(screen))
+        st.ui_session = .Some(move sess)
         let cand_rev = st.rev + 1u32
         let rev_lo_raw: u16 = (cand_rev & 0xffffu32).to_u16()
         let next_rev = if rev_lo_raw == 0u16 { cand_rev + 1u32 } else { cand_rev }
@@ -805,6 +811,7 @@ priv fn handle_handshake_envelope(
             rev: 0,
             action_rev: 0,
             has_action_rev: false,
+            ui_session: .None,
             last_fb: .None,
             targets: [],
             tx_seq: 0,
@@ -940,16 +947,27 @@ priv fn handle_device_envelope(
         lark_proto.MSG_TAP => {
             if (try lark_proto.decode_tap(env.payload.view_of())) is .Ok(tap) {
                 let hit_opt: Option<lark_pixel.HitTarget> = Shared.with_mutex(reg) { mut r =>
-                    let .Some(st) = r.terminals.get_view(terminal_id) else {
+                    let .Some(st) = r.terminals.remove(terminal_id) else {
                         return .None
                     }
                     if st.conn_id != conn_id {
+                        r.terminals.insert(terminal_id.clone(), move st)
                         return .None
                     }
                     if st.has_action_rev && tap.rev_lo != st.action_rev {
+                        r.terminals.insert(terminal_id.clone(), move st)
                         return .None
                     }
-                    lark_pixel.hit_test(st.targets.view_of(), tap.x.to_u32(), tap.y.to_u32())
+                    let res: Option<lark_pixel.HitTarget> = match std.mem.replace(mut st.ui_session, .None) {
+                        .Some(sess) => {
+                            let h = sess.tap(tap.x.to_u32(), tap.y.to_u32())
+                            st.ui_session = .Some(move sess)
+                            move h
+                        }
+                        .None => lark_pixel.hit_test(st.targets.view_of(), tap.x.to_u32(), tap.y.to_u32())
+                    }
+                    r.terminals.insert(terminal_id.clone(), move st)
+                    res
                 }
                 if hit_opt is .Some(hit) {
                     if hit.action == "stop" {

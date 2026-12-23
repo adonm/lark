@@ -1,11 +1,11 @@
 # Endpointing
 
 Lark keeps the mic open through thinking pauses, uses local CPU Silero VAD v6.3
-and Smart Turn v3.2 (`onnxruntime-node`) to gate pauses, and submits normalized
-clips to local Hex STT (`parakeet_unified_en` via `hex service --embedded`) once
-speech pauses. **Send** ends recording immediately; **Cancel** discards it. The
-unified host owns endpointing; firmware `v0.28.0` streams raw 16 kHz mono PCM
-strictly FIFO over TCP `v2`.
+and Smart Turn v3.2 (`lark_onnx` / `libonnxruntime.so.1`) to gate pauses, and
+submits normalized clips to local Hex STT (`parakeet_unified_en` via
+`hex service --embedded`) once speech pauses. **Send** ends recording
+immediately; **Cancel** discards it. The unified Blood host owns endpointing;
+firmware `v0.29.0` streams raw 16 kHz mono PCM strictly FIFO over TCP `v2`.
 
 ## Policy
 
@@ -17,7 +17,7 @@ server never downloads models at runtime.
 Silero v6.3 runs on CPU with 512-sample windows (plus 64-sample context), a 0.50
 speech threshold, 120 ms minimum speech, and a 320 ms silence tail. A frame only
 counts as speech when Silero VAD is positive **and** its RMS clears an adaptive
-room floor (`brain/src/edge/dsp.ts`). The floor is the 10th percentile of the
+room floor (`blood/crates/lark_dsp/src/floor.blood`). The floor is the 10th percentile of the
 first second of non-speech frames, then tracks upward slowly and downward
 instantly during non-speech. Before calling Hex STT, `normalizePcm16ForStt`
 removes DC offset and normalizes quiet clips against `min(overallRMS, p75RMS)`.

@@ -1,4 +1,4 @@
-// Native Lark binary wire protocol v2 (matches brain/src/edge/proto.ts).
+// Native Lark binary wire protocol v2 (matches blood/crates/lark_proto/src/lib.blood).
 #pragma once
 
 #include <stdbool.h>

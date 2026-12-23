@@ -287,36 +287,74 @@ pub enum ScreenSpec {
     CustomCanvas { params: lark_pixel.CustomCanvasParams, theme: lark_pixel.PixelTheme = lark_pixel.default_theme() }
 }
 
-/// Renders a `ScreenSpec` into a `lark_pixel.RenderedScreen` for the target display geometry.
-/// Automatically populates default Phonon voices when `ScreenSpec.Voice` has an empty list.
-pub fn render_screen_spec(spec: lark_pixel.DisplaySpec, screen: ScreenSpec) -> lark_pixel.RenderedScreen {
+/// Converts a `ScreenSpec` into a `lark_pixel.BoardScreen`, populating default Phonon voices when empty.
+pub fn screen_spec_to_board(screen: ScreenSpec) -> lark_pixel.BoardScreen {
     match screen {
-        .Home { state } => lark_pixel.render_home(spec, state)
-        .Menu { title, items, page, theme } => {
-            lark_pixel.render_menu_grid(spec, title, items.view_of(), page, theme, "")
+        .Home { state } => .Home { state: state.clone() }
+        .Menu { title, items, page, theme } => .Menu {
+            title: title.clone(),
+            items: items.clone(),
+            page,
+            theme: theme.clone(),
+            active_id: "",
         }
-        .List { title, items, empty_text, page, theme } => {
-            lark_pixel.render_list(spec, title, items.view_of(), empty_text, page, theme)
+        .List { title, items, empty_text, page, theme } => .List {
+            title: title.clone(),
+            items: items.clone(),
+            empty_text: empty_text.clone(),
+            page,
+            theme: theme.clone(),
         }
-        .Detail { title, body, page, theme } => lark_pixel.render_detail(spec, title, body, page, theme)
-        .Volume { level, theme } => lark_pixel.render_volume(spec, level, theme)
+        .Detail { title, body, page, theme } => .Detail {
+            title: title.clone(),
+            body: body.clone(),
+            page,
+            theme: theme.clone(),
+        }
+        .Volume { level, theme } => .Volume { level, theme: theme.clone() }
         .Voice { voices, active_id, page, theme } => {
-            if voices.is_empty() {
+            let resolved: Vec<lark_pixel.VoiceItem> = if voices.is_empty() {
                 let catalog = lark_dsp.voice_catalog()
                 let items: Vec<lark_pixel.VoiceItem> = Vec.with_capacity(catalog.len())
                 for v in catalog {
                     items.push(lark_pixel.VoiceItem { id: v.id.clone(), label: v.name.clone() })
                 }
-                lark_pixel.render_voice(spec, items.view_of(), active_id, page, theme)
+                move items
             } else {
-                lark_pixel.render_voice(spec, voices.view_of(), active_id, page, theme)
+                voices.clone()
+            }
+            .Voice {
+                voices: move resolved,
+                active_id: active_id.clone(),
+                page,
+                theme: theme.clone(),
             }
         }
-        .Pair { companion_name, invite } => lark_pixel.render_pair(spec, companion_name, invite)
-        .Stats { stats, page, theme } => lark_pixel.render_stats(spec, stats.view_of(), page, theme)
-        .CustomCard { params, theme } => lark_pixel.render_custom_card(spec, params, theme)
-        .CustomCanvas { params, theme } => lark_pixel.render_custom_canvas(spec, params, theme)
+        .Pair { companion_name, invite } => .Pair {
+            companion_name: companion_name.clone(),
+            invite: invite.clone(),
+        }
+        .Stats { stats, page, theme } => .Stats {
+            stats: stats.clone(),
+            page,
+            theme: theme.clone(),
+        }
+        .CustomCard { params, theme } => .CustomCard {
+            params: params.clone(),
+            theme: theme.clone(),
+        }
+        .CustomCanvas { params, theme } => .CustomCanvas {
+            params: params.clone(),
+            theme: theme.clone(),
+        }
     }
+}
+
+/// Renders a `ScreenSpec` into a `lark_pixel.RenderedScreen` for the target display geometry.
+/// Automatically populates default Phonon voices when `ScreenSpec.Voice` has an empty list.
+pub fn render_screen_spec(spec: lark_pixel.DisplaySpec, screen: ScreenSpec) -> lark_pixel.RenderedScreen {
+    let sess = lark_pixel.BoardUiSession.new(spec)
+    sess.render(screen_spec_to_board(screen))
 }
 
 // ---- Events emitted by the edge to lark_core -------------------------------

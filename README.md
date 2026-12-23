@@ -1,11 +1,12 @@
 # Lark
 
-Lark is a tap-to-talk companion for a child's room. A single Node 26 TypeScript
-process (`lark.service`) runs the terminal server, local speech pipeline,
-conversation engine, and household state; ESP32 terminals provide the
-microphone, speaker, touchscreen, and pixel-art face. Companions keep memories,
-run timers and soundscapes, pass instant room-to-room intercoms, exchange Delta
-Chat messages, and can be controlled from a phone.
+Lark is a tap-to-talk companion for a child's room. A single native **Blood**
+daemon (`larkd`, run by `lark.service`) owns the terminal server, local speech
+pipeline, headless `pkg/ui` board UI & pixel-art rasterizer, conversation
+engine, and household state; ESP32-S3 terminals provide the microphone, speaker,
+touchscreen, and display. Companions keep memories, run timers and soundscapes,
+pass instant room-to-room intercoms, exchange Delta Chat messages, and can be
+controlled from a phone.
 
 ![Lark system map](docs/diagrams/system.svg)
 
@@ -18,25 +19,27 @@ Chat messages, and can be controlled from a phone.
 
 Both boards are ESP32-S3 with a 16 kHz mono microphone and speaker, speaking
 wire protocol **v2** over a single TCP connection on port `:8766`. The host
-renders frames at the panel's physical size (120 × 120 logical canvas on VoCat,
-160 × 120 on BOX-3) with dirty-rect RGB565-BE and LZ4 compression. An unlinked
-board draws a local fallback face and dims after 120 seconds; touch wakes it.
+runs a headless `pkg/ui` scene per connected board (`120 × 120 @ 3x` on VoCat,
+`160 × 120 @ 2x` on BOX-3), software-rasterizes to big-endian RGB565 with LZ4
+dirty-rect compression, and routes board taps directly through `pkg/ui`. An
+unlinked board draws a local fallback face and dims after 120 seconds; touch
+wakes it.
 
 ## Quick start
 
 ### 1. Host
 
-Install Node 26 with npm, Python 3, Podman or Docker (firmware builds only),
-`ffmpeg`, `curl`, and `uvx` (USB flashing only). Use a systemd user session.
+Install Blood (`~/.blood/bin/blood`), Clang 16+, Python 3, Podman or Docker
+(firmware builds only), `ffmpeg`, `curl`, and `uvx` (USB flashing only). Use a
+systemd user session.
 
 ```sh
 ./scripts/setup-host.sh
 ```
 
-Setup installs npm dependencies (`onnxruntime-node`, `sharp`, `@opencode/sdk`,
-`@deltachat/jsonrpc-client`), verifies and installs Silero VAD v6.3 and Smart
-Turn v3.2 FP32 ONNX models, downloads `deltachat-rpc-server`, and installs and
-starts unified `lark.service`.
+Setup verifies and installs Silero VAD v6.3 and Smart Turn v3.2 FP32 ONNX
+models, downloads `deltachat-rpc-server`, compiles native Blood `larkd` and
+`lark` binaries, and installs and starts unified `lark.service`.
 
 Speech runs completely locally on the host:
 - **STT:** Hex (`hex service --embedded`, default model `parakeet_unified_en`),
@@ -49,11 +52,11 @@ Speech runs completely locally on the host:
 
 Optional overrides: `LARK_HEX_BIN`, `LARK_STT_MODEL` (`parakeet_unified_en`),
 `LARK_STT_LANG` (`en`), `LARK_PHONON_BIN`, `LARK_PHONON_URL`,
-`LARK_PHONON_QUANT` (`q8_0`), `LARK_TTS_MODEL`, `LARK_TTS_LANG` (`en`).
-`LARK_REPO_DIR` locates the agent prompt and remote assets when the checkout
-moves; `lark.service` sets it.
+`LARK_PHONON_QUANT` (`q8_0`), `LARK_TTS_MODEL`, `LARK_TTS_LANG` (`en`),
+`LARK_ORT_LIB`. `LARK_REPO_DIR` locates the agent prompt and remote assets when
+the checkout moves; `lark.service` sets it.
 
-Refresh dependencies and restart from the checkout with:
+Rebuild and restart from the checkout with:
 
 ```sh
 ~/.local/share/lark/lark deploy
@@ -118,11 +121,13 @@ phone. The QR is the only pairing path; there is no host-side pairing form.
 ./scripts/check.sh
 ```
 
-The gate covers shell checks, TypeScript typecheck and the unified Node suite
-(brain + edge + pixel + wire fixture parity), Python setup tests, host C tests
-for both boards under ASan/UBSan, diagram hygiene, and tracked-file hygiene.
-`--remote-ui` adds the headless-Chromium remote-page tests. `--fast` runs only
-areas touched by the current diff. See [docs/testing.md](docs/testing.md).
+The gate covers shell checks, the full 12-crate Blood workspace check and test
+suite (including wire protocol, `pkg/ui` board layout & touch routing, `bsqlite`
+stateful verification, DSP, HTTP/SSE, and end-to-end daemon tests), web remote
+syntax checks, Python setup tests, host C tests for both boards under
+ASan/UBSan, diagram hygiene, and tracked-file hygiene. `--remote-ui` adds the
+headless-Chromium remote-page tests. `--fast` runs only areas touched by the
+current diff. See [docs/testing.md](docs/testing.md).
 
 ## Operator commands
 
@@ -135,7 +140,7 @@ Use `~/.local/share/lark/lark`, or put that directory on `PATH`.
 | `lark owner <companion> <name>` | Set or update a companion's primary user name (`owner_name`). |
 | `lark intercom <target\|all> <message>` | Send a zero-LLM room-to-room intercom spoken in the target companion's voice. |
 | `lark models [set ...\|reset]` | Show or hot-swap primary, fallback, and deep companion models (persisted in SQLite; also overridable via `LARK_MODEL_*`). |
-| `lark deploy` | Refresh dependencies and systemd unit, restart `lark.service`, and verify readiness. |
+| `lark deploy` | Rebuild native Blood `larkd` + `lark`, refresh systemd unit, restart `lark.service`, and verify readiness. |
 | `lark ota <ip\|host>` | Build and push firmware; `--no-build`, `--board box3`. |
 | `lark tunnels [stop <companion>]` | List or stop saved `/remote` tunnels. |
 | `lark capture <companion> [seconds]` | Record the voice-owner mic to a local 16 kHz WAV. |
@@ -213,12 +218,12 @@ stops the tunnel. See [ARCHITECTURE.md](ARCHITECTURE.md#security-and-privacy).
 
 ### Agent and models
 
-Lark embeds `@opencode/sdk` in-process with inline config and its own session
-database. It loads only Lark's `lark.context`, `lark.model-fallback`, and
-`lark.tools` plugins (exposing `tools.lark.*` in psychoscript Code Mode) and
-never reads personal OpenCode sessions or coding configuration. The default
-companion model is `opencode-go/deepseek-v4.1-flash-fast#max`, with one fallback
-retry on `opencode-go/claude-haiku-5-5` and a `deep` subagent on
+`lark_llm` streams directly to OpenCode Go, OpenCode Zen, OpenAI, Anthropic, and
+Google AI Plan over Blood's pure `pkg/http` + `pkg/tls` client, executing
+`lark_state`, `lark_patch`, `lark_library`, `lark_emit`, `lark_audio`, and
+`lark_board` tools in-process. The default companion model is
+`opencode-go/deepseek-v4.1-flash-fast#max`, with one fallback retry on
+`opencode-go/claude-haiku-5-5` and a `deep` subagent on
 `google-ai-plan/gemini-4-hydrogen#high`. Switch models anytime with
 `lark models set primary <provider/model[#variant]>`, the `/remote` Settings
 tab, or `LARK_MODEL_PRIMARY` / `LARK_MODEL_FALLBACK` / `LARK_MODEL_DEEP` in
@@ -231,7 +236,7 @@ tab, or `LARK_MODEL_PRIMARY` / `LARK_MODEL_FALLBACK` / `LARK_MODEL_DEEP` in
 - [docs/README.md](docs/README.md) — documentation index.
 - [docs/protocol.md](docs/protocol.md) — terminal wire protocol v2 catalogue.
 - [docs/endpointing.md](docs/endpointing.md) — endpoint policy and measurements.
-- [docs/testing.md](docs/testing.md) — gate phases, `--fast`, and Tear suites.
+- [docs/testing.md](docs/testing.md) — gate phases, `--fast`, and Blood test suites.
 
 Run Lark on a trusted LAN. Device transport and the admin HTTP API are
 unencrypted; keep configs and firmware images private.

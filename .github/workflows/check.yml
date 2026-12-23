@@ -26,24 +26,48 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '26'
-          cache: npm
-          cache-dependency-path: brain/package-lock.json
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
       - name: Install host check tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg gcc shellcheck
-      - name: Install brain dependencies
-        run: npm ci --prefix brain --no-audit --no-fund
-      - name: Run offline checks
-        # Mirrors ./scripts/check.sh: shell, TypeScript brain + edge + pixel,
-        # Python setup helpers, host C tests with ASan/UBSan, hygiene, diagrams,
-        # and Tear stateful property models.
+          sudo apt-get install -y --no-install-recommends clang lld ffmpeg gcc shellcheck
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.blood/toolchains/v0.0.19
+          key: ${{ runner.os }}-blood-v0.0.19
+      - name: Install Blood v0.0.19
         env:
-          LARK_REQUIRE_TEAR: '1'
+          CACHE_HIT: ${{ steps.blood-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          dest="$HOME/.blood/toolchains/v0.0.19"
+          if [[ "$CACHE_HIT" != "true" || ! -x "$dest/blood" ]]; then
+            mkdir -p "$dest"
+            archive="$RUNNER_TEMP/blood-0.0.19-linux-x86_64.tar.gz"
+            curl -fsSL -o "$archive" \
+              https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz
+            printf '%s  %s\n' \
+              '1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8' \
+              "$archive" | sha256sum -c -
+            tar -xzf "$archive" -C "$dest" --strip-components=1
+          fi
+          printf '%s\n' "$dest" >> "$GITHUB_PATH"
+      - name: Cache Blood packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: blood/.blood/pkgs
+          key: ${{ runner.os }}-blood-pkgs-${{ hashFiles('blood/package.lock') }}
+      - name: Fetch Blood dependencies
+        run: |
+          cd blood
+          blood pkg fetch
+      - name: Run offline checks
+        # Mirrors ./scripts/check.sh: shell, Blood 12-crate workspace + native
+        # builds, web syntax, Python setup helpers, host C tests with ASan/UBSan,
+        # hygiene, and SVG diagrams.
+        env:
+          LARK_REQUIRE_BLOOD: '1'
         run: ./scripts/check.sh
 
   remote-ui:

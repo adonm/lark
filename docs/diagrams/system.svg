@@ -88,17 +88,17 @@
   <text x="430" y="209" text-anchor="middle" class="small">TCP :8766 · wire protocol v2 (frames, PCM mic/speaker, tap, control, telemetry)</text>
 
   <rect x="32" y="232" width="816" height="340" class="box brain"/>
-  <text x="48" y="258" class="label">lark.service · Node 26 TypeScript (unified host)</text>
-  <text x="48" y="276" class="small">in-process media edge, local speech engines, conversation router, and household state</text>
+  <text x="48" y="258" class="label">lark.service · Native Blood Host (larkd)</text>
+  <text x="48" y="276" class="small">in-process media edge, local speech engines, pkg/ui board renderer, conversation router, and state</text>
 
   <rect x="48" y="290" width="784" height="92" class="box edge"/>
-  <text x="64" y="310" class="tiny">IN-PROCESS EDGE (brain/src/edge/)</text>
+  <text x="64" y="310" class="tiny">IN-PROCESS EDGE (blood/crates/lark_{proto,dsp,pixel,onnx,edge})</text>
   <rect x="64" y="320" width="144" height="48" class="chip"/>
   <text x="136" y="340" text-anchor="middle" class="body">TCP :8766 v2</text>
   <text x="136" y="357" text-anchor="middle" class="tiny">priority scheduler</text>
   <rect x="218" y="320" width="144" height="48" class="chip"/>
   <text x="290" y="340" text-anchor="middle" class="body">VAD + Smart Turn</text>
-  <text x="290" y="357" text-anchor="middle" class="tiny">onnxruntime-node</text>
+  <text x="290" y="357" text-anchor="middle" class="tiny">libonnxruntime</text>
   <rect x="372" y="320" width="144" height="48" class="chip"/>
   <text x="444" y="340" text-anchor="middle" class="body">Hex STT</text>
   <text x="444" y="357" text-anchor="middle" class="tiny">parakeet_unified_en</text>
@@ -106,17 +106,17 @@
   <text x="598" y="340" text-anchor="middle" class="body">Phonon TTS</text>
   <text x="598" y="357" text-anchor="middle" class="tiny">local 24 kHz PCM</text>
   <rect x="680" y="320" width="136" height="48" class="chip"/>
-  <text x="748" y="340" text-anchor="middle" class="body">Pixel + LZ4</text>
+  <text x="748" y="340" text-anchor="middle" class="body">pkg/ui + LZ4</text>
   <text x="748" y="357" text-anchor="middle" class="tiny">Dogica · RGB565</text>
 
   <rect x="48" y="398" width="516" height="156" class="chip"/>
-  <text x="64" y="418" class="tiny">BRAIN &amp; STATE (brain/src/)</text>
+  <text x="64" y="418" class="tiny">CORE &amp; STATE (blood/crates/lark_{db,library,llm,core,http,daemon})</text>
   <rect x="64" y="428" width="152" height="44" class="chip"/>
   <text x="140" y="454" text-anchor="middle" class="body">HTTP :8765</text>
   <rect x="228" y="428" width="152" height="44" class="chip"/>
-  <text x="304" y="454" text-anchor="middle" class="body">SQLite WAL</text>
+  <text x="304" y="454" text-anchor="middle" class="body">pkg/bsqlite WAL</text>
   <rect x="392" y="428" width="156" height="44" class="chip"/>
-  <text x="470" y="454" text-anchor="middle" class="body">OpenCode SDK</text>
+  <text x="470" y="454" text-anchor="middle" class="body">pkg/http + TLS LLM</text>
   <rect x="64" y="484" width="152" height="54" class="chip"/>
   <text x="140" y="506" text-anchor="middle" class="body">3-way Intercom</text>
   <text x="140" y="523" text-anchor="middle" class="tiny">zero-LLM · Phonon</text>

@@ -644,3 +644,79 @@ test "pixel art portraits, habitat bg, atmosphere LUT, menu grid icons, and Unic
         assert_screen_contract(spec, menu, true)
     }
 }
+
+test "BoardUiSession stateful pkg/ui rendering and Scene.input_with touch routing" {
+    let menu_items: Vec<ListItem> = [
+        ListItem { id: "menu-intercom", label: "Intercom", action: "menu-open", arg: "intercom", icon: "intercom" },
+        ListItem { id: "menu-memories", label: "Memories", action: "menu-open", arg: "memories", icon: "memories" },
+        ListItem { id: "menu-voice", label: "Voice", action: "menu-open", arg: "voice", icon: "voice" },
+        ListItem { id: "menu-volume", label: "Volume", action: "menu-open", arg: "volume", icon: "volume" },
+        ListItem { id: "menu-pair", label: "Pair", action: "menu-open", arg: "pair", icon: "pair" },
+        ListItem { id: "menu-unpair", label: "Unpair", action: "menu-open", arg: "unpair", icon: "unpair" },
+        ListItem { id: "menu-stats", label: "Stats", action: "menu-open", arg: "stats", icon: "stats" },
+    ]
+
+    for spec in [vocat_spec(), box3_spec()] {
+        let sess = BoardUiSession.new(spec)
+
+        // 1. Home Idle: edge + center taps resolve to `listen`; Call & Menu take priority.
+        let home = sess.render(.Home {
+            state: HomeState { status: .Idle, caption: "Pasta · 5m", show_intercom: true },
+        })
+        assert_screen_contract(spec, home, false)
+
+        let tap_edge = sess.tap(5, 5)
+        assert tap_edge is .Some(h) && h.action == "listen"
+        let tap_center = sess.tap(spec.w / 2, spec.safe_y + 20)
+        assert tap_center is .Some(h) && h.action == "listen"
+
+        let ic_opt = home.targets.find { t => t.id == "intercom" }
+        assert ic_opt is .Some(_)
+        if ic_opt is .Some(ic) {
+            let hit = sess.tap(ic.x + ic.w / 2, ic.y + ic.h / 2)
+            assert hit is .Some(h) && h.action == "menu-open" && h.arg == "intercom"
+        }
+
+        let menu_opt = home.targets.find { t => t.id == "menu" }
+        assert menu_opt is .Some(_)
+        if menu_opt is .Some(mb) {
+            let hit = sess.tap(mb.x + mb.w / 2, mb.y + mb.h / 2)
+            assert hit is .Some(h) && h.action == "menu-open" && h.arg == "menu"
+            // Repeated tap on same screen must keep working cleanly.
+            let hit2 = sess.tap(mb.x + mb.w / 2, mb.y + mb.h / 2)
+            assert hit2 is .Some(h) && h.action == "menu-open" && h.arg == "menu"
+        }
+
+        // 2. Re-render same session as Menu Grid: tile, Next, and Back all route through pkg/ui.
+        let menu = sess.render(.Menu {
+            title: "Menu",
+            items: menu_items.clone(),
+            page: 0,
+            theme: default_theme(),
+            active_id: "",
+        })
+        assert_screen_contract(spec, menu, true)
+        for t in menu.targets {
+            let hit = sess.tap(t.x + t.w / 2, t.y + t.h / 2)
+            assert hit is .Some(h) && h.id == t.id && h.action == t.action && h.arg == t.arg
+        }
+
+        // 3. Re-render same session as Recording: Cancel and Send route cleanly.
+        let rec = sess.render(.Home {
+            state: HomeState { status: .Recording, caption: "Listening..." },
+        })
+        assert_screen_contract(spec, rec, false)
+        for t in rec.targets {
+            let hit = sess.tap(t.x + t.w / 2, t.y + t.h / 2)
+            assert hit is .Some(h) && h.id == t.id && h.action == t.action
+        }
+
+        // 4. Re-render same session as Volume: -10, +10, Back all route cleanly.
+        let vol = sess.render(.Volume { level: 60, theme: default_theme() })
+        assert_screen_contract(spec, vol, true)
+        for t in vol.targets {
+            let hit = sess.tap(t.x + t.w / 2, t.y + t.h / 2)
+            assert hit is .Some(h) && h.id == t.id && h.action == t.action && h.arg == t.arg
+        }
+    }
+}

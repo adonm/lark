@@ -1,14 +1,101 @@
 // @ts-check
 /**
- * @typedef {import("../../brain/src/router.ts").RemoteSnapshot} RemoteSnapshot
- * @typedef {import("../../brain/src/router.ts").RemoteTerminal} RemoteTerminalSnapshot
- * @typedef {import("../../brain/src/router.ts").RemoteTimerEntry} RemoteTimerSnapshot
- * @typedef {import("../../brain/src/router.ts").RemoteMemoryEntry} RemoteMemorySnapshot
- * @typedef {import("../../brain/src/router.ts").HouseholdRoom} HouseholdCompanion
- * @typedef {import("../../brain/src/router.ts").TerminalSensorsSnapshot} TerminalSensorsSnapshot
- * @typedef {import("../../brain/src/capture.ts").CaptureItem} CaptureItem
- * @typedef {import("../../brain/src/capture.ts").CaptureStatus} CaptureStatus
- * @typedef {NonNullable<RemoteSnapshot["models"]>} RemoteModelsSnapshot
+ * @typedef {{
+ *   id: string,
+ *   name: string,
+ *   owner_name?: string,
+ *   form: string,
+ *   voice: string,
+ *   live_state: string,
+ *   portraitUrl?: string,
+ * }} RemoteCompanion
+ *
+ * @typedef {{
+ *   temp_c?: number | null,
+ *   humidity_pct?: number | null,
+ *   battery_mv?: number | null,
+ *   muted?: boolean,
+ *   env_valid?: boolean,
+ *   imu_valid?: boolean,
+ * }} TerminalSensorsSnapshot
+ *
+ * @typedef {{
+ *   id: string,
+ *   name: string,
+ *   online: boolean,
+ *   volume: number,
+ *   battery_pct?: number | null,
+ *   charging?: boolean,
+ *   sensors?: TerminalSensorsSnapshot | null,
+ * }} RemoteTerminalSnapshot
+ *
+ * @typedef {{
+ *   id: string,
+ *   label: string,
+ *   say?: string,
+ *   chime?: string,
+ *   fire_at?: string,
+ *   fire_at_local?: string,
+ *   remaining_s?: number,
+ * }} RemoteTimerSnapshot
+ *
+ * @typedef {{
+ *   scope: string,
+ *   key: string,
+ *   value: unknown,
+ *   version?: number,
+ *   updated_at?: number,
+ *   updated_by?: string,
+ * }} RemoteMemorySnapshot
+ *
+ * @typedef {{
+ *   companion_id: string,
+ *   name: string,
+ *   owner_name?: string,
+ *   online: boolean,
+ *   live_state: string,
+ *   volume?: number,
+ *   battery_pct?: number | null,
+ *   charging?: boolean,
+ * }} HouseholdCompanion
+ *
+ * @typedef {{
+ *   primary: string,
+ *   fallback: string,
+ *   deep: string,
+ *   defaults?: { primary: string, fallback: string, deep: string },
+ * }} RemoteModelsSnapshot
+ *
+ * @typedef {{
+ *   companion: RemoteCompanion,
+ *   terminals: RemoteTerminalSnapshot[],
+ *   timers: RemoteTimerSnapshot[],
+ *   memories: RemoteMemorySnapshot[],
+ *   voices: { id: string, name: string }[],
+ *   household?: HouseholdCompanion[],
+ *   models?: RemoteModelsSnapshot | null,
+ * }} RemoteSnapshot
+ *
+ * @typedef {{
+ *   name: string,
+ *   seconds: number,
+ *   size: number,
+ *   created: string,
+ *   computing?: boolean,
+ *   transcript?: string,
+ * }} CaptureItem
+ *
+ * @typedef {{
+ *   state: string,
+ *   id?: string,
+ *   name?: string,
+ *   seconds?: number,
+ *   remaining?: number,
+ *   started_at?: string,
+ *   ok?: boolean,
+ *   error?: string,
+ * }} CaptureStatus
+ *
  * @typedef {"primary" | "fallback" | "deep"} ModelRoleKey
  *
  * @typedef {{

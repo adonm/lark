@@ -1,0 +1,1453 @@
+/// Declarative `pkg/ui` board screens and live `BoardUiSession` for ESP32-S3 terminals.
+/// Every screen lays out via `pkg/ui` (`View.{stack,col,row,rect,image,text_box,spacer,on_click}`),
+/// encodes through `ui.engine.encode_gpu`, rasterizes to big-endian RGB565, and routes board taps
+/// through `ui.Scene.input_with(.Move/.Down/.Up)`.
+namespace lark_pixel
+
+// ---- Action messages and screen union --------------------------------------
+
+/// Compact `Copy` message payload attached to interactive board nodes via `View.on_click`.
+@derive(Copy, Eq, Show)
+pub struct BoardMsg {
+    pub action_idx: u32
+}
+
+/// Action metadata paired with each `BoardMsg.action_idx`.
+pub struct BoardActionEntry {
+    pub id: str
+    pub action: str
+    pub arg: str
+}
+
+/// Complete high-level board screen union rendered through `BoardUiSession`.
+pub enum BoardScreen {
+    Home { state: HomeState }
+    Menu { title: str = "Menu", items: Vec<ListItem>, page: u32 = 0, theme: PixelTheme = default_theme(), active_id: str = "" }
+    List { title: str, items: Vec<ListItem>, empty_text: str = "", page: u32 = 0, theme: PixelTheme = default_theme() }
+    Detail { title: str, body: str, page: u32 = 0, theme: PixelTheme = default_theme() }
+    Volume { level: u8, theme: PixelTheme = default_theme() }
+    Voice { voices: Vec<VoiceItem>, active_id: str = "", page: u32 = 0, theme: PixelTheme = default_theme() }
+    Pair { companion_name: str = "Lark", invite: str = "" }
+    Stats { stats: Vec<StatItem>, page: u32 = 0, theme: PixelTheme = default_theme() }
+    CustomCard { params: CustomCardParams, theme: PixelTheme = default_theme() }
+    CustomCanvas { params: CustomCanvasParams, theme: PixelTheme = default_theme() }
+}
+
+// ---- Prepared draw model consumed by pure pkg/ui draw() --------------------
+
+priv struct PreparedNav {
+    pub page: u32
+    pub total_pages: u32
+    pub prev_msg: Option<BoardMsg> = .None
+    pub back_msg: BoardMsg
+    pub next_msg: Option<BoardMsg> = .None
+    pub border: Color
+}
+
+priv struct PreparedHome {
+    pub bg_id: ui.ImageId
+    pub pose_id: ui.ImageId
+    pub pose_w: f32
+    pub pose_h: f32
+    pub pose_y: f32
+    pub status_img: Option<ui.ImageId> = .None
+    pub status: HomeStatus
+    pub caption: str
+    pub is_compact_top: bool
+    pub show_intercom: bool
+    pub intercom_icon: Option<ui.ImageId> = .None
+    pub intercom_icon_px: f32 = 0.0
+    pub listen_msg: Option<BoardMsg> = .None
+    pub intercom_msg: Option<BoardMsg> = .None
+    pub menu_msg: Option<BoardMsg> = .None
+    pub cancel_msg: Option<BoardMsg> = .None
+    pub send_msg: Option<BoardMsg> = .None
+    pub stop_msg: Option<BoardMsg> = .None
+}
+
+priv struct PreparedTile {
+    pub label: str
+    pub icon_id: Option<ui.ImageId> = .None
+    pub active: bool
+    pub msg: BoardMsg
+}
+
+priv struct PreparedMenuGrid {
+    pub bg_id: ui.ImageId
+    pub title: str
+    pub title_color: Color
+    pub border: Color
+    pub cols: u32
+    pub rows: u32
+    pub tiles: Vec<PreparedTile>
+    pub nav: PreparedNav
+}
+
+priv struct PreparedListRow {
+    pub label: str
+    pub detail: str
+    pub icon_id: Option<ui.ImageId> = .None
+    pub msg: BoardMsg
+}
+
+priv struct PreparedList {
+    pub bg_id: ui.ImageId
+    pub title: str
+    pub title_color: Color
+    pub border: Color
+    pub empty_text: str
+    pub per_page: u32
+    pub rows: Vec<PreparedListRow>
+    pub nav: PreparedNav
+}
+
+priv struct PreparedDetail {
+    pub bg_id: ui.ImageId
+    pub title: str
+    pub title_color: Color
+    pub border: Color
+    pub lines: Vec<str>
+    pub nav: PreparedNav
+}
+
+priv struct PreparedVolume {
+    pub bg_id: ui.ImageId
+    pub title_color: Color
+    pub border: Color
+    pub level: u32
+    pub down_msg: BoardMsg
+    pub up_msg: BoardMsg
+    pub back_msg: BoardMsg
+}
+
+priv struct PreparedPair {
+    pub companion_name: str
+    pub qr_img: Option<ui.ImageId> = .None
+    pub qr_side: f32 = 0.0
+    pub close_msg: BoardMsg
+}
+
+priv struct PreparedStatRow {
+    pub label: str
+    pub value: str
+}
+
+priv struct PreparedStats {
+    pub bg_id: ui.ImageId
+    pub title_color: Color
+    pub border: Color
+    pub per_page: u32
+    pub rows: Vec<PreparedStatRow>
+    pub nav: PreparedNav
+}
+
+priv struct PreparedCustomCard {
+    pub bg_id: ui.ImageId
+    pub title: str
+    pub heading: str
+    pub body: str
+    pub accent: Color
+    pub border: Color
+    pub progress: Option<u32> = .None
+    pub back_msg: BoardMsg
+}
+
+priv struct PreparedCustomCanvas {
+    pub bg_id: ui.ImageId
+    pub title: str
+    pub caption: str
+    pub accent: Color
+    pub border: Color
+    pub art_img: Option<ui.ImageId> = .None
+    pub art_w: f32 = 0.0
+    pub art_h: f32 = 0.0
+    pub back_msg: BoardMsg
+}
+
+priv enum PreparedScreen {
+    Empty
+    Home(PreparedHome)
+    MenuGrid(PreparedMenuGrid)
+    List(PreparedList)
+    Detail(PreparedDetail)
+    Volume(PreparedVolume)
+    Pair(PreparedPair)
+    Stats(PreparedStats)
+    CustomCard(PreparedCustomCard)
+    CustomCanvas(PreparedCustomCanvas)
+}
+
+priv struct BoardDrawModel {
+    pub spec: DisplaySpec
+    pub art_scale: u32
+    pub screen: PreparedScreen
+    pub actions: Vec<BoardActionEntry>
+    pub last_clicked: Option<BoardMsg> = .None
+}
+
+// ---- Geometry & style helpers ----------------------------------------------
+
+priv fn board_art_scale(spec: DisplaySpec) -> u32 {
+    if spec.round && spec.w == VOCAT_SIDE && spec.h == VOCAT_SIDE { return 3 }
+    if !spec.round && spec.w == BOX3_W && spec.h == BOX3_H { return 2 }
+    if spec.round && spec.w >= 300 && spec.w % 3 == 0 && spec.h % 3 == 0 { return 3 }
+    if spec.w >= 240 && spec.w % 2 == 0 && spec.h % 2 == 0 { return 2 }
+    1
+}
+
+priv fn safe_insets(spec: DisplaySpec) -> ui.Insets {
+    let sx = spec.safe_x.to_f32()
+    let sy = spec.safe_y.to_f32()
+    let rx = (spec.w - spec.safe_x - spec.safe_w).to_f32()
+    let ry = (spec.h - spec.safe_y - spec.safe_h).to_f32()
+    ui.Insets { left: sx, top: sy, right: rx, bottom: ry }
+}
+
+priv fn nav_bar_px(spec: DisplaySpec, art_scale: u32) -> f32 {
+    let logical: u32 = if spec.round { 16 } else { 24 }
+    (logical * art_scale).to_f32()
+}
+
+priv fn panel_style<Msg>(mut v: ui.View<Msg>, bg: Color, border: Color, art_scale: u32, pad: ui.Insets) -> ui.StyleId {
+    let s = art_scale.to_f32()
+    v.style(ui.Style {
+        bg: .Some(to_ui_color(bg)),
+        border: .Some(to_ui_color(border)),
+        border_w: s,
+        radius: s,
+        pad,
+    })
+}
+
+priv fn sharp_style<Msg>(mut v: ui.View<Msg>, bg: Color, border: Option<Color>, border_w: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(to_ui_color(bg)),
+        border: match border {
+            .Some(c) => .Some(to_ui_color(c))
+            .None => .None
+        },
+        border_w,
+        radius: 0.0,
+        pad: ui.Insets.zero(),
+    })
+}
+
+priv fn text_style<Msg>(mut v: ui.View<Msg>, scale: u32, bold: bool, align: ui.TextAlign, color: Color) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(to_ui_color(color)),
+        font: dogica_font(scale, bold, align),
+        text_align: .Some(align),
+        pad: ui.Insets.zero(),
+    })
+}
+
+priv fn add_action(mut actions: Vec<BoardActionEntry>, id: str, action: str, arg: str) -> BoardMsg {
+    let idx = actions.len().to_u32()
+    actions.push(BoardActionEntry {
+        id: id.clone(),
+        action: action.clone(),
+        arg: arg.clone(),
+    })
+    BoardMsg { action_idx: idx }
+}
+
+priv fn make_darkened_bg_image(spec: DisplaySpec, art_scale: u32, bg_opt: Option<PixelImage>) -> PixelImage {
+    let lw = spec.w / art_scale
+    let lh = spec.h / art_scale
+    let c = PixelCanvas.new(lw, lh)
+    c.darken_background(bg_opt)
+    PixelImage { w: lw, h: lh, rgba: move c.pixels }
+}
+
+priv fn make_home_bg_image(spec: DisplaySpec, art_scale: u32, bg_opt: Option<PixelImage>, grade: u8, sleeping: bool) -> PixelImage {
+    let lw = spec.w / art_scale
+    let lh = spec.h / art_scale
+    let c = PixelCanvas.new(lw, lh)
+    if sleeping {
+        c.fill(COLOR_PANEL_BG)
+    } else {
+        match bg_opt {
+            .Some(bg) if bg.w > 0 && bg.h > 0 && bg.rgba.len() >= bg.w.to_u64() * bg.h.to_u64() * 4 => {
+                let ox = (lw.to_i32() - bg.w.to_i32()) / 2
+                let oy = (lh.to_i32() - bg.h.to_i32()) / 2
+                c.blit_image(ox, oy, bg)
+            }
+            _ => draw_default_pixel_background(mut c)
+        }
+        c.apply_lut(grade)
+    }
+    PixelImage { w: lw, h: lh, rgba: move c.pixels }
+}
+
+priv fn prepare_nav(mut actions: Vec<BoardActionEntry>, page: u32, total_pages: u32, border: Color) -> PreparedNav {
+    let prev_msg: Option<BoardMsg> = if page > 0 {
+        .Some(add_action(mut actions, "menu-prev", "menu-page", std.text.show(page - 1)))
+    } else {
+        .None
+    }
+    let back_msg = add_action(mut actions, "menu-back", "menu-back", "")
+    let next_msg: Option<BoardMsg> = if page + 1 < total_pages {
+        .Some(add_action(mut actions, "menu-next", "menu-page", std.text.show(page + 1)))
+    } else {
+        .None
+    }
+    PreparedNav { page, total_pages, prev_msg, back_msg, next_msg, border }
+}
+
+// ---- Preparation phase: register screen images & actions -------------------
+
+priv fn prepare_screen(
+    spec: DisplaySpec,
+    art_scale: u32,
+    screen: BoardScreen,
+    mut bank: BoardImageBank,
+    mut actions: Vec<BoardActionEntry>,
+) -> PreparedScreen {
+    bank.clear()
+    actions.clear()
+    let s_f = art_scale.to_f32()
+
+    match screen {
+        .Home { state } => {
+            let caption = state.caption.trim()
+            let sleeping = state.status is .Sleeping
+            let is_compact_top = !caption.is_empty()
+                && ((state.status is .Idle) || (state.status is .Recording) || sleeping)
+
+            let bg_img = make_home_bg_image(spec, art_scale, state.bg_rgba.clone(), state.grade, sleeping)
+            let bg_id = bank.register(move bg_img)
+
+            let (pose_img, pose_w_px, pose_h_px, pose_y_px): (PixelImage, f32, f32, f32) =
+                if state.pose_rgba.is_none() && state.portrait_rgb565.is_some() && state.portrait_side > 0 {
+                    let ps = state.portrait_side
+                    let img = match state.portrait_rgb565 {
+                        .Some(buf) => rgb565_sprite_to_image(buf.view_of(), ps, TRANSPARENT_KEY_565)
+                        .None => PixelImage { w: 1, h: 1, rgba: Vec.zeroed_u8(4) }
+                    }
+                    (move img, ps.to_f32(), ps.to_f32(), (spec.safe_y + 10).to_f32())
+                } else {
+                    let raw_pose = match state.pose_rgba {
+                        .Some(img) if img.w > 0 && img.h > 0 => img.clone()
+                        _ => {
+                            let ph = placeholder_poses_rgba()
+                            ph[pose_index_for_status(state.status)].clone()
+                        }
+                    }
+                    let graded_rgba = raw_pose.rgba.clone()
+                    if !sleeping {
+                        apply_atmosphere_lut(mut graded_rgba, state.grade)
+                    }
+                    let sy0_l = (spec.safe_y / art_scale).to_i32()
+                    let py_l = if !caption.is_empty() && !is_compact_top {
+                        let cand = sy0_l - 4
+                        if cand < 4 { 4i32 } else { cand }
+                    } else if is_compact_top {
+                        sy0_l + 8
+                    } else {
+                        sy0_l + 2
+                    }
+                    let pw = (raw_pose.w * art_scale).to_f32()
+                    let ph_px = (raw_pose.h * art_scale).to_f32()
+                    let img = PixelImage { w: raw_pose.w, h: raw_pose.h, rgba: move graded_rgba }
+                    (move img, pw, ph_px, (py_l.to_u32() * art_scale).to_f32())
+                }
+            let pose_id = bank.register(move pose_img)
+
+            let status_img: Option<ui.ImageId> = match status_sprite(state.status) {
+                .Some(spr) => .Some(bank.register(sprite_to_image(spr.view_of())))
+                .None => .None
+            }
+
+            let listen_msg: Option<BoardMsg> = .None
+            let intercom_msg: Option<BoardMsg> = .None
+            let menu_msg: Option<BoardMsg> = .None
+            let cancel_msg: Option<BoardMsg> = .None
+            let send_msg: Option<BoardMsg> = .None
+            let stop_msg: Option<BoardMsg> = .None
+            let intercom_icon: Option<ui.ImageId> = .None
+            let intercom_icon_px: f32 = 0.0
+
+            match state.status {
+                .Idle | .Sleeping => {
+                    listen_msg = .Some(add_action(mut actions, "listen", "listen", ""))
+                    if state.show_intercom {
+                        intercom_msg = .Some(add_action(mut actions, "intercom", "menu-open", "intercom"))
+                        if spec.round {
+                            let mini = mini_intercom_sprite()
+                            intercom_icon = .Some(bank.register(sprite_to_image(mini.view_of())))
+                            intercom_icon_px = 8.0 * s_f
+                        } else if menu_sprite("intercom") is .Some(spr) {
+                            intercom_icon = .Some(bank.register(sprite_to_image(spr.view_of())))
+                            intercom_icon_px = 12.0 * s_f
+                        }
+                    }
+                    menu_msg = .Some(add_action(mut actions, "menu", "menu-open", "menu"))
+                }
+                .Recording => {
+                    cancel_msg = .Some(add_action(mut actions, "rec-cancel", "rec-cancel", ""))
+                    send_msg = .Some(add_action(mut actions, "rec-send", "rec-send", ""))
+                }
+                .Thinking | .Speaking => {
+                    stop_msg = .Some(add_action(mut actions, "stop", "stop", ""))
+                }
+            }
+
+            .Home(PreparedHome {
+                bg_id,
+                pose_id,
+                pose_w: pose_w_px,
+                pose_h: pose_h_px,
+                pose_y: pose_y_px,
+                status_img,
+                status: state.status,
+                caption,
+                is_compact_top,
+                show_intercom: state.show_intercom,
+                intercom_icon,
+                intercom_icon_px,
+                listen_msg,
+                intercom_msg,
+                menu_msg,
+                cancel_msg,
+                send_msg,
+                stop_msg,
+            })
+        }
+
+        .Menu { title, items, page: page_in, theme, active_id } => {
+            let th = effective_theme(theme)
+            let bg_id = bank.register(make_darkened_bg_image(spec, art_scale, th.bg.clone()))
+            let cols: u32 = if spec.round { 1 } else { 2 }
+            let rows: u32 = 3
+            let per_page = cols * rows
+            let count = items.len().to_u32()
+            let total_pages: u32 = if count == 0 { 1 } else { (count + per_page - 1) / per_page }
+            let page = if page_in >= total_pages { total_pages - 1 } else { page_in }
+            let nav = prepare_nav(mut actions, page, total_pages, th.border)
+
+            let tiles: Vec<PreparedTile> = []
+            let start = page * per_page
+            for idx in 0u32..per_page {
+                let item_i = start + idx
+                if item_i >= count { break }
+                let it = items[item_i.to_u64()]
+                let act = if it.action.is_empty() { it.id.clone() } else { it.action.clone() }
+                let arg = if it.arg.is_empty() { it.id.clone() } else { it.arg.clone() }
+                let msg = add_action(mut actions, it.id, act, arg)
+                let active = !active_id.is_empty() && (it.id == active_id || it.arg == active_id)
+                let icon_id: Option<ui.ImageId> = if !it.icon.is_empty() {
+                    match menu_sprite(it.icon) {
+                        .Some(spr) => .Some(bank.register(sprite_to_image(spr.view_of())))
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                tiles.push(PreparedTile {
+                    label: it.label.clone(),
+                    icon_id,
+                    active,
+                    msg,
+                })
+            }
+
+            .MenuGrid(PreparedMenuGrid {
+                bg_id,
+                title: title.clone(),
+                title_color: th.accent,
+                border: th.border,
+                cols,
+                rows,
+                tiles: move tiles,
+                nav,
+            })
+        }
+
+        .Voice { voices, active_id, page: page_in, theme } => {
+            let items: Vec<ListItem> = Vec.with_capacity(voices.len())
+            for v in voices {
+                items.push(ListItem {
+                    id: "voice-${v.id}",
+                    label: v.label.clone(),
+                    action: "voice-set",
+                    arg: v.id.clone(),
+                    icon: "voice",
+                })
+            }
+            prepare_screen(
+                spec,
+                art_scale,
+                BoardScreen.Menu { title: "Voice", items: move items, page: page_in, theme: theme.clone(), active_id: active_id.clone() },
+                mut bank,
+                mut actions,
+            )
+        }
+
+        .List { title, items, empty_text, page: page_in, theme } => {
+            let th = effective_theme(theme)
+            let bg_id = bank.register(make_darkened_bg_image(spec, art_scale, th.bg.clone()))
+            let per_page: u32 = if spec.round { 2 } else { 3 }
+            let count = items.len().to_u32()
+            let total_pages: u32 = if count == 0 { 1 } else { (count + per_page - 1) / per_page }
+            let page = if page_in >= total_pages { total_pages - 1 } else { page_in }
+            let nav = prepare_nav(mut actions, page, total_pages, th.border)
+
+            let rows: Vec<PreparedListRow> = []
+            let start = page * per_page
+            for i in 0u32..per_page {
+                let idx = start + i
+                if idx >= count { break }
+                let it = items[idx.to_u64()]
+                let act = if it.action.is_empty() { it.id.clone() } else { it.action.clone() }
+                let arg = if it.arg.is_empty() { it.id.clone() } else { it.arg.clone() }
+                let msg = add_action(mut actions, it.id, act, arg)
+                let icon_id: Option<ui.ImageId> = if !it.icon.is_empty() {
+                    match menu_sprite(it.icon) {
+                        .Some(spr) => .Some(bank.register(sprite_to_image(spr.view_of())))
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                rows.push(PreparedListRow {
+                    label: it.label.clone(),
+                    detail: it.detail.clone(),
+                    icon_id,
+                    msg,
+                })
+            }
+
+            .List(PreparedList {
+                bg_id,
+                title: title.clone(),
+                title_color: th.accent2,
+                border: th.border,
+                empty_text: if empty_text.is_empty() { "Empty" } else { empty_text.clone() },
+                per_page,
+                rows: move rows,
+                nav,
+            })
+        }
+
+        .Detail { title, body, page: page_in, theme } => {
+            let th = effective_theme(theme)
+            let bg_id = bank.register(make_darkened_bg_image(spec, art_scale, th.bg.clone()))
+            let title_h_px = 12 * art_scale
+            let nav_h_px = (if spec.round { 16u32 } else { 24u32 }) * art_scale
+            let panel_h = if spec.safe_h > title_h_px + nav_h_px + 5 * art_scale {
+                spec.safe_h - title_h_px - nav_h_px - 5 * art_scale
+            } else {
+                32u32
+            }
+            let pad: u32 = 8
+            let line_h = FONT_LINE_HEIGHT * spec.body_scale
+            let lines_per_page: u64 = if panel_h > pad * 2 {
+                let cnt = ((panel_h - pad * 2) / line_h).to_u64()
+                if cnt == 0 { 1 } else { cnt }
+            } else {
+                1
+            }
+            let max_w = if spec.safe_w > pad * 2 { spec.safe_w - pad * 2 } else { 16 }
+            let all_lines = wrap_text(body, max_w, spec.body_scale, 200)
+            let total_pages: u32 = if all_lines.is_empty() {
+                1
+            } else {
+                ((all_lines.len() + lines_per_page - 1) / lines_per_page).to_u32()
+            }
+            let page = if page_in >= total_pages { total_pages - 1 } else { page_in }
+            let nav = prepare_nav(mut actions, page, total_pages, th.border)
+
+            let visible: Vec<str> = []
+            let start = page.to_u64() * lines_per_page
+            for i in 0u64..lines_per_page {
+                let idx = start + i
+                if idx >= all_lines.len() { break }
+                visible.push(all_lines[idx].clone())
+            }
+
+            .Detail(PreparedDetail {
+                bg_id,
+                title: if title.is_empty() { "Lark" } else { title.clone() },
+                title_color: th.accent,
+                border: th.border,
+                lines: move visible,
+                nav,
+            })
+        }
+
+        .Volume { level, theme } => {
+            let th = effective_theme(theme)
+            let bg_id = bank.register(make_darkened_bg_image(spec, art_scale, th.bg.clone()))
+            let vol: u32 = if level > 100 { 100 } else { level.to_u32() }
+            let down_msg = add_action(mut actions, "vol-down", "volume-step", "-10")
+            let up_msg = add_action(mut actions, "vol-up", "volume-step", "10")
+            let back_msg = add_action(mut actions, "menu-back", "menu-back", "")
+            .Volume(PreparedVolume {
+                bg_id,
+                title_color: th.accent2,
+                border: th.border,
+                level: vol,
+                down_msg,
+                up_msg,
+                back_msg,
+            })
+        }
+
+        .Pair { companion_name, invite } => {
+            let close_msg = add_action(mut actions, "pair-close", "menu-back", "")
+            let trimmed = invite.trim()
+            let max_qr: u32 = if spec.round {
+                let avail = spec.safe_h - 20 - 36 - 8
+                if avail < spec.safe_w { avail } else { spec.safe_w }
+            } else {
+                let avail_w = spec.safe_w - 104 - 8
+                if avail_w < spec.safe_h { avail_w } else { spec.safe_h }
+            }
+            let (qr_img, qr_side): (Option<ui.ImageId>, f32) = if trimmed.is_empty() {
+                (.None, max_qr.to_f32())
+            } else {
+                match (try qr_encode_str(trimmed, .Low)).ok() {
+                    .Some(qr) => {
+                        let img = qr_to_image(qr, max_qr)
+                        let side = img.w.to_f32()
+                        (.Some(bank.register(move img)), side)
+                    }
+                    .None => (.None, max_qr.to_f32())
+                }
+            }
+            .Pair(PreparedPair {
+                companion_name: companion_name.clone(),
+                qr_img,
+                qr_side,
+                close_msg,
+            })
+        }
+
+        .Stats { stats, page: page_in, theme } => {
+            let th = effective_theme(theme)
+            let bg_id = bank.register(make_darkened_bg_image(spec, art_scale, th.bg.clone()))
+            let per_page: u32 = if spec.round { 3 } else { 4 }
+            let count = stats.len().to_u32()
+            let total_pages: u32 = if count == 0 { 1 } else { (count + per_page - 1) / per_page }
+            let page = if page_in >= total_pages { total_pages - 1 } else { page_in }
+            let nav = prepare_nav(mut actions, page, total_pages, th.border)
+
+            let rows: Vec<PreparedStatRow> = []
+            let start = page * per_page
+            for i in 0u32..per_page {
+                let idx = start + i
+                if idx >= count { break }
+                let st = stats[idx.to_u64()]
+                rows.push(PreparedStatRow {
+                    label: st.label.clone(),
+                    value: st.value.clone(),
+                })
+            }
+
+            .Stats(PreparedStats {
+                bg_id,
+                title_color: th.accent2,
+                border: th.border,
+                per_page,
+                rows: move rows,
+                nav,
+            })
+        }
+
+        .CustomCard { params, theme } => {
+            let th = effective_theme(theme)
+            let bg_id = bank.register(make_darkened_bg_image(spec, art_scale, th.bg.clone()))
+            let back_msg = add_action(mut actions, "menu-back", "menu-back", "")
+            let prog: Option<u32> = match params.progress {
+                .Some(p) => .Some(if p > 100 { 100u32 } else { p.to_u32() })
+                .None => .None
+            }
+            .CustomCard(PreparedCustomCard {
+                bg_id,
+                title: params.title.trim(),
+                heading: params.heading.trim(),
+                body: params.body.trim(),
+                accent: accent_color(params.accent),
+                border: th.border,
+                progress: prog,
+                back_msg,
+            })
+        }
+
+        .CustomCanvas { params, theme } => {
+            let th = effective_theme(theme)
+            let bg_id = bank.register(make_darkened_bg_image(spec, art_scale, th.bg.clone()))
+            let back_msg = add_action(mut actions, "menu-back", "menu-back", "")
+            let caption = params.caption.trim()
+            let hdr_h_px = (if spec.round { 14u32 } else { 18u32 }) * art_scale
+            let cap_h: u32 = if !caption.is_empty() { FONT_LINE_HEIGHT * spec.body_scale + 4 } else { 0 }
+            let avail_w = if spec.safe_w > 6 { spec.safe_w - 6 } else { 16 }
+            let avail_h = if spec.safe_h > hdr_h_px + cap_h + 10 {
+                spec.safe_h - hdr_h_px - cap_h - 10
+            } else {
+                16
+            }
+
+            let max_dim: u64 = 24
+            let grid_rows: u64 = if params.grid.len() > max_dim { max_dim } else { params.grid.len() }
+            let grid_cols: u64 = 0
+            for r in 0u64..grid_rows {
+                let rl = params.grid[r].len()
+                let cl = if rl > max_dim { max_dim } else { rl }
+                if cl > grid_cols { grid_cols = cl }
+            }
+
+            let (art_img, art_w, art_h): (Option<ui.ImageId>, f32, f32) = if grid_rows == 0 || grid_cols == 0 {
+                let side = if avail_w < avail_h { avail_w } else { avail_h }
+                let box_s = if side > 96 { 96u32 } else if side < 16 { 16u32 } else { side }
+                (.None, box_s.to_f32(), box_s.to_f32())
+            } else {
+                let cw = avail_w / grid_cols.to_u32()
+                let ch = avail_h / grid_rows.to_u32()
+                let cell = if cw < ch { cw } else { ch }
+                let cell_px = if cell == 0 { 1u32 } else { cell }
+                let aw = grid_cols.to_u32() * cell_px
+                let ah = grid_rows.to_u32() * cell_px
+                let rgba = Vec.zeroed_u8(grid_cols * grid_rows * 4)
+                for r in 0u64..grid_rows {
+                    let row = params.grid[r]
+                    let rlen = if row.len() > max_dim { max_dim } else { row.len() }
+                    for col in 0u64..grid_cols {
+                        let off = (r * grid_cols + col) * 4
+                        let cval = if col < rlen {
+                            match resolve_canvas_color(row.byte(col), params.palette) {
+                                .Some(c) => c
+                                .None => COLOR_TILE_BG
+                            }
+                        } else {
+                            COLOR_TILE_BG
+                        }
+                        rgba[off] = cval.r
+                        rgba[off + 1] = cval.g
+                        rgba[off + 2] = cval.b
+                        rgba[off + 3] = 255
+                    }
+                }
+                let img = PixelImage { w: grid_cols.to_u32(), h: grid_rows.to_u32(), rgba: move rgba }
+                (.Some(bank.register(move img)), aw.to_f32(), ah.to_f32())
+            }
+
+            .CustomCanvas(PreparedCustomCanvas {
+                bg_id,
+                title: params.title.trim(),
+                caption,
+                accent: accent_color(params.accent),
+                border: th.border,
+                art_img,
+                art_w,
+                art_h,
+                back_msg,
+            })
+        }
+    }
+}
+
+// ---- Reusable declarative pkg/ui chrome components -------------------------
+
+priv fn draw_nav_bar_ui(
+    mut v: ui.View<BoardMsg>,
+    spec: DisplaySpec,
+    art_scale: u32,
+    nav: PreparedNav,
+) {
+    let nav_h = nav_bar_px(spec, art_scale)
+    let gap = (3 * art_scale).to_f32()
+    let btn_st = panel_style(mut v, COLOR_TILE_BG, nav.border, art_scale, ui.Insets.zero())
+    let ink_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_INK)
+    let muted_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_MUTED)
+
+    v.row("nav", ui.Box { w: .Fill, h: .Fixed(nav_h), gap, align: .Center }) { mut v =>
+        if nav.prev_msg is .Some(msg) {
+            v.col("nav_prev", ui.Box { style: btn_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.on_click(msg)
+                v.text_box("lbl", "< Prev", .Fill, .Fill, ink_st)
+            }
+        } else if nav.total_pages > 1 {
+            let p_str = "${nav.page + 1}/${nav.total_pages}"
+            v.col("nav_page_l", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.text_box("lbl", p_str, .Fill, .Fill, muted_st)
+            }
+        } else {
+            v.spacer("nav_l_sp", .Fill, .Fill)
+        }
+
+        v.col("nav_back", ui.Box { style: btn_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.on_click(nav.back_msg)
+            v.text_box("lbl", "Back", .Fill, .Fill, ink_st)
+        }
+
+        if nav.next_msg is .Some(msg) {
+            v.col("nav_next", ui.Box { style: btn_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.on_click(msg)
+                v.text_box("lbl", "Next >", .Fill, .Fill, ink_st)
+            }
+        } else if nav.page > 0 && nav.total_pages > 1 {
+            let p_str = "${nav.page + 1}/${nav.total_pages}"
+            v.col("nav_page_r", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.text_box("lbl", p_str, .Fill, .Fill, muted_st)
+            }
+        } else {
+            v.spacer("nav_r_sp", .Fill, .Fill)
+        }
+    }
+}
+
+priv fn draw_back_header_ui(
+    mut v: ui.View<BoardMsg>,
+    spec: DisplaySpec,
+    art_scale: u32,
+    title: str,
+    border: Color,
+    back_msg: BoardMsg,
+) {
+    let s_f = art_scale.to_f32()
+    let hdr_h = (if spec.round { 14.0 } else { 18.0 }) * s_f
+    let back_w = (if spec.round { 14.0 } else { 20.0 }) * s_f
+    let btn_st = panel_style(mut v, COLOR_TILE_BG, border, art_scale, ui.Insets.zero())
+    let back_lbl_st = text_style(mut v, spec.body_scale, true, .Center, COLOR_INK)
+    let title_st = text_style(mut v, spec.body_scale, true, .Left, COLOR_MUTED)
+
+    v.row("hdr_bar", ui.Box { w: .Fill, h: .Fixed(hdr_h), gap: 2.0 * s_f, align: .Center }) { mut v =>
+        v.on_click(back_msg)
+        v.col("hdr_back", ui.Box { style: btn_st, w: .Fixed(back_w), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text_box("lbl", "<", .Fill, .Fill, back_lbl_st)
+        }
+        if !title.is_empty() {
+            v.text_box("hdr_title", title, .Fill, .Fill, title_st)
+        } else {
+            v.spacer("hdr_sp", .Fill, .Fill)
+        }
+    }
+}
+
+// ---- Master pkg/ui declarative draw() for all 10 board screens -------------
+
+priv fn draw_board_model(m: BoardDrawModel, mut v: ui.View<BoardMsg>) {
+    let spec = m.spec
+    let art_scale = m.art_scale
+    let s_f = art_scale.to_f32()
+    let wf = spec.w.to_f32()
+    let hf = spec.h.to_f32()
+    let safe_pad = safe_insets(spec)
+
+    match m.screen {
+        .Empty => {
+            let bg_st = sharp_style(mut v, COLOR_PANEL_BG, .None, 0.0)
+            v.rect("empty_bg", ui.Box { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
+        }
+
+        .Home(h) => {
+            v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
+                // Layer 1: Full-screen background image (also full-screen listen target when Idle/Sleeping).
+                v.image("bg", ui.Size { w: wf, h: hf }, h.bg_id)
+                if h.listen_msg is .Some(lmsg) {
+                    v.on_click(lmsg)
+                }
+
+                // Layer 2: Companion portrait centered horizontally at exact vertical offset.
+                v.col("pose_layer", ui.Box {
+                    w: .Fill,
+                    h: .Fill,
+                    align: .Center,
+                    pad: ui.Insets { top: h.pose_y, left: 0.0, right: 0.0, bottom: 0.0 },
+                }) { mut v =>
+                    v.image("pose", ui.Size { w: h.pose_w, h: h.pose_h }, h.pose_id)
+                }
+
+                // Layer 3: Safe-area UI chrome (top pill + status badge, spacer, bottom controls).
+                v.col("chrome", ui.Box { w: .Fill, h: .Fill, pad: safe_pad }) { mut v =>
+                    let badge_size = 10.0 * s_f
+                    let spr_size = 8.0 * s_f
+                    let pill_h = (if spec.round { 10.0 } else { 12.0 }) * s_f
+
+                    // Top bar (compact caption pill and/or 8x8 status badge).
+                    if h.is_compact_top || h.status_img.is_some() {
+                        v.row("top_row", ui.Box { w: .Fill, h: .Fixed(std.num.max<f32>(pill_h, badge_size)), gap: 2.0 * s_f, align: .Start }) { mut v =>
+                            if h.is_compact_top {
+                                let p_border = if h.status is .Recording { COLOR_PEACH } else { COLOR_PANEL_BORDER }
+                                let p_ink = if h.status is .Recording { COLOR_PEACH } else { COLOR_INK }
+                                let pill_st = panel_style(mut v, COLOR_PANEL_BG, p_border, art_scale, ui.Insets.xy(4.0, 0.0))
+                                let cap_st = text_style(mut v, spec.body_scale, false, .Center, p_ink)
+                                v.col("cap_pill", ui.Box { style: pill_st, w: .Fill, h: .Fixed(pill_h), align: .Center, justify: .Center }) { mut v =>
+                                    v.text_box("cap_txt", h.caption, .Fill, .Fill, cap_st)
+                                }
+                            } else {
+                                v.spacer("top_sp", .Fill, .Fixed(1.0))
+                            }
+                            if h.status_img is .Some(sid) {
+                                let badge_st = panel_style(mut v, COLOR_PANEL_BG, COLOR_PANEL_BORDER, art_scale, ui.Insets.all(s_f))
+                                v.col("status_badge", ui.Box { style: badge_st, w: .Fixed(badge_size), h: .Fixed(badge_size), align: .Center, justify: .Center }) { mut v =>
+                                    v.image("status_spr", ui.Size { w: spr_size, h: spr_size }, sid)
+                                }
+                            }
+                        }
+                    }
+
+                    v.spacer("mid_sp", .Fill, .Fill)
+
+                    // Bottom controls / speech bubble.
+                    let btn_h = nav_bar_px(spec, art_scale)
+                    match h.status {
+                        .Idle | .Sleeping => {
+                            v.row("home_btns", ui.Box { w: .Fill, h: .Fixed(btn_h), align: .Center }) { mut v =>
+                                if h.show_intercom {
+                                    if h.intercom_msg is .Some(ic_msg) {
+                                        let ic_w = (if spec.round { 36.0 } else { 54.0 }) * s_f
+                                        let ic_st = panel_style(mut v, COLOR_PANEL_BG, COLOR_PEACH, art_scale, ui.Insets.xy(2.0 * s_f, 0.0))
+                                        let ic_txt_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_PEACH)
+                                        v.row("btn_intercom", ui.Box { style: ic_st, w: .Fixed(ic_w), h: .Fill, gap: s_f, align: .Center }) { mut v =>
+                                            v.on_click(ic_msg)
+                                            if h.intercom_icon is .Some(icid) {
+                                                v.image("ic_spr", ui.Size { w: h.intercom_icon_px, h: h.intercom_icon_px }, icid)
+                                            }
+                                            v.text_box("ic_lbl", "Call", .Fill, .Fill, ic_txt_st)
+                                        }
+                                    }
+                                }
+                                v.spacer("btn_gap", .Fill, .Fixed(1.0))
+                                if h.menu_msg is .Some(m_msg) {
+                                    let menu_w = (if spec.round { 28.0 } else { 40.0 }) * s_f
+                                    let m_st = panel_style(mut v, COLOR_PANEL_BG, COLOR_PANEL_BORDER, art_scale, ui.Insets.zero())
+                                    let m_txt_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_INK)
+                                    v.col("btn_menu", ui.Box { style: m_st, w: .Fixed(menu_w), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                        v.on_click(m_msg)
+                                        v.text_box("menu_lbl", "Menu", .Fill, .Fill, m_txt_st)
+                                    }
+                                }
+                            }
+                        }
+                        .Recording => {
+                            let gap = 4.0 * s_f
+                            let c_st = panel_style(mut v, COLOR_TILE_BG, COLOR_DANGER, art_scale, ui.Insets.zero())
+                            let s_st = panel_style(mut v, COLOR_TILE_BG, COLOR_MINT, art_scale, ui.Insets.zero())
+                            let c_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_DANGER)
+                            let s_txt = text_style(mut v, spec.body_scale, true, .Center, COLOR_MINT)
+                            v.row("rec_btns", ui.Box { w: .Fill, h: .Fixed(btn_h), gap, align: .Center }) { mut v =>
+                                if h.cancel_msg is .Some(cmsg) {
+                                    v.col("btn_cancel", ui.Box { style: c_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                        v.on_click(cmsg)
+                                        v.text_box("lbl", "Cancel", .Fill, .Fill, c_txt)
+                                    }
+                                }
+                                if h.send_msg is .Some(smsg) {
+                                    v.col("btn_send", ui.Box { style: s_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                        v.on_click(smsg)
+                                        v.text_box("lbl", "Send", .Fill, .Fill, s_txt)
+                                    }
+                                }
+                            }
+                        }
+                        .Thinking | .Speaking => {
+                            if h.stop_msg is .Some(st_msg) {
+                                if h.caption.is_empty() {
+                                    let btn_w = (if spec.round { 42.0 } else { 48.0 }) * s_f
+                                    let stop_st = panel_style(mut v, COLOR_PANEL_BG, COLOR_DANGER, art_scale, ui.Insets.zero())
+                                    let stop_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_DANGER)
+                                    v.row("stop_row", ui.Box { w: .Fill, h: .Fixed(btn_h), justify: .Center, align: .Center }) { mut v =>
+                                        v.col("btn_stop", ui.Box { style: stop_st, w: .Fixed(btn_w), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                            v.on_click(st_msg)
+                                            v.text_box("lbl", "Stop", .Fill, .Fill, stop_txt)
+                                        }
+                                    }
+                                } else {
+                                    let box_h = (if spec.round { 30.0 } else { 34.0 }) * s_f
+                                    let bub_st = panel_style(mut v, COLOR_PANEL_BG, COLOR_PANEL_BORDER, art_scale, ui.Insets.all(8.0))
+                                    let bub_txt = text_style(mut v, spec.body_scale, false, .Left, COLOR_INK)
+                                    v.col("speech_box", ui.Box { style: bub_st, w: .Fill, h: .Fixed(box_h) }) { mut v =>
+                                        v.on_click(st_msg)
+                                        v.text_box("speech_txt", h.caption, .Fill, .Fill, bub_txt)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        .MenuGrid(g) => {
+            let title_h = 12.0 * s_f
+            let gap_x = (if spec.round { 4.0 } else { 2.0 }) * s_f
+            let gap_y = 2.0 * s_f
+            let title_st = text_style(mut v, spec.title_scale, true, .Center, g.title_color)
+            let icon_px = 12.0 * s_f
+            let tile_pad_l = (if spec.round { 4.0 } else { 3.0 }) * s_f
+            let tile_pad_r = 2.0 * s_f
+            let tile_gap = (if spec.round { 3.0 } else { 2.0 }) * s_f
+            let tile_pad = ui.Insets { left: tile_pad_l, top: 0.0, right: tile_pad_r, bottom: 0.0 }
+
+            v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
+                v.image("bg", ui.Size { w: wf, h: hf }, g.bg_id)
+                v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 2.0 * s_f, pad: safe_pad }) { mut v =>
+                    v.text_box("title", g.title, .Fill, .Fixed(title_h), title_st)
+
+                    v.col("grid", ui.Box { w: .Fill, h: .Fill, gap: gap_y }) { mut v =>
+                        for row_i in 0u32..g.rows {
+                            v.row_ix(row_i.to_u64(), ui.Box { w: .Fill, h: .Fill, gap: gap_x }) { mut v =>
+                                for col_i in 0u32..g.cols {
+                                    let idx = (row_i * g.cols + col_i).to_u64()
+                                    if idx < g.tiles.len() {
+                                        let tile = g.tiles[idx]
+                                        let bcol = if tile.active { COLOR_MINT } else { g.border }
+                                        let icol = if tile.active { COLOR_MINT } else { COLOR_INK }
+                                        let t_st = panel_style(mut v, COLOR_TILE_BG, bcol, art_scale, tile_pad)
+                                        let lbl_st = text_style(mut v, spec.body_scale, false, .Left, icol)
+                                        v.row_ix(col_i.to_u64(), ui.Box { style: t_st, w: .Fill, h: .Fill, gap: tile_gap, align: .Center }) { mut v =>
+                                            v.on_click(tile.msg)
+                                            if tile.icon_id is .Some(iid) {
+                                                v.image("icon", ui.Size { w: icon_px, h: icon_px }, iid)
+                                            }
+                                            v.text_box("lbl", tile.label, .Fill, .Fill, lbl_st)
+                                        }
+                                    } else {
+                                        v.spacer("empty_${row_i}_${col_i}", .Fill, .Fill)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    draw_nav_bar_ui(mut v, spec, art_scale, g.nav)
+                }
+            }
+        }
+
+        .List(lst) => {
+            let title_h = 12.0 * s_f
+            let title_st = text_style(mut v, spec.title_scale, true, .Center, lst.title_color)
+            let muted_center = text_style(mut v, spec.body_scale, false, .Center, COLOR_MUTED)
+            let lbl_st = text_style(mut v, spec.body_scale, true, .Left, COLOR_INK)
+            let det_st = text_style(mut v, spec.body_scale, false, .Left, COLOR_MUTED)
+            let icon_px = 12.0 * s_f
+            let row_pad = ui.Insets { left: 4.0 * s_f, top: 2.0 * s_f, right: 3.0 * s_f, bottom: 2.0 * s_f }
+            let row_st = panel_style(mut v, COLOR_TILE_BG, lst.border, art_scale, row_pad)
+            let empty_st = panel_style(mut v, COLOR_TILE_BG, lst.border, art_scale, ui.Insets.zero())
+
+            v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
+                v.image("bg", ui.Size { w: wf, h: hf }, lst.bg_id)
+                v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 2.0 * s_f, pad: safe_pad }) { mut v =>
+                    v.text_box("title", lst.title, .Fill, .Fixed(title_h), title_st)
+
+                    if lst.rows.is_empty() {
+                        v.col("empty_panel", ui.Box { style: empty_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.text_box("empty_lbl", lst.empty_text, .Fill, .Fill, muted_center)
+                        }
+                    } else {
+                        let gap_y = 3.0 * s_f
+                        v.col("rows", ui.Box { w: .Fill, h: .Fill, gap: gap_y }) { mut v =>
+                            for i in 0u32..lst.per_page {
+                                let idx = i.to_u64()
+                                if idx < lst.rows.len() {
+                                    let row = lst.rows[idx]
+                                    v.row_ix(idx, ui.Box { style: row_st, w: .Fill, h: .Fill, gap: 3.0 * s_f, align: .Center }) { mut v =>
+                                        v.on_click(row.msg)
+                                        if row.icon_id is .Some(iid) {
+                                            v.image("icon", ui.Size { w: icon_px, h: icon_px }, iid)
+                                        }
+                                        if !row.detail.is_empty() {
+                                            let line_h = (FONT_LINE_HEIGHT * spec.body_scale).to_f32()
+                                            v.col("txt", ui.Box { w: .Fill, h: .Fill, justify: .Center }) { mut v =>
+                                                v.text_box("lbl", row.label, .Fill, .Fixed(line_h), lbl_st)
+                                                v.text_box("det", row.detail, .Fill, .Fixed(line_h), det_st)
+                                            }
+                                        } else {
+                                            v.text_box("lbl", row.label, .Fill, .Fill, lbl_st)
+                                        }
+                                    }
+                                } else {
+                                    v.spacer("row_sp_${i}", .Fill, .Fill)
+                                }
+                            }
+                        }
+                    }
+
+                    draw_nav_bar_ui(mut v, spec, art_scale, lst.nav)
+                }
+            }
+        }
+
+        .Detail(d) => {
+            let title_h = 12.0 * s_f
+            let title_st = text_style(mut v, spec.body_scale, true, .Center, d.title_color)
+            let body_st = text_style(mut v, spec.body_scale, false, .Left, COLOR_INK)
+            let panel_st = panel_style(mut v, COLOR_TILE_BG, d.border, art_scale, ui.Insets.all(8.0))
+            let line_h = (FONT_LINE_HEIGHT * spec.body_scale).to_f32()
+
+            v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
+                v.image("bg", ui.Size { w: wf, h: hf }, d.bg_id)
+                v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 2.0 * s_f, pad: safe_pad }) { mut v =>
+                    v.text_box("title", d.title, .Fill, .Fixed(title_h), title_st)
+                    v.col("detail_panel", ui.Box { style: panel_st, w: .Fill, h: .Fill }) { mut v =>
+                        for i in 0u64..d.lines.len() {
+                            v.text_box("ln_${i}", d.lines[i], .Fill, .Fixed(line_h), body_st)
+                        }
+                    }
+                    draw_nav_bar_ui(mut v, spec, art_scale, d.nav)
+                }
+            }
+        }
+
+        .Volume(vol) => {
+            let title_h = 12.0 * s_f
+            let pct_h = 12.0 * s_f
+            let bar_h = (if spec.round { 8.0 } else { 10.0 }) * s_f
+            let nav_h = nav_bar_px(spec, art_scale)
+            let title_st = text_style(mut v, spec.title_scale, true, .Center, vol.title_color)
+            let pct_st = text_style(mut v, 3, true, .Center, COLOR_INK)
+            let bar_outer_st = panel_style(mut v, COLOR_PANEL_BG, vol.border, art_scale, ui.Insets.all(s_f))
+            let bar_fill_st = sharp_style(mut v, COLOR_MINT, .None, 0.0)
+            let minus_st = panel_style(mut v, COLOR_TILE_BG, COLOR_SKY, art_scale, ui.Insets.zero())
+            let plus_st = panel_style(mut v, COLOR_TILE_BG, COLOR_MINT, art_scale, ui.Insets.zero())
+            let minus_txt = text_style(mut v, 3, true, .Center, COLOR_SKY)
+            let plus_txt = text_style(mut v, 3, true, .Center, COLOR_MINT)
+            let back_st = panel_style(mut v, COLOR_TILE_BG, vol.border, art_scale, ui.Insets.zero())
+            let back_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_INK)
+
+            let inner_w_px = if spec.safe_w > art_scale * 2 { spec.safe_w - art_scale * 2 } else { 0u32 }
+            let fill_w = ((inner_w_px * vol.level) / 100u32).to_f32()
+            let back_w = (if spec.round { 36.0 } else { 56.0 }) * s_f
+
+            v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
+                v.image("bg", ui.Size { w: wf, h: hf }, vol.bg_id)
+                v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 4.0 * s_f, pad: safe_pad }) { mut v =>
+                    v.text_box("title", "Volume", .Fill, .Fixed(title_h), title_st)
+                    v.text_box("pct", "${vol.level}%", .Fill, .Fixed(pct_h), pct_st)
+                    v.row("bar", ui.Box { style: bar_outer_st, w: .Fill, h: .Fixed(bar_h) }) { mut v =>
+                        if fill_w > 0.0 {
+                            v.rect("fill", ui.Box { style: bar_fill_st, w: .Fixed(fill_w), h: .Fill })
+                        }
+                    }
+                    v.row("ctrl", ui.Box { w: .Fill, h: .Fill, gap: 4.0 * s_f }) { mut v =>
+                        v.col("vol_down", ui.Box { style: minus_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.on_click(vol.down_msg)
+                            v.text_box("lbl", "-", .Fill, .Fill, minus_txt)
+                        }
+                        v.col("vol_up", ui.Box { style: plus_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.on_click(vol.up_msg)
+                            v.text_box("lbl", "+", .Fill, .Fill, plus_txt)
+                        }
+                    }
+                    v.row("back_row", ui.Box { w: .Fill, h: .Fixed(nav_h), justify: .Center, align: .Center }) { mut v =>
+                        v.col("vol_back", ui.Box { style: back_st, w: .Fixed(back_w), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.on_click(vol.back_msg)
+                            v.text_box("lbl", "Back", .Fill, .Fill, back_txt)
+                        }
+                    }
+                }
+            }
+        }
+
+        .Pair(p) => {
+            let bg_st = sharp_style(mut v, COLOR_PANEL_BG, .None, 0.0)
+            let close_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, art_scale, ui.Insets.zero())
+            let close_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_INK)
+            let no_inv_st = sharp_style(mut v, COLOR_TILE_BG, .None, 0.0)
+            let muted_center = text_style(mut v, spec.body_scale, false, .Center, COLOR_MUTED)
+
+            if spec.round {
+                let hdr_st = text_style(mut v, spec.body_scale, true, .Center, COLOR_INK)
+                let prompt = if p.companion_name.is_empty() { "Scan to pair" } else { "Pair ${p.companion_name}" }
+                v.col("root", ui.Box { style: bg_st, w: .Fixed(wf), h: .Fixed(hf), gap: 4.0, align: .Center, pad: safe_pad }) { mut v =>
+                    v.text_box("hdr", prompt, .Fill, .Fixed(20.0), hdr_st)
+                    v.col("qr_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        if p.qr_img is .Some(qid) {
+                            v.image("qr", ui.Size { w: p.qr_side, h: p.qr_side }, qid)
+                        } else {
+                            v.col("no_qr", ui.Box { style: no_inv_st, w: .Fixed(p.qr_side), h: .Fixed(p.qr_side), align: .Center, justify: .Center }) { mut v =>
+                                v.text_box("lbl", "No invite", .Fill, .Fill, muted_center)
+                            }
+                        }
+                    }
+                    v.col("pair_close", ui.Box { style: close_st, w: .Fixed(112.0), h: .Fixed(36.0), align: .Center, justify: .Center }) { mut v =>
+                        v.on_click(p.close_msg)
+                        v.text_box("lbl", "Close", .Fill, .Fill, close_txt)
+                    }
+                }
+            } else {
+                let h_st = text_style(mut v, spec.body_scale, true, .Left, COLOR_PEACH)
+                let sub_st = text_style(mut v, spec.body_scale, false, .Left, COLOR_MUTED)
+                let heading = if p.companion_name.is_empty() { "Pair" } else { p.companion_name }
+                v.row("root", ui.Box { style: bg_st, w: .Fixed(wf), h: .Fixed(hf), gap: 8.0, pad: safe_pad }) { mut v =>
+                    v.col("left", ui.Box { w: .Fixed(104.0), h: .Fill, gap: 8.0 }) { mut v =>
+                        v.text_box("hdr", heading, .Fill, .Fixed(22.0), h_st)
+                        v.text_box("sub", "Scan with Delta Chat", .Fill, .Fill, sub_st)
+                        v.col("pair_close", ui.Box { style: close_st, w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center }) { mut v =>
+                            v.on_click(p.close_msg)
+                            v.text_box("lbl", "Close", .Fill, .Fill, close_txt)
+                        }
+                    }
+                    v.col("qr_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        if p.qr_img is .Some(qid) {
+                            v.image("qr", ui.Size { w: p.qr_side, h: p.qr_side }, qid)
+                        } else {
+                            v.col("no_qr", ui.Box { style: no_inv_st, w: .Fixed(p.qr_side), h: .Fixed(p.qr_side), align: .Center, justify: .Center }) { mut v =>
+                                v.text_box("lbl", "No invite", .Fill, .Fill, muted_center)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        .Stats(st) => {
+            let title_h = 12.0 * s_f
+            let title_st = text_style(mut v, spec.title_scale, true, .Center, st.title_color)
+            let empty_st = panel_style(mut v, COLOR_TILE_BG, st.border, art_scale, ui.Insets.zero())
+            let muted_center = text_style(mut v, spec.body_scale, false, .Center, COLOR_MUTED)
+            let row_st = panel_style(mut v, COLOR_TILE_BG, st.border, art_scale, ui.Insets.xy(8.0, 0.0))
+            let lbl_st = text_style(mut v, spec.body_scale, false, .Left, COLOR_MUTED)
+            let val_st = text_style(mut v, spec.body_scale, true, .Right, COLOR_INK)
+
+            v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
+                v.image("bg", ui.Size { w: wf, h: hf }, st.bg_id)
+                v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 2.0 * s_f, pad: safe_pad }) { mut v =>
+                    v.text_box("title", "Stats", .Fill, .Fixed(title_h), title_st)
+
+                    if st.rows.is_empty() {
+                        v.col("empty_panel", ui.Box { style: empty_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            v.text_box("lbl", "No stats", .Fill, .Fill, muted_center)
+                        }
+                    } else {
+                        v.col("rows", ui.Box { w: .Fill, h: .Fill, gap: 2.0 * s_f }) { mut v =>
+                            for i in 0u32..st.per_page {
+                                let idx = i.to_u64()
+                                if idx < st.rows.len() {
+                                    let r = st.rows[idx]
+                                    v.row_ix(idx, ui.Box { style: row_st, w: .Fill, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                                        v.text_box("lbl", r.label, .Fill, .Fill, lbl_st)
+                                        v.text_box("val", r.value, .Fill, .Fill, val_st)
+                                    }
+                                } else {
+                                    v.spacer("stat_sp_${i}", .Fill, .Fill)
+                                }
+                            }
+                        }
+                    }
+
+                    draw_nav_bar_ui(mut v, spec, art_scale, st.nav)
+                }
+            }
+        }
+
+        .CustomCard(cc) => {
+            let card_st = panel_style(mut v, COLOR_TILE_BG, cc.accent, art_scale, ui.Insets.all(s_f))
+            let stripe_st = sharp_style(mut v, cc.accent, .None, 0.0)
+            let hero_st = text_style(mut v, 3, true, .Center, cc.accent)
+            let sub_h_st = text_style(mut v, spec.body_scale, true, .Center, cc.accent)
+            let body_st = text_style(mut v, spec.body_scale, false, .Left, COLOR_INK)
+            let pct_st = text_style(mut v, spec.body_scale, true, .Right, cc.accent)
+            let bar_outer_st = panel_style(mut v, COLOR_PANEL_BG, cc.border, art_scale, ui.Insets.all(s_f))
+            let bar_fill_st = sharp_style(mut v, cc.accent, .None, 0.0)
+
+            let inner_w = if spec.safe_w > 20 { spec.safe_w - 20 } else { 16 }
+            let hero_fits = !cc.heading.is_empty() && measure_text(cc.heading, 3) <= inner_w
+
+            v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
+                v.image("bg", ui.Size { w: wf, h: hf }, cc.bg_id)
+                v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 2.0 * s_f, pad: safe_pad }) { mut v =>
+                    draw_back_header_ui(mut v, spec, art_scale, cc.title, cc.border, cc.back_msg)
+                    v.col("card", ui.Box { style: card_st, w: .Fill, h: .Fill }) { mut v =>
+                        v.rect("stripe", ui.Box { style: stripe_st, w: .Fill, h: .Fixed(2.0 * s_f) })
+                        v.col("content", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                            if !cc.heading.is_empty() {
+                                if hero_fits {
+                                    let hh = (FONT_LINE_HEIGHT * 3).to_f32()
+                                    v.text_box("heading", cc.heading, .Fill, .Fixed(hh), hero_st)
+                                } else {
+                                    let hh = (FONT_LINE_HEIGHT * spec.body_scale * 2).to_f32()
+                                    v.text_box("heading", cc.heading, .Fill, .Fixed(hh), sub_h_st)
+                                }
+                            }
+                            if !cc.body.is_empty() {
+                                v.text_box("body", cc.body, .Fill, .Fill, body_st)
+                            } else {
+                                v.spacer("body_sp", .Fill, .Fill)
+                            }
+                            if cc.progress is .Some(pct) {
+                                let bar_h = (if spec.round { 6.0 } else { 8.0 }) * s_f
+                                let track_w_px = if spec.safe_w > 24 + art_scale * 2 {
+                                    spec.safe_w - 24 - art_scale * 2
+                                } else {
+                                    16u32
+                                }
+                                let fill_w = if pct == 0 {
+                                    0.0
+                                } else {
+                                    let fw = (track_w_px * pct + 50) / 100
+                                    let clamped = if fw < 1 { 1u32 } else if fw > track_w_px { track_w_px } else { fw }
+                                    clamped.to_f32()
+                                }
+                                v.text_box("pct_lbl", "${pct}%", .Fill, .Fixed((FONT_ASCENT * spec.body_scale).to_f32()), pct_st)
+                                v.row("prog_bar", ui.Box { style: bar_outer_st, w: .Fill, h: .Fixed(bar_h) }) { mut v =>
+                                    if fill_w > 0.0 {
+                                        v.rect("prog_fill", ui.Box { style: bar_fill_st, w: .Fixed(fill_w), h: .Fill })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        .CustomCanvas(cv) => {
+            let frame_st = sharp_style(mut v, COLOR_TILE_BG, .Some(cv.accent), 1.0)
+            let cap_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_INK)
+            let muted_center = text_style(mut v, spec.body_scale, false, .Center, COLOR_MUTED)
+            let cap_h = (FONT_LINE_HEIGHT * spec.body_scale + 4).to_f32()
+
+            v.stack("root", ui.Box { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
+                v.image("bg", ui.Size { w: wf, h: hf }, cv.bg_id)
+                v.col("chrome", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: safe_pad }) { mut v =>
+                    draw_back_header_ui(mut v, spec, art_scale, cv.title, cv.border, cv.back_msg)
+                    v.col("art_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.col("art_frame", ui.Box {
+                            style: frame_st,
+                            w: .Fixed(cv.art_w + 2.0),
+                            h: .Fixed(cv.art_h + 2.0),
+                            align: .Center,
+                            justify: .Center,
+                            pad: ui.Insets.all(1.0),
+                        }) { mut v =>
+                            if cv.art_img is .Some(aid) {
+                                v.image("art", ui.Size { w: cv.art_w, h: cv.art_h }, aid)
+                            } else {
+                                v.text_box("empty_lbl", "Empty", .Fill, .Fill, muted_center)
+                            }
+                        }
+                    }
+                    if !cv.caption.is_empty() {
+                        v.text_box("caption", cv.caption, .Fill, .Fixed(cap_h), cap_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn on_board_msg(mut m: BoardDrawModel, move msg: BoardMsg, move cmds: ui.Cmds<BoardMsg>) -> ui.Cmds<BoardMsg> {
+    m.last_clicked = .Some(msg)
+    cmds
+}
+
+// ---- Live per-terminal headless pkg/ui session -----------------------------
+
+/// Stateful headless `pkg/ui` board UI session owning a `ui.Scene<BoardMsg>`, `BoardBackend`,
+/// image bank, and declarative action table. One instance runs per connected ESP32-S3 board.
+pub struct BoardUiSession {
+    pub spec: DisplaySpec
+    scene: ui.Scene<BoardMsg>
+    backend: BoardBackend
+    images: BoardImageBank
+    model: BoardDrawModel
+}
+
+/// Creates a new headless `pkg/ui` session sized to `spec`.
+pub fn BoardUiSession.new(spec: DisplaySpec) -> BoardUiSession {
+    let scene = ui.Scene.open<BoardMsg>(128, spec.w.to_f32(), spec.h.to_f32())
+    scene.prefer(.Instant)
+    let art_scale = board_art_scale(spec)
+    BoardUiSession {
+        spec,
+        scene: move scene,
+        backend: BoardBackend.new(),
+        images: BoardImageBank.new(),
+        model: BoardDrawModel {
+            spec,
+            art_scale,
+            screen: .Empty,
+            actions: [],
+            last_clicked: .None,
+        },
+    }
+}
+
+priv fn resolve_slot_msg(scene: ui.Scene<BoardMsg>, slot: u32) -> Option<BoardMsg> {
+    let idx = slot.to_u64()
+    if scene.routing.current is .Some(blk) {
+        if blk < scene.bindings.len() && idx < scene.bindings[blk].msgs.len() {
+            return .Some(scene.bindings[blk].msgs[idx])
+        }
+    }
+    if idx < scene.slab.v.msgs.len() {
+        return .Some(scene.slab.v.msgs[idx])
+    }
+    .None
+}
+
+/// Extracts current laid-out `HitTarget`s directly from `pkg/ui`'s committed `Projected.hits`.
+pub fn BoardUiSession.hits(s: BoardUiSession) -> Vec<HitTarget> {
+    let out: Vec<HitTarget> = Vec.with_capacity(s.backend.hits.len())
+    for h in s.backend.hits {
+        if resolve_slot_msg(s.scene, h.msg_slot) is .Some(msg) {
+            let idx = msg.action_idx.to_u64()
+            if idx < s.model.actions.len() {
+                let act = s.model.actions[idx]
+                out.push(HitTarget {
+                    id: act.id.clone(),
+                    action: act.action.clone(),
+                    arg: act.arg.clone(),
+                    x: h.x,
+                    y: h.y,
+                    w: h.w,
+                    h: h.h,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Renders `screen` through `pkg/ui`'s layout + encode pipeline and software-rasterizes to RGB565-BE.
+pub fn BoardUiSession.render(mut s: BoardUiSession, screen: BoardScreen) -> RenderedScreen {
+    let prepared = prepare_screen(s.spec, s.model.art_scale, screen, mut s.images, mut s.model.actions)
+    s.model.screen = move prepared
+    s.model.last_clicked = .None
+    s.scene.invalidate()
+    let _ = s.scene.step_with(s.model, mut s.backend, DogicaText {}, draw_board_model)
+    let fb = rasterize_frame(s.backend.fb, s.backend.text_bytes, s.images, s.spec.w, s.spec.h)
+    let targets = s.hits()
+    RenderedScreen { fb: move fb, targets: move targets }
+}
+
+/// Routes a physical board touch `(x, y)` directly through `pkg/ui`'s `Scene.input_with`
+/// (`.Move -> .Down -> .Up`), returning the clicked `HitTarget` resolved by `View.on_click`.
+pub fn BoardUiSession.tap(mut s: BoardUiSession, x: u32, y: u32) -> Option<HitTarget> {
+    let fx = x.to_f32() + 0.5
+    let fy = y.to_f32() + 0.5
+    s.model.last_clicked = .None
+    s.scene.input_with(mut s.model, .Move { x: fx, y: fy }, draw_board_model, on_board_msg)
+    s.scene.input_with(mut s.model, .Down { x: fx, y: fy }, draw_board_model, on_board_msg)
+    s.scene.input_with(mut s.model, .Up { x: fx, y: fy }, draw_board_model, on_board_msg)
+    let .Some(msg) = s.model.last_clicked else { return .None }
+    let idx = msg.action_idx.to_u64()
+    if idx >= s.model.actions.len() { return .None }
+    let act = s.model.actions[idx]
+    let rx: u32 = 0
+    let ry: u32 = 0
+    let rw: u32 = 0
+    let rh: u32 = 0
+    for h in s.backend.hits {
+        if resolve_slot_msg(s.scene, h.msg_slot) is .Some(hm) && hm.action_idx == msg.action_idx {
+            rx = h.x
+            ry = h.y
+            rw = h.w
+            rh = h.h
+            break
+        }
+    }
+    .Some(HitTarget {
+        id: act.id.clone(),
+        action: act.action.clone(),
+        arg: act.arg.clone(),
+        x: rx,
+        y: ry,
+        w: rw,
+        h: rh,
+    })
+}

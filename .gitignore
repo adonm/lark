@@ -1,9 +1,10 @@
 /lark.env
 
-node_modules/
 __pycache__/
 *.pyc
 .venv/
 .pytest_cache/
 *.log
-.tear-failures/
+blood/.blood/
+blood/bin/
+blood/target/

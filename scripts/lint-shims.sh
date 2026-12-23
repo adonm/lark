@@ -10,14 +10,6 @@ status=0
 # Current uses of a flagged word that are not shims. Keep this list short and
 # say why each line is allowed; delete an entry as soon as it stops matching.
 allow=(
-    'brain/src/e2e.test.ts:/v1|OpenCode HTTP API path'
-    'brain/src/opencode.test.ts:/v1|OpenCode HTTP API path'
-    'brain/src/e2e.test.ts:OpenAI-compatible|test model provider name'
-    'brain/src/opencode.ts:OpenAI-compatible|provider name'
-    'brain/src/opencode.ts:openai-compatible|provider package id'
-    'brain/src/edge/tts_phonon.ts:/v1|Phonon OpenAI speech API path'
-    'brain/src/edge/audio.test.ts:/v1|Phonon OpenAI speech API path'
-    'brain/src/edge/edge.test.ts:/v1|Phonon OpenAI speech API path'
     'scripts/uvx.sh:shim|uvx executable wrapper, not a compatibility shim'
 )
 
@@ -50,7 +42,7 @@ raw=$(grep -rniE \
     --exclude-dir=build --exclude-dir=build-box3 --exclude-dir=lark-upgrade \
     --exclude='lint-shims.sh' --exclude='*_gen.ts' \
     --exclude='proto.h' -- \
-    "$shim" brain scripts web firmware/main firmware/tests agents .github) || rc=$?
+    "$shim" scripts web firmware/main firmware/tests agents .github) || rc=$?
 if ((rc > 1)); then
     exit "$rc"
 fi

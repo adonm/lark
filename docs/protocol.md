@@ -1,8 +1,8 @@
 # Terminal wire protocol v2
 
-Shared binary wire contract between `brain/src/edge/proto.ts` (TypeScript host)
+Shared binary wire contract between `blood/crates/lark_proto/src/lib.blood` (Blood host)
 and `firmware/main/proto.h` (ESP32-S3 firmware), verified byte-for-byte against
-`firmware/tests/testdata/proto_fixtures.h` in both C and Node tests.
+`firmware/tests/testdata/proto_fixtures.h` in both C and Blood tests.
 
 All traffic flows over one TCP connection on port `:8766` (default). The protocol defines 20 message types (10 terminal → host, 10 host → terminal).
 

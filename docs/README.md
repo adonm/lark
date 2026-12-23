@@ -1,14 +1,14 @@
 # Lark documentation
 
 Start with the [README](../README.md) for setup and operator commands. Read
-[ARCHITECTURE.md](../ARCHITECTURE.md) for the single-process runtime, voice
-pipeline, wire protocol v2, data model, and invariants.
+[ARCHITECTURE.md](../ARCHITECTURE.md) for the single-process native Blood
+runtime, voice pipeline, wire protocol v2, data model, and invariants.
 
 | Document | Contents |
 | --- | --- |
-| [protocol.md](protocol.md) | Terminal wire protocol v2 catalogue (`brain/src/edge/proto.ts` ↔ `firmware/main/proto.h`). |
+| [protocol.md](protocol.md) | Terminal wire protocol v2 catalogue (`blood/crates/lark_proto` ↔ `firmware/main/proto.h`). |
 | [endpointing.md](endpointing.md) | Host endpoint policy, Smart Turn gating, tap-to-talk, and replay measurements. |
-| [testing.md](testing.md) | Gate phases, `--fast`, Tear model suites, and per-area checks. |
+| [testing.md](testing.md) | Gate phases, `--fast`, Blood workspace tests, and per-area checks. |
 | [diagrams/](diagrams/) | Hand-authored SVG diagrams used by the README and architecture. |
 
 Keep a fact in one place and link to it. Diagrams use one palette and one font

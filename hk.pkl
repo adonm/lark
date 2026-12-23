@@ -12,7 +12,6 @@ exclude = List(
   "firmware/build-box3/**",
   "firmware/managed_components/**",
   "firmware/boards/*/managed_components/**",
-  "brain/node_modules/**",
   "blood/.blood/**",
   "blood/bin/**",
   "blood/target/**",
@@ -20,14 +19,10 @@ exclude = List(
 
 local assetExcludes = List(
   "**/*.svg",
-  "brain/package-lock.json",
   "blood/package.lock",
   "firmware/**/dependencies.lock",
   "firmware/tests/testdata/proto_fixtures.h",
   "firmware/main/proto.h",
-  "brain/src/edge/pixel/dogica.ts",
-  "brain/src/edge/pixel/testdata/OFL.txt",
-  "brain/src/edge/pixel/testdata/glyphs.txt",
   "docs/protocol.md",
 )
 
@@ -50,25 +45,12 @@ steps {
   ["actionlint"] = Builtins.actionlint
   ["python_check_ast"] = Builtins.python_check_ast
   ["python_debug_statements"] = Builtins.python_debug_statements
-  ["tsc"] {
-    glob = List("brain/**/*.ts")
-    check = "brain/node_modules/.bin/tsc --noEmit -p brain/tsconfig.json"
-  }
-  ["web_typecheck"] {
-    glob = List("web/remote/*.js", "web/remote-ui/*.mjs", "web/tsconfig.json", "brain/src/router.ts")
-    check = "bash -c 'source scripts/lib/phases.sh && phase_web_typecheck'"
-  }
-  ["contracts"] {
-    glob = List("brain/src/**/*.ts", "firmware/main/proto.h", "firmware/main/board.h", "agents/lark.md")
-    check = "bash -c 'cd brain && node --test src/deep_pbt.test.ts'"
-  }
-  ["tear_pins"] {
-    glob = List("brain/src/**/*.ts", "brain/tear.pins.json")
-    check = "bash -c 'source scripts/lib/phases.sh && phase_tear_pins'"
+  ["web_check"] {
+    glob = List("web/remote/*.js", "web/remote-ui/*.mjs")
+    check = "bash -c 'source scripts/lib/phases.sh && phase_web_check'"
   }
   ["shim_lint"] {
     glob = List(
-      "brain/**/*.ts",
       "firmware/**/*.c",
       "firmware/**/*.h",
       "scripts/**/*",
@@ -93,17 +75,15 @@ steps {
   }
   ["proto"] {
     glob = List(
-      "brain/src/edge/proto.ts",
-      "brain/src/edge/cross_wire.test.ts",
+      "blood/crates/lark_proto/**/*.blood",
       "firmware/main/proto.h",
       "firmware/tests/testdata/proto_fixtures.h",
-      "firmware/tests/virtual_board.c",
     )
-    check = "bash -c 'cd brain && node --test --test-name-pattern proto_fixtures src/edge/edge.test.ts && if [ -f src/edge/cross_wire.test.ts ]; then node --test src/edge/cross_wire.test.ts; fi'"
+    check = "bash -c 'source scripts/lib/phases.sh && blood_bin=$(resolve_blood) && (cd blood && unset CC && \"$blood_bin\" test --release crates/lark_proto/)'"
   }
   ["blood_check"] {
     glob = List("blood/workspace.blood", "blood/crates/**/package.blood", "blood/crates/**/*.blood", "blood/crates/**/*.c")
-    check = "bash -c 'blood_bin=$(command -v blood 2>/dev/null || echo \"$HOME/.blood/bin/blood\"); if [ -x \"$blood_bin\" ]; then cd blood && unset CC && \"$blood_bin\" load . && \"$blood_bin\" check; else echo \"SKIP blood_check (blood not installed)\"; fi'"
+    check = "bash -c 'source scripts/lib/phases.sh && if blood_bin=$(resolve_blood); then cd blood && unset CC && \"$blood_bin\" load . && \"$blood_bin\" check; else echo \"SKIP blood_check (blood not installed)\"; fi'"
   }
 }
 
