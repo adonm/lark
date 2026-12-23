@@ -1,8 +1,0 @@
-Package {
-    name: "lark_library"
-    caps: [.Clock, .Fs, .Stdio]
-    deps: [
-        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
-    ]
-    test_caps: [.Clock, .Env, .Fs, .Stdio]
-}

@@ -1,6 +1,6 @@
 # Lark Agent Guide
 
-Unified native Blood household voice & screen instrument (`lark.service` running `larkd`: `pkg/http` `BoundServer` HTTP `:8765` + pure-Blood `http.HtmlBuf` Braun/TE `/remote` UI, TCP `:8766`, `pkg/bsqlite` v2, `pkg/http` + `pkg/tls` LLM + Open-Meteo weather, `pkg/ui` headless board renderer + bundled `Departure Mono` WOFF2 via `adonm/blood-woff` & `rockorager.dev/fibrin` + `pkg/lz4` + `pkg/cache`, pure-Blood `pkg/proto` + `pkg/blas` ONNX VAD/Smart Turn, `pkg/config`, `pkg/log`, single household Delta Chat bot) + ESP-VoCat v1.2 firmware (`v0.29.0`) over wire protocol `v2`.
+Unified native Blood household voice & screen instrument (`lark.service` running `larkd`: `pkg/http` `BoundServer` HTTP `:8765` with lock-free `pkg/ratelimit` + pure-Blood `http.HtmlBuf` Braun/TE `/remote` UI, TCP `:8766`, `pkg/bsqlite` v2, `pkg/http` + `pkg/tls` LLM & `lark_web` online lookup + Open-Meteo weather, `pkg/ui` headless board renderer + bundled `Departure Mono` WOFF2 via `adonm/blood-woff` & `rockorager.dev/fibrin` + `adonm/blood-qr` + `pkg/lz4` + `pkg/cache`, pure-Blood `pkg/proto` + `pkg/blas` ONNX VAD/Smart Turn, `pkg/schedule`, `pkg/config`, `pkg/log`, single household Delta Chat bot) + ESP-VoCat v1.2 firmware (`v0.29.0`) over wire protocol `v2`.
 
 ## Verification Gates
 
@@ -18,9 +18,9 @@ Unified native Blood household voice & screen instrument (`lark.service` running
 ## Deploy & Operations
 
 - `~/.local/share/lark/lark deploy` — build native Blood `larkd` + `lark` CLI, refresh `lark.service`, restart, verify `/health`.
-- `~/.local/share/lark/lark status` — verify server health, household voice/weather/DC bot, local models, library packs, stations, and online terminals.
+- `~/.local/share/lark/lark status` — verify server health, household voice/weather/DC bot, local models, stations, and online terminals.
 - `~/.local/share/lark/lark stations` & `lark rename <station> <name...>` — list and name room stations.
-- `~/.local/share/lark/lark pair` — print the household Delta Chat bot pairing QR link.
+- `~/.local/share/lark/lark pair` — print the household Delta Chat bot address, pairing link, and scannable terminal QR code.
 - `~/.local/share/lark/lark terminals [list|attach <id> <station>|rm <id>]` — manage hardware terminals.
 - `./scripts/build.sh` & `./scripts/flash-usb.sh [serial-device]` — build and flash ESP-VoCat firmware.
 

@@ -83,12 +83,6 @@ priv fn make_sample_tui_state() -> TuiState {
                 has_temp: true,
             },
         ],
-        library: LibraryInfo {
-            dir: "/data/library",
-            packs: [
-                LibraryPackInfo { name: "simple", state: "installed", installed_bytes: 563_585_024, has_installed_bytes: true },
-            ],
-        },
         models: .Some(ModelsInfo {
             primary: "opencode-go/deepseek-v4.1-flash-fast#max",
             fallback: "opencode-go/claude-haiku-5-5",
@@ -173,14 +167,6 @@ test "resolve_base_url honors LARK_URL, strips trailing slashes, and defaults to
         std.sys.Env.Test.set("LARK_URL", "http://127.0.0.1:8765///")
         assert resolve_base_url() == "http://127.0.0.1:8765"
     }
-}
-
-test "human_bytes formats binary byte units" {
-    assert human_bytes(0) == "0 B"
-    assert human_bytes(512) == "512 B"
-    assert human_bytes(1536) == "1.5 KiB"
-    assert human_bytes(563_585_024) == "537 MiB"
-    assert human_bytes(34_794_643_456) == "32 GiB"
 }
 
 // ---- ESP-IDF binary header & OTA tests ------------------------------------
@@ -316,8 +302,6 @@ test "parse_cli_args parses every operator subcommand" {
         == CliCommand.StationVoice { station: "kitchen", voice: "" }
     assert parse_cli_args(["volume", "vocat-33d8", "75"])?
         == CliCommand.Volume { terminal: "vocat-33d8", level: 75 }
-    assert parse_cli_args(["library", "search", "--source", "simple", "--limit", "5", "mars", "rovers"])?
-        == CliCommand.LibrarySearch { query: "mars rovers", source: "simple", limit: 5 }
 }
 
 test "parse_cli_args rejects invalid commands and out-of-range arguments" {
@@ -328,29 +312,33 @@ test "parse_cli_args rejects invalid commands and out-of-range arguments" {
     assert (try parse_cli_args(["models", "set"])) is .Err(_)
 }
 
-test "format_status matches expected operator sections" {
+test "format_status and format_pair_output match expected operator sections and terminal QR" {
     let st: TuiState = make_sample_tui_state()
     let summary: StatusSummary = StatusSummary {
         health: st.health,
         household: st.household,
         stations: st.stations,
         terminals: st.terminals,
-        library: LibraryInfo {
-            dir: "/data/library",
-            packs: [LibraryPackInfo { name: "simple", state: "installed", installed_bytes: 563_585_024, has_installed_bytes: true }],
-        },
         models: .Some(st.models),
     }
     let text: str = format_status(summary)
     assert text.contains("Server: ok=true opencode=true stt=true tts=true deltachat=true")
     assert text.contains("Household: voice=juniper weather=Perth (23° CLEAR) dc=lark@nine.testrun.org")
     assert text.contains("Models: stt=ready tts=ready")
-    assert text.contains("Library (/data/library):")
-    assert text.contains("  simple installed 537 MiB")
     assert text.contains("Stations (2):")
     assert text.contains("kitchen\tKitchen\towner=Alice\tvoice=juniper\tonline=true\tstate=idle\tterm=vocat-33d8")
     assert text.contains("Terminals (1):")
     assert text.contains("vocat-33d8\tstation=kitchen\tonline=true\tip=192.168.8.120\tfw=0.29.0")
+
+    let pair_out: str = format_pair_output(PairInfo {
+        ok: true,
+        qr: "https://i.delta.chat/#test-pairing-code",
+        account_id: 1,
+        address: "lark@nine.testrun.org",
+    })
+    assert pair_out.contains("Address: lark@nine.testrun.org")
+    assert pair_out.contains("QR: https://i.delta.chat/#test-pairing-code")
+    assert pair_out.contains("█") || pair_out.contains("▀") || pair_out.contains("▄")
 }
 
 // ---- TUI state, key handling & headless pkg/tui render tests --------------
@@ -465,7 +453,6 @@ priv layer MockLarkAdminEx: http.Exchange {
         b.add(http.Method.Get, "/health", 1u32)?
         b.add(http.Method.Get, "/api/stations", 2u32)?
         b.add(http.Method.Get, "/api/terminals", 3u32)?
-        b.add(http.Method.Get, "/api/library", 4u32)?
         b.add(http.Method.Get, "/api/models", 5u32)?
         b.add(http.Method.Patch, "/api/models", 6u32)?
         b.add(http.Method.Post, "/api/stations/{id}/say", 7u32)?
@@ -479,7 +466,6 @@ priv layer MockLarkAdminEx: http.Exchange {
         b.add(http.Method.Delete, "/api/timers/{id}", 15u32)?
         b.add(http.Method.Post, "/api/terminals/{id}/volume", 16u32)?
         b.add(http.Method.Patch, "/api/stations/{id}", 17u32)?
-        b.add(http.Method.Get, "/api/library/search", 18u32)?
         b.add(http.Method.Get, "/api/household", 19u32)?
         b.add(http.Method.Patch, "/api/household", 20u32)?
         b.add(http.Method.Get, "/api/household/pair", 21u32)?
@@ -600,9 +586,6 @@ priv fn run_loopback_client_checks(port: u16) -> Option<str>
             if st.terminals.len() != 1 || st.terminals[0].battery_pct != 98 {
                 return .Some("unexpected status terminals")
             }
-            if st.library.packs.len() != 1 || st.library.packs[0].installed_bytes != 1_048_576 {
-                return .Some("unexpected status library")
-            }
             let pair_r: PairInfo = client.get_pair_qr()?
             if !pair_r.ok || !pair_r.qr.starts_with("https://i.delta.chat/") {
                 return .Some("unexpected pair result")
@@ -666,10 +649,6 @@ priv fn run_loopback_client_checks(port: u16) -> Option<str>
             let mods: ModelsInfo = client.set_models(.Some("p/1"), .None, .None, false)?
             if mods.primary != "p/1" || !mods.override_primary {
                 return .Some("unexpected set_models result")
-            }
-            let hits: Vec<LibrarySearchHit> = client.library_search("Mars", "simple", 5)?
-            if hits.len() != 1 || hits[0].title != "Mars" {
-                return .Some("unexpected library_search result")
             }
             // Exercise TUI live refresh + command execution against loopback mock server.
             let tui_st: TuiState = TuiState.new("http://127.0.0.1:$port")

@@ -1,0 +1,854 @@
+/// Pure-Blood fast online lookup (`lark_web`) with provider-native Google/Anthropic web search,
+/// Wikipedia REST Summary + OpenSearch, SSRF-safe HTML-to-text fetch, and 10-minute `pkg/cache` LRU.
+namespace lark_llm
+
+/// Default Wikipedia base URL (overridable in tests for loopback mock servers).
+pub const WIKIPEDIA_BASE_URL: str = "https://en.wikipedia.org"
+
+/// Cache TTL for `lark_web` responses (10 minutes in nanoseconds).
+pub const WEB_CACHE_TTL_NS: u64 = 600_000_000_000u64
+
+/// Maximum number of cached web lookup entries.
+pub const WEB_CACHE_MAX_ENTRIES: u64 = 64u64
+
+/// Maximum raw HTTP body bytes read for `lark_web(action="fetch")` (256 KiB).
+pub const WEB_FETCH_MAX_BYTES: u64 = 262_144u64
+
+/// Maximum clean text characters returned to the model from `lark_web(action="fetch")`.
+pub const WEB_FETCH_MAX_CHARS: u64 = 3_500u64
+
+priv const WEB_USER_AGENT: str = "Lark/1.0 (https://github.com/anomalyco/lark)"
+
+/// Shared TTL LRU cache backing `lark_web` lookups across turns.
+///
+/// Structurally non-`Discard` via `std.sync.Shared`: clone with `WebCache.share`
+/// and release with `WebCache.release`.
+pub struct WebCache {
+    priv inner: std.sync.Shared<std.sync.Mutex<Option<cache.Cache<str, str>>>>,
+}
+
+/// Creates a new `WebCache` backed by `pkg/cache` (64 entries, 10-minute TTL).
+pub fn WebCache.new(
+    max_entries: u64 = WEB_CACHE_MAX_ENTRIES,
+    ttl_ns: u64 = WEB_CACHE_TTL_NS,
+) -> WebCache {
+    let cap = if max_entries == 0u64 { WEB_CACHE_MAX_ENTRIES } else { max_entries }
+    let inner_opt: Option<cache.Cache<str, str>> = match (try cache.Cache.new<str, str>(cache.Config {
+        max_entries: cap,
+        ttl_ns,
+    })) {
+        .Ok(c) => .Some(c),
+        .Err(_) => .None,
+    }
+    WebCache {
+        inner: std.sync.Shared.new_mutex<Option<cache.Cache<str, str>>>(move inner_opt),
+    }
+}
+
+/// Shares a handle to the same underlying cache.
+pub fn WebCache.share(wc: WebCache) -> WebCache {
+    WebCache {
+        inner: std.sync.Shared.share(wc.inner),
+    }
+}
+
+/// Releases this `WebCache` handle.
+pub fn WebCache.release(move wc: WebCache) {
+    let WebCache { inner } = move wc
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Looks up `key` at monotonic timestamp `now_ns`.
+pub fn WebCache.get(wc: WebCache, key: str, now_ns: u64) -> Option<str> {
+    std.sync.Shared.with_mutex<Option<cache.Cache<str, str>>, Option<str>>(wc.inner) { mut opt =>
+        let taken = std.mem.replace(mut opt, .None)
+        match move taken {
+            .Some(c) => {
+                let res = c.get_at(key, now_ns)
+                opt = .Some(move c)
+                res
+            }
+            .None => .None,
+        }
+    }
+}
+
+/// Inserts `key -> val` at monotonic timestamp `now_ns`.
+pub fn WebCache.put(wc: WebCache, key: str, val: str, now_ns: u64) {
+    std.sync.Shared.with_mutex<Option<cache.Cache<str, str>>, ()>(wc.inner) { mut opt =>
+        let taken = std.mem.replace(mut opt, .None)
+        if move taken is .Some(c) {
+            let _ = c.put_at(move key.clone(), move val.clone(), now_ns)
+            opt = .Some(move c)
+        }
+    }
+}
+
+// ---- Lightweight HTML -> clean text extractor -------------------------------
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ascii_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8
+}
+
+priv fn ascii_starts_with_ci(s: str, at: u64, needle_lower: str) -> bool {
+    let n = needle_lower.len()
+    if at + n > s.len() { return false }
+    for i in 0u64..n {
+        if ascii_lower_byte(s.byte(at + i)) != needle_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_substr_ci(s: str, from: u64, needle_lower: str) -> Option<u64> {
+    let n = needle_lower.len()
+    let slen = s.len()
+    if n == 0u64 || from + n > slen { return .None }
+    let last = slen - n
+    for i in from..=last {
+        if ascii_starts_with_ci(s, i, needle_lower) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn push_collapsed_space(mut out: std.bytes.Bytes, mut last_was_ws: bool) {
+    if !last_was_ws && !out.is_empty() {
+        out.push_byte(' ')
+        last_was_ws = true
+    }
+}
+
+priv fn decode_html_entity(s: str, amp_pos: u64) -> Option<(str, u64)> {
+    let slen = s.len()
+    let max_end = if amp_pos + 12u64 < slen { amp_pos + 12u64 } else { slen }
+    let semi_opt: Option<u64> = .None
+    for i in (amp_pos + 1u64)..max_end {
+        let b = s.byte(i)
+        if b == ';' {
+            semi_opt = .Some(i)
+            break
+        }
+        if b == '&' || b == '<' || ascii_is_ws(b) {
+            break
+        }
+    }
+    let .Some(semi) = semi_opt else { return .None }
+    let ent_v: view str = s[(amp_pos + 1u64)..semi]
+    let ent = std.text.lower(ent_v.to_owned())
+    let next = semi + 1u64
+    if ent == "amp" { return .Some(("&", next)) }
+    if ent == "lt" { return .Some(("<", next)) }
+    if ent == "gt" { return .Some((">", next)) }
+    if ent == "quot" { return .Some(("\"", next)) }
+    if ent == "apos" || ent == "#39" || ent == "#x27" { return .Some(("'", next)) }
+    if ent == "nbsp" || ent == "#160" { return .Some((" ", next)) }
+    if ent == "ndash" || ent == "#8211" { return .Some(("-", next)) }
+    if ent == "mdash" || ent == "#8212" { return .Some((" - ", next)) }
+    if ent == "hellip" || ent == "#8230" { return .Some(("...", next)) }
+    if ent == "lsquo" || ent == "rsquo" { return .Some(("'", next)) }
+    if ent == "ldquo" || ent == "rdquo" { return .Some(("\"", next)) }
+    if ent.starts_with("#x") && ent.len() > 2u64 {
+        let hex_v: view str = ent[2u64..ent.len()]
+        let code: u64 = 0u64
+        let valid = true
+        for i in 0u64..hex_v.len() {
+            let b = hex_v.byte(i)
+            let d: u64 = if b >= '0' && b <= '9' {
+                (b - '0').to_u64()
+            } else if b >= 'a' && b <= 'f' {
+                (b - 'a').to_u64() + 10u64
+            } else {
+                valid = false
+                0u64
+            }
+            code = code * 16u64 + d
+        }
+        if valid && code >= 32u64 && code <= 126u64 {
+            let b_out = std.bytes.Bytes.with_capacity(1u64)
+            b_out.push_byte(code.to_u8())
+            return .Some((b_out.to_str() ?? " ", next))
+        }
+    } else if ent.starts_with("#") && ent.len() > 1u64 {
+        let dec_v: view str = ent[1u64..ent.len()]
+        if (try std.num.parse_u64(dec_v.to_owned())).ok() is .Some(code) {
+            if code >= 32u64 && code <= 126u64 {
+                let b_out = std.bytes.Bytes.with_capacity(1u64)
+                b_out.push_byte(code.to_u8())
+                return .Some((b_out.to_str() ?? " ", next))
+            }
+        }
+    }
+    .None
+}
+
+priv fn decode_entities_plain(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let last_ws = true
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '&' {
+            if decode_html_entity(raw, i) is .Some((rep, next)) {
+                for j in 0u64..rep.len() {
+                    let rb = rep.byte(j)
+                    if ascii_is_ws(rb) {
+                        push_collapsed_space(mut out, mut last_ws)
+                    } else {
+                        out.push_byte(rb)
+                        last_ws = false
+                    }
+                }
+                i = next
+                continue
+            }
+        }
+        if ascii_is_ws(b) {
+            push_collapsed_space(mut out, mut last_ws)
+        } else {
+            out.push_byte(b)
+            last_ws = false
+        }
+        i += 1u64
+    }
+    (out.to_str() ?? "").trim()
+}
+
+priv fn is_tag_name_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+}
+
+priv fn is_skip_container_tag(tag: str) -> bool {
+    tag == "script" || tag == "style" || tag == "noscript" || tag == "svg"
+        || tag == "nav" || tag == "footer" || tag == "head" || tag == "template"
+}
+
+priv fn is_block_tag(tag: str) -> bool {
+    tag == "p" || tag == "div" || tag == "br" || tag == "li" || tag == "tr"
+        || tag == "td" || tag == "th" || tag == "section" || tag == "article"
+        || tag == "main" || tag == "header" || tag == "blockquote" || tag == "pre"
+        || tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6"
+}
+
+/// Extracts `(title, clean_body)` from an HTML document, stripping scripts, styles, navs,
+/// footers, tags, and decoding common entities. Truncates `clean_body` safely on UTF-8 boundaries.
+pub fn strip_html_to_text(html: str, max_chars: u64 = WEB_FETCH_MAX_CHARS) -> (str, str) {
+    let title: str = ""
+    if find_substr_ci(html, 0u64, "<title") is .Some(t_open) {
+        let gt_opt: Option<u64> = .None
+        for k in (t_open + 6u64)..html.len() {
+            if html.byte(k) == '>' {
+                gt_opt = .Some(k)
+                break
+            }
+        }
+        if gt_opt is .Some(gt) {
+            if find_substr_ci(html, gt + 1u64, "</title") is .Some(t_close) {
+                let raw_t: view str = html[(gt + 1u64)..t_close]
+                title = decode_entities_plain(raw_t.to_owned())
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(if max_chars > 0u64 && max_chars < 4096u64 { max_chars + 16u64 } else { 1024u64 })
+    let last_ws = true
+    let i: u64 = 0u64
+    let n = html.len()
+    let hard_byte_cap = if max_chars > 0u64 { max_chars * 4u64 + 64u64 } else { n + 16u64 }
+
+    while i < n && out.len() < hard_byte_cap {
+        let b = html.byte(i)
+        if b == '<' {
+            // HTML comment <!-- ... -->
+            if i + 4u64 <= n && html.byte(i + 1u64) == '!' && html.byte(i + 2u64) == '-' && html.byte(i + 3u64) == '-' {
+                match (try html.find_from("-->", i + 4u64)) {
+                    .Ok(end_c) => {
+                        i = end_c + 3u64
+                        continue
+                    }
+                    .Err(_) => break,
+                }
+            }
+            // Read tag name (skipping optional leading '/')
+            let j = i + 1u64
+            let is_close = false
+            if j < n && html.byte(j) == '/' {
+                is_close = true
+                j += 1u64
+            }
+            let name_start = j
+            while j < n && is_tag_name_char(html.byte(j)) {
+                j += 1u64
+            }
+            let tag_v: view str = html[name_start..j]
+            let tag = std.text.lower(tag_v.to_owned())
+
+            // Advance past closing '>'
+            let gt = j
+            while gt < n && html.byte(gt) != '>' {
+                gt += 1u64
+            }
+            let after_tag = if gt < n { gt + 1u64 } else { n }
+
+            if !is_close && is_skip_container_tag(tag) {
+                let close_pat = "</${tag}"
+                match find_substr_ci(html, after_tag, close_pat) {
+                    .Some(close_pos) => {
+                        let cgt = close_pos + close_pat.len()
+                        while cgt < n && html.byte(cgt) != '>' {
+                            cgt += 1u64
+                        }
+                        i = if cgt < n { cgt + 1u64 } else { n }
+                        push_collapsed_space(mut out, mut last_ws)
+                        continue
+                    }
+                    .None => {
+                        i = after_tag
+                        continue
+                    }
+                }
+            }
+
+            if is_block_tag(tag) {
+                push_collapsed_space(mut out, mut last_ws)
+            }
+            i = after_tag
+            continue
+        }
+
+        if b == '&' {
+            if decode_html_entity(html, i) is .Some((rep, next)) {
+                for k in 0u64..rep.len() {
+                    let rb = rep.byte(k)
+                    if ascii_is_ws(rb) {
+                        push_collapsed_space(mut out, mut last_ws)
+                    } else {
+                        out.push_byte(rb)
+                        last_ws = false
+                    }
+                }
+                i = next
+                continue
+            }
+        }
+
+        if ascii_is_ws(b) {
+            push_collapsed_space(mut out, mut last_ws)
+        } else {
+            out.push_byte(b)
+            last_ws = false
+        }
+        i += 1u64
+    }
+
+    let raw_body = std.text.from_utf8_lossy(out.view_of()).trim()
+    let body = clamp_text_chars(raw_body, max_chars)
+    (title, body)
+}
+
+/// Clamps `text` to at most `max_chars` UTF-8 scalar values, appending `"..."` if truncated.
+pub fn clamp_text_chars(text: str, max_chars: u64) -> str {
+    if max_chars == 0u64 { return text.clone() }
+    let count: u64 = 0u64
+    let byte_pos: u64 = 0u64
+    let n = text.len()
+    while byte_pos < n && count < max_chars {
+        let dec = std.text.decode_char(text, byte_pos)
+        let step = dec.len
+        if step == 0u64 { break }
+        byte_pos += step
+        count += 1u64
+    }
+    if byte_pos >= n {
+        return text.clone()
+    }
+    let cut = text.floor_char_boundary(byte_pos)
+    let v: view str = text[0u64..cut]
+    "${v.to_owned().trim()}..."
+}
+
+// ---- URL & SSRF validation --------------------------------------------------
+
+/// Returns `true` when `url` targets a loopback, link-local, or RFC1918 private host.
+pub fn is_private_or_local_url(url: str) -> bool {
+    let low = std.text.lower(url.trim())
+    let rest_start: u64 = if low.starts_with("https://") {
+        8u64
+    } else if low.starts_with("http://") {
+        7u64
+    } else {
+        return true
+    }
+    let rest_v: view str = low[rest_start..low.len()]
+    let rest = rest_v.to_owned()
+    if rest.is_empty() { return true }
+
+    // Strip userinfo@ if present.
+    let host_start: u64 = 0u64
+    let path_end = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            path_end = i
+            break
+        }
+        if b == '@' {
+            host_start = i + 1u64
+        }
+    }
+    let auth_v: view str = rest[host_start..path_end]
+    let auth = auth_v.to_owned()
+    if auth.is_empty() { return true }
+
+    let host: str = if auth.starts_with("[") {
+        match (try auth.find("]")) {
+            .Ok(rb) => {
+                let hv: view str = auth[1u64..rb]
+                hv.to_owned()
+            }
+            .Err(_) => return true,
+        }
+    } else {
+        match (try auth.find(":")) {
+            .Ok(col) => {
+                let hv: view str = auth[0u64..col]
+                hv.to_owned()
+            }
+            .Err(_) => auth,
+        }
+    }
+
+    if host.is_empty() || host == "localhost" || host == "::1" || host == "0.0.0.0" {
+        return true
+    }
+    if host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") {
+        return true
+    }
+    if host.starts_with("127.") || host.starts_with("10.") || host.starts_with("192.168.")
+        || host.starts_with("169.254.") || host.starts_with("0.") {
+        return true
+    }
+    if host.starts_with("172.") {
+        let parts = host.split(".")
+        if parts.len() >= 2u64 {
+            if (try std.num.parse_u64(parts[1])).ok() is .Some(sec) {
+                if sec >= 16u64 && sec <= 31u64 { return true }
+            }
+        }
+    }
+    if host.starts_with("fc") || host.starts_with("fd") || host.starts_with("fe80:") {
+        return true
+    }
+    false
+}
+
+priv fn build_web_get(url: str, accept: str, total_ms: u64) -> http.ClientRequest fails { LlmError } {
+    let req0 = http.ClientRequest.get(url).with_timeout(http.ClientTimeout {
+        connect_ms: 2_500u64,
+        headers_ms: total_ms,
+        total_ms,
+        idle_ms: total_ms,
+    })
+    try {
+        let r1 = req0.with_header("User-Agent", WEB_USER_AGENT)?
+        r1.with_header("Accept", accept)?
+    } catch {
+        err => fail LlmError.Web { msg: "invalid web request header: ${std.text.show(err)}" },
+    }
+}
+
+// ---- Wikipedia REST Summary + OpenSearch ------------------------------------
+
+priv fn parse_wiki_summary_json(body: str) -> Option<(str, str, str)> {
+    let root = (try std.json.Value.parse(body)).ok()?
+    if root.get_view("type") is .Some(tv) {
+        if tv.as_str() == .Some("disambiguation") {
+            return .None
+        }
+    }
+    let title = match root.get_view("title") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let extract = match root.get_view("extract") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if title.is_empty() || extract.is_empty() {
+        return .None
+    }
+    let page_url: str = match root.get_view("content_urls") {
+        .Some(cu) => match cu.get_view("desktop") {
+            .Some(d) => match d.get_view("page") {
+                .Some(p) => p.as_str() ?? "",
+                .None => "",
+            },
+            .None => "",
+        },
+        .None => "",
+    }
+    .Some((title, clamp_text_chars(extract.trim(), 2_000u64), page_url))
+}
+
+priv fn fetch_wiki_summary_exact(
+    base_url: str,
+    title_or_query: str,
+) -> Option<(str, str, str)> needs { http.Client } {
+    let slug = title_or_query.trim().replace(" ", "_")
+    if slug.is_empty() { return .None }
+    let url = "${trim_trailing_slash(base_url)}/api/rest_v1/page/summary/${url_encode_component(slug)}"
+    let req = match (try build_web_get(url, "application/json", 3_500u64)) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    let resp = match (try http.Client.execute(req)) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    if !resp.is_ok() { return .None }
+    let body = std.text.from_utf8_lossy(resp.bytes())
+    parse_wiki_summary_json(body)
+}
+
+/// Looks up a topic via Wikipedia REST Summary API with MediaWiki OpenSearch fallback,
+/// backed by `web_cache` (10-minute TTL LRU).
+pub fn web_wiki(
+    query: str,
+    web_cache: WebCache,
+    base_url: str = WIKIPEDIA_BASE_URL,
+) -> str needs { http.Client, std.sys.Clock } fails { LlmError } {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        fail LlmError.ToolInput { msg: "web.query is required for wiki" }
+    }
+    let now_ns = std.sys.Clock.now()
+    let cache_key = "wiki:${base_url}:${std.text.lower(trimmed)}"
+    if web_cache.get(cache_key, now_ns) is .Some(hit) {
+        return hit
+    }
+
+    if fetch_wiki_summary_exact(base_url, trimmed) is .Some((title, summary, url)) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("source", "wikipedia")
+        w.field_str("title", title)
+        w.field_str("summary", summary)
+        if !url.is_empty() {
+            w.field_str("url", url)
+        }
+        w.end_object()
+        let out = w.finish()
+        web_cache.put(cache_key, out, now_ns)
+        return out
+    }
+
+    // Fallback: MediaWiki OpenSearch to resolve misspellings or natural phrases.
+    let search_url = "${trim_trailing_slash(base_url)}/w/api.php?action=opensearch&search=${url_encode_component(trimmed)}&limit=3&format=json"
+    let req = build_web_get(search_url, "application/json", 3_500u64)?
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail LlmError.Web { msg: "wikipedia search failed: ${err.describe()}" },
+    }
+    let related: Vec<str> = []
+    if resp.is_ok() {
+        let body = std.text.from_utf8_lossy(resp.bytes())
+        if (try std.json.Value.parse(body)).ok() is .Some(arr) {
+            if arr.at_view(1u64) is .Some(titles) && titles.is_array() {
+                for i in 0u64..titles.len() {
+                    if titles.at_view(i) is .Some(tv) {
+                        if tv.as_str() is .Some(t) && !t.is_empty() {
+                            related.push(t)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !related.is_empty() {
+        if fetch_wiki_summary_exact(base_url, related[0]) is .Some((title, summary, url)) {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_str("source", "wikipedia")
+            w.field_str("title", title)
+            w.field_str("summary", summary)
+            if !url.is_empty() {
+                w.field_str("url", url)
+            }
+            if related.len() > 1u64 {
+                w.field("related", related)
+            }
+            w.end_object()
+            let out = w.finish()
+            web_cache.put(cache_key, out, now_ns)
+            return out
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("source", "wikipedia")
+    w.field_bool("found", false)
+    w.field_str("query", trimmed)
+    if !related.is_empty() {
+        w.field("related", related)
+    }
+    w.end_object()
+    let out = w.finish()
+    web_cache.put(cache_key, out, now_ns)
+    out
+}
+
+// ---- Direct SSRF-safe HTTP fetch + HTML-to-text -----------------------------
+
+/// Fetches a web page over pure-Blood `http.Client`, strips HTML to clean readable text,
+/// and caches the result for 10 minutes. Rejects private/loopback URLs unless `allow_private`.
+pub fn web_fetch(
+    url: str,
+    web_cache: WebCache,
+    allow_private: bool = false,
+) -> str needs { http.Client, std.sys.Clock } fails { LlmError } {
+    let trimmed = url.trim()
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        fail LlmError.ToolInput { msg: "web.url must start with https:// or http://" }
+    }
+    if !allow_private && is_private_or_local_url(trimmed) {
+        fail LlmError.ToolInput { msg: "web.url cannot target a private or loopback host" }
+    }
+    let now_ns = std.sys.Clock.now()
+    let cache_key = "fetch:${trimmed}"
+    if web_cache.get(cache_key, now_ns) is .Some(hit) {
+        return hit
+    }
+
+    let req = build_web_get(trimmed, "text/html, text/plain, application/json;q=0.9", 4_000u64)?
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail LlmError.Web { msg: "fetch failed: ${err.describe()}" },
+    }
+    if !resp.is_ok() {
+        fail LlmError.Web { msg: "fetch returned HTTP ${resp.status}" }
+    }
+    let raw_bytes = resp.bytes()
+    let cap_len = if raw_bytes.len() > WEB_FETCH_MAX_BYTES { WEB_FETCH_MAX_BYTES } else { raw_bytes.len() }
+    let capped_slice: [u8] = raw_bytes[0u64..cap_len]
+    let raw_text = std.text.from_utf8_lossy(capped_slice)
+
+    let ct = std.text.lower(resp.headers.get("content-type") ?? "")
+    let is_html = ct.contains("html") || ct.contains("xhtml") || raw_text.trim().starts_with("<")
+    let (title, clean_text) = if is_html {
+        strip_html_to_text(raw_text, WEB_FETCH_MAX_CHARS)
+    } else {
+        ("", clamp_text_chars(raw_text.trim(), WEB_FETCH_MAX_CHARS))
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("source", "fetch")
+    w.field_str("url", trimmed)
+    if !title.is_empty() {
+        w.field_str("title", title)
+    }
+    w.field_str("text", clean_text)
+    w.end_object()
+    let out = w.finish()
+    web_cache.put(cache_key, out, now_ns)
+    out
+}
+
+// ---- Provider-native grounded web search (Gemini Google Search / Anthropic) -
+
+priv struct SearchSource {
+    title: str,
+    url: str,
+}
+
+priv fn run_gemini_grounded_search(
+    endpoint: ResolvedEndpoint,
+    model: ModelRef,
+    query: str,
+) -> (str, Vec<SearchSource>) needs { http.Client } fails { LlmError } {
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage.System {
+            text: "Answer factually and concisely in 2-4 sentences using live web search results. Include concrete numbers, dates, or scores when relevant.",
+        },
+        ChatMessage.User { text: query.clone() },
+    ]
+    let body_json = build_gemini_request_json(model, msgs.view_of(), GeminiToolsMode.GoogleSearch)
+    let req = build_llm_http_request(endpoint, body_json, 8_000u64)?
+
+    let opened = try {
+        http.Client.open(req)?
+    } catch {
+        err => fail LlmError.Web { msg: "search request failed: ${err.describe()}" },
+    }
+    let (status, _headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+
+    if status < 200u16 || status >= 300u16 {
+        let detail = read_error_body_snippet(mut body)
+        fail LlmError.Web { msg: "search HTTP ${status}: ${detail}" }
+    }
+
+    let parser = http.SseParser.new()
+    let answer: str = ""
+    let sources: Vec<SearchSource> = []
+    let seen_urls: Set<str> = Set.new()
+
+    loop {
+        let chunk = try {
+            http.Client.read_body(mut body, 4096u64)?
+        } catch {
+            err => fail LlmError.Web { msg: "search stream error: ${err.describe()}" },
+        }
+        if !chunk.data.is_empty() {
+            let at: u64 = 0u64
+            let slice = chunk.data.view_of()
+            loop {
+                let ev_opt = match (try parser.step(slice, mut at)) {
+                    .Ok(v) => v,
+                    .Err(_) => break,
+                }
+                let .Some(ev) = ev_opt else { break }
+                let data = ev.data.trim()
+                if data.is_empty() { continue }
+                let val = match (try std.json.Value.parse(data)) {
+                    .Ok(v) => v,
+                    .Err(_) => continue,
+                }
+                let .Some(cands) = val.get_view("candidates") else { continue }
+                let .Some(c0) = cands.at_view(0u64) else { continue }
+                if c0.get_view("content") is .Some(content) {
+                    if content.get_view("parts") is .Some(parts) && parts.is_array() {
+                        for i in 0u64..parts.len() {
+                            if parts.at_view(i) is .Some(part) {
+                                if part.get_view("text") is .Some(tv) {
+                                    if tv.as_str() is .Some(chunk_s) && !chunk_s.is_empty() {
+                                        answer.push(chunk_s)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if c0.get_view("groundingMetadata") is .Some(gm) {
+                    if gm.get_view("groundingChunks") is .Some(gcs) && gcs.is_array() {
+                        for i in 0u64..gcs.len() {
+                            if sources.len() >= 5u64 { break }
+                            if gcs.at_view(i) is .Some(gc) {
+                                if gc.get_view("web") is .Some(web_v) {
+                                    let uri = match web_v.get_view("uri") {
+                                        .Some(uv) => uv.as_str() ?? "",
+                                        .None => "",
+                                    }
+                                    let title = match web_v.get_view("title") {
+                                        .Some(tv) => tv.as_str() ?? "",
+                                        .None => "",
+                                    }
+                                    if !uri.is_empty() && !seen_urls.contains(uri) {
+                                        let _ = seen_urls.insert(uri.clone())
+                                        sources.push(SearchSource { title, url: uri })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if chunk.done { break }
+    }
+    (answer.trim(), sources)
+}
+
+/// Runs a live web search using provider-native search grounding (Gemini `googleSearch`)
+/// when configured, falling back seamlessly to `web_wiki` otherwise. Results are cached
+/// for 10 minutes in `web_cache`.
+pub fn web_search(
+    query: str,
+    mut auth: AuthStore,
+    deep_model: ModelRef,
+    web_cache: WebCache,
+    now_ms: i64,
+    wiki_base: str = WIKIPEDIA_BASE_URL,
+) -> str needs { http.Client, std.sys.Clock } fails { LlmError } {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        fail LlmError.ToolInput { msg: "web.query is required for search" }
+    }
+    let now_ns = std.sys.Clock.now()
+    let cache_key = "search:${std.text.lower(trimmed)}"
+    if web_cache.get(cache_key, now_ns) is .Some(hit) {
+        return hit
+    }
+
+    // Prefer the configured deep model when it is a Gemini provider; otherwise probe google-ai-plan / google.
+    let candidate_models: Vec<ModelRef> = []
+    let dp = std.text.lower(deep_model.provider_id)
+    if dp == "google-ai-plan" || dp == "google" {
+        candidate_models.push(deep_model.clone())
+    } else {
+        candidate_models.push(ModelRef { provider_id: "google-ai-plan", id: "gemini-2.5-flash" })
+        candidate_models.push(ModelRef { provider_id: "google", id: "gemini-2.5-flash" })
+    }
+
+    for cand in candidate_models {
+        let ov = auth.find_override(cand.provider_id)
+        let cred_res = try auth.resolve_fresh_credential(cand.provider_id, now_ms)
+        let cred: Option<StoredCredential> = match cred_res {
+            .Ok(c) => c,
+            .Err(_) => .None,
+        }
+        if cred.is_none() && ov.is_none() { continue }
+        let ep = match (try resolve_endpoint(cand, cred, ov, auth.env_base_url)) {
+            .Ok(e) => e,
+            .Err(_) => continue,
+        }
+        if ep.protocol != ProviderProtocol.GeminiStream { continue }
+        if (try run_gemini_grounded_search(ep, cand, trimmed)).ok() is .Some((answer, sources)) {
+            if !answer.is_empty() {
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_bool("ok", true)
+                w.field_str("source", "google_search")
+                w.field_str("query", trimmed)
+                w.field_str("answer", clamp_text_chars(answer, 2_500u64))
+                if !sources.is_empty() {
+                    w.key("sources")
+                    w.begin_array()
+                    for src in sources {
+                        w.begin_object()
+                        if !src.title.is_empty() {
+                            w.field_str("title", src.title)
+                        }
+                        w.field_str("url", src.url)
+                        w.end_object()
+                    }
+                    w.end_array()
+                }
+                w.end_object()
+                let out = w.finish()
+                web_cache.put(cache_key, out, now_ns)
+                return out
+            }
+        }
+    }
+
+    // Clean fallback when Gemini search is unavailable or unconfigured: Wikipedia REST API.
+    let wiki_out = web_wiki(trimmed, web_cache, wiki_base)?
+    web_cache.put(cache_key, wiki_out, now_ns)
+    wiki_out
+}

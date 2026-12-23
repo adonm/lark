@@ -102,7 +102,7 @@ pub fn Router.deliver_intercom(
             effects.push(UiEffect.Chime { terminal_id: tid.clone(), kind: lark_edge.ChimeKind.Intercom })
             emit_render_home(mut st.db, mut t, LiveStatus.Speaking, .Some(caption.clone()), env, mut effects)
 
-            let _ = try st.db.append_message(lark_db.Message {
+            if (try st.db.append_message(lark_db.Message {
                 id: "intercom:${tid}:${now_ms}:${sid}",
                 station_id: t.station_id.clone(),
                 role: "user",
@@ -112,7 +112,7 @@ pub fn Router.deliver_intercom(
                 channel: "in_person",
                 card_title: "Intercom",
                 ts_ms: now_ms,
-            })
+            })) is .Err(_) { () }
             plan.push((tid.clone(), t.station_id.clone(), voice_id, sid))
             st.terminals.insert(tid.clone(), move t)
         }
@@ -145,8 +145,8 @@ pub fn Router.deliver_intercom(
     for (tid, st_id, voice_id, sid) in plan {
         if edge_opt is .Some(e) {
             if (try e.speak_start(tid, sid, voice_id)).is_ok() {
-                let _ = try e.speak_chunk(tid, sid, spoken)
-                let _ = try e.speak_end(tid, sid)
+                if (try e.speak_chunk(tid, sid, spoken)) is .Err(_) { () }
+                if (try e.speak_end(tid, sid)) is .Err(_) { () }
             }
         }
         delivered_terms.push(tid.clone())
@@ -228,8 +228,8 @@ priv fn speak_phrase_inner(
     }
     if edge_opt is .Some(e) {
         if (try e.speak_start(terminal_id, sid, voice_id)).is_ok() {
-            let _ = try e.speak_chunk(terminal_id, sid, clean)
-            let _ = try e.speak_end(terminal_id, sid)
+            if (try e.speak_chunk(terminal_id, sid, clean)) is .Err(_) { () }
+            if (try e.speak_end(terminal_id, sid)) is .Err(_) { () }
         }
     }
     .Some(sid)
@@ -586,7 +586,7 @@ pub fn Router.on_commit(
                     let _ = r.speak_phrase(terminal_id, reply_text, .Some(now_ms))
                     let sender = if station.owner_name.trim().is_empty() { station.name.clone() } else { station.owner_name.trim() }
                     Shared.with_mutex(r.state) { mut st =>
-                        let _ = try st.db.append_message(lark_db.Message {
+                        if (try st.db.append_message(lark_db.Message {
                             id: "turn:${terminal_id}:${now_ms}:user",
                             station_id: station.id.clone(),
                             role: "user",
@@ -595,8 +595,8 @@ pub fn Router.on_commit(
                             source: "voice",
                             channel: "in_person",
                             ts_ms: now_ms,
-                        })
-                        let _ = try st.db.append_message(lark_db.Message {
+                        })) is .Err(_) { () }
+                        if (try st.db.append_message(lark_db.Message {
                             id: "turn:${terminal_id}:${now_ms + 1i64}:reply",
                             station_id: station.id.clone(),
                             role: "assistant",
@@ -605,7 +605,7 @@ pub fn Router.on_commit(
                             source: "voice",
                             channel: "in_person",
                             ts_ms: now_ms + 1i64,
-                        })
+                        })) is .Err(_) { () }
                     }
                     return .Some(reply_text)
                 }
@@ -670,7 +670,7 @@ pub fn Router.on_commit(
     // Instrument-first silent utility confirmation (`[confirm] ...`): chime + brief card, no chatter.
     if parse_confirm_reply(full) is .Some(conf_text) {
         Shared.with_mutex(r.state) { mut st =>
-            let _ = try st.db.append_message(lark_db.Message {
+            if (try st.db.append_message(lark_db.Message {
                 id: "turn:${terminal_id}:${now_ms}:user",
                 station_id: station.id.clone(),
                 role: "user",
@@ -679,8 +679,8 @@ pub fn Router.on_commit(
                 source: "voice",
                 channel: "in_person",
                 ts_ms: now_ms,
-            })
-            let _ = try st.db.append_message(lark_db.Message {
+            })) is .Err(_) { () }
+            if (try st.db.append_message(lark_db.Message {
                 id: "turn:${terminal_id}:${now_ms + 1i64}:reply",
                 station_id: station.id.clone(),
                 role: "assistant",
@@ -689,7 +689,7 @@ pub fn Router.on_commit(
                 source: "voice",
                 channel: "in_person",
                 ts_ms: now_ms + 1i64,
-            })
+            })) is .Err(_) { () }
         }
         if !has_pending_custom {
             confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "CONFIRMED", heading: truncate_chars(conf_text, 48u64), body: "", duration_s: 5.0 }, now_ms)
@@ -712,7 +712,7 @@ pub fn Router.on_commit(
         full.clone()
     }
     Shared.with_mutex(r.state) { mut st =>
-        let _ = try st.db.append_message(lark_db.Message {
+        if (try st.db.append_message(lark_db.Message {
             id: "turn:${terminal_id}:${now_ms}:user",
             station_id: station.id.clone(),
             role: "user",
@@ -721,9 +721,9 @@ pub fn Router.on_commit(
             source: "voice",
             channel: "in_person",
             ts_ms: now_ms,
-        })
+        })) is .Err(_) { () }
         if !final_spoken.is_empty() {
-            let _ = try st.db.append_message(lark_db.Message {
+            if (try st.db.append_message(lark_db.Message {
                 id: "turn:${terminal_id}:${now_ms + 1i64}:reply",
                 station_id: station.id.clone(),
                 role: "assistant",
@@ -732,7 +732,7 @@ pub fn Router.on_commit(
                 source: "voice",
                 channel: "in_person",
                 ts_ms: now_ms + 1i64,
-            })
+            })) is .Err(_) { () }
         }
     }
     if final_spoken.is_empty() {
@@ -783,7 +783,7 @@ priv fn finish_intercom_turn(
     }
     let sender = if !own.is_empty() { own } else { station.name.clone() }
     Shared.with_mutex(r.state) { mut st =>
-        let _ = try st.db.append_message(lark_db.Message {
+        if (try st.db.append_message(lark_db.Message {
             id: "turn:${terminal_id}:${now_ms}:user",
             station_id: station.id.clone(),
             role: "user",
@@ -793,8 +793,8 @@ priv fn finish_intercom_turn(
             channel: "in_person",
             card_title: "Intercom",
             ts_ms: now_ms,
-        })
-        let _ = try st.db.append_message(lark_db.Message {
+        })) is .Err(_) { () }
+        if (try st.db.append_message(lark_db.Message {
             id: "turn:${terminal_id}:${now_ms + 1i64}:reply",
             station_id: station.id.clone(),
             role: "assistant",
@@ -804,7 +804,7 @@ priv fn finish_intercom_turn(
             channel: "in_person",
             card_title: "Intercom",
             ts_ms: now_ms + 1i64,
-        })
+        })) is .Err(_) { () }
     }
     confirmation
 }

@@ -717,8 +717,10 @@ test "router: household snapshot, intercom, weather, live audio bars, TimerAlert
             let _ = tool_db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen", owner_name: "Leo" })?
             let gate = lark_llm.SpeculationGate.new()
             defer lark_llm.SpeculationGate.close(move gate)
-            let lib_none: Option<lark_library.Library> = .None
-            defer { if move lib_none is .Some(l) { lark_library.Library.close(move l) } }
+            let auth = lark_llm.AuthStore.new()
+            let deep = lark_llm.parse_model_spec(lark_llm.DEFAULT_DEEP)?
+            let wc = lark_llm.WebCache.new()
+            defer lark_llm.WebCache.release(move wc)
             let tool_ctx = lark_llm.ToolContext {
                 session_id: lark_db.HOUSEHOLD_SCOPE,
                 station_id: .Some("kitchen"),
@@ -726,10 +728,12 @@ test "router: household snapshot, intercom, weather, live audio bars, TimerAlert
                 tz_offset_secs: .Some(0i32),
                 tz_name: .Some("UTC"),
             }
-            let r_card = lark_llm.execute_tool("display", "{\"action\":\"card\",\"heading\":\"10:00\",\"title\":\"Timer\",\"accent\":\"mint\"}", tool_ctx, mut tool_db, mut lib_none, gate, .None)?
-            assert r_card.ok && r_card.json.contains("\"terminal_id\":\"term-kitchen\"")
-            let r_tm = lark_llm.execute_tool("patch", "{\"timer\":{\"op\":\"set\",\"in_seconds\":120,\"label\":\"Tea\"}}", tool_ctx, mut tool_db, mut lib_none, gate, .None)?
-            assert r_tm.ok && r_tm.json.contains("\"label\":\"Tea\"")
+            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+                let r_card = lark_llm.execute_tool("display", "{\"action\":\"card\",\"heading\":\"10:00\",\"title\":\"Timer\",\"accent\":\"mint\"}", tool_ctx, mut tool_db, mut auth, deep, wc, gate, .None)?
+                assert r_card.ok && r_card.json.contains("\"terminal_id\":\"term-kitchen\"")
+                let r_tm = lark_llm.execute_tool("patch", "{\"timer\":{\"op\":\"set\",\"in_seconds\":120,\"label\":\"Tea\"}}", tool_ctx, mut tool_db, mut auth, deep, wc, gate, .None)?
+                assert r_tm.ok && r_tm.json.contains("\"label\":\"Tea\"")
+            }
         }
         assert router.timer_list(.None, .Some(1_795_651_215_000i64))?.len() == 2u64
 

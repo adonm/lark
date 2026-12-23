@@ -28,10 +28,13 @@ pub struct HttpConfig {
     pub port: u16 = 8765u16,
     pub admin_token: str = "",
     pub data_dir: str = "",
-    pub library_dir: str = "",
     pub opencode: bool = true,
     pub deltachat: bool = false,
     pub max_connections: u64 = 32u64,
+    pub admin_rate_per_sec: u64 = 30u64,
+    pub admin_burst: u64 = 120u64,
+    pub remote_rate_per_sec: u64 = 15u64,
+    pub remote_burst: u64 = 60u64,
 }
 
 /// Structured HTTP error carrying status code and client-facing message.
@@ -617,19 +620,9 @@ pub fn map_llm_error(err: lark_llm.LlmError) -> HttpError {
         .StallTimeout { ms } => http_error(504u16, "LLM stream timed out after ${ms}ms"),
         .Cancelled => http_error(409u16, "Request cancelled"),
         .Db { msg } => http_error(500u16, msg),
-        .Library { msg } => http_error(500u16, msg),
+        .Web { msg } => http_error(502u16, msg),
         .Io { msg } => http_error(500u16, msg),
         .Json { msg } => http_error(502u16, msg),
-    }
-}
-
-/// Maps a `lark_library.LibraryError` to an `HttpError`.
-pub fn map_library_error(err: lark_library.LibraryError) -> HttpError {
-    match err {
-        .NotFound { msg } => http_error(404u16, msg),
-        .TooLarge { msg } => http_error(413u16, msg),
-        .Sql { msg } => http_error(500u16, msg),
-        .Io { msg } => http_error(500u16, msg),
     }
 }
 
@@ -675,43 +668,6 @@ pub fn write_model_config_json(mut w: std.json.Writer, mv: lark_llm.ModelConfigV
     if mv.overrides.fallback is .Some(v) { w.field_str("fallback", v) }
     if mv.overrides.deep is .Some(v) { w.field_str("deep", v) }
     w.end_object()
-    w.end_object()
-}
-
-/// Resolves the effective offline library directory from `HttpConfig`.
-pub fn effective_library_dir(config: HttpConfig) -> str {
-    let explicit = config.library_dir.trim()
-    if !explicit.is_empty() { return explicit }
-    let data = config.data_dir.trim()
-    if !data.is_empty() { return std.path.join(data, "library") }
-    ""
-}
-
-priv fn file_size_or_zero(path: str) -> u64 needs { std.sys.Fs } {
-    match (try std.sys.Fs.stat(path)) {
-        .Ok(st) if st.kind is .File => st.len,
-        _ => 0u64,
-    }
-}
-
-/// Writes the `{ dir, packs: [...] }` library pack overview matching `lark_cli.parse_library`.
-pub fn write_library_overview_json(mut w: std.json.Writer, dir: str) needs { std.sys.Fs } {
-    w.begin_object()
-    w.field_str("dir", dir)
-    w.key("packs")
-    w.begin_array()
-    for src in lark_library.SOURCE_ORDER {
-        let db_path = if dir.is_empty() { "" } else { std.path.join(dir, src.db_file()) }
-        let bytes = if db_path.is_empty() { 0u64 } else { file_size_or_zero(db_path) }
-        let installed = bytes > 0u64
-        w.begin_object()
-        w.field_str("name", src.as_str())
-        w.field_str("label", src.label())
-        w.field_str("state", if installed { "installed" } else { "pending" })
-        w.field_u64("installedBytes", bytes)
-        w.end_object()
-    }
-    w.end_array()
     w.end_object()
 }
 

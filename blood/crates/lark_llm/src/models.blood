@@ -30,7 +30,7 @@ pub enum LlmError {
     StallTimeout { ms: u64 },
     Cancelled,
     Db { msg: str },
-    Library { msg: str },
+    Web { msg: str },
     Io { msg: str },
     Json { msg: str },
 }

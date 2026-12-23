@@ -111,7 +111,7 @@ mkdir -p -- "$REPO_DIR/blood/bin" "$data/bin" "$data/lib" "$units" "$config/lark
 (
     cd "$REPO_DIR/blood"
     unset CC
-    "$blood_bin" build lark_daemon.main -o "$REPO_DIR/blood/bin/larkd"
+    "$blood_bin" build --opt 3 --lto thin lark_daemon.main -o "$REPO_DIR/blood/bin/larkd"
     "$blood_bin" build lark_cli.main -o "$REPO_DIR/blood/bin/lark"
 )
 install -m 700 "$REPO_DIR/blood/bin/larkd" "$data/bin/larkd.new"

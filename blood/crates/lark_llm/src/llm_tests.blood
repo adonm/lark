@@ -186,13 +186,6 @@ priv layer RecordingToolHost(move log: std.sync.Shared<std.sync.Mutex<TestToolLo
     }
 }
 
-priv fn close_opt_library(move opt: Option<lark_library.Library>) needs { std.sys.Fs } {
-    match move opt {
-        .None => (),
-        .Some(l) => lark_library.Library.close(move l),
-    }
-}
-
 priv fn seed_test_db() -> lark_db.LarkDb needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
     let db = lark_db.LarkDb.open_memory()?
     errdefer lark_db.LarkDb.close(move db)
@@ -454,27 +447,15 @@ test "resolve_memory_scope defaults to shared household and supports station sco
     assert (try resolve_memory_scope(.Some("neighbors"), "kitchen")).is_err()
 }
 
-test "all 7 native tools execute with validation, household memory, library, and callbacks" {
+test "all 7 native tools execute with validation, household memory, web, and callbacks" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = seed_test_db()?
         defer lark_db.LarkDb.close(move db)
 
-        let tmp = std.test.TempDir.with_prefix("lark-llm-lib")?
-        defer std.test.TempDir.close_quiet(move tmp)
-        let lib_db_path = std.path.join(tmp.path(), "simple.db")
-        {
-            let ldb = bsqlite.Database.open_rw(lib_db_path)?
-            defer bsqlite.Database.close(move ldb)
-            let _ = ldb.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
-            let _ = ldb.exec("INSERT INTO meta VALUES ('built_at', '2026-01-01T00:00:00Z')")?
-            let _ = ldb.exec("CREATE TABLE pages (id INTEGER PRIMARY KEY, title TEXT NOT NULL, text TEXT NOT NULL)")?
-            let _ = ldb.exec("CREATE INDEX pages_title_nocase ON pages(title COLLATE NOCASE)")?
-            let _ = ldb.exec("CREATE VIRTUAL TABLE pages_fts USING fts5(title, text, content='pages', content_rowid='id', tokenize='porter unicode61')")?
-            let _ = ldb.exec("INSERT INTO pages (id, title, text) VALUES (1, 'Red fox', 'The red fox is the largest of the true foxes and lives across the Northern Hemisphere.')")?
-            let _ = ldb.exec("INSERT INTO pages_fts (rowid, title, text) VALUES (1, 'Red fox', 'The red fox is the largest of the true foxes and lives across the Northern Hemisphere.')")?
-        }
-        let library: Option<lark_library.Library> = .Some(lark_library.Library.open(tmp.path()))
-        defer close_opt_library(move library)
+        let auth = AuthStore.new()
+        let deep = parse_model_spec(DEFAULT_DEEP)?
+        let web_cache = WebCache.new()
+        defer WebCache.release(move web_cache)
 
         let gate = SpeculationGate.new()
         defer SpeculationGate.close(move gate)
@@ -501,26 +482,26 @@ test "all 7 native tools execute with validation, household memory, library, and
         }
 
         let log_host = std.sync.Shared.share(log)
-        provide { RecordingToolHost(move log_host) } {
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), RecordingToolHost(move log_host) } {
             // 1. patch.memory: household shared default set -> append -> remove
             let r_set = execute_tool(
                 "lark_patch",
                 "{\"memory\":{\"key\":\"groceries\",\"value\":[\"apples\"]}}",
-                ctx, mut db, mut library, gate, .None,
+                ctx, mut db, mut auth, deep, web_cache, gate, .None,
             )?
             assert r_set.ok && r_set.json.contains("\"scope\":\"shared\"") && r_set.json.contains("\"updated_by\":\"Kitchen\"")
 
             let r_app = execute_tool(
                 "patch",
                 "{\"memory\":{\"op\":\"append\",\"scope\":\"board\",\"key\":\"groceries\",\"value\":\"milk\"}}",
-                ctx, mut db, mut library, gate, .None,
+                ctx, mut db, mut auth, deep, web_cache, gate, .None,
             )?
             assert r_app.json.contains("apples") && r_app.json.contains("milk") && r_app.json.contains("\"version\":2")
 
             let r_rem = execute_tool(
                 "patch",
                 "{\"memory\":{\"op\":\"remove\",\"scope\":\"shared\",\"key\":\"groceries\",\"value\":\"APPLES\"}}",
-                ctx, mut db, mut library, gate, .None,
+                ctx, mut db, mut auth, deep, web_cache, gate, .None,
             )?
             assert r_rem.json.contains("\"removed\":1") && r_rem.json.contains("milk")
 
@@ -528,7 +509,7 @@ test "all 7 native tools execute with validation, household memory, library, and
             let cap_res = try execute_tool(
                 "patch",
                 "{\"memory\":{\"scope\":\"station\",\"key\":\"big\",\"value\":\"${huge}\"}}",
-                ctx, mut db, mut library, gate, .None,
+                ctx, mut db, mut auth, deep, web_cache, gate, .None,
             )
             assert cap_res.is_err()
 
@@ -536,7 +517,7 @@ test "all 7 native tools execute with validation, household memory, library, and
             let r_state = execute_tool(
                 "lark_state",
                 "{\"include\":[\"station\",\"household\",\"terminals\",\"memory\",\"timers\"],\"memory_query\":\"milk\"}",
-                ctx, mut db, mut library, gate, .None,
+                ctx, mut db, mut auth, deep, web_cache, gate, .None,
             )?
             assert r_state.json.contains("\"local\":\"2026-11-28T11:35:00\"")
             assert r_state.json.contains("\"weekday\":\"Saturday\"")
@@ -545,54 +526,53 @@ test "all 7 native tools execute with validation, household memory, library, and
             assert r_state.json.contains("\"groceries\"")
             assert r_state.json.contains("\"temp_c\":22.5")
 
-            assert (try execute_tool("state", "{\"bogus\":1}", ctx, mut db, mut library, gate, .None)).is_err()
+            assert (try execute_tool("state", "{\"bogus\":1}", ctx, mut db, mut auth, deep, web_cache, gate, .None)).is_err()
 
             // patch.station + patch.household + terminal + timer
             let r_st = execute_tool(
                 "patch",
                 "{\"station\":{\"name\":\"Main Kitchen\",\"voice\":\"zoey\"},\"household\":{\"weather_location\":\"Fremantle\"},\"terminal\":{\"volume\":70},\"timer\":{\"op\":\"set\",\"in_seconds\":60,\"label\":\"Tea\"}}",
-                ctx, mut db, mut library, gate, .None,
+                ctx, mut db, mut auth, deep, web_cache, gate, .None,
             )?
             assert r_st.json.contains("\"name\":\"Main Kitchen\"")
             assert r_st.json.contains("\"weather_location\":\"Fremantle\"")
             assert r_st.json.contains("\"volume\":70")
             assert r_st.json.contains("\"label\":\"Tea\"")
-            assert (try execute_tool("patch", "{\"station\":{\"voice\":\"nonexistent-voice\"}}", ctx, mut db, mut library, gate, .None)).is_err()
+            assert (try execute_tool("patch", "{\"station\":{\"voice\":\"nonexistent-voice\"}}", ctx, mut db, mut auth, deep, web_cache, gate, .None)).is_err()
 
-            // 3. library: search, read, stats
-            let r_lib_s = execute_tool("lark_library", "{\"op\":\"search\",\"query\":\"red fox\",\"source\":\"simple\"}", ctx, mut db, mut library, gate, .None)?
-            assert r_lib_s.json.contains("Red fox")
-            let r_lib_r = execute_tool("library", "{\"op\":\"read\",\"source\":\"simple\",\"ref\":\"Red fox\"}", ctx, mut db, mut library, gate, .None)?
-            assert r_lib_r.json.contains("Northern Hemisphere")
-            let r_lib_st = execute_tool("library", "{\"op\":\"stats\"}", ctx, mut db, mut library, gate, .None)?
-            assert r_lib_st.json.contains("\"available\":true")
+            // 3. web: strict input validation & SSRF guard (live loopback fetch/wiki/search tested below)
+            assert is_readonly_tool("lark_web")
+            assert (try execute_tool("lark_web", "{\"action\":\"bogus\"}", ctx, mut db, mut auth, deep, web_cache, gate, .None)).is_err()
+            assert (try execute_tool("web", "{\"action\":\"fetch\",\"url\":\"http://127.0.0.1:8080/secret\"}", ctx, mut db, mut auth, deep, web_cache, gate, .None)).is_err()
+            assert (try execute_tool("web", "{\"action\":\"fetch\",\"url\":\"file:///etc/passwd\"}", ctx, mut db, mut auth, deep, web_cache, gate, .None)).is_err()
+            assert (try execute_tool("web", "{\"action\":\"wiki\"}", ctx, mut db, mut auth, deep, web_cache, gate, .None)).is_err()
 
             // 4. emit: resolve by owner first name ("Leo" -> "office") and "all"
-            let r_emit = execute_tool("emit", "{\"to\":\"Leo\",\"say\":\"Dinner is ready!\"}", ctx, mut db, mut library, gate, .None)?
+            let r_emit = execute_tool("emit", "{\"to\":\"Leo\",\"say\":\"Dinner is ready!\"}", ctx, mut db, mut auth, deep, web_cache, gate, .None)?
             assert r_emit.json.contains("\"to\":\"office\"")
-            let r_emit_all = execute_tool("lark_emit", "{\"to\":\"all rooms\",\"say\":\"Movie time!\"}", ctx, mut db, mut library, gate, .None)?
+            let r_emit_all = execute_tool("lark_emit", "{\"to\":\"all rooms\",\"say\":\"Movie time!\"}", ctx, mut db, mut auth, deep, web_cache, gate, .None)?
             assert r_emit_all.json.contains("\"to\":\"all\"")
 
             // 5. audio: metronome, tune, ambient, stop + strict validation
-            let r_met = execute_tool("audio", "{\"op\":\"metronome\",\"bpm\":120,\"beats\":4}", ctx, mut db, mut library, gate, .None)?
+            let r_met = execute_tool("audio", "{\"op\":\"metronome\",\"bpm\":120,\"beats\":4}", ctx, mut db, mut auth, deep, web_cache, gate, .None)?
             assert r_met.json.contains("\"bpm\":120")
-            let r_tune = execute_tool("audio", "{\"op\":\"tune\",\"style\":\"chime\",\"notes\":[{\"note\":\"C4\",\"beats\":1},{\"note\":\"F#4\",\"beats\":0.5},{\"note\":\"R\",\"beats\":0.5}]}", ctx, mut db, mut library, gate, .None)?
+            let r_tune = execute_tool("audio", "{\"op\":\"tune\",\"style\":\"chime\",\"notes\":[{\"note\":\"C4\",\"beats\":1},{\"note\":\"F#4\",\"beats\":0.5},{\"note\":\"R\",\"beats\":0.5}]}", ctx, mut db, mut auth, deep, web_cache, gate, .None)?
             assert r_tune.json.contains("\"notes\":3")
-            assert (try execute_tool("audio", "{\"op\":\"tune\",\"notes\":[{\"note\":\"Z9\",\"beats\":1}]}", ctx, mut db, mut library, gate, .None)).is_err()
-            let r_amb = execute_tool("audio", "{\"op\":\"ambient\",\"kind\":\"rain\",\"duration_s\":60,\"sleep_dim\":true}", ctx, mut db, mut library, gate, .None)?
+            assert (try execute_tool("audio", "{\"op\":\"tune\",\"notes\":[{\"note\":\"Z9\",\"beats\":1}]}", ctx, mut db, mut auth, deep, web_cache, gate, .None)).is_err()
+            let r_amb = execute_tool("audio", "{\"op\":\"ambient\",\"kind\":\"rain\",\"duration_s\":60,\"sleep_dim\":true}", ctx, mut db, mut auth, deep, web_cache, gate, .None)?
             assert r_amb.json.contains("\"kind\":\"rain\"")
 
             // 6. display: card, brightness, clear (canvas removed!)
-            let r_card = execute_tool("display", "{\"action\":\"card\",\"heading\":\"Timer\",\"accent\":\"mint\",\"progress\":50}", ctx, mut db, mut library, gate, .None)?
+            let r_card = execute_tool("display", "{\"action\":\"card\",\"heading\":\"Timer\",\"accent\":\"mint\",\"progress\":50}", ctx, mut db, mut auth, deep, web_cache, gate, .None)?
             assert r_card.json.contains("\"action\":\"card\"")
-            assert (try execute_tool("display", "{\"action\":\"canvas\",\"grid\":[\"#\"]}", ctx, mut db, mut library, gate, .None)).is_err()
-            let r_br = execute_tool("display", "{\"action\":\"brightness\",\"level\":80}", ctx, mut db, mut library, gate, .None)?
+            assert (try execute_tool("display", "{\"action\":\"canvas\",\"grid\":[\"#\"]}", ctx, mut db, mut auth, deep, web_cache, gate, .None)).is_err()
+            let r_br = execute_tool("display", "{\"action\":\"brightness\",\"level\":80}", ctx, mut db, mut auth, deep, web_cache, gate, .None)?
             assert r_br.json.contains("\"level\":80")
-            let r_cl = execute_tool("display", "{\"action\":\"clear\"}", ctx, mut db, mut library, gate, .None)?
+            let r_cl = execute_tool("display", "{\"action\":\"clear\"}", ctx, mut db, mut auth, deep, web_cache, gate, .None)?
             assert r_cl.json.contains("\"action\":\"clear\"")
 
             // 7. led
-            let r_led = execute_tool("led", "{\"mode\":\"pulse\",\"r\":10,\"g\":200,\"b\":120,\"period_ms\":1500,\"duration_s\":10}", ctx, mut db, mut library, gate, .None)?
+            let r_led = execute_tool("led", "{\"mode\":\"pulse\",\"r\":10,\"g\":200,\"b\":120,\"period_ms\":1500,\"duration_s\":10}", ctx, mut db, mut auth, deep, web_cache, gate, .None)?
             assert r_led.json.contains("\"mode\":\"pulse\"")
         }
 
@@ -662,16 +642,18 @@ test "SpeculationGate allows read-only tools immediately and blocks mutating too
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = seed_test_db()?
         defer lark_db.LarkDb.close(move db)
-        let library: Option<lark_library.Library> = .None
-        defer close_opt_library(move library)
+        let auth = AuthStore.new()
+        let deep = parse_model_spec(DEFAULT_DEEP)?
+        let web_cache = WebCache.new()
+        defer WebCache.release(move web_cache)
         let gate = SpeculationGate.new()
         defer SpeculationGate.close(move gate)
 
         // 1. Read-only `state` executes immediately while speculation is pending.
         let tok1 = gate.begin("spec-sess-1")?
         let ctx1 = ToolContext { session_id: "spec-sess-1", station_id: .Some("kitchen") }
-        provide { ToolHost.Unwired } {
-            let st_res = execute_tool("state", "{\"include\":[\"station\"]}", ctx1, mut db, mut library, gate, .None)?
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), ToolHost.Unwired } {
+            let st_res = execute_tool("state", "{\"include\":[\"station\"]}", ctx1, mut db, mut auth, deep, web_cache, gate, .None)?
             assert st_res.ok && st_res.json.contains("\"name\":\"Kitchen\"")
         }
 
@@ -905,6 +887,37 @@ priv fn run_mock_sse_server(
             continue
         }
 
+        if raw_req.starts_with("GET /api/rest_v1/page/summary/Red_fox") {
+            send_json_response(
+                client_fd,
+                "200 OK",
+                "{\"title\":\"Red fox\",\"extract\":\"The red fox is the largest of the true foxes.\",\"content_urls\":{\"desktop\":{\"page\":\"https://en.wikipedia.org/wiki/Red_fox\"}}}",
+            )
+            std.sys.Net.close_quiet(move client_fd)
+            continue
+        }
+
+        if raw_req.starts_with("GET /article") {
+            let html = "<!doctype html><html><head><title>Lark &amp; Notes</title><style>.x{color:red}</style></head><body><nav>Menu</nav><main><h1>Hello</h1><p>Pure Blood &mdash; fast &amp; clean!</p><script>evil()</script></main><footer>Bye</footer></body></html>"
+            let out = std.bytes.Bytes.new()
+            out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ")
+            out.push_u64(html.len())
+            out.push_str("\r\nConnection: close\r\n\r\n")
+            out.push_str(html)
+            let _ = try std.sys.Net.send(client_fd, out.view_of())
+            std.sys.Net.close_quiet(move client_fd)
+            continue
+        }
+
+        if raw_req.starts_with("POST /gemini/models/") {
+            let evs: Vec<str> = [
+                "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Perth is currently sunny.\"}]},\"groundingMetadata\":{\"groundingChunks\":[{\"web\":{\"title\":\"BOM Perth\",\"uri\":\"https://bom.gov.au/perth\"}}]}}]}",
+            ]
+            send_sse_response(client_fd, evs.view_of())
+            std.sys.Net.close_quiet(move client_fd)
+            continue
+        }
+
         // Stall scenario: hold the primary socket open without answering so the client
         // hits stall_ms while the server immediately remains free to accept the fallback!
         if body.contains("\"model\":\"slow-primary\"") {
@@ -975,7 +988,10 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
         // 3-4: stall primary + fallback
         // 5-6: two-turn strip_state check
         // 7: OAuth refresh via ClientFetch
-        let total_requests: u64 = 7u64
+        // 8: lark_web wiki (second call hits cache!)
+        // 9: lark_web fetch HTML->text (second call hits cache!)
+        // 10: lark_web search via Gemini googleSearch grounding
+        let total_requests: u64 = 10u64
 
         let client_err: Option<LlmError> = scope {
             let server_task = fork {
@@ -1000,8 +1016,6 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                     .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
                 }
                 defer lark_db.LarkDb.close(move db)
-                let library: Option<lark_library.Library> = .None
-                defer close_opt_library(move library)
 
                 let auth = AuthStore.new()
                 auth.add_override(ProviderOverride {
@@ -1034,7 +1048,6 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                             now_ms: .Some(1_795_797_300_000i64),
                         },
                         mut db,
-                        mut library,
                         .None,
                     ) { d => deltas1.push(d.clone()) }?
 
@@ -1053,7 +1066,6 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                             model_override: .Some(parse_model_spec("mock/slow-primary")?),
                         },
                         mut db,
-                        mut library,
                         .None,
                     ) { d => deltas2.push(d.clone()) }?
 
@@ -1079,7 +1091,6 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                             text: "First turn\n[state: now: Mon 9:00 AM]",
                         },
                         mut db,
-                        mut library,
                         .None,
                     ) { _ => () }?
                     let _ = brain.run_turn(
@@ -1088,7 +1099,6 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                             text: "Second turn\n[state: now: Mon 9:05 AM]",
                         },
                         mut db,
-                        mut library,
                         .None,
                     ) { _ => () }?
 
@@ -1111,6 +1121,63 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                     if fresh is .Some(c) {
                         assert c.value is .OAuth { access: "refreshed-tok-99", refresh: "ref-99", .. }
                     }
+
+                    // --- Scenario 5: lark_web wiki, fetch + cache hit, and Gemini googleSearch ---
+                    let web_auth = AuthStore.new()
+                    web_auth.add_override(ProviderOverride {
+                        provider_id: "google-ai-plan",
+                        base_url: "http://127.0.0.1:${port}/gemini",
+                        api_key: .Some("gem-key"),
+                        protocol: .GeminiStream,
+                    })
+                    let deep_m = parse_model_spec(DEFAULT_DEEP)?
+                    let wc = WebCache.new()
+                    defer WebCache.release(move wc)
+                    let web_gate = SpeculationGate.new()
+                    defer SpeculationGate.close(move web_gate)
+                    let wiki_base = "http://127.0.0.1:${port}"
+                    let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+                    provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+                        let w_ctx = ToolContext { session_id: "web-1", station_id: .Some("kitchen") }
+                        let rw1 = execute_tool(
+                            "lark_web",
+                            "{\"action\":\"wiki\",\"query\":\"Red fox\"}",
+                            w_ctx, mut db, mut web_auth, deep_m, wc, web_gate, .None, wiki_base,
+                        )?
+                        assert rw1.json.contains("largest of the true foxes")
+                        // Second identical wiki call must be served from pkg/cache (no extra HTTP request).
+                        let rw2 = execute_tool(
+                            "lark_web",
+                            "{\"action\":\"wiki\",\"query\":\"red fox\"}",
+                            w_ctx, mut db, mut web_auth, deep_m, wc, web_gate, .None, wiki_base,
+                        )?
+                        assert rw2.json == rw1.json
+
+                        let rf1 = execute_tool(
+                            "web",
+                            "{\"action\":\"fetch\",\"url\":\"http://127.0.0.1:${port}/article\"}",
+                            w_ctx, mut db, mut web_auth, deep_m, wc, web_gate, .None, wiki_base,
+                        )?
+                        assert rf1.json.contains("Lark & Notes")
+                        assert rf1.json.contains("Pure Blood - fast & clean!")
+                        assert !rf1.json.contains("evil()") && !rf1.json.contains("Menu")
+                        // Cached fetch hit
+                        let rf2 = execute_tool(
+                            "web",
+                            "{\"action\":\"fetch\",\"url\":\"http://127.0.0.1:${port}/article\"}",
+                            w_ctx, mut db, mut web_auth, deep_m, wc, web_gate, .None, wiki_base,
+                        )?
+                        assert rf2.json == rf1.json
+
+                        let rs1 = execute_tool(
+                            "lark_web",
+                            "{\"action\":\"search\",\"query\":\"Perth weather news\"}",
+                            w_ctx, mut db, mut web_auth, deep_m, wc, web_gate, .None, wiki_base,
+                        )?
+                        assert rs1.json.contains("google_search")
+                        assert rs1.json.contains("Perth is currently sunny.")
+                        assert rs1.json.contains("bom.gov.au/perth")
+                    }
                 }
             }
 
@@ -1129,12 +1196,39 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
         let bodies = std.sync.Shared.with_mutex<MockServerRecord, Vec<str>>(rec) { mut st =>
             st.bodies.clone()
         }
-        assert bodies.len() == 7u64
+        assert bodies.len() == 10u64
         // Request 4 (index 3) is fallback: user prompt must appear once.
         assert bodies[3].split("Tell me a joke").len() == 2u64
         // Request 6 (index 5) is Turn 2: Turn 1's 9:00 AM state stripped, live 9:05 AM state kept.
         assert !bodies[5].contains("9:00 AM")
         assert bodies[5].contains("9:05 AM")
         assert bodies[5].contains("First turn")
+        // Request 10 (index 9) is Gemini grounded search with googleSearch tool enabled.
+        assert bodies[9].contains("\"googleSearch\":{}")
     }
+}
+
+test "web html stripping, SSRF guard, and Gemini googleSearch request builder" {
+    let (title, body) = strip_html_to_text(
+        "<html><head><title>A &amp; B</title><style>body{}</style></head><body><!-- secret --><nav>Skip</nav><p>Hello&nbsp;world&#33;</p><script>x=1</script><footer>End</footer></body></html>",
+        100u64,
+    )
+    assert title == "A & B"
+    assert body == "Hello world!"
+
+    assert is_private_or_local_url("http://127.0.0.1/a")
+    assert is_private_or_local_url("http://localhost:8080")
+    assert is_private_or_local_url("https://192.168.1.5/admin")
+    assert is_private_or_local_url("https://172.16.0.1/")
+    assert is_private_or_local_url("http://[::1]/x")
+    assert !is_private_or_local_url("https://en.wikipedia.org/wiki/Fox")
+    assert !is_private_or_local_url("https://172.32.0.1/ok")
+
+    let gem_msgs: Vec<ChatMessage> = [ChatMessage.User { text: "latest news" }]
+    let gem_json = build_gemini_request_json(
+        parse_model_spec(DEFAULT_DEEP)?,
+        gem_msgs.view_of(),
+        GeminiToolsMode.GoogleSearch,
+    )
+    assert gem_json.contains("\"tools\":[{\"googleSearch\":{}}]")
 }

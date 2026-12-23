@@ -67,7 +67,7 @@ pub fn Router.audio_metronome(
         }
     }
     if edge_opt is .Some(e) {
-        let _ = try e.play_metronome(tid, bpm.to_u32(), beats.to_u32(), duration_s.to_f64())
+        if (try e.play_metronome(tid, bpm.to_u32(), beats.to_u32(), duration_s.to_f64())) is .Err(_) { () }
     }
     let w = std.json.Writer.new()
     w.begin_object()
@@ -125,7 +125,7 @@ pub fn Router.audio_tune(
         }
     }
     if edge_opt is .Some(e) {
-        let _ = try e.play_tune(tid, notes, tempo.to_f64(), eff_style)
+        if (try e.play_tune(tid, notes, tempo.to_f64(), eff_style)) is .Err(_) { () }
     }
     let w = std.json.Writer.new()
     w.begin_object()
@@ -188,7 +188,7 @@ pub fn Router.audio_ambient(
         }
     }
     if edge_opt is .Some(e) {
-        let _ = try e.play_pcm(tid, pcm.view_of())
+        if (try e.play_pcm(tid, pcm.view_of())) is .Err(_) { () }
     }
     let w = std.json.Writer.new()
     w.begin_object()
@@ -418,7 +418,7 @@ pub fn Router.led_set(
     }
     Shared.with_mutex(r.edge) { mut edge_opt =>
         if edge_opt is .Some(e) {
-            let _ = try e.led(tid, edge_cmd)
+            if (try e.led(tid, edge_cmd)) is .Err(_) { () }
         }
     }
     let w = std.json.Writer.new()
@@ -548,7 +548,7 @@ pub fn Router.tick_timers(
             if !t.notes.is_empty() {
                 let tune = timer_notes_to_tune(t.notes.view_of())
                 if !tune.is_empty() {
-                    let _ = try r.audio_tune(t.station_id, TIMER_TUNE_TEMPO.to_i64(), "chime", tune.view_of(), .Some(t.label.clone()))
+                    if (try r.audio_tune(t.station_id, TIMER_TUNE_TEMPO.to_i64(), "chime", tune.view_of(), .Some(t.label.clone()))) is .Err(_) { () }
                 }
             }
             if !t.say.trim().is_empty() {
@@ -567,7 +567,7 @@ pub fn Router.tick_clock_and_timers(
     now_ms_opt: Option<i64> = .None,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let now_ms = now_ms_opt ?? wall_now_ms()
-    let _ = try r.tick_timers(.Some(now_ms))
+    if (try r.tick_timers(.Some(now_ms))) is .Err(_) { () }
 
     let effects: Vec<UiEffect> = []
     let cur_min = now_ms / 60_000i64
@@ -765,7 +765,7 @@ pub fn Router.dc_unpair_contact(r: Router, contact_id: i64) needs { std.sys.Fs, 
         }
     }
     if key_opt is .Some(k) {
-        let _ = try r.remote_revoke(k)
+        if (try r.remote_revoke(k)) is .Err(_) { () }
     }
     let _ = r.notifier.notify()
 }
@@ -862,18 +862,11 @@ pub fn Router.run_brain_prompt(
     needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
     fails { lark_llm.LlmError } {
     let now_ms = now_ms_opt ?? wall_now_ms()
-    let (brain_opt, lib_opt, db_path) = Shared.with_mutex(r.state) { mut st =>
+    let (brain_opt, db_path) = Shared.with_mutex(r.state) { mut st =>
         let b = std.mem.replace(mut st.brain, .None)
-        let l = std.mem.replace(mut st.library, .None)
-        (move b, move l, st.db_path.clone())
+        (move b, st.db_path.clone())
     }
     let .Some(brain) = move brain_opt else {
-        if move lib_opt is .Some(l) {
-            Shared.with_mutex(r.state) { mut st =>
-                let prev = std.mem.replace(mut st.library, .Some(move l))
-                if move prev is .Some(extra) { lark_library.Library.close(move extra) }
-            }
-        }
         fail lark_llm.LlmError.ToolInput { msg: "LLM brain is not attached" }
     }
 
@@ -884,10 +877,6 @@ pub fn Router.run_brain_prompt(
                 Shared.with_mutex(r.state) { mut st =>
                     let pb = std.mem.replace(mut st.brain, .Some(move brain))
                     if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
-                    if move lib_opt is .Some(l) {
-                        let pl = std.mem.replace(mut st.library, .Some(move l))
-                        if move pl is .Some(el) { lark_library.Library.close(move el) }
-                    }
                 }
                 fail lark_llm.LlmError.Db { msg: std.text.show(e) }
             }
@@ -899,10 +888,6 @@ pub fn Router.run_brain_prompt(
                 Shared.with_mutex(r.state) { mut st =>
                     let pb = std.mem.replace(mut st.brain, .Some(move brain))
                     if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
-                    if move lib_opt is .Some(l) {
-                        let pl = std.mem.replace(mut st.library, .Some(move l))
-                        if move pl is .Some(el) { lark_library.Library.close(move el) }
-                    }
                 }
                 fail lark_llm.LlmError.Db { msg: std.text.show(e) }
             }
@@ -916,7 +901,6 @@ pub fn Router.run_brain_prompt(
             now_ms: .Some(now_ms),
         },
         mut turn_db,
-        mut lib_opt,
         .None,
         { _delta => () },
     )
@@ -925,10 +909,6 @@ pub fn Router.run_brain_prompt(
     Shared.with_mutex(r.state) { mut st =>
         let pb = std.mem.replace(mut st.brain, .Some(move brain))
         if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
-        if move lib_opt is .Some(l) {
-            let pl = std.mem.replace(mut st.library, .Some(move l))
-            if move pl is .Some(el) { lark_library.Library.close(move el) }
-        }
     }
     match turn_res {
         .Ok(res) => res.text,

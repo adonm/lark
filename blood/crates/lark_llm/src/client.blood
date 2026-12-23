@@ -229,8 +229,21 @@ pub fn build_anthropic_request_json(model: ModelRef, messages: [ChatMessage], in
     w.finish()
 }
 
+/// Tool mode for `build_gemini_request_json`.
+@derive(Copy, std.Eq, std.Show)
+pub enum GeminiToolsMode {
+    None,
+    Functions,
+    GoogleSearch,
+    FunctionsAndSearch,
+}
+
 /// Serializes a Gemini `streamGenerateContent?alt=sse` request body.
-pub fn build_gemini_request_json(_model: ModelRef, messages: [ChatMessage], include_tools: bool) -> str {
+pub fn build_gemini_request_json(
+    _model: ModelRef,
+    messages: [ChatMessage],
+    tools_mode: GeminiToolsMode = .Functions,
+) -> str {
     let sys_parts: Vec<str> = []
     for i in 0u64..messages.len() {
         if messages[i] is .System { text } && !text.is_empty() {
@@ -321,8 +334,15 @@ pub fn build_gemini_request_json(_model: ModelRef, messages: [ChatMessage], incl
         }
     }
     w.end_array()
-    if include_tools {
-        write_raw_field(mut w, "tools", tool_schemas_gemini_json())
+    match tools_mode {
+        .None => (),
+        .Functions => write_raw_field(mut w, "tools", tool_schemas_gemini_json()),
+        .GoogleSearch => write_raw_field(mut w, "tools", "[{\"googleSearch\":{}}]"),
+        .FunctionsAndSearch => {
+            let base = tool_schemas_gemini_json()
+            let inner: view str = base[0u64..(base.len() - 1u64)]
+            write_raw_field(mut w, "tools", "${inner},{\"googleSearch\":{}}]")
+        }
     }
     w.end_object()
     w.finish()
@@ -617,7 +637,11 @@ pub fn stream_completion(
     let body_json = match endpoint.protocol {
         .OpenAiChat => build_openai_request_json(model, messages, include_tools),
         .AnthropicMessages => build_anthropic_request_json(model, messages, include_tools),
-        .GeminiStream => build_gemini_request_json(model, messages, include_tools),
+        .GeminiStream => build_gemini_request_json(
+            model,
+            messages,
+            if include_tools { GeminiToolsMode.Functions } else { GeminiToolsMode.None },
+        ),
     }
     let req = build_llm_http_request(endpoint, body_json, stall_ms)?
     let t0_ns = std.sys.Clock.now()
@@ -802,12 +826,13 @@ pub fn run_agentic_loop(
     mut auth: AuthStore,
     primary_model: ModelRef,
     fallback_model: ModelRef,
+    deep_model: ModelRef,
     stall_ms: u64,
     include_tools: bool,
     mut messages: Vec<ChatMessage>,
     tool_ctx: ToolContext,
     mut db: lark_db.LarkDb,
-    mut library: Option<lark_library.Library>,
+    web_cache: WebCache,
     gate: SpeculationGate,
     cancel: Option<std.tasks.CancelToken>,
     on_delta: str -> (),
@@ -891,8 +916,8 @@ pub fn run_agentic_loop(
             for tc in step.tool_calls {
                 if tool_ctx.station_id is .Some(st_id) {
                     let canon = canonical_tool_name(tc.name)
-                    let phase = if canon == "library" {
-                        "WIKI"
+                    let phase = if canon == "web" {
+                        "WEB"
                     } else if canon == "emit" {
                         "INTERCOM"
                     } else if canon == "audio" {
@@ -913,7 +938,9 @@ pub fn run_agentic_loop(
                     tc.arguments_json,
                     tool_ctx,
                     mut db,
-                    mut library,
+                    mut auth,
+                    deep_model,
+                    web_cache,
                     gate,
                     cancel,
                 )

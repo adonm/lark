@@ -47,8 +47,6 @@ priv fn write_health_object(
         w.end_object()
     }
     w.end_object()
-    w.key("library")
-    write_library_overview_json(mut w, effective_library_dir(config))
     w.field_u64("stations", diag.stations)
     w.field_u64("terminals", diag.terminals.len())
     if diag.weather is .Some(wx) {
@@ -315,177 +313,6 @@ priv fn intercom_result_json(res: lark_core.IntercomResult) -> str {
     w.finish()
 }
 
-// ---- Library helpers --------------------------------------------------------
-
-priv fn run_library_stats(
-    config: HttpConfig,
-    lib_shared: Option<view Shared<Mutex<lark_library.Library>>>,
-) -> lark_library.LibraryStats needs { std.sys.Fs } fails { HttpError } {
-    let res: Result<lark_library.LibraryStats, lark_library.LibraryError> = if lib_shared is .Some(shared) {
-        Shared.with_mutex(shared) { mut lib => try lib.stats() }
-    } else {
-        let lib = lark_library.Library.open(effective_library_dir(config))
-        defer lark_library.Library.close(move lib)
-        try lib.stats()
-    }
-    match move res {
-        .Ok(v) => v,
-        .Err(e) => fail map_library_error(e),
-    }
-}
-
-priv fn run_library_search(
-    config: HttpConfig,
-    lib_shared: Option<view Shared<Mutex<lark_library.Library>>>,
-    q: str,
-    choice: lark_library.SourceChoice,
-    limit: u64,
-) -> lark_library.SearchResult needs { std.sys.Fs } fails { HttpError } {
-    let res: Result<lark_library.SearchResult, lark_library.LibraryError> = if lib_shared is .Some(shared) {
-        Shared.with_mutex(shared) { mut lib => try lib.search(q, choice, limit) }
-    } else {
-        let lib = lark_library.Library.open(effective_library_dir(config))
-        defer lark_library.Library.close(move lib)
-        try lib.search(q, choice, limit)
-    }
-    match move res {
-        .Ok(v) => v,
-        .Err(e) => fail map_library_error(e),
-    }
-}
-
-priv fn run_library_read(
-    config: HttpConfig,
-    lib_shared: Option<view Shared<Mutex<lark_library.Library>>>,
-    choice: lark_library.SourceChoice,
-    ref_key: str,
-    section: u64,
-) -> lark_library.ReadResult needs { std.sys.Fs } fails { HttpError } {
-    let res: Result<lark_library.ReadResult, lark_library.LibraryError> = if lib_shared is .Some(shared) {
-        Shared.with_mutex(shared) { mut lib => try lib.read(choice, ref_key, section) }
-    } else {
-        let lib = lark_library.Library.open(effective_library_dir(config))
-        defer lark_library.Library.close(move lib)
-        try lib.read(choice, ref_key, section)
-    }
-    match move res {
-        .Ok(v) => v,
-        .Err(e) => fail map_library_error(e),
-    }
-}
-
-priv fn run_library_list(
-    config: HttpConfig,
-    lib_shared: Option<view Shared<Mutex<lark_library.Library>>>,
-    choice: lark_library.SourceChoice,
-    limit: u64,
-) -> Vec<lark_library.ListResult> needs { std.sys.Fs } fails { HttpError } {
-    let res: Result<Vec<lark_library.ListResult>, lark_library.LibraryError> = if lib_shared is .Some(shared) {
-        Shared.with_mutex(shared) { mut lib => try lib.list(choice, limit) }
-    } else {
-        let lib = lark_library.Library.open(effective_library_dir(config))
-        defer lark_library.Library.close(move lib)
-        try lib.list(choice, limit)
-    }
-    match move res {
-        .Ok(v) => v,
-        .Err(e) => fail map_library_error(e),
-    }
-}
-
-priv fn parse_source_choice_param(req: HttpRequest) -> lark_library.SourceChoice fails { HttpError } {
-    let raw = req.query_param("source") ?? "auto"
-    let .Some(choice) = lark_library.SourceChoice.from_str(raw) else {
-        fail http_error(400u16, "Unknown library source")
-    }
-    choice
-}
-
-priv fn parse_limit_param(req: HttpRequest, default_lim: u64, max_lim: u64) -> u64 {
-    let .Some(raw) = req.query_param("limit") else { return default_lim }
-    let .Some(n) = (try std.num.parse_u64(raw.trim())).ok() else { return default_lim }
-    if n == 0u64 { 1u64 } else if n > max_lim { max_lim } else { n }
-}
-
-priv fn handle_library_routes(
-    config: HttpConfig,
-    lib_shared: Option<view Shared<Mutex<lark_library.Library>>>,
-    req: HttpRequest,
-) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
-    if req.method != "GET" {
-        fail http_error(404u16, "Not found")
-    }
-    if req.path == "/api/library" {
-        let w = std.json.Writer.new()
-        write_library_overview_json(mut w, effective_library_dir(config))
-        return HttpResponse.json(200u16, w.finish())
-    }
-    if req.path == "/api/library/stats" {
-        let stats = run_library_stats(config, lib_shared)?
-        return HttpResponse.json(200u16, std.json.encode(stats))
-    }
-    if req.path == "/api/library/search" {
-        let q = (req.query_param("q") ?? "").trim()
-        if q.is_empty() {
-            fail http_error(400u16, "q query parameter is required")
-        }
-        let choice = parse_source_choice_param(req)?
-        let limit = parse_limit_param(req, 10u64, 50u64)
-        let res = run_library_search(config, lib_shared, q, choice, limit)?
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.key("results")
-        w.begin_array()
-        for h in res.hits {
-            w.begin_object()
-            w.field_str("source", h.source)
-            w.field_str("title", h.title)
-            w.field_str("ref_key", h.ref_key)
-            w.field_str("snippet", h.snippet)
-            w.field_f64("score", h.rank)
-            w.field_f64("rank", h.rank)
-            w.end_object()
-        }
-        w.end_array()
-        w.field("hits", res.hits)
-        w.field("available", res.available)
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
-    }
-    if req.path == "/api/library/read" {
-        let ref_key = (req.query_param("ref") ?? req.query_param("title") ?? "").trim()
-        if ref_key.is_empty() {
-            fail http_error(400u16, "ref query parameter is required")
-        }
-        let choice = parse_source_choice_param(req)?
-        let section: u64 = match req.query_param("section") {
-            .Some(raw) => (try std.num.parse_u64(raw.trim())).ok() ?? 0u64,
-            .None => 0u64,
-        }
-        let res = run_library_read(config, lib_shared, choice, ref_key, section)?
-        return HttpResponse.json(200u16, std.json.encode(res))
-    }
-    if req.path == "/api/library/list" {
-        let choice = parse_source_choice_param(req)?
-        let limit = parse_limit_param(req, 20u64, 200u64)
-        let lists = run_library_list(config, lib_shared, choice, limit)?
-        if choice is .Auto {
-            let w = std.json.Writer.new()
-            w.begin_object()
-            for item in lists {
-                w.field(item.source, item)
-            }
-            w.end_object()
-            return HttpResponse.json(200u16, w.finish())
-        }
-        if !lists.is_empty() {
-            return HttpResponse.json(200u16, std.json.encode(lists[0u64]))
-        }
-        return HttpResponse.json(200u16, "{\"available\":false,\"total\":0,\"items\":[]}")
-    }
-    fail http_error(404u16, "Not found")
-}
-
 // ---- Timer edit parser ------------------------------------------------------
 
 priv fn parse_timer_edit_body(obj: view std.json.Value) -> lark_core.TimerEdit fails { HttpError } {
@@ -558,11 +385,10 @@ pub fn handle_ota(config: HttpConfig, req: HttpRequest) -> HttpResponse needs { 
 
 // ---- Main Admin API router (/api/*) -----------------------------------------
 
-/// Dispatches an authenticated `/api/*` request against `Router` and optional `Library`.
+/// Dispatches an authenticated `/api/*` request against `Router`.
 pub fn handle_admin(
     config: HttpConfig,
     router: lark_core.Router,
-    lib_shared: Option<view Shared<Mutex<lark_library.Library>>>,
     req: HttpRequest,
 ) -> HttpResponse
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
@@ -595,8 +421,6 @@ pub fn handle_admin(
             write_terminal_summary(mut w, t)
         }
         w.end_array()
-        w.key("library")
-        write_library_overview_json(mut w, effective_library_dir(config))
         if (try router.get_models()) is .Ok(mv) {
             w.key("models")
             write_model_config_json(mut w, mv)
@@ -762,11 +586,6 @@ pub fn handle_admin(
             move wav,
             [HttpHeader { name: "Cache-Control", value: "no-store" }],
         )
-    }
-
-    // --- /api/library & /api/library/* ---
-    if path == "/api/library" || path.starts_with("/api/library/") {
-        return handle_library_routes(config, lib_shared, req)?
     }
 
     // --- /api/broadcast ---

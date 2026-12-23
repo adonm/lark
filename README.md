@@ -124,7 +124,7 @@ Open or scan the link in Delta Chat on your phone. `/help` lists every command.
 ./scripts/check.sh
 ```
 
-The gate covers shell checks, the full 12-crate Blood workspace check, lint,
+The gate covers shell checks, the full 11-crate Blood workspace check, lint,
 tests, and native builds, host C tests under ASan/UBSan, `pkg/xml` SVG diagram
 checks, and tracked-file hygiene. `--fast` runs only areas touched by the
 current diff. See [docs/testing.md](docs/testing.md).
@@ -136,11 +136,11 @@ Use `~/.local/share/lark/lark` (or `./scripts/lark` from the checkout), or put
 
 | Command | Purpose |
 | --- | --- |
-| `lark status` | Health, household voice/weather/DC bot, models, library packs, stations, and terminals. |
+| `lark status` | Health, household voice/weather/DC bot, models, stations, and terminals. |
 | `lark stations` | List registered room stations. |
 | `lark rename <station> <name...>` | Rename a station (e.g. `lark rename station-33d8 Kitchen`). |
 | `lark weather [location...]` | Show live weather or geocode & update the household weather location. |
-| `lark pair` | Print the household Delta Chat bot address and pairing QR link. |
+| `lark pair` | Print the household Delta Chat bot address, pairing link, and scannable terminal QR code. |
 | `lark terminals [list\|attach <id> <station>\|rm <id>]` | List, reattach (persisted to SQLite), or disconnect & remove hardware terminals. |
 | `lark say <station> <text...>` | Speak text aloud on a station. |
 | `lark ask [--station <id>] <text...>` | Ask the shared household assistant a question and print its reply. |
@@ -151,7 +151,6 @@ Use `~/.local/share/lark/lark` (or `./scripts/lark` from the checkout), or put
 | `lark notes [list\|set\|append\|remove\|delete ...]` | Inspect or edit shared household notes (alias: `lark memory`). |
 | `lark timers [list\|add [station] <secs> [label]\|cancel <id>]` | Inspect, add, or cancel household timers. |
 | `lark models [get\|set ...\|reset]` | Show or hot-swap primary, fallback, and deep models (persisted in SQLite; also overridable via `LARK_MODEL_*`). |
-| `lark library search [--source S] [--limit N] <query>` | Search local offline FTS5 library packs. |
 | `lark ota inspect <firmware.bin>` | Read the ESP-IDF app descriptor version from a built firmware binary. |
 | `lark ota verify <host> <board> <slot> <ver>` | Verify device OTA slot flip and connection confirmation. |
 | `lark tui` | Launch the interactive Blood TUI dashboard (`pkg/tui`). |
@@ -166,7 +165,7 @@ Use `~/.local/share/lark/lark` (or `./scripts/lark` from the checkout), or put
   Open-Meteo weather (`25° CLEAR` + `TUE 23 DEC`), bottom **Call** and **Menu**.
 - **Tap to talk:** tap anywhere on the face, wait for the crisp tone, and speak.
   A symmetrical 12-bar audio equalizer updates at ~12 Hz during both listening
-  and speaking; tool execution displays live phase readouts (`THINKING`, `WIKI`,
+  and speaking; tool execution displays live phase readouts (`THINKING`, `WEB`,
   `TIMER`, `NOTE`, `INTERCOM`, `CARD`). Pause to send automatically, or tap
   **Send**, **Cancel**, or **Stop**. See [docs/endpointing.md](docs/endpointing.md).
 - **Instrument-first confirmations:** questions get terse 1–2 sentence spoken
@@ -220,8 +219,10 @@ the tunnel. See [ARCHITECTURE.md](ARCHITECTURE.md#security-and-privacy).
 
 `lark_llm` streams directly to OpenCode Go, OpenCode Zen, OpenAI, Anthropic, and
 Google AI Plan over Blood's pure `pkg/http` + `pkg/tls` client, executing
-`lark_state`, `lark_patch`, `lark_library`, `lark_emit`, `lark_audio`, and
-`lark_board` tools in-process. Default models:
+`lark_state`, `lark_patch`, `lark_web` (provider-native Google Search grounding,
+Wikipedia REST Summary + OpenSearch, and SSRF-safe HTML-to-text fetch backed by
+a 10-minute `pkg/cache` LRU), `lark_emit`, `lark_audio`, `lark_display`, and
+`lark_led` tools in-process. Default models:
 `opencode-go/deepseek-v4.1-flash-fast#max` (primary),
 `opencode-go/claude-haiku-5-5` (fallback), and
 `google-ai-plan/gemini-4-hydrogen#high` (deep subagent). Switch models anytime

@@ -29,7 +29,7 @@ priv struct SpecGateState {
     entries: Vec<SpecEntry>,
 }
 
-/// Barrier that lets read-only tools (`state`, `library`) run immediately during a
+/// Barrier that lets read-only tools (`state`, `web`) run immediately during a
 /// speculative turn while parking mutating tools (`patch`, `emit`, `audio`, `display`, `led`)
 /// on a `std.sync.WaitFlag` until promoted or aborted.
 ///

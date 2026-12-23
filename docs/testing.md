@@ -1,17 +1,17 @@
 # Testing
 
-`./scripts/check.sh` is the gate: shell checks, the full 12-crate Blood
+`./scripts/check.sh` is the gate: shell checks, the full 11-crate Blood
 workspace (`blood load . && blood check && blood lint` + `blood test` + native
-`larkd`/`lark` builds), host C tests under ASan/UBSan, tracked-file hygiene,
-`scripts/lint-shims.sh`, and `pkg/xml` SVG diagram hygiene. Run the gate before
-every push.
+`larkd` `--opt 3 --lto thin` / `lark` builds), host C tests under ASan/UBSan,
+tracked-file hygiene, `scripts/lint-shims.sh`, and `pkg/xml` SVG diagram
+hygiene. Run the gate before every push.
 
 The Blood workspace suite includes:
 - `lark_proto` — wire protocol v2 golden fixtures and `pkg/verify` property tests matching `firmware/tests/testdata/proto_fixtures.h`.
-- `lark_dsp` — Blackman-sinc resampler, room floor, speech chunking, synth, and Phonon voices.
-- `lark_pixel` — pure-Blood WOFF/TTF parser & `fibrin` shaper (`adonm/blood-woff`, `pkg/cache` LRU), ISO/IEC 18004 QR golden vectors, `pkg/lz4` block compression, headless `pkg/ui` Braun/TE layout contracts & round-bezel (`360×360`) visual assertions on Departure Mono, and `Scene.input_with` touch routing.
-- `lark_db` & `lark_library` — `pkg/bsqlite` WAL v2 database (`stations` + household `meta`), stateful `pkg/verify` memory/versioning simulation, and FTS5 library tests.
-- `lark_onnx`, `lark_edge`, `lark_llm`, `lark_core`, `lark_http`, `lark_daemon`, `lark_cli` — pure-Blood `pkg/proto` + `pkg/blas` ONNX inference parity (Silero VAD v6.3 & Smart Turn v3.2), Whisper mel parity, real TCP v2 terminal server with ~12 Hz `AudioLevel` equalizer metering, bundled Departure Mono font loader, Open-Meteo weather parser, SSE LLM streaming, household/station router & UI state machines (4-item menu, Timers cancel, TimerAlert), `pkg/http` `BoundServer` HTTP/SSE & pure-Blood `http.HtmlBuf` `/remote` UI tests (all 4 tabs, XSS escaping, CSRF + Fetch Metadata, PRG actions, revoke), CLI host env/systemd/SVG checks, and full end-to-end daemon tests.
+- `lark_dsp` — Blackman-sinc resampler, room floor, speech chunking, synth, Phonon voices, and `@budget(max_heap_allocs: 0)` hot-path PCM RMS verification.
+- `lark_pixel` — pure-Blood WOFF/TTF parser & `fibrin` shaper (`adonm/blood-woff`, `pkg/cache` LRU), `adonm/blood-qr` QR matrix & `draw_qr` verification, `pkg/lz4` block compression, `@budget(max_heap_allocs: 0)` framebuffer/dirty-rect verification, headless `pkg/ui` Braun/TE layout contracts & round-bezel (`360×360`) visual assertions on Departure Mono, and `Scene.input_with` touch routing.
+- `lark_db` — `pkg/bsqlite` WAL v2 database (`stations` + household `meta`) and stateful `pkg/verify` memory/versioning simulation.
+- `lark_onnx`, `lark_edge`, `lark_llm`, `lark_core`, `lark_http`, `lark_daemon`, `lark_cli` — pure-Blood `pkg/proto` + `pkg/blas` ONNX inference parity (Silero VAD v6.3 & Smart Turn v3.2), Whisper mel parity, real TCP v2 terminal server with ~12 Hz `AudioLevel` equalizer metering, bundled Departure Mono font loader, Open-Meteo weather parser, SSE LLM streaming & `lark_web` online search/Wikipedia/SSRF-safe fetch + `pkg/cache` TTL tests, household/station router & UI state machines (4-item menu, Timers cancel, TimerAlert), `pkg/http` `BoundServer` HTTP/SSE with lock-free `pkg/ratelimit` `429` enforcement & pure-Blood `http.HtmlBuf` `/remote` UI tests (all 4 tabs, XSS escaping, CSRF + Fetch Metadata, PRG actions, revoke), `adonm/blood-qr` terminal QR pairing, CLI host env/systemd/SVG checks, and full end-to-end daemon tests.
 
 Host C tests (`phase_c_host`) auto-detect a working ASan/UBSan C compiler via
 `resolve_asan_cc()` (`$CC`, `gcc`, `/home/linuxbrew/.linuxbrew/bin/gcc-16`,
@@ -73,10 +73,11 @@ runs only those:
 ## CLI inspection
 
 - `lark status` prints health, household voice/weather/Delta Chat bot, model
-  states, library packs, stations, and terminals.
+  states, stations, and terminals.
 - `lark stations` lists registered stations; `lark rename <station> <name...>`
   renames a station; `lark weather [location...]` inspects or updates household
-  weather; `lark pair` prints the household Delta Chat pairing link.
+  weather; `lark pair` prints the household Delta Chat pairing link and terminal
+  QR code.
 - `lark terminals [list | attach <id> <station> | rm <id>]` lists, reattaches,
   or removes hardware terminals.
 - `lark owner <station> <name>` sets a station's primary user name;
@@ -84,8 +85,8 @@ runs only those:
   `lark volume <terminal> <0-100>` update voice and volume.
 - `lark intercom <target|all> <message>` sends a zero-LLM spoken intercom;
   `lark say` / `lark ask` speak on a station or query the household assistant.
-- `lark notes` (`lark memory`), `lark timers`, `lark models`, and
-  `lark library search` inspect or update household state and offline FTS5 packs.
+- `lark notes` (`lark memory`), `lark timers`, and `lark models` inspect or
+  update household state and active LLM model roles.
 - `lark ota inspect <firmware.bin>` and `lark ota verify <host> <board> <slot>
   <ver>` verify firmware images and OTA rollouts.
 - `lark tui` opens the interactive Blood terminal dashboard.

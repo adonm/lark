@@ -291,7 +291,7 @@ pub linear struct Daemon {
     priv flags: Shared<DaemonFlags>,
 }
 
-/// Initializes all Lark subsystems (SQLite DB, Library, Brain, Edge TCP v2 listener,
+/// Initializes all Lark subsystems (SQLite DB, Brain, Edge TCP v2 listener,
 /// Router, and HTTP/SSE listener) and returns a bound `Daemon` ready to run.
 pub fn start_daemon(cfg: RuntimeConfig) -> Daemon
     needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process }
@@ -308,7 +308,6 @@ pub fn start_daemon(cfg: RuntimeConfig) -> Daemon
         .Err(e) => fail DaemonError.Db { msg: std.text.show(e) },
     }
 
-    let library = lark_library.Library.open(cfg.library_dir)
     let brain = open_brain(cfg)
 
     let edge_cfg = lark_edge.EdgeConfig {
@@ -333,7 +332,6 @@ pub fn start_daemon(cfg: RuntimeConfig) -> Daemon
         .Err(e) => {
             lark_edge.Edge.release(move edge)
             lark_llm.Brain.close(move brain)
-            lark_library.Library.close(move library)
             lark_db.LarkDb.close(move db)
             fail DaemonError.Edge { msg: e.message() }
         }
@@ -352,7 +350,6 @@ pub fn start_daemon(cfg: RuntimeConfig) -> Daemon
         router_cfg,
         move db,
         .Some(edge.share()),
-        .Some(move library),
         .Some(move brain),
     )
 
@@ -367,7 +364,6 @@ pub fn start_daemon(cfg: RuntimeConfig) -> Daemon
         port: cfg.port,
         admin_token: cfg.admin_token.clone(),
         data_dir: cfg.data_dir.clone(),
-        library_dir: cfg.library_dir.clone(),
         opencode: true,
         deltachat: dc_enabled,
     }
@@ -873,23 +869,37 @@ priv fn run_weather_loop(
         let cur = (try router.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
         if std.text.lower(cur.weather_location) != std.text.lower(loc_override.trim()) {
             if lark_core.geocode_weather_location(loc_override) is .Some((gn, glat, glon)) {
-                let _ = try router.patch_household_settings(lark_db.HouseholdPatch {
+                if (try router.patch_household_settings(lark_db.HouseholdPatch {
                     weather_location: .Some(if !gn.is_empty() { gn } else { loc_override.trim() }),
                     weather_lat: .Some(glat),
                     weather_lon: .Some(glon),
-                })
+                })) is .Err(e) {
+                    log_daemon("weather location update failed: ${std.text.show(e)}")
+                }
             }
         }
     }
 
     let refresh_ns = lark_core.WEATHER_REFRESH_MS.to_u64() * 1_000_000u64
+    let base_sched = schedule.spaced(refresh_ns)
+    let wx_sched = match (try base_sched.jittered(schedule.Jitter.Range { min_bps: 9_000u16, max_bps: 11_000u16 })) {
+        .Ok(s) => s,
+        .Err(_) => schedule.spaced(refresh_ns),
+    }
+    let wx_driver = wx_sched.start()
     while !flags_stopping(flags) {
         let hh = (try router.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
         if lark_core.fetch_open_meteo_current(hh.weather_location, hh.weather_lat, hh.weather_lon) is .Some(wx) {
             log_daemon("weather ready: ${wx.to_display_line()} (${wx.location})")
             router.set_weather(.Some(wx))
         }
-        if wait_stop_slice(flags, refresh_ns) {
+        let now_ns = std.sys.Clock.now()
+        let entropy = now_ns ^ (std.time.wall_ns().to_u64())
+        let wait_ns = match wx_driver.step(now_ns, entropy, .None) {
+            .Continue { delay_ns, .. } => delay_ns,
+            .Done => refresh_ns,
+        }
+        if wait_stop_slice(flags, wait_ns) {
             break
         }
     }
@@ -1066,10 +1076,31 @@ priv fn run_dc_supervisor(
     let .Some(dc_bin) = cfg.dc_bin else { return }
     if dc_bin.trim().is_empty() { return }
 
+    let dc_base = schedule.exponential(DC_RESTART_BACKOFF_NS)
+    let dc_capped = match (try dc_base.capped(schedule.secs(60u64))) {
+        .Ok(s) => s,
+        .Err(_) => schedule.spaced(DC_RESTART_BACKOFF_NS),
+    }
+    let dc_sched = match (try dc_capped.jittered(schedule.Jitter.Equal)) {
+        .Ok(s) => s,
+        .Err(_) => dc_capped,
+    }
+    let dc_driver = dc_sched.start()
+
     while !flags_stopping(flags) {
+        let started_ns = std.sys.Clock.now()
         run_dc_session(cfg, dc_bin, edge, router, flags)
         if flags_stopping(flags) { break }
-        if wait_stop_slice(flags, DC_RESTART_BACKOFF_NS) { break }
+        let ended_ns = std.sys.Clock.now()
+        if ended_ns >= started_ns && (ended_ns - started_ns) >= schedule.secs(60u64) {
+            dc_driver.reset()
+        }
+        let entropy = ended_ns ^ (std.time.wall_ns().to_u64())
+        let wait_ns = match dc_driver.step(ended_ns, entropy, .None) {
+            .Continue { delay_ns, .. } => delay_ns,
+            .Done => DC_RESTART_BACKOFF_NS,
+        }
+        if wait_stop_slice(flags, wait_ns) { break }
     }
 }
 

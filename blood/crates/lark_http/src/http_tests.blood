@@ -252,3 +252,46 @@ test "http: loopback admin API, Braun/TE /remote SSR, CSRF guard & form actions"
         assert err_opt is .None
     }
 }
+
+test "http: lock-free pkg/ratelimit AtomicLimiter returns 429 with Retry-After on burst overflow" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("lark-http-rl")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let (router, _tok) = build_test_router(tmp.path())?
+        let cfg = HttpConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            admin_token: "admin-secret",
+            data_dir: tmp.path().clone(),
+            admin_rate_per_sec: 1u64,
+            admin_burst: 2u64,
+        }
+        let srv = HttpServer.start(cfg, move router)?
+        let port = srv.bound_port()
+        let handle = srv.handle()
+        defer HttpHandle.release(move handle)
+        let slot = srv.into_slot()
+        defer release_slot(move slot)
+
+        let res = scope {
+            let t_srv = fork { serve_slot(slot.share()) }
+            let ok_ready = handle.wait_ready(5_000_000_000u64)
+            let base = "http://127.0.0.1:${port}"
+            let hdr = [("Authorization", "Bearer admin-secret")]
+            let check_res: Result<(u16, u16, u16, bool), HttpError> = try {
+                let r1 = do_http(.Get, "${base}/api/stations", hdr, .None)?
+                let r2 = do_http(.Get, "${base}/api/stations", hdr, .None)?
+                let r3 = do_http(.Get, "${base}/api/stations", hdr, .None)?
+                let ra = r3.headers.get("retry-after").is_some()
+                (r1.status, r2.status, r3.status, ra)
+            }
+            handle.shutdown()
+            std.tasks.Task.join_ok(move t_srv)
+            (ok_ready, check_res)
+        }
+        assert res.0
+        let (s1, s2, s3, has_retry_after) = res.1?
+        assert s1 == 200u16 && s2 == 200u16 && s3 == 429u16 && has_retry_after
+    }
+}

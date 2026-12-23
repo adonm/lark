@@ -87,7 +87,7 @@ pub fn get_auto_listen_db(mut db: lark_db.LarkDb, station_id: str) -> bool needs
 
 /// Persists a station's hands-free follow-up setting in `stations`.
 pub fn set_auto_listen_db(mut db: lark_db.LarkDb, station_id: str, enabled: bool) needs { std.sys.Fs, std.sys.Clock } {
-    let _ = try db.patch_station(station_id, lark_db.StationPatch { auto_listen: .Some(enabled) })
+    if (try db.patch_station(station_id, lark_db.StationPatch { auto_listen: .Some(enabled) })) is .Err(_) { () }
 }
 
 /// Sensor snapshot attached to a live terminal for UI stats, prompt footer, and `/remote`.
@@ -713,7 +713,7 @@ priv fn handle_volume_step(
     let cur = (try db.get_terminal_volume(state.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME
     let next_raw = cur + delta
     let clamped = if next_raw < 0i64 { 0i64 } else if next_raw > 100i64 { 100i64 } else { next_raw }
-    let _ = try db.set_terminal_volume(state.id, clamped)
+    if (try db.set_terminal_volume(state.id, clamped)) is .Err(_) { () }
     let lvl = clamped.to_u8()
     effects.push(UiEffect.Volume { terminal_id: state.id.clone(), level: lvl })
     effects.push(UiEffect.Render {
@@ -893,7 +893,7 @@ pub fn handle_pointer(
             ""
         }
         if !tid.is_empty() {
-            let _ = try db.delete_timer(tid)
+            if (try db.delete_timer(tid)) is .Err(_) { () }
             effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Tap })
             emit_render_drawer(mut db, mut state, env, mut effects)
             effects.push(UiEffect.Notify)

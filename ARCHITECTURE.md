@@ -23,15 +23,17 @@ and remote controls. ESP32-S3 terminals connect over a single TCP port
   WOFF2 (`adonm/blood-woff` + `rockorager.dev/fibrin` shaping + analytical
   scanline anti-aliasing + `pkg/cache` LRU), pure-Blood `Framebuffer` RGB565-BE
   software rasterization, and `pkg/lz4` dirty-rect frame encoding.
-- **Database, Library, LLM, Core & HTTP (`blood/crates/lark_{db,library,llm,core,http,daemon,cli}`):**
-  Owns HTTP `:8765` built directly on `pkg/http` `BoundServer` (admin API,
-  pure-Blood server-rendered `/remote` UI via `http.HtmlBuf`, and live SSE),
-  household SQLite (`pkg/bsqlite` WAL, schema v2), structured logging
-  (`pkg/log`), dotenv config (`pkg/config`), a single household
-  `deltachat-rpc-server` bot (`Lark`), 15-minute Open-Meteo weather loop,
-  shared timers, 3-way zero-LLM Phonon-TTS intercom, offline FTS5 library
-  reader/builder, direct LLM tool-calling client, and the `lark` CLI / Blood
-  TUI (`pkg/tui`, `pkg/xml` SVG checker, and systemd/env host setup helpers).
+- **Database, LLM, Core & HTTP (`blood/crates/lark_{db,llm,core,http,daemon,cli}`):**
+  Owns HTTP `:8765` built directly on `pkg/http` `BoundServer` with lock-free
+  `pkg/ratelimit` guards (admin API, pure-Blood server-rendered `/remote` UI via
+  `http.HtmlBuf`, and live SSE), household SQLite (`pkg/bsqlite` WAL, schema
+  v2), structured logging (`pkg/log`), dotenv config (`pkg/config`), jittered
+  `pkg/schedule` retry/refresh loops, a single household `deltachat-rpc-server`
+  bot (`Lark`), 15-minute Open-Meteo weather loop, shared timers, 3-way
+  zero-LLM Phonon-TTS intercom, direct LLM tool-calling client with pure-Blood
+  `lark_web` online search/Wikipedia/fetch (`pkg/cache` 10-minute TTL LRU), and
+  the `lark` CLI / Blood TUI (`pkg/tui`, `adonm/blood-qr` terminal QR pairing,
+  `pkg/xml` SVG checker, and systemd/env host setup helpers).
 
 **Firmware (`firmware/`).** ESP-IDF 5.5 C (`v0.29.0`) for ESP-VoCat v1.2
 (360 × 360 round ST77916 display, CST816S touch, BQ27220 battery gauge, status
@@ -45,16 +47,15 @@ confirmation.
 | --- | --- |
 | `blood/crates/lark_proto/` | Wire protocol v2 codec (`0x4C` envelope, 20 message types, LZ4 frame packing). |
 | `blood/crates/lark_dsp/` | Polyphase Blackman-sinc resampler, adaptive room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog. |
-| `blood/crates/lark_pixel/` | Pure-Blood WOFF/TTF parser & `fibrin` shaper (`ttf.blood`, `adonm/blood-woff`, `pkg/cache` LRU), headless `pkg/ui` Braun/TE `BoardUiSession`, RGB565-BE software rasterizer, QR encoder, `pkg/lz4` frame compression. |
+| `blood/crates/lark_pixel/` | Pure-Blood WOFF/TTF parser & `fibrin` shaper (`ttf.blood`, `adonm/blood-woff`, `pkg/cache` LRU), headless `pkg/ui` Braun/TE `BoardUiSession`, RGB565-BE software rasterizer, `adonm/blood-qr` QR rendering, `pkg/lz4` frame compression. |
 | `blood/crates/lark_onnx/` | Pure-Blood ONNX protobuf parser (`pkg/proto`) + cache-blocked `pkg/blas` tensor executor + Whisper mel spectrogram extractor for Silero VAD v6.3 and Smart Turn v3.2 (zero C / zero FFI). |
 | `blood/crates/lark_edge/` | Concurrent TCP `:8766` terminal server, `BoardUiSession` touch routing, bundled `Departure Mono` WOFF2 font loader (`fonts.blood`), Hex STT, Phonon TTS, ~12 Hz mic/TTS `AudioLevel` bar metering, capture & playback schedulers. |
 | `blood/crates/lark_db/` | Pure-Blood `pkg/bsqlite` WAL household database v2 (`stations`, `terminals`, `terminal_prefs`, `sessions`, `messages`, versioned `memory`, `timers`, `meta`). |
-| `blood/crates/lark_library/` | Offline FTS5 library planner, Gutenberg/Wikipedia builder, and search/read engine. |
-| `blood/crates/lark_llm/` | Direct SSE LLM client (`pkg/http` + `pkg/tls`), credential resolution, model overrides, household & station tool executor. |
+| `blood/crates/lark_llm/` | Direct SSE LLM client (`pkg/http` + `pkg/tls`), credential resolution, model overrides, `lark_web` online lookup (Gemini `googleSearch` grounding, Wikipedia REST, SSRF-safe HTML-to-text fetch, `pkg/cache` TTL LRU), household & station tool executor. |
 | `blood/crates/lark_core/` | Household & station router, zero-LLM voice/weather/intercom fast-paths, keyless Open-Meteo client, board UI state machine (4-item Menu, Timers cancel, TimerAlert), shared timers, single-bot Delta Chat RPC, OpenTunnel remote manager. |
-| `blood/crates/lark_http/` | `pkg/http` `BoundServer` HTTP `:8765` admin API (`/api/household/*`, `/api/stations/*`), pure-Blood `http.HtmlBuf` server-rendered `/remote` Braun/TE UI (zero Node/CDN), CSRF-hardened `/remote/api/*`, live SSE streams, push OTA uploader. |
-| `blood/crates/lark_daemon/` | `larkd` single-binary entry point (`pkg/config`, `pkg/log`) and structured task lifecycle orchestrator (edge, HTTP, weather loop, timer/clock tick loop, single DC bot). |
-| `blood/crates/lark_cli/` | `lark` operator CLI, interactive `pkg/tui` dashboard, `pkg/xml` diagram checker, and host env/systemd setup helpers. |
+| `blood/crates/lark_http/` | `pkg/http` `BoundServer` HTTP `:8765` admin API (`/api/household/*`, `/api/stations/*`) with lock-free `pkg/ratelimit` guards, pure-Blood `http.HtmlBuf` server-rendered `/remote` Braun/TE UI (zero Node/CDN), CSRF-hardened `/remote/api/*`, live SSE streams, push OTA uploader. |
+| `blood/crates/lark_daemon/` | `larkd` single-binary entry point (`pkg/config`, `pkg/log`, `pkg/schedule`) and structured task lifecycle orchestrator (edge, HTTP, weather loop, timer/clock tick loop, single DC bot). |
+| `blood/crates/lark_cli/` | `lark` operator CLI (`adonm/blood-qr` terminal QR pairing), interactive `pkg/tui` dashboard, `pkg/xml` diagram checker, and host env/systemd setup helpers. |
 | `firmware/main/` | ESP32-S3 board drivers, wire protocol v2 (`proto.h`), TCP transport, media pipeline, display/frame decoder, push OTA server. |
 | `hardware/lark-puck/` | Experimental custom-hardware R&D track (OpenSCAD enclosure, KiCad PCB, JLCPCB BOM/CPL) — independent of the shipping VoCat software. |
 
@@ -83,7 +84,7 @@ confirmation.
      volume, sleep/wake, stop, and intercom execute locally with zero LLM call.
 4. **Model turn.** Normal speech routes to the shared `"household"` conversation
    in `lark_llm` tagged with the originating station and optional primary user
-   (`owner_name`). Live tool calls update the screen phase (`WIKI`, `TIMER`,
+   (`owner_name`). Live tool calls update the screen phase (`WEB`, `TIMER`,
    `NOTE`, `INTERCOM`, `CARD`). Utility confirmations marked `[confirm]` chime
    and display a brief `CustomCard` without verbose TTS. An 8 s stall or
    `429`/`503`/`403` before output retries once on fallback.
@@ -118,7 +119,6 @@ and **30 s** asleep, with a **75 s** read timeout. See
 | `meta` | Household settings (`household_voice`, `weather_location/lat/lon`, `household_dc_account_id`, `dc_address`, `dc_pairing_qr`, model overrides, OpenTunnel routes, token hashes). |
 
 On disk under `~/.local/share/lark/`:
-- `library/` — offline FTS5 packs (`gutenberg.db`, `simple.db`, `enwiki.db`, `books/`, `raw/`).
 - `deltachat/` — single household RPC account directory (`Lark`).
 - `stt-models/`, `bin/` — Silero VAD & Smart Turn ONNX models, `larkd`, `lark`, `deltachat-rpc-server`, `ptts-openai-server`.
 
@@ -136,10 +136,11 @@ On disk under `~/.local/share/lark/`:
 | --- | --- |
 | `lark_state` | Read household settings, stations (including `owner_name`), terminals, messages, timers, and notes. |
 | `lark_patch` | Update terminal volume, household voice/weather, station fields (`name`, `owner_name`, `voice`, `auto_listen`), atomic versioned notes, or timers. |
-| `lark_library` | Search, read, list, or import from the local offline FTS5 library. |
+| `lark_web` | Fast online lookup: live Google Search grounding (`action="search"`), Wikipedia REST Summary + OpenSearch (`action="wiki"`), or SSRF-safe HTML-to-text fetch (`action="fetch"`), cached in `pkg/cache` (10 min TTL). |
 | `lark_emit` | Speak a line on a station or send a room-to-room intercom. |
 | `lark_audio` | Sample-exact metronome, short hum/chime/pluck tune, ambient soundscape, or stop. |
-| `lark_board` | Render structured `CustomCard` readouts or drive board LED/brightness/HAL peripherals. |
+| `lark_display` | Render structured `CustomCard` readouts, adjust brightness, or clear custom cards. |
+| `lark_led` | Drive board status LED patterns and colors. |
 
 ## Security and privacy
 

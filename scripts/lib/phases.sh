@@ -89,7 +89,6 @@ phase_blood() {
                 crates/lark_dsp/ \
                 crates/lark_pixel/ \
                 crates/lark_db/ \
-                crates/lark_library/ \
                 crates/lark_onnx/ \
                 crates/lark_edge/ \
                 crates/lark_llm/ \
@@ -98,7 +97,7 @@ phase_blood() {
                 crates/lark_cli/ &&
             "$blood_bin" test --dev crates/lark_daemon/ &&
             mkdir -p bin &&
-            "$blood_bin" build lark_daemon.main -o bin/larkd &&
+            "$blood_bin" build --opt 3 --lto thin lark_daemon.main -o bin/larkd &&
             "$blood_bin" build lark_cli.main -o bin/lark
     ) || return $?
     printf 'PASS blood check, tests, and native builds\n'

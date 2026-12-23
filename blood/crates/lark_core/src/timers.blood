@@ -624,7 +624,7 @@ priv fn missing_timer_err(mut sched: TimerScheduler, id: str, now_ms: i64) -> Ti
     let rec = sched.recently_fired[idx].clone()
     let age_ms = now_ms - rec.fired_at_ms
     if age_ms > TIMER_RECENT_MS {
-        let _ = try sched.recently_fired.remove(idx)
+        if (try sched.recently_fired.remove(idx)) is .Err(_) { () }
         return TimerError { status: 404u16, msg: "Timer not found" }
     }
     let ago = if age_ms <= 0i64 { 0i64 } else { (age_ms + 500i64) / 1000i64 }

@@ -48,6 +48,7 @@ pub linear struct Brain {
     pub config: BrainConfig,
     pub auth: AuthStore,
     priv gate: SpeculationGate,
+    priv web_cache: WebCache,
     priv sessions: Map<str, SessionState>,
     priv next_session_seq: u64,
 }
@@ -58,6 +59,7 @@ pub fn Brain.new(config: BrainConfig, auth: AuthStore, move gate: SpeculationGat
         config: config.clone(),
         auth: auth.clone(),
         gate: move gate,
+        web_cache: WebCache.new(),
         sessions: Map.new(),
         next_session_seq: 1u64,
     }
@@ -86,10 +88,11 @@ pub fn Brain.from_agent_markdown(
     Brain.new(cfg, auth, move gate)
 }
 
-/// Closes `brain`, aborting any pending speculations and releasing its `SpeculationGate`.
+/// Closes `brain`, aborting any pending speculations and releasing its `SpeculationGate` and `WebCache`.
 pub fn Brain.close(move brain: Brain) {
-    let Brain { gate, .. } = move brain
+    let Brain { gate, web_cache, .. } = move brain
     SpeculationGate.close(move gate)
+    WebCache.release(move web_cache)
 }
 
 /// Returns a shared handle to the brain's `SpeculationGate` for concurrent promotion/abort.
@@ -267,7 +270,6 @@ pub fn Brain.run_turn_with_client(
     mut brain: Brain,
     input: TurnInput,
     mut db: lark_db.LarkDb,
-    mut library: Option<lark_library.Library>,
     cancel: Option<std.tasks.CancelToken>,
     on_delta: str -> (),
 ) -> TurnResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
@@ -280,6 +282,7 @@ pub fn Brain.run_turn_with_client(
         .None => parse_model_spec(model_view.primary)?,
     }
     let fallback = parse_model_spec(model_view.fallback)?
+    let deep = parse_model_spec(model_view.deep)?
 
     let system_prompt = build_system_for_station(brain.config.system_prompt, mut db, station_id)
 
@@ -308,12 +311,13 @@ pub fn Brain.run_turn_with_client(
         mut brain.auth,
         primary,
         fallback,
+        deep,
         brain.config.stall_ms,
         brain.config.include_tools,
         mut request_msgs,
         tool_ctx,
         mut db,
-        mut library,
+        brain.web_cache,
         brain.gate,
         cancel,
         on_delta,
@@ -349,7 +353,6 @@ pub fn Brain.run_turn(
     mut brain: Brain,
     input: TurnInput,
     mut db: lark_db.LarkDb,
-    mut library: Option<lark_library.Library>,
     cancel: Option<std.tasks.CancelToken>,
     on_delta: str -> (),
 ) -> TurnResult needs { ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { LlmError } {
@@ -361,7 +364,7 @@ pub fn Brain.run_turn(
         http.ClientReactorConfig.default()
     }
     provide { http.DnsLookup, http.Client.Reactor(cfg) } {
-        brain.run_turn_with_client(input, mut db, mut library, cancel, on_delta)?
+        brain.run_turn_with_client(input, mut db, cancel, on_delta)?
     }
 }
 
@@ -373,7 +376,6 @@ pub fn Brain.speculate_with_client(
     token: SpecToken,
     input: TurnInput,
     mut db: lark_db.LarkDb,
-    mut library: Option<lark_library.Library>,
     cancel: Option<std.tasks.CancelToken>,
     on_delta: str -> (),
 ) -> TurnResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
@@ -385,7 +387,7 @@ pub fn Brain.speculate_with_client(
         now_ms: input.now_ms,
     }
     let saved_history = brain.session_history(token.session_id)
-    let res = try brain.run_turn_with_client(spec_input, mut db, mut library, cancel, on_delta)
+    let res = try brain.run_turn_with_client(spec_input, mut db, cancel, on_delta)
     match res {
         .Ok(r) => {
             brain.gate.promote(token)
@@ -409,7 +411,6 @@ pub fn Brain.speculate(
     token: SpecToken,
     input: TurnInput,
     mut db: lark_db.LarkDb,
-    mut library: Option<lark_library.Library>,
     cancel: Option<std.tasks.CancelToken>,
     on_delta: str -> (),
 ) -> TurnResult needs { ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { LlmError } {
@@ -421,6 +422,6 @@ pub fn Brain.speculate(
         http.ClientReactorConfig.default()
     }
     provide { http.DnsLookup, http.Client.Reactor(cfg) } {
-        brain.speculate_with_client(token, input, mut db, mut library, cancel, on_delta)?
+        brain.speculate_with_client(token, input, mut db, cancel, on_delta)?
     }
 }

@@ -719,10 +719,10 @@ priv fn stop_scope_inner(
         let down_args = ["down", "--profile", route.profile.clone()]
         let _ = runner(down_args)
     }
-    let _ = try db.delete_meta(route_meta_key(sid))
+    if (try db.delete_meta(route_meta_key(sid))) is .Err(_) { () }
     let tok_keys = (try db.list_meta_keys("remote_token:${sid}:%")).ok() ?? []
     for k in tok_keys {
-        let _ = try db.delete_meta(k)
+        if (try db.delete_meta(k)) is .Err(_) { () }
     }
 }
 

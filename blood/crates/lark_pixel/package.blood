@@ -10,5 +10,6 @@ Package {
         Dep { name: "woff", source: .Git { url: "https://github.com/adonm/blood-woff.git", tag: "v0.1.0" }, caps: [] }
         Dep { name: "font", source: .Git { url: "https://knot1.tangled.sh/rockorager.dev/fibrin", rev: "ae37ad24cc92e8dc81012828b6f8009e7d03afa7", path: "font" }, caps: [] }
         Dep { name: "shape", source: .Git { url: "https://knot1.tangled.sh/rockorager.dev/fibrin", rev: "ae37ad24cc92e8dc81012828b6f8009e7d03afa7", path: "shape" }, caps: [] }
+        Dep { name: "qr", source: .Git { url: "https://github.com/adonm/blood-qr.git", tag: "v0.1.0" } }
     ]
 }

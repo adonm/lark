@@ -32,7 +32,6 @@ pub struct RuntimeConfig {
     pub data_dir: str = "",
     pub db_path: str = "",
     pub agent_file: str = "",
-    pub library_dir: str = "",
     pub stt_models_dir: str = "",
     pub admin_token: str = "",
     pub device_token: str = "",
@@ -432,9 +431,6 @@ pub fn apply_cli_flags(cfg: RuntimeConfig, flags: CliFlags) -> RuntimeConfig {
         if next.db_path == std.path.join(prev_data_dir, "lark.db") {
             next.db_path = std.path.join(d, "lark.db")
         }
-        if next.library_dir == std.path.join(prev_data_dir, "library") {
-            next.library_dir = std.path.join(d, "library")
-        }
         if next.stt_models_dir == std.path.join(prev_data_dir, "stt-models") {
             next.stt_models_dir = std.path.join(d, "stt-models")
         }
@@ -482,8 +478,6 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
     }
     let agent_file = env_non_empty("LARK_AGENT_FILE")
         ?? std.path.join(std.path.join(repo_dir, "agents"), "lark.md")
-    let library_dir = env_non_empty("LARK_LIBRARY_DIR")
-        ?? std.path.join(data_dir, "library")
     let stt_models_dir = env_non_empty("LARK_STT_MODELS_DIR")
         ?? std.path.join(data_dir, "stt-models")
 
@@ -520,7 +514,6 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
         data_dir: data_dir.clone(),
         db_path,
         agent_file,
-        library_dir,
         stt_models_dir,
         admin_token,
         device_token,

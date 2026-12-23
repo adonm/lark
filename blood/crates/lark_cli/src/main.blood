@@ -29,7 +29,6 @@ pub enum CliCommand {
     HouseholdVoice { voice: str },
     StationVoice { station: str, voice: str },
     Volume { terminal: str, level: u64 },
-    LibrarySearch { query: str, source: str, limit: u64 },
     OtaInspect { path: str },
     OtaVerify { host: str, board: str, before_slot: str, version: str },
     HostEnv { path: str },
@@ -185,35 +184,6 @@ priv fn parse_timers_args(args: [str]) -> CliCommand fails { CliError } {
     fail CliError.Usage { msg: usage }
 }
 
-priv fn parse_library_args(args: [str]) -> CliCommand fails { CliError } {
-    let usage: str = "Usage: lark library search [--source <pack>] [--limit <n>] <query...>"
-    if args.len() < 3 || args[1] != "search" {
-        fail CliError.Usage { msg: usage }
-    }
-    let source: str = ""
-    let limit: u64 = 10
-    let query_parts: Vec<str> = []
-    let i: u64 = 2
-    while i < args.len() {
-        let tok: str = args[i]
-        if tok == "--source" && i + 1 < args.len() {
-            source = args[i + 1].clone()
-            i += 2
-        } else if tok == "--limit" && i + 1 < args.len() {
-            limit = parse_u64_arg(args[i + 1], "limit")?
-            i += 2
-        } else {
-            query_parts.push(tok.clone())
-            i += 1
-        }
-    }
-    let query: str = std.text.join(query_parts, " ").trim()
-    if query.is_empty() {
-        fail CliError.Usage { msg: usage }
-    }
-    CliCommand.LibrarySearch { query, source, limit }
-}
-
 priv fn parse_terminals_args(args: [str]) -> CliCommand fails { CliError } {
     let usage: str = "Usage: lark terminals [list | attach <terminal> <station> | rm <terminal>]"
     if args.len() <= 1 {
@@ -351,9 +321,6 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
         }
         return CliCommand.Volume { terminal: args[1].clone(), level }
     }
-    if cmd == "library" {
-        return parse_library_args(args)?
-    }
     if cmd == "ota" {
         let usage: str = "Usage: lark ota inspect <firmware.bin> | lark ota verify <host> <board> <before_slot> <version>"
         if args.len() == 3 && args[1] == "inspect" {
@@ -398,11 +365,11 @@ pub fn help_text() -> str {
     Lark household instrument CLI & TUI (Blood)
 
     Usage:
-      lark status                                       Show server, household, models, library, stations, terminals
+      lark status                                       Show server, household, models, stations, terminals
       lark stations                                     List registered stations
       lark rename <station> <name...>                   Rename a room station
       lark weather [location...]                        Show or update household weather location
-      lark pair                                         Print household Delta Chat pairing QR link
+      lark pair                                         Print household Delta Chat pairing QR code & link
       lark terminals [list|attach <id> <st>|rm <id>]    List, attach, or remove hardware terminals
       lark say <station> <text...>                      Speak text on a station
       lark ask [--station <id>] <text...>               Ask the household assistant a question
@@ -413,7 +380,6 @@ pub fn help_text() -> str {
       lark owner <station> <name>                       Set station's primary user name
       lark voice <voice> | <station> <voice|default>    Set household voice or per-station override
       lark volume <terminal> <0-100>                    Set hardware terminal volume
-      lark library search [--source S] [--limit N] Q    Search offline library packs
       lark ota inspect <firmware.bin>                   Read ESP-IDF firmware version header
       lark ota verify <host> <board> <slot> <ver>       Verify device OTA partition confirmation
       lark host env <env-file>                          Create or update lark.env atomically
@@ -478,15 +444,6 @@ pub fn format_status(summary: StatusSummary) -> str {
         }
         out.push("\n")
     }
-    out.push("Library (${summary.library.dir}):\n")
-    for i in 0u64..summary.library.packs.len() {
-        let p: LibraryPackInfo = summary.library.packs[i]
-        out.push("  ${p.name} ${p.state}")
-        if p.has_installed_bytes {
-            out.push(" ${human_bytes(p.installed_bytes)}")
-        }
-        out.push("\n")
-    }
     out.push("Stations (${summary.stations.len()}):\n")
     for i in 0u64..summary.stations.len() {
         out.push(format_station_line(summary.stations[i]))
@@ -505,6 +462,25 @@ priv fn format_models(m: ModelsInfo, show_overrides: bool) -> str {
     let f_mark: str = if show_overrides && m.override_fallback { " (override)" } else { "" }
     let d_mark: str = if show_overrides && m.override_deep { " (override)" } else { "" }
     "primary\t${m.primary}$p_mark\nfallback\t${m.fallback}$f_mark\ndeep\t${m.deep}$d_mark\n"
+}
+
+/// Formats `lark pair` output including a scannable UTF-8 half-block terminal QR code via `adonm/blood-qr`.
+pub fn format_pair_output(p: PairInfo) -> str {
+    let out: str = ""
+    if !p.address.is_empty() {
+        out.push("Address: ${p.address}\n")
+    }
+    out.push("QR: ${p.qr}\n")
+    if !p.qr.trim().is_empty() {
+        if qr.encode_str(p.qr.trim()) is .Some(m) {
+            out.push("\n")
+            out.push(m.to_terminal())
+            if !out.ends_with("\n") {
+                out.push("\n")
+            }
+        }
+    }
+    out
 }
 
 priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { CliError } {
@@ -550,12 +526,7 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
         },
         CliCommand.Pair => {
             let p: PairInfo = client.get_pair_qr()?
-            let out: str = ""
-            if !p.address.is_empty() {
-                out.push("Address: ${p.address}\n")
-            }
-            out.push("QR: ${p.qr}\n")
-            write_stdout(out)?
+            write_stdout(format_pair_output(p))?
         },
         CliCommand.TerminalsList => {
             let list: Vec<TerminalInfo> = client.list_terminals()?
@@ -650,15 +621,6 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
         CliCommand.Volume { terminal, level } => {
             let updated: TerminalInfo = client.set_volume(terminal, level)?
             write_stdout("Updated ${updated.id} volume=${updated.volume}\n")?
-        },
-        CliCommand.LibrarySearch { query, source, limit } => {
-            let hits: Vec<LibrarySearchHit> = client.library_search(query, source, limit)?
-            let out: str = ""
-            for i in 0u64..hits.len() {
-                let h: LibrarySearchHit = hits[i]
-                out.push("[${h.source}] ${h.title}\n  ${h.snippet}\n")
-            }
-            write_stdout(out)?
         },
         CliCommand.OtaInspect { path } => {
             let img: Vec<u8> = try {

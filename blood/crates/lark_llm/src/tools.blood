@@ -102,7 +102,7 @@ pub service ToolHost default ToolHost.Unwired {
 }
 
 /// Default `ToolHost` layer where optional hardware/timer backends report unavailable
-/// and pure DB/memory/library tools operate standalone.
+/// and pure DB/memory/web tools operate standalone.
 pub layer ToolHost.Unwired: ToolHost {
     fn on_emit(_event: EmitEvent) fails { LlmError } {}
     fn on_tool_phase(_station_id: str, _phase: str) {}
@@ -1136,85 +1136,42 @@ priv fn run_patch_tool(
     ToolResult { ok: true, json: w.finish() }
 }
 
-// ---- Tool 3: library (read-only) --------------------------------------------
+// ---- Tool 3: web (read-only) ------------------------------------------------
 
-priv const LIBRARY_KEYS: [str; 7] = ["op", "query", "topic", "source", "ref", "section", "limit"]
-priv const LIBRARY_OPS: [str; 5] = ["search", "read", "list", "random", "stats"]
-priv const LIBRARY_SOURCES: [str; 4] = ["auto", "simple", "enwiki", "gutenberg"]
+priv const WEB_KEYS: [str; 3] = ["action", "query", "url"]
+priv const WEB_ACTIONS: [str; 3] = ["search", "wiki", "fetch"]
 
-priv fn lib_err_to_llm(e: lark_library.LibraryError) -> LlmError {
-    LlmError.Library { msg: std.text.show(e) }
-}
-
-priv fn run_library_tool(
+priv fn run_web_tool(
     args_json: str,
-    mut library: Option<lark_library.Library>,
-) -> ToolResult needs { std.sys.Fs, std.sys.Clock } fails { LlmError } {
-    let obj = expect_json_object(args_json, "library")?
-    check_only_keys(obj, LIBRARY_KEYS, "library")?
-    let .Some(op) = opt_str_field(obj, "op", "library", 1u64, 32u64)? else {
-        fail LlmError.ToolInput { msg: "library.op is required" }
+    ctx: ToolContext,
+    mut auth: AuthStore,
+    deep_model: ModelRef,
+    web_cache: WebCache,
+    wiki_base: str,
+) -> ToolResult needs { http.Client, std.sys.Clock } fails { LlmError } {
+    let obj = expect_json_object(args_json, "web")?
+    check_only_keys(obj, WEB_KEYS, "web")?
+    let .Some(action) = opt_str_field(obj, "action", "web", 1u64, 16u64)? else {
+        fail LlmError.ToolInput { msg: "web.action is required" }
     }
-    check_one_of(op, LIBRARY_OPS, "library.op")?
-    let source_str = opt_str_field(obj, "source", "library", 1u64, 32u64)? ?? "auto"
-    check_one_of(source_str, LIBRARY_SOURCES, "library.source")?
-    let source = lark_library.SourceChoice.from_str(source_str) ?? lark_library.SourceChoice.Auto
-    let query = opt_str_field(obj, "query", "library", 0u64, 500u64)?
-    let topic = opt_str_field(obj, "topic", "library", 0u64, 200u64)?
-    let ref_key = opt_str_field(obj, "ref", "library", 0u64, 500u64)?
-    let section = opt_int_field(obj, "section", "library", true, 0i64, false, 0i64)?
-    let limit = opt_int_field(obj, "limit", "library", true, 1i64, true, 30i64)?
+    check_one_of(action, WEB_ACTIONS, "web.action")?
+    let query = opt_str_field(obj, "query", "web", 0u64, 500u64)?
+    let url = opt_str_field(obj, "url", "web", 0u64, 2000u64)?
 
-    let lib_slot = std.mem.replace(mut library, .None)
-    let .Some(lib) = move lib_slot else {
-        fail LlmError.ToolInput { msg: "library is unavailable" }
+    if action == "wiki" {
+        let .Some(q) = query else { fail LlmError.ToolInput { msg: "web.query is required for wiki" } }
+        let json = web_wiki(q, web_cache, wiki_base)?
+        return ToolResult { ok: true, json }
     }
-
-    let res: Result<str, LlmError> = try {
-        if op == "search" {
-            let .Some(q) = query else { fail LlmError.ToolInput { msg: "query is required" } }
-            let r = match (try lib.search(q, source, (limit ?? 8i64).to_u64())) {
-                .Ok(v) => v,
-                .Err(e) => fail lib_err_to_llm(e),
-            }
-            std.json.encode(r)
-        } else if op == "read" {
-            let .Some(rk) = ref_key else { fail LlmError.ToolInput { msg: "ref is required" } }
-            let r = match (try lib.read(source, rk, (section ?? 0i64).to_u64())) {
-                .Ok(v) => v,
-                .Err(e) => fail lib_err_to_llm(e),
-            }
-            std.json.encode(r)
-        } else if op == "list" {
-            let r = match (try lib.list(source, (limit ?? 20i64).to_u64())) {
-                .Ok(v) => v,
-                .Err(e) => fail lib_err_to_llm(e),
-            }
-            std.json.encode(r)
-        } else if op == "random" {
-            let seed = std.sys.Clock.now() ^ 0x9e37_79b9_7f4a_7c15u64
-            let r = match (try lib.random_with(source, topic, seed)) {
-                .Ok(v) => v,
-                .Err(e) => fail lib_err_to_llm(e),
-            }
-            std.json.encode(r)
-        } else {
-            let r = match (try lib.stats()) {
-                .Ok(v) => v,
-                .Err(e) => fail lib_err_to_llm(e),
-            }
-            std.json.encode(r)
-        }
+    if action == "fetch" {
+        let .Some(u) = url else { fail LlmError.ToolInput { msg: "web.url is required for fetch" } }
+        let json = web_fetch(u, web_cache, auth.allow_http_private)?
+        return ToolResult { ok: true, json }
     }
-    let prev_slot = std.mem.replace(mut library, .Some(move lib))
-    match move prev_slot {
-        .None => (),
-        .Some(extra) => lark_library.Library.close(move extra),
-    }
-    match res {
-        .Ok(json) => ToolResult { ok: true, json },
-        .Err(e) => fail e,
-    }
+    let .Some(q) = query else { fail LlmError.ToolInput { msg: "web.query is required for search" } }
+    let now_ms = current_now_ms(ctx)
+    let json = web_search(q, mut auth, deep_model, web_cache, now_ms, wiki_base)?
+    ToolResult { ok: true, json }
 }
 
 // ---- Tool 4: emit (mutating) ------------------------------------------------
@@ -1483,23 +1440,26 @@ pub fn canonical_tool_name(name: str) -> str {
     low
 }
 
-/// Returns `true` if `name` is a read-only tool (`state` or `library`).
+/// Returns `true` if `name` is a read-only tool (`state` or `web`).
 pub fn is_readonly_tool(name: str) -> bool {
     let c = canonical_tool_name(name)
-    c == "state" || c == "library"
+    c == "state" || c == "web"
 }
 
-/// Executes one of the 7 native Lark tools (`state`, `patch`, `library`, `emit`,
+/// Executes one of the 7 native Lark tools (`state`, `patch`, `web`, `emit`,
 /// `audio`, `display`, `led`, accepting both short and `lark_*` prefixed names).
 pub fn execute_tool(
     name: str,
     args_json: str,
     ctx: ToolContext,
     mut db: lark_db.LarkDb,
-    mut library: Option<lark_library.Library>,
+    mut auth: AuthStore,
+    deep_model: ModelRef,
+    web_cache: WebCache,
     gate: SpeculationGate,
     cancel: Option<std.tasks.CancelToken>,
-) -> ToolResult needs { ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
+    wiki_base: str = WIKIPEDIA_BASE_URL,
+) -> ToolResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
     let canon = canonical_tool_name(name)
     if canon == "state" {
         return run_state_tool(args_json, ctx, mut db)?
@@ -1507,8 +1467,8 @@ pub fn execute_tool(
     if canon == "patch" {
         return run_patch_tool(args_json, ctx, mut db, gate, cancel)?
     }
-    if canon == "library" {
-        return run_library_tool(args_json, mut library)?
+    if canon == "web" {
+        return run_web_tool(args_json, ctx, mut auth, deep_model, web_cache, wiki_base)?
     }
     if canon == "emit" {
         return run_emit_tool(args_json, ctx, mut db, gate, cancel)?
@@ -1545,9 +1505,9 @@ priv const TOOL_SCHEMA_SPECS: [ToolSchemaSpec; 7] = [
         params_json: "{\"type\":\"object\",\"properties\":{\"station_id\":{\"type\":\"string\",\"maxLength\":64},\"station\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"maxLength\":80},\"owner_name\":{\"type\":\"string\",\"maxLength\":80},\"voice\":{\"type\":\"string\",\"maxLength\":64},\"auto_listen\":{\"type\":\"boolean\"}}},\"household\":{\"type\":\"object\",\"properties\":{\"voice\":{\"type\":\"string\",\"maxLength\":64},\"weather_location\":{\"type\":\"string\",\"maxLength\":80}}},\"memory\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"set\",\"append\",\"remove\",\"delete\"]},\"scope\":{\"type\":\"string\",\"maxLength\":64},\"key\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128},\"value\":{},\"expected_version\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"key\"]},\"timer\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"set\",\"update\",\"cancel\"]},\"id\":{\"type\":\"string\",\"maxLength\":64},\"all\":{\"type\":\"boolean\"},\"in_seconds\":{\"type\":\"number\",\"minimum\":1,\"maximum\":86400},\"at\":{\"type\":\"string\",\"maxLength\":64},\"label\":{\"type\":\"string\",\"maxLength\":60},\"say\":{\"type\":\"string\",\"maxLength\":600},\"chime\":{\"type\":\"string\",\"enum\":[\"tap\",\"think\",\"intercom\",\"celebrate\"]},\"notes\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"wake_agent\":{\"type\":\"boolean\"},\"recur\":{\"type\":\"string\",\"enum\":[\"\",\"daily\",\"weekdays\",\"weekends\"]}}},\"terminal\":{\"type\":\"object\",\"properties\":{\"terminal_id\":{\"type\":\"string\",\"maxLength\":128},\"volume\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100}},\"required\":[\"volume\"]}}}",
     },
     ToolSchemaSpec {
-        name: "lark_library",
-        description: "Search, read, list, sample random entries, or inspect stats for the offline library (Simple Wikipedia, English Wikipedia, and Project Gutenberg).",
-        params_json: "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"search\",\"read\",\"list\",\"random\",\"stats\"]},\"query\":{\"type\":\"string\",\"maxLength\":500},\"topic\":{\"type\":\"string\",\"maxLength\":200},\"source\":{\"type\":\"string\",\"enum\":[\"auto\",\"simple\",\"enwiki\",\"gutenberg\"]},\"ref\":{\"type\":\"string\",\"maxLength\":500},\"section\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":30}},\"required\":[\"op\"]}",
+        name: "lark_web",
+        description: "Fast online lookup: search current facts/news/prices (action=\"search\"), read concise Wikipedia summaries (action=\"wiki\"), or fetch clean text from a public URL (action=\"fetch\").",
+        params_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"search\",\"wiki\",\"fetch\"]},\"query\":{\"type\":\"string\",\"maxLength\":500},\"url\":{\"type\":\"string\",\"maxLength\":2000}},\"required\":[\"action\"]}",
     },
     ToolSchemaSpec {
         name: "lark_emit",

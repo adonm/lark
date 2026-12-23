@@ -8,5 +8,6 @@ Package {
         Dep { name: "lark_proto", source: .Path { path: "../lark_proto" }, caps: [] }
         Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
         Dep { name: "xml", source: .Blood }
+        Dep { name: "qr", source: .Git { url: "https://github.com/adonm/blood-qr.git", tag: "v0.1.0" } }
     ]
 }

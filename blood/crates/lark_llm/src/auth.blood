@@ -70,7 +70,6 @@ pub struct AuthStore {
     pub creds: Map<str, StoredCredential>,
     pub overrides: Vec<ProviderOverride>,
     pub env_base_url: Option<str> = .None,
-    pub image_api_key: Option<str> = .None,
     pub allow_http_private: bool = false,
 }
 
@@ -304,7 +303,7 @@ priv fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
 }
 
 /// Loads credentials from environment variables (`LARK_LLM_API_KEY`, `LARK_API_KEY`,
-/// `OPENCODE_API_KEY`, `LARK_IMAGE_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`,
+/// `OPENCODE_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`,
 /// `ANTHROPIC_API_KEY`, `LARK_LLM_BASE_URL`), `~/.local/share/opencode/opencode.db`,
 /// and `~/.local/share/opencode/auth.json`.
 pub fn AuthStore.load_default() -> AuthStore needs { std.sys.Env, std.sys.Fs } {
@@ -316,9 +315,6 @@ pub fn AuthStore.load_default() -> AuthStore needs { std.sys.Env, std.sys.Fs } {
             store.allow_http_private = true
         }
         store.env_base_url = .Some(u)
-    }
-    if non_empty_env("LARK_IMAGE_API_KEY") is .Some(k) {
-        store.image_api_key = .Some(k)
     }
     if non_empty_env("LARK_LLM_API_KEY") is .Some(k) {
         store.put_credential(StoredCredential {

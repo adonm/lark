@@ -376,7 +376,7 @@ pub linear struct DcStdioClient {
 
 /// Spawns `deltachat-rpc-server` with `DC_ACCOUNTS_PATH=<accounts_dir>` over piped stdio.
 pub fn DcStdioClient.spawn(bin: str, accounts_dir: str) -> DcStdioClient needs { std.sys.Process, std.sys.Fs } fails { DeltaChatError } {
-    let _ = try std.sys.Fs.make_dir_all(accounts_dir)
+    if (try std.sys.Fs.make_dir_all(accounts_dir)) is .Err(_) { () }
     // Use `env DC_ACCOUNTS_PATH=<dir> <bin>` so all inherited PATH/SSL/HOME env vars stay intact.
     let cmd = std.sys.command("env")
     cmd.args = ["DC_ACCOUNTS_PATH=${accounts_dir}", bin.clone()]
@@ -573,7 +573,7 @@ pub fn DcStdioClient.close(move client: DcStdioClient) needs { std.sys.Process }
     mut_c.close_stdin()
     let exited = (try mut_c.wait_within(2_000_000_000u64)).ok() ?? .None
     if exited.is_some() {
-        let _ = try std.sys.IoChild.wait(move mut_c)
+        if (try std.sys.IoChild.wait(move mut_c)) is .Err(_) { () }
     } else {
         std.sys.IoChild.abort(move mut_c)
     }
@@ -597,7 +597,7 @@ pub fn decode_voice_note_wav(
         .Ok(_) => (),
         .Err(e) => fail DeltaChatError { msg: "mkdir voice tmp failed: ${e.kind.message()}" },
     }
-    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    defer { if (try std.sys.Fs.remove_tree(dir)) is .Err(_) { () } }
 
     let out_wav = std.path.join(dir, "note.wav")
     let cmd = std.sys.command(ffmpeg_bin)
@@ -673,7 +673,7 @@ pub fn DcService.start(mut svc: DcService) needs { std.sys.Process, std.sys.Fs, 
         DcStdioClient.close(move old)
     }
     svc.ready = true
-    let _ = try svc.rpc_call("start_io_for_all_accounts", "[]")
+    if (try svc.rpc_call("start_io_for_all_accounts", "[]")) is .Err(_) { () }
 }
 
 /// Stops the `deltachat-rpc-server` child process and releases linear handles.
@@ -834,7 +834,7 @@ pub fn DcService.ensure_household_with(
             svc.drop_account_with(mut db, account_id, now_ms, call)
             fail err
         }
-        let _ = try db.patch_household_settings(lark_db.HouseholdPatch { dc_account_id: .Some(account_id) })
+        if (try db.patch_household_settings(lark_db.HouseholdPatch { dc_account_id: .Some(account_id) })) is .Err(_) { () }
     }
 
     let addr_raw = match call("get_config", encode_params_i64_str(account_id, "configured_addr")) {
@@ -900,15 +900,15 @@ pub fn DcService.ensure_household(
             let _ = svc.rpc_call("batch_set_config", w.finish())?
             let _ = svc.rpc_call("set_config", encode_params_i64_str_opt(account_id, "who_can_call_me", .Some("nobody")))?
             let _ = svc.rpc_call("add_transport_from_qr", encode_params_i64_str(account_id, "dcaccount:${svc.relay}"))?
-            let _ = try svc.rpc_call("start_io_for_all_accounts", "[]")
+            if (try svc.rpc_call("start_io_for_all_accounts", "[]")) is .Err(_) { () }
             ()
         }
         if prov_res is .Err(err) {
-            let _ = try svc.rpc_call("remove_account", encode_params_i64(account_id))
-            let _ = try db.set_meta("${DC_REMOVE_PENDING}${account_id}", format_rfc3339_ms(now_ms))
+            if (try svc.rpc_call("remove_account", encode_params_i64(account_id))) is .Err(_) { () }
+            if (try db.set_meta("${DC_REMOVE_PENDING}${account_id}", format_rfc3339_ms(now_ms))) is .Err(_) { () }
             fail err
         }
-        let _ = try db.patch_household_settings(lark_db.HouseholdPatch { dc_account_id: .Some(account_id) })
+        if (try db.patch_household_settings(lark_db.HouseholdPatch { dc_account_id: .Some(account_id) })) is .Err(_) { () }
     }
     let addr_raw = (try svc.rpc_call("get_config", encode_params_i64_str(account_id, "addr"))).ok() ?? "null"
     let addr = match (try std.json.Value.parse(addr_raw)) {
@@ -917,7 +917,7 @@ pub fn DcService.ensure_household(
     }
     svc.account_id = account_id
     svc.address = addr
-    let _ = try svc.rpc_call("set_config", encode_params_i64_str_opt(account_id, "displayname", .Some("Lark")))
+    if (try svc.rpc_call("set_config", encode_params_i64_str_opt(account_id, "displayname", .Some("Lark")))) is .Err(_) { () }
     account_id
 }
 
@@ -933,10 +933,10 @@ pub fn DcService.drop_account_with(
     if account_id == 0i64 { return }
     let key = "${DC_REMOVE_PENDING}${account_id}"
     if call("remove_account", encode_params_i64(account_id)).is_ok() {
-        let _ = try db.delete_meta(key)
+        if (try db.delete_meta(key)) is .Err(_) { () }
         return
     }
-    let _ = try db.set_meta(key, format_rfc3339_ms(now_ms))
+    if (try db.set_meta(key, format_rfc3339_ms(now_ms))) is .Err(_) { () }
 }
 
 /// Retries all durable `dc_remove_pending:*` account deletions, clearing succeeded keys from `db`.
@@ -953,7 +953,7 @@ pub fn DcService.retry_pending_removals_with(
         let .Some(aid) = parse_i64_opt(raw_v.to_owned()) else { continue }
         if aid <= 0i64 { continue }
         if call("remove_account", encode_params_i64(aid)).is_ok() {
-            let _ = try db.delete_meta(key)
+            if (try db.delete_meta(key)) is .Err(_) { () }
             removed += 1u64
         }
     }
@@ -1096,7 +1096,7 @@ pub fn DcService.send_welcome_if_needed_with(
         fail DeltaChatError { msg: "create_chat_by_contact_id did not return an integer" }
     }
     svc.send_text_with(account_id, chat_id, welcome_text(), call)?
-    let _ = try db.set_meta(key, DC_WELCOME_VERSION)
+    if (try db.set_meta(key, DC_WELCOME_VERSION)) is .Err(_) { () }
     true
 }
 
@@ -1187,7 +1187,7 @@ pub fn DcService.unpair_contact(
     }
     if (try svc.rpc_call("get_chat_id_by_contact_id", encode_params_i64_i64(account_id, contact_id))) is .Ok(chat_raw) {
         if (try std.json.Value.parse(chat_raw)).ok() is .Some(cv) && cv.as_i64() is .Some(chat_id) && chat_id > 0i64 {
-            let _ = try svc.rpc_call("delete_chat", encode_params_i64_i64(account_id, chat_id))
+            if (try svc.rpc_call("delete_chat", encode_params_i64_i64(account_id, chat_id))) is .Err(_) { () }
         }
     }
     let _ = svc.rpc_call("delete_contact", encode_params_i64_i64(account_id, contact_id))?
@@ -1331,14 +1331,14 @@ pub fn DcService.handle_message_with(
             on_remote_revoke,
         )
         if outcome.reply_text is .Some(reply) {
-            let _ = try svc.send_text_with(account_id, msg.chat_id, reply, call)
+            if (try svc.send_text_with(account_id, msg.chat_id, reply, call)) is .Err(_) { () }
         }
         if outcome.handled { return true }
         is_private = outcome.is_private
         text = outcome.text
     }
 
-    let _ = try db.append_message(lark_db.Message {
+    if (try db.append_message(lark_db.Message {
         id: "dc:${account_id}:${msg.id}:user",
         station_id: lark_db.HOUSEHOLD_SCOPE,
         role: "user",
@@ -1349,7 +1349,7 @@ pub fn DcService.handle_message_with(
         card_title: "",
         ts_ms: now_ms,
         peer: peer.clone(),
-    })
+    })) is .Err(_) { () }
 
     let reply_opt = on_turn(DcPeerTurn {
         text,
@@ -1361,7 +1361,7 @@ pub fn DcService.handle_message_with(
     })
     let .Some(reply) = reply_opt else { return true }
     if reply.trim().is_empty() { return true }
-    let _ = try db.append_message(lark_db.Message {
+    if (try db.append_message(lark_db.Message {
         id: "dc:${account_id}:${msg.id}:reply",
         station_id: lark_db.HOUSEHOLD_SCOPE,
         role: "assistant",
@@ -1372,7 +1372,7 @@ pub fn DcService.handle_message_with(
         card_title: "",
         ts_ms: now_ms + 1i64,
         peer,
-    })
-    let _ = try svc.send_text_with(account_id, msg.chat_id, reply, call)
+    })) is .Err(_) { () }
+    if (try svc.send_text_with(account_id, msg.chat_id, reply, call)) is .Err(_) { () }
     true
 }

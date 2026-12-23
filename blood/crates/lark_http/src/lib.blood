@@ -6,11 +6,10 @@ namespace lark_http
 pub fn dispatch_request(
     config: HttpConfig,
     router: lark_core.Router,
-    lib_shared: Option<view Shared<Mutex<lark_library.Library>>>,
     req: HttpRequest,
 ) -> HttpResponse
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
-    let res = try dispatch_inner(config, router, lib_shared, req)
+    let res = try dispatch_inner(config, router, req)
     match move res {
         .Ok(resp) => resp,
         .Err(err) => HttpResponse.from_error(err),
@@ -20,7 +19,6 @@ pub fn dispatch_request(
 priv fn dispatch_inner(
     config: HttpConfig,
     router: lark_core.Router,
-    lib_shared: Option<view Shared<Mutex<lark_library.Library>>>,
     req: HttpRequest,
 ) -> HttpResponse
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
@@ -32,7 +30,7 @@ priv fn dispatch_inner(
     }
 
     if path.starts_with("/api/") {
-        return handle_admin(config, router, lib_shared, req)?
+        return handle_admin(config, router, req)?
     }
 
     if path.starts_with("/ota/") {

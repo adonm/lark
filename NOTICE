@@ -13,17 +13,11 @@ Speech & Endpointing:
 * Hex local STT (`parakeet_unified_en`) — local speech recognition engine.
 * Gradium Phonon TTS (`ptts-openai-server`, `phonon-31m-en`) — local neural TTS.
 
-Offline content & weather data:
-* Wikipedia and Simple English Wikipedia article text — Creative Commons
-  Attribution-ShareAlike 4.0 International (CC BY-SA 4.0), © Wikimedia
-  Foundation and Wikipedia contributors. Dumps from
-  https://dumps.wikimedia.org/ ; attribution and the share-alike terms
-  apply to redistributed text.
-* Project Gutenberg texts — public domain in the United States; Project
-  Gutenberg is a registered trademark. Texts from
-  https://gutenberg.pglaf.org/ ; remove the Project Gutenberg header only
-  as its licence allows and keep attribution when redistributing.
-  https://www.gutenberg.org/policy/license.html
+Online content & weather data:
+* Wikipedia REST & MediaWiki APIs — Creative Commons Attribution-ShareAlike 4.0
+  International (CC BY-SA 4.0), © Wikimedia Foundation and Wikipedia
+  contributors.
+  https://en.wikipedia.org/
 * Open-Meteo Weather & Geocoding APIs — Creative Commons Attribution 4.0
   International (CC BY 4.0).
   https://open-meteo.com/
@@ -37,11 +31,14 @@ Fonts & Runtime:
   https://github.com/roberto-mocci/dogica
 * Blood language and standard packages (`pkg/bsqlite`, `pkg/http`, `pkg/tls`,
   `pkg/ui`, `pkg/tui`, `pkg/image`, `pkg/lz4`, `pkg/jsonrpc`, `pkg/time`,
-  `pkg/verify`, `pkg/proto`, `pkg/blas`, `pkg/cache`, `pkg/config`, `pkg/log`,
-  `pkg/xml`).
+  `pkg/verify`, `pkg/proto`, `pkg/blas`, `pkg/cache`, `pkg/ratelimit`,
+  `pkg/schedule`, `pkg/config`, `pkg/log`, `pkg/xml`).
   https://github.com/anomalyco/blood
 * blood-woff (`adonm/blood-woff`) — pure-Blood WOFF 1.0 / WOFF 2.0 decoder.
   https://github.com/adonm/blood-woff
+* blood-qr (`adonm/blood-qr`) — pure-Blood ISO/IEC 18004 QR code encoder and
+  UTF-8 terminal renderer.
+  https://github.com/adonm/blood-qr
 * fibrin (`rockorager.dev/fibrin`) — pure-Blood OpenType font parser & shaper.
   https://tangled.org/rockorager.dev/fibrin
 * Delta Chat RPC server (`deltachat-rpc-server`) — MPL-2.0.

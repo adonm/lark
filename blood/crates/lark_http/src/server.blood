@@ -98,14 +98,57 @@ pub fn HttpHandle.release(move h: HttpHandle) needs { std.sys.Fs, std.sys.Proces
 
 // ---- HttpServer lifecycle (wrapping `http.BoundServer`) ---------------------
 
-/// Linear owner of a bound `http.BoundServer` and its shared `Router`/`Library` state.
+priv struct ApiLimiters {
+    admin: ratelimit.AtomicLimiter,
+    remote: ratelimit.AtomicLimiter,
+}
+
+priv fn new_api_limiters(config: HttpConfig) -> ApiLimiters {
+    let admin_cfg = if config.admin_burst == 0u64 {
+        ratelimit.Config.unlimited()
+    } else {
+        ratelimit.Config.per_second(config.admin_rate_per_sec, config.admin_burst)
+    }
+    let remote_cfg = if config.remote_burst == 0u64 {
+        ratelimit.Config.unlimited()
+    } else {
+        ratelimit.Config.per_second(config.remote_rate_per_sec, config.remote_burst)
+    }
+    ApiLimiters {
+        admin: ratelimit.AtomicLimiter.new(admin_cfg),
+        remote: ratelimit.AtomicLimiter.new(remote_cfg),
+    }
+}
+
+priv fn check_api_rate_limit(limiters: view Shared<ApiLimiters>, path: str, now_ns: u64) -> Option<u64> {
+    let is_admin = path.starts_with("/api/")
+    let is_remote = path.starts_with("${REMOTE_PATH}/api/") || path == "${REMOTE_PATH}/action"
+    if !is_admin && !is_remote { return .None }
+    let decision = Shared.with(limiters) { lims =>
+        if is_admin {
+            lims.admin.check(now_ns)
+        } else {
+            lims.remote.check(now_ns)
+        }
+    }
+    match decision {
+        .Allowed => .None,
+        .Denied { retry_after_ns } => {
+            let secs = (retry_after_ns + 999_999_999u64) / 1_000_000_000u64
+            .Some(if secs == 0u64 { 1u64 } else { secs })
+        }
+        .ExceedsBurst => .Some(1u64),
+    }
+}
+
+/// Linear owner of a bound `http.BoundServer` and its shared `Router` & lock-free rate limiters.
 pub linear struct HttpServer {
     priv bound: http.BoundServer,
     priv handle: http.ServerHandle,
     priv ready: Shared<ReadySync>,
     priv config: HttpConfig,
     priv router: lark_core.Router,
-    priv library: Shared<Mutex<lark_library.Library>>,
+    priv limiters: Shared<ApiLimiters>,
 }
 
 priv fn parse_bind_addr(host: str, port: u16) -> std.sys.SocketAddr fails { std.sys.IoError } {
@@ -178,8 +221,6 @@ pub fn HttpServer.start(
         http.BoundAddr.Tcp { addr: 0u32, port },
         move srv_cfg,
     )
-    let lib_dir = effective_library_dir(config)
-    let lib = lark_library.Library.open(lib_dir)
     let ready_sync = ReadySync {
         ready: std.sync.Atomic.new(false),
         flag: std.sync.WaitFlag.new(),
@@ -190,7 +231,7 @@ pub fn HttpServer.start(
         ready: Shared.new(move ready_sync),
         config: config.clone(),
         router: move router,
-        library: Shared.new_mutex(move lib),
+        limiters: Shared.new(new_api_limiters(config)),
     }
 }
 
@@ -245,18 +286,16 @@ pub fn release_slot(move slot: Shared<Mutex<Option<HttpServer>>>) needs { std.sy
     }
 }
 
-/// Closes an unserved `HttpServer`, releasing its listener socket, `Library`, and `Router`.
+/// Closes an unserved `HttpServer`, releasing its listener socket, rate limiters, and `Router`.
 pub fn HttpServer.close(move srv: HttpServer) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
-    let HttpServer { bound, handle, ready, router, library, .. } = move srv
+    let HttpServer { bound, handle, ready, router, limiters, .. } = move srv
     handle.shutdown()
     let _ = router.notify()
     bound.close()
     handle.release()
     mark_ready_sync(ready)
     Shared.release_with(move ready) { move rs => release_ready_sync(move rs) }
-    Shared.release_mutex_with(move library) { move lib =>
-        lark_library.Library.close(move lib)
-    }
+    Shared.release(move limiters)
     lark_core.Router.release(move router)
 }
 
@@ -405,7 +444,7 @@ priv fn make_sse_head() -> http.ResponseHead {
 priv layer LarkExchange(
     config: HttpConfig,
     router_box: Shared<Mutex<lark_core.Router>>,
-    library: Shared<Mutex<lark_library.Library>>,
+    limiters: Shared<ApiLimiters>,
     ctrl: http.ServerHandle,
     streams: Shared<Mutex<Map<u64, SseStreamState>>>,
 ): http.Exchange
@@ -431,10 +470,18 @@ priv layer LarkExchange(
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let lark_req = from_pkg_request(req)
+        if check_api_rate_limit(limiters, lark_req.path, std.sys.Clock.now()) is .Some(retry_s) {
+            let limited = HttpResponse.json_with_headers(
+                429u16,
+                "{\"error\":\"Too many requests\"}",
+                [HttpHeader { name: "Retry-After", value: "${retry_s}" }],
+            )
+            return http.Outcome.Reply(to_pkg_response(move limited))
+        }
         let r = Shared.with_mutex(router_box) { mut rb => rb.share() }
         defer lark_core.Router.release(move r)
-        let lark_req = from_pkg_request(req)
-        let resp = dispatch_request(config, r, .Some(library), lark_req)
+        let resp = dispatch_request(config, r, lark_req)
         match move resp {
             .Sse { scope_id, raw_token } => {
                 let fid = meta.conn_id.raw()
@@ -551,14 +598,12 @@ priv fn run_sse_notifier_watcher(
 /// Runs the `pkg/http` `BoundServer` reactor and SSE change-notifier until `shutdown()`.
 pub fn HttpServer.serve(move srv: HttpServer)
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
-    let HttpServer { bound, handle, ready, config, router, library } = move srv
+    let HttpServer { bound, handle, ready, config, router, limiters } = move srv
     defer {
         mark_ready_sync(ready)
         handle.release()
         Shared.release_with(move ready) { move rs => release_ready_sync(move rs) }
-        Shared.release_mutex_with(move library) { move lib =>
-            lark_library.Library.close(move lib)
-        }
+        Shared.release(move limiters)
         lark_core.Router.release(move router)
     }
 
@@ -578,13 +623,23 @@ pub fn HttpServer.serve(move srv: HttpServer)
             run_sse_notifier_watcher(handle.share(), ready.share(), watch_router_slot.share())
         }
         provide {
-            LarkExchange(config, router_box, library, handle, streams),
+            LarkExchange(config, router_box, limiters, handle, streams),
             LarkTicker(ready, handle),
             http.SseHub.None,
             http.WorkerLane.None,
             http.PipeLane.None,
         } {
-            let _: Option<()> = try bound.run()
+            try {
+                bound.run()?
+            } catch {
+                std.sys.IoError { .. } => handle.shutdown(),
+                http.RouteConflict.Duplicate { .. }
+                | http.RouteConflict.AmbiguousParam { .. }
+                | http.RouteConflict.AmbiguousAffix { .. }
+                | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. }
+                | http.RouteConflict.BacktrackLimitExceeded { .. } => handle.shutdown(),
+            }
         }
         let _ = router.notify()
         std.tasks.Task.join_ok(move t_watch)

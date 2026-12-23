@@ -79,23 +79,6 @@ pub struct TerminalInfo {
     pub has_temp: bool = false,
 }
 
-/// Offline library pack status entry returned by `/api/library`.
-@derive(Eq, Show)
-pub struct LibraryPackInfo {
-    pub name: str = "",
-    pub label: str = "",
-    pub state: str = "",
-    pub installed_bytes: u64 = 0,
-    pub has_installed_bytes: bool = false,
-}
-
-/// Offline library overview returned by `/api/library`.
-@derive(Eq, Show)
-pub struct LibraryInfo {
-    pub dir: str = "",
-    pub packs: Vec<LibraryPackInfo> = [],
-}
-
 /// Active LLM model configuration returned by `/api/models`.
 @derive(Eq, Show)
 pub struct ModelsInfo {
@@ -117,7 +100,6 @@ pub struct StatusSummary {
     pub household: HouseholdInfo = HouseholdInfo {},
     pub stations: Vec<StationInfo> = [],
     pub terminals: Vec<TerminalInfo> = [],
-    pub library: LibraryInfo = LibraryInfo {},
     pub models: Option<ModelsInfo> = .None,
 }
 
@@ -158,15 +140,6 @@ pub struct TimerItem {
     pub remaining_seconds: i64 = 0,
     pub has_remaining: bool = false,
     pub recurrence: str = "",
-}
-
-/// Search hit returned by `/api/library/search`.
-@derive(Eq, Show)
-pub struct LibrarySearchHit {
-    pub source: str = "",
-    pub title: str = "",
-    pub snippet: str = "",
-    pub score: f64 = 0.0,
 }
 
 /// Generic acknowledgement response for mutating admin endpoints.
@@ -439,29 +412,6 @@ priv fn parse_terminals(bytes: [u8]) -> Vec<TerminalInfo> {
     out
 }
 
-priv fn parse_library(bytes: [u8]) -> LibraryInfo {
-    if bytes.is_empty() { return LibraryInfo {} }
-    let root: std.json.Cursor = std.json.Cursor.new(bytes)
-    let dir: str = cursor_field_str(root, "dir", "")
-    let packs: Vec<LibraryPackInfo> = []
-    let arr_opt: Option<std.json.Cursor> = try { root.get_field("packs")? } catch { std.json.Bad { .. } => .None }
-    if arr_opt is .Some(arr) {
-        loop {
-            let elem_opt: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
-            let .Some(elem) = elem_opt else { break }
-            let has_bytes: bool = cursor_has_non_null(elem, "installedBytes")
-            packs.push(LibraryPackInfo {
-                name: cursor_field_str(elem, "name", ""),
-                label: cursor_field_str(elem, "label", ""),
-                state: cursor_field_str(elem, "state", ""),
-                installed_bytes: if has_bytes { cursor_field_u64(elem, "installedBytes", 0) } else { 0 },
-                has_installed_bytes: has_bytes,
-            })
-        }
-    }
-    LibraryInfo { dir, packs }
-}
-
 priv fn parse_models(bytes: [u8]) -> ModelsInfo {
     if bytes.is_empty() { return ModelsInfo {} }
     let root: std.json.Cursor = std.json.Cursor.new(bytes)
@@ -541,25 +491,6 @@ priv fn parse_timers(bytes: [u8]) -> Vec<TimerItem> {
         let elem_opt: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
         let .Some(elem) = elem_opt else { break }
         out.push(parse_timer_cursor(elem))
-    }
-    out
-}
-
-priv fn parse_library_search(bytes: [u8]) -> Vec<LibrarySearchHit> {
-    let out: Vec<LibrarySearchHit> = []
-    if bytes.is_empty() { return out }
-    let root: std.json.Cursor = std.json.Cursor.new(bytes)
-    let arr_opt: Option<std.json.Cursor> = try { root.get_field("results")? } catch { std.json.Bad { .. } => .None }
-    let .Some(arr) = arr_opt else { return out }
-    loop {
-        let elem_opt: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => .None }
-        let .Some(elem) = elem_opt else { break }
-        out.push(LibrarySearchHit {
-            source: cursor_field_str(elem, "source", ""),
-            title: cursor_field_str(elem, "title", ""),
-            snippet: cursor_field_str(elem, "snippet", ""),
-            score: cursor_field_f64(elem, "score", 0.0),
-        })
     }
     out
 }
@@ -675,7 +606,7 @@ priv fn LarkClient.request_bytes(
     resp.body
 }
 
-/// Fetches combined daemon health, household settings, stations, terminals, library packs, and optional models.
+/// Fetches combined daemon health, household settings, stations, terminals, and optional models.
 pub fn LarkClient.get_status(c: LarkClient) -> StatusSummary needs { http.Client } fails { CliError } {
     let health_bytes: Vec<u8> = c.request_bytes(http.Method.Get, "/health", .None)?
     let hh_bytes: Vec<u8> = try {
@@ -687,7 +618,6 @@ pub fn LarkClient.get_status(c: LarkClient) -> StatusSummary needs { http.Client
     }
     let station_bytes: Vec<u8> = c.request_bytes(http.Method.Get, "/api/stations", .None)?
     let term_bytes: Vec<u8> = c.request_bytes(http.Method.Get, "/api/terminals", .None)?
-    let lib_bytes: Vec<u8> = c.request_bytes(http.Method.Get, "/api/library", .None)?
     let models: Option<ModelsInfo> = try {
         let mb: Vec<u8> = c.request_bytes(http.Method.Get, "/api/models", .None)?
         .Some(parse_models(mb.view_of()))
@@ -701,7 +631,6 @@ pub fn LarkClient.get_status(c: LarkClient) -> StatusSummary needs { http.Client
         household: parse_household(hh_bytes.view_of()),
         stations: parse_stations(station_bytes.view_of()),
         terminals: parse_terminals(term_bytes.view_of()),
-        library: parse_library(lib_bytes.view_of()),
         models,
     }
 }
@@ -996,23 +925,6 @@ pub fn LarkClient.cancel_timer(c: LarkClient, id: str) -> ActionAck needs { http
     let path: str = "/api/timers/${percent_encode(id)}"
     let body: Vec<u8> = c.request_bytes(http.Method.Delete, path, .None)?
     parse_ack(body.view_of(), "Timer cancelled.")
-}
-
-/// Searches the offline household library (`GET /api/library/search`).
-pub fn LarkClient.library_search(
-    c: LarkClient,
-    query: str,
-    source: str,
-    limit: u64,
-) -> Vec<LibrarySearchHit> needs { http.Client } fails { CliError } {
-    let lim: u64 = if limit == 0 { 10 } else { limit }
-    let path: str = if source.is_empty() {
-        "/api/library/search?q=${percent_encode(query)}&limit=$lim"
-    } else {
-        "/api/library/search?q=${percent_encode(query)}&source=${percent_encode(source)}&limit=$lim"
-    }
-    let body: Vec<u8> = c.request_bytes(http.Method.Get, path, .None)?
-    parse_library_search(body.view_of())
 }
 
 /// Fetches a device's live `/status` JSON directly over HTTP (`http://<host>/status`) for OTA checks.

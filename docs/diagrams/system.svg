@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 650" width="880" height="650" role="img" aria-labelledby="system-title system-desc">
   <title id="system-title">Lark system map</title>
-  <desc id="system-desc">ESP-VoCat v1.2 room stations connect over a single TCP port 8766 (wire protocol v2) to the unified native Blood host service lark.service (larkd). The host runs local pure-Blood CPU Silero VAD v6.3 and Smart Turn v3.2 via pkg/proto and pkg/blas, embedded local Hex Parakeet STT, local Gradium Phonon TTS, headless pkg/ui Braun/TE instrument screens with bundled Departure Mono WOFF2 (blood-woff and fibrin) and pkg/lz4 RGB565 rendering, pkg/http BoundServer port 8765 with pure-Blood HtmlBuf /remote UI, pkg/bsqlite WAL v2, 3-way zero-LLM intercom, shared timers, offline FTS5 library, keyless Open-Meteo weather, a single household Delta Chat bot, and direct pkg/http + pkg/tls LLM streaming. External HTTPS calls reach LLM providers, Open-Meteo, a Chatmail relay, and OpenTunnel.</desc>
+  <desc id="system-desc">ESP-VoCat v1.2 room stations connect over a single TCP port 8766 (wire protocol v2) to the unified native Blood host service lark.service (larkd). The host runs local pure-Blood CPU Silero VAD v6.3 and Smart Turn v3.2 via pkg/proto and pkg/blas, embedded local Hex Parakeet STT, local Gradium Phonon TTS, headless pkg/ui Braun/TE instrument screens with bundled Departure Mono WOFF2 (blood-woff and fibrin), blood-qr, and pkg/lz4 RGB565 rendering, pkg/http BoundServer port 8765 with lock-free pkg/ratelimit and pure-Blood HtmlBuf /remote UI, pkg/bsqlite WAL v2, 3-way zero-LLM intercom, shared timers, fast online lookup (lark_web: Google Search grounding, Wikipedia REST, SSRF-safe fetch with pkg/cache), keyless Open-Meteo weather, a single household Delta Chat bot, and direct pkg/http + pkg/tls LLM streaming. External HTTPS calls reach LLM providers, Wikipedia, Open-Meteo, a Chatmail relay, and OpenTunnel.</desc>
   <style>
     svg {
       --ink: #1f2328;
@@ -104,7 +104,7 @@
   <text x="748" y="357" text-anchor="middle" class="tiny">Departure Mono WOFF2</text>
 
   <rect x="48" y="398" width="516" height="156" class="chip"/>
-  <text x="64" y="418" class="tiny">HOUSEHOLD CORE &amp; STATE (blood/crates/lark_{db,library,llm,core,http,daemon})</text>
+  <text x="64" y="418" class="tiny">HOUSEHOLD CORE &amp; STATE (blood/crates/lark_{db,llm,core,http,daemon})</text>
   <rect x="64" y="428" width="152" height="44" class="chip"/>
   <text x="140" y="454" text-anchor="middle" class="body">HTTP :8765</text>
   <rect x="228" y="428" width="152" height="44" class="chip"/>
@@ -118,8 +118,8 @@
   <text x="304" y="506" text-anchor="middle" class="body">Delta Chat Bot</text>
   <text x="304" y="523" text-anchor="middle" class="tiny">1 household · /remote</text>
   <rect x="392" y="484" width="156" height="54" class="chip"/>
-  <text x="470" y="506" text-anchor="middle" class="body">Library + Timers</text>
-  <text x="470" y="523" text-anchor="middle" class="tiny">FTS5 · Weather</text>
+  <text x="470" y="506" text-anchor="middle" class="body">Web + Timers</text>
+  <text x="470" y="523" text-anchor="middle" class="tiny">Wiki · Search · Weather</text>
 
   <path d="M568 456 L602 456" class="arrow" marker-end="url(#a)"/>
   <path d="M602 492 L568 492" class="arrow" marker-end="url(#a)"/>

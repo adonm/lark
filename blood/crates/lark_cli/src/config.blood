@@ -216,25 +216,3 @@ pub fn ota_confirmed(status: DeviceOtaStatus, board_name: str, before_slot: str,
         && status.running_partition != before_slot
         && (status.running_partition == "ota_0" || status.running_partition == "ota_1")
 }
-
-/// Formats a byte count into human-readable binary units (`B`, `KiB`, `MiB`, `GiB`, `TiB`),
-/// matching `brain/src/util.ts`'s `humanBytes`.
-pub fn human_bytes(bytes: u64) -> str {
-    let units: [str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"]
-    let value: f64 = bytes.to_f64()
-    let unit: u64 = 0
-    while value >= 1024.0 && unit < 4 {
-        value = value / 1024.0
-        unit += 1
-    }
-    let suffix: str = units[unit]
-    if unit == 0 || value >= 10.0 {
-        let rounded: u64 = (value + 0.5).to_u64()
-        "$rounded $suffix"
-    } else {
-        let tenths: u64 = (value * 10.0 + 0.5).to_u64()
-        let whole: u64 = tenths / 10
-        let frac: u64 = tenths % 10
-        "$whole.$frac $suffix"
-    }
-}

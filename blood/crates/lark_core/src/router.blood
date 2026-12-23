@@ -19,7 +19,6 @@ pub struct RouterConfig {
 priv struct RouterState {
     db: lark_db.LarkDb,
     db_path: str,
-    library: Option<lark_library.Library>,
     brain: Option<lark_llm.Brain>,
     timers: TimerScheduler,
     remote: RemoteManager,
@@ -33,7 +32,7 @@ priv struct RouterState {
     closed: bool,
 }
 
-/// Thread-safe facade coordinating `LarkDb`, `Library`, `Edge`, `Brain`, `TimerScheduler`,
+/// Thread-safe facade coordinating `LarkDb`, `Edge`, `Brain`, `TimerScheduler`,
 /// `RemoteManager`, `DcService`, weather cache, and SSE `ChangeNotifier`.
 /// Structurally linear; clone handles with `Router.share(r)` and release with `Router.release(move r)`.
 pub linear struct Router {
@@ -42,12 +41,11 @@ pub linear struct Router {
     priv notifier: ChangeNotifier,
 }
 
-/// Constructs a new `Router` taking ownership of `db` and optional `edge`, `library`, and `brain`.
+/// Constructs a new `Router` taking ownership of `db` and optional `edge` and `brain`.
 pub fn Router.new(
     config: RouterConfig,
     move db: lark_db.LarkDb,
     move edge: Option<lark_edge.Edge> = .None,
-    move library: Option<lark_library.Library> = .None,
     move brain: Option<lark_llm.Brain> = .None,
 ) -> Router needs { std.sys.Fs } {
     let db_path = db.path.clone()
@@ -70,7 +68,6 @@ pub fn Router.new(
     let st = RouterState {
         db: move db,
         db_path,
-        library: move library,
         brain: move brain,
         timers,
         remote,
@@ -130,10 +127,9 @@ pub fn Router.release(move r: Router) needs { std.sys.Fs, std.sys.Process } {
         }
     }
     Shared.release_mutex_with(move state) { move st =>
-        let RouterState { db, library, brain, dc, .. } = move st
+        let RouterState { db, brain, dc, .. } = move st
         if move dc is .Some(d) { DcService.close(move d) }
         if move brain is .Some(b) { lark_llm.Brain.close(move b) }
-        if move library is .Some(l) { lark_library.Library.close(move l) }
         lark_db.LarkDb.close(move db)
     }
     ChangeNotifier.release(move notifier)
@@ -233,27 +229,27 @@ priv fn apply_ui_effects_detailed(
         match eff {
             .Render { terminal_id, screen } => {
                 if edge_opt is .Some(e) {
-                    let _ = try e.render(terminal_id, screen)
+                    if (try e.render(terminal_id, screen)) is .Err(_) { () }
                 }
             }
             .Power { terminal_id, level } => {
                 if edge_opt is .Some(e) {
-                    let _ = try e.power(terminal_id, level)
+                    if (try e.power(terminal_id, level)) is .Err(_) { () }
                 }
             }
             .Volume { terminal_id, level } => {
                 if edge_opt is .Some(e) {
-                    let _ = try e.volume(terminal_id, level)
+                    if (try e.volume(terminal_id, level)) is .Err(_) { () }
                 }
             }
             .Chime { terminal_id, kind } => {
                 if edge_opt is .Some(e) {
-                    let _ = try e.chime(terminal_id, kind)
+                    if (try e.chime(terminal_id, kind)) is .Err(_) { () }
                 }
             }
             .Led { terminal_id, cmd } => {
                 if edge_opt is .Some(e) {
-                    let _ = try e.led(terminal_id, cmd)
+                    if (try e.led(terminal_id, cmd)) is .Err(_) { () }
                 }
             }
             .StartRec { terminal_id, follow_up, tap_chime, listen_gen } => {
@@ -261,18 +257,18 @@ priv fn apply_ui_effects_detailed(
                     if tap_chime && defer_tap_chime {
                         delayed_recs.push((terminal_id.clone(), follow_up, listen_gen))
                     } else {
-                        let _ = try e.rec_start_mode(terminal_id, follow_up)
+                        if (try e.rec_start_mode(terminal_id, follow_up)) is .Err(_) { () }
                     }
                 }
             }
             .CancelRec { terminal_id } => {
                 if edge_opt is .Some(e) {
-                    let _ = try e.rec_cancel(terminal_id)
+                    if (try e.rec_cancel(terminal_id)) is .Err(_) { () }
                 }
             }
             .StopAudio { terminal_id } => {
                 if edge_opt is .Some(e) {
-                    let _ = try e.stop_audio(terminal_id)
+                    if (try e.stop_audio(terminal_id)) is .Err(_) { () }
                 }
             }
             .Notify => { should_notify = true }
@@ -327,7 +323,7 @@ pub fn Router.complete_delayed_rec(
         }
     }
     if edge_opt is .Some(e) {
-        let _ = try e.rec_start_mode(terminal_id, follow_up)
+        if (try e.rec_start_mode(terminal_id, follow_up)) is .Err(_) { () }
     }
 }
 
@@ -975,7 +971,7 @@ pub fn Router.on_terminal_connected(
             _ => format_rfc3339_ms(now_ms),
         }
         let kind = if info.board.is_empty() { "terminal" } else { info.board.clone() }
-        let _ = try st.db.upsert_terminal(lark_db.Terminal {
+        if (try st.db.upsert_terminal(lark_db.Terminal {
             id: info.id.clone(),
             kind,
             station_id: .Some(sid.clone()),
@@ -983,9 +979,9 @@ pub fn Router.on_terminal_connected(
             port: 0i64,
             last_seen: now_ms,
             created_at: saved_created,
-        })
+        })) is .Err(_) { () }
         let saved_vol = (try st.db.get_terminal_volume(info.id)).ok() ?? lark_db.DEFAULT_TERMINAL_VOLUME
-        let _ = try st.db.set_terminal_volume(info.id, saved_vol)
+        if (try st.db.set_terminal_volume(info.id, saved_vol)) is .Err(_) { () }
         let clamped_vol: u8 = if saved_vol < 0i64 { 0u8 } else if saved_vol > 100i64 { 100u8 } else { saved_vol.to_u8() }
         effects.push(UiEffect.Power { terminal_id: info.id.clone(), level: DEFAULT_BRIGHTNESS })
         effects.push(UiEffect.Volume { terminal_id: info.id.clone(), level: clamped_vol })
@@ -1024,7 +1020,7 @@ pub fn Router.on_terminal_disconnected(
                     .None => "",
                 }
             }
-            let _ = try st.db.upsert_terminal(lark_db.Terminal {
+            if (try st.db.upsert_terminal(lark_db.Terminal {
                 id: t.id,
                 kind: t.info.board,
                 station_id: sid_opt,
@@ -1032,7 +1028,7 @@ pub fn Router.on_terminal_disconnected(
                 port: 0i64,
                 last_seen: now_ms,
                 created_at: created,
-            })
+            })) is .Err(_) { () }
         }
     }
     let _ = r.notifier.notify()
@@ -1232,7 +1228,7 @@ pub fn Router.attach_terminal(
         for row in all_rows {
             if row.id == terminal_id || st.terminals.contains(row.id) { continue }
             if row.station_id is .Some(rs) && std.text.lower(rs) == sid {
-                let _ = try st.db.upsert_terminal(lark_db.Terminal {
+                if (try st.db.upsert_terminal(lark_db.Terminal {
                     id: row.id.clone(),
                     kind: row.kind.clone(),
                     station_id: .None,
@@ -1240,7 +1236,7 @@ pub fn Router.attach_terminal(
                     port: row.port,
                     last_seen: row.last_seen,
                     created_at: row.created_at.clone(),
-                })
+                })) is .Err(_) { () }
             }
         }
 
@@ -1264,7 +1260,7 @@ pub fn Router.attach_terminal(
             } else {
                 match prev_term { .Some(p) if !p.kind.is_empty() => p.kind.clone(), _ => "terminal" }
             }
-            let _ = try st.db.upsert_terminal(lark_db.Terminal {
+            if (try st.db.upsert_terminal(lark_db.Terminal {
                 id: terminal_id.clone(),
                 kind,
                 station_id: .Some(sid.clone()),
@@ -1272,15 +1268,15 @@ pub fn Router.attach_terminal(
                 port: 0i64,
                 last_seen: now_ms,
                 created_at: saved_created,
-            })
+            })) is .Err(_) { () }
             let env = build_ui_env(st, now_ms)
             emit_render_home(mut st.db, mut t, status_of(t), .None, env, mut effects)
             st.terminals.insert(terminal_id.clone(), move t)
         } else if prev_term is .Some(p) {
-            let _ = try st.db.upsert_terminal(lark_db.Terminal {
+            if (try st.db.upsert_terminal(lark_db.Terminal {
                 station_id: .Some(sid.clone()),
                 ..p
-            })
+            })) is .Err(_) { () }
         }
 
         for other_tid in displaced_online {
@@ -1323,7 +1319,7 @@ pub fn Router.attach_terminal(
                 } else {
                     match other_prev { .Some(p) if !p.kind.is_empty() => p.kind.clone(), _ => "terminal" }
                 }
-                let _ = try st.db.upsert_terminal(lark_db.Terminal {
+                if (try st.db.upsert_terminal(lark_db.Terminal {
                     id: other_tid.clone(),
                     kind,
                     station_id: .Some(new_sid.clone()),
@@ -1331,7 +1327,7 @@ pub fn Router.attach_terminal(
                     port: 0i64,
                     last_seen: now_ms,
                     created_at: saved_created,
-                })
+                })) is .Err(_) { () }
                 let env = build_ui_env(st, now_ms)
                 emit_render_home(mut st.db, mut ot, status_of(ot), .None, env, mut effects)
                 st.terminals.insert(other_tid.clone(), move ot)
@@ -1355,7 +1351,7 @@ pub fn Router.delete_terminal(r: Router, terminal_id: str) -> bool needs { std.s
         }
         let was_in_db = ((try st.db.get_terminal(terminal_id)).ok() ?? .None).is_some()
         if was_in_db || was_online {
-            let _ = try st.db.delete_terminal(terminal_id)
+            if (try st.db.delete_terminal(terminal_id)) is .Err(_) { () }
         }
         was_online || was_in_db
     }
@@ -1375,11 +1371,11 @@ pub fn Router.delete_terminal(r: Router, terminal_id: str) -> bool needs { std.s
 pub fn Router.set_volume(r: Router, terminal_id: str, level: i64) needs { std.sys.Fs } {
     let clamped = if level < 0i64 { 0i64 } else if level > 100i64 { 100i64 } else { level }
     Shared.with_mutex(r.state) { mut st =>
-        let _ = try st.db.set_terminal_volume(terminal_id, clamped)
+        if (try st.db.set_terminal_volume(terminal_id, clamped)) is .Err(_) { () }
     }
     Shared.with_mutex(r.edge) { mut edge_opt =>
         if edge_opt is .Some(e) {
-            let _ = try e.volume(terminal_id, clamped.to_u8())
+            if (try e.volume(terminal_id, clamped.to_u8())) is .Err(_) { () }
         }
     }
     let _ = r.notifier.notify()
@@ -1391,7 +1387,7 @@ pub fn Router.set_household_voice(r: Router, voice_id: str) needs { std.sys.Fs }
         fail CoreError.BadRequest { msg: "Unknown voice" }
     }
     Shared.with_mutex(r.state) { mut st =>
-        let _ = try st.db.patch_household_settings(lark_db.HouseholdPatch { voice: .Some(voice_id.clone()) })
+        if (try st.db.patch_household_settings(lark_db.HouseholdPatch { voice: .Some(voice_id.clone()) })) is .Err(_) { () }
     }
     let _ = r.notifier.notify()
 }
@@ -1403,7 +1399,7 @@ pub fn Router.set_station_voice(r: Router, station_id: str, voice_id: str) needs
         fail CoreError.BadRequest { msg: "Unknown voice" }
     }
     Shared.with_mutex(r.state) { mut st =>
-        let _ = try st.db.patch_station(station_id, lark_db.StationPatch { voice: .Some(clean) })
+        if (try st.db.patch_station(station_id, lark_db.StationPatch { voice: .Some(clean) })) is .Err(_) { () }
     }
     let _ = r.notifier.notify()
 }

@@ -138,9 +138,27 @@ Lock {
       path: "pkg/proto"
     }
     LockedDep {
+      name: "qr"
+      url: "https://github.com/adonm/blood-qr.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "58aa42394cbc2cef254e2d494dafa55454c0937f"
+      hash: "blake3:d3f5bb4ff9d08aa494637e9b26ae575f6162f3479695ec1591e7e4e97b6ecc7d"
+    }
+    LockedDep {
+      name: "ratelimit"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:710665ace3bca571a24e84fa2c22a3fb598c72a313b7cb9beb2feb7b59203032"
+      path: "pkg/ratelimit"
+    }
+    LockedDep {
       name: "schedule"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
       commit: "2d107f137191b2c89b36998034017627a48fbf34"
       hash: "blake3:55e17b3475c7b70dd1545d79f9794cc14362ebdd2c1f3b3d2cac5577b8d0fa9a"
       path: "pkg/schedule"

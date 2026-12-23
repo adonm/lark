@@ -702,3 +702,14 @@ test "PBT: SpeechStream conserves all spoken words across arbitrary delta splits
         combined == expected
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_rms_pcm16(pcm: [u8]) -> f64 {
+    rms_pcm16(pcm)
+}
+
+test "hot-path rms_pcm16 performs zero heap allocations" {
+    let pcm = Vec.filled(640, 0x20u8)
+    let r = hot_path_rms_pcm16(pcm.view_of())
+    assert r > 8223.0 && r < 8225.0
+}

@@ -206,13 +206,11 @@ test "config: parse_cli_flags supports long/short flags, equals syntax, and reje
     let base_cfg = RuntimeConfig {
         data_dir: "/var/lib/lark",
         db_path: "/var/lib/lark/lark.db",
-        library_dir: "/var/lib/lark/library",
         stt_models_dir: "/var/lib/lark/stt-models",
     }
     let updated = apply_cli_flags(base_cfg, CliFlags { data_dir: .Some("/srv/lark"), port: .Some(8080u16) })
     assert updated.data_dir == "/srv/lark"
     assert updated.db_path == "/srv/lark/lark.db"
-    assert updated.library_dir == "/srv/lark/library"
     assert updated.stt_models_dir == "/srv/lark/stt-models"
     assert updated.port == 8080u16
 }
@@ -643,7 +641,6 @@ test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_FRAME, /health, /a
                 data_dir: data_dir.clone(),
                 db_path: std.path.join(data_dir, "lark.db"),
                 agent_file,
-                library_dir: std.path.join(data_dir, "library"),
                 stt_models_dir: std.path.join(data_dir, "stt-models"),
                 admin_token: admin_tok.clone(),
                 device_token: device_tok.clone(),
