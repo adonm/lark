@@ -1032,7 +1032,92 @@ priv fn default_companion_locked(mut st: RouterState) -> Option<lark_db.Companio
     list.get_cloned(0u64)
 }
 
-priv fn terminal_companion_locked(mut st: RouterState, terminal_id: str) -> Option<str> needs { std.sys.Fs } {
+priv fn occupied_companions_locked(mut st: RouterState, exclude_terminal_id: str) -> Set<str> needs { std.sys.Fs } {
+    let occupied: Set<str> = Set.new()
+    let rows = (try st.db.list_terminals()).ok() ?? []
+    for row in rows {
+        if row.id == exclude_terminal_id { continue }
+        if row.companion_id is .Some(cid) && !cid.trim().is_empty() {
+            let _ = occupied.insert(std.text.lower(cid))
+        }
+    }
+    st.terminals.for_each { tid, t =>
+        if tid != exclude_terminal_id && !t.companion_id.trim().is_empty() {
+            let _ = occupied.insert(std.text.lower(t.companion_id))
+        }
+    }
+    occupied
+}
+
+priv fn first_unassigned_companion_locked(mut st: RouterState, exclude_terminal_id: str) -> Option<str> needs { std.sys.Fs } {
+    let occupied = occupied_companions_locked(mut st, exclude_terminal_id)
+    let comps = (try st.db.list_companions()).ok() ?? []
+    for c in comps {
+        if !occupied.contains(std.text.lower(c.id)) {
+            return .Some(c.id.clone())
+        }
+    }
+    .None
+}
+
+priv fn slug_for_terminal(terminal_id: str) -> str {
+    let low = std.text.lower(terminal_id.trim())
+    let body = if low.starts_with("vocat-") && low.len() > 6u64 {
+        let tail: view str = low[6u64..low.len()]
+        tail.to_owned()
+    } else {
+        low
+    }
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    let prev_dash = false
+    for i in 0u64..body.len() {
+        if out.len() >= 40u64 { break }
+        let b = body.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash && !out.is_empty() {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let cleaned = (try out.to_str()).ok() ?? ""
+    while cleaned.ends_with("-") {
+        let sub: view str = cleaned[0u64..(cleaned.len() - 1u64)]
+        cleaned = sub.to_owned()
+    }
+    if cleaned.is_empty() {
+        "lark"
+    } else if cleaned.starts_with("lark-") {
+        cleaned
+    } else {
+        "lark-${cleaned}"
+    }
+}
+
+priv fn create_unconfigured_companion_locked(mut st: RouterState, terminal_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let base = slug_for_terminal(terminal_id)
+    let cand = base.clone()
+    let suffix: u64 = 2u64
+    while ((try st.db.get_companion(cand)).ok() ?? .None).is_some() {
+        cand = "${base}-${suffix}"
+        suffix += 1u64
+    }
+    match (try st.db.upsert_companion(lark_db.CompanionUpsert {
+        id: cand.clone(),
+        name: "Lark",
+        owner_name: "",
+        form: "",
+        personality: "",
+        voice: lark_dsp.DEFAULT_VOICE,
+        configured: false,
+    })) {
+        .Ok(c) => .Some(c.id),
+        .Err(_) => .None,
+    }
+}
+
+priv fn terminal_companion_locked(mut st: RouterState, terminal_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
     if ((try st.db.get_terminal(terminal_id)).ok() ?? .None) is .Some(row) {
         if row.companion_id is .Some(cid) {
             if ((try st.db.get_companion(cid)).ok() ?? .None).is_some() {
@@ -1040,10 +1125,10 @@ priv fn terminal_companion_locked(mut st: RouterState, terminal_id: str) -> Opti
             }
         }
     }
-    match default_companion_locked(mut st) {
-        .Some(c) => .Some(c.id),
-        .None => .None,
+    if first_unassigned_companion_locked(mut st, terminal_id) is .Some(free_cid) {
+        return .Some(free_cid)
     }
+    create_unconfigured_companion_locked(mut st, terminal_id)
 }
 
 priv fn live_state_locked(st: RouterState, companion_id: str) -> str {
@@ -1706,8 +1791,8 @@ pub fn Router.on_input(
     apply_ui_effects(r, effects)
 }
 
-/// Reattaches a terminal (online or offline) to `companion_id`, persisting the mapping to SQLite
-/// and re-rendering Home when online.
+/// Reattaches a terminal (online or offline) to `companion_id`, persisting the mapping to SQLite,
+/// preventing duplicate companion-to-terminal assignments, and re-rendering Home when online.
 pub fn Router.attach_terminal(
     r: Router,
     terminal_id: str,
@@ -1719,6 +1804,40 @@ pub fn Router.attach_terminal(
     let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
         let prev_term = (try st.db.get_terminal(terminal_id)).ok() ?? .None
+        let prev_cid: Option<str> = match st.terminals.get_view(terminal_id) {
+            .Some(live_t) if !live_t.companion_id.trim().is_empty() => .Some(std.text.lower(live_t.companion_id)),
+            _ => match prev_term {
+                .Some(p) => match p.companion_id {
+                    .Some(pc) if !pc.trim().is_empty() => .Some(std.text.lower(pc)),
+                    _ => .None,
+                },
+                .None => .None,
+            },
+        }
+
+        // Collect any OTHER online terminals currently holding `cid`, and clear offline DB duplicates.
+        let displaced_online: Vec<str> = []
+        st.terminals.for_each { other_tid, other_t =>
+            if other_tid != terminal_id && std.text.lower(other_t.companion_id) == cid {
+                displaced_online.push(other_tid.clone())
+            }
+        }
+        let all_rows = (try st.db.list_terminals()).ok() ?? []
+        for row in all_rows {
+            if row.id == terminal_id || st.terminals.contains(row.id) { continue }
+            if row.companion_id is .Some(rc) && std.text.lower(rc) == cid {
+                let _ = try st.db.upsert_terminal(lark_db.Terminal {
+                    id: row.id.clone(),
+                    kind: row.kind.clone(),
+                    companion_id: .None,
+                    ip: row.ip.clone(),
+                    port: row.port,
+                    last_seen: row.last_seen,
+                    created_at: row.created_at.clone(),
+                })
+            }
+        }
+
         if st.terminals.remove(terminal_id) is .Some(t) {
             t.companion_id = cid.clone()
             t.reply = .None
@@ -1763,6 +1882,69 @@ pub fn Router.attach_terminal(
                 ..p
             })
         }
+
+        // Reassign any displaced live terminal so no two online terminals share a companion.
+        for other_tid in displaced_online {
+            let swap_cid_opt: Option<str> = if prev_cid is .Some(old_c) && old_c != cid {
+                let exists = ((try st.db.get_companion(old_c)).ok() ?? .None).is_some()
+                if exists && !occupied_companions_locked(mut st, other_tid).contains(old_c) {
+                    .Some(old_c.clone())
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            let target_cid_opt: Option<str> = match swap_cid_opt {
+                .Some(s) => .Some(s),
+                .None => match first_unassigned_companion_locked(mut st, other_tid) {
+                    .Some(free_c) => .Some(free_c),
+                    .None => create_unconfigured_companion_locked(mut st, other_tid),
+                },
+            }
+            let .Some(new_cid) = target_cid_opt else { continue }
+            let other_prev = (try st.db.get_terminal(other_tid)).ok() ?? .None
+            if st.terminals.remove(other_tid) is .Some(ot) {
+                ot.companion_id = new_cid.clone()
+                ot.reply = .None
+                if (ot.mode is .Drawer { .. }) || (ot.mode is .Recording { .. }) || (ot.mode is .Custom { .. }) {
+                    transition_mode(mut ot, TerminalMode.Idle, "", mut effects)
+                }
+                let saved_ip = if !ot.info.ip.is_empty() {
+                    ot.info.ip.clone()
+                } else {
+                    match other_prev {
+                        .Some(p) => p.ip.clone(),
+                        .None => "",
+                    }
+                }
+                let saved_created = match other_prev {
+                    .Some(p) if !p.created_at.is_empty() => p.created_at.clone(),
+                    _ => format_rfc3339_ms(now_ms),
+                }
+                let kind = if !ot.info.board.is_empty() {
+                    ot.info.board.clone()
+                } else {
+                    match other_prev {
+                        .Some(p) if !p.kind.is_empty() => p.kind.clone(),
+                        _ => "terminal",
+                    }
+                }
+                let _ = try st.db.upsert_terminal(lark_db.Terminal {
+                    id: other_tid.clone(),
+                    kind,
+                    companion_id: .Some(new_cid.clone()),
+                    ip: saved_ip,
+                    port: 0i64,
+                    last_seen: now_ms,
+                    created_at: saved_created,
+                })
+                let env = build_ui_env(mut st, ot.companion_id, now_ms)
+                emit_render_home(mut st.db, mut ot, status_of(ot), .None, env, mut effects)
+                st.terminals.insert(other_tid.clone(), move ot)
+            }
+        }
+
         effects.push(UiEffect.Notify)
     }
     apply_ui_effects(r, effects)

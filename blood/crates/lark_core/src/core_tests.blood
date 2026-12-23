@@ -1277,3 +1277,44 @@ test "esp-vocat ignores phantom capacitive shell buttons while non-vocat boards 
         assert puck.mode is .Drawer { drawer: .Intercom, .. }
     }
 }
+
+test "new terminals pick unassigned companions or create fresh ones and attach_terminal avoids duplicates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("lark-unique-dev")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let db = lark_db.LarkDb.open_memory()?
+        let router = Router.new(
+            RouterConfig { data_dir: tmp.path(), tz_offset_secs: .Some(0i32), tz_name: .Some("UTC") },
+            move db,
+        )
+        defer Router.release(move router)
+
+        let _ = router.upsert_companion(lark_db.CompanionUpsert { id: "cake", name: "Cake", voice: "juniper", configured: true })?
+        let _ = router.upsert_companion(lark_db.CompanionUpsert { id: "george", name: "George", voice: "imogen", configured: true })?
+
+        // 1. First device attaches to cake; second device automatically picks unassigned george (not duplicate cake!).
+        router.on_terminal_connected(make_test_terminal_info("vocat-1111", "esp-vocat", true), .Some(1_795_651_200_000i64))
+        assert router.terminal_for_companion("cake") == .Some("vocat-1111")
+        router.on_terminal_connected(make_test_terminal_info("vocat-2222", "esp-vocat", true), .Some(1_795_651_201_000i64))
+        assert router.terminal_for_companion("george") == .Some("vocat-2222")
+
+        // 2. Third device when all companions are occupied auto-creates fresh unconfigured "lark-3333" instead of duplicating.
+        router.on_terminal_connected(make_test_terminal_info("vocat-3333", "esp-vocat", true), .Some(1_795_651_202_000i64))
+        assert router.terminal_for_companion("lark-3333") == .Some("vocat-3333")
+        let fresh_comp = router.get_companion("lark-3333")?
+        assert fresh_comp is .Some(lark_db.Companion { configured: false, .. })
+
+        // 3. Explicit attach_terminal between two online boards swaps cleanly with zero duplicate companions.
+        router.attach_terminal("vocat-1111", "george", .Some(1_795_651_203_000i64))
+        assert router.terminal_for_companion("george") == .Some("vocat-1111")
+        assert router.terminal_for_companion("cake") == .Some("vocat-2222")
+
+        // 4. Moving an offline board's companion to a new board clears the offline board's stale companion_id in SQLite.
+        router.on_terminal_disconnected("vocat-1111", .Some(1_795_651_204_000i64))
+        router.attach_terminal("vocat-3333", "george", .Some(1_795_651_205_000i64))
+        let rows = router.list_terminals()?
+        assert rows.any { t => t.id == "vocat-3333" && t.companion_id == .Some("george") }
+        assert rows.any { t => t.id == "vocat-1111" && t.companion_id.is_none() }
+    }
+}
