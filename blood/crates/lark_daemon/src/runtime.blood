@@ -500,12 +500,14 @@ priv fn execute_turn_job(
     job: TurnJob,
     router: lark_core.Router,
     flags: view Shared<DaemonFlags>,
-) needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+) needs { std.Log, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
     match job {
         .Commit { terminal_id, transcript, follow_up } => {
+            log_daemon("commit: ${terminal_id} follow_up=${follow_up} text=\"${transcript}\"")
             let _ = router.on_commit(terminal_id, transcript, .None, follow_up)
         }
         .NotCaught { terminal_id, had_speech, follow_up } => {
+            log_daemon("not_caught: ${terminal_id} had_speech=${had_speech} follow_up=${follow_up}")
             router.on_not_caught(terminal_id, .None, had_speech, follow_up)
         }
         .DelayedRec { terminal_id, follow_up, expected_gen } => {
@@ -525,7 +527,8 @@ priv fn execute_turn_job(
                 elapsed += wait_ms
             }
             if !flags_stopping(flags) {
-                let _ = router.try_begin_follow_up(terminal_id, expected_gen)
+                let opened = router.try_begin_follow_up(terminal_id, expected_gen)
+                log_daemon("follow_up: ${terminal_id} opened=${opened} gen=${expected_gen}")
             }
         }
     }
@@ -535,7 +538,7 @@ priv fn run_turn_worker(
     move ch: Shared<std.sync.Channel<TurnJob>>,
     move router_box: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
+) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
     defer Shared.release_with(move ch) { move c =>
         std.sync.Channel.close(c)
         std.sync.Channel.release(move c)
@@ -650,6 +653,28 @@ priv fn run_edge_event_pump(
                             had_speech,
                             follow_up,
                         })
+                    }
+                    .PlaybackDone { terminal_id, stream_id, aborted } => {
+                        let work = router.handle_fast_edge_event(.PlaybackDone {
+                            terminal_id: terminal_id.clone(),
+                            stream_id,
+                            aborted,
+                        })
+                        let sched = work.follow_up.is_some()
+                        log_daemon("playback_done: ${terminal_id} stream=${stream_id} aborted=${aborted} follow_up=${sched}")
+                        enqueue_fast_work(turn_sink, work)
+                    }
+                    .RecStart { terminal_id, session } => {
+                        log_daemon("rec_start: ${terminal_id} session=${session}")
+                    }
+                    .RecEnd { terminal_id, session, cancelled } => {
+                        log_daemon("rec_end: ${terminal_id} session=${session} cancelled=${cancelled}")
+                        let work = router.handle_fast_edge_event(.RecEnd {
+                            terminal_id: terminal_id.clone(),
+                            session,
+                            cancelled,
+                        })
+                        enqueue_fast_work(turn_sink, work)
                     }
                     _ => {
                         let work = router.handle_fast_edge_event(ev)

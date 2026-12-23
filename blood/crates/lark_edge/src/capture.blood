@@ -16,11 +16,11 @@ pub const SMART_TURN_HESITATION_THRESHOLD: f32 = 0.25
 pub const SMART_TURN_WINDOW_BYTES: u64 = 256000
 pub const SMART_TURN_MIN_BYTES: u64 = 12800
 pub const ENERGY_VAD_THRESHOLD: f64 = 350.0
-pub const FOLLOW_UP_IDLE_MS: u64 = 4500
-pub const FOLLOW_UP_MIN_SPEECH_WINDOWS: u64 = 6
-pub const FOLLOW_UP_MIN_VOICED_FRAMES: u64 = 12
-pub const FOLLOW_UP_PROX_RATIO: f64 = 0.20
-pub const FOLLOW_UP_PROX_MAX_RMS: f64 = 600.0
+pub const FOLLOW_UP_IDLE_MS: u64 = 6000
+pub const FOLLOW_UP_MIN_SPEECH_WINDOWS: u64 = 4
+pub const FOLLOW_UP_MIN_VOICED_FRAMES: u64 = 4
+pub const FOLLOW_UP_PROX_RATIO: f64 = 0.12
+pub const FOLLOW_UP_PROX_MAX_RMS: f64 = 220.0
 
 priv const SPEECH_ENERGY_RATIO: f64 = 0.12
 priv const GATE_MARGIN: f64 = 5.0
@@ -76,7 +76,7 @@ pub fn CaptureConfig.follow_up_profile(room_floor: Option<f64>, prev_speech_rms:
         0.0
     }
     let room_guard = match room_floor {
-        .Some(rf) if rf > 0.0 => rf * 2.0
+        .Some(rf) if rf > 0.0 => rf * 1.5
         _ => 0.0
     }
     let rms_floor = if prox_floor > room_guard { prox_floor } else { room_guard }
@@ -487,7 +487,7 @@ priv fn classify_at(s: CaptureSession, at_ms: u64) -> EndpointDecision {
         return if span >= s.config.monologue_ms { .CommitMonologue } else { .Continue }
     }
     let silence = if at_ms >= s.last_voiced_at_ms { at_ms - s.last_voiced_at_ms } else { 0 }
-    if s.config.min_voiced_frames > 0 && s.speech_frames < s.config.min_voiced_frames {
+    if !s.has_words && s.config.min_voiced_frames > 0 && s.speech_frames < s.config.min_voiced_frames {
         return if silence >= s.config.cap_ms { .DiscardNoise } else { .Continue }
     }
     if !s.has_words {

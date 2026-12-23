@@ -1980,7 +1980,7 @@ priv fn run_capture_job(
                     if prob_opt is .Some(prob) {
                         let _ = cap.observe_smart_turn_prob_for(prob, probed_voiced_at_ms)
                     }
-                    let emitted_spec: Option<EdgeEvent> = if text_opt is .Some(txt) && !is_filler_transcript(txt) {
+                    let emitted_spec: Option<EdgeEvent> = if text_opt is .Some(txt) {
                         if cap.observe_speculation_for(spec_seq, txt, audio_ms, probed_voiced_at_ms) {
                             .Some(.Speculate {
                                 terminal_id: terminal_id.clone(),
@@ -1991,6 +1991,9 @@ priv fn run_capture_job(
                         } else {
                             .None
                         }
+                    } else if run_stt {
+                        let _ = cap.observe_speculation_for(spec_seq, "", audio_ms, probed_voiced_at_ms)
+                        .None
                     } else {
                         .None
                     }

@@ -1021,22 +1021,34 @@ test "capture follow-up profile: proximity RMS rejection, short-blip discard, se
     assert cfg.min_voiced_frames == FOLLOW_UP_MIN_VOICED_FRAMES
     assert cfg.min_speech_rms_floor == FOLLOW_UP_PROX_MAX_RMS
 
-    // 1. Seeded room floor is ready immediately on frame 1; distant quiet chatter (~250 RMS) is rejected.
+    // 1. Seeded room floor is ready immediately on frame 1; distant quiet chatter (~140 RMS < 220 floor) is rejected.
     let cap_bg = CaptureSession.new("vocat-fu", 1, cfg.clone())
     assert cap_bg.room_floor() == .Some(40.0)
-    let quiet_tv = make_sine_pcm16(lark_dsp.SAMPLE_RATE, 600, 300.0, 350.0)
+    let quiet_tv = make_sine_pcm16(lark_dsp.SAMPLE_RATE, 600, 300.0, 200.0)
     let st_bg = cap_bg.ingest_pcm_energy(quiet_tv.view_of(), 1000)
     assert !st_bg.voiced && !st_bg.in_voice
     cap_bg.close()
 
-    // 2. Brief 160 ms loud cough (< 240 ms min_voiced_frames) discards as noise after cap_ms.
+    // 2. Brief 60 ms loud click (< 80 ms min_voiced_frames, no words) discards as noise after cap_ms.
     let cap_blip = CaptureSession.new("vocat-fu", 2, cfg.clone())
-    let cough = make_sine_pcm16(lark_dsp.SAMPLE_RATE, 160, 300.0, 5000.0)
+    let cough = make_sine_pcm16(lark_dsp.SAMPLE_RATE, 60, 300.0, 5000.0)
     let _ = cap_blip.ingest_pcm_energy(cough.view_of(), 2000)
     let silence_long = Vec.zeroed_u8(40000) // 1250 ms
     let st_blip = cap_blip.ingest_pcm_energy(silence_long.view_of(), 3250)
     assert st_blip.decision is .DiscardNoise
     cap_blip.close()
+
+    // 2b. Short real reply ("Who's there?" — even with only 3 frames) commits once STT finds real words!
+    let cap_short = CaptureSession.new("vocat-fu", 4, cfg.clone())
+    let short_reply = make_sine_pcm16(lark_dsp.SAMPLE_RATE, 60, 300.0, 5000.0)
+    let _ = cap_short.ingest_pcm_energy(short_reply.view_of(), 3000)
+    let q200_short = Vec.zeroed_u8(6400)
+    let st_qs = cap_short.ingest_pcm_energy(q200_short.view_of(), 3260)
+    let probed_short = cap_short.last_voiced_at_ms()
+    assert cap_short.observe_speculation_for(9, "Who's there?", st_qs.audio_ms, probed_short)
+    assert cap_short.observe_smart_turn_prob_for(0.95, probed_short)
+    assert cap_short.poll_silence(240).decision is .CommitQuiet
+    cap_short.close()
 
     // 3. Real nearby speech + 180 ms quiet triggers ONE probe, caches transcript, and commits without duplicate STT.
     let cap_ok = CaptureSession.new("vocat-fu", 3, cfg)
