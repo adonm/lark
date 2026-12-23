@@ -423,9 +423,9 @@ pub fn parse_cli_flags(args: [str]) -> CliFlags fails { ConfigError } {
 }
 
 /// Applies parsed `CliFlags` overrides onto an existing `RuntimeConfig`.
-pub fn apply_cli_flags(cfg: RuntimeConfig, flags: CliFlags) -> RuntimeConfig {
-    let next = cfg.clone()
-    let prev_data_dir = cfg.data_dir.clone()
+pub fn apply_cli_flags(config: RuntimeConfig, flags: CliFlags) -> RuntimeConfig {
+    let next = config.clone()
+    let prev_data_dir = config.data_dir.clone()
     if flags.data_dir is .Some(d) {
         next.data_dir = d.clone()
         if next.db_path == std.path.join(prev_data_dir, "lark.db") {

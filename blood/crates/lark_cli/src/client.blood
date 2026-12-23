@@ -111,6 +111,29 @@ pub struct AuthInfo {
     pub providers: Vec<AuthProviderInfo> = [],
 }
 
+/// Summary statistics for one latency histogram returned by `GET /api/metrics`.
+@derive(Copy, Eq, Show)
+pub struct MetricsHistInfo {
+    pub count: u64 = 0,
+    pub avg_ms: u64 = 0,
+    pub p50_ms: u64 = 0,
+    pub p95_ms: u64 = 0,
+}
+
+/// Live daemon counters, gauges, and latency histograms returned by `GET /api/metrics`.
+@derive(Eq, Show)
+pub struct MetricsInfo {
+    pub loaded: bool = false,
+    pub turns_total: u64 = 0,
+    pub fast_path_total: u64 = 0,
+    pub timers_fired_total: u64 = 0,
+    pub intercom_sent_total: u64 = 0,
+    pub terminals_online: i64 = 0,
+    pub llm_turn_ms: MetricsHistInfo = MetricsHistInfo {},
+    pub tts_turn_ms: MetricsHistInfo = MetricsHistInfo {},
+    pub turn_e2e_ms: MetricsHistInfo = MetricsHistInfo {},
+}
+
 /// Combined status snapshot for `lark status` and the interactive TUI.
 @derive(Eq, Show)
 pub struct StatusSummary {
@@ -915,19 +938,25 @@ pub fn LarkClient.list_memories(c: LarkClient, station: str) -> Vec<MemoryItem> 
     parse_memories(body.view_of())
 }
 
+/// Input payload for `LarkClient.put_memory`.
+@derive(Eq, Show)
+pub struct MemoryPutRequest {
+    pub scope: str,
+    pub key: str,
+    pub value: str,
+    pub op: str = "set",
+}
+
 /// Creates, updates, appends to, or removes an item from a note entry (`POST /api/memories`).
 pub fn LarkClient.put_memory(
     c: LarkClient,
-    scope: str,
-    key: str,
-    value: str,
-    op: str,
+    req: MemoryPutRequest,
 ) -> ActionAck needs { http.Client } fails { CliError } {
-    let resolved_op: str = if op.is_empty() { "set" } else { op.clone() }
+    let resolved_op: str = if req.op.is_empty() { "set" } else { req.op.clone() }
     let payload: str = std.json.encode(MemoryPutBody {
-        scope: scope.clone(),
-        key: key.clone(),
-        value: value.clone(),
+        scope: req.scope.clone(),
+        key: req.key.clone(),
+        value: req.value.clone(),
         op: resolved_op,
     })
     let body: Vec<u8> = c.request_bytes(http.Method.Post, "/api/memories", .Some(payload))?
@@ -982,6 +1011,44 @@ pub fn LarkClient.cancel_timer(c: LarkClient, id: str) -> ActionAck needs { http
     let path: str = "/api/timers/${percent_encode(id)}"
     let body: Vec<u8> = c.request_bytes(http.Method.Delete, path, .None)?
     parse_ack(body.view_of(), "Timer cancelled.")
+}
+
+priv fn parse_hist_cursor(root: std.json.Cursor, field: str) -> MetricsHistInfo {
+    let cur_opt: Option<std.json.Cursor> = try { root.get_field(field)? } catch { std.json.Bad { .. } => .None }
+    let .Some(cur) = cur_opt else { return MetricsHistInfo {} }
+    let cnt = cursor_field_i64(cur, "count", 0)
+    let avg = cursor_field_i64(cur, "avg_ms", 0)
+    let p50 = cursor_field_i64(cur, "p50_ms", 0)
+    let p95 = cursor_field_i64(cur, "p95_ms", 0)
+    MetricsHistInfo {
+        count: if cnt < 0 { 0u64 } else { cnt.to_u64() },
+        avg_ms: if avg < 0 { 0u64 } else { avg.to_u64() },
+        p50_ms: if p50 < 0 { 0u64 } else { p50.to_u64() },
+        p95_ms: if p95 < 0 { 0u64 } else { p95.to_u64() },
+    }
+}
+
+/// Fetches live `pkg/metrics` counters and latency histograms (`GET /api/metrics`).
+pub fn LarkClient.get_metrics(c: LarkClient) -> MetricsInfo needs { http.Client } fails { CliError } {
+    let body: Vec<u8> = c.request_bytes(http.Method.Get, "/api/metrics", .None)?
+    let view: [u8] = body.view_of()
+    if view.is_empty() { return MetricsInfo {} }
+    let root: std.json.Cursor = std.json.Cursor.new(view)
+    let turns = cursor_field_i64(root, "turns_total", 0)
+    let fast = cursor_field_i64(root, "fast_path_total", 0)
+    let timers = cursor_field_i64(root, "timers_fired_total", 0)
+    let intercoms = cursor_field_i64(root, "intercom_sent_total", 0)
+    MetricsInfo {
+        loaded: true,
+        turns_total: if turns < 0 { 0u64 } else { turns.to_u64() },
+        fast_path_total: if fast < 0 { 0u64 } else { fast.to_u64() },
+        timers_fired_total: if timers < 0 { 0u64 } else { timers.to_u64() },
+        intercom_sent_total: if intercoms < 0 { 0u64 } else { intercoms.to_u64() },
+        terminals_online: cursor_field_i64(root, "terminals_online", 0),
+        llm_turn_ms: parse_hist_cursor(root, "llm_turn_ms"),
+        tts_turn_ms: parse_hist_cursor(root, "tts_turn_ms"),
+        turn_e2e_ms: parse_hist_cursor(root, "turn_e2e_ms"),
+    }
 }
 
 /// Fetches a device's live `/status` JSON directly over HTTP (`http://<host>/status`) for OTA checks.

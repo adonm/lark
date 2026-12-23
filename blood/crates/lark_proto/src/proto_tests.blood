@@ -775,3 +775,45 @@ test "property: every message struct round-trips over random inputs" (seed: u64)
         assert decode_led(encode_led(led).view_of())? == led
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_decode_fixed_wire(
+    telemetry_wire: [u8],
+    sensors_wire: [u8],
+    tts_ack_wire: [u8],
+    rec_ctrl_wire: [u8],
+    tts_ctrl_wire: [u8],
+    led_wire: [u8],
+    tap_wire: [u8],
+    input_wire: [u8],
+) -> bool {
+    let t_ok = (try decode_telemetry(telemetry_wire)).is_ok()
+    let s_ok = (try decode_sensors(sensors_wire)).is_ok()
+    let a_ok = (try decode_tts_ack(tts_ack_wire)).is_ok()
+    let rc_ok = (try decode_rec_ctrl(rec_ctrl_wire)).is_ok()
+    let tc_ok = (try decode_tts_ctrl(tts_ctrl_wire)).is_ok()
+    let l_ok = (try decode_led(led_wire)).is_ok()
+    let p_ok = (try decode_tap(tap_wire)).is_ok()
+    let i_ok = (try decode_input(input_wire)).is_ok()
+    t_ok && s_ok && a_ok && rc_ok && tc_ok && l_ok && p_ok && i_ok
+}
+
+test "hot-path fixed-size wire decoders perform zero heap allocations" {
+    let tel = encode_telemetry(TelemetryMsg {
+        wifi_rssi: -52, battery_pct: 94, cpu_pct: 12,
+        flags: TELEMETRY_FLAG_CHARGING, free_heap: 256_000, uptime_s: 3600,
+    })
+    let sens = encode_sensors(SensorsMsg {
+        temp_c_x100: 2350, humidity_x100: 4820, battery_mv: 4120, flags: 0, reserved: 0,
+    })
+    let ack = encode_tts_ack(TtsAckMsg { aborted: false, audio_id: 99 })
+    let rc = encode_rec_ctrl(RecCtrlMsg { op: REC_OP_START, session: 7 })
+    let tc = encode_tts_ctrl(TtsCtrlMsg { op: TTS_OP_START, audio_id: 99 })
+    let led = encode_led(LedMsg { mode: LED_MODE_PULSE, r: 255, g: 90, b: 31, period_ms: 1400 })
+    let tap = encode_tap(TapMsg { x: 180, y: 180, rev_lo: 1 })
+    let inp = encode_input(InputMsg { kind: INPUT_KIND_MUTE_CHANGED, id: 0, value: 1 })
+    assert hot_path_decode_fixed_wire(
+        tel.view_of(), sens.view_of(), ack.view_of(), rc.view_of(),
+        tc.view_of(), led.view_of(), tap.view_of(), inp.view_of(),
+    )
+}

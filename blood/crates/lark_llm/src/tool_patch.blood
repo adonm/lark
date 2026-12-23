@@ -1,0 +1,358 @@
+/// Mutating `lark_patch` tool implementation (stations, household, memories, timers).
+namespace lark_llm
+
+// ---- Tool 2: patch (mutating) -----------------------------------------------
+
+priv const PATCH_KEYS: [str; 6] = ["station_id", "station", "household", "memory", "timer", "terminal"]
+priv const PATCH_STATION_KEYS: [str; 4] = ["name", "owner_name", "voice", "auto_listen"]
+priv const PATCH_HOUSEHOLD_KEYS: [str; 2] = ["voice", "weather_location"]
+priv const PATCH_MEM_KEYS: [str; 5] = ["op", "scope", "key", "value", "expected_version"]
+priv const PATCH_MEM_OPS: [str; 4] = ["set", "append", "remove", "delete"]
+priv const PATCH_TIMER_KEYS: [str; 11] = [
+    "op", "id", "all", "in_seconds", "at", "label", "say", "chime", "notes", "wake_agent", "recur",
+]
+priv const PATCH_TIMER_OPS: [str; 3] = ["set", "update", "cancel"]
+priv const PATCH_CHIMES: [str; 4] = ["tap", "think", "intercom", "celebrate"]
+priv const PATCH_RECURS: [str; 4] = ["", "daily", "weekdays", "weekends"]
+priv const PATCH_TERM_KEYS: [str; 2] = ["terminal_id", "volume"]
+
+priv fn parse_str_or_list(v: view std.json.Value, name: str) -> Vec<str> fails { LlmError } {
+    if v.as_str() is .Some(s) {
+        return [s]
+    }
+    if v.is_array() {
+        let n = v.len()
+        if n > 32u64 {
+            fail LlmError.ToolInput { msg: "${name} must contain at most 32 entries" }
+        }
+        let out: Vec<str> = []
+        for i in 0u64..n {
+            if v.at_view(i) is .Some(item) {
+                out.push(parse_str_val(item, name, 0u64, 512u64)?)
+            }
+        }
+        return out
+    }
+    fail LlmError.ToolInput { msg: "${name} must be a string or string array" }
+}
+
+priv fn run_patch_tool(
+    args_json: str,
+    ctx: ToolContext,
+    mut db: lark_db.LarkDb,
+    gate: SpeculationGate,
+    cancel: Option<std.tasks.CancelToken>,
+) -> ToolResult needs { ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
+    let obj = expect_json_object(args_json, "patch")?
+    check_only_keys(obj, PATCH_KEYS, "patch")?
+
+    let sid_opt = opt_str_field(obj, "station_id", "patch", 0u64, 64u64)?
+    let station_id = match sid_opt {
+        .Some(v) => std.text.lower(v),
+        .None => match ctx.station_id {
+            .Some(v) => std.text.lower(v),
+            .None => lark_db.HOUSEHOLD_SCOPE,
+        },
+    }
+
+    let has_station = obj.get_view("station").is_some()
+    let has_hh = obj.get_view("household").is_some()
+    let has_mem = obj.get_view("memory").is_some()
+    let has_timer = obj.get_view("timer").is_some()
+    let has_term = obj.get_view("terminal").is_some()
+    if !has_station && !has_hh && !has_mem && !has_timer && !has_term {
+        fail LlmError.ToolInput { msg: "patch needs one of station, household, memory, timer, or terminal" }
+    }
+
+    // Mutating barrier: park until speculation promotes, or fail SpeculationAborted.
+    gate.gate_mutating(ctx.session_id, cancel)?
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("station_id", station_id)
+
+    if obj.get_view("station") is .Some(sv) {
+        let st_obj = expect_json_object(sv.encode(), "patch.station")?
+        check_only_keys(st_obj, PATCH_STATION_KEYS, "patch.station")?
+
+        let existing = match (try db.get_station(station_id)) {
+            .Ok(v) => v,
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        }
+        if existing.is_none() {
+            fail LlmError.ToolInput { msg: "station ${station_id} not found" }
+        }
+
+        let name_opt = opt_str_field(st_obj, "name", "patch.station", 0u64, 80u64)?
+        let final_name: Option<str> = match name_opt {
+            .Some(s) => {
+                let t = s.trim()
+                if t.is_empty() { fail LlmError.ToolInput { msg: "station.name cannot be empty" } }
+                .Some(t)
+            }
+            .None => .None,
+        }
+        let owner_opt: Option<str> = match opt_str_field(st_obj, "owner_name", "patch.station", 0u64, 80u64)? {
+            .Some(s) => .Some(s.trim()),
+            .None => .None,
+        }
+        let voice_opt = opt_str_field(st_obj, "voice", "patch.station", 0u64, 64u64)?
+        if voice_opt is .Some(vid) {
+            if !vid.is_empty() && lark_dsp.voice_by_id(vid).is_none() {
+                fail LlmError.ToolInput { msg: "station.voice \"${vid}\" is not a valid voice" }
+            }
+        }
+        let auto_opt = opt_bool_field(st_obj, "auto_listen", "patch.station")?
+
+        let db_patch = lark_db.StationPatch {
+            name: final_name.clone(),
+            owner_name: owner_opt.clone(),
+            voice: voice_opt.clone(),
+            auto_listen: auto_opt,
+        }
+        let saved_opt = match (try db.patch_station(station_id, db_patch)) {
+            .Ok(v) => v,
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        }
+        let .Some(saved) = saved_opt else {
+            fail LlmError.ToolInput { msg: "station ${station_id} not found" }
+        }
+        w.field("station", saved)
+        ToolHost.on_station_updated(ctx.session_id, saved)
+        ToolHost.refresh_station(station_id)
+    }
+
+    if obj.get_view("household") is .Some(hv) {
+        let hh_obj = expect_json_object(hv.encode(), "patch.household")?
+        check_only_keys(hh_obj, PATCH_HOUSEHOLD_KEYS, "patch.household")?
+        let voice_opt = opt_str_field(hh_obj, "voice", "patch.household", 0u64, 64u64)?
+        if voice_opt is .Some(vid) {
+            if lark_dsp.voice_by_id(vid).is_none() {
+                fail LlmError.ToolInput { msg: "household.voice \"${vid}\" is not a valid voice" }
+            }
+        }
+        let wx_loc = opt_str_field(hh_obj, "weather_location", "patch.household", 0u64, 80u64)?
+        let saved = match (try db.patch_household_settings(lark_db.HouseholdPatch {
+            voice: voice_opt,
+            weather_location: wx_loc,
+        })) {
+            .Ok(v) => v,
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        }
+        w.field("household", saved)
+        ToolHost.on_household_updated(saved)
+    }
+
+    if obj.get_view("memory") is .Some(mv) {
+        let mem_obj = expect_json_object(mv.encode(), "patch.memory")?
+        check_only_keys(mem_obj, PATCH_MEM_KEYS, "patch.memory")?
+        let op = opt_str_field(mem_obj, "op", "patch.memory", 1u64, 16u64)? ?? "set"
+        check_one_of(op, PATCH_MEM_OPS, "patch.memory.op")?
+        let raw_scope = opt_str_field(mem_obj, "scope", "patch.memory", 0u64, 64u64)?
+        let scope = resolve_memory_scope(raw_scope, station_id)?
+        let .Some(raw_key) = opt_str_field(mem_obj, "key", "patch.memory", 1u64, 128u64)? else {
+            fail LlmError.ToolInput { msg: "memory.key is required" }
+        }
+        let key = raw_key.trim()
+        if key.is_empty() {
+            fail LlmError.ToolInput { msg: "memory.key cannot be empty" }
+        }
+        let expected_version = opt_int_field(mem_obj, "expected_version", "patch.memory", true, 0i64, false, 0i64)?
+        let caller_id = match ctx.station_id {
+            .Some(c) => std.text.lower(c),
+            .None => station_id.clone(),
+        }
+        let caller_st: Option<lark_db.Station> = match (try db.get_station(caller_id)) {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        let updated_by = match caller_st {
+            .Some(s) => {
+                let t = s.name.trim()
+                if t.is_empty() { caller_id.clone() } else { t }
+            }
+            .None => caller_id.clone(),
+        }
+        let now_ms = current_now_ms(ctx)
+
+        if op == "delete" {
+            match (try db.delete_memory(scope, key)) {
+                .Ok(_) => (),
+                .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+            }
+            w.key("memory")
+            w.begin_object()
+            w.field_str("scope", scope)
+            w.field_str("key", key)
+            w.field_bool("deleted", true)
+            w.end_object()
+        } else if op == "append" {
+            let .Some(val_v) = mem_obj.get_view("value") else {
+                fail LlmError.ToolInput { msg: "memory.value is required for append" }
+            }
+            let val_json = val_v.encode()
+            let saved = match (try db.append_memory(lark_db.MemoryAppend {
+                scope: scope.clone(),
+                key: key.clone(),
+                value_json: val_json,
+                expected_version,
+                updated_at: .Some(now_ms),
+                updated_by,
+                max_bytes: .Some(MAX_MEMORY_BYTES),
+            })) {
+                .Ok(r) => r,
+                .Err(lark_db.DbError.SizeExceeded { max_bytes }) => fail LlmError.ToolInput {
+                    msg: "memory.value exceeds ${max_bytes} bytes",
+                },
+                .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+            }
+            w.key("memory")
+            write_memory_row_json(mut w, saved)
+        } else if op == "remove" {
+            let .Some(val_v) = mem_obj.get_view("value") else {
+                fail LlmError.ToolInput { msg: "memory.value is required for remove" }
+            }
+            let val_json = val_v.encode()
+            let res = match (try db.remove_memory_item(lark_db.MemoryRemove {
+                scope: scope.clone(),
+                key: key.clone(),
+                value_json: val_json,
+                expected_version,
+                updated_at: .Some(now_ms),
+                updated_by,
+            })) {
+                .Ok(r) => r,
+                .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+            }
+            w.key("memory")
+            w.begin_object()
+            w.field_str("scope", scope)
+            w.field_str("key", key)
+            w.field_u64("removed", res.removed)
+            match res.row {
+                .Some(row) => {
+                    w.key("entry")
+                    write_memory_row_json(mut w, row)
+                }
+                .None => w.field_bool("deleted", true),
+            }
+            w.end_object()
+        } else {
+            let .Some(val_v) = mem_obj.get_view("value") else {
+                fail LlmError.ToolInput { msg: "memory.value is required for set" }
+            }
+            let val_json = val_v.encode()
+            if val_json.len() > MAX_MEMORY_BYTES {
+                fail LlmError.ToolInput { msg: "memory.value exceeds ${MAX_MEMORY_BYTES} bytes" }
+            }
+            let saved = match (try db.put_memory(lark_db.MemoryPut {
+                scope: scope.clone(),
+                key: key.clone(),
+                value_json: val_json,
+                expected_version,
+                updated_at: .Some(now_ms),
+                updated_by,
+            })) {
+                .Ok(r) => r,
+                .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+            }
+            w.key("memory")
+            write_memory_row_json(mut w, saved)
+        }
+        ToolHost.on_memory_change()
+    }
+
+    if obj.get_view("terminal") is .Some(tv) {
+        let term_obj = expect_json_object(tv.encode(), "patch.terminal")?
+        check_only_keys(term_obj, PATCH_TERM_KEYS, "patch.terminal")?
+        let .Some(vol) = opt_int_field(term_obj, "volume", "patch.terminal", true, 0i64, true, 100i64)? else {
+            fail LlmError.ToolInput { msg: "terminal.volume is required" }
+        }
+        let tid_opt: Option<str> = match opt_str_field(term_obj, "terminal_id", "patch.terminal", 0u64, 128u64)? {
+            .Some(t) => .Some(t),
+            .None => match ToolHost.terminal_for_station(station_id) {
+                .Some(t) => .Some(t),
+                .None => {
+                    let terms = match (try db.list_terminals()) {
+                        .Ok(list) => list,
+                        .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+                    }
+                    let found: Option<str> = .None
+                    for t in terms {
+                        if t.station_id is .Some(tsid) && std.text.lower(tsid) == station_id {
+                            found = .Some(t.id.clone())
+                            break
+                        }
+                    }
+                    found
+                }
+            },
+        }
+        let .Some(terminal_id) = tid_opt else {
+            fail LlmError.ToolInput { msg: "no terminal attached to this station" }
+        }
+        if !ToolHost.set_volume(terminal_id, vol) {
+            match (try db.set_terminal_volume(terminal_id, vol)) {
+                .Ok(_) => (),
+                .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+            }
+        }
+        w.key("terminal")
+        w.begin_object()
+        w.field_str("terminal_id", terminal_id)
+        w.field_i64("volume", vol)
+        w.end_object()
+    }
+
+    if obj.get_view("timer") is .Some(tmv) {
+        let timer_obj = expect_json_object(tmv.encode(), "patch.timer")?
+        check_only_keys(timer_obj, PATCH_TIMER_KEYS, "patch.timer")?
+        let op = opt_str_field(timer_obj, "op", "patch.timer", 1u64, 16u64)? ?? "set"
+        check_one_of(op, PATCH_TIMER_OPS, "patch.timer.op")?
+        let id_opt = opt_str_field(timer_obj, "id", "patch.timer", 0u64, 64u64)?
+        let all_opt = opt_bool_field(timer_obj, "all", "patch.timer")?
+        let in_s = opt_num_field(timer_obj, "in_seconds", "patch.timer", true, 1.0, true, 86400.0)?
+        let at_opt = opt_str_field(timer_obj, "at", "patch.timer", 0u64, 64u64)?
+        let label_opt = opt_str_field(timer_obj, "label", "patch.timer", 0u64, 60u64)?
+        let say_opt = opt_str_field(timer_obj, "say", "patch.timer", 0u64, 600u64)?
+        let chime_opt = opt_str_field(timer_obj, "chime", "patch.timer", 0u64, 32u64)?
+        if chime_opt is .Some(ch) {
+            check_one_of(ch, PATCH_CHIMES, "patch.timer.chime")?
+        }
+        let notes_opt: Option<Vec<str>> = match timer_obj.get_view("notes") {
+            .Some(nv) => .Some(parse_str_or_list(nv, "patch.timer.notes")?),
+            .None => .None,
+        }
+        let wake_opt = opt_bool_field(timer_obj, "wake_agent", "patch.timer")?
+        let recur_opt = opt_str_field(timer_obj, "recur", "patch.timer", 0u64, 32u64)?
+        if recur_opt is .Some(rc) {
+            check_one_of(rc, PATCH_RECURS, "patch.timer.recur")?
+        }
+        let edit = TimerEdit {
+            in_seconds: in_s,
+            at: at_opt,
+            label: label_opt,
+            say: say_opt,
+            chime: chime_opt,
+            notes: notes_opt,
+            wake_agent: wake_opt,
+            r#recur: recur_opt,
+        }
+        if op == "set" {
+            let res_json = ToolHost.timer_set(station_id, edit)?
+            write_raw_field(mut w, "timer", res_json)
+        } else if op == "update" {
+            let .Some(tid) = id_opt else {
+                fail LlmError.ToolInput { msg: "timer.id is required" }
+            }
+            let res_json = ToolHost.timer_update(tid, station_id, edit)?
+            write_raw_field(mut w, "timer", res_json)
+        } else {
+            let cancelled = ToolHost.timer_cancel(station_id, id_opt, all_opt ?? false)?
+            w.field("cancelled", cancelled)
+        }
+    }
+
+    w.end_object()
+    ToolResult { ok: true, json: w.finish() }
+}

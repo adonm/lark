@@ -113,7 +113,7 @@ priv fn build_test_router(data_dir: str) -> (lark_core.Router, str)
     (move router, tok)
 }
 
-test "common: constant-time token compare, query, cookie, percent codec, JSON CT, and byte-range" {
+test "common: constant-time token compare, query, cookie, percent codec, and JSON CT" {
     assert token_matches("secret-123", "secret-123")
     assert !token_matches("secret-124", "secret-123")
     assert !token_matches("", "")
@@ -123,9 +123,6 @@ test "common: constant-time token compare, query, cookie, percent codec, JSON CT
     assert percent_decode("hello%20world%2F1")? == "hello world/1"
     assert query_param("a=1&q=mars+rovers", "q") == .Some("mars rovers")
     assert parse_cookie_value("foo=bar; lark_remote=tok%2B123", REMOTE_COOKIE) == .Some("tok+123")
-    let r1 = parse_byte_range("bytes=0-15", 100u64)?
-    assert r1.start == 0u64 && r1.end == 15u64
-    assert (try parse_byte_range("bytes=100-110", 100u64)) is .Err(HttpError { status: 416u16, .. })
 }
 
 priv fn run_admin_and_remote_checks(port: u16, remote_tok: str) -> Option<str>
@@ -293,5 +290,70 @@ test "http: lock-free pkg/ratelimit AtomicLimiter returns 429 with Retry-After o
         assert res.0
         let (s1, s2, s3, has_retry_after) = res.1?
         assert s1 == 200u16 && s2 == 200u16 && s3 == 429u16 && has_retry_after
+    }
+}
+
+test "http: /api/metrics JSON + Prometheus export, /api/auth, and 401/415/404 contract errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("lark-http-metrics")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let (router, _tok) = build_test_router(tmp.path())?
+        let cfg = HttpConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            admin_token: "admin-secret",
+            data_dir: tmp.path().clone(),
+        }
+        let srv = HttpServer.start(cfg, move router)?
+        let port = srv.bound_port()
+        let handle = srv.handle()
+        defer HttpHandle.release(move handle)
+        let slot = srv.into_slot()
+        defer release_slot(move slot)
+
+        let res = scope {
+            let t_srv = fork { serve_slot(slot.share()) }
+            let ok_ready = handle.wait_ready(5_000_000_000u64)
+            let base = "http://127.0.0.1:${port}"
+            let hdr_auth = [("Authorization", "Bearer admin-secret")]
+            let check_res: Result<bool, HttpError> = try {
+                // 401 without token
+                let unauth = do_http(.Get, "${base}/api/metrics", [], .None)?
+                // 200 JSON metrics
+                let m_json = do_http(.Get, "${base}/api/metrics", hdr_auth, .None)?
+                // 200 Prometheus text exposition
+                let m_prom = do_http(.Get, "${base}/api/metrics?format=prometheus", hdr_auth, .None)?
+                // 200 /api/auth
+                let auth_r = do_http(.Get, "${base}/api/auth", hdr_auth, .None)?
+                // 415 wrong Content-Type on JSON mutation
+                let bad_ct = do_http(
+                    .Post,
+                    "${base}/api/memories",
+                    [("Authorization", "Bearer admin-secret"), ("Content-Type", "text/plain")],
+                    .Some("hello"),
+                )?
+                // 404 unknown route
+                let not_found = do_http(.Get, "${base}/api/nonexistent", hdr_auth, .None)?
+                let mj_body = std.text.from_utf8_lossy(m_json.body.view_of())
+                let mp_body = std.text.from_utf8_lossy(m_prom.body.view_of())
+                let au_body = std.text.from_utf8_lossy(auth_r.body.view_of())
+                unauth.status == 401u16
+                    && m_json.status == 200u16
+                    && mj_body.contains("\"turns_total\":")
+                    && mj_body.contains("\"llm_turn_ms\":")
+                    && m_prom.status == 200u16
+                    && mp_body.contains("# TYPE lark_turns_total counter")
+                    && auth_r.status == 200u16
+                    && au_body.contains("\"providers\":")
+                    && bad_ct.status == 415u16
+                    && not_found.status == 404u16
+            }
+            handle.shutdown()
+            std.tasks.Task.join_ok(move t_srv)
+            (ok_ready, check_res)
+        }
+        assert res.0
+        assert res.1?
     }
 }

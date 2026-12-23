@@ -983,24 +983,3 @@ pub fn TimerScheduler.tick_due(
     }
     fired_list
 }
-
-/// Returns the earliest `fire_at_ms` among all persisted timers, if any.
-pub fn TimerScheduler.next_deadline_ms(
-    _sched: TimerScheduler,
-    mut db: lark_db.LarkDb,
-) -> Option<i64> needs { std.sys.Fs } fails { TimerError } {
-    let rows = match (try db.list_timers(.None)) {
-        .Ok(r) => r,
-        .Err(e) => fail timer_db_err(e),
-    }
-    let best: Option<i64> = .None
-    for row in rows {
-        let t = row_to_timer(row)
-        match best {
-            .None => { best = .Some(t.fire_at_ms) }
-            .Some(cur) if t.fire_at_ms < cur => { best = .Some(t.fire_at_ms) }
-            _ => ()
-        }
-    }
-    best
-}

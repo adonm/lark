@@ -129,6 +129,15 @@ Lock {
       path: "pkg/lz4"
     }
     LockedDep {
+      name: "metrics"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:f5b39d776efc6bb06a7c556772285102980a565a2485afb053e42611acee49f6"
+      path: "pkg/metrics"
+    }
+    LockedDep {
       name: "proto"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

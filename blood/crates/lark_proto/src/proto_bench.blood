@@ -1,0 +1,28 @@
+/// Benchmarks for `lark_proto` wire v2 encoding and incremental TCP envelope decoding.
+namespace lark_proto
+
+/// Benchmarks encoding and decoding a fixed-size telemetry envelope.
+pub fn bench_proto_telemetry_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let msg = TelemetryMsg {
+        wifi_rssi: -52,
+        battery_pct: 94,
+        cpu_pct: 12,
+        flags: TELEMETRY_FLAG_CHARGING,
+        free_heap: 256_000,
+        uptime_s: 3600,
+    }
+    let wire = encode_telemetry(msg)
+    let env = (try encode_envelope(MSG_TELEMETRY, 1u16, wire.view_of())).ok() ?? []
+    let dec = EnvelopeDecoder.new()
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try dec.push(env.view_of())) is .Ok(frames) {
+            for f in frames {
+                if (try decode_telemetry(f.payload.view_of())) is .Ok(t) {
+                    acc = acc.wrapping_add(t.free_heap.to_u64())
+                }
+            }
+        }
+    }
+    acc
+}

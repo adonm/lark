@@ -10,9 +10,6 @@ pub const DEFAULT_BRIGHTNESS: u8 = 85u8
 /// HTTP path prefix for the scoped mobile remote web UI.
 pub const REMOTE_PATH: str = "/remote"
 
-/// Cookie name used by the remote web UI after token bootstrap.
-pub const REMOTE_COOKIE: str = "lark_remote"
-
 /// Unified error type surfaced by `lark_core` subsystems with HTTP status mapping.
 @derive(std.Eq, std.Show)
 pub enum CoreError {
@@ -235,10 +232,6 @@ priv fn truncate_chars(s: str, max_chars: u64) -> str {
 
 priv fn short_text(raw: str, max_chars: u64) -> str {
     truncate_chars(collapse_ws_trim(raw), max_chars)
-}
-
-priv fn is_ascii_hex_lower(b: u8) -> bool {
-    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
 }
 
 priv fn format_f64_tenths(v: f64) -> str {

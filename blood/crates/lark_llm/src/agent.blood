@@ -163,17 +163,6 @@ pub fn parse_agent_markdown(markdown: str) -> AgentDefinition fails { LlmError }
     AgentDefinition { description, mode, system: body, permissions }
 }
 
-/// Reads and parses an agent Markdown definition from `path`.
-pub fn read_agent_definition(path: str) -> AgentDefinition needs { std.sys.Fs } fails { LlmError } {
-    let raw = try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { .. } => fail LlmError.InvalidAgentMarkdown { msg: "agent definition missing: ${path}" },
-        std.Malformed { .. } => fail LlmError.InvalidAgentMarkdown { msg: "agent definition is not valid UTF-8: ${path}" },
-    }
-    parse_agent_markdown(raw)?
-}
-
 /// Strips every `\n?[state:...]` footer from a historical user turn.
 /// Matches `STATE_PATTERN = /\n?\[state:[^\]]*\]/g` in `brain/src/oc_plugins.ts`.
 pub fn strip_state(text: str) -> str {
@@ -212,15 +201,25 @@ pub fn strip_state(text: str) -> str {
     out.to_str() ?? ""
 }
 
+/// Active station/household context injected into the system prompt for a turn.
+@derive(std.Eq, std.Show)
+pub struct StationPromptContext {
+    pub station_name: str = "Household",
+    pub owner_name: str = "",
+    pub voice: str = "",
+    pub weather_location: str = "",
+}
+
 /// Builds the full system prompt for a household station turn by appending live
 /// station/household context (room name, optional primary user, voice, weather city) to `base_system`.
 pub fn build_station_system_prompt(
     base_system: str,
-    station_name: str,
-    owner_name: str,
-    household_voice: str,
-    weather_location: str,
+    context: StationPromptContext,
 ) -> str {
+    let station_name = context.station_name
+    let owner_name = context.owner_name
+    let household_voice = context.voice
+    let weather_location = context.weather_location
     let out = std.bytes.Bytes.with_capacity(
         base_system.len() + station_name.len() + owner_name.len() + household_voice.len() + weather_location.len() + 160u64,
     )

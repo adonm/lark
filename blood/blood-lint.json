@@ -1,5 +1,4 @@
 {
-  "allow": [
-    "swappable_str_params"
-  ]
+  "allow": [],
+  "lexicon": true
 }

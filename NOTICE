@@ -32,7 +32,7 @@ Fonts & Runtime:
 * Blood language and standard packages (`pkg/bsqlite`, `pkg/http`, `pkg/tls`,
   `pkg/ui`, `pkg/tui`, `pkg/image`, `pkg/lz4`, `pkg/jsonrpc`, `pkg/time`,
   `pkg/verify`, `pkg/proto`, `pkg/blas`, `pkg/cache`, `pkg/ratelimit`,
-  `pkg/schedule`, `pkg/config`, `pkg/log`, `pkg/xml`).
+  `pkg/schedule`, `pkg/metrics`, `pkg/config`, `pkg/log`, `pkg/xml`).
   https://github.com/anomalyco/blood
 * blood-woff (`adonm/blood-woff`) — pure-Blood WOFF 1.0 / WOFF 2.0 decoder.
   https://github.com/adonm/blood-woff

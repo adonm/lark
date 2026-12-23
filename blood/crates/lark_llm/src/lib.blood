@@ -201,9 +201,19 @@ priv fn build_system_for_station(
     match st_opt {
         .Some(s) => {
             let eff_voice = if s.voice.trim().is_empty() { hh.voice } else { s.voice }
-            build_station_system_prompt(base_system, s.name, s.owner_name, eff_voice, hh.weather_location)
+            build_station_system_prompt(base_system, StationPromptContext {
+                station_name: s.name,
+                owner_name: s.owner_name,
+                voice: eff_voice,
+                weather_location: hh.weather_location,
+            })
         }
-        .None => build_station_system_prompt(base_system, "Household", "", hh.voice, hh.weather_location),
+        .None => build_station_system_prompt(base_system, StationPromptContext {
+            station_name: "Household",
+            owner_name: "",
+            voice: hh.voice,
+            weather_location: hh.weather_location,
+        }),
     }
 }
 

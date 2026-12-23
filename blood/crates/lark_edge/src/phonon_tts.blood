@@ -296,9 +296,10 @@ pub fn PhononTtsClient.connect(base_url: str, lang: str) -> PhononTtsClient {
 
 /// Spawns `ptts-openai-server` on an ephemeral loopback port and probes `/health` (or `/v1/models`)
 /// until ready. When `cfg.base_url` is non-empty, connects directly without spawning.
-pub fn PhononTtsClient.spawn(cfg: PhononTtsConfig) -> PhononTtsClient
+pub fn PhononTtsClient.spawn(config: PhononTtsConfig) -> PhononTtsClient
     needs { std.sys.Process, std.sys.Net, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs }
     fails { EdgeError } {
+    let cfg = config.clone()
     let lang = if cfg.lang.trim().is_empty() { DEFAULT_PHONON_TTS_LANG } else { cfg.lang.trim() }
     let req_timeout = if cfg.request_timeout_ms == 0 { PHONON_DEFAULT_REQUEST_MS } else { cfg.request_timeout_ms }
 

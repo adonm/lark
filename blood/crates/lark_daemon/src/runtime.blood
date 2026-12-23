@@ -293,9 +293,10 @@ pub linear struct Daemon {
 
 /// Initializes all Lark subsystems (SQLite DB, Brain, Edge TCP v2 listener,
 /// Router, and HTTP/SSE listener) and returns a bound `Daemon` ready to run.
-pub fn start_daemon(cfg: RuntimeConfig) -> Daemon
-    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process }
+pub fn start_daemon(config: RuntimeConfig) -> Daemon
+    needs { std.Log, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process }
     fails { DaemonError } {
+    let cfg = config.clone()
     if !cfg.data_dir.trim().is_empty() {
         if (try std.sys.Fs.make_dir_all(cfg.data_dir)) is .Err(std.sys.IoError { kind, .. }) {
             fail DaemonError.Io { msg: "create data dir ${cfg.data_dir}: ${kind.message()}" }
@@ -352,6 +353,14 @@ pub fn start_daemon(cfg: RuntimeConfig) -> Daemon
         .Some(edge.share()),
         .Some(move brain),
     )
+    match (try router.restore_timers()) {
+        .Ok(active_timers) => {
+            if active_timers > 0u64 {
+                log_daemon("restored ${active_timers} active timer(s)")
+            }
+        }
+        .Err(e) => log_daemon("timer restore warning: ${e.msg}"),
+    }
 
     let initial_model_state = if cfg.skip_speech { "disabled" } else { "loading" }
     router.set_model_status("stt", initial_model_state)
@@ -827,7 +836,7 @@ priv fn run_speech_warmup(
 priv fn run_timer_tick_loop(
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
     let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
     release_router_slot(move router_slot)
     defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
@@ -837,14 +846,21 @@ priv fn run_timer_tick_loop(
     }
     defer lark_core.Router.release(move router)
 
-    while !flags_stopping(flags) {
-        if wait_stop_slice(flags, TIMER_TICK_NS) {
-            break
+    provide { lark_core.RouterToolHost(router.share()) } {
+        while !flags_stopping(flags) {
+            if wait_stop_slice(flags, TIMER_TICK_NS) {
+                break
+            }
+            if flags_stopping(flags) {
+                break
+            }
+            let fired = router.tick_clock_and_timers(true)
+            for t in fired {
+                if t.wake_agent && !flags_stopping(flags) {
+                    let _ = router.wake_timer(t)
+                }
+            }
         }
-        if flags_stopping(flags) {
-            break
-        }
-        router.tick_clock_and_timers(true)
     }
 }
 

@@ -1,0 +1,307 @@
+/// Security headers and CSRF-protected `POST /remote/action` PRG form handler.
+namespace lark_http
+
+// ---- Security headers & POST /remote/action CSRF-protected handler ----------
+
+/// Returns the shared hardening headers for `/remote` HTML responses.
+pub fn remote_html_headers(extra: Vec<HttpHeader> = []) -> Vec<HttpHeader> {
+    let hdrs: Vec<HttpHeader> = [
+        HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
+        HttpHeader { name: "X-Frame-Options", value: "DENY" },
+        HttpHeader { name: "Referrer-Policy", value: "no-referrer" },
+        HttpHeader { name: "Cross-Origin-Opener-Policy", value: "same-origin-allow-popups" },
+        HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
+        HttpHeader { name: "Permissions-Policy", value: "camera=(), geolocation=(), microphone=()" },
+    ]
+    for h in extra {
+        hdrs.push(h.clone())
+    }
+    hdrs
+}
+
+priv fn form_field(pairs: [(str, str)], name: str) -> str {
+    for i in 0u64..pairs.len() {
+        let (k, v) = pairs[i]
+        if k == name { return v.clone() }
+    }
+    ""
+}
+
+priv fn is_form_urlencoded(raw: str) -> bool {
+    let base = match (try std.text.split_once(raw, ";")) {
+        .Ok(p) => p.before,
+        .Err(_) => raw.clone(),
+    }
+    std.text.ascii_lower_str(base.trim()) == "application/x-www-form-urlencoded"
+}
+
+priv fn prg_redirect(tab: str, tone: str, msg: str) -> HttpResponse {
+    let safe_tab = if tab == "notes" || tab == "memories" {
+        "notes"
+    } else if tab == "history" || tab == "settings" {
+        tab
+    } else {
+        "status"
+    }
+    let loc = "${REMOTE_PATH}?tab=${safe_tab}&flash=${tone}&msg=${percent_encode(msg)}"
+    HttpResponse.empty(303u16, [
+        HttpHeader { name: "Location", value: loc },
+        HttpHeader { name: "Referrer-Policy", value: "no-referrer" },
+        HttpHeader { name: "Vary", value: "Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site" },
+    ])
+}
+
+/// Handles `POST /remote/action` server-rendered HTML form submissions with strict
+/// Fetch Metadata (`Sec-Fetch-Site`) + hidden `csrf_token` + cookie binding checks.
+pub fn handle_remote_form_action(
+    router: lark_core.Router,
+    req: HttpRequest,
+) -> HttpResponse
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
+    fails { HttpError } {
+    if req.header("sec-fetch-site") is .Some(site_raw) {
+        let site = std.text.ascii_lower_str(site_raw.trim())
+        if !site.is_empty() && site != "same-origin" && site != "none" {
+            fail http_error(403u16, "Cross-site form submission rejected")
+        }
+    }
+    if req.method != "POST" {
+        fail http_error(405u16, "Method not allowed")
+    }
+    let ct = req.header("content-type") ?? ""
+    if !is_form_urlencoded(ct) {
+        fail http_error(415u16, "Unsupported media type; expected application/x-www-form-urlencoded")
+    }
+    if req.body.len() > FORM_BODY_LIMIT {
+        fail http_error(413u16, "Request body is too large")
+    }
+    let body_str = match (try std.text.from_utf8_slice(req.body.view_of())) {
+        .Ok(s) => s,
+        .Err(_) => fail http_error(400u16, "Invalid UTF-8 form body"),
+    }
+    let fields = parse_query_params(body_str)
+
+    let csrf_tok = form_field(fields.view_of(), "csrf_token")
+    if csrf_tok.is_empty() {
+        fail http_error(401u16, "Unauthorized")
+    }
+    if req.cookie(REMOTE_COOKIE) is .Some(cookie_tok) && !cookie_tok.is_empty() {
+        if !token_matches(csrf_tok, cookie_tok) {
+            fail http_error(401u16, "Unauthorized")
+        }
+    }
+    let .Some(scope) = router.remote_verify_token(csrf_tok) else {
+        fail http_error(401u16, "Unauthorized")
+    }
+    let action = form_field(fields.view_of(), "action")
+    let tab = form_field(fields.view_of(), "tab")
+
+    if action == "intercom" {
+        let text = form_field(fields.view_of(), "text").trim()
+        if text.is_empty() { return prg_redirect(tab, "error", "Enter a message to send.") }
+        let to_raw = form_field(fields.view_of(), "to").trim()
+        let to = if to_raw.is_empty() { "all" } else { to_raw }
+        let from_lbl = if scope.contact_name.trim().is_empty() { "Remote" } else { scope.contact_name.trim() }
+        let res = router.deliver_intercom(lark_core.IntercomRequest {
+            from_label: from_lbl,
+            from_station_id: .None,
+            target: to.clone(),
+            message: text,
+        })
+        if !res.matched { return prg_redirect(tab, "error", "Target station not found.") }
+        if res.count == 0u64 {
+            let err_msg = if std.text.ascii_lower_str(to) == "all" {
+                "No stations are online."
+            } else {
+                "${res.target_label} is offline."
+            }
+            return prg_redirect(tab, "error", err_msg)
+        }
+        let ok_msg = if std.text.ascii_lower_str(to) == "all" {
+            let plural = if res.count == 1u64 { "room" } else { "rooms" }
+            "Announced to ${res.count} ${plural}."
+        } else {
+            "Sent to ${res.target_label}."
+        }
+        return prg_redirect(tab, "ok", ok_msg)
+    }
+
+    if action == "volume" {
+        let terminal = form_field(fields.view_of(), "terminal").trim()
+        if terminal.is_empty() { return prg_redirect(tab, "error", "Missing terminal ID.") }
+        let vol_raw = form_field(fields.view_of(), "volume").trim()
+        let vol_opt: Option<i64> = try {
+            .Some(std.num.parse_i64(vol_raw)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let .Some(vol) = vol_opt else { return prg_redirect(tab, "error", "Invalid volume value.") }
+        router.set_volume(terminal, vol)
+        return prg_redirect(tab, "ok", "Volume updated.")
+    }
+
+    if action == "station_save" {
+        let sid_raw = form_field(fields.view_of(), "station_id").trim()
+        let sid = match (try validate_station_id(sid_raw)) {
+            .Ok(v) => v,
+            .Err(_) => return prg_redirect(tab, "error", "Invalid station ID."),
+        }
+        let name = form_field(fields.view_of(), "name").trim()
+        let owner_name = form_field(fields.view_of(), "owner_name").trim()
+        let auto_listen = form_field(fields.view_of(), "auto_listen") == "true"
+        let patch = lark_db.StationPatch {
+            name: if name.is_empty() { .None } else { .Some(name) },
+            owner_name: .Some(owner_name),
+            auto_listen: .Some(auto_listen),
+        }
+        match (try router.patch_station(sid, patch)) {
+            .Ok(.Some(_)) => return prg_redirect(tab, "ok", "Station saved."),
+            .Ok(.None) => return prg_redirect(tab, "error", "Station not found."),
+            .Err(e) => return prg_redirect(tab, "error", map_db_error(e).message),
+        }
+    }
+
+    if action == "household_save" {
+        let voice = form_field(fields.view_of(), "voice").trim()
+        let loc = form_field(fields.view_of(), "weather_location").trim()
+        if !voice.is_empty() {
+            if (try router.set_household_voice(voice)) is .Err(e) {
+                return prg_redirect("settings", "error", map_core_error(e).message)
+            }
+        }
+        if !loc.is_empty() {
+            let eff_loc = loc.clone()
+            let eff_lat: Option<str> = .None
+            let eff_lon: Option<str> = .None
+            if lark_core.geocode_weather_location(loc) is .Some((gn, glat, glon)) {
+                if !gn.is_empty() { eff_loc = gn }
+                eff_lat = .Some(glat)
+                eff_lon = .Some(glon)
+            }
+            match (try router.patch_household_settings(lark_db.HouseholdPatch {
+                weather_location: .Some(eff_loc),
+                weather_lat: eff_lat,
+                weather_lon: eff_lon,
+            })) {
+                .Ok(hh) => {
+                    if lark_core.fetch_open_meteo_current(hh.weather_location, hh.weather_lat, hh.weather_lon) is .Some(wx) {
+                        router.set_weather(.Some(wx))
+                    }
+                }
+                .Err(e) => return prg_redirect("settings", "error", map_db_error(e).message),
+            }
+        }
+        return prg_redirect("settings", "ok", "Household settings updated.")
+    }
+
+    if action == "timer_add" {
+        let mins_raw = form_field(fields.view_of(), "minutes").trim()
+        let mins_opt: Option<f64> = try {
+            .Some(std.num.parse_f64(mins_raw)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let .Some(mins) = mins_opt else { return prg_redirect(tab, "error", "Enter a positive number of minutes.") }
+        if mins <= 0.0 || mins > 1440.0 {
+            return prg_redirect(tab, "error", "Minutes must be between 1 and 1440.")
+        }
+        let label_raw = form_field(fields.view_of(), "label").trim()
+        let edit = lark_core.TimerEdit {
+            in_seconds: .Some(mins * 60.0),
+            label: if label_raw.is_empty() { .None } else { .Some(label_raw) },
+        }
+        match (try router.timer_set(lark_core.SetTimerInput { station_id: lark_db.HOUSEHOLD_SCOPE, edit })) {
+            .Ok(_) => return prg_redirect(tab, "ok", "Timer set."),
+            .Err(e) => return prg_redirect(tab, "error", e.msg),
+        }
+    }
+
+    if action == "timer_cancel" {
+        let tid = form_field(fields.view_of(), "timer_id").trim()
+        if tid.is_empty() { return prg_redirect(tab, "error", "Missing timer ID.") }
+        match (try router.timer_cancel(lark_db.HOUSEHOLD_SCOPE, .Some(tid), false)) {
+            .Ok(_) => return prg_redirect(tab, "ok", "Timer cancelled."),
+            .Err(e) => return prg_redirect(tab, "error", e.msg),
+        }
+    }
+
+    if action == "memory_save" {
+        let key = form_field(fields.view_of(), "key").trim()
+        let val_raw = form_field(fields.view_of(), "value").trim()
+        if key.is_empty() || val_raw.is_empty() {
+            return prg_redirect("notes", "error", "Enter both a key and a value.")
+        }
+        let val_json = parse_memory_form_value(val_raw)
+        if val_json.len() > MEMORY_MAX_BYTES {
+            return prg_redirect("notes", "error", "Note value is too large.")
+        }
+        let updated_by = if scope.contact_name.trim().is_empty() {
+            scope.contact.clone()
+        } else {
+            scope.contact_name.trim()
+        }
+        match (try router.put_memory(lark_db.MemoryPut {
+            scope: "shared",
+            key,
+            value_json: val_json,
+            expected_version: .None,
+            updated_by,
+        })) {
+            .Ok(_) => return prg_redirect("notes", "ok", "Note saved."),
+            .Err(e) => return prg_redirect("notes", "error", map_db_error(e).message),
+        }
+    }
+
+    if action == "memory_delete" {
+        let raw_scope = form_field(fields.view_of(), "scope").trim()
+        let key = form_field(fields.view_of(), "key").trim()
+        let resolved_scope = normalize_memory_scope(raw_scope, "")
+        if key.is_empty() { return prg_redirect("notes", "error", "Key is required.") }
+        match (try router.delete_memory(resolved_scope, key)) {
+            .Ok(_) => return prg_redirect("notes", "ok", "Note deleted."),
+            .Err(e) => return prg_redirect("notes", "error", map_db_error(e).message),
+        }
+    }
+
+    if action == "models_save" {
+        let p = form_field(fields.view_of(), "primary").trim()
+        let fb = form_field(fields.view_of(), "fallback").trim()
+        let d = form_field(fields.view_of(), "deep").trim()
+        let patch = lark_llm.ModelPatch {
+            primary: if p.is_empty() { .None } else { .Some(p) },
+            fallback: if fb.is_empty() { .None } else { .Some(fb) },
+            deep: if d.is_empty() { .None } else { .Some(d) },
+            reset: false,
+        }
+        if patch.primary.is_none() && patch.fallback.is_none() && patch.deep.is_none() {
+            return prg_redirect("settings", "error", "Enter at least one model spec.")
+        }
+        match (try router.set_models(patch)) {
+            .Ok(_) => return prg_redirect("settings", "ok", "Models updated."),
+            .Err(e) => return prg_redirect("settings", "error", map_llm_error(e).message),
+        }
+    }
+
+    if action == "models_reset" {
+        match (try router.set_models(lark_llm.ModelPatch { reset: true })) {
+            .Ok(_) => return prg_redirect("settings", "ok", "Models reset to defaults."),
+            .Err(e) => return prg_redirect("settings", "error", map_llm_error(e).message),
+        }
+    }
+
+    if action == "revoke" {
+        let _ = match (try router.remote_revoke(scope.contact)) {
+            .Ok(n) => n,
+            .Err(e) => fail map_remote_error(e),
+        }
+        let html = render_revoked_page().into_str()
+        let hdrs = remote_html_headers([
+            HttpHeader { name: "Set-Cookie", value: remote_cookie_header(req, "", .Some(0u64)) },
+            HttpHeader { name: "Clear-Site-Data", value: "\"cookies\", \"storage\", \"cache\"" },
+        ])
+        return HttpResponse.bytes(200u16, "text/html; charset=utf-8", std.bytes.of_str(html), move hdrs)
+    }
+
+    fail http_error(400u16, "Unknown action")
+}

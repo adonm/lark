@@ -170,31 +170,6 @@ pub fn parse_route_output(raw: str) -> Option<ParsedRoute> {
     .None
 }
 
-/// Locates the `opentunnel` binary via `LARK_OPENTUNNEL_BIN`, `PATH`, or `~/.local/bin/opentunnel`.
-pub fn resolve_tunnel_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("LARK_OPENTUNNEL_BIN") is .Some(explicit) {
-        let trimmed = explicit.trim()
-        if !trimmed.is_empty() { return .Some(trimmed) }
-    }
-    let bin_name = "opentunnel"
-    if std.sys.Env.var("PATH") is .Some(path_env) {
-        for dir in path_env.split(":") {
-            if dir.is_empty() { continue }
-            let cand = std.path.join(dir, bin_name)
-            if (try std.sys.Fs.exists(cand)) is .Ok(true) {
-                return .Some(cand)
-            }
-        }
-    }
-    if std.sys.Env.var("HOME") is .Some(home) {
-        let local = std.path.join(std.path.join(std.path.join(home, ".local"), "bin"), bin_name)
-        if (try std.sys.Fs.exists(local)) is .Ok(true) {
-            return .Some(local)
-        }
-    }
-    .None
-}
-
 /// Executes `opentunnel` with `args` using `std.sys.Process.run_status`.
 pub fn run_opentunnel(
     bin: str,

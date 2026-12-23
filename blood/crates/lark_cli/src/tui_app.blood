@@ -64,6 +64,7 @@ pub struct TuiState {
     pub health: HealthInfo,
     pub household: HouseholdInfo,
     pub models: ModelsInfo,
+    pub metrics: MetricsInfo,
     pub stations: Vec<StationInfo>,
     pub terminals: Vec<TerminalInfo>,
     pub memories: Vec<MemoryItem>,
@@ -97,6 +98,7 @@ pub fn TuiState.new(server_url: str) -> TuiState {
         health: HealthInfo {},
         household: HouseholdInfo {},
         models: ModelsInfo {},
+        metrics: MetricsInfo {},
         stations: [],
         terminals: [],
         memories: [],
@@ -752,6 +754,22 @@ priv fn render_timers_tab(state: TuiState, mut v: tui.View<TuiMsg>) {
                 }
             }
         }
+        tui.kit.card(mut v, "metrics_card", width: .Fill, gap: 0) { v =>
+            v.text("Live Telemetry (pkg/metrics)", foreground: th.title.foreground, bold: true)
+            if !state.metrics.loaded {
+                v.text("  (awaiting /api/metrics)", foreground: th.faint.foreground)
+            } else {
+                let m = state.metrics
+                v.text_untrusted(
+                    "  turns=${m.turns_total}  fast=${m.fast_path_total}  timers=${m.timers_fired_total}  intercom=${m.intercom_sent_total}  online=${m.terminals_online}",
+                    foreground: th.text.foreground,
+                )
+                v.text_untrusted(
+                    "  llm p50=${m.llm_turn_ms.p50_ms}ms p95=${m.llm_turn_ms.p95_ms}ms (n=${m.llm_turn_ms.count})  ·  tts p50=${m.tts_turn_ms.p50_ms}ms  ·  e2e p50=${m.turn_e2e_ms.p50_ms}ms",
+                    foreground: th.quiet.foreground,
+                )
+            }
+        }
         v.spacer(.Fill, .Fill)
     }
 }
@@ -835,6 +853,9 @@ pub fn tui_refresh_from_client(client: LarkClient, mut state: TuiState) needs { 
         if (try client.list_timers("")) is .Ok(tms) {
             state.apply_timers(move tms)
         }
+        if (try client.get_metrics()) is .Ok(met) {
+            state.metrics = met
+        }
         state.status_notice = "Synced with ${state.server_url}"
     } catch {
         err => {
@@ -883,7 +904,12 @@ pub fn tui_execute_command(client: LarkClient, mut state: TuiState, cmd: TuiComm
         },
         TuiCommand.PutMemory { scope, key, value, op } => {
             try {
-                let ack: ActionAck = client.put_memory(scope, key, value, op)?
+                let ack: ActionAck = client.put_memory(MemoryPutRequest {
+                    scope: scope.clone(),
+                    key: key.clone(),
+                    value: value.clone(),
+                    op: op.clone(),
+                })?
                 state.last_error = ""
                 state.status_notice = ack.message
                 let sel: str = state.selected_station_id()

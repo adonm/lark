@@ -985,7 +985,7 @@ test "pure-Blood Departure Mono WOFF2 + fibrin shaping renders crisp grid-locked
         let (reg_opt, bold_opt, desc) = discover_board_fonts("")
         assert desc.contains("DepartureMono-Regular.woff2")
         assert desc.contains("11px grid")
-        let fonts = make_font_set(reg_opt, bold_opt)
+        let fonts = new_font_set(reg_opt, bold_opt)
         assert fonts.has_ttf()
         if fonts.regular is .Some(rf) {
             assert rf.is_cff && rf.pixel_grid_px == 11u16
@@ -1289,4 +1289,167 @@ test "debug audio ring buffer: disabled by default, enforces TTL & byte cap, and
             assert decoded.sample_rate == lark_dsp.SAMPLE_RATE && decoded.channels == 1 && decoded.pcm.len() == expected_len
         }
     }
+}
+
+// ---- Zero-alloc hot-path budget & pkg/verify voice FSM model checker --------
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_audio_bars(pcm: [u8], mut out: [u8]) {
+    pcm16_audio_bars_into(pcm, mut out)
+}
+
+test "hot-path pcm16_audio_bars_into performs zero heap allocations" {
+    let pcm = make_sine_pcm16(lark_dsp.SAMPLE_RATE, 20, 440.0, 5000.0)
+    let bars: Vec<u8> = Vec.filled(lark_pixel.AUDIO_BAR_COUNT, 0u8)
+    hot_path_audio_bars(pcm.view_of(), mut bars.slice_mut(0u64, lark_pixel.AUDIO_BAR_COUNT))
+    assert bars[5u64] > 0u8 && bars[5u64] <= 100u8
+}
+
+@derive(Copy, Eq, Hash)
+priv enum VoiceCaptureMode {
+    None,
+    Tap,
+    FollowUp,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct EdgeVoiceState {
+    pub connected: bool,
+    pub capture: VoiceCaptureMode,
+    pub voiced: bool,
+    pub playback_active: bool,
+    pub await_ack: bool,
+}
+
+@derive(Copy, Eq)
+priv enum EdgeVoiceAction {
+    Connect,
+    Disconnect,
+    StartTapRec,
+    StartFollowUpRec,
+    MicSpeech,
+    MicEndpointCommit,
+    CancelRec,
+    StartPlayback,
+    PlaybackFinish,
+    PlaybackAck,
+    BargeInTap,
+}
+
+@derive(Copy)
+priv struct EdgeVoiceModel {}
+
+impl verify.Model<EdgeVoiceState, EdgeVoiceAction> for EdgeVoiceModel {
+    fn init(_m: EdgeVoiceModel, mut out: Vec<EdgeVoiceState>) {
+        out.push(EdgeVoiceState {
+            connected: false,
+            capture: .None,
+            voiced: false,
+            playback_active: false,
+            await_ack: false,
+        })
+    }
+
+    fn actions(_m: EdgeVoiceModel, s: EdgeVoiceState, mut out: Vec<EdgeVoiceAction>) {
+        if !s.connected {
+            out.push(.Connect)
+            return
+        }
+        out.push(.Disconnect)
+        if s.playback_active {
+            out.push(.PlaybackFinish)
+            out.push(.BargeInTap)
+        } else {
+            if s.await_ack {
+                out.push(.PlaybackAck)
+            }
+            match s.capture {
+                .None => {
+                    out.push(.StartTapRec)
+                    out.push(.StartFollowUpRec)
+                    out.push(.StartPlayback)
+                }
+                .Tap | .FollowUp => {
+                    out.push(.MicSpeech)
+                    out.push(.MicEndpointCommit)
+                    out.push(.CancelRec)
+                }
+            }
+        }
+    }
+
+    fn step(_m: EdgeVoiceModel, s: EdgeVoiceState, a: EdgeVoiceAction) -> Option<EdgeVoiceState> {
+        let next = s
+        match a {
+            .Connect => {
+                if s.connected { return .None }
+                next.connected = true
+            }
+            .Disconnect => {
+                if !s.connected { return .None }
+                next.connected = false
+                next.capture = .None
+                next.voiced = false
+                next.playback_active = false
+                next.await_ack = false
+            }
+            .StartTapRec => {
+                if !s.connected || s.playback_active || !(s.capture is .None) { return .None }
+                next.capture = .Tap
+                next.voiced = false
+            }
+            .StartFollowUpRec => {
+                if !s.connected || s.playback_active || !(s.capture is .None) { return .None }
+                next.capture = .FollowUp
+                next.voiced = false
+            }
+            .MicSpeech => {
+                if !s.connected || (s.capture is .None) { return .None }
+                next.voiced = true
+            }
+            .MicEndpointCommit | .CancelRec => {
+                if !s.connected || (s.capture is .None) { return .None }
+                next.capture = .None
+                next.voiced = false
+            }
+            .StartPlayback => {
+                if !s.connected || s.playback_active || !(s.capture is .None) { return .None }
+                next.playback_active = true
+                next.await_ack = true
+            }
+            .PlaybackFinish => {
+                if !s.connected || !s.playback_active { return .None }
+                next.playback_active = false
+            }
+            .PlaybackAck => {
+                if !s.connected || s.playback_active || !s.await_ack { return .None }
+                next.await_ack = false
+            }
+            .BargeInTap => {
+                if !s.connected || !s.playback_active { return .None }
+                next.playback_active = false
+                next.await_ack = false
+                next.capture = .Tap
+                next.voiced = false
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: EdgeVoiceModel, s: EdgeVoiceState, mut broken: Vec<verify.FailureId>) {
+        if !s.connected && (!(s.capture is .None) || s.voiced || s.playback_active || s.await_ack) {
+            broken.push(verify.FailureId.invariant("voice_fsm", .Custom("disconnected-clean")))
+        }
+        if s.playback_active && !(s.capture is .None) {
+            broken.push(verify.FailureId.invariant("voice_fsm", .Custom("no-capture-during-playback")))
+        }
+        if s.voiced && (s.capture is .None) {
+            broken.push(verify.FailureId.invariant("voice_fsm", .Custom("voiced-requires-capture")))
+        }
+    }
+}
+
+test "verify: exhaustive Edge voice capture, playback, barge-in, and disconnect FSM proof" {
+    let sp = verify.spec<EdgeVoiceModel, EdgeVoiceState, EdgeVoiceAction>(EdgeVoiceModel {})
+    let _space = sp.explore(verify.ExploreOptions { max_states: .Some(256u64), max_depth: .Some(16u64), deadlock: true })
 }

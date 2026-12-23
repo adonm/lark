@@ -1,0 +1,39 @@
+/// Benchmarks for `lark_pixel` 360x360 VoCat rendering, dirty-rect scanning, and LZ4 strip encoding.
+namespace lark_pixel
+
+/// Benchmarks rendering the VoCat 360x360 Home instrument screen and LZ4-encoding its full strip.
+pub fn bench_pixel_vocat_home_lz4(mut b: std.perf.Bencher) -> u64 {
+    let spec = vocat_spec()
+    let state = HomeState {
+        status: HomeStatus.Idle,
+        station_name: "Kitchen",
+        clock_text: "23:18",
+        date_text: "TUE 23 DEC",
+        weather_text: "25° CLEAR",
+        timer_text: "04:32 · PASTA",
+        show_intercom: true,
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let rendered = render_home(spec, state)
+        let strips = encode_strips(rendered.fb, 1u16, 0u32)
+        if !strips.is_empty() {
+            acc = acc.wrapping_add(strips[0u64].data.len())
+        }
+    }
+    acc
+}
+
+/// Benchmarks full-frame 360x360 dirty-rectangle diff scan.
+pub fn bench_pixel_dirty_rect_360(mut b: std.perf.Bencher) -> u64 {
+    let prev = Framebuffer.filled(360u32, 360u32, COLOR_PANEL_BG)
+    let cur = Framebuffer.filled(360u32, 360u32, COLOR_PANEL_BG)
+    cur.fill_rect(120, 120, 80, 24, COLOR_WHITE)
+    let acc: u64 = 0u64
+    while b.step() {
+        if compute_dirty_rect(prev.pixels.view_of(), cur.pixels.view_of(), 360u32, 360u32) is .Some(r) {
+            acc = acc.wrapping_add(r.w.to_u64() * r.h.to_u64())
+        }
+    }
+    acc
+}

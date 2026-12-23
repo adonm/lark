@@ -1,0 +1,102 @@
+/// Provider-specific tool JSON schema emitters (OpenAI, Anthropic, Gemini).
+namespace lark_llm
+
+// ---- Tool JSON Schema emitters (OpenAI, Anthropic, Gemini) ------------------
+
+priv struct ToolSchemaSpec {
+    name: str,
+    description: str,
+    params_json: str,
+}
+
+priv const TOOL_SCHEMA_SPECS: [ToolSchemaSpec; 7] = [
+    ToolSchemaSpec {
+        name: "lark_state",
+        description: "Read station, household, terminal, message, shared memory, and timer state. Pass memory_query to search notes/lists.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"station_id\":{\"type\":\"string\",\"maxLength\":64},\"include\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"station\",\"stations\",\"household\",\"terminals\",\"messages\",\"memory\",\"timers\"]},\"maxItems\":7},\"messages_limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":30},\"messages_cursor\":{\"type\":\"object\",\"properties\":{\"before_ts\":{\"type\":\"integer\"},\"before_id\":{\"type\":\"string\",\"maxLength\":512}},\"required\":[\"before_ts\",\"before_id\"]},\"channel\":{\"type\":\"string\",\"maxLength\":64},\"sender\":{\"type\":\"string\",\"maxLength\":128},\"memory_query\":{\"type\":\"string\",\"maxLength\":200},\"memory_scope\":{\"type\":\"string\",\"enum\":[\"all\",\"shared\",\"station\"]}}}",
+    },
+    ToolSchemaSpec {
+        name: "lark_patch",
+        description: "Update a room station, household setting (voice/weather), terminal volume, shared memory note/list, or timer.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"station_id\":{\"type\":\"string\",\"maxLength\":64},\"station\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"maxLength\":80},\"owner_name\":{\"type\":\"string\",\"maxLength\":80},\"voice\":{\"type\":\"string\",\"maxLength\":64},\"auto_listen\":{\"type\":\"boolean\"}}},\"household\":{\"type\":\"object\",\"properties\":{\"voice\":{\"type\":\"string\",\"maxLength\":64},\"weather_location\":{\"type\":\"string\",\"maxLength\":80}}},\"memory\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"set\",\"append\",\"remove\",\"delete\"]},\"scope\":{\"type\":\"string\",\"maxLength\":64},\"key\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128},\"value\":{},\"expected_version\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"key\"]},\"timer\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"set\",\"update\",\"cancel\"]},\"id\":{\"type\":\"string\",\"maxLength\":64},\"all\":{\"type\":\"boolean\"},\"in_seconds\":{\"type\":\"number\",\"minimum\":1,\"maximum\":86400},\"at\":{\"type\":\"string\",\"maxLength\":64},\"label\":{\"type\":\"string\",\"maxLength\":60},\"say\":{\"type\":\"string\",\"maxLength\":600},\"chime\":{\"type\":\"string\",\"enum\":[\"tap\",\"think\",\"intercom\",\"celebrate\"]},\"notes\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"wake_agent\":{\"type\":\"boolean\"},\"recur\":{\"type\":\"string\",\"enum\":[\"\",\"daily\",\"weekdays\",\"weekends\"]}}},\"terminal\":{\"type\":\"object\",\"properties\":{\"terminal_id\":{\"type\":\"string\",\"maxLength\":128},\"volume\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100}},\"required\":[\"volume\"]}}}",
+    },
+    ToolSchemaSpec {
+        name: "lark_web",
+        description: "Fast online lookup: search current facts/news/prices (action=\"search\"), read concise Wikipedia summaries (action=\"wiki\"), or fetch clean text from a public URL (action=\"fetch\").",
+        params_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"search\",\"wiki\",\"fetch\"]},\"query\":{\"type\":\"string\",\"maxLength\":500},\"url\":{\"type\":\"string\",\"maxLength\":2000}},\"required\":[\"action\"]}",
+    },
+    ToolSchemaSpec {
+        name: "lark_emit",
+        description: "Announce a spoken line to a room station (by ID, name, or owner name) or all rooms.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\",\"maxLength\":128},\"say\":{\"type\":\"string\",\"maxLength\":1000}}}",
+    },
+    ToolSchemaSpec {
+        name: "lark_audio",
+        description: "Play a sample-exact metronome, a short hum/chime/pluck tune, or a procedural ambient soundscape (rain, pink, brown, ocean, campfire, lullaby), or stop current playback.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"metronome\",\"tune\",\"ambient\",\"stop\"]},\"bpm\":{\"type\":\"integer\",\"minimum\":30,\"maximum\":240},\"beats\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":12},\"duration_s\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":3600},\"kind\":{\"type\":\"string\",\"enum\":[\"rain\",\"pink\",\"brown\",\"ocean\",\"campfire\",\"lullaby\"]},\"sleep_dim\":{\"type\":\"boolean\"},\"style\":{\"type\":\"string\",\"enum\":[\"hum\",\"chime\",\"pluck\"]},\"tempo\":{\"type\":\"integer\",\"minimum\":40,\"maximum\":240},\"notes\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":{\"type\":\"object\",\"properties\":{\"note\":{\"type\":\"string\",\"maxLength\":8},\"beats\":{\"type\":\"number\",\"minimum\":0.25,\"maximum\":8}},\"required\":[\"note\",\"beats\"]}},\"title\":{\"type\":\"string\",\"maxLength\":80}},\"required\":[\"op\"]}",
+    },
+    ToolSchemaSpec {
+        name: "lark_display",
+        description: "Render a structured readout card on the station screen, set display brightness (0..100), or clear a custom card.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"card\",\"brightness\",\"clear\"]},\"heading\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":120},\"title\":{\"type\":\"string\",\"maxLength\":60},\"body\":{\"type\":\"string\",\"maxLength\":500},\"accent\":{\"type\":\"string\",\"enum\":[\"mint\",\"peach\",\"sky\",\"warn\",\"danger\"]},\"progress\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"level\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100},\"duration_s\":{\"type\":\"number\",\"minimum\":0,\"maximum\":300}},\"required\":[\"action\"]}",
+    },
+    ToolSchemaSpec {
+        name: "lark_led",
+        description: "Control the station hardware LED (off, on, blink_slow, blink_fast, pulse) with optional RGB color, period_ms, and auto-off duration_s.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"off\",\"on\",\"blink_slow\",\"blink_fast\",\"pulse\"]},\"r\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},\"g\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},\"b\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":255},\"period_ms\":{\"type\":\"integer\",\"minimum\":100,\"maximum\":10000},\"duration_s\":{\"type\":\"number\",\"minimum\":0,\"maximum\":300}},\"required\":[\"mode\"]}",
+    },
+]
+
+/// Emits the OpenAI Chat Completions `tools` JSON array.
+pub fn tool_schemas_openai_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for spec in TOOL_SCHEMA_SPECS {
+        w.begin_object()
+        w.field_str("type", "function")
+        w.key("function")
+        w.begin_object()
+        w.field_str("name", spec.name)
+        w.field_str("description", spec.description)
+        write_raw_field(mut w, "parameters", spec.params_json)
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Emits the Anthropic Messages `tools` JSON array.
+pub fn tool_schemas_anthropic_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for spec in TOOL_SCHEMA_SPECS {
+        w.begin_object()
+        w.field_str("name", spec.name)
+        w.field_str("description", spec.description)
+        write_raw_field(mut w, "input_schema", spec.params_json)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Emits the Gemini `tools` JSON array (`[{ functionDeclarations: [...] }]`).
+pub fn tool_schemas_gemini_json() -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.begin_object()
+    w.key("functionDeclarations")
+    w.begin_array()
+    for spec in TOOL_SCHEMA_SPECS {
+        w.begin_object()
+        w.field_str("name", spec.name)
+        w.field_str("description", spec.description)
+        write_raw_field(mut w, "parameters", spec.params_json)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.finish()
+}

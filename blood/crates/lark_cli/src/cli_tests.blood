@@ -626,7 +626,7 @@ priv fn run_loopback_client_checks(port: u16) -> Option<str>
             if !ask_r.ok || ask_r.reply != "42 is the answer." {
                 return .Some("unexpected ask result")
             }
-            let mem_ack: ActionAck = client.put_memory("shared", "groceries", "oats", "append")?
+            let mem_ack: ActionAck = client.put_memory(MemoryPutRequest { scope: "shared", key: "groceries", value: "oats", op: "append" })?
             if !mem_ack.ok {
                 return .Some("unexpected put_memory ack")
             }
@@ -781,7 +781,13 @@ test "render_systemd_unit escapes special characters and rewrites template place
         let larkd_bin = std.path.join(tmp.path(), "bin/larkd")
         let env_file = std.path.join(tmp.path(), "custom.env")
 
-        let rendered = render_systemd_unit(repo, data_home, larkd_bin, units_dir, env_file)?
+        let rendered = render_systemd_unit(SystemdUnitSpec {
+            repo: repo.clone(),
+            data_home: data_home.clone(),
+            larkd_bin: larkd_bin.clone(),
+            units_dir: units_dir.clone(),
+            env_file: env_file.clone(),
+        })?
         assert !rendered.contains("@REPO_DIR@") && !rendered.contains("@DATA_HOME@")
         assert !rendered.contains("@LARKD_BIN@") && !rendered.contains("@ENV_FILE@")
         assert rendered.contains("EnvironmentFile=${env_file}")
@@ -807,4 +813,26 @@ test "validate_svg_bytes enforces XML well-formedness, title/desc, and safety ru
 
     let with_ext_href = "<svg><title>T</title><desc>D</desc><a href=\"https://evil.example\"/></svg>"
     assert (try validate_svg_bytes("href.svg", std.bytes.of_str(with_ext_href).view_of())).is_err()
+}
+
+test "tui: Timers & Models tab renders live pkg/metrics latency card" {
+    let state = TuiState.new("http://127.0.0.1:8765")
+    state.active_tab = TuiTab.Timers
+    state.metrics = MetricsInfo {
+        loaded: true,
+        turns_total: 12u64,
+        fast_path_total: 5u64,
+        timers_fired_total: 3u64,
+        intercom_sent_total: 2u64,
+        terminals_online: 5i64,
+        llm_turn_ms: MetricsHistInfo { count: 7u64, avg_ms: 820u64, p50_ms: 750u64, p95_ms: 1400u64 },
+        tts_turn_ms: MetricsHistInfo { count: 7u64, avg_ms: 140u64, p50_ms: 120u64, p95_ms: 220u64 },
+        turn_e2e_ms: MetricsHistInfo { count: 7u64, avg_ms: 1050u64, p50_ms: 950u64, p95_ms: 1750u64 },
+    }
+    let app = tui.TestApp.new<TuiMsg>(120u16, 40u16)
+    let _ = app.draw { mut v => render_tui_view(mut state, mut v) }
+    let screen = app.text()
+    assert screen.contains("Live Telemetry (pkg/metrics)")
+    assert screen.contains("turns=12")
+    assert screen.contains("p50=750ms")
 }

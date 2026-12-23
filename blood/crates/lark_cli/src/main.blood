@@ -617,7 +617,12 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
             write_stdout(out)?
         },
         CliCommand.MemoryPut { scope, key, value, op } => {
-            let ack: ActionAck = client.put_memory(scope, key, value, op)?
+            let ack: ActionAck = client.put_memory(MemoryPutRequest {
+                scope: scope.clone(),
+                key: key.clone(),
+                value: value.clone(),
+                op: op.clone(),
+            })?
             write_stdout("${ack.message}\n")?
         },
         CliCommand.MemoryDelete { scope, key } => {
@@ -690,7 +695,13 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
             let _ = write_env_file(path)?
         },
         CliCommand.HostUnits { repo, data_home, larkd_bin, units_dir, env_file } => {
-            let _ = render_systemd_unit(repo, data_home, larkd_bin, units_dir, env_file)?
+            let _ = render_systemd_unit(SystemdUnitSpec {
+                repo: repo.clone(),
+                data_home: data_home.clone(),
+                larkd_bin: larkd_bin.clone(),
+                units_dir: units_dir.clone(),
+                env_file: env_file.clone(),
+            })?
         },
         CliCommand.CheckDiagrams { dir } => {
             let count: u64 = check_svg_diagrams(dir)?

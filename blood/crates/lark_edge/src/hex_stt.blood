@@ -417,9 +417,10 @@ pub fn HexSttClient.connect(endpoint: HexEndpoint) -> HexSttClient {
 
 /// Spawns `hex service --embedded`, parses its NDJSON ready handshake, and prepares the model.
 /// When `cfg.base_url` is non-empty, connects directly without spawning a child process.
-pub fn HexSttClient.spawn(cfg: HexSttConfig) -> HexSttClient
+pub fn HexSttClient.spawn(config: HexSttConfig) -> HexSttClient
     needs { std.sys.Process, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs }
     fails { EdgeError } {
+    let cfg = config.clone()
     let model = if cfg.model.trim().is_empty() { DEFAULT_HEX_STT_MODEL } else { cfg.model.trim() }
     let lang = if cfg.lang.trim().is_empty() { DEFAULT_HEX_STT_LANG } else { cfg.lang.trim() }
     let req_timeout = if cfg.request_timeout_ms == 0 { HEX_DEFAULT_REQUEST_MS } else { cfg.request_timeout_ms }

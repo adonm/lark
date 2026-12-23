@@ -1,0 +1,25 @@
+/// Benchmarks for `lark_dsp` PCM16 RMS, normalization, resampling, and speech sanitization.
+namespace lark_dsp
+
+/// Benchmarks 20 ms 16 kHz PCM16 RMS energy calculation.
+pub fn bench_dsp_rms_pcm16(mut b: std.perf.Bencher) -> u64 {
+    let pcm = Vec.filled(640u64, 0x20u8)
+    let acc: u64 = 0u64
+    while b.step() {
+        let r = rms_pcm16(pcm.view_of())
+        acc = acc.wrapping_add(r.to_u64())
+    }
+    acc
+}
+
+/// Benchmarks 24 kHz -> 16 kHz streaming PCM16 resampling (Phonon TTS hot path).
+pub fn bench_dsp_resample_24k_to_16k(mut b: std.perf.Bencher) -> u64 {
+    let chunk = Vec.filled(960u64, 0x18u8)
+    let resampler = Resampler.new(24_000u32, 16_000u32)
+    let acc: u64 = 0u64
+    while b.step() {
+        let out = resampler.push(chunk.view_of())
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}

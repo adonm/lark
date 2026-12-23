@@ -419,3 +419,21 @@ test "pure-Blood SileroEngine and SmartTurnEngine native integration & golden pa
         }
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_onnx_vad_step(mut vad: SileroVadState, pcm: [u8]) -> bool {
+    let s0 = read_i16_le(pcm, 0u64)
+    let mel = hz_to_mel_slaney(440.0)
+    let hz = mel_to_hz_slaney(mel)
+    let v1 = vad.step_prob(0.85)
+    let v2 = vad.step_prob(0.85)
+    let v3 = vad.step_prob(0.85)
+    let v4 = vad.step_prob(0.85)
+    s0 == 0i16 && hz > 439.9 && hz < 440.1 && !v1 && !v2 && !v3 && v4
+}
+
+test "hot-path Silero VAD step_prob, PCM decode, and Slaney mel math perform zero heap allocations" {
+    let vad = SileroVadState.new()
+    let pcm = make_silence_pcm16(16u64)
+    assert hot_path_onnx_vad_step(mut vad, pcm.view_of())
+}

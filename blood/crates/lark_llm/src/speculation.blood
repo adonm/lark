@@ -53,10 +53,6 @@ priv fn spec_slot_status(slot: std.sync.Shared<SpecSlot>) -> u32 {
     std.sync.Shared.with<SpecSlot, u32>(slot) { s => s.status.load(std.sync.Ordering.Acquire) }
 }
 
-priv fn spec_slot_notify(slot: std.sync.Shared<SpecSlot>) {
-    std.sync.Shared.with<SpecSlot, ()>(slot) { s => s.flag.notify_all() }
-}
-
 priv fn spec_slot_transition(slot: std.sync.Shared<SpecSlot>, next_state: u32) {
     std.sync.Shared.with<SpecSlot, ()>(slot) { s =>
         let _ = s.status.compare_exchange(SPEC_PENDING, next_state, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
@@ -66,10 +62,6 @@ priv fn spec_slot_transition(slot: std.sync.Shared<SpecSlot>, next_state: u32) {
 
 priv fn spec_slot_wait(slot: std.sync.Shared<SpecSlot>, timeout_ns: Option<u64>) -> bool {
     std.sync.Shared.with<SpecSlot, bool>(slot) { s => s.flag.wait_cancel(timeout_ns) }
-}
-
-priv fn spec_slot_wait_timeout(slot: std.sync.Shared<SpecSlot>, timeout_ns: u64) -> bool {
-    std.sync.Shared.with<SpecSlot, bool>(slot) { s => s.flag.wait_timeout(timeout_ns) }
 }
 
 priv fn spec_slot_id(slot: std.sync.Shared<SpecSlot>) -> u64 {
@@ -327,23 +319,5 @@ pub fn SpeculationGate.gate_mutating(
         } else {
             let _ = spec_slot_wait(slot, .None)
         }
-    }
-}
-
-/// Blocking variant of `gate_mutating` for callers without `std.tasks.Tasks`.
-pub fn SpeculationGate.gate_mutating_blocking(gate: SpeculationGate, session_id: str) fails { LlmError } {
-    let slot_opt = spec_lookup_slot(gate, session_id)
-    let .Some(slot) = move slot_opt else { return }
-    defer std.sync.Shared.release(move slot)
-
-    let token_id = spec_slot_id(slot)
-    loop {
-        let status = spec_slot_status(slot)
-        if status == SPEC_PROMOTED { return }
-        if status == SPEC_ABORTED {
-            let msg = spec_lookup_reason(gate, token_id)
-            fail LlmError.SpeculationAborted { msg }
-        }
-        let _ = spec_slot_wait_timeout(slot, 60_000_000_000u64)
     }
 }

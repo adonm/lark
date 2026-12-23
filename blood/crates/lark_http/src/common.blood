@@ -18,9 +18,6 @@ pub const JSON_BODY_LIMIT: u64 = 1_048_576u64
 /// Maximum UTF-8 encoded JSON byte size for a single memory entry (16 KiB).
 pub const MEMORY_MAX_BYTES: u64 = 16_384u64
 
-/// Default Phonon TTS voice name when neither station nor household specifies one.
-pub const DEFAULT_VOICE_NAME: str = "juniper"
-
 /// Configuration for `HttpServer` and route handlers.
 @derive(std.Eq, std.Show)
 pub struct HttpConfig {
@@ -80,13 +77,6 @@ pub enum HttpResponse {
         scope_id: str,
         raw_token: str,
     },
-}
-
-/// Inclusive HTTP byte range (`start..=end`).
-@derive(Copy, std.Eq, std.Show)
-pub struct ByteRange {
-    pub start: u64,
-    pub end: u64,
 }
 
 // ---- Request & Response helpers ---------------------------------------------
@@ -222,13 +212,6 @@ pub fn token_matches(got: str, expected: str) -> bool {
 }
 
 // ---- Percent encoding/decoding, query strings, cookies ----------------------
-
-priv fn hex_val(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' { return .Some(b - '0') }
-    if b >= 'a' && b <= 'f' { return .Some(10u8 + (b - 'a')) }
-    if b >= 'A' && b <= 'F' { return .Some(10u8 + (b - 'A')) }
-    .None
-}
 
 /// Percent-encodes a URI path segment or query parameter (RFC 3986 unreserved set via `std.enc`).
 pub fn percent_encode(raw: str) -> str {
@@ -434,17 +417,6 @@ pub fn json_optional_f64(obj: view std.json.Value, key: str) -> Option<f64> fail
     .Some(n)
 }
 
-/// Extracts a required boolean field from a JSON object.
-pub fn json_bool(obj: view std.json.Value, key: str) -> bool fails { HttpError } {
-    let .Some(val) = obj.get_view(key) else {
-        fail http_error(400u16, "${key} must be a boolean")
-    }
-    let .Some(b) = val.as_bool() else {
-        fail http_error(400u16, "${key} must be a boolean")
-    }
-    b
-}
-
 /// Extracts an optional boolean field from a JSON object (`.None` if absent).
 pub fn json_optional_bool(obj: view std.json.Value, key: str) -> Option<bool> fails { HttpError } {
     let .Some(val) = obj.get_view(key) else { return .None }
@@ -527,13 +499,6 @@ pub fn normalize_memory_scope(raw: str, station_id: str) -> str {
 pub fn write_raw_json_field(mut w: std.json.Writer, key: str, raw_json: str) {
     if (try w.field_raw(key, raw_json)).is_err() {
         w.field_str(key, raw_json)
-    }
-}
-
-/// Writes a pre-serialized JSON value as an array element, falling back to `null` if malformed.
-pub fn write_raw_json_elem(mut w: std.json.Writer, raw_json: str) {
-    if (try w.raw(raw_json)).is_err() {
-        w.null()
     }
 }
 
@@ -690,85 +655,7 @@ pub fn build_remote_snapshot(
     snap
 }
 
-// ---- HTTP Byte-Range parser & file serving ----------------------------------
-
-priv fn parse_ascii_u64_strict(s: str) -> Option<u64> {
-    if s.is_empty() { return .None }
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
-        if b < '0' || b > '9' { return .None }
-    }
-    (try std.num.parse_u64(s)).ok()
-}
-
-/// Parses an HTTP `Range: bytes=start-end` header against a file of `total_size` bytes.
-/// Supports bounded (`bytes=0-15`), open-ended (`bytes=16-`), and suffix (`bytes=-16`) ranges.
-/// Fails with HTTP `416` on any malformed, empty, or unsatisfiable range.
-pub fn parse_byte_range(header: str, total_size: u64) -> ByteRange fails { HttpError } {
-    if total_size == 0u64 {
-        fail http_error(416u16, "Range not satisfiable")
-    }
-    let trimmed = header.trim()
-    if !trimmed.starts_with("bytes=") {
-        fail http_error(416u16, "Range not satisfiable")
-    }
-    let spec_view: view str = trimmed[6u64..trimmed.len()]
-    let spec = spec_view.to_owned()
-    if spec.contains(",") {
-        fail http_error(416u16, "Range not satisfiable")
-    }
-    let pair = match (try std.text.split_once(spec, "-")) {
-        .Ok(p) => p,
-        .Err(_) => fail http_error(416u16, "Range not satisfiable"),
-    }
-    if pair.before.is_empty() && pair.after.is_empty() {
-        fail http_error(416u16, "Range not satisfiable")
-    }
-    if pair.before.is_empty() {
-        let .Some(suffix) = parse_ascii_u64_strict(pair.after) else {
-            fail http_error(416u16, "Range not satisfiable")
-        }
-        if suffix == 0u64 {
-            fail http_error(416u16, "Range not satisfiable")
-        }
-        let start = if suffix >= total_size { 0u64 } else { total_size - suffix }
-        return ByteRange { start, end: total_size - 1u64 }
-    }
-    let .Some(start) = parse_ascii_u64_strict(pair.before) else {
-        fail http_error(416u16, "Range not satisfiable")
-    }
-    if start >= total_size {
-        fail http_error(416u16, "Range not satisfiable")
-    }
-    let end = if pair.after.is_empty() {
-        total_size - 1u64
-    } else {
-        let .Some(req_end) = parse_ascii_u64_strict(pair.after) else {
-            fail http_error(416u16, "Range not satisfiable")
-        }
-        if req_end >= total_size { total_size - 1u64 } else { req_end }
-    }
-    if start > end {
-        fail http_error(416u16, "Range not satisfiable")
-    }
-    ByteRange { start, end }
-}
-
-/// Maps a filename extension to its HTTP `Content-Type` header value.
-pub fn content_type_for_path(path: str) -> str {
-    let low = std.text.ascii_lower_str(path)
-    if low.ends_with(".html") || low.ends_with(".htm") { return "text/html; charset=utf-8" }
-    if low.ends_with(".js") || low.ends_with(".mjs") { return "text/javascript; charset=utf-8" }
-    if low.ends_with(".css") { return "text/css; charset=utf-8" }
-    if low.ends_with(".json") { return "application/json; charset=utf-8" }
-    if low.ends_with(".webmanifest") { return "application/manifest+json" }
-    if low.ends_with(".png") { return "image/png" }
-    if low.ends_with(".svg") { return "image/svg+xml" }
-    if low.ends_with(".ico") { return "image/x-icon" }
-    if low.ends_with(".wav") { return "audio/wav" }
-    if low.ends_with(".woff2") { return "font/woff2" }
-    "application/octet-stream"
-}
+// ---- Path containment helpers -----------------------------------------------
 
 /// Returns `true` when `real_file` is strictly inside `real_root` (preventing prefix confusion).
 pub fn is_path_inside(real_root: str, real_file: str) -> bool {
@@ -817,106 +704,4 @@ pub fn resolve_contained_file(base_dir: str, rel_raw: str) -> str needs { std.sy
         fail http_error(404u16, "Not found")
     }
     real_file
-}
-
-/// Serves a regular file with ETag (`"<mtime_ms>-<size>"`) and `If-None-Match` (`304`).
-pub fn serve_file_with_etag(
-    req: HttpRequest,
-    file_path: str,
-    content_type: str,
-    extra_headers: Vec<HttpHeader>,
-    not_found_msg: str = "Not found",
-) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
-    let st = match (try std.sys.Fs.stat(file_path)) {
-        .Ok(info) => info,
-        .Err(_) => fail http_error(404u16, not_found_msg),
-    }
-    if !(st.kind is .File) {
-        fail http_error(404u16, not_found_msg)
-    }
-    let mtime_ms = st.modified.ns / 1_000_000i64
-    let etag = "\"${mtime_ms}-${st.len}\""
-    let hdrs: Vec<HttpHeader> = [HttpHeader { name: "ETag", value: etag.clone() }]
-    for h in extra_headers {
-        hdrs.push(h.clone())
-    }
-    if req.header("if-none-match") is .Some(inm) && inm.trim() == etag {
-        return HttpResponse.empty(304u16, move hdrs)
-    }
-    let bytes = match (try std.sys.Fs.read(file_path)) {
-        .Ok(b) => b,
-        .Err(_) => fail http_error(404u16, not_found_msg),
-    }
-    HttpResponse.bytes(200u16, content_type, move bytes, move hdrs)
-}
-
-/// Serves a WAV capture file with full HTTP byte-range (`200`, `206 Partial Content`, `416`).
-/// Uses `std.sys.Fs.read_at` (`pread`) so only the requested slice is read from disk.
-pub fn serve_wav_file(req: HttpRequest, file_path: str) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
-    let st = match (try std.sys.Fs.stat(file_path)) {
-        .Ok(info) => info,
-        .Err(_) => fail http_error(404u16, "Capture not found"),
-    }
-    if !(st.kind is .File) {
-        fail http_error(404u16, "Capture not found")
-    }
-    let total = st.len
-    let range_opt = req.header("range")
-    let .Some(range_hdr) = range_opt else {
-        let bytes = match (try std.sys.Fs.read(file_path)) {
-            .Ok(b) => b,
-            .Err(_) => fail http_error(404u16, "Capture not found"),
-        }
-        return HttpResponse.bytes(
-            200u16,
-            "audio/wav",
-            move bytes,
-            [HttpHeader { name: "Accept-Ranges", value: "bytes" }],
-        )
-    }
-
-    let range_res = try parse_byte_range(range_hdr, total)
-    let .Ok(rng) = range_res else {
-        return HttpResponse.empty(
-            416u16,
-            [HttpHeader { name: "Content-Range", value: "bytes */${total}" }],
-        )
-    }
-
-    let length = (rng.end - rng.start) + 1u64
-    let fd = match (try std.sys.Fs.open(file_path, std.sys.OpenHow.Read)) {
-        .Ok(f) => f,
-        .Err(_) => fail http_error(404u16, "Capture not found"),
-    }
-    let buf = std.bytes.Bytes.with_capacity(length)
-    let read_ok = true
-    loop {
-        if buf.len() >= length { break }
-        let rem = length - buf.len()
-        match (try std.sys.Fs.read_at(fd, rng.start + buf.len(), rem, mut buf)) {
-            .Ok(0u64) => {
-                read_ok = false
-                break
-            }
-            .Ok(_) => continue
-            .Err(_) => {
-                read_ok = false
-                break
-            }
-        }
-    }
-    let close_ok = (try std.sys.Fs.close(move fd)).is_ok()
-    if !read_ok || !close_ok || buf.len() != length {
-        fail http_error(500u16, "Short read from capture")
-    }
-    let body = std.bytes.Bytes.into_vec(move buf)
-    HttpResponse.bytes(
-        206u16,
-        "audio/wav",
-        move body,
-        [
-            HttpHeader { name: "Content-Range", value: "bytes ${rng.start}-${rng.end}/${total}" },
-            HttpHeader { name: "Accept-Ranges", value: "bytes" },
-        ],
-    )
 }

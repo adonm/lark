@@ -33,12 +33,13 @@ priv struct RouterState {
 }
 
 /// Thread-safe facade coordinating `LarkDb`, `Edge`, `Brain`, `TimerScheduler`,
-/// `RemoteManager`, `DcService`, weather cache, and SSE `ChangeNotifier`.
+/// `RemoteManager`, `DcService`, weather cache, `LarkMetrics`, and SSE `ChangeNotifier`.
 /// Structurally linear; clone handles with `Router.share(r)` and release with `Router.release(move r)`.
 pub linear struct Router {
     priv state: Shared<Mutex<RouterState>>,
     priv edge: Shared<Mutex<Option<lark_edge.Edge>>>,
     priv notifier: ChangeNotifier,
+    priv metrics: LarkMetrics,
 }
 
 /// Constructs a new `Router` taking ownership of `db` and optional `edge` and `brain`.
@@ -84,6 +85,7 @@ pub fn Router.new(
         state: Shared.new_mutex(move st),
         edge: Shared.new_mutex(move edge),
         notifier: ChangeNotifier.new(),
+        metrics: LarkMetrics.new(),
     }
 }
 
@@ -93,6 +95,7 @@ pub fn Router.share(r: Router) -> Router {
         state: r.state.share(),
         edge: r.edge.share(),
         notifier: r.notifier.share(),
+        metrics: r.metrics.share(),
     }
 }
 
@@ -120,7 +123,7 @@ pub fn Router.close(r: Router) {
 
 /// Releases this `Router` handle, cleanly closing linear resources on the last reference.
 pub fn Router.release(move r: Router) needs { std.sys.Fs, std.sys.Process } {
-    let Router { state, edge, notifier } = move r
+    let Router { state, edge, notifier, metrics } = move r
     Shared.release_mutex_with(move edge) { move edge_opt =>
         if move edge_opt is .Some(e) {
             lark_edge.Edge.release(move e)
@@ -133,6 +136,17 @@ pub fn Router.release(move r: Router) needs { std.sys.Fs, std.sys.Process } {
         lark_db.LarkDb.close(move db)
     }
     ChangeNotifier.release(move notifier)
+    LarkMetrics.close(move metrics)
+}
+
+/// Returns a JSON-serializable summary of live `pkg/metrics` counters, gauges, and latency histograms.
+pub fn Router.metrics_summary(r: Router) -> MetricsSummary {
+    r.metrics.summary()
+}
+
+/// Exports all live `pkg/metrics` instruments in Prometheus text exposition format.
+pub fn Router.metrics_prometheus(r: Router) -> str {
+    r.metrics.export_prometheus()
 }
 
 // ---- SSE ChangeNotifier forwarding ------------------------------------------
@@ -745,29 +759,6 @@ pub fn Router.diagnostics(r: Router) -> DiagnosticsSnapshot needs { std.sys.Fs }
     }
 }
 
-/// Returns the `[state: ...]` summary line for `terminal_id`.
-pub fn Router.state_summary(
-    r: Router,
-    terminal_id: str,
-    now_ms_opt: Option<i64> = .None,
-) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let now_ms = now_ms_opt ?? wall_now_ms()
-    Shared.with_mutex(r.state) { mut st =>
-        let station_opt: Option<lark_db.Station> = match st.terminals.get_view(terminal_id) {
-            .Some(t) => (try st.db.get_station(t.station_id)).ok() ?? .None,
-            .None => match ((try st.db.get_terminal(terminal_id)).ok() ?? .None) {
-                .Some(row) => match row.station_id {
-                    .Some(sid) => (try st.db.get_station(sid)).ok() ?? .None,
-                    .None => .None,
-                },
-                .None => .None,
-            },
-        }
-        let t_view = st.terminals.get_view(terminal_id)
-        format_state_footer(mut st.db, station_opt, t_view, st.weather.clone(), now_ms, st.tz_offset_secs, st.tz_name)
-    }
-}
-
 /// Returns live hardware capabilities and sensors for `terminal_id`, if online.
 pub fn Router.hardware_info(r: Router, terminal_id: str) -> Option<TerminalHardwareInfo> {
     Shared.with_mutex(r.state) { mut st =>
@@ -839,11 +830,6 @@ pub fn Router.patch_household_settings(r: Router, patch: lark_db.HouseholdPatch)
     hh
 }
 
-/// Returns the current cached Open-Meteo weather snapshot, if available.
-pub fn Router.get_weather(r: Router) -> Option<WeatherSnapshot> {
-    Shared.with_mutex(r.state) { mut st => st.weather.clone() }
-}
-
 /// Updates the cached Open-Meteo weather snapshot, redraws all Idle station faces, and notifies SSE.
 pub fn Router.set_weather(
     r: Router,
@@ -870,22 +856,6 @@ pub fn Router.set_weather(
         effects.push(UiEffect.Notify)
     }
     apply_ui_effects(r, effects)
-}
-
-/// Returns whether hands-free follow-up listening is enabled for `station_id` (default `true`).
-pub fn Router.get_auto_listen(r: Router, station_id: str) -> bool needs { std.sys.Fs } {
-    Shared.with_mutex(r.state) { mut st =>
-        get_auto_listen_db(mut st.db, station_id)
-    }
-}
-
-/// Persists the hands-free follow-up listening setting for `station_id` and refreshes screen.
-pub fn Router.set_auto_listen(r: Router, station_id: str, enabled: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    Shared.with_mutex(r.state) { mut st =>
-        set_auto_listen_db(mut st.db, station_id, enabled)
-    }
-    r.refresh_station(station_id)
-    enabled
 }
 
 /// Lists all persisted hardware terminals.
@@ -988,6 +958,7 @@ pub fn Router.on_terminal_connected(
         let env = build_ui_env(st, now_ms)
         emit_render_home(mut st.db, mut tstate, LiveStatus.Idle, .None, env, mut effects)
         st.terminals.insert(info.id.clone(), move tstate)
+        r.metrics.terminals_online.set(st.terminals.len().to_i64())
         effects.push(UiEffect.Notify)
     }
     apply_ui_effects(r, effects)
@@ -1029,6 +1000,7 @@ pub fn Router.on_terminal_disconnected(
                 last_seen: now_ms,
                 created_at: created,
             })) is .Err(_) { () }
+            r.metrics.terminals_online.set(st.terminals.len().to_i64())
         }
     }
     let _ = r.notifier.notify()
@@ -1153,45 +1125,6 @@ pub fn Router.on_tool_phase(
     if !effects.is_empty() {
         apply_ui_effects(r, effects)
     }
-}
-
-/// Handles an on-device touch pointer event `(action, arg)` on `terminal_id`.
-pub fn Router.on_pointer(
-    r: Router,
-    terminal_id: str,
-    action: str,
-    arg: str,
-    now_ms_opt: Option<i64> = .None,
-) needs { std.sys.Fs, std.sys.Clock } {
-    let now_ms = now_ms_opt ?? wall_now_ms()
-    let effects: Vec<UiEffect> = []
-    Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else { return }
-        let env = build_ui_env(st, now_ms)
-        handle_pointer(mut st.db, mut t, action, arg, env, mut effects)
-        st.terminals.insert(terminal_id.clone(), move t)
-    }
-    apply_ui_effects(r, effects)
-}
-
-/// Handles a physical button, mute switch, or IMU input event on `terminal_id`.
-pub fn Router.on_input(
-    r: Router,
-    terminal_id: str,
-    kind: u8,
-    btn_id: u8,
-    value: u8,
-    now_ms_opt: Option<i64> = .None,
-) needs { std.sys.Fs, std.sys.Clock } {
-    let now_ms = now_ms_opt ?? wall_now_ms()
-    let effects: Vec<UiEffect> = []
-    Shared.with_mutex(r.state) { mut st =>
-        let .Some(t) = st.terminals.remove(terminal_id) else { return }
-        let env = build_ui_env(st, now_ms)
-        handle_terminal_input(mut st.db, mut t, kind, btn_id, value, env, mut effects)
-        st.terminals.insert(terminal_id.clone(), move t)
-    }
-    apply_ui_effects(r, effects)
 }
 
 /// Reattaches a terminal (online or offline) to `station_id`, persisting the mapping to SQLite,

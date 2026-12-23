@@ -414,6 +414,23 @@ pub fn handle_admin(
         return HttpResponse.json(200u16, std.json.encode(summary))
     }
 
+    // --- /api/metrics ---
+    if path == "/api/metrics" && method == "GET" {
+        let wants_prom = req.query_param("format") == .Some("prometheus")
+            || (req.header("accept") ?? "").contains("text/plain")
+        if wants_prom {
+            let prom = router.metrics_prometheus()
+            return HttpResponse.bytes(
+                200u16,
+                "text/plain; version=0.0.4; charset=utf-8",
+                std.bytes.of_str(prom),
+                [],
+            )
+        }
+        let summary = router.metrics_summary()
+        return HttpResponse.json(200u16, std.json.encode(summary))
+    }
+
     // --- /api/status ---
     if path == "/api/status" && method == "GET" {
         let snap = router.snapshot()

@@ -28,12 +28,15 @@ and remote controls. ESP32-S3 terminals connect over a single TCP port
   `pkg/ratelimit` guards (admin API, pure-Blood server-rendered `/remote` UI via
   `http.HtmlBuf`, and live SSE), household SQLite (`pkg/bsqlite` WAL, schema
   v2), structured logging (`pkg/log`), dotenv config (`pkg/config`), jittered
-  `pkg/schedule` retry/refresh loops, a single household `deltachat-rpc-server`
-  bot (`Lark`), 15-minute Open-Meteo weather loop, shared timers, 3-way
-  zero-LLM Phonon-TTS intercom, direct LLM tool-calling client with pure-Blood
-  `lark_web` online search/Wikipedia/fetch (`pkg/cache` 10-minute TTL LRU), and
-  the `lark` CLI / Blood TUI (`pkg/tui`, `adonm/blood-qr` terminal QR pairing,
-  `pkg/xml` SVG checker, and systemd/env host setup helpers).
+  `pkg/schedule` retry/refresh loops, lock-free `pkg/metrics` telemetry
+  (`/api/metrics` JSON + Prometheus export), a single household
+  `deltachat-rpc-server` bot (`Lark`), 15-minute Open-Meteo weather loop, shared
+  timers (restored on boot with `wake_agent` support), 3-way zero-LLM Phonon-TTS
+  intercom, direct LLM tool-calling client with live auth hot-reload and
+  pure-Blood `lark_web` online search (Exa MCP primary, Gemini `googleSearch`
+  and Wikipedia REST fallbacks, `pkg/cache` 10-minute TTL LRU), and the `lark`
+  CLI / Blood TUI (`pkg/tui`, `adonm/blood-qr` terminal QR pairing, `pkg/xml`
+  SVG checker, and systemd/env host setup helpers).
 
 **Firmware (`firmware/`).** ESP-IDF 5.5 C (`v0.29.0`) for ESP-VoCat v1.2
 (360 × 360 round ST77916 display, CST816S touch, BQ27220 battery gauge, status
@@ -47,13 +50,13 @@ confirmation.
 | --- | --- |
 | `blood/crates/lark_proto/` | Wire protocol v2 codec (`0x4C` envelope, 20 message types, LZ4 frame packing). |
 | `blood/crates/lark_dsp/` | Polyphase Blackman-sinc resampler, adaptive room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog. |
-| `blood/crates/lark_pixel/` | Pure-Blood WOFF/TTF parser & `fibrin` shaper (`ttf.blood`, `adonm/blood-woff`, `pkg/cache` LRU), headless `pkg/ui` Braun/TE `BoardUiSession`, RGB565-BE software rasterizer, `adonm/blood-qr` QR rendering, `pkg/lz4` frame compression. |
-| `blood/crates/lark_onnx/` | Pure-Blood ONNX protobuf parser (`pkg/proto`) + cache-blocked `pkg/blas` tensor executor + Whisper mel spectrogram extractor for Silero VAD v6.3 and Smart Turn v3.2 (zero C / zero FFI). |
-| `blood/crates/lark_edge/` | Concurrent TCP `:8766` terminal server, `BoardUiSession` touch routing, bundled `Departure Mono` WOFF2 font loader (`fonts.blood`), Hex STT, Phonon TTS, ~12 Hz mic/TTS `AudioLevel` bar metering, capture & playback schedulers. |
+| `blood/crates/lark_pixel/` | Pure-Blood WOFF/TTF/CFF/glyf parser, `fibrin` shaper & analytical rasterizer (`ttf.blood`, `ttf_{glyf,cff,raster}.blood`, `adonm/blood-woff`, `pkg/cache` LRU), headless `pkg/ui` Braun/TE `BoardUiSession`, RGB565-BE software rasterizer, `adonm/blood-qr` QR rendering, `pkg/lz4` frame compression. |
+| `blood/crates/lark_onnx/` | Pure-Blood ONNX protobuf parser (`pkg/proto`) + cache-blocked `pkg/blas` tensor executor (`onnx_{blas,compile,ops}.blood`, `engine.blood`) + Whisper mel spectrogram extractor for Silero VAD v6.3 and Smart Turn v3.2 (zero C / zero FFI). |
+| `blood/crates/lark_edge/` | Concurrent TCP `:8766` terminal server (`terminal_{registry,protocol,server,capture_jobs}.blood`), `BoardUiSession` touch routing, bundled `Departure Mono` WOFF2 font loader (`fonts.blood`), Hex STT, Phonon TTS, ~12 Hz mic/TTS `AudioLevel` bar metering, opt-in 15-min RAM debug audio ring. |
 | `blood/crates/lark_db/` | Pure-Blood `pkg/bsqlite` WAL household database v2 (`stations`, `terminals`, `terminal_prefs`, `sessions`, `messages`, versioned `memory`, `timers`, `meta`). |
-| `blood/crates/lark_llm/` | Direct SSE LLM client (`pkg/http` + `pkg/tls`), credential resolution, model overrides, `lark_web` online lookup (Gemini `googleSearch` grounding, Wikipedia REST, SSRF-safe HTML-to-text fetch, `pkg/cache` TTL LRU), household & station tool executor. |
-| `blood/crates/lark_core/` | Household & station router, zero-LLM voice/weather/intercom fast-paths, keyless Open-Meteo client, board UI state machine (4-item Menu, Timers cancel, TimerAlert), shared timers, single-bot Delta Chat RPC, OpenTunnel remote manager. |
-| `blood/crates/lark_http/` | `pkg/http` `BoundServer` HTTP `:8765` admin API (`/api/household/*`, `/api/stations/*`) with lock-free `pkg/ratelimit` guards, pure-Blood `http.HtmlBuf` server-rendered `/remote` Braun/TE UI (zero Node/CDN), CSRF-hardened `/remote/api/*`, live SSE streams, push OTA uploader. |
+| `blood/crates/lark_llm/` | Direct SSE LLM client (`pkg/http` + `pkg/tls`), live-reloading `AuthStore`, model overrides, `lark_web` online lookup (Exa MCP primary, Gemini `googleSearch` grounding, Wikipedia REST, SSRF-safe HTML-to-text fetch, `pkg/cache` TTL LRU), modular household & station tool executor (`tools.blood`, `tool_{state,patch,schemas}.blood`). |
+| `blood/crates/lark_core/` | Household & station router, lock-free `pkg/metrics` telemetry (`metrics.blood`), zero-LLM voice/weather/intercom fast-paths, keyless Open-Meteo client, board UI state machine (4-item Menu, Timers cancel, TimerAlert), shared timers (boot restore + `wake_agent`), single-bot Delta Chat RPC (`dc_rpc.blood`, `deltachat.blood`), OpenTunnel remote manager. |
+| `blood/crates/lark_http/` | `pkg/http` `BoundServer` HTTP `:8765` admin API (`/api/household/*`, `/api/stations/*`, `/api/auth`, `/api/metrics`) with lock-free `pkg/ratelimit` guards, pure-Blood `http.HtmlBuf` server-rendered `/remote` Braun/TE UI (`remote_{assets,ui,actions}.blood`, zero Node/CDN), CSRF-hardened `/remote/api/*`, live SSE streams, push OTA uploader. |
 | `blood/crates/lark_daemon/` | `larkd` single-binary entry point (`pkg/config`, `pkg/log`, `pkg/schedule`) and structured task lifecycle orchestrator (edge, HTTP, weather loop, timer/clock tick loop, single DC bot). |
 | `blood/crates/lark_cli/` | `lark` operator CLI (`adonm/blood-qr` terminal QR pairing), interactive `pkg/tui` dashboard, `pkg/xml` diagram checker, and host env/systemd setup helpers. |
 | `firmware/main/` | ESP32-S3 board drivers, wire protocol v2 (`proto.h`), TCP transport, media pipeline, display/frame decoder, push OTA server. |

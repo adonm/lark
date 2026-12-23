@@ -1,0 +1,620 @@
+/// Single-buffer analytical signed-area coverage rasterizer and `BoardFontSet` LRU cache.
+namespace lark_pixel
+
+// ---- Single-buffer analytical signed-area coverage rasterizer (vixen pattern) ---
+
+/// Cached anti-aliased glyph bitmap (`0..255` alpha coverage) positioned relative to pen `(x, baseline)`.
+pub struct RasterGlyph {
+    pub w: u32
+    pub h: u32
+    pub offset_x: i32
+    pub offset_y: i32
+    pub alpha: Vec<u8>
+}
+
+priv fn floor_i32(v: f32) -> i32 {
+    std.f32.floor(v).to_i32()
+}
+
+priv fn ceil_i32(v: f32) -> i32 {
+    std.f32.ceil(v).to_i32()
+}
+
+/// Rasterizes glyph `gid` at EM height `px_size` using exact single-buffer signed-area coverage.
+/// Supports both TrueType (`glyf`) and PostScript/OpenType (`CFF `) outlines; pixel-grid fonts
+/// (`pixel_grid_px > 0`) snap coverage crisply to `0` / `255` for zero-blur pixel aesthetics.
+pub fn TtfFont.rasterize_glyph(f: TtfFont, gid: u16, px_size: f32) -> RasterGlyph {
+    let sc = f.scale_for_px(px_size)
+    let edges: Vec<TtfEdge> = Vec.with_capacity(64)
+    if f.is_cff {
+        collect_cff_glyph_edges(f, gid, sc, mut edges)
+    } else {
+        collect_glyph_edges(f, gid, sc, Affine2D {}, 0u32, mut edges)
+    }
+    if edges.is_empty() {
+        return RasterGlyph { w: 0, h: 0, offset_x: 0, offset_y: 0, alpha: [] }
+    }
+
+    let min_x = edges[0].x0
+    let max_x = edges[0].x0
+    let min_y = edges[0].y0
+    let max_y = edges[0].y0
+    for e in edges {
+        if e.x0 < min_x { min_x = e.x0 }
+        if e.x1 < min_x { min_x = e.x1 }
+        if e.x0 > max_x { max_x = e.x0 }
+        if e.x1 > max_x { max_x = e.x1 }
+        if e.y0 < min_y { min_y = e.y0 }
+        if e.y1 < min_y { min_y = e.y1 }
+        if e.y0 > max_y { max_y = e.y0 }
+        if e.y1 > max_y { max_y = e.y1 }
+    }
+
+    let ix0 = floor_i32(min_x)
+    let iy0 = floor_i32(min_y)
+    let ix1 = ceil_i32(max_x)
+    let iy1 = ceil_i32(max_y)
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return RasterGlyph { w: 0, h: 0, offset_x: 0, offset_y: 0, alpha: [] }
+    }
+    let w = (ix1 - ix0).to_u32()
+    let h = (iy1 - iy0).to_u32()
+    if w > 256u32 || h > 256u32 {
+        return RasterGlyph { w: 0, h: 0, offset_x: 0, offset_y: 0, alpha: [] }
+    }
+
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let stride = wu + 1
+    let cov: Vec<f32> = Vec.filled(stride * hu, 0.0)
+    let ox_f = ix0.to_f32()
+    let oy_f = iy0.to_f32()
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+
+    for e in edges {
+        let ex0 = e.x0 - ox_f
+        let ey0 = e.y0 - oy_f
+        let ex1 = e.x1 - ox_f
+        let ey1 = e.y1 - oy_f
+        let dy_tot = ey1 - ey0
+        if !(dy_tot > 1.0e-5) { continue }
+        let dx_per_y = (ex1 - ex0) / dy_tot
+        let dir = e.dir
+
+        let y_start = floor_i32(ey0)
+        let y_end = floor_i32(ey1)
+        let r0 = if y_start < 0 { 0i32 } else { y_start }
+        let r1 = if y_end >= hi { hi - 1 } else { y_end }
+
+        for y in r0..=r1 {
+            let yf = y.to_f32()
+            let sy0 = if ey0 > yf { ey0 } else { yf }
+            let sy1 = if ey1 < yf + 1.0 { ey1 } else { yf + 1.0 }
+            let dy = sy1 - sy0
+            if !(dy > 1.0e-6) { continue }
+
+            let signed_h = dir * dy
+            let sx0 = ex0 + (sy0 - ey0) * dx_per_y
+            let sx1 = ex0 + (sy1 - ey0) * dx_per_y
+            let xl = if sx0 < sx1 { sx0 } else { sx1 }
+            let xr = if sx0 > sx1 { sx0 } else { sx1 }
+            let row_base = y.to_u64() * stride
+
+            let c0 = floor_i32(xl)
+            let c1 = floor_i32(xr)
+
+            if c0 == c1 || xr - xl <= 1.0e-6 {
+                if c0 < 0 {
+                    cov[row_base] += signed_h
+                } else if c0 < wi {
+                    let area = signed_h * ((c0 + 1).to_f32() - 0.5 * (xl + xr))
+                    let cu = c0.to_u64()
+                    cov[row_base + cu] += area
+                    cov[row_base + cu + 1] += signed_h - area
+                }
+            } else {
+                let inv_dx = 1.0 / (xr - xl)
+                if xl < 0.0 {
+                    let left_end = if xr < 0.0 { xr } else { 0.0 }
+                    cov[row_base] += signed_h * ((left_end - xl) * inv_dx)
+                }
+                let start_c = if c0 < 0 { 0i32 } else { c0 }
+                let end_c = if c1 >= wi { wi - 1 } else { c1 }
+                if start_c <= end_c {
+                    for col in start_c..=end_c {
+                        let cf = col.to_f32()
+                        let cx0 = if xl > cf { xl } else { cf }
+                        let cx1 = if xr < cf + 1.0 { xr } else { cf + 1.0 }
+                        if cx1 <= cx0 { continue }
+                        let seg_h = signed_h * ((cx1 - cx0) * inv_dx)
+                        let area = seg_h * ((col + 1).to_f32() - 0.5 * (cx0 + cx1))
+                        let cu = col.to_u64()
+                        cov[row_base + cu] += area
+                        cov[row_base + cu + 1] += seg_h - area
+                    }
+                }
+            }
+        }
+    }
+
+    let crisp_grid = f.pixel_grid_px > 0u16
+    let alpha = Vec.zeroed_u8(wu * hu)
+    for y in 0u64..hu {
+        let acc: f32 = 0.0
+        let a_row = y * wu
+        let c_row = y * stride
+        for x in 0u64..wu {
+            acc += cov[c_row + x]
+            let raw = acc.abs()
+            let clamped = if raw > 1.0 { 1.0 } else { raw }
+            alpha[a_row + x] = if crisp_grid {
+                if clamped >= 0.5 { 255u8 } else { 0u8 }
+            } else {
+                (clamped * 255.0 + 0.5).to_u8()
+            }
+        }
+    }
+
+    RasterGlyph { w, h, offset_x: ix0, offset_y: iy0, alpha: move alpha }
+}
+
+// ---- BoardFontSet & per-frame Fibrin shaper --------------------------------
+
+/// Pure-Blood font collection combining optional loaded TrueType/WOFF faces (`regular`, `bold`, `mono`)
+/// with a bounded `pkg/cache` LRU glyph bitmap cache and built-in Dogica bitmap fallback.
+pub struct BoardFontSet {
+    pub regular: Option<TtfFont> = .None
+    pub bold: Option<TtfFont> = .None
+    pub mono: Option<TtfFont> = .None
+    pub cache: Option<cache.Lru<u64, RasterGlyph>> = .None
+}
+
+/// Creates a zero-dependency bitmap-only `BoardFontSet` (Dogica 8x8 fallback).
+pub fn BoardFontSet.bitmap_only() -> BoardFontSet {
+    BoardFontSet {
+        regular: .None,
+        bold: .None,
+        mono: .None,
+        cache: .None,
+    }
+}
+
+/// Creates a `BoardFontSet` backed by parsed faces (with automatic fallback to `regular`).
+pub fn BoardFontSet.from_ttf(move regular: TtfFont, move bold: Option<TtfFont>) -> BoardFontSet {
+    BoardFontSet {
+        regular: .Some(move regular),
+        bold: move bold,
+        mono: .None,
+        cache: (try cache.Lru.new<u64, RasterGlyph>(2048u64)).ok(),
+    }
+}
+
+/// True when at least one outline font face is loaded.
+@budget(max_heap_allocs: 0)
+pub fn BoardFontSet.has_ttf(fs: BoardFontSet) -> bool {
+    fs.regular is .Some(_) || fs.bold is .Some(_) || fs.mono is .Some(_)
+}
+
+/// Selects the active face slot `(0=regular, 1=bold, 2=mono)` for a `pkg/ui` face id.
+@budget(max_heap_allocs: 0)
+fn BoardFontSet.select_face_slot(fs: BoardFontSet, face: u8) -> Option<u8> {
+    if face == ui.FACE_MONO || face == ui.FACE_TABULAR_MONO {
+        if fs.mono is .Some(_) { return .Some(2u8) }
+        return .None
+    }
+    if face == ui.FACE_BOLD || face == ui.FACE_SEMIBOLD {
+        if fs.bold is .Some(_) { return .Some(1u8) }
+        if fs.regular is .Some(_) { return .Some(0u8) }
+        return .None
+    }
+    if fs.regular is .Some(_) { return .Some(0u8) }
+    if fs.bold is .Some(_) { return .Some(1u8) }
+    .None
+}
+
+/// Looks up or rasterizes-and-caches `(slot, size_q4, gid)` using an external `cache_opt` handle
+/// so callers may keep `fs` immutably borrowed by `fibrin` `shape.Face`s across an entire frame.
+pub fn BoardFontSet.get_or_rasterize_with_cache(
+    fs: BoardFontSet,
+    mut cache_opt: Option<cache.Lru<u64, RasterGlyph>>,
+    slot: u8,
+    px_size: f32,
+    gid: u16,
+) -> RasterGlyph {
+    let q4: u64 = ((px_size * 4.0 + 0.5).to_i32().to_u64()) & 0xFFFFu64
+    let key: u64 = (slot.to_u64() << 48u64) | (q4 << 16u64) | gid.to_u64()
+    if std.mem.replace(mut cache_opt, .None) is .Some(c) {
+        let hit = c.get(key)
+        cache_opt = .Some(move c)
+        if hit is .Some(cached) {
+            return cached
+        }
+    }
+    let snapped_px = q4.to_f32() * 0.25
+    let glyph = match slot {
+        1u8 => match fs.bold {
+            .Some(f) => f.rasterize_glyph(gid, snapped_px)
+            .None => RasterGlyph { w: 0, h: 0, offset_x: 0, offset_y: 0, alpha: [] }
+        }
+        2u8 => match fs.mono {
+            .Some(f) => f.rasterize_glyph(gid, snapped_px)
+            .None => RasterGlyph { w: 0, h: 0, offset_x: 0, offset_y: 0, alpha: [] }
+        }
+        _ => match fs.regular {
+            .Some(f) => f.rasterize_glyph(gid, snapped_px)
+            .None => RasterGlyph { w: 0, h: 0, offset_x: 0, offset_y: 0, alpha: [] }
+        }
+    }
+    if std.mem.replace(mut cache_opt, .None) is .Some(c) {
+        let _ = c.put(key, glyph.clone())
+        cache_opt = .Some(move c)
+    }
+    glyph
+}
+
+/// Looks up or rasterizes-and-caches `(slot, size_q4, gid)` via bounded `pkg/cache` LRU.
+pub fn BoardFontSet.get_or_rasterize(mut fs: BoardFontSet, slot: u8, px_size: f32, gid: u16) -> RasterGlyph {
+    let cache_opt = std.mem.replace(mut fs.cache, .None)
+    let glyph = fs.get_or_rasterize_with_cache(mut cache_opt, slot, px_size, gid)
+    fs.cache = move cache_opt
+    glyph
+}
+
+/// Cross-slot fallback lookup (vixen pattern): if primary slot lacks `cp` (`gid == 0`),
+/// probe loaded `regular`/`bold`/`mono` slots before giving up.
+pub fn BoardFontSet.fallback_glyph(fs: BoardFontSet, primary_slot: u8, cp: u32) -> Option<(u8, u16)> {
+    if cp == 0u32 { return .None }
+    let order: [u8; 3] = [0u8, 1u8, 2u8]
+    for s in order {
+        if s == primary_slot { continue }
+        let gid: u16 = match s {
+            1u8 => match fs.bold { .Some(f) => f.glyph_id(cp), .None => 0u16 }
+            2u8 => match fs.mono { .Some(f) => f.glyph_id(cp), .None => 0u16 }
+            _ => match fs.regular { .Some(f) => f.glyph_id(cp), .None => 0u16 }
+        }
+        if gid != 0u16 {
+            return .Some((s, gid))
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct FaceMetrics {
+    units_per_em: u16
+    ascent: i16
+    descent: i16
+    line_gap: i16
+    cap_height: i16
+    pixel_grid_px: u16
+}
+
+priv fn face_metrics_of(f: TtfFont) -> FaceMetrics {
+    FaceMetrics {
+        units_per_em: f.units_per_em,
+        ascent: f.ascent,
+        descent: f.descent,
+        line_gap: f.line_gap,
+        cap_height: f.cap_height,
+        pixel_grid_px: f.pixel_grid_px,
+    }
+}
+
+priv fn FaceMetrics.scale_for_px(m: FaceMetrics, px_size: f32) -> f32 {
+    effective_px_size(px_size, m.pixel_grid_px) / m.units_per_em.to_f32()
+}
+
+priv fn FaceMetrics.vmetrics(m: FaceMetrics, px_size: f32) -> (f32, f32, f32, f32) {
+    let sc = m.scale_for_px(px_size)
+    let asc = m.ascent.to_f32() * sc
+    let desc = (-m.descent.to_i32()).to_f32() * sc
+    let gap = m.line_gap.to_f32() * sc
+    let line_h = asc + desc + (if gap > 0.0 { gap } else { 0.0 })
+    let cap_h = m.cap_height.to_f32() * sc
+    (asc, desc, line_h, cap_h)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn measure_utf8_zero_alloc(
+    m: FaceMetrics,
+    ff: font.Font,
+    bytes: Vec<u8>,
+    start: u64,
+    end: u64,
+    px_size: f32,
+) -> f32 {
+    let sc = m.scale_for_px(px_size)
+    let total_units: i64 = 0
+    let p = start
+    while p < end {
+        let (cp, np) = next_utf8_cp(bytes, p, end)
+        p = np
+        if cp == '\n' || cp == '\r' { continue }
+        let gid = ff.glyph(cp)
+        total_units += ff.horizontal_advance(gid).to_i64()
+    }
+    total_units.to_f32() * sc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wrap_utf8_zero_alloc(
+    m: FaceMetrics,
+    ff: font.Font,
+    bytes: Vec<u8>,
+    start: u64,
+    end: u64,
+    px_size: f32,
+    max_w: f32,
+) -> (f32, u32) {
+    if start >= end { return (0.0, 1u32) }
+    let limit = if std.f32.is_finite(max_w) && max_w > 1.0 { max_w } else { 1.0 }
+    let sc = m.scale_for_px(px_size)
+    let sp_gid = ff.glyph(' ')
+    let space_w = ff.horizontal_advance(sp_gid).to_f32() * sc
+
+    let lines: u32 = 1u32
+    let best_w: f32 = 0.0
+    let cur_w: f32 = 0.0
+    let p = start
+    while p < end {
+        let (cp, np) = next_utf8_cp(bytes, p, end)
+        if cp == '\n' {
+            if cur_w > best_w { best_w = cur_w }
+            cur_w = 0.0
+            lines += 1u32
+            p = np
+            continue
+        }
+        if cp == ' ' || cp == '\t' || cp == '\r' {
+            p = np
+            continue
+        }
+        let word_units: i64 = 0
+        let wp = p
+        while wp < end {
+            let (wcp, nwp) = next_utf8_cp(bytes, wp, end)
+            if wcp == ' ' || wcp == '\t' || wcp == '\r' || wcp == '\n' { break }
+            let gid = ff.glyph(wcp)
+            word_units += ff.horizontal_advance(gid).to_i64()
+            wp = nwp
+        }
+        p = wp
+        let word_w = word_units.to_f32() * sc
+        let add_w = if cur_w == 0.0 { word_w } else { space_w + word_w }
+        if cur_w > 0.0 && cur_w + add_w > limit {
+            if cur_w > best_w { best_w = cur_w }
+            lines += 1u32
+            cur_w = word_w
+        } else {
+            cur_w += add_w
+        }
+        while cur_w > limit {
+            if limit > best_w { best_w = limit }
+            cur_w -= limit
+            if cur_w > 0.0 { lines += 1u32 }
+        }
+    }
+    if cur_w > best_w { best_w = cur_w }
+    (best_w, lines)
+}
+
+/// Per-frame zero-allocation `pkg/ui` `TextSystem` adapter backed by pre-opened `fibrin` `font.Font`
+/// faces (satisfies `pkg/ui`'s `@budget(max_heap_allocs: 0)` layout pass with O(1) ASCII glyph lookup).
+priv struct FrameTextShaper {
+    reg_m: Option<FaceMetrics>
+    bold_m: Option<FaceMetrics>
+    mono_m: Option<FaceMetrics>
+    reg_font: Option<font.Font>
+    bold_font: Option<font.Font>
+    mono_font: Option<font.Font>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn FrameTextShaper.select_slot(sh: FrameTextShaper, face: u8) -> Option<u8> {
+    if face == ui.FACE_MONO || face == ui.FACE_TABULAR_MONO {
+        if sh.mono_m is .Some(_) && sh.mono_font is .Some(_) { return .Some(2u8) }
+        return .None
+    }
+    if face == ui.FACE_BOLD || face == ui.FACE_SEMIBOLD {
+        if sh.bold_m is .Some(_) && sh.bold_font is .Some(_) { return .Some(1u8) }
+        if sh.reg_m is .Some(_) && sh.reg_font is .Some(_) { return .Some(0u8) }
+        return .None
+    }
+    if sh.reg_m is .Some(_) && sh.reg_font is .Some(_) { return .Some(0u8) }
+    if sh.bold_m is .Some(_) && sh.bold_font is .Some(_) { return .Some(1u8) }
+    .None
+}
+
+impl ui.engine.TextSystem for FrameTextShaper {
+    @budget(max_heap_allocs: 0)
+    fn line(sh: FrameTextShaper, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        let pt = font.effective_pt()
+        let start = at.to_u64()
+        let end = if start + len.to_u64() > bytes.len() { bytes.len() } else { start + len.to_u64() }
+        match sh.select_slot(font.face) {
+            .Some(1u8) => match (sh.bold_m, sh.bold_font) {
+                (.Some(m), .Some(ff)) => {
+                    let (asc, _, lh, cap) = m.vmetrics(pt)
+                    let w = if start < end { measure_utf8_zero_alloc(m, ff, bytes, start, end, pt) } else { 0.0 }
+                    return ui.engine.GlyphMetrics { w, h: lh, base: asc, cap }
+                }
+                _ => {}
+            }
+            .Some(2u8) => match (sh.mono_m, sh.mono_font) {
+                (.Some(m), .Some(ff)) => {
+                    let (asc, _, lh, cap) = m.vmetrics(pt)
+                    let w = if start < end { measure_utf8_zero_alloc(m, ff, bytes, start, end, pt) } else { 0.0 }
+                    return ui.engine.GlyphMetrics { w, h: lh, base: asc, cap }
+                }
+                _ => {}
+            }
+            .Some(_) => match (sh.reg_m, sh.reg_font) {
+                (.Some(m), .Some(ff)) => {
+                    let (asc, _, lh, cap) = m.vmetrics(pt)
+                    let w = if start < end { measure_utf8_zero_alloc(m, ff, bytes, start, end, pt) } else { 0.0 }
+                    return ui.engine.GlyphMetrics { w, h: lh, base: asc, cap }
+                }
+                _ => {}
+            }
+            .None => {}
+        }
+        ui.engine.TextSystem.line(DogicaText {}, font, bytes, at, len)
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn wrap(sh: FrameTextShaper, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
+        let pt = font.effective_pt()
+        let start = at.to_u64()
+        let end = if start + len.to_u64() > bytes.len() { bytes.len() } else { start + len.to_u64() }
+        match sh.select_slot(font.face) {
+            .Some(1u8) => match (sh.bold_m, sh.bold_font) {
+                (.Some(m), .Some(ff)) => {
+                    let (asc, _, lh, cap) = m.vmetrics(pt)
+                    let (w, lines) = wrap_utf8_zero_alloc(m, ff, bytes, start, end, pt, width)
+                    return ui.engine.GlyphMetrics { w, h: lh * lines.to_f32(), base: asc, cap }
+                }
+                _ => {}
+            }
+            .Some(2u8) => match (sh.mono_m, sh.mono_font) {
+                (.Some(m), .Some(ff)) => {
+                    let (asc, _, lh, cap) = m.vmetrics(pt)
+                    let (w, lines) = wrap_utf8_zero_alloc(m, ff, bytes, start, end, pt, width)
+                    return ui.engine.GlyphMetrics { w, h: lh * lines.to_f32(), base: asc, cap }
+                }
+                _ => {}
+            }
+            .Some(_) => match (sh.reg_m, sh.reg_font) {
+                (.Some(m), .Some(ff)) => {
+                    let (asc, _, lh, cap) = m.vmetrics(pt)
+                    let (w, lines) = wrap_utf8_zero_alloc(m, ff, bytes, start, end, pt, width)
+                    return ui.engine.GlyphMetrics { w, h: lh * lines.to_f32(), base: asc, cap }
+                }
+                _ => {}
+            }
+            .None => {}
+        }
+        ui.engine.TextSystem.wrap(DogicaText {}, font, bytes, at, len, width)
+    }
+
+    @budget(max_heap_allocs: 0)
+    fn empty(sh: FrameTextShaper, font: ui.Font) -> ui.engine.GlyphMetrics {
+        let pt = font.effective_pt()
+        match sh.select_slot(font.face) {
+            .Some(1u8) => if sh.bold_m is .Some(m) {
+                let (asc, _, lh, cap) = m.vmetrics(pt)
+                return ui.engine.GlyphMetrics { w: 0.0, h: lh, base: asc, cap }
+            }
+            .Some(2u8) => if sh.mono_m is .Some(m) {
+                let (asc, _, lh, cap) = m.vmetrics(pt)
+                return ui.engine.GlyphMetrics { w: 0.0, h: lh, base: asc, cap }
+            }
+            .Some(_) => if sh.reg_m is .Some(m) {
+                let (asc, _, lh, cap) = m.vmetrics(pt)
+                return ui.engine.GlyphMetrics { w: 0.0, h: lh, base: asc, cap }
+            }
+            .None => {}
+        }
+        ui.engine.TextSystem.empty(DogicaText {}, font)
+    }
+}
+
+/// Standalone `ui.engine.TextSystem` implementation for `BoardFontSet` backed by `fibrin` shaping.
+impl ui.engine.TextSystem for BoardFontSet {
+    fn line(fs: BoardFontSet, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        let pt = font.effective_pt()
+        let start = at.to_u64()
+        let end = if start + len.to_u64() > bytes.len() { bytes.len() } else { start + len.to_u64() }
+        match fs.select_face_slot(font.face) {
+            .Some(1u8) => match fs.bold {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    let w = if start < end { f.measure_utf8(bytes, start, end, pt) } else { 0.0 }
+                    return ui.engine.GlyphMetrics { w, h: lh, base: asc, cap }
+                }
+                .None => {}
+            }
+            .Some(2u8) => match fs.mono {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    let w = if start < end { f.measure_utf8(bytes, start, end, pt) } else { 0.0 }
+                    return ui.engine.GlyphMetrics { w, h: lh, base: asc, cap }
+                }
+                .None => {}
+            }
+            .Some(_) => match fs.regular {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    let w = if start < end { f.measure_utf8(bytes, start, end, pt) } else { 0.0 }
+                    return ui.engine.GlyphMetrics { w, h: lh, base: asc, cap }
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        ui.engine.TextSystem.line(DogicaText {}, font, bytes, at, len)
+    }
+
+    fn wrap(fs: BoardFontSet, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
+        let pt = font.effective_pt()
+        let start = at.to_u64()
+        let end = if start + len.to_u64() > bytes.len() { bytes.len() } else { start + len.to_u64() }
+        match fs.select_face_slot(font.face) {
+            .Some(1u8) => match fs.bold {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    let (w, lines) = f.wrap_utf8_metrics(bytes, start, end, pt, width)
+                    return ui.engine.GlyphMetrics { w, h: lh * lines.to_f32(), base: asc, cap }
+                }
+                .None => {}
+            }
+            .Some(2u8) => match fs.mono {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    let (w, lines) = f.wrap_utf8_metrics(bytes, start, end, pt, width)
+                    return ui.engine.GlyphMetrics { w, h: lh * lines.to_f32(), base: asc, cap }
+                }
+                .None => {}
+            }
+            .Some(_) => match fs.regular {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    let (w, lines) = f.wrap_utf8_metrics(bytes, start, end, pt, width)
+                    return ui.engine.GlyphMetrics { w, h: lh * lines.to_f32(), base: asc, cap }
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        ui.engine.TextSystem.wrap(DogicaText {}, font, bytes, at, len, width)
+    }
+
+    fn empty(fs: BoardFontSet, font: ui.Font) -> ui.engine.GlyphMetrics {
+        let pt = font.effective_pt()
+        match fs.select_face_slot(font.face) {
+            .Some(1u8) => match fs.bold {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    return ui.engine.GlyphMetrics { w: 0.0, h: lh, base: asc, cap }
+                }
+                .None => {}
+            }
+            .Some(2u8) => match fs.mono {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    return ui.engine.GlyphMetrics { w: 0.0, h: lh, base: asc, cap }
+                }
+                .None => {}
+            }
+            .Some(_) => match fs.regular {
+                .Some(f) => {
+                    let (asc, _, lh, cap) = f.vmetrics(pt)
+                    return ui.engine.GlyphMetrics { w: 0.0, h: lh, base: asc, cap }
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+        ui.engine.TextSystem.empty(DogicaText {}, font)
+    }
+}

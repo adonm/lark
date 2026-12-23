@@ -6,6 +6,7 @@ runtime, voice pipeline, wire protocol v2, data model, and invariants.
 
 | Document | Contents |
 | --- | --- |
+| [operations.md](operations.md) | Day-to-day runbook: VoCat onboarding, push OTA & rollback, `pkg/metrics`, debug audio ring, auth hot-reload, triage. |
 | [protocol.md](protocol.md) | Terminal wire protocol v2 catalogue (`blood/crates/lark_proto` ↔ `firmware/main/proto.h`). |
 | [endpointing.md](endpointing.md) | Host endpoint policy, Smart Turn gating, tap-to-talk, and replay measurements. |
 | [testing.md](testing.md) | Gate phases, `--fast`, Blood workspace tests, and per-area checks. |

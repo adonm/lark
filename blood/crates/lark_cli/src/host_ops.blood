@@ -85,15 +85,19 @@ pub fn escape_systemd_value(value: str) -> str {
     out
 }
 
-/// Renders `scripts/setup/lark.service` into `units_dir/lark.service` with escaped paths.
-pub fn render_systemd_unit(
-    repo: str,
-    data_home: str,
-    larkd_bin: str,
-    units_dir: str,
-    env_file: str,
-) -> str needs { std.sys.Fs } fails { CliError } {
-    let tmpl_path: str = std.path.join(std.path.join(std.path.join(repo, "scripts"), "setup"), "lark.service")
+/// Parameters for rendering `scripts/setup/lark.service` into a systemd user unit directory.
+@derive(Eq, Show)
+pub struct SystemdUnitSpec {
+    pub repo: str,
+    pub data_home: str,
+    pub larkd_bin: str,
+    pub units_dir: str,
+    pub env_file: str,
+}
+
+/// Renders `scripts/setup/lark.service` into `spec.units_dir/lark.service` with escaped paths.
+pub fn render_systemd_unit(spec: SystemdUnitSpec) -> str needs { std.sys.Fs } fails { CliError } {
+    let tmpl_path: str = std.path.join(std.path.join(std.path.join(spec.repo, "scripts"), "setup"), "lark.service")
     let tmpl: str = try {
         std.sys.Fs.read_text(tmpl_path)?
     } catch {
@@ -101,17 +105,17 @@ pub fn render_systemd_unit(
         std.Malformed { .. } => fail CliError.Io { msg: "invalid UTF-8 in unit template $tmpl_path" },
     }
     let rendered: str = tmpl
-        .replace("@REPO_DIR@", escape_systemd_value(repo))
-        .replace("@DATA_HOME@", escape_systemd_value(data_home))
-        .replace("@LARKD_BIN@", escape_systemd_value(larkd_bin))
-        .replace("@ENV_FILE@", escape_systemd_value(env_file))
+        .replace("@REPO_DIR@", escape_systemd_value(spec.repo))
+        .replace("@DATA_HOME@", escape_systemd_value(spec.data_home))
+        .replace("@LARKD_BIN@", escape_systemd_value(spec.larkd_bin))
+        .replace("@ENV_FILE@", escape_systemd_value(spec.env_file))
 
     try {
-        std.sys.Fs.make_dir_all(units_dir)?
-        let dest: str = std.path.join(units_dir, "lark.service")
+        std.sys.Fs.make_dir_all(spec.units_dir)?
+        let dest: str = std.path.join(spec.units_dir, "lark.service")
         std.sys.Fs.write_atomic(dest, std.bytes.of_str(rendered).view_of())?
     } catch {
-        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to write unit into $units_dir" },
+        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to write unit into ${spec.units_dir}" },
     }
     rendered
 }

@@ -3,9 +3,6 @@ namespace lark_llm
 /// Default primary model for interactive Lark voice and chat turns.
 pub const DEFAULT_PRIMARY: str = "opencode-go/deepseek-v4.1-flash-fast#max"
 
-/// Alias preserved for callers expecting `DEFAULT_PRIMARY_MODEL`.
-pub const DEFAULT_PRIMARY_MODEL: str = DEFAULT_PRIMARY
-
 /// Default fallback model used on stall timeout or transient 403/429/503 responses.
 pub const DEFAULT_FALLBACK: str = "opencode-go/glm-5.3-fast"
 

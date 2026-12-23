@@ -24,8 +24,7 @@ priv const WEB_USER_AGENT: str = "Lark/1.0 (https://github.com/anomalyco/lark)"
 
 /// Shared TTL LRU cache backing `lark_web` lookups across turns.
 ///
-/// Structurally non-`Discard` via `std.sync.Shared`: clone with `WebCache.share`
-/// and release with `WebCache.release`.
+/// Structurally non-`Discard` via `std.sync.Shared`: release with `WebCache.release`.
 pub struct WebCache {
     priv inner: std.sync.Shared<std.sync.Mutex<Option<cache.Cache<str, str>>>>,
 }
@@ -45,13 +44,6 @@ pub fn WebCache.new(
     }
     WebCache {
         inner: std.sync.Shared.new_mutex<Option<cache.Cache<str, str>>>(move inner_opt),
-    }
-}
-
-/// Shares a handle to the same underlying cache.
-pub fn WebCache.share(wc: WebCache) -> WebCache {
-    WebCache {
-        inner: std.sync.Shared.share(wc.inner),
     }
 }
 

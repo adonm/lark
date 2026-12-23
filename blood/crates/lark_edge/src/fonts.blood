@@ -157,7 +157,7 @@ pub fn discover_board_fonts(data_dir: str) -> (Option<lark_pixel.TtfFont>, Optio
 }
 
 /// Builds a fresh `BoardFontSet` from cached parsed faces stored in `ServerRegistry`.
-pub fn make_font_set(
+pub fn new_font_set(
     reg: Option<lark_pixel.TtfFont>,
     bold: Option<lark_pixel.TtfFont>,
 ) -> lark_pixel.BoardFontSet {

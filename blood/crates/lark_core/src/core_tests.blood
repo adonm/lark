@@ -83,22 +83,6 @@ priv fn assert_json_str(obj: view std.json.Value, key: str, want: str) needs { s
     }
 }
 
-priv fn assert_json_bool(obj: view std.json.Value, key: str, want: bool) needs { std.test.Asserts } {
-    if obj.get_view(key) is .Some(v) {
-        assert v.as_bool() == .Some(want)
-    } else {
-        assert false
-    }
-}
-
-priv fn assert_json_i64(obj: view std.json.Value, key: str, want: i64) needs { std.test.Asserts } {
-    if obj.get_view(key) is .Some(v) {
-        assert v.as_i64() == .Some(want)
-    } else {
-        assert false
-    }
-}
-
 // ---- 1. Timers tests --------------------------------------------------------
 
 test "timers: set, 2-min household dedup collapse, 8-per-station cap, update, cancel" {
@@ -773,5 +757,266 @@ test "esp-vocat ignores phantom capacitive shell buttons while hardware mute wor
         let eff_vm: Vec<UiEffect> = []
         handle_terminal_input(mut db, mut vocat, lark_proto.INPUT_KIND_MUTE_CHANGED, 0u8, 1u8, env, mut eff_vm)
         assert vocat.sensors is .Some(TerminalSensorsSnapshot { muted: true, .. })
+    }
+}
+
+// ---- pkg/verify VoCat UI mode machine model & transition conformance --------
+
+@derive(Copy, Eq, Hash)
+priv enum UiModeTag {
+    Idle,
+    RecTap,
+    RecFollowUp,
+    Thinking,
+    Speaking,
+    TimerAlert,
+    DrawerMenu,
+    Custom,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct VocatUiState {
+    pub mode: UiModeTag,
+    pub follow_up_led: bool,
+    pub has_live_bars: bool,
+}
+
+@derive(Copy, Eq)
+priv enum VocatUiAction {
+    TapSpeak,
+    FollowUpStart,
+    CommitSpeech,
+    SpeakReply,
+    PlaybackDone,
+    TimerFired,
+    DismissAlert,
+    OpenMenu,
+    ShowCustom,
+    CancelOrAbort,
+}
+
+@derive(Copy)
+priv struct VocatUiModel {}
+
+impl verify.Model<VocatUiState, VocatUiAction> for VocatUiModel {
+    fn init(_m: VocatUiModel, mut out: Vec<VocatUiState>) {
+        out.push(VocatUiState { mode: .Idle, follow_up_led: false, has_live_bars: false })
+    }
+
+    fn actions(_m: VocatUiModel, s: VocatUiState, mut out: Vec<VocatUiAction>) {
+        out.push(.CancelOrAbort)
+        match s.mode {
+            .Idle => {
+                out.push(.TapSpeak)
+                out.push(.FollowUpStart)
+                out.push(.TimerFired)
+                out.push(.OpenMenu)
+                out.push(.ShowCustom)
+            }
+            .RecTap | .RecFollowUp => {
+                out.push(.CommitSpeech)
+                out.push(.TimerFired)
+            }
+            .Thinking => {
+                out.push(.SpeakReply)
+                out.push(.TimerFired)
+            }
+            .Speaking => {
+                out.push(.PlaybackDone)
+                out.push(.TapSpeak)
+                out.push(.TimerFired)
+            }
+            .TimerAlert => {
+                out.push(.DismissAlert)
+            }
+            .DrawerMenu => {
+                out.push(.TapSpeak)
+                out.push(.TimerFired)
+            }
+            .Custom => {
+                out.push(.TapSpeak)
+                out.push(.TimerFired)
+            }
+        }
+    }
+
+    fn step(_m: VocatUiModel, _s: VocatUiState, a: VocatUiAction) -> Option<VocatUiState> {
+        let next = match a {
+            .TapSpeak => VocatUiState { mode: .RecTap, follow_up_led: false, has_live_bars: true },
+            .FollowUpStart => VocatUiState { mode: .RecFollowUp, follow_up_led: true, has_live_bars: true },
+            .CommitSpeech => VocatUiState { mode: .Thinking, follow_up_led: false, has_live_bars: false },
+            .SpeakReply => VocatUiState { mode: .Speaking, follow_up_led: false, has_live_bars: true },
+            .PlaybackDone | .DismissAlert | .CancelOrAbort => VocatUiState { mode: .Idle, follow_up_led: false, has_live_bars: false },
+            .TimerFired => VocatUiState { mode: .TimerAlert, follow_up_led: false, has_live_bars: false },
+            .OpenMenu => VocatUiState { mode: .DrawerMenu, follow_up_led: false, has_live_bars: false },
+            .ShowCustom => VocatUiState { mode: .Custom, follow_up_led: false, has_live_bars: false },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: VocatUiModel, s: VocatUiState, mut broken: Vec<verify.FailureId>) {
+        if s.follow_up_led && !(s.mode is .RecFollowUp) {
+            broken.push(verify.FailureId.invariant("vocat_ui", .Custom("led-only-in-followup")))
+        }
+        let allows_bars = (s.mode is .RecTap) || (s.mode is .RecFollowUp) || (s.mode is .Speaking)
+        if s.has_live_bars && !allows_bars {
+            broken.push(verify.FailureId.invariant("vocat_ui", .Custom("bars-only-when-active")))
+        }
+    }
+}
+
+priv fn has_stop_audio(effects: [UiEffect]) -> bool {
+    for e in effects {
+        if e is .StopAudio { .. } { return true }
+    }
+    false
+}
+
+priv fn has_cancel_rec(effects: [UiEffect]) -> bool {
+    for e in effects {
+        if e is .CancelRec { .. } { return true }
+    }
+    false
+}
+
+priv fn has_led_off(effects: [UiEffect]) -> bool {
+    for e in effects {
+        if e is .Led { cmd: lark_edge.LedCommand { mode: lark_edge.LedMode.Off, .. }, .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn run_vocat_transition_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let info = make_test_terminal_info("vocat-verify", "esp-vocat", true)
+    let state = TerminalState {
+        id: info.id.clone(),
+        station_id: "kitchen",
+        capabilities: info.capabilities,
+        info,
+    }
+    let next_stream: u32 = 1u32
+    for _step in 0u64..20u64 {
+        let prev_gen = state.listen_gen
+        let was_speaking = state.mode is .Speaking { .. }
+        let was_rec = state.mode is .Recording { .. }
+        let was_fu_led = state.follow_up_led_active
+        let op = t.pick(8u64)
+        let effects: Vec<UiEffect> = []
+        if op == 7u64 {
+            abort_terminal(mut state)
+            if !rt.always("abort-resets-idle", state.mode is .Idle && state.live_bars.is_empty() && !state.follow_up_led_active && state.listen_gen > prev_gen) {
+                return verify.Check.fail("abort", .Custom("abort-clean"), "abort_terminal did not reset cleanly")
+            }
+            continue
+        }
+        let target: TerminalMode = match op {
+            0u64 => TerminalMode.Idle,
+            1u64 => TerminalMode.Recording { intercom_target: .None, follow_up: false },
+            2u64 => {
+                state.follow_up_led_active = true
+                TerminalMode.Recording { intercom_target: .None, follow_up: true }
+            }
+            3u64 => TerminalMode.Thinking { stream_id: .None },
+            4u64 => {
+                next_stream += 1u32
+                state.live_bars = [20u8, 40u8]
+                TerminalMode.Speaking { stream_id: next_stream, caption: "Hi" }
+            }
+            5u64 => TerminalMode.TimerAlert { label: "PASTA", remaining: "00:00", ringing: true },
+            _ => TerminalMode.Drawer { drawer: DrawerName.Menu },
+        }
+        transition_mode(mut state, target.clone(), "verify", mut effects)
+
+        if !rt.always("listen-gen-strictly-increases", state.listen_gen > prev_gen) {
+            return verify.Check.fail("transition", .Custom("gen-monotonic"), "listen_gen did not increment")
+        }
+        if was_speaking {
+            let _ = rt.sometimes("left-speaking", true)
+            if !rt.always("leaving-speaking-stops-audio", has_stop_audio(effects.view_of())) {
+                return verify.Check.fail("transition", .Custom("stop-audio"), "leaving Speaking without StopAudio")
+            }
+        }
+        let next_rec_or_think = (target is .Thinking { .. }) || (target is .Recording { .. })
+        if was_rec && !next_rec_or_think {
+            let _ = rt.sometimes("cancelled-rec", true)
+            if !rt.always("leaving-rec-cancels-rec", has_cancel_rec(effects.view_of())) {
+                return verify.Check.fail("transition", .Custom("cancel-rec"), "leaving Recording without CancelRec")
+            }
+        }
+        if was_fu_led && !(target is .Recording { follow_up: true, .. }) {
+            let _ = rt.sometimes("cleared-fu-led", true)
+            if !rt.always("leaving-followup-turns-led-off", !state.follow_up_led_active && has_led_off(effects.view_of())) {
+                return verify.Check.fail("transition", .Custom("led-off"), "follow-up LED remained active")
+            }
+        }
+        if !(state.mode is .Recording { .. }) && !(state.mode is .Speaking { .. }) {
+            if !rt.always("bars-cleared-when-inactive", state.live_bars.is_empty()) {
+                return verify.Check.fail("transition", .Custom("bars-cleared"), "live_bars non-empty in inactive mode")
+            }
+        }
+    }
+    verify.Check.Pass
+}
+
+test "verify: exhaustive VoCat UI mode space & transition_mode effect invariants" {
+    let sp = verify.spec<VocatUiModel, VocatUiState, VocatUiAction>(VocatUiModel {})
+    let _space = sp.explore(verify.ExploreOptions { max_states: .Some(256u64), max_depth: .Some(16u64), deadlock: true })
+
+    let proof = verify.simulate(
+        "vocat_transition_mode",
+        verify.CampaignOptions { seed: 42u64, trials: 64u64, max_steps: 20u64 },
+    ) { mut t, mut rt =>
+        run_vocat_transition_trial(mut t, mut rt)
+    }
+    proof.assert_ok()
+}
+
+test "timers: Router.restore_timers prunes expired one-shots, advances recurring, and metrics track live activity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = lark_db.LarkDb.open_memory()?
+        let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, move db)
+        defer Router.release(move router)
+        let _ = router.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?
+
+        let t0: i64 = 1_795_651_200_000i64
+        // Schedule a 60s one-shot timer and a daily recurring timer.
+        let one = router.timer_set(SetTimerInput {
+            station_id: "kitchen",
+            edit: TimerEdit { label: .Some("Tea"), in_seconds: .Some(60.0) },
+        }, .Some(t0))?
+        let rec = router.timer_set(SetTimerInput {
+            station_id: "kitchen",
+            edit: TimerEdit { label: .Some("Standup"), in_seconds: .Some(300.0), r#recur: .Some("daily") },
+        }, .Some(t0))?
+        assert !one.id.is_empty() && !rec.id.is_empty()
+
+        // Simulate daemon restart 2 hours later: one-shot expired (pruned), daily advanced to next day.
+        let t_boot: i64 = t0 + 7_200_000i64
+        let restored = router.restore_timers(.Some(t_boot))?
+        assert restored == 1u64
+        let active = router.timer_list(.None, .Some(t_boot))?
+        assert active.len() == 1u64 && active[0u64].label == "Standup" && active[0u64].remaining_s > 0i64
+
+        // Connect a terminal, tick a due timer, and verify pkg/metrics summary + Prometheus export.
+        router.on_terminal_connected(make_test_terminal_info("vocat-met", "esp-vocat", true), .Some(t_boot))
+        let due = router.timer_set(SetTimerInput {
+            station_id: "kitchen",
+            edit: TimerEdit { label: .Some("Eggs"), in_seconds: .Some(10.0) },
+        }, .Some(t_boot))?
+        assert !due.id.is_empty()
+        let fired = router.tick_clock_and_timers(false, .Some(t_boot + 15_000i64))
+        assert fired.len() == 1u64
+
+        let summary = router.metrics_summary()
+        assert summary.terminals_online == 1i64
+        assert summary.timers_fired_total == 1u64
+        let prom = router.metrics_prometheus()
+        assert prom.contains("lark_timers_fired_total 1")
+        assert prom.contains("lark_terminals_online 1")
+
+        router.on_terminal_disconnected("vocat-met", .Some(t_boot + 20_000i64))
+        assert router.metrics_summary().terminals_online == 0i64
     }
 }

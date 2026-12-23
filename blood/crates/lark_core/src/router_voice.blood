@@ -155,6 +155,9 @@ pub fn Router.deliver_intercom(
         }
     }
 
+    if !delivered_terms.is_empty() {
+        r.metrics.intercom_sent_total.inc()
+    }
     IntercomResult {
         count: delivered_terms.len(),
         stations: delivered_stations,
@@ -227,9 +230,12 @@ priv fn speak_phrase_inner(
         }
     }
     if edge_opt is .Some(e) {
+        let tts_t0 = std.perf.now_ns()
         if (try e.speak_start(terminal_id, sid, voice_id)).is_ok() {
             if (try e.speak_chunk(terminal_id, sid, clean)) is .Err(_) { () }
             if (try e.speak_end(terminal_id, sid)) is .Err(_) { () }
+            let tts_ms = (std.perf.now_ns().saturating_sub(tts_t0)).to_f64() / 1_000_000.0
+            r.metrics.tts_turn_ms.observe(tts_ms)
         }
     }
     .Some(sid)
@@ -486,6 +492,8 @@ pub fn Router.on_commit(
             }
         }
         if fast is .Some(cmd) {
+            r.metrics.turns_total.inc()
+            r.metrics.fast_path_total.inc()
             let effects: Vec<UiEffect> = []
             let was_speaking = Shared.with_mutex(r.state) { mut st =>
                 let .Some(t) = st.terminals.remove(terminal_id) else { return false }
@@ -649,7 +657,11 @@ pub fn Router.on_commit(
     apply_ui_effects(r, think_effects)
     let .Some(turn_gen) = turn_gen_opt else { return .None }
 
+    let turn_t0 = std.perf.now_ns()
     let reply_res = try r.run_brain_prompt(station.id, prompt, .Some(now_ms))
+    let llm_ms = (std.perf.now_ns().saturating_sub(turn_t0)).to_f64() / 1_000_000.0
+    r.metrics.turns_total.inc()
+    r.metrics.llm_turn_ms.observe(llm_ms)
     let full = match reply_res {
         .Ok(txt) => txt,
         .Err(_) => "",
@@ -755,6 +767,8 @@ pub fn Router.on_commit(
         && !has_pending_custom
         && !is_closing_reply(full, final_spoken)
     let _ = speak_phrase_inner(r, terminal_id, final_spoken, .Some(now_ms), follow_up_eligible, .Some(turn_gen))
+    let e2e_ms = (std.perf.now_ns().saturating_sub(turn_t0)).to_f64() / 1_000_000.0
+    r.metrics.turn_e2e_ms.observe(e2e_ms)
     .Some(final_text)
 }
 
@@ -896,17 +910,6 @@ pub fn Router.on_playback_done_sched(
     sched_gen
 }
 
-/// Handles `playback.done` from `Edge`, settling Speaking back to Idle and arming reply windows.
-pub fn Router.on_playback_done(
-    r: Router,
-    terminal_id: str,
-    stream_id: u32,
-    aborted: bool,
-    now_ms_opt: Option<i64> = .None,
-) needs { std.sys.Fs, std.sys.Clock } {
-    let _ = r.on_playback_done_sched(terminal_id, stream_id, aborted, now_ms_opt)
-}
-
 /// Opens guarded hands-free follow-up listening after the acoustic settle delay ONLY if
 /// the terminal is still untouched (`listen_gen == expected_gen`), Idle, unmuted, enabled,
 /// and below `MAX_FOLLOW_UP_TURNS`.
@@ -980,10 +983,10 @@ pub fn Router.on_not_caught(
     r: Router,
     terminal_id: str,
     now_ms_opt: Option<i64> = .None,
-    opts: NotCaughtOptions = NotCaughtOptions {},
+    options: NotCaughtOptions = NotCaughtOptions {},
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let now_ms = now_ms_opt ?? wall_now_ms()
-    let should_speak = !opts.follow_up && opts.had_speech
+    let should_speak = !options.follow_up && options.had_speech
     let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
         if st.terminals.remove(terminal_id) is .Some(t) {
@@ -1080,26 +1083,5 @@ pub fn Router.handle_fast_edge_event(
             FastEventWork {}
         }
         _ => FastEventWork {},
-    }
-}
-
-/// Dispatches a single `lark_edge.EdgeEvent` onto `Router`.
-pub fn Router.handle_edge_event(
-    r: Router,
-    event: lark_edge.EdgeEvent,
-) needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
-    match event {
-        .Commit { terminal_id, transcript, follow_up, .. } => {
-            let _ = r.on_commit(terminal_id, transcript, .None, follow_up)
-        }
-        .NotCaught { terminal_id, had_speech, follow_up } => {
-            r.on_not_caught(terminal_id, .None, NotCaughtOptions { had_speech, follow_up })
-        }
-        _ => {
-            let work = r.handle_fast_edge_event(event)
-            for (tid, fu, gen) in work.delayed_recs {
-                r.complete_delayed_rec(tid, fu, gen)
-            }
-        }
     }
 }

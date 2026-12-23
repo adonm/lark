@@ -85,11 +85,6 @@ pub fn get_auto_listen_db(mut db: lark_db.LarkDb, station_id: str) -> bool needs
     }
 }
 
-/// Persists a station's hands-free follow-up setting in `stations`.
-pub fn set_auto_listen_db(mut db: lark_db.LarkDb, station_id: str, enabled: bool) needs { std.sys.Fs, std.sys.Clock } {
-    if (try db.patch_station(station_id, lark_db.StationPatch { auto_listen: .Some(enabled) })) is .Err(_) { () }
-}
-
 /// Sensor snapshot attached to a live terminal for UI stats, prompt footer, and `/remote`.
 @derive(std.Eq, std.Show)
 pub struct TerminalSensorsSnapshot {
@@ -111,14 +106,6 @@ pub struct ReplyContext {
     pub peer: str,
     pub armed_until: i64,
     pub announce_stream_id: Option<u32> = .None,
-}
-
-/// Paired Delta Chat contact item for household management.
-@derive(std.Eq, std.Show)
-pub struct PairedContactItem {
-    pub id: i64,
-    pub name: str,
-    pub address: str,
 }
 
 /// Mutable runtime state for one connected hardware terminal.

@@ -1,0 +1,14 @@
+/// Benchmarks for `lark_onnx` Whisper log-mel spectrogram extraction and Silero VAD step loop.
+namespace lark_onnx
+
+/// Benchmarks 1-second 16 kHz PCM16 Whisper 80-mel spectrogram extraction (Smart Turn hot path).
+pub fn bench_onnx_whisper_mel_1s(mut b: std.perf.Bencher) -> u64 {
+    let ext = WhisperMelExtractor.new()
+    let pcm = Vec.filled(32_000u64, 0x10u8)
+    let acc: u64 = 0u64
+    while b.step() {
+        let mel = ext.extract_pcm16(pcm.view_of())
+        acc = acc.wrapping_add(mel.len())
+    }
+    acc
+}

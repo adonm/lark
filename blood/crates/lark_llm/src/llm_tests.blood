@@ -340,7 +340,12 @@ test "parse_agent_markdown parses frontmatter permissions and body" {
     assert (try parse_agent_markdown("---\ndescription: oops\nno end")).is_err()
     assert (try parse_agent_markdown("---\ndescription: ok\n---\n   ")).is_err()
 
-    let sys = build_station_system_prompt(def.system, "Kitchen", "Maya", "juniper", "Perth")
+    let sys = build_station_system_prompt(def.system, StationPromptContext {
+        station_name: "Kitchen",
+        owner_name: "Maya",
+        voice: "juniper",
+        weather_location: "Perth",
+    })
     assert sys.contains("Station: Kitchen")
     assert sys.contains("Primary user: Maya")
     assert sys.contains("Voice: juniper")
@@ -1322,4 +1327,164 @@ test "web html stripping, SSRF guard, Exa MCP parser, and Gemini googleSearch re
     let exa_parsed = parse_exa_mcp_response("event: message\ndata: {\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Blood language\"}]}}\n\n")
     assert exa_parsed == .Some("Blood language")
     assert parse_exa_mcp_response("{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Plain JSON\"}]}}") == .Some("Plain JSON")
+}
+
+// ---- pkg/verify SpeculationGate stateful verification -----------------------
+
+priv fn run_speculation_gate_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    let gate = SpeculationGate.new()
+    defer SpeculationGate.release(move gate)
+
+    let tok_a: Option<SpecToken> = .None
+    let state_a: u8 = 0u8 // 0=none, 1=pending, 2=aborted
+    let tok_b: Option<SpecToken> = .None
+    let state_b: u8 = 0u8
+
+    for _step in 0u64..24u64 {
+        let sess_idx = t.pick(2u64)
+        let sid = if sess_idx == 0u64 { "sess-a" } else { "sess-b" }
+        let cur_state = if sess_idx == 0u64 { state_a } else { state_b }
+        let cur_tok = if sess_idx == 0u64 { tok_a.clone() } else { tok_b.clone() }
+        let op = t.pick(5u64)
+
+        if op == 0u64 {
+            // begin
+            let res = try gate.begin(sid)
+            if cur_state == 1u8 {
+                let ok = res is .Err(_)
+                let _ = rt.sometimes("duplicate-begin-rejected", ok)
+                if !rt.always("pending-blocks-duplicate-begin", ok) {
+                    return verify.Check.fail("begin", .Custom("dup-pending"), "second begin succeeded while pending")
+                }
+            } else {
+                match res {
+                    .Ok(tok) => {
+                        if sess_idx == 0u64 {
+                            tok_a = .Some(tok)
+                            state_a = 1u8
+                        } else {
+                            tok_b = .Some(tok)
+                            state_b = 1u8
+                        }
+                        if !rt.always("begin-marks-active", gate.is_active(sid)) {
+                            return verify.Check.fail("begin", .Custom("not-active"), "session not active after begin")
+                        }
+                    }
+                    .Err(e) => return verify.Check.fail("begin", .Custom("begin-failed"), std.text.show(e)),
+                }
+            }
+        } else if op == 1u64 {
+            // promote
+            if cur_tok is .Some(tok) {
+                gate.promote(tok)
+                if cur_state == 1u8 {
+                    let _ = rt.sometimes("promoted-pending", true)
+                    if sess_idx == 0u64 {
+                        tok_a = .None
+                        state_a = 0u8
+                    } else {
+                        tok_b = .None
+                        state_b = 0u8
+                    }
+                    if !rt.always("promote-clears-active", !gate.is_active(sid)) {
+                        return verify.Check.fail("promote", .Custom("still-active"), "session active after promote")
+                    }
+                } else if cur_state == 2u8 {
+                    // Promoting an aborted slot removes it without resurrecting pending state.
+                    if sess_idx == 0u64 {
+                        tok_a = .None
+                        state_a = 0u8
+                    } else {
+                        tok_b = .None
+                        state_b = 0u8
+                    }
+                }
+            }
+        } else if op == 2u64 {
+            // abort
+            if cur_tok is .Some(tok) && cur_state == 1u8 {
+                gate.abort(tok, "verify abort")
+                let _ = rt.sometimes("aborted-pending", true)
+                if sess_idx == 0u64 { state_a = 2u8 } else { state_b = 2u8 }
+                if !rt.always("abort-keeps-barrier-active", gate.is_active(sid)) {
+                    return verify.Check.fail("abort", .Custom("barrier-dropped"), "aborted slot vanished before release_token")
+                }
+            }
+        } else if op == 3u64 {
+            // release_token
+            if cur_tok is .Some(tok) {
+                gate.release_token(tok)
+                if cur_state == 2u8 {
+                    let _ = rt.sometimes("released-aborted", true)
+                }
+                if sess_idx == 0u64 {
+                    tok_a = .None
+                    state_a = 0u8
+                } else {
+                    tok_b = .None
+                    state_b = 0u8
+                }
+                if !rt.always("release-clears-active", !gate.is_active(sid)) {
+                    return verify.Check.fail("release_token", .Custom("still-active"), "session active after release_token")
+                }
+            }
+        } else {
+            // Cross-session isolation invariant
+            let want_a = state_a != 0u8
+            let want_b = state_b != 0u8
+            if !rt.always("session-isolation", gate.is_active("sess-a") == want_a && gate.is_active("sess-b") == want_b) {
+                return verify.Check.fail("check", .Custom("isolation"), "session active state diverged from model")
+            }
+        }
+    }
+    verify.Check.Pass
+}
+
+test "verify: SpeculationGate stateful promote, abort barrier, release, and isolation" {
+    let proof = verify.simulate(
+        "speculation_gate",
+        verify.CampaignOptions { seed: 77u64, trials: 80u64, max_steps: 24u64 },
+    ) { mut t, mut rt =>
+        run_speculation_gate_trial(mut t, mut rt)
+    }
+    proof.assert_ok()
+}
+
+test "pbt: strip_html_to_text respects bounds, strips scripts/tags, and never leaks secrets" {
+    let atoms: [str; 12] = [
+        "<p>", "</p>", "<div>", "</div>", "<script>SECRET_JS_99</script>",
+        "<style>body{color:red}</style>", "<!-- SECRET_COMMENT -->", "<nav>menu</nav>",
+        "Hello &amp; world", "café &#33; &nbsp;", "<b>bold</b>", "plain text ",
+    ]
+    verify.property(verify.TrialOptions { seed: 314u64, trials: 120u64 }) { mut t =>
+        let n = t.uint_span(1u64, 14u64)
+        let html: str = "<html><head><title>Doc &amp; Title</title></head><body>"
+        for _ in 0u64..n {
+            let idx = t.pick(12u64)
+            html.push(atoms[idx])
+        }
+        html.push("</body></html>")
+        let cap = t.uint_span(8u64, 120u64)
+        let (title, body) = strip_html_to_text(html, cap)
+        let ok_title = title == "Doc & Title"
+        let n_chars: u64 = 0u64
+        for _ in body.chars() { n_chars += 1u64 }
+        let ok_len = n_chars <= cap + 3u64
+        let no_secret = !body.contains("SECRET_JS_99") && !body.contains("SECRET_COMMENT") && !body.contains("<script")
+        ok_title && ok_len && no_secret
+    }
+}
+
+test "pbt: SSRF guard blocks all private IPv4 ranges and allows public hosts" {
+    verify.property(verify.TrialOptions { seed: 271u64, trials: 120u64 }) { mut t =>
+        let a = t.uint_span(0u64, 255u64)
+        let b = t.uint_span(0u64, 255u64)
+        let c = t.uint_span(0u64, 255u64)
+        let priv_10 = is_private_or_local_url("http://10.${a}.${b}.${c}/x")
+        let priv_127 = is_private_or_local_url("http://127.${a}.${b}.${c}/x")
+        let priv_192 = is_private_or_local_url("https://192.168.${b}.${c}/x")
+        let priv_169 = is_private_or_local_url("http://169.254.${b}.${c}/latest/meta-data")
+        let pub_ok = !is_private_or_local_url("https://example.org/item/${a}")
+        priv_10 && priv_127 && priv_192 && priv_169 && pub_ok
+    }
 }

@@ -65,6 +65,7 @@ timeit blood phase_blood
 timeit c-host phase_c_host
 timeit hygiene phase_hygiene
 timeit diagrams phase_diagrams
+timeit doc-sync phase_doc_sync
 
 # Record the last green full gate for --fast's default base.
 if [[ $# == 0 ]]; then

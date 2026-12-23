@@ -11,6 +11,7 @@ Package {
         Dep { name: "lark_llm", source: .Path { path: "../lark_llm" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "jsonrpc", source: .Blood, caps: [] }
+        Dep { name: "metrics", source: .Blood }
         Dep { name: "time", source: .Blood, caps: [.Fs] }
     ]
     test_deps: [

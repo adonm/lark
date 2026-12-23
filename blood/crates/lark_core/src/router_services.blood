@@ -508,6 +508,7 @@ pub fn Router.tick_timers(
         st.timers.tick_due(mut st.db, now_ms)?
     }
     if !fired.is_empty() {
+        r.metrics.timers_fired_total.add(fired.len())
         let _ = r.notifier.notify()
     }
     for t in fired {
@@ -551,7 +552,7 @@ pub fn Router.tick_timers(
                     if (try r.audio_tune(t.station_id, TIMER_TUNE_TEMPO.to_i64(), "chime", tune.view_of(), .Some(t.label.clone()))) is .Err(_) { () }
                 }
             }
-            if !t.say.trim().is_empty() {
+            if !t.wake_agent && !t.say.trim().is_empty() {
                 let _ = r.speak_phrase(tid, t.say, .Some(now_ms))
             }
         }
@@ -559,15 +560,28 @@ pub fn Router.tick_timers(
     fired
 }
 
+/// Restores persisted timers on startup: deletes stale expired one-shot timers and
+/// advances missed recurring timers to their next future occurrence.
+pub fn Router.restore_timers(
+    r: Router,
+    now_ms_opt: Option<i64> = .None,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { TimerError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    Shared.with_mutex(r.state) { mut st =>
+        st.timers.restore(mut st.db, now_ms)?
+    }
+}
+
 /// 1-second daemon tick: fires due timers, expires timed `Custom` cards / `LED`s,
 /// and redraws Idle instrument faces when the clock minute or timer countdown changes.
+/// Returns any fired timers so the daemon tick loop can run `wake_timer` for `wake_agent` ones.
 pub fn Router.tick_clock_and_timers(
     r: Router,
     background: bool = true,
     now_ms_opt: Option<i64> = .None,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) -> Vec<Timer> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let now_ms = now_ms_opt ?? wall_now_ms()
-    if (try r.tick_timers(.Some(now_ms))) is .Err(_) { () }
+    let fired: Vec<Timer> = (try r.tick_timers(.Some(now_ms))).ok() ?? []
 
     let effects: Vec<UiEffect> = []
     let cur_min = now_ms / 60_000i64
@@ -617,6 +631,7 @@ pub fn Router.tick_clock_and_timers(
     if !effects.is_empty() {
         apply_ui_effects(r, effects)
     }
+    fired
 }
 
 /// Verifies a scoped remote bearer/cookie token in constant time.
@@ -684,32 +699,6 @@ pub fn Router.remote_list_tunnels(r: Router) -> Vec<TunnelInfo> {
 }
 
 // ---- Single Household Delta Chat facade -------------------------------------
-
-/// Starts the single household `DcService` and ensures the household Chatmail bot account exists.
-pub fn Router.dc_start_and_ensure(
-    r: Router,
-    now_ms_opt: Option<i64> = .None,
-) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { DeltaChatError } {
-    let now_ms = now_ms_opt ?? wall_now_ms()
-    let aid = Shared.with_mutex(r.state) { mut st =>
-        let dc_slot = std.mem.replace(mut st.dc, .None)
-        let .Some(dc) = move dc_slot else {
-            fail DeltaChatError { msg: "Delta Chat disabled" }
-        }
-        let res: Result<i64, DeltaChatError> = try {
-            dc.start()?
-            dc.ensure_household(mut st.db, now_ms)?
-        }
-        let prev = std.mem.replace(mut st.dc, .Some(move dc))
-        if move prev is .Some(extra) { DcService.close(move extra) }
-        match res {
-            .Ok(id) => id,
-            .Err(e) => fail e,
-        }
-    }
-    let _ = r.notifier.notify()
-    aid
-}
 
 /// Returns the household Delta Chat pairing QR invite URL (live RPC or cached `dc_pairing_qr` meta).
 pub fn Router.dc_pairing_qr(r: Router) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { DeltaChatError } {
