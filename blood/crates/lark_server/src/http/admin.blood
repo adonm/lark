@@ -399,7 +399,7 @@ pub fn handle_admin(
     router: lark_core.Router,
     req: HttpRequest,
 ) -> HttpResponse
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
     fails { HttpError } {
     require_admin_auth(config, req)?
     let path = req.path
@@ -1011,7 +1011,7 @@ priv fn handle_station_item(
     router: lark_core.Router,
     req: HttpRequest,
 ) -> HttpResponse
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
     fails { HttpError } {
     let tail_view: view str = req.path[14u64..req.path.len()]
     let tail = tail_view.to_owned()

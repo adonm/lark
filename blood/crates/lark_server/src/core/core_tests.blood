@@ -695,7 +695,11 @@ test "router: household snapshot, intercom, weather, live audio bars, TimerAlert
         assert parse_confirm_reply("The boiling point of water is 100 degrees.") is .None
 
         // Fast-path weather & volume via on_commit + RouterToolHost.
-        provide { RouterToolHost(router.tool_host_box()) } {
+        provide {
+            http.LiteralLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            RouterToolHost(router.tool_host_box()),
+        } {
             let wx_reply = router.on_commit("term-office", "what's the weather", .Some(1_795_651_210_000i64))
             assert wx_reply == .Some("23 degrees and clear in Perth.")
 
@@ -736,7 +740,11 @@ test "router: household snapshot, intercom, weather, live audio bars, TimerAlert
 
         let cancel_src = std.tasks.CancelSource.new()
         cancel_src.cancel()
-        provide { RouterToolHost(router.tool_host_box()) } {
+        provide {
+            http.LiteralLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            RouterToolHost(router.tool_host_box()),
+        } {
             let cancelled_res = try router.run_brain_prompt_streaming(
                 "kitchen",
                 "hello",

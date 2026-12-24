@@ -20,7 +20,7 @@ Host C tests (`phase_c_host`) auto-detect a working ASan/UBSan C compiler via
 `clang`) by compiling and running a tiny probe binary — no manual `CC=` is
 needed on hosts whose default `gcc` lacks `libasan`.
 
-Firmware source is `0.31.0` for ESP-VoCat v1.2 (linking native Xtensa LX7
+Firmware source is `0.31.1` for ESP-VoCat v1.2 (linking native Xtensa LX7
 Blood from `firmware/blood_fw/` when `blood-esp` and `esp-clang` are installed,
 with a clean C fallback on stock CI runners). CI (`.github/workflows/check.yml`)
 builds the VoCat firmware image on pull requests as well as pushes to `main`,

@@ -1594,3 +1594,11 @@ pub fn Router.refresh_station(
     }
     apply_ui_effects(r, effects)
 }
+
+/// Runs a SQLite WAL checkpoint on the router's database (`truncate = false` uses non-blocking
+/// `PASSIVE` for background ticks; `truncate = true` flushes and shrinks `-wal` on clean shutdown).
+pub fn Router.checkpoint_db(r: Router, truncate: bool = false) -> bool needs { std.sys.Fs } {
+    Shared.with_mutex(r.state) { mut st =>
+        (try st.db.checkpoint(truncate)).is_ok()
+    }
+}

@@ -12,6 +12,7 @@
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "frame.h"
 #include "freertos/FreeRTOS.h"
@@ -637,19 +638,40 @@ static void run_session(uint32_t session)
     }
 }
 
+static void check_offline_self_heal(int64_t *offline_since_us, bool *wifi_cycled)
+{
+    int64_t now_us = esp_timer_get_time();
+    if (*offline_since_us == 0) *offline_since_us = now_us;
+    net_offline_action_t act = net_offline_check(now_us, *offline_since_us, *wifi_cycled);
+    if (act == NET_OFFLINE_CYCLE_WIFI) {
+        *wifi_cycled = true;
+        wifi_force_reconnect();
+    } else if (act == NET_OFFLINE_REBOOT) {
+        ESP_LOGW(TAG, "Offline for >= %d ms; rebooting to recover network stack", NET_OFFLINE_REBOOT_MS);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        esp_restart();
+    }
+}
+
 static void service_task(void *arg)
 {
     (void)arg;
     net_backoff_init(&backoff);
+    int64_t offline_since_us = esp_timer_get_time();
+    bool wifi_cycled = false;
     for (;;) {
         if (!atomic_load(&wifi_online)) {
             close_sockets();
-            while (!atomic_load(&wifi_online)) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            while (!atomic_load(&wifi_online)) {
+                check_offline_self_heal(&offline_since_us, &wifi_cycled);
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(15000));
+            }
             continue;
         }
         uint32_t session = 0;
         if (!open_connection(&session)) {
             close_sockets();
+            check_offline_self_heal(&offline_since_us, &wifi_cycled);
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(net_backoff_delay_ms(&backoff)));
             net_backoff_failed(&backoff);
             continue;
@@ -659,11 +681,14 @@ static void service_task(void *arg)
         bool welcomed = atomic_load(&ready_session) == session;
         close_sockets();
         if (welcomed) {
-            // WELCOME already reset the delay; retry a healthy session quickly.
+            // WELCOME confirmed a healthy link; reset offline timer and retry quickly.
+            offline_since_us = esp_timer_get_time();
+            wifi_cycled = false;
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
         } else {
             // Any failed or rejected handshake retries with bounded backoff so
             // a server-side fix recovers without a reboot.
+            check_offline_self_heal(&offline_since_us, &wifi_cycled);
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(net_backoff_delay_ms(&backoff)));
             net_backoff_failed(&backoff);
         }

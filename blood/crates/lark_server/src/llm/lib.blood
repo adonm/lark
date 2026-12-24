@@ -369,25 +369,18 @@ priv fn watch_cancel_bridge(
     }
 }
 
-/// Runs a companion turn using Blood's native `http.Client.Reactor` (TLS 1.3 via
-/// `std.sys.TlsRoots` and `http.DnsLookup`). Automatically enables cleartext/private
-/// loopback when `brain.auth.allow_http_private` is true.
+/// Runs a companion turn over a caller-provided (e.g. daemon-wide pooled) `http.Client`,
+/// bridging an external `CancelToken` into a scoped cancellation token so keep-alive TLS 1.3
+/// connections stay warm across turns without sacrificing barge-in cancellation.
 pub fn Brain.run_turn(
     mut brain: Brain,
     input: TurnInput,
     mut db: lark_db.LarkDb,
     cancel: Option<std.tasks.CancelToken>,
     on_delta: str -> (),
-) -> TurnResult needs { ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { LlmError } {
+) -> TurnResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
     if cancel is .Some(ctok) && ctok.is_cancelled() {
         fail LlmError.Cancelled
-    }
-    let cfg = if brain.auth.allow_http_private {
-        http.ClientReactorConfig.default()
-            .with_allow_http(true)
-            .with_allow_private_ips(true)
-    } else {
-        http.ClientReactorConfig.default()
     }
     match cancel {
         .Some(ext_tok) => {
@@ -398,11 +391,7 @@ pub fn Brain.run_turn(
                 let watcher = fork {
                     watch_cancel_bridge(ext_tok, inner_tok, done_flag.share())
                 }
-                let out = try {
-                    provide { http.DnsLookup, http.Client.Reactor(cfg) } {
-                        brain.run_turn_with_client(input, mut db, .Some(ext_tok), on_delta)?
-                    }
-                }
+                let out = try brain.run_turn_with_client(input, mut db, .Some(ext_tok), on_delta)
                 Shared.with(done_flag) { a => a.store(true, .Release) }
                 std.tasks.Task.join_ok(move watcher)
                 out
@@ -412,8 +401,6 @@ pub fn Brain.run_turn(
                 .Err(e) => fail e,
             }
         }
-        .None => provide { http.DnsLookup, http.Client.Reactor(cfg) } {
-            brain.run_turn_with_client(input, mut db, .None, on_delta)?
-        },
+        .None => brain.run_turn_with_client(input, mut db, .None, on_delta)?,
     }
 }

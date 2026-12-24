@@ -24,6 +24,11 @@ enum {
     NET_HANDSHAKE_TIMEOUT_MS = 5000,
     NET_RX_TIMEOUT_AWAKE_MS = 35000,
     NET_RX_TIMEOUT_SLEEPING_MS = 75000,
+    // Long-disconnect self-heal thresholds: cycle Wi-Fi after 2 min offline,
+    // reboot cleanly after 5 min continuous disconnect so a wedged radio/DHCP
+    // state never strands a room station permanently.
+    NET_OFFLINE_WIFI_CYCLE_MS = 120000,
+    NET_OFFLINE_REBOOT_MS = 300000,
 };
 
 // Backoff is always bounded. A bad token or protocol version keeps retrying,
@@ -200,4 +205,19 @@ static inline int64_t net_rx_timeout_ms(bool welcomed, bool sleeping)
 static inline bool net_rx_timed_out(int64_t now_us, int64_t last_rx_us, bool welcomed, bool sleeping)
 {
     return (now_us - last_rx_us) > net_rx_timeout_ms(welcomed, sleeping) * 1000LL;
+}
+
+typedef enum {
+    NET_OFFLINE_NONE = 0,
+    NET_OFFLINE_CYCLE_WIFI = 1,
+    NET_OFFLINE_REBOOT = 2,
+} net_offline_action_t;
+
+static inline net_offline_action_t net_offline_check(int64_t now_us, int64_t offline_since_us, bool wifi_cycled)
+{
+    if (offline_since_us <= 0 || now_us <= offline_since_us) return NET_OFFLINE_NONE;
+    int64_t elapsed_ms = (now_us - offline_since_us) / 1000LL;
+    if (elapsed_ms >= NET_OFFLINE_REBOOT_MS) return NET_OFFLINE_REBOOT;
+    if (!wifi_cycled && elapsed_ms >= NET_OFFLINE_WIFI_CYCLE_MS) return NET_OFFLINE_CYCLE_WIFI;
+    return NET_OFFLINE_NONE;
 }

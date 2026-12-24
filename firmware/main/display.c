@@ -62,6 +62,9 @@ static struct {
     bool active;
     lark_ticker_t cfg;
     uint16_t *strip_px;
+    size_t strip_cap;
+    uint16_t *scratch_px;
+    size_t scratch_cap;
     int64_t started_us;
     int last_scroll_px;
 } ticker_state;
@@ -304,8 +307,6 @@ void display_set_link(bool connected)
     display_state_set_link(&disp_state, connected);
     first_frame = connected;
     display_pkt_queue_clear(&pkt_queue, free);
-    free(ticker_state.strip_px);
-    ticker_state.strip_px = NULL;
     ticker_state.active = false;
     ticker_state.last_scroll_px = -1;
     vu_state.cfg.mode = LARK_VU_OFF;
@@ -385,8 +386,6 @@ bool display_apply_ticker(const uint8_t *data, size_t len)
     if (!lark_decode_ticker(data, len, &cfg)) return false;
     if (!cfg.strip_w || !cfg.h || !cfg.view_w) {
         xSemaphoreTake(fb_lock, portMAX_DELAY);
-        free(ticker_state.strip_px);
-        ticker_state.strip_px = NULL;
         ticker_state.active = false;
         ticker_state.last_scroll_px = -1;
         xSemaphoreGive(fb_lock);
@@ -397,9 +396,19 @@ bool display_apply_ticker(const uint8_t *data, size_t len)
     const uint8_t *payload = data + sizeof(cfg);
     size_t payload_len = len - sizeof(cfg);
     size_t expected_bytes = (size_t)cfg.strip_w * (size_t)cfg.h * sizeof(uint16_t);
-    uint16_t *buf = heap_caps_malloc(expected_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!buf) buf = heap_caps_malloc(expected_bytes, MALLOC_CAP_8BIT);
-    if (!buf) return false;
+
+    // Reuse a persistent PSRAM scratch buffer (swapped atomically with strip_px under fb_lock)
+    // so repeated ticker updates cause zero steady-state PSRAM heap fragmentation.
+    if (expected_bytes > ticker_state.scratch_cap) {
+        size_t alloc_bytes = expected_bytes < 65536 ? 65536 : expected_bytes;
+        uint16_t *grown = heap_caps_malloc(alloc_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!grown) grown = heap_caps_malloc(alloc_bytes, MALLOC_CAP_8BIT);
+        if (!grown) return false;
+        free(ticker_state.scratch_px);
+        ticker_state.scratch_px = grown;
+        ticker_state.scratch_cap = alloc_bytes;
+    }
+    uint16_t *buf = ticker_state.scratch_px;
 
     bool ok = false;
     if (cfg.codec == LARK_CODEC_RAW) {
@@ -410,23 +419,22 @@ bool display_apply_ticker(const uint8_t *data, size_t len)
     } else if (cfg.codec == LARK_CODEC_LZ4) {
         ok = frame_lz4_decompress(payload, payload_len, (uint8_t *)buf, expected_bytes);
     }
-    if (!ok) {
-        free(buf);
-        return false;
-    }
+    if (!ok) return false;
 
     xSemaphoreTake(fb_lock, portMAX_DELAY);
     bool applied = false;
     if (disp_state.linked) {
-        free(ticker_state.strip_px);
-        ticker_state.strip_px = buf;
+        uint16_t *old_px = ticker_state.strip_px;
+        size_t old_cap = ticker_state.strip_cap;
+        ticker_state.strip_px = ticker_state.scratch_px;
+        ticker_state.strip_cap = ticker_state.scratch_cap;
+        ticker_state.scratch_px = old_px;
+        ticker_state.scratch_cap = old_cap;
         ticker_state.cfg = cfg;
         ticker_state.active = true;
         ticker_state.started_us = esp_timer_get_time();
         ticker_state.last_scroll_px = -1;
         applied = true;
-    } else {
-        free(buf);
     }
     xSemaphoreGive(fb_lock);
     if (applied) {

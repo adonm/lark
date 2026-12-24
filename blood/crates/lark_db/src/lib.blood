@@ -432,3 +432,24 @@ pub fn LarkDb.query_raw(mut ldb: LarkDb, sql: str) -> bsqlite.RowSet needs { std
 pub fn LarkDb.exec_raw(mut ldb: LarkDb, sql: str) needs { std.sys.Fs } fails { DbError } {
     db_exec(mut ldb, sql)?
 }
+
+/// Runs a SQLite WAL checkpoint (`PASSIVE` for non-blocking background flushes,
+/// or `TRUNCATE` on clean shutdown to shrink the `-wal` file back to zero).
+/// Returns `(busy, log_pages, checkpointed_pages)` (or `(0, 0, 0)` for `:memory:`).
+pub fn LarkDb.checkpoint(mut ldb: LarkDb, truncate: bool = false) -> (i64, i64, i64)
+    needs { std.sys.Fs } fails { DbError } {
+    if ldb.path.is_empty() || ldb.path == ":memory:" {
+        return (0i64, 0i64, 0i64)
+    }
+    let pragma = if truncate {
+        "PRAGMA wal_checkpoint(TRUNCATE)"
+    } else {
+        "PRAGMA wal_checkpoint(PASSIVE)"
+    }
+    let rs = db_returning(mut ldb, pragma)?
+    if rs.rows.is_empty() {
+        return (0i64, 0i64, 0i64)
+    }
+    let row = rs.rows[0]
+    (col_i64(row, 0u64), col_i64(row, 1u64), col_i64(row, 2u64))
+}

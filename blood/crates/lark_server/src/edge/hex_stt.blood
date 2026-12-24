@@ -227,6 +227,33 @@ priv fn build_hex_request(
     req
 }
 
+/// Probes whether the Hex STT HTTP server is responsive on loopback (returns `true` for any
+/// non-5xx HTTP response within 1 s, catching hung/deadlocked processes whose PID is still alive).
+pub fn hex_probe_ready_url(endpoint: HexEndpoint) -> bool needs { http.Client } {
+    let base = trim_trailing_slashes(endpoint.base_url.trim())
+    if base.is_empty() {
+        return false
+    }
+    let base_req = http.ClientRequest.get("$base/v2/health").with_timeout(http.ClientTimeout {
+        connect_ms: 500,
+        headers_ms: 1000,
+        total_ms: 1000,
+        idle_ms: 1000,
+    })
+    let req = if !endpoint.token.is_empty() {
+        match (try base_req.with_bearer(endpoint.token)) {
+            .Ok(r) => r,
+            .Err(_) => return false,
+        }
+    } else {
+        base_req
+    }
+    if (try http_execute_loopback(req)) is .Ok(res) {
+        return res.status > 0u16 && res.status < 500u16
+    }
+    false
+}
+
 /// Calls Hex STT model preparation (`POST /v2/models/prepare`, falling back to
 /// Hex v2 `/models/{model}/prepare` if the server uses the embedded path layout).
 pub fn hex_prepare_url(

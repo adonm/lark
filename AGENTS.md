@@ -1,6 +1,6 @@
 # Lark Agent Guide
 
-Unified native Blood household voice & screen instrument (`lark.service` running `larkd`: `pkg/http` `BoundServer` HTTP `:8765` with lock-free `pkg/ratelimit` + pure-Blood `http.HtmlBuf` Braun/TE `/remote` UI, TCP `:8766`, `pkg/bsqlite` v2, `pkg/http` + `pkg/tls` LLM & `lark_web` online lookup + Open-Meteo weather, `pkg/ui` headless board renderer + bundled `Departure Mono` WOFF2 via `adonm/blood-woff` & `rockorager.dev/fibrin` + `adonm/blood-qr` + `pkg/lz4` + `pkg/cache`, pure-Blood `pkg/proto` + `pkg/blas` ONNX VAD/Smart Turn, `pkg/schedule`, `pkg/config`, `pkg/log`, single household Delta Chat bot) + ESP-VoCat v1.2 firmware (`v0.29.0`) over wire protocol `v2`.
+Unified native Blood household voice & screen instrument (`lark.service` running `larkd`: `pkg/http` `BoundServer` HTTP `:8765` with lock-free `pkg/ratelimit` + pure-Blood `http.HtmlBuf` Braun/TE `/remote` UI, daemon-wide pooled `http.Client.Reactor`, TCP `:8766`, `pkg/bsqlite` v2 with periodic/shutdown WAL checkpointing, `pkg/http` + `pkg/tls` LLM & `lark_web` online lookup + Open-Meteo weather, `pkg/ui` headless board renderer + bundled `Departure Mono` WOFF2 via `adonm/blood-woff` & `rockorager.dev/fibrin` + `adonm/blood-qr` + `pkg/lz4` + `pkg/cache`, pure-Blood `pkg/proto` + `pkg/blas` ONNX VAD/Smart Turn, `pkg/schedule`, `pkg/config`, `pkg/log`, single household Delta Chat bot) + ESP-VoCat v1.2 firmware (`v0.31.1`, ESP-IDF 5.5 + native Xtensa LX7 Blood `firmware/blood_fw`) over wire protocol `v2`.
 
 ## Verification Gates
 
@@ -27,5 +27,5 @@ Unified native Blood household voice & screen instrument (`lark.service` running
 
 ## Policy & Docs
 
-- Zero-shim & breaking-change policy: `.opencode/skills/lark-upgrade/SKILL.md`
+- Zero-shim policy: enforced by `lark check-repo --shims-only` (no compatibility shims or dead fallbacks).
 - Testing matrix & specs: `docs/testing.md`, `docs/protocol.md`, `docs/endpointing.md`

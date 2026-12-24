@@ -137,10 +137,14 @@ pub fn main() -> u8 {
         let sig_watcher: Option<std.sys.SignalWatcher> =
             (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])).ok()
 
-        let http_cfg = http.ClientFetchConfig {
-            allow_http: true,
-            allow_private_ips: true,
-        }
+        // Single daemon-wide leader-follower HTTP/TLS connection pool shared across
+        // LLM streaming turns, auth refreshes, web lookups, weather, and loopback speech probes.
+        let reactor_cfg = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+            .with_idle_pool_timeout_ms(90_000u64)
+            .with_max_idle_per_host(8u64)
+            .with_max_idle_total(32u64)
         provide {
             std.Log.Null,
         } {
@@ -149,7 +153,7 @@ pub fn main() -> u8 {
                 std.sys.Env.Snapshot,
                 std.tasks.Tasks = std.tasks.PoolTasks,
                 http.DnsLookup,
-                http.ClientFetch(http_cfg),
+                http.Client.Reactor(reactor_cfg),
             } {
                 run_cli_daemon(flags, move sig_watcher)
             }

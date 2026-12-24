@@ -172,6 +172,19 @@ static void test_rx_watchdog_timeouts(void)
     assert(net_rx_timed_out(t0 + 75000001LL, t0, true, true));
 }
 
+static void test_offline_self_heal_policy(void)
+{
+    int64_t t0 = 10000000LL;
+    assert(net_offline_check(t0, 0, false) == NET_OFFLINE_NONE);
+    assert(net_offline_check(t0 + 119999000LL, t0, false) == NET_OFFLINE_NONE);
+    assert(net_offline_check(t0 + 120000000LL, t0, false) == NET_OFFLINE_CYCLE_WIFI);
+    // Once Wi-Fi has already been cycled, do not spam cycles; wait for reboot cap.
+    assert(net_offline_check(t0 + 120000000LL, t0, true) == NET_OFFLINE_NONE);
+    assert(net_offline_check(t0 + 299999000LL, t0, true) == NET_OFFLINE_NONE);
+    assert(net_offline_check(t0 + 300000000LL, t0, true) == NET_OFFLINE_REBOOT);
+    assert(net_offline_check(t0 + 300000000LL, t0, false) == NET_OFFLINE_REBOOT);
+}
+
 int main(void)
 {
     test_backoff_needs_welcome_to_reset();
@@ -179,6 +192,7 @@ int main(void)
     test_rec_tx_ring_fifo_and_end_reservation();
     test_ack_newest_stream_wins();
     test_rx_watchdog_timeouts();
+    test_offline_self_heal_policy();
     puts("PASS reconnect backoff, rec_tx_ring FIFO, TTS ack and RX watchdog policy");
     return 0;
 }

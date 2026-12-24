@@ -220,7 +220,7 @@ priv fn run_admin_and_remote_checks(port: u16, remote_tok: str) -> Option<str>
 }
 
 test "http: loopback admin API, Braun/TE /remote SSR, CSRF guard & form actions" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()) } {
         let tmp = std.test.TempDir.with_prefix("lark-http-test")?
         defer std.test.TempDir.close_quiet(move tmp)
 
@@ -251,7 +251,7 @@ test "http: loopback admin API, Braun/TE /remote SSR, CSRF guard & form actions"
 }
 
 test "http: lock-free pkg/ratelimit AtomicLimiter returns 429 with Retry-After on burst overflow" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()) } {
         let tmp = std.test.TempDir.with_prefix("lark-http-rl")?
         defer std.test.TempDir.close_quiet(move tmp)
 
@@ -294,7 +294,7 @@ test "http: lock-free pkg/ratelimit AtomicLimiter returns 429 with Retry-After o
 }
 
 test "http: /api/metrics JSON + Prometheus export, /api/auth, and 401/415/404 contract errors" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()) } {
         let tmp = std.test.TempDir.with_prefix("lark-http-metrics")?
         defer std.test.TempDir.close_quiet(move tmp)
 

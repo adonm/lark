@@ -65,6 +65,13 @@ static void connect(void *arg)
     }
 }
 
+void wifi_force_reconnect(void)
+{
+    ESP_LOGW(TAG, "Forcing Wi-Fi reconnect cycle");
+    (void)esp_wifi_disconnect();
+    schedule_retry();
+}
+
 static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
@@ -77,8 +84,10 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         state_cb(false);
         schedule_retry();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
-        ESP_LOGW(TAG, "STA lost IP");
+        ESP_LOGW(TAG, "STA lost IP; forcing Wi-Fi reconnect");
         state_cb(false);
+        (void)esp_wifi_disconnect();
+        schedule_retry();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *event = data;
         ESP_LOGI(TAG, "STA IP " IPSTR, IP2STR(&event->ip_info.ip));

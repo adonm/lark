@@ -380,6 +380,10 @@ test "file-backed WAL database persists stations and household settings across r
             defer LarkDb.close(move db)
             let _ = db.upsert_station(StationUpsert { id: "kitchen", name: "Kitchen", updated_at: .Some(100i64) })?
             let _ = db.patch_household_settings(HouseholdPatch { voice: .Some("zoey"), weather_location: .Some("Perth") })?
+            let (busy, _log, _ckpt) = db.checkpoint(false)?
+            assert busy == 0i64
+            let (t_busy, _t_log, _t_ckpt) = db.checkpoint(true)?
+            assert t_busy == 0i64
         }
         {
             let db = LarkDb.open(db_path)?

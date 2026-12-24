@@ -769,7 +769,7 @@ pub fn Router.wake_timer(
     timer: Timer,
     now_ms_opt: Option<i64> = .None,
 ) -> Option<str>
-    needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let .Some(tid) = r.terminal_for_station(timer.station_id) else { return .None }
     let fallback = if timer.say.trim().is_empty() { timer.label.clone() } else { timer.say.clone() }
@@ -881,7 +881,7 @@ pub fn Router.run_brain_prompt_streaming(
     cancel: Option<std.tasks.CancelToken>,
     on_delta: str -> (),
 ) -> str
-    needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+    needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     fails { lark_llm.LlmError } {
     if cancel is .Some(ctok) && ctok.is_cancelled() {
         fail lark_llm.LlmError.Cancelled
@@ -956,7 +956,7 @@ pub fn Router.run_brain_prompt(
     prompt: str,
     now_ms_opt: Option<i64> = .None,
 ) -> str
-    needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+    needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     fails { lark_llm.LlmError } {
     r.run_brain_prompt_streaming(station_id, prompt, now_ms_opt, .None) { _delta => () }?
 }
@@ -969,7 +969,7 @@ pub fn Router.ask(
     speaker: Option<str> = .None,
     now_ms_opt: Option<i64> = .None,
 ) -> str
-    needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+    needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     fails { lark_llm.LlmError } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let eff_sid = station_id ?? lark_db.HOUSEHOLD_SCOPE

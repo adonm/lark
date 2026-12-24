@@ -267,7 +267,7 @@ pub fn HttpServer.into_slot(move srv: HttpServer) -> Shared<Mutex<Option<HttpSer
 
 /// Takes and serves an `HttpServer` out of a shared slot (designed for `fork { serve_slot(slot.share()) }`).
 pub fn serve_slot(move slot: Shared<Mutex<Option<HttpServer>>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
     let srv_opt = Shared.with_mutex(slot) { mut s =>
         std.mem.replace(mut s, .None)
     }
@@ -448,7 +448,7 @@ priv layer LarkExchange(
     ctrl: http.ServerHandle,
     streams: Shared<Mutex<Map<u64, SseStreamState>>>,
 ): http.Exchange
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let methods: [http.Method; 7] = [
@@ -597,7 +597,7 @@ priv fn run_sse_notifier_watcher(
 
 /// Runs the `pkg/http` `BoundServer` reactor and SSE change-notifier until `shutdown()`.
 pub fn HttpServer.serve(move srv: HttpServer)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
     let HttpServer { bound, handle, ready, config, router, limiters } = move srv
     defer {
         mark_ready_sync(ready)

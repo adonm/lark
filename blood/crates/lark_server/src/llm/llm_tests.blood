@@ -991,7 +991,10 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                 )?
                 defer Brain.close(move brain)
 
-                provide { ToolHost.Unwired } {
+                let reactor_cfg = http.ClientReactorConfig.default()
+                    .with_allow_http(true)
+                    .with_allow_private_ips(true)
+                provide { ToolHost.Unwired, http.DnsLookup, http.Client.Reactor(reactor_cfg) } {
                     // --- Scenario 1: Streaming + lark_state tool round-trip + step-gap spacing ---
                     let deltas1: Vec<str> = []
                     let r1 = brain.run_turn(

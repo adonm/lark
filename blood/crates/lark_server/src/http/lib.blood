@@ -8,7 +8,7 @@ pub fn dispatch_request(
     router: lark_core.Router,
     req: HttpRequest,
 ) -> HttpResponse
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
     let res = try dispatch_inner(config, router, req)
     match move res {
         .Ok(resp) => resp,
@@ -21,7 +21,7 @@ priv fn dispatch_inner(
     router: lark_core.Router,
     req: HttpRequest,
 ) -> HttpResponse
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
     fails { HttpError } {
     let path = req.path
 

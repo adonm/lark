@@ -37,15 +37,17 @@ wire protocol **v2**.
   `adonm/blood-qr` terminal QR pairing, `pkg/xml` SVG validation, native
   `setup` / `deploy` / `auth login`, and `check-repo` hygiene/doc-sync/dep-parity.
 
-**Firmware (`firmware/`).** ESP-IDF 5.5 + native Xtensa LX7 Blood (`v0.31.0`)
+**Firmware (`firmware/`).** ESP-IDF 5.5 + native Xtensa LX7 Blood (`v0.31.1`)
 for ESP-VoCat v1.2 (360 × 360 round ST77916 display, CST816S touch, BQ27220
 battery gauge, status LED, and buttons). Captures 16 kHz mono PCM (ES7210 mic
 gain +30 dB) into an ordered PSRAM SPSC ring drained FIFO over TCP, plays 16 kHz
 mono PCM, renders RGB565-BE RAW/LZ4 dirty rects + local 60 FPS ticker &
 audio-synced VU overlays (`MSG_TICKER`, `MSG_VU`) powered by the native
-`xtensa-esp32s3` Blood staticlib (`firmware/blood_fw/`, `LARK_BLOOD_FW=1`),
-draws a local fallback face when offline, reports telemetry and sensors, and
-accepts pushed HTTP OTA with 45 s rollback confirmation.
+`xtensa-esp32s3` Blood staticlib (`firmware/blood_fw/`, `LARK_BLOOD_FW=1`) with
+reusable PSRAM ticker buffers, draws a local fallback face when offline,
+self-heals dropped DHCP/Wi-Fi links (`STA_LOST_IP` reconnect + 2 min Wi-Fi
+cycle / 5 min reboot watchdog + lwIP TCP keepalive), reports telemetry and
+sensors, and accepts pushed HTTP OTA with 45 s rollback confirmation.
 
 | Path | Contents |
 | --- | --- |

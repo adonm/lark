@@ -659,6 +659,18 @@ test "SpeechStream chunks long text on sentence boundaries and flush is idempote
     assert s.push_delta("ignored after close").is_empty()
 }
 
+test "SpeechStream flushes long opening clause early for low TTS TTFB while keeping later sentences intact" {
+    let s = SpeechStream.new()
+    let c1 = s.push_delta("According to the latest forecast for Perth, it will stay sunny ")
+    assert c1.len() == 1
+    assert c1[0] == "According to the latest forecast for Perth,"
+    // Second chunk should NOT early-flush on a comma before 140 bytes.
+    let c2 = s.push_delta("all afternoon, with a gentle coastal breeze tonight")
+    assert c2.is_empty()
+    let tail = s.flush()
+    assert tail is .Some(last) && last == "it will stay sunny all afternoon, with a gentle coastal breeze tonight"
+}
+
 test "PBT: SpeechStream conserves all spoken words across arbitrary delta splits" {
     let words: Vec<str> = [
         "hello", "pterodactyl", "Orca", "Slicer", "3MF", "Printables", "MakerWorld",

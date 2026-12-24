@@ -358,8 +358,9 @@ priv fn ws_len_at(s: str, at: u64) -> u64 {
 }
 
 /// Finds the byte index (guaranteed UTF-8 char boundary) at which to cut `buffer` into a speech chunk.
-/// Matches `SpeechStream.#cut` in `brain/src/speech.ts`.
-priv fn find_speech_cut(buffer: str) -> Option<u64> {
+/// When `early_first_clause` is true (chunk 1 only), cuts on a clause boundary (`,`, `;`, `:`, `—`)
+/// once at least 55 bytes have accumulated past byte 36 to reduce time-to-first-audio on long openings.
+priv fn find_speech_cut(buffer: str, early_first_clause: bool) -> Option<u64> {
     let n = buffer.len()
 
     // Sentence boundary once buffer has at least 40 bytes, scanning from >= 24.
@@ -379,6 +380,29 @@ priv fn find_speech_cut(buffer: str) -> Option<u64> {
                 let ws = ws_len_at(buffer, j)
                 if ws > 0 {
                     return .Some(j + ws)
+                }
+            }
+            let dec = std.text.decode_char(buffer, i)
+            i += dec.len
+        }
+    }
+
+    // Early clause cut on the very first chunk so TTS begins speaking sooner on long sentences.
+    if early_first_clause && n >= 55 {
+        let i = buffer.floor_char_boundary(36)
+        while i < n {
+            let b = buffer.byte(i)
+            if b == ',' || b == ';' || b == ':' {
+                let ws = ws_len_at(buffer, i + 1)
+                if ws > 0 {
+                    return .Some(i + 1 + ws)
+                }
+            }
+            // UTF-8 em-dash '—' (E2 80 94) followed by whitespace
+            if b == 0xE2 && i + 3 <= n && buffer.byte(i + 1) == 0x80 && buffer.byte(i + 2) == 0x94 {
+                let ws = ws_len_at(buffer, i + 3)
+                if ws > 0 {
+                    return .Some(i + 3 + ws)
                 }
             }
             let dec = std.text.decode_char(buffer, i)
@@ -420,6 +444,7 @@ priv fn find_speech_cut(buffer: str) -> Option<u64> {
 pub struct SpeechStream {
     priv buffer: str
     priv closed: bool
+    priv emitted_any: bool
 }
 
 /// Creates a fresh streaming speech chunker.
@@ -427,6 +452,7 @@ pub fn SpeechStream.new() -> SpeechStream {
     SpeechStream {
         buffer: "",
         closed: false,
+        emitted_any: false,
     }
 }
 
@@ -438,13 +464,14 @@ pub fn SpeechStream.push_delta(mut s: SpeechStream, delta: str) -> Vec<str> {
     s.buffer.push(delta)
     let chunks: Vec<str> = []
     loop {
-        let .Some(cut) = find_speech_cut(s.buffer) else { break }
+        let .Some(cut) = find_speech_cut(s.buffer, !s.emitted_any) else { break }
         let old = std.mem.replace(mut s.buffer, "")
         let head: str = old[0..cut].clone()
         let tail: str = old[cut..old.len()].clone()
         s.buffer = tail
         let clean = sanitize_speech(head)
         if !clean.is_empty() {
+            s.emitted_any = true
             chunks.push(clean)
         }
     }

@@ -8,6 +8,9 @@ priv const TURN_JOB_CHAN_CAP: u64 = 64u64
 priv const TURN_WORKER_COUNT: u64 = 6u64
 priv const TURN_POLL_NS: u64 = 50_000_000u64
 priv const TIMER_TICK_NS: u64 = 1_000_000_000u64
+priv const WAL_CHECKPOINT_INTERVAL_NS: u64 = 300_000_000_000u64
+priv const SPEECH_HEALTH_INTERVAL_NS: u64 = 30_000_000_000u64
+priv const SPEECH_HEALTH_MAX_FAILS: u64 = 3u64
 priv const STOP_POLL_NS: u64 = 200_000_000u64
 priv const DC_POLL_TIMEOUT_NS: u64 = 250_000_000u64
 priv const DC_RESTART_BACKOFF_NS: u64 = 2_000_000_000u64
@@ -499,7 +502,7 @@ priv fn execute_turn_job(
     job: TurnJob,
     router: lark_core.Router,
     flags: view Shared<DaemonFlags>,
-) needs { std.Log, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
+) needs { std.Log, http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     match job {
         .Commit { terminal_id, transcript, follow_up } => {
             log_daemon("commit: ${terminal_id} follow_up=${follow_up} text=\"${transcript}\"")
@@ -534,7 +537,7 @@ priv fn run_turn_worker(
     move ch: Shared<std.sync.Channel<TurnJob>>,
     move router_box: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
-) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
+) needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
     defer Shared.release_with(move ch) { move c =>
         std.sync.Channel.close(c)
         std.sync.Channel.release(move c)
@@ -578,7 +581,7 @@ priv fn run_edge_event_pump(
     move edge_slot: Shared<Mutex<Option<lark_edge.Edge>>>,
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
-) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
+) needs { std.Log, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
     let edge_opt = Shared.with_mutex(edge_slot) { mut opt => std.mem.replace(mut opt, .None) }
     let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
     release_edge_slot(move edge_slot)
@@ -717,17 +720,9 @@ priv fn spawn_and_wire_hex(
     }
     match (try lark_edge.HexSttClient.spawn(hex_cfg)) {
         .Ok(client) => {
-            match (try client.prepare()) {
-                .Ok(()) => {
-                    edge.configure_stt(client.endpoint())
-                    router.set_model_status("stt", "ready")
-                    log_daemon("Hex STT ready at ${client.base_url()}")
-                }
-                .Err(e) => {
-                    router.set_model_status("stt", "error")
-                    log_daemon("Hex STT prepare failed: ${e.message()}")
-                }
-            }
+            edge.configure_stt(client.endpoint())
+            router.set_model_status("stt", "ready")
+            log_daemon("Hex STT ready at ${client.base_url()}")
             .Some(move client)
         }
         .Err(e) => {
@@ -776,12 +771,136 @@ priv fn set_phonon_slot(mut slot: Option<lark_edge.PhononTtsClient>, move next: 
     if move prev is .Some(old) { lark_edge.PhononTtsClient.close(move old) }
 }
 
+priv fn warmup_hex_task(
+    cfg: RuntimeConfig,
+    move edge_slot: Shared<Mutex<Option<lark_edge.Edge>>>,
+    move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
+    move flags: Shared<DaemonFlags>,
+    move out_slot: Shared<Mutex<Option<lark_edge.HexSttClient>>>,
+) needs { std.Log, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Client } {
+    let edge_opt = Shared.with_mutex(edge_slot) { mut opt => std.mem.replace(mut opt, .None) }
+    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
+    release_edge_slot(move edge_slot)
+    release_router_slot(move router_slot)
+    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
+    defer Shared.release_mutex_with(move out_slot) { move opt =>
+        if move opt is .Some(h) { lark_edge.HexSttClient.close(move h) }
+    }
+    let .Some(edge) = move edge_opt else {
+        if move router_opt is .Some(r) { lark_core.Router.release(move r) }
+        return
+    }
+    defer lark_edge.Edge.release(move edge)
+    let .Some(router) = move router_opt else { return }
+    defer lark_core.Router.release(move router)
+    if flags_stopping(flags) { return }
+    let client_opt = spawn_and_wire_hex(cfg, edge, router)
+    Shared.with_mutex(out_slot) { mut slot =>
+        set_hex_slot(mut slot, move client_opt)
+    }
+}
+
+priv fn warmup_phonon_task(
+    cfg: RuntimeConfig,
+    move edge_slot: Shared<Mutex<Option<lark_edge.Edge>>>,
+    move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
+    move flags: Shared<DaemonFlags>,
+    move out_slot: Shared<Mutex<Option<lark_edge.PhononTtsClient>>>,
+) needs { std.Log, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Client } {
+    let edge_opt = Shared.with_mutex(edge_slot) { mut opt => std.mem.replace(mut opt, .None) }
+    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
+    release_edge_slot(move edge_slot)
+    release_router_slot(move router_slot)
+    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
+    defer Shared.release_mutex_with(move out_slot) { move opt =>
+        if move opt is .Some(p) { lark_edge.PhononTtsClient.close(move p) }
+    }
+    let .Some(edge) = move edge_opt else {
+        if move router_opt is .Some(r) { lark_core.Router.release(move r) }
+        return
+    }
+    defer lark_edge.Edge.release(move edge)
+    let .Some(router) = move router_opt else { return }
+    defer lark_core.Router.release(move router)
+    if flags_stopping(flags) { return }
+    let client_opt = spawn_and_wire_phonon(cfg, edge, router)
+    Shared.with_mutex(out_slot) { mut slot =>
+        set_phonon_slot(mut slot, move client_opt)
+    }
+}
+
+priv fn warmup_silero_task(
+    cfg: RuntimeConfig,
+    move edge_slot: Shared<Mutex<Option<lark_edge.Edge>>>,
+    move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
+    move flags: Shared<DaemonFlags>,
+) needs { std.Log, std.sys.Fs, std.sys.Process } {
+    let edge_opt = Shared.with_mutex(edge_slot) { mut opt => std.mem.replace(mut opt, .None) }
+    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
+    release_edge_slot(move edge_slot)
+    release_router_slot(move router_slot)
+    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
+    let .Some(edge) = move edge_opt else {
+        if move router_opt is .Some(r) { lark_core.Router.release(move r) }
+        return
+    }
+    defer lark_edge.Edge.release(move edge)
+    let .Some(router) = move router_opt else { return }
+    defer lark_core.Router.release(move router)
+    if flags_stopping(flags) { return }
+    let silero_path = std.path.join(cfg.stt_models_dir, lark_onnx.SILERO_MODEL)
+    match (try lark_onnx.SileroEngine.open(silero_path)) {
+        .Ok(eng) => {
+            edge.configure_silero(move eng)
+            router.set_model_status("silero", "ready")
+            log_daemon("Silero VAD ready (${silero_path})")
+        }
+        .Err(e) => {
+            router.set_model_status("silero", "disabled")
+            log_daemon("Silero VAD skipped: ${std.text.show(e)}")
+        }
+    }
+}
+
+priv fn warmup_smart_turn_task(
+    cfg: RuntimeConfig,
+    move edge_slot: Shared<Mutex<Option<lark_edge.Edge>>>,
+    move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
+    move flags: Shared<DaemonFlags>,
+) needs { std.Log, std.sys.Fs, std.sys.Process } {
+    let edge_opt = Shared.with_mutex(edge_slot) { mut opt => std.mem.replace(mut opt, .None) }
+    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
+    release_edge_slot(move edge_slot)
+    release_router_slot(move router_slot)
+    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
+    let .Some(edge) = move edge_opt else {
+        if move router_opt is .Some(r) { lark_core.Router.release(move r) }
+        return
+    }
+    defer lark_edge.Edge.release(move edge)
+    let .Some(router) = move router_opt else { return }
+    defer lark_core.Router.release(move router)
+    if flags_stopping(flags) { return }
+    let st_path = std.path.join(cfg.stt_models_dir, lark_onnx.SMART_TURN_MODEL)
+    match (try lark_onnx.SmartTurnEngine.open(st_path)) {
+        .Ok(eng) => {
+            edge.configure_smart_turn(move eng)
+            router.set_model_status("smart_turn", "ready")
+            log_daemon("Smart Turn ready (${st_path})")
+        }
+        .Err(e) => {
+            router.set_model_status("smart_turn", "disabled")
+            log_daemon("Smart Turn skipped: ${std.text.show(e)}")
+        }
+    }
+}
+
 priv fn run_speech_warmup(
     cfg: RuntimeConfig,
     move edge_slot: Shared<Mutex<Option<lark_edge.Edge>>>,
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
-) needs { std.Log, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Client } {
+) needs { std.Log, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks, http.Client } {
     let edge_opt = Shared.with_mutex(edge_slot) { mut opt => std.mem.replace(mut opt, .None) }
     let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
     release_edge_slot(move edge_slot)
@@ -803,86 +922,122 @@ priv fn run_speech_warmup(
         return
     }
 
-    // 1. Hex embedded STT warmup
-    let hex_client: Option<lark_edge.HexSttClient> = if !flags_stopping(flags) {
-        spawn_and_wire_hex(cfg, edge, router)
-    } else {
-        .None
+    // Boot all 4 speech models (Hex STT, Phonon TTS, Silero VAD, Smart Turn) in parallel.
+    let hex_out_slot: Shared<Mutex<Option<lark_edge.HexSttClient>>> = Shared.new_mutex(.None)
+    defer Shared.release_mutex_with(move hex_out_slot) { move opt =>
+        if move opt is .Some(h) { lark_edge.HexSttClient.close(move h) }
     }
-    let hex_started_ns = std.sys.Clock.now()
-    let hex_backoff_ns: u64 = 2_000_000_000u64
-    let hex_next_retry_ns: u64 = 0u64
+    let phonon_out_slot: Shared<Mutex<Option<lark_edge.PhononTtsClient>>> = Shared.new_mutex(.None)
+    defer Shared.release_mutex_with(move phonon_out_slot) { move opt =>
+        if move opt is .Some(p) { lark_edge.PhononTtsClient.close(move p) }
+    }
+
+    let hex_edge_slot: Shared<Mutex<Option<lark_edge.Edge>>> = Shared.new_mutex(.Some(edge.share()))
+    defer release_edge_slot(move hex_edge_slot)
+    let hex_router_slot: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
+    defer release_router_slot(move hex_router_slot)
+
+    let ph_edge_slot: Shared<Mutex<Option<lark_edge.Edge>>> = Shared.new_mutex(.Some(edge.share()))
+    defer release_edge_slot(move ph_edge_slot)
+    let ph_router_slot: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
+    defer release_router_slot(move ph_router_slot)
+
+    let sil_edge_slot: Shared<Mutex<Option<lark_edge.Edge>>> = Shared.new_mutex(.Some(edge.share()))
+    defer release_edge_slot(move sil_edge_slot)
+    let sil_router_slot: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
+    defer release_router_slot(move sil_router_slot)
+
+    let st_edge_slot: Shared<Mutex<Option<lark_edge.Edge>>> = Shared.new_mutex(.Some(edge.share()))
+    defer release_edge_slot(move st_edge_slot)
+    let st_router_slot: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
+    defer release_router_slot(move st_router_slot)
+
+    scope {
+        let t_hex = fork {
+            warmup_hex_task(cfg.clone(), hex_edge_slot.share(), hex_router_slot.share(), flags.share(), hex_out_slot.share())
+        }
+        let t_phonon = fork {
+            warmup_phonon_task(cfg.clone(), ph_edge_slot.share(), ph_router_slot.share(), flags.share(), phonon_out_slot.share())
+        }
+        let t_silero = fork {
+            warmup_silero_task(cfg.clone(), sil_edge_slot.share(), sil_router_slot.share(), flags.share())
+        }
+        let t_smart = fork {
+            warmup_smart_turn_task(cfg.clone(), st_edge_slot.share(), st_router_slot.share(), flags.share())
+        }
+        std.tasks.Task.join_ok(move t_hex)
+        std.tasks.Task.join_ok(move t_phonon)
+        std.tasks.Task.join_ok(move t_silero)
+        std.tasks.Task.join_ok(move t_smart)
+    }
+
+    let hex_client: Option<lark_edge.HexSttClient> = Shared.with_mutex(hex_out_slot) { mut slot =>
+        std.mem.replace(mut slot, .None)
+    }
     defer {
         if move hex_client is .Some(h) {
             lark_edge.HexSttClient.close(move h)
         }
     }
-
-    // 2. Phonon local TTS warmup
-    let phonon_client: Option<lark_edge.PhononTtsClient> = if !flags_stopping(flags) {
-        spawn_and_wire_phonon(cfg, edge, router)
-    } else {
-        .None
+    let phonon_client: Option<lark_edge.PhononTtsClient> = Shared.with_mutex(phonon_out_slot) { mut slot =>
+        std.mem.replace(mut slot, .None)
     }
-    let phonon_started_ns = std.sys.Clock.now()
-    let phonon_backoff_ns: u64 = 2_000_000_000u64
-    let phonon_next_retry_ns: u64 = 0u64
     defer {
         if move phonon_client is .Some(p) {
             lark_edge.PhononTtsClient.close(move p)
         }
     }
 
-    // 3. Pure-Blood Silero VAD & Smart Turn ONNX engines (pkg/proto + pkg/blas), wired directly into Edge
-    if !flags_stopping(flags) {
-        let silero_path = std.path.join(cfg.stt_models_dir, lark_onnx.SILERO_MODEL)
-        match (try lark_onnx.SileroEngine.open(silero_path)) {
-            .Ok(eng) => {
-                edge.configure_silero(move eng)
-                router.set_model_status("silero", "ready")
-                log_daemon("Silero VAD ready (${silero_path})")
-            }
-            .Err(e) => {
-                router.set_model_status("silero", "disabled")
-                log_daemon("Silero VAD skipped: ${std.text.show(e)}")
-            }
-        }
-    }
+    let init_ns = std.sys.Clock.now()
+    let hex_started_ns = init_ns
+    let hex_backoff_ns: u64 = 2_000_000_000u64
+    // Schedule immediate backoff retry if initial startup failed instead of leaving it permanently wedged.
+    let hex_next_retry_ns: u64 = if hex_client.is_none() { init_ns + hex_backoff_ns } else { 0u64 }
+    let hex_health_fails: u64 = 0u64
 
-    if !flags_stopping(flags) {
-        let st_path = std.path.join(cfg.stt_models_dir, lark_onnx.SMART_TURN_MODEL)
-        match (try lark_onnx.SmartTurnEngine.open(st_path)) {
-            .Ok(eng) => {
-                edge.configure_smart_turn(move eng)
-                router.set_model_status("smart_turn", "ready")
-                log_daemon("Smart Turn ready (${st_path})")
-            }
-            .Err(e) => {
-                router.set_model_status("smart_turn", "disabled")
-                log_daemon("Smart Turn skipped: ${std.text.show(e)}")
-            }
-        }
-    }
+    let phonon_started_ns = init_ns
+    let phonon_backoff_ns: u64 = 2_000_000_000u64
+    let phonon_next_retry_ns: u64 = if phonon_client.is_none() { init_ns + phonon_backoff_ns } else { 0u64 }
+    let phonon_health_fails: u64 = 0u64
 
-    // Supervise Hex STT & Phonon TTS child processes with exponential backoff auto-restart.
+    let last_health_ns = init_ns
+
+    // Supervise Hex STT & Phonon TTS child processes with both liveness (exit) and periodic HTTP
+    // readiness probes, recycling wedged or exited children with bounded exponential backoff.
     while !flags_stopping(flags) {
         if wait_stop_slice(flags, 2_000_000_000u64) {
             break
         }
         let now_ns = std.sys.Clock.now()
+        let do_health_probe = now_ns >= last_health_ns + SPEECH_HEALTH_INTERVAL_NS
+        if do_health_probe {
+            last_health_ns = now_ns
+        }
 
         let hex_died = false
         let cur_hex = std.mem.replace(mut hex_client, .None)
         if move cur_hex is .Some(h) {
-            if h.is_alive() {
-                set_hex_slot(mut hex_client, .Some(move h))
-            } else {
+            if !h.is_alive() {
                 lark_edge.HexSttClient.close(move h)
                 hex_died = true
+                hex_health_fails = 0u64
+            } else if do_health_probe && !flags_stopping(flags) && !lark_edge.hex_probe_ready_url(h.endpoint()) {
+                hex_health_fails += 1u64
+                if hex_health_fails >= SPEECH_HEALTH_MAX_FAILS {
+                    log_daemon("Hex STT failed ${hex_health_fails} consecutive health probes; recycling process")
+                    lark_edge.HexSttClient.close(move h)
+                    hex_died = true
+                    hex_health_fails = 0u64
+                } else {
+                    set_hex_slot(mut hex_client, .Some(move h))
+                }
+            } else {
+                if do_health_probe { hex_health_fails = 0u64 }
+                set_hex_slot(mut hex_client, .Some(move h))
             }
         }
         if hex_died {
-            log_daemon("Hex STT process exited unexpectedly; scheduling restart")
+            log_daemon("Hex STT process unavailable; scheduling restart")
             router.set_model_status("stt", "error")
             if now_ns >= hex_started_ns + 60_000_000_000u64 {
                 hex_backoff_ns = 2_000_000_000u64
@@ -893,6 +1048,7 @@ priv fn run_speech_warmup(
             router.set_model_status("stt", "loading")
             set_hex_slot(mut hex_client, spawn_and_wire_hex(cfg, edge, router))
             hex_started_ns = std.sys.Clock.now()
+            hex_health_fails = 0u64
             if hex_client.is_some() {
                 hex_next_retry_ns = 0u64
             } else {
@@ -904,15 +1060,27 @@ priv fn run_speech_warmup(
         let phonon_died = false
         let cur_ph = std.mem.replace(mut phonon_client, .None)
         if move cur_ph is .Some(p) {
-            if p.is_alive() {
-                set_phonon_slot(mut phonon_client, .Some(move p))
-            } else {
+            if !p.is_alive() {
                 lark_edge.PhononTtsClient.close(move p)
                 phonon_died = true
+                phonon_health_fails = 0u64
+            } else if do_health_probe && !flags_stopping(flags) && !lark_edge.phonon_probe_ready_url(p.base_url()) {
+                phonon_health_fails += 1u64
+                if phonon_health_fails >= SPEECH_HEALTH_MAX_FAILS {
+                    log_daemon("Phonon TTS failed ${phonon_health_fails} consecutive health probes; recycling process")
+                    lark_edge.PhononTtsClient.close(move p)
+                    phonon_died = true
+                    phonon_health_fails = 0u64
+                } else {
+                    set_phonon_slot(mut phonon_client, .Some(move p))
+                }
+            } else {
+                if do_health_probe { phonon_health_fails = 0u64 }
+                set_phonon_slot(mut phonon_client, .Some(move p))
             }
         }
         if phonon_died {
-            log_daemon("Phonon TTS process exited unexpectedly; scheduling restart")
+            log_daemon("Phonon TTS process unavailable; scheduling restart")
             router.set_model_status("tts", "error")
             if now_ns >= phonon_started_ns + 60_000_000_000u64 {
                 phonon_backoff_ns = 2_000_000_000u64
@@ -923,6 +1091,7 @@ priv fn run_speech_warmup(
             router.set_model_status("tts", "loading")
             set_phonon_slot(mut phonon_client, spawn_and_wire_phonon(cfg, edge, router))
             phonon_started_ns = std.sys.Clock.now()
+            phonon_health_fails = 0u64
             if phonon_client.is_some() {
                 phonon_next_retry_ns = 0u64
             } else {
@@ -936,7 +1105,7 @@ priv fn run_speech_warmup(
 priv fn run_timer_tick_loop(
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
     move flags: Shared<DaemonFlags>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
+) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
     let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
     release_router_slot(move router_slot)
     defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
@@ -946,6 +1115,7 @@ priv fn run_timer_tick_loop(
     }
     defer lark_core.Router.release(move router)
 
+    let last_ckpt_ns = std.sys.Clock.now()
     provide { lark_core.RouterToolHost(router.tool_host_box()) } {
         while !flags_stopping(flags) {
             if wait_stop_slice(flags, TIMER_TICK_NS) {
@@ -959,6 +1129,11 @@ priv fn run_timer_tick_loop(
                 if t.wake_agent && !flags_stopping(flags) {
                     let _ = router.wake_timer(t)
                 }
+            }
+            let now_ns = std.sys.Clock.now()
+            if now_ns >= last_ckpt_ns + WAL_CHECKPOINT_INTERVAL_NS {
+                last_ckpt_ns = now_ns
+                let _ = router.checkpoint_db(false)
             }
         }
     }
@@ -1304,6 +1479,8 @@ pub fn Daemon.run(move d: Daemon)
         std.tasks.Task.join_ok(move t_dc)
         std.tasks.Task.join_ok(move t_speech)
     }
+    // Truncate SQLite WAL cleanly once all background workers have exited.
+    let _ = router.checkpoint_db(true)
 }
 
 /// Takes and runs a `Daemon` out of a shared slot (designed for `fork { run_daemon_slot(slot.share()) }`).

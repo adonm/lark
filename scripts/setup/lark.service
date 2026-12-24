@@ -2,6 +2,8 @@
 Description=Lark (pure-Blood household voice & screen instrument: stations, speech, Delta Chat, remote controls)
 Wants=network-online.target
 After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Environment="MALLOC_ARENA_MAX=2"
@@ -12,6 +14,8 @@ Environment="LARK_DC_RPC_BIN=@DATA_HOME@/lark/bin/deltachat-rpc-server"
 WorkingDirectory=@DATA_HOME@/lark
 ExecStart="@LARKD_BIN@"
 Restart=on-failure
+RestartSec=2
+MemoryMax=2G
 KillMode=control-group
 TimeoutStopSec=10
 UMask=0077
