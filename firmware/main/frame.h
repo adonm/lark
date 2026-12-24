@@ -34,3 +34,4 @@ bool frame_copy_strip(uint16_t *dst, const uint16_t *fb, frame_bounds_t area, in
 // framing and malformed input; codec changes also need a device build.
 bool frame_decode(const uint8_t *data, size_t len, frame_decoded_t *out);
 void frame_commit(uint16_t *fb, const frame_decoded_t *decoded);
+bool frame_lz4_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t expected);

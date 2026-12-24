@@ -110,19 +110,23 @@ static int lz4_block_decode(const uint8_t *src, size_t src_len, uint8_t *dst, si
 }
 #endif
 
+bool frame_lz4_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t expected)
+{
+    if (!src || !dst || src_len > (size_t)INT_MAX || expected > (size_t)INT_MAX) return false;
+#ifdef ESP_PLATFORM
+    int dec = LZ4_decompress_safe((const char *)src, (char *)dst, (int)src_len, (int)expected);
+#else
+    int dec = lz4_block_decode(src, src_len, dst, expected);
+#endif
+    return dec == (int)expected;
+}
+
 static const uint8_t *decode_lz4(const uint8_t *payload, size_t len, frame_rect_t r)
 {
     size_t expected = (size_t)r.w * r.h * 2;
-    if (len > (size_t)INT_MAX || expected > (size_t)INT_MAX) return NULL;
     uint8_t *dst = frame_scratch(expected);
     if (!dst) return NULL;
-
-#ifdef ESP_PLATFORM
-    int dec = LZ4_decompress_safe((const char *)payload, (char *)dst, (int)len, (int)expected);
-#else
-    int dec = lz4_block_decode(payload, len, dst, expected);
-#endif
-    return dec == (int)expected ? dst : NULL;
+    return frame_lz4_decompress(payload, len, dst, expected) ? dst : NULL;
 }
 
 bool frame_decode(const uint8_t *data, size_t len, frame_decoded_t *out)

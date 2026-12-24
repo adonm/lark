@@ -1,5 +1,6 @@
 #include "audio.h"
 #include "audio_logic.h"
+#include "anim_logic.h"
 #include "board.h"
 
 #include <math.h>
@@ -47,6 +48,56 @@ static bool speaker_active;
 static size_t played_samples;
 static int chime_pos;
 static int16_t last_sample;
+static atomic_uint_least8_t mic_vu_bars[ANIM_VU_BARS];
+static atomic_uint_least8_t spk_vu_bars[ANIM_VU_BARS];
+static atomic_int_fast64_t mic_vu_ts_us;
+static atomic_int_fast64_t spk_vu_ts_us;
+static uint8_t mic_vu_smooth[ANIM_VU_BARS];
+static uint8_t spk_vu_smooth[ANIM_VU_BARS];
+
+static void vu_publish(atomic_uint_least8_t dst[ANIM_VU_BARS], atomic_int_fast64_t *ts,
+                       const uint8_t src[ANIM_VU_BARS])
+{
+    for (size_t i = 0; i < ANIM_VU_BARS; ++i) {
+        atomic_store_explicit(&dst[i], src[i], memory_order_relaxed);
+    }
+    atomic_store_explicit(ts, esp_timer_get_time(), memory_order_release);
+}
+
+static void vu_clear(atomic_uint_least8_t dst[ANIM_VU_BARS], atomic_int_fast64_t *ts,
+                     uint8_t smooth[ANIM_VU_BARS])
+{
+    memset(smooth, 0, ANIM_VU_BARS);
+    for (size_t i = 0; i < ANIM_VU_BARS; ++i) {
+        atomic_store_explicit(&dst[i], 0, memory_order_relaxed);
+    }
+    atomic_store_explicit(ts, 0, memory_order_release);
+}
+
+void audio_vu_get(uint8_t mode, uint8_t out_bars[12])
+{
+    if (!out_bars) return;
+    atomic_uint_least8_t *src = NULL;
+    atomic_int_fast64_t *ts = NULL;
+    if (mode == LARK_VU_MIC) {
+        src = mic_vu_bars;
+        ts = &mic_vu_ts_us;
+    } else if (mode == LARK_VU_SPEAKER) {
+        src = spk_vu_bars;
+        ts = &spk_vu_ts_us;
+    } else {
+        memset(out_bars, 0, ANIM_VU_BARS);
+        return;
+    }
+    int64_t updated = atomic_load_explicit(ts, memory_order_acquire);
+    if (!updated || esp_timer_get_time() - updated > 140000LL) {
+        memset(out_bars, 0, ANIM_VU_BARS);
+        return;
+    }
+    for (size_t i = 0; i < ANIM_VU_BARS; ++i) {
+        out_bars[i] = atomic_load_explicit(&src[i], memory_order_relaxed);
+    }
+}
 
 static void speaker_set_active(bool active)
 {
@@ -216,14 +267,20 @@ esp_err_t audio_record_stream(int16_t *chunk_buf, bool (*stop_requested)(void), 
         } else {
             ESP_RETURN_ON_ERROR(esp_codec_dev_read(mic, dst, FRAMES * sizeof(*dst)), TAG, "Read mic");
         }
+        anim_vu_update_from_pcm(dst, FRAMES, mic_vu_smooth);
+        vu_publish(mic_vu_bars, &mic_vu_ts_us, mic_vu_smooth);
         pending += FRAMES;
         samples += FRAMES;
         if (pending == AUDIO_RECORD_CHUNK_SAMPLES) {
             esp_err_t err = sink(chunk_buf, pending, ctx);
-            if (err != ESP_OK) return err;
+            if (err != ESP_OK) {
+                vu_clear(mic_vu_bars, &mic_vu_ts_us, mic_vu_smooth);
+                return err;
+            }
             pending = 0;
         }
     }
+    vu_clear(mic_vu_bars, &mic_vu_ts_us, mic_vu_smooth);
     if (!samples) return ESP_ERR_NOT_FOUND;
     return pending ? sink(chunk_buf, pending, ctx) : ESP_OK;
 }
@@ -235,11 +292,13 @@ void audio_stream_begin(void)
     played_samples = 0;
     chime_pos = CHIME_FRAMES;
     last_sample = 0;
+    vu_clear(spk_vu_bars, &spk_vu_ts_us, spk_vu_smooth);
 }
 
 void audio_stop_playback(void)
 {
     atomic_store(&stop_playback, true);
+    atomic_store_explicit(&spk_vu_ts_us, 0, memory_order_release);
 }
 
 void audio_request_chime(void)
@@ -258,6 +317,8 @@ esp_err_t audio_stream_write(const int16_t *pcm, size_t num_samples)
         size_t count = num_samples - pos < FRAMES ? num_samples - pos : FRAMES;
         if (played_samples >= FADE && chime_pos >= CHIME_FRAMES) {
             last_sample = pcm[pos + count - 1];
+            anim_vu_update_from_pcm(pcm + pos, count, spk_vu_smooth);
+            vu_publish(spk_vu_bars, &spk_vu_ts_us, spk_vu_smooth);
             ESP_RETURN_ON_ERROR(write_speaker(pcm + pos, count), TAG, "Write speech PCM");
             pos += count;
             played_samples += count;
@@ -268,6 +329,8 @@ esp_err_t audio_stream_write(const int16_t *pcm, size_t num_samples)
             int16_t overlay = chime ? tone_sample(AUDIO_HAPPY_TONE, chime_pos++) : 0;
             last_sample = mono[i] = audio_mix_sample(pcm[pos], played_samples, chime, overlay);
         }
+        anim_vu_update_from_pcm(mono, count, spk_vu_smooth);
+        vu_publish(spk_vu_bars, &spk_vu_ts_us, spk_vu_smooth);
         ESP_RETURN_ON_ERROR(write_speaker(mono, count), TAG, "Write speech PCM");
     }
     return pos == num_samples ? ESP_OK : ESP_ERR_INVALID_STATE;
@@ -293,6 +356,7 @@ static esp_err_t fade_out(int16_t last, bool stopped)
 
 esp_err_t audio_stream_end(void)
 {
+    vu_clear(spk_vu_bars, &spk_vu_ts_us, spk_vu_smooth);
     esp_err_t err = played_samples ? fade_out(last_sample, atomic_load(&stop_playback)) : ESP_OK;
     speaker_set_active(false);
     return err;

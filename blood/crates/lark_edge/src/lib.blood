@@ -375,6 +375,21 @@ pub fn Edge.led(edge: Edge, terminal_id: str, cmd: LedCommand) -> () fails { Edg
     registry_send_ctrl(edge.reg, edge.wakers, terminal_id, lark_proto.MSG_LED, payload.view_of())?
 }
 
+/// Sends a pre-rendered LZ4 RGB565-BE ticker strip (`MSG_TICKER`) to `terminal_id` for 60 FPS local scrolling.
+pub fn Edge.start_ticker(edge: Edge, terminal_id: str, caption: str, hold_ms: u16 = 350u16) -> () fails { EdgeError } {
+    registry_start_ticker(edge.reg, edge.wakers, terminal_id, caption, hold_ms)?
+}
+
+/// Stops and clears any active hardware ticker strip overlay (`MSG_TICKER`) on `terminal_id`.
+pub fn Edge.clear_ticker(edge: Edge, terminal_id: str) -> () fails { EdgeError } {
+    registry_clear_ticker(edge.reg, edge.wakers, terminal_id)?
+}
+
+/// Configures the hardware audio-synced VU sparkline overlay (`MSG_VU`: Off, Mic, or Speaker) on `terminal_id`.
+pub fn Edge.set_vu(edge: Edge, terminal_id: str, mode: u8) -> () fails { EdgeError } {
+    registry_set_vu(edge.reg, edge.wakers, terminal_id, mode)?
+}
+
 // ---- Microphone recording control ------------------------------------------
 
 /// Starts a new voice capture session on `terminal_id` (`REC_OP_START`), returning its session ID.
@@ -446,7 +461,7 @@ pub fn Edge.speak_chunk(
     if !has_speakable_text(text.trim()) {
         return 0
     }
-    let info_res: Result<(str, str, str), EdgeError> = Shared.with_mutex(edge.reg) { mut r =>
+    let info_res: Result<(str, str, str, bool), EdgeError> = Shared.with_mutex(edge.reg) { mut r =>
         if r.closed {
             return .Err(.Closed)
         }
@@ -456,9 +471,9 @@ pub fn Edge.speak_chunk(
         if stream_id != 0 && st.active_stream_id != stream_id {
             return .Err(.Cancelled)
         }
-        .Ok((r.tts_base_url.clone(), r.tts_lang.clone(), st.active_voice.clone()))
+        .Ok((r.tts_base_url.clone(), r.tts_lang.clone(), st.active_voice.clone(), st.info.capabilities.local_anim))
     }
-    let (tts_url, tts_lang, voice_id) = unwrap_edge(move info_res)?
+    let (tts_url, tts_lang, voice_id, local_anim) = unwrap_edge(move info_res)?
 
     if tts_url.is_empty() {
         fail .Tts { msg: "TTS endpoint not configured" }
@@ -494,22 +509,24 @@ pub fn Edge.speak_chunk(
             if !registry_send_pcm_ordered(edge.reg, edge.wakers, terminal_id, lark_proto.MSG_TTS_PCM, frame, false) {
                 return false
             }
-            meter_pcm.push_bytes(frame)
-            meter_frames += 1
-            if meter_frames >= 2u64 {
-                let now_ns = std.sys.Clock.now()
-                if last_meter_ns == 0u64 || now_ns.saturating_sub(last_meter_ns) >= 120_000_000u64 {
-                    last_meter_ns = now_ns
-                    let bars = pcm16_audio_bars(meter_pcm.view_of())
-                    emit_event(edge.event_sink, .AudioLevel {
-                        terminal_id: terminal_id.clone(),
-                        speaking: true,
-                        bars: move bars,
-                        voiced: true,
-                    })
+            if !local_anim {
+                meter_pcm.push_bytes(frame)
+                meter_frames += 1
+                if meter_frames >= 2u64 {
+                    let now_ns = std.sys.Clock.now()
+                    if last_meter_ns == 0u64 || now_ns.saturating_sub(last_meter_ns) >= 120_000_000u64 {
+                        last_meter_ns = now_ns
+                        let bars = pcm16_audio_bars(meter_pcm.view_of())
+                        emit_event(edge.event_sink, .AudioLevel {
+                            terminal_id: terminal_id.clone(),
+                            speaking: true,
+                            bars: move bars,
+                            voiced: true,
+                        })
+                    }
+                    meter_pcm.clear()
+                    meter_frames = 0
                 }
-                meter_pcm.clear()
-                meter_frames = 0
             }
             pending.consume(TTS_WIRE_CHUNK_BYTES)
             sent_bytes += TTS_WIRE_CHUNK_BYTES

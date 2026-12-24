@@ -339,7 +339,7 @@ static void send_sensors(uint32_t session)
 
 static bool send_hello(uint32_t session)
 {
-    uint8_t flags = peripherals_hello_flags();
+    uint8_t flags = peripherals_hello_flags() | LARK_HELLO_LOCAL_ANIM;
     if (BOARD_HAS_BATTERY) flags |= LARK_HELLO_BATTERY;
     if (media_audio_ready()) flags |= LARK_HELLO_AUDIO;
 
@@ -419,6 +419,12 @@ static void handle_tcp_message(uint32_t session, uint8_t type, const uint8_t *pa
     }
     case LARK_MSG_FRAME:
         if (!display_apply_frame(payload, len)) ESP_LOGD(TAG, "Ignored display frame");
+        break;
+    case LARK_MSG_TICKER:
+        if (!display_apply_ticker(payload, len)) ESP_LOGD(TAG, "Ignored ticker overlay");
+        break;
+    case LARK_MSG_VU:
+        if (!display_apply_vu(payload, len)) ESP_LOGD(TAG, "Ignored VU overlay");
         break;
     case LARK_MSG_POWER:
         if (len >= 1) display_set_brightness((int)payload[0]);

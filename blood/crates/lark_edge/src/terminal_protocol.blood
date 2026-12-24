@@ -183,6 +183,8 @@ priv fn handle_handshake_envelope(
             ui_session: .None,
             last_fb: .None,
             pending_fb: .None,
+            last_ticker_rect: .None,
+            last_vu_rect: .None,
             sent_rev: 0,
             targets: [],
             tx_seq: 0,

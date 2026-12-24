@@ -21,6 +21,12 @@ enum {
     LARK_HELLO_IMU = 1u << 4,
     LARK_HELLO_ENV_SENSOR = 1u << 5,
     LARK_HELLO_MUTE_SWITCH = 1u << 6,
+    LARK_HELLO_LOCAL_ANIM = 1u << 7,
+
+    // Local VU overlay modes
+    LARK_VU_OFF = 0,
+    LARK_VU_MIC = 1,
+    LARK_VU_SPEAKER = 2,
 
     // TELEMETRY flags
     LARK_TELEMETRY_SLEEPING = 1u << 0,
@@ -82,7 +88,7 @@ enum {
     LARK_REC_PCM_BYTES = 640,
 };
 
-// Message type bytes (20 messages, TCP-only).
+// Message type bytes (22 messages, TCP-only).
 enum {
     LARK_MSG_HELLO = 0x01,
     LARK_MSG_TELEMETRY = 0x03,
@@ -105,6 +111,8 @@ enum {
     LARK_MSG_POWER = 0x8B,
     LARK_MSG_VOLUME = 0x8C,
     LARK_MSG_LED = 0x8D,
+    LARK_MSG_TICKER = 0x8E,
+    LARK_MSG_VU = 0x8F,
 };
 
 typedef struct __attribute__((packed)) {
@@ -225,6 +233,31 @@ typedef struct __attribute__((packed)) {
     uint16_t period_ms;
 } lark_led_t;
 
+typedef struct __attribute__((packed)) {
+    uint16_t x;
+    uint16_t y;
+    uint16_t view_w;
+    uint16_t h;
+    uint16_t strip_w;
+    uint16_t speed_px_s;
+    uint16_t hold_ms;
+    uint16_t gap_px;
+    uint16_t bg_rgb565;
+    uint8_t codec;
+} lark_ticker_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t mode;
+    uint16_t x;
+    uint16_t y;
+    uint16_t w;
+    uint16_t h;
+    uint16_t bg_rgb565;
+    uint16_t dim_rgb565;
+    uint16_t active_rgb565;
+    uint16_t peak_rgb565;
+} lark_vu_t;
+
 _Static_assert(sizeof(lark_hdr_t) == 8, "lark_hdr_t must be 8 bytes");
 _Static_assert(sizeof(lark_hello_t) == 11, "lark_hello_t must be 11 bytes");
 _Static_assert(sizeof(lark_telemetry_t) == 12, "lark_telemetry_t must be 12 bytes");
@@ -245,6 +278,8 @@ _Static_assert(sizeof(lark_chime_t) == 1, "lark_chime_t must be 1 byte");
 _Static_assert(sizeof(lark_power_t) == 1, "lark_power_t must be 1 byte");
 _Static_assert(sizeof(lark_volume_t) == 1, "lark_volume_t must be 1 byte");
 _Static_assert(sizeof(lark_led_t) == 6, "lark_led_t must be 6 bytes");
+_Static_assert(sizeof(lark_ticker_t) == 19, "lark_ticker_t must be 19 bytes");
+_Static_assert(sizeof(lark_vu_t) == 17, "lark_vu_t must be 17 bytes");
 
 _Static_assert(offsetof(lark_hello_t, width) == 2 && offsetof(lark_hello_t, shape) == 6 &&
                    offsetof(lark_hello_t, tok_len) == 10,
@@ -257,6 +292,12 @@ _Static_assert(offsetof(lark_sensors_t, humidity_x100) == 2 && offsetof(lark_sen
                    offsetof(lark_sensors_t, flags) == 6,
                "lark_sensors_t layout mismatch");
 _Static_assert(offsetof(lark_led_t, period_ms) == 4, "lark_led_t layout mismatch");
+_Static_assert(offsetof(lark_ticker_t, strip_w) == 8 && offsetof(lark_ticker_t, bg_rgb565) == 16 &&
+                   offsetof(lark_ticker_t, codec) == 18,
+               "lark_ticker_t layout mismatch");
+_Static_assert(offsetof(lark_vu_t, x) == 1 && offsetof(lark_vu_t, bg_rgb565) == 9 &&
+                   offsetof(lark_vu_t, peak_rgb565) == 15,
+               "lark_vu_t layout mismatch");
 
 static inline uint8_t lark_str8_len(const char *s)
 {
@@ -347,6 +388,20 @@ static inline bool lark_decode_tts_ctrl(const uint8_t *src, size_t len, lark_tts
 }
 
 static inline bool lark_decode_led(const uint8_t *src, size_t len, lark_led_t *out)
+{
+    if (!src || !out || len != sizeof(*out)) return false;
+    memcpy(out, src, sizeof(*out));
+    return true;
+}
+
+static inline bool lark_decode_ticker(const uint8_t *src, size_t len, lark_ticker_t *out)
+{
+    if (!src || !out || len < sizeof(*out)) return false;
+    memcpy(out, src, sizeof(*out));
+    return true;
+}
+
+static inline bool lark_decode_vu(const uint8_t *src, size_t len, lark_vu_t *out)
 {
     if (!src || !out || len != sizeof(*out)) return false;
     memcpy(out, src, sizeof(*out));

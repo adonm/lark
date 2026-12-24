@@ -216,6 +216,8 @@ priv struct TerminalState {
     pub ui_session: Option<lark_pixel.BoardUiSession>
     pub last_fb: Option<lark_pixel.Framebuffer>
     pub pending_fb: Option<lark_pixel.Framebuffer>
+    pub last_ticker_rect: Option<lark_pixel.OverlayRect>
+    pub last_vu_rect: Option<lark_pixel.OverlayRect>
     pub sent_rev: u32
     pub targets: Vec<lark_pixel.HitTarget>
     pub tx_seq: u16
@@ -684,6 +686,8 @@ priv fn registry_render_screen(
     let fb_slot: Option<lark_pixel.Framebuffer> = .Some(move rendered.fb)
     let targets_slot: Option<Vec<lark_pixel.HitTarget>> = .Some(move rendered.targets)
     let strips_slot: Option<Vec<lark_pixel.EncodedStrip>> = .Some(move strips)
+    let cur_ticker_rect = rendered.ticker_rect
+    let cur_vu_rect = rendered.vu_rect
 
     let pub_res: Result<(u64, u16), EdgeError> = Shared.with_mutex(reg) { mut r =>
         if r.closed {
@@ -699,6 +703,8 @@ priv fn registry_render_screen(
         if move (std.mem.replace(mut sess_slot, .None)) is .Some(s) {
             st.ui_session = .Some(move s)
         }
+        st.last_ticker_rect = cur_ticker_rect
+        st.last_vu_rect = cur_vu_rect
         let .Some(cur_fb) = std.mem.replace(mut fb_slot, .None) else {
             let cur_rev = st.action_rev
             r.terminals.insert(terminal_id.clone(), move st)
@@ -788,6 +794,225 @@ priv fn registry_send_ctrl(
     }
     let conn_id = unwrap_edge(move res)?
     wake_conn(wakers, conn_id)
+}
+
+priv fn compute_ticker_speed_px_s(caption: str, strip_w: u16) -> u16 {
+    let chars: u64 = 0u64
+    for _ in caption.chars() {
+        chars += 1u64
+    }
+    if chars == 0u64 || strip_w == 0u16 {
+        return 140u16
+    }
+    // Match Juniper's natural ~14.8 chars/s speaking cadence across any font metric.
+    let raw = (14.8 * strip_w.to_f64() / chars.to_f64()).to_i64()
+    if raw < 105i64 {
+        105u16
+    } else if raw > 165i64 {
+        165u16
+    } else {
+        raw.to_u16()
+    }
+}
+
+priv fn registry_start_ticker(
+    reg: view Shared<Mutex<ServerRegistry>>,
+    wakers: view Shared<Mutex<WakerTable>>,
+    terminal_id: str,
+    caption: str,
+    hold_ms: u16,
+) -> () fails { EdgeError } {
+    let clean = caption.trim()
+    if clean.is_empty() {
+        return registry_clear_ticker(reg, wakers, terminal_id)?
+    }
+    let prep_res: Result<Option<(u64, lark_pixel.OverlayRect, lark_pixel.BoardUiSession)>, EdgeError> =
+        Shared.with_mutex(reg) { mut r =>
+            if r.closed {
+                return .Err(.Closed)
+            }
+            let .Some(st) = r.terminals.remove(terminal_id) else {
+                return .Err(.NotFound { id: terminal_id.clone() })
+            }
+            if !st.info.capabilities.local_anim {
+                r.terminals.insert(terminal_id.clone(), move st)
+                return .Ok(.None)
+            }
+            let .Some(rect) = st.last_ticker_rect else {
+                r.terminals.insert(terminal_id.clone(), move st)
+                return .Ok(.None)
+            }
+            let spec = lark_pixel.spec_for_geometry(
+                st.info.width.to_u32(),
+                st.info.height.to_u32(),
+                st.info.round,
+            )
+            let sess = match std.mem.replace(mut st.ui_session, .None) {
+                .Some(s) => s
+                .None => lark_pixel.BoardUiSession.with_fonts(
+                    spec,
+                    new_font_set(r.font_regular, r.font_bold),
+                )
+            }
+            let cid = st.conn_id
+            r.terminals.insert(terminal_id.clone(), move st)
+            .Ok(.Some((cid, rect, move sess)))
+        }
+    let .Some((conn_id, rect, sess)) = unwrap_edge(move prep_res)? else {
+        return ()
+    }
+
+    // Lock-free: render single-line Departure Mono + emoji strip & LZ4-compress once.
+    let strip = sess.render_ticker_strip(clean, rect.h.to_u32())
+    let speed = compute_ticker_speed_px_s(clean, strip.w)
+    let bg565 = lark_pixel.color_to_rgb565(lark_pixel.COLOR_TILE_BG)
+    let msg = lark_proto.encode_ticker_best(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        strip.w,
+        speed,
+        hold_ms,
+        48u16,
+        bg565,
+        strip.raw_rgb565.view_of(),
+    )
+    let payload = lark_proto.encode_ticker(msg)
+
+    let sess_slot: Option<lark_pixel.BoardUiSession> = .Some(move sess)
+    let wake_res: Result<u64, EdgeError> = Shared.with_mutex(reg) { mut r =>
+        if r.closed {
+            return .Err(.Closed)
+        }
+        let .Some(st) = r.terminals.remove(terminal_id) else {
+            return .Err(.NotFound { id: terminal_id.clone() })
+        }
+        if move (std.mem.replace(mut sess_slot, .None)) is .Some(s) {
+            st.ui_session = .Some(move s)
+        }
+        if st.conn_id != conn_id {
+            r.terminals.insert(terminal_id.clone(), move st)
+            return .Ok(0u64)
+        }
+        let _ = push_ctrl_packet(mut st, lark_proto.MSG_TICKER, payload.view_of())
+        let cid = st.conn_id
+        r.terminals.insert(terminal_id.clone(), move st)
+        .Ok(cid)
+    }
+    let wake_cid = unwrap_edge(move wake_res)?
+    if wake_cid != 0u64 {
+        wake_conn(wakers, wake_cid)
+    }
+}
+
+priv fn registry_clear_ticker(
+    reg: view Shared<Mutex<ServerRegistry>>,
+    wakers: view Shared<Mutex<WakerTable>>,
+    terminal_id: str,
+) -> () fails { EdgeError } {
+    let clear_msg = lark_proto.TickerMsg {
+        x: 0u16,
+        y: 0u16,
+        view_w: 0u16,
+        h: 0u16,
+        strip_w: 0u16,
+        speed_px_s: 0u16,
+        hold_ms: 0u16,
+        gap_px: 0u16,
+        bg_rgb565: 0u16,
+        codec: lark_proto.FRAME_CODEC_RAW,
+        data: [],
+    }
+    let payload = lark_proto.encode_ticker(clear_msg)
+    let wake_res: Result<u64, EdgeError> = Shared.with_mutex(reg) { mut r =>
+        if r.closed {
+            return .Err(.Closed)
+        }
+        let .Some(st) = r.terminals.remove(terminal_id) else {
+            return .Err(.NotFound { id: terminal_id.clone() })
+        }
+        let wake_cid: u64 = if st.info.capabilities.local_anim {
+            let _ = push_ctrl_packet(mut st, lark_proto.MSG_TICKER, payload.view_of())
+            st.conn_id
+        } else {
+            0u64
+        }
+        r.terminals.insert(terminal_id.clone(), move st)
+        .Ok(wake_cid)
+    }
+    let wake_cid = unwrap_edge(move wake_res)?
+    if wake_cid != 0u64 {
+        wake_conn(wakers, wake_cid)
+    }
+}
+
+priv fn registry_set_vu(
+    reg: view Shared<Mutex<ServerRegistry>>,
+    wakers: view Shared<Mutex<WakerTable>>,
+    terminal_id: str,
+    mode: u8,
+) -> () fails { EdgeError } {
+    let wake_res: Result<u64, EdgeError> = Shared.with_mutex(reg) { mut r =>
+        if r.closed {
+            return .Err(.Closed)
+        }
+        let .Some(st) = r.terminals.remove(terminal_id) else {
+            return .Err(.NotFound { id: terminal_id.clone() })
+        }
+        if !st.info.capabilities.local_anim {
+            r.terminals.insert(terminal_id.clone(), move st)
+            return .Ok(0u64)
+        }
+        let msg = if mode == lark_proto.VU_MODE_OFF {
+            lark_proto.VuMsg {
+                mode: lark_proto.VU_MODE_OFF,
+                x: 0u16,
+                y: 0u16,
+                w: 0u16,
+                h: 0u16,
+                bg_rgb565: 0u16,
+                dim_rgb565: 0u16,
+                active_rgb565: 0u16,
+                peak_rgb565: 0u16,
+            }
+        } else {
+            let .Some(rect) = st.last_vu_rect else {
+                r.terminals.insert(terminal_id.clone(), move st)
+                return .Ok(0u64)
+            }
+            let bg = if mode == lark_proto.VU_MODE_MIC {
+                lark_pixel.COLOR_TILE_BG
+            } else {
+                lark_pixel.COLOR_PANEL_BG
+            }
+            let active = if mode == lark_proto.VU_MODE_MIC {
+                lark_pixel.COLOR_SIGNAL
+            } else {
+                lark_pixel.COLOR_MINT
+            }
+            lark_proto.VuMsg {
+                mode,
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
+                bg_rgb565: lark_pixel.color_to_rgb565(bg),
+                dim_rgb565: lark_pixel.color_to_rgb565(lark_pixel.COLOR_BAR_DIM),
+                active_rgb565: lark_pixel.color_to_rgb565(active),
+                peak_rgb565: lark_pixel.color_to_rgb565(lark_pixel.COLOR_INK),
+            }
+        }
+        let payload = lark_proto.encode_vu(msg)
+        let _ = push_ctrl_packet(mut st, lark_proto.MSG_VU, payload.view_of())
+        let cid = st.conn_id
+        r.terminals.insert(terminal_id.clone(), move st)
+        .Ok(cid)
+    }
+    let wake_cid = unwrap_edge(move wake_res)?
+    if wake_cid != 0u64 {
+        wake_conn(wakers, wake_cid)
+    }
 }
 
 priv fn registry_send_pcm_ordered(

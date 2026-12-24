@@ -8,6 +8,10 @@ pub const FACE_REGULAR: u8 = 0u8
 pub const FACE_BOLD: u8 = 1u8
 pub const FACE_MONO: u8 = 2u8
 
+pub const OVERLAY_NONE: u8 = 0u8
+pub const OVERLAY_TICKER: u8 = 1u8
+pub const OVERLAY_VU: u8 = 2u8
+
 @derive(Copy, Eq)
 pub enum UiAlign {
     Start,
@@ -82,6 +86,7 @@ pub struct UiBox {
     pub pad: UiInsets = UiInsets {},
     pub align: UiAlign = .Start,
     pub justify: UiAlign = .Start,
+    pub overlay_role: u8 = 0u8,
 }
 
 /// Maps an integer Dogica pixel scale (`1`, `2`, `3`, ...) to the canonical pixel height (`8 * scale`).
@@ -881,6 +886,8 @@ priv fn paint_node(
     mut shaped: Vec<ShapedGlyph>,
     actions: [BoardActionEntry],
     mut hits: Vec<HitTarget>,
+    mut ticker_rect: Option<OverlayRect>,
+    mut vu_rect: Option<OverlayRect>,
 ) {
     let node = nodes[idx]
     let x0 = snap_px(node.x)
@@ -907,6 +914,24 @@ priv fn paint_node(
 
     if node_clip.x0 >= node_clip.x1 || node_clip.y0 >= node_clip.y1 {
         return
+    }
+
+    if node.bx.overlay_role != OVERLAY_NONE {
+        let ex0 = (node_clip.x0 + 1i32) & ~1i32
+        let ex1 = node_clip.x1 & ~1i32
+        if ex1 > ex0 && node_clip.y1 > node_clip.y0 {
+            let r = OverlayRect {
+                x: ex0.to_u16(),
+                y: node_clip.y0.to_u16(),
+                w: (ex1 - ex0).to_u16(),
+                h: (node_clip.y1 - node_clip.y0).to_u16(),
+            }
+            if node.bx.overlay_role == OVERLAY_TICKER {
+                ticker_rect = .Some(r)
+            } else if node.bx.overlay_role == OVERLAY_VU {
+                vu_rect = .Some(r)
+            }
+        }
     }
 
     match node.kind {
@@ -941,13 +966,13 @@ priv fn paint_node(
         paint_node(
             nodes, ci, node_clip, mut fb, bank, fonts, mut cache_opt,
             reg_face, bold_face, mono_face, mut shape_buf, mut shaped,
-            actions, mut hits,
+            actions, mut hits, mut ticker_rect, mut vu_rect,
         )
     }
 }
 
 /// Lays out `view` inside `(w, h)` and directly rasterizes it into an RGB565-BE `Framebuffer`
-/// alongside paint-ordered `HitTarget`s (pure Blood, zero FFI).
+/// alongside paint-ordered `HitTarget`s and hardware overlay bounds (pure Blood, zero FFI).
 pub fn render_ui_view(
     mut view: UiView,
     w: u32,
@@ -967,6 +992,8 @@ pub fn render_ui_view(
 
     let fb = Framebuffer.filled(w, h, COLOR_PANEL_BG)
     let hits: Vec<HitTarget> = Vec.with_capacity(16)
+    let ticker_rect: Option<OverlayRect> = .None
+    let vu_rect: Option<OverlayRect> = .None
     let root_clip = PixClip { x0: 0, y0: 0, x1: w.to_i32(), y1: h.to_i32() }
 
     let cache_opt = std.mem.replace(mut fonts.cache, .None)
@@ -990,10 +1017,61 @@ pub fn render_ui_view(
         paint_node(
             nodes_view, ri, root_clip, mut fb, bank, fonts, mut cache_opt,
             reg_face, bold_face, mono_face, mut shape_buf, mut shaped,
-            actions, mut hits,
+            actions, mut hits, mut ticker_rect, mut vu_rect,
         )
     }
 
     fonts.cache = move cache_opt
-    RenderedScreen { fb: move fb, targets: move hits }
+    RenderedScreen { fb: move fb, targets: move hits, ticker_rect, vu_rect }
+}
+
+/// Renders a single-line caption with Departure Mono WOFF2 (or Dogica fallback) and color pixel-art
+/// emojis into a minimal RGB565-BE horizontal strip for firmware 60 FPS scrolling (`MSG_TICKER`).
+pub fn render_ticker_strip_with_fonts(
+    mut fonts: BoardFontSet,
+    text: str,
+    scale: u32,
+    height: u32,
+    bg: Color,
+    fg: Color,
+) -> TickerStrip {
+    let line = text.replace("\n", " ").replace("\r", " ").trim()
+    if line.is_empty() || height == 0u32 {
+        return TickerStrip { w: 0u16, h: 0u16, raw_rgb565: [] }
+    }
+    let eff_h = if height > 36u32 { 36u32 } else { height }
+    let max_w_by_px = 131072u32 / eff_h
+    let max_w = if max_w_by_px < 4096u32 { max_w_by_px & ~1u32 } else { 4096u32 }
+    let sc = if scale == 0u32 { 1u32 } else { scale }
+    let px_size = dogica_pt_for_scale(sc)
+
+    let cache_opt = std.mem.replace(mut fonts.cache, .None)
+    if fonts.regular is .Some(ttf_f) {
+        let face_opt: Option<shape.Face> = try { .Some(shape.Face.open(ttf_f.data.view_of())?) } catch { font.Error.NotAFont | font.Error.NoSuchFace => .None }
+        if face_opt is .Some(sf) {
+            let shape_buf = shape.Buffer.new()
+            let shaped: Vec<ShapedGlyph> = Vec.with_capacity(line.len() + 8u64)
+            let tw = shape_str_with_face(ttf_f, sf, mut shape_buf, line, px_size, mut shaped)
+            let raw_w = (std.f32.ceil(tw).to_u32() + 4u32 + 1u32) & ~1u32
+            let strip_w = if raw_w < 2u32 { 2u32 } else if raw_w > max_w { max_w } else { raw_w }
+            let fb = Framebuffer.filled(strip_w, eff_h, bg)
+            let (_, _, _, cap_h) = ttf_f.vmetrics(px_size)
+            let base_y = snap_px((eff_h.to_f32() + cap_h) * 0.5)
+            let clip = PixClip { x0: 0i32, y0: 0i32, x1: strip_w.to_i32(), y1: eff_h.to_i32() }
+            draw_shaped_line_clipped(mut fb, fonts, mut cache_opt, 0u8, ttf_f, shaped.view_of(), 2.0, base_y, line, px_size, fg, clip)
+            fonts.cache = move cache_opt
+            return TickerStrip { w: strip_w.to_u16(), h: eff_h.to_u16(), raw_rgb565: move fb.pixels }
+        }
+    }
+
+    fonts.cache = move cache_opt
+    let tw = measure_text(line, sc)
+    let raw_w = (tw + 4u32 + 1u32) & ~1u32
+    let strip_w = if raw_w < 2u32 { 2u32 } else if raw_w > max_w { max_w } else { raw_w }
+    let fb = Framebuffer.filled(strip_w, eff_h, bg)
+    let ascent = (FONT_ASCENT * sc).to_i32()
+    let dy = if eff_h.to_i32() > ascent { (eff_h.to_i32() - ascent) / 2i32 } else { 0i32 }
+    let clip = PixClip { x0: 0i32, y0: 0i32, x1: strip_w.to_i32(), y1: eff_h.to_i32() }
+    draw_dogica_clipped(mut fb, 2i32, dy, line, sc, false, fg, clip)
+    TickerStrip { w: strip_w.to_u16(), h: eff_h.to_u16(), raw_rgb565: move fb.pixels }
 }

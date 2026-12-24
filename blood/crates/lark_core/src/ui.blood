@@ -125,6 +125,8 @@ pub struct TerminalState {
     pub speak_started_ms: i64 = 0i64,
     pub last_anim_ms: i64 = 0i64,
     pub last_bars_ms: i64 = 0i64,
+    pub local_ticker_caption: str = "",
+    pub local_vu_mode: u8 = 0u8,
     pub cached_station_name: str = "",
     pub cached_auto_listen: bool = true,
     pub work_phase: str = "",
@@ -151,6 +153,9 @@ pub enum UiEffect {
     Volume { terminal_id: str, level: u8 },
     Chime { terminal_id: str, kind: lark_edge.ChimeKind },
     Led { terminal_id: str, cmd: lark_edge.LedCommand },
+    StartTicker { terminal_id: str, caption: str, hold_ms: u16 = 350u16 },
+    ClearTicker { terminal_id: str },
+    SetVu { terminal_id: str, mode: u8 },
     StartRec { terminal_id: str, follow_up: bool = false, tap_chime: bool = false, listen_gen: u64 = 0u64 },
     CancelRec { terminal_id: str },
     StopAudio { terminal_id: str },
@@ -250,6 +255,25 @@ pub fn transition_mode(
         state.speak_started_ms = 0i64
         state.last_anim_ms = 0i64
         state.last_bars_ms = 0i64
+        if state.capabilities.local_anim && !state.local_ticker_caption.is_empty() {
+            state.local_ticker_caption = ""
+            if reason != "disconnect" {
+                effects.push(UiEffect.ClearTicker { terminal_id: state.id.clone() })
+            }
+        }
+    }
+    let next_vu_mode: u8 = if next is .Speaking { .. } {
+        lark_proto.VU_MODE_SPEAKER
+    } else if (next is .Recording { .. }) && !is_subtle_follow_up(next) {
+        lark_proto.VU_MODE_MIC
+    } else {
+        lark_proto.VU_MODE_OFF
+    }
+    if state.capabilities.local_anim && state.local_vu_mode != lark_proto.VU_MODE_OFF && next_vu_mode != state.local_vu_mode {
+        state.local_vu_mode = lark_proto.VU_MODE_OFF
+        if reason != "disconnect" {
+            effects.push(UiEffect.SetVu { terminal_id: state.id.clone(), mode: lark_proto.VU_MODE_OFF })
+        }
     }
 
     if state.follow_up_led_active && !(next is .Recording { follow_up: true, .. }) {
@@ -280,6 +304,8 @@ pub fn abort_terminal(mut state: TerminalState) {
     state.speak_started_ms = 0i64
     state.last_anim_ms = 0i64
     state.last_bars_ms = 0i64
+    state.local_ticker_caption = ""
+    state.local_vu_mode = 0u8
     state.work_phase = ""
     state.spec_seq += 1u64
     state.listen_gen += 1u64
@@ -329,6 +355,44 @@ pub fn quantize_vu_bars(raw: [u8]) -> Vec<u8> {
 /// Returns `true` when `mode` is waiting silently in hands-free follow-up before speech is detected.
 pub fn is_subtle_follow_up(mode: TerminalMode) -> bool {
     mode is .Recording { follow_up: true, speech_detected: false, .. }
+}
+
+/// Emits `MSG_VU` and `MSG_TICKER` overlay sync effects for `0.30.0+` boards (`local_anim == true`).
+priv fn emit_local_anim_sync(
+    mut state: TerminalState,
+    status: LiveStatus,
+    subtle: bool,
+    caption: str,
+    mut effects: Vec<UiEffect>,
+) {
+    if !state.capabilities.local_anim {
+        return
+    }
+    let want_vu: u8 = if status is .Speaking {
+        lark_proto.VU_MODE_SPEAKER
+    } else if (status is .Recording) && !subtle {
+        lark_proto.VU_MODE_MIC
+    } else {
+        lark_proto.VU_MODE_OFF
+    }
+    if state.local_vu_mode != want_vu {
+        state.local_vu_mode = want_vu
+        effects.push(UiEffect.SetVu { terminal_id: state.id.clone(), mode: want_vu })
+    }
+    let want_cap = if status is .Speaking { caption.trim() } else { "" }
+    if want_cap.is_empty() {
+        if !state.local_ticker_caption.is_empty() {
+            state.local_ticker_caption = ""
+            effects.push(UiEffect.ClearTicker { terminal_id: state.id.clone() })
+        }
+    } else if state.local_ticker_caption != want_cap {
+        state.local_ticker_caption = want_cap.clone()
+        effects.push(UiEffect.StartTicker {
+            terminal_id: state.id.clone(),
+            caption: want_cap,
+            hold_ms: 350u16,
+        })
+    }
 }
 
 /// Zero-SQLite Home frame emitter for high-frequency Listening/Speaking animation ticks.
@@ -381,16 +445,18 @@ pub fn emit_render_home_cached(
                 weather_text: env.weather_text.clone(),
                 timer_text: "",
                 status_label: state.work_phase.clone(),
-                caption,
+                caption: caption.clone(),
                 audio_bars: bars,
                 ticker_px,
                 subtle_listen: subtle,
+                local_anim: state.capabilities.local_anim,
                 banner: .None,
                 show_intercom: subtle,
                 auto_listen: state.cached_auto_listen,
             },
         },
     })
+    emit_local_anim_sync(mut state, status, subtle, caption, mut effects)
 }
 
 // ---- Ultra-minimal 4-item Menu, Intercom, Timers, Stats builders ------------
@@ -691,16 +757,18 @@ pub fn emit_render_home(
                 weather_text: env.weather_text.clone(),
                 timer_text: timer_pill,
                 status_label: phase_label,
-                caption,
+                caption: caption.clone(),
                 audio_bars: if status is .Speaking { state.displayed_bars.clone() } else { state.live_bars.clone() },
                 ticker_px,
                 subtle_listen: subtle,
+                local_anim: state.capabilities.local_anim,
                 banner: if status is .Idle { state.active_card.clone() } else { .None },
                 show_intercom: (status is .Idle) || subtle,
                 auto_listen,
             },
         },
     })
+    emit_local_anim_sync(mut state, status, subtle, caption, mut effects)
 }
 
 /// Emits a `UiEffect.Render` for the full-face Braun/TE TimerAlert screen.

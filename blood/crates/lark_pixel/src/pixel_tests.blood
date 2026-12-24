@@ -936,4 +936,38 @@ test "color pixel-art emojis, Speaking marquee ticker, and non-takeover Home ban
     assert subtle.targets.any { t => t.action == "listen" }
     assert subtle.targets.any { t => t.id == "menu" }
     assert !subtle.targets.any { t => t.id == "rec-cancel" }
+
+    // 5. Hardware local_anim exposes even-aligned overlay rects and renders pre-rasterized ticker strips.
+    let sess = BoardUiSession.new(spec)
+    let local_spk = sess.render(.Home {
+        state: HomeState {
+            status: .Speaking,
+            station_name: "Kitchen",
+            clock_text: "09:35",
+            caption: "☀️ 25° and sunny in Perth today!",
+            local_anim: true,
+        },
+    })
+    assert_screen_contract(spec, local_spk, false)
+    assert_round_bezel_clean(spec, local_spk)
+    let .Some(tr) = local_spk.ticker_rect else { assert false; return }
+    let .Some(vr) = local_spk.vu_rect else { assert false; return }
+    assert (tr.x & 1u16) == 0u16 && (tr.w & 1u16) == 0u16 && tr.w >= 180u16 && tr.h >= 24u16
+    assert (vr.x & 1u16) == 0u16 && (vr.w & 1u16) == 0u16 && vr.w >= 140u16 && vr.h == 12u16
+    let strip = sess.render_ticker_strip("☀️ 25° and sunny in Perth today!", tr.h.to_u32())
+    assert strip.w > tr.w && strip.h == tr.h && strip.raw_rgb565.len() == strip.w.to_u64() * strip.h.to_u64() * 2u64
+
+    let local_rec = sess.render(.Home {
+        state: HomeState {
+            status: .Recording,
+            station_name: "Kitchen",
+            clock_text: "09:35",
+            local_anim: true,
+        },
+    })
+    assert_screen_contract(spec, local_rec, false)
+    assert_round_bezel_clean(spec, local_rec)
+    assert local_rec.ticker_rect.is_none()
+    let .Some(rvr) = local_rec.vu_rect else { assert false; return }
+    assert (rvr.x & 1u16) == 0u16 && (rvr.w & 1u16) == 0u16 && rvr.h == 22u16
 }

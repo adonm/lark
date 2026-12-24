@@ -1,5 +1,7 @@
 #include "display.h"
 #include "display_logic.h"
+#include "anim_logic.h"
+#include "audio.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -53,6 +55,18 @@ typedef struct {
 static uint16_t *fb, *strip[2];
 static display_pkt_queue_t pkt_queue;
 static display_state_t disp_state;
+static struct {
+    bool active;
+    lark_ticker_t cfg;
+    uint16_t *strip_px;
+    int64_t started_us;
+    int last_scroll_px;
+} ticker_state;
+static struct {
+    lark_vu_t cfg;
+    uint8_t last_bars[ANIM_VU_BARS];
+    bool dirty;
+} vu_state;
 static int64_t work_rx_us;
 static bool first_frame;
 static atomic_int brightness = BRIGHT;
@@ -126,9 +140,13 @@ static void paint_task(void *arg)
     for (;;) {
         xSemaphoreTake(fb_lock, portMAX_DELAY);
         bool has_queued = disp_state.linked && pkt_queue.count > 0;
+        bool has_anim = disp_state.linked &&
+                        (ticker_state.active || vu_state.cfg.mode != LARK_VU_OFF);
         xSemaphoreGive(fb_lock);
         if (has_queued) {
             ulTaskNotifyTake(pdTRUE, 0);
+        } else if (has_anim) {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ANIM_FRAME_INTERVAL_MS));
         } else {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
         }
@@ -144,6 +162,21 @@ static void paint_task(void *arg)
                 if (display_state_note_frame(&disp_state, pkt->link_gen, decoded.rect.rev_lo)) {
                     frame_commit(fb, &decoded);
                     frame_union(&disp_state.dirty_bounds, decoded.rect);
+                    // Ensure active hardware overlays re-composite on top of any overlapping host frame.
+                    if (ticker_state.active) {
+                        frame_rect_t tr = { ticker_state.cfg.x, ticker_state.cfg.y,
+                                            ticker_state.cfg.view_w, ticker_state.cfg.h, 0 };
+                        if (anim_bounds_intersect(disp_state.dirty_bounds, tr)) {
+                            ticker_state.last_scroll_px = -1;
+                        }
+                    }
+                    if (vu_state.cfg.mode != LARK_VU_OFF) {
+                        frame_rect_t vr = { vu_state.cfg.x, vu_state.cfg.y,
+                                            vu_state.cfg.w, vu_state.cfg.h, 0 };
+                        if (anim_bounds_intersect(disp_state.dirty_bounds, vr)) {
+                            vu_state.dirty = true;
+                        }
+                    }
                     work_rx_us = pkt->rx_us;
                     atomic_store_explicit(&telemetry_io.last_frame_rev, decoded.rect.rev_lo, memory_order_relaxed);
                     if (first_frame) {
@@ -173,6 +206,36 @@ static void paint_task(void *arg)
             }
             sync_wifi_ps(&low_latency, false);
             continue;
+        }
+        if (disp_state.linked) {
+            if (ticker_state.active && ticker_state.strip_px) {
+                int64_t dt_us = esp_timer_get_time() - ticker_state.started_us;
+                uint64_t elapsed_ms = dt_us > 0 ? (uint64_t)(dt_us / 1000LL) : 0ULL;
+                uint16_t scroll_px = anim_ticker_scroll_px(elapsed_ms, &ticker_state.cfg);
+                if ((int)scroll_px != ticker_state.last_scroll_px) {
+                    if (anim_ticker_render(fb, &ticker_state.cfg, ticker_state.strip_px, scroll_px)) {
+                        ticker_state.last_scroll_px = (int)scroll_px;
+                        frame_union(&disp_state.dirty_bounds, (frame_rect_t){
+                            .x = ticker_state.cfg.x, .y = ticker_state.cfg.y,
+                            .w = ticker_state.cfg.view_w, .h = ticker_state.cfg.h,
+                        });
+                    }
+                }
+            }
+            if (vu_state.cfg.mode != LARK_VU_OFF) {
+                uint8_t cur_bars[ANIM_VU_BARS];
+                audio_vu_get(vu_state.cfg.mode, cur_bars);
+                if (vu_state.dirty || memcmp(cur_bars, vu_state.last_bars, sizeof(cur_bars)) != 0) {
+                    if (anim_vu_render(fb, &vu_state.cfg, cur_bars)) {
+                        memcpy(vu_state.last_bars, cur_bars, sizeof(cur_bars));
+                        vu_state.dirty = false;
+                        frame_union(&disp_state.dirty_bounds, (frame_rect_t){
+                            .x = vu_state.cfg.x, .y = vu_state.cfg.y,
+                            .w = vu_state.cfg.w, .h = vu_state.cfg.h,
+                        });
+                    }
+                }
+            }
         }
         display_blit_plan_t plan = display_state_take_blit(&disp_state);
         int64_t flush_rx_us = work_rx_us;
@@ -204,6 +267,13 @@ void display_set_link(bool connected)
     display_state_set_link(&disp_state, connected);
     first_frame = connected;
     display_pkt_queue_clear(&pkt_queue, free);
+    free(ticker_state.strip_px);
+    ticker_state.strip_px = NULL;
+    ticker_state.active = false;
+    ticker_state.last_scroll_px = -1;
+    vu_state.cfg.mode = LARK_VU_OFF;
+    vu_state.dirty = false;
+    memset(vu_state.last_bars, 0, sizeof(vu_state.last_bars));
     work_rx_us = 0;
     atomic_store(&shown_rev, 0);
     atomic_store(&last_activity, now_ms());
@@ -270,6 +340,88 @@ bool display_apply_frame(const uint8_t *data, size_t len)
         xTaskNotifyGive(painter);
     }
     return applied;
+}
+
+bool display_apply_ticker(const uint8_t *data, size_t len)
+{
+    lark_ticker_t cfg;
+    if (!lark_decode_ticker(data, len, &cfg)) return false;
+    if (!cfg.strip_w || !cfg.h || !cfg.view_w) {
+        xSemaphoreTake(fb_lock, portMAX_DELAY);
+        free(ticker_state.strip_px);
+        ticker_state.strip_px = NULL;
+        ticker_state.active = false;
+        ticker_state.last_scroll_px = -1;
+        xSemaphoreGive(fb_lock);
+        return true;
+    }
+    if (!anim_ticker_cfg_valid(&cfg)) return false;
+
+    const uint8_t *payload = data + sizeof(cfg);
+    size_t payload_len = len - sizeof(cfg);
+    size_t expected_bytes = (size_t)cfg.strip_w * (size_t)cfg.h * sizeof(uint16_t);
+    uint16_t *buf = heap_caps_malloc(expected_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) buf = heap_caps_malloc(expected_bytes, MALLOC_CAP_8BIT);
+    if (!buf) return false;
+
+    bool ok = false;
+    if (cfg.codec == LARK_CODEC_RAW) {
+        if (payload_len == expected_bytes) {
+            memcpy(buf, payload, expected_bytes);
+            ok = true;
+        }
+    } else if (cfg.codec == LARK_CODEC_LZ4) {
+        ok = frame_lz4_decompress(payload, payload_len, (uint8_t *)buf, expected_bytes);
+    }
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+
+    xSemaphoreTake(fb_lock, portMAX_DELAY);
+    bool applied = false;
+    if (disp_state.linked) {
+        free(ticker_state.strip_px);
+        ticker_state.strip_px = buf;
+        ticker_state.cfg = cfg;
+        ticker_state.active = true;
+        ticker_state.started_us = esp_timer_get_time();
+        ticker_state.last_scroll_px = -1;
+        applied = true;
+    } else {
+        free(buf);
+    }
+    xSemaphoreGive(fb_lock);
+    if (applied) {
+        atomic_store(&last_activity, now_ms());
+        if (display_is_sleeping()) atomic_store(&brightness, BRIGHT);
+        if (painter) xTaskNotifyGive(painter);
+    }
+    return applied;
+}
+
+bool display_apply_vu(const uint8_t *data, size_t len)
+{
+    lark_vu_t cfg;
+    if (!lark_decode_vu(data, len, &cfg) || !anim_vu_cfg_valid(&cfg)) return false;
+    xSemaphoreTake(fb_lock, portMAX_DELAY);
+    bool wake = false;
+    if (cfg.mode == LARK_VU_OFF || !disp_state.linked) {
+        vu_state.cfg.mode = LARK_VU_OFF;
+        vu_state.dirty = false;
+        memset(vu_state.last_bars, 0, sizeof(vu_state.last_bars));
+    } else {
+        vu_state.cfg = cfg;
+        vu_state.dirty = true;
+        memset(vu_state.last_bars, 0, sizeof(vu_state.last_bars));
+        wake = true;
+    }
+    xSemaphoreGive(fb_lock);
+    if (wake) {
+        atomic_store(&last_activity, now_ms());
+        if (painter) xTaskNotifyGive(painter);
+    }
+    return true;
 }
 
 void display_set_brightness(int level)

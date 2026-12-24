@@ -185,6 +185,47 @@ test "fixture: welcome, reject, frame, ctrl, chime, power, volume, led wire byte
     let want_led: Vec<u8> = [0x03, 0x52, 0xd1, 0xa0, 0xf4, 0x01]
     assert led_wire == want_led
     assert decode_led(led_wire.view_of())? == led
+
+    let tk = TickerMsg {
+        x: 64,
+        y: 212,
+        view_w: 232,
+        h: 30,
+        strip_w: 512,
+        speed_px_s: 145,
+        hold_ms: 350,
+        gap_px: 48,
+        bg_rgb565: 0x1923,
+        codec: FRAME_CODEC_RAW,
+        data: [0x19, 0x23, 0xff, 0xff],
+    }
+    let tk_wire = encode_ticker(tk)
+    let want_tk: Vec<u8> = [
+        0x40, 0x00, 0xd4, 0x00, 0xe8, 0x00, 0x1e, 0x00,
+        0x00, 0x02, 0x91, 0x00, 0x5e, 0x01, 0x30, 0x00,
+        0x23, 0x19, 0x00, 0x19, 0x23, 0xff, 0xff,
+    ]
+    assert tk_wire == want_tk
+    assert decode_ticker(tk_wire.view_of())? == tk
+
+    let vu = VuMsg {
+        mode: VU_MODE_SPEAKER,
+        x: 88,
+        y: 188,
+        w: 208,
+        h: 12,
+        bg_rgb565: 0x1102,
+        dim_rgb565: 0x3a47,
+        active_rgb565: 0x5614,
+        peak_rgb565: 0xf77b,
+    }
+    let vu_wire = encode_vu(vu)
+    let want_vu: Vec<u8> = [
+        0x02, 0x58, 0x00, 0xbc, 0x00, 0xd0, 0x00, 0x0c, 0x00,
+        0x02, 0x11, 0x47, 0x3a, 0x14, 0x56, 0x7b, 0xf7,
+    ]
+    assert vu_wire == want_vu
+    assert decode_vu(vu_wire.view_of())? == vu
 }
 
 // ---- Round-trips, clamping, sentinels, and TTS_PCM -------------------------

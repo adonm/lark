@@ -89,6 +89,7 @@ pub struct TerminalCapabilities {
     pub imu: bool = false
     pub env_sensor: bool = false
     pub mute_switch: bool = false
+    pub local_anim: bool = false
 }
 
 /// Parses `lark_proto` `HELLO_FLAG_*` bits into a `TerminalCapabilities` struct.
@@ -101,6 +102,7 @@ pub fn capabilities_from_flags(flags: u8) -> TerminalCapabilities {
         imu: (flags & lark_proto.HELLO_FLAG_IMU) != 0,
         env_sensor: (flags & lark_proto.HELLO_FLAG_ENV_SENSOR) != 0,
         mute_switch: (flags & lark_proto.HELLO_FLAG_MUTE_SWITCH) != 0,
+        local_anim: (flags & lark_proto.HELLO_FLAG_LOCAL_ANIM) != 0,
     }
 }
 

@@ -131,6 +131,7 @@ phase_c_host() {
         "firmware/tests/frame_test.c firmware/main/frame.c|frame"
         "firmware/tests/gfx_test.c firmware/main/gfx.c|gfx"
         "firmware/tests/display_logic_test.c|display_logic"
+        "firmware/tests/anim_logic_test.c|anim_logic"
         "firmware/tests/pbt_test.c firmware/main/frame.c firmware/main/touch_gesture.c|pbt"
     )
     printf 'Host frame and graphics tests (vocat)\n'

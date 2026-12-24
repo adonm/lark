@@ -1143,3 +1143,52 @@ test "ui: Speaking ticker_offset_px cadence, on_audio_level ticks, and non-takeo
         assert cleared
     }
 }
+
+test "local_anim v0.30.0: emits SetVu/StartTicker/ClearTicker once and skips host speaking ticker loop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = lark_db.LarkDb.open_memory()?
+        let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, move db)
+        defer {
+            router.close()
+            Router.release(move router)
+        }
+
+        let t0: i64 = 1_766_500_000_000i64
+        router.on_terminal_connected(lark_edge.TerminalInfo {
+            id: "vocat-la",
+            board: "esp-vocat",
+            firmware: "0.30.0",
+            width: 360u16,
+            height: 360u16,
+            round: true,
+            flags: lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LOCAL_ANIM,
+            capabilities: lark_edge.capabilities_from_flags(lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LOCAL_ANIM),
+        }, .Some(t0))
+
+        let sid_opt = router.speak_phrase("vocat-la", "Hello from local 60 FPS hardware ticker!", .Some(t0 + 100i64))
+        assert sid_opt.is_some()
+        let sid = sid_opt ?? 0u32
+
+        // Host speaking frame ticker must skip local_anim boards (returns false when none need host ticks).
+        assert !router.tick_speaking_frames(.Some(t0 + 300i64))
+        let (vu_mode, tk_cap) = Shared.with_mutex(router.state) { st =>
+            match st.terminals.get_view("vocat-la") {
+                .Some(t) => (t.local_vu_mode, t.local_ticker_caption.clone()),
+                .None => (0u8, ""),
+            }
+        }
+        assert vu_mode == lark_proto.VU_MODE_SPEAKER
+        assert tk_cap.contains("60 FPS")
+
+        // Leaving Speaking clears local_vu_mode and local_ticker_caption cleanly.
+        let _ = router.on_playback_done_sched("vocat-la", sid, false, .Some(t0 + 2000i64))
+        let (vu_after, tk_after) = Shared.with_mutex(router.state) { st =>
+            match st.terminals.get_view("vocat-la") {
+                .Some(t) => (t.local_vu_mode, t.local_ticker_caption.clone()),
+                .None => (99u8, "stale"),
+            }
+        }
+        assert vu_after == lark_proto.VU_MODE_OFF
+        assert tk_after.is_empty()
+    }
+}

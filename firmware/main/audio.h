@@ -22,3 +22,4 @@ esp_err_t audio_stream_write(const int16_t *pcm, size_t samples);
 esp_err_t audio_stream_end(void);
 void audio_stop_playback(void);
 void audio_request_chime(void);
+void audio_vu_get(uint8_t mode, uint8_t out_bars[12]);

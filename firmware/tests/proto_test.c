@@ -210,6 +210,32 @@ static void test_rx_fixtures(void)
            led.period_ms == FIXTURE_LED_PERIOD_MS);
     assert(!lark_decode_led(proto_fixture_led, sizeof(proto_fixture_led) - 1, &led));
     assert(!lark_decode_led(extra, sizeof(led) + 1, &led));
+
+    // TICKER (19-byte header + optional pixels) and VU (17-byte fixed) wire layouts.
+    const uint8_t ticker_wire[] = {
+        0x40, 0x00, 0xd4, 0x00, 0xe8, 0x00, 0x1e, 0x00,
+        0x00, 0x02, 0x91, 0x00, 0x5e, 0x01, 0x30, 0x00,
+        0x23, 0x19, 0x00, 0x19, 0x23, 0xff, 0xff,
+    };
+    lark_ticker_t tk = { 0 };
+    assert(lark_decode_ticker(ticker_wire, sizeof(ticker_wire), &tk));
+    assert(tk.x == 64 && tk.y == 212 && tk.view_w == 232 && tk.h == 30);
+    assert(tk.strip_w == 512 && tk.speed_px_s == 145 && tk.hold_ms == 350 && tk.gap_px == 48);
+    assert(tk.bg_rgb565 == 0x1923 && tk.codec == LARK_CODEC_RAW);
+    assert(!lark_decode_ticker(ticker_wire, sizeof(lark_ticker_t) - 1, &tk));
+
+    const uint8_t vu_wire[] = {
+        0x02, 0x58, 0x00, 0xbc, 0x00, 0xd0, 0x00, 0x0c, 0x00,
+        0x02, 0x11, 0x47, 0x3a, 0x14, 0x56, 0x7b, 0xf7,
+    };
+    lark_vu_t vu = { 0 };
+    assert(lark_decode_vu(vu_wire, sizeof(vu_wire), &vu));
+    assert(vu.mode == LARK_VU_SPEAKER && vu.x == 88 && vu.y == 188 && vu.w == 208 && vu.h == 12);
+    assert(vu.bg_rgb565 == 0x1102 && vu.dim_rgb565 == 0x3a47 &&
+           vu.active_rgb565 == 0x5614 && vu.peak_rgb565 == 0xf77b);
+    assert(!lark_decode_vu(vu_wire, sizeof(vu_wire) - 1, &vu));
+    uint8_t vu_over[sizeof(vu_wire) + 1] = { 0 };
+    assert(!lark_decode_vu(vu_over, sizeof(vu_over), &vu));
 }
 
 int main(void)
@@ -218,6 +244,6 @@ int main(void)
     test_url_parsing();
     test_tx_fixtures();
     test_rx_fixtures();
-    printf("PASS host proto tests (v2, 20 message layouts)\n");
+    printf("PASS host proto tests (v2, 22 message layouts)\n");
     return 0;
 }

@@ -16,10 +16,35 @@ pub struct HitTarget {
     pub h: u32
 }
 
-/// Complete rendered screen: RGB565-BE framebuffer plus interactive touch hit targets.
+/// Even-aligned LCD rectangle exposed for hardware-accelerated local overlays (`MSG_TICKER`, `MSG_VU`).
+@derive(Copy, Eq, Show)
+pub struct OverlayRect {
+    pub x: u16
+    pub y: u16
+    pub w: u16
+    pub h: u16
+}
+
+/// Pre-rendered single-line RGB565-BE strip sent once to firmware for 60 FPS local scrolling.
+@derive(Eq, Show)
+pub struct TickerStrip {
+    pub w: u16
+    pub h: u16
+    pub raw_rgb565: Vec<u8>
+}
+
+/// Converts a `Color` to logical 16-bit RGB565 (`0xRRRRRGGGGGGBBBBB`) matching `MSG_TICKER`/`MSG_VU`.
+pub fn color_to_rgb565(c: Color) -> u16 {
+    let (hi, lo) = rgb565_be_bytes(c.r, c.g, c.b)
+    (hi.to_u16() << 8u16) | lo.to_u16()
+}
+
+/// Complete rendered screen: RGB565-BE framebuffer, touch hit targets, and optional hardware overlay rects.
 pub struct RenderedScreen {
     pub fb: Framebuffer
     pub targets: Vec<HitTarget>
+    pub ticker_rect: Option<OverlayRect> = .None
+    pub vu_rect: Option<OverlayRect> = .None
 }
 
 /// Station operational state shown on the Home instrument face.
@@ -46,6 +71,7 @@ pub struct HomeState {
     pub audio_bars: Vec<u8> = []
     pub ticker_px: i32 = 0i32
     pub subtle_listen: bool = false
+    pub local_anim: bool = false
     pub banner: Option<CustomCardParams> = .None
     pub show_intercom: bool = true
     pub auto_listen: bool = true

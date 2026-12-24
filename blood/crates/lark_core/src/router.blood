@@ -266,6 +266,21 @@ priv fn apply_ui_effects_detailed(
                     if (try e.led(terminal_id, cmd)) is .Err(_) { () }
                 }
             }
+            .StartTicker { terminal_id, caption, hold_ms } => {
+                if edge_opt is .Some(e) {
+                    if (try e.start_ticker(terminal_id, caption, hold_ms)) is .Err(_) { () }
+                }
+            }
+            .ClearTicker { terminal_id } => {
+                if edge_opt is .Some(e) {
+                    if (try e.clear_ticker(terminal_id)) is .Err(_) { () }
+                }
+            }
+            .SetVu { terminal_id, mode } => {
+                if edge_opt is .Some(e) {
+                    if (try e.set_vu(terminal_id, mode)) is .Err(_) { () }
+                }
+            }
             .StartRec { terminal_id, follow_up, tap_chime, listen_gen } => {
                 if edge_opt is .Some(e) {
                     if tap_chime && defer_tap_chime {
@@ -1092,7 +1107,7 @@ pub fn Router.on_audio_level(
         let .Some(t) = st.terminals.remove(terminal_id) else { return }
         let match_rec = !speaking && (t.mode is .Recording { .. })
         let match_spk = speaking && (t.mode is .Speaking { .. })
-        if match_spk {
+        if match_spk && !t.capabilities.local_anim {
             t.live_bars = quantize_vu_bars(bars.view_of())
             t.last_bars_ms = now_ms
             t.speak_ticks = t.speak_ticks.saturating_add(1u32)
@@ -1109,6 +1124,14 @@ pub fn Router.on_audio_level(
                     speech_detected: true,
                 }
                 promoted = true
+            }
+            if t.capabilities.local_anim {
+                if promoted {
+                    let env = build_ui_env(st, now_ms)
+                    emit_render_home_cached(mut t, LiveStatus.Recording, env, mut effects)
+                }
+                st.terminals.insert(terminal_id.clone(), move t)
+                return
             }
             t.live_bars = quantize_vu_bars(bars.view_of())
             t.last_bars_ms = now_ms
@@ -1147,7 +1170,7 @@ pub fn Router.tick_speaking_frames(
         if st.closed { return }
         let speaking_tids: Vec<str> = []
         st.terminals.for_each { tid, t =>
-            if t.mode is .Speaking { .. } {
+            if (t.mode is .Speaking { .. }) && !t.capabilities.local_anim {
                 speaking_tids.push(tid.clone())
             }
         }

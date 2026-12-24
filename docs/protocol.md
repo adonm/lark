@@ -4,7 +4,7 @@ Shared binary wire contract between `blood/crates/lark_proto/src/lib.blood` (Blo
 and `firmware/main/proto.h` (ESP32-S3 firmware), verified byte-for-byte against
 `firmware/tests/testdata/proto_fixtures.h` in both C and Blood tests.
 
-All traffic flows over one TCP connection on port `:8766` (default). The protocol defines 20 message types (10 terminal → host, 10 host → terminal).
+All traffic flows over one TCP connection on port `:8766` (default). The protocol defines 22 message types (10 terminal → host, 12 host → terminal).
 
 ## Envelope
 
@@ -26,7 +26,7 @@ Fixed prefix: 11 bytes, followed by four `str8` strings (`id`, `board`, `firmwar
 | Offset | Field | Type | Notes |
 | --- | --- | --- | --- |
 | 0 | `proto_version` | u8 | Must be `2` |
-| 1 | `flags` | u8 | Capability bitmask: `bit0` (`0x01`): battery, `bit1` (`0x02`): audio, `bit2` (`0x04`): led, `bit3` (`0x08`): buttons, `bit4` (`0x10`): imu, `bit5` (`0x20`): env_sensor, `bit6` (`0x40`): mute_switch |
+| 1 | `flags` | u8 | Capability bitmask: `bit0` (`0x01`): battery, `bit1` (`0x02`): audio, `bit2` (`0x04`): led, `bit3` (`0x08`): buttons, `bit4` (`0x10`): imu, `bit5` (`0x20`): env_sensor, `bit6` (`0x40`): mute_switch, `bit7` (`0x80`): local_anim |
 | 2 | `width` | u16 | Panel width in physical pixels |
 | 4 | `height` | u16 | Panel height in physical pixels |
 | 6 | `shape` | u8 | `0`: round (VoCat), `1`: rect |
@@ -154,3 +154,36 @@ Fixed size: 6 bytes. Controls an onboard RGB/status LED when `HELLO.flags` adver
 | 2 | `g` | u8 | Green channel (`0..255`) |
 | 3 | `b` | u8 | Blue channel (`0..255`) |
 | 4 | `period_ms` | u16 | Blink/pulse period in milliseconds (`0` = device default) |
+
+### `0x8E` TICKER
+
+Fixed prefix: 19 bytes followed by encoded RGB565-BE pixels (`0`: RAW, `1`: raw LZ4 block) for a local 60 FPS scrolling text strip when `HELLO.flags` advertises `bit7` (`local_anim`). Setting `strip_w == 0` or `h == 0` stops and clears the active ticker overlay.
+
+| Offset | Field | Type | Notes |
+| --- | --- | --- | --- |
+| 0 | `x` | u16 | Viewport X on LCD (even-aligned) |
+| 2 | `y` | u16 | Viewport Y on LCD |
+| 4 | `view_w` | u16 | Visible viewport width (even-aligned) |
+| 6 | `h` | u16 | Strip and viewport height (`0` = stop/clear) |
+| 8 | `strip_w` | u16 | Full rendered strip width in pixels (`0` = stop/clear) |
+| 10 | `speed_px_s` | u16 | Scroll velocity in pixels/second |
+| 12 | `hold_ms` | u16 | Initial hold pause before scrolling (ms) |
+| 14 | `gap_px` | u16 | Wrap gap in pixels before looping |
+| 16 | `bg_rgb565` | u16 | Logical RGB565 fill color for wrap gap / centering |
+| 18 | `codec` | u8 | `0`: Raw RGB565-BE, `1`: LZ4 block |
+
+### `0x8F` VU
+
+Fixed size: 17 bytes. Enables or disables a local 60 FPS 12-bar sparkline VU meter driven directly by firmware mic or speaker I2S audio when `HELLO.flags` advertises `bit7` (`local_anim`).
+
+| Offset | Field | Type | Notes |
+| --- | --- | --- | --- |
+| 0 | `mode` | u8 | `0`: off, `1`: mic, `2`: speaker |
+| 1 | `x` | u16 | VU box X on LCD (even-aligned) |
+| 3 | `y` | u16 | VU box Y on LCD |
+| 5 | `w` | u16 | VU box width (even-aligned) |
+| 7 | `h` | u16 | VU box height |
+| 9 | `bg_rgb565` | u16 | Logical RGB565 background color |
+| 11 | `dim_rgb565` | u16 | Logical RGB565 inactive bar color |
+| 13 | `active_rgb565` | u16 | Logical RGB565 active bar color |
+| 15 | `peak_rgb565` | u16 | Logical RGB565 peak bar color |

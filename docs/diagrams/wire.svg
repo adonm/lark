@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 540" width="880" height="540" role="img" aria-labelledby="wire-title wire-desc">
   <title id="wire-title">Terminal wire protocol v2</title>
-  <desc id="wire-desc">Each ESP-VoCat terminal opens one TCP connection on port 8766 speaking wire protocol v2. An 8-byte little-endian envelope carries all 20 message types: HELLO, WELCOME, REJECT, TELEMETRY, TAP, REC_CTRL, REC_PCM, REC_END, TTS_CTRL, TTS_PCM, TTS_ACK, INPUT, SENSORS, FRAME (raw RGB565-BE or LZ4), CHIME, POWER, VOLUME, LED, PING, and PONG. Microphone audio streams strictly FIFO over TCP from a 32-slot PSRAM ring buffer. A fresh HELLO atomically replaces any prior connection; no UDP or RESUME path exists.</desc>
+  <desc id="wire-desc">Each ESP-VoCat terminal opens one TCP connection on port 8766 speaking wire protocol v2. An 8-byte little-endian envelope carries all 22 message types: HELLO, WELCOME, REJECT, TELEMETRY, TAP, REC_CTRL, REC_PCM, REC_END, TTS_CTRL, TTS_PCM, TTS_ACK, INPUT, SENSORS, FRAME (raw RGB565-BE or LZ4), CHIME, POWER, VOLUME, LED, TICKER, VU, PING, and PONG. Microphone audio streams strictly FIFO over TCP from a 32-slot PSRAM ring buffer. A fresh HELLO atomically replaces any prior connection; no UDP or RESUME path exists.</desc>
   <style>
     svg {
       --ink: #1f2328;
@@ -51,7 +51,7 @@
 
   <rect x="0" y="0" width="880" height="540" fill="var(--bg)"/>
   <text x="30" y="38" class="title">Terminal wire protocol v2</text>
-  <text x="30" y="60" class="sub">Single TCP connection on :8766 carries all 20 message types — zero UDP, zero RESUME.</text>
+  <text x="30" y="60" class="sub">Single TCP connection on :8766 carries all 22 message types — zero UDP, zero RESUME.</text>
 
   <text x="40" y="92" class="label">TCP :8766 · 8-byte little-endian envelope</text>
   <text x="40" y="108" class="small">magic 0x4C ('L') · type (u8) · seq (u16) · length (u32, max 320 KiB)</text>
@@ -67,12 +67,12 @@
   <text x="56" y="293" class="small">a 32-slot PSRAM SPSC ring, terminated by REC_END.</text>
 
   <rect x="510" y="124" width="330" height="206" class="box edge"/>
-  <text x="526" y="148" class="label">Host → Terminal (10 messages)</text>
+  <text x="526" y="148" class="label">Host → Terminal (12 messages)</text>
   <text x="526" y="172" class="body mono">0x81 WELCOME · 0x82 REJECT</text>
-  <text x="526" y="191" class="body mono">0x83 FRAME (RAW or LZ4)</text>
+  <text x="526" y="191" class="body mono">0x83 FRAME · 0x8E TICKER · 0x8F VU</text>
   <text x="526" y="210" class="body mono">0x86 REC_CTRL (Stop/Start/Cancel)</text>
   <text x="526" y="229" class="body mono">0x87 TTS_CTRL · 0x88 TTS_PCM</text>
-  <text x="526" y="248" class="body mono">0x8A CHIME · 0x8B POWER · 0x8C VOL · 0x8D LED</text>
+  <text x="526" y="248" class="body mono">0x8A CHIME · 0x8B PWR · 0x8C VOL · 0x8D LED</text>
   <text x="526" y="276" class="small">Priority scheduler: PING/PONG &gt; control &gt; TTS PCM</text>
   <text x="526" y="293" class="small">interleaved with latest coalesced dirty-rect FRAME.</text>
 

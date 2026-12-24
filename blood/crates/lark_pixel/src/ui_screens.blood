@@ -63,6 +63,7 @@ priv struct PreparedHome {
     pub audio_bars: Vec<u8>
     pub ticker_px: i32
     pub subtle_listen: bool = false
+    pub local_anim: bool = false
     pub banner: Option<PreparedBanner> = .None
     pub show_intercom: bool
     pub auto_listen: bool
@@ -428,6 +429,7 @@ priv fn prepare_screen(
                 audio_bars: normalize_bars(state.audio_bars.view_of()),
                 ticker_px: state.ticker_px,
                 subtle_listen: state.subtle_listen,
+                local_anim: state.local_anim,
                 banner: move prepared_banner,
                 show_intercom: state.show_intercom,
                 auto_listen: state.auto_listen,
@@ -970,7 +972,12 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: UiView) {
                                     let icon_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_SIGNAL)
                                     v.row("rec_strip", UiBox { style: rec_pill_st, w: .Fill, h: .Fixed(38.0), gap: 10.0, align: .Center }) { mut v =>
                                         v.text_box("mic_ico", "🎙️", .Fixed(24.0), .Fill, icon_st)
-                                        draw_sparkline_vu_ui(mut v, "mic_bars", h.audio_bars, 22.0, 3.0, COLOR_SIGNAL, COLOR_INK)
+                                        if h.local_anim {
+                                            let vu_slot_st = sharp_style(mut v, COLOR_TILE_BG, .None, 0.0)
+                                            v.rect("mic_bars", UiBox { style: vu_slot_st, w: .Fill, h: .Fixed(22.0), overlay_role: OVERLAY_VU })
+                                        } else {
+                                            draw_sparkline_vu_ui(mut v, "mic_bars", h.audio_bars, 22.0, 3.0, COLOR_SIGNAL, COLOR_INK)
+                                        }
                                     }
                                 }
                             }
@@ -995,17 +1002,27 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: UiView) {
                                 let icon_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_MINT)
                                 v.row("spk_vu", UiBox { w: .Fill, h: .Fixed(18.0), gap: 8.0, align: .Center, pad: UiInsets.xy(4.0, 0.0) }) { mut v =>
                                     v.text_box("spk_ico", "🔊", .Fixed(22.0), .Fill, icon_st)
-                                    draw_sparkline_vu_ui(mut v, "tts_bars", h.audio_bars, 12.0, 2.0, COLOR_MINT, COLOR_INK)
+                                    if h.local_anim {
+                                        let vu_slot_st = sharp_style(mut v, COLOR_PANEL_BG, .None, 0.0)
+                                        v.rect("tts_bars", UiBox { style: vu_slot_st, w: .Fill, h: .Fixed(12.0), overlay_role: OVERLAY_VU })
+                                    } else {
+                                        draw_sparkline_vu_ui(mut v, "tts_bars", h.audio_bars, 12.0, 2.0, COLOR_MINT, COLOR_INK)
+                                    }
                                 }
 
                                 if !h.caption.is_empty() {
                                     let tick_box_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.xy(8.0, 0.0))
-                                    let tick_txt_st = ticker_text_style(mut v, spec.body_scale, COLOR_INK, h.ticker_px)
                                     v.col("speech_box", UiBox { style: tick_box_st, w: .Fill, h: .Fixed(34.0), align: .Center, justify: .Center }) { mut v =>
                                         if h.stop_msg is .Some(st_msg) {
                                             v.on_click(st_msg)
                                         }
-                                        v.text_box("speech_txt", h.caption, .Fill, .Fill, tick_txt_st)
+                                        if h.local_anim {
+                                            let slot_st = sharp_style(mut v, COLOR_TILE_BG, .None, 0.0)
+                                            v.rect("speech_txt", UiBox { style: slot_st, w: .Fill, h: .Fill, overlay_role: OVERLAY_TICKER })
+                                        } else {
+                                            let tick_txt_st = ticker_text_style(mut v, spec.body_scale, COLOR_INK, h.ticker_px)
+                                            v.text_box("speech_txt", h.caption, .Fill, .Fill, tick_txt_st)
+                                        }
                                     }
                                 }
                             }
@@ -1420,4 +1437,13 @@ pub fn BoardUiSession.render(mut s: BoardUiSession, screen: BoardScreen) -> Rend
 /// (topmost painted target wins).
 pub fn BoardUiSession.tap(mut s: BoardUiSession, x: u32, y: u32) -> Option<HitTarget> {
     hit_test(s.last_hits.view_of(), x, y)
+}
+
+/// Renders `text` into a pre-rasterized RGB565-BE horizontal strip using this session's loaded
+/// fonts and body scale for firmware 60 FPS scrolling (`MSG_TICKER`).
+pub fn BoardUiSession.render_ticker_strip(mut s: BoardUiSession, text: str, height: u32) -> TickerStrip {
+    let fonts = std.mem.replace(mut s.fonts, BoardFontSet.bitmap_only())
+    let strip = render_ticker_strip_with_fonts(mut fonts, text, s.spec.body_scale, height, COLOR_TILE_BG, COLOR_INK)
+    s.fonts = move fonts
+    strip
 }
