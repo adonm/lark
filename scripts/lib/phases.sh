@@ -90,12 +90,12 @@ phase_blood() {
                 crates/lark_pixel/ \
                 crates/lark_db/ \
                 crates/lark_onnx/ \
-                crates/lark_edge/ \
-                crates/lark_llm/ \
-                crates/lark_core/ \
-                crates/lark_http/ \
+                crates/lark_server/src/edge/ \
+                crates/lark_server/src/llm/ \
+                crates/lark_server/src/core/ \
+                crates/lark_server/src/http/ \
                 crates/lark_cli/ &&
-            "$blood_bin" test --dev crates/lark_daemon/ &&
+            "$blood_bin" test --dev crates/lark_server/src/daemon/ &&
             mkdir -p bin &&
             "$blood_bin" build --opt 3 --lto thin lark_daemon.main -o bin/larkd &&
             "$blood_bin" build lark_cli.main -o bin/lark

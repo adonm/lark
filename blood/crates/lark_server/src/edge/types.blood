@@ -1,0 +1,370 @@
+/// Core edge types, constants, screen descriptors, and event payloads for `lark_edge`.
+namespace lark_edge
+
+// ---- Protocol, audio, and local speech constants ---------------------------
+
+/// Default TCP port for ESP32-S3 Lark terminal connections (wire protocol v2).
+pub const DEFAULT_DEVICE_PORT: u16 = 8766u16
+
+/// Maximum lead time (ms) that server-paced TTS audio may run ahead of playback.
+/// Firmware holds a 12 s PSRAM ring buffer (`media.c`), so 5 s absorbs Wi-Fi fades
+/// on weak-RSSI rooms without underruns while `TTS_OP_STOP` still aborts instantly.
+pub const TTS_MAX_LEAD_MS: u64 = 5000u64
+
+/// Firmware speaker ring buffer capacity in milliseconds (12 s @ 16 kHz mono s16le).
+pub const TTS_BUFFER_MS: u64 = 12000u64
+
+/// Canonical 20 ms mono s16le PCM frame length in samples (16 kHz / 50).
+pub const TTS_FRAME_SAMPLES: u64 = 320u64
+
+/// Canonical 20 ms mono s16le PCM frame length in bytes (320 * 2).
+pub const TTS_FRAME_BYTES: u64 = 640u64
+
+/// Single-MSS 40 ms mono s16le PCM wire chunk (1280 B + 8 B header < 1440 B TCP MSS),
+/// halving Wi-Fi TXOP rate during speech compared to 20 ms framing.
+pub const TTS_WIRE_CHUNK_BYTES: u64 = 1280u64
+
+/// Default Hex embedded STT model identifier.
+pub const DEFAULT_HEX_STT_MODEL: str = "parakeet_unified_en"
+
+/// Default Hex embedded STT language code.
+pub const DEFAULT_HEX_STT_LANG: str = "en"
+
+/// Native Gradium Phonon TTS PCM output sample rate in Hz.
+pub const PHONON_TTS_RATE: u32 = 24000u32
+
+/// Default horizontal strip height (pixels) for incremental RGB565 frame updates.
+/// `0` sends one single LZ4-compressed full-frame or dirty-rect `MSG_FRAME` packet per update,
+/// matching `firmware/main/display_logic.h` (`DISPLAY_PKT_QUEUE_CAP = 4`, `full_screen` check).
+pub const DEFAULT_STRIP_HEIGHT: u32 = 0u32
+
+// ---- Errors ----------------------------------------------------------------
+
+/// Unified error type returned by `lark_edge` operations.
+@derive(Eq, Show)
+pub enum EdgeError {
+    Io { msg: str }
+    Proto { msg: str }
+    Pixel { msg: str }
+    Dsp { msg: str }
+    Onnx { msg: str }
+    Http { msg: str }
+    Stt { msg: str }
+    Tts { msg: str }
+    NotFound { id: str }
+    Closed
+    Cancelled
+    Timeout { msg: str }
+    InvalidConfig { msg: str }
+}
+
+/// Returns a human-readable diagnostic summary for an `EdgeError`.
+pub fn EdgeError.message(err: EdgeError) -> str {
+    match err {
+        .Io { msg } => "io: $msg"
+        .Proto { msg } => "proto: $msg"
+        .Pixel { msg } => "pixel: $msg"
+        .Dsp { msg } => "dsp: $msg"
+        .Onnx { msg } => "onnx: $msg"
+        .Http { msg } => "http: $msg"
+        .Stt { msg } => "stt: $msg"
+        .Tts { msg } => "tts: $msg"
+        .NotFound { id } => "terminal not found: $id"
+        .Closed => "edge is closed"
+        .Cancelled => "operation cancelled"
+        .Timeout { msg } => "timeout: $msg"
+        .InvalidConfig { msg } => "invalid config: $msg"
+    }
+}
+
+// ---- Terminal hardware & status structs ------------------------------------
+
+/// Decoded `MSG_HELLO` hardware capability bitmask.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TerminalCapabilities {
+    pub battery: bool = false
+    pub audio: bool = false
+    pub led: bool = false
+    pub buttons: bool = false
+    pub imu: bool = false
+    pub env_sensor: bool = false
+    pub mute_switch: bool = false
+    pub local_anim: bool = false
+}
+
+/// Parses `lark_proto` `HELLO_FLAG_*` bits into a `TerminalCapabilities` struct.
+pub fn capabilities_from_flags(flags: u8) -> TerminalCapabilities {
+    TerminalCapabilities {
+        battery: (flags & lark_proto.HELLO_FLAG_BATTERY) != 0,
+        audio: (flags & lark_proto.HELLO_FLAG_AUDIO) != 0,
+        led: (flags & lark_proto.HELLO_FLAG_LED) != 0,
+        buttons: (flags & lark_proto.HELLO_FLAG_BUTTONS) != 0,
+        imu: (flags & lark_proto.HELLO_FLAG_IMU) != 0,
+        env_sensor: (flags & lark_proto.HELLO_FLAG_ENV_SENSOR) != 0,
+        mute_switch: (flags & lark_proto.HELLO_FLAG_MUTE_SWITCH) != 0,
+        local_anim: (flags & lark_proto.HELLO_FLAG_LOCAL_ANIM) != 0,
+    }
+}
+
+/// Connected ESP32-S3 board identity and geometry.
+@derive(Eq, Show, std.Json)
+pub struct TerminalInfo {
+    pub id: str
+    pub board: str
+    pub firmware: str
+    pub width: u16
+    pub height: u16
+    pub round: bool
+    pub flags: u8 = 0
+    pub ip: str = ""
+    pub reconnects: u64 = 0
+    pub capabilities: TerminalCapabilities = TerminalCapabilities {}
+}
+
+/// Periodic board telemetry decoded from `MSG_TELEMETRY`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TerminalTelemetry {
+    pub wifi_rssi: i8 = 0
+    pub battery_pct: i8 = 0
+    pub charging: bool = false
+    pub sleeping: bool = false
+    pub cpu_pct: u8 = 0
+    pub free_heap: u32 = 0
+    pub uptime_s: u32 = 0
+}
+
+/// Environmental, battery, and mute switch sensor reading decoded from `MSG_SENSORS`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TerminalSensors {
+    pub temp_c: Option<f64> = .None
+    pub humidity_pct: Option<f64> = .None
+    pub battery_mv: Option<u16> = .None
+    pub muted: bool = false
+    pub env_valid: bool = false
+    pub imu_valid: bool = false
+}
+
+/// LED animation mode for `MSG_LED`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum LedMode {
+    Off
+    On
+    BlinkSlow
+    BlinkFast
+    Pulse
+}
+
+/// Maps `LedMode` to the `lark_proto.LED_MODE_*` wire constant.
+pub fn LedMode.code(mode: LedMode) -> u8 {
+    match mode {
+        .Off => lark_proto.LED_MODE_OFF
+        .On => lark_proto.LED_MODE_ON
+        .BlinkSlow => lark_proto.LED_MODE_BLINK_SLOW
+        .BlinkFast => lark_proto.LED_MODE_BLINK_FAST
+        .Pulse => lark_proto.LED_MODE_PULSE
+    }
+}
+
+/// Board LED command parameters.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LedCommand {
+    pub mode: LedMode = .Off
+    pub r: u8 = 0
+    pub g: u8 = 0
+    pub b: u8 = 0
+    pub period_ms: u16 = 0
+}
+
+/// Built-in hardware chime kind for `MSG_CHIME` and procedural chime synthesis.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ChimeKind {
+    Tap
+    Think
+    Cancel
+    Intercom
+    Celebrate
+    Ring
+}
+
+/// Maps `ChimeKind` to the `lark_proto.CHIME_*` wire constant.
+pub fn ChimeKind.code(kind: ChimeKind) -> u8 {
+    match kind {
+        .Tap => lark_proto.CHIME_TAP
+        .Think => lark_proto.CHIME_THINK
+        .Cancel => lark_proto.CHIME_CANCEL
+        .Intercom | .Celebrate => lark_proto.CHIME_INTERCOM
+        .Ring => lark_proto.CHIME_RING
+    }
+}
+
+/// Lifecycle state of an individual speech/VAD/turn model backend.
+@derive(Eq, Show, std.Json)
+pub struct ModelStatus {
+    pub state: str = "disabled"
+    pub error: str = ""
+}
+
+/// Configuration for the unified `Edge` runtime and its TCP terminal server.
+@derive(Eq, Show, std.Json)
+pub struct EdgeConfig {
+    pub host: str = "0.0.0.0"
+    pub port: u16 = DEFAULT_DEVICE_PORT
+    pub device_token: str = ""
+    pub data_dir: str = ""
+    pub hex_bin: str = ""
+    pub hex_base_url: str = ""
+    pub hex_token: str = ""
+    pub stt_model: str = DEFAULT_HEX_STT_MODEL
+    pub stt_lang: str = DEFAULT_HEX_STT_LANG
+    pub phonon_bin: str = ""
+    pub phonon_base_url: str = ""
+    pub tts_model: str = ""
+    pub tts_lang: str = "en"
+    pub tts_quant: str = "q8_0"
+    pub disable_models: bool = false
+    pub debug_audio_ring: bool = false
+    pub strip_height: u32 = DEFAULT_STRIP_HEIGHT
+    pub max_connections: u64 = 16
+    pub handshake_timeout_ms: u64 = 5000
+    pub read_idle_timeout_ms: u64 = 75000
+    pub ping_interval_ms: u64 = 12000
+}
+
+/// Runtime health and connectivity snapshot for `Edge.status()`.
+@derive(Eq, Show, std.Json)
+pub struct EdgeStatus {
+    pub ok: bool = false
+    pub bound_port: u16 = 0
+    pub terminals: u64 = 0
+    pub stt: ModelStatus = ModelStatus {}
+    pub tts: ModelStatus = ModelStatus {}
+    pub silero: ModelStatus = ModelStatus {}
+    pub smart_turn: ModelStatus = ModelStatus {}
+}
+
+/// Summary of a paced PCM16 or TTS playback stream sent to a terminal.
+@derive(Eq, Show, std.Json)
+pub struct PlaybackEvent {
+    pub terminal_id: str
+    pub stream_id: u32
+    pub aborted: bool = false
+    pub frames_sent: u64 = 0
+    pub bytes_sent: u64 = 0
+}
+
+/// Result of a completed or cancelled voice capture session.
+@derive(Eq, Show, std.Json)
+pub struct CaptureResult {
+    pub terminal_id: str
+    pub session: u16
+    pub transcript: str = ""
+    pub audio_ms: u64 = 0
+    pub speech_at_ms: u64 = 0
+    pub voiced: bool = false
+    pub aborted: bool = false
+    pub pcm_bytes: u64 = 0
+}
+
+/// Metadata for one captured audio clip retained in the opt-in 15-minute in-memory debug ring.
+@derive(Eq, Show, std.Json)
+pub struct DebugAudioClipMeta {
+    pub id: u64
+    pub terminal_id: str
+    pub session: u16
+    pub ts_ms: i64
+    pub audio_ms: u64
+    pub voiced_ms: u64
+    pub speech_rms: f64
+    pub room_floor: f64
+    pub smart_turn_prob: f32
+    pub follow_up: bool
+    pub outcome: str
+    pub transcript: str
+    pub pcm_bytes: u64
+}
+
+/// Snapshot of the opt-in in-memory debug audio ring buffer (`GET /api/debug/audio`).
+@derive(Eq, Show, std.Json)
+pub struct DebugAudioStatus {
+    pub enabled: bool = false
+    pub ttl_s: u64 = 900
+    pub max_bytes: u64 = 28_800_000
+    pub used_bytes: u64 = 0
+    pub clips: Vec<DebugAudioClipMeta> = []
+}
+
+// ---- High-level screen descriptor & renderer -------------------------------
+
+/// High-level Braun / TE instrument screen specification wrapping `lark_pixel` screen renderers.
+pub enum ScreenSpec {
+    Home { state: lark_pixel.HomeState }
+    TimerAlert { label: str, remaining: str = "00:00", ringing: bool = true }
+    Menu { title: str = "Menu", items: Vec<lark_pixel.ListItem>, page: u32 = 0, active_id: str = "" }
+    List { title: str, items: Vec<lark_pixel.ListItem>, empty_text: str = "", page: u32 = 0 }
+    Detail { title: str, body: str, page: u32 = 0 }
+    Volume { level: u8 }
+    Pair { label: str = "Pair Lark", invite: str = "" }
+    Stats { stats: Vec<lark_pixel.StatItem>, page: u32 = 0 }
+    CustomCard { params: lark_pixel.CustomCardParams }
+}
+
+/// Converts a `ScreenSpec` into a `lark_pixel.BoardScreen`.
+pub fn screen_spec_to_board(screen: ScreenSpec) -> lark_pixel.BoardScreen {
+    match screen {
+        .Home { state } => .Home { state: state.clone() }
+        .TimerAlert { label, remaining, ringing } => .TimerAlert {
+            label: label.clone(),
+            remaining: remaining.clone(),
+            ringing,
+        }
+        .Menu { title, items, page, active_id } => .Menu {
+            title: title.clone(),
+            items: items.clone(),
+            page,
+            active_id: active_id.clone(),
+        }
+        .List { title, items, empty_text, page } => .List {
+            title: title.clone(),
+            items: items.clone(),
+            empty_text: empty_text.clone(),
+            page,
+        }
+        .Detail { title, body, page } => .Detail {
+            title: title.clone(),
+            body: body.clone(),
+            page,
+        }
+        .Volume { level } => .Volume { level }
+        .Pair { label, invite } => .Pair {
+            label: label.clone(),
+            invite: invite.clone(),
+        }
+        .Stats { stats, page } => .Stats {
+            stats: stats.clone(),
+            page,
+        }
+        .CustomCard { params } => .CustomCard {
+            params: params.clone(),
+        }
+    }
+}
+
+// ---- Events emitted by the edge to lark_core -------------------------------
+
+/// Events pushed onto `Edge`'s event channel for `lark_core` consumption.
+@derive(Eq, Show)
+pub enum EdgeEvent {
+    Connected { info: TerminalInfo }
+    Disconnected { terminal_id: str, reason: str }
+    Tap { terminal_id: str, action: str, arg: str, x: u16, y: u16 }
+    Input { terminal_id: str, kind: u8, id: u8, value: u8 }
+    Telemetry { terminal_id: str, telemetry: TerminalTelemetry }
+    Sensors { terminal_id: str, sensors: TerminalSensors }
+    RecStart { terminal_id: str, session: u16 }
+    RecEnd { terminal_id: str, session: u16, cancelled: bool }
+    AudioLevel { terminal_id: str, speaking: bool, bars: Vec<u8>, voiced: bool = false }
+    Speculate { terminal_id: str, seq: u64, transcript: str, speech_at_ms: u64 }
+    Commit { terminal_id: str, seq: u64, transcript: str, speech_at_ms: u64, audio_ms: u64, follow_up: bool = false }
+    NotCaught { terminal_id: str, had_speech: bool = true, follow_up: bool = false }
+    PlaybackDone { terminal_id: str, stream_id: u32, aborted: bool }
+}

@@ -63,9 +63,9 @@ jobs:
           cd blood
           blood pkg fetch
       - name: Run offline checks
-        # Mirrors ./scripts/check.sh: shell, Blood 12-crate workspace + native
+        # Mirrors ./scripts/check.sh: shell, Blood 7-crate workspace + native
         # builds (including pure-Blood /remote UI tests), host C tests with
-        # ASan/UBSan, hygiene, and SVG diagrams.
+        # ASan/UBSan, hygiene, dep-parity, doc-sync, and SVG diagrams.
         env:
           LARK_REQUIRE_BLOOD: '1'
         run: ./scripts/check.sh

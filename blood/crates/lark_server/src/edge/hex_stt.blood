@@ -1,0 +1,549 @@
+/// Embedded local Hex STT client (`hex service --embedded` over loopback HTTP, API v2).
+namespace lark_edge
+
+priv const HEX_DEFAULT_STARTUP_MS: u64 = 15000
+priv const HEX_DEFAULT_PREPARE_MS: u64 = 300000
+priv const HEX_DEFAULT_REQUEST_MS: u64 = 15000
+priv const HEX_SHUTDOWN_GRACE_NS: u64 = 5_000_000_000
+priv const HEX_MAX_429_RETRIES: u64 = 6
+
+/// Loopback and IP-literal `http.HostLookup` layer requiring no external DNS service.
+pub layer LoopbackHostLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let bare = strip_ipv6_brackets(host)
+        if bare == "localhost" || bare == "LOCALHOST" {
+            return ["127.0.0.1"]
+        }
+        if http.parse_ip(bare) is .Some(_) {
+            return [bare]
+        }
+        fail http.FetchError.NoAddress { host: host.clone() }
+    }
+}
+
+priv fn strip_ipv6_brackets(host: str) -> str {
+    if host.len() >= 2 && host.byte(0) == '[' && host.byte(host.len() - 1) == ']' {
+        let inner: view str = host[1..host.len() - 1]
+        return inner.to_owned()
+    }
+    host.clone()
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let slice: view str = s[0..end]
+    slice.to_owned()
+}
+
+priv fn is_url_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+}
+
+priv fn hex_digit_upper(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+/// Percent-encodes a query parameter or path segment (RFC 3986 unreserved set).
+priv fn url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_url_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit_upper((b >> 4) & 0x0f))
+            out.push_byte(hex_digit_upper(b & 0x0f))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Connection parameters for a Hex STT HTTP v2 endpoint.
+@derive(Eq, Show, std.Json)
+pub struct HexEndpoint {
+    pub base_url: str
+    pub token: str = ""
+    pub model: str = DEFAULT_HEX_STT_MODEL
+    pub lang: str = DEFAULT_HEX_STT_LANG
+}
+
+/// Configuration for spawning or connecting to Hex STT.
+@derive(Eq, Show)
+pub struct HexSttConfig {
+    pub binary: str = ""
+    pub args: Vec<str> = []
+    pub base_url: str = ""
+    pub token: str = ""
+    pub model: str = DEFAULT_HEX_STT_MODEL
+    pub lang: str = DEFAULT_HEX_STT_LANG
+    pub startup_timeout_ms: u64 = HEX_DEFAULT_STARTUP_MS
+    pub prepare_timeout_ms: u64 = HEX_DEFAULT_PREPARE_MS
+    pub request_timeout_ms: u64 = HEX_DEFAULT_REQUEST_MS
+}
+
+/// Parsed NDJSON handshake emitted on stdout by `hex service --embedded`.
+@derive(Eq, Show)
+pub struct HexReadyLine {
+    pub url: str
+    pub token: str
+}
+
+/// Parses one NDJSON ready line `{ "type": "ready", "url": "...", "token": "..." }`.
+pub fn parse_hex_ready_line(line: str) -> HexReadyLine fails { EdgeError } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        fail .Stt { msg: "empty hex ready line" }
+    }
+    let cursor = std.json.Cursor.new(trimmed)
+    let kind = try { cursor.str_or("type", "")? } catch {
+        std.json.Bad { .. } => fail .Stt { msg: "malformed hex ready JSON: $trimmed" }
+    }
+    if kind != "ready" {
+        fail .Stt { msg: "unexpected hex handshake type: $kind" }
+    }
+    let url = try { cursor.str_or("url", "")? } catch {
+        std.json.Bad { .. } => fail .Stt { msg: "malformed hex ready url" }
+    }
+    let token = try { cursor.str_or("token", "")? } catch {
+        std.json.Bad { .. } => fail .Stt { msg: "malformed hex ready token" }
+    }
+    let clean_url = trim_trailing_slashes(url.trim())
+    if clean_url.is_empty() || token.is_empty() {
+        fail .Stt { msg: "hex ready line missing url or token" }
+    }
+    HexReadyLine { url: clean_url, token }
+}
+
+priv fn resolve_hex_binary(explicit: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let exp = explicit.trim()
+    if !exp.is_empty() {
+        return exp
+    }
+    if std.sys.Env.var_non_empty("LARK_HEX_BIN") is .Some(env_bin) {
+        let trimmed = env_bin.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        let candidate = std.path.join(std.path.join(std.path.join(home, ".local"), "bin"), "hex")
+        if (try std.sys.Fs.exists(candidate)) is .Ok(true) {
+            return candidate
+        }
+    }
+    "hex"
+}
+
+priv fn http_execute_loopback(req: http.ClientRequest) -> http.ClientResponse
+    needs { http.Client }
+    fails { EdgeError } {
+    match (try http.Client.execute(req)) {
+        .Ok(res) => res
+        .Err(e) => fail .Http { msg: e.describe() }
+    }
+}
+
+priv fn validate_prepare_body(body: [u8]) -> () fails { EdgeError } {
+    let text = std.text.from_utf8_lossy(body)
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let saw_sse = false
+    let saw_ok = false
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim()
+        if line.starts_with("data:") {
+            saw_sse = true
+            let payload_view: view str = line[5..]
+            let payload = payload_view.trim()
+            if payload.is_empty() {
+                continue
+            }
+            let c = std.json.Cursor.new(payload)
+            let kind = (try c.str_or("type", "")).ok() ?? ""
+            if kind == "ok" {
+                saw_ok = true
+            } else if kind == "error" {
+                let m1 = (try c.str_or("message", "")).ok() ?? ""
+                let m2 = if m1.is_empty() { (try c.str_or("error", "")).ok() ?? "" } else { m1 }
+                let m3 = if m2.is_empty() { (try c.str_or("code", "")).ok() ?? payload } else { m2 }
+                fail .Stt { msg: "hex prepare failed: $m3" }
+            }
+        }
+    }
+    if saw_sse {
+        if !saw_ok {
+            fail .Stt { msg: "hex prepare SSE stream ended without ok event" }
+        }
+        return
+    }
+    // Plain JSON response (e.g. {"ok":true} or {"type":"ok"} or {"type":"error","message":"..."}).
+    let c = std.json.Cursor.new(trimmed)
+    let kind = (try c.str_or("type", "")).ok() ?? ""
+    if kind == "error" {
+        let msg = (try c.str_or("message", "")).ok() ?? trimmed
+        fail .Stt { msg: "hex prepare failed: $msg" }
+    }
+}
+
+priv fn build_hex_request(
+    url: str,
+    token: str,
+    timeout_ms: u64,
+    content_type: Option<str>,
+    move body: http.ClientBody,
+) -> http.ClientRequest fails { EdgeError } {
+    let req = http.ClientRequest.post(url)
+    req.body = move body
+    req.timeout = http.ClientTimeout {
+        connect_ms: 5000,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    }
+    if !token.is_empty() {
+        req = match (try req.with_bearer(token)) {
+            .Ok(r) => r
+            .Err(_) => fail .InvalidConfig { msg: "invalid hex bearer token header" }
+        }
+    }
+    if content_type is .Some(ct) {
+        req = match (try req.with_header("Content-Type", ct)) {
+            .Ok(r) => r
+            .Err(_) => fail .InvalidConfig { msg: "invalid content-type header" }
+        }
+    }
+    req
+}
+
+/// Calls Hex STT model preparation (`POST /v2/models/prepare`, falling back to
+/// Hex v2 `/models/{model}/prepare` if the server uses the embedded path layout).
+pub fn hex_prepare_url(
+    endpoint: HexEndpoint,
+    timeout_ms: u64,
+) -> () needs { http.Client } fails { EdgeError } {
+    let base = trim_trailing_slashes(endpoint.base_url.trim())
+    if base.is_empty() {
+        fail .InvalidConfig { msg: "hex base_url is empty" }
+    }
+    let eff_model = if endpoint.model.trim().is_empty() { DEFAULT_HEX_STT_MODEL } else { endpoint.model.trim() }
+    let eff_lang = endpoint.lang.trim()
+    let enc_model = url_encode(eff_model)
+    let enc_lang = url_encode(eff_lang)
+
+    let primary = if base.ends_with("/v2") {
+        if eff_lang.is_empty() {
+            "$base/models/$enc_model/prepare"
+        } else {
+            "$base/models/$enc_model/prepare?language=$enc_lang"
+        }
+    } else if eff_lang.is_empty() {
+        "$base/v2/models/prepare?model=$enc_model"
+    } else {
+        "$base/v2/models/prepare?model=$enc_model&language=$enc_lang"
+    }
+
+    let fallback = if base.ends_with("/v2") {
+        if eff_lang.is_empty() {
+            "$base/models/prepare?model=$enc_model"
+        } else {
+            "$base/models/prepare?model=$enc_model&language=$enc_lang"
+        }
+    } else if eff_lang.is_empty() {
+        "$base/models/$enc_model/prepare"
+    } else {
+        "$base/models/$enc_model/prepare?language=$enc_lang"
+    }
+
+    let eff_timeout = if timeout_ms == 0 { HEX_DEFAULT_PREPARE_MS } else { timeout_ms }
+    let req1 = build_hex_request(primary, endpoint.token, eff_timeout, .None, move http.ClientBody.Empty)?
+    let res = http_execute_loopback(req1)?
+    if res.status == 404 {
+        let req2 = build_hex_request(fallback, endpoint.token, eff_timeout, .None, move http.ClientBody.Empty)?
+        res = http_execute_loopback(req2)?
+    }
+    if res.status != 200 {
+        let snippet = std.text.from_utf8_lossy(res.body.view_of()).trim()
+        fail .Stt { msg: "hex prepare HTTP ${res.status}: $snippet" }
+    }
+    validate_prepare_body(res.body.view_of())?
+}
+
+/// Normalizes 16 kHz mono s16le PCM, wraps it in a 16 kHz WAV container, and sends it
+/// to Hex STT (`POST /v2/transcribe` or `/transcriptions`), returning the trimmed transcript.
+pub fn hex_transcribe_url(
+    endpoint: HexEndpoint,
+    pcm16: [u8],
+    timeout_ms: u64,
+) -> str needs { http.Client, std.sys.Clock } fails { EdgeError } {
+    let base = trim_trailing_slashes(endpoint.base_url.trim())
+    if base.is_empty() {
+        fail .InvalidConfig { msg: "hex base_url is empty" }
+    }
+    let aligned_len = pcm16.len() & ~1u64
+    if aligned_len == 0 {
+        return ""
+    }
+    let norm = lark_dsp.normalize_pcm16_for_stt(pcm16[0..aligned_len])
+    if norm.is_empty() {
+        return ""
+    }
+    let wav = lark_dsp.encode_wav16(norm.view_of(), lark_dsp.SAMPLE_RATE)
+
+    let eff_model = if endpoint.model.trim().is_empty() { DEFAULT_HEX_STT_MODEL } else { endpoint.model.trim() }
+    let eff_lang = endpoint.lang.trim()
+    let enc_model = url_encode(eff_model)
+    let enc_lang = url_encode(eff_lang)
+
+    let primary = if base.ends_with("/v2") {
+        if eff_lang.is_empty() {
+            "$base/transcriptions?model=$enc_model"
+        } else {
+            "$base/transcriptions?model=$enc_model&language=$enc_lang"
+        }
+    } else if eff_lang.is_empty() {
+        "$base/v2/transcribe?model=$enc_model"
+    } else {
+        "$base/v2/transcribe?model=$enc_model&language=$enc_lang"
+    }
+
+    let fallback = if base.ends_with("/v2") {
+        if eff_lang.is_empty() {
+            "$base/transcribe?model=$enc_model"
+        } else {
+            "$base/transcribe?model=$enc_model&language=$enc_lang"
+        }
+    } else if eff_lang.is_empty() {
+        "$base/transcriptions?model=$enc_model"
+    } else {
+        "$base/transcriptions?model=$enc_model&language=$enc_lang"
+    }
+
+    let eff_timeout = if timeout_ms == 0 { HEX_DEFAULT_REQUEST_MS } else { timeout_ms }
+    let active_url = primary
+    let tried_fallback = false
+    let backoff_ms: u64 = 40
+    let attempt: u64 = 0
+
+    loop {
+        let req = build_hex_request(
+            active_url,
+            endpoint.token,
+            eff_timeout,
+            .Some("audio/wav"),
+            move http.ClientBody.Bytes { data: wav.clone() },
+        )?
+        let res = http_execute_loopback(req)?
+        if res.status == 404 && !tried_fallback {
+            tried_fallback = true
+            active_url = fallback.clone()
+            continue
+        }
+        if res.status == 429 && attempt < HEX_MAX_429_RETRIES {
+            attempt += 1
+            std.sys.Clock.sleep(std.time.millis(backoff_ms.to_i64()))
+            if backoff_ms < 100 {
+                backoff_ms = if backoff_ms + 20 > 100 { 100 } else { backoff_ms + 20 }
+            }
+            continue
+        }
+        if res.status != 200 {
+            let snippet = std.text.from_utf8_lossy(res.body.view_of()).trim()
+            fail .Stt { msg: "hex transcribe HTTP ${res.status}: $snippet" }
+        }
+        return parse_hex_transcript(res.body.view_of())?
+    }
+}
+
+/// Parses `{"transcript": "..."}` (or `{"text": "..."}`) from a Hex transcribe response.
+pub fn parse_hex_transcript(body: [u8]) -> str fails { EdgeError } {
+    let cursor = std.json.Cursor.new(body)
+    let first = try { cursor.opt_str("transcript")? } catch {
+        std.json.Bad { .. } => fail .Stt { msg: "invalid hex transcribe JSON" }
+    }
+    if first is .Some(t) {
+        return t.trim()
+    }
+    let alt = try { cursor.opt_str("text")? } catch {
+        std.json.Bad { .. } => fail .Stt { msg: "invalid hex transcribe JSON" }
+    }
+    if alt is .Some(t) {
+        return t.trim()
+    }
+    ""
+}
+
+/// Embedded or remote Hex STT client.
+/// Structurally linear when wrapping a spawned `std.sys.IoChild`; always release with `close`.
+pub struct HexSttClient {
+    priv base_url: str
+    priv token: str
+    priv model: str
+    priv lang: str
+    priv child: Option<std.sys.IoChild>
+}
+
+/// Spawns `hex service --embedded`, parses its NDJSON ready handshake, and prepares the model.
+/// When `cfg.base_url` is non-empty, connects directly without spawning a child process.
+pub fn HexSttClient.spawn(config: HexSttConfig) -> HexSttClient
+    needs { std.sys.Process, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { EdgeError } {
+    let cfg = config.clone()
+    let model = if cfg.model.trim().is_empty() { DEFAULT_HEX_STT_MODEL } else { cfg.model.trim() }
+    let lang = if cfg.lang.trim().is_empty() { DEFAULT_HEX_STT_LANG } else { cfg.lang.trim() }
+
+    if !cfg.base_url.trim().is_empty() {
+        let client = HexSttClient {
+            base_url: trim_trailing_slashes(cfg.base_url.trim()),
+            token: cfg.token.clone(),
+            model,
+            lang,
+            child: .None,
+        }
+        return client
+    }
+
+    let bin = resolve_hex_binary(cfg.binary)
+    let cmd = std.sys.command(bin)
+    if cfg.args.is_empty() {
+        cmd.args = ["service", "--embedded"]
+    } else {
+        cmd.args = cfg.args.clone()
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { kind, path } => fail .Stt { msg: "spawn hex '$path': ${kind.message()}" }
+    }
+
+    let startup_ms = if cfg.startup_timeout_ms == 0 { HEX_DEFAULT_STARTUP_MS } else { cfg.startup_timeout_ms }
+    let deadline_ns = std.sys.Clock.now() + startup_ms * 1_000_000
+    let stdout_buf = std.bytes.Bytes.with_capacity(512)
+    let ready_opt: Option<HexReadyLine> = .None
+
+    while ready_opt is .None {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            std.sys.IoChild.abort(move child)
+            fail .Timeout { msg: "hex service --embedded did not emit ready line within ${startup_ms}ms" }
+        }
+        let rem_ns = deadline_ns - now
+        let slice_ns: u64 = if rem_ns > 250_000_000 { 250_000_000 } else { rem_ns }
+        let read_res = try child.read_stdout_within(mut stdout_buf, slice_ns)
+        match read_res {
+            .Ok(0) => {
+                // Check if child exited or timed out without bytes.
+                let exited = (try child.try_wait()).ok() ?? .None
+                if exited is .Some(_) {
+                    std.sys.IoChild.abort(move child)
+                    fail .Stt { msg: "hex service --embedded exited before emitting ready line" }
+                }
+            }
+            .Ok(_) => {
+                // Scan buffered bytes for first newline-terminated JSON line.
+                let view = stdout_buf.view_of()
+                let nl_pos: Option<u64> = .None
+                for i in 0..view.len() {
+                    if view[i] == '\n' {
+                        nl_pos = .Some(i)
+                        break
+                    }
+                }
+                if nl_pos is .Some(nl) {
+                    let line = std.text.from_utf8_lossy(view[0..nl])
+                    stdout_buf.consume(nl + 1)
+                    if !line.trim().is_empty() {
+                        let parsed = try parse_hex_ready_line(line)
+                        match parsed {
+                            .Ok(r) => { ready_opt = .Some(r) }
+                            .Err(err) => {
+                                std.sys.IoChild.abort(move child)
+                                fail err
+                            }
+                        }
+                    }
+                }
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .TimedOut | .WouldBlock {
+                    continue
+                }
+                std.sys.IoChild.abort(move child)
+                fail .Stt { msg: "read hex stdout failed: ${kind.message()}" }
+            }
+        }
+    }
+
+    let .Some(ready) = ready_opt else {
+        std.sys.IoChild.abort(move child)
+        fail .Stt { msg: "hex ready handshake missing" }
+    }
+
+    let prep_ms = if cfg.prepare_timeout_ms == 0 { HEX_DEFAULT_PREPARE_MS } else { cfg.prepare_timeout_ms }
+    let ep = HexEndpoint {
+        base_url: ready.url.clone(),
+        token: ready.token.clone(),
+        model: model.clone(),
+        lang: lang.clone(),
+    }
+    let prep_res = try hex_prepare_url(ep, prep_ms)
+    if prep_res is .Err(err) {
+        std.sys.IoChild.abort(move child)
+        fail err
+    }
+
+    HexSttClient {
+        base_url: ready.url,
+        token: ready.token,
+        model,
+        lang,
+        child: .Some(move child),
+    }
+}
+
+pub fn HexSttClient.base_url(client: HexSttClient) -> str { client.base_url.clone() }
+pub fn HexSttClient.token(client: HexSttClient) -> str { client.token.clone() }
+pub fn HexSttClient.model(client: HexSttClient) -> str { client.model.clone() }
+pub fn HexSttClient.lang(client: HexSttClient) -> str { client.lang.clone() }
+
+pub fn HexSttClient.endpoint(client: HexSttClient) -> HexEndpoint {
+    HexEndpoint {
+        base_url: client.base_url.clone(),
+        token: client.token.clone(),
+        model: client.model.clone(),
+        lang: client.lang.clone(),
+    }
+}
+
+/// Prepares the configured STT model on the connected Hex server.
+pub fn HexSttClient.prepare(client: HexSttClient) -> ()
+    needs { http.Client }
+    fails { EdgeError } {
+    hex_prepare_url(client.endpoint(), HEX_DEFAULT_PREPARE_MS)?
+}
+
+/// Cleanly stops the embedded Hex child (closing stdin lifetime lease first) and releases the handle.
+pub fn HexSttClient.close(move client: HexSttClient) needs { std.sys.Process } {
+    let HexSttClient { child, .. } = client
+    if move child is .Some(c) {
+        let mut_c = move c
+        mut_c.close_stdin()
+        let exited = (try mut_c.wait_within(HEX_SHUTDOWN_GRACE_NS)).ok() ?? .None
+        if exited is .Some(_) {
+            if (try std.sys.IoChild.wait(move mut_c)) is .Err(_) {}
+        } else {
+            std.sys.IoChild.abort(move mut_c)
+        }
+    }
+}

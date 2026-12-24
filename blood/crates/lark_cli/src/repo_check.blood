@@ -222,33 +222,109 @@ pub fn check_repo_hygiene(repo_dir: str) -> str needs { std.sys.Fs, std.sys.Proc
     "PASS tracked-file hygiene\n"
 }
 
-/// Verifies docs stay in sync with workspace crates, `lark_proto` wire v2 messages, and CLI `--help`.
+priv fn extract_quoted_field(slice: str, field_prefix: str) -> Option<str> {
+    let at = match (try slice.find(field_prefix)) {
+        .Ok(pos) => pos,
+        .Err(_) => return .None,
+    }
+    let start = at + field_prefix.len()
+    let end = start
+    while end < slice.len() && slice.byte(end) != '"' {
+        end += 1u64
+    }
+    if end <= start || end >= slice.len() { return .None }
+    let v: view str = slice[start..end]
+    .Some(v.to_owned())
+}
+
+priv fn list_workspace_crates(repo_dir: str) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
+    let crates_dir = std.path.join(repo_dir, "blood/crates")
+    let entries = try {
+        std.sys.Fs.list(crates_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to list blood/crates" },
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        let manifest = std.path.join(std.path.join(crates_dir, e.name), "package.blood")
+        if (try std.sys.Fs.exists(manifest)).ok() ?? false {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+/// Verifies every external `.Git` dependency across `blood/crates/*/package.blood` is pinned
+/// (tag or rev) and agrees on the exact same pin whenever multiple crates reference the same URL.
+pub fn check_external_dep_parity(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let crates = list_workspace_crates(repo_dir)?
+    let crates_dir = std.path.join(repo_dir, "blood/crates")
+    let seen: Map<str, (str, str)> = Map.new()
+
+    for name in crates {
+        let manifest_path = std.path.join(std.path.join(crates_dir, name), "package.blood")
+        let text = try {
+            std.sys.Fs.read_text(manifest_path)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read blood/crates/${name}/package.blood" },
+        }
+        for line in text.lines() {
+            let .Some(git_at) = (try line.find(".Git {")).ok() else { continue }
+            let rest_v: view str = line[git_at..line.len()]
+            let rest = rest_v.to_owned()
+            let .Some(url) = extract_quoted_field(rest, "url: \"") else { continue }
+            let pin: str = if extract_quoted_field(rest, "tag: \"") is .Some(t) {
+                "tag=${t}"
+            } else if extract_quoted_field(rest, "rev: \"") is .Some(r) {
+                "rev=${r}"
+            } else if extract_quoted_field(rest, "branch: \"") is .Some(b) {
+                fail CliError.Io { msg: "dep-parity: ${name} uses unpinned branch \"${b}\" for ${url}; pin tag or rev" }
+            } else {
+                fail CliError.Io { msg: "dep-parity: ${name} missing tag/rev pin for ${url}" }
+            }
+            match seen.lookup(url) {
+                .None => seen.insert(url, (pin, name.clone())),
+                .Some((prev_pin, prev_crate)) => {
+                    if prev_pin != pin {
+                        fail CliError.Io {
+                            msg: "dep-parity: ${url} pin mismatch (${prev_crate} has ${prev_pin}, ${name} has ${pin})",
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "PASS external-dep parity\n"
+}
+
+/// Verifies docs stay in sync with workspace crates, external `.Git` dep pins, `lark_proto` wire v2 messages, and CLI `--help`.
 pub fn check_repo_doc_sync(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
     let ws_text = try {
         std.sys.Fs.read_text(std.path.join(repo_dir, "blood/workspace.blood"))?
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read blood/workspace.blood" },
     }
+    if !ws_text.contains("toolchain:") {
+        fail CliError.Io { msg: "doc-sync: blood/workspace.blood must pin a toolchain version" }
+    }
     let arch_text = try {
         std.sys.Fs.read_text(std.path.join(repo_dir, "ARCHITECTURE.md"))?
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read ARCHITECTURE.md" },
     }
-    for line in ws_text.lines() {
-        if (try line.find("crates/lark_")).ok() is .Some(start) {
-            let end = start
-            while end < line.len() {
-                let b = line.byte(end)
-                if b == '"' || b == ' ' || b == '\t' || b == '\r' { break }
-                end += 1u64
-            }
-            let crate_v: view str = line[start..end]
-            let crate_path = crate_v.to_owned()
-            if !arch_text.contains(crate_path) {
-                fail CliError.Io { msg: "doc-sync: crate $crate_path in blood/workspace.blood is missing from ARCHITECTURE.md" }
-            }
+    let crates = list_workspace_crates(repo_dir)?
+    if crates.is_empty() {
+        fail CliError.Io { msg: "doc-sync: no workspace crates found under blood/crates/" }
+    }
+    for name in crates {
+        let crate_path = "crates/${name}"
+        if !arch_text.contains(crate_path) {
+            fail CliError.Io { msg: "doc-sync: crate $crate_path in blood/crates/ is missing from ARCHITECTURE.md" }
         }
     }
+    let _ = check_external_dep_parity(repo_dir)?
 
     let proto_text = try {
         std.sys.Fs.read_text(std.path.join(repo_dir, "blood/crates/lark_proto/src/lib.blood"))?

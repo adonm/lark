@@ -859,5 +859,19 @@ test "repo_check and deploy_ops: shim markers, sha256_file_hex, and CLI arg pars
 
         std.sys.Fs.write(std.path.join(scripts_dir, "bad.sh"), std.bytes.of_str("#!/usr/bin/env bash\ncmd || true\n"))?
         assert (try check_repo_shims(tmp.path())).is_err()
+
+        // External .Git dep parity check: matching tags pass, drifted tags fail.
+        let c1 = std.path.join(tmp.path(), "blood/crates/crate_a")
+        let c2 = std.path.join(tmp.path(), "blood/crates/crate_b")
+        std.sys.Fs.make_dir_all(c1)?
+        std.sys.Fs.make_dir_all(c2)?
+        let pkg_a = "Package {\n    name: \"crate_a\"\n    deps: [\n        Dep { name: \"qr\", source: .Git { url: \"https://example.test/qr.git\", tag: \"v0.1.0\" } }\n    ]\n}\n"
+        let pkg_b_ok = "Package {\n    name: \"crate_b\"\n    deps: [\n        Dep { name: \"qr\", source: .Git { url: \"https://example.test/qr.git\", tag: \"v0.1.0\" } }\n    ]\n}\n"
+        let pkg_b_drift = "Package {\n    name: \"crate_b\"\n    deps: [\n        Dep { name: \"qr\", source: .Git { url: \"https://example.test/qr.git\", tag: \"v0.2.0\" } }\n    ]\n}\n"
+        std.sys.Fs.write(std.path.join(c1, "package.blood"), std.bytes.of_str(pkg_a))?
+        std.sys.Fs.write(std.path.join(c2, "package.blood"), std.bytes.of_str(pkg_b_ok))?
+        assert check_external_dep_parity(tmp.path())?.contains("PASS")
+        std.sys.Fs.write(std.path.join(c2, "package.blood"), std.bytes.of_str(pkg_b_drift))?
+        assert (try check_external_dep_parity(tmp.path())).is_err()
     }
 }

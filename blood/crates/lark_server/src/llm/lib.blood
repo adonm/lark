@@ -1,0 +1,376 @@
+namespace lark_llm
+
+priv const DEFAULT_REHYDRATE_LIMIT: i64 = 20i64
+priv const MAX_HISTORY_MESSAGES: u64 = 60u64
+
+/// Configuration for the pure-Blood Lark `Brain` engine.
+@derive(std.Eq, std.Show)
+pub struct BrainConfig {
+    pub system_prompt: str = "",
+    pub env_models: ModelPatch = ModelPatch {},
+    pub stall_ms: u64 = DEFAULT_STALL_MS,
+    pub include_tools: bool = true,
+    pub rehydrate_limit: i64 = DEFAULT_REHYDRATE_LIMIT,
+    pub tz_offset_secs: Option<i32> = .None,
+    pub tz_name: Option<str> = .None,
+}
+
+/// Input parameters for a single household/station turn.
+@derive(std.Eq, std.Show)
+pub struct TurnInput {
+    pub station_id: str,
+    pub session_id: Option<str> = .None,
+    pub text: str,
+    pub model_override: Option<ModelRef> = .None,
+    pub now_ms: Option<i64> = .None,
+}
+
+/// Completed turn result returned by `Brain.run_turn`.
+@derive(std.Eq, std.Show)
+pub struct TurnResult {
+    pub session_id: str,
+    pub text: str,
+    pub model: ModelRef,
+    pub llm_first_ms: u64,
+    pub llm_total_ms: u64,
+    pub steps: u64,
+    pub failed_over: bool,
+}
+
+priv struct SessionState {
+    scope_id: str,
+    messages: Vec<ChatMessage>,
+}
+
+/// Pure-Blood Lark LLM brain managing the shared household session, station prompts,
+/// model failover, and native tools.
+pub linear struct Brain {
+    pub config: BrainConfig,
+    pub auth: AuthStore,
+    priv web_cache: WebCache,
+    priv sessions: Map<str, SessionState>,
+    priv next_session_seq: u64,
+}
+
+/// Constructs a `Brain` from `config` and `auth`.
+pub fn Brain.new(config: BrainConfig, auth: AuthStore) -> Brain {
+    Brain {
+        config: config.clone(),
+        auth: auth.clone(),
+        web_cache: WebCache.new(),
+        sessions: Map.new(),
+        next_session_seq: 1u64,
+    }
+}
+
+/// Constructs a `Brain` parsing its base system prompt from `agent_markdown` (e.g. `agents/lark.md`).
+pub fn Brain.from_agent_markdown(
+    agent_markdown: str,
+    auth: AuthStore,
+    env_models: ModelPatch = ModelPatch {},
+    stall_ms: u64 = DEFAULT_STALL_MS,
+) -> Brain fails { LlmError } {
+    let def = parse_agent_markdown(agent_markdown)?
+    let cfg = BrainConfig {
+        system_prompt: def.system,
+        env_models: env_models.clone(),
+        stall_ms,
+    }
+    Brain.new(cfg, auth)
+}
+
+/// Closes `brain` and releases its `WebCache`.
+pub fn Brain.close(move brain: Brain) {
+    let Brain { web_cache, .. } = move brain
+    WebCache.release(move web_cache)
+}
+
+/// Returns the active model configuration view from `db` and `brain.config.env_models`.
+pub fn Brain.get_models(brain: Brain, mut db: lark_db.LarkDb) -> ModelConfigView needs { std.sys.Fs } fails { LlmError } {
+    load_model_config(mut db, brain.config.env_models)?
+}
+
+/// Evaluates non-secret provider authentication health for the active `primary`, `fallback`,
+/// and `deep` model roles (automatically hot-reloading disk credential files if modified).
+pub fn Brain.auth_health(
+    mut brain: Brain,
+    mut db: lark_db.LarkDb,
+    now_ms: i64,
+) -> AuthHealthSummary needs { std.sys.Fs } {
+    let mv = (try load_model_config(mut db, brain.config.env_models)).ok() ?? ModelConfigView {
+        primary: DEFAULT_PRIMARY,
+        fallback: DEFAULT_FALLBACK,
+        deep: DEFAULT_DEEP,
+        defaults: default_model_specs(),
+        overrides: ModelOverrides {},
+    }
+    let providers: Vec<str> = []
+    if (try parse_model_spec(mv.primary)).ok() is .Some(m) { providers.push(m.provider_id) }
+    if (try parse_model_spec(mv.fallback)).ok() is .Some(m) { providers.push(m.provider_id) }
+    if (try parse_model_spec(mv.deep)).ok() is .Some(m) { providers.push(m.provider_id) }
+    brain.auth.health_summary(now_ms, providers.view_of())
+}
+
+/// Validates and persists a model override patch (or reset) in `db`.
+pub fn Brain.set_models(
+    brain: Brain,
+    mut db: lark_db.LarkDb,
+    patch: ModelPatch,
+) -> ModelConfigView needs { std.sys.Fs } fails { LlmError } {
+    save_model_patch_with_defaults(mut db, brain.config.env_models, patch)?
+}
+
+/// Clears both the in-memory conversation state and the persisted `sessions` row for the household.
+pub fn Brain.reset_session(
+    mut brain: Brain,
+    mut db: lark_db.LarkDb,
+    scope_id: str = lark_db.HOUSEHOLD_SCOPE,
+) needs { std.sys.Fs } fails { LlmError } {
+    let sc = if scope_id.trim().is_empty() { lark_db.HOUSEHOLD_SCOPE } else { std.text.lower(scope_id) }
+    if (try db.get_session(sc)).ok() is .Some(Some(row)) {
+        let _ = brain.sessions.remove(row.session_id)
+    }
+    let to_drop: Vec<str> = []
+    brain.sessions.for_each { sid, st =>
+        if st.scope_id == sc {
+            to_drop.push(sid.clone())
+        }
+    }
+    for sid in to_drop {
+        let _ = brain.sessions.remove(sid)
+    }
+    match (try db.delete_session(sc)) {
+        .Ok(_) => (),
+        .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+    }
+}
+
+/// Strips `[state: ...]` footers from every historical `User` message except the last `User`
+/// message (when `keep_last` is true).
+pub fn strip_history_state(mut messages: Vec<ChatMessage>, keep_last: bool) {
+    let last_user: Option<u64> = .None
+    if keep_last {
+        let n = messages.len()
+        for rev in 0u64..n {
+            let i = n - 1u64 - rev
+            if messages[i] is .User { .. } {
+                last_user = .Some(i)
+                break
+            }
+        }
+    }
+    for i in 0u64..messages.len() {
+        if last_user is .Some(lu) && i == lu { continue }
+        if messages[i] is .User { text } {
+            let cleaned = strip_state(text)
+            messages[i] = ChatMessage.User { text: cleaned }
+        }
+    }
+}
+
+priv fn build_system_for_station(
+    base_system: str,
+    mut db: lark_db.LarkDb,
+    station_id: str,
+) -> str needs { std.sys.Fs } {
+    let hh = (try db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
+    let st_opt = (try db.get_station(station_id)).ok() ?? .None
+    match st_opt {
+        .Some(s) => {
+            let eff_voice = if s.voice.trim().is_empty() { hh.voice } else { s.voice }
+            build_station_system_prompt(base_system, StationPromptContext {
+                station_name: s.name,
+                owner_name: s.owner_name,
+                voice: eff_voice,
+                weather_location: hh.weather_location,
+            })
+        }
+        .None => build_station_system_prompt(base_system, StationPromptContext {
+            station_name: "Household",
+            owner_name: "",
+            voice: hh.voice,
+            weather_location: hh.weather_location,
+        }),
+    }
+}
+
+priv fn rehydrate_history(
+    mut db: lark_db.LarkDb,
+    limit: i64,
+) -> Vec<ChatMessage> needs { std.sys.Fs } {
+    let out: Vec<ChatMessage> = []
+    if limit <= 0i64 { return out }
+    let page = match (try db.list_messages(lark_db.MessageQuery {
+        station_id: .None,
+        limit,
+    })) {
+        .Ok(p) => p,
+        .Err(_) => return out,
+    }
+    for msg in page.messages {
+        if msg.role == "user" {
+            out.push(ChatMessage.User { text: strip_state(msg.text) })
+        } else if msg.role == "assistant" {
+            out.push(ChatMessage.Assistant { text: msg.text.clone(), tool_calls: [] })
+        }
+    }
+    out
+}
+
+/// Ensures the shared household session has an active session ID, rehydrating recent turns from `db`.
+pub fn Brain.ensure_session(
+    mut brain: Brain,
+    mut db: lark_db.LarkDb,
+    _station_id: str = lark_db.HOUSEHOLD_SCOPE,
+    explicit_session_id: Option<str> = .None,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { LlmError } {
+    let sc = lark_db.HOUSEHOLD_SCOPE
+    let session_id = match explicit_session_id {
+        .Some(sid) if !sid.trim().is_empty() => sid.trim(),
+        _ => match (try db.get_session(sc)) {
+            .Ok(.Some(row)) if !row.session_id.is_empty() => row.session_id,
+            .Ok(_) => {
+                let seq = brain.next_session_seq
+                brain.next_session_seq += 1u64
+                let now_ms = std.time.wall_ns() / 1_000_000i64
+                let sid = "lark:${sc}:${now_ms}:${seq}"
+                let put_res = try db.put_session(lark_db.SessionRow {
+                    scope_id: sc.clone(),
+                    session_id: sid.clone(),
+                    updated_at: now_ms,
+                })
+                if put_res is .Err(e) {
+                    fail LlmError.Db { msg: std.text.show(e) }
+                }
+                sid
+            }
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        },
+    }
+
+    if !brain.sessions.contains(session_id) {
+        let hist = rehydrate_history(mut db, brain.config.rehydrate_limit)
+        brain.sessions.insert(session_id.clone(), SessionState {
+            scope_id: sc,
+            messages: hist,
+        })
+    }
+    session_id
+}
+
+priv fn trim_session_messages(mut msgs: Vec<ChatMessage>) {
+    if msgs.len() <= MAX_HISTORY_MESSAGES { return }
+    let drop_n = msgs.len() - MAX_HISTORY_MESSAGES
+    // Avoid starting history on an orphaned ToolResult message.
+    while drop_n < msgs.len() && msgs[drop_n] is .ToolResult { .. } {
+        drop_n += 1u64
+    }
+    let kept: Vec<ChatMessage> = Vec.with_capacity(msgs.len() - drop_n)
+    for i in drop_n..msgs.len() {
+        kept.push(msgs[i].clone())
+    }
+    msgs = kept
+}
+
+/// Runs a companion turn over a caller-provided `http.Client` layer, streaming text deltas
+/// through `on_delta`.
+pub fn Brain.run_turn_with_client(
+    mut brain: Brain,
+    input: TurnInput,
+    mut db: lark_db.LarkDb,
+    cancel: Option<std.tasks.CancelToken>,
+    on_delta: str -> (),
+) -> TurnResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
+    let sid_raw = std.text.lower(input.station_id)
+    let station_id = if sid_raw.is_empty() { lark_db.HOUSEHOLD_SCOPE } else { sid_raw }
+    let session_id = brain.ensure_session(mut db, station_id, input.session_id)?
+    let model_view = brain.get_models(mut db)?
+    let primary = match input.model_override {
+        .Some(m) => m,
+        .None => parse_model_spec(model_view.primary)?,
+    }
+    let fallback = parse_model_spec(model_view.fallback)?
+    let deep = parse_model_spec(model_view.deep)?
+
+    let system_prompt = build_system_for_station(brain.config.system_prompt, mut db, station_id)
+
+    let prior: Vec<ChatMessage> = match brain.sessions.get_view(session_id) {
+        .Some(st) => st.messages.clone(),
+        .None => [],
+    }
+
+    let request_msgs: Vec<ChatMessage> = Vec.with_capacity(prior.len() + 2u64)
+    if !system_prompt.is_empty() {
+        request_msgs.push(ChatMessage.System { text: system_prompt })
+    }
+    Vec.append_move(mut request_msgs, move prior)
+    request_msgs.push(ChatMessage.User { text: input.text.clone() })
+    strip_history_state(mut request_msgs, true)
+
+    let tool_ctx = ToolContext {
+        session_id: session_id.clone(),
+        station_id: .Some(station_id.clone()),
+        now_ms: input.now_ms,
+        tz_offset_secs: brain.config.tz_offset_secs,
+        tz_name: brain.config.tz_name.clone(),
+    }
+
+    let out = run_agentic_loop(
+        mut brain.auth,
+        primary,
+        fallback,
+        deep,
+        brain.config.stall_ms,
+        brain.config.include_tools,
+        mut request_msgs,
+        tool_ctx,
+        mut db,
+        brain.web_cache,
+        cancel,
+        on_delta,
+    )?
+
+    let updated: Vec<ChatMessage> = Vec.with_capacity(request_msgs.len())
+    for i in 0u64..request_msgs.len() {
+        if i == 0u64 && request_msgs[i] is .System { .. } { continue }
+        updated.push(request_msgs[i].clone())
+    }
+    strip_history_state(mut updated, true)
+    trim_session_messages(mut updated)
+    brain.sessions.insert(session_id.clone(), SessionState {
+        scope_id: lark_db.HOUSEHOLD_SCOPE,
+        messages: updated,
+    })
+
+    TurnResult {
+        session_id,
+        text: out.text,
+        model: out.model,
+        llm_first_ms: out.llm_first_ms,
+        llm_total_ms: out.llm_total_ms,
+        steps: out.steps,
+        failed_over: out.failed_over,
+    }
+}
+
+/// Runs a companion turn using Blood's native `http.Client.Reactor` (TLS 1.3 via
+/// `std.sys.TlsRoots` and `http.DnsLookup`). Automatically enables cleartext/private
+/// loopback when `brain.auth.allow_http_private` is true.
+pub fn Brain.run_turn(
+    mut brain: Brain,
+    input: TurnInput,
+    mut db: lark_db.LarkDb,
+    cancel: Option<std.tasks.CancelToken>,
+    on_delta: str -> (),
+) -> TurnResult needs { ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { LlmError } {
+    let cfg = if brain.auth.allow_http_private {
+        http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+    } else {
+        http.ClientReactorConfig.default()
+    }
+    provide { http.DnsLookup, http.Client.Reactor(cfg) } {
+        brain.run_turn_with_client(input, mut db, cancel, on_delta)?
+    }
+}

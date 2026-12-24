@@ -1,0 +1,706 @@
+/// Shared HTTP primitives for Lark's admin (`/api/*`, `/health`, `/ota/*`) and scoped `/remote`
+/// routes: configuration, request/response models, timing-safe auth, strict JSON & byte-range
+/// parsing, query/cookie/percent codecs, and disk-backed static/WAV serving.
+namespace lark_http
+
+/// Canonical URL path prefix for the scoped mobile remote PWA.
+pub const REMOTE_PATH: str = "/remote"
+
+/// Cookie name issued on `GET /remote` for GET/SSE/media bootstrap.
+pub const REMOTE_COOKIE: str = "lark_remote"
+
+/// Strict Content-Security-Policy for the pure-Blood `/remote` mobile UI (zero CDN, zero inline JS).
+pub const REMOTE_CSP: str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+
+/// Maximum JSON request body size accepted by admin and remote endpoints (1 MiB).
+pub const JSON_BODY_LIMIT: u64 = 1_048_576u64
+
+/// Maximum UTF-8 encoded JSON byte size for a single memory entry (16 KiB).
+pub const MEMORY_MAX_BYTES: u64 = 16_384u64
+
+/// Configuration for `HttpServer` and route handlers.
+@derive(std.Eq, std.Show)
+pub struct HttpConfig {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 8765u16,
+    pub admin_token: str = "",
+    pub data_dir: str = "",
+    pub opencode: bool = true,
+    pub deltachat: bool = false,
+    pub max_connections: u64 = 32u64,
+    pub admin_rate_per_sec: u64 = 30u64,
+    pub admin_burst: u64 = 120u64,
+    pub remote_rate_per_sec: u64 = 15u64,
+    pub remote_burst: u64 = 60u64,
+}
+
+/// Structured HTTP error carrying status code and client-facing message.
+@derive(std.Eq, std.Show)
+pub struct HttpError {
+    pub status: u16,
+    pub message: str,
+}
+
+/// Constructs an `HttpError` with `status` and `message`.
+pub fn http_error(status: u16, message: str) -> HttpError {
+    HttpError { status, message: message.clone() }
+}
+
+/// Single HTTP header name/value pair.
+@derive(std.Eq, std.Show)
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+}
+
+/// Parsed HTTP/1.1 request passed to admin and remote route handlers.
+@derive(std.Eq, std.Show)
+pub struct HttpRequest {
+    pub method: str,
+    pub raw_target: str,
+    pub path: str,
+    pub query_raw: str,
+    pub headers: Vec<HttpHeader> = [],
+    pub body: Vec<u8> = [],
+}
+
+/// HTTP response: either a regular buffered response or a live SSE event stream.
+@derive(std.Eq, std.Show)
+pub enum HttpResponse {
+    Regular {
+        status: u16,
+        content_type: str,
+        headers: Vec<HttpHeader> = [],
+        body: Vec<u8> = [],
+    },
+    Sse {
+        scope_id: str,
+        raw_token: str,
+    },
+}
+
+// ---- Request & Response helpers ---------------------------------------------
+
+/// Returns the first header value matching `name` (ASCII case-insensitive).
+pub fn HttpRequest.header(req: HttpRequest, name: str) -> Option<str> {
+    let want = std.text.ascii_lower_str(name)
+    for h in req.headers {
+        if std.text.ascii_lower_str(h.name) == want {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the decoded value of query parameter `name`, if present.
+pub fn HttpRequest.query_param(req: HttpRequest, name: str) -> Option<str> {
+    lark_http.query_param(req.query_raw, name)
+}
+
+/// Returns the decoded cookie value for `name` from the `Cookie` header.
+pub fn HttpRequest.cookie(req: HttpRequest, name: str) -> Option<str> {
+    let raw = req.header("cookie")?
+    parse_cookie_value(raw, name)
+}
+
+/// Extracts the bearer token from `Authorization: Bearer <token>` (case-insensitive scheme).
+pub fn HttpRequest.bearer_token(req: HttpRequest) -> Option<str> {
+    let raw = req.header("authorization")?
+    let trimmed = raw.trim()
+    if trimmed.len() <= 7u64 { return .None }
+    let prefix: view str = trimmed[0u64..7u64]
+    if std.text.ascii_lower_str(prefix.to_owned()) != "bearer " {
+        return .None
+    }
+    let rest: view str = trimmed[7u64..trimmed.len()]
+    let tok = rest.trim()
+    if tok.is_empty() { .None } else { .Some(tok) }
+}
+
+/// Returns `true` when the request arrived over HTTPS (via `X-Forwarded-Proto: https`).
+pub fn HttpRequest.is_secure(req: HttpRequest) -> bool {
+    let .Some(proto) = req.header("x-forwarded-proto") else { return false }
+    let first = match (try std.text.split_once(proto, ",")) {
+        .Ok(p) => p.before,
+        .Err(_) => proto,
+    }
+    std.text.ascii_lower_str(first.trim()) == "https"
+}
+
+/// Creates a JSON `HttpResponse` with `application/json; charset=utf-8` and `X-Content-Type-Options: nosniff`.
+pub fn HttpResponse.json(status: u16, json_body: str) -> HttpResponse {
+    HttpResponse.Regular {
+        status,
+        content_type: "application/json; charset=utf-8",
+        headers: [],
+        body: std.bytes.of_str(json_body),
+    }
+}
+
+/// Creates a JSON `HttpResponse` carrying additional response headers.
+pub fn HttpResponse.json_with_headers(
+    status: u16,
+    json_body: str,
+    move headers: Vec<HttpHeader>,
+) -> HttpResponse {
+    HttpResponse.Regular {
+        status,
+        content_type: "application/json; charset=utf-8",
+        headers: move headers,
+        body: std.bytes.of_str(json_body),
+    }
+}
+
+/// Creates a binary/text `HttpResponse` with explicit `content_type`, `body`, and `headers`.
+pub fn HttpResponse.bytes(
+    status: u16,
+    content_type: str,
+    move body: Vec<u8>,
+    move headers: Vec<HttpHeader>,
+) -> HttpResponse {
+    HttpResponse.Regular {
+        status,
+        content_type: content_type.clone(),
+        headers: move headers,
+        body: move body,
+    }
+}
+
+/// Creates an empty-body `HttpResponse` (e.g. `204 No Content`, `304 Not Modified`, `416`).
+pub fn HttpResponse.empty(status: u16, move headers: Vec<HttpHeader>) -> HttpResponse {
+    HttpResponse.Regular {
+        status,
+        content_type: "",
+        headers: move headers,
+        body: [],
+    }
+}
+
+/// Formats an `HttpError` into the standard JSON `{ "error": "..." }` response.
+pub fn HttpResponse.from_error(err: HttpError) -> HttpResponse {
+    HttpResponse.json(err.status, error_json(err.message))
+}
+
+/// Creates a live SSE stream response for `/remote/events`.
+pub fn HttpResponse.sse(scope_id: str, raw_token: str) -> HttpResponse {
+    HttpResponse.Sse {
+        scope_id: scope_id.clone(),
+        raw_token: raw_token.clone(),
+    }
+}
+
+/// Encodes `{ "error": "<msg>" }` as valid JSON.
+pub fn error_json(msg: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("error", msg)
+    w.end_object()
+    w.finish()
+}
+
+// ---- Timing-safe token verification -----------------------------------------
+
+/// Constant-time token comparison over SHA-256 digests (`std.crypto.ct_eq`).
+/// Fails closed whenever `expected` is empty or `got` is empty.
+pub fn token_matches(got: str, expected: str) -> bool {
+    if expected.is_empty() || got.is_empty() {
+        return false
+    }
+    let left: [u8; 32] = std.crypto.sha256(got)
+    let right: [u8; 32] = std.crypto.sha256(expected)
+    std.crypto.ct_eq(left, right)
+}
+
+// ---- Percent encoding/decoding, query strings, cookies ----------------------
+
+/// Percent-encodes a URI path segment or query parameter (RFC 3986 unreserved set via `std.enc`).
+pub fn percent_encode(raw: str) -> str {
+    let out: str = ""
+    std.enc.push_percent(mut out, raw, std.enc.PercentSet.Component)
+    out
+}
+
+/// Strictly percent-decodes a URI path segment (`%XX` -> UTF-8 via `std.enc`), failing `400` on invalid escapes.
+pub fn percent_decode(raw: str) -> str fails { HttpError } {
+    let out: str = ""
+    try {
+        std.enc.push_percent_decode(mut out, raw)?
+    } catch {
+        std.Malformed { .. } => fail http_error(400u16, "Invalid path encoding"),
+    }
+    out
+}
+
+/// Decodes a query component (`+` -> space and `%XX` -> UTF-8 via `std.enc`), failing `400` on invalid escapes.
+pub fn percent_decode_query(raw: str) -> str fails { HttpError } {
+    let out: str = ""
+    try {
+        std.enc.push_percent_decode_form(mut out, raw)?
+    } catch {
+        std.Malformed { .. } => fail http_error(400u16, "Invalid query encoding"),
+    }
+    out
+}
+
+/// Parses an HTTP query string (`a=1&b=two`) into percent-decoded `(key, value)` pairs.
+pub fn parse_query_params(query: str) -> Vec<(str, str)> {
+    let trimmed = if query.starts_with("?") {
+        let tail: view str = query[1u64..query.len()]
+        tail.to_owned()
+    } else {
+        query.clone()
+    }
+    let out: Vec<(str, str)> = []
+    if trimmed.is_empty() { return out }
+    for part in trimmed.split("&") {
+        if part.is_empty() { continue }
+        match (try std.text.split_once(part, "=")) {
+            .Ok(pair) => {
+                let k = (try percent_decode_query(pair.before)).ok() ?? pair.before
+                let v = (try percent_decode_query(pair.after)).ok() ?? pair.after
+                out.push((k, v))
+            }
+            .Err(_) => {
+                let k = (try percent_decode_query(part)).ok() ?? part.clone()
+                out.push((k, ""))
+            }
+        }
+    }
+    out
+}
+
+/// Returns the first decoded value for query parameter `name`.
+pub fn query_param(query: str, name: str) -> Option<str> {
+    let pairs = parse_query_params(query)
+    for (k, v) in pairs {
+        if k == name {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Parses a `Cookie` header and returns the percent-decoded value of cookie `name`.
+pub fn parse_cookie_value(cookie_header: str, name: str) -> Option<str> {
+    for part in cookie_header.split(";") {
+        let pair = match (try std.text.split_once(part, "=")) {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        if pair.before.trim() != name { continue }
+        let raw_val = pair.after.trim()
+        match (try percent_decode(raw_val)) {
+            .Ok(decoded) => return .Some(decoded),
+            .Err(_) => return .None,
+        }
+    }
+    .None
+}
+
+// ---- Strict Content-Type & JSON body parsing --------------------------------
+
+/// Returns `true` iff the `Content-Type` header media type is `application/json` or `*+json`.
+pub fn is_json_content_type(raw: str) -> bool {
+    let base = match (try std.text.split_once(raw, ";")) {
+        .Ok(p) => p.before,
+        .Err(_) => raw.clone(),
+    }
+    let mime = std.text.ascii_lower_str(base.trim())
+    mime == "application/json" || mime.ends_with("+json")
+}
+
+/// Parses a JSON object request body with strict `Content-Type` validation (`415`),
+/// 1 MiB size cap (`413`), and object-root enforcement (`400`).
+pub fn parse_json_object(req: HttpRequest, require_ct_always: bool = false) -> std.json.Value fails { HttpError } {
+    let ct_opt = req.header("content-type")
+    match ct_opt {
+        .Some(ct) => {
+            if !is_json_content_type(ct) {
+                fail http_error(415u16, "Unsupported media type; expected application/json")
+            }
+        }
+        .None => {
+            if require_ct_always || !req.body.is_empty() {
+                fail http_error(415u16, "Unsupported media type; expected application/json")
+            }
+        }
+    }
+    if req.body.len() > JSON_BODY_LIMIT {
+        fail http_error(413u16, "Request body is too large")
+    }
+    if req.body.is_empty() {
+        return match (try std.json.Value.parse("{}")) {
+            .Ok(v) => v,
+            .Err(_) => fail http_error(500u16, "Internal JSON error"),
+        }
+    }
+    let parsed = match (try std.json.Value.parse_bytes(req.body.view_of())) {
+        .Ok(v) => v,
+        .Err(_) => fail http_error(400u16, "Invalid JSON body"),
+    }
+    if !parsed.is_object() {
+        fail http_error(400u16, "Expected a JSON object")
+    }
+    parsed
+}
+
+/// Extracts a required string field from a JSON object, enforcing UTF-8 byte/char bound `max_len`.
+pub fn json_text(obj: view std.json.Value, key: str, max_len: u64 = 2000u64) -> str fails { HttpError } {
+    let .Some(val) = obj.get_view(key) else {
+        fail http_error(400u16, "${key} must be a string")
+    }
+    let .Some(s) = val.as_str() else {
+        fail http_error(400u16, "${key} must be a string")
+    }
+    if s.len() > max_len {
+        fail http_error(400u16, "${key} is too long")
+    }
+    s
+}
+
+/// Extracts an optional string field from a JSON object (`.None` if absent).
+pub fn json_optional_text(obj: view std.json.Value, key: str, max_len: u64 = 2000u64) -> Option<str> fails { HttpError } {
+    let .Some(val) = obj.get_view(key) else { return .None }
+    let .Some(s) = val.as_str() else {
+        fail http_error(400u16, "${key} must be a string")
+    }
+    if s.len() > max_len {
+        fail http_error(400u16, "${key} is too long")
+    }
+    .Some(s)
+}
+
+/// Extracts a required, non-empty trimmed string field from a JSON object.
+pub fn json_required_text(
+    obj: view std.json.Value,
+    key: str,
+    max_len: u64,
+    empty_error: str,
+) -> str fails { HttpError } {
+    let raw = json_text(obj, key, max_len)?
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail http_error(400u16, empty_error)
+    }
+    trimmed
+}
+
+/// Extracts a required exact integer field from a JSON object (rejects floats like `1.5`).
+pub fn json_i64(obj: view std.json.Value, key: str) -> i64 fails { HttpError } {
+    let .Some(val) = obj.get_view(key) else {
+        fail http_error(400u16, "${key} must be an integer")
+    }
+    let .Some(n) = val.as_i64() else {
+        fail http_error(400u16, "${key} must be an integer")
+    }
+    n
+}
+
+/// Extracts an optional exact integer field from a JSON object (`.None` if absent).
+pub fn json_optional_i64(obj: view std.json.Value, key: str) -> Option<i64> fails { HttpError } {
+    let .Some(val) = obj.get_view(key) else { return .None }
+    let .Some(n) = val.as_i64() else {
+        fail http_error(400u16, "${key} must be an integer")
+    }
+    .Some(n)
+}
+
+/// Extracts an optional finite number (`f64`) field from a JSON object.
+pub fn json_optional_f64(obj: view std.json.Value, key: str) -> Option<f64> fails { HttpError } {
+    let .Some(val) = obj.get_view(key) else { return .None }
+    let .Some(n) = val.as_f64() else {
+        fail http_error(400u16, "${key} must be a number")
+    }
+    if n.is_nan() || n.is_infinite() {
+        fail http_error(400u16, "${key} must be a number")
+    }
+    .Some(n)
+}
+
+/// Extracts an optional boolean field from a JSON object (`.None` if absent).
+pub fn json_optional_bool(obj: view std.json.Value, key: str) -> Option<bool> fails { HttpError } {
+    let .Some(val) = obj.get_view(key) else { return .None }
+    let .Some(b) = val.as_bool() else {
+        fail http_error(400u16, "${key} must be a boolean")
+    }
+    .Some(b)
+}
+
+// ---- Domain validators & JSON writers ---------------------------------------
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Validates and lowercases a station ID (`^[a-z0-9][a-z0-9_-]{0,63}$`).
+pub fn validate_station_id(raw: str) -> str fails { HttpError } {
+    let n = raw.len()
+    if n == 0u64 || n > 64u64 {
+        fail http_error(400u16, "Invalid station ID")
+    }
+    if !is_ascii_alnum(raw.byte(0u64)) {
+        fail http_error(400u16, "Invalid station ID")
+    }
+    for i in 1u64..n {
+        let b = raw.byte(i)
+        if !is_ascii_alnum(b) && b != '_' && b != '-' {
+            fail http_error(400u16, "Invalid station ID")
+        }
+    }
+    std.text.ascii_lower_str(raw)
+}
+
+/// Slugifies a human room/station name into a safe lowercase ID (max 48 chars).
+pub fn slugify_station_name(name: str, now_ms: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    let prev_dash = false
+    for i in 0u64..name.len() {
+        if out.len() >= 48u64 { break }
+        let b = std.text.ascii_lower(name.byte(i))
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash && !out.is_empty() {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    while !out.is_empty() && out.view_of()[out.len() - 1u64] == '-' {
+        out.truncate(out.len() - 1u64)
+    }
+    let s = out.to_str() ?? ""
+    if s.is_empty() {
+        let ts = if now_ms < 0i64 { 0u64 } else { now_ms.to_u64() }
+        "station-${ts}"
+    } else {
+        s
+    }
+}
+
+/// Normalizes a memory scope string (`""`/`shared`/`family`/`household` -> `"shared"`,
+/// `station`/`room`/`mine` -> `"station:<station_id>"` if provided else `"shared"`).
+pub fn normalize_memory_scope(raw: str, station_id: str) -> str {
+    let trimmed = raw.trim()
+    let low = std.text.ascii_lower_str(trimmed)
+    if low.is_empty() || low == "shared" || low == "family" || low == "household" {
+        return "shared"
+    }
+    if low == "station" || low == "room" || low == "mine" {
+        let sid = std.text.ascii_lower_str(station_id.trim())
+        if sid.is_empty() || sid == lark_db.HOUSEHOLD_SCOPE {
+            return "shared"
+        }
+        return "station:${sid}"
+    }
+    trimmed
+}
+
+/// Writes a pre-serialized JSON value as an object field, falling back to a JSON string if malformed.
+pub fn write_raw_json_field(mut w: std.json.Writer, key: str, raw_json: str) {
+    if (try w.field_raw(key, raw_json)).is_err() {
+        w.field_str(key, raw_json)
+    }
+}
+
+/// Writes a `lark_db.MemoryRow` JSON object with raw JSON `value` and both `updated_by` and `updatedBy`.
+pub fn write_memory_row_json(mut w: std.json.Writer, row: lark_db.MemoryRow) {
+    w.begin_object()
+    w.field_str("scope", row.scope)
+    w.field_str("key", row.key)
+    write_raw_json_field(mut w, "value", row.value_json)
+    w.field_i64("version", row.version)
+    w.field_i64("updated_at", row.updated_at)
+    w.field_str("updated_by", row.updated_by)
+    w.field_str("updatedBy", row.updated_by)
+    w.end_object()
+}
+
+/// Writes a `lark_core.TimerState` JSON object carrying both `remaining_s` and `remaining_seconds`.
+pub fn write_timer_state_json(mut w: std.json.Writer, st: lark_core.TimerState) {
+    w.begin_object()
+    w.field_str("id", st.id)
+    w.field_str("station_id", st.station_id)
+    w.field_str("label", st.label)
+    w.field_str("say", st.say)
+    w.field("notes", st.notes)
+    if st.r#recur is .Some(rc) && !rc.is_empty() {
+        w.field_str("recur", rc)
+    }
+    w.field_bool("wake_agent", st.wake_agent)
+    w.field_str("created_at", st.created_at)
+    w.field_str("chime", st.chime)
+    w.field_str("fire_at", st.fire_at)
+    w.field_str("fire_at_local", st.fire_at_local)
+    w.field_i64("remaining_s", st.remaining_s)
+    w.field_i64("remaining_seconds", st.remaining_s)
+    w.end_object()
+}
+
+/// Maps a `lark_db.DbError` to an `HttpError` (`409` on `VersionConflict`, `400` on size/JSON).
+pub fn map_db_error(err: lark_db.DbError) -> HttpError {
+    match err {
+        .VersionConflict { scope, key, expected, actual } => {
+            http_error(409u16, "Version conflict for ${scope}/${key}: expected ${expected}, actual ${actual}")
+        }
+        .SizeExceeded { max_bytes } => {
+            http_error(400u16, "Memory value exceeds maximum size of ${max_bytes} bytes")
+        }
+        .InvalidJson { msg } => http_error(400u16, msg),
+        .Sql { msg } => http_error(500u16, msg),
+    }
+}
+
+/// Maps a `lark_core.TimerError` to an `HttpError`.
+pub fn map_timer_error(err: lark_core.TimerError) -> HttpError {
+    http_error(err.status, err.msg)
+}
+
+/// Maps a `lark_core.RemoteError` to an `HttpError`.
+pub fn map_remote_error(err: lark_core.RemoteError) -> HttpError {
+    http_error(err.status, err.msg)
+}
+
+/// Maps a `lark_core.CoreError` to an `HttpError`.
+pub fn map_core_error(err: lark_core.CoreError) -> HttpError {
+    http_error(err.status(), err.message())
+}
+
+/// Maps a `lark_llm.LlmError` to an `HttpError`.
+pub fn map_llm_error(err: lark_llm.LlmError) -> HttpError {
+    match err {
+        .InvalidModelSpec { msg, .. } => http_error(400u16, msg),
+        .InvalidAgentMarkdown { msg } => http_error(400u16, msg),
+        .ToolInput { msg } => {
+            if msg.contains("not attached") {
+                http_error(503u16, msg)
+            } else {
+                http_error(400u16, msg)
+            }
+        }
+        .MissingCredential { msg, .. } => http_error(503u16, msg),
+        .AuthRefreshFailed { msg, .. } => http_error(502u16, msg),
+        .Http { msg, .. } => http_error(502u16, msg),
+        .Stream { msg } => http_error(502u16, msg),
+        .StallTimeout { ms } => http_error(504u16, "LLM stream timed out after ${ms}ms"),
+        .Cancelled => http_error(409u16, "Request cancelled"),
+        .Db { msg } => http_error(500u16, msg),
+        .Web { msg } => http_error(502u16, msg),
+        .Io { msg } => http_error(500u16, msg),
+        .Json { msg } => http_error(502u16, msg),
+    }
+}
+
+/// Parses a `PATCH /api/models` or `POST /remote/api/models` JSON payload into `lark_llm.ModelPatch`.
+pub fn parse_model_patch(obj: view std.json.Value, ignore_empty: bool = false) -> lark_llm.ModelPatch fails { HttpError } {
+    let reset = json_optional_bool(obj, "reset")? ?? false
+    if reset {
+        return lark_llm.ModelPatch { reset: true }
+    }
+    let primary: Option<str> = match json_optional_text(obj, "primary", 160u64)? {
+        .Some(v) if !(ignore_empty && v.is_empty()) => .Some(v),
+        _ => .None,
+    }
+    let fallback: Option<str> = match json_optional_text(obj, "fallback", 160u64)? {
+        .Some(v) if !(ignore_empty && v.is_empty()) => .Some(v),
+        _ => .None,
+    }
+    let deep: Option<str> = match json_optional_text(obj, "deep", 160u64)? {
+        .Some(v) if !(ignore_empty && v.is_empty()) => .Some(v),
+        _ => .None,
+    }
+    if primary.is_none() && fallback.is_none() && deep.is_none() {
+        fail http_error(400u16, "Provide primary, fallback, deep, or reset: true")
+    }
+    lark_llm.ModelPatch { primary, fallback, deep, reset: false }
+}
+
+/// Serializes `lark_llm.ModelConfigView` matching `lark_cli` and `brain/src/http.ts`.
+pub fn write_model_config_json(mut w: std.json.Writer, mv: lark_llm.ModelConfigView) {
+    w.begin_object()
+    w.field_str("primary", mv.primary)
+    w.field_str("fallback", mv.fallback)
+    w.field_str("deep", mv.deep)
+    w.key("defaults")
+    w.begin_object()
+    w.field_str("primary", mv.defaults.primary)
+    w.field_str("fallback", mv.defaults.fallback)
+    w.field_str("deep", mv.defaults.deep)
+    w.end_object()
+    w.key("overrides")
+    w.begin_object()
+    if mv.overrides.primary is .Some(v) { w.field_str("primary", v) }
+    if mv.overrides.fallback is .Some(v) { w.field_str("fallback", v) }
+    if mv.overrides.deep is .Some(v) { w.field_str("deep", v) }
+    w.end_object()
+    w.end_object()
+}
+
+/// Builds the household `lark_core.RemoteSnapshot`, filling `models` from `Router.get_models`
+/// when no live `Brain` is attached.
+pub fn build_remote_snapshot(
+    router: lark_core.Router,
+) -> lark_core.RemoteSnapshot needs { std.sys.Fs, std.sys.Clock } {
+    let snap = router.snapshot()
+    if snap.models.is_none() {
+        if (try router.get_models()) is .Ok(mv) {
+            snap.models = .Some(lark_core.RemoteModelsSnapshot {
+                primary: mv.primary,
+                fallback: mv.fallback,
+                deep: mv.deep,
+                defaults: mv.defaults,
+            })
+        }
+    }
+    snap
+}
+
+// ---- Path containment helpers -----------------------------------------------
+
+/// Returns `true` when `real_file` is strictly inside `real_root` (preventing prefix confusion).
+pub fn is_path_inside(real_root: str, real_file: str) -> bool {
+    if real_root.is_empty() || real_file.is_empty() { return false }
+    let root = if real_root.ends_with("/") && real_root.len() > 1u64 {
+        let v: view str = real_root[0u64..(real_root.len() - 1u64)]
+        v.to_owned()
+    } else {
+        real_root.clone()
+    }
+    let prefix = if root == "/" { "/" } else { "${root}/" }
+    real_file.starts_with(prefix)
+}
+
+/// Resolves a relative asset path strictly inside `base_dir`, refusing traversal, NULs,
+/// dot-segments, and symlinks pointing outside `base_dir`.
+pub fn resolve_contained_file(base_dir: str, rel_raw: str) -> str needs { std.sys.Fs } fails { HttpError } {
+    if base_dir.is_empty() || rel_raw.is_empty() {
+        fail http_error(404u16, "Not found")
+    }
+    if rel_raw.starts_with("/") || rel_raw.contains("\\") || rel_raw.contains("\0") {
+        fail http_error(404u16, "Not found")
+    }
+    for seg in rel_raw.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail http_error(404u16, "Not found")
+        }
+    }
+    let real_root = match (try std.sys.Fs.resolve(base_dir)) {
+        .Ok(r) => r,
+        .Err(_) => fail http_error(404u16, "Not found"),
+    }
+    let candidate = std.path.join(real_root, rel_raw)
+    let real_file = match (try std.sys.Fs.resolve(candidate)) {
+        .Ok(r) => r,
+        .Err(_) => fail http_error(404u16, "Not found"),
+    }
+    if !is_path_inside(real_root, real_file) {
+        fail http_error(404u16, "Not found")
+    }
+    let st = match (try std.sys.Fs.stat(real_file)) {
+        .Ok(info) => info,
+        .Err(_) => fail http_error(404u16, "Not found"),
+    }
+    if !(st.kind is .File) {
+        fail http_error(404u16, "Not found")
+    }
+    real_file
+}

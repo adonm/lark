@@ -1,0 +1,376 @@
+/// Local Gradium Phonon TTS streaming client (`ptts-openai-server`, 24 kHz s16le -> 16 kHz PCM).
+namespace lark_edge
+
+priv const DEFAULT_PHONON_TTS_LANG: str = "en"
+priv const DEFAULT_PHONON_TTS_QUANT: str = "q8_0"
+priv const PHONON_DEFAULT_STARTUP_MS: u64 = 300000
+priv const PHONON_DEFAULT_REQUEST_MS: u64 = 30000
+
+/// Connection parameters for a local Phonon TTS OpenAI-compatible HTTP endpoint.
+@derive(Eq, Show, std.Json)
+pub struct PhononEndpoint {
+    pub base_url: str
+    pub lang: str = DEFAULT_PHONON_TTS_LANG
+}
+
+/// Configuration for spawning or connecting to a local Phonon TTS server.
+@derive(Eq, Show)
+pub struct PhononTtsConfig {
+    pub binary: str = ""
+    pub args: Vec<str> = []
+    pub base_url: str = ""
+    pub data_dir: str = ""
+    pub model: str = ""
+    pub lang: str = DEFAULT_PHONON_TTS_LANG
+    pub quant: str = DEFAULT_PHONON_TTS_QUANT
+    pub startup_timeout_ms: u64 = PHONON_DEFAULT_STARTUP_MS
+    pub request_timeout_ms: u64 = PHONON_DEFAULT_REQUEST_MS
+}
+
+@derive(std.Json)
+priv struct PhononSpeechRequest {
+    pub input: str
+    pub voice: str
+    pub response_format: str
+    pub language: str
+}
+
+/// Returns `true` when `text` contains at least one speakable alphanumeric or non-ASCII character.
+pub fn has_speakable_text(text: str) -> bool {
+    for cp in text.chars() {
+        if (cp >= '0' && cp <= '9')
+            || (cp >= 'A' && cp <= 'Z')
+            || (cp >= 'a' && cp <= 'z')
+            || cp >= 128 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_phonon_binary(explicit: str, data_dir: str) -> str
+    needs { std.sys.Env, std.sys.Fs } {
+    let exp = explicit.trim()
+    if !exp.is_empty() {
+        return exp
+    }
+    if std.sys.Env.var_non_empty("LARK_PHONON_BIN") is .Some(env_bin) {
+        let trimmed = env_bin.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    let dir = data_dir.trim()
+    if !dir.is_empty() {
+        let candidate = std.path.join(std.path.join(dir, "bin"), "ptts-openai-server")
+        if (try std.sys.Fs.exists(candidate)) is .Ok(true) {
+            return candidate
+        }
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        let c1 = std.path.join(
+            std.path.join(std.path.join(std.path.join(std.path.join(home, ".local"), "share"), "lark"), "bin"),
+            "ptts-openai-server",
+        )
+        if (try std.sys.Fs.exists(c1)) is .Ok(true) {
+            return c1
+        }
+        let c2 = std.path.join(std.path.join(std.path.join(home, ".local"), "bin"), "ptts-openai-server")
+        if (try std.sys.Fs.exists(c2)) is .Ok(true) {
+            return c2
+        }
+    }
+    "ptts-openai-server"
+}
+
+priv fn pick_ephemeral_loopback_addr() -> str needs { std.sys.Net } fails { EdgeError } {
+    let fd = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { kind, .. } => fail .Io { msg: "pick loopback port: ${kind.message()}" }
+    }
+    let port_res = try std.sys.Net.local_port(fd)
+    std.sys.Net.close_quiet(move fd)
+    match port_res {
+        .Ok(port) => "127.0.0.1:$port"
+        .Err(std.sys.IoError { kind, .. }) => fail .Io { msg: "read loopback port: ${kind.message()}" }
+    }
+}
+
+/// Probes `GET /health` (and falls back to `GET /v1/models`) on a Phonon TTS server.
+pub fn phonon_probe_ready_url(base_url: str) -> bool
+    needs { http.Client } {
+    let base = trim_trailing_slashes(base_url.trim())
+    if base.is_empty() {
+        return false
+    }
+    let timeout = http.ClientTimeout {
+        connect_ms: 500,
+        headers_ms: 500,
+        total_ms: 500,
+        idle_ms: 500,
+    }
+    let req1 = http.ClientRequest.get("$base/health")
+    req1.timeout = timeout
+    if (try http_execute_loopback(req1)) is .Ok(res) {
+        if res.status == 200 {
+            return true
+        }
+    }
+    let req2 = http.ClientRequest.get("$base/v1/models")
+    req2.timeout = timeout
+    if (try http_execute_loopback(req2)) is .Ok(res) {
+        if res.status == 200 {
+            return true
+        }
+    }
+    false
+}
+
+/// Streams raw 24 kHz s16le PCM from `POST /v1/audio/speech` (`response_format: "pcm"`),
+/// resamples on the fly to 16 kHz mono s16le via `lark_dsp.Resampler`, and delivers each
+/// resampled chunk to `on_chunk`. Stops cleanly when `cancel` fires or `on_chunk` returns `false`.
+/// Returns total 16 kHz PCM bytes emitted.
+pub fn phonon_stream_pcm16_url(
+    endpoint: PhononEndpoint,
+    text: str,
+    voice_id: str,
+    timeout_ms: u64,
+    cancel: std.tasks.CancelToken,
+    on_chunk: ([u8]) -> bool,
+) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { EdgeError } {
+    if cancel.is_cancelled() {
+        fail .Cancelled
+    }
+    let trimmed = text.trim()
+    if !has_speakable_text(trimmed) {
+        return 0
+    }
+    let base = trim_trailing_slashes(endpoint.base_url.trim())
+    let default_lang = endpoint.lang.trim()
+    if base.is_empty() {
+        fail .InvalidConfig { msg: "phonon base_url is empty" }
+    }
+
+    let voice = lark_dsp.voice_by_id(voice_id.trim()) ?? lark_dsp.Voice {
+        id: if voice_id.trim().is_empty() { lark_dsp.DEFAULT_VOICE } else { voice_id.trim() },
+        name: "Voice",
+        lang: if default_lang.trim().is_empty() { DEFAULT_PHONON_TTS_LANG } else { default_lang.trim() },
+    }
+    let lang = if !voice.lang.is_empty() {
+        voice.lang.clone()
+    } else if !default_lang.trim().is_empty() {
+        default_lang.trim()
+    } else {
+        DEFAULT_PHONON_TTS_LANG
+    }
+
+    let payload = std.json.encode(PhononSpeechRequest {
+        input: trimmed,
+        voice: voice.id,
+        response_format: "pcm",
+        language: lang,
+    })
+
+    let eff_timeout = if timeout_ms == 0 { PHONON_DEFAULT_REQUEST_MS } else { timeout_ms }
+    let req = http.ClientRequest.post("$base/v1/audio/speech")
+        .with_json_body(payload)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 5000,
+            headers_ms: eff_timeout,
+            total_ms: 0,
+            idle_ms: eff_timeout,
+        })
+
+    let stream_cfg = http.StreamConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        read_chunk_bytes: 4096,
+    }
+
+    provide { LoopbackHostLookup, http.TlsNone } {
+        let stream = match move (try http.HttpStream.open_with_cancel(req, stream_cfg, cancel)) {
+            .Ok(s) => move s
+            .Err(e) => {
+                if cancel.is_cancelled() {
+                    fail .Cancelled
+                }
+                fail .Tts { msg: "phonon stream open: ${e.describe()}" }
+            }
+        }
+
+        let status = stream.status()
+        if status != 200 {
+            let err_bytes = std.bytes.Bytes.new()
+            while err_bytes.len() < 512 {
+                let chunk_res = try stream.next_chunk_with_cancel(cancel)
+                match chunk_res {
+                    .Ok(.Some(b)) => {
+                        let room = 512 - err_bytes.len()
+                        let take = if b.len() > room { room } else { b.len() }
+                        err_bytes.push_bytes(b.view_of()[0..take])
+                    }
+                    _ => break
+                }
+            }
+            http.HttpStream.close(move stream)
+            let snippet = std.text.from_utf8_lossy(err_bytes.view_of()).trim()
+            fail .Tts { msg: "phonon TTS HTTP $status: $snippet" }
+        }
+
+        let resampler = lark_dsp.Resampler.new(PHONON_TTS_RATE, lark_dsp.SAMPLE_RATE)
+        let total_out: u64 = 0
+        let stopped_early = false
+        let stream_err: Option<EdgeError> = .None
+
+        loop {
+            if cancel.is_cancelled() {
+                stream.abort()
+                stream_err = .Some(.Cancelled)
+                break
+            }
+            let next_res = try stream.next_chunk_with_cancel(cancel)
+            match next_res {
+                .Ok(.None) => break
+                .Ok(.Some(chunk)) => {
+                    if chunk.is_empty() {
+                        continue
+                    }
+                    let pcm16 = resampler.push(chunk.view_of())
+                    if !pcm16.is_empty() {
+                        total_out += pcm16.len()
+                        if !on_chunk(pcm16.view_of()) {
+                            stopped_early = true
+                            stream.abort()
+                            break
+                        }
+                    }
+                }
+                .Err(e) => {
+                    if cancel.is_cancelled() {
+                        stream_err = .Some(.Cancelled)
+                    } else {
+                        stream_err = .Some(.Tts { msg: "phonon stream read: ${e.describe()}" })
+                    }
+                    break
+                }
+            }
+        }
+
+        http.HttpStream.close(move stream)
+
+        if stream_err is .Some(err) {
+            fail err
+        }
+        if !stopped_early && !cancel.is_cancelled() {
+            let tail = resampler.flush()
+            if !tail.is_empty() {
+                total_out += tail.len()
+                let _ = on_chunk(tail.view_of())
+            }
+        }
+        total_out
+    }
+}
+
+/// Local Gradium Phonon TTS client supporting both managed subprocess and explicit `base_url`.
+/// Structurally linear via optional `std.sys.IoChild`; always release with `close`.
+pub struct PhononTtsClient {
+    priv base_url: str
+    priv lang: str
+    priv child: Option<std.sys.IoChild>
+}
+
+/// Spawns `ptts-openai-server` on an ephemeral loopback port and probes `/health` (or `/v1/models`)
+/// until ready. When `cfg.base_url` is non-empty, connects directly without spawning.
+pub fn PhononTtsClient.spawn(config: PhononTtsConfig) -> PhononTtsClient
+    needs { std.sys.Process, std.sys.Net, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs }
+    fails { EdgeError } {
+    let cfg = config.clone()
+    let lang = if cfg.lang.trim().is_empty() { DEFAULT_PHONON_TTS_LANG } else { cfg.lang.trim() }
+
+    if !cfg.base_url.trim().is_empty() {
+        return PhononTtsClient {
+            base_url: trim_trailing_slashes(cfg.base_url.trim()),
+            lang,
+            child: .None,
+        }
+    }
+
+    let bin = resolve_phonon_binary(cfg.binary, cfg.data_dir)
+    let addr = pick_ephemeral_loopback_addr()?
+    let base_url = "http://$addr"
+    let quant = if cfg.quant.trim().is_empty() { DEFAULT_PHONON_TTS_QUANT } else { cfg.quant.trim() }
+
+    let cmd = std.sys.command(bin)
+    if !cfg.args.is_empty() {
+        let expanded: Vec<str> = Vec.with_capacity(cfg.args.len())
+        for a in cfg.args {
+            expanded.push(a.replace("{addr}", addr))
+        }
+        cmd.args = move expanded
+    } else {
+        let args: Vec<str> = [
+            "--addr",
+            addr.clone(),
+            "--lang",
+            lang.clone(),
+            "--quant",
+            quant,
+            "--voice",
+            lark_dsp.DEFAULT_VOICE,
+            "--max-concurrent-requests",
+            "2",
+            "--ignore-speed",
+        ]
+        if !cfg.model.trim().is_empty() {
+            args.push("--model")
+            args.push(cfg.model.trim())
+        }
+        cmd.args = move args
+    }
+
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { kind, path } => fail .Tts { msg: "spawn phonon '$path': ${kind.message()}" }
+    }
+
+    let startup_ms = if cfg.startup_timeout_ms == 0 { PHONON_DEFAULT_STARTUP_MS } else { cfg.startup_timeout_ms }
+    let deadline_ns = std.sys.Clock.now() + startup_ms * 1_000_000
+
+    loop {
+        if phonon_probe_ready_url(base_url) {
+            break
+        }
+        let exited = (try child.try_wait()).ok() ?? .None
+        if exited is .Some(_) {
+            std.sys.IoChild.abort(move child)
+            fail .Tts { msg: "ptts-openai-server exited before becoming ready" }
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            std.sys.IoChild.abort(move child)
+            fail .Timeout { msg: "ptts-openai-server not ready within ${startup_ms}ms" }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+
+    PhononTtsClient {
+        base_url,
+        lang,
+        child: .Some(move child),
+    }
+}
+
+pub fn PhononTtsClient.base_url(client: PhononTtsClient) -> str { client.base_url.clone() }
+pub fn PhononTtsClient.lang(client: PhononTtsClient) -> str { client.lang.clone() }
+
+/// Terminates any managed `ptts-openai-server` child process and consumes the handle.
+pub fn PhononTtsClient.close(move client: PhononTtsClient) needs { std.sys.Process } {
+    let PhononTtsClient { child, .. } = client
+    if move child is .Some(c) {
+        std.sys.IoChild.abort(move c)
+    }
+}

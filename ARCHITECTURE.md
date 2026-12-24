@@ -12,56 +12,50 @@ wire protocol **v2**.
 
 ## Process and code map
 
-**`lark.service` (`larkd`) — unified native Blood host.**
-- **Protocol, DSP, Pixel UI & Edge (`blood/crates/lark_{proto,dsp,pixel,onnx,edge}`):**
-  Binds TCP `:8766`, runs local CPU Silero VAD v6.3 and Smart Turn v3.2 in pure
-  Blood (`pkg/proto` ONNX protobuf decoder + `pkg/blas` cache-blocked `sgemm`,
-  zero C / zero `libonnxruntime`), manages embedded local Hex STT
-  (`hex service --embedded`, `parakeet_unified_en`) and Gradium Phonon TTS
-  (`ptts-openai-server`, `phonon-31m-en` Q8 CPU), owns capture DSP/endpointing,
-  playback pacing & prefetch, ~12 Hz live mic/TTS equalizer bar emission,
-  zero-FFI pure-Blood `UiView` scenes (`BoardUiSession`) with bundled
-  `Departure Mono` WOFF2 (`adonm/blood-woff` + `rockorager.dev/fibrin` shaping
-  + analytical scanline anti-aliasing + `pkg/cache` LRU), pure-Blood
-  `Framebuffer` RGB565-BE software rasterization, and `pkg/lz4` dirty-rect
-  frame encoding.
-- **Database, LLM, Core & HTTP (`blood/crates/lark_{db,llm,core,http,daemon,cli}`):**
-  Owns HTTP `:8765` built directly on `pkg/http` `BoundServer` with lock-free
-  `pkg/ratelimit` guards (admin API, pure-Blood server-rendered `/remote` UI via
-  `http.HtmlBuf`, and live SSE), household SQLite (`pkg/bsqlite` WAL, schema
-  v2), structured logging (`pkg/log`), dotenv config (`pkg/config`), jittered
-  `pkg/schedule` retry/refresh loops, lock-free `pkg/metrics` telemetry
-  (`/api/metrics` JSON + Prometheus export), a single household
-  `deltachat-rpc-server` bot (`Lark`), 15-minute Open-Meteo weather loop, shared
-  timers (restored on boot with `wake_agent` support), 3-way zero-LLM Phonon-TTS
-  intercom, direct LLM tool-calling client with live auth hot-reload and
-  pure-Blood `lark_web` online search (Exa MCP primary, Gemini `googleSearch`
-  and Wikipedia REST fallbacks, `pkg/cache` 10-minute TTL LRU), and the `lark`
-  CLI / Blood TUI (`pkg/tui`, `adonm/blood-qr` terminal QR pairing, `pkg/xml`
-  SVG checker, and systemd/env host setup helpers).
+**`lark.service` (`larkd`) — unified native Blood host (7-crate capability-fenced workspace, `toolchain: "0.0.21"`).**
+- **Pure compute & storage crates (`blood/crates/lark_{proto,dsp,pixel,onnx,db}`):**
+  Zero-cap wire protocol v2 codec (`lark_proto`), audio DSP/resampling/voices
+  (`lark_dsp`), pure-Blood WOFF2/TTF + `NotoEmoji-Regular.ttf` monochrome emoji
+  shaper (`adonm/blood-woff`, `rockorager.dev/fibrin`, `pkg/cache` LRU) and
+  `UiView` Braun/TE software rasterizer + `pkg/lz4` (`lark_pixel`), pure-Blood
+  `pkg/proto` + `pkg/blas` Silero VAD v6.3 & Smart Turn v3.2 inference
+  (`lark_onnx`, zero C / zero FFI), and the isolated `[.Clock, .Fs, .Stdio]`
+  household SQLite WAL database (`lark_db`, `pkg/bsqlite` schema v2).
+- **Zero-FFI server binary (`blood/crates/lark_server/src/{edge,llm,core,http,daemon}/`):**
+  Single zero-FFI daemon crate (`entry: "lark_daemon.main"`) combining the
+  concurrent TCP `:8766` terminal server (`src/edge/`, Hex STT, Phonon TTS,
+  bundled `Departure Mono` WOFF2 + monochrome emoji loader, hardware 60 FPS
+  ticker/VU overlays, 15-min opt-in RAM debug audio ring), direct SSE LLM &
+  `lark_web` client (`src/llm/`, `pkg/http` + `pkg/tls`, Exa MCP primary +
+  Gemini `googleSearch` & Wikipedia fallbacks, live auth hot-reload), household
+  router/timers/weather/intercom/Delta Chat/OpenTunnel (`src/core/`,
+  `pkg/metrics`), HTTP `:8765` admin API & pure-Blood `http.HtmlBuf` `/remote`
+  UI (`src/http/`, `pkg/ratelimit`), and structured task orchestrator
+  (`src/daemon/`, `pkg/config`, `pkg/log`, `pkg/schedule`).
+- **Operator CLI & TUI (`blood/crates/lark_cli/`):**
+  Isolates `pkg/tui` (`allow_ffi: true` for termios) away from `larkd`, adding
+  `adonm/blood-qr` terminal QR pairing, `pkg/xml` SVG validation, native
+  `setup` / `deploy` / `auth login`, and `check-repo` hygiene/doc-sync/dep-parity.
 
-**Firmware (`firmware/`).** ESP-IDF 5.5 C (`v0.29.0`) for ESP-VoCat v1.2
+**Firmware (`firmware/`).** ESP-IDF 5.5 C (`v0.30.0`) for ESP-VoCat v1.2
 (360 × 360 round ST77916 display, CST816S touch, BQ27220 battery gauge, status
 LED, and buttons). Captures 16 kHz mono PCM (ES7210 mic gain +30 dB) into an
 ordered PSRAM SPSC ring drained FIFO over TCP, plays 16 kHz mono PCM, renders
-RGB565-BE RAW/LZ4 dirty rects, draws a local fallback face when offline, reports
+RGB565-BE RAW/LZ4 dirty rects + local 60 FPS ticker & audio-synced VU overlays
+(`MSG_TICKER`, `MSG_VU`), draws a local fallback face when offline, reports
 telemetry and sensors, and accepts pushed HTTP OTA with 45 s rollback
 confirmation.
 
 | Path | Contents |
 | --- | --- |
-| `blood/crates/lark_proto/` | Wire protocol v2 codec (`0x4C` envelope, 20 message types, LZ4 frame packing). |
-| `blood/crates/lark_dsp/` | Polyphase Blackman-sinc resampler, adaptive room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog. |
-| `blood/crates/lark_pixel/` | Zero-FFI pure-Blood WOFF/TTF/CFF/glyf parser, `fibrin` shaper & analytical rasterizer (`ttf.blood`, `ttf_{glyf,cff,raster}.blood`, `adonm/blood-woff`, `pkg/cache` LRU), pure-Blood `UiView` Braun/TE `BoardUiSession`, RGB565-BE software rasterizer, `adonm/blood-qr` QR rendering, `pkg/lz4` frame compression. |
+| `blood/crates/lark_proto/` | Zero-cap wire protocol v2 codec (`0x4C` envelope, 22 message types, LZ4 frame packing). |
+| `blood/crates/lark_dsp/` | Zero-cap polyphase Blackman-sinc resampler, adaptive room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog. |
+| `blood/crates/lark_pixel/` | Zero-cap pure-Blood WOFF/TTF/CFF/glyf parser, `fibrin` shaper & analytical rasterizer (`ttf.blood`, `ttf_{glyf,cff,raster}.blood`, `adonm/blood-woff`, `pkg/cache` LRU), monochrome emoji fallback, pure-Blood `UiView` Braun/TE `BoardUiSession`, RGB565-BE software rasterizer, `adonm/blood-qr` QR rendering, `pkg/lz4` frame compression. |
 | `blood/crates/lark_onnx/` | Pure-Blood ONNX protobuf parser (`pkg/proto`) + cache-blocked `pkg/blas` tensor executor (`onnx_{blas,compile,ops}.blood`, `engine.blood`) + Whisper mel spectrogram extractor for Silero VAD v6.3 and Smart Turn v3.2 (zero C / zero FFI). |
-| `blood/crates/lark_edge/` | Concurrent TCP `:8766` terminal server (`terminal_{registry,protocol,server,capture_jobs}.blood`), `BoardUiSession` touch routing, bundled `Departure Mono` WOFF2 font loader (`fonts.blood`), Hex STT, Phonon TTS, ~12 Hz mic/TTS `AudioLevel` bar metering, opt-in 15-min RAM debug audio ring. |
-| `blood/crates/lark_db/` | Pure-Blood `pkg/bsqlite` WAL household database v2 (`stations`, `terminals`, `terminal_prefs`, `sessions`, `messages`, versioned `memory`, `timers`, `meta`). |
-| `blood/crates/lark_llm/` | Direct SSE LLM client (`pkg/http` + `pkg/tls`), live-reloading `AuthStore`, model overrides, `lark_web` online lookup (Exa MCP primary, Gemini `googleSearch` grounding, Wikipedia REST, SSRF-safe HTML-to-text fetch, `pkg/cache` TTL LRU), modular household & station tool executor (`tools.blood`, `tool_{state,patch,schemas}.blood`). |
-| `blood/crates/lark_core/` | Household & station router, lock-free `pkg/metrics` telemetry (`metrics.blood`), zero-LLM voice/weather/intercom fast-paths, keyless Open-Meteo client, board UI state machine (4-item Menu, Timers cancel, TimerAlert), shared timers (boot restore + `wake_agent`), single-bot Delta Chat RPC (`dc_rpc.blood`, `deltachat.blood`), OpenTunnel remote manager. |
-| `blood/crates/lark_http/` | `pkg/http` `BoundServer` HTTP `:8765` admin API (`/api/household/*`, `/api/stations/*`, `/api/auth`, `/api/metrics`) with lock-free `pkg/ratelimit` guards, pure-Blood `http.HtmlBuf` server-rendered `/remote` Braun/TE UI (`remote_{assets,ui,actions}.blood`, zero Node/CDN), CSRF-hardened `/remote/api/*`, live SSE streams, push OTA uploader. |
-| `blood/crates/lark_daemon/` | `larkd` single-binary entry point (`pkg/config`, `pkg/log`, `pkg/schedule`) and structured task lifecycle orchestrator (edge, HTTP, weather loop, timer/clock tick loop, single DC bot). |
-| `blood/crates/lark_cli/` | `lark` operator CLI (`adonm/blood-qr` terminal QR pairing), interactive `pkg/tui` dashboard, native `setup` / `deploy` / `auth login` (`pkg/http` + `std.crypto.sha256`), `pkg/xml` SVG checker, and `check-repo` policy/hygiene/doc-sync verifier. |
-| `firmware/main/` | ESP32-S3 board drivers, wire protocol v2 (`proto.h`), TCP transport, media pipeline, display/frame decoder, push OTA server. |
+| `blood/crates/lark_db/` | Storage-only (`[.Clock, .Fs, .Stdio]`) pure-Blood `pkg/bsqlite` WAL household database v2 (`stations`, `terminals`, `terminal_prefs`, `sessions`, `messages`, versioned `memory`, `timers`, `meta`). |
+| `blood/crates/lark_server/` | Zero-FFI `larkd` server binary (`entry: "lark_daemon.main"`) organized by subsystem namespaces: `src/edge/` (TCP `:8766`, Hex STT, Phonon TTS, fonts, hardware ticker/VU overlays, debug audio ring), `src/llm/` (SSE LLM client, `AuthStore`, `lark_web`, 7 native tools), `src/core/` (router, `pkg/metrics`, fast-paths, weather, timers, board UI FSM, Delta Chat, OpenTunnel), `src/http/` (`BoundServer` `:8765`, `pkg/ratelimit`, pure-Blood `/remote` UI, SSE, OTA), and `src/daemon/` (config, logging, structured lifecycle). |
+| `blood/crates/lark_cli/` | `lark` operator CLI (`adonm/blood-qr` terminal QR pairing), interactive `pkg/tui` dashboard (isolates `allow_ffi: true`), native `setup` / `deploy` / `auth login`, `pkg/xml` SVG checker, and `check-repo` policy/hygiene/doc-sync/dep-parity verifier. |
+| `firmware/main/` | ESP32-S3 board drivers, wire protocol v2 (`proto.h`), TCP transport, media pipeline, display/frame/ticker/VU overlay renderer, push OTA server. |
 | `hardware/lark-puck/` | Experimental custom-hardware R&D track (OpenSCAD enclosure, KiCad PCB, JLCPCB BOM/CPL) — independent of the shipping VoCat software. |
 
 `scripts/lark` is a thin checkout bootstrapper into the native Blood CLI

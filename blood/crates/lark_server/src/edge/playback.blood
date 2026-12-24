@@ -1,0 +1,267 @@
+/// Playback pacing, monotonic StreamId allocation, 20 ms PCM16 chunking,
+/// procedural audio helpers (chimes/tunes/metronome), and cancelable barge-in.
+namespace lark_edge
+
+/// Default maximum bytes stored in `ClipCache` (24 MiB).
+pub const CLIP_CACHE_MAX_BYTES: u64 = 25_165_824
+
+/// Thread-safe, strictly monotonic positive 31-bit stream ID allocator (skips 0 on wrap).
+pub struct StreamIdAllocator {
+    priv seq: std.sync.Atomic<u32>
+}
+
+pub fn StreamIdAllocator.new() -> StreamIdAllocator {
+    StreamIdAllocator { seq: std.sync.Atomic.new(0u32) }
+}
+
+/// Allocates the next monotonic positive `StreamId` (`1..=0x7fff_ffff`, wrapping back to `1`).
+pub fn StreamIdAllocator.next(alloc: StreamIdAllocator) -> u32 {
+    loop {
+        let cur = alloc.seq.load(std.sync.Ordering.Acquire)
+        let candidate = (cur + 1) & 0x7fff_ffffu32
+        let next = if candidate == 0 { 1u32 } else { candidate }
+        let (_, ok) = alloc.seq.compare_exchange(
+            cur,
+            next,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        if ok {
+            return next
+        }
+    }
+}
+
+/// Computes the playback duration in milliseconds of `pcm_bytes` of mono s16le PCM.
+pub fn pcm16_duration_ms(pcm_bytes: u64, sample_rate: u32) -> u64 {
+    if pcm_bytes < 2 || sample_rate == 0 {
+        return 0
+    }
+    ((pcm_bytes / 2) * 1000) / sample_rate.to_u64()
+}
+
+/// Caps how far outbound PCM16 may run ahead of real-time speaker playback,
+/// respecting `TTS_MAX_LEAD_MS` and never exceeding firmware `TTS_BUFFER_MS`.
+@derive(Copy, Eq, Show)
+pub struct TtsPacer {
+    priv max_lead_ms: u64
+    priv sample_rate: u32
+    priv play_until_ms: u64
+}
+
+/// Creates a `TtsPacer` at 16 kHz clamped to firmware `TTS_BUFFER_MS`.
+pub fn TtsPacer.new(max_lead_ms: u64) -> TtsPacer {
+    TtsPacer.with_sample_rate(max_lead_ms, lark_dsp.SAMPLE_RATE)
+}
+
+/// Creates a `TtsPacer` for a custom sample rate with lead clamped to `TTS_BUFFER_MS`.
+pub fn TtsPacer.with_sample_rate(max_lead_ms: u64, sample_rate: u32) -> TtsPacer {
+    let clamped = if max_lead_ms > TTS_BUFFER_MS { TTS_BUFFER_MS } else { max_lead_ms }
+    let sr = if sample_rate == 0 { lark_dsp.SAMPLE_RATE } else { sample_rate }
+    TtsPacer {
+        max_lead_ms: clamped,
+        sample_rate: sr,
+        play_until_ms: 0,
+    }
+}
+
+/// Computes how many milliseconds to wait before sending the next frame at `now_ms`.
+/// Idle pauses reset lead so pauses never accrue burst credit.
+pub fn TtsPacer.plan_delay_ms(p: TtsPacer, now_ms: u64) -> u64 {
+    if p.max_lead_ms == 0 {
+        return 0
+    }
+    let effective_until = if p.play_until_ms < now_ms { now_ms } else { p.play_until_ms }
+    let lead = effective_until - now_ms
+    if lead > p.max_lead_ms {
+        lead - p.max_lead_ms
+    } else {
+        0
+    }
+}
+
+/// Records `pcm_bytes` as transmitted at `now_ms`, advancing `play_until_ms`.
+pub fn TtsPacer.commit_bytes(mut p: TtsPacer, now_ms: u64, pcm_bytes: u64) {
+    if pcm_bytes == 0 {
+        return
+    }
+    if p.play_until_ms < now_ms {
+        p.play_until_ms = now_ms
+    }
+    let dur_ms = pcm16_duration_ms(pcm_bytes, p.sample_rate)
+    p.play_until_ms += dur_ms
+}
+
+/// Waits for pacing lead budget using `cancel.wait_timeout` for instant barge-in wakeup,
+/// then commits `pcm_bytes`. Returns `false` if cancelled before or during the wait.
+pub fn TtsPacer.wait_and_commit(
+    mut p: TtsPacer,
+    pcm_bytes: u64,
+    cancel: std.tasks.CancelToken,
+) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    if cancel.is_cancelled() {
+        return false
+    }
+    if p.max_lead_ms == 0 || pcm_bytes == 0 {
+        return true
+    }
+    let now_ms = std.sys.Clock.now() / 1_000_000
+    let delay_ms = p.plan_delay_ms(now_ms)
+    if delay_ms > 0 {
+        let cancelled = cancel.wait_timeout(delay_ms * 1_000_000)
+        if cancelled || cancel.is_cancelled() {
+            return false
+        }
+    }
+    let after_ms = std.sys.Clock.now() / 1_000_000
+    p.commit_bytes(after_ms, pcm_bytes)
+    !cancel.is_cancelled()
+}
+
+/// Computes 12 symmetrical perceptual equalizer bar levels (`0..=100`) from 16 kHz mono s16le PCM
+/// directly into caller-owned `out` (`out.len() >= AUDIO_BAR_COUNT`) with zero heap allocations.
+pub fn pcm16_audio_bars_into(pcm: [u8], mut out: [u8]) {
+    let count = lark_pixel.AUDIO_BAR_COUNT
+    let n_out = if out.len() < count { out.len() } else { count }
+    let samples = pcm.len() / 2u64
+    if samples < 12u64 {
+        for i in 0u64..n_out { out[i] = 0u8 }
+        return
+    }
+    let weights: [f64; 12] = [0.46, 0.58, 0.72, 0.85, 0.96, 1.00, 1.00, 0.96, 0.85, 0.72, 0.58, 0.46]
+    let step = samples / count
+    for b in 0u64..n_out {
+        let s0 = b * step
+        let s1 = if b + 1u64 == count { samples } else { s0 + step }
+        let sum_sq: f64 = 0.0
+        let n = s1 - s0
+        for s in s0..s1 {
+            let off = s * 2u64
+            let raw_u16 = pcm[off].to_u16() | (pcm[off + 1u64].to_u16() << 8u16)
+            let v = raw_u16.to_i16().to_f64()
+            sum_sq += v * v
+        }
+        let rms = if n > 0u64 { std.f64.sqrt(sum_sq / n.to_f64()) } else { 0.0 }
+        // Perceptual sqrt curve: ~150 RMS noise floor -> ~0, ~6500 loud speech -> 100.
+        let adj = if rms > 140.0 { rms - 140.0 } else { 0.0 }
+        let norm = std.f64.sqrt(adj / 6200.0) * 100.0 * weights[b]
+        let clamped: u8 = if norm <= 0.0 {
+            0u8
+        } else if norm >= 100.0 {
+            100u8
+        } else {
+            (norm + 0.5).to_u8()
+        }
+        out[b] = clamped
+    }
+}
+
+/// Computes 12 symmetrical perceptual equalizer bar levels (`0..=100`) from 16 kHz mono s16le PCM
+/// for live ~12 Hz Braun / TE Listening & Speaking visual feedback.
+pub fn pcm16_audio_bars(pcm: [u8]) -> Vec<u8> {
+    let count = lark_pixel.AUDIO_BAR_COUNT
+    let out: Vec<u8> = Vec.filled(count, 0u8)
+    pcm16_audio_bars_into(pcm, mut out.slice_mut(0u64, count))
+    out
+}
+
+/// Splits mono s16le PCM bytes into fixed-size chunks (defaulting to `TTS_FRAME_BYTES` = 640 B / 20 ms).
+pub fn chunk_pcm16(pcm: [u8], frame_bytes: u64) -> Vec<Vec<u8>> {
+    let step = if frame_bytes == 0 { TTS_FRAME_BYTES } else { frame_bytes }
+    let out: Vec<Vec<u8>> = []
+    let off: u64 = 0
+    while off < pcm.len() {
+        let end = if off + step > pcm.len() { pcm.len() } else { off + step }
+        let chunk = std.bytes.Bytes.with_capacity(end - off)
+        chunk.push_bytes(pcm[off..end])
+        out.push(std.bytes.Bytes.into_vec(move chunk))
+        off = end
+    }
+    out
+}
+
+/// Streams a complete 16 kHz PCM buffer as paced 640-byte (20 ms) frames bracketed by
+/// `TTSCtrl Start` and `TTSCtrl End` (or `TTSCtrl Stop` on barge-in cancel).
+pub fn stream_paced_pcm16(
+    terminal_id: str,
+    stream_id: u32,
+    pcm: [u8],
+    max_lead_ms: u64,
+    cancel: std.tasks.CancelToken,
+    send_ctrl: (u8, u32) -> bool,
+    send_pcm: ([u8]) -> bool,
+) -> PlaybackEvent needs { std.sys.Clock, std.tasks.Tasks } {
+    if cancel.is_cancelled() {
+        return PlaybackEvent {
+            terminal_id: terminal_id.clone(),
+            stream_id,
+            aborted: true,
+            frames_sent: 0,
+            bytes_sent: 0,
+        }
+    }
+
+    if !send_ctrl(lark_proto.TTS_OP_START, stream_id) {
+        return PlaybackEvent {
+            terminal_id: terminal_id.clone(),
+            stream_id,
+            aborted: true,
+            frames_sent: 0,
+            bytes_sent: 0,
+        }
+    }
+
+    let pacer = TtsPacer.new(max_lead_ms)
+    let frames_sent: u64 = 0
+    let bytes_sent: u64 = 0
+    let aborted = false
+    let off: u64 = 0
+
+    while off < pcm.len() {
+        let end = if off + TTS_FRAME_BYTES > pcm.len() { pcm.len() } else { off + TTS_FRAME_BYTES }
+        let frame = pcm[off..end]
+        if !pacer.wait_and_commit(frame.len(), cancel) {
+            aborted = true
+            break
+        }
+        if !send_pcm(frame) {
+            aborted = true
+            break
+        }
+        frames_sent += 1
+        bytes_sent += frame.len()
+        off = end
+    }
+
+    if aborted || cancel.is_cancelled() {
+        let _ = send_ctrl(lark_proto.TTS_OP_STOP, stream_id)
+        return PlaybackEvent {
+            terminal_id: terminal_id.clone(),
+            stream_id,
+            aborted: true,
+            frames_sent,
+            bytes_sent,
+        }
+    }
+
+    let _ = send_ctrl(lark_proto.TTS_OP_END, stream_id)
+    PlaybackEvent {
+        terminal_id: terminal_id.clone(),
+        stream_id,
+        aborted: false,
+        frames_sent,
+        bytes_sent,
+    }
+}
+
+// ---- Procedural audio synthesis helpers (16 kHz mono s16le) ----------------
+
+/// Synthesizes a musical note sequence (`hum`, `chime`, `pluck`, `whistle`) at 16 kHz.
+pub fn synth_tune_pcm16(notes: [lark_dsp.NoteEvent], tempo_bpm: f64, style: str) -> Vec<u8> {
+    lark_dsp.synth_tune(notes, tempo_bpm, style, lark_dsp.SAMPLE_RATE)
+}
+
+/// Synthesizes a drift-free metronome click track at 16 kHz.
+pub fn synth_metronome_pcm16(bpm: u32, beats: u32, duration_s: f64) -> Vec<u8> {
+    lark_dsp.synth_metronome(bpm, beats, duration_s, lark_dsp.SAMPLE_RATE)
+}

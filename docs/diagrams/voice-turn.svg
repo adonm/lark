@@ -151,6 +151,6 @@
   <text x="822" y="420" text-anchor="middle" class="tiny">hesitation cap</text>
 
   <text x="42" y="466" class="small">Quiet commit also requires a complete trailing word: function words, articles, possessives, prepositions, auxiliaries, and fillers wait for the cap.</text>
-  <text x="42" y="486" class="small">Continuous speech commits at 20 s. Endpoint thresholds live in <tspan class="mono">blood/crates/lark_dsp/src/dsp.blood</tspan> and <tspan class="mono">blood/crates/lark_edge/src/capture.blood</tspan>.</text>
+  <text x="42" y="486" class="small">Continuous speech commits at 20 s. Endpoint thresholds live in <tspan class="mono">blood/crates/lark_dsp/src/dsp.blood</tspan> and <tspan class="mono">blood/crates/lark_server/src/edge/capture.blood</tspan>.</text>
   <text x="42" y="506" class="small">A stalled primary model is interrupted after 8 s and retried once on the fallback model.</text>
 </svg>

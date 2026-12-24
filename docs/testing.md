@@ -1,25 +1,26 @@
 # Testing
 
-`./scripts/check.sh` is the gate: shell checks, the full 11-crate Blood
+`./scripts/check.sh` is the gate: shell checks, the full 7-crate Blood
 workspace (`blood load . && blood check && blood lint` with zero suppressed
 lints in `blood/blood-lint.json` + `blood test` + native zero-FFI `larkd`
 `--opt 3 --lto thin` / `lark` builds), host C tests under ASan/UBSan,
-pure-Blood `lark check-repo` (tracked-file hygiene, shim bans, and doc-sync),
-and `pkg/xml` SVG diagram hygiene. Run the gate before every push.
+pure-Blood `lark check-repo` (tracked-file hygiene, shim bans, external `.Git`
+dep pin parity, and doc-sync), and `pkg/xml` SVG diagram hygiene. Run the gate
+before every push.
 
 The Blood workspace suite includes:
 - `lark_proto` — wire protocol v2 golden fixtures, `pkg/verify` property tests matching `firmware/tests/testdata/proto_fixtures.h`, `@budget(max_heap_allocs: 0)` fixed-frame decode tests, and `blood bench` round-trip benchmarks.
 - `lark_dsp` — Blackman-sinc resampler, room floor, speech chunking, synth, Phonon voices, `@budget(max_heap_allocs: 0)` hot-path PCM RMS verification, and `blood bench` DSP benchmarks.
 - `lark_pixel` — zero-FFI pure-Blood WOFF/TTF/CFF/glyf parser & `fibrin` shaper (`adonm/blood-woff`, `pkg/cache` LRU), `adonm/blood-qr` QR matrix & `draw_qr` verification, `pkg/lz4` block compression, `@budget(max_heap_allocs: 0)` framebuffer/dirty-rect verification, `blood bench` VoCat render + LZ4 benchmarks, pure-Blood `UiView` Braun/TE layout contracts & round-bezel (`360×360`) visual assertions on Departure Mono, and direct `HitTarget` touch routing.
 - `lark_db` — `pkg/bsqlite` WAL v2 database (`stations` + household `meta`) and stateful `pkg/verify` memory/versioning simulation.
-- `lark_onnx`, `lark_edge`, `lark_llm`, `lark_core`, `lark_http`, `lark_daemon`, `lark_cli` — pure-Blood `pkg/proto` + `pkg/blas` ONNX inference parity (Silero VAD v6.3 & Smart Turn v3.2), `@budget(max_heap_allocs: 0)` VAD/mel & audio-bar hot-path checks, `blood bench` Whisper mel benchmark, exhaustive `pkg/verify` BFS & stateful model proofs (Edge capture/playback/barge-in FSM, VoCat UI mode & `transition_mode` effects, and `SpeculationGate` promote/abort/isolation), `verify.property` PBT on HTML stripping & SSRF guard, real TCP v2 terminal server with ~12 Hz `AudioLevel` equalizer metering, bundled Departure Mono font loader, Open-Meteo weather parser, SSE LLM streaming & `lark_web` online search/Wikipedia/SSRF-safe fetch + `pkg/cache` TTL tests, household/station router with timer restore + `pkg/metrics` JSON/Prometheus telemetry, `pkg/http` `BoundServer` HTTP/SSE with lock-free `pkg/ratelimit` `429` enforcement & `/api/metrics` + `/api/auth` + `/remote` UI tests, `adonm/blood-qr` terminal QR pairing, CLI host env/systemd/SVG checks, TUI telemetry card rendering, and full end-to-end daemon tests.
+- `lark_onnx`, `lark_server` (`src/{edge,llm,core,http,daemon}/`), `lark_cli` — pure-Blood `pkg/proto` + `pkg/blas` ONNX inference parity (Silero VAD v6.3 & Smart Turn v3.2), `@budget(max_heap_allocs: 0)` VAD/mel & audio-bar hot-path checks, `blood bench` Whisper mel benchmark, exhaustive `pkg/verify` BFS model proofs (Edge capture/playback/barge-in FSM and VoCat UI mode & `transition_mode` effects), `verify.property` PBT on HTML stripping & SSRF guard, real TCP v2 terminal server with hardware ticker/VU overlays, bundled Departure Mono + NotoEmoji font loader, Open-Meteo weather parser, SSE LLM streaming & `lark_web` online search/Wikipedia/SSRF-safe fetch + `pkg/cache` TTL tests, household/station router with timer restore + `pkg/metrics` JSON/Prometheus telemetry, `pkg/http` `BoundServer` HTTP/SSE with lock-free `pkg/ratelimit` `429` enforcement & `/api/metrics` + `/api/auth` + `/remote` UI tests, `adonm/blood-qr` terminal QR pairing, CLI host env/systemd/SVG/dep-parity checks, TUI telemetry card rendering, and full end-to-end daemon tests.
 
 Host C tests (`phase_c_host`) auto-detect a working ASan/UBSan C compiler via
 `resolve_asan_cc()` (`$CC`, `gcc`, `/home/linuxbrew/.linuxbrew/bin/gcc-16`,
 `clang`) by compiling and running a tiny probe binary — no manual `CC=` is
 needed on hosts whose default `gcc` lacks `libasan`.
 
-Firmware source is `0.29.0` for ESP-VoCat v1.2. CI (`.github/workflows/check.yml`)
+Firmware source is `0.30.0` for ESP-VoCat v1.2. CI (`.github/workflows/check.yml`)
 builds the VoCat firmware image on pull requests as well as pushes to `main`,
 manual dispatch, and the nightly schedule so firmware compile breaks never reach
 `main`. The unified Blood host ships from the checkout through `lark deploy`.
@@ -37,7 +38,7 @@ tests), `c_host` (auto-detected ASan/UBSan compiler), `shim_lint`, `shellcheck`,
 | any Blood crate | `cd blood && unset CC && blood load . && blood check && blood lint crates/ && blood test` |
 | microbenchmarks | `cd blood && unset CC && blood bench crates/lark_proto/ crates/lark_dsp/ crates/lark_pixel/ crates/lark_onnx/` |
 | one Blood crate | `cd blood && unset CC && blood test --release crates/lark_pixel/` |
-| `/remote` UI & HTTP/SSE | `cd blood && unset CC && blood test --release crates/lark_http/` |
+| `/remote` UI & HTTP/SSE | `cd blood && unset CC && blood test --release crates/lark_server/src/http/` |
 | shell scripts | `bash -n scripts/*.sh scripts/lib/*.sh scripts/lark && shellcheck -x scripts/*.sh scripts/lib/*.sh scripts/lark` |
 | wire protocol v2 (`lark_proto` / `proto.h`) | `cd blood && unset CC && blood test --release crates/lark_proto/` + `./scripts/check.sh --fast` |
 | firmware host logic (`firmware/main/*.c`) | `./scripts/check.sh --fast` (host C ASan/UBSan runs, auto-detected CC) |

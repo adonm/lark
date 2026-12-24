@@ -1,0 +1,723 @@
+/// Per-terminal voice capture session: Silero VAD + energy gate, Smart Turn v3.2
+/// endpointing, periodic speculation trigger, max utterance guard, and diagnostic WAV buffer.
+namespace lark_edge
+
+pub const ENDPOINT_FRAME_MS: u64 = 20
+pub const ENDPOINT_FRAME_BYTES: u64 = 640
+pub const ENDPOINT_LIMIT_MS: u64 = 60000
+pub const ENDPOINT_IDLE_MS: u64 = 6000
+pub const ENDPOINT_QUIET_MS: u64 = 400
+pub const ENDPOINT_SPEC_QUIET_MS: u64 = 180
+pub const ENDPOINT_CAP_MS: u64 = 1200
+pub const ENDPOINT_HESITATION_CAP_MS: u64 = 2200
+pub const ENDPOINT_MONOLOGUE_MS: u64 = 20000
+pub const SMART_TURN_THRESHOLD: f32 = 0.85
+pub const SMART_TURN_HESITATION_THRESHOLD: f32 = 0.25
+pub const SMART_TURN_WINDOW_BYTES: u64 = 256000
+pub const SMART_TURN_MIN_BYTES: u64 = 12800
+pub const ENERGY_VAD_THRESHOLD: f64 = 350.0
+pub const FOLLOW_UP_IDLE_MS: u64 = 6000
+pub const FOLLOW_UP_MIN_SPEECH_WINDOWS: u64 = 4
+pub const FOLLOW_UP_MIN_VOICED_FRAMES: u64 = 4
+pub const FOLLOW_UP_PROX_RATIO: f64 = 0.12
+pub const FOLLOW_UP_PROX_MAX_RMS: f64 = 220.0
+
+priv const SPEECH_ENERGY_RATIO: f64 = 0.12
+priv const GATE_MARGIN: f64 = 5.0
+priv const GATE_CALIB_FRAMES: u64 = 15
+
+/// Endpoint decision produced after each 20 ms voice frame or silence poll.
+@derive(Copy, Eq, Show)
+pub enum EndpointDecision {
+    Continue
+    CommitQuiet
+    CommitCap
+    CommitMonologue
+    CommitNoWords
+    DiscardIdle
+    DiscardNoise
+}
+
+pub fn EndpointDecision.stops(d: EndpointDecision) -> bool {
+    !(d is .Continue)
+}
+
+pub fn EndpointDecision.discards(d: EndpointDecision) -> bool {
+    d is .DiscardIdle | .DiscardNoise
+}
+
+/// Tunable bounds for a voice capture session.
+@derive(Eq, Show)
+pub struct CaptureConfig {
+    pub max_utterance_ms: u64 = ENDPOINT_LIMIT_MS
+    pub idle_timeout_ms: u64 = ENDPOINT_IDLE_MS
+    pub quiet_ms: u64 = ENDPOINT_QUIET_MS
+    pub spec_quiet_ms: u64 = ENDPOINT_SPEC_QUIET_MS
+    pub spec_interval_ms: u64 = 0
+    pub cap_ms: u64 = ENDPOINT_CAP_MS
+    pub hesitation_cap_ms: u64 = ENDPOINT_HESITATION_CAP_MS
+    pub monologue_ms: u64 = ENDPOINT_MONOLOGUE_MS
+    pub energy_vad_threshold: f64 = ENERGY_VAD_THRESHOLD
+    pub follow_up: bool = false
+    pub min_speech_windows: u64 = lark_onnx.SILERO_MIN_SPEECH_WINDOWS
+    pub min_voiced_frames: u64 = 0
+    pub min_speech_rms_floor: f64 = 0.0
+    pub initial_room_floor: Option<f64> = .None
+}
+
+/// Builds a tighter capture configuration for hands-free follow-up listening, combining
+/// a shorter idle timeout, stricter onset/duration thresholds, and Turn-1 proximity gating.
+pub fn CaptureConfig.follow_up_profile(room_floor: Option<f64>, prev_speech_rms: f64) -> CaptureConfig {
+    let prox_floor = if prev_speech_rms > 0.0 {
+        let scaled = prev_speech_rms * FOLLOW_UP_PROX_RATIO
+        if scaled > FOLLOW_UP_PROX_MAX_RMS { FOLLOW_UP_PROX_MAX_RMS } else { scaled }
+    } else {
+        0.0
+    }
+    let room_guard = match room_floor {
+        .Some(rf) if rf > 0.0 => rf * 1.5
+        _ => 0.0
+    }
+    let rms_floor = if prox_floor > room_guard { prox_floor } else { room_guard }
+    CaptureConfig {
+        idle_timeout_ms: FOLLOW_UP_IDLE_MS,
+        follow_up: true,
+        min_speech_windows: FOLLOW_UP_MIN_SPEECH_WINDOWS,
+        min_voiced_frames: FOLLOW_UP_MIN_VOICED_FRAMES,
+        min_speech_rms_floor: rms_floor,
+        initial_room_floor: room_floor,
+    }
+}
+
+/// Noise-floor tracker learning room ambient energy across non-speech frames.
+pub struct EnergyGate {
+    priv samples: Vec<f64>
+    priv count: u64
+    priv next_idx: u64
+    pub floor: f64
+    pub ready: bool
+}
+
+pub fn EnergyGate.new() -> EnergyGate {
+    let buf: Vec<f64> = Vec.with_capacity(GATE_CALIB_FRAMES)
+    for _ in 0..GATE_CALIB_FRAMES {
+        buf.push(0.0)
+    }
+    EnergyGate {
+        samples: move buf,
+        count: 0,
+        next_idx: 0,
+        floor: 0.0,
+        ready: false,
+    }
+}
+
+/// Creates an immediately-calibrated `EnergyGate` seeded from the terminal's learned room floor.
+pub fn EnergyGate.seeded(floor: f64) -> EnergyGate {
+    let clamped = if floor > 0.0 { floor } else { 0.0 }
+    let buf: Vec<f64> = Vec.with_capacity(GATE_CALIB_FRAMES)
+    for _ in 0..GATE_CALIB_FRAMES {
+        buf.push(clamped)
+    }
+    EnergyGate {
+        samples: move buf,
+        count: GATE_CALIB_FRAMES,
+        next_idx: 0,
+        floor: clamped,
+        ready: true,
+    }
+}
+
+pub fn EnergyGate.observe_speech(mut g: EnergyGate, _rms: f64) {
+    let _ = g.floor
+}
+
+pub fn EnergyGate.observe_silence(mut g: EnergyGate, rms: f64, calibrate: bool) {
+    if calibrate {
+        g.samples[g.next_idx] = rms
+        g.next_idx = (g.next_idx + 1) % GATE_CALIB_FRAMES
+        if g.count < GATE_CALIB_FRAMES {
+            g.count += 1
+        }
+        if !g.ready && g.count == GATE_CALIB_FRAMES {
+            let sorted = g.samples.clone()
+            sorted.sort_by { a, b =>
+                if a < b { .Less } else if a > b { .Greater } else { .Equal }
+            }
+            g.floor = sorted[sorted.len() / 10]
+            g.ready = true
+        }
+    }
+    if !g.ready {
+        return
+    }
+    if rms < g.floor {
+        g.floor = rms
+    } else {
+        g.floor += (rms - g.floor) * 0.002
+    }
+}
+
+pub fn EnergyGate.enter_threshold(g: EnergyGate) -> f64 {
+    let margin = if GATE_MARGIN > g.floor { GATE_MARGIN } else { g.floor }
+    g.floor + margin
+}
+
+pub fn EnergyGate.stay_threshold(g: EnergyGate) -> f64 {
+    let m1 = GATE_MARGIN * 0.6
+    let m2 = g.floor * 0.5
+    let margin = if m1 > m2 { m1 } else { m2 }
+    g.floor + margin
+}
+
+/// Summary of partial/final transcript completeness and filler classification.
+@derive(Copy, Eq, Show)
+pub struct TranscriptInfo {
+    pub words: u64
+    pub filler_only: bool
+    pub incomplete: bool
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '\''
+        || b == '-'
+        || b >= 128
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_filler_word(w: str) -> bool {
+    match w {
+        "uh" | "um" | "umm" | "er" | "erm"
+        | "ah" | "eh" | "oh" | "hm" | "hmm"
+        | "mm" | "mmm" | "mhm" | "huh"
+        | "uh-huh" | "mm-hmm" => true
+        _ => false
+    }
+}
+
+priv fn is_incomplete_trailing_word(w: str) -> bool {
+    match w {
+        "and" | "but" | "or" | "nor" | "so" | "because" | "if" | "when" | "while" | "until"
+        | "although" | "though" | "unless" | "than" | "that" | "then"
+        | "a" | "an" | "the" | "this" | "these" | "those" | "my" | "your" | "his" | "her"
+        | "its" | "our" | "their" | "some" | "any" | "every" | "each" | "no"
+        | "to" | "of" | "in" | "on" | "at" | "for" | "from" | "with" | "by" | "as" | "into"
+        | "about" | "over" | "under" | "after" | "before" | "between" | "through"
+        | "is" | "am" | "are" | "was" | "were" | "be" | "been" | "being" | "do" | "does"
+        | "did" | "have" | "has" | "had" | "will" | "would" | "can" | "could" | "should"
+        | "shall" | "may" | "might" | "must"
+        | "um" | "umm" | "uh" | "uhh" | "er" | "erm" | "ah" | "eh" => true
+        _ => false
+    }
+}
+
+/// Inspects a transcript for word count, filler-only noise, and trailing incompleteness.
+pub fn inspect_transcript(text: str) -> TranscriptInfo {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return TranscriptInfo { words: 0, filler_only: true, incomplete: false }
+    }
+    let lower = ascii_lower_str(trimmed)
+    let toks: Vec<str> = []
+    let i: u64 = 0
+    while i < lower.len() {
+        if !is_word_byte(lower.byte(i)) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < lower.len() && is_word_byte(lower.byte(i)) {
+            i += 1
+        }
+        let tok: view str = lower[start..i]
+        toks.push(tok.to_owned())
+    }
+    if toks.is_empty() {
+        return TranscriptInfo { words: 0, filler_only: true, incomplete: false }
+    }
+    if toks.len() <= 2 {
+        let all_filler = for t in toks {
+            if !is_filler_word(t) {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_filler {
+            return TranscriptInfo { words: 0, filler_only: true, incomplete: false }
+        }
+    }
+    let last_byte = trimmed.byte(trimmed.len() - 1)
+    let last_word = toks[toks.len() - 1]
+    let incomplete_comma = last_byte == ','
+    let terminated = last_byte == '.' || last_byte == ',' || last_byte == '?' || last_byte == '!'
+    let incomplete = incomplete_comma
+        || is_filler_word(last_word)
+        || (!terminated && is_incomplete_trailing_word(last_word))
+    TranscriptInfo {
+        words: toks.len(),
+        filler_only: false,
+        incomplete,
+    }
+}
+
+/// Returns `true` when `text` is empty, punctuation-only, or 1-2 pure filler words.
+pub fn is_filler_transcript(text: str) -> bool {
+    inspect_transcript(text).filler_only
+}
+
+/// Signal returned after ingesting a chunk or polling silence in `CaptureSession`.
+@derive(Copy, Eq, Show)
+pub struct CaptureStep {
+    pub decision: EndpointDecision
+    pub should_speculate: bool
+    pub should_check_smart_turn: bool
+    pub voiced: bool
+    pub in_voice: bool
+    pub audio_ms: u64
+}
+
+/// Per-terminal voice capture session combining Silero VAD state, Smart Turn evaluation,
+/// periodic speculation trigger, max utterance guard, and a diagnostic WAV capture buffer.
+pub struct CaptureSession {
+    pub terminal_id: str
+    pub session: u16
+    priv config: CaptureConfig
+    priv vad_state: lark_onnx.SileroVadState
+    priv gate: EnergyGate
+    priv pcm_buf: std.bytes.Bytes
+    priv max_bytes: u64
+    priv scan_offset: u64
+    priv voiced: bool
+    priv in_voice: bool
+    priv first_voiced_at_ms: u64
+    priv last_voiced_at_ms: u64
+    priv speech_at_ms: u64
+    priv speech_frames: u64
+    priv speech_rms: f64
+    priv has_words: bool
+    priv word_count: u64
+    priv incomplete: bool
+    priv last_spec_at_ms: u64
+    priv last_spec_voiced_at_ms: u64
+    priv has_spec_voiced: bool
+    priv spec_seq: u64
+    priv spec_transcript: str
+    priv smart_turn_prob: f32
+    priv smart_turn_voiced_at_ms: u64
+    priv has_smart_turn: bool
+    priv probe_in_flight: bool
+    priv probe_voiced_at_ms: u64
+    priv closed: bool
+}
+
+/// Creates a fresh voice capture session bounded by `config.max_utterance_ms`.
+pub fn CaptureSession.new(terminal_id: str, session: u16, config: CaptureConfig) -> CaptureSession {
+    let raw_max = (lark_dsp.SAMPLE_RATE.to_u64() * 2 * config.max_utterance_ms) / 1000
+    let max_bytes = if raw_max < ENDPOINT_FRAME_BYTES { ENDPOINT_FRAME_BYTES } else { raw_max }
+    let min_win = if config.min_speech_windows == 0 {
+        lark_onnx.SILERO_MIN_SPEECH_WINDOWS
+    } else {
+        config.min_speech_windows
+    }
+    let gate = match config.initial_room_floor {
+        .Some(rf) if rf > 0.0 => EnergyGate.seeded(rf)
+        _ => EnergyGate.new()
+    }
+    CaptureSession {
+        terminal_id: terminal_id.clone(),
+        session,
+        config: config.clone(),
+        vad_state: lark_onnx.SileroVadState.with_config(lark_onnx.VadConfig { min_speech_windows: min_win }),
+        gate,
+        pcm_buf: std.bytes.Bytes.with_capacity(if max_bytes < 65536 { max_bytes } else { 65536 }),
+        max_bytes,
+        scan_offset: 0,
+        voiced: false,
+        in_voice: false,
+        first_voiced_at_ms: 0,
+        last_voiced_at_ms: 0,
+        speech_at_ms: 0,
+        speech_frames: 0,
+        speech_rms: 0.0,
+        has_words: false,
+        word_count: 0,
+        incomplete: false,
+        last_spec_at_ms: 0,
+        last_spec_voiced_at_ms: 0,
+        has_spec_voiced: false,
+        spec_seq: 0,
+        spec_transcript: "",
+        smart_turn_prob: -1.0,
+        smart_turn_voiced_at_ms: 0,
+        has_smart_turn: false,
+        probe_in_flight: false,
+        probe_voiced_at_ms: 0,
+        closed: false,
+    }
+}
+
+pub fn CaptureSession.is_voiced(s: CaptureSession) -> bool { s.voiced }
+pub fn CaptureSession.is_in_voice(s: CaptureSession) -> bool { s.in_voice }
+pub fn CaptureSession.is_closed(s: CaptureSession) -> bool { s.closed }
+pub fn CaptureSession.follow_up(s: CaptureSession) -> bool { s.config.follow_up }
+pub fn CaptureSession.speech_at_ms(s: CaptureSession) -> u64 { s.speech_at_ms }
+pub fn CaptureSession.speech_frames(s: CaptureSession) -> u64 { s.speech_frames }
+pub fn CaptureSession.voiced_ms(s: CaptureSession) -> u64 { s.speech_frames * ENDPOINT_FRAME_MS }
+pub fn CaptureSession.speech_rms(s: CaptureSession) -> f64 { s.speech_rms }
+pub fn CaptureSession.last_voiced_at_ms(s: CaptureSession) -> u64 { s.last_voiced_at_ms }
+pub fn CaptureSession.last_smart_turn_prob(s: CaptureSession) -> f32 { s.smart_turn_prob }
+pub fn CaptureSession.room_floor(s: CaptureSession) -> Option<f64> {
+    if s.gate.ready && s.gate.floor > 0.0 { .Some(s.gate.floor) } else { .None }
+}
+pub fn CaptureSession.spec_seq(s: CaptureSession) -> u64 { s.spec_seq }
+pub fn CaptureSession.spec_transcript(s: CaptureSession) -> str { s.spec_transcript.clone() }
+pub fn CaptureSession.pcm_bytes(s: CaptureSession) -> [u8] from { s } { s.pcm_buf.view_of() }
+pub fn CaptureSession.audio_ms(s: CaptureSession) -> u64 {
+    pcm16_duration_ms(s.pcm_buf.len(), lark_dsp.SAMPLE_RATE)
+}
+
+/// Returns the cached quiet-probe transcript when no newer voiced frames arrived after the probe.
+pub fn CaptureSession.cached_transcript_for_commit(s: CaptureSession) -> Option<str> {
+    if s.has_spec_voiced
+        && s.last_spec_voiced_at_ms == s.last_voiced_at_ms
+        && !s.spec_transcript.is_empty() {
+        return .Some(s.spec_transcript.clone())
+    }
+    .None
+}
+
+/// Marks a quiet probe in flight for `last_voiced_at_ms`; returns `false` if one is already running.
+pub fn CaptureSession.begin_quiet_probe(mut s: CaptureSession) -> bool {
+    if s.probe_in_flight && s.probe_voiced_at_ms == s.last_voiced_at_ms {
+        return false
+    }
+    s.probe_in_flight = true
+    s.probe_voiced_at_ms = s.last_voiced_at_ms
+    true
+}
+
+/// Clears the in-flight quiet-probe flag if it matches `probed_voiced_at_ms`.
+pub fn CaptureSession.finish_quiet_probe(mut s: CaptureSession, probed_voiced_at_ms: u64) {
+    if s.probe_voiced_at_ms == probed_voiced_at_ms {
+        s.probe_in_flight = false
+    }
+}
+
+priv fn append_bounded_pcm(mut s: CaptureSession, pcm: [u8]) {
+    if s.closed || pcm.is_empty() || s.pcm_buf.len() >= s.max_bytes {
+        return
+    }
+    let room = s.max_bytes - s.pcm_buf.len()
+    let take = if pcm.len() > room { room } else { pcm.len() }
+    s.pcm_buf.push_bytes(pcm[0..take])
+}
+
+priv fn observe_energy_frame(mut s: CaptureSession, at_ms: u64, vad_speech: bool, rms: f64) {
+    if !vad_speech {
+        let calib = !s.voiced || (at_ms >= s.last_voiced_at_ms && at_ms - s.last_voiced_at_ms >= 1000)
+        s.gate.observe_silence(rms, calib)
+        s.in_voice = false
+        return
+    }
+    if s.voiced && rms < s.speech_rms * SPEECH_ENERGY_RATIO {
+        s.gate.observe_silence(rms, false)
+        s.in_voice = false
+        return
+    }
+    s.gate.observe_speech(rms)
+    let gate_limit = if !s.voiced || !s.in_voice {
+        s.gate.enter_threshold()
+    } else {
+        s.gate.stay_threshold()
+    }
+    let prox_limit = if !s.voiced || !s.in_voice {
+        s.config.min_speech_rms_floor
+    } else {
+        s.config.min_speech_rms_floor * 0.75
+    }
+    let limit = if prox_limit > gate_limit { prox_limit } else { gate_limit }
+    if rms < limit {
+        s.in_voice = false
+        return
+    }
+    if !s.voiced {
+        s.voiced = true
+        s.first_voiced_at_ms = at_ms
+        s.speech_rms = rms
+    }
+    s.in_voice = true
+    s.last_voiced_at_ms = at_ms
+    s.speech_frames += 1
+    if rms > s.speech_rms {
+        s.speech_rms = s.speech_rms * 0.85 + rms * 0.15
+    } else if rms > 0.0 {
+        s.speech_rms = s.speech_rms * 0.95 + rms * 0.05
+    }
+}
+
+priv fn classify_at(s: CaptureSession, at_ms: u64) -> EndpointDecision {
+    if at_ms >= s.config.max_utterance_ms {
+        return if s.speech_frames > 0 { .CommitCap } else { .DiscardNoise }
+    }
+    if !s.voiced {
+        return if at_ms >= s.config.idle_timeout_ms { .DiscardIdle } else { .Continue }
+    }
+    if s.in_voice {
+        let span = if s.last_voiced_at_ms >= s.first_voiced_at_ms {
+            s.last_voiced_at_ms - s.first_voiced_at_ms
+        } else {
+            0
+        }
+        return if span >= s.config.monologue_ms { .CommitMonologue } else { .Continue }
+    }
+    let silence = if at_ms >= s.last_voiced_at_ms { at_ms - s.last_voiced_at_ms } else { 0 }
+    if !s.has_words && s.config.min_voiced_frames > 0 && s.speech_frames < s.config.min_voiced_frames {
+        return if silence >= s.config.cap_ms { .DiscardNoise } else { .Continue }
+    }
+    if !s.has_words {
+        return if silence >= s.config.cap_ms { .CommitNoWords } else { .Continue }
+    }
+    let prob: f32 = if s.has_smart_turn && s.smart_turn_voiced_at_ms == s.last_voiced_at_ms {
+        s.smart_turn_prob
+    } else {
+        -1.0
+    }
+    if silence >= s.config.cap_ms {
+        if prob >= 0.0
+            && prob < SMART_TURN_HESITATION_THRESHOLD
+            && (s.word_count <= 5 || s.incomplete)
+            && silence < s.config.hesitation_cap_ms {
+            return .Continue
+        }
+        return .CommitCap
+    }
+    if silence >= s.config.quiet_ms && prob >= SMART_TURN_THRESHOLD && !s.incomplete {
+        return .CommitQuiet
+    }
+    .Continue
+}
+
+priv fn build_step(s: CaptureSession, at_ms: u64) -> CaptureStep {
+    let decision = classify_at(s, at_ms)
+    let silence = if s.voiced && !s.in_voice && at_ms >= s.last_voiced_at_ms {
+        at_ms - s.last_voiced_at_ms
+    } else {
+        0
+    }
+    let probe_busy = s.probe_in_flight && s.probe_voiced_at_ms == s.last_voiced_at_ms
+    let quiet_spec = s.voiced
+        && !s.in_voice
+        && silence >= s.config.spec_quiet_ms
+        && (!s.has_spec_voiced || s.last_spec_voiced_at_ms < s.last_voiced_at_ms)
+    let periodic_spec = s.voiced
+        && s.config.spec_interval_ms > 0
+        && at_ms >= s.last_spec_at_ms + s.config.spec_interval_ms
+        && (!s.has_spec_voiced || s.last_spec_voiced_at_ms < s.last_voiced_at_ms)
+    let should_speculate = !decision.stops() && !probe_busy && (quiet_spec || periodic_spec)
+    let should_check_smart_turn = !decision.stops()
+        && !probe_busy
+        && s.voiced
+        && !s.in_voice
+        && silence >= s.config.spec_quiet_ms
+        && s.pcm_buf.len() >= SMART_TURN_MIN_BYTES
+        && (!s.has_smart_turn || s.smart_turn_voiced_at_ms != s.last_voiced_at_ms)
+    CaptureStep {
+        decision,
+        should_speculate,
+        should_check_smart_turn,
+        voiced: s.voiced,
+        in_voice: s.in_voice,
+        audio_ms: at_ms,
+    }
+}
+
+/// Ingests raw 16 kHz mono s16le PCM using a custom VAD step callback (for deterministic testing
+/// or custom VAD models wrapping `lark_onnx.SileroVadState`).
+pub fn CaptureSession.ingest_pcm_with_vad(
+    mut s: CaptureSession,
+    pcm: [u8],
+    now_ms: u64,
+    vad_step: (mut lark_onnx.SileroVadState, [u8]) -> bool,
+) -> CaptureStep {
+    if s.closed {
+        return CaptureStep {
+            decision: .DiscardNoise,
+            should_speculate: false,
+            should_check_smart_turn: false,
+            voiced: s.voiced,
+            in_voice: false,
+            audio_ms: s.audio_ms(),
+        }
+    }
+    append_bounded_pcm(mut s, pcm)
+    while s.scan_offset + ENDPOINT_FRAME_BYTES <= s.pcm_buf.len() {
+        let frame_start = s.scan_offset
+        let frame_end = frame_start + ENDPOINT_FRAME_BYTES
+        s.scan_offset = frame_end
+        let frame = s.pcm_buf.view_range(frame_start, frame_end)
+        let speech = vad_step(mut s.vad_state, frame)
+        let rms = lark_dsp.rms_pcm16(frame)
+        let frame_at_ms = pcm16_duration_ms(s.scan_offset, lark_dsp.SAMPLE_RATE)
+        observe_energy_frame(mut s, frame_at_ms, speech, rms)
+    }
+    if s.speech_at_ms == 0 && s.in_voice {
+        s.speech_at_ms = now_ms
+    }
+    let at_ms = s.audio_ms()
+    build_step(s, at_ms)
+}
+
+/// Ingests raw 16 kHz mono s16le PCM using the energy-only fallback VAD when Silero ONNX is disabled.
+pub fn CaptureSession.ingest_pcm_energy(mut s: CaptureSession, pcm: [u8], now_ms: u64) -> CaptureStep {
+    let thresh = s.config.energy_vad_threshold
+    s.ingest_pcm_with_vad(pcm, now_ms) { mut _vad, frame =>
+        lark_dsp.rms_pcm16(frame) >= thresh
+    }
+}
+
+/// Ingests raw 16 kHz mono s16le PCM driving `lark_onnx.SileroEngine` on every 512-sample window.
+pub fn CaptureSession.ingest_pcm_with_silero(
+    mut s: CaptureSession,
+    pcm: [u8],
+    now_ms: u64,
+    engine: lark_onnx.SileroEngine,
+) -> CaptureStep fails { EdgeError } {
+    if s.closed {
+        return CaptureStep {
+            decision: .DiscardNoise,
+            should_speculate: false,
+            should_check_smart_turn: false,
+            voiced: s.voiced,
+            in_voice: false,
+            audio_ms: s.audio_ms(),
+        }
+    }
+    append_bounded_pcm(mut s, pcm)
+    while s.scan_offset + ENDPOINT_FRAME_BYTES <= s.pcm_buf.len() {
+        let frame_start = s.scan_offset
+        let frame_end = frame_start + ENDPOINT_FRAME_BYTES
+        s.scan_offset = frame_end
+        let frame = s.pcm_buf.view_range(frame_start, frame_end)
+        let speech = match (try engine.detect_pcm16(mut s.vad_state, frame)) {
+            .Ok(v) => v
+            .Err(e) => fail .Onnx { msg: std.text.show(e) }
+        }
+        let rms = lark_dsp.rms_pcm16(frame)
+        let frame_at_ms = pcm16_duration_ms(s.scan_offset, lark_dsp.SAMPLE_RATE)
+        observe_energy_frame(mut s, frame_at_ms, speech, rms)
+    }
+    if s.speech_at_ms == 0 && s.in_voice {
+        s.speech_at_ms = now_ms
+    }
+    let at_ms = s.audio_ms()
+    build_step(s, at_ms)
+}
+
+/// Evaluates Smart Turn v3.2 completion probability over the trailing up-to-8s PCM window.
+pub fn CaptureSession.evaluate_smart_turn(
+    mut s: CaptureSession,
+    mut engine: lark_onnx.SmartTurnEngine,
+) -> f32 fails { EdgeError } {
+    let total = s.pcm_buf.len()
+    if total < SMART_TURN_MIN_BYTES {
+        s.observe_smart_turn_prob(-1.0)
+        return -1.0
+    }
+    let start = if total > SMART_TURN_WINDOW_BYTES { total - SMART_TURN_WINDOW_BYTES } else { 0 }
+    let tail = s.pcm_buf.view_range(start, total)
+    let prob = match (try engine.predict_pcm16(tail)) {
+        .Ok(v) => v
+        .Err(e) => fail .Onnx { msg: std.text.show(e) }
+    }
+    s.observe_smart_turn_prob(prob)
+    prob
+}
+
+/// Records an externally computed Smart Turn probability for the current utterance tail.
+pub fn CaptureSession.observe_smart_turn_prob(mut s: CaptureSession, prob: f32) {
+    s.smart_turn_prob = prob
+    s.smart_turn_voiced_at_ms = s.last_voiced_at_ms
+    s.has_smart_turn = true
+}
+
+/// Records an async Smart Turn probability only if no newer voiced frames arrived after `expected_voiced_at_ms`.
+pub fn CaptureSession.observe_smart_turn_prob_for(
+    mut s: CaptureSession,
+    prob: f32,
+    expected_voiced_at_ms: u64,
+) -> bool {
+    if s.last_voiced_at_ms != expected_voiced_at_ms {
+        return false
+    }
+    s.observe_smart_turn_prob(prob)
+    true
+}
+
+/// Records a speculative STT probe result; returns `true` when it should be emitted as `Speculate`.
+pub fn CaptureSession.observe_speculation(
+    mut s: CaptureSession,
+    seq: u64,
+    transcript: str,
+    at_ms: u64,
+) -> bool {
+    s.last_spec_at_ms = at_ms
+    s.last_spec_voiced_at_ms = s.last_voiced_at_ms
+    s.has_spec_voiced = true
+    let info = inspect_transcript(transcript)
+    if info.filler_only || info.words == 0 {
+        return false
+    }
+    s.incomplete = info.incomplete
+    if !s.has_words || info.words >= s.word_count {
+        s.has_words = true
+        s.word_count = info.words
+    }
+    s.spec_seq = seq
+    s.spec_transcript = transcript.trim()
+    true
+}
+
+/// Records an async STT probe result only if no newer voiced frames arrived after `expected_voiced_at_ms`.
+pub fn CaptureSession.observe_speculation_for(
+    mut s: CaptureSession,
+    seq: u64,
+    transcript: str,
+    at_ms: u64,
+    expected_voiced_at_ms: u64,
+) -> bool {
+    if s.last_voiced_at_ms != expected_voiced_at_ms {
+        return false
+    }
+    s.observe_speculation(seq, transcript, at_ms)
+}
+
+/// Polls silence timeout progress when `extra_quiet_ms` have elapsed without new PCM packets.
+pub fn CaptureSession.poll_silence(mut s: CaptureSession, extra_quiet_ms: u64) -> CaptureStep {
+    let at_ms = s.audio_ms() + extra_quiet_ms
+    if s.in_voice && at_ms >= s.last_voiced_at_ms + ENDPOINT_FRAME_MS {
+        s.in_voice = false
+    }
+    build_step(s, at_ms)
+}
+
+/// Marks the session closed and zeros its Silero VAD recurrent state.
+pub fn CaptureSession.close(mut s: CaptureSession) {
+    s.closed = true
+    s.vad_state.close()
+}
