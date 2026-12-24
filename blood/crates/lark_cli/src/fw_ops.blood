@@ -673,3 +673,27 @@ pub fn run_fw_flash(port_opt: Option<str>) -> str needs { std.sys.Env, std.sys.F
     }
     "Flashed esp-vocat on ${port}\n"
 }
+
+/// Attaches a 115200-baud serial console to an ESP-VoCat board (`lark fw monitor [port]`).
+pub fn run_fw_monitor(port_opt: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError } {
+    let entries = (try std.sys.Fs.list("/dev")).ok() ?? []
+    let dev_names: Vec<str> = []
+    for e in entries {
+        dev_names.push(e.name.clone())
+    }
+    let port = select_usb_serial_port(dev_names.view_of(), port_opt)?
+    write_progress("Monitoring esp-vocat on ${port} (115200 baud)...\n")?
+    let home = std.sys.Env.var("HOME") ?? ""
+    let uvx_fallbacks: [str; 2] = [
+        if home.is_empty() { "" } else { "${home}/.local/bin/uvx" },
+        "/home/linuxbrew/.linuxbrew/bin/uvx",
+    ]
+    if resolve_host_binary("", "pyserial-miniterm", []) is .Some(mt) {
+        run_process_env(mt, [port.clone(), "115200"], "", [], [])?
+    } else if resolve_host_binary("", "uvx", uvx_fallbacks) is .Some(uvx) {
+        run_process_env(uvx, ["--from", "pyserial", "pyserial-miniterm", port.clone(), "115200"], "", [], [])?
+    } else {
+        fail CliError.Config { msg: "Neither pyserial-miniterm nor uvx found on PATH" }
+    }
+    ""
+}

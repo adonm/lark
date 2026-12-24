@@ -1,0 +1,491 @@
+/// Pure-Blood verification gate and diff-scoped inner loop (`lark check [--fast [ref]]`).
+/// Replaces `scripts/lib/phases.sh`, `scripts/lib/timeit.sh`, `scripts/check.sh`, and `scripts/check-fast.sh`.
+namespace lark_cli
+
+@derive(Copy, Eq, Show)
+pub enum CheckScope {
+    Full,
+    Fast,
+    ShellOnly,
+    BloodOnly,
+    BloodLintOnly,
+    ProtoOnly,
+    FwOnly,
+    RepoOnly,
+    DiagramsOnly,
+}
+
+priv fn resolve_blood_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let fallbacks: [str; 2] = [
+        if home.is_empty() { "" } else { "${home}/.blood/bin/blood" },
+        if home.is_empty() { "" } else { "${home}/.local/blood/blood" },
+    ]
+    resolve_host_binary("LARK_BLOOD_BIN", "blood", fallbacks)
+}
+
+priv fn resolve_c_compiler() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let fallbacks: [str; 3] = [
+        "/usr/bin/gcc",
+        "/home/linuxbrew/.linuxbrew/bin/gcc-16",
+        "/usr/bin/clang",
+    ]
+    if resolve_host_binary("CC", "gcc", fallbacks) is .Some(p) {
+        return .Some(p)
+    }
+    resolve_host_binary("", "clang", [])
+}
+
+priv fn fmt_tenths_s(elapsed_ns: u64) -> str {
+    let tenths = elapsed_ns / 100_000_000u64
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac}s"
+}
+
+priv fn capture_git(repo: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = repo.clone()
+    cmd.args = args.clone()
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => if out.status is .Code { code: 0u8 } { .Some(out.stdout.trim()) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+priv fn list_shell_scripts(repo: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let scripts_dir = std.path.join(repo, "scripts")
+    let entries = (try std.sys.Fs.list(scripts_dir)).ok() ?? []
+    for e in entries {
+        if e.kind is .File && (e.name.ends_with(".sh") || e.name == "lark") {
+            out.push(std.path.join(scripts_dir, e.name))
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Runs `bash -n` and `shellcheck -x` over all thin shell wrappers in `scripts/`.
+pub fn run_check_shell(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let scripts = list_shell_scripts(repo)
+    if scripts.is_empty() {
+        return "PASS shell checks (0 scripts)\n"
+    }
+    let bash_bin = resolve_host_binary("", "bash", ["/usr/bin/bash", "/bin/bash"]) ?? "bash"
+    for i in 0u64..scripts.len() {
+        run_process_env(bash_bin, ["-n", scripts[i].clone()], repo, [], [])?
+    }
+    if resolve_host_binary("", "shellcheck", []) is .Some(sc) {
+        let sc_args: Vec<str> = ["-x"]
+        for i in 0u64..scripts.len() {
+            sc_args.push(scripts[i].clone())
+        }
+        run_process_env(sc, sc_args, repo, [], [])?
+    }
+    "PASS shell checks\n"
+}
+
+priv fn c_abi_smoke_source() -> str {
+    let lines: Vec<str> = [
+        "#include <assert.h>",
+        "#include <stdbool.h>",
+        "#include <stdint.h>",
+        "#include <stddef.h>",
+        "#include <string.h>",
+        "#include \"lark_fw_blood.h\"",
+        "#include \"anim_logic.h\"",
+        "#include \"audio_logic.h\"",
+        "#include \"debug_parse.h\"",
+        "#include \"display_logic.h\"",
+        "#include \"frame.h\"",
+        "#include \"gfx.h\"",
+        "#include \"net_logic.h\"",
+        "#include \"peripherals_logic.h\"",
+        "#include \"proto.h\"",
+        "#include \"telemetry_logic.h\"",
+        "#include \"touch_gesture.h\"",
+        "int64_t lark_esp_hal_uptime_us(void) { return 0; }",
+        "void lark_esp_hal_log_boot(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { (void)a;(void)b;(void)c;(void)d; }",
+        "void lark_esp_hal_delay_ms(uint32_t ms) { (void)ms; }",
+        "void lark_esp_hal_restart(void) {}",
+        "void lark_esp_hal_init_nvs_and_pm(void) {}",
+        "void lark_esp_hal_init_wifi_identity(void) {}",
+        "void lark_esp_hal_init_audio_and_media(void) {}",
+        "void lark_esp_hal_init_display(void) {}",
+        "void lark_esp_hal_start_power_and_peripherals(void) {}",
+        "void lark_esp_hal_start_net_wifi_ota(void) {}",
+        "void lark_esp_hal_log_ready(void) {}",
+        "bool lark_esp_hal_ota_is_pending_verify(void) { return false; }",
+        "bool lark_esp_hal_ota_media_audio_ready(void) { return true; }",
+        "bool lark_esp_hal_ota_wait_connected(uint32_t ms) { (void)ms; return true; }",
+        "bool lark_esp_hal_ota_confirm_valid(void) { return true; }",
+        "void lark_esp_hal_ota_rollback_and_reboot(void) {}",
+        "void lark_esp_hal_wifi_force_reconnect(void) {}",
+        "void lark_esp_hal_net_on_welcome(uint32_t s, uint8_t v) { (void)s;(void)v; }",
+        "void lark_esp_hal_net_on_reject(uint8_t r, const uint8_t *p, size_t n) { (void)r;(void)p;(void)n; }",
+        "void lark_esp_hal_net_display_frame(const uint8_t *p, size_t n) { (void)p;(void)n; }",
+        "void lark_esp_hal_net_display_ticker(const uint8_t *p, size_t n) { (void)p;(void)n; }",
+        "void lark_esp_hal_net_display_vu(const uint8_t *p, size_t n) { (void)p;(void)n; }",
+        "void lark_esp_hal_net_display_ui_state(const uint8_t *p, size_t n) { (void)p;(void)n; }",
+        "void lark_esp_hal_net_display_brightness(uint8_t l) { (void)l; }",
+        "void lark_esp_hal_net_rec_start(uint32_t s, uint16_t r) { (void)s;(void)r; }",
+        "void lark_esp_hal_net_rec_stop(bool c) { (void)c; }",
+        "bool lark_esp_hal_net_tts_start(uint32_t s, uint32_t a) { (void)s;(void)a; return true; }",
+        "void lark_esp_hal_net_tts_pcm(const uint8_t *p, size_t n) { (void)p;(void)n; }",
+        "bool lark_esp_hal_net_tts_close(bool e, uint32_t a) { (void)e;(void)a; return true; }",
+        "void lark_esp_hal_net_chime(uint8_t t) { (void)t; }",
+        "void lark_esp_hal_net_set_volume(uint8_t l) { (void)l; }",
+        "void lark_esp_hal_net_set_led(uint8_t m, uint8_t r, uint8_t g, uint8_t b, uint16_t p) { (void)m;(void)r;(void)g;(void)b;(void)p; }",
+        "void lark_esp_hal_net_send_pong(uint32_t s, const uint8_t *p, size_t n) { (void)s;(void)p;(void)n; }",
+        "void lark_esp_hal_power_enter_deep_sleep(int32_t pct, uint32_t mv) { (void)pct;(void)mv; }",
+        "bool lark_esp_hal_power_read_gauge(uint16_t *o, size_t n) { (void)o;(void)n; return false; }",
+        "void lark_esp_hal_power_publish(int32_t pct, uint32_t mv, bool c) { (void)pct;(void)mv;(void)c; }",
+        "void lark_esp_hal_power_log_unavailable(void) {}",
+        "void lark_esp_hal_touch_wait(bool d) { (void)d; }",
+        "bool lark_esp_hal_touch_take_injected(uint16_t *xy, size_t n) { (void)xy;(void)n; return false; }",
+        "int32_t lark_esp_hal_touch_read_point(uint16_t *xy, size_t n) { (void)xy;(void)n; return 0; }",
+        "uint16_t lark_esp_hal_touch_on_press(uint16_t x, uint16_t y) { (void)x;(void)y; return 0; }",
+        "void lark_esp_hal_touch_on_tap(uint16_t x, uint16_t y, uint16_t r) { (void)x;(void)y;(void)r; }",
+        "void lark_esp_hal_display_poll_flags(uint8_t *o, size_t n) { (void)o;(void)n; }",
+        "void lark_esp_hal_display_wait_notify(uint32_t ms) { (void)ms; }",
+        "bool lark_esp_hal_display_drain_pkt(void) { return false; }",
+        "void lark_esp_hal_display_step_frame(int32_t *s, size_t n) { (void)s;(void)n; }",
+        "uint8_t lark_esp_hal_media_next_job(uint32_t *m, size_t n) { (void)m;(void)n; return 0; }",
+        "void lark_esp_hal_media_run_record(uint32_t s, uint16_t r) { (void)s;(void)r; }",
+        "void lark_esp_hal_media_run_chime(uint8_t t, uint32_t e) { (void)t;(void)e; }",
+        "bool lark_esp_hal_media_play_begin(uint32_t *s, size_t n) { (void)s;(void)n; return false; }",
+        "bool lark_esp_hal_media_play_prefill_wait(uint32_t s, uint32_t m) { (void)s;(void)m; return false; }",
+        "int32_t lark_esp_hal_media_play_step_chunk(uint32_t s, bool f, uint64_t *st, size_t n) { (void)s;(void)f;(void)st;(void)n; return 0; }",
+        "void lark_esp_hal_media_play_note_underrun(uint32_t g) { (void)g; }",
+        "void lark_esp_hal_media_play_update_progress(uint32_t s, uint32_t g) { (void)s;(void)g; }",
+        "void lark_esp_hal_media_play_wait_data(void) {}",
+        "void lark_esp_hal_media_play_finish(uint32_t s, bool e, uint32_t t, uint32_t r, uint32_t g) { (void)s;(void)e;(void)t;(void)r;(void)g; }",
+        "bool lark_esp_hal_net_wifi_online(void) { return false; }",
+        "void lark_esp_hal_net_close_sockets(void) {}",
+        "void lark_esp_hal_net_wait_notify(uint32_t ms) { (void)ms; }",
+        "bool lark_esp_hal_net_open_connection(uint32_t *s, size_t n) { (void)s;(void)n; return false; }",
+        "bool lark_esp_hal_net_session_alive(void) { return false; }",
+        "void lark_esp_hal_net_drain_outbound(uint8_t *f, size_t n) { (void)f;(void)n; }",
+        "uint32_t lark_esp_hal_net_ready_session(void) { return 0; }",
+        "bool lark_esp_hal_net_display_is_sleeping(void) { return false; }",
+        "void lark_esp_hal_net_log_rx_timeout(bool w, int64_t ms) { (void)w;(void)ms; }",
+        "void lark_esp_hal_net_send_status(uint32_t s) { (void)s; }",
+        "bool lark_esp_hal_net_sensors_dirty_take(void) { return false; }",
+        "void lark_esp_hal_net_send_sensors(uint32_t s) { (void)s; }",
+        "int32_t lark_esp_hal_net_select_and_recv(uint32_t s, int64_t ms) { (void)s;(void)ms; return -1; }",
+        "int main(void) {",
+        "    assert(lark_fw_blood_version() >= 0x00002400u);",
+        "    uint16_t fb[FRAME_PIXELS];",
+        "    gfx_offline(fb);",
+        "    assert(fb[0] == 0xc518u);",
+        "    touch_gesture_t tg = { 0 };",
+        "    assert(touch_gesture_update(&tg, true, 10, 20).kind == TOUCH_PRESS);",
+        "    assert(touch_gesture_update(&tg, false, 0, 0).kind == TOUCH_NONE);",
+        "    touch_event_t tap = touch_gesture_update(&tg, false, 0, 0);",
+        "    assert(tap.kind == TOUCH_TAP && tap.x == 10 && tap.y == 20);",
+        "    uint8_t hdr[LARK_PROTO_HDR_SIZE];",
+        "    lark_pack_hdr(hdr, LARK_MSG_PING, 7, 4);",
+        "    lark_hdr_t out;",
+        "    assert(lark_unpack_hdr(hdr, &out) && out.type == LARK_MSG_PING && out.seq == 7 && out.length == 4);",
+        "    net_backoff_t b; net_backoff_init(&b); net_backoff_failed(&b);",
+        "    assert(net_backoff_delay_ms(&b) == 2000);",
+        "    return 0;",
+        "}",
+    ]
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// Checks, unit/PBT-tests, and C-ABI-verifies `firmware/blood_fw` against host `liblark_fw_host.a`.
+pub fn run_check_fw(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let .Some(blood_bin) = resolve_blood_bin() else {
+        if (std.sys.Env.var("LARK_REQUIRE_BLOOD") ?? "0") == "1" {
+            fail CliError.Config { msg: "blood is required for firmware Blood checks (LARK_REQUIRE_BLOOD=1)" }
+        }
+        return "SKIP blood firmware checks (install blood to enable)\n"
+    }
+    let stage_ws = std.path.join(resolve_cache_home(), "lark-check-fw-ws")
+    let ui_crate = std.path.join(std.path.join(std.path.join(repo, "blood"), "crates"), "lark_ui")
+    let fw_crate = std.path.join(std.path.join(repo, "firmware"), "blood_fw")
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(stage_ws, "lark_ui"))?
+        std.sys.Fs.make_dir_all(std.path.join(stage_ws, "lark_fw"))?
+        let ws_src = "Workspace {\n    members: [\"lark_ui\", \"lark_fw\"]\n}\n"
+        std.sys.Fs.write_atomic(std.path.join(stage_ws, "workspace.blood"), std.bytes.of_str(ws_src).view_of())?
+        let _ = std.sys.Fs.copy_file(
+            std.path.join(ui_crate, "package.blood"),
+            std.path.join(std.path.join(stage_ws, "lark_ui"), "package.blood"),
+        )?
+        let _ = std.sys.Fs.copy_file(
+            std.path.join(fw_crate, "package.blood"),
+            std.path.join(std.path.join(stage_ws, "lark_fw"), "package.blood"),
+        )?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to stage firmware check workspace: ${kind.message()}" },
+    }
+    sync_blood_src_dir(std.path.join(ui_crate, "src"), std.path.join(std.path.join(stage_ws, "lark_ui"), "src"))?
+    sync_blood_src_dir(std.path.join(fw_crate, "src"), std.path.join(std.path.join(stage_ws, "lark_fw"), "src"))?
+
+    let lib_out = std.path.join(stage_ws, "liblark_fw_host.a")
+    let hdr_out = std.path.join(stage_ws, "lark_fw_blood.h")
+    run_process_env(blood_bin, ["check"], stage_ws, [], ["CC"])?
+    run_process_env(blood_bin, ["test", "--release", "lark_fw/"], stage_ws, [], ["CC"])?
+    run_process_env(
+        blood_bin,
+        ["build", "lark_fw", "--emit", "staticlib", "--emit-header", hdr_out, "-o", lib_out.clone()],
+        stage_ws,
+        [],
+        ["CC"],
+    )?
+
+    let .Some(cc) = resolve_c_compiler() else {
+        fail CliError.Config { msg: "no C compiler found for firmware C ABI smoke verification" }
+    }
+    let smoke_c = std.path.join(stage_ws, "c_abi_smoke.c")
+    let smoke_bin = std.path.join(stage_ws, "c_abi_smoke")
+    try {
+        std.sys.Fs.write_atomic(smoke_c, std.bytes.of_str(c_abi_smoke_source()).view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to write C ABI smoke test: ${kind.message()}" },
+    }
+    let fw_main = std.path.join(std.path.join(repo, "firmware"), "main")
+    run_process_env(
+        cc,
+        [
+            "-std=c11", "-Wall", "-Wextra", "-Werror",
+            "-I", stage_ws.clone(), "-I", fw_main.clone(),
+            smoke_c,
+            std.path.join(fw_main, "frame.c"),
+            std.path.join(fw_main, "gfx.c"),
+            std.path.join(fw_main, "touch_gesture.c"),
+            lib_out,
+            "-lpthread", "-ldl", "-lm",
+            "-o", smoke_bin.clone(),
+        ],
+        repo,
+        [],
+        [],
+    )?
+    run_process_env(smoke_bin, [], repo, [], [])?
+    "PASS blood firmware unit/PBT/task-loop tests + C ABI smoke verification\n"
+}
+
+/// Runs Blood workspace `load`, `check`, `lint`, full `test`, and native `larkd`/`lark` builds.
+pub fn run_check_blood(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let .Some(blood_bin) = resolve_blood_bin() else {
+        if (std.sys.Env.var("LARK_REQUIRE_BLOOD") ?? "0") == "1" {
+            fail CliError.Config { msg: "blood is required for Blood host checks (LARK_REQUIRE_BLOOD=1)" }
+        }
+        return "SKIP blood checks (install blood to enable)\n"
+    }
+    let blood_dir = std.path.join(repo, "blood")
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(blood_dir, "bin"))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to create blood/bin: ${kind.message()}" },
+    }
+    run_process_env(blood_bin, ["load", "."], blood_dir, [], ["CC"])?
+    run_process_env(blood_bin, ["check"], blood_dir, [], ["CC"])?
+    run_process_env(blood_bin, ["lint", "crates/"], blood_dir, [], ["CC"])?
+    run_process_env(
+        blood_bin,
+        [
+            "test", "--release",
+            "crates/lark_proto/",
+            "crates/lark_dsp/",
+            "crates/lark_pixel/",
+            "crates/lark_ui/",
+            "crates/lark_db/",
+            "crates/lark_onnx/",
+            "crates/lark_server/src/edge/",
+            "crates/lark_server/src/llm/",
+            "crates/lark_server/src/core/",
+            "crates/lark_server/src/http/",
+            "crates/lark_cli/",
+        ],
+        blood_dir,
+        [],
+        ["CC"],
+    )?
+    run_process_env(blood_bin, ["test", "--dev", "crates/lark_server/src/daemon/"], blood_dir, [], ["CC"])?
+    run_process_env(blood_bin, ["build", "--opt", "3", "--lto", "thin", "lark_daemon.main", "-o", "bin/larkd"], blood_dir, [], ["CC"])?
+    run_process_env(blood_bin, ["build", "lark_cli.main", "-o", "bin/lark"], blood_dir, [], ["CC"])?
+    "PASS blood workspace check, lint, tests, and native builds\n"
+}
+
+priv fn resolve_fast_base(repo: str, explicit_ref: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !explicit_ref.is_empty() {
+        return explicit_ref.clone()
+    }
+    if std.sys.Env.var("LARK_FAST_BASE") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { return t }
+    }
+    if capture_git(repo, ["rev-parse", "--git-dir"]) is .Some(git_dir) {
+        let gpath = if git_dir.starts_with("/") {
+            std.path.join(git_dir, "lark-check-green")
+        } else {
+            std.path.join(std.path.join(repo, git_dir), "lark-check-green")
+        }
+        let sha = ((try std.sys.Fs.read_text(gpath)).ok() ?? "").trim()
+        if sha.len() == 40u64 && capture_git(repo, ["merge-base", "--is-ancestor", sha.clone(), "HEAD"]) is .Some(_) {
+            return sha
+        }
+    }
+    "origin/main"
+}
+
+priv fn record_green_commit(repo: str) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(git_dir) = capture_git(repo, ["rev-parse", "--git-dir"]) else { return }
+    let .Some(head) = capture_git(repo, ["rev-parse", "HEAD"]) else { return }
+    if head.len() != 40u64 { return }
+    let gpath = if git_dir.starts_with("/") {
+        std.path.join(git_dir, "lark-check-green")
+    } else {
+        std.path.join(std.path.join(repo, git_dir), "lark-check-green")
+    }
+    let _ = (try std.sys.Fs.write_atomic(gpath, std.bytes.of_str("${head}\n").view_of())).ok()
+}
+
+/// Runs the native Blood verification gate (`lark check`) or diff-scoped inner loop (`lark check --fast [ref]`).
+pub fn run_check(
+    scope: CheckScope,
+    fast_ref: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { CliError } {
+    let repo = resolve_repo_dir()?
+    let total_t0 = std.sys.Clock.now()
+
+    if scope is CheckScope.ShellOnly {
+        return run_check_shell(repo)?
+    }
+    if scope is CheckScope.BloodOnly {
+        return run_check_blood(repo)?
+    }
+    if scope is CheckScope.BloodLintOnly {
+        let .Some(blood_bin) = resolve_blood_bin() else {
+            return "SKIP blood_check (blood not installed)\n"
+        }
+        let blood_dir = std.path.join(repo, "blood")
+        run_process_env(blood_bin, ["load", "."], blood_dir, [], ["CC"])?
+        run_process_env(blood_bin, ["check"], blood_dir, [], ["CC"])?
+        run_process_env(blood_bin, ["lint", "crates/"], blood_dir, [], ["CC"])?
+        return "PASS blood load, check, and lint\n"
+    }
+    if scope is CheckScope.ProtoOnly {
+        let .Some(blood_bin) = resolve_blood_bin() else {
+            return "SKIP proto (blood not installed)\n"
+        }
+        let blood_dir = std.path.join(repo, "blood")
+        run_process_env(blood_bin, ["test", "--release", "crates/lark_proto/"], blood_dir, [], ["CC"])?
+        return "PASS lark_proto tests\n"
+    }
+    if scope is CheckScope.FwOnly {
+        return run_check_fw(repo)?
+    }
+    if scope is CheckScope.RepoOnly {
+        return run_repo_checks(repo, RepoCheckMode.All)?
+    }
+    if scope is CheckScope.DiagramsOnly {
+        let count = check_svg_diagrams(std.path.join(repo, "docs/diagrams"))?
+        return "PASS diagrams ($count SVGs)\n"
+    }
+
+    let do_shell = true
+    let do_blood = true
+    let do_fw = true
+    let do_repo = true
+    let do_diagrams = true
+    let is_fast = scope is CheckScope.Fast
+
+    if is_fast {
+        let base = resolve_fast_base(repo, fast_ref)
+        let .Some(merge) = capture_git(repo, ["merge-base", base.clone(), "HEAD"]) else {
+            fail CliError.Usage { msg: "fast: cannot find a merge base for $base" }
+        }
+        let changed: Vec<str> = []
+        if capture_git(repo, ["diff", "--name-only", merge.clone(), "--", "."]) is .Some(diff_out) {
+            for line in diff_out.lines() {
+                let l = line.trim()
+                if !l.is_empty() && !changed.contains(l) { changed.push(l) }
+            }
+        }
+        if capture_git(repo, ["ls-files", "--others", "--exclude-standard"]) is .Some(untracked) {
+            for line in untracked.lines() {
+                let l = line.trim()
+                if !l.is_empty() && !changed.contains(l) { changed.push(l) }
+            }
+        }
+        let short_m = if merge.len() >= 12u64 {
+            let v: view str = merge[0u64..12u64]
+            v.to_owned()
+        } else {
+            merge.clone()
+        }
+        write_progress("fast: ${changed.len()} changed file(s) since $base ($short_m)\n")?
+        if changed.is_empty() {
+            return "fast: nothing changed; run `lark check` before any push\n"
+        }
+        do_shell = false
+        do_blood = false
+        do_fw = false
+        do_repo = false
+        do_diagrams = false
+        for i in 0u64..changed.len() {
+            let f = changed[i]
+            if f.starts_with("blood/") {
+                do_blood = true
+                do_repo = true
+            } else if f.starts_with("firmware/") {
+                do_fw = true
+                do_repo = true
+            } else if f.starts_with("scripts/") {
+                if f.ends_with(".sh") || f == "scripts/lark" {
+                    do_shell = true
+                }
+                do_repo = true
+            } else if f.starts_with("agents/") || f.starts_with(".github/") {
+                do_repo = true
+            } else if f.starts_with("docs/diagrams/") {
+                do_diagrams = true
+            }
+        }
+    }
+
+    let summary = "check:"
+    if do_shell {
+        let t0 = std.sys.Clock.now()
+        let msg = run_check_shell(repo)?
+        write_progress(msg)?
+        summary.push(" shell ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
+    }
+    if do_blood {
+        let t0 = std.sys.Clock.now()
+        let msg = run_check_blood(repo)?
+        write_progress(msg)?
+        summary.push(" blood ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
+    }
+    if do_fw {
+        let t0 = std.sys.Clock.now()
+        let msg = run_check_fw(repo)?
+        write_progress(msg)?
+        summary.push(" fw ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
+    }
+    if do_repo {
+        let t0 = std.sys.Clock.now()
+        let mode = if is_fast { RepoCheckMode.ShimsOnly } else { RepoCheckMode.All }
+        let msg = run_repo_checks(repo, mode)?
+        write_progress(msg)?
+        summary.push(" repo ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
+    }
+    if do_diagrams {
+        let t0 = std.sys.Clock.now()
+        let count = check_svg_diagrams(std.path.join(repo, "docs/diagrams"))?
+        write_progress("PASS diagrams ($count SVGs)\n")?
+        summary.push(" diagrams ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
+    }
+    if !is_fast {
+        record_green_commit(repo)
+    }
+    summary.push(" total ${fmt_tenths_s(std.sys.Clock.now() - total_t0)}\n")
+    summary
+}

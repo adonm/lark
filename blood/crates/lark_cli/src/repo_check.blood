@@ -112,9 +112,9 @@ priv fn walk_files_rec(base_dir: str, rel_prefix: str, mut out: Vec<str>) needs 
     }
 }
 
-/// Checks shim/deferral policy across `scripts`, `firmware/main`, `firmware/tests`, `agents`, `.github`.
+/// Checks shim/deferral policy across `scripts`, `firmware/main`, `agents`, `.github`.
 pub fn check_repo_shims(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
-    let roots: [str; 5] = ["scripts", "firmware/main", "firmware/tests", "agents", ".github"]
+    let roots: [str; 4] = ["scripts", "firmware/main", "agents", ".github"]
     let files: Vec<str> = []
     for r in roots {
         let full = std.path.join(repo_dir, r)
@@ -141,10 +141,7 @@ pub fn check_repo_shims(repo_dir: str) -> str needs { std.sys.Fs } fails { CliEr
         for line in text.lines() {
             line_no += 1u64
             if check_shim && line_matches_shim_marker(line) {
-                let allowed = rel == "scripts/uvx.sh" && std.text.lower(line).contains("shim")
-                if !allowed {
-                    hits.push("${rel}:${line_no}:${line}")
-                }
+                hits.push("${rel}:${line_no}:${line}")
             }
             if check_suppress && line.contains("|| true") {
                 suppressed.push("${rel}:${line_no}:${line}")

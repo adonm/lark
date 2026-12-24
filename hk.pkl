@@ -21,7 +21,6 @@ local assetExcludes = List(
   "**/*.svg",
   "blood/package.lock",
   "firmware/**/dependencies.lock",
-  "firmware/tests/testdata/proto_fixtures.h",
   "firmware/main/proto.h",
   "docs/protocol.md",
 )
@@ -53,29 +52,29 @@ steps {
       "agents/*.md",
       ".github/**/*",
     )
-    check = "bash -c 'source scripts/lib/phases.sh && phase_shims'"
+    check = "./scripts/lark check-repo --shims-only ."
   }
   ["diagrams"] {
     depends = List("blood_check")
-    glob = List("docs/diagrams/*.svg", "scripts/lib/phases.sh")
-    check = "bash -c 'source scripts/lib/phases.sh && phase_diagrams'"
+    glob = List("docs/diagrams/*.svg")
+    check = "./scripts/lark check --diagrams"
   }
-  ["c_host"] {
-    glob = List("firmware/main/*.c", "firmware/main/*.h", "firmware/tests/*.c", "firmware/tests/*.h", "scripts/lib/phases.sh")
-    check = "bash -c 'source scripts/lib/phases.sh && phase_c_host'"
+  ["fw_blood"] {
+    depends = List("blood_check")
+    glob = List("firmware/main/*.c", "firmware/main/*.h", "firmware/blood_fw/**/*.blood", "blood/crates/lark_ui/**/*.blood")
+    check = "./scripts/lark check --fw"
   }
   ["proto"] {
     depends = List("blood_check")
     glob = List(
       "blood/crates/lark_proto/**/*.blood",
       "firmware/main/proto.h",
-      "firmware/tests/testdata/proto_fixtures.h",
     )
-    check = "bash -c 'source scripts/lib/phases.sh && blood_bin=$(resolve_blood) && (cd blood && unset CC && \"$blood_bin\" test --release crates/lark_proto/)'"
+    check = "./scripts/lark check --proto"
   }
   ["blood_check"] {
-    glob = List("blood/workspace.blood", "blood/blood-lint.json", "blood/crates/**/package.blood", "blood/crates/**/*.blood", "firmware/blood_fw/**/*.blood")
-    check = "bash -c 'source scripts/lib/phases.sh && if blood_bin=$(resolve_blood); then cd blood && unset CC && \"$blood_bin\" load . && \"$blood_bin\" check && \"$blood_bin\" lint crates/; else echo \"SKIP blood_check (blood not installed)\"; fi'"
+    glob = List("blood/workspace.blood", "blood/blood-lint.json", "blood/crates/**/package.blood", "blood/crates/**/*.blood")
+    check = "./scripts/lark check --blood-lint"
   }
 }
 

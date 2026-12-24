@@ -491,6 +491,14 @@ test "parse_proc_net_tcp_peers, select_usb_serial_port, and fw/ota push CLI pars
     assert c4 == .Some(CliCommand.FwBuild { force: true })
     let c5 = (try parse_cli_args(["fw", "flash", "/dev/ttyACM0"])).ok()
     assert c5 == .Some(CliCommand.FwFlash { port: .Some("/dev/ttyACM0") })
+    let c6 = (try parse_cli_args(["fw", "monitor"])).ok()
+    assert c6 == .Some(CliCommand.FwMonitor { port: .None })
+    let c7 = (try parse_cli_args(["check"])).ok()
+    assert c7 == .Some(CliCommand.Check { scope: CheckScope.Full, fast_ref: "" })
+    let c8 = (try parse_cli_args(["check", "--fast", "HEAD~1"])).ok()
+    assert c8 == .Some(CliCommand.Check { scope: CheckScope.Fast, fast_ref: "HEAD~1" })
+    let c9 = (try parse_cli_args(["check", "--fw"])).ok()
+    assert c9 == .Some(CliCommand.Check { scope: CheckScope.FwOnly, fast_ref: "" })
 }
 
 // ---- Loopback mock HTTP server integration test ---------------------------

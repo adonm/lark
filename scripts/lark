@@ -11,12 +11,19 @@ if [[ ! -x $cli_bin && -x "$data_home/lark/bin/lark" ]]; then
     cli_bin="$data_home/lark/bin/lark"
 fi
 if [[ ! -x $cli_bin ]]; then
-    # shellcheck source=scripts/lib/phases.sh
-    source "$repo/scripts/lib/phases.sh"
-    blood_bin=$(resolve_blood) || {
+    blood_bin=""
+    if [[ -n ${LARK_BLOOD_BIN:-} && -x $LARK_BLOOD_BIN ]]; then
+        blood_bin=$LARK_BLOOD_BIN
+    elif blood_bin=$(command -v blood 2>/dev/null) && [[ -x $blood_bin ]]; then
+        :
+    elif [[ -x "$HOME/.blood/bin/blood" ]]; then
+        blood_bin="$HOME/.blood/bin/blood"
+    elif [[ -x "$HOME/.local/blood/blood" ]]; then
+        blood_bin="$HOME/.local/blood/blood"
+    else
         printf 'lark: Blood CLI binary not built and blood not found on PATH.\n' >&2
         exit 1
-    }
+    fi
     mkdir -p -- "$repo/blood/bin"
     (cd "$repo/blood" && unset CC && "$blood_bin" build lark_cli.main -o "$cli_bin")
 fi

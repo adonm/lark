@@ -37,6 +37,8 @@ pub enum CliCommand {
     FwBlood,
     FwBuild { force: bool },
     FwFlash { port: Option<str> },
+    FwMonitor { port: Option<str> },
+    Check { scope: CheckScope, fast_ref: str },
     HostEnv { path: str },
     HostUnits { repo: str, data_home: str, larkd_bin: str, units_dir: str, env_file: str },
     Setup { models_only: bool },
@@ -380,7 +382,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
         fail CliError.Usage { msg: usage }
     }
     if cmd == "fw" || cmd == "firmware" {
-        let usage: str = "Usage: lark fw blood | lark fw build [--force] | lark fw flash [serial-device]"
+        let usage: str = "Usage: lark fw blood | lark fw build [--force] | lark fw flash [serial-device] | lark fw monitor [serial-device]"
         if args.len() < 2 {
             fail CliError.Usage { msg: usage }
         }
@@ -409,6 +411,40 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
                 return CliCommand.FwFlash { port: .Some(args[2].clone()) }
             }
             fail CliError.Usage { msg: usage }
+        }
+        if sub == "monitor" {
+            if args.len() == 2 {
+                return CliCommand.FwMonitor { port: .None }
+            }
+            if args.len() == 3 && !args[2].starts_with("-") {
+                return CliCommand.FwMonitor { port: .Some(args[2].clone()) }
+            }
+            fail CliError.Usage { msg: usage }
+        }
+        fail CliError.Usage { msg: usage }
+    }
+    if cmd == "check" {
+        let usage: str = "Usage: lark check [--fast [ref] | --shell | --blood | --fw | --repo | --diagrams]"
+        if args.len() == 1 {
+            return CliCommand.Check { scope: CheckScope.Full, fast_ref: "" }
+        }
+        if args[1] == "--fast" {
+            if args.len() == 2 {
+                return CliCommand.Check { scope: CheckScope.Fast, fast_ref: "" }
+            }
+            if args.len() == 3 && !args[2].starts_with("-") {
+                return CliCommand.Check { scope: CheckScope.Fast, fast_ref: args[2].clone() }
+            }
+            fail CliError.Usage { msg: usage }
+        }
+        if args.len() == 2 {
+            if args[1] == "--shell" { return CliCommand.Check { scope: CheckScope.ShellOnly, fast_ref: "" } }
+            if args[1] == "--blood" { return CliCommand.Check { scope: CheckScope.BloodOnly, fast_ref: "" } }
+            if args[1] == "--blood-lint" { return CliCommand.Check { scope: CheckScope.BloodLintOnly, fast_ref: "" } }
+            if args[1] == "--proto" { return CliCommand.Check { scope: CheckScope.ProtoOnly, fast_ref: "" } }
+            if args[1] == "--fw" { return CliCommand.Check { scope: CheckScope.FwOnly, fast_ref: "" } }
+            if args[1] == "--repo" { return CliCommand.Check { scope: CheckScope.RepoOnly, fast_ref: "" } }
+            if args[1] == "--diagrams" { return CliCommand.Check { scope: CheckScope.DiagramsOnly, fast_ref: "" } }
         }
         fail CliError.Usage { msg: usage }
     }
@@ -497,7 +533,8 @@ pub fn help_text() -> str {
       lark ota inspect <firmware.bin>                   Read ESP-IDF firmware version header
       lark ota verify <host> <board> <slot> <ver>       Verify device OTA partition confirmation
       lark ota push [--bin <fw.bin>] [--all | <ip...>]  Upload & verify firmware OTA across VoCat fleet
-      lark fw <blood|build [--force]|flash [port]>      Build Xtensa Blood firmware, ESP-IDF image, or USB-flash
+      lark fw <blood|build [--force]|flash|monitor>     Build Xtensa Blood firmware, ESP-IDF image, USB-flash, or monitor
+      lark check [--fast [ref]|--shell|--blood|--fw]    Run pure-Blood verification gate or diff-scoped inner loop
       lark host env <env-file>                          Create or update lark.env atomically
       lark host units <repo> <data> <bin> <units> <env> Render systemd user unit (lark.service)
       lark setup [--models-only]                        Download verified models/binaries, build, install & restart lark.service
@@ -820,6 +857,14 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
         },
         CliCommand.FwFlash { port } => {
             let out = run_fw_flash(port)?
+            write_stdout(out)?
+        },
+        CliCommand.FwMonitor { port } => {
+            let out = run_fw_monitor(port)?
+            if !out.is_empty() { write_stdout(out)? }
+        },
+        CliCommand.Check { scope, fast_ref } => {
+            let out = run_check(scope, fast_ref)?
             write_stdout(out)?
         },
         CliCommand.HostEnv { path } => {
