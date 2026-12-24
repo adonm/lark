@@ -1,11 +1,11 @@
-/// Loopback TCP v2 server, mock Hex STT / Phonon TTS HTTP, playback pacing,
+/// Loopback TCP v2 server, pure-Blood STT/TTS backend wiring, playback pacing,
 /// StreamId monotonicity, and voice capture tests for `lark_edge`.
 namespace lark_edge
 
 // ---- Test helpers (named fns so `fork` bodies stay closure-free) -----------
 
 priv fn run_edge_runner_box(move box: Shared<Mutex<Option<EdgeRunner>>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     defer Shared.release_mutex_with(move box) { move opt =>
         if move opt is .Some(r) { EdgeRunner.close(move r) }
     }
@@ -15,44 +15,10 @@ priv fn run_edge_runner_box(move box: Shared<Mutex<Option<EdgeRunner>>>)
     }
 }
 
-priv fn serve_mock_hex_http_box(move box: Shared<Mutex<Option<std.os.Fd>>>) needs { std.sys.Net } {
-    serve_mock_hex_n_http_box(move box, 2u64)
-}
-
-priv fn serve_mock_hex_n_http_box(move box: Shared<Mutex<Option<std.os.Fd>>>, count: u64) needs { std.sys.Net } {
-    defer Shared.release_mutex_with(move box) { move opt =>
-        if move opt is .Some(fd) { std.sys.Net.close_quiet(move fd) }
-    }
-    let taken = Shared.with_mutex(box) { mut opt => std.mem.replace(mut opt, .None) }
-    if move taken is .Some(listener) {
-        serve_mock_hex_http_count(move listener, count)
-    }
-}
-
-priv struct MockPhononState {
-    pub listener: Option<std.os.Fd>
-    pub pcm: Vec<u8>
-}
-
 priv fn cancel_after_delay(move cs: std.tasks.CancelSource, delay_ms: i64) needs { std.sys.Clock } {
     defer std.tasks.CancelSource.close(move cs)
     std.sys.Clock.sleep(std.time.millis(delay_ms))
     cs.cancel()
-}
-
-priv fn serve_mock_phonon_http_box(move box: Shared<Mutex<MockPhononState>>) needs { std.sys.Net } {
-    defer Shared.release_mutex_with(move box) { move st =>
-        let MockPhononState { listener, .. } = st
-        if move listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
-    }
-    let (fd_opt, pcm) = Shared.with_mutex(box) { mut st =>
-        let fd = std.mem.replace(mut st.listener, .None)
-        let data = std.mem.take(mut st.pcm)
-        (move fd, move data)
-    }
-    if move fd_opt is .Some(listener) {
-        serve_mock_phonon_http(move listener, move pcm)
-    }
 }
 
 priv fn make_sine_pcm16(sample_rate: u32, duration_ms: u64, freq_hz: f64, amp: f64) -> Vec<u8> {
@@ -115,159 +81,10 @@ priv fn send_board_envelope(fd: view std.os.Fd, msg_type: u8, seq: u16, payload:
     }
 }
 
-// ---- Minimal loopback HTTP/1.1 mock servers for Hex STT & Phonon TTS -------
-
-priv fn find_header_end(buf: [u8]) -> Option<u64> {
-    if buf.len() < 4 {
-        return .None
-    }
-    for i in 0..buf.len() - 3 {
-        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
-            return .Some(i + 4)
-        }
-    }
-    .None
-}
-
-priv fn parse_content_length(headers_str: str) -> u64 {
-    for line in headers_str.lines() {
-        let trimmed = line.trim()
-        let lower = ascii_lower_str(trimmed)
-        if lower.starts_with("content-length:") {
-            let val_view: view str = trimmed[15..]
-            let val = val_view.trim()
-            return (try std.num.parse_u64(val)).ok() ?? 0
-        }
-    }
-    0
-}
-
-priv fn read_http_request(fd: view std.os.Fd) -> (str, str, Vec<u8>) needs { std.sys.Net } fails { EdgeError } {
-    let buf = std.bytes.Bytes.with_capacity(4096)
-    let hdr_end: u64 = 0
-    loop {
-        if find_header_end(buf.view_of()) is .Some(end_idx) {
-            hdr_end = end_idx
-            break
-        }
-        let n = try { std.sys.Net.recv_upto(fd, mut buf, 4096)? } catch {
-            std.sys.IoError { kind, .. } => fail .Io { msg: "mock http recv: ${kind.message()}" }
-        }
-        if n == 0 {
-            fail .Io { msg: "mock http EOF in headers" }
-        }
-    }
-    let hdr_str = std.text.from_utf8_lossy(buf.view_range(0, hdr_end))
-    let content_len = parse_content_length(hdr_str)
-    let total_need = hdr_end + content_len
-    while buf.len() < total_need {
-        let n = try { std.sys.Net.recv_upto(fd, mut buf, 8192)? } catch {
-            std.sys.IoError { kind, .. } => fail .Io { msg: "mock http body recv: ${kind.message()}" }
-        }
-        if n == 0 {
-            break
-        }
-    }
-    let lines = hdr_str.lines()
-    let req_line = if lines.is_empty() { "" } else { lines[0].trim() }
-    let body_out = std.bytes.Bytes.with_capacity(content_len)
-    if buf.len() > hdr_end {
-        let take = if buf.len() - hdr_end > content_len { content_len } else { buf.len() - hdr_end }
-        body_out.push_bytes(buf.view_range(hdr_end, hdr_end + take))
-    }
-    (req_line, hdr_str, std.bytes.Bytes.into_vec(move body_out))
-}
-
-priv fn serve_mock_hex_http_count(move listener: std.os.Fd, count: u64) needs { std.sys.Net } {
-    defer std.sys.Net.close_quiet(move listener)
-    for _ in 0u64..count {
-        let acc = try std.sys.Net.accept(listener)
-        let .Ok(fd) = move acc else { break }
-        let req_res = try read_http_request(fd)
-        match move req_res {
-            .Ok((req_line, hdrs, body)) => {
-                let auth_ok = hdrs.contains("Bearer hex-tok-99")
-                if !auth_ok {
-                    let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    let _ = try std.sys.Net.send(fd, resp)
-                } else if req_line.starts_with("POST /v2/models/prepare") {
-                    let sse = "data: {\"type\":\"loading\"}\n\ndata: {\"type\":\"ok\"}\n\n"
-                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${sse.len()}\r\nConnection: close\r\n\r\n$sse"
-                    let _ = try std.sys.Net.send(fd, resp)
-                } else if req_line.starts_with("POST /v2/transcribe") {
-                    let has_riff = body.len() >= 44
-                        && body[0] == 'R' && body[1] == 'I' && body[2] == 'F' && body[3] == 'F'
-                        && body[8] == 'W' && body[9] == 'A' && body[10] == 'V' && body[11] == 'E'
-                    if !has_riff {
-                        let err = "bad wav"
-                        let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: ${err.len()}\r\nConnection: close\r\n\r\n$err"
-                        let _ = try std.sys.Net.send(fd, resp)
-                    } else {
-                        let json = "{\"transcript\":\"  hello from lark  \",\"durationMs\":42}"
-                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${json.len()}\r\nConnection: close\r\n\r\n$json"
-                        let _ = try std.sys.Net.send(fd, resp)
-                    }
-                } else {
-                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    let _ = try std.sys.Net.send(fd, resp)
-                }
-            }
-            .Err(_) => {}
-        }
-        std.sys.Net.close_quiet(move fd)
-    }
-}
-
-priv fn serve_mock_phonon_http(move listener: std.os.Fd, move raw_24k_pcm: Vec<u8>) needs { std.sys.Net } {
-    defer std.sys.Net.close_quiet(move listener)
-    // Handle 2 requests: GET /health and POST /v1/audio/speech (chunked streaming PCM).
-    for _ in 0u64..2 {
-        let acc = try std.sys.Net.accept(listener)
-        let .Ok(fd) = move acc else { break }
-        let req_res = try read_http_request(fd)
-        match move req_res {
-            .Ok((req_line, _hdrs, body)) => {
-                if req_line.starts_with("GET /health") {
-                    let ok = "{\"status\":\"ok\"}"
-                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${ok.len()}\r\nConnection: close\r\n\r\n$ok"
-                    let _ = try std.sys.Net.send(fd, resp)
-                } else if req_line.starts_with("POST /v1/audio/speech") {
-                    let body_str = std.text.from_utf8_lossy(body.view_of())
-                    if !body_str.contains("\"response_format\":\"pcm\"") {
-                        let err = "expected pcm"
-                        let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: ${err.len()}\r\nConnection: close\r\n\r\n$err"
-                        let _ = try std.sys.Net.send(fd, resp)
-                    } else {
-                        // Stream raw 24 kHz PCM in 3 unequal pieces (including an odd byte split!).
-                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: ${raw_24k_pcm.len()}\r\nConnection: close\r\n\r\n"
-                        let _ = try std.sys.Net.send(fd, hdr)
-                        let p1: u64 = 1001
-                        let p2: u64 = 2500
-                        let n = raw_24k_pcm.len()
-                        let v = raw_24k_pcm.view_of()
-                        if n > p2 {
-                            let _ = try std.sys.Net.send(fd, v[0..p1])
-                            let _ = try std.sys.Net.send(fd, v[p1..p2])
-                            let _ = try std.sys.Net.send(fd, v[p2..n])
-                        } else {
-                            let _ = try std.sys.Net.send(fd, v)
-                        }
-                    }
-                } else {
-                    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    let _ = try std.sys.Net.send(fd, resp)
-                }
-            }
-            .Err(_) => {}
-        }
-        std.sys.Net.close_quiet(move fd)
-    }
-}
-
 // ---- Test 1: Loopback TCP v2 server + simulated board client ---------------
 
 test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong" {
-    provide { std.sys.Host, std.tasks.PoolTasks, LoopbackHostLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let cfg = EdgeConfig {
             host: "127.0.0.1",
             port: 0,
@@ -541,107 +358,36 @@ test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong
     }
 }
 
-// ---- Test 2: Loopback mock HTTP for HexSttClient ---------------------------
+// ---- Test 2: In-process STT & TTS backend wiring ---------------------------
 
-test "hex stt client prepare and transcribe over loopback http" {
-    provide { std.sys.Host, std.tasks.PoolTasks, LoopbackHostLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
-        let port = match (try std.sys.Net.local_port(listener)) {
-            .Ok(p) => p
-            .Err(e) => {
-                std.sys.Net.close_quiet(move listener)
-                fail e
-            }
-        }
-        let lbox: Shared<Mutex<Option<std.os.Fd>>> = Shared.new_mutex(.Some(move listener))
-        defer Shared.release_mutex_with(move lbox) { move opt =>
-            if move opt is .Some(fd) { std.sys.Net.close_quiet(move fd) }
-        }
+test "in-process synthetic stt and tts backends enforce silence and speakable guards" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert !has_speakable_text("")
+        assert !has_speakable_text("   ... --- !!  ")
+        assert has_speakable_text("Hello Lark!")
+        assert has_speakable_text("42")
+        assert has_speakable_text("café")
 
-        scope {
-            let mock_srv = fork { serve_mock_hex_http_box(lbox.share()) }
-            defer std.tasks.Task.join_ok(move mock_srv)
+        let edge = Edge.new(EdgeConfig { disable_models: true })
+        defer Edge.release(move edge)
 
-            let ep = HexEndpoint {
-                base_url: "http://127.0.0.1:$port",
-                token: "hex-tok-99",
-                model: DEFAULT_HEX_STT_MODEL,
-                lang: DEFAULT_HEX_STT_LANG,
-            }
-            hex_prepare_url(ep, 15000)?
+        edge.configure_stt(.Synthetic { transcript: "  hello from lark  " })
+        let silence = Vec.zeroed_u8(640)
+        assert edge.transcribe_pcm(silence.view_of())? == ""
 
-            // Silent PCM short-circuits cleanly without hitting the HTTP server.
-            let silence = Vec.zeroed_u8(640)
-            let empty_text = hex_transcribe_url(ep, silence.view_of(), 15000)?
-            assert empty_text == ""
+        let pcm = make_sine_pcm16(lark_dsp.SAMPLE_RATE, 100, 440.0, 2000.0)
+        assert edge.transcribe_pcm(pcm.view_of())? == "hello from lark"
 
-            // Voiced 16 kHz PCM gets normalized, WAV-encoded, POSTed to /v2/transcribe, and decoded.
-            let pcm = make_sine_pcm16(lark_dsp.SAMPLE_RATE, 100, 440.0, 2000.0)
-            let transcript = hex_transcribe_url(ep, pcm.view_of(), 15000)?
-            assert transcript == "hello from lark"
-        }
+        let expected_tts = make_sine_pcm16(lark_dsp.SAMPLE_RATE, 100, 523.25, 12000.0)
+        edge.configure_tts(.Synthetic { pcm16: expected_tts.clone() })
 
-        // Verify NDJSON ready line parser.
-        let ready = parse_hex_ready_line("{\"type\":\"ready\",\"url\":\"http://127.0.0.1:9911/v2/\",\"token\":\"abc123\",\"pid\":42}")?
-        assert ready.url == "http://127.0.0.1:9911/v2"
-        assert ready.token == "abc123"
-        assert (try parse_hex_ready_line("{\"type\":\"error\"}")).is_err()
-    }
-}
+        let cancel_src = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel_src)
+        let empty_tts = edge.synthesize_tts("...", "juniper", cancel_src.token())?
+        assert empty_tts.is_empty()
 
-// ---- Test 3: Loopback mock HTTP streaming for PhononTtsClient --------------
-
-test "phonon tts client streams 24khz pcm resampled cleanly to 16khz" {
-    provide { std.sys.Host, std.tasks.PoolTasks, LoopbackHostLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        // 100 ms @ 24 kHz = 2400 samples = 4800 bytes -> 1600 samples = 3200 bytes @ 16 kHz.
-        let raw_24k = make_sine_pcm16(PHONON_TTS_RATE, 100, 523.25, 12000.0)
-        let expected_16k = lark_dsp.resample_pcm16(raw_24k.view_of(), PHONON_TTS_RATE, lark_dsp.SAMPLE_RATE)
-        assert expected_16k.len() == 3200
-
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
-        let port = match (try std.sys.Net.local_port(listener)) {
-            .Ok(p) => p
-            .Err(e) => {
-                std.sys.Net.close_quiet(move listener)
-                fail e
-            }
-        }
-        let pbox: Shared<Mutex<MockPhononState>> = Shared.new_mutex(MockPhononState {
-            listener: .Some(move listener),
-            pcm: raw_24k.clone(),
-        })
-        defer Shared.release_mutex_with(move pbox) { move st =>
-            let MockPhononState { listener, .. } = st
-            if move listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
-        }
-
-        scope {
-            let mock_srv = fork { serve_mock_phonon_http_box(pbox.share()) }
-            defer std.tasks.Task.join_ok(move mock_srv)
-
-            let base_url = "http://127.0.0.1:$port"
-            assert phonon_probe_ready_url(base_url)
-
-            let cancel_src = std.tasks.CancelSource.new()
-            defer std.tasks.CancelSource.close(move cancel_src)
-            let collected = std.bytes.Bytes.new()
-            let chunk_count: u64 = 0
-            let total = phonon_stream_pcm16_url(
-                PhononEndpoint { base_url, lang: "en" },
-                "Hello Lark!",
-                "juniper",
-                30000,
-                cancel_src.token(),
-            ) { chunk =>
-                collected.push_bytes(chunk)
-                chunk_count += 1
-                true
-            }?
-
-            assert chunk_count >= 1
-            assert total == expected_16k.len()
-            assert collected.view_of().eq(expected_16k.view_of())
-        }
+        let out_tts = edge.synthesize_tts("Hello Lark!", "juniper", cancel_src.token())?
+        assert out_tts.view_of().eq(expected_tts.view_of())
     }
 }
 
@@ -830,31 +576,16 @@ test "pcm16_audio_bars produces 12 bounded bars responding cleanly to loud vs qu
 
 test "default strip height sends single full-screen MSG_FRAME packet and rec-send commits on MSG_REC_END" {
     assert DEFAULT_STRIP_HEIGHT == 0u32
-    provide { std.sys.Host, std.tasks.PoolTasks, LoopbackHostLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        let hex_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
-        let hex_port_res = try std.sys.Net.local_port(hex_listener)
-        let hex_port: u16 = match hex_port_res {
-            .Ok(p) => p
-            .Err(e) => {
-                std.sys.Net.close_quiet(move hex_listener)
-                fail e
-            }
-        }
-        let hex_box: Shared<Mutex<Option<std.os.Fd>>> = Shared.new_mutex(.Some(move hex_listener))
-        defer Shared.release_mutex_with(move hex_box) { move opt =>
-            if move opt is .Some(fd) { std.sys.Net.close_quiet(move fd) }
-        }
-
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let cfg = EdgeConfig {
             host: "127.0.0.1",
             port: 0,
             device_token: "tok-single-pkt",
-            hex_base_url: "http://127.0.0.1:${hex_port}",
-            hex_token: "hex-tok-99",
             disable_models: true,
             max_connections: 4,
         }
         let edge = Edge.new(cfg)
+        edge.configure_stt(.Synthetic { transcript: "hello from lark" })
         defer Edge.release(move edge)
 
         let runner = edge.start()?
@@ -867,8 +598,6 @@ test "default strip height sends single full-screen MSG_FRAME packet and rec-sen
         scope {
             let srv_task = fork { run_edge_runner_box(runner_box.share()) }
             defer std.tasks.Task.join_ok(move srv_task)
-            let hex_task = fork { serve_mock_hex_n_http_box(hex_box.share(), 1u64) }
-            defer std.tasks.Task.join_ok(move hex_task)
             defer edge.close()
 
             let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
@@ -1195,7 +924,7 @@ test "capture follow-up profile: proximity RMS rejection, short-blip discard, se
 }
 
 test "debug audio ring buffer: disabled by default, enforces TTL & byte cap, and serves valid WAV over live capture" {
-    provide { std.sys.Host, std.tasks.PoolTasks, LoopbackHostLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         // 1. Disabled by default.
         let off_edge = Edge.new(EdgeConfig { disable_models: true })
         let off_st = off_edge.debug_audio_status()
@@ -1222,31 +951,16 @@ test "debug audio ring buffer: disabled by default, enforces TTL & byte cap, and
         assert reg.debug_audio_bytes == 16_000_000u64
 
         // 3. Live capture over loopback TCP v2 records clip into ring and exports valid 16 kHz WAV.
-        let hex_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
-        let hex_port_res = try std.sys.Net.local_port(hex_listener)
-        let hex_port: u16 = match hex_port_res {
-            .Ok(p) => p
-            .Err(e) => {
-                std.sys.Net.close_quiet(move hex_listener)
-                fail e
-            }
-        }
-        let hex_box: Shared<Mutex<Option<std.os.Fd>>> = Shared.new_mutex(.Some(move hex_listener))
-        defer Shared.release_mutex_with(move hex_box) { move opt =>
-            if move opt is .Some(fd) { std.sys.Net.close_quiet(move fd) }
-        }
-
         let cfg = EdgeConfig {
             host: "127.0.0.1",
             port: 0,
             device_token: "tok-debug-ring",
-            hex_base_url: "http://127.0.0.1:${hex_port}",
-            hex_token: "hex-tok-99",
             disable_models: true,
             debug_audio_ring: true,
             max_connections: 4,
         }
         let edge = Edge.new(cfg)
+        edge.configure_stt(.Synthetic { transcript: "hello from lark" })
         defer Edge.release(move edge)
 
         let runner = edge.start()?
@@ -1259,8 +973,6 @@ test "debug audio ring buffer: disabled by default, enforces TTL & byte cap, and
         scope {
             let srv_task = fork { run_edge_runner_box(runner_box.share()) }
             defer std.tasks.Task.join_ok(move srv_task)
-            let hex_task = fork { serve_mock_hex_n_http_box(hex_box.share(), 1u64) }
-            defer std.tasks.Task.join_ok(move hex_task)
             defer edge.close()
 
             let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?

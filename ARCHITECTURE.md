@@ -18,13 +18,15 @@ wire protocol **v2**.
   (`lark_dsp`), shared native Braun/TE 360 × 360 round instrument UI engine &
   baked 11 px `Departure Mono` bitmap atlas compiled for both host hit-testing
   and ESP32-S3 Xtensa LX7 rendering (`lark_ui`), pure-Blood WOFF2/TTF +
-  monochrome emoji shaper (`lark_pixel`), pure-Blood `pkg/proto` + `pkg/blas`
-  Silero VAD v6.3 & Smart Turn v3.2 inference (`lark_onnx`, zero C / zero FFI),
+  monochrome emoji shaper (`lark_pixel`), pure-Blood `adonm/blood-onnx`
+  Silero VAD v6.3, Smart Turn v3.2, Parakeet Unified EN 0.6B STT, & Gradium
+  Phonon 31M EN TTS inference (`lark_onnx`, zero C / zero FFI),
   and the isolated `[.Clock, .Fs, .Stdio]` household SQLite WAL database
   (`lark_db`, `pkg/bsqlite` schema v2 with periodic/shutdown WAL checkpointing).
 - **Zero-FFI server binary (`blood/crates/lark_server/src/{edge,llm,core,http,daemon}/`):**
   Single zero-FFI daemon crate (`entry: "lark_daemon.main"`) combining the
-  concurrent TCP `:8766` terminal server (`src/edge/`, Hex STT, Phonon TTS,
+  concurrent TCP `:8766` terminal server (`src/edge/`, in-process Parakeet STT
+  & Phonon TTS,
   bundled `Departure Mono` WOFF2 + monochrome emoji loader, hardware 60 FPS
   ticker/VU overlays, 15-min opt-in RAM debug audio ring), direct SSE LLM &
   `lark_web` client (`src/llm/`, `pkg/http` + `pkg/tls`, Exa MCP primary +
@@ -56,9 +58,9 @@ pushed HTTP OTA with 45 s rollback confirmation.
 | `blood/crates/lark_dsp/` | Zero-cap polyphase Blackman-sinc resampler, adaptive room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog. |
 | `blood/crates/lark_ui/` | Zero-cap shared Braun/TE 360 × 360 round instrument UI engine & baked 11 px `Departure Mono` atlas (`state.blood`, `font_atlas.blood`, `draw.blood`, `render.blood`) compiled for both host hit-testing and native Xtensa LX7 on-device rendering. |
 | `blood/crates/lark_pixel/` | Zero-cap pure-Blood WOFF/TTF/CFF/glyf parser, `fibrin` shaper & analytical rasterizer (`ttf.blood`, `ttf_{glyf,cff,raster}.blood`, `adonm/blood-woff`, `pkg/cache` LRU), monochrome emoji fallback, pure-Blood `UiView` Braun/TE `BoardUiSession`, RGB565-BE software rasterizer, `adonm/blood-qr` QR rendering, `pkg/lz4` frame compression. |
-| `blood/crates/lark_onnx/` | Pure-Blood Silero VAD v6.3, Smart Turn v3.2, and Whisper log-mel wrappers backed by `adonm/blood-onnx` (`pkg/proto` + `pkg/blas` `FastBlas`, zero C / zero FFI). |
+| `blood/crates/lark_onnx/` | Pure-Blood Silero VAD v6.3, Smart Turn v3.2, Parakeet Unified EN 0.6B INT8 STT, and Gradium Phonon 31M EN streaming TTS engines backed by `adonm/blood-onnx` (`pkg/proto` + `pkg/blas`, zero C / zero FFI). |
 | `blood/crates/lark_db/` | Storage-only (`[.Clock, .Fs, .Stdio]`) pure-Blood `pkg/bsqlite` WAL household database v2 (`stations`, `terminals`, `terminal_prefs`, `sessions`, `messages`, versioned `memory`, `timers`, `meta`). |
-| `blood/crates/lark_server/` | Zero-FFI `larkd` server binary (`entry: "lark_daemon.main"`) organized by subsystem namespaces: `src/edge/` (TCP `:8766`, Hex STT, Phonon TTS, fonts, hardware ticker/VU overlays, debug audio ring), `src/llm/` (SSE LLM client, `AuthStore`, `lark_web`, 7 native tools), `src/core/` (router, `pkg/metrics`, fast-paths, weather, timers, board UI FSM, Delta Chat, OpenTunnel), `src/http/` (`BoundServer` `:8765`, `pkg/ratelimit`, pure-Blood `/remote` UI, SSE, OTA), and `src/daemon/` (config, logging, structured lifecycle). |
+| `blood/crates/lark_server/` | Zero-FFI `larkd` server binary (`entry: "lark_daemon.main"`) organized by subsystem namespaces: `src/edge/` (TCP `:8766`, in-process Parakeet STT & Phonon TTS, fonts, hardware ticker/VU overlays, debug audio ring), `src/llm/` (SSE LLM client, `AuthStore`, `lark_web`, 7 native tools), `src/core/` (router, `pkg/metrics`, fast-paths, weather, timers, board UI FSM, Delta Chat, OpenTunnel), `src/http/` (`BoundServer` `:8765`, `pkg/ratelimit`, pure-Blood `/remote` UI, SSE, OTA), and `src/daemon/` (config, logging, structured lifecycle). |
 | `blood/crates/lark_cli/` | `lark` operator CLI (`adonm/blood-qr` terminal QR pairing), interactive `pkg/tui` dashboard (isolates `allow_ffi: true`), native `setup` / `deploy` / `auth login`, `pkg/xml` SVG checker, and `check-repo` policy/hygiene/doc-sync/dep-parity verifier. |
 | `firmware/blood_fw/` | Native Xtensa LX7 Blood firmware crate (`--target xtensa-esp32s3 --emit staticlib`, built via `./scripts/build-fw-blood.sh`): 60 FPS ticker scroll/RGB565 compositor, 100 Hz 12-bar perceptual audio VU DSP/renderer, and bidirectional ESP-IDF HAL `extern service` bridge. |
 | `firmware/main/` | ESP32-S3 board drivers, wire protocol v2 (`proto.h`), TCP transport, media pipeline, display/frame/ticker/VU overlay renderer, push OTA server. |
@@ -80,11 +82,11 @@ natively in Blood.
    voice frame. Commit fires after **400 ms** of gated silence when Smart Turn
    ≥ 0.90 and the transcript is complete; otherwise at the **1.2 s** cap
    (extended to **2.2 s** for hesitant fragments) or **20 s** monologue cap. One
-   quiet speculative Hex STT probe runs after **180 ms** of silence; commit
+   quiet speculative Parakeet STT probe runs after **180 ms** of silence; commit
    reuses it if still in flight. See [docs/endpointing.md](docs/endpointing.md).
 3. **Zero-LLM fast-paths (clock, date, weather, timers, volume, stop, intercom).**
    - 1-tap Home **Call** (or **Menu → 01 Intercom**) picks `All Rooms` or a
-     station/user, records speech, transcribes with Hex STT (~200 ms), and
+     station/user, records speech, transcribes with in-process Parakeet STT (~350 ms), and
      immediately chimes and speaks on target room(s) in each target station's
      effective Phonon TTS voice (~35 ms) — zero LLM call.
    - Voice commands for time, date, local Open-Meteo weather, active timers,
@@ -127,7 +129,7 @@ and **30 s** asleep, with a **75 s** read timeout. See
 
 On disk under `~/.local/share/lark/`:
 - `deltachat/` — single household pure-Blood Delta Chat store (`blood_dc.db`, auto-migrated from legacy `dc.db`) and voice blobs (`Lark`).
-- `stt-models/`, `bin/` — Silero VAD & Smart Turn ONNX models, `larkd`, `lark`, `ptts-openai-server`.
+- `stt-models/`, `bin/` — Silero VAD, Smart Turn, Parakeet Unified EN 0.6B INT8, and Gradium Phonon 31M EN ONNX models + voices (`phonon-voices/`), `larkd`, `lark`.
 
 ## Agent and tools
 

@@ -241,6 +241,7 @@ priv fn serve_one_connection(
 pub linear struct EdgeRunner {
     priv listener: std.os.Fd
     priv reg: Shared<Mutex<ServerRegistry>>
+    priv stt: Shared<Mutex<Option<SttBackend>>>
     priv silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>>
     priv smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>
     priv wakers: Shared<Mutex<WakerTable>>
@@ -251,8 +252,11 @@ pub linear struct EdgeRunner {
 
 /// Consumes `runner` without serving (e.g. if startup aborts before entering `serve`).
 pub fn EdgeRunner.close(move runner: EdgeRunner) needs { std.sys.Net } {
-    let EdgeRunner { listener, reg, silero, smart_turn, wakers, cancels, events, cancel_src } = runner
+    let EdgeRunner { listener, reg, stt, silero, smart_turn, wakers, cancels, events, cancel_src } = runner
     std.sys.Net.close_quiet(move listener)
+    Shared.release_mutex_with(move stt) { move opt =>
+        if move opt is .Some(b) { close_stt_backend(move b) }
+    }
     Shared.release_mutex_with(move silero) { move opt =>
         if move opt is .Some(eng) { lark_onnx.SileroEngine.close(move eng) }
     }
@@ -268,9 +272,12 @@ pub fn EdgeRunner.close(move runner: EdgeRunner) needs { std.sys.Net } {
 
 /// Runs the concurrent TCP v2 terminal server until `Edge.close()` is called.
 pub fn EdgeRunner.serve(move runner: EdgeRunner)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, std.tasks.Tasks } {
-    let EdgeRunner { listener, reg, silero, smart_turn, wakers, cancels, events, cancel_src } = runner
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let EdgeRunner { listener, reg, stt, silero, smart_turn, wakers, cancels, events, cancel_src } = runner
     defer std.sys.Net.close_quiet(move listener)
+    defer Shared.release_mutex_with(move stt) { move opt =>
+        if move opt is .Some(b) { close_stt_backend(move b) }
+    }
     defer Shared.release_mutex_with(move silero) { move opt =>
         if move opt is .Some(eng) { lark_onnx.SileroEngine.close(move eng) }
     }
@@ -343,6 +350,7 @@ pub fn EdgeRunner.serve(move runner: EdgeRunner)
                 capture_worker_shared(
                     shared_job_chan.share(),
                     reg.share(),
+                    stt.share(),
                     smart_turn.share(),
                     wakers.share(),
                     events.share(),

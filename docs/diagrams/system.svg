@@ -94,11 +94,11 @@
   <text x="290" y="340" text-anchor="middle" class="body">VAD + Smart Turn</text>
   <text x="290" y="357" text-anchor="middle" class="tiny">pkg/proto · pkg/blas</text>
   <rect x="372" y="320" width="144" height="48" class="chip"/>
-  <text x="444" y="340" text-anchor="middle" class="body">Hex STT</text>
-  <text x="444" y="357" text-anchor="middle" class="tiny">parakeet_unified_en</text>
+  <text x="444" y="340" text-anchor="middle" class="body">Parakeet STT</text>
+  <text x="444" y="357" text-anchor="middle" class="tiny">blood-onnx INT8</text>
   <rect x="526" y="320" width="144" height="48" class="chip"/>
   <text x="598" y="340" text-anchor="middle" class="body">Phonon TTS</text>
-  <text x="598" y="357" text-anchor="middle" class="tiny">local 24 kHz PCM</text>
+  <text x="598" y="357" text-anchor="middle" class="tiny">blood-onnx 24→16k</text>
   <rect x="680" y="320" width="136" height="48" class="chip"/>
   <text x="748" y="340" text-anchor="middle" class="body">pkg/ui + LZ4</text>
   <text x="748" y="357" text-anchor="middle" class="tiny">Departure Mono WOFF2</text>

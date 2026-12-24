@@ -1,8 +1,9 @@
 Package {
     name: "lark_onnx"
-    caps: [.Fs]
-    test_caps: [.Fs, .Env]
+    caps: [.Fs, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.1.0" }, caps: [] }
+        Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.2.0" }, caps: [.Scheduler] }
+        Dep { name: "proto", source: .Blood, caps: [] }
     ]
 }

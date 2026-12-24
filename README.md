@@ -38,22 +38,23 @@ systemd user session.
 ./scripts/setup-host.sh
 ```
 
-Setup verifies and installs Silero VAD v6.3 and Smart Turn v3.2 FP32 ONNX
-models, compiles native Blood `larkd` (with built-in pure-Blood `blood-mail` /
-`blood-openpgp` Chatmail client and `blood-onnx` inference engine) and `lark`
-binaries, and installs and starts unified `lark.service`.
+Setup verifies and installs Silero VAD v6.3, Smart Turn v3.2, NVIDIA Parakeet
+Unified EN 0.6B (INT8), and Gradium Phonon 31M EN ONNX models (plus all 16
+curated voice profiles), compiles native Blood `larkd` (with built-in
+pure-Blood `blood-mail` / `blood-openpgp` Chatmail client and `blood-onnx`
+inference engine) and `lark` binaries, and installs and starts unified
+`lark.service`.
 
-Speech runs completely locally on the host:
-- **STT:** Hex (`hex service --embedded`, default model `parakeet_unified_en`),
-  installed via `curl -fsSL https://anoma.ly/hex/install-linux.sh | sh` (or set
-  `LARK_HEX_BIN`).
-- **TTS:** Gradium Phonon (`ptts-openai-server`, default `phonon-31m-en` Q8 on
-  CPU, default household voice `edwin` (configurable household-wide via CLI or `/remote`), 16 curated voices), installed into `~/.local/share/lark/bin/ptts-openai-server`
-  (or set `LARK_PHONON_BIN` / `LARK_PHONON_URL`).
+Speech runs completely locally in-process in pure Blood (`blood-onnx`, zero C /
+zero FFI / zero external speech daemons):
+- **STT:** NVIDIA Parakeet Unified EN 0.6B (`parakeet_unified_en`, INT8 RNN-T)
+  via pure-Blood `lark_onnx.ParakeetEngine`.
+- **TTS:** Gradium Phonon 31M EN (`phonon-31m-en`, default household voice
+  `edwin`, configurable household-wide via CLI or `/remote`, 16 curated voices)
+  via pure-Blood `lark_onnx.PhononEngine` streaming 24 kHz → 16 kHz PCM.
 
-Optional overrides: `LARK_HEX_BIN`, `LARK_STT_MODEL` (`parakeet_unified_en`),
-`LARK_STT_LANG` (`en`), `LARK_PHONON_BIN`, `LARK_PHONON_URL`,
-`LARK_PHONON_QUANT` (`q8_0`), `LARK_TTS_MODEL`, `LARK_TTS_LANG` (`en`),
+Optional overrides: `LARK_STT_MODEL` (`parakeet_unified_en`), `LARK_STT_LANG`
+(`en`), `LARK_TTS_MODEL`, `LARK_TTS_LANG` (`en`),
 `LARK_WEATHER_LOCATION` (default `Perth`), `LARK_FONT_REGULAR`,
 `LARK_FONT_BOLD` (defaults to bundled `assets/fonts/DepartureMono-Regular.woff2`;
 set `dogica` for the built-in 8×8 bitmap fallback). `LARK_REPO_DIR` locates

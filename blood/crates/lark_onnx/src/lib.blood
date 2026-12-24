@@ -10,6 +10,28 @@ pub const SILERO_SHA256: str = "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a93
 pub const SMART_TURN_MODEL: str = "smart-turn-v3.2-gpu.onnx"
 pub const SMART_TURN_SHA256: str = "ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be"
 
+pub const PARAKEET_ENCODER_MODEL: str = "parakeet-unified-en-0.6b-encoder.int8.onnx"
+pub const PARAKEET_ENCODER_SHA256: str = "8c430baee5a815b4ceee861f5f51b5b44db5836623ab2bfe9d0386e57b3f25ab"
+
+pub const PARAKEET_DECODER_MODEL: str = "parakeet-unified-en-0.6b-decoder_joint.int8.onnx"
+pub const PARAKEET_DECODER_SHA256: str = "26a9f0ffb682cf2a712ac86e2e11b6da932f9860f70dc996841cba6392010b55"
+
+pub const PARAKEET_TOKENIZER_MODEL: str = "parakeet-unified-en-0.6b-tokenizer.model"
+pub const PARAKEET_TOKENIZER_SHA256: str = "07d4e5a63840a53ab2d4d106d2874768143fb3fbdd47938b3910d2da05bfb0a9"
+
+pub const PHONON_FLOW_LM_MODEL: str = "phonon-31m-en-flow_lm.onnx"
+pub const PHONON_FLOW_LM_SHA256: str = "239cb0b4ead008e6d974b3d86160852e028b1a7869cfa6c8fb6c300a42ea06b5"
+
+pub const PHONON_MIMI_DECODER_MODEL: str = "phonon-31m-en-mimi_decoder.onnx"
+pub const PHONON_MIMI_DECODER_SHA256: str = "768ce9fea949fc3e5d9d27ec11baae6776d208091b3fe6d8961e210e83512abf"
+
+pub const PHONON_TOKENIZER_MODEL: str = "phonon-31m-en-tokenizer.json"
+pub const PHONON_TOKENIZER_SHA256: str = "28161547feed30fa70e9ce6da0b791835db9c9720683d87f17e0327f01687cc5"
+
+pub const PHONON_SAMPLE_RATE: u64 = 24000
+pub const PHONON_SAMPLES_PER_FRAME: u64 = 1920
+pub const PHONON_VOICES_SUBDIR: str = "phonon-voices"
+
 pub const SILERO_WINDOW: u64 = 512
 pub const SILERO_CONTEXT: u64 = 64
 pub const SILERO_INPUT_LEN: u64 = 576

@@ -239,6 +239,32 @@ priv struct TerminalState {
     pub last_sensors: Option<TerminalSensors>
 }
 
+/// In-process STT backend attached to `Edge`.
+pub enum SttBackend {
+    Parakeet { engine: lark_onnx.ParakeetEngine }
+    Synthetic { transcript: str }
+}
+
+priv fn close_stt_backend(move backend: SttBackend) {
+    match move backend {
+        .Parakeet { engine } => lark_onnx.ParakeetEngine.close(move engine)
+        .Synthetic { .. } => ()
+    }
+}
+
+/// In-process TTS backend attached to `Edge`.
+pub enum TtsBackend {
+    Phonon { engine: lark_onnx.PhononEngine }
+    Synthetic { pcm16: Vec<u8> }
+}
+
+priv fn close_tts_backend(move backend: TtsBackend) {
+    match move backend {
+        .Phonon { engine } => lark_onnx.PhononEngine.close(move engine)
+        .Synthetic { .. } => ()
+    }
+}
+
 priv enum CaptureJob {
     QuietProbe {
         terminal_id: str
@@ -250,7 +276,6 @@ priv enum CaptureJob {
         run_smart_turn: bool
         run_stt: bool
         spec_seq: u64
-        stt: HexEndpoint
     }
     FinalTranscribe {
         terminal_id: str
@@ -266,7 +291,6 @@ priv enum CaptureJob {
         turn_seq: u64
         had_speech: bool
         follow_up: bool
-        stt: HexEndpoint
     }
 }
 
@@ -309,12 +333,9 @@ priv struct ServerRegistry {
     pub known_ids: Set<str>
     pub reconnects: Map<str, u64>
     pub terminals: Map<str, TerminalState>
-    pub stt_base_url: str
-    pub stt_token: str
     pub stt_model: str
     pub stt_lang: str
     pub stt_status: ModelStatus
-    pub tts_base_url: str
     pub tts_lang: str
     pub tts_status: ModelStatus
     pub silero_status: ModelStatus
@@ -329,21 +350,7 @@ priv struct ServerRegistry {
 }
 
 priv fn new_server_registry(cfg: EdgeConfig) -> ServerRegistry {
-    let stt_state = if !cfg.hex_base_url.trim().is_empty() {
-        ModelStatus { state: "ready" }
-    } else if cfg.disable_models {
-        ModelStatus { state: "disabled" }
-    } else {
-        ModelStatus { state: "loading" }
-    }
-    let tts_state = if !cfg.phonon_base_url.trim().is_empty() {
-        ModelStatus { state: "ready" }
-    } else if cfg.disable_models {
-        ModelStatus { state: "disabled" }
-    } else {
-        ModelStatus { state: "loading" }
-    }
-    let onnx_state = if cfg.disable_models {
+    let model_state = if cfg.disable_models {
         ModelStatus { state: "disabled" }
     } else {
         ModelStatus { state: "loading" }
@@ -363,16 +370,13 @@ priv fn new_server_registry(cfg: EdgeConfig) -> ServerRegistry {
         known_ids: Set.new(),
         reconnects: Map.new(),
         terminals: Map.new(),
-        stt_base_url: trim_trailing_slashes(cfg.hex_base_url.trim()),
-        stt_token: cfg.hex_token.clone(),
-        stt_model: if cfg.stt_model.trim().is_empty() { DEFAULT_HEX_STT_MODEL } else { cfg.stt_model.trim() },
-        stt_lang: if cfg.stt_lang.trim().is_empty() { DEFAULT_HEX_STT_LANG } else { cfg.stt_lang.trim() },
-        stt_status: stt_state,
-        tts_base_url: trim_trailing_slashes(cfg.phonon_base_url.trim()),
+        stt_model: if cfg.stt_model.trim().is_empty() { DEFAULT_STT_MODEL } else { cfg.stt_model.trim() },
+        stt_lang: if cfg.stt_lang.trim().is_empty() { DEFAULT_STT_LANG } else { cfg.stt_lang.trim() },
+        stt_status: model_state.clone(),
         tts_lang: if cfg.tts_lang.trim().is_empty() { "en" } else { cfg.tts_lang.trim() },
-        tts_status: tts_state,
-        silero_status: onnx_state.clone(),
-        smart_turn_status: onnx_state,
+        tts_status: model_state.clone(),
+        silero_status: model_state.clone(),
+        smart_turn_status: model_state,
         font_regular: .None,
         font_bold: .None,
         font_emoji: .None,

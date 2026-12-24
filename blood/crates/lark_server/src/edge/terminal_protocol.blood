@@ -444,12 +444,7 @@ priv fn handle_device_envelope(
                         let .Some(cap) = std.mem.replace(mut cap_box, .None) else {
                             return (false, Option<EdgeEvent>.None, Option<CaptureJob>.None)
                         }
-                        let stt_ep = HexEndpoint {
-                            base_url: r.stt_base_url.clone(),
-                            token: r.stt_token.clone(),
-                            model: r.stt_model.clone(),
-                            lang: r.stt_lang.clone(),
-                        }
+                        let has_stt_ready = r.stt_status.state == "ready"
                         let has_smart_turn_ready = r.smart_turn_status.state == "ready"
                         let .Some(st) = r.terminals.remove(terminal_id) else {
                             cap.close()
@@ -506,7 +501,7 @@ priv fn handle_device_envelope(
                                     Option<CaptureJob>.None,
                                 )
                             }
-                            if stt_ep.base_url.is_empty() {
+                            if !has_stt_ready {
                                 record_debug_clip_from_cap(mut r, cap, now_wall_ms, aud_ms, "not_caught_no_stt", "")
                                 cap.close()
                                 r.terminals.insert(terminal_id.clone(), move st)
@@ -545,13 +540,12 @@ priv fn handle_device_envelope(
                                     turn_seq,
                                     had_speech,
                                     follow_up: is_follow_up,
-                                    stt: move stt_ep,
                                 }),
                             )
                         }
 
                         let run_st = step.should_check_smart_turn && has_smart_turn_ready
-                        let run_stt = step.should_speculate && !stt_ep.base_url.is_empty()
+                        let run_stt = step.should_speculate && has_stt_ready
                         let probe_job: Option<CaptureJob> = if (run_st || run_stt) && cap.begin_quiet_probe() {
                             let spec_seq = if run_stt {
                                 r.next_turn_seq += 1
@@ -569,7 +563,6 @@ priv fn handle_device_envelope(
                                 run_smart_turn: run_st,
                                 run_stt,
                                 spec_seq,
-                                stt: move stt_ep,
                             })
                         } else {
                             .None
@@ -632,12 +625,7 @@ priv fn handle_device_envelope(
                 let now_wall_ms = std.time.wall_ns() / 1_000_000i64
                 let (immediate_ev, job_opt): (Option<EdgeEvent>, Option<CaptureJob>) =
                     Shared.with_mutex(reg) { mut r =>
-                        let stt_ep = HexEndpoint {
-                            base_url: r.stt_base_url.clone(),
-                            token: r.stt_token.clone(),
-                            model: r.stt_model.clone(),
-                            lang: r.stt_lang.clone(),
-                        }
+                        let has_stt_ready = r.stt_status.state == "ready"
                         let .Some(st) = r.terminals.remove(terminal_id) else {
                             return (Option<EdgeEvent>.None, Option<CaptureJob>.None)
                         }
@@ -694,7 +682,7 @@ priv fn handle_device_envelope(
                         let s_rms = cap.speech_rms()
                         let r_fl = cap.room_floor() ?? 0.0
                         let st_p = cap.last_smart_turn_prob()
-                        if pcm_copy.is_empty() || stt_ep.base_url.is_empty() {
+                        if pcm_copy.is_empty() || !has_stt_ready {
                             record_debug_clip_from_cap(mut r, cap, now_wall_ms, aud_ms, "not_caught_rec_end", "")
                             cap.close()
                             r.terminals.insert(terminal_id.clone(), move st)
@@ -725,7 +713,6 @@ priv fn handle_device_envelope(
                                 turn_seq,
                                 had_speech,
                                 follow_up: is_follow_up,
-                                stt: move stt_ep,
                             }),
                         )
                     }

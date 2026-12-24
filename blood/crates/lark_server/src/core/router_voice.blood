@@ -50,7 +50,7 @@ pub fn Router.deliver_intercom(
     r: Router,
     req: IntercomRequest,
     now_ms_opt: Option<i64> = .None,
-) -> IntercomResult needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) -> IntercomResult needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let clean = lark_dsp.sanitize_speech(req.message)
     let raw_target = req.target.trim()
@@ -271,7 +271,7 @@ pub fn Router.broadcast(
     r: Router,
     text: str,
     now_ms_opt: Option<i64> = .None,
-) -> IntercomResult needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) -> IntercomResult needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     r.deliver_intercom(IntercomRequest {
         from_label: "",
         from_station_id: .None,
@@ -288,7 +288,7 @@ priv fn speak_phrase_inner(
     follow_up_eligible: bool,
     expected_gen: Option<u64>,
     caption_override: Option<str> = .None,
-) -> Option<u32> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) -> Option<u32> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let clean = lark_dsp.sanitize_speech(text)
     if clean.is_empty() { return .None }
@@ -351,7 +351,7 @@ pub fn Router.speak_phrase(
     terminal_id: str,
     text: str,
     now_ms_opt: Option<i64> = .None,
-) -> Option<u32> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) -> Option<u32> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     speak_phrase_inner(r, terminal_id, text, now_ms_opt, false, .None)
 }
 
@@ -361,7 +361,7 @@ pub fn Router.say_now(
     station_id: str,
     text: str,
     now_ms_opt: Option<i64> = .None,
-) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let .Some(tid) = r.terminal_for_station(station_id) else { return false }
     r.speak_phrase(tid, text, now_ms_opt).is_some()
 }
@@ -593,7 +593,7 @@ priv fn prefetch_sentences_worker(
     move edge_box: Shared<Mutex<Option<lark_edge.Edge>>>,
     voice_id: str,
     cancel: std.tasks.CancelToken,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
     defer {
         std.sync.Sink.close(pcm_sink)
         std.sync.Sink.release(move pcm_sink)
@@ -642,7 +642,7 @@ priv fn stream_tts_turn_worker(
     turn_gen: u64,
     now_ms: i64,
     cancel: std.tasks.CancelToken,
-) -> StreamTtsOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) -> StreamTtsOutcome needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     defer Shared.release_with(move sent_ch) { move c =>
         std.sync.Channel.close(c)
         std.sync.Channel.release(move c)
@@ -847,7 +847,7 @@ pub fn Router.on_commit(
     now_ms_opt: Option<i64> = .None,
     follow_up: bool = false,
 ) -> Option<str>
-    needs { std.Log, http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    needs { std.Log, http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let transcript = transcript_raw.trim()
 
@@ -1475,7 +1475,7 @@ priv fn finish_intercom_turn(
     target: str,
     message: str,
     now_ms: i64,
-) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let own = station.owner_name.trim()
     let from_label = if !own.is_empty() { own.clone() } else { station.name.clone() }
     let res = r.deliver_intercom(IntercomRequest {
@@ -1737,7 +1737,7 @@ pub fn Router.on_not_caught(
     terminal_id: str,
     now_ms_opt: Option<i64> = .None,
     options: NotCaughtOptions = NotCaughtOptions {},
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let should_speak = !options.follow_up && options.had_speech
     let effects: Vec<UiEffect> = []

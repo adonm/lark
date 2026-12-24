@@ -10,8 +10,10 @@ Speech & Endpointing:
 * Smart Turn v3.2 — BSD-2-Clause.
   https://github.com/pipecat-ai/smart-turn
   https://huggingface.co/pipecat-ai/smart-turn-v3
-* Hex local STT (`parakeet_unified_en`) — local speech recognition engine.
-* Gradium Phonon TTS (`ptts-openai-server`, `phonon-31m-en`) — local neural TTS.
+* NVIDIA Parakeet Unified EN 0.6B (`parakeet_unified_en`, INT8 ONNX) — CC-BY-4.0.
+  https://huggingface.co/nvidia/parakeet-unified-en-0.6b
+* Gradium Phonon 31M EN (`phonon-31m-en`, ONNX + `phonon-voices`) — local neural TTS.
+  https://huggingface.co/gradium/phonon-31m-en
 
 Online content & weather data:
 * Wikipedia REST & MediaWiki APIs — Creative Commons Attribution-ShareAlike 4.0

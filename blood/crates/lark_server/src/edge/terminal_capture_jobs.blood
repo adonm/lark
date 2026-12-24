@@ -1,4 +1,4 @@
-/// Background Smart Turn endpointing probes, Hex STT transcription jobs, and capture workers.
+/// Background Smart Turn endpointing probes, Parakeet STT transcription jobs, and capture workers.
 namespace lark_edge
 
 priv fn predict_smart_turn_tail(
@@ -44,18 +44,51 @@ priv fn run_smart_turn_probe_task(
     }
 }
 
-priv fn run_hex_stt_probe_task(
-    move endpoint: Shared<HexEndpoint>,
+priv fn transcribe_with_stt_backend(
+    stt: view Shared<Mutex<Option<SttBackend>>>,
+    pcm16: [u8],
+) -> str needs { std.tasks.Tasks } fails { EdgeError } {
+    let norm = lark_dsp.normalize_pcm16_for_stt(pcm16)
+    if norm.is_empty() {
+        return ""
+    }
+    let res: Result<str, EdgeError> = Shared.with_mutex(stt) { mut opt =>
+        let taken = std.mem.replace(mut opt, .None)
+        match move taken {
+            .Some(.Parakeet { engine }) => {
+                let r: Result<str, EdgeError> = match (try engine.transcribe_pcm16(norm.view_of())) {
+                    .Ok(t) => .Ok(t.trim())
+                    .Err(e) => .Err(.Stt { msg: std.text.show(e) })
+                }
+                let extra = std.mem.replace(mut opt, .Some(.Parakeet { engine: move engine }))
+                if move extra is .Some(old) { close_stt_backend(move old) }
+                r
+            }
+            .Some(.Synthetic { transcript }) => {
+                let out = transcript.trim()
+                let extra = std.mem.replace(mut opt, .Some(.Synthetic { transcript: move transcript }))
+                if move extra is .Some(old) { close_stt_backend(move old) }
+                .Ok(out)
+            }
+            .None => .Err(.Stt { msg: "STT engine not configured" })
+        }
+    }
+    unwrap_edge(move res)?
+}
+
+priv fn run_parakeet_stt_probe_task(
+    move stt: Shared<Mutex<Option<SttBackend>>>,
     move pcm: Shared<Vec<u8>>,
     move out: Shared<Mutex<Option<str>>>,
-) needs { http.Client, std.sys.Clock } {
-    defer Shared.release(move endpoint)
+) needs { std.tasks.Tasks } {
+    defer Shared.release_mutex_with(move stt) { move opt =>
+        if move opt is .Some(b) { close_stt_backend(move b) }
+    }
     defer Shared.release(move pcm)
     defer Shared.release_mutex(move out)
 
-    let ep = Shared.with(endpoint) { e => e.clone() }
     let text_opt: Option<str> = Shared.with(pcm) { buf =>
-        (try hex_transcribe_url(ep, buf.view_of(), 10000)).ok()
+        (try transcribe_with_stt_backend(stt, buf.view_of())).ok()
     }
     if text_opt is .Some(t) {
         Shared.with_mutex(out) { mut slot => slot = .Some(t) }
@@ -65,10 +98,11 @@ priv fn run_hex_stt_probe_task(
 priv fn run_capture_job(
     job: CaptureJob,
     reg: view Shared<Mutex<ServerRegistry>>,
+    stt: view Shared<Mutex<Option<SttBackend>>>,
     smart_turn: view Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>,
     wakers: view Shared<Mutex<WakerTable>>,
     events: view std.sync.Sink<EdgeEvent>,
-) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+) needs { std.sys.Clock, std.tasks.Tasks } {
     match job {
         .FinalTranscribe {
             terminal_id,
@@ -83,10 +117,10 @@ priv fn run_capture_job(
             turn_seq,
             had_speech,
             follow_up,
-            stt,
             ..
         } => {
-            if pcm.is_empty() || stt.base_url.is_empty() {
+            let stt_ready = Shared.with_mutex(reg) { mut r => r.stt_status.state == "ready" }
+            if pcm.is_empty() || !stt_ready {
                 record_debug_clip_shared(
                     reg,
                     terminal_id,
@@ -104,7 +138,7 @@ priv fn run_capture_job(
                 emit_event(events, .NotCaught { terminal_id: terminal_id.clone(), had_speech, follow_up })
                 return
             }
-            let text = (try hex_transcribe_url(stt, pcm.view_of(), 15000)).ok() ?? ""
+            let text = (try transcribe_with_stt_backend(stt, pcm.view_of())).ok() ?? ""
             let is_filler = is_filler_transcript(text)
             let outcome = if is_filler { "not_caught_filler" } else { "commit" }
             record_debug_clip_shared(
@@ -134,11 +168,9 @@ priv fn run_capture_job(
                 })
             }
         }
-        .QuietProbe { terminal_id, conn_id, session, probed_voiced_at_ms, audio_ms, pcm, run_smart_turn, run_stt, spec_seq, stt } => {
+        .QuietProbe { terminal_id, conn_id, session, probed_voiced_at_ms, audio_ms, pcm, run_smart_turn, run_stt, spec_seq } => {
             let pcm_shared = Shared.new(pcm.clone())
             defer Shared.release(move pcm_shared)
-            let stt_shared = Shared.new(stt.clone())
-            defer Shared.release(move stt_shared)
             let st_out: Shared<Mutex<Option<f32>>> = Shared.new_mutex(.None)
             defer Shared.release_mutex(move st_out)
             let stt_out: Shared<Mutex<Option<str>>> = Shared.new_mutex(.None)
@@ -152,9 +184,9 @@ priv fn run_capture_job(
                 } else {
                     .None
                 }
-                let t_stt: Option<std.tasks.Task<(), std.tasks.NoError>> = if run_stt && !stt.base_url.is_empty() {
+                let t_stt: Option<std.tasks.Task<(), std.tasks.NoError>> = if run_stt {
                     .Some(fork {
-                        run_hex_stt_probe_task(stt_shared.share(), pcm_shared.share(), stt_out.share())
+                        run_parakeet_stt_probe_task(stt.share(), pcm_shared.share(), stt_out.share())
                     })
                 } else {
                     .None
@@ -318,8 +350,9 @@ priv fn run_capture_job(
                     had_speech,
                     follow_up: is_follow_up,
                 } = fb
-                if !pcm_all.is_empty() && !stt.base_url.is_empty() {
-                    let text = (try hex_transcribe_url(stt, pcm_all.view_of(), 15000)).ok() ?? ""
+                let stt_ready = Shared.with_mutex(reg) { mut r => r.stt_status.state == "ready" }
+                if !pcm_all.is_empty() && stt_ready {
+                    let text = (try transcribe_with_stt_backend(stt, pcm_all.view_of())).ok() ?? ""
                     let is_filler = is_filler_transcript(text)
                     let outcome = if is_filler { "not_caught_probe_filler" } else { "commit_probe_fallback" }
                     record_debug_clip_shared(
@@ -373,16 +406,20 @@ priv fn run_capture_job(
 priv fn capture_worker_shared(
     move ch: Shared<std.sync.Channel<CaptureJob>>,
     move reg: Shared<Mutex<ServerRegistry>>,
+    move stt: Shared<Mutex<Option<SttBackend>>>,
     move smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>,
     move wakers: Shared<Mutex<WakerTable>>,
     move events: std.sync.Sink<EdgeEvent>,
     move cancel_src: std.tasks.CancelSource,
-) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+) needs { std.sys.Clock, std.tasks.Tasks } {
     defer Shared.release_with(move ch) { move c =>
         std.sync.Channel.close(c)
         std.sync.Channel.release(move c)
     }
     defer Shared.release_mutex(move reg)
+    defer Shared.release_mutex_with(move stt) { move opt =>
+        if move opt is .Some(b) { close_stt_backend(move b) }
+    }
     defer Shared.release_mutex_with(move smart_turn) { move opt =>
         if move opt is .Some(eng) { lark_onnx.SmartTurnEngine.close(move eng) }
     }
@@ -399,7 +436,7 @@ priv fn capture_worker_shared(
             c.recv_timeout(POLL_TICK_NS)
         }
         match recv_res {
-            .Ok(job) => run_capture_job(job, reg, smart_turn, wakers, events)
+            .Ok(job) => run_capture_job(job, reg, stt, smart_turn, wakers, events)
             .Err(.Timeout) => continue
             .Err(.Closed) => break
         }

@@ -437,3 +437,86 @@ test "hot-path Silero VAD step_prob, PCM decode, and Slaney mel math perform zer
     let pcm = make_silence_pcm16(16u64)
     assert hot_path_onnx_vad_step(mut vad, pcm.view_of())
 }
+
+test "phonon_normalize_text, voice IDs, and NemoMelExtractor match reference" {
+    assert phonon_normalize_text("  Hello,   world  ") == "Hello, world."
+    assert phonon_normalize_text("What’s the time?") == "What's the time?"
+    assert phonon_gradium_voice_id("edwin") == "zUCxzrOrugTSis03"
+    assert phonon_gradium_voice_id("Sterling") == "6MFfc37kq0sBjBjy"
+
+    let ext = NemoMelExtractor.new()
+    let wav: Vec<f32> = Vec.with_capacity(16000u64)
+    for i in 0u64..16000u64 {
+        let t = i.to_f64() / 16000.0
+        wav.push((0.5 * std.f64.sin(2.0 * std.f64.PI * 440.0 * t)).to_f32())
+    }
+    let (feat, n_frames) = ext.extract_f32(wav.view_of())
+    assert n_frames == 101u64
+    assert feat.len() == 128u64 * 101u64
+    // Match NeMo preprocessor.onnx golden values (feat[0, 0..3, 10] ≈ -0.5263, -0.5472, -0.5620)
+    assert std.f32.abs(feat[0u64 * 101u64 + 10u64] - (-0.526281f32)) < 2e-3f32
+    assert std.f32.abs(feat[1u64 * 101u64 + 10u64] - (-0.547160f32)) < 2e-3f32
+    assert std.f32.abs(feat[2u64 * 101u64 + 10u64] - (-0.561964f32)) < 2e-3f32
+}
+
+test "pure-Blood PhononEngine TTS -> ParakeetEngine STT round-trip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        // Missing model directories must fail cleanly with MissingModel.
+        let missing_phonon: bool = match (try PhononEngine.open("/nonexistent/lark-models")) {
+            .Ok(e) => { PhononEngine.close(move e); false }
+            .Err(OnnxError.MissingModel { .. }) => true
+            .Err(_) => false
+        }
+        assert missing_phonon
+        let missing_parakeet: bool = match (try ParakeetEngine.open("/nonexistent/lark-models")) {
+            .Ok(e) => { ParakeetEngine.close(move e); false }
+            .Err(OnnxError.MissingModel { .. }) => true
+            .Err(_) => false
+        }
+        assert missing_parakeet
+
+        if std.sys.Env.var("HOME") is .Some(home) {
+            let models_dir = "$home/.local/share/lark/stt-models"
+            let has_phonon = (std.sys.Fs.exists("$models_dir/$PHONON_FLOW_LM_MODEL") ?? false)
+                && (std.sys.Fs.exists("$models_dir/$PHONON_MIMI_DECODER_MODEL") ?? false)
+                && (std.sys.Fs.exists("$models_dir/$PHONON_TOKENIZER_MODEL") ?? false)
+            let has_parakeet = (std.sys.Fs.exists("$models_dir/$PARAKEET_ENCODER_MODEL") ?? false)
+                && (std.sys.Fs.exists("$models_dir/$PARAKEET_DECODER_MODEL") ?? false)
+                && (std.sys.Fs.exists("$models_dir/$PARAKEET_TOKENIZER_MODEL") ?? false)
+
+            if has_phonon && has_parakeet {
+                let phonon = PhononEngine.open(models_dir)?
+                defer PhononEngine.close(move phonon)
+                let parakeet = ParakeetEngine.open(models_dir)?
+                defer ParakeetEngine.close(move parakeet)
+
+                let t_warm0 = std.sys.Clock.now()
+                phonon.warm_voice("edwin")?
+                let t_warm1 = std.sys.Clock.now()
+
+                let t_tts0 = std.sys.Clock.now()
+                let pcm: Vec<u8> = []
+                let chunk_count: u64 = 0u64
+                let first_chunk_ms: u64 = 0u64
+                let total_bytes = phonon.stream_pcm16("Hello from pure Blood!", "edwin", true) { ch =>
+                    if chunk_count == 0u64 {
+                        first_chunk_ms = (std.sys.Clock.now() - t_tts0) / 1_000_000u64
+                    }
+                    chunk_count += 1u64
+                    for b in ch { pcm.push(b) }
+                    true
+                }?
+                let t_tts1 = std.sys.Clock.now()
+                assert total_bytes > 16000u64 && chunk_count >= 2u64
+
+                let t_stt0 = std.sys.Clock.now()
+                let transcript = parakeet.transcribe_pcm16(pcm.view_of())?
+                let t_stt1 = std.sys.Clock.now()
+
+                let lower = std.text.ascii_lower_str(transcript)
+                assert lower.contains("hello") && lower.contains("blood")
+                assert (t_warm1 >= t_warm0) && (t_tts1 >= t_tts0) && (t_stt1 >= t_stt0) && first_chunk_ms < 5000u64
+            }
+        }
+    }
+}

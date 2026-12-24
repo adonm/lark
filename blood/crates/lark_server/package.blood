@@ -7,7 +7,7 @@ Package {
         Dep { name: "lark_dsp", source: .Path { path: "../lark_dsp" }, caps: [] }
         Dep { name: "lark_pixel", source: .Path { path: "../lark_pixel" }, caps: [] }
         Dep { name: "lark_ui", source: .Path { path: "../lark_ui" }, caps: [] }
-        Dep { name: "lark_onnx", source: .Path { path: "../lark_onnx" }, caps: [.Fs] }
+        Dep { name: "lark_onnx", source: .Path { path: "../lark_onnx" }, caps: [.Fs, .Random, .Scheduler] }
         Dep { name: "lark_db", source: .Path { path: "../lark_db" }, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "cache", source: .Blood }

@@ -1,0 +1,437 @@
+/// Pure-Blood NVIDIA Parakeet Unified EN 0.6B (INT8 RNN-T) STT engine backed by `blood-onnx`.
+/// Zero C, zero FFI, zero ORT, zero external daemon.
+namespace lark_onnx
+
+priv const PARAKEET_NFFT: u64 = 512u64
+priv const PARAKEET_BINS: u64 = 257u64
+priv const PARAKEET_WIN_LEN: u64 = 400u64
+priv const PARAKEET_HOP: u64 = 160u64
+priv const PARAKEET_MELS: u64 = 128u64
+priv const PARAKEET_PAD: u64 = 256u64
+priv const PARAKEET_PRE_EMPHASIS: f64 = 0.97
+priv const PARAKEET_LOG_ZERO_GUARD: f64 = 0.000000059604644775390625 // 2^-24
+priv const PARAKEET_NORM_EPS: f64 = 1e-5
+priv const PARAKEET_BLANK_ID: i64 = 1024i64
+priv const PARAKEET_MAX_SYMS_PER_STEP: u64 = 10u64
+priv const PARAKEET_PRED_HIDDEN: u64 = 640u64
+priv const PARAKEET_PRED_LAYERS: u64 = 2u64
+
+// ---- NeMo 128-Mel Feature Extractor (radix-2 512-pt FFT) --------------------
+
+/// Precomputed NeMo 128-mel filterbank, symmetric Hann window, and radix-2 FFT tables.
+pub struct NemoMelExtractor {
+    priv mel_bank: Vec<f64>,   // [128 * 257]
+    priv hann512: Vec<f64>,    // [512], symmetric 400-pt Hann centered at [56..456]
+    priv bit_rev: Vec<u64>,    // [512]
+    priv tw_re: Vec<f64>,      // [511] radix-2 twiddles for sizes 2..512
+    priv tw_im: Vec<f64>,      // [511]
+}
+
+pub fn NemoMelExtractor.new() -> NemoMelExtractor {
+    let mel_bank = build_slaney_mel_bank(PARAKEET_MELS, PARAKEET_NFFT, SAMPLE_RATE, 0.0, 8000.0)
+    let hann512: Vec<f64> = Vec.with_capacity(PARAKEET_NFFT)
+    for _ in 0u64..PARAKEET_NFFT { hann512.push(0.0) }
+    let left = (PARAKEET_NFFT - PARAKEET_WIN_LEN) / 2u64
+    let denom = (PARAKEET_WIN_LEN - 1u64).to_f64()
+    for i in 0u64..PARAKEET_WIN_LEN {
+        hann512[left + i] = 0.5 * (1.0 - std.f64.cos((2.0 * std.f64.PI * i.to_f64()) / denom))
+    }
+
+    let bit_rev: Vec<u64> = Vec.with_capacity(PARAKEET_NFFT)
+    for i in 0u64..PARAKEET_NFFT {
+        let rev: u64 = 0u64
+        let x = i
+        for _ in 0u64..9u64 {
+            rev = (rev << 1u64) | (x & 1u64)
+            x = x >> 1u64
+        }
+        bit_rev.push(rev)
+    }
+
+    let tw_re: Vec<f64> = Vec.with_capacity(PARAKEET_NFFT)
+    let tw_im: Vec<f64> = Vec.with_capacity(PARAKEET_NFFT)
+    for _ in 0u64..PARAKEET_NFFT {
+        tw_re.push(0.0)
+        tw_im.push(0.0)
+    }
+    let half: u64 = 1u64
+    while half < PARAKEET_NFFT {
+        let size = half * 2u64
+        let step = (-2.0 * std.f64.PI) / size.to_f64()
+        for k in 0u64..half {
+            let ang = step * k.to_f64()
+            tw_re[half - 1u64 + k] = std.f64.cos(ang)
+            tw_im[half - 1u64 + k] = std.f64.sin(ang)
+        }
+        half = size
+    }
+
+    NemoMelExtractor {
+        mel_bank: move mel_bank,
+        hann512: move hann512,
+        bit_rev: move bit_rev,
+        tw_re: move tw_re,
+        tw_im: move tw_im,
+    }
+}
+
+priv fn nemo_reflect_idx(idx: i64, n: i64) -> u64 {
+    if n <= 1i64 { return 0u64 }
+    let i = idx
+    while i < 0i64 || i >= n {
+        if i < 0i64 { i = -i }
+        if i >= n { i = 2i64 * (n - 1i64) - i }
+    }
+    i.to_u64()
+}
+
+/// Extracts exact NeMo per-feature normalized `[128, T]` log-mel features from `f32` audio samples.
+/// Returns `(features_128xT, num_frames)`.
+pub fn NemoMelExtractor.extract_f32(ext: NemoMelExtractor, samples: [f32]) -> (Vec<f32>, u64) {
+    let n = samples.len()
+    if n == 0u64 {
+        return ([], 0u64)
+    }
+    // 1. Pre-emphasis y[0] = x[0], y[t] = x[t] - 0.97 * x[t-1]
+    let pre: Vec<f64> = Vec.with_capacity(n)
+    pre.push(samples[0].to_f64())
+    for i in 1u64..n {
+        pre.push(samples[i].to_f64() - PARAKEET_PRE_EMPHASIS * samples[i - 1u64].to_f64())
+    }
+
+    // 2. Reflect-padded STFT (n_fft=512, hop=160, pad=256 each side)
+    let padded_len = n + 2u64 * PARAKEET_PAD
+    let n_frames = 1u64 + (padded_len - PARAKEET_NFFT) / PARAKEET_HOP
+    let n_i64 = n.to_i64()
+
+    let log_mel: Vec<f64> = Vec.with_capacity(PARAKEET_MELS * n_frames)
+    for _ in 0u64..(PARAKEET_MELS * n_frames) { log_mel.push(0.0) }
+
+    let re: Vec<f64> = Vec.with_capacity(PARAKEET_NFFT)
+    let im: Vec<f64> = Vec.with_capacity(PARAKEET_NFFT)
+    let pow_spec: Vec<f64> = Vec.with_capacity(PARAKEET_BINS)
+    for _ in 0u64..PARAKEET_NFFT { re.push(0.0); im.push(0.0) }
+    for _ in 0u64..PARAKEET_BINS { pow_spec.push(0.0) }
+
+    for t in 0u64..n_frames {
+        let start_p = (t * PARAKEET_HOP).to_i64() - PARAKEET_PAD.to_i64()
+        for k in 0u64..PARAKEET_NFFT {
+            let src = nemo_reflect_idx(start_p + k.to_i64(), n_i64)
+            let wv = ext.hann512[k]
+            let r = ext.bit_rev[k]
+            re[r] = pre[src] * wv
+            im[r] = 0.0
+        }
+
+        // In-place 512-point radix-2 Cooley-Tukey FFT
+        let half: u64 = 1u64
+        while half < PARAKEET_NFFT {
+            let size = half * 2u64
+            let tw_base = half - 1u64
+            let i0: u64 = 0u64
+            while i0 < PARAKEET_NFFT {
+                for k in 0u64..half {
+                    let wr = ext.tw_re[tw_base + k]
+                    let wi = ext.tw_im[tw_base + k]
+                    let u = i0 + k
+                    let v = u + half
+                    let tr = wr * re[v] - wi * im[v]
+                    let ti = wr * im[v] + wi * re[v]
+                    re[v] = re[u] - tr
+                    im[v] = im[u] - ti
+                    re[u] = re[u] + tr
+                    im[u] = im[u] + ti
+                }
+                i0 += size
+            }
+            half = size
+        }
+
+        for b in 0u64..PARAKEET_BINS {
+            pow_spec[b] = re[b] * re[b] + im[b] * im[b]
+        }
+
+        for m in 0u64..PARAKEET_MELS {
+            let m_row = m * PARAKEET_BINS
+            let energy: f64 = 0.0
+            for b in 0u64..PARAKEET_BINS {
+                energy += ext.mel_bank[m_row + b] * pow_spec[b]
+            }
+            log_mel[m * n_frames + t] = std.f64.ln(energy + PARAKEET_LOG_ZERO_GUARD)
+        }
+    }
+
+    // 3. Per-feature Bessel-corrected normalization: (x - mean) / (std_unbiased + 1e-5)
+    let out: Vec<f32> = Vec.with_capacity(PARAKEET_MELS * n_frames)
+    let inv_t = 1.0 / n_frames.to_f64()
+    let denom_var = if n_frames > 1u64 { (n_frames - 1u64).to_f64() } else { 1.0 }
+    for m in 0u64..PARAKEET_MELS {
+        let row = m * n_frames
+        let sum: f64 = 0.0
+        for t in 0u64..n_frames { sum += log_mel[row + t] }
+        let mean = sum * inv_t
+        let var_sum: f64 = 0.0
+        for t in 0u64..n_frames {
+            let d = log_mel[row + t] - mean
+            var_sum += d * d
+        }
+        let inv_std = 1.0 / (std.f64.sqrt(var_sum / denom_var) + PARAKEET_NORM_EPS)
+        for t in 0u64..n_frames {
+            out.push(((log_mel[row + t] - mean) * inv_std).to_f32())
+        }
+    }
+    (move out, n_frames)
+}
+
+// ---- SentencePiece `tokenizer.model` Protobuf Decoder -----------------------
+
+/// Loads token pieces from a SentencePiece `ModelProto` (`repeated SentencePiece pieces = 1;`).
+pub fn load_sentencepiece_pieces(data: [u8]) -> Vec<str> fails { OnnxError } {
+    let opts = proto.Options {
+        max_message_bytes: 16_777_216u64,
+        max_depth: 16u64,
+        max_fields: 1_048_576u64,
+        max_unknown_bytes: 0u64,
+        discard_unknown: true,
+    }
+    let r = match (try proto.Reader.new(data, opts)) {
+        .Ok(rd) => rd,
+        .Err(e) => fail OnnxError.SessionFailed { message: "sentencepiece header: ${std.text.show(e)}" },
+    }
+    let pieces: Vec<str> = []
+    loop {
+        let next_opt = match (try r.next(data)) {
+            .Ok(v) => v,
+            .Err(e) => fail OnnxError.SessionFailed { message: "sentencepiece read: ${std.text.show(e)}" },
+        }
+        let .Some(f) = next_opt else { break }
+        if f.number() == 1u32 {
+            let sub = match (try r.child(data, f)) {
+                .Ok(c) => c,
+                .Err(e) => fail OnnxError.SessionFailed { message: "sentencepiece piece: ${std.text.show(e)}" },
+            }
+            let piece = ""
+            loop {
+                let p_opt = match (try sub.next(data)) {
+                    .Ok(v) => v,
+                    .Err(e) => fail OnnxError.SessionFailed { message: "sentencepiece field: ${std.text.show(e)}" },
+                }
+                let .Some(pf) = p_opt else { break }
+                if pf.number() == 1u32 {
+                    piece = match (try sub.string(data, pf)) {
+                        .Ok(s) => s,
+                        .Err(e) => fail OnnxError.SessionFailed { message: "sentencepiece text: ${std.text.show(e)}" },
+                    }
+                }
+            }
+            pieces.push(piece)
+        }
+    }
+    pieces
+}
+
+/// Decodes SentencePiece token IDs into a clean UTF-8 transcript string.
+pub fn decode_sentencepiece_ids(pieces: [str], ids: [i64]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(ids.len() * 4u64)
+    for id in ids {
+        if id < 0i64 { continue }
+        let idx = id.to_u64()
+        if idx >= pieces.len() { continue }
+        let p = pieces[idx]
+        if p == "<unk>" || p == "<s>" || p == "</s>" { continue }
+        // Replace U+2581 ('▁', UTF-8: 0xE2 0x96 0x81) with ASCII space
+        let i: u64 = 0u64
+        while i < p.len() {
+            if i + 2u64 < p.len() && p.byte(i) == 0xE2u8 && p.byte(i + 1u64) == 0x96u8 && p.byte(i + 2u64) == 0x81u8 {
+                buf.push_byte(' ')
+                i += 3u64
+            } else {
+                buf.push_byte(p.byte(i))
+                i += 1u64
+            }
+        }
+    }
+    let raw = buf.to_str() ?? ""
+    raw.trim().clone()
+}
+
+// ---- Parakeet Unified EN 0.6B Engine ----------------------------------------
+
+priv linear struct ParakeetGuard {}
+priv fn parakeet_guard_open() -> ParakeetGuard { ParakeetGuard {} }
+priv fn parakeet_guard_close(move g: ParakeetGuard) { let ParakeetGuard {} = g }
+
+priv fn map_parakeet_err(move err: onnx.Error) -> OnnxError {
+    match move err {
+        onnx.Error.DecodeFailed { message }
+        | onnx.Error.CompileFailed { message } => OnnxError.SessionFailed { message }
+        onnx.Error.InvalidInput { message } => OnnxError.InvalidInput { message }
+        onnx.Error.InferenceFailed { message } => OnnxError.InferenceFailed { message }
+    }
+}
+
+/// Pure-Blood NVIDIA Parakeet Unified EN 0.6B (INT8 RNN-T) STT engine.
+/// Immutable after open (thread-safe across concurrent voice turns).
+/// Structurally linear: release with `ParakeetEngine.close(move engine)`.
+pub struct ParakeetEngine {
+    priv guard: ParakeetGuard
+    priv encoder: onnx.CompiledGraph
+    priv decoder_joint: onnx.CompiledGraph
+    priv pieces: Vec<str>
+    priv extractor: NemoMelExtractor
+}
+
+/// Verifies pinned SHA-256 digests and compiles Parakeet Unified EN 0.6B in pure Blood.
+pub fn ParakeetEngine.open(models_dir: str) -> ParakeetEngine needs { std.sys.Fs } fails { OnnxError } {
+    let enc_path = std.path.join(models_dir, PARAKEET_ENCODER_MODEL)
+    let dec_path = std.path.join(models_dir, PARAKEET_DECODER_MODEL)
+    let tok_path = std.path.join(models_dir, PARAKEET_TOKENIZER_MODEL)
+    verify_file_sha256(enc_path, PARAKEET_ENCODER_SHA256)?
+    verify_file_sha256(dec_path, PARAKEET_DECODER_SHA256)?
+    verify_file_sha256(tok_path, PARAKEET_TOKENIZER_SHA256)?
+    ParakeetEngine.open_paths_unverified(enc_path, dec_path, tok_path)?
+}
+
+/// Compiles Parakeet Unified EN 0.6B from explicit paths without SHA-256 verification.
+pub fn ParakeetEngine.open_paths_unverified(
+    encoder_path: str,
+    decoder_joint_path: str,
+    tokenizer_path: str,
+) -> ParakeetEngine needs { std.sys.Fs } fails { OnnxError } {
+    let encoder = load_compiled_onnx(encoder_path)?
+    let decoder_joint = load_compiled_onnx(decoder_joint_path)?
+    let tok_raw = try {
+        std.sys.Fs.read(tokenizer_path)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            fail OnnxError.MissingModel { path: tokenizer_path.clone(), message: "cannot read Parakeet tokenizer.model" }
+        }
+        std.sys.IoError { kind, .. } => {
+            fail OnnxError.IoFailed { path: tokenizer_path.clone(), message: kind.message() }
+        }
+    }
+    let pieces = load_sentencepiece_pieces(tok_raw.view_of())?
+    if pieces.len() < 100u64 {
+        fail OnnxError.SessionFailed { message: "Parakeet tokenizer has too few pieces (${pieces.len()})" }
+    }
+    ParakeetEngine {
+        guard: parakeet_guard_open(),
+        encoder: move encoder,
+        decoder_joint: move decoder_joint,
+        pieces: move pieces,
+        extractor: NemoMelExtractor.new(),
+    }
+}
+
+/// Transcribes mono 16 kHz signed 16-bit little-endian PCM bytes into English text.
+pub fn ParakeetEngine.transcribe_pcm16(
+    engine: ParakeetEngine,
+    pcm16: [u8],
+) -> str needs { std.tasks.Tasks } fails { OnnxError } {
+    let n_samples = pcm16.len() / 2u64
+    if n_samples < 800u64 {
+        return ""
+    }
+    let wav: Vec<f32> = Vec.with_capacity(n_samples)
+    let peak: f32 = 0.0f32
+    for i in 0u64..n_samples {
+        let s = read_i16_le(pcm16, i * 2u64).to_f32() / 32768.0f32
+        let av = std.f32.abs(s)
+        if av > peak { peak = av }
+        wav.push(s)
+    }
+    if peak < 1e-4f32 {
+        return ""
+    }
+    engine.transcribe_f32(wav.view_of())?
+}
+
+/// Transcribes mono 16 kHz normalized `f32` samples (`[-1.0, 1.0]`) into English text.
+pub fn ParakeetEngine.transcribe_f32(
+    engine: ParakeetEngine,
+    samples: [f32],
+) -> str needs { std.tasks.Tasks } fails { OnnxError } {
+    if samples.len() < 800u64 {
+        return ""
+    }
+    let (mel, n_frames) = engine.extractor.extract_f32(samples)
+    if n_frames == 0u64 {
+        return ""
+    }
+
+    let enc_outs = try {
+        engine.encoder.run_parallel([
+            ("audio_signal", onnx.Tensor.from_f32([1u64, PARAKEET_MELS, n_frames], move mel)),
+            ("length", onnx.Tensor.from_i64([1u64], [n_frames.to_i64()])),
+        ])?
+    } catch {
+        e => fail map_parakeet_err(e)
+    }
+    if enc_outs.len() < 2u64 || enc_outs[0].shape.len() != 3u64 {
+        fail OnnxError.InferenceFailed { message: "unexpected Parakeet encoder output shape" }
+    }
+    let enc_dim = enc_outs[0].shape[1]
+    let enc_t_full = enc_outs[0].shape[2]
+    let enc_t_valid = if !enc_outs[1].i64s.is_empty() && enc_outs[1].i64s[0] >= 0i64 {
+        let v = enc_outs[1].i64s[0].to_u64()
+        if v < enc_t_full { v } else { enc_t_full }
+    } else {
+        enc_t_full
+    }
+
+    // Greedy RNN-T decoding loop (blank = 1024, max 10 symbols per encoder frame)
+    let h_state = onnx.Tensor.zeros_f32([PARAKEET_PRED_LAYERS, 1u64, PARAKEET_PRED_HIDDEN])
+    let c_state = onnx.Tensor.zeros_f32([PARAKEET_PRED_LAYERS, 1u64, PARAKEET_PRED_HIDDEN])
+    let last_token: i64 = PARAKEET_BLANK_ID
+    let emitted: Vec<i64> = []
+
+    for t in 0u64..enc_t_valid {
+        let frame_vec: Vec<f32> = Vec.with_capacity(enc_dim)
+        for c in 0u64..enc_dim {
+            frame_vec.push(enc_outs[0].f32s[c * enc_t_full + t])
+        }
+        let frame_tensor = onnx.Tensor.from_f32([1u64, enc_dim, 1u64], move frame_vec)
+
+        for _ in 0u64..PARAKEET_MAX_SYMS_PER_STEP {
+            let dec_outs = try {
+                engine.decoder_joint.run_fast([
+                    ("encoder_outputs", frame_tensor.clone()),
+                    ("targets", onnx.Tensor.from_i64([1u64, 1u64], [last_token])),
+                    ("target_length", onnx.Tensor.from_i64([1u64], [1i64])),
+                    ("input_states_1", h_state.clone()),
+                    ("input_states_2", c_state.clone()),
+                ])?
+            } catch {
+                e => fail map_parakeet_err(e)
+            }
+            if dec_outs.len() < 4u64 || dec_outs[0].f32s.is_empty() {
+                fail OnnxError.InferenceFailed { message: "unexpected Parakeet decoder_joint output" }
+            }
+            let logits = dec_outs[0].f32s.view_of()
+            let best_id: u64 = 0u64
+            let best_val = logits[0]
+            for i in 1u64..logits.len() {
+                if logits[i] > best_val {
+                    best_val = logits[i]
+                    best_id = i
+                }
+            }
+            let tok = best_id.to_i64()
+            if tok == PARAKEET_BLANK_ID {
+                break
+            }
+            emitted.push(tok)
+            last_token = tok
+            h_state = dec_outs[2].clone()
+            c_state = dec_outs[3].clone()
+        }
+    }
+
+    decode_sentencepiece_ids(engine.pieces.view_of(), emitted.view_of())
+}
+
+/// Consumes and releases the pure-Blood Parakeet engine handle.
+pub fn ParakeetEngine.close(move engine: ParakeetEngine) {
+    let ParakeetEngine { guard, .. } = move engine
+    parakeet_guard_close(move guard)
+}

@@ -162,11 +162,12 @@ Lock {
     LockedDep {
       name: "onnx"
       url: "https://github.com/adonm/blood-onnx.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.1.0"
-      commit: "8a528c0453b9a632d13dc2173c20763574ebabf4"
-      hash: "blake3:84384ff54f8ceb9c23fa17f93202cc3dea5c65a9b8a332c092fc27498f24d6f1"
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "ff002bcf0f279529930b6f5090d913b66476578f"
+      hash: "blake3:99e39bc4c764f28a3cee19e5d9c10a66a98d038fdc94fe7659dea760b6033627"
       deps: ["blas", "proto"]
+      caps: [.Scheduler]
     }
     LockedDep {
       name: "openpgp"

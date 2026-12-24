@@ -1,9 +1,10 @@
 # Endpointing
 
 Lark keeps the mic open through thinking pauses, uses local pure-Blood CPU
-Silero VAD v6.3 and Smart Turn v3.2 (`lark_onnx` over `pkg/proto` + `pkg/blas`)
-to gate pauses, and submits normalized clips to local Hex STT (`parakeet_unified_en` via
-`hex service --embedded`) once speech pauses. **Send** ends recording
+Silero VAD v6.3 and Smart Turn v3.2 (`lark_onnx` over `adonm/blood-onnx`)
+to gate pauses, and submits normalized clips to in-process pure-Blood Parakeet
+STT (`parakeet_unified_en` INT8 via `lark_onnx.ParakeetEngine`) once speech
+pauses. **Send** ends recording
 immediately; **Cancel** discards it. The unified Blood host owns endpointing;
 firmware `v0.29.0` streams raw 16 kHz mono PCM strictly FIFO over TCP `v2`.
 
@@ -19,12 +20,12 @@ speech threshold, 120 ms minimum speech, and a 320 ms silence tail. A frame only
 counts as speech when Silero VAD is positive **and** its RMS clears an adaptive
 room floor (`blood/crates/lark_dsp/src/dsp.blood`). The floor is the 10th percentile of the
 first second of non-speech frames, then tracks upward slowly and downward
-instantly during non-speech. Before calling Hex STT, `normalize_pcm16_for_stt`
+instantly during non-speech. Before calling Parakeet STT, `normalize_pcm16_for_stt`
 removes DC offset and normalizes quiet clips against `min(overallRMS, p75RMS)`.
 
 | Rule | Default | Behaviour |
 | --- | ---: | --- |
-| Quiet probe & speculation | 180 ms | Launch one Hex STT probe once speech pauses; emit `turn.speculate` on non-filler text; cancel on new voiced speech |
+| Quiet probe & speculation | 180 ms | Launch one Parakeet STT probe once speech pauses; emit `turn.speculate` on non-filler text; cancel on new voiced speech |
 | Quiet commit | 400 ms | Gated silence; Smart Turn ≥ 0.90 and no incomplete trailing word |
 | Cap | 1,200 ms | Gated silence; commits regardless of transcript completeness (reuses in-flight quiet probe if it covers the utterance) |
 | Hesitation cap | 2,200 ms | Short or incomplete text with Smart Turn below 0.25 waits this long |

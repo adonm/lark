@@ -144,11 +144,11 @@ pub fn DcService.send_welcome_if_needed(
 }
 
 /// Decodes a 16 kHz mono WAV buffer (produced by `decode_voice_note_wav`) and transcribes it
-/// through `edge.transcribe_pcm` (Hex STT).
+/// through `edge.transcribe_pcm` (in-process Parakeet Unified EN STT).
 pub fn transcribe_voice_wav(
     edge: lark_edge.Edge,
     wav_bytes: [u8],
-) -> str needs { http.Client, std.sys.Clock } fails { DeltaChatError } {
+) -> str needs { std.tasks.Tasks } fails { DeltaChatError } {
     let wav = match (try lark_dsp.decode_wav16(wav_bytes)) {
         .Ok(w) => w,
         .Err(e) => fail DeltaChatError { msg: "invalid decoded voice WAV: ${std.text.show(e)}" },

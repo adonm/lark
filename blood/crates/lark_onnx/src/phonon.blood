@@ -1,0 +1,855 @@
+/// Pure-Blood Gradium Phonon 31M EN streaming TTS engine backed by `blood-onnx`.
+/// Zero C, zero FFI, zero ORT, zero external `ptts-openai-server` daemon.
+namespace lark_onnx
+
+priv const PHONON_NUM_LAYERS: u64 = 6u64
+priv const PHONON_NUM_HEADS: u64 = 8u64
+priv const PHONON_HEAD_DIM: u64 = 64u64
+priv const PHONON_LATENT_DIM: u64 = 32u64
+priv const PHONON_VOICE_DIM: u64 = 512u64
+priv const PHONON_TOK_AUDIO_BOS: i64 = 4i64
+priv const PHONON_TOK_AUDIO_PROMPT: i64 = 5i64
+priv const PHONON_TOK_AUDIO_LATENT: i64 = 6i64
+priv const PHONON_TEMP: f64 = 0.3
+priv const PHONON_EOS_THRESHOLD: f32 = 4.0f32
+priv const PHONON_MAX_CHUNK_TOKENS: u64 = 50u64
+priv const PHONON_FIRST_BLOCK_FRAMES: u64 = 1u64
+priv const PHONON_DECODE_BLOCK_FRAMES: u64 = 4u64
+priv const PHONON_MAX_PIECE_BYTES: u64 = 24u64
+
+/// Maps a curated Lark voice name (e.g. `"edwin"`) to its Gradium `phonon-voices` ID.
+pub fn phonon_gradium_voice_id(voice_name: str) -> str {
+    match std.text.ascii_lower_str(voice_name.trim()) {
+        "edwin" => "zUCxzrOrugTSis03",
+        "maeve" => "6PWnV0Nq4wu7RVBT",
+        "bryony" => "gfP44RlHwr2kEwk7",
+        "tilly" => "4rdlkbxRv4m3UQTW",
+        "imogen" => "gDT1nz7Ie36ZhL-C",
+        "pippa" => "uem82D50GRv2Dwma",
+        "toby" => "dME3IWyZBvmh1n1q",
+        "hugh" => "YyKcxPG7iIgS3jsK",
+        "reuben" => "CF0NgaMwHMMrHZn0",
+        "juniper" => "NIWIOv5vTi5eRMj8",
+        "sterling" => "6MFfc37kq0sBjBjy",
+        "zoey" => "NbpkqMVS3CJeq2j8",
+        "marlowe" => "Bla6SbVMczYnOhfK",
+        "hadley" => "bXwrkHhURL1VFJdG",
+        "miles" => "d9XCyhjo4JhkHF1d",
+        "everly" => "vjFyp2BcCyTlUmYb",
+        other => other,
+    }
+}
+
+// ---- Phonon Unigram SentencePiece Tokenizer ---------------------------------
+
+priv struct PhononTokenizer {
+    pieces: Vec<str>,
+    vocab: Map<str, (i64, f64)>,
+    unk_id: i64,
+    sentence_ends: Vec<i64>,
+    clause_ends: Vec<i64>,
+}
+
+priv fn push_metaspace(mut out: std.bytes.Bytes) {
+    out.push_byte(0xE2u8)
+    out.push_byte(0x96u8)
+    out.push_byte(0x81u8)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Normalizes input text for Phonon's Unigram SentencePiece model:
+/// maps smart punctuation/dashes/ellipsis, collapses whitespace, ensures terminal punctuation.
+pub fn phonon_normalize_text(text: str) -> str {
+    let stage1 = std.bytes.Bytes.with_capacity(text.len() + 8u64)
+    for cp in text.chars() {
+        if cp == 0x201Cu32 || cp == 0x201Du32 || cp == 0x00ABu32 || cp == 0x00BBu32 || cp == 0x201Eu32 || cp == 0x201Fu32 || cp == 0xFF02u32 {
+            stage1.push_byte('"')
+        } else if cp == 0x2018u32 || cp == 0x2019u32 || cp == 0x201Au32 || cp == 0x201Bu32 || cp == 0x2032u32 || cp == 0x00B4u32 || cp == 0x0060u32 || cp == 0xFF07u32 {
+            stage1.push_byte('\'')
+        } else if cp == 0x2010u32 || cp == 0x2011u32 || cp == 0x2012u32 || cp == 0x2015u32 {
+            stage1.push_byte('-')
+        } else if cp == 0x2026u32 {
+            stage1.push_byte('.')
+        } else if cp == ';' || cp == '(' || cp == ')' {
+            stage1.push_byte(',')
+            stage1.push_byte(' ')
+        } else if cp == 0x2013u32 || cp == 0x2014u32 || cp == '*' || cp == '[' || cp == ']' || cp == '{' || cp == '}' || cp == 0x2022u32 || cp == '\n' || cp == '\r' || cp == '\t' || cp == ' ' {
+            stage1.push_byte(' ')
+        } else if cp >= 0x1F000u32 && cp <= 0x1FAFFu32 {
+            stage1.push_byte(' ')
+        } else if cp >= 0x2600u32 && cp <= 0x27BFu32 {
+            stage1.push_byte(' ')
+        } else if cp == 0xFE0Fu32 || cp == 0x200Du32 {
+            ()
+        } else if cp < 0x20u32 {
+            stage1.push_byte(' ')
+        } else if cp < 0x80u32 {
+            stage1.push_byte(cp.to_u8())
+        } else if cp < 0x800u32 {
+            stage1.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+            stage1.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else if cp < 0x10000u32 {
+            stage1.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+            stage1.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            stage1.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else {
+            stage1.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+            stage1.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+            stage1.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            stage1.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        }
+    }
+    let s1 = stage1.to_str() ?? ""
+    // Collapse consecutive spaces and trim
+    let collapsed = std.bytes.Bytes.with_capacity(s1.len() + 2u64)
+    let prev_space = true
+    for i in 0u64..s1.len() {
+        let b = s1.byte(i)
+        if b == ' ' {
+            if !prev_space {
+                collapsed.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            collapsed.push_byte(b)
+            prev_space = false
+        }
+    }
+    let s2 = (collapsed.to_str() ?? "").trim()
+    // Strip trailing double quotes
+    let end = s2.len()
+    while end > 0u64 && s2.byte(end - 1u64) == '"' {
+        end -= 1u64
+    }
+    let s3: view str = s2[0u64..end]
+    let trimmed = s3.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    // Append '.' if ending in alphanumeric
+    let last_b = trimmed.byte(trimmed.len() - 1u64)
+    if is_ascii_alnum(last_b) || last_b >= 0x80u8 {
+        return "${trimmed}."
+    }
+    trimmed.clone()
+}
+
+priv fn load_phonon_tokenizer(path: str) -> PhononTokenizer needs { std.sys.Fs } fails { OnnxError } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            fail OnnxError.MissingModel { path: path.clone(), message: "cannot read Phonon tokenizer.json" }
+        }
+        std.sys.IoError { kind, .. } => {
+            fail OnnxError.IoFailed { path: path.clone(), message: kind.message() }
+        }
+    }
+    let root = std.json.Cursor.new(raw.view_of())
+    let model_c = try { root.field("model")? } catch {
+        std.json.Bad { .. } => fail OnnxError.SessionFailed { message: "Phonon tokenizer.json missing model" }
+    }
+    let unk_id: i64 = try { model_c.i64_or("unk_id", 0i64)? } catch {
+        std.json.Bad { .. } => 0i64
+    }
+    let vocab_c = try { model_c.field("vocab")? } catch {
+        std.json.Bad { .. } => fail OnnxError.SessionFailed { message: "Phonon tokenizer.json missing model.vocab" }
+    }
+
+    let pieces: Vec<str> = Vec.with_capacity(4096u64)
+    let vocab: Map<str, (i64, f64)> = Map.new()
+    let idx_i: i64 = 0i64
+    loop {
+        let elem_opt = try { vocab_c.next_elem()? } catch {
+            std.json.Bad { .. } => fail OnnxError.SessionFailed { message: "malformed Phonon vocab array" }
+        }
+        let .Some(entry_c) = elem_opt else { break }
+        let piece = try { entry_c.index(0u64)?.as_str()? } catch {
+            std.json.Bad { .. } => fail OnnxError.SessionFailed { message: "malformed Phonon vocab piece" }
+        }
+        let score = try { entry_c.index(1u64)?.as_f64()? } catch {
+            std.json.Bad { .. } => fail OnnxError.SessionFailed { message: "malformed Phonon vocab score" }
+        }
+        pieces.push(piece.clone())
+        let id = idx_i
+        idx_i += 1i64
+        // Skip internal NUL-prefixed control tokens from matching normal text
+        if piece.is_empty() || piece.byte(0u64) == 0u8 {
+            continue
+        }
+        vocab.insert(piece, (id, score))
+    }
+
+    let sentence_ends: Vec<i64> = []
+    for s in [".", "!", "...", "?"] {
+        if vocab.lookup(s) is .Some((id, _)) { sentence_ends.push(id) }
+    }
+    let clause_ends: Vec<i64> = []
+    for s in [",", ";", ":"] {
+        if vocab.lookup(s) is .Some((id, _)) { clause_ends.push(id) }
+    }
+
+    PhononTokenizer {
+        pieces: move pieces,
+        vocab: move vocab,
+        unk_id,
+        sentence_ends: move sentence_ends,
+        clause_ends: move clause_ends,
+    }
+}
+
+priv fn viterbi_encode_word(tok: PhononTokenizer, word: str, mut out_ids: Vec<i64>) {
+    let n = word.len()
+    if n == 0u64 { return }
+    let neg_inf: f64 = -1e18
+    let best_score: Vec<f64> = Vec.with_capacity(n + 1u64)
+    let best_prev: Vec<u64> = Vec.with_capacity(n + 1u64)
+    let best_id: Vec<i64> = Vec.with_capacity(n + 1u64)
+    for _ in 0u64..(n + 1u64) {
+        best_score.push(neg_inf)
+        best_prev.push(0u64)
+        best_id.push(tok.unk_id)
+    }
+    best_score[0] = 0.0
+
+    let i: u64 = 0u64
+    while i < n {
+        if !word.is_char_boundary(i) {
+            i += 1u64
+            continue
+        }
+        let base = best_score[i]
+        if base <= neg_inf * 0.5 {
+            i += 1u64
+            continue
+        }
+        let dec_one = std.text.decode_char(word, i)
+        let char_len = if dec_one.len > 0u64 { dec_one.len } else { 1u64 }
+        let matched_any = false
+
+        let j = i + char_len
+        while j <= n && (j - i) <= PHONON_MAX_PIECE_BYTES {
+            if word.is_char_boundary(j) {
+                let sub: view str = word[i..j]
+                if tok.vocab.lookup(sub) is .Some((id, sc)) {
+                    let cand = base + sc
+                    if cand > best_score[j] {
+                        best_score[j] = cand
+                        best_prev[j] = i
+                        best_id[j] = id
+                    }
+                    matched_any = true
+                }
+            }
+            if j == n { break }
+            let d_next = std.text.decode_char(word, j)
+            j += if d_next.len > 0u64 { d_next.len } else { 1u64 }
+        }
+
+        if !matched_any {
+            let j1 = i + char_len
+            let cand = base - 100.0
+            if cand > best_score[j1] {
+                best_score[j1] = cand
+                best_prev[j1] = i
+                best_id[j1] = tok.unk_id
+            }
+        }
+        i += char_len
+    }
+
+    let rev: Vec<i64> = []
+    let pos = n
+    while pos > 0u64 {
+        rev.push(best_id[pos])
+        let prev = best_prev[pos]
+        if prev >= pos { break }
+        pos = prev
+    }
+    let k = rev.len()
+    while k > 0u64 {
+        k -= 1u64
+        out_ids.push(rev[k])
+    }
+}
+
+/// Encodes English text into Phonon Unigram token IDs (normalizing and splitting on Metaspace).
+pub fn PhononTokenizer.encode(tok: PhononTokenizer, text: str) -> Vec<i64> {
+    let norm = phonon_normalize_text(text)
+    if norm.is_empty() {
+        return []
+    }
+    let ids: Vec<i64> = []
+    for part in norm.split(" ") {
+        if part.is_empty() { continue }
+        let buf = std.bytes.Bytes.with_capacity(part.len() + 3u64)
+        push_metaspace(mut buf)
+        for pi in 0u64..part.len() { buf.push_byte(part.byte(pi)) }
+        let word = buf.to_str() ?? ""
+        viterbi_encode_word(tok, word, mut ids)
+    }
+    ids
+}
+
+priv fn contains_i64(xs: [i64], v: i64) -> bool {
+    for x in xs {
+        if x == v { return true }
+    }
+    false
+}
+
+/// Splits token IDs into chunks of at most `max_tokens` at sentence/clause boundaries.
+priv fn split_phonon_token_chunks(tok: PhononTokenizer, ids: [i64], max_tokens: u64) -> Vec<Vec<i64>> {
+    if ids.len() <= max_tokens {
+        let single: Vec<i64> = Vec.with_capacity(ids.len())
+        for v in ids { single.push(v) }
+        return [move single]
+    }
+    let chunks: Vec<Vec<i64>> = []
+    let start: u64 = 0u64
+    let n = ids.len()
+    while start < n {
+        let limit = if start + max_tokens < n { start + max_tokens } else { n }
+        if limit == n {
+            let chunk: Vec<i64> = Vec.with_capacity(n - start)
+            for i in start..n { chunk.push(ids[i]) }
+            chunks.push(move chunk)
+            break
+        }
+        // Prefer sentence end, then clause end, then hard cut at limit
+        let cut = limit
+        let found = false
+        let scan = limit
+        while scan > start + 4u64 {
+            scan -= 1u64
+            if contains_i64(tok.sentence_ends.view_of(), ids[scan]) {
+                cut = scan + 1u64
+                found = true
+                break
+            }
+        }
+        if !found {
+            let scan2 = limit
+            while scan2 > start + 4u64 {
+                scan2 -= 1u64
+                if contains_i64(tok.clause_ends.view_of(), ids[scan2]) {
+                    cut = scan2 + 1u64
+                    break
+                }
+            }
+        }
+        let chunk: Vec<i64> = Vec.with_capacity(cut - start)
+        for i in start..cut { chunk.push(ids[i]) }
+        chunks.push(move chunk)
+        start = cut
+    }
+    chunks
+}
+
+// ---- Safetensors Voice Prompt Loader ----------------------------------------
+
+priv fn st_read_le_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32) | (b[off + 2u64].to_u32() << 16u32) | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn st_read_le_u64(b: [u8], off: u64) -> u64 {
+    st_read_le_u32(b, off).to_u64() | (st_read_le_u32(b, off + 4u64).to_u64() << 32u64)
+}
+
+/// Loads a Gradium Phonon `.safetensors` voice prompt (`speaker_wavs` `[1, 512, frames]`)
+/// and transposes it into `[1, frames, 512]` f32 ready for `flow_lm.onnx`.
+pub fn load_phonon_voice_safetensors(path: str) -> onnx.Tensor needs { std.sys.Fs } fails { OnnxError } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            fail OnnxError.MissingModel { path: path.clone(), message: "cannot read Phonon voice safetensors" }
+        }
+        std.sys.IoError { kind, .. } => {
+            fail OnnxError.IoFailed { path: path.clone(), message: kind.message() }
+        }
+    }
+    if raw.len() < 16u64 {
+        fail OnnxError.InvalidInput { message: "truncated Phonon safetensors file" }
+    }
+    let hlen = st_read_le_u64(raw.view_of(), 0u64)
+    if 8u64 + hlen > raw.len() {
+        fail OnnxError.InvalidInput { message: "corrupt Phonon safetensors header length" }
+    }
+    let hdr_bytes = raw.slice(8u64, 8u64 + hlen)
+    let hdr = std.json.Cursor.new(hdr_bytes.view_of())
+    let entry = try { hdr.field("speaker_wavs")? } catch {
+        std.json.Bad { .. } => fail OnnxError.InvalidInput { message: "Phonon safetensors missing speaker_wavs tensor" }
+    }
+    let shape_c = try { entry.field("shape")? } catch {
+        std.json.Bad { .. } => fail OnnxError.InvalidInput { message: "speaker_wavs missing shape" }
+    }
+    let dim_c = try { shape_c.index(1u64)?.as_u64()? } catch {
+        std.json.Bad { .. } => fail OnnxError.InvalidInput { message: "speaker_wavs shape[1] invalid" }
+    }
+    let frames = try { shape_c.index(2u64)?.as_u64()? } catch {
+        std.json.Bad { .. } => fail OnnxError.InvalidInput { message: "speaker_wavs shape[2] invalid" }
+    }
+    if dim_c != PHONON_VOICE_DIM || frames == 0u64 {
+        fail OnnxError.InvalidInput { message: "unexpected speaker_wavs shape [1, ${dim_c}, ${frames}]" }
+    }
+    let offs_c = try { entry.field("data_offsets")? } catch {
+        std.json.Bad { .. } => fail OnnxError.InvalidInput { message: "speaker_wavs missing data_offsets" }
+    }
+    let rel_start = try { offs_c.index(0u64)?.as_u64()? } catch {
+        std.json.Bad { .. } => fail OnnxError.InvalidInput { message: "speaker_wavs data_offsets[0] invalid" }
+    }
+    let data_off = 8u64 + hlen + rel_start
+    let need_bytes = frames * PHONON_VOICE_DIM * 4u64
+    if data_off + need_bytes > raw.len() {
+        fail OnnxError.InvalidInput { message: "Phonon safetensors data out of bounds" }
+    }
+    let out: Vec<f32> = Vec.with_capacity(frames * PHONON_VOICE_DIM)
+    for t in 0u64..frames {
+        for c in 0u64..PHONON_VOICE_DIM {
+            let idx = c * frames + t
+            let bits = st_read_le_u32(raw.view_of(), data_off + idx * 4u64)
+            out.push(std.f32.from_bits(bits))
+        }
+    }
+    onnx.Tensor.from_f32([1u64, frames, PHONON_VOICE_DIM], move out)
+}
+
+// ---- 24 kHz f32 -> 16 kHz s16le PCM Streaming Resampler ---------------------
+
+@derive(Copy)
+priv struct Resampler24To16 {
+    pos: f64,
+    prev: f32,
+    has_prev: bool,
+}
+
+priv fn Resampler24To16.new() -> Resampler24To16 {
+    Resampler24To16 { pos: 0.0, prev: 0.0f32, has_prev: false }
+}
+
+priv fn f32_to_pcm16_sample(v: f32) -> i16 {
+    let clamped = if v > 1.0f32 { 1.0f32 } else if v < -1.0f32 { -1.0f32 } else { v }
+    let scaled = std.f32.round(clamped * 32767.0f32)
+    if scaled > 32767.0f32 { return 32767i16 }
+    if scaled < -32768.0f32 { return -32768i16 }
+    scaled.to_i16()
+}
+
+priv fn Resampler24To16.push_f32_24k(mut rs: Resampler24To16, samples_24k: [f32]) -> Vec<u8> {
+    let n = samples_24k.len()
+    if n == 0u64 { return [] }
+    let est_out = ((n * 2u64) / 3u64 + 4u64) * 2u64
+    let out: Vec<u8> = Vec.with_capacity(est_out)
+    let step: f64 = 1.5 // 24000 / 16000
+    let n_f = n.to_f64()
+
+    while rs.pos < n_f - 1.0 {
+        let s: f32 = if rs.pos < 0.0 {
+            let frac = (rs.pos + 1.0).to_f32()
+            rs.prev * (1.0f32 - frac) + samples_24k[0] * frac
+        } else {
+            let idx = std.f64.floor(rs.pos).to_u64()
+            let frac = (rs.pos - idx.to_f64()).to_f32()
+            samples_24k[idx] * (1.0f32 - frac) + samples_24k[idx + 1u64] * frac
+        }
+        let pcm = f32_to_pcm16_sample(s)
+        let raw = pcm.to_u16()
+        out.push((raw & 0xFFu16).to_u8())
+        out.push(((raw >> 8u16) & 0xFFu16).to_u8())
+        rs.pos += step
+    }
+    rs.prev = samples_24k[n - 1u64]
+    rs.has_prev = true
+    rs.pos -= n_f
+    out
+}
+
+// ---- Box-Muller Gaussian Noise Helper ---------------------------------------
+
+priv fn random_gaussian_noise(scale: f64) -> onnx.Tensor needs { std.sys.Random } {
+    let vals: Vec<f32> = Vec.with_capacity(PHONON_LATENT_DIM)
+    let pairs = PHONON_LATENT_DIM / 2u64
+    let rbuf = match (try std.sys.Random.bytes(pairs * 16u64)) {
+        .Ok(b) => move b,
+        .Err(_) => return onnx.Tensor.zeros_f32([1u64, PHONON_LATENT_DIM]),
+    }
+    if rbuf.len() < pairs * 16u64 {
+        return onnx.Tensor.zeros_f32([1u64, PHONON_LATENT_DIM])
+    }
+    for i in 0u64..pairs {
+        let b0 = st_read_le_u64(rbuf.view_of(), i * 16u64)
+        let b1 = st_read_le_u64(rbuf.view_of(), i * 16u64 + 8u64)
+        // Map u64 to (0, 1] open at 0 so ln(u1) is always finite
+        let u1 = ((b0 >> 11u64).to_f64() + 1.0) / 9007199254740993.0
+        let u2 = (b1 >> 11u64).to_f64() / 9007199254740992.0
+        let r = std.f64.sqrt(-2.0 * std.f64.ln(u1)) * scale
+        let theta = 2.0 * std.f64.PI * u2
+        vals.push((r * std.f64.cos(theta)).to_f32())
+        vals.push((r * std.f64.sin(theta)).to_f32())
+    }
+    onnx.Tensor.from_f32([1u64, PHONON_LATENT_DIM], move vals)
+}
+
+// ---- Phonon 31M EN Streaming Engine -----------------------------------------
+
+priv fn phonon_past_name(layer: u64, is_key: bool) -> str {
+    if is_key { "past.${layer}.key" } else { "past.${layer}.value" }
+}
+
+priv fn initial_mimi_state() -> Vec<(str, onnx.Tensor)> {
+    [
+        ("state.position", onnx.Tensor.zeros_i64([1u64])),
+        ("state.upsample", onnx.Tensor.zeros_f32([1u64, 512u64, 16u64])),
+        ("state.attention.0.key", onnx.Tensor.zeros_f32([1u64, 8u64, 250u64, 64u64])),
+        ("state.attention.0.value", onnx.Tensor.zeros_f32([1u64, 8u64, 250u64, 64u64])),
+        ("state.attention.1.key", onnx.Tensor.zeros_f32([1u64, 8u64, 250u64, 64u64])),
+        ("state.attention.1.value", onnx.Tensor.zeros_f32([1u64, 8u64, 250u64, 64u64])),
+        ("state.seanet.0", onnx.Tensor.zeros_f32([1u64, 512u64, 6u64])),
+        ("state.seanet.1", onnx.Tensor.zeros_f32([1u64, 256u64, 6u64])),
+        ("state.seanet.2", onnx.Tensor.zeros_f32([1u64, 256u64, 2u64])),
+        ("state.seanet.4", onnx.Tensor.zeros_f32([1u64, 128u64, 5u64])),
+        ("state.seanet.5", onnx.Tensor.zeros_f32([1u64, 128u64, 2u64])),
+        ("state.seanet.7", onnx.Tensor.zeros_f32([1u64, 64u64, 4u64])),
+        ("state.seanet.8", onnx.Tensor.zeros_f32([1u64, 64u64, 2u64])),
+        ("state.seanet.10", onnx.Tensor.zeros_f32([1u64, 64u64, 2u64])),
+    ]
+}
+
+priv fn mimi_state_names() -> Vec<str> {
+    [
+        "state.position",
+        "state.upsample",
+        "state.attention.0.key",
+        "state.attention.0.value",
+        "state.attention.1.key",
+        "state.attention.1.value",
+        "state.seanet.0",
+        "state.seanet.1",
+        "state.seanet.2",
+        "state.seanet.4",
+        "state.seanet.5",
+        "state.seanet.7",
+        "state.seanet.8",
+        "state.seanet.10",
+    ]
+}
+
+priv fn map_phonon_err(move err: onnx.Error) -> OnnxError {
+    match move err {
+        onnx.Error.DecodeFailed { message }
+        | onnx.Error.CompileFailed { message } => OnnxError.SessionFailed { message }
+        onnx.Error.InvalidInput { message } => OnnxError.InvalidInput { message }
+        onnx.Error.InferenceFailed { message } => OnnxError.InferenceFailed { message }
+    }
+}
+
+/// Pure-Blood Gradium Phonon 31M EN streaming TTS engine.
+/// Thread-safe across concurrent synthesis calls; caches per-voice KV-cache prefills.
+/// Structurally linear (via `Mutex`): release with `PhononEngine.close(move engine)`.
+pub struct PhononEngine {
+    priv flow_lm: onnx.CompiledGraph
+    priv mimi_decoder: onnx.CompiledGraph
+    priv tokenizer: PhononTokenizer
+    priv voices_dir: str
+    priv voice_caches: std.sync.Mutex<Map<str, Vec<onnx.Tensor>>>
+}
+
+priv struct PhononPaths {
+    pub flow_lm: str
+    pub mimi_decoder: str
+    pub tokenizer: str
+    pub voices_dir: str
+}
+
+/// Verifies pinned SHA-256 digests and compiles Gradium Phonon 31M EN in pure Blood.
+pub fn PhononEngine.open(models_dir: str) -> PhononEngine needs { std.sys.Fs } fails { OnnxError } {
+    let fl_path = std.path.join(models_dir, PHONON_FLOW_LM_MODEL)
+    let dec_path = std.path.join(models_dir, PHONON_MIMI_DECODER_MODEL)
+    let tok_path = std.path.join(models_dir, PHONON_TOKENIZER_MODEL)
+    verify_file_sha256(fl_path, PHONON_FLOW_LM_SHA256)?
+    verify_file_sha256(dec_path, PHONON_MIMI_DECODER_SHA256)?
+    verify_file_sha256(tok_path, PHONON_TOKENIZER_SHA256)?
+    let voices_dir = std.path.join(models_dir, PHONON_VOICES_SUBDIR)
+    open_phonon_paths(PhononPaths {
+        flow_lm: fl_path,
+        mimi_decoder: dec_path,
+        tokenizer: tok_path,
+        voices_dir,
+    })?
+}
+
+priv fn open_phonon_paths(paths: PhononPaths) -> PhononEngine needs { std.sys.Fs } fails { OnnxError } {
+    let flow_lm = load_compiled_onnx(paths.flow_lm)?
+    let mimi_decoder = load_compiled_onnx(paths.mimi_decoder)?
+    let tokenizer = load_phonon_tokenizer(paths.tokenizer)?
+    PhononEngine {
+        flow_lm: move flow_lm,
+        mimi_decoder: move mimi_decoder,
+        tokenizer: move tokenizer,
+        voices_dir: paths.voices_dir.clone(),
+        voice_caches: std.sync.Mutex.new(Map.new()),
+    }
+}
+
+priv fn resolve_voice_file(voices_dir: str, voice_name: str) -> str needs { std.sys.Fs } fails { OnnxError } {
+    let clean = std.text.ascii_lower_str(voice_name.trim())
+    let effective = if clean.is_empty() { "edwin" } else { clean }
+    let gid = phonon_gradium_voice_id(effective)
+
+    let c1 = std.path.join(voices_dir, "${effective}.safetensors")
+    if (try std.sys.Fs.exists(c1)) is .Ok(true) { return c1 }
+    let c2 = std.path.join(voices_dir, "${gid}.safetensors")
+    if (try std.sys.Fs.exists(c2)) is .Ok(true) { return c2 }
+    // Fallback to default Edwin voice if requested voice file is missing
+    let c3 = std.path.join(voices_dir, "edwin.safetensors")
+    if (try std.sys.Fs.exists(c3)) is .Ok(true) { return c3 }
+    let c4 = std.path.join(voices_dir, "zUCxzrOrugTSis03.safetensors")
+    if (try std.sys.Fs.exists(c4)) is .Ok(true) { return c4 }
+    fail OnnxError.MissingModel {
+        path: c1,
+        message: "missing Phonon voice safetensors for '${effective}' in ${voices_dir}",
+    }
+}
+
+priv fn PhononEngine.get_or_prefill_voice(
+    engine: PhononEngine,
+    voice_name: str,
+) -> Vec<onnx.Tensor> needs { std.sys.Fs, std.tasks.Tasks } fails { OnnxError } {
+    let key = std.text.ascii_lower_str(voice_name.trim())
+    let eff_key = if key.is_empty() { "edwin" } else { key }
+    let cached: Option<Vec<onnx.Tensor>> = engine.voice_caches.with { cache =>
+        if cache.lookup(eff_key) is .Some(v) { .Some(v.clone()) } else { .None }
+    }
+    if cached is .Some(kv) {
+        return move kv
+    }
+
+    let voice_path = resolve_voice_file(engine.voices_dir, eff_key)?
+    let voice = load_phonon_voice_safetensors(voice_path)?
+    let frames = voice.shape[1]
+    let prompt_ids: Vec<i64> = Vec.with_capacity(frames)
+    for _ in 0u64..frames { prompt_ids.push(PHONON_TOK_AUDIO_PROMPT) }
+
+    let inp: Vec<(str, onnx.Tensor)> = [
+        ("input_ids", onnx.Tensor.from_i64([1u64, frames], move prompt_ids)),
+        ("voice", move voice),
+        ("latent", onnx.Tensor.zeros_f32([1u64, frames, PHONON_LATENT_DIM])),
+        ("noise", onnx.Tensor.zeros_f32([1u64, PHONON_LATENT_DIM])),
+    ]
+    for l in 0u64..PHONON_NUM_LAYERS {
+        inp.push((phonon_past_name(l, true), onnx.Tensor.zeros_f32([1u64, PHONON_NUM_HEADS, 0u64, PHONON_HEAD_DIM])))
+        inp.push((phonon_past_name(l, false), onnx.Tensor.zeros_f32([1u64, PHONON_NUM_HEADS, 0u64, PHONON_HEAD_DIM])))
+    }
+
+    let outs = try {
+        engine.flow_lm.run_parallel(inp.view_of())?
+    } catch {
+        e => fail map_phonon_err(e)
+    }
+    if outs.len() < 4u64 + PHONON_NUM_LAYERS * 2u64 {
+        fail OnnxError.InferenceFailed { message: "unexpected flow_lm prefill output count" }
+    }
+    let kv: Vec<onnx.Tensor> = Vec.with_capacity(PHONON_NUM_LAYERS * 2u64)
+    for idx in 4u64..(4u64 + PHONON_NUM_LAYERS * 2u64) {
+        kv.push(outs[idx].clone())
+    }
+    engine.voice_caches.with { mut cache =>
+        cache.insert(eff_key.clone(), kv.clone())
+    }
+    move kv
+}
+
+/// Pre-warms a voice's 125-frame KV-cache so the first utterance starts immediately.
+pub fn PhononEngine.warm_voice(
+    engine: PhononEngine,
+    voice_name: str,
+) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { OnnxError } {
+    let _ = engine.get_or_prefill_voice(voice_name)?
+}
+
+priv fn PhononEngine.decode_mimi_block(
+    engine: PhononEngine,
+    latents_flat: [f32],
+    n_frames: u64,
+    state: [(str, onnx.Tensor)],
+) -> (Vec<f32>, Vec<(str, onnx.Tensor)>) needs { std.tasks.Tasks } fails { OnnxError } {
+    let lv: Vec<f32> = Vec.with_capacity(latents_flat.len())
+    for v in latents_flat { lv.push(v) }
+    let inp: Vec<(str, onnx.Tensor)> = Vec.with_capacity(1u64 + state.len())
+    inp.push(("audio_latents", onnx.Tensor.from_f32([1u64, n_frames, PHONON_LATENT_DIM], move lv)))
+    for i in 0u64..state.len() {
+        let (nm, t) = state[i]
+        inp.push((nm.clone(), t.clone()))
+    }
+    let outs = try {
+        engine.mimi_decoder.run_parallel(inp.view_of())?
+    } catch {
+        e => fail map_phonon_err(e)
+    }
+    let names = mimi_state_names()
+    if outs.len() < 1u64 + names.len() {
+        fail OnnxError.InferenceFailed { message: "unexpected mimi_decoder output count" }
+    }
+    let next_state: Vec<(str, onnx.Tensor)> = Vec.with_capacity(names.len())
+    for i in 0u64..names.len() {
+        next_state.push((names[i].clone(), outs[1u64 + i].clone()))
+    }
+    (outs[0].f32s.clone(), move next_state)
+}
+
+/// Streams synthesized 16 kHz mono s16le PCM chunks to `on_chunk`.
+/// Stops early if `on_chunk` returns `false`. Returns total PCM bytes emitted.
+pub fn PhononEngine.stream_pcm16(
+    engine: PhononEngine,
+    text: str,
+    voice_name: str,
+    deterministic: bool,
+    on_chunk: |[u8]| -> bool from { on_chunk },
+) -> u64 needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { OnnxError } {
+    let all_ids = engine.tokenizer.encode(text)
+    if all_ids.is_empty() {
+        return 0u64
+    }
+    let voice_kv = engine.get_or_prefill_voice(voice_name)?
+    let chunks = split_phonon_token_chunks(engine.tokenizer, all_ids.view_of(), PHONON_MAX_CHUNK_TOKENS)
+    let noise_scale = std.f64.sqrt(PHONON_TEMP)
+    let total_bytes: u64 = 0u64
+
+    for chunk_ids in chunks {
+        let n_text = chunk_ids.len()
+        if n_text == 0u64 { continue }
+        let frames_after_eos: i64 = if n_text <= 8u64 { 3i64 } else { 1i64 }
+        let max_frames = std.f64.ceil((n_text.to_f64() / 3.0 + 2.0) * 12.5).to_u64()
+
+        // Step 0: text tokens + audio_bos (4)
+        let seq_ids: Vec<i64> = Vec.with_capacity(n_text + 1u64)
+        for id in chunk_ids { seq_ids.push(id) }
+        seq_ids.push(PHONON_TOK_AUDIO_BOS)
+        let n_seq = seq_ids.len()
+
+        let step0_in: Vec<(str, onnx.Tensor)> = [
+            ("input_ids", onnx.Tensor.from_i64([1u64, n_seq], move seq_ids)),
+            ("voice", onnx.Tensor.zeros_f32([1u64, n_seq, PHONON_VOICE_DIM])),
+            ("latent", onnx.Tensor.zeros_f32([1u64, n_seq, PHONON_LATENT_DIM])),
+            ("noise", if deterministic { onnx.Tensor.zeros_f32([1u64, PHONON_LATENT_DIM]) } else { random_gaussian_noise(noise_scale) }),
+        ]
+        for l in 0u64..PHONON_NUM_LAYERS {
+            step0_in.push((phonon_past_name(l, true), voice_kv[l * 2u64].clone()))
+            step0_in.push((phonon_past_name(l, false), voice_kv[l * 2u64 + 1u64].clone()))
+        }
+
+        let cur_out = try {
+            engine.flow_lm.run_parallel(step0_in.view_of())?
+        } catch {
+            e => fail map_phonon_err(e)
+        }
+
+        let mimi_state = initial_mimi_state()
+        let resampler = Resampler24To16.new()
+        let pending_latents: Vec<f32> = []
+        let pending_frames: u64 = 0u64
+        let decoded_any = false
+        let remaining_eos: i64 = -1i64
+        let frame_idx: u64 = 0u64
+        let cancelled = false
+
+        loop {
+            for j in 0u64..PHONON_LATENT_DIM {
+                pending_latents.push(cur_out[1].f32s[j])
+            }
+            pending_frames += 1u64
+            let eos_logit = cur_out[2].f32s[0]
+            frame_idx += 1u64
+
+            let want_block = if decoded_any { PHONON_DECODE_BLOCK_FRAMES } else { PHONON_FIRST_BLOCK_FRAMES }
+            if pending_frames >= want_block {
+                let (wav_24k, next_ms) = engine.decode_mimi_block(
+                    pending_latents.view_of(),
+                    pending_frames,
+                    mimi_state.view_of(),
+                )?
+                mimi_state = move next_ms
+                pending_latents.clear()
+                pending_frames = 0u64
+                decoded_any = true
+                let pcm16 = resampler.push_f32_24k(wav_24k.view_of())
+                if !pcm16.is_empty() {
+                    total_bytes += pcm16.len()
+                    if !on_chunk(pcm16.view_of()) {
+                        cancelled = true
+                        break
+                    }
+                }
+            }
+
+            if remaining_eos < 0i64 && eos_logit > PHONON_EOS_THRESHOLD {
+                remaining_eos = frames_after_eos
+            }
+            let done = remaining_eos == 0i64
+            if remaining_eos > 0i64 {
+                remaining_eos -= 1i64
+            }
+            if done || frame_idx >= max_frames {
+                break
+            }
+
+            let next_lat = cur_out[0].f32s.clone()
+            let step_in: Vec<(str, onnx.Tensor)> = [
+                ("input_ids", onnx.Tensor.from_i64([1u64, 1u64], [PHONON_TOK_AUDIO_LATENT])),
+                ("voice", onnx.Tensor.zeros_f32([1u64, 1u64, PHONON_VOICE_DIM])),
+                ("latent", onnx.Tensor.from_f32([1u64, 1u64, PHONON_LATENT_DIM], move next_lat)),
+                ("noise", if deterministic { onnx.Tensor.zeros_f32([1u64, PHONON_LATENT_DIM]) } else { random_gaussian_noise(noise_scale) }),
+            ]
+            for l in 0u64..PHONON_NUM_LAYERS {
+                step_in.push((phonon_past_name(l, true), cur_out[4u64 + l * 2u64].clone()))
+                step_in.push((phonon_past_name(l, false), cur_out[4u64 + l * 2u64 + 1u64].clone()))
+            }
+            cur_out = try {
+                engine.flow_lm.run_fast(step_in.view_of())?
+            } catch {
+                e => fail map_phonon_err(e)
+            }
+        }
+
+        if cancelled {
+            break
+        }
+        if pending_frames > 0u64 {
+            let (wav_24k, _) = engine.decode_mimi_block(
+                pending_latents.view_of(),
+                pending_frames,
+                mimi_state.view_of(),
+            )?
+            let pcm16 = resampler.push_f32_24k(wav_24k.view_of())
+            if !pcm16.is_empty() {
+                total_bytes += pcm16.len()
+                let _ = on_chunk(pcm16.view_of())
+            }
+        }
+    }
+    total_bytes
+}
+
+/// Synthesizes complete 16 kHz mono s16le PCM bytes for `text` using `voice_name`.
+pub fn PhononEngine.synthesize_pcm16(
+    engine: PhononEngine,
+    text: str,
+    voice_name: str,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { OnnxError } {
+    let out: Vec<u8> = []
+    let _ = engine.stream_pcm16(text, voice_name, false) { chunk =>
+        for b in chunk { out.push(b) }
+        true
+    }?
+    move out
+}
+
+/// Consumes and releases the pure-Blood Phonon engine handle.
+pub fn PhononEngine.close(move engine: PhononEngine) {
+    let PhononEngine { voice_caches, .. } = move engine
+    let _ = std.sync.Mutex.into_inner(move voice_caches)
+}

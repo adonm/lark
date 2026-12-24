@@ -10,7 +10,31 @@ priv const SMART_TURN_MODEL_NAME: str = "smart-turn-v3.2-gpu.onnx"
 priv const SMART_TURN_MODEL_URL: str = "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-gpu.onnx"
 priv const SMART_TURN_MODEL_SHA256: str = "ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be"
 
-priv const DOWNLOAD_MAX_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+priv const PARAKEET_ENCODER_NAME: str = "parakeet-unified-en-0.6b-encoder.int8.onnx"
+priv const PARAKEET_ENCODER_URL: str = "https://huggingface.co/eschmidbauer/parakeet-unified-en-0.6b-onnx/resolve/main/onnx_int8/encoder.int8.onnx"
+priv const PARAKEET_ENCODER_SHA256: str = "8c430baee5a815b4ceee861f5f51b5b44db5836623ab2bfe9d0386e57b3f25ab"
+
+priv const PARAKEET_DECODER_NAME: str = "parakeet-unified-en-0.6b-decoder_joint.int8.onnx"
+priv const PARAKEET_DECODER_URL: str = "https://huggingface.co/eschmidbauer/parakeet-unified-en-0.6b-onnx/resolve/main/onnx_int8/decoder_joint.int8.onnx"
+priv const PARAKEET_DECODER_SHA256: str = "26a9f0ffb682cf2a712ac86e2e11b6da932f9860f70dc996841cba6392010b55"
+
+priv const PARAKEET_TOKENIZER_NAME: str = "parakeet-unified-en-0.6b-tokenizer.model"
+priv const PARAKEET_TOKENIZER_URL: str = "https://huggingface.co/eschmidbauer/parakeet-unified-en-0.6b-onnx/resolve/main/onnx_int8/tokenizer.model"
+priv const PARAKEET_TOKENIZER_SHA256: str = "07d4e5a63840a53ab2d4d106d2874768143fb3fbdd47938b3910d2da05bfb0a9"
+
+priv const PHONON_FLOW_LM_NAME: str = "phonon-31m-en-flow_lm.onnx"
+priv const PHONON_FLOW_LM_URL: str = "https://huggingface.co/rasa/phonon-31m-en-onnx/resolve/main/onnx/flow_lm.onnx"
+priv const PHONON_FLOW_LM_SHA256: str = "239cb0b4ead008e6d974b3d86160852e028b1a7869cfa6c8fb6c300a42ea06b5"
+
+priv const PHONON_MIMI_NAME: str = "phonon-31m-en-mimi_decoder.onnx"
+priv const PHONON_MIMI_URL: str = "https://huggingface.co/rasa/phonon-31m-en-onnx/resolve/main/onnx/mimi_decoder.onnx"
+priv const PHONON_MIMI_SHA256: str = "768ce9fea949fc3e5d9d27ec11baae6776d208091b3fe6d8961e210e83512abf"
+
+priv const PHONON_TOKENIZER_NAME: str = "phonon-31m-en-tokenizer.json"
+priv const PHONON_TOKENIZER_URL: str = "https://huggingface.co/rasa/phonon-31m-en-onnx/resolve/main/tokenizer.json"
+priv const PHONON_TOKENIZER_SHA256: str = "28161547feed30fa70e9ce6da0b791835db9c9720683d87f17e0327f01687cc5"
+
+priv const DOWNLOAD_MAX_BYTES: u64 = 800u64 * 1024u64 * 1024u64
 priv const DOWNLOAD_MAX_REDIRECTS: u64 = 8u64
 
 /// Computes the lowercase hex SHA-256 digest of a file on disk (`None` if missing/unreadable).
@@ -274,6 +298,69 @@ pub fn run_host_deploy(
         expected_sha256: SMART_TURN_MODEL_SHA256,
         label: "Smart Turn v3.2 fp32 model",
     })?
+    let _ = download_verified_asset(VerifiedAssetSpec {
+        url: PARAKEET_ENCODER_URL,
+        dest: std.path.join(models_dir, PARAKEET_ENCODER_NAME),
+        expected_sha256: PARAKEET_ENCODER_SHA256,
+        label: "Parakeet Unified EN 0.6B INT8 encoder",
+    })?
+    let _ = download_verified_asset(VerifiedAssetSpec {
+        url: PARAKEET_DECODER_URL,
+        dest: std.path.join(models_dir, PARAKEET_DECODER_NAME),
+        expected_sha256: PARAKEET_DECODER_SHA256,
+        label: "Parakeet Unified EN 0.6B INT8 decoder/joint",
+    })?
+    let _ = download_verified_asset(VerifiedAssetSpec {
+        url: PARAKEET_TOKENIZER_URL,
+        dest: std.path.join(models_dir, PARAKEET_TOKENIZER_NAME),
+        expected_sha256: PARAKEET_TOKENIZER_SHA256,
+        label: "Parakeet Unified EN 0.6B tokenizer",
+    })?
+    let _ = download_verified_asset(VerifiedAssetSpec {
+        url: PHONON_FLOW_LM_URL,
+        dest: std.path.join(models_dir, PHONON_FLOW_LM_NAME),
+        expected_sha256: PHONON_FLOW_LM_SHA256,
+        label: "Gradium Phonon 31M EN flow_lm",
+    })?
+    let _ = download_verified_asset(VerifiedAssetSpec {
+        url: PHONON_MIMI_URL,
+        dest: std.path.join(models_dir, PHONON_MIMI_NAME),
+        expected_sha256: PHONON_MIMI_SHA256,
+        label: "Gradium Phonon 31M EN mimi_decoder",
+    })?
+    let _ = download_verified_asset(VerifiedAssetSpec {
+        url: PHONON_TOKENIZER_URL,
+        dest: std.path.join(models_dir, PHONON_TOKENIZER_NAME),
+        expected_sha256: PHONON_TOKENIZER_SHA256,
+        label: "Gradium Phonon 31M EN tokenizer",
+    })?
+    let voices_dir = std.path.join(models_dir, "phonon-voices")
+    let voice_specs: [(str, str, str); 16] = [
+        ("edwin", "zUCxzrOrugTSis03", "ff1d0735b8b45710462b1d1f846da040f970c6eb62c7c2f36dbfb8e5bde74f1e"),
+        ("maeve", "6PWnV0Nq4wu7RVBT", "56494ee67d533ad227ff0dfd0b1c13ff5aa91f1ad6e596e66c2986ba3005e844"),
+        ("bryony", "gfP44RlHwr2kEwk7", "bcc207a73b7885e45b49ab633d3377a10158292e3a7cef9cd6764ad107f1cb9b"),
+        ("tilly", "4rdlkbxRv4m3UQTW", "1825368996affd46d115dc77a8e3b0b07dbc375e86109f8e3db44897d842c079"),
+        ("imogen", "gDT1nz7Ie36ZhL-C", "1980ab3c35fa98a25b5f3b5e643fd852e14ca8a12a4a26b06aaf1abf2a8c68b1"),
+        ("pippa", "uem82D50GRv2Dwma", "d41a8f01d6e33450f1ce062d332914da10beee99e585dab531750706f187c48a"),
+        ("toby", "dME3IWyZBvmh1n1q", "09ab315c7f4b72b4d71e66cb756184cedfb1f14d222d096e115bf95bfe7b29dc"),
+        ("hugh", "YyKcxPG7iIgS3jsK", "3169d74b47a54d1eb15e4c243f56393abe9fe90c7e1c308ecf96ee67618b152a"),
+        ("reuben", "CF0NgaMwHMMrHZn0", "dc537478eaadc1a5257fcda2e3501ab81e14c111a5d95a5838f350db2afd0f1a"),
+        ("juniper", "NIWIOv5vTi5eRMj8", "444378eb06b7c492b86e8fc7d13e4db1a3c0cf3e68891a960bf6f0a41a13ef35"),
+        ("sterling", "6MFfc37kq0sBjBjy", "0447c106505097813fd0101518973934e288341b187adbfb2d0bf9b4c9a0c02e"),
+        ("zoey", "NbpkqMVS3CJeq2j8", "97c7f8c253413574406ab80dd23f49c3ebb2517163b00a9bf86b9c4cf43e7e23"),
+        ("marlowe", "Bla6SbVMczYnOhfK", "f739e8c4c76ee7f92e7c94a82002748c8cd22e99582ac49f7b9b94cd63786e18"),
+        ("hadley", "bXwrkHhURL1VFJdG", "a879938aa9a2df0a8220bdadef88137929f71e887bd91e7db205bd5fa11661d2"),
+        ("miles", "d9XCyhjo4JhkHF1d", "eab20e4f159b48cfbc01b1885804e24f681f80e7a64f909182763a4e3361bee8"),
+        ("everly", "vjFyp2BcCyTlUmYb", "958ea94da14f46dd48c7f64adac11ed2ad2aa45f7ccd165dfebab5272664402e"),
+    ]
+    for (vname, vid, vsha) in voice_specs {
+        let _ = download_verified_asset(VerifiedAssetSpec {
+            url: "https://huggingface.co/gradium/phonon-voices/resolve/main/voices/${vid}.safetensors",
+            dest: std.path.join(voices_dir, "${vname}.safetensors"),
+            expected_sha256: vsha.clone(),
+            label: "Phonon voice ${vname}",
+        })?
+    }
     if models_only {
         return "Models verified in $models_dir\n"
     }
@@ -380,5 +467,5 @@ pub fn run_host_deploy(
         fail CliError.Io { msg: "lark.service did not become ready at $health_url within 20s" }
     }
 
-    "Default voice: Edwin (edwin); configurable household-wide via CLI (`lark voice <id>`) or /remote.\nSpeech runs locally via Hex STT (parakeet_unified_en) and Gradium Phonon TTS (ptts-openai-server).\nlark.service runs the native Blood host (larkd: stations, terminals, speech, weather, Delta Chat, LLM, HTTP/SSE).\nConfigure firmware/sdkconfig.local as shown in README.md. The Lark token is in $env_file.\n"
+    "Default voice: Edwin (edwin); configurable household-wide via CLI (`lark voice <id>`) or /remote.\nSpeech runs locally in pure Blood via Parakeet Unified EN 0.6B (STT) and Gradium Phonon 31M EN (TTS).\nlark.service runs the native Blood host (larkd: stations, terminals, speech, weather, Delta Chat, LLM, HTTP/SSE).\nConfigure firmware/sdkconfig.local as shown in README.md. The Lark token is in $env_file.\n"
 }

@@ -24,14 +24,27 @@ pub const TTS_FRAME_BYTES: u64 = 640u64
 /// halving Wi-Fi TXOP rate during speech compared to 20 ms framing.
 pub const TTS_WIRE_CHUNK_BYTES: u64 = 1280u64
 
-/// Default Hex embedded STT model identifier.
-pub const DEFAULT_HEX_STT_MODEL: str = "parakeet_unified_en"
+/// Default pure-Blood Parakeet STT model identifier.
+pub const DEFAULT_STT_MODEL: str = "parakeet-unified-en-0.6b"
 
-/// Default Hex embedded STT language code.
-pub const DEFAULT_HEX_STT_LANG: str = "en"
+/// Default pure-Blood STT language code.
+pub const DEFAULT_STT_LANG: str = "en"
 
 /// Native Gradium Phonon TTS PCM output sample rate in Hz.
 pub const PHONON_TTS_RATE: u32 = 24000u32
+
+/// Returns `true` when `text` contains at least one speakable alphanumeric or non-ASCII character.
+pub fn has_speakable_text(text: str) -> bool {
+    for cp in text.chars() {
+        if (cp >= '0' && cp <= '9')
+            || (cp >= 'A' && cp <= 'Z')
+            || (cp >= 'a' && cp <= 'z')
+            || cp >= 128u32 {
+            return true
+        }
+    }
+    false
+}
 
 /// Default horizontal strip height (pixels) for incremental RGB565 frame updates.
 /// `0` sends one single LZ4-compressed full-frame or dirty-rect `MSG_FRAME` packet per update,
@@ -238,16 +251,9 @@ pub struct EdgeConfig {
     pub port: u16 = DEFAULT_DEVICE_PORT
     pub device_token: str = ""
     pub data_dir: str = ""
-    pub hex_bin: str = ""
-    pub hex_base_url: str = ""
-    pub hex_token: str = ""
-    pub stt_model: str = DEFAULT_HEX_STT_MODEL
-    pub stt_lang: str = DEFAULT_HEX_STT_LANG
-    pub phonon_bin: str = ""
-    pub phonon_base_url: str = ""
-    pub tts_model: str = ""
+    pub stt_model: str = DEFAULT_STT_MODEL
+    pub stt_lang: str = DEFAULT_STT_LANG
     pub tts_lang: str = "en"
-    pub tts_quant: str = "q8_0"
     pub disable_models: bool = false
     pub debug_audio_ring: bool = false
     pub strip_height: u32 = DEFAULT_STRIP_HEIGHT

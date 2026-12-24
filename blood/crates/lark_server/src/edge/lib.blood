@@ -8,6 +8,8 @@ namespace lark_edge
 pub linear struct Edge {
     priv config: EdgeConfig
     priv reg: Shared<Mutex<ServerRegistry>>
+    priv stt: Shared<Mutex<Option<SttBackend>>>
+    priv tts: Shared<Mutex<Option<TtsBackend>>>
     priv silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>>
     priv smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>
     priv wakers: Shared<Mutex<WakerTable>>
@@ -24,6 +26,8 @@ pub fn Edge.new(config: EdgeConfig) -> Edge {
     let event_sink = raw_chan.sink()
     let event_chan = Shared.new(move raw_chan)
     let reg = Shared.new_mutex(new_server_registry(config))
+    let stt: Shared<Mutex<Option<SttBackend>>> = Shared.new_mutex(.None)
+    let tts: Shared<Mutex<Option<TtsBackend>>> = Shared.new_mutex(.None)
     let silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>> = Shared.new_mutex(.None)
     let smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>> = Shared.new_mutex(.None)
     let wakers = Shared.new_mutex(new_waker_table())
@@ -33,6 +37,8 @@ pub fn Edge.new(config: EdgeConfig) -> Edge {
     Edge {
         config: config.clone(),
         reg: move reg,
+        stt: move stt,
+        tts: move tts,
         silero: move silero,
         smart_turn: move smart_turn,
         wakers: move wakers,
@@ -49,6 +55,8 @@ pub fn Edge.share(edge: Edge) -> Edge {
     Edge {
         config: edge.config.clone(),
         reg: edge.reg.share(),
+        stt: edge.stt.share(),
+        tts: edge.tts.share(),
         silero: edge.silero.share(),
         smart_turn: edge.smart_turn.share(),
         wakers: edge.wakers.share(),
@@ -104,6 +112,7 @@ pub fn Edge.start(edge: Edge) -> EdgeRunner needs { std.sys.Net } fails { EdgeEr
     EdgeRunner {
         listener: move listener,
         reg: edge.reg.share(),
+        stt: edge.stt.share(),
         silero: edge.silero.share(),
         smart_turn: edge.smart_turn.share(),
         wakers: edge.wakers.share(),
@@ -131,11 +140,17 @@ pub fn Edge.close(edge: Edge) {
 /// Releases this `Edge` handle, freeing owned linear resources on the last reference.
 /// Call `Edge.close(edge)` explicitly before releasing to shut down active sockets.
 pub fn Edge.release(move edge: Edge) {
-    let Edge { reg, silero, smart_turn, wakers, cancels, event_chan, event_sink, cancel_src, stream_ids, .. } = edge
+    let Edge { reg, stt, tts, silero, smart_turn, wakers, cancels, event_chan, event_sink, cancel_src, stream_ids, .. } = edge
     std.sync.Sink.release(move event_sink)
     Shared.release_with(move event_chan) { move ch =>
         std.sync.Channel.close(ch)
         std.sync.Channel.release(move ch)
+    }
+    Shared.release_mutex_with(move stt) { move opt =>
+        if move opt is .Some(b) { close_stt_backend(move b) }
+    }
+    Shared.release_mutex_with(move tts) { move opt =>
+        if move opt is .Some(b) { close_tts_backend(move b) }
     }
     Shared.release_mutex_with(move silero) { move opt =>
         if move opt is .Some(eng) { lark_onnx.SileroEngine.close(move eng) }
@@ -234,37 +249,29 @@ pub fn Edge.disconnect_terminal(edge: Edge, terminal_id: str) -> bool {
     registry_disconnect_terminal(edge.reg, edge.wakers, edge.cancels, terminal_id)
 }
 
-/// Configures (or updates) the Hex STT loopback endpoint used by `transcribe_pcm` and capture commits.
-pub fn Edge.configure_stt(edge: Edge, endpoint: HexEndpoint) {
+/// Attaches an in-process STT backend (Parakeet Unified EN 0.6B or synthetic test backend).
+pub fn Edge.configure_stt(edge: Edge, move backend: SttBackend) {
+    Shared.with_mutex(edge.stt) { mut opt =>
+        let prev = std.mem.replace(mut opt, .Some(move backend))
+        if move prev is .Some(old) {
+            close_stt_backend(move old)
+        }
+    }
     Shared.with_mutex(edge.reg) { mut r =>
-        r.stt_base_url = trim_trailing_slashes(endpoint.base_url.trim())
-        r.stt_token = endpoint.token.clone()
-        if !endpoint.model.trim().is_empty() {
-            r.stt_model = endpoint.model.trim()
-        }
-        if !endpoint.lang.trim().is_empty() {
-            r.stt_lang = endpoint.lang.trim()
-        }
-        r.stt_status = if r.stt_base_url.is_empty() {
-            ModelStatus { state: "disabled" }
-        } else {
-            ModelStatus { state: "ready" }
-        }
+        r.stt_status = ModelStatus { state: "ready" }
     }
 }
 
-/// Configures (or updates) the Phonon TTS loopback endpoint used by `speak_chunk`.
-pub fn Edge.configure_tts(edge: Edge, endpoint: PhononEndpoint) {
+/// Attaches an in-process TTS backend (Gradium Phonon 31M EN or synthetic test backend).
+pub fn Edge.configure_tts(edge: Edge, move backend: TtsBackend) {
+    Shared.with_mutex(edge.tts) { mut opt =>
+        let prev = std.mem.replace(mut opt, .Some(move backend))
+        if move prev is .Some(old) {
+            close_tts_backend(move old)
+        }
+    }
     Shared.with_mutex(edge.reg) { mut r =>
-        r.tts_base_url = trim_trailing_slashes(endpoint.base_url.trim())
-        if !endpoint.lang.trim().is_empty() {
-            r.tts_lang = endpoint.lang.trim()
-        }
-        r.tts_status = if r.tts_base_url.is_empty() {
-            ModelStatus { state: "disabled" }
-        } else {
-            ModelStatus { state: "ready" }
-        }
+        r.tts_status = ModelStatus { state: "ready" }
     }
 }
 
@@ -419,7 +426,54 @@ pub fn Edge.speak_start(edge: Edge, terminal_id: str, stream_id: u32, voice: str
     sid
 }
 
-/// Synthesizes `text` via the configured Phonon TTS endpoint into a complete 16 kHz mono s16le PCM buffer.
+priv fn stream_tts_with_backend(
+    tts: view Shared<Mutex<Option<TtsBackend>>>,
+    text: str,
+    voice_id: str,
+    cancel: std.tasks.CancelToken,
+    on_chunk: |[u8]| -> bool from { on_chunk },
+) -> u64
+    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    fails { EdgeError } {
+    if cancel.is_cancelled() {
+        fail .Cancelled
+    }
+    let res: Result<u64, EdgeError> = Shared.with_mutex(tts) { mut opt =>
+        let taken = std.mem.replace(mut opt, .None)
+        match move taken {
+            .Some(.Phonon { engine }) => {
+                let r: Result<u64, EdgeError> = match (try engine.stream_pcm16(text, voice_id, false) { pcm16 =>
+                    if cancel.is_cancelled() { return false }
+                    on_chunk(pcm16)
+                }) {
+                    .Ok(n) => .Ok(n)
+                    .Err(e) => .Err(.Tts { msg: std.text.show(e) })
+                }
+                let extra = std.mem.replace(mut opt, .Some(.Phonon { engine: move engine }))
+                if move extra is .Some(old) { close_tts_backend(move old) }
+                r
+            }
+            .Some(.Synthetic { pcm16 }) => {
+                let emitted: u64 = 0u64
+                if !pcm16.is_empty() && !cancel.is_cancelled() {
+                    let _ = on_chunk(pcm16.view_of())
+                    emitted = pcm16.len()
+                }
+                let extra = std.mem.replace(mut opt, .Some(.Synthetic { pcm16: move pcm16 }))
+                if move extra is .Some(old) { close_tts_backend(move old) }
+                .Ok(emitted)
+            }
+            .None => .Err(.Tts { msg: "TTS engine not configured" })
+        }
+    }
+    let total = unwrap_edge(move res)?
+    if cancel.is_cancelled() {
+        fail .Cancelled
+    }
+    total
+}
+
+/// Synthesizes `text` via the pure-Blood Phonon TTS engine into a complete 16 kHz mono s16le PCM buffer.
 /// Used for 1-ahead sentence prefetch and single-synth parallel multi-room intercom broadcasts.
 pub fn Edge.synthesize_tts(
     edge: Edge,
@@ -427,29 +481,17 @@ pub fn Edge.synthesize_tts(
     voice_id: str,
     cancel: std.tasks.CancelToken,
 ) -> Vec<u8>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks }
     fails { EdgeError } {
     if !has_speakable_text(text.trim()) {
         return []
     }
-    let ep_res: Result<(str, str), EdgeError> = Shared.with_mutex(edge.reg) { mut r =>
-        if r.closed {
-            return .Err(.Closed)
-        }
-        .Ok((r.tts_base_url.clone(), r.tts_lang.clone()))
-    }
-    let (tts_url, tts_lang) = unwrap_edge(move ep_res)?
-    if tts_url.is_empty() {
-        fail .Tts { msg: "TTS endpoint not configured" }
+    let closed = Shared.with_mutex(edge.reg) { mut r => r.closed }
+    if closed {
+        fail .Closed
     }
     let out = std.bytes.Bytes.new()
-    let _ = phonon_stream_pcm16_url(
-        PhononEndpoint { base_url: tts_url, lang: tts_lang },
-        text,
-        voice_id,
-        30000,
-        cancel,
-    ) { pcm16 =>
+    let _ = stream_tts_with_backend(edge.tts, text, voice_id, cancel) { pcm16 =>
         out.push_bytes(pcm16)
         true
     }?
@@ -531,8 +573,8 @@ pub fn Edge.speak_pcm_paced(
     sent_bytes
 }
 
-/// Synthesizes `text` via the configured Phonon TTS endpoint, resamples 24 kHz -> 16 kHz on the
-/// fly, and streams paced 1280-byte `MSG_TTS_PCM` frames to `terminal_id` using `mut pacer`.
+/// Synthesizes `text` via the pure-Blood Phonon TTS engine and streams paced 1280-byte
+/// `MSG_TTS_PCM` frames to `terminal_id` using `mut pacer`.
 pub fn Edge.speak_chunk_paced(
     edge: Edge,
     terminal_id: str,
@@ -540,12 +582,12 @@ pub fn Edge.speak_chunk_paced(
     text: str,
     mut pacer: TtsPacer,
 ) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
     fails { EdgeError } {
     if !has_speakable_text(text.trim()) {
         return 0
     }
-    let info_res: Result<(str, str, str, bool), EdgeError> = Shared.with_mutex(edge.reg) { mut r =>
+    let info_res: Result<(str, bool), EdgeError> = Shared.with_mutex(edge.reg) { mut r =>
         if r.closed {
             return .Err(.Closed)
         }
@@ -555,13 +597,9 @@ pub fn Edge.speak_chunk_paced(
         if stream_id != 0 && st.active_stream_id != stream_id {
             return .Err(.Cancelled)
         }
-        .Ok((r.tts_base_url.clone(), r.tts_lang.clone(), st.active_voice.clone(), st.info.capabilities.local_anim))
+        .Ok((st.active_voice.clone(), st.info.capabilities.local_anim))
     }
-    let (tts_url, tts_lang, voice_id, local_anim) = unwrap_edge(move info_res)?
-
-    if tts_url.is_empty() {
-        fail .Tts { msg: "TTS endpoint not configured" }
-    }
+    let (voice_id, local_anim) = unwrap_edge(move info_res)?
 
     let cancel_opt = share_playback_cancel(edge.cancels, terminal_id, stream_id)
     let .Some(cancel_src) = cancel_opt else {
@@ -576,11 +614,10 @@ pub fn Edge.speak_chunk_paced(
     let meter_pcm = std.bytes.Bytes.new()
     let last_meter_ns: u64 = 0u64
 
-    let _ = phonon_stream_pcm16_url(
-        PhononEndpoint { base_url: tts_url, lang: tts_lang },
+    let _ = stream_tts_with_backend(
+        edge.tts,
         text,
         voice_id,
-        30000,
         cancel_tok,
     ) { pcm16 =>
         pending.push_bytes(pcm16)
@@ -628,14 +665,14 @@ pub fn Edge.speak_chunk_paced(
     sent_bytes
 }
 
-/// Synthesizes `text` via the configured Phonon TTS endpoint and streams paced PCM frames to `terminal_id`.
+/// Synthesizes `text` via the pure-Blood Phonon TTS engine and streams paced PCM frames to `terminal_id`.
 pub fn Edge.speak_chunk(
     edge: Edge,
     terminal_id: str,
     stream_id: u32,
     text: str,
 ) -> u64
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
     fails { EdgeError } {
     let pacer = TtsPacer.new(TTS_MAX_LEAD_MS)
     edge.speak_chunk_paced(terminal_id, stream_id, text, mut pacer)?
@@ -766,24 +803,13 @@ pub fn Edge.play_metronome(
 
 // ---- STT utilities ---------------------------------------------------------
 
-/// Transcribes raw 16 kHz mono s16le PCM bytes through the configured Hex STT endpoint.
+/// Transcribes raw 16 kHz mono s16le PCM bytes through the pure-Blood Parakeet STT engine.
 pub fn Edge.transcribe_pcm(edge: Edge, pcm16: [u8]) -> str
-    needs { http.Client, std.sys.Clock }
+    needs { std.tasks.Tasks }
     fails { EdgeError } {
-    let stt_res: Result<HexEndpoint, EdgeError> = Shared.with_mutex(edge.reg) { mut r =>
-        if r.closed {
-            return .Err(.Closed)
-        }
-        .Ok(HexEndpoint {
-            base_url: r.stt_base_url.clone(),
-            token: r.stt_token.clone(),
-            model: r.stt_model.clone(),
-            lang: r.stt_lang.clone(),
-        })
+    let closed = Shared.with_mutex(edge.reg) { mut r => r.closed }
+    if closed {
+        fail .Closed
     }
-    let endpoint = unwrap_edge(move stt_res)?
-    if endpoint.base_url.is_empty() {
-        fail .Stt { msg: "STT endpoint not configured" }
-    }
-    hex_transcribe_url(endpoint, pcm16, 15000)?
+    transcribe_with_stt_backend(edge.stt, pcm16)?
 }
