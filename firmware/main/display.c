@@ -78,12 +78,17 @@ enum { NATIVE_UI_JSON_CAP = 4096 };
 static struct {
     bool active;
     bool dirty;
-    bool needs_anim;
+    uint8_t anim_kind;
     uint8_t vu_mode;
     uint8_t json[NATIVE_UI_JSON_CAP];
     size_t json_len;
+    uint16_t caption_off;
+    uint16_t caption_len;
+    uint16_t ticker_speed_px_s;
+    uint16_t ticker_hold_ms;
+    uint64_t ticker_elapsed_ms;
     int64_t rx_us;
-    int64_t last_full_us;
+    int64_t next_full_us;
     int32_t pressed_idx;
     int64_t pressed_until_us;
 } native_ui;
@@ -165,7 +170,7 @@ static void paint_task(void *arg)
                         (ticker_state.active || vu_state.cfg.mode != LARK_VU_OFF);
 #ifdef LARK_BLOOD_FW
         bool ui_dirty_now = native_ui.active && native_ui.dirty;
-        bool ui_anim_now = native_ui.active && disp_state.linked && native_ui.needs_anim;
+        bool ui_anim_now = native_ui.active && disp_state.linked && native_ui.anim_kind != 0;
         bool ui_active_now = native_ui.active;
 #else
         bool ui_dirty_now = false;
@@ -310,8 +315,9 @@ static void paint_task(void *arg)
                 native_ui.pressed_idx = -1;
                 native_ui.dirty = true;
             }
-            bool want_full = native_ui.dirty || (now_us - native_ui.last_full_us >= 1000000LL);
-            bool want_anim = disp_state.linked && native_ui.needs_anim;
+            bool clock_due = native_ui.next_full_us > 0 && now_us >= native_ui.next_full_us;
+            bool want_full = native_ui.dirty || clock_due;
+            bool want_anim = !want_full && disp_state.linked && native_ui.anim_kind != 0;
             if (want_full || want_anim) {
                 int64_t dt_us = now_us - native_ui.rx_us;
                 uint64_t elapsed_ms = dt_us > 0 ? (uint64_t)(dt_us / 1000LL) : 0ULL;
@@ -319,27 +325,63 @@ static void paint_task(void *arg)
                 if (disp_state.linked && native_ui.vu_mode != LARK_VU_OFF) {
                     audio_vu_get(native_ui.vu_mode, cur_bars);
                 }
-                uint16_t meta[7] = { 0 };
-                if (lark_fw_ui_render(
-                        native_ui.json_len ? native_ui.json : NULL, native_ui.json_len,
-                        elapsed_ms, disp_state.linked,
-                        cur_bars, ANIM_VU_BARS,
-                        native_ui.pressed_idx, want_full,
-                        fb, (size_t)FRAME_WIDTH * FRAME_HEIGHT,
-                        meta, 7)) {
-                    native_ui.dirty = false;
-                    if (want_full) native_ui.last_full_us = now_us;
-                    native_ui.needs_anim = meta[4] != 0;
-                    native_ui.vu_mode = (uint8_t)meta[5];
-                    if (disp_state.linked) {
-                        atomic_store(&shown_rev, meta[6]);
-                        atomic_store_explicit(&telemetry_io.last_frame_rev, meta[6], memory_order_relaxed);
+                if (want_full) {
+                    uint16_t meta[12] = { 0 };
+                    if (lark_fw_ui_render(
+                            native_ui.json_len ? native_ui.json : NULL, native_ui.json_len,
+                            elapsed_ms, disp_state.linked,
+                            cur_bars, ANIM_VU_BARS,
+                            native_ui.pressed_idx, true,
+                            fb, (size_t)FRAME_WIDTH * FRAME_HEIGHT,
+                            meta, 12)) {
+                        native_ui.dirty = false;
+                        native_ui.anim_kind = (uint8_t)meta[4];
+                        native_ui.vu_mode = (uint8_t)meta[5];
+                        native_ui.next_full_us = meta[7] ? (now_us + (int64_t)meta[7] * 1000LL) : 0;
+                        native_ui.caption_off = meta[8];
+                        native_ui.caption_len = meta[9];
+                        native_ui.ticker_speed_px_s = meta[10];
+                        native_ui.ticker_hold_ms = meta[11];
+                        uint64_t base_t = 0;
+                        if (native_ui.json_len >= 19) {
+                            memcpy(&base_t, native_ui.json + 11, sizeof(base_t));
+                        }
+                        native_ui.ticker_elapsed_ms = base_t;
+                        if (disp_state.linked) {
+                            atomic_store(&shown_rev, meta[6]);
+                            atomic_store_explicit(&telemetry_io.last_frame_rev, meta[6], memory_order_relaxed);
+                        }
+                        if (meta[0] < meta[2] && meta[1] < meta[3]) {
+                            frame_union(&disp_state.dirty_bounds, (frame_rect_t){
+                                .x = meta[0], .y = meta[1],
+                                .w = (uint16_t)(meta[2] - meta[0]),
+                                .h = (uint16_t)(meta[3] - meta[1]),
+                            });
+                        }
                     }
-                    if (meta[0] < meta[2] && meta[1] < meta[3]) {
+                } else {
+                    const uint8_t *cap_ptr = NULL;
+                    size_t cap_len = 0;
+                    if (native_ui.caption_len > 0 &&
+                        (size_t)native_ui.caption_off + (size_t)native_ui.caption_len <= native_ui.json_len) {
+                        cap_ptr = native_ui.json + native_ui.caption_off;
+                        cap_len = native_ui.caption_len;
+                    }
+                    uint16_t dirty_box[4] = { 0 };
+                    if (lark_fw_ui_anim_tick(
+                            native_ui.anim_kind,
+                            cap_ptr, cap_len,
+                            native_ui.ticker_elapsed_ms,
+                            native_ui.ticker_speed_px_s,
+                            native_ui.ticker_hold_ms,
+                            elapsed_ms,
+                            cur_bars, ANIM_VU_BARS,
+                            fb, (size_t)FRAME_WIDTH * FRAME_HEIGHT,
+                            dirty_box, 4)) {
                         frame_union(&disp_state.dirty_bounds, (frame_rect_t){
-                            .x = meta[0], .y = meta[1],
-                            .w = (uint16_t)(meta[2] - meta[0]),
-                            .h = (uint16_t)(meta[3] - meta[1]),
+                            .x = dirty_box[0], .y = dirty_box[1],
+                            .w = (uint16_t)(dirty_box[2] - dirty_box[0]),
+                            .h = (uint16_t)(dirty_box[3] - dirty_box[1]),
                         });
                     }
                 }
@@ -388,7 +430,7 @@ void display_set_link(bool connected)
     native_ui.dirty = true;
     native_ui.pressed_idx = -1;
     if (!connected) {
-        native_ui.needs_anim = false;
+        native_ui.anim_kind = 0;
         native_ui.vu_mode = LARK_VU_OFF;
         if (!native_ui.active) {
             gfx_offline(fb);

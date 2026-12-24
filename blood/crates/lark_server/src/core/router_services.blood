@@ -872,23 +872,92 @@ pub fn Router.reset_session(r: Router) needs { std.sys.Fs } fails { lark_llm.Llm
     let _ = r.notifier.notify()
 }
 
-/// Runs a formatted prompt through the shared household `lark_llm.Brain`, serializing
-/// concurrent callers cleanly on `r.brain_slot` (reusing a persistent turn DB handle)
-/// and forwarding streaming SSE text deltas to `on_delta` with immediate `cancel` support.
-pub fn Router.run_brain_prompt_streaming(
+/// Runs a formatted prompt through the shared household `lark_llm.Brain` and returns full
+/// `TurnResult` telemetry (`model`, `llm_first_ms`, `llm_total_ms`, `steps`, `failed_over`).
+/// For file-backed SQLite WAL databases, forks a per-turn `Brain` handle (sharing `WebCache`)
+/// and releases `r.brain_slot` BEFORE network/tool I/O so all stations run concurrently;
+/// merges refreshed auth & session history back under `r.brain_slot` on completion.
+pub fn Router.run_brain_prompt_streaming_result(
     r: Router,
     station_id: str,
     prompt: str,
     now_ms_opt: Option<i64>,
     cancel: Option<std.tasks.CancelToken>,
     on_delta: str -> (),
-) -> str
+) -> lark_llm.TurnResult
     needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     fails { lark_llm.LlmError } {
     if cancel is .Some(ctok) && ctok.is_cancelled() {
         fail lark_llm.LlmError.Cancelled
     }
     let now_ms = now_ms_opt ?? wall_now_ms()
+
+    // Briefly inspect brain_slot: file-backed WAL databases unlock parallel multi-room turns.
+    let db_path: str = ""
+    let prep: Result<Option<lark_llm.Brain>, lark_llm.LlmError> =
+        Shared.with_mutex(r.brain_slot) { mut bs =>
+            if cancel is .Some(ctok) && ctok.is_cancelled() {
+                return .Err(lark_llm.LlmError.Cancelled)
+            }
+            let brain_opt = std.mem.replace(mut bs.brain, .None)
+            let .Some(brain) = move brain_opt else {
+                return .Err(lark_llm.LlmError.ToolInput { msg: "LLM brain is not attached" })
+            }
+            let can_parallel = !bs.db_path.is_empty() && bs.db_path != ":memory:"
+            let forked: Option<lark_llm.Brain> = if can_parallel {
+                .Some(brain.fork_for_turn())
+            } else {
+                .None
+            }
+            db_path = bs.db_path.clone()
+            let pb = std.mem.replace(mut bs.brain, .Some(move brain))
+            if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
+            .Ok(move forked)
+        }
+    let forked_opt: Option<lark_llm.Brain> = match move prep {
+        .Ok(opt) => move opt,
+        .Err(e) => fail e,
+    }
+
+    if move forked_opt is .Some(turn_brain) {
+        let turn_db = match (try lark_db.LarkDb.open(db_path)) {
+            .Ok(d) => move d,
+            .Err(e) => {
+                lark_llm.Brain.close(move turn_brain)
+                fail lark_llm.LlmError.Db { msg: std.text.show(e) }
+            }
+        }
+        let turn_res = try turn_brain.run_turn(
+            lark_llm.TurnInput {
+                station_id: station_id.clone(),
+                text: prompt.clone(),
+                now_ms: .Some(now_ms),
+            },
+            mut turn_db,
+            cancel,
+            on_delta,
+        )
+        lark_db.LarkDb.close(move turn_db)
+        let auth_copy = turn_brain.auth.clone()
+        Shared.with_mutex(r.brain_slot) { mut bs =>
+            let brain_opt = std.mem.replace(mut bs.brain, .None)
+            if move brain_opt is .Some(brain) {
+                brain.merge_turn_state(turn_brain)
+                let pb = std.mem.replace(mut bs.brain, .Some(move brain))
+                if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
+            }
+        }
+        lark_llm.Brain.close(move turn_brain)
+        Shared.with_mutex(r.state) { mut st =>
+            st.auth_store = .Some(move auth_copy)
+        }
+        return match turn_res {
+            .Ok(out) => out,
+            .Err(e) => fail e,
+        }
+    }
+
+    // In-memory DB fallback (unit tests): keep serialized execution over `bs.turn_db`.
     let (res, refreshed_auth): (Result<lark_llm.TurnResult, lark_llm.LlmError>, Option<lark_llm.AuthStore>) =
         Shared.with_mutex(r.brain_slot) { mut bs =>
             if cancel is .Some(ctok) && ctok.is_cancelled() {
@@ -901,19 +970,10 @@ pub fn Router.run_brain_prompt_streaming(
             let db_opt = std.mem.replace(mut bs.turn_db, .None)
             let turn_db_res: Result<lark_db.LarkDb, lark_llm.LlmError> = match move db_opt {
                 .Some(existing) => .Ok(move existing),
-                .None => {
-                    if !bs.db_path.is_empty() && bs.db_path != ":memory:" {
-                        match (try lark_db.LarkDb.open(bs.db_path)) {
-                            .Ok(d) => .Ok(move d),
-                            .Err(e) => .Err(lark_llm.LlmError.Db { msg: std.text.show(e) }),
-                        }
-                    } else {
-                        match (try lark_db.LarkDb.open_memory()) {
-                            .Ok(d) => .Ok(move d),
-                            .Err(e) => .Err(lark_llm.LlmError.Db { msg: std.text.show(e) }),
-                        }
-                    }
-                }
+                .None => match (try lark_db.LarkDb.open_memory()) {
+                    .Ok(d) => .Ok(move d),
+                    .Err(e) => .Err(lark_llm.LlmError.Db { msg: std.text.show(e) }),
+                },
             }
             let turn_db = match move turn_db_res {
                 .Ok(d) => move d,
@@ -946,9 +1006,24 @@ pub fn Router.run_brain_prompt_streaming(
         }
     }
     match res {
-        .Ok(out) => out.text,
+        .Ok(out) => out,
         .Err(e) => fail e,
     }
+}
+
+/// Runs a formatted prompt through the shared household `lark_llm.Brain`,
+/// forwarding streaming SSE text deltas to `on_delta` with immediate `cancel` support.
+pub fn Router.run_brain_prompt_streaming(
+    r: Router,
+    station_id: str,
+    prompt: str,
+    now_ms_opt: Option<i64>,
+    cancel: Option<std.tasks.CancelToken>,
+    on_delta: str -> (),
+) -> str
+    needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { lark_llm.LlmError } {
+    r.run_brain_prompt_streaming_result(station_id, prompt, now_ms_opt, cancel, on_delta)?.text
 }
 
 /// Runs a formatted prompt through the attached shared household `lark_llm.Brain`.

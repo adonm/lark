@@ -7,7 +7,7 @@ namespace lark_fw
 
 pub const FW_VERSION_MAJOR: u32 = 0u32
 pub const FW_VERSION_MINOR: u32 = 32u32
-pub const FW_VERSION_PATCH: u32 = 0u32
+pub const FW_VERSION_PATCH: u32 = 1u32
 
 pub const FRAME_WIDTH: u64 = 360u64
 pub const FRAME_HEIGHT: u64 = 360u64
@@ -303,9 +303,9 @@ pub fn lark_fw_anim_vu_render(
     true
 }
 
-/// Renders the shared pure-Blood `lark_ui` Braun/TE instrument screen (or fast 60 FPS partial
-/// ticker/VU update when `full_redraw == false`) directly into the 360x360 RGB565 framebuffer.
-/// Writes `[x0, y0, x1, y1, needs_anim, vu_mode, rev]` into `out_meta` (len >= 7).
+/// Renders the shared pure-Blood `lark_ui` Braun/TE instrument screen directly into the 360x360
+/// RGB565 framebuffer. Writes 12 metadata words into `out_meta`:
+/// `[x0, y0, x1, y1, anim_kind, vu_mode, rev, redraw_ms, caption_off, caption_len, speed_px_s, hold_ms]`.
 @export("lark_fw_ui_render")
 pub fn lark_fw_ui_render(
     state_json: [u8],
@@ -317,7 +317,7 @@ pub fn lark_fw_ui_render(
     mut fb: [u16],
     mut out_meta: [u16],
 ) -> bool {
-    if fb.len() < FRAME_WIDTH * FRAME_HEIGHT || out_meta.len() < 7u64 {
+    if fb.len() < FRAME_WIDTH * FRAME_HEIGHT || out_meta.len() < 12u64 {
         return false
     }
     let state = lark_ui.decode_ui_state(state_json) ?? lark_ui.UiState {
@@ -325,8 +325,14 @@ pub fn lark_fw_ui_render(
         status: "idle",
         station_name: "LARK",
     }
+    let anim_kind = lark_ui.ui_anim_kind(state, linked)
+    let redraw_ms = lark_ui.next_clock_redraw_ms(state, elapsed_ms, linked)
+    let (cap_off, cap_len) = lark_ui.wire_caption_span(state_json)
+    let speed_px_s = state.ticker_speed_px_s
+    let hold_ms = state.ticker_hold_ms
+    let rev = state.rev
     let res = lark_ui.render_ui(
-        state.clone(),
+        state,
         lark_ui.RenderOptions {
             elapsed_ms,
             linked,
@@ -340,10 +346,50 @@ pub fn lark_fw_ui_render(
     out_meta[1u64] = res.dirty.y0
     out_meta[2u64] = res.dirty.x1
     out_meta[3u64] = res.dirty.y1
-    out_meta[4u64] = if res.needs_anim { 1u16 } else { 0u16 }
+    out_meta[4u64] = anim_kind.to_u16()
     out_meta[5u64] = res.vu_mode.to_u16()
-    out_meta[6u64] = state.rev
+    out_meta[6u64] = rev
+    out_meta[7u64] = redraw_ms
+    out_meta[8u64] = cap_off
+    out_meta[9u64] = cap_len
+    out_meta[10u64] = speed_px_s
+    out_meta[11u64] = hold_ms
     true
+}
+
+/// Zero-allocation 60 FPS animation tick (ticker + VU / recording VU / subtle pulse / thinking dots).
+/// Runs directly on the cached UTF-8 caption slice inside the raw wire buffer with 0 heap allocs.
+/// Writes `[x0, y0, x1, y1]` into `out_dirty` (len >= 4).
+@export("lark_fw_ui_anim_tick")
+pub fn lark_fw_ui_anim_tick(
+    anim_kind: u8,
+    caption_utf8: [u8],
+    ticker_elapsed_ms: u64,
+    speed_px_s: u16,
+    hold_ms: u16,
+    elapsed_ms: u64,
+    vu_bars: [u8],
+    mut fb: [u16],
+    mut out_dirty: [u16],
+) -> bool {
+    if fb.len() < FRAME_WIDTH * FRAME_HEIGHT || out_dirty.len() < 4u64 {
+        return false
+    }
+    let dirty = lark_ui.render_ui_anim_zero_alloc(
+        anim_kind,
+        caption_utf8,
+        ticker_elapsed_ms,
+        speed_px_s,
+        hold_ms,
+        elapsed_ms,
+        vu_bars,
+        mut fb,
+    )
+    out_dirty[0u64] = dirty.x0
+    out_dirty[1u64] = dirty.y0
+    out_dirty[2u64] = dirty.x1
+    out_dirty[3u64] = dirty.y1
+    dirty.x0 < dirty.x1 && dirty.y0 < dirty.y1
 }
 
 /// Pure layout hit-test against the active `UiState` JSON on `TOUCH_PRESS` for 0 ms visual press feedback.
@@ -370,7 +416,7 @@ pub fn lark_fw_ui_hit_test(
 // ---- Native host unit tests (verified before Xtensa cross-compile) ----------
 
 test "lark_fw: ticker scroll, RGB565 compositor, perceptual VU DSP, and VU bar rendering" {
-    assert lark_fw_blood_version() == 0x0000_2000u32
+    assert lark_fw_blood_version() == 0x0000_2001u32
     assert lark_fw_anim_ticker_scroll_px(100u64, 1000u16, 240u16, 200u16, 200u16, 48u16) == 0u16
     assert lark_fw_anim_ticker_scroll_px(1200u64, 1000u16, 240u16, 200u16, 200u16, 48u16) == 200u16
     assert lark_fw_anim_ticker_scroll_px(1200u64, 200u16, 240u16, 200u16, 200u16, 48u16) == 0u16

@@ -229,19 +229,23 @@ priv fn render_home_screen(
             } else {
                 let wx = std.text.upper(state.weather_text.trim())
                 if !wx.is_empty() {
-                    let icon_name = if !state.weather_icon.is_empty() {
-                        state.weather_icon.clone()
+                    if starts_with_emoji(wx) {
+                        draw_text_centered(mut fb, 44i32, 272i32, 176i32, wx, 2u32, col_ink())
                     } else {
-                        weather_icon_for_summary(wx)
+                        let icon_name = if !state.weather_icon.is_empty() {
+                            state.weather_icon.clone()
+                        } else {
+                            weather_icon_for_summary(wx)
+                        }
+                        let wx_w = measure_text(wx, 2u32).to_i32()
+                        let icon_w = if !icon_name.is_empty() { 26i32 } else { 0i32 }
+                        let tot = icon_w + wx_w
+                        let sx = (SCREEN_W.to_i32() - tot) / 2i32
+                        if !icon_name.is_empty() {
+                            draw_icon_11(mut fb, sx, 176i32, icon_name, 2u32, col_warn())
+                        }
+                        draw_text_clipped(mut fb, 44i32, 316i32, sx + icon_w, 176i32, wx, 2u32, col_ink())
                     }
-                    let wx_w = measure_text(wx, 2u32).to_i32()
-                    let icon_w = if !icon_name.is_empty() { 26i32 } else { 0i32 }
-                    let tot = icon_w + wx_w
-                    let sx = (SCREEN_W.to_i32() - tot) / 2i32
-                    if !icon_name.is_empty() {
-                        draw_icon_11(mut fb, sx, 176i32, icon_name, 2u32, col_warn())
-                    }
-                    draw_text_clipped(mut fb, 44i32, 316i32, sx + icon_w, 176i32, wx, 2u32, col_ink())
                 }
                 if !date.is_empty() {
                     draw_text_centered(mut fb, 44i32, 272i32, 208i32, date, 1u32, col_muted())
@@ -659,6 +663,84 @@ pub fn render_ui(
         needs_anim,
         vu_mode,
     }
+}
+
+pub const ANIM_KIND_NONE: u8 = 0u8
+pub const ANIM_KIND_SPEAKING: u8 = 1u8
+pub const ANIM_KIND_RECORDING: u8 = 2u8
+pub const ANIM_KIND_SUBTLE: u8 = 3u8
+pub const ANIM_KIND_THINKING: u8 = 4u8
+
+/// Returns the active 60 FPS animation kind for `state` when linked.
+pub fn ui_anim_kind(state: UiState, linked: bool) -> u8 {
+    if !linked || state.screen != "home" { return ANIM_KIND_NONE }
+    if state.status == "speaking" { return ANIM_KIND_SPEAKING }
+    if state.status == "recording" {
+        return if state.subtle_listen { ANIM_KIND_SUBTLE } else { ANIM_KIND_RECORDING }
+    }
+    if state.status == "thinking" { return ANIM_KIND_THINKING }
+    ANIM_KIND_NONE
+}
+
+/// Zero-allocation 60 FPS partial animation renderer (ticker + VU / recording VU / subtle pulse / thinking dots).
+/// Writes directly into `fb` without decoding `UiState` or touching the heap.
+pub fn render_ui_anim_zero_alloc(
+    anim_kind: u8,
+    caption_utf8: [u8],
+    ticker_elapsed_ms: u64,
+    speed_px_s: u16,
+    hold_ms: u16,
+    elapsed_ms: u64,
+    vu_bars: [u8],
+    mut fb: [u16],
+) -> DirtyRect {
+    if fb.len() < SCREEN_PIXELS { return DirtyRect {} }
+    if anim_kind == ANIM_KIND_SPEAKING {
+        let dirty = DirtyRect {}
+        draw_ticker_band_bytes(
+            mut fb,
+            HOME_TICKER_X, HOME_TICKER_Y, HOME_TICKER_W, HOME_TICKER_H,
+            caption_utf8, 2u32,
+            ticker_elapsed_ms + elapsed_ms,
+            speed_px_s, hold_ms,
+            col_bg(), col_ink(),
+        )
+        dirty = union_dirty(
+            dirty,
+            HOME_TICKER_X.to_u16(), HOME_TICKER_Y.to_u16(),
+            (HOME_TICKER_X + HOME_TICKER_W).to_u16(), (HOME_TICKER_Y + HOME_TICKER_H).to_u16(),
+        )
+        draw_vu_bars(mut fb, HOME_VU_X, HOME_VU_Y, HOME_VU_W, HOME_VU_H, vu_bars, col_bg(), col_bar_dim(), col_mint(), col_signal())
+        return union_dirty(
+            dirty,
+            HOME_VU_X.to_u16(), HOME_VU_Y.to_u16(),
+            (HOME_VU_X + HOME_VU_W).to_u16(), (HOME_VU_Y + HOME_VU_H).to_u16(),
+        )
+    }
+    if anim_kind == ANIM_KIND_RECORDING {
+        draw_vu_bars(mut fb, HOME_REC_VU_X, HOME_REC_VU_Y, HOME_REC_VU_W, HOME_REC_VU_H, vu_bars, col_bg(), col_bar_dim(), col_signal(), col_warn())
+        return DirtyRect {
+            x0: HOME_REC_VU_X.to_u16(), y0: HOME_REC_VU_Y.to_u16(),
+            x1: (HOME_REC_VU_X + HOME_REC_VU_W).to_u16(), y1: (HOME_REC_VU_Y + HOME_REC_VU_H).to_u16(),
+        }
+    }
+    if anim_kind == ANIM_KIND_SUBTLE {
+        fill_rect(mut fb, 130i32, 236i32, 100i32, 8i32, col_bg())
+        let phase = (elapsed_ms / 80u64) % 16u64
+        let pulse_w = if phase < 8u64 { 24i32 + phase.to_i32() * 6i32 } else { 24i32 + (15u64 - phase).to_i32() * 6i32 }
+        fill_rect(mut fb, (SCREEN_W.to_i32() - pulse_w) / 2i32, 238i32, pulse_w, 3i32, col_mint())
+        return DirtyRect { x0: 130u16, y0: 236u16, x1: 230u16, y1: 244u16 }
+    }
+    if anim_kind == ANIM_KIND_THINKING {
+        fill_rect(mut fb, 150i32, 206i32, 60i32, 16i32, col_bg())
+        let step = ((elapsed_ms / 240u64) % 3u64).to_i32()
+        for di in 0i32..3i32 {
+            let dcol = if di == step { col_sky() } else { col_bar_dim() }
+            fill_circle(mut fb, 162i32 + di * 18i32, 214i32, 5i32, dcol)
+        }
+        return DirtyRect { x0: 150u16, y0: 206u16, x1: 210u16, y1: 222u16 }
+    }
+    DirtyRect {}
 }
 
 /// Pure layout-only hit-test (zero framebuffer needed): returns `(index, HitBox)` for topmost target at `(x, y)`.

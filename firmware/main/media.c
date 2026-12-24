@@ -27,6 +27,10 @@ enum {
     TTS_BUFFER_MS = 12000,
     TTS_BYTES = AUDIO_RATE * (TTS_BUFFER_MS / 1000) * (int)sizeof(int16_t),
     TTS_BLOCK = 1280,
+    // Buffer 100 ms (3,200 B at 16 kHz s16le) before opening I2S DMA so initial TCP
+    // chunk jitter and sentence-1 -> sentence-2 handoffs do not cause micro-underruns.
+    TTS_PREFILL_BYTES = AUDIO_RATE / 10 * (int)sizeof(int16_t),
+    TTS_PREFILL_WAIT_MS = 160,
     TTS_SEND_WAIT_MS = 500,
 };
 _Static_assert(TTS_BUFFER_MS * 2 >= TTS_LEAD_MS * 3, "TTS ring must hold at least 1.5x the server audio lead");
@@ -305,6 +309,17 @@ static void play(void)
     if (!open) return;
 
     display_wake();
+    // Wait briefly for 100 ms of PCM prefill (or stream end) before starting DMA output.
+    int64_t prefill_deadline = esp_timer_get_time() + (int64_t)TTS_PREFILL_WAIT_MS * 1000LL;
+    while (owns_stream(serial) &&
+           !atomic_load_explicit(&stream.ended, memory_order_acquire) &&
+           xStreamBufferBytesAvailable(tts) < TTS_PREFILL_BYTES) {
+        int64_t rem_us = prefill_deadline - esp_timer_get_time();
+        if (rem_us <= 0) break;
+        TickType_t wait_ticks = pdMS_TO_TICKS((rem_us + 999LL) / 1000LL);
+        if (wait_ticks == 0) wait_ticks = 1;
+        ulTaskNotifyTake(pdTRUE, wait_ticks);
+    }
     int16_t chunk[TTS_BLOCK / sizeof(int16_t)];
     esp_err_t err = ESP_OK;
     bool played = false, starved = false;

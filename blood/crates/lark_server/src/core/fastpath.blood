@@ -399,13 +399,61 @@ priv fn is_weather_command(norm: str) -> bool {
         || base == "how cold is it"
 }
 
+priv fn strip_leading_punct_ws(s: str) -> str {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == ' ' || b == ',' || b == ':' || b == '-' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    let slice: view str = s[i..n]
+    slice.to_owned()
+}
+
+/// Strips conversational lead-in fillers (`"so "`, `"hey lark, "`, `"um "`, `"can you tell me "`)
+/// so natural voice queries like `"So what time is it?"` hit the zero-LLM local fast-path.
+priv fn strip_conversational_lead_in(norm: str) -> str {
+    let prefixes: [str; 17] = [
+        "hey lark", "ok lark", "okay lark", "hi lark",
+        "can you tell me", "could you tell me", "do you know",
+        "tell me", "can you", "could you",
+        "please", "hey", "hi", "so", "um", "uh", "well",
+    ]
+    let cur = norm.clone()
+    for _pass in 0u64..3u64 {
+        let changed = for p in prefixes {
+            if cur.starts_with(p) && cur.len() > p.len() {
+                let next_b = cur.byte(p.len())
+                if next_b == ' ' || next_b == ',' || next_b == ':' {
+                    let tail: view str = cur[p.len()..cur.len()]
+                    let stripped = strip_leading_punct_ws(tail.to_owned())
+                    if !stripped.is_empty() {
+                        cur = stripped
+                        break true
+                    }
+                }
+            }
+        } else {
+            false
+        }
+        if !changed { break }
+    }
+    cur
+}
+
 /// Matches unambiguous device, clock, weather, timer, and intercom voice commands locally with zero LLM calls.
 pub fn match_fast_path(
     transcript: str,
     intercom_targets: [str] = EMPTY_STRS,
 ) -> Option<FastPathCommand> {
     let cleaned = normalize_ws_single(transcript)
-    let normalized = strip_trailing_punct(std.text.lower(cleaned))
+    let raw_norm = strip_trailing_punct(std.text.lower(cleaned))
+    if raw_norm.is_empty() { return .None }
+    let normalized = strip_conversational_lead_in(raw_norm)
     if normalized.is_empty() { return .None }
 
     if normalized.len() <= 80u64 {

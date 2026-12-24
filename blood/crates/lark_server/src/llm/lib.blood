@@ -79,6 +79,41 @@ pub fn Brain.from_agent_markdown(
     Brain.new(cfg, auth)
 }
 
+/// Creates an isolated per-turn `Brain` handle sharing `web_cache` and snapshotting `config`,
+/// `auth`, and `sessions`, so multiple rooms can run concurrent LLM/tool turns without holding
+/// a global mutex across network I/O.
+pub fn Brain.fork_for_turn(brain: Brain) -> Brain {
+    let sessions_copy: Map<str, SessionState> = Map.new()
+    brain.sessions.for_each { sid, st =>
+        sessions_copy.insert(sid.clone(), SessionState {
+            scope_id: st.scope_id.clone(),
+            messages: st.messages.clone(),
+        })
+    }
+    Brain {
+        config: brain.config.clone(),
+        auth: brain.auth.clone(),
+        web_cache: brain.web_cache.share(),
+        sessions: sessions_copy,
+        next_session_seq: brain.next_session_seq,
+    }
+}
+
+/// Merges refreshed auth credentials and updated session history from a completed concurrent
+/// turn back into the shared household `Brain`.
+pub fn Brain.merge_turn_state(mut brain: Brain, updated: Brain) {
+    brain.auth = updated.auth.clone()
+    if updated.next_session_seq > brain.next_session_seq {
+        brain.next_session_seq = updated.next_session_seq
+    }
+    updated.sessions.for_each { sid, st =>
+        brain.sessions.insert(sid.clone(), SessionState {
+            scope_id: st.scope_id.clone(),
+            messages: st.messages.clone(),
+        })
+    }
+}
+
 /// Closes `brain` and releases its `WebCache`.
 pub fn Brain.close(move brain: Brain) {
     let Brain { web_cache, .. } = move brain

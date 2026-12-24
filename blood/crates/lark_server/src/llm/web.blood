@@ -47,6 +47,11 @@ pub fn WebCache.new(
     }
 }
 
+/// Shares another thread-safe handle to the same `WebCache`.
+pub fn WebCache.share(wc: WebCache) -> WebCache {
+    WebCache { inner: wc.inner.share() }
+}
+
 /// Releases this `WebCache` handle.
 pub fn WebCache.release(move wc: WebCache) {
     let WebCache { inner } = move wc

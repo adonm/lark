@@ -941,8 +941,10 @@ pub fn Router.on_commit(
             }
         }
         if fast is .Some(cmd) {
+            let fp_t0 = std.perf.now_ns()
             r.metrics.turns_total.inc()
             r.metrics.fast_path_total.inc()
+            std.Log.info("larkd: turn: ${terminal_id} fast_path=true cmd=${std.text.show(cmd)} dispatch_ms=${(std.perf.now_ns().saturating_sub(fp_t0)) / 1_000_000u64}")
             let effects: Vec<UiEffect> = []
             let was_speaking = Shared.with_mutex(r.state) { mut st =>
                 let .Some(t) = st.terminals.remove(terminal_id) else { return false }
@@ -1125,7 +1127,7 @@ pub fn Router.on_commit(
     }
 
     let turn_t0 = std.perf.now_ns()
-    let (reply_res, llm_ms, tts_out): (Result<str, lark_llm.LlmError>, f64, StreamTtsOutcome) = scope {
+    let (reply_res, llm_ms, tts_out): (Result<lark_llm.TurnResult, lark_llm.LlmError>, f64, StreamTtsOutcome) = scope {
         let tid_w = terminal_id.clone()
         let tts_task = fork {
             stream_tts_turn_worker(
@@ -1142,7 +1144,7 @@ pub fn Router.on_commit(
         }
 
         let gate = StreamingSpeechGate.new()
-        let res = try r.run_brain_prompt_streaming(
+        let res = try r.run_brain_prompt_streaming_result(
             station.id,
             prompt,
             .Some(now_ms),
@@ -1153,7 +1155,8 @@ pub fn Router.on_commit(
             }
         }
         let elapsed_llm_ms = (std.perf.now_ns().saturating_sub(turn_t0)).to_f64() / 1_000_000.0
-        if res is .Ok(full_reply) && !cancel_tok.is_cancelled() {
+        if res is .Ok(turn_out) && !cancel_tok.is_cancelled() {
+            let full_reply = turn_out.text.clone()
             // Publish full caption IMMEDIATELY when LLM completes (before TTS pacing finishes)
             // so the hardware 60 FPS ticker gets the full reply right away instead of looping sentence 1.
             let live_cap = truncate_chars(lark_dsp.sanitize_caption(full_reply), 280u64)
@@ -1229,7 +1232,12 @@ pub fn Router.on_commit(
     }
 
     let full = match reply_res {
-        .Ok(txt) => txt,
+        .Ok(turn_out) => {
+            let total_ms = (std.perf.now_ns().saturating_sub(turn_t0)) / 1_000_000u64
+            let tts_ms_i = round_f64_i64(tts_out.tts_ms)
+            std.Log.info("larkd: turn: ${terminal_id} fast_path=false model=${turn_out.model.provider_id}/${turn_out.model.id} llm_first_ms=${turn_out.llm_first_ms} llm_total_ms=${turn_out.llm_total_ms} steps=${turn_out.steps} tts_ms=${tts_ms_i} total_ms=${total_ms}")
+            turn_out.text
+        }
         .Err(err) => {
             std.Log.warn("larkd: llm turn failed on ${terminal_id} (${station.id}): ${std.text.show(err)}")
             if tts_out.started {

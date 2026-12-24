@@ -236,12 +236,17 @@ test "weather: Open-Meteo current forecast, geocoding, WMO summaries & formatter
 test "fastpath: clock, date, weather, volume, timers, sleep/goodnight, stop, intercom & pronoun fallthrough" {
     provide { std.sys.Host } {
         assert match_fast_path("What time is it?") == .Some(FastPathCommand.Time)
+        assert match_fast_path("So what time is it?") == .Some(FastPathCommand.Time)
+        assert match_fast_path("Hey Lark, what time is it?") == .Some(FastPathCommand.Time)
         assert match_fast_path("what's the time right now") == .Some(FastPathCommand.Time)
         assert match_fast_path("What day is it today?") == .Some(FastPathCommand.Date)
+        assert match_fast_path("Um, can you tell me what's today's date?") == .Some(FastPathCommand.Date)
         assert match_fast_path("What's today's date please?") == .Some(FastPathCommand.Date)
         assert match_fast_path("What's the weather?") == .Some(FastPathCommand.Weather)
+        assert match_fast_path("Hey, how's the weather outside?") == .Some(FastPathCommand.Weather)
         assert match_fast_path("How's the weather outside?") == .Some(FastPathCommand.Weather)
         assert match_fast_path("weather") == .Some(FastPathCommand.Weather)
+        assert match_fast_path("Hey, can you hear me?") is .None
 
         let ts_ms = parse_timer_at("2026-11-28T15:05:00Z", .Some(0i32), .Some("UTC"))?
         assert format_spoken_time(ts_ms, .Some(0i32), .Some("UTC")) == "It's 3 oh 5 PM."

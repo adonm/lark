@@ -69,27 +69,89 @@ pub fn atlas_index(cp: u32) -> Option<u64> {
     .None
 }
 
-/// Returns `true` when `cp` is an emoji/modifier codepoint to skip or replace in text runs.
-priv fn is_ignorable_text_cp(cp: u32) -> bool {
-    cp == 0xFE0Fu32 || cp == 0xFE0Eu32 || cp == 0x200Du32
-        || (cp >= 0x1F300u32 && cp <= 0x1FAFFu32)
-        || (cp >= 0x2600u32 && cp <= 0x27BFu32)
+/// Returns `true` when `cp` is a zero-width variation selector, skin-tone modifier, or keycap combiner.
+priv fn is_emoji_modifier_cp(cp: u32) -> bool {
+    cp == 0xFE0Fu32 || cp == 0xFE0Eu32 || cp == 0x20E3u32
+        || (cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32)
 }
 
-/// Measures the exact pixel width of `text` rendered with `DEPARTURE_ATLAS` at integer `scale`.
+/// Returns `true` when `cp` lies in an emoji Unicode block not covered by `EMOJI_CODEPOINTS`.
+priv fn is_unmapped_emoji_cp(cp: u32) -> bool {
+    (cp >= 0x1F300u32 && cp <= 0x1FAFFu32)
+        || (cp >= 0x2600u32 && cp <= 0x27BFu32)
+        || (cp >= 0x2300u32 && cp <= 0x23FFu32)
+}
+
+/// Returns `true` if `text` starts with a baked emoji glyph (ignoring leading whitespace).
+pub fn starts_with_emoji(text: str) -> bool {
+    let t = text.trim()
+    if t.is_empty() { return false }
+    let dec = std.text.decode_char(t, 0u64)
+    emoji_atlas_index(dec.c).is_some()
+}
+
+/// Measures the exact pixel width of `text` rendered with `DEPARTURE_ATLAS` + `EMOJI_ATLAS` at integer `scale`.
 pub fn measure_text(text: str, scale: u32) -> u32 {
     let sc = if scale == 0u32 { 1u32 } else { scale }
     let adv = ATLAS_ADVANCE_PX * sc
+    let e_adv = EMOJI_ADVANCE_PX * sc
     let total: u32 = 0u32
     let i: u64 = 0u64
     let n = text.len()
+    let after_zwj = false
     while i < n {
         let dec = std.text.decode_char(text, i)
         i += dec.len
-        if is_ignorable_text_cp(dec.c) { continue }
-        total += adv
+        if dec.c == 0x200Du32 {
+            after_zwj = true
+            continue
+        }
+        if is_emoji_modifier_cp(dec.c) { continue }
+        if after_zwj {
+            after_zwj = false
+            continue
+        }
+        if emoji_atlas_index(dec.c).is_some() {
+            total += e_adv
+        } else if atlas_index(dec.c).is_some() {
+            total += adv
+        } else if !is_unmapped_emoji_cp(dec.c) {
+            total += adv
+        }
     }
     total
+}
+
+/// Draws a single `EMOJI_ATLAS` 11x11 monochrome glyph at `(x, y)` clipped to `[clip_x0..clip_x1)`.
+priv fn draw_emoji_clipped(
+    mut fb: [u16],
+    clip_x0: i32,
+    clip_x1: i32,
+    x: i32,
+    y: i32,
+    ei: u64,
+    scale: u32,
+    fg: u16,
+) {
+    let sc = scale.to_i32()
+    let gx1 = x + EMOJI_CELL_W.to_i32() * sc
+    if gx1 <= clip_x0 || x >= clip_x1 { return }
+    let base_off = ei * EMOJI_CELL_H.to_u64()
+    for row in 0u64..EMOJI_CELL_H.to_u64() {
+        let bits = EMOJI_ATLAS[base_off + row]
+        if bits == 0u16 { continue }
+        let py0 = y + row.to_i32() * sc
+        for col in 0u32..EMOJI_CELL_W {
+            if (bits & (0x400u16 >> col.to_u16())) != 0u16 {
+                let px0 = x + col.to_i32() * sc
+                let rx0 = if px0 < clip_x0 { clip_x0 } else { px0 }
+                let rx1 = if px0 + sc > clip_x1 { clip_x1 } else { px0 + sc }
+                if rx1 > rx0 {
+                    fill_rect(mut fb, rx0, py0, rx1 - rx0, sc, fg)
+                }
+            }
+        }
+    }
 }
 
 /// Draws a single `DEPARTURE_ATLAS` glyph at `(x, y)` clipped to `[clip_x0..clip_x1)`.
@@ -124,7 +186,7 @@ priv fn draw_glyph_clipped(
     }
 }
 
-/// Draws UTF-8 text horizontally clipped to `[clip_x0..clip_x1)`.
+/// Draws UTF-8 text (including monochrome `NotoEmoji-Regular` emojis) horizontally clipped to `[clip_x0..clip_x1)`.
 pub fn draw_text_clipped(
     mut fb: [u16],
     clip_x0: i32,
@@ -138,20 +200,37 @@ pub fn draw_text_clipped(
     if fb.len() < SCREEN_PIXELS || text.is_empty() { return }
     let sc = if scale == 0u32 { 1u32 } else { scale }
     let adv = (ATLAS_ADVANCE_PX * sc).to_i32()
+    let e_adv = (EMOJI_ADVANCE_PX * sc).to_i32()
     let cx = x
     let i: u64 = 0u64
     let n = text.len()
+    let after_zwj = false
     while i < n {
         let dec = std.text.decode_char(text, i)
         i += dec.len
-        if is_ignorable_text_cp(dec.c) { continue }
+        if dec.c == 0x200Du32 {
+            after_zwj = true
+            continue
+        }
+        if is_emoji_modifier_cp(dec.c) { continue }
+        if after_zwj {
+            after_zwj = false
+            continue
+        }
         if cx >= clip_x1 { break }
-        if cx + adv > clip_x0 {
-            if atlas_index(dec.c) is .Some(gi) {
+        if emoji_atlas_index(dec.c) is .Some(ei) {
+            if cx + e_adv > clip_x0 {
+                draw_emoji_clipped(mut fb, clip_x0, clip_x1, cx, y, ei, sc, fg)
+            }
+            cx += e_adv
+        } else if atlas_index(dec.c) is .Some(gi) {
+            if cx + adv > clip_x0 {
                 draw_glyph_clipped(mut fb, clip_x0, clip_x1, cx, y, gi, sc, fg)
             }
+            cx += adv
+        } else if !is_unmapped_emoji_cp(dec.c) {
+            cx += adv
         }
-        cx += adv
     }
 }
 
@@ -229,6 +308,154 @@ pub fn draw_ticker_band(
     draw_text_clipped(mut fb, x, x + view_w, x1, ty, text, sc, fg)
     if x1 + period < x + view_w {
         draw_text_clipped(mut fb, x, x + view_w, x1 + period, ty, text, sc, fg)
+    }
+}
+
+/// Decodes one UTF-8 scalar from byte slice `b` at `pos`, returning `(codepoint, bytes_consumed)`.
+priv fn decode_utf8_bytes(b: [u8], pos: u64) -> (u32, u64) {
+    let n = b.len()
+    if pos >= n { return (0u32, 1u64) }
+    let b0 = b[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1u64 < n {
+        let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b[pos + 1u64] & 0x3Fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 && pos + 2u64 < n {
+        let cp = ((b0 & 0x0Fu8).to_u32() << 12u32)
+            | ((b[pos + 1u64] & 0x3Fu8).to_u32() << 6u32)
+            | (b[pos + 2u64] & 0x3Fu8).to_u32()
+        return (cp, 3u64)
+    }
+    if (b0 & 0xF8u8) == 0xF0u8 && pos + 3u64 < n {
+        let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((b[pos + 1u64] & 0x3Fu8).to_u32() << 12u32)
+            | ((b[pos + 2u64] & 0x3Fu8).to_u32() << 6u32)
+            | (b[pos + 3u64] & 0x3Fu8).to_u32()
+        return (cp, 4u64)
+    }
+    (0xFFFDu32, 1u64)
+}
+
+/// Zero-allocation pixel width measurement directly over UTF-8 bytes `[u8]`.
+pub fn measure_utf8_bytes(b: [u8], scale: u32) -> u32 {
+    let sc = if scale == 0u32 { 1u32 } else { scale }
+    let adv = ATLAS_ADVANCE_PX * sc
+    let e_adv = EMOJI_ADVANCE_PX * sc
+    let total: u32 = 0u32
+    let i: u64 = 0u64
+    let n = b.len()
+    let after_zwj = false
+    while i < n {
+        let (cp, step) = decode_utf8_bytes(b, i)
+        i += step
+        if cp == 0x200Du32 {
+            after_zwj = true
+            continue
+        }
+        if is_emoji_modifier_cp(cp) { continue }
+        if after_zwj {
+            after_zwj = false
+            continue
+        }
+        if emoji_atlas_index(cp).is_some() {
+            total += e_adv
+        } else if atlas_index(cp).is_some() {
+            total += adv
+        } else if !is_unmapped_emoji_cp(cp) {
+            total += adv
+        }
+    }
+    total
+}
+
+/// Zero-allocation UTF-8 byte-slice drawing clipped to `[clip_x0..clip_x1)`.
+pub fn draw_utf8_bytes_clipped(
+    mut fb: [u16],
+    clip_x0: i32,
+    clip_x1: i32,
+    x: i32,
+    y: i32,
+    b: [u8],
+    scale: u32,
+    fg: u16,
+) {
+    if fb.len() < SCREEN_PIXELS || b.len() == 0u64 { return }
+    let sc = if scale == 0u32 { 1u32 } else { scale }
+    let adv = (ATLAS_ADVANCE_PX * sc).to_i32()
+    let e_adv = (EMOJI_ADVANCE_PX * sc).to_i32()
+    let cx = x
+    let i: u64 = 0u64
+    let n = b.len()
+    let after_zwj = false
+    while i < n {
+        let (cp, step) = decode_utf8_bytes(b, i)
+        i += step
+        if cp == 0x200Du32 {
+            after_zwj = true
+            continue
+        }
+        if is_emoji_modifier_cp(cp) { continue }
+        if after_zwj {
+            after_zwj = false
+            continue
+        }
+        if cx >= clip_x1 { break }
+        if emoji_atlas_index(cp) is .Some(ei) {
+            if cx + e_adv > clip_x0 {
+                draw_emoji_clipped(mut fb, clip_x0, clip_x1, cx, y, ei, sc, fg)
+            }
+            cx += e_adv
+        } else if atlas_index(cp) is .Some(gi) {
+            if cx + adv > clip_x0 {
+                draw_glyph_clipped(mut fb, clip_x0, clip_x1, cx, y, gi, sc, fg)
+            }
+            cx += adv
+        } else if !is_unmapped_emoji_cp(cp) {
+            cx += adv
+        }
+    }
+}
+
+/// Zero-allocation 60 FPS ticker renderer directly over UTF-8 bytes `[u8]`.
+pub fn draw_ticker_band_bytes(
+    mut fb: [u16],
+    x: i32,
+    y: i32,
+    view_w: i32,
+    h: i32,
+    b: [u8],
+    scale: u32,
+    elapsed_ms: u64,
+    speed_px_s: u16,
+    hold_ms: u16,
+    bg: u16,
+    fg: u16,
+) {
+    fill_rect(mut fb, x, y, view_w, h, bg)
+    if b.len() == 0u64 || view_w <= 0i32 || h <= 0i32 { return }
+    let sc = if scale == 0u32 { 1u32 } else { scale }
+    let text_h = (ATLAS_CELL_H * sc).to_i32()
+    let ty = y + (h - text_h) / 2i32
+    let text_w = measure_utf8_bytes(b, sc).to_i32()
+    if text_w <= view_w {
+        let tx = x + (view_w - text_w) / 2i32
+        draw_utf8_bytes_clipped(mut fb, x, x + view_w, tx, ty, b, sc, fg)
+        return
+    }
+    let hold = hold_ms.to_u64()
+    let period = text_w.to_u64() + TICKER_GAP_PX.to_u64()
+    let scroll: i32 = if speed_px_s == 0u16 || elapsed_ms <= hold || period == 0u64 {
+        0i32
+    } else {
+        (((elapsed_ms - hold) * speed_px_s.to_u64()) / 1000u64 % period).to_i32()
+    }
+    let x1 = x - scroll
+    draw_utf8_bytes_clipped(mut fb, x, x + view_w, x1, ty, b, sc, fg)
+    if x1 + period.to_i32() < x + view_w {
+        draw_utf8_bytes_clipped(mut fb, x, x + view_w, x1 + period.to_i32(), ty, b, sc, fg)
     }
 }
 

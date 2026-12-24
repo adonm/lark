@@ -12,6 +12,7 @@ Package {
             "lark_fw_anim_vu_update",
             "lark_fw_anim_vu_render",
             "lark_fw_ui_render",
+            "lark_fw_ui_anim_tick",
             "lark_fw_ui_hit_test",
             "lark_esp_hal_uptime_us",
             "lark_esp_hal_log_boot",

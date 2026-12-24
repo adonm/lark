@@ -273,6 +273,48 @@ pub fn decode_ui_state(b: [u8]) -> Option<UiState> {
     })
 }
 
+/// Returns `(offset, len)` of the `caption` UTF-8 bytes directly inside a binary `MSG_UI_STATE`
+/// buffer (zero allocations) so 60 FPS firmware ticker ticks never decode `UiState`.
+pub fn wire_caption_span(b: [u8]) -> (u16, u16) {
+    if b.len() < 53u64 { return (0u16, 0u16) }
+    if b[0u64] != UI_WIRE_MAGIC || b[1u64] != UI_WIRE_VERSION { return (0u16, 0u16) }
+    // Fixed scalar header is 53 bytes; string fields in order:
+    // 0:screen, 1:status, 2:station_name, 3:weather_text, 4:weather_icon,
+    // 5:timer_label, 6:status_label, 7:caption
+    let pos: u64 = 53u64
+    for idx in 0u64..8u64 {
+        if pos + 2u64 > b.len() { return (0u16, 0u16) }
+        let n = std.bytes.load_u16_le(b, pos).to_u64()
+        pos += 2u64
+        if pos + n > b.len() { return (0u16, 0u16) }
+        if idx == 7u64 {
+            return (pos.to_u16(), n.to_u16())
+        }
+        pos += n
+    }
+    (0u16, 0u16)
+}
+
+/// Computes how many milliseconds until the next background clock/timer full redraw is needed
+/// (`0` = no periodic redraw needed; `<= 1000` when a countdown timer is active; exact ms until
+/// the next minute rollover otherwise, clamped to `1000..=60000`).
+pub fn next_clock_redraw_ms(state: UiState, elapsed_ms: u64, linked: bool) -> u16 {
+    if linked && state.screen != "home" {
+        return 0u16
+    }
+    if state.unix_ms <= 0i64 {
+        return 0u16
+    }
+    let now_ms = state.unix_ms + elapsed_ms.to_i64()
+    let has_timer = state.timer_end_ms > 0i64 && state.timer_end_ms > now_ms - 1000i64
+    if has_timer {
+        return 1000u16
+    }
+    let rem = 60_000i64 - (now_ms % 60_000i64)
+    let clamped = if rem < 250i64 { 250i64 } else if rem > 60_000i64 { 60_000i64 } else { rem }
+    clamped.to_u16()
+}
+
 /// Maps Open-Meteo WMO weather code (or weather summary text) to a canonical icon id.
 pub fn weather_icon_for_summary(summary: str) -> str {
     let up = std.text.upper(summary.trim())

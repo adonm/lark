@@ -101,3 +101,68 @@ test "lark_ui: renders all 8 Braun/TE screens, 60 FPS partial ticker/VU, and exa
     let off = render_ui(idle, RenderOptions { elapsed_ms: 60_000u64, linked: false }, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
     assert !off.needs_anim
 }
+
+test "lark_ui: monochrome NotoEmoji atlas renders inline emojis cleanly without duplication" {
+    assert emoji_atlas_index(0x2600u32).is_some()  // ☀
+    assert emoji_atlas_index(0x1F50Au32).is_some() // 🔊
+    assert emoji_atlas_index(0x1F389u32).is_some() // 🎉
+    assert starts_with_emoji("☀️ 35° CLEAR")
+    assert !starts_with_emoji("35° CLEAR")
+
+    // Variation selector U+FE0F does not add width or duplicate glyphs.
+    let w_plain = measure_text("☀", 2u32)
+    let w_vs16 = measure_text("☀️", 2u32)
+    assert w_plain == EMOJI_ADVANCE_PX * 2u32 && w_vs16 == w_plain
+
+    // Inline emoji paints non-background pixels inside a text run.
+    let fb: Vec<u16> = Vec.filled(SCREEN_PIXELS, 0u16)
+    draw_text(mut fb.items.slice_mut(0u64, SCREEN_PIXELS), 60i32, 100i32, "🔊 75% 🎉", 2u32, col_ink())
+    let lit_emoji: u64 = 0u64
+    for yy in 100u64..122u64 {
+        for xx in 60u64..82u64 {
+            if fb[yy * SCREEN_W.to_u64() + xx] == col_ink() { lit_emoji += 1u64 }
+        }
+    }
+    assert lit_emoji > 20u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_anim_tick(caption: [u8], vu: [u8], mut fb: [u16]) -> DirtyRect {
+    render_ui_anim_zero_alloc(ANIM_KIND_SPEAKING, caption, 0u64, 175u16, 200u16, 650u64, vu, mut fb)
+}
+
+test "lark_ui: 60 FPS anim tick allocates 0 heap bytes and smart clock redraw schedules minute/timer ticks" {
+    let speak = UiState {
+        screen: "home",
+        status: "speaking",
+        station_name: "Kitchen",
+        unix_ms: 1_798_095_315_000i64, // :15 past the minute -> 45,000 ms to next minute
+        tz_offset_secs: 28800i64,
+        caption: "☀️ Sunny 34° in Perth right now! 🎉",
+        vu_mode: 2u8,
+    }
+    let raw = encode_ui_state(speak.clone())
+    let (off, len) = wire_caption_span(raw.view_of())
+    assert len > 0u16 && (off.to_u64() + len.to_u64()) <= raw.len()
+    assert ui_anim_kind(speak.clone(), true) == ANIM_KIND_SPEAKING
+    assert next_clock_redraw_ms(speak.clone(), 0u64, true) == 45_000u16
+
+    // Active timer switches background cadence to 1000 ms; menu screen disables periodic redraws.
+    let timed = UiState {
+        screen: "home",
+        status: "idle",
+        unix_ms: 1_798_095_315_000i64,
+        timer_end_ms: 1_798_095_375_000i64,
+    }
+    assert next_clock_redraw_ms(timed, 0u64, true) == 1000u16
+    assert next_clock_redraw_ms(UiState { screen: "menu", unix_ms: 1_798_095_315_000i64 }, 0u64, true) == 0u16
+
+    let fb: Vec<u16> = Vec.filled(SCREEN_PIXELS, 0u16)
+    let vu: Vec<u8> = [20u8, 40u8, 60u8, 80u8, 90u8, 70u8, 50u8, 30u8, 25u8, 45u8, 65u8, 85u8]
+    let d = run_zero_alloc_anim_tick(
+        raw.view_of()[off.to_u64()..(off.to_u64() + len.to_u64())],
+        vu.view_of(),
+        mut fb.items.slice_mut(0u64, SCREEN_PIXELS),
+    )
+    assert d.y0 == HOME_TICKER_Y.to_u16() && d.y1 == (HOME_VU_Y + HOME_VU_H).to_u16()
+}
