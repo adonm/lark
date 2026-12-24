@@ -695,7 +695,7 @@ test "router: household snapshot, intercom, weather, live audio bars, TimerAlert
         assert parse_confirm_reply("The boiling point of water is 100 degrees.") is .None
 
         // Fast-path weather & volume via on_commit + RouterToolHost.
-        provide { RouterToolHost(router.share()) } {
+        provide { RouterToolHost(router.tool_host_box()) } {
             let wx_reply = router.on_commit("term-office", "what's the weather", .Some(1_795_651_210_000i64))
             assert wx_reply == .Some("23 degrees and clear in Perth.")
 
@@ -736,7 +736,7 @@ test "router: household snapshot, intercom, weather, live audio bars, TimerAlert
 
         let cancel_src = std.tasks.CancelSource.new()
         cancel_src.cancel()
-        provide { RouterToolHost(router.share()) } {
+        provide { RouterToolHost(router.tool_host_box()) } {
             let cancelled_res = try router.run_brain_prompt_streaming(
                 "kitchen",
                 "hello",
@@ -746,6 +746,24 @@ test "router: household snapshot, intercom, weather, live audio bars, TimerAlert
             assert cancelled_res is .Err(lark_llm.LlmError.Cancelled)
         }
         std.tasks.CancelSource.close(move cancel_src)
+
+        // StreamingSpeechGate: streams first sentence immediately, suppresses [confirm]/[silent].
+        let sg = StreamingSpeechGate.new()
+        let c1 = sg.push_delta("Capitalism is like running your very own lemonade stand. ")
+        let c2 = sg.push_delta("You buy lemons and keep what you earn.")
+        let c3 = sg.finish()
+        assert c1.len() == 1u64 && c1[0u64].contains("lemonade stand.")
+        assert c2.is_empty()
+        assert c3 == .Some("You buy lemons and keep what you earn.")
+
+        let sg_conf = StreamingSpeechGate.new()
+        assert sg_conf.push_delta("[con").is_empty()
+        assert sg_conf.push_delta("firm] Pasta timer set for 8 minutes.").is_empty()
+        assert sg_conf.finish() is .None
+
+        let sg_sil = StreamingSpeechGate.new()
+        assert sg_sil.push_delta("[silent]").is_empty()
+        assert sg_sil.finish() is .None
 
         // Auto-registration creates fresh station-<4hex> on unknown VoCat!
         router.on_terminal_connected(make_test_terminal_info("vocat-9f1a", "esp-vocat", true), .Some(1_795_651_220_000i64))

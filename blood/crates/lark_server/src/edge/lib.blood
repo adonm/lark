@@ -413,13 +413,126 @@ pub fn Edge.speak_start(edge: Edge, terminal_id: str, stream_id: u32, voice: str
     sid
 }
 
+/// Synthesizes `text` via the configured Phonon TTS endpoint into a complete 16 kHz mono s16le PCM buffer.
+/// Used for 1-ahead sentence prefetch and single-synth parallel multi-room intercom broadcasts.
+pub fn Edge.synthesize_tts(
+    edge: Edge,
+    text: str,
+    voice_id: str,
+    cancel: std.tasks.CancelToken,
+) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { EdgeError } {
+    if !has_speakable_text(text.trim()) {
+        return []
+    }
+    let ep_res: Result<(str, str), EdgeError> = Shared.with_mutex(edge.reg) { mut r =>
+        if r.closed {
+            return .Err(.Closed)
+        }
+        .Ok((r.tts_base_url.clone(), r.tts_lang.clone()))
+    }
+    let (tts_url, tts_lang) = unwrap_edge(move ep_res)?
+    if tts_url.is_empty() {
+        fail .Tts { msg: "TTS endpoint not configured" }
+    }
+    let out = std.bytes.Bytes.new()
+    let _ = phonon_stream_pcm16_url(
+        PhononEndpoint { base_url: tts_url, lang: tts_lang },
+        text,
+        voice_id,
+        30000,
+        cancel,
+    ) { pcm16 =>
+        out.push_bytes(pcm16)
+        true
+    }?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Streams a pre-synthesized 16 kHz mono s16le PCM chunk onto an already-open `stream_id`
+/// using the caller's continuous `pacer` (for 1-ahead prefetched sentences or multi-room fan-out).
+pub fn Edge.speak_pcm_paced(
+    edge: Edge,
+    terminal_id: str,
+    stream_id: u32,
+    pcm16: [u8],
+    mut pacer: TtsPacer,
+) -> u64
+    needs { std.sys.Clock, std.tasks.Tasks }
+    fails { EdgeError } {
+    if pcm16.is_empty() {
+        return 0u64
+    }
+    let info_res: Result<bool, EdgeError> = Shared.with_mutex(edge.reg) { mut r =>
+        if r.closed {
+            return .Err(.Closed)
+        }
+        let .Some(st) = r.terminals.get_view(terminal_id) else {
+            return .Err(.NotFound { id: terminal_id.clone() })
+        }
+        if stream_id != 0 && st.active_stream_id != stream_id {
+            return .Err(.Cancelled)
+        }
+        .Ok(st.info.capabilities.local_anim)
+    }
+    let local_anim = unwrap_edge(move info_res)?
+
+    let cancel_opt = share_playback_cancel(edge.cancels, terminal_id, stream_id)
+    let .Some(cancel_src) = cancel_opt else {
+        fail .Cancelled
+    }
+    defer std.tasks.CancelSource.close(move cancel_src)
+    let cancel_tok = cancel_src.token()
+
+    let sent_bytes: u64 = 0u64
+    let off: u64 = 0u64
+    let meter_frames: u64 = 0u64
+    let meter_pcm = std.bytes.Bytes.new()
+    let last_meter_ns: u64 = 0u64
+
+    while off < pcm16.len() {
+        let end = if off + TTS_WIRE_CHUNK_BYTES > pcm16.len() { pcm16.len() } else { off + TTS_WIRE_CHUNK_BYTES }
+        let frame = pcm16[off..end]
+        if !pacer.wait_and_commit(frame.len(), cancel_tok) {
+            fail .Cancelled
+        }
+        if !registry_send_pcm_ordered(edge.reg, edge.wakers, terminal_id, lark_proto.MSG_TTS_PCM, frame, false) {
+            fail .Cancelled
+        }
+        if !local_anim {
+            meter_pcm.push_bytes(frame)
+            meter_frames += 1u64
+            if meter_frames >= 2u64 {
+                let now_ns = std.sys.Clock.now()
+                if last_meter_ns == 0u64 || now_ns.saturating_sub(last_meter_ns) >= 120_000_000u64 {
+                    last_meter_ns = now_ns
+                    let bars = pcm16_audio_bars(meter_pcm.view_of())
+                    emit_event(edge.event_sink, .AudioLevel {
+                        terminal_id: terminal_id.clone(),
+                        speaking: true,
+                        bars: move bars,
+                        voiced: true,
+                    })
+                }
+                meter_pcm.clear()
+                meter_frames = 0u64
+            }
+        }
+        sent_bytes += frame.len()
+        off = end
+    }
+    sent_bytes
+}
+
 /// Synthesizes `text` via the configured Phonon TTS endpoint, resamples 24 kHz -> 16 kHz on the
-/// fly, and streams paced 640-byte `MSG_TTS_PCM` frames to `terminal_id`. Returns PCM bytes sent.
-pub fn Edge.speak_chunk(
+/// fly, and streams paced 1280-byte `MSG_TTS_PCM` frames to `terminal_id` using `mut pacer`.
+pub fn Edge.speak_chunk_paced(
     edge: Edge,
     terminal_id: str,
     stream_id: u32,
     text: str,
+    mut pacer: TtsPacer,
 ) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
     fails { EdgeError } {
@@ -451,7 +564,6 @@ pub fn Edge.speak_chunk(
     defer std.tasks.CancelSource.close(move cancel_src)
     let cancel_tok = cancel_src.token()
 
-    let pacer = TtsPacer.new(TTS_MAX_LEAD_MS)
     let pending = std.bytes.Bytes.new()
     let sent_bytes: u64 = 0
     let meter_frames: u64 = 0
@@ -508,6 +620,19 @@ pub fn Edge.speak_chunk(
         }
     }
     sent_bytes
+}
+
+/// Synthesizes `text` via the configured Phonon TTS endpoint and streams paced PCM frames to `terminal_id`.
+pub fn Edge.speak_chunk(
+    edge: Edge,
+    terminal_id: str,
+    stream_id: u32,
+    text: str,
+) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { EdgeError } {
+    let pacer = TtsPacer.new(TTS_MAX_LEAD_MS)
+    edge.speak_chunk_paced(terminal_id, stream_id, text, mut pacer)?
 }
 
 /// Closes a TTS playback stream on `terminal_id` by enqueueing `TTS_OP_END` strictly behind PCM.

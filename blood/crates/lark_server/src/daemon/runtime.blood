@@ -499,7 +499,7 @@ priv fn execute_turn_job(
     job: TurnJob,
     router: lark_core.Router,
     flags: view Shared<DaemonFlags>,
-) needs { std.Log, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+) needs { std.Log, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
     match job {
         .Commit { terminal_id, transcript, follow_up } => {
             log_daemon("commit: ${terminal_id} follow_up=${follow_up} text=\"${transcript}\"")
@@ -551,7 +551,7 @@ priv fn run_turn_worker(
     let .Some(router) = move router_opt else { return }
     defer lark_core.Router.release(move router)
 
-    provide { lark_core.RouterToolHost(router.share()) } {
+    provide { lark_core.RouterToolHost(router.tool_host_box()) } {
         while !flags_stopping(flags) {
             let recv_res: std.Result<TurnJob, std.sync.RecvTimeoutError> = Shared.with(ch) { c =>
                 c.recv_timeout(TURN_POLL_NS)
@@ -849,7 +849,7 @@ priv fn run_timer_tick_loop(
     }
     defer lark_core.Router.release(move router)
 
-    provide { lark_core.RouterToolHost(router.share()) } {
+    provide { lark_core.RouterToolHost(router.tool_host_box()) } {
         while !flags_stopping(flags) {
             if wait_stop_slice(flags, TIMER_TICK_NS) {
                 break
@@ -997,7 +997,7 @@ priv fn run_dc_session(
     log_daemon("Delta Chat reconcile (${rep.linked} linked, ${rep.on_disk} on disk, ${rep.orphans.len()} orphan)")
 
     let tmp_dir = std.path.join(cfg.data_dir, "tmp")
-    provide { lark_core.RouterToolHost(router.share()) } {
+    provide { lark_core.RouterToolHost(router.tool_host_box()) } {
         while !flags_stopping(flags) {
             let raw_res = try client.poll_next_event(DC_POLL_TIMEOUT_NS)
             let raw = match raw_res {

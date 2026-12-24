@@ -1020,13 +1020,35 @@ priv fn timer_edit_from_llm(edit: lark_llm.TimerEdit) -> TimerEdit {
     }
 }
 
+/// Wraps a shared `Router` handle in a `Portable + Shareable` mutex box for `RouterToolHost`.
+pub fn Router.tool_host_box(r: Router) -> Shared<Mutex<Option<Router>>> {
+    Shared.new_mutex(.Some(r.share()))
+}
+
+priv fn share_router_box(rbox: view Shared<Mutex<Option<Router>>>) -> Option<Router> {
+    Shared.with_mutex(rbox) { mut opt =>
+        match opt {
+            .Some(r) => .Some(r.share()),
+            .None => .None,
+        }
+    }
+}
+
+priv fn release_router_box(move rbox: Shared<Mutex<Option<Router>>>) needs { std.sys.Fs, std.sys.Process } {
+    Shared.release_mutex_with(move rbox) { move opt =>
+        if move opt is .Some(r) { Router.release(move r) }
+    }
+}
+
 /// Live `lark_llm.ToolHost` layer driving `Router` and `Edge` directly from native LLM tool calls.
-pub layer RouterToolHost(move router: Router): lark_llm.ToolHost
+pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_llm.ToolHost
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
-    defer Router.release(move router)
+    defer release_router_box(move router_box)
 
     fn on_emit(event: lark_llm.EmitEvent) fails { lark_llm.LlmError } {
         let .Some(say) = event.say else { return }
+        let .Some(router) = share_router_box(router_box) else { return }
+        defer Router.release(move router)
         let target = match event.to {
             .Some(t) => t.clone(),
             .None => "all",
@@ -1040,10 +1062,16 @@ pub layer RouterToolHost(move router: Router): lark_llm.ToolHost
     }
 
     fn on_tool_phase(station_id: str, phase: str) {
+        let .Some(router) = share_router_box(router_box) else { return }
+        defer Router.release(move router)
         router.on_tool_phase(station_id, phase)
     }
 
     fn audio_metronome(station_id: str, bpm: i64, beats: i64, duration_s: i64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
         match (try router.audio_metronome(station_id, bpm, beats, duration_s)) {
             .Ok(j) => j,
             .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
@@ -1051,6 +1079,10 @@ pub layer RouterToolHost(move router: Router): lark_llm.ToolHost
     }
 
     fn audio_tune(station_id: str, tempo: i64, style: str, notes: [lark_llm.TuneNote], title: Option<str>) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
         let dsp_notes: Vec<lark_dsp.NoteEvent> = Vec.with_capacity(notes.len())
         for i in 0u64..notes.len() {
             dsp_notes.push(lark_dsp.NoteEvent { note: notes[i].note.clone(), beats: notes[i].beats })
@@ -1062,6 +1094,10 @@ pub layer RouterToolHost(move router: Router): lark_llm.ToolHost
     }
 
     fn audio_ambient(station_id: str, kind: str, duration_s: i64, sleep_dim: bool) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
         match (try router.audio_ambient(station_id, kind, duration_s, sleep_dim)) {
             .Ok(j) => j,
             .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
@@ -1069,6 +1105,10 @@ pub layer RouterToolHost(move router: Router): lark_llm.ToolHost
     }
 
     fn audio_stop(station_id: str) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
         match (try router.audio_stop(station_id)) {
             .Ok(j) => j,
             .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
@@ -1076,22 +1116,40 @@ pub layer RouterToolHost(move router: Router): lark_llm.ToolHost
     }
 
     fn display_card(station_id: str, card: lark_llm.DisplayCard, duration_s: f64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
         router.display_card(station_id, card, duration_s)
     }
 
     fn display_brightness(station_id: str, level: i64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
         router.display_brightness(station_id, level)
     }
 
     fn display_clear(station_id: str) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
         router.display_clear(station_id)
     }
 
     fn led_set(station_id: str, cmd: lark_llm.LedCommand, duration_s: Option<f64>) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
         router.led_set(station_id, cmd, duration_s)
     }
 
     fn timer_list(_station_id: str) -> Option<str> fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else { return .None }
+        defer Router.release(move router)
         let list = match (try router.timer_list(.None)) {
             .Ok(v) => v,
             .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.msg },
@@ -1106,6 +1164,10 @@ pub layer RouterToolHost(move router: Router): lark_llm.ToolHost
     }
 
     fn timer_set(station_id: str, edit: lark_llm.TimerEdit) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
         let res = match (try router.timer_set(SetTimerInput { station_id: station_id.clone(), edit: timer_edit_from_llm(edit) })) {
             .Ok(ts) => ts,
             .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.msg },
@@ -1114,6 +1176,10 @@ pub layer RouterToolHost(move router: Router): lark_llm.ToolHost
     }
 
     fn timer_update(id: str, station_id: str, edit: lark_llm.TimerEdit) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
         let res = match (try router.timer_update(id, station_id, timer_edit_from_llm(edit))) {
             .Ok(ts) => ts,
             .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.msg },
@@ -1122,6 +1188,10 @@ pub layer RouterToolHost(move router: Router): lark_llm.ToolHost
     }
 
     fn timer_cancel(station_id: str, id: Option<str>, all: bool) -> Vec<str> fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
         match (try router.timer_cancel(station_id, id, all)) {
             .Ok(ids) => ids,
             .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.msg },
@@ -1129,10 +1199,14 @@ pub layer RouterToolHost(move router: Router): lark_llm.ToolHost
     }
 
     fn terminal_for_station(station_id: str) -> Option<str> {
+        let .Some(router) = share_router_box(router_box) else { return .None }
+        defer Router.release(move router)
         router.terminal_for_station(station_id)
     }
 
     fn hardware_info(terminal_id: str) -> Option<lark_llm.HardwareInfo> {
+        let .Some(router) = share_router_box(router_box) else { return .None }
+        defer Router.release(move router)
         let .Some(hw) = router.hardware_info(terminal_id) else { return .None }
         let caps_json = std.json.encode(hw.capabilities)
         let sens_json: Option<str> = match hw.sensors {
@@ -1151,23 +1225,33 @@ pub layer RouterToolHost(move router: Router): lark_llm.ToolHost
     }
 
     fn set_volume(terminal_id: str, volume: i64) -> bool {
+        let .Some(router) = share_router_box(router_box) else { return false }
+        defer Router.release(move router)
         router.set_volume(terminal_id, volume)
         true
     }
 
     fn refresh_station(station_id: str) {
+        let .Some(router) = share_router_box(router_box) else { return }
+        defer Router.release(move router)
         router.refresh_station(station_id)
     }
 
     fn on_memory_change() {
+        let .Some(router) = share_router_box(router_box) else { return }
+        defer Router.release(move router)
         let _ = router.notify()
     }
 
     fn on_station_updated(_session_id: str, station: lark_db.Station) {
+        let .Some(router) = share_router_box(router_box) else { return }
+        defer Router.release(move router)
         router.refresh_station(station.id)
     }
 
     fn on_household_updated(_household: lark_db.HouseholdSettings) {
+        let .Some(router) = share_router_box(router_box) else { return }
+        defer Router.release(move router)
         let _ = router.notify()
     }
 }

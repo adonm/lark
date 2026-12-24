@@ -3,9 +3,49 @@ namespace lark_core
 
 // ---- Zero-LLM Intercom & Speech Playback ------------------------------------
 
+priv struct IntercomJob {
+    pub tid: str,
+    pub voice_id: str,
+    pub sid: u32,
+    pub pcm: Vec<u8>,
+}
+
+priv fn deliver_intercom_worker(
+    move ch: Shared<std.sync.Channel<IntercomJob>>,
+    move edge_box: Shared<Mutex<Option<lark_edge.Edge>>>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    defer Shared.release_with(move ch) { move c =>
+        std.sync.Channel.close(c)
+        std.sync.Channel.release(move c)
+    }
+    let edge_opt: Option<lark_edge.Edge> = Shared.with_mutex(edge_box) { mut opt =>
+        match opt {
+            .Some(e) => .Some(e.share()),
+            .None => .None,
+        }
+    }
+    Shared.release_mutex_with(move edge_box) { move opt =>
+        if move opt is .Some(e) { lark_edge.Edge.release(move e) }
+    }
+    let .Some(e) = move edge_opt else { return }
+    defer lark_edge.Edge.release(move e)
+    loop {
+        let next_res: std.Result<IntercomJob, std.sync.ChannelClosed> = Shared.with(ch) { c =>
+            try c.recv()
+        }
+        let .Ok(job) = move next_res else { break }
+        if (try e.speak_start(job.tid, job.sid, job.voice_id)).is_ok() {
+            let pacer = lark_edge.TtsPacer.new(lark_edge.TTS_MAX_LEAD_MS)
+            if (try e.speak_pcm_paced(job.tid, job.sid, job.pcm.view_of(), mut pacer)) is .Err(_) { () }
+            if (try e.speak_end(job.tid, job.sid)) is .Err(_) { () }
+        }
+    }
+}
+
 /// Zero-LLM Phonon-TTS intercom delivery: speaks `"<from_label> says: <message>"` on each
 /// recipient room station with `ChimeKind.Intercom` and `"From <from_label>"` caption.
 /// Excludes `req.from_station_id` on broadcast; includes all online rooms when `None`.
+/// Multi-room broadcasts synthesize each distinct voice ONCE and fan out PCM concurrently.
 pub fn Router.deliver_intercom(
     r: Router,
     req: IntercomRequest,
@@ -142,7 +182,8 @@ pub fn Router.deliver_intercom(
             lark_edge.Edge.release(move e)
         }
     }
-    for (tid, st_id, voice_id, sid) in plan {
+    if plan.len() == 1u64 {
+        let (tid, st_id, voice_id, sid) = plan[0u64]
         if edge_opt is .Some(e) {
             if (try e.speak_start(tid, sid, voice_id)).is_ok() {
                 if (try e.speak_chunk(tid, sid, spoken)) is .Err(_) { () }
@@ -152,6 +193,64 @@ pub fn Router.deliver_intercom(
         delivered_terms.push(tid.clone())
         if seen_stations.insert(st_id.clone()) {
             delivered_stations.push(st_id.clone())
+        }
+    } else if plan.len() > 1u64 {
+        for (tid, st_id, _v, _s) in plan {
+            delivered_terms.push(tid.clone())
+            if seen_stations.insert(st_id.clone()) {
+                delivered_stations.push(st_id.clone())
+            }
+        }
+        if edge_opt is .Some(e) {
+            // Synthesize once per distinct voice (1 Phonon TTS call for household voice!), then fan out concurrently.
+            let synth_cancel = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move synth_cancel)
+            let synth_tok = synth_cancel.token()
+            let pcm_by_voice: Map<str, Vec<u8>> = Map.new()
+            for (_tid, _st_id, voice_id, _sid) in plan {
+                if !pcm_by_voice.contains(voice_id) {
+                    let pcm = (try e.synthesize_tts(spoken, voice_id, synth_tok)).ok() ?? []
+                    pcm_by_voice.insert(voice_id.clone(), move pcm)
+                }
+            }
+            let edge_box: Shared<Mutex<Option<lark_edge.Edge>>> = Shared.new_mutex(.Some(e.share()))
+            defer Shared.release_mutex_with(move edge_box) { move opt =>
+                if move opt is .Some(ex) { lark_edge.Edge.release(move ex) }
+            }
+            let job_ch: std.sync.Channel<IntercomJob> = std.sync.Channel.new(plan.len() + 1u64)
+            let job_sink = job_ch.sink()
+            let job_count: u64 = 0u64
+            for (tid, _st_id, voice_id, sid) in plan {
+                let pcm_vec = pcm_by_voice.lookup(voice_id) ?? []
+                if pcm_vec.is_empty() { continue }
+                if job_sink.try_send(IntercomJob {
+                    tid: tid.clone(),
+                    voice_id: voice_id.clone(),
+                    sid,
+                    pcm: move pcm_vec,
+                }).is_ok() {
+                    job_count += 1u64
+                }
+            }
+            std.sync.Sink.close(job_sink)
+            std.sync.Sink.release(move job_sink)
+            let shared_jobs: Shared<std.sync.Channel<IntercomJob>> = Shared.new(move job_ch)
+            defer Shared.release_with(move shared_jobs) { move c =>
+                std.sync.Channel.close(c)
+                std.sync.Channel.release(move c)
+            }
+            if job_count > 0u64 {
+                scope {
+                    let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                    for _ in 0u64..job_count {
+                        let t = fork {
+                            deliver_intercom_worker(shared_jobs.share(), edge_box.share())
+                        }
+                        tasks.push_linear(move t)
+                    }
+                    tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+                }
+            }
         }
     }
 
@@ -390,10 +489,268 @@ priv fn confirm_action_card(
     apply_ui_effects(r, effects)
 }
 
-/// Handles a committed speech transcript from `terminal_id`:
-/// 1) 1-tap Intercom recording target -> `deliver_intercom` + crisp chime/card confirmation (zero LLM).
-/// 2) Unambiguous local fast-path (time, date, weather, volume, timers, sleep, wake, stop, intercom) -> zero LLM.
-/// 3) Conversational utterance -> shared household `Brain.run_turn` with live tool phase + `[confirm]` card or terse TTS.
+// ---- Streaming LLM -> Sentence TTS + 1-ahead Prefetch -----------------------
+
+@derive(Copy, Eq, Show)
+priv enum PrefixGateState {
+    Undecided,
+    Streaming,
+    Suppressed,
+}
+
+/// Guards streamed LLM deltas against leading `[confirm]` / `[silent]` markers while
+/// forwarding normal conversational speech immediately into `lark_dsp.SpeechStream`.
+pub struct StreamingSpeechGate {
+    priv state: PrefixGateState,
+    priv pending: str,
+    priv stream: lark_dsp.SpeechStream,
+}
+
+/// Creates a fresh `StreamingSpeechGate`.
+pub fn StreamingSpeechGate.new() -> StreamingSpeechGate {
+    StreamingSpeechGate {
+        state: PrefixGateState.Undecided,
+        pending: "",
+        stream: lark_dsp.SpeechStream.new(),
+    }
+}
+
+/// Feeds one LLM SSE text delta and returns any complete, sanitized speech sentences ready for TTS.
+pub fn StreamingSpeechGate.push_delta(mut g: StreamingSpeechGate, delta: str) -> Vec<str> {
+    if delta.is_empty() { return [] }
+    match g.state {
+        .Suppressed => [],
+        .Streaming => g.stream.push_delta(delta),
+        .Undecided => {
+            g.pending.push(delta)
+            let trimmed = g.pending.trim()
+            if trimmed.is_empty() {
+                return []
+            }
+            if !trimmed.starts_with("[") {
+                g.state = PrefixGateState.Streaming
+                let buf = std.mem.replace(mut g.pending, "")
+                return g.stream.push_delta(buf)
+            }
+            if (try trimmed.find("]")).ok() is .Some(close_at) {
+                let tag_v: view str = trimmed[0u64..(close_at + 1u64)]
+                let tag_low = std.text.lower(tag_v.to_owned())
+                if tag_low == "[confirm]" || tag_low == "[silent]" {
+                    g.state = PrefixGateState.Suppressed
+                    g.pending = ""
+                    return []
+                }
+                g.state = PrefixGateState.Streaming
+                let buf = std.mem.replace(mut g.pending, "")
+                return g.stream.push_delta(buf)
+            }
+            if trimmed.len() >= 16u64 {
+                g.state = PrefixGateState.Streaming
+                let buf = std.mem.replace(mut g.pending, "")
+                return g.stream.push_delta(buf)
+            }
+            []
+        }
+    }
+}
+
+/// Flushes any remaining buffered speech at end-of-turn (returns `.None` if suppressed or empty).
+pub fn StreamingSpeechGate.finish(mut g: StreamingSpeechGate) -> Option<str> {
+    match g.state {
+        .Suppressed => .None,
+        .Streaming => g.stream.flush(),
+        .Undecided => {
+            let trimmed = g.pending.trim()
+            let low = std.text.lower(trimmed)
+            if trimmed.is_empty() || low.starts_with("[confirm]") || low.starts_with("[silent]") {
+                g.state = PrefixGateState.Suppressed
+                g.pending = ""
+                return .None
+            }
+            g.state = PrefixGateState.Streaming
+            let buf = std.mem.replace(mut g.pending, "")
+            let chunks = g.stream.push_delta(buf)
+            let tail = g.stream.flush()
+            let parts: Vec<str> = []
+            for c in chunks { parts.push(c.clone()) }
+            if tail is .Some(t) { parts.push(t) }
+            if parts.is_empty() { .None } else { .Some(std.text.join(parts, " ")) }
+        }
+    }
+}
+
+priv struct StreamTtsOutcome {
+    pub started: bool = false,
+    pub stream_id: u32 = 0u32,
+    pub first_caption: str = "",
+    pub tts_ms: f64 = 0.0,
+}
+
+priv fn prefetch_sentences_worker(
+    move sent_ch: Shared<std.sync.Channel<str>>,
+    move pcm_sink: std.sync.Sink<Vec<u8>>,
+    move edge_box: Shared<Mutex<Option<lark_edge.Edge>>>,
+    voice_id: str,
+    cancel: std.tasks.CancelToken,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    defer {
+        std.sync.Sink.close(pcm_sink)
+        std.sync.Sink.release(move pcm_sink)
+    }
+    defer Shared.release_with(move sent_ch) { move c =>
+        std.sync.Channel.close(c)
+        std.sync.Channel.release(move c)
+    }
+    let edge_opt: Option<lark_edge.Edge> = Shared.with_mutex(edge_box) { mut opt =>
+        match opt {
+            .Some(e) => .Some(e.share()),
+            .None => .None,
+        }
+    }
+    Shared.release_mutex_with(move edge_box) { move opt =>
+        if move opt is .Some(e) { lark_edge.Edge.release(move e) }
+    }
+    let .Some(e) = move edge_opt else { return }
+    defer lark_edge.Edge.release(move e)
+
+    loop {
+        if cancel.is_cancelled() { break }
+        let next_res: std.Result<str, std.sync.ChannelClosed> = Shared.with(sent_ch) { c =>
+            try c.recv()
+        }
+        let .Ok(sent) = next_res else { break }
+        if cancel.is_cancelled() { break }
+        let pcm = match (try e.synthesize_tts(sent, voice_id, cancel)) {
+            .Ok(b) => move b,
+            .Err(_) => continue,
+        }
+        if pcm.is_empty() || cancel.is_cancelled() { continue }
+        if pcm_sink.send(move pcm).is_err() {
+            break
+        }
+    }
+}
+
+priv fn stream_tts_turn_worker(
+    move router_box: Shared<Mutex<Option<Router>>>,
+    move sent_ch: Shared<std.sync.Channel<str>>,
+    terminal_id: str,
+    turn_gen: u64,
+    now_ms: i64,
+    cancel: std.tasks.CancelToken,
+) -> StreamTtsOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+    defer Shared.release_with(move sent_ch) { move c =>
+        std.sync.Channel.close(c)
+        std.sync.Channel.release(move c)
+    }
+    let router_opt: Option<Router> = Shared.with_mutex(router_box) { mut opt =>
+        match opt {
+            .Some(r) => .Some(r.share()),
+            .None => .None,
+        }
+    }
+    Shared.release_mutex_with(move router_box) { move opt =>
+        if move opt is .Some(r) { Router.release(move r) }
+    }
+    let .Some(r) = move router_opt else { return StreamTtsOutcome {} }
+    defer Router.release(move r)
+
+    // Wait for first complete sentence from LLM stream.
+    let first_res: std.Result<str, std.sync.ChannelClosed> = Shared.with(sent_ch) { c =>
+        try c.recv()
+    }
+    let .Ok(first_sent) = first_res else {
+        return StreamTtsOutcome {}
+    }
+    if cancel.is_cancelled() {
+        return StreamTtsOutcome {}
+    }
+
+    let .Some(e) = share_edge(r) else {
+        return StreamTtsOutcome {}
+    }
+    defer lark_edge.Edge.release(move e)
+
+    let first_cap = truncate_chars(first_sent, 280u64)
+    let effects: Vec<UiEffect> = []
+    let plan: Option<(str, u32)> = Shared.with_mutex(r.state) { mut st =>
+        let .Some(t) = st.terminals.remove(terminal_id) else { return .None }
+        if t.listen_gen != turn_gen {
+            st.terminals.insert(terminal_id.clone(), move t)
+            return .None
+        }
+        let voice_id = effective_voice_locked(mut st, t.station_id)
+        let sid = st.next_stream
+        st.next_stream += 1u32
+        transition_mode(
+            mut t,
+            TerminalMode.Speaking {
+                stream_id: sid,
+                audio: .None,
+                caption: first_cap.clone(),
+                active_turn: true,
+                follow_up_eligible: false,
+            },
+            "",
+            mut effects,
+        )
+        let env = build_ui_env(st, now_ms)
+        emit_render_home(mut st.db, mut t, LiveStatus.Speaking, .Some(first_cap.clone()), env, mut effects)
+        st.terminals.insert(terminal_id.clone(), move t)
+        effects.push(UiEffect.Notify)
+        .Some((voice_id, sid))
+    }
+    apply_ui_effects(r, effects)
+    let .Some((voice_id, sid)) = plan else {
+        return StreamTtsOutcome {}
+    }
+
+    let tts_t0 = std.perf.now_ns()
+    if (try e.speak_start(terminal_id, sid, voice_id)).is_err() {
+        return StreamTtsOutcome {}
+    }
+
+    // Stream sentence 1 live directly (~35 ms TTFB!) while prefetching sentences 2..N 1-ahead.
+    let pcm_chan: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(2u64)
+    let pcm_sink = pcm_chan.sink()
+    let edge_box: Shared<Mutex<Option<lark_edge.Edge>>> = Shared.new_mutex(.Some(e.share()))
+    defer Shared.release_mutex_with(move edge_box) { move opt =>
+        if move opt is .Some(ex) { lark_edge.Edge.release(move ex) }
+    }
+
+    let pacer = lark_edge.TtsPacer.new(lark_edge.TTS_MAX_LEAD_MS)
+    scope {
+        let v_pf = voice_id.clone()
+        let pf_task = fork {
+            prefetch_sentences_worker(sent_ch.share(), pcm_sink.share(), edge_box.share(), v_pf, cancel)
+        }
+
+        let ok = (try e.speak_chunk_paced(terminal_id, sid, first_sent, mut pacer)).is_ok()
+        while ok && !cancel.is_cancelled() {
+            match (try pcm_chan.recv()) {
+                .Ok(pcm) => {
+                    if (try e.speak_pcm_paced(terminal_id, sid, pcm.view_of(), mut pacer)).is_err() {
+                        break
+                    }
+                }
+                .Err(_) => break,
+            }
+        }
+        std.sync.Channel.close(pcm_chan)
+        std.tasks.Task.join_ok(move pf_task)
+    }
+    std.sync.Sink.release(move pcm_sink)
+    std.sync.Channel.release(move pcm_chan)
+
+    let tts_ms = (std.perf.now_ns().saturating_sub(tts_t0)).to_f64() / 1_000_000.0
+    StreamTtsOutcome {
+        started: true,
+        stream_id: sid,
+        first_caption: first_cap,
+        tts_ms,
+    }
+}
+
 priv fn llm_error_user_line(err: lark_llm.LlmError) -> Option<str> {
     match err {
         .Cancelled => .None,
@@ -405,6 +762,10 @@ priv fn llm_error_user_line(err: lark_llm.LlmError) -> Option<str> {
     }
 }
 
+/// Handles a committed speech transcript from `terminal_id`:
+/// 1) 1-tap Intercom recording target -> `deliver_intercom` + crisp chime/card confirmation (zero LLM).
+/// 2) Unambiguous local fast-path (time, date, weather, volume, timers, sleep, wake, stop, intercom) -> zero LLM.
+/// 3) Conversational utterance -> shared household `Brain.run_turn` with live sentence-streamed TTS + 1-ahead prefetch.
 pub fn Router.on_commit(
     r: Router,
     terminal_id: str,
@@ -412,7 +773,7 @@ pub fn Router.on_commit(
     now_ms_opt: Option<i64> = .None,
     follow_up: bool = false,
 ) -> Option<str>
-    needs { std.Log, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    needs { std.Log, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let transcript = transcript_raw.trim()
 
@@ -673,15 +1034,50 @@ pub fn Router.on_commit(
 
     let turn_cancel = install_turn_cancel(r.turn_cancels, terminal_id)
     defer std.tasks.CancelSource.close(move turn_cancel)
+    let cancel_tok = turn_cancel.token()
+
+    let sent_chan: std.sync.Channel<str> = std.sync.Channel.new(16u64)
+    let sent_sink = sent_chan.sink()
+    let shared_sent_chan: Shared<std.sync.Channel<str>> = Shared.new(move sent_chan)
+    let router_box: Shared<Mutex<Option<Router>>> = Shared.new_mutex(.Some(r.share()))
+    defer Shared.release_mutex_with(move router_box) { move opt =>
+        if move opt is .Some(rx) { Router.release(move rx) }
+    }
 
     let turn_t0 = std.perf.now_ns()
-    let reply_res = try r.run_brain_prompt_streaming(
-        station.id,
-        prompt,
-        .Some(now_ms),
-        .Some(turn_cancel.token()),
-    ) { _delta => () }
-    let llm_ms = (std.perf.now_ns().saturating_sub(turn_t0)).to_f64() / 1_000_000.0
+    let (reply_res, llm_ms, tts_out): (Result<str, lark_llm.LlmError>, f64, StreamTtsOutcome) = scope {
+        let tid_w = terminal_id.clone()
+        let tts_task = fork {
+            stream_tts_turn_worker(router_box.share(), shared_sent_chan.share(), tid_w, turn_gen, now_ms, cancel_tok)
+        }
+
+        let gate = StreamingSpeechGate.new()
+        let res = try r.run_brain_prompt_streaming(
+            station.id,
+            prompt,
+            .Some(now_ms),
+            .Some(cancel_tok),
+        ) { delta =>
+            for sent in gate.push_delta(delta) {
+                let _ = sent_sink.try_send(sent.clone())
+            }
+        }
+        let elapsed_llm_ms = (std.perf.now_ns().saturating_sub(turn_t0)).to_f64() / 1_000_000.0
+        if res.is_ok() && !cancel_tok.is_cancelled() {
+            if gate.finish() is .Some(tail) {
+                let _ = sent_sink.try_send(tail)
+            }
+        }
+        std.sync.Sink.close(sent_sink)
+        let out = std.tasks.Task.join_ok(move tts_task)
+        (res, elapsed_llm_ms, out)
+    }
+    std.sync.Sink.release(move sent_sink)
+    Shared.release_with(move shared_sent_chan) { move c =>
+        std.sync.Channel.close(c)
+        std.sync.Channel.release(move c)
+    }
+
     r.metrics.turns_total.inc()
     r.metrics.llm_turn_ms.observe(llm_ms)
 
@@ -699,6 +1095,29 @@ pub fn Router.on_commit(
         .Ok(txt) => txt,
         .Err(err) => {
             std.Log.warn("larkd: llm turn failed on ${terminal_id} (${station.id}): ${std.text.show(err)}")
+            if tts_out.started {
+                // Close any already-started stream so the board finishes cleanly and returns to Idle.
+                Shared.with_mutex(r.state) { mut st =>
+                    if st.terminals.remove(terminal_id) is .Some(t) {
+                        let cur_mode = t.mode.clone()
+                        if cur_mode is .Speaking { stream_id, audio, caption, .. } && stream_id == tts_out.stream_id {
+                            t.mode = TerminalMode.Speaking {
+                                stream_id,
+                                audio,
+                                caption,
+                                active_turn: false,
+                                follow_up_eligible: false,
+                            }
+                        }
+                        st.terminals.insert(terminal_id.clone(), move t)
+                    }
+                }
+                if move share_edge(r) is .Some(e) {
+                    if (try e.speak_end(terminal_id, tts_out.stream_id)) is .Err(_) { () }
+                    lark_edge.Edge.release(move e)
+                }
+                return .None
+            }
             let .Some(user_line) = llm_error_user_line(err) else {
                 return .None
             }
@@ -818,8 +1237,46 @@ pub fn Router.on_commit(
     let follow_up_eligible = final_spoken != NOT_CAUGHT_LINE
         && !has_pending_custom
         && !is_closing_reply(full, final_spoken)
-    let display_cap = lark_dsp.sanitize_caption(final_text)
-    let _ = speak_phrase_inner(r, terminal_id, final_spoken, .Some(now_ms), follow_up_eligible, .Some(turn_gen), .Some(display_cap))
+    let display_cap = truncate_chars(lark_dsp.sanitize_caption(final_text), 280u64)
+    if tts_out.started {
+        let fin_effects: Vec<UiEffect> = []
+        let should_end = Shared.with_mutex(r.state) { mut st =>
+            let .Some(t) = st.terminals.remove(terminal_id) else { return false }
+            let ok = t.listen_gen == turn_gen
+            let cur_mode = t.mode.clone()
+            if ok && (cur_mode is .Speaking { stream_id, audio, .. }) && stream_id == tts_out.stream_id {
+                t.mode = TerminalMode.Speaking {
+                    stream_id,
+                    audio,
+                    caption: display_cap.clone(),
+                    active_turn: false,
+                    follow_up_eligible,
+                }
+                if !display_cap.is_empty() && display_cap != tts_out.first_caption && t.capabilities.local_anim {
+                    fin_effects.push(UiEffect.StartTicker {
+                        terminal_id: terminal_id.clone(),
+                        caption: display_cap.clone(),
+                        hold_ms: 0u16,
+                    })
+                }
+                fin_effects.push(UiEffect.Notify)
+            }
+            st.terminals.insert(terminal_id.clone(), move t)
+            ok
+        }
+        if !fin_effects.is_empty() {
+            apply_ui_effects(r, fin_effects)
+        }
+        if should_end {
+            if move share_edge(r) is .Some(e) {
+                if (try e.speak_end(terminal_id, tts_out.stream_id)) is .Err(_) { () }
+                lark_edge.Edge.release(move e)
+            }
+        }
+        r.metrics.tts_turn_ms.observe(tts_out.tts_ms)
+    } else {
+        let _ = speak_phrase_inner(r, terminal_id, final_spoken, .Some(now_ms), follow_up_eligible, .Some(turn_gen), .Some(display_cap))
+    }
     let e2e_ms = (std.perf.now_ns().saturating_sub(turn_t0)).to_f64() / 1_000_000.0
     r.metrics.turn_e2e_ms.observe(e2e_ms)
     .Some(final_text)

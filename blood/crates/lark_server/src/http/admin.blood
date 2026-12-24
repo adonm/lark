@@ -521,7 +521,7 @@ pub fn handle_admin(
         let text = json_required_text(body, "text", 2000u64, "text cannot be empty")?
         let station_id = json_optional_text(body, "station_id", 64u64)?
         let speaker = json_optional_text(body, "speaker", 80u64)?
-        let reply = provide { lark_core.RouterToolHost(router.share()) } {
+        let reply = provide { lark_core.RouterToolHost(router.tool_host_box()) } {
             match (try router.ask(text, station_id, speaker)) {
                 .Ok(r) => r,
                 .Err(e) => fail map_llm_error(e),
@@ -1052,7 +1052,7 @@ priv fn handle_station_item(
             let body = parse_json_object(req)?
             let text = json_required_text(body, "text", 2000u64, "text cannot be empty")?
             let speaker = json_optional_text(body, "speaker", 80u64)?
-            let reply = provide { lark_core.RouterToolHost(router.share()) } {
+            let reply = provide { lark_core.RouterToolHost(router.tool_host_box()) } {
                 match (try router.ask(text, .Some(id.clone()), speaker)) {
                     .Ok(r) => r,
                     .Err(e) => fail map_llm_error(e),
