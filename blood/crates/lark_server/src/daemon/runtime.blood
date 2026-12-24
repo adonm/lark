@@ -1261,6 +1261,7 @@ priv fn run_dc_session(
             let .Some(ev) = ev_opt else { continue }
             match ev {
                 deltachat.ClientEvent.IncomingMessage { contact_id, contact_addr, contact_name, text, is_voice, voice_path } => {
+                    log_daemon("Delta Chat incoming from ${contact_addr} (voice=${is_voice}, len=${text.len()})")
                     let msg_now = std.time.wall_ns() / 1_000_000i64
                     let contact = lark_core.DcContact {
                         id: contact_id,
@@ -1291,8 +1292,14 @@ priv fn run_dc_session(
                         { words => router.broadcast(words).count > 0u64 },
                         { key, cname =>
                             match (try router.remote_issue(key, cname)) {
-                                .Ok(url) => .Ok(url),
-                                .Err(err) => .Err(err.msg),
+                                .Ok(url) => {
+                                    log_daemon("Delta Chat remote_issue ok for ${key}")
+                                    .Ok(url)
+                                }
+                                .Err(err) => {
+                                    log_daemon("Delta Chat remote_issue failed for ${key}: ${err.msg}")
+                                    .Err(err.msg)
+                                }
                             }
                         },
                         { key =>
@@ -1306,7 +1313,10 @@ priv fn run_dc_session(
                         { cid, reply_text =>
                             match (try client.send_text(cid, reply_text)) {
                                 .Ok(_) => .Ok(()),
-                                .Err(err) => .Err(lark_core.DeltaChatError { msg: err.msg }),
+                                .Err(err) => {
+                                    log_daemon("Delta Chat reply send failed (cid=${cid}): ${err.msg}")
+                                    .Err(lark_core.DeltaChatError { msg: err.msg })
+                                }
                             }
                         },
                     )
