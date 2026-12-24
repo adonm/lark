@@ -29,9 +29,22 @@ pub fn wmo_code_summary(code: i32) -> str {
     "FAIR"
 }
 
-/// Formats `snap` for the VoCat Idle glanceable line (e.g. `"23° CLEAR"`).
+/// Maps WMO weather interpretation code (`0..=99`) to a pixel-art weather emoji.
+pub fn wmo_code_emoji(code: i32) -> str {
+    if code == 0i32 { return "☀️" }
+    if code == 1i32 || code == 2i32 { return "⛅" }
+    if code == 3i32 { return "☁️" }
+    if code == 45i32 || code == 48i32 { return "🌫️" }
+    if code >= 51i32 && code <= 57i32 { return "🌦️" }
+    if (code >= 61i32 && code <= 67i32) || (code >= 80i32 && code <= 82i32) { return "🌧️" }
+    if (code >= 71i32 && code <= 77i32) || (code >= 85i32 && code <= 86i32) { return "❄️" }
+    if code >= 95i32 { return "⛈️" }
+    "🌤️"
+}
+
+/// Formats `snap` for the VoCat Idle glanceable line (e.g. `"☀️ 23° CLEAR"`).
 pub fn WeatherSnapshot.to_display_line(snap: WeatherSnapshot) -> str {
-    "${snap.temp_c}° ${snap.summary}"
+    "${wmo_code_emoji(snap.code)} ${snap.temp_c}° ${snap.summary}"
 }
 
 /// Formats `snap` as a terse spoken response (e.g. `"23 degrees and clear in Perth."`).

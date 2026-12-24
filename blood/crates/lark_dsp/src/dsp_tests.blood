@@ -589,6 +589,9 @@ test "sanitize_speech strips markdown, code blocks, URLs, bullets, and stage dir
     assert sanitize_speech(adv1) == adv1
     assert !adv1.contains("http://")
     assert !adv1.contains("[silent]")
+    // Emojis are stripped for TTS speech but preserved for on-screen ticker captions.
+    assert sanitize_speech("☀️ **25°** and sunny in Perth! 🎉") == "25° and sunny in Perth!"
+    assert sanitize_caption("☀️ **25°** and sunny in Perth! [done] 🎉") == "☀️ 25° and sunny in Perth! 🎉"
 }
 
 priv fn has_forbidden_speech_syntax(s: str) -> bool {

@@ -854,3 +854,71 @@ test "hot-path framebuffer drawing and dirty-rect scan perform zero heap allocat
     let dirty = hot_path_pixel_ops(mut fb, prev.pixels.view_of())
     assert dirty.is_some()
 }
+
+test "color pixel-art emojis, Speaking marquee ticker, and non-takeover Home banner contracts" {
+    let spec = vocat_spec()
+    let bg_u16 = rgb565_be(COLOR_PANEL_BG.r, COLOR_PANEL_BG.g, COLOR_PANEL_BG.b)
+
+    // 1. Variation selector U+FE0F has 0 advance; emojis have positive advance and render color pixels.
+    assert is_emoji_skip_cp(0xFE0Fu32) && !is_emoji_cp(0xFE0Fu32)
+    assert is_emoji_cp(0x2600u32) && is_emoji_cp(0x1F399u32) && is_emoji_cp(0x1F50Au32)
+    assert measure_text("☀️", 2u32) == measure_text("☀", 2u32)
+    assert measure_text("☀️ 25° CLEAR", 2u32) > measure_text("25° CLEAR", 2u32)
+
+    let em_fb = Framebuffer.filled(64u32, 64u32, COLOR_PANEL_BG)
+    let clip = PixClip { x0: 0i32, y0: 0i32, x1: 64i32, y1: 64i32 }
+    draw_emoji_clipped(mut em_fb, 10i32, 32i32, 0x2600u32, 22.0, clip)
+    let colored_px: u32 = 0u32
+    for py in 0u32..64u32 {
+        for px in 0u32..64u32 {
+            if em_fb.get_pixel_u16(px, py) != bg_u16 {
+                colored_px += 1u32
+            }
+        }
+    }
+    assert colored_px >= 40u32
+
+    // 2. Speaking ticker shifts rendered pixels cleanly inside the ticker box without bezel bleed.
+    let long_cap = "☀️ 25° and sunny in Perth today with a light breeze from the coast! 🎉"
+    let spk_t0 = render_home(spec, HomeState {
+        status: .Speaking,
+        station_name: "Kitchen",
+        clock_text: "09:35",
+        caption: long_cap.clone(),
+        audio_bars: [15, 42, 78, 90, 64, 52, 85, 70, 48, 30, 20, 12],
+        ticker_px: 0i32,
+    })
+    let spk_t1 = render_home(spec, HomeState {
+        status: .Speaking,
+        station_name: "Kitchen",
+        clock_text: "09:35",
+        caption: long_cap,
+        audio_bars: [15, 42, 78, 90, 64, 52, 85, 70, 48, 30, 20, 12],
+        ticker_px: 60i32,
+    })
+    assert_screen_contract(spec, spk_t0, false)
+    assert_screen_contract(spec, spk_t1, false)
+    assert_round_bezel_clean(spec, spk_t0)
+    assert_round_bezel_clean(spec, spk_t1)
+    assert compute_dirty_rect(spk_t0.fb.pixels.view_of(), spk_t1.fb.pixels.view_of(), spec.w, spec.h).is_some()
+
+    // 3. Non-takeover Home card banner keeps clock visible, provides tap-to-dismiss, and stays round-bezel clean.
+    let banner_home = render_home(spec, HomeState {
+        status: .Idle,
+        station_name: "Kitchen",
+        clock_text: "09:35",
+        weather_text: "☀️ 25° CLEAR",
+        banner: .Some(CustomCardParams {
+            title: "VOLUME",
+            heading: "🔊 70%",
+            body: "Kitchen",
+            accent: .Mint,
+            progress: .Some(70u8),
+        }),
+    })
+    assert_screen_contract(spec, banner_home, false)
+    assert_round_bezel_clean(spec, banner_home)
+    assert banner_home.targets.any { t => t.action == "menu-back" }
+    assert banner_home.targets.any { t => t.action == "listen" }
+    assert banner_home.targets.any { t => t.id == "menu" }
+}

@@ -119,6 +119,7 @@ pub struct TerminalState {
     pub mode: TerminalMode = TerminalMode.Idle,
     pub idle_caption: str = "",
     pub live_bars: Vec<u8> = [],
+    pub speak_ticks: u32 = 0u32,
     pub work_phase: str = "",
     pub last_clock_min: i64 = 0i64,
     pub reply: Option<ReplyContext> = .None,
@@ -127,9 +128,11 @@ pub struct TerminalState {
     pub listen_gen: u64 = 0u64,
     pub follow_up_streak: u32 = 0u32,
     pub follow_up_led_active: bool = false,
+    pub active_card: Option<lark_pixel.CustomCardParams> = .None,
     pub has_pending_custom: bool = false,
     pub pending_custom_title: str = "",
     pub pending_custom_duration_s: f64 = 0.0,
+    pub pending_card: Option<lark_pixel.CustomCardParams> = .None,
     pub custom_expires_ms: Option<i64> = .None,
     pub led_expires_ms: Option<i64> = .None,
 }
@@ -187,9 +190,11 @@ pub fn transition_mode(
 
     if prev is .Custom { .. } {
         state.custom_expires_ms = .None
+        state.active_card = .None
     }
     if reason != "turn_complete" && reason != "playback_done" {
         state.has_pending_custom = false
+        state.pending_card = .None
     }
 
     match prev {
@@ -227,6 +232,13 @@ pub fn transition_mode(
     if !(next is .Recording { .. }) && !(next is .Speaking { .. }) {
         state.live_bars = []
     }
+    let same_speaking_stream = match (prev, next) {
+        (.Speaking { stream_id: a, .. }, .Speaking { stream_id: b, .. }) => a == b,
+        _ => false,
+    }
+    if !same_speaking_stream {
+        state.speak_ticks = 0u32
+    }
 
     if state.follow_up_led_active && !(next is .Recording { follow_up: true, .. }) {
         state.follow_up_led_active = false
@@ -246,8 +258,11 @@ pub fn transition_mode(
 pub fn abort_terminal(mut state: TerminalState) {
     state.custom_expires_ms = .None
     state.led_expires_ms = .None
+    state.active_card = .None
     state.has_pending_custom = false
+    state.pending_card = .None
     state.live_bars = []
+    state.speak_ticks = 0u32
     state.work_phase = ""
     state.spec_seq += 1u64
     state.listen_gen += 1u64
@@ -255,6 +270,13 @@ pub fn abort_terminal(mut state: TerminalState) {
     state.follow_up_led_active = false
     state.mode = TerminalMode.Idle
     state.reply = .None
+}
+
+/// Computes horizontal Speaking ticker scroll offset in pixels from ~12 Hz playback ticks:
+/// holds at 0px for ~0.4s lead-in so the opening words are readable, then glides at ~72 px/s.
+pub fn ticker_offset_px(speak_ticks: u32) -> i32 {
+    if speak_ticks <= 5u32 { return 0i32 }
+    ((speak_ticks - 5u32) * 6u32).to_i32()
 }
 
 // ---- Ultra-minimal 4-item Menu, Intercom, Timers, Stats builders ------------
@@ -538,6 +560,8 @@ pub fn emit_render_home(
                 status_label: phase_label,
                 caption,
                 audio_bars: state.live_bars.clone(),
+                ticker_px: if status is .Speaking { ticker_offset_px(state.speak_ticks) } else { 0i32 },
+                banner: if status is .Idle { state.active_card.clone() } else { .None },
                 show_intercom: status is .Idle,
                 auto_listen,
             },

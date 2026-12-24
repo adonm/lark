@@ -1,0 +1,883 @@
+/// Pure-Blood zero-FFI 10x10 color pixel-art emoji renderer for Braun / TE instrument faces.
+/// Aligned to Departure Mono's 11px pixel grid (renders 20x20 crisp 2x2 squares at 22px EM).
+namespace lark_pixel
+
+/// Returns `true` for invisible emoji joiners, variation selectors, and skin-tone modifiers
+/// that should advance by 0px rather than rendering fallback boxes.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn is_emoji_skip_cp(cp: u32) -> bool {
+    cp == 0xFE0Fu32
+        || cp == 0xFE0Eu32
+        || cp == 0x200Du32
+        || cp == 0x20E3u32
+        || (cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32)
+}
+
+/// Returns `true` if `cp` should be rendered by the color pixel-art emoji renderer.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn is_emoji_cp(cp: u32) -> bool {
+    if is_emoji_skip_cp(cp) { return false }
+    (cp >= 0x1F300u32 && cp <= 0x1FAFFu32)
+        || (cp >= 0x2600u32 && cp <= 0x27BFu32)
+        || (cp >= 0x23E9u32 && cp <= 0x23FAu32)
+        || cp == 0x231Au32
+        || cp == 0x231Bu32
+        || cp == 0x2B50u32
+        || cp == 0x2B55u32
+}
+
+/// Horizontal advance in pixels for an emoji rendered at effective EM size `eff_px`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn emoji_advance_px(eff_px: f32) -> f32 {
+    let s = if std.f32.is_finite(eff_px) && eff_px > 4.0 { eff_px } else { 11.0 }
+    std.f32.round(s)
+}
+
+priv fn emoji_palette_color(ch: u8) -> Option<Color> {
+    match ch {
+        'Y' => .Some(Color.rgb(255u8, 212u8, 64u8)),  // Sun yellow
+        'O' => .Some(Color.rgb(255u8, 90u8, 31u8)),   // Signal orange
+        'R' => .Some(Color.rgb(242u8, 78u8, 78u8)),   // Danger red
+        'G' => .Some(Color.rgb(78u8, 224u8, 168u8)),  // Braun mint
+        'D' => .Some(Color.rgb(42u8, 168u8, 118u8)),  // Deep green
+        'B' => .Some(Color.rgb(104u8, 168u8, 245u8)), // Sky blue
+        'C' => .Some(Color.rgb(154u8, 224u8, 255u8)), // Ice cyan
+        'W' => .Some(Color.rgb(242u8, 239u8, 233u8)), // Warm white ink
+        'S' => .Some(Color.rgb(198u8, 204u8, 216u8)), // Silver cloud
+        'K' => .Some(Color.rgb(112u8, 118u8, 134u8)), // Slate shadow
+        'M' => .Some(Color.rgb(64u8, 68u8, 80u8)),    // Dark metal
+        'P' => .Some(Color.rgb(242u8, 114u8, 172u8)), // Warm pink
+        'V' => .Some(Color.rgb(168u8, 130u8, 245u8)), // Soft violet
+        'N' => .Some(Color.rgb(184u8, 118u8, 68u8)),  // Warm brown
+        'T' => .Some(Color.rgb(228u8, 178u8, 120u8)), // Warm tan
+        _ => .None,
+    }
+}
+
+/// Returns the 10x10 color pixel-art sprite for Unicode emoji scalar `cp`.
+/// Unmapped emoji codepoints receive a crisp golden Braun instrument diamond fallback.
+priv fn emoji_sprite_rows(cp: u32) -> [str; 10] {
+    match cp {
+        // ---- Weather --------------------------------------------------------
+        // Sun: ☀️ 🌞
+        0x2600u32 | 0x1F31Eu32 => [
+            "....YY....",
+            ".Y..YY..Y.",
+            "..Y.YY.Y..",
+            "...YYYY...",
+            "YYYYOOYYYY",
+            "YYYYOOYYYY",
+            "...YYYY...",
+            "..Y.YY.Y..",
+            ".Y..YY..Y.",
+            "....YY....",
+        ],
+        // Partly cloudy: ⛅ 🌤️ 🌥️
+        0x26C5u32 | 0x1F324u32 | 0x1F325u32 => [
+            "..Y..Y....",
+            "...YY.....",
+            ".YYYYY....",
+            "..YYYYSS..",
+            "...YWWWWW.",
+            "..WWWWWWWW",
+            ".WWWWWWWWW",
+            ".SSSSSSSSS",
+            "..KKKKKKK.",
+            "..........",
+        ],
+        // Cloud: ☁️
+        0x2601u32 => [
+            "..........",
+            "..........",
+            "...SSSS...",
+            "..WWWWWW..",
+            ".WWWWWWWW.",
+            "WWWWWWWWWW",
+            "WWWWWWWWWW",
+            "SSSSSSSSSS",
+            ".KKKKKKKK.",
+            "..........",
+        ],
+        // Fog / mist: 🌫️
+        0x1F32Bu32 => [
+            "..........",
+            ".SSSSSSSS.",
+            "..........",
+            "KKKKKKKKKK",
+            "..........",
+            ".WWWWWWWW.",
+            "..........",
+            "SSSSSSSSSS",
+            "..........",
+            "..KKKKKK..",
+        ],
+        // Rain / drizzle / showers: 🌧️ 🌦️ ☔
+        0x1F327u32 | 0x1F326u32 | 0x2614u32 => [
+            "...SSSS...",
+            "..WWWWWW..",
+            ".WWWWWWWW.",
+            "WWWWWWWWWW",
+            ".SSSSSSSS.",
+            "..........",
+            "..C..B..C.",
+            ".B..C..B..",
+            "..C..B..C.",
+            "..........",
+        ],
+        // Storm / lightning cloud: ⛈️ 🌩️
+        0x26C8u32 | 0x1F329u32 => [
+            "...KKKK...",
+            "..SSSSSS..",
+            ".SSSSSSSS.",
+            "KKKKKKKKKK",
+            "....YY....",
+            "...YYY....",
+            "..YYYYY...",
+            "....YY....",
+            "...YY.....",
+            "..........",
+        ],
+        // Snow / snowflake: ❄️ 🌨️ ☃️
+        0x2744u32 | 0x1F328u32 | 0x2603u32 => [
+            "....CC....",
+            ".C..WW..C.",
+            "..C.CC.C..",
+            "...CCCC...",
+            "CCWWWWWWCC",
+            "CCWWWWWWCC",
+            "...CCCC...",
+            "..C.CC.C..",
+            ".C..WW..C.",
+            "....CC....",
+        ],
+        // Crescent moon: 🌙 🌛 🌜
+        0x1F319u32 | 0x1F31Bu32 | 0x1F31Cu32 => [
+            "....YYYY..",
+            "..YYYYY...",
+            ".YYYY.....",
+            ".YYY......",
+            ".YYY......",
+            ".YYY......",
+            ".YYYY.....",
+            "..YYYYY...",
+            "....YYYY..",
+            "..........",
+        ],
+        // Wind: 💨 🌬️
+        0x1F4A8u32 | 0x1F32Cu32 => [
+            "..........",
+            "....CCC...",
+            ".......C..",
+            ".CCCCCCC..",
+            "..........",
+            "WWWWWWWW..",
+            "........W.",
+            "..SSSSSS..",
+            "......S...",
+            "..........",
+        ],
+        // Thermometer: 🌡️
+        0x1F321u32 => [
+            "....SS....",
+            "...S..S...",
+            "...S.RS...",
+            "...S.RS...",
+            "...SRRS...",
+            "...SRRS...",
+            "..SRRRRS..",
+            "..SRRRRS..",
+            "...SSSS...",
+            "..........",
+        ],
+        // Rainbow: 🌈
+        0x1F308u32 => [
+            "..........",
+            "..RRRRRR..",
+            ".ROOOOOOR.",
+            "ROYYYYYYOR",
+            "ROYGGGGYOR",
+            "ROYGBBGYOR",
+            "ROYGBBGYOR",
+            "..........",
+            "..........",
+            "..........",
+        ],
+
+        // ---- Audio / Voice / Instrument Controls ----------------------------
+        // Studio microphone: 🎙️ 🎤
+        0x1F399u32 | 0x1F3A4u32 => [
+            "...SSSS...",
+            "..SWWWWS..",
+            "..SOOOOS..",
+            "..SWWWWS..",
+            "..SOOOOS..",
+            ".M.SSSS.M.",
+            ".M..OO..M.",
+            "..MMMMMM..",
+            "....MM....",
+            "..SSSSSS..",
+        ],
+        // Speaker active: 🔊 🔉 🔈
+        0x1F50Au32 | 0x1F509u32 | 0x1F508u32 => [
+            "....W.....",
+            "...WW..G..",
+            ".WWWW...G.",
+            ".WWWW.G.G.",
+            ".WWWW.G.G.",
+            ".WWWW.G.G.",
+            ".WWWW...G.",
+            "...WW..G..",
+            "....W.....",
+            "..........",
+        ],
+        // Muted speaker: 🔇
+        0x1F507u32 => [
+            "....S...R.",
+            "...SS..R..",
+            ".SSSS.R...",
+            ".SSSSRR...",
+            ".SSSRSS...",
+            ".SSRSSS...",
+            ".SRSSSS...",
+            ".R.SS.....",
+            "R...S.....",
+            "..........",
+        ],
+        // Music notes: 🎵 🎶
+        0x1F3B5u32 | 0x1F3B6u32 => [
+            "....GGGGGG",
+            "....G....G",
+            "....G....G",
+            "....G....G",
+            "....G....G",
+            "..GGG..GGG",
+            ".GGGG.GGGG",
+            ".GGGG.GGGG",
+            "..GG...GG.",
+            "..........",
+        ],
+        // Bell: 🔔
+        0x1F514u32 => [
+            "....YY....",
+            "...YYYY...",
+            "..YYYYYY..",
+            "..YYYYYY..",
+            "..YYYYYY..",
+            ".YYYYYYYY.",
+            "YYYYYYYYYY",
+            "....OO....",
+            "....OO....",
+            "..........",
+        ],
+        // Muted bell: 🔕
+        0x1F515u32 => [
+            "....KK..R.",
+            "...KKKKR..",
+            "..KKKKR...",
+            "..KKKRKK..",
+            "..KKRKKK..",
+            ".KKRKKKKK.",
+            "KKRKKKKKKK",
+            ".R..KK....",
+            "R...KK....",
+            "..........",
+        ],
+        // Intercom / megaphone / phone: 📢 📣 📞
+        0x1F4E2u32 | 0x1F4E3u32 | 0x1F4DEu32 => [
+            ".......OO.",
+            ".....OOOO.",
+            "...OOOOOO.",
+            ".WWWWOOOO.",
+            ".WWWWOOOO.",
+            ".WWWWOOOO.",
+            "...OOOOOO.",
+            "...SS..OO.",
+            "...SS.....",
+            "..........",
+        ],
+
+        // ---- Time / Timers / Status -----------------------------------------
+        // Timer / alarm / stopwatch / clock: ⏰ ⏲️ ⏱️ ⏳ ⌛ 🕐..🕧
+        0x23F0u32 | 0x23F2u32 | 0x23F1u32 | 0x23F3u32 | 0x231Bu32
+        | 0x1F550u32 | 0x1F551u32 | 0x1F552u32 | 0x1F553u32 | 0x1F554u32 | 0x1F555u32
+        | 0x1F556u32 | 0x1F557u32 | 0x1F558u32 | 0x1F559u32 | 0x1F55Au32 | 0x1F55Bu32 => [
+            "...OOOO...",
+            "..O....O..",
+            ".OWWWWWWO.",
+            "OWW.OO.WWO",
+            "OWW.OO.WWO",
+            "OWW.OOOOOO",
+            "OWW....WWO",
+            ".OWWWWWWO.",
+            "..O....O..",
+            "...OOOO...",
+        ],
+        // Checkmark: ✅ ☑️ ✔️
+        0x2705u32 | 0x2611u32 | 0x2714u32 => [
+            ".GGGGGGGG.",
+            "GGGGGGGGGG",
+            "GGGGGGGWWG",
+            "GGGGGGWWGG",
+            "GGWWGWWGGG",
+            "GGGWWWGGGG",
+            "GGGGWGGGGG",
+            "GGGGGGGGGG",
+            ".GGGGGGGG.",
+            "..........",
+        ],
+        // Cross / error: ❌ ✖️ 🚫
+        0x274Cu32 | 0x2716u32 | 0x1F6ABu32 => [
+            "..........",
+            ".RR....RR.",
+            ".RRR..RRR.",
+            "..RRRRRR..",
+            "...RRRR...",
+            "...RRRR...",
+            "..RRRRRR..",
+            ".RRR..RRR.",
+            ".RR....RR.",
+            "..........",
+        ],
+        // Warning triangle: ⚠️
+        0x26A0u32 => [
+            "....YY....",
+            "...YYYY...",
+            "...YMMY...",
+            "..YYMMYY..",
+            "..YYMMYY..",
+            ".YYYMMYYY.",
+            ".YYYYYYYY.",
+            "YYYYMMYYYY",
+            "YYYYYYYYYY",
+            "..........",
+        ],
+        // Exclamation: ❗
+        0x2757u32 => [
+            "....OO....",
+            "...OOOO...",
+            "...OOOO...",
+            "...OOOO...",
+            "....OO....",
+            "....OO....",
+            "..........",
+            "...OOOO...",
+            "...OOOO...",
+            "..........",
+        ],
+        // Question: ❓
+        0x2753u32 => [
+            "..BBBBBB..",
+            ".BBBBBBBB.",
+            ".BB....BB.",
+            "......BBB.",
+            "....BBBB..",
+            "....BB....",
+            "..........",
+            "....BB....",
+            "....BB....",
+            "..........",
+        ],
+        // Sparkles: ✨
+        0x2728u32 => [
+            "....Y.....",
+            "....Y...W.",
+            "...YYY.WWW",
+            ".YYYYYY.W.",
+            "...YYY....",
+            ".W..Y.....",
+            "WWW.Y..Y..",
+            ".W....YYY.",
+            ".......Y..",
+            "..........",
+        ],
+        // Lightbulb: 💡
+        0x1F4A1u32 => [
+            "...YYYY...",
+            "..YYYYYY..",
+            ".YYWWWWYY.",
+            ".YYWWWWYY.",
+            "..YYYYYY..",
+            "...YYYY...",
+            "...SSSS...",
+            "...KKKK...",
+            "....SS....",
+            "..........",
+        ],
+        // Magnifying glass / web search: 🔍 🔎
+        0x1F50Du32 | 0x1F50Eu32 => [
+            "..BBBB....",
+            ".BCWWCB...",
+            ".BWWWWB...",
+            ".BWWWWB...",
+            ".BCCCCB...",
+            "..BBBBSS..",
+            ".....SSSS.",
+            "......SSSS",
+            ".......SS.",
+            "..........",
+        ],
+        // Lightning bolt: ⚡
+        0x26A1u32 => [
+            ".....YYY..",
+            "....YYY...",
+            "...YYY....",
+            "..YYYYYYY.",
+            ".YYYYYYY..",
+            "....YYY...",
+            "...YYY....",
+            "..YYY.....",
+            ".YY.......",
+            "..........",
+        ],
+        // Fire / flame: 🔥
+        0x1F525u32 => [
+            "....OO....",
+            "...OOO....",
+            "..OOOOO...",
+            ".OOYYOOO..",
+            ".OYYYYOO..",
+            "OOYYYYYOO.",
+            "OOYYWYYOO.",
+            ".OOYYYOO..",
+            "..OOOOO...",
+            "..........",
+        ],
+        // Water drop: 💧 💦
+        0x1F4A7u32 | 0x1F4A6u32 => [
+            "....BB....",
+            "...BBBB...",
+            "..BBCBBB..",
+            ".BBCCBBBB.",
+            ".BBCBBBBB.",
+            ".BBBBBBBB.",
+            ".BBBBBBBB.",
+            "..BBBBBB..",
+            "...BBBB...",
+            "..........",
+        ],
+        // Battery: 🔋
+        0x1F50Bu32 => [
+            "..........",
+            "..........",
+            "SSSSSSSS..",
+            "SGGGGGGSS.",
+            "SGGGGGGSS.",
+            "SGGGGGGSS.",
+            "SGGGGGGSS.",
+            "SSSSSSSS..",
+            "..........",
+            "..........",
+        ],
+        // Star: ⭐ 🌟
+        0x2B50u32 | 0x1F31Fu32 => [
+            "....YY....",
+            "....YY....",
+            "...YYYY...",
+            "YYYYYYYYYY",
+            ".YYYYYYYY.",
+            "..YYYYYY..",
+            "..YYYYYY..",
+            ".YYY..YYY.",
+            ".Y......Y.",
+            "..........",
+        ],
+        // Party popper: 🎉 🎊
+        0x1F389u32 | 0x1F38Au32 => [
+            ".....P..Y.",
+            "...G...B..",
+            "....OO..P.",
+            "...OOOO...",
+            "..OYYYYO..",
+            ".OOYYYY...",
+            ".OOOYY....",
+            "OOOO......",
+            "OO........",
+            "..........",
+        ],
+
+        // ---- Hearts / Faces / Hands -----------------------------------------
+        // Red/pink heart: ❤️ 💖
+        0x2764u32 | 0x1F496u32 => [
+            "..........",
+            ".RRR..RRR.",
+            "RRRRRRRRRR",
+            "RRRRRRRRRR",
+            "RRRRRRRRRR",
+            ".RRRRRRRR.",
+            "..RRRRRR..",
+            "...RRRR...",
+            "....RR....",
+            "..........",
+        ],
+        // Orange heart: 🧡
+        0x1F9E1u32 => [
+            "..........",
+            ".OOO..OOO.",
+            "OOOOOOOOOO",
+            "OOOOOOOOOO",
+            "OOOOOOOOOO",
+            ".OOOOOOOO.",
+            "..OOOOOO..",
+            "...OOOO...",
+            "....OO....",
+            "..........",
+        ],
+        // Yellow heart: 💛
+        0x1F49Bu32 => [
+            "..........",
+            ".YYY..YYY.",
+            "YYYYYYYYYY",
+            "YYYYYYYYYY",
+            "YYYYYYYYYY",
+            ".YYYYYYYY.",
+            "..YYYYYY..",
+            "...YYYY...",
+            "....YY....",
+            "..........",
+        ],
+        // Green heart: 💚
+        0x1F49Au32 => [
+            "..........",
+            ".GGG..GGG.",
+            "GGGGGGGGGG",
+            "GGGGGGGGGG",
+            "GGGGGGGGGG",
+            ".GGGGGGGG.",
+            "..GGGGGG..",
+            "...GGGG...",
+            "....GG....",
+            "..........",
+        ],
+        // Blue heart: 💙
+        0x1F499u32 => [
+            "..........",
+            ".BBB..BBB.",
+            "BBBBBBBBBB",
+            "BBBBBBBBBB",
+            "BBBBBBBBBB",
+            ".BBBBBBBB.",
+            "..BBBBBB..",
+            "...BBBB...",
+            "....BB....",
+            "..........",
+        ],
+        // Purple heart: 💜
+        0x1F49Cu32 => [
+            "..........",
+            ".VVV..VVV.",
+            "VVVVVVVVVV",
+            "VVVVVVVVVV",
+            "VVVVVVVVVV",
+            ".VVVVVVVV.",
+            "..VVVVVV..",
+            "...VVVV...",
+            "....VV....",
+            "..........",
+        ],
+        // Thumbs up: 👍 👌 👏
+        0x1F44Du32 | 0x1F44Cu32 | 0x1F44Fu32 => [
+            ".....YY...",
+            "....YYY...",
+            "....YYY...",
+            "BB.YYYYYY.",
+            "BB.YYYYYYY",
+            "BB.YYYYYYY",
+            "BB.YYYYYY.",
+            "BB.YYYYYY.",
+            "BB..YYYY..",
+            "..........",
+        ],
+        // Thumbs down: 👎
+        0x1F44Eu32 => [
+            "..........",
+            "BB..YYYY..",
+            "BB.YYYYYY.",
+            "BB.YYYYYY.",
+            "BB.YYYYYYY",
+            "BB.YYYYYYY",
+            "BB.YYYYYY.",
+            "....YYY...",
+            "....YYY...",
+            ".....YY...",
+        ],
+        // Wave hand: 👋
+        0x1F44Bu32 => [
+            "..Y.Y.Y...",
+            "..Y.Y.Y.Y.",
+            "..YYYYYYY.",
+            ".YYYYYYYY.",
+            ".YYYYYYYY.",
+            "..YYYYYYY.",
+            "..YYYYYY..",
+            "...YYYY...",
+            "..........",
+            "..........",
+        ],
+        // Happy face: 😊 😀 😄 🙂 😁 😂 😉 😍 🥰 😎
+        0x1F60Au32 | 0x1F600u32 | 0x1F604u32 | 0x1F642u32 | 0x1F601u32
+        | 0x1F602u32 | 0x1F609u32 | 0x1F60Du32 | 0x1F970u32 | 0x1F60Eu32 => [
+            "..YYYYYY..",
+            ".YYYYYYYY.",
+            "YYYYYYYYYY",
+            "YYMYYYYMYY",
+            "YYYYYYYYYY",
+            "YPYMYYMYPY",
+            "YYYMMMMYYY",
+            ".YYYYYYYY.",
+            "..YYYYYY..",
+            "..........",
+        ],
+        // Thinking face: 🤔 🤨 😮
+        0x1F914u32 | 0x1F928u32 | 0x1F62Eu32 => [
+            "..YYYYYY..",
+            ".YYYYYYYY.",
+            "YYYYYYYYYY",
+            "YYMYYYYMYY",
+            "YYYYYYYYYY",
+            "YYYYMMYYYY",
+            "YYYYYYYYYY",
+            ".YYTYYYYY.",
+            "..TTTTYY..",
+            "..........",
+        ],
+        // Sleepy / Zzz: 😴 💤
+        0x1F634u32 | 0x1F4A4u32 => [
+            ".....CCCCC",
+            ".......CC.",
+            "......CC..",
+            ".....CCCCC",
+            ".BBBB.....",
+            "...BB.....",
+            "..BB......",
+            ".BBBB.....",
+            "..........",
+            "..........",
+        ],
+        // Sad face: 😢 😔 😞
+        0x1F622u32 | 0x1F614u32 | 0x1F61Eu32 => [
+            "..YYYYYY..",
+            ".YYYYYYYY.",
+            "YYYYYYYYYY",
+            "YYMYYYYMYY",
+            "YYCYYYYYYY",
+            "YYYYMMYYYY",
+            "YYYMYYMYYY",
+            ".YYYYYYYY.",
+            "..YYYYYY..",
+            "..........",
+        ],
+
+        // ---- Home / Food / Everyday -----------------------------------------
+        // House: 🏠 🏡
+        0x1F3E0u32 | 0x1F3E1u32 => [
+            "....OO....",
+            "...OOOO...",
+            "..OOOOOO..",
+            ".OOOOOOOO.",
+            "OOOOOOOOOO",
+            ".WWWWWWWW.",
+            ".WBBWWNNW.",
+            ".WBBWWNNW.",
+            ".WWWWWWWW.",
+            "..........",
+        ],
+        // Coffee / tea mug: ☕ 🍵
+        0x2615u32 | 0x1F375u32 => [
+            "...S..S...",
+            "..S..S....",
+            "..........",
+            ".WWWWWW...",
+            ".WNNNNWWW.",
+            ".WNNNNW.W.",
+            ".WWWWWWWW.",
+            ".WWWWWW...",
+            "..SSSS....",
+            "..........",
+        ],
+        // Cooking / pasta / food / dining: 🍳 🍽️ 🍝 🍔
+        0x1F373u32 | 0x1F37Du32 | 0x1F35Du32 | 0x1F354u32 => [
+            "..........",
+            "..WWWWWW..",
+            ".WWWWWWWW.",
+            ".WWYYYYWW.",
+            ".WWYOOYWW.",
+            ".WWYYYYWW.",
+            ".WWWWWWWW.",
+            "..SSSSSS..",
+            "..........",
+            "..........",
+        ],
+        // Pizza: 🍕
+        0x1F355u32 => [
+            "....TT....",
+            "...TTTT...",
+            "...YYYY...",
+            "..YYRYYY..",
+            "..YYYYYY..",
+            ".YYYRYYYY.",
+            ".YYYYYYRY.",
+            "YYYYYYYYYY",
+            "TTTTTTTTTT",
+            "..........",
+        ],
+        // Cake: 🎂
+        0x1F382u32 => [
+            "....O.....",
+            "....W.....",
+            "....W.....",
+            ".PPPPPPPP.",
+            ".WWWWWWWW.",
+            ".TTTTTTTT.",
+            ".PPPPPPPP.",
+            ".TTTTTTTT.",
+            ".SSSSSSSS.",
+            "..........",
+        ],
+        // Calendar: 📅 📆
+        0x1F4C5u32 | 0x1F4C6u32 => [
+            "..S....S..",
+            ".RRRRRRRR.",
+            ".RRRRRRRR.",
+            ".WWWWWWWW.",
+            ".W.K.K.KW.",
+            ".WWWWWWWW.",
+            ".W.K.O.KW.",
+            ".WWWWWWWW.",
+            ".SSSSSSSS.",
+            "..........",
+        ],
+        // Note / memo / clipboard: 📝 📋
+        0x1F4DDu32 | 0x1F4CBu32 => [
+            ".WWWWWW...",
+            ".WKKKKW...",
+            ".WWWWWW.Y.",
+            ".WKKKKWYY.",
+            ".WWWWWWY..",
+            ".WKKKYYW..",
+            ".WWWWYWW..",
+            ".WWWWWWW..",
+            ".SSSSSSS..",
+            "..........",
+        ],
+        // Chat bubble: 💬
+        0x1F4ACu32 => [
+            "..........",
+            ".WWWWWWWW.",
+            "WWWWWWWWWW",
+            "WWKWWKWWKW",
+            "WWWWWWWWWW",
+            "WWWWWWWWWW",
+            ".WWWWWWWW.",
+            "..WWW.....",
+            "..W.......",
+            "..........",
+        ],
+        // Car / travel: 🚗 ✈️ 🚲
+        0x1F697u32 | 0x2708u32 | 0x1F6B2u32 => [
+            "..........",
+            "..........",
+            "...OOOO...",
+            "..OCCCCO..",
+            ".OOOOOOOO.",
+            "OOOOOOOOOO",
+            "OOWOOOOOOW",
+            ".MM....MM.",
+            ".MM....MM.",
+            "..........",
+        ],
+        // Plant / leaf / flower: 🌿 🌱 🌸
+        0x1F33Fu32 | 0x1F331u32 | 0x1F338u32 => [
+            "......GG..",
+            "....GGGG..",
+            "...GGGGG..",
+            ".GG.GGGG..",
+            "GGGG.GG...",
+            ".GGG.D....",
+            "..DDD.....",
+            "....D.....",
+            "...DDD....",
+            "..........",
+        ],
+        // Paw / pets: 🐾 🐶 🐱
+        0x1F43Eu32 | 0x1F436u32 | 0x1F431u32 => [
+            "...TT..TT.",
+            "...TT..TT.",
+            "..........",
+            ".TT....TT.",
+            ".TT.TT.TT.",
+            "...TTTT...",
+            "..TTTTTT..",
+            "..TTTTTT..",
+            "...TTTT...",
+            "..........",
+        ],
+
+        // Clean geometric color fallback diamond for any other Unicode emoji.
+        _ => [
+            "....OO....",
+            "...OYYO...",
+            "..OYYYYO..",
+            ".OYWWWWYO.",
+            "OYYWWWWYYO",
+            "OYYWWWWYYO",
+            ".OYWWWWYO.",
+            "..OYYYYO..",
+            "...OYYO...",
+            "....OO....",
+        ],
+    }
+}
+
+/// Renders color pixel-art emoji `cp` aligned to `baseline_y` at effective EM size `eff_px`,
+/// clipped to `clip`. Zero heap allocations.
+pub fn draw_emoji_clipped(
+    mut fb: Framebuffer,
+    pen_x: i32,
+    baseline_y: i32,
+    cp: u32,
+    eff_px: f32,
+    clip: PixClip,
+) {
+    let adv = emoji_advance_px(eff_px).to_i32()
+    // Snap to an exact multiple of 10 when near 20/30/40px so every 10x10 sprite pixel
+    // renders as a razor-sharp uniform square (e.g. 20x20 at Departure Mono 22px EM).
+    let side: i32 = if adv >= 38 {
+        40i32
+    } else if adv >= 29 {
+        30i32
+    } else if adv >= 19 {
+        20i32
+    } else if adv >= 14 {
+        14i32
+    } else if adv >= 10 {
+        10i32
+    } else {
+        8i32
+    }
+    let ox = pen_x + (if adv > side { (adv - side) / 2i32 } else { 0i32 })
+    // Align vertically around cap-height center (`cap_h ~ 0.73 * eff_px`).
+    let top_y = baseline_y - snap_px(eff_px * 0.82)
+    if ox >= clip.x1 || ox + side <= clip.x0 || top_y >= clip.y1 || top_y + side <= clip.y0 {
+        return
+    }
+
+    let rows = emoji_sprite_rows(cp)
+    for ry in 0i32..10i32 {
+        let row_s = rows[ry.to_u64()]
+        let py0 = top_y + (ry * side) / 10i32
+        let py1 = top_y + ((ry + 1i32) * side) / 10i32
+        if py1 <= clip.y0 || py0 >= clip.y1 { continue }
+        for rx in 0i32..10i32 {
+            let ch = row_s.byte(rx.to_u64())
+            if ch == '.' { continue }
+            if emoji_palette_color(ch) is .Some(col) {
+                let px0 = ox + (rx * side) / 10i32
+                let px1 = ox + ((rx + 1i32) * side) / 10i32
+                fill_clipped_rect(mut fb, px0, py0, px1, py1, clip, col)
+            }
+        }
+    }
+}

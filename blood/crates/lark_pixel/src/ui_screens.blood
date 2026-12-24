@@ -42,6 +42,15 @@ priv struct PreparedNav {
     pub next_msg: Option<BoardMsg> = .None
 }
 
+priv struct PreparedBanner {
+    pub title: str
+    pub heading: str
+    pub body: str
+    pub accent: Color
+    pub progress: Option<u32> = .None
+    pub dismiss_msg: BoardMsg
+}
+
 priv struct PreparedHome {
     pub status: HomeStatus
     pub station_name: str
@@ -52,12 +61,16 @@ priv struct PreparedHome {
     pub status_label: str
     pub caption: str
     pub audio_bars: Vec<u8>
+    pub ticker_px: i32
+    pub banner: Option<PreparedBanner> = .None
     pub show_intercom: bool
     pub auto_listen: bool
     pub body_lh: f32
     pub title_lh: f32
     pub clock_scale: u32
     pub clock_h: f32
+    pub banner_clock_scale: u32
+    pub banner_clock_h: f32
     pub listen_msg: Option<BoardMsg> = .None
     pub intercom_msg: Option<BoardMsg> = .None
     pub menu_msg: Option<BoardMsg> = .None
@@ -153,11 +166,12 @@ priv struct PreparedCustomCard {
     pub title: str
     pub heading: str
     pub body: str
+    pub station_name: str
+    pub clock_text: str
     pub accent: Color
-    pub hero_fits: bool
-    pub hero_h: f32
-    pub sub_h: f32
-    pub pct_h: f32
+    pub body_lh: f32
+    pub clock_scale: u32
+    pub clock_h: f32
     pub progress: Option<u32> = .None
     pub back_msg: BoardMsg
 }
@@ -258,6 +272,29 @@ priv fn text_style(mut _v: UiView, scale: u32, bold: bool, align: UiTextAlign, c
     }
 }
 
+priv fn ticker_text_style(mut _v: UiView, scale: u32, color: Color, ticker_px: i32) -> UiStyle {
+    UiStyle {
+        color: .Some(color),
+        scale,
+        bold: false,
+        align: .Center,
+        marquee: true,
+        ticker_px,
+        pad: UiInsets.zero(),
+    }
+}
+
+priv fn thinking_phase_emoji(label: str) -> str {
+    let up = std.text.upper(label.trim())
+    if up.contains("WEB") || up.contains("SEARCH") || up.contains("BROWSE") { return "🔍" }
+    if up.contains("TIMER") || up.contains("ALARM") || up.contains("CLOCK") { return "⏲️" }
+    if up.contains("WEATHER") { return "☀️" }
+    if up.contains("INTERCOM") || up.contains("CALL") || up.contains("MSG") { return "📢" }
+    if up.contains("WIKI") || up.contains("NOTE") || up.contains("MEM") { return "📝" }
+    if up.contains("MUSIC") || up.contains("TUNE") || up.contains("AUDIO") { return "🎵" }
+    "✨"
+}
+
 priv fn add_action(mut actions: Vec<BoardActionEntry>, id: str, action: str, arg: str) -> BoardMsg {
     let idx = actions.len().to_u32()
     actions.push(BoardActionEntry {
@@ -317,9 +354,11 @@ priv fn prepare_screen(
     let body_lh = font_line_h(fonts, spec.body_scale)
     let title_lh = screen_title_h(fonts, art_scale, spec.title_scale)
     // Scale 6 -> 48pt -> 55px EM (5x Departure Mono grid: 35px char, 40px cap, 70px line).
-    // On small screens or Dogica fallback, scale 5 keeps 5 chars inside safe_w.
+    // Banner clock uses scale 5 -> 40pt -> 44px EM (56px line) so the card drawer fits generously below.
     let clock_scale: u32 = if fonts.has_ttf() && spec.safe_w >= 220 { 6u32 } else { 4u32 }
     let clock_h = font_line_h(fonts, clock_scale)
+    let banner_clock_scale: u32 = if fonts.has_ttf() && spec.safe_w >= 220 { 5u32 } else { 3u32 }
+    let banner_clock_h = font_line_h(fonts, banner_clock_scale)
 
     match screen {
         .Home { state } => {
@@ -329,10 +368,26 @@ priv fn prepare_screen(
             let cancel_msg: Option<BoardMsg> = .None
             let send_msg: Option<BoardMsg> = .None
             let stop_msg: Option<BoardMsg> = .None
+            let prepared_banner: Option<PreparedBanner> = .None
 
             match state.status {
                 .Idle | .Sleeping => {
                     listen_msg = .Some(add_action(mut actions, "listen", "listen", ""))
+                    if state.banner is .Some(b) {
+                        let dmsg = add_action(mut actions, "menu-back", "menu-back", "")
+                        let prog: Option<u32> = match b.progress {
+                            .Some(p) => .Some(if p > 100 { 100u32 } else { p.to_u32() })
+                            .None => .None
+                        }
+                        prepared_banner = .Some(PreparedBanner {
+                            title: std.text.upper(b.title.trim()),
+                            heading: b.heading.trim(),
+                            body: b.body.trim(),
+                            accent: accent_color(b.accent),
+                            progress: prog,
+                            dismiss_msg: dmsg,
+                        })
+                    }
                     if state.show_intercom {
                         intercom_msg = .Some(add_action(mut actions, "intercom", "menu-open", "intercom"))
                     }
@@ -361,12 +416,16 @@ priv fn prepare_screen(
                 status_label: if label.is_empty() { "WORKING" } else { std.text.upper(label) },
                 caption: state.caption.trim(),
                 audio_bars: normalize_bars(state.audio_bars.view_of()),
+                ticker_px: state.ticker_px,
+                banner: move prepared_banner,
                 show_intercom: state.show_intercom,
                 auto_listen: state.auto_listen,
                 body_lh,
                 title_lh,
                 clock_scale,
                 clock_h,
+                banner_clock_scale,
+                banner_clock_h,
                 listen_msg,
                 intercom_msg,
                 menu_msg,
@@ -612,18 +671,16 @@ priv fn prepare_screen(
                 .Some(p) => .Some(if p > 100 { 100u32 } else { p.to_u32() })
                 .None => .None
             }
-            let heading = params.heading.trim()
-            let inner_w = if spec.safe_w > 28 { spec.safe_w - 28 } else { 16u32 }
-            let hero_fits = !heading.is_empty() && font_measure_width(fonts, heading, 3) <= inner_w.to_f32()
             .CustomCard(PreparedCustomCard {
                 title: std.text.upper(params.title.trim()),
-                heading,
+                heading: params.heading.trim(),
                 body: params.body.trim(),
+                station_name: std.text.upper(params.station_name.trim()),
+                clock_text: params.clock_text.trim(),
                 accent: accent_color(params.accent),
-                hero_fits,
-                hero_h: font_line_h(fonts, 3),
-                sub_h: body_lh * 2.0,
-                pct_h: body_lh,
+                body_lh,
+                clock_scale: banner_clock_scale,
+                clock_h: banner_clock_h,
                 progress: prog,
                 back_msg,
             })
@@ -708,8 +765,8 @@ priv fn draw_back_header_ui(
     }
 }
 
-/// Renders a symmetrical 12-bar Braun / TE geometric audio equalizer centered inside `height_px`.
-priv fn draw_audio_bars_ui(
+/// Renders a compact bottom-aligned 12-bar sparkline VU meter (Braun / TE instrument strip).
+priv fn draw_sparkline_vu_ui(
     mut v: UiView,
     id: str,
     bars: Vec<u8>,
@@ -723,14 +780,14 @@ priv fn draw_audio_bars_ui(
     let pk_st = sharp_style(mut v, peak_color, .None, 0.0)
     let span = if height_px > min_bar_px { height_px - min_bar_px } else { 0.0 }
 
-    v.row(id, UiBox { w: .Fill, h: .Fixed(height_px), gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+    v.row(id, UiBox { w: .Fill, h: .Fixed(height_px), gap: 3.0, align: .End, justify: .Center }) { mut v =>
         for i in 0u64..AUDIO_BAR_COUNT {
             let lvl: u8 = if i < bars.len() { bars[i] } else { 0u8 }
             let bh = min_bar_px + (lvl.to_f32() / 100.0) * span
             let snapped_h = (bh + 0.5).to_i32().to_f32()
             let st = if lvl >= 86u8 {
                 pk_st
-            } else if lvl >= 12u8 {
+            } else if lvl >= 10u8 {
                 act_st
             } else {
                 dim_st
@@ -740,7 +797,52 @@ priv fn draw_audio_bars_ui(
     }
 }
 
-// ---- Master pkg/ui declarative draw() for all instrument screens -----------
+/// Renders a non-takeover lower-face instrument card banner below the persistent clock.
+priv fn draw_banner_card_ui(
+    mut v: UiView,
+    spec: DisplaySpec,
+    body_lh: f32,
+    b: PreparedBanner,
+) {
+    let card_st = panel_style(mut v, COLOR_TILE_BG, b.accent, 2.0, UiInsets.zero())
+    let stripe_st = sharp_style(mut v, b.accent, .None, 0.0)
+    let head_st = text_style(mut v, spec.body_scale, true, .Left, b.accent)
+    let body_st = text_style(mut v, spec.body_scale, false, .Left, COLOR_INK)
+    let bar_outer_st = panel_style(mut v, COLOR_PANEL_BG, COLOR_TILE_BORDER, 1.0, UiInsets.all(1.0))
+    let bar_fill_st = sharp_style(mut v, b.accent, .None, 0.0)
+
+    v.col("banner_card", UiBox { style: card_st, w: .Fill, h: .Fill }) { mut v =>
+        v.on_click(b.dismiss_msg)
+        v.rect("banner_stripe", UiBox { style: stripe_st, w: .Fill, h: .Fixed(3.0) })
+        v.col("banner_inner", UiBox { w: .Fill, h: .Fill, gap: 2.0, pad: UiInsets.xy(8.0, 4.0) }) { mut v =>
+            if !b.heading.is_empty() {
+                v.text_box("banner_head", b.heading, .Fill, .Fixed(body_lh), head_st)
+            }
+            if !b.body.is_empty() {
+                v.text_box("banner_body", b.body, .Fill, .Fill, body_st)
+            } else {
+                v.spacer("banner_sp", .Fill, .Fill)
+            }
+            if b.progress is .Some(pct) {
+                let track_w_px = if spec.safe_w > 24 { spec.safe_w - 24 } else { 16u32 }
+                let fill_w = if pct == 0 {
+                    0.0
+                } else {
+                    let fw = (track_w_px * pct + 50) / 100
+                    let clamped = if fw < 1 { 1u32 } else if fw > track_w_px { track_w_px } else { fw }
+                    clamped.to_f32()
+                }
+                v.row("banner_prog", UiBox { style: bar_outer_st, w: .Fill, h: .Fixed(10.0) }) { mut v =>
+                    if fill_w > 0.0 {
+                        v.rect("banner_fill", UiBox { style: bar_fill_st, w: .Fixed(fill_w), h: .Fill })
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Master pure-Blood declarative draw() for all instrument screens -------
 
 priv fn draw_board_model(m: BoardDrawModel, mut v: UiView) {
     let spec = m.spec
@@ -758,6 +860,28 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: UiView) {
 
         .Home(h) => {
             let btn_h = nav_bar_px(spec, art_scale)
+            let has_banner = ((h.status is .Idle) || (h.status is .Sleeping)) && h.banner.is_some()
+            let dot_col = match h.status {
+                .Sleeping => COLOR_BAR_DIM
+                .Recording => COLOR_SIGNAL
+                .Thinking => COLOR_WARN
+                .Speaking => COLOR_MINT
+                .Idle => match h.banner {
+                    .Some(b) => b.accent
+                    .None => COLOR_MINT
+                }
+            }
+            let dot_st = sharp_style(mut v, dot_col, .None, 0.0)
+            let hdr_col = match h.status {
+                .Recording => COLOR_SIGNAL
+                .Speaking => COLOR_MINT
+                _ => COLOR_MUTED
+            }
+            let room_st = text_style(mut v, spec.body_scale, true, .Left, hdr_col)
+            let eff_clock_scale = if has_banner { h.banner_clock_scale } else { h.clock_scale }
+            let eff_clock_h = if has_banner { h.banner_clock_h } else { h.clock_h }
+            let clock_st = text_style(mut v, eff_clock_scale, true, .Center, COLOR_INK)
+
             v.stack("root", UiBox { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
                 // Full-screen dark charcoal instrument canvas (tap anywhere to listen when Idle/Sleeping).
                 v.rect("bg", UiBox { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
@@ -765,48 +889,105 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: UiView) {
                     v.on_click(lmsg)
                 }
 
-                v.col("chrome", UiBox { w: .Fill, h: .Fill, gap: 6.0, pad: safe_pad }) { mut v =>
-                    match h.status {
-                        .Idle | .Sleeping => {
-                            let dot_col = if h.status is .Sleeping { COLOR_BAR_DIM } else { COLOR_MINT }
-                            let dot_st = sharp_style(mut v, dot_col, .None, 0.0)
-                            let room_st = text_style(mut v, spec.body_scale, true, .Left, COLOR_MUTED)
-                            let clock_st = text_style(mut v, h.clock_scale, true, .Center, COLOR_INK)
-                            let info_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_INK)
-                            let date_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_MUTED)
-                            let timer_txt_st = text_style(mut v, spec.body_scale, true, .Center, COLOR_SIGNAL)
-                            let timer_bar_st = sharp_style(mut v, COLOR_SIGNAL, .None, 0.0)
-                            let timer_box_st = panel_style(mut v, COLOR_TILE_BG, COLOR_SIGNAL, 2.0, UiInsets.xy(6.0, 0.0))
-
-                            // Top station header + ready LED square.
-                            v.row("hdr", UiBox { w: .Fill, h: .Fixed(h.body_lh), gap: 8.0, align: .Center }) { mut v =>
-                                v.rect("led", UiBox { style: dot_st, w: .Fixed(8.0), h: .Fixed(8.0) })
-                                v.text_box("room", h.station_name, .Fill, .Fill, room_st)
+                v.col("chrome", UiBox { w: .Fill, h: .Fill, gap: 4.0, pad: safe_pad }) { mut v =>
+                    // Persistent top station header + status LED + optional compact status tag.
+                    v.row("hdr", UiBox { w: .Fill, h: .Fixed(h.body_lh), gap: 8.0, align: .Center }) { mut v =>
+                        v.rect("led", UiBox { style: dot_st, w: .Fixed(8.0), h: .Fixed(8.0) })
+                        v.text_box("room", h.station_name, .Fill, .Fill, room_st)
+                        if h.status is .Recording {
+                            let tag_st = text_style(mut v, spec.body_scale, true, .Right, COLOR_SIGNAL)
+                            v.text_box("hdr_tag", "REC", .Fixed(48.0), .Fill, tag_st)
+                        } else if has_banner {
+                            if h.banner is .Some(b) && !b.title.is_empty() {
+                                let btag_st = text_style(mut v, spec.body_scale, true, .Right, b.accent)
+                                v.text_box("hdr_tag", b.title, .Fixed(110.0), .Fill, btag_st)
                             }
-                            v.rect("rule", UiBox { style: rule_st, w: .Fill, h: .Fixed(2.0) })
+                        }
+                    }
+                    v.rect("rule", UiBox { style: rule_st, w: .Fill, h: .Fixed(2.0) })
 
-                            // Center hero clock + glanceable strip (timer / weather / date).
-                            v.col("face", UiBox { w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
-                                v.text_box("clock", h.clock_text, .Fill, .Fixed(h.clock_h), clock_st)
-                                if !h.timer_text.is_empty() {
-                                    v.row("tmr_pill", UiBox { style: timer_box_st, w: .Fill, h: .Fixed(h.body_lh + 4.0), gap: 6.0, align: .Center }) { mut v =>
-                                        v.rect("tmr_mark", UiBox { style: timer_bar_st, w: .Fixed(4.0), h: .Fixed(16.0) })
-                                        v.text_box("tmr_txt", h.timer_text, .Fill, .Fill, timer_txt_st)
-                                    }
-                                    if !h.weather_text.is_empty() {
-                                        v.text_box("wx", h.weather_text, .Fill, .Fixed(h.body_lh), date_st)
-                                    }
+                    // Persistent center instrument face: clock ALWAYS stays visible!
+                    v.col("face", UiBox { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+                        v.text_box("clock", h.clock_text, .Fill, .Fixed(eff_clock_h), clock_st)
+
+                        match h.status {
+                            .Idle | .Sleeping => {
+                                if h.banner is .Some(b) {
+                                    draw_banner_card_ui(mut v, spec, h.body_lh, b)
                                 } else {
-                                    if !h.weather_text.is_empty() {
-                                        v.text_box("wx", h.weather_text, .Fill, .Fixed(h.body_lh), info_st)
-                                    }
-                                    if !h.date_text.is_empty() {
-                                        v.text_box("dt", h.date_text, .Fill, .Fixed(h.body_lh), date_st)
+                                    let info_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_INK)
+                                    let date_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_MUTED)
+                                    let timer_txt_st = text_style(mut v, spec.body_scale, true, .Center, COLOR_SIGNAL)
+                                    let timer_box_st = panel_style(mut v, COLOR_TILE_BG, COLOR_SIGNAL, 2.0, UiInsets.xy(6.0, 0.0))
+
+                                    if !h.timer_text.is_empty() {
+                                        v.row("tmr_pill", UiBox { style: timer_box_st, w: .Fill, h: .Fixed(h.body_lh + 4.0), gap: 6.0, align: .Center }) { mut v =>
+                                            v.text_box("tmr_txt", "⏲️ ${h.timer_text}", .Fill, .Fill, timer_txt_st)
+                                        }
+                                        if !h.weather_text.is_empty() {
+                                            v.text_box("wx", h.weather_text, .Fill, .Fixed(h.body_lh), date_st)
+                                        }
+                                    } else {
+                                        if !h.weather_text.is_empty() {
+                                            v.text_box("wx", h.weather_text, .Fill, .Fixed(h.body_lh), info_st)
+                                        }
+                                        if !h.date_text.is_empty() {
+                                            v.text_box("dt", h.date_text, .Fill, .Fixed(h.body_lh), date_st)
+                                        }
                                     }
                                 }
                             }
 
-                            // Bottom controls: Call + Menu.
+                            .Recording => {
+                                // Compact non-takeover listening strip: mic emoji + tiny 12-bar sparkline VU.
+                                let rec_pill_st = panel_style(mut v, COLOR_TILE_BG, COLOR_SIGNAL, 2.0, UiInsets.xy(10.0, 6.0))
+                                let icon_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_SIGNAL)
+                                v.row("rec_strip", UiBox { style: rec_pill_st, w: .Fill, h: .Fixed(38.0), gap: 10.0, align: .Center }) { mut v =>
+                                    v.text_box("mic_ico", "🎙️", .Fixed(24.0), .Fill, icon_st)
+                                    draw_sparkline_vu_ui(mut v, "mic_bars", h.audio_bars, 22.0, 3.0, COLOR_SIGNAL, COLOR_INK)
+                                }
+                            }
+
+                            .Thinking => {
+                                // Compact non-takeover thinking strip: phase emoji + label + slim activity bar.
+                                let thk_pill_st = panel_style(mut v, COLOR_TILE_BG, COLOR_WARN, 2.0, UiInsets.xy(10.0, 4.0))
+                                let phase_st = text_style(mut v, spec.body_scale, true, .Left, COLOR_WARN)
+                                let track_st = sharp_style(mut v, COLOR_PANEL_BG, .Some(COLOR_TILE_BORDER), 1.0)
+                                let fill_st = sharp_style(mut v, COLOR_WARN, .None, 0.0)
+                                let ico = thinking_phase_emoji(h.status_label)
+                                v.row("thk_strip", UiBox { style: thk_pill_st, w: .Fill, h: .Fixed(38.0), gap: 8.0, align: .Center }) { mut v =>
+                                    v.text_box("phase", "${ico} ${h.status_label}", .Fill, .Fill, phase_st)
+                                    v.row("track", UiBox { style: track_st, w: .Fixed(46.0), h: .Fixed(8.0), justify: .Center, align: .Center }) { mut v =>
+                                        v.rect("bar", UiBox { style: fill_st, w: .Fixed(18.0), h: .Fill })
+                                    }
+                                }
+                            }
+
+                            .Speaking => {
+                                // Compact non-takeover speaking face: speaker emoji + tiny VU sparkline + smooth scrolling ticker.
+                                let icon_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_MINT)
+                                v.row("spk_vu", UiBox { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center, pad: UiInsets.xy(4.0, 0.0) }) { mut v =>
+                                    v.text_box("spk_ico", "🔊", .Fixed(24.0), .Fill, icon_st)
+                                    draw_sparkline_vu_ui(mut v, "tts_bars", h.audio_bars, 16.0, 3.0, COLOR_MINT, COLOR_INK)
+                                }
+
+                                if !h.caption.is_empty() {
+                                    let tick_box_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.xy(8.0, 2.0))
+                                    let tick_txt_st = ticker_text_style(mut v, spec.body_scale, COLOR_INK, h.ticker_px)
+                                    v.col("speech_box", UiBox { style: tick_box_st, w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center }) { mut v =>
+                                        if h.stop_msg is .Some(st_msg) {
+                                            v.on_click(st_msg)
+                                        }
+                                        v.text_box("speech_txt", h.caption, .Fill, .Fill, tick_txt_st)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Bottom instrument control bar.
+                    match h.status {
+                        .Idle | .Sleeping => {
                             v.row("home_btns", UiBox { w: .Fill, h: .Fixed(btn_h), gap: 8.0, align: .Center }) { mut v =>
                                 if h.show_intercom {
                                     if h.intercom_msg is .Some(ic_msg) {
@@ -831,23 +1012,10 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: UiView) {
                         }
 
                         .Recording => {
-                            let led_st = sharp_style(mut v, COLOR_SIGNAL, .None, 0.0)
-                            let rec_lbl_st = text_style(mut v, spec.body_scale, true, .Left, COLOR_SIGNAL)
                             let c_st = panel_style(mut v, COLOR_TILE_BG, COLOR_DANGER, 2.0, UiInsets.zero())
                             let s_st = panel_style(mut v, COLOR_TILE_BG, COLOR_MINT, 2.0, UiInsets.zero())
                             let c_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_DANGER)
                             let s_txt = text_style(mut v, spec.body_scale, true, .Center, COLOR_MINT)
-
-                            v.row("hdr", UiBox { w: .Fill, h: .Fixed(h.body_lh), gap: 8.0, align: .Center }) { mut v =>
-                                v.rect("led", UiBox { style: led_st, w: .Fixed(8.0), h: .Fixed(8.0) })
-                                v.text_box("lbl", "LISTENING", .Fill, .Fill, rec_lbl_st)
-                            }
-                            v.rect("rule", UiBox { style: rule_st, w: .Fill, h: .Fixed(2.0) })
-
-                            v.col("meter_wrap", UiBox { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                                draw_audio_bars_ui(mut v, "mic_bars", h.audio_bars, 108.0, 6.0, COLOR_SIGNAL, COLOR_INK)
-                            }
-
                             v.row("rec_btns", UiBox { w: .Fill, h: .Fixed(btn_h), gap: 10.0, align: .Center }) { mut v =>
                                 if h.cancel_msg is .Some(cmsg) {
                                     v.col("btn_cancel", UiBox { style: c_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
@@ -864,63 +1032,9 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: UiView) {
                             }
                         }
 
-                        .Thinking => {
-                            let led_st = sharp_style(mut v, COLOR_WARN, .None, 0.0)
-                            let room_st = text_style(mut v, spec.body_scale, true, .Left, COLOR_MUTED)
-                            let phase_st = text_style(mut v, spec.title_scale, true, .Center, COLOR_SIGNAL)
-                            let track_st = sharp_style(mut v, COLOR_TILE_BG, .Some(COLOR_TILE_BORDER), 2.0)
-                            let fill_st = sharp_style(mut v, COLOR_SIGNAL, .None, 0.0)
+                        .Thinking | .Speaking => {
                             let stop_st = panel_style(mut v, COLOR_TILE_BG, COLOR_DANGER, 2.0, UiInsets.zero())
                             let stop_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_DANGER)
-
-                            v.row("hdr", UiBox { w: .Fill, h: .Fixed(h.body_lh), gap: 8.0, align: .Center }) { mut v =>
-                                v.rect("led", UiBox { style: led_st, w: .Fixed(8.0), h: .Fixed(8.0) })
-                                v.text_box("room", h.station_name, .Fill, .Fill, room_st)
-                            }
-                            v.rect("rule", UiBox { style: rule_st, w: .Fill, h: .Fixed(2.0) })
-
-                            v.col("work_body", UiBox { w: .Fill, h: .Fill, gap: 14.0, align: .Center, justify: .Center }) { mut v =>
-                                v.text_box("phase", h.status_label, .Fill, .Fixed(h.title_lh), phase_st)
-                                v.row("track", UiBox { style: track_st, w: .Fixed(160.0), h: .Fixed(10.0), justify: .Center, align: .Center }) { mut v =>
-                                    v.rect("bar", UiBox { style: fill_st, w: .Fixed(56.0), h: .Fill })
-                                }
-                            }
-
-                            if h.stop_msg is .Some(st_msg) {
-                                v.row("stop_row", UiBox { w: .Fill, h: .Fixed(btn_h), justify: .Center, align: .Center }) { mut v =>
-                                    v.col("btn_stop", UiBox { style: stop_st, w: .Fixed(126.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                                        v.on_click(st_msg)
-                                        v.text_box("lbl", "Stop", .Fill, .Fill, stop_txt)
-                                    }
-                                }
-                            }
-                        }
-
-                        .Speaking => {
-                            let led_st = sharp_style(mut v, COLOR_MINT, .None, 0.0)
-                            let spk_lbl_st = text_style(mut v, spec.body_scale, true, .Left, COLOR_MINT)
-                            let card_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.xy(8.0, 6.0))
-                            let body_txt = text_style(mut v, spec.body_scale, false, .Left, COLOR_INK)
-                            let stop_st = panel_style(mut v, COLOR_TILE_BG, COLOR_DANGER, 2.0, UiInsets.zero())
-                            let stop_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_DANGER)
-
-                            v.row("hdr", UiBox { w: .Fill, h: .Fixed(h.body_lh), gap: 8.0, align: .Center }) { mut v =>
-                                v.rect("led", UiBox { style: led_st, w: .Fixed(8.0), h: .Fixed(8.0) })
-                                v.text_box("lbl", h.station_name, .Fill, .Fill, spk_lbl_st)
-                            }
-                            draw_audio_bars_ui(mut v, "tts_bars", h.audio_bars, 28.0, 4.0, COLOR_MINT, COLOR_INK)
-
-                            if !h.caption.is_empty() {
-                                v.col("speech_box", UiBox { style: card_st, w: .Fill, h: .Fill }) { mut v =>
-                                    if h.stop_msg is .Some(st_msg) {
-                                        v.on_click(st_msg)
-                                    }
-                                    v.text_box("speech_txt", h.caption, .Fill, .Fill, body_txt)
-                                }
-                            } else {
-                                v.spacer("spk_sp", .Fill, .Fill)
-                            }
-
                             if h.stop_msg is .Some(st_msg) {
                                 v.row("stop_row", UiBox { w: .Fill, h: .Fixed(btn_h), justify: .Center, align: .Center }) { mut v =>
                                     v.col("btn_stop", UiBox { style: stop_st, w: .Fixed(126.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
@@ -1189,54 +1303,37 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: UiView) {
         }
 
         .CustomCard(cc) => {
-            let card_st = panel_style(mut v, COLOR_TILE_BG, cc.accent, 2.0, UiInsets.zero())
-            let stripe_st = sharp_style(mut v, cc.accent, .None, 0.0)
-            let hero_st = text_style(mut v, 3, true, .Center, cc.accent)
-            let sub_h_st = text_style(mut v, spec.body_scale, true, .Center, cc.accent)
-            let body_st = text_style(mut v, spec.body_scale, false, .Left, COLOR_INK)
-            let pct_st = text_style(mut v, spec.body_scale, true, .Right, cc.accent)
-            let bar_outer_st = panel_style(mut v, COLOR_PANEL_BG, COLOR_TILE_BORDER, 2.0, UiInsets.all(2.0))
-            let bar_fill_st = sharp_style(mut v, cc.accent, .None, 0.0)
+            let dot_st = sharp_style(mut v, cc.accent, .None, 0.0)
+            let room_st = text_style(mut v, spec.body_scale, true, .Left, COLOR_MUTED)
+            let tag_st = text_style(mut v, spec.body_scale, true, .Right, cc.accent)
+            let clock_st = text_style(mut v, cc.clock_scale, true, .Center, COLOR_INK)
+            let b = PreparedBanner {
+                title: cc.title.clone(),
+                heading: cc.heading.clone(),
+                body: cc.body.clone(),
+                accent: cc.accent,
+                progress: cc.progress,
+                dismiss_msg: cc.back_msg,
+            }
 
             v.stack("root", UiBox { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
                 v.rect("bg", UiBox { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
-                v.col("chrome", UiBox { w: .Fill, h: .Fill, gap: 6.0, pad: safe_pad }) { mut v =>
-                    draw_back_header_ui(mut v, spec, cc.title, cc.back_msg)
-                    v.col("card", UiBox { style: card_st, w: .Fill, h: .Fill }) { mut v =>
-                        v.on_click(cc.back_msg)
-                        v.rect("stripe", UiBox { style: stripe_st, w: .Fill, h: .Fixed(4.0) })
-                        v.col("content", UiBox { w: .Fill, h: .Fill, gap: 6.0, pad: UiInsets.xy(10.0, 6.0) }) { mut v =>
-                            if !cc.heading.is_empty() {
-                                if cc.hero_fits {
-                                    v.text_box("heading", cc.heading, .Fill, .Fixed(cc.hero_h), hero_st)
-                                } else {
-                                    v.text_box("heading", cc.heading, .Fill, .Fixed(cc.sub_h), sub_h_st)
-                                }
-                            }
-                            if !cc.body.is_empty() {
-                                v.text_box("body", cc.body, .Fill, .Fill, body_st)
-                            } else {
-                                v.spacer("body_sp", .Fill, .Fill)
-                            }
-                            if cc.progress is .Some(pct) {
-                                let bar_h = 16.0
-                                let track_w_px = if spec.safe_w > 32 { spec.safe_w - 32 } else { 16u32 }
-                                let fill_w = if pct == 0 {
-                                    0.0
-                                } else {
-                                    let fw = (track_w_px * pct + 50) / 100
-                                    let clamped = if fw < 1 { 1u32 } else if fw > track_w_px { track_w_px } else { fw }
-                                    clamped.to_f32()
-                                }
-                                v.text_box("pct_lbl", "${pct}%", .Fill, .Fixed(cc.pct_h), pct_st)
-                                v.row("prog_bar", UiBox { style: bar_outer_st, w: .Fill, h: .Fixed(bar_h) }) { mut v =>
-                                    if fill_w > 0.0 {
-                                        v.rect("prog_fill", UiBox { style: bar_fill_st, w: .Fixed(fill_w), h: .Fill })
-                                    }
-                                }
+                v.col("chrome", UiBox { w: .Fill, h: .Fill, gap: 4.0, pad: safe_pad }) { mut v =>
+                    if !cc.clock_text.is_empty() {
+                        let st_lbl = if cc.station_name.is_empty() { "LARK" } else { cc.station_name.clone() }
+                        v.row("hdr", UiBox { w: .Fill, h: .Fixed(cc.body_lh), gap: 8.0, align: .Center }) { mut v =>
+                            v.rect("led", UiBox { style: dot_st, w: .Fixed(8.0), h: .Fixed(8.0) })
+                            v.text_box("room", st_lbl, .Fill, .Fill, room_st)
+                            if !cc.title.is_empty() {
+                                v.text_box("hdr_tag", cc.title, .Fixed(110.0), .Fill, tag_st)
                             }
                         }
+                        v.rect("rule", UiBox { style: rule_st, w: .Fill, h: .Fixed(2.0) })
+                        v.text_box("clock", cc.clock_text, .Fill, .Fixed(cc.clock_h), clock_st)
+                    } else {
+                        draw_back_header_ui(mut v, spec, cc.title, cc.back_msg)
                     }
+                    draw_banner_card_ui(mut v, spec, cc.body_lh, b)
                 }
             }
         }

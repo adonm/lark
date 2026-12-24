@@ -32,7 +32,8 @@ pub enum HomeStatus {
     Sleeping
 }
 
-/// Parameters for `render_home` (Braun / TE instrument face: clock, weather, timer, live audio bars).
+/// Parameters for `render_home` (Braun / TE instrument face: clock, weather, timer,
+/// tiny sparkline VU, smooth Speaking ticker, and optional non-takeover card banner).
 pub struct HomeState {
     pub status: HomeStatus = .Idle
     pub station_name: str = "Lark"
@@ -43,6 +44,8 @@ pub struct HomeState {
     pub status_label: str = ""
     pub caption: str = ""
     pub audio_bars: Vec<u8> = []
+    pub ticker_px: i32 = 0i32
+    pub banner: Option<CustomCardParams> = .None
     pub show_intercom: bool = true
     pub auto_listen: bool = true
 }
@@ -73,13 +76,15 @@ pub enum CardAccent {
     Danger
 }
 
-/// Parameters for `render_custom_card`.
+/// Parameters for `render_custom_card` and non-takeover `HomeState.banner`.
 pub struct CustomCardParams {
     pub title: str = ""
     pub heading: str = ""
     pub body: str = ""
     pub accent: CardAccent = .Peach
     pub progress: Option<u8> = .None
+    pub station_name: str = ""
+    pub clock_text: str = ""
 }
 
 /// Reverse-scan hit test: returns the topmost target containing `(x, y)`.

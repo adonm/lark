@@ -275,25 +275,41 @@ pub fn shape_str_with_face(
 ) -> f32 {
     out.clear()
     if text.is_empty() { return 0.0 }
-    let sc = f.scale_for_px(px_size)
+    let eff_px = effective_px_size(px_size, f.pixel_grid_px)
+    let sc = eff_px / f.units_per_em.to_f32()
+    let em_adv = emoji_advance_px(eff_px)
     buf.clear()
     buf.push_str(text)
     let _ = face.shape(mut buf)
-    let total_units: i64 = 0
+    let total_px: f32 = 0.0
     let n = buf.info.len()
     for i in 0u64..n {
         let info = buf.info[i]
         let pos = buf.pos[i]
-        total_units += pos.x_advance.to_i64()
+        let cl = info.cluster.to_u64()
+        let cp: u32 = if cl < text.len() && text.is_char_boundary(cl) {
+            std.text.decode_char(text, cl).c
+        } else {
+            0u32
+        }
+        if is_emoji_skip_cp(cp) {
+            continue
+        }
+        let adv_px: f32 = if is_emoji_cp(cp) {
+            em_adv
+        } else {
+            pos.x_advance.to_f32() * sc
+        }
+        total_px += adv_px
         out.push(ShapedGlyph {
-            gid: info.code.to_u16(),
-            x_advance: pos.x_advance.to_f32() * sc,
-            x_offset: pos.x_offset.to_f32() * sc,
-            y_offset: pos.y_offset.to_f32() * sc,
+            gid: if is_emoji_cp(cp) { 0u16 } else { info.code.to_u16() },
+            x_advance: adv_px,
+            x_offset: if is_emoji_cp(cp) { 0.0 } else { pos.x_offset.to_f32() * sc },
+            y_offset: if is_emoji_cp(cp) { 0.0 } else { pos.y_offset.to_f32() * sc },
             cluster: info.cluster,
         })
     }
-    total_units.to_f32() * sc
+    total_px
 }
 
 /// Shapes `text` into positioned `ShapedGlyph`s via `fibrin` (GSUB ligatures + GPOS/kern kerning + marks).
@@ -315,15 +331,29 @@ pub fn measure_str_with_face(
     px_size: f32,
 ) -> f32 {
     if text.is_empty() { return 0.0 }
-    let sc = f.scale_for_px(px_size)
+    let eff_px = effective_px_size(px_size, f.pixel_grid_px)
+    let sc = eff_px / f.units_per_em.to_f32()
+    let em_adv = emoji_advance_px(eff_px)
     buf.clear()
     buf.push_str(text)
     let _ = face.shape(mut buf)
-    let total_units: i64 = 0
-    for pos in buf.pos {
-        total_units += pos.x_advance.to_i64()
+    let total_px: f32 = 0.0
+    let n = buf.info.len()
+    for i in 0u64..n {
+        let cl = buf.info[i].cluster.to_u64()
+        let cp: u32 = if cl < text.len() && text.is_char_boundary(cl) {
+            std.text.decode_char(text, cl).c
+        } else {
+            0u32
+        }
+        if is_emoji_skip_cp(cp) { continue }
+        total_px += if is_emoji_cp(cp) {
+            em_adv
+        } else {
+            buf.pos[i].x_advance.to_f32() * sc
+        }
     }
-    total_units.to_f32() * sc
+    total_px
 }
 
 /// Measures single-line width in pixels of `text` using `fibrin` OpenType shaping.
@@ -461,15 +491,25 @@ pub fn truncate_str_with_face(
     let ell = if f.glyph_id(0x2026u32) != 0u16 { "…" } else { "..." }
     let ell_w = measure_str_with_face(f, face, mut buf, ell, px_size)
 
-    let sc = f.scale_for_px(px_size)
+    let eff_px = effective_px_size(px_size, f.pixel_grid_px)
+    let sc = eff_px / f.units_per_em.to_f32()
+    let em_adv = emoji_advance_px(eff_px)
     buf.clear()
     buf.push_str(trimmed)
     let _ = face.shape(mut buf)
-    let total_units: i64 = 0
-    for pos in buf.pos {
-        total_units += pos.x_advance.to_i64()
+    let total_px: f32 = 0.0
+    let n = buf.info.len()
+    for i in 0u64..n {
+        let cl = buf.info[i].cluster.to_u64()
+        let cp: u32 = if cl < trimmed.len() && trimmed.is_char_boundary(cl) {
+            std.text.decode_char(trimmed, cl).c
+        } else {
+            0u32
+        }
+        if is_emoji_skip_cp(cp) { continue }
+        total_px += if is_emoji_cp(cp) { em_adv } else { buf.pos[i].x_advance.to_f32() * sc }
     }
-    if total_units.to_f32() * sc <= max_px {
+    if total_px <= max_px {
         return trimmed
     }
     if ell_w > max_px { return "" }
@@ -478,11 +518,21 @@ pub fn truncate_str_with_face(
     // Walk shaped clusters in visual order without ever splitting UTF-8 characters or combining clusters.
     let cur_w: f32 = 0.0
     let best_cut: u64 = 0u64
-    let n = buf.info.len()
     for i in 0u64..n {
-        let adv = buf.pos[i].x_advance.to_f32() * sc
+        let cl = buf.info[i].cluster.to_u64()
+        let cp: u32 = if cl < trimmed.len() && trimmed.is_char_boundary(cl) {
+            std.text.decode_char(trimmed, cl).c
+        } else {
+            0u32
+        }
+        let adv: f32 = if is_emoji_skip_cp(cp) {
+            0.0
+        } else if is_emoji_cp(cp) {
+            em_adv
+        } else {
+            buf.pos[i].x_advance.to_f32() * sc
+        }
         if cur_w + adv > budget {
-            let cl = buf.info[i].cluster.to_u64()
             if cl <= trimmed.len() && trimmed.is_char_boundary(cl) && cl > best_cut {
                 best_cut = cl
             }

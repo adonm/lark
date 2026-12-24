@@ -188,11 +188,16 @@ priv fn speak_phrase_inner(
     now_ms_opt: Option<i64>,
     follow_up_eligible: bool,
     expected_gen: Option<u64>,
+    caption_override: Option<str> = .None,
 ) -> Option<u32> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let clean = lark_dsp.sanitize_speech(text)
     if clean.is_empty() { return .None }
-    let caption = truncate_chars(clean, 120u64)
+    let raw_cap = match caption_override {
+        .Some(c) if !c.trim().is_empty() => c.trim(),
+        _ => lark_dsp.sanitize_caption(text),
+    }
+    let caption = truncate_chars(if raw_cap.is_empty() { clean.clone() } else { raw_cap }, 280u64)
     let effects: Vec<UiEffect> = []
     let plan: Option<(str, u32)> = Shared.with_mutex(r.state) { mut st =>
         let .Some(t) = st.terminals.remove(terminal_id) else { return .None }
@@ -360,26 +365,24 @@ priv fn confirm_action_card(
     terminal_id: str,
     card: ConfirmCardSpec,
     now_ms: i64,
-) {
-    let screen = lark_edge.ScreenSpec.CustomCard {
-        params: lark_pixel.CustomCardParams {
-            title: card.title.clone(),
-            heading: card.heading.clone(),
-            body: card.body.clone(),
-            accent: lark_pixel.CardAccent.Mint,
-            progress: card.progress,
-        },
+) needs { std.sys.Fs, std.sys.Clock } {
+    let params = lark_pixel.CustomCardParams {
+        title: card.title.clone(),
+        heading: card.heading.clone(),
+        body: card.body.clone(),
+        accent: lark_pixel.CardAccent.Mint,
+        progress: card.progress,
     }
     let effects: Vec<UiEffect> = []
-    let screen_slot: Option<lark_edge.ScreenSpec> = .Some(move screen)
+    let card_slot: Option<lark_pixel.CustomCardParams> = .Some(move params)
     Shared.with_mutex(r.state) { mut st =>
         if st.terminals.remove(terminal_id) is .Some(t) {
             transition_mode(mut t, TerminalMode.Custom { title: card.title.clone() }, "", mut effects)
+            t.active_card = std.mem.replace(mut card_slot, .None)
             t.custom_expires_ms = .Some(now_ms + round_f64_i64(card.duration_s * 1000.0))
             effects.push(UiEffect.Chime { terminal_id: terminal_id.clone(), kind: lark_edge.ChimeKind.Tap })
-            if move (std.mem.replace(mut screen_slot, .None)) is .Some(sc) {
-                effects.push(UiEffect.Render { terminal_id: terminal_id.clone(), screen: move sc })
-            }
+            let env = build_ui_env(st, now_ms)
+            emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
             st.terminals.insert(terminal_id.clone(), move t)
             effects.push(UiEffect.Notify)
         }
@@ -541,14 +544,14 @@ pub fn Router.on_commit(
                     let next_v = if cur + delta < 0i64 { 0i64 } else if cur + delta > 100i64 { 100i64 } else { cur + delta }
                     r.set_volume(terminal_id, next_v)
                     let msg = "Volume ${next_v}%."
-                    confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "VOLUME", heading: "${next_v}%", body: station.name, progress: .Some(next_v.to_u8()), duration_s: 4.0 }, now_ms)
+                    confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "VOLUME", heading: "🔊 ${next_v}%", body: station.name, progress: .Some(next_v.to_u8()), duration_s: 4.0 }, now_ms)
                     return .Some(msg)
                 }
                 .VolumeSet { level } => {
                     let clamped = if level < 0i64 { 0i64 } else if level > 100i64 { 100i64 } else { level }
                     r.set_volume(terminal_id, clamped)
                     let msg = "Volume ${clamped}%."
-                    confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "VOLUME", heading: "${clamped}%", body: station.name, progress: .Some(clamped.to_u8()), duration_s: 4.0 }, now_ms)
+                    confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "VOLUME", heading: "🔊 ${clamped}%", body: station.name, progress: .Some(clamped.to_u8()), duration_s: 4.0 }, now_ms)
                     return .Some(msg)
                 }
                 .Wake => {
@@ -704,9 +707,31 @@ pub fn Router.on_commit(
             })) is .Err(_) { () }
         }
         if !has_pending_custom {
-            confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "CONFIRMED", heading: truncate_chars(conf_text, 48u64), body: "", duration_s: 5.0 }, now_ms)
+            confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "DONE", heading: "✅ ${truncate_chars(conf_text, 48u64)}", body: "", duration_s: 5.0 }, now_ms)
         } else {
-            apply_ui_effects(r, [UiEffect.Chime { terminal_id: terminal_id.clone(), kind: lark_edge.ChimeKind.Tap }, UiEffect.Notify])
+            let pending_effects: Vec<UiEffect> = []
+            Shared.with_mutex(r.state) { mut st =>
+                if st.terminals.remove(terminal_id) is .Some(t) {
+                    if move (std.mem.replace(mut t.pending_card, .None)) is .Some(card) {
+                        let p_title = t.pending_custom_title.clone()
+                        let p_dur = t.pending_custom_duration_s
+                        t.has_pending_custom = false
+                        transition_mode(mut t, TerminalMode.Custom { title: p_title }, "turn_complete", mut pending_effects)
+                        t.active_card = .Some(move card)
+                        t.custom_expires_ms = if p_dur > 0.0 {
+                            .Some(now_ms + round_f64_i64(p_dur * 1000.0))
+                        } else {
+                            .None
+                        }
+                        let env = build_ui_env(st, now_ms)
+                        emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut pending_effects)
+                    }
+                    pending_effects.push(UiEffect.Chime { terminal_id: terminal_id.clone(), kind: lark_edge.ChimeKind.Tap })
+                    pending_effects.push(UiEffect.Notify)
+                    st.terminals.insert(terminal_id.clone(), move t)
+                }
+            }
+            apply_ui_effects(r, pending_effects)
         }
         return .Some(conf_text)
     }
@@ -766,7 +791,8 @@ pub fn Router.on_commit(
     let follow_up_eligible = final_spoken != NOT_CAUGHT_LINE
         && !has_pending_custom
         && !is_closing_reply(full, final_spoken)
-    let _ = speak_phrase_inner(r, terminal_id, final_spoken, .Some(now_ms), follow_up_eligible, .Some(turn_gen))
+    let display_cap = lark_dsp.sanitize_caption(final_text)
+    let _ = speak_phrase_inner(r, terminal_id, final_spoken, .Some(now_ms), follow_up_eligible, .Some(turn_gen), .Some(display_cap))
     let e2e_ms = (std.perf.now_ns().saturating_sub(turn_t0)).to_f64() / 1_000_000.0
     r.metrics.turn_e2e_ms.observe(e2e_ms)
     .Some(final_text)
@@ -791,7 +817,7 @@ priv fn finish_intercom_turn(
     let label = if target == "all" { "all rooms" } else { res.target_label.clone() }
     let confirmation = intercom_confirmation(target, res.target_label, res.count)
     if res.count > 0u64 {
-        confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "INTERCOM", heading: "SENT", body: label.clone(), duration_s: 4.0 }, now_ms)
+        confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "INTERCOM", heading: "📢 SENT", body: label.clone(), duration_s: 4.0 }, now_ms)
     } else {
         let _ = r.speak_phrase(terminal_id, confirmation, .Some(now_ms))
     }
@@ -838,7 +864,26 @@ pub fn Router.on_playback_done_sched(
         let .Some(t) = st.terminals.remove(terminal_id) else { return .None }
         if aborted && (t.mode is .Thinking { stream_id: .Some(sid) }) && sid == stream_id {
             t.reply = .None
-            transition_mode(mut t, TerminalMode.Idle, "playback_done", mut effects)
+            if t.has_pending_custom {
+            if move (std.mem.replace(mut t.pending_card, .None)) is .Some(card) {
+                let p_title = t.pending_custom_title.clone()
+                let p_dur = t.pending_custom_duration_s
+                t.has_pending_custom = false
+                transition_mode(mut t, TerminalMode.Custom { title: p_title }, "playback_done", mut effects)
+                t.active_card = .Some(move card)
+                t.custom_expires_ms = if p_dur > 0.0 {
+                    .Some(now_ms + round_f64_i64(p_dur * 1000.0))
+                } else {
+                    .None
+                }
+                let env = build_ui_env(st, now_ms)
+                emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+                st.terminals.insert(terminal_id.clone(), move t)
+                effects.push(UiEffect.Notify)
+                return .None
+            }
+        }
+        transition_mode(mut t, TerminalMode.Idle, "playback_done", mut effects)
             let env = build_ui_env(st, now_ms)
             emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
             st.terminals.insert(terminal_id.clone(), move t)
@@ -855,7 +900,26 @@ pub fn Router.on_playback_done_sched(
         }
         if aborted {
             t.reply = .None
-            transition_mode(mut t, TerminalMode.Idle, "playback_done", mut effects)
+            if t.has_pending_custom {
+            if move (std.mem.replace(mut t.pending_card, .None)) is .Some(card) {
+                let p_title = t.pending_custom_title.clone()
+                let p_dur = t.pending_custom_duration_s
+                t.has_pending_custom = false
+                transition_mode(mut t, TerminalMode.Custom { title: p_title }, "playback_done", mut effects)
+                t.active_card = .Some(move card)
+                t.custom_expires_ms = if p_dur > 0.0 {
+                    .Some(now_ms + round_f64_i64(p_dur * 1000.0))
+                } else {
+                    .None
+                }
+                let env = build_ui_env(st, now_ms)
+                emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+                st.terminals.insert(terminal_id.clone(), move t)
+                effects.push(UiEffect.Notify)
+                return .None
+            }
+        }
+        transition_mode(mut t, TerminalMode.Idle, "playback_done", mut effects)
             let env = build_ui_env(st, now_ms)
             emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
             st.terminals.insert(terminal_id.clone(), move t)
@@ -884,6 +948,25 @@ pub fn Router.on_playback_done_sched(
             st.terminals.insert(terminal_id.clone(), move t)
             effects.push(UiEffect.Notify)
             return .None
+        }
+        if t.has_pending_custom {
+            if move (std.mem.replace(mut t.pending_card, .None)) is .Some(card) {
+                let p_title = t.pending_custom_title.clone()
+                let p_dur = t.pending_custom_duration_s
+                t.has_pending_custom = false
+                transition_mode(mut t, TerminalMode.Custom { title: p_title }, "playback_done", mut effects)
+                t.active_card = .Some(move card)
+                t.custom_expires_ms = if p_dur > 0.0 {
+                    .Some(now_ms + round_f64_i64(p_dur * 1000.0))
+                } else {
+                    .None
+                }
+                let env = build_ui_env(st, now_ms)
+                emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+                st.terminals.insert(terminal_id.clone(), move t)
+                effects.push(UiEffect.Notify)
+                return .None
+            }
         }
         transition_mode(mut t, TerminalMode.Idle, "playback_done", mut effects)
         let is_muted = match t.sensors {

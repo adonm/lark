@@ -175,6 +175,8 @@ pub fn glyph_advance_cp(cp: u32) -> u8 {
     if cp >= 32 && cp <= 126 {
         return glyph_advance(cp.to_u8())
     }
+    if is_emoji_skip_cp(cp) { return 0 }
+    if is_emoji_cp(cp) { return 9 }
     match cp {
         0x00b7 | 0x2022 => 4
         0x2026 => 7

@@ -215,7 +215,10 @@ test "weather: Open-Meteo current forecast, geocoding, WMO summaries & formatter
     }
     assert snap.temp_c == 23i32
     assert snap.summary == "CLEAR"
-    assert snap.to_display_line() == "23° CLEAR"
+    assert wmo_code_emoji(0i32) == "☀️"
+    assert wmo_code_emoji(61i32) == "🌧️"
+    assert wmo_code_emoji(95i32) == "⛈️"
+    assert snap.to_display_line() == "☀️ 23° CLEAR"
     assert snap.to_spoken() == "23 degrees and clear in Perth."
 
     let geo_body = "{\"results\":[{\"name\":\"Melbourne\",\"latitude\":-37.8136,\"longitude\":144.9631}]}"
@@ -473,7 +476,7 @@ test "prompt: [state: ...] includes weather, station, timers, notes keys with +N
             .Some("UTC"),
         )
         assert empty_prompt.contains("now: Sat 2026-11-28 11:35 AM (UTC)")
-        assert empty_prompt.contains("weather: 24° CLEAR (Perth)")
+        assert empty_prompt.contains("weather: ☀️ 24° CLEAR (Perth)")
         assert empty_prompt.contains("station: Kitchen (kitchen)")
         assert empty_prompt.contains("voice: kelly")
         assert empty_prompt.contains("user: Leo")
@@ -1033,5 +1036,76 @@ test "dc: decode_voice_note_wav resamples WAV in pure Blood without spawning ffm
         let out_wav = decode_voice_note_wav(in_path, tmp.path(), "/nonexistent/ffmpeg")?
         let dec = lark_dsp.decode_wav16(out_wav.view_of())?
         assert dec.sample_rate == lark_dsp.SAMPLE_RATE && dec.channels == 1u16 && !dec.pcm.is_empty()
+    }
+}
+
+test "ui: Speaking ticker_offset_px cadence, on_audio_level ticks, and non-takeover card banner expiry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert ticker_offset_px(0u32) == 0i32
+        assert ticker_offset_px(5u32) == 0i32
+        assert ticker_offset_px(6u32) == 6i32
+        assert ticker_offset_px(15u32) == 60i32
+
+        let db = lark_db.LarkDb.open_memory()?
+        let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, move db)
+        defer Router.release(move router)
+        let _ = router.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?
+        let t0: i64 = 1_795_651_200_000i64
+        router.on_terminal_connected(make_test_terminal_info("vocat-tk", "esp-vocat", true), .Some(t0))
+
+        // Speaking advances speak_ticks on ~12 Hz on_audio_level and resets cleanly when playback finishes.
+        let sid_opt = router.speak_phrase("vocat-tk", "☀️ 25° and sunny in Perth today!", .Some(t0))
+        let .Some(sid) = sid_opt else {
+            assert false
+            return
+        }
+        for i in 0u32..8u32 {
+            router.on_audio_level("vocat-tk", true, [20u8, 60u8, 80u8, 40u8], .Some(t0 + (i.to_i64() * 83i64)))
+        }
+        let ticks_mid = Shared.with_mutex(router.state) { st =>
+            match st.terminals.get_view("vocat-tk") {
+                .Some(t) => t.speak_ticks,
+                .None => 0u32,
+            }
+        }
+        assert ticks_mid == 8u32
+
+        let _ = router.on_playback_done_sched("vocat-tk", sid, false, .Some(t0 + 2000i64))
+        let ticks_after = Shared.with_mutex(router.state) { st =>
+            match st.terminals.get_view("vocat-tk") {
+                .Some(t) => t.speak_ticks,
+                .None => 99u32,
+            }
+        }
+        assert ticks_after == 0u32
+
+        // Non-takeover display_card populates active_card and expires cleanly back to Idle.
+        let resp = router.display_card("kitchen", lark_llm.DisplayCard {
+            title: .Some("VOLUME"),
+            heading: "🔊 75%",
+            body: .Some("Kitchen"),
+            accent: .Some("mint"),
+            progress: .Some(75i64),
+        }, 5.0)
+        assert resp.contains("\"ok\":true")
+        let exp_opt: Option<i64> = Shared.with_mutex(router.state) { st =>
+            match st.terminals.get_view("vocat-tk") {
+                .Some(t) if (t.mode is .Custom { .. }) && t.active_card.is_some() => t.custom_expires_ms,
+                _ => .None,
+            }
+        }
+        let .Some(exp_ms) = exp_opt else {
+            assert false
+            return
+        }
+
+        let _ = router.tick_clock_and_timers(false, .Some(exp_ms + 1_000i64))
+        let cleared = Shared.with_mutex(router.state) { st =>
+            match st.terminals.get_view("vocat-tk") {
+                .Some(t) => (t.mode is .Idle) && t.active_card.is_none(),
+                .None => false,
+            }
+        }
+        assert cleared
     }
 }

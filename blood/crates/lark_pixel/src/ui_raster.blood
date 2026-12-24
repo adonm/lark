@@ -69,6 +69,8 @@ pub struct UiStyle {
     pub scale: u32 = 2u32,
     pub bold: bool = false,
     pub align: UiTextAlign = .Left,
+    pub marquee: bool = false,
+    pub ticker_px: i32 = 0i32,
 }
 
 @derive(Eq)
@@ -398,7 +400,7 @@ priv fn layout_node(mut nodes: Vec<UiNode>, idx: u64, x: f32, y: f32, w: f32, h:
 // ---- Software Rasterizer: UiTree -> big-endian RGB565 Framebuffer ----------
 
 @derive(Copy, Eq)
-priv struct PixClip {
+pub struct PixClip {
     pub x0: i32,
     pub y0: i32,
     pub x1: i32,
@@ -514,7 +516,15 @@ priv fn draw_dogica_clipped(mut fb: Framebuffer, x: i32, y: i32, text: str, scal
     let sc = (if scale == 0 { 1u32 } else { scale }).to_i32()
     let cx = x
     for cp in text.chars() {
+        if is_emoji_skip_cp(cp) { continue }
         let adv = glyph_advance_cp(cp).to_i32() * sc
+        if is_emoji_cp(cp) {
+            if cx < clip.x1 && cx + adv > clip.x0 && y < clip.y1 && y + 9 * sc > clip.y0 {
+                draw_emoji_clipped(mut fb, cx, y + 7 * sc, cp, (8 * sc).to_f32(), clip)
+            }
+            cx += adv
+            continue
+        }
         if cx < clip.x1 && cx + 9 * sc > clip.x0 && y < clip.y1 && y + 8 * sc > clip.y0 {
             for row in 0u8..8u8 {
                 let bits = glyph_row_cp(cp, row)
@@ -586,19 +596,28 @@ priv fn draw_ttf_line_clipped(
 ) {
     if text.is_empty() || col.a == 0 { return }
     let _ = shape_str_with_face(f, face, mut shape_buf, text, px_size, mut shaped)
+    let eff_px = effective_px_size(px_size, f.pixel_grid_px)
     let grid_snap = f.pixel_grid_px > 0u16
     let pen_x = if grid_snap { std.f32.round(x) } else { x }
     for g in shaped {
+        let cl = g.cluster.to_u64()
+        let cp: u32 = if cl < text.len() && text.is_char_boundary(cl) {
+            std.text.decode_char(text, cl).c
+        } else {
+            0u32
+        }
+        if is_emoji_skip_cp(cp) { continue }
+        if is_emoji_cp(cp) {
+            draw_emoji_clipped(mut fb, snap_px(pen_x), baseline_y, cp, eff_px, clip)
+            pen_x += if grid_snap { std.f32.round(g.x_advance) } else { g.x_advance }
+            continue
+        }
         let draw_slot = slot
         let draw_gid = g.gid
-        if draw_gid == 0u16 {
-            let cl = g.cluster.to_u64()
-            if cl < text.len() && text.is_char_boundary(cl) {
-                let cp = std.text.decode_char(text, cl).c
-                if fonts.fallback_glyph(slot, cp) is .Some((fb_slot, fb_gid)) {
-                    draw_slot = fb_slot
-                    draw_gid = fb_gid
-                }
+        if draw_gid == 0u16 && cp != 0u32 {
+            if fonts.fallback_glyph(slot, cp) is .Some((fb_slot, fb_gid)) {
+                draw_slot = fb_slot
+                draw_gid = fb_gid
             }
         }
         if draw_gid != 0u16 {
@@ -629,12 +648,42 @@ priv fn rasterize_text_ttf(
     rh: i32,
     px_size: f32,
     align: UiTextAlign,
+    marquee: bool,
+    ticker_px: i32,
     col: Color,
     clip: PixClip,
 ) {
     let (asc, _, line_h, cap_h) = f.vmetrics(px_size)
     let rw_f = rw.to_f32()
     let rh_f = rh.to_f32()
+
+    if marquee {
+        let line = txt.replace("\n", " ").replace("\r", " ").trim()
+        if line.is_empty() { return }
+        let tw = measure_str_with_face(f, face, mut shape_buf, line, px_size)
+        let base_y = snap_px(ry.to_f32() + (rh_f + cap_h) * 0.5)
+        if tw <= rw_f {
+            let dx: f32 = match align {
+                .Center => rx.to_f32() + (rw_f - tw) * 0.5,
+                .Right => rx.to_f32() + (rw_f - tw),
+                .Left => rx.to_f32(),
+            }
+            draw_ttf_line_clipped(mut fb, fonts, mut cache_opt, slot, f, face, mut shape_buf, mut shaped, dx, base_y, line, px_size, col, clip)
+            return
+        }
+        let gap_px: f32 = 48.0
+        let period = tw + gap_px
+        let raw_s = if ticker_px > 0 { ticker_px.to_f32() } else { 0.0 }
+        let pos = raw_s - std.f32.floor(raw_s / period) * period
+        let dx1 = rx.to_f32() - pos
+        draw_ttf_line_clipped(mut fb, fonts, mut cache_opt, slot, f, face, mut shape_buf, mut shaped, dx1, base_y, line, px_size, col, clip)
+        let dx2 = dx1 + period
+        if dx2 < rx.to_f32() + rw_f {
+            draw_ttf_line_clipped(mut fb, fonts, mut cache_opt, slot, f, face, mut shape_buf, mut shaped, dx2, base_y, line, px_size, col, clip)
+        }
+        return
+    }
+
     let has_nl = txt.contains("\n")
     let tw = measure_str_with_face(f, face, mut shape_buf, txt, px_size)
 
@@ -694,16 +743,16 @@ priv fn paint_text_node(
     if fonts.select_face_slot(face_id) is .Some(slot) {
         if slot == 1u8 {
             if fonts.bold is .Some(ttf_f) && bold_face is .Some(sf) {
-                rasterize_text_ttf(mut fb, fonts, mut cache_opt, slot, ttf_f, sf, mut shape_buf, mut shaped, txt, rx, ry, rw, rh, px_size, style.align, col, clip)
+                rasterize_text_ttf(mut fb, fonts, mut cache_opt, slot, ttf_f, sf, mut shape_buf, mut shaped, txt, rx, ry, rw, rh, px_size, style.align, style.marquee, style.ticker_px, col, clip)
                 return
             }
         } else if slot == 2u8 {
             if fonts.mono is .Some(ttf_f) && mono_face is .Some(sf) {
-                rasterize_text_ttf(mut fb, fonts, mut cache_opt, slot, ttf_f, sf, mut shape_buf, mut shaped, txt, rx, ry, rw, rh, px_size, style.align, col, clip)
+                rasterize_text_ttf(mut fb, fonts, mut cache_opt, slot, ttf_f, sf, mut shape_buf, mut shaped, txt, rx, ry, rw, rh, px_size, style.align, style.marquee, style.ticker_px, col, clip)
                 return
             }
         } else if fonts.regular is .Some(ttf_f) && reg_face is .Some(sf) {
-            rasterize_text_ttf(mut fb, fonts, mut cache_opt, slot, ttf_f, sf, mut shape_buf, mut shaped, txt, rx, ry, rw, rh, px_size, style.align, col, clip)
+            rasterize_text_ttf(mut fb, fonts, mut cache_opt, slot, ttf_f, sf, mut shape_buf, mut shaped, txt, rx, ry, rw, rh, px_size, style.align, style.marquee, style.ticker_px, col, clip)
             return
         }
     }
@@ -711,6 +760,33 @@ priv fn paint_text_node(
     let scale = if style.scale == 0 { 1u32 } else { style.scale }
     let ascent = (FONT_ASCENT * scale).to_i32()
     let line_h = (FONT_LINE_HEIGHT * scale).to_i32()
+    if style.marquee {
+        let line = txt.replace("\n", " ").replace("\r", " ").trim()
+        if line.is_empty() { return }
+        let tw = measure_text(line, scale).to_i32()
+        let dy = ry + (if rh > ascent { (rh - ascent) / 2 } else { 0 })
+        if tw <= rw {
+            let dx = match style.align {
+                .Center => rx + (rw - tw) / 2,
+                .Right => rx + (rw - tw),
+                .Left => rx,
+            }
+            draw_dogica_clipped(mut fb, dx, dy, line, scale, style.bold, col, clip)
+            return
+        }
+        let gap_px = 40i32
+        let period = tw + gap_px
+        let raw_s = if style.ticker_px > 0 { style.ticker_px } else { 0i32 }
+        let pos = raw_s % period
+        let dx1 = rx - pos
+        draw_dogica_clipped(mut fb, dx1, dy, line, scale, style.bold, col, clip)
+        let dx2 = dx1 + period
+        if dx2 < rx + rw {
+            draw_dogica_clipped(mut fb, dx2, dy, line, scale, style.bold, col, clip)
+        }
+        return
+    }
+
     let has_nl = txt.contains("\n")
     let tw = measure_text(txt, scale).to_i32()
     if !has_nl && (tw <= rw || rh < line_h * 2) {

@@ -238,10 +238,48 @@ priv fn collapse_whitespace(s: str) -> str {
     }
 }
 
-/// Sanitizes LLM reply text for TTS playback: strips fenced code blocks, markdown links/URLs,
-/// formatting symbols (`*_#`>`), line bullets, and bracketed stage directions (`[silent]`, etc.),
-/// then collapses and trims whitespace. Guaranteed idempotent.
-pub fn sanitize_speech(text: str) -> str {
+priv fn is_speech_emoji(cp: u32) -> bool {
+    cp == 0xFE0Fu32
+        || cp == 0xFE0Eu32
+        || cp == 0x200Du32
+        || cp == 0x20E3u32
+        || (cp >= 0x1F300u32 && cp <= 0x1FAFFu32)
+        || (cp >= 0x2600u32 && cp <= 0x27BFu32)
+        || (cp >= 0x23E9u32 && cp <= 0x23FAu32)
+        || cp == 0x231Au32
+        || cp == 0x231Bu32
+        || cp == 0x2B50u32
+        || cp == 0x2B55u32
+}
+
+priv fn strip_emojis(s: str) -> (str, bool) {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let changed = false
+    let i: u64 = 0
+    while i < n {
+        let dec = std.text.decode_char(s, i)
+        let next_i = i + dec.len
+        if is_speech_emoji(dec.c) {
+            changed = true
+        } else {
+            for p in i..next_i {
+                out.push_byte(s.byte(p))
+            }
+        }
+        i = next_i
+    }
+    if !changed { return (s.clone(), false) }
+    let res = try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+    (res, true)
+}
+
+/// Sanitizes LLM reply text for on-screen ticker display: strips fenced code blocks,
+/// markdown links/URLs, formatting symbols (`*_#`>`), line bullets, and bracketed stage
+/// directions (`[silent]`, etc.), while preserving Unicode emojis for pixel-art rendering.
+pub fn sanitize_caption(text: str) -> str {
     let cur = text.clone()
     let max_iters = cur.len() + 2
     for iter in 0..max_iters {
@@ -250,6 +288,29 @@ pub fn sanitize_speech(text: str) -> str {
         let (s3, c3) = strip_inline_syntax(s2)
         let next = collapse_whitespace(s3)
         if !c1 && !c2 && !c3 && (iter > 0 || (!cur.contains("\n") && !cur.contains("\r"))) {
+            return next
+        }
+        if next == cur {
+            return next
+        }
+        cur = next
+    }
+    collapse_whitespace(cur)
+}
+
+/// Sanitizes LLM reply text for TTS playback: strips fenced code blocks, markdown links/URLs,
+/// formatting symbols (`*_#`>`), line bullets, bracketed stage directions (`[silent]`, etc.),
+/// and Unicode emojis, then collapses and trims whitespace. Guaranteed idempotent.
+pub fn sanitize_speech(text: str) -> str {
+    let cur = text.clone()
+    let max_iters = cur.len() + 2
+    for iter in 0..max_iters {
+        let (s1, c1) = strip_code_fences(cur)
+        let (s2, c2) = unwrap_md_links(s1)
+        let (s3, c3) = strip_inline_syntax(s2)
+        let (s4, c4) = strip_emojis(s3)
+        let next = collapse_whitespace(s4)
+        if !c1 && !c2 && !c3 && !c4 && (iter > 0 || (!cur.contains("\n") && !cur.contains("\r"))) {
             return next
         }
         if next == cur {

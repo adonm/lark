@@ -230,13 +230,13 @@ pub fn Router.audio_stop(r: Router, station_id: str) -> str needs { std.sys.Fs, 
     w.finish()
 }
 
-/// Renders a structured Braun / TE readout card screen on `station_id`'s online terminal.
+/// Renders a structured non-takeover Braun / TE lower-face card banner on `station_id`'s online terminal.
 pub fn Router.display_card(
     r: Router,
     station_id: str,
     card: lark_llm.DisplayCard,
     duration_s: f64 = 30.0,
-) -> str needs { std.sys.Clock } {
+) -> str needs { std.sys.Fs, std.sys.Clock } {
     let clamped = if duration_s.is_nan() || duration_s.is_infinite() {
         30.0
     } else if duration_s < 0.0 {
@@ -254,31 +254,29 @@ pub fn Router.display_card(
         }
         .None => .None,
     }
-    let screen = lark_edge.ScreenSpec.CustomCard {
-        params: lark_pixel.CustomCardParams {
-            title: title.clone(),
-            heading: card.heading.clone(),
-            body: match card.body { .Some(b) => b.clone(), .None => "" },
-            accent: parse_accent(card.accent),
-            progress: prog_opt,
-        },
+    let params = lark_pixel.CustomCardParams {
+        title: title.clone(),
+        heading: card.heading.clone(),
+        body: match card.body { .Some(b) => b.clone(), .None => "" },
+        accent: parse_accent(card.accent),
+        progress: prog_opt,
     }
-    show_custom_screen_inner(r, station_id, title, move screen, clamped)
+    show_custom_banner_inner(r, station_id, title, move params, clamped)
 }
 
-priv fn show_custom_screen_inner(
+priv fn show_custom_banner_inner(
     r: Router,
     station_id: str,
     title: str,
-    move screen: lark_edge.ScreenSpec,
+    move params: lark_pixel.CustomCardParams,
     duration_s: f64,
-) -> str needs { std.sys.Clock } {
+) -> str needs { std.sys.Fs, std.sys.Clock } {
     let .Some(tid) = r.terminal_for_station(station_id) else {
         return "{\"ok\":false,\"error\":\"terminal is offline\"}"
     }
     let now_ms = wall_now_ms()
     let effects: Vec<UiEffect> = []
-    let screen_slot: Option<lark_edge.ScreenSpec> = .Some(move screen)
+    let card_slot: Option<lark_pixel.CustomCardParams> = .Some(move params)
     Shared.with_mutex(r.state) { mut st =>
         if st.terminals.remove(tid) is .Some(t) {
             let active_turn = (t.mode is .Thinking { .. }) || (t.mode is .Speaking { active_turn: true, .. })
@@ -286,16 +284,17 @@ priv fn show_custom_screen_inner(
                 t.has_pending_custom = true
                 t.pending_custom_title = title.clone()
                 t.pending_custom_duration_s = duration_s
+                t.pending_card = std.mem.replace(mut card_slot, .None)
             } else {
                 transition_mode(mut t, TerminalMode.Custom { title: title.clone() }, "", mut effects)
+                t.active_card = std.mem.replace(mut card_slot, .None)
                 t.custom_expires_ms = if duration_s > 0.0 {
                     .Some(now_ms + round_f64_i64(duration_s * 1000.0))
                 } else {
                     .None
                 }
-            }
-            if move (std.mem.replace(mut screen_slot, .None)) is .Some(sc) {
-                effects.push(UiEffect.Render { terminal_id: tid.clone(), screen: move sc })
+                let env = build_ui_env(st, now_ms)
+                emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
             }
             st.terminals.insert(tid.clone(), move t)
             effects.push(UiEffect.Notify)
@@ -311,7 +310,7 @@ priv fn show_custom_screen_inner(
     w.finish()
 }
 
-/// Clears any active or pending custom display screen on `station_id`'s online terminal.
+/// Clears any active or pending custom display card on `station_id`'s online terminal.
 pub fn Router.display_clear(r: Router, station_id: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     let .Some(tid) = r.terminal_for_station(station_id) else {
         return "{\"ok\":false,\"cleared\":false,\"error\":\"terminal is offline\"}"
@@ -322,6 +321,7 @@ pub fn Router.display_clear(r: Router, station_id: str) -> str needs { std.sys.F
         let .Some(t) = st.terminals.remove(tid) else { return false }
         let had_pending = t.has_pending_custom
         t.has_pending_custom = false
+        t.pending_card = .None
         let did_clear = if t.mode is .Custom { .. } {
             transition_mode(mut t, TerminalMode.Idle, "", mut effects)
             let env = build_ui_env(st, now_ms)
@@ -602,11 +602,15 @@ pub fn Router.tick_clock_and_timers(
                     })
                 }
             }
-            // Expire timed CustomCard displays back to Idle clock face.
-            if (t.mode is .Custom { .. }) && t.custom_expires_ms is .Some(exp) && now_ms >= exp {
-                transition_mode(mut t, TerminalMode.Idle, "custom_expired", mut effects)
-                emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
-                effects.push(UiEffect.Notify)
+            // Expire timed non-takeover card banners back to Idle clock face, or tick clock above active banner.
+            if t.mode is .Custom { .. } {
+                if t.custom_expires_ms is .Some(exp) && now_ms >= exp {
+                    transition_mode(mut t, TerminalMode.Idle, "custom_expired", mut effects)
+                    emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+                    effects.push(UiEffect.Notify)
+                } else if cur_min != t.last_clock_min {
+                    emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+                }
                 st.terminals.insert(tid.clone(), move t)
                 continue
             }
