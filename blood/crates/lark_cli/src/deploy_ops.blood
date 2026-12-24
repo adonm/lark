@@ -388,5 +388,5 @@ pub fn run_host_deploy(
         fail CliError.Io { msg: "lark.service did not become ready at $health_url within 20s" }
     }
 
-    "Default voices: Juniper (juniper); Sterling (sterling) for storytelling.\nSpeech runs locally via Hex STT (parakeet_unified_en) and Gradium Phonon TTS (ptts-openai-server).\nlark.service runs the native Blood host (larkd: stations, terminals, speech, weather, Delta Chat, LLM, HTTP/SSE).\nConfigure firmware/sdkconfig.local as shown in README.md. The Lark token is in $env_file.\n"
+    "Default voice: Edwin (edwin); configurable household-wide via CLI (`lark voice <id>`) or /remote.\nSpeech runs locally via Hex STT (parakeet_unified_en) and Gradium Phonon TTS (ptts-openai-server).\nlark.service runs the native Blood host (larkd: stations, terminals, speech, weather, Delta Chat, LLM, HTTP/SSE).\nConfigure firmware/sdkconfig.local as shown in README.md. The Lark token is in $env_file.\n"
 }

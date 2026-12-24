@@ -544,19 +544,25 @@ test "PBT: synth_chime, synth_tune, and synth_metronome stay bounded and trap-fr
 
 // ---- 6. Voice catalog -------------------------------------------------------
 
-test "voice catalog contains all 10 Phonon voices and lookup matches" {
-    assert DEFAULT_VOICE == "juniper"
+test "voice catalog contains curated Phonon voices with Edwin default and lookup matches" {
+    assert DEFAULT_VOICE == "edwin"
     assert STORY_VOICE == "sterling"
 
     let catalog = voice_catalog()
-    assert catalog.len() == 10
+    assert catalog.len() == 16
     let expected_ids: Vec<str> = [
-        "juniper",
-        "sterling",
+        "edwin",
+        "maeve",
+        "bryony",
+        "tilly",
         "imogen",
-        "zoey",
         "pippa",
         "toby",
+        "hugh",
+        "reuben",
+        "juniper",
+        "sterling",
+        "zoey",
         "marlowe",
         "hadley",
         "miles",

@@ -591,17 +591,18 @@ test "all 7 native tools execute with validation, household memory, web, and cal
 
             assert (try execute_tool("state", "{\"bogus\":1}", ctx, mut db, mut auth, deep, web_cache, gate, .None)).is_err()
 
-            // patch.station + patch.household + terminal + timer
+            // patch.station + patch.household + terminal + timer (voice is CLI/remote-only, not LLM-patchable)
             let r_st = execute_tool(
                 "patch",
-                "{\"station\":{\"name\":\"Main Kitchen\",\"voice\":\"zoey\"},\"household\":{\"weather_location\":\"Fremantle\"},\"terminal\":{\"volume\":70},\"timer\":{\"op\":\"set\",\"in_seconds\":60,\"label\":\"Tea\"}}",
+                "{\"station\":{\"name\":\"Main Kitchen\"},\"household\":{\"weather_location\":\"Fremantle\"},\"terminal\":{\"volume\":70},\"timer\":{\"op\":\"set\",\"in_seconds\":60,\"label\":\"Tea\"}}",
                 ctx, mut db, mut auth, deep, web_cache, gate, .None,
             )?
             assert r_st.json.contains("\"name\":\"Main Kitchen\"")
             assert r_st.json.contains("\"weather_location\":\"Fremantle\"")
             assert r_st.json.contains("\"volume\":70")
             assert r_st.json.contains("\"label\":\"Tea\"")
-            assert (try execute_tool("patch", "{\"station\":{\"voice\":\"nonexistent-voice\"}}", ctx, mut db, mut auth, deep, web_cache, gate, .None)).is_err()
+            assert (try execute_tool("patch", "{\"station\":{\"voice\":\"edwin\"}}", ctx, mut db, mut auth, deep, web_cache, gate, .None)).is_err()
+            assert (try execute_tool("patch", "{\"household\":{\"voice\":\"edwin\"}}", ctx, mut db, mut auth, deep, web_cache, gate, .None)).is_err()
 
             // 3. web: strict input validation & SSRF guard (live loopback fetch/wiki/search tested below)
             assert is_readonly_tool("lark_web")

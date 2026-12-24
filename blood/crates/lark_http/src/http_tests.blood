@@ -148,7 +148,7 @@ priv fn run_admin_and_remote_checks(port: u16, remote_tok: str) -> Option<str>
         let hh_resp = do_http(.Get, "${base}/api/household", hdr_bearer, .None)?
         if hh_resp.status != 200u16 { return .Some("GET /api/household failed") }
         let hh_j = parse_json_body(hh_resp)?
-        if hh_j.get_view("voice")?.as_str() != .Some("juniper") { return .Some("household voice != juniper") }
+        if hh_j.get_view("voice")?.as_str() != .Some("edwin") { return .Some("household voice != edwin") }
 
         let create_st = do_http(.Post, "${base}/api/stations", hdr_json, .Some("{\"name\":\"Bedroom\",\"owner_name\":\"Lee\"}"))?
         if create_st.status != 201u16 { return .Some("POST /api/stations failed: ${create_st.status}") }

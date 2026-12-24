@@ -1431,13 +1431,20 @@ pub fn Router.set_volume(r: Router, terminal_id: str, level: i64) needs { std.sy
     let _ = r.notifier.notify()
 }
 
-/// Updates the shared household default TTS voice (validating against `lark_dsp.voice_by_id`).
-pub fn Router.set_household_voice(r: Router, voice_id: str) needs { std.sys.Fs } fails { CoreError } {
+/// Updates the shared household default TTS voice (validating against `lark_dsp.voice_by_id`)
+/// and clears any legacy per-station overrides so the whole household speaks consistently.
+pub fn Router.set_household_voice(r: Router, voice_id: str) needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
     if lark_dsp.voice_by_id(voice_id).is_none() {
         fail CoreError.BadRequest { msg: "Unknown voice" }
     }
     Shared.with_mutex(r.state) { mut st =>
         if (try st.db.patch_household_settings(lark_db.HouseholdPatch { voice: .Some(voice_id.clone()) })) is .Err(_) { () }
+        let stations = (try st.db.list_stations()).ok() ?? []
+        for s in stations {
+            if !s.voice.trim().is_empty() {
+                if (try st.db.patch_station(s.id, lark_db.StationPatch { voice: .Some("") })) is .Err(_) { () }
+            }
+        }
     }
     let _ = r.notifier.notify()
 }

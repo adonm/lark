@@ -47,8 +47,7 @@ Speech runs completely locally on the host:
   installed via `curl -fsSL https://anoma.ly/hex/install-linux.sh | sh` (or set
   `LARK_HEX_BIN`).
 - **TTS:** Gradium Phonon (`ptts-openai-server`, default `phonon-31m-en` Q8 on
-  CPU, default household voice `juniper`, 10 curated voices with optional
-  per-station override), installed into `~/.local/share/lark/bin/ptts-openai-server`
+  CPU, default household voice `edwin` (configurable household-wide via CLI or `/remote`), 16 curated voices), installed into `~/.local/share/lark/bin/ptts-openai-server`
   (or set `LARK_PHONON_BIN` / `LARK_PHONON_URL`).
 
 Optional overrides: `LARK_HEX_BIN`, `LARK_STT_MODEL` (`parakeet_unified_en`),

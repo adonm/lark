@@ -25,7 +25,7 @@ pub struct HealthInfo {
 /// Household-wide configuration & live weather summary returned by `/api/household`.
 @derive(Eq, Show)
 pub struct HouseholdInfo {
-    pub voice: str = "juniper",
+    pub voice: str = "edwin",
     pub weather_location: str = "",
     pub weather_lat: str = "",
     pub weather_lon: str = "",
@@ -358,7 +358,7 @@ priv fn parse_household(bytes: [u8]) -> HouseholdInfo {
         }
     }
     HouseholdInfo {
-        voice: cursor_field_str(root, "voice", "juniper"),
+        voice: cursor_field_str(root, "voice", "edwin"),
         weather_location: cursor_field_str(root, "weather_location", ""),
         weather_lat: cursor_field_str(root, "weather_lat", ""),
         weather_lon: cursor_field_str(root, "weather_lon", ""),

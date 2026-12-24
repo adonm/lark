@@ -4,8 +4,8 @@ namespace lark_llm
 // ---- Tool 2: patch (mutating) -----------------------------------------------
 
 priv const PATCH_KEYS: [str; 6] = ["station_id", "station", "household", "memory", "timer", "terminal"]
-priv const PATCH_STATION_KEYS: [str; 4] = ["name", "owner_name", "voice", "auto_listen"]
-priv const PATCH_HOUSEHOLD_KEYS: [str; 2] = ["voice", "weather_location"]
+priv const PATCH_STATION_KEYS: [str; 3] = ["name", "owner_name", "auto_listen"]
+priv const PATCH_HOUSEHOLD_KEYS: [str; 1] = ["weather_location"]
 priv const PATCH_MEM_KEYS: [str; 5] = ["op", "scope", "key", "value", "expected_version"]
 priv const PATCH_MEM_OPS: [str; 4] = ["set", "append", "remove", "delete"]
 priv const PATCH_TIMER_KEYS: [str; 11] = [
@@ -96,18 +96,11 @@ priv fn run_patch_tool(
             .Some(s) => .Some(s.trim()),
             .None => .None,
         }
-        let voice_opt = opt_str_field(st_obj, "voice", "patch.station", 0u64, 64u64)?
-        if voice_opt is .Some(vid) {
-            if !vid.is_empty() && lark_dsp.voice_by_id(vid).is_none() {
-                fail LlmError.ToolInput { msg: "station.voice \"${vid}\" is not a valid voice" }
-            }
-        }
         let auto_opt = opt_bool_field(st_obj, "auto_listen", "patch.station")?
 
         let db_patch = lark_db.StationPatch {
             name: final_name.clone(),
             owner_name: owner_opt.clone(),
-            voice: voice_opt.clone(),
             auto_listen: auto_opt,
         }
         let saved_opt = match (try db.patch_station(station_id, db_patch)) {
@@ -125,15 +118,8 @@ priv fn run_patch_tool(
     if obj.get_view("household") is .Some(hv) {
         let hh_obj = expect_json_object(hv.encode(), "patch.household")?
         check_only_keys(hh_obj, PATCH_HOUSEHOLD_KEYS, "patch.household")?
-        let voice_opt = opt_str_field(hh_obj, "voice", "patch.household", 0u64, 64u64)?
-        if voice_opt is .Some(vid) {
-            if lark_dsp.voice_by_id(vid).is_none() {
-                fail LlmError.ToolInput { msg: "household.voice \"${vid}\" is not a valid voice" }
-            }
-        }
         let wx_loc = opt_str_field(hh_obj, "weather_location", "patch.household", 0u64, 80u64)?
         let saved = match (try db.patch_household_settings(lark_db.HouseholdPatch {
-            voice: voice_opt,
             weather_location: wx_loc,
         })) {
             .Ok(v) => v,
