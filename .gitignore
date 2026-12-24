@@ -8,3 +8,5 @@ __pycache__/
 blood/.blood/
 blood/bin/
 blood/target/
+firmware/blood_fw/.blood/
+firmware/main/blood_gen/

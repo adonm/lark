@@ -1,0 +1,341 @@
+/// Native Xtensa LX7 (ESP32-S3) VoCat firmware core written in pure Blood.
+///
+/// Compiled via `blood-esp build lark_fw --emit staticlib --target xtensa-esp32s3`
+/// directly into `elf32-xtensa-le` machine code and linked into ESP-IDF 5.5.
+/// Zero heap allocations in every hot-path frame/audio entry point.
+namespace lark_fw
+
+pub const FW_VERSION_MAJOR: u32 = 0u32
+pub const FW_VERSION_MINOR: u32 = 31u32
+pub const FW_VERSION_PATCH: u32 = 0u32
+
+pub const FRAME_WIDTH: u64 = 360u64
+pub const FRAME_HEIGHT: u64 = 360u64
+pub const ANIM_VU_BARS: u64 = 12u64
+pub const ANIM_VU_GAP_PX: u32 = 3u32
+pub const ANIM_TICKER_MAX_STRIP_W: u16 = 4096u16
+pub const ANIM_TICKER_MAX_H: u16 = 36u16
+pub const ANIM_TICKER_MAX_PIXELS: u32 = 131072u32
+
+/// Bidirectional ESP-IDF Hardware Abstraction Layer imported from C (`firmware/main/main.c`).
+pub extern service EspHal {
+    fn uptime_us() -> i64 = "lark_esp_hal_uptime_us"
+    fn log_boot(major: u32, minor: u32, patch: u32, uptime_ms: u32) -> () = "lark_esp_hal_log_boot"
+}
+
+priv fn packed_version() -> u32 {
+    (FW_VERSION_MAJOR << 16u32) | (FW_VERSION_MINOR << 8u32) | FW_VERSION_PATCH
+}
+
+/// Returns the packed native Blood firmware ABI version (`0x00_MM_mm_pp`).
+@export("lark_fw_blood_version")
+pub fn lark_fw_blood_version() -> u32 {
+    packed_version()
+}
+
+/// Emits the startup telemetry log via `EspHal` (proving Blood -> ESP-IDF FFI on boot).
+@export("lark_fw_boot_banner")
+pub fn lark_fw_boot_banner() -> u32 needs { EspHal } {
+    let us = EspHal.uptime_us()
+    let ms: u32 = if us > 0i64 { (us / 1000i64).to_u32() } else { 0u32 }
+    EspHal.log_boot(FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH, ms)
+    packed_version()
+}
+
+/// Swaps RGB565 host word to big-endian LCD framebuffer byte order (little-endian Xtensa u16).
+@inline
+priv fn rgb565_to_fb(c: u16) -> u16 {
+    ((c & 0x00ffu16) << 8u16) | (c >> 8u16)
+}
+
+/// Exact integer square root for 32-bit unsigned values (zero float, zero heap).
+priv fn isqrt32(x_in: u32) -> u32 {
+    let x = x_in
+    let res: u32 = 0u32
+    let bit: u32 = 1u32 << 30u32
+    while bit > x {
+        bit = bit >> 2u32
+    }
+    while bit != 0u32 {
+        if x >= res + bit {
+            x -= res + bit
+            res = (res >> 1u32) + bit
+        } else {
+            res = res >> 1u32
+        }
+        bit = bit >> 2u32
+    }
+    res
+}
+
+/// Computes the horizontal scroll offset (in pixels) for the 60 FPS hardware ticker strip.
+@export("lark_fw_anim_ticker_scroll_px")
+pub fn lark_fw_anim_ticker_scroll_px(
+    elapsed_ms: u64,
+    strip_w: u16,
+    view_w: u16,
+    speed_px_s: u16,
+    hold_ms: u16,
+    gap_px: u16,
+) -> u16 {
+    if strip_w <= view_w || speed_px_s == 0u16 {
+        return 0u16
+    }
+    let hold = hold_ms.to_u64()
+    if elapsed_ms <= hold {
+        return 0u16
+    }
+    let period = strip_w.to_u64() + gap_px.to_u64()
+    if period == 0u64 {
+        return 0u16
+    }
+    let dist = ((elapsed_ms - hold) * speed_px_s.to_u64()) / 1000u64
+    (dist % period).to_u16()
+}
+
+/// Composites one 60 FPS scrolled ticker frame directly into the 360x360 RGB565 framebuffer.
+@export("lark_fw_anim_ticker_render")
+pub fn lark_fw_anim_ticker_render(
+    mut fb: [u16],
+    strip_px: [u16],
+    x: u16,
+    y: u16,
+    view_w: u16,
+    h: u16,
+    strip_w: u16,
+    gap_px: u16,
+    bg_rgb565: u16,
+    scroll_px: u16,
+) -> bool {
+    if view_w == 0u16 || h == 0u16 || strip_w == 0u16 {
+        return false
+    }
+    let x64 = x.to_u64()
+    let y64 = y.to_u64()
+    let vw = view_w.to_u64()
+    let h64 = h.to_u64()
+    let sw = strip_w.to_u64()
+    if x64 + vw > FRAME_WIDTH || y64 + h64 > FRAME_HEIGHT {
+        return false
+    }
+    if strip_w > ANIM_TICKER_MAX_STRIP_W || h > ANIM_TICKER_MAX_H {
+        return false
+    }
+    let strip_pixels = sw * h64
+    if strip_pixels > ANIM_TICKER_MAX_PIXELS.to_u64() || strip_px.len() < strip_pixels {
+        return false
+    }
+    if fb.len() < FRAME_WIDTH * FRAME_HEIGHT {
+        return false
+    }
+    let bg_px = rgb565_to_fb(bg_rgb565)
+
+    if sw <= vw {
+        let pad_l = (vw - sw) / 2u64
+        let pad_r = vw - pad_l - sw
+        for row in 0u64..h64 {
+            let dst_row = (y64 + row) * FRAME_WIDTH + x64
+            let src_row = row * sw
+            for i in 0u64..pad_l {
+                fb[dst_row + i] = bg_px
+            }
+            for i in 0u64..sw {
+                fb[dst_row + pad_l + i] = strip_px[src_row + i]
+            }
+            for i in 0u64..pad_r {
+                fb[dst_row + pad_l + sw + i] = bg_px
+            }
+        }
+        return true
+    }
+
+    let period = sw + gap_px.to_u64()
+    let pos = if period > 0u64 { scroll_px.to_u64() % period } else { 0u64 }
+    for row in 0u64..h64 {
+        let dst_row = (y64 + row) * FRAME_WIDTH + x64
+        let src_row = row * sw
+        let drawn: u64 = 0u64
+        let cur = pos
+        while drawn < vw {
+            let rem = vw - drawn
+            if cur < sw {
+                let avail = sw - cur
+                let n = if rem < avail { rem } else { avail }
+                for i in 0u64..n {
+                    fb[dst_row + drawn + i] = strip_px[src_row + cur + i]
+                }
+                drawn += n
+                cur += n
+            } else {
+                let avail = period - cur
+                let n = if rem < avail { rem } else { avail }
+                for i in 0u64..n {
+                    fb[dst_row + drawn + i] = bg_px
+                }
+                drawn += n
+                cur += n
+            }
+            if cur >= period {
+                cur -= period
+            }
+        }
+    }
+    true
+}
+
+/// Perceptual 12-bar audio-synced VU sparkline estimator from mono s16le PCM frames (zero heap, zero float).
+@export("lark_fw_anim_vu_update")
+pub fn lark_fw_anim_vu_update(pcm: [i16], mut smoothed: [u8]) {
+    if smoothed.len() < ANIM_VU_BARS {
+        return
+    }
+    let samples = pcm.len()
+    if samples == 0u64 {
+        for i in 0u64..ANIM_VU_BARS {
+            let v = smoothed[i]
+            smoothed[i] = if v > 8u8 { v - 8u8 } else { 0u8 }
+        }
+        return
+    }
+    let curve: [u32; 12] = [66u32, 76u32, 84u32, 92u32, 97u32, 100u32, 100u32, 97u32, 92u32, 84u32, 76u32, 66u32]
+    let total_abs: u64 = 0u64
+    for i in 0u64..samples {
+        let s = pcm[i].to_i32()
+        let a: u32 = if s < 0i32 { (0i32 - s).to_u32() } else { s.to_u32() }
+        total_abs += a.to_u64()
+    }
+    let global_avg = (total_abs / samples).to_u32()
+    for b in 0u64..ANIM_VU_BARS {
+        let s0 = (b * samples) / ANIM_VU_BARS
+        let s1_raw = ((b + 1u64) * samples) / ANIM_VU_BARS
+        let s1 = if s1_raw <= s0 {
+            if s0 + 1u64 <= samples { s0 + 1u64 } else { samples }
+        } else {
+            s1_raw
+        }
+        let sub_abs: u64 = 0u64
+        for i in s0..s1 {
+            let s = pcm[i].to_i32()
+            let a: u32 = if s < 0i32 { (0i32 - s).to_u32() } else { s.to_u32() }
+            sub_abs += a.to_u64()
+        }
+        let span_n = if s1 > s0 { s1 - s0 } else { 1u64 }
+        let sub_avg = (sub_abs / span_n).to_u32()
+        let blend = (sub_avg * 3u32 + global_avg * 2u32) / 5u32
+        let norm = if blend > 120u32 { blend - 120u32 } else { 0u32 }
+        let target_raw = (isqrt32(norm * 16u32) * curve[b]) / 345u32
+        let target = if target_raw > 100u32 { 100u32 } else { target_raw }
+        let prev = smoothed[b].to_u32()
+        let next = if target >= prev {
+            (prev + target * 2u32 + 1u32) / 3u32
+        } else {
+            (prev * 2u32 + target) / 3u32
+        }
+        smoothed[b] = next.to_u8()
+    }
+}
+
+/// Renders the 60 FPS 12-bar audio-synced VU sparkline directly into the 360x360 RGB565 framebuffer.
+@export("lark_fw_anim_vu_render")
+pub fn lark_fw_anim_vu_render(
+    mut fb: [u16],
+    bars: [u8],
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    mode: u8,
+    bg_rgb565: u16,
+    dim_rgb565: u16,
+    active_rgb565: u16,
+    peak_rgb565: u16,
+) -> bool {
+    if mode == 0u8 || mode > 2u8 || bars.len() < ANIM_VU_BARS {
+        return false
+    }
+    let min_w = (ANIM_VU_BARS.to_u32() * 2u32) + ((ANIM_VU_BARS.to_u32() - 1u32) * ANIM_VU_GAP_PX)
+    if w.to_u32() < min_w || h < 4u16 {
+        return false
+    }
+    let x64 = x.to_u64()
+    let y64 = y.to_u64()
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    if x64 + w64 > FRAME_WIDTH || y64 + h64 > FRAME_HEIGHT || fb.len() < FRAME_WIDTH * FRAME_HEIGHT {
+        return false
+    }
+    let bg_px = rgb565_to_fb(bg_rgb565)
+    let dim_px = rgb565_to_fb(dim_rgb565)
+    let act_px = rgb565_to_fb(active_rgb565)
+    let peak_px = rgb565_to_fb(peak_rgb565)
+
+    for row in 0u64..h64 {
+        let dst_row = (y64 + row) * FRAME_WIDTH + x64
+        for col in 0u64..w64 {
+            fb[dst_row + col] = bg_px
+        }
+    }
+
+    let total_gap = (ANIM_VU_BARS.to_u32() - 1u32) * ANIM_VU_GAP_PX
+    let avail = w.to_u32() - total_gap
+    let min_bar: u32 = if h >= 18u16 { 3u32 } else { 2u32 }
+    let span: u32 = if h.to_u32() > min_bar { h.to_u32() - min_bar } else { 0u32 }
+
+    for i in 0u64..ANIM_VU_BARS {
+        let lvl_raw = bars[i]
+        let lvl = if lvl_raw > 100u8 { 100u32 } else { lvl_raw.to_u32() }
+        let iu = i.to_u32()
+        let x0 = x.to_u32() + (iu * avail) / ANIM_VU_BARS.to_u32() + iu * ANIM_VU_GAP_PX
+        let x1_raw = x.to_u32() + ((iu + 1u32) * avail) / ANIM_VU_BARS.to_u32() + iu * ANIM_VU_GAP_PX
+        let x1 = if x1_raw <= x0 { x0 + 1u32 } else { x1_raw }
+        let bh_raw = min_bar + (lvl * span + 50u32) / 100u32
+        let bh = if bh_raw > h.to_u32() { h.to_u32() } else { bh_raw }
+        let y0 = y.to_u32() + h.to_u32() - bh
+        let y_end = y.to_u32() + h.to_u32()
+        let px = if lvl >= 86u32 { peak_px } else if lvl >= 10u32 { act_px } else { dim_px }
+        for yy in y0..y_end {
+            let row_base = yy.to_u64() * FRAME_WIDTH
+            for xx in x0..x1 {
+                fb[row_base + xx.to_u64()] = px
+            }
+        }
+    }
+    true
+}
+
+// ---- Native host unit tests (verified before Xtensa cross-compile) ----------
+
+test "lark_fw: ticker scroll, RGB565 compositor, perceptual VU DSP, and VU bar rendering" {
+    assert lark_fw_blood_version() == 0x0000_1f00u32
+    assert lark_fw_anim_ticker_scroll_px(100u64, 1000u16, 240u16, 200u16, 200u16, 48u16) == 0u16
+    assert lark_fw_anim_ticker_scroll_px(1200u64, 1000u16, 240u16, 200u16, 200u16, 48u16) == 200u16
+    assert lark_fw_anim_ticker_scroll_px(1200u64, 200u16, 240u16, 200u16, 200u16, 48u16) == 0u16
+
+    // Perceptual VU update on silence decays smoothly; loud speech ramps smoothly into 0..100.
+    let quiet: Vec<i16> = Vec.filled(120u64, 0i16)
+    let loud: Vec<i16> = Vec.filled(120u64, 6000i16)
+    let bars: Vec<u8> = Vec.filled(12u64, 0u8)
+    lark_fw_anim_vu_update(loud.view_of(), mut bars.items.slice_mut(0u64, 12u64))
+    assert bars[5u64] > 40u8 && bars[5u64] <= 100u8
+    let peak = bars[5u64]
+    lark_fw_anim_vu_update(quiet.view_of(), mut bars.items.slice_mut(0u64, 12u64))
+    assert bars[5u64] < peak
+
+    // Ticker & VU framebuffer compositing into 360x360 RGB565.
+    let fb: Vec<u16> = Vec.filled(FRAME_WIDTH * FRAME_HEIGHT, 0u16)
+    let strip: Vec<u16> = Vec.filled(300u64 * 20u64, 0x1234u16)
+    let ok_t = lark_fw_anim_ticker_render(
+        mut fb.items.slice_mut(0u64, FRAME_WIDTH * FRAME_HEIGHT),
+        strip.view_of(),
+        60u16, 250u16, 240u16, 20u16, 300u16, 48u16, 0x0000u16, 10u16,
+    )
+    assert ok_t
+    assert fb[250u64 * FRAME_WIDTH + 60u64] == 0x1234u16
+
+    let ok_v = lark_fw_anim_vu_render(
+        mut fb.items.slice_mut(0u64, FRAME_WIDTH * FRAME_HEIGHT),
+        bars.view_of(),
+        100u16, 200u16, 120u16, 24u16, 2u8, 0x0000u16, 0x1111u16, 0x2222u16, 0x3333u16,
+    )
+    assert ok_v
+}

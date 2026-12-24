@@ -13,7 +13,24 @@
 #include "nvs_flash.h"
 #include "sdkconfig.h"
 
+#ifdef LARK_BLOOD_FW
+#include "lark_fw_blood.h"
+#endif
+
 static const char *TAG = "lark";
+
+#ifdef LARK_BLOOD_FW
+int64_t lark_esp_hal_uptime_us(void)
+{
+    return esp_timer_get_time();
+}
+
+void lark_esp_hal_log_boot(uint32_t major, uint32_t minor, uint32_t patch, uint32_t uptime_ms)
+{
+    ESP_LOGI(TAG, "Native Blood runtime v%u.%u.%u online on Xtensa LX7 (boot %u ms)",
+             (unsigned)major, (unsigned)minor, (unsigned)patch, (unsigned)uptime_ms);
+}
+#endif
 
 static void on_wifi(bool online)
 {
@@ -40,6 +57,9 @@ void app_main(void)
     if (pm_err != ESP_OK) ESP_LOGW(TAG, "PM configure: %s", esp_err_to_name(pm_err));
 #endif
     ESP_ERROR_CHECK(wifi_init_identity());
+#ifdef LARK_BLOOD_FW
+    (void)lark_fw_boot_banner();
+#endif
     ESP_ERROR_CHECK(media_init(audio_init() == ESP_OK));
     ESP_ERROR_CHECK(display_init());
     if (power_start() != ESP_OK) ESP_LOGW(TAG, "Battery monitor unavailable");

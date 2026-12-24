@@ -85,8 +85,13 @@ commit it or share the resulting binaries.
 ```
 
 Builds run the ESP-IDF 5.5 container through Podman or Docker, keep `ccache` in
-`~/.cache/lark-ccache`, and write `firmware/build/lark.bin`. An unchanged build
-prints `up to date`; `--force` rebuilds.
+`~/.cache/lark-ccache`, and write `firmware/build/lark.bin`. When the
+experimental `xtensa-esp32s3` Blood compiler (`blood-esp`) and `esp-clang` are
+present on the host, `./scripts/build.sh` automatically compiles
+`firmware/blood_fw` (`./scripts/build-fw-blood.sh`) to a native Xtensa LX7
+staticlib (`LARK_BLOOD_FW=1`) for the 60 FPS ticker compositor, 100 Hz audio VU
+DSP, and ESP-IDF HAL bridge; otherwise it builds the C fallback cleanly. An
+unchanged build prints `up to date`; `--force` rebuilds.
 
 The board sets its DHCP hostname to its terminal id (`vocat-…`). Check your
 router's lease table for the address.

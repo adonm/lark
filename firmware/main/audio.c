@@ -1,6 +1,12 @@
 #include "audio.h"
 #include "audio_logic.h"
 #include "anim_logic.h"
+#ifdef LARK_BLOOD_FW
+#include "lark_fw_blood.h"
+#define lark_vu_update(pcm, samples, smoothed) lark_fw_anim_vu_update((pcm), (samples), (smoothed), ANIM_VU_BARS)
+#else
+#define lark_vu_update(pcm, samples, smoothed) anim_vu_update_from_pcm((pcm), (samples), (smoothed))
+#endif
 #include "board.h"
 
 #include <math.h>
@@ -267,7 +273,7 @@ esp_err_t audio_record_stream(int16_t *chunk_buf, bool (*stop_requested)(void), 
         } else {
             ESP_RETURN_ON_ERROR(esp_codec_dev_read(mic, dst, FRAMES * sizeof(*dst)), TAG, "Read mic");
         }
-        anim_vu_update_from_pcm(dst, FRAMES, mic_vu_smooth);
+        lark_vu_update(dst, FRAMES, mic_vu_smooth);
         vu_publish(mic_vu_bars, &mic_vu_ts_us, mic_vu_smooth);
         pending += FRAMES;
         samples += FRAMES;
@@ -317,7 +323,7 @@ esp_err_t audio_stream_write(const int16_t *pcm, size_t num_samples)
         size_t count = num_samples - pos < FRAMES ? num_samples - pos : FRAMES;
         if (played_samples >= FADE && chime_pos >= CHIME_FRAMES) {
             last_sample = pcm[pos + count - 1];
-            anim_vu_update_from_pcm(pcm + pos, count, spk_vu_smooth);
+            lark_vu_update(pcm + pos, count, spk_vu_smooth);
             vu_publish(spk_vu_bars, &spk_vu_ts_us, spk_vu_smooth);
             ESP_RETURN_ON_ERROR(write_speaker(pcm + pos, count), TAG, "Write speech PCM");
             pos += count;
@@ -329,7 +335,7 @@ esp_err_t audio_stream_write(const int16_t *pcm, size_t num_samples)
             int16_t overlay = chime ? tone_sample(AUDIO_HAPPY_TONE, chime_pos++) : 0;
             last_sample = mono[i] = audio_mix_sample(pcm[pos], played_samples, chime, overlay);
         }
-        anim_vu_update_from_pcm(mono, count, spk_vu_smooth);
+        lark_vu_update(mono, count, spk_vu_smooth);
         vu_publish(spk_vu_bars, &spk_vu_ts_us, spk_vu_smooth);
         ESP_RETURN_ON_ERROR(write_speaker(mono, count), TAG, "Write speech PCM");
     }

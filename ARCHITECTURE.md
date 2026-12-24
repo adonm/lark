@@ -12,7 +12,7 @@ wire protocol **v2**.
 
 ## Process and code map
 
-**`lark.service` (`larkd`) — unified native Blood host (7-crate capability-fenced workspace, `toolchain: "0.0.21"`).**
+**`lark.service` (`larkd`) — unified native Blood host (7-crate capability-fenced workspace, `toolchain: "0.0.22"`).**
 - **Pure compute & storage crates (`blood/crates/lark_{proto,dsp,pixel,onnx,db}`):**
   Zero-cap wire protocol v2 codec (`lark_proto`), audio DSP/resampling/voices
   (`lark_dsp`), pure-Blood WOFF2/TTF + `NotoEmoji-Regular.ttf` monochrome emoji
@@ -37,14 +37,15 @@ wire protocol **v2**.
   `adonm/blood-qr` terminal QR pairing, `pkg/xml` SVG validation, native
   `setup` / `deploy` / `auth login`, and `check-repo` hygiene/doc-sync/dep-parity.
 
-**Firmware (`firmware/`).** ESP-IDF 5.5 C (`v0.30.0`) for ESP-VoCat v1.2
-(360 × 360 round ST77916 display, CST816S touch, BQ27220 battery gauge, status
-LED, and buttons). Captures 16 kHz mono PCM (ES7210 mic gain +30 dB) into an
-ordered PSRAM SPSC ring drained FIFO over TCP, plays 16 kHz mono PCM, renders
-RGB565-BE RAW/LZ4 dirty rects + local 60 FPS ticker & audio-synced VU overlays
-(`MSG_TICKER`, `MSG_VU`), draws a local fallback face when offline, reports
-telemetry and sensors, and accepts pushed HTTP OTA with 45 s rollback
-confirmation.
+**Firmware (`firmware/`).** ESP-IDF 5.5 + native Xtensa LX7 Blood (`v0.31.0`)
+for ESP-VoCat v1.2 (360 × 360 round ST77916 display, CST816S touch, BQ27220
+battery gauge, status LED, and buttons). Captures 16 kHz mono PCM (ES7210 mic
+gain +30 dB) into an ordered PSRAM SPSC ring drained FIFO over TCP, plays 16 kHz
+mono PCM, renders RGB565-BE RAW/LZ4 dirty rects + local 60 FPS ticker &
+audio-synced VU overlays (`MSG_TICKER`, `MSG_VU`) powered by the native
+`xtensa-esp32s3` Blood staticlib (`firmware/blood_fw/`, `LARK_BLOOD_FW=1`),
+draws a local fallback face when offline, reports telemetry and sensors, and
+accepts pushed HTTP OTA with 45 s rollback confirmation.
 
 | Path | Contents |
 | --- | --- |
@@ -55,6 +56,7 @@ confirmation.
 | `blood/crates/lark_db/` | Storage-only (`[.Clock, .Fs, .Stdio]`) pure-Blood `pkg/bsqlite` WAL household database v2 (`stations`, `terminals`, `terminal_prefs`, `sessions`, `messages`, versioned `memory`, `timers`, `meta`). |
 | `blood/crates/lark_server/` | Zero-FFI `larkd` server binary (`entry: "lark_daemon.main"`) organized by subsystem namespaces: `src/edge/` (TCP `:8766`, Hex STT, Phonon TTS, fonts, hardware ticker/VU overlays, debug audio ring), `src/llm/` (SSE LLM client, `AuthStore`, `lark_web`, 7 native tools), `src/core/` (router, `pkg/metrics`, fast-paths, weather, timers, board UI FSM, Delta Chat, OpenTunnel), `src/http/` (`BoundServer` `:8765`, `pkg/ratelimit`, pure-Blood `/remote` UI, SSE, OTA), and `src/daemon/` (config, logging, structured lifecycle). |
 | `blood/crates/lark_cli/` | `lark` operator CLI (`adonm/blood-qr` terminal QR pairing), interactive `pkg/tui` dashboard (isolates `allow_ffi: true`), native `setup` / `deploy` / `auth login`, `pkg/xml` SVG checker, and `check-repo` policy/hygiene/doc-sync/dep-parity verifier. |
+| `firmware/blood_fw/` | Native Xtensa LX7 Blood firmware crate (`--target xtensa-esp32s3 --emit staticlib`, built via `./scripts/build-fw-blood.sh`): 60 FPS ticker scroll/RGB565 compositor, 100 Hz 12-bar perceptual audio VU DSP/renderer, and bidirectional ESP-IDF HAL `extern service` bridge. |
 | `firmware/main/` | ESP32-S3 board drivers, wire protocol v2 (`proto.h`), TCP transport, media pipeline, display/frame/ticker/VU overlay renderer, push OTA server. |
 | `hardware/lark-puck/` | Experimental custom-hardware R&D track (OpenSCAD enclosure, KiCad PCB, JLCPCB BOM/CPL) — independent of the shipping VoCat software. |
 

@@ -20,7 +20,9 @@ Host C tests (`phase_c_host`) auto-detect a working ASan/UBSan C compiler via
 `clang`) by compiling and running a tiny probe binary — no manual `CC=` is
 needed on hosts whose default `gcc` lacks `libasan`.
 
-Firmware source is `0.30.0` for ESP-VoCat v1.2. CI (`.github/workflows/check.yml`)
+Firmware source is `0.31.0` for ESP-VoCat v1.2 (linking native Xtensa LX7
+Blood from `firmware/blood_fw/` when `blood-esp` and `esp-clang` are installed,
+with a clean C fallback on stock CI runners). CI (`.github/workflows/check.yml`)
 builds the VoCat firmware image on pull requests as well as pushes to `main`,
 manual dispatch, and the nightly schedule so firmware compile breaks never reach
 `main`. The unified Blood host ships from the checkout through `lark deploy`.
@@ -42,7 +44,7 @@ tests), `c_host` (auto-detected ASan/UBSan compiler), `shim_lint`, `shellcheck`,
 | shell scripts | `bash -n scripts/*.sh scripts/lib/*.sh scripts/lark && shellcheck -x scripts/*.sh scripts/lib/*.sh scripts/lark` |
 | wire protocol v2 (`lark_proto` / `proto.h`) | `cd blood && unset CC && blood test --release crates/lark_proto/` + `./scripts/check.sh --fast` |
 | firmware host logic (`firmware/main/*.c`) | `./scripts/check.sh --fast` (host C ASan/UBSan runs, auto-detected CC) |
-| firmware image | `./scripts/build.sh` (incremental; `--force` rebuilds; also built on CI PRs) |
+| firmware image | `./scripts/build.sh` (incremental; auto-runs `./scripts/build-fw-blood.sh` when `blood-esp` + `esp-clang` are present; `--force` rebuilds; also built on CI PRs) |
 | diagrams (`docs/diagrams/`) | `blood/bin/lark check-diagrams docs/diagrams` or `./scripts/check.sh --fast` |
 | deploy | `~/.local/share/lark/lark deploy` (builds `larkd` + `lark`, refreshes `lark.service`, restarts, checks `/health`) |
 | before push | `./scripts/check.sh` (full gate) |

@@ -1,0 +1,15 @@
+Package {
+    name: "lark_fw",
+    ffi: Ffi {
+        symbols: [
+            "lark_fw_blood_version",
+            "lark_fw_boot_banner",
+            "lark_fw_anim_ticker_scroll_px",
+            "lark_fw_anim_ticker_render",
+            "lark_fw_anim_vu_update",
+            "lark_fw_anim_vu_render",
+            "lark_esp_hal_uptime_us",
+            "lark_esp_hal_log_boot",
+        ],
+    },
+}

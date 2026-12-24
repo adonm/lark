@@ -48,15 +48,35 @@ else
 fi
 
 # Everything that changes the image: tracked board sources and config, any
-# new unignored source, the local credentials, and this recipe. Generated
-# directories (managed_components, build) are ignored by git and stay out.
+# new unignored source, the local credentials, any generated native Blood
+# firmware staticlib, and this recipe. Generated directories (managed_components,
+# build) are ignored by git and stay out.
+maybe_build_blood_fw() {
+    local blood_esp esp_bin lib
+    if [[ ${LARK_SKIP_BLOOD_FW:-0} == 1 ]]; then
+        return 0
+    fi
+    blood_esp=${BLOOD_ESP_BIN:-"$HOME/dev/blood/bin/blood-esp"}
+    esp_bin=${ESP_CLANG_BIN:-"$(find "$HOME/.espressif/tools/esp-clang" -maxdepth 3 -type d -name bin 2>/dev/null | head -n 1)"}
+    if [[ ! -x "$blood_esp" || -z "$esp_bin" || ! -x "$esp_bin/clang" ]]; then
+        return 0
+    fi
+    lib="$firmware/main/blood_gen/liblark_fw.a"
+    if "$force" || [[ ! -f "$lib" ]] ||
+        [[ "$firmware/blood_fw/src/lib.blood" -nt "$lib" ]] ||
+        [[ "$firmware/blood_fw/package.blood" -nt "$lib" ]]; then
+        "$scripts/build-fw-blood.sh"
+    fi
+}
+
 source_hash() {
     {
         cd -- "$firmware"
         {
             git ls-files -z --cached --others --exclude-standard -- \
-                main boards CMakeLists.txt partitions.csv dependencies.lock sdkconfig.defaults
+                main boards blood_fw CMakeLists.txt partitions.csv dependencies.lock sdkconfig.defaults
             if [[ -f sdkconfig.local ]]; then printf 'sdkconfig.local\0'; fi
+            if [[ -f main/blood_gen/liblark_fw.a ]]; then printf 'main/blood_gen/liblark_fw.a\0'; fi
         } | sort -zu | while IFS= read -r -d '' file; do sha256sum -- "$file"; done
         sha256sum -- "$scripts/build.sh"
         printf 'board=vocat image=%s\n' "$idf_image"
@@ -65,6 +85,7 @@ source_hash() {
 
 build_once() {
     local started=$SECONDS hash stamp
+    maybe_build_blood_fw
     hash=$(source_hash)
     stamp="$firmware/build/.lark-source-hash"
     if ! "$force" && [[ -f $stamp && $(<"$stamp") == "$hash" && -f "$firmware/build/lark.bin" ]]; then

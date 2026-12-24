@@ -1,6 +1,9 @@
 #include "display.h"
 #include "display_logic.h"
 #include "anim_logic.h"
+#ifdef LARK_BLOOD_FW
+#include "lark_fw_blood.h"
+#endif
 #include "audio.h"
 
 #include <stdatomic.h>
@@ -211,6 +214,27 @@ static void paint_task(void *arg)
             if (ticker_state.active && ticker_state.strip_px) {
                 int64_t dt_us = esp_timer_get_time() - ticker_state.started_us;
                 uint64_t elapsed_ms = dt_us > 0 ? (uint64_t)(dt_us / 1000LL) : 0ULL;
+#ifdef LARK_BLOOD_FW
+                uint16_t scroll_px = lark_fw_anim_ticker_scroll_px(
+                    elapsed_ms, ticker_state.cfg.strip_w, ticker_state.cfg.view_w,
+                    ticker_state.cfg.speed_px_s, ticker_state.cfg.hold_ms, ticker_state.cfg.gap_px);
+                if ((int)scroll_px != ticker_state.last_scroll_px) {
+                    size_t strip_pixels = (size_t)ticker_state.cfg.strip_w * (size_t)ticker_state.cfg.h;
+                    if (lark_fw_anim_ticker_render(
+                            fb, (size_t)FRAME_WIDTH * FRAME_HEIGHT,
+                            ticker_state.strip_px, strip_pixels,
+                            ticker_state.cfg.x, ticker_state.cfg.y,
+                            ticker_state.cfg.view_w, ticker_state.cfg.h,
+                            ticker_state.cfg.strip_w, ticker_state.cfg.gap_px,
+                            ticker_state.cfg.bg_rgb565, scroll_px)) {
+                        ticker_state.last_scroll_px = (int)scroll_px;
+                        frame_union(&disp_state.dirty_bounds, (frame_rect_t){
+                            .x = ticker_state.cfg.x, .y = ticker_state.cfg.y,
+                            .w = ticker_state.cfg.view_w, .h = ticker_state.cfg.h,
+                        });
+                    }
+                }
+#else
                 uint16_t scroll_px = anim_ticker_scroll_px(elapsed_ms, &ticker_state.cfg);
                 if ((int)scroll_px != ticker_state.last_scroll_px) {
                     if (anim_ticker_render(fb, &ticker_state.cfg, ticker_state.strip_px, scroll_px)) {
@@ -221,12 +245,25 @@ static void paint_task(void *arg)
                         });
                     }
                 }
+#endif
             }
             if (vu_state.cfg.mode != LARK_VU_OFF) {
                 uint8_t cur_bars[ANIM_VU_BARS];
                 audio_vu_get(vu_state.cfg.mode, cur_bars);
                 if (vu_state.dirty || memcmp(cur_bars, vu_state.last_bars, sizeof(cur_bars)) != 0) {
-                    if (anim_vu_render(fb, &vu_state.cfg, cur_bars)) {
+#ifdef LARK_BLOOD_FW
+                    bool rendered = lark_fw_anim_vu_render(
+                        fb, (size_t)FRAME_WIDTH * FRAME_HEIGHT,
+                        cur_bars, ANIM_VU_BARS,
+                        vu_state.cfg.x, vu_state.cfg.y,
+                        vu_state.cfg.w, vu_state.cfg.h,
+                        vu_state.cfg.mode, vu_state.cfg.bg_rgb565,
+                        vu_state.cfg.dim_rgb565, vu_state.cfg.active_rgb565,
+                        vu_state.cfg.peak_rgb565);
+#else
+                    bool rendered = anim_vu_render(fb, &vu_state.cfg, cur_bars);
+#endif
+                    if (rendered) {
                         memcpy(vu_state.last_bars, cur_bars, sizeof(cur_bars));
                         vu_state.dirty = false;
                         frame_union(&disp_state.dirty_bounds, (frame_rect_t){

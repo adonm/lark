@@ -34,21 +34,21 @@ jobs:
         id: blood-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ~/.blood/toolchains/v0.0.21
-          key: ${{ runner.os }}-blood-v0.0.21
-      - name: Install Blood v0.0.21
+          path: ~/.blood/toolchains/v0.0.22
+          key: ${{ runner.os }}-blood-v0.0.22
+      - name: Install Blood v0.0.22
         env:
           CACHE_HIT: ${{ steps.blood-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          dest="$HOME/.blood/toolchains/v0.0.21"
+          dest="$HOME/.blood/toolchains/v0.0.22"
           if [[ "$CACHE_HIT" != "true" || ! -x "$dest/blood" ]]; then
             mkdir -p "$dest"
-            archive="$RUNNER_TEMP/blood-0.0.21-linux-x86_64.tar.gz"
+            archive="$RUNNER_TEMP/blood-0.0.22-linux-x86_64.tar.gz"
             curl -fsSL -o "$archive" \
-              https://github.com/anomalyco/blood/releases/download/v0.0.21/blood-0.0.21-linux-x86_64.tar.gz
+              https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz
             printf '%s  %s\n' \
-              'd04da5052614a835d88a8b8f8e6a49d1a0351bdb8d20b0428f71d397247ab53c' \
+              'f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b' \
               "$archive" | sha256sum -c -
             tar -xzf "$archive" -C "$dest" --strip-components=1
           fi
