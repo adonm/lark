@@ -1331,6 +1331,9 @@ priv fn run_dc_session(
                     }
                     let _ = router.notify()
                 }
+                deltachat.ClientEvent.Diagnostic { message } => {
+                    log_daemon("Delta Chat: ${message}")
+                }
             }
         }
     }

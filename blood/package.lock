@@ -59,10 +59,10 @@ Lock {
     LockedDep {
       name: "deltachat"
       url: "https://github.com/adonm/blood-mail.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.1.0"
-      commit: "74ed2f7ceb12674b86980e7ec29a8ea018318eea"
-      hash: "blake3:e438b52ffb7bff152959d9db9dce1d3632a0d71f2f5a2cf3af564fca4dd7c233"
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "b0b001c53f172014b27065bdd4e51c6e5fad0a79"
+      hash: "blake3:e6395220f8971c78bb7c2b63d8da5eb7d34329d6e2ed21aad4f586ad31a6f5d5"
       path: "pkg/deltachat"
       deps: ["bsqlite", "imap", "mail_tls", "mime", "openpgp", "smtp"]
       caps: [.Clock, .Fs, .Net, .Random, .Stdio]
@@ -107,7 +107,7 @@ Lock {
       name: "imap"
       url: "https://github.com/adonm/blood-mail.git"
       version: "0.1.0"
-      commit: "74ed2f7ceb12674b86980e7ec29a8ea018318eea"
+      commit: "b0b001c53f172014b27065bdd4e51c6e5fad0a79"
       hash: "blake3:eb27d48405fc72b583cdc4fdd93e7e6772dec9f4c367340f38951d7eb4de0f4b"
       path: "pkg/imap"
       deps: ["mail_tls"]
@@ -136,7 +136,7 @@ Lock {
       name: "mail_tls"
       url: "https://github.com/adonm/blood-mail.git"
       version: "0.1.0"
-      commit: "74ed2f7ceb12674b86980e7ec29a8ea018318eea"
+      commit: "b0b001c53f172014b27065bdd4e51c6e5fad0a79"
       hash: "blake3:40a574e9dc602db1599fcbf2fe447e2e229d297ded5ec461d1acbb116d69cf99"
       path: "pkg/mail-tls"
       deps: ["tls", "tls.io"]
@@ -154,9 +154,9 @@ Lock {
     LockedDep {
       name: "mime"
       url: "https://github.com/adonm/blood-mail.git"
-      version: "0.1.0"
-      commit: "74ed2f7ceb12674b86980e7ec29a8ea018318eea"
-      hash: "blake3:67f3fcfcf80e6bfa9da3507567ffd6d5867b2ed9521df1614935a10d641a5bf0"
+      version: "0.2.0"
+      commit: "b0b001c53f172014b27065bdd4e51c6e5fad0a79"
+      hash: "blake3:75914ca2fccc5c4fde7072b7c9a536c4cb436eb4bbb45647472264f290358e36"
       path: "pkg/mime"
     }
     LockedDep {
@@ -171,10 +171,10 @@ Lock {
     LockedDep {
       name: "openpgp"
       url: "https://github.com/adonm/blood-openpgp.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.1.0"
-      commit: "f204f5092b66b9bdae68e3d9c5de40588cfcea1a"
-      hash: "blake3:615f7e61abe02959eae9d41a9a6637f009a892b981fa6df7dda0e4cebbbb1612"
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "15236a2e2c1b10160776d40a07c0acf8d1de8f14"
+      hash: "blake3:9ece32418ccfa16ed6c770295401d19a90b5698823d1991adc8694445686a58b"
       caps: [.Random]
     }
     LockedDep {
@@ -226,7 +226,7 @@ Lock {
       name: "smtp"
       url: "https://github.com/adonm/blood-mail.git"
       version: "0.1.0"
-      commit: "74ed2f7ceb12674b86980e7ec29a8ea018318eea"
+      commit: "b0b001c53f172014b27065bdd4e51c6e5fad0a79"
       hash: "blake3:ede25774401f185fc14d622d0d3668706aab14cc103beebda7ffdaa84547309a"
       path: "pkg/smtp"
       deps: ["mail_tls"]
