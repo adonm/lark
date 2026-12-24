@@ -10,7 +10,6 @@ Environment="MALLOC_ARENA_MAX=2"
 EnvironmentFile=@ENV_FILE@
 Environment="LARK_DATA_DIR=@DATA_HOME@/lark"
 Environment="LARK_REPO_DIR=@REPO_DIR@"
-Environment="LARK_DC_RPC_BIN=@DATA_HOME@/lark/bin/deltachat-rpc-server"
 WorkingDirectory=@DATA_HOME@/lark
 ExecStart="@LARKD_BIN@"
 Restart=on-failure

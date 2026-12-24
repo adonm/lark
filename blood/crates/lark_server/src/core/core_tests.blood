@@ -559,60 +559,73 @@ test "remote: household SHA-256 token verification, restart restore, revocation,
 
 // ---- 7. Single household Delta Chat bot tests -------------------------------
 
-test "deltachat: single household bot provisioning, slash commands, voice note & reconcile" {
+test "deltachat: native blood-deltachat store, pairing QR, slash commands, voice note & unpair" {
     provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("lark-dc-native")?
+        defer std.test.TempDir.close_quiet(move tmp)
         let db = lark_db.LarkDb.open_memory()?
         defer lark_db.LarkDb.close(move db)
-        let dc = DcService.new("/tmp/unused-dc-hh")
-        defer DcService.close(move dc)
 
         assert parse_slash_command("/say Dinner ready") == SlashCommand { name: "/say", arg: "Dinner ready" }
         let long_inv = "https://i.delta.chat/#AABBCC&i=xyz&n=Lark&s=sec&v=2&a=lark%40nine.testrun.org"
         assert shorten_deltachat_invite(long_inv) == "https://i.delta.chat/#AABBCC&i=xyz&s=sec&a=lark%40nine.testrun.org"
 
-        // Provision single household account -> stored in household settings meta!
-        let aid = dc.ensure_household_with(mut db, 1_795_651_200_000i64) { method, _params =>
-            if method == "add_account" { return .Ok("7") }
-            if method == "get_config" { return .Ok("\"lark@nine.testrun.org\"") }
-            .Ok("null")
-        }?
-        assert aid == 7i64
-        assert (db.get_household_settings()?).dc_account_id == 7i64
-        assert dc.household_address() == "lark@nine.testrun.org"
-
-        // Pairing QR
-        let qr = dc.get_pairing_qr_with(mut db) { method, _p =>
-            assert method == "get_chat_securejoin_qr_code"
-            .Ok("\"https://i.delta.chat/#DEAD&i=1&n=Lark&v=2&a=lark%40nine.testrun.org\"")
-        }?
-        assert qr == "https://i.delta.chat/#DEAD&i=1&a=lark%40nine.testrun.org"
-
-        // Reconcile finds orphan account 99
-        let rep = dc.reconcile_with(mut db) { method, _p =>
-            assert method == "get_all_account_ids"
-            .Ok("[7, 99]")
+        // Populate native blood_dc.db with a pure-Blood keypair, invite tokens, and verified contact.
+        let bot_sk = deltachat.pgp_generate_keypair("lark@nine.testrun.org", 1798043685u32)?
+        let mom_sk = deltachat.pgp_generate_keypair("mom@example.com", 1798043685u32)?
+        let saved_mom_id = {
+            let store = deltachat.DcStore.open(std.path.join(tmp.path(), "blood_dc.db"))?
+            defer deltachat.DcStore.close(move store)
+            store.save_account(deltachat.AccountRecord {
+                addr: "lark@nine.testrun.org",
+                imap_host: "nine.testrun.org",
+                imap_port: 993u16,
+                imap_user: "lark@nine.testrun.org",
+                imap_pass: "pw",
+                smtp_host: "nine.testrun.org",
+                smtp_port: 465u16,
+                smtp_user: "lark@nine.testrun.org",
+                smtp_pass: "pw",
+                display_name: "Lark",
+                is_bot: true,
+                priv_key: bot_sk.raw_secret_bytes,
+                pub_key: bot_sk.raw_public_bytes,
+                fingerprint: deltachat.pgp_fingerprint_hex(bot_sk.primary_fpr),
+                last_uid: 0u64,
+                uidvalidity: 0u64,
+            })?
+            store.save_invite_tokens("inv1", "auth1", 100i64)?
+            let saved_mom = store.upsert_contact(deltachat.ContactUpsert {
+                addr: "mom@example.com",
+                display_name: "Mom",
+                authname: "Mom",
+                fingerprint: deltachat.pgp_fingerprint_hex(mom_sk.primary_fpr),
+                pub_key: mom_sk.raw_public_bytes,
+                verified: true,
+                is_bot: false,
+                now_s: 200i64,
+            })?
+            saved_mom.id
         }
-        assert rep.on_disk == 2u64 && rep.linked == 1u64 && rep.orphans == [99i64]
+
+        let dc = DcService.new(tmp.path())
+        let qr = dc.get_pairing_qr()?
+        assert qr.starts_with("https://i.delta.chat/#") && qr.contains("&i=inv1&s=auth1&a=lark%40nine.testrun.org")
+
+        let paired = dc.list_paired_contacts()?
+        assert paired.len() == 1u64 && paired[0u64].address == "mom@example.com"
 
         // Inbound verified voice note -> shared household turn -> reply persisted & sent!
         let sent_replies: Vec<str> = []
-        let ok = dc.handle_message_with(
-            mut db, 7i64, 501i64, 1_795_651_210_000i64, true,
-            { method, params =>
-                if method == "get_message" {
-                    return .Ok("{\"id\":501,\"chatId\":10,\"fromId\":12,\"text\":\"\",\"viewType\":\"Voice\",\"file\":\"/tmp/v.ogg\",\"isInfo\":false,\"isBot\":false}")
-                }
-                if method == "get_contact" {
-                    return .Ok("{\"id\":12,\"address\":\"mom@example.com\",\"displayName\":\"Mom\",\"name\":\"Mom\",\"isKeyContact\":true,\"e2eeAvail\":true,\"isBot\":false,\"isBlocked\":false}")
-                }
-                if method == "get_basic_chat_info" {
-                    return .Ok("{\"id\":10,\"name\":\"Mom\",\"isContactRequest\":false,\"chatType\":\"Single\"}")
-                }
-                if method == "send_msg" {
-                    sent_replies.push(params.clone())
-                    return .Ok("502")
-                }
-                .Ok("null")
+        let ok = dc.handle_incoming(
+            mut db,
+            DcInboundMessage {
+                contact: paired[0u64].clone(),
+                text: "",
+                is_voice: true,
+                voice_path: .Some("/tmp/v.ogg"),
+                now_ms: 1_795_651_210_000i64,
+                remote_enabled: true,
             },
             { path =>
                 assert path == "/tmp/v.ogg"
@@ -627,9 +640,17 @@ test "deltachat: single household bot provisioning, slash commands, voice note &
                 assert !turn.is_private
                 .Some("Added milk.")
             },
+            { _cid, body =>
+                sent_replies.push(body.clone())
+                .Ok(())
+            },
         )
         assert ok
-        assert sent_replies.len() == 1u64 && sent_replies[0u64].contains("Added milk.")
+        assert sent_replies.len() == 1u64 && sent_replies[0u64] == "Added milk."
+
+        let unp = dc.unpair_contact(saved_mom_id)?
+        assert unp == .Some("mom@example.com")
+        assert dc.list_paired_contacts()?.is_empty()
     }
 }
 

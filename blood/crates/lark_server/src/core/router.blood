@@ -9,7 +9,6 @@ pub struct RouterConfig {
     pub data_dir: str = "",
     pub http_port: u16 = 8765u16,
     pub opentunnel_bin: Option<str> = .None,
-    pub dc_bin: Option<str> = .None,
     pub dc_relay: str = DEFAULT_CHATMAIL_RELAY,
     pub tz_offset_secs: Option<i32> = .None,
     pub tz_name: Option<str> = .None,
@@ -136,7 +135,6 @@ pub fn Router.new(
     let dc_opt: Option<DcService> = if !config.data_dir.is_empty() {
         .Some(DcService.new(
             std.path.join(config.data_dir, "deltachat"),
-            config.dc_bin,
             config.dc_relay,
         ))
     } else {
@@ -219,7 +217,7 @@ pub fn Router.close(r: Router) {
 }
 
 /// Releases this `Router` handle, cleanly closing linear resources on the last reference.
-pub fn Router.release(move r: Router) needs { std.sys.Fs, std.sys.Process } {
+pub fn Router.release(move r: Router) needs { std.sys.Fs } {
     let Router { state, brain_slot, turn_cancels, edge, notifier, metrics } = move r
     Shared.release_mutex_with(move turn_cancels) { move tbl => release_turn_cancel_table(move tbl) }
     Shared.release_mutex_with(move edge) { move edge_opt =>
@@ -233,8 +231,7 @@ pub fn Router.release(move r: Router) needs { std.sys.Fs, std.sys.Process } {
         if move turn_db is .Some(tdb) { lark_db.LarkDb.close(move tdb) }
     }
     Shared.release_mutex_with(move state) { move st =>
-        let RouterState { db, dc, .. } = move st
-        if move dc is .Some(d) { DcService.close(move d) }
+        let RouterState { db, .. } = move st
         lark_db.LarkDb.close(move db)
     }
     ChangeNotifier.release(move notifier)

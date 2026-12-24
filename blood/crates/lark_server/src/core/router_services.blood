@@ -887,58 +887,37 @@ pub fn Router.remote_list_tunnels(r: Router) -> Vec<TunnelInfo> {
 
 // ---- Single Household Delta Chat facade -------------------------------------
 
-/// Returns the household Delta Chat pairing QR invite URL (live RPC or cached `dc_pairing_qr` meta).
-pub fn Router.dc_pairing_qr(r: Router) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { DeltaChatError } {
+/// Returns the household Delta Chat pairing QR invite URL (cached `dc_pairing_qr` meta or native `blood_dc.db`).
+pub fn Router.dc_pairing_qr(r: Router) -> str needs { std.sys.Fs } fails { DeltaChatError } {
     Shared.with_mutex(r.state) { mut st =>
         let cached = ((try st.db.get_meta("dc_pairing_qr")).ok() ?? .None) ?? ""
         if !cached.is_empty() {
             return cached
         }
-        let dc_slot = std.mem.replace(mut st.dc, .None)
-        let .Some(dc) = move dc_slot else {
+        let .Some(dc) = st.dc else {
             fail DeltaChatError { msg: "Delta Chat unavailable" }
         }
-        let res = try dc.get_pairing_qr(mut st.db)
-        let prev = std.mem.replace(mut st.dc, .Some(move dc))
-        if move prev is .Some(extra) { DcService.close(move extra) }
-        match res {
-            .Ok(qr) => qr,
-            .Err(e) => fail e,
-        }
+        dc.get_pairing_qr()?
     }
 }
 
 /// Lists verified human contacts paired with the household Delta Chat bot.
-pub fn Router.dc_list_contacts(r: Router) -> Vec<DcContact> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { DeltaChatError } {
-    Shared.with_mutex(r.state) { mut st =>
-        let dc_slot = std.mem.replace(mut st.dc, .None)
-        let .Some(dc) = move dc_slot else {
+pub fn Router.dc_list_contacts(r: Router) -> Vec<DcContact> needs { std.sys.Fs } fails { DeltaChatError } {
+    Shared.with_mutex(r.state) { st =>
+        let .Some(dc) = st.dc else {
             fail DeltaChatError { msg: "Delta Chat unavailable" }
         }
-        let res = try dc.list_paired_contacts(mut st.db)
-        let prev = std.mem.replace(mut st.dc, .Some(move dc))
-        if move prev is .Some(extra) { DcService.close(move extra) }
-        match res {
-            .Ok(list) => list,
-            .Err(e) => fail e,
-        }
+        dc.list_paired_contacts()?
     }
 }
 
 /// Unpairs a Delta Chat contact from the household bot and revokes its remote token.
-pub fn Router.dc_unpair_contact(r: Router, contact_id: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { DeltaChatError } {
-    let key_opt = Shared.with_mutex(r.state) { mut st =>
-        let dc_slot = std.mem.replace(mut st.dc, .None)
-        let .Some(dc) = move dc_slot else {
+pub fn Router.dc_unpair_contact(r: Router, contact_id: i64) needs { std.sys.Fs, std.sys.Process } fails { DeltaChatError } {
+    let key_opt = Shared.with_mutex(r.state) { st =>
+        let .Some(dc) = st.dc else {
             fail DeltaChatError { msg: "Delta Chat unavailable" }
         }
-        let res = try dc.unpair_contact(mut st.db, contact_id)
-        let prev = std.mem.replace(mut st.dc, .Some(move dc))
-        if move prev is .Some(extra) { DcService.close(move extra) }
-        match res {
-            .Ok(k) => k,
-            .Err(e) => fail e,
-        }
+        dc.unpair_contact(contact_id)?
     }
     if key_opt is .Some(k) {
         if (try r.remote_revoke(k)) is .Err(_) { () }
@@ -1292,7 +1271,7 @@ priv fn share_router_box(rbox: view Shared<Mutex<Option<Router>>>) -> Option<Rou
     }
 }
 
-priv fn release_router_box(move rbox: Shared<Mutex<Option<Router>>>) needs { std.sys.Fs, std.sys.Process } {
+priv fn release_router_box(move rbox: Shared<Mutex<Option<Router>>>) needs { std.sys.Fs } {
     Shared.release_mutex_with(move rbox) { move opt =>
         if move opt is .Some(r) { Router.release(move r) }
     }

@@ -89,7 +89,7 @@ pub fn HttpHandle.wait_timeout(h: HttpHandle, timeout_ns: u64) -> bool {
 }
 
 /// Releases this `HttpHandle`, freeing control resources on the last reference.
-pub fn HttpHandle.release(move h: HttpHandle) needs { std.sys.Fs, std.sys.Process } {
+pub fn HttpHandle.release(move h: HttpHandle) needs { std.sys.Fs } {
     let HttpHandle { inner, ready, router } = move h
     inner.release()
     Shared.release_with(move ready) { move rs => release_ready_sync(move rs) }
@@ -176,7 +176,7 @@ priv fn parse_bind_addr(host: str, port: u16) -> std.sys.SocketAddr fails { std.
 pub fn HttpServer.start(
     config: HttpConfig,
     move router: lark_core.Router,
-) -> HttpServer needs { std.sys.Net, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+) -> HttpServer needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
     let addr = match (try parse_bind_addr(config.host, config.port)) {
         .Ok(a) => a,
         .Err(e) => {
@@ -278,7 +278,7 @@ pub fn serve_slot(move slot: Shared<Mutex<Option<HttpServer>>>)
 }
 
 /// Releases a shared `HttpServer` slot, cleanly closing any unserved server still inside.
-pub fn release_slot(move slot: Shared<Mutex<Option<HttpServer>>>) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+pub fn release_slot(move slot: Shared<Mutex<Option<HttpServer>>>) needs { std.sys.Net, std.sys.Fs } {
     Shared.release_mutex_with(move slot) { move s =>
         if move s is .Some(srv) {
             HttpServer.close(move srv)
@@ -287,7 +287,7 @@ pub fn release_slot(move slot: Shared<Mutex<Option<HttpServer>>>) needs { std.sy
 }
 
 /// Closes an unserved `HttpServer`, releasing its listener socket, rate limiters, and `Router`.
-pub fn HttpServer.close(move srv: HttpServer) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+pub fn HttpServer.close(move srv: HttpServer) needs { std.sys.Net, std.sys.Fs } {
     let HttpServer { bound, handle, ready, router, limiters, .. } = move srv
     handle.shutdown()
     let _ = router.notify()
@@ -566,7 +566,7 @@ priv fn run_sse_notifier_watcher(
     move ctrl: http.ServerHandle,
     move ready: Shared<ReadySync>,
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
-) needs { std.sys.Fs, std.sys.Process } {
+) needs { std.sys.Fs } {
     defer ctrl.release()
     defer Shared.release_with(move ready) { move rs => release_ready_sync(move rs) }
     let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }

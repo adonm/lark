@@ -182,7 +182,7 @@ priv fn handle_remote_api_get(
     router: lark_core.Router,
     req: HttpRequest,
     name: str,
-) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { HttpError } {
+) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
     let (_, scope) = authorize_remote_read(router, req)?
     if req.method != "GET" {
         fail http_error(404u16, "Not found")

@@ -40,7 +40,6 @@ pub struct RuntimeConfig {
     pub edge_host: str = DEFAULT_EDGE_HOST,
     pub edge_port: u16 = DEFAULT_EDGE_PORT,
     pub relay: str = DEFAULT_CHATMAIL_RELAY,
-    pub dc_bin: Option<str> = .None,
     pub hex_bin: str = "hex",
     pub phonon_bin: str = "",
     pub opentunnel_bin: Option<str> = .None,
@@ -285,20 +284,6 @@ pub fn load_device_token(data_dir: str, admin_token: str) -> str needs { std.sys
     admin_token.clone()
 }
 
-priv fn resolve_dc_bin(data_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if env_non_empty("LARK_DC_RPC_BIN") is .Some(explicit) {
-        return .Some(explicit)
-    }
-    let in_data = std.path.join(std.path.join(data_dir, "bin"), "deltachat-rpc-server")
-    if path_exists(in_data) {
-        return .Some(in_data)
-    }
-    if path_exists("/usr/local/bin/deltachat-rpc-server") {
-        return .Some("/usr/local/bin/deltachat-rpc-server")
-    }
-    .None
-}
-
 priv fn resolve_hex_bin() -> str needs { std.sys.Env, std.sys.Fs } {
     if env_non_empty("LARK_HEX_BIN") is .Some(explicit) {
         return explicit
@@ -507,7 +492,6 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
         .Some(v) => parse_bool_str(v),
         .None => lark_env_bool("LARK_DEBUG_AUDIO_RING"),
     }
-    let dc_bin: Option<str> = if skip_dc { .None } else { resolve_dc_bin(data_dir) }
 
     RuntimeConfig {
         repo_dir,
@@ -522,7 +506,6 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
         edge_host,
         edge_port,
         relay,
-        dc_bin,
         hex_bin: resolve_hex_bin(),
         phonon_bin: resolve_phonon_bin(data_dir),
         opentunnel_bin: resolve_opentunnel_bin(data_dir),

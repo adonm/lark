@@ -89,7 +89,7 @@ priv fn open_seeded_db(db_path: str) -> lark_db.LarkDb
 }
 
 priv fn build_test_router(data_dir: str) -> (lark_core.Router, str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
     fails { lark_db.DbError, lark_core.RemoteError } {
     let db = open_seeded_db(std.path.join(data_dir, "lark.db"))?
     let router = lark_core.Router.new(

@@ -126,8 +126,8 @@ and **30 s** asleep, with a **75 s** read timeout. See
 | `meta` | Household settings (`household_voice`, `weather_location/lat/lon`, `household_dc_account_id`, `dc_address`, `dc_pairing_qr`, model overrides, OpenTunnel routes, token hashes). |
 
 On disk under `~/.local/share/lark/`:
-- `deltachat/` — single household RPC account directory (`Lark`).
-- `stt-models/`, `bin/` — Silero VAD & Smart Turn ONNX models, `larkd`, `lark`, `deltachat-rpc-server`, `ptts-openai-server`.
+- `deltachat/` — single household pure-Blood Delta Chat store (`blood_dc.db`, auto-migrated from legacy `dc.db`) and voice blobs (`Lark`).
+- `stt-models/`, `bin/` — Silero VAD & Smart Turn ONNX models, `larkd`, `lark`, `ptts-openai-server`.
 
 ## Agent and tools
 

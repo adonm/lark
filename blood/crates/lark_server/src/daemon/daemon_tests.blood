@@ -599,9 +599,6 @@ priv fn verify_end_to_end_daemon(
         if !remote_html.contains("Living Room") || !remote_html.contains("color-scheme") || !remote_html.contains("Stations") {
             return .Some("GET /remote HTML missing Braun/TE Stations content")
         }
-        if lark_core.extract_addr_from_qr("https://i.delta.chat/#abc&a=lark%40nine.testrun.org") != "lark@nine.testrun.org" {
-            return .Some("extract_addr_from_qr failed to decode bot email")
-        }
 
         .None
     } catch {

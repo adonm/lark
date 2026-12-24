@@ -603,7 +603,7 @@ priv fn render_settings_tab(
     router: lark_core.Router,
     snap: lark_core.RemoteSnapshot,
     csrf_token: str,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+) needs { std.sys.Fs, std.sys.Clock } {
     // 1. Household Voice & Weather Location
     h.open("section", [("class", "card")])
     h.open("h2", [("class", "card-title")])
@@ -753,7 +753,7 @@ pub fn render_remote_page(
     scope: lark_core.RemoteTokenScope,
     req: HttpRequest,
     raw_token: str,
-) -> http.SafeHtml needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+) -> http.SafeHtml needs { std.sys.Fs, std.sys.Clock } {
     let snap = build_remote_snapshot(router)
     let tab_raw = (req.query_param("tab") ?? "status").trim()
     let active_tab = if tab_raw == "calendar" {

@@ -57,6 +57,15 @@ Lock {
       caps: [.Env, .Fs]
     }
     LockedDep {
+      name: "deltachat"
+      url: "file:///home/bazzite/dev/blood-deltachat"
+      version: "0.1.0"
+      commit: "7ac2678d42811382640f9de79460cc6369f8250e"
+      hash: "blake3:f028c289ab5c08917df6084ea1addeb636ca1f0d61a3eeeff2849d3bfd6bcbbf"
+      deps: ["bsqlite", "time", "tls", "tls.io"]
+      caps: [.Clock, .Fs, .Net, .Random, .Stdio]
+    }
+    LockedDep {
       name: "font"
       url: "https://knot1.tangled.sh/rockorager.dev/fibrin"
       version: "0.1.0"
@@ -91,15 +100,6 @@ Lock {
       commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
       hash: "blake3:6e666691341a1532843ef5886159b703fc119ce0335d5c1684ff2fca79112ba9"
       path: "pkg/image"
-    }
-    LockedDep {
-      name: "jsonrpc"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.22"
-      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
-      hash: "blake3:41d94d17797aa70591255e8350522f6fee84d15800afbc9c3104dd71a4692001"
-      path: "pkg/jsonrpc"
     }
     LockedDep {
       name: "log"
@@ -199,6 +199,7 @@ Lock {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
       commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
       hash: "blake3:db457f8da8459849adaf68b9cf0b01a1ccba421094795c0dd6b8e22b614e0be9"
       path: "pkg/tls"
@@ -208,6 +209,7 @@ Lock {
       name: "tls.io"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
       commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
       hash: "blake3:5b889cde0120ac9d0461bdd60bffd7ac3787cf22d3fb78521d266d775a959403"
       path: "pkg/tls/io"

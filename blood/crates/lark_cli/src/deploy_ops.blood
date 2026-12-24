@@ -10,10 +10,6 @@ priv const SMART_TURN_MODEL_NAME: str = "smart-turn-v3.2-gpu.onnx"
 priv const SMART_TURN_MODEL_URL: str = "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-gpu.onnx"
 priv const SMART_TURN_MODEL_SHA256: str = "ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be"
 
-priv const DC_RPC_VERSION: str = "v2.69.0"
-priv const DC_RPC_URL_X86_64: str = "https://github.com/chatmail/core/releases/download/v2.69.0/deltachat-rpc-server-x86_64-linux"
-priv const DC_RPC_SHA256_X86_64: str = "db1a2c08375c9c2e73c8d6009cc99094e642722a41d06370cdb4dc680247eaa0"
-
 priv const DOWNLOAD_MAX_BYTES: u64 = 128u64 * 1024u64 * 1024u64
 priv const DOWNLOAD_MAX_REDIRECTS: u64 = 8u64
 
@@ -280,22 +276,7 @@ pub fn run_host_deploy(
         fail CliError.Usage { msg: "Install Blood (~/.blood/bin/blood) before running deploy." }
     }
     let _ = run_cmd_checked("systemctl", ["--user", "show-environment"], "", false, false)?
-
-    // Install deltachat-rpc-server (x86_64-linux).
-    let arch_out = run_cmd_checked("uname", ["-m"], "", false, false)?
-    let arch = arch_out.stdout.trim()
-    if arch != "x86_64" {
-        fail CliError.Io { msg: "Unsupported architecture $arch for deltachat-rpc-server ($DC_RPC_VERSION)." }
-    }
     let bin_dir = std.path.join(data_dir, "bin")
-    let dc_dest = std.path.join(bin_dir, "deltachat-rpc-server")
-    let _ = download_verified_asset(VerifiedAssetSpec {
-        url: DC_RPC_URL_X86_64,
-        dest: dc_dest.clone(),
-        expected_sha256: DC_RPC_SHA256_X86_64,
-        label: "deltachat-rpc-server",
-    })?
-    let _ = run_cmd_checked("chmod", ["700", dc_dest], "", false, false)?
 
     // Build native Blood daemon (larkd) and CLI (lark).
     let blood_dir = std.path.join(repo_dir, "blood")

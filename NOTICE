@@ -41,5 +41,5 @@ Fonts & Runtime:
   https://github.com/adonm/blood-qr
 * fibrin (`rockorager.dev/fibrin`) — pure-Blood OpenType font parser & shaper.
   https://tangled.org/rockorager.dev/fibrin
-* Delta Chat RPC server (`deltachat-rpc-server`) — MPL-2.0.
-  https://github.com/deltachat/deltachat-core-rust
+* blood-deltachat — pure-Blood Delta Chat / Chatmail client (OpenPGP v4,
+  PGP/MIME, SecureJoin, TLS 1.3 IMAP IDLE & SMTP, `bsqlite`).
