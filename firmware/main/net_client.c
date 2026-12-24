@@ -231,8 +231,9 @@ void net_client_rec_end(uint32_t session, uint16_t rec_session, bool cancelled)
         return;
     }
     wake_service();
-    int64_t deadline = esp_timer_get_time() + 50000LL;
+    int64_t deadline = esp_timer_get_time() + 500000LL;
     while (session == ready_socket_session() && esp_timer_get_time() < deadline) {
+        wake_service();
         vTaskDelay(1);
         if (net_rec_ring_push_end(&rec_tx_ring, session, rec_session, cancelled)) {
             wake_service();

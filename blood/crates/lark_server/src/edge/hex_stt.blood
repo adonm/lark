@@ -533,6 +533,20 @@ pub fn HexSttClient.prepare(client: HexSttClient) -> ()
     hex_prepare_url(client.endpoint(), HEX_DEFAULT_PREPARE_MS)?
 }
 
+/// Returns `false` if a spawned embedded Hex child process has exited.
+pub fn HexSttClient.is_alive(mut client: HexSttClient) -> bool needs { std.sys.Process } {
+    let ch = std.mem.replace(mut client.child, .None)
+    match move ch {
+        .Some(c) => {
+            let exited = (try c.try_wait()).ok() ?? .None
+            let prev = std.mem.replace(mut client.child, .Some(move c))
+            if move prev is .Some(old) { std.sys.IoChild.abort(move old) }
+            exited.is_none()
+        }
+        .None => true,
+    }
+}
+
 /// Cleanly stops the embedded Hex child (closing stdin lifetime lease first) and releases the handle.
 pub fn HexSttClient.close(move client: HexSttClient) needs { std.sys.Process } {
     let HexSttClient { child, .. } = client

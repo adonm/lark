@@ -706,6 +706,76 @@ priv fn run_edge_event_pump(
     }
 }
 
+priv fn spawn_and_wire_hex(
+    cfg: RuntimeConfig,
+    edge: lark_edge.Edge,
+    router: lark_core.Router,
+) -> Option<lark_edge.HexSttClient>
+    needs { std.Log, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Client } {
+    let hex_cfg = lark_edge.HexSttConfig {
+        binary: cfg.hex_bin.clone(),
+    }
+    match (try lark_edge.HexSttClient.spawn(hex_cfg)) {
+        .Ok(client) => {
+            match (try client.prepare()) {
+                .Ok(()) => {
+                    edge.configure_stt(client.endpoint())
+                    router.set_model_status("stt", "ready")
+                    log_daemon("Hex STT ready at ${client.base_url()}")
+                }
+                .Err(e) => {
+                    router.set_model_status("stt", "error")
+                    log_daemon("Hex STT prepare failed: ${e.message()}")
+                }
+            }
+            .Some(move client)
+        }
+        .Err(e) => {
+            router.set_model_status("stt", "error")
+            log_daemon("Hex STT unavailable: ${e.message()}")
+            .None
+        }
+    }
+}
+
+priv fn spawn_and_wire_phonon(
+    cfg: RuntimeConfig,
+    edge: lark_edge.Edge,
+    router: lark_core.Router,
+) -> Option<lark_edge.PhononTtsClient>
+    needs { std.Log, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, http.Client } {
+    let phonon_cfg = lark_edge.PhononTtsConfig {
+        binary: cfg.phonon_bin.clone(),
+        data_dir: cfg.data_dir.clone(),
+    }
+    match (try lark_edge.PhononTtsClient.spawn(phonon_cfg)) {
+        .Ok(client) => {
+            edge.configure_tts(lark_edge.PhononEndpoint {
+                base_url: client.base_url(),
+                lang: client.lang(),
+            })
+            router.set_model_status("tts", "ready")
+            log_daemon("Phonon TTS ready at ${client.base_url()}")
+            .Some(move client)
+        }
+        .Err(e) => {
+            router.set_model_status("tts", "error")
+            log_daemon("Phonon TTS unavailable: ${e.message()}")
+            .None
+        }
+    }
+}
+
+priv fn set_hex_slot(mut slot: Option<lark_edge.HexSttClient>, move next: Option<lark_edge.HexSttClient>) needs { std.sys.Process } {
+    let prev = std.mem.replace(mut slot, move next)
+    if move prev is .Some(old) { lark_edge.HexSttClient.close(move old) }
+}
+
+priv fn set_phonon_slot(mut slot: Option<lark_edge.PhononTtsClient>, move next: Option<lark_edge.PhononTtsClient>) needs { std.sys.Process } {
+    let prev = std.mem.replace(mut slot, move next)
+    if move prev is .Some(old) { lark_edge.PhononTtsClient.close(move old) }
+}
+
 priv fn run_speech_warmup(
     cfg: RuntimeConfig,
     move edge_slot: Shared<Mutex<Option<lark_edge.Edge>>>,
@@ -735,33 +805,13 @@ priv fn run_speech_warmup(
 
     // 1. Hex embedded STT warmup
     let hex_client: Option<lark_edge.HexSttClient> = if !flags_stopping(flags) {
-        let hex_cfg = lark_edge.HexSttConfig {
-            binary: cfg.hex_bin.clone(),
-        }
-        match (try lark_edge.HexSttClient.spawn(hex_cfg)) {
-            .Ok(client) => {
-                match (try client.prepare()) {
-                    .Ok(()) => {
-                        edge.configure_stt(client.endpoint())
-                        router.set_model_status("stt", "ready")
-                        log_daemon("Hex STT ready at ${client.base_url()}")
-                    }
-                    .Err(e) => {
-                        router.set_model_status("stt", "error")
-                        log_daemon("Hex STT prepare failed: ${e.message()}")
-                    }
-                }
-                .Some(move client)
-            }
-            .Err(e) => {
-                router.set_model_status("stt", "error")
-                log_daemon("Hex STT unavailable: ${e.message()}")
-                .None
-            }
-        }
+        spawn_and_wire_hex(cfg, edge, router)
     } else {
         .None
     }
+    let hex_started_ns = std.sys.Clock.now()
+    let hex_backoff_ns: u64 = 2_000_000_000u64
+    let hex_next_retry_ns: u64 = 0u64
     defer {
         if move hex_client is .Some(h) {
             lark_edge.HexSttClient.close(move h)
@@ -770,29 +820,13 @@ priv fn run_speech_warmup(
 
     // 2. Phonon local TTS warmup
     let phonon_client: Option<lark_edge.PhononTtsClient> = if !flags_stopping(flags) {
-        let phonon_cfg = lark_edge.PhononTtsConfig {
-            binary: cfg.phonon_bin.clone(),
-            data_dir: cfg.data_dir.clone(),
-        }
-        match (try lark_edge.PhononTtsClient.spawn(phonon_cfg)) {
-            .Ok(client) => {
-                edge.configure_tts(lark_edge.PhononEndpoint {
-                    base_url: client.base_url(),
-                    lang: client.lang(),
-                })
-                router.set_model_status("tts", "ready")
-                log_daemon("Phonon TTS ready at ${client.base_url()}")
-                .Some(move client)
-            }
-            .Err(e) => {
-                router.set_model_status("tts", "error")
-                log_daemon("Phonon TTS unavailable: ${e.message()}")
-                .None
-            }
-        }
+        spawn_and_wire_phonon(cfg, edge, router)
     } else {
         .None
     }
+    let phonon_started_ns = std.sys.Clock.now()
+    let phonon_backoff_ns: u64 = 2_000_000_000u64
+    let phonon_next_retry_ns: u64 = 0u64
     defer {
         if move phonon_client is .Some(p) {
             lark_edge.PhononTtsClient.close(move p)
@@ -830,9 +864,72 @@ priv fn run_speech_warmup(
         }
     }
 
-    // Keep speech child processes & ONNX sessions alive until clean shutdown.
+    // Supervise Hex STT & Phonon TTS child processes with exponential backoff auto-restart.
     while !flags_stopping(flags) {
-        let _ = wait_stop_slice(flags, 500_000_000u64)
+        if wait_stop_slice(flags, 2_000_000_000u64) {
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+
+        let hex_died = false
+        let cur_hex = std.mem.replace(mut hex_client, .None)
+        if move cur_hex is .Some(h) {
+            if h.is_alive() {
+                set_hex_slot(mut hex_client, .Some(move h))
+            } else {
+                lark_edge.HexSttClient.close(move h)
+                hex_died = true
+            }
+        }
+        if hex_died {
+            log_daemon("Hex STT process exited unexpectedly; scheduling restart")
+            router.set_model_status("stt", "error")
+            if now_ns >= hex_started_ns + 60_000_000_000u64 {
+                hex_backoff_ns = 2_000_000_000u64
+            }
+            hex_next_retry_ns = now_ns + hex_backoff_ns
+            hex_backoff_ns = if hex_backoff_ns * 2u64 > 30_000_000_000u64 { 30_000_000_000u64 } else { hex_backoff_ns * 2u64 }
+        } else if hex_client.is_none() && hex_next_retry_ns > 0u64 && now_ns >= hex_next_retry_ns && !flags_stopping(flags) {
+            router.set_model_status("stt", "loading")
+            set_hex_slot(mut hex_client, spawn_and_wire_hex(cfg, edge, router))
+            hex_started_ns = std.sys.Clock.now()
+            if hex_client.is_some() {
+                hex_next_retry_ns = 0u64
+            } else {
+                hex_next_retry_ns = hex_started_ns + hex_backoff_ns
+                hex_backoff_ns = if hex_backoff_ns * 2u64 > 30_000_000_000u64 { 30_000_000_000u64 } else { hex_backoff_ns * 2u64 }
+            }
+        }
+
+        let phonon_died = false
+        let cur_ph = std.mem.replace(mut phonon_client, .None)
+        if move cur_ph is .Some(p) {
+            if p.is_alive() {
+                set_phonon_slot(mut phonon_client, .Some(move p))
+            } else {
+                lark_edge.PhononTtsClient.close(move p)
+                phonon_died = true
+            }
+        }
+        if phonon_died {
+            log_daemon("Phonon TTS process exited unexpectedly; scheduling restart")
+            router.set_model_status("tts", "error")
+            if now_ns >= phonon_started_ns + 60_000_000_000u64 {
+                phonon_backoff_ns = 2_000_000_000u64
+            }
+            phonon_next_retry_ns = now_ns + phonon_backoff_ns
+            phonon_backoff_ns = if phonon_backoff_ns * 2u64 > 30_000_000_000u64 { 30_000_000_000u64 } else { phonon_backoff_ns * 2u64 }
+        } else if phonon_client.is_none() && phonon_next_retry_ns > 0u64 && now_ns >= phonon_next_retry_ns && !flags_stopping(flags) {
+            router.set_model_status("tts", "loading")
+            set_phonon_slot(mut phonon_client, spawn_and_wire_phonon(cfg, edge, router))
+            phonon_started_ns = std.sys.Clock.now()
+            if phonon_client.is_some() {
+                phonon_next_retry_ns = 0u64
+            } else {
+                phonon_next_retry_ns = phonon_started_ns + phonon_backoff_ns
+                phonon_backoff_ns = if phonon_backoff_ns * 2u64 > 30_000_000_000u64 { 30_000_000_000u64 } else { phonon_backoff_ns * 2u64 }
+            }
+        }
     }
 }
 

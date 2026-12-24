@@ -367,6 +367,20 @@ pub fn PhononTtsClient.spawn(config: PhononTtsConfig) -> PhononTtsClient
 pub fn PhononTtsClient.base_url(client: PhononTtsClient) -> str { client.base_url.clone() }
 pub fn PhononTtsClient.lang(client: PhononTtsClient) -> str { client.lang.clone() }
 
+/// Returns `false` if a spawned `ptts-openai-server` child process has exited.
+pub fn PhononTtsClient.is_alive(mut client: PhononTtsClient) -> bool needs { std.sys.Process } {
+    let ch = std.mem.replace(mut client.child, .None)
+    match move ch {
+        .Some(c) => {
+            let exited = (try c.try_wait()).ok() ?? .None
+            let prev = std.mem.replace(mut client.child, .Some(move c))
+            if move prev is .Some(old) { std.sys.IoChild.abort(move old) }
+            exited.is_none()
+        }
+        .None => true,
+    }
+}
+
 /// Terminates any managed `ptts-openai-server` child process and consumes the handle.
 pub fn PhononTtsClient.close(move client: PhononTtsClient) needs { std.sys.Process } {
     let PhononTtsClient { child, .. } = client

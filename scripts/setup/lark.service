@@ -12,8 +12,8 @@ Environment="LARK_DC_RPC_BIN=@DATA_HOME@/lark/bin/deltachat-rpc-server"
 WorkingDirectory=@DATA_HOME@/lark
 ExecStart="@LARKD_BIN@"
 Restart=on-failure
-KillMode=mixed
-TimeoutStopSec=15
+KillMode=control-group
+TimeoutStopSec=10
 UMask=0077
 NoNewPrivileges=true
 

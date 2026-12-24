@@ -386,8 +386,45 @@ priv fn handle_device_envelope(
         lark_proto.MSG_REC_PCM => {
             if (try lark_proto.decode_rec_pcm(env.payload.view_of())) is .Ok(m) {
                 let now_wall_ms = std.time.wall_ns() / 1_000_000i64
+                // Phase 1: briefly lock `reg` to check out `active_capture` so Silero VAD
+                // ONNX inference never holds the global `ServerRegistry` mutex across all rooms.
+                let checked_out: Option<CaptureSession> = Shared.with_mutex(reg) { mut r =>
+                    let .Some(st) = r.terminals.remove(terminal_id) else {
+                        return .None
+                    }
+                    if st.conn_id != conn_id {
+                        r.terminals.insert(terminal_id.clone(), move st)
+                        return .None
+                    }
+                    let cap_opt = std.mem.replace(mut st.active_capture, .None)
+                    let .Some(cap) = move cap_opt else {
+                        r.terminals.insert(terminal_id.clone(), move st)
+                        return .None
+                    }
+                    if cap.session != m.session {
+                        st.active_capture = .Some(move cap)
+                        r.terminals.insert(terminal_id.clone(), move st)
+                        return .None
+                    }
+                    r.terminals.insert(terminal_id.clone(), move st)
+                    .Some(move cap)
+                }
+                let .Some(cap) = move checked_out else { return }
+
+                // Phase 2: run Silero VAD + energy gate with ZERO global `reg` lock held!
+                let step = step_capture_with_silero(silero, mut cap, m.pcm.view_of(), now_ms)
+                let sp_at = cap.speech_at_ms()
+                let aud_ms = step.audio_ms
+                let is_follow_up = cap.follow_up()
+                let had_speech = cap.voiced_ms() >= 500
+
+                // Phase 3: briefly re-acquire `reg` to commit/probe or return `cap`.
+                let cap_box: Option<CaptureSession> = .Some(move cap)
                 let (wake_needed, immediate_ev, job_opt): (bool, Option<EdgeEvent>, Option<CaptureJob>) =
                     Shared.with_mutex(reg) { mut r =>
+                        let .Some(cap) = std.mem.replace(mut cap_box, .None) else {
+                            return (false, Option<EdgeEvent>.None, Option<CaptureJob>.None)
+                        }
                         let stt_ep = HexEndpoint {
                             base_url: r.stt_base_url.clone(),
                             token: r.stt_token.clone(),
@@ -396,27 +433,15 @@ priv fn handle_device_envelope(
                         }
                         let has_smart_turn_ready = r.smart_turn_status.state == "ready"
                         let .Some(st) = r.terminals.remove(terminal_id) else {
+                            cap.close()
                             return (false, Option<EdgeEvent>.None, Option<CaptureJob>.None)
                         }
-                        if st.conn_id != conn_id {
+                        if st.conn_id != conn_id || st.rec_seq != cap.session || st.active_capture.is_some() {
+                            // A newer capture or reconnect replaced this session while Silero ran.
+                            cap.close()
                             r.terminals.insert(terminal_id.clone(), move st)
                             return (false, Option<EdgeEvent>.None, Option<CaptureJob>.None)
                         }
-                        let mut_cap_opt = std.mem.replace(mut st.active_capture, .None)
-                        let .Some(cap) = mut_cap_opt else {
-                            r.terminals.insert(terminal_id.clone(), move st)
-                            return (false, Option<EdgeEvent>.None, Option<CaptureJob>.None)
-                        }
-                        if cap.session != m.session {
-                            st.active_capture = .Some(move cap)
-                            r.terminals.insert(terminal_id.clone(), move st)
-                            return (false, Option<EdgeEvent>.None, Option<CaptureJob>.None)
-                        }
-                        let step = step_capture_with_silero(silero, mut cap, m.pcm.view_of(), now_ms)
-                        let sp_at = cap.speech_at_ms()
-                        let aud_ms = step.audio_ms
-                        let is_follow_up = cap.follow_up()
-                        let had_speech = cap.voiced_ms() >= 500
                         if step.decision.stops() {
                             save_capture_stats(mut st, cap)
                             let stop_payload = lark_proto.encode_rec_ctrl(lark_proto.RecCtrlMsg {

@@ -6,7 +6,7 @@ priv const PCM_QUEUE_CAP: u64 = 256
 priv const ACCEPT_CHAN_CAP: u64 = 64
 priv const CAPTURE_JOB_CHAN_CAP: u64 = 32
 priv const CAPTURE_WORKER_COUNT: u64 = 4
-priv const POLL_TICK_NS: u64 = 25_000_000
+priv const POLL_TICK_NS: u64 = 500_000_000
 priv const TOKEN_FD: u64 = 1
 priv const TOKEN_WAKER: u64 = 2
 
