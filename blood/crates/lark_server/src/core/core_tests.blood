@@ -559,7 +559,7 @@ test "remote: household SHA-256 token verification, restart restore, revocation,
 
 // ---- 7. Single household Delta Chat bot tests -------------------------------
 
-test "deltachat: native blood-deltachat store, pairing QR, slash commands, voice note & unpair" {
+test "deltachat: native blood-mail store, pairing QR, slash commands, voice note & unpair" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("lark-dc-native")?
         defer std.test.TempDir.close_quiet(move tmp)

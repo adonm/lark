@@ -1243,7 +1243,7 @@ priv fn run_dc_session(
     }
     if (try db.patch_household_settings(lark_db.HouseholdPatch { dc_account_id: .Some(1i64) })) is .Err(_) { () }
     let _ = router.notify()
-    log_daemon("Delta Chat household bot ready (native blood-deltachat, addr=${addr})")
+    log_daemon("Delta Chat household bot ready (native blood-mail, addr=${addr})")
 
     let tmp_dir = std.path.join(cfg.data_dir, "tmp")
     provide { lark_core.RouterToolHost(router.tool_host_box()) } {

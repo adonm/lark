@@ -1,4 +1,4 @@
-/// Single-household pure-Blood Delta Chat Chatmail bot service backed by `blood-deltachat`.
+/// Single-household pure-Blood Delta Chat Chatmail bot service backed by `blood-mail` (`pkg/deltachat`).
 namespace lark_core
 
 /// Pure-Blood Delta Chat household service backed directly by `deltachat.DcStore` (`blood_dc.db`).
@@ -164,7 +164,7 @@ pub fn transcribe_voice_wav(
     }
 }
 
-/// Inbound verified message envelope handed from `blood-deltachat` to `DcService.handle_incoming`.
+/// Inbound verified message envelope handed from `blood-mail` (`deltachat`) to `DcService.handle_incoming`.
 pub struct DcInboundMessage {
     pub contact: DcContact,
     pub text: str,
