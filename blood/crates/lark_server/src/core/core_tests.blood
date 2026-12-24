@@ -1270,3 +1270,244 @@ test "local_anim v0.30.0: emits SetVu/StartTicker/ClearTicker once and skips hos
         assert still_in_menu
     }
 }
+
+// ---- Streamed multi-sentence TTS + immediate full-caption ticker regression --
+
+priv fn serve_mock_stream_llm_once(move box: Shared<Mutex<Option<std.os.Fd>>>) needs { std.sys.Net, std.sys.Clock } {
+    defer Shared.release_mutex_with(move box) { move opt =>
+        if move opt is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    }
+    let taken = Shared.with_mutex(box) { mut opt => std.mem.replace(mut opt, .None) }
+    let .Some(listener) = move taken else { return }
+    defer std.sys.Net.close_quiet(move listener)
+    let .Ok(fd) = (try std.sys.Net.accept(listener)) else { return }
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let _ = try std.sys.Net.recv_upto(fd, mut rx, 4096u64)
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+    let _ = try std.sys.Net.send(fd, hdr)
+    let ev1 = "data: {\"choices\":[{\"delta\":{\"content\":\"Kensington Coles on Hay Street is open late. \"}}]}\n\n"
+    let _ = try std.sys.Net.send(fd, ev1)
+    // Pause briefly so stream_tts_turn_worker enters Speaking on sentence 1 before sentence 2 arrives.
+    std.sys.Clock.sleep(std.time.millis(80i64))
+    let ev2 = "data: {\"choices\":[{\"delta\":{\"content\":\"Also try Good Grocer in South Perth for fresh produce.\"}}]}\n\n"
+    let _ = try std.sys.Net.send(fd, ev2)
+    let ev_done = "data: [DONE]\n\n"
+    let _ = try std.sys.Net.send(fd, ev_done)
+}
+
+priv fn serve_mock_stream_tts_n(move box: Shared<Mutex<Option<std.os.Fd>>>, count: u64) needs { std.sys.Net } {
+    defer Shared.release_mutex_with(move box) { move opt =>
+        if move opt is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    }
+    let taken = Shared.with_mutex(box) { mut opt => std.mem.replace(mut opt, .None) }
+    let .Some(listener) = move taken else { return }
+    defer std.sys.Net.close_quiet(move listener)
+    let pcm = Vec.zeroed_u8(960u64)
+    for _ in 0u64..count {
+        let .Ok(fd) = (try std.sys.Net.accept(listener)) else { break }
+        let rx = std.bytes.Bytes.with_capacity(4096u64)
+        let _ = try std.sys.Net.recv_upto(fd, mut rx, 4096u64)
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nContent-Length: ${pcm.len()}\r\nConnection: close\r\n\r\n"
+        let _ = try std.sys.Net.send(fd, hdr)
+        let _ = try std.sys.Net.send(fd, pcm.view_of())
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn run_core_edge_runner(move box: Shared<Mutex<Option<lark_edge.EdgeRunner>>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, std.tasks.Tasks } {
+    defer Shared.release_mutex_with(move box) { move opt =>
+        if move opt is .Some(r) { lark_edge.EdgeRunner.close(move r) }
+    }
+    let taken = Shared.with_mutex(box) { mut opt => std.mem.replace(mut opt, .None) }
+    if move taken is .Some(runner) {
+        runner.serve()
+    }
+}
+
+test "voice: streamed multi-sentence on_commit tracks speaking_gen, updates full ticker, persists history, and ends speech" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let llm_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        let llm_port = match (try std.sys.Net.local_port(llm_listener)) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move llm_listener)
+                fail e
+            }
+        }
+        let llm_box: Shared<Mutex<Option<std.os.Fd>>> = Shared.new_mutex(.Some(move llm_listener))
+        defer Shared.release_mutex_with(move llm_box) { move opt =>
+            if move opt is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        }
+
+        let tts_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        let tts_port = match (try std.sys.Net.local_port(tts_listener)) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move tts_listener)
+                fail e
+            }
+        }
+        let tts_box: Shared<Mutex<Option<std.os.Fd>>> = Shared.new_mutex(.Some(move tts_listener))
+        defer Shared.release_mutex_with(move tts_box) { move opt =>
+            if move opt is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        }
+
+        let edge = lark_edge.Edge.new(lark_edge.EdgeConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            device_token: "tok-stream",
+            phonon_base_url: "http://127.0.0.1:${tts_port}",
+            disable_models: true,
+            max_connections: 4u64,
+        })
+        defer lark_edge.Edge.release(move edge)
+        let runner = edge.start()?
+        let edge_port = edge.bound_port()
+        let runner_box: Shared<Mutex<Option<lark_edge.EdgeRunner>>> = Shared.new_mutex(.Some(move runner))
+        defer Shared.release_mutex_with(move runner_box) { move opt =>
+            if move opt is .Some(r) { lark_edge.EdgeRunner.close(move r) }
+        }
+
+        let auth = lark_llm.AuthStore.new()
+        auth.allow_http_private = true
+        auth.add_override(lark_llm.ProviderOverride {
+            provider_id: "opencode",
+            base_url: "http://127.0.0.1:${llm_port}",
+            api_key: .Some("test-key"),
+            protocol: .OpenAiChat,
+        })
+        let db = lark_db.LarkDb.open_memory()?
+        let brain = lark_llm.Brain.new(lark_llm.BrainConfig {
+            system_prompt: "Concise test assistant.",
+            env_models: lark_llm.ModelPatch { primary: .Some("opencode/test-fast") },
+            include_tools: false,
+        }, auth)
+
+        let router = Router.new(
+            RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") },
+            move db,
+            .Some(edge.share()),
+            .Some(move brain),
+        )
+        defer {
+            router.close()
+            Router.release(move router)
+        }
+        let _ = router.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?
+
+        let t0: i64 = 1_766_500_000_000i64
+        scope {
+            let edge_task = fork { run_core_edge_runner(runner_box.share()) }
+            defer std.tasks.Task.join_ok(move edge_task)
+            let llm_task = fork { serve_mock_stream_llm_once(llm_box.share()) }
+            defer std.tasks.Task.join_ok(move llm_task)
+            let tts_task = fork { serve_mock_stream_tts_n(tts_box.share(), 2u64) }
+            defer std.tasks.Task.join_ok(move tts_task)
+            defer edge.close()
+
+            let board_fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(edge_port), .None)?
+            defer std.sys.Net.close_quiet(move board_fd)
+            let _ = try std.sys.Net.set_nonblocking(board_fd, true)
+
+            let hello = lark_proto.encode_hello(lark_proto.HelloMsg {
+                proto_version: lark_proto.PROTO_VERSION,
+                flags: lark_proto.HELLO_FLAG_AUDIO | lark_proto.HELLO_FLAG_LOCAL_ANIM,
+                width: 360u16,
+                height: 360u16,
+                shape: lark_proto.SHAPE_ROUND,
+                id: "vocat-stream",
+                board: "esp-vocat",
+                firmware: "0.30.0",
+                token: "tok-stream",
+            })
+            let wire = lark_proto.encode_envelope(lark_proto.MSG_HELLO, 1u16, hello.view_of())?
+            let _ = std.sys.Net.send(board_fd, wire.view_of())?
+
+            let conn = edge.recv_event_timeout(2_000u64)
+            let .Some(.Connected { info }) = conn else {
+                assert false
+                return
+            }
+            router.on_terminal_connected(info, .Some(t0))
+
+            let reply_opt = provide { RouterToolHost(router.tool_host_box()) } {
+                router.on_commit("vocat-stream", "Where should I shop for groceries near Kensington?", .Some(t0 + 100i64))
+            }
+            let .Some(reply) = reply_opt else {
+                assert false
+                return
+            }
+            assert reply.contains("Kensington Coles") && reply.contains("Good Grocer")
+
+            let (mode_ok, full_cap_ok, hist_count) = Shared.with_mutex(router.state) { mut st =>
+                let (m_ok, c_ok) = match st.terminals.get_view("vocat-stream") {
+                    .Some(t) => {
+                        let mo = match t.mode {
+                            .Speaking { active_turn: false, follow_up_eligible: true, caption, .. } => {
+                                caption.contains("Kensington Coles") && caption.contains("Good Grocer")
+                            }
+                            _ => false,
+                        }
+                        let co = t.local_ticker_caption.contains("Kensington Coles") && t.local_ticker_caption.contains("Good Grocer")
+                        (mo, co)
+                    }
+                    .None => (false, false),
+                }
+                let msgs = match (try st.db.list_messages(lark_db.MessageQuery { station_id: .Some("kitchen"), limit: 10i64 })) {
+                    .Ok(page) => page.messages.len(),
+                    .Err(_) => 0u64,
+                }
+                (m_ok, c_ok, msgs)
+            }
+            assert mode_ok
+            assert full_cap_ok
+            assert hist_count == 2u64
+
+            // Drain packets received by the simulated board using Poll (no sleep in test) and confirm
+            // MSG_TICKER (2x: sentence 1 + full reply) and MSG_TTS_CTRL(END) arrived.
+            let dec = lark_proto.EnvelopeDecoder.new()
+            let ticker_count: u64 = 0u64
+            let saw_tts_end = false
+            let poller = std.sys.Poll.open()?
+            defer { if (try std.sys.Poll.close(mut poller)).is_err() { () } }
+            std.sys.Poll.register_fd(
+                mut poller,
+                board_fd.borrow(),
+                std.sys.Token { raw: 1u64 },
+                std.sys.Interest.of(.Readable),
+            )?
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+            let rx = std.bytes.Bytes.with_capacity(65_536u64)
+            let deadline = std.sys.Clock.now() + 1_500_000_000u64
+            while std.sys.Clock.now() < deadline && (!saw_tts_end || ticker_count < 2u64) {
+                rx.clear()
+                match (try std.sys.Net.recv_upto(board_fd, mut rx, 65_536u64)) {
+                    .Ok(0u64) => break,
+                    .Ok(_) => {
+                        if move (try dec.push(rx.view_of())) is .Ok(envs) {
+                            for env in move envs {
+                                if env.msg_type == lark_proto.MSG_TICKER {
+                                    ticker_count += 1u64
+                                } else if env.msg_type == lark_proto.MSG_TTS_CTRL {
+                                    if (try lark_proto.decode_tts_ctrl(env.payload.view_of())) is .Ok(ctrl) && ctrl.op == lark_proto.TTS_OP_END {
+                                        saw_tts_end = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                        if (try std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000u64))).is_err() {
+                            break
+                        }
+                    }
+                    .Err(_) => break,
+                }
+            }
+            assert ticker_count >= 2u64
+            assert saw_tts_end
+        }
+    }
+}
