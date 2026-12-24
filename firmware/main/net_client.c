@@ -428,6 +428,9 @@ static void handle_tcp_message(uint32_t session, uint8_t type, const uint8_t *pa
     case LARK_MSG_VU:
         if (!display_apply_vu(payload, len)) ESP_LOGD(TAG, "Ignored VU overlay");
         break;
+    case LARK_MSG_UI_STATE:
+        if (!display_apply_ui_state(payload, len)) ESP_LOGD(TAG, "Ignored UI state");
+        break;
     case LARK_MSG_POWER:
         if (len >= 1) display_set_brightness((int)payload[0]);
         break;

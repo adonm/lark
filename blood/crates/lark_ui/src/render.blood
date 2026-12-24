@@ -1,0 +1,696 @@
+/// Shared Braun / Teenage Engineering 360x360 round instrument renderer and hit-tester.
+/// Single source of truth used identically by `lark_server` (host) and `lark_fw` (ESP32-S3 VoCat).
+namespace lark_ui
+
+/// Interactive touch target produced directly by the layout engine.
+@derive(Eq, Show)
+pub struct HitBox {
+    pub id: str
+    pub action: str
+    pub arg: str
+    pub x: u16
+    pub y: u16
+    pub w: u16
+    pub h: u16
+}
+
+/// Inclusive-start, exclusive-end dirty rectangle for QSPI DMA blitting.
+@derive(Copy, Eq, Show)
+pub struct DirtyRect {
+    pub x0: u16 = 0u16
+    pub y0: u16 = 0u16
+    pub x1: u16 = 0u16
+    pub y1: u16 = 0u16
+}
+
+/// Options governing one `render_ui` frame pass.
+@derive(Copy, Eq, Show)
+pub struct RenderOptions {
+    pub elapsed_ms: u64 = 0u64
+    pub linked: bool = true
+    pub pressed_idx: i32 = -1i32
+    pub full_redraw: bool = true
+}
+
+/// Output of one render pass (dirty bounds, hit targets, animation flag, active VU mode).
+pub struct RenderResult {
+    pub dirty: DirtyRect
+    pub hits: Vec<HitBox>
+    pub needs_anim: bool = false
+    pub vu_mode: u8 = 0u8
+}
+
+// Fixed geometry constants for Home ticker & VU bands (used by both full and 60 FPS fast-path redraws).
+pub const HOME_TICKER_X: i32 = 48i32
+pub const HOME_TICKER_Y: i32 = 200i32
+pub const HOME_TICKER_W: i32 = 264i32
+pub const HOME_TICKER_H: i32 = 26i32
+
+pub const HOME_VU_X: i32 = 112i32
+pub const HOME_VU_Y: i32 = 234i32
+pub const HOME_VU_W: i32 = 136i32
+pub const HOME_VU_H: i32 = 20i32
+
+pub const HOME_REC_VU_X: i32 = 88i32
+pub const HOME_REC_VU_Y: i32 = 178i32
+pub const HOME_REC_VU_W: i32 = 184i32
+pub const HOME_REC_VU_H: i32 = 44i32
+
+priv fn add_hit(mut hits: Vec<HitBox>, id: str, action: str, arg: str, x: i32, y: i32, w: i32, h: i32) -> i32 {
+    let idx = hits.len().to_i32()
+    let cx = if x < 0i32 { 0u16 } else { x.to_u16() }
+    let cy = if y < 0i32 { 0u16 } else { y.to_u16() }
+    let cw = if w < 0i32 { 0u16 } else { w.to_u16() }
+    let ch = if h < 0i32 { 0u16 } else { h.to_u16() }
+    hits.push(HitBox { id: id.clone(), action: action.clone(), arg: arg.clone(), x: cx, y: cy, w: cw, h: ch })
+    idx
+}
+
+priv fn union_dirty(a: DirtyRect, x0: u16, y0: u16, x1: u16, y1: u16) -> DirtyRect {
+    if a.x0 >= a.x1 || a.y0 >= a.y1 {
+        return DirtyRect { x0, y0, x1, y1 }
+    }
+    DirtyRect {
+        x0: if x0 < a.x0 { x0 } else { a.x0 },
+        y0: if y0 < a.y0 { y0 } else { a.y0 },
+        x1: if x1 > a.x1 { x1 } else { a.x1 },
+        y1: if y1 > a.y1 { y1 } else { a.y1 },
+    }
+}
+
+priv fn draw_button(
+    mut fb: [u16],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    label: str,
+    scale: u32,
+    bg: u16,
+    border: u16,
+    fg: u16,
+    pressed: bool,
+) {
+    let eff_bg = if pressed { col_signal() } else { bg }
+    let eff_border = if pressed { col_signal() } else { border }
+    let eff_fg = if pressed { col_black() } else { fg }
+    fill_panel(mut fb, x, y, w, h, eff_bg, eff_border, 2i32)
+    let th = (ATLAS_CELL_H * scale).to_i32()
+    draw_text_centered(mut fb, x + 4i32, w - 8i32, y + (h - th) / 2i32, label, scale, eff_fg)
+}
+
+priv fn draw_nav_row(
+    mut fb: [u16],
+    mut hits: Vec<HitBox>,
+    pressed_idx: i32,
+    paint: bool,
+    page: u32,
+    total_pages: u32,
+) {
+    let y = 270i32
+    let h = 38i32
+    let has_prev = page > 0u32
+    let has_next = page + 1u32 < total_pages
+    if !has_prev && !has_next {
+        let idx = add_hit(mut hits, "menu-back", "menu-back", "", 116i32, y, 128i32, h)
+        if paint {
+            draw_button(mut fb, 116i32, y, 128i32, h, "BACK", 2u32, col_surface(), col_border(), col_ink(), pressed_idx == idx)
+        }
+        return
+    }
+    if has_prev {
+        let p_idx = add_hit(mut hits, "menu-prev", "menu-page", std.text.show(page - 1u32), 64i32, y, 64i32, h)
+        if paint {
+            draw_button(mut fb, 64i32, y, 64i32, h, "<", 2u32, col_surface(), col_border(), col_ink(), pressed_idx == p_idx)
+        }
+    }
+    let b_idx = add_hit(mut hits, "menu-back", "menu-back", "", 134i32, y, 92i32, h)
+    if paint {
+        draw_button(mut fb, 134i32, y, 92i32, h, "BACK", 2u32, col_surface(), col_border(), col_ink(), pressed_idx == b_idx)
+    }
+    if has_next {
+        let n_idx = add_hit(mut hits, "menu-next", "menu-page", std.text.show(page + 1u32), 232i32, y, 64i32, h)
+        if paint {
+            draw_button(mut fb, 232i32, y, 64i32, h, ">", 2u32, col_surface(), col_border(), col_ink(), pressed_idx == n_idx)
+        }
+    }
+}
+
+priv fn draw_header_bar(mut fb: [u16], station_name: str, led_col: u16, linked: bool) {
+    let name = if station_name.trim().is_empty() { "LARK" } else { std.text.upper(station_name.trim()) }
+    let tw = measure_text(name, 1u32).to_i32()
+    let total_w = 12i32 + tw
+    let sx = (SCREEN_W.to_i32() - total_w) / 2i32
+    fill_circle(mut fb, sx + 4i32, 46i32, 4i32, led_col)
+    draw_text(mut fb, sx + 12i32, 41i32, name, 1u32, if linked { col_muted() } else { col_warn() })
+}
+
+priv fn render_home_screen(
+    state: UiState,
+    elapsed_ms: u64,
+    linked: bool,
+    vu_bars: [u8],
+    pressed_idx: i32,
+    paint: bool,
+    mut fb: [u16],
+    mut hits: Vec<HitBox>,
+) -> (bool, u8) {
+    let now_ms = if state.unix_ms > 0i64 { state.unix_ms + elapsed_ms.to_i64() } else { 0i64 }
+    let clock = format_clock_hhmm(now_ms, state.tz_offset_secs)
+    let date = format_date_short(now_ms, state.tz_offset_secs)
+    let eff_status = if !linked { "idle" } else { state.status }
+
+    let is_idle_face = eff_status == "idle" || (eff_status == "recording" && state.subtle_listen)
+    let led_col = if !linked {
+        col_warn()
+    } else if eff_status == "recording" {
+        if state.subtle_listen { col_mint() } else { col_signal() }
+    } else if eff_status == "thinking" {
+        col_sky()
+    } else if eff_status == "speaking" {
+        col_mint()
+    } else {
+        col_mint()
+    }
+
+    if paint {
+        fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), col_bg())
+        draw_header_bar(mut fb, state.station_name, led_col, linked)
+    }
+
+    // ---- 1. Idle (or subtle follow-up listen, or offline clock) ----
+    if is_idle_face {
+        let face_idx = add_hit(mut hits, "listen", "listen", "", 40i32, 56i32, 280i32, 200i32)
+        if state.has_banner && linked {
+            let banner_idx = add_hit(mut hits, "menu-back", "menu-back", "", 48i32, 148i32, 264i32, 108i32)
+            if paint {
+                // Compact 4x clock at top + crisp Braun confirmation card below.
+                draw_text_centered(mut fb, 40i32, 280i32, 74i32, clock, 4u32, col_ink())
+                let acc = accent_col(state.accent)
+                fill_panel(mut fb, 48i32, 144i32, 264i32, 108i32, col_surface(), if pressed_idx == banner_idx { col_signal() } else { acc }, 2i32)
+                fill_rect(mut fb, 50i32, 146i32, 6i32, 104i32, acc)
+                let btitle = if state.title.trim().is_empty() { "DONE" } else { std.text.upper(state.title.trim()) }
+                draw_text_clipped(mut fb, 64i32, 304i32, 64i32, 154i32, btitle, 1u32, acc)
+                if !state.heading.trim().is_empty() {
+                    draw_text_clipped(mut fb, 64i32, 304i32, 64i32, 172i32, state.heading.trim(), 2u32, col_ink())
+                }
+                if !state.body.trim().is_empty() {
+                    let lines = wrap_lines(state.body.trim(), 236u32, 1u32, 3u64)
+                    let ly = if state.heading.trim().is_empty() { 176i32 } else { 202i32 }
+                    for li in 0u64..lines.len() {
+                        draw_text_clipped(mut fb, 64i32, 304i32, 64i32, ly + li.to_i32() * 14i32, lines[li], 1u32, col_muted())
+                    }
+                }
+            }
+        } else if paint {
+            // Hero 5x Departure Mono clock (35x55 px per char -> 175px wide for "14:55").
+            let clock_col = if pressed_idx == face_idx { col_signal() } else { col_ink() }
+            draw_text_centered(mut fb, 40i32, 280i32, 102i32, clock, 5u32, clock_col)
+
+            // Active countdown timer OR weather + date below clock.
+            let has_timer = state.timer_end_ms > 0i64 && now_ms > 0i64 && state.timer_end_ms > now_ms - 1000i64
+            if has_timer {
+                let rem = format_countdown(state.timer_end_ms - now_ms)
+                let tline = if state.timer_label.trim().is_empty() {
+                    rem
+                } else {
+                    "${rem} · ${std.text.upper(state.timer_label.trim())}"
+                }
+                draw_text_centered(mut fb, 44i32, 272i32, 176i32, tline, 2u32, col_signal())
+                if !date.is_empty() {
+                    draw_text_centered(mut fb, 44i32, 272i32, 208i32, date, 1u32, col_muted())
+                }
+            } else if !linked {
+                draw_icon_11(mut fb, 118i32, 178i32, "wifi_off", 2u32, col_warn())
+                draw_text(mut fb, 148i32, 178i32, "OFFLINE", 2u32, col_warn())
+                if !date.is_empty() {
+                    draw_text_centered(mut fb, 44i32, 272i32, 212i32, date, 1u32, col_muted())
+                }
+            } else {
+                let wx = std.text.upper(state.weather_text.trim())
+                if !wx.is_empty() {
+                    let icon_name = if !state.weather_icon.is_empty() {
+                        state.weather_icon.clone()
+                    } else {
+                        weather_icon_for_summary(wx)
+                    }
+                    let wx_w = measure_text(wx, 2u32).to_i32()
+                    let icon_w = if !icon_name.is_empty() { 26i32 } else { 0i32 }
+                    let tot = icon_w + wx_w
+                    let sx = (SCREEN_W.to_i32() - tot) / 2i32
+                    if !icon_name.is_empty() {
+                        draw_icon_11(mut fb, sx, 176i32, icon_name, 2u32, col_warn())
+                    }
+                    draw_text_clipped(mut fb, 44i32, 316i32, sx + icon_w, 176i32, wx, 2u32, col_ink())
+                }
+                if !date.is_empty() {
+                    draw_text_centered(mut fb, 44i32, 272i32, 208i32, date, 1u32, col_muted())
+                }
+            }
+
+            if eff_status == "recording" && state.subtle_listen {
+                // Subtle breathing bar indicating hands-free follow-up is armed.
+                let phase = (elapsed_ms / 80u64) % 16u64
+                let pulse_w = if phase < 8u64 { 24i32 + phase.to_i32() * 6i32 } else { 24i32 + (15u64 - phase).to_i32() * 6i32 }
+                fill_rect(mut fb, (SCREEN_W.to_i32() - pulse_w) / 2i32, 238i32, pulse_w, 3i32, col_mint())
+            }
+        }
+
+        // Bottom Call / Menu controls.
+        let btn_y = 266i32
+        let btn_h = 40i32
+        if state.show_intercom && linked {
+            let c_idx = add_hit(mut hits, "intercom", "menu-open", "intercom", 72i32, btn_y, 102i32, btn_h)
+            let m_idx = add_hit(mut hits, "menu", "menu-open", "menu", 186i32, btn_y, 102i32, btn_h)
+            if paint {
+                draw_button(mut fb, 72i32, btn_y, 102i32, btn_h, "CALL", 2u32, col_surface(), col_border(), col_ink(), pressed_idx == c_idx)
+                draw_button(mut fb, 186i32, btn_y, 102i32, btn_h, "MENU", 2u32, col_surface(), col_border(), col_ink(), pressed_idx == m_idx)
+            }
+        } else {
+            let m_idx = add_hit(mut hits, "menu", "menu-open", "menu", 116i32, btn_y, 128i32, btn_h)
+            if paint {
+                draw_button(mut fb, 116i32, btn_y, 128i32, btn_h, "MENU", 2u32, col_surface(), col_border(), col_ink(), pressed_idx == m_idx)
+            }
+        }
+        return (eff_status == "recording" && state.subtle_listen, 0u8)
+    }
+
+    // ---- 2. Active Recording (Listening) ----
+    if eff_status == "recording" {
+        let cancel_idx = add_hit(mut hits, "rec-cancel", "rec-cancel", "", 70i32, 264i32, 104i32, 42i32)
+        let send_idx = add_hit(mut hits, "rec-send", "rec-send", "", 186i32, 264i32, 104i32, 42i32)
+        if paint {
+            draw_text_centered(mut fb, 44i32, 272i32, 74i32, clock, 3u32, col_muted())
+            let lbl = if state.status_label.trim().is_empty() { "LISTENING" } else { std.text.upper(state.status_label.trim()) }
+            let lw = measure_text(lbl, 2u32).to_i32()
+            let sx = (SCREEN_W.to_i32() - (26i32 + lw)) / 2i32
+            draw_icon_11(mut fb, sx, 130i32, "mic", 2u32, col_signal())
+            draw_text_clipped(mut fb, 44i32, 316i32, sx + 26i32, 130i32, lbl, 2u32, col_signal())
+            draw_vu_bars(mut fb, HOME_REC_VU_X, HOME_REC_VU_Y, HOME_REC_VU_W, HOME_REC_VU_H, vu_bars, col_bg(), col_bar_dim(), col_signal(), col_warn())
+            draw_button(mut fb, 70i32, 264i32, 104i32, 42i32, "CANCEL", 2u32, col_surface(), col_border(), col_muted(), pressed_idx == cancel_idx)
+            draw_button(mut fb, 186i32, 264i32, 104i32, 42i32, "SEND", 2u32, col_signal(), col_signal(), col_black(), pressed_idx == send_idx)
+        }
+        return (true, 1u8)
+    }
+
+    // ---- 3. Thinking / Tool Phase ----
+    if eff_status == "thinking" {
+        let stop_idx = add_hit(mut hits, "stop", "stop", "", 112i32, 264i32, 136i32, 42i32)
+        if paint {
+            draw_text_centered(mut fb, 44i32, 272i32, 78i32, clock, 4u32, col_muted())
+            let lbl = if state.status_label.trim().is_empty() { "THINKING" } else { std.text.upper(state.status_label.trim()) }
+            let icon_name = phase_icon_for_label(lbl)
+            let lw = measure_text(lbl, 2u32).to_i32()
+            let sx = (SCREEN_W.to_i32() - (26i32 + lw)) / 2i32
+            draw_icon_11(mut fb, sx, 162i32, icon_name, 2u32, col_sky())
+            draw_text_clipped(mut fb, 44i32, 316i32, sx + 26i32, 162i32, lbl, 2u32, col_sky())
+            // Animated 3-dot scan indicator.
+            let step = ((elapsed_ms / 240u64) % 3u64).to_i32()
+            for di in 0i32..3i32 {
+                let dcol = if di == step { col_sky() } else { col_bar_dim() }
+                fill_circle(mut fb, 162i32 + di * 18i32, 214i32, 5i32, dcol)
+            }
+            draw_button(mut fb, 112i32, 264i32, 136i32, 42i32, "STOP", 2u32, col_surface(), col_border(), col_ink(), pressed_idx == stop_idx)
+        }
+        return (true, 0u8)
+    }
+
+    // ---- 4. Speaking (Clock + 60 FPS Native Ticker + 100 Hz Tiny VU + Stop) ----
+    let stop_idx = add_hit(mut hits, "stop", "stop", "", 112i32, 268i32, 136i32, 40i32)
+    if paint {
+        draw_text_centered(mut fb, 44i32, 272i32, 78i32, clock, 4u32, col_ink())
+        // Status pill row with speaker icon.
+        let slbl = if state.status_label.trim().is_empty() { "SPEAKING" } else { std.text.upper(state.status_label.trim()) }
+        let sw = measure_text(slbl, 1u32).to_i32()
+        let sx = (SCREEN_W.to_i32() - (16i32 + sw)) / 2i32
+        draw_icon_11(mut fb, sx, 152i32, "speaker", 1u32, col_mint())
+        draw_text(mut fb, sx + 16i32, 152i32, slbl, 1u32, col_mint())
+        fill_rect(mut fb, 56i32, 178i32, 248i32, 1i32, col_rule())
+        // 60 FPS scrolled caption ticker directly from UTF-8 text.
+        draw_ticker_band(
+            mut fb,
+            HOME_TICKER_X, HOME_TICKER_Y, HOME_TICKER_W, HOME_TICKER_H,
+            state.caption.trim(), 2u32,
+            state.ticker_elapsed_ms + elapsed_ms,
+            state.ticker_speed_px_s, state.ticker_hold_ms,
+            col_bg(), col_ink(),
+        )
+        draw_vu_bars(mut fb, HOME_VU_X, HOME_VU_Y, HOME_VU_W, HOME_VU_H, vu_bars, col_bg(), col_bar_dim(), col_mint(), col_signal())
+        draw_button(mut fb, 112i32, 268i32, 136i32, 40i32, "STOP", 2u32, col_surface(), col_border(), col_ink(), pressed_idx == stop_idx)
+    }
+    (true, 2u8)
+}
+
+priv fn render_timer_alert_screen(
+    state: UiState,
+    pressed_idx: i32,
+    paint: bool,
+    mut fb: [u16],
+    mut hits: Vec<HitBox>,
+) {
+    let idx = add_hit(mut hits, "timer-dismiss", "stop", "", 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32())
+    if !paint { return }
+    let bg = if pressed_idx == idx { col_ink() } else { col_signal() }
+    fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), bg)
+    draw_icon_11(mut fb, 169i32, 66i32, "bell", 2u32, col_black())
+    let rem = if state.heading.trim().is_empty() { "00:00" } else { state.heading.trim() }
+    draw_text_centered(mut fb, 30i32, 300i32, 112i32, rem, 5u32, col_black())
+    let lbl = if state.timer_label.trim().is_empty() { "TIMER DONE" } else { std.text.upper(state.timer_label.trim()) }
+    draw_text_centered(mut fb, 40i32, 280i32, 188i32, lbl, 2u32, col_black())
+    draw_text_centered(mut fb, 40i32, 280i32, 248i32, "TAP TO DISMISS", 2u32, col_black())
+}
+
+priv fn render_menu_screen(
+    state: UiState,
+    pressed_idx: i32,
+    paint: bool,
+    mut fb: [u16],
+    mut hits: Vec<HitBox>,
+) {
+    if paint {
+        fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), col_bg())
+        let title = if state.title.trim().is_empty() { "MENU" } else { std.text.upper(state.title.trim()) }
+        draw_text_centered(mut fb, 52i32, 256i32, 42i32, title, 2u32, col_muted())
+    }
+    let count = if state.items.len() > 4u64 { 4u64 } else { state.items.len() }
+    for i in 0u64..count {
+        let it = state.items[i]
+        let y = 76i32 + i.to_i32() * 46i32
+        let act = if it.action.is_empty() { it.id.clone() } else { it.action.clone() }
+        let arg = if it.arg.is_empty() { it.id.clone() } else { it.arg.clone() }
+        let idx = add_hit(mut hits, it.id, act, arg, 56i32, y, 248i32, 40i32)
+        if paint {
+            let active = !state.active_id.is_empty() && (it.id == state.active_id || it.arg == state.active_id)
+            let is_p = pressed_idx == idx
+            let bg = if is_p { col_signal() } else if active { col_surface_hi() } else { col_surface() }
+            let border = if is_p || active { col_signal() } else { col_border() }
+            let fg = if is_p { col_black() } else { col_ink() }
+            let tag_fg = if is_p { col_black() } else { col_signal() }
+            fill_panel(mut fb, 56i32, y, 248i32, 40i32, bg, border, 2i32)
+            let tag = if !it.tag.is_empty() { it.tag.clone() } else { "0${i + 1u64}" }
+            draw_text(mut fb, 68i32, y + 9i32, tag, 2u32, tag_fg)
+            draw_text_clipped(mut fb, 106i32, 296i32, 106i32, y + 9i32, it.label, 2u32, fg)
+        }
+    }
+    draw_nav_row(mut fb, mut hits, pressed_idx, paint, 0u32, 1u32)
+}
+
+priv fn render_list_screen(
+    state: UiState,
+    pressed_idx: i32,
+    paint: bool,
+    mut fb: [u16],
+    mut hits: Vec<HitBox>,
+) {
+    let per_page: u32 = 3u32
+    let count = state.items.len().to_u32()
+    let total_pages: u32 = if count == 0u32 { 1u32 } else { (count + per_page - 1u32) / per_page }
+    let page = if state.page >= total_pages { total_pages - 1u32 } else { state.page }
+
+    if paint {
+        fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), col_bg())
+        let title = if state.title.trim().is_empty() { "LIST" } else { std.text.upper(state.title.trim()) }
+        draw_text_centered(mut fb, 52i32, 256i32, 44i32, title, 2u32, col_muted())
+    }
+    if count == 0u32 {
+        if paint {
+            let emp = if state.empty_text.trim().is_empty() { "NONE" } else { state.empty_text.trim() }
+            draw_text_centered(mut fb, 52i32, 256i32, 152i32, emp, 2u32, col_muted())
+        }
+    } else {
+        let start = page * per_page
+        for i in 0u32..per_page {
+            let item_i = start + i
+            if item_i >= count { break }
+            let it = state.items[item_i.to_u64()]
+            let y = 80i32 + i.to_i32() * 60i32
+            let act = if it.action.is_empty() { it.id.clone() } else { it.action.clone() }
+            let arg = if it.arg.is_empty() { it.id.clone() } else { it.arg.clone() }
+            let idx = add_hit(mut hits, it.id, act, arg, 56i32, y, 248i32, 52i32)
+            if paint {
+                let is_p = pressed_idx == idx
+                let bg = if is_p { col_signal() } else { col_surface() }
+                let border = if is_p { col_signal() } else { col_border() }
+                let fg = if is_p { col_black() } else { col_ink() }
+                let det_fg = if is_p { col_black() } else { col_muted() }
+                fill_panel(mut fb, 56i32, y, 248i32, 52i32, bg, border, 2i32)
+                if it.detail.trim().is_empty() {
+                    draw_text_clipped(mut fb, 68i32, 294i32, 68i32, y + 15i32, it.label, 2u32, fg)
+                } else {
+                    draw_text_clipped(mut fb, 68i32, 294i32, 68i32, y + 7i32, it.label, 2u32, fg)
+                    draw_text_clipped(mut fb, 68i32, 294i32, 68i32, y + 33i32, it.detail, 1u32, det_fg)
+                }
+            }
+        }
+    }
+    draw_nav_row(mut fb, mut hits, pressed_idx, paint, page, total_pages)
+}
+
+priv fn render_volume_screen(
+    state: UiState,
+    pressed_idx: i32,
+    paint: bool,
+    mut fb: [u16],
+    mut hits: Vec<HitBox>,
+) {
+    let vol = if state.volume > 100u8 { 100i32 } else { state.volume.to_i32() }
+    let down_idx = add_hit(mut hits, "vol-down", "volume-step", "-10", 68i32, 188i32, 98i32, 54i32)
+    let up_idx = add_hit(mut hits, "vol-up", "volume-step", "10", 194i32, 188i32, 98i32, 54i32)
+    if paint {
+        fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), col_bg())
+        draw_text_centered(mut fb, 52i32, 256i32, 48i32, "VOLUME", 2u32, col_muted())
+        draw_text_centered(mut fb, 52i32, 256i32, 92i32, "${vol}%", 4u32, col_ink())
+        // Horizontal level bar
+        fill_panel(mut fb, 68i32, 154i32, 224i32, 18i32, col_surface(), col_border(), 2i32)
+        let fill_w = (216i32 * vol) / 100i32
+        if fill_w > 0i32 {
+            fill_rect(mut fb, 72i32, 158i32, fill_w, 10i32, col_signal())
+        }
+        draw_button(mut fb, 68i32, 188i32, 98i32, 54i32, "-", 3u32, col_surface(), col_border(), col_ink(), pressed_idx == down_idx)
+        draw_button(mut fb, 194i32, 188i32, 98i32, 54i32, "+", 3u32, col_surface(), col_border(), col_ink(), pressed_idx == up_idx)
+    }
+    draw_nav_row(mut fb, mut hits, pressed_idx, paint, 0u32, 1u32)
+}
+
+priv fn render_stats_screen(
+    state: UiState,
+    pressed_idx: i32,
+    paint: bool,
+    mut fb: [u16],
+    mut hits: Vec<HitBox>,
+) {
+    let per_page: u32 = 6u32
+    let count = state.stats.len().to_u32()
+    let total_pages: u32 = if count == 0u32 { 1u32 } else { (count + per_page - 1u32) / per_page }
+    let page = if state.page >= total_pages { total_pages - 1u32 } else { state.page }
+
+    if paint {
+        fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), col_bg())
+        draw_text_centered(mut fb, 52i32, 256i32, 44i32, "STATS", 2u32, col_muted())
+        let start = page * per_page
+        for i in 0u32..per_page {
+            let idx = start + i
+            if idx >= count { break }
+            let row = state.stats[idx.to_u64()]
+            let y = 84i32 + i.to_i32() * 28i32
+            draw_text_clipped(mut fb, 56i32, 160i32, 56i32, y, std.text.upper(row.label), 1u32, col_muted())
+            draw_text_right(mut fb, 148i32, 156i32, y, row.value, 1u32, col_ink())
+            fill_rect(mut fb, 56i32, y + 18i32, 248i32, 1i32, col_rule())
+        }
+    }
+    draw_nav_row(mut fb, mut hits, pressed_idx, paint, page, total_pages)
+}
+
+priv fn render_card_screen(
+    state: UiState,
+    pressed_idx: i32,
+    paint: bool,
+    mut fb: [u16],
+    mut hits: Vec<HitBox>,
+) {
+    if paint {
+        fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), col_bg())
+        let acc = accent_col(state.accent)
+        let title = if state.title.trim().is_empty() { "LARK" } else { std.text.upper(state.title.trim()) }
+        draw_text_centered(mut fb, 52i32, 256i32, 44i32, title, 2u32, acc)
+        fill_panel(mut fb, 52i32, 78i32, 256i32, 178i32, col_surface(), acc, 2i32)
+        let y = 90i32
+        if !state.heading.trim().is_empty() {
+            draw_text_clipped(mut fb, 64i32, 296i32, 64i32, y, state.heading.trim(), 2u32, col_ink())
+            y += 30i32
+        }
+        if !state.body.trim().is_empty() {
+            let lines = wrap_lines(state.body.trim(), 232u32, 1u32, 7u64)
+            for li in 0u64..lines.len() {
+                draw_text_clipped(mut fb, 64i32, 296i32, 64i32, y + li.to_i32() * 15i32, lines[li], 1u32, col_muted())
+            }
+        }
+        if state.progress >= 0i32 && state.progress <= 100i32 {
+            fill_panel(mut fb, 64i32, 232i32, 232i32, 12i32, col_bg(), col_border(), 1i32)
+            let pw = (228i32 * state.progress) / 100i32
+            if pw > 0i32 {
+                fill_rect(mut fb, 66i32, 234i32, pw, 8i32, acc)
+            }
+        }
+    }
+    draw_nav_row(mut fb, mut hits, pressed_idx, paint, 0u32, 1u32)
+}
+
+priv fn render_pair_screen(
+    state: UiState,
+    pressed_idx: i32,
+    paint: bool,
+    mut fb: [u16],
+    mut hits: Vec<HitBox>,
+) {
+    let close_idx = add_hit(mut hits, "pair-close", "menu-back", "", 112i32, 272i32, 136i32, 38i32)
+    if paint {
+        fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), col_bg())
+        let lbl = if state.title.trim().is_empty() { "PAIR LARK" } else { std.text.upper(state.title.trim()) }
+        draw_text_centered(mut fb, 52i32, 256i32, 36i32, lbl, 2u32, col_ink())
+        draw_qr(mut fb, 180i32, 68i32, 194i32, state.qr_size, state.qr_bits_hex)
+        draw_button(mut fb, 112i32, 272i32, 136i32, 38i32, "CLOSE", 2u32, col_surface(), col_border(), col_ink(), pressed_idx == close_idx)
+    }
+}
+
+/// Renders one frame (or a fast 60 FPS partial animation update when `options.full_redraw == false`).
+pub fn render_ui(
+    state: UiState,
+    options: RenderOptions,
+    vu_bars: [u8],
+    mut fb: [u16],
+) -> RenderResult {
+    let elapsed_ms = options.elapsed_ms
+    let linked = options.linked
+    let pressed_idx = options.pressed_idx
+    let full_redraw = options.full_redraw
+    let hits: Vec<HitBox> = []
+
+    // Fast 60 FPS animation-only redraw path for Home (ticker / VU / thinking dots / subtle pulse).
+    if !full_redraw && state.screen == "home" && linked {
+        let dirty = DirtyRect {}
+        if state.status == "speaking" {
+            draw_ticker_band(
+                mut fb,
+                HOME_TICKER_X, HOME_TICKER_Y, HOME_TICKER_W, HOME_TICKER_H,
+                state.caption.trim(), 2u32,
+                state.ticker_elapsed_ms + elapsed_ms,
+                state.ticker_speed_px_s, state.ticker_hold_ms,
+                col_bg(), col_ink(),
+            )
+            dirty = union_dirty(
+                dirty,
+                HOME_TICKER_X.to_u16(), HOME_TICKER_Y.to_u16(),
+                (HOME_TICKER_X + HOME_TICKER_W).to_u16(), (HOME_TICKER_Y + HOME_TICKER_H).to_u16(),
+            )
+            draw_vu_bars(mut fb, HOME_VU_X, HOME_VU_Y, HOME_VU_W, HOME_VU_H, vu_bars, col_bg(), col_bar_dim(), col_mint(), col_signal())
+            dirty = union_dirty(
+                dirty,
+                HOME_VU_X.to_u16(), HOME_VU_Y.to_u16(),
+                (HOME_VU_X + HOME_VU_W).to_u16(), (HOME_VU_Y + HOME_VU_H).to_u16(),
+            )
+            return RenderResult { dirty, hits, needs_anim: true, vu_mode: 2u8 }
+        }
+        if state.status == "recording" {
+            if state.subtle_listen {
+                fill_rect(mut fb, 130i32, 236i32, 100i32, 8i32, col_bg())
+                let phase = (elapsed_ms / 80u64) % 16u64
+                let pulse_w = if phase < 8u64 { 24i32 + phase.to_i32() * 6i32 } else { 24i32 + (15u64 - phase).to_i32() * 6i32 }
+                fill_rect(mut fb, (SCREEN_W.to_i32() - pulse_w) / 2i32, 238i32, pulse_w, 3i32, col_mint())
+                return RenderResult {
+                    dirty: DirtyRect { x0: 130u16, y0: 236u16, x1: 230u16, y1: 244u16 },
+                    hits,
+                    needs_anim: true,
+                    vu_mode: 0u8,
+                }
+            }
+            draw_vu_bars(mut fb, HOME_REC_VU_X, HOME_REC_VU_Y, HOME_REC_VU_W, HOME_REC_VU_H, vu_bars, col_bg(), col_bar_dim(), col_signal(), col_warn())
+            return RenderResult {
+                dirty: DirtyRect {
+                    x0: HOME_REC_VU_X.to_u16(), y0: HOME_REC_VU_Y.to_u16(),
+                    x1: (HOME_REC_VU_X + HOME_REC_VU_W).to_u16(), y1: (HOME_REC_VU_Y + HOME_REC_VU_H).to_u16(),
+                },
+                hits,
+                needs_anim: true,
+                vu_mode: 1u8,
+            }
+        }
+        if state.status == "thinking" {
+            fill_rect(mut fb, 150i32, 206i32, 60i32, 16i32, col_bg())
+            let step = ((elapsed_ms / 240u64) % 3u64).to_i32()
+            for di in 0i32..3i32 {
+                let dcol = if di == step { col_sky() } else { col_bar_dim() }
+                fill_circle(mut fb, 162i32 + di * 18i32, 214i32, 5i32, dcol)
+            }
+            return RenderResult {
+                dirty: DirtyRect { x0: 150u16, y0: 206u16, x1: 210u16, y1: 222u16 },
+                hits,
+                needs_anim: true,
+                vu_mode: 0u8,
+            }
+        }
+    }
+
+    let needs_anim = false
+    let vu_mode: u8 = 0u8
+    if state.screen == "timer_alert" && linked {
+        render_timer_alert_screen(state, pressed_idx, true, mut fb, mut hits)
+    } else if state.screen == "menu" && linked {
+        render_menu_screen(state, pressed_idx, true, mut fb, mut hits)
+    } else if state.screen == "list" && linked {
+        render_list_screen(state, pressed_idx, true, mut fb, mut hits)
+    } else if state.screen == "volume" && linked {
+        render_volume_screen(state, pressed_idx, true, mut fb, mut hits)
+    } else if state.screen == "stats" && linked {
+        render_stats_screen(state, pressed_idx, true, mut fb, mut hits)
+    } else if state.screen == "card" && linked {
+        render_card_screen(state, pressed_idx, true, mut fb, mut hits)
+    } else if state.screen == "pair" && linked {
+        render_pair_screen(state, pressed_idx, true, mut fb, mut hits)
+    } else {
+        let (a, v) = render_home_screen(state, elapsed_ms, linked, vu_bars, pressed_idx, true, mut fb, mut hits)
+        needs_anim = a
+        vu_mode = v
+    }
+
+    RenderResult {
+        dirty: DirtyRect { x0: 0u16, y0: 0u16, x1: SCREEN_W.to_u16(), y1: SCREEN_H.to_u16() },
+        hits,
+        needs_anim,
+        vu_mode,
+    }
+}
+
+/// Pure layout-only hit-test (zero framebuffer needed): returns `(index, HitBox)` for topmost target at `(x, y)`.
+pub fn hit_test_ui(state: UiState, elapsed_ms: u64, linked: bool, x: u16, y: u16) -> Option<(u32, HitBox)> {
+    let empty_fb: Vec<u16> = []
+    let empty_vu: Vec<u8> = []
+    let hits: Vec<HitBox> = []
+    if state.screen == "timer_alert" && linked {
+        render_timer_alert_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
+    } else if state.screen == "menu" && linked {
+        render_menu_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
+    } else if state.screen == "list" && linked {
+        render_list_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
+    } else if state.screen == "volume" && linked {
+        render_volume_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
+    } else if state.screen == "stats" && linked {
+        render_stats_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
+    } else if state.screen == "card" && linked {
+        render_card_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
+    } else if state.screen == "pair" && linked {
+        render_pair_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
+    } else {
+        let _ = render_home_screen(state, elapsed_ms, linked, empty_vu.view_of(), -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
+    }
+
+    let i = hits.len()
+    while i > 0u64 {
+        i -= 1u64
+        let h = hits[i]
+        if x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h {
+            return .Some((i.to_u32(), h.clone()))
+        }
+    }
+    .None
+}

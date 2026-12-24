@@ -244,6 +244,7 @@ int main(void)
     test_url_parsing();
     test_tx_fixtures();
     test_rx_fixtures();
-    printf("PASS host proto tests (v2, 22 message layouts)\n");
+    assert(LARK_MSG_UI_STATE == 0x90);
+    printf("PASS host proto tests (v2, 23 message layouts)\n");
     return 0;
 }

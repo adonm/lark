@@ -128,7 +128,7 @@ Open or scan the link in Delta Chat on your phone. `/help` lists every command.
 ./scripts/check.sh
 ```
 
-The gate covers shell checks, the full 7-crate Blood workspace check, lint
+The gate covers shell checks, the full 8-crate Blood workspace check, lint
 (zero suppressed lints in `blood/blood-lint.json`), tests, and native builds,
 host C tests under ASan/UBSan, `pkg/xml` SVG diagram checks, doc-sync &
 external-dep parity checks, and tracked-file hygiene. `--fast` runs only areas

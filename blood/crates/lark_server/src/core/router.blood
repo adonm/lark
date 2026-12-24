@@ -472,6 +472,7 @@ priv fn build_ui_env(st: RouterState, now_ms: i64) -> UiRenderEnv needs { std.sy
     }
     UiRenderEnv {
         now_ms,
+        tz_offset_secs: resolved_tz_offset_secs(now_ms, st.tz_offset_secs, st.tz_name),
         clock_text: format_clock_hhmm(now_ms, st.tz_offset_secs, st.tz_name),
         date_text: format_short_date(now_ms, st.tz_offset_secs, st.tz_name),
         weather_text,

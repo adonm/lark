@@ -75,6 +75,10 @@ pub struct HomeState {
     pub banner: Option<CustomCardParams> = .None
     pub show_intercom: bool = true
     pub auto_listen: bool = true
+    pub unix_ms: i64 = 0i64
+    pub tz_offset_secs: i64 = 0i64
+    pub timer_label: str = ""
+    pub timer_end_ms: i64 = 0i64
 }
 
 /// Item entry for `render_list` and `render_menu_grid` (Menu, Intercom, Timers).

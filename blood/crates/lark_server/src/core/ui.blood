@@ -363,7 +363,7 @@ priv fn emit_local_anim_sync(
     caption: str,
     mut effects: Vec<UiEffect>,
 ) {
-    if !state.capabilities.local_anim {
+    if !state.capabilities.local_anim || state.capabilities.native_ui {
         return
     }
     let want_vu: u8 = if status is .Speaking {
@@ -452,6 +452,8 @@ pub fn emit_render_home_cached(
                 banner: .None,
                 show_intercom: subtle,
                 auto_listen: state.cached_auto_listen,
+                unix_ms: env.now_ms,
+                tz_offset_secs: env.tz_offset_secs,
             },
         },
     })
@@ -656,6 +658,7 @@ pub fn build_stats_items(
 /// Context passed into pure UI rendering and pointer event handling.
 pub struct UiRenderEnv {
     pub now_ms: i64,
+    pub tz_offset_secs: i64 = 0i64,
     pub clock_text: str = "--:--",
     pub date_text: str = "",
     pub weather_text: str = "",
@@ -713,7 +716,20 @@ pub fn emit_render_home(
         .Speaking { caption, .. } => caption.clone(),
         _ => "",
     }
-    let timer_pill = if status is .Idle { timer_countdown_pill(mut db, env.now_ms) } else { "" }
+    let (timer_pill, next_timer_label, next_timer_end_ms): (str, str, i64) = if status is .Idle {
+        let timers = sorted_active_timer_rows(mut db, .Some(env.now_ms))
+        if timers.is_empty() {
+            ("", "", 0i64)
+        } else {
+            let (_, raw_label, fire_ms) = timers[0u64]
+            let rem = format_timer_mmss(fire_ms - env.now_ms)
+            let name = raw_label.trim()
+            let clean_lbl = if name.is_empty() || std.text.lower(name) == "timer" { "TIMER" } else { name }
+            ("${rem} · ${clean_lbl}", clean_lbl, fire_ms)
+        }
+    } else {
+        ("", "", 0i64)
+    }
     let caption = match caption_opt {
         .Some(c) => c.clone(),
         .None => match status {
@@ -764,6 +780,10 @@ pub fn emit_render_home(
                 banner: if status is .Idle { state.active_card.clone() } else { .None },
                 show_intercom: (status is .Idle) || subtle,
                 auto_listen,
+                unix_ms: env.now_ms,
+                tz_offset_secs: env.tz_offset_secs,
+                timer_label: next_timer_label,
+                timer_end_ms: next_timer_end_ms,
             },
         },
     })

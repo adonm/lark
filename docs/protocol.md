@@ -4,7 +4,7 @@ Shared binary wire contract between `blood/crates/lark_proto/src/lib.blood` (Blo
 and `firmware/main/proto.h` (ESP32-S3 firmware), verified byte-for-byte against
 `firmware/tests/testdata/proto_fixtures.h` in both C and Blood tests.
 
-All traffic flows over one TCP connection on port `:8766` (default). The protocol defines 22 message types (10 terminal → host, 12 host → terminal).
+All traffic flows over one TCP connection on port `:8766` (default). The protocol defines 23 message types (10 terminal → host, 13 host → terminal).
 
 ## Envelope
 
@@ -187,3 +187,7 @@ Fixed size: 17 bytes. Enables or disables a local 60 FPS 12-bar sparkline VU met
 | 11 | `dim_rgb565` | u16 | Logical RGB565 inactive bar color |
 | 13 | `active_rgb565` | u16 | Logical RGB565 active bar color |
 | 15 | `peak_rgb565` | u16 | Logical RGB565 peak bar color |
+
+### `0x90` UI_STATE
+
+Variable compact binary payload (`0x55` magic, version `1`, length-prefixed UTF-8 fields + scalars, ~120–350 B) encoding `lark_ui.UiState`. Sent to `v0.32.0+` native-UI terminals (`HELLO.flags` `local_anim` + firmware `>= 0.32.0`) instead of `MSG_FRAME` pixel bitmaps, `MSG_TICKER` strips, and `MSG_VU` packets. The terminal renders all Braun/TE screens, local 1 Hz clock & timer countdowns, 60 FPS UTF-8 ticker scrolling, 100 Hz VU bars, and 0 ms touch press feedback directly on-device using the shared `lark_ui` Blood crate.

@@ -1,0 +1,389 @@
+/// Declarative `UiState` binary wire contract (`MSG_UI_STATE = 0x90`, compact zero-JSON codec)
+/// plus pure calendar, clock, and countdown formatting shared between host and VoCat.
+namespace lark_ui
+
+priv const UI_WIRE_MAGIC: u8 = 0x55u8
+priv const UI_WIRE_VERSION: u8 = 1u8
+
+/// Single menu tile or list row entry carried inside `UiState`.
+@derive(Eq, Show)
+pub struct UiItem {
+    pub id: str = ""
+    pub label: str = ""
+    pub detail: str = ""
+    pub action: str = ""
+    pub arg: str = ""
+    pub tag: str = ""
+}
+
+/// Key/value telemetry row carried inside `UiState` for the Stats screen.
+@derive(Eq, Show)
+pub struct UiStatRow {
+    pub label: str = ""
+    pub value: str = ""
+}
+
+/// Complete declarative UI state pushed from `larkd` to a VoCat via `MSG_UI_STATE` (~120-350 B).
+/// The VoCat ticks the clock, counts down timers, scrolls the 60 FPS ticker, and animates
+/// the 100 Hz VU bars locally from this snapshot without needing per-frame host pixel pushes.
+@derive(Eq, Show)
+pub struct UiState {
+    pub screen: str = "home"
+    pub rev: u16 = 0u16
+    pub status: str = "idle"
+    pub station_name: str = "LARK"
+    pub unix_ms: i64 = 0i64
+    pub tz_offset_secs: i64 = 0i64
+    pub weather_text: str = ""
+    pub weather_icon: str = ""
+    pub timer_label: str = ""
+    pub timer_end_ms: i64 = 0i64
+    pub status_label: str = ""
+    pub caption: str = ""
+    pub ticker_speed_px_s: u16 = 175u16
+    pub ticker_hold_ms: u16 = 200u16
+    pub ticker_elapsed_ms: u64 = 0u64
+    pub vu_mode: u8 = 0u8
+    pub subtle_listen: bool = false
+    pub show_intercom: bool = true
+    pub auto_listen: bool = true
+    pub volume: u8 = 55u8
+    pub title: str = ""
+    pub heading: str = ""
+    pub body: str = ""
+    pub accent: str = "orange"
+    pub progress: i32 = -1i32
+    pub has_banner: bool = false
+    pub ringing: bool = false
+    pub page: u32 = 0u32
+    pub active_id: str = ""
+    pub empty_text: str = ""
+    pub items: Vec<UiItem> = []
+    pub stats: Vec<UiStatRow> = []
+    pub qr_size: u16 = 0u16
+    pub qr_bits_hex: str = ""
+}
+
+priv fn put_str16(mut out: std.bytes.Bytes, s: str) {
+    let n = if s.len() > 2048u64 { 2048u64 } else { s.len() }
+    out.push_u16_le(n.to_u16())
+    if n > 0u64 {
+        let v: view str = s[0u64..s.floor_char_boundary(n)]
+        let raw = std.bytes.of_str(v.to_owned())
+        let off = out.len() - 2u64
+        out.put_u16_le(off, raw.len().to_u16())
+        out.push_bytes(raw.view_of())
+    }
+}
+
+priv fn get_u8(b: [u8], mut pos: u64) -> Option<u8> {
+    if pos + 1u64 > b.len() { return .None }
+    let v = b[pos]
+    pos += 1u64
+    .Some(v)
+}
+
+priv fn get_u16(b: [u8], mut pos: u64) -> Option<u16> {
+    if pos + 2u64 > b.len() { return .None }
+    let v = std.bytes.load_u16_le(b, pos)
+    pos += 2u64
+    .Some(v)
+}
+
+priv fn get_u32(b: [u8], mut pos: u64) -> Option<u32> {
+    if pos + 4u64 > b.len() { return .None }
+    let v = std.bytes.load_u32_le(b, pos)
+    pos += 4u64
+    .Some(v)
+}
+
+priv fn get_u64(b: [u8], mut pos: u64) -> Option<u64> {
+    if pos + 8u64 > b.len() { return .None }
+    let v = std.bytes.load_u64_le(b, pos)
+    pos += 8u64
+    .Some(v)
+}
+
+priv fn get_str16(b: [u8], mut pos: u64) -> Option<str> {
+    let n = get_u16(b, mut pos)?.to_u64()
+    if pos + n > b.len() { return .None }
+    if n == 0u64 { return .Some("") }
+    let s = match (try std.text.from_utf8_slice(b[pos..(pos + n)])) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    pos += n
+    .Some(s)
+}
+
+/// Encodes a `UiState` into compact binary wire bytes for `MSG_UI_STATE` (`0x90`).
+pub fn encode_ui_state(state: UiState) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte(UI_WIRE_MAGIC)
+    out.push_byte(UI_WIRE_VERSION)
+    out.push_u16_le(state.rev)
+    out.push_byte(state.vu_mode)
+    let flags: u8 =
+        (if state.subtle_listen { 1u8 } else { 0u8 })
+        | (if state.show_intercom { 2u8 } else { 0u8 })
+        | (if state.auto_listen { 4u8 } else { 0u8 })
+        | (if state.has_banner { 8u8 } else { 0u8 })
+        | (if state.ringing { 16u8 } else { 0u8 })
+    out.push_byte(flags)
+    out.push_byte(state.volume)
+    out.push_u16_le(state.ticker_speed_px_s)
+    out.push_u16_le(state.ticker_hold_ms)
+    out.push_u64_le(state.ticker_elapsed_ms)
+    out.push_u64_le(state.unix_ms.to_u64())
+    out.push_u64_le(state.tz_offset_secs.to_u64())
+    out.push_u64_le(state.timer_end_ms.to_u64())
+    out.push_u32_le(state.progress.to_u32())
+    out.push_u32_le(state.page)
+    out.push_u16_le(state.qr_size)
+    put_str16(mut out, state.screen)
+    put_str16(mut out, state.status)
+    put_str16(mut out, state.station_name)
+    put_str16(mut out, state.weather_text)
+    put_str16(mut out, state.weather_icon)
+    put_str16(mut out, state.timer_label)
+    put_str16(mut out, state.status_label)
+    put_str16(mut out, state.caption)
+    put_str16(mut out, state.title)
+    put_str16(mut out, state.heading)
+    put_str16(mut out, state.body)
+    put_str16(mut out, state.accent)
+    put_str16(mut out, state.active_id)
+    put_str16(mut out, state.empty_text)
+    put_str16(mut out, state.qr_bits_hex)
+    let n_items = if state.items.len() > 32u64 { 32u64 } else { state.items.len() }
+    out.push_u16_le(n_items.to_u16())
+    for i in 0u64..n_items {
+        let it = state.items[i]
+        put_str16(mut out, it.id)
+        put_str16(mut out, it.label)
+        put_str16(mut out, it.detail)
+        put_str16(mut out, it.action)
+        put_str16(mut out, it.arg)
+        put_str16(mut out, it.tag)
+    }
+    let n_stats = if state.stats.len() > 32u64 { 32u64 } else { state.stats.len() }
+    out.push_u16_le(n_stats.to_u16())
+    for i in 0u64..n_stats {
+        let row = state.stats[i]
+        put_str16(mut out, row.label)
+        put_str16(mut out, row.value)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a compact binary `UiState` payload received over `MSG_UI_STATE` (`0x90`).
+pub fn decode_ui_state(b: [u8]) -> Option<UiState> {
+    if b.len() < 53u64 { return .None }
+    let pos: u64 = 0u64
+    let magic = get_u8(b, mut pos)?
+    let ver = get_u8(b, mut pos)?
+    if magic != UI_WIRE_MAGIC || ver != UI_WIRE_VERSION { return .None }
+    let rev = get_u16(b, mut pos)?
+    let vu_mode = get_u8(b, mut pos)?
+    let flags = get_u8(b, mut pos)?
+    let volume = get_u8(b, mut pos)?
+    let ticker_speed_px_s = get_u16(b, mut pos)?
+    let ticker_hold_ms = get_u16(b, mut pos)?
+    let ticker_elapsed_ms = get_u64(b, mut pos)?
+    let unix_ms = get_u64(b, mut pos)?.to_i64()
+    let tz_offset_secs = get_u64(b, mut pos)?.to_i64()
+    let timer_end_ms = get_u64(b, mut pos)?.to_i64()
+    let progress = get_u32(b, mut pos)?.to_i32()
+    let page = get_u32(b, mut pos)?
+    let qr_size = get_u16(b, mut pos)?
+
+    let screen = get_str16(b, mut pos)?
+    let status = get_str16(b, mut pos)?
+    let station_name = get_str16(b, mut pos)?
+    let weather_text = get_str16(b, mut pos)?
+    let weather_icon = get_str16(b, mut pos)?
+    let timer_label = get_str16(b, mut pos)?
+    let status_label = get_str16(b, mut pos)?
+    let caption = get_str16(b, mut pos)?
+    let title = get_str16(b, mut pos)?
+    let heading = get_str16(b, mut pos)?
+    let body = get_str16(b, mut pos)?
+    let accent = get_str16(b, mut pos)?
+    let active_id = get_str16(b, mut pos)?
+    let empty_text = get_str16(b, mut pos)?
+    let qr_bits_hex = get_str16(b, mut pos)?
+
+    let n_items = get_u16(b, mut pos)?.to_u64()
+    if n_items > 32u64 { return .None }
+    let items: Vec<UiItem> = Vec.with_capacity(n_items)
+    for _ in 0u64..n_items {
+        let id = get_str16(b, mut pos)?
+        let label = get_str16(b, mut pos)?
+        let detail = get_str16(b, mut pos)?
+        let action = get_str16(b, mut pos)?
+        let arg = get_str16(b, mut pos)?
+        let tag = get_str16(b, mut pos)?
+        items.push(UiItem { id, label, detail, action, arg, tag })
+    }
+
+    let n_stats = get_u16(b, mut pos)?.to_u64()
+    if n_stats > 32u64 { return .None }
+    let stats: Vec<UiStatRow> = Vec.with_capacity(n_stats)
+    for _ in 0u64..n_stats {
+        let label = get_str16(b, mut pos)?
+        let value = get_str16(b, mut pos)?
+        stats.push(UiStatRow { label, value })
+    }
+
+    .Some(UiState {
+        screen,
+        rev,
+        status,
+        station_name,
+        unix_ms,
+        tz_offset_secs,
+        weather_text,
+        weather_icon,
+        timer_label,
+        timer_end_ms,
+        status_label,
+        caption,
+        ticker_speed_px_s,
+        ticker_hold_ms,
+        ticker_elapsed_ms,
+        vu_mode,
+        subtle_listen: (flags & 1u8) != 0u8,
+        show_intercom: (flags & 2u8) != 0u8,
+        auto_listen: (flags & 4u8) != 0u8,
+        volume,
+        title,
+        heading,
+        body,
+        accent,
+        progress,
+        has_banner: (flags & 8u8) != 0u8,
+        ringing: (flags & 16u8) != 0u8,
+        page,
+        active_id,
+        empty_text,
+        items: move items,
+        stats: move stats,
+        qr_size,
+        qr_bits_hex,
+    })
+}
+
+/// Maps Open-Meteo WMO weather code (or weather summary text) to a canonical icon id.
+pub fn weather_icon_for_summary(summary: str) -> str {
+    let up = std.text.upper(summary.trim())
+    if up.contains("STORM") || up.contains("THUNDER") { return "storm" }
+    if up.contains("SNOW") || up.contains("SLEET") || up.contains("HAIL") { return "snow" }
+    if up.contains("RAIN") || up.contains("SHOWER") || up.contains("DRIZZLE") { return "rain" }
+    if up.contains("FOG") || up.contains("MIST") || up.contains("HAZE") { return "fog" }
+    if up.contains("CLOUD") || up.contains("OVERCAST") { return "cloud" }
+    if up.contains("CLEAR") || up.contains("SUN") { return "sun" }
+    ""
+}
+
+/// Maps a thinking/tool work-phase label to a canonical icon id.
+pub fn phase_icon_for_label(label: str) -> str {
+    let up = std.text.upper(label.trim())
+    if up.contains("WEB") || up.contains("SEARCH") || up.contains("BROWSE") { return "search" }
+    if up.contains("TIMER") || up.contains("ALARM") || up.contains("CLOCK") { return "bell" }
+    if up.contains("WEATHER") { return "sun" }
+    if up.contains("INTERCOM") || up.contains("CALL") || up.contains("MSG") { return "speaker" }
+    if up.contains("NOTE") || up.contains("MEM") || up.contains("WIKI") { return "note" }
+    "spark"
+}
+
+priv fn push_two_digits(mut out: std.bytes.Bytes, v: i64) {
+    let n = if v < 0i64 { 0i64 } else { v % 100i64 }
+    let zero: u8 = '0'
+    out.push_byte((zero.to_i64() + (n / 10i64)).to_u8())
+    out.push_byte((zero.to_i64() + (n % 10i64)).to_u8())
+}
+
+/// Formats local `HH:MM` (24-hour) from UTC epoch ms + timezone offset seconds.
+pub fn format_clock_hhmm(unix_ms: i64, tz_offset_secs: i64) -> str {
+    if unix_ms <= 0i64 { return "--:--" }
+    let local_s = (unix_ms / 1000i64) + tz_offset_secs
+    let day_s = local_s % 86400i64
+    let pos_s = if day_s < 0i64 { day_s + 86400i64 } else { day_s }
+    let hh = pos_s / 3600i64
+    let mm = (pos_s % 3600i64) / 60i64
+    let b = std.bytes.Bytes.with_capacity(5u64)
+    push_two_digits(mut b, hh)
+    b.push_byte(':')
+    push_two_digits(mut b, mm)
+    b.to_str() ?? "--:--"
+}
+
+/// Formats short uppercase local date (`"THU 24 DEC"`) using Howard Hinnant's civil-from-days algorithm.
+pub fn format_date_short(unix_ms: i64, tz_offset_secs: i64) -> str {
+    if unix_ms <= 0i64 { return "" }
+    let local_s = (unix_ms / 1000i64) + tz_offset_secs
+    let days = if local_s >= 0i64 {
+        local_s / 86400i64
+    } else {
+        (local_s - 86399i64) / 86400i64
+    }
+    let dow_raw = (days + 4i64) % 7i64
+    let dow = if dow_raw < 0i64 { dow_raw + 7i64 } else { dow_raw }
+    let wday = match dow {
+        0i64 => "SUN",
+        1i64 => "MON",
+        2i64 => "TUE",
+        3i64 => "WED",
+        4i64 => "THU",
+        5i64 => "FRI",
+        _ => "SAT",
+    }
+
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let day = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+
+    let mon = match month {
+        1i64 => "JAN",
+        2i64 => "FEB",
+        3i64 => "MAR",
+        4i64 => "APR",
+        5i64 => "MAY",
+        6i64 => "JUN",
+        7i64 => "JUL",
+        8i64 => "AUG",
+        9i64 => "SEP",
+        10i64 => "OCT",
+        11i64 => "NOV",
+        _ => "DEC",
+    }
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    b.push_str(wday)
+    b.push_byte(' ')
+    b.push_i64(day)
+    b.push_byte(' ')
+    b.push_str(mon)
+    b.to_str() ?? ""
+}
+
+/// Formats remaining timer duration as `MM:SS` or `H:MM:SS` (clamped at `00:00`).
+pub fn format_countdown(rem_ms: i64) -> str {
+    let total_s = if rem_ms <= 0i64 { 0i64 } else { (rem_ms + 999i64) / 1000i64 }
+    let hrs = total_s / 3600i64
+    let mins = (total_s % 3600i64) / 60i64
+    let secs = total_s % 60i64
+    let b = std.bytes.Bytes.with_capacity(10u64)
+    if hrs > 0i64 {
+        b.push_i64(hrs)
+        b.push_byte(':')
+    }
+    push_two_digits(mut b, mins)
+    b.push_byte(':')
+    push_two_digits(mut b, secs)
+    b.to_str() ?? "00:00"
+}

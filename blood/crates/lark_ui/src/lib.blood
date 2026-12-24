@@ -1,0 +1,60 @@
+/// Shared Braun / Teenage Engineering pure-Blood UI engine compiled for BOTH:
+/// - `x86_64` host (`lark_server` hit-testing, state construction, tests)
+/// - `xtensa-esp32s3` VoCat (`firmware/blood_fw` native 240 MHz 60 FPS RGB565 rendering)
+///
+/// Zero capabilities, zero FFI, zero external font parsing at runtime.
+namespace lark_ui
+
+pub const SCREEN_W: u32 = 360u32
+pub const SCREEN_H: u32 = 360u32
+pub const SCREEN_PIXELS: u64 = 129600u64
+
+// Inscribed safe square inside the 360x360 round bezel (radius 180 -> 254x254 safe).
+pub const SAFE_X: u32 = 52u32
+pub const SAFE_Y: u32 = 52u32
+pub const SAFE_W: u32 = 256u32
+pub const SAFE_H: u32 = 256u32
+
+pub const VU_BAR_COUNT: u64 = 12u64
+pub const VU_GAP_PX: u32 = 3u32
+pub const TICKER_GAP_PX: u16 = 48u16
+
+/// Converts logical RGB888 to little-endian host u16 whose raw bytes match big-endian SPI RGB565.
+@inline
+pub fn rgb565_fb(r: u8, g: u8, b: u8) -> u16 {
+    let hi: u16 = ((r & 0xf8u8) | (g >> 5u8)).to_u16()
+    let lo: u16 = (((g & 0x1cu8) << 3u8) | (b >> 3u8)).to_u16()
+    (lo << 8u16) | hi
+}
+
+/// Converts logical RGB565 (`0xRRRRRGGGGGGBBBBB`) to framebuffer byte order.
+@inline
+pub fn rgb565_word_to_fb(c: u16) -> u16 {
+    ((c & 0x00ffu16) << 8u16) | (c >> 8u16)
+}
+
+// Braun / Teenage Engineering dark-mode instrument palette (pre-swapped for SPI RGB565-BE DMA).
+pub fn col_bg() -> u16 { rgb565_fb(14u8, 15u8, 18u8) }
+pub fn col_surface() -> u16 { rgb565_fb(24u8, 26u8, 32u8) }
+pub fn col_surface_hi() -> u16 { rgb565_fb(38u8, 42u8, 52u8) }
+pub fn col_border() -> u16 { rgb565_fb(52u8, 56u8, 68u8) }
+pub fn col_rule() -> u16 { rgb565_fb(34u8, 37u8, 46u8) }
+pub fn col_bar_dim() -> u16 { rgb565_fb(44u8, 48u8, 60u8) }
+pub fn col_ink() -> u16 { rgb565_fb(242u8, 239u8, 233u8) }
+pub fn col_muted() -> u16 { rgb565_fb(139u8, 144u8, 156u8) }
+pub fn col_signal() -> u16 { rgb565_fb(255u8, 90u8, 31u8) }
+pub fn col_mint() -> u16 { rgb565_fb(78u8, 224u8, 168u8) }
+pub fn col_warn() -> u16 { rgb565_fb(245u8, 183u8, 79u8) }
+pub fn col_danger() -> u16 { rgb565_fb(242u8, 78u8, 78u8) }
+pub fn col_sky() -> u16 { rgb565_fb(104u8, 168u8, 245u8) }
+pub fn col_white() -> u16 { rgb565_fb(255u8, 255u8, 255u8) }
+pub fn col_black() -> u16 { rgb565_fb(0u8, 0u8, 0u8) }
+
+/// Resolves a named accent token (`"orange" | "mint" | "sky" | "warn" | "danger"`) to SPI RGB565.
+pub fn accent_col(name: str) -> u16 {
+    if name == "mint" { return col_mint() }
+    if name == "sky" { return col_sky() }
+    if name == "warn" { return col_warn() }
+    if name == "danger" { return col_danger() }
+    col_signal()
+}

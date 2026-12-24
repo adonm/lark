@@ -15,7 +15,7 @@ pub const DEFAULT_DEVICE_PORT: u16 = 8766
 pub const REC_PCM_SAMPLES: u64 = 320
 pub const REC_PCM_BYTES: u64 = 640
 
-// ---- Message type bytes (22 messages, TCP-only) ----------------------------
+// ---- Message type bytes (23 messages, TCP-only) ----------------------------
 
 // Terminal -> Edge
 pub const MSG_HELLO: u8 = 0x01
@@ -42,6 +42,7 @@ pub const MSG_VOLUME: u8 = 0x8c
 pub const MSG_LED: u8 = 0x8d
 pub const MSG_TICKER: u8 = 0x8e
 pub const MSG_VU: u8 = 0x8f
+pub const MSG_UI_STATE: u8 = 0x90
 
 // ---- Capability & telemetry flag bits --------------------------------------
 

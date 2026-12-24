@@ -1,0 +1,103 @@
+namespace lark_ui
+
+test "lark_ui: clock, civil date, countdown, and UiState binary wire round-trip" {
+    // 2026-12-24 06:55:00 UTC + 8h Perth = 14:55 THU 24 DEC
+    let utc_ms: i64 = 1_798_095_300_000i64
+    let perth_tz: i64 = 8i64 * 3600i64
+    assert format_clock_hhmm(utc_ms, perth_tz) == "14:55"
+    assert format_date_short(utc_ms, perth_tz) == "THU 24 DEC"
+    assert format_clock_hhmm(0i64, 0i64) == "--:--"
+    assert format_countdown(272_000i64) == "04:32"
+    assert format_countdown(3_661_000i64) == "1:01:01"
+    assert format_countdown(0i64) == "00:00"
+
+    let st = UiState {
+        screen: "home",
+        rev: 7u16,
+        status: "speaking",
+        station_name: "Kitchen",
+        unix_ms: utc_ms,
+        tz_offset_secs: perth_tz,
+        weather_text: "35° CLEAR",
+        weather_icon: "sun",
+        caption: "It is 35 degrees and clear in Perth right now.",
+        vu_mode: 2u8,
+    }
+    let raw = encode_ui_state(st.clone())
+    assert raw.len() < 350u64
+    let dec = decode_ui_state(raw.view_of())
+    assert dec is .Some(d) && d == st
+}
+
+test "lark_ui: renders all 8 Braun/TE screens, 60 FPS partial ticker/VU, and exact hit-testing" {
+    let fb: Vec<u16> = Vec.filled(SCREEN_PIXELS, 0u16)
+    let vu: Vec<u8> = [20u8, 35u8, 50u8, 65u8, 80u8, 92u8, 90u8, 75u8, 60u8, 45u8, 30u8, 15u8]
+
+    // 1. Home Idle + hit targets
+    let idle = UiState {
+        screen: "home",
+        status: "idle",
+        station_name: "Kitchen",
+        unix_ms: 1_798_095_300_000i64,
+        tz_offset_secs: 28800i64,
+        weather_text: "35° CLEAR",
+        weather_icon: "sun",
+    }
+    let r_idle = render_ui(idle.clone(), RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+    assert r_idle.dirty.x1 == 360u16 && r_idle.dirty.y1 == 360u16
+    assert !r_idle.needs_anim && r_idle.vu_mode == 0u8
+    assert hit_test_ui(idle.clone(), 0u64, true, 180u16, 140u16) is .Some((_, h1)) && h1.action == "listen"
+    assert hit_test_ui(idle.clone(), 0u64, true, 110u16, 284u16) is .Some((_, h2)) && h2.arg == "intercom"
+    assert hit_test_ui(idle.clone(), 0u64, true, 230u16, 284u16) is .Some((_, h3)) && h3.arg == "menu"
+
+    // 2. Home Speaking full + 60 FPS fast partial redraw
+    let speak = UiState {
+        screen: "home",
+        status: "speaking",
+        station_name: "Kitchen",
+        unix_ms: 1_798_095_300_000i64,
+        tz_offset_secs: 28800i64,
+        caption: "The quick brown fox jumps over the lazy dog across Perth.",
+        vu_mode: 2u8,
+    }
+    let r_sp_full = render_ui(speak.clone(), RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+    assert r_sp_full.needs_anim && r_sp_full.vu_mode == 2u8
+    let r_sp_fast = render_ui(speak.clone(), RenderOptions { elapsed_ms: 500u64, full_redraw: false }, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+    assert r_sp_fast.dirty.y0 == HOME_TICKER_Y.to_u16() && r_sp_fast.dirty.y1 == (HOME_VU_Y + HOME_VU_H).to_u16()
+    assert hit_test_ui(speak, 500u64, true, 180u16, 286u16) is .Some((_, hs)) && hs.action == "stop"
+
+    // 3. Menu + Volume + Stats + TimerAlert + Card + Pair + Offline
+    let menu = UiState {
+        screen: "menu",
+        title: "Menu",
+        items: [
+            UiItem { id: "intercom", label: "Intercom", action: "menu-open", arg: "intercom", tag: "01" },
+            UiItem { id: "timers", label: "Timers", action: "menu-open", arg: "timers", tag: "02" },
+            UiItem { id: "volume", label: "Volume", action: "menu-open", arg: "volume", tag: "03" },
+            UiItem { id: "stats", label: "Stats", action: "menu-open", arg: "stats", tag: "04" },
+        ],
+    }
+    let _ = render_ui(menu.clone(), RenderOptions { pressed_idx: 2i32 }, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+    assert hit_test_ui(menu, 0u64, true, 180u16, 180u16) is .Some((2u32, hm)) && hm.arg == "volume"
+
+    let vol = UiState { screen: "volume", volume: 70u8 }
+    let _ = render_ui(vol.clone(), RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+    assert hit_test_ui(vol.clone(), 0u64, true, 100u16, 210u16) is .Some((_, hv1)) && hv1.arg == "-10"
+    assert hit_test_ui(vol, 0u64, true, 240u16, 210u16) is .Some((_, hv2)) && hv2.arg == "10"
+
+    let alert = UiState { screen: "timer_alert", heading: "00:00", timer_label: "PASTA", ringing: true }
+    let _ = render_ui(alert.clone(), RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+    assert hit_test_ui(alert, 0u64, true, 10u16, 10u16) is .Some((_, ha)) && ha.action == "stop"
+
+    let card = UiState { screen: "card", title: "TIMER", heading: "PASTA", body: "8 minutes remaining", accent: "mint", progress: 45i32 }
+    let _ = render_ui(card, RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+
+    let pair = UiState { screen: "pair", title: "PAIR LARK", qr_size: 8u16, qr_bits_hex: "aa55aa55aa55aa55" }
+    let _ = render_ui(pair, RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+
+    let stats = UiState { screen: "stats", stats: [UiStatRow { label: "Station", value: "Kitchen" }] }
+    let _ = render_ui(stats, RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+
+    let off = render_ui(idle, RenderOptions { elapsed_ms: 60_000u64, linked: false }, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+    assert !off.needs_anim
+}

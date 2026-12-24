@@ -1,5 +1,8 @@
 Package {
-    name: "lark_fw",
+    name: "lark_fw"
+    deps: [
+        Dep { name: "lark_ui", source: .Path { path: "../lark_ui" }, caps: [] }
+    ]
     ffi: Ffi {
         symbols: [
             "lark_fw_blood_version",
@@ -8,8 +11,10 @@ Package {
             "lark_fw_anim_ticker_render",
             "lark_fw_anim_vu_update",
             "lark_fw_anim_vu_render",
+            "lark_fw_ui_render",
+            "lark_fw_ui_hit_test",
             "lark_esp_hal_uptime_us",
             "lark_esp_hal_log_boot",
         ],
-    },
+    }
 }

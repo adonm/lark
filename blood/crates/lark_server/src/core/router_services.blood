@@ -608,7 +608,7 @@ pub fn Router.tick_clock_and_timers(
                     transition_mode(mut t, TerminalMode.Idle, "custom_expired", mut effects)
                     emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
                     effects.push(UiEffect.Notify)
-                } else if cur_min != t.last_clock_min {
+                } else if !t.capabilities.native_ui && cur_min != t.last_clock_min {
                     emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
                 }
                 st.terminals.insert(tid.clone(), move t)
@@ -625,9 +625,11 @@ pub fn Router.tick_clock_and_timers(
                     continue
                 }
             }
-            let next_cap = timer_countdown_pill(mut st.db, now_ms)
-            if next_cap != t.idle_caption || cur_min != t.last_clock_min {
-                emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+            if !t.capabilities.native_ui {
+                let next_cap = timer_countdown_pill(mut st.db, now_ms)
+                if next_cap != t.idle_caption || cur_min != t.last_clock_min {
+                    emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+                }
             }
             st.terminals.insert(tid.clone(), move t)
         }

@@ -1,0 +1,437 @@
+/// Zero-allocation RGB565-BE software drawing primitives on a 360x360 framebuffer.
+namespace lark_ui
+
+/// Fills an axis-aligned rectangle clipped to `[0..360) x [0..360)`.
+pub fn fill_rect(mut fb: [u16], x: i32, y: i32, w: i32, h: i32, px: u16) {
+    if w <= 0i32 || h <= 0i32 || fb.len() < SCREEN_PIXELS { return }
+    let x0 = if x < 0i32 { 0i32 } else { x }
+    let y0 = if y < 0i32 { 0i32 } else { y }
+    let x1 = if x + w > SCREEN_W.to_i32() { SCREEN_W.to_i32() } else { x + w }
+    let y1 = if y + h > SCREEN_H.to_i32() { SCREEN_H.to_i32() } else { y + h }
+    if x1 <= x0 || y1 <= y0 { return }
+    for yy in y0..y1 {
+        let base = yy.to_u64() * SCREEN_W.to_u64()
+        for xx in x0..x1 {
+            fb[base + xx.to_u64()] = px
+        }
+    }
+}
+
+/// Strokes a 1..N px border inside `(x, y, w, h)`.
+pub fn stroke_rect(mut fb: [u16], x: i32, y: i32, w: i32, h: i32, bw: i32, px: u16) {
+    if bw <= 0i32 || w <= 0i32 || h <= 0i32 { return }
+    fill_rect(mut fb, x, y, w, bw, px)
+    fill_rect(mut fb, x, y + h - bw, w, bw, px)
+    fill_rect(mut fb, x, y + bw, bw, h - bw * 2i32, px)
+    fill_rect(mut fb, x + w - bw, y + bw, bw, h - bw * 2i32, px)
+}
+
+/// Draws a filled circle centered at `(cx, cy)` with integer radius `r`.
+pub fn fill_circle(mut fb: [u16], cx: i32, cy: i32, r: i32, px: u16) {
+    if r <= 0i32 || fb.len() < SCREEN_PIXELS { return }
+    let r2 = r * r
+    for dy in (0i32 - r)..=r {
+        let yy = cy + dy
+        if yy < 0i32 || yy >= SCREEN_H.to_i32() { continue }
+        let rem = r2 - dy * dy
+        let base = yy.to_u64() * SCREEN_W.to_u64()
+        for dx in (0i32 - r)..=r {
+            if dx * dx <= rem {
+                let xx = cx + dx
+                if xx >= 0i32 && xx < SCREEN_W.to_i32() {
+                    fb[base + xx.to_u64()] = px
+                }
+            }
+        }
+    }
+}
+
+/// Draws a crisp Braun/TE chamfered pill/panel (1px clipped corners at `r >= 2`).
+pub fn fill_panel(mut fb: [u16], x: i32, y: i32, w: i32, h: i32, bg: u16, border: u16, bw: i32) {
+    fill_rect(mut fb, x, y, w, h, bg)
+    if bw > 0i32 {
+        stroke_rect(mut fb, x, y, w, h, bw, border)
+    }
+}
+
+/// Maps a Unicode code point to its index in `DEPARTURE_ATLAS` (0..97).
+pub fn atlas_index(cp: u32) -> Option<u64> {
+    if cp >= 32u32 && cp <= 126u32 {
+        return .Some((cp - 32u32).to_u64())
+    }
+    if cp == 0x00B0u32 { return .Some(95u64) } // °
+    if cp == 0x00B7u32 { return .Some(96u64) } // ·
+    if cp == 0x2014u32 || cp == 0x2013u32 { return .Some(97u64) } // — / –
+    if cp == 0x2018u32 || cp == 0x2019u32 { return .Some(7u64) } // ‘ ’ -> '
+    if cp == 0x201Cu32 || cp == 0x201Du32 { return .Some(2u64) } // “ ” -> "
+    if cp == 0x2026u32 { return .Some(14u64) } // … -> .
+    if cp == 0x00A0u32 { return .Some(0u64) }  // NBSP -> space
+    .None
+}
+
+/// Returns `true` when `cp` is an emoji/modifier codepoint to skip or replace in text runs.
+priv fn is_ignorable_text_cp(cp: u32) -> bool {
+    cp == 0xFE0Fu32 || cp == 0xFE0Eu32 || cp == 0x200Du32
+        || (cp >= 0x1F300u32 && cp <= 0x1FAFFu32)
+        || (cp >= 0x2600u32 && cp <= 0x27BFu32)
+}
+
+/// Measures the exact pixel width of `text` rendered with `DEPARTURE_ATLAS` at integer `scale`.
+pub fn measure_text(text: str, scale: u32) -> u32 {
+    let sc = if scale == 0u32 { 1u32 } else { scale }
+    let adv = ATLAS_ADVANCE_PX * sc
+    let total: u32 = 0u32
+    let i: u64 = 0u64
+    let n = text.len()
+    while i < n {
+        let dec = std.text.decode_char(text, i)
+        i += dec.len
+        if is_ignorable_text_cp(dec.c) { continue }
+        total += adv
+    }
+    total
+}
+
+/// Draws a single `DEPARTURE_ATLAS` glyph at `(x, y)` clipped to `[clip_x0..clip_x1)`.
+priv fn draw_glyph_clipped(
+    mut fb: [u16],
+    clip_x0: i32,
+    clip_x1: i32,
+    x: i32,
+    y: i32,
+    gi: u64,
+    scale: u32,
+    fg: u16,
+) {
+    let sc = scale.to_i32()
+    let gx1 = x + ATLAS_CELL_W.to_i32() * sc
+    if gx1 <= clip_x0 || x >= clip_x1 { return }
+    let base_off = gi * ATLAS_CELL_H.to_u64()
+    for row in 0u64..ATLAS_CELL_H.to_u64() {
+        let bits = DEPARTURE_ATLAS[base_off + row]
+        if bits == 0u8 { continue }
+        let py0 = y + row.to_i32() * sc
+        for col in 0u32..ATLAS_CELL_W {
+            if (bits & (0x80u8 >> col.to_u8())) != 0u8 {
+                let px0 = x + col.to_i32() * sc
+                let rx0 = if px0 < clip_x0 { clip_x0 } else { px0 }
+                let rx1 = if px0 + sc > clip_x1 { clip_x1 } else { px0 + sc }
+                if rx1 > rx0 {
+                    fill_rect(mut fb, rx0, py0, rx1 - rx0, sc, fg)
+                }
+            }
+        }
+    }
+}
+
+/// Draws UTF-8 text horizontally clipped to `[clip_x0..clip_x1)`.
+pub fn draw_text_clipped(
+    mut fb: [u16],
+    clip_x0: i32,
+    clip_x1: i32,
+    x: i32,
+    y: i32,
+    text: str,
+    scale: u32,
+    fg: u16,
+) {
+    if fb.len() < SCREEN_PIXELS || text.is_empty() { return }
+    let sc = if scale == 0u32 { 1u32 } else { scale }
+    let adv = (ATLAS_ADVANCE_PX * sc).to_i32()
+    let cx = x
+    let i: u64 = 0u64
+    let n = text.len()
+    while i < n {
+        let dec = std.text.decode_char(text, i)
+        i += dec.len
+        if is_ignorable_text_cp(dec.c) { continue }
+        if cx >= clip_x1 { break }
+        if cx + adv > clip_x0 {
+            if atlas_index(dec.c) is .Some(gi) {
+                draw_glyph_clipped(mut fb, clip_x0, clip_x1, cx, y, gi, sc, fg)
+            }
+        }
+        cx += adv
+    }
+}
+
+/// Draws UTF-8 text left-aligned at `(x, y)` with full screen clip.
+pub fn draw_text(mut fb: [u16], x: i32, y: i32, text: str, scale: u32, fg: u16) {
+    draw_text_clipped(mut fb, 0i32, SCREEN_W.to_i32(), x, y, text, scale, fg)
+}
+
+/// Draws UTF-8 text horizontally centered inside `[box_x..box_x + box_w)`.
+pub fn draw_text_centered(mut fb: [u16], box_x: i32, box_w: i32, y: i32, text: str, scale: u32, fg: u16) {
+    let tw = measure_text(text, scale).to_i32()
+    let tx = if tw < box_w { box_x + (box_w - tw) / 2i32 } else { box_x }
+    draw_text_clipped(mut fb, box_x, box_x + box_w, tx, y, text, scale, fg)
+}
+
+/// Draws UTF-8 text right-aligned inside `[box_x..box_x + box_w)`.
+pub fn draw_text_right(mut fb: [u16], box_x: i32, box_w: i32, y: i32, text: str, scale: u32, fg: u16) {
+    let tw = measure_text(text, scale).to_i32()
+    let tx = box_x + box_w - tw
+    draw_text_clipped(mut fb, box_x, box_x + box_w, tx, y, text, scale, fg)
+}
+
+/// Computes horizontal scroll offset (in pixels) for a continuous 60 FPS ticker.
+pub fn compute_ticker_scroll_px(
+    text: str,
+    scale: u32,
+    view_w: u16,
+    elapsed_ms: u64,
+    speed_px_s: u16,
+    hold_ms: u16,
+    gap_px: u16,
+) -> u32 {
+    let text_w = measure_text(text, scale)
+    if text_w <= view_w.to_u32() || speed_px_s == 0u16 {
+        return 0u32
+    }
+    let hold = hold_ms.to_u64()
+    if elapsed_ms <= hold {
+        return 0u32
+    }
+    let period = text_w.to_u64() + gap_px.to_u64()
+    if period == 0u64 { return 0u32 }
+    let dist = ((elapsed_ms - hold) * speed_px_s.to_u64()) / 1000u64
+    (dist % period).to_u32()
+}
+
+/// Renders one 60 FPS scrolled ticker band directly from UTF-8 text into `fb` (zero strip buffer!).
+pub fn draw_ticker_band(
+    mut fb: [u16],
+    x: i32,
+    y: i32,
+    view_w: i32,
+    h: i32,
+    text: str,
+    scale: u32,
+    elapsed_ms: u64,
+    speed_px_s: u16,
+    hold_ms: u16,
+    bg: u16,
+    fg: u16,
+) {
+    fill_rect(mut fb, x, y, view_w, h, bg)
+    if text.is_empty() || view_w <= 0i32 || h <= 0i32 { return }
+    let sc = if scale == 0u32 { 1u32 } else { scale }
+    let text_h = (ATLAS_CELL_H * sc).to_i32()
+    let ty = y + (h - text_h) / 2i32
+    let text_w = measure_text(text, sc).to_i32()
+    if text_w <= view_w {
+        draw_text_centered(mut fb, x, view_w, ty, text, sc, fg)
+        return
+    }
+    let scroll = compute_ticker_scroll_px(text, sc, view_w.to_u16(), elapsed_ms, speed_px_s, hold_ms, TICKER_GAP_PX).to_i32()
+    let period = text_w + TICKER_GAP_PX.to_i32()
+    let x1 = x - scroll
+    draw_text_clipped(mut fb, x, x + view_w, x1, ty, text, sc, fg)
+    if x1 + period < x + view_w {
+        draw_text_clipped(mut fb, x, x + view_w, x1 + period, ty, text, sc, fg)
+    }
+}
+
+/// Word-wraps `text` into at most `max_lines` lines fitting within `max_px` at `scale`.
+pub fn wrap_lines(text: str, max_px: u32, scale: u32, max_lines: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() || max_lines == 0u64 { return out }
+    let sc = if scale == 0u32 { 1u32 } else { scale }
+    let adv = ATLAS_ADVANCE_PX * sc
+    let max_chars = if adv > 0u32 { (max_px / adv).to_u64() } else { 1u64 }
+    let lim = if max_chars == 0u64 { 1u64 } else { max_chars }
+
+    for para in text.lines() {
+        let cur = ""
+        let cur_len: u64 = 0u64
+        for word in para.split(" ") {
+            let w = word.trim()
+            if w.is_empty() { continue }
+            let wl = (measure_text(w, sc) / adv).to_u64()
+            if cur_len == 0u64 {
+                cur = w.clone()
+                cur_len = wl
+            } else if cur_len + 1u64 + wl <= lim {
+                cur.push(" ")
+                cur.push(w)
+                cur_len += 1u64 + wl
+            } else {
+                out.push(cur)
+                if out.len() >= max_lines { return out }
+                cur = w.clone()
+                cur_len = wl
+            }
+        }
+        if cur_len > 0u64 {
+            out.push(cur)
+            if out.len() >= max_lines { return out }
+        }
+    }
+    out
+}
+
+// ---- Crisp 11x11 monochrome pixel icons (matching Departure Mono 11px grid) -
+
+priv fn icon_rows(name: str) -> [u16; 11] {
+    if name == "sun" {
+        return [
+            0x020u16, 0x124u16, 0x088u16, 0x070u16, 0x2fau16,
+            0x0f8u16, 0x2fau16, 0x070u16, 0x088u16, 0x124u16, 0x020u16,
+        ]
+    }
+    if name == "cloud" {
+        return [
+            0x000u16, 0x000u16, 0x070u16, 0x0f8u16, 0x1fcu16,
+            0x3feu16, 0x7ffu16, 0x7ffu16, 0x3feu16, 0x000u16, 0x000u16,
+        ]
+    }
+    if name == "rain" {
+        return [
+            0x070u16, 0x0f8u16, 0x3fcu16, 0x7feu16, 0x7feu16,
+            0x3fcu16, 0x000u16, 0x248u16, 0x124u16, 0x248u16, 0x000u16,
+        ]
+    }
+    if name == "storm" {
+        return [
+            0x070u16, 0x1fcu16, 0x3feu16, 0x7ffu16, 0x3feu16,
+            0x060u16, 0x0c0u16, 0x1f0u16, 0x060u16, 0x0c0u16, 0x080u16,
+        ]
+    }
+    if name == "fog" {
+        return [
+            0x000u16, 0x3feu16, 0x000u16, 0x7ffu16, 0x000u16,
+            0x3fcu16, 0x000u16, 0x7feu16, 0x000u16, 0x1f8u16, 0x000u16,
+        ]
+    }
+    if name == "snow" {
+        return [
+            0x020u16, 0x124u16, 0x0a8u16, 0x070u16, 0x7ffu16,
+            0x070u16, 0x0a8u16, 0x124u16, 0x020u16, 0x000u16, 0x000u16,
+        ]
+    }
+    if name == "mic" {
+        return [
+            0x070u16, 0x0f8u16, 0x0f8u16, 0x0f8u16, 0x0f8u16,
+            0x2fau16, 0x272u16, 0x1fcu16, 0x020u16, 0x020u16, 0x1fcu16,
+        ]
+    }
+    if name == "speaker" {
+        return [
+            0x020u16, 0x060u16, 0x0e4u16, 0x3e2u16, 0x3eau16,
+            0x3eau16, 0x3eau16, 0x3e2u16, 0x0e4u16, 0x060u16, 0x020u16,
+        ]
+    }
+    if name == "bell" {
+        return [
+            0x020u16, 0x070u16, 0x0f8u16, 0x0f8u16, 0x1fcu16,
+            0x1fcu16, 0x3feu16, 0x7ffu16, 0x000u16, 0x070u16, 0x020u16,
+        ]
+    }
+    if name == "search" {
+        return [
+            0x0e0u16, 0x110u16, 0x208u16, 0x208u16, 0x208u16,
+            0x110u16, 0x0f0u16, 0x018u16, 0x00cu16, 0x006u16, 0x002u16,
+        ]
+    }
+    if name == "note" {
+        return [
+            0x3f8u16, 0x20cu16, 0x20au16, 0x2fau16, 0x20au16,
+            0x2fau16, 0x20au16, 0x27au16, 0x20au16, 0x3feu16, 0x000u16,
+        ]
+    }
+    if name == "wifi_off" {
+        return [
+            0x400u16, 0x2fcu16, 0x102u16, 0x080u16, 0x0d8u16,
+            0x024u16, 0x010u16, 0x028u16, 0x004u16, 0x022u16, 0x001u16,
+        ]
+    }
+    // "spark" default
+    [
+        0x020u16, 0x020u16, 0x070u16, 0x0f8u16, 0x3feu16,
+        0x7ffu16, 0x3feu16, 0x0f8u16, 0x070u16, 0x020u16, 0x020u16,
+    ]
+}
+
+/// Draws an 11x11 monochrome pixel icon at `(x, y)` scaled by `scale`.
+pub fn draw_icon_11(mut fb: [u16], x: i32, y: i32, name: str, scale: u32, fg: u16) {
+    if name.is_empty() || fb.len() < SCREEN_PIXELS { return }
+    let sc = if scale == 0u32 { 1u32 } else { scale }.to_i32()
+    let rows = icon_rows(name)
+    for r in 0u64..11u64 {
+        let bits = rows[r]
+        if bits == 0u16 { continue }
+        for c in 0u32..11u32 {
+            if (bits & (0x400u16 >> c.to_u16())) != 0u16 {
+                fill_rect(mut fb, x + c.to_i32() * sc, y + r.to_i32() * sc, sc, sc, fg)
+            }
+        }
+    }
+}
+
+/// Draws the 12-bar audio-synced VU sparkline directly into `fb`.
+pub fn draw_vu_bars(
+    mut fb: [u16],
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    bars: [u8],
+    bg: u16,
+    dim: u16,
+    active: u16,
+    peak: u16,
+) {
+    if w <= 0i32 || h < 4i32 || fb.len() < SCREEN_PIXELS { return }
+    fill_rect(mut fb, x, y, w, h, bg)
+    let total_gap = (VU_BAR_COUNT.to_i32() - 1i32) * VU_GAP_PX.to_i32()
+    if w <= total_gap + VU_BAR_COUNT.to_i32() { return }
+    let avail = w - total_gap
+    let min_bar: i32 = if h >= 18i32 { 3i32 } else { 2i32 }
+    let span: i32 = if h > min_bar { h - min_bar } else { 0i32 }
+    for i in 0u64..VU_BAR_COUNT {
+        let raw = if i < bars.len() { bars[i] } else { 0u8 }
+        let lvl = if raw > 100u8 { 100i32 } else { raw.to_i32() }
+        let ii = i.to_i32()
+        let x0 = x + (ii * avail) / VU_BAR_COUNT.to_i32() + ii * VU_GAP_PX.to_i32()
+        let x1_raw = x + ((ii + 1i32) * avail) / VU_BAR_COUNT.to_i32() + ii * VU_GAP_PX.to_i32()
+        let bw = if x1_raw > x0 { x1_raw - x0 } else { 1i32 }
+        let bh_raw = min_bar + (lvl * span + 50i32) / 100i32
+        let bh = if bh_raw > h { h } else { bh_raw }
+        let px = if lvl >= 86i32 { peak } else if lvl >= 10i32 { active } else { dim }
+        fill_rect(mut fb, x0, y + h - bh, bw, bh, px)
+    }
+}
+
+priv fn hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10u8 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10u8 }
+    0u8
+}
+
+/// Renders a bit-packed QR matrix (`qr_size x qr_size`, MSB-first hex) centered inside `max_side`.
+pub fn draw_qr(mut fb: [u16], cx: i32, y: i32, max_side: i32, qr_size: u16, bits_hex: str) {
+    let qs = qr_size.to_i32()
+    if qs <= 0i32 || max_side < qs + 4i32 || bits_hex.is_empty() { return }
+    let quiet: i32 = 2i32
+    let mod_px = max_side / (qs + quiet * 2i32)
+    if mod_px <= 0i32 { return }
+    let side = (qs + quiet * 2i32) * mod_px
+    let x0 = cx - side / 2i32
+    let white = col_white()
+    let black = col_black()
+    fill_rect(mut fb, x0, y, side, side, white)
+    let hex_len = bits_hex.len()
+    for my in 0i32..qs {
+        for mx in 0i32..qs {
+            let bit_idx = (my * qs + mx).to_u64()
+            let nib_idx = bit_idx / 4u64
+            if nib_idx >= hex_len { continue }
+            let nib = hex_val(bits_hex.byte(nib_idx))
+            let bit_shift = (3u64 - (bit_idx % 4u64)).to_u8()
+            if ((nib >> bit_shift) & 1u8) != 0u8 {
+                fill_rect(mut fb, x0 + (mx + quiet) * mod_px, y + (my + quiet) * mod_px, mod_px, mod_px, black)
+            }
+        }
+    }
+}

@@ -73,6 +73,21 @@ static struct {
     uint8_t last_bars[ANIM_VU_BARS];
     bool dirty;
 } vu_state;
+#ifdef LARK_BLOOD_FW
+enum { NATIVE_UI_JSON_CAP = 4096 };
+static struct {
+    bool active;
+    bool dirty;
+    bool needs_anim;
+    uint8_t vu_mode;
+    uint8_t json[NATIVE_UI_JSON_CAP];
+    size_t json_len;
+    int64_t rx_us;
+    int64_t last_full_us;
+    int32_t pressed_idx;
+    int64_t pressed_until_us;
+} native_ui;
+#endif
 static int64_t work_rx_us;
 static bool first_frame;
 static atomic_int brightness = BRIGHT;
@@ -148,11 +163,22 @@ static void paint_task(void *arg)
         bool has_queued = disp_state.linked && pkt_queue.count > 0;
         bool has_anim = disp_state.linked &&
                         (ticker_state.active || vu_state.cfg.mode != LARK_VU_OFF);
+#ifdef LARK_BLOOD_FW
+        bool ui_dirty_now = native_ui.active && native_ui.dirty;
+        bool ui_anim_now = native_ui.active && disp_state.linked && native_ui.needs_anim;
+        bool ui_active_now = native_ui.active;
+#else
+        bool ui_dirty_now = false;
+        bool ui_anim_now = false;
+        bool ui_active_now = false;
+#endif
         xSemaphoreGive(fb_lock);
-        if (has_queued) {
+        if (has_queued || ui_dirty_now) {
             ulTaskNotifyTake(pdTRUE, 0);
-        } else if (has_anim) {
+        } else if (has_anim || ui_anim_now) {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ANIM_FRAME_INTERVAL_MS));
+        } else if (ui_active_now) {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
         } else {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
         }
@@ -277,6 +303,49 @@ static void paint_task(void *arg)
                 }
             }
         }
+#ifdef LARK_BLOOD_FW
+        if (native_ui.active) {
+            int64_t now_us = esp_timer_get_time();
+            if (native_ui.pressed_idx >= 0 && now_us >= native_ui.pressed_until_us) {
+                native_ui.pressed_idx = -1;
+                native_ui.dirty = true;
+            }
+            bool want_full = native_ui.dirty || (now_us - native_ui.last_full_us >= 1000000LL);
+            bool want_anim = disp_state.linked && native_ui.needs_anim;
+            if (want_full || want_anim) {
+                int64_t dt_us = now_us - native_ui.rx_us;
+                uint64_t elapsed_ms = dt_us > 0 ? (uint64_t)(dt_us / 1000LL) : 0ULL;
+                uint8_t cur_bars[ANIM_VU_BARS] = { 0 };
+                if (disp_state.linked && native_ui.vu_mode != LARK_VU_OFF) {
+                    audio_vu_get(native_ui.vu_mode, cur_bars);
+                }
+                uint16_t meta[7] = { 0 };
+                if (lark_fw_ui_render(
+                        native_ui.json_len ? native_ui.json : NULL, native_ui.json_len,
+                        elapsed_ms, disp_state.linked,
+                        cur_bars, ANIM_VU_BARS,
+                        native_ui.pressed_idx, want_full,
+                        fb, (size_t)FRAME_WIDTH * FRAME_HEIGHT,
+                        meta, 7)) {
+                    native_ui.dirty = false;
+                    if (want_full) native_ui.last_full_us = now_us;
+                    native_ui.needs_anim = meta[4] != 0;
+                    native_ui.vu_mode = (uint8_t)meta[5];
+                    if (disp_state.linked) {
+                        atomic_store(&shown_rev, meta[6]);
+                        atomic_store_explicit(&telemetry_io.last_frame_rev, meta[6], memory_order_relaxed);
+                    }
+                    if (meta[0] < meta[2] && meta[1] < meta[3]) {
+                        frame_union(&disp_state.dirty_bounds, (frame_rect_t){
+                            .x = meta[0], .y = meta[1],
+                            .w = (uint16_t)(meta[2] - meta[0]),
+                            .h = (uint16_t)(meta[3] - meta[1]),
+                        });
+                    }
+                }
+            }
+        }
+#endif
         display_blit_plan_t plan = display_state_take_blit(&disp_state);
         int64_t flush_rx_us = work_rx_us;
         if (plan.area.x0 < plan.area.x1) work_rx_us = 0;
@@ -315,9 +384,21 @@ void display_set_link(bool connected)
     work_rx_us = 0;
     atomic_store(&shown_rev, 0);
     atomic_store(&last_activity, now_ms());
+#ifdef LARK_BLOOD_FW
+    native_ui.dirty = true;
+    native_ui.pressed_idx = -1;
+    if (!connected) {
+        native_ui.needs_anim = false;
+        native_ui.vu_mode = LARK_VU_OFF;
+        if (!native_ui.active) {
+            gfx_offline(fb);
+        }
+    }
+#else
     if (!connected) {
         gfx_offline(fb);
     }
+#endif
     xSemaphoreGive(fb_lock);
     if (!connected) xTaskNotifyGive(painter);
 }
@@ -469,6 +550,43 @@ bool display_apply_vu(const uint8_t *data, size_t len)
     return true;
 }
 
+bool display_apply_ui_state(const uint8_t *data, size_t len)
+{
+#ifdef LARK_BLOOD_FW
+    if (!data || !len || len > NATIVE_UI_JSON_CAP) return false;
+    int64_t rx_us = esp_timer_get_time();
+    xSemaphoreTake(fb_lock, portMAX_DELAY);
+    bool applied = false;
+    if (disp_state.linked) {
+        memcpy(native_ui.json, data, len);
+        native_ui.json_len = len;
+        native_ui.rx_us = rx_us;
+        native_ui.active = true;
+        native_ui.dirty = true;
+        native_ui.pressed_idx = -1;
+        ticker_state.active = false;
+        vu_state.cfg.mode = LARK_VU_OFF;
+        work_rx_us = rx_us;
+        if (first_frame) {
+            first_frame = false;
+            ESP_LOGI(TAG, "Applied native Blood UI state (%u B)", (unsigned)len);
+        }
+        applied = true;
+    }
+    xSemaphoreGive(fb_lock);
+    if (applied) {
+        atomic_store(&last_activity, now_ms());
+        if (display_is_sleeping()) atomic_store(&brightness, BRIGHT);
+        if (painter) xTaskNotifyGive(painter);
+    }
+    return applied;
+#else
+    (void)data;
+    (void)len;
+    return false;
+#endif
+}
+
 void display_set_brightness(int level)
 {
     // The edge raises the pairing screen to 100%; DIM/BRIGHT stay the normal
@@ -530,7 +648,32 @@ static void touch_interrupt(esp_lcd_touch_handle_t controller)
 static void dispatch_touch(touch_event_t ev, uint16_t *press_rev)
 {
     switch (ev.kind) {
-    case TOUCH_PRESS: *press_rev = atomic_load(&shown_rev); display_wake(); break;
+    case TOUCH_PRESS:
+        *press_rev = atomic_load(&shown_rev);
+        display_wake();
+#ifdef LARK_BLOOD_FW
+        {
+            int64_t now_us = esp_timer_get_time();
+            bool notify = false;
+            xSemaphoreTake(fb_lock, portMAX_DELAY);
+            if (native_ui.active) {
+                int64_t dt_us = now_us - native_ui.rx_us;
+                uint64_t elapsed_ms = dt_us > 0 ? (uint64_t)(dt_us / 1000LL) : 0ULL;
+                int32_t hit = lark_fw_ui_hit_test(
+                    native_ui.json_len ? native_ui.json : NULL,
+                    native_ui.json_len, elapsed_ms, disp_state.linked, ev.x, ev.y);
+                if (hit >= 0) {
+                    native_ui.pressed_idx = hit;
+                    native_ui.pressed_until_us = esp_timer_get_time() + 150000LL;
+                    native_ui.dirty = true;
+                    notify = true;
+                }
+            }
+            xSemaphoreGive(fb_lock);
+            if (notify && painter) xTaskNotifyGive(painter);
+        }
+#endif
+        break;
     case TOUCH_TAP: net_client_tap(ev.x, ev.y, *press_rev); break;
     case TOUCH_NONE: break;
     }
@@ -581,6 +724,7 @@ esp_err_t display_init(void)
     ESP_RETURN_ON_ERROR(esp_lcd_panel_io_register_event_callbacks(io, &callbacks, drawn), TAG, "LCD DMA callback");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "Enable LCD");
     ESP_RETURN_ON_ERROR(bsp_touch_new(NULL, &touch), TAG, "Init " BOARD_TOUCH);
+    native_ui.pressed_idx = -1;
     gfx_offline(fb);
     ESP_RETURN_ON_ERROR(blit((frame_bounds_t){ 0, 0, FRAME_WIDTH, FRAME_HEIGHT }), TAG, "First frame");
     ESP_RETURN_ON_ERROR(bsp_display_backlight_on(), TAG, "Enable backlight");
@@ -592,8 +736,8 @@ esp_err_t display_init(void)
         ESP_LOGW(TAG, "Touch interrupt unavailable; using poll wake");
     }
     TaskHandle_t touch_reader = NULL;
-    ESP_RETURN_ON_FALSE(xTaskCreate(paint_task, "painter", 4096, NULL, 2, &painter) == pdPASS &&
-                        xTaskCreate(touch_task, "touch", 3072, NULL, 4, &touch_reader) == pdPASS,
+    ESP_RETURN_ON_FALSE(xTaskCreate(paint_task, "painter", 12288, NULL, 2, &painter) == pdPASS &&
+                        xTaskCreate(touch_task, "touch", 8192, NULL, 4, &touch_reader) == pdPASS,
                         ESP_ERR_NO_MEM, TAG, "Display tasks");
     atomic_store_explicit(&touch_handle, touch_reader, memory_order_release);
     if (atomic_load_explicit(&touch_irq_ok, memory_order_acquire)) {

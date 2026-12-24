@@ -88,6 +88,7 @@ phase_blood() {
                 crates/lark_proto/ \
                 crates/lark_dsp/ \
                 crates/lark_pixel/ \
+                crates/lark_ui/ \
                 crates/lark_db/ \
                 crates/lark_onnx/ \
                 crates/lark_server/src/edge/ \

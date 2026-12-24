@@ -90,6 +90,25 @@ pub struct TerminalCapabilities {
     pub env_sensor: bool = false
     pub mute_switch: bool = false
     pub local_anim: bool = false
+    pub native_ui: bool = false
+}
+
+/// Returns `true` when firmware advertises `local_anim` and semver is `>= 0.32.0`
+/// (native on-device `lark_ui` rendering over `MSG_UI_STATE`).
+pub fn firmware_supports_native_ui(fw: str, local_anim: bool) -> bool {
+    if !local_anim { return false }
+    let s = fw.trim()
+    let trimmed = if s.starts_with("v") || s.starts_with("V") {
+        let v: view str = s[1u64..s.len()]
+        v.to_owned()
+    } else {
+        s
+    }
+    let parts = trimmed.split(".")
+    if parts.len() < 2u64 { return false }
+    let maj = (try std.num.parse_u64(parts[0u64])).ok() ?? 0u64
+    let min = (try std.num.parse_u64(parts[1u64])).ok() ?? 0u64
+    maj > 0u64 || min >= 32u64
 }
 
 /// Parses `lark_proto` `HELLO_FLAG_*` bits into a `TerminalCapabilities` struct.
@@ -103,7 +122,15 @@ pub fn capabilities_from_flags(flags: u8) -> TerminalCapabilities {
         env_sensor: (flags & lark_proto.HELLO_FLAG_ENV_SENSOR) != 0,
         mute_switch: (flags & lark_proto.HELLO_FLAG_MUTE_SWITCH) != 0,
         local_anim: (flags & lark_proto.HELLO_FLAG_LOCAL_ANIM) != 0,
+        native_ui: false,
     }
+}
+
+/// Parses `MSG_HELLO` flags + firmware semver into full `TerminalCapabilities`.
+pub fn capabilities_from_hello(flags: u8, firmware: str) -> TerminalCapabilities {
+    let caps = capabilities_from_flags(flags)
+    caps.native_ui = firmware_supports_native_ui(firmware, caps.local_anim)
+    caps
 }
 
 /// Connected ESP32-S3 board identity and geometry.
@@ -345,6 +372,200 @@ pub fn screen_spec_to_board(screen: ScreenSpec) -> lark_pixel.BoardScreen {
         }
         .CustomCard { params } => .CustomCard {
             params: params.clone(),
+        }
+    }
+}
+
+priv fn card_accent_str(a: lark_pixel.CardAccent) -> str {
+    match a {
+        .Mint => "mint"
+        .Peach => "orange"
+        .Sky => "sky"
+        .Warn => "warn"
+        .Danger => "danger"
+    }
+}
+
+priv fn pack_qr_bits_hex(invite: str) -> (u16, str) {
+    let trimmed = invite.trim()
+    if trimmed.is_empty() { return (0u16, "") }
+    let .Ok(qr) = (try lark_pixel.qr_encode_str(trimmed)) else { return (0u16, "") }
+    if qr.size == 0u32 || qr.size > 64u32 { return (0u16, "") }
+    let hex_digits = "0123456789abcdef"
+    let total_bits = qr.size * qr.size
+    let out = std.bytes.Bytes.with_capacity(((total_bits + 3u32) / 4u32).to_u64())
+    let bit_i: u32 = 0u32
+    while bit_i < total_bits {
+        let nib: u8 = 0u8
+        for k in 0u32..4u32 {
+            let idx = bit_i + k
+            if idx < total_bits {
+                let mx = idx % qr.size
+                let my = idx / qr.size
+                if qr.get(mx, my) {
+                    nib = nib | (1u8 << (3u32 - k).to_u8())
+                }
+            }
+        }
+        out.push_byte(hex_digits.byte(nib.to_u64()))
+        bit_i += 4u32
+    }
+    (qr.size.to_u16(), out.to_str() ?? "")
+}
+
+/// Converts a `ScreenSpec` into a compact `lark_ui.UiState` for `MSG_UI_STATE` (`0x90`).
+pub fn screen_spec_to_ui_state(screen: ScreenSpec, rev: u16) -> lark_ui.UiState {
+    match screen {
+        .Home { state } => {
+            let status_str = match state.status {
+                .Idle | .Sleeping => "idle"
+                .Recording => "recording"
+                .Thinking => "thinking"
+                .Speaking => "speaking"
+            }
+            let vu_mode: u8 = match state.status {
+                .Speaking => lark_proto.VU_MODE_SPEAKER
+                .Recording if !state.subtle_listen => lark_proto.VU_MODE_MIC
+                _ => lark_proto.VU_MODE_OFF
+            }
+            let cap = state.caption.trim()
+            let tw = lark_ui.measure_text(cap, 2u32).to_u16()
+            let speed = compute_ticker_speed_px_s(cap, tw)
+            let (has_banner, b_title, b_head, b_body, b_acc, b_prog) = match state.banner {
+                .Some(b) => (
+                    true,
+                    b.title.clone(),
+                    b.heading.clone(),
+                    b.body.clone(),
+                    card_accent_str(b.accent),
+                    match b.progress { .Some(p) => p.to_i32(), .None => -1i32 },
+                )
+                .None => (false, "", "", "", "orange", -1i32)
+            }
+            let clean_wx = state.weather_text.trim()
+            lark_ui.UiState {
+                screen: "home",
+                rev,
+                status: status_str,
+                station_name: state.station_name.clone(),
+                unix_ms: state.unix_ms,
+                tz_offset_secs: state.tz_offset_secs,
+                weather_text: clean_wx.clone(),
+                weather_icon: lark_ui.weather_icon_for_summary(clean_wx),
+                timer_label: state.timer_label.clone(),
+                timer_end_ms: state.timer_end_ms,
+                status_label: state.status_label.clone(),
+                caption: cap,
+                ticker_speed_px_s: speed,
+                ticker_hold_ms: 200u16,
+                ticker_elapsed_ms: 0u64,
+                vu_mode,
+                subtle_listen: state.subtle_listen,
+                show_intercom: state.show_intercom,
+                auto_listen: state.auto_listen,
+                title: b_title,
+                heading: b_head,
+                body: b_body,
+                accent: b_acc,
+                progress: b_prog,
+                has_banner,
+            }
+        }
+        .TimerAlert { label, remaining, ringing } => lark_ui.UiState {
+            screen: "timer_alert",
+            rev,
+            timer_label: label.clone(),
+            heading: remaining.clone(),
+            ringing,
+        }
+        .Menu { title, items, page, active_id } => {
+            let ui_items: Vec<lark_ui.UiItem> = Vec.with_capacity(items.len())
+            for it in items {
+                ui_items.push(lark_ui.UiItem {
+                    id: it.id.clone(),
+                    label: it.label.clone(),
+                    detail: it.detail.clone(),
+                    action: it.action.clone(),
+                    arg: it.arg.clone(),
+                    tag: it.tag.clone(),
+                })
+            }
+            lark_ui.UiState {
+                screen: "menu",
+                rev,
+                title: title.clone(),
+                page,
+                active_id: active_id.clone(),
+                items: move ui_items,
+            }
+        }
+        .List { title, items, empty_text, page } => {
+            let ui_items: Vec<lark_ui.UiItem> = Vec.with_capacity(items.len())
+            for it in items {
+                ui_items.push(lark_ui.UiItem {
+                    id: it.id.clone(),
+                    label: it.label.clone(),
+                    detail: it.detail.clone(),
+                    action: it.action.clone(),
+                    arg: it.arg.clone(),
+                    tag: it.tag.clone(),
+                })
+            }
+            lark_ui.UiState {
+                screen: "list",
+                rev,
+                title: title.clone(),
+                empty_text: empty_text.clone(),
+                page,
+                items: move ui_items,
+            }
+        }
+        .Detail { title, body, page } => lark_ui.UiState {
+            screen: "card",
+            rev,
+            title: title.clone(),
+            body: body.clone(),
+            page,
+        }
+        .Volume { level } => lark_ui.UiState {
+            screen: "volume",
+            rev,
+            volume: level,
+        }
+        .Pair { label, invite } => {
+            let (qr_size, qr_bits_hex) = pack_qr_bits_hex(invite)
+            lark_ui.UiState {
+                screen: "pair",
+                rev,
+                title: label.clone(),
+                qr_size,
+                qr_bits_hex,
+            }
+        }
+        .Stats { stats, page } => {
+            let ui_stats: Vec<lark_ui.UiStatRow> = Vec.with_capacity(stats.len())
+            for s in stats {
+                ui_stats.push(lark_ui.UiStatRow {
+                    label: s.label.clone(),
+                    value: s.value.clone(),
+                })
+            }
+            lark_ui.UiState {
+                screen: "stats",
+                rev,
+                page,
+                stats: move ui_stats,
+            }
+        }
+        .CustomCard { params } => lark_ui.UiState {
+            screen: "card",
+            rev,
+            station_name: params.station_name.clone(),
+            title: params.title.clone(),
+            heading: params.heading.clone(),
+            body: params.body.clone(),
+            accent: card_accent_str(params.accent),
+            progress: match params.progress { .Some(p) => p.to_i32(), .None => -1i32 },
         }
     }
 }

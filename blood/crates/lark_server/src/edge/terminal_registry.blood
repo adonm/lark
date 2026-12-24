@@ -218,6 +218,7 @@ priv struct TerminalState {
     pub pending_fb: Option<lark_pixel.Framebuffer>
     pub last_ticker_rect: Option<lark_pixel.OverlayRect>
     pub last_vu_rect: Option<lark_pixel.OverlayRect>
+    pub active_ui_state: Option<lark_ui.UiState>
     pub sent_rev: u32
     pub targets: Vec<lark_pixel.HitTarget>
     pub tx_seq: u16
@@ -638,6 +639,37 @@ priv fn registry_render_screen(
     screen: ScreenSpec,
     force_full: bool,
 ) -> u16 fails { EdgeError } {
+    // Fast path for native-UI VoCats (`v0.32.0+`): encode tiny `lark_ui.UiState` JSON (~200-600 B)
+    // and send via `MSG_UI_STATE` (0x90) — zero host RGB565 rasterization, diffing, or LZ4 strips.
+    let native_res: Result<Option<(u64, u16)>, EdgeError> = Shared.with_mutex(reg) { mut r =>
+        if r.closed {
+            return .Err(.Closed)
+        }
+        let .Some(st) = r.terminals.remove(terminal_id) else {
+            return .Err(.NotFound { id: terminal_id.clone() })
+        }
+        if !st.info.capabilities.native_ui {
+            r.terminals.insert(terminal_id.clone(), move st)
+            return .Ok(.None)
+        }
+        st.rev += 1u32
+        let rev_lo = (st.rev & 0xffffu32).to_u16()
+        let ui_st = screen_spec_to_ui_state(screen, rev_lo)
+        let payload = lark_ui.encode_ui_state(ui_st)
+        st.active_ui_state = .Some(move ui_st)
+        st.action_rev = rev_lo
+        st.has_action_rev = true
+        st.sent_rev += 1u32
+        let _ = push_ctrl_packet(mut st, lark_proto.MSG_UI_STATE, payload.view_of())
+        let cid = st.conn_id
+        r.terminals.insert(terminal_id.clone(), move st)
+        .Ok(.Some((cid, rev_lo)))
+    }
+    if unwrap_edge(move native_res)? is .Some((wake_cid, rev_lo)) {
+        wake_conn(wakers, wake_cid)
+        return rev_lo
+    }
+
     // Phase 1 (~1 us lock): borrow terminal geometry, `ui_session`, and last-sent framebuffer
     // so rendering, dirty-rect diffing, and LZ4 compression run completely lock-free without
     // ever blocking PCM audio sends or other VoCat TCP sockets.
@@ -863,6 +895,41 @@ priv fn registry_start_ticker(
     if clean.is_empty() {
         return registry_clear_ticker(reg, wakers, terminal_id)?
     }
+    // Native-UI fast path: update `caption` + ticker cadence on active `UiState` and push `MSG_UI_STATE`.
+    let native_tick_res: Result<Option<u64>, EdgeError> = Shared.with_mutex(reg) { mut r =>
+        if r.closed {
+            return .Err(.Closed)
+        }
+        let .Some(st) = r.terminals.remove(terminal_id) else {
+            return .Err(.NotFound { id: terminal_id.clone() })
+        }
+        if !st.info.capabilities.native_ui {
+            r.terminals.insert(terminal_id.clone(), move st)
+            return .Ok(.None)
+        }
+        let wake_cid: u64 = if st.active_ui_state is .Some(prev) {
+            let next_st = prev.clone()
+            let tw = lark_ui.measure_text(clean, 2u32).to_u16()
+            next_st.caption = clean.clone()
+            next_st.ticker_speed_px_s = compute_ticker_speed_px_s(clean, tw)
+            next_st.ticker_hold_ms = hold_ms
+            next_st.ticker_elapsed_ms = elapsed_ms
+            let payload = lark_ui.encode_ui_state(next_st)
+            st.active_ui_state = .Some(move next_st)
+            let _ = push_ctrl_packet(mut st, lark_proto.MSG_UI_STATE, payload.view_of())
+            st.conn_id
+        } else {
+            0u64
+        }
+        r.terminals.insert(terminal_id.clone(), move st)
+        .Ok(.Some(wake_cid))
+    }
+    if unwrap_edge(move native_tick_res)? is .Some(wake_cid) {
+        if wake_cid != 0u64 {
+            wake_conn(wakers, wake_cid)
+        }
+        return ()
+    }
     let prep_res: Result<Option<(u64, lark_pixel.OverlayRect, lark_pixel.BoardUiSession)>, EdgeError> =
         Shared.with_mutex(reg) { mut r =>
             if r.closed {
@@ -977,7 +1044,9 @@ priv fn registry_clear_ticker(
         let .Some(st) = r.terminals.remove(terminal_id) else {
             return .Err(.NotFound { id: terminal_id.clone() })
         }
-        let wake_cid: u64 = if st.info.capabilities.local_anim {
+        let wake_cid: u64 = if st.info.capabilities.native_ui {
+            0u64
+        } else if st.info.capabilities.local_anim {
             let _ = push_ctrl_packet(mut st, lark_proto.MSG_TICKER, payload.view_of())
             st.conn_id
         } else {
@@ -1005,7 +1074,7 @@ priv fn registry_set_vu(
         let .Some(st) = r.terminals.remove(terminal_id) else {
             return .Err(.NotFound { id: terminal_id.clone() })
         }
-        if !st.info.capabilities.local_anim {
+        if !st.info.capabilities.local_anim || st.info.capabilities.native_ui {
             r.terminals.insert(terminal_id.clone(), move st)
             return .Ok(0u64)
         }

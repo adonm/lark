@@ -169,7 +169,7 @@ priv fn handle_handshake_envelope(
             flags: hello.flags,
             ip: "",
             reconnects: reconnect_count,
-            capabilities: capabilities_from_flags(hello.flags),
+            capabilities: capabilities_from_hello(hello.flags, hello.firmware),
         }
         let state = TerminalState {
             conn_id,
@@ -185,6 +185,7 @@ priv fn handle_handshake_envelope(
             pending_fb: .None,
             last_ticker_rect: .None,
             last_vu_rect: .None,
+            active_ui_state: .None,
             sent_rev: 0,
             targets: [],
             tx_seq: 0,
@@ -354,13 +355,31 @@ priv fn handle_device_envelope(
                         r.terminals.insert(terminal_id.clone(), move st)
                         return .None
                     }
-                    let res: Option<lark_pixel.HitTarget> = match std.mem.replace(mut st.ui_session, .None) {
-                        .Some(sess) => {
-                            let h = sess.tap(tap.x.to_u32(), tap.y.to_u32())
-                            st.ui_session = .Some(move sess)
-                            move h
+                    let res: Option<lark_pixel.HitTarget> = if st.info.capabilities.native_ui {
+                        match st.active_ui_state {
+                            .Some(ui_st) => match lark_ui.hit_test_ui(ui_st, 0u64, true, tap.x, tap.y) {
+                                .Some((_, h)) => .Some(lark_pixel.HitTarget {
+                                    id: h.id,
+                                    action: h.action,
+                                    arg: h.arg,
+                                    x: h.x.to_u32(),
+                                    y: h.y.to_u32(),
+                                    w: h.w.to_u32(),
+                                    h: h.h.to_u32(),
+                                })
+                                .None => .None
+                            }
+                            .None => .None
                         }
-                        .None => lark_pixel.hit_test(st.targets.view_of(), tap.x.to_u32(), tap.y.to_u32())
+                    } else {
+                        match std.mem.replace(mut st.ui_session, .None) {
+                            .Some(sess) => {
+                                let h = sess.tap(tap.x.to_u32(), tap.y.to_u32())
+                                st.ui_session = .Some(move sess)
+                                move h
+                            }
+                            .None => lark_pixel.hit_test(st.targets.view_of(), tap.x.to_u32(), tap.y.to_u32())
+                        }
                     }
                     r.terminals.insert(terminal_id.clone(), move st)
                     res

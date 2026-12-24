@@ -88,7 +88,7 @@ enum {
     LARK_REC_PCM_BYTES = 640,
 };
 
-// Message type bytes (22 messages, TCP-only).
+// Message type bytes (23 messages, TCP-only).
 enum {
     LARK_MSG_HELLO = 0x01,
     LARK_MSG_TELEMETRY = 0x03,
@@ -113,6 +113,7 @@ enum {
     LARK_MSG_LED = 0x8D,
     LARK_MSG_TICKER = 0x8E,
     LARK_MSG_VU = 0x8F,
+    LARK_MSG_UI_STATE = 0x90,
 };
 
 typedef struct __attribute__((packed)) {

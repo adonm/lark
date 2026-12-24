@@ -6,7 +6,7 @@
 namespace lark_fw
 
 pub const FW_VERSION_MAJOR: u32 = 0u32
-pub const FW_VERSION_MINOR: u32 = 31u32
+pub const FW_VERSION_MINOR: u32 = 32u32
 pub const FW_VERSION_PATCH: u32 = 0u32
 
 pub const FRAME_WIDTH: u64 = 360u64
@@ -303,10 +303,74 @@ pub fn lark_fw_anim_vu_render(
     true
 }
 
+/// Renders the shared pure-Blood `lark_ui` Braun/TE instrument screen (or fast 60 FPS partial
+/// ticker/VU update when `full_redraw == false`) directly into the 360x360 RGB565 framebuffer.
+/// Writes `[x0, y0, x1, y1, needs_anim, vu_mode, rev]` into `out_meta` (len >= 7).
+@export("lark_fw_ui_render")
+pub fn lark_fw_ui_render(
+    state_json: [u8],
+    elapsed_ms: u64,
+    linked: bool,
+    vu_bars: [u8],
+    pressed_idx: i32,
+    full_redraw: bool,
+    mut fb: [u16],
+    mut out_meta: [u16],
+) -> bool {
+    if fb.len() < FRAME_WIDTH * FRAME_HEIGHT || out_meta.len() < 7u64 {
+        return false
+    }
+    let state = lark_ui.decode_ui_state(state_json) ?? lark_ui.UiState {
+        screen: "home",
+        status: "idle",
+        station_name: "LARK",
+    }
+    let res = lark_ui.render_ui(
+        state.clone(),
+        lark_ui.RenderOptions {
+            elapsed_ms,
+            linked,
+            pressed_idx,
+            full_redraw,
+        },
+        vu_bars,
+        mut fb,
+    )
+    out_meta[0u64] = res.dirty.x0
+    out_meta[1u64] = res.dirty.y0
+    out_meta[2u64] = res.dirty.x1
+    out_meta[3u64] = res.dirty.y1
+    out_meta[4u64] = if res.needs_anim { 1u16 } else { 0u16 }
+    out_meta[5u64] = res.vu_mode.to_u16()
+    out_meta[6u64] = state.rev
+    true
+}
+
+/// Pure layout hit-test against the active `UiState` JSON on `TOUCH_PRESS` for 0 ms visual press feedback.
+/// Returns `0..N` hit target index, or `-1` if outside interactive controls.
+@export("lark_fw_ui_hit_test")
+pub fn lark_fw_ui_hit_test(
+    state_json: [u8],
+    elapsed_ms: u64,
+    linked: bool,
+    x: u16,
+    y: u16,
+) -> i32 {
+    let state = lark_ui.decode_ui_state(state_json) ?? lark_ui.UiState {
+        screen: "home",
+        status: "idle",
+        station_name: "LARK",
+    }
+    match lark_ui.hit_test_ui(state, elapsed_ms, linked, x, y) {
+        .Some((idx, _)) => idx.to_i32(),
+        .None => -1i32,
+    }
+}
+
 // ---- Native host unit tests (verified before Xtensa cross-compile) ----------
 
 test "lark_fw: ticker scroll, RGB565 compositor, perceptual VU DSP, and VU bar rendering" {
-    assert lark_fw_blood_version() == 0x0000_1f00u32
+    assert lark_fw_blood_version() == 0x0000_2000u32
     assert lark_fw_anim_ticker_scroll_px(100u64, 1000u16, 240u16, 200u16, 200u16, 48u16) == 0u16
     assert lark_fw_anim_ticker_scroll_px(1200u64, 1000u16, 240u16, 200u16, 200u16, 48u16) == 200u16
     assert lark_fw_anim_ticker_scroll_px(1200u64, 200u16, 240u16, 200u16, 200u16, 48u16) == 0u16

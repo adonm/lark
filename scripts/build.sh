@@ -62,7 +62,13 @@ maybe_build_blood_fw() {
         return 0
     fi
     lib="$firmware/main/blood_gen/liblark_fw.a"
-    if "$force" || [[ ! -f "$lib" ]] ||
+    local ui_newer=false
+    if [[ -f "$lib" ]]; then
+        if [[ -n $(find "$firmware/../blood/crates/lark_ui" -type f -newer "$lib" -print -quit 2>/dev/null) ]]; then
+            ui_newer=true
+        fi
+    fi
+    if "$force" || "$ui_newer" || [[ ! -f "$lib" ]] ||
         [[ "$firmware/blood_fw/src/lib.blood" -nt "$lib" ]] ||
         [[ "$firmware/blood_fw/package.blood" -nt "$lib" ]]; then
         "$scripts/build-fw-blood.sh"

@@ -143,6 +143,17 @@ pub fn format_local_time(
     "${yyyy}-${mm}-${dd}T${hh}:${mi}:${ss}"
 }
 
+/// Resolves the effective local UTC offset in seconds (east of UTC) for `epoch_ms`.
+pub fn resolved_tz_offset_secs(
+    epoch_ms: i64,
+    tz_offset_secs: Option<i32> = .None,
+    tz_name: Option<str> = .None,
+) -> i64 needs { std.sys.Fs, std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: epoch_ms * 1_000_000i64 }
+    let (tz, _) = resolve_local_timezone(ts, tz_offset_secs, tz_name)
+    tz.offset_at_timestamp(ts).offset_secs.to_i64()
+}
+
 /// Formats an epoch millisecond timestamp as local 24h clock `HH:MM` (e.g. `"23:25"`).
 pub fn format_clock_hhmm(
     epoch_ms: i64,
