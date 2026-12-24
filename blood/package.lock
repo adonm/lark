@@ -59,10 +59,10 @@ Lock {
     LockedDep {
       name: "deltachat"
       url: "https://github.com/adonm/blood-mail.git"
-      version: "0.2.0"
-      ref: "refs/tags/v0.2.0"
-      commit: "b0b001c53f172014b27065bdd4e51c6e5fad0a79"
-      hash: "blake3:e6395220f8971c78bb7c2b63d8da5eb7d34329d6e2ed21aad4f586ad31a6f5d5"
+      version: "0.2.1"
+      ref: "refs/tags/v0.2.1"
+      commit: "989c3bef6c5d380e4d63c609aa775eec982aecf0"
+      hash: "blake3:bf19a3c73f997f1ad84c7808c7d61a7a3819c192efec1e4caaed0ee7500c386a"
       path: "pkg/deltachat"
       deps: ["bsqlite", "imap", "mail_tls", "mime", "openpgp", "smtp"]
       caps: [.Clock, .Fs, .Net, .Random, .Stdio]
@@ -107,7 +107,7 @@ Lock {
       name: "imap"
       url: "https://github.com/adonm/blood-mail.git"
       version: "0.1.0"
-      commit: "b0b001c53f172014b27065bdd4e51c6e5fad0a79"
+      commit: "989c3bef6c5d380e4d63c609aa775eec982aecf0"
       hash: "blake3:eb27d48405fc72b583cdc4fdd93e7e6772dec9f4c367340f38951d7eb4de0f4b"
       path: "pkg/imap"
       deps: ["mail_tls"]
@@ -136,7 +136,7 @@ Lock {
       name: "mail_tls"
       url: "https://github.com/adonm/blood-mail.git"
       version: "0.1.0"
-      commit: "b0b001c53f172014b27065bdd4e51c6e5fad0a79"
+      commit: "989c3bef6c5d380e4d63c609aa775eec982aecf0"
       hash: "blake3:40a574e9dc602db1599fcbf2fe447e2e229d297ded5ec461d1acbb116d69cf99"
       path: "pkg/mail-tls"
       deps: ["tls", "tls.io"]
@@ -155,7 +155,7 @@ Lock {
       name: "mime"
       url: "https://github.com/adonm/blood-mail.git"
       version: "0.2.0"
-      commit: "b0b001c53f172014b27065bdd4e51c6e5fad0a79"
+      commit: "989c3bef6c5d380e4d63c609aa775eec982aecf0"
       hash: "blake3:75914ca2fccc5c4fde7072b7c9a536c4cb436eb4bbb45647472264f290358e36"
       path: "pkg/mime"
     }
@@ -225,9 +225,9 @@ Lock {
     LockedDep {
       name: "smtp"
       url: "https://github.com/adonm/blood-mail.git"
-      version: "0.1.0"
-      commit: "b0b001c53f172014b27065bdd4e51c6e5fad0a79"
-      hash: "blake3:ede25774401f185fc14d622d0d3668706aab14cc103beebda7ffdaa84547309a"
+      version: "0.2.1"
+      commit: "989c3bef6c5d380e4d63c609aa775eec982aecf0"
+      hash: "blake3:31a8d87d40fa46f10d80fd90b9a241310acfdbb0317423278549f8176622d6d8"
       path: "pkg/smtp"
       deps: ["mail_tls"]
       caps: [.Clock, .Fs, .Net, .Random]

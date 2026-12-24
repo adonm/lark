@@ -12,7 +12,7 @@ Package {
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "cache", source: .Blood }
         Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
-        Dep { name: "deltachat", source: .Git { url: "https://github.com/adonm/blood-mail.git", tag: "v0.2.0", path: "pkg/deltachat" }, caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "deltachat", source: .Git { url: "https://github.com/adonm/blood-mail.git", tag: "v0.2.1", path: "pkg/deltachat" }, caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "metrics", source: .Blood }
