@@ -694,6 +694,14 @@ test "pure-Blood WOFF/TrueType parser (blood-woff + fibrin shaping), analytical 
     assert g_comp.h > ga.h + 2
 
     // BoardUiSession.with_fonts runs fibrin-shaped pkg/ui layout + TrueType rendering cleanly.
+    // Variation-selector emojis ("☀️" = U+2600 + U+FE0F) must shape and measure as ONE glyph, never duplicated.
+    let shaped_sun_vs = font.shape_str("☀️", 16.0)
+    let shaped_sun_plain = font.shape_str("☀", 16.0)
+    assert shaped_sun_vs.len() == 1u64 && shaped_sun_plain.len() == 1u64
+    assert (font.measure_str("☀️ 33°", 16.0) - font.measure_str("☀ 33°", 16.0)).abs() < 0.01
+    let shaped_two = font.shape_str("☀️☀️", 16.0)
+    assert shaped_two.len() == 2u64
+
     let fonts = BoardFontSet.from_ttf(move font, .None)
     let sess = BoardUiSession.with_fonts(vocat_spec(), move fonts)
     let scr = sess.render(.Home { state: HomeState { status: .Idle, caption: "ABÁ" } })

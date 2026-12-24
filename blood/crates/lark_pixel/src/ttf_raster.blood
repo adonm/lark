@@ -161,12 +161,13 @@ pub fn TtfFont.rasterize_glyph(f: TtfFont, gid: u16, px_size: f32) -> RasterGlyp
 
 // ---- BoardFontSet & per-frame Fibrin shaper --------------------------------
 
-/// Pure-Blood font collection combining optional loaded TrueType/WOFF faces (`regular`, `bold`, `mono`)
+/// Pure-Blood font collection combining optional loaded TrueType/WOFF faces (`regular`, `bold`, `mono`, `emoji`)
 /// with a bounded `pkg/cache` LRU glyph bitmap cache and built-in Dogica bitmap fallback.
 pub struct BoardFontSet {
     pub regular: Option<TtfFont> = .None
     pub bold: Option<TtfFont> = .None
     pub mono: Option<TtfFont> = .None
+    pub emoji: Option<TtfFont> = .None
     pub cache: Option<cache.Lru<u64, RasterGlyph>> = .None
 }
 
@@ -176,6 +177,7 @@ pub fn BoardFontSet.bitmap_only() -> BoardFontSet {
         regular: .None,
         bold: .None,
         mono: .None,
+        emoji: .None,
         cache: .None,
     }
 }
@@ -186,7 +188,24 @@ pub fn BoardFontSet.from_ttf(move regular: TtfFont, move bold: Option<TtfFont>) 
         regular: .Some(move regular),
         bold: move bold,
         mono: .None,
+        emoji: .None,
         cache: (try cache.Lru.new<u64, RasterGlyph>(2048u64)).ok(),
+    }
+}
+
+/// Attaches a monochrome TrueType emoji face (e.g. `NotoEmoji-Regular.ttf`) to this `BoardFontSet`.
+pub fn BoardFontSet.with_emoji(move fs: BoardFontSet, move emoji: Option<TtfFont>) -> BoardFontSet {
+    let has_em = emoji is .Some(_)
+    let cache_opt: Option<cache.Lru<u64, RasterGlyph>> = match move fs.cache {
+        .Some(c) => .Some(move c)
+        .None => if has_em { (try cache.Lru.new<u64, RasterGlyph>(2048u64)).ok() } else { .None }
+    }
+    BoardFontSet {
+        regular: move fs.regular,
+        bold: move fs.bold,
+        mono: move fs.mono,
+        emoji: move emoji,
+        cache: move cache_opt,
     }
 }
 
@@ -238,6 +257,10 @@ pub fn BoardFontSet.get_or_rasterize_with_cache(
             .None => RasterGlyph { w: 0, h: 0, offset_x: 0, offset_y: 0, alpha: [] }
         }
         2u8 => match fs.mono {
+            .Some(f) => f.rasterize_glyph(gid, snapped_px)
+            .None => RasterGlyph { w: 0, h: 0, offset_x: 0, offset_y: 0, alpha: [] }
+        }
+        3u8 => match fs.emoji {
             .Some(f) => f.rasterize_glyph(gid, snapped_px)
             .None => RasterGlyph { w: 0, h: 0, offset_x: 0, offset_y: 0, alpha: [] }
         }

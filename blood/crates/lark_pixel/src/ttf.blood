@@ -282,11 +282,14 @@ pub fn shape_str_with_face(
     buf.push_str(text)
     let _ = face.shape(mut buf)
     let total_px: f32 = 0.0
+    let has_prev_emoji_cluster = false
+    let prev_emoji_cluster: u32 = 0u32
     let n = buf.info.len()
     for i in 0u64..n {
         let info = buf.info[i]
         let pos = buf.pos[i]
-        let cl = info.cluster.to_u64()
+        let cl_u32 = info.cluster
+        let cl = cl_u32.to_u64()
         let cp: u32 = if cl < text.len() && text.is_char_boundary(cl) {
             std.text.decode_char(text, cl).c
         } else {
@@ -295,18 +298,33 @@ pub fn shape_str_with_face(
         if is_emoji_skip_cp(cp) {
             continue
         }
-        let adv_px: f32 = if is_emoji_cp(cp) {
-            em_adv
-        } else {
-            pos.x_advance.to_f32() * sc
+        if is_emoji_cp(cp) {
+            // HarfBuzz/fibrin merges variation selectors (e.g. U+FE0F) and combining marks into
+            // the base emoji's byte cluster; emit only one glyph per emoji cluster.
+            if has_prev_emoji_cluster && cl_u32 == prev_emoji_cluster {
+                continue
+            }
+            has_prev_emoji_cluster = true
+            prev_emoji_cluster = cl_u32
+            total_px += em_adv
+            out.push(ShapedGlyph {
+                gid: 0u16,
+                x_advance: em_adv,
+                x_offset: 0.0,
+                y_offset: 0.0,
+                cluster: cl_u32,
+            })
+            continue
         }
+        has_prev_emoji_cluster = false
+        let adv_px = pos.x_advance.to_f32() * sc
         total_px += adv_px
         out.push(ShapedGlyph {
-            gid: if is_emoji_cp(cp) { 0u16 } else { info.code.to_u16() },
+            gid: info.code.to_u16(),
             x_advance: adv_px,
-            x_offset: if is_emoji_cp(cp) { 0.0 } else { pos.x_offset.to_f32() * sc },
-            y_offset: if is_emoji_cp(cp) { 0.0 } else { pos.y_offset.to_f32() * sc },
-            cluster: info.cluster,
+            x_offset: pos.x_offset.to_f32() * sc,
+            y_offset: pos.y_offset.to_f32() * sc,
+            cluster: cl_u32,
         })
     }
     total_px
@@ -338,19 +356,28 @@ pub fn measure_str_with_face(
     buf.push_str(text)
     let _ = face.shape(mut buf)
     let total_px: f32 = 0.0
+    let has_prev_emoji_cluster = false
+    let prev_emoji_cluster: u32 = 0u32
     let n = buf.info.len()
     for i in 0u64..n {
-        let cl = buf.info[i].cluster.to_u64()
+        let cl_u32 = buf.info[i].cluster
+        let cl = cl_u32.to_u64()
         let cp: u32 = if cl < text.len() && text.is_char_boundary(cl) {
             std.text.decode_char(text, cl).c
         } else {
             0u32
         }
         if is_emoji_skip_cp(cp) { continue }
-        total_px += if is_emoji_cp(cp) {
-            em_adv
+        if is_emoji_cp(cp) {
+            if has_prev_emoji_cluster && cl_u32 == prev_emoji_cluster {
+                continue
+            }
+            has_prev_emoji_cluster = true
+            prev_emoji_cluster = cl_u32
+            total_px += em_adv
         } else {
-            buf.pos[i].x_advance.to_f32() * sc
+            has_prev_emoji_cluster = false
+            total_px += buf.pos[i].x_advance.to_f32() * sc
         }
     }
     total_px

@@ -320,6 +320,7 @@ priv struct ServerRegistry {
     pub smart_turn_status: ModelStatus
     pub font_regular: Option<lark_pixel.TtfFont>
     pub font_bold: Option<lark_pixel.TtfFont>
+    pub font_emoji: Option<lark_pixel.TtfFont>
     pub debug_audio_enabled: bool
     pub next_debug_clip_id: u64
     pub debug_clips: Vec<DebugAudioClip>
@@ -373,6 +374,7 @@ priv fn new_server_registry(cfg: EdgeConfig) -> ServerRegistry {
         smart_turn_status: onnx_state,
         font_regular: .None,
         font_bold: .None,
+        font_emoji: .None,
         debug_audio_enabled: cfg.debug_audio_ring,
         next_debug_clip_id: 1u64,
         debug_clips: [],
@@ -656,7 +658,7 @@ priv fn registry_render_screen(
                 .Some(s) => s
                 .None => lark_pixel.BoardUiSession.with_fonts(
                     spec,
-                    new_font_set(r.font_regular, r.font_bold),
+                    new_font_set(r.font_regular, r.font_bold, r.font_emoji),
                 )
             }
             let prev_fb: Option<lark_pixel.Framebuffer> = if force_full {
@@ -851,7 +853,7 @@ priv fn registry_start_ticker(
                 .Some(s) => s
                 .None => lark_pixel.BoardUiSession.with_fonts(
                     spec,
-                    new_font_set(r.font_regular, r.font_bold),
+                    new_font_set(r.font_regular, r.font_bold, r.font_emoji),
                 )
             }
             let cid = st.conn_id

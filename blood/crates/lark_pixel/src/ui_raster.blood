@@ -641,7 +641,31 @@ priv fn draw_shaped_line_clipped(
         }
         if is_emoji_skip_cp(cp) { continue }
         if is_emoji_cp(cp) {
-            draw_emoji_clipped(mut fb, snap_px(pen_x), baseline_y, cp, eff_px, clip)
+            let drew_ttf_emoji = false
+            if fonts.emoji is .Some(em_f) {
+                let em_gid = em_f.glyph_id(cp)
+                if em_gid != 0u16 {
+                    let em_px = eff_px * 0.80
+                    let glyph = fonts.get_or_rasterize_with_cache(mut cache_opt, 3u8, em_px, em_gid)
+                    if glyph.w > 0 && glyph.h > 0 {
+                        let cap_h = f.cap_height.to_f32() * (eff_px / f.units_per_em.to_f32())
+                        let cell_x = snap_px(pen_x) + (snap_px(adv) - glyph.w.to_i32()) / 2i32
+                        let cell_y = baseline_y - snap_px(cap_h * 0.5) - glyph.h.to_i32() / 2i32
+                        blit_raster_glyph_clipped(
+                            mut fb,
+                            cell_x - glyph.offset_x,
+                            cell_y - glyph.offset_y,
+                            glyph,
+                            col,
+                            clip,
+                        )
+                        drew_ttf_emoji = true
+                    }
+                }
+            }
+            if !drew_ttf_emoji {
+                draw_emoji_clipped(mut fb, snap_px(pen_x), baseline_y, cp, eff_px, clip)
+            }
             pen_x += adv
             continue
         }

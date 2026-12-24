@@ -65,11 +65,17 @@ pub fn Edge.share(edge: Edge) -> Edge {
 /// `LARK_FONT_REGULAR=dogica`. Returns a short human-readable description for startup logs.
 pub fn Edge.load_fonts(edge: Edge) -> str needs { std.sys.Fs, std.sys.Env } {
     let (reg_f, bold_f, desc) = discover_board_fonts(edge.config.data_dir)
+    let (emoji_f, emoji_name) = discover_emoji_font(edge.config.data_dir)
     Shared.with_mutex(edge.reg) { mut r =>
         r.font_regular = move reg_f
         r.font_bold = move bold_f
+        r.font_emoji = move emoji_f
     }
-    desc
+    if !emoji_name.is_empty() {
+        "${desc} + ${emoji_name}"
+    } else {
+        desc
+    }
 }
 
 /// Binds the TCP v2 terminal server socket and returns an `EdgeRunner` whose `.serve()`

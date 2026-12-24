@@ -156,12 +156,42 @@ pub fn discover_board_fonts(data_dir: str) -> (Option<lark_pixel.TtfFont>, Optio
     (move reg_font, move bold_font, desc)
 }
 
+/// Discovers and parses an optional monochrome TrueType emoji font (`NotoEmoji-Regular.ttf`).
+/// Set `LARK_FONT_EMOJI=pixel` (or `bitmap`) to force the built-in pixel-art emoji fallback.
+pub fn discover_emoji_font(data_dir: str) -> (Option<lark_pixel.TtfFont>, str)
+    needs { std.sys.Fs, std.sys.Env } {
+    let env_em = env_nonempty("LARK_FONT_EMOJI")
+    if env_em == "pixel" || env_em == "bitmap" || env_em == "none" {
+        return (.None, "")
+    }
+    let candidates: Vec<str> = []
+    if !env_em.is_empty() {
+        candidates.push(env_em)
+    }
+    if !data_dir.is_empty() {
+        candidates.push("${data_dir}/fonts/emoji.woff2")
+        candidates.push("${data_dir}/fonts/emoji.woff")
+        candidates.push("${data_dir}/fonts/emoji.ttf")
+    }
+    candidates.push("/usr/share/fonts/google-noto-emoji-fonts/NotoEmoji-Regular.ttf")
+    candidates.push("/usr/share/fonts/truetype/noto/NotoEmoji-Regular.ttf")
+    candidates.push("/usr/share/fonts/noto/NotoEmoji-Regular.ttf")
+    candidates.push("/usr/share/fonts/gdouros-symbola/Symbola.ttf")
+    for p in candidates {
+        if try_read_ttf(p) is .Some(f) {
+            return (.Some(move f), basename_of(p))
+        }
+    }
+    (.None, "")
+}
+
 /// Builds a fresh `BoardFontSet` from cached parsed faces stored in `ServerRegistry`.
 pub fn new_font_set(
     reg: Option<lark_pixel.TtfFont>,
     bold: Option<lark_pixel.TtfFont>,
+    emoji: Option<lark_pixel.TtfFont> = .None,
 ) -> lark_pixel.BoardFontSet {
-    match reg {
+    let base = match reg {
         .Some(rf) => lark_pixel.BoardFontSet.from_ttf(rf.clone(), match bold {
             .Some(bf) => .Some(bf.clone())
             .None => .None
@@ -171,4 +201,9 @@ pub fn new_font_set(
             .None => lark_pixel.BoardFontSet.bitmap_only()
         }
     }
+    let em_clone: Option<lark_pixel.TtfFont> = match emoji {
+        .Some(ef) => .Some(ef.clone())
+        .None => .None
+    }
+    lark_pixel.BoardFontSet.with_emoji(move base, move em_clone)
 }
