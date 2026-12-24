@@ -16,10 +16,85 @@ pub struct RouterConfig {
     pub timer_min_seconds: f64 = 1.0,
 }
 
+priv struct TurnCancelEntry {
+    pub terminal_id: str,
+    pub source: std.tasks.CancelSource,
+}
+
+priv struct TurnCancelTable {
+    pub entries: Vec<TurnCancelEntry>,
+}
+
+priv fn new_turn_cancel_table() -> TurnCancelTable {
+    TurnCancelTable { entries: Vec.new_linear() }
+}
+
+priv fn release_turn_cancel_table(move tbl: TurnCancelTable) {
+    let TurnCancelTable { entries } = move tbl
+    entries.drain_with { move e =>
+        e.source.cancel()
+        std.tasks.CancelSource.close(move e.source)
+    }
+}
+
+priv fn install_turn_cancel(
+    tbl_shared: view Shared<Mutex<TurnCancelTable>>,
+    terminal_id: str,
+) -> std.tasks.CancelSource {
+    let src = std.tasks.CancelSource.new()
+    let handle = src.share()
+    Shared.with_mutex(tbl_shared) { mut tbl =>
+        let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
+        old.drain_with { move e =>
+            if e.terminal_id == terminal_id {
+                e.source.cancel()
+                std.tasks.CancelSource.close(move e.source)
+            } else {
+                tbl.entries.push_linear(move e)
+            }
+        }
+        tbl.entries.push_linear(TurnCancelEntry {
+            terminal_id: terminal_id.clone(),
+            source: move src,
+        })
+    }
+    handle
+}
+
+priv fn cancel_turn_for(tbl_shared: view Shared<Mutex<TurnCancelTable>>, terminal_id: str) {
+    Shared.with_mutex(tbl_shared) { mut tbl =>
+        let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
+        old.drain_with { move e =>
+            if e.terminal_id == terminal_id {
+                e.source.cancel()
+                std.tasks.CancelSource.close(move e.source)
+            } else {
+                tbl.entries.push_linear(move e)
+            }
+        }
+    }
+}
+
+priv fn cancel_all_turns(tbl_shared: view Shared<Mutex<TurnCancelTable>>) {
+    Shared.with_mutex(tbl_shared) { mut tbl =>
+        let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
+        old.drain_with { move e =>
+            e.source.cancel()
+            std.tasks.CancelSource.close(move e.source)
+        }
+    }
+}
+
+priv struct BrainSlot {
+    brain: Option<lark_llm.Brain>,
+    turn_db: Option<lark_db.LarkDb>,
+    db_path: str,
+}
+
 priv struct RouterState {
     db: lark_db.LarkDb,
-    db_path: str,
-    brain: Option<lark_llm.Brain>,
+    env_models: lark_llm.ModelPatch,
+    auth_store: Option<lark_llm.AuthStore>,
     timers: TimerScheduler,
     remote: RemoteManager,
     dc: Option<DcService>,
@@ -37,6 +112,8 @@ priv struct RouterState {
 /// Structurally linear; clone handles with `Router.share(r)` and release with `Router.release(move r)`.
 pub linear struct Router {
     priv state: Shared<Mutex<RouterState>>,
+    priv brain_slot: Shared<Mutex<BrainSlot>>,
+    priv turn_cancels: Shared<Mutex<TurnCancelTable>>,
     priv edge: Shared<Mutex<Option<lark_edge.Edge>>>,
     priv notifier: ChangeNotifier,
     priv metrics: LarkMetrics,
@@ -66,10 +143,20 @@ pub fn Router.new(
         .None
     }
 
+    let (env_models, auth_store, brain_opt): (lark_llm.ModelPatch, Option<lark_llm.AuthStore>, Option<lark_llm.Brain>) =
+        match move brain {
+            .Some(b) => {
+                let em = b.config.env_models.clone()
+                let a = b.auth.clone()
+                (em, .Some(a), .Some(move b))
+            }
+            .None => (lark_llm.ModelPatch {}, .None, .None),
+        }
+
     let st = RouterState {
         db: move db,
-        db_path,
-        brain: move brain,
+        env_models,
+        auth_store,
         timers,
         remote,
         dc: move dc_opt,
@@ -81,8 +168,15 @@ pub fn Router.new(
         tz_name: config.tz_name.clone(),
         closed: false,
     }
+    let bslot = BrainSlot {
+        brain: move brain_opt,
+        turn_db: .None,
+        db_path,
+    }
     Router {
         state: Shared.new_mutex(move st),
+        brain_slot: Shared.new_mutex(move bslot),
+        turn_cancels: Shared.new_mutex(new_turn_cancel_table()),
         edge: Shared.new_mutex(move edge),
         notifier: ChangeNotifier.new(),
         metrics: LarkMetrics.new(),
@@ -93,14 +187,17 @@ pub fn Router.new(
 pub fn Router.share(r: Router) -> Router {
     Router {
         state: r.state.share(),
+        brain_slot: r.brain_slot.share(),
+        turn_cancels: r.turn_cancels.share(),
         edge: r.edge.share(),
         notifier: r.notifier.share(),
         metrics: r.metrics.share(),
     }
 }
 
-/// Marks `Router` closed, aborts active terminal modes, closes `Edge` & `RemoteManager`, and wakes SSE waiters.
+/// Marks `Router` closed, cancels in-flight turns, aborts active terminal modes, closes `Edge` & `RemoteManager`, and wakes SSE waiters.
 pub fn Router.close(r: Router) {
+    cancel_all_turns(r.turn_cancels)
     Shared.with_mutex(r.state) { mut st =>
         st.closed = true
         st.timers.stop()
@@ -123,16 +220,21 @@ pub fn Router.close(r: Router) {
 
 /// Releases this `Router` handle, cleanly closing linear resources on the last reference.
 pub fn Router.release(move r: Router) needs { std.sys.Fs, std.sys.Process } {
-    let Router { state, edge, notifier, metrics } = move r
+    let Router { state, brain_slot, turn_cancels, edge, notifier, metrics } = move r
+    Shared.release_mutex_with(move turn_cancels) { move tbl => release_turn_cancel_table(move tbl) }
     Shared.release_mutex_with(move edge) { move edge_opt =>
         if move edge_opt is .Some(e) {
             lark_edge.Edge.release(move e)
         }
     }
-    Shared.release_mutex_with(move state) { move st =>
-        let RouterState { db, brain, dc, .. } = move st
-        if move dc is .Some(d) { DcService.close(move d) }
+    Shared.release_mutex_with(move brain_slot) { move bs =>
+        let BrainSlot { brain, turn_db, .. } = move bs
         if move brain is .Some(b) { lark_llm.Brain.close(move b) }
+        if move turn_db is .Some(tdb) { lark_db.LarkDb.close(move tdb) }
+    }
+    Shared.release_mutex_with(move state) { move st =>
+        let RouterState { db, dc, .. } = move st
+        if move dc is .Some(d) { DcService.close(move d) }
         lark_db.LarkDb.close(move db)
     }
     ChangeNotifier.release(move notifier)
@@ -282,6 +384,7 @@ priv fn apply_ui_effects_detailed(
                 }
             }
             .StartRec { terminal_id, follow_up, tap_chime, listen_gen } => {
+                cancel_turn_for(r.turn_cancels, terminal_id)
                 if edge_opt is .Some(e) {
                     if tap_chime && defer_tap_chime {
                         delayed_recs.push((terminal_id.clone(), follow_up, listen_gen))
@@ -291,11 +394,13 @@ priv fn apply_ui_effects_detailed(
                 }
             }
             .CancelRec { terminal_id } => {
+                cancel_turn_for(r.turn_cancels, terminal_id)
                 if edge_opt is .Some(e) {
                     if (try e.rec_cancel(terminal_id)) is .Err(_) { () }
                 }
             }
             .StopAudio { terminal_id } => {
+                cancel_turn_for(r.turn_cancels, terminal_id)
                 if edge_opt is .Some(e) {
                     if (try e.stop_audio(terminal_id)) is .Err(_) { () }
                 }
@@ -652,17 +757,14 @@ pub fn Router.snapshot(
             })
         }
 
-        let models_opt: Option<RemoteModelsSnapshot> = match st.brain {
-            .Some(b) => match (try b.get_models(mut st.db)) {
-                .Ok(mv) => .Some(RemoteModelsSnapshot {
-                    primary: mv.primary,
-                    fallback: mv.fallback,
-                    deep: mv.deep,
-                    defaults: mv.defaults,
-                }),
-                .Err(_) => .None,
-            },
-            .None => .None,
+        let models_opt: Option<RemoteModelsSnapshot> = match (try lark_llm.load_model_config(mut st.db, st.env_models)) {
+            .Ok(mv) => .Some(RemoteModelsSnapshot {
+                primary: mv.primary,
+                fallback: mv.fallback,
+                deep: mv.deep,
+                defaults: mv.defaults,
+            }),
+            .Err(_) => .None,
         }
 
         RemoteSnapshot {
@@ -985,6 +1087,7 @@ pub fn Router.on_terminal_disconnected(
     terminal_id: str,
     now_ms_opt: Option<i64> = .None,
 ) needs { std.sys.Fs, std.sys.Clock } {
+    cancel_turn_for(r.turn_cancels, terminal_id)
     let now_ms = now_ms_opt ?? wall_now_ms()
     Shared.with_mutex(r.state) { mut st =>
         if st.terminals.remove(terminal_id) is .Some(t) {
@@ -1392,6 +1495,7 @@ pub fn Router.attach_terminal(
 /// Removes a terminal from SQLite (`terminals` and `terminal_prefs`), aborts any live turn, and
 /// closes its active TCP connection if online. Returns `true` if the terminal existed.
 pub fn Router.delete_terminal(r: Router, terminal_id: str) -> bool needs { std.sys.Fs } {
+    cancel_turn_for(r.turn_cancels, terminal_id)
     let existed = Shared.with_mutex(r.state) { mut st =>
         let was_online = if st.terminals.remove(terminal_id) is .Some(prev) {
             abort_terminal(mut prev)

@@ -353,6 +353,22 @@ pub fn Brain.run_turn_with_client(
     }
 }
 
+priv fn watch_cancel_bridge(
+    ext_tok: std.tasks.CancelToken,
+    inner_tok: std.tasks.CancelToken,
+    move done: Shared<std.sync.Atomic<bool>>,
+) needs { std.tasks.Tasks } {
+    defer Shared.release_atomic(move done)
+    loop {
+        let finished = Shared.with(done) { a => a.load(.Acquire) }
+        if finished { return }
+        if ext_tok.wait_timeout(20_000_000u64) {
+            inner_tok.cancel()
+            return
+        }
+    }
+}
+
 /// Runs a companion turn using Blood's native `http.Client.Reactor` (TLS 1.3 via
 /// `std.sys.TlsRoots` and `http.DnsLookup`). Automatically enables cleartext/private
 /// loopback when `brain.auth.allow_http_private` is true.
@@ -363,6 +379,9 @@ pub fn Brain.run_turn(
     cancel: Option<std.tasks.CancelToken>,
     on_delta: str -> (),
 ) -> TurnResult needs { ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } fails { LlmError } {
+    if cancel is .Some(ctok) && ctok.is_cancelled() {
+        fail LlmError.Cancelled
+    }
     let cfg = if brain.auth.allow_http_private {
         http.ClientReactorConfig.default()
             .with_allow_http(true)
@@ -370,7 +389,31 @@ pub fn Brain.run_turn(
     } else {
         http.ClientReactorConfig.default()
     }
-    provide { http.DnsLookup, http.Client.Reactor(cfg) } {
-        brain.run_turn_with_client(input, mut db, cancel, on_delta)?
+    match cancel {
+        .Some(ext_tok) => {
+            let done_flag = Shared.new_atomic(false)
+            defer Shared.release_atomic(move done_flag)
+            let res: Result<TurnResult, LlmError> = scope {
+                let inner_tok = std.tasks.scope_token()
+                let watcher = fork {
+                    watch_cancel_bridge(ext_tok, inner_tok, done_flag.share())
+                }
+                let out = try {
+                    provide { http.DnsLookup, http.Client.Reactor(cfg) } {
+                        brain.run_turn_with_client(input, mut db, .Some(ext_tok), on_delta)?
+                    }
+                }
+                Shared.with(done_flag) { a => a.store(true, .Release) }
+                std.tasks.Task.join_ok(move watcher)
+                out
+            }
+            match res {
+                .Ok(r) => r,
+                .Err(e) => fail e,
+            }
+        }
+        .None => provide { http.DnsLookup, http.Client.Reactor(cfg) } {
+            brain.run_turn_with_client(input, mut db, .None, on_delta)?
+        },
     }
 }

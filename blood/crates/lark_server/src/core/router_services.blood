@@ -801,27 +801,34 @@ pub fn Router.wake_timer(
     .Some(spoken)
 }
 
-/// Returns active LLM model configuration view.
+/// Returns active LLM model configuration view without contending with active LLM turns.
 pub fn Router.get_models(r: Router) -> lark_llm.ModelConfigView needs { std.sys.Fs } fails { lark_llm.LlmError } {
     Shared.with_mutex(r.state) { mut st =>
-        match st.brain {
-            .Some(b) => b.get_models(mut st.db)?,
-            .None => lark_llm.load_model_config(mut st.db, lark_llm.ModelPatch {})?,
-        }
+        lark_llm.load_model_config(mut st.db, st.env_models)?
     }
 }
 
 /// Evaluates non-secret LLM provider authentication health for the attached `Brain`
-/// (hot-reloading `opencode.db` / `auth.json` if modified on disk).
+/// (hot-reloading `opencode.db` / `auth.json` if modified on disk, never blocked by active turns).
 pub fn Router.auth_health(r: Router) -> Option<lark_llm.AuthHealthSummary> needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = wall_now_ms()
     Shared.with_mutex(r.state) { mut st =>
-        let b_slot = std.mem.replace(mut st.brain, .None)
-        match move b_slot {
-            .Some(b) => {
-                let summary = b.auth_health(mut st.db, now_ms)
-                let prev = std.mem.replace(mut st.brain, .Some(move b))
-                if move prev is .Some(extra) { lark_llm.Brain.close(move extra) }
+        let auth_opt = std.mem.replace(mut st.auth_store, .None)
+        match move auth_opt {
+            .Some(auth) => {
+                let mv = (try lark_llm.load_model_config(mut st.db, st.env_models)).ok() ?? lark_llm.ModelConfigView {
+                    primary: lark_llm.DEFAULT_PRIMARY,
+                    fallback: lark_llm.DEFAULT_FALLBACK,
+                    deep: lark_llm.DEFAULT_DEEP,
+                    defaults: lark_llm.default_model_specs(),
+                    overrides: lark_llm.ModelOverrides {},
+                }
+                let providers: Vec<str> = []
+                if (try lark_llm.parse_model_spec(mv.primary)).ok() is .Some(m) { providers.push(m.provider_id) }
+                if (try lark_llm.parse_model_spec(mv.fallback)).ok() is .Some(m) { providers.push(m.provider_id) }
+                if (try lark_llm.parse_model_spec(mv.deep)).ok() is .Some(m) { providers.push(m.provider_id) }
+                let summary = auth.health_summary(now_ms, providers.view_of())
+                st.auth_store = .Some(move auth)
                 .Some(summary)
             }
             .None => .None,
@@ -832,10 +839,7 @@ pub fn Router.auth_health(r: Router) -> Option<lark_llm.AuthHealthSummary> needs
 /// Updates persisted LLM model overrides and notifies SSE listeners.
 pub fn Router.set_models(r: Router, patch: lark_llm.ModelPatch) -> lark_llm.ModelConfigView needs { std.sys.Fs } fails { lark_llm.LlmError } {
     let view = Shared.with_mutex(r.state) { mut st =>
-        match st.brain {
-            .Some(b) => b.set_models(mut st.db, patch)?,
-            .None => lark_llm.save_model_patch(mut st.db, patch)?,
-        }
+        lark_llm.save_model_patch_with_defaults(mut st.db, st.env_models, patch)?
     }
     let _ = r.notifier.notify()
     view
@@ -843,24 +847,106 @@ pub fn Router.set_models(r: Router, patch: lark_llm.ModelPatch) -> lark_llm.Mode
 
 /// Resets the shared household conversation session.
 pub fn Router.reset_session(r: Router) needs { std.sys.Fs } fails { lark_llm.LlmError } {
-    Shared.with_mutex(r.state) { mut st =>
-        let b_slot = std.mem.replace(mut st.brain, .None)
-        match move b_slot {
-            .Some(b) => {
-                let res = try b.reset_session(mut st.db)
-                let prev = std.mem.replace(mut st.brain, .Some(move b))
-                if move prev is .Some(extra) { lark_llm.Brain.close(move extra) }
-                if res is .Err(e) { fail e }
-            }
-            .None => {
-                match (try st.db.delete_session(lark_db.HOUSEHOLD_SCOPE)) {
-                    .Ok(_) => (),
-                    .Err(e) => fail lark_llm.LlmError.Db { msg: std.text.show(e) },
+    // Strict lock order: brain_slot -> state (matches run_brain_prompt -> ToolHost).
+    Shared.with_mutex(r.brain_slot) { mut bs =>
+        Shared.with_mutex(r.state) { mut st =>
+            let b_slot = std.mem.replace(mut bs.brain, .None)
+            match move b_slot {
+                .Some(b) => {
+                    let res = try b.reset_session(mut st.db)
+                    let prev = std.mem.replace(mut bs.brain, .Some(move b))
+                    if move prev is .Some(extra) { lark_llm.Brain.close(move extra) }
+                    if res is .Err(e) { fail e }
+                }
+                .None => {
+                    match (try st.db.delete_session(lark_db.HOUSEHOLD_SCOPE)) {
+                        .Ok(_) => (),
+                        .Err(e) => fail lark_llm.LlmError.Db { msg: std.text.show(e) },
+                    }
                 }
             }
         }
     }
     let _ = r.notifier.notify()
+}
+
+/// Runs a formatted prompt through the shared household `lark_llm.Brain`, serializing
+/// concurrent callers cleanly on `r.brain_slot` (reusing a persistent turn DB handle)
+/// and forwarding streaming SSE text deltas to `on_delta` with immediate `cancel` support.
+pub fn Router.run_brain_prompt_streaming(
+    r: Router,
+    station_id: str,
+    prompt: str,
+    now_ms_opt: Option<i64>,
+    cancel: Option<std.tasks.CancelToken>,
+    on_delta: str -> (),
+) -> str
+    needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+    fails { lark_llm.LlmError } {
+    if cancel is .Some(ctok) && ctok.is_cancelled() {
+        fail lark_llm.LlmError.Cancelled
+    }
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let (res, refreshed_auth): (Result<lark_llm.TurnResult, lark_llm.LlmError>, Option<lark_llm.AuthStore>) =
+        Shared.with_mutex(r.brain_slot) { mut bs =>
+            if cancel is .Some(ctok) && ctok.is_cancelled() {
+                return (.Err(lark_llm.LlmError.Cancelled), .None)
+            }
+            let brain_opt = std.mem.replace(mut bs.brain, .None)
+            let .Some(brain) = move brain_opt else {
+                return (.Err(lark_llm.LlmError.ToolInput { msg: "LLM brain is not attached" }), .None)
+            }
+            let db_opt = std.mem.replace(mut bs.turn_db, .None)
+            let turn_db_res: Result<lark_db.LarkDb, lark_llm.LlmError> = match move db_opt {
+                .Some(existing) => .Ok(move existing),
+                .None => {
+                    if !bs.db_path.is_empty() && bs.db_path != ":memory:" {
+                        match (try lark_db.LarkDb.open(bs.db_path)) {
+                            .Ok(d) => .Ok(move d),
+                            .Err(e) => .Err(lark_llm.LlmError.Db { msg: std.text.show(e) }),
+                        }
+                    } else {
+                        match (try lark_db.LarkDb.open_memory()) {
+                            .Ok(d) => .Ok(move d),
+                            .Err(e) => .Err(lark_llm.LlmError.Db { msg: std.text.show(e) }),
+                        }
+                    }
+                }
+            }
+            let turn_db = match move turn_db_res {
+                .Ok(d) => move d,
+                .Err(e) => {
+                    let pb = std.mem.replace(mut bs.brain, .Some(move brain))
+                    if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
+                    return (.Err(e), .None)
+                }
+            }
+            let turn_res = try brain.run_turn(
+                lark_llm.TurnInput {
+                    station_id: station_id.clone(),
+                    text: prompt.clone(),
+                    now_ms: .Some(now_ms),
+                },
+                mut turn_db,
+                cancel,
+                on_delta,
+            )
+            let auth_copy = brain.auth.clone()
+            let pd = std.mem.replace(mut bs.turn_db, .Some(move turn_db))
+            if move pd is .Some(ed) { lark_db.LarkDb.close(move ed) }
+            let pb = std.mem.replace(mut bs.brain, .Some(move brain))
+            if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
+            (turn_res, .Some(auth_copy))
+        }
+    if refreshed_auth is .Some(auth) {
+        Shared.with_mutex(r.state) { mut st =>
+            st.auth_store = .Some(move auth)
+        }
+    }
+    match res {
+        .Ok(out) => out.text,
+        .Err(e) => fail e,
+    }
 }
 
 /// Runs a formatted prompt through the attached shared household `lark_llm.Brain`.
@@ -872,59 +958,7 @@ pub fn Router.run_brain_prompt(
 ) -> str
     needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
     fails { lark_llm.LlmError } {
-    let now_ms = now_ms_opt ?? wall_now_ms()
-    let (brain_opt, db_path) = Shared.with_mutex(r.state) { mut st =>
-        let b = std.mem.replace(mut st.brain, .None)
-        (move b, st.db_path.clone())
-    }
-    let .Some(brain) = move brain_opt else {
-        fail lark_llm.LlmError.ToolInput { msg: "LLM brain is not attached" }
-    }
-
-    let turn_db = if !db_path.is_empty() && db_path != ":memory:" {
-        match (try lark_db.LarkDb.open(db_path)) {
-            .Ok(d) => d,
-            .Err(e) => {
-                Shared.with_mutex(r.state) { mut st =>
-                    let pb = std.mem.replace(mut st.brain, .Some(move brain))
-                    if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
-                }
-                fail lark_llm.LlmError.Db { msg: std.text.show(e) }
-            }
-        }
-    } else {
-        match (try lark_db.LarkDb.open_memory()) {
-            .Ok(d) => d,
-            .Err(e) => {
-                Shared.with_mutex(r.state) { mut st =>
-                    let pb = std.mem.replace(mut st.brain, .Some(move brain))
-                    if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
-                }
-                fail lark_llm.LlmError.Db { msg: std.text.show(e) }
-            }
-        }
-    }
-
-    let turn_res = try brain.run_turn(
-        lark_llm.TurnInput {
-            station_id: station_id.clone(),
-            text: prompt.clone(),
-            now_ms: .Some(now_ms),
-        },
-        mut turn_db,
-        .None,
-        { _delta => () },
-    )
-
-    lark_db.LarkDb.close(move turn_db)
-    Shared.with_mutex(r.state) { mut st =>
-        let pb = std.mem.replace(mut st.brain, .Some(move brain))
-        if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
-    }
-    match turn_res {
-        .Ok(res) => res.text,
-        .Err(e) => fail e,
-    }
+    r.run_brain_prompt_streaming(station_id, prompt, now_ms_opt, .None) { _delta => () }?
 }
 
 /// Runs a text question against the shared household brain (optional `station_id` context).

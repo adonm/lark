@@ -274,7 +274,7 @@ test "model_spec load save and reset on LarkDb" {
         assert v0.deep == DEFAULT_DEEP
         assert v0.overrides.primary is .None
 
-        let v1 = save_model_patch(mut db, ModelPatch {
+        let v1 = save_model_patch_with_defaults(mut db, ModelPatch {}, ModelPatch {
             primary: .Some("openai/gpt-5#high"),
             fallback: .Some("anthropic/claude-haiku-4"),
         })?
@@ -285,7 +285,7 @@ test "model_spec load save and reset on LarkDb" {
         assert v1.overrides.fallback == .Some("anthropic/claude-haiku-4")
 
         // Atomic validation: invalid fallback must leave primary untouched.
-        let bad = try save_model_patch(mut db, ModelPatch {
+        let bad = try save_model_patch_with_defaults(mut db, ModelPatch {}, ModelPatch {
             primary: .Some("openai/gpt-6"),
             fallback: .Some("bad-no-slash"),
         })
@@ -294,7 +294,7 @@ test "model_spec load save and reset on LarkDb" {
         assert v_after_bad.primary == "openai/gpt-5#high"
 
         // Reset restores defaults and clears overrides.
-        let v_reset = save_model_patch(mut db, ModelPatch { reset: true })?
+        let v_reset = save_model_patch_with_defaults(mut db, ModelPatch {}, ModelPatch { reset: true })?
         assert v_reset.primary == DEFAULT_PRIMARY
         assert v_reset.fallback == DEFAULT_FALLBACK
         assert v_reset.overrides.primary is .None

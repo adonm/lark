@@ -394,6 +394,17 @@ priv fn confirm_action_card(
 /// 1) 1-tap Intercom recording target -> `deliver_intercom` + crisp chime/card confirmation (zero LLM).
 /// 2) Unambiguous local fast-path (time, date, weather, volume, timers, sleep, wake, stop, intercom) -> zero LLM.
 /// 3) Conversational utterance -> shared household `Brain.run_turn` with live tool phase + `[confirm]` card or terse TTS.
+priv fn llm_error_user_line(err: lark_llm.LlmError) -> Option<str> {
+    match err {
+        .Cancelled => .None,
+        .MissingCredential { .. } | .AuthRefreshFailed { .. } => .Some("Auth expired. Run lark auth login."),
+        .StallTimeout { .. } => .Some("Connection timed out."),
+        .Http { status: 401u16, .. } | .Http { status: 403u16, .. } => .Some("Auth expired. Run lark auth login."),
+        .Http { status: 429u16, .. } => .Some("Rate limited. Try again shortly."),
+        _ => .Some("Connection error. Try again."),
+    }
+}
+
 pub fn Router.on_commit(
     r: Router,
     terminal_id: str,
@@ -401,7 +412,7 @@ pub fn Router.on_commit(
     now_ms_opt: Option<i64> = .None,
     follow_up: bool = false,
 ) -> Option<str>
-    needs { lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
+    needs { std.Log, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let transcript = transcript_raw.trim()
 
@@ -660,15 +671,19 @@ pub fn Router.on_commit(
     apply_ui_effects(r, think_effects)
     let .Some(turn_gen) = turn_gen_opt else { return .None }
 
+    let turn_cancel = install_turn_cancel(r.turn_cancels, terminal_id)
+    defer std.tasks.CancelSource.close(move turn_cancel)
+
     let turn_t0 = std.perf.now_ns()
-    let reply_res = try r.run_brain_prompt(station.id, prompt, .Some(now_ms))
+    let reply_res = try r.run_brain_prompt_streaming(
+        station.id,
+        prompt,
+        .Some(now_ms),
+        .Some(turn_cancel.token()),
+    ) { _delta => () }
     let llm_ms = (std.perf.now_ns().saturating_sub(turn_t0)).to_f64() / 1_000_000.0
     r.metrics.turns_total.inc()
     r.metrics.llm_turn_ms.observe(llm_ms)
-    let full = match reply_res {
-        .Ok(txt) => txt,
-        .Err(_) => "",
-    }
 
     let (still_active, has_pending_custom) = Shared.with_mutex(r.state) { mut st =>
         match st.terminals.get_view(terminal_id) {
@@ -678,6 +693,18 @@ pub fn Router.on_commit(
     }
     if !still_active {
         return .None
+    }
+
+    let full = match reply_res {
+        .Ok(txt) => txt,
+        .Err(err) => {
+            std.Log.warn("larkd: llm turn failed on ${terminal_id} (${station.id}): ${std.text.show(err)}")
+            let .Some(user_line) = llm_error_user_line(err) else {
+                return .None
+            }
+            let _ = speak_phrase_inner(r, terminal_id, user_line, .Some(now_ms), false, .Some(turn_gen))
+            return .Some(user_line)
+        }
     }
 
     let sender = if station.owner_name.trim().is_empty() { station.name.clone() } else { station.owner_name.trim() }

@@ -631,7 +631,7 @@ test "deltachat: single household bot provisioning, slash commands, voice note &
 // ---- 8. Router: Household + Stations, Intercom, Weather, Equalizer, TimerAlert, ToolHost ---
 
 test "router: household snapshot, intercom, weather, live audio bars, TimerAlert, [confirm] & ToolHost" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
         let tmp = std.test.TempDir.with_prefix("lark-router")?
         defer std.test.TempDir.close_quiet(move tmp)
 
@@ -728,6 +728,24 @@ test "router: household snapshot, intercom, weather, live audio bars, TimerAlert
             }
         }
         assert router.timer_list(.None, .Some(1_795_651_215_000i64))?.len() == 2u64
+
+        // Pre-cancelled turn aborts immediately with Cancelled and maps errors cleanly.
+        assert llm_error_user_line(lark_llm.LlmError.Cancelled) is .None
+        assert (llm_error_user_line(lark_llm.LlmError.StallTimeout { ms: 8000u64 }) ?? "").contains("timed out")
+        assert (llm_error_user_line(lark_llm.LlmError.MissingCredential { provider: "opencode", msg: "x" }) ?? "").contains("Auth expired")
+
+        let cancel_src = std.tasks.CancelSource.new()
+        cancel_src.cancel()
+        provide { RouterToolHost(router.share()) } {
+            let cancelled_res = try router.run_brain_prompt_streaming(
+                "kitchen",
+                "hello",
+                .Some(1_795_651_220_000i64),
+                .Some(cancel_src.token()),
+            ) { _ => () }
+            assert cancelled_res is .Err(lark_llm.LlmError.Cancelled)
+        }
+        std.tasks.CancelSource.close(move cancel_src)
 
         // Auto-registration creates fresh station-<4hex> on unknown VoCat!
         router.on_terminal_connected(make_test_terminal_info("vocat-9f1a", "esp-vocat", true), .Some(1_795_651_220_000i64))

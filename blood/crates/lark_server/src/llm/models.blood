@@ -302,8 +302,3 @@ pub fn save_model_patch_with_defaults(
     }
     load_model_config(mut db, env_overrides)?
 }
-
-/// Validates and persists `patch` onto `db`'s `meta` table using built-in defaults.
-pub fn save_model_patch(mut db: lark_db.LarkDb, patch: ModelPatch) -> ModelConfigView needs { std.sys.Fs } fails { LlmError } {
-    save_model_patch_with_defaults(mut db, ModelPatch {}, patch)?
-}

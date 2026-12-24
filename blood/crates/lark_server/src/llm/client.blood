@@ -656,7 +656,14 @@ pub fn stream_completion(
     include_tools: bool,
     stall_ms: u64,
     on_delta: str -> (),
-) -> StreamStepResult needs { http.Client, std.sys.Clock } fails { LlmError } {
+    cancel: Option<std.tasks.CancelToken> = .None,
+) -> StreamStepResult needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
+    if std.tasks.scope_cancelled() {
+        fail LlmError.Cancelled
+    }
+    if cancel is .Some(ctok) && ctok.is_cancelled() {
+        fail LlmError.Cancelled
+    }
     let body_json = match endpoint.protocol {
         .OpenAiChat => build_openai_request_json(model, messages, include_tools),
         .AnthropicMessages => build_anthropic_request_json(model, messages, include_tools),
@@ -697,6 +704,12 @@ pub fn stream_completion(
     let saw_first = false
 
     loop {
+        if std.tasks.scope_cancelled() {
+            fail LlmError.Cancelled
+        }
+        if cancel is .Some(ctok) && ctok.is_cancelled() {
+            fail LlmError.Cancelled
+        }
         if !saw_first && stall_ms > 0u64 {
             let elapsed_ms = (std.sys.Clock.now() - t0_ns) / 1_000_000u64
             if elapsed_ms >= stall_ms {
@@ -901,7 +914,7 @@ pub fn run_agentic_loop(
             // Only apply stall timeout on the initial primary step before first token.
             let step_stall = if attempt == 0u64 && steps == 0u64 && !saw_first { stall_ms } else { 0u64 }
             let step_res = try {
-                stream_completion(endpoint, current, messages.view_of(), include_tools, step_stall) { raw_delta =>
+                stream_completion(endpoint, current, messages.view_of(), include_tools, step_stall, { raw_delta =>
                     let adjusted = apply_step_gap(raw_delta, mut need_step_gap)
                     if !adjusted.is_empty() {
                         if !saw_first {
@@ -912,7 +925,7 @@ pub fn run_agentic_loop(
                         full.push(adjusted)
                         on_delta(adjusted)
                     }
-                }?
+                }, cancel)?
             }
             let step = match step_res {
                 .Ok(s) => s,
