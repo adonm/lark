@@ -1,0 +1,675 @@
+/// Pure-Blood ESP-VoCat firmware build, USB flash, and fleet OTA push operations (`lark fw`, `lark ota push`).
+/// Absorbs `scripts/build.sh`, `scripts/build-fw-blood.sh`, `scripts/flash-usb.sh`, and manual fleet OTA curl loops.
+namespace lark_cli
+
+priv const IDF_IMAGE: str = "docker.io/espressif/idf:release-v5.5"
+priv const DEVICE_TCP_PORT: u16 = 8766u16
+priv const OTA_UPLOAD_TIMEOUT_MS: u64 = 90_000u64
+priv const OTA_VERIFY_DEADLINE_MS: u64 = 55_000u64
+priv const OTA_POLL_INTERVAL_NS: i64 = 1_500_000_000i64
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10u8).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_u32(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 8u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    let bs: [u8] = s
+    for i in 0u64..bs.len() {
+        let d = hex_val(bs[i])?
+        acc = (acc << 4u32) | d
+    }
+    .Some(acc)
+}
+
+/// Parses Linux `/proc/net/tcp` and returns sorted unique remote IPv4 addresses
+/// with `ESTABLISHED` (`01`) connections to `local_port` (e.g. `8766`).
+pub fn parse_proc_net_tcp_peers(proc_text: str, local_port: u16) -> Vec<str> {
+    let ips: Vec<str> = []
+    for raw_line in proc_text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("sl") {
+            continue
+        }
+        let cols: Vec<str> = []
+        for tok in line.split(" ") {
+            let t = tok.trim()
+            if !t.is_empty() {
+                cols.push(t)
+            }
+        }
+        if cols.len() < 4u64 || cols[3u64] != "01" {
+            continue
+        }
+        // cols[1] = local_addr:local_port (hex), cols[2] = rem_addr:rem_port (hex).
+        let local_parts = cols[1u64].split(":")
+        let rem_parts = cols[2u64].split(":")
+        if local_parts.len() != 2u64 || rem_parts.len() != 2u64 {
+            continue
+        }
+        let .Some(port) = parse_hex_u32(local_parts[1u64]) else { continue }
+        if port != local_port.to_u32() {
+            continue
+        }
+        let .Some(ip_le) = parse_hex_u32(rem_parts[0u64]) else { continue }
+        let a = ip_le & 0xffu32
+        let b = (ip_le >> 8u32) & 0xffu32
+        let c = (ip_le >> 16u32) & 0xffu32
+        let d = (ip_le >> 24u32) & 0xffu32
+        let ip = "${a}.${b}.${c}.${d}"
+        if !ips.contains(ip) {
+            ips.push(ip)
+        }
+    }
+    ips.sort()
+    ips
+}
+
+/// Discovers live ESP-VoCat peer IPv4 addresses connected to `larkd` on TCP `:8766`.
+pub fn discover_connected_device_ips() -> Vec<str> needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text("/proc/net/tcp")).ok() ?? ""
+    parse_proc_net_tcp_peers(text, DEVICE_TCP_PORT)
+}
+
+priv fn default_firmware_bin_path() -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let repo = resolve_repo_dir()?
+    std.path.join(std.path.join(std.path.join(repo, "firmware"), "build"), "lark.bin")
+}
+
+@derive(Eq, Show)
+priv struct OtaTargetState {
+    ip: str,
+    board: str,
+    before_fw: str,
+    before_slot: str,
+    confirmed: bool,
+    after_slot: str,
+    err: str,
+}
+
+priv fn post_ota_image(
+    host: str,
+    token: str,
+    img_bytes: [u8],
+) -> str needs { http.Client } fails { CliError } {
+    let body: Vec<u8> = Vec.with_capacity(img_bytes.len())
+    for i in 0u64..img_bytes.len() {
+        body.push(img_bytes[i])
+    }
+    let req0 = http.ClientRequest.post("http://${host}/ota/upload")
+        .with_bytes_body(move body)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 10_000,
+            headers_ms: OTA_UPLOAD_TIMEOUT_MS,
+            total_ms: OTA_UPLOAD_TIMEOUT_MS,
+            idle_ms: 30_000,
+        })
+    let req1 = try {
+        req0.with_header("Content-Type", "application/octet-stream")?
+            .with_header("X-Lark-Token", token)?
+    } catch {
+        err => fail CliError.Config { msg: "invalid OTA request header: ${std.text.show(err)}" },
+    }
+    let resp = try {
+        http.Client.execute(req1)?
+    } catch {
+        err => fail CliError.Transport { msg: "POST http://${host}/ota/upload failed: ${std.text.show(err)}" },
+    }
+    let text = ((try resp.text()).ok() ?? "").trim()
+    if !resp.is_ok() {
+        fail CliError.Http { status: resp.status, msg: "OTA upload to ${host} failed (HTTP ${resp.status}): ${text}" }
+    }
+    text
+}
+
+priv fn write_progress(msg: str) needs { std.sys.Stdio } fails { CliError } {
+    try {
+        std.sys.Stdio.write_out(msg)?
+    } catch {
+        std.sys.IoError { .. } => fail CliError.Io { msg: "failed writing stdout" },
+    }
+}
+
+/// Pushes an ESP-IDF firmware binary to one or more boards (or all live `:8766` terminals)
+/// over pure-Blood HTTP and verifies every board reboots onto the alternate OTA slot.
+pub fn run_ota_push(
+    token: str,
+    bin_path_in: str,
+    targets_in: Vec<str>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } fails { CliError } {
+    if token.trim().is_empty() {
+        fail CliError.Config { msg: "LARK_TOKEN not found (set LARK_TOKEN or configure ~/.config/lark/lark.env)" }
+    }
+    let bin_path = if bin_path_in.is_empty() { default_firmware_bin_path()? } else { bin_path_in.clone() }
+    let img = try {
+        std.sys.Fs.read(bin_path)?
+    } catch {
+        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to read firmware image $bin_path" },
+    }
+    let version = esp_image_version(img.view_of())?
+
+    let ips: Vec<str> = if targets_in.is_empty() {
+        discover_connected_device_ips()
+    } else {
+        targets_in.clone()
+    }
+    if ips.is_empty() {
+        fail CliError.Usage { msg: "no target devices specified and no live VoCat boards found on TCP :8766" }
+    }
+
+    write_progress("OTA target image: ${bin_path} (v${version}, ${img.len()} B) -> ${ips.len()} board(s)\n")?
+
+    let states: Vec<OtaTargetState> = []
+    for i in 0u64..ips.len() {
+        let ip = ips[i]
+        let st = fetch_device_ota_status(ip, 5_000)?
+        write_progress("[${ip}] ${st.board} ${st.firmware} (${st.running_partition}) -> uploading v${version}...\n")?
+        let reply = post_ota_image(ip, token, img.view_of())?
+        write_progress("[${ip}] ${reply}\n")?
+        states.push(OtaTargetState {
+            ip: ip.clone(),
+            board: st.board.clone(),
+            before_fw: st.firmware.clone(),
+            before_slot: st.running_partition.clone(),
+            confirmed: false,
+            after_slot: "",
+            err: "",
+        })
+    }
+
+    // Give boards a brief head start to reboot before polling `/status`.
+    std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000_000i64 })
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + OTA_VERIFY_DEADLINE_MS * 1_000_000u64
+
+    loop {
+        let remaining: u64 = 0u64
+        for i in 0u64..states.len() {
+            if states[i].confirmed {
+                continue
+            }
+            match (try fetch_device_ota_status(states[i].ip, 4_000)) {
+                .Ok(st) => {
+                    if ota_confirmed(st, states[i].board, states[i].before_slot, version) {
+                        states[i].confirmed = true
+                        states[i].after_slot = st.running_partition.clone()
+                    } else {
+                        remaining += 1u64
+                    }
+                }
+                .Err(_) => {
+                    remaining += 1u64
+                }
+            }
+        }
+        if remaining == 0u64 {
+            break
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            break
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: OTA_POLL_INTERVAL_NS })
+    }
+
+    let out = ""
+    let failed: u64 = 0u64
+    for i in 0u64..states.len() {
+        let s = states[i]
+        if s.confirmed {
+            out.push("OK   ${s.ip}\t${s.board}\t${s.before_fw} (${s.before_slot}) -> ${version} (${s.after_slot})\n")
+        } else {
+            failed += 1u64
+            out.push("FAIL ${s.ip}\t${s.board}\tdid not confirm v${version} on alternate slot\n")
+        }
+    }
+    if failed > 0u64 {
+        write_progress(out)?
+        fail CliError.Firmware { msg: "${failed} board(s) failed OTA confirmation" }
+    }
+    out
+}
+
+// ---- Native Xtensa Blood firmware build (`lark fw blood`) & ESP-IDF build (`lark fw build`) ----
+
+priv fn resolve_cache_home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { return t }
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    std.path.join(home, ".cache")
+}
+
+priv fn find_esp_clang_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ESP_CLANG_BIN") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() && ((try std.sys.Fs.exists(std.path.join(t, "clang"))).ok() ?? false) {
+            return .Some(t)
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return .None }
+    let root = std.path.join(std.path.join(std.path.join(home, ".espressif"), "tools"), "esp-clang")
+    let top = (try std.sys.Fs.list(root)).ok() ?? []
+    for e1 in top {
+        if !(e1.kind is .Dir) { continue }
+        let p1 = std.path.join(root, e1.name)
+        let cand1 = std.path.join(p1, "bin")
+        if (try std.sys.Fs.exists(std.path.join(cand1, "clang"))).ok() ?? false {
+            return .Some(cand1)
+        }
+        let sub = (try std.sys.Fs.list(p1)).ok() ?? []
+        for e2 in sub {
+            if !(e2.kind is .Dir) { continue }
+            let cand2 = std.path.join(std.path.join(p1, e2.name), "bin")
+            if (try std.sys.Fs.exists(std.path.join(cand2, "clang"))).ok() ?? false {
+                return .Some(cand2)
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_blood_esp_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOOD_ESP_BIN") is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() && ((try std.sys.Fs.exists(t)).ok() ?? false) {
+            return .Some(t)
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return .None }
+    let cand = std.path.join(std.path.join(std.path.join(std.path.join(home, "dev"), "blood"), "bin"), "blood-esp")
+    if (try std.sys.Fs.exists(cand)).ok() ?? false {
+        return .Some(cand)
+    }
+    .None
+}
+
+priv fn sync_blood_src_dir(src_dir: str, dst_dir: str) needs { std.sys.Fs } fails { CliError } {
+    try {
+        std.sys.Fs.make_dir_all(dst_dir)?
+        let existing = std.sys.Fs.list(dst_dir)?
+        for e in existing {
+            if e.name.ends_with(".blood") {
+                std.sys.Fs.remove(std.path.join(dst_dir, e.name))?
+            }
+        }
+        let entries = std.sys.Fs.list(src_dir)?
+        for e in entries {
+            if e.name.ends_with(".blood") {
+                let _ = std.sys.Fs.copy_file(std.path.join(src_dir, e.name), std.path.join(dst_dir, e.name))?
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to sync Blood sources from $src_dir to $dst_dir: ${kind.message()}" },
+    }
+}
+
+priv fn run_process_env(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env_override: Vec<(str, str)>,
+    drop_keys: [str],
+) needs { std.sys.Env, std.sys.Process } fails { CliError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    if !cwd.is_empty() {
+        cmd.cwd = cwd.clone()
+    }
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+
+    let entries: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        if k.is_empty() { continue }
+        let skip = false
+        for dk in drop_keys {
+            if k == dk { skip = true }
+        }
+        for i in 0u64..env_override.len() {
+            if env_override[i].0 == k { skip = true }
+        }
+        if !skip {
+            entries.push("${k}=${v}")
+        }
+    }
+    for i in 0u64..env_override.len() {
+        entries.push("${env_override[i].0}=${env_override[i].1}")
+    }
+    cmd.env = .Some(move entries)
+
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "failed running $program: ${kind.message()}" },
+    }
+    match out.status {
+        .Code { code: 0u8 } => (),
+        .Code { code } => fail CliError.Io { msg: "$program exited with status $code" },
+        _ => fail CliError.Io { msg: "$program terminated by signal" },
+    }
+}
+
+/// Tests and cross-compiles `firmware/blood_fw` + shared `lark_ui` into `firmware/main/blood_gen/liblark_fw.a`.
+pub fn run_fw_blood() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let repo = resolve_repo_dir()?
+    let .Some(blood_esp) = resolve_blood_esp_bin() else {
+        fail CliError.Config { msg: "blood-esp compiler not found (set BLOOD_ESP_BIN or build ~/dev/blood/bin/blood-esp)" }
+    }
+    let .Some(esp_bin) = find_esp_clang_bin() else {
+        fail CliError.Config { msg: "esp-clang not found (set ESP_CLANG_BIN or run idf_tools.py install esp-clang)" }
+    }
+    let std_store: str = match std.sys.Env.var("BLOOD_ESP_STD_STORE") {
+        .Some(v) if !v.trim().is_empty() => v.trim(),
+        _ => {
+            let parent = (try std.path.parent(blood_esp)).ok() ?? "."
+            std.path.join(parent, "std-store")
+        }
+    }
+
+    let fw_crate = std.path.join(std.path.join(repo, "firmware"), "blood_fw")
+    let ui_crate = std.path.join(std.path.join(std.path.join(repo, "blood"), "crates"), "lark_ui")
+    let stage_ws = std.path.join(resolve_cache_home(), "lark-blood-fw-ws")
+    let out_dir = std.path.join(std.path.join(std.path.join(repo, "firmware"), "main"), "blood_gen")
+    let out_lib = std.path.join(out_dir, "liblark_fw.a")
+    let out_hdr = std.path.join(out_dir, "lark_fw_blood.h")
+
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(stage_ws, "lark_ui"))?
+        std.sys.Fs.make_dir_all(std.path.join(stage_ws, "lark_fw"))?
+        std.sys.Fs.make_dir_all(out_dir)?
+        let ws_src = "Workspace {\n    members: [\"lark_ui\", \"lark_fw\"]\n}\n"
+        std.sys.Fs.write_atomic(std.path.join(stage_ws, "workspace.blood"), std.bytes.of_str(ws_src).view_of())?
+        let _ = std.sys.Fs.copy_file(
+            std.path.join(ui_crate, "package.blood"),
+            std.path.join(std.path.join(stage_ws, "lark_ui"), "package.blood"),
+        )?
+        let _ = std.sys.Fs.copy_file(
+            std.path.join(fw_crate, "package.blood"),
+            std.path.join(std.path.join(stage_ws, "lark_fw"), "package.blood"),
+        )?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to stage Blood firmware workspace: ${kind.message()}" },
+    }
+    sync_blood_src_dir(std.path.join(ui_crate, "src"), std.path.join(std.path.join(stage_ws, "lark_ui"), "src"))?
+    sync_blood_src_dir(std.path.join(fw_crate, "src"), std.path.join(std.path.join(stage_ws, "lark_fw"), "src"))?
+
+    let drop_keys: [str; 3] = ["CC", "BLOOD_CC", "BLOOD_LLVM_BIN"]
+    run_process_env(blood_esp, ["test"], stage_ws, [("BLOOD_STD_STORE", std_store.clone())], drop_keys)?
+
+    let clang_bin = std.path.join(esp_bin, "clang")
+    run_process_env(
+        blood_esp,
+        [
+            "build", "lark_fw", "--emit", "staticlib", "--target", "xtensa-esp32s3",
+            "--emit-header", out_hdr, "-o", out_lib.clone(),
+        ],
+        stage_ws,
+        [
+            ("BLOOD_STD_STORE", std_store),
+            ("BLOOD_CC", clang_bin),
+            ("BLOOD_LLVM_BIN", esp_bin),
+        ],
+        drop_keys,
+    )?
+
+    let size_kb: u64 = match (try std.sys.Fs.stat(out_lib)) {
+        .Ok(st) => (st.len + 1023u64) / 1024u64,
+        .Err(_) => 0u64,
+    }
+    "blood-fw: built ${out_lib} (${size_kb}K)\n"
+}
+
+priv fn dir_has_newer_file(dir: str, ref_ns: i64) -> bool needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
+    for e in entries {
+        let p = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            if dir_has_newer_file(p, ref_ns) { return true }
+        } else if e.kind is .File {
+            if (try std.sys.Fs.stat(p)) is .Ok(st) && st.modified.ns > ref_ns {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn compute_firmware_source_hash(repo: str, firmware_dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = firmware_dir.clone()
+    cmd.args = [
+        "ls-files", "--cached", "--others", "--exclude-standard", "--",
+        "main", "boards", "blood_fw", "CMakeLists.txt", "partitions.csv", "dependencies.lock", "sdkconfig.defaults",
+    ]
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "git ls-files failed: ${kind.message()}" },
+    }
+    let files: Vec<str> = []
+    for line in out.stdout.lines() {
+        let t = line.trim()
+        if !t.is_empty() && !files.contains(t) {
+            files.push(t)
+        }
+    }
+    let extras: [str; 2] = ["sdkconfig.local", "main/blood_gen/liblark_fw.a"]
+    for ex in extras {
+        if ((try std.sys.Fs.exists(std.path.join(firmware_dir, ex))).ok() ?? false) && !files.contains(ex) {
+            files.push(ex.clone())
+        }
+    }
+    files.sort()
+
+    let manifest = std.bytes.Bytes.new()
+    for rel in files {
+        let full = std.path.join(firmware_dir, rel)
+        let bytes = (try std.sys.Fs.read(full)).ok() ?? []
+        let dig: [u8; 32] = std.crypto.sha256(bytes.view_of())
+        manifest.push_str("${std.enc.hex_str(dig)}  ${rel}\n")
+    }
+    let script_path = std.path.join(std.path.join(repo, "scripts"), "build.sh")
+    if (try std.sys.Fs.read(script_path)) is .Ok(sb) {
+        let sdig: [u8; 32] = std.crypto.sha256(sb.view_of())
+        manifest.push_str("${std.enc.hex_str(sdig)}  scripts/build.sh\n")
+    }
+    manifest.push_str("board=vocat image=${IDF_IMAGE}\n")
+    let final_dig: [u8; 32] = std.crypto.sha256(manifest.view_of())
+    std.enc.hex_str(final_dig)
+}
+
+/// Builds the ESP-VoCat firmware (`liblark_fw.a` + ESP-IDF 5.5 container `lark.bin`).
+pub fn run_fw_build(force: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { CliError } {
+    let repo = resolve_repo_dir()?
+    let firmware = std.path.join(repo, "firmware")
+    let local_cfg = std.path.join(firmware, "sdkconfig.local")
+    if !((try std.sys.Fs.exists(local_cfg)).ok() ?? false) {
+        fail CliError.Config { msg: "Copy firmware/sdkconfig.local.example to firmware/sdkconfig.local and fill in your credentials." }
+    }
+
+    let started_ns = std.sys.Clock.now()
+
+    // Rebuild native Xtensa Blood firmware archive when toolchain is present and sources changed.
+    let skip_blood = (std.sys.Env.var("LARK_SKIP_BLOOD_FW") ?? "0") == "1"
+    if !skip_blood && resolve_blood_esp_bin() is .Some(_) && find_esp_clang_bin() is .Some(_) {
+        let lib_path = std.path.join(std.path.join(std.path.join(firmware, "main"), "blood_gen"), "liblark_fw.a")
+        let need_blood: bool = if force {
+            true
+        } else {
+            match (try std.sys.Fs.stat(lib_path)) {
+                .Err(_) => true,
+                .Ok(st) => {
+                    let ui_dir = std.path.join(std.path.join(std.path.join(repo, "blood"), "crates"), "lark_ui")
+                    let fw_dir = std.path.join(firmware, "blood_fw")
+                    dir_has_newer_file(ui_dir, st.modified.ns) || dir_has_newer_file(fw_dir, st.modified.ns)
+                }
+            }
+        }
+        if need_blood {
+            let msg = run_fw_blood()?
+            write_progress(msg)?
+        }
+    }
+
+    let hash = compute_firmware_source_hash(repo, firmware)?
+    let build_dir = std.path.join(firmware, "build")
+    let stamp_path = std.path.join(build_dir, ".lark-source-hash")
+    let bin_path = std.path.join(build_dir, "lark.bin")
+    if !force && ((try std.sys.Fs.exists(bin_path)).ok() ?? false) {
+        let prev = ((try std.sys.Fs.read_text(stamp_path)).ok() ?? "").trim()
+        if prev == hash {
+            let short_v: view str = hash[0u64..12u64]
+            return "vocat: up to date (lark.bin, source ${short_v.to_owned()})\n"
+        }
+    }
+
+    let ccache_dir = std.path.join(resolve_cache_home(), "lark-ccache")
+    try {
+        std.sys.Fs.make_dir_all(ccache_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to create ccache dir $ccache_dir: ${kind.message()}" },
+    }
+
+    let prog: str = ""
+    let args: Vec<str> = []
+    let ccache_mount: str = "/root/.ccache"
+    if resolve_host_binary("", "podman", []) is .Some(p) {
+        prog = p
+        args.push("run")
+        args.push("--rm")
+        args.push("--user")
+        args.push("0")
+    } else if resolve_host_binary("", "docker", []) is .Some(d) {
+        prog = d
+        ccache_mount = "/tmp/.ccache"
+        args.push("run")
+        args.push("--rm")
+        args.push("--env")
+        args.push("HOME=/tmp")
+    } else if resolve_host_binary("", "host-spawn", []) is .Some(hs) {
+        prog = hs
+        args.push("podman")
+        args.push("run")
+        args.push("--rm")
+        args.push("--user")
+        args.push("0")
+    } else {
+        fail CliError.Config { msg: "Podman or Docker is required to build the firmware." }
+    }
+
+    let script_lines: Vec<str> = [
+        "umask 077",
+        "build=/project/build",
+        "defaults=(/project/sdkconfig.defaults /project/sdkconfig.local)",
+        "actions=(build)",
+        r#"for file in "${defaults[@]}"; do"#,
+        r#"  if [[ $file -nt "$build/sdkconfig" ]]; then"#,
+        r#"    rm -f "$build/sdkconfig""#,
+        "    actions=(reconfigure build)",
+        "    break",
+        "  fi",
+        "done",
+        r#"IFS=";""#,
+        r#"idf.py -C /project -B "$build" -D "SDKCONFIG=$build/sdkconfig" -D "SDKCONFIG_DEFAULTS=${defaults[*]}" "${actions[@]}""#,
+    ]
+    let container_script = std.text.join(script_lines, "\n")
+
+    args.push("--env")
+    args.push("IDF_CCACHE_ENABLE=1")
+    args.push("--env")
+    args.push("CCACHE_DIR=${ccache_mount}")
+    args.push("--env")
+    args.push("CCACHE_BASEDIR=/project")
+    args.push("-v")
+    args.push("${firmware}:/project:z")
+    args.push("-v")
+    args.push("${ccache_dir}:${ccache_mount}:z")
+    args.push("-w")
+    args.push("/project")
+    args.push(IDF_IMAGE.clone())
+    args.push("bash")
+    args.push("-ec")
+    args.push(container_script)
+
+    run_process_env(prog, args, repo, [], [])?
+    try {
+        std.sys.Fs.write_atomic(stamp_path, std.bytes.of_str(hash).view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to write firmware source hash $stamp_path" },
+    }
+    let elapsed_s = (std.sys.Clock.now() - started_ns) / 1_000_000_000u64
+    "vocat: built in ${elapsed_s}s (lark.bin)\n"
+}
+
+/// Auto-detects an unambiguous `/dev/ttyACM*` serial port for ESP-VoCat USB flashing.
+pub fn select_usb_serial_port(dev_names: [str], explicit_port: Option<str>) -> str fails { CliError } {
+    if explicit_port is .Some(p) {
+        let t = p.trim()
+        if !t.is_empty() { return t }
+    }
+    let acm: Vec<str> = []
+    let all: Vec<str> = []
+    for name in dev_names {
+        if name.starts_with("ttyACM") {
+            acm.push("/dev/${name}")
+            all.push("/dev/${name}")
+        } else if name.starts_with("ttyUSB") {
+            all.push("/dev/${name}")
+        }
+    }
+    acm.sort()
+    all.sort()
+    if acm.len() == 1u64 {
+        return acm[0u64].clone()
+    }
+    if all.is_empty() {
+        fail CliError.Usage { msg: "No /dev/ttyACM* or /dev/ttyUSB* ports detected. Specify a serial device: lark fw flash /dev/ttyACM0" }
+    }
+    fail CliError.Usage { msg: "Specify the USB port for esp-vocat (detected: ${std.text.join(all, ", ")})" }
+}
+
+/// Flashes `firmware/build/lark.bin` over USB serial using `esptool` via `uvx` or `esptool`.
+pub fn run_fw_flash(port_opt: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError } {
+    let entries = (try std.sys.Fs.list("/dev")).ok() ?? []
+    let dev_names: Vec<str> = []
+    for e in entries {
+        dev_names.push(e.name.clone())
+    }
+    let port = select_usb_serial_port(dev_names.view_of(), port_opt)?
+    let repo = resolve_repo_dir()?
+    let build_dir = std.path.join(std.path.join(repo, "firmware"), "build")
+    let bin_path = std.path.join(build_dir, "lark.bin")
+    let flash_args = std.path.join(build_dir, "flash_args")
+    if !((try std.sys.Fs.exists(bin_path)).ok() ?? false) || !((try std.sys.Fs.exists(flash_args)).ok() ?? false) {
+        fail CliError.Firmware { msg: "Build esp-vocat with `lark fw build` before flashing." }
+    }
+
+    write_progress("Flashing esp-vocat on ${port}\n")?
+    let home = std.sys.Env.var("HOME") ?? ""
+    let uvx_fallbacks: [str; 2] = [
+        if home.is_empty() { "" } else { "${home}/.local/bin/uvx" },
+        "/home/linuxbrew/.linuxbrew/bin/uvx",
+    ]
+    if resolve_host_binary("", "esptool.py", []) is .Some(esp) {
+        run_process_env(esp, ["--chip", "esp32s3", "--port", port.clone(), "--baud", "460800", "write-flash", "--no-progress", "@flash_args"], build_dir, [], [])?
+    } else if resolve_host_binary("", "uvx", uvx_fallbacks) is .Some(uvx) {
+        run_process_env(uvx, ["--from", "esptool", "esptool", "--chip", "esp32s3", "--port", port.clone(), "--baud", "460800", "write-flash", "--no-progress", "@flash_args"], build_dir, [], [])?
+    } else {
+        fail CliError.Config { msg: "Neither esptool.py nor uvx found on PATH" }
+    }
+    "Flashed esp-vocat on ${port}\n"
+}

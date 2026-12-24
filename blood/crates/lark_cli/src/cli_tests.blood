@@ -457,6 +457,42 @@ test "render_tui_view renders all three tabs cleanly in headless pkg/tui TestApp
     assert app.contains("deepseek-v4.1-flash-fast")
 }
 
+test "parse_proc_net_tcp_peers, select_usb_serial_port, and fw/ota push CLI parsing" {
+    // /proc/net/tcp peer IP decoding on local port 8766 (0x223E)
+    let sample = """
+      sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+       0: 9B08A8C0:223E 7808A8C0:C3A2 01 00000000:00000000 00:00000000 00000000  1000 0 12345
+       1: 9B08A8C0:223E F808A8C0:CE61 01 00000000:00000000 00:00000000 00000000  1000 0 12346
+       2: 00000000:223E 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 12347
+       3: 9B08A8C0:223D 7808A8C0:C3A2 01 00000000:00000000 00:00000000 00000000  1000 0 12348
+    """
+    let peers = parse_proc_net_tcp_peers(sample, 8766u16)
+    assert peers.len() == 2u64
+    assert peers[0u64] == "192.168.8.120"
+    assert peers[1u64] == "192.168.8.248"
+
+    // USB serial port auto-detection
+    let one_acm: [str; 3] = ["null", "ttyACM0", "ttyS0"]
+    let p1 = (try select_usb_serial_port(one_acm, .None)).ok() ?? ""
+    assert p1 == "/dev/ttyACM0"
+    let p2 = (try select_usb_serial_port(one_acm, .Some("/dev/ttyUSB0"))).ok() ?? ""
+    assert p2 == "/dev/ttyUSB0"
+    let two_acm: [str; 2] = ["ttyACM0", "ttyACM1"]
+    assert (try select_usb_serial_port(two_acm, .None)).is_err()
+
+    // CLI parsing for ota push & fw subcommands
+    let c1 = (try parse_cli_args(["ota", "push", "--all"])).ok()
+    assert c1 == .Some(CliCommand.OtaPush { bin_path: "", targets: [] })
+    let c2 = (try parse_cli_args(["ota", "push", "--bin", "/tmp/a.bin", "192.168.8.120"])).ok()
+    assert c2 == .Some(CliCommand.OtaPush { bin_path: "/tmp/a.bin", targets: ["192.168.8.120"] })
+    let c3 = (try parse_cli_args(["fw", "blood"])).ok()
+    assert c3 == .Some(CliCommand.FwBlood)
+    let c4 = (try parse_cli_args(["fw", "build", "--force"])).ok()
+    assert c4 == .Some(CliCommand.FwBuild { force: true })
+    let c5 = (try parse_cli_args(["fw", "flash", "/dev/ttyACM0"])).ok()
+    assert c5 == .Some(CliCommand.FwFlash { port: .Some("/dev/ttyACM0") })
+}
+
 // ---- Loopback mock HTTP server integration test ---------------------------
 
 priv layer MockLarkAdminEx: http.Exchange {

@@ -20,6 +20,17 @@ pub fn sha256_file_hex(path: str) -> Option<str> needs { std.sys.Fs } {
     .Some(std.enc.hex_str(digest))
 }
 
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = match (try std.sys.Fs.resolve(path)) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    match (try std.sys.Fs.stat(resolved)) {
+        .Ok(st) => (st.kind is .File) && (st.mode == 0u16 || (st.mode & 0x49u16) != 0u16),
+        .Err(_) => false,
+    }
+}
+
 /// Resolves an executable binary via `env_override`, `PATH`, and `fallbacks`.
 pub fn resolve_host_binary(
     env_override: str,
@@ -29,7 +40,7 @@ pub fn resolve_host_binary(
     if !env_override.is_empty() {
         if std.sys.Env.var(env_override) is .Some(v) {
             let trimmed = v.trim()
-            if !trimmed.is_empty() && ((try std.sys.Fs.exists(trimmed)).ok() ?? false) {
+            if !trimmed.is_empty() && is_executable_file(trimmed) {
                 return .Some(trimmed)
             }
         }
@@ -38,13 +49,13 @@ pub fn resolve_host_binary(
         for dir in path_env.split(":") {
             if dir.is_empty() { continue }
             let cand = std.path.join(dir, bin_name)
-            if (try std.sys.Fs.exists(cand)).ok() ?? false {
+            if is_executable_file(cand) {
                 return .Some(cand)
             }
         }
     }
     for fb in fallbacks {
-        if !fb.is_empty() && ((try std.sys.Fs.exists(fb)).ok() ?? false) {
+        if !fb.is_empty() && is_executable_file(fb) {
             return .Some(fb.clone())
         }
     }

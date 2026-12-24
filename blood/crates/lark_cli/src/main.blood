@@ -33,6 +33,10 @@ pub enum CliCommand {
     Volume { terminal: str, level: u64 },
     OtaInspect { path: str },
     OtaVerify { host: str, board: str, before_slot: str, version: str },
+    OtaPush { bin_path: str, targets: Vec<str> },
+    FwBlood,
+    FwBuild { force: bool },
+    FwFlash { port: Option<str> },
     HostEnv { path: str },
     HostUnits { repo: str, data_home: str, larkd_bin: str, units_dir: str, env_file: str },
     Setup { models_only: bool },
@@ -340,7 +344,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
         return CliCommand.Volume { terminal: args[1].clone(), level }
     }
     if cmd == "ota" {
-        let usage: str = "Usage: lark ota inspect <firmware.bin> | lark ota verify <host> <board> <before_slot> <version>"
+        let usage: str = "Usage: lark ota inspect <firmware.bin> | lark ota verify <host> <board> <before_slot> <version> | lark ota push [--bin <firmware.bin>] [--all | <ip...>]"
         if args.len() == 3 && args[1] == "inspect" {
             return CliCommand.OtaInspect { path: args[2].clone() }
         }
@@ -351,6 +355,60 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
                 before_slot: args[4].clone(),
                 version: args[5].clone(),
             }
+        }
+        if args.len() >= 2 && args[1] == "push" {
+            let bin_path: str = ""
+            let targets: Vec<str> = []
+            let i: u64 = 2u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "--bin" {
+                    if i + 1 >= args.len() { fail CliError.Usage { msg: usage } }
+                    bin_path = args[i + 1].clone()
+                    i += 2u64
+                } else if a == "--all" {
+                    i += 1u64
+                } else if a.starts_with("-") {
+                    fail CliError.Usage { msg: usage }
+                } else {
+                    targets.push(a.clone())
+                    i += 1u64
+                }
+            }
+            return CliCommand.OtaPush { bin_path, targets }
+        }
+        fail CliError.Usage { msg: usage }
+    }
+    if cmd == "fw" || cmd == "firmware" {
+        let usage: str = "Usage: lark fw blood | lark fw build [--force] | lark fw flash [serial-device]"
+        if args.len() < 2 {
+            fail CliError.Usage { msg: usage }
+        }
+        let sub = args[1]
+        if sub == "blood" && args.len() == 2 {
+            return CliCommand.FwBlood
+        }
+        if sub == "build" {
+            let force = false
+            for i in 2u64..args.len() {
+                if args[i] == "--force" {
+                    force = true
+                } else if args[i] == "vocat" {
+                    ()
+                } else {
+                    fail CliError.Usage { msg: usage }
+                }
+            }
+            return CliCommand.FwBuild { force }
+        }
+        if sub == "flash" {
+            if args.len() == 2 {
+                return CliCommand.FwFlash { port: .None }
+            }
+            if args.len() == 3 && !args[2].starts_with("-") {
+                return CliCommand.FwFlash { port: .Some(args[2].clone()) }
+            }
+            fail CliError.Usage { msg: usage }
         }
         fail CliError.Usage { msg: usage }
     }
@@ -438,6 +496,8 @@ pub fn help_text() -> str {
       lark volume <terminal> <0-100>                    Set hardware terminal volume
       lark ota inspect <firmware.bin>                   Read ESP-IDF firmware version header
       lark ota verify <host> <board> <slot> <ver>       Verify device OTA partition confirmation
+      lark ota push [--bin <fw.bin>] [--all | <ip...>]  Upload & verify firmware OTA across VoCat fleet
+      lark fw <blood|build [--force]|flash [port]>      Build Xtensa Blood firmware, ESP-IDF image, or USB-flash
       lark host env <env-file>                          Create or update lark.env atomically
       lark host units <repo> <data> <bin> <units> <env> Render systemd user unit (lark.service)
       lark setup [--models-only]                        Download verified models/binaries, build, install & restart lark.service
@@ -745,6 +805,22 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
                 fail CliError.Firmware { msg: "device at $host did not confirm $board $version on alternate slot" }
             }
             write_stdout("OTA confirmed: ${st.board} ${st.firmware} on ${st.running_partition}\n")?
+        },
+        CliCommand.OtaPush { bin_path, targets } => {
+            let out = run_ota_push(client.config.token, bin_path, targets)?
+            write_stdout(out)?
+        },
+        CliCommand.FwBlood => {
+            let out = run_fw_blood()?
+            write_stdout(out)?
+        },
+        CliCommand.FwBuild { force } => {
+            let out = run_fw_build(force)?
+            write_stdout(out)?
+        },
+        CliCommand.FwFlash { port } => {
+            let out = run_fw_flash(port)?
+            write_stdout(out)?
         },
         CliCommand.HostEnv { path } => {
             let _ = write_env_file(path)?
