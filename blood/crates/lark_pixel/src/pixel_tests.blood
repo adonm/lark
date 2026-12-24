@@ -921,4 +921,19 @@ test "color pixel-art emojis, Speaking marquee ticker, and non-takeover Home ban
     assert banner_home.targets.any { t => t.action == "menu-back" }
     assert banner_home.targets.any { t => t.action == "listen" }
     assert banner_home.targets.any { t => t.id == "menu" }
+
+    // 4. Subtle follow-up listening keeps calm Idle face & Call/Menu until speech is detected.
+    let subtle = render_home(spec, HomeState {
+        status: .Recording,
+        station_name: "Kitchen",
+        clock_text: "09:35",
+        weather_text: "☀️ 25° CLEAR",
+        subtle_listen: true,
+        show_intercom: true,
+    })
+    assert_screen_contract(spec, subtle, false)
+    assert_round_bezel_clean(spec, subtle)
+    assert subtle.targets.any { t => t.action == "listen" }
+    assert subtle.targets.any { t => t.id == "menu" }
+    assert !subtle.targets.any { t => t.id == "rec-cancel" }
 }

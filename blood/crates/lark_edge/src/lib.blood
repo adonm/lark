@@ -486,32 +486,33 @@ pub fn Edge.speak_chunk(
         cancel_tok,
     ) { pcm16 =>
         pending.push_bytes(pcm16)
-        while pending.len() >= TTS_FRAME_BYTES {
-            if !pacer.wait_and_commit(TTS_FRAME_BYTES, cancel_tok) {
+        while pending.len() >= TTS_WIRE_CHUNK_BYTES {
+            if !pacer.wait_and_commit(TTS_WIRE_CHUNK_BYTES, cancel_tok) {
                 return false
             }
-            let frame = pending.view_range(0, TTS_FRAME_BYTES)
+            let frame = pending.view_range(0, TTS_WIRE_CHUNK_BYTES)
             if !registry_send_pcm_ordered(edge.reg, edge.wakers, terminal_id, lark_proto.MSG_TTS_PCM, frame, false) {
                 return false
             }
             meter_pcm.push_bytes(frame)
             meter_frames += 1
-            if meter_frames >= 4u64 {
+            if meter_frames >= 2u64 {
                 let now_ns = std.sys.Clock.now()
-                if last_meter_ns == 0u64 || now_ns.saturating_sub(last_meter_ns) >= 60_000_000u64 {
+                if last_meter_ns == 0u64 || now_ns.saturating_sub(last_meter_ns) >= 120_000_000u64 {
                     last_meter_ns = now_ns
                     let bars = pcm16_audio_bars(meter_pcm.view_of())
                     emit_event(edge.event_sink, .AudioLevel {
                         terminal_id: terminal_id.clone(),
                         speaking: true,
                         bars: move bars,
+                        voiced: true,
                     })
                 }
                 meter_pcm.clear()
                 meter_frames = 0
             }
-            pending.consume(TTS_FRAME_BYTES)
-            sent_bytes += TTS_FRAME_BYTES
+            pending.consume(TTS_WIRE_CHUNK_BYTES)
+            sent_bytes += TTS_WIRE_CHUNK_BYTES
         }
         true
     }?

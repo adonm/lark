@@ -1065,31 +1065,54 @@ pub fn Router.on_sensors(
     if should_notify { let _ = r.notifier.notify() }
 }
 
+/// Source of a live `AudioLevel` meter update (making speaker vs mic-voiced states unambiguous).
+@derive(Copy, Eq, Show)
+pub enum AudioLevelSource {
+    MicIdle,
+    MicVoiced,
+    Speaker,
+}
+
 /// Updates live VU equalizer levels from `EdgeEvent.AudioLevel`.
-/// During Speaking, updates `live_bars` without bursting renders (steady 20 FPS cadence is
-/// driven by `Router.tick_speaking_frames`). During Recording, uses zero-SQLite fast rendering
-/// throttled to at most once every 60 ms wall clock.
+/// During Speaking, updates quantized `live_bars` without bursting renders (steady Wi-Fi-aware
+/// cadence is driven by `Router.tick_speaking_frames`). During Recording, hands-free follow-up
+/// stays subtle until Silero VAD reports `AudioLevelSource.MicVoiced`, then expands immediately.
 pub fn Router.on_audio_level(
     r: Router,
     terminal_id: str,
-    speaking: bool,
+    source: AudioLevelSource,
     bars: Vec<u8>,
     now_ms_opt: Option<i64> = .None,
 ) needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = now_ms_opt ?? wall_now_ms()
+    let speaking = source is .Speaker
+    let voiced = source is .MicVoiced
     let effects: Vec<UiEffect> = []
     Shared.with_mutex(r.state) { mut st =>
         let .Some(t) = st.terminals.remove(terminal_id) else { return }
         let match_rec = !speaking && (t.mode is .Recording { .. })
         let match_spk = speaking && (t.mode is .Speaking { .. })
         if match_spk {
-            t.live_bars = bars.clone()
+            t.live_bars = quantize_vu_bars(bars.view_of())
             t.last_bars_ms = now_ms
             t.speak_ticks = t.speak_ticks.saturating_add(1u32)
         } else if match_rec {
-            t.live_bars = bars.clone()
+            let promoted = false
+            if t.mode is .Recording { intercom_target, follow_up: true, speech_detected: false } {
+                if !voiced {
+                    st.terminals.insert(terminal_id.clone(), move t)
+                    return
+                }
+                t.mode = TerminalMode.Recording {
+                    intercom_target: intercom_target.clone(),
+                    follow_up: true,
+                    speech_detected: true,
+                }
+                promoted = true
+            }
+            t.live_bars = quantize_vu_bars(bars.view_of())
             t.last_bars_ms = now_ms
-            if t.last_anim_ms == 0i64 || now_ms - t.last_anim_ms >= 60i64 {
+            if promoted || t.last_anim_ms == 0i64 || now_ms - t.last_anim_ms >= 90i64 {
                 let env = build_ui_env(st, now_ms)
                 emit_render_home_cached(mut t, LiveStatus.Recording, env, mut effects)
             }
@@ -1101,8 +1124,17 @@ pub fn Router.on_audio_level(
     }
 }
 
-/// Drives rock-steady 20 FPS (50 ms) wall-clock animation frames for all Speaking terminals
-/// (smooth scrolling ticker + live/decaying tiny VU sparkline) with zero SQLite queries.
+/// Computes Wi-Fi-aware Speaking frame interval (ms): ~12 FPS on strong links (`> -65 dBm`)
+/// and ~9 FPS on weaker links (`<= -65 dBm`) so display updates never starve TTS audio.
+priv fn speaking_frame_interval_ms(tel_opt: Option<lark_edge.TerminalTelemetry>) -> i64 {
+    match tel_opt {
+        .Some(tel) if tel.wifi_rssi <= -65i8 => 115i64,
+        _ => 85i64,
+    }
+}
+
+/// Drives rock-steady Wi-Fi-aware wall-clock animation frames for all Speaking terminals
+/// (smooth scrolling ticker + staggered quantized VU sparkline) with zero SQLite queries.
 /// Returns `true` while at least one terminal is actively Speaking.
 pub fn Router.tick_speaking_frames(
     r: Router,
@@ -1127,14 +1159,20 @@ pub fn Router.tick_speaking_frames(
                 if t.speak_started_ms == 0i64 {
                     t.speak_started_ms = now_ms
                 }
-                if t.last_anim_ms == 0i64 || now_ms - t.last_anim_ms >= 50i64 {
-                    // Gently taper VU bars during the final ~1.8s ESP32 ring playback drain.
-                    if t.last_bars_ms > 0i64 && now_ms - t.last_bars_ms > 220i64 && !t.live_bars.is_empty() {
-                        let decayed: Vec<u8> = Vec.with_capacity(t.live_bars.len())
-                        for b in t.live_bars {
-                            decayed.push(((b.to_u32() * 82u32) / 100u32).to_u8())
+                let interval_ms = speaking_frame_interval_ms(t.telemetry)
+                if t.last_anim_ms == 0i64 || now_ms - t.last_anim_ms >= interval_ms {
+                    t.anim_frame_seq = t.anim_frame_seq.saturating_add(1u32)
+                    // Update VU sparkline on every 2nd tick so alternating frames ONLY send the
+                    // single-TCP-packet (~1.2 KiB) ticker text delta over Wi-Fi.
+                    if (t.anim_frame_seq & 1u32) == 1u32 {
+                        if t.last_bars_ms > 0i64 && now_ms - t.last_bars_ms > 320i64 && !t.live_bars.is_empty() {
+                            let decayed: Vec<u8> = Vec.with_capacity(t.live_bars.len())
+                            for b in t.live_bars {
+                                decayed.push(if b >= 25u8 { b - 25u8 } else { 0u8 })
+                            }
+                            t.live_bars = move decayed
                         }
-                        t.live_bars = move decayed
+                        t.displayed_bars = t.live_bars.clone()
                     }
                     emit_render_home_cached(mut t, LiveStatus.Speaking, env, mut effects)
                 }

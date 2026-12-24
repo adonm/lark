@@ -416,7 +416,7 @@ pub fn Router.on_commit(
             }
             t.spec_seq += 1u64
             let (ic_target, mode_follow_up): (Option<str>, bool) = match t.mode {
-                .Recording { intercom_target, follow_up: fu } => (intercom_target.clone(), fu),
+                .Recording { intercom_target, follow_up: fu, .. } => (intercom_target.clone(), fu),
                 _ => (.None, false),
             }
             let eff_follow_up = follow_up || mode_follow_up
@@ -1111,8 +1111,15 @@ pub fn Router.handle_fast_edge_event(
             r.on_sensors(terminal_id, sensors)
             FastEventWork {}
         }
-        .AudioLevel { terminal_id, speaking, bars } => {
-            r.on_audio_level(terminal_id, speaking, bars)
+        .AudioLevel { terminal_id, speaking, bars, voiced } => {
+            let src = if speaking {
+                AudioLevelSource.Speaker
+            } else if voiced {
+                AudioLevelSource.MicVoiced
+            } else {
+                AudioLevelSource.MicIdle
+            }
+            r.on_audio_level(terminal_id, src, bars, .None)
             FastEventWork {}
         }
         .Tap { terminal_id, action, arg, .. } => {

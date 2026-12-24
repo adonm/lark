@@ -62,6 +62,7 @@ priv struct PreparedHome {
     pub caption: str
     pub audio_bars: Vec<u8>
     pub ticker_px: i32
+    pub subtle_listen: bool = false
     pub banner: Option<PreparedBanner> = .None
     pub show_intercom: bool
     pub auto_listen: bool
@@ -394,8 +395,17 @@ priv fn prepare_screen(
                     menu_msg = .Some(add_action(mut actions, "menu", "menu-open", "menu"))
                 }
                 .Recording => {
-                    cancel_msg = .Some(add_action(mut actions, "rec-cancel", "rec-cancel", ""))
-                    send_msg = .Some(add_action(mut actions, "rec-send", "rec-send", ""))
+                    if state.subtle_listen {
+                        // Subtle follow-up listen keeps the calm Idle face interactive until speech is detected.
+                        listen_msg = .Some(add_action(mut actions, "listen", "listen", ""))
+                        if state.show_intercom {
+                            intercom_msg = .Some(add_action(mut actions, "intercom", "menu-open", "intercom"))
+                        }
+                        menu_msg = .Some(add_action(mut actions, "menu", "menu-open", "menu"))
+                    } else {
+                        cancel_msg = .Some(add_action(mut actions, "rec-cancel", "rec-cancel", ""))
+                        send_msg = .Some(add_action(mut actions, "rec-send", "rec-send", ""))
+                    }
                 }
                 .Thinking | .Speaking => {
                     stop_msg = .Some(add_action(mut actions, "stop", "stop", ""))
@@ -417,6 +427,7 @@ priv fn prepare_screen(
                 caption: state.caption.trim(),
                 audio_bars: normalize_bars(state.audio_bars.view_of()),
                 ticker_px: state.ticker_px,
+                subtle_listen: state.subtle_listen,
                 banner: move prepared_banner,
                 show_intercom: state.show_intercom,
                 auto_listen: state.auto_listen,
@@ -860,10 +871,11 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: UiView) {
 
         .Home(h) => {
             let btn_h = nav_bar_px(spec, art_scale)
+            let is_subtle_rec = (h.status is .Recording) && h.subtle_listen
             let has_banner = ((h.status is .Idle) || (h.status is .Sleeping)) && h.banner.is_some()
             let dot_col = match h.status {
                 .Sleeping => COLOR_BAR_DIM
-                .Recording => COLOR_SIGNAL
+                .Recording => if is_subtle_rec { COLOR_WARN } else { COLOR_SIGNAL }
                 .Thinking => COLOR_WARN
                 .Speaking => COLOR_MINT
                 .Idle => match h.banner {
@@ -873,7 +885,7 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: UiView) {
             }
             let dot_st = sharp_style(mut v, dot_col, .None, 0.0)
             let hdr_col = match h.status {
-                .Recording => COLOR_SIGNAL
+                .Recording => if is_subtle_rec { COLOR_MUTED } else { COLOR_SIGNAL }
                 .Speaking => COLOR_MINT
                 _ => COLOR_MUTED
             }
@@ -883,7 +895,7 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: UiView) {
             let clock_st = text_style(mut v, eff_clock_scale, true, .Center, COLOR_INK)
 
             v.stack("root", UiBox { w: .Fixed(wf), h: .Fixed(hf) }) { mut v =>
-                // Full-screen dark charcoal instrument canvas (tap anywhere to listen when Idle/Sleeping).
+                // Full-screen dark charcoal instrument canvas (tap anywhere to listen when Idle/Sleeping/Subtle follow-up).
                 v.rect("bg", UiBox { style: bg_st, w: .Fixed(wf), h: .Fixed(hf) })
                 if h.listen_msg is .Some(lmsg) {
                     v.on_click(lmsg)
@@ -894,7 +906,10 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: UiView) {
                     v.row("hdr", UiBox { w: .Fill, h: .Fixed(h.body_lh), gap: 8.0, align: .Center }) { mut v =>
                         v.rect("led", UiBox { style: dot_st, w: .Fixed(8.0), h: .Fixed(8.0) })
                         v.text_box("room", h.station_name, .Fill, .Fill, room_st)
-                        if h.status is .Recording {
+                        if is_subtle_rec {
+                            let mic_st = text_style(mut v, spec.body_scale, false, .Right, COLOR_WARN)
+                            v.text_box("hdr_tag", "🎙️", .Fixed(26.0), .Fill, mic_st)
+                        } else if h.status is .Recording {
                             let tag_st = text_style(mut v, spec.body_scale, true, .Right, COLOR_SIGNAL)
                             v.text_box("hdr_tag", "REC", .Fixed(48.0), .Fill, tag_st)
                         } else if has_banner {
@@ -907,7 +922,7 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: UiView) {
                     v.rect("rule", UiBox { style: rule_st, w: .Fill, h: .Fixed(2.0) })
 
                     // Persistent center instrument face: clock ALWAYS stays visible!
-                    v.col("face", UiBox { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center }) { mut v =>
+                    v.col("face", UiBox { w: .Fill, h: .Fill, gap: 4.0, align: .Center, justify: .Center }) { mut v =>
                         v.text_box("clock", h.clock_text, .Fill, .Fixed(eff_clock_h), clock_st)
 
                         match h.status {
@@ -939,12 +954,24 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: UiView) {
                             }
 
                             .Recording => {
-                                // Compact non-takeover listening strip: mic emoji + tiny 12-bar sparkline VU.
-                                let rec_pill_st = panel_style(mut v, COLOR_TILE_BG, COLOR_SIGNAL, 2.0, UiInsets.xy(10.0, 6.0))
-                                let icon_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_SIGNAL)
-                                v.row("rec_strip", UiBox { style: rec_pill_st, w: .Fill, h: .Fixed(38.0), gap: 10.0, align: .Center }) { mut v =>
-                                    v.text_box("mic_ico", "🎙️", .Fixed(24.0), .Fill, icon_st)
-                                    draw_sparkline_vu_ui(mut v, "mic_bars", h.audio_bars, 22.0, 3.0, COLOR_SIGNAL, COLOR_INK)
+                                if is_subtle_rec {
+                                    // Calm Idle readout while quietly waiting for follow-up speech.
+                                    let info_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_INK)
+                                    let date_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_MUTED)
+                                    if !h.weather_text.is_empty() {
+                                        v.text_box("wx", h.weather_text, .Fill, .Fixed(h.body_lh), info_st)
+                                    }
+                                    if !h.date_text.is_empty() {
+                                        v.text_box("dt", h.date_text, .Fill, .Fixed(h.body_lh), date_st)
+                                    }
+                                } else {
+                                    // Compact non-takeover listening strip: mic emoji + tiny 12-bar sparkline VU.
+                                    let rec_pill_st = panel_style(mut v, COLOR_TILE_BG, COLOR_SIGNAL, 2.0, UiInsets.xy(10.0, 6.0))
+                                    let icon_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_SIGNAL)
+                                    v.row("rec_strip", UiBox { style: rec_pill_st, w: .Fill, h: .Fixed(38.0), gap: 10.0, align: .Center }) { mut v =>
+                                        v.text_box("mic_ico", "🎙️", .Fixed(24.0), .Fill, icon_st)
+                                        draw_sparkline_vu_ui(mut v, "mic_bars", h.audio_bars, 22.0, 3.0, COLOR_SIGNAL, COLOR_INK)
+                                    }
                                 }
                             }
 
@@ -964,17 +991,17 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: UiView) {
                             }
 
                             .Speaking => {
-                                // Compact non-takeover speaking face: speaker emoji + tiny VU sparkline + smooth scrolling ticker.
+                                // Tight low-bandwidth Speaking strip: compact 12px sparkline VU flush above 34px ticker.
                                 let icon_st = text_style(mut v, spec.body_scale, false, .Center, COLOR_MINT)
-                                v.row("spk_vu", UiBox { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center, pad: UiInsets.xy(4.0, 0.0) }) { mut v =>
-                                    v.text_box("spk_ico", "🔊", .Fixed(24.0), .Fill, icon_st)
-                                    draw_sparkline_vu_ui(mut v, "tts_bars", h.audio_bars, 16.0, 3.0, COLOR_MINT, COLOR_INK)
+                                v.row("spk_vu", UiBox { w: .Fill, h: .Fixed(18.0), gap: 8.0, align: .Center, pad: UiInsets.xy(4.0, 0.0) }) { mut v =>
+                                    v.text_box("spk_ico", "🔊", .Fixed(22.0), .Fill, icon_st)
+                                    draw_sparkline_vu_ui(mut v, "tts_bars", h.audio_bars, 12.0, 2.0, COLOR_MINT, COLOR_INK)
                                 }
 
                                 if !h.caption.is_empty() {
-                                    let tick_box_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.xy(8.0, 2.0))
+                                    let tick_box_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.xy(8.0, 0.0))
                                     let tick_txt_st = ticker_text_style(mut v, spec.body_scale, COLOR_INK, h.ticker_px)
-                                    v.col("speech_box", UiBox { style: tick_box_st, w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center }) { mut v =>
+                                    v.col("speech_box", UiBox { style: tick_box_st, w: .Fill, h: .Fixed(34.0), align: .Center, justify: .Center }) { mut v =>
                                         if h.stop_msg is .Some(st_msg) {
                                             v.on_click(st_msg)
                                         }
@@ -986,61 +1013,55 @@ priv fn draw_board_model(m: BoardDrawModel, mut v: UiView) {
                     }
 
                     // Bottom instrument control bar.
-                    match h.status {
-                        .Idle | .Sleeping => {
-                            v.row("home_btns", UiBox { w: .Fill, h: .Fixed(btn_h), gap: 8.0, align: .Center }) { mut v =>
-                                if h.show_intercom {
-                                    if h.intercom_msg is .Some(ic_msg) {
-                                        let ic_st = panel_style(mut v, COLOR_TILE_BG, COLOR_SIGNAL, 2.0, UiInsets.zero())
-                                        let ic_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_SIGNAL)
-                                        v.col("btn_intercom", UiBox { style: ic_st, w: .Fixed(96.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                                            v.on_click(ic_msg)
-                                            v.text_box("ic_lbl", "Call", .Fill, .Fill, ic_txt)
-                                        }
-                                    }
-                                }
-                                v.spacer("btn_gap", .Fill, .Fixed(1.0))
-                                if h.menu_msg is .Some(m_msg) {
-                                    let m_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.zero())
-                                    let m_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_INK)
-                                    v.col("btn_menu", UiBox { style: m_st, w: .Fixed(96.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                                        v.on_click(m_msg)
-                                        v.text_box("menu_lbl", "Menu", .Fill, .Fill, m_txt)
+                    if (h.status is .Idle) || (h.status is .Sleeping) || is_subtle_rec {
+                        v.row("home_btns", UiBox { w: .Fill, h: .Fixed(btn_h), gap: 8.0, align: .Center }) { mut v =>
+                            if h.show_intercom {
+                                if h.intercom_msg is .Some(ic_msg) {
+                                    let ic_st = panel_style(mut v, COLOR_TILE_BG, COLOR_SIGNAL, 2.0, UiInsets.zero())
+                                    let ic_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_SIGNAL)
+                                    v.col("btn_intercom", UiBox { style: ic_st, w: .Fixed(96.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                        v.on_click(ic_msg)
+                                        v.text_box("ic_lbl", "Call", .Fill, .Fill, ic_txt)
                                     }
                                 }
                             }
-                        }
-
-                        .Recording => {
-                            let c_st = panel_style(mut v, COLOR_TILE_BG, COLOR_DANGER, 2.0, UiInsets.zero())
-                            let s_st = panel_style(mut v, COLOR_TILE_BG, COLOR_MINT, 2.0, UiInsets.zero())
-                            let c_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_DANGER)
-                            let s_txt = text_style(mut v, spec.body_scale, true, .Center, COLOR_MINT)
-                            v.row("rec_btns", UiBox { w: .Fill, h: .Fixed(btn_h), gap: 10.0, align: .Center }) { mut v =>
-                                if h.cancel_msg is .Some(cmsg) {
-                                    v.col("btn_cancel", UiBox { style: c_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                                        v.on_click(cmsg)
-                                        v.text_box("lbl", "Cancel", .Fill, .Fill, c_txt)
-                                    }
-                                }
-                                if h.send_msg is .Some(smsg) {
-                                    v.col("btn_send", UiBox { style: s_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                                        v.on_click(smsg)
-                                        v.text_box("lbl", "Send", .Fill, .Fill, s_txt)
-                                    }
+                            v.spacer("btn_gap", .Fill, .Fixed(1.0))
+                            if h.menu_msg is .Some(m_msg) {
+                                let m_st = panel_style(mut v, COLOR_TILE_BG, COLOR_TILE_BORDER, 2.0, UiInsets.zero())
+                                let m_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_INK)
+                                v.col("btn_menu", UiBox { style: m_st, w: .Fixed(96.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                    v.on_click(m_msg)
+                                    v.text_box("menu_lbl", "Menu", .Fill, .Fill, m_txt)
                                 }
                             }
                         }
-
-                        .Thinking | .Speaking => {
-                            let stop_st = panel_style(mut v, COLOR_TILE_BG, COLOR_DANGER, 2.0, UiInsets.zero())
-                            let stop_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_DANGER)
-                            if h.stop_msg is .Some(st_msg) {
-                                v.row("stop_row", UiBox { w: .Fill, h: .Fixed(btn_h), justify: .Center, align: .Center }) { mut v =>
-                                    v.col("btn_stop", UiBox { style: stop_st, w: .Fixed(126.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                                        v.on_click(st_msg)
-                                        v.text_box("lbl", "Stop", .Fill, .Fill, stop_txt)
-                                    }
+                    } else if h.status is .Recording {
+                        let c_st = panel_style(mut v, COLOR_TILE_BG, COLOR_DANGER, 2.0, UiInsets.zero())
+                        let s_st = panel_style(mut v, COLOR_TILE_BG, COLOR_MINT, 2.0, UiInsets.zero())
+                        let c_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_DANGER)
+                        let s_txt = text_style(mut v, spec.body_scale, true, .Center, COLOR_MINT)
+                        v.row("rec_btns", UiBox { w: .Fill, h: .Fixed(btn_h), gap: 10.0, align: .Center }) { mut v =>
+                            if h.cancel_msg is .Some(cmsg) {
+                                v.col("btn_cancel", UiBox { style: c_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                    v.on_click(cmsg)
+                                    v.text_box("lbl", "Cancel", .Fill, .Fill, c_txt)
+                                }
+                            }
+                            if h.send_msg is .Some(smsg) {
+                                v.col("btn_send", UiBox { style: s_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                    v.on_click(smsg)
+                                    v.text_box("lbl", "Send", .Fill, .Fill, s_txt)
+                                }
+                            }
+                        }
+                    } else {
+                        let stop_st = panel_style(mut v, COLOR_TILE_BG, COLOR_DANGER, 2.0, UiInsets.zero())
+                        let stop_txt = text_style(mut v, spec.body_scale, false, .Center, COLOR_DANGER)
+                        if h.stop_msg is .Some(st_msg) {
+                            v.row("stop_row", UiBox { w: .Fill, h: .Fixed(btn_h), justify: .Center, align: .Center }) { mut v =>
+                                v.col("btn_stop", UiBox { style: stop_st, w: .Fixed(126.0), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                                    v.on_click(st_msg)
+                                    v.text_box("lbl", "Stop", .Fill, .Fill, stop_txt)
                                 }
                             }
                         }

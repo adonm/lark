@@ -45,6 +45,7 @@ pub struct HomeState {
     pub caption: str = ""
     pub audio_bars: Vec<u8> = []
     pub ticker_px: i32 = 0i32
+    pub subtle_listen: bool = false
     pub banner: Option<CustomCardParams> = .None
     pub show_intercom: bool = true
     pub auto_listen: bool = true

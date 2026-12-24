@@ -7,7 +7,9 @@ namespace lark_edge
 pub const DEFAULT_DEVICE_PORT: u16 = 8766u16
 
 /// Maximum lead time (ms) that server-paced TTS audio may run ahead of playback.
-pub const TTS_MAX_LEAD_MS: u64 = 1800u64
+/// Firmware holds a 12 s PSRAM ring buffer (`media.c`), so 5 s absorbs Wi-Fi fades
+/// on weak-RSSI rooms without underruns while `TTS_OP_STOP` still aborts instantly.
+pub const TTS_MAX_LEAD_MS: u64 = 5000u64
 
 /// Firmware speaker ring buffer capacity in milliseconds (12 s @ 16 kHz mono s16le).
 pub const TTS_BUFFER_MS: u64 = 12000u64
@@ -17,6 +19,10 @@ pub const TTS_FRAME_SAMPLES: u64 = 320u64
 
 /// Canonical 20 ms mono s16le PCM frame length in bytes (320 * 2).
 pub const TTS_FRAME_BYTES: u64 = 640u64
+
+/// Single-MSS 40 ms mono s16le PCM wire chunk (1280 B + 8 B header < 1440 B TCP MSS),
+/// halving Wi-Fi TXOP rate during speech compared to 20 ms framing.
+pub const TTS_WIRE_CHUNK_BYTES: u64 = 1280u64
 
 /// Default Hex embedded STT model identifier.
 pub const DEFAULT_HEX_STT_MODEL: str = "parakeet_unified_en"
@@ -372,7 +378,7 @@ pub enum EdgeEvent {
     Sensors { terminal_id: str, sensors: TerminalSensors }
     RecStart { terminal_id: str, session: u16 }
     RecEnd { terminal_id: str, session: u16, cancelled: bool }
-    AudioLevel { terminal_id: str, speaking: bool, bars: Vec<u8> }
+    AudioLevel { terminal_id: str, speaking: bool, bars: Vec<u8>, voiced: bool = false }
     Speculate { terminal_id: str, seq: u64, transcript: str, speech_at_ms: u64 }
     Commit { terminal_id: str, seq: u64, transcript: str, speech_at_ms: u64, audio_ms: u64, follow_up: bool = false }
     NotCaught { terminal_id: str, had_speech: bool = true, follow_up: bool = false }

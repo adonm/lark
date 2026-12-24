@@ -659,27 +659,27 @@ test "stream id allocator is strictly monotonic" {
 }
 
 test "tts pacer enforces lead budget and resets cleanly after idle gaps" {
-    assert TTS_MAX_LEAD_MS == 1800
+    assert TTS_MAX_LEAD_MS == 5000
     let pacer = TtsPacer.new(TTS_MAX_LEAD_MS)
-    assert pacer.max_lead_ms() == 1800
+    assert pacer.max_lead_ms() == 5000
 
     // Clamps any lead budget above firmware TTS_BUFFER_MS.
     let huge = TtsPacer.new(99999)
     assert huge.max_lead_ms() == TTS_BUFFER_MS
 
-    // Burst 90 frames (90 * 20 ms = 1800 ms) at t=1000ms: zero delay while within budget.
+    // Burst 250 frames (250 * 20 ms = 5000 ms) at t=1000ms: zero delay while within budget.
     let now: u64 = 1000
-    for _ in 0u64..90 {
+    for _ in 0u64..250 {
         assert pacer.plan_delay_ms(now) == 0
         pacer.commit_bytes(now, TTS_FRAME_BYTES)
     }
-    assert pacer.play_until_ms() == 2800
-    // 91st frame starts right at max_lead_ms (lead == 1800 -> delay == 0), pushes play_until to 2820.
+    assert pacer.play_until_ms() == 6000
+    // 251st frame starts right at max_lead_ms (lead == 5000 -> delay == 0), pushes play_until to 6020.
     assert pacer.plan_delay_ms(now) == 0
     pacer.commit_bytes(now, TTS_FRAME_BYTES)
-    assert pacer.play_until_ms() == 2820
+    assert pacer.play_until_ms() == 6020
 
-    // 92nd frame at same t=1000ms now exceeds lead budget by 20 ms -> must wait 20 ms.
+    // 252nd frame at same t=1000ms now exceeds lead budget by 20 ms -> must wait 20 ms.
     assert pacer.plan_delay_ms(now) == 20
 
     // After a long idle gap (t=9000ms), play_until resets to now with zero burst credit accrued.
@@ -1100,6 +1100,48 @@ test "pure-Blood Departure Mono WOFF2 + fibrin shaping renders crisp grid-locked
         let strips = lark_pixel.encode_strips(scr_detail.fb, 1, 0)
         assert strips.len() == 1 && strips[0].codec == .Lz4
         assert strips[0].data.len() * 5 < 360 * 360 * 2 * 2
+
+        // Profile DepartureMono WOFF2 Speaking ticker latency + incremental dirty-rect LZ4 wire size.
+        let caption = "☀️ Perth in January and February is packed with great summer events. Fringe World Festival runs from mid-January to mid-February with hundreds of comedy, music, and cabaret shows across Northbridge and the Pleasure Garden! 🎉"
+        let base_spk = sess.render(.Home {
+            state: lark_pixel.HomeState {
+                status: .Speaking,
+                station_name: "Big Bedroom",
+                clock_text: "09:59",
+                caption: caption.clone(),
+                audio_bars: [18, 42, 74, 88, 62, 54, 82, 68, 46, 28, 16, 10],
+                ticker_px: 0i32,
+            },
+        })
+        let prev_fb = base_spk.fb
+        let t0 = std.perf.now_ns()
+        let total_lz4: u64 = 0u64
+        let last_w: u16 = 0u16
+        let last_h: u16 = 0u16
+        let n_iters: u64 = 40u64
+        for i in 1u64..=n_iters {
+            let cur = sess.render(.Home {
+                state: lark_pixel.HomeState {
+                    status: .Speaking,
+                    station_name: "Big Bedroom",
+                    clock_text: "09:59",
+                    caption: caption.clone(),
+                    audio_bars: [24, 52, 80, 68, 92, 60, 74, 50, 38, 22, 14, 8],
+                    ticker_px: (i * 4u64).to_i32(),
+                },
+            })
+            let dstrips = lark_pixel.encode_dirty_strips(prev_fb, cur.fb, 2u16, 0u32)
+            if !dstrips.is_empty() {
+                last_w = dstrips[0u64].w
+                last_h = dstrips[0u64].h
+                total_lz4 += dstrips[0u64].data.len()
+            }
+            prev_fb = cur.fb
+        }
+        let avg_us = ((std.perf.now_ns() - t0) / 1000u64) / n_iters
+        let avg_bytes = total_lz4 / n_iters
+        // Ensure WOFF2 ticker incremental dirty-rect stays fast and fits cleanly in ~1-2 TCP packets.
+        assert last_w <= 252u16 && last_h <= 64u16 && avg_bytes < 4096u64 && avg_us < 5000u64
     }
 }
 

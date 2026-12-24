@@ -1047,7 +1047,9 @@ test "ui: Speaking ticker_offset_px cadence, on_audio_level ticks, and non-takeo
         assert ticker_offset_px(15u32) == 60i32
         assert ticker_offset_px_ms(0i64) == 0i32
         assert ticker_offset_px_ms(450i64) == 0i32
-        assert ticker_offset_px_ms(1450i64) == 64i32
+        assert ticker_offset_px_ms(1450i64) == 60i32
+        let q = quantize_vu_bars([5u8, 20u8, 45u8, 70u8, 95u8])
+        assert q == [0u8, 25u8, 50u8, 75u8, 100u8]
 
         let db = lark_db.LarkDb.open_memory()?
         let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, move db)
@@ -1056,7 +1058,7 @@ test "ui: Speaking ticker_offset_px cadence, on_audio_level ticks, and non-takeo
         let t0: i64 = 1_795_651_200_000i64
         router.on_terminal_connected(make_test_terminal_info("vocat-tk", "esp-vocat", true), .Some(t0))
 
-        // Speaking updates live_bars via on_audio_level and drives steady 50 ms frames via tick_speaking_frames.
+        // Speaking updates live_bars via on_audio_level and drives steady wall-clock frames via tick_speaking_frames.
         assert !router.tick_speaking_frames(.Some(t0))
         let sid_opt = router.speak_phrase("vocat-tk", "☀️ 25° and sunny in Perth today!", .Some(t0))
         let .Some(sid) = sid_opt else {
@@ -1064,7 +1066,7 @@ test "ui: Speaking ticker_offset_px cadence, on_audio_level ticks, and non-takeo
             return
         }
         for i in 0u32..8u32 {
-            router.on_audio_level("vocat-tk", true, [20u8, 60u8, 80u8, 40u8], .Some(t0 + (i.to_i64() * 83i64)))
+            router.on_audio_level("vocat-tk", AudioLevelSource.Speaker, [20u8, 60u8, 80u8, 40u8], .Some(t0 + (i.to_i64() * 83i64)))
         }
         assert router.tick_speaking_frames(.Some(t0 + 1000i64))
         let (ticks_mid, anim_mid) = Shared.with_mutex(router.state) { st =>
@@ -1084,6 +1086,32 @@ test "ui: Speaking ticker_offset_px cadence, on_audio_level ticks, and non-takeo
             }
         }
         assert ticks_after == 0u32
+
+        // Follow-up listening stays subtle while unvoiced, then expands immediately when speech is detected.
+        let gen = Shared.with_mutex(router.state) { st =>
+            match st.terminals.get_view("vocat-tk") {
+                .Some(t) => t.listen_gen,
+                .None => 0u64,
+            }
+        }
+        assert router.try_begin_follow_up("vocat-tk", gen, .Some(t0 + 2300i64))
+        router.on_audio_level("vocat-tk", AudioLevelSource.MicIdle, [10u8, 12u8], .Some(t0 + 2400i64))
+        let still_subtle = Shared.with_mutex(router.state) { st =>
+            match st.terminals.get_view("vocat-tk") {
+                .Some(t) => is_subtle_follow_up(t.mode),
+                .None => false,
+            }
+        }
+        assert still_subtle
+        router.on_audio_level("vocat-tk", AudioLevelSource.MicVoiced, [70u8, 85u8], .Some(t0 + 2500i64))
+        let promoted = Shared.with_mutex(router.state) { st =>
+            match st.terminals.get_view("vocat-tk") {
+                .Some(t) => (t.mode is .Recording { follow_up: true, speech_detected: true, .. }),
+                .None => false,
+            }
+        }
+        assert promoted
+        router.on_not_caught("vocat-tk", .Some(t0 + 2600i64), NotCaughtOptions { had_speech: false, follow_up: true })
 
         // Non-takeover display_card populates active_card and expires cleanly back to Idle.
         let resp = router.display_card("kitchen", lark_llm.DisplayCard {
