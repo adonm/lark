@@ -1,8 +1,11 @@
 #include "telemetry.h"
 
+#include <stdio.h>
+
 #include "telemetry_logic.h"
 
 #include "esp_heap_caps.h"
+#include "esp_mac.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -60,13 +63,21 @@ telemetry_t telemetry_read(void)
     uint64_t uptime_us;
     unsigned cpu = sample_cpu(&uptime_us);
     wifi_ap_record_t ap;
-    return (telemetry_t){
+    bool has_ap = esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
+    telemetry_t out = {
         .free_heap = heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
         .min_free_heap = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
         .free_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
         .uptime_s = uptime_us / 1000000,
-        .wifi_rssi = esp_wifi_sta_get_ap_info(&ap) == ESP_OK ? ap.rssi : 0,
+        .wifi_rssi = has_ap ? ap.rssi : 0,
+        .wifi_channel = has_ap ? ap.primary : 0,
         .cpu_pct = cpu,
         TELEMETRY_IO_FIELDS(TELEMETRY_LOAD)
     };
+    if (has_ap) {
+        snprintf(out.wifi_bssid, sizeof(out.wifi_bssid), MACSTR, MAC2STR(ap.bssid));
+    } else {
+        out.wifi_bssid[0] = '\0';
+    }
+    return out;
 }

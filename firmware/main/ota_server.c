@@ -105,9 +105,10 @@ static esp_err_t status_get(httpd_req_t *request)
         snprintf(pct, sizeof(pct), "%d", battery.pct);
         snprintf(mv, sizeof(mv), "%u", battery.millivolts);
     }
-    char json[1024];
+    char json[1152];
     int len = snprintf(json, sizeof(json),
              "{\"device\":\"%s\",\"character\":\"" BOARD_CHARACTER "\",\"mac\":\"%s\",\"ip\":\"%s\",\"wifi_rssi\":%d,"
+             "\"wifi_bssid\":\"%s\",\"wifi_channel\":%u,"
              "\"free_heap\":%zu,\"min_free_heap\":%zu,\"free_psram\":%zu,\"uptime_s\":%" PRIu64 ",\"cpu_pct\":%u,"
              "\"firmware\":\"%s\",\"running_partition\":\"%s\",\"reset_reason\":\"%s\","
              "\"board\":\"" BOARD_NAME "\",\"width\":%d,\"height\":%d,\"has_battery\":%s,"
@@ -115,6 +116,7 @@ static esp_err_t status_get(httpd_req_t *request)
              "\"ota_pending\":%s"
              TELEMETRY_IO_JSON "}",
              device_id, device_mac, ip, hw.wifi_rssi,
+             hw.wifi_bssid, (unsigned)hw.wifi_channel,
              hw.free_heap, hw.min_free_heap, hw.free_psram, hw.uptime_s, hw.cpu_pct,
              esp_app_get_description()->version, running->label,
              telemetry_reset_reason((int)esp_reset_reason()),

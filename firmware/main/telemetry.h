@@ -32,6 +32,8 @@ typedef struct {
     size_t free_heap, min_free_heap, free_psram;
     uint64_t uptime_s;
     int wifi_rssi;
+    uint8_t wifi_channel;
+    char wifi_bssid[18];
     unsigned cpu_pct;
     TELEMETRY_IO_FIELDS(TELEMETRY_FIELD_DECL)
 } telemetry_t;

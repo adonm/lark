@@ -90,7 +90,13 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         schedule_retry();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *event = data;
-        ESP_LOGI(TAG, "STA IP " IPSTR, IP2STR(&event->ip_info.ip));
+        wifi_ap_record_t ap;
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            ESP_LOGI(TAG, "STA IP " IPSTR " (AP " MACSTR " ch=%u rssi=%d)",
+                     IP2STR(&event->ip_info.ip), MAC2STR(ap.bssid), ap.primary, ap.rssi);
+        } else {
+            ESP_LOGI(TAG, "STA IP " IPSTR, IP2STR(&event->ip_info.ip));
+        }
         state_cb(true);
     }
 }
@@ -123,6 +129,10 @@ esp_err_t wifi_start(wifi_state_cb_t on_state)
                    "Wi-Fi password too long");
     memcpy(config.sta.ssid, CONFIG_LARK_WIFI_SSID, sizeof(CONFIG_LARK_WIFI_SSID) - 1);
     memcpy(config.sta.password, CONFIG_LARK_WIFI_PASSWORD, sizeof(CONFIG_LARK_WIFI_PASSWORD) - 1);
+    // Scan every 2.4 GHz channel and connect to the strongest matching BSSID
+    // so multi-AP/mesh setups do not pin a terminal to a distant node.
+    config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
     config.sta.threshold.authmode = config.sta.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
     config.sta.pmf_cfg.capable = true;
     config.sta.pmf_cfg.required = false;
