@@ -28,11 +28,12 @@ builds the VoCat firmware image on pull requests as well as pushes to `main`,
 manual dispatch, and the nightly schedule so firmware compile breaks never reach
 `main`. The unified Blood host ships from the checkout through `lark deploy`.
 
-[hk](https://hk.jdx.dev/) (`hk.pkl`) shifts fast, high-signal checks left onto
-`pre-commit` (`hk check`): `blood_check`, `blood_lint`, `proto` (`lark_proto`
-tests), `c_host` (auto-detected ASan/UBSan compiler), `shim_lint`, `shellcheck`,
-`actionlint`, and `pkg/xml` diagram hygiene. `pre-push` runs the full
-`./scripts/check.sh` gate.
+Git hooks live in `.githooks/` (enable once per clone with
+`git config core.hooksPath .githooks`): `pre-commit` runs
+`./scripts/lark check --fast` (diff-scoped Blood, firmware, shell `bash -n`,
+native repo hygiene including whitespace/newlines/conflicts/private keys/broken
+symlinks/shim bans, SVG diagrams, and `arbitre` workflow checks when
+installed). `pre-push` runs the full `./scripts/check.sh` gate.
 
 ## To change X, run Y
 
@@ -42,7 +43,8 @@ tests), `c_host` (auto-detected ASan/UBSan compiler), `shim_lint`, `shellcheck`,
 | microbenchmarks | `cd blood && unset CC && blood bench crates/lark_proto/ crates/lark_dsp/ crates/lark_pixel/ crates/lark_onnx/` |
 | one Blood crate | `cd blood && unset CC && blood test --release crates/lark_pixel/` |
 | `/remote` UI & HTTP/SSE | `cd blood && unset CC && blood test --release crates/lark_server/src/http/` |
-| shell scripts | `bash -n scripts/*.sh scripts/lib/*.sh scripts/lark && shellcheck -x scripts/*.sh scripts/lib/*.sh scripts/lark` |
+| shell wrappers | `./scripts/lark check --shell` (`bash -n` on `scripts/` and `.githooks/`) |
+| GitHub workflows | `./scripts/lark check --workflows` (`arbitre` on `.github/workflows/*.yml`) |
 | wire protocol v2 (`lark_proto` / `proto.h`) | `cd blood && unset CC && blood test --release crates/lark_proto/` + `./scripts/check.sh --fast` |
 | firmware host logic (`firmware/main/*.c`) | `./scripts/check.sh --fast` (host C ASan/UBSan runs, auto-detected CC) |
 | firmware image | `./scripts/build.sh` (incremental; auto-runs `./scripts/build-fw-blood.sh` when `blood-esp` + `esp-clang` are present; `--force` rebuilds; also built on CI PRs) |

@@ -4,8 +4,8 @@ Unified native Blood household voice & screen instrument (`lark.service` running
 
 ## Verification Gates
 
-- `./scripts/check.sh` — full gate (shell, Blood workspace `load`/`check`/`lint`/`test` + native builds including pure-Blood `/remote` UI and ONNX parity tests, host C ASan/UBSan, hygiene, `pkg/xml` SVG diagrams).
-- `hk check` (`pre-commit`) — fast shifted-left checks (`blood_check`, `blood_lint`, `proto`, `c_host`, `shim_lint`, `shellcheck`, `actionlint`, diagrams).
+- `./scripts/check.sh` — full gate (shell `bash -n`, Blood workspace `load`/`check`/`lint`/`test` + native builds including pure-Blood `/remote` UI and ONNX parity tests, firmware Blood tests + C ABI smoke, native repo hygiene & shim bans, `pkg/xml` SVG diagrams, and `arbitre` workflow lint when installed).
+- `.githooks/` (`git config core.hooksPath .githooks`) — native git hooks: `pre-commit` runs `./scripts/check.sh --fast`, `pre-push` runs `./scripts/check.sh`.
 - `./scripts/check.sh --fast [ref]` — diff-scoped inner loop (never the push gate).
 
 ## Host Environment

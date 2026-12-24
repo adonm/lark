@@ -884,6 +884,20 @@ test "repo_check and deploy_ops: shim markers, sha256_file_hex, and CLI arg pars
     assert !line_matches_shim_marker("clean pure-Blood implementation")
     assert !line_matches_shim_marker("version v2 wire protocol")
 
+    // Native text hygiene checks (replacing external hk built-ins).
+    assert check_text_file_hygiene("src/ok.blood", "fn main() {}\n") is .None
+    assert check_text_file_hygiene("src/ws.blood", "fn main() {} \n") is .Some(_)
+    assert check_text_file_hygiene("src/nl.blood", "fn main() {}") is .Some(_)
+    assert check_text_file_hygiene("docs/diagrams/x.svg", "<svg> ") is .None
+    let cl1 = "<<<<<"
+    let bad_conflict = "${cl1}<< HEAD\nfoo\n"
+    assert check_text_file_hygiene("src/c.blood", bad_conflict) is .Some(_)
+    let kb1 = "-----BEG"
+    let ke1 = "PRIVATE K"
+    let bad_key = "${kb1}IN OPENSSH ${ke1}EY-----\n"
+    assert check_text_file_hygiene("src/k.txt", bad_key) is .Some(_)
+    assert parse_cli_args(["check", "--workflows"])? == CliCommand.Check { scope: CheckScope.WorkflowsOnly, fast_ref: "" }
+
     assert parse_cli_args(["deploy"])? == CliCommand.Deploy
     assert parse_cli_args(["setup", "--models-only"])? == CliCommand.Setup { models_only: true }
     assert parse_cli_args(["auth", "login", "opencode-go"])? == CliCommand.AuthLogin { extra_args: ["opencode-go"] }

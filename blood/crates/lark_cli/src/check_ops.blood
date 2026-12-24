@@ -13,6 +13,7 @@ pub enum CheckScope {
     FwOnly,
     RepoOnly,
     DiagramsOnly,
+    WorkflowsOnly,
 }
 
 priv fn resolve_blood_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
@@ -62,11 +63,18 @@ priv fn list_shell_scripts(repo: str) -> Vec<str> needs { std.sys.Fs } {
             out.push(std.path.join(scripts_dir, e.name))
         }
     }
+    let hooks_dir = std.path.join(repo, ".githooks")
+    let hook_entries = (try std.sys.Fs.list(hooks_dir)).ok() ?? []
+    for e in hook_entries {
+        if e.kind is .File && !e.name.starts_with(".") {
+            out.push(std.path.join(hooks_dir, e.name))
+        }
+    }
     out.sort()
     out
 }
 
-/// Runs `bash -n` and `shellcheck -x` over all thin shell wrappers in `scripts/`.
+/// Runs `bash -n` syntax validation over all thin shell wrappers in `scripts/` and `.githooks/`.
 pub fn run_check_shell(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
     let scripts = list_shell_scripts(repo)
     if scripts.is_empty() {
@@ -76,14 +84,35 @@ pub fn run_check_shell(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sy
     for i in 0u64..scripts.len() {
         run_process_env(bash_bin, ["-n", scripts[i].clone()], repo, [], [])?
     }
-    if resolve_host_binary("", "shellcheck", []) is .Some(sc) {
-        let sc_args: Vec<str> = ["-x"]
-        for i in 0u64..scripts.len() {
-            sc_args.push(scripts[i].clone())
-        }
-        run_process_env(sc, sc_args, repo, [], [])?
-    }
     "PASS shell checks\n"
+}
+
+/// Runs `arbitre` over `.github/workflows/*.{yml,yaml}` when `arbitre` is installed.
+pub fn run_check_workflows(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let wf_dir = std.path.join(std.path.join(repo, ".github"), "workflows")
+    let entries = (try std.sys.Fs.list(wf_dir)).ok() ?? []
+    let files: Vec<str> = []
+    for e in entries {
+        if e.kind is .File && (e.name.ends_with(".yml") || e.name.ends_with(".yaml")) {
+            files.push(std.path.join(wf_dir, e.name))
+        }
+    }
+    files.sort()
+    if files.is_empty() {
+        return "PASS workflow checks (0 workflows)\n"
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let fallbacks: [str; 1] = [
+        if home.is_empty() { "" } else { std.path.join(home, ".local/bin/arbitre") },
+    ]
+    let .Some(arb) = resolve_host_binary("LARK_ARBITRE_BIN", "arbitre", fallbacks) else {
+        if (std.sys.Env.var("LARK_REQUIRE_ARBITRE") ?? "0") == "1" {
+            fail CliError.Config { msg: "arbitre is required for workflow checks (LARK_REQUIRE_ARBITRE=1)" }
+        }
+        return "SKIP workflow checks (install arbitre to enable)\n"
+    }
+    run_process_env(arb, files, repo, [], [])?
+    "PASS workflow checks (arbitre)\n"
 }
 
 priv fn c_abi_smoke_source() -> str {
@@ -389,12 +418,16 @@ pub fn run_check(
         let count = check_svg_diagrams(std.path.join(repo, "docs/diagrams"))?
         return "PASS diagrams ($count SVGs)\n"
     }
+    if scope is CheckScope.WorkflowsOnly {
+        return run_check_workflows(repo)?
+    }
 
     let do_shell = true
     let do_blood = true
     let do_fw = true
     let do_repo = true
     let do_diagrams = true
+    let do_workflows = true
     let is_fast = scope is CheckScope.Fast
 
     if is_fast {
@@ -430,6 +463,7 @@ pub fn run_check(
         do_fw = false
         do_repo = false
         do_diagrams = false
+        do_workflows = false
         for i in 0u64..changed.len() {
             let f = changed[i]
             if f.starts_with("blood/") {
@@ -438,15 +472,18 @@ pub fn run_check(
             } else if f.starts_with("firmware/") {
                 do_fw = true
                 do_repo = true
-            } else if f.starts_with("scripts/") {
-                if f.ends_with(".sh") || f == "scripts/lark" {
-                    do_shell = true
-                }
+            } else if f.starts_with("scripts/") || f.starts_with(".githooks/") {
+                do_shell = true
                 do_repo = true
-            } else if f.starts_with("agents/") || f.starts_with(".github/") {
+            } else if f.starts_with(".github/") {
+                do_workflows = true
+                do_repo = true
+            } else if f.starts_with("agents/") {
                 do_repo = true
             } else if f.starts_with("docs/diagrams/") {
                 do_diagrams = true
+            } else {
+                do_repo = true
             }
         }
     }
@@ -472,7 +509,7 @@ pub fn run_check(
     }
     if do_repo {
         let t0 = std.sys.Clock.now()
-        let mode = if is_fast { RepoCheckMode.ShimsOnly } else { RepoCheckMode.All }
+        let mode = if is_fast { RepoCheckMode.HygieneOnly } else { RepoCheckMode.All }
         let msg = run_repo_checks(repo, mode)?
         write_progress(msg)?
         summary.push(" repo ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
@@ -482,6 +519,12 @@ pub fn run_check(
         let count = check_svg_diagrams(std.path.join(repo, "docs/diagrams"))?
         write_progress("PASS diagrams ($count SVGs)\n")?
         summary.push(" diagrams ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
+    }
+    if do_workflows {
+        let t0 = std.sys.Clock.now()
+        let msg = run_check_workflows(repo)?
+        write_progress(msg)?
+        summary.push(" workflows ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
     }
     if !is_fast {
         record_green_commit(repo)

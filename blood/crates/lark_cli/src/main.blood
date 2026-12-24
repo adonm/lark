@@ -424,7 +424,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
         fail CliError.Usage { msg: usage }
     }
     if cmd == "check" {
-        let usage: str = "Usage: lark check [--fast [ref] | --shell | --blood | --fw | --repo | --diagrams]"
+        let usage: str = "Usage: lark check [--fast [ref] | --shell | --blood | --fw | --repo | --diagrams | --workflows]"
         if args.len() == 1 {
             return CliCommand.Check { scope: CheckScope.Full, fast_ref: "" }
         }
@@ -445,6 +445,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
             if args[1] == "--fw" { return CliCommand.Check { scope: CheckScope.FwOnly, fast_ref: "" } }
             if args[1] == "--repo" { return CliCommand.Check { scope: CheckScope.RepoOnly, fast_ref: "" } }
             if args[1] == "--diagrams" { return CliCommand.Check { scope: CheckScope.DiagramsOnly, fast_ref: "" } }
+            if args[1] == "--workflows" { return CliCommand.Check { scope: CheckScope.WorkflowsOnly, fast_ref: "" } }
         }
         fail CliError.Usage { msg: usage }
     }

@@ -94,6 +94,7 @@ priv fn has_checked_extension(rel: str) -> bool {
     rel.ends_with(".ts") || rel.ends_with(".js") || rel.ends_with(".mjs")
         || rel.ends_with(".sh") || rel.ends_with(".py") || rel.ends_with(".md")
         || rel.ends_with(".c") || rel.ends_with(".h")
+        || rel.starts_with(".githooks/")
 }
 
 priv fn walk_files_rec(base_dir: str, rel_prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
@@ -112,9 +113,9 @@ priv fn walk_files_rec(base_dir: str, rel_prefix: str, mut out: Vec<str>) needs 
     }
 }
 
-/// Checks shim/deferral policy across `scripts`, `firmware/main`, `agents`, `.github`.
+/// Checks shim/deferral policy across `scripts`, `.githooks`, `firmware/main`, `agents`, `.github`.
 pub fn check_repo_shims(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
-    let roots: [str; 4] = ["scripts", "firmware/main", "agents", ".github"]
+    let roots: [str; 5] = ["scripts", ".githooks", "firmware/main", "agents", ".github"]
     let files: Vec<str> = []
     for r in roots {
         let full = std.path.join(repo_dir, r)
@@ -171,11 +172,79 @@ priv fn has_forbidden_binary_magic(bytes: [u8]) -> Option<str> {
     .None
 }
 
-/// Verifies tracked-file hygiene (no secrets, Blood build artifacts, ostree host paths, >2 MiB files, or binaries).
+priv fn is_text_hygiene_excluded(rel: str) -> bool {
+    rel.ends_with(".svg") || rel.ends_with(".png") || rel.ends_with(".stl")
+        || rel.ends_with(".ttf") || rel.ends_with(".woff") || rel.ends_with(".woff2")
+        || rel.ends_with(".wav") || rel.ends_with(".bin") || rel.ends_with(".onnx")
+        || rel == "blood/package.lock" || rel.ends_with("/dependencies.lock")
+        || rel == "firmware/main/proto.h" || rel == "docs/protocol.md"
+}
+
+/// Checks one UTF-8 text file for private key headers, merge conflict markers,
+/// trailing whitespace, and missing final newline (replacing external `hk` built-ins).
+pub fn check_text_file_hygiene(rel: str, text: str) -> Option<str> {
+    let kp1 = "-----BEG"
+    let key_begin = "${kp1}IN "
+    let ke1 = "PRIVATE K"
+    let key_end = "${ke1}EY-----"
+    let cl1 = "<<<<<"
+    let conflict_l = "${cl1}<< "
+    let cm1 = "====="
+    let conflict_m = "${cm1}=="
+    let cr1 = ">>>>>"
+    let conflict_r = "${cr1}>> "
+    let check_ws = !is_text_hygiene_excluded(rel)
+
+    let line_no: u64 = 0u64
+    for raw_line in text.lines() {
+        line_no += 1u64
+        let line = if raw_line.ends_with("\r") {
+            let v: view str = raw_line[0u64..(raw_line.len() - 1u64)]
+            v.to_owned()
+        } else {
+            raw_line.clone()
+        }
+        if line.contains(key_begin) && line.contains(key_end) {
+            return .Some("private key header detected in ${rel}:${line_no}")
+        }
+        if line.starts_with(conflict_l) || line == conflict_m || line.starts_with(conflict_r) {
+            return .Some("merge conflict marker in ${rel}:${line_no}")
+        }
+        if check_ws && !line.is_empty() {
+            let last = line.byte(line.len() - 1u64)
+            if last == ' ' || last == '\t' {
+                return .Some("trailing whitespace in ${rel}:${line_no}")
+            }
+        }
+    }
+    if check_ws && !text.is_empty() && text.byte(text.len() - 1u64) != '\n' {
+        return .Some("missing trailing newline in ${rel}")
+    }
+    .None
+}
+
+priv fn parse_ls_files_stage_line(line: str) -> Option<(str, str)> {
+    let tab_pos = match (try line.find("\t")) {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    if tab_pos == 0u64 || tab_pos + 1u64 >= line.len() { return .None }
+    let meta_v: view str = line[0u64..tab_pos]
+    let path_v: view str = line[(tab_pos + 1u64)..line.len()]
+    let sp_pos = match (try meta_v.find(" ")) {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    let mode_v: view str = meta_v[0u64..sp_pos]
+    .Some((mode_v.to_owned(), path_v.to_owned()))
+}
+
+/// Verifies tracked-file hygiene (no secrets, broken symlinks, private keys, conflict markers,
+/// trailing whitespace / missing newlines, Blood build artifacts, ostree host paths, >2 MiB files, or binaries).
 pub fn check_repo_hygiene(repo_dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { CliError } {
     let cmd = std.sys.command("git")
     cmd.cwd = repo_dir.clone()
-    cmd.args = ["ls-files"]
+    cmd.args = ["ls-files", "-s"]
     let out = try {
         std.sys.Process.run_status(cmd)?
     } catch {
@@ -189,7 +258,8 @@ pub fn check_repo_hygiene(repo_dir: str) -> str needs { std.sys.Fs, std.sys.Proc
     let forbidden_path_needle = "${forbidden_path_prefix}home/"
     let max_bytes: u64 = 2u64 * 1024u64 * 1024u64
 
-    for rel in out.stdout.lines() {
+    for raw_line in out.stdout.lines() {
+        let .Some((mode, rel)) = parse_ls_files_stage_line(raw_line) else { continue }
         if rel.is_empty() { continue }
         if rel.ends_with("/sdkconfig.local") || rel == "sdkconfig.local"
             || rel.ends_with("/lark.env") || rel == "lark.env" {
@@ -199,6 +269,13 @@ pub fn check_repo_hygiene(repo_dir: str) -> str needs { std.sys.Fs, std.sys.Proc
             fail CliError.Io { msg: "Blood build artifacts must not be tracked ($rel)" }
         }
         let full = std.path.join(repo_dir, rel)
+        if mode == "120000" {
+            let ok = (try std.sys.Fs.exists(full)).ok() ?? false
+            if !ok {
+                fail CliError.Io { msg: "broken symlink tracked in git ($rel)" }
+            }
+            continue
+        }
         let bytes = match (try std.sys.Fs.read(full)) {
             .Ok(b) => b,
             .Err(_) => continue,
@@ -212,6 +289,9 @@ pub fn check_repo_hygiene(repo_dir: str) -> str needs { std.sys.Fs, std.sys.Proc
         if (try std.text.from_utf8_slice(bytes.view_of())) is .Ok(text) {
             if text.contains(forbidden_path_needle) {
                 fail CliError.Io { msg: "tracked file $rel contains forbidden host path" }
+            }
+            if check_text_file_hygiene(rel, text) is .Some(err_msg) {
+                fail CliError.Io { msg: err_msg }
             }
         }
     }
