@@ -1,0 +1,427 @@
+/// Pure-Blood zero-heap framebuffer geometry, LZ4 block decompression, offline screen,
+/// touch gesture recognizer, and display strip/sleep policy for ESP-VoCat (`xtensa-esp32s3`).
+namespace lark_fw
+
+pub const FRAME_PIXELS: u64 = FRAME_WIDTH * FRAME_HEIGHT
+pub const DISPLAY_LEVEL_DIM: i32 = 12i32
+pub const TOUCH_NONE: u8 = 0u8
+pub const TOUCH_PRESS: u8 = 1u8
+pub const TOUCH_TAP: u8 = 2u8
+pub const TOUCH_RELEASE_POLLS: u8 = 2u8
+pub const TOUCH_TAP_MAX_MOVE: i32 = 10i32
+
+/// Expands word-aligned dirty bounds `bounds[0..4]` = `[x0, y0, x1, y1]` to include `(x, y, w, h)`.
+@export("lark_fw_frame_union")
+pub fn lark_fw_frame_union(mut bounds: [i32], x: u16, y: u16, w: u16, h: u16) {
+    if bounds.len() < 4u64 || w == 0u16 || h == 0u16 {
+        return
+    }
+    let xu = x.to_u64()
+    let yu = y.to_u64()
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    if xu + wu > FRAME_WIDTH || yu + hu > FRAME_HEIGHT {
+        return
+    }
+    let x0 = (x & 0xfffeu16).to_i32()
+    let x1 = ((x + w + 1u16) & 0xfffeu16).to_i32()
+    let y0 = y.to_i32()
+    let y1 = y.to_i32() + h.to_i32()
+    let empty = bounds[0u64] == bounds[2u64]
+    if empty || x0 < bounds[0u64] { bounds[0u64] = x0 }
+    if empty || y0 < bounds[1u64] { bounds[1u64] = y0 }
+    if empty || x1 > bounds[2u64] { bounds[2u64] = x1 }
+    if empty || y1 > bounds[3u64] { bounds[3u64] = y1 }
+}
+
+/// Copies `rows` scanlines starting at `y` within dirty rect `[x0, y0, x1, y1]` from `fb` into DMA strip `dst`.
+@export("lark_fw_frame_copy_strip")
+pub fn lark_fw_frame_copy_strip(
+    mut dst: [u16],
+    fb: [u16],
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    y: i32,
+    rows: i32,
+) -> bool {
+    if rows <= 0i32 || x0 < 0i32 || x0 >= x1 || x1.to_u64() > FRAME_WIDTH
+        || y0 < 0i32 || y < y0 || y >= y1 || rows > y1 - y || y1.to_u64() > FRAME_HEIGHT {
+        return false
+    }
+    if fb.len() < FRAME_PIXELS {
+        return false
+    }
+    let width = (x1 - x0).to_u64()
+    let rows_u = rows.to_u64()
+    if dst.len() < rows_u * width {
+        return false
+    }
+    let x0_u = x0.to_u64()
+    let y_u = y.to_u64()
+    if x0_u == 0u64 && width == FRAME_WIDTH {
+        let base = y_u * FRAME_WIDTH
+        let count = rows_u * FRAME_WIDTH
+        for i in 0u64..count {
+            dst[i] = fb[base + i]
+        }
+        return true
+    }
+    for r in 0u64..rows_u {
+        let src_row = (y_u + r) * FRAME_WIDTH + x0_u
+        let dst_row = r * width
+        for c in 0u64..width {
+            dst[dst_row + c] = fb[src_row + c]
+        }
+    }
+    true
+}
+
+/// Commits decoded big-endian RGB565 bytes `pixels` into `fb` at rectangle `(x, y, w, h)`.
+@export("lark_fw_frame_commit")
+pub fn lark_fw_frame_commit(mut fb: [u16], pixels: [u8], x: u16, y: u16, w: u16, h: u16) -> bool {
+    if w == 0u16 || h == 0u16 {
+        return false
+    }
+    let xu = x.to_u64()
+    let yu = y.to_u64()
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    if xu + wu > FRAME_WIDTH || yu + hu > FRAME_HEIGHT || fb.len() < FRAME_PIXELS {
+        return false
+    }
+    let needed = wu * hu * 2u64
+    if pixels.len() < needed {
+        return false
+    }
+    for r in 0u64..hu {
+        let fb_row = (yu + r) * FRAME_WIDTH + xu
+        let src_row = r * wu * 2u64
+        for c in 0u64..wu {
+            let p = src_row + c * 2u64
+            let lo = pixels[p].to_u16()
+            let hi = pixels[p + 1u64].to_u16()
+            fb[fb_row + c] = lo | (hi << 8u16)
+        }
+    }
+    true
+}
+
+/// Pure-Blood zero-heap LZ4 raw block decompressor. Returns `true` iff `src` decompresses cleanly
+/// to exactly `expected` bytes in `dst[0..expected]`.
+@export("lark_fw_lz4_decompress")
+pub fn lark_fw_lz4_decompress(src: [u8], mut dst: [u8], expected: u64) -> bool {
+    if expected > dst.len() {
+        return false
+    }
+    let slen = src.len()
+    let ip: u64 = 0u64
+    let op: u64 = 0u64
+    while ip < slen {
+        let token = src[ip]
+        ip += 1u64
+        let lit_len: u64 = (token >> 4u8).to_u64()
+        if lit_len == 15u64 {
+            loop {
+                if ip >= slen { return false }
+                let s = src[ip].to_u64()
+                ip += 1u64
+                lit_len += s
+                if lit_len > expected { return false }
+                if s != 255u64 { break }
+            }
+        }
+        if lit_len > slen - ip || lit_len > expected - op {
+            return false
+        }
+        for i in 0u64..lit_len {
+            dst[op + i] = src[ip + i]
+        }
+        ip += lit_len
+        op += lit_len
+        if ip == slen {
+            return (token & 0x0fu8) == 0u8 && op == expected
+        }
+        if slen - ip < 2u64 {
+            return false
+        }
+        let offset = src[ip].to_u64() | (src[ip + 1u64].to_u64() << 8u64)
+        ip += 2u64
+        if offset == 0u64 || offset > op {
+            return false
+        }
+        let match_len: u64 = (token & 0x0fu8).to_u64() + 4u64
+        if (token & 0x0fu8) == 15u8 {
+            loop {
+                if ip >= slen { return false }
+                let s = src[ip].to_u64()
+                ip += 1u64
+                match_len += s
+                if match_len > expected { return false }
+                if s != 255u64 { break }
+            }
+        }
+        if match_len > expected - op {
+            return false
+        }
+        // Byte-by-byte copy handles overlapping matches (e.g. offset == 1 RLE runs).
+        for _i in 0u64..match_len {
+            dst[op] = dst[op - offset]
+            op += 1u64
+        }
+    }
+    op == expected
+}
+
+priv fn wire_color24(rgb: u32) -> u16 {
+    let v = (((rgb >> 8u32) & 0xf800u32) | ((rgb >> 5u32) & 0x07e0u32) | ((rgb >> 3u32) & 0x001fu32)).to_u16()
+    rgb565_to_fb(v)
+}
+
+priv fn fill_rect_clamped(mut fb: [u16], x: i32, y: i32, w: i32, h: i32, color: u16) {
+    let r0 = if y < 0i32 { 0i32 } else { y }
+    let r1 = if y + h > FRAME_HEIGHT.to_i32() { FRAME_HEIGHT.to_i32() } else { y + h }
+    let c0 = if x < 0i32 { 0i32 } else { x }
+    let c1 = if x + w > FRAME_WIDTH.to_i32() { FRAME_WIDTH.to_i32() } else { x + w }
+    if r0 >= r1 || c0 >= c1 { return }
+    for row in r0..r1 {
+        let base = row.to_u64() * FRAME_WIDTH
+        for col in c0..c1 {
+            fb[base + col.to_u64()] = color
+        }
+    }
+}
+
+priv fn offline_glyph_row(idx: u64, row: u64) -> u8 {
+    // 5x7 bitmap glyphs for "offline": 0=o, 1=f, 2=l, 3=i, 4=n, 5=e
+    let glyphs: [[u8; 7]; 6] = [
+        [0x0eu8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0eu8],
+        [0x06u8, 0x09u8, 0x08u8, 0x1eu8, 0x08u8, 0x08u8, 0x08u8],
+        [0x0cu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0eu8],
+        [0x04u8, 0x00u8, 0x0cu8, 0x04u8, 0x04u8, 0x04u8, 0x0eu8],
+        [0x00u8, 0x00u8, 0x16u8, 0x19u8, 0x11u8, 0x11u8, 0x11u8],
+        [0x00u8, 0x00u8, 0x0eu8, 0x11u8, 0x1fu8, 0x10u8, 0x0eu8],
+    ]
+    glyphs[idx][row]
+}
+
+/// Renders the pure-Blood offline cloud + `"offline"` fallback screen into the 360x360 RGB565 framebuffer.
+@export("lark_fw_gfx_offline")
+pub fn lark_fw_gfx_offline(mut fb: [u16]) {
+    if fb.len() < FRAME_PIXELS { return }
+    let bg = wire_color24(0x1e1a2bu32)
+    let ink = wire_color24(0xfaf0f6u32)
+    let accent = wire_color24(0x9ae5c3u32)
+    let outline = wire_color24(0x705f7cu32)
+
+    for i in 0u64..FRAME_PIXELS {
+        fb[i] = bg
+    }
+
+    let icon_rows: [str; 10] = [
+        "....kkkk....",
+        "..kkmmmmkk..",
+        ".kmmmmmmmmk.",
+        "kmmkmmmmkmmk",
+        "kmmmmmmmmmmk",
+        "kmmmmkkmmmmk",
+        ".kmmmmmmmmk.",
+        "..kkkkkkkk..",
+        "....k..k....",
+        "............",
+    ]
+    let scale: i32 = 6i32
+    let icon_w: i32 = 12i32 * scale
+    let icon_h: i32 = 10i32 * scale
+    let text_scale: i32 = 4i32
+    let text_w: i32 = (7i32 * 6i32 - 1i32) * text_scale
+    let text_h: i32 = 7i32 * text_scale
+    let gap: i32 = 3i32 * scale
+    let total_h: i32 = icon_h + gap + text_h
+
+    let ix = (FRAME_WIDTH.to_i32() - icon_w) / 2i32
+    let iy = (FRAME_HEIGHT.to_i32() - total_h) / 2i32
+    for r in 0u64..10u64 {
+        let row_s = icon_rows[r]
+        for c in 0u64..12u64 {
+            let ch = row_s.byte(c)
+            if ch == 'k' {
+                fill_rect_clamped(mut fb, ix + c.to_i32() * scale, iy + r.to_i32() * scale, scale, scale, outline)
+            } else if ch == 'm' {
+                fill_rect_clamped(mut fb, ix + c.to_i32() * scale, iy + r.to_i32() * scale, scale, scale, accent)
+            }
+        }
+    }
+
+    let word: [u64; 7] = [0u64, 1u64, 1u64, 2u64, 3u64, 4u64, 5u64]
+    let tx = (FRAME_WIDTH.to_i32() - text_w) / 2i32
+    let ty = iy + icon_h + gap
+    for i in 0u64..7u64 {
+        let gx = tx + i.to_i32() * 6i32 * text_scale
+        let gidx = word[i]
+        for r in 0u64..7u64 {
+            let bits = offline_glyph_row(gidx, r)
+            for c in 0u64..5u64 {
+                let mask: u8 = 1u8 << (4u8 - c.to_u8())
+                if (bits & mask) != 0u8 {
+                    fill_rect_clamped(mut fb, gx + c.to_i32() * text_scale, ty + r.to_i32() * text_scale, text_scale, text_scale, ink)
+                }
+            }
+        }
+    }
+}
+
+/// Touch gesture recognizer state machine:
+/// `state[0..5]` = `[down(0/1), moved(0/1), released, start_x, start_y]`.
+/// Writes event into `out_ev[0..3]` = `[kind(0=none,1=press,2=tap), x, y]`.
+@export("lark_fw_touch_update")
+pub fn lark_fw_touch_update(
+    mut state: [u16],
+    pressed: bool,
+    x: u16,
+    y: u16,
+    mut out_ev: [u16],
+) {
+    if state.len() < 5u64 || out_ev.len() < 3u64 {
+        return
+    }
+    out_ev[0u64] = TOUCH_NONE.to_u16()
+    out_ev[1u64] = 0u16
+    out_ev[2u64] = 0u16
+
+    if !pressed {
+        if state[0u64] == 0u16 {
+            return
+        }
+        let next_rel = state[2u64] + 1u16
+        state[2u64] = next_rel
+        if next_rel < TOUCH_RELEASE_POLLS.to_u16() {
+            return
+        }
+        state[0u64] = 0u16
+        if state[1u64] != 0u16 {
+            return
+        }
+        out_ev[0u64] = TOUCH_TAP.to_u16()
+        out_ev[1u64] = state[3u64]
+        out_ev[2u64] = state[4u64]
+        return
+    }
+
+    if state[0u64] == 0u16 {
+        state[0u64] = 1u16
+        state[1u64] = 0u16
+        state[2u64] = 0u16
+        state[3u64] = x
+        state[4u64] = y
+        out_ev[0u64] = TOUCH_PRESS.to_u16()
+        out_ev[1u64] = x
+        out_ev[2u64] = y
+        return
+    }
+
+    state[2u64] = 0u16
+    let dx = x.to_i32() - state[3u64].to_i32()
+    let dy = y.to_i32() - state[4u64].to_i32()
+    let ax = if dx < 0i32 { 0i32 - dx } else { dx }
+    let ay = if dy < 0i32 { 0i32 - dy } else { dy }
+    if ax + ay >= TOUCH_TAP_MAX_MOVE {
+        state[1u64] = 1u16
+    }
+}
+
+/// Rows for the LCD DMA strip starting at `y`, clamped to `[y0, y1)`.
+@export("lark_fw_display_strip_rows")
+pub fn lark_fw_display_strip_rows(y0: i32, y1: i32, y: i32, strip_rows: i32) -> i32 {
+    if strip_rows <= 0i32 || y < y0 || y >= y1 {
+        return 0i32
+    }
+    let left = y1 - y
+    if left < strip_rows { left } else { strip_rows }
+}
+
+/// Returns `true` when backlight `level` counts as panel sleep (`<= DISPLAY_LEVEL_DIM`).
+@export("lark_fw_display_level_is_sleeping")
+pub fn lark_fw_display_level_is_sleeping(level: i32) -> bool {
+    level <= DISPLAY_LEVEL_DIM
+}
+
+/// Battery-powered boards dim after `idle_ms` even while linked; wall-powered only while offline.
+@export("lark_fw_display_idle_dimmed")
+pub fn lark_fw_display_idle_dimmed(
+    has_battery: bool,
+    linked: bool,
+    busy: bool,
+    now_ms: u32,
+    last_activity_ms: u32,
+    idle_ms: u32,
+) -> bool {
+    if busy || (!has_battery && linked) {
+        return false
+    }
+    let elapsed = now_ms.wrapping_sub(last_activity_ms)
+    elapsed >= idle_ms
+}
+
+/// Display dirty-rev state transition on link connect/disconnect.
+/// `st[0..8]` = `[x0, y0, x1, y1, dirty_rev, dirty_has_rev, link_gen, linked]`.
+@export("lark_fw_display_state_set_link")
+pub fn lark_fw_display_state_set_link(mut st: [i32], connected: bool) {
+    if st.len() < 8u64 { return }
+    st[6u64] = (st[6u64].to_u32().wrapping_add(1u32)).to_i32()
+    st[7u64] = if connected { 1i32 } else { 0i32 }
+    st[5u64] = 0i32
+    st[4u64] = 0i32
+    if !connected {
+        st[0u64] = 0i32
+        st[1u64] = 0i32
+        st[2u64] = FRAME_WIDTH.to_i32()
+        st[3u64] = FRAME_HEIGHT.to_i32()
+    }
+}
+
+/// Records a committed frame revision if `pkt_gen` matches the active link generation.
+@export("lark_fw_display_state_note_frame")
+pub fn lark_fw_display_state_note_frame(mut st: [i32], pkt_gen: u32, rev_lo: u16) -> bool {
+    if st.len() < 8u64 || st[7u64] == 0i32 || pkt_gen != st[6u64].to_u32() {
+        return false
+    }
+    st[4u64] = rev_lo.to_i32()
+    st[5u64] = 1i32
+    true
+}
+
+/// Takes the current dirty area & rev into `plan[0..7]` = `[x0, y0, x1, y1, rev, has_rev, link_gen]`
+/// and resets `st`'s dirty bounds to empty.
+@export("lark_fw_display_state_take_blit")
+pub fn lark_fw_display_state_take_blit(mut st: [i32], mut plan: [i32]) {
+    if st.len() < 8u64 || plan.len() < 7u64 { return }
+    plan[0u64] = st[0u64]
+    plan[1u64] = st[1u64]
+    plan[2u64] = st[2u64]
+    plan[3u64] = st[3u64]
+    plan[4u64] = st[4u64]
+    plan[5u64] = st[5u64]
+    plan[6u64] = st[6u64]
+    st[0u64] = 0i32
+    st[1u64] = 0i32
+    st[2u64] = 0i32
+    st[3u64] = 0i32
+}
+
+/// Finalizes a completed blit if link generation matches and no newer dirty rect arrived.
+/// Writes shown rev into `out_rev[0]` and returns `true` when publishable.
+@export("lark_fw_display_state_finish_blit")
+pub fn lark_fw_display_state_finish_blit(mut st: [i32], plan: [i32], mut out_rev: [u16]) -> bool {
+    if st.len() < 8u64 || plan.len() < 7u64 { return false }
+    if st[7u64] == 0i32 || st[5u64] == 0i32 || plan[5u64] == 0i32
+        || st[6u64] != plan[6u64] || st[0u64] != st[2u64] {
+        return false
+    }
+    st[5u64] = 0i32
+    if !out_rev.is_empty() {
+        out_rev[0u64] = plan[4u64].to_u16()
+    }
+    true
+}

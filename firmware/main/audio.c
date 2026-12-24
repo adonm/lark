@@ -29,6 +29,7 @@ enum {
     PA_SETTLE_MS = 10,
 };
 
+#ifndef LARK_BLOOD_FW
 typedef struct {
     uint8_t beat_ms, beats;
     float hz[2], amp;
@@ -41,6 +42,7 @@ static const tone_spec_t tones[] = {
     [AUDIO_HAPPY_TONE] = { 50, 2, { 659.25f, 880.0f }, 4400.0f },
     [AUDIO_RING_TONE] = { 70, 2, { 660.0f, 880.0f }, 4700.0f },
 };
+#endif
 
 static const char *TAG = "audio";
 static esp_codec_dev_handle_t mic;
@@ -211,6 +213,7 @@ fail:
     return ret;
 }
 
+#ifndef LARK_BLOOD_FW
 static int16_t tone_sample(audio_tone_t tone, int n)
 {
     const tone_spec_t *t = &tones[tone];
@@ -220,11 +223,16 @@ static int16_t tone_sample(audio_tone_t tone, int n)
     float gain = edge <= 0 ? 0.0f : edge < FADE ? (float)edge / FADE : 1.0f;
     return (int16_t)(t->amp * gain * sinf(k * (2.0f * (float)M_PI / AUDIO_RATE) * t->hz[n >= beat]));
 }
+#endif
 
 void audio_tone(audio_tone_t tone, bool (*stop_requested)(const void *), const void *ctx)
 {
     if (stop_requested && stop_requested(ctx)) return;
+#ifdef LARK_BLOOD_FW
+    int length = (int)lark_fw_audio_tone_length((uint8_t)tone);
+#else
     int length = AUDIO_RATE * tones[tone].beat_ms / 1000 * tones[tone].beats;
+#endif
     int16_t samples[FRAMES];
 
     speaker_set_active(true);
@@ -232,10 +240,14 @@ void audio_tone(audio_tone_t tone, bool (*stop_requested)(const void *), const v
     // out before starting capture or waiting on the edge.
     for (int offset = 0; offset < length + DMA_TAIL; offset += FRAMES) {
         if (stop_requested && stop_requested(ctx)) break;
+#ifdef LARK_BLOOD_FW
+        lark_fw_audio_tone_render((uint8_t)tone, (uint32_t)offset, samples, FRAMES);
+#else
         for (int i = 0; i < FRAMES; ++i) {
             int n = offset + i;
             samples[i] = n < length ? tone_sample(tone, n) : 0;
         }
+#endif
         if (write_speaker(samples, FRAMES) != ESP_OK) {
             ESP_LOGW(TAG, "Could not play confirmation tone");
             break;
@@ -330,11 +342,19 @@ esp_err_t audio_stream_write(const int16_t *pcm, size_t num_samples)
             played_samples += count;
             continue;
         }
+#ifdef LARK_BLOOD_FW
+        uint32_t mix_st[2] = { (uint32_t)played_samples, (uint32_t)chime_pos };
+        last_sample = lark_fw_audio_mix_chunk(pcm + pos, count, mono, count, mix_st, 2, CHIME_FRAMES);
+        played_samples = mix_st[0];
+        chime_pos = (int)mix_st[1];
+        pos += count;
+#else
         for (size_t i = 0; i < count; ++i, ++pos, ++played_samples) {
             bool chime = chime_pos < CHIME_FRAMES;
             int16_t overlay = chime ? tone_sample(AUDIO_HAPPY_TONE, chime_pos++) : 0;
             last_sample = mono[i] = audio_mix_sample(pcm[pos], played_samples, chime, overlay);
         }
+#endif
         lark_vu_update(mono, count, spk_vu_smooth);
         vu_publish(spk_vu_bars, &spk_vu_ts_us, spk_vu_smooth);
         ESP_RETURN_ON_ERROR(write_speaker(mono, count), TAG, "Write speech PCM");
@@ -347,7 +367,11 @@ static esp_err_t fade_out(int16_t last, bool stopped)
     audio_fade_plan_t plan = audio_fade_plan(stopped, last);
     int16_t mono[FRAMES] = { 0 };
     if (plan.fade) {
+#ifdef LARK_BLOOD_FW
+        lark_fw_audio_fade_out_frame(last, mono, FRAMES);
+#else
         for (int i = 0; i < FADE; ++i) mono[i] = last * (FADE - 1 - i) / FADE;
+#endif
         ESP_RETURN_ON_ERROR(write_speaker(mono, FRAMES), TAG, "Fade playback");
         memset(mono, 0, sizeof(mono));
     }

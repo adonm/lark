@@ -7,6 +7,9 @@
 #include <string.h>
 
 #include "proto.h"
+#ifdef LARK_BLOOD_FW
+#include "lark_fw_blood.h"
+#endif
 
 // Pure reconnect, ordered recording-TX ring, TTS-ack, and watchdog policy for net_client.c.
 
@@ -46,6 +49,9 @@ static inline void net_backoff_init(net_backoff_t *backoff)
 static inline void net_backoff_failed(net_backoff_t *backoff)
 {
     if (!backoff) return;
+#ifdef LARK_BLOOD_FW
+    backoff->delay_ms = (int)lark_fw_net_backoff_next((int32_t)backoff->delay_ms);
+#else
     int current = backoff->delay_ms < NET_BACKOFF_MIN_MS ? NET_BACKOFF_MIN_MS : backoff->delay_ms;
     if (current >= NET_BACKOFF_MAX_MS || current > NET_BACKOFF_STEP_AT_MS) {
         backoff->delay_ms = NET_BACKOFF_MAX_MS;
@@ -53,6 +59,7 @@ static inline void net_backoff_failed(net_backoff_t *backoff)
     }
     int next = current * 2;
     backoff->delay_ms = next > NET_BACKOFF_MAX_MS ? NET_BACKOFF_MAX_MS : next;
+#endif
 }
 
 static inline int net_backoff_delay_ms(const net_backoff_t *backoff)
@@ -173,12 +180,22 @@ typedef struct {
 
 static inline void net_ack_submit(net_ack_t *ack, uint32_t session, uint32_t audio_id, bool aborted)
 {
-    if (!ack || !session || !audio_id) return;
+    if (!ack) return;
+#ifdef LARK_BLOOD_FW
+    uint32_t a[4] = { ack->pending ? 1u : 0u, ack->aborted ? 1u : 0u, ack->session, ack->audio_id };
+    lark_fw_net_ack_submit(a, 4, session, audio_id, aborted);
+    ack->pending = a[0] != 0;
+    ack->aborted = a[1] != 0;
+    ack->session = a[2];
+    ack->audio_id = a[3];
+#else
+    if (!session || !audio_id) return;
     if (ack->pending && ack->session == session && ack->audio_id == audio_id && !ack->aborted) return;
     ack->pending = true;
     ack->aborted = aborted;
     ack->session = session;
     ack->audio_id = audio_id;
+#endif
 }
 
 static inline bool net_ack_take(const net_ack_t *ack, net_ack_t *out)
@@ -190,21 +207,36 @@ static inline bool net_ack_take(const net_ack_t *ack, net_ack_t *out)
 
 static inline void net_ack_sent(net_ack_t *ack, const net_ack_t *sent)
 {
-    if (!ack || !sent || !ack->pending) return;
+    if (!ack || !sent) return;
+#ifdef LARK_BLOOD_FW
+    uint32_t a[4] = { ack->pending ? 1u : 0u, ack->aborted ? 1u : 0u, ack->session, ack->audio_id };
+    lark_fw_net_ack_sent(a, 4, sent->session, sent->audio_id, sent->aborted);
+    ack->pending = a[0] != 0;
+#else
+    if (!ack->pending) return;
     if (ack->session == sent->session && ack->audio_id == sent->audio_id && ack->aborted == sent->aborted) {
         ack->pending = false;
     }
+#endif
 }
 
 static inline int64_t net_rx_timeout_ms(bool welcomed, bool sleeping)
 {
+#ifdef LARK_BLOOD_FW
+    return lark_fw_net_rx_timeout_ms(welcomed, sleeping);
+#else
     if (!welcomed) return NET_HANDSHAKE_TIMEOUT_MS;
     return sleeping ? NET_RX_TIMEOUT_SLEEPING_MS : NET_RX_TIMEOUT_AWAKE_MS;
+#endif
 }
 
 static inline bool net_rx_timed_out(int64_t now_us, int64_t last_rx_us, bool welcomed, bool sleeping)
 {
+#ifdef LARK_BLOOD_FW
+    return lark_fw_net_rx_timed_out(now_us, last_rx_us, welcomed, sleeping);
+#else
     return (now_us - last_rx_us) > net_rx_timeout_ms(welcomed, sleeping) * 1000LL;
+#endif
 }
 
 typedef enum {
@@ -215,9 +247,13 @@ typedef enum {
 
 static inline net_offline_action_t net_offline_check(int64_t now_us, int64_t offline_since_us, bool wifi_cycled)
 {
+#ifdef LARK_BLOOD_FW
+    return (net_offline_action_t)lark_fw_net_offline_check(now_us, offline_since_us, wifi_cycled);
+#else
     if (offline_since_us <= 0 || now_us <= offline_since_us) return NET_OFFLINE_NONE;
     int64_t elapsed_ms = (now_us - offline_since_us) / 1000LL;
     if (elapsed_ms >= NET_OFFLINE_REBOOT_MS) return NET_OFFLINE_REBOOT;
     if (!wifi_cycled && elapsed_ms >= NET_OFFLINE_WIFI_CYCLE_MS) return NET_OFFLINE_CYCLE_WIFI;
     return NET_OFFLINE_NONE;
+#endif
 }

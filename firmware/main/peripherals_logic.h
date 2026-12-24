@@ -6,6 +6,9 @@
 #include <string.h>
 
 #include "proto.h"
+#ifdef LARK_BLOOD_FW
+#include "lark_fw_blood.h"
+#endif
 
 // Pure host-testable peripheral signal processing and wire packing (no ESP-IDF or libm deps).
 
@@ -57,6 +60,25 @@ static inline bool peripherals_imu_update(peripherals_imu_state_t *st, float ax_
                                           uint32_t now_ms, lark_input_t *out_ev)
 {
     if (!st || !out_ev) return false;
+#ifdef LARK_BLOOD_FW
+    uint32_t s[6] = {
+        st->shake_seen ? 1u : 0u, st->last_shake_ms,
+        st->flip_settled ? 1u : 0u, st->face_down,
+        st->cand_face_down, st->cand_count,
+    };
+    uint8_t ev[3] = { 0, 0, 0 };
+    bool fired = lark_fw_peripherals_imu_update(s, 6, ax_g, ay_g, az_g, now_ms, ev, 3);
+    st->shake_seen = s[0] != 0;
+    st->last_shake_ms = s[1];
+    st->flip_settled = s[2] != 0;
+    st->face_down = (uint8_t)s[3];
+    st->cand_face_down = (uint8_t)s[4];
+    st->cand_count = (uint8_t)s[5];
+    if (fired) {
+        *out_ev = (lark_input_t){ .kind = ev[0], .id = ev[1], .value = ev[2] };
+    }
+    return fired;
+#else
     if (!peripherals_isfinitef(ax_g) || !peripherals_isfinitef(ay_g) || !peripherals_isfinitef(az_g)) {
         return false;
     }
@@ -125,11 +147,19 @@ static inline bool peripherals_imu_update(peripherals_imu_state_t *st, float ax_
     }
 
     return false;
+#endif
 }
 
 static inline lark_sensors_t peripherals_pack_sensors(bool has_env, float temp_c, float humidity_pct,
                                                       uint16_t battery_mv, bool muted, bool has_imu)
 {
+#ifdef LARK_BLOOD_FW
+    uint8_t raw[8] = { 0 };
+    (void)lark_fw_peripherals_pack_sensors(has_env, temp_c, humidity_pct, battery_mv, muted, has_imu, raw, 8);
+    lark_sensors_t out;
+    memcpy(&out, raw, sizeof(out));
+    return out;
+#else
     lark_sensors_t out = {
         .temp_c_x100 = (int16_t)LARK_SENSOR_TEMP_ABSENT,
         .humidity_x100 = (uint16_t)LARK_SENSOR_HUMIDITY_ABSENT,
@@ -163,6 +193,7 @@ static inline lark_sensors_t peripherals_pack_sensors(bool has_env, float temp_c
     }
 
     return out;
+#endif
 }
 
 static inline void peripherals_led_normalize(const lark_led_t *in, lark_led_t *out)
@@ -172,7 +203,14 @@ static inline void peripherals_led_normalize(const lark_led_t *in, lark_led_t *o
         *out = (lark_led_t){ .mode = LARK_LED_OFF };
         return;
     }
-
+#ifdef LARK_BLOOD_FW
+    lark_led_t norm = *in;
+    uint16_t res[2] = { 0, 0 };
+    lark_fw_peripherals_led_normalize(norm.mode, norm.period_ms, res, 2);
+    norm.mode = (uint8_t)res[0];
+    norm.period_ms = res[1];
+    *out = norm;
+#else
     lark_led_t norm = *in;
     if (norm.mode > LARK_LED_PULSE) {
         norm.mode = LARK_LED_OFF;
@@ -192,4 +230,5 @@ static inline void peripherals_led_normalize(const lark_led_t *in, lark_led_t *o
     }
 
     *out = norm;
+#endif
 }

@@ -3,15 +3,31 @@
 #include <limits.h>
 #include <string.h>
 
+#ifdef LARK_BLOOD_FW
+#include "lark_fw_blood.h"
+#endif
+
 #ifdef ESP_PLATFORM
 #include "esp_heap_caps.h"
+#ifndef LARK_BLOOD_FW
 #include "lz4.h"
+#endif
 #endif
 
 enum { FRAME_SCRATCH_CAP = FRAME_PIXELS * 2 };
 
 void frame_union(frame_bounds_t *dirty, frame_rect_t r)
 {
+    if (!dirty) return;
+#ifdef LARK_BLOOD_FW
+    int32_t b[4] = { dirty->x0, dirty->y0, dirty->x1, dirty->y1 };
+    lark_fw_frame_union(b, 4, r.x, r.y, r.w, r.h);
+    dirty->x0 = b[0];
+    dirty->y0 = b[1];
+    dirty->x1 = b[2];
+    dirty->y1 = b[3];
+    return;
+#else
     if (!r.w || !r.h || r.x + r.w > FRAME_WIDTH || r.y + r.h > FRAME_HEIGHT) return;
     // Neither panel requires even coordinates, but an even RGB565 width keeps
     // all SPI DMA strips word-sized, including the final single-row strip.
@@ -23,6 +39,7 @@ void frame_union(frame_bounds_t *dirty, frame_rect_t r)
     if (empty || y0 < dirty->y0) dirty->y0 = y0;
     if (empty || x1 > dirty->x1) dirty->x1 = x1;
     if (empty || y1 > dirty->y1) dirty->y1 = y1;
+#endif
 }
 
 bool frame_copy_strip(uint16_t *dst, const uint16_t *fb, frame_bounds_t area, int y, int rows)
@@ -32,6 +49,10 @@ bool frame_copy_strip(uint16_t *dst, const uint16_t *fb, frame_bounds_t area, in
         return false;
     }
     size_t width = (size_t)(area.x1 - area.x0);
+#ifdef LARK_BLOOD_FW
+    return lark_fw_frame_copy_strip(dst, (size_t)rows * width, fb, FRAME_PIXELS,
+                                    area.x0, area.y0, area.x1, area.y1, y, rows);
+#else
     if (area.x0 == 0 && area.x1 == FRAME_WIDTH) {
         memcpy(dst, fb + (size_t)y * FRAME_WIDTH, (size_t)rows * FRAME_WIDTH * sizeof(*dst));
         return true;
@@ -40,6 +61,7 @@ bool frame_copy_strip(uint16_t *dst, const uint16_t *fb, frame_bounds_t area, in
         memcpy(dst + (size_t)row * width, fb + ((size_t)y + row) * FRAME_WIDTH + area.x0, width * sizeof(*dst));
     }
     return true;
+#endif
 }
 
 static uint16_t le16(const uint8_t *p)
@@ -65,7 +87,7 @@ static uint8_t *frame_scratch(size_t needed)
 #endif
 }
 
-#ifndef ESP_PLATFORM
+#if !defined(ESP_PLATFORM) && !defined(LARK_BLOOD_FW)
 // Host-only test double for espressif/lz4 used on device; see frame.h.
 static int lz4_block_decode(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap)
 {
@@ -113,12 +135,15 @@ static int lz4_block_decode(const uint8_t *src, size_t src_len, uint8_t *dst, si
 bool frame_lz4_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t expected)
 {
     if (!src || !dst || src_len > (size_t)INT_MAX || expected > (size_t)INT_MAX) return false;
-#ifdef ESP_PLATFORM
+#ifdef LARK_BLOOD_FW
+    return lark_fw_lz4_decompress(src, src_len, dst, expected, (uint64_t)expected);
+#elif defined(ESP_PLATFORM)
     int dec = LZ4_decompress_safe((const char *)src, (char *)dst, (int)src_len, (int)expected);
+    return dec == (int)expected;
 #else
     int dec = lz4_block_decode(src, src_len, dst, expected);
-#endif
     return dec == (int)expected;
+#endif
 }
 
 static const uint8_t *decode_lz4(const uint8_t *payload, size_t len, frame_rect_t r)
@@ -162,6 +187,11 @@ void frame_commit(uint16_t *fb, const frame_decoded_t *decoded)
 {
     if (!fb || !decoded || !decoded->pixels) return;
     frame_rect_t r = decoded->rect;
+#ifdef LARK_BLOOD_FW
+    (void)lark_fw_frame_commit(fb, FRAME_PIXELS, decoded->pixels, (size_t)r.w * (size_t)r.h * 2u,
+                               r.x, r.y, r.w, r.h);
+    return;
+#else
     size_t row_bytes = (size_t)r.w * 2;
     if (r.x == 0 && r.w == FRAME_WIDTH) {
         memcpy(fb + (size_t)r.y * FRAME_WIDTH, decoded->pixels, (size_t)r.h * row_bytes);
@@ -170,4 +200,5 @@ void frame_commit(uint16_t *fb, const frame_decoded_t *decoded)
             memcpy(fb + (r.y + row) * FRAME_WIDTH + r.x, decoded->pixels + row * row_bytes, row_bytes);
         }
     }
+#endif
 }

@@ -3,7 +3,17 @@
 #include <string.h>
 
 #include "frame.h"
+#ifdef LARK_BLOOD_FW
+#include "lark_fw_blood.h"
+#endif
 
+#ifdef LARK_BLOOD_FW
+void gfx_offline(uint16_t *fb)
+{
+    if (!fb) return;
+    lark_fw_gfx_offline(fb, FRAME_PIXELS);
+}
+#else
 static uint16_t wire_color(uint32_t rgb)
 {
     uint16_t value = ((rgb >> 8) & 0xf800) | ((rgb >> 5) & 0x07e0) | ((rgb >> 3) & 0x001f);
@@ -92,3 +102,4 @@ void gfx_offline(uint16_t *fb)
         draw_glyph(fb, tx + i * 6 * text_scale, ty, text_scale, word[i], ink);
     }
 }
+#endif

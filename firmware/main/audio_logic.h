@@ -5,6 +5,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef LARK_BLOOD_FW
+#include "lark_fw_blood.h"
+#endif
+
 // Pure recording/playback arithmetic, host-tested without the ESP-IDF codec.
 
 enum {
@@ -24,7 +28,11 @@ typedef struct {
 // A DMA read that returned promptly (< 3 ms) was a buffered stale frame.
 static inline bool audio_read_waited_for_data(int64_t elapsed_us)
 {
+#ifdef LARK_BLOOD_FW
+    return lark_fw_audio_read_waited(elapsed_us);
+#else
     return elapsed_us >= AUDIO_STALE_READ_US;
+#endif
 }
 
 static inline size_t audio_record_frame_limit(void)
@@ -54,8 +62,12 @@ static inline int16_t audio_mix_sample(int32_t sample, uint32_t played_samples, 
 // stream; audio_id == 0 matches any open stream.
 static inline bool audio_tts_id_matches(bool stream_open, uint32_t active_audio_id, uint32_t ctrl_audio_id)
 {
+#ifdef LARK_BLOOD_FW
+    return lark_fw_audio_tts_id_matches(stream_open, active_audio_id, ctrl_audio_id);
+#else
     if (!stream_open) return false;
     return ctrl_audio_id == 0 || active_audio_id == ctrl_audio_id;
+#endif
 }
 
 // Reassembles 16-bit TTS PCM across arbitrary TCP chunk boundaries and hands

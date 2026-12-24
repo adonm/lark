@@ -101,6 +101,54 @@ phase_blood() {
             "$blood_bin" build --opt 3 --lto thin lark_daemon.main -o bin/larkd &&
             "$blood_bin" build lark_cli.main -o bin/lark
     ) || return $?
+    # Also type-check, unit-test, and run all firmware C + PBT suites linked against native Blood `liblark_fw`.
+    local fw_ws="$host_tests/blood-fw-ws"
+    mkdir -p "$fw_ws/lark_ui/src" "$fw_ws/lark_fw/src" "$fw_ws/bin"
+    printf 'Workspace {\n    members: ["lark_ui", "lark_fw"]\n}\n' >"$fw_ws/workspace.blood"
+    cp -f blood/crates/lark_ui/package.blood "$fw_ws/lark_ui/package.blood"
+    cp -f blood/crates/lark_ui/src/*.blood "$fw_ws/lark_ui/src/"
+    cp -f firmware/blood_fw/package.blood "$fw_ws/lark_fw/package.blood"
+    cp -f firmware/blood_fw/src/*.blood "$fw_ws/lark_fw/src/"
+    (
+        cd "$fw_ws" &&
+            unset CC &&
+            "$blood_bin" check &&
+            "$blood_bin" test --release lark_fw/ &&
+            "$blood_bin" build lark_fw --emit staticlib \
+                --emit-header "$fw_ws/lark_fw_blood.h" \
+                -o "$fw_ws/liblark_fw_host.a"
+    ) || return $?
+    local fw_cc fw_entry fw_sources fw_bin
+    local -a fw_srcs
+    fw_cc=$(resolve_asan_cc) || return 1
+    cat >"$fw_ws/hal_stub.c" <<'EOF'
+#include <stdint.h>
+int64_t lark_esp_hal_uptime_us(void) { return 0; }
+void lark_esp_hal_log_boot(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { (void)a; (void)b; (void)c; (void)d; }
+EOF
+    local -a fw_suites=(
+        "firmware/tests/touch_gesture_test.c firmware/main/touch_gesture.c|touch_gesture"
+        "firmware/tests/proto_test.c|proto"
+        "firmware/tests/net_logic_test.c|net_logic"
+        "firmware/tests/telemetry_logic_test.c|telemetry_logic"
+        "firmware/tests/audio_logic_test.c|audio_logic"
+        "firmware/tests/debug_parse_test.c|debug_parse"
+        "firmware/tests/peripherals_logic_test.c|peripherals_logic"
+        "firmware/tests/frame_test.c firmware/main/frame.c|frame"
+        "firmware/tests/gfx_test.c firmware/main/gfx.c|gfx"
+        "firmware/tests/display_logic_test.c|display_logic"
+        "firmware/tests/pbt_test.c firmware/main/frame.c firmware/main/touch_gesture.c|pbt"
+    )
+    for fw_entry in "${fw_suites[@]}"; do
+        IFS='|' read -r fw_sources fw_bin <<<"$fw_entry"
+        read -r -a fw_srcs <<<"$fw_sources"
+        "$fw_cc" -std=c11 -Wall -Wextra -Werror -DLARK_BLOOD_FW=1 \
+            -I "$fw_ws" -I firmware/main \
+            "${fw_srcs[@]}" "$fw_ws/hal_stub.c" "$fw_ws/liblark_fw_host.a" \
+            -lpthread -ldl -lm -o "$fw_ws/bin/$fw_bin" || return $?
+        "$fw_ws/bin/$fw_bin" >/dev/null || return $?
+    done
+    printf 'PASS blood firmware staticlib verified against all 11 host C + PBT suites\n'
     printf 'PASS blood check, tests, and native builds\n'
 }
 

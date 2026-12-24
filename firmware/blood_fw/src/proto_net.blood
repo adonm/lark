@@ -1,0 +1,251 @@
+/// Pure-Blood zero-heap Wire Protocol v2 envelope framing, edge URL parser, and network
+/// reconnect/watchdog/offline-recovery policy for ESP-VoCat (`xtensa-esp32s3`).
+namespace lark_fw
+
+pub const PROTO_MAGIC: u8 = 0x4cu8 // 'L'
+pub const PROTO_MAX_PAYLOAD: u32 = 327680u32
+pub const DEFAULT_DEVICE_PORT: u16 = 8766u16
+
+pub const NET_BACKOFF_MIN_MS: i32 = 1000i32
+pub const NET_BACKOFF_MAX_MS: i32 = 30000i32
+pub const NET_BACKOFF_STEP_AT_MS: i32 = 16000i32
+pub const NET_HANDSHAKE_TIMEOUT_MS: i64 = 5000i64
+pub const NET_RX_TIMEOUT_AWAKE_MS: i64 = 35000i64
+pub const NET_RX_TIMEOUT_SLEEPING_MS: i64 = 75000i64
+pub const NET_OFFLINE_WIFI_CYCLE_MS: i64 = 120000i64
+pub const NET_OFFLINE_REBOOT_MS: i64 = 300000i64
+
+pub const NET_OFFLINE_NONE: u8 = 0u8
+pub const NET_OFFLINE_CYCLE_WIFI: u8 = 1u8
+pub const NET_OFFLINE_REBOOT: u8 = 2u8
+
+/// Packs an 8-byte Wire Protocol v2 header (`'L'`, type, seq LE16, length LE32) into `dst[0..8]`.
+@export("lark_fw_proto_pack_hdr")
+pub fn lark_fw_proto_pack_hdr(mut dst: [u8], msg_type: u8, seq: u16, length: u32) -> bool {
+    if dst.len() < 8u64 {
+        return false
+    }
+    dst[0u64] = PROTO_MAGIC
+    dst[1u64] = msg_type
+    dst[2u64] = (seq & 0x00ffu16).to_u8()
+    dst[3u64] = (seq >> 8u16).to_u8()
+    dst[4u64] = (length & 0xffu32).to_u8()
+    dst[5u64] = ((length >> 8u32) & 0xffu32).to_u8()
+    dst[6u64] = ((length >> 16u32) & 0xffu32).to_u8()
+    dst[7u64] = ((length >> 24u32) & 0xffu32).to_u8()
+    true
+}
+
+/// Validates and unpacks an 8-byte Wire Protocol v2 header from `src[0..8]` into
+/// `out_fields[0..3]` = `[type, seq, length]`.
+@export("lark_fw_proto_unpack_hdr")
+pub fn lark_fw_proto_unpack_hdr(src: [u8], mut out_fields: [u32]) -> bool {
+    if src.len() < 8u64 || out_fields.len() < 3u64 || src[0u64] != PROTO_MAGIC {
+        return false
+    }
+    let length = src[4u64].to_u32()
+        | (src[5u64].to_u32() << 8u32)
+        | (src[6u64].to_u32() << 16u32)
+        | (src[7u64].to_u32() << 24u32)
+    if length > PROTO_MAX_PAYLOAD {
+        return false
+    }
+    let seq = src[2u64].to_u32() | (src[3u64].to_u32() << 8u32)
+    out_fields[0u64] = src[1u64].to_u32()
+    out_fields[1u64] = seq
+    out_fields[2u64] = length
+    true
+}
+
+priv fn bytes_starts_with(buf: [u8], prefix: [u8]) -> bool {
+    if buf.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        if buf[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn parse_port_slice(buf: [u8], start: u64, end: u64) -> Option<u16> {
+    if end <= start { return .None }
+    let v: u32 = 0u32
+    for i in start..end {
+        let b = buf[i]
+        if b < '0' || b > '9' { return .None }
+        v = v * 10u32 + (b - '0').to_u32()
+        if v > 65535u32 { return .None }
+    }
+    if v == 0u32 { return .None }
+    .Some(v.to_u16())
+}
+
+/// Zero-heap parser for `lark://host[:port]`, `http://host[:port]` (forces 8766), bare `host[:port]`,
+/// and bracketed IPv6 `[::1]:8766`. Writes NUL-terminated host into `host_out` and port into `port_out[0]`.
+@export("lark_fw_proto_parse_edge_url")
+pub fn lark_fw_proto_parse_edge_url(
+    url: [u8],
+    mut host_out: [u8],
+    mut port_out: [u16],
+) -> bool {
+    if host_out.is_empty() || port_out.is_empty() {
+        return false
+    }
+    let n = url.len()
+    let p: u64 = 0u64
+    let custom_port = true
+    let http_pfx: [u8; 7] = ['h', 't', 't', 'p', ':', '/', '/']
+    let lark_pfx: [u8; 7] = ['l', 'a', 'r', 'k', ':', '/', '/']
+    if bytes_starts_with(url, http_pfx) {
+        p = 7u64
+        custom_port = false
+    } else if bytes_starts_with(url, lark_pfx) {
+        p = 7u64
+    } else {
+        // Reject unknown schemes containing "://"
+        if n >= 3u64 {
+            for i in 0u64..(n - 2u64) {
+                if url[i] == ':' && url[i + 1u64] == '/' && url[i + 2u64] == '/' {
+                    return false
+                }
+            }
+        }
+    }
+
+    // Authority ends at '/', '?', '#' or end of slice.
+    let auth_end = p
+    while auth_end < n && url[auth_end] != '/' && url[auth_end] != '?' && url[auth_end] != '#' {
+        if url[auth_end] == '@' {
+            return false
+        }
+        auth_end += 1u64
+    }
+    if auth_end <= p {
+        return false
+    }
+
+    let host_start = p
+    let host_end = auth_end
+    let has_port = false
+    let port_start: u64 = 0u64
+    let port_end: u64 = 0u64
+
+    if url[p] == '[' {
+        let close_opt: Option<u64> = .None
+        for i in (p + 1u64)..auth_end {
+            if url[i] == ']' {
+                close_opt = .Some(i)
+                break
+            }
+        }
+        let .Some(close_idx) = close_opt else { return false }
+        if close_idx == p + 1u64 { return false }
+        host_start = p + 1u64
+        host_end = close_idx
+        if close_idx + 1u64 < auth_end {
+            if url[close_idx + 1u64] != ':' { return false }
+            has_port = true
+            port_start = close_idx + 2u64
+            port_end = auth_end
+        }
+    } else {
+        let colon_opt: Option<u64> = .None
+        for i in p..auth_end {
+            if url[i] == ':' {
+                colon_opt = .Some(i)
+                break
+            }
+        }
+        if colon_opt is .Some(ci) {
+            // Reject multiple colons without brackets (ambiguous IPv6)
+            for j in (ci + 1u64)..auth_end {
+                if url[j] == ':' { return false }
+            }
+            host_end = ci
+            has_port = true
+            port_start = ci + 1u64
+            port_end = auth_end
+        }
+    }
+
+    let port: u16 = DEFAULT_DEVICE_PORT
+    if has_port {
+        let .Some(parsed) = parse_port_slice(url, port_start, port_end) else { return false }
+        if custom_port {
+            port = parsed
+        }
+    }
+    let host_len = host_end - host_start
+    if host_len == 0u64 || host_len >= host_out.len() {
+        return false
+    }
+    for i in 0u64..host_len {
+        host_out[i] = url[host_start + i]
+    }
+    host_out[host_len] = 0u8
+    port_out[0u64] = port
+    true
+}
+
+/// Computes the next bounded exponential reconnect backoff delay in milliseconds.
+@export("lark_fw_net_backoff_next")
+pub fn lark_fw_net_backoff_next(current_ms: i32) -> i32 {
+    let cur = if current_ms < NET_BACKOFF_MIN_MS { NET_BACKOFF_MIN_MS } else { current_ms }
+    if cur >= NET_BACKOFF_MAX_MS || cur > NET_BACKOFF_STEP_AT_MS {
+        return NET_BACKOFF_MAX_MS
+    }
+    let next = cur * 2i32
+    if next > NET_BACKOFF_MAX_MS { NET_BACKOFF_MAX_MS } else { next }
+}
+
+/// Returns the client-side RX liveness deadline in milliseconds.
+@export("lark_fw_net_rx_timeout_ms")
+pub fn lark_fw_net_rx_timeout_ms(welcomed: bool, sleeping: bool) -> i64 {
+    if !welcomed { return NET_HANDSHAKE_TIMEOUT_MS }
+    if sleeping { NET_RX_TIMEOUT_SLEEPING_MS } else { NET_RX_TIMEOUT_AWAKE_MS }
+}
+
+/// Returns `true` when elapsed time since `last_rx_us` exceeds the active RX watchdog deadline.
+@export("lark_fw_net_rx_timed_out")
+pub fn lark_fw_net_rx_timed_out(now_us: i64, last_rx_us: i64, welcomed: bool, sleeping: bool) -> bool {
+    (now_us - last_rx_us) > lark_fw_net_rx_timeout_ms(welcomed, sleeping) * 1000i64
+}
+
+/// Self-heal offline recovery policy: cycle Wi-Fi at 2 min, clean reboot at 5 min.
+@export("lark_fw_net_offline_check")
+pub fn lark_fw_net_offline_check(now_us: i64, offline_since_us: i64, wifi_cycled: bool) -> u8 {
+    if offline_since_us <= 0i64 || now_us <= offline_since_us {
+        return NET_OFFLINE_NONE
+    }
+    let elapsed_ms = (now_us - offline_since_us) / 1000i64
+    if elapsed_ms >= NET_OFFLINE_REBOOT_MS {
+        return NET_OFFLINE_REBOOT
+    }
+    if !wifi_cycled && elapsed_ms >= NET_OFFLINE_WIFI_CYCLE_MS {
+        return NET_OFFLINE_CYCLE_WIFI
+    }
+    NET_OFFLINE_NONE
+}
+
+/// Pending TTS ack submission: newest stream replaces unsent ack, but an abort never overwrites
+/// a completed ack for the same `(session, audio_id)`.
+/// `ack[0..4]` = `[pending(0/1), aborted(0/1), session, audio_id]`.
+@export("lark_fw_net_ack_submit")
+pub fn lark_fw_net_ack_submit(mut ack: [u32], session: u32, audio_id: u32, aborted: bool) {
+    if ack.len() < 4u64 || session == 0u32 || audio_id == 0u32 { return }
+    if ack[0u64] != 0u32 && ack[2u64] == session && ack[3u64] == audio_id && ack[1u64] == 0u32 {
+        return
+    }
+    ack[0u64] = 1u32
+    ack[1u64] = if aborted { 1u32 } else { 0u32 }
+    ack[2u64] = session
+    ack[3u64] = audio_id
+}
+
+/// Clears `ack` if it still matches the exact `(session, audio_id, aborted)` tuple that was sent.
+@export("lark_fw_net_ack_sent")
+pub fn lark_fw_net_ack_sent(mut ack: [u32], session: u32, audio_id: u32, aborted: bool) {
+    if ack.len() < 4u64 || ack[0u64] == 0u32 { return }
+    let ab_u: u32 = if aborted { 1u32 } else { 0u32 }
+    if ack[2u64] == session && ack[3u64] == audio_id && ack[1u64] == ab_u {
+        ack[0u64] = 0u32
+    }
+}

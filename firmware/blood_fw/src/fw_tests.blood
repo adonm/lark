@@ -1,0 +1,219 @@
+/// Comprehensive unit tests for all pure-Blood ESP-VoCat firmware modules.
+namespace lark_fw
+
+test "lark_fw: frame union, strip copy, commit, LZ4 decompress, offline gfx, touch & display policy" {
+    // 1. Word-aligned dirty bounds union
+    let bounds: Vec<i32> = [0i32, 0i32, 0i32, 0i32]
+    lark_fw_frame_union(mut bounds.items.slice_mut(0u64, 4u64), 3u16, 10u16, 5u16, 7u16)
+    assert bounds[0u64] == 2i32 && bounds[1u64] == 10i32 && bounds[2u64] == 8i32 && bounds[3u64] == 17i32
+    // Out-of-bounds rect ignored
+    lark_fw_frame_union(mut bounds.items.slice_mut(0u64, 4u64), 358u16, 0u16, 10u16, 5u16)
+    assert bounds[2u64] == 8i32
+
+    // 2. LZ4 block decompression (literals + overlapping RLE match)
+    // Token 0x20 => 2 literals ('A','B'), followed by offset 1, match_len = 0+4 = 4 => "ABBBBB" (6 bytes)
+    // Wait: final sequence must end after literals! So:
+    // Seq 1: token 0x20 (2 lits, match_len 4), lits 'A','B', offset 0x0001 -> "ABBBBB"
+    // Seq 2: token 0x10 (1 lit, end), lit 'C' -> "ABBBBBC" (7 bytes)
+    let lz4_src: [u8; 7] = [0x20u8, 'A', 'B', 0x01u8, 0x00u8, 0x10u8, 'C']
+    let lz4_dst: Vec<u8> = Vec.filled(8u64, 0u8)
+    assert lark_fw_lz4_decompress(lz4_src, mut lz4_dst.items.slice_mut(0u64, 8u64), 7u64)
+    assert lz4_dst[0u64] == 'A' && lz4_dst[1u64] == 'B' && lz4_dst[5u64] == 'B' && lz4_dst[6u64] == 'C'
+    // Wrong expected length fails cleanly
+    assert !lark_fw_lz4_decompress(lz4_src, mut lz4_dst.items.slice_mut(0u64, 8u64), 6u64)
+    // Truncated stream fails cleanly
+    let bad_lz4: [u8; 4] = [0x20u8, 'A', 'B', 0x01u8]
+    assert !lark_fw_lz4_decompress(bad_lz4, mut lz4_dst.items.slice_mut(0u64, 8u64), 6u64)
+
+    // 3. Frame commit + strip copy
+    let fb: Vec<u16> = Vec.filled(FRAME_PIXELS, 0u16)
+    let px: [u8; 8] = [0x34u8, 0x12u8, 0x78u8, 0x56u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    assert lark_fw_frame_commit(mut fb.items.slice_mut(0u64, FRAME_PIXELS), px, 4u16, 2u16, 2u16, 2u16)
+    assert fb[2u64 * FRAME_WIDTH + 4u64] == 0x1234u16
+    assert fb[3u64 * FRAME_WIDTH + 5u64] == 0x0403u16
+    let strip: Vec<u16> = Vec.filled(4u64, 0u16)
+    assert lark_fw_frame_copy_strip(mut strip.items.slice_mut(0u64, 4u64), fb.view_of(), 4i32, 2i32, 6i32, 4i32, 2i32, 2i32)
+    assert strip[0u64] == 0x1234u16 && strip[3u64] == 0x0403u16
+
+    // 4. Offline screen renders non-zero pixels cleanly
+    lark_fw_gfx_offline(mut fb.items.slice_mut(0u64, FRAME_PIXELS))
+    assert fb[0u64] != 0u16 && fb[180u64 * FRAME_WIDTH + 180u64] != 0u16
+
+    // 5. Touch gesture state machine: press, single missed poll debounce, release -> tap, drag -> no tap
+    let tg: Vec<u16> = [0u16, 0u16, 0u16, 0u16, 0u16]
+    let ev: Vec<u16> = [0u16, 0u16, 0u16]
+    lark_fw_touch_update(mut tg.items.slice_mut(0u64, 5u64), true, 100u16, 120u16, mut ev.items.slice_mut(0u64, 3u64))
+    assert ev[0u64] == TOUCH_PRESS.to_u16() && ev[1u64] == 100u16 && ev[2u64] == 120u16
+    // Single missing poll ignored
+    lark_fw_touch_update(mut tg.items.slice_mut(0u64, 5u64), false, 0u16, 0u16, mut ev.items.slice_mut(0u64, 3u64))
+    assert ev[0u64] == TOUCH_NONE.to_u16()
+    // Second release poll emits TAP at origin
+    lark_fw_touch_update(mut tg.items.slice_mut(0u64, 5u64), false, 0u16, 0u16, mut ev.items.slice_mut(0u64, 3u64))
+    assert ev[0u64] == TOUCH_TAP.to_u16() && ev[1u64] == 100u16 && ev[2u64] == 120u16
+
+    // Drag >= 10px suppresses TAP
+    lark_fw_touch_update(mut tg.items.slice_mut(0u64, 5u64), true, 50u16, 50u16, mut ev.items.slice_mut(0u64, 3u64))
+    assert ev[0u64] == TOUCH_PRESS.to_u16()
+    lark_fw_touch_update(mut tg.items.slice_mut(0u64, 5u64), true, 56u16, 55u16, mut ev.items.slice_mut(0u64, 3u64))
+    lark_fw_touch_update(mut tg.items.slice_mut(0u64, 5u64), false, 0u16, 0u16, mut ev.items.slice_mut(0u64, 3u64))
+    lark_fw_touch_update(mut tg.items.slice_mut(0u64, 5u64), false, 0u16, 0u16, mut ev.items.slice_mut(0u64, 3u64))
+    assert ev[0u64] == TOUCH_NONE.to_u16()
+
+    // 6. Display strip & sleep policy
+    assert lark_fw_display_strip_rows(10i32, 30i32, 20i32, 24i32) == 10i32
+    assert lark_fw_display_level_is_sleeping(12i32)
+    assert !lark_fw_display_level_is_sleeping(85i32)
+    assert !lark_fw_display_idle_dimmed(false, true, false, 200_000u32, 0u32, 120_000u32)
+    assert lark_fw_display_idle_dimmed(true, true, false, 200_000u32, 0u32, 120_000u32)
+}
+
+test "lark_fw: audio tone synthesis, fade-in/out & chime mixing, and TTS filters" {
+    assert lark_fw_audio_tone_length(AUDIO_TONE_START) == 640u32
+    assert lark_fw_audio_tone_length(AUDIO_TONE_HAPPY) == 1600u32
+    let tone_buf: Vec<i16> = Vec.filled(160u64, 0i16)
+    lark_fw_audio_tone_render(AUDIO_TONE_START, 0u32, mut tone_buf.items.slice_mut(0u64, 160u64))
+    assert tone_buf[0u64] == 0i16
+    let peak: i32 = 0i32
+    for i in 0u64..160u64 {
+        let s = tone_buf[i].to_i32()
+        let a = if s < 0i32 { 0i32 - s } else { s }
+        if a > peak { peak = a }
+    }
+    assert peak > 3000i32 && peak <= 4800i32
+
+    // Mix chunk with fade-in + happy chime overlay
+    let pcm_in: Vec<i16> = Vec.filled(80u64, 10000i16)
+    let pcm_out: Vec<i16> = Vec.filled(80u64, 0i16)
+    let st: Vec<u32> = [0u32, 1600u32]
+    let last = lark_fw_audio_mix_chunk(pcm_in.view_of(), mut pcm_out.items.slice_mut(0u64, 80u64), mut st.items.slice_mut(0u64, 2u64), 1600u32)
+    assert pcm_out[0u64] == 0i16
+    assert pcm_out[40u64] == 5000i16
+    assert last == pcm_out[79u64] && st[0u64] == 80u32
+
+    // Fade-out ramp
+    let fade_buf: Vec<i16> = Vec.filled(160u64, 99i16)
+    lark_fw_audio_fade_out_frame(8000i16, mut fade_buf.items.slice_mut(0u64, 160u64))
+    assert fade_buf[0u64] == 7900i16 && fade_buf[79u64] == 0i16 && fade_buf[100u64] == 0i16
+
+    assert lark_fw_audio_read_waited(3000i64) && !lark_fw_audio_read_waited(2999i64)
+    assert lark_fw_audio_tts_id_matches(true, 42u32, 0u32)
+    assert lark_fw_audio_tts_id_matches(true, 42u32, 42u32)
+    assert !lark_fw_audio_tts_id_matches(true, 42u32, 43u32)
+    assert !lark_fw_audio_tts_id_matches(false, 42u32, 0u32)
+}
+
+test "lark_fw: wire protocol v2 framing, edge URL parser, and net watchdog/backoff policy" {
+    let hdr: Vec<u8> = Vec.filled(8u64, 0u8)
+    assert lark_fw_proto_pack_hdr(mut hdr.items.slice_mut(0u64, 8u64), 0x90u8, 0x1234u16, 1024u32)
+    let fields: Vec<u32> = [0u32, 0u32, 0u32]
+    assert lark_fw_proto_unpack_hdr(hdr.view_of(), mut fields.items.slice_mut(0u64, 3u64))
+    assert fields[0u64] == 0x90u32 && fields[1u64] == 0x1234u32 && fields[2u64] == 1024u32
+
+    // Bad magic rejected
+    hdr[0u64] = 0x00u8
+    assert !lark_fw_proto_unpack_hdr(hdr.view_of(), mut fields.items.slice_mut(0u64, 3u64))
+
+    // Edge URL parsing: lark:// with custom port, http:// ignores port, bracketed IPv6
+    let host: Vec<u8> = Vec.filled(64u64, 0u8)
+    let port: Vec<u16> = [0u16]
+    let u1 = std.bytes.of_str("lark://192.168.8.10:9001/ws")
+    assert lark_fw_proto_parse_edge_url(u1.view_of(), mut host.items.slice_mut(0u64, 64u64), mut port.items.slice_mut(0u64, 1u64))
+    assert port[0u64] == 9001u16 && host[0u64] == '1' && host[12u64] == 0u8
+
+    let u2 = std.bytes.of_str("http://lark.local:8765")
+    assert lark_fw_proto_parse_edge_url(u2.view_of(), mut host.items.slice_mut(0u64, 64u64), mut port.items.slice_mut(0u64, 1u64))
+    assert port[0u64] == DEFAULT_DEVICE_PORT
+
+    let u3 = std.bytes.of_str("lark://[::1]:7777")
+    assert lark_fw_proto_parse_edge_url(u3.view_of(), mut host.items.slice_mut(0u64, 64u64), mut port.items.slice_mut(0u64, 1u64))
+    assert port[0u64] == 7777u16 && host[0u64] == ':' && host[3u64] == 0u8
+
+    let bad_u = std.bytes.of_str("https://lark.local")
+    assert !lark_fw_proto_parse_edge_url(bad_u.view_of(), mut host.items.slice_mut(0u64, 64u64), mut port.items.slice_mut(0u64, 1u64))
+
+    // Backoff & watchdogs
+    assert lark_fw_net_backoff_next(1000i32) == 2000i32
+    assert lark_fw_net_backoff_next(16000i32) == 30000i32
+    assert lark_fw_net_backoff_next(30000i32) == 30000i32
+    assert lark_fw_net_rx_timeout_ms(false, false) == 5000i64
+    assert lark_fw_net_rx_timeout_ms(true, false) == 35000i64
+    assert lark_fw_net_rx_timeout_ms(true, true) == 75000i64
+    assert lark_fw_net_offline_check(130_000_000i64, 10_000_000i64, false) == NET_OFFLINE_CYCLE_WIFI
+    assert lark_fw_net_offline_check(310_000_000i64, 10_000_000i64, true) == NET_OFFLINE_REBOOT
+}
+
+test "lark_fw: peripherals IMU/sensors/LED, telemetry, low-battery, and debug JSON parsers" {
+    // IMU shake + flip
+    let imu: Vec<u32> = Vec.filled(6u64, 0u32)
+    let ev: Vec<u8> = [0u8, 0u8, 0u8]
+    assert lark_fw_peripherals_imu_update(mut imu.items.slice_mut(0u64, 6u64), 2.5f32, 0.0f32, 0.0f32, 1000u32, mut ev.items.slice_mut(0u64, 3u64))
+    assert ev[0u64] == INPUT_IMU_SHAKE && ev[2u64] > 0u8
+    // Cooldown suppresses immediate second shake
+    assert !lark_fw_peripherals_imu_update(mut imu.items.slice_mut(0u64, 6u64), 2.5f32, 0.0f32, 0.0f32, 1500u32, mut ev.items.slice_mut(0u64, 3u64))
+
+    // Pack sensors
+    let sb: Vec<u8> = Vec.filled(8u64, 0u8)
+    assert lark_fw_peripherals_pack_sensors(true, 23.45f32, 55.2f32, 4120u16, true, false, mut sb.items.slice_mut(0u64, 8u64))
+    assert (sb[6u64] & SENSOR_ENV_VALID) != 0u8 && (sb[6u64] & SENSOR_MUTED) != 0u8
+
+    // LED normalize
+    let led_out: Vec<u16> = [0u16, 0u16]
+    lark_fw_peripherals_led_normalize(LED_BLINK_FAST, 0u16, mut led_out.items.slice_mut(0u64, 2u64))
+    assert led_out[0u64] == LED_BLINK_FAST.to_u16() && led_out[1u64] == LED_DEFAULT_FAST_MS
+
+    // Telemetry + low battery
+    assert lark_fw_telemetry_cpu_pct(1000u64, 250u64) == 75u32
+    assert lark_fw_telemetry_status_interval_ms(true) == 15000i32
+    let strikes: Vec<u32> = [0u32]
+    assert !lark_fw_power_low_battery_update(mut strikes.items.slice_mut(0u64, 1u64), 1i32, 3300u32, false)
+    assert lark_fw_power_low_battery_update(mut strikes.items.slice_mut(0u64, 1u64), 1i32, 3300u32, false)
+
+    // Debug JSON parsers
+    let xy: Vec<u16> = [0u16, 0u16]
+    let t_ok = std.bytes.of_str(" { \"y\" : 180 , \"x\" : 42 } ")
+    assert lark_fw_debug_parse_tap(t_ok.view_of(), 360u16, 360u16, mut xy.items.slice_mut(0u64, 2u64))
+    assert xy[0u64] == 42u16 && xy[1u64] == 180u16
+    let t_bad = std.bytes.of_str("{\"x\":400,\"y\":10}")
+    assert !lark_fw_debug_parse_tap(t_bad.view_of(), 360u16, 360u16, mut xy.items.slice_mut(0u64, 2u64))
+
+    let lvl: Vec<i32> = [0i32]
+    let l_ok = std.bytes.of_str("{\"level\": 78}")
+    assert lark_fw_debug_parse_level(l_ok.view_of(), mut lvl.items.slice_mut(0u64, 1u64))
+    assert lvl[0u64] == 78i32
+    let l_bad = std.bytes.of_str("{\"level\": 101}")
+    assert !lark_fw_debug_parse_level(l_bad.view_of(), mut lvl.items.slice_mut(0u64, 1u64))
+    assert lark_fw_debug_mic_len_valid(320u64, 1024u64) && !lark_fw_debug_mic_len_valid(321u64, 1024u64)
+
+    // Display dirty-rev state machine
+    let ds: Vec<i32> = Vec.filled(8u64, 0i32)
+    let plan: Vec<i32> = Vec.filled(7u64, 0i32)
+    let shown: Vec<u16> = [0u16]
+    lark_fw_display_state_set_link(mut ds.items.slice_mut(0u64, 8u64), true)
+    assert ds[7u64] == 1i32 && ds[6u64] == 1i32
+    assert lark_fw_display_state_note_frame(mut ds.items.slice_mut(0u64, 8u64), 1u32, 77u16)
+    lark_fw_display_state_take_blit(mut ds.items.slice_mut(0u64, 8u64), mut plan.items.slice_mut(0u64, 7u64))
+    assert lark_fw_display_state_finish_blit(mut ds.items.slice_mut(0u64, 8u64), plan.view_of(), mut shown.items.slice_mut(0u64, 1u64))
+    assert shown[0u64] == 77u16
+
+    // Net ack state machine (completed ack not overwritten by abort)
+    let ack: Vec<u32> = [0u32, 0u32, 0u32, 0u32]
+    lark_fw_net_ack_submit(mut ack.items.slice_mut(0u64, 4u64), 1u32, 9u32, false)
+    lark_fw_net_ack_submit(mut ack.items.slice_mut(0u64, 4u64), 1u32, 9u32, true)
+    assert ack[0u64] == 1u32 && ack[1u64] == 0u32
+    lark_fw_net_ack_sent(mut ack.items.slice_mut(0u64, 4u64), 1u32, 9u32, false)
+    assert ack[0u64] == 0u32
+
+    // Telemetry gap accumulator & debug_mic generational state
+    let gap: Vec<i64> = [0i64, 0i64]
+    lark_fw_telemetry_gap_update(mut gap.items.slice_mut(0u64, 2u64), 1_000_000i64, true)
+    lark_fw_telemetry_gap_update(mut gap.items.slice_mut(0u64, 2u64), 1_025_000i64, false)
+    assert gap[0u64] == 0i64 && gap[1u64] == 25i64
+
+    let dm: Vec<u64> = [0u64, 0u64, 0u64]
+    let g1 = lark_fw_debug_mic_invalidate(mut dm.items.slice_mut(0u64, 3u64))
+    assert g1 == 1u32
+    assert lark_fw_debug_mic_load_ok(mut dm.items.slice_mut(0u64, 3u64), g1, 0u64, 320u64, 320u64, 1024u64, true)
+    assert dm[0u64] == 320u64
+    lark_fw_debug_mic_abort(mut dm.items.slice_mut(0u64, 3u64), g1)
+    assert dm[0u64] == 0u64 && dm[2u64] == 2u64
+}

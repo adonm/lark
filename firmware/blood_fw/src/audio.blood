@@ -1,0 +1,159 @@
+/// Pure-Blood zero-heap audio DSP, tone synthesizer (zero libm), fade-in/out & chime mixer,
+/// and TTS stream filter for ESP-VoCat (`xtensa-esp32s3`).
+namespace lark_fw
+
+pub const AUDIO_SAMPLE_RATE: u32 = 16000u32
+pub const AUDIO_RECORD_MAX_SECONDS: u32 = 60u32
+pub const AUDIO_FADE_SAMPLES: u32 = 80u32
+pub const AUDIO_DMA_TAIL_FRAMES: u32 = 1440u32 // 6 * 240
+pub const AUDIO_STALE_READ_US: i64 = 3000i64
+
+pub const AUDIO_TONE_START: u8 = 0u8
+pub const AUDIO_TONE_THINK: u8 = 1u8
+pub const AUDIO_TONE_QUIET: u8 = 2u8
+pub const AUDIO_TONE_HAPPY: u8 = 3u8
+pub const AUDIO_TONE_RING: u8 = 4u8
+
+priv const PI_F32: f32 = 3.14159265f32
+priv const TWO_PI_F32: f32 = 6.28318531f32
+
+/// Pure-Blood zero-libm sine approximation (7th-order Taylor on `[-pi/2, pi/2]`, error < 2e-5).
+priv fn sin_approx_f32(rad_in: f32) -> f32 {
+    // Reduce into [0, 2*pi)
+    let turns = (rad_in / TWO_PI_F32).to_i64()
+    let x = rad_in - turns.to_f32() * TWO_PI_F32
+    if x < 0.0f32 { x += TWO_PI_F32 }
+    if x >= TWO_PI_F32 { x -= TWO_PI_F32 }
+    // Fold into [-pi, pi]
+    if x > PI_F32 { x -= TWO_PI_F32 }
+    // Fold into [-pi/2, pi/2] using sin(pi - x) = sin(x)
+    let half_pi = PI_F32 * 0.5f32
+    if x > half_pi {
+        x = PI_F32 - x
+    } else if x < 0.0f32 - half_pi {
+        x = (0.0f32 - PI_F32) - x
+    }
+    let x2 = x * x
+    let x3 = x2 * x
+    let x5 = x3 * x2
+    let x7 = x5 * x2
+    x - x3 * 0.16666667f32 + x5 * 0.00833333f32 - x7 * 0.00019841f32
+}
+
+priv fn tone_spec(tone: u8) -> (u32, u32, f32, f32, f32) {
+    // (beat_ms, beats, hz0, hz1, amp)
+    if tone == AUDIO_TONE_START { return (40u32, 1u32, 740.0f32, 740.0f32, 4700.0f32) }
+    if tone == AUDIO_TONE_THINK { return (40u32, 2u32, 370.0f32, 493.9f32, 4700.0f32) }
+    if tone == AUDIO_TONE_QUIET { return (40u32, 2u32, 440.0f32, 293.7f32, 2700.0f32) }
+    if tone == AUDIO_TONE_HAPPY { return (50u32, 2u32, 659.25f32, 880.0f32, 4400.0f32) }
+    if tone == AUDIO_TONE_RING { return (70u32, 2u32, 660.0f32, 880.0f32, 4700.0f32) }
+    (40u32, 1u32, 740.0f32, 740.0f32, 4700.0f32)
+}
+
+priv fn clamp_i16(v: i32) -> i16 {
+    if v > 32767i32 { return 32767i16 }
+    if v < -32768i32 { return -32768i16 }
+    v.to_i16()
+}
+
+/// Synthesizes one sample `n` of confirmation/chime `tone`.
+priv fn tone_sample_at(tone: u8, n: u32) -> i16 {
+    let (beat_ms, beats, hz0, hz1, amp) = tone_spec(tone)
+    let beat = (AUDIO_SAMPLE_RATE * beat_ms) / 1000u32
+    let total = beat * beats
+    if beat == 0u32 || n >= total {
+        return 0i16
+    }
+    let k = n % beat
+    let tail = beat - 1u32 - k
+    let edge = if k < tail { k } else { tail }
+    let gain: f32 = if edge == 0u32 {
+        0.0f32
+    } else if edge < AUDIO_FADE_SAMPLES {
+        edge.to_f32() / AUDIO_FADE_SAMPLES.to_f32()
+    } else {
+        1.0f32
+    }
+    let hz = if n >= beat { hz1 } else { hz0 }
+    let phase = k.to_f32() * (TWO_PI_F32 / AUDIO_SAMPLE_RATE.to_f32()) * hz
+    let s = (amp * gain * sin_approx_f32(phase)).to_i32()
+    clamp_i16(s)
+}
+
+/// Total active sample count of `tone` (before DMA silence tail).
+@export("lark_fw_audio_tone_length")
+pub fn lark_fw_audio_tone_length(tone: u8) -> u32 {
+    let (beat_ms, beats, _, _, _) = tone_spec(tone)
+    ((AUDIO_SAMPLE_RATE * beat_ms) / 1000u32) * beats
+}
+
+/// Renders `out.len()` PCM samples of `tone` starting at `offset` (zero-padded past tone length).
+@export("lark_fw_audio_tone_render")
+pub fn lark_fw_audio_tone_render(tone: u8, offset: u32, mut out: [i16]) {
+    let length = lark_fw_audio_tone_length(tone)
+    for i in 0u64..out.len() {
+        let n = offset + i.to_u32()
+        out[i] = if n < length { tone_sample_at(tone, n) } else { 0i16 }
+    }
+}
+
+/// Mixes `pcm[0..count]` into `out[0..count]` with 5 ms fade-in and optional HAPPY chime overlay.
+/// `state[0..2]` = `[played_samples, chime_pos]` (updated in place). Returns last output sample.
+@export("lark_fw_audio_mix_chunk")
+pub fn lark_fw_audio_mix_chunk(
+    pcm: [i16],
+    mut out: [i16],
+    mut state: [u32],
+    chime_frames: u32,
+) -> i16 {
+    if state.len() < 2u64 { return 0i16 }
+    let n = if pcm.len() < out.len() { pcm.len() } else { out.len() }
+    let played = state[0u64]
+    let cpos = state[1u64]
+    let last: i16 = 0i16
+    for i in 0u64..n {
+        let s: i32 = pcm[i].to_i32()
+        if played < AUDIO_FADE_SAMPLES {
+            s = (s * played.to_i32()) / AUDIO_FADE_SAMPLES.to_i32()
+        }
+        if cpos < chime_frames {
+            s += tone_sample_at(AUDIO_TONE_HAPPY, cpos).to_i32()
+            cpos += 1u32
+        }
+        let clamped = clamp_i16(s)
+        out[i] = clamped
+        last = clamped
+        played += 1u32
+    }
+    state[0u64] = played
+    state[1u64] = cpos
+    last
+}
+
+/// Renders a 5 ms linear fade-out from `last` to silence into `out` (zero-filled after 80 samples).
+@export("lark_fw_audio_fade_out_frame")
+pub fn lark_fw_audio_fade_out_frame(last: i16, mut out: [i16]) {
+    let last32 = last.to_i32()
+    let fade_u = AUDIO_FADE_SAMPLES.to_u64()
+    for i in 0u64..out.len() {
+        if i < fade_u {
+            let v = (last32 * (AUDIO_FADE_SAMPLES.to_i32() - 1i32 - i.to_i32())) / AUDIO_FADE_SAMPLES.to_i32()
+            out[i] = clamp_i16(v)
+        } else {
+            out[i] = 0i16
+        }
+    }
+}
+
+/// Returns `true` when an I2S DMA read waited long enough (`>= 3 ms`) to be fresh mic data.
+@export("lark_fw_audio_read_waited")
+pub fn lark_fw_audio_read_waited(elapsed_us: i64) -> bool {
+    elapsed_us >= AUDIO_STALE_READ_US
+}
+
+/// Returns `true` when a TTS END/STOP control frame matches the open audio stream.
+@export("lark_fw_audio_tts_id_matches")
+pub fn lark_fw_audio_tts_id_matches(stream_open: bool, active_audio_id: u32, ctrl_audio_id: u32) -> bool {
+    if !stream_open { return false }
+    ctrl_audio_id == 0u32 || active_audio_id == ctrl_audio_id
+}

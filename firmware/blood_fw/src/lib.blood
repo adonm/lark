@@ -6,7 +6,7 @@
 namespace lark_fw
 
 pub const FW_VERSION_MAJOR: u32 = 0u32
-pub const FW_VERSION_MINOR: u32 = 33u32
+pub const FW_VERSION_MINOR: u32 = 34u32
 pub const FW_VERSION_PATCH: u32 = 0u32
 
 pub const FRAME_WIDTH: u64 = 360u64
@@ -416,7 +416,7 @@ pub fn lark_fw_ui_hit_test(
 // ---- Native host unit tests (verified before Xtensa cross-compile) ----------
 
 test "lark_fw: ticker scroll, RGB565 compositor, perceptual VU DSP, and VU bar rendering" {
-    assert lark_fw_blood_version() == 0x0000_2100u32
+    assert lark_fw_blood_version() == 0x0000_2200u32
     assert lark_fw_anim_ticker_scroll_px(100u64, 1000u16, 240u16, 200u16, 200u16, 48u16) == 0u16
     assert lark_fw_anim_ticker_scroll_px(1200u64, 1000u16, 240u16, 200u16, 200u16, 48u16) == 200u16
     assert lark_fw_anim_ticker_scroll_px(1200u64, 200u16, 240u16, 200u16, 200u16, 48u16) == 0u16

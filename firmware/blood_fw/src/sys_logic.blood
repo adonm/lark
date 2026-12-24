@@ -1,0 +1,417 @@
+/// Pure-Blood zero-heap peripheral IMU/sensor/LED logic, telemetry/battery policy,
+/// and strict `/debug/*` JSON parsers for ESP-VoCat (`xtensa-esp32s3`).
+namespace lark_fw
+
+pub const IMU_SHAKE_COOLDOWN_MS: u32 = 1200u32
+pub const IMU_FLIP_DEBOUNCE: u32 = 4u32
+
+pub const LED_OFF: u8 = 0u8
+pub const LED_ON: u8 = 1u8
+pub const LED_BLINK_SLOW: u8 = 2u8
+pub const LED_BLINK_FAST: u8 = 3u8
+pub const LED_PULSE: u8 = 4u8
+pub const LED_PERIOD_MIN_MS: u16 = 100u16
+pub const LED_PERIOD_MAX_MS: u16 = 10000u16
+pub const LED_DEFAULT_SLOW_MS: u16 = 1000u16
+pub const LED_DEFAULT_FAST_MS: u16 = 500u16
+pub const LED_DEFAULT_PULSE_MS: u16 = 1200u16
+
+pub const INPUT_IMU_SHAKE: u8 = 3u8
+pub const INPUT_IMU_FLIP: u8 = 4u8
+
+pub const SENSOR_TEMP_ABSENT: i16 = -32768i16
+pub const SENSOR_HUMIDITY_ABSENT: u16 = 0xffffu16
+pub const SENSOR_MUTED: u8 = 1u8
+pub const SENSOR_ENV_VALID: u8 = 2u8
+pub const SENSOR_IMU_VALID: u8 = 4u8
+
+pub const TELEMETRY_STATUS_AWAKE_MS: i32 = 5000i32
+pub const TELEMETRY_STATUS_SLEEPING_MS: i32 = 15000i32
+pub const POWER_LOW_MV_THRESHOLD: u32 = 3350u32
+pub const POWER_LOW_PCT_THRESHOLD: i32 = 2i32
+pub const POWER_LOW_PCT_MV_CEILING: u32 = 3400u32
+pub const POWER_LOW_STRIKES_REQUIRED: u32 = 2u32
+
+priv fn f32_is_finite(x: f32) -> bool {
+    (x == x) && ((x - x) == 0.0f32)
+}
+
+priv fn f32_abs(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 - x } else { x }
+}
+
+priv fn f32_sqrt_newton(x: f32) -> f32 {
+    if !(x > 0.0f32) || !f32_is_finite(x) {
+        return 0.0f32
+    }
+    let g: f32 = if x > 1.0f32 { x * 0.5f32 } else { 1.0f32 }
+    for _i in 0u64..12u64 {
+        g = 0.5f32 * (g + x / g)
+    }
+    g
+}
+
+/// IMU shake + face-down orientation state machine (zero libm, zero heap).
+/// `state[0..6]` = `[shake_seen, last_shake_ms, flip_settled, face_down, cand_face_down, cand_count]`.
+/// When returning `true`, writes `[kind, id, value]` into `out_ev[0..3]`.
+@export("lark_fw_peripherals_imu_update")
+pub fn lark_fw_peripherals_imu_update(
+    mut state: [u32],
+    ax_g: f32,
+    ay_g: f32,
+    az_g: f32,
+    now_ms: u32,
+    mut out_ev: [u8],
+) -> bool {
+    if state.len() < 6u64 || out_ev.len() < 3u64 {
+        return false
+    }
+    if !f32_is_finite(ax_g) || !f32_is_finite(ay_g) || !f32_is_finite(az_g) {
+        return false
+    }
+    let shake_thresh_g: f32 = 1.15f32
+    let flip_z_thresh_g: f32 = 0.75f32
+    let sq = ax_g * ax_g + ay_g * ay_g + az_g * az_g
+    let dev = if f32_is_finite(sq) { f32_abs(f32_sqrt_newton(sq) - 1.0f32) } else { 100.0f32 }
+
+    if dev > shake_thresh_g {
+        state[5u64] = 0u32
+        let elapsed = now_ms.wrapping_sub(state[1u64])
+        if state[0u64] == 0u32 || elapsed >= IMU_SHAKE_COOLDOWN_MS {
+            state[0u64] = 1u32
+            state[1u64] = now_ms
+            let intensity: u8 = if dev < shake_thresh_g + 3.0f32 {
+                let scaled = 1.0f32 + ((dev - shake_thresh_g) * (254.0f32 / 3.0f32))
+                let iv = (scaled + 0.5f32).to_i32()
+                if iv < 1i32 { 1u8 } else if iv > 255i32 { 255u8 } else { iv.to_u8() }
+            } else {
+                255u8
+            }
+            out_ev[0u64] = INPUT_IMU_SHAKE
+            out_ev[1u64] = 0u8
+            out_ev[2u64] = intensity
+            return true
+        }
+        return false
+    }
+
+    let dir: u32 = if az_g < 0.0f32 - flip_z_thresh_g {
+        1u32
+    } else if az_g > flip_z_thresh_g {
+        0u32
+    } else {
+        state[5u64] = 0u32
+        return false
+    }
+
+    if state[5u64] == 0u32 || state[4u64] != dir {
+        state[4u64] = dir
+        state[5u64] = 1u32
+    } else if state[5u64] < IMU_FLIP_DEBOUNCE {
+        state[5u64] += 1u32
+    }
+
+    if state[5u64] >= IMU_FLIP_DEBOUNCE {
+        if state[2u64] == 0u32 {
+            state[2u64] = 1u32
+            state[3u64] = dir
+            return false
+        }
+        if state[3u64] != dir {
+            state[3u64] = dir
+            out_ev[0u64] = INPUT_IMU_FLIP
+            out_ev[1u64] = 0u8
+            out_ev[2u64] = dir.to_u8()
+            return true
+        }
+    }
+    false
+}
+
+/// Packs environmental + battery + flag readings into 8-byte `lark_sensors_t` wire layout (`out[0..8]`).
+@export("lark_fw_peripherals_pack_sensors")
+pub fn lark_fw_peripherals_pack_sensors(
+    has_env: bool,
+    temp_c: f32,
+    humidity_pct: f32,
+    battery_mv: u16,
+    muted: bool,
+    has_imu: bool,
+    mut out: [u8],
+) -> bool {
+    if out.len() < 8u64 { return false }
+    let temp_x100: i16 = SENSOR_TEMP_ABSENT
+    let hum_x100: u16 = SENSOR_HUMIDITY_ABSENT
+    let flags: u8 = 0u8
+    if muted { flags = flags | SENSOR_MUTED }
+    if has_imu { flags = flags | SENSOR_IMU_VALID }
+
+    if has_env && temp_c == temp_c && humidity_pct == humidity_pct {
+        let tc = if temp_c < -40.0f32 { -40.0f32 } else if temp_c > 125.0f32 { 125.0f32 } else { temp_c }
+        let ti_raw = if tc >= 0.0f32 { (tc * 100.0f32 + 0.5f32).to_i32() } else { (tc * 100.0f32 - 0.5f32).to_i32() }
+        let ti = if ti_raw < -4000i32 { -4000i32 } else if ti_raw > 12500i32 { 12500i32 } else { ti_raw }
+
+        let hc = if humidity_pct < 0.0f32 { 0.0f32 } else if humidity_pct > 100.0f32 { 100.0f32 } else { humidity_pct }
+        let hi_raw = (hc * 100.0f32 + 0.5f32).to_i32()
+        let hi = if hi_raw < 0i32 { 0i32 } else if hi_raw > 10000i32 { 10000i32 } else { hi_raw }
+
+        temp_x100 = ti.to_i16()
+        hum_x100 = hi.to_u16()
+        flags = flags | SENSOR_ENV_VALID
+    }
+
+    let t_u = temp_x100.to_u16()
+    out[0u64] = (t_u & 0xffu16).to_u8()
+    out[1u64] = (t_u >> 8u16).to_u8()
+    out[2u64] = (hum_x100 & 0xffu16).to_u8()
+    out[3u64] = (hum_x100 >> 8u16).to_u8()
+    out[4u64] = (battery_mv & 0xffu16).to_u8()
+    out[5u64] = (battery_mv >> 8u16).to_u8()
+    out[6u64] = flags
+    out[7u64] = 0u8
+    true
+}
+
+/// Normalizes LED mode and clamps blink/pulse period into `out[0..2]` = `[mode, period_ms]`.
+@export("lark_fw_peripherals_led_normalize")
+pub fn lark_fw_peripherals_led_normalize(mode_in: u8, period_in: u16, mut out: [u16]) {
+    if out.len() < 2u64 { return }
+    let mode = if mode_in > LED_PULSE { LED_OFF } else { mode_in }
+    let period: u16 = if period_in == 0u16 {
+        if mode == LED_BLINK_SLOW { LED_DEFAULT_SLOW_MS }
+        else if mode == LED_BLINK_FAST { LED_DEFAULT_FAST_MS }
+        else if mode == LED_PULSE { LED_DEFAULT_PULSE_MS }
+        else { 0u16 }
+    } else if period_in < LED_PERIOD_MIN_MS {
+        LED_PERIOD_MIN_MS
+    } else if period_in > LED_PERIOD_MAX_MS {
+        LED_PERIOD_MAX_MS
+    } else {
+        period_in
+    }
+    out[0u64] = mode.to_u16()
+    out[1u64] = period
+}
+
+/// Computes rounded multi-core CPU utilization percentage (0..100).
+@export("lark_fw_telemetry_cpu_pct")
+pub fn lark_fw_telemetry_cpu_pct(capacity_us: u64, idle_us: u64) -> u32 {
+    if capacity_us == 0u64 || idle_us >= capacity_us {
+        return 0u32
+    }
+    let pct = ((capacity_us - idle_us) * 100u64 + capacity_us / 2u64) / capacity_us
+    if pct > 100u64 { 100u32 } else { pct.to_u32() }
+}
+
+/// Telemetry status cadence in ms (5 s awake, 15 s sleeping).
+@export("lark_fw_telemetry_status_interval_ms")
+pub fn lark_fw_telemetry_status_interval_ms(sleeping: bool) -> i32 {
+    if sleeping { TELEMETRY_STATUS_SLEEPING_MS } else { TELEMETRY_STATUS_AWAKE_MS }
+}
+
+/// Tracks sustained critically low battery while discharging (`strikes[0]` updated in place).
+/// Returns `true` once consecutive critical polls reach `POWER_LOW_STRIKES_REQUIRED`.
+@export("lark_fw_power_low_battery_update")
+pub fn lark_fw_power_low_battery_update(
+    mut strikes: [u32],
+    pct: i32,
+    mv: u32,
+    charging: bool,
+) -> bool {
+    if strikes.is_empty() { return false }
+    let critical = pct >= 0i32 && !charging
+        && (mv < POWER_LOW_MV_THRESHOLD
+            || (pct <= POWER_LOW_PCT_THRESHOLD && mv < POWER_LOW_PCT_MV_CEILING))
+    if !critical {
+        strikes[0u64] = 0u32
+        return false
+    }
+    if strikes[0u64] < POWER_LOW_STRIKES_REQUIRED {
+        strikes[0u64] += 1u32
+    }
+    strikes[0u64] >= POWER_LOW_STRIKES_REQUIRED
+}
+
+// ---- Strict zero-heap /debug/* JSON parsers ---------------------------------
+
+priv fn skip_ws(buf: [u8], pos_in: u64) -> u64 {
+    let p = pos_in
+    while p < buf.len() {
+        let b = buf[p]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn parse_uint_bounded(buf: [u8], mut pos: u64, max_v: u32) -> Option<u32> {
+    let p = skip_ws(buf, pos)
+    if p >= buf.len() || buf[p] < '0' || buf[p] > '9' {
+        return .None
+    }
+    let v: u32 = 0u32
+    while p < buf.len() && buf[p] >= '0' && buf[p] <= '9' {
+        let digit = (buf[p] - '0').to_u32()
+        if v > (max_v - digit) / 10u32 {
+            return .None
+        }
+        v = v * 10u32 + digit
+        p += 1u64
+    }
+    pos = p
+    .Some(v)
+}
+
+/// Strict parser for `{"x":0..width-1,"y":0..height-1}` (either key order, rejects trailing bytes).
+/// Writes `[x, y]` into `out_xy[0..2]`.
+@export("lark_fw_debug_parse_tap")
+pub fn lark_fw_debug_parse_tap(
+    body: [u8],
+    width: u16,
+    height: u16,
+    mut out_xy: [u16],
+) -> bool {
+    if out_xy.len() < 2u64 { return false }
+    let n = body.len()
+    let p = skip_ws(body, 0u64)
+    if p >= n || body[p] != '{' { return false }
+    p += 1u64
+    let got_x = false
+    let got_y = false
+    let xv: u16 = 0u16
+    let yv: u16 = 0u16
+    for i in 0u64..2u64 {
+        p = skip_ws(body, p)
+        if p + 3u64 > n || body[p] != '"' { return false }
+        let key = body[p + 1u64]
+        if (key != 'x' && key != 'y') || body[p + 2u64] != '"' { return false }
+        p = skip_ws(body, p + 3u64)
+        if p >= n || body[p] != ':' { return false }
+        p += 1u64
+        let .Some(val) = parse_uint_bounded(body, mut p, 65535u32) else { return false }
+        if key == 'x' {
+            if got_x { return false }
+            got_x = true
+            xv = val.to_u16()
+        } else {
+            if got_y { return false }
+            got_y = true
+            yv = val.to_u16()
+        }
+        p = skip_ws(body, p)
+        if i == 0u64 {
+            if p >= n || body[p] != ',' { return false }
+            p += 1u64
+        }
+    }
+    if !got_x || !got_y || p >= n || body[p] != '}' { return false }
+    p = skip_ws(body, p + 1u64)
+    if p != n || xv >= width || yv >= height { return false }
+    out_xy[0u64] = xv
+    out_xy[1u64] = yv
+    true
+}
+
+/// Strict parser for `{"level":0..100}` (rejects trailing bytes and out-of-range values).
+/// Writes parsed level into `out_level[0]`.
+@export("lark_fw_debug_parse_level")
+pub fn lark_fw_debug_parse_level(body: [u8], mut out_level: [i32]) -> bool {
+    if out_level.is_empty() { return false }
+    let n = body.len()
+    let p = skip_ws(body, 0u64)
+    if p >= n || body[p] != '{' { return false }
+    p = skip_ws(body, p + 1u64)
+    let key_lit: [u8; 7] = ['"', 'l', 'e', 'v', 'e', 'l', '"']
+    if p + 7u64 > n { return false }
+    for i in 0u64..7u64 {
+        if body[p + i] != key_lit[i] { return false }
+    }
+    p = skip_ws(body, p + 7u64)
+    if p >= n || body[p] != ':' { return false }
+    p += 1u64
+    let .Some(lvl) = parse_uint_bounded(body, mut p, 100u32) else { return false }
+    p = skip_ws(body, p)
+    if p >= n || body[p] != '}' { return false }
+    p = skip_ws(body, p + 1u64)
+    if p != n { return false }
+    out_level[0u64] = lvl.to_i32()
+    true
+}
+
+/// Validates `/debug/mic` uploaded s16le PCM payload length.
+@export("lark_fw_debug_mic_len_valid")
+pub fn lark_fw_debug_mic_len_valid(len: u64, max_bytes: u64) -> bool {
+    len > 0u64 && len <= max_bytes && (len % 2u64) == 0u64
+}
+
+/// Closes an open TTS underrun gap and accumulates whole milliseconds into `gap[1]`.
+/// `gap[0..2]` = `[gap_start_us, total_ms]`.
+@export("lark_fw_telemetry_gap_close")
+pub fn lark_fw_telemetry_gap_close(mut gap: [i64], now_us: i64) {
+    if gap.len() < 2u64 || gap[0u64] == 0i64 { return }
+    if now_us > gap[0u64] {
+        gap[1u64] += (now_us - gap[0u64]) / 1000i64
+    }
+    gap[0u64] = 0i64
+}
+
+/// Updates TTS underrun gap state (`starving=true` opens, `starving=false` closes & accumulates).
+@export("lark_fw_telemetry_gap_update")
+pub fn lark_fw_telemetry_gap_update(mut gap: [i64], now_us: i64, starving: bool) {
+    if gap.len() < 2u64 { return }
+    if !starving {
+        lark_fw_telemetry_gap_close(mut gap, now_us)
+    } else if gap[0u64] == 0i64 {
+        gap[0u64] = now_us
+    }
+}
+
+/// Invalidates `/debug/mic` state `st[0..3]` = `[len, pos, gen]` and returns the new non-zero generation.
+@export("lark_fw_debug_mic_invalidate")
+pub fn lark_fw_debug_mic_invalidate(mut st: [u64]) -> u32 {
+    if st.len() < 3u64 { return 0u32 }
+    st[0u64] = 0u64
+    st[1u64] = 0u64
+    let g = st[2u64].to_u32().wrapping_add(1u32)
+    let next_g = if g == 0u32 { 1u32 } else { g }
+    st[2u64] = next_g.to_u64()
+    next_g
+}
+
+/// Validates and advances generational `/debug/mic` upload state `st[0..3]` = `[len, pos, gen]`.
+@export("lark_fw_debug_mic_load_ok")
+pub fn lark_fw_debug_mic_load_ok(
+    mut st: [u64],
+    gen: u32,
+    offset: u64,
+    len: u64,
+    total: u64,
+    max_bytes: u64,
+    commit: bool,
+) -> bool {
+    if st.len() < 3u64 || gen.to_u64() != st[2u64] || total > max_bytes || (total % 2u64) != 0u64 {
+        return false
+    }
+    if offset > total || len > total - offset {
+        return false
+    }
+    if offset == 0u64 {
+        st[0u64] = 0u64
+        st[1u64] = 0u64
+    }
+    if commit {
+        st[0u64] = total
+        st[1u64] = 0u64
+    }
+    true
+}
+
+/// Aborts an in-flight `/debug/mic` upload if `gen` matches current generation.
+@export("lark_fw_debug_mic_abort")
+pub fn lark_fw_debug_mic_abort(mut st: [u64], gen: u32) {
+    if st.len() < 3u64 || gen.to_u64() != st[2u64] { return }
+    let _ = lark_fw_debug_mic_invalidate(mut st)
+}

@@ -3,6 +3,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#ifdef LARK_BLOOD_FW
+#include "lark_fw_blood.h"
+#endif
 
 // Pure telemetry arithmetic, host-tested outside the ESP-IDF task APIs.
 
@@ -19,9 +22,13 @@ enum {
 // nearest percent and clamps to 0..100.
 static inline unsigned telemetry_cpu_pct(uint64_t capacity_us, uint64_t idle_us)
 {
+#ifdef LARK_BLOOD_FW
+    return (unsigned)lark_fw_telemetry_cpu_pct(capacity_us, idle_us);
+#else
     if (!capacity_us || idle_us >= capacity_us) return 0;
     uint64_t pct = ((capacity_us - idle_us) * 100 + capacity_us / 2) / capacity_us;
     return pct > 100 ? 100 : (unsigned)pct;
+#endif
 }
 
 // Maps an esp_reset_reason() value to a stable status string.
@@ -42,7 +49,11 @@ static inline const char *telemetry_reset_reason(int reason)
 // 75 s read deadline but cutting idle radio wakeups by three.
 static inline int telemetry_status_interval_ms(bool sleeping)
 {
+#ifdef LARK_BLOOD_FW
+    return (int)lark_fw_telemetry_status_interval_ms(sleeping);
+#else
     return sleeping ? TELEMETRY_STATUS_SLEEPING_MS : TELEMETRY_STATUS_AWAKE_MS;
+#endif
 }
 
 // Accumulates muted PCM gaps in whole milliseconds while a TTS stream plays.
@@ -53,22 +64,37 @@ typedef struct {
 
 static inline void telemetry_gap_close(telemetry_gap_t *gap, int64_t now_us)
 {
-    if (!gap || !gap->gap_start_us) return;
+    if (!gap) return;
+#ifdef LARK_BLOOD_FW
+    int64_t g[2] = { gap->gap_start_us, (int64_t)gap->total_ms };
+    lark_fw_telemetry_gap_close(g, 2, now_us);
+    gap->gap_start_us = g[0];
+    gap->total_ms = (uint32_t)g[1];
+#else
+    if (!gap->gap_start_us) return;
     if (now_us > gap->gap_start_us) {
         gap->total_ms += (uint32_t)((now_us - gap->gap_start_us) / 1000);
     }
     gap->gap_start_us = 0;
+#endif
 }
 
 // starving=true opens a gap; starving=false closes it and adds its duration.
 static inline void telemetry_gap_update(telemetry_gap_t *gap, int64_t now_us, bool starving)
 {
     if (!gap) return;
+#ifdef LARK_BLOOD_FW
+    int64_t g[2] = { gap->gap_start_us, (int64_t)gap->total_ms };
+    lark_fw_telemetry_gap_update(g, 2, now_us, starving);
+    gap->gap_start_us = g[0];
+    gap->total_ms = (uint32_t)g[1];
+#else
     if (!starving) {
         telemetry_gap_close(gap, now_us);
     } else if (!gap->gap_start_us) {
         gap->gap_start_us = now_us;
     }
+#endif
 }
 
 // Tracks sustained critically low battery while discharging. Resets on charging
@@ -77,6 +103,12 @@ static inline void telemetry_gap_update(telemetry_gap_t *gap, int64_t now_us, bo
 static inline bool power_low_battery_update(unsigned *strikes, int pct, unsigned mv, bool charging)
 {
     if (!strikes) return false;
+#ifdef LARK_BLOOD_FW
+    uint32_t s = (uint32_t)(*strikes);
+    bool trig = lark_fw_power_low_battery_update(&s, 1, (int32_t)pct, (uint32_t)mv, charging);
+    *strikes = (unsigned)s;
+    return trig;
+#else
     bool critical = pct >= 0 && !charging &&
                     (mv < POWER_LOW_MV_THRESHOLD ||
                      (pct <= POWER_LOW_PCT_THRESHOLD && mv < POWER_LOW_PCT_MV_CEILING));
@@ -86,4 +118,5 @@ static inline bool power_low_battery_update(unsigned *strikes, int pct, unsigned
     }
     if (*strikes < POWER_LOW_STRIKES_REQUIRED) ++(*strikes);
     return *strikes >= POWER_LOW_STRIKES_REQUIRED;
+#endif
 }
