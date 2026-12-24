@@ -11,6 +11,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "telemetry_logic.h"
+#ifdef LARK_BLOOD_FW
+#include "lark_fw_blood.h"
+#endif
 
 enum { GAUGE_ADDRESS = 0x55, VOLTAGE = 0x08, AVERAGE_CURRENT = 0x14, RELATIVE_SOC = 0x2c };
 static const char *TAG = "power";
@@ -56,6 +59,14 @@ static void enter_low_battery_sleep(const battery_status_t *st)
     esp_deep_sleep_start();
 }
 
+#ifdef LARK_BLOOD_FW
+void lark_esp_hal_power_enter_deep_sleep(int32_t pct, uint32_t mv)
+{
+    battery_status_t st = { .pct = (int)pct, .millivolts = (unsigned)mv, .charging = false };
+    enter_low_battery_sleep(&st);
+}
+#endif
+
 static void power_task(void *arg)
 {
     i2c_master_bus_handle_t bus = bsp_i2c_get_handle();
@@ -68,22 +79,40 @@ static void power_task(void *arg)
         return;
     }
     bool warned = false;
-    unsigned low_strikes = 0;
+    uint32_t low_strikes = 0;
     for (;;) {
-        uint16_t mv, soc, current;
+        uint16_t mv = 0, soc = 0, current = 0;
+        bool read_ok = i2c_master_probe(bus, GAUGE_ADDRESS, 40) == ESP_OK &&
+                       read_word(gauge, VOLTAGE, &mv) &&
+                       read_word(gauge, AVERAGE_CURRENT, &current) &&
+                       read_word(gauge, RELATIVE_SOC, &soc);
         battery_status_t next = { .pct = -1 };
-        // TI TRM: read voltage, signed average current and relative SOC as LE words.
-        if (i2c_master_probe(bus, GAUGE_ADDRESS, 40) == ESP_OK &&
-            read_word(gauge, VOLTAGE, &mv) && read_word(gauge, AVERAGE_CURRENT, &current) &&
-            read_word(gauge, RELATIVE_SOC, &soc) && soc <= 100 && mv > 0 && mv < 6000) {
+#ifdef LARK_BLOOD_FW
+        int32_t decoded[3] = { -1, 0, 0 };
+        if (lark_fw_power_decode_gauge(read_ok, mv, soc, current, decoded, 3)) {
+            next = (battery_status_t){
+                .pct = (int)decoded[0],
+                .millivolts = (unsigned)decoded[1],
+                .charging = decoded[2] != 0,
+            };
+        }
+#else
+        if (read_ok && soc <= 100 && mv > 0 && mv < 6000) {
             next = (battery_status_t){ .pct = soc, .millivolts = mv, .charging = (int16_t)current > 0 };
         }
+#endif
         portENTER_CRITICAL(&status_lock);
         status = next;
         portEXIT_CRITICAL(&status_lock);
-        if (power_low_battery_update(&low_strikes, next.pct, next.millivolts, next.charging)) {
+#ifdef LARK_BLOOD_FW
+        (void)lark_fw_power_step(&low_strikes, 1, (int32_t)next.pct, (uint32_t)next.millivolts, next.charging);
+#else
+        unsigned strikes_u = (unsigned)low_strikes;
+        if (power_low_battery_update(&strikes_u, next.pct, next.millivolts, next.charging)) {
             enter_low_battery_sleep(&next);
         }
+        low_strikes = (uint32_t)strikes_u;
+#endif
         if (next.pct < 0 && !warned) {
             ESP_LOGW(TAG, "BQ27220 unavailable");
         }

@@ -131,16 +131,6 @@ dependencies:
       registry_url: https://components.espressif.com
       type: service
     version: 3.1.1
-  espressif/lz4:
-    component_hash: 028a13aa2898cb69981d45eaf02edcdb1ef4bfad4e17e4e76e1588a07573d72c
-    dependencies:
-    - name: idf
-      require: private
-      version: '>=5.1'
-    source:
-      registry_url: https://components.espressif.com/
-      type: service
-    version: 1.10.0
   idf:
     source:
       type: idf
@@ -148,8 +138,7 @@ dependencies:
 direct_dependencies:
 - espressif/esp_lcd_touch
 - espressif/esp_vocat_noglib
-- espressif/lz4
 - idf
-manifest_hash: 93b682dd6661e3c94c9ee1178c3986260549ac4767a9751d7a727cea1489633c
+manifest_hash: 8de24b873eaefdd22c999521e4e0168ddc5759e36f63e774e1a1746912598cf2
 target: esp32s3
 version: 2.0.0

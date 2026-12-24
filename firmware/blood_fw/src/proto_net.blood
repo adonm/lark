@@ -197,21 +197,24 @@ pub fn lark_fw_net_backoff_next(current_ms: i32) -> i32 {
 }
 
 /// Returns the client-side RX liveness deadline in milliseconds.
-@export("lark_fw_net_rx_timeout_ms")
-pub fn lark_fw_net_rx_timeout_ms(welcomed: bool, sleeping: bool) -> i64 {
+pub fn net_rx_timeout_ms_impl(welcomed: bool, sleeping: bool) -> i64 {
     if !welcomed { return NET_HANDSHAKE_TIMEOUT_MS }
     if sleeping { NET_RX_TIMEOUT_SLEEPING_MS } else { NET_RX_TIMEOUT_AWAKE_MS }
+}
+
+@export("lark_fw_net_rx_timeout_ms")
+pub fn lark_fw_net_rx_timeout_ms(welcomed: bool, sleeping: bool) -> i64 {
+    net_rx_timeout_ms_impl(welcomed, sleeping)
 }
 
 /// Returns `true` when elapsed time since `last_rx_us` exceeds the active RX watchdog deadline.
 @export("lark_fw_net_rx_timed_out")
 pub fn lark_fw_net_rx_timed_out(now_us: i64, last_rx_us: i64, welcomed: bool, sleeping: bool) -> bool {
-    (now_us - last_rx_us) > lark_fw_net_rx_timeout_ms(welcomed, sleeping) * 1000i64
+    (now_us - last_rx_us) > net_rx_timeout_ms_impl(welcomed, sleeping) * 1000i64
 }
 
 /// Self-heal offline recovery policy: cycle Wi-Fi at 2 min, clean reboot at 5 min.
-@export("lark_fw_net_offline_check")
-pub fn lark_fw_net_offline_check(now_us: i64, offline_since_us: i64, wifi_cycled: bool) -> u8 {
+pub fn net_offline_check_impl(now_us: i64, offline_since_us: i64, wifi_cycled: bool) -> u8 {
     if offline_since_us <= 0i64 || now_us <= offline_since_us {
         return NET_OFFLINE_NONE
     }
@@ -223,6 +226,11 @@ pub fn lark_fw_net_offline_check(now_us: i64, offline_since_us: i64, wifi_cycled
         return NET_OFFLINE_CYCLE_WIFI
     }
     NET_OFFLINE_NONE
+}
+
+@export("lark_fw_net_offline_check")
+pub fn lark_fw_net_offline_check(now_us: i64, offline_since_us: i64, wifi_cycled: bool) -> u8 {
+    net_offline_check_impl(now_us, offline_since_us, wifi_cycled)
 }
 
 /// Pending TTS ack submission: newest stream replaces unsent ack, but an abort never overwrites

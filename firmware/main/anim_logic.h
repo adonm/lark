@@ -8,6 +8,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef LARK_BLOOD_FW
+#include "lark_fw_blood.h"
+#endif
 
 enum {
     ANIM_VU_BARS = 12,
@@ -45,29 +48,44 @@ static inline uint32_t anim_isqrt32(uint32_t x)
 
 static inline bool anim_ticker_cfg_valid(const lark_ticker_t *cfg)
 {
-    if (!cfg || !cfg->view_w || !cfg->h || !cfg->strip_w) return false;
+    if (!cfg) return false;
+#ifdef LARK_BLOOD_FW
+    return lark_fw_anim_ticker_cfg_valid(cfg->x, cfg->y, cfg->view_w, cfg->h, cfg->strip_w, cfg->codec);
+#else
+    if (!cfg->view_w || !cfg->h || !cfg->strip_w) return false;
     if ((uint32_t)cfg->x + cfg->view_w > FRAME_WIDTH || (uint32_t)cfg->y + cfg->h > FRAME_HEIGHT) return false;
     if (cfg->strip_w > ANIM_TICKER_MAX_STRIP_W || cfg->h > ANIM_TICKER_MAX_H) return false;
     if ((uint32_t)cfg->strip_w * (uint32_t)cfg->h > ANIM_TICKER_MAX_PIXELS) return false;
     return cfg->codec == LARK_CODEC_RAW || cfg->codec == LARK_CODEC_LZ4;
+#endif
 }
 
 static inline bool anim_vu_cfg_valid(const lark_vu_t *cfg)
 {
-    if (!cfg || cfg->mode > LARK_VU_SPEAKER) return false;
+    if (!cfg) return false;
+#ifdef LARK_BLOOD_FW
+    return lark_fw_anim_vu_cfg_valid(cfg->mode, cfg->x, cfg->y, cfg->w, cfg->h);
+#else
+    if (cfg->mode > LARK_VU_SPEAKER) return false;
     if (cfg->mode == LARK_VU_OFF) return true;
     if (cfg->w < ANIM_VU_BARS * 2 + (ANIM_VU_BARS - 1) * ANIM_VU_GAP_PX || cfg->h < 4) return false;
     return (uint32_t)cfg->x + cfg->w <= FRAME_WIDTH && (uint32_t)cfg->y + cfg->h <= FRAME_HEIGHT;
+#endif
 }
 
 static inline uint16_t anim_ticker_scroll_px(uint64_t elapsed_ms, const lark_ticker_t *cfg)
 {
-    if (!cfg || cfg->strip_w <= cfg->view_w || cfg->speed_px_s == 0) return 0;
+    if (!cfg) return 0;
+#ifdef LARK_BLOOD_FW
+    return lark_fw_anim_ticker_scroll_px(elapsed_ms, cfg->strip_w, cfg->view_w, cfg->speed_px_s, cfg->hold_ms, cfg->gap_px);
+#else
+    if (cfg->strip_w <= cfg->view_w || cfg->speed_px_s == 0) return 0;
     if (elapsed_ms <= cfg->hold_ms) return 0;
     uint32_t period = (uint32_t)cfg->strip_w + (uint32_t)cfg->gap_px;
     if (period == 0) return 0;
     uint64_t dist = ((elapsed_ms - cfg->hold_ms) * (uint64_t)cfg->speed_px_s) / 1000ULL;
     return (uint16_t)(dist % period);
+#endif
 }
 
 static inline void anim_fill_px(uint16_t *dst, size_t count, uint16_t px)
@@ -79,6 +97,12 @@ static inline bool anim_ticker_render(uint16_t *fb, const lark_ticker_t *cfg,
                                       const uint16_t *strip_px, uint16_t scroll_px)
 {
     if (!fb || !strip_px || !anim_ticker_cfg_valid(cfg)) return false;
+#ifdef LARK_BLOOD_FW
+    return lark_fw_anim_ticker_render(
+        fb, (size_t)FRAME_WIDTH * FRAME_HEIGHT,
+        strip_px, (size_t)cfg->strip_w * (size_t)cfg->h,
+        cfg->x, cfg->y, cfg->view_w, cfg->h, cfg->strip_w, cfg->gap_px, cfg->bg_rgb565, scroll_px);
+#else
     uint16_t bg_px = anim_rgb565_to_fb(cfg->bg_rgb565);
     uint16_t vw = cfg->view_w;
     uint16_t sw = cfg->strip_w;
@@ -122,13 +146,17 @@ static inline bool anim_ticker_render(uint16_t *fb, const lark_ticker_t *cfg,
         }
     }
     return true;
+#endif
 }
 
 // Perceptual 12-bar sparkline level estimator from mono s16le PCM frames (zero heap, zero float).
 static inline void anim_vu_update_from_pcm(const int16_t *pcm, size_t samples, uint8_t smoothed[ANIM_VU_BARS])
 {
-    static const uint8_t curve[ANIM_VU_BARS] = { 66, 76, 84, 92, 97, 100, 100, 97, 92, 84, 76, 66 };
     if (!smoothed) return;
+#ifdef LARK_BLOOD_FW
+    lark_fw_anim_vu_update(pcm, pcm ? samples : 0, smoothed, ANIM_VU_BARS);
+#else
+    static const uint8_t curve[ANIM_VU_BARS] = { 66, 76, 84, 92, 97, 100, 100, 97, 92, 84, 76, 66 };
     if (!pcm || samples == 0) {
         for (size_t i = 0; i < ANIM_VU_BARS; ++i) {
             smoothed[i] = smoothed[i] > 8 ? (uint8_t)(smoothed[i] - 8) : 0;
@@ -164,11 +192,19 @@ static inline void anim_vu_update_from_pcm(const int16_t *pcm, size_t samples, u
             smoothed[b] = (uint8_t)((prev * 2u + target) / 3u);
         }
     }
+#endif
 }
 
 static inline bool anim_vu_render(uint16_t *fb, const lark_vu_t *cfg, const uint8_t bars[ANIM_VU_BARS])
 {
     if (!fb || !bars || !anim_vu_cfg_valid(cfg) || cfg->mode == LARK_VU_OFF) return false;
+#ifdef LARK_BLOOD_FW
+    return lark_fw_anim_vu_render(
+        fb, (size_t)FRAME_WIDTH * FRAME_HEIGHT,
+        bars, ANIM_VU_BARS,
+        cfg->x, cfg->y, cfg->w, cfg->h, cfg->mode,
+        cfg->bg_rgb565, cfg->dim_rgb565, cfg->active_rgb565, cfg->peak_rgb565);
+#else
     uint16_t bg_px = anim_rgb565_to_fb(cfg->bg_rgb565);
     uint16_t dim_px = anim_rgb565_to_fb(cfg->dim_rgb565);
     uint16_t act_px = anim_rgb565_to_fb(cfg->active_rgb565);
@@ -197,11 +233,16 @@ static inline bool anim_vu_render(uint16_t *fb, const lark_vu_t *cfg, const uint
         }
     }
     return true;
+#endif
 }
 
 static inline bool anim_bounds_intersect(frame_bounds_t a, frame_rect_t b)
 {
+#ifdef LARK_BLOOD_FW
+    return lark_fw_anim_bounds_intersect(a.x0, a.y0, a.x1, a.y1, b.x, b.y, b.w, b.h);
+#else
     if (a.x0 >= a.x1 || a.y0 >= a.y1 || !b.w || !b.h) return false;
     return a.x0 < (int)(b.x + b.w) && a.x1 > (int)b.x &&
            a.y0 < (int)(b.y + b.h) && a.y1 > (int)b.y;
+#endif
 }

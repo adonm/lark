@@ -1,6 +1,8 @@
 #include "media.h"
 
+#ifndef LARK_BLOOD_FW
 #include <math.h>
+#endif
 #include <stdatomic.h>
 #include <string.h>
 
@@ -379,7 +381,11 @@ static void play(void)
         atomic_store_explicit(&telemetry_io.tts_gap_ms, gap.total_ms, memory_order_relaxed);
     }
     if (total_samples > 0) {
+#ifdef LARK_BLOOD_FW
+        uint32_t rms = lark_fw_audio_rms_u32(sum_sq, total_samples);
+#else
         uint32_t rms = (uint32_t)sqrt((double)sum_sq / (double)total_samples);
+#endif
         atomic_store_explicit(&telemetry_io.tts_rms, rms, memory_order_relaxed);
     }
     esp_err_t end = audio_stream_end();

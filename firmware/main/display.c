@@ -178,6 +178,11 @@ static void paint_task(void *arg)
         bool ui_active_now = false;
 #endif
         xSemaphoreGive(fb_lock);
+#ifdef LARK_BLOOD_FW
+        uint32_t wait_ms = lark_fw_display_paint_wait_ms(
+            has_queued || ui_dirty_now, has_anim || ui_anim_now, ui_active_now);
+        ulTaskNotifyTake(pdTRUE, wait_ms ? pdMS_TO_TICKS(wait_ms) : 0);
+#else
         if (has_queued || ui_dirty_now) {
             ulTaskNotifyTake(pdTRUE, 0);
         } else if (has_anim || ui_anim_now) {
@@ -187,6 +192,7 @@ static void paint_task(void *arg)
         } else {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
         }
+#endif
         for (size_t drained = 0; drained < DISPLAY_PKT_QUEUE_CAP; ++drained) {
             xSemaphoreTake(fb_lock, portMAX_DELAY);
             frame_pkt_t *pkt = disp_state.linked ? (frame_pkt_t *)display_pkt_queue_pop(&pkt_queue) : NULL;
@@ -445,10 +451,12 @@ void display_set_link(bool connected)
     if (!connected) xTaskNotifyGive(painter);
 }
 
+#ifndef LARK_BLOOD_FW
 static uint16_t frame_le16(const uint8_t *p)
 {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
+#endif
 
 static frame_pkt_t *alloc_frame_pkt(const uint8_t *data, size_t len, uint16_t w, uint16_t h,
                                     uint16_t rev_lo, int64_t rx_us)
@@ -470,6 +478,14 @@ static frame_pkt_t *alloc_frame_pkt(const uint8_t *data, size_t len, uint16_t w,
 
 bool display_apply_frame(const uint8_t *data, size_t len)
 {
+#ifdef LARK_BLOOD_FW
+    uint16_t hdr[6] = { 0 };
+    if (!data || !lark_fw_display_validate_frame_hdr(data, len, FRAME_PACKET_CAP, hdr, 6)) {
+        return false;
+    }
+    uint16_t w = hdr[2], h = hdr[3], rev_lo = hdr[4];
+    bool full_screen = hdr[5] != 0;
+#else
     if (!data || len < FRAME_HEADER_SIZE || len > FRAME_PACKET_CAP ||
         (data[10] != LARK_CODEC_RAW && data[10] != LARK_CODEC_LZ4)) {
         return false;
@@ -483,6 +499,7 @@ bool display_apply_frame(const uint8_t *data, size_t len)
         return false;
     }
     bool full_screen = (w == FRAME_WIDTH && h == FRAME_HEIGHT);
+#endif
     frame_pkt_t *pkt = alloc_frame_pkt(data, len, w, h, rev_lo, esp_timer_get_time());
     if (!pkt) return false;
 

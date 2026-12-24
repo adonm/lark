@@ -37,18 +37,31 @@ static inline bool audio_read_waited_for_data(int64_t elapsed_us)
 
 static inline size_t audio_record_frame_limit(void)
 {
+#ifdef LARK_BLOOD_FW
+    return (size_t)lark_fw_audio_record_limit();
+#else
     return (size_t)AUDIO_SAMPLE_RATE * (size_t)AUDIO_RECORD_MAX_SECONDS;
+#endif
 }
 
 // An abort skips the fade but must still flush the queued DMA tail.
 static inline audio_fade_plan_t audio_fade_plan(bool stopped, int16_t last)
 {
+#ifdef LARK_BLOOD_FW
+    uint64_t plan[2] = { 0, 0 };
+    lark_fw_audio_fade_plan(stopped, last, plan, 2);
+    return (audio_fade_plan_t){ .fade = plan[0] != 0, .tail_frames = (size_t)plan[1] };
+#else
     return (audio_fade_plan_t){ .fade = last != 0 && !stopped, .tail_frames = AUDIO_DMA_TAIL_FRAMES };
+#endif
 }
 
 // Fade in a chunk of speech and optionally overlay one chime sample.
 static inline int16_t audio_mix_sample(int32_t sample, uint32_t played_samples, bool chime, int16_t chime_sample)
 {
+#ifdef LARK_BLOOD_FW
+    return lark_fw_audio_mix_sample(sample, played_samples, chime, chime_sample);
+#else
     if (played_samples < AUDIO_FADE_SAMPLES) {
         sample = sample * (int32_t)played_samples / AUDIO_FADE_SAMPLES;
     }
@@ -56,6 +69,7 @@ static inline int16_t audio_mix_sample(int32_t sample, uint32_t played_samples, 
     if (sample > INT16_MAX) sample = INT16_MAX;
     if (sample < INT16_MIN) sample = INT16_MIN;
     return (int16_t)sample;
+#endif
 }
 
 // A remote TTS END/STOP with a nonzero audio_id applies only to that open

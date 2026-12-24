@@ -1,0 +1,330 @@
+/// Pure-Blood ESP-VoCat boot orchestrator, OTA health-check & validation,
+/// BQ27220 battery/power controller, animation validators, audio helpers, and painter scheduler.
+namespace lark_fw
+
+pub const ESP_APP_DESC_MAGIC_WORD: u32 = 0xabcd5432u32
+pub const AUDIO_RECORD_MAX_SAMPLES: u64 = 16000u64 * 60u64
+pub const AUDIO_FADE_SAMPLES_U32: u32 = 80u32
+pub const OTA_VERIFY_TIMEOUT_US: i64 = 45_000_000i64
+
+/// Native Blood `app_main()` boot sequence orchestrator calling thin ESP-IDF HAL primitives.
+@export("lark_fw_app_boot")
+pub fn lark_fw_app_boot() needs { EspHal } {
+    let boot_us = EspHal.uptime_us()
+    EspHal.init_nvs_and_pm()
+    EspHal.init_wifi_identity()
+    let _ = boot_banner_impl()
+    EspHal.init_audio_and_media()
+    EspHal.init_display()
+    EspHal.start_power_and_peripherals()
+    EspHal.start_net_wifi_ota()
+    ota_check_boot_impl(boot_us)
+    EspHal.log_ready()
+}
+
+priv fn ota_check_boot_impl(boot_us: i64) needs { EspHal } {
+    if !EspHal.ota_is_pending_verify() {
+        return
+    }
+    // Check audio availability (logged in HAL, non-fatal so a codec fault never causes boot loops).
+    let _ = EspHal.ota_media_audio_ready()
+    let rem_us = OTA_VERIFY_TIMEOUT_US - (EspHal.uptime_us() - boot_us)
+    let timeout_ms: u32 = if rem_us > 0i64 { (rem_us / 1000i64).to_u32() } else { 0u32 }
+    if EspHal.ota_wait_connected(timeout_ms) {
+        if EspHal.ota_confirm_valid() {
+            return
+        }
+    }
+    EspHal.ota_rollback_and_reboot()
+}
+
+/// Native Blood 45-second OTA boot health check & rollback controller (`ota_check_boot`).
+@export("lark_fw_ota_check_boot")
+pub fn lark_fw_ota_check_boot(boot_us: i64) needs { EspHal } {
+    ota_check_boot_impl(boot_us)
+}
+
+/// Constant-time token comparison for `/ota/upload`, `/debug/*`, `/volume`, `/reboot`.
+@export("lark_fw_ota_token_eq")
+pub fn lark_fw_ota_token_eq(expected: [u8], actual: [u8]) -> bool {
+    if expected.is_empty() || expected.len() != actual.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0u64..expected.len() {
+        diff = diff | (expected[i] ^ actual[i])
+    }
+    diff == 0u8
+}
+
+/// Validates ESP-IDF OTA image size, `ESP_APP_DESC_MAGIC_WORD`, and matching `project_name`.
+/// `app_desc` is the 256-byte `esp_app_desc_t` slice (magic at offset 0..4, project_name at offset 48..80).
+/// Returns: `0` = ok, `1` = bad size, `2` = bad magic, `3` = mismatched board/project.
+@export("lark_fw_ota_validate_header")
+pub fn lark_fw_ota_validate_header(
+    content_len: u64,
+    min_image: u64,
+    partition_size: u64,
+    app_desc: [u8],
+    expected_project: [u8],
+) -> u8 {
+    if content_len < min_image || content_len > partition_size {
+        return 1u8
+    }
+    if app_desc.len() < 80u64 {
+        return 2u8
+    }
+    let magic = app_desc[0u64].to_u32()
+        | (app_desc[1u64].to_u32() << 8u32)
+        | (app_desc[2u64].to_u32() << 16u32)
+        | (app_desc[3u64].to_u32() << 24u32)
+    if magic != ESP_APP_DESC_MAGIC_WORD {
+        return 2u8
+    }
+    // `esp_app_desc_t.project_name` is 32 bytes at offset 48, NUL-padded.
+    let exp_n = if expected_project.len() > 32u64 { 32u64 } else { expected_project.len() }
+    for i in 0u64..32u64 {
+        let got = app_desc[48u64 + i]
+        let want: u8 = if i < exp_n { expected_project[i] } else { 0u8 }
+        if got != want {
+            return 3u8
+        }
+        if want == 0u8 {
+            return 0u8
+        }
+    }
+    0u8
+}
+
+/// Validates and decodes raw BQ27220 I2C gauge readings into `out[0..3]` = `[pct, mv, charging(0/1)]`.
+/// Sets `out = [-1, 0, 0]` and returns `false` if reading failed or is out of range.
+@export("lark_fw_power_decode_gauge")
+pub fn lark_fw_power_decode_gauge(
+    read_ok: bool,
+    mv: u16,
+    soc: u16,
+    avg_current_raw: u16,
+    mut out: [i32],
+) -> bool {
+    if out.len() < 3u64 {
+        return false
+    }
+    if !read_ok || soc > 100u16 || mv == 0u16 || mv >= 6000u16 {
+        out[0u64] = -1i32
+        out[1u64] = 0i32
+        out[2u64] = 0i32
+        return false
+    }
+    let current_signed = avg_current_raw.to_i16()
+    out[0u64] = soc.to_i32()
+    out[1u64] = mv.to_i32()
+    out[2u64] = if current_signed > 0i16 { 1i32 } else { 0i32 }
+    true
+}
+
+/// Executes one power-monitor tick: updates low-battery strike count and triggers deep sleep via `EspHal`.
+@export("lark_fw_power_step")
+pub fn lark_fw_power_step(
+    mut strikes: [u32],
+    pct: i32,
+    mv: u32,
+    charging: bool,
+) -> bool needs { EspHal } {
+    if power_low_battery_update_impl(mut strikes, pct, mv, charging) {
+        EspHal.power_enter_deep_sleep(pct, mv)
+        return true
+    }
+    false
+}
+
+// ---- Animation & display validators (100% of anim_logic.h + display.c) ----
+
+/// Validates a `lark_ticker_t` configuration (`x, y, view_w, h, strip_w, codec`).
+@export("lark_fw_anim_ticker_cfg_valid")
+pub fn lark_fw_anim_ticker_cfg_valid(
+    x: u16,
+    y: u16,
+    view_w: u16,
+    h: u16,
+    strip_w: u16,
+    codec: u8,
+) -> bool {
+    if view_w == 0u16 || h == 0u16 || strip_w == 0u16 {
+        return false
+    }
+    if x.to_u64() + view_w.to_u64() > FRAME_WIDTH || y.to_u64() + h.to_u64() > FRAME_HEIGHT {
+        return false
+    }
+    if strip_w > ANIM_TICKER_MAX_STRIP_W || h > ANIM_TICKER_MAX_H {
+        return false
+    }
+    if strip_w.to_u32() * h.to_u32() > ANIM_TICKER_MAX_PIXELS {
+        return false
+    }
+    codec == CODEC_RAW || codec == CODEC_LZ4
+}
+
+/// Validates a `lark_vu_t` configuration (`mode, x, y, w, h`).
+@export("lark_fw_anim_vu_cfg_valid")
+pub fn lark_fw_anim_vu_cfg_valid(
+    mode: u8,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+) -> bool {
+    if mode > 2u8 {
+        return false
+    }
+    if mode == 0u8 {
+        return true
+    }
+    let min_w = ANIM_VU_BARS * 2u64 + (ANIM_VU_BARS - 1u64) * ANIM_VU_GAP_PX.to_u64()
+    if w.to_u64() < min_w || h < 4u16 {
+        return false
+    }
+    x.to_u64() + w.to_u64() <= FRAME_WIDTH && y.to_u64() + h.to_u64() <= FRAME_HEIGHT
+}
+
+/// Returns `true` iff dirty bounds `[ax0, ay0, ax1, ay1]` intersect rectangle `(bx, by, bw, bh)`.
+@export("lark_fw_anim_bounds_intersect")
+pub fn lark_fw_anim_bounds_intersect(
+    ax0: i32,
+    ay0: i32,
+    ax1: i32,
+    ay1: i32,
+    bx: u16,
+    by: u16,
+    bw: u16,
+    bh: u16,
+) -> bool {
+    if ax0 >= ax1 || ay0 >= ay1 || bw == 0u16 || bh == 0u16 {
+        return false
+    }
+    let bx0 = bx.to_i32()
+    let by0 = by.to_i32()
+    let bx1 = bx0 + bw.to_i32()
+    let by1 = by0 + bh.to_i32()
+    ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0
+}
+
+/// Validates an incoming `FRAME` packet header (`11` bytes) and writes `[x, y, w, h, rev_lo, full_screen(0/1)]` into `out[0..6]`.
+@export("lark_fw_display_validate_frame_hdr")
+pub fn lark_fw_display_validate_frame_hdr(
+    data: [u8],
+    max_cap: u64,
+    mut out: [u16],
+) -> bool {
+    if data.len() < 11u64 || data.len() > max_cap || out.len() < 6u64 {
+        return false
+    }
+    let codec = data[10u64]
+    if codec != CODEC_RAW && codec != CODEC_LZ4 {
+        return false
+    }
+    let x = data[0u64].to_u16() | (data[1u64].to_u16() << 8u16)
+    let y = data[2u64].to_u16() | (data[3u64].to_u16() << 8u16)
+    let w = data[4u64].to_u16() | (data[5u64].to_u16() << 8u16)
+    let h = data[6u64].to_u16() | (data[7u64].to_u16() << 8u16)
+    let rev_lo = data[8u64].to_u16() | (data[9u64].to_u16() << 8u16)
+    if w == 0u16 || h == 0u16
+        || x.to_u64() + w.to_u64() > FRAME_WIDTH
+        || y.to_u64() + h.to_u64() > FRAME_HEIGHT {
+        return false
+    }
+    out[0u64] = x
+    out[1u64] = y
+    out[2u64] = w
+    out[3u64] = h
+    out[4u64] = rev_lo
+    out[5u64] = if w.to_u64() == FRAME_WIDTH && h.to_u64() == FRAME_HEIGHT { 1u16 } else { 0u16 }
+    true
+}
+
+/// Computes `paint_task` notification wait timeout in milliseconds (`0` = immediate, `16` = 60 FPS anim, `250` = native UI clock, `500` = idle).
+@export("lark_fw_display_paint_wait_ms")
+pub fn lark_fw_display_paint_wait_ms(
+    has_queued_or_dirty: bool,
+    has_anim: bool,
+    ui_active: bool,
+) -> u32 {
+    if has_queued_or_dirty {
+        0u32
+    } else if has_anim {
+        16u32
+    } else if ui_active {
+        250u32
+    } else {
+        500u32
+    }
+}
+
+// ---- Remaining audio_logic.h & zero-libm TTS RMS ----
+
+/// Returns the maximum recording length in 16 kHz mono samples (`960,000`).
+@export("lark_fw_audio_record_limit")
+pub fn lark_fw_audio_record_limit() -> u64 {
+    AUDIO_RECORD_MAX_SAMPLES
+}
+
+/// Computes fade-out plan into `out[0..2]` = `[do_fade(0/1), tail_frames]`.
+@export("lark_fw_audio_fade_plan")
+pub fn lark_fw_audio_fade_plan(stopped: bool, last_sample: i16, mut out: [u64]) {
+    if out.len() < 2u64 { return }
+    out[0u64] = if last_sample != 0i16 && !stopped { 1u64 } else { 0u64 }
+    out[1u64] = AUDIO_DMA_TAIL_FRAMES.to_u64()
+}
+
+/// Mixes one speech sample with 5 ms fade-in and optional chime overlay, saturated to `i16`.
+@export("lark_fw_audio_mix_sample")
+pub fn lark_fw_audio_mix_sample(
+    sample_in: i32,
+    played_samples: u32,
+    chime: bool,
+    chime_sample: i16,
+) -> i16 {
+    let s = if played_samples < AUDIO_FADE_SAMPLES_U32 {
+        (sample_in * played_samples.to_i32()) / AUDIO_FADE_SAMPLES_U32.to_i32()
+    } else {
+        sample_in
+    }
+    if chime {
+        s += chime_sample.to_i32()
+    }
+    if s > 32767i32 {
+        32767i16
+    } else if s < -32768i32 {
+        -32768i16
+    } else {
+        s.to_i16()
+    }
+}
+
+/// Exact 64-bit integer square root (`floor(sqrt(x))`) for zero-libm TTS RMS telemetry.
+priv fn isqrt64(x_in: u64) -> u64 {
+    let x = x_in
+    let res: u64 = 0u64
+    let bit: u64 = 1u64 << 62u64
+    while bit > x {
+        bit = bit >> 2u64
+    }
+    while bit != 0u64 {
+        if x >= res + bit {
+            x -= res + bit
+            res = (res >> 1u64) + bit
+        } else {
+            res = res >> 1u64
+        }
+        bit = bit >> 2u64
+    }
+    res
+}
+
+/// Computes `floor(sqrt(sum_sq / total_samples))` with zero floating-point / libm calls.
+@export("lark_fw_audio_rms_u32")
+pub fn lark_fw_audio_rms_u32(sum_sq: u64, total_samples: u32) -> u32 {
+    if total_samples == 0u32 {
+        return 0u32
+    }
+    isqrt64(sum_sq / total_samples.to_u64()).to_u32()
+}

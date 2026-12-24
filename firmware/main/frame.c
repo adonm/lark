@@ -9,9 +9,6 @@
 
 #ifdef ESP_PLATFORM
 #include "esp_heap_caps.h"
-#ifndef LARK_BLOOD_FW
-#include "lz4.h"
-#endif
 #endif
 
 enum { FRAME_SCRATCH_CAP = FRAME_PIXELS * 2 };
@@ -87,8 +84,8 @@ static uint8_t *frame_scratch(size_t needed)
 #endif
 }
 
-#if !defined(ESP_PLATFORM) && !defined(LARK_BLOOD_FW)
-// Host-only test double for espressif/lz4 used on device; see frame.h.
+#ifndef LARK_BLOOD_FW
+// Fallback LZ4 block decoder used only when building without native Blood firmware.
 static int lz4_block_decode(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap)
 {
     const uint8_t *ip = src, *iend = src + src_len;
@@ -137,9 +134,6 @@ bool frame_lz4_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size
     if (!src || !dst || src_len > (size_t)INT_MAX || expected > (size_t)INT_MAX) return false;
 #ifdef LARK_BLOOD_FW
     return lark_fw_lz4_decompress(src, src_len, dst, expected, (uint64_t)expected);
-#elif defined(ESP_PLATFORM)
-    int dec = LZ4_decompress_safe((const char *)src, (char *)dst, (int)src_len, (int)expected);
-    return dec == (int)expected;
 #else
     int dec = lz4_block_decode(src, src_len, dst, expected);
     return dec == (int)expected;

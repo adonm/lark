@@ -6,7 +6,7 @@
 namespace lark_fw
 
 pub const FW_VERSION_MAJOR: u32 = 0u32
-pub const FW_VERSION_MINOR: u32 = 34u32
+pub const FW_VERSION_MINOR: u32 = 35u32
 pub const FW_VERSION_PATCH: u32 = 0u32
 
 pub const FRAME_WIDTH: u64 = 360u64
@@ -17,10 +17,49 @@ pub const ANIM_TICKER_MAX_STRIP_W: u16 = 4096u16
 pub const ANIM_TICKER_MAX_H: u16 = 36u16
 pub const ANIM_TICKER_MAX_PIXELS: u32 = 131072u32
 
-/// Bidirectional ESP-IDF Hardware Abstraction Layer imported from C (`firmware/main/main.c`).
+/// Bidirectional ESP-IDF Hardware Abstraction Layer imported from C (`firmware/main/`).
 pub extern service EspHal {
+    // Timing, logging & lifecycle
     fn uptime_us() -> i64 = "lark_esp_hal_uptime_us"
     fn log_boot(major: u32, minor: u32, patch: u32, uptime_ms: u32) -> () = "lark_esp_hal_log_boot"
+    fn delay_ms(ms: u32) -> () = "lark_esp_hal_delay_ms"
+    fn restart() -> () = "lark_esp_hal_restart"
+
+    // Boot sequence & OTA health check
+    fn init_nvs_and_pm() -> () = "lark_esp_hal_init_nvs_and_pm"
+    fn init_wifi_identity() -> () = "lark_esp_hal_init_wifi_identity"
+    fn init_audio_and_media() -> () = "lark_esp_hal_init_audio_and_media"
+    fn init_display() -> () = "lark_esp_hal_init_display"
+    fn start_power_and_peripherals() -> () = "lark_esp_hal_start_power_and_peripherals"
+    fn start_net_wifi_ota() -> () = "lark_esp_hal_start_net_wifi_ota"
+    fn log_ready() -> () = "lark_esp_hal_log_ready"
+    fn ota_is_pending_verify() -> bool = "lark_esp_hal_ota_is_pending_verify"
+    fn ota_media_audio_ready() -> bool = "lark_esp_hal_ota_media_audio_ready"
+    fn ota_wait_connected(timeout_ms: u32) -> bool = "lark_esp_hal_ota_wait_connected"
+    fn ota_confirm_valid() -> bool = "lark_esp_hal_ota_confirm_valid"
+    fn ota_rollback_and_reboot() -> () = "lark_esp_hal_ota_rollback_and_reboot"
+
+    // Network protocol dispatch & offline self-heal
+    fn wifi_force_reconnect() -> () = "lark_esp_hal_wifi_force_reconnect"
+    fn net_on_welcome(session: u32, proto_ver: u8) -> () = "lark_esp_hal_net_on_welcome"
+    fn net_on_reject(reason: u8, msg: [u8]) -> () = "lark_esp_hal_net_on_reject"
+    fn net_display_frame(payload: [u8]) -> () = "lark_esp_hal_net_display_frame"
+    fn net_display_ticker(payload: [u8]) -> () = "lark_esp_hal_net_display_ticker"
+    fn net_display_vu(payload: [u8]) -> () = "lark_esp_hal_net_display_vu"
+    fn net_display_ui_state(payload: [u8]) -> () = "lark_esp_hal_net_display_ui_state"
+    fn net_display_brightness(level: u8) -> () = "lark_esp_hal_net_display_brightness"
+    fn net_rec_start(session: u32, rec_session: u16) -> () = "lark_esp_hal_net_rec_start"
+    fn net_rec_stop(cancelled: bool) -> () = "lark_esp_hal_net_rec_stop"
+    fn net_tts_start(session: u32, audio_id: u32) -> bool = "lark_esp_hal_net_tts_start"
+    fn net_tts_pcm(payload: [u8]) -> () = "lark_esp_hal_net_tts_pcm"
+    fn net_tts_close(is_end: bool, audio_id: u32) -> bool = "lark_esp_hal_net_tts_close"
+    fn net_chime(tone: u8) -> () = "lark_esp_hal_net_chime"
+    fn net_set_volume(level: u8) -> () = "lark_esp_hal_net_set_volume"
+    fn net_set_led(mode: u8, r: u8, g: u8, b: u8, period_ms: u16) -> () = "lark_esp_hal_net_set_led"
+    fn net_send_pong(session: u32, payload: [u8]) -> () = "lark_esp_hal_net_send_pong"
+
+    // Power management
+    fn power_enter_deep_sleep(pct: i32, mv: u32) -> () = "lark_esp_hal_power_enter_deep_sleep"
 }
 
 priv fn packed_version() -> u32 {
@@ -33,13 +72,17 @@ pub fn lark_fw_blood_version() -> u32 {
     packed_version()
 }
 
-/// Emits the startup telemetry log via `EspHal` (proving Blood -> ESP-IDF FFI on boot).
-@export("lark_fw_boot_banner")
-pub fn lark_fw_boot_banner() -> u32 needs { EspHal } {
+priv fn boot_banner_impl() -> u32 needs { EspHal } {
     let us = EspHal.uptime_us()
     let ms: u32 = if us > 0i64 { (us / 1000i64).to_u32() } else { 0u32 }
     EspHal.log_boot(FW_VERSION_MAJOR, FW_VERSION_MINOR, FW_VERSION_PATCH, ms)
     packed_version()
+}
+
+/// Emits the startup telemetry log via `EspHal` (proving Blood -> ESP-IDF FFI on boot).
+@export("lark_fw_boot_banner")
+pub fn lark_fw_boot_banner() -> u32 needs { EspHal } {
+    boot_banner_impl()
 }
 
 /// Swaps RGB565 host word to big-endian LCD framebuffer byte order (little-endian Xtensa u16).
@@ -416,7 +459,7 @@ pub fn lark_fw_ui_hit_test(
 // ---- Native host unit tests (verified before Xtensa cross-compile) ----------
 
 test "lark_fw: ticker scroll, RGB565 compositor, perceptual VU DSP, and VU bar rendering" {
-    assert lark_fw_blood_version() == 0x0000_2200u32
+    assert lark_fw_blood_version() == 0x0000_2300u32
     assert lark_fw_anim_ticker_scroll_px(100u64, 1000u16, 240u16, 200u16, 200u16, 48u16) == 0u16
     assert lark_fw_anim_ticker_scroll_px(1200u64, 1000u16, 240u16, 200u16, 200u16, 48u16) == 200u16
     assert lark_fw_anim_ticker_scroll_px(1200u64, 200u16, 240u16, 200u16, 200u16, 48u16) == 0u16

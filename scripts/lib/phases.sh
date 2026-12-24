@@ -122,9 +122,43 @@ phase_blood() {
     local -a fw_srcs
     fw_cc=$(resolve_asan_cc) || return 1
     cat >"$fw_ws/hal_stub.c" <<'EOF'
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 int64_t lark_esp_hal_uptime_us(void) { return 0; }
 void lark_esp_hal_log_boot(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { (void)a; (void)b; (void)c; (void)d; }
+void lark_esp_hal_delay_ms(uint32_t ms) { (void)ms; }
+void lark_esp_hal_restart(void) {}
+void lark_esp_hal_init_nvs_and_pm(void) {}
+void lark_esp_hal_init_wifi_identity(void) {}
+void lark_esp_hal_init_audio_and_media(void) {}
+void lark_esp_hal_init_display(void) {}
+void lark_esp_hal_start_power_and_peripherals(void) {}
+void lark_esp_hal_start_net_wifi_ota(void) {}
+void lark_esp_hal_log_ready(void) {}
+bool lark_esp_hal_ota_is_pending_verify(void) { return false; }
+bool lark_esp_hal_ota_media_audio_ready(void) { return true; }
+bool lark_esp_hal_ota_wait_connected(uint32_t ms) { (void)ms; return true; }
+bool lark_esp_hal_ota_confirm_valid(void) { return true; }
+void lark_esp_hal_ota_rollback_and_reboot(void) {}
+void lark_esp_hal_wifi_force_reconnect(void) {}
+void lark_esp_hal_net_on_welcome(uint32_t s, uint8_t v) { (void)s; (void)v; }
+void lark_esp_hal_net_on_reject(uint8_t r, const uint8_t *p, size_t n) { (void)r; (void)p; (void)n; }
+void lark_esp_hal_net_display_frame(const uint8_t *p, size_t n) { (void)p; (void)n; }
+void lark_esp_hal_net_display_ticker(const uint8_t *p, size_t n) { (void)p; (void)n; }
+void lark_esp_hal_net_display_vu(const uint8_t *p, size_t n) { (void)p; (void)n; }
+void lark_esp_hal_net_display_ui_state(const uint8_t *p, size_t n) { (void)p; (void)n; }
+void lark_esp_hal_net_display_brightness(uint8_t l) { (void)l; }
+void lark_esp_hal_net_rec_start(uint32_t s, uint16_t r) { (void)s; (void)r; }
+void lark_esp_hal_net_rec_stop(bool c) { (void)c; }
+bool lark_esp_hal_net_tts_start(uint32_t s, uint32_t a) { (void)s; (void)a; return true; }
+void lark_esp_hal_net_tts_pcm(const uint8_t *p, size_t n) { (void)p; (void)n; }
+bool lark_esp_hal_net_tts_close(bool e, uint32_t a) { (void)e; (void)a; return true; }
+void lark_esp_hal_net_chime(uint8_t t) { (void)t; }
+void lark_esp_hal_net_set_volume(uint8_t l) { (void)l; }
+void lark_esp_hal_net_set_led(uint8_t m, uint8_t r, uint8_t g, uint8_t b, uint16_t p) { (void)m; (void)r; (void)g; (void)b; (void)p; }
+void lark_esp_hal_net_send_pong(uint32_t s, const uint8_t *p, size_t n) { (void)s; (void)p; (void)n; }
+void lark_esp_hal_power_enter_deep_sleep(int32_t pct, uint32_t mv) { (void)pct; (void)mv; }
 EOF
     local -a fw_suites=(
         "firmware/tests/touch_gesture_test.c firmware/main/touch_gesture.c|touch_gesture"
@@ -137,6 +171,7 @@ EOF
         "firmware/tests/frame_test.c firmware/main/frame.c|frame"
         "firmware/tests/gfx_test.c firmware/main/gfx.c|gfx"
         "firmware/tests/display_logic_test.c|display_logic"
+        "firmware/tests/anim_logic_test.c|anim_logic"
         "firmware/tests/pbt_test.c firmware/main/frame.c firmware/main/touch_gesture.c|pbt"
     )
     for fw_entry in "${fw_suites[@]}"; do
@@ -148,7 +183,7 @@ EOF
             -lpthread -ldl -lm -o "$fw_ws/bin/$fw_bin" || return $?
         "$fw_ws/bin/$fw_bin" >/dev/null || return $?
     done
-    printf 'PASS blood firmware staticlib verified against all 11 host C + PBT suites\n'
+    printf 'PASS blood firmware staticlib verified against all 12 host C + PBT suites\n'
     printf 'PASS blood check, tests, and native builds\n'
 }
 

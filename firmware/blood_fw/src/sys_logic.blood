@@ -211,8 +211,7 @@ pub fn lark_fw_telemetry_status_interval_ms(sleeping: bool) -> i32 {
 
 /// Tracks sustained critically low battery while discharging (`strikes[0]` updated in place).
 /// Returns `true` once consecutive critical polls reach `POWER_LOW_STRIKES_REQUIRED`.
-@export("lark_fw_power_low_battery_update")
-pub fn lark_fw_power_low_battery_update(
+pub fn power_low_battery_update_impl(
     mut strikes: [u32],
     pct: i32,
     mv: u32,
@@ -230,6 +229,16 @@ pub fn lark_fw_power_low_battery_update(
         strikes[0u64] += 1u32
     }
     strikes[0u64] >= POWER_LOW_STRIKES_REQUIRED
+}
+
+@export("lark_fw_power_low_battery_update")
+pub fn lark_fw_power_low_battery_update(
+    mut strikes: [u32],
+    pct: i32,
+    mv: u32,
+    charging: bool,
+) -> bool {
+    power_low_battery_update_impl(mut strikes, pct, mv, charging)
 }
 
 // ---- Strict zero-heap /debug/* JSON parsers ---------------------------------

@@ -1,0 +1,355 @@
+/// Pure-Blood zero-heap Wire Protocol v2 codecs, full 14-message TCP dispatcher,
+/// select-timeout scheduler, and offline self-heal controller for ESP-VoCat (`net_client.c`).
+namespace lark_fw
+
+pub const PROTO_VERSION: u8 = 2u8
+pub const CODEC_RAW: u8 = 0u8
+pub const CODEC_LZ4: u8 = 1u8
+
+pub const REC_STOP: u8 = 0u8
+pub const REC_START: u8 = 1u8
+pub const REC_CANCEL: u8 = 2u8
+
+pub const TTS_STOP: u8 = 0u8
+pub const TTS_START: u8 = 1u8
+pub const TTS_END: u8 = 2u8
+
+pub const MSG_PING: u8 = 0x0fu8
+pub const MSG_WELCOME: u8 = 0x81u8
+pub const MSG_REJECT: u8 = 0x82u8
+pub const MSG_FRAME: u8 = 0x83u8
+pub const MSG_REC_CTRL: u8 = 0x86u8
+pub const MSG_TTS_CTRL: u8 = 0x87u8
+pub const MSG_TTS_PCM: u8 = 0x88u8
+pub const MSG_CHIME: u8 = 0x8au8
+pub const MSG_POWER: u8 = 0x8bu8
+pub const MSG_VOLUME: u8 = 0x8cu8
+pub const MSG_LED: u8 = 0x8du8
+pub const MSG_TICKER: u8 = 0x8eu8
+pub const MSG_VU: u8 = 0x8fu8
+pub const MSG_UI_STATE: u8 = 0x90u8
+
+pub const TELEMETRY_FLAG_SLEEPING: u8 = 1u8
+pub const TELEMETRY_FLAG_CHARGING: u8 = 2u8
+
+priv const ACK_RETRY_MS: i64 = 20i64
+priv const WAKE_POLL_MS: i64 = 50i64
+
+priv fn read_u16_le(src: [u8], off: u64) -> u16 {
+    src[off].to_u16() | (src[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(src: [u8], off: u64) -> u32 {
+    src[off].to_u32()
+        | (src[off + 1u64].to_u32() << 8u32)
+        | (src[off + 2u64].to_u32() << 16u32)
+        | (src[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn put_u16_le(mut dst: [u8], off: u64, v: u16) {
+    dst[off] = (v & 0xffu16).to_u8()
+    dst[off + 1u64] = (v >> 8u16).to_u8()
+}
+
+priv fn put_u32_le(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 0xffu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn clamp_str8_len(s: [u8]) -> u64 {
+    if s.len() > 255u64 { 255u64 } else { s.len() }
+}
+
+/// Encodes a Wire Protocol v2 `HELLO` payload (`11 + id + board + fw + token` bytes).
+/// Returns total encoded byte length, or `0` if `dst` is too small.
+@export("lark_fw_proto_encode_hello")
+pub fn lark_fw_proto_encode_hello(
+    mut dst: [u8],
+    proto_ver: u8,
+    flags: u8,
+    width: u16,
+    height: u16,
+    shape: u8,
+    terminal_id: [u8],
+    board: [u8],
+    firmware: [u8],
+    token: [u8],
+) -> u64 {
+    let id_n = clamp_str8_len(terminal_id)
+    let board_n = clamp_str8_len(board)
+    let fw_n = clamp_str8_len(firmware)
+    let tok_n = clamp_str8_len(token)
+    let total = 11u64 + id_n + board_n + fw_n + tok_n
+    if total > dst.len() {
+        return 0u64
+    }
+    dst[0u64] = proto_ver
+    dst[1u64] = flags
+    put_u16_le(mut dst, 2u64, width)
+    put_u16_le(mut dst, 4u64, height)
+    dst[6u64] = shape
+    dst[7u64] = id_n.to_u8()
+    dst[8u64] = board_n.to_u8()
+    dst[9u64] = fw_n.to_u8()
+    dst[10u64] = tok_n.to_u8()
+    let off: u64 = 11u64
+    for i in 0u64..id_n {
+        dst[off + i] = terminal_id[i]
+    }
+    off += id_n
+    for i in 0u64..board_n {
+        dst[off + i] = board[i]
+    }
+    off += board_n
+    for i in 0u64..fw_n {
+        dst[off + i] = firmware[i]
+    }
+    off += fw_n
+    for i in 0u64..tok_n {
+        dst[off + i] = token[i]
+    }
+    total
+}
+
+/// Encodes a `REC_PCM` payload (`2-byte LE session + pcm_bytes`).
+/// Returns total encoded byte length, or `0` on invalid size or overflow.
+@export("lark_fw_proto_encode_rec_pcm")
+pub fn lark_fw_proto_encode_rec_pcm(
+    mut dst: [u8],
+    session: u16,
+    pcm: [u8],
+) -> u64 {
+    let n = pcm.len()
+    if n > (PROTO_MAX_PAYLOAD.to_u64() - 2u64) {
+        return 0u64
+    }
+    let total = 2u64 + n
+    if total > dst.len() {
+        return 0u64
+    }
+    put_u16_le(mut dst, 0u64, session)
+    for i in 0u64..n {
+        dst[2u64 + i] = pcm[i]
+    }
+    total
+}
+
+priv fn clamp_i8_u8(v: i32) -> u8 {
+    let clamped = if v < -128i32 {
+        -128i32
+    } else if v > 127i32 {
+        127i32
+    } else {
+        v
+    }
+    clamped.to_i8().to_u8()
+}
+
+/// Packs the 12-byte `TELEMETRY` wire payload into `dst[0..12]`.
+@export("lark_fw_proto_pack_telemetry")
+pub fn lark_fw_proto_pack_telemetry(
+    mut dst: [u8],
+    wifi_rssi: i32,
+    battery_pct: i32,
+    cpu_pct: u32,
+    sleeping: bool,
+    charging: bool,
+    free_heap: u32,
+    uptime_s: u32,
+) -> bool {
+    if dst.len() < 12u64 {
+        return false
+    }
+    dst[0u64] = clamp_i8_u8(wifi_rssi)
+    dst[1u64] = clamp_i8_u8(battery_pct)
+    dst[2u64] = if cpu_pct > 100u32 { 100u8 } else { cpu_pct.to_u8() }
+    let flags: u8 = 0u8
+    if sleeping { flags = flags | TELEMETRY_FLAG_SLEEPING }
+    if charging { flags = flags | TELEMETRY_FLAG_CHARGING }
+    dst[3u64] = flags
+    put_u32_le(mut dst, 4u64, free_heap)
+    put_u32_le(mut dst, 8u64, uptime_s)
+    true
+}
+
+/// Decodes a `REJECT` payload into `out_reason[0]` and null-terminated `out_msg`.
+@export("lark_fw_proto_decode_reject")
+pub fn lark_fw_proto_decode_reject(
+    src: [u8],
+    mut out_reason: [u8],
+    mut out_msg: [u8],
+) -> bool {
+    if src.len() < 2u64 || out_reason.is_empty() {
+        return false
+    }
+    let msg_len = src[1u64].to_u64()
+    if src.len() != 2u64 + msg_len {
+        return false
+    }
+    out_reason[0u64] = src[0u64]
+    if !out_msg.is_empty() {
+        let cap = out_msg.len() - 1u64
+        let n = if msg_len < cap { msg_len } else { cap }
+        for i in 0u64..n {
+            out_msg[i] = src[2u64 + i]
+        }
+        out_msg[n] = 0u8
+    }
+    true
+}
+
+/// Computes the exact `lwip_select()` sleep timeout (ms) across telemetry, sensors,
+/// RX watchdog, pending TTS ack retry, and wake-socket fallback.
+@export("lark_fw_net_select_timeout_ms")
+pub fn lark_fw_net_select_timeout_ms(
+    now_us: i64,
+    last_rx_us: i64,
+    after_status_ms: i64,
+    after_sensors_ms: i64,
+    status_interval_ms: i64,
+    welcomed: bool,
+    sleeping: bool,
+    ack_waiting: bool,
+    has_wake_fd: bool,
+) -> i64 {
+    let now_ms = now_us / 1000i64
+    let rem = after_status_ms - now_ms
+    if rem < 1i64 { rem = 1i64 }
+    if rem > status_interval_ms { rem = status_interval_ms }
+    let sens_rem = after_sensors_ms - now_ms
+    if sens_rem < 1i64 { sens_rem = 1i64 }
+    if rem > sens_rem { rem = sens_rem }
+    let rx_rem = net_rx_timeout_ms_impl(welcomed, sleeping) - ((now_us - last_rx_us) / 1000i64)
+    if rx_rem < 1i64 { rx_rem = 1i64 }
+    if rem > rx_rem { rem = rx_rem }
+    if ack_waiting && rem > ACK_RETRY_MS { rem = ACK_RETRY_MS }
+    if !has_wake_fd && rem > WAKE_POLL_MS { rem = WAKE_POLL_MS }
+    if rem < 1i64 { 1i64 } else { rem }
+}
+
+/// Maps wire chime kind `0..=4` to audio tone ID `0..=4`, or `255` if unknown.
+priv fn map_chime_to_tone(kind: u8) -> u8 {
+    if kind <= 4u8 { kind } else { 255u8 }
+}
+
+/// Native Blood TCP Wire Protocol v2 message dispatcher (`handle_tcp_message` in `net_client.c`).
+/// Decodes all 14 server->device messages and invokes hardware/display/media effects via `EspHal`.
+@export("lark_fw_net_handle_msg")
+pub fn lark_fw_net_handle_msg(
+    session: u32,
+    msg_type: u8,
+    payload: [u8],
+) needs { EspHal } {
+    if msg_type == MSG_WELCOME {
+        if payload.len() == 1u64 && payload[0u64] == PROTO_VERSION {
+            EspHal.net_on_welcome(session, payload[0u64])
+        }
+        return
+    }
+    if msg_type == MSG_REJECT {
+        if payload.len() >= 2u64 {
+            let mlen = payload[1u64].to_u64()
+            if payload.len() == 2u64 + mlen {
+                EspHal.net_on_reject(payload[0u64], payload[2u64..(2u64 + mlen)])
+            }
+        }
+        return
+    }
+    if msg_type == MSG_FRAME {
+        EspHal.net_display_frame(payload)
+        return
+    }
+    if msg_type == MSG_TICKER {
+        EspHal.net_display_ticker(payload)
+        return
+    }
+    if msg_type == MSG_VU {
+        EspHal.net_display_vu(payload)
+        return
+    }
+    if msg_type == MSG_UI_STATE {
+        EspHal.net_display_ui_state(payload)
+        return
+    }
+    if msg_type == MSG_POWER {
+        if !payload.is_empty() {
+            EspHal.net_display_brightness(payload[0u64])
+        }
+        return
+    }
+    if msg_type == MSG_REC_CTRL {
+        if payload.len() != 3u64 { return }
+        let op = payload[0u64]
+        let rec_session = read_u16_le(payload, 1u64)
+        if op == REC_STOP || op == REC_CANCEL {
+            EspHal.net_rec_stop(op == REC_CANCEL)
+        } else if op == REC_START {
+            EspHal.net_rec_start(session, rec_session)
+        }
+        return
+    }
+    if msg_type == MSG_TTS_PCM {
+        EspHal.net_tts_pcm(payload)
+        return
+    }
+    if msg_type == MSG_TTS_CTRL {
+        if payload.len() != 5u64 { return }
+        let op = payload[0u64]
+        let audio_id = read_u32_le(payload, 1u64)
+        if op == TTS_START {
+            let _ = EspHal.net_tts_start(session, audio_id)
+        } else if op == TTS_END || op == TTS_STOP {
+            let _ = EspHal.net_tts_close(op == TTS_END, audio_id)
+        }
+        return
+    }
+    if msg_type == MSG_CHIME {
+        if !payload.is_empty() {
+            let tone = map_chime_to_tone(payload[0u64])
+            if tone != 255u8 {
+                EspHal.net_chime(tone)
+            }
+        }
+        return
+    }
+    if msg_type == MSG_VOLUME {
+        if !payload.is_empty() && payload[0u64] <= 100u8 {
+            EspHal.net_set_volume(payload[0u64])
+        }
+        return
+    }
+    if msg_type == MSG_LED {
+        if payload.len() == 6u64 {
+            let period_ms = read_u16_le(payload, 4u64)
+            EspHal.net_set_led(payload[0u64], payload[1u64], payload[2u64], payload[3u64], period_ms)
+        }
+        return
+    }
+    if msg_type == MSG_PING {
+        if payload.len() == 4u64 {
+            EspHal.net_send_pong(session, payload)
+        }
+        return
+    }
+}
+
+/// Runs the offline self-heal policy (`wifi_force_reconnect` at 2 min, clean `restart` at 5 min).
+/// `st[0]` = `offline_since_us`, `st[1]` = `wifi_cycled` (`0` or `1`).
+@export("lark_fw_net_offline_self_heal")
+pub fn lark_fw_net_offline_self_heal(mut st: [i64]) needs { EspHal } {
+    if st.len() < 2u64 { return }
+    let now_us = EspHal.uptime_us()
+    if st[0u64] == 0i64 {
+        st[0u64] = now_us
+    }
+    let act = net_offline_check_impl(now_us, st[0u64], st[1u64] != 0i64)
+    if act == NET_OFFLINE_CYCLE_WIFI {
+        st[1u64] = 1i64
+        EspHal.wifi_force_reconnect()
+    } else if act == NET_OFFLINE_REBOOT {
+        EspHal.delay_ms(100u32)
+        EspHal.restart()
+    }
+}

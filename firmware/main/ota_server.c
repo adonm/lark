@@ -25,6 +25,9 @@
 #include "telemetry_logic.h"
 #include "wifi.h"
 #include "net_client.h"
+#ifdef LARK_BLOOD_FW
+#include "lark_fw_blood.h"
+#endif
 
 static const char *TAG = "ota";
 
@@ -55,11 +58,18 @@ static bool require_token(httpd_req_t *request)
     size_t len = httpd_req_get_hdr_value_len(request, "X-Lark-Token");
     if (len && len == sizeof(expected) - 1 &&
         httpd_req_get_hdr_value_str(request, "X-Lark-Token", actual, sizeof(actual)) == ESP_OK) {
+#ifdef LARK_BLOOD_FW
+        if (lark_fw_ota_token_eq((const uint8_t *)expected, sizeof(expected) - 1,
+                                 (const uint8_t *)actual, len)) {
+            return true;
+        }
+#else
         unsigned diff = 0;
         for (size_t i = 0; i < len; ++i) {
             diff |= (unsigned char)expected[i] ^ (unsigned char)actual[i];
         }
         if (!diff) return true;
+#endif
     }
     text_response(request, "401 Unauthorized", "Invalid device token\n");
     return false;
@@ -188,12 +198,25 @@ static esp_err_t ota_upload_post(httpd_req_t *request)
     if (read_bytes(request, chunk, len) != ESP_OK) return ESP_FAIL;
     esp_app_desc_t image;
     memcpy(&image, chunk + desc_off, sizeof(image));
+#ifdef LARK_BLOOD_FW
+    {
+        const char *project = esp_app_get_description()->project_name;
+        uint8_t rc = lark_fw_ota_validate_header(
+            (uint64_t)request->content_len, (uint64_t)min_image, (uint64_t)target->size,
+            (const uint8_t *)&image, sizeof(image),
+            (const uint8_t *)project, strlen(project));
+        if (rc == 1) return text_response(request, "400 Bad Request", "Invalid image size\n");
+        if (rc == 2) return text_response(request, "400 Bad Request", "Invalid firmware image\n");
+        if (rc == 3) return text_response(request, "400 Bad Request", "Firmware is for a different board\n");
+    }
+#else
     if (image.magic_word != ESP_APP_DESC_MAGIC_WORD) {
         return text_response(request, "400 Bad Request", "Invalid firmware image\n");
     }
     if (!matching_board(&image)) {
         return text_response(request, "400 Bad Request", "Firmware is for a different board\n");
     }
+#endif
 
     esp_ota_handle_t update;
     esp_err_t err = esp_ota_begin(target, OTA_WITH_SEQUENTIAL_WRITES, &update);
@@ -343,8 +366,51 @@ esp_err_t ota_server_start(void)
     return err;
 }
 
+#ifdef LARK_BLOOD_FW
+bool lark_esp_hal_ota_is_pending_verify(void)
+{
+    return pending_verification();
+}
+
+bool lark_esp_hal_ota_media_audio_ready(void)
+{
+    bool ok = media_audio_ready();
+    if (!ok) {
+        ESP_LOGE(TAG, "Audio unavailable at OTA health check; continuing without rollback");
+    }
+    return ok;
+}
+
+bool lark_esp_hal_ota_wait_connected(uint32_t timeout_ms)
+{
+    if (net_client_connected()) return true;
+    return timeout_ms > 0 && net_client_wait_connected(timeout_ms);
+}
+
+bool lark_esp_hal_ota_confirm_valid(void)
+{
+    esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Confirmed OTA image after edge hello");
+        return true;
+    }
+    ESP_LOGE(TAG, "Confirm OTA image: %s", esp_err_to_name(err));
+    return false;
+}
+
+void lark_esp_hal_ota_rollback_and_reboot(void)
+{
+    ESP_LOGE(TAG, "OTA boot health check failed (edge=%d)", net_client_connected());
+    esp_err_t err = esp_ota_mark_app_invalid_rollback_and_reboot();
+    ESP_LOGE(TAG, "Roll back OTA image: %s", esp_err_to_name(err));
+}
+#endif
+
 void ota_check_boot(int64_t boot_us)
 {
+#ifdef LARK_BLOOD_FW
+    lark_fw_ota_check_boot(boot_us);
+#else
     if (!pending_verification()) return;
     // Roll back only if the edge never completes HELLO_OK within 45 s of
     // boot. Audio init is logged but not fatal: a codec fault must not roll
@@ -365,4 +431,5 @@ void ota_check_boot(int64_t boot_us)
     esp_err_t err = esp_ota_mark_app_invalid_rollback_and_reboot();
     ESP_LOGE(TAG, "Roll back OTA image: %s", esp_err_to_name(err));
     // USB flashes may have no known-good OTA image. Keep local recovery reachable.
+#endif
 }

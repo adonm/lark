@@ -217,3 +217,94 @@ test "lark_fw: peripherals IMU/sensors/LED, telemetry, low-battery, and debug JS
     lark_fw_debug_mic_abort(mut dm.items.slice_mut(0u64, 3u64), g1)
     assert dm[0u64] == 0u64 && dm[2u64] == 2u64
 }
+
+test "lark_fw: wire v2 codecs, select scheduler, OTA header/token, BQ27220 gauge, anim validators & audio RMS" {
+    // Wire HELLO encode
+    let hbuf: Vec<u8> = Vec.filled(64u64, 0u8)
+    let id = std.bytes.of_str("vocat-1234")
+    let brd = std.bytes.of_str("esp-vocat")
+    let fw = std.bytes.of_str("0.35.0")
+    let tok = std.bytes.of_str("tok")
+    let n = lark_fw_proto_encode_hello(
+        mut hbuf.items.slice_mut(0u64, 64u64),
+        2u8, 0x83u8, 360u16, 360u16, 0u8,
+        id.view_of(), brd.view_of(), fw.view_of(), tok.view_of(),
+    )
+    assert n == 11u64 + 10u64 + 9u64 + 6u64 + 3u64
+    assert hbuf[0u64] == 2u8 && hbuf[1u64] == 0x83u8 && hbuf[7u64] == 10u8 && hbuf[10u64] == 3u8
+
+    // REC_PCM encode & TELEMETRY pack
+    let rbuf: Vec<u8> = Vec.filled(16u64, 0u8)
+    let pcm: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    assert lark_fw_proto_encode_rec_pcm(mut rbuf.items.slice_mut(0u64, 16u64), 0x0201u16, pcm) == 6u64
+    assert rbuf[0u64] == 0x01u8 && rbuf[1u64] == 0x02u8 && rbuf[5u64] == 4u8
+
+    let tbuf: Vec<u8> = Vec.filled(12u64, 0u8)
+    assert lark_fw_proto_pack_telemetry(mut tbuf.items.slice_mut(0u64, 12u64), -55i32, 85i32, 120u32, true, true, 123456u32, 99u32)
+    assert tbuf[2u64] == 100u8 && tbuf[3u64] == 3u8
+
+    // REJECT decode
+    let rej_wire: [u8; 5] = [1u8, 3u8, 'b', 'a', 'd']
+    let rej_r: Vec<u8> = [0u8]
+    let rej_m: Vec<u8> = Vec.filled(8u64, 0u8)
+    assert lark_fw_proto_decode_reject(rej_wire, mut rej_r.items.slice_mut(0u64, 1u64), mut rej_m.items.slice_mut(0u64, 8u64))
+    assert rej_r[0u64] == 1u8 && rej_m[0u64] == 'b' && rej_m[3u64] == 0u8
+
+    // Select timeout scheduler
+    let rem = lark_fw_net_select_timeout_ms(10_000_000i64, 9_500_000i64, 15_000i64, 40_000i64, 5_000i64, true, false, false, true)
+    assert rem == 5_000i64
+    let rem_ack = lark_fw_net_select_timeout_ms(10_000_000i64, 9_500_000i64, 15_000i64, 40_000i64, 5_000i64, true, false, true, true)
+    assert rem_ack == 20i64
+
+    // Constant-time OTA token & image header validator
+    let t1 = std.bytes.of_str("secret-token-1")
+    let t2 = std.bytes.of_str("secret-token-2")
+    assert lark_fw_ota_token_eq(t1.view_of(), t1.view_of())
+    assert !lark_fw_ota_token_eq(t1.view_of(), t2.view_of())
+
+    let desc: Vec<u8> = Vec.filled(80u64, 0u8)
+    desc[0u64] = 0x32u8
+    desc[1u64] = 0x54u8
+    desc[2u64] = 0xcdu8
+    desc[3u64] = 0xabu8
+    desc[48u64] = 'l'
+    desc[49u64] = 'a'
+    desc[50u64] = 'r'
+    desc[51u64] = 'k'
+    let proj = std.bytes.of_str("lark")
+    assert lark_fw_ota_validate_header(1000u64, 300u64, 4_000_000u64, desc.view_of(), proj.view_of()) == 0u8
+    assert lark_fw_ota_validate_header(100u64, 300u64, 4_000_000u64, desc.view_of(), proj.view_of()) == 1u8
+    let other = std.bytes.of_str("other")
+    assert lark_fw_ota_validate_header(1000u64, 300u64, 4_000_000u64, desc.view_of(), other.view_of()) == 3u8
+
+    // BQ27220 gauge decode
+    let gout: Vec<i32> = [0i32, 0i32, 0i32]
+    assert lark_fw_power_decode_gauge(true, 4120u16, 94u16, 250u16, mut gout.items.slice_mut(0u64, 3u64))
+    assert gout[0u64] == 94i32 && gout[1u64] == 4120i32 && gout[2u64] == 1i32
+    assert !lark_fw_power_decode_gauge(true, 4120u16, 105u16, 0u16, mut gout.items.slice_mut(0u64, 3u64))
+    assert gout[0u64] == -1i32
+
+    // Anim validators & display frame header / paint wait
+    assert lark_fw_anim_ticker_cfg_valid(10u16, 20u16, 200u16, 24u16, 400u16, 1u8)
+    assert !lark_fw_anim_ticker_cfg_valid(10u16, 20u16, 200u16, 24u16, 400u16, 9u8)
+    assert lark_fw_anim_vu_cfg_valid(1u8, 60u16, 100u16, 120u16, 24u16)
+    assert lark_fw_anim_bounds_intersect(0i32, 0i32, 100i32, 100i32, 50u16, 50u16, 10u16, 10u16)
+    assert !lark_fw_anim_bounds_intersect(0i32, 0i32, 50i32, 50i32, 50u16, 50u16, 10u16, 10u16)
+
+    let fhdr: [u8; 11] = [0u8, 0u8, 0u8, 0u8, 0x68u8, 0x01u8, 0x68u8, 0x01u8, 5u8, 0u8, 1u8]
+    let fout: Vec<u16> = Vec.filled(6u64, 0u16)
+    assert lark_fw_display_validate_frame_hdr(fhdr, 327680u64, mut fout.items.slice_mut(0u64, 6u64))
+    assert fout[2u64] == 360u16 && fout[3u64] == 360u16 && fout[4u64] == 5u16 && fout[5u64] == 1u16
+    assert lark_fw_display_paint_wait_ms(true, false, false) == 0u32
+    assert lark_fw_display_paint_wait_ms(false, true, false) == 16u32
+    assert lark_fw_display_paint_wait_ms(false, false, true) == 250u32
+    assert lark_fw_display_paint_wait_ms(false, false, false) == 500u32
+
+    // Audio limit, fade plan, mix sample, and exact integer RMS
+    assert lark_fw_audio_record_limit() == 960_000u64
+    let fp: Vec<u64> = [0u64, 0u64]
+    lark_fw_audio_fade_plan(false, 500i16, mut fp.items.slice_mut(0u64, 2u64))
+    assert fp[0u64] == 1u64 && fp[1u64] == 1440u64
+    assert lark_fw_audio_mix_sample(30000i32, 100u32, true, 10000i16) == 32767i16
+    assert lark_fw_audio_rms_u32(1000u64 * 1000u64 * 100u64, 100u32) == 1000u32
+}
