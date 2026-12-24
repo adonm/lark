@@ -1190,5 +1190,46 @@ test "local_anim v0.30.0: emits SetVu/StartTicker/ClearTicker once and skips hos
         }
         assert vu_after == lark_proto.VU_MODE_OFF
         assert tk_after.is_empty()
+
+        // Regression: tapping listen or menu during subtle follow-up cancels old session and ignores stale RecEnd.
+        let gen = Shared.with_mutex(router.state) { st =>
+            match st.terminals.get_view("vocat-la") {
+                .Some(t) => t.listen_gen,
+                .None => 0u64,
+            }
+        }
+        assert router.try_begin_follow_up("vocat-la", gen, .Some(t0 + 2300i64))
+        let _ = router.handle_fast_edge_event(.RecStart { terminal_id: "vocat-la", session: 14u16 })
+
+        // Tapping listen while subtle follow-up is active emits CancelRec and keeps manual Recording across stale RecEnd(14).
+        let effs: Vec<UiEffect> = []
+        Shared.with_mutex(router.state) { mut st =>
+            if st.terminals.remove("vocat-la") is .Some(t) {
+                let env = build_ui_env(st, t0 + 2400i64)
+                handle_pointer(mut st.db, mut t, "listen", "", env, mut effs)
+                st.terminals.insert("vocat-la", move t)
+            }
+        }
+        assert has_cancel_rec(effs.view_of())
+        let _ = router.handle_fast_edge_event(.RecEnd { terminal_id: "vocat-la", session: 14u16, cancelled: true })
+        let still_manual_rec = Shared.with_mutex(router.state) { st =>
+            match st.terminals.get_view("vocat-la") {
+                .Some(t) => (t.mode is .Recording { follow_up: false, .. }),
+                .None => false,
+            }
+        }
+        assert still_manual_rec
+
+        // Opening Menu while recording stays in Menu when cancelled RecEnd(15) arrives.
+        let _ = router.handle_fast_edge_event(.RecStart { terminal_id: "vocat-la", session: 15u16 })
+        let _ = router.handle_fast_edge_event(.Tap { terminal_id: "vocat-la", action: "menu-open", arg: "menu", x: 250u16, y: 280u16 })
+        let _ = router.handle_fast_edge_event(.RecEnd { terminal_id: "vocat-la", session: 15u16, cancelled: true })
+        let still_in_menu = Shared.with_mutex(router.state) { st =>
+            match st.terminals.get_view("vocat-la") {
+                .Some(t) => (t.mode is .Drawer { drawer: .Menu, .. }),
+                .None => false,
+            }
+        }
+        assert still_in_menu
     }
 }

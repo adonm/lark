@@ -135,6 +135,7 @@ pub struct TerminalState {
     pub previous_brightness: u8 = DEFAULT_BRIGHTNESS,
     pub spec_seq: u64 = 0u64,
     pub listen_gen: u64 = 0u64,
+    pub active_rec_session: Option<u16> = .None,
     pub follow_up_streak: u32 = 0u32,
     pub follow_up_led_active: bool = false,
     pub active_card: Option<lark_pixel.CustomCardParams> = .None,
@@ -241,6 +242,9 @@ pub fn transition_mode(
     if (prev is .Recording { .. }) && !next_is_thinking_or_rec && reason != "rec_ended" && reason != "disconnect" {
         effects.push(UiEffect.CancelRec { terminal_id: state.id.clone() })
     }
+    if !(next is .Recording { .. }) || (prev is .Recording { .. }) {
+        state.active_rec_session = .None
+    }
     if !(next is .Recording { .. }) && !(next is .Speaking { .. }) {
         state.live_bars = []
         state.displayed_bars = []
@@ -309,6 +313,7 @@ pub fn abort_terminal(mut state: TerminalState) {
     state.work_phase = ""
     state.spec_seq += 1u64
     state.listen_gen += 1u64
+    state.active_rec_session = .None
     state.follow_up_streak = 0u32
     state.follow_up_led_active = false
     state.mode = TerminalMode.Idle
@@ -967,9 +972,14 @@ pub fn handle_pointer(
             effects.push(UiEffect.Notify)
             return
         }
+        let was_recording = state.mode is .Recording { .. }
         state.follow_up_streak = 0u32
         state.live_bars = []
         transition_mode(mut state, TerminalMode.Recording { intercom_target: .None, follow_up: false }, "rec_ended", mut effects)
+        if was_recording {
+            // Cancel any in-flight subtle follow-up capture on firmware before starting a manual-tap session.
+            effects.push(UiEffect.CancelRec { terminal_id: state.id.clone() })
+        }
         emit_render_home(mut db, mut state, LiveStatus.Recording, .None, env, mut effects)
         effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Tap })
         effects.push(UiEffect.StartRec {

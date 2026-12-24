@@ -1154,21 +1154,40 @@ pub fn Router.handle_fast_edge_event(
             }
             FastEventWork { follow_up: fu }
         }
-        .RecEnd { terminal_id, cancelled, .. } => {
+        .RecStart { terminal_id, session } => {
+            Shared.with_mutex(r.state) { mut st =>
+                if st.terminals.remove(terminal_id) is .Some(t) {
+                    if t.mode is .Recording { .. } {
+                        t.active_rec_session = .Some(session)
+                    }
+                    st.terminals.insert(terminal_id.clone(), move t)
+                }
+            }
+            FastEventWork {}
+        }
+        .RecEnd { terminal_id, session, cancelled } => {
             if cancelled {
                 let now_ms = wall_now_ms()
                 let effects: Vec<UiEffect> = []
                 Shared.with_mutex(r.state) { mut st =>
                     if st.terminals.remove(terminal_id) is .Some(t) {
-                        t.reply = .None
-                        transition_mode(mut t, TerminalMode.Idle, "rec_ended", mut effects)
-                        let env = build_ui_env(st, now_ms)
-                        emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+                        let matches_active = (t.mode is .Recording { .. }) && match t.active_rec_session {
+                            .Some(active_sid) => active_sid == session,
+                            .None => false,
+                        }
+                        if matches_active {
+                            t.reply = .None
+                            transition_mode(mut t, TerminalMode.Idle, "rec_ended", mut effects)
+                            let env = build_ui_env(st, now_ms)
+                            emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+                            effects.push(UiEffect.Notify)
+                        }
                         st.terminals.insert(terminal_id.clone(), move t)
-                        effects.push(UiEffect.Notify)
                     }
                 }
-                apply_ui_effects(r, effects)
+                if !effects.is_empty() {
+                    apply_ui_effects(r, effects)
+                }
             }
             FastEventWork {}
         }

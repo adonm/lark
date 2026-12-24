@@ -676,6 +676,11 @@ priv fn run_edge_event_pump(
                     }
                     .RecStart { terminal_id, session } => {
                         log_daemon("rec_start: ${terminal_id} session=${session}")
+                        let work = router.handle_fast_edge_event(.RecStart {
+                            terminal_id: terminal_id.clone(),
+                            session,
+                        })
+                        enqueue_fast_work(turn_sink, work)
                     }
                     .RecEnd { terminal_id, session, cancelled } => {
                         log_daemon("rec_end: ${terminal_id} session=${session} cancelled=${cancelled}")

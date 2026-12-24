@@ -1061,6 +1061,13 @@ priv fn registry_rec_start_mode(
         let .Some(st) = r.terminals.remove(terminal_id) else {
             return .Err(.NotFound { id: terminal_id.clone() })
         }
+        if st.active_capture is .Some(prev_cap) {
+            let cancel_payload = lark_proto.encode_rec_ctrl(lark_proto.RecCtrlMsg {
+                op: lark_proto.REC_OP_CANCEL,
+                session: prev_cap.session,
+            })
+            let _ = push_ctrl_packet(mut st, lark_proto.MSG_REC_CTRL, cancel_payload.view_of())
+        }
         let session = next_rec_session(mut st)
         let floor_opt: Option<f64> = if st.room_floor_ready && st.room_floor > 0.0 {
             .Some(st.room_floor)
