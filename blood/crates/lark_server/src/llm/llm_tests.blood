@@ -420,12 +420,20 @@ test "auth loads credentials from bsqlite opencode.db and auth.json and resolves
         let oai_cred = store.get_credential("openai")
         assert oai_cred.is_some()
 
-        // opencode-go DeepSeek -> OpenAI chat completions + x-opencode-org-id
+        // opencode-go DeepSeek -> OpenAI chat completions + x-opencode-org-id + session/client headers
         let ep_go_ds = resolve_endpoint(parse_model_spec(DEFAULT_PRIMARY)?, oc_cred, .None, .None)?
         assert ep_go_ds.url == "https://opencode.ai/zen/go/v1/chat/completions"
         assert ep_go_ds.protocol == ProviderProtocol.OpenAiChat
         assert ep_go_ds.bearer == .Some("acc-oc-1")
         assert ep_go_ds.headers.contains(("x-opencode-org-id", "org-42"))
+        assert ep_go_ds.headers.contains(("x-opencode-session", "lark-household"))
+        assert ep_go_ds.headers.contains(("x-opencode-session-id", "lark-household"))
+        assert ep_go_ds.headers.contains(("x-opencode-client", "lark"))
+
+        // Custom session_id flows through to opencode routing headers
+        let ep_go_stateless = resolve_endpoint(parse_model_spec(DEFAULT_PRIMARY)?, oc_cred, .None, .None, "lark-stateless")?
+        assert ep_go_stateless.headers.contains(("x-opencode-session", "lark-stateless"))
+        assert ep_go_stateless.headers.contains(("x-opencode-session-id", "lark-stateless"))
 
         // opencode-go Claude -> Anthropic messages + x-opencode-org-id
         let ep_go_cl = resolve_endpoint(parse_model_spec("opencode-go/claude-haiku-5-5")?, oc_cred, .None, .None)?

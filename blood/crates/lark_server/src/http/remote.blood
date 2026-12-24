@@ -663,7 +663,7 @@ priv fn handle_remote_api_mutation(
         let body = parse_json_object(req, true)?
         let raw_text = json_required_text(body, "text", 32_768u64, "Paste some calendar text first")?
         let use_llm = json_optional_bool(body, "use_llm")? ?? false
-        let (today, parsed, used_llm) = router.parse_calendar_text(raw_text, use_llm)
+        let res = router.parse_calendar_text(raw_text, use_llm)
         let existing = (try router.list_calendar_events()).ok() ?? []
         let dup_keys: Set<str> = Set.new()
         for ex in existing {
@@ -672,11 +672,14 @@ priv fn handle_remote_api_mutation(
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_bool("ok", true)
-        w.field_str("today", today)
-        w.field_bool("used_llm", used_llm)
+        w.field_str("today", res.today)
+        w.field_bool("used_llm", res.used_llm)
+        if res.warning is .Some(warn) {
+            w.field_str("warning", warn)
+        }
         w.key("events")
         w.begin_array()
-        for ev in parsed {
+        for ev in res.events {
             let is_dup = dup_keys.contains(calendar_dup_key(ev.start_date, ev.start_time, ev.title))
             w.begin_object()
             w.field_str("title", ev.title)

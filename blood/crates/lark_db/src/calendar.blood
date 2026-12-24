@@ -159,6 +159,12 @@ pub fn normalize_hhmm(raw: str) -> Option<str> {
         let h = (try std.num.parse_i64(parts[0u64].trim())).ok()?
         let m = (try std.num.parse_i64(parts[1u64].trim())).ok()?
         (h, m)
+    } else if parts.len() == 3u64 {
+        let h = (try std.num.parse_i64(parts[0u64].trim())).ok()?
+        let m = (try std.num.parse_i64(parts[1u64].trim())).ok()?
+        let sec = (try std.num.parse_i64(parts[2u64].trim())).ok()?
+        if sec < 0i64 || sec > 59i64 { return .None }
+        (h, m)
     } else if parts.len() == 1u64 && (is_am || is_pm) {
         let h = (try std.num.parse_i64(parts[0u64].trim())).ok()?
         (h, 0i64)
@@ -358,21 +364,25 @@ pub fn parse_calendar_lines(raw_text: str, today_ymd: str) -> Vec<CalendarEvent>
         let line = strip_bullet_prefix(raw_line)
         if line.is_empty() || line.starts_with("#") { continue }
 
-        // Extract optional trailing bracket recurrence `[weekly]` / `[daily]` / `[monthly]` / `[yearly]` / `[weekdays]`
+        // Extract optional recurrence tag `[weekly]` or `(weekly)` (and daily/weekdays/weekends/monthly/yearly)
         let r#recur: str = ""
         let work = line.clone()
-        for rtag in ["[weekly]", "[daily]", "[weekdays]", "[weekends]", "[monthly]", "[yearly]"] {
-            let low = std.text.lower(work)
-            if low.contains(rtag) {
-                let tv: view str = rtag[1u64..(rtag.len() - 1u64)]
-                r#recur = tv.to_owned()
-                if (try low.find(rtag)).ok() is .Some(pos) {
-                    let left: view str = work[0u64..pos]
-                    let right: view str = work[(pos + rtag.len())..work.len()]
-                    work = "${left.trim()} ${right.trim()}".trim()
+        for rname in ["weekly", "daily", "weekdays", "weekends", "monthly", "yearly"] {
+            let matched_tag = for rtag in ["[${rname}]", "(${rname})"] {
+                let low = std.text.lower(work)
+                if low.contains(rtag) {
+                    r#recur = rname.clone()
+                    if (try low.find(rtag)).ok() is .Some(pos) {
+                        let left: view str = work[0u64..pos]
+                        let right: view str = work[(pos + rtag.len())..work.len()]
+                        work = "${left.trim()} ${right.trim()}".trim()
+                    }
+                    break true
                 }
-                break
+            } else {
+                false
             }
+            if matched_tag { break }
         }
 
         let words = std.text.split_whitespace(work)
@@ -381,56 +391,104 @@ pub fn parse_calendar_lines(raw_text: str, today_ymd: str) -> Vec<CalendarEvent>
         let idx: u64 = 0u64
         let start_date: str = ""
         let recur_days: str = ""
+        let w0 = std.text.lower(words[0u64].replace(",", "").replace(":", ""))
 
-        // Pattern A: `YYYY-MM-DD`
-        if parse_ymd(words[0u64].replace(",", "")) is .Some((y, m, d)) {
-            start_date = format_ymd(y, m, d)
+        // Strip leading `"Every"` for recurrence lines (`Every Tue 6pm Bins out`, `Every day 8am Meds`)
+        let had_every = false
+        if w0 == "every" && words.len() >= 3u64 {
+            had_every = true
             idx = 1u64
-        } else if words.len() >= 3u64 && month_name_to_num(words[0u64]) is .Some(m) {
-            // Pattern B: `Dec 28` or `Dec 28, 2026`
-            let d_s = strip_day_ordinal(words[1u64].replace(",", ""))
-            if (try std.num.parse_i64(d_s)).ok() is .Some(d) && d >= 1i64 && d <= 31i64 {
-                let y = ty
+            let w1 = std.text.lower(words[1u64].replace(",", "").replace(":", ""))
+            if w1 == "day" || w1 == "daily" {
+                start_date = today_ymd.clone()
+                if r#recur.is_empty() { r#recur = "daily" }
                 idx = 2u64
-                if idx < words.len() {
-                    if (try std.num.parse_i64(words[idx].replace(",", ""))).ok() is .Some(yy) && yy >= 2020i64 && yy <= 2199i64 {
-                        y = yy
-                        idx += 1u64
-                    } else if m < tm {
-                        y = ty + 1i64
-                    }
-                }
-                if d <= days_in_month(y, m) {
-                    start_date = format_ymd(y, m, d)
-                }
-            }
-        } else if words.len() >= 3u64 && month_name_to_num(words[1u64].replace(",", "")) is .Some(m) {
-            // Pattern C: `28 Dec` or `28 Dec 2026`
-            let d_s = strip_day_ordinal(words[0u64])
-            if (try std.num.parse_i64(d_s)).ok() is .Some(d) && d >= 1i64 && d <= 31i64 {
-                let y = ty
+            } else if w1 == "weekday" || w1 == "weekdays" {
+                start_date = today_ymd.clone()
+                if r#recur.is_empty() { r#recur = "weekdays" }
                 idx = 2u64
-                if idx < words.len() {
-                    if (try std.num.parse_i64(words[idx].replace(",", ""))).ok() is .Some(yy) && yy >= 2020i64 && yy <= 2199i64 {
-                        y = yy
-                        idx += 1u64
-                    } else if m < tm {
-                        y = ty + 1i64
-                    }
-                }
-                if d <= days_in_month(y, m) {
-                    start_date = format_ymd(y, m, d)
-                }
+            } else if w1 == "weekend" || w1 == "weekends" {
+                start_date = today_ymd.clone()
+                if r#recur.is_empty() { r#recur = "weekends" }
+                idx = 2u64
             }
-        } else if weekday_name_to_dow(words[0u64].replace(",", "").replace(":", "")) is .Some(wd) {
-            // Pattern D: `Thu 3:30pm Swimming` (defaults to next occurrence of weekday)
-            let delta = (wd - today_dow + 7i64) % 7i64
-            let (ny, nm, nd) = days_to_ymd(today_days + delta)
+        } else if w0 == "today" {
+            start_date = today_ymd.clone()
+            idx = 1u64
+        } else if w0 == "tomorrow" {
+            let (ny, nm, nd) = days_to_ymd(today_days + 1i64)
             start_date = format_ymd(ny, nm, nd)
-            if r#recur == "weekly" {
-                recur_days = std.text.lower(dow_short(wd))
-            }
             idx = 1u64
+        } else if w0 == "daily" || w0 == "weekdays" || w0 == "weekends" {
+            start_date = today_ymd.clone()
+            if r#recur.is_empty() { r#recur = w0.clone() }
+            idx = 1u64
+        }
+
+        // Skip redundant leading weekday when immediately followed by an explicit date (`Fri, Dec 25 ...` / `Thu 24 Dec ...`)
+        if start_date.is_empty() && !had_every && idx + 2u64 < words.len() && weekday_name_to_dow(words[idx].replace(",", "").replace(":", "")).is_some() {
+            let next0 = words[idx + 1u64].replace(",", "").replace(":", "")
+            let next1 = words[idx + 2u64].replace(",", "").replace(":", "")
+            if parse_ymd(next0).is_some() || month_name_to_num(next0).is_some() || month_name_to_num(next1).is_some() {
+                idx += 1u64
+            }
+        }
+
+        if start_date.is_empty() && idx < words.len() {
+            let tok0 = words[idx].replace(",", "").replace(":", "")
+            // Pattern A: `YYYY-MM-DD`
+            if parse_ymd(tok0) is .Some((y, m, d)) {
+                start_date = format_ymd(y, m, d)
+                idx += 1u64
+            } else if idx + 2u64 < words.len() && month_name_to_num(tok0) is .Some(m) {
+                // Pattern B: `Dec 28` or `Dec 28, 2026`
+                let d_s = strip_day_ordinal(words[idx + 1u64].replace(",", "").replace(":", ""))
+                if (try std.num.parse_i64(d_s)).ok() is .Some(d) && d >= 1i64 && d <= 31i64 {
+                    let y = ty
+                    idx += 2u64
+                    if idx < words.len() {
+                        if (try std.num.parse_i64(words[idx].replace(",", "").replace(":", ""))).ok() is .Some(yy) && yy >= 2020i64 && yy <= 2199i64 {
+                            y = yy
+                            idx += 1u64
+                        } else if m < tm {
+                            y = ty + 1i64
+                        }
+                    }
+                    if d <= days_in_month(y, m) {
+                        start_date = format_ymd(y, m, d)
+                    }
+                }
+            } else if idx + 2u64 < words.len() && month_name_to_num(words[idx + 1u64].replace(",", "").replace(":", "")) is .Some(m) {
+                // Pattern C: `28 Dec` or `28 Dec 2026`
+                let d_s = strip_day_ordinal(tok0)
+                if (try std.num.parse_i64(d_s)).ok() is .Some(d) && d >= 1i64 && d <= 31i64 {
+                    let y = ty
+                    idx += 2u64
+                    if idx < words.len() {
+                        if (try std.num.parse_i64(words[idx].replace(",", "").replace(":", ""))).ok() is .Some(yy) && yy >= 2020i64 && yy <= 2199i64 {
+                            y = yy
+                            idx += 1u64
+                        } else if m < tm {
+                            y = ty + 1i64
+                        }
+                    }
+                    if d <= days_in_month(y, m) {
+                        start_date = format_ymd(y, m, d)
+                    }
+                }
+            } else if weekday_name_to_dow(tok0) is .Some(wd) {
+                // Pattern D: `Thu 3:30pm Swimming` or `Every Tue 6pm Bins out`
+                let delta = (wd - today_dow + 7i64) % 7i64
+                let (ny, nm, nd) = days_to_ymd(today_days + delta)
+                start_date = format_ymd(ny, nm, nd)
+                if had_every && r#recur.is_empty() {
+                    r#recur = "weekly"
+                }
+                if r#recur == "weekly" {
+                    recur_days = std.text.lower(dow_short(wd))
+                }
+                idx += 1u64
+            }
         }
 
         if start_date.is_empty() || idx >= words.len() { continue }

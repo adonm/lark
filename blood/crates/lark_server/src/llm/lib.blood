@@ -460,16 +460,29 @@ pub fn Brain.complete_stateless(
     let last_err: Option<LlmError> = .None
     for i in 0u64..2u64 {
         let model = candidates[i]
-        let res: Result<StreamStepResult, LlmError> = try {
-            let cred = brain.auth.resolve_fresh_credential(model.provider_id, now_ms)?
-            let ov = brain.auth.find_override(model.provider_id)
-            let endpoint = resolve_endpoint(model, cred, ov, brain.auth.env_base_url)?
-            stream_completion(endpoint, model, msgs.view_of(), false, 15_000u64, { _ => () }, .None)?
-        }
-        match res {
-            .Ok(step) => return step.text,
-            .Err(e) => {
-                last_err = .Some(e)
+        let retried_401 = false
+        loop {
+            let res: Result<StreamStepResult, LlmError> = try {
+                let cred = brain.auth.resolve_fresh_credential(model.provider_id, now_ms)?
+                let ov = brain.auth.find_override(model.provider_id)
+                let endpoint = resolve_endpoint(model, cred, ov, brain.auth.env_base_url, "lark-stateless")?
+                stream_completion(endpoint, model, msgs.view_of(), false, 60_000u64, { _ => () }, .None)?
+            }
+            match res {
+                .Ok(step) => return step.text,
+                .Err(LlmError.Http { status: 401u16, msg }) => {
+                    if !retried_401 {
+                        retried_401 = true
+                        let _ = brain.auth.reload_from_disk(true)
+                        continue
+                    }
+                    last_err = .Some(LlmError.Http { status: 401u16, msg })
+                    break
+                }
+                .Err(e) => {
+                    last_err = .Some(e)
+                    break
+                }
             }
         }
     }

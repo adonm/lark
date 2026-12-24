@@ -665,6 +665,7 @@ pub fn resolve_endpoint(
     cred: Option<StoredCredential>,
     custom_override: Option<ProviderOverride>,
     env_base_url: Option<str>,
+    session_id: str = "lark-household",
 ) -> ResolvedEndpoint fails { LlmError } {
     let (token_opt, meta_json, is_oauth) = cred_token_and_meta(cred)
     let headers: Vec<(str, str)> = []
@@ -707,6 +708,10 @@ pub fn resolve_endpoint(
     // 2. OpenCode Go & OpenCode Zen.
     if p == "opencode-go" || p == "opencode" {
         let base = if p == "opencode-go" { OPENCODE_GO_BASE } else { OPENCODE_ZEN_BASE }
+        let eff_sid = if session_id.trim().is_empty() { "lark-household" } else { session_id.trim() }
+        headers.push(("x-opencode-session", eff_sid.clone()))
+        headers.push(("x-opencode-session-id", eff_sid))
+        headers.push(("x-opencode-client", "lark"))
         if metadata_field_str(meta_json, "orgID") is .Some(org_id) {
             headers.push(("x-opencode-org-id", org_id))
         }

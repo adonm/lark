@@ -876,6 +876,11 @@ pub fn run_agentic_loop(
     let saved_msg_len = messages.len()
     let current = primary_model.clone()
     let attempt: u64 = 0u64
+    let req_sid = if tool_ctx.session_id.is_empty() {
+        "lark-household"
+    } else {
+        tool_ctx.session_id.clone()
+    }
 
     loop {
         let full: str = ""
@@ -898,18 +903,7 @@ pub fn run_agentic_loop(
             let now_ms = current_now_ms(tool_ctx)
             let cred = auth.resolve_fresh_credential(current.provider_id, now_ms)?
             let ov = auth.find_override(current.provider_id)
-            let endpoint = resolve_endpoint(current, cred, ov, auth.env_base_url)?
-            let p_lower = std.text.lower(current.provider_id)
-            if p_lower == "opencode-go" || p_lower == "opencode" {
-                let sid = if tool_ctx.session_id.is_empty() {
-                    "lark-household"
-                } else {
-                    tool_ctx.session_id.clone()
-                }
-                endpoint.headers.push(("x-opencode-session", sid.clone()))
-                endpoint.headers.push(("x-opencode-session-id", sid))
-                endpoint.headers.push(("x-opencode-client", "lark"))
-            }
+            let endpoint = resolve_endpoint(current, cred, ov, auth.env_base_url, req_sid)?
 
             // Only apply stall timeout on the initial primary step before first token.
             let step_stall = if attempt == 0u64 && steps == 0u64 && !saw_first { stall_ms } else { 0u64 }

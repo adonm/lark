@@ -664,13 +664,17 @@ test "lark_db: calendar_events CRUD, recurrence expansion, bulk line parser, and
         assert occs[0u64].date == "2026-12-24" && occs[0u64].weekday == "Thu"
 
         // 2. Bulk wall-calendar line parser
-        let raw = "- 2026-12-28 09:30-10:30 Dentist (Lyra) @Clinic\n- Dec 29 18:00 Family dinner\n- Thu 3:30pm Swimming (Lyra) [weekly]\n"
+        let raw = "- 2026-12-28 09:30-10:30 Dentist (Lyra) @Clinic\n- Dec 29 18:00 Family dinner\n- Thu 3:30pm Swimming (Lyra) [weekly]\n- 2026-05-03 09:00 Soccer (weekly) (Max)\n- Every Tue 6pm Bins out\n- Tomorrow 15:00:00 Vet visit\n- Fri, Dec 25 Christmas lunch\n"
         let parsed = parse_calendar_lines(raw, "2026-12-24")
-        assert parsed.len() == 3u64
+        assert parsed.len() == 7u64
         assert parsed[0u64].start_date == "2026-12-28" && parsed[0u64].start_time == "09:30" && parsed[0u64].end_time == "10:30"
         assert parsed[0u64].who == "Lyra" && parsed[0u64].location == "Clinic"
         assert parsed[1u64].start_date == "2026-12-29" && parsed[1u64].title == "Family dinner"
         assert parsed[2u64].r#recur == "weekly" && parsed[2u64].start_time == "15:30"
+        assert parsed[3u64].start_date == "2026-05-03" && parsed[3u64].r#recur == "weekly" && parsed[3u64].who == "Max"
+        assert parsed[4u64].start_date == "2026-12-29" && parsed[4u64].start_time == "18:00" && parsed[4u64].r#recur == "weekly" && parsed[4u64].recur_days == "tue" && parsed[4u64].title == "Bins out"
+        assert parsed[5u64].start_date == "2026-12-25" && parsed[5u64].start_time == "15:00" && parsed[5u64].title == "Vet visit"
+        assert parsed[6u64].start_date == "2026-12-25" && parsed[6u64].title == "Christmas lunch"
 
         // 3. Delete event
         assert db.delete_calendar_event(e1.id)?

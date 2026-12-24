@@ -838,6 +838,27 @@ test "esp-vocat ignores phantom capacitive shell buttons while hardware mute wor
     }
 }
 
+test "parse_llm_calendar_json handles fenced arrays, events wrapper, ISO timestamps, and array fields" {
+    let fenced = "```json\n[{\"title\":\"Dentist\",\"start_date\":\"2026-12-25T15:00:00\",\"start_time\":\"\",\"recur\":\"weekly\",\"recur_days\":[\"tue\",\"thu\"],\"who\":[\"Lyra\",\"Max\"]}]\n```"
+    let r1 = parse_llm_calendar_json(fenced)
+    assert r1 is .Some(evs) && evs.len() == 1u64
+        && evs[0u64].title == "Dentist"
+        && evs[0u64].start_date == "2026-12-25"
+        && evs[0u64].start_time == "15:00"
+        && evs[0u64].r#recur == "weekly"
+        && evs[0u64].recur_days == "tue,thu"
+        && evs[0u64].who == "Lyra, Max"
+
+    let wrapped = "{\"events\":[{\"title\":\"Bins\",\"start_date\":\"2026-12-29\",\"start_time\":\"18:00:00\",\"recur\":\"weekly\"}]}"
+    let r2 = parse_llm_calendar_json(wrapped)
+    assert r2 is .Some(evs2) && evs2.len() == 1u64 && evs2[0u64].start_time == "18:00"
+
+    let empty_ok = parse_llm_calendar_json("[]")
+    assert empty_ok is .Some(evs3) && evs3.is_empty()
+
+    assert parse_llm_calendar_json("Sorry, I cannot do that.").is_none()
+}
+
 // ---- pkg/verify VoCat UI mode machine model & transition conformance --------
 
 @derive(Copy, Eq, Hash)

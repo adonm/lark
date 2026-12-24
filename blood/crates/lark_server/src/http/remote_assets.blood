@@ -769,21 +769,36 @@ pub const REMOTE_LIVE_JS: str = r#"/* Lark Household Instrument — progressive 
         },
         body: JSON.stringify({ text: raw, use_llm: useLlm })
       })
-        .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })
+        .then(function (r) {
+          return r.text().then(function (txt) {
+            var d = null;
+            try { d = JSON.parse(txt); } catch (e) { d = null; }
+            return { ok: r.ok, status: r.status, data: d };
+          });
+        })
         .then(function (res) {
           btnQuick.disabled = false;
           btnLlm.disabled = false;
           if (!res.ok) {
-            setStatus((res.data && res.data.error) || "Could not parse text.");
+            setStatus((res.data && res.data.error) || ("Could not parse text (HTTP " + res.status + ")."));
             return;
           }
           var evs = (res.data && res.data.events) || [];
+          var warn = (res.data && res.data.warning) || "";
           var dups = buildPreviewRows(evs);
           if (evs.length === 0) {
-            setStatus("No dated events found. Try 'Parse with Lark' for freeform text.");
+            if (warn) {
+              setStatus(warn);
+            } else if (useLlm) {
+              setStatus("Lark found no dated events in that text.");
+            } else {
+              setStatus("No dated events found. Try 'Parse with Lark' for freeform text.");
+            }
           } else {
             var mode = res.data.used_llm ? "Lark LLM" : "Quick parser";
-            setStatus(mode + " found " + evs.length + " event" + (evs.length === 1 ? "" : "s") + (dups > 0 ? " (" + dups + " already on calendar)." : "."));
+            var msg = mode + " found " + evs.length + " event" + (evs.length === 1 ? "" : "s") + (dups > 0 ? " (" + dups + " already on calendar)." : ".");
+            if (warn) msg += " (" + warn + ")";
+            setStatus(msg);
           }
         })
         .catch(function () {
