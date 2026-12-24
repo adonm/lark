@@ -200,10 +200,7 @@ pub fn lark_fw_proto_decode_reject(
     true
 }
 
-/// Computes the exact `lwip_select()` sleep timeout (ms) across telemetry, sensors,
-/// RX watchdog, pending TTS ack retry, and wake-socket fallback.
-@export("lark_fw_net_select_timeout_ms")
-pub fn lark_fw_net_select_timeout_ms(
+pub fn net_select_timeout_ms_impl(
     now_us: i64,
     last_rx_us: i64,
     after_status_ms: i64,
@@ -227,6 +224,26 @@ pub fn lark_fw_net_select_timeout_ms(
     if ack_waiting && rem > ACK_RETRY_MS { rem = ACK_RETRY_MS }
     if !has_wake_fd && rem > WAKE_POLL_MS { rem = WAKE_POLL_MS }
     if rem < 1i64 { 1i64 } else { rem }
+}
+
+/// Computes the exact `lwip_select()` sleep timeout (ms) across telemetry, sensors,
+/// RX watchdog, pending TTS ack retry, and wake-socket fallback.
+@export("lark_fw_net_select_timeout_ms")
+pub fn lark_fw_net_select_timeout_ms(
+    now_us: i64,
+    last_rx_us: i64,
+    after_status_ms: i64,
+    after_sensors_ms: i64,
+    status_interval_ms: i64,
+    welcomed: bool,
+    sleeping: bool,
+    ack_waiting: bool,
+    has_wake_fd: bool,
+) -> i64 {
+    net_select_timeout_ms_impl(
+        now_us, last_rx_us, after_status_ms, after_sensors_ms, status_interval_ms,
+        welcomed, sleeping, ack_waiting, has_wake_fd,
+    )
 }
 
 /// Maps wire chime kind `0..=4` to audio tone ID `0..=4`, or `255` if unknown.
@@ -335,10 +352,7 @@ pub fn lark_fw_net_handle_msg(
     }
 }
 
-/// Runs the offline self-heal policy (`wifi_force_reconnect` at 2 min, clean `restart` at 5 min).
-/// `st[0]` = `offline_since_us`, `st[1]` = `wifi_cycled` (`0` or `1`).
-@export("lark_fw_net_offline_self_heal")
-pub fn lark_fw_net_offline_self_heal(mut st: [i64]) needs { EspHal } {
+pub fn net_offline_self_heal_impl(mut st: [i64]) needs { EspHal } {
     if st.len() < 2u64 { return }
     let now_us = EspHal.uptime_us()
     if st[0u64] == 0i64 {
@@ -352,4 +366,11 @@ pub fn lark_fw_net_offline_self_heal(mut st: [i64]) needs { EspHal } {
         EspHal.delay_ms(100u32)
         EspHal.restart()
     }
+}
+
+/// Runs the offline self-heal policy (`wifi_force_reconnect` at 2 min, clean `restart` at 5 min).
+/// `st[0]` = `offline_since_us`, `st[1]` = `wifi_cycled` (`0` or `1`).
+@export("lark_fw_net_offline_self_heal")
+pub fn lark_fw_net_offline_self_heal(mut st: [i64]) needs { EspHal } {
+    net_offline_self_heal_impl(mut st)
 }

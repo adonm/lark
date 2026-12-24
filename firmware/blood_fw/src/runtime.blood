@@ -96,10 +96,7 @@ pub fn lark_fw_ota_validate_header(
     0u8
 }
 
-/// Validates and decodes raw BQ27220 I2C gauge readings into `out[0..3]` = `[pct, mv, charging(0/1)]`.
-/// Sets `out = [-1, 0, 0]` and returns `false` if reading failed or is out of range.
-@export("lark_fw_power_decode_gauge")
-pub fn lark_fw_power_decode_gauge(
+pub fn power_decode_gauge_impl(
     read_ok: bool,
     mv: u16,
     soc: u16,
@@ -122,9 +119,20 @@ pub fn lark_fw_power_decode_gauge(
     true
 }
 
-/// Executes one power-monitor tick: updates low-battery strike count and triggers deep sleep via `EspHal`.
-@export("lark_fw_power_step")
-pub fn lark_fw_power_step(
+/// Validates and decodes raw BQ27220 I2C gauge readings into `out[0..3]` = `[pct, mv, charging(0/1)]`.
+/// Sets `out = [-1, 0, 0]` and returns `false` if reading failed or is out of range.
+@export("lark_fw_power_decode_gauge")
+pub fn lark_fw_power_decode_gauge(
+    read_ok: bool,
+    mv: u16,
+    soc: u16,
+    avg_current_raw: u16,
+    mut out: [i32],
+) -> bool {
+    power_decode_gauge_impl(read_ok, mv, soc, avg_current_raw, mut out)
+}
+
+pub fn power_step_impl(
     mut strikes: [u32],
     pct: i32,
     mv: u32,
@@ -135,6 +143,17 @@ pub fn lark_fw_power_step(
         return true
     }
     false
+}
+
+/// Executes one power-monitor tick: updates low-battery strike count and triggers deep sleep via `EspHal`.
+@export("lark_fw_power_step")
+pub fn lark_fw_power_step(
+    mut strikes: [u32],
+    pct: i32,
+    mv: u32,
+    charging: bool,
+) -> bool needs { EspHal } {
+    power_step_impl(mut strikes, pct, mv, charging)
 }
 
 // ---- Animation & display validators (100% of anim_logic.h + display.c) ----
@@ -241,9 +260,7 @@ pub fn lark_fw_display_validate_frame_hdr(
     true
 }
 
-/// Computes `paint_task` notification wait timeout in milliseconds (`0` = immediate, `16` = 60 FPS anim, `250` = native UI clock, `500` = idle).
-@export("lark_fw_display_paint_wait_ms")
-pub fn lark_fw_display_paint_wait_ms(
+pub fn display_paint_wait_ms_impl(
     has_queued_or_dirty: bool,
     has_anim: bool,
     ui_active: bool,
@@ -257,6 +274,16 @@ pub fn lark_fw_display_paint_wait_ms(
     } else {
         500u32
     }
+}
+
+/// Computes `paint_task` notification wait timeout in milliseconds (`0` = immediate, `16` = 60 FPS anim, `250` = native UI clock, `500` = idle).
+@export("lark_fw_display_paint_wait_ms")
+pub fn lark_fw_display_paint_wait_ms(
+    has_queued_or_dirty: bool,
+    has_anim: bool,
+    ui_active: bool,
+) -> u32 {
+    display_paint_wait_ms_impl(has_queued_or_dirty, has_anim, ui_active)
 }
 
 // ---- Remaining audio_logic.h & zero-libm TTS RMS ----
@@ -320,11 +347,15 @@ priv fn isqrt64(x_in: u64) -> u64 {
     res
 }
 
-/// Computes `floor(sqrt(sum_sq / total_samples))` with zero floating-point / libm calls.
-@export("lark_fw_audio_rms_u32")
-pub fn lark_fw_audio_rms_u32(sum_sq: u64, total_samples: u32) -> u32 {
+pub fn audio_rms_u32_impl(sum_sq: u64, total_samples: u32) -> u32 {
     if total_samples == 0u32 {
         return 0u32
     }
     isqrt64(sum_sq / total_samples.to_u64()).to_u32()
+}
+
+/// Computes `floor(sqrt(sum_sq / total_samples))` with zero floating-point / libm calls.
+@export("lark_fw_audio_rms_u32")
+pub fn lark_fw_audio_rms_u32(sum_sq: u64, total_samples: u32) -> u32 {
+    audio_rms_u32_impl(sum_sq, total_samples)
 }

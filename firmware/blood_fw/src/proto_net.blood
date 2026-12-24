@@ -185,15 +185,19 @@ pub fn lark_fw_proto_parse_edge_url(
     true
 }
 
-/// Computes the next bounded exponential reconnect backoff delay in milliseconds.
-@export("lark_fw_net_backoff_next")
-pub fn lark_fw_net_backoff_next(current_ms: i32) -> i32 {
+pub fn net_backoff_next_impl(current_ms: i32) -> i32 {
     let cur = if current_ms < NET_BACKOFF_MIN_MS { NET_BACKOFF_MIN_MS } else { current_ms }
     if cur >= NET_BACKOFF_MAX_MS || cur > NET_BACKOFF_STEP_AT_MS {
         return NET_BACKOFF_MAX_MS
     }
     let next = cur * 2i32
     if next > NET_BACKOFF_MAX_MS { NET_BACKOFF_MAX_MS } else { next }
+}
+
+/// Computes the next bounded exponential reconnect backoff delay in milliseconds.
+@export("lark_fw_net_backoff_next")
+pub fn lark_fw_net_backoff_next(current_ms: i32) -> i32 {
+    net_backoff_next_impl(current_ms)
 }
 
 /// Returns the client-side RX liveness deadline in milliseconds.
@@ -207,10 +211,14 @@ pub fn lark_fw_net_rx_timeout_ms(welcomed: bool, sleeping: bool) -> i64 {
     net_rx_timeout_ms_impl(welcomed, sleeping)
 }
 
+pub fn net_rx_timed_out_impl(now_us: i64, last_rx_us: i64, welcomed: bool, sleeping: bool) -> bool {
+    (now_us - last_rx_us) > net_rx_timeout_ms_impl(welcomed, sleeping) * 1000i64
+}
+
 /// Returns `true` when elapsed time since `last_rx_us` exceeds the active RX watchdog deadline.
 @export("lark_fw_net_rx_timed_out")
 pub fn lark_fw_net_rx_timed_out(now_us: i64, last_rx_us: i64, welcomed: bool, sleeping: bool) -> bool {
-    (now_us - last_rx_us) > net_rx_timeout_ms_impl(welcomed, sleeping) * 1000i64
+    net_rx_timed_out_impl(now_us, last_rx_us, welcomed, sleeping)
 }
 
 /// Self-heal offline recovery policy: cycle Wi-Fi at 2 min, clean reboot at 5 min.

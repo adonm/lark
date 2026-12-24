@@ -1,13 +1,10 @@
 #pragma once
 
 #include "frame.h"
+#include "lark_fw_blood.h"
 
 #include <stdbool.h>
-#ifdef LARK_BLOOD_FW
-#include "lark_fw_blood.h"
-#endif
 
-// Strip planning, packet queue, dirty-rev tracking, and sleep policy for the LCD blitter.
 enum {
     DISPLAY_STRIP_ROWS = 24,
     DISPLAY_IDLE_DIM_MS = 120000,
@@ -16,9 +13,6 @@ enum {
     DISPLAY_PKT_QUEUE_CAP = 4,
 };
 
-// Bounded 4-slot FIFO queue of frame packets. A full-screen frame supersedes
-// all queued older packets; partial dirty rects drop on overflow without
-// disturbing already queued deltas.
 typedef struct {
     void *slots[DISPLAY_PKT_QUEUE_CAP];
     size_t head;
@@ -70,8 +64,6 @@ static inline void *display_pkt_queue_pop(display_pkt_queue_t *q)
     return pkt;
 }
 
-// Tracks the dirty LCD bounds and the revision of frames committed during the
-// active link session so offline blits and reconnects never publish a stale rev.
 typedef struct {
     frame_bounds_t dirty_bounds;
     uint16_t dirty_rev;
@@ -90,7 +82,6 @@ typedef struct {
 static inline void display_state_set_link(display_state_t *st, bool connected)
 {
     if (!st) return;
-#ifdef LARK_BLOOD_FW
     int32_t s[8] = {
         st->dirty_bounds.x0, st->dirty_bounds.y0, st->dirty_bounds.x1, st->dirty_bounds.y1,
         (int32_t)st->dirty_rev, st->dirty_has_rev ? 1 : 0, (int32_t)st->link_gen, st->linked ? 1 : 0,
@@ -101,21 +92,11 @@ static inline void display_state_set_link(display_state_t *st, bool connected)
     st->dirty_has_rev = s[5] != 0;
     st->link_gen = (uint32_t)s[6];
     st->linked = s[7] != 0;
-#else
-    ++st->link_gen;
-    st->linked = connected;
-    st->dirty_has_rev = false;
-    st->dirty_rev = 0;
-    if (!connected) {
-        st->dirty_bounds = (frame_bounds_t){ 0, 0, FRAME_WIDTH, FRAME_HEIGHT };
-    }
-#endif
 }
 
 static inline bool display_state_note_frame(display_state_t *st, uint32_t pkt_gen, uint16_t rev_lo)
 {
     if (!st) return false;
-#ifdef LARK_BLOOD_FW
     int32_t s[8] = {
         st->dirty_bounds.x0, st->dirty_bounds.y0, st->dirty_bounds.x1, st->dirty_bounds.y1,
         (int32_t)st->dirty_rev, st->dirty_has_rev ? 1 : 0, (int32_t)st->link_gen, st->linked ? 1 : 0,
@@ -124,18 +105,11 @@ static inline bool display_state_note_frame(display_state_t *st, uint32_t pkt_ge
     st->dirty_rev = (uint16_t)s[4];
     st->dirty_has_rev = s[5] != 0;
     return ok;
-#else
-    if (!st->linked || pkt_gen != st->link_gen) return false;
-    st->dirty_rev = rev_lo;
-    st->dirty_has_rev = true;
-    return true;
-#endif
 }
 
 static inline display_blit_plan_t display_state_take_blit(display_state_t *st)
 {
     if (!st) return (display_blit_plan_t){ 0 };
-#ifdef LARK_BLOOD_FW
     int32_t s[8] = {
         st->dirty_bounds.x0, st->dirty_bounds.y0, st->dirty_bounds.x1, st->dirty_bounds.y1,
         (int32_t)st->dirty_rev, st->dirty_has_rev ? 1 : 0, (int32_t)st->link_gen, st->linked ? 1 : 0,
@@ -149,23 +123,12 @@ static inline display_blit_plan_t display_state_take_blit(display_state_t *st)
         .has_rev = p[5] != 0,
         .link_gen = (uint32_t)p[6],
     };
-#else
-    display_blit_plan_t plan = {
-        .area = st->dirty_bounds,
-        .rev = st->dirty_rev,
-        .has_rev = st->dirty_has_rev,
-        .link_gen = st->link_gen,
-    };
-    st->dirty_bounds = (frame_bounds_t){ 0 };
-    return plan;
-#endif
 }
 
 static inline bool display_state_finish_blit(display_state_t *st, display_blit_plan_t plan,
                                              uint16_t *out_shown_rev)
 {
     if (!st) return false;
-#ifdef LARK_BLOOD_FW
     int32_t s[8] = {
         st->dirty_bounds.x0, st->dirty_bounds.y0, st->dirty_bounds.x1, st->dirty_bounds.y1,
         (int32_t)st->dirty_rev, st->dirty_has_rev ? 1 : 0, (int32_t)st->link_gen, st->linked ? 1 : 0,
@@ -179,50 +142,20 @@ static inline bool display_state_finish_blit(display_state_t *st, display_blit_p
     st->dirty_has_rev = s[5] != 0;
     if (ok && out_shown_rev) *out_shown_rev = rev;
     return ok;
-#else
-    if (!st->linked || !st->dirty_has_rev || !plan.has_rev ||
-        st->link_gen != plan.link_gen || st->dirty_bounds.x0 != st->dirty_bounds.x1) {
-        return false;
-    }
-    st->dirty_has_rev = false;
-    if (out_shown_rev) *out_shown_rev = plan.rev;
-    return true;
-#endif
 }
 
-// Rows for the strip starting at y, clamped to the half-open dirty y range.
 static inline int display_strip_rows(frame_bounds_t area, int y, int strip_rows)
 {
-#ifdef LARK_BLOOD_FW
     return (int)lark_fw_display_strip_rows(area.y0, area.y1, y, strip_rows);
-#else
-    if (strip_rows <= 0 || y < area.y0 || y >= area.y1) return 0;
-    int left = area.y1 - y;
-    return left < strip_rows ? left : strip_rows;
-#endif
 }
 
-// Both edge sleep (level 0) and local idle dim (<= DISPLAY_LEVEL_DIM) count as
-// sleeping so panel power, Wi-Fi modem sleep, and telemetry stay aligned.
 static inline bool display_level_is_sleeping(int level)
 {
-#ifdef LARK_BLOOD_FW
     return lark_fw_display_level_is_sleeping(level);
-#else
-    return level <= DISPLAY_LEVEL_DIM;
-#endif
 }
 
-// Battery-powered boards sleep after idle_ms of inactivity even while linked
-// (when not recording or speaking); wall-powered boards only fall back to local
-// dimming while offline.
 static inline bool display_idle_dimmed(bool has_battery, bool linked, bool busy,
                                        uint32_t now_ms, uint32_t last_activity_ms, uint32_t idle_ms)
 {
-#ifdef LARK_BLOOD_FW
     return lark_fw_display_idle_dimmed(has_battery, linked, busy, now_ms, last_activity_ms, idle_ms);
-#else
-    if (busy || (!has_battery && linked)) return false;
-    return (uint32_t)(now_ms - last_activity_ms) >= idle_ms;
-#endif
 }

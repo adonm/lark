@@ -6,7 +6,7 @@
 namespace lark_fw
 
 pub const FW_VERSION_MAJOR: u32 = 0u32
-pub const FW_VERSION_MINOR: u32 = 35u32
+pub const FW_VERSION_MINOR: u32 = 36u32
 pub const FW_VERSION_PATCH: u32 = 0u32
 
 pub const FRAME_WIDTH: u64 = 360u64
@@ -58,8 +58,51 @@ pub extern service EspHal {
     fn net_set_led(mode: u8, r: u8, g: u8, b: u8, period_ms: u16) -> () = "lark_esp_hal_net_set_led"
     fn net_send_pong(session: u32, payload: [u8]) -> () = "lark_esp_hal_net_send_pong"
 
-    // Power management
+    // Power management & task loop
     fn power_enter_deep_sleep(pct: i32, mv: u32) -> () = "lark_esp_hal_power_enter_deep_sleep"
+    fn power_read_gauge(mut out: [u16]) -> bool = "lark_esp_hal_power_read_gauge"
+    fn power_publish(pct: i32, mv: u32, charging: bool) -> () = "lark_esp_hal_power_publish"
+    fn power_log_unavailable() -> () = "lark_esp_hal_power_log_unavailable"
+
+    // Touch task loop
+    fn touch_wait(down: bool) -> () = "lark_esp_hal_touch_wait"
+    fn touch_take_injected(mut xy: [u16]) -> bool = "lark_esp_hal_touch_take_injected"
+    fn touch_read_point(mut xy: [u16]) -> i32 = "lark_esp_hal_touch_read_point"
+    fn touch_on_press(x: u16, y: u16) -> u16 = "lark_esp_hal_touch_on_press"
+    fn touch_on_tap(x: u16, y: u16, press_rev: u16) -> () = "lark_esp_hal_touch_on_tap"
+
+    // Display painter task loop
+    fn display_poll_flags(mut out: [u8]) -> () = "lark_esp_hal_display_poll_flags"
+    fn display_wait_notify(wait_ms: u32) -> () = "lark_esp_hal_display_wait_notify"
+    fn display_drain_pkt() -> bool = "lark_esp_hal_display_drain_pkt"
+    fn display_step_frame(mut state: [i32]) -> () = "lark_esp_hal_display_step_frame"
+
+    // Media worker & TTS playback task loop
+    fn media_next_job(mut meta: [u32]) -> u8 = "lark_esp_hal_media_next_job"
+    fn media_run_record(session: u32, rec_session: u16) -> () = "lark_esp_hal_media_run_record"
+    fn media_run_chime(tone: u8, epoch: u32) -> () = "lark_esp_hal_media_run_chime"
+    fn media_play_begin(mut serial_out: [u32]) -> bool = "lark_esp_hal_media_play_begin"
+    fn media_play_prefill_wait(serial: u32, rem_ms: u32) -> bool = "lark_esp_hal_media_play_prefill_wait"
+    fn media_play_step_chunk(serial: u32, first_chunk: bool, mut stats: [u64]) -> i32 = "lark_esp_hal_media_play_step_chunk"
+    fn media_play_note_underrun(gap_ms: u32) -> () = "lark_esp_hal_media_play_note_underrun"
+    fn media_play_update_progress(total_samples: u32, gap_ms: u32) -> () = "lark_esp_hal_media_play_update_progress"
+    fn media_play_wait_data() -> () = "lark_esp_hal_media_play_wait_data"
+    fn media_play_finish(serial: u32, had_err: bool, total_samples: u32, rms: u32, gap_ms: u32) -> () = "lark_esp_hal_media_play_finish"
+
+    // Network service & session task loop
+    fn net_wifi_online() -> bool = "lark_esp_hal_net_wifi_online"
+    fn net_close_sockets() -> () = "lark_esp_hal_net_close_sockets"
+    fn net_wait_notify(ms: u32) -> () = "lark_esp_hal_net_wait_notify"
+    fn net_open_connection(mut sess_out: [u32]) -> bool = "lark_esp_hal_net_open_connection"
+    fn net_session_alive() -> bool = "lark_esp_hal_net_session_alive"
+    fn net_drain_outbound(mut flags: [u8]) -> () = "lark_esp_hal_net_drain_outbound"
+    fn net_ready_session() -> u32 = "lark_esp_hal_net_ready_session"
+    fn net_display_is_sleeping() -> bool = "lark_esp_hal_net_display_is_sleeping"
+    fn net_log_rx_timeout(welcomed: bool, elapsed_ms: i64) -> () = "lark_esp_hal_net_log_rx_timeout"
+    fn net_send_status(session: u32) -> () = "lark_esp_hal_net_send_status"
+    fn net_sensors_dirty_take() -> bool = "lark_esp_hal_net_sensors_dirty_take"
+    fn net_send_sensors(session: u32) -> () = "lark_esp_hal_net_send_sensors"
+    fn net_select_and_recv(session: u32, timeout_ms: i64) -> i32 = "lark_esp_hal_net_select_and_recv"
 }
 
 priv fn packed_version() -> u32 {
@@ -459,7 +502,7 @@ pub fn lark_fw_ui_hit_test(
 // ---- Native host unit tests (verified before Xtensa cross-compile) ----------
 
 test "lark_fw: ticker scroll, RGB565 compositor, perceptual VU DSP, and VU bar rendering" {
-    assert lark_fw_blood_version() == 0x0000_2300u32
+    assert lark_fw_blood_version() == 0x0000_2400u32
     assert lark_fw_anim_ticker_scroll_px(100u64, 1000u16, 240u16, 200u16, 200u16, 48u16) == 0u16
     assert lark_fw_anim_ticker_scroll_px(1200u64, 1000u16, 240u16, 200u16, 200u16, 48u16) == 200u16
     assert lark_fw_anim_ticker_scroll_px(1200u64, 200u16, 240u16, 200u16, 200u16, 48u16) == 0u16

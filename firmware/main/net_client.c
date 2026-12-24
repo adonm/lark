@@ -29,16 +29,11 @@
 #include "telemetry.h"
 #include "telemetry_logic.h"
 #include "wifi.h"
-#ifdef LARK_BLOOD_FW
 #include "lark_fw_blood.h"
-#endif
 
 enum {
-    WAKE_POLL_MS = 50,
-    ACK_RETRY_MS = 20,
     INPUT_CAP = 24,
     HW_INPUT_CAP = 8,
-    SENSORS_INTERVAL_MS = 30000,
 };
 
 _Static_assert(FRAME_PACKET_CAP >= FRAME_HEADER_SIZE + FRAME_PIXELS * sizeof(uint16_t),
@@ -87,7 +82,6 @@ static atomic_uint_fast64_t rec_ctrl_us;
 static atomic_bool rec_first_pcm;
 static uint32_t next_session;
 static uint32_t tcp_sessions;
-static net_backoff_t backoff;
 static portMUX_TYPE ack_lock = portMUX_INITIALIZER_UNLOCKED;
 static net_ack_t pending_ack;
 
@@ -361,21 +355,11 @@ static bool send_hello(uint32_t session)
     return total && send_tcp_frame(session, LARK_MSG_HELLO, buf, (uint32_t)total, false);
 }
 
-#ifndef LARK_BLOOD_FW
-static int8_t clamp_i8(int v)
-{
-    if (v < -128) return -128;
-    if (v > 127) return 127;
-    return (int8_t)v;
-}
-#endif
-
 static void send_status(uint32_t session)
 {
     if (media_is_recording()) return;
     telemetry_t hw = telemetry_read();
     battery_status_t battery = battery_status();
-#ifdef LARK_BLOOD_FW
     uint8_t raw[sizeof(lark_telemetry_t)] = { 0 };
     if (lark_fw_proto_pack_telemetry(raw, sizeof(raw), hw.wifi_rssi,
                                      BOARD_HAS_BATTERY ? battery.pct : -1,
@@ -384,21 +368,6 @@ static void send_status(uint32_t session)
                                      (uint32_t)hw.free_heap, (uint32_t)hw.uptime_s)) {
         send_tcp_frame(session, LARK_MSG_TELEMETRY, raw, sizeof(raw), true);
     }
-#else
-    uint8_t flags = 0;
-    // Lets the edge slow its keepalive and avoid waking a sleeping panel.
-    if (display_is_sleeping()) flags |= LARK_TELEMETRY_SLEEPING;
-    if (BOARD_HAS_BATTERY && battery.charging) flags |= LARK_TELEMETRY_CHARGING;
-    lark_telemetry_t st = {
-        .wifi_rssi = clamp_i8(hw.wifi_rssi),
-        .battery_pct = clamp_i8(BOARD_HAS_BATTERY ? battery.pct : -1),
-        .cpu_pct = (uint8_t)(hw.cpu_pct > 100 ? 100 : hw.cpu_pct),
-        .flags = flags,
-        .free_heap = (uint32_t)hw.free_heap,
-        .uptime_s = (uint32_t)hw.uptime_s,
-    };
-    send_tcp_frame(session, LARK_MSG_TELEMETRY, &st, sizeof(st), true);
-#endif
 }
 
 static bool tts_pcm_sink(const void *data, size_t len, void *ctx)
@@ -413,7 +382,6 @@ static void receive_tts_pcm(const uint8_t *bytes, size_t len)
     if (!audio_tts_feed(&tts_split, bytes, len, tts_pcm_sink, NULL)) tts_accepted = false;
 }
 
-#ifdef LARK_BLOOD_FW
 void lark_esp_hal_wifi_force_reconnect(void)
 {
     wifi_force_reconnect();
@@ -422,7 +390,6 @@ void lark_esp_hal_wifi_force_reconnect(void)
 void lark_esp_hal_net_on_welcome(uint32_t session, uint8_t proto_ver)
 {
     atomic_store(&ready_session, session);
-    net_backoff_init(&backoff);
     if (hello_sem) xSemaphoreGive(hello_sem);
     display_set_link(true);
     ESP_LOGI(TAG, "Edge welcome (proto=%u)", proto_ver);
@@ -535,117 +502,10 @@ void lark_esp_hal_net_send_pong(uint32_t session, const uint8_t *payload_ptr, si
         send_tcp_frame(session, LARK_MSG_PONG, payload_ptr, 4, false);
     }
 }
-#endif
 
 static void handle_tcp_message(uint32_t session, uint8_t type, const uint8_t *payload, uint32_t len)
 {
-#ifdef LARK_BLOOD_FW
     lark_fw_net_handle_msg(session, type, payload, (size_t)len);
-#else
-    switch (type) {
-    case LARK_MSG_WELCOME: {
-        lark_welcome_t w;
-        if (!lark_decode_welcome(payload, len, &w) || w.proto_version != LARK_PROTO_VERSION) return;
-        atomic_store(&ready_session, session);
-        net_backoff_init(&backoff);
-        if (hello_sem) xSemaphoreGive(hello_sem);
-        display_set_link(true);
-        ESP_LOGI(TAG, "Edge welcome (proto=%u)", w.proto_version);
-        atomic_store(&sensors_dirty, false);
-        send_sensors(session);
-        break;
-    }
-    case LARK_MSG_REJECT: {
-        lark_reject_t reject;
-        char msg[128];
-        if (!lark_decode_reject(payload, len, &reject, msg, sizeof(msg))) return;
-        ESP_LOGW(TAG, "Edge rejected connection (reason=%u: %s)", reject.reason, msg);
-        break;
-    }
-    case LARK_MSG_FRAME:
-        if (!display_apply_frame(payload, len)) ESP_LOGD(TAG, "Ignored display frame");
-        break;
-    case LARK_MSG_TICKER:
-        if (!display_apply_ticker(payload, len)) ESP_LOGD(TAG, "Ignored ticker overlay");
-        break;
-    case LARK_MSG_VU:
-        if (!display_apply_vu(payload, len)) ESP_LOGD(TAG, "Ignored VU overlay");
-        break;
-    case LARK_MSG_UI_STATE:
-        if (!display_apply_ui_state(payload, len)) ESP_LOGD(TAG, "Ignored UI state");
-        break;
-    case LARK_MSG_POWER:
-        if (len >= 1) display_set_brightness((int)payload[0]);
-        break;
-    case LARK_MSG_REC_CTRL: {
-        lark_rec_ctrl_t ctrl;
-        if (!lark_decode_rec_ctrl(payload, len, &ctrl)) return;
-        if (ctrl.op == LARK_REC_STOP || ctrl.op == LARK_REC_CANCEL) {
-            media_record_stop(ctrl.op == LARK_REC_CANCEL);
-        } else if (ctrl.op == LARK_REC_START) {
-            atomic_store_explicit(&rec_ctrl_us, (uint64_t)esp_timer_get_time(), memory_order_relaxed);
-            atomic_store_explicit(&rec_first_pcm, true, memory_order_relaxed);
-            if (!media_record_start(ctrl.session)) {
-                lark_rec_end_t wire = { .session = ctrl.session, .cancelled = 1 };
-                send_tcp_frame(session, LARK_MSG_REC_END, &wire, sizeof(wire), true);
-            }
-        }
-        break;
-    }
-    case LARK_MSG_TTS_PCM:
-        receive_tts_pcm(payload, len);
-        break;
-    case LARK_MSG_TTS_CTRL: {
-        lark_tts_ctrl_t ctrl;
-        if (!lark_decode_tts_ctrl(payload, len, &ctrl)) return;
-        if (ctrl.op == LARK_TTS_START) {
-            tts_split = (audio_tts_splitter_t){ 0 };
-            tts_accepted = media_tts_start(ctrl.audio_id);
-            tts_audio_id = tts_accepted ? ctrl.audio_id : 0;
-            if (!tts_accepted) net_client_tts_ack(session, ctrl.audio_id, true);
-        } else if (ctrl.op == LARK_TTS_END || ctrl.op == LARK_TTS_STOP) {
-            // Always close on matching END/STOP: an overflow or interrupt may have
-            // stopped accepting PCM, but the stream still owes its completion ack.
-            // Ignore stale controls carrying a mismatched nonzero audio_id.
-            bool applied = ctrl.op == LARK_TTS_END ? media_tts_end(ctrl.audio_id)
-                                                   : media_tts_stop(ctrl.audio_id);
-            if (applied || ctrl.audio_id == 0 || ctrl.audio_id == tts_audio_id) {
-                tts_accepted = false;
-                tts_audio_id = 0;
-                tts_split = (audio_tts_splitter_t){ 0 };
-            }
-        }
-        break;
-    }
-    case LARK_MSG_CHIME: {
-        if (len < 1) break;
-        static const audio_tone_t map[] = {
-            [LARK_CHIME_TAP] = AUDIO_START_TONE,
-            [LARK_CHIME_THINK] = AUDIO_THINK_TONE,
-            [LARK_CHIME_CANCEL] = AUDIO_QUIET_TONE,
-            [LARK_CHIME_INTERCOM] = AUDIO_HAPPY_TONE,
-            [LARK_CHIME_RING] = AUDIO_RING_TONE,
-        };
-        if (payload[0] < sizeof(map) / sizeof(map[0])) media_chime(map[payload[0]]);
-        break;
-    }
-    case LARK_MSG_VOLUME:
-        if (len >= 1 && payload[0] <= 100 && audio_set_volume(payload[0], true) != ESP_OK) {
-            ESP_LOGW(TAG, "Could not set volume");
-        }
-        break;
-    case LARK_MSG_LED: {
-        lark_led_t led;
-        if (lark_decode_led(payload, len, &led)) peripherals_set_led(&led);
-        break;
-    }
-    case LARK_MSG_PING:
-        if (len == 4) send_tcp_frame(session, LARK_MSG_PONG, payload, 4, false);
-        break;
-    default:
-        break;
-    }
-#endif
 }
 
 static void close_sockets(void)
@@ -690,169 +550,128 @@ static bool open_connection(uint32_t *out_session)
     return true;
 }
 
-static void run_session(uint32_t session)
+bool lark_esp_hal_net_wifi_online(void)
 {
-    int interval = telemetry_status_interval_ms(display_is_sleeping());
-    int64_t last_rx_us = esp_timer_get_time();
-    int64_t after_status = last_rx_us / 1000 + interval;
-    int64_t after_sensors = last_rx_us / 1000 + SENSORS_INTERVAL_MS;
+    return atomic_load(&wifi_online);
+}
 
-    while (atomic_load(&wifi_online) && net_transport_tcp_fd() >= 0 && !net_transport_broken()) {
-        net_transport_drain_wake();
-        drain_rec_tx();
-        tap_input_t input;
-        while (next_input(&input)) send_tap(&input);
-        hw_input_t hw_in;
-        while (next_hw_input(&hw_in)) send_hw_input(&hw_in);
-        bool ack_waiting = drain_ack_retry();
+void lark_esp_hal_net_close_sockets(void)
+{
+    close_sockets();
+}
 
-        int64_t now_us = esp_timer_get_time();
-        int64_t now = now_us / 1000;
-        bool welcomed = atomic_load(&ready_session) == session;
-        bool sleeping = display_is_sleeping();
-        if (net_rx_timed_out(now_us, last_rx_us, welcomed, sleeping)) {
-            ESP_LOGW(TAG, "%s timeout (%" PRId64 " ms without RX); closing session",
-                     welcomed ? "RX watchdog" : "Handshake", (now_us - last_rx_us) / 1000);
-            return;
-        }
-        if (ready_socket_session()) {
-            if (now >= after_status) {
-                send_status(session);
-                interval = telemetry_status_interval_ms(display_is_sleeping());
-                after_status = now + interval;
-            }
-            if (atomic_exchange(&sensors_dirty, false) || now >= after_sensors) {
-                send_sensors(session);
-                after_sensors = now + SENSORS_INTERVAL_MS;
-            }
-        }
-        // Re-check wifi_online after draining wake_gate so a concurrent link
-        // drop cannot slip past the loop header into lwip_select().
-        if (!atomic_load(&wifi_online) || net_transport_broken()) return;
+void lark_esp_hal_net_wait_notify(uint32_t ms)
+{
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ms));
+}
 
-        int tcp = net_transport_tcp_fd();
-        int wake_fd = net_transport_wake_fd();
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(tcp, &rfds);
-        int maxfd = tcp;
-        if (wake_fd >= 0) {
-            FD_SET(wake_fd, &rfds);
-            if (wake_fd > maxfd) maxfd = wake_fd;
-        }
-#ifdef LARK_BLOOD_FW
-        int64_t rem_ms = lark_fw_net_select_timeout_ms(
-            now_us, last_rx_us, after_status, after_sensors, (int64_t)interval,
-            welcomed, sleeping, ack_waiting, wake_fd >= 0);
-#else
-        int64_t rem_ms = after_status - now;
-        if (rem_ms < 1) rem_ms = 1;
-        if (rem_ms > interval) rem_ms = interval;
-        int64_t sens_rem_ms = after_sensors - now;
-        if (sens_rem_ms < 1) sens_rem_ms = 1;
-        if (rem_ms > sens_rem_ms) rem_ms = sens_rem_ms;
-        int64_t rx_rem_ms = net_rx_timeout_ms(welcomed, sleeping) - (now_us - last_rx_us) / 1000;
-        if (rx_rem_ms < 1) rx_rem_ms = 1;
-        if (rem_ms > rx_rem_ms) rem_ms = rx_rem_ms;
-        if (ack_waiting && rem_ms > ACK_RETRY_MS) rem_ms = ACK_RETRY_MS;
-        // Without the wake socket, inputs only arrive via this timeout.
-        if (wake_fd < 0 && rem_ms > WAKE_POLL_MS) rem_ms = WAKE_POLL_MS;
-#endif
-        struct timeval tv = { .tv_sec = (time_t)(rem_ms / 1000), .tv_usec = (suseconds_t)((rem_ms % 1000) * 1000) };
-        int ready = lwip_select(maxfd + 1, &rfds, NULL, NULL, &tv);
-        if (ready < 0) {
-            atomic_store_explicit(&telemetry_io.last_net_errno, errno, memory_order_relaxed);
-            return;
-        }
-        if (!FD_ISSET(tcp, &rfds)) continue;
+bool lark_esp_hal_net_open_connection(uint32_t *sess_out, size_t len)
+{
+    if (!sess_out || len < 1) return false;
+    uint32_t session = 0;
+    if (!open_connection(&session)) return false;
+    sess_out[0] = session;
+    return true;
+}
 
-        uint8_t hbuf[LARK_PROTO_HDR_SIZE];
-        if (!net_transport_recv_exact(hbuf, sizeof(hbuf), &wifi_online)) return;
-        lark_hdr_t hdr;
-        if (!lark_unpack_hdr(hbuf, &hdr)) {
-            ESP_LOGW(TAG, "Invalid TCP frame header");
-            return;
-        }
-        if (hdr.length <= FRAME_PACKET_CAP) {
-            if (hdr.length && !net_transport_recv_exact(rx_buffer, hdr.length, &wifi_online)) return;
-            last_rx_us = esp_timer_get_time();
-            handle_tcp_message(session, hdr.type, rx_buffer, hdr.length);
-        } else {
-            // Drain oversized non-frame payloads cleanly in chunks.
-            uint32_t rem = hdr.length;
-            while (rem > 0) {
-                uint32_t chunk = rem > FRAME_PACKET_CAP ? FRAME_PACKET_CAP : rem;
-                if (!net_transport_recv_exact(rx_buffer, chunk, &wifi_online)) return;
-                if (hdr.type == LARK_MSG_TTS_PCM) receive_tts_pcm(rx_buffer, chunk);
-                rem -= chunk;
-            }
-            last_rx_us = esp_timer_get_time();
-        }
+bool lark_esp_hal_net_session_alive(void)
+{
+    return atomic_load(&wifi_online) && net_transport_tcp_fd() >= 0 && !net_transport_broken();
+}
+
+void lark_esp_hal_net_drain_outbound(uint8_t *flags, size_t len)
+{
+    net_transport_drain_wake();
+    drain_rec_tx();
+    tap_input_t input;
+    while (next_input(&input)) send_tap(&input);
+    hw_input_t hw_in;
+    while (next_hw_input(&hw_in)) send_hw_input(&hw_in);
+    bool ack_waiting = drain_ack_retry();
+    if (flags && len >= 2) {
+        flags[0] = ack_waiting ? 1 : 0;
+        flags[1] = net_transport_wake_fd() >= 0 ? 1 : 0;
     }
 }
 
-static void check_offline_self_heal(int64_t *offline_since_us, bool *wifi_cycled)
+uint32_t lark_esp_hal_net_ready_session(void)
 {
-#ifdef LARK_BLOOD_FW
-    int64_t st[2] = { *offline_since_us, *wifi_cycled ? 1LL : 0LL };
-    lark_fw_net_offline_self_heal(st, 2);
-    *offline_since_us = st[0];
-    *wifi_cycled = st[1] != 0;
-#else
-    int64_t now_us = esp_timer_get_time();
-    if (*offline_since_us == 0) *offline_since_us = now_us;
-    net_offline_action_t act = net_offline_check(now_us, *offline_since_us, *wifi_cycled);
-    if (act == NET_OFFLINE_CYCLE_WIFI) {
-        *wifi_cycled = true;
-        wifi_force_reconnect();
-    } else if (act == NET_OFFLINE_REBOOT) {
-        ESP_LOGW(TAG, "Offline for >= %d ms; rebooting to recover network stack", NET_OFFLINE_REBOOT_MS);
-        vTaskDelay(pdMS_TO_TICKS(100));
-        esp_restart();
+    return atomic_load(&ready_session);
+}
+
+bool lark_esp_hal_net_display_is_sleeping(void)
+{
+    return display_is_sleeping();
+}
+
+void lark_esp_hal_net_log_rx_timeout(bool welcomed, int64_t elapsed_ms)
+{
+    ESP_LOGW(TAG, "%s timeout (%" PRId64 " ms without RX); closing session",
+             welcomed ? "RX watchdog" : "Handshake", elapsed_ms);
+}
+
+void lark_esp_hal_net_send_status(uint32_t session)
+{
+    send_status(session);
+}
+
+bool lark_esp_hal_net_sensors_dirty_take(void)
+{
+    return atomic_exchange(&sensors_dirty, false);
+}
+
+void lark_esp_hal_net_send_sensors(uint32_t session)
+{
+    send_sensors(session);
+}
+
+int32_t lark_esp_hal_net_select_and_recv(uint32_t session, int64_t timeout_ms)
+{
+    int tcp = net_transport_tcp_fd();
+    int wake_fd = net_transport_wake_fd();
+    if (tcp < 0) return -1;
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(tcp, &rfds);
+    int maxfd = tcp;
+    if (wake_fd >= 0) {
+        FD_SET(wake_fd, &rfds);
+        if (wake_fd > maxfd) maxfd = wake_fd;
     }
-#endif
+    struct timeval tv = { .tv_sec = (time_t)(timeout_ms / 1000), .tv_usec = (suseconds_t)((timeout_ms % 1000) * 1000) };
+    int ready = lwip_select(maxfd + 1, &rfds, NULL, NULL, &tv);
+    if (ready < 0) {
+        atomic_store_explicit(&telemetry_io.last_net_errno, errno, memory_order_relaxed);
+        return -1;
+    }
+    if (!FD_ISSET(tcp, &rfds)) return 0;
+
+    uint8_t hbuf[LARK_PROTO_HDR_SIZE];
+    if (!net_transport_recv_exact(hbuf, sizeof(hbuf), &wifi_online)) return -1;
+    lark_hdr_t hdr;
+    if (!lark_unpack_hdr(hbuf, &hdr)) {
+        ESP_LOGW(TAG, "Invalid TCP frame header");
+        return -1;
+    }
+    if (hdr.length <= FRAME_PACKET_CAP) {
+        if (hdr.length && !net_transport_recv_exact(rx_buffer, hdr.length, &wifi_online)) return -1;
+        handle_tcp_message(session, hdr.type, rx_buffer, hdr.length);
+    } else {
+        uint32_t rem = hdr.length;
+        while (rem > 0) {
+            uint32_t chunk = rem > FRAME_PACKET_CAP ? FRAME_PACKET_CAP : rem;
+            if (!net_transport_recv_exact(rx_buffer, chunk, &wifi_online)) return -1;
+            if (hdr.type == LARK_MSG_TTS_PCM) receive_tts_pcm(rx_buffer, chunk);
+            rem -= chunk;
+        }
+    }
+    return 1;
 }
 
 static void service_task(void *arg)
 {
     (void)arg;
-    net_backoff_init(&backoff);
-    int64_t offline_since_us = esp_timer_get_time();
-    bool wifi_cycled = false;
-    for (;;) {
-        if (!atomic_load(&wifi_online)) {
-            close_sockets();
-            while (!atomic_load(&wifi_online)) {
-                check_offline_self_heal(&offline_since_us, &wifi_cycled);
-                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(15000));
-            }
-            continue;
-        }
-        uint32_t session = 0;
-        if (!open_connection(&session)) {
-            close_sockets();
-            check_offline_self_heal(&offline_since_us, &wifi_cycled);
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(net_backoff_delay_ms(&backoff)));
-            net_backoff_failed(&backoff);
-            continue;
-        }
-
-        run_session(session);
-        bool welcomed = atomic_load(&ready_session) == session;
-        close_sockets();
-        if (welcomed) {
-            // WELCOME confirmed a healthy link; reset offline timer and retry quickly.
-            offline_since_us = esp_timer_get_time();
-            wifi_cycled = false;
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
-        } else {
-            // Any failed or rejected handshake retries with bounded backoff so
-            // a server-side fix recovers without a reboot.
-            check_offline_self_heal(&offline_since_us, &wifi_cycled);
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(net_backoff_delay_ms(&backoff)));
-            net_backoff_failed(&backoff);
-        }
-    }
+    lark_fw_net_service_loop();
 }
 
 void net_client_network_changed(bool online)

@@ -5,9 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#ifdef LARK_BLOOD_FW
 #include "lark_fw_blood.h"
-#endif
 
 enum {
     LARK_PROTO_MAGIC = 0x4C, // 'L'
@@ -330,46 +328,19 @@ static inline size_t lark_encode_hello(uint8_t *dst, size_t cap, const lark_hell
                                        const char *firmware, const char *token)
 {
     if (!dst || !m) return 0;
-#ifdef LARK_BLOOD_FW
     return (size_t)lark_fw_proto_encode_hello(
         dst, cap, m->proto_version, m->flags, m->width, m->height, m->shape,
         (const uint8_t *)(terminal_id ? terminal_id : ""), terminal_id ? strlen(terminal_id) : 0,
         (const uint8_t *)(board ? board : ""), board ? strlen(board) : 0,
         (const uint8_t *)(firmware ? firmware : ""), firmware ? strlen(firmware) : 0,
         (const uint8_t *)(token ? token : ""), token ? strlen(token) : 0);
-#else
-    lark_hello_t tmp = *m;
-    tmp.id_len = lark_str8_len(terminal_id);
-    tmp.board_len = lark_str8_len(board);
-    tmp.fw_len = lark_str8_len(firmware);
-    tmp.tok_len = lark_str8_len(token);
-    size_t total = sizeof(tmp) + tmp.id_len + tmp.board_len + tmp.fw_len + tmp.tok_len;
-    if (total > cap) return 0;
-    memcpy(dst, &tmp, sizeof(tmp));
-    size_t off = sizeof(tmp);
-    lark_put_str8(dst, &off, terminal_id, tmp.id_len);
-    lark_put_str8(dst, &off, board, tmp.board_len);
-    lark_put_str8(dst, &off, firmware, tmp.fw_len);
-    lark_put_str8(dst, &off, token, tmp.tok_len);
-    return total;
-#endif
 }
 
 static inline size_t lark_encode_rec_pcm(uint8_t *dst, size_t cap, uint16_t session,
                                          const void *pcm, size_t pcm_bytes)
 {
     if (!dst || (pcm_bytes && !pcm)) return 0;
-#ifdef LARK_BLOOD_FW
     return (size_t)lark_fw_proto_encode_rec_pcm(dst, cap, session, (const uint8_t *)pcm, pcm_bytes);
-#else
-    if (pcm_bytes > LARK_PROTO_MAX_PAYLOAD - sizeof(lark_rec_pcm_hdr_t)) return 0;
-    size_t total = sizeof(lark_rec_pcm_hdr_t) + pcm_bytes;
-    if (total > cap) return 0;
-    lark_rec_pcm_hdr_t hdr = { .session = session };
-    memcpy(dst, &hdr, sizeof(hdr));
-    if (pcm_bytes) memcpy(dst + sizeof(hdr), pcm, pcm_bytes);
-    return total;
-#endif
 }
 
 static inline bool lark_decode_welcome(const uint8_t *src, size_t len, lark_welcome_t *out)
@@ -383,7 +354,6 @@ static inline bool lark_decode_reject(const uint8_t *src, size_t len, lark_rejec
                                       char *message, size_t message_cap)
 {
     if (!src || !out || len < sizeof(*out)) return false;
-#ifdef LARK_BLOOD_FW
     uint8_t reason = 0;
     if (!lark_fw_proto_decode_reject(src, len, &reason, 1, (uint8_t *)message, message ? message_cap : 0)) {
         return false;
@@ -391,13 +361,6 @@ static inline bool lark_decode_reject(const uint8_t *src, size_t len, lark_rejec
     out->reason = reason;
     out->msg_len = src[1];
     return true;
-#else
-    memcpy(out, src, sizeof(*out));
-    if (len != sizeof(*out) + out->msg_len) return false;
-    size_t off = sizeof(*out);
-    lark_get_str8(src, &off, out->msg_len, message, message_cap);
-    return true;
-#endif
 }
 
 static inline bool lark_decode_rec_ctrl(const uint8_t *src, size_t len, lark_rec_ctrl_t *out)

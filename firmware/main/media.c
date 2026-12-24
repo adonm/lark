@@ -1,8 +1,5 @@
 #include "media.h"
 
-#ifndef LARK_BLOOD_FW
-#include <math.h>
-#endif
 #include <stdatomic.h>
 #include <string.h>
 
@@ -16,6 +13,7 @@
 #include "freertos/semphr.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
+#include "lark_fw_blood.h"
 #include "telemetry.h"
 #include "net_client.h"
 
@@ -297,8 +295,43 @@ static bool owns_stream(uint32_t serial)
            atomic_load_explicit(&stream.serial, memory_order_relaxed) == serial;
 }
 
-static void play(void)
+static bool chime_interrupted(const void *ctx)
 {
+    uint32_t epoch = *(const uint32_t *)ctx;
+    return epoch != atomic_load_explicit(&chime_epoch, memory_order_acquire);
+}
+
+uint8_t lark_esp_hal_media_next_job(uint32_t *meta, size_t len)
+{
+    if (!meta || len < 4) return 0;
+    job_t job;
+    if (xQueueReceive(jobs, &job, portMAX_DELAY) != pdPASS) return 0;
+    // The producer publishes cancellation and ownership before the worker uses the job.
+    xSemaphoreTake(lock, portMAX_DELAY);
+    xSemaphoreGive(lock);
+    meta[0] = job.session;
+    meta[1] = job.rec_session;
+    meta[2] = (uint32_t)job.tone;
+    meta[3] = job.chime_epoch;
+    if (job.kind == RECORD) return 1;
+    if (job.kind == CHIME) return 2;
+    return 3;
+}
+
+void lark_esp_hal_media_run_record(uint32_t session, uint16_t rec_session)
+{
+    job_t job = { .kind = RECORD, .session = session, .rec_session = rec_session };
+    record(&job);
+}
+
+void lark_esp_hal_media_run_chime(uint8_t tone, uint32_t epoch)
+{
+    audio_tone((audio_tone_t)tone, chime_interrupted, &epoch);
+}
+
+bool lark_esp_hal_media_play_begin(uint32_t *serial_out, size_t len)
+{
+    if (!serial_out || len < 1) return false;
     xSemaphoreTake(lock, portMAX_DELAY);
     stream.queued = false;
     bool open = atomic_load_explicit(&stream.open, memory_order_acquire);
@@ -308,91 +341,84 @@ static void play(void)
         audio_stream_begin();
     }
     xSemaphoreGive(lock);
-    if (!open) return;
-
+    if (!open) return false;
     display_wake();
-    // Wait briefly for 100 ms of PCM prefill (or stream end) before starting DMA output.
-    int64_t prefill_deadline = esp_timer_get_time() + (int64_t)TTS_PREFILL_WAIT_MS * 1000LL;
-    while (owns_stream(serial) &&
-           !atomic_load_explicit(&stream.ended, memory_order_acquire) &&
-           xStreamBufferBytesAvailable(tts) < TTS_PREFILL_BYTES) {
-        int64_t rem_us = prefill_deadline - esp_timer_get_time();
-        if (rem_us <= 0) break;
-        TickType_t wait_ticks = pdMS_TO_TICKS((rem_us + 999LL) / 1000LL);
-        if (wait_ticks == 0) wait_ticks = 1;
-        ulTaskNotifyTake(pdTRUE, wait_ticks);
+    serial_out[0] = serial;
+    return true;
+}
+
+bool lark_esp_hal_media_play_prefill_wait(uint32_t serial, uint32_t rem_ms)
+{
+    if (!owns_stream(serial) ||
+        atomic_load_explicit(&stream.ended, memory_order_acquire) ||
+        xStreamBufferBytesAvailable(tts) >= TTS_PREFILL_BYTES) {
+        return false;
     }
+    TickType_t wait_ticks = pdMS_TO_TICKS(rem_ms);
+    if (wait_ticks == 0) wait_ticks = 1;
+    ulTaskNotifyTake(pdTRUE, wait_ticks);
+    return true;
+}
+
+int32_t lark_esp_hal_media_play_step_chunk(uint32_t serial, bool first_chunk, uint64_t *stats, size_t len)
+{
+    if (!stats || len < 2) return -1;
+    if (!owns_stream(serial)) return 0;
     int16_t chunk[TTS_BLOCK / sizeof(int16_t)];
-    esp_err_t err = ESP_OK;
-    bool played = false, starved = false;
+    size_t bytes = xStreamBufferReceive(tts, chunk, sizeof(chunk), 0);
+    if (!bytes && atomic_load_explicit(&stream.ended, memory_order_acquire)) {
+        // Re-check once after observing ended so a final chunk pushed just
+        // before stream.ended was published is never dropped.
+        bytes = xStreamBufferReceive(tts, chunk, sizeof(chunk), 0);
+        if (!bytes) return 0;
+    }
+    if (!bytes) return 2;
+    if (bytes % sizeof(*chunk)) return -1;
+    size_t n = bytes / sizeof(*chunk);
+    int64_t now = esp_timer_get_time();
+    if (audio_stream_write(chunk, n) != ESP_OK) return -1;
+    if (first_chunk) {
+        uint64_t dt = (uint64_t)now - atomic_load_explicit(&tts_first_byte_us, memory_order_relaxed);
+        atomic_store_explicit(&telemetry_io.tts_first_us, (unsigned)dt, memory_order_relaxed);
+    }
     uint64_t sum_sq = 0;
-    uint32_t total_samples = 0;
-    telemetry_gap_t gap = { 0 };
-    while (err == ESP_OK) {
-        bool owns = owns_stream(serial);
-        if (!owns) break;
-        size_t bytes = xStreamBufferReceive(tts, chunk, sizeof(chunk), 0);
-        if (!bytes && atomic_load_explicit(&stream.ended, memory_order_acquire)) {
-            // Re-check once after observing ended so a final chunk pushed just
-            // before stream.ended was published is never dropped.
-            bytes = xStreamBufferReceive(tts, chunk, sizeof(chunk), 0);
-            if (!bytes) break;
-        }
-        int64_t now = esp_timer_get_time();
-        if (bytes % sizeof(*chunk)) {
-            err = ESP_ERR_INVALID_SIZE;
-        } else if (bytes) {
-            size_t n = bytes / sizeof(*chunk);
-            err = audio_stream_write(chunk, n);
-            if (err == ESP_OK) {
-                if (!played) {
-                    uint64_t dt = (uint64_t)now - atomic_load_explicit(&tts_first_byte_us, memory_order_relaxed);
-                    atomic_store_explicit(&telemetry_io.tts_first_us, (unsigned)dt, memory_order_relaxed);
-                }
-                for (size_t i = 0; i < n; ++i) {
-                    int64_t s = chunk[i];
-                    sum_sq += (uint64_t)(s * s);
-                }
-                total_samples += (uint32_t)n;
-                // Publish as the stream plays so a server fallback can tell a
-                // completed ack from a stalled one without waiting for the end.
-                atomic_store_explicit(&telemetry_io.tts_samples, total_samples, memory_order_relaxed);
-                telemetry_gap_update(&gap, now, false);
-                atomic_store_explicit(&telemetry_io.tts_gap_ms, gap.total_ms, memory_order_relaxed);
-                played = true;
-                starved = false;
-            }
-        } else {
-            // Count starvation once per gap after playback has started, not
-            // the initial prefill or the normal drain after an end frame.
-            if (played && !starved) {
-                atomic_fetch_add_explicit(&telemetry_io.audio_underruns, 1, memory_order_relaxed);
-                starved = true;
-            }
-            if (played) {
-                telemetry_gap_update(&gap, now, true);
-                atomic_store_explicit(&telemetry_io.tts_gap_ms, gap.total_ms, memory_order_relaxed);
-            }
-            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        }
+    for (size_t i = 0; i < n; ++i) {
+        int64_t s = chunk[i];
+        sum_sq += (uint64_t)(s * s);
     }
-    if (played) {
-        telemetry_gap_close(&gap, esp_timer_get_time());
-        atomic_store_explicit(&telemetry_io.tts_gap_ms, gap.total_ms, memory_order_relaxed);
-    }
+    stats[0] = (uint64_t)n;
+    stats[1] = sum_sq;
+    return 1;
+}
+
+void lark_esp_hal_media_play_note_underrun(uint32_t gap_ms)
+{
+    atomic_fetch_add_explicit(&telemetry_io.audio_underruns, 1, memory_order_relaxed);
+    atomic_store_explicit(&telemetry_io.tts_gap_ms, gap_ms, memory_order_relaxed);
+}
+
+void lark_esp_hal_media_play_update_progress(uint32_t total_samples, uint32_t gap_ms)
+{
+    atomic_store_explicit(&telemetry_io.tts_samples, total_samples, memory_order_relaxed);
+    atomic_store_explicit(&telemetry_io.tts_gap_ms, gap_ms, memory_order_relaxed);
+}
+
+void lark_esp_hal_media_play_wait_data(void)
+{
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+}
+
+void lark_esp_hal_media_play_finish(uint32_t serial, bool had_err, uint32_t total_samples, uint32_t rms, uint32_t gap_ms)
+{
+    atomic_store_explicit(&telemetry_io.tts_gap_ms, gap_ms, memory_order_relaxed);
     if (total_samples > 0) {
-#ifdef LARK_BLOOD_FW
-        uint32_t rms = lark_fw_audio_rms_u32(sum_sq, total_samples);
-#else
-        uint32_t rms = (uint32_t)sqrt((double)sum_sq / (double)total_samples);
-#endif
         atomic_store_explicit(&telemetry_io.tts_rms, rms, memory_order_relaxed);
     }
     esp_err_t end = audio_stream_end();
     xSemaphoreTake(lock, portMAX_DELAY);
     if (owns_stream(serial)) {
         atomic_store_explicit(&stream.open, false, memory_order_release);
-        net_client_tts_ack(stream.session, stream.audio_id, err != ESP_OK || end != ESP_OK);
+        net_client_tts_ack(stream.session, stream.audio_id, had_err || end != ESP_OK);
     }
     atomic_store_explicit(&stream.playing, false, memory_order_release);
     xSemaphoreGive(player_done);
@@ -400,29 +426,10 @@ static void play(void)
     display_wake();
 }
 
-static bool chime_interrupted(const void *ctx)
-{
-    const job_t *job = ctx;
-    return job->chime_epoch != atomic_load_explicit(&chime_epoch, memory_order_acquire);
-}
-
 static void worker(void *arg)
 {
     (void)arg;
-    for (;;) {
-        job_t job;
-        if (xQueueReceive(jobs, &job, portMAX_DELAY) != pdPASS) continue;
-        // The producer publishes cancellation and ownership before the worker uses the job.
-        xSemaphoreTake(lock, portMAX_DELAY);
-        xSemaphoreGive(lock);
-        if (job.kind == RECORD) {
-            record(&job);
-        } else if (job.kind == CHIME) {
-            audio_tone(job.tone, chime_interrupted, &job);
-        } else {
-            play();
-        }
-    }
+    lark_fw_media_task_loop();
 }
 
 uint32_t media_debug_mic_begin(void)

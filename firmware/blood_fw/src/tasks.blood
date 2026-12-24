@@ -1,0 +1,455 @@
+/// Pure-Blood FreeRTOS task loops for all 5 ESP-VoCat firmware tasks:
+/// 1. `lark_fw_power_task_loop`   (`power.c`: BQ27220 gauge polling & deep-sleep strikes)
+/// 2. `lark_fw_touch_task_loop`   (`display.c`: CST816S touch/inject gesture state machine)
+/// 3. `lark_fw_display_paint_loop`(`display.c`: packet drain, wait scheduling, frame commit)
+/// 4. `lark_fw_media_task_loop`   (`media.c`: job dispatch + TTS prefill/stream/underrun/RMS loop)
+/// 5. `lark_fw_net_service_loop`  (`net_client.c`: Wi-Fi wait, reconnect backoff, session RX/TX loop)
+namespace lark_fw
+
+priv const POWER_POLL_INTERVAL_MS: u32 = 30_000u32
+priv const DISPLAY_DRAIN_MAX: u64 = 4u64
+priv const DISPLAY_INITIAL_BRIGHT: i32 = 85i32
+priv const MEDIA_JOB_RECORD: u8 = 1u8
+priv const MEDIA_JOB_CHIME: u8 = 2u8
+priv const MEDIA_JOB_PLAY: u8 = 3u8
+priv const TTS_PREFILL_WAIT_MS: i64 = 100i64
+priv const NET_SENSORS_INTERVAL_MS: i64 = 30_000i64
+priv const NET_OFFLINE_WAIT_MS: u32 = 15_000u32
+priv const NET_WELCOMED_RETRY_MS: u32 = 500u32
+
+/// Testable Blood service abstraction for the 5 FreeRTOS task loops (backed by `EspTaskHal` on device).
+pub service TaskHal {
+    fn uptime_us() -> i64;
+    fn delay_ms(ms: u32);
+    fn restart();
+    fn wifi_force_reconnect();
+    fn power_enter_deep_sleep(pct: i32, mv: u32);
+    fn power_read_gauge(mut out: [u16]) -> bool;
+    fn power_publish(pct: i32, mv: u32, charging: bool);
+    fn power_log_unavailable();
+    fn touch_wait(down: bool);
+    fn touch_take_injected(mut xy: [u16]) -> bool;
+    fn touch_read_point(mut xy: [u16]) -> i32;
+    fn touch_on_press(x: u16, y: u16) -> u16;
+    fn touch_on_tap(x: u16, y: u16, press_rev: u16);
+    fn display_poll_flags(mut out: [u8]);
+    fn display_wait_notify(wait_ms: u32);
+    fn display_drain_pkt() -> bool;
+    fn display_step_frame(mut state: [i32]);
+    fn media_next_job(mut meta: [u32]) -> u8;
+    fn media_run_record(session: u32, rec_session: u16);
+    fn media_run_chime(tone: u8, epoch: u32);
+    fn media_play_begin(mut serial_out: [u32]) -> bool;
+    fn media_play_prefill_wait(serial: u32, rem_ms: u32) -> bool;
+    fn media_play_step_chunk(serial: u32, first_chunk: bool, mut stats: [u64]) -> i32;
+    fn media_play_note_underrun(gap_ms: u32);
+    fn media_play_update_progress(total_samples: u32, gap_ms: u32);
+    fn media_play_wait_data();
+    fn media_play_finish(serial: u32, had_err: bool, total_samples: u32, rms: u32, gap_ms: u32);
+    fn net_wifi_online() -> bool;
+    fn net_close_sockets();
+    fn net_wait_notify(ms: u32);
+    fn net_open_connection(mut sess_out: [u32]) -> bool;
+    fn net_session_alive() -> bool;
+    fn net_drain_outbound(mut flags: [u8]);
+    fn net_ready_session() -> u32;
+    fn net_display_is_sleeping() -> bool;
+    fn net_log_rx_timeout(welcomed: bool, elapsed_ms: i64);
+    fn net_send_status(session: u32);
+    fn net_sensors_dirty_take() -> bool;
+    fn net_send_sensors(session: u32);
+    fn net_select_and_recv(session: u32, timeout_ms: i64) -> i32;
+}
+
+priv layer EspTaskHal: TaskHal needs { EspHal } {
+    fn uptime_us() -> i64 { EspHal.uptime_us() }
+    fn delay_ms(ms: u32) { EspHal.delay_ms(ms) }
+    fn restart() { EspHal.restart() }
+    fn wifi_force_reconnect() { EspHal.wifi_force_reconnect() }
+    fn power_enter_deep_sleep(pct: i32, mv: u32) { EspHal.power_enter_deep_sleep(pct, mv) }
+    fn power_read_gauge(mut out: [u16]) -> bool { EspHal.power_read_gauge(mut out) }
+    fn power_publish(pct: i32, mv: u32, charging: bool) { EspHal.power_publish(pct, mv, charging) }
+    fn power_log_unavailable() { EspHal.power_log_unavailable() }
+    fn touch_wait(down: bool) { EspHal.touch_wait(down) }
+    fn touch_take_injected(mut xy: [u16]) -> bool { EspHal.touch_take_injected(mut xy) }
+    fn touch_read_point(mut xy: [u16]) -> i32 { EspHal.touch_read_point(mut xy) }
+    fn touch_on_press(x: u16, y: u16) -> u16 { EspHal.touch_on_press(x, y) }
+    fn touch_on_tap(x: u16, y: u16, press_rev: u16) { EspHal.touch_on_tap(x, y, press_rev) }
+    fn display_poll_flags(mut out: [u8]) { EspHal.display_poll_flags(mut out) }
+    fn display_wait_notify(wait_ms: u32) { EspHal.display_wait_notify(wait_ms) }
+    fn display_drain_pkt() -> bool { EspHal.display_drain_pkt() }
+    fn display_step_frame(mut state: [i32]) { EspHal.display_step_frame(mut state) }
+    fn media_next_job(mut meta: [u32]) -> u8 { EspHal.media_next_job(mut meta) }
+    fn media_run_record(session: u32, rec_session: u16) { EspHal.media_run_record(session, rec_session) }
+    fn media_run_chime(tone: u8, epoch: u32) { EspHal.media_run_chime(tone, epoch) }
+    fn media_play_begin(mut serial_out: [u32]) -> bool { EspHal.media_play_begin(mut serial_out) }
+    fn media_play_prefill_wait(serial: u32, rem_ms: u32) -> bool { EspHal.media_play_prefill_wait(serial, rem_ms) }
+    fn media_play_step_chunk(serial: u32, first_chunk: bool, mut stats: [u64]) -> i32 {
+        EspHal.media_play_step_chunk(serial, first_chunk, mut stats)
+    }
+    fn media_play_note_underrun(gap_ms: u32) { EspHal.media_play_note_underrun(gap_ms) }
+    fn media_play_update_progress(total_samples: u32, gap_ms: u32) { EspHal.media_play_update_progress(total_samples, gap_ms) }
+    fn media_play_wait_data() { EspHal.media_play_wait_data() }
+    fn media_play_finish(serial: u32, had_err: bool, total_samples: u32, rms: u32, gap_ms: u32) {
+        EspHal.media_play_finish(serial, had_err, total_samples, rms, gap_ms)
+    }
+    fn net_wifi_online() -> bool { EspHal.net_wifi_online() }
+    fn net_close_sockets() { EspHal.net_close_sockets() }
+    fn net_wait_notify(ms: u32) { EspHal.net_wait_notify(ms) }
+    fn net_open_connection(mut sess_out: [u32]) -> bool { EspHal.net_open_connection(mut sess_out) }
+    fn net_session_alive() -> bool { EspHal.net_session_alive() }
+    fn net_drain_outbound(mut flags: [u8]) { EspHal.net_drain_outbound(mut flags) }
+    fn net_ready_session() -> u32 { EspHal.net_ready_session() }
+    fn net_display_is_sleeping() -> bool { EspHal.net_display_is_sleeping() }
+    fn net_log_rx_timeout(welcomed: bool, elapsed_ms: i64) { EspHal.net_log_rx_timeout(welcomed, elapsed_ms) }
+    fn net_send_status(session: u32) { EspHal.net_send_status(session) }
+    fn net_sensors_dirty_take() -> bool { EspHal.net_sensors_dirty_take() }
+    fn net_send_sensors(session: u32) { EspHal.net_send_sensors(session) }
+    fn net_select_and_recv(session: u32, timeout_ms: i64) -> i32 { EspHal.net_select_and_recv(session, timeout_ms) }
+}
+
+priv fn task_offline_self_heal(mut st: [i64]) needs { TaskHal } {
+    if st.len() < 2u64 { return }
+    let now_us = TaskHal.uptime_us()
+    if st[0u64] == 0i64 {
+        st[0u64] = now_us
+    }
+    let act = net_offline_check_impl(now_us, st[0u64], st[1u64] != 0i64)
+    if act == NET_OFFLINE_CYCLE_WIFI {
+        st[1u64] = 1i64
+        TaskHal.wifi_force_reconnect()
+    } else if act == NET_OFFLINE_REBOOT {
+        TaskHal.delay_ms(100u32)
+        TaskHal.restart()
+    }
+}
+
+// ---- 1. Power monitor task loop --------------------------------------------
+
+/// Executes one iteration of the BQ27220 battery monitor task (`power_task`).
+/// `state` holds `[strikes, warned(0/1)]`.
+pub fn power_task_step(mut state: [u32]) needs { TaskHal } {
+    if state.len() < 2u64 { return }
+    let raw: [u16; 3] = [0u16, 0u16, 0u16]
+    let read_ok = TaskHal.power_read_gauge(mut raw)
+    let decoded: [i32; 3] = [-1i32, 0i32, 0i32]
+    let _ = power_decode_gauge_impl(read_ok, raw[0u64], raw[1u64], raw[2u64], mut decoded)
+    let pct = decoded[0u64]
+    let mv = if decoded[1u64] > 0i32 { decoded[1u64].to_u32() } else { 0u32 }
+    let charging = decoded[2u64] != 0i32
+    TaskHal.power_publish(pct, mv, charging)
+    let strikes: [u32; 1] = [state[0u64]]
+    if power_low_battery_update_impl(mut strikes, pct, mv, charging) {
+        TaskHal.power_enter_deep_sleep(pct, mv)
+    }
+    state[0u64] = strikes[0u64]
+    if pct < 0i32 && state[1u64] == 0u32 {
+        TaskHal.power_log_unavailable()
+    }
+    state[1u64] = if pct < 0i32 { 1u32 } else { 0u32 }
+    TaskHal.delay_ms(POWER_POLL_INTERVAL_MS)
+}
+
+/// Native Xtensa Blood entry point for FreeRTOS `power_task`.
+@export("lark_fw_power_task_loop")
+pub fn lark_fw_power_task_loop() needs { EspHal } {
+    provide { EspTaskHal } {
+        let state: [u32; 2] = [0u32, 0u32]
+        while true {
+            power_task_step(mut state)
+        }
+    }
+}
+
+// ---- 2. Touch reader task loop ---------------------------------------------
+
+priv fn dispatch_touch_ev(ev_kind: u16, ev_x: u16, ev_y: u16, mut press_rev: u16) needs { TaskHal } {
+    if ev_kind == 1u16 {
+        press_rev = TaskHal.touch_on_press(ev_x, ev_y)
+    } else if ev_kind == 2u16 {
+        TaskHal.touch_on_tap(ev_x, ev_y, press_rev)
+    }
+}
+
+/// Executes one iteration of the CST816S touch reader task (`touch_task`).
+/// `g` is the 5-slot `touch_gesture_t` state; `press_rev_box[0]` holds the press frame revision.
+pub fn touch_task_step(mut g: [u16], mut press_rev_box: [u16]) needs { TaskHal } {
+    if g.len() < 5u64 || press_rev_box.is_empty() { return }
+    TaskHal.touch_wait(g[0u64] != 0u16)
+    let xy: [u16; 2] = [0u16, 0u16]
+    let ev: [u16; 3] = [0u16, 0u16, 0u16]
+    if TaskHal.touch_take_injected(mut xy) {
+        touch_update_impl(mut g, true, xy[0u64], xy[1u64], mut ev)
+        let pr = press_rev_box[0u64]
+        dispatch_touch_ev(ev[0u64], ev[1u64], ev[2u64], mut pr)
+        TaskHal.delay_ms(30u32)
+        for _ in 0u64..2u64 {
+            touch_update_impl(mut g, false, 0u16, 0u16, mut ev)
+            dispatch_touch_ev(ev[0u64], ev[1u64], ev[2u64], mut pr)
+        }
+        press_rev_box[0u64] = pr
+        return
+    }
+    let read_rc = TaskHal.touch_read_point(mut xy)
+    if read_rc < 0i32 {
+        return
+    }
+    let pressed = read_rc > 0i32 && xy[0u64].to_u64() < FRAME_WIDTH && xy[1u64].to_u64() < FRAME_HEIGHT
+    touch_update_impl(mut g, pressed, xy[0u64], xy[1u64], mut ev)
+    let pr = press_rev_box[0u64]
+    dispatch_touch_ev(ev[0u64], ev[1u64], ev[2u64], mut pr)
+    press_rev_box[0u64] = pr
+}
+
+/// Native Xtensa Blood entry point for FreeRTOS `touch_task`.
+@export("lark_fw_touch_task_loop")
+pub fn lark_fw_touch_task_loop() needs { EspHal } {
+    provide { EspTaskHal } {
+        let g: [u16; 5] = [0u16, 0u16, 0u16, 0u16, 0u16]
+        let press_rev_box: [u16; 1] = [0u16]
+        while true {
+            touch_task_step(mut g, mut press_rev_box)
+        }
+    }
+}
+
+// ---- 3. Display painter task loop ------------------------------------------
+
+/// Executes one iteration of the LCD painter task (`paint_task`).
+/// `state` holds `[applied_brightness, panel_on(0/1), low_latency(0/1)]`.
+pub fn display_paint_step(mut state: [i32]) needs { TaskHal } {
+    if state.len() < 3u64 { return }
+    let flags: [u8; 3] = [0u8, 0u8, 0u8]
+    TaskHal.display_poll_flags(mut flags)
+    let wait_ms = display_paint_wait_ms_impl(
+        flags[0u64] != 0u8,
+        flags[1u64] != 0u8,
+        flags[2u64] != 0u8,
+    )
+    TaskHal.display_wait_notify(wait_ms)
+    for _ in 0u64..DISPLAY_DRAIN_MAX {
+        if !TaskHal.display_drain_pkt() {
+            break
+        }
+    }
+    TaskHal.display_step_frame(mut state)
+}
+
+/// Native Xtensa Blood entry point for FreeRTOS `paint_task`.
+@export("lark_fw_display_paint_loop")
+pub fn lark_fw_display_paint_loop() needs { EspHal } {
+    provide { EspTaskHal } {
+        let state: [i32; 3] = [DISPLAY_INITIAL_BRIGHT, 1i32, 0i32]
+        while true {
+            display_paint_step(mut state)
+        }
+    }
+}
+
+// ---- 4. Media worker & TTS playback loop -----------------------------------
+
+priv fn run_media_play() needs { TaskHal } {
+    let serial_box: [u32; 1] = [0u32]
+    if !TaskHal.media_play_begin(mut serial_box) {
+        return
+    }
+    let serial = serial_box[0u64]
+
+    let prefill_deadline = TaskHal.uptime_us() + TTS_PREFILL_WAIT_MS * 1000i64
+    loop {
+        let rem_us = prefill_deadline - TaskHal.uptime_us()
+        if rem_us <= 0i64 {
+            break
+        }
+        let rem_ms = ((rem_us + 999i64) / 1000i64).to_u32()
+        if !TaskHal.media_play_prefill_wait(serial, rem_ms) {
+            break
+        }
+    }
+
+    let had_err: bool = false
+    let played: bool = false
+    let starved: bool = false
+    let sum_sq: u64 = 0u64
+    let total_samples: u32 = 0u32
+    let gap: [i64; 2] = [0i64, 0i64]
+    let stats: [u64; 2] = [0u64, 0u64]
+
+    loop {
+        stats[0u64] = 0u64
+        stats[1u64] = 0u64
+        let rc = TaskHal.media_play_step_chunk(serial, !played, mut stats)
+        if rc == 0i32 {
+            break
+        }
+        if rc < 0i32 {
+            had_err = true
+            break
+        }
+        let now_us = TaskHal.uptime_us()
+        if rc == 1i32 {
+            total_samples = total_samples.wrapping_add(stats[0u64].to_u32())
+            sum_sq = sum_sq.wrapping_add(stats[1u64])
+            telemetry_gap_update_impl(mut gap, now_us, false)
+            TaskHal.media_play_update_progress(total_samples, gap[1u64].to_u32())
+            played = true
+            starved = false
+        } else {
+            if played {
+                telemetry_gap_update_impl(mut gap, now_us, true)
+                let gap_ms = gap[1u64].to_u32()
+                if !starved {
+                    TaskHal.media_play_note_underrun(gap_ms)
+                    starved = true
+                } else {
+                    TaskHal.media_play_update_progress(total_samples, gap_ms)
+                }
+            }
+            TaskHal.media_play_wait_data()
+        }
+    }
+
+    if played {
+        telemetry_gap_close_impl(mut gap, TaskHal.uptime_us())
+    }
+    let rms: u32 = if total_samples > 0u32 {
+        audio_rms_u32_impl(sum_sq, total_samples)
+    } else {
+        0u32
+    }
+    TaskHal.media_play_finish(serial, had_err, total_samples, rms, gap[1u64].to_u32())
+}
+
+/// Executes one iteration of the media worker task (`media.c` `worker`).
+pub fn media_task_step() needs { TaskHal } {
+    let meta: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    let kind = TaskHal.media_next_job(mut meta)
+    if kind == MEDIA_JOB_RECORD {
+        TaskHal.media_run_record(meta[0u64], meta[1u64].to_u16())
+    } else if kind == MEDIA_JOB_CHIME {
+        TaskHal.media_run_chime(meta[2u64].to_u8(), meta[3u64])
+    } else if kind == MEDIA_JOB_PLAY {
+        run_media_play()
+    }
+}
+
+/// Native Xtensa Blood entry point for FreeRTOS `media` worker task.
+@export("lark_fw_media_task_loop")
+pub fn lark_fw_media_task_loop() needs { EspHal } {
+    provide { EspTaskHal } {
+        while true {
+            media_task_step()
+        }
+    }
+}
+
+// ---- 5. Network service & session loop -------------------------------------
+
+priv fn run_net_session(session: u32) needs { TaskHal } {
+    let interval: i32 = telemetry_status_interval_ms_impl(TaskHal.net_display_is_sleeping())
+    let last_rx_us: i64 = TaskHal.uptime_us()
+    let after_status: i64 = (last_rx_us / 1000i64) + interval.to_i64()
+    let after_sensors: i64 = (last_rx_us / 1000i64) + NET_SENSORS_INTERVAL_MS
+    let out_flags: [u8; 2] = [0u8, 0u8]
+
+    while TaskHal.net_session_alive() {
+        out_flags[0u64] = 0u8
+        out_flags[1u64] = 0u8
+        TaskHal.net_drain_outbound(mut out_flags)
+        let ack_waiting = out_flags[0u64] != 0u8
+        let has_wake_fd = out_flags[1u64] != 0u8
+
+        let now_us = TaskHal.uptime_us()
+        let now_ms = now_us / 1000i64
+        let welcomed = TaskHal.net_ready_session() == session
+        let sleeping = TaskHal.net_display_is_sleeping()
+
+        if net_rx_timed_out_impl(now_us, last_rx_us, welcomed, sleeping) {
+            TaskHal.net_log_rx_timeout(welcomed, (now_us - last_rx_us) / 1000i64)
+            return
+        }
+        if welcomed {
+            if now_ms >= after_status {
+                TaskHal.net_send_status(session)
+                interval = telemetry_status_interval_ms_impl(TaskHal.net_display_is_sleeping())
+                after_status = now_ms + interval.to_i64()
+            }
+            if TaskHal.net_sensors_dirty_take() || now_ms >= after_sensors {
+                TaskHal.net_send_sensors(session)
+                after_sensors = now_ms + NET_SENSORS_INTERVAL_MS
+            }
+        }
+        if !TaskHal.net_session_alive() {
+            return
+        }
+        let rem_ms = net_select_timeout_ms_impl(
+            now_us, last_rx_us, after_status, after_sensors, interval.to_i64(),
+            welcomed, sleeping, ack_waiting, has_wake_fd,
+        )
+        let rx_rc = TaskHal.net_select_and_recv(session, rem_ms)
+        if rx_rc < 0i32 {
+            return
+        }
+        if rx_rc > 0i32 {
+            last_rx_us = TaskHal.uptime_us()
+        }
+    }
+}
+
+/// Executes one iteration of the network reconnect & session supervisor (`service_task`).
+/// `state` holds `[backoff_ms, offline_since_us, wifi_cycled(0/1)]`.
+pub fn net_service_step(mut state: [i64]) needs { TaskHal } {
+    if state.len() < 3u64 { return }
+    if !TaskHal.net_wifi_online() {
+        TaskHal.net_close_sockets()
+        let heal: [i64; 2] = [state[1u64], state[2u64]]
+        task_offline_self_heal(mut heal)
+        state[1u64] = heal[0u64]
+        state[2u64] = heal[1u64]
+        TaskHal.net_wait_notify(NET_OFFLINE_WAIT_MS)
+        return
+    }
+    let sess_box: [u32; 1] = [0u32]
+    if !TaskHal.net_open_connection(mut sess_box) {
+        TaskHal.net_close_sockets()
+        let heal: [i64; 2] = [state[1u64], state[2u64]]
+        task_offline_self_heal(mut heal)
+        state[1u64] = heal[0u64]
+        state[2u64] = heal[1u64]
+        let delay = if state[0u64] > 0i64 { state[0u64].to_u32() } else { NET_BACKOFF_MIN_MS.to_u32() }
+        TaskHal.net_wait_notify(delay)
+        state[0u64] = net_backoff_next_impl(state[0u64].to_i32()).to_i64()
+        return
+    }
+
+    let session = sess_box[0u64]
+    run_net_session(session)
+    let welcomed = TaskHal.net_ready_session() == session
+    TaskHal.net_close_sockets()
+
+    if welcomed {
+        state[1u64] = TaskHal.uptime_us()
+        state[2u64] = 0i64
+        state[0u64] = NET_BACKOFF_MIN_MS.to_i64()
+        TaskHal.net_wait_notify(NET_WELCOMED_RETRY_MS)
+    } else {
+        let heal: [i64; 2] = [state[1u64], state[2u64]]
+        task_offline_self_heal(mut heal)
+        state[1u64] = heal[0u64]
+        state[2u64] = heal[1u64]
+        let delay = if state[0u64] > 0i64 { state[0u64].to_u32() } else { NET_BACKOFF_MIN_MS.to_u32() }
+        TaskHal.net_wait_notify(delay)
+        state[0u64] = net_backoff_next_impl(state[0u64].to_i32()).to_i64()
+    }
+}
+
+/// Native Xtensa Blood entry point for FreeRTOS `net_service` task.
+@export("lark_fw_net_service_loop")
+pub fn lark_fw_net_service_loop() needs { EspHal } {
+    provide { EspTaskHal } {
+        let state: [i64; 3] = [NET_BACKOFF_MIN_MS.to_i64(), TaskHal.uptime_us(), 0i64]
+        while true {
+            net_service_step(mut state)
+        }
+    }
+}

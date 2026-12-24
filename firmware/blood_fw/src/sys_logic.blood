@@ -204,9 +204,13 @@ pub fn lark_fw_telemetry_cpu_pct(capacity_us: u64, idle_us: u64) -> u32 {
 }
 
 /// Telemetry status cadence in ms (5 s awake, 15 s sleeping).
+pub fn telemetry_status_interval_ms_impl(sleeping: bool) -> i32 {
+    if sleeping { TELEMETRY_STATUS_SLEEPING_MS } else { TELEMETRY_STATUS_AWAKE_MS }
+}
+
 @export("lark_fw_telemetry_status_interval_ms")
 pub fn lark_fw_telemetry_status_interval_ms(sleeping: bool) -> i32 {
-    if sleeping { TELEMETRY_STATUS_SLEEPING_MS } else { TELEMETRY_STATUS_AWAKE_MS }
+    telemetry_status_interval_ms_impl(sleeping)
 }
 
 /// Tracks sustained critically low battery while discharging (`strikes[0]` updated in place).
@@ -356,10 +360,7 @@ pub fn lark_fw_debug_mic_len_valid(len: u64, max_bytes: u64) -> bool {
     len > 0u64 && len <= max_bytes && (len % 2u64) == 0u64
 }
 
-/// Closes an open TTS underrun gap and accumulates whole milliseconds into `gap[1]`.
-/// `gap[0..2]` = `[gap_start_us, total_ms]`.
-@export("lark_fw_telemetry_gap_close")
-pub fn lark_fw_telemetry_gap_close(mut gap: [i64], now_us: i64) {
+pub fn telemetry_gap_close_impl(mut gap: [i64], now_us: i64) {
     if gap.len() < 2u64 || gap[0u64] == 0i64 { return }
     if now_us > gap[0u64] {
         gap[1u64] += (now_us - gap[0u64]) / 1000i64
@@ -367,15 +368,26 @@ pub fn lark_fw_telemetry_gap_close(mut gap: [i64], now_us: i64) {
     gap[0u64] = 0i64
 }
 
-/// Updates TTS underrun gap state (`starving=true` opens, `starving=false` closes & accumulates).
-@export("lark_fw_telemetry_gap_update")
-pub fn lark_fw_telemetry_gap_update(mut gap: [i64], now_us: i64, starving: bool) {
+/// Closes an open TTS underrun gap and accumulates whole milliseconds into `gap[1]`.
+/// `gap[0..2]` = `[gap_start_us, total_ms]`.
+@export("lark_fw_telemetry_gap_close")
+pub fn lark_fw_telemetry_gap_close(mut gap: [i64], now_us: i64) {
+    telemetry_gap_close_impl(mut gap, now_us)
+}
+
+pub fn telemetry_gap_update_impl(mut gap: [i64], now_us: i64, starving: bool) {
     if gap.len() < 2u64 { return }
     if !starving {
-        lark_fw_telemetry_gap_close(mut gap, now_us)
+        telemetry_gap_close_impl(mut gap, now_us)
     } else if gap[0u64] == 0i64 {
         gap[0u64] = now_us
     }
+}
+
+/// Updates TTS underrun gap state (`starving=true` opens, `starving=false` closes & accumulates).
+@export("lark_fw_telemetry_gap_update")
+pub fn lark_fw_telemetry_gap_update(mut gap: [i64], now_us: i64, starving: bool) {
+    telemetry_gap_update_impl(mut gap, now_us, starving)
 }
 
 /// Invalidates `/debug/mic` state `st[0..3]` = `[len, pos, gen]` and returns the new non-zero generation.
