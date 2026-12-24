@@ -346,8 +346,14 @@ pub fn Edge.led(edge: Edge, terminal_id: str, cmd: LedCommand) -> () fails { Edg
 }
 
 /// Sends a pre-rendered LZ4 RGB565-BE ticker strip (`MSG_TICKER`) to `terminal_id` for 60 FPS local scrolling.
-pub fn Edge.start_ticker(edge: Edge, terminal_id: str, caption: str, hold_ms: u16 = 350u16) -> () fails { EdgeError } {
-    registry_start_ticker(edge.reg, edge.wakers, terminal_id, caption, hold_ms)?
+pub fn Edge.start_ticker(
+    edge: Edge,
+    terminal_id: str,
+    caption: str,
+    hold_ms: u16 = 200u16,
+    elapsed_ms: u64 = 0u64,
+) -> () fails { EdgeError } {
+    registry_start_ticker(edge.reg, edge.wakers, terminal_id, caption, hold_ms, elapsed_ms)?
 }
 
 /// Stops and clears any active hardware ticker strip overlay (`MSG_TICKER`) on `terminal_id`.

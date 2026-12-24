@@ -1482,3 +1482,31 @@ test "verify: exhaustive Edge voice capture, playback, barge-in, and disconnect 
     let sp = verify.spec<EdgeVoiceModel, EdgeVoiceState, EdgeVoiceAction>(EdgeVoiceModel {})
     let _space = sp.explore(verify.ExploreOptions { max_states: .Some(256u64), max_depth: .Some(16u64), deadlock: true })
 }
+
+test "ticker: Edwin speed cadence and seamless left-crop offset preservation" {
+    // 100 chars at 13.5 px/char (1350 px strip) -> 17.5 * 13.5 = 236 px/s (unclamped below 280).
+    let text100 = std.text.repeat("a", 100u64)
+    let spd = compute_ticker_speed_px_s(text100, 1350u16)
+    assert spd >= 230u16 && spd <= 245u16
+    assert compute_ticker_speed_px_s(text100, 200u16) == 130u16
+    assert compute_ticker_speed_px_s(text100, 3000u16) == 280u16
+
+    // Left-cropping a 10x2 RGB565 strip by 4 px (min_w=4) yields a 6x2 strip starting at pixel col 4 of every row.
+    let raw = std.bytes.Bytes.with_capacity(10u64 * 2u64 * 2u64)
+    for row in 0u16..2u16 {
+        for col in 0u16..10u16 {
+            raw.push_u16_be((row * 100u16) + col)
+        }
+    }
+    let orig = lark_pixel.TickerStrip { w: 10u16, h: 2u16, raw_rgb565: std.bytes.Bytes.into_vec(move raw) }
+    let cropped = crop_ticker_strip_left(move orig, 4u16, 4u16)
+    assert cropped.w == 6u16 && cropped.h == 2u16
+    assert cropped.raw_rgb565.len() == 6u64 * 2u64 * 2u64
+    // Row 0 col 0 of cropped == col 4 of original (0x0004); row 1 col 0 == 104 (0x0068).
+    assert cropped.raw_rgb565[0u64] == 0u8 && cropped.raw_rgb565[1u64] == 4u8
+    assert cropped.raw_rgb565[12u64] == 0u8 && cropped.raw_rgb565[13u64] == 104u8
+
+    // Over-large skip clamps to keep at least min_w pixels visible.
+    let clamped = crop_ticker_strip_left(move cropped, 99u16, 4u16)
+    assert clamped.w == 4u16 && clamped.h == 2u16
+}

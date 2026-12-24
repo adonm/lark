@@ -154,7 +154,7 @@ pub enum UiEffect {
     Volume { terminal_id: str, level: u8 },
     Chime { terminal_id: str, kind: lark_edge.ChimeKind },
     Led { terminal_id: str, cmd: lark_edge.LedCommand },
-    StartTicker { terminal_id: str, caption: str, hold_ms: u16 = 350u16 },
+    StartTicker { terminal_id: str, caption: str, hold_ms: u16 = 200u16, elapsed_ms: u64 = 0u64 },
     ClearTicker { terminal_id: str },
     SetVu { terminal_id: str, mode: u8 },
     StartRec { terminal_id: str, follow_up: bool = false, tap_chime: bool = false, listen_gen: u64 = 0u64 },
@@ -388,7 +388,8 @@ priv fn emit_local_anim_sync(
         effects.push(UiEffect.StartTicker {
             terminal_id: state.id.clone(),
             caption: want_cap,
-            hold_ms: 350u16,
+            hold_ms: 200u16,
+            elapsed_ms: 0u64,
         })
     }
 }

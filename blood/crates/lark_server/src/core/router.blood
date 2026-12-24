@@ -368,9 +368,9 @@ priv fn apply_ui_effects_detailed(
                     if (try e.led(terminal_id, cmd)) is .Err(_) { () }
                 }
             }
-            .StartTicker { terminal_id, caption, hold_ms } => {
+            .StartTicker { terminal_id, caption, hold_ms, elapsed_ms } => {
                 if edge_opt is .Some(e) {
-                    if (try e.start_ticker(terminal_id, caption, hold_ms)) is .Err(_) { () }
+                    if (try e.start_ticker(terminal_id, caption, hold_ms, elapsed_ms)) is .Err(_) { () }
                 }
             }
             .ClearTicker { terminal_id } => {

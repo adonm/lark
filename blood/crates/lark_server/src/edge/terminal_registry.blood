@@ -798,22 +798,56 @@ priv fn registry_send_ctrl(
     wake_conn(wakers, conn_id)
 }
 
+priv const TICKER_INITIAL_HOLD_MS: u16 = 200u16
+
 priv fn compute_ticker_speed_px_s(caption: str, strip_w: u16) -> u16 {
     let chars: u64 = 0u64
     for _ in caption.chars() {
         chars += 1u64
     }
     if chars == 0u64 || strip_w == 0u16 {
-        return 140u16
+        return 220u16
     }
-    // Match Juniper's natural ~14.8 chars/s speaking cadence across any font metric.
-    let raw = (14.8 * strip_w.to_f64() / chars.to_f64()).to_i64()
-    if raw < 105i64 {
-        105u16
-    } else if raw > 165i64 {
-        165u16
+    // Match Edwin's measured ~16.5-18.3 chars/s speaking cadence (slightly leading so text never lags voice).
+    let raw = (17.5 * strip_w.to_f64() / chars.to_f64()).to_i64()
+    if raw < 130i64 {
+        130u16
+    } else if raw > 280i64 {
+        280u16
     } else {
         raw.to_u16()
+    }
+}
+
+priv fn crop_ticker_strip_left(move strip: lark_pixel.TickerStrip, skip_px: u16, min_w: u16) -> lark_pixel.TickerStrip {
+    let keep_min = if min_w < 2u16 { 2u16 } else { min_w }
+    if skip_px == 0u16 || strip.w <= keep_min || strip.h == 0u16 {
+        return strip
+    }
+    let max_skip = strip.w - keep_min
+    let clamped = if skip_px > max_skip { max_skip } else { skip_px }
+    let eff_skip = clamped & ~1u16
+    if eff_skip == 0u16 {
+        return strip
+    }
+    let new_w = strip.w - eff_skip
+    let src_stride = strip.w.to_u64() * 2u64
+    let dst_stride = new_w.to_u64() * 2u64
+    let skip_bytes = eff_skip.to_u64() * 2u64
+    let h = strip.h.to_u64()
+    if strip.raw_rgb565.len() < h * src_stride {
+        return strip
+    }
+    let out = std.bytes.Bytes.with_capacity(h * dst_stride)
+    let src = strip.raw_rgb565.view_of()
+    for row in 0u64..h {
+        let base = row * src_stride + skip_bytes
+        out.push_bytes(src[base..(base + dst_stride)])
+    }
+    lark_pixel.TickerStrip {
+        w: new_w,
+        h: strip.h,
+        raw_rgb565: std.bytes.Bytes.into_vec(move out),
     }
 }
 
@@ -823,6 +857,7 @@ priv fn registry_start_ticker(
     terminal_id: str,
     caption: str,
     hold_ms: u16,
+    elapsed_ms: u64 = 0u64,
 ) -> () fails { EdgeError } {
     let clean = caption.trim()
     if clean.is_empty() {
@@ -865,8 +900,16 @@ priv fn registry_start_ticker(
     }
 
     // Lock-free: render single-line Departure Mono + emoji strip & LZ4-compress once.
-    let strip = sess.render_ticker_strip(clean, rect.h.to_u32())
-    let speed = compute_ticker_speed_px_s(clean, strip.w)
+    let full_strip = sess.render_ticker_strip(clean, rect.h.to_u32())
+    let speed = compute_ticker_speed_px_s(clean, full_strip.w)
+    let skip_px: u16 = if elapsed_ms > TICKER_INITIAL_HOLD_MS.to_u64() {
+        let scroll_ms = elapsed_ms - TICKER_INITIAL_HOLD_MS.to_u64()
+        let dist = (scroll_ms * speed.to_u64()) / 1000u64
+        if dist > 4096u64 { 4096u16 } else { dist.to_u16() }
+    } else {
+        0u16
+    }
+    let strip = crop_ticker_strip_left(move full_strip, skip_px, rect.w)
     let bg565 = lark_pixel.color_to_rgb565(lark_pixel.COLOR_TILE_BG)
     let msg = lark_proto.encode_ticker_best(
         rect.x,

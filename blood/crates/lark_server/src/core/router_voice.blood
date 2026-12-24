@@ -637,6 +637,7 @@ priv fn stream_tts_turn_worker(
     move sent_ch: Shared<std.sync.Channel<str>>,
     move full_cap_box: Shared<Mutex<Option<str>>>,
     move speaking_gen_out: Shared<std.sync.Atomic<u64>>,
+    move speak_start_ns_out: Shared<std.sync.Atomic<u64>>,
     terminal_id: str,
     turn_gen: u64,
     now_ms: i64,
@@ -648,6 +649,7 @@ priv fn stream_tts_turn_worker(
     }
     defer Shared.release_mutex(move full_cap_box)
     defer Shared.release_atomic(move speaking_gen_out)
+    defer Shared.release_atomic(move speak_start_ns_out)
     let router_opt: Option<Router> = Shared.with_mutex(router_box) { mut opt =>
         match opt {
             .Some(r) => .Some(r.share()),
@@ -716,6 +718,8 @@ priv fn stream_tts_turn_worker(
     let .Some((voice_id, sid, sp_gen)) = plan else {
         return StreamTtsOutcome {}
     }
+    let sp_t0_ns = std.perf.now_ns()
+    Shared.with(speak_start_ns_out) { a => a.store(sp_t0_ns, .Release) }
     Shared.with(speaking_gen_out) { a => a.store(sp_gen, .Release) }
 
     // If the LLM finished while we were transitioning into Speaking, update the ticker now.
@@ -726,6 +730,7 @@ priv fn stream_tts_turn_worker(
         }
     }
     if late_cap_opt is .Some(late_cap) {
+        let late_elapsed_ms = (std.perf.now_ns().saturating_sub(sp_t0_ns)) / 1_000_000u64
         let late_effs: Vec<UiEffect> = []
         Shared.with_mutex(r.state) { mut st =>
             if st.terminals.remove(terminal_id) is .Some(t) {
@@ -746,6 +751,7 @@ priv fn stream_tts_turn_worker(
                             terminal_id: terminal_id.clone(),
                             caption: late_cap.clone(),
                             hold_ms: 0u16,
+                            elapsed_ms: late_elapsed_ms,
                         })
                     }
                     late_effs.push(UiEffect.Notify)
@@ -1111,6 +1117,8 @@ pub fn Router.on_commit(
     defer Shared.release_mutex(move full_cap_box)
     let speaking_gen_atomic: Shared<std.sync.Atomic<u64>> = Shared.new_atomic(0u64)
     defer Shared.release_atomic(move speaking_gen_atomic)
+    let speak_start_ns_atomic: Shared<std.sync.Atomic<u64>> = Shared.new_atomic(0u64)
+    defer Shared.release_atomic(move speak_start_ns_atomic)
     let router_box: Shared<Mutex<Option<Router>>> = Shared.new_mutex(.Some(r.share()))
     defer Shared.release_mutex_with(move router_box) { move opt =>
         if move opt is .Some(rx) { Router.release(move rx) }
@@ -1125,6 +1133,7 @@ pub fn Router.on_commit(
                 shared_sent_chan.share(),
                 full_cap_box.share(),
                 speaking_gen_atomic.share(),
+                speak_start_ns_atomic.share(),
                 tid_w,
                 turn_gen,
                 now_ms,
@@ -1152,6 +1161,12 @@ pub fn Router.on_commit(
                 Shared.with_mutex(full_cap_box) { mut slot => slot = .Some(live_cap.clone()) }
                 let sp_gen_live = Shared.with(speaking_gen_atomic) { a => a.load(.Acquire) }
                 if sp_gen_live != 0u64 {
+                    let sp_t0 = Shared.with(speak_start_ns_atomic) { a => a.load(.Acquire) }
+                    let live_elapsed_ms = if sp_t0 != 0u64 {
+                        (std.perf.now_ns().saturating_sub(sp_t0)) / 1_000_000u64
+                    } else {
+                        0u64
+                    }
                     let ticker_effs: Vec<UiEffect> = []
                     Shared.with_mutex(r.state) { mut st =>
                         if st.terminals.remove(terminal_id) is .Some(t) {
@@ -1172,6 +1187,7 @@ pub fn Router.on_commit(
                                         terminal_id: terminal_id.clone(),
                                         caption: live_cap.clone(),
                                         hold_ms: 0u16,
+                                        elapsed_ms: live_elapsed_ms,
                                     })
                                 }
                                 ticker_effs.push(UiEffect.Notify)
