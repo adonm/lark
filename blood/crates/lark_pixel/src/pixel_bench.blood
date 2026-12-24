@@ -37,3 +37,42 @@ pub fn bench_pixel_dirty_rect_360(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+/// Benchmarks Speaking ticker incremental dirty-rect render + LZ4 encoding (280-char emoji caption).
+pub fn bench_pixel_speaking_ticker_dirty_lz4(mut b: std.perf.Bencher) -> u64 {
+    let spec = vocat_spec()
+    let sess = BoardUiSession.new(spec)
+    let caption = "☀️ Classic Braun industrial design, Teenage Engineering minimal grids, Game Boy 1-bit pixel art, and crisp monochrome OLED readouts all shine on small round displays! 🎉"
+    let base = sess.render(.Home {
+        state: HomeState {
+            status: .Speaking,
+            station_name: "Kitchen",
+            clock_text: "09:48",
+            caption: caption.clone(),
+            audio_bars: [18, 42, 74, 88, 62, 54, 82, 68, 46, 28, 16, 10],
+            ticker_px: 0i32,
+        },
+    })
+    let prev_fb = base.fb
+    let tick: i32 = 3i32
+    let acc: u64 = 0u64
+    while b.step() {
+        let cur = sess.render(.Home {
+            state: HomeState {
+                status: .Speaking,
+                station_name: "Kitchen",
+                clock_text: "09:48",
+                caption: caption.clone(),
+                audio_bars: [24, 52, 80, 68, 92, 60, 74, 50, 38, 22, 14, 8],
+                ticker_px: tick,
+            },
+        })
+        let strips = encode_dirty_strips(prev_fb, cur.fb, 2u16, 0u32)
+        if !strips.is_empty() {
+            acc = acc.wrapping_add(strips[0u64].data.len())
+        }
+        prev_fb = cur.fb
+        tick += 3i32
+    }
+    acc
+}

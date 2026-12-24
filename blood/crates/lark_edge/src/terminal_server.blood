@@ -59,12 +59,15 @@ priv fn serve_one_connection(
         }
 
         // Drain queued outbound frames/control packets if authenticated.
+        let has_more_out = false
         if terminal_id_opt is .Some(tid) {
-            let (alive, _) = drain_outbound_into(reg, tid, conn_id, mut tx_buf)
+            let buffered = if tx_buf.len() > tx_pos { tx_buf.len() - tx_pos } else { 0u64 }
+            let (alive, more) = drain_outbound_into(reg, tid, conn_id, buffered, mut tx_buf)
             if !alive {
                 disconnect_reason = "replaced"
                 break
             }
+            has_more_out = more
         }
 
         // Flush pending outbound bytes using send_from (non-blocking safe).
@@ -88,6 +91,12 @@ priv fn serve_one_connection(
         if tx_pos >= tx_buf.len() && tx_buf.len() > 0 {
             tx_buf.clear()
             tx_pos = 0
+        } else if tx_pos >= 8192u64 {
+            tx_buf.consume(tx_pos)
+            tx_pos = 0
+        }
+        if has_more_out && tx_pos >= tx_buf.len() {
+            continue
         }
 
         let need_write = tx_pos < tx_buf.len()

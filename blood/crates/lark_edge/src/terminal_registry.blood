@@ -215,6 +215,8 @@ priv struct TerminalState {
     pub has_action_rev: bool
     pub ui_session: Option<lark_pixel.BoardUiSession>
     pub last_fb: Option<lark_pixel.Framebuffer>
+    pub pending_fb: Option<lark_pixel.Framebuffer>
+    pub sent_rev: u32
     pub targets: Vec<lark_pixel.HitTarget>
     pub tx_seq: u16
     pub ctrl_out: Vec<Vec<u8>>
@@ -632,53 +634,107 @@ priv fn registry_render_screen(
     screen: ScreenSpec,
     force_full: bool,
 ) -> u16 fails { EdgeError } {
-    let res: Result<(u64, u16), EdgeError> = Shared.with_mutex(reg) { mut r =>
+    // Phase 1 (~1 us lock): borrow terminal geometry, `ui_session`, and last-sent framebuffer
+    // so rendering, dirty-rect diffing, and LZ4 compression run completely lock-free without
+    // ever blocking PCM audio sends or other VoCat TCP sockets.
+    let prep_res: Result<(u64, u32, u32, lark_pixel.BoardUiSession, Option<lark_pixel.Framebuffer>), EdgeError> =
+        Shared.with_mutex(reg) { mut r =>
+            if r.closed {
+                return .Err(.Closed)
+            }
+            let .Some(st) = r.terminals.remove(terminal_id) else {
+                return .Err(.NotFound { id: terminal_id.clone() })
+            }
+            let spec = lark_pixel.spec_for_geometry(
+                st.info.width.to_u32(),
+                st.info.height.to_u32(),
+                st.info.round,
+            )
+            let sess = match std.mem.replace(mut st.ui_session, .None) {
+                .Some(s) => s
+                .None => lark_pixel.BoardUiSession.with_fonts(
+                    spec,
+                    new_font_set(r.font_regular, r.font_bold),
+                )
+            }
+            let prev_fb: Option<lark_pixel.Framebuffer> = if force_full {
+                .None
+            } else {
+                st.last_fb.clone()
+            }
+            let cid = st.conn_id
+            let base_sent_rev = st.sent_rev
+            let strip_h = r.strip_height
+            r.terminals.insert(terminal_id.clone(), move st)
+            .Ok((cid, base_sent_rev, strip_h, move sess, move prev_fb))
+        }
+    let (conn_id, base_sent_rev, strip_h, sess, prev_fb_opt) = unwrap_edge(move prep_res)?
+
+    // Phase 2 (COMPLETELY LOCK-FREE): render 360x360 frame, diff against last-sent framebuffer,
+    // and LZ4-compress only the minimal dirty rectangle. Never upgrades partial diffs to full frames!
+    let rendered = sess.render(screen_spec_to_board(screen))
+    let strips = match prev_fb_opt {
+        .Some(prev_fb) => lark_pixel.encode_dirty_strips(prev_fb, rendered.fb, 0u16, strip_h)
+        .None => lark_pixel.encode_strips(rendered.fb, 0u16, strip_h)
+    }
+
+    // Phase 3 (~1 us lock): re-verify `sent_rev`, stamp final `rev_lo` + `seq`, and publish
+    // latest-wins `pending_frames` + `pending_fb`.
+    let sess_slot: Option<lark_pixel.BoardUiSession> = .Some(move sess)
+    let fb_slot: Option<lark_pixel.Framebuffer> = .Some(move rendered.fb)
+    let targets_slot: Option<Vec<lark_pixel.HitTarget>> = .Some(move rendered.targets)
+    let strips_slot: Option<Vec<lark_pixel.EncodedStrip>> = .Some(move strips)
+
+    let pub_res: Result<(u64, u16), EdgeError> = Shared.with_mutex(reg) { mut r =>
         if r.closed {
             return .Err(.Closed)
         }
         let .Some(st) = r.terminals.remove(terminal_id) else {
             return .Err(.NotFound { id: terminal_id.clone() })
         }
-        let spec = lark_pixel.spec_for_geometry(
-            st.info.width.to_u32(),
-            st.info.height.to_u32(),
-            st.info.round,
-        )
-        let sess = match std.mem.replace(mut st.ui_session, .None) {
-            .Some(s) => s
-            .None => lark_pixel.BoardUiSession.with_fonts(
-                spec,
-                new_font_set(r.font_regular, r.font_bold),
-            )
+        if st.conn_id != conn_id {
+            r.terminals.insert(terminal_id.clone(), move st)
+            return .Err(.NotFound { id: terminal_id.clone() })
         }
-        let rendered = sess.render(screen_spec_to_board(screen))
-        st.ui_session = .Some(move sess)
+        if move (std.mem.replace(mut sess_slot, .None)) is .Some(s) {
+            st.ui_session = .Some(move s)
+        }
+        let .Some(cur_fb) = std.mem.replace(mut fb_slot, .None) else {
+            let cur_rev = st.action_rev
+            r.terminals.insert(terminal_id.clone(), move st)
+            return .Ok((0u64, cur_rev))
+        }
+        let cur_targets = std.mem.replace(mut targets_slot, .None) ?? []
         let cand_rev = st.rev + 1u32
         let rev_lo_raw: u16 = (cand_rev & 0xffffu32).to_u16()
         let next_rev = if rev_lo_raw == 0u16 { cand_rev + 1u32 } else { cand_rev }
         let rev_lo: u16 = (next_rev & 0xffffu32).to_u16()
 
-        // If an older unsent frame is still queued, upgrading a partial diff to a full frame
-        // ensures superseding `pending_frames` never drops previously dirty regions.
-        let need_full = force_full || !st.pending_frames.is_empty()
-        let strips = if need_full {
-            lark_pixel.encode_strips(rendered.fb, rev_lo, r.strip_height)
-        } else {
+        // If TCP drained an older pending frame while we rendered lock-free, re-diff against the
+        // newly-sent `st.last_fb` so no reverted pixel is ever missed.
+        let final_strips = if !force_full && st.sent_rev != base_sent_rev {
             match st.last_fb {
-                .Some(prev_fb) => lark_pixel.encode_dirty_strips(prev_fb, rendered.fb, rev_lo, r.strip_height)
-                .None => lark_pixel.encode_strips(rendered.fb, rev_lo, r.strip_height)
+                .Some(ref_fb) => lark_pixel.encode_dirty_strips(ref_fb, cur_fb, rev_lo, strip_h)
+                .None => lark_pixel.encode_strips(cur_fb, rev_lo, strip_h)
             }
+        } else {
+            let raw_strips = std.mem.replace(mut strips_slot, .None) ?? []
+            let stamped: Vec<lark_pixel.EncodedStrip> = Vec.with_capacity(raw_strips.len())
+            for s in move raw_strips {
+                stamped.push(lark_pixel.EncodedStrip { rev_lo, ..s })
+            }
+            stamped
         }
-        if strips.is_empty() {
-            // No pixel delta -> nothing sent to board; keep `rev` and `action_rev` aligned
-            // with the revision actually displayed on the board so taps are never dropped!
-            st.targets = move rendered.targets
+
+        if final_strips.is_empty() {
+            st.targets = move cur_targets
             let cur_rev = st.action_rev
             r.terminals.insert(terminal_id.clone(), move st)
             return .Ok((0u64, cur_rev))
         }
-        let envelopes: Vec<Vec<u8>> = Vec.with_capacity(strips.len())
-        for strip in strips {
+
+        let envelopes: Vec<Vec<u8>> = Vec.with_capacity(final_strips.len())
+        for strip in move final_strips {
             let payload = lark_pixel.encode_frame_payload(strip)
             let seq = next_tx_seq(mut st)
             match move (try lark_proto.encode_envelope(lark_proto.MSG_FRAME, seq, payload.view_of())) {
@@ -690,19 +746,20 @@ priv fn registry_render_screen(
             }
         }
         st.rev = next_rev
-        // Latest-wins screen coalescing: replace any unsent older screen strips.
+        // Latest-wins screen coalescing: replace any unsent older screen strips while keeping
+        // `st.last_fb` pinned to what the board actually received over TCP.
         st.pending_frames = move envelopes
-        st.last_fb = .Some(move rendered.fb)
-        st.targets = move rendered.targets
+        st.pending_fb = .Some(move cur_fb)
+        st.targets = move cur_targets
         st.action_rev = rev_lo
         st.has_action_rev = true
         let cid = st.conn_id
         r.terminals.insert(terminal_id.clone(), move st)
         .Ok((cid, rev_lo))
     }
-    let (conn_id, rev_lo) = unwrap_edge(move res)?
-    if conn_id != 0u64 {
-        wake_conn(wakers, conn_id)
+    let (wake_cid, rev_lo) = unwrap_edge(move pub_res)?
+    if wake_cid != 0u64 {
+        wake_conn(wakers, wake_cid)
     }
     rev_lo
 }

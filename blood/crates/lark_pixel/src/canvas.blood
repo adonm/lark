@@ -869,27 +869,65 @@ pub fn lz4_decompress_block(src: [u8], expected_len: u64) -> Vec<u8> fails { Pix
 }
 
 /// Compute the even-X-aligned dirty bounding rectangle between two RGB565-BE framebuffers.
+/// Uses SIMD-vectorized row slice comparison to skip unchanged rows and scans only dirty
+/// rows inward from the left/right edges.
 pub fn compute_dirty_rect(prev: [u8], next: [u8], w: u32, h: u32) -> Option<DirtyRect> {
     let expected = w.to_u64() * h.to_u64() * 2
     if prev.len() != expected || next.len() != expected {
         return .Some(DirtyRect { x: 0, y: 0, w, h })
     }
+    if prev == next {
+        return .None
+    }
+    let row_bytes = w.to_u64() * 2
+
+    // 1. Find first differing row from top via slice equality (memcmp).
+    let min_y = for y in 0..h {
+        let base = y.to_u64() * row_bytes
+        if prev[base..(base + row_bytes)] != next[base..(base + row_bytes)] {
+            break y
+        }
+    } else {
+        h
+    }
+    if min_y >= h { return .None }
+
+    // 2. Find last differing row from bottom via slice equality (memcmp).
+    let max_y = min_y + 1
+    let ry = h
+    while ry > min_y + 1 {
+        ry -= 1
+        let base = ry.to_u64() * row_bytes
+        if prev[base..(base + row_bytes)] != next[base..(base + row_bytes)] {
+            max_y = ry + 1
+            break
+        }
+    }
+
+    // 3. Tighten [min_x, max_x) scanning only rows [min_y, max_y) from the outer edges inward.
     let min_x = w
-    let min_y = h
     let max_x: u32 = 0
-    let max_y: u32 = 0
-    let wu = w.to_u64()
-    for y in 0..h {
-        let row_off = y.to_u64() * wu * 2
-        for x in 0..w {
-            let off = row_off + x.to_u64() * 2
+    for y in min_y..max_y {
+        let base = y.to_u64() * row_bytes
+        let x: u32 = 0
+        while x < min_x {
+            let off = base + x.to_u64() * 2
             if prev[off] != next[off] || prev[off + 1] != next[off + 1] {
-                if x < min_x { min_x = x }
-                if y < min_y { min_y = y }
-                if x + 1 > max_x { max_x = x + 1 }
-                if y + 1 > max_y { max_y = y + 1 }
+                min_x = x
+                break
+            }
+            x += 1
+        }
+        let rx = w
+        while rx > max_x {
+            rx -= 1
+            let off = base + rx.to_u64() * 2
+            if prev[off] != next[off] || prev[off + 1] != next[off + 1] {
+                max_x = rx + 1
+                break
             }
         }
+        if min_x == 0 && max_x == w { break }
     }
     if min_x >= max_x { return .None }
     let x0 = min_x & ~1u32

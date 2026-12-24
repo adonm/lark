@@ -120,6 +120,11 @@ pub struct TerminalState {
     pub idle_caption: str = "",
     pub live_bars: Vec<u8> = [],
     pub speak_ticks: u32 = 0u32,
+    pub speak_started_ms: i64 = 0i64,
+    pub last_anim_ms: i64 = 0i64,
+    pub last_bars_ms: i64 = 0i64,
+    pub cached_station_name: str = "",
+    pub cached_auto_listen: bool = true,
     pub work_phase: str = "",
     pub last_clock_min: i64 = 0i64,
     pub reply: Option<ReplyContext> = .None,
@@ -238,6 +243,9 @@ pub fn transition_mode(
     }
     if !same_speaking_stream {
         state.speak_ticks = 0u32
+        state.speak_started_ms = 0i64
+        state.last_anim_ms = 0i64
+        state.last_bars_ms = 0i64
     }
 
     if state.follow_up_led_active && !(next is .Recording { follow_up: true, .. }) {
@@ -263,6 +271,9 @@ pub fn abort_terminal(mut state: TerminalState) {
     state.pending_card = .None
     state.live_bars = []
     state.speak_ticks = 0u32
+    state.speak_started_ms = 0i64
+    state.last_anim_ms = 0i64
+    state.last_bars_ms = 0i64
     state.work_phase = ""
     state.spec_seq += 1u64
     state.listen_gen += 1u64
@@ -277,6 +288,69 @@ pub fn abort_terminal(mut state: TerminalState) {
 pub fn ticker_offset_px(speak_ticks: u32) -> i32 {
     if speak_ticks <= 5u32 { return 0i32 }
     ((speak_ticks - 5u32) * 6u32).to_i32()
+}
+
+/// Computes horizontal Speaking ticker scroll offset directly from wall-clock elapsed milliseconds:
+/// holds at 0px for a 450 ms lead-in pause so the opening words are effortlessly readable,
+/// then glides smoothly at a rock-steady 64 px/s completely decoupled from audio prefill bursts.
+pub fn ticker_offset_px_ms(elapsed_ms: i64) -> i32 {
+    if elapsed_ms <= 450i64 { return 0i32 }
+    (((elapsed_ms - 450i64) * 64i64) / 1000i64).to_i32()
+}
+
+/// Zero-SQLite Home frame emitter for high-frequency Listening/Speaking animation ticks.
+/// Uses cached `station_name`/`auto_listen` and exact wall-clock ticker scroll positioning.
+pub fn emit_render_home_cached(
+    mut state: TerminalState,
+    status: LiveStatus,
+    env: UiRenderEnv,
+    mut effects: Vec<UiEffect>,
+) {
+    let station_name = if !state.cached_station_name.is_empty() {
+        state.cached_station_name.clone()
+    } else {
+        state.station_id.clone()
+    }
+    let caption = match state.mode {
+        .Speaking { caption, .. } => caption.clone(),
+        _ => "",
+    }
+    if status is .Speaking && state.speak_started_ms == 0i64 {
+        state.speak_started_ms = env.now_ms
+    }
+    let ticker_px: i32 = if status is .Speaking {
+        let elapsed = if state.speak_started_ms > 0i64 && env.now_ms >= state.speak_started_ms {
+            env.now_ms - state.speak_started_ms
+        } else {
+            0i64
+        }
+        ticker_offset_px_ms(elapsed)
+    } else {
+        0i32
+    }
+    state.last_anim_ms = env.now_ms
+    state.last_clock_min = env.now_ms / 60_000i64
+
+    effects.push(UiEffect.Render {
+        terminal_id: state.id.clone(),
+        screen: lark_edge.ScreenSpec.Home {
+            state: lark_pixel.HomeState {
+                status: status.to_home_status(),
+                station_name,
+                clock_text: env.clock_text.clone(),
+                date_text: env.date_text.clone(),
+                weather_text: env.weather_text.clone(),
+                timer_text: "",
+                status_label: state.work_phase.clone(),
+                caption,
+                audio_bars: state.live_bars.clone(),
+                ticker_px,
+                banner: .None,
+                show_intercom: false,
+                auto_listen: state.cached_auto_listen,
+            },
+        },
+    })
 }
 
 // ---- Ultra-minimal 4-item Menu, Intercom, Timers, Stats builders ------------
@@ -524,11 +598,17 @@ pub fn emit_render_home(
         .Some(s) => s.auto_listen,
         .None => true,
     }
+    state.cached_station_name = station_name.clone()
+    state.cached_auto_listen = auto_listen
+    if status is .Speaking && state.speak_started_ms == 0i64 {
+        state.speak_started_ms = env.now_ms
+    }
+    state.last_anim_ms = env.now_ms
     let speaking_caption = match state.mode {
         .Speaking { caption, .. } => caption.clone(),
         _ => "",
     }
-    let timer_pill = timer_countdown_pill(mut db, env.now_ms)
+    let timer_pill = if status is .Idle { timer_countdown_pill(mut db, env.now_ms) } else { "" }
     let caption = match caption_opt {
         .Some(c) => c.clone(),
         .None => match status {
@@ -547,6 +627,17 @@ pub fn emit_render_home(
         "THINKING"
     }
 
+    let ticker_px: i32 = if status is .Speaking {
+        let elapsed = if state.speak_started_ms > 0i64 && env.now_ms >= state.speak_started_ms {
+            env.now_ms - state.speak_started_ms
+        } else {
+            0i64
+        }
+        ticker_offset_px_ms(elapsed)
+    } else {
+        0i32
+    }
+
     effects.push(UiEffect.Render {
         terminal_id: state.id.clone(),
         screen: lark_edge.ScreenSpec.Home {
@@ -560,7 +651,7 @@ pub fn emit_render_home(
                 status_label: phase_label,
                 caption,
                 audio_bars: state.live_bars.clone(),
-                ticker_px: if status is .Speaking { ticker_offset_px(state.speak_ticks) } else { 0i32 },
+                ticker_px,
                 banner: if status is .Idle { state.active_card.clone() } else { .None },
                 show_intercom: status is .Idle,
                 auto_listen,

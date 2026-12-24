@@ -566,15 +566,97 @@ priv fn blit_raster_glyph_clipped(
 
     let gw = glyph.w.to_u64()
     let base_a = col.a.to_u32()
-    for py in ry0..ry1 {
-        let srow = (py - gy0).to_u64() * gw
-        for px in rx0..rx1 {
-            let cov = glyph.alpha[srow + (px - gx0).to_u64()].to_u32()
-            if cov == 0u32 { continue }
-            let eff_a = if base_a == 255u32 { cov } else { (cov * base_a + 127u32) / 255u32 }
-            if eff_a == 0u32 { continue }
-            fb.blend_pixel(px.to_u32(), py.to_u32(), Color.rgba(col.r, col.g, col.b, eff_a.to_u8()))
+    let (hi, lo) = rgb565_be_bytes(col.r, col.g, col.b)
+    let fb_stride = fb.w.to_u64()
+    if base_a == 255u32 {
+        for py in ry0..ry1 {
+            let srow = (py - gy0).to_u64() * gw
+            let drow = py.to_u64() * fb_stride
+            for px in rx0..rx1 {
+                let cov = glyph.alpha[srow + (px - gx0).to_u64()]
+                if cov == 0u8 { continue }
+                if cov == 255u8 {
+                    let doff = (drow + px.to_u64()) * 2u64
+                    fb.pixels[doff] = hi
+                    fb.pixels[doff + 1u64] = lo
+                } else {
+                    fb.blend_pixel(px.to_u32(), py.to_u32(), Color.rgba(col.r, col.g, col.b, cov))
+                }
+            }
         }
+    } else {
+        for py in ry0..ry1 {
+            let srow = (py - gy0).to_u64() * gw
+            for px in rx0..rx1 {
+                let cov = glyph.alpha[srow + (px - gx0).to_u64()].to_u32()
+                if cov == 0u32 { continue }
+                let eff_a = (cov * base_a + 127u32) / 255u32
+                if eff_a == 0u32 { continue }
+                fb.blend_pixel(px.to_u32(), py.to_u32(), Color.rgba(col.r, col.g, col.b, eff_a.to_u8()))
+            }
+        }
+    }
+}
+
+priv fn draw_shaped_line_clipped(
+    mut fb: Framebuffer,
+    fonts: BoardFontSet,
+    mut cache_opt: Option<cache.Lru<u64, RasterGlyph>>,
+    slot: u8,
+    f: TtfFont,
+    shaped: [ShapedGlyph],
+    x: f32,
+    baseline_y: i32,
+    text: str,
+    px_size: f32,
+    col: Color,
+    clip: PixClip,
+) {
+    if shaped.is_empty() || col.a == 0 { return }
+    let eff_px = effective_px_size(px_size, f.pixel_grid_px)
+    let grid_snap = f.pixel_grid_px > 0u16
+    let pen_x = if grid_snap { std.f32.round(x) } else { x }
+    let clip_l = clip.x0.to_f32()
+    let clip_r = clip.x1.to_f32()
+    let cull_margin = eff_px * 0.5 + 4.0
+    for g in shaped {
+        let adv = if grid_snap { std.f32.round(g.x_advance) } else { g.x_advance }
+        if pen_x - cull_margin >= clip_r {
+            break
+        }
+        if pen_x + adv + cull_margin <= clip_l {
+            pen_x += adv
+            continue
+        }
+        let cl = g.cluster.to_u64()
+        let cp: u32 = if cl < text.len() && text.is_char_boundary(cl) {
+            std.text.decode_char(text, cl).c
+        } else {
+            0u32
+        }
+        if is_emoji_skip_cp(cp) { continue }
+        if is_emoji_cp(cp) {
+            draw_emoji_clipped(mut fb, snap_px(pen_x), baseline_y, cp, eff_px, clip)
+            pen_x += adv
+            continue
+        }
+        let draw_slot = slot
+        let draw_gid = g.gid
+        if draw_gid == 0u16 && cp != 0u32 {
+            if fonts.fallback_glyph(slot, cp) is .Some((fb_slot, fb_gid)) {
+                draw_slot = fb_slot
+                draw_gid = fb_gid
+            }
+        }
+        if draw_gid != 0u16 {
+            let glyph = fonts.get_or_rasterize_with_cache(mut cache_opt, draw_slot, px_size, draw_gid)
+            if glyph.w > 0 && glyph.h > 0 {
+                let gx = snap_px(pen_x + g.x_offset)
+                let gy = baseline_y - snap_px(g.y_offset)
+                blit_raster_glyph_clipped(mut fb, gx, gy, glyph, col, clip)
+            }
+        }
+        pen_x += adv
     }
 }
 
@@ -596,40 +678,7 @@ priv fn draw_ttf_line_clipped(
 ) {
     if text.is_empty() || col.a == 0 { return }
     let _ = shape_str_with_face(f, face, mut shape_buf, text, px_size, mut shaped)
-    let eff_px = effective_px_size(px_size, f.pixel_grid_px)
-    let grid_snap = f.pixel_grid_px > 0u16
-    let pen_x = if grid_snap { std.f32.round(x) } else { x }
-    for g in shaped {
-        let cl = g.cluster.to_u64()
-        let cp: u32 = if cl < text.len() && text.is_char_boundary(cl) {
-            std.text.decode_char(text, cl).c
-        } else {
-            0u32
-        }
-        if is_emoji_skip_cp(cp) { continue }
-        if is_emoji_cp(cp) {
-            draw_emoji_clipped(mut fb, snap_px(pen_x), baseline_y, cp, eff_px, clip)
-            pen_x += if grid_snap { std.f32.round(g.x_advance) } else { g.x_advance }
-            continue
-        }
-        let draw_slot = slot
-        let draw_gid = g.gid
-        if draw_gid == 0u16 && cp != 0u32 {
-            if fonts.fallback_glyph(slot, cp) is .Some((fb_slot, fb_gid)) {
-                draw_slot = fb_slot
-                draw_gid = fb_gid
-            }
-        }
-        if draw_gid != 0u16 {
-            let glyph = fonts.get_or_rasterize_with_cache(mut cache_opt, draw_slot, px_size, draw_gid)
-            if glyph.w > 0 && glyph.h > 0 {
-                let gx = snap_px(pen_x + g.x_offset)
-                let gy = baseline_y - snap_px(g.y_offset)
-                blit_raster_glyph_clipped(mut fb, gx, gy, glyph, col, clip)
-            }
-        }
-        pen_x += if grid_snap { std.f32.round(g.x_advance) } else { g.x_advance }
-    }
+    draw_shaped_line_clipped(mut fb, fonts, mut cache_opt, slot, f, shaped.view_of(), x, baseline_y, text, px_size, col, clip)
 }
 
 priv fn rasterize_text_ttf(
@@ -660,7 +709,8 @@ priv fn rasterize_text_ttf(
     if marquee {
         let line = txt.replace("\n", " ").replace("\r", " ").trim()
         if line.is_empty() { return }
-        let tw = measure_str_with_face(f, face, mut shape_buf, line, px_size)
+        // Shape ONCE for both measurement and scrolling draws (avoids 3x fibrin shaping per frame!).
+        let tw = shape_str_with_face(f, face, mut shape_buf, line, px_size, mut shaped)
         let base_y = snap_px(ry.to_f32() + (rh_f + cap_h) * 0.5)
         if tw <= rw_f {
             let dx: f32 = match align {
@@ -668,7 +718,7 @@ priv fn rasterize_text_ttf(
                 .Right => rx.to_f32() + (rw_f - tw),
                 .Left => rx.to_f32(),
             }
-            draw_ttf_line_clipped(mut fb, fonts, mut cache_opt, slot, f, face, mut shape_buf, mut shaped, dx, base_y, line, px_size, col, clip)
+            draw_shaped_line_clipped(mut fb, fonts, mut cache_opt, slot, f, shaped.view_of(), dx, base_y, line, px_size, col, clip)
             return
         }
         let gap_px: f32 = 48.0
@@ -676,10 +726,10 @@ priv fn rasterize_text_ttf(
         let raw_s = if ticker_px > 0 { ticker_px.to_f32() } else { 0.0 }
         let pos = raw_s - std.f32.floor(raw_s / period) * period
         let dx1 = rx.to_f32() - pos
-        draw_ttf_line_clipped(mut fb, fonts, mut cache_opt, slot, f, face, mut shape_buf, mut shaped, dx1, base_y, line, px_size, col, clip)
+        draw_shaped_line_clipped(mut fb, fonts, mut cache_opt, slot, f, shaped.view_of(), dx1, base_y, line, px_size, col, clip)
         let dx2 = dx1 + period
         if dx2 < rx.to_f32() + rw_f {
-            draw_ttf_line_clipped(mut fb, fonts, mut cache_opt, slot, f, face, mut shape_buf, mut shaped, dx2, base_y, line, px_size, col, clip)
+            draw_shaped_line_clipped(mut fb, fonts, mut cache_opt, slot, f, shaped.view_of(), dx2, base_y, line, px_size, col, clip)
         }
         return
     }

@@ -476,6 +476,7 @@ pub fn Edge.speak_chunk(
     let sent_bytes: u64 = 0
     let meter_frames: u64 = 0
     let meter_pcm = std.bytes.Bytes.new()
+    let last_meter_ns: u64 = 0u64
 
     let _ = phonon_stream_pcm16_url(
         PhononEndpoint { base_url: tts_url, lang: tts_lang },
@@ -496,12 +497,16 @@ pub fn Edge.speak_chunk(
             meter_pcm.push_bytes(frame)
             meter_frames += 1
             if meter_frames >= 4u64 {
-                let bars = pcm16_audio_bars(meter_pcm.view_of())
-                emit_event(edge.event_sink, .AudioLevel {
-                    terminal_id: terminal_id.clone(),
-                    speaking: true,
-                    bars: move bars,
-                })
+                let now_ns = std.sys.Clock.now()
+                if last_meter_ns == 0u64 || now_ns.saturating_sub(last_meter_ns) >= 60_000_000u64 {
+                    last_meter_ns = now_ns
+                    let bars = pcm16_audio_bars(meter_pcm.view_of())
+                    emit_event(edge.event_sink, .AudioLevel {
+                        terminal_id: terminal_id.clone(),
+                        speaking: true,
+                        bars: move bars,
+                    })
+                }
                 meter_pcm.clear()
                 meter_frames = 0
             }

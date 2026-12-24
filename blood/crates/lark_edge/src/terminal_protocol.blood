@@ -50,6 +50,7 @@ priv fn drain_outbound_into(
     reg: view Shared<Mutex<ServerRegistry>>,
     terminal_id: str,
     conn_id: u64,
+    tx_buffered: u64,
     mut tx_buf: std.bytes.Bytes,
 ) -> (bool, bool) {
     // Returns (still_alive, has_more_queued).
@@ -73,36 +74,32 @@ priv fn drain_outbound_into(
             }
         }
 
-        // Priority 2 & 3: interleave pending screen strips with PCM packets so heavy TTS
-        // never starves screen updates.
-        if st.interleave_frame && !st.pending_frames.is_empty() {
-            st.interleave_frame = false
-            let frames = std.mem.take(mut st.pending_frames)
-            for pkt in frames {
-                tx_buf.push_bytes(pkt.view_of())
-            }
-        }
-
+        // Priority 2: audio PCM always drains before display strips so speaker playback
+        // never stutters behind screen updates.
         if !st.pcm_out.is_empty() {
             let pcms = std.mem.take(mut st.pcm_out)
-            // Push up to 16 PCM frames per batch, keeping remainder in order if huge.
             let batch_limit: u64 = 16
             let pushed: u64 = 0
             for pkt in move pcms {
                 if pushed < batch_limit {
                     tx_buf.push_bytes(pkt.view_of())
                     pushed += 1
-                    st.interleave_frame = true
                 } else {
                     st.pcm_out.push(move pkt)
                 }
             }
         }
 
-        if !st.pending_frames.is_empty() && st.pcm_out.is_empty() {
+        // Priority 3: drain coalesced display dirty-rect ONLY when socket write buffer has
+        // headroom (`<= 8 KiB`), preventing TCP backpressure floods on ESP32-S3 Wi-Fi.
+        if !st.pending_frames.is_empty() && tx_buffered <= 8192u64 {
             let frames = std.mem.take(mut st.pending_frames)
             for pkt in frames {
                 tx_buf.push_bytes(pkt.view_of())
+            }
+            if move (std.mem.replace(mut st.pending_fb, .None)) is .Some(fb) {
+                st.last_fb = .Some(move fb)
+                st.sent_rev += 1u32
             }
         }
 
@@ -185,6 +182,8 @@ priv fn handle_handshake_envelope(
             has_action_rev: false,
             ui_session: .None,
             last_fb: .None,
+            pending_fb: .None,
+            sent_rev: 0,
             targets: [],
             tx_seq: 0,
             ctrl_out: [],

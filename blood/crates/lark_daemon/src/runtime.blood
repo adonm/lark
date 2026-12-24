@@ -616,8 +616,10 @@ priv fn run_edge_event_pump(
             workers.push_linear(move t)
         }
 
+        let speaking_active = false
         while !flags_stopping(flags) {
-            if edge.recv_event_timeout(EDGE_PUMP_TIMEOUT_MS) is .Some(ev) {
+            let poll_ms = if speaking_active { 16u64 } else { EDGE_PUMP_TIMEOUT_MS }
+            if edge.recv_event_timeout(poll_ms) is .Some(ev) {
                 match ev {
                     .Connected { info } => {
                         log_daemon("terminal connected: ${info.id} (${info.board} ${info.width}x${info.height})")
@@ -690,6 +692,7 @@ priv fn run_edge_event_pump(
                     }
                 }
             }
+            speaking_active = router.tick_speaking_frames()
         }
 
         std.sync.Sink.close(turn_sink)

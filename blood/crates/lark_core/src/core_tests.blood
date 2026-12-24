@@ -1045,6 +1045,9 @@ test "ui: Speaking ticker_offset_px cadence, on_audio_level ticks, and non-takeo
         assert ticker_offset_px(5u32) == 0i32
         assert ticker_offset_px(6u32) == 6i32
         assert ticker_offset_px(15u32) == 60i32
+        assert ticker_offset_px_ms(0i64) == 0i32
+        assert ticker_offset_px_ms(450i64) == 0i32
+        assert ticker_offset_px_ms(1450i64) == 64i32
 
         let db = lark_db.LarkDb.open_memory()?
         let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, move db)
@@ -1053,7 +1056,8 @@ test "ui: Speaking ticker_offset_px cadence, on_audio_level ticks, and non-takeo
         let t0: i64 = 1_795_651_200_000i64
         router.on_terminal_connected(make_test_terminal_info("vocat-tk", "esp-vocat", true), .Some(t0))
 
-        // Speaking advances speak_ticks on ~12 Hz on_audio_level and resets cleanly when playback finishes.
+        // Speaking updates live_bars via on_audio_level and drives steady 50 ms frames via tick_speaking_frames.
+        assert !router.tick_speaking_frames(.Some(t0))
         let sid_opt = router.speak_phrase("vocat-tk", "☀️ 25° and sunny in Perth today!", .Some(t0))
         let .Some(sid) = sid_opt else {
             assert false
@@ -1062,15 +1066,17 @@ test "ui: Speaking ticker_offset_px cadence, on_audio_level ticks, and non-takeo
         for i in 0u32..8u32 {
             router.on_audio_level("vocat-tk", true, [20u8, 60u8, 80u8, 40u8], .Some(t0 + (i.to_i64() * 83i64)))
         }
-        let ticks_mid = Shared.with_mutex(router.state) { st =>
+        assert router.tick_speaking_frames(.Some(t0 + 1000i64))
+        let (ticks_mid, anim_mid) = Shared.with_mutex(router.state) { st =>
             match st.terminals.get_view("vocat-tk") {
-                .Some(t) => t.speak_ticks,
-                .None => 0u32,
+                .Some(t) => (t.speak_ticks, t.last_anim_ms),
+                .None => (0u32, 0i64),
             }
         }
-        assert ticks_mid == 8u32
+        assert ticks_mid == 8u32 && anim_mid == t0 + 1000i64
 
         let _ = router.on_playback_done_sched("vocat-tk", sid, false, .Some(t0 + 2000i64))
+        assert !router.tick_speaking_frames(.Some(t0 + 2050i64))
         let ticks_after = Shared.with_mutex(router.state) { st =>
             match st.terminals.get_view("vocat-tk") {
                 .Some(t) => t.speak_ticks,
