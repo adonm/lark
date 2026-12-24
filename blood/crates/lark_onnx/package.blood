@@ -3,7 +3,6 @@ Package {
     caps: [.Fs]
     test_caps: [.Fs, .Env]
     deps: [
-        Dep { name: "proto", source: .Blood, caps: [] }
-        Dep { name: "blas", source: .Blood, caps: [] }
+        Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.1.0" }, caps: [] }
     ]
 }

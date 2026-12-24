@@ -39,8 +39,9 @@ systemd user session.
 ```
 
 Setup verifies and installs Silero VAD v6.3 and Smart Turn v3.2 FP32 ONNX
-models, compiles native Blood `larkd` (with built-in pure-Blood `blood-deltachat`
-Chatmail client) and `lark` binaries, and installs and starts unified `lark.service`.
+models, compiles native Blood `larkd` (with built-in pure-Blood `blood-mail` /
+`blood-openpgp` Chatmail client and `blood-onnx` inference engine) and `lark`
+binaries, and installs and starts unified `lark.service`.
 
 Speech runs completely locally on the host:
 - **STT:** Hex (`hex service --embedded`, default model `parakeet_unified_en`),

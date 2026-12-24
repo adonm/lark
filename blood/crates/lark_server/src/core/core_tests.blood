@@ -571,8 +571,8 @@ test "deltachat: native blood-deltachat store, pairing QR, slash commands, voice
         assert shorten_deltachat_invite(long_inv) == "https://i.delta.chat/#AABBCC&i=xyz&s=sec&a=lark%40nine.testrun.org"
 
         // Populate native blood_dc.db with a pure-Blood keypair, invite tokens, and verified contact.
-        let bot_sk = deltachat.pgp_generate_keypair("lark@nine.testrun.org", 1798043685u32)?
-        let mom_sk = deltachat.pgp_generate_keypair("mom@example.com", 1798043685u32)?
+        let bot_sk = openpgp.pgp_generate_keypair("lark@nine.testrun.org", 1798043685u32)?
+        let mom_sk = openpgp.pgp_generate_keypair("mom@example.com", 1798043685u32)?
         let saved_mom_id = {
             let store = deltachat.DcStore.open(std.path.join(tmp.path(), "blood_dc.db"))?
             defer deltachat.DcStore.close(move store)
@@ -590,7 +590,7 @@ test "deltachat: native blood-deltachat store, pairing QR, slash commands, voice
                 is_bot: true,
                 priv_key: bot_sk.raw_secret_bytes,
                 pub_key: bot_sk.raw_public_bytes,
-                fingerprint: deltachat.pgp_fingerprint_hex(bot_sk.primary_fpr),
+                fingerprint: openpgp.pgp_fingerprint_hex(bot_sk.primary_fpr),
                 last_uid: 0u64,
                 uidvalidity: 0u64,
             })?
@@ -599,7 +599,7 @@ test "deltachat: native blood-deltachat store, pairing QR, slash commands, voice
                 addr: "mom@example.com",
                 display_name: "Mom",
                 authname: "Mom",
-                fingerprint: deltachat.pgp_fingerprint_hex(mom_sk.primary_fpr),
+                fingerprint: openpgp.pgp_fingerprint_hex(mom_sk.primary_fpr),
                 pub_key: mom_sk.raw_public_bytes,
                 verified: true,
                 is_bot: false,

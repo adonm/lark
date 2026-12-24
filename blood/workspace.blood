@@ -2,6 +2,10 @@ Workspace {
     toolchain: "0.0.22"
     members: ["crates/*"]
     grants: [
+        Grant { via: ["deltachat", "imap"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["deltachat", "mail_tls"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["deltachat", "openpgp"], caps: [.Random] }
+        Grant { via: ["deltachat", "smtp"], caps: [.Clock, .Fs, .Net, .Random] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
         Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }

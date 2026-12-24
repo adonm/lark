@@ -1209,14 +1209,14 @@ priv fn run_dc_session(
     flags: view Shared<DaemonFlags>,
 ) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, http.Client, std.tasks.Tasks } {
     let accounts_dir = std.path.join(cfg.data_dir, "deltachat")
-    let client = match (try deltachat.DeltaChatClient.open(accounts_dir, cfg.relay, "Lark", true)) {
+    let client = match (try deltachat.Client.open(accounts_dir, cfg.relay, "Lark", true)) {
         .Ok(c) => move c,
         .Err(e) => {
             log_daemon("Delta Chat native open failed: ${e.msg}")
             return
         }
     }
-    defer deltachat.DeltaChatClient.close(move client)
+    defer deltachat.Client.close(move client)
 
     let dc = lark_core.DcService.new(accounts_dir, cfg.relay)
 

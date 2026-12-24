@@ -1,11 +1,99 @@
-/// Pure-Blood Silero VAD v6.3 and Smart Turn v3.2 engines backed by `pkg/proto`
-/// (`decode_onnx_model`) and `pkg/blas` (`FastBlas`). Zero C, zero FFI, zero ORT.
+/// Pure-Blood Silero VAD v6.3 and Smart Turn v3.2 engines backed by `blood-onnx`.
+/// Zero C, zero FFI, zero ORT.
 namespace lark_onnx
 
 /// Linear token enforcing explicit `close(move engine)` cleanup.
 priv linear struct EngineGuard {}
 priv fn EngineGuard.open() -> EngineGuard { EngineGuard {} }
 priv fn EngineGuard.close(move g: EngineGuard) { let EngineGuard {} = g }
+
+priv fn map_onnx_error(move err: onnx.Error) -> OnnxError {
+    match move err {
+        onnx.Error.DecodeFailed { message }
+        | onnx.Error.CompileFailed { message } => OnnxError.SessionFailed { message }
+        onnx.Error.InvalidInput { message } => OnnxError.InvalidInput { message }
+        onnx.Error.InferenceFailed { message } => OnnxError.InferenceFailed { message }
+    }
+}
+
+/// Loads and compiles an ONNX model file from disk into a pure-Blood `onnx.CompiledGraph`.
+pub fn load_compiled_onnx(model_path: str) -> onnx.CompiledGraph needs { std.sys.Fs } fails { OnnxError } {
+    let raw = try {
+        std.sys.Fs.read(model_path)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            fail OnnxError.MissingModel {
+                path: model_path.clone(),
+                message: "cannot read ONNX model file",
+            }
+        }
+        std.sys.IoError { kind, .. } => {
+            fail OnnxError.IoFailed { path: model_path.clone(), message: kind.message() }
+        }
+    }
+    try {
+        onnx.compile_model_bytes(raw.view_of(), true)?
+    } catch {
+        e => fail map_onnx_error(e)
+    }
+}
+
+/// Runs one 576-sample Silero VAD v6.3 16 kHz inference step in pure Blood, updating `state256`.
+priv fn run_silero_step(
+    graph: onnx.CompiledGraph,
+    input576: [f32],
+    mut state256: [f32],
+) -> f32 fails { OnnxError } {
+    if input576.len() != SILERO_INPUT_LEN {
+        fail OnnxError.InvalidInput { message: "Silero input slice must have length 576" }
+    }
+    if state256.len() != SILERO_STATE_LEN {
+        fail OnnxError.InvalidInput { message: "Silero state slice must have length 256" }
+    }
+    let in_vec: Vec<f32> = Vec.with_capacity(SILERO_INPUT_LEN)
+    for i in 0u64..SILERO_INPUT_LEN { in_vec.push(input576[i]) }
+    let st_vec: Vec<f32> = Vec.with_capacity(SILERO_STATE_LEN)
+    for i in 0u64..SILERO_STATE_LEN { st_vec.push(state256[i]) }
+
+    let outs = try {
+        graph.run_fast([
+            ("input", onnx.Tensor.from_f32([1u64, SILERO_INPUT_LEN], move in_vec)),
+            ("state", onnx.Tensor.from_f32([2u64, 1u64, 128u64], move st_vec)),
+        ])?
+    } catch {
+        e => fail map_onnx_error(e)
+    }
+    if outs.len() < 2u64 || outs[0].f32s.is_empty() || outs[1].f32s.len() != SILERO_STATE_LEN {
+        fail OnnxError.InferenceFailed { message: "unexpected Silero output shape" }
+    }
+    for i in 0u64..SILERO_STATE_LEN {
+        state256[i] = outs[1].f32s[i]
+    }
+    outs[0].f32s[0]
+}
+
+/// Runs Smart Turn v3.2 semantic end-of-turn prediction on a `[1, 80, 800]` mel tensor in pure Blood.
+priv fn run_smart_turn_predict(
+    graph: onnx.CompiledGraph,
+    mel_80x800: [f32],
+) -> f32 fails { OnnxError } {
+    if mel_80x800.len() != SMART_TURN_MEL_LEN {
+        fail OnnxError.InvalidInput { message: "Smart Turn mel slice must have length 64000 (80x800)" }
+    }
+    let mel_vec: Vec<f32> = Vec.with_capacity(SMART_TURN_MEL_LEN)
+    for i in 0u64..SMART_TURN_MEL_LEN { mel_vec.push(mel_80x800[i]) }
+    let outs = try {
+        graph.run_fast([
+            ("input_features", onnx.Tensor.from_f32([1u64, SMART_TURN_MELS, SMART_TURN_FRAMES], move mel_vec)),
+        ])?
+    } catch {
+        e => fail map_onnx_error(e)
+    }
+    if outs.is_empty() || outs[0].f32s.is_empty() {
+        fail OnnxError.InferenceFailed { message: "unexpected Smart Turn output shape" }
+    }
+    outs[0].f32s[0]
+}
 
 // ---- Silero VAD v6.3 Engine ------------------------------------------------
 
@@ -14,7 +102,7 @@ priv fn EngineGuard.close(move g: EngineGuard) { let EngineGuard {} = g }
 /// Structurally linear: must be released with `SileroEngine.close(move engine)`.
 pub struct SileroEngine {
     priv guard: EngineGuard
-    priv graph: CompiledGraph
+    priv graph: onnx.CompiledGraph
 }
 
 /// Verifies the pinned Silero v6.3 SHA-256 and compiles the ONNX model in pure Blood.
@@ -35,9 +123,7 @@ pub fn SileroEngine.infer_window(
     input576: [f32],
     mut state256: [f32],
 ) -> f32 fails { OnnxError } {
-    let prob: f32 = provide { FastBlas } {
-        pure_silero_step(engine.graph, input576, mut state256)?
-    }
+    let prob: f32 = run_silero_step(engine.graph, input576, mut state256)?
     if prob < 0.0f32 || !prob.is_finite() {
         fail OnnxError.InferenceFailed { message: "silero_vad_v6.3 inference failed" }
     }
@@ -68,7 +154,7 @@ pub fn SileroEngine.close(move engine: SileroEngine) {
 /// Structurally linear: must be released with `SmartTurnEngine.close(move engine)`.
 pub struct SmartTurnEngine {
     priv guard: EngineGuard
-    priv graph: CompiledGraph
+    priv graph: onnx.CompiledGraph
     priv extractor: WhisperMelExtractor
     priv mel_buf: Vec<f32>
 }
@@ -103,9 +189,7 @@ pub fn SmartTurnEngine.predict_mel(
     engine: SmartTurnEngine,
     mel_80x800: [f32],
 ) -> f32 fails { OnnxError } {
-    let prob: f32 = provide { FastBlas } {
-        pure_smart_turn_predict(engine.graph, mel_80x800)?
-    }
+    let prob: f32 = run_smart_turn_predict(engine.graph, mel_80x800)?
     if prob < 0.0f32 || !prob.is_finite() {
         fail OnnxError.InferenceFailed { message: "smart-turn inference failed" }
     }
