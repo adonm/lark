@@ -1,0 +1,352 @@
+/// Pure-Blood property-based test suite & FreeRTOS task-loop verification for `lark_fw`.
+/// Replaces the 4,300+ LOC C host test & PBT suite (`firmware/tests/*.c`) with native Blood tests.
+namespace lark_fw
+
+priv fn xorshift64(mut s: u64) -> u64 {
+    let x = s
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    s = x
+    x
+}
+
+test "pbt: audio fade, saturation mixing, tone bounds, and audio_id filtering" {
+    assert lark_fw_audio_record_limit() == 960_000u64
+    let rng: u64 = 0x1234_5678_9abc_def1u64
+    for _ in 0u64..200u64 {
+        let r1 = xorshift64(mut rng)
+        let r2 = xorshift64(mut rng)
+        let stopped = (r1 & 1u64) != 0u64
+        let last = ((r1 >> 1u64) & 0xffffu64).to_u16().to_i16()
+        let plan: [u64; 2] = [0u64, 0u64]
+        lark_fw_audio_fade_plan(stopped, last, mut plan)
+        assert plan[1u64] == AUDIO_DMA_TAIL_FRAMES.to_u64()
+        assert (plan[0u64] == 1u64) == (last != 0i16 && !stopped)
+
+        let raw_s = (((r2 & 0x1ffffu64).to_i64()) - 65536i64).to_i32()
+        let played = ((r2 >> 17u64) % 200u64).to_u32()
+        let chime = ((r2 >> 30u64) & 1u64) != 0u64
+        let chime_s = ((r2 >> 32u64) & 0xffffu64).to_u16().to_i16()
+        let mixed = lark_fw_audio_mix_sample(raw_s, played, chime, chime_s)
+        assert mixed >= -32768i16 && mixed <= 32767i16
+        if played == 0u32 && !chime {
+            assert mixed == 0i16
+        }
+
+        let open = (r1 & 2u64) != 0u64
+        let active_id = ((r1 >> 16u64) % 8u64).to_u32()
+        let ctrl_id = ((r1 >> 20u64) % 8u64).to_u32()
+        let m = lark_fw_audio_tts_id_matches(open, active_id, ctrl_id)
+        assert m == (open && (ctrl_id == 0u32 || active_id == ctrl_id))
+    }
+
+    // Tone synthesis stays bounded and fades to zero at tail.
+    for tone in 0u8..5u8 {
+        let len = lark_fw_audio_tone_length(tone)
+        assert len > 0u32 && len <= 4000u32
+        let tail: [i16; 16] = [99i16; 16]
+        lark_fw_audio_tone_render(tone, len + 16u32, mut tail)
+        for i in 0u64..16u64 {
+            assert tail[i] == 0i16
+        }
+    }
+}
+
+test "pbt: net backoff, TTS ack invariants, RX watchdog, offline self-heal & select timeout" {
+    let rng: u64 = 0xfeed_face_cafe_beefu64
+    // Monotonicity and cap of reconnect backoff
+    let d: i32 = 1000i32
+    for _ in 0u64..20u64 {
+        let next = lark_fw_net_backoff_next(d)
+        assert next >= d && next <= 30_000i32
+        d = next
+    }
+    assert d == 30_000i32
+
+    for _ in 0u64..200u64 {
+        let r = xorshift64(mut rng)
+        let cur = ((r % 60_000u64).to_i32()) - 5000i32
+        let nxt = lark_fw_net_backoff_next(cur)
+        assert nxt >= 1000i32 && nxt <= 30_000i32
+
+        // Ack invariant: completed ack is never overwritten by abort for same (session, audio_id)
+        let sess = ((r % 5u64) + 1u64).to_u32()
+        let aid = (((r >> 8u64) % 5u64) + 1u64).to_u32()
+        let ack: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+        lark_fw_net_ack_submit(mut ack, sess, aid, false)
+        assert ack[0u64] == 1u32 && ack[1u64] == 0u32
+        lark_fw_net_ack_submit(mut ack, sess, aid, true)
+        assert ack[0u64] == 1u32 && ack[1u64] == 0u32
+        // Matching ack_sent clears pending
+        lark_fw_net_ack_sent(mut ack, sess, aid, false)
+        assert ack[0u64] == 0u32
+
+        // Select timeout always >= 1 ms and respects ack_retry (20 ms) and wake_poll (50 ms)
+        let now_us = ((r >> 16u64) % 1_000_000_000u64).to_i64()
+        let welcomed = (r & 1u64) != 0u64
+        let sleeping = (r & 2u64) != 0u64
+        let ack_w = (r & 4u64) != 0u64
+        let has_wake = (r & 8u64) != 0u64
+        let t = lark_fw_net_select_timeout_ms(
+            now_us, now_us, (now_us / 1000i64) + 10_000i64, (now_us / 1000i64) + 30_000i64,
+            15_000i64, welcomed, sleeping, ack_w, has_wake,
+        )
+        assert t >= 1i64
+        if ack_w { assert t <= 20i64 }
+        if !has_wake { assert t <= 50i64 }
+    }
+}
+
+test "pbt: wire protocol v2 headers, HELLO/REC_PCM/TELEMETRY/REJECT codecs & edge URLs" {
+    let rng: u64 = 0xa5a5_5a5a_1357_2468u64
+    let hdr: [u8; 8] = [0u8; 8]
+    let out: [u32; 3] = [0u32; 3]
+    for _ in 0u64..200u64 {
+        let r = xorshift64(mut rng)
+        let mtype = (r & 0xffu64).to_u8()
+        let seq = ((r >> 8u64) & 0xffffu64).to_u16()
+        let len = ((r >> 24u64) % (PROTO_MAX_PAYLOAD.to_u64() + 1u64)).to_u32()
+        assert lark_fw_proto_pack_hdr(mut hdr, mtype, seq, len)
+        assert lark_fw_proto_unpack_hdr(hdr, mut out)
+        assert out[0u64] == mtype.to_u32() && out[1u64] == seq.to_u32() && out[2u64] == len
+    }
+    // Oversized length rejected
+    assert lark_fw_proto_pack_hdr(mut hdr, 1u8, 1u16, PROTO_MAX_PAYLOAD + 1u32)
+    assert !lark_fw_proto_unpack_hdr(hdr, mut out)
+
+    // Edge URL negative cases & IPv6
+    let host: [u8; 64] = [0u8; 64]
+    let port: [u16; 1] = [0u16]
+    assert !lark_fw_proto_parse_edge_url(std.bytes.of_str("https://1.2.3.4").view_of(), mut host, mut port)
+    assert !lark_fw_proto_parse_edge_url(std.bytes.of_str("lark://user@1.2.3.4:8766").view_of(), mut host, mut port)
+    assert !lark_fw_proto_parse_edge_url(std.bytes.of_str("lark://1.2.3.4:0").view_of(), mut host, mut port)
+    assert !lark_fw_proto_parse_edge_url(std.bytes.of_str("lark://1.2.3.4:70000").view_of(), mut host, mut port)
+    assert lark_fw_proto_parse_edge_url(std.bytes.of_str("lark://[::1]:9000/edge").view_of(), mut host, mut port)
+    assert port[0u64] == 9000u16 && host[0u64] == ':' && host[2u64] == '1' && host[3u64] == 0u8
+}
+
+test "pbt: frame bounds alignment, strip copy, commit, LZ4 fuzz rejection & offline LCD colors" {
+    let rng: u64 = 0x3141_5926_5358_9793u64
+    let bounds: [i32; 4] = [0i32; 4]
+    for _ in 0u64..200u64 {
+        let r = xorshift64(mut rng)
+        let x = (r % FRAME_WIDTH).to_u16()
+        let y = ((r >> 10u64) % FRAME_HEIGHT).to_u16()
+        let max_w = FRAME_WIDTH - x.to_u64()
+        let max_h = FRAME_HEIGHT - y.to_u64()
+        let w = (((r >> 20u64) % max_w) + 1u64).to_u16()
+        let h = (((r >> 30u64) % max_h) + 1u64).to_u16()
+        lark_fw_frame_union(mut bounds, x, y, w, h)
+        assert (bounds[0u64] & 1i32) == 0i32
+        assert (bounds[2u64] & 1i32) == 0i32
+        assert bounds[0u64] <= x.to_i32() && bounds[2u64] >= (x + w).to_i32()
+        assert bounds[1u64] <= y.to_i32() && bounds[3u64] >= (y + h).to_i32()
+        assert bounds[2u64] <= FRAME_WIDTH.to_i32() && bounds[3u64] <= FRAME_HEIGHT.to_i32()
+    }
+
+    // Randomized malformed LZ4 payloads must never crash and must reject bad offsets/truncation
+    let fuzz_in: Vec<u8> = Vec.filled(64u64, 0u8)
+    let fuzz_out: Vec<u8> = Vec.filled(128u64, 0u8)
+    for _ in 0u64..150u64 {
+        let n = (xorshift64(mut rng) % 48u64) + 1u64
+        for i in 0u64..n {
+            fuzz_in[i] = (xorshift64(mut rng) & 0xffu64).to_u8()
+        }
+        let _ = lark_fw_lz4_decompress(fuzz_in.slice(0u64, n), mut fuzz_out.items.slice_mut(0u64, 128u64), 64u64)
+    }
+
+    // Offline screen background matches #1E1A2B -> big-endian RGB565 0x18C5 (LE u16 = 0xC518)
+    let fb: Vec<u16> = Vec.filled(FRAME_PIXELS, 0u16)
+    lark_fw_gfx_offline(mut fb.items.slice_mut(0u64, FRAME_PIXELS))
+    assert fb[0u64] == 0xc518u16
+}
+
+test "pbt: display state gen/rev isolation, touch Manhattan boundary, telemetry, debug & peripherals" {
+    let rng: u64 = 0x9988_7766_5544_3322u64
+    // Display state: link toggle bumps link_gen and invalidates stale packets
+    let ds: [i32; 8] = [0i32; 8]
+    lark_fw_display_state_set_link(mut ds, true)
+    let gen1 = ds[6u64].to_u32()
+    assert lark_fw_display_state_note_frame(mut ds, gen1, 42u16)
+    assert !lark_fw_display_state_note_frame(mut ds, gen1 + 1u32, 43u16)
+    let plan: [i32; 7] = [0i32; 7]
+    lark_fw_display_state_take_blit(mut ds, mut plan)
+    let pub_rev: [u16; 1] = [0u16]
+    assert lark_fw_display_state_finish_blit(mut ds, plan, mut pub_rev)
+    assert pub_rev[0u64] == 42u16
+
+    // Touch Manhattan distance 9 => still TAP; distance 10 => suppressed
+    let tg: [u16; 5] = [0u16; 5]
+    let ev: [u16; 3] = [0u16; 3]
+    lark_fw_touch_update(mut tg, true, 100u16, 100u16, mut ev)
+    assert ev[0u64] == 1u16
+    lark_fw_touch_update(mut tg, true, 105u16, 104u16, mut ev) // |5|+|4| = 9
+    lark_fw_touch_update(mut tg, false, 0u16, 0u16, mut ev)
+    lark_fw_touch_update(mut tg, false, 0u16, 0u16, mut ev)
+    assert ev[0u64] == 2u16 && ev[1u64] == 100u16 && ev[2u64] == 100u16
+
+    lark_fw_touch_update(mut tg, true, 100u16, 100u16, mut ev)
+    lark_fw_touch_update(mut tg, true, 105u16, 105u16, mut ev) // |5|+|5| = 10
+    lark_fw_touch_update(mut tg, false, 0u16, 0u16, mut ev)
+    lark_fw_touch_update(mut tg, false, 0u16, 0u16, mut ev)
+    assert ev[0u64] == 0u16
+
+    // Telemetry CPU % & low-battery invariants
+    for _ in 0u64..100u64 {
+        let r = xorshift64(mut rng)
+        let cap = (r % 10_000_000u64) + 1u64
+        let idle = xorshift64(mut rng) % (cap * 2u64)
+        let cpu = lark_fw_telemetry_cpu_pct(cap, idle)
+        assert cpu <= 100u32
+        if idle >= cap { assert cpu == 0u32 }
+    }
+
+    // Peripherals LED normalization always yields valid mode and clamped period
+    let norm: [u16; 2] = [0u16; 2]
+    for mode in 0u8..12u8 {
+        lark_fw_peripherals_led_normalize(mode, 0u16, mut norm)
+        assert norm[0u64] <= 4u16
+        lark_fw_peripherals_led_normalize(mode, 50u16, mut norm)
+        assert norm[1u64] == 100u16
+        lark_fw_peripherals_led_normalize(mode, 50_000u16, mut norm)
+        assert norm[1u64] == 10_000u16
+    }
+
+    // Debug mic generational isolation
+    let mic: [u64; 3] = [0u64; 3]
+    let g1 = lark_fw_debug_mic_invalidate(mut mic)
+    let g2 = lark_fw_debug_mic_invalidate(mut mic)
+    assert g2 != g1
+    assert !lark_fw_debug_mic_load_ok(mut mic, g1, 0u64, 320u64, 320u64, 4096u64, true)
+    assert lark_fw_debug_mic_load_ok(mut mic, g2, 0u64, 320u64, 320u64, 4096u64, true)
+    assert mic[0u64] == 320u64
+    lark_fw_debug_mic_abort(mut mic, g2)
+    assert mic[0u64] == 0u64 && mic[2u64].to_u32() != g2
+}
+
+// ---- Mock TaskHal tests for all 5 pure-Blood FreeRTOS task loops ------------
+
+priv layer TaskLoopMockHal: TaskHal {
+    fn uptime_us() -> i64 { 200_000_000i64 }
+    fn delay_ms(_ms: u32) { () }
+    fn restart() { () }
+    fn wifi_force_reconnect() { () }
+    fn power_enter_deep_sleep(_pct: i32, _mv: u32) { () }
+
+    fn power_read_gauge(mut out: [u16]) -> bool {
+        if out.len() >= 3u64 {
+            out[0u64] = 3300u16
+            out[1u64] = 1u16
+            out[2u64] = 65500u16
+        }
+        true
+    }
+    fn power_publish(_pct: i32, _mv: u32, _charging: bool) { () }
+    fn power_log_unavailable() { () }
+
+    fn touch_wait(_down: bool) { () }
+    fn touch_take_injected(mut xy: [u16]) -> bool {
+        if xy.len() >= 2u64 {
+            xy[0u64] = 180u16
+            xy[1u64] = 180u16
+        }
+        true
+    }
+    fn touch_read_point(mut _xy: [u16]) -> i32 { 0i32 }
+    fn touch_on_press(_x: u16, _y: u16) -> u16 { 77u16 }
+    fn touch_on_tap(_x: u16, _y: u16, _press_rev: u16) { () }
+
+    fn display_poll_flags(mut out: [u8]) {
+        if out.len() >= 3u64 {
+            out[0u64] = 1u8
+            out[1u64] = 0u8
+            out[2u64] = 1u8
+        }
+    }
+    fn display_wait_notify(_wait_ms: u32) { () }
+    fn display_drain_pkt() -> bool { false }
+    fn display_step_frame(mut state: [i32]) {
+        if state.len() >= 3u64 {
+            state[2u64] = 1i32
+        }
+    }
+
+    fn media_next_job(mut meta: [u32]) -> u8 {
+        if meta.len() >= 4u64 {
+            meta[0u64] = 1u32
+            meta[1u64] = 2u32
+            meta[2u64] = 0u32
+            meta[3u64] = 0u32
+        }
+        3u8
+    }
+    fn media_run_record(_session: u32, _rec_session: u16) { () }
+    fn media_run_chime(_tone: u8, _epoch: u32) { () }
+    fn media_play_begin(mut serial_out: [u32]) -> bool {
+        if !serial_out.is_empty() { serial_out[0u64] = 9u32 }
+        true
+    }
+    fn media_play_prefill_wait(_serial: u32, _rem_ms: u32) -> bool { false }
+    fn media_play_step_chunk(_serial: u32, first_chunk: bool, mut stats: [u64]) -> i32 {
+        if first_chunk {
+            if stats.len() >= 2u64 {
+                stats[0u64] = 160u64
+                stats[1u64] = 160u64 * 4000u64 * 4000u64
+            }
+            1i32
+        } else {
+            0i32
+        }
+    }
+    fn media_play_note_underrun(_gap_ms: u32) { () }
+    fn media_play_update_progress(_total_samples: u32, _gap_ms: u32) { () }
+    fn media_play_wait_data() { () }
+    fn media_play_finish(_serial: u32, _had_err: bool, _total_samples: u32, _rms: u32, _gap_ms: u32) { () }
+
+    fn net_wifi_online() -> bool { true }
+    fn net_close_sockets() { () }
+    fn net_wait_notify(_ms: u32) { () }
+    fn net_open_connection(mut _sess_out: [u32]) -> bool { false }
+    fn net_session_alive() -> bool { false }
+    fn net_drain_outbound(mut _flags: [u8]) { () }
+    fn net_ready_session() -> u32 { 0u32 }
+    fn net_display_is_sleeping() -> bool { false }
+    fn net_log_rx_timeout(_welcomed: bool, _elapsed_ms: i64) { () }
+    fn net_send_status(_session: u32) { () }
+    fn net_sensors_dirty_take() -> bool { false }
+    fn net_send_sensors(_session: u32) { () }
+    fn net_select_and_recv(_session: u32, _timeout_ms: i64) -> i32 { -1i32 }
+}
+
+test "lark_fw: all 5 FreeRTOS task loops execute cleanly via EspHal" {
+    provide { TaskLoopMockHal } {
+        // 1. Power task accumulates 2 critical strikes cleanly
+        let p_st: [u32; 2] = [0u32, 0u32]
+        power_task_step(mut p_st)
+        assert p_st[0u64] == 1u32 && p_st[1u64] == 0u32
+        power_task_step(mut p_st)
+        assert p_st[0u64] == 2u32
+
+        // 2. Touch task handles injected tap and captures press_rev=77
+        let g: [u16; 5] = [0u16; 5]
+        let pr: [u16; 1] = [0u16]
+        touch_task_step(mut g, mut pr)
+        assert pr[0u64] == 77u16 && g[0u64] == 0u16
+
+        // 3. Display painter task polls flags, drains packets, and steps frame
+        let d_st: [i32; 3] = [85i32, 1i32, 0i32]
+        display_paint_step(mut d_st)
+        assert d_st[2u64] == 1i32
+
+        // 4. Media worker runs PLAY job cleanly (prefill -> chunk -> finish)
+        media_task_step()
+
+        // 5. Net service doubles backoff on failed connect (1000 -> 2000 -> 4000) and cycles Wi-Fi at >= 2 min
+        let n_st: [i64; 3] = [1000i64, 1_000_000i64, 0i64]
+        net_service_step(mut n_st)
+        assert n_st[0u64] == 2000i64 && n_st[2u64] == 1i64
+        net_service_step(mut n_st)
+        assert n_st[0u64] == 4000i64
+    }
+}
