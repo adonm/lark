@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    branches:
+      - main
   pull_request:
   workflow_dispatch:
   # Nightly safety net: catches ESP-IDF toolchain or dependency drift even when
