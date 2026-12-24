@@ -1,0 +1,713 @@
+/// Local pure-Blood household calendar (`calendar_events`) and saved routines (`routines`)
+/// stored in `lark.db` (`bsqlite`), plus civil-date recurrence expansion and fast text-line import.
+namespace lark_db
+
+/// Persisted household calendar event (single or recurring).
+@derive(std.Eq, std.Show, std.Json)
+pub struct CalendarEvent {
+    pub id: str = "",
+    pub title: str = "",
+    pub start_date: str = "",
+    pub start_time: str = "",
+    pub end_time: str = "",
+    pub r#recur: str = "",
+    pub recur_days: str = "",
+    pub until_date: str = "",
+    pub who: str = "",
+    pub location: str = "",
+    pub notes: str = "",
+    pub source: str = "manual",
+    pub updated_at: i64 = 0i64,
+}
+
+/// Concrete expanded occurrence of a `CalendarEvent` on a specific `YYYY-MM-DD` date.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CalendarOccurrence {
+    pub event_id: str = "",
+    pub title: str = "",
+    pub date: str = "",
+    pub weekday: str = "",
+    pub start_time: str = "",
+    pub end_time: str = "",
+    pub who: str = "",
+    pub location: str = "",
+    pub notes: str = "",
+    pub r#recur: str = "",
+}
+
+/// Persisted declarative multi-step household routine.
+@derive(std.Eq, std.Show, std.Json)
+pub struct RoutineRow {
+    pub name: str = "",
+    pub description: str = "",
+    pub steps_json: str = "[]",
+    pub updated_at: i64 = 0i64,
+}
+
+// ---- Pure civil-date helpers (Howard Hinnant algorithm) ---------------------
+
+pub fn is_leap_year(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+}
+
+pub fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1i64 | 3i64 | 5i64 | 7i64 | 8i64 | 10i64 | 12i64 => 31i64,
+        4i64 | 6i64 | 9i64 | 11i64 => 30i64,
+        2i64 => if is_leap_year(y) { 29i64 } else { 28i64 },
+        _ => 30i64,
+    }
+}
+
+/// Converts civil `(year, month 1..12, day 1..31)` to days since `1970-01-01`.
+pub fn ymd_to_days(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2i64 { y_in - 1i64 } else { y_in }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+/// Converts days since `1970-01-01` back to civil `(year, month 1..12, day 1..31)`.
+pub fn days_to_ymd(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0 = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y = if m <= 2i64 { y0 + 1i64 } else { y0 }
+    (y, m, d)
+}
+
+/// Returns `0=Sun, 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat` for `days` since `1970-01-01`.
+pub fn days_to_dow(days: i64) -> i64 {
+    let r = (days + 4i64) % 7i64
+    if r < 0i64 { r + 7i64 } else { r }
+}
+
+pub fn dow_short(dow: i64) -> str {
+    match dow {
+        0i64 => "Sun",
+        1i64 => "Mon",
+        2i64 => "Tue",
+        3i64 => "Wed",
+        4i64 => "Thu",
+        5i64 => "Fri",
+        _ => "Sat",
+    }
+}
+
+priv fn push_pad2(mut out: str, n: i64) {
+    let v = if n < 0i64 { 0i64 } else { n % 100i64 }
+    if v < 10i64 { out.push("0") }
+    std.text.push_i64(mut out, v)
+}
+
+pub fn format_ymd(y: i64, m: i64, d: i64) -> str {
+    let s: str = ""
+    std.text.push_i64(mut s, y)
+    s.push("-")
+    push_pad2(mut s, m)
+    s.push("-")
+    push_pad2(mut s, d)
+    s
+}
+
+/// Parses `"YYYY-MM-DD"` into `(year, month, day)`.
+pub fn parse_ymd(raw: str) -> Option<(i64, i64, i64)> {
+    let s = raw.trim()
+    if s.len() != 10u64 || s.byte(4u64) != '-' || s.byte(7u64) != '-' { return .None }
+    let yv: view str = s[0u64..4u64]
+    let mv: view str = s[5u64..7u64]
+    let dv: view str = s[8u64..10u64]
+    let y = (try std.num.parse_i64(yv.to_owned())).ok()?
+    let m = (try std.num.parse_i64(mv.to_owned())).ok()?
+    let d = (try std.num.parse_i64(dv.to_owned())).ok()?
+    if y < 1970i64 || y > 2199i64 || m < 1i64 || m > 12i64 { return .None }
+    if d < 1i64 || d > days_in_month(y, m) { return .None }
+    .Some((y, m, d))
+}
+
+/// Formats UTC epoch milliseconds + timezone offset seconds into local `"YYYY-MM-DD"`.
+pub fn local_ymd_from_ms(unix_ms: i64, tz_offset_secs: i64) -> str {
+    let local_s = (unix_ms / 1000i64) + tz_offset_secs
+    let days = if local_s >= 0i64 { local_s / 86400i64 } else { (local_s - 86399i64) / 86400i64 }
+    let (y, m, d) = days_to_ymd(days)
+    format_ymd(y, m, d)
+}
+
+/// Normalizes a time token like `"9:30"`, `"09:30"`, `"3:30pm"`, `"15:30"` into `"HH:MM"`.
+pub fn normalize_hhmm(raw: str) -> Option<str> {
+    let s = std.text.lower(raw.trim())
+    if s.is_empty() { return .None }
+    let is_pm = s.ends_with("pm")
+    let is_am = s.ends_with("am")
+    let body = if is_pm || is_am {
+        let bv: view str = s[0u64..(s.len() - 2u64)]
+        bv.trim()
+    } else {
+        s
+    }
+    let parts = body.split(":")
+    let (h_raw, m_raw): (i64, i64) = if parts.len() == 2u64 {
+        let h = (try std.num.parse_i64(parts[0u64].trim())).ok()?
+        let m = (try std.num.parse_i64(parts[1u64].trim())).ok()?
+        (h, m)
+    } else if parts.len() == 1u64 && (is_am || is_pm) {
+        let h = (try std.num.parse_i64(parts[0u64].trim())).ok()?
+        (h, 0i64)
+    } else {
+        return .None
+    }
+    if m_raw < 0i64 || m_raw > 59i64 { return .None }
+    let h = if is_pm {
+        if h_raw < 1i64 || h_raw > 12i64 { return .None }
+        if h_raw == 12i64 { 12i64 } else { h_raw + 12i64 }
+    } else if is_am {
+        if h_raw < 1i64 || h_raw > 12i64 { return .None }
+        if h_raw == 12i64 { 0i64 } else { h_raw }
+    } else {
+        if h_raw < 0i64 || h_raw > 23i64 { return .None }
+        h_raw
+    }
+    let out: str = ""
+    push_pad2(mut out, h)
+    out.push(":")
+    push_pad2(mut out, m_raw)
+    .Some(out)
+}
+
+priv fn dow_matches_csv(dow: i64, csv: str) -> bool {
+    let want = std.text.lower(dow_short(dow))
+    for tok in csv.split(",") {
+        let t = std.text.lower(tok.trim())
+        if t.len() >= 3u64 {
+            let p: view str = t[0u64..3u64]
+            if p.to_owned() == want { return true }
+        }
+    }
+    false
+}
+
+/// Checks whether `ev` occurs on civil date `(y, m, d)` (`day_num = ymd_to_days(y, m, d)`).
+pub fn event_occurs_on(ev: CalendarEvent, y: i64, m: i64, d: i64, day_num: i64) -> bool {
+    let .Some((sy, sm, sd)) = parse_ymd(ev.start_date) else { return false }
+    let start_day = ymd_to_days(sy, sm, sd)
+    if day_num < start_day { return false }
+    if !ev.until_date.trim().is_empty() {
+        if parse_ymd(ev.until_date) is .Some((uy, um, ud)) {
+            if day_num > ymd_to_days(uy, um, ud) { return false }
+        }
+    }
+    let rec = std.text.lower(ev.r#recur.trim())
+    if rec.is_empty() || rec == "none" {
+        return day_num == start_day
+    }
+    if rec == "daily" {
+        return true
+    }
+    let dow = days_to_dow(day_num)
+    if rec == "weekdays" {
+        return dow >= 1i64 && dow <= 5i64
+    }
+    if rec == "weekends" {
+        return dow == 0i64 || dow == 6i64
+    }
+    if rec == "weekly" {
+        if !ev.recur_days.trim().is_empty() {
+            return dow_matches_csv(dow, ev.recur_days)
+        }
+        return dow == days_to_dow(start_day)
+    }
+    if rec == "monthly" {
+        let dim = days_in_month(y, m)
+        let target_d = if sd > dim { dim } else { sd }
+        return d == target_d
+    }
+    if rec == "yearly" {
+        if m != sm { return false }
+        let dim = days_in_month(y, m)
+        let target_d = if sd > dim { dim } else { sd }
+        return d == target_d
+    }
+    day_num == start_day
+}
+
+/// Expands all `events` into concrete chronologically sorted occurrences across
+/// `[from_ymd .. from_ymd + days_ahead)` (inclusive of `from_ymd`).
+pub fn expand_calendar_occurrences(
+    events: [CalendarEvent],
+    from_ymd: str,
+    days_ahead: i64,
+) -> Vec<CalendarOccurrence> {
+    let out: Vec<CalendarOccurrence> = []
+    let .Some((fy, fm, fd)) = parse_ymd(from_ymd) else { return out }
+    let span = if days_ahead < 1i64 { 1i64 } else if days_ahead > 90i64 { 90i64 } else { days_ahead }
+    let base_day = ymd_to_days(fy, fm, fd)
+    for offset in 0i64..span {
+        let day_num = base_day + offset
+        let (y, m, d) = days_to_ymd(day_num)
+        let date_s = format_ymd(y, m, d)
+        let wd = dow_short(days_to_dow(day_num))
+        for i in 0u64..events.len() {
+            let ev = events[i]
+            if event_occurs_on(ev, y, m, d, day_num) {
+                out.push(CalendarOccurrence {
+                    event_id: ev.id.clone(),
+                    title: ev.title.clone(),
+                    date: date_s.clone(),
+                    weekday: wd.clone(),
+                    start_time: ev.start_time.clone(),
+                    end_time: ev.end_time.clone(),
+                    who: ev.who.clone(),
+                    location: ev.location.clone(),
+                    notes: ev.notes.clone(),
+                    r#recur: ev.r#recur.clone(),
+                })
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        let dc = a.date.cmp(b.date)
+        if dc != Ordering.Equal { return dc }
+        let tc = a.start_time.cmp(b.start_time)
+        if tc != Ordering.Equal { return tc }
+        a.title.cmp(b.title)
+    }
+    out
+}
+
+// ---- Deterministic fast bulk text-line parser -------------------------------
+
+priv fn month_name_to_num(tok: str) -> Option<i64> {
+    let low = std.text.lower(tok.trim())
+    if low.len() < 3u64 { return .None }
+    let p: view str = low[0u64..3u64]
+    match p.to_owned() {
+        "jan" => .Some(1i64),
+        "feb" => .Some(2i64),
+        "mar" => .Some(3i64),
+        "apr" => .Some(4i64),
+        "may" => .Some(5i64),
+        "jun" => .Some(6i64),
+        "jul" => .Some(7i64),
+        "aug" => .Some(8i64),
+        "sep" => .Some(9i64),
+        "oct" => .Some(10i64),
+        "nov" => .Some(11i64),
+        "dec" => .Some(12i64),
+        _ => .None,
+    }
+}
+
+priv fn weekday_name_to_dow(tok: str) -> Option<i64> {
+    let low = std.text.lower(tok.trim())
+    if low.len() < 3u64 { return .None }
+    let p: view str = low[0u64..3u64]
+    match p.to_owned() {
+        "sun" => .Some(0i64),
+        "mon" => .Some(1i64),
+        "tue" => .Some(2i64),
+        "wed" => .Some(3i64),
+        "thu" => .Some(4i64),
+        "fri" => .Some(5i64),
+        "sat" => .Some(6i64),
+        _ => .None,
+    }
+}
+
+priv fn strip_day_ordinal(tok: str) -> str {
+    let s = std.text.lower(tok.trim())
+    let n = s.len()
+    if n >= 3u64 {
+        let suf: view str = s[(n - 2u64)..n]
+        let ss = suf.to_owned()
+        if ss == "st" || ss == "nd" || ss == "rd" || ss == "th" {
+            let head: view str = s[0u64..(n - 2u64)]
+            return head.to_owned()
+        }
+    }
+    s
+}
+
+priv fn strip_bullet_prefix(raw: str) -> str {
+    let s = raw.trim()
+    if s.starts_with("- ") || s.starts_with("* ") || s.starts_with("• ") {
+        let v: view str = s[2u64..s.len()]
+        return v.trim()
+    }
+    s
+}
+
+/// Fast deterministic parser for structured calendar lines (such as clean lists from Gemini Mobile):
+/// Supports `YYYY-MM-DD [HH:MM[-HH:MM]] Title [(Who)] [@Location] [weekly|daily|weekdays|monthly|yearly]`,
+/// `Dec 28 10:00 Dentist`, `28 Dec - Dentist`, or `Thu 3:30pm Lyra swimming [weekly]`.
+pub fn parse_calendar_lines(raw_text: str, today_ymd: str) -> Vec<CalendarEvent> {
+    let out: Vec<CalendarEvent> = []
+    let (ty, tm, td) = parse_ymd(today_ymd) ?? (2026i64, 1i64, 1i64)
+    let today_days = ymd_to_days(ty, tm, td)
+    let today_dow = days_to_dow(today_days)
+
+    for raw_line in raw_text.lines() {
+        let line = strip_bullet_prefix(raw_line)
+        if line.is_empty() || line.starts_with("#") { continue }
+
+        // Extract optional trailing bracket recurrence `[weekly]` / `[daily]` / `[monthly]` / `[yearly]` / `[weekdays]`
+        let r#recur: str = ""
+        let work = line.clone()
+        for rtag in ["[weekly]", "[daily]", "[weekdays]", "[weekends]", "[monthly]", "[yearly]"] {
+            let low = std.text.lower(work)
+            if low.contains(rtag) {
+                let tv: view str = rtag[1u64..(rtag.len() - 1u64)]
+                r#recur = tv.to_owned()
+                if (try low.find(rtag)).ok() is .Some(pos) {
+                    let left: view str = work[0u64..pos]
+                    let right: view str = work[(pos + rtag.len())..work.len()]
+                    work = "${left.trim()} ${right.trim()}".trim()
+                }
+                break
+            }
+        }
+
+        let words = std.text.split_whitespace(work)
+        if words.len() < 2u64 { continue }
+
+        let idx: u64 = 0u64
+        let start_date: str = ""
+        let recur_days: str = ""
+
+        // Pattern A: `YYYY-MM-DD`
+        if parse_ymd(words[0u64].replace(",", "")) is .Some((y, m, d)) {
+            start_date = format_ymd(y, m, d)
+            idx = 1u64
+        } else if words.len() >= 3u64 && month_name_to_num(words[0u64]) is .Some(m) {
+            // Pattern B: `Dec 28` or `Dec 28, 2026`
+            let d_s = strip_day_ordinal(words[1u64].replace(",", ""))
+            if (try std.num.parse_i64(d_s)).ok() is .Some(d) && d >= 1i64 && d <= 31i64 {
+                let y = ty
+                idx = 2u64
+                if idx < words.len() {
+                    if (try std.num.parse_i64(words[idx].replace(",", ""))).ok() is .Some(yy) && yy >= 2020i64 && yy <= 2199i64 {
+                        y = yy
+                        idx += 1u64
+                    } else if m < tm {
+                        y = ty + 1i64
+                    }
+                }
+                if d <= days_in_month(y, m) {
+                    start_date = format_ymd(y, m, d)
+                }
+            }
+        } else if words.len() >= 3u64 && month_name_to_num(words[1u64].replace(",", "")) is .Some(m) {
+            // Pattern C: `28 Dec` or `28 Dec 2026`
+            let d_s = strip_day_ordinal(words[0u64])
+            if (try std.num.parse_i64(d_s)).ok() is .Some(d) && d >= 1i64 && d <= 31i64 {
+                let y = ty
+                idx = 2u64
+                if idx < words.len() {
+                    if (try std.num.parse_i64(words[idx].replace(",", ""))).ok() is .Some(yy) && yy >= 2020i64 && yy <= 2199i64 {
+                        y = yy
+                        idx += 1u64
+                    } else if m < tm {
+                        y = ty + 1i64
+                    }
+                }
+                if d <= days_in_month(y, m) {
+                    start_date = format_ymd(y, m, d)
+                }
+            }
+        } else if weekday_name_to_dow(words[0u64].replace(",", "").replace(":", "")) is .Some(wd) {
+            // Pattern D: `Thu 3:30pm Swimming` (defaults to next occurrence of weekday)
+            let delta = (wd - today_dow + 7i64) % 7i64
+            let (ny, nm, nd) = days_to_ymd(today_days + delta)
+            start_date = format_ymd(ny, nm, nd)
+            if r#recur == "weekly" {
+                recur_days = std.text.lower(dow_short(wd))
+            }
+            idx = 1u64
+        }
+
+        if start_date.is_empty() || idx >= words.len() { continue }
+
+        // Optional separator `-` / `:` / `|`
+        if words[idx] == "-" || words[idx] == "—" || words[idx] == "|" || words[idx] == ":" {
+            idx += 1u64
+        }
+        if idx >= words.len() { continue }
+
+        // Optional time or time range (`10:00`, `3:30pm`, `09:00-10:30`)
+        let start_time: str = ""
+        let end_time: str = ""
+        let t_tok = words[idx].replace(",", "")
+        let range_parts = t_tok.split("-")
+        if range_parts.len() == 2u64 && normalize_hhmm(range_parts[0u64]) is .Some(st_t) && normalize_hhmm(range_parts[1u64]) is .Some(en_t) {
+            start_time = st_t
+            end_time = en_t
+            idx += 1u64
+        } else if normalize_hhmm(t_tok) is .Some(st_t) {
+            start_time = st_t
+            idx += 1u64
+        }
+
+        if idx < words.len() && (words[idx] == "-" || words[idx] == "—" || words[idx] == "|" || words[idx] == ":") {
+            idx += 1u64
+        }
+        if idx >= words.len() { continue }
+
+        // Remaining tokens: extract `@Location`, `(Who)`, and title.
+        let who: str = ""
+        let location: str = ""
+        let title_parts: Vec<str> = []
+        for wi in idx..words.len() {
+            let w = words[wi]
+            if w.starts_with("@") && w.len() > 1u64 && location.is_empty() {
+                let lv: view str = w[1u64..w.len()]
+                location = lv.to_owned()
+            } else if w.starts_with("(") && w.ends_with(")") && w.len() > 2u64 && who.is_empty() {
+                let wv: view str = w[1u64..(w.len() - 1u64)]
+                who = wv.to_owned()
+            } else {
+                title_parts.push(w.clone())
+            }
+        }
+        let title = std.text.join(title_parts, " ").trim()
+        if title.is_empty() { continue }
+
+        out.push(CalendarEvent {
+            title,
+            start_date,
+            start_time,
+            end_time,
+            r#recur,
+            recur_days,
+            who,
+            location,
+            source: "import",
+        })
+    }
+    out
+}
+
+// ---- SQLite (`bsqlite`) CRUD for calendar_events ----------------------------
+
+priv fn calendar_event_from_row(row: bsqlite.OutRow) -> CalendarEvent {
+    CalendarEvent {
+        id: col_str(row, 0u64),
+        title: col_str(row, 1u64),
+        start_date: col_str(row, 2u64),
+        start_time: col_str(row, 3u64),
+        end_time: col_str(row, 4u64),
+        r#recur: col_str(row, 5u64),
+        recur_days: col_str(row, 6u64),
+        until_date: col_str(row, 7u64),
+        who: col_str(row, 8u64),
+        location: col_str(row, 9u64),
+        notes: col_str(row, 10u64),
+        source: col_str(row, 11u64),
+        updated_at: col_i64(row, 12u64),
+    }
+}
+
+@overflow(wrap)
+priv fn fnv1a_64(s: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0u64..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv fn make_event_id(start_date: str, start_time: str, title: str, now_ms: i64) -> str {
+    let base = std.text.lower("${start_date}|${start_time}|${title}")
+    let h = fnv1a_64(base)
+    let id: str = "cal-"
+    std.text.push_u64(mut id, h % 1_000_000_000u64)
+    if id == "cal-0" {
+        std.text.push_i64(mut id, now_ms)
+    }
+    id
+}
+
+pub fn LarkDb.list_calendar_events(mut ldb: LarkDb) -> Vec<CalendarEvent> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(
+        mut ldb,
+        "SELECT id, title, start_date, start_time, end_time, recur, recur_days, until_date, who, location, notes, source, updated_at FROM calendar_events ORDER BY start_date ASC, start_time ASC, title ASC",
+        [],
+    )?
+    let out: Vec<CalendarEvent> = Vec.with_capacity(rows.len())
+    for row in rows.rows {
+        out.push(calendar_event_from_row(row))
+    }
+    out
+}
+
+pub fn LarkDb.get_calendar_event(mut ldb: LarkDb, id: str) -> Option<CalendarEvent> needs { std.sys.Fs } fails { DbError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(id)]
+    let rows = db_query_params(
+        mut ldb,
+        "SELECT id, title, start_date, start_time, end_time, recur, recur_days, until_date, who, location, notes, source, updated_at FROM calendar_events WHERE id = ?",
+        params.view_of(),
+    )?
+    if rows.is_empty() { return .None }
+    .Some(calendar_event_from_row(rows.rows[0]))
+}
+
+/// Inserts or updates a `CalendarEvent` in `lark.db`. When `ev.id` is empty, derives a deterministic
+/// ID from `(start_date, start_time, lower(title))` so re-importing a wall-calendar list deduplicates cleanly.
+pub fn LarkDb.upsert_calendar_event(
+    mut ldb: LarkDb,
+    ev: CalendarEvent,
+    now_ms: i64,
+) -> CalendarEvent needs { std.sys.Fs } fails { DbError } {
+    let title = ev.title.trim()
+    let start_date = ev.start_date.trim()
+    let start_time = match normalize_hhmm(ev.start_time) {
+        .Some(t) => t,
+        .None => ev.start_time.trim(),
+    }
+    let eff_id = if ev.id.trim().is_empty() { make_event_id(start_date, start_time, title, now_ms) } else { ev.id.trim() }
+    let end_time = match normalize_hhmm(ev.end_time) {
+        .Some(t) => t,
+        .None => ev.end_time.trim(),
+    }
+    let r#recur = std.text.lower(ev.r#recur.trim())
+    let recur_days = std.text.lower(ev.recur_days.trim())
+    let until_date = ev.until_date.trim()
+    let who = ev.who.trim()
+    let location = ev.location.trim()
+    let notes = ev.notes.trim()
+    let source = if ev.source.trim().is_empty() { "manual" } else { ev.source.trim() }
+    let ts = if ev.updated_at > 0i64 { ev.updated_at } else { now_ms }
+
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(eff_id),
+        val_text(title),
+        val_text(start_date),
+        val_text(start_time),
+        val_text(end_time),
+        val_text(r#recur),
+        val_text(recur_days),
+        val_text(until_date),
+        val_text(who),
+        val_text(location),
+        val_text(notes),
+        val_text(source),
+        bsqlite.OwnedVal.Int(ts),
+    ]
+    let _ = db_exec_params(
+        mut ldb,
+        "INSERT INTO calendar_events (id, title, start_date, start_time, end_time, recur, recur_days, until_date, who, location, notes, source, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title = excluded.title, start_date = excluded.start_date, start_time = excluded.start_time, end_time = excluded.end_time, recur = excluded.recur, recur_days = excluded.recur_days, until_date = excluded.until_date, who = excluded.who, location = excluded.location, notes = excluded.notes, source = excluded.source, updated_at = excluded.updated_at",
+        params.view_of(),
+    )?
+    CalendarEvent {
+        id: eff_id,
+        title,
+        start_date,
+        start_time,
+        end_time,
+        r#recur,
+        recur_days,
+        until_date,
+        who,
+        location,
+        notes,
+        source,
+        updated_at: ts,
+    }
+}
+
+pub fn LarkDb.delete_calendar_event(mut ldb: LarkDb, id: str) -> bool needs { std.sys.Fs } fails { DbError } {
+    let exists = ldb.get_calendar_event(id)?.is_some()
+    if !exists { return false }
+    let params: Vec<bsqlite.OwnedVal> = [val_text(id)]
+    let _ = db_exec_params(mut ldb, "DELETE FROM calendar_events WHERE id = ?", params.view_of())?
+    true
+}
+
+pub fn LarkDb.upcoming_calendar_occurrences(
+    mut ldb: LarkDb,
+    from_ymd: str,
+    days_ahead: i64,
+) -> Vec<CalendarOccurrence> needs { std.sys.Fs } fails { DbError } {
+    let all = ldb.list_calendar_events()?
+    expand_calendar_occurrences(all.view_of(), from_ymd, days_ahead)
+}
+
+// ---- SQLite (`bsqlite`) CRUD for saved routines -----------------------------
+
+priv fn routine_from_row(row: bsqlite.OutRow) -> RoutineRow {
+    RoutineRow {
+        name: col_str(row, 0u64),
+        description: col_str(row, 1u64),
+        steps_json: col_str(row, 2u64),
+        updated_at: col_i64(row, 3u64),
+    }
+}
+
+pub fn LarkDb.list_routines(mut ldb: LarkDb) -> Vec<RoutineRow> needs { std.sys.Fs } fails { DbError } {
+    let rows = db_query_params(
+        mut ldb,
+        "SELECT name, description, steps_json, updated_at FROM routines ORDER BY name ASC",
+        [],
+    )?
+    let out: Vec<RoutineRow> = Vec.with_capacity(rows.len())
+    for row in rows.rows {
+        out.push(routine_from_row(row))
+    }
+    out
+}
+
+pub fn LarkDb.get_routine(mut ldb: LarkDb, name: str) -> Option<RoutineRow> needs { std.sys.Fs } fails { DbError } {
+    let norm = std.text.lower(name.trim())
+    let params: Vec<bsqlite.OwnedVal> = [val_text(norm)]
+    let rows = db_query_params(
+        mut ldb,
+        "SELECT name, description, steps_json, updated_at FROM routines WHERE name = ?",
+        params.view_of(),
+    )?
+    if rows.is_empty() { return .None }
+    .Some(routine_from_row(rows.rows[0]))
+}
+
+pub fn LarkDb.upsert_routine(
+    mut ldb: LarkDb,
+    name: str,
+    description: str,
+    steps_json: str,
+    now_ms: i64,
+) -> RoutineRow needs { std.sys.Fs } fails { DbError } {
+    let norm = std.text.lower(name.trim())
+    let desc = description.trim()
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(norm),
+        val_text(desc),
+        val_text(steps_json),
+        bsqlite.OwnedVal.Int(now_ms),
+    ]
+    let _ = db_exec_params(
+        mut ldb,
+        "INSERT INTO routines (name, description, steps_json, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET description = excluded.description, steps_json = excluded.steps_json, updated_at = excluded.updated_at",
+        params.view_of(),
+    )?
+    RoutineRow {
+        name: norm,
+        description: desc,
+        steps_json: steps_json.clone(),
+        updated_at: now_ms,
+    }
+}
+
+pub fn LarkDb.delete_routine(mut ldb: LarkDb, name: str) -> bool needs { std.sys.Fs } fails { DbError } {
+    let norm = std.text.lower(name.trim())
+    let exists = ldb.get_routine(norm)?.is_some()
+    if !exists { return false }
+    let params: Vec<bsqlite.OwnedVal> = [val_text(norm)]
+    let _ = db_exec_params(mut ldb, "DELETE FROM routines WHERE name = ?", params.view_of())?
+    true
+}

@@ -242,6 +242,221 @@ priv fn render_stations_tab(
     h.close("section")
 }
 
+priv fn render_calendar_tab(
+    mut h: http.HtmlBuf,
+    router: lark_core.Router,
+    csrf_token: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let (today, upcoming) = (try router.upcoming_calendar_occurrences(30i64)).ok() ?? (router.today_ymd(), [])
+    let tomorrow = match lark_db.parse_ymd(today) {
+        .Some((y, m, d)) => {
+            let (ty, tm, td) = lark_db.days_to_ymd(lark_db.ymd_to_days(y, m, d) + 1i64)
+            lark_db.format_ymd(ty, tm, td)
+        }
+        .None => "",
+    }
+
+    // 1. Upcoming Schedule (Next 30 Days)
+    h.open("section", [("class", "card")])
+    h.open("div", [("class", "card-head")])
+    h.open("h2", [("class", "card-title")])
+    h.text("Upcoming Schedule (${upcoming.len()})")
+    h.close("h2")
+    h.open("span", [("class", "meta-line")])
+    h.text("Today: ${today}")
+    h.close("span")
+    h.close("div")
+
+    if upcoming.is_empty() {
+        h.open("p", [("class", "empty")])
+        h.text("Nothing on the household calendar for the next 30 days.")
+        h.close("p")
+    } else {
+        h.open("ul", [("class", "item-list"), ("role", "list")])
+        for occ in upcoming {
+            let day_tag = if occ.date == today {
+                "Today"
+            } else if occ.date == tomorrow {
+                "Tomorrow"
+            } else {
+                "${occ.weekday} ${occ.date}"
+            }
+            let time_s = if occ.start_time.is_empty() { "All day" } else { occ.start_time.clone() }
+            let detail_parts: Vec<str> = [day_tag, time_s]
+            if !occ.who.is_empty() { detail_parts.push(occ.who.clone()) }
+            if !occ.location.is_empty() { detail_parts.push(occ.location.clone()) }
+            h.open("li", [("class", "item-row")])
+            h.open("div", [("class", "item-main")])
+            h.open("div", [("class", "item-title")])
+            h.text(occ.title)
+            if !occ.r#recur.is_empty() {
+                h.text(" ")
+                h.open("span", [("class", "badge")])
+                h.text(occ.r#recur)
+                h.close("span")
+            }
+            h.close("div")
+            h.open("p", [("class", "item-detail")])
+            h.text(std.text.join(detail_parts, " · "))
+            h.close("p")
+            h.close("div")
+            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action")])
+            append_hidden_csrf(mut h, csrf_token, "calendar_delete", "calendar")
+            h.void_elem("input", [("type", "hidden"), ("name", "event_id"), ("value", occ.event_id.clone())])
+            h.open("button", [("type", "submit"), ("class", "btn-danger"), ("aria-label", "Delete ${occ.title}")])
+            h.text("Delete")
+            h.close("button")
+            h.close("form")
+            h.close("li")
+        }
+        h.close("ul")
+    }
+    h.close("section")
+
+    // 2. Add Single Event (zero-JS PRG form)
+    h.open("section", [("class", "card")])
+    h.open("h2", [("id", "cal-add-heading"), ("class", "card-title")])
+    h.text("Add Calendar Event")
+    h.close("h2")
+    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "stack-form"), ("aria-labelledby", "cal-add-heading")])
+    append_hidden_csrf(mut h, csrf_token, "calendar_add", "calendar")
+    h.open("div", [("class", "row-form")])
+    h.open("div", [("class", "field-group")])
+    h.open("label", [("class", "field-label"), ("for", "cal-title")])
+    h.text("Title")
+    h.close("label")
+    h.void_elem("input", [("id", "cal-title"), ("name", "title"), ("type", "text"), ("required", ""), ("maxlength", "120"), ("placeholder", "Dentist appointment"), ("data-error", "cal-title-err")])
+    h.open("span", [("id", "cal-title-err"), ("class", "error-msg")])
+    h.text("Enter an event title.")
+    h.close("span")
+    h.close("div")
+    h.open("div", [("class", "field-group")])
+    h.open("label", [("class", "field-label"), ("for", "cal-date")])
+    h.text("Date")
+    h.close("label")
+    h.void_elem("input", [("id", "cal-date"), ("name", "start_date"), ("type", "date"), ("required", ""), ("value", today.clone()), ("data-error", "cal-date-err")])
+    h.open("span", [("id", "cal-date-err"), ("class", "error-msg")])
+    h.text("Choose a valid date.")
+    h.close("span")
+    h.close("div")
+    h.open("div", [("class", "field-group")])
+    h.open("label", [("class", "field-label"), ("for", "cal-time")])
+    h.text("Time (optional)")
+    h.close("label")
+    h.void_elem("input", [("id", "cal-time"), ("name", "start_time"), ("type", "time")])
+    h.close("div")
+    h.close("div")
+    h.open("div", [("class", "row-form")])
+    h.open("div", [("class", "field-group")])
+    h.open("label", [("class", "field-label"), ("for", "cal-recur")])
+    h.text("Repeat")
+    h.close("label")
+    h.open("select", [("id", "cal-recur"), ("name", "recur")])
+    let recs: [(str, str); 7] = [
+        ("", "Does not repeat"),
+        ("weekly", "Weekly"),
+        ("daily", "Daily"),
+        ("weekdays", "Weekdays (Mon–Fri)"),
+        ("weekends", "Weekends (Sat–Sun)"),
+        ("monthly", "Monthly"),
+        ("yearly", "Yearly"),
+    ]
+    for (rv, rlbl) in recs {
+        h.open("option", [("value", rv.clone())])
+        h.text(rlbl)
+        h.close("option")
+    }
+    h.close("select")
+    h.close("div")
+    h.open("div", [("class", "field-group")])
+    h.open("label", [("class", "field-label"), ("for", "cal-who")])
+    h.text("Who (optional)")
+    h.close("label")
+    h.void_elem("input", [("id", "cal-who"), ("name", "who"), ("type", "text"), ("maxlength", "64"), ("placeholder", "Family / Max")])
+    h.close("div")
+    h.open("button", [("type", "submit")])
+    h.text("Add Event")
+    h.close("button")
+    h.close("div")
+    h.close("form")
+    h.close("section")
+
+    // 3. Wall Calendar / Bulk Text Paste Disclosure (native <details>, NO heading inside <summary>)
+    h.open("section", [("class", "card"), ("aria-labelledby", "cal-paste-heading")])
+    h.open("h2", [("id", "cal-paste-heading"), ("class", "card-title")])
+    h.text("Bulk Paste Wall Calendar")
+    h.close("h2")
+    h.open("details", [("class", "disclosure-panel"), ("id", "cal-paste-panel")])
+    h.open("summary", [("class", "disclosure-summary")])
+    h.text("Paste text list from Gemini Mobile or notes")
+    h.close("summary")
+    h.open("div", [("class", "disclosure-body")])
+    h.open("p", [("class", "meta-line"), ("id", "cal-paste-hint")])
+    h.text("Paste dated lines (e.g. 2026-05-03 09:00 Soccer (weekly) or messy wall-calendar OCR). Quick Parse runs locally in Blood; Parse with Lark uses the household LLM for messy text.")
+    h.close("p")
+    h.open("form", [("id", "cal-paste-form"), ("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "stack-form"), ("aria-labelledby", "cal-paste-heading")])
+    append_hidden_csrf(mut h, csrf_token, "calendar_bulk_paste", "calendar")
+    h.open("div", [("class", "field-group")])
+    h.open("label", [("class", "field-label"), ("for", "cal-paste-text")])
+    h.text("Calendar Text")
+    h.close("label")
+    h.open("textarea", [("id", "cal-paste-text"), ("name", "text"), ("rows", "6"), ("required", ""), ("aria-describedby", "cal-paste-hint"), ("data-error", "cal-paste-err"), ("placeholder", "2026-05-03 09:00 Soccer (weekly) - Max\n14 May 2:30pm Dentist\nEvery Tue 6pm Bins out")])
+    h.close("textarea")
+    h.open("span", [("id", "cal-paste-err"), ("class", "error-msg")])
+    h.text("Paste at least one line of calendar text.")
+    h.close("span")
+    h.close("div")
+    h.open("div", [("class", "btn-row")])
+    h.open("button", [("type", "button"), ("id", "cal-btn-quick"), ("class", "btn-ghost")])
+    h.text("Quick Parse")
+    h.close("button")
+    h.open("button", [("type", "button"), ("id", "cal-btn-llm")])
+    h.text("Parse with Lark")
+    h.close("button")
+    h.open("button", [("type", "submit"), ("class", "btn-ghost"), ("id", "cal-btn-nojs")])
+    h.text("Direct Import")
+    h.close("button")
+    h.close("div")
+    h.close("form")
+
+    h.open("p", [("id", "cal-parse-status"), ("class", "meta-line"), ("role", "status")])
+    h.close("p")
+
+    h.open("div", [("id", "cal-preview-wrap"), ("hidden", "")])
+    h.open("div", [("tabindex", "0"), ("role", "region"), ("aria-labelledby", "cal-preview-caption"), ("class", "table-wrapper")])
+    h.open("table", [("class", "cal-preview-table")])
+    h.open("caption", [("id", "cal-preview-caption")])
+    h.text("Parsed events preview — uncheck any row you want to skip")
+    h.close("caption")
+    h.open("thead", [])
+    h.open("tr", [])
+    let cols: [str; 7] = ["Save", "Date", "Time", "Title", "Repeat", "Who", "Status"]
+    for c in cols {
+        h.open("th", [("scope", "col")])
+        h.text(c)
+        h.close("th")
+    }
+    h.close("tr")
+    h.close("thead")
+    h.open("tbody", [("id", "cal-preview-body")])
+    h.close("tbody")
+    h.close("table")
+    h.close("div")
+    h.open("div", [("class", "btn-row")])
+    h.open("button", [("type", "button"), ("id", "cal-btn-save")])
+    h.text("Save Selected Events")
+    h.close("button")
+    h.open("button", [("type", "button"), ("id", "cal-btn-clear"), ("class", "btn-ghost")])
+    h.text("Clear Preview")
+    h.close("button")
+    h.close("div")
+    h.close("div")
+
+    h.close("div")
+    h.close("details")
+    h.close("section")
+}
+
 priv fn render_notes_tab(
     mut h: http.HtmlBuf,
     snap: lark_core.RemoteSnapshot,
@@ -541,7 +756,9 @@ pub fn render_remote_page(
 ) -> http.SafeHtml needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let snap = build_remote_snapshot(router)
     let tab_raw = (req.query_param("tab") ?? "status").trim()
-    let active_tab = if tab_raw == "notes" || tab_raw == "memories" {
+    let active_tab = if tab_raw == "calendar" {
+        "calendar"
+    } else if tab_raw == "notes" || tab_raw == "memories" {
         "notes"
     } else if tab_raw == "history" {
         "history"
@@ -550,7 +767,9 @@ pub fn render_remote_page(
     } else {
         "status"
     }
-    let page_title = if active_tab == "notes" {
+    let page_title = if active_tab == "calendar" {
+        "Calendar | Lark Household"
+    } else if active_tab == "notes" {
         "Notes | Lark Household"
     } else if active_tab == "history" {
         "Log | Lark Household"
@@ -609,8 +828,9 @@ pub fn render_remote_page(
 
     // Primary navigation landmark
     h.open("nav", [("class", "tabs-bar"), ("aria-label", "Primary")])
-    let tabs: [(str, str); 4] = [
+    let tabs: [(str, str); 5] = [
         ("status", "Stations"),
+        ("calendar", "Calendar"),
         ("notes", "Notes"),
         ("history", "Log"),
         ("settings", "System"),
@@ -636,7 +856,9 @@ pub fn render_remote_page(
         h.close("div")
     }
 
-    if active_tab == "notes" {
+    if active_tab == "calendar" {
+        render_calendar_tab(mut h, router, raw_token)
+    } else if active_tab == "notes" {
         render_notes_tab(mut h, snap, raw_token)
     } else if active_tab == "history" {
         render_history_tab(mut h, router, scope, req)

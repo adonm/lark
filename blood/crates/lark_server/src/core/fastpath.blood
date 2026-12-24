@@ -26,6 +26,8 @@ pub enum FastPathCommand {
     Sleep,
     Wake,
     Stop,
+    Calendar { days_offset: i64 },
+    RunRoutine { name: str },
     Intercom { target: str, message: str },
 }
 
@@ -445,7 +447,54 @@ priv fn strip_conversational_lead_in(norm: str) -> str {
     cur
 }
 
-/// Matches unambiguous device, clock, weather, timer, and intercom voice commands locally with zero LLM calls.
+priv fn parse_calendar_command(norm: str) -> Option<i64> {
+    let base = strip_opt_suffix(norm, " please")
+    if base == "what's on today" || base == "what is on today"
+        || base == "today's schedule" || base == "todays schedule"
+        || base == "today's calendar" || base == "todays calendar"
+        || base == "what's on the calendar" || base == "what is on the calendar"
+        || base == "what's on the calendar today" || base == "what is on the calendar today"
+        || base == "what do we have today" || base == "what do we have on today"
+        || base == "calendar today" || base == "my calendar" || base == "schedule today" {
+        return .Some(0i64)
+    }
+    if base == "what's on tomorrow" || base == "what is on tomorrow"
+        || base == "tomorrow's schedule" || base == "tomorrows schedule"
+        || base == "tomorrow's calendar" || base == "tomorrows calendar"
+        || base == "what's on the calendar tomorrow" || base == "what is on the calendar tomorrow"
+        || base == "what do we have tomorrow" || base == "what do we have on tomorrow"
+        || base == "calendar tomorrow" || base == "schedule tomorrow" {
+        return .Some(1i64)
+    }
+    .None
+}
+
+priv fn parse_routine_command(norm: str) -> Option<str> {
+    let base = strip_opt_suffix(norm, " please")
+    let rest_opt: Option<str> = match strip_opt_prefix(base, "run routine ") {
+        .Some(r) => .Some(r),
+        .None => match strip_opt_prefix(base, "run the ") {
+            .Some(r) => .Some(r),
+            .None => match strip_opt_prefix(base, "run ") {
+                .Some(r) => .Some(r),
+                .None => match strip_opt_prefix(base, "start the ") {
+                    .Some(r) => .Some(r),
+                    .None => strip_opt_prefix(base, "start "),
+                },
+            },
+        },
+    }
+    let .Some(rest) = rest_opt else { return .None }
+    let had_suffix = rest.ends_with(" routine")
+    let name = strip_opt_suffix(rest, " routine").trim()
+    if name.is_empty() || name.len() > 48u64 { return .None }
+    // Require explicit `run ...` or `... routine` so normal phrases like `"start a timer"` don't capture.
+    if base.starts_with("start ") && !had_suffix { return .None }
+    if name.starts_with("a ") || name.starts_with("timer") { return .None }
+    .Some(name)
+}
+
+/// Matches unambiguous device, clock, weather, timer, calendar, routine, and intercom voice commands locally with zero LLM calls.
 pub fn match_fast_path(
     transcript: str,
     intercom_targets: [str] = EMPTY_STRS,
@@ -460,6 +509,9 @@ pub fn match_fast_path(
         if is_time_command(normalized) { return .Some(FastPathCommand.Time) }
         if is_date_command(normalized) { return .Some(FastPathCommand.Date) }
         if is_weather_command(normalized) { return .Some(FastPathCommand.Weather) }
+        if parse_calendar_command(normalized) is .Some(off) {
+            return .Some(FastPathCommand.Calendar { days_offset: off })
+        }
         if is_volume_up(normalized) { return .Some(FastPathCommand.VolumeDelta { delta: 10i64 }) }
         if is_volume_down(normalized) { return .Some(FastPathCommand.VolumeDelta { delta: -10i64 }) }
         if parse_volume_set(normalized) is .Some(level) {
@@ -469,6 +521,9 @@ pub fn match_fast_path(
         if is_sleep_command(normalized) { return .Some(FastPathCommand.Sleep) }
         if is_wake_command(normalized) { return .Some(FastPathCommand.Wake) }
         if is_stop_command(normalized) { return .Some(FastPathCommand.Stop) }
+        if parse_routine_command(normalized) is .Some(rname) {
+            return .Some(FastPathCommand.RunRoutine { name: rname })
+        }
     }
 
     match_intercom(transcript, intercom_targets)

@@ -102,6 +102,27 @@ priv layer RecordingToolHost(move log: std.sync.Shared<std.sync.Mutex<TestToolLo
         }
         "{\"ok\":true,\"action\":\"card\"}"
     }
+    fn display_choice(station_id: str, choice: DisplayChoice, duration_s: f64) -> str fails { LlmError } {
+        let dur_i = duration_s.to_i64()
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.display_calls.push("choice:${station_id}:${choice.options.len()}:${dur_i}")
+        }
+        "{\"ok\":true,\"action\":\"choice\"}"
+    }
+    fn display_checklist(station_id: str, list: DisplayChecklist, duration_s: f64) -> str fails { LlmError } {
+        let dur_i = duration_s.to_i64()
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.display_calls.push("checklist:${station_id}:${list.memory_key}:${dur_i}")
+        }
+        "{\"ok\":true,\"action\":\"checklist\"}"
+    }
+    fn display_canvas(station_id: str, canvas: DisplayCanvas, duration_s: f64) -> str fails { LlmError } {
+        let dur_i = duration_s.to_i64()
+        std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
+            st.display_calls.push("canvas:${station_id}:${canvas.title}:${dur_i}")
+        }
+        "{\"ok\":true,\"action\":\"canvas\"}"
+    }
     fn display_brightness(station_id: str, level: i64) -> str fails { LlmError } {
         std.sync.Shared.with_mutex<TestToolLog, ()>(log) { mut st =>
             st.display_calls.push("brightness:${station_id}:${level}")
@@ -649,9 +670,131 @@ test "all 7 native tools execute with validation, household memory, web, and cal
         let oai_s = std.json.Value.parse(tool_schemas_openai_json())?
         let ant_s = std.json.Value.parse(tool_schemas_anthropic_json())?
         let gem_s = std.json.Value.parse(tool_schemas_gemini_json())?
-        assert oai_s.is_array() && oai_s.len() == 7u64
-        assert ant_s.is_array() && ant_s.len() == 7u64
+        assert oai_s.is_array() && oai_s.len() == 9u64
+        assert ant_s.is_array() && ant_s.len() == 9u64
         assert gem_s.is_array() && gem_s.len() == 1u64
+        // Verify every tool schema's parameters/input_schema serialized as a valid JSON object (never fallback string)
+        for i in 0u64..9u64 {
+            let ok_oai = match oai_s.at_view(i) {
+                .Some(t) => match t.get_view("function") {
+                    .Some(f) => match f.get_view("parameters") { .Some(p) => p.is_object(), .None => false },
+                    .None => false,
+                },
+                .None => false,
+            }
+            let ok_ant = match ant_s.at_view(i) {
+                .Some(t) => match t.get_view("input_schema") { .Some(p) => p.is_object(), .None => false },
+                .None => false,
+            }
+            assert ok_oai && ok_ant
+        }
+    }
+}
+
+test "lark_calc, lark_run routines, calendar tools, and interactive lark_display execute cleanly" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let db = lark_db.LarkDb.open_memory()?
+        defer lark_db.LarkDb.close(move db)
+        let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?
+        let auth = AuthStore.new()
+        let wc = WebCache.new()
+        defer WebCache.release(move wc)
+        let log = std.sync.Shared.new_mutex<TestToolLog>(test_tool_log_new())
+        defer std.sync.Shared.release_mutex(move log)
+        let deep = parse_model_spec(DEFAULT_DEEP)?
+        // 2026-05-01 00:00:00 UTC
+        let ctx = ToolContext {
+            session_id: "kitchen",
+            station_id: .Some("kitchen"),
+            now_ms: .Some(1_777_593_600_000i64),
+            tz_offset_secs: .Some(28_800i32),
+            tz_name: .Some("AWST"),
+        }
+
+        let log_host = std.sync.Shared.share(log)
+        provide { RecordingToolHost(move log_host) } {
+            // 1. lark_calc: math, unit conversion, date math, timezone, randomness
+            let r_math = execute_tool("calc", "{\"op\":\"expr\",\"expr\":\"(125.50 * 1.15) / 3\"}", ctx, mut db, mut auth, deep, wc)?
+            assert r_math.ok && r_math.json.contains("48.108333")
+            let r_sqrt = execute_tool("calc", "{\"op\":\"expr\",\"expr\":\"sqrt(144) + 2^3\"}", ctx, mut db, mut auth, deep, wc)?
+            assert r_sqrt.ok && r_sqrt.json.contains("\"result\":20")
+            let r_conv = execute_tool("calc", "{\"op\":\"convert\",\"value\":180,\"from\":\"c\",\"to\":\"f\"}", ctx, mut db, mut auth, deep, wc)?
+            assert r_conv.ok && r_conv.json.contains("356")
+            let r_cook = execute_tool("calc", "{\"op\":\"convert\",\"value\":2,\"from\":\"cup\",\"to\":\"ml\"}", ctx, mut db, mut auth, deep, wc)?
+            assert r_cook.ok && r_cook.json.contains("500")
+            let r_uscook = execute_tool("calc", "{\"op\":\"convert\",\"value\":2,\"from\":\"uscup\",\"to\":\"ml\"}", ctx, mut db, mut auth, deep, wc)?
+            assert r_uscook.ok && r_uscook.json.contains("473.176")
+            let r_dadd = execute_tool("calc", "{\"op\":\"date\",\"from_date\":\"2026-05-01\",\"days\":10}", ctx, mut db, mut auth, deep, wc)?
+            assert r_dadd.ok && r_dadd.json.contains("\"date\":\"2026-05-11\"")
+            let r_ddiff = execute_tool("calc", "{\"op\":\"date\",\"from_date\":\"2026-05-01\",\"to_date\":\"2026-05-15\"}", ctx, mut db, mut auth, deep, wc)?
+            assert r_ddiff.ok && r_ddiff.json.contains("\"days\":14")
+            let r_tz = execute_tool("calc", "{\"op\":\"date\",\"time\":\"09:00\",\"from\":\"perth\",\"to\":\"sydney\"}", ctx, mut db, mut auth, deep, wc)?
+            assert r_tz.ok && r_tz.json.contains("\"result_time\":\"12:00\"")
+            let r_pick = execute_tool("calc", "{\"op\":\"random\",\"kind\":\"pick\",\"items\":[\"pizza\",\"tacos\",\"ramen\"]}", ctx, mut db, mut auth, deep, wc)?
+            assert r_pick.ok && (r_pick.json.contains("pizza") || r_pick.json.contains("tacos") || r_pick.json.contains("ramen"))
+
+            // 2. calendar patch (add + bulk_add + update + delete) and state read
+            let r_cadd = execute_tool(
+                "patch",
+                "{\"calendar\":{\"op\":\"add\",\"title\":\"Dentist\",\"start_date\":\"2026-05-02\",\"start_time\":\"14:30\",\"who\":\"Max\"}}",
+                ctx, mut db, mut auth, deep, wc,
+            )?
+            assert r_cadd.ok && r_cadd.json.contains("Dentist")
+            let r_cbulk = execute_tool(
+                "patch",
+                "{\"calendar\":{\"op\":\"bulk_add\",\"events\":[{\"title\":\"Soccer\",\"start_date\":\"2026-05-02\",\"start_time\":\"09:00\",\"recur\":\"weekly\"}]}}",
+                ctx, mut db, mut auth, deep, wc,
+            )?
+            assert r_cbulk.ok && r_cbulk.json.contains("\"saved\":1")
+            let r_cst = execute_tool("state", "{\"include\":[\"calendar\",\"routines\"],\"calendar_days\":14}", ctx, mut db, mut auth, deep, wc)?
+            assert r_cst.ok && r_cst.json.contains("Dentist") && r_cst.json.contains("Soccer")
+
+            // 3. lark_run: batch, save, list, run, delete, and nested-run rejection
+            let r_batch = execute_tool(
+                "run",
+                "{\"op\":\"batch\",\"steps\":[{\"tool\":\"calc\",\"args\":{\"op\":\"expr\",\"expr\":\"6*7\"}},{\"tool\":\"emit\",\"args\":{\"say\":\"Done\"}}]}",
+                ctx, mut db, mut auth, deep, wc,
+            )?
+            assert r_batch.ok && r_batch.json.contains("\"executed\":2") && r_batch.json.contains("42")
+            let r_save = execute_tool(
+                "run",
+                "{\"op\":\"save\",\"name\":\"bedtime\",\"description\":\"Wind down\",\"steps\":[{\"tool\":\"audio\",\"args\":{\"op\":\"ambient\",\"kind\":\"rain\",\"duration_s\":30}},{\"tool\":\"emit\",\"args\":{\"say\":\"Goodnight\"}}]}",
+                ctx, mut db, mut auth, deep, wc,
+            )?
+            assert r_save.ok && r_save.json.contains("\"bedtime\"")
+            let r_list = execute_tool("run", "{\"op\":\"list\"}", ctx, mut db, mut auth, deep, wc)?
+            assert r_list.ok && r_list.json.contains("bedtime")
+            let r_run = execute_tool("run", "{\"op\":\"run\",\"name\":\"bedtime\"}", ctx, mut db, mut auth, deep, wc)?
+            assert r_run.ok && r_run.json.contains("\"executed\":2")
+            let r_nested = try execute_tool(
+                "run",
+                "{\"op\":\"batch\",\"steps\":[{\"tool\":\"run\",\"args\":{\"op\":\"list\"}}]}",
+                ctx, mut db, mut auth, deep, wc,
+            )
+            assert r_nested is .Err(LlmError.ToolInput { .. })
+            let r_del = execute_tool("run", "{\"op\":\"delete\",\"name\":\"bedtime\"}", ctx, mut db, mut auth, deep, wc)?
+            assert r_del.ok && r_del.json.contains("\"deleted\":true")
+
+            // 4. interactive lark_display (choice, checklist, canvas)
+            let r_ch = execute_tool(
+                "display",
+                "{\"action\":\"choice\",\"title\":\"Dinner\",\"heading\":\"Pick one\",\"options\":[\"Pizza\",\"Pasta\",\"Tacos\"]}",
+                ctx, mut db, mut auth, deep, wc,
+            )?
+            assert r_ch.ok && r_ch.json.contains("choice")
+            let r_chk = execute_tool(
+                "display",
+                "{\"action\":\"checklist\",\"title\":\"Shop\",\"key\":\"groceries\"}",
+                ctx, mut db, mut auth, deep, wc,
+            )?
+            assert r_chk.ok && r_chk.json.contains("checklist")
+            let r_cv = execute_tool(
+                "display",
+                "{\"action\":\"canvas\",\"title\":\"Chart\",\"ops\":[\"bar 10 40 180 20 75 mint\",\"text 10 20 Goal 2 cream\"]}",
+                ctx, mut db, mut auth, deep, wc,
+            )?
+            assert r_cv.ok && r_cv.json.contains("canvas")
+        }
     }
 }
 

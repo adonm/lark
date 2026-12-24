@@ -38,7 +38,7 @@ priv fn is_form_urlencoded(raw: str) -> bool {
 priv fn prg_redirect(tab: str, tone: str, msg: str) -> HttpResponse {
     let safe_tab = if tab == "notes" || tab == "memories" {
         "notes"
-    } else if tab == "history" || tab == "settings" {
+    } else if tab == "calendar" || tab == "history" || tab == "settings" {
         tab
     } else {
         "status"
@@ -224,6 +224,72 @@ pub fn handle_remote_form_action(
             .Ok(_) => return prg_redirect(tab, "ok", "Timer cancelled."),
             .Err(e) => return prg_redirect(tab, "error", e.msg),
         }
+    }
+
+    if action == "calendar_add" {
+        let title = form_field(fields.view_of(), "title").trim()
+        let start_date = form_field(fields.view_of(), "start_date").trim()
+        if title.is_empty() || lark_db.parse_ymd(start_date).is_none() {
+            return prg_redirect("calendar", "error", "Enter a title and valid date (YYYY-MM-DD).")
+        }
+        let raw_time = form_field(fields.view_of(), "start_time").trim()
+        let start_time = if raw_time.is_empty() {
+            ""
+        } else {
+            match lark_db.normalize_hhmm(raw_time) {
+                .Some(t) => t,
+                .None => return prg_redirect("calendar", "error", "Enter time as HH:MM."),
+            }
+        }
+        let rec_raw = std.text.lower(form_field(fields.view_of(), "recur").trim())
+        let r#recur = if rec_raw == "daily" || rec_raw == "weekly" || rec_raw == "weekdays" || rec_raw == "weekends" || rec_raw == "monthly" || rec_raw == "yearly" {
+            rec_raw
+        } else {
+            ""
+        }
+        let who = form_field(fields.view_of(), "who").trim()
+        let location = form_field(fields.view_of(), "location").trim()
+        match (try router.upsert_calendar_event(lark_db.CalendarEvent {
+            title,
+            start_date,
+            start_time,
+            r#recur,
+            who,
+            location,
+            source: "remote",
+        })) {
+            .Ok(_) => return prg_redirect("calendar", "ok", "Event added."),
+            .Err(e) => return prg_redirect("calendar", "error", map_db_error(e).message),
+        }
+    }
+
+    if action == "calendar_delete" {
+        let cid = form_field(fields.view_of(), "event_id").trim()
+        if cid.is_empty() { return prg_redirect("calendar", "error", "Missing event ID.") }
+        match (try router.delete_calendar_event(cid)) {
+            .Ok(_) => return prg_redirect("calendar", "ok", "Event deleted."),
+            .Err(e) => return prg_redirect("calendar", "error", map_db_error(e).message),
+        }
+    }
+
+    if action == "calendar_bulk_paste" {
+        let raw_text = form_field(fields.view_of(), "text").trim()
+        if raw_text.is_empty() {
+            return prg_redirect("calendar", "error", "Paste at least one calendar line.")
+        }
+        let today = router.today_ymd()
+        let parsed = lark_db.parse_calendar_lines(raw_text, today)
+        if parsed.is_empty() {
+            return prg_redirect("calendar", "error", "No dated events found in pasted lines.")
+        }
+        let saved: u64 = 0u64
+        for ev in parsed {
+            if (try router.upsert_calendar_event(ev)).is_ok() {
+                saved += 1u64
+            }
+        }
+        let plural = if saved == 1u64 { "event" } else { "events" }
+        return prg_redirect("calendar", "ok", "Imported ${saved} ${plural}.")
     }
 
     if action == "memory_save" {

@@ -637,6 +637,13 @@ priv fn run_edge_event_pump(
                             y,
                         })
                         enqueue_fast_work(turn_sink, work)
+                        if action == "choice-pick" && !arg.trim().is_empty() {
+                            let _ = turn_sink.try_send(.Commit {
+                                terminal_id: terminal_id.clone(),
+                                transcript: arg.trim(),
+                                follow_up: false,
+                            })
+                        }
                     }
                     .Input { terminal_id, kind, id, value } => {
                         log_daemon("input: ${terminal_id} kind=${kind} id=${id} value=${value}")

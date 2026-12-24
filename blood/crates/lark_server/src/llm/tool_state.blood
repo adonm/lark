@@ -3,11 +3,11 @@ namespace lark_llm
 
 // ---- Tool 1: state (read-only) ----------------------------------------------
 
-priv const STATE_KEYS: [str; 8] = [
+priv const STATE_KEYS: [str; 9] = [
     "station_id", "include", "messages_limit", "messages_cursor",
-    "channel", "sender", "memory_query", "memory_scope",
+    "channel", "sender", "memory_query", "memory_scope", "calendar_days",
 ]
-priv const STATE_INCLUDES: [str; 7] = ["station", "stations", "household", "terminals", "messages", "memory", "timers"]
+priv const STATE_INCLUDES: [str; 9] = ["station", "stations", "household", "terminals", "messages", "memory", "timers", "calendar", "routines"]
 priv const STATE_MEM_SCOPES: [str; 3] = ["all", "shared", "station"]
 priv const CURSOR_KEYS: [str; 2] = ["before_ts", "before_id"]
 
@@ -40,8 +40,8 @@ priv fn run_state_tool(
             fail LlmError.ToolInput { msg: "state.include must be an array" }
         }
         let n = inc_v.len()
-        if n > 7u64 {
-            fail LlmError.ToolInput { msg: "state.include must contain at most 7 entries" }
+        if n > 9u64 {
+            fail LlmError.ToolInput { msg: "state.include must contain at most 9 entries" }
         }
         for i in 0u64..n {
             if inc_v.at_view(i) is .Some(item) {
@@ -225,6 +225,30 @@ priv fn run_state_tool(
                 w.end_array()
             }
         }
+    }
+
+    if include.contains("calendar") {
+        let cal_days = opt_int_field(obj, "calendar_days", "state", true, 1i64, true, 60i64)? ?? 14i64
+        let tz_s = (ctx.tz_offset_secs ?? (8i32 * 3600i32)).to_i64()
+        let today = lark_db.local_ymd_from_ms(now_ms, tz_s)
+        let occs = match (try db.upcoming_calendar_occurrences(today, cal_days)) {
+            .Ok(v) => v,
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        }
+        w.key("calendar")
+        w.begin_object()
+        w.field_str("today", today)
+        w.field_i64("days", cal_days)
+        w.field("upcoming", occs)
+        w.end_object()
+    }
+
+    if include.contains("routines") {
+        let rows = match (try db.list_routines()) {
+            .Ok(v) => v,
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        }
+        w.field("routines", rows)
     }
 
     w.end_object()

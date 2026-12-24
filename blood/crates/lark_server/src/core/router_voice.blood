@@ -940,6 +940,14 @@ pub fn Router.on_commit(
                 _ => .None,
             }
         }
+        if fast is .Some(.RunRoutine { name }) {
+            let exists = Shared.with_mutex(r.state) { mut st =>
+                ((try st.db.get_routine(name)).ok() ?? .None).is_some()
+            }
+            if !exists {
+                fast = .None
+            }
+        }
         if fast is .Some(cmd) {
             let fp_t0 = std.perf.now_ns()
             r.metrics.turns_total.inc()
@@ -1019,6 +1027,15 @@ pub fn Router.on_commit(
                     apply_ui_effects(r, wake_effects)
                     return .Some("Awake.")
                 }
+                .RunRoutine { name } => {
+                    let ran_opt = r.run_saved_routine(station.id, name, now_ms)
+                    let msg = match ran_opt {
+                        .Some(n) => "Ran ${name} (${n} steps)."
+                        .None => "Routine ${name} failed."
+                    }
+                    confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "ROUTINE", heading: "▶ ${std.text.upper(name)}", body: msg.clone(), duration_s: 4.0 }, now_ms)
+                    return .Some(msg)
+                }
                 _ => {
                     let reply_text = match cmd {
                         .Time => format_spoken_time(now_ms, tz_off, tz_name),
@@ -1027,6 +1044,29 @@ pub fn Router.on_commit(
                             .Some(wx) => wx.to_spoken(),
                             .None => "Weather is updating.",
                         },
+                        .Calendar { days_offset } => {
+                            let tz_s = resolved_tz_offset_secs(now_ms, tz_off, tz_name)
+                            let target_ms = now_ms + days_offset * 86_400_000i64
+                            let target_ymd = lark_db.local_ymd_from_ms(target_ms, tz_s)
+                            let day_lbl = if days_offset == 0i64 { "today" } else { "tomorrow" }
+                            let occs = Shared.with_mutex(r.state) { mut st =>
+                                (try st.db.upcoming_calendar_occurrences(target_ymd, 1i64)).ok() ?? []
+                            }
+                            if occs.is_empty() {
+                                "Nothing on the calendar ${day_lbl}."
+                            } else {
+                                let parts: Vec<str> = []
+                                let lim = if occs.len() > 4u64 { 4u64 } else { occs.len() }
+                                for oi in 0u64..lim {
+                                    let oc = occs[oi]
+                                    let t_str = if oc.start_time.is_empty() { "" } else { " at ${oc.start_time}" }
+                                    let w_str = if oc.who.is_empty() { "" } else { " (${oc.who})" }
+                                    parts.push("${oc.title}${w_str}${t_str}")
+                                }
+                                let extra = if occs.len() > lim { " Plus ${occs.len() - lim} more." } else { "" }
+                                "${if days_offset == 0i64 { "Today" } else { "Tomorrow" }}: ${std.text.join(parts, ", ")}.${extra}"
+                            }
+                        }
                         .Timers => {
                             let timers = Shared.with_mutex(r.state) { mut st =>
                                 sorted_active_timer_list(mut st.db, .None)

@@ -357,3 +357,87 @@ test "http: /api/metrics JSON + Prometheus export, /api/auth, and 401/415/404 co
         assert res.1?
     }
 }
+
+test "http: /remote Calendar tab, bulk wall-calendar parse, duplicate detection, import, and delete" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()) } {
+        let tmp = std.test.TempDir.with_prefix("lark-http-cal")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let (router, tok) = build_test_router(tmp.path())?
+        let cfg = HttpConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            admin_token: "admin-secret",
+            data_dir: tmp.path().clone(),
+        }
+        let srv = HttpServer.start(cfg, move router)?
+        let port = srv.bound_port()
+        let handle = srv.handle()
+        defer HttpHandle.release(move handle)
+        let slot = srv.into_slot()
+        defer release_slot(move slot)
+
+        let res = scope {
+            let t_srv = fork { serve_slot(slot.share()) }
+            let ok_ready = handle.wait_ready(5_000_000_000u64)
+            let base = "http://127.0.0.1:${port}"
+            let hdr_get = [("X-Lark-Remote-Token", tok.clone())]
+            let hdr_post = [("X-Lark-Remote-Token", tok.clone()), ("Content-Type", "application/json")]
+            let check_res: Result<bool, HttpError> = try {
+                // 1. Calendar SSR page
+                let page_r = do_http(.Get, "${base}/remote?tab=calendar", hdr_get, .None)?
+                let page_html = std.text.from_utf8_lossy(page_r.body.view_of())
+
+                // 2. Bulk paste quick parse (not duplicate yet)
+                let parse_body = "{\"text\":\"2026-05-03 09:00 Soccer (weekly)\\n2026-05-04 14:30 Dentist\",\"use_llm\":false}"
+                let p1 = do_http(.Post, "${base}/remote/api/calendar/parse", hdr_post, .Some(parse_body.clone()))?
+                let p1_txt = std.text.from_utf8_lossy(p1.body.view_of())
+
+                // 3. Import parsed events
+                let imp_body = "{\"events\":[{\"title\":\"Soccer\",\"start_date\":\"2026-05-03\",\"start_time\":\"09:00\",\"recur\":\"weekly\"},{\"title\":\"Dentist\",\"start_date\":\"2026-05-04\",\"start_time\":\"14:30\"}]}"
+                let imp = do_http(.Post, "${base}/remote/api/calendar/import", hdr_post, .Some(imp_body))?
+                let imp_txt = std.text.from_utf8_lossy(imp.body.view_of())
+
+                // 4. Re-parse flags duplicates
+                let p2 = do_http(.Post, "${base}/remote/api/calendar/parse", hdr_post, .Some(parse_body))?
+                let p2_txt = std.text.from_utf8_lossy(p2.body.view_of())
+
+                // 5. List + Delete first event
+                let list_r = do_http(.Get, "${base}/remote/api/calendar", hdr_get, .None)?
+                let list_txt = std.text.from_utf8_lossy(list_r.body.view_of())
+                let list_json = match (try std.json.Value.parse(list_txt)) {
+                    .Ok(v) => v,
+                    .Err(_) => fail http_error(500u16, "bad list json"),
+                }
+                let first_id = match list_json.get_view("events") {
+                    .Some(arr) => match arr.at_view(0u64) {
+                        .Some(ev) => match ev.get_view("id") { .Some(idv) => idv.as_str() ?? "", .None => "" },
+                        .None => "",
+                    },
+                    .None => "",
+                }
+                let del_r = do_http(.Delete, "${base}/remote/api/calendar/${first_id}", hdr_get, .None)?
+
+                page_r.status == 200u16
+                    && page_html.contains("Bulk Paste Wall Calendar")
+                    && page_html.contains("cal-preview-table")
+                    && p1.status == 200u16
+                    && p1_txt.contains("\"duplicate\":false")
+                    && p1_txt.contains("Soccer")
+                    && imp.status == 200u16
+                    && imp_txt.contains("\"saved\":2")
+                    && p2.status == 200u16
+                    && p2_txt.contains("\"duplicate\":true")
+                    && list_r.status == 200u16
+                    && list_txt.contains("Dentist")
+                    && !first_id.is_empty()
+                    && del_r.status == 200u16
+            }
+            handle.shutdown()
+            std.tasks.Task.join_ok(move t_srv)
+            (ok_ready, check_res)
+        }
+        assert res.0
+        assert res.1?
+    }
+}

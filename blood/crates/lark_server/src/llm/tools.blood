@@ -35,6 +35,30 @@ pub struct DisplayCard {
     pub progress: Option<i64> = .None,
 }
 
+/// Interactive choice prompt payload for `display` (`action: "choice"`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct DisplayChoice {
+    pub title: str,
+    pub prompt: str,
+    pub options: Vec<str>,
+}
+
+/// Tappable memory-backed checklist payload for `display` (`action: "checklist"`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct DisplayChecklist {
+    pub title: str,
+    pub memory_key: str,
+    pub scope: str = "shared",
+}
+
+/// Declarative vector draw canvas payload for `display` (`action: "canvas"`).
+/// `ops_text` holds newline-separated compact draw ops (`rect`, `circle`, `line`, `text`, `bar`, `spark`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct DisplayCanvas {
+    pub title: str,
+    pub ops_text: str,
+}
+
 /// Status LED command payload for `led`.
 @derive(std.Eq, std.Show, std.Json)
 pub struct LedCommand {
@@ -86,6 +110,9 @@ pub service ToolHost default ToolHost.Unwired {
     fn audio_ambient(station_id: str, kind: str, duration_s: i64, sleep_dim: bool) -> str fails { LlmError };
     fn audio_stop(station_id: str) -> str fails { LlmError };
     fn display_card(station_id: str, card: DisplayCard, duration_s: f64) -> str fails { LlmError };
+    fn display_choice(station_id: str, choice: DisplayChoice, duration_s: f64) -> str fails { LlmError };
+    fn display_checklist(station_id: str, list: DisplayChecklist, duration_s: f64) -> str fails { LlmError };
+    fn display_canvas(station_id: str, canvas: DisplayCanvas, duration_s: f64) -> str fails { LlmError };
     fn display_brightness(station_id: str, level: i64) -> str fails { LlmError };
     fn display_clear(station_id: str) -> str fails { LlmError };
     fn led_set(station_id: str, cmd: LedCommand, duration_s: Option<f64>) -> str fails { LlmError };
@@ -120,6 +147,15 @@ pub layer ToolHost.Unwired: ToolHost {
         fail LlmError.ToolInput { msg: "audio is unavailable" }
     }
     fn display_card(_station_id: str, _card: DisplayCard, _duration_s: f64) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "display is unavailable" }
+    }
+    fn display_choice(_station_id: str, _choice: DisplayChoice, _duration_s: f64) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "display is unavailable" }
+    }
+    fn display_checklist(_station_id: str, _list: DisplayChecklist, _duration_s: f64) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "display is unavailable" }
+    }
+    fn display_canvas(_station_id: str, _canvas: DisplayCanvas, _duration_s: f64) -> str fails { LlmError } {
         fail LlmError.ToolInput { msg: "display is unavailable" }
     }
     fn display_brightness(_station_id: str, _level: i64) -> str fails { LlmError } {
@@ -717,8 +753,11 @@ priv fn run_audio_tool(
 
 // ---- Tool 6: display (mutating) ---------------------------------------------
 
-priv const DISPLAY_ACTIONS: [str; 3] = ["card", "brightness", "clear"]
+priv const DISPLAY_ACTIONS: [str; 6] = ["card", "choice", "checklist", "canvas", "brightness", "clear"]
 priv const DISPLAY_CARD_KEYS: [str; 7] = ["action", "heading", "title", "body", "accent", "progress", "duration_s"]
+priv const DISPLAY_CHOICE_KEYS: [str; 5] = ["action", "title", "heading", "options", "duration_s"]
+priv const DISPLAY_CHECKLIST_KEYS: [str; 5] = ["action", "title", "key", "scope", "duration_s"]
+priv const DISPLAY_CANVAS_KEYS: [str; 4] = ["action", "title", "ops", "duration_s"]
 priv const DISPLAY_BRIGHT_KEYS: [str; 2] = ["action", "level"]
 priv const DISPLAY_CLEAR_KEYS: [str; 1] = ["action"]
 priv const CUSTOM_ACCENTS: [str; 5] = ["mint", "peach", "sky", "warn", "danger"]
@@ -734,6 +773,12 @@ priv fn run_display_tool(
     check_one_of(action, DISPLAY_ACTIONS, "display.action")?
     if action == "card" {
         check_only_keys(obj, DISPLAY_CARD_KEYS, "display")?
+    } else if action == "choice" {
+        check_only_keys(obj, DISPLAY_CHOICE_KEYS, "display")?
+    } else if action == "checklist" {
+        check_only_keys(obj, DISPLAY_CHECKLIST_KEYS, "display")?
+    } else if action == "canvas" {
+        check_only_keys(obj, DISPLAY_CANVAS_KEYS, "display")?
     } else if action == "brightness" {
         check_only_keys(obj, DISPLAY_BRIGHT_KEYS, "display")?
     } else {
@@ -760,6 +805,48 @@ priv fn run_display_tool(
         let progress = opt_int_field(obj, "progress", "display", true, 0i64, true, 100i64)?
         let dur = opt_num_field(obj, "duration_s", "display", true, 0.0, true, 300.0)? ?? 30.0
         let out = ToolHost.display_card(station_id, DisplayCard { heading, title, body, accent, progress }, dur)?
+        return ToolResult { ok: true, json: out }
+    }
+
+    if action == "choice" {
+        let title = opt_str_field(obj, "title", "display", 0u64, 60u64)? ?? "CHOOSE"
+        let prompt = opt_str_field(obj, "heading", "display", 0u64, 120u64)? ?? ""
+        let .Some(ov) = obj.get_view("options") else {
+            fail LlmError.ToolInput { msg: "display.options array (2..4 choices) is required" }
+        }
+        let options = parse_str_or_list(ov, "display.options")?
+        if options.len() < 2u64 || options.len() > 4u64 {
+            fail LlmError.ToolInput { msg: "display.options must have 2..4 choices" }
+        }
+        let dur = opt_num_field(obj, "duration_s", "display", true, 0.0, true, 300.0)? ?? 45.0
+        let out = ToolHost.display_choice(station_id, DisplayChoice { title, prompt, options }, dur)?
+        return ToolResult { ok: true, json: out }
+    }
+
+    if action == "checklist" {
+        let .Some(key) = opt_str_field(obj, "key", "display", 1u64, 128u64)? else {
+            fail LlmError.ToolInput { msg: "display.key (memory list key) is required for checklist" }
+        }
+        let title = opt_str_field(obj, "title", "display", 0u64, 60u64)? ?? key.clone()
+        let raw_scope = opt_str_field(obj, "scope", "display", 0u64, 64u64)?
+        let scope = resolve_memory_scope(raw_scope, station_id)?
+        let dur = opt_num_field(obj, "duration_s", "display", true, 0.0, true, 300.0)? ?? 90.0
+        let out = ToolHost.display_checklist(station_id, DisplayChecklist { title, memory_key: key, scope }, dur)?
+        return ToolResult { ok: true, json: out }
+    }
+
+    if action == "canvas" {
+        let title = opt_str_field(obj, "title", "display", 0u64, 60u64)? ?? ""
+        let .Some(ops_v) = obj.get_view("ops") else {
+            fail LlmError.ToolInput { msg: "display.ops array is required for canvas" }
+        }
+        let ops_list = parse_str_or_list(ops_v, "display.ops")?
+        if ops_list.is_empty() || ops_list.len() > 24u64 {
+            fail LlmError.ToolInput { msg: "display.ops must contain 1..24 draw commands" }
+        }
+        let ops_text = std.text.join(ops_list, "\n")
+        let dur = opt_num_field(obj, "duration_s", "display", true, 0.0, true, 300.0)? ?? 45.0
+        let out = ToolHost.display_canvas(station_id, DisplayCanvas { title, ops_text }, dur)?
         return ToolResult { ok: true, json: out }
     }
 
@@ -816,9 +903,7 @@ pub fn canonical_tool_name(name: str) -> str {
     low
 }
 
-/// Executes one of the 7 native Lark tools (`state`, `patch`, `web`, `emit`,
-/// `audio`, `display`, `led`, accepting both short and `lark_*` prefixed names).
-pub fn execute_tool(
+priv fn execute_tool_inner(
     name: str,
     args_json: str,
     ctx: ToolContext,
@@ -826,8 +911,9 @@ pub fn execute_tool(
     mut auth: AuthStore,
     deep_model: ModelRef,
     web_cache: WebCache,
-    wiki_base: str = WIKIPEDIA_BASE_URL,
-    exa_url: str = EXA_MCP_URL,
+    wiki_base: str,
+    exa_url: str,
+    allow_run: bool,
 ) -> ToolResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
     let canon = canonical_tool_name(name)
     if canon == "state" {
@@ -851,5 +937,30 @@ pub fn execute_tool(
     if canon == "led" {
         return run_led_tool(args_json, ctx)?
     }
+    if canon == "calc" {
+        return run_calc_tool(args_json, ctx)?
+    }
+    if canon == "run" {
+        if !allow_run {
+            fail LlmError.ToolInput { msg: "nested lark_run is not allowed" }
+        }
+        return run_routine_tool(args_json, ctx, mut db, mut auth, deep_model, web_cache, wiki_base, exa_url)?
+    }
     fail LlmError.ToolInput { msg: "unknown tool \"${name}\"" }
+}
+
+/// Executes one of the 9 native Lark tools (`state`, `patch`, `web`, `emit`,
+/// `audio`, `display`, `led`, `calc`, `run`, accepting both short and `lark_*` prefixed names).
+pub fn execute_tool(
+    name: str,
+    args_json: str,
+    ctx: ToolContext,
+    mut db: lark_db.LarkDb,
+    mut auth: AuthStore,
+    deep_model: ModelRef,
+    web_cache: WebCache,
+    wiki_base: str = WIKIPEDIA_BASE_URL,
+    exa_url: str = EXA_MCP_URL,
+) -> ToolResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
+    execute_tool_inner(name, args_json, ctx, mut db, mut auth, deep_model, web_cache, wiki_base, exa_url, true)?
 }

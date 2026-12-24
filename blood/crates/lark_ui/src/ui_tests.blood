@@ -166,3 +166,39 @@ test "lark_ui: 60 FPS anim tick allocates 0 heap bytes and smart clock redraw sc
     )
     assert d.y0 == HOME_TICKER_Y.to_u16() && d.y1 == (HOME_VU_Y + HOME_VU_H).to_u16()
 }
+
+test "lark_ui: choice, checklist, and canvas screens render and hit-test cleanly" {
+    let fb: Vec<u16> = Vec.filled(SCREEN_PIXELS, 0u16)
+    let vu: Vec<u8> = Vec.filled(12u64, 0u8)
+
+    let choice = UiState {
+        screen: "choice",
+        title: "TIMER",
+        heading: "How long?",
+        items: [
+            UiItem { id: "c0", label: "10 min", action: "choice-pick", arg: "10 min", tag: "A" },
+            UiItem { id: "c1", label: "15 min", action: "choice-pick", arg: "15 min", tag: "B" },
+        ],
+    }
+    let _ = render_ui(choice.clone(), RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+    assert hit_test_ui(choice, 0u64, true, 180u16, 110u16) is .Some((_, hc)) && hc.action == "choice-pick" && hc.arg == "10 min"
+
+    let chk = UiState {
+        screen: "checklist",
+        title: "SHOPPING",
+        items: [
+            UiItem { id: "0", label: "Milk", action: "checklist-toggle", arg: "shared|shopping|0", tag: "" },
+            UiItem { id: "1", label: "Eggs", action: "checklist-toggle", arg: "shared|shopping|1", tag: "x" },
+        ],
+    }
+    let _ = render_ui(chk.clone(), RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+    assert hit_test_ui(chk, 0u64, true, 180u16, 140u16) is .Some((_, hk)) && hk.action == "checklist-toggle" && hk.arg == "shared|shopping|1"
+
+    let canvas = UiState {
+        screen: "canvas",
+        title: "SCORE",
+        body: "rect 60 80 240 160 surface\nbar 70 100 220 20 75 mint\nspark 70 140 220 70 orange 10,35,60,90,45\nline 60 220 300 220 sky\ntext 70 226 2 ink LYRA 3 : 2",
+    }
+    let _ = render_ui(canvas.clone(), RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+    assert hit_test_ui(canvas, 0u64, true, 180u16, 286u16) is .Some((_, hcv)) && hcv.action == "menu-back"
+}

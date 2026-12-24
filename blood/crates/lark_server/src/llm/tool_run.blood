@@ -1,0 +1,226 @@
+/// Declarative multi-step batch executor & saved household routines (`lark_run`).
+/// Lets the LLM chain multiple Lark tools in a single turn or save/run named routines in `lark.db`.
+namespace lark_llm
+
+priv const RUN_KEYS: [str; 4] = ["op", "name", "description", "steps"]
+priv const RUN_OPS: [str; 5] = ["batch", "run", "save", "list", "delete"]
+priv const RUN_STEP_KEYS: [str; 3] = ["tool", "args", "station_id"]
+priv const MAX_RUN_STEPS: u64 = 8u64
+
+priv struct ParsedRunStep {
+    tool: str,
+    args_json: str,
+    station_id: Option<str>,
+}
+
+priv fn parse_run_steps_array(raw_json: str) -> Vec<ParsedRunStep> fails { LlmError } {
+    let val = match (try std.json.decode<std.json.Value>(raw_json)) {
+        .Ok(v) => v,
+        .Err(_) => fail LlmError.ToolInput { msg: "run.steps must be a valid JSON array" },
+    }
+    if !val.is_array() {
+        fail LlmError.ToolInput { msg: "run.steps must be an array" }
+    }
+    let n = val.len()
+    if n == 0u64 || n > MAX_RUN_STEPS {
+        fail LlmError.ToolInput { msg: "run.steps must contain 1..${MAX_RUN_STEPS} steps" }
+    }
+    let out: Vec<ParsedRunStep> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let .Some(item) = val.at_view(i) else { continue }
+        let sobj = expect_json_object(item.encode(), "run.steps[${i}]")?
+        check_only_keys(sobj, RUN_STEP_KEYS, "run.steps[${i}]")?
+        let .Some(raw_tool) = opt_str_field(sobj, "tool", "run.steps[${i}]", 1u64, 48u64)? else {
+            fail LlmError.ToolInput { msg: "run.steps[${i}].tool is required" }
+        }
+        let canon = canonical_tool_name(raw_tool)
+        if canon == "run" {
+            fail LlmError.ToolInput { msg: "nested lark_run inside steps is not allowed" }
+        }
+        let args_json = match sobj.get_view("args") {
+            .Some(av) => av.encode(),
+            .None => "{}",
+        }
+        let step_sid = opt_str_field(sobj, "station_id", "run.steps[${i}]", 1u64, 64u64)?
+        out.push(ParsedRunStep { tool: canon, args_json, station_id: step_sid })
+    }
+    out
+}
+
+/// Executes a parsed JSON array of routine steps sequentially against native Lark tools.
+pub fn execute_routine_steps_json(
+    steps_json: str,
+    ctx: ToolContext,
+    mut db: lark_db.LarkDb,
+    mut auth: AuthStore,
+    deep_model: ModelRef,
+    web_cache: WebCache,
+    wiki_base: str = WIKIPEDIA_BASE_URL,
+    exa_url: str = EXA_MCP_URL,
+) -> (u64, str) needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
+    let steps = parse_run_steps_array(steps_json)?
+    let w = std.json.Writer.new()
+    w.begin_array()
+    let ran: u64 = 0u64
+    for i in 0u64..steps.len() {
+        let st = steps[i]
+        let res = match st.station_id {
+            .Some(sid) => {
+                let step_ctx = ToolContext {
+                    session_id: ctx.session_id.clone(),
+                    station_id: .Some(sid.clone()),
+                    now_ms: ctx.now_ms,
+                    tz_offset_secs: ctx.tz_offset_secs,
+                    tz_name: ctx.tz_name.clone(),
+                }
+                execute_tool_inner(
+                    st.tool,
+                    st.args_json,
+                    step_ctx,
+                    mut db,
+                    mut auth,
+                    deep_model,
+                    web_cache,
+                    wiki_base,
+                    exa_url,
+                    false,
+                )?
+            }
+            .None => execute_tool_inner(
+                st.tool,
+                st.args_json,
+                ctx,
+                mut db,
+                mut auth,
+                deep_model,
+                web_cache,
+                wiki_base,
+                exa_url,
+                false,
+            )?,
+        }
+        w.begin_object()
+        w.field_str("tool", st.tool)
+        w.field_bool("ok", res.ok)
+        write_raw_field(mut w, "result", res.json)
+        w.end_object()
+        ran += 1u64
+    }
+    w.end_array()
+    (ran, w.finish())
+}
+
+priv fn run_routine_tool(
+    args_json: str,
+    ctx: ToolContext,
+    mut db: lark_db.LarkDb,
+    mut auth: AuthStore,
+    deep_model: ModelRef,
+    web_cache: WebCache,
+    wiki_base: str,
+    exa_url: str,
+) -> ToolResult needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock } fails { LlmError } {
+    let obj = expect_json_object(args_json, "run")?
+    check_only_keys(obj, RUN_KEYS, "run")?
+    let op = match opt_str_field(obj, "op", "run", 1u64, 16u64)? {
+        .Some(v) => v,
+        .None => if obj.get_view("steps").is_some() { "batch" } else { "run" },
+    }
+    check_one_of(op, RUN_OPS, "run.op")?
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("op", op)
+
+    if op == "list" {
+        let rows = match (try db.list_routines()) {
+            .Ok(r) => r,
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        }
+        w.field("routines", rows)
+        w.end_object()
+        return ToolResult { ok: true, json: w.finish() }
+    }
+
+    if op == "delete" {
+        let .Some(name) = opt_str_field(obj, "name", "run", 1u64, 64u64)? else {
+            fail LlmError.ToolInput { msg: "run.name is required for op=\"delete\"" }
+        }
+        let deleted = match (try db.delete_routine(name)) {
+            .Ok(b) => b,
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        }
+        w.field_str("name", std.text.lower(name.trim()))
+        w.field_bool("deleted", deleted)
+        w.end_object()
+        return ToolResult { ok: true, json: w.finish() }
+    }
+
+    if op == "save" {
+        let .Some(name) = opt_str_field(obj, "name", "run", 1u64, 64u64)? else {
+            fail LlmError.ToolInput { msg: "run.name is required for op=\"save\"" }
+        }
+        let .Some(sv) = obj.get_view("steps") else {
+            fail LlmError.ToolInput { msg: "run.steps is required for op=\"save\"" }
+        }
+        let steps_json = sv.encode()
+        let _ = parse_run_steps_array(steps_json)?
+        let desc = opt_str_field(obj, "description", "run", 0u64, 200u64)? ?? ""
+        let now_ms = current_now_ms(ctx)
+        let saved = match (try db.upsert_routine(name, desc, steps_json, now_ms)) {
+            .Ok(r) => r,
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        }
+        ToolHost.on_memory_change()
+        w.field("routine", saved)
+        w.end_object()
+        return ToolResult { ok: true, json: w.finish() }
+    }
+
+    if op == "run" {
+        let .Some(name) = opt_str_field(obj, "name", "run", 1u64, 64u64)? else {
+            fail LlmError.ToolInput { msg: "run.name is required for op=\"run\"" }
+        }
+        let row_opt = match (try db.get_routine(name)) {
+            .Ok(r) => r,
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        }
+        let .Some(row) = row_opt else {
+            fail LlmError.ToolInput { msg: "routine \"${name}\" not found" }
+        }
+        let (ran, results_json) = execute_routine_steps_json(
+            row.steps_json,
+            ctx,
+            mut db,
+            mut auth,
+            deep_model,
+            web_cache,
+            wiki_base,
+            exa_url,
+        )?
+        w.field_str("name", row.name)
+        w.field_u64("executed", ran)
+        write_raw_field(mut w, "results", results_json)
+        w.end_object()
+        return ToolResult { ok: true, json: w.finish() }
+    }
+
+    // op == "batch"
+    let .Some(sv) = obj.get_view("steps") else {
+        fail LlmError.ToolInput { msg: "run.steps is required for op=\"batch\"" }
+    }
+    let (ran, results_json) = execute_routine_steps_json(
+        sv.encode(),
+        ctx,
+        mut db,
+        mut auth,
+        deep_model,
+        web_cache,
+        wiki_base,
+        exa_url,
+    )?
+    w.field_u64("executed", ran)
+    write_raw_field(mut w, "results", results_json)
+    w.end_object()
+    ToolResult { ok: true, json: w.finish() }
+}

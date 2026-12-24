@@ -1524,3 +1524,54 @@ test "voice: streamed multi-sentence on_commit tracks speaking_gen, updates full
         }
     }
 }
+
+test "fast-path parses calendar & routine voice commands and touch checklist toggles memory" {
+    provide { std.sys.Host } {
+        // Fast-path calendar & routine parsing
+        assert match_fast_path("What's on today?") == .Some(FastPathCommand.Calendar { days_offset: 0i64 })
+        assert match_fast_path("So what's on tomorrow?") == .Some(FastPathCommand.Calendar { days_offset: 1i64 })
+        assert match_fast_path("Run bedtime") == .Some(FastPathCommand.RunRoutine { name: "bedtime" })
+        assert match_fast_path("Start morning routine") == .Some(FastPathCommand.RunRoutine { name: "morning" })
+        assert match_fast_path("Start a timer for 5 minutes") is .None
+
+        // Interactive checklist-toggle updates memory row and re-renders Checklist
+        let db = lark_db.LarkDb.open_memory()?
+        defer lark_db.LarkDb.close(move db)
+        let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?
+        let _ = db.put_memory(lark_db.MemoryPut {
+            scope: "shared",
+            key: "groceries",
+            value_json: "[\"Milk\",\"Eggs\"]",
+            updated_by: "test",
+            expected_version: .None,
+            updated_at: .Some(1_795_651_200_000i64),
+        })?
+
+        let info = make_test_terminal_info("vocat-chk", "esp-vocat", true)
+        let term = TerminalState {
+            id: info.id.clone(),
+            station_id: "kitchen",
+            capabilities: info.capabilities,
+            info,
+            mode: TerminalMode.Custom { title: "Groceries" },
+        }
+        let env = UiRenderEnv { now_ms: 1_795_651_205_000i64 }
+        let effects: Vec<UiEffect> = []
+        handle_pointer(mut db, mut term, "checklist-toggle", "shared|groceries|0", env, mut effects)
+        let updated = db.get_memory("shared", "groceries")?
+        assert updated is .Some(lark_db.MemoryRow { value_json: "[\"[x] Milk\",\"Eggs\"]", .. })
+        let saw_checklist = false
+        for ef in effects {
+            if ef is .Render { screen: .Checklist { .. }, .. } {
+                saw_checklist = true
+            }
+        }
+        assert saw_checklist
+
+        // choice-pick clears custom mode and emits tap chime
+        let eff2: Vec<UiEffect> = []
+        handle_pointer(mut db, mut term, "choice-pick", "Pizza", env, mut eff2)
+        assert term.mode is .Idle
+        assert !eff2.is_empty()
+    }
+}

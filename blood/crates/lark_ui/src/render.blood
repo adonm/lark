@@ -540,6 +540,122 @@ priv fn render_card_screen(
     draw_nav_row(mut fb, mut hits, pressed_idx, paint, 0u32, 1u32)
 }
 
+priv fn render_choice_screen(
+    state: UiState,
+    pressed_idx: i32,
+    paint: bool,
+    mut fb: [u16],
+    mut hits: Vec<HitBox>,
+) {
+    if paint {
+        fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), col_bg())
+        let title = if state.title.trim().is_empty() { "CHOOSE" } else { std.text.upper(state.title.trim()) }
+        draw_text_centered(mut fb, 52i32, 256i32, 38i32, title, 2u32, col_signal())
+        if !state.heading.trim().is_empty() {
+            draw_text_centered(mut fb, 48i32, 264i32, 66i32, state.heading.trim(), 1u32, col_muted())
+        }
+    }
+    let count = if state.items.len() > 4u64 { 4u64 } else { state.items.len() }
+    let base_y = if state.heading.trim().is_empty() { 76i32 } else { 88i32 }
+    let row_h = if count <= 2u64 { 66i32 } else if count == 3u64 { 50i32 } else { 40i32 }
+    let gap = 6i32
+    for i in 0u64..count {
+        let it = state.items[i]
+        let y = base_y + i.to_i32() * (row_h + gap)
+        let act = if it.action.is_empty() { "choice-pick" } else { it.action.clone() }
+        let arg = if it.arg.is_empty() { it.label.clone() } else { it.arg.clone() }
+        let idx = add_hit(mut hits, it.id, act, arg, 56i32, y, 248i32, row_h)
+        if paint {
+            let is_p = pressed_idx == idx
+            let bg = if is_p { col_signal() } else { col_surface() }
+            let border = if is_p { col_signal() } else { col_border() }
+            let fg = if is_p { col_black() } else { col_ink() }
+            let tag_fg = if is_p { col_black() } else { col_signal() }
+            fill_panel(mut fb, 56i32, y, 248i32, row_h, bg, border, 2i32)
+            let tag = if !it.tag.is_empty() { it.tag.clone() } else { "0${i + 1u64}" }
+            let ty = y + (row_h - 22i32) / 2i32
+            draw_text(mut fb, 68i32, ty, tag, 2u32, tag_fg)
+            draw_text_clipped(mut fb, 106i32, 296i32, 106i32, ty, it.label, 2u32, fg)
+        }
+    }
+    draw_nav_row(mut fb, mut hits, pressed_idx, paint, 0u32, 1u32)
+}
+
+priv fn render_checklist_screen(
+    state: UiState,
+    pressed_idx: i32,
+    paint: bool,
+    mut fb: [u16],
+    mut hits: Vec<HitBox>,
+) {
+    let per_page: u32 = 4u32
+    let count = state.items.len().to_u32()
+    let total_pages: u32 = if count == 0u32 { 1u32 } else { (count + per_page - 1u32) / per_page }
+    let page = if state.page >= total_pages { total_pages - 1u32 } else { state.page }
+
+    if paint {
+        fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), col_bg())
+        let title = if state.title.trim().is_empty() { "CHECKLIST" } else { std.text.upper(state.title.trim()) }
+        draw_text_centered(mut fb, 52i32, 256i32, 40i32, title, 2u32, col_mint())
+    }
+    if count == 0u32 {
+        if paint {
+            let emp = if state.empty_text.trim().is_empty() { "EMPTY LIST" } else { state.empty_text.trim() }
+            draw_text_centered(mut fb, 52i32, 256i32, 152i32, emp, 2u32, col_muted())
+        }
+    } else {
+        let start = page * per_page
+        for i in 0u32..per_page {
+            let item_i = start + i
+            if item_i >= count { break }
+            let it = state.items[item_i.to_u64()]
+            let y = 76i32 + i.to_i32() * 46i32
+            let act = if it.action.is_empty() { "checklist-toggle" } else { it.action.clone() }
+            let arg = if it.arg.is_empty() { it.id.clone() } else { it.arg.clone() }
+            let idx = add_hit(mut hits, it.id, act, arg, 56i32, y, 248i32, 40i32)
+            if paint {
+                let checked = it.tag == "x" || it.tag == "done"
+                let is_p = pressed_idx == idx
+                let bg = if is_p { col_signal() } else { col_surface() }
+                let border = if is_p { col_signal() } else if checked { col_mint() } else { col_border() }
+                let fg = if is_p { col_black() } else if checked { col_muted() } else { col_ink() }
+                fill_panel(mut fb, 56i32, y, 248i32, 40i32, bg, border, 2i32)
+                // Checkbox square on left
+                let bx = 66i32
+                let by = y + 10i32
+                if checked {
+                    fill_rect(mut fb, bx, by, 20i32, 20i32, if is_p { col_black() } else { col_mint() })
+                    draw_text(mut fb, bx + 6i32, by + 4i32, "x", 1u32, if is_p { col_signal() } else { col_black() })
+                } else {
+                    stroke_rect(mut fb, bx, by, 20i32, 20i32, 2i32, if is_p { col_black() } else { col_border() })
+                }
+                draw_text_clipped(mut fb, 96i32, 296i32, 96i32, y + 9i32, it.label, 2u32, fg)
+                if checked && !is_p {
+                    fill_rect(mut fb, 96i32, y + 20i32, 192i32, 2i32, col_muted())
+                }
+            }
+        }
+    }
+    draw_nav_row(mut fb, mut hits, pressed_idx, paint, page, total_pages)
+}
+
+priv fn render_canvas_screen(
+    state: UiState,
+    pressed_idx: i32,
+    paint: bool,
+    mut fb: [u16],
+    mut hits: Vec<HitBox>,
+) {
+    if paint {
+        fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), col_bg())
+        if !state.title.trim().is_empty() {
+            draw_text_centered(mut fb, 52i32, 256i32, 36i32, std.text.upper(state.title.trim()), 2u32, col_muted())
+        }
+        draw_canvas_ops(mut fb, state.body)
+    }
+    draw_nav_row(mut fb, mut hits, pressed_idx, paint, 0u32, 1u32)
+}
+
 priv fn render_pair_screen(
     state: UiState,
     pressed_idx: i32,
@@ -649,6 +765,12 @@ pub fn render_ui(
         render_stats_screen(state, pressed_idx, true, mut fb, mut hits)
     } else if state.screen == "card" && linked {
         render_card_screen(state, pressed_idx, true, mut fb, mut hits)
+    } else if state.screen == "choice" && linked {
+        render_choice_screen(state, pressed_idx, true, mut fb, mut hits)
+    } else if state.screen == "checklist" && linked {
+        render_checklist_screen(state, pressed_idx, true, mut fb, mut hits)
+    } else if state.screen == "canvas" && linked {
+        render_canvas_screen(state, pressed_idx, true, mut fb, mut hits)
     } else if state.screen == "pair" && linked {
         render_pair_screen(state, pressed_idx, true, mut fb, mut hits)
     } else {
@@ -760,6 +882,12 @@ pub fn hit_test_ui(state: UiState, elapsed_ms: u64, linked: bool, x: u16, y: u16
         render_stats_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
     } else if state.screen == "card" && linked {
         render_card_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
+    } else if state.screen == "choice" && linked {
+        render_choice_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
+    } else if state.screen == "checklist" && linked {
+        render_checklist_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
+    } else if state.screen == "canvas" && linked {
+        render_canvas_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
     } else if state.screen == "pair" && linked {
         render_pair_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
     } else {

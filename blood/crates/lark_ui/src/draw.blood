@@ -636,6 +636,146 @@ priv fn hex_val(b: u8) -> u8 {
     0u8
 }
 
+/// Draws a 1..2 px Bresenham line from `(x0, y0)` to `(x1, y1)` clipped to `[0..360)`.
+pub fn draw_line(mut fb: [u16], x0_in: i32, y0_in: i32, x1: i32, y1: i32, px: u16) {
+    if fb.len() < SCREEN_PIXELS { return }
+    let x0 = x0_in
+    let y0 = y0_in
+    let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+    let sx = if x0 < x1 { 1i32 } else { -1i32 }
+    let dy = if y1 >= y0 { 0i32 - (y1 - y0) } else { 0i32 - (y0 - y1) }
+    let sy = if y0 < y1 { 1i32 } else { -1i32 }
+    let err = dx + dy
+    for _step in 0i32..720i32 {
+        fill_rect(mut fb, x0, y0, 2i32, 2i32, px)
+        if x0 == x1 && y0 == y1 { break }
+        let e2 = 2i32 * err
+        if e2 >= dy {
+            err += dy
+            x0 += sx
+        }
+        if e2 <= dx {
+            err += dx
+            y0 += sy
+        }
+    }
+}
+
+priv fn parse_i32_or(tok: str, fallback: i32) -> i32 {
+    let opt: Option<i64> = try { std.num.parse_i64(tok.trim())? }
+    match opt {
+        .Some(v) => v.to_i32(),
+        .None => fallback,
+    }
+}
+
+priv fn named_canvas_col(name: str) -> u16 {
+    let low = std.text.lower(name.trim())
+    if low == "orange" || low == "signal" { return col_signal() }
+    if low == "mint" || low == "green" { return col_mint() }
+    if low == "sky" || low == "blue" { return col_sky() }
+    if low == "warn" || low == "amber" || low == "yellow" { return col_warn() }
+    if low == "danger" || low == "red" { return col_danger() }
+    if low == "muted" || low == "gray" || low == "grey" { return col_muted() }
+    if low == "surface" { return col_surface() }
+    if low == "border" { return col_border() }
+    if low == "black" || low == "bg" { return col_bg() }
+    col_ink()
+}
+
+/// Executes newline-separated declarative canvas draw commands inside `fb`:
+/// - `rect x y w h color [stroke]`
+/// - `circle cx cy r color`
+/// - `line x0 y0 x1 y1 color`
+/// - `text x y scale color content...`
+/// - `bar x y w h pct color`
+/// - `spark x y w h color v1,v2,v3,...`
+pub fn draw_canvas_ops(mut fb: [u16], ops_text: str) {
+    if fb.len() < SCREEN_PIXELS || ops_text.is_empty() { return }
+    for raw in ops_text.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let parts = std.text.split_whitespace(line)
+        if parts.len() < 4u64 { continue }
+        let op = std.text.lower(parts[0u64])
+        if op == "rect" && parts.len() >= 6u64 {
+            let x = parse_i32_or(parts[1u64], 0i32)
+            let y = parse_i32_or(parts[2u64], 0i32)
+            let w = parse_i32_or(parts[3u64], 0i32)
+            let h = parse_i32_or(parts[4u64], 0i32)
+            let col = named_canvas_col(parts[5u64])
+            if parts.len() >= 7u64 && std.text.lower(parts[6u64]) == "stroke" {
+                stroke_rect(mut fb, x, y, w, h, 2i32, col)
+            } else {
+                fill_rect(mut fb, x, y, w, h, col)
+            }
+        } else if op == "circle" && parts.len() >= 5u64 {
+            let cx = parse_i32_or(parts[1u64], 180i32)
+            let cy = parse_i32_or(parts[2u64], 180i32)
+            let r = parse_i32_or(parts[3u64], 10i32)
+            let col = named_canvas_col(parts[4u64])
+            fill_circle(mut fb, cx, cy, r, col)
+        } else if op == "line" && parts.len() >= 6u64 {
+            let x0 = parse_i32_or(parts[1u64], 0i32)
+            let y0 = parse_i32_or(parts[2u64], 0i32)
+            let x1 = parse_i32_or(parts[3u64], 0i32)
+            let y1 = parse_i32_or(parts[4u64], 0i32)
+            let col = named_canvas_col(parts[5u64])
+            draw_line(mut fb, x0, y0, x1, y1, col)
+        } else if op == "bar" && parts.len() >= 7u64 {
+            let x = parse_i32_or(parts[1u64], 60i32)
+            let y = parse_i32_or(parts[2u64], 160i32)
+            let w = parse_i32_or(parts[3u64], 240i32)
+            let h = parse_i32_or(parts[4u64], 18i32)
+            let pct_raw = parse_i32_or(parts[5u64], 0i32)
+            let pct = if pct_raw < 0i32 { 0i32 } else if pct_raw > 100i32 { 100i32 } else { pct_raw }
+            let col = named_canvas_col(parts[6u64])
+            fill_panel(mut fb, x, y, w, h, col_surface(), col_border(), 2i32)
+            let fw = ((w - 6i32) * pct) / 100i32
+            if fw > 0i32 && h > 6i32 {
+                fill_rect(mut fb, x + 3i32, y + 3i32, fw, h - 6i32, col)
+            }
+        } else if op == "spark" && parts.len() >= 7u64 {
+            let x = parse_i32_or(parts[1u64], 60i32)
+            let y = parse_i32_or(parts[2u64], 140i32)
+            let w = parse_i32_or(parts[3u64], 240i32)
+            let h = parse_i32_or(parts[4u64], 80i32)
+            let col = named_canvas_col(parts[5u64])
+            let raw_vals = parts[6u64].split(",")
+            let vals: Vec<i32> = []
+            let max_v: i32 = 1i32
+            for rv in raw_vals {
+                let v = parse_i32_or(rv, 0i32)
+                let cv = if v < 0i32 { 0i32 } else { v }
+                if cv > max_v { max_v = cv }
+                vals.push(cv)
+            }
+            let cnt = vals.len().to_i32()
+            if cnt > 0i32 && w > cnt * 2i32 && h > 4i32 {
+                let gap = 3i32
+                let avail = w - (cnt - 1i32) * gap
+                for vi in 0i32..cnt {
+                    let bx0 = x + (vi * avail) / cnt + vi * gap
+                    let bx1 = x + ((vi + 1i32) * avail) / cnt + vi * gap
+                    let bw = if bx1 > bx0 { bx1 - bx0 } else { 1i32 }
+                    let bh_raw = (vals[vi.to_u64()] * (h - 2i32)) / max_v
+                    let bh = if bh_raw < 2i32 { 2i32 } else { bh_raw }
+                    fill_rect(mut fb, bx0, y + h - bh, bw, bh, col)
+                }
+            }
+        } else if op == "text" && parts.len() >= 6u64 {
+            let x = parse_i32_or(parts[1u64], 60i32)
+            let y = parse_i32_or(parts[2u64], 100i32)
+            let sc_i = parse_i32_or(parts[3u64], 2i32)
+            let sc: u32 = if sc_i <= 0i32 { 1u32 } else if sc_i > 5i32 { 5u32 } else { sc_i.to_u32() }
+            let col = named_canvas_col(parts[4u64])
+            let msg_parts: Vec<str> = []
+            for ti in 5u64..parts.len() { msg_parts.push(parts[ti].clone()) }
+            draw_text_clipped(mut fb, 44i32, 316i32, x, y, std.text.join(msg_parts, " "), sc, col)
+        }
+    }
+}
+
 /// Renders a bit-packed QR matrix (`qr_size x qr_size`, MSB-first hex) centered inside `max_side`.
 pub fn draw_qr(mut fb: [u16], cx: i32, y: i32, max_side: i32, qr_size: u16, bits_hex: str) {
     let qs = qr_size.to_i32()

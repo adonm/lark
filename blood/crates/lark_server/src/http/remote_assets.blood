@@ -297,9 +297,9 @@ main { display: flex; flex-direction: column; gap: 1rem; }
   min-block-size: var(--target-size);
   min-inline-size: var(--target-size);
 }
-input[type="text"], input[type="search"], input[type="number"], select {
+input[type="text"], input[type="search"], input[type="number"], input[type="date"], input[type="time"], select, textarea {
   font: inherit;
-  font-size: 0.92rem;
+  font-size: max(1rem, 1em);
   padding: 0.45rem 0.65rem;
   border-radius: 6px;
   border: 1px solid var(--border);
@@ -307,7 +307,136 @@ input[type="text"], input[type="search"], input[type="number"], select {
   color: var(--fg);
   inline-size: 100%;
 }
-input:user-invalid, select:user-invalid { border-color: var(--danger-fg); }
+textarea { resize: vertical; min-block-size: 7.5rem; }
+:is(input, select, textarea):is(:user-invalid, .user-invalid-fallback) { border-color: var(--danger-fg); }
+.error-msg {
+  display: none;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--danger-fg);
+}
+:is(input, select, textarea):is(:user-invalid, .user-invalid-fallback) ~ .error-msg { display: block; }
+
+/* Native <details> disclosure panel with custom rotated chevron and discrete transition */
+.disclosure-panel {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+}
+.disclosure-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 0.5ch;
+  padding: 0.7rem 0.85rem;
+  font-size: 0.86rem;
+  font-weight: 700;
+  cursor: pointer;
+  min-block-size: var(--target-size);
+}
+.disclosure-summary::-webkit-details-marker { display: none; }
+.disclosure-summary::before {
+  content: "▾";
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 1em;
+  block-size: 1em;
+  flex-shrink: 0;
+  rotate: -90deg;
+}
+.disclosure-panel[open] > .disclosure-summary::before { rotate: 0deg; }
+.disclosure-body {
+  padding: 0 0.85rem 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.disclosure-panel::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+.disclosure-panel:not([open])::details-content { block-size: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .disclosure-summary::before { transition: rotate 0.2s; }
+  .disclosure-panel::details-content {
+    transition: block-size, content-visibility, display;
+    transition-duration: 0.25s;
+    transition-timing-function: ease-in-out;
+    transition-behavior: allow-discrete;
+  }
+}
+
+/* Responsive editable preview table (sticky headers + @container stacked mobile cards) */
+.table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(460px, 70vh);
+  container-type: inline-size;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+.cal-preview-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.82rem;
+  --label-1: "Save";
+  --label-2: "Date";
+  --label-3: "Time";
+  --label-4: "Title";
+  --label-5: "Repeat";
+  --label-6: "Who";
+  --label-7: "Status";
+}
+.cal-preview-table caption {
+  text-align: start;
+  padding: 0.5rem 0.65rem;
+  font-size: 0.78rem;
+  color: var(--muted-fg);
+  border-bottom: 1px solid var(--border);
+}
+.cal-preview-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background: var(--surface-alt);
+}
+.cal-preview-table th, .cal-preview-table td {
+  padding: 0.45rem 0.5rem;
+  border-bottom: 1px solid var(--border);
+  text-align: start;
+  vertical-align: middle;
+}
+.cal-preview-table td input[type="text"],
+.cal-preview-table td input[type="date"],
+.cal-preview-table td input[type="time"],
+.cal-preview-table td select {
+  padding: 0.3rem 0.45rem;
+  font-size: max(1rem, 0.85em);
+}
+@container (width < 600px) {
+  .cal-preview-table, .cal-preview-table thead, .cal-preview-table tbody,
+  .cal-preview-table tr, .cal-preview-table th, .cal-preview-table td { display: block; }
+  .cal-preview-table thead { display: none; }
+  .cal-preview-table tr {
+    margin: 0.5rem;
+    padding: 0.5rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg);
+  }
+  .cal-preview-table td { border-bottom: 0; padding: 0.25rem 0; }
+  .cal-preview-table td:nth-child(1)::before { content: var(--label-1) ": "; font-weight: 700; color: var(--muted-fg); }
+  .cal-preview-table td:nth-child(2)::before { content: var(--label-2) ": "; font-weight: 700; color: var(--muted-fg); display: block; }
+  .cal-preview-table td:nth-child(3)::before { content: var(--label-3) ": "; font-weight: 700; color: var(--muted-fg); display: block; }
+  .cal-preview-table td:nth-child(4)::before { content: var(--label-4) ": "; font-weight: 700; color: var(--muted-fg); display: block; }
+  .cal-preview-table td:nth-child(5)::before { content: var(--label-5) ": "; font-weight: 700; color: var(--muted-fg); display: block; }
+  .cal-preview-table td:nth-child(6)::before { content: var(--label-6) ": "; font-weight: 700; color: var(--muted-fg); display: block; }
+  .cal-preview-table td:nth-child(7)::before { content: var(--label-7) ": "; font-weight: 700; color: var(--muted-fg); }
+}
 
 button {
   font: inherit;
@@ -440,8 +569,8 @@ button {
 }
 "#
 
-/// Minimal progressive-enhancement SSE & range-slider script served at `GET /remote/live.js`.
-pub const REMOTE_LIVE_JS: str = r#"/* Lark Household Instrument — progressive SSE sync + range readout (zero dependencies). */
+/// Minimal progressive-enhancement SSE, accessible validation, range slider, and wall-calendar paste script (`GET /remote/live.js`).
+pub const REMOTE_LIVE_JS: str = r#"/* Lark Household Instrument — progressive SSE sync, validation ARIA bridge & wall-calendar bulk paste (zero dependencies). */
 (function () {
   "use strict";
   var supportsAccent = typeof CSS !== "undefined" && CSS.supports && CSS.supports("accent-color", "auto");
@@ -455,6 +584,277 @@ pub const REMOTE_LIVE_JS: str = r#"/* Lark Household Instrument — progressive 
     el.addEventListener("input", sync);
   });
 
+  // Accessible :user-invalid <-> aria-invalid + aria-describedby bridge with single polite live announcer
+  var announcer = document.createElement("div");
+  announcer.setAttribute("aria-live", "polite");
+  announcer.className = "visually-hidden";
+  document.body.appendChild(announcer);
+  var announceTimer = 0;
+  function announce(text) {
+    window.clearTimeout(announceTimer);
+    announcer.textContent = "";
+    announceTimer = window.setTimeout(function () { announcer.textContent = text; }, 250);
+  }
+  function linkError(el, shown) {
+    var errorId = el.getAttribute("data-error");
+    if (!errorId) return;
+    var ids = (el.getAttribute("aria-describedby") || "").split(/\s+/).filter(function (id) { return id && id !== errorId; });
+    if (shown) ids.push(errorId);
+    if (ids.length) el.setAttribute("aria-describedby", ids.join(" "));
+    else el.removeAttribute("aria-describedby");
+  }
+  var supportsUserInvalid = typeof CSS !== "undefined" && CSS.supports && CSS.supports("selector(:user-invalid)");
+  var dirty = new WeakSet();
+  function syncFieldAria(el, shouldAnnounce) {
+    if (!el || !el.matches || !el.matches("input, select, textarea")) return;
+    var invalid = supportsUserInvalid ? el.matches(":user-invalid") : (dirty.has(el) && el.validity && !el.validity.valid);
+    if (!supportsUserInvalid) el.classList.toggle("user-invalid-fallback", invalid);
+    el.setAttribute("aria-invalid", invalid ? "true" : "false");
+    linkError(el, invalid);
+    if (invalid && shouldAnnounce) {
+      var errEl = el.getAttribute("data-error") ? document.getElementById(el.getAttribute("data-error")) : null;
+      if (errEl) announce(errEl.textContent.trim());
+    }
+  }
+  document.querySelectorAll("input, select, textarea").forEach(function (el) {
+    if (el.type !== "hidden") el.setAttribute("aria-invalid", "false");
+  });
+  document.addEventListener("blur", function (e) {
+    dirty.add(e.target);
+    syncFieldAria(e.target, true);
+  }, true);
+  document.addEventListener("change", function (e) {
+    dirty.add(e.target);
+    syncFieldAria(e.target, true);
+  }, true);
+  document.addEventListener("input", function (e) {
+    if (e.target && e.target.getAttribute && e.target.getAttribute("aria-invalid") === "true") {
+      syncFieldAria(e.target, false);
+    }
+  });
+  document.addEventListener("invalid", function (e) {
+    dirty.add(e.target);
+    syncFieldAria(e.target, false);
+  }, true);
+
+  // Wall-calendar bulk paste parser & editable preview table
+  var pasteForm = document.getElementById("cal-paste-form");
+  var pasteText = document.getElementById("cal-paste-text");
+  var btnQuick = document.getElementById("cal-btn-quick");
+  var btnLlm = document.getElementById("cal-btn-llm");
+  var btnSave = document.getElementById("cal-btn-save");
+  var btnClear = document.getElementById("cal-btn-clear");
+  var statusEl = document.getElementById("cal-parse-status");
+  var previewWrap = document.getElementById("cal-preview-wrap");
+  var previewBody = document.getElementById("cal-preview-body");
+
+  if (pasteForm && pasteText && btnQuick && btnLlm && btnSave && previewWrap && previewBody) {
+    var csrfInput = pasteForm.querySelector('input[name="csrf_token"]');
+    var getToken = function () { return csrfInput ? csrfInput.value : ""; };
+    var setStatus = function (msg) {
+      if (statusEl) statusEl.textContent = msg;
+      announce(msg);
+    };
+    var recurOpts = [
+      ["", "None"],
+      ["weekly", "Weekly"],
+      ["daily", "Daily"],
+      ["weekdays", "Weekdays"],
+      ["weekends", "Weekends"],
+      ["monthly", "Monthly"],
+      ["yearly", "Yearly"]
+    ];
+
+    function buildPreviewRows(events) {
+      while (previewBody.firstChild) previewBody.removeChild(previewBody.firstChild);
+      var dupCount = 0;
+      events.forEach(function (ev, idx) {
+        if (ev.duplicate) dupCount += 1;
+        var tr = document.createElement("tr");
+
+        var tdChk = document.createElement("td");
+        var chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.className = "check-native";
+        chk.checked = !ev.duplicate;
+        chk.setAttribute("aria-label", "Import " + (ev.title || "event " + (idx + 1)));
+        chk.dataset.field = "keep";
+        tdChk.appendChild(chk);
+        tr.appendChild(tdChk);
+
+        var tdDate = document.createElement("td");
+        var inDate = document.createElement("input");
+        inDate.type = "date";
+        inDate.value = ev.start_date || "";
+        inDate.setAttribute("aria-label", "Date");
+        inDate.dataset.field = "start_date";
+        tdDate.appendChild(inDate);
+        tr.appendChild(tdDate);
+
+        var tdTime = document.createElement("td");
+        var inTime = document.createElement("input");
+        inTime.type = "time";
+        inTime.value = ev.start_time || "";
+        inTime.setAttribute("aria-label", "Time");
+        inTime.dataset.field = "start_time";
+        tdTime.appendChild(inTime);
+        tr.appendChild(tdTime);
+
+        var tdTitle = document.createElement("td");
+        var inTitle = document.createElement("input");
+        inTitle.type = "text";
+        inTitle.value = ev.title || "";
+        inTitle.setAttribute("aria-label", "Title");
+        inTitle.dataset.field = "title";
+        tdTitle.appendChild(inTitle);
+        tr.appendChild(tdTitle);
+
+        var tdRecur = document.createElement("td");
+        var sel = document.createElement("select");
+        sel.setAttribute("aria-label", "Repeat");
+        sel.dataset.field = "recur";
+        recurOpts.forEach(function (pair) {
+          var opt = document.createElement("option");
+          opt.value = pair[0];
+          opt.textContent = pair[1];
+          if ((ev.recur || "") === pair[0]) opt.selected = true;
+          sel.appendChild(opt);
+        });
+        tdRecur.appendChild(sel);
+        tr.appendChild(tdRecur);
+
+        var tdWho = document.createElement("td");
+        var inWho = document.createElement("input");
+        inWho.type = "text";
+        inWho.value = ev.who || "";
+        inWho.setAttribute("aria-label", "Who");
+        inWho.dataset.field = "who";
+        tdWho.appendChild(inWho);
+        tr.appendChild(tdWho);
+
+        var tdStat = document.createElement("td");
+        var badge = document.createElement("span");
+        badge.className = "badge";
+        badge.setAttribute("data-state", ev.duplicate ? "signal" : "online");
+        badge.textContent = ev.duplicate ? "Duplicate" : "New";
+        tdStat.appendChild(badge);
+        tr.appendChild(tdStat);
+
+        tr.dataset.endTime = ev.end_time || "";
+        tr.dataset.recurDays = ev.recur_days || "";
+        tr.dataset.untilDate = ev.until_date || "";
+        tr.dataset.location = ev.location || "";
+        tr.dataset.notes = ev.notes || "";
+        previewBody.appendChild(tr);
+      });
+      previewWrap.hidden = events.length === 0;
+      return dupCount;
+    }
+
+    function runParse(useLlm) {
+      var raw = pasteText.value.trim();
+      if (!raw) {
+        pasteText.focus();
+        setStatus("Paste some calendar text first.");
+        return;
+      }
+      btnQuick.disabled = true;
+      btnLlm.disabled = true;
+      setStatus(useLlm ? "Parsing with Lark..." : "Parsing lines...");
+      fetch("/remote/api/calendar/parse", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Lark-Remote-Token": getToken()
+        },
+        body: JSON.stringify({ text: raw, use_llm: useLlm })
+      })
+        .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })
+        .then(function (res) {
+          btnQuick.disabled = false;
+          btnLlm.disabled = false;
+          if (!res.ok) {
+            setStatus((res.data && res.data.error) || "Could not parse text.");
+            return;
+          }
+          var evs = (res.data && res.data.events) || [];
+          var dups = buildPreviewRows(evs);
+          if (evs.length === 0) {
+            setStatus("No dated events found. Try 'Parse with Lark' for freeform text.");
+          } else {
+            var mode = res.data.used_llm ? "Lark LLM" : "Quick parser";
+            setStatus(mode + " found " + evs.length + " event" + (evs.length === 1 ? "" : "s") + (dups > 0 ? " (" + dups + " already on calendar)." : "."));
+          }
+        })
+        .catch(function () {
+          btnQuick.disabled = false;
+          btnLlm.disabled = false;
+          setStatus("Network error while parsing.");
+        });
+    }
+
+    btnQuick.addEventListener("click", function () { runParse(false); });
+    btnLlm.addEventListener("click", function () { runParse(true); });
+    if (btnClear) {
+      btnClear.addEventListener("click", function () {
+        previewWrap.hidden = true;
+        while (previewBody.firstChild) previewBody.removeChild(previewBody.firstChild);
+        setStatus("Preview cleared.");
+      });
+    }
+    btnSave.addEventListener("click", function () {
+      var rows = previewBody.querySelectorAll("tr");
+      var selected = [];
+      rows.forEach(function (tr) {
+        var keep = tr.querySelector('[data-field="keep"]');
+        if (!keep || !keep.checked) return;
+        var title = (tr.querySelector('[data-field="title"]').value || "").trim();
+        var startDate = (tr.querySelector('[data-field="start_date"]').value || "").trim();
+        if (!title || !startDate) return;
+        selected.push({
+          title: title,
+          start_date: startDate,
+          start_time: (tr.querySelector('[data-field="start_time"]').value || "").trim(),
+          end_time: tr.dataset.endTime || "",
+          recur: (tr.querySelector('[data-field="recur"]').value || "").trim(),
+          recur_days: tr.dataset.recurDays || "",
+          until_date: tr.dataset.untilDate || "",
+          who: (tr.querySelector('[data-field="who"]').value || "").trim(),
+          location: tr.dataset.location || "",
+          notes: tr.dataset.notes || ""
+        });
+      });
+      if (selected.length === 0) {
+        setStatus("Select at least one event with a title and date.");
+        return;
+      }
+      btnSave.disabled = true;
+      setStatus("Saving " + selected.length + " events...");
+      fetch("/remote/api/calendar/import", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Lark-Remote-Token": getToken()
+        },
+        body: JSON.stringify({ events: selected })
+      })
+        .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })
+        .then(function (res) {
+          if (!res.ok) {
+            btnSave.disabled = false;
+            setStatus((res.data && res.data.error) || "Import failed.");
+            return;
+          }
+          var msg = (res.data && res.data.message) || "Events saved.";
+          window.location.assign("/remote?tab=calendar&flash=ok&msg=" + encodeURIComponent(msg));
+        })
+        .catch(function () {
+          btnSave.disabled = false;
+          setStatus("Network error while saving.");
+        });
+    });
+  }
+
   if (typeof EventSource === "undefined") return;
   var lastPayload = "";
   var es = new EventSource("/remote/events");
@@ -465,6 +865,7 @@ pub const REMOTE_LIVE_JS: str = r#"/* Lark Household Instrument — progressive 
     }
     if (ev.data === lastPayload) return;
     lastPayload = ev.data;
+    if (previewWrap && !previewWrap.hidden) return;
     var active = document.activeElement;
     if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT")) {
       return;

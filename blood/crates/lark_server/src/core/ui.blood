@@ -972,7 +972,7 @@ pub fn handle_pointer(
     arg: str,
     env: UiRenderEnv,
     mut effects: Vec<UiEffect>,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, std.sys.Clock } {
     if action == "listen" {
         let is_muted = match state.sensors {
             .Some(s) => s.muted,
@@ -1048,6 +1048,85 @@ pub fn handle_pointer(
         effects.push(UiEffect.StopAudio { terminal_id: state.id.clone() })
         emit_render_home(mut db, mut state, LiveStatus.Idle, .None, env, mut effects)
         effects.push(UiEffect.Notify)
+        return
+    }
+    if action == "choice-pick" {
+        state.active_card = .None
+        state.custom_expires_ms = .None
+        transition_mode(mut state, TerminalMode.Idle, "", mut effects)
+        effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Tap })
+        effects.push(UiEffect.Notify)
+        return
+    }
+    if action == "checklist-toggle" {
+        let parts = arg.split("|")
+        if parts.len() == 3u64 {
+            let sc = parts[0u64]
+            let key = parts[1u64]
+            if parse_i64_opt(parts[2u64]) is .Some(idx_i) && idx_i >= 0i64 {
+                let idx = idx_i.to_u64()
+                if (try db.get_memory(sc, key)).ok() is .Some(Some(row)) {
+                    if (try std.json.decode<std.json.Value>(row.value_json)).ok() is .Some(val) && val.is_array() {
+                        let arr_len = val.len()
+                        let next_items: Vec<str> = []
+                        let list_items: Vec<lark_pixel.ListItem> = []
+                        for i in 0u64..arr_len {
+                            let raw_s = match val.at_view(i) {
+                                .Some(v) => v.as_str() ?? v.encode(),
+                                .None => "",
+                            }
+                            let cur_s = raw_s.trim()
+                            let is_done = cur_s.starts_with("[x] ") || cur_s.starts_with("[X] ")
+                            let clean = if is_done {
+                                let cv: view str = cur_s[4u64..cur_s.len()]
+                                cv.trim()
+                            } else if cur_s.starts_with("[ ] ") {
+                                let cv: view str = cur_s[4u64..cur_s.len()]
+                                cv.trim()
+                            } else {
+                                cur_s
+                            }
+                            let next_done = if i == idx { !is_done } else { is_done }
+                            let stored = if next_done { "[x] ${clean}" } else { clean.clone() }
+                            next_items.push(stored)
+                            list_items.push(lark_pixel.ListItem {
+                                id: "${i}",
+                                label: clean,
+                                action: "checklist-toggle",
+                                arg: "${sc}|${key}|${i}",
+                                tag: if next_done { "x" } else { "" },
+                            })
+                        }
+                        let encoded_items = std.json.encode(next_items)
+                        if (try db.put_memory(lark_db.MemoryPut {
+                            scope: sc.clone(),
+                            key: key.clone(),
+                            value_json: encoded_items,
+                            updated_by: "touch",
+                            expected_version: .None,
+                            updated_at: .Some(env.now_ms),
+                        })) is .Err(_) { () }
+                        effects.push(UiEffect.Chime { terminal_id: state.id.clone(), kind: lark_edge.ChimeKind.Tap })
+                        let title = match state.mode {
+                            .Custom { title } if !title.is_empty() => title.clone(),
+                            _ => key.clone(),
+                        }
+                        effects.push(UiEffect.Render {
+                            terminal_id: state.id.clone(),
+                            screen: lark_edge.ScreenSpec.Checklist {
+                                title,
+                                scope: sc.clone(),
+                                key: key.clone(),
+                                items: list_items,
+                                page: 0u32,
+                            },
+                        })
+                        effects.push(UiEffect.Notify)
+                        return
+                    }
+                }
+            }
+        }
         return
     }
     if action == "menu-back" || action == "pair-close" || action == "close" {
@@ -1193,7 +1272,7 @@ pub fn handle_terminal_input(
     value: u8,
     env: UiRenderEnv,
     mut effects: Vec<UiEffect>,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, std.sys.Clock } {
     if kind == lark_proto.INPUT_KIND_BUTTON_CLICK {
         if state.info.board == "esp-vocat" { return }
         if btn_id == 0u8 {

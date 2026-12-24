@@ -439,3 +439,42 @@ pub fn Brain.run_turn(
         .None => brain.run_turn_with_client(input, mut db, .None, on_delta)?,
     }
 }
+
+/// Runs a single stateless, tool-free completion (primary with fallback) without reading or
+/// mutating household session history — ideal for structured extraction like wall-calendar parsing.
+pub fn Brain.complete_stateless(
+    mut brain: Brain,
+    mut db: lark_db.LarkDb,
+    system: str,
+    user: str,
+    now_ms: i64,
+) -> str needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
+    let model_view = brain.get_models(mut db)?
+    let primary = parse_model_spec(model_view.primary)?
+    let fallback = parse_model_spec(model_view.fallback)?
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage.System { text: system.clone() },
+        ChatMessage.User { text: user.clone() },
+    ]
+    let candidates: [ModelRef; 2] = [primary, fallback]
+    let last_err: Option<LlmError> = .None
+    for i in 0u64..2u64 {
+        let model = candidates[i]
+        let res: Result<StreamStepResult, LlmError> = try {
+            let cred = brain.auth.resolve_fresh_credential(model.provider_id, now_ms)?
+            let ov = brain.auth.find_override(model.provider_id)
+            let endpoint = resolve_endpoint(model, cred, ov, brain.auth.env_base_url)?
+            stream_completion(endpoint, model, msgs.view_of(), false, 15_000u64, { _ => () }, .None)?
+        }
+        match res {
+            .Ok(step) => return step.text,
+            .Err(e) => {
+                last_err = .Some(e)
+            }
+        }
+    }
+    match last_err {
+        .Some(e) => fail e,
+        .None => fail LlmError.ToolInput { msg: "stateless completion failed" },
+    }
+}

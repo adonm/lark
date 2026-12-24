@@ -3,7 +3,13 @@ namespace lark_llm
 
 // ---- Tool 2: patch (mutating) -----------------------------------------------
 
-priv const PATCH_KEYS: [str; 6] = ["station_id", "station", "household", "memory", "timer", "terminal"]
+priv const PATCH_KEYS: [str; 7] = ["station_id", "station", "household", "memory", "timer", "terminal", "calendar"]
+priv const PATCH_CAL_KEYS: [str; 13] = [
+    "op", "id", "title", "start_date", "start_time", "end_time",
+    "recur", "recur_days", "until_date", "who", "location", "notes", "events",
+]
+priv const PATCH_CAL_OPS: [str; 4] = ["add", "update", "delete", "bulk_add"]
+priv const PATCH_CAL_RECURS: [str; 7] = ["", "none", "daily", "weekly", "weekdays", "weekends", "monthly"]
 priv const PATCH_STATION_KEYS: [str; 3] = ["name", "owner_name", "auto_listen"]
 priv const PATCH_HOUSEHOLD_KEYS: [str; 1] = ["weather_location"]
 priv const PATCH_MEM_KEYS: [str; 5] = ["op", "scope", "key", "value", "expected_version"]
@@ -58,8 +64,9 @@ priv fn run_patch_tool(
     let has_mem = obj.get_view("memory").is_some()
     let has_timer = obj.get_view("timer").is_some()
     let has_term = obj.get_view("terminal").is_some()
-    if !has_station && !has_hh && !has_mem && !has_timer && !has_term {
-        fail LlmError.ToolInput { msg: "patch needs one of station, household, memory, timer, or terminal" }
+    let has_cal = obj.get_view("calendar").is_some()
+    if !has_station && !has_hh && !has_mem && !has_timer && !has_term && !has_cal {
+        fail LlmError.ToolInput { msg: "patch needs one of station, household, memory, timer, terminal, or calendar" }
     }
 
     let w = std.json.Writer.new()
@@ -331,6 +338,128 @@ priv fn run_patch_tool(
         } else {
             let cancelled = ToolHost.timer_cancel(station_id, id_opt, all_opt ?? false)?
             w.field("cancelled", cancelled)
+        }
+    }
+
+    if obj.get_view("calendar") is .Some(cv) {
+        let cal_obj = expect_json_object(cv.encode(), "patch.calendar")?
+        check_only_keys(cal_obj, PATCH_CAL_KEYS, "patch.calendar")?
+        let op = opt_str_field(cal_obj, "op", "patch.calendar", 1u64, 16u64)? ?? "add"
+        check_one_of(op, PATCH_CAL_OPS, "patch.calendar.op")?
+        let now_ms = current_now_ms(ctx)
+
+        if op == "delete" {
+            let .Some(cid) = opt_str_field(cal_obj, "id", "patch.calendar", 1u64, 64u64)? else {
+                fail LlmError.ToolInput { msg: "calendar.id is required for op=\"delete\"" }
+            }
+            let deleted = match (try db.delete_calendar_event(cid)) {
+                .Ok(b) => b,
+                .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+            }
+            ToolHost.on_memory_change()
+            w.key("calendar")
+            w.begin_object()
+            w.field_str("op", "delete")
+            w.field_str("id", cid)
+            w.field_bool("deleted", deleted)
+            w.end_object()
+        } else if op == "bulk_add" {
+            let .Some(ev_arr) = cal_obj.get_view("events") else {
+                fail LlmError.ToolInput { msg: "calendar.events array is required for op=\"bulk_add\"" }
+            }
+            if !ev_arr.is_array() || ev_arr.len() == 0u64 || ev_arr.len() > 64u64 {
+                fail LlmError.ToolInput { msg: "calendar.events must contain 1..64 items" }
+            }
+            let saved_list: Vec<lark_db.CalendarEvent> = []
+            for i in 0u64..ev_arr.len() {
+                if ev_arr.at_view(i) is .Some(ev_v) {
+                    let eobj = expect_json_object(ev_v.encode(), "patch.calendar.events[${i}]")?
+                    let .Some(title) = opt_str_field(eobj, "title", "calendar.event", 1u64, 120u64)? else {
+                        fail LlmError.ToolInput { msg: "calendar.events[${i}].title is required" }
+                    }
+                    let .Some(start_date) = opt_str_field(eobj, "start_date", "calendar.event", 10u64, 10u64)? else {
+                        fail LlmError.ToolInput { msg: "calendar.events[${i}].start_date (YYYY-MM-DD) is required" }
+                    }
+                    if lark_db.parse_ymd(start_date).is_none() {
+                        fail LlmError.ToolInput { msg: "invalid start_date \"${start_date}\"" }
+                    }
+                    let rec = opt_str_field(eobj, "recur", "calendar.event", 0u64, 16u64)? ?? ""
+                    if !rec.is_empty() && rec != "yearly" {
+                        check_one_of(rec, PATCH_CAL_RECURS, "calendar.event.recur")?
+                    }
+                    let ev = lark_db.CalendarEvent {
+                        id: opt_str_field(eobj, "id", "calendar.event", 0u64, 64u64)? ?? "",
+                        title,
+                        start_date,
+                        start_time: opt_str_field(eobj, "start_time", "calendar.event", 0u64, 16u64)? ?? "",
+                        end_time: opt_str_field(eobj, "end_time", "calendar.event", 0u64, 16u64)? ?? "",
+                        r#recur: rec,
+                        recur_days: opt_str_field(eobj, "recur_days", "calendar.event", 0u64, 48u64)? ?? "",
+                        until_date: opt_str_field(eobj, "until_date", "calendar.event", 0u64, 16u64)? ?? "",
+                        who: opt_str_field(eobj, "who", "calendar.event", 0u64, 64u64)? ?? "",
+                        location: opt_str_field(eobj, "location", "calendar.event", 0u64, 80u64)? ?? "",
+                        notes: opt_str_field(eobj, "notes", "calendar.event", 0u64, 240u64)? ?? "",
+                        source: "voice",
+                    }
+                    let saved = match (try db.upsert_calendar_event(ev, now_ms)) {
+                        .Ok(s) => s,
+                        .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+                    }
+                    saved_list.push(saved)
+                }
+            }
+            ToolHost.on_memory_change()
+            w.key("calendar")
+            w.begin_object()
+            w.field_str("op", "bulk_add")
+            w.field_u64("saved", saved_list.len())
+            w.field("events", saved_list)
+            w.end_object()
+        } else {
+            let id_opt = opt_str_field(cal_obj, "id", "patch.calendar", 0u64, 64u64)?
+            let existing: Option<lark_db.CalendarEvent> = match id_opt {
+                .Some(cid) if !cid.is_empty() => match (try db.get_calendar_event(cid)) {
+                    .Ok(v) => v,
+                    .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+                },
+                _ => .None,
+            }
+            if op == "update" && existing.is_none() {
+                fail LlmError.ToolInput { msg: "calendar event not found for op=\"update\"" }
+            }
+            let base = existing ?? lark_db.CalendarEvent {}
+            let title = opt_str_field(cal_obj, "title", "patch.calendar", 1u64, 120u64)? ?? base.title
+            if title.trim().is_empty() {
+                fail LlmError.ToolInput { msg: "calendar.title is required" }
+            }
+            let start_date = opt_str_field(cal_obj, "start_date", "patch.calendar", 10u64, 10u64)? ?? base.start_date
+            if lark_db.parse_ymd(start_date).is_none() {
+                fail LlmError.ToolInput { msg: "calendar.start_date (YYYY-MM-DD) is required" }
+            }
+            let rec = opt_str_field(cal_obj, "recur", "patch.calendar", 0u64, 16u64)? ?? base.r#recur
+            if !rec.is_empty() && rec != "yearly" {
+                check_one_of(rec, PATCH_CAL_RECURS, "patch.calendar.recur")?
+            }
+            let ev = lark_db.CalendarEvent {
+                id: id_opt ?? base.id,
+                title,
+                start_date,
+                start_time: opt_str_field(cal_obj, "start_time", "patch.calendar", 0u64, 16u64)? ?? base.start_time,
+                end_time: opt_str_field(cal_obj, "end_time", "patch.calendar", 0u64, 16u64)? ?? base.end_time,
+                r#recur: rec,
+                recur_days: opt_str_field(cal_obj, "recur_days", "patch.calendar", 0u64, 48u64)? ?? base.recur_days,
+                until_date: opt_str_field(cal_obj, "until_date", "patch.calendar", 0u64, 16u64)? ?? base.until_date,
+                who: opt_str_field(cal_obj, "who", "patch.calendar", 0u64, 64u64)? ?? base.who,
+                location: opt_str_field(cal_obj, "location", "patch.calendar", 0u64, 80u64)? ?? base.location,
+                notes: opt_str_field(cal_obj, "notes", "patch.calendar", 0u64, 240u64)? ?? base.notes,
+                source: "voice",
+            }
+            let saved = match (try db.upsert_calendar_event(ev, now_ms)) {
+                .Ok(s) => s,
+                .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+            }
+            ToolHost.on_memory_change()
+            w.field("calendar", saved)
         }
     }
 

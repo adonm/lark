@@ -262,17 +262,92 @@ priv fn handle_remote_api_get(
         return HttpResponse.json(200u16, page.to_json())
     }
 
+    if name == "calendar" {
+        let (today, upcoming) = match (try router.upcoming_calendar_occurrences(30i64)) {
+            .Ok(pair) => pair,
+            .Err(e) => fail map_db_error(e),
+        }
+        let events = match (try router.list_calendar_events()) {
+            .Ok(v) => v,
+            .Err(e) => fail map_db_error(e),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("today", today)
+        w.field("upcoming", upcoming)
+        w.field("events", events)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
     fail http_error(404u16, "Not found")
 }
 
 // ---- /remote/api/* mutating routes (strictly post-CSRF guard) ---------------
+
+priv fn parse_calendar_event_obj(obj: view std.json.Value, default_source: str) -> lark_db.CalendarEvent fails { HttpError } {
+    let title = json_required_text(obj, "title", 120u64, "Event title is required")?
+    let start_date = json_required_text(obj, "start_date", 16u64, "Event date (YYYY-MM-DD) is required")?
+    if lark_db.parse_ymd(start_date).is_none() {
+        fail http_error(400u16, "Invalid start_date (expected YYYY-MM-DD)")
+    }
+    let raw_time = (json_optional_text(obj, "start_time", 16u64)? ?? "").trim()
+    let start_time = if raw_time.is_empty() {
+        ""
+    } else {
+        match lark_db.normalize_hhmm(raw_time) {
+            .Some(t) => t,
+            .None => fail http_error(400u16, "Invalid start_time (expected HH:MM)"),
+        }
+    }
+    let raw_end = (json_optional_text(obj, "end_time", 16u64)? ?? "").trim()
+    let end_time = if raw_end.is_empty() {
+        ""
+    } else {
+        match lark_db.normalize_hhmm(raw_end) {
+            .Some(t) => t,
+            .None => fail http_error(400u16, "Invalid end_time (expected HH:MM)"),
+        }
+    }
+    let rec_raw = std.text.lower((json_optional_text(obj, "recur", 16u64)? ?? "").trim())
+    let r#recur = if rec_raw.is_empty() || rec_raw == "none" {
+        ""
+    } else if rec_raw == "daily" || rec_raw == "weekly" || rec_raw == "weekdays" || rec_raw == "weekends" || rec_raw == "monthly" || rec_raw == "yearly" {
+        rec_raw
+    } else {
+        fail http_error(400u16, "Unsupported recurrence value")
+    }
+    let until_raw = (json_optional_text(obj, "until_date", 16u64)? ?? "").trim()
+    if !until_raw.is_empty() && lark_db.parse_ymd(until_raw).is_none() {
+        fail http_error(400u16, "Invalid until_date (expected YYYY-MM-DD)")
+    }
+    lark_db.CalendarEvent {
+        id: (json_optional_text(obj, "id", 64u64)? ?? "").trim(),
+        title,
+        start_date,
+        start_time,
+        end_time,
+        r#recur,
+        recur_days: (json_optional_text(obj, "recur_days", 48u64)? ?? "").trim(),
+        until_date: until_raw,
+        who: (json_optional_text(obj, "who", 64u64)? ?? "").trim(),
+        location: (json_optional_text(obj, "location", 80u64)? ?? "").trim(),
+        notes: (json_optional_text(obj, "notes", 240u64)? ?? "").trim(),
+        source: default_source.clone(),
+    }
+}
+
+priv fn calendar_dup_key(start_date: str, start_time: str, title: str) -> str {
+    let norm_t = lark_db.normalize_hhmm(start_time) ?? start_time.trim()
+    "${start_date.trim()}|${norm_t}|${std.text.lower(title.trim())}"
+}
 
 priv fn handle_remote_api_mutation(
     router: lark_core.Router,
     req: HttpRequest,
     name: str,
 ) -> HttpResponse
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
     fails { HttpError } {
     let scope = enforce_remote_mutation(router, req)?
     let method = req.method
@@ -566,6 +641,116 @@ priv fn handle_remote_api_mutation(
         return ok_state_response(router, "Note deleted.")
     }
 
+    // --- POST /remote/api/calendar ---
+    if name == "calendar" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let ev = parse_calendar_event_obj(body, "remote")?
+        let saved = match (try router.upsert_calendar_event(ev)) {
+            .Ok(s) => s,
+            .Err(e) => fail map_db_error(e),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("message", "Event saved.")
+        w.field("event", saved)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    // --- POST /remote/api/calendar/parse ---
+    if name == "calendar/parse" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let raw_text = json_required_text(body, "text", 32_768u64, "Paste some calendar text first")?
+        let use_llm = json_optional_bool(body, "use_llm")? ?? false
+        let (today, parsed, used_llm) = router.parse_calendar_text(raw_text, use_llm)
+        let existing = (try router.list_calendar_events()).ok() ?? []
+        let dup_keys: Set<str> = Set.new()
+        for ex in existing {
+            let _ = dup_keys.insert(calendar_dup_key(ex.start_date, ex.start_time, ex.title))
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("today", today)
+        w.field_bool("used_llm", used_llm)
+        w.key("events")
+        w.begin_array()
+        for ev in parsed {
+            let is_dup = dup_keys.contains(calendar_dup_key(ev.start_date, ev.start_time, ev.title))
+            w.begin_object()
+            w.field_str("title", ev.title)
+            w.field_str("start_date", ev.start_date)
+            w.field_str("start_time", ev.start_time)
+            w.field_str("end_time", ev.end_time)
+            w.field_str("recur", ev.r#recur)
+            w.field_str("recur_days", ev.recur_days)
+            w.field_str("until_date", ev.until_date)
+            w.field_str("who", ev.who)
+            w.field_str("location", ev.location)
+            w.field_str("notes", ev.notes)
+            w.field_bool("duplicate", is_dup)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    // --- POST /remote/api/calendar/import ---
+    if name == "calendar/import" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let .Some(ev_arr) = body.get_view("events") else {
+            fail http_error(400u16, "events array is required")
+        }
+        if !ev_arr.is_array() || ev_arr.len() == 0u64 || ev_arr.len() > 64u64 {
+            fail http_error(400u16, "events must contain 1..64 items")
+        }
+        let to_save: Vec<lark_db.CalendarEvent> = []
+        for i in 0u64..ev_arr.len() {
+            if ev_arr.at_view(i) is .Some(ev_v) {
+                if !ev_v.is_object() {
+                    fail http_error(400u16, "Each event must be a JSON object")
+                }
+                to_save.push(parse_calendar_event_obj(ev_v, "import")?)
+            }
+        }
+        let saved_cnt: u64 = 0u64
+        for ev in to_save {
+            match (try router.upsert_calendar_event(ev)) {
+                .Ok(_) => saved_cnt += 1u64,
+                .Err(e) => fail map_db_error(e),
+            }
+        }
+        let plural = if saved_cnt == 1u64 { "event" } else { "events" }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_u64("saved", saved_cnt)
+        w.field_str("message", "Saved ${saved_cnt} ${plural}.")
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    // --- DELETE /remote/api/calendar/:id ---
+    if name.starts_with("calendar/") && method == "DELETE" {
+        let id_raw: view str = name[9u64..name.len()]
+        let id = percent_decode(id_raw.to_owned())?
+        if id.is_empty() || id.contains("/") {
+            fail http_error(400u16, "Invalid calendar event ID")
+        }
+        match (try router.delete_calendar_event(id)) {
+            .Ok(_) => (),
+            .Err(e) => fail map_db_error(e),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("message", "Event deleted.")
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
     // --- POST /remote/api/models ---
     if name == "models" && method == "POST" {
         let body = parse_json_object(req, true)?
@@ -606,7 +791,7 @@ pub fn handle_remote(
     router: lark_core.Router,
     req: HttpRequest,
 ) -> HttpResponse
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
     fails { HttpError } {
     let path = req.path
     let method = req.method

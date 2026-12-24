@@ -618,3 +618,70 @@ test "verify simulation: memory concurrency, pagination, peer isolation, and del
     proof.assert_ok()
     reach.assert_all()
 }
+
+test "lark_db: calendar_events CRUD, recurrence expansion, bulk line parser, and routines" {
+    provide { std.sys.Host } {
+        let db = LarkDb.open_memory()?
+        defer LarkDb.close(move db)
+
+        // 1. Add one-off + recurring weekly + weekdays events
+        let e1 = db.upsert_calendar_event(CalendarEvent {
+            title: "Dentist",
+            start_date: "2026-12-28",
+            start_time: "10:00am",
+            who: "Lyra",
+            location: "Subiaco",
+        }, 1000i64)?
+        assert e1.start_time == "10:00"
+        // Re-importing same event with empty id deduplicates cleanly
+        let e1_dup = db.upsert_calendar_event(CalendarEvent {
+            title: "Dentist",
+            start_date: "2026-12-28",
+            start_time: "10:00",
+            who: "Lyra",
+            location: "Subiaco Clinic",
+        }, 2000i64)?
+        assert e1_dup.id == e1.id && db.list_calendar_events()?.len() == 1u64
+
+        let _ = db.upsert_calendar_event(CalendarEvent {
+            title: "Swimming",
+            start_date: "2026-12-24",
+            start_time: "3:30pm",
+            r#recur: "weekly",
+            who: "Lyra",
+        }, 1000i64)?
+        let _ = db.upsert_calendar_event(CalendarEvent {
+            title: "Bin night",
+            start_date: "2026-12-24",
+            r#recur: "weekly",
+            recur_days: "mon,thu",
+            until_date: "2026-12-31",
+        }, 1000i64)?
+
+        let occs = db.upcoming_calendar_occurrences("2026-12-24", 10i64)?
+        // Swimming on Thu Dec 24 & Thu Dec 31; Dentist on Mon Dec 28; Bin night on Thu 24, Mon 28, Thu 31
+        assert occs.len() == 6u64
+        assert occs[0u64].date == "2026-12-24" && occs[0u64].weekday == "Thu"
+
+        // 2. Bulk wall-calendar line parser
+        let raw = "- 2026-12-28 09:30-10:30 Dentist (Lyra) @Clinic\n- Dec 29 18:00 Family dinner\n- Thu 3:30pm Swimming (Lyra) [weekly]\n"
+        let parsed = parse_calendar_lines(raw, "2026-12-24")
+        assert parsed.len() == 3u64
+        assert parsed[0u64].start_date == "2026-12-28" && parsed[0u64].start_time == "09:30" && parsed[0u64].end_time == "10:30"
+        assert parsed[0u64].who == "Lyra" && parsed[0u64].location == "Clinic"
+        assert parsed[1u64].start_date == "2026-12-29" && parsed[1u64].title == "Family dinner"
+        assert parsed[2u64].r#recur == "weekly" && parsed[2u64].start_time == "15:30"
+
+        // 3. Delete event
+        assert db.delete_calendar_event(e1.id)?
+        assert !db.delete_calendar_event(e1.id)?
+
+        // 4. Saved routines CRUD
+        let r1 = db.upsert_routine("Bedtime", "Dim and play brown noise", "[{\"tool\":\"lark_audio\",\"args\":{\"op\":\"ambient\",\"kind\":\"brown\"}}]", 3000i64)?
+        assert r1.name == "bedtime"
+        assert db.get_routine("BEDTIME")?.is_some()
+        assert db.list_routines()?.len() == 1u64
+        assert db.delete_routine("bedtime")?
+        assert db.list_routines()?.is_empty()
+    }
+}
