@@ -133,6 +133,61 @@ jobs:
           unset CC
           mkdir -p bin
           blood build lark_cli.main -o bin/lark
+      - name: Cache Xtensa Blood compiler (blood-esp)
+        id: blood-esp-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.blood/blood-esp
+          key: ${{ runner.os }}-blood-esp-4dd8d1562aea3d51324f7e225ed5dbb61970184c
+      - name: Build Xtensa Blood compiler (blood-esp)
+        env:
+          CACHE_HIT: ${{ steps.blood-esp-cache.outputs.cache-hit }}
+          BLOOD_ESP_REV: 4dd8d1562aea3d51324f7e225ed5dbb61970184c
+        run: |
+          set -euo pipefail
+          dest="$HOME/.blood/blood-esp"
+          if [[ "$CACHE_HIT" != "true" || ! -x "$dest/blood-esp" || ! -s "$dest/std-store/sysroot.k2" ]]; then
+            rm -rf "$dest"
+            mkdir -p "$dest"
+            src="$RUNNER_TEMP/blood-esp-src"
+            work="$RUNNER_TEMP/blood-esp-work"
+            rm -rf "$src" "$work"
+            git init "$src"
+            git -C "$src" remote add origin https://github.com/adonm/blood.git
+            git -C "$src" fetch --depth 1 origin "$BLOOD_ESP_REV"
+            git -C "$src" checkout --detach FETCH_HEAD
+            sh "$src/tools/stage-bootstrap-ws.sh" "$work/ws" "$src"
+            (cd "$work/ws" && unset CC && blood --db "$work/db" build blood.drive.main --release -o "$dest/blood-esp")
+            (cd "$src" && unset CC && "$dest/blood-esp" build --std-store "$dest/std-store")
+            rm -rf "$src" "$work"
+          fi
+          test -x "$dest/blood-esp"
+          test -s "$dest/std-store/sysroot.k2"
+      - name: Cache esp-clang
+        id: esp-clang-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.cache/esp-clang-19.1.2_20250312
+          key: ${{ runner.os }}-esp-clang-19.1.2_20250312
+      - name: Install esp-clang
+        env:
+          CACHE_HIT: ${{ steps.esp-clang-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          dest="$HOME/.cache/esp-clang-19.1.2_20250312"
+          if [[ "$CACHE_HIT" != "true" || ! -x "$dest/esp-clang/bin/clang" ]]; then
+            rm -rf "$dest"
+            mkdir -p "$dest"
+            archive="$RUNNER_TEMP/clang-esp-19.1.2_20250312-x86_64-linux-gnu.tar.xz"
+            curl -fsSL -o "$archive" \
+              https://github.com/espressif/llvm-project/releases/download/esp-19.1.2_20250312/clang-esp-19.1.2_20250312-x86_64-linux-gnu.tar.xz
+            printf '%s  %s\n' \
+              '8546cd8ac0596835fbe3970d7c8ed6a842713ab948b759525756867f3bc0a5ef' \
+              "$archive" | sha256sum -c -
+            tar -xJf "$archive" -C "$dest"
+            rm -f "$archive"
+          fi
+          test -x "$dest/esp-clang/bin/clang"
       - name: Restore ESP-IDF image
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
@@ -140,11 +195,13 @@ jobs:
           key: idf-release-v5.5-882e5083f193
       - name: Load ESP-IDF image
         run: |
+          set -euo pipefail
+          engine="$(command -v podman || command -v docker)"
           if [[ -s "$RUNNER_TEMP/idf.tar" ]]; then
-              docker load -i "$RUNNER_TEMP/idf.tar"
+              "$engine" load -i "$RUNNER_TEMP/idf.tar"
           else
-              docker pull docker.io/espressif/idf:release-v5.5
-              docker save -o "$RUNNER_TEMP/idf.tar" docker.io/espressif/idf:release-v5.5
+              "$engine" pull docker.io/espressif/idf:release-v5.5
+              "$engine" save -o "$RUNNER_TEMP/idf.tar" docker.io/espressif/idf:release-v5.5
           fi
       - name: Restore managed components
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
@@ -161,7 +218,11 @@ jobs:
       - name: Use placeholder build credentials
         run: cp firmware/sdkconfig.local.example firmware/sdkconfig.local
       - name: Build vocat firmware
-        run: ./blood/bin/lark fw build
+        run: |
+          export BLOOD_ESP_BIN="$HOME/.blood/blood-esp/blood-esp"
+          export BLOOD_ESP_STD_STORE="$HOME/.blood/blood-esp/std-store"
+          export ESP_CLANG_BIN="$HOME/.cache/esp-clang-19.1.2_20250312/esp-clang/bin"
+          ./blood/bin/lark fw build
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: firmware
