@@ -441,3 +441,187 @@ test "http: /remote Calendar tab, bulk wall-calendar parse, duplicate detection,
         assert res.1?
     }
 }
+
+test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machine, and voice guard" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()) } {
+        let tmp = std.test.TempDir.with_prefix("lark-http-htmx-wasm")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        let (router, tok) = build_test_router(tmp.path())?
+        let cfg = HttpConfig {
+            host: "127.0.0.1",
+            port: 0u16,
+            admin_token: "admin-secret",
+            data_dir: tmp.path().clone(),
+        }
+        let srv = HttpServer.start(cfg, move router)?
+        let port = srv.bound_port()
+        let handle = srv.handle()
+        defer HttpHandle.release(move handle)
+        let slot = srv.into_slot()
+        defer release_slot(move slot)
+
+        let res = scope {
+            let t_srv = fork { serve_slot(slot.share()) }
+            let ok_ready = handle.wait_ready(5_000_000_000u64)
+            let base = "http://127.0.0.1:${port}"
+            let hdr_get = [("X-Lark-Remote-Token", tok.clone())]
+            let hdr_htmx_get = [("X-Lark-Remote-Token", tok.clone()), ("HX-Request", "true")]
+            let hdr_htmx_form = [
+                ("X-Lark-Remote-Token", tok.clone()),
+                ("HX-Request", "true"),
+                ("Content-Type", "application/x-www-form-urlencoded"),
+            ]
+            let hdr_json = [("X-Lark-Remote-Token", tok.clone()), ("Content-Type", "application/json")]
+            let check_res: Result<Option<str>, HttpError> = try {
+                // 1. Full SSR page includes Virtual VoCat dock (hx-preserve), HTMX 4 scripts, and SSE bridge.
+                let page_r = do_http(.Get, "${base}/remote", hdr_get, .None)?
+                let page_html = std.text.from_utf8_lossy(page_r.body.view_of())
+
+                // 2. Vendored HTMX 4 scripts + freestanding vocat.wasm serve cleanly.
+                let htmx_r = do_http(.Get, "${base}/remote/htmx.min.js", [], .None)?
+                let sse_js_r = do_http(.Get, "${base}/remote/hx-sse.min.js", [], .None)?
+                let wasm_r = do_http(.Get, "${base}/remote/vocat.wasm", [], .None)?
+                let wasm_magic_ok = wasm_r.body.len() > 1000u64
+                    && wasm_r.body[0] == 0x00u8
+                    && wasm_r.body[1] == 0x61u8
+                    && wasm_r.body[2] == 0x73u8
+                    && wasm_r.body[3] == 0x6du8
+
+                // 3. HTMX 4 tab navigation returns <hx-partial> envelopes and omits #vocat-dock (preserving WASM).
+                let tab_r = do_http(.Get, "${base}/remote?tab=notes", hdr_htmx_get, .None)?
+                let tab_html = std.text.from_utf8_lossy(tab_r.body.view_of())
+
+                // 4. HTMX 4 form action returns 200 <hx-partial> morphs instead of 303 PRG.
+                let act_r = do_http(
+                    .Post,
+                    "${base}/remote/action",
+                    hdr_htmx_form,
+                    .Some("csrf_token=${tok}&action=timer_add&tab=status&label=Tea&minutes=4"),
+                )?
+                let act_html = std.text.from_utf8_lossy(act_r.body.view_of())
+
+                // 5. GET /remote/api/vocat/state returns decodable MSG_UI_STATE for virtual dial.
+                let st_r = do_http(.Get, "${base}/remote/api/vocat/state", hdr_get, .None)?
+                let st_txt = std.text.from_utf8_lossy(st_r.body.view_of())
+
+                // 6. POST /remote/api/vocat/tap drives virtual VoCat through shared handle_pointer (home -> menu -> home).
+                let tap_menu = do_http(
+                    .Post,
+                    "${base}/remote/api/vocat/tap",
+                    hdr_json,
+                    .Some("{\"station\":\"virtual\",\"action\":\"menu-open\",\"arg\":\"menu\"}"),
+                )?
+                let tap_menu_txt = std.text.from_utf8_lossy(tap_menu.body.view_of())
+                let tap_menu_json = match (try std.json.Value.parse(tap_menu_txt)) {
+                    .Ok(v) => v,
+                    .Err(_) => fail http_error(500u16, "bad tap json"),
+                }
+                let menu_b64 = match tap_menu_json.get_view("ui_state_b64") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                let menu_raw = match (try std.enc.base64_decode_vec(std.bytes.of_str(menu_b64).view_of(), std.enc.Base64.Standard)) {
+                    .Ok(v) => move v,
+                    .Err(_) => [],
+                }
+                let menu_screen_ok = match lark_ui.decode_ui_state(menu_raw.view_of()) {
+                    .Some(ui) => ui.screen == "menu" && !ui.items.is_empty(),
+                    .None => false,
+                }
+
+                let tap_back = do_http(
+                    .Post,
+                    "${base}/remote/api/vocat/tap",
+                    hdr_json,
+                    .Some("{\"station\":\"virtual\",\"action\":\"menu-back\",\"arg\":\"\"}"),
+                )?
+                let tap_back_json = match (try std.json.Value.parse(std.text.from_utf8_lossy(tap_back.body.view_of()))) {
+                    .Ok(v) => v,
+                    .Err(_) => fail http_error(500u16, "bad back json"),
+                }
+                let back_b64 = match tap_back_json.get_view("ui_state_b64") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                let back_raw = match (try std.enc.base64_decode_vec(std.bytes.of_str(back_b64).view_of(), std.enc.Base64.Standard)) {
+                    .Ok(v) => move v,
+                    .Err(_) => [],
+                }
+                let back_screen_ok = match lark_ui.decode_ui_state(back_raw.view_of()) {
+                    .Some(ui) => ui.screen == "home",
+                    .None => false,
+                }
+
+                // 7. Phase 3 /remote/api/vocat/voice enforces auth (401) and PCM bounds (400).
+                let voice_unauth = do_http(
+                    .Post,
+                    "${base}/remote/api/vocat/voice",
+                    [("Content-Type", "application/json")],
+                    .Some("{\"station\":\"virtual\",\"pcm16_b64\":\"AAAA\"}"),
+                )?
+                let voice_short = do_http(
+                    .Post,
+                    "${base}/remote/api/vocat/voice",
+                    hdr_json,
+                    .Some("{\"station\":\"virtual\",\"pcm16_b64\":\"AAAA\"}"),
+                )?
+
+                let diag: Option<str> = if page_r.status != 200u16 {
+                    .Some("page status ${page_r.status}")
+                } else if !page_html.contains("id=\"vocat-dock\"") {
+                    .Some("missing vocat-dock")
+                } else if !page_html.contains("hx-preserve=\"true\"") {
+                    .Some("missing hx-preserve")
+                } else if !page_html.contains("hx-sse:connect=\"/remote/events?tab=status\"") {
+                    .Some("missing hx-sse:connect")
+                } else if !page_html.contains("/remote/htmx.min.js") {
+                    .Some("missing htmx.min.js script")
+                } else if !page_html.contains("/remote/hx-sse.min.js") {
+                    .Some("missing hx-sse.min.js script")
+                } else if htmx_r.status != 200u16 || htmx_r.body.len() <= 10_000u64 {
+                    .Some("htmx_r status=${htmx_r.status} len=${htmx_r.body.len()}")
+                } else if sse_js_r.status != 200u16 || sse_js_r.body.len() <= 1_000u64 {
+                    .Some("sse_js_r status=${sse_js_r.status} len=${sse_js_r.body.len()}")
+                } else if wasm_r.status != 200u16 || !wasm_magic_ok {
+                    .Some("wasm_r status=${wasm_r.status} len=${wasm_r.body.len()}")
+                } else if tab_r.status != 200u16 {
+                    .Some("tab_r status=${tab_r.status}")
+                } else if !tab_html.contains("<hx-partial hx-target=\"#tabs-nav\"") {
+                    .Some("tab_html missing tabs-nav partial")
+                } else if !tab_html.contains("<hx-partial hx-target=\"#remote-tab-body\"") {
+                    .Some("tab_html missing tab-body partial")
+                } else if !tab_html.contains("<hx-partial hx-target=\"#sse-bridge\"") {
+                    .Some("tab_html missing sse-bridge partial")
+                } else if tab_html.contains("id=\"vocat-dock\"") {
+                    .Some("tab_html should not re-emit vocat-dock")
+                } else if act_r.status != 200u16 {
+                    .Some("act_r status=${act_r.status}")
+                } else if !act_html.contains("<hx-partial hx-target=\"#flash-region\"") {
+                    .Some("act_html missing flash partial")
+                } else if !act_html.contains("Timer set.") || !act_html.contains("Tea") {
+                    .Some("act_html missing timer content")
+                } else if st_r.status != 200u16 || !st_txt.contains("\"virtual\":") {
+                    .Some("st_r failed")
+                } else if tap_menu.status != 200u16 || !menu_screen_ok {
+                    .Some("tap_menu failed status=${tap_menu.status} body=${tap_menu_txt}")
+                } else if tap_back.status != 200u16 || !back_screen_ok {
+                    .Some("tap_back failed")
+                } else if voice_unauth.status != 401u16 {
+                    .Some("voice_unauth=${voice_unauth.status}")
+                } else if voice_short.status != 400u16 {
+                    .Some("voice_short=${voice_short.status}")
+                } else {
+                    .None
+                }
+                diag
+            }
+            handle.shutdown()
+            std.tasks.Task.join_ok(move t_srv)
+            (ok_ready, check_res)
+        }
+        assert res.0
+        let err_opt = res.1?
+        assert (err_opt ?? "") == ""
+    }
+}

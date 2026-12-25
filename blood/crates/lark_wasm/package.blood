@@ -1,0 +1,20 @@
+Package {
+    name: "lark_wasm"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "lark_ui", source: .Path { path: "../lark_ui" }, caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "vocat_open",
+            "vocat_close",
+            "vocat_apply_state",
+            "vocat_set_local_status",
+            "vocat_set_vu_bars",
+            "vocat_tick",
+            "vocat_hit_index",
+            "vocat_hit_test",
+        ]
+    }
+}

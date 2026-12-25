@@ -1,0 +1,63 @@
+/// Native unit tests for `lark_wasm` virtual VoCat rendering, dirty rects, VU bars, and hit-testing.
+namespace lark_wasm
+
+test "lark_wasm: open, apply UiState, tick RGBA blit, VU bars, and hit-test round-trip" {
+    let handle = vocat_open()
+    assert handle != 0u64
+    defer { let _ = vocat_close(handle) }
+
+    let ui = lark_ui.UiState {
+        screen: "home",
+        rev: 3u16,
+        status: "idle",
+        station_name: "Kitchen",
+        unix_ms: 1766700000000i64,
+        tz_offset_secs: 28800i64,
+        weather_text: "22C CLEAR",
+        show_intercom: true,
+        auto_listen: true,
+        volume: 60u8,
+    }
+    let wire = lark_ui.encode_ui_state(ui)
+    assert vocat_apply_state(handle, 1000u64, wire.view_of()) == 1u32
+
+    let rgba: Vec<u8> = Vec.with_capacity(lark_ui.SCREEN_PIXELS * 4u64)
+    for _ in 0u64..(lark_ui.SCREEN_PIXELS * 4u64) { rgba.push(0u8) }
+    let dirty: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+
+    let flags = vocat_tick(handle, 1000u64, -1i32, 1u32, 0u32, mut rgba, mut dirty)
+    assert (flags & TICK_FLAG_DIRTY) != 0u32
+    assert dirty[2] == 360u16 && dirty[3] == 360u16
+    // Alpha channel is fully opaque across the rendered 360x360 canvas.
+    assert rgba[3] == 255u8
+    assert rgba[(180u64 * 360u64 + 180u64) * 4u64 + 3u64] == 255u8
+
+    // Second tick at same millisecond without changes is a no-op (0% idle CPU).
+    let flags2 = vocat_tick(handle, 1000u64, -1i32, 1u32, 0u32, mut rgba, mut dirty)
+    assert (flags2 & TICK_FLAG_DIRTY) == 0u32
+
+    // Center dial hits "listen", bottom-left hits CALL, bottom-right hits MENU.
+    assert vocat_hit_index(handle, 180i32, 150i32) >= 0i32
+    let idx = vocat_hit_index(handle, 230i32, 285i32)
+    assert idx >= 0i32
+    let hit_buf: [u8; 128] = [0u8; 128]
+    let n = vocat_hit_test(handle, 230i32, 285i32, mut hit_buf)
+    assert n > 0u32
+    let hit_str = std.text.from_utf8_lossy(hit_buf[0u64..n.to_u64()])
+    assert hit_str.contains("\tmenu-open\tmenu")
+
+    // Local speaking status + live VU bars trigger partial dirty rect + speaker VU flag.
+    let cap = std.bytes.of_str("Dinner is ready in five minutes.")
+    assert vocat_set_local_status(handle, 2000u64, 3u32, cap.view_of()) == 1u32
+    let f_full = vocat_tick(handle, 2000u64, -1i32, 1u32, 0u32, mut rgba, mut dirty)
+    assert (f_full & TICK_FLAG_DIRTY) != 0u32
+    assert (f_full & TICK_FLAG_NEEDS_ANIM) != 0u32
+    assert (f_full & TICK_FLAG_VU_SPEAKER) != 0u32
+
+    let bars: [u8; 12] = [20u8, 80u8, 160u8, 220u8, 190u8, 130u8, 90u8, 140u8, 200u8, 170u8, 100u8, 40u8]
+    assert vocat_set_vu_bars(handle, bars) == 1u32
+    let f_anim = vocat_tick(handle, 2032u64, -1i32, 1u32, 0u32, mut rgba, mut dirty)
+    assert (f_anim & TICK_FLAG_DIRTY) != 0u32
+    // Partial animation redraw does not repaint the full 360x360 screen.
+    assert (dirty[3] - dirty[1]) < 200u16
+}

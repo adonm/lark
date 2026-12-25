@@ -328,6 +328,24 @@ pub fn run_check_blood(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sy
     run_process_env(blood_bin, ["load", "."], blood_dir, [], ["CC"])?
     run_process_env(blood_bin, ["check"], blood_dir, [], ["CC"])?
     run_process_env(blood_bin, ["lint", "crates/"], blood_dir, [], ["CC"])?
+    let home = std.sys.Env.var("HOME") ?? ""
+    let wasm_ld_fallbacks: [str; 1] = [
+        if home.is_empty() { "" } else { "${home}/.local/bin/wasm-ld" },
+    ]
+    if resolve_host_binary("BLOOD_WASM_LD", "wasm-ld", wasm_ld_fallbacks) is .Some(wld) {
+        try {
+            std.sys.Fs.make_dir_all(std.path.join(blood_dir, "bin"))?
+        } catch {
+            std.sys.IoError { .. } => fail CliError.Io { msg: "unable to create blood/bin directory" },
+        }
+        run_process_env(
+            blood_bin,
+            ["build", "lark_wasm", "--emit", "cdylib", "--target", "wasm32-unknown-unknown", "--release", "-o", "bin/vocat.wasm"],
+            blood_dir,
+            [("BLOOD_WASM_LD", wld)],
+            ["CC"],
+        )?
+    }
     run_process_env(
         blood_bin,
         [
@@ -336,6 +354,7 @@ pub fn run_check_blood(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sy
             "crates/lark_dsp/",
             "crates/lark_pixel/",
             "crates/lark_ui/",
+            "crates/lark_wasm/",
             "crates/lark_db/",
             "crates/lark_onnx/",
             "crates/lark_server/src/edge/",

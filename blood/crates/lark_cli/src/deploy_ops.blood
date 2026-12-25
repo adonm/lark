@@ -394,6 +394,7 @@ pub fn run_host_deploy(
 
     let built_larkd = std.path.join(blood_bin_dir, "larkd")
     let built_lark = std.path.join(blood_bin_dir, "lark")
+    let built_vocat_wasm = std.path.join(blood_bin_dir, "vocat.wasm")
     let _ = run_cmd_checked(
         blood_bin,
         ["build", "--opt", "3", "--lto", "thin", "lark_daemon.main", "-o", built_larkd.clone()],
@@ -408,15 +409,49 @@ pub fn run_host_deploy(
         true,
         true,
     )?
+    let wasm_ld_fallbacks: [str; 1] = [
+        if home.is_empty() { "" } else { std.path.join(home, ".local/bin/wasm-ld") },
+    ]
+    if resolve_host_binary("BLOOD_WASM_LD", "wasm-ld", wasm_ld_fallbacks) is .Some(wld) {
+        run_process_env(
+            blood_bin,
+            ["build", "lark_wasm", "--emit", "cdylib", "--target", "wasm32-unknown-unknown", "--release", "-o", built_vocat_wasm.clone()],
+            blood_dir,
+            [("BLOOD_WASM_LD", wld)],
+            ["CC"],
+        )?
+    }
 
     // Atomic binary installation into ~/.local/share/lark/bin/ + symlink ~/.local/share/lark/lark -> bin/lark.
     let inst_larkd = std.path.join(bin_dir, "larkd")
     let inst_lark = std.path.join(bin_dir, "lark")
+    let remote_dir = std.path.join(data_dir, "remote")
+    try {
+        std.sys.Fs.make_dir_all(remote_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to create Lark remote asset directory" },
+    }
     let _ = run_cmd_checked("install", ["-m", "700", built_larkd, "${inst_larkd}.new"], "", false, false)?
     let _ = run_cmd_checked("mv", ["-f", "${inst_larkd}.new", inst_larkd.clone()], "", false, false)?
     let _ = run_cmd_checked("install", ["-m", "755", built_lark, "${inst_lark}.new"], "", false, false)?
     let _ = run_cmd_checked("mv", ["-f", "${inst_lark}.new", inst_lark.clone()], "", false, false)?
     let _ = run_cmd_checked("ln", ["-sfn", "--", inst_lark, std.path.join(data_dir, "lark")], "", false, false)?
+
+    // Install HTMX 4 scripts and compiled virtual VoCat WASM module for /remote.
+    let remote_src = std.path.join(repo_dir, "assets/remote")
+    for asset_name in ["htmx.min.js", "hx-sse.min.js"] {
+        let src_p = std.path.join(remote_src, asset_name)
+        let dst_p = std.path.join(remote_dir, asset_name)
+        if (try std.sys.Fs.exists(src_p)).ok() ?? false {
+            let _ = run_cmd_checked("install", ["-m", "644", src_p, "${dst_p}.new"], "", false, false)?
+            let _ = run_cmd_checked("mv", ["-f", "${dst_p}.new", dst_p], "", false, false)?
+        }
+    }
+    if (try std.sys.Fs.exists(built_vocat_wasm)).ok() ?? false {
+        let dst_wasm = std.path.join(remote_dir, "vocat.wasm")
+        let _ = run_cmd_checked("install", ["-m", "644", built_vocat_wasm, "${dst_wasm}.new"], "", false, false)?
+        let _ = run_cmd_checked("mv", ["-f", "${dst_wasm}.new", dst_wasm], "", false, false)?
+    }
 
     // Ensure lark.env and systemd unit exist and are up to date.
     let _ = write_env_file(env_file)?

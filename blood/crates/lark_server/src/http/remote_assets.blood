@@ -567,21 +567,86 @@ button {
   justify-content: space-between;
   gap: 0.5rem;
 }
+.vocat-dock {
+  margin-block-end: 1rem;
+}
+.vocat-layout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1.15rem;
+}
+.vocat-bezel {
+  flex: 0 0 auto;
+  inline-size: min(220px, 62vw);
+  aspect-ratio: 1 / 1;
+  padding: 8px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 32% 28%, #2a2e38, #14161b 70%, #090a0d);
+  border: 1px solid var(--border);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35), inset 0 1px 1px rgba(255, 255, 255, 0.08);
+  display: grid;
+  place-items: center;
+}
+.vocat-canvas {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+  border-radius: 50%;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  background: #0e0f12;
+}
+.vocat-controls {
+  flex: 1 1 15rem;
+  min-inline-size: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+.vocat-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+.vocat-talk-btn[data-active="recording"] {
+  background: #f24e4e;
+  color: #fff;
+}
+.vocat-talk-btn[data-active="thinking"] {
+  background: #68a8f5;
+  color: #0e0f12;
+}
+.vocat-talk-btn[data-active="speaking"] {
+  background: #4ee0a8;
+  color: #0e0f12;
+}
+.vocat-caption {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--muted-fg);
+  line-height: 1.4;
+}
 "#
 
-/// Minimal progressive-enhancement SSE, accessible validation, range slider, and wall-calendar paste script (`GET /remote/live.js`).
-pub const REMOTE_LIVE_JS: str = r#"/* Lark Household Instrument — progressive SSE sync, validation ARIA bridge & wall-calendar bulk paste (zero dependencies). */
+/// Progressive HTMX 4 SSE bridge, pure-Blood WASM Virtual VoCat dial, Phase 3 WebAudio voice turn,
+/// accessible validation, range slider, and wall-calendar paste script (`GET /remote/live.js`).
+pub const REMOTE_LIVE_JS: str = r##"/* Lark Household Instrument — HTMX 4 SSE guard, WASM Virtual VoCat dial, WebAudio voice turn & wall-calendar bulk paste. */
 (function () {
   "use strict";
   var supportsAccent = typeof CSS !== "undefined" && CSS.supports && CSS.supports("accent-color", "auto");
-  document.querySelectorAll('input[type="range"][data-readout]').forEach(function (el) {
+  function syncRangeEl(el) {
     var out = document.getElementById(el.getAttribute("data-readout"));
-    var sync = function () {
-      if (out) out.textContent = el.value + "%";
-      if (!supportsAccent) el.style.setProperty("--progress", el.value + "%");
-    };
-    sync();
-    el.addEventListener("input", sync);
+    if (out) out.textContent = el.value + "%";
+    if (!supportsAccent) el.style.setProperty("--progress", el.value + "%");
+  }
+  document.querySelectorAll('input[type="range"][data-readout]').forEach(syncRangeEl);
+  document.addEventListener("input", function (ev) {
+    if (ev.target && ev.target.matches && ev.target.matches('input[type="range"][data-readout]')) {
+      syncRangeEl(ev.target);
+    }
   });
 
   // Accessible :user-invalid <-> aria-invalid + aria-describedby bridge with single polite live announcer
@@ -870,22 +935,507 @@ pub const REMOTE_LIVE_JS: str = r#"/* Lark Household Instrument — progressive 
     });
   }
 
-  if (typeof EventSource === "undefined") return;
-  var lastPayload = "";
-  var es = new EventSource("/remote/events");
-  es.addEventListener("state", function (ev) {
-    if (!lastPayload) {
-      lastPayload = ev.data;
+  // Preserve user typing/preview during background HTMX 4 SSE HTML morphs (always allow ui_state).
+  document.addEventListener("htmx:sse:before:message", function (ev) {
+    var msg = ev.detail && ev.detail.message;
+    if (!msg || msg.event) return;
+    if (previewWrap && !previewWrap.hidden) {
+      ev.detail.cancelled = true;
       return;
     }
-    if (ev.data === lastPayload) return;
-    lastPayload = ev.data;
-    if (previewWrap && !previewWrap.hidden) return;
     var active = document.activeElement;
     if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT")) {
+      if (!active.closest || !active.closest("#vocat-dock")) {
+        ev.detail.cancelled = true;
+      }
+    }
+  });
+
+  // ---- Pure-Blood WASM Virtual VoCat Dial + Phase 3 WebAudio Voice Station ----
+  var dock = document.getElementById("vocat-dock");
+  var canvas = document.getElementById("vocat-canvas");
+  if (!dock || !canvas || typeof WebAssembly === "undefined") return;
+
+  var targetSel = document.getElementById("vocat-target");
+  var talkBtn = document.getElementById("vocat-talk-btn");
+  var stopBtn = document.getElementById("vocat-stop-btn");
+  var badgeEl = document.getElementById("vocat-state-badge");
+  var captionEl = document.getElementById("vocat-caption");
+  var ctx2d = canvas.getContext("2d");
+  if (!ctx2d) return;
+
+  var uiMap = {};
+  try {
+    var initParsed = JSON.parse(dock.getAttribute("data-init-ui") || "{}");
+    if (initParsed && initParsed.stations) uiMap = initParsed.stations;
+  } catch (_) {}
+
+  var wasm = null;
+  var handle = 0n;
+  var rgbaPtr = 0;
+  var dirtyPtr = 0;
+  var hitPtr = 0;
+  var vuPtr = 0;
+  var scratchPtr = 0;
+  var scratchCap = 0;
+  var pressedIdx = -1;
+  var rafId = 0;
+  var localPhase = "idle"; // idle | recording | thinking | speaking
+  var audioCtx = null;
+  var micStream = null;
+  var micSource = null;
+  var micProc = null;
+  var micAnalyser = null;
+  var micChunks = [];
+  var micSampleRate = 48000;
+  var speakerSource = null;
+  var speakerAnalyser = null;
+  var vuFreqBuf = new Uint8Array(64);
+  var vuBars = new Uint8Array(12);
+  var textEnc = new TextEncoder();
+  var textDec = new TextDecoder();
+
+  function remoteToken() {
+    var hidden = document.getElementById("vocat-csrf");
+    if (hidden && hidden.value) return hidden.value;
+    var inp = document.querySelector('input[name="csrf_token"]');
+    return inp ? inp.value : "";
+  }
+
+  function currentTarget() {
+    return (targetSel && targetSel.value) || "virtual";
+  }
+
+  function b64ToBytes(b64) {
+    var bin = atob(b64);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function bytesToB64(bytes) {
+    var parts = [];
+    var step = 0x8000;
+    for (var i = 0; i < bytes.length; i += step) {
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + step)));
+    }
+    return btoa(parts.join(""));
+  }
+
+  function ensureScratch(len) {
+    if (!wasm || len <= scratchCap) return scratchPtr;
+    if (scratchPtr) wasm.blood_free(scratchPtr, scratchCap);
+    var next = Math.max(4096, len);
+    scratchPtr = wasm.blood_alloc(next, 8) >>> 0;
+    scratchCap = next;
+    return scratchPtr;
+  }
+
+  function setPhaseUi(phase, text) {
+    localPhase = phase;
+    if (badgeEl) {
+      badgeEl.setAttribute("data-state", phase === "idle" ? "online" : phase);
+      badgeEl.textContent = phase === "idle" ? "LIVE" : phase.toUpperCase();
+    }
+    if (talkBtn) {
+      talkBtn.setAttribute("data-active", phase);
+      if (phase === "recording") {
+        talkBtn.textContent = "Tap to Send";
+        talkBtn.disabled = false;
+      } else if (phase === "thinking") {
+        talkBtn.textContent = "Thinking...";
+        talkBtn.disabled = true;
+      } else if (phase === "speaking") {
+        talkBtn.textContent = "Speaking...";
+        talkBtn.disabled = false;
+      } else {
+        talkBtn.textContent = "Tap to Talk";
+        talkBtn.disabled = false;
+      }
+    }
+    if (stopBtn) stopBtn.hidden = (phase === "idle");
+    if (captionEl && typeof text === "string") captionEl.textContent = text;
+  }
+
+  function applyB64State(b64) {
+    if (!wasm || !handle || !b64) return;
+    var raw = b64ToBytes(b64);
+    var ptr = ensureScratch(raw.length);
+    new Uint8Array(wasm.memory.buffer, ptr, raw.length).set(raw);
+    wasm.vocat_apply_state(handle, BigInt(Date.now()), ptr, raw.length);
+    scheduleTick(true);
+  }
+
+  function setWasmLocalStatus(code, caption) {
+    if (!wasm || !handle) return;
+    var capBytes = caption ? textEnc.encode(caption) : new Uint8Array(0);
+    var ptr = capBytes.length ? ensureScratch(capBytes.length) : 0;
+    if (capBytes.length) new Uint8Array(wasm.memory.buffer, ptr, capBytes.length).set(capBytes);
+    wasm.vocat_set_local_status(handle, BigInt(Date.now()), code, ptr, capBytes.length);
+    scheduleTick(true);
+  }
+
+  function pumpAnalyserVu(analyser) {
+    if (!wasm || !handle || !analyser) return;
+    analyser.getByteFrequencyData(vuFreqBuf);
+    for (var b = 0; b < 12; b++) {
+      var idx = 1 + b * 2;
+      var v = Math.max(vuFreqBuf[idx] || 0, vuFreqBuf[idx + 1] || 0);
+      vuBars[b] = Math.min(255, Math.round(v * 1.15));
+    }
+    new Uint8Array(wasm.memory.buffer, vuPtr, 12).set(vuBars);
+    wasm.vocat_set_vu_bars(handle, vuPtr, 12);
+  }
+
+  function tickFrame(forceFull) {
+    rafId = 0;
+    if (!wasm || !handle) return;
+    if (localPhase === "recording" && micAnalyser) pumpAnalyserVu(micAnalyser);
+    else if (localPhase === "speaking" && speakerAnalyser) pumpAnalyserVu(speakerAnalyser);
+
+    var flags = wasm.vocat_tick(
+      handle,
+      BigInt(Date.now()),
+      pressedIdx,
+      1,
+      forceFull ? 1 : 0,
+      rgbaPtr,
+      360 * 360 * 4,
+      dirtyPtr,
+      4
+    ) >>> 0;
+
+    if (flags & 1) {
+      var dirty = new Uint16Array(wasm.memory.buffer, dirtyPtr, 4);
+      var x0 = dirty[0], y0 = dirty[1], x1 = dirty[2], y1 = dirty[3];
+      if (x1 > x0 && y1 > y0) {
+        var view = new Uint8ClampedArray(wasm.memory.buffer, rgbaPtr, 360 * 360 * 4);
+        var img = new ImageData(view, 360, 360);
+        ctx2d.putImageData(img, 0, 0, x0, y0, x1 - x0, y1 - y0);
+      }
+    }
+    if ((flags & 2) || localPhase !== "idle") {
+      rafId = requestAnimationFrame(function () { tickFrame(false); });
+    }
+  }
+
+  function scheduleTick(forceFull) {
+    if (rafId) {
+      if (forceFull) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      } else {
+        return;
+      }
+    }
+    rafId = requestAnimationFrame(function () { tickFrame(!!forceFull); });
+  }
+
+  function stopAudioResources() {
+    if (speakerSource) {
+      try { speakerSource.stop(); } catch (_) {}
+      speakerSource = null;
+    }
+    speakerAnalyser = null;
+    if (micProc) {
+      try { micProc.disconnect(); } catch (_) {}
+      micProc = null;
+    }
+    if (micSource) {
+      try { micSource.disconnect(); } catch (_) {}
+      micSource = null;
+    }
+    micAnalyser = null;
+    if (micStream) {
+      micStream.getTracks().forEach(function (t) { t.stop(); });
+      micStream = null;
+    }
+  }
+
+  function cancelLocalVoice() {
+    stopAudioResources();
+    micChunks = [];
+    setPhaseUi("idle", "Ready.");
+    var cur = uiMap[currentTarget()];
+    if (cur) applyB64State(cur);
+    else setWasmLocalStatus(0, "");
+  }
+
+  function resampleTo16kS16(chunks, srcRate) {
+    var total = 0;
+    for (var i = 0; i < chunks.length; i++) total += chunks[i].length;
+    var mono = new Float32Array(total);
+    var off = 0;
+    for (var j = 0; j < chunks.length; j++) {
+      mono.set(chunks[j], off);
+      off += chunks[j].length;
+    }
+    var ratio = srcRate / 16000;
+    var outLen = Math.max(1, Math.floor(mono.length / ratio));
+    var out = new Int16Array(outLen);
+    for (var k = 0; k < outLen; k++) {
+      var pos = k * ratio;
+      var i0 = Math.floor(pos);
+      var i1 = Math.min(mono.length - 1, i0 + 1);
+      var frac = pos - i0;
+      var s = mono[i0] * (1 - frac) + mono[i1] * frac;
+      s = Math.max(-1, Math.min(1, s));
+      out[k] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
+    }
+    return new Uint8Array(out.buffer);
+  }
+
+  function startBrowserVoiceCapture() {
+    if (localPhase === "thinking") return;
+    if (localPhase === "recording") {
+      finishBrowserVoiceCapture();
       return;
     }
-    window.location.reload();
+    if (localPhase === "speaking") {
+      cancelLocalVoice();
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setPhaseUi("idle", "Microphone capture requires HTTPS or localhost.");
+      return;
+    }
+    var AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!audioCtx) audioCtx = new AudioCtx();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+
+    setPhaseUi("recording", "Listening... tap SEND on the dial or button when done.");
+    setWasmLocalStatus(1, "");
+    micChunks = [];
+    navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } })
+      .then(function (stream) {
+        if (localPhase !== "recording") {
+          stream.getTracks().forEach(function (t) { t.stop(); });
+          return;
+        }
+        micStream = stream;
+        micSampleRate = audioCtx.sampleRate || 48000;
+        micSource = audioCtx.createMediaStreamSource(stream);
+        micAnalyser = audioCtx.createAnalyser();
+        micAnalyser.fftSize = 128;
+        micProc = audioCtx.createScriptProcessor(4096, 1, 1);
+        micProc.onaudioprocess = function (e) {
+          if (localPhase !== "recording") return;
+          var ch = e.inputBuffer.getChannelData(0);
+          micChunks.push(new Float32Array(ch));
+          // Cap browser capture at ~20 seconds to match VoCat monologue cap.
+          if (micChunks.length * 4096 / micSampleRate >= 20) {
+            finishBrowserVoiceCapture();
+          }
+        };
+        micSource.connect(micAnalyser);
+        micAnalyser.connect(micProc);
+        micProc.connect(audioCtx.destination);
+        scheduleTick(true);
+      })
+      .catch(function () {
+        cancelLocalVoice();
+        setPhaseUi("idle", "Microphone permission denied or unavailable.");
+      });
+  }
+
+  function finishBrowserVoiceCapture() {
+    if (localPhase !== "recording") return;
+    var chunks = micChunks;
+    var rate = micSampleRate;
+    stopAudioResources();
+    micChunks = [];
+    if (!chunks.length) {
+      cancelLocalVoice();
+      return;
+    }
+    var pcmBytes = resampleTo16kS16(chunks, rate);
+    setPhaseUi("thinking", "Transcribing with Parakeet...");
+    setWasmLocalStatus(2, "");
+
+    fetch("/remote/api/vocat/voice", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Lark-Remote-Token": remoteToken()
+      },
+      body: JSON.stringify({
+        station: currentTarget(),
+        pcm16_b64: bytesToB64(pcmBytes)
+      })
+    })
+      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, data: d }; }); })
+      .then(function (res) {
+        if (!res.ok || !res.data) {
+          cancelLocalVoice();
+          setPhaseUi("idle", (res.data && res.data.error) || "Voice turn failed.");
+          return;
+        }
+        var d = res.data;
+        var summary = d.transcript ? ('"' + d.transcript + '" -> ' + (d.reply || "")) : (d.reply || "Done.");
+        if (d.ui_state_b64) {
+          uiMap[currentTarget()] = d.ui_state_b64;
+          applyB64State(d.ui_state_b64);
+        }
+        if (d.audio_wav_b64 && audioCtx) {
+          setPhaseUi("speaking", summary);
+          var wavBytes = b64ToBytes(d.audio_wav_b64);
+          var copyBuf = wavBytes.buffer.slice(wavBytes.byteOffset, wavBytes.byteOffset + wavBytes.byteLength);
+          audioCtx.decodeAudioData(copyBuf).then(function (decoded) {
+            if (localPhase !== "speaking") return;
+            speakerAnalyser = audioCtx.createAnalyser();
+            speakerAnalyser.fftSize = 128;
+            speakerSource = audioCtx.createBufferSource();
+            speakerSource.buffer = decoded;
+            speakerSource.connect(speakerAnalyser);
+            speakerAnalyser.connect(audioCtx.destination);
+            speakerSource.onended = function () {
+              speakerSource = null;
+              speakerAnalyser = null;
+              setPhaseUi("idle", summary);
+              setWasmLocalStatus(0, "");
+            };
+            speakerSource.start(0);
+            scheduleTick(true);
+          }).catch(function () {
+            setPhaseUi("idle", summary);
+            setWasmLocalStatus(0, "");
+          });
+        } else {
+          setPhaseUi("idle", summary);
+          setWasmLocalStatus(0, "");
+        }
+      })
+      .catch(function () {
+        cancelLocalVoice();
+        setPhaseUi("idle", "Network error during voice turn.");
+      });
+  }
+
+  function dispatchDialTap(action, arg) {
+    if (localPhase === "recording") {
+      if (action === "rec-send") { finishBrowserVoiceCapture(); return; }
+      if (action === "rec-cancel") { cancelLocalVoice(); return; }
+    }
+    if (action === "listen" && currentTarget() === "virtual") {
+      startBrowserVoiceCapture();
+      return;
+    }
+    fetch("/remote/api/vocat/tap", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Lark-Remote-Token": remoteToken()
+      },
+      body: JSON.stringify({
+        station: currentTarget(),
+        action: action,
+        arg: arg || ""
+      })
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d && d.ui_state_b64) {
+          uiMap[currentTarget()] = d.ui_state_b64;
+          applyB64State(d.ui_state_b64);
+        }
+      })
+      .catch(function () {});
+  }
+
+  function canvasCoords(ev) {
+    var rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return { x: -1, y: -1 };
+    return {
+      x: Math.round((ev.clientX - rect.left) * 360 / rect.width),
+      y: Math.round((ev.clientY - rect.top) * 360 / rect.height)
+    };
+  }
+
+  canvas.addEventListener("pointerdown", function (ev) {
+    if (!wasm || !handle) return;
+    var pt = canvasCoords(ev);
+    pressedIdx = wasm.vocat_hit_index(handle, pt.x, pt.y);
+    if (pressedIdx >= 0) scheduleTick(true);
   });
+
+  canvas.addEventListener("pointerup", function (ev) {
+    if (!wasm || !handle) return;
+    var pt = canvasCoords(ev);
+    pressedIdx = -1;
+    var n = wasm.vocat_hit_test(handle, pt.x, pt.y, hitPtr, 512) >>> 0;
+    scheduleTick(true);
+    if (n > 0) {
+      var line = textDec.decode(new Uint8Array(wasm.memory.buffer, hitPtr, n));
+      var parts = line.split("\t");
+      if (parts.length >= 3) {
+        dispatchDialTap(parts[2], parts[3] || "");
+      }
+    }
+  });
+
+  canvas.addEventListener("pointercancel", function () {
+    if (pressedIdx !== -1) {
+      pressedIdx = -1;
+      scheduleTick(true);
+    }
+  });
+
+  if (targetSel) {
+    targetSel.addEventListener("change", function () {
+      if (localPhase !== "idle") cancelLocalVoice();
+      var b64 = uiMap[currentTarget()];
+      if (b64) applyB64State(b64);
+    });
+  }
+  if (talkBtn) talkBtn.addEventListener("click", startBrowserVoiceCapture);
+  if (stopBtn) stopBtn.addEventListener("click", cancelLocalVoice);
+
+  // Listen for live `ui_state` SSE events emitted by HTMX 4's hx-sse extension.
+  document.addEventListener("ui_state", function (ev) {
+    var raw = ev.detail && ev.detail.data;
+    if (!raw) return;
+    try {
+      var parsed = JSON.parse(raw);
+      if (parsed && parsed.stations) {
+        uiMap = parsed.stations;
+        if (localPhase === "idle") {
+          var b64 = uiMap[currentTarget()];
+          if (b64) applyB64State(b64);
+        }
+      }
+    } catch (_) {}
+  });
+
+  // Boot freestanding Blood `vocat.wasm` (zero imports).
+  function bootWasm(inst) {
+    wasm = inst.exports;
+    if (typeof wasm.__wasm_call_ctors === "function") wasm.__wasm_call_ctors();
+    handle = wasm.vocat_open();
+    rgbaPtr = wasm.blood_alloc(360 * 360 * 4, 16) >>> 0;
+    dirtyPtr = wasm.blood_alloc(8, 2) >>> 0;
+    hitPtr = wasm.blood_alloc(512, 1) >>> 0;
+    vuPtr = wasm.blood_alloc(12, 1) >>> 0;
+    setPhaseUi("idle", "Virtual VoCat ready — tap the dial or Talk.");
+    var initB64 = uiMap[currentTarget()];
+    if (initB64) applyB64State(initB64);
+    else scheduleTick(true);
+  }
+
+  fetch("/remote/vocat.wasm")
+    .then(function (r) {
+      if (!r.ok) throw new Error("vocat.wasm HTTP " + r.status);
+      if (WebAssembly.instantiateStreaming) {
+        return WebAssembly.instantiateStreaming(r, {}).catch(function () {
+          return fetch("/remote/vocat.wasm").then(function (r2) { return r2.arrayBuffer(); }).then(function (buf) {
+            return WebAssembly.instantiate(buf, {});
+          });
+        });
+      }
+      return r.arrayBuffer().then(function (buf) { return WebAssembly.instantiate(buf, {}); });
+    })
+    .then(function (res) { bootWasm(res.instance); })
+    .catch(function () {
+      if (captionEl) captionEl.textContent = "Virtual VoCat WASM unavailable.";
+    });
 })();
-"#
+"##

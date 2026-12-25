@@ -10,10 +10,14 @@ pub const REMOTE_PATH: str = "/remote"
 pub const REMOTE_COOKIE: str = "lark_remote"
 
 /// Strict Content-Security-Policy for the pure-Blood `/remote` mobile UI (zero CDN, zero inline JS).
-pub const REMOTE_CSP: str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+/// Permits `'wasm-unsafe-eval'` for the freestanding `lark_wasm` virtual VoCat dial and `blob:` for WebAudio TTS playback.
+pub const REMOTE_CSP: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
 /// Maximum JSON request body size accepted by admin and remote endpoints (1 MiB).
 pub const JSON_BODY_LIMIT: u64 = 1_048_576u64
+
+/// Maximum raw 16 kHz mono s16le PCM voice upload size for Phase 3 virtual VoCat turns (2 MiB ~= 65 s).
+pub const VOICE_BODY_LIMIT: u64 = 2_097_152u64
 
 /// Maximum UTF-8 encoded JSON byte size for a single memory entry (16 KiB).
 pub const MEMORY_MAX_BYTES: u64 = 16_384u64
@@ -76,6 +80,7 @@ pub enum HttpResponse {
     Sse {
         scope_id: str,
         raw_token: str,
+        tab: str = "status",
     },
 }
 
@@ -182,10 +187,11 @@ pub fn HttpResponse.from_error(err: HttpError) -> HttpResponse {
 }
 
 /// Creates a live SSE stream response for `/remote/events`.
-pub fn HttpResponse.sse(scope_id: str, raw_token: str) -> HttpResponse {
+pub fn HttpResponse.sse(scope_id: str, raw_token: str, tab: str = "status") -> HttpResponse {
     HttpResponse.Sse {
         scope_id: scope_id.clone(),
         raw_token: raw_token.clone(),
+        tab: tab.clone(),
     }
 }
 

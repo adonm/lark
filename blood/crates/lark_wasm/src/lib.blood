@@ -1,0 +1,312 @@
+/// Pure-Blood WebAssembly (`wasm32-unknown-unknown`) virtual VoCat instrument engine.
+///
+/// Compiles the exact same `lark_ui` 360x360 Braun/TE renderer, Departure Mono atlas,
+/// `MSG_UI_STATE` binary codec, 60 FPS ticker, 12-bar VU equalizer, and `HitBox` layout
+/// used on ESP32-S3 VoCat hardware into a zero-import browser `.wasm` module.
+namespace lark_wasm
+
+pub const TICK_FLAG_DIRTY: u32 = 1u32
+pub const TICK_FLAG_NEEDS_ANIM: u32 = 2u32
+pub const TICK_FLAG_VU_MIC: u32 = 4u32
+pub const TICK_FLAG_VU_SPEAKER: u32 = 8u32
+
+struct VocatState {
+    ui: lark_ui.UiState
+    fb: Vec<u16>
+    vu_bars: Vec<u8>
+    hits: Vec<lark_ui.HitBox>
+    state_epoch_ms: u64
+    last_pressed: i32
+    last_linked: bool
+    last_minute: i64
+    last_timer_sec: i64
+    needs_full: bool
+    vu_dirty: bool
+}
+
+priv fn make_initial_state() -> VocatState {
+    let fb: Vec<u16> = Vec.with_capacity(lark_ui.SCREEN_PIXELS)
+    let bg = lark_ui.col_bg()
+    for _ in 0u64..lark_ui.SCREEN_PIXELS {
+        fb.push(bg)
+    }
+    let vu: Vec<u8> = Vec.with_capacity(lark_ui.VU_BAR_COUNT)
+    for _ in 0u64..lark_ui.VU_BAR_COUNT {
+        vu.push(0u8)
+    }
+    VocatState {
+        ui: lark_ui.UiState {},
+        fb: move fb,
+        vu_bars: move vu,
+        hits: [],
+        state_epoch_ms: 0u64,
+        last_pressed: -1i32,
+        last_linked: true,
+        last_minute: -1i64,
+        last_timer_sec: -1i64,
+        needs_full: true,
+        vu_dirty: false,
+    }
+}
+
+/// Converts dirty pixels from SPI big-endian RGB565 (`lark_ui` framebuffer order) into RGBA8888.
+priv fn blit_rgb565_to_rgba(
+    fb: [u16],
+    dirty: lark_ui.DirtyRect,
+    mut rgba_out: [u8],
+) {
+    let sw = lark_ui.SCREEN_W.to_u64()
+    let sh = lark_ui.SCREEN_H.to_u64()
+    if rgba_out.len() < sw * sh * 4u64 { return }
+    let x0 = dirty.x0.to_u64()
+    let y0 = dirty.y0.to_u64()
+    let x1 = if dirty.x1.to_u64() > sw { sw } else { dirty.x1.to_u64() }
+    let y1 = if dirty.y1.to_u64() > sh { sh } else { dirty.y1.to_u64() }
+    if x0 >= x1 || y0 >= y1 { return }
+
+    for y in y0..y1 {
+        let row_off = y * sw
+        for x in x0..x1 {
+            let idx = row_off + x
+            let w = fb[idx]
+            let hi = w & 0x00ffu16
+            let lo = w >> 8u16
+            let r5 = (hi >> 3u16) & 0x1fu16
+            let g6 = ((hi & 0x07u16) << 3u16) | ((lo >> 5u16) & 0x07u16)
+            let b5 = lo & 0x1fu16
+            let dst = idx * 4u64
+            rgba_out[dst] = ((r5 << 3u16) | (r5 >> 2u16)).to_u8()
+            rgba_out[dst + 1u64] = ((g6 << 2u16) | (g6 >> 4u16)).to_u8()
+            rgba_out[dst + 2u64] = ((b5 << 3u16) | (b5 >> 2u16)).to_u8()
+            rgba_out[dst + 3u64] = 255u8
+        }
+    }
+}
+
+/// Allocates a new virtual VoCat instance and returns an opaque handle.
+@export("vocat_open")
+pub fn vocat_open() -> u64 {
+    std.hot.box_new<VocatState>(make_initial_state())
+}
+
+/// Frees a virtual VoCat instance created by `vocat_open`.
+@export("vocat_close")
+pub fn vocat_close(handle: u64) -> bool {
+    std.hot.try_box_drop<VocatState>(handle)
+}
+
+/// Decodes a binary `MSG_UI_STATE` payload into this virtual VoCat and marks it dirty.
+/// Returns `1` on success, `0` on invalid handle or malformed wire payload.
+@export("vocat_apply_state")
+pub fn vocat_apply_state(handle: u64, now_ms: u64, data: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<VocatState>(handle) else { return 0u32 }
+    defer { std.hot.box_put<VocatState>(handle, move s) }
+    let .Some(next_ui) = lark_ui.decode_ui_state(data) else { return 0u32 }
+    s.ui = move next_ui
+    s.state_epoch_ms = now_ms
+    s.needs_full = true
+    s.last_minute = -1i64
+    s.last_timer_sec = -1i64
+    1u32
+}
+
+/// Locally overrides the home screen status (`0=idle, 1=recording, 2=thinking, 3=speaking`)
+/// and optional caption so browser mic/TTS turns give instant 0 ms tactile feedback.
+@export("vocat_set_local_status")
+pub fn vocat_set_local_status(handle: u64, now_ms: u64, status_code: u32, caption_utf8: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<VocatState>(handle) else { return 0u32 }
+    defer { std.hot.box_put<VocatState>(handle, move s) }
+    s.ui.screen = "home"
+    if status_code == 1u32 {
+        s.ui.status = "recording"
+        s.ui.status_label = "LISTENING"
+        s.ui.vu_mode = 1u8
+        s.ui.subtle_listen = false
+    } else if status_code == 2u32 {
+        s.ui.status = "thinking"
+        s.ui.status_label = "THINKING"
+        s.ui.vu_mode = 0u8
+    } else if status_code == 3u32 {
+        s.ui.status = "speaking"
+        s.ui.status_label = "SPEAKING"
+        s.ui.vu_mode = 2u8
+    } else {
+        s.ui.status = "idle"
+        s.ui.status_label = ""
+        s.ui.vu_mode = 0u8
+    }
+    if !caption_utf8.is_empty() {
+        s.ui.caption = std.text.from_utf8_lossy(caption_utf8)
+    } else if status_code == 0u32 {
+        s.ui.caption = ""
+    }
+    s.ui.ticker_elapsed_ms = 0u64
+    s.state_epoch_ms = now_ms
+    s.needs_full = true
+    1u32
+}
+
+/// Updates the 12-bar VU meter levels (`0..255` per band) from browser WebAudio analysers.
+@export("vocat_set_vu_bars")
+pub fn vocat_set_vu_bars(handle: u64, bars: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<VocatState>(handle) else { return 0u32 }
+    defer { std.hot.box_put<VocatState>(handle, move s) }
+    let n = if bars.len() < lark_ui.VU_BAR_COUNT { bars.len() } else { lark_ui.VU_BAR_COUNT }
+    for i in 0u64..n {
+        if s.vu_bars[i] != bars[i] {
+            s.vu_bars[i] = bars[i]
+            s.vu_dirty = true
+        }
+    }
+    for i in n..lark_ui.VU_BAR_COUNT {
+        if s.vu_bars[i] != 0u8 {
+            s.vu_bars[i] = 0u8
+            s.vu_dirty = true
+        }
+    }
+    1u32
+}
+
+/// Advances one frame of the virtual VoCat and writes dirty RGBA8888 pixels into `rgba_out`.
+/// `dirty_out` must hold at least 4 `u16` values (`[x0, y0, x1, y1]`).
+/// Returns bitmask: bit 0 = dirty pixels written, bit 1 = needs_anim (keep rAF running),
+/// bit 2 = mic VU active, bit 3 = speaker VU active.
+@export("vocat_tick")
+pub fn vocat_tick(
+    handle: u64,
+    now_ms: u64,
+    pressed_idx: i32,
+    linked: u32,
+    force_full: u32,
+    mut rgba_out: [u8],
+    mut dirty_out: [u16],
+) -> u32 {
+    let .Some(s) = std.hot.try_box_take<VocatState>(handle) else { return 0u32 }
+    defer { std.hot.box_put<VocatState>(handle, move s) }
+
+    let is_linked = linked != 0u32
+    let elapsed_ms = if now_ms >= s.state_epoch_ms { now_ms - s.state_epoch_ms } else { 0u64 }
+
+    // Trigger full redraw when wall-clock minute or active countdown second rolls over.
+    let eff_unix_ms = if s.ui.unix_ms > 0i64 { s.ui.unix_ms + elapsed_ms.to_i64() } else { now_ms.to_i64() }
+    let cur_minute = (eff_unix_ms + s.ui.tz_offset_secs * 1000i64) / 60_000i64
+    let cur_timer_sec: i64 = if s.ui.timer_end_ms > 0i64 {
+        let rem = s.ui.timer_end_ms - eff_unix_ms
+        if rem > 0i64 { (rem + 999i64) / 1000i64 } else { 0i64 }
+    } else {
+        -1i64
+    }
+
+    let do_full = s.needs_full
+        || force_full != 0u32
+        || pressed_idx != s.last_pressed
+        || is_linked != s.last_linked
+        || (s.ui.screen == "home" && cur_minute != s.last_minute)
+        || (cur_timer_sec != s.last_timer_sec && (s.ui.screen == "home" || s.ui.screen == "timer_alert"))
+
+    let is_anim_home = is_linked
+        && s.ui.screen == "home"
+        && (s.ui.status == "speaking" || s.ui.status == "recording" || s.ui.status == "thinking")
+
+    if !do_full && !is_anim_home && !s.vu_dirty {
+        if dirty_out.len() >= 4u64 {
+            dirty_out[0] = 0u16
+            dirty_out[1] = 0u16
+            dirty_out[2] = 0u16
+            dirty_out[3] = 0u16
+        }
+        let idle_flags: u32 = if cur_timer_sec > 0i64 { TICK_FLAG_NEEDS_ANIM } else { 0u32 }
+        return idle_flags
+    }
+
+    let res = lark_ui.render_ui(
+        s.ui,
+        lark_ui.RenderOptions {
+            elapsed_ms,
+            linked: is_linked,
+            pressed_idx,
+            full_redraw: do_full,
+        },
+        s.vu_bars.view_of(),
+        mut s.fb,
+    )
+
+    if do_full {
+        s.hits = move res.hits
+        s.needs_full = false
+        s.last_pressed = pressed_idx
+        s.last_linked = is_linked
+        s.last_minute = cur_minute
+        s.last_timer_sec = cur_timer_sec
+    }
+    s.vu_dirty = false
+
+    let dirty = res.dirty
+    let has_dirty = dirty.x0 < dirty.x1 && dirty.y0 < dirty.y1
+    if has_dirty {
+        blit_rgb565_to_rgba(s.fb.view_of(), dirty, mut rgba_out)
+    }
+    if dirty_out.len() >= 4u64 {
+        dirty_out[0] = dirty.x0
+        dirty_out[1] = dirty.y0
+        dirty_out[2] = dirty.x1
+        dirty_out[3] = dirty.y1
+    }
+
+    let flags: u32 = 0u32
+    if has_dirty { flags = flags | TICK_FLAG_DIRTY }
+    if res.needs_anim || cur_timer_sec > 0i64 { flags = flags | TICK_FLAG_NEEDS_ANIM }
+    if res.vu_mode == 1u8 { flags = flags | TICK_FLAG_VU_MIC }
+    if res.vu_mode == 2u8 { flags = flags | TICK_FLAG_VU_SPEAKER }
+    flags
+}
+
+/// Returns the hit-box index at `(x, y)` (0-based), or `-1` if no target was hit.
+@export("vocat_hit_index")
+pub fn vocat_hit_index(handle: u64, x: i32, y: i32) -> i32 {
+    let .Some(s) = std.hot.try_box_take<VocatState>(handle) else { return -1i32 }
+    defer { std.hot.box_put<VocatState>(handle, move s) }
+    if x < 0i32 || y < 0i32 { return -1i32 }
+    let xu = x.to_u32()
+    let yu = y.to_u32()
+    let n = s.hits.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let h = s.hits[i]
+        let hx = h.x.to_u32()
+        let hy = h.y.to_u32()
+        if xu >= hx && xu < hx + h.w.to_u32() && yu >= hy && yu < hy + h.h.to_u32() {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+/// Resolves the hit-box at `(x, y)` and writes `"idx\tid\taction\targ"` UTF-8 into `out`.
+/// Returns number of bytes written (`0` if no hit or buffer too small).
+@export("vocat_hit_test")
+pub fn vocat_hit_test(handle: u64, x: i32, y: i32, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<VocatState>(handle) else { return 0u32 }
+    defer { std.hot.box_put<VocatState>(handle, move s) }
+    if x < 0i32 || y < 0i32 { return 0u32 }
+    let xu = x.to_u32()
+    let yu = y.to_u32()
+    let i = s.hits.len()
+    while i > 0u64 {
+        i -= 1u64
+        let h = s.hits[i]
+        let hx = h.x.to_u32()
+        let hy = h.y.to_u32()
+        if xu >= hx && xu < hx + h.w.to_u32() && yu >= hy && yu < hy + h.h.to_u32() {
+            let line = "${i}\t${h.id}\t${h.action}\t${h.arg}"
+            let raw = std.bytes.of_str(line)
+            if raw.len() > out.len() { return 0u32 }
+            for k in 0u64..raw.len() {
+                out[k] = raw[k]
+            }
+            return raw.len().to_u32()
+        }
+    }
+    0u32
+}

@@ -78,7 +78,7 @@ priv fn with_referrer_policy(move resp: HttpResponse) -> HttpResponse {
             headers.push(HttpHeader { name: "Referrer-Policy", value: "no-referrer" })
             HttpResponse.Regular { status, content_type, headers: move headers, body: move body }
         }
-        .Sse { scope_id, raw_token } => HttpResponse.Sse { scope_id, raw_token },
+        .Sse { scope_id, raw_token, tab } => HttpResponse.Sse { scope_id, raw_token, tab },
     }
 }
 
@@ -96,9 +96,35 @@ priv fn ok_state_response(
     HttpResponse.json(200u16, w.finish())
 }
 
-// ---- Embedded remote stylesheet & progressive SSE script --------------------
+// ---- Embedded & disk-backed remote assets (CSS, HTMX 4, WASM, live.js) ------
 
-priv fn serve_embedded_asset(req: HttpRequest, rel: str) -> HttpResponse fails { HttpError } {
+priv fn read_remote_disk_asset(data_dir: str, filename: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let candidates: Vec<str> = []
+    if !data_dir.is_empty() {
+        candidates.push(std.path.join(std.path.join(data_dir, "remote"), filename))
+        if filename == "vocat.wasm" {
+            candidates.push(std.path.join(std.path.join(data_dir, "bin"), filename))
+        }
+    }
+    candidates.push(std.path.join("assets/remote", filename))
+    candidates.push(std.path.join("../assets/remote", filename))
+    if filename == "vocat.wasm" {
+        candidates.push("blood/bin/vocat.wasm")
+        candidates.push("bin/vocat.wasm")
+    }
+    for p in candidates {
+        if (try std.sys.Fs.read(p)) is .Ok(raw) && !raw.is_empty() {
+            return .Some(move raw)
+        }
+    }
+    .None
+}
+
+priv fn serve_embedded_asset(
+    config: HttpConfig,
+    req: HttpRequest,
+    rel: str,
+) -> HttpResponse needs { std.sys.Fs } fails { HttpError } {
     if req.method != "GET" && req.method != "HEAD" {
         fail http_error(404u16, "Not found")
     }
@@ -120,6 +146,36 @@ priv fn serve_embedded_asset(req: HttpRequest, rel: str) -> HttpResponse fails {
             200u16,
             "text/javascript; charset=utf-8",
             std.bytes.of_str(REMOTE_LIVE_JS),
+            [
+                HttpHeader { name: "Cache-Control", value: "no-cache" },
+                HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
+                HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
+            ],
+        )
+    }
+    if decoded == "htmx.min.js" || decoded == "hx-sse.min.js" {
+        let .Some(raw) = read_remote_disk_asset(config.data_dir, decoded) else {
+            fail http_error(404u16, "Remote script asset not installed")
+        }
+        return HttpResponse.bytes(
+            200u16,
+            "text/javascript; charset=utf-8",
+            move raw,
+            [
+                HttpHeader { name: "Cache-Control", value: "public, max-age=3600" },
+                HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
+                HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
+            ],
+        )
+    }
+    if decoded == "vocat.wasm" {
+        let .Some(raw) = read_remote_disk_asset(config.data_dir, "vocat.wasm") else {
+            fail http_error(404u16, "Virtual VoCat WASM module not installed")
+        }
+        return HttpResponse.bytes(
+            200u16,
+            "application/wasm",
+            move raw,
             [
                 HttpHeader { name: "Cache-Control", value: "no-cache" },
                 HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
@@ -260,6 +316,10 @@ priv fn handle_remote_api_get(
         }
         let page = router.history(station_opt, channel, scope.contact, q, limit_i64, cursor_opt)
         return HttpResponse.json(200u16, page.to_json())
+    }
+
+    if name == "vocat/state" {
+        return HttpResponse.json(200u16, build_vocat_ui_states_json(router))
     }
 
     if name == "calendar" {
@@ -766,6 +826,63 @@ priv fn handle_remote_api_mutation(
         return ok_state_response(router, msg)
     }
 
+    // --- POST /remote/api/vocat/tap ---
+    if name == "vocat/tap" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let target = (json_optional_text(body, "station", 64u64)? ?? "virtual").trim()
+        let action = json_required_text(body, "action", 64u64, "action is required")?
+        let arg = (json_optional_text(body, "arg", 256u64)? ?? "").trim()
+        let (ui_st, note) = router.remote_vocat_tap(target, action, arg)
+        let raw = lark_ui.encode_ui_state(ui_st)
+        let ui_b64 = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("message", note)
+        w.field_str("ui_state_b64", ui_b64)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    // --- POST /remote/api/vocat/voice ---
+    if name == "vocat/voice" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let target = (json_optional_text(body, "station", 64u64)? ?? "virtual").trim()
+        let pcm_b64 = json_required_text(body, "pcm16_b64", VOICE_BODY_LIMIT, "pcm16_b64 is required")?
+        let pcm16 = match (try std.enc.base64_decode_vec(std.bytes.of_str(pcm_b64).view_of(), std.enc.Base64.Standard)) {
+            .Ok(v) => move v,
+            .Err(_) => fail http_error(400u16, "Invalid base64 PCM audio"),
+        }
+        if pcm16.len() < 320u64 || pcm16.len() > VOICE_BODY_LIMIT {
+            fail http_error(400u16, "Audio length out of range")
+        }
+        let speaker = if scope.contact_name.trim().is_empty() { "Remote" } else { scope.contact_name.trim() }
+        let voice_res = provide { lark_core.RouterToolHost(router.tool_host_box()) } {
+            match (try router.remote_vocat_voice(target, speaker, pcm16.view_of())) {
+                .Ok(v) => move v,
+                .Err(e) => fail map_core_error(e),
+            }
+        }
+        let wav_b64 = if !voice_res.pcm16.is_empty() {
+            let wav = lark_core.pcm16_to_wav(voice_res.pcm16.view_of(), 16_000u32)
+            std.enc.base64_str(wav.view_of(), std.enc.Base64.Standard)
+        } else {
+            ""
+        }
+        let ui_raw = lark_ui.encode_ui_state(voice_res.ui_state)
+        let ui_b64 = std.enc.base64_str(ui_raw.view_of(), std.enc.Base64.Standard)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("transcript", voice_res.transcript)
+        w.field_str("reply", voice_res.reply)
+        w.field_bool("fast_path", voice_res.fast_path)
+        w.field_str("audio_wav_b64", wav_b64)
+        w.field_str("ui_state_b64", ui_b64)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
     // --- POST /remote/api/revoke ---
     if name == "revoke" && method == "POST" {
         let _ = parse_json_object(req, true)?
@@ -822,16 +939,29 @@ pub fn handle_remote(
     let remote_slash = "${REMOTE_PATH}/"
     if path.starts_with(remote_slash) && path != events_path && !path.starts_with(pwa_prefix) {
         let rel_view: view str = path[remote_slash.len()..path.len()]
-        let resp = serve_embedded_asset(req, rel_view.to_owned())?
+        let resp = serve_embedded_asset(_config, req, rel_view.to_owned())?
         return with_referrer_policy(move resp)
     }
 
     let (raw_token, scope) = authorize_remote_read(router, req)?
 
     if path == REMOTE_PATH && method == "GET" {
+        if is_htmx_request(req) {
+            let partial_html = render_remote_tab_htmx_partials(router, scope, req, raw_token).into_str()
+            let hdrs = remote_html_headers([
+                HttpHeader { name: "Vary", value: "HX-Request" },
+            ])
+            return HttpResponse.bytes(
+                200u16,
+                "text/html; charset=utf-8",
+                std.bytes.of_str(partial_html),
+                move hdrs,
+            )
+        }
         let html = render_remote_page(router, scope, req, raw_token).into_str()
         let hdrs = remote_html_headers([
             HttpHeader { name: "Set-Cookie", value: remote_cookie_header(req, percent_encode(raw_token)) },
+            HttpHeader { name: "Vary", value: "HX-Request" },
         ])
         return HttpResponse.bytes(
             200u16,
@@ -842,7 +972,8 @@ pub fn handle_remote(
     }
 
     if path == events_path && method == "GET" {
-        return HttpResponse.sse(scope.scope_id, raw_token)
+        let tab = normalize_remote_tab(req.query_param("tab") ?? "status")
+        return HttpResponse.sse(scope.scope_id, raw_token, tab)
     }
 
     if path.starts_with(pwa_prefix) {

@@ -12,7 +12,7 @@ TCP port (`:8766`) speaking wire protocol **v2**.
 
 ## Workspace and code map
 
-The Blood workspace pins `toolchain: "0.0.23"` across 8 capability-fenced
+The Blood workspace pins `toolchain: "0.0.23"` across 9 capability-fenced
 crates, with zero shell scripts in the repository (`lark` CLI handles setup,
 deploy, firmware builds, flashing, OTA verification, repo hygiene, diagrams,
 and git hooks natively).
@@ -21,7 +21,8 @@ and git hooks natively).
 | --- | --- |
 | `blood/crates/lark_proto/` | Zero-cap wire protocol v2 codec (`0x4C` envelope, 23 message types including `MSG_UI_STATE`, LZ4 frame packing). |
 | `blood/crates/lark_dsp/` | Zero-cap resampler helpers, adaptive room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog. |
-| `blood/crates/lark_ui/` | Zero-cap shared Braun/TE 360 × 360 round instrument engine & baked 11 px `Departure Mono` atlas (`state.blood`, `font_atlas.blood`, `draw.blood`, `render.blood`) compiled for both host hit-testing and native Xtensa LX7 on-device rendering. |
+| `blood/crates/lark_ui/` | Zero-cap shared Braun/TE 360 × 360 round instrument engine & baked 11 px `Departure Mono` atlas (`state.blood`, `font_atlas.blood`, `draw.blood`, `render.blood`) compiled for host hit-testing, native Xtensa LX7 on-device rendering, and WebAssembly virtual dials. |
+| `blood/crates/lark_wasm/` | Zero-cap freestanding `wasm32-unknown-unknown` cdylib (`vocat.wasm`) compiling `lark_ui` into a zero-import browser virtual VoCat dial (dirty-rect RGBA8888 blit, 60 FPS ticker, 12-bar WebAudio VU, exact `HitBox` touch routing). |
 | `blood/crates/lark_pixel/` | Zero-cap WOFF/TTF/CFF/glyf parser, `fibrin` shaper & rasterizer (`adonm/blood-woff`, `pkg/cache` LRU), monochrome emoji fallback, `BoardUiSession`, RGB565-BE rasterizer, `adonm/blood-qr`, `pkg/lz4` frame compression. |
 | `blood/crates/lark_onnx/` | Pure-Blood Silero VAD v6.3, Smart Turn v3.2, Parakeet Unified EN 0.6B INT8 STT, and Gradium Phonon 31M EN streaming TTS (32-tap Blackman-sinc 24 → 16 kHz) over `adonm/blood-onnx` (zero C / zero FFI). |
 | `blood/crates/lark_db/` | Storage-only (`[.Clock, .Fs, .Stdio]`) pure-Blood `pkg/bsqlite` WAL v2 household database with periodic and shutdown checkpointing. |

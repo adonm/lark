@@ -1,0 +1,503 @@
+/// Virtual VoCat WASM UI state projection, remote tap routing, and Phase 3 browser voice turns.
+namespace lark_core
+
+/// Result of one Phase 3 virtual browser station voice turn (`POST /remote/api/vocat/voice`).
+@derive(std.Eq, std.Show)
+pub struct RemoteVocatVoiceResult {
+    pub transcript: str = "",
+    pub reply: str = "",
+    pub pcm16: Vec<u8> = [],
+    pub ui_state: lark_ui.UiState = lark_ui.UiState {},
+    pub fast_path: bool = false,
+}
+
+/// Wraps raw 16 kHz mono signed-16-bit LE PCM in a canonical 44-byte RIFF/WAV container.
+pub fn pcm16_to_wav(pcm16: [u8], sample_rate: u32 = 16_000u32) -> Vec<u8> {
+    let data_len = pcm16.len().to_u32()
+    let byte_rate = sample_rate * 2u32
+    let b = std.bytes.Bytes.with_capacity(44u64 + pcm16.len())
+    b.push_str("RIFF")
+    b.push_u32_le(36u32 + data_len)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(16u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(sample_rate)
+    b.push_u32_le(byte_rate)
+    b.push_u16_le(2u16)
+    b.push_u16_le(16u16)
+    b.push_str("data")
+    b.push_u32_le(data_len)
+    b.push_bytes(pcm16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_virtual_terminal_state(
+    target_id: str,
+    station_id: str,
+    station_name: str,
+) -> TerminalState {
+    TerminalState {
+        id: "web-${target_id}",
+        station_id: station_id.clone(),
+        info: lark_edge.TerminalInfo {
+            id: "web-${target_id}",
+            board: "web-wasm",
+            firmware: "wasm",
+            width: 360u16,
+            height: 360u16,
+            round: true,
+        },
+        capabilities: lark_edge.TerminalCapabilities {
+            battery: false,
+            audio: true,
+            led: false,
+            buttons: false,
+            imu: false,
+            env_sensor: false,
+            mute_switch: false,
+            local_anim: true,
+        },
+        cached_station_name: station_name.clone(),
+    }
+}
+
+priv struct HomeUiInput {
+    station_id: str,
+    station_name: str,
+    status: str,
+    caption: str,
+}
+
+priv fn home_ui_state_for(
+    mut db: lark_db.LarkDb,
+    input: HomeUiInput,
+    env: UiRenderEnv,
+) -> lark_ui.UiState needs { std.sys.Fs } {
+    let active_timers = sorted_active_timer_list(mut db, .None)
+    let (next_lbl, next_end) = if !active_timers.is_empty() {
+        (active_timers[0].0.clone(), active_timers[0].1)
+    } else {
+        ("", 0i64)
+    }
+    let auto_listen = if input.station_id == lark_db.HOUSEHOLD_SCOPE {
+        true
+    } else {
+        get_auto_listen_db(mut db, input.station_id)
+    }
+    lark_ui.UiState {
+        screen: "home",
+        rev: 1u16,
+        status: input.status.clone(),
+        station_name: input.station_name.clone(),
+        unix_ms: env.now_ms,
+        tz_offset_secs: env.tz_offset_secs,
+        weather_text: env.weather_text.clone(),
+        timer_label: next_lbl,
+        timer_end_ms: next_end,
+        status_label: if input.status == "speaking" { "SPEAKING" } else if input.status == "recording" { "LISTENING" } else if input.status == "thinking" { "THINKING" } else { "" },
+        caption: input.caption.clone(),
+        show_intercom: input.status == "idle",
+        auto_listen,
+        volume: 65u8,
+    }
+}
+
+priv fn ui_state_from_terminal_state(
+    mut st: RouterState,
+    t: TerminalState,
+    env: UiRenderEnv,
+) -> lark_ui.UiState needs { std.sys.Fs } {
+    if st.last_screens.lookup(t.id) is .Some(scr) {
+        let rev_lo = (t.spec_seq & 0xffffu64).to_u16()
+        let ui = lark_edge.screen_spec_to_ui_state(scr, rev_lo)
+        if ui.screen == "home" && ui.unix_ms == 0i64 {
+            ui.unix_ms = env.now_ms
+            ui.tz_offset_secs = env.tz_offset_secs
+        }
+        return ui
+    }
+    let st_name = if !t.cached_station_name.trim().is_empty() {
+        t.cached_station_name.clone()
+    } else {
+        match ((try st.db.get_station(t.station_id)).ok() ?? .None) {
+            .Some(s) => s.name,
+            .None => "This Device",
+        }
+    }
+    let effects: Vec<UiEffect> = []
+    let t_copy = t.clone()
+    match t_copy.mode {
+        .Drawer { .. } => emit_render_drawer(mut st.db, mut t_copy, env, mut effects),
+        .TimerAlert { label, remaining, ringing } => {
+            emit_render_timer_alert(t_copy, label, remaining, ringing, mut effects)
+        }
+        _ => emit_render_home(mut st.db, mut t_copy, status_of(t_copy), .None, env, mut effects),
+    }
+    for eff in effects {
+        if eff is .Render { screen, .. } {
+            let rev_lo = (t_copy.spec_seq & 0xffffu64).to_u16()
+            return lark_edge.screen_spec_to_ui_state(screen, rev_lo)
+        }
+    }
+    home_ui_state_for(mut st.db, HomeUiInput { station_id: t.station_id.clone(), station_name: st_name, status: status_of(t).as_str(), caption: "" }, env)
+}
+
+/// Returns live `lark_ui.UiState` snapshots for `"virtual"` (browser dial) and every room station.
+pub fn Router.station_ui_states(r: Router) -> Vec<(str, lark_ui.UiState)> needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_now_ms()
+    Shared.with_mutex(r.state) { mut st =>
+        let env = build_ui_env(st, now_ms)
+        let out: Vec<(str, lark_ui.UiState)> = []
+
+        // 1. Virtual browser dial ("virtual")
+        let virt_ui = match st.virtual_terminals.lookup("virtual") {
+            .Some(vt) => ui_state_from_terminal_state(mut st, vt, env),
+            .None => home_ui_state_for(mut st.db, HomeUiInput { station_id: lark_db.HOUSEHOLD_SCOPE, station_name: "THIS DEVICE", status: "idle", caption: "" }, env),
+        }
+        out.push(("virtual", move virt_ui))
+
+        // 2. Every registered household room station (hardware-backed if online, else virtual/home)
+        let stations = (try st.db.list_stations()).ok() ?? []
+        for s in stations {
+            let live_tid: Option<str> = .None
+            st.terminals.for_each { tid, t =>
+                if live_tid.is_none() && t.station_id == s.id {
+                    live_tid = .Some(tid.clone())
+                }
+            }
+            let ui = match live_tid {
+                .Some(tid) => match st.terminals.lookup(tid) {
+                    .Some(t) => ui_state_from_terminal_state(mut st, t, env),
+                    .None => home_ui_state_for(mut st.db, HomeUiInput { station_id: s.id.clone(), station_name: s.name.clone(), status: "idle", caption: "" }, env),
+                },
+                .None => match st.virtual_terminals.lookup(s.id) {
+                    .Some(vt) => ui_state_from_terminal_state(mut st, vt, env),
+                    .None => home_ui_state_for(mut st.db, HomeUiInput { station_id: s.id.clone(), station_name: s.name.clone(), status: "idle", caption: "" }, env),
+                },
+            }
+            out.push((s.id.clone(), move ui))
+        }
+        out
+    }
+}
+
+/// Returns the live `lark_ui.UiState` for a single station ID or `"virtual"`.
+pub fn Router.station_ui_state(r: Router, target_id: str) -> lark_ui.UiState needs { std.sys.Fs, std.sys.Clock } {
+    let all = r.station_ui_states()
+    for (id, ui) in all {
+        if id == target_id {
+            return ui.clone()
+        }
+    }
+    if !all.is_empty() {
+        return all[0].1.clone()
+    }
+    lark_ui.UiState {}
+}
+
+/// Dispatches a touch action from the browser WASM `<lark-vocat>` dial through the exact
+/// same `handle_pointer` state machine used by physical ESP32-S3 VoCat terminals.
+pub fn Router.remote_vocat_tap(
+    r: Router,
+    target_id: str,
+    action: str,
+    arg: str,
+) -> (lark_ui.UiState, str) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_now_ms()
+    let eff_target = if target_id.trim().is_empty() { "virtual" } else { target_id.trim() }
+
+    // Case A: online hardware terminal attached to this room station -> drive real VoCat too!
+    let hw_tid: Option<str> = Shared.with_mutex(r.state) { mut st =>
+        let found: Option<str> = .None
+        if eff_target != "virtual" {
+            st.terminals.for_each { tid, t =>
+                if found.is_none() && (t.station_id == eff_target || tid == eff_target) {
+                    found = .Some(tid.clone())
+                }
+            }
+        }
+        found
+    }
+
+    if hw_tid is .Some(tid) {
+        let effects: Vec<UiEffect> = []
+        Shared.with_mutex(r.state) { mut st =>
+            if st.terminals.remove(tid) is .Some(t) {
+                let env = build_ui_env(st, now_ms)
+                handle_pointer(mut st.db, mut t, action, arg, env, mut effects)
+                st.terminals.insert(tid.clone(), move t)
+            }
+        }
+        let _ = apply_ui_effects_detailed(r, effects, false)
+        r.notify()
+        return (r.station_ui_state(eff_target), "Dispatched to ${eff_target}.")
+    }
+
+    // Case B: virtual browser dial ("virtual") or offline room station -> drive virtual TerminalState.
+    let effects: Vec<UiEffect> = []
+    let note = Shared.with_mutex(r.state) { mut st =>
+        let (sid, sname): (str, str) = if eff_target == "virtual" {
+            (lark_db.HOUSEHOLD_SCOPE, "THIS DEVICE")
+        } else {
+            match ((try st.db.get_station(eff_target)).ok() ?? .None) {
+                .Some(s) => (s.id, s.name),
+                .None => (lark_db.HOUSEHOLD_SCOPE, "THIS DEVICE"),
+            }
+        }
+        let vt = match st.virtual_terminals.remove(eff_target) {
+            .Some(existing) => move existing,
+            .None => make_virtual_terminal_state(eff_target, sid, sname),
+        }
+        let env = build_ui_env(st, now_ms)
+        if action == "rec-cancel" || action == "stop" {
+            transition_mode(mut vt, TerminalMode.Idle, "web_cancel", mut effects)
+            emit_render_home(mut st.db, mut vt, LiveStatus.Idle, .None, env, mut effects)
+        } else {
+            handle_pointer(mut st.db, mut vt, action, arg, env, mut effects)
+        }
+        for eff in effects {
+            if eff is .Render { screen, .. } {
+                st.last_screens.insert(vt.id.clone(), screen.clone())
+            }
+        }
+        st.virtual_terminals.insert(eff_target.clone(), move vt)
+        "Updated virtual dial."
+    }
+    r.notify()
+    (r.station_ui_state(eff_target), note)
+}
+
+/// Phase 3: runs a complete voice turn from raw 16 kHz mono s16le browser microphone PCM
+/// through in-process Parakeet STT -> local fast-path or household LLM + 7 tools -> in-process Phonon TTS.
+pub fn Router.remote_vocat_voice(
+    r: Router,
+    station_id_raw: str,
+    speaker_raw: str,
+    pcm16: [u8],
+) -> RemoteVocatVoiceResult
+    needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    fails { CoreError } {
+    let now_ms = wall_now_ms()
+    let target_id = if station_id_raw.trim().is_empty() { "virtual" } else { station_id_raw.trim() }
+    let speaker = if speaker_raw.trim().is_empty() { "Remote" } else { speaker_raw.trim() }
+
+    let .Some(edge) = share_edge(r) else {
+        fail CoreError.Unavailable { msg: "Speech engine is not attached." }
+    }
+    defer lark_edge.Edge.release(move edge)
+
+    // 1. Transcribe 16 kHz mono s16le PCM locally with Parakeet Unified EN 0.6B.
+    let transcript_raw = match (try edge.transcribe_pcm(pcm16)) {
+        .Ok(s) => s.trim(),
+        .Err(e) => fail CoreError.Unavailable { msg: "STT failed: ${std.text.show(e)}" },
+    }
+
+    let station_opt: Option<lark_db.Station> = Shared.with_mutex(r.state) { mut st =>
+        if target_id == "virtual" {
+            .None
+        } else {
+            (try st.db.get_station(target_id)).ok() ?? .None
+        }
+    }
+    let eff_station_id = match station_opt {
+        .Some(s) => s.id.clone(),
+        .None => lark_db.HOUSEHOLD_SCOPE,
+    }
+    let eff_station_name = match station_opt {
+        .Some(s) => s.name.clone(),
+        .None => "THIS DEVICE",
+    }
+
+    if transcript_raw.is_empty() || std.text.lower(transcript_raw) == "[silent]" {
+        let idle_ui = r.station_ui_state(target_id)
+        return RemoteVocatVoiceResult {
+            transcript: "",
+            reply: "Didn't catch that.",
+            pcm16: [],
+            ui_state: move idle_ui,
+            fast_path: true,
+        }
+    }
+
+    // 2. Check zero-LLM local fast-path first (time, date, weather, calendar, timers, intercom, routine).
+    let (known, all_stations, online_sids, tz_off, tz_name, wx_opt, voice_id) = Shared.with_mutex(r.state) { mut st =>
+        let stations = (try st.db.list_stations()).ok() ?? []
+        let kn = known_intercom_targets(stations.view_of())
+        let online: Vec<str> = []
+        st.terminals.for_each { _k, term => online.push(term.station_id.clone()) }
+        let hh = (try st.db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
+        (kn, stations, online, st.tz_offset_secs, st.tz_name.clone(), st.weather.clone(), hh.voice)
+    }
+
+    let fast = match_fast_path(transcript_raw, known.view_of())
+    let reply_text = ""
+    let used_fast = false
+
+    if fast is .Some(cmd) {
+        match cmd {
+            .Time => {
+                reply_text = format_spoken_time(now_ms, tz_off, tz_name)
+                used_fast = true
+            }
+            .Date => {
+                reply_text = format_spoken_date(now_ms, tz_off, tz_name)
+                used_fast = true
+            }
+            .Weather => {
+                reply_text = match wx_opt {
+                    .Some(wx) => wx.to_spoken(),
+                    .None => "Weather is updating.",
+                }
+                used_fast = true
+            }
+            .Timers => {
+                let timers = Shared.with_mutex(r.state) { mut st =>
+                    sorted_active_timer_list(mut st.db, .None)
+                }
+                reply_text = if timers.is_empty() {
+                    "No active timers."
+                } else {
+                    let (lbl, fire_ms) = timers[0u64]
+                    let name = if lbl.is_empty() { "Timer" } else { "${lbl} timer" }
+                    let extra = if timers.len() > 1u64 { " Plus ${timers.len() - 1u64} more." } else { "" }
+                    "${name}: ${format_remaining(fire_ms - now_ms, 0i64)} left.${extra}"
+                }
+                used_fast = true
+            }
+            .Calendar { days_offset } => {
+                let tz_s = resolved_tz_offset_secs(now_ms, tz_off, tz_name)
+                let target_ms = now_ms + days_offset * 86_400_000i64
+                let target_ymd = lark_db.local_ymd_from_ms(target_ms, tz_s)
+                let day_lbl = if days_offset == 0i64 { "today" } else { "tomorrow" }
+                let occs = Shared.with_mutex(r.state) { mut st =>
+                    (try st.db.upcoming_calendar_occurrences(target_ymd, 1i64)).ok() ?? []
+                }
+                reply_text = if occs.is_empty() {
+                    "Nothing on the calendar ${day_lbl}."
+                } else {
+                    let parts: Vec<str> = []
+                    let lim = if occs.len() > 4u64 { 4u64 } else { occs.len() }
+                    for oi in 0u64..lim {
+                        let oc = occs[oi]
+                        let t_str = if oc.start_time.is_empty() { "" } else { " at ${oc.start_time}" }
+                        let w_str = if oc.who.is_empty() { "" } else { " (${oc.who})" }
+                        parts.push("${oc.title}${w_str}${t_str}")
+                    }
+                    let extra = if occs.len() > lim { " Plus ${occs.len() - lim} more." } else { "" }
+                    "${if days_offset == 0i64 { "Today" } else { "Tomorrow" }}: ${std.text.join(parts, ", ")}.${extra}"
+                }
+                used_fast = true
+            }
+            .Intercom { target, message } => {
+                let eff_to = if target == "all" {
+                    "all"
+                } else {
+                    match resolve_station_in_list(all_stations.view_of(), target, .None, online_sids.view_of()) {
+                        .Some(dest) => dest.id,
+                        .None => target.clone(),
+                    }
+                }
+                let ic = r.deliver_intercom(IntercomRequest {
+                    from_label: speaker.clone(),
+                    from_station_id: .None,
+                    target: eff_to,
+                    message,
+                })
+                reply_text = if !ic.matched {
+                    "Target room not found."
+                } else if ic.count == 0u64 {
+                    "No target rooms are online."
+                } else {
+                    "Sent to ${ic.target_label}."
+                }
+                used_fast = true
+            }
+            .RunRoutine { name } => {
+                let exists = Shared.with_mutex(r.state) { mut st =>
+                    ((try st.db.get_routine(name)).ok() ?? .None).is_some()
+                }
+                if exists {
+                    reply_text = match r.run_saved_routine(eff_station_id, name, now_ms) {
+                        .Some(n) => "Ran ${name} (${n} steps).",
+                        .None => "Routine ${name} failed.",
+                    }
+                    used_fast = true
+                }
+            }
+            .Stop => {
+                reply_text = "Stopped."
+                used_fast = true
+            }
+            _ => ()
+        }
+    }
+
+    // 3. Otherwise route to shared household Brain (LLM + all 7 tools).
+    if !used_fast {
+        let ask_sid: Option<str> = if eff_station_id == lark_db.HOUSEHOLD_SCOPE { .None } else { .Some(eff_station_id.clone()) }
+        reply_text = match (try r.ask(transcript_raw, ask_sid, .Some(speaker.clone()), .Some(now_ms))) {
+            .Ok(ans) => ans.trim(),
+            .Err(e) => fail CoreError.Unavailable { msg: "Brain error: ${std.text.show(e)}" },
+        }
+    }
+
+    // 4. Persist conversation log and notify live SSE clients.
+    Shared.with_mutex(r.state) { mut st =>
+        if (try st.db.append_message(lark_db.Message {
+            id: "web:${target_id}:${now_ms}:user",
+            station_id: eff_station_id.clone(),
+            role: "user",
+            sender: speaker.clone(),
+            text: transcript_raw.clone(),
+            source: "voice",
+            channel: "remote",
+            ts_ms: now_ms,
+        })) is .Err(_) { () }
+        if !reply_text.is_empty() {
+            if (try st.db.append_message(lark_db.Message {
+                id: "web:${target_id}:${now_ms + 1i64}:reply",
+                station_id: eff_station_id.clone(),
+                role: "assistant",
+                sender: "Lark",
+                text: reply_text.clone(),
+                source: "voice",
+                channel: "remote",
+                ts_ms: now_ms + 1i64,
+            })) is .Err(_) { () }
+        }
+    }
+    r.notify()
+
+    // 5. Synthesize reply audio with in-process Phonon 31M EN (16 kHz mono s16le PCM).
+    let tts_pcm: Vec<u8> = if !reply_text.is_empty() {
+        let csrc = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move csrc)
+        (try edge.synthesize_tts(reply_text, voice_id, csrc.token())).ok() ?? []
+    } else {
+        []
+    }
+
+    let ui_state = Shared.with_mutex(r.state) { mut st =>
+        let env = build_ui_env(st, wall_now_ms())
+        home_ui_state_for(
+            mut st.db,
+            HomeUiInput {
+                station_id: eff_station_id,
+                station_name: eff_station_name,
+                status: if !tts_pcm.is_empty() { "speaking" } else { "idle" },
+                caption: reply_text.clone(),
+            },
+            env,
+        )
+    }
+
+    RemoteVocatVoiceResult {
+        transcript: transcript_raw,
+        reply: reply_text,
+        pcm16: move tts_pcm,
+        ui_state: move ui_state,
+        fast_path: used_fast,
+    }
+}

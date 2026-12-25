@@ -305,8 +305,10 @@ priv struct SseStreamState {
     conn_raw: u64,
     scope_id: str,
     raw_token: str,
+    tab: str,
     sent_init: bool,
     last_state: str,
+    last_ui_states: str,
     last_activity_ms: u64,
 }
 
@@ -483,7 +485,7 @@ priv layer LarkExchange(
         defer lark_core.Router.release(move r)
         let resp = dispatch_request(config, r, lark_req)
         match move resp {
-            .Sse { scope_id, raw_token } => {
+            .Sse { scope_id, raw_token, tab } => {
                 let fid = meta.conn_id.raw()
                 let now_ms = std.sys.Clock.now() / 1_000_000u64
                 Shared.with_mutex(streams) { mut m =>
@@ -491,8 +493,10 @@ priv layer LarkExchange(
                         conn_raw: fid,
                         scope_id,
                         raw_token,
+                        tab,
                         sent_init: false,
                         last_state: "",
+                        last_ui_states: "",
                         last_activity_ms: now_ms,
                     })
                 }
@@ -513,25 +517,43 @@ priv layer LarkExchange(
         }
         let r = Shared.with_mutex(router_box) { mut rb => rb.share() }
         defer lark_core.Router.release(move r)
-        if ctrl.is_stopping() || r.remote_verify_token(st.raw_token).is_none() {
+        let .Some(scope) = r.remote_verify_token(st.raw_token) else {
+            return http.PullStep.Done
+        }
+        if ctrl.is_stopping() {
             return http.PullStep.Done
         }
         let now_ms = std.sys.Clock.now() / 1_000_000u64
         if !st.sent_init {
             let init_state = build_remote_snapshot(r).to_json()
+            let init_ui = build_vocat_ui_states_json(r)
             out.push_str("retry: 2000\n\n")
             http.sse_event(mut out, "state", "", init_state)
+            http.sse_event(mut out, "ui_state", "", init_ui)
             st.sent_init = true
             st.last_state = init_state
+            st.last_ui_states = init_ui
             st.last_activity_ms = now_ms
             Shared.with_mutex(streams) { mut m => m.insert(fid, move st) }
             return http.PullStep.More
         }
 
         let next_state = build_remote_snapshot(r).to_json()
+        let next_ui = build_vocat_ui_states_json(r)
+        let emitted = false
         if next_state != st.last_state {
             st.last_state = next_state
+            let partials = render_remote_sse_partials(r, scope, st.raw_token, st.tab).into_str()
+            http.sse_event(mut out, "", "", partials)
             http.sse_event(mut out, "state", "", st.last_state)
+            emitted = true
+        }
+        if next_ui != st.last_ui_states {
+            st.last_ui_states = next_ui
+            http.sse_event(mut out, "ui_state", "", st.last_ui_states)
+            emitted = true
+        }
+        if emitted {
             st.last_activity_ms = now_ms
             Shared.with_mutex(streams) { mut m => m.insert(fid, move st) }
             return http.PullStep.More

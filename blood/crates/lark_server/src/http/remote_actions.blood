@@ -11,7 +11,7 @@ pub fn remote_html_headers(extra: Vec<HttpHeader> = []) -> Vec<HttpHeader> {
         HttpHeader { name: "Referrer-Policy", value: "no-referrer" },
         HttpHeader { name: "Cross-Origin-Opener-Policy", value: "same-origin-allow-popups" },
         HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
-        HttpHeader { name: "Permissions-Policy", value: "camera=(), geolocation=(), microphone=()" },
+        HttpHeader { name: "Permissions-Policy", value: "camera=(), geolocation=(), microphone=(self)" },
     ]
     for h in extra {
         hdrs.push(h.clone())
@@ -35,25 +35,105 @@ priv fn is_form_urlencoded(raw: str) -> bool {
     std.text.ascii_lower_str(base.trim()) == "application/x-www-form-urlencoded"
 }
 
-priv fn prg_redirect(tab: str, tone: str, msg: str) -> HttpResponse {
-    let safe_tab = if tab == "notes" || tab == "memories" {
+/// Returns `true` when the request carries the standard HTMX 4 `HX-Request: true` header.
+pub fn is_htmx_request(req: HttpRequest) -> bool {
+    match req.header("hx-request") {
+        .Some(v) => std.text.ascii_lower_str(v.trim()) == "true",
+        .None => false,
+    }
+}
+
+/// Normalizes a `/remote` tab query/form parameter into one of the five canonical tabs.
+pub fn normalize_remote_tab(tab_raw: str) -> str {
+    let t = tab_raw.trim()
+    if t == "calendar" {
+        "calendar"
+    } else if t == "notes" || t == "memories" {
         "notes"
-    } else if tab == "calendar" || tab == "history" || tab == "settings" {
-        tab
+    } else if t == "history" {
+        "history"
+    } else if t == "settings" {
+        "settings"
     } else {
         "status"
     }
+}
+
+priv fn prg_redirect(tab: str, tone: str, msg: str) -> HttpResponse {
+    let safe_tab = normalize_remote_tab(tab)
     let loc = "${REMOTE_PATH}?tab=${safe_tab}&flash=${tone}&msg=${percent_encode(msg)}"
     HttpResponse.empty(303u16, [
         HttpHeader { name: "Location", value: loc },
         HttpHeader { name: "Referrer-Policy", value: "no-referrer" },
-        HttpHeader { name: "Vary", value: "Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site" },
+        HttpHeader { name: "Vary", value: "HX-Request, Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site" },
     ])
+}
+
+priv fn htmx_or_prg_reply(
+    router: lark_core.Router,
+    scope: lark_core.RemoteTokenScope,
+    req: HttpRequest,
+    raw_token: str,
+    flash: RemoteActionFlash,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+    if !is_htmx_request(req) {
+        return prg_redirect(flash.tab, flash.tone, flash.msg)
+    }
+    let safe = RemoteActionFlash {
+        tab: normalize_remote_tab(flash.tab),
+        tone: flash.tone.clone(),
+        msg: flash.msg.clone(),
+    }
+    let markup = render_remote_htmx_partials(router, scope, req, raw_token, safe).into_str()
+    let hdrs = remote_html_headers([
+        HttpHeader { name: "Vary", value: "HX-Request, Sec-Fetch-Dest, Sec-Fetch-Mode, Sec-Fetch-Site" },
+    ])
+    HttpResponse.bytes(200u16, "text/html; charset=utf-8", std.bytes.of_str(markup), move hdrs)
 }
 
 /// Handles `POST /remote/action` server-rendered HTML form submissions with strict
 /// Fetch Metadata (`Sec-Fetch-Site`) + hidden `csrf_token` + cookie binding checks.
+/// Returns HTMX 4 `<hx-partial>` HTML morphs when `HX-Request: true` is present, or `303` PRG fallback otherwise.
 pub fn handle_remote_form_action(
+    router: lark_core.Router,
+    req: HttpRequest,
+) -> HttpResponse
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
+    fails { HttpError } {
+    let resp = handle_remote_form_action_prg(router, req)?
+    if !is_htmx_request(req) {
+        return resp
+    }
+    match resp {
+        .Regular { status: 303u16, headers, .. } => {
+            let loc: str = ""
+            for h in headers {
+                if std.text.ascii_lower_str(h.name) == "location" {
+                    loc = h.value.clone()
+                    break
+                }
+            }
+            let q = match (try std.text.split_once(loc, "?")) {
+                .Ok(p) => p.after,
+                .Err(_) => "",
+            }
+            let params = parse_query_params(q)
+            let tab = form_field(params.view_of(), "tab")
+            let tone = form_field(params.view_of(), "flash")
+            let msg = form_field(params.view_of(), "msg")
+            let body_str = (try std.text.from_utf8_slice(req.body.view_of())).ok() ?? ""
+            let fields = parse_query_params(body_str)
+            let csrf_tok = form_field(fields.view_of(), "csrf_token")
+            if router.remote_verify_token(csrf_tok) is .Some(scope) {
+                return htmx_or_prg_reply(router, scope, req, csrf_tok, RemoteActionFlash { tab, tone, msg })
+            }
+            resp
+        }
+        _ => resp,
+    }
+}
+
+priv fn handle_remote_form_action_prg(
     router: lark_core.Router,
     req: HttpRequest,
 ) -> HttpResponse

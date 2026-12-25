@@ -50,7 +50,7 @@ priv fn render_stations_tab(
     h.open("h2", [("class", "card-title")])
     h.text("Intercom")
     h.close("h2")
-    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "row-form")])
+    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "row-form")])
     append_hidden_csrf(mut h, csrf_token, "intercom", "status")
     h.open("div", [("class", "field-group")])
     h.open("label", [("class", "field-label"), ("for", "ic-to")])
@@ -119,7 +119,7 @@ priv fn render_stations_tab(
                 let cur_vol = s.volume ?? 70i64
                 let vol_id = "vol-${sid}"
                 let out_id = "vol-out-${sid}"
-                h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "range-row")])
+                h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "range-row")])
                 append_hidden_csrf(mut h, csrf_token, "volume", "status")
                 h.void_element("input", [("type", "hidden"), ("name", "terminal"), ("value", tid.clone())])
                 h.open("label", [("class", "field-label"), ("for", vol_id.clone())])
@@ -147,7 +147,7 @@ priv fn render_stations_tab(
             let name_id = "st-name-${sid}"
             let owner_id = "st-owner-${sid}"
             let auto_id = "st-auto-${sid}"
-            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "stack-form")])
+            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "stack-form")])
             append_hidden_csrf(mut h, csrf_token, "station_save", "status")
             h.void_element("input", [("type", "hidden"), ("name", "station_id"), ("value", sid.clone())])
             h.open("div", [("class", "row-form")])
@@ -210,7 +210,7 @@ priv fn render_stations_tab(
             h.text("${rem_s} remaining · ${tm.fire_at_local}")
             h.close("p")
             h.close("div")
-            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action")])
+            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none")])
             append_hidden_csrf(mut h, csrf_token, "timer_cancel", "status")
             h.void_element("input", [("type", "hidden"), ("name", "timer_id"), ("value", tm.id.clone())])
             h.open("button", [("type", "submit"), ("class", "btn-danger"), ("aria-label", "Cancel ${tm.label} timer")])
@@ -221,7 +221,7 @@ priv fn render_stations_tab(
         }
         h.close("ul")
     }
-    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "row-form")])
+    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "row-form")])
     append_hidden_csrf(mut h, csrf_token, "timer_add", "status")
     h.open("div", [("class", "field-group")])
     h.open("label", [("class", "field-label"), ("for", "tm-label")])
@@ -300,7 +300,7 @@ priv fn render_calendar_tab(
             h.text(std.text.join(detail_parts, " · "))
             h.close("p")
             h.close("div")
-            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action")])
+            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none")])
             append_hidden_csrf(mut h, csrf_token, "calendar_delete", "calendar")
             h.void_element("input", [("type", "hidden"), ("name", "event_id"), ("value", occ.event_id.clone())])
             h.open("button", [("type", "submit"), ("class", "btn-danger"), ("aria-label", "Delete ${occ.title}")])
@@ -318,7 +318,7 @@ priv fn render_calendar_tab(
     h.open("h2", [("id", "cal-add-heading"), ("class", "card-title")])
     h.text("Add Calendar Event")
     h.close("h2")
-    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "stack-form"), ("aria-labelledby", "cal-add-heading")])
+    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "stack-form"), ("aria-labelledby", "cal-add-heading")])
     append_hidden_csrf(mut h, csrf_token, "calendar_add", "calendar")
     h.open("div", [("class", "row-form")])
     h.open("div", [("class", "field-group")])
@@ -394,7 +394,7 @@ priv fn render_calendar_tab(
     h.open("p", [("class", "meta-line"), ("id", "cal-paste-hint")])
     h.text("Paste dated lines (e.g. 2026-05-03 09:00 Soccer (weekly) or messy wall-calendar OCR). Quick Parse runs locally in Blood; Parse with Lark uses the household LLM for messy text.")
     h.close("p")
-    h.open("form", [("id", "cal-paste-form"), ("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "stack-form"), ("aria-labelledby", "cal-paste-heading")])
+    h.open("form", [("id", "cal-paste-form"), ("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "stack-form"), ("aria-labelledby", "cal-paste-heading")])
     append_hidden_csrf(mut h, csrf_token, "calendar_bulk_paste", "calendar")
     h.open("div", [("class", "field-group")])
     h.open("label", [("class", "field-label"), ("for", "cal-paste-text")])
@@ -466,7 +466,7 @@ priv fn render_notes_tab(
     h.open("h2", [("class", "card-title")])
     h.text("Add Shared Note or List")
     h.close("h2")
-    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "row-form")])
+    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "row-form")])
     append_hidden_csrf(mut h, csrf_token, "memory_save", "notes")
     h.open("div", [("class", "field-group")])
     h.open("label", [("class", "field-label"), ("for", "note-key")])
@@ -506,7 +506,7 @@ priv fn render_notes_tab(
             h.text(format_memory_value_display(m.value_json))
             h.close("p")
             h.close("div")
-            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action")])
+            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none")])
             append_hidden_csrf(mut h, csrf_token, "memory_delete", "notes")
             h.void_element("input", [("type", "hidden"), ("name", "scope"), ("value", m.scope.clone())])
             h.void_element("input", [("type", "hidden"), ("name", "key"), ("value", m.key.clone())])
@@ -542,7 +542,7 @@ priv fn render_history_tab(
     h.open("h2", [("class", "card-title")])
     h.text("Household Log")
     h.close("h2")
-    h.open("form", [("method", "get"), ("action", REMOTE_PATH), ("class", "row-form")])
+    h.open("form", [("method", "get"), ("action", REMOTE_PATH), ("hx-get", REMOTE_PATH), ("hx-swap", "none"), ("hx-push-url", "true"), ("class", "row-form")])
     h.void_element("input", [("type", "hidden"), ("name", "tab"), ("value", "history")])
     h.open("div", [("class", "field-group")])
     h.open("label", [("class", "field-label"), ("for", "hist-q")])
@@ -609,7 +609,7 @@ priv fn render_settings_tab(
     h.open("h2", [("class", "card-title")])
     h.text("Household Instrument")
     h.close("h2")
-    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "stack-form")])
+    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "stack-form")])
     append_hidden_csrf(mut h, csrf_token, "household_save", "settings")
     h.open("div", [("class", "row-form")])
     h.open("div", [("class", "field-group")])
@@ -695,7 +695,7 @@ priv fn render_settings_tab(
             }
             h.close("p")
         }
-        h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "stack-form")])
+        h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "stack-form")])
         append_hidden_csrf(mut h, csrf_token, "models_save", "settings")
         h.open("div", [("class", "field-group")])
         h.open("label", [("class", "field-label"), ("for", "mod-primary")])
@@ -721,7 +721,7 @@ priv fn render_settings_tab(
         h.close("button")
         h.close("div")
         h.close("form")
-        h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action")])
+        h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none")])
         append_hidden_csrf(mut h, csrf_token, "models_reset", "settings")
         h.open("button", [("type", "submit"), ("class", "btn-ghost")])
         h.text("Reset Defaults")
@@ -747,6 +747,333 @@ priv fn render_settings_tab(
     h.close("section")
 }
 
+/// Encodes live `MSG_UI_STATE` payloads for `"virtual"` and every room station as base64 JSON.
+pub fn build_vocat_ui_states_json(router: lark_core.Router) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let items = router.station_ui_states()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("stations")
+    w.begin_object()
+    for (sid, ui) in items {
+        let raw = lark_ui.encode_ui_state(ui)
+        let b64 = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+        w.field_str(sid, b64)
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn count_online_stations(snap: lark_core.RemoteSnapshot) -> u64 {
+    let online_cnt: u64 = 0u64
+    for s in snap.stations {
+        if s.online { online_cnt += 1u64 }
+    }
+    online_cnt
+}
+
+priv fn render_header_status(mut h: html.Buffer, snap: lark_core.RemoteSnapshot) {
+    let online_cnt = count_online_stations(snap)
+    h.open("header", [("id", "header-status"), ("class", "top-header")])
+    h.open("a", [("href", "#main-heading"), ("class", "skip-link visually-hidden")])
+    h.text("Skip to content")
+    h.close("a")
+    h.open("div", [("class", "brand-mark")])
+    let any_on = if online_cnt > 0u64 { "true" } else { "false" }
+    h.open("span", [("class", "led-dot"), ("data-online", any_on), ("aria-hidden", "true")])
+    h.close("span")
+    h.open("h1", [("id", "main-heading"), ("tabindex", "-1")])
+    h.text("Lark Household")
+    h.close("h1")
+    h.close("div")
+    let wx_label = match snap.household.weather {
+        .Some(wx) => "${wx.to_display_line()} · ${wx.location}",
+        .None => snap.household.weather_location.clone(),
+    }
+    h.open("span", [("class", "weather-chip")])
+    h.text(wx_label)
+    h.close("span")
+    h.close("header")
+}
+
+priv fn render_tabs_nav(mut h: html.Buffer, active_tab: str) {
+    h.open("nav", [("id", "tabs-nav"), ("class", "tabs-bar"), ("aria-label", "Primary")])
+    let tabs: [(str, str); 5] = [
+        ("status", "Stations"),
+        ("calendar", "Calendar"),
+        ("notes", "Notes"),
+        ("history", "Log"),
+        ("settings", "System"),
+    ]
+    for (tid, tlabel) in tabs {
+        let url = "${REMOTE_PATH}?tab=${tid}"
+        if tid == active_tab {
+            h.open("a", [
+                ("class", "tab-link"),
+                ("href", url.clone()),
+                ("hx-get", url),
+                ("hx-swap", "none"),
+                ("hx-push-url", "true"),
+                ("aria-current", "page"),
+            ])
+        } else {
+            h.open("a", [
+                ("class", "tab-link"),
+                ("href", url.clone()),
+                ("hx-get", url),
+                ("hx-swap", "none"),
+                ("hx-push-url", "true"),
+            ])
+        }
+        h.text(tlabel)
+        h.close("a")
+    }
+    h.close("nav")
+}
+
+priv fn render_flash_banner(mut h: html.Buffer, flash_tone: str, flash_msg: str) {
+    if !flash_msg.is_empty() {
+        let tone = if flash_tone == "error" { "error" } else { "ok" }
+        let live_role = if tone == "error" { "alert" } else { "status" }
+        h.open("div", [("class", "status-banner"), ("data-tone", tone), ("role", live_role)])
+        h.text(flash_msg)
+        h.close("div")
+    }
+}
+
+priv fn render_vocat_dock(
+    mut h: html.Buffer,
+    router: lark_core.Router,
+    snap: lark_core.RemoteSnapshot,
+    raw_token: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let init_ui_json = build_vocat_ui_states_json(router)
+    h.open("section", [
+        ("id", "vocat-dock"),
+        ("class", "vocat-dock card"),
+        ("hx-preserve", "true"),
+        ("data-init-ui", init_ui_json),
+        ("aria-label", "Virtual VoCat Instrument"),
+    ])
+    h.void_element("input", [("id", "vocat-csrf"), ("type", "hidden"), ("value", raw_token.clone())])
+    h.open("div", [("class", "vocat-layout")])
+    h.open("div", [("class", "vocat-bezel")])
+    h.open("canvas", [
+        ("id", "vocat-canvas"),
+        ("class", "vocat-canvas"),
+        ("width", "360"),
+        ("height", "360"),
+        ("role", "application"),
+        ("aria-label", "Interactive 360x360 VoCat display"),
+    ])
+    h.close("canvas")
+    h.close("div")
+
+    h.open("div", [("class", "vocat-controls")])
+    h.open("div", [("class", "card-head")])
+    h.open("h2", [("class", "card-title")])
+    h.text("Virtual VoCat")
+    h.close("h2")
+    h.open("span", [("id", "vocat-state-badge"), ("class", "badge"), ("data-state", "idle")])
+    h.text("WASM")
+    h.close("span")
+    h.close("div")
+
+    h.open("div", [("class", "field-group")])
+    h.open("label", [("class", "field-label"), ("for", "vocat-target")])
+    h.text("Instrument")
+    h.close("label")
+    h.open("select", [("id", "vocat-target"), ("name", "vocat_target")])
+    h.open("option", [("value", "virtual")])
+    h.text("This Device (Virtual Mic + Speaker)")
+    h.close("option")
+    for s in snap.stations {
+        let suffix = if s.online { " (Live)" } else { " (Offline)" }
+        h.open("option", [("value", s.id.clone())])
+        h.text("${s.name}${suffix}")
+        h.close("option")
+    }
+    h.close("select")
+    h.close("div")
+
+    h.open("div", [("class", "vocat-actions")])
+    h.open("button", [("id", "vocat-talk-btn"), ("type", "button"), ("class", "vocat-talk-btn")])
+    h.text("Tap to Talk")
+    h.close("button")
+    h.open("button", [("id", "vocat-stop-btn"), ("type", "button"), ("class", "btn-ghost"), ("hidden", "")])
+    h.text("Cancel")
+    h.close("button")
+    h.close("div")
+
+    h.open("p", [("id", "vocat-caption"), ("class", "vocat-caption"), ("role", "status"), ("aria-live", "polite")])
+    h.text("Tap the round dial or Talk to speak through Parakeet STT and Phonon TTS.")
+    h.close("p")
+    h.close("div")
+    h.close("div")
+    h.close("section")
+}
+
+priv fn render_tab_body_inner(
+    mut h: html.Buffer,
+    router: lark_core.Router,
+    scope: lark_core.RemoteTokenScope,
+    snap: lark_core.RemoteSnapshot,
+    req: HttpRequest,
+    raw_token: str,
+    active_tab: str,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if active_tab == "calendar" {
+        render_calendar_tab(mut h, router, raw_token)
+    } else if active_tab == "notes" {
+        render_notes_tab(mut h, snap, raw_token)
+    } else if active_tab == "history" {
+        render_history_tab(mut h, router, scope, req)
+    } else if active_tab == "settings" {
+        render_settings_tab(mut h, router, snap, raw_token)
+    } else {
+        render_stations_tab(mut h, snap, raw_token)
+    }
+}
+
+priv fn render_footer_status(
+    mut h: html.Buffer,
+    snap: lark_core.RemoteSnapshot,
+    scope: lark_core.RemoteTokenScope,
+) {
+    let online_cnt = count_online_stations(snap)
+    h.open("footer", [("id", "footer-status"), ("class", "site-footer")])
+    h.open("span", [])
+    h.text("${online_cnt}/${snap.stations.len()} stations online")
+    h.close("span")
+    h.open("span", [])
+    h.text("Signed in as ${scope.contact_name}")
+    h.close("span")
+    h.close("footer")
+}
+
+priv fn render_sse_bridge(mut h: html.Buffer, active_tab: str) {
+    h.open("div", [
+        ("id", "sse-bridge"),
+        ("hx-sse:connect", "${REMOTE_PATH}/events?tab=${active_tab}"),
+        ("hx-swap", "none"),
+        ("hidden", ""),
+    ])
+    h.close("div")
+}
+
+/// Target tab and flash banner metadata for an HTMX 4 `/remote/action` partial reply.
+pub struct RemoteActionFlash {
+    pub tab: str = "status",
+    pub tone: str = "ok",
+    pub msg: str = "",
+}
+
+/// Renders HTMX 4 `<hx-partial>` envelopes for `POST /remote/action` (flash + header + active tab + footer).
+pub fn render_remote_htmx_partials(
+    router: lark_core.Router,
+    scope: lark_core.RemoteTokenScope,
+    req: HttpRequest,
+    raw_token: str,
+    flash: RemoteActionFlash,
+) -> html.Html needs { std.sys.Fs, std.sys.Clock } {
+    let snap = build_remote_snapshot(router)
+    let h = html.Buffer.new()
+
+    h.open("hx-partial", [("hx-target", "#flash-region"), ("hx-swap", "innerHTML")])
+    render_flash_banner(mut h, flash.tone, flash.msg)
+    h.close("hx-partial")
+
+    h.open("hx-partial", [("hx-target", "#header-status"), ("hx-swap", "morph")])
+    render_header_status(mut h, snap)
+    h.close("hx-partial")
+
+    h.open("hx-partial", [("hx-target", "#remote-tab-body"), ("hx-swap", "morph")])
+    h.open("div", [("id", "remote-tab-body")])
+    render_tab_body_inner(mut h, router, scope, snap, req, raw_token, flash.tab)
+    h.close("div")
+    h.close("hx-partial")
+
+    h.open("hx-partial", [("hx-target", "#footer-status"), ("hx-swap", "morph")])
+    render_footer_status(mut h, snap, scope)
+    h.close("hx-partial")
+
+    h.finish()
+}
+
+/// Renders HTMX 4 `<hx-partial>` envelopes for `GET /remote?tab=...` tab navigation while preserving `#vocat-dock`.
+pub fn render_remote_tab_htmx_partials(
+    router: lark_core.Router,
+    scope: lark_core.RemoteTokenScope,
+    req: HttpRequest,
+    raw_token: str,
+) -> html.Html needs { std.sys.Fs, std.sys.Clock } {
+    let snap = build_remote_snapshot(router)
+    let active_tab = normalize_remote_tab(req.query_param("tab") ?? "status")
+    let h = html.Buffer.new()
+
+    h.open("hx-partial", [("hx-target", "#tabs-nav"), ("hx-swap", "morph")])
+    render_tabs_nav(mut h, active_tab)
+    h.close("hx-partial")
+
+    h.open("hx-partial", [("hx-target", "#flash-region"), ("hx-swap", "innerHTML")])
+    render_flash_banner(mut h, (req.query_param("flash") ?? "").trim(), (req.query_param("msg") ?? "").trim())
+    h.close("hx-partial")
+
+    h.open("hx-partial", [("hx-target", "#header-status"), ("hx-swap", "morph")])
+    render_header_status(mut h, snap)
+    h.close("hx-partial")
+
+    h.open("hx-partial", [("hx-target", "#remote-tab-body"), ("hx-swap", "morph")])
+    h.open("div", [("id", "remote-tab-body")])
+    render_tab_body_inner(mut h, router, scope, snap, req, raw_token, active_tab)
+    h.close("div")
+    h.close("hx-partial")
+
+    h.open("hx-partial", [("hx-target", "#footer-status"), ("hx-swap", "morph")])
+    render_footer_status(mut h, snap, scope)
+    h.close("hx-partial")
+
+    h.open("hx-partial", [("hx-target", "#sse-bridge"), ("hx-swap", "outerHTML")])
+    render_sse_bridge(mut h, active_tab)
+    h.close("hx-partial")
+
+    h.finish()
+}
+
+/// Renders HTMX 4 `<hx-partial>` HTML morph payload streamed over `/remote/events` SSE.
+pub fn render_remote_sse_partials(
+    router: lark_core.Router,
+    scope: lark_core.RemoteTokenScope,
+    raw_token: str,
+    active_tab: str,
+) -> html.Html needs { std.sys.Fs, std.sys.Clock } {
+    let snap = build_remote_snapshot(router)
+    let safe_tab = normalize_remote_tab(active_tab)
+    let dummy_req = HttpRequest {
+        method: "GET",
+        raw_target: "${REMOTE_PATH}?tab=${safe_tab}",
+        path: REMOTE_PATH,
+        query_raw: "tab=${safe_tab}",
+    }
+    let h = html.Buffer.new()
+
+    h.open("hx-partial", [("hx-target", "#header-status"), ("hx-swap", "morph")])
+    render_header_status(mut h, snap)
+    h.close("hx-partial")
+
+    h.open("hx-partial", [("hx-target", "#remote-tab-body"), ("hx-swap", "morph")])
+    h.open("div", [("id", "remote-tab-body")])
+    render_tab_body_inner(mut h, router, scope, snap, dummy_req, raw_token, safe_tab)
+    h.close("div")
+    h.close("hx-partial")
+
+    h.open("hx-partial", [("hx-target", "#footer-status"), ("hx-swap", "morph")])
+    render_footer_status(mut h, snap, scope)
+    h.close("hx-partial")
+
+    h.finish()
+}
+
 /// Renders the pure-Blood Braun/TE `/remote` control page for the household.
 pub fn render_remote_page(
     router: lark_core.Router,
@@ -755,18 +1082,7 @@ pub fn render_remote_page(
     raw_token: str,
 ) -> html.Html needs { std.sys.Fs, std.sys.Clock } {
     let snap = build_remote_snapshot(router)
-    let tab_raw = (req.query_param("tab") ?? "status").trim()
-    let active_tab = if tab_raw == "calendar" {
-        "calendar"
-    } else if tab_raw == "notes" || tab_raw == "memories" {
-        "notes"
-    } else if tab_raw == "history" {
-        "history"
-    } else if tab_raw == "settings" {
-        "settings"
-    } else {
-        "status"
-    }
+    let active_tab = normalize_remote_tab(req.query_param("tab") ?? "status")
     let page_title = if active_tab == "calendar" {
         "Calendar | Lark Household"
     } else if active_tab == "notes" {
@@ -780,11 +1096,6 @@ pub fn render_remote_page(
     }
     let flash_tone = (req.query_param("flash") ?? "").trim()
     let flash_msg = (req.query_param("msg") ?? "").trim()
-
-    let online_cnt: u64 = 0u64
-    for s in snap.stations {
-        if s.online { online_cnt += 1u64 }
-    }
 
     let h = html.Buffer.new()
     h.doctype()
@@ -805,83 +1116,36 @@ pub fn render_remote_page(
     h.open("div", [("class", "shell")])
 
     // Header landmark with skip link
-    h.open("header", [("class", "top-header")])
-    h.open("a", [("href", "#main-heading"), ("class", "skip-link visually-hidden")])
-    h.text("Skip to content")
-    h.close("a")
-    h.open("div", [("class", "brand-mark")])
-    let any_on = if online_cnt > 0u64 { "true" } else { "false" }
-    h.open("span", [("class", "led-dot"), ("data-online", any_on), ("aria-hidden", "true")])
-    h.close("span")
-    h.open("h1", [("id", "main-heading"), ("tabindex", "-1")])
-    h.text("Lark Household")
-    h.close("h1")
-    h.close("div")
-    let wx_label = match snap.household.weather {
-        .Some(wx) => "${wx.to_display_line()} · ${wx.location}",
-        .None => snap.household.weather_location.clone(),
-    }
-    h.open("span", [("class", "weather-chip")])
-    h.text(wx_label)
-    h.close("span")
-    h.close("header")
+    render_header_status(mut h, snap)
 
-    // Primary navigation landmark
-    h.open("nav", [("class", "tabs-bar"), ("aria-label", "Primary")])
-    let tabs: [(str, str); 5] = [
-        ("status", "Stations"),
-        ("calendar", "Calendar"),
-        ("notes", "Notes"),
-        ("history", "Log"),
-        ("settings", "System"),
-    ]
-    for (tid, tlabel) in tabs {
-        if tid == active_tab {
-            h.open("a", [("class", "tab-link"), ("href", "${REMOTE_PATH}?tab=${tid}"), ("aria-current", "page")])
-        } else {
-            h.open("a", [("class", "tab-link"), ("href", "${REMOTE_PATH}?tab=${tid}")])
-        }
-        h.text(tlabel)
-        h.close("a")
-    }
-    h.close("nav")
+    // Primary navigation landmark (HTMX 4 tab switching preserving #vocat-dock)
+    render_tabs_nav(mut h, active_tab)
 
     // Main landmark
     h.open("main", [])
-    if !flash_msg.is_empty() {
-        let tone = if flash_tone == "error" { "error" } else { "ok" }
-        let live_role = if tone == "error" { "alert" } else { "status" }
-        h.open("div", [("class", "status-banner"), ("data-tone", tone), ("role", live_role)])
-        h.text(flash_msg)
-        h.close("div")
-    }
+    h.open("div", [("id", "flash-region")])
+    render_flash_banner(mut h, flash_tone, flash_msg)
+    h.close("div")
 
-    if active_tab == "calendar" {
-        render_calendar_tab(mut h, router, raw_token)
-    } else if active_tab == "notes" {
-        render_notes_tab(mut h, snap, raw_token)
-    } else if active_tab == "history" {
-        render_history_tab(mut h, router, scope, req)
-    } else if active_tab == "settings" {
-        render_settings_tab(mut h, router, snap, raw_token)
-    } else {
-        render_stations_tab(mut h, snap, raw_token)
-    }
+    // Persistent pure-Blood WASM Virtual VoCat instrument (preserved across HTMX morphs)
+    render_vocat_dock(mut h, router, snap, raw_token)
+
+    // Active tab dynamic content morphed via HTMX 4 actions & SSE
+    h.open("div", [("id", "remote-tab-body")])
+    render_tab_body_inner(mut h, router, scope, snap, req, raw_token, active_tab)
+    h.close("div")
     h.close("main")
 
     // Footer landmark
-    h.open("footer", [("class", "site-footer")])
-    h.open("span", [])
-    h.text("${online_cnt}/${snap.stations.len()} stations online")
-    h.close("span")
-    h.open("span", [])
-    h.text("Signed in as ${scope.contact_name}")
-    h.close("span")
-    h.close("footer")
+    render_footer_status(mut h, snap, scope)
+
+    // HTMX 4 SSE bridge streaming live <hx-partial> morphs + ui_state events
+    render_sse_bridge(mut h, active_tab)
 
     h.close("div")
-    h.open("script", [("src", "${REMOTE_PATH}/live.js"), ("defer", "")])
-    h.close("script")
+    h.script_src(html.Url.raw_trusted("${REMOTE_PATH}/htmx.min.js"), html.Attrs.new().flag("defer", true))
+    h.script_src(html.Url.raw_trusted("${REMOTE_PATH}/hx-sse.min.js"), html.Attrs.new().flag("defer", true))
+    h.script_src(html.Url.raw_trusted("${REMOTE_PATH}/live.js"), html.Attrs.new().flag("defer", true))
     h.close("body")
     h.close("html")
     h.finish()

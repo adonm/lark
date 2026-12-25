@@ -98,6 +98,8 @@ priv struct RouterState {
     remote: RemoteManager,
     dc: Option<DcService>,
     terminals: Map<str, TerminalState>,
+    virtual_terminals: Map<str, TerminalState>,
+    last_screens: Map<str, lark_edge.ScreenSpec>,
     models: Map<str, str>,
     weather: Option<WeatherSnapshot>,
     next_stream: u32,
@@ -159,6 +161,8 @@ pub fn Router.new(
         remote,
         dc: move dc_opt,
         terminals: Map.new(),
+        virtual_terminals: Map.new(),
+        last_screens: Map.new(),
         models: Map.new(),
         weather: .None,
         next_stream: 1u32,
@@ -341,9 +345,13 @@ priv fn apply_ui_effects_detailed(
     for eff in effects {
         match eff {
             .Render { terminal_id, screen } => {
+                Shared.with_mutex(r.state) { mut st =>
+                    st.last_screens.insert(terminal_id.clone(), screen.clone())
+                }
                 if edge_opt is .Some(e) {
                     if (try e.render(terminal_id, screen)) is .Err(_) { () }
                 }
+                should_notify = true
             }
             .Power { terminal_id, level } => {
                 if edge_opt is .Some(e) {
