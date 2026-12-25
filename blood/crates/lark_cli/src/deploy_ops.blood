@@ -452,6 +452,15 @@ pub fn run_host_deploy(
         let _ = run_cmd_checked("install", ["-m", "644", built_vocat_wasm, "${dst_wasm}.new"], "", false, false)?
         let _ = run_cmd_checked("mv", ["-f", "${dst_wasm}.new", dst_wasm], "", false, false)?
     }
+    // Stage built ESP-VoCat firmware for background auto-OTA upgrades when present.
+    let built_fw_bin = std.path.join(repo_dir, "firmware/build/lark.bin")
+    if (try std.sys.Fs.exists(built_fw_bin)).ok() ?? false {
+        let fw_dir = std.path.join(data_dir, "firmware")
+        let _ = run_cmd_checked("mkdir", ["-p", fw_dir.clone()], "", false, false)?
+        let dst_fw = std.path.join(fw_dir, "lark.bin")
+        let _ = run_cmd_checked("install", ["-m", "644", built_fw_bin, "${dst_fw}.new"], "", false, false)?
+        let _ = run_cmd_checked("mv", ["-f", "${dst_fw}.new", dst_fw], "", false, false)?
+    }
 
     // Ensure lark.env and systemd unit exist and are up to date.
     let _ = write_env_file(env_file)?

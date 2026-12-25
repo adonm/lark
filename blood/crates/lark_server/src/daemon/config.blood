@@ -49,6 +49,7 @@ pub struct RuntimeConfig {
     pub weather_location: Option<str> = .None,
     pub skip_speech: bool = false,
     pub skip_dc: bool = false,
+    pub auto_ota: bool = true,
     pub debug_audio_ring: bool = false,
 }
 
@@ -460,6 +461,10 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
         .Some(v) => parse_bool_str(v),
         .None => lark_env_bool("LARK_DEBUG_AUDIO_RING"),
     }
+    let auto_ota = match env_non_empty("LARK_AUTO_OTA") {
+        .Some(v) => parse_bool_str(v),
+        .None => true,
+    }
 
     RuntimeConfig {
         repo_dir,
@@ -486,6 +491,7 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
         },
         skip_speech,
         skip_dc,
+        auto_ota,
         debug_audio_ring,
     }
 }

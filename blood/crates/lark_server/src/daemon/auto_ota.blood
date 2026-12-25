@@ -1,0 +1,277 @@
+/// Automatic background OTA firmware upgrader for ESP-VoCat terminals.
+/// Watches live `:8766` terminals and upgrades idle outdated boards whenever a newer
+/// `lark.bin` is present in `<data_dir>/firmware/lark.bin` or `<repo_dir>/firmware/build/lark.bin`.
+namespace lark_daemon
+
+priv const AUTO_OTA_POLL_NS: u64 = 30_000_000_000u64          // check every 30 s
+priv const AUTO_OTA_INITIAL_DELAY_NS: u64 = 10_000_000_000u64 // let daemon & terminals settle on boot
+priv const AUTO_OTA_RETRY_COOLDOWN_NS: u64 = 1_800_000_000_000u64 // 30 min anti-loop cooldown per device@ver
+priv const AUTO_OTA_UPLOAD_TIMEOUT_MS: u64 = 90_000u64
+
+priv fn ota_hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10u8).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn ota_parse_hex_u32(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 8u64 { return .None }
+    let acc: u32 = 0u32
+    let bs: [u8] = s
+    for i in 0u64..bs.len() {
+        let d = ota_hex_digit(bs[i])?
+        acc = (acc << 4u32) | d
+    }
+    .Some(acc)
+}
+
+/// Parses Linux `/proc/net/tcp` for unique `ESTABLISHED` remote IPv4 addresses on `local_port`.
+pub fn parse_proc_net_tcp_peers_for_port(proc_text: str, local_port: u16) -> Vec<str> {
+    let ips: Vec<str> = []
+    for raw_line in proc_text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("sl") { continue }
+        let cols: Vec<str> = []
+        for tok in line.split(" ") {
+            let t = tok.trim()
+            if !t.is_empty() { cols.push(t) }
+        }
+        if cols.len() < 4u64 || cols[3u64] != "01" { continue }
+        let local_parts = cols[1u64].split(":")
+        let rem_parts = cols[2u64].split(":")
+        if local_parts.len() != 2u64 || rem_parts.len() != 2u64 { continue }
+        let .Some(port) = ota_parse_hex_u32(local_parts[1u64]) else { continue }
+        if port != local_port.to_u32() { continue }
+        let .Some(ip_le) = ota_parse_hex_u32(rem_parts[0u64]) else { continue }
+        let a = ip_le & 0xffu32
+        let b = (ip_le >> 8u32) & 0xffu32
+        let c = (ip_le >> 16u32) & 0xffu32
+        let d = (ip_le >> 24u32) & 0xffu32
+        if a == 0u32 || a == 127u32 { continue }
+        let ip = "${a}.${b}.${c}.${d}"
+        if !ips.contains(ip) {
+            ips.push(ip)
+        }
+    }
+    ips.sort()
+    ips
+}
+
+/// Extracts the ESP-IDF `esp_app_desc_t` ASCII version string from a firmware binary header.
+pub fn parse_esp_firmware_version(bytes: [u8]) -> Option<str> {
+    if bytes.len() < 80u64 { return .None }
+    if bytes[0u64] != 0xe9u8 { return .None }
+    if bytes[32u64] != 0x32u8 || bytes[33u64] != 0x54u8 || bytes[34u64] != 0xcdu8 || bytes[35u64] != 0xabu8 {
+        return .None
+    }
+    let raw: Vec<u8> = []
+    for i in 48u64..80u64 {
+        let b = bytes[i]
+        if b == 0u8 { break }
+        if b < 0x20u8 || b > 0x7eu8 { return .None }
+        raw.push(b)
+    }
+    if raw.is_empty() { return .None }
+    .Some(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+priv fn parse_semver_triple(raw: str) -> Option<(u64, u64, u64)> {
+    let s = raw.trim()
+    if s.starts_with("v") || s.starts_with("V") {
+        s = s[1u64..s.len()].clone()
+    }
+    // Strip optional pre-release/build suffix after '-' or '+'.
+    let cut = s.len()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '-' || b == '+' {
+            cut = i
+            break
+        }
+    }
+    let core = s[0u64..cut].clone()
+    let parts = core.split(".")
+    if parts.len() != 3u64 { return .None }
+    let maj = (try std.num.parse_u64(parts[0u64])).ok()?
+    let min = (try std.num.parse_u64(parts[1u64])).ok()?
+    let pat = (try std.num.parse_u64(parts[2u64])).ok()?
+    .Some((maj, min, pat))
+}
+
+/// Returns `true` strictly when semantic version `target` is newer than `current`.
+pub fn semver_is_newer(target: str, current: str) -> bool {
+    let .Some((tmaj, tmin, tpat)) = parse_semver_triple(target) else { return false }
+    let .Some((cmaj, cmin, cpat)) = parse_semver_triple(current) else { return false }
+    if tmaj != cmaj { return tmaj > cmaj }
+    if tmin != cmin { return tmin > cmin }
+    tpat > cpat
+}
+
+priv fn find_latest_firmware_image(data_dir: str, repo_dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let candidates: Vec<str> = []
+    if !data_dir.trim().is_empty() {
+        candidates.push(std.path.join(std.path.join(data_dir, "firmware"), "lark.bin"))
+    }
+    if !repo_dir.trim().is_empty() {
+        candidates.push(std.path.join(std.path.join(std.path.join(repo_dir, "firmware"), "build"), "lark.bin"))
+    }
+    let best_path = ""
+    let best_ver = ""
+    for p in candidates {
+        let bytes = match (try std.sys.Fs.read(p)) {
+            .Ok(b) => move b,
+            .Err(_) => continue,
+        }
+        let .Some(ver) = parse_esp_firmware_version(bytes.view_of()) else { continue }
+        if best_ver.is_empty() || semver_is_newer(ver, best_ver) {
+            best_path = p.clone()
+            best_ver = ver
+        }
+    }
+    if best_ver.is_empty() { .None } else { .Some((best_path, best_ver)) }
+}
+
+priv struct AutoOtaDeviceStatus {
+    device: str = "",
+    board: str = "",
+    firmware: str = "",
+    running_partition: str = "",
+    connected: bool = false,
+    ota_pending: bool = false,
+}
+
+priv fn json_field_str(root: view std.json.Value, key: str) -> str {
+    match root.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn json_field_bool(root: view std.json.Value, key: str) -> bool {
+    match root.get_view(key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn fetch_board_status(ip: str) -> Option<AutoOtaDeviceStatus> needs { http.Client } {
+    let req = http.ClientRequest.get("http://${ip}/status").with_timeout(http.ClientTimeout {
+        connect_ms: 3_000u64,
+        headers_ms: 4_000u64,
+        total_ms: 4_000u64,
+        idle_ms: 4_000u64,
+    })
+    let resp = (try http.Client.execute(req)).ok()?
+    if !resp.is_ok() { return .None }
+    let root = (try std.json.Value.parse(std.text.from_utf8_lossy(resp.bytes()))).ok()?
+    .Some(AutoOtaDeviceStatus {
+        device: json_field_str(root, "device"),
+        board: json_field_str(root, "board"),
+        firmware: json_field_str(root, "firmware"),
+        running_partition: json_field_str(root, "running_partition"),
+        connected: json_field_bool(root, "connected"),
+        ota_pending: json_field_bool(root, "ota_pending"),
+    })
+}
+
+priv fn upload_board_ota(ip: str, token: str, img_bytes: [u8]) -> Option<str> needs { http.Client } {
+    let body: Vec<u8> = Vec.with_capacity(img_bytes.len())
+    for b in img_bytes { body.push(b) }
+    let req0 = http.ClientRequest.post("http://${ip}/ota/upload")
+        .with_bytes_body(move body)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 8_000u64,
+            headers_ms: AUTO_OTA_UPLOAD_TIMEOUT_MS,
+            total_ms: AUTO_OTA_UPLOAD_TIMEOUT_MS,
+            idle_ms: 30_000u64,
+        })
+    let req1 = (try req0.with_header("Content-Type", "application/octet-stream")).ok()?
+    let req2 = (try req1.with_header("X-Lark-Token", token)).ok()?
+    let resp = (try http.Client.execute(req2)).ok()?
+    if !resp.is_ok() { return .None }
+    .Some(std.text.from_utf8_lossy(resp.bytes()).trim())
+}
+
+/// Periodically checks connected `:8766` ESP-VoCat terminals and automatically pushes
+/// a newer firmware image when the board is idle, confirmed, and outside cooldown.
+priv fn run_auto_ota_loop(
+    cfg: RuntimeConfig,
+    edge_port: u16,
+    move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
+    move flags: Shared<DaemonFlags>,
+) needs { std.Log, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns } {
+    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
+    release_router_slot(move router_slot)
+    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
+
+    let .Some(router) = move router_opt else { return }
+    defer lark_core.Router.release(move router)
+
+    // Skip in offline unit/e2e test daemons or when explicitly opted out (`LARK_AUTO_OTA=0`).
+    if !cfg.auto_ota || (cfg.skip_speech && cfg.skip_dc) || cfg.device_token.trim().is_empty() || edge_port == 0u16 {
+        return
+    }
+
+    if wait_stop_slice(flags, AUTO_OTA_INITIAL_DELAY_NS) {
+        return
+    }
+
+    let lan_http_cfg = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+    let attempted: std.Map<str, u64> = std.Map.new()
+
+    provide { http.DnsLookup, http.ClientFetch(lan_http_cfg) } {
+        while !flags_stopping(flags) {
+            if find_latest_firmware_image(cfg.data_dir, cfg.repo_dir) is .Some((bin_path, target_ver)) {
+                let proc_text = (try std.sys.Fs.read_text("/proc/net/tcp")).ok() ?? ""
+                let peers = parse_proc_net_tcp_peers_for_port(proc_text, edge_port)
+                let cached_img: Option<Vec<u8>> = .None
+
+                for ip in peers {
+                    if flags_stopping(flags) { break }
+                    let .Some(st) = fetch_board_status(ip) else { continue }
+                    if st.board != "esp-vocat" || !st.connected || st.ota_pending || st.device.is_empty() {
+                        continue
+                    }
+                    if !semver_is_newer(target_ver, st.firmware) {
+                        continue
+                    }
+                    if !router.is_terminal_idle(st.device) {
+                        continue
+                    }
+                    let key = "${st.device}@${target_ver}"
+                    let now_ns = std.sys.Clock.now()
+                    if attempted.lookup(key) is .Some(prev_ns) && now_ns < prev_ns + AUTO_OTA_RETRY_COOLDOWN_NS {
+                        continue
+                    }
+                    if cached_img is .None {
+                        cached_img = (try std.sys.Fs.read(bin_path)).ok()
+                    }
+                    let .Some(img) = cached_img else { break }
+                    // Record attempt timestamp before upload so repeated rollbacks respect cooldown.
+                    attempted.insert(key, now_ns)
+                    log_daemon("auto-ota: upgrading ${st.device} (${ip}) ${st.firmware} (${st.running_partition}) -> ${target_ver}")
+                    match upload_board_ota(ip, cfg.device_token, img.view_of()) {
+                        .Some(reply) => {
+                            log_daemon("auto-ota: ${st.device} (${ip}) -> ${reply}")
+                        }
+                        .None => {
+                            log_daemon("auto-ota: upload failed for ${st.device} (${ip}); cooling down 30m")
+                        }
+                    }
+                }
+            }
+            if wait_stop_slice(flags, AUTO_OTA_POLL_NS) {
+                break
+            }
+        }
+    }
+}

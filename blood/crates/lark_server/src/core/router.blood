@@ -884,6 +884,16 @@ pub fn Router.diagnostics(r: Router) -> DiagnosticsSnapshot needs { std.sys.Fs }
     }
 }
 
+/// Returns `true` when `terminal_id` is currently connected and in `Idle` mode.
+pub fn Router.is_terminal_idle(r: Router, terminal_id: str) -> bool {
+    Shared.with_mutex(r.state) { mut st =>
+        match st.terminals.get_view(terminal_id) {
+            .Some(t) => t.mode is .Idle,
+            .None => false,
+        }
+    }
+}
+
 /// Returns live hardware capabilities and sensors for `terminal_id`, if online.
 pub fn Router.hardware_info(r: Router, terminal_id: str) -> Option<TerminalHardwareInfo> {
     Shared.with_mutex(r.state) { mut st =>

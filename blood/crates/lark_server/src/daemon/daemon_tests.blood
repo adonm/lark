@@ -724,3 +724,29 @@ test "mdns announce packet encodes DNS header, PTR/SRV/TXT/A records, and TTL=0 
     assert is_mdns_lark_query(q)
     assert !is_mdns_lark_query(pkt.view_of())
 }
+
+test "auto-ota: semver comparison, ESP header parser, and /proc/net/tcp peer extraction" {
+    assert semver_is_newer("0.37.0", "0.35.0")
+    assert semver_is_newer("1.0.0", "0.99.9")
+    assert !semver_is_newer("0.37.0", "0.37.0")
+    assert !semver_is_newer("0.35.0", "0.37.0")
+    assert !semver_is_newer("bad", "0.35.0")
+
+    let hdr: Vec<u8> = Vec.filled(96u64, 0u8)
+    hdr[0u64] = 0xe9u8
+    hdr[32u64] = 0x32u8
+    hdr[33u64] = 0x54u8
+    hdr[34u64] = 0xcdu8
+    hdr[35u64] = 0xabu8
+    let vbytes: [u8] = std.bytes.of_str("0.37.0")
+    for i in 0u64..vbytes.len() {
+        hdr[48u64 + i] = vbytes[i]
+    }
+    assert parse_esp_firmware_version(hdr.view_of()) == .Some("0.37.0")
+    hdr[0u64] = 0x00u8
+    assert parse_esp_firmware_version(hdr.view_of()) is .None
+
+    let sample_proc = "  sl  local_address rem_address   st\n   0: 00000000:223E CC08A8C0:C001 01\n   1: 00000000:223E 0100007F:C002 01\n   2: 00000000:223D B708A8C0:C003 01\n"
+    let peers = parse_proc_net_tcp_peers_for_port(sample_proc, 8766u16)
+    assert peers.len() == 1u64 && peers[0u64] == "192.168.8.204"
+}
