@@ -36,22 +36,22 @@ jobs:
         id: blood-cache
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ~/.blood/toolchains/v0.0.22
-          key: ${{ runner.os }}-blood-v0.0.22-v2
-      - name: Install Blood v0.0.22
+          path: ~/.blood/toolchains/v0.0.23
+          key: ${{ runner.os }}-blood-v0.0.23-v2
+      - name: Install Blood v0.0.23
         env:
           CACHE_HIT: ${{ steps.blood-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          dest="$HOME/.blood/toolchains/v0.0.22"
+          dest="$HOME/.blood/toolchains/v0.0.23"
           if [[ "$CACHE_HIT" != "true" || ! -x "$dest/blood" || ! -s "$dest/std-store/sysroot.k2" ]]; then
             rm -rf "$dest"
             mkdir -p "$dest"
-            archive="$RUNNER_TEMP/blood-0.0.22-linux-x86_64.tar.gz"
+            archive="$RUNNER_TEMP/blood-0.0.23-linux-x86_64.tar.gz"
             curl -fsSL -o "$archive" \
-              https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz
+              https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
             printf '%s  %s\n' \
-              'f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b' \
+              '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a' \
               "$archive" | sha256sum -c -
             tar -xzf "$archive" -C "$dest"
           fi
@@ -61,8 +61,8 @@ jobs:
       - name: Cache Blood packages
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: blood/.blood/pkgs
-          key: ${{ runner.os }}-blood-pkgs-${{ hashFiles('blood/package.lock') }}
+          path: ~/.cache/blood/*/pkgs
+          key: ${{ runner.os }}-blood-pkgs-v2-${{ hashFiles('blood/package.lock') }}
       - name: Fetch Blood dependencies
         run: |
           cd blood
@@ -99,22 +99,22 @@ jobs:
         id: blood-cache
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ~/.blood/toolchains/v0.0.22
-          key: ${{ runner.os }}-blood-v0.0.22-v2
-      - name: Install Blood v0.0.22
+          path: ~/.blood/toolchains/v0.0.23
+          key: ${{ runner.os }}-blood-v0.0.23-v2
+      - name: Install Blood v0.0.23
         env:
           CACHE_HIT: ${{ steps.blood-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          dest="$HOME/.blood/toolchains/v0.0.22"
+          dest="$HOME/.blood/toolchains/v0.0.23"
           if [[ "$CACHE_HIT" != "true" || ! -x "$dest/blood" || ! -s "$dest/std-store/sysroot.k2" ]]; then
             rm -rf "$dest"
             mkdir -p "$dest"
-            archive="$RUNNER_TEMP/blood-0.0.22-linux-x86_64.tar.gz"
+            archive="$RUNNER_TEMP/blood-0.0.23-linux-x86_64.tar.gz"
             curl -fsSL -o "$archive" \
-              https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz
+              https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz
             printf '%s  %s\n' \
-              'f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b' \
+              '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a' \
               "$archive" | sha256sum -c -
             tar -xzf "$archive" -C "$dest"
           fi
@@ -124,8 +124,8 @@ jobs:
       - name: Cache Blood packages
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: blood/.blood/pkgs
-          key: ${{ runner.os }}-blood-pkgs-${{ hashFiles('blood/package.lock') }}
+          path: ~/.cache/blood/*/pkgs
+          key: ${{ runner.os }}-blood-pkgs-v2-${{ hashFiles('blood/package.lock') }}
       - name: Build lark CLI
         run: |
           cd blood

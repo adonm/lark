@@ -1,12 +1,12 @@
-/// Pure-Blood server-rendered `/remote` HTML views built on `pkg/http` `HtmlBuf` / `SafeHtml`.
+/// Pure-Blood server-rendered `/remote` HTML views built on `pkg/html` `html.Buffer` / `html.Html`.
 namespace lark_http
 
-// ---- Safe HTML helpers (pkg/http HtmlBuf) -----------------------------------
+// ---- Safe HTML helpers (pkg/html Buffer) ------------------------------------
 
-priv fn append_hidden_csrf(mut h: http.HtmlBuf, csrf_token: str, action: str, tab: str) {
-    h.void_elem("input", [("type", "hidden"), ("name", "csrf_token"), ("value", csrf_token.clone())])
-    h.void_elem("input", [("type", "hidden"), ("name", "action"), ("value", action.clone())])
-    h.void_elem("input", [("type", "hidden"), ("name", "tab"), ("value", tab.clone())])
+priv fn append_hidden_csrf(mut h: html.Buffer, csrf_token: str, action: str, tab: str) {
+    h.void_element("input", [("type", "hidden"), ("name", "csrf_token"), ("value", csrf_token.clone())])
+    h.void_element("input", [("type", "hidden"), ("name", "action"), ("value", action.clone())])
+    h.void_element("input", [("type", "hidden"), ("name", "tab"), ("value", tab.clone())])
 }
 
 priv fn format_memory_value_display(raw_json: str) -> str {
@@ -41,7 +41,7 @@ priv fn parse_memory_form_value(raw: str) -> str {
 }
 
 priv fn render_stations_tab(
-    mut h: http.HtmlBuf,
+    mut h: html.Buffer,
     snap: lark_core.RemoteSnapshot,
     csrf_token: str,
 ) {
@@ -71,7 +71,7 @@ priv fn render_stations_tab(
     h.open("label", [("class", "field-label"), ("for", "ic-text")])
     h.text("Message")
     h.close("label")
-    h.void_elem("input", [("id", "ic-text"), ("name", "text"), ("type", "text"), ("required", ""), ("maxlength", "500"), ("placeholder", "Dinner is ready")])
+    h.void_element("input", [("id", "ic-text"), ("name", "text"), ("type", "text"), ("required", ""), ("maxlength", "500"), ("placeholder", "Dinner is ready")])
     h.close("div")
     h.open("button", [("type", "submit")])
     h.text("Send")
@@ -121,11 +121,11 @@ priv fn render_stations_tab(
                 let out_id = "vol-out-${sid}"
                 h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "range-row")])
                 append_hidden_csrf(mut h, csrf_token, "volume", "status")
-                h.void_elem("input", [("type", "hidden"), ("name", "terminal"), ("value", tid.clone())])
+                h.void_element("input", [("type", "hidden"), ("name", "terminal"), ("value", tid.clone())])
                 h.open("label", [("class", "field-label"), ("for", vol_id.clone())])
                 h.text("Vol")
                 h.close("label")
-                h.void_elem("input", [
+                h.void_element("input", [
                     ("id", vol_id),
                     ("name", "volume"),
                     ("type", "range"),
@@ -149,27 +149,27 @@ priv fn render_stations_tab(
             let auto_id = "st-auto-${sid}"
             h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("class", "stack-form")])
             append_hidden_csrf(mut h, csrf_token, "station_save", "status")
-            h.void_elem("input", [("type", "hidden"), ("name", "station_id"), ("value", sid.clone())])
+            h.void_element("input", [("type", "hidden"), ("name", "station_id"), ("value", sid.clone())])
             h.open("div", [("class", "row-form")])
             h.open("div", [("class", "field-group")])
             h.open("label", [("class", "field-label"), ("for", name_id.clone())])
             h.text("Room Name")
             h.close("label")
-            h.void_elem("input", [("id", name_id), ("name", "name"), ("type", "text"), ("required", ""), ("maxlength", "80"), ("value", s.name.clone())])
+            h.void_element("input", [("id", name_id), ("name", "name"), ("type", "text"), ("required", ""), ("maxlength", "80"), ("value", s.name.clone())])
             h.close("div")
             h.open("div", [("class", "field-group")])
             h.open("label", [("class", "field-label"), ("for", owner_id.clone())])
             h.text("Primary User")
             h.close("label")
-            h.void_elem("input", [("id", owner_id), ("name", "owner_name"), ("type", "text"), ("maxlength", "80"), ("autocomplete", "given-name"), ("value", s.owner_name.clone())])
+            h.void_element("input", [("id", owner_id), ("name", "owner_name"), ("type", "text"), ("maxlength", "80"), ("autocomplete", "given-name"), ("value", s.owner_name.clone())])
             h.close("div")
             h.close("div")
             h.open("div", [("class", "card-head")])
             h.open("label", [("class", "check-label"), ("for", auto_id.clone())])
             if s.auto_listen {
-                h.void_elem("input", [("id", auto_id), ("name", "auto_listen"), ("type", "checkbox"), ("value", "true"), ("class", "check-native"), ("checked", "")])
+                h.void_element("input", [("id", auto_id), ("name", "auto_listen"), ("type", "checkbox"), ("value", "true"), ("class", "check-native"), ("checked", "")])
             } else {
-                h.void_elem("input", [("id", auto_id), ("name", "auto_listen"), ("type", "checkbox"), ("value", "true"), ("class", "check-native")])
+                h.void_element("input", [("id", auto_id), ("name", "auto_listen"), ("type", "checkbox"), ("value", "true"), ("class", "check-native")])
             }
             h.open("span", [])
             h.text("Auto-listen")
@@ -212,7 +212,7 @@ priv fn render_stations_tab(
             h.close("div")
             h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action")])
             append_hidden_csrf(mut h, csrf_token, "timer_cancel", "status")
-            h.void_elem("input", [("type", "hidden"), ("name", "timer_id"), ("value", tm.id.clone())])
+            h.void_element("input", [("type", "hidden"), ("name", "timer_id"), ("value", tm.id.clone())])
             h.open("button", [("type", "submit"), ("class", "btn-danger"), ("aria-label", "Cancel ${tm.label} timer")])
             h.text("Cancel")
             h.close("button")
@@ -227,13 +227,13 @@ priv fn render_stations_tab(
     h.open("label", [("class", "field-label"), ("for", "tm-label")])
     h.text("Label")
     h.close("label")
-    h.void_elem("input", [("id", "tm-label"), ("name", "label"), ("type", "text"), ("maxlength", "60"), ("placeholder", "Pasta")])
+    h.void_element("input", [("id", "tm-label"), ("name", "label"), ("type", "text"), ("maxlength", "60"), ("placeholder", "Pasta")])
     h.close("div")
     h.open("div", [("class", "field-group")])
     h.open("label", [("class", "field-label"), ("for", "tm-mins")])
     h.text("Minutes")
     h.close("label")
-    h.void_elem("input", [("id", "tm-mins"), ("name", "minutes"), ("type", "number"), ("min", "1"), ("max", "1440"), ("step", "1"), ("required", ""), ("value", "10")])
+    h.void_element("input", [("id", "tm-mins"), ("name", "minutes"), ("type", "number"), ("min", "1"), ("max", "1440"), ("step", "1"), ("required", ""), ("value", "10")])
     h.close("div")
     h.open("button", [("type", "submit")])
     h.text("Start Timer")
@@ -243,7 +243,7 @@ priv fn render_stations_tab(
 }
 
 priv fn render_calendar_tab(
-    mut h: http.HtmlBuf,
+    mut h: html.Buffer,
     router: lark_core.Router,
     csrf_token: str,
 ) needs { std.sys.Fs, std.sys.Clock } {
@@ -302,7 +302,7 @@ priv fn render_calendar_tab(
             h.close("div")
             h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action")])
             append_hidden_csrf(mut h, csrf_token, "calendar_delete", "calendar")
-            h.void_elem("input", [("type", "hidden"), ("name", "event_id"), ("value", occ.event_id.clone())])
+            h.void_element("input", [("type", "hidden"), ("name", "event_id"), ("value", occ.event_id.clone())])
             h.open("button", [("type", "submit"), ("class", "btn-danger"), ("aria-label", "Delete ${occ.title}")])
             h.text("Delete")
             h.close("button")
@@ -325,7 +325,7 @@ priv fn render_calendar_tab(
     h.open("label", [("class", "field-label"), ("for", "cal-title")])
     h.text("Title")
     h.close("label")
-    h.void_elem("input", [("id", "cal-title"), ("name", "title"), ("type", "text"), ("required", ""), ("maxlength", "120"), ("placeholder", "Dentist appointment"), ("data-error", "cal-title-err")])
+    h.void_element("input", [("id", "cal-title"), ("name", "title"), ("type", "text"), ("required", ""), ("maxlength", "120"), ("placeholder", "Dentist appointment"), ("data-error", "cal-title-err")])
     h.open("span", [("id", "cal-title-err"), ("class", "error-msg")])
     h.text("Enter an event title.")
     h.close("span")
@@ -334,7 +334,7 @@ priv fn render_calendar_tab(
     h.open("label", [("class", "field-label"), ("for", "cal-date")])
     h.text("Date")
     h.close("label")
-    h.void_elem("input", [("id", "cal-date"), ("name", "start_date"), ("type", "date"), ("required", ""), ("value", today.clone()), ("data-error", "cal-date-err")])
+    h.void_element("input", [("id", "cal-date"), ("name", "start_date"), ("type", "date"), ("required", ""), ("value", today.clone()), ("data-error", "cal-date-err")])
     h.open("span", [("id", "cal-date-err"), ("class", "error-msg")])
     h.text("Choose a valid date.")
     h.close("span")
@@ -343,7 +343,7 @@ priv fn render_calendar_tab(
     h.open("label", [("class", "field-label"), ("for", "cal-time")])
     h.text("Time (optional)")
     h.close("label")
-    h.void_elem("input", [("id", "cal-time"), ("name", "start_time"), ("type", "time")])
+    h.void_element("input", [("id", "cal-time"), ("name", "start_time"), ("type", "time")])
     h.close("div")
     h.close("div")
     h.open("div", [("class", "row-form")])
@@ -372,7 +372,7 @@ priv fn render_calendar_tab(
     h.open("label", [("class", "field-label"), ("for", "cal-who")])
     h.text("Who (optional)")
     h.close("label")
-    h.void_elem("input", [("id", "cal-who"), ("name", "who"), ("type", "text"), ("maxlength", "64"), ("placeholder", "Family / Max")])
+    h.void_element("input", [("id", "cal-who"), ("name", "who"), ("type", "text"), ("maxlength", "64"), ("placeholder", "Family / Max")])
     h.close("div")
     h.open("button", [("type", "submit")])
     h.text("Add Event")
@@ -458,7 +458,7 @@ priv fn render_calendar_tab(
 }
 
 priv fn render_notes_tab(
-    mut h: http.HtmlBuf,
+    mut h: html.Buffer,
     snap: lark_core.RemoteSnapshot,
     csrf_token: str,
 ) {
@@ -472,13 +472,13 @@ priv fn render_notes_tab(
     h.open("label", [("class", "field-label"), ("for", "note-key")])
     h.text("Key")
     h.close("label")
-    h.void_elem("input", [("id", "note-key"), ("name", "key"), ("type", "text"), ("required", ""), ("maxlength", "128"), ("placeholder", "groceries")])
+    h.void_element("input", [("id", "note-key"), ("name", "key"), ("type", "text"), ("required", ""), ("maxlength", "128"), ("placeholder", "groceries")])
     h.close("div")
     h.open("div", [("class", "field-group")])
     h.open("label", [("class", "field-label"), ("for", "note-val")])
     h.text("Value")
     h.close("label")
-    h.void_elem("input", [("id", "note-val"), ("name", "value"), ("type", "text"), ("required", ""), ("placeholder", "milk, bread")])
+    h.void_element("input", [("id", "note-val"), ("name", "value"), ("type", "text"), ("required", ""), ("placeholder", "milk, bread")])
     h.close("div")
     h.open("button", [("type", "submit")])
     h.text("Save Note")
@@ -508,8 +508,8 @@ priv fn render_notes_tab(
             h.close("div")
             h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action")])
             append_hidden_csrf(mut h, csrf_token, "memory_delete", "notes")
-            h.void_elem("input", [("type", "hidden"), ("name", "scope"), ("value", m.scope.clone())])
-            h.void_elem("input", [("type", "hidden"), ("name", "key"), ("value", m.key.clone())])
+            h.void_element("input", [("type", "hidden"), ("name", "scope"), ("value", m.scope.clone())])
+            h.void_element("input", [("type", "hidden"), ("name", "key"), ("value", m.key.clone())])
             h.open("button", [("type", "submit"), ("class", "btn-danger"), ("aria-label", "Delete ${m.key} note")])
             h.text("Delete")
             h.close("button")
@@ -522,7 +522,7 @@ priv fn render_notes_tab(
 }
 
 priv fn render_history_tab(
-    mut h: http.HtmlBuf,
+    mut h: html.Buffer,
     router: lark_core.Router,
     scope: lark_core.RemoteTokenScope,
     req: HttpRequest,
@@ -543,12 +543,12 @@ priv fn render_history_tab(
     h.text("Household Log")
     h.close("h2")
     h.open("form", [("method", "get"), ("action", REMOTE_PATH), ("class", "row-form")])
-    h.void_elem("input", [("type", "hidden"), ("name", "tab"), ("value", "history")])
+    h.void_element("input", [("type", "hidden"), ("name", "tab"), ("value", "history")])
     h.open("div", [("class", "field-group")])
     h.open("label", [("class", "field-label"), ("for", "hist-q")])
     h.text("Search")
     h.close("label")
-    h.void_elem("input", [("id", "hist-q"), ("name", "q"), ("type", "search"), ("value", q), ("placeholder", "Search transcript")])
+    h.void_element("input", [("id", "hist-q"), ("name", "q"), ("type", "search"), ("value", q), ("placeholder", "Search transcript")])
     h.close("div")
     h.open("div", [("class", "field-group")])
     h.open("label", [("class", "field-label"), ("for", "hist-ch")])
@@ -599,7 +599,7 @@ priv fn render_history_tab(
 }
 
 priv fn render_settings_tab(
-    mut h: http.HtmlBuf,
+    mut h: html.Buffer,
     router: lark_core.Router,
     snap: lark_core.RemoteSnapshot,
     csrf_token: str,
@@ -632,7 +632,7 @@ priv fn render_settings_tab(
     h.open("label", [("class", "field-label"), ("for", "hh-loc")])
     h.text("Weather Location")
     h.close("label")
-    h.void_elem("input", [("id", "hh-loc"), ("name", "weather_location"), ("type", "text"), ("maxlength", "120"), ("value", snap.household.weather_location.clone()), ("placeholder", "Perth")])
+    h.void_element("input", [("id", "hh-loc"), ("name", "weather_location"), ("type", "text"), ("maxlength", "120"), ("value", snap.household.weather_location.clone()), ("placeholder", "Perth")])
     h.close("div")
     h.open("button", [("type", "submit")])
     h.text("Update")
@@ -701,19 +701,19 @@ priv fn render_settings_tab(
         h.open("label", [("class", "field-label"), ("for", "mod-primary")])
         h.text("Primary")
         h.close("label")
-        h.void_elem("input", [("id", "mod-primary"), ("name", "primary"), ("type", "text"), ("value", ms.primary.clone())])
+        h.void_element("input", [("id", "mod-primary"), ("name", "primary"), ("type", "text"), ("value", ms.primary.clone())])
         h.close("div")
         h.open("div", [("class", "field-group")])
         h.open("label", [("class", "field-label"), ("for", "mod-fallback")])
         h.text("Fallback")
         h.close("label")
-        h.void_elem("input", [("id", "mod-fallback"), ("name", "fallback"), ("type", "text"), ("value", ms.fallback.clone())])
+        h.void_element("input", [("id", "mod-fallback"), ("name", "fallback"), ("type", "text"), ("value", ms.fallback.clone())])
         h.close("div")
         h.open("div", [("class", "field-group")])
         h.open("label", [("class", "field-label"), ("for", "mod-deep")])
         h.text("Deep")
         h.close("label")
-        h.void_elem("input", [("id", "mod-deep"), ("name", "deep"), ("type", "text"), ("value", ms.deep.clone())])
+        h.void_element("input", [("id", "mod-deep"), ("name", "deep"), ("type", "text"), ("value", ms.deep.clone())])
         h.close("div")
         h.open("div", [("class", "btn-row")])
         h.open("button", [("type", "submit")])
@@ -753,7 +753,7 @@ pub fn render_remote_page(
     scope: lark_core.RemoteTokenScope,
     req: HttpRequest,
     raw_token: str,
-) -> http.SafeHtml needs { std.sys.Fs, std.sys.Clock } {
+) -> html.Html needs { std.sys.Fs, std.sys.Clock } {
     let snap = build_remote_snapshot(router)
     let tab_raw = (req.query_param("tab") ?? "status").trim()
     let active_tab = if tab_raw == "calendar" {
@@ -786,20 +786,20 @@ pub fn render_remote_page(
         if s.online { online_cnt += 1u64 }
     }
 
-    let h = http.HtmlBuf.new()
-    h.raw("<!DOCTYPE html>")
+    let h = html.Buffer.new()
+    h.doctype()
     h.open("html", [("lang", "en")])
     h.open("head", [])
-    h.void_elem("meta", [("charset", "utf-8")])
-    h.void_elem("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1, viewport-fit=cover")])
-    h.void_elem("meta", [("name", "color-scheme"), ("content", "light dark")])
-    h.void_elem("meta", [("name", "theme-color"), ("content", "#0E0F12")])
+    h.void_element("meta", [("charset", "utf-8")])
+    h.void_element("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1, viewport-fit=cover")])
+    h.void_element("meta", [("name", "color-scheme"), ("content", "light dark")])
+    h.void_element("meta", [("name", "theme-color"), ("content", "#0E0F12")])
     h.open("title", [])
     h.text(page_title)
     h.close("title")
-    h.void_elem("link", [("rel", "manifest"), ("href", "${REMOTE_PATH}/pwa/manifest.webmanifest")])
-    h.void_elem("link", [("rel", "icon"), ("type", "image/svg+xml"), ("href", "${REMOTE_PATH}/pwa/icon.svg")])
-    h.void_elem("link", [("rel", "stylesheet"), ("href", "${REMOTE_PATH}/page.css")])
+    h.void_element("link", [("rel", "manifest"), ("href", "${REMOTE_PATH}/pwa/manifest.webmanifest")])
+    h.void_element("link", [("rel", "icon"), ("type", "image/svg+xml"), ("href", "${REMOTE_PATH}/pwa/icon.svg")])
+    h.void_element("link", [("rel", "stylesheet"), ("href", "${REMOTE_PATH}/page.css")])
     h.close("head")
     h.open("body", [])
     h.open("div", [("class", "shell")])
@@ -888,18 +888,18 @@ pub fn render_remote_page(
 }
 
 /// Renders the confirmation page after revoking a remote link.
-pub fn render_revoked_page() -> http.SafeHtml {
-    let h = http.HtmlBuf.new()
-    h.raw("<!DOCTYPE html>")
+pub fn render_revoked_page() -> html.Html {
+    let h = html.Buffer.new()
+    h.doctype()
     h.open("html", [("lang", "en")])
     h.open("head", [])
-    h.void_elem("meta", [("charset", "utf-8")])
-    h.void_elem("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1, viewport-fit=cover")])
-    h.void_elem("meta", [("name", "color-scheme"), ("content", "light dark")])
+    h.void_element("meta", [("charset", "utf-8")])
+    h.void_element("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1, viewport-fit=cover")])
+    h.void_element("meta", [("name", "color-scheme"), ("content", "light dark")])
     h.open("title", [])
     h.text("Remote Revoked | Lark Household")
     h.close("title")
-    h.void_elem("link", [("rel", "stylesheet"), ("href", "${REMOTE_PATH}/page.css")])
+    h.void_element("link", [("rel", "stylesheet"), ("href", "${REMOTE_PATH}/page.css")])
     h.close("head")
     h.open("body", [])
     h.open("main", [("class", "shell")])

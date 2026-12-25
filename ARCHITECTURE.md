@@ -12,7 +12,7 @@ TCP port (`:8766`) speaking wire protocol **v2**.
 
 ## Workspace and code map
 
-The Blood workspace pins `toolchain: "0.0.22"` across 8 capability-fenced
+The Blood workspace pins `toolchain: "0.0.23"` across 8 capability-fenced
 crates, with zero shell scripts in the repository (`lark` CLI handles setup,
 deploy, firmware builds, flashing, OTA verification, repo hygiene, diagrams,
 and git hooks natively).
