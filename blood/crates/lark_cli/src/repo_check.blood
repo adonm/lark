@@ -94,7 +94,7 @@ priv fn has_checked_extension(rel: str) -> bool {
     rel.ends_with(".ts") || rel.ends_with(".js") || rel.ends_with(".mjs")
         || rel.ends_with(".sh") || rel.ends_with(".py") || rel.ends_with(".md")
         || rel.ends_with(".c") || rel.ends_with(".h")
-        || rel.starts_with(".githooks/")
+        || rel.ends_with(".yml") || rel.ends_with(".yaml")
 }
 
 priv fn walk_files_rec(base_dir: str, rel_prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
@@ -113,9 +113,9 @@ priv fn walk_files_rec(base_dir: str, rel_prefix: str, mut out: Vec<str>) needs 
     }
 }
 
-/// Checks shim/deferral policy across `scripts`, `.githooks`, `firmware/main`, `agents`, `.github`.
+/// Checks shim/deferral policy across `firmware/main`, `agents`, and `.github`.
 pub fn check_repo_shims(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
-    let roots: [str; 5] = ["scripts", ".githooks", "firmware/main", "agents", ".github"]
+    let roots: [str; 3] = ["firmware/main", "agents", ".github"]
     let files: Vec<str> = []
     for r in roots {
         let full = std.path.join(repo_dir, r)
@@ -126,36 +126,25 @@ pub fn check_repo_shims(repo_dir: str) -> str needs { std.sys.Fs } fails { CliEr
     files.sort()
 
     let hits: Vec<str> = []
-    let suppressed: Vec<str> = []
     for rel in files {
-        if rel.ends_with("/lint-shims.sh") || rel == "scripts/lint-shims.sh"
-            || rel.ends_with("_gen.ts") || rel.ends_with("/proto.h") || rel == "proto.h" {
+        if rel.ends_with("_gen.ts") || rel.ends_with("/proto.h") || rel == "proto.h" {
             continue
         }
-        let check_shim = has_checked_extension(rel)
-        let check_suppress = rel.starts_with("scripts/")
-        if !check_shim && !check_suppress { continue }
+        if !has_checked_extension(rel) { continue }
         let full = std.path.join(repo_dir, rel)
         let text_opt: Option<str> = try std.sys.Fs.read_text(full)
         let .Some(text) = text_opt else { continue }
         let line_no: u64 = 0u64
         for line in text.lines() {
             line_no += 1u64
-            if check_shim && line_matches_shim_marker(line) {
+            if line_matches_shim_marker(line) {
                 hits.push("${rel}:${line_no}:${line}")
-            }
-            if check_suppress && line.contains("|| true") {
-                suppressed.push("${rel}:${line_no}:${line}")
             }
         }
     }
 
     if !hits.is_empty() {
         let msg = "Shim markers found (fix or delete instead):\n${std.text.join(hits, "\n")}"
-        fail CliError.Io { msg }
-    }
-    if !suppressed.is_empty() {
-        let msg = "Error suppression found in scripts (handle the status instead):\n${std.text.join(suppressed, "\n")}"
         fail CliError.Io { msg }
     }
     "PASS shim lint\n"

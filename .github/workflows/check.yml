@@ -64,13 +64,16 @@ jobs:
         run: |
           cd blood
           blood pkg fetch
+      - name: Build lark CLI
+        run: |
+          cd blood
+          unset CC
+          mkdir -p bin
+          blood build lark_cli.main -o bin/lark
       - name: Run offline checks
-        # Mirrors ./scripts/check.sh: shell, Blood 7-crate workspace + native
-        # builds (including pure-Blood /remote UI tests), host C tests with
-        # ASan/UBSan, hygiene, dep-parity, doc-sync, and SVG diagrams.
         env:
           LARK_REQUIRE_BLOOD: '1'
-        run: ./scripts/check.sh
+        run: ./blood/bin/lark check
 
   firmware:
     name: Firmware build
@@ -85,6 +88,41 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.blood/toolchains/v0.0.22
+          key: ${{ runner.os }}-blood-v0.0.22
+      - name: Install Blood v0.0.22
+        env:
+          CACHE_HIT: ${{ steps.blood-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          dest="$HOME/.blood/toolchains/v0.0.22"
+          if [[ "$CACHE_HIT" != "true" || ! -x "$dest/blood" ]]; then
+            mkdir -p "$dest"
+            archive="$RUNNER_TEMP/blood-0.0.22-linux-x86_64.tar.gz"
+            curl -fsSL -o "$archive" \
+              https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz
+            printf '%s  %s\n' \
+              'f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b' \
+              "$archive" | sha256sum -c -
+            tar -xzf "$archive" -C "$dest" --strip-components=1
+          fi
+          printf '%s\n' "$dest" >> "$GITHUB_PATH"
+      - name: Cache Blood packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: blood/.blood/pkgs
+          key: ${{ runner.os }}-blood-pkgs-${{ hashFiles('blood/package.lock') }}
+      - name: Build lark CLI
+        run: |
+          cd blood
+          blood pkg fetch
+          unset CC
+          mkdir -p bin
+          blood build lark_cli.main -o bin/lark
       - name: Restore ESP-IDF image
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -113,7 +151,7 @@ jobs:
       - name: Use placeholder build credentials
         run: cp firmware/sdkconfig.local.example firmware/sdkconfig.local
       - name: Build vocat firmware
-        run: ./scripts/build.sh
+        run: ./blood/bin/lark fw build
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: firmware

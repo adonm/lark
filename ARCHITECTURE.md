@@ -62,14 +62,13 @@ pushed HTTP OTA with 45 s rollback confirmation.
 | `blood/crates/lark_db/` | Storage-only (`[.Clock, .Fs, .Stdio]`) pure-Blood `pkg/bsqlite` WAL household database v2 (`stations`, `terminals`, `terminal_prefs`, `sessions`, `messages`, versioned `memory`, `timers`, `meta`). |
 | `blood/crates/lark_server/` | Zero-FFI `larkd` server binary (`entry: "lark_daemon.main"`) organized by subsystem namespaces: `src/edge/` (TCP `:8766`, in-process Parakeet STT & Phonon TTS, fonts, hardware ticker/VU overlays, debug audio ring), `src/llm/` (SSE LLM client, `AuthStore`, `lark_web`, 7 native tools), `src/core/` (router, `pkg/metrics`, fast-paths, weather, timers, board UI FSM, Delta Chat, OpenTunnel), `src/http/` (`BoundServer` `:8765`, `pkg/ratelimit`, pure-Blood `/remote` UI, SSE, OTA), and `src/daemon/` (config, logging, structured lifecycle). |
 | `blood/crates/lark_cli/` | `lark` operator CLI (`adonm/blood-qr` terminal QR pairing), interactive `pkg/tui` dashboard (isolates `allow_ffi: true`), native `setup` / `deploy` / `auth login`, `pkg/xml` SVG checker, and `check-repo` policy/hygiene/doc-sync/dep-parity verifier. |
-| `firmware/blood_fw/` | Native Xtensa LX7 Blood firmware crate (`--target xtensa-esp32s3 --emit staticlib`, built via `./scripts/build-fw-blood.sh`): 60 FPS ticker scroll/RGB565 compositor, 100 Hz 12-bar perceptual audio VU DSP/renderer, and bidirectional ESP-IDF HAL `extern service` bridge. |
+| `firmware/blood_fw/` | Native Xtensa LX7 Blood firmware crate (`--target xtensa-esp32s3 --emit staticlib`, built via `lark fw blood`): 60 FPS ticker scroll/RGB565 compositor, 100 Hz 12-bar perceptual audio VU DSP/renderer, and bidirectional ESP-IDF HAL `extern service` bridge. |
 | `firmware/main/` | ESP32-S3 board drivers, wire protocol v2 (`proto.h`), TCP transport, media pipeline, display/frame/ticker/VU overlay renderer, push OTA server. |
 | `hardware/lark-puck/` | Experimental custom-hardware R&D track (OpenSCAD enclosure, KiCad PCB, JLCPCB BOM/CPL) — independent of the shipping VoCat software. |
 
-`scripts/lark` is a thin checkout bootstrapper into the native Blood CLI
-(`blood/bin/lark` or `~/.local/share/lark/bin/lark`); `lark deploy`, `lark setup`,
-`lark auth login`, `lark check-diagrams`, and `lark check-repo` all execute
-natively in Blood.
+All host setup, deploy, firmware build/flash/OTA, diagram checks, repo hygiene,
+and git hook installation execute natively in Blood via `blood/bin/lark` (or
+`~/.local/share/lark/lark`) with zero shell scripts in the repository.
 
 ## Voice turn and zero-LLM intercom
 

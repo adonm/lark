@@ -15,4 +15,4 @@ runtime, voice pipeline, wire protocol v2, data model, and invariants.
 
 Keep a fact in one place and link to it. Diagrams use one palette and one font
 stack, carry `<title>` and `<desc>`, and must pass the diagram hygiene phase in
-`./scripts/check.sh`.
+`lark check`.

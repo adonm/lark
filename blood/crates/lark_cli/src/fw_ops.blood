@@ -482,10 +482,10 @@ priv fn compute_firmware_source_hash(repo: str, firmware_dir: str) -> str needs 
         let dig: [u8; 32] = std.crypto.sha256(bytes.view_of())
         manifest.push_str("${std.enc.hex_str(dig)}  ${rel}\n")
     }
-    let script_path = std.path.join(std.path.join(repo, "scripts"), "build.sh")
-    if (try std.sys.Fs.read(script_path)) is .Ok(sb) {
+    let fw_ops_path = std.path.join(repo, "blood/crates/lark_cli/src/fw_ops.blood")
+    if (try std.sys.Fs.read(fw_ops_path)) is .Ok(sb) {
         let sdig: [u8; 32] = std.crypto.sha256(sb.view_of())
-        manifest.push_str("${std.enc.hex_str(sdig)}  scripts/build.sh\n")
+        manifest.push_str("${std.enc.hex_str(sdig)}  blood/crates/lark_cli/src/fw_ops.blood\n")
     }
     manifest.push_str("board=vocat image=${IDF_IMAGE}\n")
     let final_dig: [u8; 32] = std.crypto.sha256(manifest.view_of())

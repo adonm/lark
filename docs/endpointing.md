@@ -10,10 +10,11 @@ firmware `v0.29.0` streams raw 16 kHz mono PCM strictly FIFO over TCP `v2`.
 
 ## Policy
 
-`scripts/setup-host.sh` installs `silero_vad_v6.3.onnx` and
-`smart-turn-v3.2-gpu.onnx` into `$XDG_DATA_HOME/lark/stt-models/` (default
-`~/.local/share/lark/stt-models/`) and verifies their SHA-256 digests. The
-server never downloads models at runtime.
+`lark setup` installs `silero_vad_v6.3.onnx`, `smart-turn-v3.2-gpu.onnx`,
+Parakeet Unified EN 0.6B INT8, and Gradium Phonon 31M EN models into
+`$XDG_DATA_HOME/lark/stt-models/` (default `~/.local/share/lark/stt-models/`)
+and verifies their SHA-256 digests. The server never downloads models at
+runtime.
 
 Silero v6.3 runs on CPU with 512-sample windows (plus 64-sample context), a 0.50
 speech threshold, 120 ms minimum speech, and a 320 ms silence tail. A frame only

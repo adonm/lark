@@ -811,11 +811,6 @@ test "render_systemd_unit escapes special characters and rewrites template place
         let tmp = std.r#test.TempDir.with_prefix("lark-unit-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let repo = std.path.join(tmp.path(), "repo")
-        let tmpl_dir = std.path.join(std.path.join(repo, "scripts"), "setup")
-        std.sys.Fs.make_dir_all(tmpl_dir)?
-        let tmpl = "[Unit]\nWants=network-online.target\nAfter=network-online.target\n[Service]\nEnvironment=\"MALLOC_ARENA_MAX=2\"\nEnvironmentFile=@ENV_FILE@\nEnvironment=\"LARK_DATA_DIR=@DATA_HOME@/lark\"\nEnvironment=\"LARK_REPO_DIR=@REPO_DIR@\"\nExecStart=\"@LARKD_BIN@\"\n"
-        std.sys.Fs.write_atomic(std.path.join(tmpl_dir, "lark.service"), std.bytes.of_str(tmpl).view_of())?
-
         let units_dir = std.path.join(tmp.path(), "units")
         let data_home = std.path.join(tmp.path(), "data home")
         let larkd_bin = std.path.join(tmp.path(), "bin/larkd")
@@ -897,6 +892,7 @@ test "repo_check and deploy_ops: shim markers, sha256_file_hex, and CLI arg pars
     let bad_key = "${kb1}IN OPENSSH ${ke1}EY-----\n"
     assert check_text_file_hygiene("src/k.txt", bad_key) is .Some(_)
     assert parse_cli_args(["check", "--workflows"])? == CliCommand.Check { scope: CheckScope.WorkflowsOnly, fast_ref: "" }
+    assert parse_cli_args(["hooks", "install"])? == CliCommand.HooksInstall
 
     assert parse_cli_args(["deploy"])? == CliCommand.Deploy
     assert parse_cli_args(["setup", "--models-only"])? == CliCommand.Setup { models_only: true }
@@ -910,12 +906,12 @@ test "repo_check and deploy_ops: shim markers, sha256_file_hex, and CLI arg pars
         std.sys.Fs.write(f, std.bytes.of_str("abc"))?
         assert sha256_file_hex(f) == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
 
-        let scripts_dir = std.path.join(tmp.path(), "scripts")
-        std.sys.Fs.make_dir_all(scripts_dir)?
-        std.sys.Fs.write(std.path.join(scripts_dir, "ok.sh"), std.bytes.of_str("#!/usr/bin/env bash\necho ok\n"))?
+        let fw_dir = std.path.join(tmp.path(), "firmware/main")
+        std.sys.Fs.make_dir_all(fw_dir)?
+        std.sys.Fs.write(std.path.join(fw_dir, "ok.c"), std.bytes.of_str("int ok(void) { return 0; }\n"))?
         assert check_repo_shims(tmp.path())?.contains("PASS shim lint")
 
-        std.sys.Fs.write(std.path.join(scripts_dir, "bad.sh"), std.bytes.of_str("#!/usr/bin/env bash\ncmd || true\n"))?
+        std.sys.Fs.write(std.path.join(fw_dir, "bad.c"), std.bytes.of_str("// TODO: remove hack\n"))?
         assert (try check_repo_shims(tmp.path())).is_err()
 
         // External .Git dep parity check: matching tags pass, drifted tags fail.

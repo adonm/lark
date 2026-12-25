@@ -1,12 +1,13 @@
 # Testing
 
-`./scripts/check.sh` is the gate: shell checks, the full 8-crate Blood
+`./blood/bin/lark check` (or `lark check`) is the gate: the full 8-crate Blood
 workspace (`blood load . && blood check && blood lint` with zero suppressed
 lints in `blood/blood-lint.json` + `blood test` + native zero-FFI `larkd`
-`--opt 3 --lto thin` / `lark` builds), host C tests under ASan/UBSan,
-pure-Blood `lark check-repo` (tracked-file hygiene, shim bans, external `.Git`
-dep pin parity, and doc-sync), and `pkg/xml` SVG diagram hygiene. Run the gate
-before every push.
+`--opt 3 --lto thin` / `lark` builds), firmware Blood unit/PBT/task-loop tests +
+C ABI smoke verification, pure-Blood `lark check-repo` (tracked-file hygiene,
+shim bans, external `.Git` dep pin parity, and doc-sync), `pkg/xml` SVG diagram
+hygiene, and `arbitre` workflow lint when installed. Run the gate before every
+push.
 
 The Blood workspace suite includes:
 - `lark_proto` — wire protocol v2 golden fixtures, `pkg/verify` property tests matching `firmware/tests/testdata/proto_fixtures.h`, `@budget(max_heap_allocs: 0)` fixed-frame decode tests, and `blood bench` round-trip benchmarks.
@@ -28,12 +29,11 @@ builds the VoCat firmware image on pull requests as well as pushes to `main`,
 manual dispatch, and the nightly schedule so firmware compile breaks never reach
 `main`. The unified Blood host ships from the checkout through `lark deploy`.
 
-Git hooks live in `.githooks/` (enable once per clone with
-`git config core.hooksPath .githooks`): `pre-commit` runs
-`./scripts/lark check --fast` (diff-scoped Blood, firmware, shell `bash -n`,
+Install native git hooks once per clone with `./blood/bin/lark hooks install`:
+`pre-commit` runs `blood/bin/lark check --fast` (diff-scoped Blood, firmware,
 native repo hygiene including whitespace/newlines/conflicts/private keys/broken
-symlinks/shim bans, SVG diagrams, and `arbitre` workflow checks when
-installed). `pre-push` runs the full `./scripts/check.sh` gate.
+symlinks/shim bans, SVG diagrams, and `arbitre` workflow checks when installed).
+`pre-push` runs the full `blood/bin/lark check` gate.
 
 ## To change X, run Y
 
@@ -43,29 +43,27 @@ installed). `pre-push` runs the full `./scripts/check.sh` gate.
 | microbenchmarks | `cd blood && unset CC && blood bench crates/lark_proto/ crates/lark_dsp/ crates/lark_pixel/ crates/lark_onnx/` |
 | one Blood crate | `cd blood && unset CC && blood test --release crates/lark_pixel/` |
 | `/remote` UI & HTTP/SSE | `cd blood && unset CC && blood test --release crates/lark_server/src/http/` |
-| shell wrappers | `./scripts/lark check --shell` (`bash -n` on `scripts/` and `.githooks/`) |
-| GitHub workflows | `./scripts/lark check --workflows` (`arbitre` on `.github/workflows/*.yml`) |
-| wire protocol v2 (`lark_proto` / `proto.h`) | `cd blood && unset CC && blood test --release crates/lark_proto/` + `./scripts/check.sh --fast` |
-| firmware host logic (`firmware/main/*.c`) | `./scripts/check.sh --fast` (host C ASan/UBSan runs, auto-detected CC) |
-| firmware image | `./scripts/build.sh` (incremental; auto-runs `./scripts/build-fw-blood.sh` when `blood-esp` + `esp-clang` are present; `--force` rebuilds; also built on CI PRs) |
-| diagrams (`docs/diagrams/`) | `blood/bin/lark check-diagrams docs/diagrams` or `./scripts/check.sh --fast` |
+| GitHub workflows | `./blood/bin/lark check --workflows` (`arbitre` on `.github/workflows/*.yml`) |
+| wire protocol v2 (`lark_proto` / `proto.h`) | `cd blood && unset CC && blood test --release crates/lark_proto/` + `./blood/bin/lark check --fast` |
+| firmware host logic (`firmware/main/*.c`) | `./blood/bin/lark check --fw` |
+| firmware image | `lark fw build` (incremental; auto-runs `lark fw blood` when `blood-esp` + `esp-clang` are present; `--force` rebuilds; also built on CI PRs) |
+| diagrams (`docs/diagrams/`) | `./blood/bin/lark check-diagrams docs/diagrams` or `./blood/bin/lark check --fast` |
 | deploy | `~/.local/share/lark/lark deploy` (builds `larkd` + `lark`, refreshes `lark.service`, restarts, checks `/health`) |
-| before push | `./scripts/check.sh` (full gate) |
+| before push | `./blood/bin/lark check` (full gate) |
 
 ## `--fast`: the inner loop, not the gate
 
-`./scripts/check.sh --fast [ref]` maps the diff against `ref` to whole areas and
+`./blood/bin/lark check --fast [ref]` maps the diff against `ref` to whole areas and
 runs only those:
 
 - Base: explicit `ref`, else `LARK_FAST_BASE`, else the commit of the last
   green full gate (`.git/lark-check-green`, written by a bare
-  `./scripts/check.sh`), else `origin/main`. The diff runs from the merge base.
-- `blood/**` → `phase_blood` (`blood load . && blood check && blood lint` + tests + native builds).
-- `firmware/**` → `phase_c_host` (auto-detected ASan CC).
-- `docs/diagrams/**` → `phase_diagrams` (`lark check-diagrams`).
-- `scripts/**` → shell checks.
-- Any code, scripts, `agents/**`, or `.github/**` change →
-  `phase_shims` (`lark check-repo --shims-only .`).
+  `lark check`), else `origin/main`. The diff runs from the merge base.
+- `blood/**` → Blood check, lint, tests, and native builds.
+- `firmware/**` → firmware Blood tests + C ABI smoke verification.
+- `docs/diagrams/**` → SVG diagram validation (`lark check-diagrams`).
+- `.github/**` → `arbitre` workflow check + repo hygiene.
+- Any file change → native repo hygiene & shim lint (`lark check-repo --hygiene-only`).
 - No diff since the base means no work. CI never uses `--fast`.
 
 ## Flags and environment

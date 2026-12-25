@@ -85,7 +85,7 @@ pub fn escape_systemd_value(value: str) -> str {
     out
 }
 
-/// Parameters for rendering `scripts/setup/lark.service` into a systemd user unit directory.
+/// Parameters for rendering the `lark.service` systemd user unit.
 @derive(Eq, Show)
 pub struct SystemdUnitSpec {
     pub repo: str,
@@ -95,16 +95,36 @@ pub struct SystemdUnitSpec {
     pub env_file: str,
 }
 
-/// Renders `scripts/setup/lark.service` into `spec.units_dir/lark.service` with escaped paths.
+priv const SYSTEMD_UNIT_TEMPLATE: str = """
+[Unit]
+Description=Lark (pure-Blood household voice & screen instrument: stations, speech, Delta Chat, remote controls)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Environment="MALLOC_ARENA_MAX=2"
+EnvironmentFile=@ENV_FILE@
+Environment="LARK_DATA_DIR=@DATA_HOME@/lark"
+Environment="LARK_REPO_DIR=@REPO_DIR@"
+WorkingDirectory=@DATA_HOME@/lark
+ExecStart="@LARKD_BIN@"
+Restart=on-failure
+RestartSec=2
+MemoryMax=2G
+KillMode=control-group
+TimeoutStopSec=10
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
+"""
+
+/// Renders `lark.service` into `spec.units_dir/lark.service` with escaped paths.
 pub fn render_systemd_unit(spec: SystemdUnitSpec) -> str needs { std.sys.Fs } fails { CliError } {
-    let tmpl_path: str = std.path.join(std.path.join(std.path.join(spec.repo, "scripts"), "setup"), "lark.service")
-    let tmpl: str = try {
-        std.sys.Fs.read_text(tmpl_path)?
-    } catch {
-        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to read unit template $tmpl_path" },
-        std.Malformed { .. } => fail CliError.Io { msg: "invalid UTF-8 in unit template $tmpl_path" },
-    }
-    let rendered: str = tmpl
+    let rendered: str = "${SYSTEMD_UNIT_TEMPLATE}\n"
         .replace("@REPO_DIR@", escape_systemd_value(spec.repo))
         .replace("@DATA_HOME@", escape_systemd_value(spec.data_home))
         .replace("@LARKD_BIN@", escape_systemd_value(spec.larkd_bin))

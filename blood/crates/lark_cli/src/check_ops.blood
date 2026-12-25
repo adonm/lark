@@ -1,12 +1,11 @@
-/// Pure-Blood verification gate and diff-scoped inner loop (`lark check [--fast [ref]]`).
-/// Replaces `scripts/lib/phases.sh`, `scripts/lib/timeit.sh`, `scripts/check.sh`, and `scripts/check-fast.sh`.
+/// Pure-Blood verification gate, diff-scoped inner loop (`lark check [--fast [ref]]`),
+/// and git hook installer (`lark hooks install`).
 namespace lark_cli
 
 @derive(Copy, Eq, Show)
 pub enum CheckScope {
     Full,
     Fast,
-    ShellOnly,
     BloodOnly,
     BloodLintOnly,
     ProtoOnly,
@@ -54,37 +53,50 @@ priv fn capture_git(repo: str, args: Vec<str>) -> Option<str> needs { std.sys.Pr
     }
 }
 
-priv fn list_shell_scripts(repo: str) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = []
-    let scripts_dir = std.path.join(repo, "scripts")
-    let entries = (try std.sys.Fs.list(scripts_dir)).ok() ?? []
-    for e in entries {
-        if e.kind is .File && (e.name.ends_with(".sh") || e.name == "lark") {
-            out.push(std.path.join(scripts_dir, e.name))
-        }
-    }
-    let hooks_dir = std.path.join(repo, ".githooks")
-    let hook_entries = (try std.sys.Fs.list(hooks_dir)).ok() ?? []
-    for e in hook_entries {
-        if e.kind is .File && !e.name.starts_with(".") {
-            out.push(std.path.join(hooks_dir, e.name))
-        }
-    }
-    out.sort()
-    out
+priv fn render_git_hook(subargs: str) -> str {
+    let lines: Vec<str> = [
+        "#!/usr/bin/env sh",
+        "set -eu",
+        "repo=$$(git rev-parse --show-toplevel)",
+        "cli=\"$$repo/blood/bin/lark\"",
+        "if [ ! -x \"$$cli\" ]; then",
+        "    blood_bin=\"$${LARK_BLOOD_BIN:-$$(command -v blood 2>/dev/null || echo \"$$HOME/.blood/bin/blood\")}\"",
+        "    mkdir -p \"$$repo/blood/bin\"",
+        "    (cd \"$$repo/blood\" && unset CC && \"$$blood_bin\" build lark_cli.main -o \"$$cli\")",
+        "fi",
+        "export LARK_REPO_DIR=\"$$repo\"",
+        "exec \"$$cli\" ${subargs}",
+    ]
+    "${std.text.join(lines, "\n")}\n"
 }
 
-/// Runs `bash -n` syntax validation over all thin shell wrappers in `scripts/` and `.githooks/`.
-pub fn run_check_shell(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
-    let scripts = list_shell_scripts(repo)
-    if scripts.is_empty() {
-        return "PASS shell checks (0 scripts)\n"
+/// Installs native `pre-commit` (`lark check --fast`) and `pre-push` (`lark check`) hooks
+/// directly into the repository's `.git/hooks/` directory (zero tracked shell scripts).
+pub fn run_hooks_install(repo_override: str = "") -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let repo = if repo_override.is_empty() { resolve_repo_dir()? } else { repo_override.clone() }
+    // Clear any stale local core.hooksPath pointing at retired `.githooks`.
+    if capture_git(repo, ["config", "--local", "--get", "core.hooksPath"]) is .Some(hp) && hp == ".githooks" {
+        let _ = capture_git(repo, ["config", "--local", "--unset-all", "core.hooksPath"])
     }
-    let bash_bin = resolve_host_binary("", "bash", ["/usr/bin/bash", "/bin/bash"]) ?? "bash"
-    for i in 0u64..scripts.len() {
-        run_process_env(bash_bin, ["-n", scripts[i].clone()], repo, [], [])?
+    let .Some(hooks_rel) = capture_git(repo, ["rev-parse", "--git-path", "hooks"]) else {
+        fail CliError.Config { msg: "unable to locate git hooks directory in $repo" }
     }
-    "PASS shell checks\n"
+    let hooks_dir = if hooks_rel.starts_with("/") { hooks_rel } else { std.path.join(repo, hooks_rel) }
+    try {
+        std.sys.Fs.make_dir_all(hooks_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to create ${hooks_dir}: ${kind.message()}" },
+    }
+    let pre_commit = std.path.join(hooks_dir, "pre-commit")
+    let pre_push = std.path.join(hooks_dir, "pre-push")
+    try {
+        std.sys.Fs.write_atomic(pre_commit, std.bytes.of_str(render_git_hook("check --fast")).view_of())?
+        std.sys.Fs.write_atomic(pre_push, std.bytes.of_str(render_git_hook("check")).view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to write git hooks in ${hooks_dir}: ${kind.message()}" },
+    }
+    run_process_env("chmod", ["755", pre_commit.clone(), pre_push.clone()], repo, [], [])?
+    "Installed git hooks:\n  ${pre_commit}\n  ${pre_push}\n"
 }
 
 /// Runs `arbitre` over `.github/workflows/*.{yml,yaml}` when `arbitre` is installed.
@@ -384,9 +396,6 @@ pub fn run_check(
     let repo = resolve_repo_dir()?
     let total_t0 = std.sys.Clock.now()
 
-    if scope is CheckScope.ShellOnly {
-        return run_check_shell(repo)?
-    }
     if scope is CheckScope.BloodOnly {
         return run_check_blood(repo)?
     }
@@ -422,7 +431,6 @@ pub fn run_check(
         return run_check_workflows(repo)?
     }
 
-    let do_shell = true
     let do_blood = true
     let do_fw = true
     let do_repo = true
@@ -458,7 +466,6 @@ pub fn run_check(
         if changed.is_empty() {
             return "fast: nothing changed; run `lark check` before any push\n"
         }
-        do_shell = false
         do_blood = false
         do_fw = false
         do_repo = false
@@ -471,9 +478,6 @@ pub fn run_check(
                 do_repo = true
             } else if f.starts_with("firmware/") {
                 do_fw = true
-                do_repo = true
-            } else if f.starts_with("scripts/") || f.starts_with(".githooks/") {
-                do_shell = true
                 do_repo = true
             } else if f.starts_with(".github/") {
                 do_workflows = true
@@ -489,12 +493,6 @@ pub fn run_check(
     }
 
     let summary = "check:"
-    if do_shell {
-        let t0 = std.sys.Clock.now()
-        let msg = run_check_shell(repo)?
-        write_progress(msg)?
-        summary.push(" shell ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
-    }
     if do_blood {
         let t0 = std.sys.Clock.now()
         let msg = run_check_blood(repo)?

@@ -35,7 +35,8 @@ Install Blood (`~/.blood/bin/blood`), Clang 16+, Podman or Docker
 systemd user session.
 
 ```sh
-./scripts/setup-host.sh
+(cd blood && unset CC && blood build lark_cli.main -o bin/lark)
+./blood/bin/lark setup
 ```
 
 Setup verifies and installs Silero VAD v6.3, Smart Turn v3.2, NVIDIA Parakeet
@@ -81,19 +82,19 @@ commit it or share the resulting binaries.
 ### 3. Build and flash
 
 ```sh
-./scripts/build.sh
-./scripts/flash-usb.sh /dev/ttyACM0
-./scripts/monitor.sh /dev/ttyACM0
+lark fw build
+lark fw flash /dev/ttyACM0
+lark fw monitor /dev/ttyACM0
 ```
 
 Builds run the ESP-IDF 5.5 container through Podman or Docker, keep `ccache` in
 `~/.cache/lark-ccache`, and write `firmware/build/lark.bin`. When the
 experimental `xtensa-esp32s3` Blood compiler (`blood-esp`) and `esp-clang` are
-present on the host, `./scripts/build.sh` automatically compiles
-`firmware/blood_fw` (`./scripts/build-fw-blood.sh`) to a native Xtensa LX7
+present on the host, `lark fw build` automatically compiles
+`firmware/blood_fw` (`lark fw blood`) to a native Xtensa LX7
 staticlib (`LARK_BLOOD_FW=1`) for the 60 FPS ticker compositor, 100 Hz audio VU
-DSP, and ESP-IDF HAL bridge; otherwise it builds the C fallback cleanly. An
-unchanged build prints `up to date`; `--force` rebuilds.
+DSP, and ESP-IDF HAL bridge. An unchanged build prints `up to date`; `--force`
+rebuilds.
 
 The board sets its DHCP hostname to its terminal id (`vocat-…`). Check your
 router's lease table for the address.
@@ -127,20 +128,21 @@ Open or scan the link in Delta Chat on your phone. `/help` lists every command.
 ### 6. Check the install
 
 ```sh
-./scripts/check.sh
+./blood/bin/lark check
 ```
 
-The gate covers shell checks, the full 8-crate Blood workspace check, lint
-(zero suppressed lints in `blood/blood-lint.json`), tests, and native builds,
-host C tests under ASan/UBSan, `pkg/xml` SVG diagram checks, doc-sync &
-external-dep parity checks, and tracked-file hygiene. `--fast` runs only areas
-touched by the current diff.
+The gate covers the full 8-crate Blood workspace check, lint (zero suppressed
+lints in `blood/blood-lint.json`), tests, and native builds, firmware Blood
+tests + C ABI smoke verification, `pkg/xml` SVG diagram checks, doc-sync &
+external-dep parity checks, tracked-file hygiene, and `arbitre` workflow checks
+when installed. `--fast` runs only areas touched by the current diff, and
+`./blood/bin/lark hooks install` installs `pre-commit` and `pre-push` git hooks.
 See [docs/testing.md](docs/testing.md) and
 [docs/operations.md](docs/operations.md).
 
 ## Operator commands
 
-Use `~/.local/share/lark/lark` (or `./scripts/lark` from the checkout), or put
+Use `~/.local/share/lark/lark` (or `./blood/bin/lark` from the checkout), or put
 `~/.local/share/lark` on `PATH`.
 
 | Command | Purpose |

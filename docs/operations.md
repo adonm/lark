@@ -10,9 +10,9 @@ live Lark household host (`lark.service`) and its ESP-VoCat v1.2 room stations.
    `~/.config/lark/lark.env`).
 2. Build and flash over USB:
    ```sh
-   ./scripts/build.sh
-   ./scripts/flash-usb.sh /dev/ttyACM0
-   ./scripts/monitor.sh /dev/ttyACM0
+   lark fw build
+   lark fw flash /dev/ttyACM0
+   lark fw monitor /dev/ttyACM0
    ```
 3. On first TCP `:8766` connection, `larkd` auto-registers the board as
    `station-<4hex>` (`Station <4HEX>`). Verify it came online and rename or
@@ -39,7 +39,7 @@ on TCP `:8766`; otherwise the ESP32 bootloader rolls back automatically after
 
 ```sh
 # 1. Build firmware and inspect embedded ESP-IDF app version
-./scripts/build.sh
+lark fw build
 lark ota inspect firmware/build/lark.bin
 
 # 2. Check current running slot on the board (e.g. ota_0 or ota_1)
@@ -134,7 +134,7 @@ journalctl --user -u lark.service -n 100 --no-pager
 journalctl --user -u lark.service -f
 
 # Rebuild native Blood larkd + lark, restart service, and verify readiness
-./scripts/lark deploy
+lark deploy
 
 # Reclaim stale Blood compiler cache objects (safe anytime)
 blood cache prune --max-gb 4

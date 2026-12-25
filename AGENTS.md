@@ -4,9 +4,9 @@ Unified native Blood household voice & screen instrument (`lark.service` running
 
 ## Verification Gates
 
-- `./scripts/check.sh` — full gate (shell `bash -n`, Blood workspace `load`/`check`/`lint`/`test` + native builds including pure-Blood `/remote` UI and ONNX parity tests, firmware Blood tests + C ABI smoke, native repo hygiene & shim bans, `pkg/xml` SVG diagrams, and `arbitre` workflow lint when installed).
-- `.githooks/` (`git config core.hooksPath .githooks`) — native git hooks: `pre-commit` runs `./scripts/check.sh --fast`, `pre-push` runs `./scripts/check.sh`.
-- `./scripts/check.sh --fast [ref]` — diff-scoped inner loop (never the push gate).
+- `./blood/bin/lark check` — full gate (Blood workspace `load`/`check`/`lint`/`test` + native builds including pure-Blood `/remote` UI and ONNX parity tests, firmware Blood tests + C ABI smoke, native repo hygiene & shim bans, `pkg/xml` SVG diagrams, and `arbitre` workflow lint when installed).
+- `./blood/bin/lark hooks install` — installs native `pre-commit` (`lark check --fast`) and `pre-push` (`lark check`) git hooks into `.git/hooks/` (zero tracked shell scripts).
+- `./blood/bin/lark check --fast [ref]` — diff-scoped inner loop (never the push gate).
 
 ## Host Environment
 
@@ -23,7 +23,7 @@ Unified native Blood household voice & screen instrument (`lark.service` running
 - `~/.local/share/lark/lark stations` & `lark rename <station> <name...>` — list and name room stations.
 - `~/.local/share/lark/lark pair` — print the household Delta Chat bot address, pairing link, and scannable terminal QR code.
 - `~/.local/share/lark/lark terminals [list|attach <id> <station>|rm <id>]` — manage hardware terminals.
-- `./scripts/build.sh` & `./scripts/flash-usb.sh [serial-device]` — build and flash ESP-VoCat firmware.
+- `lark fw build` & `lark fw flash [serial-device]` — build and flash ESP-VoCat firmware.
 
 ## Policy & Docs
 
