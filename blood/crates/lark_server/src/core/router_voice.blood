@@ -437,8 +437,8 @@ pub fn parse_confirm_reply(raw_reply: str) -> Option<str> {
     .Some(if rest.is_empty() { "Done." } else { rest })
 }
 
-/// Returns `true` when a hands-free follow-up utterance is a short dismissal
-/// that should silently return to Idle without invoking the LLM.
+/// Returns `true` when a hands-free follow-up utterance is a short dismissal or conversational
+/// backchannel that should silently return to Idle without invoking the LLM.
 pub fn is_follow_up_closer(transcript: str) -> bool {
     let norm = normalize_phrase_for_match(transcript)
     match norm {
@@ -446,7 +446,11 @@ pub fn is_follow_up_closer(transcript: str) -> bool {
         | "nothing" | "cancel" | "no thanks" | "no thank you"
         | "all good" | "all done" | "i'm good" | "im good"
         | "i'm done" | "im done" | "thanks" | "thank you"
-        | "okay thanks" | "ok thanks" => true,
+        | "thank you so much" | "thanks a lot"
+        | "okay thanks" | "ok thanks"
+        | "ok" | "okay" | "mm-hmm" | "mmhmm" | "mhm" | "uh-huh" | "uh huh"
+        | "yeah" | "yep" | "yup" | "cool" | "got it" | "alright" | "all right"
+        | "sure" | "nice" | "great" | "sounds good" => true,
         _ => false,
     }
 }

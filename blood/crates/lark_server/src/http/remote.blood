@@ -884,6 +884,13 @@ priv fn handle_remote_api_mutation(
         w.field_str("reply", voice_res.reply)
         w.field_bool("fast_path", voice_res.fast_path)
         w.field_str("audio_wav_b64", wav_b64)
+        w.key("audio_chunks_b64")
+        w.begin_array()
+        for c in voice_res.pcm_chunks {
+            let cwav = lark_core.pcm16_to_wav(c.view_of(), 16_000u32)
+            w.str(std.enc.base64_str(cwav.view_of(), std.enc.Base64.Standard))
+        }
+        w.end_array()
         w.field_str("ui_state_b64", ui_b64)
         w.end_object()
         return HttpResponse.json(200u16, w.finish())

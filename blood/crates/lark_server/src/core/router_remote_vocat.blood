@@ -7,6 +7,7 @@ pub struct RemoteVocatVoiceResult {
     pub transcript: str = "",
     pub reply: str = "",
     pub pcm16: Vec<u8> = [],
+    pub pcm_chunks: Vec<Vec<u8>> = [],
     pub ui_state: lark_ui.UiState = lark_ui.UiState {},
     pub fast_path: bool = false,
 }
@@ -474,22 +475,42 @@ pub fn Router.remote_vocat_voice(
     }
     r.notify()
 
-    // 5. Synthesize reply audio with in-process Phonon 31M EN (16 kHz mono s16le PCM).
+    // 5. Synthesize reply audio sentence-by-sentence with in-process Phonon 31M EN (16 kHz mono s16le PCM).
     let tts_t0 = std.perf.now_ns()
-    let tts_pcm: Vec<u8> = if !reply_text.is_empty() {
+    let tts_chunks: Vec<Vec<u8>> = []
+    let tts_all = std.bytes.Bytes.new()
+    let recorded_ttfb = false
+    if !reply_text.is_empty() {
+        let sstream = lark_dsp.SpeechStream.new()
+        let sentences = sstream.push_delta(reply_text)
+        if sstream.flush() is .Some(tail) {
+            sentences.push(tail)
+        }
+        if sentences.is_empty() {
+            sentences.push(reply_text.clone())
+        }
         let csrc = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move csrc)
-        (try edge.synthesize_tts(reply_text, voice_id, csrc.token())).ok() ?? []
-    } else {
-        []
+        for sent in sentences {
+            let chunk_pcm = (try edge.synthesize_tts(sent, voice_id, csrc.token())).ok() ?? []
+            if !chunk_pcm.is_empty() {
+                if !recorded_ttfb {
+                    let ttfb = (std.perf.now_ns().saturating_sub(tts_t0)).to_f64() / 1_000_000.0
+                    r.metrics.tts_ttfb_ms.observe(ttfb)
+                    recorded_ttfb = true
+                }
+                tts_all.push_bytes(chunk_pcm.view_of())
+                tts_chunks.push(move chunk_pcm)
+            }
+        }
     }
+    let tts_pcm = std.bytes.Bytes.into_vec(move tts_all)
     let tts_ms = (std.perf.now_ns().saturating_sub(tts_t0)).to_f64() / 1_000_000.0
     r.metrics.turns_total.inc()
     if used_fast {
         r.metrics.fast_path_total.inc()
     }
     if !tts_pcm.is_empty() {
-        r.metrics.tts_ttfb_ms.observe(tts_ms)
         r.metrics.tts_turn_ms.observe(tts_ms)
     }
     let e2e_ms = (std.perf.now_ns().saturating_sub(turn_t0)).to_f64() / 1_000_000.0
@@ -513,6 +534,7 @@ pub fn Router.remote_vocat_voice(
         transcript: transcript_raw,
         reply: reply_text,
         pcm16: move tts_pcm,
+        pcm_chunks: move tts_chunks,
         ui_state: move ui_state,
         fast_path: used_fast,
     }

@@ -470,3 +470,50 @@ pub fn resample_pcm16(pcm16: [u8], in_rate: u32, out_rate: u32) -> Vec<u8> {
 
     std.bytes.Bytes.into_vec(move out)
 }
+
+/// Mixes `foreground` speech/chime PCM16 over `background` ambient PCM16 while smoothly ducking
+/// the background down to `duck_gain` (`0.0..1.0`) across `fade_samples` linear ramps.
+pub fn mix_ducked_pcm16(
+    foreground: [u8],
+    background: [u8],
+    duck_gain: f64 = 0.22,
+    fade_samples: u64 = 1600u64,
+) -> Vec<u8> {
+    let fg_n = foreground.len() / 2
+    let bg_n = background.len() / 2
+    let total = if fg_n > bg_n { fg_n } else { bg_n }
+    if total == 0 {
+        return []
+    }
+    let eff_duck = if duck_gain < 0.0 { 0.0 } else if duck_gain > 1.0 { 1.0 } else { duck_gain }
+    let fade = if fade_samples == 0 { 1u64 } else { fade_samples }
+    let out = std.bytes.Bytes.with_capacity(total * 2)
+    for i in 0u64..total {
+        let fg: f64 = if i < fg_n {
+            std.bytes.load_i16_le(foreground, i * 2).to_f64()
+        } else {
+            0.0
+        }
+        let bg: f64 = if i < bg_n {
+            std.bytes.load_i16_le(background, i * 2).to_f64()
+        } else {
+            0.0
+        }
+        let gain: f64 = if fg_n == 0 {
+            1.0
+        } else if i < fade && i < fg_n {
+            let t = i.to_f64() / fade.to_f64()
+            1.0 - (1.0 - eff_duck) * t
+        } else if i < fg_n {
+            eff_duck
+        } else if i < fg_n + fade {
+            let t = (i - fg_n).to_f64() / fade.to_f64()
+            eff_duck + (1.0 - eff_duck) * t
+        } else {
+            1.0
+        }
+        let mixed = clamp_i16_even(fg + bg * gain)
+        out.push_u16_le(mixed.to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

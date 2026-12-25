@@ -482,6 +482,7 @@ test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machi
                 let css_tag = remote_asset_tag(tmp.path(), "page.css")
                 let css_r = do_http(.Get, "${base}/remote/page.css?v=${css_tag}", [], .None)?
                 let css_304 = do_http(.Get, "${base}/remote/page.css?v=${css_tag}", [("If-None-Match", "\"${css_tag}\"")], .None)?
+                let worklet_r = do_http(.Get, "${base}/remote/voice-worklet.js", [], .None)?
                 let htmx_r = do_http(.Get, "${base}/remote/htmx.min.js", [], .None)?
                 let sse_js_r = do_http(.Get, "${base}/remote/hx-sse.min.js", [], .None)?
                 let wasm_r = do_http(.Get, "${base}/remote/vocat.wasm", [], .None)?
@@ -586,6 +587,8 @@ test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machi
                     .Some("missing hx-sse.min.js script")
                 } else if css_tag.is_empty() || css_r.status != 200u16 || css_304.status != 304u16 {
                     .Some("css immutable/304 check failed tag=${css_tag} s=${css_r.status} s304=${css_304.status}")
+                } else if worklet_r.status != 200u16 || worklet_r.body.len() < 500u64 {
+                    .Some("voice-worklet.js check failed status=${worklet_r.status}")
                 } else if settings_r.status != 200u16 || !settings_html.contains("Voice Latency Waterfall") {
                     .Some("settings tab missing Voice Latency Waterfall")
                 } else if htmx_r.status != 200u16 || htmx_r.body.len() <= 10_000u64 {

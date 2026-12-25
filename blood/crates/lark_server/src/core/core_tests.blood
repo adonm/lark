@@ -1583,3 +1583,13 @@ test "fast-path parses calendar & routine voice commands and touch checklist tog
         assert !eff2.is_empty()
     }
 }
+
+test "core: follow-up backchannel filter rejects conversational acknowledgements only" {
+    assert is_follow_up_closer("mm-hmm")
+    assert is_follow_up_closer("Okay!")
+    assert is_follow_up_closer("Got it.")
+    assert is_follow_up_closer("Sounds good")
+    assert is_follow_up_closer("thank you so much")
+    assert !is_follow_up_closer("Set a timer for 5 minutes")
+    assert !is_follow_up_closer("What's the weather tomorrow?")
+}

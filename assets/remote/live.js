@@ -550,6 +550,22 @@
     return new Uint8Array(out.buffer);
   }
 
+  var workletLoaded = false;
+  var workletPcmChunks = [];
+  var useWorkletCapture = false;
+
+  function concatByteChunks(chunks) {
+    var total = 0;
+    for (var i = 0; i < chunks.length; i++) total += chunks[i].length;
+    var out = new Uint8Array(total);
+    var off = 0;
+    for (var j = 0; j < chunks.length; j++) {
+      out.set(chunks[j], off);
+      off += chunks[j].length;
+    }
+    return out;
+  }
+
   function startBrowserVoiceCapture() {
     if (localPhase === "thinking") return;
     if (localPhase === "recording") {
@@ -568,11 +584,23 @@
     if (!audioCtx) audioCtx = new AudioCtx();
     if (audioCtx.state === "suspended") audioCtx.resume();
 
-    setPhaseUi("recording", "Listening... tap SEND on the dial or button when done.");
+    setPhaseUi("recording", "Listening... pause when done or tap SEND.");
     setWasmLocalStatus(1, "");
     micChunks = [];
-    navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } })
-      .then(function (stream) {
+    workletPcmChunks = [];
+    useWorkletCapture = false;
+    var workletUrl = dock.getAttribute("data-worklet-url") || "/remote/voice-worklet.js";
+    var workletReady = (audioCtx.audioWorklet && !workletLoaded)
+      ? audioCtx.audioWorklet.addModule(workletUrl).then(function () { workletLoaded = true; return true; }).catch(function () { return false; })
+      : Promise.resolve(!!workletLoaded);
+
+    Promise.all([
+      workletReady,
+      navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } })
+    ])
+      .then(function (pair) {
+        var hasWorklet = pair[0];
+        var stream = pair[1];
         if (localPhase !== "recording") {
           stream.getTracks().forEach(function (t) { t.stop(); });
           return;
@@ -582,19 +610,33 @@
         micSource = audioCtx.createMediaStreamSource(stream);
         micAnalyser = audioCtx.createAnalyser();
         micAnalyser.fftSize = 128;
-        micProc = audioCtx.createScriptProcessor(4096, 1, 1);
-        micProc.onaudioprocess = function (e) {
-          if (localPhase !== "recording") return;
-          var ch = e.inputBuffer.getChannelData(0);
-          micChunks.push(new Float32Array(ch));
-          // Cap browser capture at ~20 seconds to match VoCat monologue cap.
-          if (micChunks.length * 4096 / micSampleRate >= 20) {
-            finishBrowserVoiceCapture();
-          }
-        };
-        micSource.connect(micAnalyser);
-        micAnalyser.connect(micProc);
-        micProc.connect(audioCtx.destination);
+        if (hasWorklet && typeof AudioWorkletNode !== "undefined") {
+          useWorkletCapture = true;
+          micProc = new AudioWorkletNode(audioCtx, "lark-voice-capture");
+          micProc.port.onmessage = function (ev) {
+            if (localPhase !== "recording" || !ev.data) return;
+            if (ev.data.type === "pcm" && ev.data.samples) {
+              workletPcmChunks.push(new Uint8Array(ev.data.samples));
+            } else if (ev.data.type === "speech_end") {
+              finishBrowserVoiceCapture();
+            }
+          };
+          micSource.connect(micAnalyser);
+          micAnalyser.connect(micProc);
+        } else {
+          micProc = audioCtx.createScriptProcessor(4096, 1, 1);
+          micProc.onaudioprocess = function (e) {
+            if (localPhase !== "recording") return;
+            var ch = e.inputBuffer.getChannelData(0);
+            micChunks.push(new Float32Array(ch));
+            if (micChunks.length * 4096 / micSampleRate >= 20) {
+              finishBrowserVoiceCapture();
+            }
+          };
+          micSource.connect(micAnalyser);
+          micAnalyser.connect(micProc);
+          micProc.connect(audioCtx.destination);
+        }
         scheduleTick(true);
       })
       .catch(function () {
@@ -603,17 +645,54 @@
       });
   }
 
+  function playSentenceQueue(b64List, summary) {
+    if (!b64List || !b64List.length || !audioCtx) {
+      setPhaseUi("idle", summary);
+      setWasmLocalStatus(0, "");
+      return;
+    }
+    setPhaseUi("speaking", summary);
+    var idx = 0;
+    function nextChunk() {
+      if (localPhase !== "speaking" || idx >= b64List.length) {
+        speakerSource = null;
+        speakerAnalyser = null;
+        if (localPhase === "speaking") {
+          setPhaseUi("idle", summary);
+          setWasmLocalStatus(0, "");
+        }
+        return;
+      }
+      var wavBytes = b64ToBytes(b64List[idx++]);
+      var copyBuf = wavBytes.buffer.slice(wavBytes.byteOffset, wavBytes.byteOffset + wavBytes.byteLength);
+      audioCtx.decodeAudioData(copyBuf).then(function (decoded) {
+        if (localPhase !== "speaking") return;
+        speakerAnalyser = audioCtx.createAnalyser();
+        speakerAnalyser.fftSize = 128;
+        speakerSource = audioCtx.createBufferSource();
+        speakerSource.buffer = decoded;
+        speakerSource.connect(speakerAnalyser);
+        speakerAnalyser.connect(audioCtx.destination);
+        speakerSource.onended = nextChunk;
+        speakerSource.start(0);
+        scheduleTick(true);
+      }).catch(nextChunk);
+    }
+    nextChunk();
+  }
+
   function finishBrowserVoiceCapture() {
     if (localPhase !== "recording") return;
-    var chunks = micChunks;
-    var rate = micSampleRate;
+    var pcmBytes = useWorkletCapture
+      ? concatByteChunks(workletPcmChunks)
+      : (micChunks.length ? resampleTo16kS16(micChunks, micSampleRate) : new Uint8Array(0));
     stopAudioResources();
     micChunks = [];
-    if (!chunks.length) {
+    workletPcmChunks = [];
+    if (!pcmBytes.length) {
       cancelLocalVoice();
       return;
     }
-    var pcmBytes = resampleTo16kS16(chunks, rate);
     setPhaseUi("thinking", "Transcribing with Parakeet...");
     setWasmLocalStatus(2, "");
 
@@ -641,34 +720,10 @@
           uiMap[currentTarget()] = d.ui_state_b64;
           applyB64State(d.ui_state_b64);
         }
-        if (d.audio_wav_b64 && audioCtx) {
-          setPhaseUi("speaking", summary);
-          var wavBytes = b64ToBytes(d.audio_wav_b64);
-          var copyBuf = wavBytes.buffer.slice(wavBytes.byteOffset, wavBytes.byteOffset + wavBytes.byteLength);
-          audioCtx.decodeAudioData(copyBuf).then(function (decoded) {
-            if (localPhase !== "speaking") return;
-            speakerAnalyser = audioCtx.createAnalyser();
-            speakerAnalyser.fftSize = 128;
-            speakerSource = audioCtx.createBufferSource();
-            speakerSource.buffer = decoded;
-            speakerSource.connect(speakerAnalyser);
-            speakerAnalyser.connect(audioCtx.destination);
-            speakerSource.onended = function () {
-              speakerSource = null;
-              speakerAnalyser = null;
-              setPhaseUi("idle", summary);
-              setWasmLocalStatus(0, "");
-            };
-            speakerSource.start(0);
-            scheduleTick(true);
-          }).catch(function () {
-            setPhaseUi("idle", summary);
-            setWasmLocalStatus(0, "");
-          });
-        } else {
-          setPhaseUi("idle", summary);
-          setWasmLocalStatus(0, "");
-        }
+        var chunks = (d.audio_chunks_b64 && d.audio_chunks_b64.length)
+          ? d.audio_chunks_b64
+          : (d.audio_wav_b64 ? [d.audio_wav_b64] : []);
+        playSentenceQueue(chunks, summary);
       })
       .catch(function () {
         cancelLocalVoice();

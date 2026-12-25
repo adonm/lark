@@ -447,6 +447,19 @@ test "synth_chime produces non-empty bounded PCM16 for all 6 chime kinds" {
     assert synth_chime("tap", 0).is_empty()
 }
 
+test "mix_ducked_pcm16 ducks background smoothly under foreground and restores afterward" {
+    let fg = std.bytes.Bytes.with_capacity(200u64 * 2u64)
+    for _ in 0u64..200u64 { fg.push_u16_le(1000i16.to_u16()) }
+    let bg = std.bytes.Bytes.with_capacity(400u64 * 2u64)
+    for _ in 0u64..400u64 { bg.push_u16_le(10000i16.to_u16()) }
+    let mixed = mix_ducked_pcm16(fg.view_of(), bg.view_of(), 0.2, 40u64)
+    assert mixed.len() == 800u64
+    // Mid-foreground (index 100): 1000 + 10000 * 0.2 = 3000
+    assert std.bytes.load_i16_le(mixed.view_of(), 100u64 * 2u64) == 3000i16
+    // Post-fade recovery (index 300): 0 + 10000 * 1.0 = 10000
+    assert std.bytes.load_i16_le(mixed.view_of(), 300u64 * 2u64) == 10000i16
+}
+
 test "synth_tune renders hum, chime, pluck, and whistle with bounded PCM16" {
     let melody: Vec<NoteEvent> = [
         NoteEvent { note: "C4", beats: 0.5 },
