@@ -71,6 +71,7 @@ pub const INPUT_KIND_BUTTON_LONG: u8 = 1
 pub const INPUT_KIND_MUTE_CHANGED: u8 = 2
 pub const INPUT_KIND_IMU_SHAKE: u8 = 3
 pub const INPUT_KIND_IMU_FLIP: u8 = 4
+pub const INPUT_KIND_VOICE_BARGE_IN: u8 = 5
 
 // ---- Sensor flags & absent sentinels ---------------------------------------
 

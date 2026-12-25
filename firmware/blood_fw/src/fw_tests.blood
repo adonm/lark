@@ -308,3 +308,138 @@ test "lark_fw: wire v2 codecs, select scheduler, OTA header/token, BQ27220 gauge
     assert lark_fw_audio_mix_sample(30000i32, 100u32, true, 10000i16) == 32767i16
     assert lark_fw_audio_rms_u32(1000u64 * 1000u64 * 100u64, 100u32) == 1000u32
 }
+
+test "lark_fw: dual-mic beamforming, NLMS AEC convergence, and echo-cancelled barge-in" {
+    let st: Vec<f32> = Vec.filled(AUDIO_DSP_STATE_LEN, 0.0f32)
+    lark_fw_audio_dsp_reset(mut st.items.slice_mut(0u64, AUDIO_DSP_STATE_LEN))
+
+    // 1. Verify NLMS AEC learns a delayed speaker echo (delay=6 samples, gain=0.65) and suppresses it!
+    let delay_line: Vec<i16> = Vec.filled(64u64, 0i16)
+    let stereo: Vec<i16> = Vec.filled(320u64, 0i16)
+    let spk_ref: Vec<i16> = Vec.filled(160u64, 0i16)
+    let mono_out: Vec<i16> = Vec.filled(160u64, 0i16)
+    let rng: u32 = 0x1234_5678u32
+    let last_err_sq: u64 = 0u64
+    let last_ref_sq: u64 = 0u64
+    let false_barge = false
+
+    for frame in 0u64..80u64 {
+        let err_sq: u64 = 0u64
+        let ref_sq: u64 = 0u64
+        for i in 0u64..160u64 {
+            rng = rng.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            let s = ((rng >> 17u32).to_i32() - 16384i32) / 2i32
+            let s16 = s.to_i16()
+            spk_ref[i] = s16
+            // Shift simulated acoustic room delay (6 samples)
+            let k = 63u64
+            while k > 0u64 {
+                delay_line[k] = delay_line[k - 1u64]
+                k -= 1u64
+            }
+            delay_line[0u64] = s16
+            let echo = ((delay_line[6u64].to_i32() * 65i32) / 100i32).to_i16()
+            stereo[i * 2u64] = echo
+            stereo[i * 2u64 + 1u64] = echo
+            ref_sq += (s * s).to_u64()
+        }
+        if frame < 35u64 {
+            lark_fw_audio_dual_mic_process(
+                stereo.view_of(),
+                spk_ref.view_of(),
+                mut mono_out.items.slice_mut(0u64, 160u64),
+                mut st.items.slice_mut(0u64, AUDIO_DSP_STATE_LEN),
+                true,
+            )
+            for i in 0u64..160u64 {
+                let v = mono_out[i].to_i32()
+                err_sq += (v * v).to_u64()
+            }
+            last_err_sq = err_sq
+            last_ref_sq = ref_sq
+        } else {
+            // Pure speaker echo must NEVER trigger barge-in!
+            if lark_fw_audio_barge_in_step(
+                stereo.view_of(),
+                spk_ref.view_of(),
+                mut st.items.slice_mut(0u64, AUDIO_DSP_STATE_LEN),
+            ) {
+                false_barge = true
+            }
+        }
+    }
+    assert !false_barge
+    // After 350 ms of NLMS adaptation, residual energy must be < 5% of speaker echo energy (>13 dB ERLE).
+    assert last_err_sq * 20u64 < last_ref_sq
+
+    // 2. Now inject near-field human speech (uncorrelated sine wave, amp 7000) over the speaker echo -> must trigger barge-in!
+    let triggered = false
+    for frame in 0u64..60u64 {
+        for i in 0u64..160u64 {
+            rng = rng.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            let s = ((rng >> 17u32).to_i32() - 16384i32) / 4i32
+            let s16 = s.to_i16()
+            spk_ref[i] = s16
+            let k = 63u64
+            while k > 0u64 {
+                delay_line[k] = delay_line[k - 1u64]
+                k -= 1u64
+            }
+            delay_line[0u64] = s16
+            let echo = (delay_line[6u64].to_i32() * 65i32) / 100i32
+            // Strong alternating near-field speech signal (~450 Hz square/tone)
+            let voice = if ((frame * 160u64 + i) / 18u64) % 2u64 == 0u64 { 6500i32 } else { -6500i32 }
+            let mix = echo + voice
+            let mix16 = if mix > 32767i32 { 32767i16 } else if mix < -32768i32 { -32768i16 } else { mix.to_i16() }
+            stereo[i * 2u64] = mix16
+            stereo[i * 2u64 + 1u64] = mix16
+        }
+        if lark_fw_audio_barge_in_step(
+            stereo.view_of(),
+            spk_ref.view_of(),
+            mut st.items.slice_mut(0u64, AUDIO_DSP_STATE_LEN),
+        ) {
+            triggered = true
+            break
+        }
+    }
+    assert triggered
+}
+
+test "lark_fw: RFC 6762 mDNS query builder and _lark._tcp.local SRV/A response parser" {
+    let qbuf: Vec<u8> = Vec.filled(64u64, 0u8)
+    let qlen = lark_fw_mdns_build_query(mut qbuf.items.slice_mut(0u64, 64u64))
+    assert qlen == 34u64
+    assert qbuf[5u64] == 1u8 && qbuf[12u64] == 5u8 && qbuf[13u64] == '_' && qbuf[14u64] == 'l'
+    assert qbuf[30u64] == 0u8 && qbuf[31u64] == 12u8 // QTYPE=PTR
+
+    // Build synthetic mDNS response matching lark_daemon/mdns.blood (SRV port=8766 + A 192.168.8.42)
+    let resp: Vec<u8> = [
+        // Header: id=0, flags=0x8400, qd=0, an=2, ns=0, ar=0
+        0u8, 0u8, 0x84u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8,
+        // RR1: SRV lark._lark._tcp.local -> lark.local:8766 (0x223e), ttl=120
+        4u8, 'l', 'a', 'r', 'k',
+        5u8, '_', 'l', 'a', 'r', 'k',
+        4u8, '_', 't', 'c', 'p',
+        5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
+        0u8, 33u8, 0x80u8, 1u8, 0u8, 0u8, 0u8, 120u8, 0u8, 18u8,
+        0u8, 0u8, 0u8, 0u8, 0x22u8, 0x3eu8,
+        4u8, 'l', 'a', 'r', 'k', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
+        // RR2: A lark.local -> 192.168.8.42, ttl=120
+        4u8, 'l', 'a', 'r', 'k', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
+        0u8, 1u8, 0x80u8, 1u8, 0u8, 0u8, 0u8, 120u8, 0u8, 4u8,
+        192u8, 168u8, 8u8, 42u8,
+    ]
+    let out: Vec<u32> = [0u32, 0u32]
+    assert lark_fw_mdns_parse_response(resp.view_of(), mut out.items.slice_mut(0u64, 2u64))
+    assert out[0u64] == 0xc0a8_082au32
+    assert out[1u64] == 8766u32
+
+    // TTL=0 goodbye packet must be ignored!
+    resp[41u64] = 0u8
+    resp[resp.len() - 7u64] = 0u8
+    assert !lark_fw_mdns_parse_response(resp.view_of(), mut out.items.slice_mut(0u64, 2u64))
+
+    // Query packet (QR=0) must be rejected by response parser
+    assert !lark_fw_mdns_parse_response(qbuf.items.slice(0u64, 34u64), mut out.items.slice_mut(0u64, 2u64))
+}

@@ -14,6 +14,7 @@
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 #include "lark_fw_blood.h"
+#include "proto.h"
 #include "telemetry.h"
 #include "net_client.h"
 
@@ -376,7 +377,13 @@ int32_t lark_esp_hal_media_play_step_chunk(uint32_t serial, bool first_chunk, ui
     if (bytes % sizeof(*chunk)) return -1;
     size_t n = bytes / sizeof(*chunk);
     int64_t now = esp_timer_get_time();
-    if (audio_stream_write(chunk, n) != ESP_OK) return -1;
+    if (audio_stream_write(chunk, n) != ESP_OK) {
+        if (audio_take_barge_in()) {
+            net_client_input(LARK_INPUT_VOICE_BARGE_IN, 0, 1);
+            media_interrupt();
+        }
+        return -1;
+    }
     if (first_chunk) {
         uint64_t dt = (uint64_t)now - atomic_load_explicit(&tts_first_byte_us, memory_order_relaxed);
         atomic_store_explicit(&telemetry_io.tts_first_us, (unsigned)dt, memory_order_relaxed);

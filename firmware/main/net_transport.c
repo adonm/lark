@@ -62,6 +62,75 @@ bool net_transport_resolve(const char *host, uint16_t port, struct sockaddr_in *
     return true;
 }
 
+bool net_transport_discover_mdns(struct sockaddr_in *remote, int timeout_ms)
+{
+    if (!remote || timeout_ms <= 0) return false;
+    int fd = lwip_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) return false;
+
+    int reuse = 1;
+    lwip_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+    struct sockaddr_in bind_addr = {
+        .sin_family = AF_INET,
+        .sin_addr.s_addr = htonl(INADDR_ANY),
+        .sin_port = htons(5353),
+    };
+    if (lwip_bind(fd, (const struct sockaddr *)&bind_addr, sizeof(bind_addr)) != 0) {
+        // Fallback to ephemeral port if 5353 is busy; multicast response arrives if unicast-reply or port-5353 free.
+        bind_addr.sin_port = 0;
+        (void)lwip_bind(fd, (const struct sockaddr *)&bind_addr, sizeof(bind_addr));
+    }
+
+    struct ip_mreq mreq = {
+        .imr_multiaddr.s_addr = htonl(0xE00000FBU), // 224.0.0.251
+        .imr_interface.s_addr = htonl(INADDR_ANY),
+    };
+    (void)lwip_setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+    set_nonblock(fd);
+
+    uint8_t query[48];
+    size_t qlen = (size_t)lark_fw_mdns_build_query(query, sizeof(query));
+    if (qlen > 0) {
+        struct sockaddr_in mcast = {
+            .sin_family = AF_INET,
+            .sin_addr.s_addr = htonl(0xE00000FBU),
+            .sin_port = htons(5353),
+        };
+        (void)lwip_sendto(fd, query, qlen, 0, (const struct sockaddr *)&mcast, sizeof(mcast));
+    }
+
+    bool found = false;
+    uint8_t rx[512];
+    int remaining = timeout_ms;
+    while (remaining > 0) {
+        int slice = remaining > 200 ? 200 : remaining;
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fd, &rfds);
+        struct timeval tv = ms_to_tv(slice);
+        int ready = lwip_select(fd + 1, &rfds, NULL, NULL, &tv);
+        if (ready > 0 && FD_ISSET(fd, &rfds)) {
+            int n = lwip_recv(fd, rx, sizeof(rx), 0);
+            if (n > 0) {
+                uint32_t ip_port[2] = { 0, 0 };
+                if (lark_fw_mdns_parse_response(rx, (size_t)n, ip_port, 2)) {
+                    memset(remote, 0, sizeof(*remote));
+                    remote->sin_family = AF_INET;
+                    remote->sin_addr.s_addr = htonl(ip_port[0]);
+                    remote->sin_port = htons((uint16_t)ip_port[1]);
+                    found = true;
+                    break;
+                }
+            }
+        }
+        remaining -= slice;
+    }
+
+    lwip_close(fd);
+    return found;
+}
+
 // A failed or short send leaves the stream desynchronised. Never try another
 // frame on it: mark it broken so the session closes and reconnects at once.
 static bool send_all_tcp(int fd, const void *data, size_t len)

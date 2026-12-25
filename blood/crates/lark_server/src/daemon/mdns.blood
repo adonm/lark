@@ -5,7 +5,7 @@ namespace lark_daemon
 
 priv const MDNS_MULTICAST_V4: u32 = 0xe000_00fbu32 // 224.0.0.251
 priv const MDNS_PORT: u16 = 5353u16
-priv const MDNS_ANNOUNCE_INTERVAL_NS: u64 = 30_000_000_000u64
+priv const MDNS_POLL_SLICE_NS: u64 = 250_000_000u64
 
 priv fn push_dns_name(mut out: std.bytes.Bytes, fqdn: str) {
     for lbl in fqdn.split(".") {
@@ -123,8 +123,59 @@ priv fn send_mdns_once(fd: std.os.Fd, edge_port: u16, http_port: u16, ttl: u32) 
     if (try std.sys.Net.send_to(fd, dest, pkt.view_of())) is .Err(_) { () }
 }
 
-/// Periodically multicasts `_lark._tcp.local.` mDNS announcements until `flags` stops,
-/// then sends a TTL=0 goodbye packet before closing the UDP socket.
+/// Returns `true` when `pkt` is an RFC 6762 DNS query (QR=0, QDCOUNT>=1) asking for `_lark`.
+pub fn is_mdns_lark_query(pkt: [u8]) -> bool {
+    if pkt.len() < 18u64 { return false }
+    // QR bit (MSB of byte 2) must be 0 for a query.
+    if (pkt[2] & 0x80u8) != 0u8 { return false }
+    let qdcount = (pkt[4].to_u16() << 8u16) | pkt[5].to_u16()
+    if qdcount == 0u16 { return false }
+    let needle: [u8; 6] = [5u8, '_', 'l', 'a', 'r', 'k']
+    let limit = pkt.len() - 6u64
+    for i in 12u64..=limit {
+        let ok = for j in 0u64..6u64 {
+            let b = pkt[i + j]
+            let nb = needle[j]
+            let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            if lb != nb {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn open_mdns_listener() -> Option<std.os.Fd> needs { std.sys.Net } {
+    let fd_res = try std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)
+    let .Ok(fd) = move fd_res else { return .None }
+    let bind_addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0u32 },
+        port: MDNS_PORT,
+    }
+    if (try std.sys.Net.bind(fd, bind_addr)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    if (try std.sys.Net.join_multicast_v4(
+        fd,
+        std.sys.Ipv4Addr { addr: MDNS_MULTICAST_V4 },
+        std.sys.Ipv4Addr { addr: 0u32 },
+    )) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    .Some(move fd)
+}
+
+/// Periodically multicasts `_lark._tcp.local.` mDNS announcements and answers incoming
+/// `_lark._tcp.local.` queries until `flags` stops, then sends a TTL=0 goodbye packet.
 priv fn run_mdns_announcer(
     edge_port: u16,
     http_port: u16,
@@ -138,11 +189,40 @@ priv fn run_mdns_announcer(
     let .Ok(fd) = move fd_res else { return }
     defer std.sys.Net.close_quiet(move fd)
 
-    // Initial startup burst + periodic 30s refresh so newly booted VoCats discover Lark fast.
+    let rx_opt = open_mdns_listener()
+    defer {
+        if move rx_opt is .Some(rfd) {
+            std.sys.Net.close_quiet(move rfd)
+        }
+    }
+
+    let rx_buf = std.bytes.Bytes.with_capacity(512u64)
+    let elapsed_slices: u64 = 0u64
+    let slices_per_announce: u64 = 120u64 // 120 * 250ms = 30s
+    // Initial startup burst + periodic 30s refresh + instant reply to VoCat PTR queries.
+    send_mdns_once(fd, edge_port, http_port, 120u32)
     while !flags_stopping(flags) {
-        send_mdns_once(fd, edge_port, http_port, 120u32)
-        if wait_stop_slice(flags, MDNS_ANNOUNCE_INTERVAL_NS) {
+        if wait_stop_slice(flags, MDNS_POLL_SLICE_NS) {
             break
+        }
+        elapsed_slices += 1u64
+        let should_announce = elapsed_slices >= slices_per_announce
+        if rx_opt is .Some(rfd) {
+            for _ in 0u64..4u64 {
+                rx_buf.clear()
+                match (try std.sys.Net.recv_from(rfd, mut rx_buf, 512u64)) {
+                    .Ok(_) => {
+                        if is_mdns_lark_query(rx_buf.view_of()) {
+                            should_announce = true
+                        }
+                    }
+                    .Err(_) => break,
+                }
+            }
+        }
+        if should_announce {
+            elapsed_slices = 0u64
+            send_mdns_once(fd, edge_port, http_port, 120u32)
         }
     }
     send_mdns_once(fd, edge_port, http_port, 0u32)

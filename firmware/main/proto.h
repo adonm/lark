@@ -39,6 +39,7 @@ enum {
     LARK_INPUT_MUTE_CHANGED = 2,
     LARK_INPUT_IMU_SHAKE = 3,
     LARK_INPUT_IMU_FLIP = 4,
+    LARK_INPUT_VOICE_BARGE_IN = 5,
 
     // SENSORS flags and absent sentinels
     LARK_SENSOR_MUTED = 1u << 0,

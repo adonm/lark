@@ -78,7 +78,7 @@ Fixed size: 3 bytes. Reports physical button clicks/long-presses, mute switch ch
 
 | Offset | Field | Type | Notes |
 | --- | --- | --- | --- |
-| 0 | `kind` | u8 | `0`: button_click, `1`: button_long, `2`: mute_changed, `3`: imu_shake, `4`: imu_flip |
+| 0 | `kind` | u8 | `0`: button_click, `1`: button_long, `2`: mute_changed, `3`: imu_shake, `4`: imu_flip, `5`: voice_barge_in |
 | 1 | `id` | u8 | Input index (e.g. button ID `0`, `1`) |
 | 2 | `value` | u8 | Event value (e.g. mute `0`/`1`, flip `0`=face-up / `1`=face-down) |
 

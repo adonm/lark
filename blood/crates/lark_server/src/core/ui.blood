@@ -1346,5 +1346,11 @@ pub fn handle_terminal_input(
         if value == 1u8 && ((state.mode is .Speaking { .. }) || (state.mode is .TimerAlert { .. })) {
             handle_pointer(mut db, mut state, "stop", "", env, mut effects)
         }
+        return
+    }
+    if kind == lark_proto.INPUT_KIND_VOICE_BARGE_IN {
+        if (state.mode is .Speaking { .. }) || (state.mode is .TimerAlert { .. }) {
+            handle_pointer(mut db, mut state, "stop", "", env, mut effects)
+        }
     }
 }

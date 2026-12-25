@@ -529,11 +529,35 @@ static void close_sockets(void)
     discard_rec_tx();
 }
 
+static bool is_mdns_host(const char *host)
+{
+    return !host || !host[0] || strcmp(host, "mdns") == 0 ||
+           strcmp(host, "auto") == 0 || strcmp(host, "lark.local") == 0;
+}
+
 static bool open_connection(uint32_t *out_session)
 {
     struct sockaddr_in remote;
-    if (!net_transport_resolve(edge_host, edge_port, &remote)) return false;
-    if (!net_transport_open(&remote)) return false;
+    bool opened = false;
+    if (is_mdns_host(edge_host)) {
+        if (net_transport_discover_mdns(&remote, 1000)) {
+            opened = net_transport_open(&remote);
+        }
+    } else {
+        if (net_transport_resolve(edge_host, edge_port, &remote)) {
+            opened = net_transport_open(&remote);
+        }
+        if (!opened && net_transport_discover_mdns(&remote, 800)) {
+            uint32_t ip = ntohl(remote.sin_addr.s_addr);
+            ESP_LOGI(TAG, "Static %s:%u unreachable; mDNS discovered %u.%u.%u.%u:%u",
+                     edge_host, edge_port,
+                     (unsigned)((ip >> 24) & 0xFF), (unsigned)((ip >> 16) & 0xFF),
+                     (unsigned)((ip >> 8) & 0xFF), (unsigned)(ip & 0xFF),
+                     (unsigned)ntohs(remote.sin_port));
+            opened = net_transport_open(&remote);
+        }
+    }
+    if (!opened) return false;
 
     if (++next_session == 0) ++next_session;
     uint32_t session = next_session;

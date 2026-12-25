@@ -436,7 +436,13 @@ test "ui: 4-item 1-page menu, Timers cancel drawer, TimerAlert dismiss, Intercom
         handle_pointer(mut db, mut tstate, "vol-down", "", env, mut effs)
         assert db.get_terminal_volume("vocat-2")? == 0i64
 
-        // 8. Listen barge-in while Speaking & muted mic rejection.
+        // 8. Listen barge-in & voice barge-in while Speaking & muted mic rejection.
+        tstate.mode = TerminalMode.Speaking { stream_id: 9u32, audio: .None, caption: "Hello", active_turn: false }
+        effs.clear()
+        handle_terminal_input(mut db, mut tstate, lark_proto.INPUT_KIND_VOICE_BARGE_IN, 0u8, 1u8, env, mut effs)
+        assert has_stop_audio_effect(effs.view_of(), "vocat-2")
+        assert tstate.mode == TerminalMode.Idle
+
         tstate.mode = TerminalMode.Speaking { stream_id: 9u32, audio: .None, caption: "Hello", active_turn: false }
         effs.clear()
         handle_pointer(mut db, mut tstate, "listen", "", env, mut effs)

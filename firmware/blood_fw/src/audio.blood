@@ -157,3 +157,182 @@ pub fn lark_fw_audio_tts_id_matches(stream_open: bool, active_audio_id: u32, ctr
     if !stream_open { return false }
     ctrl_audio_id == 0u32 || active_audio_id == ctrl_audio_id
 }
+
+// ---- Dual-mic ES7210 beamforming, HPF, NLMS AEC & voice barge-in -----------
+
+pub const AUDIO_AEC_TAPS: u64 = 64u64
+pub const AUDIO_DSP_STATE_LEN: u64 = 136u64 // 8 scalars + 64 NLMS weights + 64 ref delay line
+
+priv const DSP_IDX_HPF_X: u64 = 0u64
+priv const DSP_IDX_HPF_Y: u64 = 1u64
+priv const DSP_IDX_M1_ENV: u64 = 2u64
+priv const DSP_IDX_M2_ENV: u64 = 3u64
+priv const DSP_IDX_BARGE_HITS: u64 = 4u64
+priv const DSP_IDX_BARGE_AGE: u64 = 5u64
+priv const DSP_IDX_W: u64 = 8u64
+priv const DSP_IDX_X: u64 = 72u64
+
+priv fn abs_f32(v: f32) -> f32 {
+    if v < 0.0f32 { 0.0f32 - v } else { v }
+}
+
+/// Resets dual-mic HPF, NLMS AEC filter weights, and barge-in detector state.
+@export("lark_fw_audio_dsp_reset")
+pub fn lark_fw_audio_dsp_reset(mut state: [f32]) {
+    for i in 0u64..state.len() {
+        state[i] = 0.0f32
+    }
+}
+
+/// Resets only the per-utterance barge-in counters while retaining converged NLMS AEC weights.
+@export("lark_fw_audio_barge_in_reset")
+pub fn lark_fw_audio_barge_in_reset(mut state: [f32]) {
+    if state.len() >= 8u64 {
+        state[DSP_IDX_BARGE_HITS] = 0.0f32
+        state[DSP_IDX_BARGE_AGE] = 0.0f32
+    }
+}
+
+priv fn dsp_sample_step(
+    m1_s: i16,
+    m2_s: i16,
+    ref_s: i16,
+    mut state: [f32],
+    aec_active: bool,
+) -> f32 {
+    let m1 = m1_s.to_f32()
+    let m2 = m2_s.to_f32()
+    // Slow envelope tracker so dual-mic coherent sum gracefully degrades if a single mic is populated.
+    let e1 = state[DSP_IDX_M1_ENV] * 0.995f32 + abs_f32(m1) * 0.005f32
+    let e2 = state[DSP_IDX_M2_ENV] * 0.995f32 + abs_f32(m2) * 0.005f32
+    state[DSP_IDX_M1_ENV] = e1
+    state[DSP_IDX_M2_ENV] = e2
+
+    let raw = if e1 > 64.0f32 && e2 < e1 * 0.02f32 {
+        m1
+    } else if e2 > 64.0f32 && e1 < e2 * 0.02f32 {
+        m2
+    } else {
+        (m1 + m2) * 0.5f32
+    }
+
+    // 1st-order DC-blocking high-pass filter (~100 Hz @ 16 kHz) removes enclosure hum & thumps.
+    let prev_x = state[DSP_IDX_HPF_X]
+    let prev_y = state[DSP_IDX_HPF_Y]
+    let y = 0.96f32 * (prev_y + raw - prev_x)
+    state[DSP_IDX_HPF_X] = raw
+    state[DSP_IDX_HPF_Y] = y
+
+    if !aec_active {
+        return y
+    }
+
+    // Shift 64-tap speaker reference delay line and run leaky NLMS adaptive echo cancellation.
+    let k = AUDIO_AEC_TAPS - 1u64
+    while k > 0u64 {
+        state[DSP_IDX_X + k] = state[DSP_IDX_X + k - 1u64]
+        k -= 1u64
+    }
+    state[DSP_IDX_X] = ref_s.to_f32() * (1.0f32 / 32768.0f32)
+
+    let y_hat = 0.0f32
+    let norm = 0.01f32
+    for t in 0u64..AUDIO_AEC_TAPS {
+        let xv = state[DSP_IDX_X + t]
+        y_hat += state[DSP_IDX_W + t] * xv
+        norm += xv * xv
+    }
+
+    let d_norm = y * (1.0f32 / 32768.0f32)
+    let err = d_norm - y_hat
+    let step = (0.18f32 * err) / norm
+    for t in 0u64..AUDIO_AEC_TAPS {
+        let nw = state[DSP_IDX_W + t] * 0.9999f32 + step * state[DSP_IDX_X + t]
+        if nw > 2.0f32 {
+            state[DSP_IDX_W + t] = 2.0f32
+        } else if nw < -2.0f32 {
+            state[DSP_IDX_W + t] = -2.0f32
+        } else {
+            state[DSP_IDX_W + t] = nw
+        }
+    }
+    err * 32768.0f32
+}
+
+/// Processes interleaved stereo ES7210 mic frames (`[MIC1, MIC2, ...]`) through coherent dual-mic
+/// delay-and-sum beamforming, 100 Hz HPF, and optional 64-tap NLMS AEC into `mono_out`.
+@export("lark_fw_audio_dual_mic_process")
+pub fn lark_fw_audio_dual_mic_process(
+    stereo_in: [i16],
+    spk_ref: [i16],
+    mut mono_out: [i16],
+    mut state: [f32],
+    aec_active: bool,
+) {
+    if state.len() < AUDIO_DSP_STATE_LEN { return }
+    let max_from_stereo = stereo_in.len() / 2u64
+    let frames = if mono_out.len() < max_from_stereo { mono_out.len() } else { max_from_stereo }
+    let use_aec = aec_active && spk_ref.len() >= frames
+    for i in 0u64..frames {
+        let m1 = stereo_in[i * 2u64]
+        let m2 = stereo_in[i * 2u64 + 1u64]
+        let rf = if use_aec { spk_ref[i] } else { 0i16 }
+        let out_f = dsp_sample_step(m1, m2, rf, mut state, use_aec)
+        mono_out[i] = clamp_i16(out_f.to_i32())
+    }
+}
+
+/// Runs one 10 ms frame of echo-cancelled barge-in detection during TTS playback.
+/// Adapts NLMS AEC continuously and returns `true` when sustained near-field speech overrides
+/// speaker echo for 140 ms (after a 400 ms startup grace window).
+@export("lark_fw_audio_barge_in_step")
+pub fn lark_fw_audio_barge_in_step(
+    stereo_in: [i16],
+    spk_ref: [i16],
+    mut state: [f32],
+) -> bool {
+    if state.len() < AUDIO_DSP_STATE_LEN { return false }
+    let max_from_stereo = stereo_in.len() / 2u64
+    let frames = if spk_ref.len() < max_from_stereo { spk_ref.len() } else { max_from_stereo }
+    if frames == 0u64 { return false }
+
+    let err_sq = 0.0f32
+    let ref_sq = 0.0f32
+    for i in 0u64..frames {
+        let m1 = stereo_in[i * 2u64]
+        let m2 = stereo_in[i * 2u64 + 1u64]
+        let rf = spk_ref[i]
+        let res = dsp_sample_step(m1, m2, rf, mut state, true)
+        let rf_f = rf.to_f32()
+        err_sq += res * res
+        ref_sq += rf_f * rf_f
+    }
+
+    let age = state[DSP_IDX_BARGE_AGE] + 1.0f32
+    state[DSP_IDX_BARGE_AGE] = age
+    if age < 40.0f32 {
+        // 400 ms grace period while PA settles and NLMS filter converges.
+        state[DSP_IDX_BARGE_HITS] = 0.0f32
+        return false
+    }
+
+    let n_f = frames.to_f32()
+    let err_msq = err_sq / n_f
+    let ref_msq = ref_sq / n_f
+    // Require strong residual speech (>= 1800 RMS) clearly above echo residual (>= 0.85x ref RMS).
+    let loud_enough = err_msq >= (1800.0f32 * 1800.0f32) && err_msq >= ref_msq * 0.72f32
+    let hits = state[DSP_IDX_BARGE_HITS]
+    if loud_enough {
+        hits += 1.0f32
+    } else if hits >= 2.0f32 {
+        hits -= 2.0f32
+    } else {
+        hits = 0.0f32
+    }
+    if hits >= 14.0f32 {
+        state[DSP_IDX_BARGE_HITS] = 0.0f32
+        return true
+    }
+    state[DSP_IDX_BARGE_HITS] = hits
+    false
+}

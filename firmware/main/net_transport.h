@@ -11,6 +11,7 @@
 // (handshake, queues, retries) lives in net_client.c.
 
 bool net_transport_resolve(const char *host, uint16_t port, struct sockaddr_in *remote);
+bool net_transport_discover_mdns(struct sockaddr_in *remote, int timeout_ms);
 bool net_transport_open(const struct sockaddr_in *remote);
 void net_transport_close(void);
 int net_transport_tcp_fd(void);

@@ -714,4 +714,13 @@ test "mdns announce packet encodes DNS header, PTR/SRV/TXT/A records, and TTL=0 
     assert bye.len() == pkt.len()
     // Final A-record TTL (bytes [n-10 .. n-6]) must be 0 for goodbye
     assert bye[n - 10u64] == 0u8 && bye[n - 9u64] == 0u8 && bye[n - 8u64] == 0u8 && bye[n - 7u64] == 0u8
+
+    // Query matcher accepts _lark PTR queries and ignores responses or unrelated services
+    let q: [u8; 34] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        5u8, '_', 'l', 'a', 'r', 'k', 4u8, '_', 't', 'c', 'p', 5u8, 'l', 'o', 'c', 'a', 'l', 0u8,
+        0u8, 12u8, 0u8, 1u8,
+    ]
+    assert is_mdns_lark_query(q)
+    assert !is_mdns_lark_query(pkt.view_of())
 }

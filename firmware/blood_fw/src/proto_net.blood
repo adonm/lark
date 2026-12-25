@@ -265,3 +265,172 @@ pub fn lark_fw_net_ack_sent(mut ack: [u32], session: u32, audio_id: u32, aborted
         ack[0u64] = 0u32
     }
 }
+
+// ---- Pure-Blood RFC 6762 mDNS query builder & SRV/A response parser --------
+
+priv fn be16_at(buf: [u8], pos: u64) -> u16 {
+    (buf[pos].to_u16() << 8u16) | buf[pos + 1u64].to_u16()
+}
+
+priv fn be32_at(buf: [u8], pos: u64) -> u32 {
+    (buf[pos].to_u32() << 24u32)
+        | (buf[pos + 1u64].to_u32() << 16u32)
+        | (buf[pos + 2u64].to_u32() << 8u32)
+        | buf[pos + 3u64].to_u32()
+}
+
+priv fn dns_skip_name(pkt: [u8], start: u64) -> Option<u64> {
+    let pos = start
+    let n = pkt.len()
+    let hops: u64 = 0u64
+    while pos < n && hops < 64u64 {
+        let len = pkt[pos]
+        if len == 0u8 {
+            return .Some(pos + 1u64)
+        }
+        if (len & 0xc0u8) == 0xc0u8 {
+            if pos + 2u64 > n { return .None }
+            return .Some(pos + 2u64)
+        }
+        if (len & 0xc0u8) != 0u8 {
+            return .None
+        }
+        let step = 1u64 + len.to_u64()
+        if pos + step > n { return .None }
+        pos += step
+        hops += 1u64
+    }
+    .None
+}
+
+priv fn dns_label_eq_ci(pkt: [u8], pos: u64, len: u64, expected: [u8]) -> bool {
+    if len != expected.len() || pos + len > pkt.len() { return false }
+    for i in 0u64..len {
+        let b = pkt[pos + i]
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb != expected[i] { return false }
+    }
+    true
+}
+
+priv fn dns_name_has_label(pkt: [u8], start: u64, needle: [u8]) -> bool {
+    let pos = start
+    let n = pkt.len()
+    let hops: u64 = 0u64
+    while pos < n && hops < 32u64 {
+        let len = pkt[pos]
+        if len == 0u8 { return false }
+        if (len & 0xc0u8) == 0xc0u8 {
+            if pos + 2u64 > n { return false }
+            let ptr = ((len & 0x3fu8).to_u64() << 8u64) | pkt[pos + 1u64].to_u64()
+            if ptr >= n { return false }
+            pos = ptr
+            hops += 1u64
+            continue
+        }
+        if (len & 0xc0u8) != 0u8 { return false }
+        let l = len.to_u64()
+        if pos + 1u64 + l > n { return false }
+        if dns_label_eq_ci(pkt, pos + 1u64, l, needle) {
+            return true
+        }
+        pos += 1u64 + l
+        hops += 1u64
+    }
+    false
+}
+
+/// Encodes a 34-byte RFC 6762 mDNS PTR query for `_lark._tcp.local.` into `dst`.
+/// Returns the byte length (`34`) on success, or `0` if `dst` is too small.
+@export("lark_fw_mdns_build_query")
+pub fn lark_fw_mdns_build_query(mut dst: [u8]) -> u64 {
+    let query: [u8; 34] = [
+        // DNS header: id=0, flags=0, qd=1, an=0, ns=0, ar=0
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        // QNAME: _lark._tcp.local.
+        5u8, '_', 'l', 'a', 'r', 'k',
+        4u8, '_', 't', 'c', 'p',
+        5u8, 'l', 'o', 'c', 'a', 'l',
+        0u8,
+        // QTYPE = PTR (12), QCLASS = IN (1)
+        0x00u8, 0x0cu8, 0x00u8, 0x01u8,
+    ]
+    if dst.len() < 34u64 { return 0u64 }
+    for i in 0u64..34u64 {
+        dst[i] = query[i]
+    }
+    34u64
+}
+
+/// Parses an RFC 6762 mDNS response for `_lark._tcp.local.` (`SRV` + `A`), ignoring TTL=0
+/// goodbye packets and loopback/link-local addresses. Writes host-order `[ipv4_u32, port_u32]`
+/// into `out_ipv4_port[0..2]` and returns `true` when a live Lark host was found.
+@export("lark_fw_mdns_parse_response")
+pub fn lark_fw_mdns_parse_response(pkt: [u8], mut out_ipv4_port: [u32]) -> bool {
+    if pkt.len() < 12u64 || out_ipv4_port.len() < 2u64 { return false }
+    // Must be a DNS response (QR=1).
+    if (pkt[2u64] & 0x80u8) == 0u8 { return false }
+    let qdcount = be16_at(pkt, 4u64).to_u64()
+    let ancount = be16_at(pkt, 6u64).to_u64()
+    let nscount = be16_at(pkt, 8u64).to_u64()
+    let arcount = be16_at(pkt, 10u64).to_u64()
+    let total_rr = ancount + nscount + arcount
+    if total_rr == 0u64 { return false }
+
+    let pos = 12u64
+    for _ in 0u64..qdcount {
+        let .Some(next) = dns_skip_name(pkt, pos) else { return false }
+        if next + 4u64 > pkt.len() { return false }
+        pos = next + 4u64
+    }
+
+    let lbl_lark_svc: [u8; 5] = ['_', 'l', 'a', 'r', 'k']
+    let lbl_lark_host: [u8; 4] = ['l', 'a', 'r', 'k']
+    let found_port: u16 = 0u16
+    let found_ip: u32 = 0u32
+    let matched_host_ip = false
+
+    for _ in 0u64..total_rr {
+        let name_start = pos
+        let .Some(after_name) = dns_skip_name(pkt, pos) else { return false }
+        if after_name + 10u64 > pkt.len() { return false }
+        let rtype = be16_at(pkt, after_name)
+        let ttl = be32_at(pkt, after_name + 4u64)
+        let rdlen = be16_at(pkt, after_name + 8u64).to_u64()
+        let rdata = after_name + 10u64
+        if rdata + rdlen > pkt.len() { return false }
+
+        if ttl > 0u32 {
+            // SRV (33): priority(2) weight(2) port(2) target(...)
+            if rtype == 33u16 && rdlen >= 6u64 && dns_name_has_label(pkt, name_start, lbl_lark_svc) {
+                let p = be16_at(pkt, rdata + 4u64)
+                if p != 0u16 {
+                    found_port = p
+                }
+            }
+            // A (1): 4-byte IPv4
+            if rtype == 1u16 && rdlen == 4u64 {
+                let ip = be32_at(pkt, rdata)
+                let a = (ip >> 24u32) & 0xffu32
+                let b = (ip >> 16u32) & 0xffu32
+                let usable = a != 0u32 && a != 127u32 && !(a == 169u32 && b == 254u32)
+                if usable {
+                    let is_lark_host = dns_name_has_label(pkt, name_start, lbl_lark_host)
+                    if is_lark_host || !matched_host_ip {
+                        found_ip = ip
+                        if is_lark_host { matched_host_ip = true }
+                    }
+                }
+            }
+        }
+        pos = rdata + rdlen
+    }
+
+    if found_ip == 0u32 || found_port == 0u16 {
+        return false
+    }
+    out_ipv4_port[0u64] = found_ip
+    out_ipv4_port[1u64] = found_port.to_u32()
+    true
+}

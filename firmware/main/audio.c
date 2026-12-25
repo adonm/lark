@@ -18,7 +18,8 @@
 #include "nvs.h"
 
 enum {
-    CHANNELS = 1, FRAMES = AUDIO_10MS,
+    CHANNELS = 2, FRAMES = AUDIO_10MS,
+    DSP_STATE_LEN = 136,
     FADE = AUDIO_FADE_SAMPLES, DMA_TAIL = AUDIO_DMA_TAIL_FRAMES, CHIME_FRAMES = AUDIO_RATE / 10,
     PA_SETTLE_MS = 10,
 };
@@ -27,7 +28,9 @@ static const char *TAG = "audio";
 static esp_codec_dev_handle_t mic;
 static esp_codec_dev_handle_t speaker;
 static atomic_bool stop_playback;
+static atomic_bool barge_in_detected;
 static atomic_bool chime_requested;
+static float dsp_state[DSP_STATE_LEN];
 static atomic_int volume = 78;
 static int saved_volume = -1;
 static SemaphoreHandle_t volume_lock;
@@ -134,14 +137,27 @@ esp_err_t audio_set_volume(int level, bool persist)
 
 static esp_err_t write_speaker(const int16_t *mono, size_t frames)
 {
-    return esp_codec_dev_write(speaker, (void *)mono, frames * sizeof(*mono));
+    int16_t stereo[FRAMES * CHANNELS];
+    size_t pos = 0;
+    while (pos < frames) {
+        size_t chunk = frames - pos < FRAMES ? frames - pos : FRAMES;
+        for (size_t i = 0; i < chunk; ++i) {
+            int16_t s = mono[pos + i];
+            stereo[i * 2] = s;
+            stereo[i * 2 + 1] = s;
+        }
+        esp_err_t err = esp_codec_dev_write(speaker, stereo, chunk * CHANNELS * sizeof(int16_t));
+        if (err != ESP_OK) return err;
+        pos += chunk;
+    }
+    return ESP_OK;
 }
 
 esp_err_t audio_init(void)
 {
     const i2s_std_config_t i2s = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(AUDIO_RATE),
-        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
         .gpio_cfg = {
             .mclk = BSP_I2S_MCLK, .bclk = BSP_I2S_SCLK, .ws = BSP_I2S_LCLK,
             .dout = BSP_I2S_DOUT, .din = BSP_I2S_DSIN,
@@ -172,12 +188,13 @@ esp_err_t audio_init(void)
     ESP_GOTO_ON_ERROR(esp_codec_dev_open(speaker, &format), fail, TAG, "Open ES8311");
     ESP_GOTO_ON_ERROR(esp_codec_dev_open(mic, &format), fail, TAG, "Open ES7210");
     ESP_GOTO_ON_ERROR(esp_codec_dev_set_in_gain(mic, BOARD_MIC_GAIN_DB), fail, TAG, "Set mic gain");
-    int16_t probe[FRAMES];
+    int16_t probe[FRAMES * CHANNELS];
     ESP_GOTO_ON_ERROR(esp_codec_dev_read(mic, probe, sizeof(probe)), fail, TAG, "Read initial I2S frames");
+    lark_fw_audio_dsp_reset(dsp_state, DSP_STATE_LEN);
     speaker_active = true;
     speaker_set_active(false);
 
-    ESP_LOGI(TAG, "ES8311 speaker and ES7210 microphone initialized (%d Hz mono Philips I2S, mic gain %.1f dB)",
+    ESP_LOGI(TAG, "ES8311 speaker and dual-mic ES7210 initialized (%d Hz stereo Philips I2S, mic gain %.1f dB)",
              AUDIO_RATE, (double)BOARD_MIC_GAIN_DB);
     return ESP_OK;
 
@@ -217,12 +234,14 @@ esp_err_t audio_record_stream(int16_t *chunk_buf, bool (*stop_requested)(void), 
     _Static_assert(AUDIO_RECORD_CHUNK_SAMPLES % FRAMES == 0, "Chunk must contain whole 10 ms frames");
     ESP_RETURN_ON_FALSE(chunk_buf, ESP_ERR_INVALID_ARG, TAG, "No record buffer");
 
-    // Drain only already-buffered stale RX DMA frames (< 3 ms); keep the first fresh frame.
+    // Drain only already-buffered stale RX DMA frames (< 3 ms); keep the first fresh stereo frame.
+    int16_t stereo_rx[FRAMES * CHANNELS];
+    static const int16_t zero_ref[FRAMES] = { 0 };
     bool have_first = false;
     if (!media_debug_mic_active()) {
         for (int i = 0; i < AUDIO_STALE_READ_TRIES; ++i) {
             int64_t t0 = esp_timer_get_time();
-            ESP_RETURN_ON_ERROR(esp_codec_dev_read(mic, chunk_buf, FRAMES * sizeof(*chunk_buf)), TAG, "Prepare recording");
+            ESP_RETURN_ON_ERROR(esp_codec_dev_read(mic, stereo_rx, sizeof(stereo_rx)), TAG, "Prepare recording");
             if (audio_read_waited_for_data(esp_timer_get_time() - t0)) {
                 have_first = true;
                 break;
@@ -236,10 +255,14 @@ esp_err_t audio_record_stream(int16_t *chunk_buf, bool (*stop_requested)(void), 
         int16_t *dst = chunk_buf + pending;
         if (have_first) {
             have_first = false;
+            lark_fw_audio_dual_mic_process(stereo_rx, FRAMES * CHANNELS, zero_ref, FRAMES,
+                                           dst, FRAMES, dsp_state, DSP_STATE_LEN, false);
         } else if (media_debug_mic_read_10ms(dst)) {
             vTaskDelay(pdMS_TO_TICKS(10));
         } else {
-            ESP_RETURN_ON_ERROR(esp_codec_dev_read(mic, dst, FRAMES * sizeof(*dst)), TAG, "Read mic");
+            ESP_RETURN_ON_ERROR(esp_codec_dev_read(mic, stereo_rx, sizeof(stereo_rx)), TAG, "Read mic");
+            lark_fw_audio_dual_mic_process(stereo_rx, FRAMES * CHANNELS, zero_ref, FRAMES,
+                                           dst, FRAMES, dsp_state, DSP_STATE_LEN, false);
         }
         lark_fw_anim_vu_update(dst, FRAMES, mic_vu_smooth, ANIM_VU_BARS);
         vu_publish(mic_vu_bars, &mic_vu_ts_us, mic_vu_smooth);
@@ -262,7 +285,9 @@ esp_err_t audio_record_stream(int16_t *chunk_buf, bool (*stop_requested)(void), 
 void audio_stream_begin(void)
 {
     atomic_store(&stop_playback, false);
+    atomic_store(&barge_in_detected, false);
     atomic_store(&chime_requested, false);
+    lark_fw_audio_barge_in_reset(dsp_state, DSP_STATE_LEN);
     played_samples = 0;
     chime_pos = CHIME_FRAMES;
     last_sample = 0;
@@ -275,9 +300,27 @@ void audio_stop_playback(void)
     atomic_store_explicit(&spk_vu_ts_us, 0, memory_order_release);
 }
 
+bool audio_take_barge_in(void)
+{
+    return atomic_exchange(&barge_in_detected, false);
+}
+
 void audio_request_chime(void)
 {
     atomic_store(&chime_requested, true);
+}
+
+static void check_echo_cancelled_barge_in(const int16_t *spk_ref, size_t count)
+{
+    if (!mic || count != FRAMES || media_debug_mic_active()) return;
+    int16_t stereo_rx[FRAMES * CHANNELS];
+    if (esp_codec_dev_read(mic, stereo_rx, sizeof(stereo_rx)) != ESP_OK) return;
+    if (lark_fw_audio_barge_in_step(stereo_rx, FRAMES * CHANNELS, spk_ref, FRAMES,
+                                    dsp_state, DSP_STATE_LEN)) {
+        ESP_LOGI(TAG, "Echo-cancelled voice barge-in detected; stopping playback");
+        atomic_store(&barge_in_detected, true);
+        atomic_store(&stop_playback, true);
+    }
 }
 
 esp_err_t audio_stream_write(const int16_t *pcm, size_t num_samples)
@@ -294,6 +337,7 @@ esp_err_t audio_stream_write(const int16_t *pcm, size_t num_samples)
             lark_fw_anim_vu_update(pcm + pos, count, spk_vu_smooth, ANIM_VU_BARS);
             vu_publish(spk_vu_bars, &spk_vu_ts_us, spk_vu_smooth);
             ESP_RETURN_ON_ERROR(write_speaker(pcm + pos, count), TAG, "Write speech PCM");
+            check_echo_cancelled_barge_in(pcm + pos, count);
             pos += count;
             played_samples += count;
             continue;
@@ -306,6 +350,7 @@ esp_err_t audio_stream_write(const int16_t *pcm, size_t num_samples)
         lark_fw_anim_vu_update(mono, count, spk_vu_smooth, ANIM_VU_BARS);
         vu_publish(spk_vu_bars, &spk_vu_ts_us, spk_vu_smooth);
         ESP_RETURN_ON_ERROR(write_speaker(mono, count), TAG, "Write speech PCM");
+        check_echo_cancelled_barge_in(mono, count);
     }
     return pos == num_samples ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
