@@ -45,45 +45,45 @@ priv fn run_smart_turn_probe_task(
 }
 
 priv fn transcribe_with_stt_backend(
-    stt: view Shared<Mutex<Option<SttBackend>>>,
+    stt: view Shared<Mutex<Option<Shared<SttBackend>>>>,
     pcm16: [u8],
 ) -> str needs { std.tasks.Tasks } fails { EdgeError } {
     let norm = lark_dsp.normalize_pcm16_for_stt(pcm16)
     if norm.is_empty() {
         return ""
     }
-    let res: Result<str, EdgeError> = Shared.with_mutex(stt) { mut opt =>
-        let taken = std.mem.replace(mut opt, .None)
-        match move taken {
-            .Some(.Parakeet { engine }) => {
-                let r: Result<str, EdgeError> = match (try engine.transcribe_pcm16(norm.view_of())) {
-                    .Ok(t) => .Ok(t.trim())
-                    .Err(e) => .Err(.Stt { msg: std.text.show(e) })
-                }
-                let extra = std.mem.replace(mut opt, .Some(.Parakeet { engine: move engine }))
-                if move extra is .Some(old) { close_stt_backend(move old) }
-                r
+    let handle_opt: Option<Shared<SttBackend>> = Shared.with_mutex(stt) { mut opt =>
+        match opt {
+            .Some(h) => .Some(h.share())
+            .None => .None
+        }
+    }
+    let .Some(handle) = move handle_opt else {
+        fail .Stt { msg: "STT engine not configured" }
+    }
+    defer release_stt_handle(move handle)
+
+    let res: Result<str, EdgeError> = Shared.with(handle) { backend =>
+        if backend is .Parakeet { engine } {
+            match (try engine.transcribe_pcm16(norm.view_of())) {
+                .Ok(t) => .Ok(t.trim())
+                .Err(e) => .Err(.Stt { msg: std.text.show(e) })
             }
-            .Some(.Synthetic { transcript }) => {
-                let out = transcript.trim()
-                let extra = std.mem.replace(mut opt, .Some(.Synthetic { transcript: move transcript }))
-                if move extra is .Some(old) { close_stt_backend(move old) }
-                .Ok(out)
-            }
-            .None => .Err(.Stt { msg: "STT engine not configured" })
+        } else if backend is .Synthetic { transcript } {
+            .Ok(transcript.trim())
+        } else {
+            .Err(.Stt { msg: "STT engine not configured" })
         }
     }
     unwrap_edge(move res)?
 }
 
 priv fn run_parakeet_stt_probe_task(
-    move stt: Shared<Mutex<Option<SttBackend>>>,
+    move stt: Shared<Mutex<Option<Shared<SttBackend>>>>,
     move pcm: Shared<Vec<u8>>,
     move out: Shared<Mutex<Option<str>>>,
 ) needs { std.tasks.Tasks } {
-    defer Shared.release_mutex_with(move stt) { move opt =>
-        if move opt is .Some(b) { close_stt_backend(move b) }
-    }
+    defer release_stt_slot(move stt)
     defer Shared.release(move pcm)
     defer Shared.release_mutex(move out)
 
@@ -98,7 +98,7 @@ priv fn run_parakeet_stt_probe_task(
 priv fn run_capture_job(
     job: CaptureJob,
     reg: view Shared<Mutex<ServerRegistry>>,
-    stt: view Shared<Mutex<Option<SttBackend>>>,
+    stt: view Shared<Mutex<Option<Shared<SttBackend>>>>,
     smart_turn: view Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>,
     wakers: view Shared<Mutex<WakerTable>>,
     events: view std.sync.Sink<EdgeEvent>,
@@ -406,7 +406,7 @@ priv fn run_capture_job(
 priv fn capture_worker_shared(
     move ch: Shared<std.sync.Channel<CaptureJob>>,
     move reg: Shared<Mutex<ServerRegistry>>,
-    move stt: Shared<Mutex<Option<SttBackend>>>,
+    move stt: Shared<Mutex<Option<Shared<SttBackend>>>>,
     move smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>,
     move wakers: Shared<Mutex<WakerTable>>,
     move events: std.sync.Sink<EdgeEvent>,
@@ -417,9 +417,7 @@ priv fn capture_worker_shared(
         std.sync.Channel.release(move c)
     }
     defer Shared.release_mutex(move reg)
-    defer Shared.release_mutex_with(move stt) { move opt =>
-        if move opt is .Some(b) { close_stt_backend(move b) }
-    }
+    defer release_stt_slot(move stt)
     defer Shared.release_mutex_with(move smart_turn) { move opt =>
         if move opt is .Some(eng) { lark_onnx.SmartTurnEngine.close(move eng) }
     }

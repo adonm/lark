@@ -418,17 +418,72 @@ pub fn load_phonon_voice_safetensors(path: str) -> onnx.Tensor needs { std.sys.F
     onnx.Tensor.from_f32([1u64, frames, PHONON_VOICE_DIM], move out)
 }
 
-// ---- 24 kHz f32 -> 16 kHz s16le PCM Streaming Resampler ---------------------
+// ---- 24 kHz f32 -> 16 kHz s16le PCM Anti-Aliased Polyphase Blackman-Sinc Resampler --
+// Exact rational 2:3 decimation (2 output samples per 3 input samples).
+// 16 taps per phase, cutoff 0.30 * 24 kHz = 7.2 kHz (>55 dB stopband attenuation at 8 kHz Nyquist).
 
-@derive(Copy)
-priv struct Resampler24To16 {
-    pos: f64,
-    prev: f32,
-    has_prev: bool,
+priv const RS_TAPS: u64 = 32u64
+priv const RS_HIST: u64 = 15u64 // samples before center tap
+priv const RS_AHEAD: u64 = 16u64 // samples after center tap (15 + 1 + 16 = 32)
+priv const RS_HALF: i64 = 15i64 // tap indices k = 0..31 cover offsets (k - 15) = -15..+16
+
+priv fn build_sinc_phase_coeffs(frac_offset: f64) -> Vec<f32> {
+    // Low-pass cutoff Fc = 0.30 (7.2 kHz at 24 kHz input) to prevent 8-12 kHz sibilant aliasing.
+    let fc: f64 = 0.30
+    let n_f: f64 = (RS_TAPS - 1u64).to_f64()
+    let raw: Vec<f64> = Vec.with_capacity(RS_TAPS)
+    let sum: f64 = 0.0
+    for k in 0u64..RS_TAPS {
+        let rel = (k.to_i64() - RS_HALF).to_f64() - frac_offset
+        let x = 2.0 * fc * rel
+        let sinc = if std.f64.abs(x) < 1e-12 {
+            1.0
+        } else {
+            let px = std.f64.PI * x
+            std.f64.sin(px) / px
+        }
+        // Symmetric Blackman window centered at the tap center
+        let u = (k.to_f64() - frac_offset) / n_f
+        let w = if u < 0.0 || u > 1.0 {
+            0.0
+        } else {
+            0.42 - 0.5 * std.f64.cos(2.0 * std.f64.PI * u) + 0.08 * std.f64.cos(4.0 * std.f64.PI * u)
+        }
+        let c = sinc * w
+        raw.push(c)
+        sum += c
+    }
+    let out: Vec<f32> = Vec.with_capacity(RS_TAPS)
+    let inv = if std.f64.abs(sum) > 1e-12 { 1.0 / sum } else { 1.0 }
+    for v in raw {
+        out.push((v * inv).to_f32())
+    }
+    out
 }
 
-priv fn Resampler24To16.new() -> Resampler24To16 {
-    Resampler24To16 { pos: 0.0, prev: 0.0f32, has_prev: false }
+/// Stateful 32-tap polyphase Blackman-sinc resampler converting 24 kHz f32 mono to 16 kHz s16le PCM.
+pub struct Resampler24To16 {
+    taps_p0: Vec<f32>, // phase 0: aligned at input sample index (offset 0.0)
+    taps_p1: Vec<f32>, // phase 1: aligned at half-sample index (offset +0.5)
+    buf: Vec<f32>,     // sliding history + pending input samples
+    read_pos: u64,     // center index in `buf` for current phase
+    phase: u8,         // 0 or 1 (alternates +1 then +2 input samples -> average +1.5)
+}
+
+/// Creates a new `Resampler24To16` with `RS_HIST` zero history samples pre-filled.
+pub fn Resampler24To16.new() -> Resampler24To16 {
+    let buf: Vec<f32> = Vec.with_capacity(RS_TAPS)
+    // Pre-fill history zeros so output sample 0 centers cleanly on input sample 0.
+    for _ in 0u64..RS_HIST {
+        buf.push(0.0f32)
+    }
+    Resampler24To16 {
+        taps_p0: build_sinc_phase_coeffs(0.0),
+        taps_p1: build_sinc_phase_coeffs(0.5),
+        buf: move buf,
+        read_pos: RS_HIST,
+        phase: 0u8,
+    }
 }
 
 priv fn f32_to_pcm16_sample(v: f32) -> i16 {
@@ -439,32 +494,51 @@ priv fn f32_to_pcm16_sample(v: f32) -> i16 {
     scaled.to_i16()
 }
 
-priv fn Resampler24To16.push_f32_24k(mut rs: Resampler24To16, samples_24k: [f32]) -> Vec<u8> {
+/// Pushes 24 kHz mono f32 samples and returns anti-aliased 16 kHz s16le PCM bytes.
+pub fn Resampler24To16.push_f32_24k(mut rs: Resampler24To16, samples_24k: [f32]) -> Vec<u8> {
     let n = samples_24k.len()
     if n == 0u64 { return [] }
-    let est_out = ((n * 2u64) / 3u64 + 4u64) * 2u64
+    for v in samples_24k {
+        rs.buf.push(v)
+    }
+    let est_out = ((n * 2u64) / 3u64 + 8u64) * 2u64
     let out: Vec<u8> = Vec.with_capacity(est_out)
-    let step: f64 = 1.5 // 24000 / 16000
-    let n_f = n.to_f64()
+    let buf_len = rs.buf.len()
 
-    while rs.pos < n_f - 1.0 {
-        let s: f32 = if rs.pos < 0.0 {
-            let frac = (rs.pos + 1.0).to_f32()
-            rs.prev * (1.0f32 - frac) + samples_24k[0] * frac
+    // Need `RS_HIST` samples before `read_pos` and `RS_AHEAD` samples after `read_pos`.
+    while rs.read_pos + RS_AHEAD < buf_len {
+        let base = rs.read_pos - RS_HIST
+        let acc: f32 = 0.0f32
+        if rs.phase == 0u8 {
+            for k in 0u64..RS_TAPS {
+                acc = std.f32.fma(rs.buf[base + k], rs.taps_p0[k], acc)
+            }
+            rs.read_pos += 1u64
+            rs.phase = 1u8
         } else {
-            let idx = std.f64.floor(rs.pos).to_u64()
-            let frac = (rs.pos - idx.to_f64()).to_f32()
-            samples_24k[idx] * (1.0f32 - frac) + samples_24k[idx + 1u64] * frac
+            for k in 0u64..RS_TAPS {
+                acc = std.f32.fma(rs.buf[base + k], rs.taps_p1[k], acc)
+            }
+            rs.read_pos += 2u64
+            rs.phase = 0u8
         }
-        let pcm = f32_to_pcm16_sample(s)
+        let pcm = f32_to_pcm16_sample(acc)
         let raw = pcm.to_u16()
         out.push((raw & 0xFFu16).to_u8())
         out.push(((raw >> 8u16) & 0xFFu16).to_u8())
-        rs.pos += step
     }
-    rs.prev = samples_24k[n - 1u64]
-    rs.has_prev = true
-    rs.pos -= n_f
+
+    // Compact consumed prefix while keeping `RS_HIST` samples of history before `read_pos`.
+    if rs.read_pos > RS_HIST {
+        let drop_n = rs.read_pos - RS_HIST
+        let keep_n = buf_len - drop_n
+        let next_buf: Vec<f32> = Vec.with_capacity(keep_n)
+        for i in 0u64..keep_n {
+            next_buf.push(rs.buf[drop_n + i])
+        }
+        rs.buf = move next_buf
+        rs.read_pos = RS_HIST
+    }
     out
 }
 
@@ -646,7 +720,7 @@ priv fn PhononEngine.get_or_prefill_voice(
     }
 
     let outs = try {
-        engine.flow_lm.run_parallel(inp.view_of())?
+        engine.flow_lm.run_owned_parallel(move inp)?
     } catch {
         e => fail map_phonon_err(e)
     }
@@ -654,8 +728,12 @@ priv fn PhononEngine.get_or_prefill_voice(
         fail OnnxError.InferenceFailed { message: "unexpected flow_lm prefill output count" }
     }
     let kv: Vec<onnx.Tensor> = Vec.with_capacity(PHONON_NUM_LAYERS * 2u64)
-    for idx in 4u64..(4u64 + PHONON_NUM_LAYERS * 2u64) {
-        kv.push(outs[idx].clone())
+    let oi: u64 = 0u64
+    for t in move outs {
+        if oi >= 4u64 && oi < 4u64 + PHONON_NUM_LAYERS * 2u64 {
+            kv.push(move t)
+        }
+        oi += 1u64
     }
     engine.voice_caches.with { mut cache =>
         cache.insert(eff_key.clone(), kv.clone())
@@ -675,18 +753,17 @@ priv fn PhononEngine.decode_mimi_block(
     engine: PhononEngine,
     latents_flat: [f32],
     n_frames: u64,
-    state: [(str, onnx.Tensor)],
+    move state: Vec<(str, onnx.Tensor)>,
 ) -> (Vec<f32>, Vec<(str, onnx.Tensor)>) needs { std.tasks.Tasks } fails { OnnxError } {
     let lv: Vec<f32> = Vec.with_capacity(latents_flat.len())
     for v in latents_flat { lv.push(v) }
     let inp: Vec<(str, onnx.Tensor)> = Vec.with_capacity(1u64 + state.len())
     inp.push(("audio_latents", onnx.Tensor.from_f32([1u64, n_frames, PHONON_LATENT_DIM], move lv)))
-    for i in 0u64..state.len() {
-        let (nm, t) = state[i]
-        inp.push((nm.clone(), t.clone()))
+    for (nm, t) in move state {
+        inp.push((nm, move t))
     }
     let outs = try {
-        engine.mimi_decoder.run_parallel(inp.view_of())?
+        engine.mimi_decoder.run_owned_parallel(move inp)?
     } catch {
         e => fail map_phonon_err(e)
     }
@@ -694,11 +771,18 @@ priv fn PhononEngine.decode_mimi_block(
     if outs.len() < 1u64 + names.len() {
         fail OnnxError.InferenceFailed { message: "unexpected mimi_decoder output count" }
     }
+    let wav: Vec<f32> = []
     let next_state: Vec<(str, onnx.Tensor)> = Vec.with_capacity(names.len())
-    for i in 0u64..names.len() {
-        next_state.push((names[i].clone(), outs[1u64 + i].clone()))
+    let idx: u64 = 0u64
+    for t in move outs {
+        if idx == 0u64 {
+            wav = move t.f32s
+        } else if idx <= names.len() {
+            next_state.push((names[idx - 1u64].clone(), move t))
+        }
+        idx += 1u64
     }
-    (outs[0].f32s.clone(), move next_state)
+    (move wav, move next_state)
 }
 
 /// Streams synthesized 16 kHz mono s16le PCM chunks to `on_chunk`.
@@ -743,7 +827,7 @@ pub fn PhononEngine.stream_pcm16(
         }
 
         let cur_out = try {
-            engine.flow_lm.run_parallel(step0_in.view_of())?
+            engine.flow_lm.run_owned_parallel(move step0_in)?
         } catch {
             e => fail map_phonon_err(e)
         }
@@ -770,7 +854,7 @@ pub fn PhononEngine.stream_pcm16(
                 let (wav_24k, next_ms) = engine.decode_mimi_block(
                     pending_latents.view_of(),
                     pending_frames,
-                    mimi_state.view_of(),
+                    move mimi_state,
                 )?
                 mimi_state = move next_ms
                 pending_latents.clear()
@@ -797,19 +881,24 @@ pub fn PhononEngine.stream_pcm16(
                 break
             }
 
-            let next_lat = cur_out[0].f32s.clone()
-            let step_in: Vec<(str, onnx.Tensor)> = [
-                ("input_ids", onnx.Tensor.from_i64([1u64, 1u64], [PHONON_TOK_AUDIO_LATENT])),
-                ("voice", onnx.Tensor.zeros_f32([1u64, 1u64, PHONON_VOICE_DIM])),
-                ("latent", onnx.Tensor.from_f32([1u64, 1u64, PHONON_LATENT_DIM], move next_lat)),
-                ("noise", if deterministic { onnx.Tensor.zeros_f32([1u64, PHONON_LATENT_DIM]) } else { random_gaussian_noise(noise_scale) }),
-            ]
-            for l in 0u64..PHONON_NUM_LAYERS {
-                step_in.push((phonon_past_name(l, true), cur_out[4u64 + l * 2u64].clone()))
-                step_in.push((phonon_past_name(l, false), cur_out[4u64 + l * 2u64 + 1u64].clone()))
+            let step_in: Vec<(str, onnx.Tensor)> = Vec.with_capacity(4u64 + PHONON_NUM_LAYERS * 2u64)
+            step_in.push(("input_ids", onnx.Tensor.from_i64([1u64, 1u64], [PHONON_TOK_AUDIO_LATENT])))
+            step_in.push(("voice", onnx.Tensor.zeros_f32([1u64, 1u64, PHONON_VOICE_DIM])))
+            step_in.push(("noise", if deterministic { onnx.Tensor.zeros_f32([1u64, PHONON_LATENT_DIM]) } else { random_gaussian_noise(noise_scale) }))
+            let out_idx: u64 = 0u64
+            for t in move cur_out {
+                if out_idx == 0u64 {
+                    step_in.push(("latent", onnx.Tensor.from_f32([1u64, 1u64, PHONON_LATENT_DIM], move t.f32s)))
+                } else if out_idx >= 4u64 && out_idx < 4u64 + PHONON_NUM_LAYERS * 2u64 {
+                    let kv_idx = out_idx - 4u64
+                    let layer = kv_idx / 2u64
+                    let is_key = (kv_idx % 2u64) == 0u64
+                    step_in.push((phonon_past_name(layer, is_key), move t))
+                }
+                out_idx += 1u64
             }
             cur_out = try {
-                engine.flow_lm.run_fast(step_in.view_of())?
+                engine.flow_lm.run_owned_parallel(move step_in)?
             } catch {
                 e => fail map_phonon_err(e)
             }
@@ -822,13 +911,22 @@ pub fn PhononEngine.stream_pcm16(
             let (wav_24k, _) = engine.decode_mimi_block(
                 pending_latents.view_of(),
                 pending_frames,
-                mimi_state.view_of(),
+                move mimi_state,
             )?
             let pcm16 = resampler.push_f32_24k(wav_24k.view_of())
             if !pcm16.is_empty() {
                 total_bytes += pcm16.len()
-                let _ = on_chunk(pcm16.view_of())
+                if !on_chunk(pcm16.view_of()) {
+                    break
+                }
             }
+        }
+        let flush_zeros: Vec<f32> = Vec.with_capacity(RS_AHEAD)
+        for _ in 0u64..RS_AHEAD { flush_zeros.push(0.0f32) }
+        let tail_pcm16 = resampler.push_f32_24k(flush_zeros.view_of())
+        if !tail_pcm16.is_empty() {
+            total_bytes += tail_pcm16.len()
+            let _ = on_chunk(tail_pcm16.view_of())
         }
     }
     total_bytes

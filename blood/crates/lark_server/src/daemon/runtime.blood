@@ -711,39 +711,7 @@ priv fn run_edge_event_pump(
     }
 }
 
-priv fn warmup_parakeet_task(
-    cfg: RuntimeConfig,
-    move edge_slot: Shared<Mutex<Option<lark_edge.Edge>>>,
-    move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
-    move flags: Shared<DaemonFlags>,
-) needs { std.Log, std.sys.Fs } {
-    let edge_opt = Shared.with_mutex(edge_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    let router_opt = Shared.with_mutex(router_slot) { mut opt => std.mem.replace(mut opt, .None) }
-    release_edge_slot(move edge_slot)
-    release_router_slot(move router_slot)
-    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
-    let .Some(edge) = move edge_opt else {
-        if move router_opt is .Some(r) { lark_core.Router.release(move r) }
-        return
-    }
-    defer lark_edge.Edge.release(move edge)
-    let .Some(router) = move router_opt else { return }
-    defer lark_core.Router.release(move router)
-    if flags_stopping(flags) { return }
-    match (try lark_onnx.ParakeetEngine.open(cfg.stt_models_dir)) {
-        .Ok(eng) => {
-            edge.configure_stt(.Parakeet { engine: move eng })
-            router.set_model_status("stt", "ready")
-            log_daemon("Parakeet Unified EN 0.6B STT ready (${cfg.stt_models_dir})")
-        }
-        .Err(e) => {
-            router.set_model_status("stt", "error")
-            log_daemon("Parakeet STT unavailable: ${std.text.show(e)}")
-        }
-    }
-}
-
-priv fn warmup_phonon_task(
+priv fn warmup_speech_models_task(
     cfg: RuntimeConfig,
     move edge_slot: Shared<Mutex<Option<lark_edge.Edge>>>,
     move router_slot: Shared<Mutex<Option<lark_core.Router>>>,
@@ -761,6 +729,9 @@ priv fn warmup_phonon_task(
     defer lark_edge.Edge.release(move edge)
     let .Some(router) = move router_opt else { return }
     defer lark_core.Router.release(move router)
+
+    // Load Phonon TTS first (fast, ~120 MB) then Parakeet STT (~624 MB) sequentially so
+    // their temporary ONNX protobuf decode buffers never peak concurrently in RAM.
     if flags_stopping(flags) { return }
     match (try lark_onnx.PhononEngine.open(cfg.stt_models_dir)) {
         .Ok(eng) => {
@@ -774,6 +745,19 @@ priv fn warmup_phonon_task(
         .Err(e) => {
             router.set_model_status("tts", "error")
             log_daemon("Phonon TTS unavailable: ${std.text.show(e)}")
+        }
+    }
+
+    if flags_stopping(flags) { return }
+    match (try lark_onnx.ParakeetEngine.open(cfg.stt_models_dir)) {
+        .Ok(eng) => {
+            edge.configure_stt(.Parakeet { engine: move eng })
+            router.set_model_status("stt", "ready")
+            log_daemon("Parakeet Unified EN 0.6B STT ready (${cfg.stt_models_dir})")
+        }
+        .Err(e) => {
+            router.set_model_status("stt", "error")
+            log_daemon("Parakeet STT unavailable: ${std.text.show(e)}")
         }
     }
 }
@@ -871,16 +855,12 @@ priv fn run_speech_warmup(
         return
     }
 
-    // Boot all 4 pure-Blood ONNX speech models (Parakeet STT, Phonon TTS, Silero VAD, Smart Turn) in parallel.
-    let pk_edge_slot: Shared<Mutex<Option<lark_edge.Edge>>> = Shared.new_mutex(.Some(edge.share()))
-    defer release_edge_slot(move pk_edge_slot)
-    let pk_router_slot: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
-    defer release_router_slot(move pk_router_slot)
-
-    let ph_edge_slot: Shared<Mutex<Option<lark_edge.Edge>>> = Shared.new_mutex(.Some(edge.share()))
-    defer release_edge_slot(move ph_edge_slot)
-    let ph_router_slot: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
-    defer release_router_slot(move ph_router_slot)
+    // Boot Phonon TTS then Parakeet STT sequentially (avoiding overlapping peak load RAM)
+    // alongside lightweight Silero VAD and Smart Turn in parallel.
+    let speech_edge_slot: Shared<Mutex<Option<lark_edge.Edge>>> = Shared.new_mutex(.Some(edge.share()))
+    defer release_edge_slot(move speech_edge_slot)
+    let speech_router_slot: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
+    defer release_router_slot(move speech_router_slot)
 
     let sil_edge_slot: Shared<Mutex<Option<lark_edge.Edge>>> = Shared.new_mutex(.Some(edge.share()))
     defer release_edge_slot(move sil_edge_slot)
@@ -893,11 +873,8 @@ priv fn run_speech_warmup(
     defer release_router_slot(move st_router_slot)
 
     scope {
-        let t_parakeet = fork {
-            warmup_parakeet_task(cfg.clone(), pk_edge_slot.share(), pk_router_slot.share(), flags.share())
-        }
-        let t_phonon = fork {
-            warmup_phonon_task(cfg.clone(), ph_edge_slot.share(), ph_router_slot.share(), flags.share())
+        let t_speech = fork {
+            warmup_speech_models_task(cfg.clone(), speech_edge_slot.share(), speech_router_slot.share(), flags.share())
         }
         let t_silero = fork {
             warmup_silero_task(cfg.clone(), sil_edge_slot.share(), sil_router_slot.share(), flags.share())
@@ -905,8 +882,7 @@ priv fn run_speech_warmup(
         let t_smart = fork {
             warmup_smart_turn_task(cfg.clone(), st_edge_slot.share(), st_router_slot.share(), flags.share())
         }
-        std.tasks.Task.join_ok(move t_parakeet)
-        std.tasks.Task.join_ok(move t_phonon)
+        std.tasks.Task.join_ok(move t_speech)
         std.tasks.Task.join_ok(move t_silero)
         std.tasks.Task.join_ok(move t_smart)
     }

@@ -252,16 +252,29 @@ priv fn close_stt_backend(move backend: SttBackend) {
     }
 }
 
+priv fn release_stt_handle(move handle: Shared<SttBackend>) {
+    Shared.release_with(move handle) { move b => close_stt_backend(move b) }
+}
+
+priv fn release_stt_slot(move slot: Shared<Mutex<Option<Shared<SttBackend>>>>) {
+    Shared.release_mutex_with(move slot) { move opt =>
+        if move opt is .Some(h) { release_stt_handle(move h) }
+    }
+}
+
 /// In-process TTS backend attached to `Edge`.
 pub enum TtsBackend {
     Phonon { engine: lark_onnx.PhononEngine }
     Synthetic { pcm16: Vec<u8> }
 }
 
-priv fn close_tts_backend(move backend: TtsBackend) {
-    match move backend {
-        .Phonon { engine } => lark_onnx.PhononEngine.close(move engine)
-        .Synthetic { .. } => ()
+priv fn release_phonon_handle(move handle: Shared<lark_onnx.PhononEngine>) {
+    Shared.release_with(move handle) { move eng => lark_onnx.PhononEngine.close(move eng) }
+}
+
+priv fn release_phonon_slot(move slot: Shared<Mutex<Option<Shared<lark_onnx.PhononEngine>>>>) {
+    Shared.release_mutex_with(move slot) { move opt =>
+        if move opt is .Some(h) { release_phonon_handle(move h) }
     }
 }
 

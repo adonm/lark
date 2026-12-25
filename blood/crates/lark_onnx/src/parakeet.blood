@@ -257,10 +257,6 @@ pub fn decode_sentencepiece_ids(pieces: [str], ids: [i64]) -> str {
 
 // ---- Parakeet Unified EN 0.6B Engine ----------------------------------------
 
-priv linear struct ParakeetGuard {}
-priv fn parakeet_guard_open() -> ParakeetGuard { ParakeetGuard {} }
-priv fn parakeet_guard_close(move g: ParakeetGuard) { let ParakeetGuard {} = g }
-
 priv fn map_parakeet_err(move err: onnx.Error) -> OnnxError {
     match move err {
         onnx.Error.DecodeFailed { message }
@@ -271,10 +267,8 @@ priv fn map_parakeet_err(move err: onnx.Error) -> OnnxError {
 }
 
 /// Pure-Blood NVIDIA Parakeet Unified EN 0.6B (INT8 RNN-T) STT engine.
-/// Immutable after open (thread-safe across concurrent voice turns).
-/// Structurally linear: release with `ParakeetEngine.close(move engine)`.
+/// Immutable after open (thread-safe and `Shareable` across concurrent voice turns).
 pub struct ParakeetEngine {
-    priv guard: ParakeetGuard
     priv encoder: onnx.CompiledGraph
     priv decoder_joint: onnx.CompiledGraph
     priv pieces: Vec<str>
@@ -315,7 +309,6 @@ pub fn ParakeetEngine.open_paths_unverified(
         fail OnnxError.SessionFailed { message: "Parakeet tokenizer has too few pieces (${pieces.len()})" }
     }
     ParakeetEngine {
-        guard: parakeet_guard_open(),
         encoder: move encoder,
         decoder_joint: move decoder_joint,
         pieces: move pieces,
@@ -360,7 +353,7 @@ pub fn ParakeetEngine.transcribe_f32(
     }
 
     let enc_outs = try {
-        engine.encoder.run_parallel([
+        engine.encoder.run_owned_parallel([
             ("audio_signal", onnx.Tensor.from_f32([1u64, PARAKEET_MELS, n_frames], move mel)),
             ("length", onnx.Tensor.from_i64([1u64], [n_frames.to_i64()])),
         ])?
@@ -394,7 +387,7 @@ pub fn ParakeetEngine.transcribe_f32(
 
         for _ in 0u64..PARAKEET_MAX_SYMS_PER_STEP {
             let dec_outs = try {
-                engine.decoder_joint.run_fast([
+                engine.decoder_joint.run_owned_fast([
                     ("encoder_outputs", frame_tensor.clone()),
                     ("targets", onnx.Tensor.from_i64([1u64, 1u64], [last_token])),
                     ("target_length", onnx.Tensor.from_i64([1u64], [1i64])),
@@ -422,8 +415,15 @@ pub fn ParakeetEngine.transcribe_f32(
             }
             emitted.push(tok)
             last_token = tok
-            h_state = dec_outs[2].clone()
-            c_state = dec_outs[3].clone()
+            let di: u64 = 0u64
+            for t in move dec_outs {
+                if di == 2u64 {
+                    h_state = move t
+                } else if di == 3u64 {
+                    c_state = move t
+                }
+                di += 1u64
+            }
         }
     }
 
@@ -432,6 +432,5 @@ pub fn ParakeetEngine.transcribe_f32(
 
 /// Consumes and releases the pure-Blood Parakeet engine handle.
 pub fn ParakeetEngine.close(move engine: ParakeetEngine) {
-    let ParakeetEngine { guard, .. } = move engine
-    parakeet_guard_close(move guard)
+    let _ = move engine
 }

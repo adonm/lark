@@ -163,9 +163,9 @@ Lock {
       name: "onnx"
       url: "https://github.com/adonm/blood-onnx.git"
       version: "0.2.0"
-      ref: "refs/tags/v0.2.0"
-      commit: "ff002bcf0f279529930b6f5090d913b66476578f"
-      hash: "blake3:99e39bc4c764f28a3cee19e5d9c10a66a98d038fdc94fe7659dea760b6033627"
+      ref: "refs/tags/v0.2.1"
+      commit: "7e926a92f792f48dfaa151db3c34822a36f258f6"
+      hash: "blake3:b0a94753ff7e07f23d577ca2ab0a3529e906e36010b65afe35d4a4f8422092df"
       deps: ["blas", "proto"]
       caps: [.Scheduler]
     }

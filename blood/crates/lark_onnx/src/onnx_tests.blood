@@ -459,6 +459,48 @@ test "phonon_normalize_text, voice IDs, and NemoMelExtractor match reference" {
     assert std.f32.abs(feat[2u64 * 101u64 + 10u64] - (-0.561964f32)) < 2e-3f32
 }
 
+test "Resampler24To16 passes 1 kHz with unity gain and rejects 10 kHz aliasing by > 40 dB" {
+    // 1. Passband: 1 kHz sine at 24 kHz streamed in two blocks -> ~0.5 RMS preserved at 16 kHz.
+    let rs_pass = Resampler24To16.new()
+    let in_1k: Vec<f32> = Vec.with_capacity(2400u64)
+    for i in 0u64..2400u64 {
+        let t = i.to_f64() / 24000.0
+        in_1k.push((0.5 * std.f64.sin(2.0 * std.f64.PI * 1000.0 * t)).to_f32())
+    }
+    let p1 = rs_pass.push_f32_24k(in_1k.view_of()[0u64..1200u64])
+    let p2 = rs_pass.push_f32_24k(in_1k.view_of()[1200u64..2400u64])
+    let pass_all: Vec<u8> = []
+    for b in p1 { pass_all.push(b) }
+    for b in p2 { pass_all.push(b) }
+    let pass_n = pass_all.len() / 2u64
+    assert pass_n >= 1580u64 && pass_n <= 1610u64
+    let pass_sq: f64 = 0.0
+    for i in 200u64..(pass_n - 200u64) {
+        let s = read_i16_le(pass_all.view_of(), i * 2u64).to_f64() / 32767.0
+        pass_sq += s * s
+    }
+    let pass_rms = std.f64.sqrt(pass_sq / (pass_n - 400u64).to_f64())
+    // Theoretical RMS of 0.5-amplitude sine is 0.35355
+    assert pass_rms > 0.33 && pass_rms < 0.37
+
+    // 2. Stopband: 10 kHz sine (above 8 kHz 16k Nyquist) must be attenuated by > 40 dB (< 1% RMS).
+    let rs_stop = Resampler24To16.new()
+    let in_10k: Vec<f32> = Vec.with_capacity(2400u64)
+    for i in 0u64..2400u64 {
+        let t = i.to_f64() / 24000.0
+        in_10k.push((0.5 * std.f64.sin(2.0 * std.f64.PI * 10000.0 * t)).to_f32())
+    }
+    let stop_pcm = rs_stop.push_f32_24k(in_10k.view_of())
+    let stop_n = stop_pcm.len() / 2u64
+    let stop_sq: f64 = 0.0
+    for i in 200u64..(stop_n - 200u64) {
+        let s = read_i16_le(stop_pcm.view_of(), i * 2u64).to_f64() / 32767.0
+        stop_sq += s * s
+    }
+    let stop_rms = std.f64.sqrt(stop_sq / (stop_n - 400u64).to_f64())
+    assert stop_rms < pass_rms * 0.01
+}
+
 test "pure-Blood PhononEngine TTS -> ParakeetEngine STT round-trip" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         // Missing model directories must fail cleanly with MissingModel.
@@ -469,7 +511,7 @@ test "pure-Blood PhononEngine TTS -> ParakeetEngine STT round-trip" {
         }
         assert missing_phonon
         let missing_parakeet: bool = match (try ParakeetEngine.open("/nonexistent/lark-models")) {
-            .Ok(e) => { ParakeetEngine.close(move e); false }
+            .Ok(_) => false
             .Err(OnnxError.MissingModel { .. }) => true
             .Err(_) => false
         }

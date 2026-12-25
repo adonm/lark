@@ -8,8 +8,9 @@ namespace lark_edge
 pub linear struct Edge {
     priv config: EdgeConfig
     priv reg: Shared<Mutex<ServerRegistry>>
-    priv stt: Shared<Mutex<Option<SttBackend>>>
-    priv tts: Shared<Mutex<Option<TtsBackend>>>
+    priv stt: Shared<Mutex<Option<Shared<SttBackend>>>>
+    priv tts_phonon: Shared<Mutex<Option<Shared<lark_onnx.PhononEngine>>>>
+    priv tts_synthetic: Shared<Mutex<Option<Vec<u8>>>>
     priv silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>>
     priv smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>
     priv wakers: Shared<Mutex<WakerTable>>
@@ -26,8 +27,9 @@ pub fn Edge.new(config: EdgeConfig) -> Edge {
     let event_sink = raw_chan.sink()
     let event_chan = Shared.new(move raw_chan)
     let reg = Shared.new_mutex(new_server_registry(config))
-    let stt: Shared<Mutex<Option<SttBackend>>> = Shared.new_mutex(.None)
-    let tts: Shared<Mutex<Option<TtsBackend>>> = Shared.new_mutex(.None)
+    let stt: Shared<Mutex<Option<Shared<SttBackend>>>> = Shared.new_mutex(.None)
+    let tts_phonon: Shared<Mutex<Option<Shared<lark_onnx.PhononEngine>>>> = Shared.new_mutex(.None)
+    let tts_synthetic: Shared<Mutex<Option<Vec<u8>>>> = Shared.new_mutex(.None)
     let silero: Shared<Mutex<Option<lark_onnx.SileroEngine>>> = Shared.new_mutex(.None)
     let smart_turn: Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>> = Shared.new_mutex(.None)
     let wakers = Shared.new_mutex(new_waker_table())
@@ -38,7 +40,8 @@ pub fn Edge.new(config: EdgeConfig) -> Edge {
         config: config.clone(),
         reg: move reg,
         stt: move stt,
-        tts: move tts,
+        tts_phonon: move tts_phonon,
+        tts_synthetic: move tts_synthetic,
         silero: move silero,
         smart_turn: move smart_turn,
         wakers: move wakers,
@@ -56,7 +59,8 @@ pub fn Edge.share(edge: Edge) -> Edge {
         config: edge.config.clone(),
         reg: edge.reg.share(),
         stt: edge.stt.share(),
-        tts: edge.tts.share(),
+        tts_phonon: edge.tts_phonon.share(),
+        tts_synthetic: edge.tts_synthetic.share(),
         silero: edge.silero.share(),
         smart_turn: edge.smart_turn.share(),
         wakers: edge.wakers.share(),
@@ -140,18 +144,15 @@ pub fn Edge.close(edge: Edge) {
 /// Releases this `Edge` handle, freeing owned linear resources on the last reference.
 /// Call `Edge.close(edge)` explicitly before releasing to shut down active sockets.
 pub fn Edge.release(move edge: Edge) {
-    let Edge { reg, stt, tts, silero, smart_turn, wakers, cancels, event_chan, event_sink, cancel_src, stream_ids, .. } = edge
+    let Edge { reg, stt, tts_phonon, tts_synthetic, silero, smart_turn, wakers, cancels, event_chan, event_sink, cancel_src, stream_ids, .. } = edge
     std.sync.Sink.release(move event_sink)
     Shared.release_with(move event_chan) { move ch =>
         std.sync.Channel.close(ch)
         std.sync.Channel.release(move ch)
     }
-    Shared.release_mutex_with(move stt) { move opt =>
-        if move opt is .Some(b) { close_stt_backend(move b) }
-    }
-    Shared.release_mutex_with(move tts) { move opt =>
-        if move opt is .Some(b) { close_tts_backend(move b) }
-    }
+    release_stt_slot(move stt)
+    release_phonon_slot(move tts_phonon)
+    Shared.release_mutex(move tts_synthetic)
     Shared.release_mutex_with(move silero) { move opt =>
         if move opt is .Some(eng) { lark_onnx.SileroEngine.close(move eng) }
     }
@@ -251,10 +252,11 @@ pub fn Edge.disconnect_terminal(edge: Edge, terminal_id: str) -> bool {
 
 /// Attaches an in-process STT backend (Parakeet Unified EN 0.6B or synthetic test backend).
 pub fn Edge.configure_stt(edge: Edge, move backend: SttBackend) {
+    let wrapped: Shared<SttBackend> = Shared.new(move backend)
     Shared.with_mutex(edge.stt) { mut opt =>
-        let prev = std.mem.replace(mut opt, .Some(move backend))
+        let prev = std.mem.replace(mut opt, .Some(move wrapped))
         if move prev is .Some(old) {
-            close_stt_backend(move old)
+            release_stt_handle(move old)
         }
     }
     Shared.with_mutex(edge.reg) { mut r =>
@@ -264,10 +266,25 @@ pub fn Edge.configure_stt(edge: Edge, move backend: SttBackend) {
 
 /// Attaches an in-process TTS backend (Gradium Phonon 31M EN or synthetic test backend).
 pub fn Edge.configure_tts(edge: Edge, move backend: TtsBackend) {
-    Shared.with_mutex(edge.tts) { mut opt =>
-        let prev = std.mem.replace(mut opt, .Some(move backend))
-        if move prev is .Some(old) {
-            close_tts_backend(move old)
+    match move backend {
+        .Phonon { engine } => {
+            let wrapped: Shared<lark_onnx.PhononEngine> = Shared.new(move engine)
+            Shared.with_mutex(edge.tts_phonon) { mut opt =>
+                let prev = std.mem.replace(mut opt, .Some(move wrapped))
+                if move prev is .Some(old) {
+                    release_phonon_handle(move old)
+                }
+            }
+            Shared.with_mutex(edge.tts_synthetic) { mut opt => opt = .None }
+        }
+        .Synthetic { pcm16 } => {
+            Shared.with_mutex(edge.tts_synthetic) { mut opt => opt = .Some(move pcm16) }
+            Shared.with_mutex(edge.tts_phonon) { mut opt =>
+                let prev = std.mem.replace(mut opt, .None)
+                if move prev is .Some(old) {
+                    release_phonon_handle(move old)
+                }
+            }
         }
     }
     Shared.with_mutex(edge.reg) { mut r =>
@@ -427,7 +444,8 @@ pub fn Edge.speak_start(edge: Edge, terminal_id: str, stream_id: u32, voice: str
 }
 
 priv fn stream_tts_with_backend(
-    tts: view Shared<Mutex<Option<TtsBackend>>>,
+    tts_phonon: view Shared<Mutex<Option<Shared<lark_onnx.PhononEngine>>>>,
+    tts_synthetic: view Shared<Mutex<Option<Vec<u8>>>>,
     text: str,
     voice_id: str,
     cancel: std.tasks.CancelToken,
@@ -438,39 +456,45 @@ priv fn stream_tts_with_backend(
     if cancel.is_cancelled() {
         fail .Cancelled
     }
-    let res: Result<u64, EdgeError> = Shared.with_mutex(tts) { mut opt =>
-        let taken = std.mem.replace(mut opt, .None)
-        match move taken {
-            .Some(.Phonon { engine }) => {
-                let r: Result<u64, EdgeError> = match (try engine.stream_pcm16(text, voice_id, false) { pcm16 =>
-                    if cancel.is_cancelled() { return false }
-                    on_chunk(pcm16)
-                }) {
-                    .Ok(n) => .Ok(n)
-                    .Err(e) => .Err(.Tts { msg: std.text.show(e) })
-                }
-                let extra = std.mem.replace(mut opt, .Some(.Phonon { engine: move engine }))
-                if move extra is .Some(old) { close_tts_backend(move old) }
-                r
-            }
-            .Some(.Synthetic { pcm16 }) => {
-                let emitted: u64 = 0u64
-                if !pcm16.is_empty() && !cancel.is_cancelled() {
-                    let _ = on_chunk(pcm16.view_of())
-                    emitted = pcm16.len()
-                }
-                let extra = std.mem.replace(mut opt, .Some(.Synthetic { pcm16: move pcm16 }))
-                if move extra is .Some(old) { close_tts_backend(move old) }
-                .Ok(emitted)
-            }
-            .None => .Err(.Tts { msg: "TTS engine not configured" })
+    let handle_opt: Option<Shared<lark_onnx.PhononEngine>> = Shared.with_mutex(tts_phonon) { mut opt =>
+        match opt {
+            .Some(h) => .Some(h.share())
+            .None => .None
         }
     }
-    let total = unwrap_edge(move res)?
+    if move handle_opt is .Some(handle) {
+        defer release_phonon_handle(move handle)
+        let res: Result<u64, EdgeError> = Shared.with(handle) { engine =>
+            match (try engine.stream_pcm16(text, voice_id, false) { pcm16 =>
+                if cancel.is_cancelled() { return false }
+                on_chunk(pcm16)
+            }) {
+                .Ok(n) => .Ok(n)
+                .Err(e) => .Err(.Tts { msg: std.text.show(e) })
+            }
+        }
+        let total = unwrap_edge(move res)?
+        if cancel.is_cancelled() {
+            fail .Cancelled
+        }
+        return total
+    }
+
+    let synth_opt: Option<Vec<u8>> = Shared.with_mutex(tts_synthetic) { mut opt =>
+        if opt is .Some(pcm) { .Some(pcm.clone()) } else { .None }
+    }
+    let .Some(pcm16) = move synth_opt else {
+        fail .Tts { msg: "TTS engine not configured" }
+    }
+    let emitted: u64 = 0u64
+    if !pcm16.is_empty() && !cancel.is_cancelled() {
+        let _ = on_chunk(pcm16.view_of())
+        emitted = pcm16.len()
+    }
     if cancel.is_cancelled() {
         fail .Cancelled
     }
-    total
+    emitted
 }
 
 /// Synthesizes `text` via the pure-Blood Phonon TTS engine into a complete 16 kHz mono s16le PCM buffer.
@@ -491,7 +515,7 @@ pub fn Edge.synthesize_tts(
         fail .Closed
     }
     let out = std.bytes.Bytes.new()
-    let _ = stream_tts_with_backend(edge.tts, text, voice_id, cancel) { pcm16 =>
+    let _ = stream_tts_with_backend(edge.tts_phonon, edge.tts_synthetic, text, voice_id, cancel) { pcm16 =>
         out.push_bytes(pcm16)
         true
     }?
@@ -615,7 +639,8 @@ pub fn Edge.speak_chunk_paced(
     let last_meter_ns: u64 = 0u64
 
     let _ = stream_tts_with_backend(
-        edge.tts,
+        edge.tts_phonon,
+        edge.tts_synthetic,
         text,
         voice_id,
         cancel_tok,

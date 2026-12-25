@@ -3,7 +3,7 @@ Package {
     caps: [.Fs, .Random, .Scheduler]
     test_caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.2.0" }, caps: [.Scheduler] }
+        Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.2.1" }, caps: [.Scheduler] }
         Dep { name: "proto", source: .Blood, caps: [] }
     ]
 }
