@@ -40,19 +40,21 @@
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
     .eyebrow { font-size: 10px; font-weight: 700; letter-spacing: 0.12em; fill: var(--orange); }
     .title { font-size: 19px; font-weight: 700; }
-    .sub { font-size: 12px; fill: var(--muted); }
     .label { font-size: 12.5px; font-weight: 700; }
     .body { font-size: 11px; }
     .small { font-size: 10.5px; fill: var(--muted); }
     .tiny { font-size: 9.8px; fill: var(--muted); }
+    .c-orange { fill: var(--orange); font-weight: 700; }
+    .c-accent { fill: var(--accent); font-weight: 600; }
+    .c-ink { fill: var(--ink); font-weight: 700; }
     .box { stroke-width: 1.5; rx: 10; }
     .device { fill: var(--device-bg); stroke: var(--device-line); }
     .speech { fill: var(--speech-bg); stroke: var(--speech-line); }
     .core { fill: var(--core-bg); stroke: var(--core-line); }
     .panel { fill: var(--surface); stroke: var(--border); stroke-width: 1.2; rx: 12; }
-    .arrow { stroke: var(--line); stroke-width: 1.5; fill: none; }
-    .spec { stroke: var(--accent); stroke-width: 1.4; fill: none; stroke-dasharray: 5 4; }
-    .fast { stroke: var(--orange); stroke-width: 1.5; fill: none; }
+    .arrow { stroke: var(--line); stroke-width: 1.6; fill: none; }
+    .spec { stroke: var(--accent); stroke-width: 1.5; fill: none; stroke-dasharray: 5 4; }
+    .fast { stroke: var(--orange); stroke-width: 1.6; fill: none; }
     .arrowhead { fill: var(--line); }
     .arrowhead-o { fill: var(--orange); }
     .arrowhead-p { fill: var(--accent); }
@@ -75,8 +77,8 @@
   <text x="890" y="54" text-anchor="end" class="small mono">100% local speech · lock-free parallel ONNX</text>
 
   <!-- SPECULATION ARC -->
-  <path d="M396 116 L396 92 L546 92 L546 114" class="spec" marker-end="url(#ap)"/>
-  <text x="471" y="84" text-anchor="middle" class="tiny" fill="var(--accent)">180 ms quiet probe → speculative LLM turn</text>
+  <path d="M396 116 L396 92 L551 92 L551 114" class="spec" marker-end="url(#ap)"/>
+  <text x="474" y="84" text-anchor="middle" class="tiny c-accent">180 ms quiet probe → speculative LLM turn</text>
 
   <!-- 6 PIPELINE STAGES -->
   <rect x="26" y="118" width="128" height="82" class="box device"/>
@@ -117,8 +119,8 @@
 
   <!-- ZERO-LLM FAST PATH BYPASS -->
   <path d="M396 202 L396 244 L706 244 L706 204" class="fast" marker-end="url(#ao)"/>
-  <rect x="386" y="232" width="330" height="24" rx="12" fill="var(--surface)" stroke="var(--orange)" stroke-width="1.2"/>
-  <text x="551" y="248" text-anchor="middle" class="tiny mono" fill="var(--orange)">ZERO-LLM FAST-PATH (intercom · timers · weather)</text>
+  <rect x="412" y="232" width="278" height="24" rx="12" fill="var(--surface)" stroke="var(--orange)" stroke-width="1.2"/>
+  <text x="551" y="248" text-anchor="middle" class="tiny mono c-orange">FAST-PATH (intercom · timers · weather)</text>
 
   <text x="90" y="220" text-anchor="middle" class="tiny">ES7210 +30 dB</text>
   <text x="90" y="234" text-anchor="middle" class="tiny">32-slot PSRAM ring</text>
@@ -135,33 +137,33 @@
   <text x="46" y="322" class="small">Silence is measured from the last frame that was both Silero VAD-positive and above the adaptive room energy floor.</text>
 
   <!-- Timeline bar -->
-  <line x1="68" y1="382" x2="852" y2="382" stroke="var(--border)" stroke-width="4" stroke-linecap="round"/>
-  <line x1="68" y1="382" x2="210" y2="382" stroke="var(--orange)" stroke-width="4" stroke-linecap="round"/>
+  <line x1="76" y1="382" x2="826" y2="382" stroke="var(--border)" stroke-width="4" stroke-linecap="round"/>
+  <line x1="76" y1="382" x2="212" y2="382" stroke="var(--orange)" stroke-width="4" stroke-linecap="round"/>
 
-  <circle cx="68" cy="382" r="5" fill="var(--ink)"/>
-  <text x="68" y="408" text-anchor="middle" class="tiny mono" font-weight="700">0 ms</text>
-  <text x="68" y="423" text-anchor="middle" class="tiny">last voiced</text>
+  <circle cx="76" cy="382" r="5" fill="var(--ink)"/>
+  <text x="76" y="408" text-anchor="middle" class="tiny mono c-ink">0 ms</text>
+  <text x="76" y="423" text-anchor="middle" class="tiny">last voiced</text>
 
-  <circle cx="132" cy="382" r="5" fill="var(--accent)"/>
-  <text x="132" y="362" text-anchor="middle" class="tiny mono" font-weight="700">180 ms</text>
-  <text x="132" y="348" text-anchor="middle" class="tiny">quiet probe</text>
+  <circle cx="138" cy="382" r="5" fill="var(--accent)"/>
+  <text x="138" y="362" text-anchor="middle" class="tiny mono c-accent">180 ms</text>
+  <text x="138" y="348" text-anchor="middle" class="tiny">quiet probe</text>
 
-  <circle cx="210" cy="382" r="6" fill="var(--orange)"/>
-  <text x="210" y="408" text-anchor="middle" class="tiny mono" font-weight="700">400 ms</text>
-  <text x="210" y="423" text-anchor="middle" class="tiny">quiet commit</text>
-  <text x="210" y="437" text-anchor="middle" class="tiny">Smart Turn ≥ 0.90</text>
+  <circle cx="212" cy="382" r="6" fill="var(--orange)"/>
+  <text x="212" y="408" text-anchor="middle" class="tiny mono c-orange">400 ms</text>
+  <text x="212" y="423" text-anchor="middle" class="tiny">quiet commit</text>
+  <text x="212" y="437" text-anchor="middle" class="tiny">Smart Turn ≥ 0.90</text>
 
-  <circle cx="496" cy="382" r="5" fill="var(--speech-line)"/>
-  <text x="496" y="362" text-anchor="middle" class="tiny mono" font-weight="700">1.2 s</text>
-  <text x="496" y="348" text-anchor="middle" class="tiny">standard cap</text>
+  <circle cx="490" cy="382" r="5" fill="var(--speech-line)"/>
+  <text x="490" y="362" text-anchor="middle" class="tiny mono c-ink">1.2 s</text>
+  <text x="490" y="348" text-anchor="middle" class="tiny">standard cap</text>
 
-  <circle cx="852" cy="382" r="5" fill="var(--line)"/>
-  <text x="852" y="408" text-anchor="middle" class="tiny mono" font-weight="700">2.2 s</text>
-  <text x="852" y="423" text-anchor="middle" class="tiny">hesitation cap</text>
-  <text x="852" y="437" text-anchor="middle" class="tiny">Smart Turn &lt; 0.25</text>
+  <circle cx="826" cy="382" r="5" fill="var(--line)"/>
+  <text x="826" y="408" text-anchor="middle" class="tiny mono c-ink">2.2 s</text>
+  <text x="826" y="423" text-anchor="middle" class="tiny">hesitation cap</text>
+  <text x="826" y="437" text-anchor="middle" class="tiny">Smart Turn &lt; 0.25</text>
 
   <line x1="46" y1="458" x2="874" y2="458" stroke="var(--border)" stroke-width="1"/>
   <text x="46" y="480" class="small">• Quiet commit waits if the transcript ends on a conjunction, article, preposition, auxiliary, or filler ("and", "the", "um"…).</text>
-  <text x="46" y="499" class="small">• Continuous speech commits at 20 s; silent taps discard at 6 s; hard capture cap is 60 s. Tap <tspan font-weight="700">Send</tspan> to commit instantly.</text>
+  <text x="46" y="499" class="small">• Continuous speech commits at 20 s; silent taps discard at 6 s; hard capture cap is 60 s. Tap <tspan class="c-ink">Send</tspan> to commit instantly.</text>
   <text x="46" y="518" class="small">• A stalled primary model is interrupted after 8 s and retried once on the fallback model.</text>
 </svg>

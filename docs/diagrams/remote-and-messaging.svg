@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 600" width="920" height="600" role="img" aria-labelledby="msg-title msg-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 606" width="920" height="606" role="img" aria-labelledby="msg-title msg-desc">
   <title id="msg-title">Pairing, messaging, and remote links</title>
   <desc id="msg-desc">A household member pairs with the single Delta Chat bot (Lark) by scanning the QR link from lark pair or the /remote System tab. Messages travel through a Chatmail relay to larkd; incoming voice notes are decoded with ffmpeg and transcribed locally with pure-Blood Parakeet STT, and replies stay text-only. Sending /remote mints a scoped per-contact token behind OpenTunnel HTTPS serving the pure-Blood Braun/TE mobile control UI and SSE stream; /remote off or revoke tears down the tunnel and invalidates all tokens.</desc>
   <style>
@@ -42,13 +42,14 @@
     .body { font-size: 11.5px; font-weight: 600; }
     .small { font-size: 10.5px; fill: var(--muted); }
     .tiny { font-size: 9.8px; fill: var(--muted); }
+    .b { font-weight: 700; fill: var(--ink); }
     .box { stroke-width: 1.5; rx: 10; }
     .device { fill: var(--device-bg); stroke: var(--device-line); }
     .core { fill: var(--core-bg); stroke: var(--core-line); }
     .ext { fill: var(--ext-bg); stroke: var(--ext-line); }
     .panel { fill: var(--surface); stroke: var(--border); stroke-width: 1.2; rx: 12; }
-    .arrow { stroke: var(--line); stroke-width: 1.5; fill: none; }
-    .accent { stroke: var(--ext-line); stroke-width: 1.5; fill: none; }
+    .arrow { stroke: var(--line); stroke-width: 1.6; fill: none; }
+    .accent { stroke: var(--ext-line); stroke-width: 1.6; fill: none; }
     .arrowhead { fill: var(--line); }
     .arrowhead-e { fill: var(--ext-line); }
   </style>
@@ -61,7 +62,7 @@
     </marker>
   </defs>
 
-  <rect x="0" y="0" width="920" height="600" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
+  <rect x="0" y="0" width="920" height="606" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
   <text x="32" y="34" class="eyebrow mono">MESSAGING &amp; PHONE REMOTE</text>
   <text x="32" y="56" class="title">Pairing, text-only Delta Chat, and scoped /remote links</text>
 
@@ -87,7 +88,7 @@
   <text x="622" y="173" class="small">Pure-Blood IMAP/SMTP/OpenPGP client.</text>
 
   <!-- SECTION 2: MESSAGING -->
-  <rect x="32" y="214" width="856" height="184" class="panel"/>
+  <rect x="32" y="214" width="856" height="190" class="panel"/>
   <text x="50" y="238" class="label">2 · Text-only household messaging</text>
 
   <rect x="50" y="254" width="168" height="48" class="box ext"/>
@@ -110,39 +111,42 @@
   <path d="M424 278 L458 278" class="arrow" marker-end="url(#a)"/>
   <path d="M638 278 L672 278" class="arrow" marker-end="url(#a)"/>
 
-  <text x="50" y="328" class="small">In: text queries the shared household assistant or speaks aloud via <tspan class="mono">/say</tspan>. Voice notes transcribe locally via Parakeet, then discard.</text>
-  <path d="M638 352 L222 352" class="arrow" marker-end="url(#a)"/>
-  <text x="430" y="374" text-anchor="middle" class="small">Out: replies are always plain text — Lark never sends audio attachments.</text>
+  <!-- Clean return path from larkd back to Contact phone -->
+  <path d="M550 302 L550 338 L134 338 L134 306" class="arrow" marker-end="url(#a)"/>
+  <rect x="224" y="326" width="236" height="22" rx="11" fill="var(--surface)" stroke="var(--border)" stroke-width="1"/>
+  <text x="342" y="341" text-anchor="middle" class="tiny">text-only reply (zero audio attachments)</text>
+
+  <text x="50" y="378" class="small">In: text queries the shared household assistant or speaks aloud via <tspan class="mono">/say</tspan>. Voice notes transcribe locally via Parakeet, then discard.</text>
 
   <!-- SECTION 3: REMOTE -->
-  <rect x="32" y="414" width="856" height="164" class="panel"/>
-  <text x="50" y="438" class="label">3 · Scoped /remote phone control link</text>
+  <rect x="32" y="420" width="856" height="164" class="panel"/>
+  <text x="50" y="444" class="label">3 · Scoped /remote phone control link</text>
 
-  <rect x="50" y="454" width="160" height="50" class="box ext"/>
-  <text x="130" y="475" text-anchor="middle" class="body">Contact phone</text>
-  <text x="130" y="491" text-anchor="middle" class="tiny">/remote link</text>
+  <rect x="50" y="460" width="160" height="50" class="box ext"/>
+  <text x="130" y="481" text-anchor="middle" class="body">Contact phone</text>
+  <text x="130" y="497" text-anchor="middle" class="tiny">/remote link</text>
 
-  <path d="M214 479 L266 479" class="accent" marker-end="url(#ae)"/>
-  <text x="240" y="470" text-anchor="middle" class="tiny">HTTPS</text>
+  <path d="M214 485 L266 485" class="accent" marker-end="url(#ae)"/>
+  <text x="240" y="476" text-anchor="middle" class="tiny">HTTPS</text>
 
-  <rect x="272" y="454" width="164" height="50" class="box ext"/>
-  <text x="354" y="475" text-anchor="middle" class="body">OpenTunnel</text>
-  <text x="354" y="491" text-anchor="middle" class="tiny">ephemeral subdomain</text>
+  <rect x="272" y="460" width="164" height="50" class="box ext"/>
+  <text x="354" y="481" text-anchor="middle" class="body">OpenTunnel</text>
+  <text x="354" y="497" text-anchor="middle" class="tiny">ephemeral subdomain</text>
 
-  <path d="M440 479 L492 479" class="accent" marker-end="url(#ae)"/>
-  <text x="466" y="470" text-anchor="middle" class="tiny">route</text>
+  <path d="M440 485 L492 485" class="accent" marker-end="url(#ae)"/>
+  <text x="466" y="476" text-anchor="middle" class="tiny">route</text>
 
-  <rect x="498" y="454" width="176" height="50" class="box core"/>
-  <text x="586" y="475" text-anchor="middle" class="body">Scoped token</text>
-  <text x="586" y="491" text-anchor="middle" class="tiny">SHA-256 · CSRF guard</text>
+  <rect x="498" y="460" width="176" height="50" class="box core"/>
+  <text x="586" y="481" text-anchor="middle" class="body">Scoped token</text>
+  <text x="586" y="497" text-anchor="middle" class="tiny">SHA-256 · CSRF guard</text>
 
-  <path d="M678 479 L728 479" class="accent" marker-end="url(#ae)"/>
-  <text x="703" y="470" text-anchor="middle" class="tiny">SSE</text>
+  <path d="M678 485 L728 485" class="accent" marker-end="url(#ae)"/>
+  <text x="703" y="476" text-anchor="middle" class="tiny">SSE</text>
 
-  <rect x="734" y="454" width="136" height="50" class="box device"/>
-  <text x="802" y="475" text-anchor="middle" class="body">Stations</text>
-  <text x="802" y="491" text-anchor="middle" class="tiny">live controls</text>
+  <rect x="734" y="460" width="136" height="50" class="box device"/>
+  <text x="802" y="481" text-anchor="middle" class="body">Stations</text>
+  <text x="802" y="497" text-anchor="middle" class="tiny">live controls</text>
 
-  <text x="50" y="530" class="small">Four tabs over <tspan class="mono">/remote/api/…</tspan> + SSE: <tspan font-weight="600">Stations</tspan> (intercom, volume, timers), <tspan font-weight="600">Notes</tspan>, <tspan font-weight="600">Log</tspan>, and <tspan font-weight="600">System</tspan> (voice, weather, pairing QR, models).</text>
-  <text x="50" y="550" class="small">Each <tspan class="mono">/remote</tspan> rotates the token; <tspan class="mono">/remote off</tspan> or revoke stops the tunnel and invalidates every token.</text>
+  <text x="50" y="536" class="small">Four tabs over <tspan class="mono">/remote/api/…</tspan> + SSE: <tspan class="b">Stations</tspan> (intercom, volume, timers), <tspan class="b">Notes</tspan>, <tspan class="b">Log</tspan>, and <tspan class="b">System</tspan> (voice, weather, pairing QR, models).</text>
+  <text x="50" y="556" class="small">Each <tspan class="mono">/remote</tspan> rotates the token; <tspan class="mono">/remote off</tspan> or revoke stops the tunnel and invalidates every token.</text>
 </svg>

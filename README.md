@@ -6,7 +6,7 @@ station, runs speech recognition and synthesis 100% locally in-process, and
 talks to round 360 × 360 **ESP-VoCat v1.2** touchscreens over a single LAN TCP
 connection.
 
-![Lark instrument faces](docs/diagrams/hero.svg)
+![Lark round voice and screen instruments](docs/diagrams/lark-hero.jpg)
 
 ## Why Lark
 

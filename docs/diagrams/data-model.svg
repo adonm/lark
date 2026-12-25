@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 550" width="920" height="550" role="img" aria-labelledby="data-title data-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 554" width="920" height="554" role="img" aria-labelledby="data-title data-desc">
   <title id="data-title">Lark SQLite WAL v2 data model</title>
   <desc id="data-desc">Stations anchor hardware terminals in the household SQLite WAL v2 database (pkg/bsqlite at ~/.local/share/lark/lark.db). A single shared household conversation session, canonical messages, optimistic-versioned memory notes, timers, terminal volume preferences, and household meta settings serve every room.</desc>
   <style>
@@ -47,7 +47,7 @@
     .device { fill: var(--device-bg); stroke: var(--device-line); }
     .core { fill: var(--core-bg); stroke: var(--core-line); }
     .tool { fill: var(--tool-bg); stroke: var(--tool-line); }
-    .arrow { stroke: var(--line); stroke-width: 1.4; fill: none; }
+    .arrow { stroke: var(--line); stroke-width: 1.5; fill: none; }
     .arrowhead { fill: var(--line); }
   </style>
   <defs>
@@ -56,7 +56,7 @@
     </marker>
   </defs>
 
-  <rect x="0" y="0" width="920" height="550" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
+  <rect x="0" y="0" width="920" height="554" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
   <text x="32" y="34" class="eyebrow mono">PERSISTENCE · PKG/BSQLITE WAL V2</text>
   <text x="32" y="56" class="title">Lark household data model</text>
   <text x="888" y="54" text-anchor="end" class="small mono">~/.local/share/lark/lark.db (0700 / 0600)</text>
@@ -70,62 +70,65 @@
   <text x="318" y="155" class="field mono">voice (override) · auto_listen</text>
   <text x="318" y="172" class="field mono">updated_at</text>
 
+  <!-- CLEAN ORTHOGONAL BUS CONNECTORS -->
+  <path d="M460 192 L460 222" class="arrow"/>
+  <path d="M130 222 L790 222" class="arrow"/>
+  <path d="M130 222 L130 254" class="arrow" marker-end="url(#a)"/>
+  <path d="M570 222 L570 254" class="arrow" marker-end="url(#a)"/>
+  <path d="M790 222 L790 254" class="arrow" marker-end="url(#a)"/>
+
+  <text x="142" y="244" class="tiny mono">1:N</text>
+  <text x="350" y="244" text-anchor="middle" class="tiny">shared household brain</text>
+  <text x="582" y="244" class="tiny mono">1:N</text>
+  <text x="802" y="244" class="tiny mono">1:N</text>
+
   <!-- MIDDLE ROW -->
-  <rect x="32" y="256" width="196" height="110" class="box device"/>
-  <text x="48" y="278" class="label mono">terminals</text>
-  <text x="48" y="297" class="pk mono">id PK</text>
-  <text x="48" y="313" class="field mono">kind · station_id FK</text>
-  <text x="48" y="329" class="field mono">ip · port</text>
-  <text x="48" y="345" class="field mono">last_seen</text>
+  <rect x="32" y="258" width="196" height="110" class="box device"/>
+  <text x="48" y="280" class="label mono">terminals</text>
+  <text x="48" y="299" class="pk mono">id PK</text>
+  <text x="48" y="315" class="field mono">kind · station_id FK</text>
+  <text x="48" y="331" class="field mono">ip · port</text>
+  <text x="48" y="347" class="field mono">last_seen</text>
 
-  <rect x="252" y="256" width="196" height="110" class="box core"/>
-  <text x="268" y="278" class="label mono">sessions</text>
-  <text x="268" y="297" class="pk mono">scope_id PK ("household")</text>
-  <text x="268" y="313" class="field mono">session_id</text>
-  <text x="268" y="329" class="field mono">contract_hash</text>
-  <text x="268" y="345" class="field mono">context_after_ms</text>
+  <rect x="252" y="258" width="196" height="110" class="box core"/>
+  <text x="268" y="280" class="label mono">sessions</text>
+  <text x="268" y="299" class="pk mono">scope_id PK ("household")</text>
+  <text x="268" y="315" class="field mono">session_id</text>
+  <text x="268" y="331" class="field mono">contract_hash</text>
+  <text x="268" y="347" class="field mono">context_after_ms</text>
 
-  <rect x="472" y="256" width="196" height="110" class="box core"/>
-  <text x="488" y="278" class="label mono">messages</text>
-  <text x="488" y="297" class="pk mono">id PK</text>
-  <text x="488" y="313" class="field mono">station_id · role · sender</text>
-  <text x="488" y="329" class="field mono">text · source · channel</text>
-  <text x="488" y="345" class="field mono">peer · card_title · ts_ms</text>
+  <rect x="472" y="258" width="196" height="110" class="box core"/>
+  <text x="488" y="280" class="label mono">messages</text>
+  <text x="488" y="299" class="pk mono">id PK</text>
+  <text x="488" y="315" class="field mono">station_id · role · sender</text>
+  <text x="488" y="331" class="field mono">text · source · channel</text>
+  <text x="488" y="347" class="field mono">peer · card_title · ts_ms</text>
 
-  <rect x="692" y="256" width="196" height="110" class="box core"/>
-  <text x="708" y="278" class="label mono">timers</text>
-  <text x="708" y="297" class="pk mono">id PK</text>
-  <text x="708" y="313" class="field mono">station_id · recur</text>
-  <text x="708" y="329" class="field mono">label · say · chime</text>
-  <text x="708" y="345" class="field mono">wake_agent · fire_at</text>
+  <rect x="692" y="258" width="196" height="110" class="box core"/>
+  <text x="708" y="280" class="label mono">timers</text>
+  <text x="708" y="299" class="pk mono">id PK</text>
+  <text x="708" y="315" class="field mono">station_id · recur</text>
+  <text x="708" y="331" class="field mono">label · say · chime</text>
+  <text x="708" y="347" class="field mono">wake_agent · fire_at</text>
+
+  <path d="M130 368 L130 416" class="arrow" marker-end="url(#a)"/>
+  <text x="142" y="398" class="tiny mono">1:1</text>
 
   <!-- BOTTOM ROW -->
-  <rect x="32" y="418" width="196" height="74" class="box device"/>
-  <text x="48" y="440" class="label mono">terminal_prefs</text>
-  <text x="48" y="459" class="pk mono">terminal_id PK</text>
-  <text x="48" y="475" class="field mono">volume</text>
+  <rect x="32" y="420" width="196" height="74" class="box device"/>
+  <text x="48" y="442" class="label mono">terminal_prefs</text>
+  <text x="48" y="461" class="pk mono">terminal_id PK</text>
+  <text x="48" y="477" class="field mono">volume</text>
 
-  <rect x="252" y="418" width="308" height="74" class="box tool"/>
-  <text x="268" y="440" class="label mono">memory</text>
-  <text x="268" y="459" class="pk mono">scope + key PK</text>
-  <text x="268" y="475" class="field mono">value_json · version · updated_by</text>
+  <rect x="252" y="420" width="308" height="74" class="box tool"/>
+  <text x="268" y="442" class="label mono">memory</text>
+  <text x="268" y="461" class="pk mono">scope + key PK</text>
+  <text x="268" y="477" class="field mono">value_json · version · updated_by</text>
 
-  <rect x="580" y="418" width="308" height="74" class="box tool"/>
-  <text x="596" y="440" class="label mono">meta</text>
-  <text x="596" y="459" class="pk mono">key PK</text>
-  <text x="596" y="475" class="field mono">voice, weather, dc bot, models, /remote</text>
+  <rect x="580" y="420" width="308" height="74" class="box tool"/>
+  <text x="596" y="442" class="label mono">meta</text>
+  <text x="596" y="461" class="pk mono">key PK</text>
+  <text x="596" y="477" class="field mono">voice, weather, dc bot, models, /remote</text>
 
-  <!-- CONNECTORS -->
-  <path d="M360 192 L130 252" class="arrow" marker-end="url(#a)"/>
-  <path d="M490 192 L570 252" class="arrow" marker-end="url(#a)"/>
-  <path d="M560 192 L790 252" class="arrow" marker-end="url(#a)"/>
-  <path d="M130 366 L130 414" class="arrow" marker-end="url(#a)"/>
-
-  <text x="130" y="242" text-anchor="middle" class="tiny mono">1:N</text>
-  <text x="350" y="242" text-anchor="middle" class="tiny">shared brain</text>
-  <text x="570" y="242" text-anchor="middle" class="tiny mono">1:N</text>
-  <text x="790" y="242" text-anchor="middle" class="tiny mono">1:N</text>
-  <text x="142" y="396" class="tiny mono">1:1</text>
-
-  <text x="32" y="524" class="small">Periodic &amp; shutdown WAL checkpointing runs in <tspan class="mono">larkd</tspan>. <tspan class="mono">memory</tspan> uses optimistic version locking (<tspan class="mono">shared</tspan> or <tspan class="mono">station:&lt;id&gt;</tspan>).</text>
+  <text x="32" y="528" class="small">Periodic &amp; shutdown WAL checkpointing runs in <tspan class="mono">larkd</tspan>. <tspan class="mono">memory</tspan> uses optimistic version locking (<tspan class="mono">shared</tspan> or <tspan class="mono">station:&lt;id&gt;</tspan>).</text>
 </svg>

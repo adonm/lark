@@ -10,7 +10,7 @@ single-process native Blood runtime and system invariants.
 | [protocol.md](protocol.md) | Terminal wire protocol v2 specification (23 messages: `lark_proto` ↔ `firmware/main/proto.h`). |
 | [endpointing.md](endpointing.md) | Host endpoint policy, Silero VAD + Smart Turn gating, tap-to-talk, and timeouts. |
 | [testing.md](testing.md) | `lark check` gate phases, `--fast`, benchmarks, and Blood test suites. |
-| [diagrams/](diagrams/) | Hand-authored Braun/TE SVG diagrams (`hero`, `system`, `voice-turn`, `wire`, `data-model`, `remote-and-messaging`). |
+| [diagrams/](diagrams/) | Studio README hero (`lark-hero.jpg`) and 5 light/dark Braun/TE architecture SVGs (`system`, `voice-turn`, `wire`, `data-model`, `remote-and-messaging`). |
 | [../hardware/lark-puck/README.md](../hardware/lark-puck/README.md) | Experimental custom-hardware R&D track (zero-custom-PCB OpenSCAD Braun enclosure + off-the-shelf `ESP32-C5` Wi-Fi 6 / ReSpeaker Lite wiring). |
 
 Keep each fact in one place and link to it. Every SVG uses the shared light/dark

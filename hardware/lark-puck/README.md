@@ -7,11 +7,18 @@ mics, frosted 3000K halo ring, and tactile controls — built entirely from
 **off-the-shelf dev boards and point-to-point jumper wiring**, while upgrading
 RF to **dual-band 2.4/5 GHz Wi-Fi 6 with an external adhesive FPC antenna**.
 
-![Industrial Design Concept — Twin-Circle Braun Monolith](renders/concepts/concept_1_braun_monolith.jpg)
+![Lark Puck Rev H — Twin-Circle Braun Wi-Fi 6 Monolith](renders/puck_hero.jpg)
+
+![Lark Puck Rev H — Zero-Custom-PCB Exploded Assembly](renders/puck_exploded.jpg)
+
+![Zero-Custom-PCB Wiring Diagram](renders/wiring.svg)
+
+<details>
+<summary>OpenSCAD CAD orthographic &amp; internal clearance drawing</summary>
 
 ![Acoustic Enclosure & Cutaway](renders/enclosure_views.png)
 
-![Zero-Custom-PCB Wiring Diagram](renders/wiring.svg)
+</details>
 
 ## Why Rev H drops the custom PCB
 
@@ -31,7 +38,7 @@ RF to **dual-band 2.4/5 GHz Wi-Fi 6 with an external adhesive FPC antenna**.
 | Part | Model | Notes | Est. Price (AUD) |
 | --- | --- | --- | ---: |
 | **MCU + Wi-Fi 6** | **Waveshare `ESP32-C5-WIFI6-KIT-N32R8-UM`** (`SKU 34456`, pre-soldered headers, `61.4 × 25.4 mm`) | 240 MHz RISC-V, **2.4 + 5 GHz Wi-Fi 6**, 32 MB flash, 8 MB PSRAM, IPEX-1 connector | ~A$24 |
-| **External Antenna** | **2.4 / 5 GHz Dual-Band Adhesive FPC Antenna (IPEX-1 / u.FL)** | Included with `-U`/`-UM` kit or ~A$5; adheres to upper-left inner rear plate | ~A$5 |
+| **External Antenna** | **2.4 / 5 GHz Dual-Band Adhesive FPC Antenna (IPEX-1 / u.FL)** — e.g. **Molex `146153`** or **Taoglas `FXP830`** (~3–5 dBi @ 5 GHz; avoid 2.4 GHz-only FPCs) | Adheres flat to upper-left inner rear PA12 plate; keeps full 5 GHz Wi-Fi 6 + BLE | ~A$8 |
 | **Far-Field Mic + 5W Amp** | **Seeed ReSpeaker Lite (I2S / No-XIAO)** (`86 × 35 mm`) | Flash official 48 kHz I2S firmware; XMOS `XU316` AEC + onboard 5W JST speaker amp | ~A$43 |
 | **Round Touch Display** | **Waveshare 1.28" Round Capacitive Touch LCD (`SKU 24155`)** | `GC9A01` 240×240 IPS + `CST816S` touch (includes 13-pin GH1.25 → DuPont harness) | ~A$24 |
 | **Speaker Driver** | **Dayton Audio `ND65-4`** (`2.5"` Al cone, 4 Ω, 15W RMS) | Fits sealed `~0.39 L` effective right chamber (`Q_tc ≈ 0.94` w/ 4 g polyfil) | ~A$28 |

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 580" width="920" height="580" role="img" aria-labelledby="puck-wire-title puck-wire-desc">
   <title id="puck-wire-title">Lark Puck Rev H zero-custom-PCB wiring diagram</title>
-  <desc id="puck-wire-desc">Point-to-point wiring between off-the-shelf modules inside the Lark Puck Rev H Braun enclosure: Waveshare ESP32-C5-WIFI6-KIT-N32R8-U with external dual-band 2.4 and 5 GHz IPEX FPC antenna connects via jumper wires to Seeed ReSpeaker Lite (I2S plus I2C plus 5W JST output driving a Dayton ND65-4 speaker), Waveshare 1.28 inch round capacitive touch LCD (SPI plus shared I2C), 50 mm 12-LED SK6812RGBW halo ring, Alps EC11E rotary volume and PTT dial, and SS-12D00G3 physical mute slide switch, all powered from one 5V 3A USB-C adapter.</desc>
+  <desc id="puck-wire-desc">Point-to-point wiring between off-the-shelf modules inside the Lark Puck Rev H Braun enclosure: Waveshare ESP32-C5-WIFI6-KIT-N32R8-UM with external dual-band 2.4 and 5 GHz IPEX FPC antenna connects via jumper wires to Seeed ReSpeaker Lite (I2S plus I2C plus 5W JST output driving a Dayton ND65-4 speaker), Waveshare 1.28 inch round capacitive touch LCD (SPI plus shared I2C), 50 mm 12-LED SK6812RGBW halo ring, Alps EC11E rotary volume and PTT dial, and SS-12D00G3 physical mute slide switch, all powered from one 5V 3A USB-C adapter.</desc>
   <style>
     svg {
       --bg: #fafaf8;
@@ -46,6 +46,7 @@
     .body { font-size: 11px; font-weight: 600; }
     .small { font-size: 10px; fill: var(--muted); }
     .tiny { font-size: 9.2px; fill: var(--muted); }
+    .pin { font-size: 9.5px; fill: var(--ink); }
     .box { stroke-width: 1.5; rx: 12; }
     .mcu { fill: var(--mcu-bg); stroke: var(--mcu-line); }
     .audio { fill: var(--audio-bg); stroke: var(--audio-line); }
@@ -59,6 +60,7 @@
     .ah { fill: var(--line); }
     .aho { fill: var(--orange); }
     .ahb { fill: var(--audio-line); }
+    .ahp { fill: var(--pwr-line); }
   </style>
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
@@ -69,6 +71,9 @@
     </marker>
     <marker id="ab" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" class="ahb"/>
+    </marker>
+    <marker id="ap" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="ahp"/>
     </marker>
   </defs>
 
@@ -81,25 +86,25 @@
   <rect x="28" y="84" width="248" height="118" class="box ui"/>
   <text x="44" y="108" class="label">Waveshare 1.28" Round Touch</text>
   <text x="44" y="125" class="small">GC9A01 IPS + CST816S (SKU 24155)</text>
-  <text x="44" y="146" class="tiny mono">SPI: CLK=10 · MOSI=7 · CS=25</text>
-  <text x="44" y="162" class="tiny mono">     DC=4 · BL=5 · RST=EN</text>
-  <text x="44" y="178" class="tiny mono">I2C: SDA=0 · SCL=1 (0x15) · 3V3</text>
+  <text x="44" y="146" class="pin mono">SPI: CLK=10 · MOSI=7 · CS=25</text>
+  <text x="44" y="162" class="pin mono">CTRL: DC=4 · BL=5 · RST=EN</text>
+  <text x="44" y="178" class="pin mono">I2C: SDA=0 · SCL=1 (0x15) · 3V3</text>
 
   <rect x="28" y="218" width="248" height="86" class="box ui"/>
   <text x="44" y="242" class="label">50 mm SK6812RGBW Ring</text>
   <text x="44" y="259" class="small">12× 3000K warm-white halo behind SLA</text>
-  <text x="44" y="280" class="tiny mono">3 wires: 5V · GND · DIN=GPIO27</text>
+  <text x="44" y="280" class="pin mono">3 wires: 5V · GND · DIN=GPIO27</text>
 
   <rect x="28" y="320" width="248" height="106" class="box ui"/>
   <text x="44" y="344" class="label">Alps EC11E Volume / PTT Dial</text>
   <text x="44" y="361" class="small">Top-right airtight pocket (pull-up)</text>
-  <text x="44" y="382" class="tiny mono">A=GPIO2 · B=GPIO3 · SW=GPIO28</text>
-  <text x="44" y="398" class="tiny mono">COM + SW_GND → GND (4 wires)</text>
+  <text x="44" y="382" class="pin mono">A=GPIO2 · B=GPIO3 · SW=GPIO28</text>
+  <text x="44" y="398" class="pin mono">COM + SW_GND → GND (4 wires)</text>
 
   <rect x="28" y="442" width="248" height="86" class="box ui"/>
   <text x="44" y="466" class="label">SS-12D00G3 Mute Slider</text>
   <text x="44" y="483" class="small">Left-wall panel mount + Orange cap</text>
-  <text x="44" y="504" class="tiny mono">COM=GPIO6 · NO=3V3 · NC=GND</text>
+  <text x="44" y="504" class="pin mono">COM=GPIO6 · NO=3V3 · NC=GND</text>
 
   <!-- CENTER: WAVESHARE ESP32-C5-WIFI6-KIT -->
   <rect x="330" y="142" width="260" height="260" class="box mcu"/>
@@ -128,17 +133,22 @@
   <rect x="644" y="84" width="248" height="100" class="box mcu"/>
   <text x="660" y="108" class="label">External Dual-Band Antenna</text>
   <text x="660" y="126" class="small">2.4 + 5 GHz adhesive FPC (IPEX-1)</text>
-  <text x="660" y="146" class="tiny">Stuck flat to inside rear PA12 plate</text>
-  <text x="660" y="162" class="tiny">Clear of speaker magnet &amp; LCD</text>
+  <text x="660" y="146" class="tiny">Molex 146153 / Taoglas FXP830</text>
+  <text x="660" y="162" class="tiny">Stuck flat to inside rear PA12 plate</text>
 
   <rect x="644" y="204" width="248" height="162" class="box audio"/>
   <text x="660" y="228" class="label">Seeed ReSpeaker Lite</text>
   <text x="660" y="245" class="small">I2S / No-XIAO · XMOS XU316 AEC</text>
-  <text x="660" y="266" class="tiny mono">I2S BCLK=GPIO8  → D9</text>
-  <text x="660" y="282" class="tiny mono">I2S WS  =GPIO9  → D8</text>
-  <text x="660" y="298" class="tiny mono">I2S MIC =GPIO23 ← D7</text>
-  <text x="660" y="314" class="tiny mono">I2S SPK =GPIO24 → D6</text>
-  <text x="660" y="330" class="tiny mono">I2C 0x42/0x18   ↔ D4/D5 (0/1)</text>
+  <text x="660" y="266" class="pin mono">BCLK=GPIO8</text>
+  <text x="772" y="266" class="pin mono">→ D9</text>
+  <text x="660" y="282" class="pin mono">WS=GPIO9</text>
+  <text x="772" y="282" class="pin mono">→ D8</text>
+  <text x="660" y="298" class="pin mono">MIC=GPIO23</text>
+  <text x="772" y="298" class="pin mono">← D7</text>
+  <text x="660" y="314" class="pin mono">SPK=GPIO24</text>
+  <text x="772" y="314" class="pin mono">→ D6</text>
+  <text x="660" y="330" class="pin mono">I2C 0x42/0x18</text>
+  <text x="772" y="330" class="pin mono">↔ D4/D5 (0/1)</text>
   <text x="660" y="346" class="tiny mono">Power: 5V + GND (8 wires total)</text>
 
   <rect x="644" y="398" width="248" height="130" class="box audio"/>
@@ -154,9 +164,9 @@
   <path d="M276 372 L304 372 L304 328 L326 328" class="wire" marker-end="url(#a)"/>
   <path d="M276 484 L312 484 L312 374 L326 374" class="wire" marker-end="url(#a)"/>
 
-  <path d="M460 442 L460 406" class="wire-p" marker-end="url(#a)"/>
+  <path d="M460 442 L460 406" class="wire-p" marker-end="url(#ap)"/>
   <path d="M590 218 L618 218 L618 134 L640 134" class="wire" marker-end="url(#a)"/>
-  <path d="M590 286 L640 286" class="wire-b" marker-start="url(#ab)" marker-end="url(#ab)"/>
+  <path d="M594 286 L640 286" class="wire-b" marker-start="url(#ab)" marker-end="url(#ab)"/>
   <path d="M768 366 L768 394" class="wire-b" marker-end="url(#ab)"/>
   <text x="778" y="384" class="tiny mono">5W JST</text>
 
