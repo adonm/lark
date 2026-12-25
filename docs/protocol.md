@@ -6,6 +6,8 @@ and `firmware/main/proto.h` (ESP32-S3 firmware), verified byte-for-byte against
 
 All traffic flows over one TCP connection on port `:8766` (default). The protocol defines 23 message types (10 terminal → host, 13 host → terminal).
 
+![Terminal wire protocol v2](diagrams/wire.svg)
+
 ## Envelope
 
 Every message is an 8-byte little-endian envelope followed by the payload:

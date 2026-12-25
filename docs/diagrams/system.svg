@@ -1,64 +1,64 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 650" width="880" height="650" role="img" aria-labelledby="system-title system-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 620" width="920" height="620" role="img" aria-labelledby="system-title system-desc">
   <title id="system-title">Lark system map</title>
-  <desc id="system-desc">ESP-VoCat v1.2 room stations connect over a single TCP port 8766 (wire protocol v2) to the unified native Blood host service lark.service (larkd). The host runs local pure-Blood CPU Silero VAD v6.3 and Smart Turn v3.2 via pkg/proto and pkg/blas, embedded local Hex Parakeet STT, local Gradium Phonon TTS, headless pkg/ui Braun/TE instrument screens with bundled Departure Mono WOFF2 (blood-woff and fibrin), blood-qr, and pkg/lz4 RGB565 rendering, pkg/http BoundServer port 8765 with lock-free pkg/ratelimit and pure-Blood HtmlBuf /remote UI, pkg/bsqlite WAL v2, 3-way zero-LLM intercom, shared timers, fast online lookup (lark_web: Google Search grounding, Wikipedia REST, SSRF-safe fetch with pkg/cache), keyless Open-Meteo weather, a single household Delta Chat bot, and direct pkg/http + pkg/tls LLM streaming. External HTTPS calls reach LLM providers, Wikipedia, Open-Meteo, a Chatmail relay, and OpenTunnel.</desc>
+  <desc id="system-desc">ESP-VoCat v1.2 room stations running firmware v0.36.0 with shared Xtensa LX7 lark_ui connect over a single TCP port 8766 (wire protocol v2, 23 message types) to the unified zero-FFI native Blood daemon larkd (lark.service). Inside larkd, lark_onnx runs Silero VAD v6.3, Smart Turn v3.2, Parakeet Unified EN 0.6B INT8 STT, and Gradium Phonon 31M EN TTS in-process via blood-onnx; lark_server and lark_db own the TCP edge, shared lark_ui hit-testing, HTTP port 8765 with rate limiting and /remote UI, SQLite WAL v2, zero-LLM 3-way intercom, timers, keyless Open-Meteo weather, direct TLS LLM streaming and lark_web search, and a single household Delta Chat bot. External HTTPS reaches LLM providers, Exa/Wikipedia, Open-Meteo, Chatmail, and OpenTunnel.</desc>
   <style>
     svg {
-      --ink: #1f2328;
-      --muted: #5b6571;
-      --line: #7f8a97;
-      --bg: #ffffff;
-      --card: #ffffff;
-      --device: #fbe7d6;
-      --device-line: #b5663a;
-      --edge: #e4eef9;
-      --edge-line: #356da6;
-      --brain: #e1f1e8;
-      --brain-line: #357a5e;
-      --ext: #eee7f8;
-      --ext-line: #7355a3;
-      --tool: #f2f4f7;
-      --tool-line: #69737f;
+      --bg: #fafaf8;
+      --surface: #ffffff;
+      --border: #d8dde4;
+      --ink: #14161a;
+      --muted: #5b6472;
+      --line: #7a8594;
+      --orange: #e84e14;
+      --device-bg: #fff3ec;
+      --device-line: #d96b38;
+      --speech-bg: #eef5fc;
+      --speech-line: #2f6db0;
+      --core-bg: #ecf7f2;
+      --core-line: #217a5e;
+      --ext-bg: #f3effb;
+      --ext-line: #6d52a8;
+      --cli-bg: #f3f5f8;
+      --cli-line: #8a94a3;
     }
     @media (prefers-color-scheme: dark) {
       svg {
-        --ink: #e6edf3;
-        --muted: #a7b1bd;
-        --line: #94a0ae;
-        --bg: #0d1117;
-        --card: #161b22;
-        --device: #3a2a20;
-        --device-line: #d08a5c;
-        --edge: #1d2b3b;
-        --edge-line: #78a9d8;
-        --brain: #1c3229;
-        --brain-line: #6fb99a;
-        --ext: #2e2539;
-        --ext-line: #b59adb;
-        --tool: #21262d;
-        --tool-line: #8b96a5;
+        --bg: #0c0e12;
+        --surface: #14171e;
+        --border: #2a303d;
+        --ink: #f0f3f7;
+        --muted: #98a2b2;
+        --line: #8c97a8;
+        --orange: #ff6a2f;
+        --device-bg: #2d1c14;
+        --device-line: #e08252;
+        --speech-bg: #152333;
+        --speech-line: #66a3e0;
+        --core-bg: #132822;
+        --core-line: #4ec49e;
+        --ext-bg: #221b30;
+        --ext-line: #a98ee0;
+        --cli-bg: #181c24;
+        --cli-line: #5a6475;
       }
     }
-    text {
-      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-      fill: var(--ink);
-    }
-    .mono {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    }
-    .title { font-size: 20px; font-weight: 650; }
-    .sub { font-size: 12.5px; fill: var(--muted); }
-    .tier { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; fill: var(--muted); }
-    .label { font-size: 13.5px; font-weight: 650; }
-    .body { font-size: 12px; }
-    .small { font-size: 11px; fill: var(--muted); }
-    .tiny { font-size: 10.5px; fill: var(--muted); }
-    .box { stroke-width: 1.6; rx: 12; }
-    .device { fill: var(--device); stroke: var(--device-line); }
-    .edge { fill: var(--edge); stroke: var(--edge-line); }
-    .brain { fill: var(--brain); stroke: var(--brain-line); }
-    .ext { fill: var(--ext); stroke: var(--ext-line); }
-    .tool { fill: var(--tool); stroke: var(--tool-line); }
-    .chip { fill: var(--card); stroke: var(--line); stroke-width: 1; rx: 7; }
+    text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .eyebrow { font-size: 10px; font-weight: 700; letter-spacing: 0.12em; fill: var(--orange); }
+    .title { font-size: 19px; font-weight: 700; }
+    .sub { font-size: 12px; fill: var(--muted); }
+    .sec { font-size: 10px; font-weight: 700; letter-spacing: 0.1em; fill: var(--muted); }
+    .label { font-size: 13px; font-weight: 650; }
+    .body { font-size: 11.5px; font-weight: 600; }
+    .small { font-size: 10.5px; fill: var(--muted); }
+    .tiny { font-size: 9.8px; fill: var(--muted); }
+    .box { stroke-width: 1.5; rx: 12; }
+    .chip { fill: var(--surface); stroke: var(--border); stroke-width: 1.1; rx: 8; }
+    .device { fill: var(--device-bg); stroke: var(--device-line); }
+    .speech { fill: var(--speech-bg); stroke: var(--speech-line); }
+    .core { fill: var(--core-bg); stroke: var(--core-line); }
+    .ext { fill: var(--ext-bg); stroke: var(--ext-line); }
+    .cli { fill: var(--cli-bg); stroke: var(--cli-line); }
     .arrow { stroke: var(--line); stroke-width: 1.5; fill: none; }
     .arrowhead { fill: var(--line); }
   </style>
@@ -68,75 +68,105 @@
     </marker>
   </defs>
 
-  <rect x="0" y="0" width="880" height="650" fill="var(--bg)"/>
-  <text x="32" y="38" class="title">Lark system map</text>
-  <text x="32" y="60" class="sub">Unified native Blood household instrument (larkd); TCP-only ESP-VoCat room stations; local speech on-host.</text>
+  <rect x="0" y="0" width="920" height="620" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
 
-  <text x="32" y="96" class="tier">ROOM STATIONS · FIRMWARE v0.29.0</text>
-  <rect x="190" y="108" width="500" height="72" class="box device"/>
-  <text x="440" y="132" text-anchor="middle" class="label">ESP-VoCat v1.2</text>
-  <text x="440" y="152" text-anchor="middle" class="body">360 × 360 round touch (ST77916 / CST816S) · BQ27220 battery · +30 dB mic</text>
-  <text x="440" y="169" text-anchor="middle" class="small mono">vocat-… → station-…</text>
+  <text x="32" y="34" class="eyebrow mono">SYSTEM ARCHITECTURE</text>
+  <text x="32" y="57" class="title">One native Blood host, thin round room stations</text>
+  <text x="888" y="55" text-anchor="end" class="small mono">zero FFI · zero external speech daemons</text>
 
-  <path d="M440 182 L440 228" class="arrow" marker-start="url(#a)" marker-end="url(#a)"/>
-  <text x="454" y="209" class="small">TCP :8766 · wire protocol v2 (frames, PCM, tap, input, sensors, LED)</text>
+  <!-- TOP TIER: ROOM STATIONS -->
+  <text x="32" y="88" class="sec mono">ROOM STATIONS · ESP-IDF 5.5 + XTENSA LX7 BLOOD (v0.36.0)</text>
+  <rect x="32" y="98" width="856" height="68" class="box device"/>
+  <circle cx="58" cy="132" r="16" fill="var(--surface)" stroke="var(--device-line)" stroke-width="1.5"/>
+  <circle cx="58" cy="132" r="9" fill="none" stroke="var(--orange)" stroke-width="1.6"/>
+  <text x="88" y="124" class="label">ESP-VoCat v1.2</text>
+  <text x="88" y="142" class="small">360×360 round touch (ST77916 / CST816S) · BQ27220 battery · ES7210 +30 dB mic · shared <tspan class="mono">lark_ui</tspan> on-device renderer</text>
+  <rect x="742" y="116" width="128" height="32" rx="8" fill="var(--surface)" stroke="var(--device-line)" stroke-width="1"/>
+  <text x="806" y="136" text-anchor="middle" class="tiny mono">vocat-… → station-…</text>
 
-  <rect x="32" y="232" width="816" height="340" class="box brain"/>
-  <text x="48" y="258" class="label">lark.service · Native Blood Host (larkd)</text>
-  <text x="48" y="276" class="small">in-process media edge, local speech engines, Braun/TE pkg/ui renderer, shared household brain, and state</text>
+  <!-- WIRE LINK -->
+  <path d="M460 168 L460 214" class="arrow" marker-start="url(#a)" marker-end="url(#a)"/>
+  <rect x="474" y="179" width="396" height="24" rx="12" fill="var(--surface)" stroke="var(--border)" stroke-width="1"/>
+  <text x="672" y="195" text-anchor="middle" class="tiny mono">TCP :8766 · Wire v2 (23 msgs · UI_STATE ~250 B · 20 ms PCM)</text>
 
-  <rect x="48" y="290" width="784" height="92" class="box edge"/>
-  <text x="64" y="310" class="tiny">IN-PROCESS EDGE (blood/crates/lark_{proto,dsp,pixel,onnx,edge})</text>
-  <rect x="64" y="320" width="144" height="48" class="chip"/>
-  <text x="136" y="340" text-anchor="middle" class="body">TCP :8766 v2</text>
-  <text x="136" y="357" text-anchor="middle" class="tiny">priority · 12 Hz EQ</text>
-  <rect x="218" y="320" width="144" height="48" class="chip"/>
-  <text x="290" y="340" text-anchor="middle" class="body">VAD + Smart Turn</text>
-  <text x="290" y="357" text-anchor="middle" class="tiny">pkg/proto · pkg/blas</text>
-  <rect x="372" y="320" width="144" height="48" class="chip"/>
-  <text x="444" y="340" text-anchor="middle" class="body">Parakeet STT</text>
-  <text x="444" y="357" text-anchor="middle" class="tiny">blood-onnx INT8</text>
-  <rect x="526" y="320" width="144" height="48" class="chip"/>
-  <text x="598" y="340" text-anchor="middle" class="body">Phonon TTS</text>
-  <text x="598" y="357" text-anchor="middle" class="tiny">blood-onnx 24→16k</text>
-  <rect x="680" y="320" width="136" height="48" class="chip"/>
-  <text x="748" y="340" text-anchor="middle" class="body">pkg/ui + LZ4</text>
-  <text x="748" y="357" text-anchor="middle" class="tiny">Departure Mono WOFF2</text>
+  <!-- MAIN HOST CHASSIS -->
+  <rect x="32" y="218" width="856" height="328" class="box core"/>
+  <text x="48" y="244" class="label">lark.service · Native Blood Daemon (<tspan class="mono">larkd</tspan>)</text>
+  <text x="872" y="244" text-anchor="end" class="tiny mono">~915 MB steady RSS · links only libc + libm</text>
 
-  <rect x="48" y="398" width="516" height="156" class="chip"/>
-  <text x="64" y="418" class="tiny">HOUSEHOLD CORE &amp; STATE (blood/crates/lark_{db,llm,core,http,daemon})</text>
-  <rect x="64" y="428" width="152" height="44" class="chip"/>
-  <text x="140" y="454" text-anchor="middle" class="body">HTTP :8765</text>
-  <rect x="228" y="428" width="152" height="44" class="chip"/>
-  <text x="304" y="454" text-anchor="middle" class="body">pkg/bsqlite WAL</text>
-  <rect x="392" y="428" width="156" height="44" class="chip"/>
-  <text x="470" y="454" text-anchor="middle" class="body">pkg/http + TLS LLM</text>
-  <rect x="64" y="484" width="152" height="54" class="chip"/>
-  <text x="140" y="506" text-anchor="middle" class="body">3-way Intercom</text>
-  <text x="140" y="523" text-anchor="middle" class="tiny">zero-LLM · Phonon</text>
-  <rect x="228" y="484" width="152" height="54" class="chip"/>
-  <text x="304" y="506" text-anchor="middle" class="body">Delta Chat Bot</text>
-  <text x="304" y="523" text-anchor="middle" class="tiny">1 household · /remote</text>
-  <rect x="392" y="484" width="156" height="54" class="chip"/>
-  <text x="470" y="506" text-anchor="middle" class="body">Web + Timers</text>
-  <text x="470" y="523" text-anchor="middle" class="tiny">Wiki · Search · Weather</text>
+  <!-- IN-PROCESS SPEECH BAND -->
+  <rect x="48" y="260" width="824" height="88" class="box speech"/>
+  <text x="64" y="280" class="sec mono">IN-PROCESS LOCAL SPEECH &amp; EDGE · lark_onnx (blood-onnx) · lark_dsp · lark_ui · lark_proto</text>
 
-  <path d="M568 456 L602 456" class="arrow" marker-end="url(#a)"/>
-  <path d="M602 492 L568 492" class="arrow" marker-end="url(#a)"/>
-  <text x="585" y="446" text-anchor="middle" class="tiny">HTTPS</text>
+  <rect x="64" y="290" width="152" height="46" class="chip"/>
+  <text x="140" y="310" text-anchor="middle" class="body">TCP :8766 Edge</text>
+  <text x="140" y="326" text-anchor="middle" class="tiny">priority · shared lark_ui</text>
 
-  <rect x="608" y="398" width="224" height="156" class="box ext"/>
-  <text x="624" y="420" class="tiny">EXTERNAL SERVICES</text>
-  <text x="624" y="446" class="body">LLM Providers</text>
-  <text x="816" y="446" text-anchor="end" class="tiny">OpenCode</text>
-  <text x="624" y="474" class="body">Open-Meteo</text>
-  <text x="816" y="474" text-anchor="end" class="tiny">weather (keyless)</text>
-  <text x="624" y="502" class="body">Chatmail relay</text>
-  <text x="816" y="502" text-anchor="end" class="tiny">Delta Chat</text>
-  <text x="624" y="530" class="body">OpenTunnel</text>
-  <text x="816" y="530" text-anchor="end" class="tiny">/remote</text>
+  <rect x="226" y="290" width="152" height="46" class="chip"/>
+  <text x="302" y="310" text-anchor="middle" class="body">VAD + Smart Turn</text>
+  <text x="302" y="326" text-anchor="middle" class="tiny">Silero v6.3 · v3.2 gate</text>
 
-  <rect x="32" y="590" width="816" height="42" class="box tool"/>
-  <text x="48" y="615" class="small"><tspan class="mono">lark</tspan> CLI / TUI → HTTP :8765 · <tspan class="mono">status</tspan> · <tspan class="mono">stations</tspan> · <tspan class="mono">rename</tspan> · <tspan class="mono">weather</tspan> · <tspan class="mono">pair</tspan> · <tspan class="mono">deploy</tspan></text>
-  <text x="832" y="615" text-anchor="end" class="tiny">host-only</text>
+  <rect x="388" y="290" width="152" height="46" class="chip"/>
+  <text x="464" y="310" text-anchor="middle" class="body">Parakeet 0.6B STT</text>
+  <text x="464" y="326" text-anchor="middle" class="tiny">INT8 RNN-T · ~5.7× RT</text>
+
+  <rect x="550" y="290" width="152" height="46" class="chip"/>
+  <text x="626" y="310" text-anchor="middle" class="body">Phonon 31M TTS</text>
+  <text x="626" y="326" text-anchor="middle" class="tiny">43 ms TTFB · 32-tap sinc</text>
+
+  <rect x="712" y="290" width="144" height="46" class="chip"/>
+  <text x="784" y="310" text-anchor="middle" class="body">Pixel + Fonts</text>
+  <text x="784" y="326" text-anchor="middle" class="tiny">Departure Mono · LZ4</text>
+
+  <!-- HOUSEHOLD CORE & EXTERNAL -->
+  <rect x="48" y="362" width="548" height="168" class="chip"/>
+  <text x="64" y="382" class="sec mono">HOUSEHOLD CORE &amp; STATE · lark_server · lark_db</text>
+
+  <rect x="64" y="394" width="166" height="54" class="chip"/>
+  <text x="147" y="416" text-anchor="middle" class="body">HTTP :8765 &amp; /remote</text>
+  <text x="147" y="433" text-anchor="middle" class="tiny">rate limit · SSE · HTML</text>
+
+  <rect x="240" y="394" width="166" height="54" class="chip"/>
+  <text x="323" y="416" text-anchor="middle" class="body">SQLite WAL v2</text>
+  <text x="323" y="433" text-anchor="middle" class="tiny">bsqlite · stations · notes</text>
+
+  <rect x="416" y="394" width="164" height="54" class="chip"/>
+  <text x="498" y="416" text-anchor="middle" class="body">LLM &amp; lark_web</text>
+  <text x="498" y="433" text-anchor="middle" class="tiny">pkg/http + TLS · 7 tools</text>
+
+  <rect x="64" y="460" width="166" height="54" class="chip"/>
+  <text x="147" y="482" text-anchor="middle" class="body">3-Way Intercom</text>
+  <text x="147" y="499" text-anchor="middle" class="tiny">zero-LLM · room voices</text>
+
+  <rect x="240" y="460" width="166" height="54" class="chip"/>
+  <text x="323" y="482" text-anchor="middle" class="body">Delta Chat Bot</text>
+  <text x="323" y="499" text-anchor="middle" class="tiny">1 household · text-only</text>
+
+  <rect x="416" y="460" width="164" height="54" class="chip"/>
+  <text x="498" y="482" text-anchor="middle" class="body">Timers &amp; Weather</text>
+  <text x="498" y="499" text-anchor="middle" class="tiny">Open-Meteo · pkg/metrics</text>
+
+  <!-- HTTPS LINK -->
+  <path d="M598 430 L632 430" class="arrow" marker-end="url(#a)"/>
+  <path d="M632 464 L598 464" class="arrow" marker-end="url(#a)"/>
+  <text x="615" y="420" text-anchor="middle" class="tiny mono">TLS</text>
+
+  <!-- EXTERNAL SERVICES -->
+  <rect x="638" y="362" width="234" height="168" class="box ext"/>
+  <text x="654" y="382" class="sec mono">EXTERNAL HTTPS</text>
+  <text x="654" y="410" class="body">LLM Providers</text>
+  <text x="856" y="410" text-anchor="end" class="tiny">OpenCode / APIs</text>
+  <text x="654" y="438" class="body">Exa &amp; Wikipedia</text>
+  <text x="856" y="438" text-anchor="end" class="tiny">lark_web search</text>
+  <text x="654" y="466" class="body">Open-Meteo</text>
+  <text x="856" y="466" text-anchor="end" class="tiny">keyless weather</text>
+  <text x="654" y="494" class="body">Chatmail Relay</text>
+  <text x="856" y="494" text-anchor="end" class="tiny">Delta Chat</text>
+  <text x="654" y="520" class="body">OpenTunnel</text>
+  <text x="856" y="520" text-anchor="end" class="tiny">scoped /remote</text>
+
+  <!-- BOTTOM CLI BAR -->
+  <rect x="32" y="562" width="856" height="42" class="box cli"/>
+  <text x="48" y="587" class="small"><tspan class="mono" font-weight="700">lark</tspan> CLI &amp; TUI (<tspan class="mono">lark_cli</tspan>) → HTTP :8765 · <tspan class="mono">status</tspan> · <tspan class="mono">deploy</tspan> · <tspan class="mono">fw</tspan> · <tspan class="mono">ota</tspan> · <tspan class="mono">pair</tspan> · <tspan class="mono">check</tspan> · <tspan class="mono">tui</tspan></text>
+  <text x="872" y="587" text-anchor="end" class="tiny mono">host-only</text>
 </svg>

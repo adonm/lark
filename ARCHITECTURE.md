@@ -1,134 +1,81 @@
 # Architecture
 
 Lark runs as **one zero-FFI native Blood daemon (`larkd`, managed by
-`lark.service`)** on a Linux host (`ldd larkd` links only `libc` and `libm`),
-owning room stations, hardware terminals, local speech models, endpointing,
-pure-Blood Braun/Teenage Engineering board UI layout & `Departure Mono`
-WOFF2/TTF rasterization, live Open-Meteo weather, pure-Blood SQLite
-(`pkg/bsqlite`), pure-Blood HTTPS/TLS LLM streaming (`pkg/http` + `pkg/tls`), a
-single household Delta Chat bot, HTTP & SSE, timers, intercom, and remote
-controls. ESP32-S3 terminals connect over a single TCP port (`:8766`) speaking
-wire protocol **v2**.
+`lark.service`)** on a Linux host (`ldd larkd` links only `libc` and `libm`).
+It owns room stations, hardware terminals, local speech inference, endpointing,
+shared Braun/TE instrument UI state, live Open-Meteo weather, SQLite WAL v2
+storage, direct TLS LLM streaming, a single household Delta Chat bot, HTTP &
+SSE, timers, intercom, and `/remote`. ESP32-S3 terminals connect over a single
+TCP port (`:8766`) speaking wire protocol **v2**.
 
-## Process and code map
+![Lark system map](docs/diagrams/system.svg)
 
-**`lark.service` (`larkd`) — unified native Blood host (8-crate capability-fenced workspace, `toolchain: "0.0.22"`).**
-- **Pure compute & storage crates (`blood/crates/lark_{proto,dsp,pixel,ui,onnx,db}`):**
-  Zero-cap wire protocol v2 codec (`lark_proto`), audio DSP/resampling/voices
-  (`lark_dsp`), shared native Braun/TE 360 × 360 round instrument UI engine &
-  baked 11 px `Departure Mono` bitmap atlas compiled for both host hit-testing
-  and ESP32-S3 Xtensa LX7 rendering (`lark_ui`), pure-Blood WOFF2/TTF +
-  monochrome emoji shaper (`lark_pixel`), pure-Blood `adonm/blood-onnx`
-  Silero VAD v6.3, Smart Turn v3.2, Parakeet Unified EN 0.6B STT, & Gradium
-  Phonon 31M EN TTS inference (`lark_onnx`, zero C / zero FFI),
-  and the isolated `[.Clock, .Fs, .Stdio]` household SQLite WAL database
-  (`lark_db`, `pkg/bsqlite` schema v2 with periodic/shutdown WAL checkpointing).
-- **Zero-FFI server binary (`blood/crates/lark_server/src/{edge,llm,core,http,daemon}/`):**
-  Single zero-FFI daemon crate (`entry: "lark_daemon.main"`) combining the
-  concurrent TCP `:8766` terminal server (`src/edge/`, in-process Parakeet STT
-  & Phonon TTS,
-  bundled `Departure Mono` WOFF2 + monochrome emoji loader, hardware 60 FPS
-  ticker/VU overlays, 15-min opt-in RAM debug audio ring), direct SSE LLM &
-  `lark_web` client (`src/llm/`, `pkg/http` + `pkg/tls`, Exa MCP primary +
-  Gemini `googleSearch` & Wikipedia fallbacks, live auth hot-reload), household
-  router/timers/weather/intercom/Delta Chat/OpenTunnel (`src/core/`,
-  `pkg/metrics`), HTTP `:8765` admin API & pure-Blood `http.HtmlBuf` `/remote`
-  UI (`src/http/`, `pkg/ratelimit`), and structured task orchestrator
-  (`src/daemon/`, `pkg/config`, `pkg/log`, `pkg/schedule`).
-- **Operator CLI & TUI (`blood/crates/lark_cli/`):**
-  Isolates `pkg/tui` (`allow_ffi: true` for termios) away from `larkd`, adding
-  `adonm/blood-qr` terminal QR pairing, `pkg/xml` SVG validation, native
-  `setup` / `deploy` / `auth login`, and `check-repo` hygiene/doc-sync/dep-parity.
+## Workspace and code map
 
-**Firmware (`firmware/`).** ESP-IDF 5.5 + native Xtensa LX7 Blood (`v0.32.0`)
-for ESP-VoCat v1.2 (360 × 360 round ST77916 display, CST816S touch, BQ27220
-battery gauge, status LED, and buttons). Captures 16 kHz mono PCM (ES7210 mic
-gain +30 dB) into an ordered PSRAM SPSC ring drained FIFO over TCP, plays 16 kHz
-mono PCM, renders the full Braun/TE instrument UI locally via the shared
-`lark_ui` Blood crate (`MSG_UI_STATE` ~250–600 B state deltas, 1 Hz local clock
-& timer countdowns, 60 FPS UTF-8 ticker scrolling, 100 Hz audio-synced VU bars,
-0 ms local touch press highlights, and full offline Braun/TE clock face),
-self-heals dropped DHCP/Wi-Fi links (`STA_LOST_IP` reconnect + 2 min Wi-Fi
-cycle / 5 min reboot watchdog), reports telemetry and sensors, and accepts
-pushed HTTP OTA with 45 s rollback confirmation.
+The Blood workspace pins `toolchain: "0.0.22"` across 8 capability-fenced
+crates, with zero shell scripts in the repository (`lark` CLI handles setup,
+deploy, firmware builds, flashing, OTA verification, repo hygiene, diagrams,
+and git hooks natively).
 
-| Path | Contents |
+| Path | Role |
 | --- | --- |
 | `blood/crates/lark_proto/` | Zero-cap wire protocol v2 codec (`0x4C` envelope, 23 message types including `MSG_UI_STATE`, LZ4 frame packing). |
-| `blood/crates/lark_dsp/` | Zero-cap polyphase Blackman-sinc resampler, adaptive room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog. |
-| `blood/crates/lark_ui/` | Zero-cap shared Braun/TE 360 × 360 round instrument UI engine & baked 11 px `Departure Mono` atlas (`state.blood`, `font_atlas.blood`, `draw.blood`, `render.blood`) compiled for both host hit-testing and native Xtensa LX7 on-device rendering. |
-| `blood/crates/lark_pixel/` | Zero-cap pure-Blood WOFF/TTF/CFF/glyf parser, `fibrin` shaper & analytical rasterizer (`ttf.blood`, `ttf_{glyf,cff,raster}.blood`, `adonm/blood-woff`, `pkg/cache` LRU), monochrome emoji fallback, pure-Blood `UiView` Braun/TE `BoardUiSession`, RGB565-BE software rasterizer, `adonm/blood-qr` QR rendering, `pkg/lz4` frame compression. |
-| `blood/crates/lark_onnx/` | Pure-Blood Silero VAD v6.3, Smart Turn v3.2, Parakeet Unified EN 0.6B INT8 STT, and Gradium Phonon 31M EN streaming TTS engines backed by `adonm/blood-onnx` (`pkg/proto` + `pkg/blas`, zero C / zero FFI). |
-| `blood/crates/lark_db/` | Storage-only (`[.Clock, .Fs, .Stdio]`) pure-Blood `pkg/bsqlite` WAL household database v2 (`stations`, `terminals`, `terminal_prefs`, `sessions`, `messages`, versioned `memory`, `timers`, `meta`). |
-| `blood/crates/lark_server/` | Zero-FFI `larkd` server binary (`entry: "lark_daemon.main"`) organized by subsystem namespaces: `src/edge/` (TCP `:8766`, in-process Parakeet STT & Phonon TTS, fonts, hardware ticker/VU overlays, debug audio ring), `src/llm/` (SSE LLM client, `AuthStore`, `lark_web`, 7 native tools), `src/core/` (router, `pkg/metrics`, fast-paths, weather, timers, board UI FSM, Delta Chat, OpenTunnel), `src/http/` (`BoundServer` `:8765`, `pkg/ratelimit`, pure-Blood `/remote` UI, SSE, OTA), and `src/daemon/` (config, logging, structured lifecycle). |
-| `blood/crates/lark_cli/` | `lark` operator CLI (`adonm/blood-qr` terminal QR pairing), interactive `pkg/tui` dashboard (isolates `allow_ffi: true`), native `setup` / `deploy` / `auth login`, `pkg/xml` SVG checker, and `check-repo` policy/hygiene/doc-sync/dep-parity verifier. |
-| `firmware/blood_fw/` | Native Xtensa LX7 Blood firmware crate (`--target xtensa-esp32s3 --emit staticlib`, built via `lark fw blood`): 60 FPS ticker scroll/RGB565 compositor, 100 Hz 12-bar perceptual audio VU DSP/renderer, and bidirectional ESP-IDF HAL `extern service` bridge. |
-| `firmware/main/` | ESP32-S3 board drivers, wire protocol v2 (`proto.h`), TCP transport, media pipeline, display/frame/ticker/VU overlay renderer, push OTA server. |
-| `hardware/lark-puck/` | Experimental custom-hardware R&D track (OpenSCAD enclosure, KiCad PCB, JLCPCB BOM/CPL) — independent of the shipping VoCat software. |
-
-All host setup, deploy, firmware build/flash/OTA, diagram checks, repo hygiene,
-and git hook installation execute natively in Blood via `blood/bin/lark` (or
-`~/.local/share/lark/lark`) with zero shell scripts in the repository.
+| `blood/crates/lark_dsp/` | Zero-cap resampler helpers, adaptive room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog. |
+| `blood/crates/lark_ui/` | Zero-cap shared Braun/TE 360 × 360 round instrument engine & baked 11 px `Departure Mono` atlas (`state.blood`, `font_atlas.blood`, `draw.blood`, `render.blood`) compiled for both host hit-testing and native Xtensa LX7 on-device rendering. |
+| `blood/crates/lark_pixel/` | Zero-cap WOFF/TTF/CFF/glyf parser, `fibrin` shaper & rasterizer (`adonm/blood-woff`, `pkg/cache` LRU), monochrome emoji fallback, `BoardUiSession`, RGB565-BE rasterizer, `adonm/blood-qr`, `pkg/lz4` frame compression. |
+| `blood/crates/lark_onnx/` | Pure-Blood Silero VAD v6.3, Smart Turn v3.2, Parakeet Unified EN 0.6B INT8 STT, and Gradium Phonon 31M EN streaming TTS (32-tap Blackman-sinc 24 → 16 kHz) over `adonm/blood-onnx` (zero C / zero FFI). |
+| `blood/crates/lark_db/` | Storage-only (`[.Clock, .Fs, .Stdio]`) pure-Blood `pkg/bsqlite` WAL v2 household database with periodic and shutdown checkpointing. |
+| `blood/crates/lark_server/` | Zero-FFI `larkd` binary (`entry: "lark_daemon.main"`): `src/edge/` (TCP `:8766`, lock-free `Shared` STT/TTS engines, fonts, hardware overlays, 15-min opt-in debug audio ring), `src/llm/` (direct TLS SSE client, `AuthStore`, `lark_web`, 7 tools), `src/core/` (router, `pkg/metrics`, fast-paths, weather, timers, board FSM, Delta Chat, OpenTunnel), `src/http/` (`BoundServer` `:8765`, `pkg/ratelimit`, pure-Blood `/remote` UI, SSE), and `src/daemon/` (staggered model warmup, config, structured lifecycle). |
+| `blood/crates/lark_cli/` | `lark` operator CLI (`adonm/blood-qr` pairing, `setup`/`deploy`/`fw`/`ota`/`hooks`, `pkg/xml` SVG validation, `check-repo` hygiene/doc-sync) and `pkg/tui` dashboard (isolates `allow_ffi: true` for termios away from `larkd`). |
+| `firmware/blood_fw/` | Native Xtensa LX7 Blood firmware archive (`v0.36.0`, built via `lark fw blood`): shared `lark_ui` renderer, 60 FPS ticker compositor, 100 Hz 12-bar VU DSP, and ESP-IDF HAL bridge. |
+| `firmware/main/` | ESP-IDF 5.5 board drivers (ST77916, CST816S, ES7210 +30 dB mic, BQ27220), wire protocol v2 (`proto.h`), TCP transport, PSRAM audio rings, Wi-Fi/DHCP self-healing watchdog, and push OTA server. |
+| `hardware/lark-puck/` | Experimental custom-hardware R&D track (OpenSCAD enclosure, KiCad PCB, BOM/CPL); independent of shipping VoCat software. |
 
 ## Voice turn and zero-LLM intercom
 
-1. **Tap → mic.** Firmware starts capture on `REC_CTRL(Start)` and streams 20 ms
-   (640 B) 16 kHz mono s16le `REC_PCM` frames strictly FIFO over TCP, ending
-   with `REC_END`. `lark_edge` computes 12-bar RMS levels at ~12 Hz and updates
-   the live Listening equalizer on the station display.
-2. **Endpointing.** Silero VAD must agree with an adaptive room energy gate
-   before a frame counts as speech. Silence is measured from the last gated
-   voice frame. Commit fires after **400 ms** of gated silence when Smart Turn
-   ≥ 0.90 and the transcript is complete; otherwise at the **1.2 s** cap
-   (extended to **2.2 s** for hesitant fragments) or **20 s** monologue cap. One
-   quiet speculative Parakeet STT probe runs after **180 ms** of silence; commit
-   reuses it if still in flight. See [docs/endpointing.md](docs/endpointing.md).
-3. **Zero-LLM fast-paths (clock, date, weather, timers, volume, stop, intercom).**
-   - 1-tap Home **Call** (or **Menu → 01 Intercom**) picks `All Rooms` or a
-     station/user, records speech, transcribes with in-process Parakeet STT (~350 ms), and
-     immediately chimes and speaks on target room(s) in each target station's
-     effective Phonon TTS voice (~35 ms) — zero LLM call.
-   - Voice commands for time, date, local Open-Meteo weather, active timers,
-     volume, sleep/wake, stop, and intercom execute locally with zero LLM call.
-4. **Model turn.** Normal speech routes to the shared `"household"` conversation
-   in `lark_llm` tagged with the originating station and optional primary user
-   (`owner_name`). Live tool calls update the screen phase (`WEB`, `TIMER`,
-   `NOTE`, `INTERCOM`, `CARD`). Utility confirmations marked `[confirm]` chime
-   and display a brief `CustomCard` without verbose TTS. An 8 s stall or
-   `429`/`503`/`403` before output retries once on fallback.
-5. **Speech & playback.** Streaming sentences go straight to local Phonon TTS
-   (24 kHz PCM → polyphase Blackman sinc 16 kHz PCM), 1-ahead prefetched, with
-   250 ms prefill, `TTS_MAX_LEAD_MS` pacing, and ~12 Hz outbound equalizer bar
-   updates. Outbound wire priority is always keepalive > control > PCM
-   interleaved with latest coalesced display frame.
+![One voice turn and endpointing clock](docs/diagrams/voice-turn.svg)
+
+1. **Tap → mic.** Firmware starts capture on `REC_CTRL(Start)` and streams
+   20 ms (640 B) 16 kHz mono s16le `REC_PCM` frames strictly FIFO over TCP from
+   a 32-slot PSRAM ring, ending with `REC_END`.
+2. **Endpointing.** Silero VAD v6.3 must agree with an adaptive room energy
+   floor before a frame counts as speech. One quiet speculative Parakeet STT
+   probe launches after **180 ms** of silence; commit fires at **400 ms** when
+   Smart Turn ≥ 0.90 and the transcript is complete, otherwise at the **1.2 s**
+   cap (**2.2 s** for hesitant fragments) or **20 s** monologue cap. See
+   [docs/endpointing.md](docs/endpointing.md).
+3. **Zero-LLM fast-paths.** 1-tap **Call** intercom, spoken intercom
+   (`"tell <room> ..."` / `"announce ..."`), time, date, weather, timers,
+   volume, and stop execute locally without touching an LLM.
+4. **Model turn.** General speech routes to the shared `"household"` session in
+   `lark_llm`, tagged with the originating station and `owner_name`. Live tool
+   calls update the screen phase (`WEB`, `TIMER`, `NOTE`, `INTERCOM`, `CARD`).
+   An 8 s stall or `429`/`503`/`403` before output retries once on fallback.
+5. **Speech & playback.** Streaming sentences go to lock-free `Shared` Phonon
+   TTS (43 ms TTFB, 4× real-time, 32-tap Blackman-sinc 24 → 16 kHz) with
+   1-ahead sentence prefetch and 250 ms prefill. Outbound wire priority is
+   keepalive > control > PCM interleaved with latest coalesced UI state/frame.
 
 ## Wire protocol v2
 
-One TCP connection on `:8766` carries all 20 message types inside an 8-byte
-little-endian envelope (`0x4C`, `type`, `seq`, `length`; max 320 KiB). No UDP,
-no RTP, no `RESUME`. Reconnect simply sends `HELLO` and atomically replaces any
-prior session for that terminal ID. Keepalive `PING` runs every **12 s** awake
-and **30 s** asleep, with a **75 s** read timeout. See
+![Terminal wire protocol v2](docs/diagrams/wire.svg)
+
+One TCP connection on `:8766` carries all **23** message types inside an 8-byte
+little-endian envelope (`0x4C`, `type`, `seq`, `length`; max 320 KiB) — zero
+UDP, zero `RESUME`. Reconnect sends `HELLO` and atomically replaces any prior
+session for that terminal ID. Keepalive `PING` runs every **12 s** awake and
+**30 s** asleep, with a **75 s** read timeout. See
 [docs/protocol.md](docs/protocol.md).
 
 ## Data model
 
-`~/.local/share/lark/lark.db`, SQLite WAL (`0700` dir, `0600` file, schema v2).
+![Lark SQLite WAL v2 data model](docs/diagrams/data-model.svg)
 
-| Table | Purpose |
-| --- | --- |
-| `stations` | Room station id, display `name`, optional `voice` override, `owner_name`, `auto_listen`, `updated_at`. |
-| `terminals` | Connected board id, kind, attached `station_id`, last IP/port, last-seen time. |
-| `terminal_prefs` | Per-terminal volume level. |
-| `sessions` | Shared `"household"` conversation session state, contract hash, context cutoff. |
-| `messages` | Canonical history (voice, intercom, Delta Chat, timers) tagged with `station_id` and `peer`. |
-| `memory` | Versioned key/value household notes in `shared` (or optional `station:<id>`) scopes. |
-| `timers` | Household timers (`station_id`, label, speech, chime, wake-agent flag, fire time, recurrence, notes). |
-| `meta` | Household settings (`household_voice`, `weather_location/lat/lon`, `household_dc_account_id`, `dc_address`, `dc_pairing_qr`, model overrides, OpenTunnel routes, token hashes). |
-
-On disk under `~/.local/share/lark/`:
-- `deltachat/` — single household pure-Blood Delta Chat store (`blood_dc.db`, auto-migrated from legacy `dc.db`) and voice blobs (`Lark`).
-- `stt-models/`, `bin/` — Silero VAD, Smart Turn, Parakeet Unified EN 0.6B INT8, and Gradium Phonon 31M EN ONNX models + voices (`phonon-voices/`), `larkd`, `lark`.
+State lives in `~/.local/share/lark/lark.db` (`pkg/bsqlite` WAL v2, `0700` dir,
+`0600` file), with sibling directories under `~/.local/share/lark/`:
+- `deltachat/` — single household pure-Blood Delta Chat store (`blood_dc.db`).
+- `stt-models/` — SHA-256-verified Silero VAD, Smart Turn, Parakeet 0.6B INT8,
+  and Phonon 31M EN models + `phonon-voices/`.
 
 ## Agent and tools
 
@@ -142,39 +89,42 @@ On disk under `~/.local/share/lark/`:
 
 | Tool | Purpose |
 | --- | --- |
-| `lark_state` | Read household settings, stations (including `owner_name`), terminals, messages, timers, and notes. |
-| `lark_patch` | Update terminal volume, household voice/weather, station fields (`name`, `owner_name`, `voice`, `auto_listen`), atomic versioned notes, or timers. |
-| `lark_web` | Fast online lookup: keyless Exa MCP live web search (~350 ms, with Gemini `googleSearch` fallback), Wikipedia REST Summary + OpenSearch (`action="wiki"`), or SSRF-safe HTML-to-text fetch (`action="fetch"`), cached in `pkg/cache` (10 min TTL). |
+| `lark_state` | Read household settings, stations (`owner_name`), terminals, messages, timers, and notes. |
+| `lark_patch` | Update volume, voice, weather, station fields, optimistic-versioned notes, or timers. |
+| `lark_web` | Online lookup: keyless Exa MCP search (with Gemini `googleSearch` fallback), Wikipedia REST (`action="wiki"`), or SSRF-safe HTML fetch (`action="fetch"`), 10-min `pkg/cache` LRU. |
 | `lark_emit` | Speak a line on a station or send a room-to-room intercom. |
-| `lark_audio` | Sample-exact metronome, short hum/chime/pluck tune, ambient soundscape, or stop. |
-| `lark_display` | Render structured `CustomCard` readouts, adjust brightness, or clear custom cards. |
-| `lark_led` | Drive board status LED patterns and colors. |
+| `lark_audio` | Sample-exact metronome, chime/tune synth, ambient soundscape, or stop. |
+| `lark_display` | Render structured `CustomCard` readouts, adjust brightness, or clear cards. |
+| `lark_led` | Drive board status LED patterns and RGB colors. |
 
-## Security and privacy
+## Messaging, remote links, and security
 
-- **Verified Delta Chat contacts only.** Pairing uses the single household bot
-  QR (`lark pair` or `/remote` → **System**).
-- **Delta Chat is text-only.** Voice notes are decoded via `ffmpeg` and
-  transcribed locally with Hex, then discarded.
-- **Speech stays on the LAN/host.** Endpointing (Silero + Smart Turn), STT
-  (Hex), and TTS (Phonon) all run locally on the host.
-- **Remote links are scoped and revocable.** Each `/remote` mints a fresh token
-  for one verified contact; `/remote off` or revoke tears down the tunnel and
-  invalidates all tokens.
-- **Transport assumes a trusted LAN.** `LARK_TOKEN` gates device `HELLO`, admin
-  `/api/`, and device HTTP OTA `/ota/upload`. `/remote` uses OpenTunnel HTTPS.
+![Pairing, messaging, and remote links](docs/diagrams/remote-and-messaging.svg)
+
+- **Verified Delta Chat contacts only.** Pair via the household QR
+  (`lark pair` or `/remote` → **System**).
+- **Text-only off-device traffic.** Voice notes decode via `ffmpeg`, transcribe
+  locally with **Parakeet**, and discard; Lark never sends audio attachments.
+- **Speech stays on-host.** VAD, Smart Turn, Parakeet STT, and Phonon TTS all
+  run locally inside `larkd` (staggered startup keeps steady RSS ~915 MB and
+  8.5 s capture peak ~1.42 GiB).
+- **Scoped, revocable `/remote`.** Each `/remote` rotates the per-contact
+  SHA-256 token behind OpenTunnel HTTPS; `/remote off` or revoke tears down the
+  tunnel and drops all tokens.
+- **Trusted LAN boundary.** `LARK_TOKEN` gates device `HELLO`, admin `/api/`,
+  and push OTA `/ota/upload`.
 
 ## Invariants
 
-- **Single native Blood process, zero IPC hop.** Edge, pixel UI, DB, weather,
-  LLM, router, and HTTP share one `larkd` process with structured Blood concurrency.
-- **Headless `pkg/ui` layout & touch authority.** Every board screen lays out
-  and routes taps through `pkg/ui`'s `Scene` — eliminating manual hit-box drift.
-- **Audio and control beat frames.** Outbound wire order is keepalive > control
-  > PCM interleaved with latest coalesced single-packet display frame.
-- **Tap to talk.** Capture starts from a tap and ends on Send, Cancel, endpoint
-  policy, 6 s no-speech discard, or 60 s cap.
-- **OTA is push-only with 45 s rollback.** Firmware marks the new OTA slot valid
-  only after receiving `WELCOME` on TCP `:8766`.
+- **Single native Blood process, zero IPC hop.** Edge, UI, DB, weather, LLM,
+  router, and HTTP share one `larkd` process with structured concurrency.
+- **Shared `lark_ui` layout & touch authority.** Host hit-testing and Xtensa
+  LX7 device rendering compile from the same Blood crate — zero hit-box drift.
+- **Audio and control beat frames.** Outbound priority is always keepalive >
+  control > PCM interleaved with latest coalesced UI state/frame.
+- **Tap to talk.** Capture starts only from a tap and ends on Send, Cancel,
+  endpoint policy, 6 s no-speech discard, or 60 s cap.
+- **Push-only OTA with 45 s rollback.** Firmware validates a new OTA slot only
+  after receiving `WELCOME` on TCP `:8766`.
 
 See [docs/testing.md](docs/testing.md) for gate phases and test suites.

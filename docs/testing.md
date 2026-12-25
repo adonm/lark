@@ -1,98 +1,56 @@
 # Testing
 
-`./blood/bin/lark check` (or `lark check`) is the gate: the full 8-crate Blood
-workspace (`blood load . && blood check && blood lint` with zero suppressed
-lints in `blood/blood-lint.json` + `blood test` + native zero-FFI `larkd`
-`--opt 3 --lto thin` / `lark` builds), firmware Blood unit/PBT/task-loop tests +
-C ABI smoke verification, pure-Blood `lark check-repo` (tracked-file hygiene,
-shim bans, external `.Git` dep pin parity, and doc-sync), `pkg/xml` SVG diagram
-hygiene, and `arbitre` workflow lint when installed. Run the gate before every
-push.
-
-The Blood workspace suite includes:
-- `lark_proto` — wire protocol v2 golden fixtures, `pkg/verify` property tests matching `firmware/tests/testdata/proto_fixtures.h`, `@budget(max_heap_allocs: 0)` fixed-frame decode tests, and `blood bench` round-trip benchmarks.
-- `lark_dsp` — Blackman-sinc resampler, room floor, speech chunking, synth, Phonon voices, `@budget(max_heap_allocs: 0)` hot-path PCM RMS verification, and `blood bench` DSP benchmarks.
-- `lark_pixel` — zero-FFI pure-Blood WOFF/TTF/CFF/glyf parser & `fibrin` shaper (`adonm/blood-woff`, `pkg/cache` LRU), `adonm/blood-qr` QR matrix & `draw_qr` verification, `pkg/lz4` block compression, `@budget(max_heap_allocs: 0)` framebuffer/dirty-rect verification, `blood bench` VoCat render + LZ4 benchmarks, pure-Blood `UiView` Braun/TE layout contracts & round-bezel (`360×360`) visual assertions on Departure Mono, and direct `HitTarget` touch routing.
-- `lark_ui` — shared zero-cap Braun/TE 360 × 360 round instrument UI engine, baked 11 px `Departure Mono` bitmap atlas, local clock/date/countdown formatting, `UiState` JSON wire round-trip, 60 FPS partial ticker/VU rendering, and synchronized host/device hit-testing across all 8 screens.
-- `lark_db` — `pkg/bsqlite` WAL v2 database (`stations` + household `meta`) and stateful `pkg/verify` memory/versioning simulation.
-- `lark_onnx`, `lark_server` (`src/{edge,llm,core,http,daemon}/`), `lark_cli` — pure-Blood `pkg/proto` + `pkg/blas` ONNX inference parity (Silero VAD v6.3 & Smart Turn v3.2), `@budget(max_heap_allocs: 0)` VAD/mel & audio-bar hot-path checks, `blood bench` Whisper mel benchmark, exhaustive `pkg/verify` BFS model proofs (Edge capture/playback/barge-in FSM and VoCat UI mode & `transition_mode` effects), `verify.property` PBT on HTML stripping & SSRF guard, real TCP v2 terminal server with hardware ticker/VU overlays, bundled Departure Mono + NotoEmoji font loader, Open-Meteo weather parser, SSE LLM streaming & `lark_web` online search/Wikipedia/SSRF-safe fetch + `pkg/cache` TTL tests, household/station router with timer restore + `pkg/metrics` JSON/Prometheus telemetry, `pkg/http` `BoundServer` HTTP/SSE with lock-free `pkg/ratelimit` `429` enforcement & `/api/metrics` + `/api/auth` + `/remote` UI tests, `adonm/blood-qr` terminal QR pairing, CLI host env/systemd/SVG/dep-parity checks, TUI telemetry card rendering, and full end-to-end daemon tests.
-
-Host C tests (`phase_c_host`) auto-detect a working ASan/UBSan C compiler via
-`resolve_asan_cc()` (`$CC`, `gcc`, `/home/linuxbrew/.linuxbrew/bin/gcc-16`,
-`clang`) by compiling and running a tiny probe binary — no manual `CC=` is
-needed on hosts whose default `gcc` lacks `libasan`.
-
-Firmware source is `0.32.0` for ESP-VoCat v1.2 (linking native Xtensa LX7
-Blood from `firmware/blood_fw/` + shared `blood/crates/lark_ui/` when `blood-esp`
-and `esp-clang` are installed, with a clean C fallback on stock CI runners). CI (`.github/workflows/check.yml`)
-builds the VoCat firmware image on pull requests as well as pushes to `main`,
-manual dispatch, and the nightly schedule so firmware compile breaks never reach
-`main`. The unified Blood host ships from the checkout through `lark deploy`.
+`./blood/bin/lark check` is the push gate: full 8-crate Blood workspace
+(`load`, `check`, `lint` with zero suppressed lints in `blood/blood-lint.json`,
+`test`, and native `--opt 3 --lto thin` `larkd` + `lark` builds), firmware
+Blood unit/PBT/task-loop tests + C ABI smoke verification, native
+`lark check-repo` (hygiene, shim bans, external `.Git` dep parity, doc-sync),
+`pkg/xml` SVG diagram validation, and `arbitre` workflow lint when installed.
 
 Install native git hooks once per clone with `./blood/bin/lark hooks install`:
-`pre-commit` runs `blood/bin/lark check --fast` (diff-scoped Blood, firmware,
-native repo hygiene including whitespace/newlines/conflicts/private keys/broken
-symlinks/shim bans, SVG diagrams, and `arbitre` workflow checks when installed).
-`pre-push` runs the full `blood/bin/lark check` gate.
+`pre-commit` runs `lark check --fast` and `pre-push` runs the full `lark check`.
+
+## Blood workspace test coverage
+
+- **`lark_proto`** — wire v2 golden fixtures matching `firmware/tests/testdata/proto_fixtures.h`, `pkg/verify` property tests, `@budget(max_heap_allocs: 0)` fixed-frame decode checks, and `blood bench` round-trips.
+- **`lark_dsp`** — room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog, `@budget(max_heap_allocs: 0)` PCM RMS checks, and benchmarks.
+- **`lark_ui`** — shared Braun/TE 360 × 360 round instrument engine, baked 11 px `Departure Mono` atlas, local clock/countdown formatting, compact binary `UiState` (`0x90`) codec, 60 FPS partial ticker/VU rendering, and host/device hit-testing.
+- **`lark_pixel`** — pure-Blood WOFF/TTF/CFF/glyf parser & `fibrin` shaper (`adonm/blood-woff`, `pkg/cache` LRU), `adonm/blood-qr`, `pkg/lz4`, `@budget(max_heap_allocs: 0)` framebuffer/dirty-rect checks, and `BoardUiSession` layout contracts.
+- **`lark_onnx`** — pure-Blood `blood-onnx` inference parity for Silero VAD v6.3, Smart Turn v3.2, Parakeet Unified EN 0.6B INT8 STT, and Gradium Phonon 31M EN TTS (including 32-tap Blackman-sinc >40 dB anti-aliasing and live TTS → STT round-trip), plus `@budget(max_heap_allocs: 0)` hot-path checks.
+- **`lark_db`** — `pkg/bsqlite` WAL v2 schema and stateful `pkg/verify` optimistic-versioning simulation.
+- **`lark_server` & `lark_cli`** — exhaustive `pkg/verify` BFS FSM proofs (capture/playback/barge-in and VoCat UI transitions), PBT on HTML stripping & SSRF guard, live TCP v2 edge server, SSE LLM streaming & `lark_web`, router/timers/`pkg/metrics`, `BoundServer` HTTP/SSE with `pkg/ratelimit` and `/remote`, SVG/repo-hygiene/doc-sync checks, TUI telemetry cards, and end-to-end daemon tests.
+
+Firmware source is `v0.36.0` for ESP-VoCat v1.2 (linking native Xtensa LX7
+Blood from `firmware/blood_fw/` + shared `lark_ui` when `blood-esp` and
+`esp-clang` are present, with a clean C fallback on stock CI runners). CI
+(`.github/workflows/check.yml`) builds the VoCat image on PRs, pushes to
+`main`, manual dispatch, and nightly.
 
 ## To change X, run Y
 
 | Area | Smallest meaningful check |
 | --- | --- |
 | any Blood crate | `cd blood && unset CC && blood load . && blood check && blood lint crates/ && blood test` |
+| one Blood crate | `cd blood && unset CC && blood test --release crates/lark_onnx/` |
 | microbenchmarks | `cd blood && unset CC && blood bench crates/lark_proto/ crates/lark_dsp/ crates/lark_pixel/ crates/lark_onnx/` |
-| one Blood crate | `cd blood && unset CC && blood test --release crates/lark_pixel/` |
 | `/remote` UI & HTTP/SSE | `cd blood && unset CC && blood test --release crates/lark_server/src/http/` |
-| GitHub workflows | `./blood/bin/lark check --workflows` (`arbitre` on `.github/workflows/*.yml`) |
-| wire protocol v2 (`lark_proto` / `proto.h`) | `cd blood && unset CC && blood test --release crates/lark_proto/` + `./blood/bin/lark check --fast` |
-| firmware host logic (`firmware/main/*.c`) | `./blood/bin/lark check --fw` |
-| firmware image | `lark fw build` (incremental; auto-runs `lark fw blood` when `blood-esp` + `esp-clang` are present; `--force` rebuilds; also built on CI PRs) |
-| diagrams (`docs/diagrams/`) | `./blood/bin/lark check-diagrams docs/diagrams` or `./blood/bin/lark check --fast` |
-| deploy | `~/.local/share/lark/lark deploy` (builds `larkd` + `lark`, refreshes `lark.service`, restarts, checks `/health`) |
-| before push | `./blood/bin/lark check` (full gate) |
+| firmware host & Blood tests | `./blood/bin/lark check --fw` |
+| firmware image | `lark fw build` (`--force` rebuilds unconditionally) |
+| SVG diagrams | `./blood/bin/lark check-diagrams docs/diagrams` |
+| GitHub workflows | `./blood/bin/lark check --workflows` (`arbitre`) |
+| deploy to host | `~/.local/share/lark/lark deploy` |
+| before push | `./blood/bin/lark check` |
 
-## `--fast`: the inner loop, not the gate
+## `--fast`: diff-scoped inner loop
 
-`./blood/bin/lark check --fast [ref]` maps the diff against `ref` to whole areas and
-runs only those:
+`./blood/bin/lark check --fast [ref]` maps changed files to areas:
 
-- Base: explicit `ref`, else `LARK_FAST_BASE`, else the commit of the last
-  green full gate (`.git/lark-check-green`, written by a bare
-  `lark check`), else `origin/main`. The diff runs from the merge base.
+- **Base:** explicit `ref`, else `LARK_FAST_BASE`, else last green full gate
+  (`.git/lark-check-green`), else `origin/main`.
 - `blood/**` → Blood check, lint, tests, and native builds.
 - `firmware/**` → firmware Blood tests + C ABI smoke verification.
 - `docs/diagrams/**` → SVG diagram validation (`lark check-diagrams`).
 - `.github/**` → `arbitre` workflow check + repo hygiene.
-- Any file change → native repo hygiene & shim lint (`lark check-repo --hygiene-only`).
-- No diff since the base means no work. CI never uses `--fast`.
+- Any file change → native repo hygiene & shim lint.
 
-## Flags and environment
-
-| Flag | What it adds |
-| --- | --- |
-| `--fast [ref]` | area-scoped inner loop against a base ref |
-
-- `LARK_BLOOD_BIN` overrides the Blood executable used by `phase_blood`.
-- `LARK_REQUIRE_BLOOD=1` requires Blood for `phase_blood` (set in CI).
-- `LARK_FAST_BASE` sets the default base for `--fast`.
-
-## CLI inspection
-
-- `lark status` prints health, household voice/weather/Delta Chat bot, model
-  states, stations, and terminals.
-- `lark stations` lists registered stations; `lark rename <station> <name...>`
-  renames a station; `lark weather [location...]` inspects or updates household
-  weather; `lark pair` prints the household Delta Chat pairing link and terminal
-  QR code.
-- `lark terminals [list | attach <id> <station> | rm <id>]` lists, reattaches,
-  or removes hardware terminals.
-- `lark owner <station> <name>` sets a station's primary user name;
-  `lark voice <voice>` / `lark voice <station> <voice|default>` and
-  `lark volume <terminal> <0-100>` update voice and volume.
-- `lark intercom <target|all> <message>` sends a zero-LLM spoken intercom;
-  `lark say` / `lark ask` speak on a station or query the household assistant.
-- `lark notes` (`lark memory`), `lark timers`, and `lark models` inspect or
-  update household state and active LLM model roles.
-- `lark ota inspect <firmware.bin>` and `lark ota verify <host> <board> <slot>
-  <ver>` verify firmware images and OTA rollouts.
-- `lark tui` opens the interactive Blood terminal dashboard.
+Overrides: `LARK_BLOOD_BIN`, `LARK_REQUIRE_BLOOD=1`, `LARK_FAST_BASE`.

@@ -1,143 +1,148 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 630" width="880" height="630" role="img" aria-labelledby="msg-title msg-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 600" width="920" height="600" role="img" aria-labelledby="msg-title msg-desc">
   <title id="msg-title">Pairing, messaging, and remote links</title>
-  <desc id="msg-desc">A contact pairs with the single household Delta Chat bot (Lark) using the QR link from lark pair or the /remote System tab. Delta Chat messages travel through a Chatmail relay to the unified Lark host; incoming voice notes are decoded with ffmpeg and transcribed locally with Hex, and outgoing replies are always text. A verified contact can send slash commands including /remote, which mints a token scoped to the household and contact and exposes CSRF-protected REST routes under /remote/api plus an SSE stream over OpenTunnel HTTPS. A new /remote link rotates the token, and /remote off or revoke stops the tunnel and drops every token.</desc>
+  <desc id="msg-desc">A household member pairs with the single Delta Chat bot (Lark) by scanning the QR link from lark pair or the /remote System tab. Messages travel through a Chatmail relay to larkd; incoming voice notes are decoded with ffmpeg and transcribed locally with pure-Blood Parakeet STT, and replies stay text-only. Sending /remote mints a scoped per-contact token behind OpenTunnel HTTPS serving the pure-Blood Braun/TE mobile control UI and SSE stream; /remote off or revoke tears down the tunnel and invalidates all tokens.</desc>
   <style>
     svg {
-      --ink: #1f2328;
-      --muted: #5b6571;
-      --line: #7f8a97;
-      --bg: #ffffff;
-      --card: #ffffff;
-      --device: #fbe7d6;
-      --device-line: #b5663a;
-      --brain: #e1f1e8;
-      --brain-line: #357a5e;
-      --ext: #eee7f8;
-      --ext-line: #7355a3;
-      --accent: #7355a3;
+      --bg: #fafaf8;
+      --surface: #ffffff;
+      --border: #d8dde4;
+      --ink: #14161a;
+      --muted: #5b6472;
+      --line: #7a8594;
+      --orange: #e84e14;
+      --device-bg: #fff3ec;
+      --device-line: #d96b38;
+      --core-bg: #ecf7f2;
+      --core-line: #217a5e;
+      --ext-bg: #f3effb;
+      --ext-line: #6d52a8;
     }
     @media (prefers-color-scheme: dark) {
       svg {
-        --ink: #e6edf3;
-        --muted: #a7b1bd;
-        --line: #94a0ae;
-        --bg: #0d1117;
-        --card: #161b22;
-        --device: #3a2a20;
-        --device-line: #d08a5c;
-        --brain: #1c3229;
-        --brain-line: #6fb99a;
-        --ext: #2e2539;
-        --ext-line: #b59adb;
-        --accent: #b59adb;
+        --bg: #0c0e12;
+        --surface: #14171e;
+        --border: #2a303d;
+        --ink: #f0f3f7;
+        --muted: #98a2b2;
+        --line: #8c97a8;
+        --orange: #ff6a2f;
+        --device-bg: #2d1c14;
+        --device-line: #e08252;
+        --core-bg: #132822;
+        --core-line: #4ec49e;
+        --ext-bg: #221b30;
+        --ext-line: #a98ee0;
       }
     }
     text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .title { font-size: 20px; font-weight: 650; }
-    .sub { font-size: 12.5px; fill: var(--muted); }
-    .label { font-size: 13px; font-weight: 650; }
-    .body { font-size: 11.5px; }
+    .eyebrow { font-size: 10px; font-weight: 700; letter-spacing: 0.12em; fill: var(--orange); }
+    .title { font-size: 19px; font-weight: 700; }
+    .label { font-size: 13px; font-weight: 700; }
+    .body { font-size: 11.5px; font-weight: 600; }
     .small { font-size: 10.5px; fill: var(--muted); }
-    .tiny { font-size: 9.5px; fill: var(--muted); }
-    .box { stroke-width: 1.6; rx: 10; }
-    .device { fill: var(--device); stroke: var(--device-line); }
-    .brain { fill: var(--brain); stroke: var(--brain-line); }
-    .ext { fill: var(--ext); stroke: var(--ext-line); }
-    .panel { fill: var(--card); stroke: var(--line); stroke-width: 1.2; rx: 12; }
+    .tiny { font-size: 9.8px; fill: var(--muted); }
+    .box { stroke-width: 1.5; rx: 10; }
+    .device { fill: var(--device-bg); stroke: var(--device-line); }
+    .core { fill: var(--core-bg); stroke: var(--core-line); }
+    .ext { fill: var(--ext-bg); stroke: var(--ext-line); }
+    .panel { fill: var(--surface); stroke: var(--border); stroke-width: 1.2; rx: 12; }
     .arrow { stroke: var(--line); stroke-width: 1.5; fill: none; }
-    .accent { stroke: var(--accent); stroke-width: 1.5; fill: none; }
+    .accent { stroke: var(--ext-line); stroke-width: 1.5; fill: none; }
     .arrowhead { fill: var(--line); }
+    .arrowhead-e { fill: var(--ext-line); }
   </style>
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" class="arrowhead"/>
     </marker>
+    <marker id="ae" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="arrowhead-e"/>
+    </marker>
   </defs>
 
-  <rect x="0" y="0" width="880" height="630" fill="var(--bg)"/>
-  <text x="30" y="38" class="title">Pairing, messaging, and remote links</text>
-  <text x="30" y="60" class="sub">One shared household bot; messaging stays text; remote links are scoped and revocable.</text>
+  <rect x="0" y="0" width="920" height="600" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
+  <text x="32" y="34" class="eyebrow mono">MESSAGING &amp; PHONE REMOTE</text>
+  <text x="32" y="56" class="title">Pairing, text-only Delta Chat, and scoped /remote links</text>
 
-  <rect x="30" y="80" width="820" height="128" class="panel"/>
-  <text x="46" y="104" class="label">1 · Pair a contact</text>
-  <rect x="46" y="118" width="230" height="72" class="box brain"/>
-  <text x="161" y="142" text-anchor="middle" class="body">Household bot QR</text>
-  <text x="161" y="160" text-anchor="middle" class="small mono">lark pair · /remote System</text>
-  <text x="161" y="178" text-anchor="middle" class="tiny">GET /api/household/pair</text>
+  <!-- SECTION 1: PAIR -->
+  <rect x="32" y="76" width="856" height="122" class="panel"/>
+  <text x="50" y="100" class="label">1 · Pair a verified contact</text>
 
-  <path d="M284 154 L346 154" class="arrow" marker-end="url(#a)"/>
-  <text x="315" y="145" text-anchor="middle" class="tiny">scan / open</text>
+  <rect x="50" y="114" width="236" height="68" class="box core"/>
+  <text x="168" y="138" text-anchor="middle" class="body">Household bot QR</text>
+  <text x="168" y="155" text-anchor="middle" class="small mono">lark pair · /remote System</text>
+  <text x="168" y="171" text-anchor="middle" class="tiny mono">GET /api/household/pair</text>
 
-  <rect x="354" y="118" width="230" height="72" class="box ext"/>
-  <text x="469" y="142" text-anchor="middle" class="body">Delta Chat on a phone</text>
-  <text x="469" y="160" text-anchor="middle" class="small">secure join</text>
-  <text x="469" y="178" text-anchor="middle" class="tiny">verified household contact</text>
+  <path d="M292 148 L354 148" class="arrow" marker-end="url(#a)"/>
+  <text x="323" y="139" text-anchor="middle" class="tiny">scan</text>
 
-  <text x="610" y="142" class="body">Single household bot ("Lark").</text>
-  <text x="610" y="160" class="small">One Chatmail account for all rooms.</text>
-  <text x="610" y="178" class="small">Only verified contacts can message.</text>
+  <rect x="360" y="114" width="236" height="68" class="box ext"/>
+  <text x="478" y="138" text-anchor="middle" class="body">Delta Chat on phone</text>
+  <text x="478" y="155" text-anchor="middle" class="small">Verified secure-join</text>
+  <text x="478" y="171" text-anchor="middle" class="tiny">single household bot ("Lark")</text>
 
-  <rect x="30" y="222" width="820" height="194" class="panel"/>
-  <text x="46" y="246" class="label">2 · Text-only messaging</text>
+  <text x="622" y="137" class="body">One Chatmail account for all rooms.</text>
+  <text x="622" y="155" class="small">Unverified senders are ignored.</text>
+  <text x="622" y="173" class="small">Pure-Blood IMAP/SMTP/OpenPGP client.</text>
 
-  <rect x="46" y="260" width="166" height="48" class="box ext"/>
-  <text x="129" y="280" text-anchor="middle" class="body">Contact phone</text>
-  <text x="129" y="296" text-anchor="middle" class="tiny">Delta Chat</text>
+  <!-- SECTION 2: MESSAGING -->
+  <rect x="32" y="214" width="856" height="184" class="panel"/>
+  <text x="50" y="238" class="label">2 · Text-only household messaging</text>
 
-  <rect x="244" y="260" width="166" height="48" class="box ext"/>
-  <text x="327" y="280" text-anchor="middle" class="body">Chatmail relay</text>
-  <text x="327" y="296" text-anchor="middle" class="tiny">message transport</text>
+  <rect x="50" y="254" width="168" height="48" class="box ext"/>
+  <text x="134" y="274" text-anchor="middle" class="body">Contact phone</text>
+  <text x="134" y="290" text-anchor="middle" class="tiny">text or voice note</text>
 
-  <rect x="442" y="260" width="166" height="48" class="box brain"/>
-  <text x="525" y="280" text-anchor="middle" class="body">Delta Chat service</text>
-  <text x="525" y="296" text-anchor="middle" class="tiny">single household bot</text>
+  <rect x="256" y="254" width="168" height="48" class="box ext"/>
+  <text x="340" y="274" text-anchor="middle" class="body">Chatmail relay</text>
+  <text x="340" y="290" text-anchor="middle" class="tiny">encrypted transport</text>
 
-  <rect x="640" y="260" width="190" height="48" class="box device"/>
-  <text x="735" y="280" text-anchor="middle" class="body">Room stations</text>
-  <text x="735" y="296" text-anchor="middle" class="tiny">Phonon speech + caption</text>
+  <rect x="462" y="254" width="176" height="48" class="box core"/>
+  <text x="550" y="274" text-anchor="middle" class="body">larkd Delta Chat</text>
+  <text x="550" y="290" text-anchor="middle" class="tiny">local Parakeet STT</text>
 
-  <path d="M212 284 L240 284" class="arrow" marker-end="url(#a)"/>
-  <path d="M410 284 L438 284" class="arrow" marker-end="url(#a)"/>
-  <path d="M608 284 L636 284" class="arrow" marker-end="url(#a)"/>
+  <rect x="676" y="254" width="194" height="48" class="box device"/>
+  <text x="773" y="274" text-anchor="middle" class="body">Room stations</text>
+  <text x="773" y="290" text-anchor="middle" class="tiny">Phonon speech on /say</text>
 
-  <text x="46" y="334" class="small">In: text queries the shared household brain or speaks via /say. Voice notes are transcribed locally with Hex and discarded.</text>
+  <path d="M218 278 L252 278" class="arrow" marker-end="url(#a)"/>
+  <path d="M424 278 L458 278" class="arrow" marker-end="url(#a)"/>
+  <path d="M638 278 L672 278" class="arrow" marker-end="url(#a)"/>
 
-  <path d="M640 310 L640 356 L608 356" class="arrow" marker-end="url(#a)"/>
-  <path d="M442 356 L410 356" class="arrow" marker-end="url(#a)"/>
-  <path d="M244 356 L226 356" class="arrow" marker-end="url(#a)"/>
-  <text x="640" y="374" text-anchor="end" class="small">Out: household replies are sent as text.</text>
-  <text x="640" y="392" text-anchor="end" class="small">No outbound voice note or audio attachment is created.</text>
+  <text x="50" y="328" class="small">In: text queries the shared household assistant or speaks aloud via <tspan class="mono">/say</tspan>. Voice notes transcribe locally via Parakeet, then discard.</text>
+  <path d="M638 352 L222 352" class="arrow" marker-end="url(#a)"/>
+  <text x="430" y="374" text-anchor="middle" class="small">Out: replies are always plain text — Lark never sends audio attachments.</text>
 
-  <rect x="30" y="436" width="820" height="170" class="panel"/>
-  <text x="46" y="460" class="label">3 · /remote control link</text>
+  <!-- SECTION 3: REMOTE -->
+  <rect x="32" y="414" width="856" height="164" class="panel"/>
+  <text x="50" y="438" class="label">3 · Scoped /remote phone control link</text>
 
-  <rect x="46" y="476" width="160" height="52" class="box ext"/>
-  <text x="126" y="498" text-anchor="middle" class="body">Contact phone</text>
-  <text x="126" y="514" text-anchor="middle" class="tiny">/remote reply link</text>
+  <rect x="50" y="454" width="160" height="50" class="box ext"/>
+  <text x="130" y="475" text-anchor="middle" class="body">Contact phone</text>
+  <text x="130" y="491" text-anchor="middle" class="tiny">/remote link</text>
 
-  <path d="M214 502 L262 502" class="accent" marker-end="url(#a)"/>
-  <text x="238" y="493" text-anchor="middle" class="tiny">tap</text>
+  <path d="M214 479 L266 479" class="accent" marker-end="url(#ae)"/>
+  <text x="240" y="470" text-anchor="middle" class="tiny">HTTPS</text>
 
-  <rect x="270" y="476" width="160" height="52" class="box ext"/>
-  <text x="350" y="498" text-anchor="middle" class="body">OpenTunnel</text>
-  <text x="350" y="514" text-anchor="middle" class="tiny">HTTPS subdomain</text>
+  <rect x="272" y="454" width="164" height="50" class="box ext"/>
+  <text x="354" y="475" text-anchor="middle" class="body">OpenTunnel</text>
+  <text x="354" y="491" text-anchor="middle" class="tiny">ephemeral subdomain</text>
 
-  <path d="M438 502 L486 502" class="accent" marker-end="url(#a)"/>
-  <text x="462" y="493" text-anchor="middle" class="tiny">route</text>
+  <path d="M440 479 L492 479" class="accent" marker-end="url(#ae)"/>
+  <text x="466" y="470" text-anchor="middle" class="tiny">route</text>
 
-  <rect x="494" y="476" width="166" height="52" class="box brain"/>
-  <text x="577" y="498" text-anchor="middle" class="body">Scoped token</text>
-  <text x="577" y="514" text-anchor="middle" class="tiny">header + JSON CSRF guard</text>
+  <rect x="498" y="454" width="176" height="50" class="box core"/>
+  <text x="586" y="475" text-anchor="middle" class="body">Scoped token</text>
+  <text x="586" y="491" text-anchor="middle" class="tiny">SHA-256 · CSRF guard</text>
 
-  <path d="M668 502 L716 502" class="accent" marker-end="url(#a)"/>
-  <text x="692" y="493" text-anchor="middle" class="tiny">router</text>
+  <path d="M678 479 L728 479" class="accent" marker-end="url(#ae)"/>
+  <text x="703" y="470" text-anchor="middle" class="tiny">SSE</text>
 
-  <rect x="724" y="476" width="106" height="52" class="box device"/>
-  <text x="777" y="498" text-anchor="middle" class="body">Stations</text>
-  <text x="777" y="514" text-anchor="middle" class="tiny">live state</text>
+  <rect x="734" y="454" width="136" height="50" class="box device"/>
+  <text x="802" y="475" text-anchor="middle" class="body">Stations</text>
+  <text x="802" y="491" text-anchor="middle" class="tiny">live controls</text>
 
-  <text x="46" y="556" class="small">Stations/Intercom/Timers, Notes, Log, and System (voice, weather, pairing QR, models) over <tspan class="mono">/remote/api/…</tspan> + SSE.</text>
-  <text x="46" y="574" class="small">A new <tspan class="mono">/remote</tspan> rotates the token. <tspan class="mono">/remote off</tspan> or <tspan class="mono">revoke</tspan> stops the tunnel and drops every token.</text>
-  <text x="46" y="592" class="small">Log shows in-person room transcripts and this contact's conversation; other contacts stay hidden.</text>
+  <text x="50" y="530" class="small">Four tabs over <tspan class="mono">/remote/api/…</tspan> + SSE: <tspan font-weight="600">Stations</tspan> (intercom, volume, timers), <tspan font-weight="600">Notes</tspan>, <tspan font-weight="600">Log</tspan>, and <tspan font-weight="600">System</tspan> (voice, weather, pairing QR, models).</text>
+  <text x="50" y="550" class="small">Each <tspan class="mono">/remote</tspan> rotates the token; <tspan class="mono">/remote off</tspan> or revoke stops the tunnel and invalidates every token.</text>
 </svg>

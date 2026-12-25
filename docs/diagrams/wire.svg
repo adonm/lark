@@ -1,45 +1,52 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 540" width="880" height="540" role="img" aria-labelledby="wire-title wire-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 570" width="920" height="570" role="img" aria-labelledby="wire-title wire-desc">
   <title id="wire-title">Terminal wire protocol v2</title>
-  <desc id="wire-desc">Each ESP-VoCat terminal opens one TCP connection on port 8766 speaking wire protocol v2. An 8-byte little-endian envelope carries all 22 message types: HELLO, WELCOME, REJECT, TELEMETRY, TAP, REC_CTRL, REC_PCM, REC_END, TTS_CTRL, TTS_PCM, TTS_ACK, INPUT, SENSORS, FRAME (raw RGB565-BE or LZ4), CHIME, POWER, VOLUME, LED, TICKER, VU, PING, and PONG. Microphone audio streams strictly FIFO over TCP from a 32-slot PSRAM ring buffer. A fresh HELLO atomically replaces any prior connection; no UDP or RESUME path exists.</desc>
+  <desc id="wire-desc">Each ESP-VoCat terminal opens one TCP connection on port 8766 speaking wire protocol v2. An 8-byte little-endian envelope (magic 0x4C, type, seq, length) carries all 23 message types: 10 terminal-to-host and 13 host-to-terminal including compact binary UI_STATE (0x90) for on-device lark_ui rendering, LZ4 RGB565 FRAME, TICKER, VU, and FIFO 20 ms PCM audio. Fresh HELLO atomically replaces any prior connection; WELCOME clears OTA rollback.</desc>
   <style>
     svg {
-      --ink: #1f2328;
-      --muted: #5b6571;
-      --line: #7f8a97;
-      --bg: #ffffff;
-      --card: #ffffff;
-      --device: #fbe7d6;
-      --device-line: #b5663a;
-      --edge: #e4eef9;
-      --edge-line: #356da6;
-      --accent: #7355a3;
+      --bg: #fafaf8;
+      --surface: #ffffff;
+      --border: #d8dde4;
+      --ink: #14161a;
+      --muted: #5b6472;
+      --line: #7a8594;
+      --orange: #e84e14;
+      --device-bg: #fff3ec;
+      --device-line: #d96b38;
+      --speech-bg: #eef5fc;
+      --speech-line: #2f6db0;
+      --core-bg: #ecf7f2;
+      --core-line: #217a5e;
     }
     @media (prefers-color-scheme: dark) {
       svg {
-        --ink: #e6edf3;
-        --muted: #a7b1bd;
-        --line: #94a0ae;
-        --bg: #0d1117;
-        --card: #161b22;
-        --device: #3a2a20;
-        --device-line: #d08a5c;
-        --edge: #1d2b3b;
-        --edge-line: #78a9d8;
-        --accent: #b59adb;
+        --bg: #0c0e12;
+        --surface: #14171e;
+        --border: #2a303d;
+        --ink: #f0f3f7;
+        --muted: #98a2b2;
+        --line: #8c97a8;
+        --orange: #ff6a2f;
+        --device-bg: #2d1c14;
+        --device-line: #e08252;
+        --speech-bg: #152333;
+        --speech-line: #66a3e0;
+        --core-bg: #132822;
+        --core-line: #4ec49e;
       }
     }
     text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .title { font-size: 20px; font-weight: 650; }
-    .sub { font-size: 12.5px; fill: var(--muted); }
-    .label { font-size: 13px; font-weight: 650; }
-    .body { font-size: 11.5px; }
+    .eyebrow { font-size: 10px; font-weight: 700; letter-spacing: 0.12em; fill: var(--orange); }
+    .title { font-size: 19px; font-weight: 700; }
+    .label { font-size: 13px; font-weight: 700; }
+    .body { font-size: 11px; }
     .small { font-size: 10.5px; fill: var(--muted); }
-    .tiny { font-size: 9.5px; fill: var(--muted); }
-    .box { stroke-width: 1.6; rx: 10; }
-    .device { fill: var(--device); stroke: var(--device-line); }
-    .edge { fill: var(--edge); stroke: var(--edge-line); }
-    .panel { fill: var(--card); stroke: var(--line); stroke-width: 1.2; rx: 12; }
+    .tiny { font-size: 9.8px; fill: var(--muted); }
+    .box { stroke-width: 1.5; rx: 12; }
+    .device { fill: var(--device-bg); stroke: var(--device-line); }
+    .speech { fill: var(--speech-bg); stroke: var(--speech-line); }
+    .panel { fill: var(--surface); stroke: var(--border); stroke-width: 1.2; rx: 12; }
+    .env { fill: var(--surface); stroke: var(--border); stroke-width: 1.2; rx: 6; }
     .arrow { stroke: var(--line); stroke-width: 1.5; fill: none; }
     .arrowhead { fill: var(--line); }
   </style>
@@ -49,59 +56,83 @@
     </marker>
   </defs>
 
-  <rect x="0" y="0" width="880" height="540" fill="var(--bg)"/>
-  <text x="30" y="38" class="title">Terminal wire protocol v2</text>
-  <text x="30" y="60" class="sub">Single TCP connection on :8766 carries all 22 message types — zero UDP, zero RESUME.</text>
+  <rect x="0" y="0" width="920" height="570" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
+  <text x="32" y="34" class="eyebrow mono">WIRE PROTOCOL V2</text>
+  <text x="32" y="56" class="title">One TCP socket on :8766 carries all 23 message types</text>
+  <text x="888" y="54" text-anchor="end" class="small mono">zero UDP · zero RESUME · max 320 KiB</text>
 
-  <text x="40" y="92" class="label">TCP :8766 · 8-byte little-endian envelope</text>
-  <text x="40" y="108" class="small">magic 0x4C ('L') · type (u8) · seq (u16) · length (u32, max 320 KiB)</text>
+  <!-- 8-BYTE ENVELOPE BIT LAYOUT -->
+  <text x="32" y="88" class="tiny mono" font-weight="700">8-BYTE LITTLE-ENDIAN ENVELOPE</text>
+  <rect x="32" y="96" width="110" height="42" class="env"/>
+  <text x="87" y="114" text-anchor="middle" class="body mono" font-weight="700">magic (1 B)</text>
+  <text x="87" y="130" text-anchor="middle" class="tiny mono">0x4C ('L')</text>
 
-  <rect x="40" y="124" width="330" height="206" class="box device"/>
-  <text x="56" y="148" class="label">Terminal → Host (10 messages)</text>
-  <text x="56" y="172" class="body mono">0x01 HELLO · 0x03 TELEMETRY</text>
-  <text x="56" y="191" class="body mono">0x04 TAP · 0x09 INPUT · 0x0A SENSORS</text>
-  <text x="56" y="210" class="body mono">0x05 REC_PCM · 0x07 REC_END</text>
-  <text x="56" y="229" class="body mono">0x08 TTS_ACK</text>
-  <text x="56" y="248" class="body mono">0x0F PING · 0x10 PONG</text>
-  <text x="56" y="276" class="small">REC_PCM streams 20 ms (640 B) 16 kHz PCM FIFO from</text>
-  <text x="56" y="293" class="small">a 32-slot PSRAM SPSC ring, terminated by REC_END.</text>
+  <rect x="148" y="96" width="120" height="42" class="env"/>
+  <text x="208" y="114" text-anchor="middle" class="body mono" font-weight="700">type (1 B)</text>
+  <text x="208" y="130" text-anchor="middle" class="tiny mono">u8 msg id</text>
 
-  <rect x="510" y="124" width="330" height="206" class="box edge"/>
-  <text x="526" y="148" class="label">Host → Terminal (12 messages)</text>
-  <text x="526" y="172" class="body mono">0x81 WELCOME · 0x82 REJECT</text>
-  <text x="526" y="191" class="body mono">0x83 FRAME · 0x8E TICKER · 0x8F VU</text>
-  <text x="526" y="210" class="body mono">0x86 REC_CTRL (Stop/Start/Cancel)</text>
-  <text x="526" y="229" class="body mono">0x87 TTS_CTRL · 0x88 TTS_PCM</text>
-  <text x="526" y="248" class="body mono">0x8A CHIME · 0x8B PWR · 0x8C VOL · 0x8D LED</text>
-  <text x="526" y="276" class="small">Priority scheduler: PING/PONG &gt; control &gt; TTS PCM</text>
-  <text x="526" y="293" class="small">interleaved with latest coalesced dirty-rect FRAME.</text>
+  <rect x="274" y="96" width="150" height="42" class="env"/>
+  <text x="349" y="114" text-anchor="middle" class="body mono" font-weight="700">seq (2 B)</text>
+  <text x="349" y="130" text-anchor="middle" class="tiny mono">u16 monotonic</text>
 
-  <path d="M378 190 L502 190" class="arrow" marker-end="url(#a)"/>
-  <text x="440" y="182" text-anchor="middle" class="tiny">uplink</text>
-  <path d="M502 256 L378 256" class="arrow" marker-end="url(#a)"/>
-  <text x="440" y="274" text-anchor="middle" class="tiny">downlink</text>
+  <rect x="430" y="96" width="180" height="42" class="env"/>
+  <text x="520" y="114" text-anchor="middle" class="body mono" font-weight="700">length (4 B)</text>
+  <text x="520" y="130" text-anchor="middle" class="tiny mono">u32 payload bytes</text>
 
-  <rect x="40" y="348" width="256" height="156" class="panel"/>
-  <text x="56" y="372" class="label">Authoritative HELLO</text>
-  <text x="56" y="394" class="small">Carries version=2, flags, geometry,</text>
-  <text x="56" y="411" class="small">id, board, firmware, and token.</text>
-  <text x="56" y="434" class="small">A fresh HELLO atomically replaces</text>
-  <text x="56" y="451" class="small">any prior socket for the same id.</text>
-  <text x="56" y="474" class="small">WELCOME clears OTA rollback pending.</text>
+  <rect x="616" y="96" width="272" height="42" class="env" stroke-dasharray="4 3"/>
+  <text x="752" y="114" text-anchor="middle" class="body mono" font-weight="700">payload (0..327,680 B)</text>
+  <text x="752" y="130" text-anchor="middle" class="tiny mono">UI_STATE · PCM · LZ4 FRAME · ctrl</text>
 
-  <rect x="312" y="348" width="256" height="156" class="panel"/>
-  <text x="328" y="372" class="label">Ordered Audio &amp; Display</text>
-  <text x="328" y="394" class="small">TTS_CTRL carries audio_id; firmware</text>
-  <text x="328" y="411" class="small">ignores stale END/STOP IDs.</text>
-  <text x="328" y="434" class="small">Display holds a 4-slot packet queue;</text>
-  <text x="328" y="451" class="small">full frames supersede queued deltas.</text>
-  <text x="328" y="474" class="small">TAP carries rev_lo to drop stale taps.</text>
+  <!-- UPLINK / DOWNLINK BOXES -->
+  <rect x="32" y="158" width="360" height="218" class="box device"/>
+  <text x="50" y="184" class="label">Terminal → Host (10 messages)</text>
+  <text x="50" y="210" class="body mono">0x01 HELLO       0x03 TELEMETRY</text>
+  <text x="50" y="230" class="body mono">0x04 TAP         0x09 INPUT</text>
+  <text x="50" y="250" class="body mono">0x0A SENSORS     0x05 REC_PCM</text>
+  <text x="50" y="270" class="body mono">0x07 REC_END     0x08 TTS_ACK</text>
+  <text x="50" y="290" class="body mono">0x0F PING        0x10 PONG</text>
+  <line x1="50" y1="308" x2="374" y2="308" stroke="var(--device-line)" stroke-opacity="0.35"/>
+  <text x="50" y="328" class="small">REC_PCM streams 20 ms (640 B) 16 kHz PCM FIFO from</text>
+  <text x="50" y="346" class="small">a 32-slot PSRAM SPSC ring, terminated by REC_END.</text>
 
-  <rect x="584" y="348" width="256" height="156" class="panel"/>
-  <text x="600" y="372" class="label">Liveness &amp; Contract</text>
-  <text x="600" y="394" class="small">5 s handshake · 75 s session timeout.</text>
-  <text x="600" y="411" class="small">Host PING every 12 s awake, 30 s asleep.</text>
-  <text x="600" y="434" class="small">Firmware reconnect backs off 1 s → 30 s.</text>
-  <text x="600" y="457" class="small">Verified byte-for-byte against</text>
-  <text x="600" y="474" class="small mono">proto_fixtures.h (20 fixtures).</text>
+  <rect x="528" y="158" width="360" height="218" class="box speech"/>
+  <text x="546" y="184" class="label">Host → Terminal (13 messages)</text>
+  <text x="546" y="210" class="body mono">0x81 WELCOME     0x82 REJECT</text>
+  <text x="546" y="230" class="body mono">0x90 UI_STATE    0x83 FRAME (LZ4)</text>
+  <text x="546" y="250" class="body mono">0x8E TICKER      0x8F VU</text>
+  <text x="546" y="270" class="body mono">0x86 REC_CTRL    0x87 TTS_CTRL</text>
+  <text x="546" y="290" class="body mono">0x88 TTS_PCM     0x8A..8D CHIME/PWR/VOL/LED</text>
+  <line x1="546" y1="308" x2="870" y2="308" stroke="var(--speech-line)" stroke-opacity="0.35"/>
+  <text x="546" y="328" class="small">Priority scheduler: PING/PONG &gt; control &gt; TTS PCM</text>
+  <text x="546" y="346" class="small">interleaved with latest coalesced UI_STATE / FRAME.</text>
+
+  <path d="M398 228 L522 228" class="arrow" marker-end="url(#a)"/>
+  <text x="460" y="219" text-anchor="middle" class="tiny mono">uplink</text>
+  <path d="M522 296 L398 296" class="arrow" marker-end="url(#a)"/>
+  <text x="460" y="314" text-anchor="middle" class="tiny mono">downlink</text>
+
+  <!-- 3 INVARIANT CARDS -->
+  <rect x="32" y="396" width="272" height="150" class="panel"/>
+  <text x="48" y="422" class="label">Authoritative HELLO</text>
+  <text x="48" y="445" class="small">Carries version=2, capability flags,</text>
+  <text x="48" y="463" class="small">panel geometry, id, board, fw, token.</text>
+  <text x="48" y="487" class="small">Fresh HELLO atomically replaces any</text>
+  <text x="48" y="505" class="small">prior socket for the same terminal id.</text>
+  <text x="48" y="529" class="small">WELCOME clears 45 s OTA rollback.</text>
+
+  <rect x="324" y="396" width="272" height="150" class="panel"/>
+  <text x="340" y="422" class="label">Local UI &amp; Ordered Audio</text>
+  <text x="340" y="445" class="small"><tspan class="mono">UI_STATE</tspan> (~120–350 B) drives shared</text>
+  <text x="340" y="463" class="small"><tspan class="mono">lark_ui</tspan> on-device at 60 FPS / 100 Hz VU.</text>
+  <text x="340" y="487" class="small">TTS_CTRL carries audio_id; firmware</text>
+  <text x="340" y="505" class="small">ignores stale END / STOP IDs.</text>
+  <text x="340" y="529" class="small">TAP carries rev_lo to drop stale taps.</text>
+
+  <rect x="616" y="396" width="272" height="150" class="panel"/>
+  <text x="632" y="422" class="label">Liveness &amp; Golden Parity</text>
+  <text x="632" y="445" class="small">5 s handshake · 75 s read timeout.</text>
+  <text x="632" y="463" class="small">Host PING every 12 s awake, 30 s asleep.</text>
+  <text x="632" y="487" class="small">Firmware reconnects 1 s → 30 s backoff.</text>
+  <text x="632" y="511" class="small">Byte-verified in C and Blood against</text>
+  <text x="632" y="529" class="small mono">proto_fixtures.h</text>
 </svg>

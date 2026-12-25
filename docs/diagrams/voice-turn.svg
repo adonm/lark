@@ -1,156 +1,167 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 560" width="880" height="560" role="img" aria-labelledby="voice-title voice-desc">
-  <title id="voice-title">One voice turn</title>
-  <desc id="voice-desc">A voice turn streams 20 ms 16 kHz PCM frames over TCP v2 into the native Blood host's local CPU Silero VAD v6.3 and Smart Turn v3.2 endpointing, pure-Blood Parakeet Unified EN STT, fast-path or direct lark_llm model turn, pure-Blood streamed Gradium Phonon TTS, and playback. Endpointing launches one quiet Parakeet STT probe at 180 ms of silence and commits after 400 ms when Smart Turn is at least 0.90, or at the 1.2 s cap while reusing any in-flight probe. Intercom and fast-path commands bypass the LLM entirely.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" width="920" height="560" role="img" aria-labelledby="voice-title voice-desc">
+  <title id="voice-title">One voice turn and endpointing clock</title>
+  <desc id="voice-desc">A voice turn streams 20 ms 16 kHz PCM frames over TCP v2 from ESP-VoCat into the native Blood host's Silero VAD v6.3 and Smart Turn v3.2 endpointing, pure-Blood Parakeet Unified EN 0.6B INT8 STT, fast-path or direct lark_llm SSE turn, lock-free pure-Blood Gradium Phonon 31M EN TTS with 32-tap Blackman-sinc 24 to 16 kHz resampling, and paced TCP speaker playback. Fast-path commands and intercom bypass the LLM entirely. The endpoint clock probes once at 180 ms of silence, commits at 400 ms when Smart Turn is at least 0.90, and caps at 1.2 s or 2.2 s for hesitant fragments.</desc>
   <style>
     svg {
-      --ink: #1f2328;
-      --muted: #5b6571;
-      --line: #7f8a97;
-      --bg: #ffffff;
-      --card: #ffffff;
-      --device: #fbe7d6;
-      --device-line: #b5663a;
-      --edge: #e4eef9;
-      --edge-line: #356da6;
-      --brain: #e1f1e8;
-      --brain-line: #357a5e;
-      --accent: #7355a3;
+      --bg: #fafaf8;
+      --surface: #ffffff;
+      --border: #d8dde4;
+      --ink: #14161a;
+      --muted: #5b6472;
+      --line: #7a8594;
+      --orange: #e84e14;
+      --device-bg: #fff3ec;
+      --device-line: #d96b38;
+      --speech-bg: #eef5fc;
+      --speech-line: #2f6db0;
+      --core-bg: #ecf7f2;
+      --core-line: #217a5e;
+      --accent: #6d52a8;
     }
     @media (prefers-color-scheme: dark) {
       svg {
-        --ink: #e6edf3;
-        --muted: #a7b1bd;
-        --line: #94a0ae;
-        --bg: #0d1117;
-        --card: #161b22;
-        --device: #3a2a20;
-        --device-line: #d08a5c;
-        --edge: #1d2b3b;
-        --edge-line: #78a9d8;
-        --brain: #1c3229;
-        --brain-line: #6fb99a;
-        --accent: #b59adb;
+        --bg: #0c0e12;
+        --surface: #14171e;
+        --border: #2a303d;
+        --ink: #f0f3f7;
+        --muted: #98a2b2;
+        --line: #8c97a8;
+        --orange: #ff6a2f;
+        --device-bg: #2d1c14;
+        --device-line: #e08252;
+        --speech-bg: #152333;
+        --speech-line: #66a3e0;
+        --core-bg: #132822;
+        --core-line: #4ec49e;
+        --accent: #a98ee0;
       }
     }
-    text {
-      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-      fill: var(--ink);
-    }
+    text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .title { font-size: 20px; font-weight: 650; }
-    .sub { font-size: 12.5px; fill: var(--muted); }
-    .label { font-size: 13px; font-weight: 650; }
-    .body { font-size: 11.5px; }
+    .eyebrow { font-size: 10px; font-weight: 700; letter-spacing: 0.12em; fill: var(--orange); }
+    .title { font-size: 19px; font-weight: 700; }
+    .sub { font-size: 12px; fill: var(--muted); }
+    .label { font-size: 12.5px; font-weight: 700; }
+    .body { font-size: 11px; }
     .small { font-size: 10.5px; fill: var(--muted); }
-    .tiny { font-size: 9.5px; fill: var(--muted); }
-    .box { stroke-width: 1.6; rx: 10; }
-    .device { fill: var(--device); stroke: var(--device-line); }
-    .edge { fill: var(--edge); stroke: var(--edge-line); }
-    .brain { fill: var(--brain); stroke: var(--brain-line); }
-    .panel { fill: var(--card); stroke: var(--line); stroke-width: 1.2; rx: 12; }
+    .tiny { font-size: 9.8px; fill: var(--muted); }
+    .box { stroke-width: 1.5; rx: 10; }
+    .device { fill: var(--device-bg); stroke: var(--device-line); }
+    .speech { fill: var(--speech-bg); stroke: var(--speech-line); }
+    .core { fill: var(--core-bg); stroke: var(--core-line); }
+    .panel { fill: var(--surface); stroke: var(--border); stroke-width: 1.2; rx: 12; }
     .arrow { stroke: var(--line); stroke-width: 1.5; fill: none; }
-    .spec { stroke: var(--accent); stroke-width: 1.4; fill: none; stroke-dasharray: 5 5; }
+    .spec { stroke: var(--accent); stroke-width: 1.4; fill: none; stroke-dasharray: 5 4; }
+    .fast { stroke: var(--orange); stroke-width: 1.5; fill: none; }
     .arrowhead { fill: var(--line); }
-    .tick { stroke: var(--line); stroke-width: 1; }
+    .arrowhead-o { fill: var(--orange); }
+    .arrowhead-p { fill: var(--accent); }
   </style>
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" class="arrowhead"/>
     </marker>
+    <marker id="ao" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="arrowhead-o"/>
+    </marker>
+    <marker id="ap" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="arrowhead-p"/>
+    </marker>
   </defs>
 
-  <rect x="0" y="0" width="880" height="560" fill="var(--bg)"/>
-  <text x="30" y="38" class="title">One voice turn</text>
-  <text x="30" y="60" class="sub">Local endpointing, Parakeet STT, and Phonon TTS run in-process in pure Blood; intercom &amp; fast-paths skip the LLM.</text>
+  <rect x="0" y="0" width="920" height="560" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
+  <text x="30" y="34" class="eyebrow mono">VOICE PIPELINE</text>
+  <text x="30" y="56" class="title">One voice turn, end to end</text>
+  <text x="890" y="54" text-anchor="end" class="small mono">100% local speech · lock-free parallel ONNX</text>
 
-  <path d="M312 100 L596 100" class="spec" marker-end="url(#a)"/>
-  <text x="454" y="92" text-anchor="middle" class="tiny">one quiet Parakeet STT probe after 180 ms silence; model speculates on non-filler transcript</text>
+  <!-- SPECULATION ARC -->
+  <path d="M396 116 L396 92 L546 92 L546 114" class="spec" marker-end="url(#ap)"/>
+  <text x="471" y="84" text-anchor="middle" class="tiny" fill="var(--accent)">180 ms quiet probe → speculative LLM turn</text>
 
-  <rect x="22" y="120" width="130" height="82" class="box device"/>
-  <text x="87" y="144" text-anchor="middle" class="label">Mic</text>
-  <text x="87" y="163" text-anchor="middle" class="body">tap, then speak</text>
-  <text x="87" y="181" text-anchor="middle" class="small">20 ms TCP PCM</text>
+  <!-- 6 PIPELINE STAGES -->
+  <rect x="26" y="118" width="128" height="82" class="box device"/>
+  <text x="90" y="142" text-anchor="middle" class="label">1 · Mic</text>
+  <text x="90" y="160" text-anchor="middle" class="body">Tap, then speak</text>
+  <text x="90" y="178" text-anchor="middle" class="tiny mono">20 ms TCP PCM</text>
 
-  <rect x="168" y="120" width="130" height="82" class="box edge"/>
-  <text x="233" y="144" text-anchor="middle" class="label">Endpoint</text>
-  <text x="233" y="163" text-anchor="middle" class="body">Silero VAD</text>
-  <text x="233" y="181" text-anchor="middle" class="small">Smart Turn gate</text>
+  <rect x="174" y="118" width="134" height="82" class="box speech"/>
+  <text x="241" y="142" text-anchor="middle" class="label">2 · Endpoint</text>
+  <text x="241" y="160" text-anchor="middle" class="body">Silero VAD + floor</text>
+  <text x="241" y="178" text-anchor="middle" class="tiny mono">Smart Turn v3.2</text>
 
-  <rect x="314" y="120" width="130" height="82" class="box edge"/>
-  <text x="379" y="144" text-anchor="middle" class="label">STT</text>
-  <text x="379" y="163" text-anchor="middle" class="body">Parakeet 0.6B</text>
-  <text x="379" y="181" text-anchor="middle" class="small">blood-onnx INT8</text>
+  <rect x="328" y="118" width="136" height="82" class="box speech"/>
+  <text x="396" y="142" text-anchor="middle" class="label">3 · STT</text>
+  <text x="396" y="160" text-anchor="middle" class="body">Parakeet 0.6B</text>
+  <text x="396" y="178" text-anchor="middle" class="tiny mono">INT8 · ~5.7× RT</text>
 
-  <rect x="460" y="120" width="130" height="82" class="box brain"/>
-  <text x="525" y="144" text-anchor="middle" class="label">Router / LLM</text>
-  <text x="525" y="163" text-anchor="middle" class="body">fast-path or</text>
-  <text x="525" y="181" text-anchor="middle" class="small">lark_llm SSE</text>
+  <rect x="484" y="118" width="134" height="82" class="box core"/>
+  <text x="551" y="142" text-anchor="middle" class="label">4 · Brain</text>
+  <text x="551" y="160" text-anchor="middle" class="body">Household LLM</text>
+  <text x="551" y="178" text-anchor="middle" class="tiny mono">lark_llm SSE</text>
 
-  <rect x="606" y="120" width="130" height="82" class="box edge"/>
-  <text x="671" y="144" text-anchor="middle" class="label">Speech</text>
-  <text x="671" y="163" text-anchor="middle" class="body">Phonon TTS</text>
-  <text x="671" y="181" text-anchor="middle" class="small">local 24 kHz PCM</text>
+  <rect x="638" y="118" width="136" height="82" class="box speech"/>
+  <text x="706" y="142" text-anchor="middle" class="label">5 · TTS</text>
+  <text x="706" y="160" text-anchor="middle" class="body">Phonon 31M EN</text>
+  <text x="706" y="178" text-anchor="middle" class="tiny mono">43 ms TTFB · 4× RT</text>
 
-  <rect x="752" y="120" width="106" height="82" class="box device"/>
-  <text x="805" y="144" text-anchor="middle" class="label">Playback</text>
-  <text x="805" y="163" text-anchor="middle" class="body">speaker</text>
-  <text x="805" y="181" text-anchor="middle" class="small">TTS_ACK</text>
+  <rect x="794" y="118" width="100" height="82" class="box device"/>
+  <text x="844" y="142" text-anchor="middle" class="label">6 · Play</text>
+  <text x="844" y="160" text-anchor="middle" class="body">Speaker</text>
+  <text x="844" y="178" text-anchor="middle" class="tiny mono">TTS_ACK</text>
 
-  <path d="M152 161 L164 161" class="arrow" marker-end="url(#a)"/>
-  <path d="M298 161 L310 161" class="arrow" marker-end="url(#a)"/>
-  <path d="M444 161 L456 161" class="arrow" marker-end="url(#a)"/>
-  <path d="M590 161 L602 161" class="arrow" marker-end="url(#a)"/>
-  <path d="M736 161 L748 161" class="arrow" marker-end="url(#a)"/>
+  <path d="M154 159 L170 159" class="arrow" marker-end="url(#a)"/>
+  <path d="M308 159 L324 159" class="arrow" marker-end="url(#a)"/>
+  <path d="M464 159 L480 159" class="arrow" marker-end="url(#a)"/>
+  <path d="M618 159 L634 159" class="arrow" marker-end="url(#a)"/>
+  <path d="M774 159 L790 159" class="arrow" marker-end="url(#a)"/>
 
-  <text x="87" y="222" text-anchor="middle" class="tiny">ES7210 +30 dB</text>
-  <text x="87" y="236" text-anchor="middle" class="tiny">32-slot PSRAM ring</text>
+  <!-- ZERO-LLM FAST PATH BYPASS -->
+  <path d="M396 202 L396 244 L706 244 L706 204" class="fast" marker-end="url(#ao)"/>
+  <rect x="386" y="232" width="330" height="24" rx="12" fill="var(--surface)" stroke="var(--orange)" stroke-width="1.2"/>
+  <text x="551" y="248" text-anchor="middle" class="tiny mono" fill="var(--orange)">ZERO-LLM FAST-PATH (intercom · timers · weather)</text>
 
-  <text x="233" y="222" text-anchor="middle" class="tiny">lark_onnx (pure Blood)</text>
-  <text x="233" y="236" text-anchor="middle" class="tiny">quiet probe only</text>
-  <text x="233" y="250" text-anchor="middle" class="tiny">400 ms / 1.2 s cap</text>
+  <text x="90" y="220" text-anchor="middle" class="tiny">ES7210 +30 dB</text>
+  <text x="90" y="234" text-anchor="middle" class="tiny">32-slot PSRAM ring</text>
 
-  <text x="379" y="222" text-anchor="middle" class="tiny">in-process Blood</text>
-  <text x="379" y="236" text-anchor="middle" class="tiny">~350 ms local</text>
-  <text x="379" y="250" text-anchor="middle" class="tiny">in-flight reuse</text>
+  <text x="241" y="220" text-anchor="middle" class="tiny">adaptive room floor</text>
+  <text x="241" y="234" text-anchor="middle" class="tiny">in-flight probe reuse</text>
 
-  <text x="525" y="222" text-anchor="middle" class="tiny">intercom = 0 LLM</text>
-  <text x="525" y="236" text-anchor="middle" class="tiny">owner_name speaker</text>
-  <text x="525" y="250" text-anchor="middle" class="tiny">long-lived session</text>
+  <text x="844" y="220" text-anchor="middle" class="tiny">1-ahead prefetch</text>
+  <text x="844" y="234" text-anchor="middle" class="tiny">32-tap sinc 16 kHz</text>
 
-  <text x="671" y="222" text-anchor="middle" class="tiny">~35 ms TTFB</text>
-  <text x="671" y="236" text-anchor="middle" class="tiny">250 ms prefill</text>
-  <text x="671" y="250" text-anchor="middle" class="tiny">1-ahead prefetch</text>
+  <!-- ENDPOINT DECISION CLOCK -->
+  <rect x="26" y="276" width="868" height="258" class="panel"/>
+  <text x="46" y="304" class="label">Endpoint decision clock</text>
+  <text x="46" y="322" class="small">Silence is measured from the last frame that was both Silero VAD-positive and above the adaptive room energy floor.</text>
 
-  <text x="805" y="222" text-anchor="middle" class="tiny">PCM over TCP</text>
-  <text x="805" y="236" text-anchor="middle" class="tiny">turn recorded</text>
+  <!-- Timeline bar -->
+  <line x1="68" y1="382" x2="852" y2="382" stroke="var(--border)" stroke-width="4" stroke-linecap="round"/>
+  <line x1="68" y1="382" x2="210" y2="382" stroke="var(--orange)" stroke-width="4" stroke-linecap="round"/>
 
-  <rect x="22" y="280" width="836" height="254" class="panel"/>
-  <text x="42" y="306" class="label">Endpoint decision clock</text>
-  <text x="42" y="324" class="small">Measured from the last frame that was both Silero VAD-positive and above the adaptive room floor.</text>
+  <circle cx="68" cy="382" r="5" fill="var(--ink)"/>
+  <text x="68" y="408" text-anchor="middle" class="tiny mono" font-weight="700">0 ms</text>
+  <text x="68" y="423" text-anchor="middle" class="tiny">last voiced</text>
 
-  <path d="M62 378 L822 378" class="arrow"/>
-  <path d="M62 370 L62 386" class="tick"/>
-  <text x="62" y="406" text-anchor="middle" class="tiny">0</text>
-  <text x="62" y="420" text-anchor="middle" class="tiny">last voiced</text>
+  <circle cx="132" cy="382" r="5" fill="var(--accent)"/>
+  <text x="132" y="362" text-anchor="middle" class="tiny mono" font-weight="700">180 ms</text>
+  <text x="132" y="348" text-anchor="middle" class="tiny">quiet probe</text>
 
-  <path d="M124 370 L124 386" class="tick"/>
-  <text x="124" y="360" text-anchor="middle" class="tiny">180 ms</text>
-  <text x="124" y="348" text-anchor="middle" class="tiny">speculate</text>
+  <circle cx="210" cy="382" r="6" fill="var(--orange)"/>
+  <text x="210" y="408" text-anchor="middle" class="tiny mono" font-weight="700">400 ms</text>
+  <text x="210" y="423" text-anchor="middle" class="tiny">quiet commit</text>
+  <text x="210" y="437" text-anchor="middle" class="tiny">Smart Turn ≥ 0.90</text>
 
-  <path d="M200 370 L200 386" class="tick"/>
-  <text x="200" y="406" text-anchor="middle" class="tiny">400 ms</text>
-  <text x="200" y="420" text-anchor="middle" class="tiny">quiet commit</text>
-  <text x="200" y="434" text-anchor="middle" class="tiny">Smart Turn ≥ 0.90</text>
+  <circle cx="496" cy="382" r="5" fill="var(--speech-line)"/>
+  <text x="496" y="362" text-anchor="middle" class="tiny mono" font-weight="700">1.2 s</text>
+  <text x="496" y="348" text-anchor="middle" class="tiny">standard cap</text>
 
-  <path d="M476 370 L476 386" class="tick"/>
-  <text x="476" y="360" text-anchor="middle" class="tiny">1.2 s</text>
-  <text x="476" y="348" text-anchor="middle" class="tiny">cap</text>
+  <circle cx="852" cy="382" r="5" fill="var(--line)"/>
+  <text x="852" y="408" text-anchor="middle" class="tiny mono" font-weight="700">2.2 s</text>
+  <text x="852" y="423" text-anchor="middle" class="tiny">hesitation cap</text>
+  <text x="852" y="437" text-anchor="middle" class="tiny">Smart Turn &lt; 0.25</text>
 
-  <path d="M822 370 L822 386" class="tick"/>
-  <text x="822" y="406" text-anchor="middle" class="tiny">2.2 s</text>
-  <text x="822" y="420" text-anchor="middle" class="tiny">hesitation cap</text>
-
-  <text x="42" y="466" class="small">Quiet commit also requires a complete trailing word: function words, articles, possessives, prepositions, auxiliaries, and fillers wait for the cap.</text>
-  <text x="42" y="486" class="small">Continuous speech commits at 20 s. Endpoint thresholds live in <tspan class="mono">blood/crates/lark_dsp/src/dsp.blood</tspan> and <tspan class="mono">blood/crates/lark_server/src/edge/capture.blood</tspan>.</text>
-  <text x="42" y="506" class="small">A stalled primary model is interrupted after 8 s and retried once on the fallback model.</text>
+  <line x1="46" y1="458" x2="874" y2="458" stroke="var(--border)" stroke-width="1"/>
+  <text x="46" y="480" class="small">• Quiet commit waits if the transcript ends on a conjunction, article, preposition, auxiliary, or filler ("and", "the", "um"…).</text>
+  <text x="46" y="499" class="small">• Continuous speech commits at 20 s; silent taps discard at 6 s; hard capture cap is 60 s. Tap <tspan font-weight="700">Send</tspan> to commit instantly.</text>
+  <text x="46" y="518" class="small">• A stalled primary model is interrupted after 8 s and retried once on the fallback model.</text>
 </svg>
