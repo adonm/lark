@@ -1116,6 +1116,55 @@ pub fn Router.on_commit(
         }
     }
 
+    // Entry 2.5: Preemptive speculative LLM hit (already completed during endpointing).
+    if !armed_reply {
+        if take_preemptive_hit(r, terminal_id, transcript, now_ms) is .Some(hit) {
+            let hit_t0 = std.perf.now_ns()
+            r.metrics.turns_total.inc()
+            r.metrics.preemptive_hits_total.inc()
+            r.metrics.llm_turn_ms.observe(hit.llm_ms.to_f64())
+            std.Log.info("larkd: turn: ${terminal_id} fast_path=false preemptive_hit=true llm_ms=${hit.llm_ms}")
+            let clear_effects: Vec<UiEffect> = []
+            Shared.with_mutex(r.state) { mut st =>
+                if st.terminals.remove(terminal_id) is .Some(t) {
+                    transition_mode(mut t, TerminalMode.Idle, "rec_ended", mut clear_effects)
+                    st.terminals.insert(terminal_id.clone(), move t)
+                    clear_effects.push(UiEffect.Notify)
+                }
+            }
+            apply_ui_effects(r, clear_effects)
+            let _ = r.speak_phrase(terminal_id, hit.reply, .Some(now_ms))
+            let sender = if station.owner_name.trim().is_empty() { station.name.clone() } else { station.owner_name.trim() }
+            Shared.with_mutex(r.state) { mut st =>
+                if (try st.db.append_message(lark_db.Message {
+                    id: "turn:${terminal_id}:${now_ms}:user",
+                    station_id: station.id.clone(),
+                    role: "user",
+                    sender,
+                    text: transcript.clone(),
+                    source: "voice",
+                    channel: "in_person",
+                    ts_ms: now_ms,
+                })) is .Err(_) { () }
+                if (try st.db.append_message(lark_db.Message {
+                    id: "turn:${terminal_id}:${now_ms + 1i64}:reply",
+                    station_id: station.id.clone(),
+                    role: "assistant",
+                    sender: "Lark",
+                    text: hit.reply.clone(),
+                    source: "voice",
+                    channel: "in_person",
+                    ts_ms: now_ms + 1i64,
+                })) is .Err(_) { () }
+            }
+            let e2e_ms = (std.perf.now_ns().saturating_sub(hit_t0)).to_f64() / 1_000_000.0
+            r.metrics.turn_e2e_ms.observe(e2e_ms)
+            return .Some(hit.reply)
+        }
+    } else {
+        r.clear_preemptive(terminal_id)
+    }
+
     // Entry 3: Shared household LLM turn via Brain.
     let prompt = Shared.with_mutex(r.state) { mut st =>
         let reply_to: Option<str> = match st.terminals.get_view(terminal_id) {

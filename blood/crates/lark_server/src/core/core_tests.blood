@@ -1593,3 +1593,37 @@ test "core: follow-up backchannel filter rejects conversational acknowledgements
     assert !is_follow_up_closer("Set a timer for 5 minutes")
     assert !is_follow_up_closer("What's the weather tomorrow?")
 }
+
+test "core: preemptive speculation guards mutating verbs and accelerates matching on_commit" {
+    assert is_safe_preemptive_candidate("Why is the sky blue during sunset?")
+    assert is_safe_preemptive_candidate("How many grams in a cup of flour?")
+    assert !is_safe_preemptive_candidate("Set a timer for 5 minutes")
+    assert !is_safe_preemptive_candidate("Tell Kitchen dinner is ready")
+    assert !is_safe_preemptive_candidate("Add milk to shopping list")
+    assert !is_safe_preemptive_candidate("okay")
+
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let tmp = std.test.TempDir.with_prefix("lark-preemptive")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db = lark_db.LarkDb.open(std.path.join(tmp.path(), "lark.db"))?
+        let router = Router.new(RouterConfig { data_dir: tmp.path().clone() }, move db)
+        defer Router.release(move router)
+
+        let info = lark_edge.TerminalInfo { id: "vocat-pre", board: "vocat", firmware: "0.36.0", width: 360u16, height: 360u16, round: true }
+        router.on_terminal_connected(info)
+        let now_ms = 1_795_651_220_000i64
+        store_preemptive_entry(router, "vocat-pre", PreemptiveResult {
+            norm_transcript: normalize_phrase_for_match("Why is the sky blue?"),
+            created_ms: now_ms - 250i64,
+            reply: "Rayleigh scattering scatters shorter blue wavelengths more strongly.",
+            llm_ms: 190u64,
+        })
+        let ans = provide { RouterToolHost(router.tool_host_box()) } {
+            router.on_commit("vocat-pre", "Why is the sky blue?", .Some(now_ms))
+        }
+        assert ans == .Some("Rayleigh scattering scatters shorter blue wavelengths more strongly.")
+        let m = router.metrics_summary()
+        assert m.preemptive_hits_total == 1u64
+        assert m.turns_total == 1u64
+    }
+}

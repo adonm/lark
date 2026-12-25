@@ -487,7 +487,8 @@ priv fn release_router_slot(move slot: Shared<Mutex<Option<lark_core.Router>>>)
 }
 
 priv enum TurnJob {
-    Commit { terminal_id: str, transcript: str, follow_up: bool },
+    Speculate { terminal_id: str, transcript: str },
+    Commit { terminal_id: str, transcript: str, speech_at_ms: u64, follow_up: bool },
     NotCaught { terminal_id: str, had_speech: bool, follow_up: bool },
     DelayedRec { terminal_id: str, follow_up: bool, expected_gen: u64 },
     ScheduleFollowUp { terminal_id: str, expected_gen: u64 },
@@ -499,11 +500,21 @@ priv fn execute_turn_job(
     flags: view Shared<DaemonFlags>,
 ) needs { std.Log, http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
     match job {
-        .Commit { terminal_id, transcript, follow_up } => {
+        .Speculate { terminal_id, transcript } => {
+            if router.on_speculate(terminal_id, transcript) {
+                log_daemon("speculate: ${terminal_id} primed text=\"${transcript}\"")
+            }
+        }
+        .Commit { terminal_id, transcript, speech_at_ms, follow_up } => {
+            let now_ms = std.sys.Clock.now() / 1_000_000u64
+            if speech_at_ms > 0u64 && now_ms > speech_at_ms {
+                router.observe_endpoint_wait_ms(now_ms - speech_at_ms)
+            }
             log_daemon("commit: ${terminal_id} follow_up=${follow_up} text=\"${transcript}\"")
             let _ = router.on_commit(terminal_id, transcript, .None, follow_up)
         }
         .NotCaught { terminal_id, had_speech, follow_up } => {
+            router.clear_preemptive(terminal_id)
             log_daemon("not_caught: ${terminal_id} had_speech=${had_speech} follow_up=${follow_up}")
             router.on_not_caught(terminal_id, .None, lark_core.NotCaughtOptions { had_speech, follow_up })
         }
@@ -636,6 +647,7 @@ priv fn run_edge_event_pump(
                             let _ = turn_sink.try_send(.Commit {
                                 terminal_id: terminal_id.clone(),
                                 transcript: arg.trim(),
+                                speech_at_ms: 0u64,
                                 follow_up: false,
                             })
                         }
@@ -650,10 +662,17 @@ priv fn run_edge_event_pump(
                         })
                         enqueue_fast_work(turn_sink, work)
                     }
-                    .Commit { terminal_id, transcript, follow_up, .. } => {
+                    .Speculate { terminal_id, transcript, .. } => {
+                        let _ = turn_sink.try_send(.Speculate {
+                            terminal_id: terminal_id.clone(),
+                            transcript: transcript.clone(),
+                        })
+                    }
+                    .Commit { terminal_id, transcript, speech_at_ms, follow_up, .. } => {
                         let _ = turn_sink.try_send(.Commit {
                             terminal_id: terminal_id.clone(),
                             transcript: transcript.clone(),
+                            speech_at_ms,
                             follow_up,
                         })
                     }

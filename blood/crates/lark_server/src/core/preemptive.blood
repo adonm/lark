@@ -1,0 +1,184 @@
+/// Preemptive speculative LLM generation triggered by the 180 ms quiet STT probe
+/// (`EdgeEvent.Speculate`), overlapping LLM TTFT with Smart Turn endpointing (LiveKit pattern).
+namespace lark_core
+
+/// Maximum age (ms) of a completed speculative reply before `on_commit` discards it.
+pub const PREEMPTIVE_TTL_MS: i64 = 8_000i64
+
+/// Cached speculative reply produced during endpointing for one terminal.
+@derive(std.Eq, std.Show)
+pub struct PreemptiveResult {
+    pub norm_transcript: str,
+    pub created_ms: i64,
+    pub reply: str,
+    pub llm_ms: u64,
+}
+
+priv fn has_word_token(words: [str], needle: str) -> bool {
+    for w in words {
+        if w == needle { return true }
+    }
+    false
+}
+
+/// Returns `true` when `transcript` is a safe, read-only conversational candidate for
+/// preemptive LLM speculation (rejects short fragments, closers, and mutating action verbs).
+pub fn is_safe_preemptive_candidate(transcript: str) -> bool {
+    let norm = normalize_phrase_for_match(transcript)
+    if norm.len() < 12u64 || is_follow_up_closer(norm) {
+        return false
+    }
+    let raw_words = norm.split(" ")
+    let words: Vec<str> = []
+    for w in raw_words {
+        let t = w.trim()
+        if !t.is_empty() { words.push(t) }
+    }
+    if words.len() < 3u64 {
+        return false
+    }
+    // Never speculatively trigger tool mutations (timers, notes, calendar, intercom, audio, device control).
+    let blocked: [str; 31] = [
+        "set", "add", "delete", "remove", "cancel", "clear", "remind", "timer", "timers",
+        "alarm", "tell", "announce", "broadcast", "play", "stop", "turn", "save",
+        "remember", "forget", "run", "start", "put", "create", "schedule", "change",
+        "update", "rename", "dim", "bright", "volume", "louder",
+    ]
+    for b in blocked {
+        if has_word_token(words.view_of(), b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Records an observed endpointing silence wait (`ms`) into `LarkMetrics.endpoint_wait_ms`.
+pub fn Router.observe_endpoint_wait_ms(r: Router, wait_ms: u64) {
+    if wait_ms > 0u64 && wait_ms <= 30_000u64 {
+        r.metrics.endpoint_wait_ms.observe(wait_ms.to_f64())
+    }
+}
+
+/// Clears any pending preemptive speculative reply cached for `terminal_id`.
+pub fn Router.clear_preemptive(r: Router, terminal_id: str) {
+    Shared.with_mutex(r.state) { mut st =>
+        let _ = st.preemptive.remove(terminal_id)
+    }
+}
+
+/// Stores a completed preemptive reply for `terminal_id`.
+priv fn store_preemptive_entry(r: Router, terminal_id: str, entry: PreemptiveResult) {
+    Shared.with_mutex(r.state) { mut st =>
+        st.preemptive.insert(terminal_id.clone(), entry.clone())
+    }
+}
+
+/// Pops a valid, matching preemptive reply for `(terminal_id, transcript)` if within TTL.
+pub fn take_preemptive_hit(
+    r: Router,
+    terminal_id: str,
+    transcript: str,
+    now_ms: i64,
+) -> Option<PreemptiveResult> {
+    let norm = normalize_phrase_for_match(transcript)
+    Shared.with_mutex(r.state) { mut st =>
+        let .Some(entry) = st.preemptive.remove(terminal_id) else { return .None }
+        if entry.norm_transcript == norm
+            && !entry.reply.trim().is_empty()
+            && now_ms >= entry.created_ms
+            && (now_ms - entry.created_ms) <= PREEMPTIVE_TTL_MS {
+            .Some(move entry)
+        } else {
+            .None
+        }
+    }
+}
+
+/// Speculatively runs a read-only conversational LLM prompt when the 180 ms quiet STT probe
+/// produces a safe candidate, caching the answer so `on_commit` can start Phonon TTS immediately.
+pub fn Router.on_speculate(
+    r: Router,
+    terminal_id: str,
+    transcript_raw: str,
+    now_ms_opt: Option<i64> = .None,
+) -> bool
+    needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let transcript = transcript_raw.trim()
+    if !is_safe_preemptive_candidate(transcript) {
+        return false
+    }
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let norm = normalize_phrase_for_match(transcript)
+
+    let prep: Option<(str, str)> = Shared.with_mutex(r.state) { mut st =>
+        if st.closed { return .None }
+        let .Some(t) = st.terminals.get_view(terminal_id) else { return .None }
+        // Only speculate while actively recording a non-intercom turn without an armed DC reply.
+        let rec_ok = match t.mode {
+            .Recording { intercom_target: .None, .. } => true,
+            _ => false,
+        }
+        if !rec_ok { return .None }
+        if t.reply is .Some(rep) && now_ms <= rep.armed_until {
+            return .None
+        }
+        if st.preemptive.get_view(terminal_id) is .Some(existing) && existing.norm_transcript == norm {
+            return .None
+        }
+        let all_stations = (try st.db.list_stations()).ok() ?? []
+        let known = known_intercom_targets(all_stations.view_of())
+        if match_fast_path(transcript, known.view_of()).is_some() {
+            return .None
+        }
+        let st_opt = (try st.db.get_station(t.station_id)).ok() ?? .None
+        let .Some(station) = st_opt else { return .None }
+        let prompt = format_turn_prompt(
+            mut st.db,
+            TurnPromptInput {
+                text: transcript.clone(),
+                station: .Some(station.clone()),
+                speaker: if station.owner_name.trim().is_empty() { .None } else { .Some(station.owner_name.trim()) },
+            },
+            .Some(t),
+            st.weather.clone(),
+            now_ms,
+            st.tz_offset_secs,
+            st.tz_name,
+        )
+        .Some((station.id.clone(), prompt))
+    }
+
+    let .Some((station_id, prompt)) = prep else {
+        return false
+    }
+
+    let t0 = std.perf.now_ns()
+    let ans = match (try r.run_brain_prompt(station_id, prompt, .Some(now_ms))) {
+        .Ok(s) => s.trim(),
+        .Err(_) => return false,
+    }
+    if ans.is_empty() {
+        return false
+    }
+    let llm_ms = (std.perf.now_ns().saturating_sub(t0)) / 1_000_000u64
+
+    // Only keep the speculative reply if the terminal is still recording (not already committed/idle).
+    let stored = Shared.with_mutex(r.state) { mut st =>
+        let still_rec = match st.terminals.get_view(terminal_id) {
+            .Some(t) => t.mode is .Recording { .. },
+            .None => false,
+        }
+        if still_rec {
+            st.preemptive.insert(terminal_id.clone(), PreemptiveResult {
+                norm_transcript: norm,
+                created_ms: wall_now_ms(),
+                reply: ans,
+                llm_ms,
+            })
+            true
+        } else {
+            false
+        }
+    }
+    stored
+}
