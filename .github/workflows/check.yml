@@ -31,20 +31,21 @@ jobs:
       - name: Install host check tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld ffmpeg gcc
+          sudo apt-get install -y --no-install-recommends clang lld gcc
       - name: Cache Blood toolchain
         id: blood-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ~/.blood/toolchains/v0.0.22
-          key: ${{ runner.os }}-blood-v0.0.22
+          key: ${{ runner.os }}-blood-v0.0.22-v2
       - name: Install Blood v0.0.22
         env:
           CACHE_HIT: ${{ steps.blood-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           dest="$HOME/.blood/toolchains/v0.0.22"
-          if [[ "$CACHE_HIT" != "true" || ! -x "$dest/blood" ]]; then
+          if [[ "$CACHE_HIT" != "true" || ! -x "$dest/blood" || ! -s "$dest/std-store/sysroot.k2" ]]; then
+            rm -rf "$dest"
             mkdir -p "$dest"
             archive="$RUNNER_TEMP/blood-0.0.22-linux-x86_64.tar.gz"
             curl -fsSL -o "$archive" \
@@ -52,11 +53,13 @@ jobs:
             printf '%s  %s\n' \
               'f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b' \
               "$archive" | sha256sum -c -
-            tar -xzf "$archive" -C "$dest" --strip-components=1
+            tar -xzf "$archive" -C "$dest"
           fi
+          test -x "$dest/blood"
+          test -s "$dest/std-store/sysroot.k2"
           printf '%s\n' "$dest" >> "$GITHUB_PATH"
       - name: Cache Blood packages
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: blood/.blood/pkgs
           key: ${{ runner.os }}-blood-pkgs-${{ hashFiles('blood/package.lock') }}
@@ -88,19 +91,24 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Install host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
       - name: Cache Blood toolchain
         id: blood-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ~/.blood/toolchains/v0.0.22
-          key: ${{ runner.os }}-blood-v0.0.22
+          key: ${{ runner.os }}-blood-v0.0.22-v2
       - name: Install Blood v0.0.22
         env:
           CACHE_HIT: ${{ steps.blood-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           dest="$HOME/.blood/toolchains/v0.0.22"
-          if [[ "$CACHE_HIT" != "true" || ! -x "$dest/blood" ]]; then
+          if [[ "$CACHE_HIT" != "true" || ! -x "$dest/blood" || ! -s "$dest/std-store/sysroot.k2" ]]; then
+            rm -rf "$dest"
             mkdir -p "$dest"
             archive="$RUNNER_TEMP/blood-0.0.22-linux-x86_64.tar.gz"
             curl -fsSL -o "$archive" \
@@ -108,11 +116,13 @@ jobs:
             printf '%s  %s\n' \
               'f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b' \
               "$archive" | sha256sum -c -
-            tar -xzf "$archive" -C "$dest" --strip-components=1
+            tar -xzf "$archive" -C "$dest"
           fi
+          test -x "$dest/blood"
+          test -s "$dest/std-store/sysroot.k2"
           printf '%s\n' "$dest" >> "$GITHUB_PATH"
       - name: Cache Blood packages
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: blood/.blood/pkgs
           key: ${{ runner.os }}-blood-pkgs-${{ hashFiles('blood/package.lock') }}
@@ -124,7 +134,7 @@ jobs:
           mkdir -p bin
           blood build lark_cli.main -o bin/lark
       - name: Restore ESP-IDF image
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/idf.tar
           key: idf-release-v5.5-882e5083f193
@@ -137,12 +147,12 @@ jobs:
               docker save -o "$RUNNER_TEMP/idf.tar" docker.io/espressif/idf:release-v5.5
           fi
       - name: Restore managed components
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: firmware/managed_components
           key: idf-components-${{ hashFiles('firmware/dependencies.lock') }}
       - name: Restore idf.py ccache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ~/.cache/lark-ccache
           key: ccache-idf-v5.5-${{ github.sha }}
@@ -152,7 +162,7 @@ jobs:
         run: cp firmware/sdkconfig.local.example firmware/sdkconfig.local
       - name: Build vocat firmware
         run: ./blood/bin/lark fw build
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: firmware
           retention-days: 7
