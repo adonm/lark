@@ -1026,17 +1026,17 @@ pub fn render_remote_htmx_partials(
     render_flash_banner(mut h, flash.tone, flash.msg)
     h.close("hx-partial")
 
-    h.open("hx-partial", [("hx-target", "#header-status"), ("hx-swap", "morph")])
+    h.open("hx-partial", [("hx-target", "#header-status"), ("hx-swap", "outerMorph")])
     render_header_status(mut h, snap)
     h.close("hx-partial")
 
-    h.open("hx-partial", [("hx-target", "#remote-tab-body"), ("hx-swap", "morph")])
+    h.open("hx-partial", [("hx-target", "#remote-tab-body"), ("hx-swap", "outerMorph")])
     h.open("div", [("id", "remote-tab-body")])
     render_tab_body_inner(mut h, router, scope, snap, req, raw_token, flash.tab)
     h.close("div")
     h.close("hx-partial")
 
-    h.open("hx-partial", [("hx-target", "#footer-status"), ("hx-swap", "morph")])
+    h.open("hx-partial", [("hx-target", "#footer-status"), ("hx-swap", "outerMorph")])
     render_footer_status(mut h, snap, scope)
     h.close("hx-partial")
 
@@ -1054,7 +1054,7 @@ pub fn render_remote_tab_htmx_partials(
     let active_tab = normalize_remote_tab(req.query_param("tab") ?? "status")
     let h = html.Buffer.new()
 
-    h.open("hx-partial", [("hx-target", "#tabs-nav"), ("hx-swap", "morph")])
+    h.open("hx-partial", [("hx-target", "#tabs-nav"), ("hx-swap", "outerMorph")])
     render_tabs_nav(mut h, active_tab)
     h.close("hx-partial")
 
@@ -1062,17 +1062,17 @@ pub fn render_remote_tab_htmx_partials(
     render_flash_banner(mut h, (req.query_param("flash") ?? "").trim(), (req.query_param("msg") ?? "").trim())
     h.close("hx-partial")
 
-    h.open("hx-partial", [("hx-target", "#header-status"), ("hx-swap", "morph")])
+    h.open("hx-partial", [("hx-target", "#header-status"), ("hx-swap", "outerMorph")])
     render_header_status(mut h, snap)
     h.close("hx-partial")
 
-    h.open("hx-partial", [("hx-target", "#remote-tab-body"), ("hx-swap", "morph")])
+    h.open("hx-partial", [("hx-target", "#remote-tab-body"), ("hx-swap", "outerMorph")])
     h.open("div", [("id", "remote-tab-body")])
     render_tab_body_inner(mut h, router, scope, snap, req, raw_token, active_tab)
     h.close("div")
     h.close("hx-partial")
 
-    h.open("hx-partial", [("hx-target", "#footer-status"), ("hx-swap", "morph")])
+    h.open("hx-partial", [("hx-target", "#footer-status"), ("hx-swap", "outerMorph")])
     render_footer_status(mut h, snap, scope)
     h.close("hx-partial")
 
@@ -1100,17 +1100,17 @@ pub fn render_remote_sse_partials(
     }
     let h = html.Buffer.new()
 
-    h.open("hx-partial", [("hx-target", "#header-status"), ("hx-swap", "morph")])
+    h.open("hx-partial", [("hx-target", "#header-status"), ("hx-swap", "outerMorph")])
     render_header_status(mut h, snap)
     h.close("hx-partial")
 
-    h.open("hx-partial", [("hx-target", "#remote-tab-body"), ("hx-swap", "morph")])
+    h.open("hx-partial", [("hx-target", "#remote-tab-body"), ("hx-swap", "outerMorph")])
     h.open("div", [("id", "remote-tab-body")])
     render_tab_body_inner(mut h, router, scope, snap, dummy_req, raw_token, safe_tab)
     h.close("div")
     h.close("hx-partial")
 
-    h.open("hx-partial", [("hx-target", "#footer-status"), ("hx-swap", "morph")])
+    h.open("hx-partial", [("hx-target", "#footer-status"), ("hx-swap", "outerMorph")])
     render_footer_status(mut h, snap, scope)
     h.close("hx-partial")
 

@@ -67,18 +67,22 @@
     syncFieldAria(e.target, false);
   }, true);
 
-  // Wall-calendar bulk paste parser & editable preview table
-  var pasteForm = document.getElementById("cal-paste-form");
-  var pasteText = document.getElementById("cal-paste-text");
-  var btnQuick = document.getElementById("cal-btn-quick");
-  var btnLlm = document.getElementById("cal-btn-llm");
-  var btnSave = document.getElementById("cal-btn-save");
-  var btnClear = document.getElementById("cal-btn-clear");
-  var statusEl = document.getElementById("cal-parse-status");
-  var previewWrap = document.getElementById("cal-preview-wrap");
-  var previewBody = document.getElementById("cal-preview-body");
+  // Wall-calendar bulk paste parser & editable preview table (re-bound after HTMX 4 tab morphs)
+  function initCalPaste() {
+    var pasteForm = document.getElementById("cal-paste-form");
+    var pasteText = document.getElementById("cal-paste-text");
+    var btnQuick = document.getElementById("cal-btn-quick");
+    var btnLlm = document.getElementById("cal-btn-llm");
+    var btnSave = document.getElementById("cal-btn-save");
+    var btnClear = document.getElementById("cal-btn-clear");
+    var statusEl = document.getElementById("cal-parse-status");
+    var previewWrap = document.getElementById("cal-preview-wrap");
+    var previewBody = document.getElementById("cal-preview-body");
 
-  if (pasteForm && pasteText && btnQuick && btnLlm && btnSave && previewWrap && previewBody) {
+    if (!pasteForm || pasteForm.dataset.calBound === "1" || !pasteText || !btnQuick || !btnLlm || !btnSave || !previewWrap || !previewBody) {
+      return;
+    }
+    pasteForm.dataset.calBound = "1";
     var csrfInput = pasteForm.querySelector('input[name="csrf_token"]');
     var getToken = function () { return csrfInput ? csrfInput.value : ""; };
     var setStatus = function (msg) {
@@ -299,12 +303,18 @@
         });
     });
   }
+  initCalPaste();
+  document.addEventListener("htmx:after:swap", function () {
+    document.querySelectorAll('input[type="range"][data-readout]').forEach(syncRangeEl);
+    initCalPaste();
+  });
 
   // Preserve user typing/preview during background HTMX 4 SSE HTML morphs (always allow ui_state).
   document.addEventListener("htmx:sse:before:message", function (ev) {
     var msg = ev.detail && ev.detail.message;
     if (!msg || msg.event) return;
-    if (previewWrap && !previewWrap.hidden) {
+    var activePreview = document.getElementById("cal-preview-wrap");
+    if (activePreview && !activePreview.hidden) {
       ev.detail.cancelled = true;
       return;
     }

@@ -599,10 +599,12 @@ test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machi
                     .Some("wasm_r status=${wasm_r.status} len=${wasm_r.body.len()}")
                 } else if tab_r.status != 200u16 {
                     .Some("tab_r status=${tab_r.status}")
-                } else if !tab_html.contains("<hx-partial hx-target=\"#tabs-nav\"") {
-                    .Some("tab_html missing tabs-nav partial")
-                } else if !tab_html.contains("<hx-partial hx-target=\"#remote-tab-body\"") {
-                    .Some("tab_html missing tab-body partial")
+                } else if !tab_html.contains("<hx-partial hx-target=\"#tabs-nav\" hx-swap=\"outerMorph\"") {
+                    .Some("tab_html missing tabs-nav outerMorph partial")
+                } else if tab_html.contains("hx-swap=\"morph\"") {
+                    .Some("tab_html must use HTMX 4 outerMorph, not invalid morph")
+                } else if !tab_html.contains("<hx-partial hx-target=\"#remote-tab-body\" hx-swap=\"outerMorph\"") {
+                    .Some("tab_html missing tab-body outerMorph partial")
                 } else if !tab_html.contains("<hx-partial hx-target=\"#sse-bridge\"") {
                     .Some("tab_html missing sse-bridge partial")
                 } else if tab_html.contains("id=\"vocat-dock\"") {
