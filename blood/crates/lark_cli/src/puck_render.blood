@@ -1045,6 +1045,20 @@ pub fn run_puck_render(repo_dir: str) -> str needs { std.sys.Fs, std.sys.Clock, 
     append_esp32_c5(mut exp_tris, m_e_c5, GRP_ESP32_C5)
     append_fpc_antenna(mut exp_tris, m_e_fpc, GRP_FPC_ANT)
     append_stl_mesh(mut exp_tris, stl_back.view_of(), m_e_rear, MAT_PA12_SLATE, GRP_REAR_PLATE, 32.0f32)?
+    // Silicone O-ring sealing cord (2 mm orange-red silicone loop + bulkhead seal) & 4x M3 rear screws
+    let g_y = PUCK_REAR_Y + y_rear - 10.0f32
+    append_box(mut exp_tris, math.Mat4.IDENTITY, 164.0f32, 2.0f32, 2.0f32, 0.0f32, g_y, 7.0f32, MAT_ORANGE, GRP_REAR_PLATE)
+    append_box(mut exp_tris, math.Mat4.IDENTITY, 164.0f32, 2.0f32, 2.0f32, 0.0f32, g_y, PUCK_H - 7.0f32, MAT_ORANGE, GRP_REAR_PLATE)
+    append_box(mut exp_tris, math.Mat4.IDENTITY, 2.0f32, 2.0f32, 72.0f32, -82.0f32, g_y, PUCK_H * 0.5f32, MAT_ORANGE, GRP_REAR_PLATE)
+    append_box(mut exp_tris, math.Mat4.IDENTITY, 2.0f32, 2.0f32, 72.0f32, 82.0f32, g_y, PUCK_H * 0.5f32, MAT_ORANGE, GRP_REAR_PLATE)
+    append_box(mut exp_tris, math.Mat4.IDENTITY, 2.0f32, 2.0f32, 72.0f32, 9.0f32, g_y, PUCK_H * 0.5f32, MAT_ORANGE, GRP_REAR_PLATE)
+    for sx in [-75.5f32, 75.5f32] {
+        for sz in [13.0f32, PUCK_H - 13.0f32] {
+            let sm = math.Mat4.from_translation(v3(sx, PUCK_D * 0.5f32 + y_rear + 18.0f32, sz)).mul(math.Mat4.from_rotation_x(deg2rad(90.0f32)))
+            append_frustum(mut exp_tris, sm, 3.0f32, 1.5f32, 0.0f32, 2.0f32, 14u32, true, false, false, MAT_STEEL, GRP_REAR_PLATE, 30.0f32)
+            append_frustum(mut exp_tris, sm, 1.5f32, 1.5f32, 2.0f32, 9.5f32, 14u32, false, true, false, MAT_STEEL, GRP_REAR_PLATE, 30.0f32)
+        }
+    }
 
     let exp_subject_end = exp_tris.len()
     let (exp_cam, exp_target) = auto_fit_camera(

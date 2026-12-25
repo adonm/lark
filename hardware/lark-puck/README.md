@@ -11,14 +11,9 @@ RF to **dual-band 2.4/5 GHz Wi-Fi 6 with an external adhesive FPC antenna**.
 
 ![Lark Puck Rev H — Zero-Custom-PCB Exploded Assembly](renders/puck_exploded.jpg)
 
+![Lark Puck Rev H — OpenCASCADE B-rep Engineering Blueprint](renders/blueprint.svg)
+
 ![Zero-Custom-PCB Wiring Diagram](renders/wiring.svg)
-
-<details>
-<summary>OpenSCAD CAD orthographic &amp; internal clearance drawing</summary>
-
-![Acoustic Enclosure & Cutaway](renders/enclosure_views.png)
-
-</details>
 
 ## Why Rev H drops the custom PCB
 
@@ -45,7 +40,7 @@ RF to **dual-band 2.4/5 GHz Wi-Fi 6 with an external adhesive FPC antenna**.
 | **Halo Ring** | **50 mm 12-LED `SK6812RGBW` (3000K warm-white) ring** | Drops into Ø 51.0 mm recess behind frosted SLA diffuser (`3` wires) | ~A$6 |
 | **Tactile Controls** | **Alps `EC11E`** (`7 mm` M7 bushing, `6 mm` D-shaft) + **miniature panel-mount SPDT slide switch (`SS-12D00G3`)** | Volume/PTT dial in airtight top-right pocket; physical mute slider on left wall | ~A$8 |
 | **Power & Fasteners** | Panel-mount **90° USB-C extender** (bolts to rear plate → plugs into ESP32-C5 USB-C), **5V 3A USB-C PSU**, female-to-female DuPont jumpers, `2 mm` silicone O-ring cord, `2 mm` EPDM driver gasket, neoprene mic washers, `4 g` polyfil, neutral-cure RTV silicone, `12× M3×4×5` heat-set inserts, `M3×8` & `M3×6` screws, `2× M2×6` screws (mute switch), `4× Ø12 mm` silicone feet | Core Electronics / Jaycar / Bunnings | ~A$22 |
-| **3D-Printed Enclosure** | JLC3DP: `01`, `02`, `06`, `07` in **MJF PA12 Matte Black**; `03` in **SLA 8001 Frosted**; `04` in **MJF Black / CNC Al**; `05` in **Signal Orange** | Compiled from [cad/enclosure.scad](cad/enclosure.scad) via `scripts/gen_cad.py` | ~A$45 |
+| **3D-Printed Enclosure** | JLC3DP: `01`, `02`, `06`, `07` in **MJF PA12 Matte Black**; `03` in **SLA 8001 Frosted**; `04` in **MJF Black / CNC Al**; `05` in **Signal Orange** | OpenCASCADE B-rep CAD via [scripts/build_cad.py](scripts/build_cad.py) (`STEP` + `GLB` + smooth `STL`) | ~A$45 |
 
 ## Pin-to-Pin Wiring (Waveshare `ESP32-C5-WIFI6-KIT`)
 
@@ -66,27 +61,36 @@ without a LiPo):
 
 ## 3D-Printed Parts & Regeneration
 
-All 7 STLs under [cad/](cad/) are compiled directly from
-[cad/enclosure.scad](cad/enclosure.scad) and verified watertight 1-shell
-2-manifold with 9/9 OpenSCAD CSG zero-collision proofs:
+All 7 smooth STLs, the factory-ready multi-body NURBS STEP assembly
+([cad/lark_puck_rev_h.step.gz](cad/lark_puck_rev_h.step.gz)), the multi-material
+3D viewer assembly ([cad/lark_puck_rev_h.glb.gz](cad/lark_puck_rev_h.glb.gz)),
+and the hidden-line-removed orthographic/section drawing
+([renders/blueprint.svg](renders/blueprint.svg)) are compiled directly in
+**OpenCASCADE (`build123d`)** with continuous `R=2.8 mm` 3D perimeter edge
+fillets, `0.7 mm × 45°` machined twin-circle bezel chamfers, and **10/10
+analytical B-rep zero-collision proofs (`0.000 mm³`)**:
 
-- `01_unibody_monolith.stl` — seamless 18° Braun shell with `ESP32-C5` floor
-  cradle, ReSpeaker ceiling cradle, airtight `EC11E` pocket, and sealed speaker
-  bay.
-- `02_rear_service_plate.stl` — silicone-gasketed rear plate with USB-C
-  extender cutout and flat upper-left inner zone for the adhesive 2.4/5 GHz
-  FPC antenna.
+- `01_unibody_monolith.stl` — seamless 18° filleted Braun shell with `ESP32-C5`
+  floor cradle, ReSpeaker ceiling cradle, airtight `EC11E` pocket, and sealed
+  `~440 mL` effective speaker bay (`Q_tc ≈ 0.91` w/ 4 g polyfil).
+- `02_rear_service_plate.stl` — silicone-gasketed rear plate with 0.4 mm reveal
+  bevel, USB-C extender cutout, and flat upper-left inner zone for the adhesive
+  2.4/5 GHz FPC antenna.
 - `03_screen_halo_diffuser.stl` — flush Ø 55 mm frosted SLA halo ring.
-- `04_knurled_volume_knob.stl` — low-profile tactile dial for Alps `EC11E`.
-- `05_braun_mute_slider_cap.stl` — Signal-Orange slider cap for `SS-12D00G3`.
+- `04_knurled_volume_knob.stl` — 24-flute tactile anodized aluminum dial for
+  Alps `EC11E`.
+- `05_braun_mute_slider_cap.stl` — chamfered Signal-Orange slider cap for
+  `SS-12D00G3`.
 - `06_respeaker_clamp_bar.stl` — M3 rear clamping bar locking ReSpeaker Lite.
 - `07_lcd_ring_strap.stl` — M3 retaining strap holding the Waveshare 1.28" LCD
   and 50 mm SK6812 ring cleanly with zero glue.
 
-Regenerate STLs, CSG proofs, and pure-Blood CAD studio renders anytime:
+Regenerate OpenCASCADE B-rep CAD (`STEP` / `GLB` / `STL` / `blueprint.svg`) and
+denoised pure-Blood PBR studio renders (`puck_hero.jpg` / `puck_exploded.jpg`)
+anytime:
 
 ```sh
-python3 hardware/lark-puck/scripts/gen_cad.py
+uv run --with build123d python3 hardware/lark-puck/scripts/build_cad.py
 ./blood/bin/lark puck-render
 ```
 

@@ -624,11 +624,13 @@ priv fn sample_lcd_linear(scene: RayScene, uv: math.Vec2) -> math.Vec3 {
     v3(lin.r, lin.g, lin.b)
 }
 
-/// Traces one PBR path sample (up to 3 bounces + NEE direct softbox lighting).
-priv fn trace_path(scene: RayScene, ray_in: math.Ray, mut rng: u64) -> math.Vec3 {
+/// Traces one PBR path sample (up to 3 bounces + NEE direct softbox lighting) and returns `(hdr, first_normal, first_albedo)`.
+priv fn trace_path_gbuf(scene: RayScene, ray_in: math.Ray, mut rng: u64) -> (math.Vec3, math.Vec3, math.Vec3) {
     let ray = ray_in
     let throughput = math.Vec3.ONE
     let radiance = math.Vec3.ZERO
+    let g_norm = math.Vec3.ZERO
+    let g_alb = scene.env_radiance
 
     for bounce in 0u32..3u32 {
         let hit_opt = scene.intersect(ray, RAY_FAR)
@@ -645,12 +647,42 @@ priv fn trace_path(scene: RayScene, ray_in: math.Ray, mut rng: u64) -> math.Vec3
         let wo = ray.dir.neg()
         let n = if n_interp.dot(wo) < 0.0f32 { n_interp.neg() } else { n_interp }
 
-        // Emissive contribution (frosted 3000K halo ring or backlit round LCD face)
+        // Emissive contribution (frosted 3000K halo ring or backlit laminated-glass round LCD face)
         if mat.use_lcd_tex && scene.tris[ti].has_uv {
             let uv = scene.tris[ti].uv0.scale(w).add(scene.tris[ti].uv1.scale(hit.u)).add(scene.tris[ti].uv2.scale(hit.v))
             let lcd_col = sample_lcd_linear(scene, uv)
-            radiance = radiance.add(throughput.mul(lcd_col.scale(1.65f32)))
+            if bounce == 0u32 {
+                g_norm = n
+                // Encode exact LCD pixel color in G-buffer albedo so denoiser NEVER blurs LCD text!
+                g_alb = lcd_col.scale(2.5f32)
+            }
+            // Subtle glossy laminated-glass Fresnel specular reflection over backlit IPS display
+            let glass_mat = RayMat { albedo: math.Vec3.ZERO, metallic: 0.0f32, roughness: 0.10f32, emit: math.Vec3.ZERO, use_lcd_tex: false }
+            let p_off = p.add(n.scale(RAY_EPS * 2.0f32))
+            let spec_glint = math.Vec3.ZERO
+            for li in 0u64..scene.lights.len() {
+                let lt = scene.lights[li]
+                let lp = lt.origin.add(lt.u_vec.scale(rng_f32(mut rng))).add(lt.v_vec.scale(rng_f32(mut rng)))
+                let to_l = lp.sub(p_off)
+                let dist_sq = to_l.length_sq()
+                let dist = std.f32.sqrt(dist_sq)
+                if dist < 1.0e-3f32 { continue }
+                let wi = to_l.scale(1.0f32 / dist)
+                let ndl = n.dot(wi)
+                let l_cos = lt.normal.dot(wi.neg())
+                if ndl > 1.0e-4f32 && l_cos > 1.0e-4f32 && !scene.occluded(math.Ray.new(p_off, wi), dist - RAY_EPS * 2.0f32) {
+                    let brdf = eval_pbr_brdf(glass_mat, n, wo, wi)
+                    let geom = (ndl * l_cos * lt.area) / (dist_sq + 1.0f32)
+                    spec_glint = spec_glint.add(brdf.mul(lt.radiance).scale(geom * 0.65f32))
+                }
+            }
+            radiance = radiance.add(throughput.mul(lcd_col.scale(1.45f32).add(spec_glint)))
             break
+        }
+
+        if bounce == 0u32 {
+            g_norm = n
+            g_alb = if mat.emit.x > 0.0f32 || mat.emit.y > 0.0f32 { mat.albedo.add(mat.emit) } else { mat.albedo }
         }
         if mat.emit.x > 0.0f32 || mat.emit.y > 0.0f32 || mat.emit.z > 0.0f32 {
             radiance = radiance.add(throughput.mul(mat.emit))
@@ -709,7 +741,7 @@ priv fn trace_path(scene: RayScene, ray_in: math.Ray, mut rng: u64) -> math.Vec3
         if throughput.z > 4.0f32 { throughput.z = 4.0f32 }
     }
 
-    radiance
+    (radiance, g_norm, g_alb)
 }
 
 /// Filmic ACES tonemap + `pkg/color` sRGB encoding to `(r, g, b)` bytes.
@@ -727,20 +759,27 @@ priv fn tonemap_pixel(hdr: math.Vec3, exposure: f32) -> (u8, u8, u8) {
     (rgb[0], rgb[1], rgb[2])
 }
 
+priv struct StripOut {
+    hdr: Vec<f32>
+    gnorm: Vec<f32>
+    galb: Vec<f32>
+}
+
 priv fn render_strip_task(
     move scene: Shared<RayScene>,
     cam: RayCamera,
     y0: u32,
     y1: u32,
     spp: u32,
-    exposure: f32,
-    move out_slot: Shared<Mutex<Vec<u8>>>,
+    move out_slot: Shared<Mutex<StripOut>>,
 ) {
     defer Shared.release_with(move scene) { move _ => () }
     defer Shared.release_mutex_with(move out_slot) { move _ => () }
     let w = cam.width
-    let rows = (y1 - y0).to_u64()
-    let buf: Vec<u8> = Vec.with_capacity(rows * w.to_u64() * 4u64)
+    let count = (y1 - y0).to_u64() * w.to_u64() * 3u64
+    let hdr: Vec<f32> = Vec.with_capacity(count)
+    let gnorm: Vec<f32> = Vec.with_capacity(count)
+    let galb: Vec<f32> = Vec.with_capacity(count)
     let inv_spp = 1.0f32 / spp.to_f32()
     let half_w = w.to_f32() * 0.5f32
     let half_h = cam.height.to_f32() * 0.5f32
@@ -752,34 +791,143 @@ priv fn render_strip_task(
                 let rng: u64 = (y.to_u64() * 73856093u64) ^ (x.to_u64() * 19349663u64) ^ 0x9e37_79b9_7f4a_7c15u64
                 if rng == 0u64 { rng = 1u64 }
                 let sum = math.Vec3.ZERO
+                let sum_n = math.Vec3.ZERO
+                let sum_a = math.Vec3.ZERO
                 for _ in 0u32..spp {
                     let jx = rng_f32(mut rng)
                     let jy = rng_f32(mut rng)
                     let sx = (x.to_f32() + jx - half_w) * inv_fx
                     let sy = (half_h - (y.to_f32() + jy)) * inv_fx
                     let dir = v3_norm(cam.fwd.add(cam.right.scale(sx)).add(cam.up.scale(sy)))
-                    let c = trace_path(sc, math.Ray.new(cam.origin, dir), mut rng)
-                    // Firefly clamp per sample keeps highlights crisp without speckle
+                    let (c, gn, ga) = trace_path_gbuf(sc, math.Ray.new(cam.origin, dir), mut rng)
                     let cr = if c.x > 8.0f32 { 8.0f32 } else { c.x }
                     let cg = if c.y > 8.0f32 { 8.0f32 } else { c.y }
                     let cb = if c.z > 8.0f32 { 8.0f32 } else { c.z }
                     sum = sum.add(v3(cr, cg, cb))
+                    sum_n = sum_n.add(gn)
+                    sum_a = sum_a.add(ga)
                 }
-                let (r, g, b) = tonemap_pixel(sum.scale(inv_spp), exposure)
-                buf.push(r)
-                buf.push(g)
-                buf.push(b)
-                buf.push(255u8)
+                let mc = sum.scale(inv_spp)
+                let mn = sum_n.scale(inv_spp)
+                let ma = sum_a.scale(inv_spp)
+                hdr.push(mc.x)
+                hdr.push(mc.y)
+                hdr.push(mc.z)
+                gnorm.push(mn.x)
+                gnorm.push(mn.y)
+                gnorm.push(mn.z)
+                galb.push(ma.x)
+                galb.push(ma.y)
+                galb.push(ma.z)
             }
         }
     }
 
     Shared.with_mutex(out_slot) { mut dst =>
-        dst = move buf
+        dst = StripOut { hdr: move hdr, gnorm: move gnorm, galb: move galb }
     }
 }
 
-/// Renders `scene` into an RGBA8 buffer (`width * height * 4` bytes) across parallel workers.
+priv struct DenoiseInput {
+    hdr: Vec<f32>
+    gnorm: Vec<f32>
+    galb: Vec<f32>
+    w: u32
+    h: u32
+}
+
+/// Edge-preserving 3x3 A-Trous wavelet denoiser strip guided by surface normal & albedo.
+priv fn denoise_strip_task(
+    move din: Shared<DenoiseInput>,
+    y0: u32,
+    y1: u32,
+    step: i32,
+    sigma_c: f32,
+    move out_slot: Shared<Mutex<Vec<f32>>>,
+) {
+    defer Shared.release_with(move din) { move _ => () }
+    defer Shared.release_mutex_with(move out_slot) { move _ => () }
+    let out_buf: Vec<f32> = []
+    let kw: [f32; 3] = [0.25f32, 0.50f32, 0.25f32]
+    let inv_sc = 1.0f32 / (sigma_c * sigma_c)
+    let inv_sn = 1.0f32 / 0.06f32
+    let inv_sa = 1.0f32 / 0.04f32
+
+    Shared.with(din) { d =>
+        let w = d.w.to_i32()
+        let h = d.h.to_i32()
+        let wu = d.w.to_u64()
+        let rows = (y1 - y0).to_u64()
+        let buf: Vec<f32> = Vec.with_capacity(rows * wu * 3u64)
+
+        for y in y0..y1 {
+            let yi = y.to_i32()
+            for x in 0u32..d.w {
+                let xi = x.to_i32()
+                let p_off = (y.to_u64() * wu + x.to_u64()) * 3u64
+                let cr = d.hdr[p_off]
+                let cg = d.hdr[p_off + 1u64]
+                let cb = d.hdr[p_off + 2u64]
+                let nx = d.gnorm[p_off]
+                let ny = d.gnorm[p_off + 1u64]
+                let nz = d.gnorm[p_off + 2u64]
+                let ar = d.galb[p_off]
+                let ag = d.galb[p_off + 1u64]
+                let ab = d.galb[p_off + 2u64]
+
+                let acc_r = 0.0f32
+                let acc_g = 0.0f32
+                let acc_b = 0.0f32
+                let w_sum = 0.0f32
+
+                for ky in 0u64..3u64 {
+                    let qy = yi + (ky.to_i32() - 1i32) * step
+                    if qy < 0i32 || qy >= h { continue }
+                    let wy = kw[ky]
+                    for kx in 0u64..3u64 {
+                        let qx = xi + (kx.to_i32() - 1i32) * step
+                        if qx < 0i32 || qx >= w { continue }
+                        let q_off = (qy.to_u64() * wu + qx.to_u64()) * 3u64
+                        let dnx = nx - d.gnorm[q_off]
+                        let dny = ny - d.gnorm[q_off + 1u64]
+                        let dnz = nz - d.gnorm[q_off + 2u64]
+                        let nd2 = dnx * dnx + dny * dny + dnz * dnz
+
+                        let dar = ar - d.galb[q_off]
+                        let dag = ag - d.galb[q_off + 1u64]
+                        let dab = ab - d.galb[q_off + 2u64]
+                        let ad2 = dar * dar + dag * dag + dab * dab
+
+                        let qcr = d.hdr[q_off]
+                        let qcg = d.hdr[q_off + 1u64]
+                        let qcb = d.hdr[q_off + 2u64]
+                        let dcr = cr - qcr
+                        let dcg = cg - qcg
+                        let dcb = cb - qcb
+                        let cd2 = dcr * dcr + dcg * dcg + dcb * dcb
+
+                        let wt = wy * kw[kx] * std.f32.exp(-(nd2 * inv_sn + ad2 * inv_sa + cd2 * inv_sc))
+                        acc_r += qcr * wt
+                        acc_g += qcg * wt
+                        acc_b += qcb * wt
+                        w_sum += wt
+                    }
+                }
+                let inv_w = if w_sum > 1.0e-6f32 { 1.0f32 / w_sum } else { 1.0f32 }
+                buf.push(acc_r * inv_w)
+                buf.push(acc_g * inv_w)
+                buf.push(acc_b * inv_w)
+            }
+        }
+        out_buf = move buf
+    }
+
+    Shared.with_mutex(out_slot) { mut dst =>
+        dst = move out_buf
+    }
+}
+
+/// Renders `scene` into a denoised RGBA8 buffer (`width * height * 4` bytes) across parallel workers.
 pub fn render_scene_rgba(
     scene: Shared<RayScene>,
     cam: RayCamera,
@@ -788,9 +936,9 @@ pub fn render_scene_rgba(
     workers: u32,
 ) -> Vec<u8> needs { std.tasks.Tasks } {
     let n_workers = if workers < 1u32 { 1u32 } else if workers > 32u32 { 32u32 } else { workers }
-    let slots: Vec<Shared<Mutex<Vec<u8>>>> = Vec.with_capacity(n_workers.to_u64())
+    let slots: Vec<Shared<Mutex<StripOut>>> = Vec.with_capacity(n_workers.to_u64())
     for _ in 0u32..n_workers {
-        slots.push(Shared.new_mutex([]))
+        slots.push(Shared.new_mutex(StripOut { hdr: [], gnorm: [], galb: [] }))
     }
 
     scope {
@@ -800,18 +948,77 @@ pub fn render_scene_rgba(
             let y1 = ((wi.to_u64() + 1u64) * cam.height.to_u64() / n_workers.to_u64()).to_u32()
             let slot_idx = wi.to_u64()
             tasks.push(fork {
-                render_strip_task(scene.share(), cam, y0, y1, spp, exposure, slots[slot_idx].share())
+                render_strip_task(scene.share(), cam, y0, y1, spp, slots[slot_idx].share())
             })
         }
         tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
 
-    let total = cam.width.to_u64() * cam.height.to_u64() * 4u64
-    let pixels: Vec<u8> = Vec.with_capacity(total)
+    let n_px = cam.width.to_u64() * cam.height.to_u64()
+    let hdr_cur: Vec<f32> = Vec.with_capacity(n_px * 3u64)
+    let gnorm: Vec<f32> = Vec.with_capacity(n_px * 3u64)
+    let galb: Vec<f32> = Vec.with_capacity(n_px * 3u64)
     for slot in move slots {
         Shared.release_mutex_with(move slot) { move band =>
-            for b in band { pixels.push(b) }
+            for v in band.hdr { hdr_cur.push(v) }
+            for v in band.gnorm { gnorm.push(v) }
+            for v in band.galb { galb.push(v) }
         }
+    }
+
+    // 3-pass normal+albedo-guided edge-preserving A-Trous denoiser (steps 1, 2, 4)
+    let steps: [i32; 3] = [1i32, 2i32, 4i32]
+    let sigmas: [f32; 3] = [0.55f32, 0.35f32, 0.22f32]
+    for pi in 0u64..3u64 {
+        let step = steps[pi]
+        let sigma_c = sigmas[pi]
+        let din = Shared.new(DenoiseInput {
+            hdr: move hdr_cur,
+            gnorm: move gnorm,
+            galb: move galb,
+            w: cam.width,
+            h: cam.height,
+        })
+        let dslots: Vec<Shared<Mutex<Vec<f32>>>> = Vec.with_capacity(n_workers.to_u64())
+        for _ in 0u32..n_workers { dslots.push(Shared.new_mutex([])) }
+        scope {
+            let dtasks = Vec.with_capacity(n_workers.to_u64())
+            for wi in 0u32..n_workers {
+                let y0 = (wi.to_u64() * cam.height.to_u64() / n_workers.to_u64()).to_u32()
+                let y1 = ((wi.to_u64() + 1u64) * cam.height.to_u64() / n_workers.to_u64()).to_u32()
+                let sidx = wi.to_u64()
+                dtasks.push(fork {
+                    denoise_strip_task(din.share(), y0, y1, step, sigma_c, dslots[sidx].share())
+                })
+            }
+            dtasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+        // Reclaim gnorm & galb cleanly without cloning!
+        let next_gnorm: Vec<f32> = []
+        let next_galb: Vec<f32> = []
+        Shared.release_with(move din) { move d =>
+            next_gnorm = move d.gnorm
+            next_galb = move d.galb
+        }
+        gnorm = move next_gnorm
+        galb = move next_galb
+        let next_hdr: Vec<f32> = Vec.with_capacity(n_px * 3u64)
+        for ds in move dslots {
+            Shared.release_mutex_with(move ds) { move band =>
+                for v in band { next_hdr.push(v) }
+            }
+        }
+        hdr_cur = move next_hdr
+    }
+
+    let pixels: Vec<u8> = Vec.with_capacity(n_px * 4u64)
+    for i in 0u64..n_px {
+        let off = i * 3u64
+        let (r, g, b) = tonemap_pixel(v3(hdr_cur[off], hdr_cur[off + 1u64], hdr_cur[off + 2u64]), exposure)
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(255u8)
     }
     pixels
 }
