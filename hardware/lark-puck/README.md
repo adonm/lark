@@ -83,11 +83,11 @@ All 7 STLs under [cad/](cad/) are compiled directly from
 - `07_lcd_ring_strap.stl` — M3 retaining strap holding the Waveshare 1.28" LCD
   and 50 mm SK6812 ring cleanly with zero glue.
 
-Regenerate STLs, CSG proofs, and Mitsuba 3 CAD studio renders anytime:
+Regenerate STLs, CSG proofs, and pure-Blood CAD studio renders anytime:
 
 ```sh
-uv run --with pillow python3 hardware/lark-puck/scripts/gen_cad.py
-uv run --with mitsuba --with numpy --with pillow python3 hardware/lark-puck/scripts/render_studio.py
+python3 hardware/lark-puck/scripts/gen_cad.py
+./blood/bin/lark puck-render
 ```
 
 ## Assembly Order (~15 minutes)

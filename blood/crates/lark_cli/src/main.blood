@@ -46,6 +46,7 @@ pub enum CliCommand {
     Deploy,
     CheckDiagrams { dir: str },
     CheckRepo { dir: str, mode: RepoCheckMode },
+    PuckRender { dir: str },
     Tui,
 }
 
@@ -512,6 +513,10 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
         }
         return CliCommand.CheckRepo { dir, mode }
     }
+    if cmd == "puck-render" {
+        let dir: str = if args.len() >= 2 { args[1].clone() } else { "." }
+        return CliCommand.PuckRender { dir }
+    }
     fail CliError.Usage { msg: "unknown command \"$cmd\" (run 'lark --help')" }
 }
 
@@ -549,6 +554,7 @@ pub fn help_text() -> str {
       lark deploy                                       Rebuild native Blood larkd + lark, restart lark.service, verify /health
       lark check-diagrams [dir]                         Validate SVG diagram XML and safety rules
       lark check-repo [--shims-only|--hygiene-only|--doc-sync-only] [dir]  Verify repo hygiene, shim bans, and doc sync
+      lark puck-render [repo-dir]                       Path-trace Rev H CAD studio hero & exploded renders in pure Blood
       lark tui                                          Launch the interactive Blood TUI dashboard
       lark --help | -h                                  Show this help
     """
@@ -907,6 +913,7 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
             let out = run_repo_checks(dir, mode)?
             write_stdout(out)?
         },
+        CliCommand.PuckRender { .. } => (),
         CliCommand.Tui => (),
     }
 }
@@ -935,6 +942,20 @@ pub fn main() -> u8 needs { std.sys.Host } {
     } {
         if cmd is CliCommand.Tui {
             return run_tui_app(client)
+        }
+        if cmd is CliCommand.PuckRender { dir } {
+            return provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                try {
+                    let out = run_puck_render(dir)?
+                    write_stdout(out)?
+                    0u8
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("lark: ${err.message()}")
+                        1u8
+                    },
+                }
+            }
         }
         try {
             dispatch_cli_command(client, cmd)?

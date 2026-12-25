@@ -1,0 +1,839 @@
+/// Pure-Blood multi-threaded BVH PBR path tracer for Lark Puck CAD studio renders.
+/// Reuses `pkg/math` (`Vec3`, `Aabb`, `Ray`), `pkg/color`, and `std.tasks` with zero FFI.
+namespace lark_cli
+
+priv const RAY_EPS: f32 = 0.015f32
+priv const RAY_FAR: f32 = 1.0e9f32
+priv const RAY_PI: f32 = 3.141592653589793f32
+
+/// Single triangle with per-vertex crease-smoothed normals, optional UVs, material ID, and part group ID.
+pub struct RayTri {
+    pub v0: math.Vec3
+    pub v1: math.Vec3
+    pub v2: math.Vec3
+    pub n0: math.Vec3
+    pub n1: math.Vec3
+    pub n2: math.Vec3
+    pub uv0: math.Vec2
+    pub uv1: math.Vec2
+    pub uv2: math.Vec2
+    pub mat_id: u16
+    pub group_id: u8
+    pub has_uv: bool
+}
+
+/// Physically-based surface material (albedo, metallic, roughness, emission, optional LCD texture).
+@derive(Copy)
+pub struct RayMat {
+    pub albedo: math.Vec3
+    pub metallic: f32
+    pub roughness: f32
+    pub emit: math.Vec3
+    pub use_lcd_tex: bool
+}
+
+/// One-sided rectangular studio softbox area light (sampled via NEE; invisible to primary camera rays).
+@derive(Copy)
+pub struct AreaLight {
+    pub origin: math.Vec3
+    pub u_vec: math.Vec3
+    pub v_vec: math.Vec3
+    pub normal: math.Vec3
+    pub radiance: math.Vec3
+    pub area: f32
+}
+
+/// Perspective pinhole camera with precomputed basis vectors.
+@derive(Copy)
+pub struct RayCamera {
+    pub origin: math.Vec3
+    pub right: math.Vec3
+    pub up: math.Vec3
+    pub fwd: math.Vec3
+    pub fx: f32
+    pub width: u32
+    pub height: u32
+}
+
+/// Flat BVH node (`count > 0` = leaf spanning `[first..first+count)`, else interior with `first = left`, `right_child = right`).
+@derive(Copy)
+priv struct BvhNode {
+    bounds: math.Aabb
+    first: u32
+    right_child: u32
+    count: u32
+}
+
+/// Built acceleration structure + immutable scene payload shared read-only across render workers.
+pub struct RayScene {
+    pub tris: Vec<RayTri>
+    nodes: Vec<BvhNode>
+    pub mats: Vec<RayMat>
+    pub lights: Vec<AreaLight>
+    pub env_radiance: math.Vec3
+    pub lcd_rgba: Vec<u8>
+    pub lcd_w: u32
+    pub lcd_h: u32
+}
+
+/// Exact ray-surface hit record.
+@derive(Copy)
+priv struct RayHit {
+    t: f32
+    u: f32
+    v: f32
+    tri_idx: u32
+}
+
+@inline
+priv fn v3(x: f32, y: f32, z: f32) -> math.Vec3 {
+    math.Vec3.new(x, y, z)
+}
+
+@inline
+priv fn v3_clamp01(a: math.Vec3) -> math.Vec3 {
+    let cx = if a.x < 0.0f32 { 0.0f32 } else if a.x > 1.0f32 { 1.0f32 } else { a.x }
+    let cy = if a.y < 0.0f32 { 0.0f32 } else if a.y > 1.0f32 { 1.0f32 } else { a.y }
+    let cz = if a.z < 0.0f32 { 0.0f32 } else if a.z > 1.0f32 { 1.0f32 } else { a.z }
+    math.Vec3.new(cx, cy, cz)
+}
+
+@inline
+priv fn v3_lerp(a: math.Vec3, b: math.Vec3, t: f32) -> math.Vec3 {
+    a.scale(1.0f32 - t).add(b.scale(t))
+}
+
+@inline
+priv fn v3_norm(a: math.Vec3) -> math.Vec3 {
+    let l = a.length()
+    if l < 1.0e-9f32 { math.Vec3.Z } else { a.scale(1.0f32 / l) }
+}
+
+@inline
+priv fn tri_aabb(t: RayTri) -> math.Aabb {
+    math.Aabb.EMPTY.expand(t.v0).expand(t.v1).expand(t.v2)
+}
+
+@inline
+priv fn tri_centroid_axis(t: RayTri, axis: u8) -> f32 {
+    if axis == 0u8 {
+        (t.v0.x + t.v1.x + t.v2.x) * 0.33333334f32
+    } else if axis == 1u8 {
+        (t.v0.y + t.v1.y + t.v2.y) * 0.33333334f32
+    } else {
+        (t.v0.z + t.v1.z + t.v2.z) * 0.33333334f32
+    }
+}
+
+/// Builds a right-handed `RayCamera` from `(origin, target, world_up, horizontal_fov_deg, w, h)`.
+pub fn RayCamera.new(
+    origin: math.Vec3,
+    target: math.Vec3,
+    world_up: math.Vec3,
+    fov_deg: f32,
+    width: u32,
+    height: u32,
+) -> RayCamera {
+    let fwd = v3_norm(target.sub(origin))
+    let right = v3_norm(fwd.cross(world_up))
+    let up = right.cross(fwd)
+    let half_rad = fov_deg * (RAY_PI / 360.0f32)
+    let fx = (width.to_f32() * 0.5f32) / std.f32.tan(half_rad)
+    RayCamera { origin, right, up, fwd, fx, width, height }
+}
+
+/// Projects a 3D world point to 2D `(px, py)` pixel coordinates matching `RayCamera`.
+pub fn RayCamera.project(cam: RayCamera, pt: math.Vec3) -> (f32, f32) {
+    let rel = pt.sub(cam.origin)
+    let z = rel.dot(cam.fwd)
+    let x = rel.dot(cam.right)
+    let y = rel.dot(cam.up)
+    let inv_z = if z > 1.0e-4f32 { 1.0f32 / z } else { 1.0f32 / 1.0e-4f32 }
+    (
+        cam.width.to_f32() * 0.5f32 + x * inv_z * cam.fx,
+        cam.height.to_f32() * 0.5f32 - y * inv_z * cam.fx,
+    )
+}
+
+/// Builds an `AreaLight` rectangle at `origin` aiming toward `target` with full extents `(w, h)`.
+pub fn AreaLight.new(
+    origin: math.Vec3,
+    target: math.Vec3,
+    up_hint: math.Vec3,
+    half_w: f32,
+    half_h: f32,
+    radiance: math.Vec3,
+) -> AreaLight {
+    let normal = v3_norm(target.sub(origin))
+    let u_dir = v3_norm(normal.cross(up_hint))
+    let v_dir = u_dir.cross(normal)
+    let u_vec = u_dir.scale(half_w * 2.0f32)
+    let v_vec = v_dir.scale(half_h * 2.0f32)
+    AreaLight {
+        origin: origin.sub(u_vec.scale(0.5f32)).sub(v_vec.scale(0.5f32)),
+        u_vec,
+        v_vec,
+        normal,
+        radiance,
+        area: (half_w * 2.0f32) * (half_h * 2.0f32),
+    }
+}
+
+/// Quantizes a 3D vertex coordinate (0.01 mm resolution) into a single hash key for crease smoothing.
+@inline
+@overflow(wrap)
+priv fn quant_vert_key(p: math.Vec3) -> u64 {
+    let qx = std.f32.round(p.x * 100.0f32).to_i64().to_u64() & 0x1f_ffffu64
+    let qy = std.f32.round(p.y * 100.0f32).to_i64().to_u64() & 0x1f_ffffu64
+    let qz = std.f32.round(p.z * 100.0f32).to_i64().to_u64() & 0x1f_ffffu64
+    (qx << 42u64) | (qy << 21u64) | qz
+}
+
+/// Computes crease-angle split smooth vertex normals over `tris[start..end]` in-place.
+pub fn smooth_tri_normals(mut tris: Vec<RayTri>, start: u64, end: u64, crease_deg: f32) {
+    if end <= start { return }
+    let count = end - start
+    let fns: Vec<math.Vec3> = Vec.with_capacity(count)
+    for i in start..end {
+        let n = v3_norm(tris[i].v1.sub(tris[i].v0).cross(tris[i].v2.sub(tris[i].v0)))
+        fns.push(n)
+        tris[i].n0 = n
+        tris[i].n1 = n
+        tris[i].n2 = n
+    }
+    if crease_deg <= 1.0f32 { return }
+
+    // Group incident (tri_offset, corner) by quantized vertex position.
+    let key_to_idx: Map<u64, u64> = Map.new()
+    let buckets: Vec<Vec<u64>> = Vec.with_capacity(count)
+    for off in 0u64..count {
+        let idx = start + off
+        let ks: [u64; 3] = [quant_vert_key(tris[idx].v0), quant_vert_key(tris[idx].v1), quant_vert_key(tris[idx].v2)]
+        for c in 0u64..3u64 {
+            let key = ks[c]
+            let packed = (off << 2u64) | c
+            if key_to_idx.get_cloned(key) is .Some(bidx) {
+                buckets[bidx].push(packed)
+            } else {
+                let bidx = buckets.len()
+                let v: Vec<u64> = Vec.with_capacity(6)
+                v.push(packed)
+                buckets.push(move v)
+                key_to_idx.insert(key, bidx)
+            }
+        }
+    }
+
+    let cos_thresh = std.f32.cos(crease_deg * (RAY_PI / 180.0f32))
+    for bidx in 0u64..buckets.len() {
+        let list = buckets[bidx]
+        let m = list.len()
+        if m <= 1u64 { continue }
+        for a in 0u64..m {
+            let pa = list[a]
+            let off_a = pa >> 2u64
+            let cor_a = pa & 3u64
+            let na = fns[off_a]
+            let acc = na
+            for b in 0u64..m {
+                if b == a { continue }
+                let nb = fns[list[b] >> 2u64]
+                if na.dot(nb) >= cos_thresh {
+                    acc = acc.add(nb)
+                }
+            }
+            let sn = v3_norm(acc)
+            let ti = start + off_a
+            if cor_a == 0u64 {
+                tris[ti].n0 = sn
+            } else if cor_a == 1u64 {
+                tris[ti].n1 = sn
+            } else {
+                tris[ti].n2 = sn
+            }
+        }
+    }
+}
+
+/// Recursively builds a compact binary BVH using midpoint spatial splits with median fallback.
+priv fn build_bvh_node(
+    mut tris: Vec<RayTri>,
+    mut nodes: Vec<BvhNode>,
+    first: u64,
+    count: u64,
+) -> u32 {
+    let bounds = math.Aabb.EMPTY
+    let c_bounds = math.Aabb.EMPTY
+    for i in first..(first + count) {
+        bounds = bounds.expand(tris[i].v0).expand(tris[i].v1).expand(tris[i].v2)
+        let cen = tris[i].v0.add(tris[i].v1).add(tris[i].v2).scale(0.33333334f32)
+        c_bounds = c_bounds.expand(cen)
+    }
+
+    let node_idx = nodes.len().to_u32()
+    nodes.push(BvhNode { bounds, first: first.to_u32(), right_child: 0u32, count: count.to_u32() })
+    if count <= 4u64 {
+        return node_idx
+    }
+
+    let ext = c_bounds.extents()
+    let axis: u8 = if ext.x >= ext.y && ext.x >= ext.z {
+        0u8
+    } else if ext.y >= ext.z {
+        1u8
+    } else {
+        2u8
+    }
+    let span = if axis == 0u8 { ext.x } else if axis == 1u8 { ext.y } else { ext.z }
+    let mid_idx = first + count / 2u64
+    if span > 1.0e-5f32 {
+        let split_pos = if axis == 0u8 {
+            c_bounds.min.x + span * 0.5f32
+        } else if axis == 1u8 {
+            c_bounds.min.y + span * 0.5f32
+        } else {
+            c_bounds.min.z + span * 0.5f32
+        }
+        // In-place Hoare-style partition around spatial midpoint.
+        let i = first
+        let j = first + count - 1u64
+        while i <= j {
+            if tri_centroid_axis(tris[i], axis) < split_pos {
+                i += 1u64
+            } else {
+                tris.swap(i, j)
+                if j == 0u64 { break }
+                j -= 1u64
+            }
+        }
+        if i > first && i < first + count {
+            mid_idx = i
+        }
+    }
+
+    let left_count = mid_idx - first
+    let right_count = count - left_count
+    let left_child = build_bvh_node(mut tris, mut nodes, first, left_count)
+    let right_child = build_bvh_node(mut tris, mut nodes, mid_idx, right_count)
+    nodes[node_idx.to_u64()] = BvhNode {
+        bounds,
+        first: left_child,
+        right_child,
+        count: 0u32,
+    }
+    node_idx
+}
+
+/// Builds a `RayScene` with BVH over `tris`.
+pub fn build_ray_scene(
+    move tris: Vec<RayTri>,
+    move mats: Vec<RayMat>,
+    move lights: Vec<AreaLight>,
+    env_radiance: math.Vec3,
+    move lcd_rgba: Vec<u8>,
+    lcd_w: u32,
+    lcd_h: u32,
+) -> RayScene {
+    let n = tris.len()
+    let nodes: Vec<BvhNode> = Vec.with_capacity(n * 2u64 + 1u64)
+    if n > 0u64 {
+        let _ = build_bvh_node(mut tris, mut nodes, 0u64, n)
+    }
+    RayScene {
+        tris: move tris,
+        nodes: move nodes,
+        mats: move mats,
+        lights: move lights,
+        env_radiance,
+        lcd_rgba: move lcd_rgba,
+        lcd_w,
+        lcd_h,
+    }
+}
+
+/// Fast slab AABB hit test returning entry distance `t <= t_max` (`-1.0` on miss).
+@inline(always)
+priv fn fast_aabb_hit(b: math.Aabb, orig: math.Vec3, inv_d: math.Vec3, t_max: f32) -> f32 {
+    let tx0 = (b.min.x - orig.x) * inv_d.x
+    let tx1 = (b.max.x - orig.x) * inv_d.x
+    let tmin = if tx0 < tx1 { tx0 } else { tx1 }
+    let tmax = if tx0 > tx1 { tx0 } else { tx1 }
+
+    let ty0 = (b.min.y - orig.y) * inv_d.y
+    let ty1 = (b.max.y - orig.y) * inv_d.y
+    let tyn = if ty0 < ty1 { ty0 } else { ty1 }
+    let tyx = if ty0 > ty1 { ty0 } else { ty1 }
+    if tyn > tmin { tmin = tyn }
+    if tyx < tmax { tmax = tyx }
+
+    let tz0 = (b.min.z - orig.z) * inv_d.z
+    let tz1 = (b.max.z - orig.z) * inv_d.z
+    let tzn = if tz0 < tz1 { tz0 } else { tz1 }
+    let tzx = if tz0 > tz1 { tz0 } else { tz1 }
+    if tzn > tmin { tmin = tzn }
+    if tzx < tmax { tmax = tzx }
+
+    if tmax >= 0.0f32 && tmin <= tmax && tmin < t_max {
+        if tmin > 0.0f32 { tmin } else { 0.0f32 }
+    } else {
+        -1.0f32
+    }
+}
+
+/// Möller-Trumbore ray-triangle intersection (`[RAY_EPS, t_max)`).
+@inline(always)
+priv fn intersect_tri(t: RayTri, orig: math.Vec3, dir: math.Vec3, t_max: f32) -> Option<(f32, f32, f32)> {
+    let e1 = t.v1.sub(t.v0)
+    let e2 = t.v2.sub(t.v0)
+    let pvec = dir.cross(e2)
+    let det = e1.dot(pvec)
+    if det > -1.0e-7f32 && det < 1.0e-7f32 { return .None }
+    let inv_det = 1.0f32 / det
+    let tvec = orig.sub(t.v0)
+    let u = tvec.dot(pvec) * inv_det
+    if u < 0.0f32 || u > 1.0f32 { return .None }
+    let qvec = tvec.cross(e1)
+    let v = dir.dot(qvec) * inv_det
+    if v < 0.0f32 || (u + v) > 1.0f32 { return .None }
+    let dist = e2.dot(qvec) * inv_det
+    if dist <= RAY_EPS || dist >= t_max { return .None }
+    .Some((dist, u, v))
+}
+
+@inline(always)
+priv fn safe_inv(v: f32) -> f32 {
+    if v > -1.0e-12f32 && v < 1.0e-12f32 {
+        if v < 0.0f32 { -1.0e12f32 } else { 1.0e12f32 }
+    } else {
+        1.0f32 / v
+    }
+}
+
+/// Closest-hit BVH traversal (zero heap allocation, near-child-first ordering).
+pub fn RayScene.intersect(scene: RayScene, ray: math.Ray, t_max_in: f32) -> Option<RayHit> {
+    if scene.nodes.is_empty() { return .None }
+    let orig = ray.origin
+    let dir = ray.dir
+    let inv_d = math.Vec3.new(safe_inv(dir.x), safe_inv(dir.y), safe_inv(dir.z))
+    if fast_aabb_hit(scene.nodes[0].bounds, orig, inv_d, t_max_in) < 0.0f32 {
+        return .None
+    }
+
+    let stack = [0u32; 64]
+    let sp: u64 = 1u64
+    let best_t = t_max_in
+    let best_u = 0.0f32
+    let best_v = 0.0f32
+    let best_tri: u32 = 0u32
+    let found = false
+
+    while sp > 0u64 {
+        sp -= 1u64
+        let node = scene.nodes[stack[sp].to_u64()]
+        if node.count > 0u32 {
+            let s = node.first.to_u64()
+            let e = s + node.count.to_u64()
+            for idx in s..e {
+                if intersect_tri(scene.tris[idx], orig, dir, best_t) is .Some((d, u, v)) {
+                    best_t = d
+                    best_u = u
+                    best_v = v
+                    best_tri = idx.to_u32()
+                    found = true
+                }
+            }
+        } else {
+            let l_idx = node.first
+            let r_idx = node.right_child
+            let tl = fast_aabb_hit(scene.nodes[l_idx.to_u64()].bounds, orig, inv_d, best_t)
+            let tr = fast_aabb_hit(scene.nodes[r_idx.to_u64()].bounds, orig, inv_d, best_t)
+            if tl >= 0.0f32 && tr >= 0.0f32 {
+                if tl < tr {
+                    if sp + 2u64 <= 64u64 {
+                        stack[sp] = r_idx
+                        stack[sp + 1u64] = l_idx
+                        sp += 2u64
+                    }
+                } else {
+                    if sp + 2u64 <= 64u64 {
+                        stack[sp] = l_idx
+                        stack[sp + 1u64] = r_idx
+                        sp += 2u64
+                    }
+                }
+            } else if tl >= 0.0f32 {
+                if sp + 1u64 <= 64u64 {
+                    stack[sp] = l_idx
+                    sp += 1u64
+                }
+            } else if tr >= 0.0f32 {
+                if sp + 1u64 <= 64u64 {
+                    stack[sp] = r_idx
+                    sp += 1u64
+                }
+            }
+        }
+    }
+
+    if found {
+        .Some(RayHit { t: best_t, u: best_u, v: best_v, tri_idx: best_tri })
+    } else {
+        .None
+    }
+}
+
+/// Early-out shadow occlusion test along `ray` in `(RAY_EPS, max_dist)`.
+priv fn RayScene.occluded(scene: RayScene, ray: math.Ray, max_dist: f32) -> bool {
+    if scene.nodes.is_empty() { return false }
+    let orig = ray.origin
+    let dir = ray.dir
+    let inv_d = math.Vec3.new(safe_inv(dir.x), safe_inv(dir.y), safe_inv(dir.z))
+    if fast_aabb_hit(scene.nodes[0].bounds, orig, inv_d, max_dist) < 0.0f32 {
+        return false
+    }
+    let stack = [0u32; 64]
+    let sp: u64 = 1u64
+    while sp > 0u64 {
+        sp -= 1u64
+        let node = scene.nodes[stack[sp].to_u64()]
+        if node.count > 0u32 {
+            let s = node.first.to_u64()
+            let e = s + node.count.to_u64()
+            for idx in s..e {
+                if intersect_tri(scene.tris[idx], orig, dir, max_dist) is .Some(_) {
+                    return true
+                }
+            }
+        } else {
+            let l_idx = node.first
+            let r_idx = node.right_child
+            if fast_aabb_hit(scene.nodes[l_idx.to_u64()].bounds, orig, inv_d, max_dist) >= 0.0f32 && sp < 64u64 {
+                stack[sp] = l_idx
+                sp += 1u64
+            }
+            if fast_aabb_hit(scene.nodes[r_idx.to_u64()].bounds, orig, inv_d, max_dist) >= 0.0f32 && sp < 64u64 {
+                stack[sp] = r_idx
+                sp += 1u64
+            }
+        }
+    }
+    false
+}
+
+// ---- Deterministic PRNG & PBR BSDF / NEE Sampling ---------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn rng_next_u64(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    state = x
+    x * 0x2545_f491_4f6c_dd1du64
+}
+
+@inline(always)
+priv fn rng_f32(mut state: u64) -> f32 {
+    let bits = rng_next_u64(mut state) >> 40u64
+    bits.to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+@inline
+priv fn build_onb(n: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let ref_v = if std.f32.abs(n.z) < 0.9f32 { math.Vec3.Z } else { math.Vec3.X }
+    let t = v3_norm(ref_v.cross(n))
+    let b = n.cross(t)
+    (t, b)
+}
+
+@inline
+priv fn sample_cosine_hemi(n: math.Vec3, u1: f32, u2: f32) -> math.Vec3 {
+    let r = std.f32.sqrt(u1)
+    let phi = 2.0f32 * RAY_PI * u2
+    let x = r * std.f32.cos(phi)
+    let y = r * std.f32.sin(phi)
+    let z = std.f32.sqrt(if 1.0f32 - u1 > 0.0f32 { 1.0f32 - u1 } else { 0.0f32 })
+    let (t, b) = build_onb(n)
+    v3_norm(t.scale(x).add(b.scale(y)).add(n.scale(z)))
+}
+
+@inline
+priv fn sample_ggx_half(n: math.Vec3, alpha: f32, u1: f32, u2: f32) -> math.Vec3 {
+    let a2 = alpha * alpha
+    let phi = 2.0f32 * RAY_PI * u1
+    let denom = 1.0f32 + (a2 - 1.0f32) * u2
+    let cos_t = std.f32.sqrt(if denom > 1.0e-6f32 { (1.0f32 - u2) / denom } else { 1.0f32 })
+    let sin_t = std.f32.sqrt(if 1.0f32 - cos_t * cos_t > 0.0f32 { 1.0f32 - cos_t * cos_t } else { 0.0f32 })
+    let (t, b) = build_onb(n)
+    v3_norm(t.scale(sin_t * std.f32.cos(phi)).add(b.scale(sin_t * std.f32.sin(phi))).add(n.scale(cos_t)))
+}
+
+@inline
+priv fn fresnel_schlick(f0: math.Vec3, cos_theta: f32) -> math.Vec3 {
+    let c = if cos_theta < 0.0f32 { 0.0f32 } else if cos_theta > 1.0f32 { 1.0f32 } else { cos_theta }
+    let m = 1.0f32 - c
+    let m5 = m * m * m * m * m
+    v3(
+        f0.x + (1.0f32 - f0.x) * m5,
+        f0.y + (1.0f32 - f0.y) * m5,
+        f0.z + (1.0f32 - f0.z) * m5,
+    )
+}
+
+@inline
+priv fn eval_pbr_brdf(mat: RayMat, n: math.Vec3, wo: math.Vec3, wi: math.Vec3) -> math.Vec3 {
+    let ndl = n.dot(wi)
+    let ndv = n.dot(wo)
+    if ndl <= 1.0e-5f32 || ndv <= 1.0e-5f32 { return math.Vec3.ZERO }
+
+    let h = v3_norm(wo.add(wi))
+    let ndh = n.dot(h)
+    let vdh = wo.dot(h)
+    let alpha = mat.roughness * mat.roughness
+    let a2 = alpha * alpha
+    let d_den = ndh * ndh * (a2 - 1.0f32) + 1.0f32
+    let d_ggx = a2 / (RAY_PI * d_den * d_den + 1.0e-6f32)
+
+    let k = (mat.roughness + 1.0f32) * (mat.roughness + 1.0f32) * 0.125f32
+    let g_v = ndv / (ndv * (1.0f32 - k) + k)
+    let g_l = ndl / (ndl * (1.0f32 - k) + k)
+    let g = g_v * g_l
+
+    let f0 = v3_lerp(v3(0.04f32, 0.04f32, 0.04f32), mat.albedo, mat.metallic)
+    let f = fresnel_schlick(f0, vdh)
+    let spec = f.scale((d_ggx * g) / (4.0f32 * ndv * ndl + 1.0e-5f32))
+    let kd = v3(1.0f32 - f.x, 1.0f32 - f.y, 1.0f32 - f.z).scale((1.0f32 - mat.metallic) / RAY_PI)
+    kd.mul(mat.albedo).add(spec)
+}
+
+@inline
+priv fn sample_lcd_linear(scene: RayScene, uv: math.Vec2) -> math.Vec3 {
+    if scene.lcd_w == 0u32 || scene.lcd_h == 0u32 || scene.lcd_rgba.is_empty() {
+        return v3(0.05f32, 0.06f32, 0.08f32)
+    }
+    let u = if uv.x < 0.0f32 { 0.0f32 } else if uv.x > 0.9999f32 { 0.9999f32 } else { uv.x }
+    let v = if uv.y < 0.0f32 { 0.0f32 } else if uv.y > 0.9999f32 { 0.9999f32 } else { uv.y }
+    let px = (u * scene.lcd_w.to_f32()).to_u64()
+    let py = (v * scene.lcd_h.to_f32()).to_u64()
+    let off = (py * scene.lcd_w.to_u64() + px) * 4u64
+    if off + 2u64 >= scene.lcd_rgba.len() {
+        return math.Vec3.ZERO
+    }
+    let lin = color.Rgb.from_srgb_u8(scene.lcd_rgba[off], scene.lcd_rgba[off + 1u64], scene.lcd_rgba[off + 2u64])
+    v3(lin.r, lin.g, lin.b)
+}
+
+/// Traces one PBR path sample (up to 3 bounces + NEE direct softbox lighting).
+priv fn trace_path(scene: RayScene, ray_in: math.Ray, mut rng: u64) -> math.Vec3 {
+    let ray = ray_in
+    let throughput = math.Vec3.ONE
+    let radiance = math.Vec3.ZERO
+
+    for bounce in 0u32..3u32 {
+        let hit_opt = scene.intersect(ray, RAY_FAR)
+        let .Some(hit) = hit_opt else {
+            radiance = radiance.add(throughput.mul(scene.env_radiance))
+            break
+        }
+
+        let ti = hit.tri_idx.to_u64()
+        let mat = scene.mats[scene.tris[ti].mat_id.to_u64()]
+        let w = 1.0f32 - hit.u - hit.v
+        let p = ray.at(hit.t)
+        let n_interp = v3_norm(scene.tris[ti].n0.scale(w).add(scene.tris[ti].n1.scale(hit.u)).add(scene.tris[ti].n2.scale(hit.v)))
+        let wo = ray.dir.neg()
+        let n = if n_interp.dot(wo) < 0.0f32 { n_interp.neg() } else { n_interp }
+
+        // Emissive contribution (frosted 3000K halo ring or backlit round LCD face)
+        if mat.use_lcd_tex && scene.tris[ti].has_uv {
+            let uv = scene.tris[ti].uv0.scale(w).add(scene.tris[ti].uv1.scale(hit.u)).add(scene.tris[ti].uv2.scale(hit.v))
+            let lcd_col = sample_lcd_linear(scene, uv)
+            radiance = radiance.add(throughput.mul(lcd_col.scale(1.65f32)))
+            break
+        }
+        if mat.emit.x > 0.0f32 || mat.emit.y > 0.0f32 || mat.emit.z > 0.0f32 {
+            radiance = radiance.add(throughput.mul(mat.emit))
+        }
+
+        // Next-Event Estimation: direct soft-shadow contribution from every studio softbox
+        let p_off = p.add(n.scale(RAY_EPS * 2.0f32))
+        for li in 0u64..scene.lights.len() {
+            let lt = scene.lights[li]
+            let lu = rng_f32(mut rng)
+            let lv = rng_f32(mut rng)
+            let lp = lt.origin.add(lt.u_vec.scale(lu)).add(lt.v_vec.scale(lv))
+            let to_l = lp.sub(p_off)
+            let dist_sq = to_l.length_sq()
+            let dist = std.f32.sqrt(dist_sq)
+            if dist < 1.0e-3f32 { continue }
+            let wi = to_l.scale(1.0f32 / dist)
+            let ndl = n.dot(wi)
+            if ndl <= 1.0e-4f32 { continue }
+            let l_cos = lt.normal.dot(wi.neg())
+            if l_cos <= 1.0e-4f32 { continue }
+
+            let sray = math.Ray.new(p_off, wi)
+            if !scene.occluded(sray, dist - RAY_EPS * 2.0f32) {
+                let brdf = eval_pbr_brdf(mat, n, wo, wi)
+                let geom = (ndl * l_cos * lt.area) / (dist_sq + 1.0f32)
+                radiance = radiance.add(throughput.mul(brdf).mul(lt.radiance).scale(geom))
+            }
+        }
+
+        if bounce == 2u32 { break }
+
+        // Indirect bounce: split glossy metallic vs diffuse hemisphere importance sampling
+        let spec_prob = if mat.metallic > 0.3f32 { 0.85f32 } else { 0.18f32 }
+        let choice = rng_f32(mut rng)
+        let u1 = rng_f32(mut rng)
+        let u2 = rng_f32(mut rng)
+        if choice < spec_prob {
+            let alpha = mat.roughness * mat.roughness
+            let h = sample_ggx_half(n, alpha, u1, u2)
+            let wi = h.scale(2.0f32 * wo.dot(h)).sub(wo)
+            let ndl = n.dot(wi)
+            if ndl <= 1.0e-4f32 { break }
+            let f0 = v3_lerp(v3(0.04f32, 0.04f32, 0.04f32), mat.albedo, mat.metallic)
+            let f = fresnel_schlick(f0, wo.dot(h))
+            throughput = throughput.mul(f).scale(1.0f32 / spec_prob)
+            ray = math.Ray.new(p_off, v3_norm(wi))
+        } else {
+            let wi = sample_cosine_hemi(n, u1, u2)
+            throughput = throughput.mul(mat.albedo).scale((1.0f32 - mat.metallic) / (1.0f32 - spec_prob))
+            ray = math.Ray.new(p_off, wi)
+        }
+        // Clamp extreme indirect fireflies cleanly
+        if throughput.x > 4.0f32 { throughput.x = 4.0f32 }
+        if throughput.y > 4.0f32 { throughput.y = 4.0f32 }
+        if throughput.z > 4.0f32 { throughput.z = 4.0f32 }
+    }
+
+    radiance
+}
+
+/// Filmic ACES tonemap + `pkg/color` sRGB encoding to `(r, g, b)` bytes.
+@inline
+priv fn tonemap_pixel(hdr: math.Vec3, exposure: f32) -> (u8, u8, u8) {
+    let x = hdr.scale(exposure)
+    let ax = if x.x < 0.0f32 { 0.0f32 } else { x.x }
+    let ay = if x.y < 0.0f32 { 0.0f32 } else { x.y }
+    let az = if x.z < 0.0f32 { 0.0f32 } else { x.z }
+    let mx = (ax * (2.51f32 * ax + 0.03f32)) / (ax * (2.43f32 * ax + 0.59f32) + 0.14f32)
+    let my = (ay * (2.51f32 * ay + 0.03f32)) / (ay * (2.43f32 * ay + 0.59f32) + 0.14f32)
+    let mz = (az * (2.51f32 * az + 0.03f32)) / (az * (2.43f32 * az + 0.59f32) + 0.14f32)
+    let c = v3_clamp01(v3(mx, my, mz))
+    let rgb = color.Rgb.new(c.x, c.y, c.z).to_srgb_u8()
+    (rgb[0], rgb[1], rgb[2])
+}
+
+priv fn render_strip_task(
+    move scene: Shared<RayScene>,
+    cam: RayCamera,
+    y0: u32,
+    y1: u32,
+    spp: u32,
+    exposure: f32,
+    move out_slot: Shared<Mutex<Vec<u8>>>,
+) {
+    defer Shared.release_with(move scene) { move _ => () }
+    defer Shared.release_mutex_with(move out_slot) { move _ => () }
+    let w = cam.width
+    let rows = (y1 - y0).to_u64()
+    let buf: Vec<u8> = Vec.with_capacity(rows * w.to_u64() * 4u64)
+    let inv_spp = 1.0f32 / spp.to_f32()
+    let half_w = w.to_f32() * 0.5f32
+    let half_h = cam.height.to_f32() * 0.5f32
+    let inv_fx = 1.0f32 / cam.fx
+
+    Shared.with(scene) { sc =>
+        for y in y0..y1 {
+            for x in 0u32..w {
+                let rng: u64 = (y.to_u64() * 73856093u64) ^ (x.to_u64() * 19349663u64) ^ 0x9e37_79b9_7f4a_7c15u64
+                if rng == 0u64 { rng = 1u64 }
+                let sum = math.Vec3.ZERO
+                for _ in 0u32..spp {
+                    let jx = rng_f32(mut rng)
+                    let jy = rng_f32(mut rng)
+                    let sx = (x.to_f32() + jx - half_w) * inv_fx
+                    let sy = (half_h - (y.to_f32() + jy)) * inv_fx
+                    let dir = v3_norm(cam.fwd.add(cam.right.scale(sx)).add(cam.up.scale(sy)))
+                    let c = trace_path(sc, math.Ray.new(cam.origin, dir), mut rng)
+                    // Firefly clamp per sample keeps highlights crisp without speckle
+                    let cr = if c.x > 8.0f32 { 8.0f32 } else { c.x }
+                    let cg = if c.y > 8.0f32 { 8.0f32 } else { c.y }
+                    let cb = if c.z > 8.0f32 { 8.0f32 } else { c.z }
+                    sum = sum.add(v3(cr, cg, cb))
+                }
+                let (r, g, b) = tonemap_pixel(sum.scale(inv_spp), exposure)
+                buf.push(r)
+                buf.push(g)
+                buf.push(b)
+                buf.push(255u8)
+            }
+        }
+    }
+
+    Shared.with_mutex(out_slot) { mut dst =>
+        dst = move buf
+    }
+}
+
+/// Renders `scene` into an RGBA8 buffer (`width * height * 4` bytes) across parallel workers.
+pub fn render_scene_rgba(
+    scene: Shared<RayScene>,
+    cam: RayCamera,
+    spp: u32,
+    exposure: f32,
+    workers: u32,
+) -> Vec<u8> needs { std.tasks.Tasks } {
+    let n_workers = if workers < 1u32 { 1u32 } else if workers > 32u32 { 32u32 } else { workers }
+    let slots: Vec<Shared<Mutex<Vec<u8>>>> = Vec.with_capacity(n_workers.to_u64())
+    for _ in 0u32..n_workers {
+        slots.push(Shared.new_mutex([]))
+    }
+
+    scope {
+        let tasks = Vec.with_capacity(n_workers.to_u64())
+        for wi in 0u32..n_workers {
+            let y0 = (wi.to_u64() * cam.height.to_u64() / n_workers.to_u64()).to_u32()
+            let y1 = ((wi.to_u64() + 1u64) * cam.height.to_u64() / n_workers.to_u64()).to_u32()
+            let slot_idx = wi.to_u64()
+            tasks.push(fork {
+                render_strip_task(scene.share(), cam, y0, y1, spp, exposure, slots[slot_idx].share())
+            })
+        }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+
+    let total = cam.width.to_u64() * cam.height.to_u64() * 4u64
+    let pixels: Vec<u8> = Vec.with_capacity(total)
+    for slot in move slots {
+        Shared.release_mutex_with(move slot) { move band =>
+            for b in band { pixels.push(b) }
+        }
+    }
+    pixels
+}
+
+/// Fast single-ray-per-pixel visibility pass returning `group_id` per pixel (`0` = background/cyclorama).
+pub fn render_group_ids(scene: RayScene, cam: RayCamera, id_w: u32, id_h: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(id_w.to_u64() * id_h.to_u64())
+    let half_w = id_w.to_f32() * 0.5f32
+    let half_h = id_h.to_f32() * 0.5f32
+    let fx = cam.fx * (id_w.to_f32() / cam.width.to_f32())
+    let inv_fx = 1.0f32 / fx
+    for y in 0u32..id_h {
+        for x in 0u32..id_w {
+            let sx = (x.to_f32() + 0.5f32 - half_w) * inv_fx
+            let sy = (half_h - (y.to_f32() + 0.5f32)) * inv_fx
+            let dir = v3_norm(cam.fwd.add(cam.right.scale(sx)).add(cam.up.scale(sy)))
+            let gid: u8 = match scene.intersect(math.Ray.new(cam.origin, dir), RAY_FAR) {
+                .Some(hit) => scene.tris[hit.tri_idx.to_u64()].group_id,
+                .None => 0u8,
+            }
+            out.push(gid)
+        }
+    }
+    out
+}

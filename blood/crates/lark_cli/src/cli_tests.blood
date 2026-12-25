@@ -929,3 +929,44 @@ test "repo_check and deploy_ops: shim markers, sha256_file_hex, and CLI arg pars
         assert (try check_external_dep_parity(tmp.path())).is_err()
     }
 }
+
+test "puck_render: CLI parsing, binary STL load, BVH ray hit, and group ID pass" {
+    assert parse_cli_args(["puck-render"])? == CliCommand.PuckRender { dir: "." }
+    assert parse_cli_args(["puck-render", "/tmp/lark"])? == CliCommand.PuckRender { dir: "/tmp/lark" }
+
+    // Construct a minimal 1-triangle binary STL (80B header + u32 count=1 + 50B tri record)
+    let stl = std.bytes.Bytes.with_capacity(134)
+    for _ in 0u64..80u64 { stl.push_byte(0u8) }
+    stl.push_u32_le(1u32)
+    // Normal (0, 0, 1)
+    stl.push_u32_le(0.0f32.to_bits())
+    stl.push_u32_le(0.0f32.to_bits())
+    stl.push_u32_le(1.0f32.to_bits())
+    // v0=(-1,-1,0), v1=(1,-1,0), v2=(0,1,0)
+    stl.push_u32_le((-1.0f32).to_bits())
+    stl.push_u32_le((-1.0f32).to_bits())
+    stl.push_u32_le(0.0f32.to_bits())
+    stl.push_u32_le(1.0f32.to_bits())
+    stl.push_u32_le((-1.0f32).to_bits())
+    stl.push_u32_le(0.0f32.to_bits())
+    stl.push_u32_le(0.0f32.to_bits())
+    stl.push_u32_le(1.0f32.to_bits())
+    stl.push_u32_le(0.0f32.to_bits())
+    stl.push_u16_le(0u16)
+
+    let tris: Vec<RayTri> = []
+    append_stl_mesh(mut tris, stl.view_of(), math.Mat4.IDENTITY, 0u16, 7u8, 30.0f32)?
+    assert tris.len() == 1u64
+    let mats: Vec<RayMat> = [RayMat { albedo: math.Vec3.ONE, metallic: 0.0f32, roughness: 0.5f32, emit: math.Vec3.ZERO, use_lcd_tex: false }]
+    let scene = build_ray_scene(move tris, move mats, [], math.Vec3.ONE, [], 0u32, 0u32)
+
+    let hit_opt = scene.intersect(math.Ray.new(math.Vec3.new(0.0f32, 0.0f32, 5.0f32), math.Vec3.new(0.0f32, 0.0f32, -1.0f32)), 100.0f32)
+    assert hit_opt is .Some(_)
+    let miss_opt = scene.intersect(math.Ray.new(math.Vec3.new(5.0f32, 5.0f32, 5.0f32), math.Vec3.new(0.0f32, 0.0f32, -1.0f32)), 100.0f32)
+    assert miss_opt is .None
+
+    let cam = RayCamera.new(math.Vec3.new(0.0f32, 0.0f32, 5.0f32), math.Vec3.ZERO, math.Vec3.Y, 45.0f32, 16u32, 16u32)
+    let ids = render_group_ids(scene, cam, 16u32, 16u32)
+    assert ids[8u64 * 16u64 + 8u64] == 7u8
+    assert ids[0] == 0u8
+}
