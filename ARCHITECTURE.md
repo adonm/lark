@@ -29,7 +29,7 @@ and git hooks natively).
 | `blood/crates/lark_cli/` | `lark` operator CLI (`adonm/blood-qr` pairing, `setup`/`deploy`/`fw`/`ota`/`hooks`, `pkg/xml` SVG validation, `check-repo` hygiene/doc-sync) and `pkg/tui` dashboard (isolates `allow_ffi: true` for termios away from `larkd`). |
 | `firmware/blood_fw/` | Native Xtensa LX7 Blood firmware archive (`v0.36.0`, built via `lark fw blood`): shared `lark_ui` renderer, 60 FPS ticker compositor, 100 Hz 12-bar VU DSP, and ESP-IDF HAL bridge. |
 | `firmware/main/` | ESP-IDF 5.5 board drivers (ST77916, CST816S, ES7210 +30 dB mic, BQ27220), wire protocol v2 (`proto.h`), TCP transport, PSRAM audio rings, Wi-Fi/DHCP self-healing watchdog, and push OTA server. |
-| `hardware/lark-puck/` | Experimental custom-hardware R&D track (OpenSCAD enclosure, KiCad PCB, BOM/CPL); independent of shipping VoCat software. |
+| `hardware/lark-puck/` | Experimental custom-hardware R&D track (zero-custom-PCB OpenSCAD Braun enclosure + off-the-shelf `ESP32-C5` Wi-Fi 6 / ReSpeaker Lite wiring); independent of shipping VoCat software. |
 
 ## Voice turn and zero-LLM intercom
 
