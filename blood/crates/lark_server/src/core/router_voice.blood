@@ -1273,6 +1273,9 @@ pub fn Router.on_commit(
 
     let full = match reply_res {
         .Ok(turn_out) => {
+            if turn_out.llm_first_ms > 0u64 {
+                r.metrics.llm_ttft_ms.observe(turn_out.llm_first_ms.to_f64())
+            }
             let total_ms = (std.perf.now_ns().saturating_sub(turn_t0)) / 1_000_000u64
             let tts_ms_i = round_f64_i64(tts_out.tts_ms)
             std.Log.info("larkd: turn: ${terminal_id} fast_path=false model=${turn_out.model.provider_id}/${turn_out.model.id} llm_first_ms=${turn_out.llm_first_ms} llm_total_ms=${turn_out.llm_total_ms} steps=${turn_out.steps} tts_ms=${tts_ms_i} total_ms=${total_ms}")

@@ -307,6 +307,7 @@ priv struct SseStreamState {
     raw_token: str,
     tab: str,
     sent_init: bool,
+    last_version: u64,
     last_state: str,
     last_ui_states: str,
     last_activity_ms: u64,
@@ -495,6 +496,7 @@ priv layer LarkExchange(
                         raw_token,
                         tab,
                         sent_init: false,
+                        last_version: 0u64,
                         last_state: "",
                         last_ui_states: "",
                         last_activity_ms: now_ms,
@@ -524,6 +526,7 @@ priv layer LarkExchange(
             return http.PullStep.Done
         }
         let now_ms = std.sys.Clock.now() / 1_000_000u64
+        let cur_ver = r.subscribe_version()
         if !st.sent_init {
             let init_state = build_remote_snapshot(r).to_json()
             let init_ui = build_vocat_ui_states_json(r)
@@ -531,6 +534,7 @@ priv layer LarkExchange(
             http.sse_event(mut out, "state", "", init_state)
             http.sse_event(mut out, "ui_state", "", init_ui)
             st.sent_init = true
+            st.last_version = cur_ver
             st.last_state = init_state
             st.last_ui_states = init_ui
             st.last_activity_ms = now_ms
@@ -538,25 +542,29 @@ priv layer LarkExchange(
             return http.PullStep.More
         }
 
-        let next_state = build_remote_snapshot(r).to_json()
-        let next_ui = build_vocat_ui_states_json(r)
-        let emitted = false
-        if next_state != st.last_state {
-            st.last_state = next_state
-            let partials = render_remote_sse_partials(r, scope, st.raw_token, st.tab).into_str()
-            http.sse_event(mut out, "", "", partials)
-            http.sse_event(mut out, "state", "", st.last_state)
-            emitted = true
-        }
-        if next_ui != st.last_ui_states {
-            st.last_ui_states = next_ui
-            http.sse_event(mut out, "ui_state", "", st.last_ui_states)
-            emitted = true
-        }
-        if emitted {
-            st.last_activity_ms = now_ms
-            Shared.with_mutex(streams) { mut m => m.insert(fid, move st) }
-            return http.PullStep.More
+        // Fast path: zero SQLite or JSON serialization work while Router version is unchanged.
+        if cur_ver != st.last_version {
+            st.last_version = cur_ver
+            let next_state = build_remote_snapshot(r).to_json()
+            let next_ui = build_vocat_ui_states_json(r)
+            let emitted = false
+            if next_state != st.last_state {
+                st.last_state = next_state
+                let partials = render_remote_sse_partials(r, scope, st.raw_token, st.tab).into_str()
+                http.sse_event(mut out, "", "", partials)
+                http.sse_event(mut out, "state", "", st.last_state)
+                emitted = true
+            }
+            if next_ui != st.last_ui_states {
+                st.last_ui_states = next_ui
+                http.sse_event(mut out, "ui_state", "", st.last_ui_states)
+                emitted = true
+            }
+            if emitted {
+                st.last_activity_ms = now_ms
+                Shared.with_mutex(streams) { mut m => m.insert(fid, move st) }
+                return http.PullStep.More
+            }
         }
         if now_ms >= st.last_activity_ms && (now_ms - st.last_activity_ms) >= SSE_KEEPALIVE_MS {
             http.sse_keepalive(mut out)

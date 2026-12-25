@@ -478,10 +478,15 @@ test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machi
                 let page_r = do_http(.Get, "${base}/remote", hdr_get, .None)?
                 let page_html = std.text.from_utf8_lossy(page_r.body.view_of())
 
-                // 2. Vendored HTMX 4 scripts + freestanding vocat.wasm serve cleanly.
+                // 2. Vendored HTMX 4 scripts, standalone page.css/live.js, and vocat.wasm serve with ETag/304 & immutable ?v=.
+                let css_tag = remote_asset_tag(tmp.path(), "page.css")
+                let css_r = do_http(.Get, "${base}/remote/page.css?v=${css_tag}", [], .None)?
+                let css_304 = do_http(.Get, "${base}/remote/page.css?v=${css_tag}", [("If-None-Match", "\"${css_tag}\"")], .None)?
                 let htmx_r = do_http(.Get, "${base}/remote/htmx.min.js", [], .None)?
                 let sse_js_r = do_http(.Get, "${base}/remote/hx-sse.min.js", [], .None)?
                 let wasm_r = do_http(.Get, "${base}/remote/vocat.wasm", [], .None)?
+                let settings_r = do_http(.Get, "${base}/remote?tab=settings", hdr_get, .None)?
+                let settings_html = std.text.from_utf8_lossy(settings_r.body.view_of())
                 let wasm_magic_ok = wasm_r.body.len() > 1000u64
                     && wasm_r.body[0] == 0x00u8
                     && wasm_r.body[1] == 0x61u8
@@ -579,6 +584,10 @@ test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machi
                     .Some("missing htmx.min.js script")
                 } else if !page_html.contains("/remote/hx-sse.min.js") {
                     .Some("missing hx-sse.min.js script")
+                } else if css_tag.is_empty() || css_r.status != 200u16 || css_304.status != 304u16 {
+                    .Some("css immutable/304 check failed tag=${css_tag} s=${css_r.status} s304=${css_304.status}")
+                } else if settings_r.status != 200u16 || !settings_html.contains("Voice Latency Waterfall") {
+                    .Some("settings tab missing Voice Latency Waterfall")
                 } else if htmx_r.status != 200u16 || htmx_r.body.len() <= 10_000u64 {
                     .Some("htmx_r status=${htmx_r.status} len=${htmx_r.body.len()}")
                 } else if sse_js_r.status != 200u16 || sse_js_r.body.len() <= 1_000u64 {

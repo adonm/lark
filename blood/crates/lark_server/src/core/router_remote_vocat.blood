@@ -288,11 +288,15 @@ pub fn Router.remote_vocat_voice(
     }
     defer lark_edge.Edge.release(move edge)
 
+    let turn_t0 = std.perf.now_ns()
     // 1. Transcribe 16 kHz mono s16le PCM locally with Parakeet Unified EN 0.6B.
+    let stt_t0 = std.perf.now_ns()
     let transcript_raw = match (try edge.transcribe_pcm(pcm16)) {
         .Ok(s) => s.trim(),
         .Err(e) => fail CoreError.Unavailable { msg: "STT failed: ${std.text.show(e)}" },
     }
+    let stt_ms = (std.perf.now_ns().saturating_sub(stt_t0)).to_f64() / 1_000_000.0
+    r.metrics.stt_ms.observe(stt_ms)
 
     let station_opt: Option<lark_db.Station> = Shared.with_mutex(r.state) { mut st =>
         if target_id == "virtual" {
@@ -471,6 +475,7 @@ pub fn Router.remote_vocat_voice(
     r.notify()
 
     // 5. Synthesize reply audio with in-process Phonon 31M EN (16 kHz mono s16le PCM).
+    let tts_t0 = std.perf.now_ns()
     let tts_pcm: Vec<u8> = if !reply_text.is_empty() {
         let csrc = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move csrc)
@@ -478,6 +483,17 @@ pub fn Router.remote_vocat_voice(
     } else {
         []
     }
+    let tts_ms = (std.perf.now_ns().saturating_sub(tts_t0)).to_f64() / 1_000_000.0
+    r.metrics.turns_total.inc()
+    if used_fast {
+        r.metrics.fast_path_total.inc()
+    }
+    if !tts_pcm.is_empty() {
+        r.metrics.tts_ttfb_ms.observe(tts_ms)
+        r.metrics.tts_turn_ms.observe(tts_ms)
+    }
+    let e2e_ms = (std.perf.now_ns().saturating_sub(turn_t0)).to_f64() / 1_000_000.0
+    r.metrics.turn_e2e_ms.observe(e2e_ms)
 
     let ui_state = Shared.with_mutex(r.state) { mut st =>
         let env = build_ui_env(st, wall_now_ms())

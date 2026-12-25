@@ -96,7 +96,7 @@ priv fn ok_state_response(
     HttpResponse.json(200u16, w.finish())
 }
 
-// ---- Embedded & disk-backed remote assets (CSS, HTMX 4, WASM, live.js) ------
+// ---- Disk-backed, content-hashed immutable remote assets --------------------
 
 priv fn read_remote_disk_asset(data_dir: str, filename: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let candidates: Vec<str> = []
@@ -120,6 +120,32 @@ priv fn read_remote_disk_asset(data_dir: str, filename: str) -> Option<Vec<u8>> 
     .None
 }
 
+/// Computes a 12-hex-char BLAKE3 content tag for one `/remote` asset (`""` if absent).
+pub fn remote_asset_tag(data_dir: str, filename: str) -> str needs { std.sys.Fs } {
+    let .Some(raw) = read_remote_disk_asset(data_dir, filename) else { return "" }
+    let dig = std.hash.blake3(raw.view_of())
+    std.enc.hex_str(dig[0u64..6u64])
+}
+
+/// Returns `/remote/<filename>?v=<blake3_12>` (or `/remote/<filename>` if unavailable).
+pub fn remote_asset_url(data_dir: str, filename: str) -> str needs { std.sys.Fs } {
+    let tag = remote_asset_tag(data_dir, filename)
+    if tag.is_empty() {
+        "${REMOTE_PATH}/${filename}"
+    } else {
+        "${REMOTE_PATH}/${filename}?v=${tag}"
+    }
+}
+
+priv fn remote_asset_content_type(filename: str) -> Option<str> {
+    if filename == "page.css" { return .Some("text/css; charset=utf-8") }
+    if filename == "live.js" || filename == "htmx.min.js" || filename == "hx-sse.min.js" || filename == "voice-worklet.js" {
+        return .Some("text/javascript; charset=utf-8")
+    }
+    if filename == "vocat.wasm" { return .Some("application/wasm") }
+    .None
+}
+
 priv fn serve_embedded_asset(
     config: HttpConfig,
     req: HttpRequest,
@@ -129,61 +155,41 @@ priv fn serve_embedded_asset(
         fail http_error(404u16, "Not found")
     }
     let decoded = percent_decode(rel)?
-    if decoded == "page.css" {
-        return HttpResponse.bytes(
-            200u16,
-            "text/css; charset=utf-8",
-            std.bytes.of_str(REMOTE_CSS),
-            [
-                HttpHeader { name: "Cache-Control", value: "no-cache" },
+    let .Some(ct) = remote_asset_content_type(decoded) else {
+        fail http_error(404u16, "Not found")
+    }
+    let .Some(raw) = read_remote_disk_asset(config.data_dir, decoded) else {
+        fail http_error(404u16, "Remote asset not installed")
+    }
+    let dig = std.hash.blake3(raw.view_of())
+    let tag = std.enc.hex_str(dig[0u64..6u64])
+    let etag = "\"${tag}\""
+    let cache_ctrl = match req.query_param("v") {
+        .Some(v) if v.trim() == tag => "public, max-age=31536000, immutable",
+        _ => "no-cache",
+    }
+    if req.header("if-none-match") is .Some(inm) {
+        let trimmed = inm.trim()
+        if trimmed == etag || trimmed == tag || trimmed == "W/${etag}" {
+            return HttpResponse.empty(304u16, [
+                HttpHeader { name: "ETag", value: etag },
+                HttpHeader { name: "Cache-Control", value: cache_ctrl },
                 HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
                 HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
-            ],
-        )
-    }
-    if decoded == "live.js" {
-        return HttpResponse.bytes(
-            200u16,
-            "text/javascript; charset=utf-8",
-            std.bytes.of_str(REMOTE_LIVE_JS),
-            [
-                HttpHeader { name: "Cache-Control", value: "no-cache" },
-                HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
-                HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
-            ],
-        )
-    }
-    if decoded == "htmx.min.js" || decoded == "hx-sse.min.js" {
-        let .Some(raw) = read_remote_disk_asset(config.data_dir, decoded) else {
-            fail http_error(404u16, "Remote script asset not installed")
+            ])
         }
-        return HttpResponse.bytes(
-            200u16,
-            "text/javascript; charset=utf-8",
-            move raw,
-            [
-                HttpHeader { name: "Cache-Control", value: "public, max-age=3600" },
-                HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
-                HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
-            ],
-        )
     }
-    if decoded == "vocat.wasm" {
-        let .Some(raw) = read_remote_disk_asset(config.data_dir, "vocat.wasm") else {
-            fail http_error(404u16, "Virtual VoCat WASM module not installed")
-        }
-        return HttpResponse.bytes(
-            200u16,
-            "application/wasm",
-            move raw,
-            [
-                HttpHeader { name: "Cache-Control", value: "no-cache" },
-                HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
-                HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
-            ],
-        )
-    }
-    fail http_error(404u16, "Not found")
+    HttpResponse.bytes(
+        200u16,
+        ct,
+        move raw,
+        [
+            HttpHeader { name: "ETag", value: etag },
+            HttpHeader { name: "Cache-Control", value: cache_ctrl },
+            HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
+            HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
+        ],
+    )
 }
 
 priv fn serve_pwa(
@@ -958,7 +964,7 @@ pub fn handle_remote(
                 move hdrs,
             )
         }
-        let html = render_remote_page(router, scope, req, raw_token).into_str()
+        let html = render_remote_page(router, scope, req, raw_token, _config.data_dir).into_str()
         let hdrs = remote_html_headers([
             HttpHeader { name: "Set-Cookie", value: remote_cookie_header(req, percent_encode(raw_token)) },
             HttpHeader { name: "Vary", value: "HX-Request" },

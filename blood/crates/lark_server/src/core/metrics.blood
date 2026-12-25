@@ -16,10 +16,15 @@ pub struct MetricsHistogramSummary {
 pub struct MetricsSummary {
     pub turns_total: u64 = 0u64,
     pub fast_path_total: u64 = 0u64,
+    pub preemptive_hits_total: u64 = 0u64,
     pub timers_fired_total: u64 = 0u64,
     pub intercom_sent_total: u64 = 0u64,
     pub terminals_online: i64 = 0i64,
+    pub stt_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
+    pub endpoint_wait_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
+    pub llm_ttft_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
     pub llm_turn_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
+    pub tts_ttfb_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
     pub tts_turn_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
     pub turn_e2e_ms: MetricsHistogramSummary = MetricsHistogramSummary {},
 }
@@ -29,10 +34,15 @@ pub linear struct LarkMetrics {
     pub registry: metrics.Registry,
     pub turns_total: metrics.Counter,
     pub fast_path_total: metrics.Counter,
+    pub preemptive_hits_total: metrics.Counter,
     pub timers_fired_total: metrics.Counter,
     pub intercom_sent_total: metrics.Counter,
     pub terminals_online: metrics.Gauge,
+    pub stt_ms: metrics.Histogram,
+    pub endpoint_wait_ms: metrics.Histogram,
+    pub llm_ttft_ms: metrics.Histogram,
     pub llm_turn_ms: metrics.Histogram,
+    pub tts_ttfb_ms: metrics.Histogram,
     pub tts_turn_ms: metrics.Histogram,
     pub turn_e2e_ms: metrics.Histogram,
 }
@@ -63,23 +73,36 @@ pub fn LarkMetrics.new() -> LarkMetrics {
     let reg = metrics.Registry.new()
     let turns_total = make_counter(reg, "lark_turns_total", "Total voice turns processed.")
     let fast_path_total = make_counter(reg, "lark_fast_path_total", "Total zero-LLM fast-path turns.")
+    let preemptive_hits_total = make_counter(reg, "lark_preemptive_llm_hits_total", "Voice turns accelerated by preemptive speculative LLM generation.")
     let timers_fired_total = make_counter(reg, "lark_timers_fired_total", "Total household timers fired.")
     let intercom_sent_total = make_counter(reg, "lark_intercom_sent_total", "Total intercom announcements sent.")
     let terminals_online = make_gauge(reg, "lark_terminals_online", "Number of currently online terminals.")
+    let stt_buckets: [f64; 7] = [25.0, 50.0, 100.0, 200.0, 400.0, 800.0, 2000.0]
+    let ep_buckets: [f64; 6] = [180.0, 400.0, 800.0, 1200.0, 2200.0, 4000.0]
+    let ttft_buckets: [f64; 7] = [50.0, 150.0, 300.0, 600.0, 1200.0, 2500.0, 5000.0]
     let llm_buckets: [f64; 8] = [100.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 15000.0]
     let tts_buckets: [f64; 7] = [50.0, 150.0, 300.0, 600.0, 1200.0, 2500.0, 5000.0]
     let e2e_buckets: [f64; 7] = [250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 15000.0]
+    let stt_ms = make_histogram(reg, "lark_stt_duration_ms", "Speech-to-text transcription latency in milliseconds.", stt_buckets)
+    let endpoint_wait_ms = make_histogram(reg, "lark_endpoint_wait_duration_ms", "Endpointing silence wait before turn commit in milliseconds.", ep_buckets)
+    let llm_ttft_ms = make_histogram(reg, "lark_llm_ttft_duration_ms", "LLM time to first token in milliseconds.", ttft_buckets)
     let llm_turn_ms = make_histogram(reg, "lark_llm_turn_duration_ms", "LLM turn latency in milliseconds.", llm_buckets)
+    let tts_ttfb_ms = make_histogram(reg, "lark_tts_ttfb_duration_ms", "TTS time to first audio byte in milliseconds.", stt_buckets)
     let tts_turn_ms = make_histogram(reg, "lark_tts_speak_duration_ms", "TTS synthesis and dispatch latency in milliseconds.", tts_buckets)
     let turn_e2e_ms = make_histogram(reg, "lark_voice_turn_duration_ms", "End-to-end voice turn duration in milliseconds.", e2e_buckets)
     LarkMetrics {
         registry: move reg,
         turns_total: move turns_total,
         fast_path_total: move fast_path_total,
+        preemptive_hits_total: move preemptive_hits_total,
         timers_fired_total: move timers_fired_total,
         intercom_sent_total: move intercom_sent_total,
         terminals_online: move terminals_online,
+        stt_ms: move stt_ms,
+        endpoint_wait_ms: move endpoint_wait_ms,
+        llm_ttft_ms: move llm_ttft_ms,
         llm_turn_ms: move llm_turn_ms,
+        tts_ttfb_ms: move tts_ttfb_ms,
         tts_turn_ms: move tts_turn_ms,
         turn_e2e_ms: move turn_e2e_ms,
     }
@@ -91,10 +114,15 @@ pub fn LarkMetrics.share(m: LarkMetrics) -> LarkMetrics {
         registry: m.registry.share(),
         turns_total: m.turns_total.share(),
         fast_path_total: m.fast_path_total.share(),
+        preemptive_hits_total: m.preemptive_hits_total.share(),
         timers_fired_total: m.timers_fired_total.share(),
         intercom_sent_total: m.intercom_sent_total.share(),
         terminals_online: m.terminals_online.share(),
+        stt_ms: m.stt_ms.share(),
+        endpoint_wait_ms: m.endpoint_wait_ms.share(),
+        llm_ttft_ms: m.llm_ttft_ms.share(),
         llm_turn_ms: m.llm_turn_ms.share(),
+        tts_ttfb_ms: m.tts_ttfb_ms.share(),
         tts_turn_ms: m.tts_turn_ms.share(),
         turn_e2e_ms: m.turn_e2e_ms.share(),
     }
@@ -106,19 +134,29 @@ pub fn LarkMetrics.close(move m: LarkMetrics) {
         registry,
         turns_total,
         fast_path_total,
+        preemptive_hits_total,
         timers_fired_total,
         intercom_sent_total,
         terminals_online,
+        stt_ms,
+        endpoint_wait_ms,
+        llm_ttft_ms,
         llm_turn_ms,
+        tts_ttfb_ms,
         tts_turn_ms,
         turn_e2e_ms,
     } = move m
     metrics.Histogram.close(move turn_e2e_ms)
     metrics.Histogram.close(move tts_turn_ms)
+    metrics.Histogram.close(move tts_ttfb_ms)
     metrics.Histogram.close(move llm_turn_ms)
+    metrics.Histogram.close(move llm_ttft_ms)
+    metrics.Histogram.close(move endpoint_wait_ms)
+    metrics.Histogram.close(move stt_ms)
     metrics.Gauge.close(move terminals_online)
     metrics.Counter.close(move intercom_sent_total)
     metrics.Counter.close(move timers_fired_total)
+    metrics.Counter.close(move preemptive_hits_total)
     metrics.Counter.close(move fast_path_total)
     metrics.Counter.close(move turns_total)
     metrics.Registry.close(move registry)
@@ -167,10 +205,15 @@ pub fn LarkMetrics.summary(m: LarkMetrics) -> MetricsSummary {
     MetricsSummary {
         turns_total: m.turns_total.get(),
         fast_path_total: m.fast_path_total.get(),
+        preemptive_hits_total: m.preemptive_hits_total.get(),
         timers_fired_total: m.timers_fired_total.get(),
         intercom_sent_total: m.intercom_sent_total.get(),
         terminals_online: m.terminals_online.get(),
+        stt_ms: summarize_histogram(m.stt_ms),
+        endpoint_wait_ms: summarize_histogram(m.endpoint_wait_ms),
+        llm_ttft_ms: summarize_histogram(m.llm_ttft_ms),
         llm_turn_ms: summarize_histogram(m.llm_turn_ms),
+        tts_ttfb_ms: summarize_histogram(m.tts_ttfb_ms),
         tts_turn_ms: summarize_histogram(m.tts_turn_ms),
         turn_e2e_ms: summarize_histogram(m.turn_e2e_ms),
     }

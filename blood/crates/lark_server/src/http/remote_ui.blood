@@ -730,7 +730,45 @@ priv fn render_settings_tab(
         h.close("section")
     }
 
-    // 4. Revoke Link
+    // 4. Latency Waterfall & Telemetry
+    let met = router.metrics_summary()
+    h.open("section", [("class", "card")])
+    h.open("h2", [("class", "card-title")])
+    h.text("Voice Latency Waterfall")
+    h.close("h2")
+    let fp_pct: u64 = if met.turns_total > 0u64 { (met.fast_path_total * 100u64) / met.turns_total } else { 0u64 }
+    h.open("p", [("class", "meta-line")])
+    h.text("Turns: ${met.turns_total} · Fast-path: ${met.fast_path_total} (${fp_pct}%) · Preemptive hits: ${met.preemptive_hits_total} · Intercoms: ${met.intercom_sent_total}")
+    h.close("p")
+    h.open("ul", [("class", "item-list")])
+    let stages: [(str, lark_core.MetricsHistogramSummary); 6] = [
+        ("STT (Parakeet)", met.stt_ms),
+        ("Endpoint Wait", met.endpoint_wait_ms),
+        ("LLM First Token", met.llm_ttft_ms),
+        ("LLM Total", met.llm_turn_ms),
+        ("TTS First Audio (Phonon)", met.tts_ttfb_ms),
+        ("End-to-End Turn", met.turn_e2e_ms),
+    ]
+    for (label, hist) in stages {
+        h.open("li", [("class", "item-row")])
+        h.open("div", [("class", "item-main")])
+        h.open("div", [("class", "item-title")])
+        h.text(label)
+        h.close("div")
+        h.open("p", [("class", "item-detail")])
+        if hist.count == 0u64 {
+            h.text("No samples yet")
+        } else {
+            h.text("p50 ${hist.p50_ms} ms · p95 ${hist.p95_ms} ms · avg ${hist.avg_ms} ms (n=${hist.count})")
+        }
+        h.close("p")
+        h.close("div")
+        h.close("li")
+    }
+    h.close("ul")
+    h.close("section")
+
+    // 5. Revoke Link
     h.open("section", [("class", "card")])
     h.open("h2", [("class", "card-title")])
     h.text("Remote Access")
@@ -846,13 +884,18 @@ priv fn render_vocat_dock(
     router: lark_core.Router,
     snap: lark_core.RemoteSnapshot,
     raw_token: str,
+    data_dir: str,
 ) needs { std.sys.Fs, std.sys.Clock } {
     let init_ui_json = build_vocat_ui_states_json(router)
+    let wasm_url = remote_asset_url(data_dir, "vocat.wasm")
+    let worklet_url = remote_asset_url(data_dir, "voice-worklet.js")
     h.open("section", [
         ("id", "vocat-dock"),
         ("class", "vocat-dock card"),
         ("hx-preserve", "true"),
         ("data-init-ui", init_ui_json),
+        ("data-wasm-url", wasm_url),
+        ("data-worklet-url", worklet_url),
         ("aria-label", "Virtual VoCat Instrument"),
     ])
     h.void_element("input", [("id", "vocat-csrf"), ("type", "hidden"), ("value", raw_token.clone())])
@@ -1080,6 +1123,7 @@ pub fn render_remote_page(
     scope: lark_core.RemoteTokenScope,
     req: HttpRequest,
     raw_token: str,
+    data_dir: str = "",
 ) -> html.Html needs { std.sys.Fs, std.sys.Clock } {
     let snap = build_remote_snapshot(router)
     let active_tab = normalize_remote_tab(req.query_param("tab") ?? "status")
@@ -1110,7 +1154,7 @@ pub fn render_remote_page(
     h.close("title")
     h.void_element("link", [("rel", "manifest"), ("href", "${REMOTE_PATH}/pwa/manifest.webmanifest")])
     h.void_element("link", [("rel", "icon"), ("type", "image/svg+xml"), ("href", "${REMOTE_PATH}/pwa/icon.svg")])
-    h.void_element("link", [("rel", "stylesheet"), ("href", "${REMOTE_PATH}/page.css")])
+    h.void_element("link", [("rel", "stylesheet"), ("href", remote_asset_url(data_dir, "page.css"))])
     h.close("head")
     h.open("body", [])
     h.open("div", [("class", "shell")])
@@ -1128,7 +1172,7 @@ pub fn render_remote_page(
     h.close("div")
 
     // Persistent pure-Blood WASM Virtual VoCat instrument (preserved across HTMX morphs)
-    render_vocat_dock(mut h, router, snap, raw_token)
+    render_vocat_dock(mut h, router, snap, raw_token, data_dir)
 
     // Active tab dynamic content morphed via HTMX 4 actions & SSE
     h.open("div", [("id", "remote-tab-body")])
@@ -1143,9 +1187,9 @@ pub fn render_remote_page(
     render_sse_bridge(mut h, active_tab)
 
     h.close("div")
-    h.script_src(html.Url.raw_trusted("${REMOTE_PATH}/htmx.min.js"), html.Attrs.new().flag("defer", true))
-    h.script_src(html.Url.raw_trusted("${REMOTE_PATH}/hx-sse.min.js"), html.Attrs.new().flag("defer", true))
-    h.script_src(html.Url.raw_trusted("${REMOTE_PATH}/live.js"), html.Attrs.new().flag("defer", true))
+    h.script_src(html.Url.raw_trusted(remote_asset_url(data_dir, "htmx.min.js")), html.Attrs.new().flag("defer", true))
+    h.script_src(html.Url.raw_trusted(remote_asset_url(data_dir, "hx-sse.min.js")), html.Attrs.new().flag("defer", true))
+    h.script_src(html.Url.raw_trusted(remote_asset_url(data_dir, "live.js")), html.Attrs.new().flag("defer", true))
     h.close("body")
     h.close("html")
     h.finish()

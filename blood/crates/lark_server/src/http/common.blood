@@ -16,6 +16,9 @@ pub const REMOTE_CSP: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-
 /// Maximum JSON request body size accepted by admin and remote endpoints (1 MiB).
 pub const JSON_BODY_LIMIT: u64 = 1_048_576u64
 
+/// Maximum URL-encoded HTML form body size for `POST /remote/action` (64 KiB).
+pub const FORM_BODY_LIMIT: u64 = 65_536u64
+
 /// Maximum raw 16 kHz mono s16le PCM voice upload size for Phase 3 virtual VoCat turns (2 MiB ~= 65 s).
 pub const VOICE_BODY_LIMIT: u64 = 2_097_152u64
 

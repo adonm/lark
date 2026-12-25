@@ -437,9 +437,9 @@ pub fn run_host_deploy(
     let _ = run_cmd_checked("mv", ["-f", "${inst_lark}.new", inst_lark.clone()], "", false, false)?
     let _ = run_cmd_checked("ln", ["-sfn", "--", inst_lark, std.path.join(data_dir, "lark")], "", false, false)?
 
-    // Install HTMX 4 scripts and compiled virtual VoCat WASM module for /remote.
+    // Install standalone CSS, JS, HTMX 4 scripts, AudioWorklet, and compiled virtual VoCat WASM module for /remote.
     let remote_src = std.path.join(repo_dir, "assets/remote")
-    for asset_name in ["htmx.min.js", "hx-sse.min.js"] {
+    for asset_name in ["page.css", "live.js", "htmx.min.js", "hx-sse.min.js", "voice-worklet.js"] {
         let src_p = std.path.join(remote_src, asset_name)
         let dst_p = std.path.join(remote_dir, asset_name)
         if (try std.sys.Fs.exists(src_p)).ok() ?? false {
