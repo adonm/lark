@@ -1256,6 +1256,8 @@ pub fn Daemon.run(move d: Daemon)
     let router_dc_slot: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
     defer release_router_slot(move router_dc_slot)
 
+    let edge_port = edge.bound_port()
+    let http_port = http_handle.bound_port()
     scope {
         let t_http = fork { lark_http.serve_slot(http_slot.share()) }
         let t_edge = fork { run_edge_runner_slot(edge_runner_slot.share()) }
@@ -1264,6 +1266,7 @@ pub fn Daemon.run(move d: Daemon)
         let t_timers = fork { run_timer_tick_loop(router_timer_slot.share(), flags.share()) }
         let t_weather = fork { run_weather_loop(config.clone(), router_weather_slot.share(), flags.share()) }
         let t_dc = fork { run_dc_supervisor(config.clone(), edge_dc_slot.share(), router_dc_slot.share(), flags.share()) }
+        let t_mdns = fork { run_mdns_announcer(edge_port, http_port, flags.share()) }
 
         let _ = http_handle.wait_ready(5_000_000_000u64)
         Shared.with(flags) { f =>
@@ -1282,6 +1285,7 @@ pub fn Daemon.run(move d: Daemon)
         std.tasks.Task.join_ok(move t_pump)
         std.tasks.Task.join_ok(move t_timers)
         std.tasks.Task.join_ok(move t_weather)
+        std.tasks.Task.join_ok(move t_mdns)
         std.tasks.Task.join_ok(move t_dc)
         std.tasks.Task.join_ok(move t_speech)
     }

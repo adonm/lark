@@ -1,0 +1,149 @@
+/// Pure-Blood RFC 6762 / RFC 6763 mDNS multicast advertiser (`_lark._tcp.local.`).
+/// Announces Lark's edge TCP port (`:8766`) and HTTP port (`:8765`) on `224.0.0.251:5353`
+/// without FFI or external daemons, sending TTL=0 goodbye packets on clean shutdown.
+namespace lark_daemon
+
+priv const MDNS_MULTICAST_V4: u32 = 0xe000_00fbu32 // 224.0.0.251
+priv const MDNS_PORT: u16 = 5353u16
+priv const MDNS_ANNOUNCE_INTERVAL_NS: u64 = 30_000_000_000u64
+
+priv fn push_dns_name(mut out: std.bytes.Bytes, fqdn: str) {
+    for lbl in fqdn.split(".") {
+        let t = lbl.trim()
+        if t.is_empty() { continue }
+        let raw = std.bytes.of_str(t)
+        let n = if raw.len() > 63u64 { 63u64 } else { raw.len() }
+        out.push_byte(n.to_u8())
+        out.push_bytes(raw[0u64..n])
+    }
+    out.push_byte(0u8)
+}
+
+priv fn push_rr_header(mut out: std.bytes.Bytes, fqdn: str, rtype: u16, rclass: u16, ttl: u32, rdlen: u16) {
+    push_dns_name(mut out, fqdn)
+    out.push_u16_be(rtype)
+    out.push_u16_be(rclass)
+    out.push_u32_be(ttl)
+    out.push_u16_be(rdlen)
+}
+
+/// Selects the first usable non-loopback, non-link-local LAN IPv4 address from `addrs`.
+pub fn pick_lan_ipv4(addrs: [std.sys.Ipv4Addr]) -> Option<std.sys.Ipv4Addr> {
+    let fallback: Option<std.sys.Ipv4Addr> = .None
+    for ip in addrs {
+        let a = (ip.addr >> 24u32) & 0xffu32
+        let b = (ip.addr >> 16u32) & 0xffu32
+        if a == 0u32 || a == 127u32 { continue }
+        if a == 169u32 && b == 254u32 { continue }
+        // Prefer RFC 1918 private LAN ranges first.
+        let is_rfc1918 = a == 10u32
+            || (a == 172u32 && b >= 16u32 && b <= 31u32)
+            || (a == 192u32 && b == 168u32)
+        if is_rfc1918 {
+            return .Some(ip)
+        }
+        if fallback.is_none() {
+            fallback = .Some(ip)
+        }
+    }
+    fallback
+}
+
+/// Encodes a valid RFC 6762/6763 unsolicited mDNS response packet advertising
+/// `lark._lark._tcp.local.` (`PTR`, `SRV`, `TXT`, `A`). Pass `ttl = 0` for goodbye.
+pub fn build_mdns_announce_packet(
+    ip: std.sys.Ipv4Addr,
+    edge_port: u16,
+    http_port: u16,
+    ttl: u32 = 120u32,
+) -> Vec<u8> {
+    let svc_type = "_lark._tcp.local"
+    let instance = "lark._lark._tcp.local"
+    let host_fqdn = "lark.local"
+
+    // Pre-encode variable rdata blocks so we know exact rdlengths.
+    let ptr_rd = std.bytes.Bytes.new()
+    push_dns_name(mut ptr_rd, instance)
+
+    let srv_rd = std.bytes.Bytes.new()
+    srv_rd.push_u16_be(0u16)        // priority
+    srv_rd.push_u16_be(0u16)        // weight
+    srv_rd.push_u16_be(edge_port)   // port
+    push_dns_name(mut srv_rd, host_fqdn)
+
+    let txt_rd = std.bytes.Bytes.new()
+    let txt_entries: [str; 3] = [
+        "proto=2",
+        "edge=${edge_port}",
+        "http=${http_port}",
+    ]
+    for entry in txt_entries {
+        let raw = std.bytes.of_str(entry)
+        let n = if raw.len() > 255u64 { 255u64 } else { raw.len() }
+        txt_rd.push_byte(n.to_u8())
+        txt_rd.push_bytes(raw[0u64..n])
+    }
+
+    let pkt = std.bytes.Bytes.with_capacity(256u64)
+    // DNS header (12 bytes): id=0, flags=0x8400 (QR=1, AA=1), qd=0, an=4, ns=0, ar=0
+    pkt.push_u16_be(0u16)
+    pkt.push_u16_be(0x8400u16)
+    pkt.push_u16_be(0u16)
+    pkt.push_u16_be(4u16)
+    pkt.push_u16_be(0u16)
+    pkt.push_u16_be(0u16)
+
+    // 1. PTR _lark._tcp.local -> lark._lark._tcp.local (class IN = 0x0001)
+    push_rr_header(mut pkt, svc_type, 12u16, 0x0001u16, ttl, ptr_rd.len().to_u16())
+    pkt.push_bytes(ptr_rd.view_of())
+
+    // 2. SRV lark._lark._tcp.local -> lark.local:edge_port (class IN | cache-flush = 0x8001)
+    push_rr_header(mut pkt, instance, 33u16, 0x8001u16, ttl, srv_rd.len().to_u16())
+    pkt.push_bytes(srv_rd.view_of())
+
+    // 3. TXT lark._lark._tcp.local (class IN | cache-flush = 0x8001)
+    push_rr_header(mut pkt, instance, 16u16, 0x8001u16, ttl, txt_rd.len().to_u16())
+    pkt.push_bytes(txt_rd.view_of())
+
+    // 4. A lark.local -> IPv4 (class IN | cache-flush = 0x8001)
+    push_rr_header(mut pkt, host_fqdn, 1u16, 0x8001u16, ttl, 4u16)
+    pkt.push_u32_be(ip.addr)
+
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+priv fn send_mdns_once(fd: std.os.Fd, edge_port: u16, http_port: u16, ttl: u32) needs { std.sys.Net } {
+    let addrs = (try std.sys.Net.local_addrs()).ok() ?? []
+    let .Some(ip) = pick_lan_ipv4(addrs.view_of()) else { return }
+    let pkt = build_mdns_announce_packet(ip, edge_port, http_port, ttl)
+    let dest = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: MDNS_MULTICAST_V4 },
+        port: MDNS_PORT,
+    }
+    if (try std.sys.Net.send_to(fd, dest, pkt.view_of())) is .Err(_) { () }
+}
+
+/// Periodically multicasts `_lark._tcp.local.` mDNS announcements until `flags` stops,
+/// then sends a TTL=0 goodbye packet before closing the UDP socket.
+priv fn run_mdns_announcer(
+    edge_port: u16,
+    http_port: u16,
+    move flags: Shared<DaemonFlags>,
+) needs { std.sys.Net } {
+    defer Shared.release_with(move flags) { move f => release_daemon_flags(move f) }
+    if edge_port == 0u16 || http_port == 0u16 {
+        return
+    }
+    let fd_res = try std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)
+    let .Ok(fd) = move fd_res else { return }
+    defer std.sys.Net.close_quiet(move fd)
+
+    // Initial startup burst + periodic 30s refresh so newly booted VoCats discover Lark fast.
+    while !flags_stopping(flags) {
+        send_mdns_once(fd, edge_port, http_port, 120u32)
+        if wait_stop_slice(flags, MDNS_ANNOUNCE_INTERVAL_NS) {
+            break
+        }
+    }
+    send_mdns_once(fd, edge_port, http_port, 0u32)
+}

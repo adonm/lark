@@ -1,0 +1,301 @@
+/// Household calendar facade and wall-calendar bulk parser.
+namespace lark_core
+
+// ---- Household Calendar facade & wall-calendar bulk parser ------------------
+
+/// Returns today's local `YYYY-MM-DD` string using the router's configured timezone.
+pub fn Router.today_ymd(r: Router) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_now_ms()
+    let tz_s = Shared.with_mutex(r.state) { st =>
+        resolved_tz_offset_secs(now_ms, st.tz_offset_secs, st.tz_name)
+    }
+    lark_db.local_ymd_from_ms(now_ms, tz_s)
+}
+
+/// Lists all raw household calendar event rules stored in `lark.db`.
+pub fn Router.list_calendar_events(r: Router) -> Vec<lark_db.CalendarEvent> needs { std.sys.Fs } fails { lark_db.DbError } {
+    Shared.with_mutex(r.state) { mut st =>
+        st.db.list_calendar_events()?
+    }
+}
+
+/// Expands upcoming household calendar occurrences for the next `days_ahead` days starting today.
+pub fn Router.upcoming_calendar_occurrences(
+    r: Router,
+    days_ahead: i64 = 30i64,
+) -> (str, Vec<lark_db.CalendarOccurrence>) needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
+    let today = r.today_ymd()
+    let occs = Shared.with_mutex(r.state) { mut st =>
+        st.db.upcoming_calendar_occurrences(today, days_ahead)?
+    }
+    (today, occs)
+}
+
+/// Upserts one household calendar event into `lark.db` and notifies SSE listeners.
+pub fn Router.upsert_calendar_event(
+    r: Router,
+    ev: lark_db.CalendarEvent,
+) -> lark_db.CalendarEvent needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
+    let now_ms = wall_now_ms()
+    let saved = Shared.with_mutex(r.state) { mut st =>
+        st.db.upsert_calendar_event(ev, now_ms)?
+    }
+    let _ = r.notifier.notify()
+    saved
+}
+
+/// Deletes a household calendar event by ID from `lark.db` and notifies SSE listeners.
+pub fn Router.delete_calendar_event(
+    r: Router,
+    id: str,
+) -> bool needs { std.sys.Fs } fails { lark_db.DbError } {
+    let deleted = Shared.with_mutex(r.state) { mut st =>
+        st.db.delete_calendar_event(id)?
+    }
+    if deleted {
+        let _ = r.notifier.notify()
+    }
+    deleted
+}
+
+/// Result of `Router.parse_calendar_text`, including optional diagnostic warning if LLM parsing failed.
+pub struct CalendarParseResult {
+    pub today: str,
+    pub events: Vec<lark_db.CalendarEvent>,
+    pub used_llm: bool,
+    pub warning: Option<str> = .None,
+}
+
+priv fn strip_code_fences(raw: str) -> str {
+    let s = raw.trim()
+    if !s.starts_with("```") { return s }
+    let first_nl = match (try s.find("\n")) {
+        .Ok(idx) => idx,
+        .Err(_) => return s,
+    }
+    let inner_v: view str = s[(first_nl + 1u64)..s.len()]
+    let inner = inner_v.trim()
+    if inner.ends_with("```") && inner.len() >= 3u64 {
+        let cut: view str = inner[0u64..(inner.len() - 3u64)]
+        return cut.trim()
+    }
+    inner
+}
+
+priv fn extract_json_array_slice(raw: str) -> Option<str> {
+    let trimmed = strip_code_fences(raw)
+    let Ok(start) = (try trimmed.find("[")) else { return .None }
+    let end_opt: Option<u64> = .None
+    let i = trimmed.len()
+    while i > start {
+        i -= 1u64
+        if trimmed.byte(i) == ']' {
+            end_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(end) = end_opt else { return .None }
+    if end < start { return .None }
+    let sub: view str = trimmed[start..(end + 1u64)]
+    .Some(sub.to_owned())
+}
+
+priv fn json_field_str_or_join(item: view std.json.Value, key: str, sep: str) -> str {
+    let .Some(v) = item.get_view(key) else { return "" }
+    if v.as_str() is .Some(s) {
+        return s.trim()
+    }
+    if v.is_array() {
+        let parts: Vec<str> = []
+        for i in 0u64..v.len() {
+            if v.at_view(i) is .Some(el) {
+                if el.as_str() is .Some(s) {
+                    let t = s.trim()
+                    if !t.is_empty() { parts.push(t) }
+                }
+            }
+        }
+        return std.text.join(parts, sep)
+    }
+    ""
+}
+
+priv fn llm_error_summary(err: lark_llm.LlmError) -> str {
+    match err {
+        .Http { status, msg } => if status > 0u16 { "LLM HTTP ${status}: ${msg}" } else { "LLM error: ${msg}" },
+        .StallTimeout { ms } => "LLM timed out after ${ms / 1000u64}s",
+        .MissingCredential { provider, .. } => "No auth configured for ${provider}",
+        .AuthRefreshFailed { provider, msg } => "Auth refresh failed for ${provider}: ${msg}",
+        .Stream { msg } => "LLM stream error: ${msg}",
+        .Cancelled => "LLM request cancelled",
+        _ => "LLM unavailable: ${std.text.show(err)}",
+    }
+}
+
+priv fn parse_llm_calendar_array(arr_view: view std.json.Value) -> Vec<lark_db.CalendarEvent> {
+    let out: Vec<lark_db.CalendarEvent> = []
+    for i in 0u64..arr_view.len() {
+        if out.len() >= 64u64 { break }
+        let .Some(item) = arr_view.at_view(i) else { continue }
+        if !item.is_object() { continue }
+        let title = json_field_str_or_join(item, "title", " ")
+        let raw_date = json_field_str_or_join(item, "start_date", "")
+        let start_date: str = ""
+        let inferred_time: str = ""
+        if lark_db.parse_ymd(raw_date).is_some() {
+            start_date = raw_date.clone()
+        } else if raw_date.len() > 10u64 {
+            let dv: view str = raw_date[0u64..10u64]
+            let d_part = dv.to_owned()
+            if lark_db.parse_ymd(d_part).is_some() {
+                start_date = d_part
+                let sep = raw_date.byte(10u64)
+                if (sep == 'T' || sep == ' ') && raw_date.len() >= 16u64 {
+                    let tv: view str = raw_date[11u64..16u64]
+                    inferred_time = lark_db.normalize_hhmm(tv.to_owned()) ?? ""
+                }
+            }
+        }
+        if title.is_empty() || start_date.is_empty() { continue }
+        let raw_time = json_field_str_or_join(item, "start_time", "")
+        let start_time = match lark_db.normalize_hhmm(raw_time) {
+            .Some(t) => t,
+            .None => inferred_time,
+        }
+        let raw_end = json_field_str_or_join(item, "end_time", "")
+        let end_time = lark_db.normalize_hhmm(raw_end) ?? ""
+        let rec_raw = std.text.lower(json_field_str_or_join(item, "recur", ""))
+        let r#recur = if rec_raw == "daily" || rec_raw == "weekly" || rec_raw == "weekdays" || rec_raw == "weekends" || rec_raw == "monthly" || rec_raw == "yearly" {
+            rec_raw
+        } else {
+            ""
+        }
+        let recur_days = json_field_str_or_join(item, "recur_days", ",")
+        let until_raw = json_field_str_or_join(item, "until_date", "")
+        let until_date = if lark_db.parse_ymd(until_raw).is_some() { until_raw } else { "" }
+        let who = json_field_str_or_join(item, "who", ", ")
+        let location = json_field_str_or_join(item, "location", ", ")
+        let notes = json_field_str_or_join(item, "notes", " ")
+        out.push(lark_db.CalendarEvent {
+            title,
+            start_date,
+            start_time,
+            end_time,
+            r#recur,
+            recur_days,
+            until_date,
+            who,
+            location,
+            notes,
+            source: "import",
+        })
+    }
+    out
+}
+
+/// Parses an LLM-returned calendar JSON payload (array, fenced code block, or `{"events": [...]}`
+/// wrapper) into normalized `CalendarEvent` entries.
+pub fn parse_llm_calendar_json(raw: str) -> Option<Vec<lark_db.CalendarEvent>> {
+    let cleaned = strip_code_fences(raw)
+    let root_opt: Option<std.json.Value> = match (try std.json.Value.parse(cleaned)) {
+        .Ok(v) => .Some(v),
+        .Err(_) => match extract_json_array_slice(cleaned) {
+            .Some(arr_str) => (try std.json.Value.parse(arr_str)).ok(),
+            .None => .None,
+        },
+    }
+    let .Some(root) = root_opt else { return .None }
+    if root.is_array() {
+        return .Some(parse_llm_calendar_array(root))
+    }
+    if root.is_object() {
+        let .Some(ev_v) = root.get_view("events") else { return .None }
+        if !ev_v.is_array() { return .None }
+        return .Some(parse_llm_calendar_array(ev_v))
+    }
+    .None
+}
+
+/// Parses pasted wall-calendar or freeform schedule text into structured `CalendarEvent` previews.
+/// When `use_llm` is `false`, uses the instant deterministic Blood line parser. When `use_llm` is
+/// `true`, runs a stateless LLM extraction pass anchored to today's date (falling back to the
+/// deterministic parser with a diagnostic `warning` if the LLM is unavailable or returns invalid JSON).
+pub fn Router.parse_calendar_text(
+    r: Router,
+    raw_text: str,
+    use_llm: bool,
+) -> CalendarParseResult
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let today = r.today_ymd()
+    if !use_llm {
+        return CalendarParseResult {
+            today: today.clone(),
+            events: lark_db.parse_calendar_lines(raw_text, today),
+            used_llm: false,
+        }
+    }
+    let now_ms = wall_now_ms()
+    let dow_s = match lark_db.parse_ymd(today) {
+        .Some((y, m, d)) => lark_db.dow_short(lark_db.days_to_dow(lark_db.ymd_to_days(y, m, d))),
+        .None => "",
+    }
+    let sys_prompt = "Extract household calendar events from the user's pasted wall-calendar text. Today is ${today} (${dow_s}). Return ONLY a valid JSON array of objects (no prose, no markdown). Each object: {\"title\":string,\"start_date\":\"YYYY-MM-DD\",\"start_time\":\"HH:MM\" or \"\",\"end_time\":\"HH:MM\" or \"\",\"recur\":\"\"|\"daily\"|\"weekly\"|\"weekdays\"|\"weekends\"|\"monthly\"|\"yearly\",\"recur_days\":\"\" or comma-separated mon/tue/wed/thu/fri/sat/sun,\"until_date\":\"YYYY-MM-DD\" or \"\",\"who\":string,\"location\":string,\"notes\":string}. Resolve relative dates (e.g. next Tue, 14 May) from today. Max 64 events."
+
+    let llm_res: Result<str, str> = {
+        let forked_opt: Option<(lark_llm.Brain, str)> = Shared.with_mutex(r.brain_slot) { mut bs =>
+            let b_opt = std.mem.replace(mut bs.brain, .None)
+            match move b_opt {
+                .Some(b) => {
+                    let f = b.fork_for_turn()
+                    let dbp = bs.db_path.clone()
+                    let prev = std.mem.replace(mut bs.brain, .Some(move b))
+                    if move prev is .Some(extra) { lark_llm.Brain.close(move extra) }
+                    .Some((move f, dbp))
+                }
+                .None => .None,
+            }
+        }
+        match move forked_opt {
+            .Some((fb, dbp)) => {
+                defer lark_llm.Brain.close(move fb)
+                let db_opt: Result<lark_db.LarkDb, lark_db.DbError> = if !dbp.is_empty() && dbp != ":memory:" {
+                    try lark_db.LarkDb.open(dbp)
+                } else {
+                    try lark_db.LarkDb.open_memory()
+                }
+                match move db_opt {
+                    .Ok(tdb) => {
+                        defer lark_db.LarkDb.close(move tdb)
+                        match (try fb.complete_stateless(mut tdb, sys_prompt, raw_text, now_ms)) {
+                            .Ok(txt) => .Ok(txt),
+                            .Err(e) => .Err(llm_error_summary(e)),
+                        }
+                    }
+                    .Err(e) => .Err("Calendar DB unavailable: ${std.text.show(e)}"),
+                }
+            }
+            .None => .Err("Lark LLM brain is not configured"),
+        }
+    }
+
+    let warning: Option<str> = match llm_res {
+        .Ok(raw_json) => match parse_llm_calendar_json(raw_json) {
+            .Some(parsed) => {
+                return CalendarParseResult {
+                    today,
+                    events: parsed,
+                    used_llm: true,
+                }
+            }
+            .None => .Some("Lark LLM did not return valid calendar JSON"),
+        }
+        .Err(msg) => .Some(msg),
+    }
+
+    CalendarParseResult {
+        today: today.clone(),
+        events: lark_db.parse_calendar_lines(raw_text, today),
+        used_llm: false,
+        warning,
+    }
+}

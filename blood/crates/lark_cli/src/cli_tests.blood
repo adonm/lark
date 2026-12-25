@@ -499,6 +499,9 @@ test "parse_proc_net_tcp_peers, select_usb_serial_port, and fw/ota push CLI pars
     assert c8 == .Some(CliCommand.Check { scope: CheckScope.Fast, fast_ref: "HEAD~1" })
     let c9 = (try parse_cli_args(["check", "--fw"])).ok()
     assert c9 == .Some(CliCommand.Check { scope: CheckScope.FwOnly, fast_ref: "" })
+
+    let c10 = (try parse_cli_args(["eval"])).ok()
+    assert c10 == .Some(CliCommand.Eval)
 }
 
 // ---- Loopback mock HTTP server integration test ---------------------------

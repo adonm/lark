@@ -1,0 +1,367 @@
+/// Router voice pipeline: zero-LLM intercom, TTS playback, commit/fast-path, and follow-up.
+namespace lark_core
+
+// ---- Zero-LLM Intercom & Speech Playback ------------------------------------
+
+priv struct IntercomJob {
+    pub tid: str,
+    pub voice_id: str,
+    pub sid: u32,
+    pub pcm: Vec<u8>,
+}
+
+priv fn deliver_intercom_worker(
+    move ch: Shared<std.sync.Channel<IntercomJob>>,
+    move edge_box: Shared<Mutex<Option<lark_edge.Edge>>>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    defer Shared.release_with(move ch) { move c =>
+        std.sync.Channel.close(c)
+        std.sync.Channel.release(move c)
+    }
+    let edge_opt: Option<lark_edge.Edge> = Shared.with_mutex(edge_box) { mut opt =>
+        match opt {
+            .Some(e) => .Some(e.share()),
+            .None => .None,
+        }
+    }
+    Shared.release_mutex_with(move edge_box) { move opt =>
+        if move opt is .Some(e) { lark_edge.Edge.release(move e) }
+    }
+    let .Some(e) = move edge_opt else { return }
+    defer lark_edge.Edge.release(move e)
+    loop {
+        let next_res: std.Result<IntercomJob, std.sync.ChannelClosed> = Shared.with(ch) { c =>
+            try c.recv()
+        }
+        let .Ok(job) = move next_res else { break }
+        if (try e.speak_start(job.tid, job.sid, job.voice_id)).is_ok() {
+            let pacer = lark_edge.TtsPacer.new(lark_edge.TTS_MAX_LEAD_MS)
+            if (try e.speak_pcm_paced(job.tid, job.sid, job.pcm.view_of(), mut pacer)) is .Err(_) { () }
+            if (try e.speak_end(job.tid, job.sid)) is .Err(_) { () }
+        }
+    }
+}
+
+/// Zero-LLM Phonon-TTS intercom delivery: speaks `"<from_label> says: <message>"` on each
+/// recipient room station with `ChimeKind.Intercom` and `"From <from_label>"` caption.
+/// Excludes `req.from_station_id` on broadcast; includes all online rooms when `None`.
+/// Multi-room broadcasts synthesize each distinct voice ONCE and fan out PCM concurrently.
+pub fn Router.deliver_intercom(
+    r: Router,
+    req: IntercomRequest,
+    now_ms_opt: Option<i64> = .None,
+) -> IntercomResult needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let clean = lark_dsp.sanitize_speech(req.message)
+    let raw_target = req.target.trim()
+    let lower_target = std.text.lower(raw_target)
+    let is_all = lower_target == "all" || lower_target == "everyone" || lower_target == "all rooms"
+
+    if clean.is_empty() {
+        return IntercomResult {
+            count: 0u64,
+            stations: [],
+            terminals: [],
+            target_label: if is_all { "all rooms" } else { raw_target },
+            matched: is_all,
+        }
+    }
+
+    let from_label = req.from_label.trim()
+    let spoken = if from_label.is_empty() { clean.clone() } else { "${from_label} says: ${clean}" }
+    let caption = if from_label.is_empty() { "INTERCOM" } else { "FROM ${std.text.upper(from_label)}" }
+
+    let plan: Vec<(str, str, str, u32)> = []
+    let effects: Vec<UiEffect> = []
+    let target_label = if is_all { "all rooms" } else { raw_target.clone() }
+    let matched = true
+
+    Shared.with_mutex(r.state) { mut st =>
+        let online_sids: Vec<str> = []
+        st.terminals.for_each { _tid, t => online_sids.push(t.station_id.clone()) }
+
+        let target_tids: Vec<str> = []
+        if is_all {
+            let excl_opt: Option<str> = match req.from_station_id {
+                .Some(s) => .Some(std.text.lower(s)),
+                .None => .None,
+            }
+            st.terminals.for_each { tid, t =>
+                let skip = match excl_opt {
+                    .Some(ex) => std.text.lower(t.station_id) == ex,
+                    .None => false,
+                }
+                if !skip { target_tids.push(tid.clone()) }
+            }
+        } else {
+            let stations = (try st.db.list_stations()).ok() ?? []
+            let dest_opt = resolve_station_in_list(
+                stations.view_of(),
+                raw_target,
+                req.from_station_id,
+                online_sids.view_of(),
+            )
+            let .Some(dest) = dest_opt else {
+                matched = false
+                return
+            }
+            target_label = dest.name.clone()
+            let dest_id = std.text.lower(dest.id)
+            st.terminals.for_each { tid, t =>
+                if std.text.lower(t.station_id) == dest_id {
+                    target_tids.push(tid.clone())
+                }
+            }
+        }
+
+        let env = build_ui_env(st, now_ms)
+        for tid in target_tids {
+            let .Some(t) = st.terminals.remove(tid) else { continue }
+            if t.mode is .Recording { .. } {
+                st.terminals.insert(tid.clone(), move t)
+                continue
+            }
+            let voice_id = effective_voice_locked(mut st, t.station_id)
+            let sid = st.next_stream
+            st.next_stream += 1u32
+            let was_speaking = t.mode is .Speaking { .. }
+            transition_mode(
+                mut t,
+                TerminalMode.Speaking {
+                    stream_id: sid,
+                    audio: .Some(AudioKind.Intercom),
+                    caption: caption.clone(),
+                    active_turn: false,
+                },
+                "",
+                mut effects,
+            )
+            if !was_speaking {
+                effects.push(UiEffect.StopAudio { terminal_id: tid.clone() })
+            }
+            effects.push(UiEffect.Chime { terminal_id: tid.clone(), kind: lark_edge.ChimeKind.Intercom })
+            emit_render_home(mut st.db, mut t, LiveStatus.Speaking, .Some(caption.clone()), env, mut effects)
+
+            if (try st.db.append_message(lark_db.Message {
+                id: "intercom:${tid}:${now_ms}:${sid}",
+                station_id: t.station_id.clone(),
+                role: "user",
+                sender: if from_label.is_empty() { "Intercom" } else { from_label.clone() },
+                text: clean.clone(),
+                source: "intercom",
+                channel: "in_person",
+                card_title: "Intercom",
+                ts_ms: now_ms,
+            })) is .Err(_) { () }
+            plan.push((tid.clone(), t.station_id.clone(), voice_id, sid))
+            st.terminals.insert(tid.clone(), move t)
+        }
+        if !plan.is_empty() {
+            effects.push(UiEffect.Notify)
+        }
+    }
+
+    if !matched {
+        return IntercomResult {
+            count: 0u64,
+            stations: [],
+            terminals: [],
+            target_label,
+            matched: false,
+        }
+    }
+
+    apply_ui_effects(r, effects)
+
+    let delivered_terms: Vec<str> = []
+    let delivered_stations: Vec<str> = []
+    let seen_stations: Set<str> = Set.new()
+    let edge_opt = share_edge(r)
+    defer {
+        if move edge_opt is .Some(e) {
+            lark_edge.Edge.release(move e)
+        }
+    }
+    if plan.len() == 1u64 {
+        let (tid, st_id, voice_id, sid) = plan[0u64]
+        if edge_opt is .Some(e) {
+            if (try e.speak_start(tid, sid, voice_id)).is_ok() {
+                if (try e.speak_chunk(tid, sid, spoken)) is .Err(_) { () }
+                if (try e.speak_end(tid, sid)) is .Err(_) { () }
+            }
+        }
+        delivered_terms.push(tid.clone())
+        if seen_stations.insert(st_id.clone()) {
+            delivered_stations.push(st_id.clone())
+        }
+    } else if plan.len() > 1u64 {
+        for (tid, st_id, _v, _s) in plan {
+            delivered_terms.push(tid.clone())
+            if seen_stations.insert(st_id.clone()) {
+                delivered_stations.push(st_id.clone())
+            }
+        }
+        if edge_opt is .Some(e) {
+            // Synthesize once per distinct voice (1 Phonon TTS call for household voice!), then fan out concurrently.
+            let synth_cancel = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move synth_cancel)
+            let synth_tok = synth_cancel.token()
+            let pcm_by_voice: Map<str, Vec<u8>> = Map.new()
+            for (_tid, _st_id, voice_id, _sid) in plan {
+                if !pcm_by_voice.contains(voice_id) {
+                    let pcm = (try e.synthesize_tts(spoken, voice_id, synth_tok)).ok() ?? []
+                    pcm_by_voice.insert(voice_id.clone(), move pcm)
+                }
+            }
+            let edge_box: Shared<Mutex<Option<lark_edge.Edge>>> = Shared.new_mutex(.Some(e.share()))
+            defer Shared.release_mutex_with(move edge_box) { move opt =>
+                if move opt is .Some(ex) { lark_edge.Edge.release(move ex) }
+            }
+            let job_ch: std.sync.Channel<IntercomJob> = std.sync.Channel.new(plan.len() + 1u64)
+            let job_sink = job_ch.sink()
+            let job_count: u64 = 0u64
+            for (tid, _st_id, voice_id, sid) in plan {
+                let pcm_vec = pcm_by_voice.lookup(voice_id) ?? []
+                if pcm_vec.is_empty() { continue }
+                if job_sink.try_send(IntercomJob {
+                    tid: tid.clone(),
+                    voice_id: voice_id.clone(),
+                    sid,
+                    pcm: move pcm_vec,
+                }).is_ok() {
+                    job_count += 1u64
+                }
+            }
+            std.sync.Sink.close(job_sink)
+            std.sync.Sink.release(move job_sink)
+            let shared_jobs: Shared<std.sync.Channel<IntercomJob>> = Shared.new(move job_ch)
+            defer Shared.release_with(move shared_jobs) { move c =>
+                std.sync.Channel.close(c)
+                std.sync.Channel.release(move c)
+            }
+            if job_count > 0u64 {
+                scope {
+                    let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                    for _ in 0u64..job_count {
+                        let t = fork {
+                            deliver_intercom_worker(shared_jobs.share(), edge_box.share())
+                        }
+                        tasks.push_linear(move t)
+                    }
+                    tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+                }
+            }
+        }
+    }
+
+    if !delivered_terms.is_empty() {
+        r.metrics.intercom_sent_total.inc()
+    }
+    IntercomResult {
+        count: delivered_terms.len(),
+        stations: delivered_stations,
+        terminals: delivered_terms,
+        target_label,
+        matched: true,
+    }
+}
+
+/// Broadcasts an announcement to all online rooms using `deliver_intercom`.
+pub fn Router.broadcast(
+    r: Router,
+    text: str,
+    now_ms_opt: Option<i64> = .None,
+) -> IntercomResult needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    r.deliver_intercom(IntercomRequest {
+        from_label: "",
+        from_station_id: .None,
+        target: "all",
+        message: text.clone(),
+    }, now_ms_opt)
+}
+
+priv fn speak_phrase_inner(
+    r: Router,
+    terminal_id: str,
+    text: str,
+    now_ms_opt: Option<i64>,
+    follow_up_eligible: bool,
+    expected_gen: Option<u64>,
+    caption_override: Option<str> = .None,
+) -> Option<u32> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let clean = lark_dsp.sanitize_speech(text)
+    if clean.is_empty() { return .None }
+    let raw_cap = match caption_override {
+        .Some(c) if !c.trim().is_empty() => c.trim(),
+        _ => lark_dsp.sanitize_caption(text),
+    }
+    let caption = truncate_chars(if raw_cap.is_empty() { clean.clone() } else { raw_cap }, 280u64)
+    let effects: Vec<UiEffect> = []
+    let plan: Option<(str, u32)> = Shared.with_mutex(r.state) { mut st =>
+        let .Some(t) = st.terminals.remove(terminal_id) else { return .None }
+        if expected_gen is .Some(g) && t.listen_gen != g {
+            st.terminals.insert(terminal_id.clone(), move t)
+            return .None
+        }
+        let voice_id = effective_voice_locked(mut st, t.station_id)
+        let sid = st.next_stream
+        st.next_stream += 1u32
+        transition_mode(
+            mut t,
+            TerminalMode.Speaking {
+                stream_id: sid,
+                audio: .None,
+                caption: caption.clone(),
+                active_turn: false,
+                follow_up_eligible,
+            },
+            "",
+            mut effects,
+        )
+        let env = build_ui_env(st, now_ms)
+        emit_render_home(mut st.db, mut t, LiveStatus.Speaking, .Some(caption), env, mut effects)
+        st.terminals.insert(terminal_id.clone(), move t)
+        effects.push(UiEffect.Notify)
+        .Some((voice_id, sid))
+    }
+    apply_ui_effects(r, effects)
+    let .Some((voice_id, sid)) = plan else { return .None }
+    let edge_opt = share_edge(r)
+    defer {
+        if move edge_opt is .Some(e) {
+            lark_edge.Edge.release(move e)
+        }
+    }
+    if edge_opt is .Some(e) {
+        let tts_t0 = std.perf.now_ns()
+        if (try e.speak_start(terminal_id, sid, voice_id)).is_ok() {
+            if (try e.speak_chunk(terminal_id, sid, clean)) is .Err(_) { () }
+            if (try e.speak_end(terminal_id, sid)) is .Err(_) { () }
+            let tts_ms = (std.perf.now_ns().saturating_sub(tts_t0)).to_f64() / 1_000_000.0
+            r.metrics.tts_turn_ms.observe(tts_ms)
+        }
+    }
+    .Some(sid)
+}
+
+/// Speaks a phrase directly on `terminal_id` in its station's effective Phonon voice.
+pub fn Router.speak_phrase(
+    r: Router,
+    terminal_id: str,
+    text: str,
+    now_ms_opt: Option<i64> = .None,
+) -> Option<u32> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    speak_phrase_inner(r, terminal_id, text, now_ms_opt, false, .None)
+}
+
+/// Speaks `text` immediately on `station_id`'s online terminal (`false` if offline).
+pub fn Router.say_now(
+    r: Router,
+    station_id: str,
+    text: str,
+    now_ms_opt: Option<i64> = .None,
+) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let .Some(tid) = r.terminal_for_station(station_id) else { return false }
+    r.speak_phrase(tid, text, now_ms_opt).is_some()
+}

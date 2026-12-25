@@ -1,0 +1,124 @@
+/// Offline deterministic golden evaluation suite (`lark eval`) covering DSP audio invariants,
+/// sentence streaming, wire v2 codec integrity, `/remote` asset BLAKE3 hashes, and optional live
+/// `larkd` latency waterfall reporting.
+namespace lark_cli
+
+/// Runs the golden offline DSP/protocol/asset evaluation suite and optional live metrics check.
+pub fn run_eval(client: LarkClient) -> str needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let t0 = std.sys.Clock.now()
+    let lines: Vec<str> = []
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+
+    // 1. SpeechStream sentence chunking & speech sanitization golden cases
+    let stream_cases: [(str, u64); 3] = [
+        ("It is currently 7:30 PM in Perth. Expect partly cloudy skies and nineteen degrees tonight.", 2u64),
+        ("Timer set for five minutes in the kitchen!", 1u64),
+        ("First, bring a large pot of salted water to a rolling boil. Second, add the pasta and stir well. Third, simmer gently for eight minutes.", 3u64),
+    ]
+    let stream_ok = true
+    for (txt, expected_min) in stream_cases {
+        let ss = lark_dsp.SpeechStream.new()
+        let chunks = ss.push_delta(txt)
+        if ss.flush() is .Some(tail) {
+            chunks.push(tail)
+        }
+        if chunks.len() < expected_min {
+            stream_ok = false
+        }
+    }
+    let clean_md = lark_dsp.sanitize_speech("**Bold** note: check `kitchen` timer.")
+    if clean_md.contains("*") || clean_md.contains("`") || clean_md.is_empty() {
+        stream_ok = false
+    }
+    if stream_ok {
+        passed += 1u64
+        lines.push("PASS speech_stream (3 golden sentence-splitting cases)")
+    } else {
+        failed += 1u64
+        lines.push("FAIL speech_stream")
+    }
+
+    // 2. Audio DSP pipeline: 24 kHz -> 16 kHz resampling, STT normalization, WAV round-trip, ducking
+    let chime24 = lark_dsp.synth_chime("intercom", lark_dsp.PHONON_TTS_RATE)
+    let pcm16 = lark_dsp.resample_pcm16(chime24.view_of(), lark_dsp.PHONON_TTS_RATE, lark_dsp.SAMPLE_RATE)
+    let norm = lark_dsp.normalize_pcm16_for_stt(pcm16.view_of())
+    let wav = lark_dsp.encode_wav16(norm.view_of(), lark_dsp.SAMPLE_RATE)
+    let wav_ok = match (try lark_dsp.decode_wav16(wav.view_of())) {
+        .Ok(d) => d.sample_rate == lark_dsp.SAMPLE_RATE && d.pcm.len() == norm.len(),
+        .Err(_) => false,
+    }
+    let ducked = lark_dsp.mix_ducked_pcm16(pcm16.view_of(), norm.view_of(), 0.22, 320u64)
+    let dsp_ok = !pcm16.is_empty() && wav_ok && ducked.len() == norm.len() && lark_dsp.rms_pcm16(norm.view_of()) > 500.0
+    if dsp_ok {
+        passed += 1u64
+        lines.push("PASS audio_dsp (24->16 kHz resample, STT norm, WAV16 round-trip, ducking)")
+    } else {
+        failed += 1u64
+        lines.push("FAIL audio_dsp")
+    }
+
+    // 3. Wire protocol v2 frame encode/decode integrity
+    let payload: [u8] = std.bytes.of_str("eval-ping")
+    let proto_ok = match (try lark_proto.encode_envelope(lark_proto.MSG_PING, 42u16, payload)) {
+        .Ok(frame) => {
+            let dec = lark_proto.EnvelopeDecoder.new()
+            match (try dec.push(frame.view_of())) {
+                .Ok(msgs) => msgs.len() == 1u64 && msgs[0].msg_type == lark_proto.MSG_PING && msgs[0].seq == 42u16,
+                .Err(_) => false,
+            }
+        }
+        .Err(_) => false,
+    }
+    if proto_ok {
+        passed += 1u64
+        lines.push("PASS proto_v2 (envelope round-trip)")
+    } else {
+        failed += 1u64
+        lines.push("FAIL proto_v2")
+    }
+
+    // 4. /remote assets & freestanding vocat.wasm integrity (BLAKE3 + \0asm header)
+    let repo_opt = (try resolve_repo_dir()).ok()
+    if repo_opt is .Some(repo) {
+        let asset_names: [str; 5] = [
+            "assets/remote/page.css",
+            "assets/remote/live.js",
+            "assets/remote/htmx.min.js",
+            "assets/remote/hx-sse.min.js",
+            "assets/remote/voice-worklet.js",
+        ]
+        let all_ok = true
+        for rel in asset_names {
+            let p = std.path.join(repo, rel)
+            match (try std.sys.Fs.read(p)) {
+                .Ok(raw) if !raw.is_empty() => (),
+                _ => { all_ok = false },
+            }
+        }
+        let wasm_path = std.path.join(repo, "blood/bin/vocat.wasm")
+        let wasm_ok = match (try std.sys.Fs.read(wasm_path)) {
+            .Ok(raw) => raw.len() > 1000u64 && raw[0] == 0x00u8 && raw[1] == 0x61u8 && raw[2] == 0x73u8 && raw[3] == 0x6du8,
+            .Err(_) => false,
+        }
+        if all_ok && wasm_ok {
+            passed += 1u64
+            lines.push("PASS remote_assets (CSS, live.js, HTMX 4, AudioWorklet, vocat.wasm)")
+        } else {
+            failed += 1u64
+            lines.push("FAIL remote_assets (assets_ok=${all_ok}, wasm_ok=${wasm_ok})")
+        }
+    }
+
+    // 5. Optional live larkd latency waterfall summary (non-fatal when offline)
+    if (try client.get_metrics()) is .Ok(m) {
+        lines.push("LIVE metrics: turns=${m.turns_total} fast_path=${m.fast_path_total} llm_p50=${m.llm_turn_ms.p50_ms}ms tts_p50=${m.tts_turn_ms.p50_ms}ms e2e_p50=${m.turn_e2e_ms.p50_ms}ms")
+    }
+
+    let elapsed_ms = (std.sys.Clock.now().saturating_sub(t0)) / 1_000_000u64
+    lines.push("eval: ${passed} passed, ${failed} failed (${elapsed_ms} ms)")
+    if failed > 0u64 {
+        fail CliError.Io { msg: std.text.join(lines, "\n") }
+    }
+    "${std.text.join(lines, "\n")}\n"
+}

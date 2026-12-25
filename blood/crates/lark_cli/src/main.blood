@@ -46,6 +46,7 @@ pub enum CliCommand {
     Deploy,
     CheckDiagrams { dir: str },
     CheckRepo { dir: str, mode: RepoCheckMode },
+    Eval,
     PuckRender { dir: str },
     Tui,
 }
@@ -517,6 +518,12 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
         let dir: str = if args.len() >= 2 { args[1].clone() } else { "." }
         return CliCommand.PuckRender { dir }
     }
+    if cmd == "eval" {
+        if args.len() != 1 {
+            fail CliError.Usage { msg: "Usage: lark eval" }
+        }
+        return CliCommand.Eval
+    }
     fail CliError.Usage { msg: "unknown command \"$cmd\" (run 'lark --help')" }
 }
 
@@ -554,6 +561,7 @@ pub fn help_text() -> str {
       lark deploy                                       Rebuild native Blood larkd + lark, restart lark.service, verify /health
       lark check-diagrams [dir]                         Validate SVG diagram XML and safety rules
       lark check-repo [--shims-only|--hygiene-only|--doc-sync-only] [dir]  Verify repo hygiene, shim bans, and doc sync
+      lark eval                                         Run deterministic DSP, protocol, asset, and live latency eval suite
       lark puck-render [repo-dir]                       Path-trace Rev H CAD studio hero & exploded renders in pure Blood
       lark tui                                          Launch the interactive Blood TUI dashboard
       lark --help | -h                                  Show this help
@@ -911,6 +919,10 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
         },
         CliCommand.CheckRepo { dir, mode } => {
             let out = run_repo_checks(dir, mode)?
+            write_stdout(out)?
+        },
+        CliCommand.Eval => {
+            let out = run_eval(client)?
             write_stdout(out)?
         },
         CliCommand.PuckRender { .. } => (),

@@ -678,3 +678,40 @@ test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_FRAME, /health, /a
         }
     }
 }
+
+test "mdns pick_lan_ipv4 prefers RFC1918 and skips loopback/link-local" {
+    let loopback = std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }     // 127.0.0.1
+    let link_local = std.sys.Ipv4Addr { addr: 0xa9fe_0102u32 }   // 169.254.1.2
+    let public_ip = std.sys.Ipv4Addr { addr: 0x0808_0808u32 }    // 8.8.8.8
+    let lan_ip = std.sys.Ipv4Addr { addr: 0xc0a8_0864u32 }       // 192.168.8.100
+
+    assert pick_lan_ipv4([loopback, link_local]) is .None
+    assert pick_lan_ipv4([loopback, link_local, public_ip, lan_ip]) == .Some(lan_ip)
+    assert pick_lan_ipv4([loopback, public_ip]) == .Some(public_ip)
+}
+
+test "mdns announce packet encodes DNS header, PTR/SRV/TXT/A records, and TTL=0 goodbye" {
+    let ip = std.sys.Ipv4Addr { addr: 0xc0a8_082au32 } // 192.168.8.42
+    let pkt = build_mdns_announce_packet(ip, 8766u16, 8765u16, 120u32)
+    assert pkt.len() > 64u64
+    // Header: id=0, flags=0x8400 (QR|AA), qd=0, an=4
+    assert pkt[0] == 0x00u8 && pkt[1] == 0x00u8
+    assert pkt[2] == 0x84u8 && pkt[3] == 0x00u8
+    assert pkt[6] == 0x00u8 && pkt[7] == 0x04u8
+    // Ends with A-record IPv4 bytes 192.168.8.42
+    let n = pkt.len()
+    assert pkt[n - 4u64] == 192u8
+    assert pkt[n - 3u64] == 168u8
+    assert pkt[n - 2u64] == 8u8
+    assert pkt[n - 1u64] == 42u8
+    let as_str = std.text.from_utf8_lossy(pkt.view_of())
+    assert as_str.contains("_lark")
+    assert as_str.contains("proto=2")
+    assert as_str.contains("edge=8766")
+    assert as_str.contains("http=8765")
+
+    let bye = build_mdns_announce_packet(ip, 8766u16, 8765u16, 0u32)
+    assert bye.len() == pkt.len()
+    // Final A-record TTL (bytes [n-10 .. n-6]) must be 0 for goodbye
+    assert bye[n - 10u64] == 0u8 && bye[n - 9u64] == 0u8 && bye[n - 8u64] == 0u8 && bye[n - 7u64] == 0u8
+}
