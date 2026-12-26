@@ -714,6 +714,7 @@ priv struct Settings {
     orbit_deg: f32
     halo_glow: f32
     cad_only: bool
+    smoke_shell: bool
 }
 
 priv fn controls(mut params: bloodshot.FilmParams) -> Settings fails { bloodshot.Error } {
@@ -733,11 +734,16 @@ priv fn controls(mut params: bloodshot.FilmParams) -> Settings fails { bloodshot
         name: "cad_only", domain: .Look, initial: false,
         help: "Omit studio cyclorama and area-light cards for clean GLB export"
     })?
+    let smoke_shell = params.boolean(bloodshot.BoolParam {
+        name: "smoke_shell", domain: .Look, initial: true,
+        help: "Use dark smoked translucent resin/polycarbonate shell (false = matte black MJF PA12)"
+    })?
     Settings {
         explode: explode.to_f32(),
         orbit_deg: orbit_deg.to_f32(),
         halo_glow: halo_glow.to_f32(),
         cad_only,
+        smoke_shell,
     }
 }
 
@@ -826,29 +832,58 @@ priv fn camera_at(r: PuckRig, t_ns: u64) -> bloodshot.Camera3D {
 
 priv fn expose(r: PuckRig, mut s: bloodshot.Scene3D, open: bloodshot.Camera3D, close: bloodshot.Camera3D, ex: f32) {
     s.begin_shutter(open, close, bloodshot.Trace3D {
-        spp: 64u32, bounces: 5u32, sample_key: .Some(317u64),
+        spp: 32u32, bounces: 5u32, sample_key: .Some(317u64),
         denoise_passes: 3u32, coverage_filter: 0.62f32,
         environment: v(0.14f32, 0.15f32, 0.165f32), exposure: 1.08f32,
     })
 
     // ---- OpenPBR Industrial Materials ---------------------------------------
-    // Matte-black MJF PA12 sintered nylon (Dieter Rams charcoal-obsidian, subtle micro-grain)
-    let pa12_black = bloodshot.Material3D {
-        albedo: srgb(0.105f32, 0.110f32, 0.120f32),
-        roughness: 0.48f32,
-        diffuse_roughness: 0.65f32,
-        base_ior: 1.52f32,
-        specular_weight: 0.72f32,
-        grain: .Standard,
-        texture_strength: 0.16f32,
-        texture_scale: 42.0f32,
+    // Smoked dark translucent frosted plastic (JLC3DP SLA 8001 dyed smoke / CNC frosted polycarbonate)
+    // vs Matte-black MJF PA12 sintered nylon (toggle with --set smoke_shell=false)
+    let pa12_black = if r.settings.smoke_shell {
+        bloodshot.Material3D {
+            albedo: srgb(0.085f32, 0.090f32, 0.105f32),
+            roughness: 0.18f32,
+            ior: 1.54f32,
+            thin_thickness: 0.032f32,
+            transmission: 0.66f32,
+            sigma_a: v(34.0f32, 33.0f32, 30.5f32),
+            clearcoat: 0.58f32,
+            coat_roughness: 0.11f32,
+            coat_ior: 1.54f32,
+        }
+    } else {
+        bloodshot.Material3D {
+            albedo: srgb(0.105f32, 0.110f32, 0.120f32),
+            roughness: 0.48f32,
+            diffuse_roughness: 0.65f32,
+            base_ior: 1.52f32,
+            specular_weight: 0.72f32,
+            grain: .Standard,
+            texture_strength: 0.16f32,
+            texture_scale: 42.0f32,
+        }
     }
-    let pa12_rear = bloodshot.Material3D {
-        albedo: srgb(0.135f32, 0.142f32, 0.155f32),
-        roughness: 0.44f32,
-        diffuse_roughness: 0.55f32,
-        base_ior: 1.52f32,
-        specular_weight: 0.78f32,
+    let pa12_rear = if r.settings.smoke_shell {
+        bloodshot.Material3D {
+            albedo: srgb(0.105f32, 0.112f32, 0.128f32),
+            roughness: 0.20f32,
+            ior: 1.54f32,
+            thin_thickness: 0.032f32,
+            transmission: 0.62f32,
+            sigma_a: v(30.0f32, 29.0f32, 27.0f32),
+            clearcoat: 0.50f32,
+            coat_roughness: 0.13f32,
+            coat_ior: 1.54f32,
+        }
+    } else {
+        bloodshot.Material3D {
+            albedo: srgb(0.135f32, 0.142f32, 0.155f32),
+            roughness: 0.44f32,
+            diffuse_roughness: 0.55f32,
+            base_ior: 1.52f32,
+            specular_weight: 0.78f32,
+        }
     }
     let pa12_clamp = bloodshot.Material3D {
         albedo: srgb(0.18f32, 0.19f32, 0.21f32),
@@ -957,19 +992,18 @@ priv fn expose(r: PuckRig, mut s: bloodshot.Scene3D, open: bloodshot.Camera3D, c
     let lcd_xf = front_transform(-CIRCLE_X, -0.014f32 + ex * 0.94f32)
     lcd_xf.origin.y = lcd_xf.origin.y + lift_y
     s.instance(r.lcd_disc, lcd_xf, screen_mat)
-    let lcd_pcb_xf = front_transform(-CIRCLE_X, -0.044f32 + ex * 0.94f32)
+    // Round LCD PCB is lathed around local Y, so use front_lathe_transform to seat flat behind lcd_disc!
+    let lcd_pcb_xf = front_lathe_transform(-CIRCLE_X, -0.028f32 + ex * 0.94f32)
     lcd_pcb_xf.origin.y = lcd_pcb_xf.origin.y + lift_y
     s.instance(r.lcd_pcb, lcd_pcb_xf, pcb_blue)
 
-    if ex > 0.05f32 {
-        let led_xf = front_lathe_transform(-CIRCLE_X, -0.058f32 + ex * 0.34f32)
-        led_xf.origin.y = led_xf.origin.y + lift_y
-        s.instance(r.led_ring, led_xf, halo_mat)
-        // Rear-loaded LCD retaining strap behind the left display cavity
-        let strap_xf = front_transform(-CIRCLE_X, -0.14f32 - ex * 0.72f32)
-        strap_xf.origin.y = strap_xf.origin.y + lift_y
-        s.instance(r.lcd_strap, strap_xf, pa12_clamp)
-    }
+    let led_xf = front_lathe_transform(-CIRCLE_X, -0.058f32 + ex * 0.34f32)
+    led_xf.origin.y = led_xf.origin.y + lift_y
+    s.instance(r.led_ring, led_xf, halo_mat)
+    // Rear-loaded LCD retaining strap behind the left display cavity
+    let strap_xf = front_transform(-CIRCLE_X, -0.105f32 - ex * 0.72f32)
+    strap_xf.origin.y = strap_xf.origin.y + lift_y
+    s.instance(r.lcd_strap, strap_xf, pa12_clamp)
 
     // ---- 3. Right Acoustic Chamber: Rear-Loaded Dayton Audio ND65-4 Driver --
     // Assembled: basket flange sits cleanly at wn = -0.038 behind the 3.2 mm integral hex grille!
@@ -992,26 +1026,25 @@ priv fn expose(r: PuckRig, mut s: bloodshot.Scene3D, open: bloodshot.Camera3D, c
     let mute_xf = bloodshot.Transform3D.at(v(-OUTER_W * 0.5f32 + WALL - ex * 0.46f32, MUTE_Y + lift_y, MUTE_Z))
     s.instance(r.mute_cap, mute_xf, braun_orange)
 
-    // ---- 6. Internal Off-the-Shelf Modules (visible cleanly in exploded view)
-    if ex > 0.05f32 {
-        // ReSpeaker Lite lifted above top-left bay + ceiling clamp bar cleanly below it
-        let rs_y = OUTER_H + lift_y + ex * 0.60f32
-        s.instance(r.respeaker_pcb, bloodshot.Transform3D.at(v(-0.39f32, rs_y, -0.13f32)), pcb_green)
-        s.instance(r.xmos_chip, bloodshot.Transform3D.at(v(-0.39f32, rs_y + 0.016f32, -0.13f32)), ic_black)
-        s.instance(r.clamp_bar, bloodshot.Transform3D.at(v(-0.39f32, OUTER_H + lift_y + ex * 0.30f32, -0.28f32)), pa12_clamp)
+    // ---- 6. Internal Off-the-Shelf Modules (visible through smoked shell & in exploded view)
+    let rs_y = if ex > 0.05f32 { OUTER_H + lift_y + ex * 0.60f32 } else { OUTER_H - 0.072f32 }
+    s.instance(r.respeaker_pcb, bloodshot.Transform3D.at(v(-0.39f32, rs_y, -0.13f32)), pcb_green)
+    s.instance(r.xmos_chip, bloodshot.Transform3D.at(v(-0.39f32, rs_y + 0.016f32, -0.13f32)), ic_black)
+    let clamp_y = if ex > 0.05f32 { OUTER_H + lift_y + ex * 0.30f32 } else { OUTER_H - 0.105f32 }
+    s.instance(r.clamp_bar, bloodshot.Transform3D.at(v(-0.39f32, clamp_y, -0.345f32)), pa12_clamp)
 
-        // Waveshare ESP32-C5-WIFI6-KIT slid rearward from left-bay cradle (between unibody & rear plate)
-        let c5_z = -0.14f32 - ex * 1.02f32
-        s.instance(r.esp_pcb, bloodshot.Transform3D.at(v(-0.39f32, 0.16f32 + lift_y, c5_z)), pcb_blue)
-        s.instance(r.esp_shield, bloodshot.Transform3D.at(v(-0.48f32, 0.185f32 + lift_y, c5_z)), rf_nickel)
-    }
+    // Waveshare ESP32-C5-WIFI6-KIT seated in floor cradle (and slid rearward in exploded view)
+    let c5_z = -0.143f32 - ex * 1.02f32
+    s.instance(r.esp_pcb, bloodshot.Transform3D.at(v(-0.39f32, 0.068f32 + lift_y + ex * 0.09f32, c5_z)), pcb_blue)
+    s.instance(r.esp_shield, bloodshot.Transform3D.at(v(-0.48f32, 0.093f32 + lift_y + ex * 0.09f32, c5_z)), rf_nickel)
 
     // ---- 7. Rear Service Plate + 2.4/5 GHz Adhesive FPC Antenna + 4x M3 Screws
     let rear_z = -OUTER_D * 0.5f32 + 0.016f32 - ex * 1.78f32
     s.instance(r.backplate, bloodshot.Transform3D.at(v(0.0f32, 0.43f32 + lift_y, rear_z)), pa12_rear)
+    // Adhesive golden FPC antenna flat on upper-left inner rear plate (peels slightly forward in exploded view)
+    let fpc_z = rear_z + 0.024f32 + ex * 0.22f32
+    s.instance(r.fpc_ant, bloodshot.Transform3D.at(v(-0.40f32, 0.62f32 + lift_y, fpc_z)), kapton_gold)
     if ex > 0.05f32 {
-        // Adhesive golden FPC antenna peeled slightly off the upper-left inner rear plate
-        s.instance(r.fpc_ant, bloodshot.Transform3D.at(v(-0.40f32, 0.62f32 + lift_y, rear_z + 0.24f32)), kapton_gold)
         for bx in [-0.755f32, 0.755f32] {
             for by in [0.13f32, OUTER_H - 0.13f32] {
                 let s_xf = bloodshot.Transform3D.at(v(bx, by + lift_y, rear_z - 0.26f32)).pitch(PI_F * 0.5f32)
@@ -1060,10 +1093,10 @@ impl bloodshot.Painter for PuckRig {
 
 priv fn film(settings: Settings) -> bloodshot.Scene<PuckRig> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bloodshot.Error } {
     // 1. Build exact watertight JLC3DP SDF meshes in parallel on CPU using sparse 8^3 bricks!
-    // Render mode uses ultra-crisp 0.75 mm voxels; CAD export uses compact 1.15 mm voxels (<2 MiB compressed).
-    let unibody_nx = if settings.cad_only { 150u32 } else { 240u32 }
-    let unibody_ny = if settings.cad_only { 75u32 } else { 120u32 }
-    let unibody_nz = if settings.cad_only { 86u32 } else { 136u32 }
+    // Render mode uses 1.0 mm voxels + analytic SDF normals (fast dielectric raytracing); CAD export keeps GLB <2 MiB.
+    let unibody_nx = if settings.cad_only { 136u32 } else { 184u32 }
+    let unibody_ny = if settings.cad_only { 68u32 } else { 92u32 }
+    let unibody_nz = if settings.cad_only { 78u32 } else { 104u32 }
     let unibody_res = bloodshot.sdf_mesh_field_par(UnibodyField {}, bloodshot.SdfGrid {
         min: v(-0.92f32, -0.04f32, -0.53f32),
         max: v(0.92f32, 0.90f32, 0.53f32),
