@@ -46,15 +46,6 @@ Lock {
       path: "pkg/cache"
     }
     LockedDep {
-      name: "color"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.23"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:10615a3e4d09ddcda6aa3cc7de6699be8cffde97037a1aa2ed19f725625908d6"
-      path: "pkg/color"
-    }
-    LockedDep {
       name: "config"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -159,15 +150,6 @@ Lock {
       path: "pkg/mail-tls"
       deps: ["tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Random]
-    }
-    LockedDep {
-      name: "math"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.23"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:a247409ef2057f306b9f446a59cc955dbf649ede6fa98bf9fd74aff0de1b12da"
-      path: "pkg/math"
     }
     LockedDep {
       name: "metrics"
