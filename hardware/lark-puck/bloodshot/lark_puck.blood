@@ -540,7 +540,9 @@ priv fn build_cylinder_mesh(radius: f32, height: f32, segs: u32) -> bloodshot.Me
     bloodshot.Mesh3D.lathe_profile(profile, bloodshot.LatheOptions { segments: segs, crease_deg: 35.0f32, arclen_uv: true })
 }
 
-// ---- Procedural 256x256 Braun/TE Lark Clock Face Texture --------------------
+// ---- Authentic 360x360 VoCat `lark_ui` Home Screen Texture ------------------
+// Uses the exact Departure Mono 7x11 bitmap font, 11x11 sun icon, palette, and
+// layout from `blood/crates/lark_ui` so the rendered display matches live VoCat.
 
 priv fn draw_px(mut rgba: Vec<u8>, w: u64, x: i32, y: i32, r: u8, g: u8, b: u8) {
     if x < 0i32 || y < 0i32 || x >= w.to_i32() || y >= w.to_i32() { return }
@@ -559,83 +561,132 @@ priv fn draw_rect_px(mut rgba: Vec<u8>, w: u64, x0: i32, y0: i32, rw: i32, rh: i
     }
 }
 
-priv fn draw_7seg_digit(mut rgba: Vec<u8>, w: u64, x0: i32, y0: i32, d: u8, r: u8, g: u8, b: u8) {
-    // Clean geometric Braun-style 7-segment digit (22x42 px)
-    // bits: 0=top, 1=tr, 2=br, 3=bot, 4=bl, 5=tl, 6=mid
-    let mask: u8 = if d == 0u8 { 0x3fu8 }
-        else if d == 1u8 { 0x06u8 }
-        else if d == 2u8 { 0x5bu8 }
-        else if d == 3u8 { 0x4fu8 }
-        else if d == 4u8 { 0x66u8 }
-        else if d == 5u8 { 0x6du8 }
-        else if d == 6u8 { 0x7du8 }
-        else if d == 7u8 { 0x07u8 }
-        else if d == 8u8 { 0x7fu8 }
-        else { 0x6fu8 }
-    let t = 5i32
-    let sw = 24i32
-    let sh = 22i32
-    if (mask & 0x01u8) != 0u8 { draw_rect_px(mut rgba, w, x0 + 2i32, y0, sw - 4i32, t, r, g, b) }
-    if (mask & 0x02u8) != 0u8 { draw_rect_px(mut rgba, w, x0 + sw - t, y0 + 2i32, t, sh - 2i32, r, g, b) }
-    if (mask & 0x04u8) != 0u8 { draw_rect_px(mut rgba, w, x0 + sw - t, y0 + sh + 2i32, t, sh - 2i32, r, g, b) }
-    if (mask & 0x08u8) != 0u8 { draw_rect_px(mut rgba, w, x0 + 2i32, y0 + 2i32 * sh, sw - 4i32, t, r, g, b) }
-    if (mask & 0x10u8) != 0u8 { draw_rect_px(mut rgba, w, x0, y0 + sh + 2i32, t, sh - 2i32, r, g, b) }
-    if (mask & 0x20u8) != 0u8 { draw_rect_px(mut rgba, w, x0, y0 + 2i32, t, sh - 2i32, r, g, b) }
-    if (mask & 0x40u8) != 0u8 { draw_rect_px(mut rgba, w, x0 + 2i32, y0 + sh, sw - 4i32, t, r, g, b) }
+priv fn draw_circle_px(mut rgba: Vec<u8>, w: u64, cx: i32, cy: i32, rad: i32, r: u8, g: u8, b: u8) {
+    let r2 = rad * rad
+    for dy in (0i32 - rad)..=rad {
+        for dx in (0i32 - rad)..=rad {
+            if dx * dx + dy * dy <= r2 {
+                draw_px(mut rgba, w, cx + dx, cy + dy, r, g, b)
+            }
+        }
+    }
+}
+
+priv fn draw_panel_px(
+    mut rgba: Vec<u8>, w: u64, x: i32, y: i32, pw: i32, ph: i32,
+    bgr: u8, bgg: u8, bgb: u8, brr: u8, brg: u8, brb: u8, bw: i32,
+) {
+    draw_rect_px(mut rgba, w, x, y, pw, ph, bgr, bgg, bgb)
+    draw_rect_px(mut rgba, w, x, y, pw, bw, brr, brg, brb)
+    draw_rect_px(mut rgba, w, x, y + ph - bw, pw, bw, brr, brg, brb)
+    draw_rect_px(mut rgba, w, x, y + bw, bw, ph - bw * 2i32, brr, brg, brb)
+    draw_rect_px(mut rgba, w, x + pw - bw, y + bw, bw, ph - bw * 2i32, brr, brg, brb)
+}
+
+priv fn departure_glyph(ch: u8) -> [u8; 11] {
+    if ch == '0' { return [0x00u8, 0x38u8, 0x44u8, 0x4cu8, 0x54u8, 0x64u8, 0x44u8, 0x44u8, 0x38u8, 0x00u8, 0x00u8] }
+    if ch == '1' { return [0x00u8, 0x10u8, 0x70u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x7cu8, 0x00u8, 0x00u8] }
+    if ch == '2' { return [0x00u8, 0x38u8, 0x44u8, 0x04u8, 0x08u8, 0x10u8, 0x20u8, 0x40u8, 0x7cu8, 0x00u8, 0x00u8] }
+    if ch == '4' { return [0x00u8, 0x0cu8, 0x14u8, 0x24u8, 0x44u8, 0x44u8, 0x7cu8, 0x04u8, 0x04u8, 0x00u8, 0x00u8] }
+    if ch == '6' { return [0x00u8, 0x38u8, 0x44u8, 0x40u8, 0x78u8, 0x44u8, 0x44u8, 0x44u8, 0x38u8, 0x00u8, 0x00u8] }
+    if ch == '9' { return [0x00u8, 0x38u8, 0x44u8, 0x44u8, 0x44u8, 0x3cu8, 0x04u8, 0x44u8, 0x38u8, 0x00u8, 0x00u8] }
+    if ch == ':' { return [0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x10u8, 0x00u8, 0x00u8, 0x10u8, 0x10u8, 0x00u8, 0x00u8] }
+    if ch == '*' { return [0x00u8, 0x10u8, 0x28u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8] } // degree °
+    if ch == 'A' { return [0x00u8, 0x10u8, 0x28u8, 0x44u8, 0x44u8, 0x7cu8, 0x44u8, 0x44u8, 0x44u8, 0x00u8, 0x00u8] }
+    if ch == 'C' { return [0x00u8, 0x38u8, 0x44u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x44u8, 0x38u8, 0x00u8, 0x00u8] }
+    if ch == 'D' { return [0x00u8, 0x78u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x78u8, 0x00u8, 0x00u8] }
+    if ch == 'E' { return [0x00u8, 0x7cu8, 0x40u8, 0x40u8, 0x78u8, 0x40u8, 0x40u8, 0x40u8, 0x7cu8, 0x00u8, 0x00u8] }
+    if ch == 'H' { return [0x00u8, 0x44u8, 0x44u8, 0x44u8, 0x7cu8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x00u8, 0x00u8] }
+    if ch == 'I' { return [0x00u8, 0x7cu8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x7cu8, 0x00u8, 0x00u8] }
+    if ch == 'K' { return [0x00u8, 0x44u8, 0x48u8, 0x50u8, 0x70u8, 0x48u8, 0x48u8, 0x44u8, 0x44u8, 0x00u8, 0x00u8] }
+    if ch == 'L' { return [0x00u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x7cu8, 0x00u8, 0x00u8] }
+    if ch == 'M' { return [0x00u8, 0x44u8, 0x44u8, 0x6cu8, 0x54u8, 0x54u8, 0x44u8, 0x44u8, 0x44u8, 0x00u8, 0x00u8] }
+    if ch == 'N' { return [0x00u8, 0x44u8, 0x44u8, 0x64u8, 0x54u8, 0x4cu8, 0x44u8, 0x44u8, 0x44u8, 0x00u8, 0x00u8] }
+    if ch == 'R' { return [0x00u8, 0x78u8, 0x44u8, 0x44u8, 0x44u8, 0x78u8, 0x48u8, 0x44u8, 0x44u8, 0x00u8, 0x00u8] }
+    if ch == 'S' { return [0x00u8, 0x38u8, 0x44u8, 0x40u8, 0x38u8, 0x04u8, 0x04u8, 0x44u8, 0x38u8, 0x00u8, 0x00u8] }
+    if ch == 'T' { return [0x00u8, 0x7cu8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x00u8, 0x00u8] }
+    if ch == 'U' { return [0x00u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x38u8, 0x00u8, 0x00u8] }
+    if ch == 'Y' { return [0x00u8, 0x44u8, 0x44u8, 0x44u8, 0x28u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x00u8, 0x00u8] }
+    [0x00u8; 11]
+}
+
+priv fn draw_departure_text(mut rgba: Vec<u8>, w: u64, x0: i32, y0: i32, text: str, sc: i32, r: u8, g: u8, b: u8) {
+    let bytes = std.bytes.of_str(text)
+    let cx = x0
+    for i in 0u64..bytes.len() {
+        let rows = departure_glyph(bytes[i])
+        for row in 0u64..11u64 {
+            let bits = rows[row]
+            if bits == 0u8 { continue }
+            for col in 0u32..7u32 {
+                if (bits & (0x80u8 >> col.to_u8())) != 0u8 {
+                    draw_rect_px(mut rgba, w, cx + col.to_i32() * sc, y0 + row.to_i32() * sc, sc, sc, r, g, b)
+                }
+            }
+        }
+        cx += 7i32 * sc
+    }
+}
+
+priv fn draw_departure_centered(mut rgba: Vec<u8>, w: u64, bx: i32, bw: i32, y0: i32, text: str, sc: i32, r: u8, g: u8, b: u8) {
+    let tw = std.bytes.of_str(text).len().to_i32() * 7i32 * sc
+    let tx = bx + (bw - tw) / 2i32
+    draw_departure_text(mut rgba, w, tx, y0, text, sc, r, g, b)
+}
+
+priv fn draw_sun_icon(mut rgba: Vec<u8>, w: u64, x0: i32, y0: i32, sc: i32, r: u8, g: u8, b: u8) {
+    let rows: [u16; 11] = [
+        0x020u16, 0x124u16, 0x088u16, 0x070u16, 0x2fau16,
+        0x0f8u16, 0x2fau16, 0x070u16, 0x088u16, 0x124u16, 0x020u16,
+    ]
+    for row in 0u64..11u64 {
+        let bits = rows[row]
+        for col in 0u32..11u32 {
+            if (bits & (0x400u16 >> col.to_u16())) != 0u16 {
+                draw_rect_px(mut rgba, w, x0 + col.to_i32() * sc, y0 + row.to_i32() * sc, sc, sc, r, g, b)
+            }
+        }
+    }
 }
 
 priv fn build_lark_screen_texture() -> Vec<u8> {
-    let w: u64 = 256u64
+    let w: u64 = 360u64
     let rgba: Vec<u8> = Vec.with_capacity(w * w * 4u64)
-    for y in 0u64..w {
-        for x in 0u64..w {
-            let fx = (x.to_f32() - 127.5f32) / 127.5f32
-            let fy = (y.to_f32() - 127.5f32) / 127.5f32
-            let rr = std.f32.sqrt(fx * fx + fy * fy)
-            // Deep OLED charcoal dial with subtle radial vignette + hairline precision bezel ring
-            let r: u8 = 9u8
-            let g: u8 = 10u8
-            let b: u8 = 13u8
-            if rr > 0.89f32 && rr < 0.93f32 {
-                // Warm cream outer instrument ring
-                r = 74u8; g = 78u8; b = 88u8
-            }
-            // 12 radial hour tick marks
-            if rr > 0.77f32 && rr < 0.86f32 {
-                let ang = std.f32.atan2(fy, fx)
-                let step = PI_F / 6.0f32
-                let rem = std.f32.abs(ang - std.f32.floor(ang / step + 0.5f32) * step)
-                if rem < 0.025f32 {
-                    r = 135u8; g = 140u8; b = 152u8
-                }
-            }
-            // Signal-Orange live Lark accent arc at top (11 o'clock -> 1 o'clock)
-            if rr > 0.88f32 && rr < 0.94f32 && fy < -0.76f32 {
-                r = 250u8; g = 92u8; b = 26u8
-            }
-            // Active status dot at top center
-            let dx = fx
-            let dy = fy + 0.56f32
-            if dx * dx + dy * dy < 0.0036f32 {
-                r = 255u8; g = 118u8; b = 38u8
-            }
-            rgba.push(r)
-            rgba.push(g)
-            rgba.push(b)
-            rgba.push(255u8)
-        }
+    // Exact VoCat `col_bg()` = RGB(14, 15, 18) deep matte charcoal background
+    for _i in 0u64..(w * w) {
+        rgba.push(14u8)
+        rgba.push(15u8)
+        rgba.push(18u8)
+        rgba.push(255u8)
     }
-    // Crisp white digital clock "09:42" centered on the IPS screen
-    draw_7seg_digit(mut rgba, w, 48i32, 102i32, 0u8, 250u8, 249u8, 246u8)
-    draw_7seg_digit(mut rgba, w, 82i32, 102i32, 9u8, 250u8, 249u8, 246u8)
-    // Colon dots in Signal Orange
-    draw_rect_px(mut rgba, w, 124i32, 114i32, 7i32, 7i32, 252u8, 102u8, 32u8)
-    draw_rect_px(mut rgba, w, 124i32, 134i32, 7i32, 7i32, 252u8, 102u8, 32u8)
-    draw_7seg_digit(mut rgba, w, 148i32, 102i32, 4u8, 250u8, 249u8, 246u8)
-    draw_7seg_digit(mut rgba, w, 182i32, 102i32, 2u8, 250u8, 249u8, 246u8)
-    // Minimal lower weather / room bar in warm amber
-    draw_rect_px(mut rgba, w, 86i32, 174i32, 84i32, 4i32, 242u8, 176u8, 92u8)
-    draw_rect_px(mut rgba, w, 106i32, 186i32, 44i32, 3i32, 146u8, 154u8, 170u8)
+
+    // 1. Header bar (y=46..68): Mint LED dot (78, 224, 168) + muted station name "KITCHEN"
+    let hdr_text = "KITCHEN"
+    let hdr_tw = 7i32 * 7i32 * 2i32
+    let hdr_sx = (360i32 - (18i32 + hdr_tw)) / 2i32
+    draw_circle_px(mut rgba, w, hdr_sx + 5i32, 56i32, 5i32, 78u8, 224u8, 168u8)
+    draw_departure_text(mut rgba, w, hdr_sx + 18i32, 46i32, hdr_text, 2i32, 139u8, 144u8, 156u8)
+
+    // 2. Hero 5x Departure Mono clock "09:42" (y=102, col_ink = 242, 239, 233)
+    draw_departure_centered(mut rgba, w, 40i32, 280i32, 102i32, "09:42", 5i32, 242u8, 239u8, 233u8)
+
+    // 3. Weather row (y=176): warm amber 2x sun icon (245, 183, 79) + "24°C SUNNY" in col_ink
+    let wx_text = "24*C SUNNY"
+    let wx_w = 10i32 * 7i32 * 2i32
+    let wx_sx = (360i32 - (26i32 + wx_w)) / 2i32
+    draw_sun_icon(mut rgba, w, wx_sx, 176i32, 2i32, 245u8, 183u8, 79u8)
+    draw_departure_text(mut rgba, w, wx_sx + 26i32, 176i32, wx_text, 2i32, 242u8, 239u8, 233u8)
+
+    // 4. Date row (y=214): "SAT 26 DEC" in col_muted (139, 144, 156)
+    draw_departure_centered(mut rgba, w, 44i32, 272i32, 214i32, "SAT 26 DEC", 2i32, 139u8, 144u8, 156u8)
+
+    // 5. Bottom VoCat CALL + MENU Braun chamfered buttons (y=266, h=40, bg 24/26/32, border 52/56/68)
+    draw_panel_px(mut rgba, w, 72i32, 266i32, 102i32, 40i32, 24u8, 26u8, 32u8, 52u8, 56u8, 68u8, 2i32)
+    draw_departure_centered(mut rgba, w, 76i32, 94i32, 275i32, "CALL", 2i32, 242u8, 239u8, 233u8)
+
+    draw_panel_px(mut rgba, w, 186i32, 266i32, 102i32, 40i32, 24u8, 26u8, 32u8, 52u8, 56u8, 68u8, 2i32)
+    draw_departure_centered(mut rgba, w, 190i32, 94i32, 275i32, "MENU", 2i32, 242u8, 239u8, 233u8)
+
     rgba
 }
 
@@ -736,7 +787,7 @@ priv fn controls(mut params: bloodshot.FilmParams) -> Settings fails { bloodshot
     })?
     let smoke_shell = params.boolean(bloodshot.BoolParam {
         name: "smoke_shell", domain: .Look, initial: true,
-        help: "Use dark smoked translucent resin/polycarbonate shell (false = matte black MJF PA12)"
+        help: "Use dark smoked walnut translucent resin/polycarbonate shell (false = matte black MJF PA12)"
     })?
     Settings {
         explode: explode.to_f32(),
@@ -838,18 +889,18 @@ priv fn expose(r: PuckRig, mut s: bloodshot.Scene3D, open: bloodshot.Camera3D, c
     })
 
     // ---- OpenPBR Industrial Materials ---------------------------------------
-    // Smoked dark translucent frosted plastic (JLC3DP SLA 8001 dyed smoke / CNC frosted polycarbonate)
-    // vs Matte-black MJF PA12 sintered nylon (toggle with --set smoke_shell=false)
+    // Dark smoked walnut translucent frosted plastic (JLC3DP SLA 8001 dyed walnut-amber
+    // satin / CNC frosted smoked-walnut polycarbonate) vs Matte-black MJF PA12 (--set smoke_shell=false)
     let pa12_black = if r.settings.smoke_shell {
         bloodshot.Material3D {
-            albedo: srgb(0.085f32, 0.090f32, 0.105f32),
-            roughness: 0.18f32,
+            albedo: srgb(0.24f32, 0.145f32, 0.072f32),
+            roughness: 0.22f32,
             ior: 1.54f32,
             thin_thickness: 0.032f32,
-            transmission: 0.66f32,
-            sigma_a: v(34.0f32, 33.0f32, 30.5f32),
-            clearcoat: 0.58f32,
-            coat_roughness: 0.11f32,
+            transmission: 0.62f32,
+            sigma_a: v(20.0f32, 35.0f32, 72.0f32),
+            clearcoat: 0.50f32,
+            coat_roughness: 0.13f32,
             coat_ior: 1.54f32,
         }
     } else {
@@ -866,14 +917,14 @@ priv fn expose(r: PuckRig, mut s: bloodshot.Scene3D, open: bloodshot.Camera3D, c
     }
     let pa12_rear = if r.settings.smoke_shell {
         bloodshot.Material3D {
-            albedo: srgb(0.105f32, 0.112f32, 0.128f32),
-            roughness: 0.20f32,
+            albedo: srgb(0.27f32, 0.165f32, 0.085f32),
+            roughness: 0.24f32,
             ior: 1.54f32,
             thin_thickness: 0.032f32,
-            transmission: 0.62f32,
-            sigma_a: v(30.0f32, 29.0f32, 27.0f32),
-            clearcoat: 0.50f32,
-            coat_roughness: 0.13f32,
+            transmission: 0.58f32,
+            sigma_a: v(18.0f32, 32.0f32, 65.0f32),
+            clearcoat: 0.44f32,
+            coat_roughness: 0.15f32,
             coat_ior: 1.54f32,
         }
     } else {
@@ -911,14 +962,14 @@ priv fn expose(r: PuckRig, mut s: bloodshot.Scene3D, open: bloodshot.Camera3D, c
         clearcoat: 0.22f32,
         coat_roughness: 0.20f32,
     }
-    // Glossy circular IPS display with emissive Lark clock face texture
+    // Glossy circular IPS display with emissive VoCat lark_ui Home screen
     let screen_mat = bloodshot.Material3D {
-        albedo: v(0.03f32, 0.03f32, 0.035f32),
+        albedo: v(0.025f32, 0.025f32, 0.030f32),
         roughness: 0.05f32,
         clearcoat: 1.0f32,
         coat_roughness: 0.025f32,
         coat_ior: 1.52f32,
-        emission: v(2.15f32, 2.15f32, 2.15f32),
+        emission: v(1.85f32, 1.85f32, 1.85f32),
         emissive_map: r.screen_map,
     }
     // Dayton ND65-4 brushed gunmetal aluminum cone & matte black basket
@@ -1172,7 +1223,7 @@ priv fn film(settings: Settings) -> bloodshot.Scene<PuckRig> needs { std.sys.Env
 
     let g = bloodshot.Geometry3D {}
     let screen_rgba = build_lark_screen_texture()
-    let screen_map = g.image(256u32, 256u32, screen_rgba.view_of())?
+    let screen_map = g.image(360u32, 360u32, screen_rgba.view_of())?
 
     let rig = PuckRig {
         settings,

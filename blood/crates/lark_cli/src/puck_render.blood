@@ -189,7 +189,7 @@ pub fn run_puck_render(repo_dir: str) -> str needs { std.sys.Env, std.sys.Fs, st
     // 3. GPU path-trace Hero (f0) and Exploded (f30) studio stills
     let spp = match std.sys.Env.var("BLOODSHOT_SPP") {
         .Some(v) if !v.trim().is_empty() => v.trim(),
-        _ => "32",
+        _ => "24",
     }
     let hero_png = std.path.join(stage_dir, "puck_hero.png")
     let hero_cmd = std.sys.command(bin)
