@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 580" width="920" height="580" role="img" aria-labelledby="puck-wire-title puck-wire-desc">
-  <title id="puck-wire-title">Lark Puck Rev H zero-custom-PCB wiring diagram</title>
-  <desc id="puck-wire-desc">Point-to-point wiring between off-the-shelf modules inside the Lark Puck Rev H Braun enclosure: Waveshare ESP32-C5-WIFI6-KIT-N32R8-UM with external dual-band 2.4 and 5 GHz IPEX FPC antenna connects via jumper wires to Seeed ReSpeaker Lite (I2S plus I2C plus 5W JST output driving a Dayton ND65-4 speaker), Waveshare 1.28 inch round capacitive touch LCD (SPI plus shared I2C), 50 mm 12-LED SK6812RGBW halo ring, Alps EC11E rotary volume and PTT dial, and SS-12D00G3 physical mute slide switch, all powered from one 5V 3A USB-C adapter.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 560" width="920" height="560" role="img" aria-labelledby="kallsup-wire-title kallsup-wire-desc">
+  <title id="kallsup-wire-title">Lark KALLSUP Rev K (2A White) zero-custom-PCB wiring diagram</title>
+  <desc id="kallsup-wire-desc">Point-to-point wiring for Lark KALLSUP Rev K: Waveshare ESP32-S3-Touch-LCD-1.85C V2 (ES8311 + ES7210 dual-mic AEC + NS4150B 3W speaker amp + ST77916 360x360 QSPI touch + Li-ion PMIC) mounted inside the matte-white 22-degree Top-Hat, driving the uncut IKEA KALLSUP 45 mm 4-ohm 3W speaker directly, powered by a protected 2500 mAh 104050 LiPo pouch in KALLSUP's rear bay with a 90-degree rear USB-C extender, plus an Adafruit I2C QT Rotary Encoder (0x36) crown wheel on GPIO10/11, a Signal Orange mute slide switch on GPIO43, and an optional 3000K SK6812RGBW halo ring on GPIO44.</desc>
   <style>
     svg {
       --bg: #fafaf8;
@@ -18,6 +18,7 @@
       --ui-line: #d96b38;
       --pwr-bg: #f3effb;
       --pwr-line: #6d52a8;
+      --zone-bg: #f3f4f1;
     }
     @media (prefers-color-scheme: dark) {
       svg {
@@ -36,6 +37,7 @@
         --ui-line: #e08252;
         --pwr-bg: #221b30;
         --pwr-line: #a98ee0;
+        --zone-bg: #12151c;
       }
     }
     text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
@@ -43,132 +45,107 @@
     .eyebrow { font-size: 10px; font-weight: 700; letter-spacing: 0.12em; fill: var(--orange); }
     .title { font-size: 19px; font-weight: 700; }
     .label { font-size: 12.5px; font-weight: 700; }
-    .body { font-size: 11px; font-weight: 600; }
-    .small { font-size: 10px; fill: var(--muted); }
-    .tiny { font-size: 9.2px; fill: var(--muted); }
-    .pin { font-size: 9.5px; fill: var(--ink); }
-    .box { stroke-width: 1.5; rx: 12; }
-    .mcu { fill: var(--mcu-bg); stroke: var(--mcu-line); }
-    .audio { fill: var(--audio-bg); stroke: var(--audio-line); }
-    .ui { fill: var(--ui-bg); stroke: var(--ui-line); }
-    .pwr { fill: var(--pwr-bg); stroke: var(--pwr-line); }
-    .chip { fill: var(--surface); stroke: var(--border); stroke-width: 1.1; rx: 8; }
-    .wire { stroke: var(--line); stroke-width: 1.6; fill: none; }
-    .wire-o { stroke: var(--orange); stroke-width: 1.6; fill: none; }
-    .wire-b { stroke: var(--audio-line); stroke-width: 1.6; fill: none; }
-    .wire-p { stroke: var(--pwr-line); stroke-width: 1.6; fill: none; }
-    .ah { fill: var(--line); }
-    .aho { fill: var(--orange); }
-    .ahb { fill: var(--audio-line); }
-    .ahp { fill: var(--pwr-line); }
+    .sub { font-size: 11px; fill: var(--muted); }
+    .pin { font-size: 10.5px; }
+    .wire-lbl { font-size: 10px; font-weight: 600; fill: var(--muted); }
+    .zone-lbl { font-size: 10px; font-weight: 700; letter-spacing: 0.1em; fill: var(--muted); }
   </style>
-  <defs>
-    <marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M0,0 L10,5 L0,10 z" class="ah"/>
-    </marker>
-    <marker id="ao" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M0,0 L10,5 L0,10 z" class="aho"/>
-    </marker>
-    <marker id="ab" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M0,0 L10,5 L0,10 z" class="ahb"/>
-    </marker>
-    <marker id="ap" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M0,0 L10,5 L0,10 z" class="ahp"/>
-    </marker>
-  </defs>
 
-  <rect x="0" y="0" width="920" height="580" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
-  <text x="32" y="34" class="eyebrow mono">LARK PUCK REV H · ZERO CUSTOM PCB</text>
-  <text x="32" y="56" class="title">Off-the-shelf boards + point-to-point jumper harness</text>
-  <text x="888" y="54" text-anchor="end" class="small mono">1× 5V 3A USB-C · 2.4 + 5 GHz Wi-Fi 6</text>
+  <rect width="920" height="560" rx="14" fill="var(--bg)" stroke="var(--border)"/>
 
-  <!-- LEFT COLUMN: UI & TACTILE INPUTS -->
-  <rect x="28" y="84" width="248" height="118" class="box ui"/>
-  <text x="44" y="108" class="label">Waveshare 1.28" Round Touch</text>
-  <text x="44" y="125" class="small">GC9A01 IPS + CST816S (SKU 24155)</text>
-  <text x="44" y="146" class="pin mono">SPI: CLK=10 · MOSI=7 · CS=25</text>
-  <text x="44" y="162" class="pin mono">CTRL: DC=4 · BL=5 · RST=EN</text>
-  <text x="44" y="178" class="pin mono">I2C: SDA=0 · SCL=1 (0x15) · 3V3</text>
+  <!-- Header -->
+  <text x="28" y="34" class="eyebrow">LARK KALLSUP · REV K (2A MATTE WHITE)</text>
+  <text x="28" y="57" class="title">Zero-Custom-PCB Cordless Wiring Diagram</text>
+  <text x="28" y="75" class="sub">100% firmware-compatible with ESP-VoCat (ES8311 + ES7210 + NS4150B + ST77916 + CST816S) · 6 wires drop into uncut IKEA KALLSUP</text>
 
-  <rect x="28" y="218" width="248" height="86" class="box ui"/>
-  <text x="44" y="242" class="label">50 mm SK6812RGBW Ring</text>
-  <text x="44" y="259" class="small">12× 3000K warm-white halo behind SLA</text>
-  <text x="44" y="280" class="pin mono">3 wires: 5V · GND · DIN=GPIO27</text>
+  <!-- Zone boxes -->
+  <rect x="24" y="94" width="872" height="236" rx="12" fill="var(--zone-bg)" stroke="var(--border)" stroke-dasharray="5 4"/>
+  <text x="38" y="114" class="zone-lbl">TOP-HAT WEDGE SHELL (70 × 70 × 56 MM · MATTE WHITE SLA/PA12)</text>
 
-  <rect x="28" y="320" width="248" height="106" class="box ui"/>
-  <text x="44" y="344" class="label">Alps EC11E Volume / PTT Dial</text>
-  <text x="44" y="361" class="small">Top-right airtight pocket (pull-up)</text>
-  <text x="44" y="382" class="pin mono">A=GPIO2 · B=GPIO3 · SW=GPIO28</text>
-  <text x="44" y="398" class="pin mono">COM + SW_GND → GND (4 wires)</text>
+  <rect x="24" y="358" width="872" height="178" rx="12" fill="var(--zone-bg)" stroke="var(--border)" stroke-dasharray="5 4"/>
+  <text x="38" y="378" class="zone-lbl">UNCUT IKEA KALLSUP CUBE (70 × 70 × 70 MM · STOCK PCB &amp; UNPROTECTED CELL REMOVED)</text>
 
-  <rect x="28" y="442" width="248" height="86" class="box ui"/>
-  <text x="44" y="466" class="label">SS-12D00G3 Mute Slider</text>
-  <text x="44" y="483" class="small">Left-wall panel mount + Orange cap</text>
-  <text x="44" y="504" class="pin mono">COM=GPIO6 · NO=3V3 · NC=GND</text>
+  <!-- Pass-through collar pill -->
+  <rect x="330" y="334" width="260" height="20" rx="10" fill="var(--surface)" stroke="var(--orange)" stroke-width="1.3"/>
+  <text x="460" y="348" text-anchor="middle" class="pin mono" style="fill:var(--orange);font-weight:700">PA12 COLLAR PORT (RIGHT TOP BUTTON HOLE)</text>
 
-  <!-- CENTER: WAVESHARE ESP32-C5-WIFI6-KIT -->
-  <rect x="330" y="142" width="260" height="260" class="box mcu"/>
-  <text x="460" y="168" text-anchor="middle" class="label">Waveshare ESP32-C5-WIFI6-KIT</text>
-  <text x="460" y="186" text-anchor="middle" class="small mono">N32R8-UM · 32 MB Flash · 8 MB PSRAM</text>
+  <!-- Center MCU Card: Waveshare ESP32-S3-Touch-LCD-1.85C V2 -->
+  <rect x="275" y="130" width="370" height="182" rx="10" fill="var(--mcu-bg)" stroke="var(--mcu-line)" stroke-width="1.8"/>
+  <text x="460" y="153" text-anchor="middle" class="label">Waveshare ESP32-S3-Touch-LCD-1.85C V2 (SKU 30683)</text>
+  <text x="460" y="169" text-anchor="middle" class="sub">ESP32-S3R8 (16M/8M) · ST77916 360×360 QSPI · CST816S Touch</text>
+  <text x="460" y="185" text-anchor="middle" class="sub">Onboard: ES8311 + ES7210 Dual-Mic AEC + NS4150B 3W Amp + Li-ion PMIC</text>
+  <line x1="291" y1="196" x2="629" y2="196" stroke="var(--mcu-line)" stroke-opacity="0.35"/>
+  <text x="291" y="214" class="pin mono">I2C (SH1.0):   SCL=GPIO10  SDA=GPIO11  3V3  GND</text>
+  <text x="291" y="232" class="pin mono">UART (SH1.0):  TX=GPIO43   RX=GPIO44   3V3  GND</text>
+  <text x="291" y="250" class="pin mono">SPK (MX1.25):  NS4150B 3W Class-D (PA_CTRL=GPIO15)</text>
+  <text x="291" y="268" class="pin mono">BAT (MX1.25):  3.7V Protected LiPo · Onboard Charger</text>
+  <text x="291" y="286" class="pin mono">USB-C:         5V Charge + Flash · Native ESP32-S3 USB</text>
+  <text x="291" y="302" class="sub">Verify Rev2.0 / V2 silkscreen (ES8311 + ES7210, not V1 PCM5101)</text>
 
-  <rect x="348" y="202" width="224" height="58" class="chip"/>
-  <text x="460" y="222" text-anchor="middle" class="body">Dual-Band 2.4 / 5 GHz Wi-Fi 6</text>
-  <text x="460" y="239" text-anchor="middle" class="tiny mono">IPEX-1 → rear PA12 FPC antenna</text>
+  <!-- Left Top-Hat Modules: Mute + Halo -->
+  <rect x="44" y="134" width="186" height="80" rx="9" fill="var(--ui-bg)" stroke="var(--ui-line)" stroke-width="1.5"/>
+  <text x="137" y="156" text-anchor="middle" class="label">Mute Slide Switch</text>
+  <text x="137" y="172" text-anchor="middle" class="sub">SS-12D00G3 · Signal Orange Cap</text>
+  <text x="137" y="191" text-anchor="middle" class="pin mono">COM → GPIO43 · NC → GND</text>
+  <text x="137" y="205" text-anchor="middle" class="sub">Internal pull-up (LOW = muted)</text>
 
-  <rect x="348" y="272" width="224" height="58" class="chip"/>
-  <text x="460" y="292" text-anchor="middle" class="body">Shared 400 kHz I2C Bus</text>
-  <text x="460" y="309" text-anchor="middle" class="tiny mono">GPIO0=SDA · GPIO1=SCL</text>
+  <rect x="44" y="228" width="186" height="80" rx="9" fill="var(--ui-bg)" stroke="var(--ui-line)" stroke-width="1.5"/>
+  <text x="137" y="250" text-anchor="middle" class="label">3000K Halo Ring (Opt.)</text>
+  <text x="137" y="266" text-anchor="middle" class="sub">50 mm 12-LED SK6812RGBW</text>
+  <text x="137" y="285" text-anchor="middle" class="pin mono">DIN → GPIO44 · 330Ω series</text>
+  <text x="137" y="299" text-anchor="middle" class="sub">Power from switched VBAT/5V + GND</text>
 
-  <rect x="348" y="342" width="224" height="44" class="chip"/>
-  <text x="460" y="362" text-anchor="middle" class="body">Onboard 5V → 3.3V (2 A Buck)</text>
-  <text x="460" y="377" text-anchor="middle" class="tiny mono">pre-soldered 2.54 mm headers</text>
+  <!-- Right Top-Hat Module: I2C Rotary Crown -->
+  <rect x="690" y="154" width="186" height="120" rx="9" fill="var(--ui-bg)" stroke="var(--ui-line)" stroke-width="1.5"/>
+  <text x="783" y="176" text-anchor="middle" class="label">Knurled Crown Dial</text>
+  <text x="783" y="192" text-anchor="middle" class="sub">Adafruit 4991 / 5880 I2C QT</text>
+  <text x="783" y="208" text-anchor="middle" class="sub">Seesaw (0x36) + Alps EC11E</text>
+  <text x="783" y="229" text-anchor="middle" class="pin mono">SCL→GPIO10 · SDA→GPIO11</text>
+  <text x="783" y="245" text-anchor="middle" class="pin mono">3V3 + GND (4-wire SH1.0)</text>
+  <text x="783" y="263" text-anchor="middle" class="sub">Twist = volume · Click = PTT</text>
 
-  <!-- BOTTOM CENTER: USB-C POWER -->
-  <rect x="346" y="442" width="228" height="86" class="box pwr"/>
-  <text x="460" y="466" text-anchor="middle" class="label">5V 3A USB-C Power</text>
-  <text x="460" y="484" text-anchor="middle" class="small">Rear panel-mount 90° USB-C extender</text>
-  <text x="460" y="504" text-anchor="middle" class="tiny mono">plugs into ESP32-C5 USB-C (5V rail)</text>
+  <!-- Bottom KALLSUP Modules: Speaker, Protected LiPo, USB-C Extender -->
+  <rect x="44" y="396" width="246" height="118" rx="9" fill="var(--audio-bg)" stroke="var(--audio-line)" stroke-width="1.5"/>
+  <text x="167" y="418" text-anchor="middle" class="label">Stock KALLSUP 45 mm Speaker</text>
+  <text x="167" y="435" text-anchor="middle" class="sub">4 Ω 3 W full-range · stays screwed</text>
+  <text x="167" y="451" text-anchor="middle" class="sub">to stock front circular dot-grille</text>
+  <text x="167" y="474" text-anchor="middle" class="pin mono">2-pin MX1.25 → SPK+ / SPK−</text>
+  <text x="167" y="492" text-anchor="middle" class="sub">Driven directly by onboard NS4150B</text>
+  <text x="167" y="505" text-anchor="middle" class="sub">(no external MAX98357A needed)</text>
 
-  <!-- RIGHT COLUMN: AUDIO & ANTENNA -->
-  <rect x="644" y="84" width="248" height="100" class="box mcu"/>
-  <text x="660" y="108" class="label">External Dual-Band Antenna</text>
-  <text x="660" y="126" class="small">2.4 + 5 GHz adhesive FPC (IPEX-1)</text>
-  <text x="660" y="146" class="tiny">Molex 146153 / Taoglas FXP830</text>
-  <text x="660" y="162" class="tiny">Stuck flat to inside rear PA12 plate</text>
+  <rect x="330" y="396" width="260" height="118" rx="9" fill="var(--pwr-bg)" stroke="var(--pwr-line)" stroke-width="1.5"/>
+  <text x="460" y="418" text-anchor="middle" class="label">Protected 2500 mAh LiPo (104050)</text>
+  <text x="460" y="435" text-anchor="middle" class="sub">3.7 V pouch w/ onboard DW01A PCM</text>
+  <text x="460" y="451" text-anchor="middle" class="sub">50 × 40 × 10 mm in padded rear bay</text>
+  <text x="460" y="474" text-anchor="middle" class="pin mono">2-pin MX1.25 → BAT+ / BAT−</text>
+  <text x="460" y="492" text-anchor="middle" class="sub" style="fill:var(--orange);font-weight:700">Do NOT reuse IKEA's bare 750 mAh cell</text>
+  <text x="460" y="505" text-anchor="middle" class="sub">(stock cell lacks onboard protection)</text>
 
-  <rect x="644" y="204" width="248" height="162" class="box audio"/>
-  <text x="660" y="228" class="label">Seeed ReSpeaker Lite</text>
-  <text x="660" y="245" class="small">I2S / No-XIAO · XMOS XU316 AEC</text>
-  <text x="660" y="266" class="pin mono">BCLK=GPIO8</text>
-  <text x="772" y="266" class="pin mono">→ D9</text>
-  <text x="660" y="282" class="pin mono">WS=GPIO9</text>
-  <text x="772" y="282" class="pin mono">→ D8</text>
-  <text x="660" y="298" class="pin mono">MIC=GPIO23</text>
-  <text x="772" y="298" class="pin mono">← D7</text>
-  <text x="660" y="314" class="pin mono">SPK=GPIO24</text>
-  <text x="772" y="314" class="pin mono">→ D6</text>
-  <text x="660" y="330" class="pin mono">I2C 0x42/0x18</text>
-  <text x="772" y="330" class="pin mono">↔ D4/D5 (0/1)</text>
-  <text x="660" y="346" class="tiny mono">Power: 5V + GND (8 wires total)</text>
+  <rect x="630" y="396" width="246" height="118" rx="9" fill="var(--pwr-bg)" stroke="var(--pwr-line)" stroke-width="1.5"/>
+  <text x="753" y="418" text-anchor="middle" class="label">Rear 90° USB-C Extender</text>
+  <text x="753" y="435" text-anchor="middle" class="sub">10 cm panel-mount M→F cable</text>
+  <text x="753" y="451" text-anchor="middle" class="sub">exits KALLSUP's stock rear USB slot</text>
+  <text x="753" y="474" text-anchor="middle" class="pin mono">USB-C Male → Waveshare USB-C</text>
+  <text x="753" y="492" text-anchor="middle" class="sub">One cable charges LiPo, runs on</text>
+  <text x="753" y="505" text-anchor="middle" class="sub">desk power, and flashes firmware</text>
 
-  <rect x="644" y="398" width="248" height="130" class="box audio"/>
-  <text x="660" y="422" class="label">Dayton Audio ND65-4</text>
-  <text x="660" y="440" class="small">2.5" Al cone · 4 Ω · 0.39 L sealed</text>
-  <text x="660" y="462" class="tiny">Plugs straight into ReSpeaker Lite's</text>
-  <text x="660" y="478" class="tiny">onboard 5W 2-pin JST speaker amp</text>
-  <text x="660" y="498" class="tiny mono">2-pin JST through potted bulkhead</text>
+  <!-- Wires: Left Top-Hat -->
+  <path d="M 230 174 L 275 174" fill="none" stroke="var(--ui-line)" stroke-width="2"/>
+  <text x="252" y="167" text-anchor="middle" class="wire-lbl">IO43</text>
+  <path d="M 230 268 L 275 268" fill="none" stroke="var(--ui-line)" stroke-width="2" stroke-dasharray="4 3"/>
+  <text x="252" y="261" text-anchor="middle" class="wire-lbl">IO44</text>
 
-  <!-- WIRES -->
-  <path d="M276 144 L304 144 L304 206 L326 206" class="wire-o" marker-end="url(#ao)"/>
-  <path d="M276 260 L326 260" class="wire-o" marker-end="url(#ao)"/>
-  <path d="M276 372 L304 372 L304 328 L326 328" class="wire" marker-end="url(#a)"/>
-  <path d="M276 484 L312 484 L312 374 L326 374" class="wire" marker-end="url(#a)"/>
+  <!-- Wires: Right Top-Hat -->
+  <path d="M 645 214 L 690 214" fill="none" stroke="var(--ui-line)" stroke-width="2"/>
+  <text x="668" y="207" text-anchor="middle" class="wire-lbl">I2C</text>
 
-  <path d="M460 442 L460 406" class="wire-p" marker-end="url(#ap)"/>
-  <path d="M590 218 L618 218 L618 134 L640 134" class="wire" marker-end="url(#a)"/>
-  <path d="M594 286 L640 286" class="wire-b" marker-start="url(#ab)" marker-end="url(#ab)"/>
-  <path d="M768 366 L768 394" class="wire-b" marker-end="url(#ab)"/>
-  <text x="778" y="384" class="tiny mono">5W JST</text>
+  <!-- Wires: Down through collar into KALLSUP -->
+  <path d="M 380 312 L 380 344 L 167 344 L 167 396" fill="none" stroke="var(--audio-line)" stroke-width="2.2"/>
+  <text x="242" y="388" text-anchor="middle" class="wire-lbl">2-wire SPK</text>
 
-  <text x="32" y="560" class="small">Optional Qwiic/STEMMA I2C sensors (AHT20 0x38, BH1750 0x23) share GPIO0/GPIO1. Zero custom PCB, zero SMT assembly.</text>
+  <path d="M 460 312 L 460 396" fill="none" stroke="var(--pwr-line)" stroke-width="2.2"/>
+  <text x="498" y="388" text-anchor="middle" class="wire-lbl">2-wire LiPo</text>
+
+  <path d="M 540 312 L 540 344 L 753 344 L 753 396" fill="none" stroke="var(--pwr-line)" stroke-width="2.2"/>
+  <text x="688" y="388" text-anchor="middle" class="wire-lbl">USB-C jumper</text>
 </svg>

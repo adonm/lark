@@ -1,4 +1,4 @@
-/// Pure-Bloodshot Rev H Lark Puck CAD & studio renderer (`lark puck-render`).
+/// Pure-Bloodshot Lark KALLSUP (Rev K — 2A Matte White Top-Hat) CAD & studio renderer (`lark puck-render`).
 /// Compiles `hardware/lark-puck/bloodshot/lark_puck.blood` via Bloodshot to export
 /// JLC3DP-ready watertight binary STLs + GLB and GPU path-trace `puck_hero.jpg` and `puck_exploded.jpg`.
 namespace lark_cli
@@ -156,23 +156,21 @@ pub fn run_puck_render(repo_dir: str) -> str needs { std.sys.Env, std.sys.Fs, st
         std.sys.IoError { kind, .. } => fail CliError.Io { msg: "failed creating output dirs: ${kind.message()}" },
     }
 
-    // 2. Export 7 watertight binary STLs + product-only GLB
-    let glb_raw = std.path.join(stage_dir, "lark_puck_rev_h.glb")
+    // 2. Export 5 watertight binary STLs + product-only GLB
+    let glb_raw = std.path.join(stage_dir, "lark_puck_kallsup.glb")
     let cad_cmd = std.sys.command(bin)
     cad_cmd.cwd = bs_dir.clone()
     cad_cmd.args = ["--set", "cad_only=true", "--export-glb", glb_raw.clone(), "--at", "f0"]
     apply_bloodshot_env(mut cad_cmd, [("LARK_PUCK_EXPORT_STLS", stage_dir.clone())])
     let cad_log = run_checked(cad_cmd, "lark_puck CAD export")?
 
-    gzip_file(std.path.join(stage_dir, "01_unibody_monolith.stl"), std.path.join(cad_dir, "01_unibody_monolith.stl.gz"))?
-    gzip_file(glb_raw, std.path.join(cad_dir, "lark_puck_rev_h.glb.gz"))?
+    gzip_file(std.path.join(stage_dir, "01_tophat_wedge_shell.stl"), std.path.join(cad_dir, "01_tophat_wedge_shell.stl.gz"))?
+    gzip_file(glb_raw, std.path.join(cad_dir, "lark_puck_kallsup.glb.gz"))?
     for part in [
-        "02_rear_service_plate.stl",
+        "02_shadow_collar_base.stl",
         "03_screen_halo_diffuser.stl",
-        "04_knurled_volume_knob.stl",
-        "05_braun_mute_slider_cap.stl",
-        "06_respeaker_clamp_bar.stl",
-        "07_lcd_ring_strap.stl",
+        "04_knurled_crown_dial.stl",
+        "05_mute_slider_cap.stl",
     ] {
         let data = try {
             std.sys.Fs.read(std.path.join(stage_dir, part))?
@@ -189,7 +187,7 @@ pub fn run_puck_render(repo_dir: str) -> str needs { std.sys.Env, std.sys.Fs, st
     // 3. GPU path-trace Hero (f0) and Exploded (f30) studio stills
     let spp = match std.sys.Env.var("BLOODSHOT_SPP") {
         .Some(v) if !v.trim().is_empty() => v.trim(),
-        _ => "24",
+        _ => "32",
     }
     let hero_png = std.path.join(stage_dir, "puck_hero.png")
     let hero_cmd = std.sys.command(bin)
@@ -210,5 +208,5 @@ pub fn run_puck_render(repo_dir: str) -> str needs { std.sys.Env, std.sys.Fs, st
     encode_jpeg(hero_png, hero_jpg)?
     encode_jpeg(exp_png, exp_jpg)?
 
-    "${cad_log}PASS puck-render (Bloodshot GPU ${spp}spp): exported 7 JLC3DP STLs + GLB to $cad_dir; wrote $hero_jpg and $exp_jpg\n"
+    "${cad_log}PASS puck-render (Bloodshot GPU ${spp}spp): exported 5 JLC3DP STLs + GLB to $cad_dir; wrote $hero_jpg and $exp_jpg\n"
 }

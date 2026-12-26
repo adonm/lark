@@ -1,93 +1,64 @@
-/// Lark Puck Rev H — 100% pure-Bloodshot 3D model, STL/GLB exporter, and OpenPBR studio renderer.
+/// Lark KALLSUP (Rev K — Option 2A Matte White Top-Hat) — 100% pure-Bloodshot
+/// CAD model, JLC3DP binary STL/GLB exporter, and OpenPBR GPU studio renderer.
+///
+/// Architecture:
+///   - Base: Uncut IKEA KALLSUP matte white Bluetooth speaker (70 x 70 x 70 mm + 2.5 mm feet,
+///           Ø48.8 mm Braun dot-grid grille, 45 mm 4Ω 3W full-range driver, rear USB-C slot,
+///           internal padded bay holding a protected 2500 mAh 104050 LiPo pouch).
+///   - Top-Hat (70 x 70 x 56 mm, 22° tilt, total 70 x 70 x 130 mm):
+///           Matte white SLA 9600 / PA12 shell matching KALLSUP white, separated by a 1.8 mm
+///           recessed MJF PA12 matte-black shadow-gap collar + zero-cut snap skirt.
+///   - Brain: Waveshare ESP32-S3-Touch-LCD-1.85C V2 (SKU 30683 — ES8311 + ES7210 dual-mic AEC
+///            + NS4150B 3W speaker amp + ST77916 360x360 touch + Li-ion PMIC).
+///   - Controls: CNC 6061 silver knurled right crown dial (Adafruit I2C QT Rotary Encoder 0x36)
+///               + Signal Orange left mute slide switch (GPIO43) + warm 3000K halo ring (GPIO44).
+///
 /// Units: 1.0 scene unit = 100 mm (+X right, +Y up, +Z front).
-/// Beats: f0 = Hero Studio Shot, f30 = Zero-Custom-PCB Exploded Assembly, f60..f119 = 360° Turntable.
+/// Beats: f0 = Hero Studio Shot, f30 = Cordless Exploded Assembly, f60..f119 = 360° Turntable.
 namespace bloodshot.lark_puck
 
 priv const PI_F: f32 = 3.14159265f32
-priv const TILT_DEG: f32 = 18.0f32
-priv const TILT_RAD: f32 = 0.31415927f32 // 18 deg
-priv const TAN_TILT: f32 = 0.32491970f32
-priv const SIN_TILT: f32 = 0.30901699f32
-priv const COS_TILT: f32 = 0.95105652f32
+priv const TILT_DEG: f32 = 22.0f32
+priv const TILT_RAD: f32 = 0.38397244f32 // 22 deg
+priv const SIN_TILT: f32 = 0.37460659f32
+priv const COS_TILT: f32 = 0.92718385f32
 
-// Exact Rev H dimensions in scene units (1.0 = 100 mm)
-priv const OUTER_W: f32 = 1.76f32
-priv const OUTER_D: f32 = 0.98f32
-priv const OUTER_H: f32 = 0.86f32
-priv const WALL: f32 = 0.032f32
-priv const SETBACK: f32 = 0.27943f32
-priv const CORNER_R: f32 = 0.105f32
-priv const EDGE_R: f32 = 0.028f32
-priv const CIRCLE_X: f32 = 0.46f32
-priv const BULKHEAD_X: f32 = 0.09f32
-priv const BULKHEAD_HALF_T: f32 = 0.0175f32
-priv const REAR_SEAT_Z: f32 = -0.458f32 // -(OUTER_D/2 - WALL)
-priv const MUTE_Z: f32 = 0.06f32        // -MUTE_Y (+6 mm forward of center)
-priv const MUTE_Y: f32 = 0.34f32        // 34 mm up
+// Exact IKEA KALLSUP + Top-Hat dimensions (1.0 = 100 mm)
+priv const CUBE_W: f32 = 0.700f32       // 70.0 mm
+priv const CUBE_R: f32 = 0.036f32       // 3.6 mm corner radius matching KALLSUP
+priv const CUBE_Y0: f32 = 0.022f32      // bottom of cube above 2.2 mm feet
+priv const CUBE_Y1: f32 = 0.722f32      // top of stock KALLSUP cube
+priv const COLLAR_Y0: f32 = 0.720f32
+priv const COLLAR_Y1: f32 = 0.742f32    // 2.2 mm matte-black recessed shadow-gap collar
+priv const HAT_Y0: f32 = 0.740f32       // Top-Hat bottom seat
+priv const HAT_Y1: f32 = 1.300f32       // 130.0 mm overall assembled height
+priv const HAT_WALL: f32 = 0.032f32     // 3.2 mm JLC3DP DFM wall thickness
+priv const FACE_CY: f32 = 1.018f32      // Center of 22°-tilted front display face
+priv const FACE_CZ: f32 = 0.238f32
 
 priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
 priv fn prof(r: f32, h: f32) -> bloodshot.Profile3D { bloodshot.profile3d(r, h) }
+priv fn deg(d: f32) -> f32 { d * PI_F / 180.0f32 }
 priv fn fmin(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
 priv fn fmax(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
-// Polynomial smooth minimum for internal JLC3DP MJF PA12 stress-relief fillets
+priv fn fclamp(x: f32, lo: f32, hi: f32) -> f32 { fmin(fmax(x, lo), hi) }
+priv fn vlen(a: bloodshot.V3) -> f32 { std.f32.sqrt(a.x * a.x + a.y * a.y + a.z * a.z) }
+
 priv fn smin(a: f32, b: f32, k: f32) -> f32 {
-    let h = fmax(k - std.f32.abs(a - b), 0.0f32) / k
-    fmin(a, b) - h * h * k * 0.25f32
+    let h = fclamp(0.5f32 + 0.5f32 * (b - a) / k, 0.0f32, 1.0f32)
+    b * (1.0f32 - h) + a * h - k * h * (1.0f32 - h)
 }
-priv fn clamp01(x: f32) -> f32 { if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x } }
-priv fn srgb(r: f32, g: f32, b: f32) -> bloodshot.V3 {
-    bloodshot.v3(std.f32.pow(r, 2.2f32), std.f32.pow(g, 2.2f32), std.f32.pow(b, 2.2f32))
+priv fn smax(a: f32, b: f32, k: f32) -> f32 { -smin(-a, -b, k) }
+
+priv fn srgb_c(c: f32) -> f32 {
+    if c <= 0.04045f32 { c / 12.92f32 } else { std.f32.pow((c + 0.055f32) / 1.055f32, 2.4f32) }
 }
+priv fn srgb(r: f32, g: f32, b: f32) -> bloodshot.V3 { v(srgb_c(r), srgb_c(g), srgb_c(b)) }
 
-// ---- Exact SDF primitives for JLC3DP MJF PA12 / SLA 8001 / CNC Al DFM -------
-
-priv fn sd_rounded_box_2d(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
-    let qx = std.f32.abs(px) - (hx - r)
-    let qy = std.f32.abs(py) - (hy - r)
-    let ox = fmax(qx, 0.0f32)
-    let oy = fmax(qy, 0.0f32)
-    std.f32.sqrt(ox * ox + oy * oy) + fmin(fmax(qx, qy), 0.0f32) - r
-}
-
-// Exact extruded 2D rounded rectangle along Z with flat Z caps (no Z ballooning!)
-priv fn sd_rounded_prism_z(p: bloodshot.V3, cx: f32, cy: f32, hx: f32, hy: f32, r: f32, z0: f32, z1: f32) -> f32 {
-    let d_xy = sd_rounded_box_2d(p.x - cx, p.y - cy, hx, hy, r)
-    let zm = 0.5f32 * (z0 + z1)
-    let hz = 0.5f32 * (z1 - z0)
-    let dz = std.f32.abs(p.z - zm) - hz
-    let ox = fmax(d_xy, 0.0f32)
-    let oz = fmax(dz, 0.0f32)
-    std.f32.sqrt(ox * ox + oz * oz) + fmin(fmax(d_xy, dz), 0.0f32)
-}
-
-// Exact extruded 2D rounded rectangle along Y with flat Y caps
-priv fn sd_rounded_prism_y(p: bloodshot.V3, cx: f32, cz: f32, hx: f32, hz: f32, r: f32, y0: f32, y1: f32) -> f32 {
-    let d_xz = sd_rounded_box_2d(p.x - cx, p.z - cz, hx, hz, r)
-    let ym = 0.5f32 * (y0 + y1)
-    let hy = 0.5f32 * (y1 - y0)
-    let dy = std.f32.abs(p.y - ym) - hy
-    let ox = fmax(d_xz, 0.0f32)
-    let oy = fmax(dy, 0.0f32)
-    std.f32.sqrt(ox * ox + oy * oy) + fmin(fmax(d_xz, dy), 0.0f32)
-}
-
-// Exact 90-degree DIN 7991 countersink cone opening toward -Z at z_face
-priv fn sd_countersink_z_neg(p: bloodshot.V3, cx: f32, cy: f32, z_face: f32, r_head: f32, r_shank: f32) -> f32 {
-    let dx = p.x - cx
-    let dy = p.y - cy
-    let r = std.f32.sqrt(dx * dx + dy * dy)
-    let depth = p.z - z_face
-    let r_cone = r_head - depth
-    let d_cone = (r - r_cone) * 0.70710678f32
-    let d_shank = r - r_shank
-    let d_z = fmax(z_face - 0.01f32 - p.z, p.z - (z_face + (r_head - r_shank) + 0.01f32))
-    fmax(fmin(d_cone, d_shank), d_z)
-}
-
-priv fn sd_box3(p: bloodshot.V3, c: bloodshot.V3, h: bloodshot.V3, r: f32) -> f32 {
-    let qx = std.f32.abs(p.x - c.x) - (h.x - r)
-    let qy = std.f32.abs(p.y - c.y) - (h.y - r)
-    let qz = std.f32.abs(p.z - c.z) - (h.z - r)
+priv fn sd_rbox(p: bloodshot.V3, b: bloodshot.V3, r: f32) -> f32 {
+    let qx = std.f32.abs(p.x) - b.x + r
+    let qy = std.f32.abs(p.y) - b.y + r
+    let qz = std.f32.abs(p.z) - b.z + r
     let ox = fmax(qx, 0.0f32)
     let oy = fmax(qy, 0.0f32)
     let oz = fmax(qz, 0.0f32)
@@ -104,16 +75,6 @@ priv fn sd_cyl_y(p: bloodshot.V3, cx: f32, cz: f32, y0: f32, y1: f32, r: f32) ->
     fmin(fmax(dr, dy), 0.0f32) + std.f32.sqrt(fmax(dr, 0.0f32) * fmax(dr, 0.0f32) + fmax(dy, 0.0f32) * fmax(dy, 0.0f32))
 }
 
-priv fn sd_cyl_z(p: bloodshot.V3, cx: f32, cy: f32, z0: f32, z1: f32, r: f32) -> f32 {
-    let dx = p.x - cx
-    let dy = p.y - cy
-    let dr = std.f32.sqrt(dx * dx + dy * dy) - r
-    let zm = 0.5f32 * (z0 + z1)
-    let hz = 0.5f32 * (z1 - z0)
-    let dz = std.f32.abs(p.z - zm) - hz
-    fmin(fmax(dr, dz), 0.0f32) + std.f32.sqrt(fmax(dr, 0.0f32) * fmax(dr, 0.0f32) + fmax(dz, 0.0f32) * fmax(dz, 0.0f32))
-}
-
 priv fn sd_cyl_x(p: bloodshot.V3, cy: f32, cz: f32, x0: f32, x1: f32, r: f32) -> f32 {
     let dy = p.y - cy
     let dz = p.z - cz
@@ -124,433 +85,222 @@ priv fn sd_cyl_x(p: bloodshot.V3, cy: f32, cz: f32, x0: f32, x1: f32, r: f32) ->
     fmin(fmax(dr, dx), 0.0f32) + std.f32.sqrt(fmax(dr, 0.0f32) * fmax(dr, 0.0f32) + fmax(dx, 0.0f32) * fmax(dx, 0.0f32))
 }
 
-// Local coordinates on the 18-deg reclined front face centered at (cx, 0.43, z_front(0.43)).
-// Returns (u_right, v_up_face, w_outward_normal).
-priv fn front_local(p: bloodshot.V3, cx: f32) -> bloodshot.V3 {
-    let cy = 0.43f32
-    let cz = OUTER_D * 0.5f32 - cy * TAN_TILT // +0.35028
-    let dx = p.x - cx
-    let dy = p.y - cy
-    let dz = p.z - cz
-    let u = dx
-    let vf = dy * COS_TILT - dz * SIN_TILT
-    let wn = dy * SIN_TILT + dz * COS_TILT
-    v(u, vf, wn)
+priv fn at_roll(pos: bloodshot.V3, a: f32) -> bloodshot.Transform3D {
+    let c = std.f32.cos(a)
+    let s = std.f32.sin(a)
+    bloodshot.Transform3D { x: v(c, s, 0.0f32), y: v(-s, c, 0.0f32), z: v(0.0f32, 0.0f32, 1.0f32), origin: pos }
 }
 
-// 18-deg reclined Braun rounded wedge with continuous 3D edge fillets (edge_r).
-priv fn sd_braun_wedge(p: bloodshot.V3, inset: f32, corner_r: f32, edge_r: f32) -> f32 {
-    let y0 = inset
-    let y1 = OUTER_H - inset
-    let yc = if p.y < y0 { y0 } else if p.y > y1 { y1 } else { p.y }
-    let z_rear = -OUTER_D * 0.5f32 + inset
-    let z_front = OUTER_D * 0.5f32 - yc * TAN_TILT - inset / COS_TILT
-    let zc = 0.5f32 * (z_rear + z_front)
-    let hz = 0.5f32 * (z_front - z_rear)
-    let hx = OUTER_W * 0.5f32 - inset
-    let d_xz = sd_rounded_box_2d(p.x, p.z - zc, hx - edge_r, hz - edge_r, fmax(corner_r - edge_r, 0.004f32))
-    let ym = 0.5f32 * (y0 + y1)
-    let hy = 0.5f32 * (y1 - y0) - edge_r
-    let dy = std.f32.abs(p.y - ym) - hy
-    let ox = fmax(d_xz, 0.0f32)
-    let oy = fmax(dy, 0.0f32)
-    std.f32.sqrt(ox * ox + oy * oy) + fmin(fmax(d_xz, dy), 0.0f32) - edge_r
-}
+// ---- Part 01: Matte White Top-Hat Wedge Shell (70 x 70 x 56 mm, JLC3DP) -----
+// Local coordinates match assembled coordinates centered on X/Z = 0, Y = 0.740..1.300.
 
-// ~45% open-area Dieter Rams hexagonal honeycomb lattice tuned for JLC3DP MJF PA12
-// (6.0 mm pitch, Ø4.2 mm holes -> 1.8 mm solid sintered nylon bridges across 3.2 mm wall).
-priv fn sd_hex_grille(u: f32, vf: f32, wn: f32) -> f32 {
-    let r2 = u * u + vf * vf
-    let max_r = 0.258f32 // inside Ø55 mm ring with sturdy bezel rim
-    if r2 > (max_r + 0.06f32) * (max_r + 0.06f32) { return 0.1f32 }
-    let pitch = 0.060f32
-    let sx = pitch
-    let sy = pitch * 0.8660254f32
-    let row = std.f32.floor(vf / sy + 0.5f32)
-    let row_i = row.to_i32()
-    let shift = if (row_i & 1i32) != 0i32 { 0.5f32 * sx } else { 0.0f32 }
-    let col = std.f32.floor((u - shift) / sx + 0.5f32)
-    let best_d = 1.0f32
-    for dr in -1i32..=1i32 {
-        let rr = row_i + dr
-        let sh = if (rr & 1i32) != 0i32 { 0.5f32 * sx } else { 0.0f32 }
-        let cy = rr.to_f32() * sy
-        for dc in -1i32..=1i32 {
-            let cx = (col + dc.to_f32()) * sx + sh
-            if cx * cx + cy * cy <= (max_r - 0.022f32) * (max_r - 0.022f32) {
-                let du = u - cx
-                let dv = vf - cy
-                let d_hole = std.f32.sqrt(du * du + dv * dv) - 0.0210f32
-                best_d = fmin(best_d, d_hole)
-            }
-        }
-    }
-    let d_depth = std.f32.abs(wn + 0.020f32) - 0.044f32
-    fmax(best_d, d_depth)
+priv fn eval_hat_outer(p: bloodshot.V3) -> f32 {
+    let base_box = sd_rbox(p.sub(v(0.0f32, 1.020f32, 0.0f32)), v(0.350f32, 0.280f32, 0.350f32), CUBE_R)
+    let d_tilt = (p.y - FACE_CY) * SIN_TILT + (p.z - FACE_CZ) * COS_TILT
+    smax(base_box, d_tilt, 0.022f32)
 }
 
 @derive(Copy)
-priv struct UnibodyField {}
+priv struct TopHatShellField {}
 
-impl bloodshot.SdfField for UnibodyField {
-    fn dist(_f: UnibodyField, p: bloodshot.V3) -> f32 {
-        // 1. Outer 18-deg Braun monolith shell with R=10.5mm corners and R=2.8mm 3D perimeter fillets
-        let outer = sd_braun_wedge(p, 0.0f32, CORNER_R, EDGE_R)
-        if outer > 0.12f32 { return outer }
+impl bloodshot.SdfField for TopHatShellField {
+    fn dist(_self: TopHatShellField, p: bloodshot.V3) -> f32 {
+        let outer = eval_hat_outer(p)
+        // Hollow interior with 3.2 mm DFM walls open cleanly at the bottom (Y = 0.740)
+        let inner = eval_hat_outer(p) + HAT_WALL
+        let open_bot = 0.752f32 - p.y
+        let cavity = smin(inner, -open_bot, 0.008f32)
+        // Wait: cavity should extend BELOW Y=0.740 inside the wall footprint to open the bottom!
+        let inner_box = sd_rbox(p.sub(v(0.0f32, 0.990f32, 0.0f32)), v(0.350f32 - HAT_WALL, 0.310f32, 0.350f32 - HAT_WALL), 0.018f32)
+        let d_tilt_in = (p.y - FACE_CY) * SIN_TILT + (p.z - FACE_CZ) * COS_TILT + HAT_WALL
+        let hollow = smax(inner_box, d_tilt_in, 0.012f32)
+        let _ = cavity
+        let shell = fmax(outer, -hollow)
 
-        // 2. Hollow interior (3.2 mm uniform MJF PA12 wall), open cleanly out the rear service bay
-        //    so unfused MJF powder drains completely and glass-bead blasting reaches every surface.
-        let inner_raw = sd_braun_wedge(p, WALL, 0.072f32, 0.012f32)
-        let inner = fmax(inner_raw, REAR_SEAT_Z - p.z)
-        let shell = fmax(outer, -inner)
+        // 4 corner M3x4x5 brass heat-set insert bosses at bottom corners (X=±26.5 mm, Z=±26.5 mm)
+        let b1 = sd_cyl_y(p, -0.265f32, -0.265f32, HAT_Y0, HAT_Y0 + 0.075f32, 0.042f32)
+        let b2 = sd_cyl_y(p,  0.265f32, -0.265f32, HAT_Y0, HAT_Y0 + 0.075f32, 0.042f32)
+        let b3 = sd_cyl_y(p, -0.265f32,  0.265f32, HAT_Y0, HAT_Y0 + 0.075f32, 0.042f32)
+        let b4 = sd_cyl_y(p,  0.265f32,  0.265f32, HAT_Y0, HAT_Y0 + 0.075f32, 0.042f32)
+        let with_bosses = smin(shell, fmin(fmin(b1, b2), fmin(b3, b4)), 0.008f32)
+        // Clip bosses strictly inside outer shell
+        let clipped = fmax(with_bosses, outer)
 
-        // 3. Internal 3.5 mm acoustic bulkhead at x = +9.0 mm with smooth 2.0 mm MJF stress-relief fillets
-        let bulkhead = fmax(sd_box3(p, v(BULKHEAD_X, 0.43f32, 0.0f32), v(BULKHEAD_HALF_T, 0.42f32, 0.48f32), 0.002f32), inner_raw)
-        let body = smin(shell, bulkhead, 0.020f32)
+        // M3 heat-set insert blind holes (Ø4.2 mm x 5.5 mm deep)
+        let h1 = sd_cyl_y(p, -0.265f32, -0.265f32, HAT_Y0 - 0.02f32, HAT_Y0 + 0.055f32, 0.021f32)
+        let h2 = sd_cyl_y(p,  0.265f32, -0.265f32, HAT_Y0 - 0.02f32, HAT_Y0 + 0.055f32, 0.021f32)
+        let h3 = sd_cyl_y(p, -0.265f32,  0.265f32, HAT_Y0 - 0.02f32, HAT_Y0 + 0.055f32, 0.021f32)
+        let h4 = sd_cyl_y(p,  0.265f32,  0.265f32, HAT_Y0 - 0.02f32, HAT_Y0 + 0.055f32, 0.021f32)
+        let s_boss = fmax(clipped, -fmin(fmin(h1, h2), fmin(h3, h4)))
 
-        // 4. JLC3DP Internal Mounting Bosses & Board Cradles (all constrained inside `outer`)
-        // 4a. 4x Corner M3x4x5 brass heat-set insert bosses (OD 8.4 mm = 2x insert OD for MJF PA12 strength)
-        let bosses = 1.0f32
-        for bx in [-0.755f32, 0.755f32] {
-            for by in [0.130f32, OUTER_H - 0.130f32] {
-                bosses = fmin(bosses, sd_cyl_z(p, bx, by, REAR_SEAT_Z, REAR_SEAT_Z + 0.080f32, 0.042f32))
-            }
-        }
-        // 4b. Airtight top-right EC11E rotary encoder isolation cup (seals encoder off from speaker chamber)
-        bosses = fmin(bosses, sd_cyl_y(p, CIRCLE_X, -0.18f32, OUTER_H - 0.175f32, OUTER_H - 0.020f32, 0.090f32))
-        // 4c. 2x ReSpeaker Lite ceiling M3 clamp bosses (34 mm pitch matching 06_respeaker_clamp_bar)
-        for rx in [-0.560f32, -0.220f32] {
-            bosses = fmin(bosses, sd_cyl_y(p, rx, -0.345f32, OUTER_H - 0.095f32, OUTER_H - 0.020f32, 0.042f32))
-        }
-        // 4d. Waveshare ESP32-C5-WIFI6-KIT floor cradle rails (26.2 mm clear slot = 0.4 mm/side MJF clearance)
-        let rail_front = sd_box3(p, v(-0.39f32, WALL + 0.032f32, -0.002f32), v(0.315f32, 0.034f32, 0.012f32), 0.003f32)
-        let rail_back = sd_box3(p, v(-0.39f32, WALL + 0.032f32, -0.284f32), v(0.315f32, 0.034f32, 0.012f32), 0.003f32)
-        let c5_standoff = sd_box3(p, v(-0.39f32, WALL + 0.012f32, -0.143f32), v(0.285f32, 0.014f32, 0.115f32), 0.003f32)
-        bosses = fmin(bosses, fmin(fmin(rail_front, rail_back), c5_standoff))
+        // Tilted front face local coordinates: +lx right, +ly up-slope, +lz outward normal
+        let dy = p.y - FACE_CY
+        let dz = p.z - FACE_CZ
+        let lx = p.x
+        let ly = dy * COS_TILT - dz * SIN_TILT
+        let lz = dy * SIN_TILT + dz * COS_TILT
 
-        // 4e. Left front local bosses: 2x M3 LCD retaining strap bosses (58 mm pitch matching 07_lcd_ring_strap)
-        let fl = front_local(p, -CIRCLE_X)
-        let fl_r = std.f32.sqrt(fl.x * fl.x + fl.y * fl.y)
-        for sx in [-0.290f32, 0.290f32] {
-            let db = sd_cyl_z(fl, sx, 0.0f32, -0.115f32, -0.025f32, 0.042f32)
-            bosses = fmin(bosses, db)
-        }
-        // 4f. Right front local bosses: 4x Dayton ND65-4 M3 baffle bosses on Ø63.5 mm BCD (r = 0.3175, 45° corners)
-        let fr = front_local(p, CIRCLE_X)
-        let fr_r = std.f32.sqrt(fr.x * fr.x + fr.y * fr.y)
-        let bcd_xy = 0.2245f32 // 0.3175 * cos(45°)
-        for sx in [-bcd_xy, bcd_xy] {
-            for sy in [-bcd_xy, bcd_xy] {
-                let db = sd_cyl_z(fr, sx, sy, -0.105f32, -0.025f32, 0.042f32)
-                bosses = fmin(bosses, db)
-            }
-        }
-        // 4g. Left-wall SS-12D00G3 mute switch internal M2 mounting bosses
-        for my in [MUTE_Y - 0.075f32, MUTE_Y + 0.075f32] {
-            bosses = fmin(bosses, sd_cyl_x(p, my, MUTE_Z, -OUTER_W * 0.5f32 + WALL, -OUTER_W * 0.5f32 + WALL + 0.060f32, 0.028f32))
-        }
-        // Clip internal bosses cleanly to outer shell and blend smoothly with 1.5 mm MJF fillets
-        body = smin(body, fmax(bosses, outer + 0.002f32), 0.015f32)
+        // Circular display + frosted halo seat (Ø51.2 mm outer halo step, Ø48.6 mm screen glass bore)
+        let r_disp = std.f32.sqrt(lx * lx + ly * ly)
+        let d_halo_seat = fmax(r_disp - 0.256f32, -0.024f32 - lz)
+        let d_disp_bore = fmax(r_disp - 0.243f32, -0.080f32 - lz)
+        let s_disp = fmax(s_boss, -fmin(d_halo_seat, d_disp_bore))
 
-        // 5. Rear flush service-plate rabbet (crisp extruded 2D rounded prism, 0.35 mm radial MJF clearance)
-        //    Outer step seats 02_rear_service_plate flush; inner opening leaves a 5.6 mm perimeter sealing flange.
-        let rear_rabbet = sd_rounded_prism_z(p, 0.0f32, 0.43f32, 0.848f32, 0.398f32, 0.076f32, -0.510f32, REAR_SEAT_Z)
-        let rear_open = sd_rounded_prism_z(p, 0.0f32, 0.43f32, 0.785f32, 0.335f32, 0.052f32, -0.510f32, -0.400f32)
-        body = fmax(body, -rear_rabbet)
-        body = fmax(body, -rear_open)
+        // Dual front-bezel acoustic mic ports (Ø2.0 mm, spaced 17 mm apart above screen)
+        let m_l = fmax(std.f32.sqrt((lx + 0.085f32) * (lx + 0.085f32) + (ly - 0.270f32) * (ly - 0.270f32)) - 0.010f32, -0.060f32 - lz)
+        let m_r = fmax(std.f32.sqrt((lx - 0.085f32) * (lx - 0.085f32) + (ly - 0.270f32) * (ly - 0.270f32)) - 0.010f32, -0.060f32 - lz)
+        let s_mic = fmax(s_disp, -fmin(m_l, m_r))
 
-        // 6. Left front circle (-46 mm): LCD window (Ø34.6 mm) + frosted halo pocket (Ø55.4 mm) + 45° chamfer bezel
-        let lcd_win = fmax(fl_r - 0.173f32, std.f32.abs(fl.z + 0.03f32) - 0.06f32)
-        let halo_pocket = fmax(fmax(fl_r - 0.277f32, 0.211f32 - fl_r), std.f32.abs(fl.z + 0.016f32) - 0.023f32)
-        let fl_chamfer = fmax(fl_r - (0.277f32 + fmax(fl.z + 0.008f32, 0.0f32) * 1.1f32), -(fl.z + 0.008f32))
-        body = fmax(body, -lcd_win)
-        body = fmax(body, -halo_pocket)
-        body = fmax(body, -fl_chamfer)
-        // M3x4x5 heat-set pilot bores (Ø4.2 mm x 5.8 mm deep) in the 2x LCD strap bosses
-        for sx in [-0.290f32, 0.290f32] {
-            body = fmax(body, -sd_cyl_z(fl, sx, 0.0f32, -0.125f32, -0.058f32, 0.021f32))
-        }
+        // Right flank (+X): recessed crown pocket (Ø29 mm, 5.5 mm deep) + M7 EC11 bushing bore (Ø7.4 mm)
+        let d_crown_pocket = sd_cyl_x(p, 1.045f32, -0.055f32, 0.295f32, 0.390f32, 0.145f32)
+        let d_crown_bore = sd_cyl_x(p, 1.045f32, -0.055f32, 0.220f32, 0.390f32, 0.037f32)
+        let s_crown = fmax(s_mic, -fmin(d_crown_pocket, d_crown_bore))
 
-        // 7. Right front circle (+46 mm): 45° chamfer bezel + MJF-safe 6.0 mm hex grille + Dayton gasket seat
-        let fr_chamfer = fmax(fr_r - (0.275f32 + fmax(fr.z + 0.007f32, 0.0f32) * 1.1f32), -(fr.z + 0.007f32))
-        let grille_cut = sd_hex_grille(fr.x, fr.y, fr.z)
-        let spk_rear_pocket = fmax(fr_r - 0.264f32, std.f32.abs(fr.z + 0.055f32) - 0.032f32)
-        body = fmax(body, -fr_chamfer)
-        body = fmax(body, -grille_cut)
-        body = fmax(body, -spk_rear_pocket)
-        // M3x4x5 heat-set pilot bores (Ø4.2 mm x 5.5 mm deep) in the 4x speaker baffle bosses
-        for sx in [-bcd_xy, bcd_xy] {
-            for sy in [-bcd_xy, bcd_xy] {
-                body = fmax(body, -sd_cyl_z(fr, sx, sy, -0.115f32, -0.052f32, 0.021f32))
-            }
-        }
-
-        // 8. Top-right EC11E M7 bushing bore (Ø7.4 mm = 0.4 mm MJF clearance) + inner encoder cavity + wire conduit
-        let ec11_bore = sd_cyl_y(p, CIRCLE_X, -0.18f32, 0.78f32, 0.90f32, 0.037f32)
-        let ec11_cavity = sd_cyl_y(p, CIRCLE_X, -0.18f32, OUTER_H - 0.190f32, OUTER_H - 0.050f32, 0.067f32)
-        let ec11_conduit = sd_cyl_x(p, OUTER_H - 0.110f32, -0.18f32, BULKHEAD_X - 0.04f32, CIRCLE_X, 0.019f32)
-        body = fmax(body, -ec11_bore)
-        body = fmax(body, -ec11_cavity)
-        body = fmax(body, -ec11_conduit)
-
-        // 9. Top-left dual upward MEMS mic acoustic ports (70.5 mm pitch, Ø2.6 mm + top chamfer) & ReSpeaker M3 insert bores
-        for mx in [-0.7425f32, -0.0375f32] {
-            let mic_hole = sd_cyl_y(p, mx, -0.13f32, 0.80f32, 0.90f32, 0.013f32)
-            body = fmax(body, -mic_hole)
-        }
-        for rx in [-0.560f32, -0.220f32] {
-            body = fmax(body, -sd_cyl_y(p, rx, -0.345f32, OUTER_H - 0.105f32, OUTER_H - 0.045f32, 0.021f32))
-        }
-
-        // 10. 4x Corner M3x4x5 heat-set pilot bores (Ø4.2 mm x 5.8 mm deep) opening into rear rabbet
-        for bx in [-0.755f32, 0.755f32] {
-            for by in [0.130f32, OUTER_H - 0.130f32] {
-                body = fmax(body, -sd_cyl_z(p, bx, by, REAR_SEAT_Z - 0.010f32, REAR_SEAT_Z + 0.058f32, 0.021f32))
-            }
-        }
-
-        // 11. Left-wall Braun mute slider slot (11.2 x 4.2 mm, 0.4 mm clearance) + 2x M2 pilot bores
-        let mute_slot = sd_box3(p, v(-OUTER_W * 0.5f32, MUTE_Y, MUTE_Z), v(0.05f32, 0.056f32, 0.021f32), 0.005f32)
-        body = fmax(body, -mute_slot)
-        for my in [MUTE_Y - 0.075f32, MUTE_Y + 0.075f32] {
-            body = fmax(body, -sd_cyl_x(p, my, MUTE_Z, -OUTER_W * 0.5f32 + WALL + 0.012f32, -OUTER_W * 0.5f32 + WALL + 0.070f32, 0.010f32))
-        }
-
-        // 12. Bulkhead speaker cable grommet (Ø5.0 mm for 2-pin JST + RTV seal) + 4 bottom silicone foot pockets
-        let grommet = sd_cyl_x(p, 0.15f32, -0.22f32, 0.04f32, 0.14f32, 0.025f32)
-        body = fmax(body, -grommet)
-        for fx in [-0.70f32, 0.70f32] {
-            for fz in [-0.34f32, 0.34f32] {
-                let foot_pkt = sd_cyl_y(p, fx, fz, -0.01f32, 0.013f32, 0.064f32)
-                body = fmax(body, -foot_pkt)
-            }
-        }
-        body
+        // Left flank (-X): recessed Signal Orange mute slider pill slot + switch actuator through-slot
+        let d_mute_pocket = sd_rbox(p.sub(v(-0.346f32, 1.025f32, -0.040f32)), v(0.022f32, 0.072f32, 0.030f32), 0.010f32)
+        let d_mute_slot = sd_rbox(p.sub(v(-0.320f32, 1.025f32, -0.040f32)), v(0.060f32, 0.044f32, 0.015f32), 0.005f32)
+        fmax(s_crown, -fmin(d_mute_pocket, d_mute_slot))
     }
 }
 
+// ---- Part 02: Matte-Black PA12 Shadow-Gap Collar & Zero-Cut Snap Skirt ------
+// Sits between IKEA KALLSUP (Y=0.722) and Top-Hat (Y=0.740), with underside skirt
+// cradling KALLSUP's upper perimeter and a clean 16x16 mm pass-through over KALLSUP's
+// right button port for speaker + battery + rear USB-C jumper (zero cutting of IKEA shell!).
+
 @derive(Copy)
-priv struct BackplateField {}
+priv struct ShadowCollarField {}
 
-impl bloodshot.SdfField for BackplateField {
-    fn dist(_f: BackplateField, p: bloodshot.V3) -> f32 {
-        // Local frame: centered at origin; rear face at z = -0.016, inner face at z = +0.016 (3.2 mm plate).
-        // Exact 0.35 mm MJF radial clearance inside unibody rear rabbet (84.45 vs 84.80 mm).
-        let plate = sd_rounded_prism_z(p, 0.0f32, 0.0f32, 0.8445f32, 0.3945f32, 0.0725f32, -0.016f32, 0.016f32)
-        // Inner alignment lip (0.35 mm clearance inside unibody rear opening)
-        let lip = sd_rounded_prism_z(p, 0.0f32, 0.0f32, 0.7815f32, 0.3315f32, 0.0485f32, 0.012f32, 0.032f32)
-        // Vertical acoustic bulkhead sealing rib at x = +9.0 mm (seals right 0.39 L speaker bay)
-        let seal_rib = sd_box3(p, v(BULKHEAD_X, 0.0f32, 0.022f32), v(0.016f32, 0.320f32, 0.012f32), 0.002f32)
-        let body = smin(fmin(plate, lip), seal_rib, 0.008f32)
+impl bloodshot.SdfField for ShadowCollarField {
+    fn dist(_self: ShadowCollarField, p: bloodshot.V3) -> f32 {
+        // Upper 1.8 mm recessed shadow-gap collar plate (68.4 x 68.4 x 2.2 mm, Y = 0.720..0.742)
+        let plate = sd_rbox(p.sub(v(0.0f32, 0.731f32, 0.0f32)), v(0.342f32, 0.011f32, 0.342f32), 0.006f32)
+        // Underside alignment lip (65.2 x 65.2 mm outer, 59.6 x 59.6 mm inner, Y = 0.692..0.724)
+        let skirt_out = sd_rbox(p.sub(v(0.0f32, 0.708f32, 0.0f32)), v(0.326f32, 0.016f32, 0.326f32), 0.014f32)
+        let skirt_in = sd_rbox(p.sub(v(0.0f32, 0.706f32, 0.0f32)), v(0.298f32, 0.022f32, 0.298f32), 0.010f32)
+        let skirt = fmax(skirt_out, -skirt_in)
+        let base = fmin(plate, skirt)
 
-        // Continuous 2.0 mm silicone O-ring sealing groove around inner perimeter (1.9 mm wide x 1.45 mm deep)
-        let g_outer = sd_rounded_box_2d(p.x, p.y, 0.822f32, 0.372f32, 0.060f32)
-        let g_inner = sd_rounded_box_2d(p.x, p.y, 0.803f32, 0.353f32, 0.045f32)
-        let oring_groove = fmax(fmax(g_outer, -g_inner), std.f32.abs(p.z - 0.012f32) - 0.008f32)
-        body = fmax(body, -oring_groove)
-
-        // Panel-mount 90-deg USB-C extender cutout (11.6 x 5.2 mm) + 2x M2.5 mounting holes (17 mm pitch)
-        let usbc = sd_rounded_prism_z(p, -0.39f32, -0.27f32, 0.058f32, 0.026f32, 0.022f32, -0.03f32, 0.04f32)
-        body = fmax(body, -usbc)
-        for ux in [-0.475f32, -0.305f32] {
-            body = fmax(body, -sd_cyl_z(p, ux, -0.27f32, -0.03f32, 0.04f32, 0.014f32))
-        }
-
-        // 4x corner M3 through-holes (Ø3.4 mm) + real 90-degree DIN 7991 flush countersink cones (Ø6.4 mm)
-        for bx in [-0.755f32, 0.755f32] {
-            for by in [-0.30f32, 0.30f32] {
-                let hole = sd_cyl_z(p, bx, by, -0.03f32, 0.04f32, 0.017f32)
-                let csink = sd_countersink_z_neg(p, bx, by, -0.016f32, 0.032f32, 0.017f32)
-                body = fmax(body, -fmin(hole, csink))
-            }
-        }
-        body
+        // Central cable & airflow opening + right button pass-through port (18 x 18 mm)
+        let pass_thru = sd_rbox(p.sub(v(0.145f32, 0.731f32, 0.020f32)), v(0.090f32, 0.040f32, 0.090f32), 0.014f32)
+        // Relief pocket over left stock KALLSUP button so it never binds
+        let btn_relief = sd_rbox(p.sub(v(-0.145f32, 0.726f32, 0.020f32)), v(0.072f32, 0.014f32, 0.072f32), 0.010f32)
+        // 4 x M3 through-holes aligned to Top-Hat bottom heat-set bosses
+        let s1 = sd_cyl_y(p, -0.265f32, -0.265f32, 0.68f32, 0.76f32, 0.017f32)
+        let s2 = sd_cyl_y(p,  0.265f32, -0.265f32, 0.68f32, 0.76f32, 0.017f32)
+        let s3 = sd_cyl_y(p, -0.265f32,  0.265f32, 0.68f32, 0.76f32, 0.017f32)
+        let s4 = sd_cyl_y(p,  0.265f32,  0.265f32, 0.68f32, 0.76f32, 0.017f32)
+        let holes = fmin(fmin(pass_thru, btn_relief), fmin(fmin(s1, s2), fmin(s3, s4)))
+        fmax(base, -holes)
     }
 }
 
-@derive(Copy)
-priv struct KnobField {}
+// ---- Part 03, 04, 05: Halo Diffuser, CNC Knurled Crown Dial, Mute Cap -------
 
-impl bloodshot.SdfField for KnobField {
-    fn dist(_f: KnobField, p: bloodshot.V3) -> f32 {
-        // JLC CNC 6061 Aluminum / MJF PA12 Ø22.0 x 10.5 mm 24-flute Braun volume dial
-        // with real Ø6.25 mm D-shaft blind bore for Alps EC11E + concave finger dish + index dot pocket.
-        let r = std.f32.sqrt(p.x * p.x + p.z * p.z)
-        let ang = std.f32.atan2(p.z, p.x)
-        // Smooth 24-flute knurling only on side barrel (y = 0.014 .. 0.090)
-        let flute_env = clamp01((p.y - 0.010f32) / 0.012f32) * clamp01((0.095f32 - p.y) / 0.012f32)
-        let r_outer = 0.110f32 - 0.0038f32 * flute_env * (0.5f32 - 0.5f32 * std.f32.cos(24.0f32 * ang))
-        // 0.8 mm top chamfer & 0.6 mm bottom bevel
-        let top_chamfer = fmax(p.y - 0.094f32, 0.0f32) * 0.9f32
-        let bot_chamfer = fmax(0.008f32 - p.y, 0.0f32) * 0.9f32
-        let dr = r - (r_outer - top_chamfer - bot_chamfer)
-        let dy = std.f32.abs(p.y - 0.0525f32) - 0.0525f32
-        let body = fmin(fmax(dr, dy), 0.0f32) + std.f32.sqrt(fmax(dr, 0.0f32) * fmax(dr, 0.0f32) + fmax(dy, 0.0f32) * fmax(dy, 0.0f32))
+priv fn build_halo_diffuser() -> bloodshot.Mesh3D {
+    // Ø51.0 mm OD, Ø48.4 mm ID, 4.5 mm deep frosted SLA 8001 warm-white halo ring
+    bloodshot.Mesh3D.lathe_profile([
+        prof(0.242f32, 0.000f32),
+        prof(0.255f32, 0.000f32),
+        prof(0.255f32, 0.042f32),
+        prof(0.252f32, 0.045f32),
+        prof(0.244f32, 0.045f32),
+        prof(0.242f32, 0.042f32),
+        prof(0.242f32, 0.000f32),
+    ], bloodshot.LatheOptions { segments: 96u32, crease_deg: 35.0f32, arclen_uv: true })
+}
 
-        // Subtle Braun concave finger dish on top face (r < 0.088)
-        let dish = std.f32.sqrt(p.x * p.x + p.z * p.z + (p.y - 0.42f32) * (p.y - 0.42f32)) - 0.320f32
-        body = fmax(body, -dish)
-
-        // Real Alps EC11E 6.0 mm D-shaft blind bore (Ø6.25 mm with flat key at z = +1.75 mm, 7.5 mm deep)
-        let shaft_cyl = sd_cyl_y(p, 0.0f32, 0.0f32, -0.010f32, 0.075f32, 0.03125f32)
-        let d_bore = fmax(shaft_cyl, p.z - 0.0175f32)
-        body = fmax(body, -d_bore)
-
-        // Top Signal-Orange index dot pocket (Ø2.2 mm x 0.8 mm deep at z = +6.0 mm)
-        let idx_pkt = sd_cyl_y(p, 0.0f32, 0.060f32, 0.094f32, 0.115f32, 0.0115f32)
-        body = fmax(body, -idx_pkt)
-        body
-    }
+priv fn build_knurled_crown_dial() -> bloodshot.Mesh3D {
+    // Ø27.0 mm x 11.0 mm CNC 6061 silver aluminum 32-flute knurled crown wheel
+    // with rear Ø6.1 mm shaft pocket (ready for EC11 D-shaft press fit + set screw)
+    bloodshot.mesh_lathe_fluted([
+        prof(0.031f32, 0.000f32),
+        prof(0.122f32, 0.000f32),
+        prof(0.135f32, 0.012f32),
+        prof(0.135f32, 0.098f32),
+        prof(0.122f32, 0.110f32),
+        prof(0.000f32, 0.110f32),
+        prof(0.000f32, 0.070f32),
+        prof(0.031f32, 0.070f32),
+        prof(0.031f32, 0.000f32),
+    ], 128u64, 32u32, 0.030f32)
 }
 
 @derive(Copy)
 priv struct MuteCapField {}
 
 impl bloodshot.SdfField for MuteCapField {
-    fn dist(_f: MuteCapField, p: bloodshot.V3) -> f32 {
-        // Local frame: flange inside wall (+x), neck (3.4 mm -> 0.4 mm MJF clearance in 4.2 mm slot),
-        // tactile Signal-Orange thumb tab (-x), plus real SS-12D00G3 2.3x2.3 mm stem pocket.
-        let flange = sd_box3(p, v(0.013f32, 0.0f32, 0.0f32), v(0.013f32, 0.063f32, 0.027f32), 0.004f32)
-        let tab = sd_box3(p, v(-0.024f32, 0.0f32, 0.0f32), v(0.030f32, 0.036f32, 0.017f32), 0.005f32)
-        let cap = smin(flange, tab, 0.005f32)
-        // 3 tactile horizontal finger grooves (0.8 mm deep, 1.5 mm pitch)
-        for gy in [-0.015f32, 0.0f32, 0.015f32] {
-            let gr = sd_box3(p, v(-0.055f32, gy, 0.0f32), v(0.008f32, 0.0035f32, 0.022f32), 0.001f32)
-            cap = fmax(cap, -gr)
+    fn dist(_self: MuteCapField, p: bloodshot.V3) -> f32 {
+        // Tactile Signal Orange Braun slider cap (3.6 x 9.0 x 3.8 mm) with rear SS-12D00G3 stem socket
+        let outer = sd_rbox(p, v(0.018f32, 0.045f32, 0.019f32), 0.006f32)
+        let stem = sd_rbox(p.sub(v(0.010f32, 0.0f32, 0.0f32)), v(0.014f32, 0.013f32, 0.011f32), 0.002f32)
+        fmax(outer, -stem)
+    }
+}
+
+// ---- Authentic IKEA KALLSUP Reference Geometry & Grille Swatch --------------
+
+priv fn build_kallsup_foot() -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.lathe_profile([
+        prof(0.00f32, 0.000f32),
+        prof(0.052f32, 0.000f32),
+        prof(0.062f32, 0.012f32),
+        prof(0.068f32, 0.026f32),
+        prof(0.00f32, 0.026f32),
+    ], bloodshot.LatheOptions { segments: 32u32, crease_deg: 35.0f32, arclen_uv: true })
+}
+
+priv fn build_internal_pcb() -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.lathe_profile([
+        prof(0.00f32, 0.000f32),
+        prof(0.239f32, 0.000f32),
+        prof(0.239f32, 0.020f32),
+        prof(0.00f32, 0.020f32),
+    ], bloodshot.LatheOptions { segments: 48u32, crease_deg: 30.0f32, arclen_uv: true })
+}
+
+priv fn bake_kallsup_grille(mut g: bloodshot.Geometry3D) -> bloodshot.Swatch3D fails { bloodshot.Error } {
+    let n: u64 = 384u64
+    let panel_w: f32 = 0.620f32
+    let abs_col = srgb(0.935f32, 0.930f32, 0.915f32)
+    let hole_col = srgb(0.055f32, 0.058f32, 0.065f32)
+    let abs_fin = bloodshot.Finish3D { color: abs_col, height: 0.0020f32, roughness: 0.36f32 }
+    let hole_fin = bloodshot.Finish3D { color: hole_col, height: 0.0000f32, roughness: 0.88f32 }
+
+    let pitch: f32 = 0.044f32
+    let hole_r: f32 = 0.0145f32
+    let bevel_w: f32 = 0.0028f32
+    let max_r: f32 = 0.244f32
+
+    let tile = Vec.with_capacity<bloodshot.Finish3D>(n * n)
+    for row in 0u64..n {
+        let y = (0.5f32 - (row.to_f32() + 0.5f32) / n.to_f32()) * panel_w
+        for col in 0u64..n {
+            let x = ((col.to_f32() + 0.5f32) / n.to_f32() - 0.5f32) * panel_w
+            let ix = std.f32.round(x / pitch)
+            let iy = std.f32.round(y / pitch)
+            let cx = ix * pitch
+            let cy = iy * pitch
+            let rc = std.f32.sqrt(cx * cx + cy * cy)
+            if rc <= max_r {
+                let d = std.f32.sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy))
+                let t = fclamp((d - (hole_r - bevel_w)) / (2.0f32 * bevel_w), 0.0f32, 1.0f32)
+                let sm = t * t * (3.0f32 - 2.0f32 * t)
+                tile.push(hole_fin.blend(abs_fin, sm))
+            } else {
+                tile.push(abs_fin)
+            }
         }
-        // Rear actuator pocket for SS-12D00G3 2.0x2.0 mm slide lever (2.3x2.3 mm = 0.15 mm/side fit)
-        let stem_pkt = sd_box3(p, v(0.016f32, 0.0f32, 0.0f32), v(0.020f32, 0.0115f32, 0.0115f32), 0.002f32)
-        fmax(cap, -stem_pkt)
     }
-}
-
-@derive(Copy)
-priv struct ClampBarField {}
-
-impl bloodshot.SdfField for ClampBarField {
-    fn dist(_f: ClampBarField, p: bloodshot.V3) -> f32 {
-        // 06_respeaker_clamp_bar: 44 x 12 x 3.2 mm MJF PA12 beam + anti-warp spine + 2x Ø3.4 mm M3 holes (34 mm pitch)
-        let base = sd_rounded_prism_y(p, 0.0f32, 0.0f32, 0.220f32, 0.060f32, 0.018f32, -0.016f32, 0.016f32)
-        let rib = sd_rounded_prism_y(p, 0.0f32, 0.0f32, 0.125f32, 0.016f32, 0.006f32, -0.030f32, 0.016f32)
-        let bar = smin(base, rib, 0.006f32)
-        for bx in [-0.170f32, 0.170f32] {
-            bar = fmax(bar, -sd_cyl_y(p, bx, 0.0f32, -0.04f32, 0.04f32, 0.017f32))
-        }
-        bar
-    }
-}
-
-@derive(Copy)
-priv struct LcdStrapField {}
-
-impl bloodshot.SdfField for LcdStrapField {
-    fn dist(_f: LcdStrapField, p: bloodshot.V3) -> f32 {
-        // 07_lcd_ring_strap: 68 x 11 x 3.0 mm MJF PA12 bridge + central Ø14 mm LCD pad + 2x Ø3.4 mm M3 holes (58 mm pitch)
-        let base = sd_rounded_prism_z(p, 0.0f32, 0.0f32, 0.340f32, 0.055f32, 0.018f32, -0.015f32, 0.015f32)
-        let pad = sd_cyl_z(p, 0.0f32, 0.0f32, 0.008f32, 0.034f32, 0.070f32)
-        let rib = sd_rounded_prism_z(p, 0.0f32, 0.0f32, 0.235f32, 0.016f32, 0.006f32, -0.028f32, 0.015f32)
-        let strap = smin(smin(base, pad, 0.008f32), rib, 0.006f32)
-        for bx in [-0.290f32, 0.290f32] {
-            strap = fmax(strap, -sd_cyl_z(p, bx, 0.0f32, -0.04f32, 0.04f32, 0.017f32))
-        }
-        strap
-    }
-}
-
-// ---- Procedural Companion & Hardware Component Meshes -----------------------
-
-priv fn build_halo_diffuser() -> bloodshot.Mesh3D {
-    // 03_screen_halo_diffuser (JLC3DP SLA 8001 Frosted): stepped optical ring
-    // Ø54.8 mm outer (0.30 mm radial MJF clearance in Ø55.4 mm pocket) / Ø42.6 mm inner, 3.4 mm optical depth.
-    let profile: [bloodshot.Profile3D; 8] = [
-        prof(0.213f32, -0.017f32),
-        prof(0.264f32, -0.017f32),
-        prof(0.264f32, -0.004f32),
-        prof(0.274f32, -0.004f32),
-        prof(0.274f32, 0.013f32),
-        prof(0.270f32, 0.017f32),
-        prof(0.217f32, 0.017f32),
-        prof(0.213f32, 0.013f32),
-    ]
-    bloodshot.Mesh3D.lathe_profile(profile, bloodshot.LatheOptions { segments: 96u32, crease_deg: 35.0f32, arclen_uv: true })
-}
-
-priv fn build_lcd_disc() -> bloodshot.Mesh3D {
-    // Circular 1.28" Waveshare IPS display disc (Ø34.6 mm) in XY plane facing +Z with clean planar UVs [0..1]
-    let m = bloodshot.Mesh3D {}
-    let segs: u64 = 72u64
-    let r = 0.173f32
-    m.vertex(v(0.0f32, 0.0f32, 0.0f32), v(0.0f32, 0.0f32, 1.0f32), 0.5f32, 0.5f32)
-    for i in 0u64..=segs {
-        let a = (i.to_f32() / segs.to_f32()) * 2.0f32 * PI_F
-        let c = std.f32.cos(a)
-        let s = std.f32.sin(a)
-        m.vertex(v(r * c, r * s, 0.0f32), v(0.0f32, 0.0f32, 1.0f32), 0.5f32 + 0.5f32 * c, 0.5f32 - 0.5f32 * s)
-    }
-    for i in 0u64..segs {
-        m.triangle(0u64, i + 1u64, i + 2u64)
-    }
-    m
-}
-
-priv fn build_dayton_cone() -> bloodshot.Mesh3D {
-    // Concave brushed-aluminum Dayton ND65-4 cone + dustcap (lathed around Y)
-    let profile: [bloodshot.Profile3D; 10] = [
-        prof(0.000f32, 0.032f32),
-        prof(0.035f32, 0.030f32),
-        prof(0.068f32, 0.022f32),
-        prof(0.088f32, 0.008f32),
-        prof(0.110f32, 0.020f32),
-        prof(0.165f32, 0.056f32),
-        prof(0.215f32, 0.088f32),
-        prof(0.228f32, 0.094f32),
-        prof(0.228f32, 0.086f32),
-        prof(0.000f32, 0.015f32),
-    ]
-    bloodshot.Mesh3D.lathe_profile(profile, bloodshot.LatheOptions { segments: 72u32, crease_deg: 30.0f32, arclen_uv: true })
-}
-
-priv fn build_dayton_basket() -> bloodshot.Mesh3D {
-    // Dayton ND65-4 outer mounting flange + surround + deep ferrite motor cup (lathed around Y)
-    let profile: [bloodshot.Profile3D; 12] = [
-        prof(0.000f32, -0.320f32),
-        prof(0.165f32, -0.320f32),
-        prof(0.178f32, -0.305f32),
-        prof(0.178f32, -0.155f32),
-        prof(0.155f32, -0.140f32),
-        prof(0.240f32, -0.020f32),
-        prof(0.265f32, 0.070f32),
-        prof(0.322f32, 0.070f32),
-        prof(0.322f32, 0.098f32),
-        prof(0.225f32, 0.098f32),
-        prof(0.215f32, 0.088f32),
-        prof(0.000f32, -0.300f32),
-    ]
-    bloodshot.Mesh3D.lathe_profile(profile, bloodshot.LatheOptions { segments: 72u32, crease_deg: 32.0f32, arclen_uv: true })
-}
-
-priv fn build_cylinder_mesh(radius: f32, height: f32, segs: u32) -> bloodshot.Mesh3D {
-    let hh = height * 0.5f32
-    let profile: [bloodshot.Profile3D; 4] = [
-        prof(0.0f32, -hh),
-        prof(radius, -hh),
-        prof(radius, hh),
-        prof(0.0f32, hh),
-    ]
-    bloodshot.Mesh3D.lathe_profile(profile, bloodshot.LatheOptions { segments: segs, crease_deg: 35.0f32, arclen_uv: true })
+    g.bake_swatch16(tile.view_of(), n.to_u32(), n.to_u32(), panel_w, panel_w)?
 }
 
 // ---- Authentic 360x360 VoCat `lark_ui` Home Screen Texture ------------------
-// Uses the exact Departure Mono 7x11 bitmap font, 11x11 sun icon, palette, and
-// layout from `blood/crates/lark_ui` so the rendered display matches live VoCat.
 
 priv fn draw_px(mut rgba: Vec<u8>, w: u64, x: i32, y: i32, r: u8, g: u8, b: u8) {
     if x < 0i32 || y < 0i32 || x >= w.to_i32() || y >= w.to_i32() { return }
     let idx = (y.to_u64() * w + x.to_u64()) * 4u64
-    rgba[idx] = r
-    rgba[idx + 1u64] = g
-    rgba[idx + 2u64] = b
-    rgba[idx + 3u64] = 255u8
+    rgba[idx] = r; rgba[idx + 1u64] = g; rgba[idx + 2u64] = b; rgba[idx + 3u64] = 255u8
 }
 
 priv fn draw_rect_px(mut rgba: Vec<u8>, w: u64, x0: i32, y0: i32, rw: i32, rh: i32, r: u8, g: u8, b: u8) {
@@ -565,9 +315,7 @@ priv fn draw_circle_px(mut rgba: Vec<u8>, w: u64, cx: i32, cy: i32, rad: i32, r:
     let r2 = rad * rad
     for dy in (0i32 - rad)..=rad {
         for dx in (0i32 - rad)..=rad {
-            if dx * dx + dy * dy <= r2 {
-                draw_px(mut rgba, w, cx + dx, cy + dy, r, g, b)
-            }
+            if dx * dx + dy * dy <= r2 { draw_px(mut rgba, w, cx + dx, cy + dy, r, g, b) }
         }
     }
 }
@@ -591,7 +339,7 @@ priv fn departure_glyph(ch: u8) -> [u8; 11] {
     if ch == '6' { return [0x00u8, 0x38u8, 0x44u8, 0x40u8, 0x78u8, 0x44u8, 0x44u8, 0x44u8, 0x38u8, 0x00u8, 0x00u8] }
     if ch == '9' { return [0x00u8, 0x38u8, 0x44u8, 0x44u8, 0x44u8, 0x3cu8, 0x04u8, 0x44u8, 0x38u8, 0x00u8, 0x00u8] }
     if ch == ':' { return [0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x10u8, 0x00u8, 0x00u8, 0x10u8, 0x10u8, 0x00u8, 0x00u8] }
-    if ch == '*' { return [0x00u8, 0x10u8, 0x28u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8] } // degree °
+    if ch == '*' { return [0x00u8, 0x10u8, 0x28u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8] }
     if ch == 'A' { return [0x00u8, 0x10u8, 0x28u8, 0x44u8, 0x44u8, 0x7cu8, 0x44u8, 0x44u8, 0x44u8, 0x00u8, 0x00u8] }
     if ch == 'C' { return [0x00u8, 0x38u8, 0x44u8, 0x40u8, 0x40u8, 0x40u8, 0x40u8, 0x44u8, 0x38u8, 0x00u8, 0x00u8] }
     if ch == 'D' { return [0x00u8, 0x78u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x44u8, 0x78u8, 0x00u8, 0x00u8] }
@@ -630,8 +378,7 @@ priv fn draw_departure_text(mut rgba: Vec<u8>, w: u64, x0: i32, y0: i32, text: s
 
 priv fn draw_departure_centered(mut rgba: Vec<u8>, w: u64, bx: i32, bw: i32, y0: i32, text: str, sc: i32, r: u8, g: u8, b: u8) {
     let tw = std.bytes.of_str(text).len().to_i32() * 7i32 * sc
-    let tx = bx + (bw - tw) / 2i32
-    draw_departure_text(mut rgba, w, tx, y0, text, sc, r, g, b)
+    draw_departure_text(mut rgba, w, bx + (bw - tw) / 2i32, y0, text, sc, r, g, b)
 }
 
 priv fn draw_sun_icon(mut rgba: Vec<u8>, w: u64, x0: i32, y0: i32, sc: i32, r: u8, g: u8, b: u8) {
@@ -649,67 +396,56 @@ priv fn draw_sun_icon(mut rgba: Vec<u8>, w: u64, x0: i32, y0: i32, sc: i32, r: u
     }
 }
 
-priv fn build_lark_screen_texture() -> Vec<u8> {
+priv fn build_vocat_screen_rgba() -> Vec<u8> {
     let w: u64 = 360u64
     let rgba: Vec<u8> = Vec.with_capacity(w * w * 4u64)
-    // Exact VoCat `col_bg()` = RGB(14, 15, 18) deep matte charcoal background
     for _i in 0u64..(w * w) {
-        rgba.push(14u8)
-        rgba.push(15u8)
-        rgba.push(18u8)
-        rgba.push(255u8)
+        rgba.push(14u8); rgba.push(15u8); rgba.push(18u8); rgba.push(255u8)
     }
-
-    // 1. Header bar (y=46..68): Mint LED dot (78, 224, 168) + muted station name "KITCHEN"
-    let hdr_text = "KITCHEN"
     let hdr_tw = 7i32 * 7i32 * 2i32
     let hdr_sx = (360i32 - (18i32 + hdr_tw)) / 2i32
     draw_circle_px(mut rgba, w, hdr_sx + 5i32, 56i32, 5i32, 78u8, 224u8, 168u8)
-    draw_departure_text(mut rgba, w, hdr_sx + 18i32, 46i32, hdr_text, 2i32, 139u8, 144u8, 156u8)
-
-    // 2. Hero 5x Departure Mono clock "09:42" (y=102, col_ink = 242, 239, 233)
+    draw_departure_text(mut rgba, w, hdr_sx + 18i32, 46i32, "KITCHEN", 2i32, 139u8, 144u8, 156u8)
     draw_departure_centered(mut rgba, w, 40i32, 280i32, 102i32, "09:42", 5i32, 242u8, 239u8, 233u8)
-
-    // 3. Weather row (y=176): warm amber 2x sun icon (245, 183, 79) + "24°C SUNNY" in col_ink
-    let wx_text = "24*C SUNNY"
     let wx_w = 10i32 * 7i32 * 2i32
     let wx_sx = (360i32 - (26i32 + wx_w)) / 2i32
     draw_sun_icon(mut rgba, w, wx_sx, 176i32, 2i32, 245u8, 183u8, 79u8)
-    draw_departure_text(mut rgba, w, wx_sx + 26i32, 176i32, wx_text, 2i32, 242u8, 239u8, 233u8)
-
-    // 4. Date row (y=214): "SAT 26 DEC" in col_muted (139, 144, 156)
+    draw_departure_text(mut rgba, w, wx_sx + 26i32, 176i32, "24*C SUNNY", 2i32, 242u8, 239u8, 233u8)
     draw_departure_centered(mut rgba, w, 44i32, 272i32, 214i32, "SAT 26 DEC", 2i32, 139u8, 144u8, 156u8)
-
-    // 5. Bottom VoCat CALL + MENU Braun chamfered buttons (y=266, h=40, bg 24/26/32, border 52/56/68)
     draw_panel_px(mut rgba, w, 72i32, 266i32, 102i32, 40i32, 24u8, 26u8, 32u8, 52u8, 56u8, 68u8, 2i32)
     draw_departure_centered(mut rgba, w, 76i32, 94i32, 275i32, "CALL", 2i32, 242u8, 239u8, 233u8)
-
     draw_panel_px(mut rgba, w, 186i32, 266i32, 102i32, 40i32, 24u8, 26u8, 32u8, 52u8, 56u8, 68u8, 2i32)
     draw_departure_centered(mut rgba, w, 190i32, 94i32, 275i32, "MENU", 2i32, 242u8, 239u8, 233u8)
-
     rgba
 }
 
-// ---- Pure-Blood Binary STL Writer (100% Zero Python!) -----------------------
-
-priv fn push_f32_le(mut out: std.bytes.Bytes, x: f32) {
-    let bits = x.to_bits()
-    out.push_byte((bits & 0xffu32).to_u8())
-    out.push_byte(((bits >> 8u32) & 0xffu32).to_u8())
-    out.push_byte(((bits >> 16u32) & 0xffu32).to_u8())
-    out.push_byte(((bits >> 24u32) & 0xffu32).to_u8())
+priv fn build_screen_disc(r: f32) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let segs: u64 = 72u64
+    m.vertex(v(0.0f32, 0.0f32, 0.0f32), v(0.0f32, 0.0f32, 1.0f32), 0.5f32, 0.5f32)
+    for i in 0u64..=segs {
+        let a = (i.to_f32() / segs.to_f32()) * 2.0f32 * PI_F
+        let c = std.f32.cos(a)
+        let s = std.f32.sin(a)
+        m.vertex(v(r * c, r * s, 0.0f32), v(0.0f32, 0.0f32, 1.0f32), 0.5f32 + 0.5f32 * c, 0.5f32 - 0.5f32 * s)
+    }
+    for i in 0u64..segs { m.triangle(0u64, i + 1u64, i + 2u64) }
+    m
 }
 
-priv fn push_u32_le(mut out: std.bytes.Bytes, x: u32) {
-    out.push_byte((x & 0xffu32).to_u8())
-    out.push_byte(((x >> 8u32) & 0xffu32).to_u8())
-    out.push_byte(((x >> 16u32) & 0xffu32).to_u8())
-    out.push_byte(((x >> 24u32) & 0xffu32).to_u8())
+// ---- Pure-Blood Binary STL Exporter (JLC3DP Z-up mm + DFM Check) ------------
+
+priv fn push_u32_le(mut buf: std.bytes.Bytes, x: u32) {
+    buf.push_byte((x & 0xffu32).to_u8())
+    buf.push_byte(((x >> 8u32) & 0xffu32).to_u8())
+    buf.push_byte(((x >> 16u32) & 0xffu32).to_u8())
+    buf.push_byte(((x >> 24u32) & 0xffu32).to_u8())
 }
 
-/// Converts a Bloodshot `Mesh3D` (1.0 = 100 mm, +Y up, +Z front) to binary STL in
-/// standard Z-up millimeters `(x*100, -z*100, y*100)` ready for JLC3DP, and checks
-/// non-empty watertight geometry and JLC3DP MJF/SLA build-volume bounds.
+priv fn push_f32_le(mut buf: std.bytes.Bytes, f: f32) {
+    push_u32_le(mut buf, f.to_bits())
+}
+
 priv fn write_mesh_stl(path: str, label: str, m: bloodshot.Mesh3D, scale_mm: f32) needs { std.sys.Fs, std.sys.Stdio } fails { bloodshot.Error } {
     let tris = m.indices.len() / 3u64
     if tris == 0u64 {
@@ -718,7 +454,7 @@ priv fn write_mesh_stl(path: str, label: str, m: bloodshot.Mesh3D, scale_mm: f32
     let min_x = 1.0e9f32; let min_y = 1.0e9f32; let min_z = 1.0e9f32
     let max_x = -1.0e9f32; let max_y = -1.0e9f32; let max_z = -1.0e9f32
     let buf = std.bytes.Bytes.with_capacity(84u64 + tris * 50u64)
-    let hdr = std.bytes.of_str("Lark Puck Rev H.1 - JLC3DP MJF/SLA Pure Bloodshot STL (mm)")
+    let hdr = std.bytes.of_str("Lark KALLSUP Rev K (2A White) - JLC3DP SLA/MJF/CNC Pure Bloodshot STL (mm)")
     for i in 0u64..80u64 {
         buf.push_byte(if i < hdr.len() { hdr[i] } else { 0u8 })
     }
@@ -727,7 +463,7 @@ priv fn write_mesh_stl(path: str, label: str, m: bloodshot.Mesh3D, scale_mm: f32
         let p0 = m.positions[m.indices[t * 3u64].to_u64()]
         let p1 = m.positions[m.indices[t * 3u64 + 1u64].to_u64()]
         let p2 = m.positions[m.indices[t * 3u64 + 2u64].to_u64()]
-        // Map Bloodshot (x, y_up, z_front) -> CAD/slicer Z-up mm (x*100, -z*100, y*100)
+        // Map Bloodshot (x, y_up, z_front) -> slicer Z-up mm (x*100, -z*100, y*100)
         let a = v(p0.x * scale_mm, -p0.z * scale_mm, p0.y * scale_mm)
         let b = v(p1.x * scale_mm, -p1.z * scale_mm, p1.y * scale_mm)
         let c = v(p2.x * scale_mm, -p2.z * scale_mm, p2.y * scale_mm)
@@ -747,7 +483,7 @@ priv fn write_mesh_stl(path: str, label: str, m: bloodshot.Mesh3D, scale_mm: f32
     let sy = (max_y - min_y + 0.05f32).to_i32()
     let sz = (max_z - min_z + 0.05f32).to_i32()
     if sx > 380i32 || sy > 284i32 || sz > 380i32 {
-        fail bloodshot.err(bloodshot.ErrorKind.Io, "DFM check failed: $label (${sx}x${sy}x${sz} mm) exceeds JLC3DP MJF PA12 build volume")
+        fail bloodshot.err(bloodshot.ErrorKind.Io, "DFM check failed: $label (${sx}x${sy}x${sz} mm) exceeds JLC3DP build volume")
     }
     try {
         std.sys.Fs.write_atomic(path, buf.view_of())?
@@ -757,7 +493,7 @@ priv fn write_mesh_stl(path: str, label: str, m: bloodshot.Mesh3D, scale_mm: f32
     let _ = try std.sys.Stdio.write_out("jlc3dp-dfm: $label  ${sx}x${sy}x${sz} mm  ${tris} tris  [PASS]\n")
 }
 
-// ---- Scene Rig, Transforms, Lighting & Camera -------------------------------
+// ---- Settings, Rig, Camera & Studio Exposure --------------------------------
 
 @derive(Copy)
 priv struct Settings {
@@ -778,16 +514,16 @@ priv fn controls(mut params: bloodshot.FilmParams) -> Settings fails { bloodshot
         help: "Extra camera azimuth offset in degrees"
     })?
     let halo_glow = params.float(bloodshot.FloatParam {
-        name: "halo_glow", domain: .Look, initial: 2.8, min: 0.0, max: 10.0,
-        help: "Warm 3000K frosted halo ring luminance"
+        name: "halo_glow", domain: .Look, initial: 2.2, min: 0.0, max: 6.0,
+        help: "Warm 3000K screen halo radiance"
     })?
     let cad_only = params.boolean(bloodshot.BoolParam {
-        name: "cad_only", domain: .Look, initial: false,
-        help: "Omit studio cyclorama and area-light cards for clean GLB export"
+        name: "cad_only", domain: .Geo, initial: false,
+        help: "Product-only export (hides cyclorama and studio cards for GLB export)"
     })?
     let smoke_shell = params.boolean(bloodshot.BoolParam {
-        name: "smoke_shell", domain: .Look, initial: true,
-        help: "Use dark smoked walnut translucent resin/polycarbonate shell (false = matte black MJF PA12)"
+        name: "smoke_shell", domain: .Look, initial: false,
+        help: "Use frosted smoked translucent shell instead of KALLSUP-matching matte white"
     })?
     Settings {
         explode: explode.to_f32(),
@@ -798,458 +534,350 @@ priv fn controls(mut params: bloodshot.FilmParams) -> Settings fails { bloodshot
     }
 }
 
-@derive(Copy)
 priv struct PuckRig {
     settings: Settings
-    unibody: bloodshot.MeshId
-    backplate: bloodshot.MeshId
+    // 5 JLC3DP printable parts
+    tophat: bloodshot.MeshId
+    collar: bloodshot.MeshId
     diffuser: bloodshot.MeshId
-    knob: bloodshot.MeshId
+    crown: bloodshot.MeshId
     mute_cap: bloodshot.MeshId
-    clamp_bar: bloodshot.MeshId
-    lcd_strap: bloodshot.MeshId
-    lcd_disc: bloodshot.MeshId
-    lcd_pcb: bloodshot.MeshId
-    led_ring: bloodshot.MeshId
-    dayton_cone: bloodshot.MeshId
-    dayton_basket: bloodshot.MeshId
-    respeaker_pcb: bloodshot.MeshId
-    xmos_chip: bloodshot.MeshId
-    esp_pcb: bloodshot.MeshId
-    esp_shield: bloodshot.MeshId
-    fpc_ant: bloodshot.MeshId
-    foot: bloodshot.MeshId
+    // Reference IKEA KALLSUP & off-the-shelf internal modules
+    kallsup_cube: bloodshot.MeshId
+    kallsup_grille_panel: bloodshot.MeshId
+    kallsup_foot: bloodshot.MeshId
+    kallsup_btn: bloodshot.MeshId
+    kallsup_led: bloodshot.MeshId
+    screen_disc: bloodshot.MeshId
+    screen_map: bloodshot.Map3D
+    pcb_disc: bloodshot.MeshId
+    enc_pcb: bloodshot.MeshId
+    lipo_pouch: bloodshot.MeshId
+    usb_plug: bloodshot.MeshId
+    wire_bundle: bloodshot.MeshId
+    mic_port: bloodshot.MeshId
     screw: bloodshot.MeshId
-    knob_dot: bloodshot.MeshId
+    // Studio
     sweep: bloodshot.MeshId
     card: bloodshot.MeshId
-    screen_map: bloodshot.Map3D
-}
-
-priv fn front_transform(cx: f32, normal_offset: f32) -> bloodshot.Transform3D {
-    let cy = 0.43f32
-    let cz = OUTER_D * 0.5f32 - cy * TAN_TILT
-    let pos = v(cx, cy + normal_offset * SIN_TILT, cz + normal_offset * COS_TILT)
-    // Local +Z aligned with N_front = (0, sin 18°, cos 18°), local +Y aligned with V_front = (0, cos 18°, -sin 18°)
-    bloodshot.Transform3D {
-        x: v(1.0f32, 0.0f32, 0.0f32),
-        y: v(0.0f32, COS_TILT, -SIN_TILT),
-        z: v(0.0f32, SIN_TILT, COS_TILT),
-        origin: pos,
-    }
-}
-
-priv fn front_lathe_transform(cx: f32, normal_offset: f32) -> bloodshot.Transform3D {
-    // Maps a Y-axis lathed/ring mesh so its +Y axis points along N_front (+Z_front)
-    let cy = 0.43f32
-    let cz = OUTER_D * 0.5f32 - cy * TAN_TILT
-    let pos = v(cx, cy + normal_offset * SIN_TILT, cz + normal_offset * COS_TILT)
-    bloodshot.Transform3D {
-        x: v(1.0f32, 0.0f32, 0.0f32),
-        y: v(0.0f32, SIN_TILT, COS_TILT),
-        z: v(0.0f32, -COS_TILT, SIN_TILT),
-        origin: pos,
-    }
+    // Materials
+    mat_kallsup_white: bloodshot.Material3D
+    mat_kallsup_grille: bloodshot.Material3D
+    mat_smoked_frost: bloodshot.Material3D
+    mat_alum: bloodshot.Material3D
+    mat_pcb: bloodshot.Material3D
+    mat_lipo: bloodshot.Material3D
 }
 
 priv fn explode_factor_at(r: PuckRig, t_ns: u64) -> f32 {
-    if r.settings.explode >= 0.0f32 { return clamp01(r.settings.explode) }
-    // f0 (0ms) = assembled hero; f30 (500ms) = full exploded assembly; f60..f119 (1000..2000ms) = assembled turntable
-    if t_ns >= bloodshot.ms(350u64) && t_ns < bloodshot.ms(850u64) {
-        1.0f32
-    } else {
-        0.0f32
-    }
+    if r.settings.explode >= 0.0f32 { return fclamp(r.settings.explode, 0.0f32, 1.0f32) }
+    // f0..f14 = Hero (0.0); f30..f55 = Exploded (1.0); f60..f119 = Turntable (0.0)
+    let ms = t_ns / 1000000u64
+    if ms >= 400u64 && ms < 950u64 { 1.0f32 } else { 0.0f32 }
 }
 
 priv fn camera_at(r: PuckRig, t_ns: u64) -> bloodshot.Camera3D {
+    let ms = t_ns / 1000000u64
     let ex = explode_factor_at(r, t_ns)
-    let turn_deg = if t_ns >= bloodshot.ms(1000u64) {
-        let frac = bloodshot.secs(t_ns - bloodshot.ms(1000u64)) / 1.0f32
-        frac * 360.0f32
-    } else {
-        0.0f32
-    }
-    let az_deg = (if ex > 0.5f32 { -44.0f32 } else { -21.0f32 }) + r.settings.orbit_deg + turn_deg
-    let az = az_deg * (PI_F / 180.0f32)
-    let dist = if ex > 0.5f32 { 9.20f32 } else { 4.65f32 }
-    let elev_y = if ex > 0.5f32 { 3.25f32 } else { 1.38f32 }
-    let aim = if ex > 0.5f32 { v(0.08f32, 0.72f32, -0.38f32) } else { v(-0.01f32, 0.44f32, 0.04f32) }
-    let eye = v(aim.x + dist * std.f32.sin(az), elev_y, aim.z + dist * std.f32.cos(az))
-    let focus = aim.sub(eye).length()
-    // 85 mm medium-telephoto industrial product lens (clean orthographic-like proportions, gentle DoF)
-    bloodshot.Camera3D.photograph(eye, aim, focus, 0.24f32, 0.85f32, 11.0f32)
+    let base_az = if ex > 0.5f32 { deg(-32.0f32) } else { deg(24.0f32) }
+    let turn_az = if ms >= 1000u64 {
+        let u = ((ms - 1000u64).to_f32() / 1000.0f32)
+        u * 2.0f32 * PI_F
+    } else { 0.0f32 }
+    let az = base_az + turn_az + deg(r.settings.orbit_deg)
+    let dist = if ex > 0.5f32 { 3.55f32 } else { 2.72f32 }
+    let elev_y = if ex > 0.5f32 { 1.56f32 } else { 1.32f32 }
+    let aim = if ex > 0.5f32 { v(0.0f32, 0.88f32, -0.06f32) } else { v(0.0f32, 0.67f32, 0.02f32) }
+    let eye = v(std.f32.sin(az) * dist, elev_y, std.f32.cos(az) * dist)
+    bloodshot.Camera3D.photograph(eye, aim, vlen(aim.sub(eye)), 0.24f32, 0.65f32, 8.5f32)
 }
 
 priv fn expose(r: PuckRig, mut s: bloodshot.Scene3D, open: bloodshot.Camera3D, close: bloodshot.Camera3D, ex: f32) {
     s.begin_shutter(open, close, bloodshot.Trace3D {
-        spp: 32u32, bounces: 5u32, sample_key: .Some(317u64),
-        denoise_passes: 3u32, coverage_filter: 0.62f32,
-        environment: v(0.14f32, 0.15f32, 0.165f32), exposure: 1.08f32,
+        spp: 32u32,
+        bounces: 8u32,
+        sample_key: .Some(709u64),
+        denoise_passes: 3u32,
+        coverage_filter: 0.60f32,
+        split_glass: true,
+        environment: v(0.056f32, 0.058f32, 0.064f32),
+        exposure: 1.10f32,
     })
 
-    // ---- OpenPBR Industrial Materials ---------------------------------------
-    // Dark smoked walnut translucent frosted plastic (JLC3DP SLA 8001 dyed walnut-amber
-    // satin / CNC frosted smoked-walnut polycarbonate) vs Matte-black MJF PA12 (--set smoke_shell=false)
-    let pa12_black = if r.settings.smoke_shell {
-        bloodshot.Material3D {
-            albedo: srgb(0.24f32, 0.145f32, 0.072f32),
-            roughness: 0.22f32,
-            ior: 1.54f32,
-            thin_thickness: 0.032f32,
-            transmission: 0.62f32,
-            sigma_a: v(20.0f32, 35.0f32, 72.0f32),
-            clearcoat: 0.50f32,
-            coat_roughness: 0.13f32,
-            coat_ior: 1.54f32,
-        }
-    } else {
-        bloodshot.Material3D {
-            albedo: srgb(0.105f32, 0.110f32, 0.120f32),
-            roughness: 0.48f32,
-            diffuse_roughness: 0.65f32,
-            base_ior: 1.52f32,
-            specular_weight: 0.72f32,
-            grain: .Standard,
-            texture_strength: 0.16f32,
-            texture_scale: 42.0f32,
-        }
+    if !r.settings.cad_only {
+        // Warm matte architectural limestone tabletop sweep
+        s.instance(r.sweep, bloodshot.Transform3D {}, bloodshot.Material3D {
+            albedo: srgb(0.80f32, 0.78f32, 0.75f32),
+            roughness: 0.85f32,
+            diffuse_roughness: 0.72f32,
+        })
     }
-    let pa12_rear = if r.settings.smoke_shell {
-        bloodshot.Material3D {
-            albedo: srgb(0.27f32, 0.165f32, 0.085f32),
-            roughness: 0.24f32,
-            ior: 1.54f32,
-            thin_thickness: 0.032f32,
-            transmission: 0.58f32,
-            sigma_a: v(18.0f32, 32.0f32, 65.0f32),
-            clearcoat: 0.44f32,
-            coat_roughness: 0.15f32,
-            coat_ior: 1.54f32,
-        }
-    } else {
-        bloodshot.Material3D {
-            albedo: srgb(0.135f32, 0.142f32, 0.155f32),
-            roughness: 0.44f32,
-            diffuse_roughness: 0.55f32,
-            base_ior: 1.52f32,
-            specular_weight: 0.78f32,
-        }
-    }
-    let pa12_clamp = bloodshot.Material3D {
-        albedo: srgb(0.18f32, 0.19f32, 0.21f32),
-        roughness: 0.46f32,
-    }
-    // Frosted SLA 8001 warm-white 3000K diffuser ring
-    let halo_mat = bloodshot.Material3D {
-        albedo: srgb(0.98f32, 0.90f32, 0.74f32),
-        roughness: 0.28f32,
-        clearcoat: 0.25f32,
-        coat_roughness: 0.18f32,
-        emission: v(1.0f32, 0.64f32, 0.26f32).mul(r.settings.halo_glow),
-    }
-    // CNC / satin anodized silver aluminum knurled volume dial
-    let knob_alum = bloodshot.Material3D {
-        albedo: srgb(0.84f32, 0.85f32, 0.87f32),
-        metallic: 0.96f32,
-        roughness: 0.24f32,
-        anisotropy: 0.35f32,
-    }
-    // Braun Signal-Orange (#E84E14) matte satin mute slider cap
-    let braun_orange = bloodshot.Material3D {
-        albedo: srgb(0.91f32, 0.31f32, 0.08f32),
-        roughness: 0.34f32,
-        clearcoat: 0.22f32,
-        coat_roughness: 0.20f32,
-    }
-    // Glossy circular IPS display with emissive VoCat lark_ui Home screen
+
     let screen_mat = bloodshot.Material3D {
-        albedo: v(0.025f32, 0.025f32, 0.030f32),
-        roughness: 0.05f32,
-        clearcoat: 1.0f32,
-        coat_roughness: 0.025f32,
-        coat_ior: 1.52f32,
-        emission: v(1.85f32, 1.85f32, 1.85f32),
+        albedo: v(0.015f32, 0.016f32, 0.019f32),
+        roughness: 0.10f32,
+        clearcoat: 0.90f32,
+        coat_roughness: 0.08f32,
+        base_ior: 1.50f32,
+        emission: v(1.38f32, 1.38f32, 1.42f32),
         emissive_map: r.screen_map,
     }
-    // Dayton ND65-4 brushed gunmetal aluminum cone & matte black basket
-    let driver_cone = bloodshot.Material3D {
-        albedo: srgb(0.32f32, 0.34f32, 0.37f32),
-        metallic: 0.90f32,
-        roughness: 0.28f32,
-        anisotropy: 0.45f32,
-    }
-    let driver_basket = bloodshot.Material3D {
-        albedo: srgb(0.08f32, 0.085f32, 0.095f32),
-        metallic: 0.35f32,
-        roughness: 0.42f32,
-    }
-    // Off-the-shelf electronics PCBs (ReSpeaker green, ESP32-C5 deep blue, RF shield, gold-kapton FPC)
-    let pcb_green = bloodshot.Material3D {
-        albedo: srgb(0.09f32, 0.36f32, 0.20f32),
+    let orange = bloodshot.Material3D {
+        albedo: srgb(0.92f32, 0.30f32, 0.08f32),
         roughness: 0.32f32,
-        clearcoat: 0.45f32,
-        coat_roughness: 0.14f32,
+        clearcoat: 0.28f32,
+        coat_roughness: 0.20f32,
     }
-    let pcb_blue = bloodshot.Material3D {
-        albedo: srgb(0.08f32, 0.18f32, 0.42f32),
-        roughness: 0.32f32,
-        clearcoat: 0.45f32,
-        coat_roughness: 0.14f32,
+    let charcoal = bloodshot.Material3D {
+        albedo: srgb(0.11f32, 0.115f32, 0.125f32),
+        roughness: 0.44f32,
+        base_ior: 1.48f32,
     }
-    let ic_black = bloodshot.Material3D {
-        albedo: srgb(0.07f32, 0.07f32, 0.08f32),
-        roughness: 0.36f32,
+    let halo = bloodshot.Material3D {
+        albedo: v(0.0f32, 0.0f32, 0.0f32),
+        base_ior: 1.0f32,
+        emission: v(r.settings.halo_glow, r.settings.halo_glow * 0.66f32, r.settings.halo_glow * 0.31f32),
     }
-    let rf_nickel = bloodshot.Material3D {
-        albedo: srgb(0.76f32, 0.78f32, 0.80f32),
-        metallic: 0.94f32,
-        roughness: 0.26f32,
+    let hat_mat = if r.settings.smoke_shell { r.mat_smoked_frost } else { r.mat_kallsup_white }
+
+    // ---- 1. Uncut IKEA KALLSUP Base (70 x 70 x 70 mm Matte White Cube) ------
+    for fx in [-0.245f32, 0.245f32] {
+        for fz in [-0.245f32, 0.245f32] {
+            s.instance(r.kallsup_foot, bloodshot.Transform3D.at(v(fx, 0.0f32, fz)), r.mat_kallsup_white)
+        }
     }
-    let kapton_gold = bloodshot.Material3D {
-        albedo: srgb(0.82f32, 0.56f32, 0.14f32),
-        metallic: 0.65f32,
-        roughness: 0.30f32,
-        clearcoat: 0.40f32,
-        coat_roughness: 0.12f32,
-    }
-    let rubber_foot = bloodshot.Material3D {
-        albedo: srgb(0.05f32, 0.055f32, 0.06f32),
-        roughness: 0.82f32,
-    }
-    // Light studio warm-gray architectural seamless cyclorama (Braun product photography aesthetic)
-    let studio_sweep = bloodshot.Material3D {
-        albedo: srgb(0.84f32, 0.835f32, 0.82f32),
-        roughness: 0.76f32,
-        diffuse_roughness: 0.40f32,
-    }
-
-    // ---- Studio Cyclorama Floor ---------------------------------------------
-    if !r.settings.cad_only {
-        s.instance(r.sweep, bloodshot.Transform3D.at(v(0.0f32, -0.004f32, 0.0f32)), studio_sweep)
-    }
-
-    // Lift exploded assembly slightly above the cyclorama floor so the 4 dropped feet rest cleanly on the sweep
-    let lift_y = ex * 0.24f32
-
-    // ---- 1. Unibody Monolith (central anchor) -------------------------------
-    s.instance(r.unibody, bloodshot.Transform3D.at(v(0.0f32, lift_y, 0.0f32)), pa12_black)
-
-    // ---- 2. Front-Left Stack: Frosted Halo Diffuser + Waveshare 1.28" LCD + SK6812 Ring
-    let halo_xf = front_lathe_transform(-CIRCLE_X, -0.018f32 + ex * 0.62f32)
-    halo_xf.origin.y = halo_xf.origin.y + lift_y
-    s.instance(r.diffuser, halo_xf, halo_mat)
-
-    let lcd_xf = front_transform(-CIRCLE_X, -0.014f32 + ex * 0.94f32)
-    lcd_xf.origin.y = lcd_xf.origin.y + lift_y
-    s.instance(r.lcd_disc, lcd_xf, screen_mat)
-    // Round LCD PCB is lathed around local Y, so use front_lathe_transform to seat flat behind lcd_disc!
-    let lcd_pcb_xf = front_lathe_transform(-CIRCLE_X, -0.028f32 + ex * 0.94f32)
-    lcd_pcb_xf.origin.y = lcd_pcb_xf.origin.y + lift_y
-    s.instance(r.lcd_pcb, lcd_pcb_xf, pcb_blue)
-
-    let led_xf = front_lathe_transform(-CIRCLE_X, -0.058f32 + ex * 0.34f32)
-    led_xf.origin.y = led_xf.origin.y + lift_y
-    s.instance(r.led_ring, led_xf, halo_mat)
-    // Rear-loaded LCD retaining strap behind the left display cavity
-    let strap_xf = front_transform(-CIRCLE_X, -0.105f32 - ex * 0.72f32)
-    strap_xf.origin.y = strap_xf.origin.y + lift_y
-    s.instance(r.lcd_strap, strap_xf, pa12_clamp)
-
-    // ---- 3. Right Acoustic Chamber: Rear-Loaded Dayton Audio ND65-4 Driver --
-    // Assembled: basket flange sits cleanly at wn = -0.038 behind the 3.2 mm integral hex grille!
-    // Exploded: pulls rearward BETWEEN the unibody and the rear service plate (true rear-load order).
-    let spk_off = -0.136f32 - ex * 1.12f32
-    let spk_xf = front_lathe_transform(CIRCLE_X, spk_off)
-    spk_xf.origin.y = spk_xf.origin.y + lift_y
-    s.instance(r.dayton_cone, spk_xf, driver_cone)
-    s.instance(r.dayton_basket, spk_xf, driver_basket)
-
-    // ---- 4. Top-Right: Knurled Anodized Aluminum Volume Knob ----------------
-    let knob_y = OUTER_H + 0.005f32 + lift_y + ex * 0.44f32
-    let knob_xf = bloodshot.Transform3D.at(v(CIRCLE_X, knob_y, -0.18f32))
-    s.instance(r.knob, knob_xf, knob_alum)
-    // Braun Signal-Orange rotary position index dot seated inside top-front pocket of dial
-    let dot_xf = bloodshot.Transform3D.at(v(CIRCLE_X, knob_y + 0.098f32, -0.18f32 + 0.060f32))
-    s.instance(r.knob_dot, dot_xf, braun_orange)
-
-    // ---- 5. Left Wall: Braun Signal-Orange Mute Slider Cap ------------------
-    let mute_xf = bloodshot.Transform3D.at(v(-OUTER_W * 0.5f32 + WALL - ex * 0.46f32, MUTE_Y + lift_y, MUTE_Z))
-    s.instance(r.mute_cap, mute_xf, braun_orange)
-
-    // ---- 6. Internal Off-the-Shelf Modules (visible through smoked shell & in exploded view)
-    let rs_y = if ex > 0.05f32 { OUTER_H + lift_y + ex * 0.60f32 } else { OUTER_H - 0.072f32 }
-    s.instance(r.respeaker_pcb, bloodshot.Transform3D.at(v(-0.39f32, rs_y, -0.13f32)), pcb_green)
-    s.instance(r.xmos_chip, bloodshot.Transform3D.at(v(-0.39f32, rs_y + 0.016f32, -0.13f32)), ic_black)
-    let clamp_y = if ex > 0.05f32 { OUTER_H + lift_y + ex * 0.30f32 } else { OUTER_H - 0.105f32 }
-    s.instance(r.clamp_bar, bloodshot.Transform3D.at(v(-0.39f32, clamp_y, -0.345f32)), pa12_clamp)
-
-    // Waveshare ESP32-C5-WIFI6-KIT seated in floor cradle (and slid rearward in exploded view)
-    let c5_z = -0.143f32 - ex * 1.02f32
-    s.instance(r.esp_pcb, bloodshot.Transform3D.at(v(-0.39f32, 0.068f32 + lift_y + ex * 0.09f32, c5_z)), pcb_blue)
-    s.instance(r.esp_shield, bloodshot.Transform3D.at(v(-0.48f32, 0.093f32 + lift_y + ex * 0.09f32, c5_z)), rf_nickel)
-
-    // ---- 7. Rear Service Plate + 2.4/5 GHz Adhesive FPC Antenna + 4x M3 Screws
-    let rear_z = -OUTER_D * 0.5f32 + 0.016f32 - ex * 1.78f32
-    s.instance(r.backplate, bloodshot.Transform3D.at(v(0.0f32, 0.43f32 + lift_y, rear_z)), pa12_rear)
-    // Adhesive golden FPC antenna flat on upper-left inner rear plate (peels slightly forward in exploded view)
-    let fpc_z = rear_z + 0.024f32 + ex * 0.22f32
-    s.instance(r.fpc_ant, bloodshot.Transform3D.at(v(-0.40f32, 0.62f32 + lift_y, fpc_z)), kapton_gold)
+    s.instance(r.kallsup_cube, bloodshot.Transform3D.at(v(0.0f32, 0.372f32, 0.0f32)), r.mat_kallsup_white)
+    s.instance(
+        r.kallsup_grille_panel,
+        bloodshot.Transform3D.at(v(0.0f32, 0.372f32, 0.3504f32)).scaled(0.620f32, 0.620f32, 1.0f32),
+        r.mat_kallsup_grille,
+    )
     if ex > 0.05f32 {
-        for bx in [-0.755f32, 0.755f32] {
-            for by in [0.13f32, OUTER_H - 0.13f32] {
-                let s_xf = bloodshot.Transform3D.at(v(bx, by + lift_y, rear_z - 0.26f32)).pitch(PI_F * 0.5f32)
-                s.instance(r.screw, s_xf, rf_nickel)
+        // Expose IKEA's stock top buttons + LED + rear 2500 mAh protected LiPo & USB-C jumper
+        s.instance(r.kallsup_btn, bloodshot.Transform3D.at(v(-0.145f32, 0.728f32, 0.020f32)), r.mat_kallsup_white)
+        s.instance(r.kallsup_btn, bloodshot.Transform3D.at(v(0.145f32, 0.728f32, 0.020f32)), r.mat_kallsup_white)
+        s.instance(r.kallsup_led, bloodshot.Transform3D.at(v(0.0f32, 0.724f32, 0.020f32)), charcoal)
+        // Protected 2500 mAh 104050 LiPo pouch sliding out of KALLSUP's rear bay
+        s.instance(r.lipo_pouch, bloodshot.Transform3D.at(v(0.0f32, 0.36f32, -0.36f32 - ex * 0.44f32)), r.mat_lipo)
+        // Rear 90° USB-C panel jumper exiting KALLSUP's existing USB-C cutout
+        s.instance(r.usb_plug, bloodshot.Transform3D.at(v(0.0f32, 0.14f32, -0.39f32 - ex * 0.20f32)), charcoal)
+        // 6-wire pass-through harness (speaker + LiPo + USB-C) dropping cleanly through right top port
+        s.instance(r.wire_bundle, bloodshot.Transform3D.at(v(0.145f32, 0.725f32 + ex * 0.24f32, 0.020f32)), charcoal)
+    }
+
+    // ---- 2. Matte-Black PA12 Shadow-Gap Collar + Snap Skirt -----------------
+    let collar_y = ex * 0.25f32
+    s.instance(r.collar, bloodshot.Transform3D.at(v(0.0f32, collar_y, 0.0f32)), charcoal)
+    if ex > 0.05f32 {
+        for bx in [-0.265f32, 0.265f32] {
+            for bz in [-0.265f32, 0.265f32] {
+                s.instance(r.screw, bloodshot.Transform3D.at(v(bx, 0.65f32 + collar_y - ex * 0.05f32, bz)), r.mat_alum)
             }
         }
     }
 
-    // ---- 8. Four Bottom Silicone Feet ---------------------------------------
-    for fx in [-0.70f32, 0.70f32] {
-        for fz in [-0.34f32, 0.34f32] {
-            s.instance(r.foot, bloodshot.Transform3D.at(v(fx, 0.008f32 + lift_y - ex * 0.23f32, fz)), rubber_foot)
-        }
+    // ---- 3. Matte-White Top-Hat Wedge Shell (Matching IKEA KALLSUP White) ---
+    let hat_y = ex * 0.56f32
+    let hat_xf = bloodshot.Transform3D.at(v(0.0f32, hat_y, 0.0f32))
+    s.instance(r.tophat, hat_xf, hat_mat)
+
+    // Tilted 22° front display frame (normal points forward +Z and up +Y)
+    let face = hat_xf.compose(bloodshot.Transform3D.at(v(0.0f32, FACE_CY, FACE_CZ)).pitch(deg(-TILT_DEG)))
+
+    // ---- 4. Waveshare ESP32-S3-Touch-LCD-1.85C V2 + Warm 3000K Halo Ring ----
+    let disp_z = ex * 0.30f32
+    let halo_z = ex * 0.13f32
+    s.instance(r.diffuser, face.compose(bloodshot.Transform3D.at(v(0.0f32, 0.0f32, -0.020f32 + halo_z)).pitch(deg(90.0f32))), halo)
+    s.instance(r.screen_disc, face.compose(bloodshot.Transform3D.at(v(0.0f32, 0.0f32, -0.004f32 + disp_z))), screen_mat)
+    if ex > 0.05f32 || r.settings.smoke_shell {
+        s.instance(r.pcb_disc, face.compose(bloodshot.Transform3D.at(v(0.0f32, 0.0f32, -0.022f32 + disp_z)).pitch(deg(90.0f32))), r.mat_pcb)
+    }
+    // Dual front-bezel mic ports above display
+    s.instance(r.mic_port, face.compose(bloodshot.Transform3D.at(v(-0.085f32, 0.270f32, -0.002f32)).pitch(deg(90.0f32))), charcoal)
+    s.instance(r.mic_port, face.compose(bloodshot.Transform3D.at(v(0.085f32, 0.270f32, -0.002f32)).pitch(deg(90.0f32))), charcoal)
+
+    // ---- 5. Right Flank: CNC Aluminum Knurled Crown + I2C Rotary Breakout ---
+    let crown_xf = hat_xf.compose(at_roll(v(0.282f32 + ex * 0.34f32, 1.045f32, -0.055f32), deg(-90.0f32)))
+    s.instance(r.crown, crown_xf, r.mat_alum)
+    if ex > 0.05f32 {
+        s.instance(r.enc_pcb, hat_xf.compose(bloodshot.Transform3D.at(v(0.24f32 + ex * 0.16f32, 1.045f32, -0.055f32))), r.mat_pcb)
     }
 
-    // ---- Studio Three-Point Softbox Lighting Rig ----------------------------
+    // ---- 6. Left Flank: Signal Orange Physical Mute Slider Cap --------------
+    s.instance(r.mute_cap, hat_xf.compose(bloodshot.Transform3D.at(v(-0.342f32 - ex * 0.28f32, 1.025f32, -0.040f32))), orange)
+
+    // ---- 7. Studio Three-Point Aimed-Silk Lighting Rig ----------------------
     if !r.settings.cad_only {
-        let up = v(0.0f32, 1.0f32, 0.0f32)
-        let tgt = v(0.0f32, 0.43f32, 0.0f32)
-        // Broad warm-daylight overhead/left key softbox carving out the 18° bevel & knurling
-        s.area_light(r.card, v(-3.6f32, 4.4f32, 3.2f32), tgt, up, 4.2f32, 3.6f32, v(135.0f32, 131.0f32, 124.0f32))
-        // Cool right architectural fill catching the hex speaker grille & aluminum dial edge
-        s.area_light(r.card, v(4.2f32, 2.8f32, 2.6f32), tgt, up, 3.4f32, 3.0f32, v(58.0f32, 64.0f32, 74.0f32))
-        // Crisp top-rear rim strip separating the matte-black PA12 silhouette from the seamless sweep
-        s.area_light(r.card, v(0.4f32, 3.6f32, -4.4f32), tgt, up, 5.2f32, 1.8f32, v(92.0f32, 95.0f32, 102.0f32))
+        let tgt = v(0.0f32, 0.72f32 + ex * 0.18f32, 0.0f32)
+        // Broad warm architectural key sculpting the matte white shell & 1.8 mm black shadow-gap
+        s.aimed_silk(r.card, bloodshot.AimedSilk {
+            position: v(-3.2f32, 4.2f32, 2.8f32),
+            target: tgt,
+            width: 4.2f32,
+            height: 3.4f32,
+            flux: v(162.0f32, 155.0f32, 146.0f32),
+        })
+        // Cool right fill catching the CNC aluminum knurled crown flutes
+        s.aimed_silk(r.card, bloodshot.AimedSilk {
+            position: v(3.8f32, 2.7f32, 2.4f32),
+            target: tgt,
+            width: 3.6f32,
+            height: 2.8f32,
+            flux: v(74.0f32, 82.0f32, 96.0f32),
+        })
+        // Crisp rear-top rim separating the white matte geometry cleanly from the limestone sweep
+        s.aimed_silk(r.card, bloodshot.AimedSilk {
+            position: v(0.4f32, 3.6f32, -3.8f32),
+            target: tgt,
+            width: 5.0f32,
+            height: 1.8f32,
+            flux: v(116.0f32, 118.0f32, 126.0f32),
+        })
     }
 }
 
 impl bloodshot.Painter for PuckRig {
     fn draw(r: PuckRig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
-        view.stack("lark puck studio", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+        view.stack("lark kallsup studio", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
             let open = camera_at(r, sample.t_ns)
             let close = camera_at(r, sample.t_ns + bloodshot.ms(1u64))
             let ex = explode_factor_at(r, sample.t_ns)
             expose(r, mut stage.scene3d, open, close, ex)
             stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
-                log_contrast: 1.04f32,
-                bloom_threshold: 1.35f32,
-                bloom_intensity: 0.055f32,
-                bloom_radius_px: 20.0f32,
-                vignette: 0.12f32,
+                log_contrast: 1.03f32,
+                bloom_threshold: 1.40f32,
+                bloom_intensity: 0.045f32,
+                bloom_radius_px: 16.0f32,
+                vignette: 0.09f32,
             })
         }
     }
 }
 
 priv fn film(settings: Settings) -> bloodshot.Scene<PuckRig> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bloodshot.Error } {
-    // 1. Build exact watertight JLC3DP SDF meshes in parallel on CPU using sparse 8^3 bricks!
-    // Render mode uses 1.0 mm voxels + analytic SDF normals (fast dielectric raytracing); CAD export keeps GLB <2 MiB.
-    let unibody_nx = if settings.cad_only { 136u32 } else { 184u32 }
-    let unibody_ny = if settings.cad_only { 68u32 } else { 92u32 }
-    let unibody_nz = if settings.cad_only { 78u32 } else { 104u32 }
-    let unibody_res = bloodshot.sdf_mesh_field_par(UnibodyField {}, bloodshot.SdfGrid {
-        min: v(-0.92f32, -0.04f32, -0.53f32),
-        max: v(0.92f32, 0.90f32, 0.53f32),
-        nx: unibody_nx, ny: unibody_ny, nz: unibody_nz,
+    // 1. Build exact watertight JLC3DP meshes in parallel on CPU
+    let hat_n = if settings.cad_only { 112u32 } else { 104u32 }
+    let hat_ny = if settings.cad_only { 92u32 } else { 84u32 }
+    let hat_res = bloodshot.sdf_mesh_field_par(TopHatShellField {}, bloodshot.SdfGrid {
+        min: v(-0.40f32, 0.71f32, -0.40f32),
+        max: v(0.40f32, 1.34f32, 0.40f32),
+        nx: hat_n, ny: hat_ny, nz: hat_n,
         lipschitz: 1.6f32,
     }, 0u32)?
-    let unibody_m = move unibody_res.mesh
-    bloodshot.sdf_recompute_normals(mut unibody_m, UnibodyField {}, 0.0012f32)
+    let tophat_m = move hat_res.mesh
+    bloodshot.sdf_recompute_normals(mut tophat_m, TopHatShellField {}, 0.0009f32)
 
-    let bp_nx = if settings.cad_only { 104u32 } else { 160u32 }
-    let bp_ny = if settings.cad_only { 52u32 } else { 80u32 }
-    let bp_nz = if settings.cad_only { 18u32 } else { 28u32 }
-    let backplate_res = bloodshot.sdf_mesh_field_par(BackplateField {}, bloodshot.SdfGrid {
-        min: v(-0.88f32, -0.43f32, -0.03f32),
-        max: v(0.88f32, 0.43f32, 0.05f32),
-        nx: bp_nx, ny: bp_ny, nz: bp_nz,
+    let col_res = bloodshot.sdf_mesh_field_par(ShadowCollarField {}, bloodshot.SdfGrid {
+        min: v(-0.38f32, 0.67f32, -0.38f32),
+        max: v(0.38f32, 0.76f32, 0.38f32),
+        nx: 72u32, ny: 18u32, nz: 72u32,
         lipschitz: 1.5f32,
     }, 0u32)?
-    let backplate_m = move backplate_res.mesh
-    bloodshot.sdf_recompute_normals(mut backplate_m, BackplateField {}, 0.0010f32)
-
-    let kn_n = if settings.cad_only { 56u32 } else { 72u32 }
-    let kn_y = if settings.cad_only { 36u32 } else { 44u32 }
-    let knob_res = bloodshot.sdf_mesh_field_par(KnobField {}, bloodshot.SdfGrid {
-        min: v(-0.13f32, -0.02f32, -0.13f32),
-        max: v(0.13f32, 0.12f32, 0.13f32),
-        nx: kn_n, ny: kn_y, nz: kn_n,
-        lipschitz: 1.6f32,
-    }, 0u32)?
-    let knob_m = move knob_res.mesh
-    bloodshot.sdf_recompute_normals(mut knob_m, KnobField {}, 0.0008f32)
+    let collar_m = move col_res.mesh
+    bloodshot.sdf_recompute_normals(mut collar_m, ShadowCollarField {}, 0.0008f32)
 
     let mute_res = bloodshot.sdf_mesh_field_par(MuteCapField {}, bloodshot.SdfGrid {
-        min: v(-0.07f32, -0.08f32, -0.04f32),
-        max: v(0.04f32, 0.08f32, 0.04f32),
-        nx: 48u32, ny: 64u32, nz: 36u32,
+        min: v(-0.03f32, -0.06f32, -0.03f32),
+        max: v(0.03f32, 0.06f32, 0.03f32),
+        nx: 24u32, ny: 40u32, nz: 24u32,
         lipschitz: 1.5f32,
     }, 0u32)?
     let mute_m = move mute_res.mesh
-    bloodshot.sdf_recompute_normals(mut mute_m, MuteCapField {}, 0.0008f32)
-
-    let clamp_res = bloodshot.sdf_mesh_field_par(ClampBarField {}, bloodshot.SdfGrid {
-        min: v(-0.24f32, -0.045f32, -0.08f32),
-        max: v(0.24f32, 0.03f32, 0.08f32),
-        nx: 80u32, ny: 24u32, nz: 36u32,
-        lipschitz: 1.5f32,
-    }, 0u32)?
-    let clamp_m = move clamp_res.mesh
-    bloodshot.sdf_recompute_normals(mut clamp_m, ClampBarField {}, 0.0008f32)
-
-    let strap_res = bloodshot.sdf_mesh_field_par(LcdStrapField {}, bloodshot.SdfGrid {
-        min: v(-0.36f32, -0.085f32, -0.045f32),
-        max: v(0.36f32, 0.085f32, 0.05f32),
-        nx: 96u32, ny: 36u32, nz: 28u32,
-        lipschitz: 1.5f32,
-    }, 0u32)?
-    let strap_m = move strap_res.mesh
-    bloodshot.sdf_recompute_normals(mut strap_m, LcdStrapField {}, 0.0008f32)
+    bloodshot.sdf_recompute_normals(mut mute_m, MuteCapField {}, 0.0006f32)
 
     let diffuser_m = build_halo_diffuser()
+    let crown_m = build_knurled_crown_dial()
 
-    // Optional pure-Blood binary STL export + JLC3DP DFM summary for all 7 enclosure parts!
+    // 2. Pure-Blood binary STL export + JLC3DP DFM summary for all 5 printable parts
     if std.sys.Env.var("LARK_PUCK_EXPORT_STLS") is .Some(stl_dir) && !stl_dir.trim().is_empty() {
         let dir = stl_dir.trim()
-        write_mesh_stl(std.path.join(dir, "01_unibody_monolith.stl"), "01_unibody_monolith", unibody_m, 100.0f32)?
-        write_mesh_stl(std.path.join(dir, "02_rear_service_plate.stl"), "02_rear_service_plate", backplate_m, 100.0f32)?
+        write_mesh_stl(std.path.join(dir, "01_tophat_wedge_shell.stl"), "01_tophat_wedge_shell", tophat_m, 100.0f32)?
+        write_mesh_stl(std.path.join(dir, "02_shadow_collar_base.stl"), "02_shadow_collar_base", collar_m, 100.0f32)?
         write_mesh_stl(std.path.join(dir, "03_screen_halo_diffuser.stl"), "03_screen_halo_diffuser", diffuser_m, 100.0f32)?
-        write_mesh_stl(std.path.join(dir, "04_knurled_volume_knob.stl"), "04_knurled_volume_knob", knob_m, 100.0f32)?
-        write_mesh_stl(std.path.join(dir, "05_braun_mute_slider_cap.stl"), "05_braun_mute_slider_cap", mute_m, 100.0f32)?
-        write_mesh_stl(std.path.join(dir, "06_respeaker_clamp_bar.stl"), "06_respeaker_clamp_bar", clamp_m, 100.0f32)?
-        write_mesh_stl(std.path.join(dir, "07_lcd_ring_strap.stl"), "07_lcd_ring_strap", strap_m, 100.0f32)?
+        write_mesh_stl(std.path.join(dir, "04_knurled_crown_dial.stl"), "04_knurled_crown_dial", crown_m, 100.0f32)?
+        write_mesh_stl(std.path.join(dir, "05_mute_slider_cap.stl"), "05_mute_slider_cap", mute_m, 100.0f32)?
     }
 
     let g = bloodshot.Geometry3D {}
-    let screen_rgba = build_lark_screen_texture()
+    let screen_rgba = build_vocat_screen_rgba()
     let screen_map = g.image(360u32, 360u32, screen_rgba.view_of())?
+    let grille_swatch = bake_kallsup_grille(mut g)?
+
+    let mat_kallsup_white = bloodshot.Material3D {
+        albedo: srgb(0.935f32, 0.930f32, 0.915f32),
+        roughness: 0.36f32,
+        diffuse_roughness: 0.30f32,
+        clearcoat: 0.10f32,
+        coat_roughness: 0.32f32,
+        base_ior: 1.50f32,
+    }
+    let mat_kallsup_grille = grille_swatch.apply(bloodshot.Material3D {
+        albedo: v(1.0f32, 1.0f32, 1.0f32),
+        roughness: 1.0f32,
+        clearcoat: 0.08f32,
+        coat_roughness: 0.32f32,
+        base_ior: 1.50f32,
+        normal_strength: 1.0f32,
+    })
+    let mat_smoked_frost = bloodshot.Material3D {
+        albedo: srgb(0.42f32, 0.38f32, 0.35f32),
+        roughness: 0.24f32,
+        base_ior: 1.49f32,
+        ior: 1.49f32,
+        transmission: 0.72f32,
+        transmission_roughness: 0.26f32,
+        sigma_a: v(7.5f32, 9.8f32, 12.8f32),
+        sigma_s: v(0.8f32, 0.8f32, 0.9f32),
+        clearcoat: 0.18f32,
+        coat_roughness: 0.22f32,
+    }
+    let mat_alum = bloodshot.Material3D {
+        albedo: srgb(0.85f32, 0.86f32, 0.88f32),
+        metallic: 0.96f32,
+        roughness: 0.22f32,
+        anisotropy: 0.35f32,
+    }
+    let mat_pcb = bloodshot.Material3D {
+        albedo: srgb(0.08f32, 0.18f32, 0.14f32),
+        roughness: 0.38f32,
+        clearcoat: 0.30f32,
+        coat_roughness: 0.22f32,
+    }
+    let mat_lipo = bloodshot.Material3D {
+        albedo: srgb(0.76f32, 0.77f32, 0.79f32),
+        metallic: 0.85f32,
+        roughness: 0.34f32,
+    }
 
     let rig = PuckRig {
         settings,
-        unibody: g.add(move unibody_m),
-        backplate: g.add(move backplate_m),
+        tophat: g.add(move tophat_m),
+        collar: g.add(move collar_m),
         diffuser: g.add(move diffuser_m),
-        knob: g.add(move knob_m),
+        crown: g.add(move crown_m),
         mute_cap: g.add(move mute_m),
-        clamp_bar: g.add(move clamp_m),
-        lcd_strap: g.add(move strap_m),
-        lcd_disc: g.add(build_lcd_disc()),
-        lcd_pcb: g.add(build_cylinder_mesh(0.190f32, 0.022f32, 48u32)),
-        led_ring: g.add(bloodshot.Mesh3D.ring(0.205f32, 0.252f32, 0.016f32, 0.002f32, 64u64)),
-        dayton_cone: g.add(build_dayton_cone()),
-        dayton_basket: g.add(build_dayton_basket()),
-        respeaker_pcb: g.add(bloodshot.Mesh3D.slab(v(0.86f32, 0.018f32, 0.35f32), 0.006f32)),
-        xmos_chip: g.add(bloodshot.Mesh3D.slab(v(0.11f32, 0.014f32, 0.11f32), 0.003f32)),
-        esp_pcb: g.add(bloodshot.Mesh3D.slab(v(0.614f32, 0.018f32, 0.254f32), 0.005f32)),
-        esp_shield: g.add(bloodshot.Mesh3D.slab(v(0.18f32, 0.032f32, 0.16f32), 0.004f32)),
-        fpc_ant: g.add(bloodshot.Mesh3D.slab(v(0.46f32, 0.16f32, 0.005f32), 0.002f32)),
-        foot: g.add(build_cylinder_mesh(0.060f32, 0.016f32, 32u32)),
-        screw: g.add(build_cylinder_mesh(0.024f32, 0.075f32, 20u32)),
-        knob_dot: g.add(build_cylinder_mesh(0.011f32, 0.008f32, 24u32)),
-        sweep: g.add(bloodshot.Mesh3D.cyclorama(32.0f32, 12.0f32, -8.0f32, 3.8f32, 12.0f32)),
-        card: g.add(bloodshot.Mesh3D.panel()),
+        kallsup_cube: g.add(bloodshot.Mesh3D.slab(v(CUBE_W, CUBE_W, CUBE_W), CUBE_R)),
+        kallsup_grille_panel: g.add(bloodshot.Mesh3D.panel()),
+        kallsup_foot: g.add(build_kallsup_foot()),
+        kallsup_btn: g.add(bloodshot.Mesh3D.slab(v(0.115f32, 0.022f32, 0.115f32), 0.008f32)),
+        kallsup_led: g.add(bloodshot.Mesh3D.ring(0.001f32, 0.014f32, 0.008f32, 0.002f32, 24u64)),
+        screen_disc: g.add(build_screen_disc(0.240f32)),
         screen_map,
+        pcb_disc: g.add(build_internal_pcb()),
+        enc_pcb: g.add(bloodshot.Mesh3D.slab(v(0.020f32, 0.240f32, 0.240f32), 0.004f32)),
+        lipo_pouch: g.add(bloodshot.Mesh3D.slab(v(0.400f32, 0.500f32, 0.100f32), 0.014f32)),
+        usb_plug: g.add(bloodshot.Mesh3D.slab(v(0.120f32, 0.068f32, 0.140f32), 0.012f32)),
+        wire_bundle: g.add(bloodshot.Mesh3D.ring(0.001f32, 0.020f32, 0.44f32, 0.004f32, 24u64)),
+        mic_port: g.add(bloodshot.Mesh3D.ring(0.001f32, 0.010f32, 0.008f32, 0.002f32, 20u64)),
+        screw: g.add(bloodshot.Mesh3D.ring(0.001f32, 0.026f32, 0.055f32, 0.004f32, 24u64)),
+        sweep: g.add(bloodshot.Mesh3D.cyclorama(28.0f32, 10.0f32, -8.0f32, 3.4f32, 12.0f32)),
+        card: g.add(bloodshot.Mesh3D.panel()),
+        mat_kallsup_white,
+        mat_kallsup_grille,
+        mat_smoked_frost,
+        mat_alum,
+        mat_pcb,
+        mat_lipo,
     }
 
     let seq = bloodshot.Seq.new()
@@ -1261,7 +889,7 @@ priv fn film(settings: Settings) -> bloodshot.Scene<PuckRig> needs { std.sys.Env
     seq.seek(bloodshot.ms(2000u64))
 
     bloodshot.Scene<PuckRig> {
-        title: "Lark Puck Rev H",
+        title: "Lark KALLSUP Rev K (2A White)",
         duration_ns: bloodshot.ms(2000u64),
         rig: move rig,
         geometry: move g,
@@ -1278,11 +906,11 @@ pub fn main() -> u8 {
             params.apply_cli_overrides()?
             let settings = controls(mut params)?
             match params.finish()? {
-                .Some(opts) => bloodshot.run_scene_cli(film(settings)?, opts)
-                .None => 0u8
+                .Some(opts) => bloodshot.run_scene_cli(film(settings)?, opts),
+                .None => 0u8,
             }
         } catch {
-            e => { std.sys.Stdio.eprintln("Lark Puck: ${e.detail}"); 1u8 }
+            e => { std.sys.Stdio.eprintln("Lark KALLSUP: ${e.detail}"); 1u8 }
         }
     }
 }
