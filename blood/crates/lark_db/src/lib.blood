@@ -2,7 +2,17 @@ namespace lark_db
 
 pub const DB_VERSION: u64 = 2
 pub const DEFAULT_TERMINAL_VOLUME: i64 = 55
+pub const DEFAULT_VIRTUAL_TERMINAL_VOLUME: i64 = 100
 pub const HOUSEHOLD_SCOPE: str = "household"
+
+/// Returns the default initial volume for a terminal ID (`100` for virtual `web-*` dials, `55` for hardware).
+pub fn default_terminal_volume_for(terminal_id: str) -> i64 {
+    if terminal_id.starts_with("web-") {
+        DEFAULT_VIRTUAL_TERMINAL_VOLUME
+    } else {
+        DEFAULT_TERMINAL_VOLUME
+    }
+}
 pub const DEFAULT_VOICE: str = "edwin"
 pub const DEFAULT_WEATHER_LOCATION: str = "Perth"
 pub const DEFAULT_WEATHER_LAT: str = "-31.9505"

@@ -35,7 +35,7 @@ priv fn make_initial_state() -> VocatState {
         vu.push(0u8)
     }
     VocatState {
-        ui: lark_ui.UiState {},
+        ui: lark_ui.UiState { volume: 100u8 },
         fb: move fb,
         vu_bars: move vu,
         hits: [],
@@ -87,6 +87,15 @@ priv fn blit_rgb565_to_rgba(
 @export("vocat_open")
 pub fn vocat_open() -> u64 {
     std.hot.box_new<VocatState>(make_initial_state())
+}
+
+/// Returns the current virtual VoCat volume percentage (`0..=100`, defaulting to `100`).
+@export("vocat_volume")
+pub fn vocat_volume(handle: u64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<VocatState>(handle) else { return 100u32 }
+    let vol = if s.ui.volume > 100u8 { 100u32 } else { s.ui.volume.to_u32() }
+    std.hot.box_put<VocatState>(handle, move s)
+    vol
 }
 
 /// Frees a virtual VoCat instance created by `vocat_open`.

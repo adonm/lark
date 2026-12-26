@@ -573,6 +573,34 @@ test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machi
                     .Some("{\"station\":\"virtual\",\"pcm16_b64\":\"AAAA\"}"),
                 )?
 
+                // 8. Household Log shows newest first by default, exposes Jump to Latest (#log-latest),
+                //    and virtual dial starts at volume 100 over GET /remote/api/vocat/state.
+                let st_json = match (try std.json.Value.parse(st_txt)) {
+                    .Ok(v) => v,
+                    .Err(_) => fail http_error(500u16, "bad state json"),
+                }
+                let virt_b64 = match st_json.get_view("stations") {
+                    .Some(sv) => match sv.get_view("virtual") {
+                        .Some(vv) => vv.as_str() ?? "",
+                        .None => "",
+                    },
+                    .None => "",
+                }
+                let virt_raw = match (try std.enc.base64_decode_vec(std.bytes.of_str(virt_b64).view_of(), std.enc.Base64.Standard)) {
+                    .Ok(v) => move v,
+                    .Err(_) => [],
+                }
+                let virt_vol_ok = match lark_ui.decode_ui_state(virt_raw.view_of()) {
+                    .Some(ui) => ui.volume == 100u8,
+                    .None => false,
+                }
+                let hist_r = do_http(.Get, "${base}/remote?tab=history", hdr_get, .None)?
+                let hist_html = std.text.from_utf8_lossy(hist_r.body.view_of())
+                let hist_ok = hist_r.status == 200u16
+                    && hist_html.contains("id=\"log-jump-latest\"")
+                    && hist_html.contains("id=\"log-latest\"")
+                    && hist_html.contains("Newest first")
+
                 let diag: Option<str> = if page_r.status != 200u16 {
                     .Some("page status ${page_r.status}")
                 } else if !page_html.contains("id=\"vocat-dock\"") {
@@ -625,6 +653,10 @@ test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machi
                     .Some("voice_unauth=${voice_unauth.status}")
                 } else if voice_short.status != 400u16 {
                     .Some("voice_short=${voice_short.status}")
+                } else if !virt_vol_ok {
+                    .Some("expected virtual volume default 100")
+                } else if !hist_ok {
+                    .Some("history tab missing Jump to Latest or newest-first default")
                 } else {
                     .None
                 }

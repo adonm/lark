@@ -65,6 +65,7 @@ priv fn make_virtual_terminal_state(
 }
 
 priv struct HomeUiInput {
+    terminal_id: str,
     station_id: str,
     station_name: str,
     status: str,
@@ -87,6 +88,9 @@ priv fn home_ui_state_for(
     } else {
         get_auto_listen_db(mut db, input.station_id)
     }
+    let vol_i64 = (try db.get_terminal_volume(input.terminal_id)).ok()
+        ?? lark_db.default_terminal_volume_for(input.terminal_id)
+    let vol_clamped = if vol_i64 < 0i64 { 0u8 } else if vol_i64 > 100i64 { 100u8 } else { vol_i64.to_u8() }
     lark_ui.UiState {
         screen: "home",
         rev: 1u16,
@@ -101,7 +105,7 @@ priv fn home_ui_state_for(
         caption: input.caption.clone(),
         show_intercom: input.status == "idle",
         auto_listen,
-        volume: 65u8,
+        volume: vol_clamped,
     }
 }
 
@@ -142,7 +146,7 @@ priv fn ui_state_from_terminal_state(
             return lark_edge.screen_spec_to_ui_state(screen, rev_lo)
         }
     }
-    home_ui_state_for(mut st.db, HomeUiInput { station_id: t.station_id.clone(), station_name: st_name, status: status_of(t).as_str(), caption: "" }, env)
+    home_ui_state_for(mut st.db, HomeUiInput { terminal_id: t.id.clone(), station_id: t.station_id.clone(), station_name: st_name, status: status_of(t).as_str(), caption: "" }, env)
 }
 
 /// Returns live `lark_ui.UiState` snapshots for `"virtual"` (browser dial) and every room station.
@@ -155,7 +159,7 @@ pub fn Router.station_ui_states(r: Router) -> Vec<(str, lark_ui.UiState)> needs 
         // 1. Virtual browser dial ("virtual")
         let virt_ui = match st.virtual_terminals.lookup("virtual") {
             .Some(vt) => ui_state_from_terminal_state(mut st, vt, env),
-            .None => home_ui_state_for(mut st.db, HomeUiInput { station_id: lark_db.HOUSEHOLD_SCOPE, station_name: "THIS DEVICE", status: "idle", caption: "" }, env),
+            .None => home_ui_state_for(mut st.db, HomeUiInput { terminal_id: "web-virtual", station_id: lark_db.HOUSEHOLD_SCOPE, station_name: "THIS DEVICE", status: "idle", caption: "" }, env),
         }
         out.push(("virtual", move virt_ui))
 
@@ -171,11 +175,11 @@ pub fn Router.station_ui_states(r: Router) -> Vec<(str, lark_ui.UiState)> needs 
             let ui = match live_tid {
                 .Some(tid) => match st.terminals.lookup(tid) {
                     .Some(t) => ui_state_from_terminal_state(mut st, t, env),
-                    .None => home_ui_state_for(mut st.db, HomeUiInput { station_id: s.id.clone(), station_name: s.name.clone(), status: "idle", caption: "" }, env),
+                    .None => home_ui_state_for(mut st.db, HomeUiInput { terminal_id: tid.clone(), station_id: s.id.clone(), station_name: s.name.clone(), status: "idle", caption: "" }, env),
                 },
                 .None => match st.virtual_terminals.lookup(s.id) {
                     .Some(vt) => ui_state_from_terminal_state(mut st, vt, env),
-                    .None => home_ui_state_for(mut st.db, HomeUiInput { station_id: s.id.clone(), station_name: s.name.clone(), status: "idle", caption: "" }, env),
+                    .None => home_ui_state_for(mut st.db, HomeUiInput { terminal_id: "web-${s.id}", station_id: s.id.clone(), station_name: s.name.clone(), status: "idle", caption: "" }, env),
                 },
             }
             out.push((s.id.clone(), move ui))
@@ -521,6 +525,7 @@ pub fn Router.remote_vocat_voice(
         home_ui_state_for(
             mut st.db,
             HomeUiInput {
+                terminal_id: "web-${target_id}",
                 station_id: eff_station_id,
                 station_name: eff_station_name,
                 status: if !tts_pcm.is_empty() { "speaking" } else { "idle" },

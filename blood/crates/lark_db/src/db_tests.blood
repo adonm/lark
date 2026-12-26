@@ -156,6 +156,7 @@ test "terminals keep foreign keys, volume clamps, and snapshot joins" {
         let .Some(k) = db.get_terminal("vocat-a")? else { assert false; return }
         assert k.station_id == .Some("kitchen")
         assert db.get_terminal_volume("vocat-a")? == 55i64
+        assert db.get_terminal_volume("web-virtual")? == 100i64
 
         db.set_terminal_volume("vocat-a", 140i64)?
         assert db.get_terminal_volume("vocat-a")? == 100i64
@@ -350,6 +351,7 @@ test "messages unify household history across stations and isolate remote peers"
         db.delete_messages(.None)?
         db.append_message(Message { id: "room1", station_id: "kitchen", role: "user", sender: "Someone", text: "hello room", source: "voice", channel: "in_person", ts_ms: 3000i64 })?
         db.append_message(Message { id: "room2", station_id: "kitchen", role: "assistant", sender: "Lark", text: "hi back", source: "voice", channel: "in_person", ts_ms: 3001i64 })?
+        db.append_message(Message { id: "virt1", station_id: HOUSEHOLD_SCOPE, role: "user", sender: "Sam", text: "virtual timer", source: "voice", channel: "remote", ts_ms: 3001i64 })?
         db.append_message(Message { id: "sam1", station_id: HOUSEHOLD_SCOPE, role: "user", sender: "Sam", text: "pancakes?", source: "deltachat", channel: "deltachat", ts_ms: 3002i64, peer: "sam@example.org" })?
         db.append_message(Message { id: "sam2", station_id: HOUSEHOLD_SCOPE, role: "assistant", sender: "Lark", text: "yes pancakes", source: "deltachat", channel: "deltachat", ts_ms: 3003i64, peer: "sam@example.org" })?
         db.append_message(Message { id: "alex1", station_id: HOUSEHOLD_SCOPE, role: "user", sender: "Alex", text: "secret pancakes", source: "deltachat", channel: "deltachat", ts_ms: 3004i64, peer: "alex@example.org" })?
@@ -358,9 +360,16 @@ test "messages unify household history across stations and isolate remote peers"
         let all_sam = db.list_remote_messages(RemoteHistoryQuery {
             channel: .All, contact: "SAM@example.org", q: "", limit: 20i64,
         })?
-        assert all_sam.messages.len() == 4u64
+        assert all_sam.messages.len() == 5u64
         assert all_sam.messages[0].id == "room1"
-        assert all_sam.messages[3].id == "sam2"
+        assert all_sam.messages[2].id == "virt1"
+        assert all_sam.messages[4].id == "sam2"
+
+        let voice_only = db.list_remote_messages(RemoteHistoryQuery {
+            channel: .InPerson, contact: "sam@example.org", q: "", limit: 20i64,
+        })?
+        assert voice_only.messages.len() == 3u64
+        assert voice_only.messages[2].id == "virt1"
 
         let dc_sam = db.list_remote_messages(RemoteHistoryQuery {
             channel: .DeltaChat, contact: "sam@example.org", q: "PANCAKES", limit: 20i64,

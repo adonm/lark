@@ -263,7 +263,7 @@ pub fn LarkDb.delete_terminal(mut ldb: LarkDb, id: str) needs { std.sys.Fs } fai
 pub fn LarkDb.get_terminal_volume(mut ldb: LarkDb, terminal_id: str) -> i64 needs { std.sys.Fs } fails { DbError } {
     let params: Vec<bsqlite.OwnedVal> = [val_text(terminal_id)]
     let rows = db_query_params(mut ldb, "SELECT volume FROM terminal_prefs WHERE terminal_id = ?", params.view_of())?
-    if rows.is_empty() { return DEFAULT_TERMINAL_VOLUME }
+    if rows.is_empty() { return default_terminal_volume_for(terminal_id) }
     col_i64(rows.rows[0], 0u64)
 }
 
@@ -500,14 +500,14 @@ pub fn LarkDb.list_remote_messages(mut ldb: LarkDb, query: RemoteHistoryQuery) -
     let contact = std.text.lower(query.contact)
     match query.channel {
         .InPerson => {
-            sql.push(" AND channel = 'in_person'")
+            sql.push(" AND channel IN ('in_person', 'remote')")
         }
         .DeltaChat => {
             sql.push(" AND channel = 'deltachat' AND LOWER(peer) = ?")
             params.push(val_text(contact))
         }
         .All => {
-            sql.push(" AND (channel = 'in_person' OR (channel = 'deltachat' AND LOWER(peer) = ?))")
+            sql.push(" AND (channel IN ('in_person', 'remote') OR (channel = 'deltachat' AND LOWER(peer) = ?))")
             params.push(val_text(contact))
         }
     }

@@ -8,6 +8,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "vocat_open",
+            "vocat_volume",
             "vocat_close",
             "vocat_apply_state",
             "vocat_set_local_status",

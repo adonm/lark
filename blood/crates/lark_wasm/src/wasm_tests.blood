@@ -5,6 +5,7 @@ test "lark_wasm: open, apply UiState, tick RGBA blit, VU bars, and hit-test roun
     let handle = vocat_open()
     assert handle != 0u64
     defer { let _ = vocat_close(handle) }
+    assert vocat_volume(handle) == 100u32
 
     let ui = lark_ui.UiState {
         screen: "home",
@@ -20,6 +21,7 @@ test "lark_wasm: open, apply UiState, tick RGBA blit, VU bars, and hit-test roun
     }
     let wire = lark_ui.encode_ui_state(ui)
     assert vocat_apply_state(handle, 1000u64, wire.view_of()) == 1u32
+    assert vocat_volume(handle) == 60u32
 
     let rgba: Vec<u8> = Vec.with_capacity(lark_ui.SCREEN_PIXELS * 4u64)
     for _ in 0u64..(lark_ui.SCREEN_PIXELS * 4u64) { rgba.push(0u8) }

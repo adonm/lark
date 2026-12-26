@@ -364,11 +364,30 @@
   var micChunks = [];
   var micSampleRate = 48000;
   var speakerSource = null;
+  var speakerGain = null;
   var speakerAnalyser = null;
   var vuFreqBuf = new Uint8Array(64);
   var vuBars = new Uint8Array(12);
   var textEnc = new TextEncoder();
   var textDec = new TextDecoder();
+
+  function currentVocatVolumeGain() {
+    if (wasm && handle && typeof wasm.vocat_volume === "function") {
+      var vol = wasm.vocat_volume(handle) >>> 0;
+      return Math.max(0, Math.min(1, vol / 100));
+    }
+    return 1.0;
+  }
+
+  document.addEventListener("click", function (ev) {
+    var link = ev.target && ev.target.closest && ev.target.closest("#log-jump-latest");
+    if (!link) return;
+    var latest = document.getElementById("log-latest");
+    if (latest) {
+      ev.preventDefault();
+      latest.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  });
 
   function remoteToken() {
     var hidden = document.getElementById("vocat-csrf");
@@ -438,6 +457,7 @@
     var ptr = ensureScratch(raw.length);
     new Uint8Array(wasm.memory.buffer, ptr, raw.length).set(raw);
     wasm.vocat_apply_state(handle, BigInt(Date.now()), ptr, raw.length);
+    if (speakerGain) speakerGain.gain.value = currentVocatVolumeGain();
     scheduleTick(true);
   }
 
@@ -511,6 +531,10 @@
       try { speakerSource.stop(); } catch (_) {}
       speakerSource = null;
     }
+    if (speakerGain) {
+      try { speakerGain.disconnect(); } catch (_) {}
+      speakerGain = null;
+    }
     speakerAnalyser = null;
     if (micProc) {
       try { micProc.disconnect(); } catch (_) {}
@@ -545,15 +569,36 @@
       mono.set(chunks[j], off);
       off += chunks[j].length;
     }
+    // 1-pole ~75 Hz high-pass filter + exact boxcar anti-aliasing decimation to 16 kHz.
+    var alpha = Math.exp((-2 * Math.PI * 75) / srcRate);
+    var prevX = 0, prevY = 0;
+    for (var n = 0; n < mono.length; n++) {
+      var x = mono[n];
+      var y = alpha * (prevY + x - prevX);
+      prevX = x;
+      prevY = y;
+      mono[n] = y;
+    }
     var ratio = srcRate / 16000;
     var outLen = Math.max(1, Math.floor(mono.length / ratio));
     var out = new Int16Array(outLen);
     for (var k = 0; k < outLen; k++) {
-      var pos = k * ratio;
-      var i0 = Math.floor(pos);
-      var i1 = Math.min(mono.length - 1, i0 + 1);
-      var frac = pos - i0;
-      var s = mono[i0] * (1 - frac) + mono[i1] * frac;
+      var start = k * ratio;
+      var end = Math.min(mono.length, (k + 1) * ratio);
+      var i0 = Math.floor(start);
+      var i1 = Math.min(mono.length - 1, Math.floor(end));
+      var sum = 0;
+      var wSum = 0;
+      for (var m = i0; m <= i1; m++) {
+        var lo = Math.max(start, m);
+        var hi = Math.min(end, m + 1);
+        var w = hi - lo;
+        if (w > 0) {
+          sum += mono[m] * w;
+          wSum += w;
+        }
+      }
+      var s = wSum > 0 ? (sum / wSum) : 0;
       s = Math.max(-1, Math.min(1, s));
       out[k] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
     }
@@ -606,7 +651,9 @@
 
     Promise.all([
       workletReady,
-      navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } })
+      // Half-duplex capture: disable telephony echoCancellation/noiseSuppression (which duck gain & clip consonants)
+      // while enabling autoGainControl for consistent wideband capture across laptop & phone mics.
+      navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true, channelCount: 1 } })
     ])
       .then(function (pair) {
         var hasWorklet = pair[0];
@@ -677,11 +724,14 @@
       var copyBuf = wavBytes.buffer.slice(wavBytes.byteOffset, wavBytes.byteOffset + wavBytes.byteLength);
       audioCtx.decodeAudioData(copyBuf).then(function (decoded) {
         if (localPhase !== "speaking") return;
+        speakerGain = audioCtx.createGain();
+        speakerGain.gain.value = currentVocatVolumeGain();
         speakerAnalyser = audioCtx.createAnalyser();
         speakerAnalyser.fftSize = 128;
         speakerSource = audioCtx.createBufferSource();
         speakerSource.buffer = decoded;
-        speakerSource.connect(speakerAnalyser);
+        speakerSource.connect(speakerGain);
+        speakerGain.connect(speakerAnalyser);
         speakerAnalyser.connect(audioCtx.destination);
         speakerSource.onended = nextChunk;
         speakerSource.start(0);

@@ -529,6 +529,8 @@ priv fn render_history_tab(
 ) needs { std.sys.Fs } {
     let q = (req.query_param("q") ?? "").trim()
     let ch_raw = (req.query_param("channel") ?? "all").trim()
+    let sort_raw = (req.query_param("sort") ?? "latest").trim()
+    let oldest_first = sort_raw == "oldest"
     let channel = if ch_raw == "in_person" {
         lark_db.RemoteHistoryChannel.InPerson
     } else if ch_raw == "deltachat" {
@@ -539,9 +541,16 @@ priv fn render_history_tab(
     let page = router.history(.None, channel, scope.contact, q, 30i64, .None)
 
     h.open("section", [("class", "card")])
+    h.open("div", [("class", "card-head")])
     h.open("h2", [("class", "card-title")])
     h.text("Household Log")
     h.close("h2")
+    if !page.items.is_empty() {
+        h.open("a", [("id", "log-jump-latest"), ("href", "#log-latest"), ("class", "btn-ghost")])
+        h.text("Jump to Latest")
+        h.close("a")
+    }
+    h.close("div")
     h.open("form", [("method", "get"), ("action", REMOTE_PATH), ("hx-get", REMOTE_PATH), ("hx-swap", "none"), ("hx-push-url", "true"), ("class", "row-form")])
     h.void_element("input", [("type", "hidden"), ("name", "tab"), ("value", "history")])
     h.open("div", [("class", "field-group")])
@@ -567,6 +576,23 @@ priv fn render_history_tab(
     }
     h.close("select")
     h.close("div")
+    h.open("div", [("class", "field-group")])
+    h.open("label", [("class", "field-label"), ("for", "hist-sort")])
+    h.text("Order")
+    h.close("label")
+    h.open("select", [("id", "hist-sort"), ("name", "sort")])
+    let sorts: [(str, str); 2] = [("latest", "Newest first"), ("oldest", "Oldest first")]
+    for (sval, slbl) in sorts {
+        if (sval == "oldest" && oldest_first) || (sval == "latest" && !oldest_first) {
+            h.open("option", [("value", sval.clone()), ("selected", "")])
+        } else {
+            h.open("option", [("value", sval.clone())])
+        }
+        h.text(slbl)
+        h.close("option")
+    }
+    h.close("select")
+    h.close("div")
     h.open("button", [("type", "submit")])
     h.text("Filter")
     h.close("button")
@@ -578,18 +604,32 @@ priv fn render_history_tab(
         h.close("p")
     } else {
         h.open("ul", [("class", "item-list"), ("role", "list")])
-        for item in page.items {
-            h.open("li", [("class", "item-row")])
+        let count = page.items.len()
+        for idx in 0u64..count {
+            let src_idx = if oldest_first { idx } else { count - 1u64 - idx }
+            let item = page.items[src_idx]
+            let is_latest = src_idx == count - 1u64
+            if is_latest {
+                h.open("li", [("id", "log-latest"), ("class", "item-row")])
+            } else {
+                h.open("li", [("class", "item-row")])
+            }
             h.open("div", [("class", "item-main")])
             h.open("div", [("class", "item-title")])
-            h.text("${item.speaker} (${item.station_id})")
+            let st_label = if item.channel == "remote" && item.station_id == lark_db.HOUSEHOLD_SCOPE {
+                "This Device"
+            } else {
+                item.station_id.clone()
+            }
+            h.text("${item.speaker} (${st_label})")
             h.close("div")
             h.open("p", [("class", "item-detail")])
             h.text(item.text)
             h.close("p")
             h.close("div")
+            let badge_txt = if item.channel == "remote" { "virtual" } else { item.channel.clone() }
             h.open("span", [("class", "badge")])
-            h.text(item.channel)
+            h.text(badge_txt)
             h.close("span")
             h.close("li")
         }

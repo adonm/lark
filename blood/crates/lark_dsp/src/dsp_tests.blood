@@ -295,6 +295,22 @@ test "rms_pcm16 and normalize_pcm16_for_stt handle silence, DC, quiet+spike, and
         dc_sum += std.bytes.load_i16_le(dc_fixed.view_of(), i * 2).to_f64()
     }
     assert (dc_sum / 160.0).abs() < 2.0
+
+    // Silence-padded browser clip (85% quiet room noise amp=25 + 15% speech amp=1400):
+    // active-frame normalization must boost speech cleanly near 3000 RMS without blowing up the noise floor.
+    let padded = std.bytes.Bytes.with_capacity(32000 * 2) // 2.0 s @ 16 kHz
+    for i in 0..32000 {
+        let amp = if i >= 16000 && i < 20800 { 1400.0 } else { 25.0 }
+        let s = (amp * (std.f64.TAU * 440.0 * i.to_f64() / 16000.0).sin()).round().to_i16()
+        padded.push_u16_le(s.to_u16())
+    }
+    let padded_vec = std.bytes.Bytes.into_vec(move padded)
+    let padded_norm = normalize_pcm16_for_stt(padded_vec.view_of())
+    let pnv = padded_norm.view_of()
+    let noise_rms = rms_pcm16(pnv[0..16000])
+    let speech_rms = rms_pcm16(pnv[32000..41600])
+    assert speech_rms >= 2400.0 && speech_rms <= 3800.0
+    assert noise_rms < 150.0
 }
 
 // ---- 4. Streaming & Batch Resampler -----------------------------------------

@@ -828,13 +828,66 @@ pub fn Edge.play_metronome(
 
 // ---- STT utilities ---------------------------------------------------------
 
+/// Trims leading and trailing non-speech using Silero VAD (keeping 250 ms pre-roll
+/// and 350 ms post-roll) so raw browser captures match the hardware CaptureSession span.
+priv fn trim_pcm16_with_silero(
+    silero: view Shared<Mutex<Option<lark_onnx.SileroEngine>>>,
+    pcm16: [u8],
+) -> Option<(u64, u64)> {
+    let win_bytes: u64 = lark_dsp.SILERO_WINDOW * 2u64 // 512 samples = 1024 bytes (32 ms)
+    if pcm16.len() < win_bytes * 8u64 {
+        return .None
+    }
+    let span: Option<(u64, u64)> = Shared.with_mutex(silero) { mut opt =>
+        let taken = std.mem.replace(mut opt, .None)
+        match move taken {
+            .Some(eng) => {
+                let vad = lark_onnx.SileroVadState.with_config(lark_onnx.VadConfig { min_speech_windows: 2u64 })
+                let first_speech: Option<u64> = .None
+                let last_speech: u64 = 0u64
+                let off: u64 = 0u64
+                while off + win_bytes <= pcm16.len() {
+                    let frame = pcm16[off..(off + win_bytes)]
+                    let is_speech = (try eng.detect_pcm16(mut vad, frame)).ok() ?? false
+                    if is_speech {
+                        if first_speech.is_none() {
+                            first_speech = .Some(off)
+                        }
+                        last_speech = off + win_bytes
+                    }
+                    off += win_bytes
+                }
+                let extra = std.mem.replace(mut opt, .Some(move eng))
+                if move extra is .Some(old) { lark_onnx.SileroEngine.close(move old) }
+                match first_speech {
+                    .Some(s0) if last_speech > s0 => {
+                        let pre: u64 = 8_000u64   // 250 ms @ 16 kHz s16le
+                        let post: u64 = 11_200u64 // 350 ms @ 16 kHz s16le
+                        let start = if s0 > pre { s0 - pre } else { 0u64 }
+                        let end = if last_speech + post < pcm16.len() { last_speech + post } else { pcm16.len() }
+                        .Some((start, end))
+                    }
+                    _ => .None,
+                }
+            }
+            .None => .None,
+        }
+    }
+    span
+}
+
 /// Transcribes raw 16 kHz mono s16le PCM bytes through the pure-Blood Parakeet STT engine.
+/// When Silero VAD is loaded, trims leading/trailing silence first so browser mic captures
+/// get the same speech-only normalization window as hardware ESP-VoCat capture sessions.
 pub fn Edge.transcribe_pcm(edge: Edge, pcm16: [u8]) -> str
     needs { std.tasks.Tasks }
     fails { EdgeError } {
     let closed = Shared.with_mutex(edge.reg) { mut r => r.closed }
     if closed {
         fail .Closed
+    }
+    if trim_pcm16_with_silero(edge.silero, pcm16) is .Some((start, end)) && end > start {
+        return transcribe_with_stt_backend(edge.stt, pcm16[start..end])?
     }
     transcribe_with_stt_backend(edge.stt, pcm16)?
 }

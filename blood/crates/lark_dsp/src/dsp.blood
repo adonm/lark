@@ -259,10 +259,29 @@ pub fn normalize_pcm16_for_stt(pcm: [u8]) -> Vec<u8> {
                 .Equal
             }
         }
-        let p75_idx = ((frames - 1) * 75) / 100
-        let p75 = per_frame[p75_idx]
-        if p75 > 1e-6 && p75 < ref_rms {
-            ref_rms = p75
+        // Ignore single-frame tap/click spikes via p90, then measure p75 over active speech frames
+        // so long leading/trailing silence in browser captures cannot pull ref_rms to the noise floor.
+        let p90_idx = ((frames - 1) * 90) / 100
+        let p90 = per_frame[p90_idx]
+        let active_floor = p90 * 0.25
+        let active: Vec<f64> = Vec.with_capacity(frames)
+        for v_f in per_frame {
+            if v_f >= active_floor && v_f > 1e-6 {
+                active.push(v_f)
+            }
+        }
+        if active.len() >= 2 {
+            let a_idx = ((active.len() - 1) * 75) / 100
+            let a_p75 = active[a_idx]
+            if a_p75 > 1e-6 {
+                ref_rms = a_p75
+            }
+        } else {
+            let p75_idx = ((frames - 1) * 75) / 100
+            let p75 = per_frame[p75_idx]
+            if p75 > 1e-6 && p75 < ref_rms {
+                ref_rms = p75
+            }
         }
     }
 
