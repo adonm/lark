@@ -623,3 +623,21 @@ button {
   color: var(--muted-fg);
   line-height: 1.4;
 }
+.bat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  vertical-align: middle;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.bat-pill[data-state="charging"] {
+  color: var(--ok-fg);
+}
+.bat-pill[data-state="low"] {
+  color: var(--danger-fg);
+}
+.bat-icon {
+  display: inline-block;
+  flex: 0 0 auto;
+}

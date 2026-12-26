@@ -79,6 +79,8 @@ pub struct HomeState {
     pub tz_offset_secs: i64 = 0i64
     pub timer_label: str = ""
     pub timer_end_ms: i64 = 0i64
+    pub battery_pct: i8 = -1i8
+    pub charging: bool = false
 }
 
 /// Item entry for `render_list` and `render_menu_grid` (Menu, Intercom, Timers).

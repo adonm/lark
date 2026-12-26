@@ -6,7 +6,7 @@
 /// 5. `lark_fw_net_service_loop`  (`net_client.c`: Wi-Fi wait, reconnect backoff, session RX/TX loop)
 namespace lark_fw
 
-priv const POWER_POLL_INTERVAL_MS: u32 = 30_000u32
+priv const POWER_POLL_INTERVAL_MS: u32 = 5_000u32
 priv const DISPLAY_DRAIN_MAX: u64 = 4u64
 priv const DISPLAY_INITIAL_BRIGHT: i32 = 85i32
 priv const MEDIA_JOB_RECORD: u8 = 1u8

@@ -202,3 +202,48 @@ test "lark_ui: choice, checklist, and canvas screens render and hit-test cleanly
     let _ = render_ui(canvas.clone(), RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
     assert hit_test_ui(canvas, 0u64, true, 180u16, 286u16) is .Some((_, hcv)) && hcv.action == "menu-back"
 }
+
+test "lark_ui: battery badge wire round-trip, legacy decode, and Home rendering" {
+    let st = UiState {
+        screen: "home",
+        station_name: "KITCHEN",
+        status: "idle",
+        battery_pct: 78i8,
+        charging: true,
+    }
+    let raw = encode_ui_state(st)
+    let .Some(dec) = decode_ui_state(raw.view_of()) else { assert false; return }
+    assert dec.battery_pct == 78i8 && dec.charging
+
+    // Legacy payload without trailing battery_pct byte decodes cleanly with battery_pct == -1.
+    let legacy_len = raw.len() - 1u64
+    let .Some(legacy) = decode_ui_state(raw.view_of()[0u64..legacy_len]) else { assert false; return }
+    assert legacy.battery_pct == -1i8 && legacy.charging
+
+    // Home render draws non-background pixels in the battery badge row (y = 318..329)
+    // when battery_pct >= 0 and leaves that row pure background when battery_pct < 0.
+    let fb_with: Vec<u16> = Vec.filled(SCREEN_PIXELS, 0u16)
+    let fb_without: Vec<u16> = Vec.filled(SCREEN_PIXELS, 0u16)
+    let vu: Vec<u8> = Vec.filled(12u64, 0u8)
+    let _ = render_ui(st, RenderOptions {}, vu.view_of(), mut fb_with.items.slice_mut(0u64, SCREEN_PIXELS))
+    let _ = render_ui(UiState {
+        screen: "home",
+        station_name: "KITCHEN",
+        status: "idle",
+        battery_pct: -1i8,
+        charging: false,
+    }, RenderOptions {}, vu.view_of(), mut fb_without.items.slice_mut(0u64, SCREEN_PIXELS))
+
+    let diff_px = 0u64
+    let y = 316u64
+    while y < 332u64 {
+        let x = 120u64
+        while x < 240u64 {
+            let idx = y * SCREEN_W.to_u64() + x
+            if fb_with[idx] != fb_without[idx] { diff_px += 1u64 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    assert diff_px >= 60u64
+}

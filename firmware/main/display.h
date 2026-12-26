@@ -13,6 +13,7 @@ bool display_apply_ticker(const uint8_t *data, size_t len);
 bool display_apply_vu(const uint8_t *data, size_t len);
 bool display_apply_ui_state(const uint8_t *data, size_t len);
 void display_wake(void);
+void display_on_power_source_change(bool plugged_in);
 void display_set_brightness(int level);
 bool display_is_sleeping(void);
 void display_sync_power_save(void);

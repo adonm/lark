@@ -671,3 +671,49 @@ test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machi
         assert (err_opt ?? "") == ""
     }
 }
+
+test "http: /remote station cards render inline SVG battery icon with state and closed tags" {
+    let snap = lark_core.RemoteSnapshot {
+        household: lark_core.RemoteHousehold {
+            voice: "edwin",
+            weather_location: "Perth",
+            weather_lat: "",
+            weather_lon: "",
+        },
+        stations: [
+            lark_core.RemoteStation {
+                id: "kitchen",
+                name: "Kitchen",
+                owner_name: "Sam",
+                voice: "juniper",
+                effective_voice: "juniper",
+                online: true,
+                battery_pct: .Some(82i8),
+                charging: .Some(true),
+            },
+            lark_core.RemoteStation {
+                id: "office",
+                name: "Office",
+                owner_name: "Alex",
+                voice: "imogen",
+                effective_voice: "imogen",
+                online: true,
+                battery_pct: .Some(12i8),
+                charging: .Some(false),
+            },
+        ],
+        terminals: [],
+        timers: [],
+        memories: [],
+        voices: [],
+    }
+    let buf = html.Buffer.new()
+    render_stations_tab(mut buf, snap, "tok")
+    let out = buf.finish().as_str()
+    assert out.contains("<span class=\"bat-pill\" data-state=\"charging\">")
+    assert out.contains("<svg class=\"bat-icon\" viewBox=\"0 0 20 11\"")
+    assert out.contains("/></svg>82%</span>")
+    assert out.contains("<path d=")
+    assert out.contains("<span class=\"bat-pill\" data-state=\"low\">")
+    assert out.contains("/></svg>12%</span>")
+}

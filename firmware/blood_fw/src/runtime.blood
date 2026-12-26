@@ -115,7 +115,9 @@ pub fn power_decode_gauge_impl(
     let current_signed = avg_current_raw.to_i16()
     out[0u64] = soc.to_i32()
     out[1u64] = mv.to_i32()
-    out[2u64] = if current_signed > 0i16 { 1i32 } else { 0i32 }
+    // On ESP-VoCat's AO3401A USB power-path, running on battery always draws negative current (< 0 mA),
+    // while plugged into USB draws positive current (charging) or 0 mA (full-charge standby).
+    out[2u64] = if current_signed >= 0i16 { 1i32 } else { 0i32 }
     true
 }
 

@@ -136,6 +136,72 @@ priv fn draw_nav_row(
     }
 }
 
+priv fn draw_battery_badge(mut fb: [u16], battery_pct: i8, charging: bool) {
+    if battery_pct < 0i8 { return }
+    let pct = if battery_pct > 100i8 { 100i32 } else { battery_pct.to_i32() }
+    let txt = "${pct}%"
+    let tw = measure_text(txt, 1u32).to_i32()
+    let bolt_w = if charging { 8i32 } else { 0i32 }
+    let total_w = 20i32 + bolt_w + 5i32 + tw
+    let sx = (SCREEN_W.to_i32() - total_w) / 2i32
+    let y = 318i32
+
+    let outline_col = if charging {
+        col_mint()
+    } else if pct <= 15i32 {
+        col_signal()
+    } else if pct <= 30i32 {
+        col_warn()
+    } else {
+        col_muted()
+    }
+    let fill_col = if charging {
+        col_mint()
+    } else if pct <= 15i32 {
+        col_signal()
+    } else if pct <= 30i32 {
+        col_warn()
+    } else {
+        col_ink()
+    }
+    let text_col = if charging {
+        col_mint()
+    } else if pct <= 15i32 {
+        col_signal()
+    } else {
+        col_muted()
+    }
+
+    // 18x10 px Braun battery capsule + 2x4 px terminal nub
+    fill_rect(mut fb, sx, y, 18i32, 1i32, outline_col)
+    fill_rect(mut fb, sx, y + 9i32, 18i32, 1i32, outline_col)
+    fill_rect(mut fb, sx, y + 1i32, 1i32, 8i32, outline_col)
+    fill_rect(mut fb, sx + 17i32, y + 1i32, 1i32, 8i32, outline_col)
+    fill_rect(mut fb, sx + 18i32, y + 3i32, 2i32, 4i32, outline_col)
+
+    // Proportional inner level bar (0..14 px wide, 6 px tall)
+    let raw_fw = (pct * 14i32 + 50i32) / 100i32
+    let fw = if pct > 0i32 && raw_fw < 1i32 { 1i32 } else if raw_fw > 14i32 { 14i32 } else { raw_fw }
+    if fw > 0i32 {
+        fill_rect(mut fb, sx + 2i32, y + 2i32, fw, 6i32, fill_col)
+    }
+
+    // Crisp 5x9 px charging bolt beside the terminal nub
+    if charging {
+        let bx = sx + 22i32
+        fill_rect(mut fb, bx + 2i32, y, 2i32, 1i32, col_mint())
+        fill_rect(mut fb, bx + 1i32, y + 1i32, 2i32, 1i32, col_mint())
+        fill_rect(mut fb, bx, y + 2i32, 2i32, 1i32, col_mint())
+        fill_rect(mut fb, bx, y + 3i32, 5i32, 2i32, col_mint())
+        fill_rect(mut fb, bx + 3i32, y + 5i32, 2i32, 1i32, col_mint())
+        fill_rect(mut fb, bx + 2i32, y + 6i32, 2i32, 1i32, col_mint())
+        fill_rect(mut fb, bx + 1i32, y + 7i32, 2i32, 1i32, col_mint())
+        fill_rect(mut fb, bx, y + 8i32, 2i32, 1i32, col_mint())
+    }
+
+    draw_text(mut fb, sx + 20i32 + bolt_w + 5i32, y, txt, 1u32, text_col)
+}
+
 priv fn draw_header_bar(mut fb: [u16], station_name: str, led_col: u16, linked: bool) {
     let name = if station_name.trim().is_empty() { "LARK" } else { std.text.upper(station_name.trim()) }
     let tw = measure_text(name, 1u32).to_i32()
@@ -275,6 +341,9 @@ priv fn render_home_screen(
             if paint {
                 draw_button(mut fb, 116i32, btn_y, 128i32, btn_h, "MENU", 2u32, col_surface(), col_border(), col_ink(), pressed_idx == m_idx)
             }
+        }
+        if paint {
+            draw_battery_badge(mut fb, state.battery_pct, state.charging)
         }
         return (eff_status == "recording" && state.subtle_listen, 0u8)
     }

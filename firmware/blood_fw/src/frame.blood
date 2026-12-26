@@ -357,17 +357,19 @@ pub fn lark_fw_display_level_is_sleeping(level: i32) -> bool {
     level <= DISPLAY_LEVEL_DIM
 }
 
-/// Battery-powered boards dim after `idle_ms` even while linked; wall-powered only while offline.
+/// Auto-offs only while running on battery (`on_battery == true`) after `idle_ms` without activity.
+/// Plugged-in boards stay awake unless explicitly turned off (`MSG_POWER { level: 0 }`).
 @export("lark_fw_display_idle_dimmed")
 pub fn lark_fw_display_idle_dimmed(
-    has_battery: bool,
+    on_battery: bool,
     linked: bool,
     busy: bool,
     now_ms: u32,
     last_activity_ms: u32,
     idle_ms: u32,
 ) -> bool {
-    if busy || (!has_battery && linked) {
+    let _ = linked
+    if !on_battery || busy {
         return false
     }
     let elapsed = now_ms.wrapping_sub(last_activity_ms)

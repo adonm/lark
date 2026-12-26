@@ -59,11 +59,13 @@ test "lark_fw: frame union, strip copy, commit, LZ4 decompress, offline gfx, tou
     lark_fw_touch_update(mut tg.items.slice_mut(0u64, 5u64), false, 0u16, 0u16, mut ev.items.slice_mut(0u64, 3u64))
     assert ev[0u64] == TOUCH_NONE.to_u16()
 
-    // 6. Display strip & sleep policy
+    // 6. Display strip & sleep policy (plugged-in stays on; battery-only auto-offs after idle_ms)
     assert lark_fw_display_strip_rows(10i32, 30i32, 20i32, 24i32) == 10i32
     assert lark_fw_display_level_is_sleeping(12i32)
     assert !lark_fw_display_level_is_sleeping(85i32)
     assert !lark_fw_display_idle_dimmed(false, true, false, 200_000u32, 0u32, 120_000u32)
+    assert !lark_fw_display_idle_dimmed(false, false, false, 200_000u32, 0u32, 120_000u32)
+    assert !lark_fw_display_idle_dimmed(true, true, false, 119_999u32, 0u32, 120_000u32)
     assert lark_fw_display_idle_dimmed(true, true, false, 200_000u32, 0u32, 120_000u32)
 }
 
@@ -277,10 +279,14 @@ test "lark_fw: wire v2 codecs, select scheduler, OTA header/token, BQ27220 gauge
     let other = std.bytes.of_str("other")
     assert lark_fw_ota_validate_header(1000u64, 300u64, 4_000_000u64, desc.view_of(), other.view_of()) == 3u8
 
-    // BQ27220 gauge decode
+    // BQ27220 gauge decode: positive mA (charging) and 0 mA (full-charge USB standby) -> plugged in; negative mA -> battery only
     let gout: Vec<i32> = [0i32, 0i32, 0i32]
     assert lark_fw_power_decode_gauge(true, 4120u16, 94u16, 250u16, mut gout.items.slice_mut(0u64, 3u64))
     assert gout[0u64] == 94i32 && gout[1u64] == 4120i32 && gout[2u64] == 1i32
+    assert lark_fw_power_decode_gauge(true, 4195u16, 100u16, 0u16, mut gout.items.slice_mut(0u64, 3u64))
+    assert gout[0u64] == 100i32 && gout[2u64] == 1i32
+    assert lark_fw_power_decode_gauge(true, 3920u16, 72u16, (-180i16).to_u16(), mut gout.items.slice_mut(0u64, 3u64))
+    assert gout[0u64] == 72i32 && gout[2u64] == 0i32
     assert !lark_fw_power_decode_gauge(true, 4120u16, 105u16, 0u16, mut gout.items.slice_mut(0u64, 3u64))
     assert gout[0u64] == -1i32
 

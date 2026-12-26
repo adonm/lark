@@ -53,10 +53,15 @@ bool lark_esp_hal_power_read_gauge(uint16_t *out, size_t len)
 
 void lark_esp_hal_power_publish(int32_t pct, uint32_t mv, bool charging)
 {
+    battery_status_t prev;
     battery_status_t next = { .pct = (int)pct, .millivolts = (unsigned)mv, .charging = charging };
     portENTER_CRITICAL(&status_lock);
+    prev = status;
     status = next;
     portEXIT_CRITICAL(&status_lock);
+    if (pct >= 0 && (prev.pct < 0 || prev.charging != charging)) {
+        display_on_power_source_change(charging);
+    }
 }
 
 void lark_esp_hal_power_log_unavailable(void)

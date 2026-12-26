@@ -154,8 +154,8 @@ static inline bool display_level_is_sleeping(int level)
     return lark_fw_display_level_is_sleeping(level);
 }
 
-static inline bool display_idle_dimmed(bool has_battery, bool linked, bool busy,
+static inline bool display_idle_dimmed(bool on_battery, bool linked, bool busy,
                                        uint32_t now_ms, uint32_t last_activity_ms, uint32_t idle_ms)
 {
-    return lark_fw_display_idle_dimmed(has_battery, linked, busy, now_ms, last_activity_ms, idle_ms);
+    return lark_fw_display_idle_dimmed(on_battery, linked, busy, now_ms, last_activity_ms, idle_ms);
 }

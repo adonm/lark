@@ -107,12 +107,30 @@ priv fn render_stations_tab(
             let meta_parts: Vec<str> = [sid.clone()]
             if !s.owner_name.is_empty() { meta_parts.push("User: ${s.owner_name}") }
             meta_parts.push("Voice: ${s.effective_voice}")
-            if s.battery_pct is .Some(b) {
-                let chg = if (s.charging ?? false) { " chg" } else { "" }
-                meta_parts.push("Bat: ${b}%${chg}")
-            }
             h.open("p", [("class", "meta-line")])
             h.text(std.text.join(meta_parts, " · "))
+            if s.battery_pct is .Some(b) && b >= 0i8 {
+                let pct = if b > 100i8 { 100i64 } else { b.to_i64() }
+                let is_chg = s.charging ?? false
+                let fill_w = (pct * 12i64 + 50i64) / 100i64
+                let fw = if pct > 0i64 && fill_w < 1i64 { 1i64 } else if fill_w > 12i64 { 12i64 } else { fill_w }
+                let bstate = if is_chg { "charging" } else if pct <= 15i64 { "low" } else { "normal" }
+                h.text(" · ")
+                h.open("span", [("class", "bat-pill"), ("data-state", bstate)])
+                let fill_rect = if fw > 0i64 {
+                    "<rect x=\"2.75\" y=\"2.75\" width=\"${fw}\" height=\"5.5\" rx=\"0.75\" fill=\"currentColor\"/>"
+                } else {
+                    ""
+                }
+                let bolt_path = if is_chg {
+                    "<path d=\"M9.8 1.5 L6.8 6 H9.1 L8.2 9.5 L11.4 5 H9.1 Z\" fill=\"var(--surface)\" stroke=\"currentColor\" stroke-width=\"0.4\"/>"
+                } else {
+                    ""
+                }
+                h.raw_trusted("<svg class=\"bat-icon\" viewBox=\"0 0 20 11\" width=\"18\" height=\"10\" aria-hidden=\"true\"><rect x=\"0.75\" y=\"0.75\" width=\"16\" height=\"9.5\" rx=\"1.75\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"/><rect x=\"17.5\" y=\"3.25\" width=\"2\" height=\"4.5\" rx=\"0.75\" fill=\"currentColor\"/>${fill_rect}${bolt_path}</svg>")
+                h.text("${pct}%")
+                h.close("span")
+            }
             h.close("p")
 
             if s.terminal_id is .Some(tid) {

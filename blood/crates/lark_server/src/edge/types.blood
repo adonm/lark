@@ -499,6 +499,8 @@ pub fn screen_spec_to_ui_state(screen: ScreenSpec, rev: u16) -> lark_ui.UiState 
                 accent: b_acc,
                 progress: b_prog,
                 has_banner,
+                battery_pct: state.battery_pct,
+                charging: state.charging,
             }
         }
         .TimerAlert { label, remaining, ringing } => lark_ui.UiState {

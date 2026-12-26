@@ -22,6 +22,7 @@
 #include "freertos/task.h"
 #include "gfx.h"
 #include "media.h"
+#include "power.h"
 #include "telemetry.h"
 #include "touch_gesture.h"
 #include "wifi.h"
@@ -225,8 +226,10 @@ void lark_esp_hal_display_step_frame(int32_t *state, size_t len)
     bool low_latency = state[2] != 0;
 
     xSemaphoreTake(fb_lock, portMAX_DELAY);
+    battery_status_t bat = battery_status();
+    bool on_battery = BOARD_HAS_BATTERY && bat.pct >= 0 && !bat.charging;
     if (!display_level_is_sleeping(atomic_load(&brightness)) &&
-        display_idle_dimmed(BOARD_HAS_BATTERY, disp_state.linked, media_is_busy(),
+        display_idle_dimmed(on_battery, disp_state.linked, media_is_busy(),
                             now_ms(), atomic_load(&last_activity), DISPLAY_IDLE_DIM_MS)) {
         atomic_store(&brightness, DIM);
     }
@@ -615,6 +618,15 @@ void display_wake(void)
 {
     atomic_store(&last_activity, now_ms());
     if (display_is_sleeping()) display_set_brightness(BRIGHT);
+}
+
+void display_on_power_source_change(bool plugged_in)
+{
+    atomic_store(&last_activity, now_ms());
+    // Plugging into USB wakes an auto-dimmed screen (DIM) without overriding an explicit screen-off (0).
+    if (plugged_in && atomic_load(&brightness) == DIM) {
+        display_set_brightness(BRIGHT);
+    }
 }
 
 bool display_is_sleeping(void)

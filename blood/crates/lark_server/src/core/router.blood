@@ -1142,13 +1142,27 @@ pub fn Router.on_terminal_disconnected(
     let _ = r.notifier.notify()
 }
 
-/// Updates terminal telemetry (`MSG_TELEMETRY`) and notifies subscribers.
-pub fn Router.on_telemetry(r: Router, terminal_id: str, tel: lark_edge.TerminalTelemetry) {
+/// Updates terminal telemetry (`MSG_TELEMETRY`), refreshes the awake Home battery badge on change,
+/// and notifies subscribers.
+pub fn Router.on_telemetry(r: Router, terminal_id: str, tel: lark_edge.TerminalTelemetry) needs { std.sys.Fs, std.sys.Clock } {
+    let effects: Vec<UiEffect> = []
+    let now_ms = wall_now_ms()
     let updated = Shared.with_mutex(r.state) { mut st =>
         let .Some(t) = st.terminals.remove(terminal_id) else { return false }
+        let refresh_badge = match t.telemetry {
+            .Some(prev) => prev.battery_pct != tel.battery_pct || prev.charging != tel.charging || (prev.sleeping && !tel.sleeping),
+            .None => tel.battery_pct >= 0i8,
+        }
         t.telemetry = .Some(tel)
+        if refresh_badge && !tel.sleeping && t.capabilities.battery && (t.mode is .Idle) {
+            let env = build_ui_env(st, now_ms)
+            emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+        }
         st.terminals.insert(terminal_id.clone(), move t)
         true
+    }
+    if !effects.is_empty() {
+        apply_ui_effects(r, effects)
     }
     if updated { let _ = r.notifier.notify() }
 }

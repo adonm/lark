@@ -433,6 +433,11 @@ pub fn emit_render_home_cached(
         state.live_bars.clone()
     }
 
+    let (bat_pct, bat_chg): (i8, bool) = match state.telemetry {
+        .Some(tel) if state.capabilities.battery && tel.battery_pct >= 0i8 => (tel.battery_pct, tel.charging),
+        _ => (-1i8, false),
+    }
+
     effects.push(UiEffect.Render {
         terminal_id: state.id.clone(),
         screen: lark_edge.ScreenSpec.Home {
@@ -454,6 +459,8 @@ pub fn emit_render_home_cached(
                 auto_listen: state.cached_auto_listen,
                 unix_ms: env.now_ms,
                 tz_offset_secs: env.tz_offset_secs,
+                battery_pct: bat_pct,
+                charging: bat_chg,
             },
         },
     })
@@ -760,6 +767,10 @@ pub fn emit_render_home(
     }
 
     let subtle = is_subtle_follow_up(state.mode)
+    let (bat_pct, bat_chg): (i8, bool) = match state.telemetry {
+        .Some(tel) if state.capabilities.battery && tel.battery_pct >= 0i8 => (tel.battery_pct, tel.charging),
+        _ => (-1i8, false),
+    }
 
     effects.push(UiEffect.Render {
         terminal_id: state.id.clone(),
@@ -784,6 +795,8 @@ pub fn emit_render_home(
                 tz_offset_secs: env.tz_offset_secs,
                 timer_label: next_timer_label,
                 timer_end_ms: next_timer_end_ms,
+                battery_pct: bat_pct,
+                charging: bat_chg,
             },
         },
     })
