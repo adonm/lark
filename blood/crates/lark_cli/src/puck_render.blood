@@ -1,1170 +1,214 @@
-/// Pure-Blood Rev H Lark Puck CAD studio renderer (`lark puck-render`).
-/// Loads all 7 compiled OpenSCAD binary STLs, generates exact parametric 3D meshes for
-/// all off-the-shelf Rev H modules, renders the real `lark_pixel` Departure Mono home face
-/// onto the round LCD, path-traces `puck_hero.jpg` and `puck_exploded.jpg` via `puck_ray`,
-/// runs a 10-part Flat-ID visibility & order audit, composites Departure Mono callouts,
-/// and writes JPEGs directly via `pkg/image`. Zero Python, zero FFI, zero external tools.
+/// Pure-Bloodshot Rev H Lark Puck CAD & studio renderer (`lark puck-render`).
+/// Compiles `hardware/lark-puck/bloodshot/lark_puck.blood` via Bloodshot to export
+/// JLC3DP-ready watertight binary STLs + GLB and GPU path-trace `puck_hero.jpg` and `puck_exploded.jpg`.
 namespace lark_cli
 
-// Shared Rev H CAD constants (exact match to hardware/lark-puck/cad/enclosure.scad)
-priv const PUCK_W: f32 = 176.0f32
-priv const PUCK_D: f32 = 98.0f32
-priv const PUCK_H: f32 = 86.0f32
-priv const PUCK_WALL: f32 = 3.2f32
-priv const PUCK_TILT_DEG: f32 = 18.0f32
-priv const PUCK_CIRCLE_X: f32 = 46.0f32
-priv const PUCK_REAR_Y: f32 = 45.8f32
-priv const PUCK_MUTE_Y: f32 = -6.0f32
-priv const PUCK_MUTE_Z: f32 = 34.0f32
-priv const PUCK_C5_W: f32 = 61.4f32
-priv const PUCK_C5_D: f32 = 25.4f32
-priv const PUCK_C5_CX: f32 = -39.0f32
-priv const PUCK_C5_CY: f32 = 14.0f32
-priv const PUCK_C5_BASE_Z: f32 = 9.2f32
-
-// Material indices
-priv const MAT_PA12_DARK: u16 = 0u16
-priv const MAT_PA12_SLATE: u16 = 1u16
-priv const MAT_PA12_STRAP: u16 = 2u16
-priv const MAT_ALUMINUM: u16 = 3u16
-priv const MAT_CONE_ALU: u16 = 4u16
-priv const MAT_STEEL: u16 = 5u16
-priv const MAT_BRASS: u16 = 6u16
-priv const MAT_COPPER: u16 = 7u16
-priv const MAT_ORANGE: u16 = 8u16
-priv const MAT_HALO_HERO: u16 = 9u16
-priv const MAT_HALO_EXP: u16 = 10u16
-priv const MAT_PCB_WHITE: u16 = 11u16
-priv const MAT_PCB_TEAL: u16 = 12u16
-priv const MAT_PCB_BLUE: u16 = 13u16
-priv const MAT_PCB_BLACK: u16 = 14u16
-priv const MAT_KAPTON: u16 = 15u16
-priv const MAT_RUBBER: u16 = 16u16
-priv const MAT_PHOSPHOR: u16 = 17u16
-priv const MAT_EC11_BLUE: u16 = 18u16
-priv const MAT_LCD_FACE: u16 = 19u16
-priv const MAT_FLOOR: u16 = 20u16
-
-// Exploded component visibility group IDs (0 = cyclorama / background)
-priv const GRP_DIFFUSER: u8 = 1u8
-priv const GRP_MUTE: u8 = 2u8
-priv const GRP_UNIBODY: u8 = 3u8
-priv const GRP_KNOB: u8 = 4u8
-priv const GRP_LCD_STACK: u8 = 5u8
-priv const GRP_SPEAKER: u8 = 6u8
-priv const GRP_RESPEAKER: u8 = 7u8
-priv const GRP_ESP32_C5: u8 = 8u8
-priv const GRP_FPC_ANT: u8 = 9u8
-priv const GRP_REAR_PLATE: u8 = 10u8
-
-@inline
-priv fn deg2rad(d: f32) -> f32 {
-    d * (RAY_PI / 180.0f32)
-}
-
-priv fn puck_front_setback() -> f32 {
-    PUCK_H * std.f32.tan(deg2rad(PUCK_TILT_DEG))
-}
-
-priv fn mat_front_plane(cx: f32, cz: f32) -> math.Mat4 {
-    let y_at_z = -PUCK_D * 0.5f32 + (cz / PUCK_H) * puck_front_setback()
-    math.Mat4.from_translation(v3(cx, y_at_z, cz))
-        .mul(math.Mat4.from_rotation_x(deg2rad(90.0f32 - PUCK_TILT_DEG)))
-}
-
-priv fn build_puck_materials() -> Vec<RayMat> {
-    let m: Vec<RayMat> = Vec.with_capacity(24)
-    // 0: PA12 Matte Charcoal (MJF Nylon)
-    m.push(RayMat { albedo: v3(0.032f32, 0.035f32, 0.041f32), metallic: 0.0f32, roughness: 0.52f32, emit: math.Vec3.ZERO, use_lcd_tex: false })
-    // 1: PA12 Slate (rear service plate / speaker rim)
-    m.push(RayMat { albedo: v3(0.072f32, 0.080f32, 0.094f32), metallic: 0.0f32, roughness: 0.50f32, emit: math.Vec3.ZERO, use_lcd_tex: false })
-    // 2: PA12 Light Slate (clamps / straps)
-    m.push(RayMat { albedo: v3(0.14f32, 0.155f32, 0.180f32), metallic: 0.0f32, roughness: 0.48f32, emit: math.Vec3.ZERO, use_lcd_tex: false })
-    // 3: Brushed Anodized Aluminum (knurled dial)
-    m.push(RayMat { albedo: v3(0.80f32, 0.82f32, 0.85f32), metallic: 0.90f32, roughness: 0.24f32, emit: math.Vec3.ZERO, use_lcd_tex: false })
-    // 4: Dayton Aluminum Cone
-    m.push(RayMat { albedo: v3(0.58f32, 0.61f32, 0.65f32), metallic: 0.86f32, roughness: 0.28f32, emit: math.Vec3.ZERO, use_lcd_tex: false })
-    // 5: Brushed Steel (RF shield / EC11 / switch frame)
-    m.push(RayMat { albedo: v3(0.68f32, 0.71f32, 0.75f32), metallic: 0.88f32, roughness: 0.30f32, emit: math.Vec3.ZERO, use_lcd_tex: false })
-    // 6: Brass / Gold (MEMS cans / IPEX / spade terminals)
-    m.push(RayMat { albedo: v3(0.88f32, 0.70f32, 0.28f32), metallic: 0.92f32, roughness: 0.25f32, emit: math.Vec3.ZERO, use_lcd_tex: false })
-    // 7: Copper (FPC dipole trace)
-    m.push(RayMat { albedo: v3(0.88f32, 0.50f32, 0.24f32), metallic: 0.88f32, roughness: 0.28f32, emit: math.Vec3.ZERO, use_lcd_tex: false })
-    // 8: Braun Signal Orange (mute slider cap)
-    m.push(RayMat { albedo: v3(0.90f32, 0.21f32, 0.045f32), metallic: 0.0f32, roughness: 0.36f32, emit: math.Vec3.ZERO, use_lcd_tex: false })
-    // 9: Frosted 3000K SLA Halo (Hero backlit glow)
-    m.push(RayMat { albedo: v3(0.98f32, 0.86f32, 0.68f32), metallic: 0.0f32, roughness: 0.35f32, emit: v3(3.20f32, 2.05f32, 0.95f32), use_lcd_tex: false })
-    // 10: Frosted 3000K SLA Halo (Exploded glow)
-    m.push(RayMat { albedo: v3(0.98f32, 0.86f32, 0.68f32), metallic: 0.0f32, roughness: 0.35f32, emit: v3(2.20f32, 1.42f32, 0.68f32), use_lcd_tex: false })
-    // 11: Matte White PCB / JST connector
-    m.push(RayMat { albedo: v3(0.88f32, 0.87f32, 0.84f32), metallic: 0.0f32, roughness: 0.40f32, emit: math.Vec3.ZERO, use_lcd_tex: false })
-    // 12: Seeed ReSpeaker Lite Teal PCB
-    m.push(RayMat { albedo: v3(0.055f32, 0.24f32, 0.26f32), metallic: 0.0f32, roughness: 0.36f32, emit: math.Vec3.ZERO, use_lcd_tex: false })
-    // 13: Waveshare ESP32-C5 Dark-Blue PCB
-    m.push(RayMat { albedo: v3(0.055f32, 0.16f32, 0.36f32), metallic: 0.0f32, roughness: 0.36f32, emit: math.Vec3.ZERO, use_lcd_tex: false })
-    // 14: Matte Black PCB / IC / Motor Cup
-    m.push(RayMat { albedo: v3(0.045f32, 0.050f32, 0.060f32), metallic: 0.0f32, roughness: 0.38f32, emit: math.Vec3.ZERO, use_lcd_tex: false })
-    // 15: Dark Kapton FPC Substrate
-    m.push(RayMat { albedo: v3(0.18f32, 0.10f32, 0.045f32), metallic: 0.0f32, roughness: 0.34f32, emit: math.Vec3.ZERO, use_lcd_tex: false })
-    // 16: Matte Rubber (feet / surround / coax)
-    m.push(RayMat { albedo: v3(0.035f32, 0.038f32, 0.042f32), metallic: 0.0f32, roughness: 0.72f32, emit: math.Vec3.ZERO, use_lcd_tex: false })
-    // 17: LED Phosphor Yellow-Amber
-    m.push(RayMat { albedo: v3(0.98f32, 0.76f32, 0.22f32), metallic: 0.0f32, roughness: 0.30f32, emit: v3(0.35f32, 0.24f32, 0.06f32), use_lcd_tex: false })
-    // 18: Alps EC11E Blue Base
-    m.push(RayMat { albedo: v3(0.10f32, 0.30f32, 0.56f32), metallic: 0.0f32, roughness: 0.45f32, emit: math.Vec3.ZERO, use_lcd_tex: false })
-    // 19: Backlit Round IPS LCD Face (uses real lark_pixel render_home RGBA!)
-    m.push(RayMat { albedo: math.Vec3.ZERO, metallic: 0.0f32, roughness: 0.20f32, emit: math.Vec3.ZERO, use_lcd_tex: true })
-    // 20: Warm-Stone Braun Studio Cyclorama Floor/Backdrop
-    m.push(RayMat { albedo: v3(0.92f32, 0.912f32, 0.892f32), metallic: 0.0f32, roughness: 0.92f32, emit: math.Vec3.ZERO, use_lcd_tex: false })
-    m
-}
-
-// ---- Binary STL Loader (little-endian IEEE-754 float32) ---------------------
-
-@inline
-priv fn read_u32_le(data: [u8], off: u64) -> u32 {
-    data[off].to_u32()
-        | (data[off + 1u64].to_u32() << 8u32)
-        | (data[off + 2u64].to_u32() << 16u32)
-        | (data[off + 3u64].to_u32() << 24u32)
-}
-
-@inline
-priv fn read_f32_le(data: [u8], off: u64) -> f32 {
-    std.f32.from_bits(read_u32_le(data, off))
-}
-
-/// Parses a binary STL buffer and appends transformed triangles with crease-smoothed normals.
-pub fn append_stl_mesh(
-    mut dst: Vec<RayTri>,
-    stl_bytes: [u8],
-    xform: math.Mat4,
-    mat_id: u16,
-    group_id: u8,
-    crease_deg: f32,
-) fails { CliError } {
-    if stl_bytes.len() < 84u64 {
-        fail CliError.Io { msg: "invalid binary STL (< 84 bytes)" }
-    }
-    let count = read_u32_le(stl_bytes, 80u64).to_u64()
-    if stl_bytes.len() < 84u64 + count * 50u64 {
-        fail CliError.Io { msg: "truncated binary STL (expected $count triangles)" }
-    }
-    let start = dst.len()
-    for i in 0u64..count {
-        let base = 84u64 + i * 50u64
-        let p0 = xform.transform_point3(v3(
-            read_f32_le(stl_bytes, base + 12u64),
-            read_f32_le(stl_bytes, base + 16u64),
-            read_f32_le(stl_bytes, base + 20u64),
-        ))
-        let p1 = xform.transform_point3(v3(
-            read_f32_le(stl_bytes, base + 24u64),
-            read_f32_le(stl_bytes, base + 28u64),
-            read_f32_le(stl_bytes, base + 32u64),
-        ))
-        let p2 = xform.transform_point3(v3(
-            read_f32_le(stl_bytes, base + 36u64),
-            read_f32_le(stl_bytes, base + 40u64),
-            read_f32_le(stl_bytes, base + 44u64),
-        ))
-        let n = v3_norm(p1.sub(p0).cross(p2.sub(p0)))
-        dst.push(RayTri {
-            v0: p0, v1: p1, v2: p2,
-            n0: n, n1: n, n2: n,
-            uv0: math.Vec2.ZERO, uv1: math.Vec2.ZERO, uv2: math.Vec2.ZERO,
-            mat_id, group_id, has_uv: false,
-        })
-    }
-    smooth_tri_normals(mut dst, start, dst.len(), crease_deg)
-}
-
-// ---- Parametric Primitive & Module Mesh Builders ----------------------------
-
-priv fn push_tri(
-    mut dst: Vec<RayTri>,
-    xform: math.Mat4,
-    a: math.Vec3,
-    b: math.Vec3,
-    c: math.Vec3,
-    mat_id: u16,
-    group_id: u8,
-) {
-    let p0 = xform.transform_point3(a)
-    let p1 = xform.transform_point3(b)
-    let p2 = xform.transform_point3(c)
-    let n = v3_norm(p1.sub(p0).cross(p2.sub(p0)))
-    dst.push(RayTri {
-        v0: p0, v1: p1, v2: p2,
-        n0: n, n1: n, n2: n,
-        uv0: math.Vec2.ZERO, uv1: math.Vec2.ZERO, uv2: math.Vec2.ZERO,
-        mat_id, group_id, has_uv: false,
-    })
-}
-
-priv fn push_quad(
-    mut dst: Vec<RayTri>,
-    xform: math.Mat4,
-    a: math.Vec3,
-    b: math.Vec3,
-    c: math.Vec3,
-    d: math.Vec3,
-    mat_id: u16,
-    group_id: u8,
-) {
-    push_tri(mut dst, xform, a, b, c, mat_id, group_id)
-    push_tri(mut dst, xform, a, c, d, mat_id, group_id)
-}
-
-priv fn append_box(
-    mut dst: Vec<RayTri>,
-    xform: math.Mat4,
-    wx: f32,
-    wy: f32,
-    wz: f32,
-    cx: f32,
-    cy: f32,
-    cz: f32,
-    mat_id: u16,
-    group_id: u8,
-) {
-    let x0 = cx - wx * 0.5f32
-    let x1 = cx + wx * 0.5f32
-    let y0 = cy - wy * 0.5f32
-    let y1 = cy + wy * 0.5f32
-    let z0 = cz - wz * 0.5f32
-    let z1 = cz + wz * 0.5f32
-    let p0 = v3(x0, y0, z0)
-    let p1 = v3(x1, y0, z0)
-    let p2 = v3(x1, y1, z0)
-    let p3 = v3(x0, y1, z0)
-    let p4 = v3(x0, y0, z1)
-    let p5 = v3(x1, y0, z1)
-    let p6 = v3(x1, y1, z1)
-    let p7 = v3(x0, y1, z1)
-    push_quad(mut dst, xform, p0, p3, p2, p1, mat_id, group_id)
-    push_quad(mut dst, xform, p4, p5, p6, p7, mat_id, group_id)
-    push_quad(mut dst, xform, p0, p1, p5, p4, mat_id, group_id)
-    push_quad(mut dst, xform, p2, p3, p7, p6, mat_id, group_id)
-    push_quad(mut dst, xform, p0, p4, p7, p3, mat_id, group_id)
-    push_quad(mut dst, xform, p1, p2, p6, p5, mat_id, group_id)
-}
-
-priv fn append_frustum(
-    mut dst: Vec<RayTri>,
-    xform: math.Mat4,
-    r0: f32,
-    r1: f32,
-    z0: f32,
-    z1: f32,
-    segs: u32,
-    cap0: bool,
-    cap1: bool,
-    flip_side: bool,
-    mat_id: u16,
-    group_id: u8,
-    crease_deg: f32,
-) {
-    let start = dst.len()
-    let step = (2.0f32 * RAY_PI) / segs.to_f32()
-    for i in 0u32..segs {
-        let a0 = i.to_f32() * step
-        let a1 = ((i + 1u32) % segs).to_f32() * step
-        let c0 = std.f32.cos(a0)
-        let s0 = std.f32.sin(a0)
-        let c1 = std.f32.cos(a1)
-        let s1 = std.f32.sin(a1)
-        let pa0 = v3(r0 * c0, r0 * s0, z0)
-        let pb0 = v3(r0 * c1, r0 * s1, z0)
-        let pa1 = v3(r1 * c0, r1 * s0, z1)
-        let pb1 = v3(r1 * c1, r1 * s1, z1)
-        if flip_side {
-            push_quad(mut dst, xform, pa0, pa1, pb1, pb0, mat_id, group_id)
-        } else {
-            push_quad(mut dst, xform, pa0, pb0, pb1, pa1, mat_id, group_id)
-        }
-        if cap0 && r0 > 1.0e-5f32 {
-            push_tri(mut dst, xform, v3(0.0f32, 0.0f32, z0), pb0, pa0, mat_id, group_id)
-        }
-        if cap1 && r1 > 1.0e-5f32 {
-            push_tri(mut dst, xform, v3(0.0f32, 0.0f32, z1), pa1, pb1, mat_id, group_id)
+/// Resolves the Bloodshot repository checkout from `LARK_BLOODSHOT_DIR`, sibling `../bloodshot`,
+/// or `$HOME/dev/bloodshot`.
+pub fn resolve_bloodshot_dir(repo_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("LARK_BLOODSHOT_DIR") is .Some(v) {
+        let trimmed = v.trim()
+        if !trimmed.is_empty() && ((try std.sys.Fs.exists(std.path.join(trimmed, "scripts/bloodshot"))).ok() ?? false) {
+            return .Some(trimmed)
         }
     }
-    smooth_tri_normals(mut dst, start, dst.len(), crease_deg)
-}
-
-priv fn append_annulus(
-    mut dst: Vec<RayTri>,
-    xform: math.Mat4,
-    r_in: f32,
-    r_out: f32,
-    z0: f32,
-    z1: f32,
-    segs: u32,
-    mat_id: u16,
-    group_id: u8,
-) {
-    let start = dst.len()
-    let step = (2.0f32 * RAY_PI) / segs.to_f32()
-    for i in 0u32..segs {
-        let a0 = i.to_f32() * step
-        let a1 = ((i + 1u32) % segs).to_f32() * step
-        let c0 = std.f32.cos(a0)
-        let s0 = std.f32.sin(a0)
-        let c1 = std.f32.cos(a1)
-        let s1 = std.f32.sin(a1)
-        let oi0 = v3(r_out * c0, r_out * s0, z0)
-        let oj0 = v3(r_out * c1, r_out * s1, z0)
-        let oi1 = v3(r_out * c0, r_out * s0, z1)
-        let oj1 = v3(r_out * c1, r_out * s1, z1)
-        let ii0 = v3(r_in * c0, r_in * s0, z0)
-        let ij0 = v3(r_in * c1, r_in * s1, z0)
-        let ii1 = v3(r_in * c0, r_in * s0, z1)
-        let ij1 = v3(r_in * c1, r_in * s1, z1)
-        push_quad(mut dst, xform, oi0, oj0, oj1, oi1, mat_id, group_id)
-        push_quad(mut dst, xform, ij0, ii0, ii1, ij1, mat_id, group_id)
-        push_quad(mut dst, xform, ii1, oi1, oj1, ij1, mat_id, group_id)
-        push_quad(mut dst, xform, oi0, ii0, ij0, oj0, mat_id, group_id)
-    }
-    smooth_tri_normals(mut dst, start, dst.len(), 38.0f32)
-}
-
-priv fn append_lcd_disc(
-    mut dst: Vec<RayTri>,
-    xform: math.Mat4,
-    radius: f32,
-    z: f32,
-    segs: u32,
-    group_id: u8,
-) {
-    let step = (2.0f32 * RAY_PI) / segs.to_f32()
-    let center = xform.transform_point3(v3(0.0f32, 0.0f32, z))
-    let n_ref = v3_norm(xform.transform_vector3(math.Vec3.Z))
-    for i in 0u32..segs {
-        let a0 = i.to_f32() * step
-        let a1 = ((i + 1u32) % segs).to_f32() * step
-        let c0 = std.f32.cos(a0)
-        let s0 = std.f32.sin(a0)
-        let c1 = std.f32.cos(a1)
-        let s1 = std.f32.sin(a1)
-        let p1 = xform.transform_point3(v3(radius * c0, radius * s0, z))
-        let p2 = xform.transform_point3(v3(radius * c1, radius * s1, z))
-        dst.push(RayTri {
-            v0: center, v1: p1, v2: p2,
-            n0: n_ref, n1: n_ref, n2: n_ref,
-            uv0: math.Vec2.new(0.5f32, 0.5f32),
-            uv1: math.Vec2.new(0.5f32 + 0.5f32 * c0, 0.5f32 - 0.5f32 * s0),
-            uv2: math.Vec2.new(0.5f32 + 0.5f32 * c1, 0.5f32 - 0.5f32 * s1),
-            mat_id: MAT_LCD_FACE, group_id, has_uv: true,
-        })
-    }
-}
-
-/// Seamless curved L-sweep Braun studio cyclorama (group_id = 0).
-priv fn append_cyclorama(
-    mut dst: Vec<RayTri>,
-    xform: math.Mat4,
-    width: f32,
-    depth_front: f32,
-    depth_back: f32,
-    wall_h: f32,
-    radius: f32,
-    z_floor: f32,
-) {
-    let start = dst.len()
-    let ys: Vec<f32> = Vec.with_capacity(28)
-    let zs: Vec<f32> = Vec.with_capacity(28)
-    ys.push(-depth_front)
-    zs.push(z_floor)
-    ys.push(depth_back - radius)
-    zs.push(z_floor)
-    let segs: u32 = 20u32
-    for i in 1u32..=segs {
-        let a = -RAY_PI * 0.5f32 + (RAY_PI * 0.5f32) * (i.to_f32() / segs.to_f32())
-        ys.push(depth_back - radius + radius * std.f32.cos(a))
-        zs.push(z_floor + radius + radius * std.f32.sin(a))
-    }
-    ys.push(depth_back)
-    zs.push(z_floor + wall_h)
-
-    let hw = width * 0.5f32
-    for k in 0u64..(ys.len() - 1u64) {
-        let y0 = ys[k]
-        let z0 = zs[k]
-        let y1 = ys[k + 1u64]
-        let z1 = zs[k + 1u64]
-        push_quad(
-            mut dst,
-            xform,
-            v3(-hw, y0, z0),
-            v3(hw, y0, z0),
-            v3(hw, y1, z1),
-            v3(-hw, y1, z1),
-            MAT_FLOOR,
-            0u8,
-        )
-    }
-    smooth_tri_normals(mut dst, start, dst.len(), 85.0f32)
-}
-
-/// Dayton Audio ND65-4 2.5" aluminum-cone driver (`+Z` faces FORWARD into hex grille).
-priv fn append_dayton_nd65(mut dst: Vec<RayTri>, xform: math.Mat4, frame_mat: u16, full_rear: bool, group_id: u8) {
-    append_annulus(mut dst, xform, 25.0f32, 31.2f32, -3.2f32, 0.0f32, 48u32, frame_mat, group_id)
-    append_annulus(mut dst, xform, 22.5f32, 25.4f32, -2.5f32, 0.6f32, 48u32, MAT_RUBBER, group_id)
-    // Concave metallic aluminum cone facing +Z (forward!)
-    append_frustum(mut dst, xform, 9.5f32, 22.8f32, -11.5f32, -0.8f32, 48u32, false, false, true, MAT_CONE_ALU, group_id, 55.0f32)
-    // Center aluminum dome dust cap
-    let dome_start = dst.len()
-    let rings: u32 = 6u32
-    for k in 0u32..rings {
-        let t0 = k.to_f32() / rings.to_f32()
-        let t1 = (k + 1u32).to_f32() / rings.to_f32()
-        let a0 = t0 * RAY_PI * 0.48f32
-        let a1 = t1 * RAY_PI * 0.48f32
-        let r0 = 9.8f32 * std.f32.sin(a0)
-        let r1 = 9.8f32 * std.f32.sin(a1)
-        let z0 = -11.5f32 + 3.4f32 * std.f32.cos(a0)
-        let z1 = -11.5f32 + 3.4f32 * std.f32.cos(a1)
-        let ra = if r1 > 0.05f32 { r1 } else { 0.05f32 }
-        let rb = if r0 > 0.05f32 { r0 } else { 0.05f32 }
-        append_frustum(mut dst, xform, ra, rb, z1, z0, 32u32, false, false, false, MAT_CONE_ALU, group_id, 0.0f32)
-    }
-    smooth_tri_normals(mut dst, dome_start, dst.len(), 60.0f32)
-
-    if full_rear {
-        append_frustum(mut dst, xform, 19.5f32, 26.5f32, -20.0f32, -3.2f32, 24u32, true, false, false, frame_mat, group_id, 35.0f32)
-        for a in [45.0f32, 135.0f32, 225.0f32, 315.0f32] {
-            let em = xform.mul(math.Mat4.from_rotation_z(deg2rad(a)))
-            append_box(mut dst, em, 11.0f32, 11.0f32, 2.8f32, 33.0f32, 0.0f32, -1.6f32, frame_mat, group_id)
+    let candidates: Vec<str> = [std.path.join(repo_dir, "../bloodshot")]
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let h = home.trim()
+        if !h.is_empty() {
+            candidates.push(std.path.join(h, "dev/bloodshot"))
         }
-        append_frustum(mut dst, xform, 17.2f32, 17.8f32, -36.5f32, -19.5f32, 32u32, true, true, false, MAT_PCB_BLACK, group_id, 40.0f32)
-        append_frustum(mut dst, xform, 15.0f32, 17.2f32, -38.5f32, -36.5f32, 32u32, true, false, false, MAT_PCB_BLACK, group_id, 40.0f32)
-        append_box(mut dst, xform, 1.4f32, 4.2f32, 6.5f32, -19.5f32, 5.0f32, -24.0f32, MAT_BRASS, group_id)
-        append_box(mut dst, xform, 1.4f32, 4.2f32, 6.5f32, -19.5f32, -5.0f32, -24.0f32, MAT_BRASS, group_id)
     }
-}
-
-priv fn append_sk6812_ring(mut dst: Vec<RayTri>, xform: math.Mat4, group_id: u8) {
-    append_annulus(mut dst, xform, 18.5f32, 25.0f32, -1.6f32, 0.0f32, 48u32, MAT_PCB_WHITE, group_id)
-    for i in 0u32..12u32 {
-        let m = xform
-            .mul(math.Mat4.from_rotation_z(deg2rad(i.to_f32() * 30.0f32)))
-            .mul(math.Mat4.from_translation(v3(21.75f32, 0.0f32, 0.0f32)))
-        append_box(mut dst, m, 4.6f32, 4.6f32, 1.4f32, 0.0f32, 0.0f32, 0.7f32, MAT_PCB_WHITE, group_id)
-        append_frustum(mut dst, m, 1.65f32, 1.65f32, 1.35f32, 1.55f32, 14u32, false, true, false, MAT_PHOSPHOR, group_id, 35.0f32)
+    for cand in candidates {
+        if (try std.sys.Fs.exists(std.path.join(cand, "scripts/bloodshot"))).ok() ?? false {
+            return .Some(cand.clone())
+        }
     }
+    .None
 }
 
-priv fn append_waveshare_lcd(mut dst: Vec<RayTri>, xform: math.Mat4, group_id: u8) {
-    append_frustum(mut dst, xform, 19.0f32, 19.0f32, -3.2f32, -1.4f32, 48u32, true, true, false, MAT_PCB_BLACK, group_id, 35.0f32)
-    append_frustum(mut dst, xform, 18.6f32, 18.4f32, -1.4f32, 0.0f32, 48u32, false, true, false, MAT_PA12_SLATE, group_id, 35.0f32)
-    append_box(mut dst, xform, 12.5f32, 5.0f32, 2.8f32, 0.0f32, -15.5f32, -4.6f32, MAT_PCB_WHITE, group_id)
-    append_lcd_disc(mut dst, xform, 16.8f32, 0.15f32, 48u32, group_id)
-}
-
-priv fn append_respeaker(mut dst: Vec<RayTri>, xform: math.Mat4, group_id: u8) {
-    append_box(mut dst, xform, 86.0f32, 35.0f32, 1.6f32, 0.0f32, 0.0f32, 0.0f32, MAT_PCB_TEAL, group_id)
-    // 2x brass MEMS mic cans on top face at +/-35.25 mm pitch
-    append_box(mut dst, xform, 4.5f32, 3.6f32, 1.8f32, -35.25f32, 0.0f32, 1.7f32, MAT_BRASS, group_id)
-    append_box(mut dst, xform, 4.5f32, 3.6f32, 1.8f32, 35.25f32, 0.0f32, 1.7f32, MAT_BRASS, group_id)
-    append_box(mut dst, xform, 36.0f32, 2.4f32, 1.8f32, 0.0f32, 14.5f32, -1.7f32, MAT_BRASS, group_id)
-    // XMOS XU316 & amp ICs + white 2-pin 5W JST speaker socket
-    append_box(mut dst, xform, 9.0f32, 9.0f32, 1.6f32, -6.0f32, 0.0f32, -1.6f32, MAT_PCB_BLACK, group_id)
-    append_box(mut dst, xform, 5.5f32, 5.5f32, 1.3f32, 14.0f32, -4.0f32, -1.45f32, MAT_PCB_BLACK, group_id)
-    append_box(mut dst, xform, 6.5f32, 4.5f32, 3.2f32, 22.0f32, 7.0f32, -2.4f32, MAT_PCB_BLACK, group_id)
-    append_box(mut dst, xform, 8.5f32, 6.5f32, 5.2f32, 34.0f32, 9.5f32, -3.4f32, MAT_PCB_WHITE, group_id)
-}
-
-priv fn append_esp32_c5(mut dst: Vec<RayTri>, xform: math.Mat4, group_id: u8) {
-    append_box(mut dst, xform, PUCK_C5_W, PUCK_C5_D, 1.6f32, 0.0f32, 0.0f32, 0.0f32, MAT_PCB_BLUE, group_id)
-    append_box(mut dst, xform, 18.5f32, 15.5f32, 3.2f32, 15.5f32, 0.0f32, 2.4f32, MAT_STEEL, group_id)
-    append_box(mut dst, xform, 7.5f32, 9.0f32, 3.3f32, -PUCK_C5_W * 0.5f32 + 3.2f32, 0.0f32, 2.45f32, MAT_STEEL, group_id)
-    let ipex_m = xform.mul(math.Mat4.from_translation(v3(27.5f32, 0.0f32, 0.0f32)))
-    append_frustum(mut dst, ipex_m, 1.5f32, 1.5f32, 0.8f32, 2.4f32, 14u32, false, true, false, MAT_BRASS, group_id, 35.0f32)
-    append_box(mut dst, xform, 46.0f32, 2.6f32, 5.2f32, -2.0f32, -10.8f32, -3.4f32, MAT_PCB_BLACK, group_id)
-    append_box(mut dst, xform, 46.0f32, 2.6f32, 5.2f32, -2.0f32, 10.8f32, -3.4f32, MAT_PCB_BLACK, group_id)
-    append_box(mut dst, xform, 5.0f32, 5.0f32, 1.2f32, -12.0f32, 0.0f32, 1.4f32, MAT_PCB_BLACK, group_id)
-}
-
-priv fn append_ec11(mut dst: Vec<RayTri>, xform: math.Mat4, group_id: u8) {
-    append_box(mut dst, xform, 12.0f32, 12.2f32, 6.4f32, 0.0f32, 0.0f32, -3.2f32, MAT_STEEL, group_id)
-    append_box(mut dst, xform, 11.6f32, 11.8f32, 1.8f32, 0.0f32, 0.0f32, -7.2f32, MAT_EC11_BLUE, group_id)
-    append_frustum(mut dst, xform, 3.5f32, 3.5f32, 0.0f32, 5.0f32, 20u32, false, true, false, MAT_STEEL, group_id, 35.0f32)
-    append_frustum(mut dst, xform, 3.0f32, 3.0f32, 5.0f32, 14.5f32, 20u32, false, true, false, MAT_STEEL, group_id, 35.0f32)
-}
-
-priv fn append_mute_switch(mut dst: Vec<RayTri>, xform: math.Mat4, group_id: u8) {
-    append_box(mut dst, xform, 5.6f32, 12.6f32, 5.2f32, 0.0f32, 0.0f32, -4.0f32, MAT_STEEL, group_id)
-    append_box(mut dst, xform, 5.2f32, 19.2f32, 1.0f32, 0.0f32, 0.0f32, -1.8f32, MAT_STEEL, group_id)
-    append_box(mut dst, xform, 2.0f32, 2.0f32, 2.4f32, 0.0f32, 0.0f32, -0.4f32, MAT_RUBBER, group_id)
-    for dy in [-2.5f32, 0.0f32, 2.5f32] {
-        append_box(mut dst, xform, 0.6f32, 0.9f32, 3.2f32, 0.0f32, dy, -8.0f32, MAT_STEEL, group_id)
+priv fn apply_bloodshot_env(mut cmd: std.sys.Command, extra: [(str, str)]) needs { std.sys.Env, std.sys.Fs } {
+    let overrides: Vec<(str, str)> = []
+    for pair in extra {
+        overrides.push((pair.0.clone(), pair.1.clone()))
     }
-}
-
-priv fn append_fpc_antenna(mut dst: Vec<RayTri>, xform: math.Mat4, group_id: u8) {
-    append_box(mut dst, xform, 52.0f32, 16.0f32, 0.5f32, 0.0f32, 0.0f32, 0.0f32, MAT_KAPTON, group_id)
-    append_box(mut dst, xform, 46.0f32, 2.2f32, 0.25f32, 0.0f32, 5.2f32, 0.32f32, MAT_COPPER, group_id)
-    append_box(mut dst, xform, 20.0f32, 2.2f32, 0.25f32, -13.0f32, 0.5f32, 0.32f32, MAT_COPPER, group_id)
-    append_box(mut dst, xform, 22.0f32, 2.2f32, 0.25f32, 12.0f32, -4.8f32, 0.32f32, MAT_COPPER, group_id)
-    append_box(mut dst, xform, 2.2f32, 11.5f32, 0.25f32, -22.0f32, 0.5f32, 0.32f32, MAT_COPPER, group_id)
-    append_box(mut dst, xform, 2.2f32, 11.5f32, 0.25f32, 22.0f32, 0.5f32, 0.32f32, MAT_COPPER, group_id)
-    append_box(mut dst, xform, 6.0f32, 5.0f32, 0.4f32, 0.0f32, -4.8f32, 0.35f32, MAT_COPPER, group_id)
-    let cm = xform.mul(math.Mat4.from_translation(v3(0.0f32, -5.0f32, 0.0f32))).mul(math.Mat4.from_rotation_x(deg2rad(90.0f32)))
-    append_frustum(mut dst, cm, 0.65f32, 0.65f32, -24.0f32, 0.0f32, 10u32, true, true, false, MAT_RUBBER, group_id, 30.0f32)
-}
-
-// ---- Studio Softbox Rig & Auto-Fit Camera -----------------------------------
-
-priv fn make_studio_lights(center: math.Vec3, s: f32) -> Vec<AreaLight> {
-    let lights: Vec<AreaLight> = Vec.with_capacity(3)
-    // Wide overhead Braun lightbank (even warm sweep + crisp soft contact shadows)
-    lights.push(AreaLight.new(
-        center.add(v3(0.0f32, -30.0f32 * s, 420.0f32 * s)),
-        center,
-        math.Vec3.Y,
-        320.0f32 * s,
-        260.0f32 * s,
-        v3(1.45f32, 1.42f32, 1.38f32),
-    ))
-    // Sculpted high front-left key softbox
-    lights.push(AreaLight.new(
-        center.add(v3(-320.0f32 * s, -260.0f32 * s, 420.0f32 * s)),
-        center,
-        math.Vec3.Z,
-        180.0f32 * s,
-        130.0f32 * s,
-        v3(1.35f32, 1.30f32, 1.24f32),
-    ))
-    // Rear-top rim strip catching knurled dial & aluminum cone
-    lights.push(AreaLight.new(
-        center.add(v3(60.0f32 * s, 320.0f32 * s, 380.0f32 * s)),
-        center,
-        math.Vec3.Z,
-        260.0f32 * s,
-        90.0f32 * s,
-        v3(1.30f32, 1.32f32, 1.36f32),
-    ))
-    lights
-}
-
-/// Auto-fits a perspective `RayCamera` around `tris[0..subject_end]` to fill `(fit_w, fit_h)` centered at `(cx_goal, cy_goal)`.
-priv fn auto_fit_camera(
-    tris: [RayTri],
-    subject_end: u64,
-    az_deg: f32,
-    el_deg: f32,
-    fov_deg: f32,
-    width: u32,
-    height: u32,
-    fit_w: f32,
-    fit_h: f32,
-    cy_goal: f32,
-    init_dist: f32,
-) -> (RayCamera, math.Vec3) {
-    let az = deg2rad(az_deg)
-    let el = deg2rad(el_deg)
-    let cam_dir = v3(
-        std.f32.sin(az) * std.f32.cos(el),
-        -std.f32.cos(az) * std.f32.cos(el),
-        std.f32.sin(el),
-    )
-
-    let bounds = math.Aabb.EMPTY
-    for i in 0u64..subject_end {
-        bounds = bounds.expand(tris[i].v0).expand(tris[i].v1).expand(tris[i].v2)
-    }
-    let target = bounds.center()
-    let dist = init_dist
-
-    for _ in 0u32..5u32 {
-        let origin = target.add(cam_dir.scale(dist))
-        let cam = RayCamera.new(origin, target, math.Vec3.Z, fov_deg, width, height)
-        let min_x = 1.0e9f32
-        let max_x = -1.0e9f32
-        let min_y = 1.0e9f32
-        let max_y = -1.0e9f32
-        for i in 0u64..subject_end {
-            for p in [tris[i].v0, tris[i].v1, tris[i].v2] {
-                let (px, py) = cam.project(p)
-                if px < min_x { min_x = px }
-                if px > max_x { max_x = px }
-                if py < min_y { min_y = py }
-                if py > max_y { max_y = py }
+    if std.sys.Env.var("HOME") is .Some(home_raw) {
+        let home = home_raw.trim()
+        if !home.is_empty() {
+            let sysroot = std.path.join(home, ".local/opt/bloodshot-sysroot")
+            let ccwrap = std.path.join(sysroot, "ccwrap")
+            if std.sys.Env.var("BLOOD_CC") is .None && ((try std.sys.Fs.exists(ccwrap)).ok() ?? false) {
+                overrides.push(("BLOOD_CC", ccwrap))
             }
-        }
-        let sx = (max_x - min_x) / fit_w
-        let sy = (max_y - min_y) / fit_h
-        let scale_fit = if sx > sy { sx } else { sy }
-        if scale_fit > 0.05f32 {
-            dist *= scale_fit
-        }
-        let cx_err = (min_x + max_x) * 0.5f32 - width.to_f32() * 0.5f32
-        let cy_err = (min_y + max_y) * 0.5f32 - cy_goal
-        let dx_w = cx_err * dist / cam.fx
-        let dy_w = -cy_err * dist / cam.fx
-        target = target.add(cam.right.scale(dx_w)).add(cam.up.scale(dy_w))
-    }
-
-    let final_origin = target.add(cam_dir.scale(dist))
-    (RayCamera.new(final_origin, target, math.Vec3.Z, fov_deg, width, height), target)
-}
-
-// ---- Real `lark_pixel` LCD Texture + Departure Mono 2D Overlay --------------
-
-priv fn load_bundled_departure_font(repo_dir: str) -> Option<lark_pixel.TtfFont> needs { std.sys.Fs } {
-    let p = std.path.join(repo_dir, "assets/fonts/DepartureMono-Regular.woff2")
-    let raw_res = try std.sys.Fs.read(p)
-    let .Ok(raw) = raw_res else { return .None }
-    match (try lark_pixel.TtfFont.parse(move raw)) {
-        .Ok(f) => .Some(move f),
-        .Err(_) => .None,
-    }
-}
-
-/// Renders the genuine 360x360 Lark Braun/TE idle home face (`08:42 · 25° CLEAR`) via `lark_pixel`.
-priv fn render_authentic_lcd_rgba(font_opt: Option<lark_pixel.TtfFont>) -> (Vec<u8>, u32, u32) {
-    let spec = lark_pixel.vocat_spec()
-    let fonts = match font_opt {
-        .Some(f) => lark_pixel.BoardFontSet.from_ttf(f.clone(), .None),
-        .None => lark_pixel.BoardFontSet.bitmap_only(),
-    }
-    let ui = lark_pixel.BoardUiSession.with_fonts(spec, move fonts)
-    let state = lark_pixel.HomeState {
-        status: .Idle,
-        station_name: "Kitchen",
-        clock_text: "08:42",
-        date_text: "FRI 25 DEC",
-        weather_text: "25° CLEAR",
-        show_intercom: true,
-        auto_listen: true,
-    }
-    let screen = ui.render(lark_pixel.BoardScreen.Home { state: move state })
-    (screen.fb.to_rgba(), spec.w, spec.h)
-}
-
-@inline
-priv fn blend_px(mut buf: Vec<u8>, w: u32, h: u32, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
-    if x < 0i32 || y < 0i32 || x >= w.to_i32() || y >= h.to_i32() || a == 0u8 { return }
-    let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
-    if a == 255u8 {
-        buf[off] = r
-        buf[off + 1u64] = g
-        buf[off + 2u64] = b
-        buf[off + 3u64] = 255u8
-        return
-    }
-    let af = a.to_u32()
-    let ia = 255u32 - af
-    buf[off] = ((r.to_u32() * af + buf[off].to_u32() * ia + 127u32) / 255u32).to_u8()
-    buf[off + 1u64] = ((g.to_u32() * af + buf[off + 1u64].to_u32() * ia + 127u32) / 255u32).to_u8()
-    buf[off + 2u64] = ((b.to_u32() * af + buf[off + 2u64].to_u32() * ia + 127u32) / 255u32).to_u8()
-    buf[off + 3u64] = 255u8
-}
-
-priv fn draw_aa_circle(mut buf: Vec<u8>, w: u32, h: u32, cx: f32, cy: f32, rad: f32, r: u8, g: u8, b: u8) {
-    let x0 = std.f32.floor(cx - rad - 1.5f32).to_i32()
-    let x1 = std.f32.ceil(cx + rad + 1.5f32).to_i32()
-    let y0 = std.f32.floor(cy - rad - 1.5f32).to_i32()
-    let y1 = std.f32.ceil(cy + rad + 1.5f32).to_i32()
-    let y = y0
-    while y <= y1 {
-        let dy = y.to_f32() + 0.5f32 - cy
-        let x = x0
-        while x <= x1 {
-            let dx = x.to_f32() + 0.5f32 - cx
-            let dist = std.f32.sqrt(dx * dx + dy * dy)
-            let cov = rad + 0.6f32 - dist
-            if cov > 0.0f32 {
-                let cf = if cov >= 1.0f32 { 1.0f32 } else { cov }
-                blend_px(mut buf, w, h, x, y, r, g, b, (cf * 255.0f32).to_u8())
+            let wgpu = std.path.join(home, ".local/opt/wgpu-29")
+            if std.sys.Env.var("WGPU_HOME") is .None && ((try std.sys.Fs.exists(wgpu)).ok() ?? false) {
+                overrides.push(("WGPU_HOME", wgpu))
             }
-            x += 1i32
-        }
-        y += 1i32
-    }
-}
-
-priv fn draw_aa_line(
-    mut buf: Vec<u8>,
-    w: u32,
-    h: u32,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    thick: f32,
-    r: u8,
-    g: u8,
-    b: u8,
-) {
-    let dx = x1 - x0
-    let dy = y1 - y0
-    let len_sq = dx * dx + dy * dy
-    if len_sq < 1.0e-4f32 { return }
-    let half_t = thick * 0.5f32
-    let bx0 = std.f32.floor((if x0 < x1 { x0 } else { x1 }) - half_t - 1.5f32).to_i32()
-    let bx1 = std.f32.ceil((if x0 > x1 { x0 } else { x1 }) + half_t + 1.5f32).to_i32()
-    let by0 = std.f32.floor((if y0 < y1 { y0 } else { y1 }) - half_t - 1.5f32).to_i32()
-    let by1 = std.f32.ceil((if y0 > y1 { y0 } else { y1 }) + half_t + 1.5f32).to_i32()
-    let inv_lsq = 1.0f32 / len_sq
-    let y = by0
-    while y <= by1 {
-        let py = y.to_f32() + 0.5f32
-        let x = bx0
-        while x <= bx1 {
-            let px = x.to_f32() + 0.5f32
-            let t_raw = ((px - x0) * dx + (py - y0) * dy) * inv_lsq
-            let t = if t_raw < 0.0f32 { 0.0f32 } else if t_raw > 1.0f32 { 1.0f32 } else { t_raw }
-            let qx = x0 + dx * t - px
-            let qy = y0 + dy * t - py
-            let dist = std.f32.sqrt(qx * qx + qy * qy)
-            let cov = half_t + 0.6f32 - dist
-            if cov > 0.0f32 {
-                let cf = if cov >= 1.0f32 { 1.0f32 } else { cov }
-                blend_px(mut buf, w, h, x, y, r, g, b, (cf * 255.0f32).to_u8())
+            let rt_lib = std.path.join(sysroot, "runtime/lib")
+            let steam_rt = std.path.join(home, ".local/share/Steam/steamrt64")
+            let ld_parts: Vec<str> = []
+            if (try std.sys.Fs.exists(rt_lib)).ok() ?? false { ld_parts.push(rt_lib) }
+            if (try std.sys.Fs.exists(steam_rt)).ok() ?? false { ld_parts.push(steam_rt) }
+            if std.sys.Env.var("LD_LIBRARY_PATH") is .Some(prev) && !prev.trim().is_empty() {
+                ld_parts.push(prev.trim())
             }
-            x += 1i32
-        }
-        y += 1i32
-    }
-}
-
-priv fn draw_dashed_line(
-    mut buf: Vec<u8>,
-    w: u32,
-    h: u32,
-    p0: (f32, f32),
-    p1: (f32, f32),
-    r: u8,
-    g: u8,
-    b: u8,
-) {
-    let dx = p1.0 - p0.0
-    let dy = p1.1 - p0.1
-    let dist = std.f32.sqrt(dx * dx + dy * dy)
-    if dist < 2.0f32 { return }
-    let ux = dx / dist
-    let uy = dy / dist
-    let pos = 0.0f32
-    while pos < dist {
-        let seg = if dist - pos < 7.0f32 { dist - pos } else { 7.0f32 }
-        draw_aa_line(
-            mut buf, w, h,
-            p0.0 + ux * pos, p0.1 + uy * pos,
-            p0.0 + ux * (pos + seg), p0.1 + uy * (pos + seg),
-            1.8f32, r, g, b,
-        )
-        pos += 12.0f32
-    }
-}
-
-/// Renders crisp Departure Mono text onto `buf` at `(x, baseline_y)` with optional right/center alignment.
-priv fn draw_font_text(
-    mut buf: Vec<u8>,
-    w: u32,
-    h: u32,
-    font_opt: Option<lark_pixel.TtfFont>,
-    text: str,
-    x_in: f32,
-    y_top: f32,
-    px_size: f32,
-    align: u8,
-    r: u8,
-    g: u8,
-    b: u8,
-) {
-    let .Some(font) = font_opt else { return }
-    let shaped = font.shape_str(text, px_size)
-    let total_w = font.measure_str(text, px_size)
-    let (ascent, _, _, _) = font.vmetrics(px_size)
-    let pen_x = if align == 1u8 {
-        x_in - total_w * 0.5f32
-    } else if align == 2u8 {
-        x_in - total_w
-    } else {
-        x_in
-    }
-    let baseline = y_top + ascent
-    for sg in shaped {
-        let rg = font.rasterize_glyph(sg.gid, px_size)
-        let gx0 = std.f32.round(pen_x + sg.x_offset).to_i32() + rg.offset_x
-        let gy0 = std.f32.round(baseline - sg.y_offset).to_i32() + rg.offset_y
-        for ry in 0u32..rg.h {
-            for rx in 0u32..rg.w {
-                let cov = rg.alpha[ry.to_u64() * rg.w.to_u64() + rx.to_u64()]
-                if cov > 0u8 {
-                    blend_px(mut buf, w, h, gx0 + rx.to_i32(), gy0 + ry.to_i32(), r, g, b, cov)
+            if !ld_parts.is_empty() {
+                let joined: str = ""
+                for i in 0u64..ld_parts.len() {
+                    if i > 0u64 { joined.push(":") }
+                    joined.push(ld_parts[i])
                 }
-            }
-        }
-        pen_x += sg.x_advance
-    }
-}
-
-// ---- Visibility Anchor Finder + Exploded Callout Spec -----------------------
-
-priv struct CalloutSpec {
-    title: str
-    sub: str
-    ax: f32
-    ay: f32
-}
-
-priv fn find_group_anchor(
-    ids: [u8],
-    id_w: u32,
-    id_h: u32,
-    scale: f32,
-    gid: u8,
-    prefer_top: bool,
-) -> (u64, f32, f32) fails { CliError } {
-    let xs: Vec<u32> = Vec.with_capacity(512)
-    let ys: Vec<u32> = Vec.with_capacity(512)
-    for y in 0u32..id_h {
-        for x in 0u32..id_w {
-            if ids[y.to_u64() * id_w.to_u64() + x.to_u64()] == gid {
-                xs.push(x)
-                ys.push(y)
+                overrides.push(("LD_LIBRARY_PATH", joined))
             }
         }
     }
-    let cnt = xs.len()
-    if cnt < 100u64 {
-        fail CliError.Io { msg: "exploded visibility audit failed: group $gid has only $cnt visible pixels" }
-    }
-    let min_y = ys[0]
-    let max_y = ys[cnt - 1u64]
-    let y_cut = if prefer_top {
-        min_y + ((max_y - min_y) * 18u32) / 100u32
-    } else {
-        min_y + ((max_y - min_y) * 82u32) / 100u32
-    }
-    let sum_x: f64 = 0.0
-    let sum_y: f64 = 0.0
-    let sel_n: u64 = 0u64
-    for i in 0u64..cnt {
-        let keep = if prefer_top { ys[i] <= y_cut } else { ys[i] >= y_cut }
-        if keep {
-            sum_x += xs[i].to_f64()
-            sum_y += ys[i].to_f64()
-            sel_n += 1u64
+    if overrides.is_empty() { return }
+    let entries: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let skip = false
+        for i in 0u64..overrides.len() {
+            if overrides[i].0 == pair.0 { skip = true }
+        }
+        if !skip {
+            entries.push("${pair.0}=${pair.1}")
         }
     }
-    let ax = ((sum_x / sel_n.to_f64()) * scale.to_f64()).to_f32()
-    let ay = ((sum_y / sel_n.to_f64()) * scale.to_f64()).to_f32()
-    (cnt * 4u64, ax, ay)
-}
-
-priv fn sort_callouts_by_x(mut items: Vec<CalloutSpec>) {
-    let n = items.len()
-    for i in 0u64..n {
-        for j in (i + 1u64)..n {
-            if items[j].ax < items[i].ax {
-                let tmp = CalloutSpec {
-                    title: items[i].title.clone(),
-                    sub: items[i].sub.clone(),
-                    ax: items[i].ax,
-                    ay: items[i].ay,
-                }
-                items[i] = CalloutSpec {
-                    title: items[j].title.clone(),
-                    sub: items[j].sub.clone(),
-                    ax: items[j].ax,
-                    ay: items[j].ay,
-                }
-                items[j] = move tmp
-            }
-        }
+    for i in 0u64..overrides.len() {
+        entries.push("${overrides[i].0}=${overrides[i].1}")
     }
+    cmd.env = .Some(move entries)
 }
 
-priv fn read_stl_file(cad_dir: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { CliError } {
-    let p = std.path.join(cad_dir, name)
+priv fn run_checked(cmd: std.sys.Command, label: str) -> str needs { std.sys.Process } fails { CliError } {
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "$label failed to start: ${kind.message()}" },
+    }
+    if !(out.status is .Code { code: 0u8 }) {
+        let detail = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+        fail CliError.Io { msg: "$label failed: $detail" }
+    }
+    out.stdout
+}
+
+priv fn gzip_file(src: str, dst: str) needs { std.sys.Process } fails { CliError } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", "gzip -9 -c \"$1\" > \"$2.tmp\" && mv \"$2.tmp\" \"$2\"", "sh", src.clone(), dst.clone()]
+    let _ = run_checked(cmd, "gzip")?
+}
+
+priv fn encode_jpeg(png_path: str, jpg_path: str) needs { std.sys.Process } fails { CliError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-y", "-loglevel", "error", "-i", png_path.clone(), "-q:v", "2", jpg_path.clone()]
+    let _ = run_checked(cmd, "ffmpeg JPEG encode")?
+}
+
+/// Compiles `hardware/lark-puck/bloodshot/lark_puck.blood` via Bloodshot, exports
+/// all 7 JLC3DP-ready watertight STLs + `lark_puck_rev_h.glb.gz`, and path-traces
+/// `puck_hero.jpg` and `puck_exploded.jpg` on GPU.
+pub fn run_puck_render(repo_dir: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let film_src = std.path.join(repo_dir, "hardware/lark-puck/bloodshot/lark_puck.blood")
+    if !((try std.sys.Fs.exists(film_src)).ok() ?? false) {
+        fail CliError.Io { msg: "missing Bloodshot model: $film_src" }
+    }
+    let bs_dir = match resolve_bloodshot_dir(repo_dir) {
+        .Some(d) => d,
+        .None => fail CliError.Io {
+            msg: "Bloodshot checkout not found (set LARK_BLOODSHOT_DIR or clone https://github.com/anomalyco/bloodshot next to lark)",
+        },
+    }
+
+    let film_bytes = try {
+        std.sys.Fs.read(film_src)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "failed reading $film_src: ${kind.message()}" },
+    }
+    let film_dst = std.path.join(bs_dir, "src/examples/flagship/lark_puck.blood")
     try {
-        std.sys.Fs.read(p)?
+        std.sys.Fs.write_atomic(film_dst, film_bytes.view_of())?
     } catch {
-        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to read CAD STL $p" },
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "failed staging $film_dst: ${kind.message()}" },
     }
-}
 
-priv fn save_jpeg(path: str, w: u32, h: u32, move rgba: Vec<u8>, quality: u32) -> u64 needs { std.sys.Fs } fails { CliError } {
-    let img = image.Image { w, h, pixels: move rgba }
-    let encoded = try {
-        image.jpeg_encode_420(img, quality)?
-    } catch {
-        _ => fail CliError.Io { msg: "JPEG encode failed for $path" },
-    }
-    let sz = encoded.len()
-    try {
-        std.sys.Fs.write(path, encoded)?
-    } catch {
-        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to write $path" },
-    }
-    sz
-}
+    // 1. Compile native GPU Bloodshot film binary
+    let build_cmd = std.sys.command("./scripts/bloodshot")
+    build_cmd.cwd = bs_dir.clone()
+    build_cmd.args = ["build", "lark_puck"]
+    apply_bloodshot_env(mut build_cmd, [])
+    let _ = run_checked(build_cmd, "bloodshot build lark_puck")?
 
-// ---- Main Entry: `lark puck-render [repo-dir]` ------------------------------
+    let bin = std.path.join(bs_dir, "target/lark_puck")
+    let lint_cmd = std.sys.command(bin)
+    lint_cmd.cwd = bs_dir.clone()
+    lint_cmd.args = ["--lint"]
+    apply_bloodshot_env(mut lint_cmd, [])
+    let _ = run_checked(lint_cmd, "lark_puck --lint")?
 
-/// Path-traces `hardware/lark-puck/renders/puck_hero.jpg` and `puck_exploded.jpg`
-/// directly from the 7 compiled OpenSCAD STLs in pure Blood (zero Python / zero FFI).
-pub fn run_puck_render(repo_dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { CliError } {
-    let t0_ns = std.sys.Clock.now()
     let cad_dir = std.path.join(repo_dir, "hardware/lark-puck/cad")
-    let out_dir = std.path.join(repo_dir, "hardware/lark-puck/renders")
+    let renders_dir = std.path.join(repo_dir, "hardware/lark-puck/renders")
+    let stage_dir = "/tmp/opencode/lark-puck-stage"
+    try {
+        std.sys.Fs.make_dir_all(cad_dir)?
+        std.sys.Fs.make_dir_all(renders_dir)?
+        std.sys.Fs.make_dir_all(stage_dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "failed creating output dirs: ${kind.message()}" },
+    }
 
-    let stl_unibody = read_stl_file(cad_dir, "01_unibody_monolith.stl")?
-    let stl_back = read_stl_file(cad_dir, "02_rear_service_plate.stl")?
-    let stl_diff = read_stl_file(cad_dir, "03_screen_halo_diffuser.stl")?
-    let stl_knob = read_stl_file(cad_dir, "04_knurled_volume_knob.stl")?
-    let stl_mute = read_stl_file(cad_dir, "05_braun_mute_slider_cap.stl")?
-    let stl_clamp = read_stl_file(cad_dir, "06_respeaker_clamp_bar.stl")?
-    let stl_strap = read_stl_file(cad_dir, "07_lcd_ring_strap.stl")?
+    // 2. Export 7 watertight binary STLs + product-only GLB
+    let glb_raw = std.path.join(stage_dir, "lark_puck_rev_h.glb")
+    let cad_cmd = std.sys.command(bin)
+    cad_cmd.cwd = bs_dir.clone()
+    cad_cmd.args = ["--set", "cad_only=true", "--export-glb", glb_raw.clone(), "--at", "f0"]
+    apply_bloodshot_env(mut cad_cmd, [("LARK_PUCK_EXPORT_STLS", stage_dir.clone())])
+    let cad_log = run_checked(cad_cmd, "lark_puck CAD export")?
 
-    let font_opt = load_bundled_departure_font(repo_dir)
-    let (lcd_rgba, lcd_w, lcd_h) = render_authentic_lcd_rgba(font_opt)
-
-    let w: u32 = 1600u32
-    let h: u32 = 900u32
-    let workers: u32 = 16u32
-
-    // ==================== 1. STUDIO HERO RENDER ====================
-    let hero_tris: Vec<RayTri> = Vec.with_capacity(14000)
-    let m_h_diff = mat_front_plane(-PUCK_CIRCLE_X, PUCK_H * 0.5f32).mul(math.Mat4.from_translation(v3(0.0f32, 0.0f32, -3.4f32)))
-    let m_h_knob = math.Mat4.from_translation(v3(PUCK_CIRCLE_X, 18.0f32, PUCK_H + 0.5f32))
-    let m_h_mute = math.Mat4.from_translation(v3(-PUCK_W * 0.5f32 + PUCK_WALL, PUCK_MUTE_Y, PUCK_MUTE_Z))
-        .mul(math.Mat4.from_rotation_x(deg2rad(90.0f32)))
-        .mul(math.Mat4.from_rotation_z(deg2rad(-90.0f32)))
-    let m_h_back = math.Mat4.from_translation(v3(0.0f32, PUCK_D * 0.5f32, PUCK_H * 0.5f32))
-        .mul(math.Mat4.from_rotation_x(deg2rad(90.0f32)))
-    let m_h_spk = mat_front_plane(PUCK_CIRCLE_X, PUCK_H * 0.5f32).mul(math.Mat4.from_translation(v3(0.0f32, 0.0f32, -4.4f32)))
-
-    append_stl_mesh(mut hero_tris, stl_unibody.view_of(), math.Mat4.IDENTITY, MAT_PA12_DARK, GRP_UNIBODY, 32.0f32)?
-    append_stl_mesh(mut hero_tris, stl_back.view_of(), m_h_back, MAT_PA12_DARK, GRP_REAR_PLATE, 32.0f32)?
-    append_stl_mesh(mut hero_tris, stl_diff.view_of(), m_h_diff, MAT_HALO_HERO, GRP_DIFFUSER, 45.0f32)?
-    append_stl_mesh(mut hero_tris, stl_knob.view_of(), m_h_knob, MAT_ALUMINUM, GRP_KNOB, 35.0f32)?
-    append_stl_mesh(mut hero_tris, stl_mute.view_of(), m_h_mute, MAT_ORANGE, GRP_MUTE, 25.0f32)?
-    append_lcd_disc(mut hero_tris, mat_front_plane(-PUCK_CIRCLE_X, PUCK_H * 0.5f32), 17.1f32, -1.6f32, 56u32, GRP_LCD_STACK)
-    append_dayton_nd65(mut hero_tris, m_h_spk, MAT_RUBBER, false, GRP_SPEAKER)
-    for fx in [-70.0f32, 70.0f32] {
-        for fy in [-34.0f32, 34.0f32] {
-            append_frustum(mut hero_tris, math.Mat4.from_translation(v3(fx, fy, 0.0f32)), 6.4f32, 6.4f32, -0.3f32, 1.8f32, 18u32, true, false, false, MAT_RUBBER, GRP_UNIBODY, 35.0f32)
+    gzip_file(std.path.join(stage_dir, "01_unibody_monolith.stl"), std.path.join(cad_dir, "01_unibody_monolith.stl.gz"))?
+    gzip_file(glb_raw, std.path.join(cad_dir, "lark_puck_rev_h.glb.gz"))?
+    for part in [
+        "02_rear_service_plate.stl",
+        "03_screen_halo_diffuser.stl",
+        "04_knurled_volume_knob.stl",
+        "05_braun_mute_slider_cap.stl",
+        "06_respeaker_clamp_bar.stl",
+        "07_lcd_ring_strap.stl",
+    ] {
+        let data = try {
+            std.sys.Fs.read(std.path.join(stage_dir, part))?
+        } catch {
+            std.sys.IoError { kind, .. } => fail CliError.Io { msg: "failed reading exported $part: ${kind.message()}" },
         }
-    }
-    let hero_subject_end = hero_tris.len()
-    let (hero_cam, _) = auto_fit_camera(
-        hero_tris.view_of(), hero_subject_end,
-        -24.0f32, 15.5f32, 25.0f32, w, h, 980.0f32, 560.0f32, 445.0f32, 640.0f32,
-    )
-    append_cyclorama(
-        mut hero_tris,
-        math.Mat4.from_rotation_z(deg2rad(-24.0f32)),
-        3600.0f32, 1400.0f32, 800.0f32, 1400.0f32, 320.0f32, -0.3f32,
-    )
-    let hero_scene = Shared.new(build_ray_scene(
-        move hero_tris,
-        build_puck_materials(),
-        make_studio_lights(v3(0.0f32, 0.0f32, 43.0f32), 1.35f32),
-        v3(0.58f32, 0.575f32, 0.565f32),
-        lcd_rgba.clone(),
-        lcd_w,
-        lcd_h,
-    ))
-    defer Shared.release_with(move hero_scene) { move _ => () }
-    let hero_px = render_scene_rgba(hero_scene, hero_cam, 64u32, 1.32f32, workers)
-    let hero_path = std.path.join(out_dir, "puck_hero.jpg")
-    let hero_kb = save_jpeg(hero_path, w, h, move hero_px, 92u32)? / 1024u64
-    let t_hero = (std.sys.Clock.now() - t0_ns) / 1_000_000u64
-
-    // ==================== 2. EXPLODED ASSEMBLY RENDER ====================
-    let t1_ns = std.sys.Clock.now()
-    let exp_tris: Vec<RayTri> = Vec.with_capacity(20000)
-
-    let tilt = deg2rad(PUCK_TILT_DEG)
-    let fn_v = v3(0.0f32, -std.f32.cos(tilt), std.f32.sin(tilt))
-    let d_diff = fn_v.scale(62.0f32)
-
-    // Strict physical front-to-back explosion offsets along true insertion axes:
-    // Front diffuser -> Unibody (mute -X, dial +Z) -> Internal bays (between unibody & rear plate!) -> FPC -> Rear Plate
-    let y_ring: f32 = 162.0f32
-    let y_lcd: f32 = 190.0f32
-    let y_strap: f32 = 220.0f32
-    let y_spk: f32 = 224.0f32
-    let y_boards: f32 = 300.0f32
-    let y_fpc: f32 = 374.0f32
-    let y_rear: f32 = 398.0f32
-
-    // Strict geometric ordering assertions (speaker can NEVER sit behind rear plate)
-    if !(-15.0f32 + y_spk > 49.0f32 && -15.0f32 + y_spk < PUCK_REAR_Y + y_rear) {
-        fail CliError.Io { msg: "exploded assembly assertion failed: speaker must sit between unibody and rear plate" }
-    }
-
-    let m_e_diff = math.Mat4.from_translation(d_diff)
-        .mul(mat_front_plane(-PUCK_CIRCLE_X, PUCK_H * 0.5f32))
-        .mul(math.Mat4.from_translation(v3(0.0f32, 0.0f32, -3.4f32)))
-    let m_e_knob = math.Mat4.from_translation(v3(PUCK_CIRCLE_X, 18.0f32, PUCK_H + 46.0f32))
-    let m_e_ec11 = math.Mat4.from_translation(v3(PUCK_CIRCLE_X, 18.0f32, PUCK_H + 22.0f32))
-    let m_e_mute_cap = math.Mat4.from_translation(v3(-PUCK_W * 0.5f32 - 66.0f32, PUCK_MUTE_Y, PUCK_MUTE_Z))
-        .mul(math.Mat4.from_rotation_x(deg2rad(90.0f32)))
-        .mul(math.Mat4.from_rotation_z(deg2rad(-90.0f32)))
-    let m_e_mute_sw = math.Mat4.from_translation(v3(-PUCK_W * 0.5f32 - 46.0f32, PUCK_MUTE_Y, PUCK_MUTE_Z))
-        .mul(math.Mat4.from_rotation_x(deg2rad(90.0f32)))
-        .mul(math.Mat4.from_rotation_z(deg2rad(-90.0f32)))
-    let m_e_spk = math.Mat4.from_translation(v3(0.0f32, y_spk, 0.0f32))
-        .mul(mat_front_plane(PUCK_CIRCLE_X, PUCK_H * 0.5f32))
-        .mul(math.Mat4.from_translation(v3(0.0f32, 0.0f32, -4.4f32)))
-    let m_e_ring = math.Mat4.from_translation(v3(0.0f32, y_ring, 0.0f32))
-        .mul(mat_front_plane(-PUCK_CIRCLE_X, PUCK_H * 0.5f32))
-        .mul(math.Mat4.from_translation(v3(0.0f32, 0.0f32, -9.8f32)))
-    let m_e_lcd = math.Mat4.from_translation(v3(0.0f32, y_lcd, 0.0f32))
-        .mul(mat_front_plane(-PUCK_CIRCLE_X, PUCK_H * 0.5f32))
-        .mul(math.Mat4.from_translation(v3(0.0f32, 0.0f32, -4.0f32)))
-    let m_e_strap = math.Mat4.from_translation(v3(0.0f32, y_strap, 0.0f32))
-        .mul(mat_front_plane(-PUCK_CIRCLE_X, PUCK_H * 0.5f32))
-        .mul(math.Mat4.from_translation(v3(0.0f32, 0.0f32, -13.42f32)))
-    let m_e_respk = math.Mat4.from_translation(v3(-39.0f32, 13.0f32 + y_boards, 78.5f32 + 32.0f32))
-    let m_e_clamp = math.Mat4.from_translation(v3(-39.0f32, 34.9f32 + y_boards + 14.0f32, 76.7f32 + 32.0f32))
-    let m_e_c5 = math.Mat4.from_translation(v3(PUCK_C5_CX, PUCK_C5_CY + y_boards, PUCK_C5_BASE_Z - 46.0f32))
-    let m_e_fpc = math.Mat4.from_translation(v3(-40.0f32, PUCK_REAR_Y + y_fpc, 58.0f32))
-        .mul(math.Mat4.from_rotation_x(deg2rad(90.0f32)))
-    let m_e_rear = math.Mat4.from_translation(v3(0.0f32, PUCK_D * 0.5f32 + y_rear, PUCK_H * 0.5f32))
-        .mul(math.Mat4.from_rotation_x(deg2rad(90.0f32)))
-
-    append_stl_mesh(mut exp_tris, stl_unibody.view_of(), math.Mat4.IDENTITY, MAT_PA12_DARK, GRP_UNIBODY, 32.0f32)?
-    append_stl_mesh(mut exp_tris, stl_diff.view_of(), m_e_diff, MAT_HALO_EXP, GRP_DIFFUSER, 45.0f32)?
-    append_stl_mesh(mut exp_tris, stl_knob.view_of(), m_e_knob, MAT_ALUMINUM, GRP_KNOB, 35.0f32)?
-    append_ec11(mut exp_tris, m_e_ec11, GRP_KNOB)
-    append_stl_mesh(mut exp_tris, stl_mute.view_of(), m_e_mute_cap, MAT_ORANGE, GRP_MUTE, 25.0f32)?
-    append_mute_switch(mut exp_tris, m_e_mute_sw, GRP_MUTE)
-    append_dayton_nd65(mut exp_tris, m_e_spk, MAT_PA12_SLATE, true, GRP_SPEAKER)
-    append_sk6812_ring(mut exp_tris, m_e_ring, GRP_LCD_STACK)
-    append_waveshare_lcd(mut exp_tris, m_e_lcd, GRP_LCD_STACK)
-    append_stl_mesh(mut exp_tris, stl_strap.view_of(), m_e_strap, MAT_PA12_STRAP, GRP_LCD_STACK, 30.0f32)?
-    append_respeaker(mut exp_tris, m_e_respk, GRP_RESPEAKER)
-    append_stl_mesh(mut exp_tris, stl_clamp.view_of(), m_e_clamp, MAT_PA12_STRAP, GRP_RESPEAKER, 30.0f32)?
-    append_esp32_c5(mut exp_tris, m_e_c5, GRP_ESP32_C5)
-    append_fpc_antenna(mut exp_tris, m_e_fpc, GRP_FPC_ANT)
-    append_stl_mesh(mut exp_tris, stl_back.view_of(), m_e_rear, MAT_PA12_SLATE, GRP_REAR_PLATE, 32.0f32)?
-    // Silicone O-ring sealing cord (2 mm orange-red silicone loop + bulkhead seal) & 4x M3 rear screws
-    let g_y = PUCK_REAR_Y + y_rear - 10.0f32
-    append_box(mut exp_tris, math.Mat4.IDENTITY, 164.0f32, 2.0f32, 2.0f32, 0.0f32, g_y, 7.0f32, MAT_ORANGE, GRP_REAR_PLATE)
-    append_box(mut exp_tris, math.Mat4.IDENTITY, 164.0f32, 2.0f32, 2.0f32, 0.0f32, g_y, PUCK_H - 7.0f32, MAT_ORANGE, GRP_REAR_PLATE)
-    append_box(mut exp_tris, math.Mat4.IDENTITY, 2.0f32, 2.0f32, 72.0f32, -82.0f32, g_y, PUCK_H * 0.5f32, MAT_ORANGE, GRP_REAR_PLATE)
-    append_box(mut exp_tris, math.Mat4.IDENTITY, 2.0f32, 2.0f32, 72.0f32, 82.0f32, g_y, PUCK_H * 0.5f32, MAT_ORANGE, GRP_REAR_PLATE)
-    append_box(mut exp_tris, math.Mat4.IDENTITY, 2.0f32, 2.0f32, 72.0f32, 9.0f32, g_y, PUCK_H * 0.5f32, MAT_ORANGE, GRP_REAR_PLATE)
-    for sx in [-75.5f32, 75.5f32] {
-        for sz in [13.0f32, PUCK_H - 13.0f32] {
-            let sm = math.Mat4.from_translation(v3(sx, PUCK_D * 0.5f32 + y_rear + 18.0f32, sz)).mul(math.Mat4.from_rotation_x(deg2rad(90.0f32)))
-            append_frustum(mut exp_tris, sm, 3.0f32, 1.5f32, 0.0f32, 2.0f32, 14u32, true, false, false, MAT_STEEL, GRP_REAR_PLATE, 30.0f32)
-            append_frustum(mut exp_tris, sm, 1.5f32, 1.5f32, 2.0f32, 9.5f32, 14u32, false, true, false, MAT_STEEL, GRP_REAR_PLATE, 30.0f32)
+        try {
+            std.sys.Fs.write_atomic(std.path.join(cad_dir, part), data.view_of())?
+        } catch {
+            std.sys.IoError { kind, .. } => fail CliError.Io { msg: "failed writing $part: ${kind.message()}" },
         }
     }
 
-    let exp_subject_end = exp_tris.len()
-    let (exp_cam, exp_target) = auto_fit_camera(
-        exp_tris.view_of(), exp_subject_end,
-        52.0f32, 21.0f32, 27.0f32, w, h, 1380.0f32, 565.0f32, 486.0f32, 1180.0f32,
-    )
-    append_cyclorama(
-        mut exp_tris,
-        math.Mat4.from_translation(v3(exp_target.x, exp_target.y, 0.0f32)).mul(math.Mat4.from_rotation_z(deg2rad(52.0f32))),
-        4600.0f32, 1800.0f32, 1200.0f32, 1800.0f32, 420.0f32, -76.0f32,
-    )
-
-    let exp_scene = Shared.new(build_ray_scene(
-        move exp_tris,
-        build_puck_materials(),
-        make_studio_lights(exp_target, 1.9f32),
-        v3(0.58f32, 0.575f32, 0.565f32),
-        move lcd_rgba,
-        lcd_w,
-        lcd_h,
-    ))
-    defer Shared.release_with(move exp_scene) { move _ => () }
-
-    // Fast 800x450 Flat-ID visibility audit confirming all 10 component groups are unoccluded!
-    let ids = Shared.with(exp_scene) { sc => render_group_ids(sc, exp_cam, 800u32, 450u32) }
-    let (_, a_diff_x, a_diff_y) = find_group_anchor(ids.view_of(), 800u32, 450u32, 2.0f32, GRP_DIFFUSER, true)?
-    let (_, a_knob_x, a_knob_y) = find_group_anchor(ids.view_of(), 800u32, 450u32, 2.0f32, GRP_KNOB, true)?
-    let (_, a_lcd_x, a_lcd_y) = find_group_anchor(ids.view_of(), 800u32, 450u32, 2.0f32, GRP_LCD_STACK, true)?
-    let (_, a_rs_x, a_rs_y) = find_group_anchor(ids.view_of(), 800u32, 450u32, 2.0f32, GRP_RESPEAKER, true)?
-    let (_, a_fpc_x, a_fpc_y) = find_group_anchor(ids.view_of(), 800u32, 450u32, 2.0f32, GRP_FPC_ANT, true)?
-
-    let (_, a_mute_x, a_mute_y) = find_group_anchor(ids.view_of(), 800u32, 450u32, 2.0f32, GRP_MUTE, false)?
-    let (_, a_uni_x, a_uni_y) = find_group_anchor(ids.view_of(), 800u32, 450u32, 2.0f32, GRP_UNIBODY, false)?
-    let (_, a_spk_x, a_spk_y) = find_group_anchor(ids.view_of(), 800u32, 450u32, 2.0f32, GRP_SPEAKER, false)?
-    let (_, a_c5_x, a_c5_y) = find_group_anchor(ids.view_of(), 800u32, 450u32, 2.0f32, GRP_ESP32_C5, false)?
-    let (_, a_rear_x, a_rear_y) = find_group_anchor(ids.view_of(), 800u32, 450u32, 2.0f32, GRP_REAR_PLATE, false)?
-
-    // Full 1600x900 PBR path-traced exploded assembly
-    let exp_px = render_scene_rgba(exp_scene, exp_cam, 48u32, 1.32f32, workers)
-
-    // Crisp 3D-projected dashed assembly axes
-    let p_lf = mat_front_plane(-PUCK_CIRCLE_X, PUCK_H * 0.5f32).transform_point3(math.Vec3.ZERO)
-    let p_rf = mat_front_plane(PUCK_CIRCLE_X, PUCK_H * 0.5f32).transform_point3(v3(0.0f32, 0.0f32, -4.0f32))
-    draw_dashed_line(mut exp_px, w, h, exp_cam.project(p_lf.add(d_diff)), exp_cam.project(p_lf), 208u8, 118u8, 58u8)
-    draw_dashed_line(mut exp_px, w, h, exp_cam.project(v3(PUCK_CIRCLE_X, 18.0f32, PUCK_H + 46.0f32)), exp_cam.project(v3(PUCK_CIRCLE_X, 18.0f32, PUCK_H)), 110u8, 118u8, 128u8)
-    draw_dashed_line(mut exp_px, w, h, exp_cam.project(v3(-PUCK_W * 0.5f32 - 66.0f32, PUCK_MUTE_Y, PUCK_MUTE_Z)), exp_cam.project(v3(-PUCK_W * 0.5f32, PUCK_MUTE_Y, PUCK_MUTE_Z)), 222u8, 86u8, 36u8)
-    draw_dashed_line(mut exp_px, w, h, exp_cam.project(p_rf.add(v3(0.0f32, 48.0f32, 0.0f32))), exp_cam.project(p_rf.add(v3(0.0f32, y_spk, 0.0f32))), 82u8, 128u8, 178u8)
-    draw_dashed_line(mut exp_px, w, h, exp_cam.project(p_rf.add(v3(0.0f32, y_spk + 26.0f32, 0.0f32))), exp_cam.project(v3(PUCK_CIRCLE_X, PUCK_REAR_Y + y_rear, PUCK_H * 0.5f32)), 148u8, 146u8, 140u8)
-    draw_dashed_line(mut exp_px, w, h, exp_cam.project(p_lf.add(v3(0.0f32, 56.0f32, 0.0f32))), exp_cam.project(p_lf.add(v3(0.0f32, y_strap - 13.0f32, 0.0f32))), 148u8, 146u8, 140u8)
-    draw_dashed_line(mut exp_px, w, h, exp_cam.project(v3(-40.0f32, PUCK_REAR_Y + y_fpc, 58.0f32)), exp_cam.project(v3(-40.0f32, PUCK_REAR_Y + y_rear, 58.0f32)), 190u8, 114u8, 52u8)
-
-    // Braun/TE Departure Mono header & sorted top/bottom callout rails
-    draw_font_text(mut exp_px, w, h, font_opt, "LARK PUCK REV H  ·  EXPLODED ASSEMBLY (PURE-BLOOD CAD)", 38.0f32, 24.0f32, 14.0f32, 0u8, 224u8, 78u8, 22u8)
-    draw_font_text(mut exp_px, w, h, font_opt, "Zero-custom-PCB modules inside airtight twin-bay PA12 monolith", 38.0f32, 48.0f32, 22.0f32, 0u8, 24u8, 28u8, 34u8)
-    draw_font_text(mut exp_px, w, h, font_opt, "FRONT -> UNIBODY -> INTERNAL BAYS -> REAR SEAL", 1562.0f32, 26.0f32, 13.0f32, 2u8, 94u8, 100u8, 110u8)
-
-    let top_items: Vec<CalloutSpec> = [
-        CalloutSpec { title: "Frosted SLA Halo", sub: "Front-load 55 mm", ax: a_diff_x, ay: a_diff_y },
-        CalloutSpec { title: "Knurled Dial + EC11E", sub: "Top-right pocket", ax: a_knob_x, ay: a_knob_y },
-        CalloutSpec { title: "50mm Ring + 1.28 LCD", sub: "Bolt-in strap", ax: a_lcd_x, ay: a_lcd_y },
-        CalloutSpec { title: "ReSpeaker + Clamp", sub: "Left ceiling 2xMEMS", ax: a_rs_x, ay: a_rs_y },
-        CalloutSpec { title: "2.4/5GHz FPC Antenna", sub: "Inner rear plate", ax: a_fpc_x, ay: a_fpc_y },
-    ]
-    let bot_items: Vec<CalloutSpec> = [
-        CalloutSpec { title: "Signal Orange Mute", sub: "SS-12D00G3 left wall", ax: a_mute_x, ay: a_mute_y },
-        CalloutSpec { title: "MJF PA12 Unibody", sub: "176x98x86 hex grille", ax: a_uni_x, ay: a_uni_y },
-        CalloutSpec { title: "Dayton ND65-4 2.5\"", sub: "Right sealed chamber", ax: a_spk_x, ay: a_spk_y },
-        CalloutSpec { title: "Waveshare ESP32-C5", sub: "Left floor Wi-Fi 6", ax: a_c5_x, ay: a_c5_y },
-        CalloutSpec { title: "Rear Service Plate", sub: "Gasket + USB-C", ax: a_rear_x, ay: a_rear_y },
-    ]
-    sort_callouts_by_x(mut top_items)
-    sort_callouts_by_x(mut bot_items)
-
-    let rail_xs: [f32; 5] = [165.0f32, 478.0f32, 795.0f32, 1112.0f32, 1425.0f32]
-    for i in 0u64..5u64 {
-        let it = top_items[i]
-        let lx = rail_xs[i]
-        let ly = 112.0f32
-        draw_aa_line(mut exp_px, w, h, it.ax, it.ay, it.ax, ly + 40.0f32, 1.8f32, 120u8, 126u8, 136u8)
-        draw_aa_line(mut exp_px, w, h, it.ax, ly + 40.0f32, lx, ly + 40.0f32, 1.8f32, 120u8, 126u8, 136u8)
-        draw_aa_circle(mut exp_px, w, h, it.ax, it.ay, 4.0f32, 224u8, 78u8, 22u8)
-        let bx = lx - 122.0f32
-        draw_aa_circle(mut exp_px, w, h, bx + 12.0f32, ly + 11.0f32, 12.0f32, 24u8, 28u8, 34u8)
-        let num_s = "${i + 1u64}"
-        draw_font_text(mut exp_px, w, h, font_opt, num_s, bx + 12.0f32, ly + 4.0f32, 13.0f32, 1u8, 248u8, 248u8, 246u8)
-        draw_font_text(mut exp_px, w, h, font_opt, it.title, bx + 30.0f32, ly - 1.0f32, 14.0f32, 0u8, 22u8, 26u8, 32u8)
-        draw_font_text(mut exp_px, w, h, font_opt, it.sub, bx + 30.0f32, ly + 17.0f32, 12.0f32, 0u8, 92u8, 98u8, 108u8)
+    // 3. GPU path-trace Hero (f0) and Exploded (f30) studio stills
+    let spp = match std.sys.Env.var("BLOODSHOT_SPP") {
+        .Some(v) if !v.trim().is_empty() => v.trim(),
+        _ => "96",
     }
-    for i in 0u64..5u64 {
-        let it = bot_items[i]
-        let lx = rail_xs[i]
-        let ly = 828.0f32
-        draw_aa_line(mut exp_px, w, h, it.ax, it.ay, it.ax, ly - 18.0f32, 1.8f32, 120u8, 126u8, 136u8)
-        draw_aa_line(mut exp_px, w, h, it.ax, ly - 18.0f32, lx, ly - 18.0f32, 1.8f32, 120u8, 126u8, 136u8)
-        draw_aa_circle(mut exp_px, w, h, it.ax, it.ay, 4.0f32, 224u8, 78u8, 22u8)
-        let bx = lx - 122.0f32
-        draw_aa_circle(mut exp_px, w, h, bx + 12.0f32, ly + 11.0f32, 12.0f32, 24u8, 28u8, 34u8)
-        let num_s = "${i + 6u64}"
-        draw_font_text(mut exp_px, w, h, font_opt, num_s, bx + 12.0f32, ly + 4.0f32, 13.0f32, 1u8, 248u8, 248u8, 246u8)
-        draw_font_text(mut exp_px, w, h, font_opt, it.title, bx + 30.0f32, ly - 1.0f32, 14.0f32, 0u8, 22u8, 26u8, 32u8)
-        draw_font_text(mut exp_px, w, h, font_opt, it.sub, bx + 30.0f32, ly + 17.0f32, 12.0f32, 0u8, 92u8, 98u8, 108u8)
-    }
+    let hero_png = std.path.join(stage_dir, "puck_hero.png")
+    let hero_cmd = std.sys.command(bin)
+    hero_cmd.cwd = bs_dir.clone()
+    hero_cmd.args = ["--size", "1600x1000", "--scale", "1", "--still", hero_png.clone(), "--at", "f0"]
+    apply_bloodshot_env(mut hero_cmd, [("BLOODSHOT_SPP", spp.clone())])
+    let _ = run_checked(hero_cmd, "lark_puck hero render")?
 
-    let exp_path = std.path.join(out_dir, "puck_exploded.jpg")
-    let exp_kb = save_jpeg(exp_path, w, h, move exp_px, 92u32)? / 1024u64
-    let t_exp = (std.sys.Clock.now() - t1_ns) / 1_000_000u64
+    let exp_png = std.path.join(stage_dir, "puck_exploded.png")
+    let exp_cmd = std.sys.command(bin)
+    exp_cmd.cwd = bs_dir
+    exp_cmd.args = ["--size", "1600x1000", "--scale", "1", "--still", exp_png.clone(), "--at", "f30"]
+    apply_bloodshot_env(mut exp_cmd, [("BLOODSHOT_SPP", spp.clone())])
+    let _ = run_checked(exp_cmd, "lark_puck exploded render")?
 
-    "Rendered $hero_path (${hero_kb} KB, ${t_hero}ms) & $exp_path (${exp_kb} KB, ${t_exp}ms; 10/10 parts visible)\n"
+    let hero_jpg = std.path.join(renders_dir, "puck_hero.jpg")
+    let exp_jpg = std.path.join(renders_dir, "puck_exploded.jpg")
+    encode_jpeg(hero_png, hero_jpg)?
+    encode_jpeg(exp_png, exp_jpg)?
+
+    "${cad_log}PASS puck-render (Bloodshot GPU ${spp}spp): exported 7 JLC3DP STLs + GLB to $cad_dir; wrote $hero_jpg and $exp_jpg\n"
 }

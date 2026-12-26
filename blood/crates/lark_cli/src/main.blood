@@ -562,7 +562,7 @@ pub fn help_text() -> str {
       lark check-diagrams [dir]                         Validate SVG diagram XML and safety rules
       lark check-repo [--shims-only|--hygiene-only|--doc-sync-only] [dir]  Verify repo hygiene, shim bans, and doc sync
       lark eval                                         Run deterministic DSP, protocol, asset, and live latency eval suite
-      lark puck-render [repo-dir]                       Path-trace Rev H CAD studio hero & exploded renders in pure Blood
+      lark puck-render [repo-dir]                       Build Rev H STLs/GLB and GPU path-trace hero & exploded studio renders via Bloodshot
       lark tui                                          Launch the interactive Blood TUI dashboard
       lark --help | -h                                  Show this help
     """
@@ -956,17 +956,15 @@ pub fn main() -> u8 needs { std.sys.Host } {
             return run_tui_app(client)
         }
         if cmd is CliCommand.PuckRender { dir } {
-            return provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-                try {
-                    let out = run_puck_render(dir)?
-                    write_stdout(out)?
-                    0u8
-                } catch {
-                    err => {
-                        std.sys.Stdio.eprintln("lark: ${err.message()}")
-                        1u8
-                    },
-                }
+            return try {
+                let out = run_puck_render(dir)?
+                write_stdout(out)?
+                0u8
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("lark: ${err.message()}")
+                    1u8
+                },
             }
         }
         try {

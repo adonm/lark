@@ -11,7 +11,7 @@ RF to **dual-band 2.4/5 GHz Wi-Fi 6 with an external adhesive FPC antenna**.
 
 ![Lark Puck Rev H — Zero-Custom-PCB Exploded Assembly](renders/puck_exploded.jpg)
 
-![Lark Puck Rev H — OpenCASCADE B-rep Engineering Blueprint](renders/blueprint.svg)
+![Lark Puck Rev H — Engineering Blueprint](renders/blueprint.svg)
 
 ![Zero-Custom-PCB Wiring Diagram](renders/wiring.svg)
 
@@ -40,7 +40,7 @@ RF to **dual-band 2.4/5 GHz Wi-Fi 6 with an external adhesive FPC antenna**.
 | **Halo Ring** | **50 mm 12-LED `SK6812RGBW` (3000K warm-white) ring** | Drops into Ø 51.0 mm recess behind frosted SLA diffuser (`3` wires) | ~A$6 |
 | **Tactile Controls** | **Alps `EC11E`** (`7 mm` M7 bushing, `6 mm` D-shaft) + **miniature panel-mount SPDT slide switch (`SS-12D00G3`)** | Volume/PTT dial in airtight top-right pocket; physical mute slider on left wall | ~A$8 |
 | **Power & Fasteners** | Panel-mount **90° USB-C extender** (bolts to rear plate → plugs into ESP32-C5 USB-C), **5V 3A USB-C PSU**, female-to-female DuPont jumpers, `2 mm` silicone O-ring cord, `2 mm` EPDM driver gasket, neoprene mic washers, `4 g` polyfil, neutral-cure RTV silicone, `12× M3×4×5` heat-set inserts, `M3×8` & `M3×6` screws, `2× M2×6` screws (mute switch), `4× Ø12 mm` silicone feet | Core Electronics / Jaycar / Bunnings | ~A$22 |
-| **3D-Printed Enclosure** | JLC3DP: `01`, `02`, `06`, `07` in **MJF PA12 Matte Black**; `03` in **SLA 8001 Frosted**; `04` in **MJF Black / CNC Al**; `05` in **Signal Orange** | OpenCASCADE B-rep CAD via [scripts/build_cad.py](scripts/build_cad.py) (`STEP` + `GLB` + smooth `STL`) | ~A$45 |
+| **3D-Printed Enclosure** | JLC3DP: `01`, `02`, `06`, `07` in **MJF PA12 Matte Black**; `03` in **SLA 8001 Frosted**; `04` in **MJF Black / CNC Al**; `05` in **Signal Orange** | 100% pure-Bloodshot SDF/procedural CAD via [bloodshot/lark_puck.blood](bloodshot/lark_puck.blood) (`GLB` + watertight `STL`) | ~A$45 |
 
 ## Pin-to-Pin Wiring (Waveshare `ESP32-C5-WIFI6-KIT`)
 
@@ -61,36 +61,58 @@ without a LiPo):
 
 ## 3D-Printed Parts & Regeneration
 
-All 7 smooth STLs, the factory-ready multi-body NURBS STEP assembly
-([cad/lark_puck_rev_h.step.gz](cad/lark_puck_rev_h.step.gz)), the multi-material
-3D viewer assembly ([cad/lark_puck_rev_h.glb.gz](cad/lark_puck_rev_h.glb.gz)),
-and the hidden-line-removed orthographic/section drawing
-([renders/blueprint.svg](renders/blueprint.svg)) are compiled directly in
-**OpenCASCADE (`build123d`)** with continuous `R=2.8 mm` 3D perimeter edge
-fillets, `0.7 mm × 45°` machined twin-circle bezel chamfers, and **10/10
-analytical B-rep zero-collision proofs (`0.000 mm³`)**:
+All 7 watertight printable STLs, the multi-material 3D viewer assembly
+([cad/lark_puck_rev_h.glb.gz](cad/lark_puck_rev_h.glb.gz)), and both OpenPBR
+Vulkan GPU studio renders (`renders/puck_hero.jpg` and
+`renders/puck_exploded.jpg`) are generated directly from a single pure-Blood
+[Bloodshot](https://github.com/anomalyco/bloodshot) scene
+([bloodshot/lark_puck.blood](bloodshot/lark_puck.blood)) — zero Python and zero
+OpenCASCADE — with continuous `R=2.8 mm` 3D perimeter edge fillets, `45°`
+machined twin-circle bezel chamfers, and an integral Dieter Rams hexagonal
+honeycomb grille:
 
-- `01_unibody_monolith.stl` — seamless 18° filleted Braun shell with `ESP32-C5`
-  floor cradle, ReSpeaker ceiling cradle, airtight `EC11E` pocket, and sealed
-  `~440 mL` effective speaker bay (`Q_tc ≈ 0.91` w/ 4 g polyfil).
-- `02_rear_service_plate.stl` — silicone-gasketed rear plate with 0.4 mm reveal
-  bevel, USB-C extender cutout, and flat upper-left inner zone for the adhesive
-  2.4/5 GHz FPC antenna.
-- `03_screen_halo_diffuser.stl` — flush Ø 55 mm frosted SLA halo ring.
-- `04_knurled_volume_knob.stl` — 24-flute tactile anodized aluminum dial for
-  Alps `EC11E`.
-- `05_braun_mute_slider_cap.stl` — chamfered Signal-Orange slider cap for
-  `SS-12D00G3`.
-- `06_respeaker_clamp_bar.stl` — M3 rear clamping bar locking ReSpeaker Lite.
-- `07_lcd_ring_strap.stl` — M3 retaining strap holding the Waveshare 1.28" LCD
-  and 50 mm SK6812 ring cleanly with zero glue.
+- `01_unibody_monolith.stl.gz` (`gunzip` before JLC3DP upload) — seamless 18°
+  filleted Braun shell (`3.2 mm` MJF PA12 walls, `3.5 mm` acoustic bulkhead with
+  `2.0 mm` internal stress-relief fillets, `6.0 mm` pitch / `1.8 mm` bridge
+  Dieter Rams hex grille, `12×` `Ø8.4 mm` M3×4×5 brass heat-set insert bosses
+  with `Ø4.2 mm` pilot bores, airtight `EC11E` encoder isolation cup, `ESP32-C5`
+  floor cradle rails with `0.4 mm` clearance, `SS-12D00G3` M2 mute bosses, and
+  open rear bay for 100% unfused PA12 powder escape).
+- `02_rear_service_plate.stl` — flush MJF PA12 service plate (`0.35 mm` radial
+  clearance in rear rabbet), continuous `1.9 × 1.45 mm` groove for `Ø2.0 mm`
+  silicone O-ring cord, vertical bulkhead acoustic seal rib, `4×` 90° DIN 7991
+  M3 flush countersinks, USB-C extender cutout + `2× M2.5` holes, and flat
+  upper-left inner zone for the adhesive 2.4/5 GHz FPC antenna.
+- `03_screen_halo_diffuser.stl` — stepped `Ø54.8 mm` (`0.30 mm` clearance)
+  frosted JLC3DP SLA 8001 optical diffuser ring (`>= 1.6 mm` wall).
+- `04_knurled_volume_knob.stl` — 24-flute `Ø22 × 10.5 mm` dial with concave
+  finger dish, `Ø2.2 mm` top index dot recess, and `Ø6.25 mm` D-shaft blind bore
+  for Alps `EC11E` (JLC CNC 6061 bead-blasted silver anodized Al or MJF PA12).
+- `05_braun_mute_slider_cap.stl` — tactile Signal-Orange slider cap (`0.4 mm`
+  slot running clearance + `2.3 × 2.3 mm` rear `SS-12D00G3` stem pocket).
+- `06_respeaker_clamp_bar.stl` — rib-stiffened `44 × 12 × 3.2 mm` MJF PA12
+  clamp beam with `2× Ø3.4 mm` M3 clearance holes (`34 mm` pitch).
+- `07_lcd_ring_strap.stl` — rib-stiffened `68 × 11 × 3.0 mm` MJF PA12 bridge
+  with central `Ø14 mm` LCD pad and `2× Ø3.4 mm` M3 clearance holes (`58 mm`
+  pitch).
 
-Regenerate OpenCASCADE B-rep CAD (`STEP` / `GLB` / `STL` / `blueprint.svg`) and
-denoised pure-Blood PBR studio renders (`puck_hero.jpg` / `puck_exploded.jpg`)
-anytime:
+### JLC3DP DFM Checklist
+
+- **MJF PA12 Matte Black (`01`, `02`, `06`, `07`):** `3.2 mm` walls (`>= 1.5 mm`
+  min), `1.8 mm` grille bridges (`>= 1.2 mm` min), `0.35–0.40 mm` mating
+  clearances, `Ø8.4 mm` boss OD around `Ø4.2 mm` M3×4×5 heat-set pilots (`2×`
+  insert OD), `2.0 mm` internal fillets to prevent warpage, zero enclosed powder
+  cavities.
+- **SLA 8001 Clear/Frosted (`03`):** `>= 1.6 mm` wall, stepped alignment lip,
+  `0.30 mm` radial pocket clearance.
+- **CNC 6061 Silver Anodized (`04`):** `Ø6.25 mm` D-shaft blind bore, `0.8 mm`
+  top/bottom edge chamfers, `Ø2.2 mm` recessed top index dot.
+
+Regenerate all 7 STLs, `lark_puck_rev_h.glb.gz`, and the GPU path-traced studio
+renders (`puck_hero.jpg` / `puck_exploded.jpg`) in one command (requires a
+sibling `../bloodshot` checkout or `LARK_BLOODSHOT_DIR`):
 
 ```sh
-uv run --with build123d python3 hardware/lark-puck/scripts/build_cad.py
 ./blood/bin/lark puck-render
 ```
 
