@@ -14,6 +14,7 @@ Unified native Blood household voice & screen instrument (`lark.service` running
 - `LARK_BLOOD_BIN` / `LARK_REQUIRE_BLOOD=1` — Blood toolchain overrides.
 - `LARK_WEATHER_LOCATION` — default household weather city or `"lat,lon"` (default: `Perth`).
 - `LARK_FONT_REGULAR` / `LARK_FONT_BOLD` — override board font (defaults to bundled `assets/fonts/DepartureMono-Regular.woff2`; set `dogica` for 8×8 bitmap fallback).
+- `LARK_ONNX_VULKAN=0` / `LARK_VULKAN_IGPU=1` — disable optional Vulkan 1.3 GPU compute (`lark_vk` + `bnaga`, auto-enabled on discrete GPUs with silent CPU fallback) or opt in to integrated GPUs.
 
 ## Deploy & Operations
 

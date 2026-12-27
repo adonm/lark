@@ -30,8 +30,18 @@ reason = "SQLite access belongs in lark_db (and read-only external OpenCode auth
 
 [[boundary]]
 to = "onnx"
-only_from = ["lark_onnx"]
-reason = "ONNX inference belongs in lark_onnx"
+only_from = ["lark_onnx", "lark_vk", "lark_edge", "lark_core", "lark_http", "lark_daemon"]
+reason = "ONNX inference belongs in lark_onnx; lark_vk implements onnx.GpuAccel and lark_server threads the service"
+
+[[boundary]]
+to = "bnaga"
+only_from = ["lark_vk"]
+reason = "WGSL-to-SPIR-V shader compilation belongs in lark_vk"
+
+[[boundary]]
+to = "lark_vk"
+only_from = ["lark_daemon"]
+reason = "Vulkan compute device lifecycle belongs in lark_daemon startup"
 
 [[boundary]]
 to = "deltachat"
@@ -55,5 +65,5 @@ reason = "lark_ui is shared with Xtensa ESP32-S3 firmware and must stay std-only
 
 [[boundary]]
 from = "lark_cli"
-deny = ["lark_server", "lark_core", "lark_edge", "lark_http", "lark_llm", "lark_db", "lark_onnx"]
+deny = ["lark_server", "lark_core", "lark_edge", "lark_http", "lark_llm", "lark_db", "lark_onnx", "lark_vk"]
 reason = "lark CLI talks to larkd over HTTP rather than linking server internals"

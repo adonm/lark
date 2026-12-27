@@ -413,7 +413,7 @@ priv fn handle_remote_api_mutation(
     req: HttpRequest,
     name: str,
 ) -> HttpResponse
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     let scope = enforce_remote_mutation(router, req)?
     let method = req.method
@@ -892,7 +892,7 @@ pub fn handle_remote(
     router: lark_core.Router,
     req: HttpRequest,
 ) -> HttpResponse
-    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     let path = req.path
     let method = req.method

@@ -232,7 +232,7 @@ priv fn prefetch_sentences_worker(
     move edge_box: Shared<Mutex<Option<lark_edge.Edge>>>,
     voice_id: str,
     cancel: std.tasks.CancelToken,
-) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } {
     defer {
         std.sync.Sink.close(pcm_sink)
         std.sync.Sink.release(move pcm_sink)
@@ -281,7 +281,7 @@ priv fn stream_tts_turn_worker(
     turn_gen: u64,
     now_ms: i64,
     cancel: std.tasks.CancelToken,
-) -> StreamTtsOutcome needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+) -> StreamTtsOutcome needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     defer Shared.release_with(move sent_ch) { move c =>
         std.sync.Channel.close(c)
         std.sync.Channel.release(move c)
@@ -486,7 +486,7 @@ pub fn Router.on_commit(
     now_ms_opt: Option<i64> = .None,
     follow_up: bool = false,
 ) -> Option<str>
-    needs { std.Log, http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    needs { std.Log, http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let transcript = transcript_raw.trim()
 
@@ -1166,7 +1166,7 @@ priv fn finish_intercom_turn(
     target: str,
     message: str,
     now_ms: i64,
-) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     let own = station.owner_name.trim()
     let from_label = if !own.is_empty() { own.clone() } else { station.name.clone() }
     let res = r.deliver_intercom(IntercomRequest {
@@ -1428,7 +1428,7 @@ pub fn Router.on_not_caught(
     terminal_id: str,
     now_ms_opt: Option<i64> = .None,
     options: NotCaughtOptions = NotCaughtOptions {},
-) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let should_speak = !options.follow_up && options.had_speech
     let effects: Vec<UiEffect> = []

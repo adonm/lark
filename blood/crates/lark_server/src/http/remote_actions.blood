@@ -98,7 +98,7 @@ pub fn handle_remote_form_action(
     router: lark_core.Router,
     req: HttpRequest,
 ) -> HttpResponse
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     let resp = handle_remote_form_action_prg(router, req)?
     if !is_htmx_request(req) {
@@ -137,7 +137,7 @@ priv fn handle_remote_form_action_prg(
     router: lark_core.Router,
     req: HttpRequest,
 ) -> HttpResponse
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     if req.header("sec-fetch-site") is .Some(site_raw) {
         let site = std.text.ascii_lower_str(site_raw.trim())

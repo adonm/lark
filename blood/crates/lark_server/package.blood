@@ -2,12 +2,15 @@ Package {
     name: "lark_server"
     entry: "lark_daemon.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {}
     deps: [
         Dep { name: "lark_proto", source: .Path { path: "../lark_proto" }, caps: [] }
         Dep { name: "lark_dsp", source: .Path { path: "../lark_dsp" }, caps: [] }
         Dep { name: "lark_pixel", source: .Path { path: "../lark_pixel" }, caps: [] }
         Dep { name: "lark_ui", source: .Path { path: "../lark_ui" }, caps: [] }
         Dep { name: "lark_onnx", source: .Path { path: "../lark_onnx" }, caps: [.Fs, .Random, .Scheduler] }
+        Dep { name: "lark_vk", source: .Path { path: "../lark_vk" }, allow_ffi: true, caps: [.Env, .Scheduler] }
+        Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.4.0" }, caps: [.Scheduler] }
         Dep { name: "lark_db", source: .Path { path: "../lark_db" }, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "cache", source: .Blood }

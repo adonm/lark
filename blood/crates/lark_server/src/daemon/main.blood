@@ -27,7 +27,7 @@ priv fn run_cli_daemon(
     flags: CliFlags,
     move sig_watcher: Option<std.sys.SignalWatcher>,
 ) -> u8
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.Client } {
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.Client, onnx.GpuAccel } {
     defer close_signal_watcher_opt(move sig_watcher)
 
     let cfg_res = if flags.data_dir.is_some() {
@@ -155,7 +155,25 @@ pub fn main() -> u8 {
                 http.DnsLookup,
                 http.Client.Reactor(reactor_cfg),
             } {
-                run_cli_daemon(flags, move sig_watcher)
+                provide { std.Unsafe } {
+                    provide { lark_vk.VkDriver } {
+                        match lark_vk.VulkanAccel.try_open() {
+                            .Some(vk) => {
+                                defer lark_vk.VulkanAccel.close(move vk)
+                                std.Log.info("larkd: Vulkan compute enabled (${vk.device_name()})")
+                                provide { lark_vk.VkGpuAccel(vk.share()) } {
+                                    run_cli_daemon(flags, move sig_watcher)
+                                }
+                            }
+                            .None => {
+                                std.Log.info("larkd: Vulkan compute unavailable, using CPU")
+                                provide { onnx.NoGpuAccel } {
+                                    run_cli_daemon(flags, move sig_watcher)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

@@ -502,7 +502,7 @@ test "Resampler24To16 passes 1 kHz with unity gain and rejects 10 kHz aliasing b
 }
 
 test "pure-Blood PhononEngine TTS -> ParakeetEngine STT round-trip" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         // Missing model directories must fail cleanly with MissingModel.
         let missing_phonon: bool = match (try PhononEngine.open("/nonexistent/lark-models")) {
             .Ok(e) => { PhononEngine.close(move e); false }

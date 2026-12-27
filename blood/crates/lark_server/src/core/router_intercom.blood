@@ -50,7 +50,7 @@ pub fn Router.deliver_intercom(
     r: Router,
     req: IntercomRequest,
     now_ms_opt: Option<i64> = .None,
-) -> IntercomResult needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+) -> IntercomResult needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let clean = lark_dsp.sanitize_speech(req.message)
     let raw_target = req.target.trim()
@@ -271,7 +271,7 @@ pub fn Router.broadcast(
     r: Router,
     text: str,
     now_ms_opt: Option<i64> = .None,
-) -> IntercomResult needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+) -> IntercomResult needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     r.deliver_intercom(IntercomRequest {
         from_label: "",
         from_station_id: .None,
@@ -288,7 +288,7 @@ priv fn speak_phrase_inner(
     follow_up_eligible: bool,
     expected_gen: Option<u64>,
     caption_override: Option<str> = .None,
-) -> Option<u32> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+) -> Option<u32> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let clean = lark_dsp.sanitize_speech(text)
     if clean.is_empty() { return .None }
@@ -351,7 +351,7 @@ pub fn Router.speak_phrase(
     terminal_id: str,
     text: str,
     now_ms_opt: Option<i64> = .None,
-) -> Option<u32> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+) -> Option<u32> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     speak_phrase_inner(r, terminal_id, text, now_ms_opt, false, .None)
 }
 
@@ -361,7 +361,7 @@ pub fn Router.say_now(
     station_id: str,
     text: str,
     now_ms_opt: Option<i64> = .None,
-) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     let .Some(tid) = r.terminal_for_station(station_id) else { return false }
     r.speak_phrase(tid, text, now_ms_opt).is_some()
 }

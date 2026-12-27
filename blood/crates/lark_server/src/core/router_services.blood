@@ -69,7 +69,7 @@ pub fn Router.tick_timers(
     r: Router,
     now_ms_opt: Option<i64> = .None,
 ) -> Vec<Timer>
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel }
     fails { TimerError } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let fired = Shared.with_mutex(r.state) { mut st =>
@@ -147,7 +147,7 @@ pub fn Router.tick_clock_and_timers(
     r: Router,
     background: bool = true,
     now_ms_opt: Option<i64> = .None,
-) -> Vec<Timer> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+) -> Vec<Timer> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let fired: Vec<Timer> = (try r.tick_timers(.Some(now_ms))).ok() ?? []
 
@@ -318,7 +318,7 @@ pub fn Router.wake_timer(
     timer: Timer,
     now_ms_opt: Option<i64> = .None,
 ) -> Option<str>
-    needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let .Some(tid) = r.terminal_for_station(timer.station_id) else { return .None }
     let fallback = if timer.say.trim().is_empty() { timer.label.clone() } else { timer.say.clone() }
@@ -666,7 +666,7 @@ priv fn release_router_box(move rbox: Shared<Mutex<Option<Router>>>) needs { std
 
 /// Live `lark_llm.ToolHost` layer driving `Router` and `Edge` directly from native LLM tool calls.
 pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_llm.ToolHost
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel } {
     defer release_router_box(move router_box)
 
     fn on_emit(event: lark_llm.EmitEvent) fails { lark_llm.LlmError } {

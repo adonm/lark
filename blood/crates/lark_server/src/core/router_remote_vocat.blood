@@ -282,7 +282,7 @@ pub fn Router.remote_vocat_voice(
     speaker_raw: str,
     pcm16: [u8],
 ) -> RemoteVocatVoiceResult
-    needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel }
     fails { CoreError } {
     let now_ms = wall_now_ms()
     let target_id = if station_id_raw.trim().is_empty() { "virtual" } else { station_id_raw.trim() }

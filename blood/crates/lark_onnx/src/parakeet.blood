@@ -476,7 +476,7 @@ priv fn try_split_decoder_joint(decoder_joint: onnx.CompiledGraph) -> Option<onn
 
 /// Verifies pinned SHA-256 digests and compiles Parakeet Unified EN 0.6B in pure Blood
 /// (using a SHA-keyed flat binary compiled-graph cache for fast cold restarts).
-pub fn ParakeetEngine.open(models_dir: str) -> ParakeetEngine needs { std.sys.Fs } fails { OnnxError } {
+pub fn ParakeetEngine.open(models_dir: str) -> ParakeetEngine needs { std.sys.Fs, onnx.GpuAccel } fails { OnnxError } {
     let enc_path = std.path.join(models_dir, PARAKEET_ENCODER_MODEL)
     let dec_path = std.path.join(models_dir, PARAKEET_DECODER_MODEL)
     let tok_path = std.path.join(models_dir, PARAKEET_TOKENIZER_MODEL)
@@ -502,6 +502,10 @@ pub fn ParakeetEngine.open(models_dir: str) -> ParakeetEngine needs { std.sys.Fs
         fail OnnxError.SessionFailed { message: "Parakeet tokenizer has too few pieces (${pieces.len()})" }
     }
     let decoder_split = try_split_decoder_joint(decoder_joint)
+    encoder.prewarm_gpu()
+    if decoder_split is .Some(plan) {
+        plan.branch_a.prewarm_gpu()
+    }
     ParakeetEngine {
         encoder: move encoder,
         decoder_joint: move decoder_joint,
@@ -516,7 +520,7 @@ pub fn ParakeetEngine.open_paths_unverified(
     encoder_path: str,
     decoder_joint_path: str,
     tokenizer_path: str,
-) -> ParakeetEngine needs { std.sys.Fs } fails { OnnxError } {
+) -> ParakeetEngine needs { std.sys.Fs, onnx.GpuAccel } fails { OnnxError } {
     let encoder = load_compiled_onnx(encoder_path)?
     let decoder_joint = load_compiled_onnx(decoder_joint_path)?
     let tok_raw = try {
@@ -534,6 +538,10 @@ pub fn ParakeetEngine.open_paths_unverified(
         fail OnnxError.SessionFailed { message: "Parakeet tokenizer has too few pieces (${pieces.len()})" }
     }
     let decoder_split = try_split_decoder_joint(decoder_joint)
+    encoder.prewarm_gpu()
+    if decoder_split is .Some(plan) {
+        plan.branch_a.prewarm_gpu()
+    }
     ParakeetEngine {
         encoder: move encoder,
         decoder_joint: move decoder_joint,
@@ -547,7 +555,7 @@ pub fn ParakeetEngine.open_paths_unverified(
 pub fn ParakeetEngine.transcribe_pcm16(
     engine: ParakeetEngine,
     pcm16: [u8],
-) -> str needs { std.tasks.Tasks } fails { OnnxError } {
+) -> str needs { std.tasks.Tasks, onnx.GpuAccel } fails { OnnxError } {
     engine.transcribe_pcm16_biased(pcm16, [])?
 }
 
@@ -556,7 +564,7 @@ pub fn ParakeetEngine.transcribe_pcm16_biased(
     engine: ParakeetEngine,
     pcm16: [u8],
     hotwords: [str],
-) -> str needs { std.tasks.Tasks } fails { OnnxError } {
+) -> str needs { std.tasks.Tasks, onnx.GpuAccel } fails { OnnxError } {
     let n_samples = pcm16.len() / 2u64
     if n_samples < 800u64 {
         return ""
@@ -579,7 +587,7 @@ pub fn ParakeetEngine.transcribe_pcm16_biased(
 pub fn ParakeetEngine.transcribe_f32(
     engine: ParakeetEngine,
     samples: [f32],
-) -> str needs { std.tasks.Tasks } fails { OnnxError } {
+) -> str needs { std.tasks.Tasks, onnx.GpuAccel } fails { OnnxError } {
     engine.transcribe_f32_biased(samples, [])?
 }
 
@@ -631,7 +639,7 @@ pub fn ParakeetEngine.transcribe_f32_biased(
     engine: ParakeetEngine,
     samples: [f32],
     hotwords: [str],
-) -> str needs { std.tasks.Tasks } fails { OnnxError } {
+) -> str needs { std.tasks.Tasks, onnx.GpuAccel } fails { OnnxError } {
     if samples.len() < 800u64 {
         return ""
     }
@@ -641,7 +649,7 @@ pub fn ParakeetEngine.transcribe_f32_biased(
     }
 
     let enc_outs = try {
-        engine.encoder.run_owned_parallel([
+        engine.encoder.run_owned_with_gpu([
             ("audio_signal", onnx.Tensor.from_f32([1u64, PARAKEET_MELS, n_frames], move mel)),
             ("length", onnx.Tensor.from_i64([1u64], [n_frames.to_i64()])),
         ])?
@@ -684,7 +692,7 @@ pub fn ParakeetEngine.transcribe_f32_biased(
             onnx.Tensor.from_f32([1u64, enc_dim, enc_t_valid], move trimmed)
         }
         let enc_proj_outs = try {
-            plan.branch_a.run_owned_parallel([
+            plan.branch_a.run_owned_with_gpu([
                 ("encoder_outputs", move enc_for_proj),
             ])?
         } catch {

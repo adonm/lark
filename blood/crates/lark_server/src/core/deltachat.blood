@@ -148,7 +148,7 @@ pub fn DcService.send_welcome_if_needed(
 pub fn transcribe_voice_wav(
     edge: lark_edge.Edge,
     wav_bytes: [u8],
-) -> str needs { std.tasks.Tasks } fails { DeltaChatError } {
+) -> str needs { std.tasks.Tasks, onnx.GpuAccel } fails { DeltaChatError } {
     let wav = match (try lark_dsp.decode_wav16(wav_bytes)) {
         .Ok(w) => w,
         .Err(e) => fail DeltaChatError { msg: "invalid decoded voice WAV: ${std.text.show(e)}" },

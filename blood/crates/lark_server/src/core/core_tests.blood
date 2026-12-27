@@ -663,7 +663,7 @@ test "deltachat: native blood-mail store, pairing QR, slash commands, voice note
 // ---- 8. Router: Household + Stations, Intercom, Weather, Equalizer, TimerAlert, ToolHost ---
 
 test "router: household snapshot, intercom, weather, live audio bars, TimerAlert, [confirm] & ToolHost" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-router")?
         defer std.test.TempDir.close_quiet(move tmp)
 
@@ -1079,7 +1079,7 @@ test "verify: exhaustive VoCat UI mode space & transition_mode effect invariants
 }
 
 test "timers: Router.restore_timers prunes expired one-shots, advances recurring, and metrics track live activity" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         let db = lark_db.LarkDb.open_memory()?
         let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, move db)
         defer Router.release(move router)
@@ -1142,7 +1142,7 @@ test "dc: decode_voice_note_wav resamples WAV in pure Blood without spawning ffm
 }
 
 test "ui: Speaking ticker_offset_px_ms cadence, on_audio_level ticks, and non-takeover card banner expiry" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         assert ticker_offset_px_ms(0i64) == 0i32
         assert ticker_offset_px_ms(450i64) == 0i32
         assert ticker_offset_px_ms(1450i64) == 60i32
@@ -1243,7 +1243,7 @@ test "ui: Speaking ticker_offset_px_ms cadence, on_audio_level ticks, and non-ta
 }
 
 test "local_anim v0.30.0: emits SetVu/StartTicker/ClearTicker once and skips host speaking ticker loop" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         let db = lark_db.LarkDb.open_memory()?
         let router = Router.new(RouterConfig { tz_offset_secs: .Some(28_800i32), tz_name: .Some("AWST") }, move db)
         defer {
@@ -1358,7 +1358,7 @@ priv fn serve_mock_stream_llm_once(move box: Shared<Mutex<Option<std.os.Fd>>>) n
 }
 
 priv fn run_core_edge_runner(move box: Shared<Mutex<Option<lark_edge.EdgeRunner>>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     defer Shared.release_mutex_with(move box) { move opt =>
         if move opt is .Some(r) { lark_edge.EdgeRunner.close(move r) }
     }
@@ -1369,7 +1369,7 @@ priv fn run_core_edge_runner(move box: Shared<Mutex<Option<lark_edge.EdgeRunner>
 }
 
 test "voice: streamed multi-sentence on_commit tracks speaking_gen, updates full ticker, persists history, and ends speech" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), onnx.NoGpuAccel } {
         let llm_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
         let llm_port = match (try std.sys.Net.local_port(llm_listener)) {
             .Ok(p) => p,
@@ -1608,7 +1608,7 @@ test "core: preemptive speculation guards mutating verbs and accelerates matchin
     assert !is_safe_preemptive_candidate("Add milk to shopping list")
     assert !is_safe_preemptive_candidate("okay")
 
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig.default()), onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-preemptive")?
         defer std.test.TempDir.close_quiet(move tmp)
         let db = lark_db.LarkDb.open(std.path.join(tmp.path(), "lark.db"))?

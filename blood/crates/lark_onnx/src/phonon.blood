@@ -641,7 +641,7 @@ priv struct PhononPaths {
 }
 
 /// Verifies pinned SHA-256 digests and compiles Gradium Phonon 31M EN in pure Blood.
-pub fn PhononEngine.open(models_dir: str) -> PhononEngine needs { std.sys.Fs } fails { OnnxError } {
+pub fn PhononEngine.open(models_dir: str) -> PhononEngine needs { std.sys.Fs, onnx.GpuAccel } fails { OnnxError } {
     let fl_path = std.path.join(models_dir, PHONON_FLOW_LM_MODEL)
     let dec_path = std.path.join(models_dir, PHONON_MIMI_DECODER_MODEL)
     let tok_path = std.path.join(models_dir, PHONON_TOKENIZER_MODEL)
@@ -657,10 +657,12 @@ pub fn PhononEngine.open(models_dir: str) -> PhononEngine needs { std.sys.Fs } f
     })?
 }
 
-priv fn open_phonon_paths(paths: PhononPaths) -> PhononEngine needs { std.sys.Fs } fails { OnnxError } {
+priv fn open_phonon_paths(paths: PhononPaths) -> PhononEngine needs { std.sys.Fs, onnx.GpuAccel } fails { OnnxError } {
     let flow_lm = load_compiled_onnx(paths.flow_lm)?
     let mimi_decoder = load_compiled_onnx(paths.mimi_decoder)?
     let tokenizer = load_phonon_tokenizer(paths.tokenizer)?
+    flow_lm.prewarm_gpu()
+    mimi_decoder.prewarm_gpu()
     PhononEngine {
         flow_lm: move flow_lm,
         mimi_decoder: move mimi_decoder,
@@ -693,7 +695,7 @@ priv fn resolve_voice_file(voices_dir: str, voice_name: str) -> str needs { std.
 priv fn PhononEngine.get_or_prefill_voice(
     engine: PhononEngine,
     voice_name: str,
-) -> Vec<onnx.Tensor> needs { std.sys.Fs, std.tasks.Tasks } fails { OnnxError } {
+) -> Vec<onnx.Tensor> needs { std.sys.Fs, std.tasks.Tasks, onnx.GpuAccel } fails { OnnxError } {
     let key = std.text.ascii_lower_str(voice_name.trim())
     let eff_key = if key.is_empty() { "edwin" } else { key }
     let cached: Option<Vec<onnx.Tensor>> = engine.voice_caches.with { cache =>
@@ -721,7 +723,7 @@ priv fn PhononEngine.get_or_prefill_voice(
     }
 
     let outs = try {
-        engine.flow_lm.run_owned_parallel(move inp)?
+        engine.flow_lm.run_owned_with_gpu(move inp)?
     } catch {
         e => fail map_phonon_err(e)
     }
@@ -746,7 +748,7 @@ priv fn PhononEngine.get_or_prefill_voice(
 pub fn PhononEngine.warm_voice(
     engine: PhononEngine,
     voice_name: str,
-) -> () needs { std.sys.Fs, std.tasks.Tasks } fails { OnnxError } {
+) -> () needs { std.sys.Fs, std.tasks.Tasks, onnx.GpuAccel } fails { OnnxError } {
     let _ = engine.get_or_prefill_voice(voice_name)?
 }
 
@@ -755,7 +757,7 @@ priv fn PhononEngine.decode_mimi_block(
     latents_flat: [f32],
     n_frames: u64,
     move state: Vec<(str, onnx.Tensor)>,
-) -> (Vec<f32>, Vec<(str, onnx.Tensor)>) needs { std.tasks.Tasks } fails { OnnxError } {
+) -> (Vec<f32>, Vec<(str, onnx.Tensor)>) needs { std.tasks.Tasks, onnx.GpuAccel } fails { OnnxError } {
     let lv: Vec<f32> = Vec.with_capacity(latents_flat.len())
     for v in latents_flat { lv.push(v) }
     let inp: Vec<(str, onnx.Tensor)> = Vec.with_capacity(1u64 + state.len())
@@ -764,7 +766,7 @@ priv fn PhononEngine.decode_mimi_block(
         inp.push((nm, move t))
     }
     let outs = try {
-        engine.mimi_decoder.run_owned_parallel(move inp)?
+        engine.mimi_decoder.run_owned_with_gpu(move inp)?
     } catch {
         e => fail map_phonon_err(e)
     }
@@ -794,7 +796,7 @@ pub fn PhononEngine.stream_pcm16(
     voice_name: str,
     deterministic: bool,
     on_chunk: |[u8]| -> bool from { on_chunk },
-) -> u64 needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { OnnxError } {
+) -> u64 needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } fails { OnnxError } {
     let all_ids = engine.tokenizer.encode(text)
     if all_ids.is_empty() {
         return 0u64
@@ -828,7 +830,7 @@ pub fn PhononEngine.stream_pcm16(
         }
 
         let cur_out = try {
-            engine.flow_lm.run_owned_parallel(move step0_in)?
+            engine.flow_lm.run_owned_with_gpu(move step0_in)?
         } catch {
             e => fail map_phonon_err(e)
         }
@@ -938,7 +940,7 @@ pub fn PhononEngine.synthesize_pcm16(
     engine: PhononEngine,
     text: str,
     voice_name: str,
-) -> Vec<u8> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { OnnxError } {
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel } fails { OnnxError } {
     let out: Vec<u8> = []
     let _ = engine.stream_pcm16(text, voice_name, false) { chunk =>
         for b in chunk { out.push(b) }

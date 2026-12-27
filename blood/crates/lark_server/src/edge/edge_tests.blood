@@ -5,7 +5,7 @@ namespace lark_edge
 // ---- Test helpers (named fns so `fork` bodies stay closure-free) -----------
 
 priv fn run_edge_runner_box(move box: Shared<Mutex<Option<EdgeRunner>>>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     defer Shared.release_mutex_with(move box) { move opt =>
         if move opt is .Some(r) { EdgeRunner.close(move r) }
     }
@@ -84,7 +84,7 @@ priv fn send_board_envelope(fd: view std.os.Fd, msg_type: u8, seq: u16, payload:
 // ---- Test 1: Loopback TCP v2 server + simulated board client ---------------
 
 test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         let cfg = EdgeConfig {
             host: "127.0.0.1",
             port: 0,
@@ -361,7 +361,7 @@ test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong
 // ---- Test 2: In-process STT & TTS backend wiring ---------------------------
 
 test "in-process synthetic stt and tts backends enforce silence and speakable guards" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         assert !has_speakable_text("")
         assert !has_speakable_text("   ... --- !!  ")
         assert has_speakable_text("Hello Lark!")
@@ -436,7 +436,7 @@ test "tts pacer enforces lead budget and resets cleanly after idle gaps" {
 }
 
 test "paced pcm streaming frames 640B chunks, procedural audio, and barge-in abort" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         let chime = lark_dsp.synth_chime("celebrate", lark_dsp.SAMPLE_RATE)
         assert chime.len() > 0 && chime.len() % 2 == 0
         let tune = synth_tune_pcm16([lark_dsp.NoteEvent { note: "C5", beats: 0.5 }], 120.0, "chime")
@@ -576,7 +576,7 @@ test "pcm16_audio_bars produces 12 bounded bars responding cleanly to loud vs qu
 
 test "default strip height sends single full-screen MSG_FRAME packet and rec-send commits on MSG_REC_END" {
     assert DEFAULT_STRIP_HEIGHT == 0u32
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         let cfg = EdgeConfig {
             host: "127.0.0.1",
             port: 0,
@@ -924,7 +924,7 @@ test "capture follow-up profile: proximity RMS rejection, short-blip discard, se
 }
 
 test "debug audio ring buffer: disabled by default, enforces TTL & byte cap, and serves valid WAV over live capture" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         // 1. Disabled by default.
         let off_edge = Edge.new(EdgeConfig { disable_models: true })
         let off_st = off_edge.debug_audio_status()

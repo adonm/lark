@@ -1,0 +1,135 @@
+/// Parity and real-model benchmark tests for `lark_vk`.
+namespace lark_vk
+
+test "lark_vk INT8 packed and F32 GEMM match CPU reference (with automatic CPU fallback)" {
+    provide { std.Unsafe } {
+    provide { VkDriver, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let m: u64 = 64u64
+        let k: u64 = 256u64
+        let n: u64 = 512u64
+
+        let xs: Vec<f32> = Vec.with_capacity(m * k)
+        for i in 0u64..(m * k) {
+            xs.push((((i * 29u64 + 7u64) % 251u64).to_f32() - 125.0f32) * 0.02f32)
+        }
+        let b_i8: Vec<u8> = Vec.with_capacity(k * n)
+        for i in 0u64..(k * n) {
+            b_i8.push((((i * 19u64 + 3u64) % 199u64).to_i64() - 99i64).to_u8())
+        }
+        let w_scales: Vec<f32> = Vec.with_capacity(n)
+        for j in 0u64..n { w_scales.push(0.01f32 + (j % 17u64).to_f32() * 0.001f32) }
+
+        let inits: Map<str, onnx.Tensor> = Map.new()
+        inits.insert("B", onnx.Tensor.from_i8([k, n], move b_i8))
+        inits.insert("bzp", onnx.Tensor.from_i8([], [0u8]))
+        inits.insert("w_scale", onnx.Tensor.from_f32([n], move w_scales))
+
+        let g_i8 = onnx.compile_graph(onnx.Graph {
+            name: "vk_i8_test",
+            inputs: ["x"],
+            outputs: ["y"],
+            initializers: move inits,
+            nodes: [
+                onnx.Node { inputs: ["x"], outputs: ["xq", "xsc", "xzp"], op_type: "DynamicQuantizeLinear" },
+                onnx.Node { inputs: ["xsc", "w_scale"], outputs: ["sc"], op_type: "Mul" },
+                onnx.Node { inputs: ["xq", "B", "xzp", "bzp"], outputs: ["mm_i64"], op_type: "MatMulInteger" },
+                onnx.Node { inputs: ["mm_i64"], outputs: ["mm_f32"], op_type: "Cast", attrs: [onnx.Attr { name: "to", i: .Some(onnx.DTYPE_FLOAT.to_i64()) }] },
+                onnx.Node { inputs: ["mm_f32", "sc"], outputs: ["y"], op_type: "Mul" },
+            ],
+        })?
+
+        let bf: Vec<f32> = Vec.with_capacity(k * n)
+        for i in 0u64..(k * n) {
+            bf.push((((i * 13u64 + 5u64) % 97u64).to_f32() - 48.0f32) * 0.01f32)
+        }
+        let inits_f: Map<str, onnx.Tensor> = Map.new()
+        inits_f.insert("W", onnx.Tensor.from_f32([k, n], move bf))
+        let g_f32 = onnx.compile_graph(onnx.Graph {
+            name: "vk_f32_test",
+            inputs: ["x"],
+            outputs: ["y"],
+            initializers: move inits_f,
+            nodes: [
+                onnx.Node { inputs: ["x", "W"], outputs: ["y"], op_type: "MatMul" },
+            ],
+        })?
+
+        let x_t = onnx.Tensor.from_f32([m, k], move xs)
+        let cpu_i8 = g_i8.run_parallel([("x", x_t.clone())])?
+        let cpu_f32 = g_f32.run_parallel([("x", x_t.clone())])?
+
+        match VulkanAccel.try_open() {
+            .Some(vk) => {
+                defer VulkanAccel.close(move vk)
+                provide { VkGpuAccel(vk.share()) } {
+                    g_i8.prewarm_gpu()
+                    g_f32.prewarm_gpu()
+                    let gpu_i8 = g_i8.run_with_gpu([("x", x_t.clone())])?
+                    let gpu_f32 = g_f32.run_with_gpu([("x", x_t.clone())])?
+
+                    let max_i8: f32 = 0.0f32
+                    for i in 0u64..cpu_i8[0].f32s.len() {
+                        let d = std.f32.abs(cpu_i8[0].f32s[i] - gpu_i8[0].f32s[i])
+                        if d > max_i8 { max_i8 = d }
+                    }
+                    let max_f32: f32 = 0.0f32
+                    for i in 0u64..cpu_f32[0].f32s.len() {
+                        let d = std.f32.abs(cpu_f32[0].f32s[i] - gpu_f32[0].f32s[i])
+                        if d > max_f32 { max_f32 = d }
+                    }
+                    let st = vk.stats()
+                    let _ = try std.sys.Stdio.write_out(
+                        "lark_vk [${vk.device_name()}] dot4=${st.hardware_dot4} i8_max_err=${max_i8} f32_max_err=${max_f32} dispatches=(${st.int8_dispatches},${st.f32_dispatches})\n"
+                    )
+                    assert st.int8_dispatches >= 1u64
+                    assert st.f32_dispatches >= 1u64
+                    assert max_i8 < 1e-4f32
+                    assert max_f32 < 1e-3f32
+
+                    // Real Parakeet 5s encoder A/B benchmark when local model cache is present!
+                    if std.sys.Env.var("HOME") is .Some(home) {
+                        let bgc_path = "${home}/.local/share/lark/stt-models/parakeet-unified-en-0.6b-encoder.int8.onnx.v1_8c430baee5a8.bgc"
+                        if (try std.sys.Fs.read(bgc_path)) is .Ok(blob) {
+                            if (try onnx.CompiledGraph.from_bytes(blob.view_of())) is .Ok(enc) {
+                                let t_pw0 = std.sys.Clock.now()
+                                enc.prewarm_gpu()
+                                let pw_ms = (std.sys.Clock.now() - t_pw0) / 1_000_000u64
+                                let mel = onnx.Tensor.from_f32([1u64, 128u64, 504u64], Vec.filled(128u64 * 504u64, 0.1f32))
+                                let len_t = onnx.Tensor.from_i64([1u64], [504i64])
+
+                                let t_c0 = std.sys.Clock.now()
+                                let enc_cpu = enc.run_parallel([("audio_signal", mel.clone()), ("length", len_t.clone())])?
+                                let cpu_ms = (std.sys.Clock.now() - t_c0) / 1_000_000u64
+
+                                // Warmup + timed GPU run
+                                let _ = enc.run_with_gpu([("audio_signal", mel.clone()), ("length", len_t.clone())])?
+                                let t_g0 = std.sys.Clock.now()
+                                let enc_gpu = enc.run_with_gpu([("audio_signal", mel.clone()), ("length", len_t.clone())])?
+                                let gpu_ms = (std.sys.Clock.now() - t_g0) / 1_000_000u64
+
+                                let enc_err: f32 = 0.0f32
+                                for i in 0u64..enc_cpu[0].f32s.len() {
+                                    let d = std.f32.abs(enc_cpu[0].f32s[i] - enc_gpu[0].f32s[i])
+                                    if d > enc_err { enc_err = d }
+                                }
+                                let st2 = vk.stats()
+                                let vram_mb = st2.vram_weight_bytes / (1024u64 * 1024u64)
+                                let _ = try std.sys.Stdio.write_out(
+                                    "PARAKEET 5s ENCODER: cpu=${cpu_ms}ms | vk_rx6600=${gpu_ms}ms (prewarm=${pw_ms}ms, vram=${vram_mb}MB, i8_ops=${st2.int8_dispatches}, max_err=${enc_err})\n"
+                                )
+                                assert enc_err < 1e-3f32
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {
+                provide { onnx.NoGpuAccel } {
+                    let fb = g_i8.run_with_gpu([("x", x_t.clone())])?
+                    assert fb[0].f32s.len() == cpu_i8[0].f32s.len()
+                }
+            }
+        }
+    }
+    }
+}

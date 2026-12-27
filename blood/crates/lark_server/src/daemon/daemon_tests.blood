@@ -624,6 +624,7 @@ test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_FRAME, /health, /a
             std.tasks.Tasks = std.tasks.PoolTasks,
             http.DnsLookup,
             http.ClientFetch(http_cfg),
+            onnx.NoGpuAccel,
         } {
             let tmp = std.test.TempDir.with_prefix("lark-daemon-e2e")?
             defer std.test.TempDir.close_quiet(move tmp)

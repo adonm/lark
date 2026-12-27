@@ -16,7 +16,7 @@ priv fn do_http(
 ) -> http.ClientResponse
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { HttpError } {
-    provide { http.LiteralLookup, http.ClientFetch(loopback_cfg()) } {
+    provide { http.LiteralLookup, http.ClientFetch(loopback_cfg()), onnx.NoGpuAccel } {
         let req = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout {
             connect_ms: 5_000u64,
             headers_ms: 5_000u64,
@@ -220,7 +220,7 @@ priv fn run_admin_and_remote_checks(port: u16, remote_tok: str) -> Option<str>
 }
 
 test "http: loopback admin API, Braun/TE /remote SSR, CSRF guard & form actions" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-test")?
         defer std.test.TempDir.close_quiet(move tmp)
 
@@ -251,7 +251,7 @@ test "http: loopback admin API, Braun/TE /remote SSR, CSRF guard & form actions"
 }
 
 test "http: lock-free pkg/ratelimit AtomicLimiter returns 429 with Retry-After on burst overflow" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-rl")?
         defer std.test.TempDir.close_quiet(move tmp)
 
@@ -294,7 +294,7 @@ test "http: lock-free pkg/ratelimit AtomicLimiter returns 429 with Retry-After o
 }
 
 test "http: /api/metrics JSON + Prometheus export, /api/auth, and 401/415/404 contract errors" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-metrics")?
         defer std.test.TempDir.close_quiet(move tmp)
 
@@ -359,7 +359,7 @@ test "http: /api/metrics JSON + Prometheus export, /api/auth, and 401/415/404 co
 }
 
 test "http: /remote Calendar tab, bulk wall-calendar parse, duplicate detection, import, and delete" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-cal")?
         defer std.test.TempDir.close_quiet(move tmp)
 
@@ -443,7 +443,7 @@ test "http: /remote Calendar tab, bulk wall-calendar parse, duplicate detection,
 }
 
 test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machine, and voice guard" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-htmx-wasm")?
         defer std.test.TempDir.close_quiet(move tmp)
 

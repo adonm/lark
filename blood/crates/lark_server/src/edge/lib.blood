@@ -431,7 +431,7 @@ priv fn stream_tts_with_backend(
     cancel: std.tasks.CancelToken,
     on_chunk: |[u8]| -> bool from { on_chunk },
 ) -> u64
-    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel }
     fails { EdgeError } {
     if cancel.is_cancelled() {
         fail .Cancelled
@@ -485,7 +485,7 @@ pub fn Edge.synthesize_tts(
     voice_id: str,
     cancel: std.tasks.CancelToken,
 ) -> Vec<u8>
-    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, onnx.GpuAccel }
     fails { EdgeError } {
     if !has_speakable_text(text.trim()) {
         return []
@@ -586,7 +586,7 @@ pub fn Edge.speak_chunk_paced(
     text: str,
     mut pacer: TtsPacer,
 ) -> u64
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel }
     fails { EdgeError } {
     if !has_speakable_text(text.trim()) {
         return 0
@@ -677,7 +677,7 @@ pub fn Edge.speak_chunk(
     stream_id: u32,
     text: str,
 ) -> u64
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel }
     fails { EdgeError } {
     let pacer = TtsPacer.new(TTS_MAX_LEAD_MS)
     edge.speak_chunk_paced(terminal_id, stream_id, text, mut pacer)?
@@ -860,7 +860,7 @@ priv fn trim_pcm16_with_silero(
 /// When Silero VAD is loaded, trims leading/trailing silence first so browser mic captures
 /// get the same speech-only normalization window as hardware ESP-VoCat capture sessions.
 pub fn Edge.transcribe_pcm(edge: Edge, pcm16: [u8]) -> str
-    needs { std.tasks.Tasks }
+    needs { std.tasks.Tasks, onnx.GpuAccel }
     fails { EdgeError } {
     let (closed, hotwords) = Shared.with_mutex(edge.reg) { mut r => (r.closed, r.stt_hotwords.clone()) }
     if closed {
