@@ -1,0 +1,59 @@
+# Bandage static analysis & architecture rules for the Lark Blood workspace.
+
+# Packages consumed outside this workspace (`lark_ui` by ESP32-S3 firmware, `lark_wasm` by `/remote`).
+public_packages = ["lark_ui", "lark_wasm"]
+
+[rules]
+unused-file = "error"
+unused-function = "error"
+unused-type = "error"
+unused-const = "error"
+unused-variant = "error"
+unused-field = "error"
+unused-dependency = "error"
+unlisted-dependency = "error"
+package-cycle = "error"
+boundary-violation = "error"
+duplicate-function = "error"
+stale-suppression = "error"
+missing-suppression-reason = "error"
+new-access = "warn"
+untested-change = "warn"
+
+[duplication]
+threshold = 4.0
+
+[[boundary]]
+to = "bsqlite"
+only_from = ["lark_db", "lark_llm"]
+reason = "SQLite access belongs in lark_db (and read-only external OpenCode auth lookup in lark_llm)"
+
+[[boundary]]
+to = "onnx"
+only_from = ["lark_onnx"]
+reason = "ONNX inference belongs in lark_onnx"
+
+[[boundary]]
+to = "deltachat"
+only_from = ["lark_core", "lark_daemon"]
+reason = "Delta Chat transport belongs in lark_core / lark_daemon"
+
+[[boundary]]
+to = "woff"
+only_from = ["lark_pixel"]
+reason = "WOFF2 font decoding belongs in lark_pixel"
+
+[[boundary]]
+to = "qr"
+only_from = ["lark_pixel", "lark_cli"]
+reason = "QR encoding belongs in lark_pixel (VoCat display) and lark_cli (lark pair)"
+
+[[boundary]]
+from = "lark_ui"
+allow = ["std"]
+reason = "lark_ui is shared with Xtensa ESP32-S3 firmware and must stay std-only"
+
+[[boundary]]
+from = "lark_cli"
+deny = ["lark_server", "lark_core", "lark_edge", "lark_http", "lark_llm", "lark_db", "lark_onnx"]
+reason = "lark CLI talks to larkd over HTTP rather than linking server internals"

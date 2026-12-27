@@ -427,7 +427,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
         fail CliError.Usage { msg: usage }
     }
     if cmd == "check" {
-        let usage: str = "Usage: lark check [--fast [ref] | --blood | --fw | --repo | --diagrams | --workflows]"
+        let usage: str = "Usage: lark check [--fast [ref] | --bandage | --blood | --fw | --repo | --diagrams | --workflows]"
         if args.len() == 1 {
             return CliCommand.Check { scope: CheckScope.Full, fast_ref: "" }
         }
@@ -443,6 +443,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
         if args.len() == 2 {
             if args[1] == "--blood" { return CliCommand.Check { scope: CheckScope.BloodOnly, fast_ref: "" } }
             if args[1] == "--blood-lint" { return CliCommand.Check { scope: CheckScope.BloodLintOnly, fast_ref: "" } }
+            if args[1] == "--bandage" { return CliCommand.Check { scope: CheckScope.BandageOnly, fast_ref: "" } }
             if args[1] == "--proto" { return CliCommand.Check { scope: CheckScope.ProtoOnly, fast_ref: "" } }
             if args[1] == "--fw" { return CliCommand.Check { scope: CheckScope.FwOnly, fast_ref: "" } }
             if args[1] == "--repo" { return CliCommand.Check { scope: CheckScope.RepoOnly, fast_ref: "" } }
@@ -553,7 +554,7 @@ pub fn help_text() -> str {
       lark ota verify <host> <board> <slot> <ver>       Verify device OTA partition confirmation
       lark ota push [--bin <fw.bin>] [--all | <ip...>]  Upload & verify firmware OTA across VoCat fleet
       lark fw <blood|build [--force]|flash|monitor>     Build Xtensa Blood firmware, ESP-IDF image, USB-flash, or monitor
-      lark check [--fast [ref]|--blood|--fw|--workflows] Run pure-Blood verification gate or diff-scoped inner loop
+      lark check [--fast [ref]|--bandage|--blood|--fw|--workflows] Run pure-Blood verification gate or diff-scoped inner loop
       lark hooks install                                Install native git pre-commit and pre-push hooks into .git/hooks
       lark host env <env-file>                          Create or update lark.env atomically
       lark host units <repo> <data> <bin> <units> <env> Render systemd user unit (lark.service)

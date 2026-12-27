@@ -504,19 +504,12 @@ pub fn normalize_memory_scope(raw: str, station_id: str) -> str {
     trimmed
 }
 
-/// Writes a pre-serialized JSON value as an object field, falling back to a JSON string if malformed.
-pub fn write_raw_json_field(mut w: std.json.Writer, key: str, raw_json: str) {
-    if (try w.field_raw(key, raw_json)).is_err() {
-        w.field_str(key, raw_json)
-    }
-}
-
 /// Writes a `lark_db.MemoryRow` JSON object with raw JSON `value` and both `updated_by` and `updatedBy`.
 pub fn write_memory_row_json(mut w: std.json.Writer, row: lark_db.MemoryRow) {
     w.begin_object()
     w.field_str("scope", row.scope)
     w.field_str("key", row.key)
-    write_raw_json_field(mut w, "value", row.value_json)
+    lark_core.write_raw_json_field(mut w, "value", row.value_json)
     w.field_i64("version", row.version)
     w.field_i64("updated_at", row.updated_at)
     w.field_str("updated_by", row.updated_by)

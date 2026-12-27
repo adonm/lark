@@ -295,7 +295,7 @@ pub fn decode_rec_pcm(buf: [u8]) -> RecPcmMsg fails { ProtoError } {
     }
     RecPcmMsg {
         session: std.bytes.load_u16_le(buf, 0),
-        pcm: copy_slice(buf[2..buf.len()]),
+        pcm: copy_bytes(buf[2..buf.len()]),
     }
 }
 
@@ -449,7 +449,7 @@ pub fn decode_frame(buf: [u8]) -> FrameMsg fails { ProtoError } {
         h: std.bytes.load_u16_le(buf, 6),
         rev_lo: std.bytes.load_u16_le(buf, 8),
         codec: buf[10],
-        data: copy_slice(buf[11..buf.len()]),
+        data: copy_bytes(buf[11..buf.len()]),
     }
 }
 
@@ -481,7 +481,7 @@ pub fn encode_frame_best(
             h,
             rev_lo,
             codec: FRAME_CODEC_RAW,
-            data: copy_slice(raw_rgb565),
+            data: copy_bytes(raw_rgb565),
         },
     }
 }
@@ -500,7 +500,7 @@ pub fn decode_frame_pixels(frame: FrameMsg) -> Vec<u8> fails { ProtoError } {
             if frame.data.len() > expected {
                 fail .BadField { msg: "raw frame data exceeds w * h * 2" }
             }
-            copy_slice(frame.data.view_of())
+            copy_bytes(frame.data.view_of())
         },
         FRAME_CODEC_LZ4 => {
             if expected == 0 {
@@ -563,11 +563,11 @@ pub fn decode_tts_ctrl(buf: [u8]) -> TtsCtrlMsg fails { ProtoError } {
 }
 
 pub fn encode_tts_pcm(m: TtsPcmMsg) -> Vec<u8> {
-    copy_slice(m.pcm.view_of())
+    copy_bytes(m.pcm.view_of())
 }
 
 pub fn decode_tts_pcm(buf: [u8]) -> TtsPcmMsg {
-    TtsPcmMsg { pcm: copy_slice(buf) }
+    TtsPcmMsg { pcm: copy_bytes(buf) }
 }
 
 pub fn encode_chime(m: ChimeMsg) -> Vec<u8> {
@@ -665,7 +665,7 @@ pub fn decode_ticker(buf: [u8]) -> TickerMsg fails { ProtoError } {
         gap_px: std.bytes.load_u16_le(buf, 14),
         bg_rgb565: std.bytes.load_u16_le(buf, 16),
         codec: buf[18],
-        data: copy_slice(buf[19..buf.len()]),
+        data: copy_bytes(buf[19..buf.len()]),
     }
 }
 
@@ -708,7 +708,7 @@ pub fn encode_ticker_best(
             gap_px,
             bg_rgb565,
             codec: FRAME_CODEC_RAW,
-            data: copy_slice(raw_rgb565),
+            data: copy_bytes(raw_rgb565),
         },
     }
 }

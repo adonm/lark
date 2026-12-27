@@ -14,9 +14,6 @@ pub const TTS_MAX_LEAD_MS: u64 = 5000u64
 /// Firmware speaker ring buffer capacity in milliseconds (12 s @ 16 kHz mono s16le).
 pub const TTS_BUFFER_MS: u64 = 12000u64
 
-/// Canonical 20 ms mono s16le PCM frame length in samples (16 kHz / 50).
-pub const TTS_FRAME_SAMPLES: u64 = 320u64
-
 /// Canonical 20 ms mono s16le PCM frame length in bytes (320 * 2).
 pub const TTS_FRAME_BYTES: u64 = 640u64
 
@@ -29,9 +26,6 @@ pub const DEFAULT_STT_MODEL: str = "parakeet-unified-en-0.6b"
 
 /// Default pure-Blood STT language code.
 pub const DEFAULT_STT_LANG: str = "en"
-
-/// Native Gradium Phonon TTS PCM output sample rate in Hz.
-pub const PHONON_TTS_RATE: u32 = 24000u32
 
 /// Returns `true` when `text` contains at least one speakable alphanumeric or non-ASCII character.
 pub fn has_speakable_text(text: str) -> bool {
@@ -263,18 +257,6 @@ pub struct EdgeConfig {
     pub ping_interval_ms: u64 = 12000
 }
 
-/// Runtime health and connectivity snapshot for `Edge.status()`.
-@derive(Eq, Show, std.Json)
-pub struct EdgeStatus {
-    pub ok: bool = false
-    pub bound_port: u16 = 0
-    pub terminals: u64 = 0
-    pub stt: ModelStatus = ModelStatus {}
-    pub tts: ModelStatus = ModelStatus {}
-    pub silero: ModelStatus = ModelStatus {}
-    pub smart_turn: ModelStatus = ModelStatus {}
-}
-
 /// Summary of a paced PCM16 or TTS playback stream sent to a terminal.
 @derive(Eq, Show, std.Json)
 pub struct PlaybackEvent {
@@ -283,19 +265,6 @@ pub struct PlaybackEvent {
     pub aborted: bool = false
     pub frames_sent: u64 = 0
     pub bytes_sent: u64 = 0
-}
-
-/// Result of a completed or cancelled voice capture session.
-@derive(Eq, Show, std.Json)
-pub struct CaptureResult {
-    pub terminal_id: str
-    pub session: u16
-    pub transcript: str = ""
-    pub audio_ms: u64 = 0
-    pub speech_at_ms: u64 = 0
-    pub voiced: bool = false
-    pub aborted: bool = false
-    pub pcm_bytes: u64 = 0
 }
 
 /// Metadata for one captured audio clip retained in the opt-in 15-minute in-memory debug ring.

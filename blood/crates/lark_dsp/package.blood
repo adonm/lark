@@ -1,7 +1,4 @@
 Package {
     name: "lark_dsp"
     caps: []
-    test_deps: [
-        Dep { name: "verify", source: .Blood, caps: [] }
-    ]
 }

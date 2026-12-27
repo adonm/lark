@@ -56,6 +56,7 @@ priv fn push_metaspace(mut out: std.bytes.Bytes) {
     out.push_byte(0x81u8)
 }
 
+// bandage-ignore-next-line duplicate-function -- lark_onnx intentionally has no dependency on lark_http
 priv fn is_ascii_alnum(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }

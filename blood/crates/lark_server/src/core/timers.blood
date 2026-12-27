@@ -6,7 +6,6 @@ namespace lark_core
 
 pub const TIMER_DEDUP_WINDOW_MS: i64 = 120_000i64
 pub const TIMER_EXPIRY_MS: i64 = 120_000i64
-pub const TIMER_GRACE_MS: i64 = 2_000i64
 pub const TIMER_MAX_SECONDS: f64 = 86400.0
 pub const TIMER_WAKE_MIN_SECONDS: i64 = 30i64
 pub const TIMER_LIMIT_PER_DEVICE: i64 = 8i64

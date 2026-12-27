@@ -91,7 +91,7 @@ priv fn ok_state_response(
     w.begin_object()
     w.field_bool("ok", true)
     w.field_str("message", message)
-    write_raw_json_field(mut w, "state", snap.to_json())
+    lark_core.write_raw_json_field(mut w, "state", snap.to_json())
     w.end_object()
     HttpResponse.json(200u16, w.finish())
 }
@@ -560,7 +560,7 @@ priv fn handle_remote_api_mutation(
         w.field_str("message", "Timer set.")
         w.key("timer")
         write_timer_state_json(mut w, created)
-        write_raw_json_field(mut w, "state", snap.to_json())
+        lark_core.write_raw_json_field(mut w, "state", snap.to_json())
         w.end_object()
         return HttpResponse.json(200u16, w.finish())
     }
@@ -622,7 +622,7 @@ priv fn handle_remote_api_mutation(
                 w.key("memory")
                 write_memory_row_json(mut w, row)
             }
-            write_raw_json_field(mut w, "state", snap.to_json())
+            lark_core.write_raw_json_field(mut w, "state", snap.to_json())
             w.end_object()
             return HttpResponse.json(200u16, w.finish())
         }
@@ -658,7 +658,7 @@ priv fn handle_remote_api_mutation(
         w.field_str("message", "Note saved.")
         w.key("memory")
         write_memory_row_json(mut w, saved)
-        write_raw_json_field(mut w, "state", snap.to_json())
+        lark_core.write_raw_json_field(mut w, "state", snap.to_json())
         w.end_object()
         return HttpResponse.json(200u16, w.finish())
     }

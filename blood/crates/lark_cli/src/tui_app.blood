@@ -24,9 +24,7 @@ pub enum TuiFocus {
 /// Widget / channel message type for `tui.Runtime<TuiMsg>`.
 @derive(Copy, Eq, Show)
 pub enum TuiMsg {
-    SelectTab(u64),
     SelectStation(u64),
-    SendPrompt,
     Refresh,
     Quit,
 }

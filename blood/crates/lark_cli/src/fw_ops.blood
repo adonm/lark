@@ -133,14 +133,6 @@ priv fn post_ota_image(
     text
 }
 
-priv fn write_progress(msg: str) needs { std.sys.Stdio } fails { CliError } {
-    try {
-        std.sys.Stdio.write_out(msg)?
-    } catch {
-        std.sys.IoError { .. } => fail CliError.Io { msg: "failed writing stdout" },
-    }
-}
-
 /// Pushes an ESP-IDF firmware binary to one or more boards (or all live `:8766` terminals)
 /// over pure-Blood HTTP and verifies every board reboots onto the alternate OTA slot.
 pub fn run_ota_push(
@@ -168,15 +160,15 @@ pub fn run_ota_push(
         fail CliError.Usage { msg: "no target devices specified and no live VoCat boards found on TCP :8766" }
     }
 
-    write_progress("OTA target image: ${bin_path} (v${version}, ${img.len()} B) -> ${ips.len()} board(s)\n")?
+    write_stdout("OTA target image: ${bin_path} (v${version}, ${img.len()} B) -> ${ips.len()} board(s)\n")?
 
     let states: Vec<OtaTargetState> = []
     for i in 0u64..ips.len() {
         let ip = ips[i]
         let st = fetch_device_ota_status(ip, 5_000)?
-        write_progress("[${ip}] ${st.board} ${st.firmware} (${st.running_partition}) -> uploading v${version}...\n")?
+        write_stdout("[${ip}] ${st.board} ${st.firmware} (${st.running_partition}) -> uploading v${version}...\n")?
         let reply = post_ota_image(ip, token, img.view_of())?
-        write_progress("[${ip}] ${reply}\n")?
+        write_stdout("[${ip}] ${reply}\n")?
         states.push(OtaTargetState {
             ip: ip.clone(),
             board: st.board.clone(),
@@ -234,7 +226,7 @@ pub fn run_ota_push(
         }
     }
     if failed > 0u64 {
-        write_progress(out)?
+        write_stdout(out)?
         fail CliError.Firmware { msg: "${failed} board(s) failed OTA confirmation" }
     }
     out
@@ -521,7 +513,7 @@ pub fn run_fw_build(force: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys
         }
         if need_blood {
             let msg = run_fw_blood()?
-            write_progress(msg)?
+            write_stdout(msg)?
         }
     }
 
@@ -658,7 +650,7 @@ pub fn run_fw_flash(port_opt: Option<str>) -> str needs { std.sys.Env, std.sys.F
         fail CliError.Firmware { msg: "Build esp-vocat with `lark fw build` before flashing." }
     }
 
-    write_progress("Flashing esp-vocat on ${port}\n")?
+    write_stdout("Flashing esp-vocat on ${port}\n")?
     let home = std.sys.Env.var("HOME") ?? ""
     let uvx_fallbacks: [str; 2] = [
         if home.is_empty() { "" } else { "${home}/.local/bin/uvx" },
@@ -682,7 +674,7 @@ pub fn run_fw_monitor(port_opt: Option<str>) -> str needs { std.sys.Env, std.sys
         dev_names.push(e.name.clone())
     }
     let port = select_usb_serial_port(dev_names.view_of(), port_opt)?
-    write_progress("Monitoring esp-vocat on ${port} (115200 baud)...\n")?
+    write_stdout("Monitoring esp-vocat on ${port} (115200 baud)...\n")?
     let home = std.sys.Env.var("HOME") ?? ""
     let uvx_fallbacks: [str; 2] = [
         if home.is_empty() { "" } else { "${home}/.local/bin/uvx" },

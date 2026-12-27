@@ -493,7 +493,7 @@ priv fn record_debug_clip_from_cap(
     if !r.debug_audio_enabled {
         return
     }
-    let pcm = copy_pcm_bytes(cap.pcm_bytes())
+    let pcm = lark_proto.copy_bytes(cap.pcm_bytes())
     if pcm.is_empty() {
         return
     }
@@ -537,7 +537,7 @@ priv fn record_debug_clip_shared(
         if !r.debug_audio_enabled {
             return
         }
-        let copied = copy_pcm_bytes(pcm)
+        let copied = lark_proto.copy_bytes(pcm)
         record_debug_clip_locked(
             mut r,
             terminal_id,

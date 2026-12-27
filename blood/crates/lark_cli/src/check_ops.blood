@@ -8,6 +8,7 @@ pub enum CheckScope {
     Fast,
     BloodOnly,
     BloodLintOnly,
+    BandageOnly,
     ProtoOnly,
     FwOnly,
     RepoOnly,
@@ -125,6 +126,25 @@ pub fn run_check_workflows(repo: str) -> str needs { std.sys.Env, std.sys.Fs, st
     }
     run_process_env(arb, files, repo, [], [])?
     "PASS workflow checks (arbitre)\n"
+}
+
+/// Runs `bandage` static analysis over `blood/` and `firmware/blood_fw/` when installed.
+pub fn run_check_bandage(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let fallbacks: [str; 1] = [
+        if home.is_empty() { "" } else { std.path.join(home, ".local/bin/bandage") },
+    ]
+    let .Some(bnd) = resolve_host_binary("LARK_BANDAGE_BIN", "bandage", fallbacks) else {
+        if (std.sys.Env.var("LARK_REQUIRE_BANDAGE") ?? "0") == "1" {
+            fail CliError.Config { msg: "bandage is required for static analysis checks (LARK_REQUIRE_BANDAGE=1)" }
+        }
+        return "SKIP bandage static analysis (install bandage to enable)\n"
+    }
+    let blood_dir = std.path.join(repo, "blood")
+    let fw_dir = std.path.join(std.path.join(repo, "firmware"), "blood_fw")
+    run_process_env(bnd, [], blood_dir, [], [])?
+    run_process_env(bnd, ["--fail-on", "warn"], fw_dir, [], [])?
+    "PASS bandage static analysis (blood + firmware/blood_fw)\n"
 }
 
 priv fn c_abi_smoke_source() -> str {
@@ -428,6 +448,9 @@ pub fn run_check(
         run_process_env(blood_bin, ["lint", "crates/"], blood_dir, [], ["CC"])?
         return "PASS blood load, check, and lint\n"
     }
+    if scope is CheckScope.BandageOnly {
+        return run_check_bandage(repo)?
+    }
     if scope is CheckScope.ProtoOnly {
         let .Some(blood_bin) = resolve_blood_bin() else {
             return "SKIP proto (blood not installed)\n"
@@ -451,6 +474,7 @@ pub fn run_check(
     }
 
     let do_blood = true
+    let do_bandage = true
     let do_fw = true
     let do_repo = true
     let do_diagrams = true
@@ -481,11 +505,12 @@ pub fn run_check(
         } else {
             merge.clone()
         }
-        write_progress("fast: ${changed.len()} changed file(s) since $base ($short_m)\n")?
+        write_stdout("fast: ${changed.len()} changed file(s) since $base ($short_m)\n")?
         if changed.is_empty() {
             return "fast: nothing changed; run `lark check` before any push\n"
         }
         do_blood = false
+        do_bandage = false
         do_fw = false
         do_repo = false
         do_diagrams = false
@@ -494,9 +519,11 @@ pub fn run_check(
             let f = changed[i]
             if f.starts_with("blood/") {
                 do_blood = true
+                do_bandage = true
                 do_repo = true
             } else if f.starts_with("firmware/") {
                 do_fw = true
+                do_bandage = true
                 do_repo = true
             } else if f.starts_with(".github/") {
                 do_workflows = true
@@ -512,35 +539,41 @@ pub fn run_check(
     }
 
     let summary = "check:"
+    if do_bandage {
+        let t0 = std.sys.Clock.now()
+        let msg = run_check_bandage(repo)?
+        write_stdout(msg)?
+        summary.push(" bandage ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
+    }
     if do_blood {
         let t0 = std.sys.Clock.now()
         let msg = run_check_blood(repo)?
-        write_progress(msg)?
+        write_stdout(msg)?
         summary.push(" blood ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
     }
     if do_fw {
         let t0 = std.sys.Clock.now()
         let msg = run_check_fw(repo)?
-        write_progress(msg)?
+        write_stdout(msg)?
         summary.push(" fw ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
     }
     if do_repo {
         let t0 = std.sys.Clock.now()
         let mode = if is_fast { RepoCheckMode.HygieneOnly } else { RepoCheckMode.All }
         let msg = run_repo_checks(repo, mode)?
-        write_progress(msg)?
+        write_stdout(msg)?
         summary.push(" repo ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
     }
     if do_diagrams {
         let t0 = std.sys.Clock.now()
         let count = check_svg_diagrams(std.path.join(repo, "docs/diagrams"))?
-        write_progress("PASS diagrams ($count SVGs)\n")?
+        write_stdout("PASS diagrams ($count SVGs)\n")?
         summary.push(" diagrams ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
     }
     if do_workflows {
         let t0 = std.sys.Clock.now()
         let msg = run_check_workflows(repo)?
-        write_progress(msg)?
+        write_stdout(msg)?
         summary.push(" workflows ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
     }
     if !is_fast {

@@ -640,7 +640,7 @@ pub fn AuthStore.get_credential(store: AuthStore, provider_id: str) -> Option<St
     .None
 }
 
-priv fn trim_trailing_slash(url: str) -> str {
+pub fn trim_trailing_slash(url: str) -> str {
     let end = url.len()
     while end > 0u64 && url.byte(end - 1u64) == '/' {
         end -= 1u64

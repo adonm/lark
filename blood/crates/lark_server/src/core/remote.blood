@@ -258,15 +258,6 @@ priv fn decode_token_meta(raw: str) -> Option<(str, str)> {
     .Some((hash, name))
 }
 
-priv fn trim_trailing_slashes(url: str) -> str {
-    let end = url.len()
-    while end > 0u64 && url.byte(end - 1u64) == '/' {
-        end -= 1u64
-    }
-    let slice: view str = url[0u64..end]
-    slice.to_owned()
-}
-
 /// Manages scoped remote tokens (SHA-256 hashed in `lark_db`) and lazy OpenTunnel routes.
 pub struct RemoteManager {
     pub local_port: u16,
@@ -339,11 +330,6 @@ pub fn RemoteManager.verify_token(mgr: RemoteManager, raw: str) -> Option<Remote
         }
     }
     matched
-}
-
-/// Alias for `verify_token`.
-pub fn RemoteManager.authorize(mgr: RemoteManager, raw: str) -> Option<RemoteTokenScope> {
-    mgr.verify_token(raw)
 }
 
 priv fn store_token(
@@ -458,7 +444,7 @@ pub fn RemoteManager.plan_issue(
                 contact_name: contact_name.clone(),
             }, raw)?
             .Ready {
-                url: "${trim_trailing_slashes(existing.url)}${REMOTE_PATH}?token=${url_encode_component(raw)}",
+                url: "${lark_llm.trim_trailing_slash(existing.url)}${REMOTE_PATH}?token=${url_encode_component(raw)}",
             }
         }
         .Some(existing) => {
@@ -531,7 +517,7 @@ pub fn RemoteManager.complete_issue(
         contact: contact.clone(),
         contact_name: contact_name.clone(),
     }, raw)?
-    "${trim_trailing_slashes(route.url)}${REMOTE_PATH}?token=${url_encode_component(raw)}"
+    "${lark_llm.trim_trailing_slash(route.url)}${REMOTE_PATH}?token=${url_encode_component(raw)}"
 }
 
 /// Revokes a single contact's token, tearing down the scope's OpenTunnel route if no
@@ -609,22 +595,6 @@ priv fn stop_scope_inner(
     let tok_keys = (try db.list_meta_keys("remote_token:${sid}:%")).ok() ?? []
     for k in tok_keys {
         if (try db.delete_meta(k)) is .Err(_) { () }
-    }
-}
-
-/// Tears down all tokens and OpenTunnel routes for `scope_id`.
-pub fn RemoteManager.stop_scope(
-    mut mgr: RemoteManager,
-    mut db: lark_db.LarkDb,
-    scope_id: str,
-) needs { std.sys.Fs, std.sys.Process } {
-    let sid = normalize_scope_id(scope_id)
-    let bin_opt = mgr.bin.clone()
-    stop_scope_inner(mut mgr, mut db, sid) { args =>
-        match bin_opt {
-            .Some(bin) if !bin.trim().is_empty() => run_opentunnel(bin, args),
-            _ => TunnelResult { stdout: "", stderr: "", code: 0i32 },
-        }
     }
 }
 

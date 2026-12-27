@@ -4,7 +4,6 @@ namespace lark_core
 pub const DEFAULT_CHATMAIL_RELAY: str = "nine.testrun.org"
 pub const DC_WELCOME_VERSION: str = "4"
 pub const DC_WELCOME_PREFIX: str = "dc_welcome:"
-pub const DC_RESTART_DELAY_MS: u64 = 2_000u64
 
 priv const DC_FFMPEG_TIMEOUT_NS: u64 = 30_000_000_000u64
 

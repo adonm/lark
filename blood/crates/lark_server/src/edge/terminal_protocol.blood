@@ -515,7 +515,7 @@ priv fn handle_device_envelope(
                                     Option<CaptureJob>.None,
                                 )
                             }
-                            let pcm_copy = copy_pcm_bytes(cap.pcm_bytes())
+                            let pcm_copy = lark_proto.copy_bytes(cap.pcm_bytes())
                             let sess_id = cap.session
                             let v_ms = cap.voiced_ms()
                             let s_rms = cap.speech_rms()
@@ -559,7 +559,7 @@ priv fn handle_device_envelope(
                                 session: cap.session,
                                 probed_voiced_at_ms: cap.last_voiced_at_ms(),
                                 audio_ms: aud_ms,
-                                pcm: copy_pcm_bytes(cap.pcm_bytes()),
+                                pcm: lark_proto.copy_bytes(cap.pcm_bytes()),
                                 run_smart_turn: run_st,
                                 run_stt,
                                 spec_seq,
@@ -676,7 +676,7 @@ priv fn handle_device_envelope(
                                 Option<CaptureJob>.None,
                             )
                         }
-                        let pcm_copy = copy_pcm_bytes(cap.pcm_bytes())
+                        let pcm_copy = lark_proto.copy_bytes(cap.pcm_bytes())
                         let sess_id = cap.session
                         let v_ms = cap.voiced_ms()
                         let s_rms = cap.speech_rms()
@@ -764,12 +764,6 @@ priv fn handle_device_envelope(
         }
         _ => {}
     }
-}
-
-priv fn copy_pcm_bytes(src: [u8]) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(src.len())
-    b.push_bytes(src)
-    std.bytes.Bytes.into_vec(move b)
 }
 
 priv fn unregister_connection(

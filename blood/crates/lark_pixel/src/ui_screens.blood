@@ -87,7 +87,6 @@ priv struct PreparedTimerAlert {
     pub ringing: bool
     pub clock_scale: u32
     pub clock_h: f32
-    pub label_h: f32
     pub body_lh: f32
     pub dismiss_msg: BoardMsg
 }
@@ -458,7 +457,6 @@ priv fn prepare_screen(
                 ringing,
                 clock_scale,
                 clock_h,
-                label_h: title_lh,
                 body_lh,
                 dismiss_msg,
             })

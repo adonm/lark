@@ -302,7 +302,6 @@ pub fn HttpServer.close(move srv: HttpServer) needs { std.sys.Net, std.sys.Fs } 
 // ---- `http.Exchange` adapter + live `/remote/events` SSE pull streams -------
 
 priv struct SseStreamState {
-    conn_raw: u64,
     scope_id: str,
     raw_token: str,
     tab: str,
@@ -491,7 +490,6 @@ priv layer LarkExchange(
                 let now_ms = std.sys.Clock.now() / 1_000_000u64
                 Shared.with_mutex(streams) { mut m =>
                     m.insert(fid, SseStreamState {
-                        conn_raw: fid,
                         scope_id,
                         raw_token,
                         tab,

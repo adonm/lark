@@ -215,24 +215,6 @@ pub fn Edge.events(edge: Edge) -> Shared<std.sync.Channel<EdgeEvent>> {
     edge.event_chan.share()
 }
 
-/// Blocks until the next `EdgeEvent` arrives or fails with `EdgeError.Closed`.
-pub fn Edge.recv_event(edge: Edge) -> EdgeEvent fails { EdgeError } {
-    let res: Result<EdgeEvent, std.sync.ChannelClosed> = Shared.with(edge.event_chan) { ch =>
-        try ch.recv()
-    }
-    match move res {
-        .Ok(ev) => ev
-        .Err(_) => fail .Closed
-    }
-}
-
-/// Non-blocking poll for the next queued `EdgeEvent`.
-pub fn Edge.try_recv_event(edge: Edge) -> Option<EdgeEvent> {
-    Shared.with(edge.event_chan) { ch =>
-        (ch.try_recv()).ok()
-    }
-}
-
 /// Waits up to `timeout_ms` for the next `EdgeEvent`.
 pub fn Edge.recv_event_timeout(edge: Edge, timeout_ms: u64) -> Option<EdgeEvent> {
     Shared.with(edge.event_chan) { ch =>
@@ -334,11 +316,6 @@ pub fn Edge.render(edge: Edge, terminal_id: str, screen: ScreenSpec) -> u16 fail
     registry_render_screen(edge.reg, edge.wakers, terminal_id, screen, false)?
 }
 
-/// Forces a full-screen `MSG_FRAME` render without incremental diffing and returns `rev_lo`.
-pub fn Edge.render_full(edge: Edge, terminal_id: str, screen: ScreenSpec) -> u16 fails { EdgeError } {
-    registry_render_screen(edge.reg, edge.wakers, terminal_id, screen, true)?
-}
-
 /// Plays a built-in hardware chime (`MSG_CHIME`) on `terminal_id`.
 pub fn Edge.chime(edge: Edge, terminal_id: str, kind: ChimeKind) -> () fails { EdgeError } {
     let payload = lark_proto.encode_chime(lark_proto.ChimeMsg { kind: kind.code() })
@@ -404,11 +381,6 @@ pub fn Edge.set_vu(edge: Edge, terminal_id: str, mode: u8) -> () fails { EdgeErr
 /// guarded hands-free follow-up (`follow_up: true`) mode, seeding room-floor & proximity gates.
 pub fn Edge.rec_start_mode(edge: Edge, terminal_id: str, follow_up: bool) -> u16 fails { EdgeError } {
     registry_rec_start_mode(edge.reg, edge.wakers, edge.event_sink, terminal_id, follow_up)?
-}
-
-/// Gracefully stops microphone recording on `terminal_id` (`REC_OP_STOP`).
-pub fn Edge.rec_stop(edge: Edge, terminal_id: str) -> () fails { EdgeError } {
-    registry_rec_finish_ctrl(edge.reg, edge.wakers, terminal_id, lark_proto.REC_OP_STOP)?
 }
 
 /// Cancels microphone recording on `terminal_id` (`REC_OP_CANCEL`).

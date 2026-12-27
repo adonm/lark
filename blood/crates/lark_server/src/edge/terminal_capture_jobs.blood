@@ -306,7 +306,7 @@ priv fn run_capture_job(
                                 .None,
                             )
                         }
-                        let pcm_copy = copy_pcm_bytes(cap.pcm_bytes())
+                        let pcm_copy = lark_proto.copy_bytes(cap.pcm_bytes())
                         let sess_id = cap.session
                         let v_ms = cap.voiced_ms()
                         let s_rms = cap.speech_rms()

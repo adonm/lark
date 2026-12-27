@@ -93,10 +93,6 @@ priv fn parse_permission_line(line: str) -> Option<AgentPermission> {
     .Some(AgentPermission { action: a, resource: r, effect: e })
 }
 
-priv fn is_key_char(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
-}
-
 /// Parses an agent Markdown file (`agents/lark.md`) with optional YAML frontmatter.
 /// Mirrors `parseAgentMarkdown` in `brain/src/opencode.ts`.
 pub fn parse_agent_markdown(markdown: str) -> AgentDefinition fails { LlmError } {
@@ -129,7 +125,7 @@ pub fn parse_agent_markdown(markdown: str) -> AgentDefinition fails { LlmError }
             .Ok(colon) => {
                 if colon == 0u64 { continue }
                 let valid_key = for i in 0u64..colon {
-                    if !is_key_char(line.byte(i)) { break false }
+                    if !is_ascii_alpha(line.byte(i)) { break false }
                 } else {
                     true
                 }

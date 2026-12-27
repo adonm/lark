@@ -209,7 +209,7 @@ pub fn EnvelopeDecoder.push(mut d: EnvelopeDecoder, chunk: [u8]) -> Vec<WireEnve
             break
         }
         let payload_start = pos + PROTO_HDR_LEN
-        let payload = copy_slice(view[payload_start..payload_start + payload_len])
+        let payload = copy_bytes(view[payload_start..payload_start + payload_len])
         out.push(WireEnvelope { msg_type, seq, payload })
         pos += total
     }
@@ -217,7 +217,7 @@ pub fn EnvelopeDecoder.push(mut d: EnvelopeDecoder, chunk: [u8]) -> Vec<WireEnve
 }
 
 /// Copies a borrowed byte slice into a freshly allocated `Vec<u8>`.
-priv fn copy_slice(src: [u8]) -> Vec<u8> {
+pub fn copy_bytes(src: [u8]) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(src.len())
     b.push_bytes(src)
     std.bytes.Bytes.into_vec(move b)

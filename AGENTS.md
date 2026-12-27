@@ -4,7 +4,7 @@ Unified native Blood household voice & screen instrument (`lark.service` running
 
 ## Verification Gates
 
-- `./blood/bin/lark check` — full gate (Blood workspace `load`/`check`/`lint`/`test` + native builds including pure-Blood `/remote` UI and ONNX parity tests, firmware Blood tests + C ABI smoke, native repo hygiene & shim bans, `pkg/xml` SVG diagrams, and `arbitre` workflow lint when installed).
+- `./blood/bin/lark check` — full gate (`bandage` dead-code/architecture/duplication analysis, Blood workspace `load`/`check`/`lint`/`test` + native builds including pure-Blood `/remote` UI and ONNX parity tests, firmware Blood tests + C ABI smoke, native repo hygiene & shim bans, `pkg/xml` SVG diagrams, and `arbitre` workflow lint when installed).
 - `./blood/bin/lark hooks install` — installs native `pre-commit` (`lark check --fast`) and `pre-push` (`lark check`) git hooks into `.git/hooks/` (zero tracked shell scripts).
 - `./blood/bin/lark check --fast [ref]` — diff-scoped inner loop (never the push gate).
 

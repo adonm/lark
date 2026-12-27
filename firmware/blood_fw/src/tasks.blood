@@ -396,6 +396,16 @@ priv fn run_net_session(session: u32) needs { TaskHal } {
     }
 }
 
+priv fn net_backoff_retry(mut state: [i64]) needs { TaskHal } {
+    let heal: [i64; 2] = [state[1u64], state[2u64]]
+    task_offline_self_heal(mut heal)
+    state[1u64] = heal[0u64]
+    state[2u64] = heal[1u64]
+    let delay = if state[0u64] > 0i64 { state[0u64].to_u32() } else { NET_BACKOFF_MIN_MS.to_u32() }
+    TaskHal.net_wait_notify(delay)
+    state[0u64] = net_backoff_next_impl(state[0u64].to_i32()).to_i64()
+}
+
 /// Executes one iteration of the network reconnect & session supervisor (`service_task`).
 /// `state` holds `[backoff_ms, offline_since_us, wifi_cycled(0/1)]`.
 pub fn net_service_step(mut state: [i64]) needs { TaskHal } {
@@ -412,13 +422,7 @@ pub fn net_service_step(mut state: [i64]) needs { TaskHal } {
     let sess_box: [u32; 1] = [0u32]
     if !TaskHal.net_open_connection(mut sess_box) {
         TaskHal.net_close_sockets()
-        let heal: [i64; 2] = [state[1u64], state[2u64]]
-        task_offline_self_heal(mut heal)
-        state[1u64] = heal[0u64]
-        state[2u64] = heal[1u64]
-        let delay = if state[0u64] > 0i64 { state[0u64].to_u32() } else { NET_BACKOFF_MIN_MS.to_u32() }
-        TaskHal.net_wait_notify(delay)
-        state[0u64] = net_backoff_next_impl(state[0u64].to_i32()).to_i64()
+        net_backoff_retry(mut state)
         return
     }
 
@@ -433,13 +437,7 @@ pub fn net_service_step(mut state: [i64]) needs { TaskHal } {
         state[0u64] = NET_BACKOFF_MIN_MS.to_i64()
         TaskHal.net_wait_notify(NET_WELCOMED_RETRY_MS)
     } else {
-        let heal: [i64; 2] = [state[1u64], state[2u64]]
-        task_offline_self_heal(mut heal)
-        state[1u64] = heal[0u64]
-        state[2u64] = heal[1u64]
-        let delay = if state[0u64] > 0i64 { state[0u64].to_u32() } else { NET_BACKOFF_MIN_MS.to_u32() }
-        TaskHal.net_wait_notify(delay)
-        state[0u64] = net_backoff_next_impl(state[0u64].to_i32()).to_i64()
+        net_backoff_retry(mut state)
     }
 }
 

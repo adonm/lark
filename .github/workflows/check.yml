@@ -73,9 +73,25 @@ jobs:
           unset CC
           mkdir -p bin
           blood build lark_cli.main -o bin/lark
+      - name: Install bandage v0.2.0
+        run: |
+          set -euo pipefail
+          dest="$HOME/.local/bin"
+          mkdir -p "$dest"
+          archive="$RUNNER_TEMP/bandage-linux-x86_64.tar.gz"
+          curl -fsSL -o "$archive" \
+            https://github.com/anveld-dev/bandage/releases/download/v0.2.0/bandage-linux-x86_64.tar.gz
+          printf '%s  %s\n' \
+            '43d508a6e057efebcef180f60c52d5eec6c434164974324547af03bab940138d' \
+            "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$dest" bandage
+          chmod +x "$dest/bandage"
+          "$dest/bandage" --version
+          printf '%s\n' "$dest" >> "$GITHUB_PATH"
       - name: Run offline checks
         env:
           LARK_REQUIRE_BLOOD: '1'
+          LARK_REQUIRE_BANDAGE: '1'
         run: ./blood/bin/lark check
 
   firmware:

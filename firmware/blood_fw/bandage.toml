@@ -1,0 +1,23 @@
+# Bandage static analysis rules for the ESP32-S3 native Blood firmware crate.
+
+[rules]
+unused-file = "error"
+unused-function = "error"
+unused-type = "error"
+unused-const = "error"
+unused-variant = "error"
+unused-field = "error"
+test-only-definition = "error"
+unused-dependency = "error"
+unlisted-dependency = "error"
+package-cycle = "error"
+boundary-violation = "error"
+duplicate-function = "error"
+code-duplication = "error"
+stale-suppression = "error"
+missing-suppression-reason = "error"
+new-access = "warn"
+untested-change = "warn"
+
+[duplication]
+threshold = 1.0

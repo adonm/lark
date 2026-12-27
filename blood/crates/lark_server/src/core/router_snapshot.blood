@@ -207,7 +207,8 @@ priv fn write_sensors_json(mut w: std.json.Writer, s: TerminalSensorsSnapshot) {
     w.end_object()
 }
 
-priv fn write_raw_or_str_field(mut w: std.json.Writer, key: str, raw_json: str) {
+/// Writes a pre-serialized JSON value as an object field, falling back to a JSON string if malformed.
+pub fn write_raw_json_field(mut w: std.json.Writer, key: str, raw_json: str) {
     if (try w.field_raw(key, raw_json)).is_err() {
         w.field_str(key, raw_json)
     }
@@ -302,7 +303,7 @@ pub fn RemoteSnapshot.to_json(snap: RemoteSnapshot) -> str {
         w.begin_object()
         w.field_str("scope", m.scope)
         w.field_str("key", m.key)
-        write_raw_or_str_field(mut w, "value", m.value_json)
+        write_raw_json_field(mut w, "value", m.value_json)
         w.field_i64("version", m.version)
         w.field_i64("updated_at", m.updated_at)
         if m.updated_by is .Some(ub) && !ub.is_empty() {

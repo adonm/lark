@@ -373,7 +373,6 @@ pub fn CaptureSession.new(terminal_id: str, session: u16, config: CaptureConfig)
 }
 
 pub fn CaptureSession.is_voiced(s: CaptureSession) -> bool { s.voiced }
-pub fn CaptureSession.is_in_voice(s: CaptureSession) -> bool { s.in_voice }
 pub fn CaptureSession.is_closed(s: CaptureSession) -> bool { s.closed }
 pub fn CaptureSession.follow_up(s: CaptureSession) -> bool { s.config.follow_up }
 pub fn CaptureSession.speech_at_ms(s: CaptureSession) -> u64 { s.speech_at_ms }
@@ -627,26 +626,6 @@ pub fn CaptureSession.ingest_pcm_with_silero(
     }
     let at_ms = s.audio_ms()
     build_step(s, at_ms)
-}
-
-/// Evaluates Smart Turn v3.2 completion probability over the trailing up-to-8s PCM window.
-pub fn CaptureSession.evaluate_smart_turn(
-    mut s: CaptureSession,
-    mut engine: lark_onnx.SmartTurnEngine,
-) -> f32 fails { EdgeError } {
-    let total = s.pcm_buf.len()
-    if total < SMART_TURN_MIN_BYTES {
-        s.observe_smart_turn_prob(-1.0)
-        return -1.0
-    }
-    let start = if total > SMART_TURN_WINDOW_BYTES { total - SMART_TURN_WINDOW_BYTES } else { 0 }
-    let tail = s.pcm_buf.view_range(start, total)
-    let prob = match (try engine.predict_pcm16(tail)) {
-        .Ok(v) => v
-        .Err(e) => fail .Onnx { msg: std.text.show(e) }
-    }
-    s.observe_smart_turn_prob(prob)
-    prob
 }
 
 /// Records an externally computed Smart Turn probability for the current utterance tail.

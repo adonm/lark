@@ -2,9 +2,6 @@
 /// procedural audio helpers (chimes/tunes/metronome), and cancelable barge-in.
 namespace lark_edge
 
-/// Default maximum bytes stored in `ClipCache` (24 MiB).
-pub const CLIP_CACHE_MAX_BYTES: u64 = 25_165_824
-
 /// Thread-safe, strictly monotonic positive 31-bit stream ID allocator (skips 0 on wrap).
 pub struct StreamIdAllocator {
     priv seq: std.sync.Atomic<u32>
@@ -162,21 +159,6 @@ pub fn pcm16_audio_bars(pcm: [u8]) -> Vec<u8> {
     let count = lark_pixel.AUDIO_BAR_COUNT
     let out: Vec<u8> = Vec.filled(count, 0u8)
     pcm16_audio_bars_into(pcm, mut out.slice_mut(0u64, count))
-    out
-}
-
-/// Splits mono s16le PCM bytes into fixed-size chunks (defaulting to `TTS_FRAME_BYTES` = 640 B / 20 ms).
-pub fn chunk_pcm16(pcm: [u8], frame_bytes: u64) -> Vec<Vec<u8>> {
-    let step = if frame_bytes == 0 { TTS_FRAME_BYTES } else { frame_bytes }
-    let out: Vec<Vec<u8>> = []
-    let off: u64 = 0
-    while off < pcm.len() {
-        let end = if off + step > pcm.len() { pcm.len() } else { off + step }
-        let chunk = std.bytes.Bytes.with_capacity(end - off)
-        chunk.push_bytes(pcm[off..end])
-        out.push(std.bytes.Bytes.into_vec(move chunk))
-        off = end
-    }
     out
 }
 
