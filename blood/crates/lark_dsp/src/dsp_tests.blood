@@ -157,10 +157,11 @@ test "WAV encode/decode round-trip and unknown chunk skipping" {
     custom.push_u16_le(2000)
     custom.push_u16_le(3000)
     custom.push_u16_le(4000)
-    // Trailing unknown chunk
+    // Trailing unknown chunk (3 bytes + 1 RIFF word-alignment pad byte)
     custom.push_str("TAIL")
     custom.push_u32_le(3)
     custom.push_str("end")
+    custom.push_byte(0)
     let total_len = custom.len()
     custom.put_u32_le(4, (total_len - 8).to_u32())
 
@@ -226,8 +227,10 @@ test "PBT: WAV encode_wav16 -> decode_wav16 round-trip across random rates and P
     let rates: Vec<u32> = [8000, 16000, 22050, 24000, 32000, 44100, 48000]
     assert_tape_pbt(202, 100) { mut t =>
         let sr = rates[t.pick(rates.len())]
-        let n_bytes = t.uint_span(0, 160) * 2
-        let pcm = t.bytes(n_bytes)
+        let pcm = t.bytes(320)
+        if pcm.len() % 2 == 1 {
+            let _ = (try pcm.pop()).ok()
+        }
         let wav = encode_wav16(pcm.view_of(), sr)
         let ok = try {
             let dec = decode_wav16(wav.view_of())?

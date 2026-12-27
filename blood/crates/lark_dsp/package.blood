@@ -1,4 +1,7 @@
 Package {
     name: "lark_dsp"
-    caps: []
+    caps: [.Fs]
+    deps: [
+        Dep { name: "audio", source: .Blood, caps: [.Fs] }
+    ]
 }

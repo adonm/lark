@@ -20,7 +20,7 @@ and git hooks natively).
 | Path | Role |
 | --- | --- |
 | `blood/crates/lark_proto/` | Zero-cap wire protocol v2 codec (`0x4C` envelope, 23 message types including `MSG_UI_STATE`, LZ4 frame packing). |
-| `blood/crates/lark_dsp/` | Zero-cap resampler helpers, adaptive room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog. |
+| `blood/crates/lark_dsp/` | `pkg/audio`-backed WAV & polyphase resampler helpers (`[.Fs]` inherited from `pkg/audio`), adaptive room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog. |
 | `blood/crates/lark_ui/` | Zero-cap shared Braun/TE 360 × 360 round instrument engine & baked 11 px `Departure Mono` atlas (`state.blood`, `font_atlas.blood`, `draw.blood`, `render.blood`) compiled for host hit-testing, native Xtensa LX7 on-device rendering, and WebAssembly virtual dials. |
 | `blood/crates/lark_wasm/` | Zero-cap freestanding `wasm32-unknown-unknown` cdylib (`vocat.wasm`) compiling `lark_ui` into a zero-import browser virtual VoCat dial (dirty-rect RGBA8888 blit, 60 FPS ticker, 12-bar WebAudio VU, exact `HitBox` touch routing). |
 | `blood/crates/lark_pixel/` | Zero-cap WOFF/TTF/CFF/glyf parser, `fibrin` shaper & rasterizer (`adonm/blood-woff`, `pkg/cache` LRU), monochrome emoji fallback, `BoardUiSession`, RGB565-BE rasterizer, `adonm/blood-qr`, `pkg/lz4` frame compression. |
