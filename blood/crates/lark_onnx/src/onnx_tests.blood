@@ -558,6 +558,47 @@ test "pure-Blood PhononEngine TTS -> ParakeetEngine STT round-trip" {
                 let lower = std.text.ascii_lower_str(transcript)
                 assert lower.contains("hello") && lower.contains("blood")
                 assert (t_warm1 >= t_warm0) && (t_tts1 >= t_tts0) && (t_stt1 >= t_stt0) && first_chunk_ms < 5000u64
+
+                // Verify split RNN-T decoder active, cached open(), NeMo 80,640 vs 80,639 padding-frame parity, and timings.
+                assert parakeet.decoder_split is .Some(_)
+
+                let t_open0 = std.sys.Clock.now()
+                let p_cached = ParakeetEngine.open(models_dir)?
+                let open_cached_ms = (std.sys.Clock.now() - t_open0) / 1_000_000u64
+                ParakeetEngine.close(move p_cached)
+
+                let pcm_80640: Vec<u8> = Vec.with_capacity(80_640u64 * 2u64)
+                for b in pcm { if pcm_80640.len() < 80_640u64 * 2u64 { pcm_80640.push(b) } }
+                while pcm_80640.len() < 80_640u64 * 2u64 { pcm_80640.push(0u8) }
+                let wav5: Vec<f32> = Vec.with_capacity(80_640u64)
+                for i in 0u64..80_640u64 { wav5.push(read_i16_le(pcm_80640.view_of(), i * 2u64).to_f32() / 32768.0f32) }
+
+                let tm0 = std.sys.Clock.now()
+                let (mel5, nf5) = parakeet.extractor.extract_f32_valid(wav5.view_of())
+                let mel5_ms = (std.sys.Clock.now() - tm0) / 1_000_000u64
+                assert nf5 == 504u64
+
+                let te0 = std.sys.Clock.now()
+                let enc5 = parakeet.encoder.run_owned_parallel([
+                    ("audio_signal", onnx.Tensor.from_f32([1u64, PARAKEET_MELS, nf5], move mel5)),
+                    ("length", onnx.Tensor.from_i64([1u64], [nf5.to_i64()])),
+                ])?
+                let enc5_ms = (std.sys.Clock.now() - te0) / 1_000_000u64
+                let enc5_t = enc5[0].shape[2]
+
+                let td0 = std.sys.Clock.now()
+                let tr_80640 = parakeet.transcribe_pcm16(pcm_80640.view_of())?
+                let total5_ms = (std.sys.Clock.now() - td0) / 1_000_000u64
+                let tr_80639 = parakeet.transcribe_pcm16(pcm_80640.view_of()[0u64..(80_639u64 * 2u64)])?
+                let dec5_est_ms = if total5_ms > mel5_ms + enc5_ms { total5_ms - mel5_ms - enc5_ms } else { 0u64 }
+
+                // NeMo padding-frame fix: 80,640 (floor(n/160)=504, multiple of 8) matches 80,639 identically!
+                assert tr_80640 == tr_80639
+
+                // Hotword biasing preserves clean transcripts on unrelated phrases.
+                let tr_biased = parakeet.transcribe_pcm16_biased(pcm.view_of(), ["Lyra", "Mint", "Kitchen"])?
+                assert std.text.ascii_lower_str(tr_biased).contains("hello")
+                assert open_cached_ms < 15_000u64 && mel5_ms < 1000u64 && enc5_ms < 15_000u64 && total5_ms < 15_000u64 && enc5_t == 63u64 && dec5_est_ms < 15_000u64
             }
         }
     }

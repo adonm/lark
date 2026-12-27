@@ -47,6 +47,7 @@ priv fn run_smart_turn_probe_task(
 priv fn transcribe_with_stt_backend(
     stt: view Shared<Mutex<Option<Shared<SttBackend>>>>,
     pcm16: [u8],
+    hotwords: [str],
 ) -> str needs { std.tasks.Tasks } fails { EdgeError } {
     let norm = lark_dsp.normalize_pcm16_for_stt(pcm16)
     if norm.is_empty() {
@@ -65,7 +66,7 @@ priv fn transcribe_with_stt_backend(
 
     let res: Result<str, EdgeError> = Shared.with(handle) { backend =>
         if backend is .Parakeet { engine } {
-            match (try engine.transcribe_pcm16(norm.view_of())) {
+            match (try engine.transcribe_pcm16_biased(norm.view_of(), hotwords)) {
                 .Ok(t) => .Ok(t.trim())
                 .Err(e) => .Err(.Stt { msg: std.text.show(e) })
             }
@@ -81,14 +82,18 @@ priv fn transcribe_with_stt_backend(
 priv fn run_parakeet_stt_probe_task(
     move stt: Shared<Mutex<Option<Shared<SttBackend>>>>,
     move pcm: Shared<Vec<u8>>,
+    move hotwords: Shared<Vec<str>>,
     move out: Shared<Mutex<Option<str>>>,
 ) needs { std.tasks.Tasks } {
     defer release_stt_slot(move stt)
     defer Shared.release(move pcm)
+    defer Shared.release(move hotwords)
     defer Shared.release_mutex(move out)
 
     let text_opt: Option<str> = Shared.with(pcm) { buf =>
-        (try transcribe_with_stt_backend(stt, buf.view_of())).ok()
+        Shared.with(hotwords) { hw =>
+            (try transcribe_with_stt_backend(stt, buf.view_of(), hw.view_of())).ok()
+        }
     }
     if text_opt is .Some(t) {
         Shared.with_mutex(out) { mut slot => slot = .Some(t) }
@@ -119,7 +124,7 @@ priv fn run_capture_job(
             follow_up,
             ..
         } => {
-            let stt_ready = Shared.with_mutex(reg) { mut r => r.stt_status.state == "ready" }
+            let (stt_ready, hotwords) = Shared.with_mutex(reg) { mut r => (r.stt_status.state == "ready", r.stt_hotwords.clone()) }
             if pcm.is_empty() || !stt_ready {
                 record_debug_clip_shared(
                     reg,
@@ -138,7 +143,7 @@ priv fn run_capture_job(
                 emit_event(events, .NotCaught { terminal_id: terminal_id.clone(), had_speech, follow_up })
                 return
             }
-            let text = (try transcribe_with_stt_backend(stt, pcm.view_of())).ok() ?? ""
+            let text = (try transcribe_with_stt_backend(stt, pcm.view_of(), hotwords.view_of())).ok() ?? ""
             let is_filler = is_filler_transcript(text)
             let outcome = if is_filler { "not_caught_filler" } else { "commit" }
             record_debug_clip_shared(
@@ -176,6 +181,12 @@ priv fn run_capture_job(
             let stt_out: Shared<Mutex<Option<str>>> = Shared.new_mutex(.None)
             defer Shared.release_mutex(move stt_out)
 
+            let hw_shared = Shared.new(if run_stt {
+                Shared.with_mutex(reg) { mut r => r.stt_hotwords.clone() }
+            } else {
+                []
+            })
+            defer Shared.release(move hw_shared)
             scope {
                 let t_st: Option<std.tasks.Task<(), std.tasks.NoError>> = if run_smart_turn {
                     .Some(fork {
@@ -186,7 +197,7 @@ priv fn run_capture_job(
                 }
                 let t_stt: Option<std.tasks.Task<(), std.tasks.NoError>> = if run_stt {
                     .Some(fork {
-                        run_parakeet_stt_probe_task(stt.share(), pcm_shared.share(), stt_out.share())
+                        run_parakeet_stt_probe_task(stt.share(), pcm_shared.share(), hw_shared.share(), stt_out.share())
                     })
                 } else {
                     .None
@@ -350,9 +361,9 @@ priv fn run_capture_job(
                     had_speech,
                     follow_up: is_follow_up,
                 } = fb
-                let stt_ready = Shared.with_mutex(reg) { mut r => r.stt_status.state == "ready" }
+                let (stt_ready, fb_hotwords) = Shared.with_mutex(reg) { mut r => (r.stt_status.state == "ready", r.stt_hotwords.clone()) }
                 if !pcm_all.is_empty() && stt_ready {
-                    let text = (try transcribe_with_stt_backend(stt, pcm_all.view_of())).ok() ?? ""
+                    let text = (try transcribe_with_stt_backend(stt, pcm_all.view_of(), fb_hotwords.view_of())).ok() ?? ""
                     let is_filler = is_filler_transcript(text)
                     let outcome = if is_filler { "not_caught_probe_filler" } else { "commit_probe_fallback" }
                     record_debug_clip_shared(

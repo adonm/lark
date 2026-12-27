@@ -730,6 +730,34 @@ priv fn run_edge_event_pump(
     }
 }
 
+priv fn collect_household_hotwords(stations: [lark_db.Station]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for st in stations {
+        let name = st.name.trim()
+        if !name.is_empty() && !name.starts_with("Station ") {
+            if !seen.contains(name) {
+                seen.insert(name.clone())
+                out.push(name.clone())
+            }
+            // Extract owner/base name before possessive "'s" (e.g. "Lyra's room" -> "Lyra").
+            if (try std.text.split_once(name, "'s")) is .Ok(parts) {
+                let stem = parts.before.trim()
+                if stem.len() >= 3u64 && !seen.contains(stem) {
+                    seen.insert(stem.clone())
+                    out.push(stem)
+                }
+            }
+        }
+        let owner = st.owner_name.trim()
+        if owner.len() >= 3u64 && !seen.contains(owner) {
+            seen.insert(owner.clone())
+            out.push(owner)
+        }
+    }
+    out
+}
+
 priv fn warmup_speech_models_task(
     cfg: RuntimeConfig,
     move edge_slot: Shared<Mutex<Option<lark_edge.Edge>>>,
@@ -770,6 +798,10 @@ priv fn warmup_speech_models_task(
     if flags_stopping(flags) { return }
     match (try lark_onnx.ParakeetEngine.open(cfg.stt_models_dir)) {
         .Ok(eng) => {
+            if (try router.list_stations()) is .Ok(stations) {
+                let hotwords = collect_household_hotwords(stations.view_of())
+                edge.set_stt_hotwords(move hotwords)
+            }
             edge.configure_stt(.Parakeet { engine: move eng })
             router.set_model_status("stt", "ready")
             log_daemon("Parakeet Unified EN 0.6B STT ready (${cfg.stt_models_dir})")

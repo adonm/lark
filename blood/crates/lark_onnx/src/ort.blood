@@ -16,6 +16,33 @@ priv fn map_onnx_error(move err: onnx.Error) -> OnnxError {
     }
 }
 
+/// Loads a pre-compiled `onnx.CompiledGraph` from a flat binary cache (`${model_path}.${cache_key}.bgc`)
+/// when available, otherwise compiles from `model_path` and atomically writes the cache for fast restarts.
+pub fn load_compiled_onnx_cached(
+    model_path: str,
+    cache_key: str,
+) -> onnx.CompiledGraph needs { std.sys.Fs } fails { OnnxError } {
+    let cache_path = "${model_path}.${cache_key}.bgc"
+    if (try std.sys.Fs.read(cache_path)) is .Ok(cached) {
+        if (try onnx.CompiledGraph.from_bytes(cached.view_of())) is .Ok(graph) {
+            return move graph
+        }
+    }
+    let graph = load_compiled_onnx(model_path)?
+    let blob = graph.to_bytes()
+    let tmp_path = "${cache_path}.tmp"
+    match (try std.sys.Fs.write(tmp_path, blob)) {
+        .Ok(_) => {
+            match (try std.sys.Fs.rename(tmp_path, cache_path)) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+        .Err(_) => ()
+    }
+    move graph
+}
+
 /// Loads and compiles an ONNX model file from disk into a pure-Blood `onnx.CompiledGraph`.
 pub fn load_compiled_onnx(model_path: str) -> onnx.CompiledGraph needs { std.sys.Fs } fails { OnnxError } {
     let raw = try {

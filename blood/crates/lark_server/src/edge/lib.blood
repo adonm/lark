@@ -250,6 +250,14 @@ pub fn Edge.disconnect_terminal(edge: Edge, terminal_id: str) -> bool {
     registry_disconnect_terminal(edge.reg, edge.wakers, edge.cancels, terminal_id)
 }
 
+/// Updates the household hotword phrases gently boosted during Parakeet RNN-T decoding
+/// (room station names, owner names, and household terms).
+pub fn Edge.set_stt_hotwords(edge: Edge, move hotwords: Vec<str>) {
+    Shared.with_mutex(edge.reg) { mut r =>
+        r.stt_hotwords = move hotwords
+    }
+}
+
 /// Attaches an in-process STT backend (Parakeet Unified EN 0.6B or synthetic test backend).
 pub fn Edge.configure_stt(edge: Edge, move backend: SttBackend) {
     let wrapped: Shared<SttBackend> = Shared.new(move backend)
@@ -882,12 +890,12 @@ priv fn trim_pcm16_with_silero(
 pub fn Edge.transcribe_pcm(edge: Edge, pcm16: [u8]) -> str
     needs { std.tasks.Tasks }
     fails { EdgeError } {
-    let closed = Shared.with_mutex(edge.reg) { mut r => r.closed }
+    let (closed, hotwords) = Shared.with_mutex(edge.reg) { mut r => (r.closed, r.stt_hotwords.clone()) }
     if closed {
         fail .Closed
     }
     if trim_pcm16_with_silero(edge.silero, pcm16) is .Some((start, end)) && end > start {
-        return transcribe_with_stt_backend(edge.stt, pcm16[start..end])?
+        return transcribe_with_stt_backend(edge.stt, pcm16[start..end], hotwords.view_of())?
     }
-    transcribe_with_stt_backend(edge.stt, pcm16)?
+    transcribe_with_stt_backend(edge.stt, pcm16, hotwords.view_of())?
 }

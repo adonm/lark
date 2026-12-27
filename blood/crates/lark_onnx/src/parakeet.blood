@@ -15,12 +15,17 @@ priv const PARAKEET_BLANK_ID: i64 = 1024i64
 priv const PARAKEET_MAX_SYMS_PER_STEP: u64 = 10u64
 priv const PARAKEET_PRED_HIDDEN: u64 = 640u64
 priv const PARAKEET_PRED_LAYERS: u64 = 2u64
+priv const PARAKEET_JOINT_BATCH: u64 = 8u64
+priv const PARAKEET_HOTWORD_CONT_BOOST: f32 = 1.5f32
+priv const PARAKEET_HOTWORD_INIT_BOOST: f32 = 0.65f32
 
 // ---- NeMo 128-Mel Feature Extractor (radix-2 512-pt FFT) --------------------
 
-/// Precomputed NeMo 128-mel filterbank, symmetric Hann window, and radix-2 FFT tables.
+/// Precomputed NeMo 128-mel filterbank, sparse bin spans, symmetric Hann window, and radix-2 FFT tables.
 pub struct NemoMelExtractor {
     priv mel_bank: Vec<f64>,   // [128 * 257]
+    priv mel_start: Vec<u64>,  // [128], first non-zero FFT bin per mel row
+    priv mel_end: Vec<u64>,    // [128], exclusive last non-zero FFT bin per mel row
     priv hann512: Vec<f64>,    // [512], symmetric 400-pt Hann centered at [56..456]
     priv bit_rev: Vec<u64>,    // [512]
     priv tw_re: Vec<f64>,      // [511] radix-2 twiddles for sizes 2..512
@@ -29,6 +34,23 @@ pub struct NemoMelExtractor {
 
 pub fn NemoMelExtractor.new() -> NemoMelExtractor {
     let mel_bank = build_slaney_mel_bank(PARAKEET_MELS, PARAKEET_NFFT, SAMPLE_RATE, 0.0, 8000.0)
+    let mel_start: Vec<u64> = Vec.with_capacity(PARAKEET_MELS)
+    let mel_end: Vec<u64> = Vec.with_capacity(PARAKEET_MELS)
+    for m in 0u64..PARAKEET_MELS {
+        let row = m * PARAKEET_BINS
+        let s: u64 = PARAKEET_BINS
+        let e: u64 = 0u64
+        for b in 0u64..PARAKEET_BINS {
+            if mel_bank[row + b] > 0.0 {
+                if s == PARAKEET_BINS { s = b }
+                e = b + 1u64
+            }
+        }
+        if s == PARAKEET_BINS { s = 0u64 }
+        mel_start.push(s)
+        mel_end.push(e)
+    }
+
     let hann512: Vec<f64> = Vec.with_capacity(PARAKEET_NFFT)
     for _ in 0u64..PARAKEET_NFFT { hann512.push(0.0) }
     let left = (PARAKEET_NFFT - PARAKEET_WIN_LEN) / 2u64
@@ -68,6 +90,8 @@ pub fn NemoMelExtractor.new() -> NemoMelExtractor {
 
     NemoMelExtractor {
         mel_bank: move mel_bank,
+        mel_start: move mel_start,
+        mel_end: move mel_end,
         hann512: move hann512,
         bit_rev: move bit_rev,
         tw_re: move tw_re,
@@ -85,9 +109,11 @@ priv fn nemo_reflect_idx(idx: i64, n: i64) -> u64 {
     i.to_u64()
 }
 
-/// Extracts exact NeMo per-feature normalized `[128, T]` log-mel features from `f32` audio samples.
-/// Returns `(features_128xT, num_frames)`.
-pub fn NemoMelExtractor.extract_f32(ext: NemoMelExtractor, samples: [f32]) -> (Vec<f32>, u64) {
+priv fn NemoMelExtractor.extract_f32_impl(
+    ext: NemoMelExtractor,
+    samples: [f32],
+    drop_trailing_pad_frame: bool,
+) -> (Vec<f32>, u64) {
     let n = samples.len()
     if n == 0u64 {
         return ([], 0u64)
@@ -99,19 +125,25 @@ pub fn NemoMelExtractor.extract_f32(ext: NemoMelExtractor, samples: [f32]) -> (V
         pre.push(samples[i].to_f64() - PARAKEET_PRE_EMPHASIS * samples[i - 1u64].to_f64())
     }
 
-    // 2. Reflect-padded STFT (n_fft=512, hop=160, pad=256 each side)
+    // 2. Reflect-padded STFT (n_fft=512, hop=160, pad=256 each side).
+    // NeMo's AudioToMelSpectrogramPreprocessor emits `floor(n/160) + 1` frames from center-pad STFT
+    // but treats `valid = floor(n/160)` as the true length and masks the trailing center-pad frame.
+    // Dropping that trailing frame before the encoder avoids leaking pad energy into all real frames
+    // whenever `floor(n/160)` is a multiple of 8 (1-in-8 clip lengths; cf. transcribe.cpp #255 / Hex #2076).
     let padded_len = n + 2u64 * PARAKEET_PAD
-    let n_frames = 1u64 + (padded_len - PARAKEET_NFFT) / PARAKEET_HOP
+    let raw_frames = 1u64 + (padded_len - PARAKEET_NFFT) / PARAKEET_HOP
+    let valid_frames = n / PARAKEET_HOP
+    let n_frames = if drop_trailing_pad_frame && valid_frames > 0u64 && valid_frames < raw_frames {
+        valid_frames
+    } else {
+        raw_frames
+    }
     let n_i64 = n.to_i64()
 
-    let log_mel: Vec<f64> = Vec.with_capacity(PARAKEET_MELS * n_frames)
-    for _ in 0u64..(PARAKEET_MELS * n_frames) { log_mel.push(0.0) }
-
-    let re: Vec<f64> = Vec.with_capacity(PARAKEET_NFFT)
-    let im: Vec<f64> = Vec.with_capacity(PARAKEET_NFFT)
-    let pow_spec: Vec<f64> = Vec.with_capacity(PARAKEET_BINS)
-    for _ in 0u64..PARAKEET_NFFT { re.push(0.0); im.push(0.0) }
-    for _ in 0u64..PARAKEET_BINS { pow_spec.push(0.0) }
+    let log_mel: Vec<f64> = Vec.filled(PARAKEET_MELS * n_frames, 0.0)
+    let re: Vec<f64> = Vec.filled(PARAKEET_NFFT, 0.0)
+    let im: Vec<f64> = Vec.filled(PARAKEET_NFFT, 0.0)
+    let pow_spec: Vec<f64> = Vec.filled(PARAKEET_BINS, 0.0)
 
     for t in 0u64..n_frames {
         let start_p = (t * PARAKEET_HOP).to_i64() - PARAKEET_PAD.to_i64()
@@ -153,8 +185,10 @@ pub fn NemoMelExtractor.extract_f32(ext: NemoMelExtractor, samples: [f32]) -> (V
 
         for m in 0u64..PARAKEET_MELS {
             let m_row = m * PARAKEET_BINS
+            let bs = ext.mel_start[m]
+            let be = ext.mel_end[m]
             let energy: f64 = 0.0
-            for b in 0u64..PARAKEET_BINS {
+            for b in bs..be {
                 energy += ext.mel_bank[m_row + b] * pow_spec[b]
             }
             log_mel[m * n_frames + t] = std.f64.ln(energy + PARAKEET_LOG_ZERO_GUARD)
@@ -181,6 +215,18 @@ pub fn NemoMelExtractor.extract_f32(ext: NemoMelExtractor, samples: [f32]) -> (V
         }
     }
     (move out, n_frames)
+}
+
+/// Extracts exact NeMo per-feature normalized `[128, T]` log-mel features from `f32` audio samples
+/// (including the raw center-padded frame count `floor(n/160) + 1`).
+pub fn NemoMelExtractor.extract_f32(ext: NemoMelExtractor, samples: [f32]) -> (Vec<f32>, u64) {
+    ext.extract_f32_impl(samples, false)
+}
+
+/// Extracts NeMo `[128, valid_frames]` log-mel features with the trailing STFT center-pad frame dropped
+/// (`valid_frames = floor(n/160)`), preventing attention leakage on 1-in-8 clip lengths.
+pub fn NemoMelExtractor.extract_f32_valid(ext: NemoMelExtractor, samples: [f32]) -> (Vec<f32>, u64) {
+    ext.extract_f32_impl(samples, true)
 }
 
 // ---- SentencePiece `tokenizer.model` Protobuf Decoder -----------------------
@@ -255,6 +301,137 @@ pub fn decode_sentencepiece_ids(pieces: [str], ids: [i64]) -> str {
     raw.trim().clone()
 }
 
+// ---- Household Vocabulary / Hotword Logit Biasing ---------------------------
+
+/// Tokenizes `phrase` into SentencePiece IDs using greedy longest-piece matching over `pieces`.
+/// Prepends U+2581 (`▁`) to word starts to match SentencePiece word-boundary encoding.
+priv fn tokenize_hotword_phrase(pieces: [str], phrase: str) -> Vec<u64> {
+    let trimmed = phrase.trim()
+    if trimmed.is_empty() { return [] }
+    // Convert ASCII spaces into SentencePiece U+2581 ('▁') and prefix with '▁'.
+    let sp = std.bytes.Bytes.with_capacity(trimmed.len() + 12u64)
+    sp.push_byte(0xE2u8); sp.push_byte(0x96u8); sp.push_byte(0x81u8)
+    let prev_space = true
+    for i in 0u64..trimmed.len() {
+        let ch = trimmed.byte(i)
+        if ch == ' ' || ch == '\t' || ch == '\n' {
+            if !prev_space {
+                sp.push_byte(0xE2u8); sp.push_byte(0x96u8); sp.push_byte(0x81u8)
+                prev_space = true
+            }
+        } else {
+            sp.push_byte(ch)
+            prev_space = false
+        }
+    }
+    let norm = sp.to_str() ?? ""
+    let ids: Vec<u64> = []
+    let pos: u64 = 0u64
+    let n = norm.len()
+    while pos < n {
+        let best_id: u64 = std.u64.MAX
+        let best_len: u64 = 0u64
+        let rest = norm[pos..n]
+        for pid in 0u64..pieces.len() {
+            let p = pieces[pid]
+            if p.is_empty() || p == "<unk>" || p == "<s>" || p == "</s>" { continue }
+            if p.len() > best_len && rest.starts_with(p) {
+                best_len = p.len()
+                best_id = pid
+            }
+        }
+        if best_id == std.u64.MAX || best_len == 0u64 {
+            return []
+        }
+        ids.push(best_id)
+        pos += best_len
+    }
+    ids
+}
+
+priv struct HotwordSeq {
+    tokens: Vec<u64>,
+    pos: u64,
+}
+
+priv fn build_hotword_seqs(pieces: [str], hotwords: [str]) -> Vec<HotwordSeq> {
+    let seqs: Vec<HotwordSeq> = []
+    for hw in hotwords {
+        let t = hw.trim()
+        if t.len() < 3u64 { continue }
+        let ids_raw = tokenize_hotword_phrase(pieces, t)
+        if !ids_raw.is_empty() {
+            seqs.push(HotwordSeq { tokens: move ids_raw, pos: 0u64 })
+        }
+        let lower = std.text.ascii_lower_str(t)
+        if lower != t {
+            let ids_low = tokenize_hotword_phrase(pieces, lower)
+            if !ids_low.is_empty() {
+                seqs.push(HotwordSeq { tokens: move ids_low, pos: 0u64 })
+            }
+        }
+    }
+    seqs
+}
+
+priv fn argmax_with_hotwords(logits: [f32], seqs: [HotwordSeq]) -> u64 {
+    let best_id: u64 = 0u64
+    let best_val: f32 = logits[0]
+    let vocab = logits.len()
+    if seqs.is_empty() {
+        for i in 1u64..vocab {
+            if logits[i] > best_val {
+                best_val = logits[i]
+                best_id = i
+            }
+        }
+        return best_id
+    }
+    let blank_u64 = PARAKEET_BLANK_ID.to_u64()
+    // Compute sparse per-token boost map only over active hotword candidate tokens.
+    let boosts: Vec<(u64, f32)> = []
+    for s in seqs {
+        if s.pos > 0u64 && s.pos < s.tokens.len() {
+            let tid = s.tokens[s.pos]
+            if tid < vocab && tid != blank_u64 {
+                boosts.push((tid, PARAKEET_HOTWORD_CONT_BOOST))
+            }
+        } else if s.tokens.len() >= 2u64 {
+            let tid = s.tokens[0]
+            if tid < vocab && tid != blank_u64 {
+                boosts.push((tid, PARAKEET_HOTWORD_INIT_BOOST))
+            }
+        }
+    }
+    for i in 0u64..vocab {
+        let v = logits[i]
+        let extra: f32 = 0.0f32
+        for b in boosts {
+            if b.0 == i && b.1 > extra { extra = b.1 }
+        }
+        let score = v + extra
+        if i == 0u64 || score > best_val {
+            best_val = score
+            best_id = i
+        }
+    }
+    best_id
+}
+
+priv fn advance_hotword_seqs(mut seqs: Vec<HotwordSeq>, emitted_tok: u64) {
+    for i in 0u64..seqs.len() {
+        let p = seqs[i].pos
+        if p < seqs[i].tokens.len() && seqs[i].tokens[p] == emitted_tok {
+            let next_p = p + 1u64
+            seqs[i].pos = if next_p >= seqs[i].tokens.len() { 0u64 } else { next_p }
+        } else if !seqs[i].tokens.is_empty() && seqs[i].tokens[0] == emitted_tok {
+            seqs[i].pos = if seqs[i].tokens.len() > 1u64 { 1u64 } else { 0u64 }
+        } else {
+            seqs[i].pos = 0u64
+        }
+    }
+}
+
 // ---- Parakeet Unified EN 0.6B Engine ----------------------------------------
 
 priv fn map_parakeet_err(move err: onnx.Error) -> OnnxError {
@@ -268,14 +445,37 @@ priv fn map_parakeet_err(move err: onnx.Error) -> OnnxError {
 
 /// Pure-Blood NVIDIA Parakeet Unified EN 0.6B (INT8 RNN-T) STT engine.
 /// Immutable after open (thread-safe and `Shareable` across concurrent voice turns).
+/// Uses `blood-onnx` `SplitPlan` to project all encoder frames once, cache the 2-layer
+/// 640-dim LSTM predictor across blank frames, and evaluate the joint head in batches.
 pub struct ParakeetEngine {
     priv encoder: onnx.CompiledGraph
     priv decoder_joint: onnx.CompiledGraph
+    priv decoder_split: Option<onnx.SplitPlan>
     priv pieces: Vec<str>
     priv extractor: NemoMelExtractor
 }
 
-/// Verifies pinned SHA-256 digests and compiles Parakeet Unified EN 0.6B in pure Blood.
+priv fn try_split_decoder_joint(decoder_joint: onnx.CompiledGraph) -> Option<onnx.SplitPlan> {
+    match (try decoder_joint.split_two_branch(
+        ["encoder_outputs"],
+        ["targets", "target_length", "input_states_1", "input_states_2"],
+    )) {
+        .Ok(plan) => {
+            // Expect 1 enc_proj boundary, 1 pred_proj boundary, and output_states_1/2 on branch_b.
+            let has_h = plan.b_graph_outputs.contains(2u64)
+            let has_c = plan.b_graph_outputs.contains(3u64)
+            if plan.a_to_tail.len() == 1u64 && plan.b_to_tail.len() == 1u64 && has_h && has_c && !plan.tail_graph_outputs.is_empty() {
+                .Some(move plan)
+            } else {
+                .None
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Verifies pinned SHA-256 digests and compiles Parakeet Unified EN 0.6B in pure Blood
+/// (using a SHA-keyed flat binary compiled-graph cache for fast cold restarts).
 pub fn ParakeetEngine.open(models_dir: str) -> ParakeetEngine needs { std.sys.Fs } fails { OnnxError } {
     let enc_path = std.path.join(models_dir, PARAKEET_ENCODER_MODEL)
     let dec_path = std.path.join(models_dir, PARAKEET_DECODER_MODEL)
@@ -283,7 +483,32 @@ pub fn ParakeetEngine.open(models_dir: str) -> ParakeetEngine needs { std.sys.Fs
     verify_file_sha256(enc_path, PARAKEET_ENCODER_SHA256)?
     verify_file_sha256(dec_path, PARAKEET_DECODER_SHA256)?
     verify_file_sha256(tok_path, PARAKEET_TOKENIZER_SHA256)?
-    ParakeetEngine.open_paths_unverified(enc_path, dec_path, tok_path)?
+    let enc_key = "v1_${PARAKEET_ENCODER_SHA256[0u64..12u64]}"
+    let dec_key = "v1_${PARAKEET_DECODER_SHA256[0u64..12u64]}"
+    let encoder = load_compiled_onnx_cached(enc_path, enc_key)?
+    let decoder_joint = load_compiled_onnx_cached(dec_path, dec_key)?
+    let tok_raw = try {
+        std.sys.Fs.read(tok_path)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            fail OnnxError.MissingModel { path: tok_path.clone(), message: "cannot read Parakeet tokenizer.model" }
+        }
+        std.sys.IoError { kind, .. } => {
+            fail OnnxError.IoFailed { path: tok_path.clone(), message: kind.message() }
+        }
+    }
+    let pieces = load_sentencepiece_pieces(tok_raw.view_of())?
+    if pieces.len() < 100u64 {
+        fail OnnxError.SessionFailed { message: "Parakeet tokenizer has too few pieces (${pieces.len()})" }
+    }
+    let decoder_split = try_split_decoder_joint(decoder_joint)
+    ParakeetEngine {
+        encoder: move encoder,
+        decoder_joint: move decoder_joint,
+        decoder_split: move decoder_split,
+        pieces: move pieces,
+        extractor: NemoMelExtractor.new(),
+    }
 }
 
 /// Compiles Parakeet Unified EN 0.6B from explicit paths without SHA-256 verification.
@@ -308,9 +533,11 @@ pub fn ParakeetEngine.open_paths_unverified(
     if pieces.len() < 100u64 {
         fail OnnxError.SessionFailed { message: "Parakeet tokenizer has too few pieces (${pieces.len()})" }
     }
+    let decoder_split = try_split_decoder_joint(decoder_joint)
     ParakeetEngine {
         encoder: move encoder,
         decoder_joint: move decoder_joint,
+        decoder_split: move decoder_split,
         pieces: move pieces,
         extractor: NemoMelExtractor.new(),
     }
@@ -320,6 +547,15 @@ pub fn ParakeetEngine.open_paths_unverified(
 pub fn ParakeetEngine.transcribe_pcm16(
     engine: ParakeetEngine,
     pcm16: [u8],
+) -> str needs { std.tasks.Tasks } fails { OnnxError } {
+    engine.transcribe_pcm16_biased(pcm16, [])?
+}
+
+/// Transcribes mono 16 kHz signed 16-bit little-endian PCM bytes with optional household hotword biasing.
+pub fn ParakeetEngine.transcribe_pcm16_biased(
+    engine: ParakeetEngine,
+    pcm16: [u8],
+    hotwords: [str],
 ) -> str needs { std.tasks.Tasks } fails { OnnxError } {
     let n_samples = pcm16.len() / 2u64
     if n_samples < 800u64 {
@@ -336,7 +572,7 @@ pub fn ParakeetEngine.transcribe_pcm16(
     if peak < 1e-4f32 {
         return ""
     }
-    engine.transcribe_f32(wav.view_of())?
+    engine.transcribe_f32_biased(wav.view_of(), hotwords)?
 }
 
 /// Transcribes mono 16 kHz normalized `f32` samples (`[-1.0, 1.0]`) into English text.
@@ -344,10 +580,62 @@ pub fn ParakeetEngine.transcribe_f32(
     engine: ParakeetEngine,
     samples: [f32],
 ) -> str needs { std.tasks.Tasks } fails { OnnxError } {
+    engine.transcribe_f32_biased(samples, [])?
+}
+
+priv fn run_split_predictor(
+    plan: onnx.SplitPlan,
+    tok: i64,
+    h_state: onnx.Tensor,
+    c_state: onnx.Tensor,
+) -> (onnx.Tensor, onnx.Tensor, onnx.Tensor) fails { OnnxError } {
+    let pred_outs = try {
+        plan.branch_b.run_owned_fast([
+            ("targets", onnx.Tensor.from_i64([1u64, 1u64], [tok])),
+            ("target_length", onnx.Tensor.from_i64([1u64], [1i64])),
+            ("input_states_1", h_state.clone()),
+            ("input_states_2", c_state.clone()),
+        ])?
+    } catch {
+        e => fail map_parakeet_err(e)
+    }
+    let h_idx: u64 = std.u64.MAX
+    let c_idx: u64 = std.u64.MAX
+    for i in 0u64..plan.b_graph_outputs.len() {
+        if plan.b_graph_outputs[i] == 2u64 { h_idx = i }
+        if plan.b_graph_outputs[i] == 3u64 { c_idx = i }
+    }
+    let b_proj_idx = plan.b_graph_outputs.len()
+    if h_idx >= pred_outs.len() || c_idx >= pred_outs.len() || b_proj_idx >= pred_outs.len() {
+        fail OnnxError.InferenceFailed { message: "unexpected split Parakeet predictor outputs" }
+    }
+    let next_h = onnx.Tensor.zeros_f32([])
+    let next_c = onnx.Tensor.zeros_f32([])
+    let pred_proj = onnx.Tensor.zeros_f32([])
+    let idx: u64 = 0u64
+    for t in move pred_outs {
+        if idx == h_idx {
+            next_h = move t
+        } else if idx == c_idx {
+            next_c = move t
+        } else if idx == b_proj_idx {
+            pred_proj = move t
+        }
+        idx += 1u64
+    }
+    (move next_h, move next_c, move pred_proj)
+}
+
+/// Transcribes mono 16 kHz normalized `f32` samples with optional household hotword biasing.
+pub fn ParakeetEngine.transcribe_f32_biased(
+    engine: ParakeetEngine,
+    samples: [f32],
+    hotwords: [str],
+) -> str needs { std.tasks.Tasks } fails { OnnxError } {
     if samples.len() < 800u64 {
         return ""
     }
-    let (mel, n_frames) = engine.extractor.extract_f32(samples)
+    let (mel, n_frames) = engine.extractor.extract_f32_valid(samples)
     if n_frames == 0u64 {
         return ""
     }
@@ -371,13 +659,113 @@ pub fn ParakeetEngine.transcribe_f32(
     } else {
         enc_t_full
     }
+    if enc_t_valid == 0u64 {
+        return ""
+    }
 
-    // Greedy RNN-T decoding loop (blank = 1024, max 10 symbols per encoder frame)
+    let hw_seqs = build_hotword_seqs(engine.pieces.view_of(), hotwords)
     let h_state = onnx.Tensor.zeros_f32([PARAKEET_PRED_LAYERS, 1u64, PARAKEET_PRED_HIDDEN])
     let c_state = onnx.Tensor.zeros_f32([PARAKEET_PRED_LAYERS, 1u64, PARAKEET_PRED_HIDDEN])
-    let last_token: i64 = PARAKEET_BLANK_ID
     let emitted: Vec<i64> = []
 
+    // Fast path: Split RNN-T decode — project all encoder frames once, cache the 2-layer LSTM
+    // predictor across blank frames, and batch the joint head across `PARAKEET_JOINT_BATCH` frames.
+    if engine.decoder_split is .Some(plan) {
+        let enc_for_proj = if enc_t_valid == enc_t_full {
+            enc_outs[0].clone()
+        } else {
+            let trimmed: Vec<f32> = Vec.with_capacity(enc_dim * enc_t_valid)
+            for c in 0u64..enc_dim {
+                let row = c * enc_t_full
+                for t in 0u64..enc_t_valid {
+                    trimmed.push(enc_outs[0].f32s[row + t])
+                }
+            }
+            onnx.Tensor.from_f32([1u64, enc_dim, enc_t_valid], move trimmed)
+        }
+        let enc_proj_outs = try {
+            plan.branch_a.run_owned_parallel([
+                ("encoder_outputs", move enc_for_proj),
+            ])?
+        } catch {
+            e => fail map_parakeet_err(e)
+        }
+        if enc_proj_outs.is_empty() || enc_proj_outs[0].f32s.len() < enc_t_valid * PARAKEET_PRED_HIDDEN {
+            fail OnnxError.InferenceFailed { message: "unexpected split Parakeet enc_proj output" }
+        }
+        let enc_proj_all = enc_proj_outs[0].f32s.view_of()
+        let joint_dim = enc_proj_all.len() / enc_t_valid
+        let a_in_name = plan.a_to_tail[0].clone()
+        let b_in_name = plan.b_to_tail[0].clone()
+
+        // Prime predictor once for initial BLANK token (no LSTM re-runs on blank frames!).
+        let (cand_h, cand_c, pred_proj) = run_split_predictor(plan, PARAKEET_BLANK_ID, h_state, c_state)?
+        let t: u64 = 0u64
+        let syms_on_frame: u64 = 0u64
+
+        while t < enc_t_valid {
+            let rem = enc_t_valid - t
+            let batch_len = if syms_on_frame > 0u64 {
+                1u64
+            } else if rem < PARAKEET_JOINT_BATCH {
+                rem
+            } else {
+                PARAKEET_JOINT_BATCH
+            }
+            let chunk_start = t * joint_dim
+            let chunk_len = batch_len * joint_dim
+            let chunk_vec: Vec<f32> = Vec.with_capacity(chunk_len)
+            for i in 0u64..chunk_len { chunk_vec.push(enc_proj_all[chunk_start + i]) }
+
+            let tail_outs = try {
+                plan.tail.run_owned_fast([
+                    (a_in_name.clone(), onnx.Tensor.from_f32([1u64, batch_len, 1u64, joint_dim], move chunk_vec)),
+                    (b_in_name.clone(), pred_proj.clone()),
+                ])?
+            } catch {
+                e => fail map_parakeet_err(e)
+            }
+            if tail_outs.is_empty() || tail_outs[0].f32s.is_empty() {
+                fail OnnxError.InferenceFailed { message: "unexpected split Parakeet joint tail output" }
+            }
+            let vocab = tail_outs[0].f32s.len() / batch_len
+            let all_logits = tail_outs[0].f32s.view_of()
+
+            let bi: u64 = 0u64
+            while bi < batch_len {
+                let frame_logits = all_logits[(bi * vocab)..((bi + 1u64) * vocab)]
+                let best_id = argmax_with_hotwords(frame_logits, hw_seqs.view_of())
+                let tok = best_id.to_i64()
+                if tok == PARAKEET_BLANK_ID {
+                    t += 1u64
+                    syms_on_frame = 0u64
+                    bi += 1u64
+                } else {
+                    emitted.push(tok)
+                    if !hw_seqs.is_empty() {
+                        advance_hotword_seqs(mut hw_seqs, best_id)
+                    }
+                    // Commit the predictor state that produced this token and advance predictor once.
+                    h_state = move cand_h
+                    c_state = move cand_c
+                    let (nh, nc, np) = run_split_predictor(plan, tok, h_state, c_state)?
+                    cand_h = move nh
+                    cand_c = move nc
+                    pred_proj = move np
+                    syms_on_frame += 1u64
+                    if syms_on_frame >= PARAKEET_MAX_SYMS_PER_STEP {
+                        t += 1u64
+                        syms_on_frame = 0u64
+                    }
+                    break
+                }
+            }
+        }
+        return decode_sentencepiece_ids(engine.pieces.view_of(), emitted.view_of())
+    }
+
+    // Fallback: fused greedy RNN-T decoding loop (blank = 1024, max 10 symbols per encoder frame).
+    let last_token: i64 = PARAKEET_BLANK_ID
     for t in 0u64..enc_t_valid {
         let frame_vec: Vec<f32> = Vec.with_capacity(enc_dim)
         for c in 0u64..enc_dim {
@@ -400,20 +788,15 @@ pub fn ParakeetEngine.transcribe_f32(
             if dec_outs.len() < 4u64 || dec_outs[0].f32s.is_empty() {
                 fail OnnxError.InferenceFailed { message: "unexpected Parakeet decoder_joint output" }
             }
-            let logits = dec_outs[0].f32s.view_of()
-            let best_id: u64 = 0u64
-            let best_val = logits[0]
-            for i in 1u64..logits.len() {
-                if logits[i] > best_val {
-                    best_val = logits[i]
-                    best_id = i
-                }
-            }
+            let best_id = argmax_with_hotwords(dec_outs[0].f32s.view_of(), hw_seqs.view_of())
             let tok = best_id.to_i64()
             if tok == PARAKEET_BLANK_ID {
                 break
             }
             emitted.push(tok)
+            if !hw_seqs.is_empty() {
+                advance_hotword_seqs(mut hw_seqs, best_id)
+            }
             last_token = tok
             let di: u64 = 0u64
             for t in move dec_outs {

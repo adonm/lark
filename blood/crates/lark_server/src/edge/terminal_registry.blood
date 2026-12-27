@@ -349,6 +349,7 @@ priv struct ServerRegistry {
     pub stt_model: str
     pub stt_lang: str
     pub stt_status: ModelStatus
+    pub stt_hotwords: Vec<str>
     pub tts_lang: str
     pub tts_status: ModelStatus
     pub silero_status: ModelStatus
@@ -386,6 +387,7 @@ priv fn new_server_registry(cfg: EdgeConfig) -> ServerRegistry {
         stt_model: if cfg.stt_model.trim().is_empty() { DEFAULT_STT_MODEL } else { cfg.stt_model.trim() },
         stt_lang: if cfg.stt_lang.trim().is_empty() { DEFAULT_STT_LANG } else { cfg.stt_lang.trim() },
         stt_status: model_state.clone(),
+        stt_hotwords: [],
         tts_lang: if cfg.tts_lang.trim().is_empty() { "en" } else { cfg.tts_lang.trim() },
         tts_status: model_state.clone(),
         silero_status: model_state.clone(),
