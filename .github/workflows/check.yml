@@ -36,22 +36,22 @@ jobs:
         id: blood-cache
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ~/.blood/toolchains/v0.0.24
-          key: ${{ runner.os }}-blood-v0.0.24-v2
-      - name: Install Blood v0.0.24
+          path: ~/.blood/toolchains/v0.0.25
+          key: ${{ runner.os }}-blood-v0.0.25-v2
+      - name: Install Blood v0.0.25
         env:
           CACHE_HIT: ${{ steps.blood-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          dest="$HOME/.blood/toolchains/v0.0.24"
+          dest="$HOME/.blood/toolchains/v0.0.25"
           if [[ "$CACHE_HIT" != "true" || ! -x "$dest/blood" || ! -s "$dest/std-store/sysroot.k2" ]]; then
             rm -rf "$dest"
             mkdir -p "$dest"
-            archive="$RUNNER_TEMP/blood-0.0.24-linux-x86_64.tar.gz"
+            archive="$RUNNER_TEMP/blood-0.0.25-linux-x86_64.tar.gz"
             curl -fsSL -o "$archive" \
-              https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz
+              https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
             printf '%s  %s\n' \
-              '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a' \
+              '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84' \
               "$archive" | sha256sum -c -
             tar -xzf "$archive" -C "$dest"
           fi
@@ -115,22 +115,22 @@ jobs:
         id: blood-cache
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ~/.blood/toolchains/v0.0.24
-          key: ${{ runner.os }}-blood-v0.0.24-v2
-      - name: Install Blood v0.0.24
+          path: ~/.blood/toolchains/v0.0.25
+          key: ${{ runner.os }}-blood-v0.0.25-v2
+      - name: Install Blood v0.0.25
         env:
           CACHE_HIT: ${{ steps.blood-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          dest="$HOME/.blood/toolchains/v0.0.24"
+          dest="$HOME/.blood/toolchains/v0.0.25"
           if [[ "$CACHE_HIT" != "true" || ! -x "$dest/blood" || ! -s "$dest/std-store/sysroot.k2" ]]; then
             rm -rf "$dest"
             mkdir -p "$dest"
-            archive="$RUNNER_TEMP/blood-0.0.24-linux-x86_64.tar.gz"
+            archive="$RUNNER_TEMP/blood-0.0.25-linux-x86_64.tar.gz"
             curl -fsSL -o "$archive" \
-              https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz
+              https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
             printf '%s  %s\n' \
-              '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a' \
+              '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84' \
               "$archive" | sha256sum -c -
             tar -xzf "$archive" -C "$dest"
           fi
