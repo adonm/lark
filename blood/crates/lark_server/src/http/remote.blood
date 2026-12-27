@@ -480,22 +480,9 @@ priv fn handle_remote_api_mutation(
     if name == "station" && method == "POST" {
         let body = parse_json_object(req, true)?
         let sid = validate_station_id(json_required_text(body, "station_id", 64u64, "station_id is required")?)?
-        let name_opt = json_optional_text(body, "name", 80u64)?
-        let owner_opt = json_optional_text(body, "owner_name", 80u64)?
-        let voice_opt = json_optional_text(body, "voice", 64u64)?
-        let auto_opt = json_optional_bool(body, "auto_listen")?
-
-        if voice_opt is .Some(v) {
-            match (try router.set_station_voice(sid, v)) {
-                .Ok(_) => (),
-                .Err(e) => fail map_core_error(e),
-            }
-        }
+        let name_val = json_required_text(body, "name", 80u64, "Room name is required")?
         let saved = match (try router.patch_station(sid, lark_db.StationPatch {
-            name: name_opt,
-            owner_name: owner_opt,
-            voice: voice_opt,
-            auto_listen: auto_opt,
+            name: .Some(name_val),
         })) {
             .Ok(s) => s,
             .Err(e) => fail map_db_error(e),
@@ -503,22 +490,15 @@ priv fn handle_remote_api_mutation(
         if saved.is_none() {
             fail http_error(404u16, "Station not found")
         }
-        return ok_state_response(router, "Station updated.")
+        return ok_state_response(router, "Room renamed.")
     }
 
     // --- POST /remote/api/household ---
     if name == "household" && method == "POST" {
         let body = parse_json_object(req, true)?
-        let voice = json_optional_text(body, "voice", 64u64)?
         let loc = json_optional_text(body, "weather_location", 120u64)?
         let lat = json_optional_text(body, "weather_lat", 32u64)?
         let lon = json_optional_text(body, "weather_lon", 32u64)?
-        if voice is .Some(v) {
-            match (try router.set_household_voice(v)) {
-                .Ok(_) => (),
-                .Err(e) => fail map_core_error(e),
-            }
-        }
         let eff_loc = loc.clone()
         let eff_lat = lat.clone()
         let eff_lon = lon.clone()
@@ -542,7 +522,7 @@ priv fn handle_remote_api_mutation(
                 router.set_weather(.Some(wx))
             }
         }
-        return ok_state_response(router, "Household updated.")
+        return ok_state_response(router, "Weather updated.")
     }
 
     // --- POST /remote/api/volume ---
@@ -818,18 +798,6 @@ priv fn handle_remote_api_mutation(
         w.field_str("message", "Event deleted.")
         w.end_object()
         return HttpResponse.json(200u16, w.finish())
-    }
-
-    // --- POST /remote/api/models ---
-    if name == "models" && method == "POST" {
-        let body = parse_json_object(req, true)?
-        let patch = parse_model_patch(body, true)?
-        let _ = match (try router.set_models(patch)) {
-            .Ok(v) => v,
-            .Err(e) => fail map_llm_error(e),
-        }
-        let msg = if patch.reset { "Models reset to defaults." } else { "Models updated." }
-        return ok_state_response(router, msg)
     }
 
     // --- POST /remote/api/vocat/tap ---

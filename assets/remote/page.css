@@ -346,6 +346,24 @@ textarea { resize: vertical; min-block-size: 7.5rem; }
   flex-direction: column;
   gap: 0.75rem;
 }
+.disclosure-compact {
+  border-color: transparent;
+  background: transparent;
+}
+.disclosure-compact[open] {
+  border-color: var(--border);
+  background: var(--bg);
+}
+.disclosure-compact > .disclosure-summary {
+  padding: 0.35rem 0.45rem;
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted-fg);
+}
+.disclosure-compact > .disclosure-body {
+  padding: 0 0.65rem 0.65rem;
+}
 .disclosure-panel::details-content {
   interpolate-size: allow-keywords;
   overflow: clip;

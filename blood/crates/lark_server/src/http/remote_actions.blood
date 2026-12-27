@@ -228,51 +228,45 @@ priv fn handle_remote_form_action_prg(
             .Err(_) => return prg_redirect(tab, "error", "Invalid station ID."),
         }
         let name = form_field(fields.view_of(), "name").trim()
-        let owner_name = form_field(fields.view_of(), "owner_name").trim()
-        let auto_listen = form_field(fields.view_of(), "auto_listen") == "true"
+        if name.is_empty() {
+            return prg_redirect(tab, "error", "Enter a room name.")
+        }
         let patch = lark_db.StationPatch {
-            name: if name.is_empty() { .None } else { .Some(name) },
-            owner_name: .Some(owner_name),
-            auto_listen: .Some(auto_listen),
+            name: .Some(name),
         }
         match (try router.patch_station(sid, patch)) {
-            .Ok(.Some(_)) => return prg_redirect(tab, "ok", "Station saved."),
+            .Ok(.Some(_)) => return prg_redirect(tab, "ok", "Room renamed."),
             .Ok(.None) => return prg_redirect(tab, "error", "Station not found."),
             .Err(e) => return prg_redirect(tab, "error", map_db_error(e).message),
         }
     }
 
     if action == "household_save" {
-        let voice = form_field(fields.view_of(), "voice").trim()
         let loc = form_field(fields.view_of(), "weather_location").trim()
-        if !voice.is_empty() {
-            if (try router.set_household_voice(voice)) is .Err(e) {
-                return prg_redirect("settings", "error", map_core_error(e).message)
-            }
+        if loc.is_empty() {
+            return prg_redirect("settings", "error", "Enter a weather location.")
         }
-        if !loc.is_empty() {
-            let eff_loc = loc.clone()
-            let eff_lat: Option<str> = .None
-            let eff_lon: Option<str> = .None
-            if lark_core.geocode_weather_location(loc) is .Some((gn, glat, glon)) {
-                if !gn.is_empty() { eff_loc = gn }
-                eff_lat = .Some(glat)
-                eff_lon = .Some(glon)
-            }
-            match (try router.patch_household_settings(lark_db.HouseholdPatch {
-                weather_location: .Some(eff_loc),
-                weather_lat: eff_lat,
-                weather_lon: eff_lon,
-            })) {
-                .Ok(hh) => {
-                    if lark_core.fetch_open_meteo_current(hh.weather_location, hh.weather_lat, hh.weather_lon) is .Some(wx) {
-                        router.set_weather(.Some(wx))
-                    }
+        let eff_loc = loc.clone()
+        let eff_lat: Option<str> = .None
+        let eff_lon: Option<str> = .None
+        if lark_core.geocode_weather_location(loc) is .Some((gn, glat, glon)) {
+            if !gn.is_empty() { eff_loc = gn }
+            eff_lat = .Some(glat)
+            eff_lon = .Some(glon)
+        }
+        match (try router.patch_household_settings(lark_db.HouseholdPatch {
+            weather_location: .Some(eff_loc),
+            weather_lat: eff_lat,
+            weather_lon: eff_lon,
+        })) {
+            .Ok(hh) => {
+                if lark_core.fetch_open_meteo_current(hh.weather_location, hh.weather_lat, hh.weather_lon) is .Some(wx) {
+                    router.set_weather(.Some(wx))
                 }
-                .Err(e) => return prg_redirect("settings", "error", map_db_error(e).message),
             }
+            .Err(e) => return prg_redirect("settings", "error", map_db_error(e).message),
         }
-        return prg_redirect("settings", "ok", "Household settings updated.")
+        return prg_redirect("settings", "ok", "Weather location updated.")
     }
 
     if action == "timer_add" {
@@ -407,32 +401,6 @@ priv fn handle_remote_form_action_prg(
         match (try router.delete_memory(resolved_scope, key)) {
             .Ok(_) => return prg_redirect("notes", "ok", "Note deleted."),
             .Err(e) => return prg_redirect("notes", "error", map_db_error(e).message),
-        }
-    }
-
-    if action == "models_save" {
-        let p = form_field(fields.view_of(), "primary").trim()
-        let fb = form_field(fields.view_of(), "fallback").trim()
-        let d = form_field(fields.view_of(), "deep").trim()
-        let patch = lark_llm.ModelPatch {
-            primary: if p.is_empty() { .None } else { .Some(p) },
-            fallback: if fb.is_empty() { .None } else { .Some(fb) },
-            deep: if d.is_empty() { .None } else { .Some(d) },
-            reset: false,
-        }
-        if patch.primary.is_none() && patch.fallback.is_none() && patch.deep.is_none() {
-            return prg_redirect("settings", "error", "Enter at least one model spec.")
-        }
-        match (try router.set_models(patch)) {
-            .Ok(_) => return prg_redirect("settings", "ok", "Models updated."),
-            .Err(e) => return prg_redirect("settings", "error", map_llm_error(e).message),
-        }
-    }
-
-    if action == "models_reset" {
-        match (try router.set_models(lark_llm.ModelPatch { reset: true })) {
-            .Ok(_) => return prg_redirect("settings", "ok", "Models reset to defaults."),
-            .Err(e) => return prg_redirect("settings", "error", map_llm_error(e).message),
         }
     }
 

@@ -507,6 +507,26 @@ test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machi
                 )?
                 let act_html = std.text.from_utf8_lossy(act_r.body.view_of())
 
+                // 4b. Renaming a station via station_save only updates its name and keeps auto_listen=true;
+                // removed /remote/api/models returns 404.
+                let ren_r = do_http(
+                    .Post,
+                    "${base}/remote/action",
+                    hdr_htmx_form,
+                    .Some("csrf_token=${tok}&action=station_save&tab=status&station_id=kitchen&name=Chef+Kitchen"),
+                )?
+                let state_after_ren = do_http(.Get, "${base}/remote/api/state", hdr_get, .None)?
+                let state_after_txt = std.text.from_utf8_lossy(state_after_ren.body.view_of())
+                let ren_ok = ren_r.status == 200u16
+                    && state_after_txt.contains("\"name\":\"Chef Kitchen\"")
+                    && state_after_txt.contains("\"auto_listen\":true")
+                let models_404 = do_http(
+                    .Post,
+                    "${base}/remote/api/models",
+                    hdr_json,
+                    .Some("{\"reset\":true}"),
+                )?
+
                 // 5. GET /remote/api/vocat/state returns decodable MSG_UI_STATE for virtual dial.
                 let st_r = do_http(.Get, "${base}/remote/api/vocat/state", hdr_get, .None)?
                 let st_txt = std.text.from_utf8_lossy(st_r.body.view_of())
@@ -619,6 +639,12 @@ test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machi
                     .Some("voice-worklet.js check failed status=${worklet_r.status}")
                 } else if settings_r.status != 200u16 || !settings_html.contains("Voice Latency Waterfall") {
                     .Some("settings tab missing Voice Latency Waterfall")
+                } else if !settings_html.contains("Weather Location")
+                    || settings_html.contains("Default Voice")
+                    || settings_html.contains("Model Roles")
+                    || settings_html.contains("models_save")
+                    || settings_html.contains("models_reset") {
+                    .Some("settings tab should omit voice and model role editors")
                 } else if htmx_r.status != 200u16 || htmx_r.body.len() <= 10_000u64 {
                     .Some("htmx_r status=${htmx_r.status} len=${htmx_r.body.len()}")
                 } else if sse_js_r.status != 200u16 || sse_js_r.body.len() <= 1_000u64 {
@@ -643,6 +669,10 @@ test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machi
                     .Some("act_html missing flash partial")
                 } else if !act_html.contains("Timer set.") || !act_html.contains("Tea") {
                     .Some("act_html missing timer content")
+                } else if !ren_ok {
+                    .Some("station_save rename failed or reset auto_listen")
+                } else if models_404.status != 404u16 {
+                    .Some("expected /remote/api/models 404, got ${models_404.status}")
                 } else if st_r.status != 200u16 || !st_txt.contains("\"virtual\":") {
                     .Some("st_r failed")
                 } else if tap_menu.status != 200u16 || !menu_screen_ok {
@@ -716,4 +746,8 @@ test "http: /remote station cards render inline SVG battery icon with state and 
     assert out.contains("<path d=")
     assert out.contains("<span class=\"bat-pill\" data-state=\"low\">")
     assert out.contains("/></svg>12%</span>")
+    assert out.contains("<details class=\"disclosure-panel disclosure-compact\"><summary class=\"disclosure-summary\">Rename</summary>")
+    assert !out.contains("Voice:")
+    assert !out.contains("Primary User")
+    assert !out.contains("Auto-listen")
 }

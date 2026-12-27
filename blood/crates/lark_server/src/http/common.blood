@@ -599,7 +599,7 @@ pub fn map_llm_error(err: lark_llm.LlmError) -> HttpError {
     }
 }
 
-/// Parses a `PATCH /api/models` or `POST /remote/api/models` JSON payload into `lark_llm.ModelPatch`.
+/// Parses a `PATCH /api/models` JSON payload into `lark_llm.ModelPatch`.
 pub fn parse_model_patch(obj: view std.json.Value, ignore_empty: bool = false) -> lark_llm.ModelPatch fails { HttpError } {
     let reset = json_optional_bool(obj, "reset")? ?? false
     if reset {

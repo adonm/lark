@@ -104,11 +104,8 @@ priv fn render_stations_tab(
             h.close("span")
             h.close("div")
 
-            let meta_parts: Vec<str> = [sid.clone()]
-            if !s.owner_name.is_empty() { meta_parts.push("User: ${s.owner_name}") }
-            meta_parts.push("Voice: ${s.effective_voice}")
             h.open("p", [("class", "meta-line")])
-            h.text(std.text.join(meta_parts, " · "))
+            h.text(sid)
             if s.battery_pct is .Some(b) && b >= 0i8 {
                 let pct = if b > 100i8 { 100i64 } else { b.to_i64() }
                 let is_chg = s.charging ?? false
@@ -134,7 +131,7 @@ priv fn render_stations_tab(
             h.close("p")
 
             if s.terminal_id is .Some(tid) {
-                let cur_vol = s.volume ?? 70i64
+                let cur_vol = s.volume ?? 100i64
                 let vol_id = "vol-${sid}"
                 let out_id = "vol-out-${sid}"
                 h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "range-row")])
@@ -161,43 +158,28 @@ priv fn render_stations_tab(
                 h.close("form")
             }
 
-            // Station rename, primary user, and auto-listen toggle
+            // Room rename tucked behind a compact disclosure
             let name_id = "st-name-${sid}"
-            let owner_id = "st-owner-${sid}"
-            let auto_id = "st-auto-${sid}"
-            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "stack-form")])
+            h.open("details", [("class", "disclosure-panel disclosure-compact")])
+            h.open("summary", [("class", "disclosure-summary")])
+            h.text("Rename")
+            h.close("summary")
+            h.open("div", [("class", "disclosure-body")])
+            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "row-form")])
             append_hidden_csrf(mut h, csrf_token, "station_save", "status")
             h.void_element("input", [("type", "hidden"), ("name", "station_id"), ("value", sid.clone())])
-            h.open("div", [("class", "row-form")])
             h.open("div", [("class", "field-group")])
             h.open("label", [("class", "field-label"), ("for", name_id.clone())])
             h.text("Room Name")
             h.close("label")
             h.void_element("input", [("id", name_id), ("name", "name"), ("type", "text"), ("required", ""), ("maxlength", "80"), ("value", s.name.clone())])
             h.close("div")
-            h.open("div", [("class", "field-group")])
-            h.open("label", [("class", "field-label"), ("for", owner_id.clone())])
-            h.text("Primary User")
-            h.close("label")
-            h.void_element("input", [("id", owner_id), ("name", "owner_name"), ("type", "text"), ("maxlength", "80"), ("autocomplete", "given-name"), ("value", s.owner_name.clone())])
-            h.close("div")
-            h.close("div")
-            h.open("div", [("class", "card-head")])
-            h.open("label", [("class", "check-label"), ("for", auto_id.clone())])
-            if s.auto_listen {
-                h.void_element("input", [("id", auto_id), ("name", "auto_listen"), ("type", "checkbox"), ("value", "true"), ("class", "check-native"), ("checked", "")])
-            } else {
-                h.void_element("input", [("id", auto_id), ("name", "auto_listen"), ("type", "checkbox"), ("value", "true"), ("class", "check-native")])
-            }
-            h.open("span", [])
-            h.text("Auto-listen")
-            h.close("span")
-            h.close("label")
-            h.open("button", [("type", "submit"), ("class", "btn-ghost"), ("aria-label", "Save ${s.name} settings")])
+            h.open("button", [("type", "submit"), ("class", "btn-ghost"), ("aria-label", "Rename ${s.name}")])
             h.text("Save")
             h.close("button")
-            h.close("div")
             h.close("form")
+            h.close("div")
+            h.close("details")
             h.close("article")
         }
         h.close("div")
@@ -662,40 +644,22 @@ priv fn render_settings_tab(
     snap: lark_core.RemoteSnapshot,
     csrf_token: str,
 ) needs { std.sys.Fs, std.sys.Clock } {
-    // 1. Household Voice & Weather Location
+    // 1. Household Weather Location
     h.open("section", [("class", "card")])
     h.open("h2", [("class", "card-title")])
-    h.text("Household Instrument")
+    h.text("Weather")
     h.close("h2")
-    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "stack-form")])
+    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "row-form")])
     append_hidden_csrf(mut h, csrf_token, "household_save", "settings")
-    h.open("div", [("class", "row-form")])
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "hh-voice")])
-    h.text("Default Voice")
-    h.close("label")
-    h.open("select", [("id", "hh-voice"), ("name", "voice")])
-    for v in snap.voices {
-        if v.id == snap.household.voice {
-            h.open("option", [("value", v.id.clone()), ("selected", "")])
-        } else {
-            h.open("option", [("value", v.id.clone())])
-        }
-        h.text(v.name)
-        h.close("option")
-    }
-    h.close("select")
-    h.close("div")
     h.open("div", [("class", "field-group")])
     h.open("label", [("class", "field-label"), ("for", "hh-loc")])
     h.text("Weather Location")
     h.close("label")
-    h.void_element("input", [("id", "hh-loc"), ("name", "weather_location"), ("type", "text"), ("maxlength", "120"), ("value", snap.household.weather_location.clone()), ("placeholder", "Perth")])
+    h.void_element("input", [("id", "hh-loc"), ("name", "weather_location"), ("type", "text"), ("required", ""), ("maxlength", "120"), ("value", snap.household.weather_location.clone()), ("placeholder", "Perth")])
     h.close("div")
     h.open("button", [("type", "submit")])
     h.text("Update")
     h.close("button")
-    h.close("div")
     h.close("form")
     h.close("section")
 
@@ -728,63 +692,29 @@ priv fn render_settings_tab(
     }
     h.close("section")
 
-    // 3. LLM Model Roles & Provider Auth
-    if snap.models is .Some(ms) {
+    // 3. Read-only Provider Auth Status (models are managed on host via CLI)
+    if router.auth_health() is .Some(ah) && !ah.providers.is_empty() {
         h.open("section", [("class", "card")])
         h.open("h2", [("class", "card-title")])
-        h.text("Model Roles")
+        h.text("Provider Auth")
         h.close("h2")
-        if router.auth_health() is .Some(ah) && !ah.providers.is_empty() {
-            let parts: Vec<str> = []
-            for p in ah.providers {
-                let ttl_s = match p.ttl_minutes {
-                    .Some(m) if m >= 1440i64 => " (${m / 1440i64}d)"
-                    .Some(m) if m >= 60i64 => " (${m / 60i64}h)"
-                    .Some(m) if m > 0i64 => " (${m}m)"
-                    .Some(_) => " (expired)"
-                    .None => ""
-                }
-                parts.push("${p.provider}: ${p.state}${ttl_s}")
+        let parts: Vec<str> = []
+        for p in ah.providers {
+            let ttl_s = match p.ttl_minutes {
+                .Some(m) if m >= 1440i64 => " (${m / 1440i64}d)"
+                .Some(m) if m >= 60i64 => " (${m / 60i64}h)"
+                .Some(m) if m > 0i64 => " (${m}m)"
+                .Some(_) => " (expired)"
+                .None => ""
             }
-            h.open("p", [("class", "meta-line")])
-            h.text("Auth: ${std.text.join(parts, " · ")}")
-            if !ah.ok {
-                h.text(" — run `lark auth login` on host to refresh.")
-            }
-            h.close("p")
+            parts.push("${p.provider}: ${p.state}${ttl_s}")
         }
-        h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "stack-form")])
-        append_hidden_csrf(mut h, csrf_token, "models_save", "settings")
-        h.open("div", [("class", "field-group")])
-        h.open("label", [("class", "field-label"), ("for", "mod-primary")])
-        h.text("Primary")
-        h.close("label")
-        h.void_element("input", [("id", "mod-primary"), ("name", "primary"), ("type", "text"), ("value", ms.primary.clone())])
-        h.close("div")
-        h.open("div", [("class", "field-group")])
-        h.open("label", [("class", "field-label"), ("for", "mod-fallback")])
-        h.text("Fallback")
-        h.close("label")
-        h.void_element("input", [("id", "mod-fallback"), ("name", "fallback"), ("type", "text"), ("value", ms.fallback.clone())])
-        h.close("div")
-        h.open("div", [("class", "field-group")])
-        h.open("label", [("class", "field-label"), ("for", "mod-deep")])
-        h.text("Deep")
-        h.close("label")
-        h.void_element("input", [("id", "mod-deep"), ("name", "deep"), ("type", "text"), ("value", ms.deep.clone())])
-        h.close("div")
-        h.open("div", [("class", "btn-row")])
-        h.open("button", [("type", "submit")])
-        h.text("Save Models")
-        h.close("button")
-        h.close("div")
-        h.close("form")
-        h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none")])
-        append_hidden_csrf(mut h, csrf_token, "models_reset", "settings")
-        h.open("button", [("type", "submit"), ("class", "btn-ghost")])
-        h.text("Reset Defaults")
-        h.close("button")
-        h.close("form")
+        h.open("p", [("class", "meta-line")])
+        h.text(std.text.join(parts, " · "))
+        if !ah.ok {
+            h.text(" — run `lark auth login` on host to refresh.")
+        }
+        h.close("p")
         h.close("section")
     }
 
