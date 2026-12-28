@@ -104,8 +104,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      BLOOD_ESP_REV: 5ea160dca00a80981802fec5bfd7fd11da070db5
-      BLOOD_ESP_BOOTSTRAP: '0.0.22'
+      BLOOD_ESP_REV: ede08f9fd917e1f355aa971e96735c1017cb5433
+      BLOOD_VERSION: '0.0.25'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -118,20 +118,20 @@ jobs:
         id: blood-cache
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ~/.blood/toolchains/v0.0.25
-          key: ${{ runner.os }}-blood-v0.0.25-v2
-      - name: Install Blood v0.0.25
+          path: ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+          key: ${{ runner.os }}-blood-v${{ env.BLOOD_VERSION }}-v2
+      - name: Install Blood
         env:
           CACHE_HIT: ${{ steps.blood-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          dest="$HOME/.blood/toolchains/v0.0.25"
+          dest="$HOME/.blood/toolchains/v$BLOOD_VERSION"
           if [[ "$CACHE_HIT" != "true" || ! -x "$dest/blood" || ! -s "$dest/std-store/sysroot.k2" ]]; then
             rm -rf "$dest"
             mkdir -p "$dest"
-            archive="$RUNNER_TEMP/blood-0.0.25-linux-x86_64.tar.gz"
+            archive="$RUNNER_TEMP/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
             curl -fsSL -o "$archive" \
-              https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
+              "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$(basename "$archive")"
             printf '%s  %s\n' \
               '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84' \
               "$archive" | sha256sum -c -
@@ -157,7 +157,7 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ~/.blood/blood-esp
-          key: ${{ runner.os }}-blood-esp-${{ env.BLOOD_ESP_REV }}-seed-${{ env.BLOOD_ESP_BOOTSTRAP }}
+          key: ${{ runner.os }}-blood-esp-${{ env.BLOOD_ESP_REV }}-seed-${{ env.BLOOD_VERSION }}
       - name: Build Xtensa Blood compiler (blood-esp)
         env:
           CACHE_HIT: ${{ steps.blood-esp-cache.outputs.cache-hit }}
@@ -169,16 +169,7 @@ jobs:
             mkdir -p "$dest"
             work="$(mktemp -d "$RUNNER_TEMP/blood-esp.XXXXXX")"
             trap 'rm -rf "$work"' EXIT
-            # Use the fork's bootstrap release rather than the Lark workspace toolchain.
-            seed="$work/seed"
-            mkdir "$seed"
-            archive="blood-$BLOOD_ESP_BOOTSTRAP-linux-x86_64.tar.gz"
-            curl -fsSL -o "$work/$archive" \
-              "https://github.com/anomalyco/blood/releases/download/v$BLOOD_ESP_BOOTSTRAP/$archive"
-            printf '%s  %s\n' \
-              'f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b' \
-              "$work/$archive" | sha256sum -c -
-            tar -xzf "$work/$archive" -C "$seed"
+            seed="$HOME/.blood/toolchains/v$BLOOD_VERSION"
             src="$work/src"
             git init "$src"
             git -C "$src" remote add origin https://github.com/adonm/blood.git
