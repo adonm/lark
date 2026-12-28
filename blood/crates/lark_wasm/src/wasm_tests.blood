@@ -1,65 +1,172 @@
-/// Native unit tests for `lark_wasm` virtual VoCat rendering, dirty rects, VU bars, and hit-testing.
+/// Native unit tests for the lark_wasm blood-web `/remote` island, state parsing, reducers,
+/// Canvas2D command emission, and VoCat hit-testing.
 namespace lark_wasm
 
-test "lark_wasm: open, apply UiState, tick RGBA blit, VU bars, and hit-test round-trip" {
-    let handle = vocat_open()
-    assert handle != 0u64
-    defer { let _ = vocat_close(handle) }
-    assert vocat_volume(handle) == 100u32
+priv fn sample_init_json() -> str {
+    r#"{"token":"tok-1","active_tab":"calendar","flash_tone":"ok","flash_msg":"Timer set.","member_name":"Sam","assets":{"wasm":"/remote/vocat.wasm?v=abc","hook":"/remote/remote-hook.js?v=def","sse":"/remote/events?token=tok-1&tab=calendar","worklet":"/remote/voice-worklet.js"},"snapshot":{"household":{"voice":"edwin","weather_location":"Perth","weather_lat":"","weather_lon":"","weather":{"location":"Perth","temp_c":23,"code":0,"summary":"CLEAR","updated_ms":1}},"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Sam","voice":"","effective_voice":"edwin","auto_listen":true,"online":true,"live_state":"idle","terminal_id":"vocat-1","volume":60,"battery_pct":82,"charging":true}],"timers":[{"id":"t1","station_id":"household","label":"Pasta","say":"","chime":"","fire_at":"","fire_at_local":"12:00","remaining_s":125}],"memories":[{"scope":"shared","key":"groceries","value":["milk","bread"],"version":1,"updated_at":1}]},"calendar":{"today":"2026-05-03","tomorrow":"2026-05-04","upcoming":[{"event_id":"e1","title":"Soccer","date":"2026-05-03","weekday":"Sun","start_time":"09:00","end_time":"","who":"Max","location":"","notes":"","recur":"weekly"}],"events":[]},"history":{"items":[{"id":"m1","role":"assistant","speaker":"Lark","station_id":"household","channel":"remote","text":"Timer set.","ts_ms":1}],"has_more":false},"history_q":"","history_channel":"all","history_sort":"latest","pair":{"qr":"https://i.delta.chat/#join","address":"lark@example.org"},"metrics":{"turns_total":4,"fast_path_total":2,"preemptive_hits_total":0,"intercom_sent_total":1,"stt_ms":{"count":2,"avg_ms":100,"p50_ms":90,"p95_ms":140},"endpoint_wait_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"llm_ttft_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"llm_turn_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"tts_ttfb_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0},"turn_e2e_ms":{"count":0,"avg_ms":0,"p50_ms":0,"p95_ms":0}},"ui_states":[{"id":"virtual","b64":"VQ"}]}"#
+}
 
+test "lark_wasm: init_state parses JSON and draw renders the blood-web island" {
+    let st = init_state(sample_init_json())
+    assert st.token == "tok-1"
+    assert st.active_tab == "calendar"
+    assert st.flash_msg == "Timer set."
+    assert st.snapshot.stations.len() == 1u64
+    assert st.snapshot.stations[0].name == "Kitchen"
+    assert st.snapshot.stations[0].volume == .Some(60i64)
+    assert st.calendar.tomorrow == "2026-05-04"
+    assert st.metrics.turns_total == 4u64
+    assert st.ui_states.len() == 1u64
+    assert st.assets.hook == "/remote/remote-hook.js?v=def"
+
+    let v = web.View.new<Msg>()
+    draw(st, mut v)
+    let out = v.render_html(.Static)
+    assert out.contains("lark-remote")
+    assert out.contains("data-bw-hook=\"lark-remote\"")
+    assert out.contains("/remote/remote-hook.js?v=def")
+    assert out.contains("Kitchen")
+    assert out.contains("Pasta")
+    assert out.contains("grocery") == false
+    assert out.contains("groceries")
+    assert out.contains("milk, bread")
+    assert out.contains("Soccer")
+    assert out.contains("Timer set.")
+    assert out.contains("Voice Latency Waterfall")
+    assert out.contains("Turns: 4 · Fast-path: 2")
+    assert out.contains("data-state=\"charging\"")
+    assert out.contains("82%")
+}
+
+test "lark_wasm: reducers switch tabs, edit preview rows, and submit calendar parse/import" {
+    let st = init_state(sample_init_json())
+    let cmds = web.Cmds.new<Msg>()
+    assert on(mut st, .Tab(2u8), web.Event.empty(), mut cmds)
+    assert st.active_tab == "notes"
+    cmds.clear()
+    assert on(mut st, .PasteText, web.Event.text(web.EVENT_INPUT, "2026-05-03 09:00 Soccer (weekly)"), mut cmds)
+    assert st.paste_text.contains("Soccer")
+    cmds.clear()
+    assert on(mut st, .ParseQuick, web.Event.empty(), mut cmds)
+    assert st.parse_req != 0u32
+    assert st.parse_status == "Parsing..."
+    assert cmds.host.len() == 1u64
+    assert cmds.host[0].kind == web.CMD_FETCH_EX
+    // Decode the parse response with a duplicate row.
+    let reply = web.FetchReply {
+        status: 200u32,
+        body: r#"{"ok":true,"today":"2026-05-03","events":[{"title":"Soccer","start_date":"2026-05-03","start_time":"09:00","recur":"weekly","duplicate":true},{"title":"Dentist","start_date":"2026-05-04","start_time":"14:30","duplicate":false}]}"#,
+    }
+    cmds.clear()
+    assert notify(mut st, .FetchOk(st.parse_req, reply), mut cmds)
+    assert st.preview.len() == 2u64
+    assert !st.preview[0].keep
+    assert st.preview[1].keep
+    assert st.parse_status.contains("2 events")
+    // Edit the second row and select both rows.
+    let cmds2 = web.Cmds.new<Msg>()
+    assert on(mut st, .PreviewKeep(0u32), web.Event.text(web.EVENT_CHANGE, "1"), mut cmds2)
+    assert on(mut st, .PreviewTitle(1u32), web.Event.text(web.EVENT_INPUT, "Dentist 2pm"), mut cmds2)
+    assert st.preview[0].keep
+    assert st.preview[1].title == "Dentist 2pm"
+    cmds2.clear()
+    assert on(mut st, .ImportPreview, web.Event.empty(), mut cmds2)
+    assert st.import_req != 0u32
+    assert st.parse_status == "Saving..."
+    let imp = web.FetchReply { status: 200u32, body: r#"{"ok":true,"saved":2,"message":"Saved 2 events."}"# }
+    let cmds3 = web.Cmds.new<Msg>()
+    assert notify(mut st, .FetchOk(st.import_req, imp), mut cmds3)
+    assert st.preview.is_empty()
+    assert st.flash_msg == "Saved 2 events."
+    assert st.cal_req != 0u32
+    cmds3.clear()
+    assert on(mut st, .ClearPreview, web.Event.empty(), mut cmds3)
+}
+
+test "lark_wasm: VoCat renders BWC2 Canvas2D frames, ticks, and routes hit boxes" {
+    let st = State {}
     let ui = lark_ui.UiState {
         screen: "home",
         rev: 3u16,
         status: "idle",
         station_name: "Kitchen",
-        unix_ms: 1766700000000i64,
-        tz_offset_secs: 28800i64,
+        unix_ms: 1_766_700_000_000i64,
+        tz_offset_secs: 28_800i64,
         weather_text: "22C CLEAR",
         show_intercom: true,
         auto_listen: true,
         volume: 60u8,
     }
     let wire = lark_ui.encode_ui_state(ui)
-    assert vocat_apply_state(handle, 1000u64, wire.view_of()) == 1u32
-    assert vocat_volume(handle) == 60u32
+    let b64 = std.enc.base64_str(wire.view_of(), std.enc.Base64.Standard)
+    set_ui_state(mut st, "virtual", b64)
+    st.target = "virtual"
+    let cmds = web.Cmds.new<Msg>()
+    init(mut st, mut cmds)
+    assert st.booted
+    assert st.vocat.hits.len() > 0u64
+    assert st.vocat.ui.station_name == "Kitchen"
+    assert st.vocat.ui.volume == 60u8
+    // Canvas2D host command was emitted with a BWC2 command buffer.
+    let found_canvas = false
+    for i in 0..cmds.host.len() {
+        if cmds.host[i].kind == web.CMD_CANVAS2D {
+            found_canvas = true
+        }
+    }
+    assert found_canvas
+    // Center dial hits "listen"; bottom-right hits menu-open/menu.
+    assert vocat_hit_index(st.vocat, 180i32, 150i32) >= 0i32
+    let .Some((action, arg)) = vocat_hit_at(st.vocat, 230i32, 285i32) else { assert false; return }
+    assert action == "menu-open"
+    assert arg == "menu"
+    // Local speaking status switches to 60 FPS animation and emits partial dirty frames.
+    vocat_set_local_status(mut st.vocat, 3u8, "Dinner is ready.")
+    st.vocat.vu_dirty = true
+    let cmds2 = web.Cmds.new<Msg>()
+    let flags = vocat_tick_cmd(mut st, mut cmds2, false, 16.0)
+    assert (flags & VOCAT_TICK_DIRTY) != 0u32
+    assert (flags & VOCAT_TICK_NEEDS_ANIM) != 0u32
+    assert (flags & VOCAT_TICK_VU_SPEAKER) != 0u32
+    let bars = ""
+    for i in 0u64..12u64 {
+        if i > 0u64 { bars.push(",") }
+        bars.push("120")
+    }
+    vocat_set_vu_text(mut st.vocat, bars)
+    assert st.vocat.vu_dirty
+    assert st.vocat.vu_bars[0] == 120u8
+}
 
-    let rgba: Vec<u8> = Vec.with_capacity(lark_ui.SCREEN_PIXELS * 4u64)
-    for _ in 0u64..(lark_ui.SCREEN_PIXELS * 4u64) { rgba.push(0u8) }
-    let dirty: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
-
-    let flags = vocat_tick(handle, 1000u64, -1i32, 1u32, 0u32, mut rgba, mut dirty)
-    assert (flags & TICK_FLAG_DIRTY) != 0u32
-    assert dirty[2] == 360u16 && dirty[3] == 360u16
-    // Alpha channel is fully opaque across the rendered 360x360 canvas.
-    assert rgba[3] == 255u8
-    assert rgba[(180u64 * 360u64 + 180u64) * 4u64 + 3u64] == 255u8
-
-    // Second tick at same millisecond without changes is a no-op (0% idle CPU).
-    let flags2 = vocat_tick(handle, 1000u64, -1i32, 1u32, 0u32, mut rgba, mut dirty)
-    assert (flags2 & TICK_FLAG_DIRTY) == 0u32
-
-    // Center dial hits "listen", bottom-left hits CALL, bottom-right hits MENU.
-    assert vocat_hit_index(handle, 180i32, 150i32) >= 0i32
-    let idx = vocat_hit_index(handle, 230i32, 285i32)
-    assert idx >= 0i32
-    let hit_buf: [u8; 128] = [0u8; 128]
-    let n = vocat_hit_test(handle, 230i32, 285i32, mut hit_buf)
-    assert n > 0u32
-    let hit_str = std.text.from_utf8_lossy(hit_buf[0u64..n.to_u64()])
-    assert hit_str.contains("\tmenu-open\tmenu")
-
-    // Local speaking status + live VU bars trigger partial dirty rect + speaker VU flag.
-    let cap = std.bytes.of_str("Dinner is ready in five minutes.")
-    assert vocat_set_local_status(handle, 2000u64, 3u32, cap.view_of()) == 1u32
-    let f_full = vocat_tick(handle, 2000u64, -1i32, 1u32, 0u32, mut rgba, mut dirty)
-    assert (f_full & TICK_FLAG_DIRTY) != 0u32
-    assert (f_full & TICK_FLAG_NEEDS_ANIM) != 0u32
-    assert (f_full & TICK_FLAG_VU_SPEAKER) != 0u32
-
-    let bars: [u8; 12] = [20u8, 80u8, 160u8, 220u8, 190u8, 130u8, 90u8, 140u8, 200u8, 170u8, 100u8, 40u8]
-    assert vocat_set_vu_bars(handle, bars) == 1u32
-    let f_anim = vocat_tick(handle, 2032u64, -1i32, 1u32, 0u32, mut rgba, mut dirty)
-    assert (f_anim & TICK_FLAG_DIRTY) != 0u32
-    // Partial animation redraw does not repaint the full 360x360 screen.
-    assert (dirty[3] - dirty[1]) < 200u16
+test "lark_wasm: hook port updates snapshot, voice lifecycle, and pointer taps" {
+    let st = init_state(sample_init_json())
+    let cmds = web.Cmds.new<Msg>()
+    // SSE state snapshot update.
+    let snap = r#"{"household":{"voice":"edwin","weather_location":"Perth","weather_lat":"","weather_lon":""},"stations":[{"id":"kitchen","name":"Kitchen 2","online":false}],"timers":[],"memories":[]}"#
+    assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "state", data: snap }), mut cmds)
+    assert st.snapshot.stations[0].name == "Kitchen 2"
+    // Pointer tap on virtual dial listen starts recording; mic-stop -> pcm -> voice fetch.
+    st.active_tab = "status"
+    let c2 = web.Cmds.new<Msg>()
+    init(mut st, mut c2)
+    let down = web.Event.text(web.EVENT_POINTER_DOWN, "180,150,180,150,360,360,1,1,0")
+    let up = web.Event.text(web.EVENT_POINTER_UP, "180,150,180,150,360,360,1,0,0")
+    let c3 = web.Cmds.new<Msg>()
+    assert !on(mut st, .PointerDown, down, mut c3)
+    assert on(mut st, .PointerUp, up, mut c3)
+    assert st.phase == "recording"
+    let c4 = web.Cmds.new<Msg>()
+    assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "pcm", data: "AAAA" }), mut c4)
+    assert st.phase == "thinking"
+    assert st.voice_req != 0u32
+    assert st.caption.contains("Transcribing")
+    assert !notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "pcm", data: "AAAA" }), mut c4)
+    let voice_reply = web.FetchReply {
+        status: 200u32,
+        body: r#"{"ok":true,"transcript":"hi","reply":"Hello","fast_path":true,"audio_wav_b64":"","audio_chunks_b64":[],"ui_state_b64":""}"#,
+    }
+    let c5 = web.Cmds.new<Msg>()
+    assert notify(mut st, .FetchOk(st.voice_req, voice_reply), mut c5)
+    assert st.phase == "idle"
+    assert st.caption.contains("\"hi\" -> Hello")
 }

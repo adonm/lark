@@ -106,7 +106,6 @@ Lock {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
       commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
       hash: "blake3:e81883eccacc6e33d32738ae484c0ca77c5849687976d7fe8bc678f8ce5fa0f7"
       path: "pkg/html"
@@ -348,6 +347,14 @@ Lock {
       hash: "blake3:aba798d9b2015ce8b0b00bd7c4b261c4eb4dce4e5ebe5681493b44d6226e4b0a"
       path: "pkg/verify"
       test_only: true
+    }
+    LockedDep {
+      name: "web"
+      url: "https://github.com/anomalyco/blood-web.git"
+      version: "0.1.0"
+      commit: "c5a040364734a80a847bca44cd63f6c66fcfdd15"
+      hash: "blake3:ebb267df2562f6ff08e1df16f9bc0e5ba3b7aa92c6f5f8981ea360aadf3e427d"
+      path: "pkg/web"
     }
     LockedDep {
       name: "woff"

@@ -1,0 +1,310 @@
+/// Pure JSON view models shared between the Blood SSR page and the browser WASM island.
+namespace lark_wasm
+
+@derive(Eq, Show, std.Json)
+pub struct WeatherView {
+    pub location: str = ""
+    pub temp_c: i32 = 0
+    pub code: i32 = 0
+    pub summary: str = ""
+    pub updated_ms: i64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HouseholdView {
+    pub voice: str = ""
+    pub weather_location: str = ""
+    pub weather_lat: str = ""
+    pub weather_lon: str = ""
+    pub dc_account_id: i64 = 0
+    pub dc_address: str = ""
+    pub weather: Option<WeatherView> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StationView {
+    pub id: str = ""
+    pub name: str = ""
+    pub owner_name: str = ""
+    pub voice: str = ""
+    pub effective_voice: str = ""
+    pub auto_listen: bool = true
+    pub online: bool = false
+    pub live_state: str = "offline"
+    pub terminal_id: Option<str> = .None
+    pub volume: Option<i64> = .None
+    pub battery_pct: Option<i64> = .None
+    pub charging: Option<bool> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TimerView {
+    pub id: str = ""
+    pub station_id: str = ""
+    pub label: str = ""
+    pub say: str = ""
+    pub chime: str = ""
+    pub fire_at: str = ""
+    pub fire_at_local: str = ""
+    pub remaining_s: i64 = 0
+    pub r#recur: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MemoryView {
+    pub scope: str = ""
+    pub key: str = ""
+    pub value: std.json.Value = std.json.Value.Null
+    pub version: i64 = 0
+    pub updated_at: i64 = 0
+    pub updated_by: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SnapshotView {
+    pub household: HouseholdView = HouseholdView {}
+    pub stations: Vec<StationView> = []
+    pub timers: Vec<TimerView> = []
+    pub memories: Vec<MemoryView> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CalendarOccView {
+    pub event_id: str = ""
+    pub title: str = ""
+    pub date: str = ""
+    pub weekday: str = ""
+    pub start_time: str = ""
+    pub end_time: str = ""
+    pub who: str = ""
+    pub location: str = ""
+    pub notes: str = ""
+    pub r#recur: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CalendarEventView {
+    pub id: str = ""
+    pub title: str = ""
+    pub start_date: str = ""
+    pub start_time: str = ""
+    pub end_time: str = ""
+    pub r#recur: str = ""
+    pub recur_days: str = ""
+    pub until_date: str = ""
+    pub who: str = ""
+    pub location: str = ""
+    pub notes: str = ""
+    pub source: str = "manual"
+    pub updated_at: i64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CalendarView {
+    pub today: str = ""
+    pub tomorrow: str = ""
+    pub upcoming: Vec<CalendarOccView> = []
+    pub events: Vec<CalendarEventView> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HistoryItemView {
+    pub id: str = ""
+    pub role: str = ""
+    pub speaker: str = ""
+    pub station_id: str = ""
+    pub channel: str = ""
+    pub text: str = ""
+    pub ts_ms: i64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HistoryView {
+    pub items: Vec<HistoryItemView> = []
+    pub has_more: bool = false
+    pub next_cursor: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PairView {
+    pub qr: str = ""
+    pub address: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AuthProviderView {
+    pub provider: str = ""
+    pub state: str = ""
+    pub kind: str = ""
+    pub ttl_minutes: Option<i64> = .None
+    pub can_refresh: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AuthView {
+    pub ok: bool = false
+    pub providers: Vec<AuthProviderView> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct HistSummaryView {
+    pub count: u64 = 0
+    pub avg_ms: u64 = 0
+    pub p50_ms: u64 = 0
+    pub p95_ms: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MetricsView {
+    pub turns_total: u64 = 0
+    pub fast_path_total: u64 = 0
+    pub preemptive_hits_total: u64 = 0
+    pub intercom_sent_total: u64 = 0
+    pub stt_ms: HistSummaryView = HistSummaryView {}
+    pub endpoint_wait_ms: HistSummaryView = HistSummaryView {}
+    pub llm_ttft_ms: HistSummaryView = HistSummaryView {}
+    pub llm_turn_ms: HistSummaryView = HistSummaryView {}
+    pub tts_ttfb_ms: HistSummaryView = HistSummaryView {}
+    pub turn_e2e_ms: HistSummaryView = HistSummaryView {}
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AssetUrls {
+    pub wasm: str = ""
+    pub hook: str = ""
+    pub sse: str = ""
+    pub worklet: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UiStateEntry {
+    pub id: str = ""
+    pub b64: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InitStateView {
+    pub token: str = ""
+    pub active_tab: str = "status"
+    pub flash_tone: str = ""
+    pub flash_msg: str = ""
+    pub member_name: str = ""
+    pub assets: AssetUrls = AssetUrls {}
+    pub snapshot: SnapshotView = SnapshotView {}
+    pub calendar: CalendarView = CalendarView {}
+    pub history: HistoryView = HistoryView {}
+    pub history_q: str = ""
+    pub history_channel: str = "all"
+    pub history_sort: str = "latest"
+    pub pair: PairView = PairView {}
+    pub auth: Option<AuthView> = .None
+    pub metrics: MetricsView = MetricsView {}
+    pub ui_states: Vec<UiStateEntry> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ParsedEventView {
+    pub title: str = ""
+    pub start_date: str = ""
+    pub start_time: str = ""
+    pub end_time: str = ""
+    pub r#recur: str = ""
+    pub recur_days: str = ""
+    pub until_date: str = ""
+    pub who: str = ""
+    pub location: str = ""
+    pub notes: str = ""
+    pub duplicate: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ParseReplyView {
+    pub ok: bool = false
+    pub today: str = ""
+    pub used_llm: bool = false
+    pub warning: Option<str> = .None
+    pub events: Vec<ParsedEventView> = []
+    pub error: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ImportReplyView {
+    pub ok: bool = false
+    pub saved: u64 = 0
+    pub message: str = ""
+    pub error: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TapReplyView {
+    pub ok: bool = false
+    pub message: str = ""
+    pub ui_state_b64: str = ""
+    pub error: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VoiceReplyView {
+    pub ok: bool = false
+    pub transcript: str = ""
+    pub reply: str = ""
+    pub fast_path: bool = false
+    pub audio_wav_b64: str = ""
+    pub audio_chunks_b64: Vec<str> = []
+    pub ui_state_b64: str = ""
+    pub error: str = ""
+}
+
+/// Editable preview row in the calendar bulk-paste table.
+pub struct PreviewItem {
+    pub title: str = ""
+    pub start_date: str = ""
+    pub start_time: str = ""
+    pub end_time: str = ""
+    pub r#recur: str = ""
+    pub recur_days: str = ""
+    pub until_date: str = ""
+    pub who: str = ""
+    pub location: str = ""
+    pub notes: str = ""
+    pub duplicate: bool = false
+    pub keep: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ImportEventPayload {
+    pub title: str = ""
+    pub start_date: str = ""
+    pub start_time: str = ""
+    pub end_time: str = ""
+    pub r#recur: str = ""
+    pub recur_days: str = ""
+    pub until_date: str = ""
+    pub who: str = ""
+    pub location: str = ""
+    pub notes: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ImportRequestView {
+    pub events: Vec<ImportEventPayload> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ParseRequestView {
+    pub text: str = ""
+    pub use_llm: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TapRequestView {
+    pub station: str = ""
+    pub action: str = ""
+    pub arg: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VoiceRequestView {
+    pub station: str = ""
+    pub pcm16_b64: str = ""
+}

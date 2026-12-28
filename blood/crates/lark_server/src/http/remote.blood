@@ -78,7 +78,7 @@ priv fn with_referrer_policy(move resp: HttpResponse) -> HttpResponse {
             headers.push(HttpHeader { name: "Referrer-Policy", value: "no-referrer" })
             HttpResponse.Regular { status, content_type, headers: move headers, body: move body }
         }
-        .Sse { scope_id, raw_token, tab } => HttpResponse.Sse { scope_id, raw_token, tab },
+        .Sse { scope_id, raw_token } => HttpResponse.Sse { scope_id, raw_token },
     }
 }
 
@@ -139,7 +139,7 @@ pub fn remote_asset_url(data_dir: str, filename: str) -> str needs { std.sys.Fs 
 
 priv fn remote_asset_content_type(filename: str) -> Option<str> {
     if filename == "page.css" { return .Some("text/css; charset=utf-8") }
-    if filename == "live.js" || filename == "htmx.min.js" || filename == "hx-sse.min.js" || filename == "voice-worklet.js" {
+    if filename == "blood-dom.js" || filename == "blood-canvas2d.js" || filename == "remote-hook.js" || filename == "voice-worklet.js" {
         return .Some("text/javascript; charset=utf-8")
     }
     if filename == "vocat.wasm" { return .Some("application/wasm") }
@@ -329,21 +329,7 @@ priv fn handle_remote_api_get(
     }
 
     if name == "calendar" {
-        let (today, upcoming) = match (try router.upcoming_calendar_occurrences(30i64)) {
-            .Ok(pair) => pair,
-            .Err(e) => fail map_db_error(e),
-        }
-        let events = match (try router.list_calendar_events()) {
-            .Ok(v) => v,
-            .Err(e) => fail map_db_error(e),
-        }
-        let w = std.json.Writer.new()
-        w.begin_object()
-        w.field_str("today", today)
-        w.field("upcoming", upcoming)
-        w.field("events", events)
-        w.end_object()
-        return HttpResponse.json(200u16, w.finish())
+        return HttpResponse.json(200u16, build_remote_calendar_json(router))
     }
 
     fail http_error(404u16, "Not found")
@@ -927,22 +913,9 @@ pub fn handle_remote(
     let (raw_token, scope) = authorize_remote_read(router, req)?
 
     if path == REMOTE_PATH && method == "GET" {
-        if is_htmx_request(req) {
-            let partial_html = render_remote_tab_htmx_partials(router, scope, req, raw_token).into_str()
-            let hdrs = remote_html_headers([
-                HttpHeader { name: "Vary", value: "HX-Request" },
-            ])
-            return HttpResponse.bytes(
-                200u16,
-                "text/html; charset=utf-8",
-                std.bytes.of_str(partial_html),
-                move hdrs,
-            )
-        }
-        let html = render_remote_page(router, scope, req, raw_token, _config.data_dir).into_str()
+        let html = render_remote_page(router, scope, req, raw_token, _config.data_dir)
         let hdrs = remote_html_headers([
             HttpHeader { name: "Set-Cookie", value: remote_cookie_header(req, percent_encode(raw_token)) },
-            HttpHeader { name: "Vary", value: "HX-Request" },
         ])
         return HttpResponse.bytes(
             200u16,
@@ -953,8 +926,7 @@ pub fn handle_remote(
     }
 
     if path == events_path && method == "GET" {
-        let tab = normalize_remote_tab(req.query_param("tab") ?? "status")
-        return HttpResponse.sse(scope.scope_id, raw_token, tab)
+        return HttpResponse.sse(scope.scope_id, raw_token)
     }
 
     if path.starts_with(pwa_prefix) {

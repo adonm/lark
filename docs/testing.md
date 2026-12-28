@@ -18,7 +18,7 @@ Install native git hooks once per clone with `./blood/bin/lark hooks install`:
 - **`lark_pixel`** — pure-Blood WOFF/TTF/CFF/glyf parser & `fibrin` shaper (`adonm/blood-woff`, `pkg/cache` LRU), `adonm/blood-qr`, `pkg/lz4`, `@budget(max_heap_allocs: 0)` framebuffer/dirty-rect checks, and `BoardUiSession` layout contracts.
 - **`lark_onnx`** — pure-Blood `blood-onnx` inference parity for Silero VAD v6.3, Smart Turn v3.2, Parakeet Unified EN 0.6B INT8 STT, and Gradium Phonon 31M EN TTS (including 32-tap Blackman-sinc >40 dB anti-aliasing and live TTS → STT round-trip), plus `@budget(max_heap_allocs: 0)` hot-path checks.
 - **`lark_db`** — `pkg/bsqlite` WAL v2 schema and stateful `pkg/verify` optimistic-versioning simulation.
-- **`lark_server` & `lark_cli`** — exhaustive `pkg/verify` BFS FSM proofs (capture/playback/barge-in and VoCat UI transitions), PBT on HTML stripping & SSRF guard, live TCP v2 edge server, SSE LLM streaming & `lark_web`, router/timers/`pkg/metrics`, `BoundServer` HTTP/SSE with `pkg/ratelimit` and `/remote`, SVG/repo-hygiene/doc-sync checks, TUI telemetry cards, and end-to-end daemon tests.
+- **`lark_server` & `lark_cli`** — exhaustive `pkg/verify` BFS FSM proofs (capture/playback/barge-in and VoCat UI transitions), PBT on HTML stripping & SSRF guard, live TCP v2 edge server, SSE LLM streaming & `lark_web`, router/timers/`pkg/metrics`, `BoundServer` HTTP/SSE with `pkg/ratelimit` and the blood-web `/remote` island, SVG/repo-hygiene/doc-sync checks, TUI telemetry cards, and end-to-end daemon tests.
 
 Firmware source is `v0.36.0` for ESP-VoCat v1.2 (linking native Xtensa LX7
 Blood from `firmware/blood_fw/` + shared `lark_ui` when `blood-esp` and

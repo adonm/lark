@@ -1,0 +1,1198 @@
+/// Pure blood-web `View` renderer shared by server SSR and the browser WASM island.
+namespace lark_wasm
+
+priv fn hidden_fields(mut v: web.View<Msg>, csrf: str, action: str, tab: str) {
+    v.input { v => v.type_attr("hidden"); v.name_attr("csrf_token"); v.attr("value", csrf.clone()) }
+    v.input { v => v.type_attr("hidden"); v.name_attr("action"); v.attr("value", action.clone()) }
+    v.input { v => v.type_attr("hidden"); v.name_attr("tab"); v.attr("value", tab.clone()) }
+}
+
+priv fn online_count(snap: SnapshotView) -> u64 {
+    let n: u64 = 0u64
+    for s in snap.stations {
+        if s.online { n += 1u64 }
+    }
+    n
+}
+
+priv fn weather_label(s: State) -> str {
+    match s.snapshot.household.weather {
+        .Some(wx) => "${wx.summary} ${wx.temp_c}° · ${wx.location}",
+        .None => s.snapshot.household.weather_location.clone(),
+    }
+}
+
+priv fn memory_display(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s.clone() }
+    if v.is_array() {
+        let parts: Vec<str> = []
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(elem) {
+                parts.push(elem.as_str() ?? elem.encode())
+            }
+        }
+        return std.text.join(parts, ", ")
+    }
+    v.encode()
+}
+
+priv fn phase_badge_state(s: State) -> str {
+    if s.phase != "idle" { return s.phase.clone() }
+    if s.booted { "online" } else { "idle" }
+}
+
+priv fn phase_badge_text(s: State) -> str {
+    if !s.booted { return "WASM" }
+    if s.phase == "idle" { return "LIVE" }
+    std.text.upper(s.phase)
+}
+
+priv fn talk_label(s: State) -> str {
+    if s.phase == "recording" { return "Tap to Send" }
+    if s.phase == "thinking" { return "Thinking..." }
+    if s.phase == "speaking" { return "Speaking..." }
+    "Tap to Talk"
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("shell")
+        draw_header(s, mut v)
+        draw_tabs(s, mut v)
+        v.main_el { v =>
+            v.div { v =>
+                v.id("flash-region")
+                draw_flash(s, mut v)
+            }
+            draw_hook(s, mut v)
+            draw_vocat_dock(s, mut v)
+            v.div { v =>
+                v.id("remote-tab-body")
+                draw_panel_stations(s, mut v)
+                draw_panel_calendar(s, mut v)
+                draw_panel_notes(s, mut v)
+                draw_panel_history(s, mut v)
+                draw_panel_settings(s, mut v)
+            }
+        }
+        draw_footer(s, mut v)
+    }
+}
+
+priv fn draw_hook(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.id("remote-hook")
+        v.hidden(true)
+        v.hook_src("lark-remote", s.assets.hook)
+        v.attr("data-sse-url", s.assets.sse)
+        v.attr("data-worklet-url", s.assets.worklet)
+    }
+}
+
+priv fn draw_header(s: State, mut v: web.View<Msg>) {
+    let online = online_count(s.snapshot)
+    v.header { v =>
+        v.id("header-status")
+        v.class("top-header")
+        v.a("#main-heading") { v =>
+            v.class("skip-link visually-hidden")
+            v.text("Skip to content")
+        }
+        v.div { v =>
+            v.class("brand-mark")
+            v.span { v =>
+                v.class("led-dot")
+                v.attr("data-online", if online > 0u64 { "true" } else { "false" })
+                v.aria_hidden()
+            }
+            v.h1 { v =>
+                v.id("main-heading")
+                v.tabindex("-1")
+                v.text("Lark Household")
+            }
+        }
+        v.span { v =>
+            v.class("weather-chip")
+            v.text(weather_label(s))
+        }
+    }
+}
+
+priv fn draw_tabs(s: State, mut v: web.View<Msg>) {
+    v.nav { v =>
+        v.id("tabs-nav")
+        v.class("tabs-bar")
+        v.aria_label("Primary")
+        let tabs: [(u8, str); 5] = [
+            (0u8, "Stations"),
+            (1u8, "Calendar"),
+            (2u8, "Notes"),
+            (3u8, "Log"),
+            (4u8, "System"),
+        ]
+        for (idx, label) in tabs {
+            let name = tab_name(idx)
+            let href = "/remote?tab=${name}"
+            v.a(href) { v =>
+                v.class("tab-link")
+                v.on_click(.Tab(idx))
+                if s.active_tab == name {
+                    v.attr("aria-current", "page")
+                }
+                v.text(label)
+            }
+        }
+    }
+}
+
+priv fn draw_flash(s: State, mut v: web.View<Msg>) {
+    if s.flash_msg.is_empty() { return }
+    let tone = if s.flash_tone == "error" { "error" } else { "ok" }
+    let role = if tone == "error" { "alert" } else { "status" }
+    v.div { v =>
+        v.class("status-banner")
+        v.attr("data-tone", tone)
+        v.role(role)
+        v.text(s.flash_msg)
+    }
+}
+
+priv fn draw_vocat_dock(s: State, mut v: web.View<Msg>) {
+    v.section { v =>
+        v.id("vocat-dock")
+        v.class("vocat-dock card")
+        v.aria_label("Virtual VoCat Instrument")
+        v.input { v => v.id("vocat-csrf"); v.type_attr("hidden"); v.attr("value", s.token.clone()) }
+        v.div { v =>
+            v.class("vocat-layout")
+            v.div { v =>
+                v.class("vocat-bezel")
+                v.canvas { v =>
+                    v.id("vocat-canvas")
+                    v.class("vocat-canvas")
+                    v.width_attr("360")
+                    v.height_attr("360")
+                    v.role("application")
+                    v.aria_label("Interactive 360x360 VoCat display")
+                    v.on_pointer_down(.PointerDown)
+                    v.on_pointer_up(.PointerUp)
+                    v.on_pointer_cancel(.PointerCancel)
+                }
+            }
+            v.div { v =>
+                v.class("vocat-controls")
+                v.div { v =>
+                    v.class("card-head")
+                    v.h2 { v => v.class("card-title"); v.text("Virtual VoCat") }
+                    v.span { v =>
+                        v.id("vocat-state-badge")
+                        v.class("badge")
+                        v.attr("data-state", phase_badge_state(s))
+                        v.text(phase_badge_text(s))
+                    }
+                }
+                v.div { v =>
+                    v.class("field-group")
+                    v.label { v =>
+                        v.class("field-label")
+                        v.attr("for", "vocat-target")
+                        v.text("Instrument")
+                    }
+                    v.select { v =>
+                        v.id("vocat-target")
+                        v.name_attr("vocat_target")
+                        v.on_change(.TargetPick)
+                        v.option { v =>
+                            v.attr("value", "virtual")
+                            v.prop_bool("selected", s.target == "virtual")
+                            v.text("This Device (Virtual Mic + Speaker)")
+                        }
+                        for st in s.snapshot.stations {
+                            v.option { v =>
+                                v.attr("value", st.id.clone())
+                                v.prop_bool("selected", s.target == st.id)
+                                let suffix = if st.online { " (Live)" } else { " (Offline)" }
+                                v.text("${st.name}${suffix}")
+                            }
+                        }
+                    }
+                }
+                v.div { v =>
+                    v.class("vocat-actions")
+                    v.button { v =>
+                        v.id("vocat-talk-btn")
+                        v.type_attr("button")
+                        v.class("vocat-talk-btn")
+                        v.attr("data-active", s.phase.clone())
+                        v.disabled(s.phase == "thinking")
+                        v.on_click(.Talk)
+                        v.text(talk_label(s))
+                    }
+                    v.button { v =>
+                        v.id("vocat-stop-btn")
+                        v.type_attr("button")
+                        v.class("btn-ghost")
+                        v.hidden(s.phase == "idle")
+                        v.on_click(.Stop)
+                        v.text("Cancel")
+                    }
+                }
+                v.p { v =>
+                    v.id("vocat-caption")
+                    v.class("vocat-caption")
+                    v.role("status")
+                    v.aria("live", "polite")
+                    v.text(s.caption)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_panel_stations(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.id("panel-status")
+        v.hidden(s.active_tab != "status")
+        draw_stations_tab(s, mut v)
+    }
+}
+
+priv fn draw_panel_calendar(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.id("panel-calendar")
+        v.hidden(s.active_tab != "calendar")
+        draw_calendar_tab(s, mut v)
+    }
+}
+
+priv fn draw_panel_notes(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.id("panel-notes")
+        v.hidden(s.active_tab != "notes")
+        draw_notes_tab(s, mut v)
+    }
+}
+
+priv fn draw_panel_history(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.id("panel-history")
+        v.hidden(s.active_tab != "history")
+        draw_history_tab(s, mut v)
+    }
+}
+
+priv fn draw_panel_settings(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.id("panel-settings")
+        v.hidden(s.active_tab != "settings")
+        draw_settings_tab(s, mut v)
+    }
+}
+
+priv fn draw_stations_tab(s: State, mut v: web.View<Msg>) {
+    let snap = s.snapshot
+
+    // Intercom
+    v.section { v =>
+        v.class("card")
+        v.h2 { v => v.class("card-title"); v.text("Intercom") }
+        v.form { v =>
+            v.attr("method", "post")
+            v.attr("action", "/remote/action")
+            v.class("row-form")
+            hidden_fields(mut v, s.token.clone(), "intercom", "status")
+            v.div { v =>
+                v.class("field-group")
+                v.label { v => v.class("field-label"); v.attr("for", "ic-to"); v.text("Target") }
+                v.select { v =>
+                    v.id("ic-to")
+                    v.name_attr("to")
+                    v.option { v => v.attr("value", "all"); v.text("All Rooms") }
+                    for st in snap.stations {
+                        v.option { v => v.attr("value", st.id.clone()); v.text(st.name.clone()) }
+                    }
+                }
+            }
+            v.div { v =>
+                v.class("field-group")
+                v.label { v => v.class("field-label"); v.attr("for", "ic-text"); v.text("Message") }
+                v.input { v =>
+                    v.id("ic-text")
+                    v.name_attr("text")
+                    v.type_attr("text")
+                    v.required(true)
+                    v.attr("maxlength", "500")
+                    v.placeholder("Dinner is ready")
+                }
+            }
+            v.button { v => v.type_attr("submit"); v.text("Send") }
+        }
+    }
+
+    // Stations
+    v.section { v =>
+        v.class("stations-grid")
+        v.h2 { v => v.class("card-title"); v.text("Room Stations (${snap.stations.len()})") }
+        if snap.stations.is_empty() {
+            v.p { v => v.class("empty"); v.text("No stations registered yet. Power on a VoCat board to auto-register.") }
+        } else {
+            v.div { v =>
+                v.class("stations-inner")
+                for idx in 0..snap.stations.len() {
+                    let st = snap.stations[idx]
+                    draw_station_card(s, st, idx.to_u32(), mut v)
+                }
+            }
+        }
+    }
+
+    // Timers
+    v.section { v =>
+        v.class("card")
+        v.h2 { v => v.class("card-title"); v.text("Timers (${snap.timers.len()})") }
+        if snap.timers.is_empty() {
+            v.p { v => v.class("empty"); v.text("No active timers.") }
+        } else {
+            v.ul { v =>
+                v.class("item-list")
+                v.role("list")
+                for tm in snap.timers {
+                    let mins = tm.remaining_s / 60i64
+                    let secs = tm.remaining_s % 60i64
+                    let rem_s = if mins > 0i64 { "${mins}m ${secs}s" } else { "${secs}s" }
+                    v.li { v =>
+                        v.class("item-row")
+                        v.div { v =>
+                            v.class("item-main")
+                            v.div { v => v.class("item-title"); v.text(tm.label.clone()) }
+                            v.p { v => v.class("item-detail"); v.text("${rem_s} remaining · ${tm.fire_at_local}") }
+                        }
+                        v.form { v =>
+                            v.attr("method", "post")
+                            v.attr("action", "/remote/action")
+                            hidden_fields(mut v, s.token.clone(), "timer_cancel", "status")
+                            v.input { v => v.type_attr("hidden"); v.name_attr("timer_id"); v.attr("value", tm.id.clone()) }
+                            v.button { v =>
+                                v.type_attr("submit")
+                                v.class("btn-danger")
+                                v.aria_label("Cancel ${tm.label} timer")
+                                v.text("Cancel")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.form { v =>
+            v.attr("method", "post")
+            v.attr("action", "/remote/action")
+            v.class("row-form")
+            hidden_fields(mut v, s.token.clone(), "timer_add", "status")
+            v.div { v =>
+                v.class("field-group")
+                v.label { v => v.class("field-label"); v.attr("for", "tm-label"); v.text("Label") }
+                v.input { v =>
+                    v.id("tm-label")
+                    v.name_attr("label")
+                    v.type_attr("text")
+                    v.attr("maxlength", "60")
+                    v.placeholder("Pasta")
+                }
+            }
+            v.div { v =>
+                v.class("field-group")
+                v.label { v => v.class("field-label"); v.attr("for", "tm-mins"); v.text("Minutes") }
+                v.input { v =>
+                    v.id("tm-mins")
+                    v.name_attr("minutes")
+                    v.type_attr("number")
+                    v.attr("min", "1")
+                    v.attr("max", "1440")
+                    v.attr("step", "1")
+                    v.required(true)
+                    v.attr("value", "10")
+                }
+            }
+            v.button { v => v.type_attr("submit"); v.text("Start Timer") }
+        }
+    }
+}
+
+priv fn draw_battery(st: StationView, mut v: web.View<Msg>) {
+    let .Some(b_raw) = st.battery_pct else { return }
+    if b_raw < 0i64 { return }
+    let pct = if b_raw > 100i64 { 100i64 } else { b_raw }
+    let is_chg = st.charging ?? false
+    let fill_w = (pct * 12i64 + 50i64) / 100i64
+    let fw = if pct > 0i64 && fill_w < 1i64 { 1i64 } else if fill_w > 12i64 { 12i64 } else { fill_w }
+    let bstate = if is_chg { "charging" } else if pct <= 15i64 { "low" } else { "normal" }
+    v.text(" · ")
+    v.span { v =>
+        v.class("bat-pill")
+        v.attr("data-state", bstate)
+        v.svg("0 0 20 11") { v =>
+            v.class("bat-icon")
+            v.attr("width", "18")
+            v.attr("height", "10")
+            v.aria_hidden()
+            v.svg_rect { v =>
+                v.attr("x", "0.75")
+                v.attr("y", "0.75")
+                v.attr("width", "16")
+                v.attr("height", "9.5")
+                v.attr("rx", "1.75")
+                v.attr("fill", "none")
+                v.attr("stroke", "currentColor")
+                v.attr("stroke-width", "1.5")
+            }
+            v.svg_rect { v =>
+                v.attr("x", "17.5")
+                v.attr("y", "3.25")
+                v.attr("width", "2")
+                v.attr("height", "4.5")
+                v.attr("rx", "0.75")
+                v.attr("fill", "currentColor")
+            }
+            if fw > 0i64 {
+                v.svg_rect { v =>
+                    v.attr("x", "2.75")
+                    v.attr("y", "2.75")
+                    v.attr("width", "${fw}")
+                    v.attr("height", "5.5")
+                    v.attr("rx", "0.75")
+                    v.attr("fill", "currentColor")
+                }
+            }
+            if is_chg {
+                v.svg_path_with("M9.8 1.5 L6.8 6 H9.1 L8.2 9.5 L11.4 5 H9.1 Z") { v =>
+                    v.attr("fill", "var(--surface)")
+                    v.attr("stroke", "currentColor")
+                    v.attr("stroke-width", "0.4")
+                }
+            }
+        }
+        v.text("${pct}%")
+    }
+}
+
+priv fn draw_station_card(s: State, st: StationView, idx: u32, mut v: web.View<Msg>) {
+    let sid = st.id.clone()
+    v.article { v =>
+        v.class("card")
+        v.div { v =>
+            v.class("card-head")
+            v.h3 { v => v.class("card-title"); v.text(st.name.clone()) }
+            let st_badge = if st.online { "online" } else { "offline" }
+            let st_label = if st.online { std.text.upper(st.live_state.clone()) } else { "OFFLINE" }
+            v.span { v =>
+                v.class("badge")
+                v.attr("data-state", st_badge)
+                v.text(st_label)
+            }
+        }
+        v.p { v =>
+            v.class("meta-line")
+            v.text(sid.clone())
+            draw_battery(st, mut v)
+        }
+        if st.terminal_id is .Some(tid) {
+            let cur_vol = st.volume ?? 100i64
+            let shown = volume_draft(s, tid, cur_vol)
+            let vol_id = "vol-${sid}"
+            let out_id = "vol-out-${sid}"
+            v.form { v =>
+                v.attr("method", "post")
+                v.attr("action", "/remote/action")
+                v.class("range-row")
+                hidden_fields(mut v, s.token.clone(), "volume", "status")
+                v.input { v => v.type_attr("hidden"); v.name_attr("terminal"); v.attr("value", tid.clone()) }
+                v.label { v => v.class("field-label"); v.attr("for", vol_id.clone()); v.text("Vol") }
+                v.input { v =>
+                    v.id(vol_id)
+                    v.name_attr("volume")
+                    v.type_attr("range")
+                    v.attr("min", "0")
+                    v.attr("max", "100")
+                    v.prop_str("value", "${shown}")
+                    v.attr("data-readout", out_id.clone())
+                    v.on_input(.VolumeInput(idx))
+                }
+                v.span { v => v.id(out_id); v.class("range-readout"); v.text("${shown}%") }
+                v.button { v =>
+                    v.type_attr("submit")
+                    v.class("btn-ghost")
+                    v.aria_label("Set volume for ${st.name}")
+                    v.text("Set")
+                }
+            }
+        }
+        let name_id = "st-name-${sid}"
+        v.details { v =>
+            v.class("disclosure-panel disclosure-compact")
+            v.summary { v => v.class("disclosure-summary"); v.text("Rename") }
+            v.div { v =>
+                v.class("disclosure-body")
+                v.form { v =>
+                    v.attr("method", "post")
+                    v.attr("action", "/remote/action")
+                    v.class("row-form")
+                    hidden_fields(mut v, s.token.clone(), "station_save", "status")
+                    v.input { v => v.type_attr("hidden"); v.name_attr("station_id"); v.attr("value", sid.clone()) }
+                    v.div { v =>
+                        v.class("field-group")
+                        v.label { v => v.class("field-label"); v.attr("for", name_id.clone()); v.text("Room Name") }
+                        v.input { v =>
+                            v.id(name_id)
+                            v.name_attr("name")
+                            v.type_attr("text")
+                            v.required(true)
+                            v.attr("maxlength", "80")
+                            v.attr("value", st.name.clone())
+                        }
+                    }
+                    v.button { v =>
+                        v.type_attr("submit")
+                        v.class("btn-ghost")
+                        v.aria_label("Rename ${st.name}")
+                        v.text("Save")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
+    let cal = s.calendar
+    v.section { v =>
+        v.class("card")
+        v.div { v =>
+            v.class("card-head")
+            v.h2 { v => v.class("card-title"); v.text("Upcoming Schedule (${cal.upcoming.len()})") }
+            v.span { v => v.class("meta-line"); v.text("Today: ${cal.today}") }
+        }
+        if cal.upcoming.is_empty() {
+            v.p { v => v.class("empty"); v.text("Nothing on the household calendar for the next 30 days.") }
+        } else {
+            v.ul { v =>
+                v.class("item-list")
+                v.role("list")
+                for occ in cal.upcoming {
+                    let day_tag = if occ.date == cal.today {
+                        "Today"
+                    } else if !cal.tomorrow.is_empty() && occ.date == cal.tomorrow {
+                        "Tomorrow"
+                    } else {
+                        "${occ.weekday} ${occ.date}"
+                    }
+                    let time_s = if occ.start_time.is_empty() { "All day" } else { occ.start_time.clone() }
+                    let detail_parts: Vec<str> = [day_tag, time_s]
+                    if !occ.who.is_empty() { detail_parts.push(occ.who.clone()) }
+                    if !occ.location.is_empty() { detail_parts.push(occ.location.clone()) }
+                    v.li { v =>
+                        v.class("item-row")
+                        v.div { v =>
+                            v.class("item-main")
+                            v.div { v =>
+                                v.class("item-title")
+                                v.text(occ.title.clone())
+                                if !occ.r#recur.is_empty() {
+                                    v.text(" ")
+                                    v.span { v => v.class("badge"); v.text(occ.r#recur.clone()) }
+                                }
+                            }
+                            v.p { v => v.class("item-detail"); v.text(std.text.join(detail_parts, " · ")) }
+                        }
+                        v.form { v =>
+                            v.attr("method", "post")
+                            v.attr("action", "/remote/action")
+                            hidden_fields(mut v, s.token.clone(), "calendar_delete", "calendar")
+                            v.input { v => v.type_attr("hidden"); v.name_attr("event_id"); v.attr("value", occ.event_id.clone()) }
+                            v.button { v =>
+                                v.type_attr("submit")
+                                v.class("btn-danger")
+                                v.aria_label("Delete ${occ.title}")
+                                v.text("Delete")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Add single event (zero-JS PRG)
+    v.section { v =>
+        v.class("card")
+        v.h2 { v => v.id("cal-add-heading"); v.class("card-title"); v.text("Add Calendar Event") }
+        v.form { v =>
+            v.attr("method", "post")
+            v.attr("action", "/remote/action")
+            v.class("stack-form")
+            v.aria("labelledby", "cal-add-heading")
+            hidden_fields(mut v, s.token.clone(), "calendar_add", "calendar")
+            v.div { v =>
+                v.class("row-form")
+                v.div { v =>
+                    v.class("field-group")
+                    v.label { v => v.class("field-label"); v.attr("for", "cal-title"); v.text("Title") }
+                    v.input { v =>
+                        v.id("cal-title")
+                        v.name_attr("title")
+                        v.type_attr("text")
+                        v.required(true)
+                        v.attr("maxlength", "120")
+                        v.placeholder("Dentist appointment")
+                        v.attr("data-error", "cal-title-err")
+                    }
+                    v.span { v => v.id("cal-title-err"); v.class("error-msg"); v.text("Enter an event title.") }
+                }
+                v.div { v =>
+                    v.class("field-group")
+                    v.label { v => v.class("field-label"); v.attr("for", "cal-date"); v.text("Date") }
+                    v.input { v =>
+                        v.id("cal-date")
+                        v.name_attr("start_date")
+                        v.type_attr("date")
+                        v.required(true)
+                        v.attr("value", cal.today.clone())
+                        v.attr("data-error", "cal-date-err")
+                    }
+                    v.span { v => v.id("cal-date-err"); v.class("error-msg"); v.text("Choose a valid date.") }
+                }
+                v.div { v =>
+                    v.class("field-group")
+                    v.label { v => v.class("field-label"); v.attr("for", "cal-time"); v.text("Time (optional)") }
+                    v.input { v => v.id("cal-time"); v.name_attr("start_time"); v.type_attr("time") }
+                }
+            }
+            v.div { v =>
+                v.class("row-form")
+                v.div { v =>
+                    v.class("field-group")
+                    v.label { v => v.class("field-label"); v.attr("for", "cal-recur"); v.text("Repeat") }
+                    v.select { v =>
+                        v.id("cal-recur")
+                        v.name_attr("recur")
+                        let recs: [(str, str); 7] = [
+                            ("", "Does not repeat"),
+                            ("weekly", "Weekly"),
+                            ("daily", "Daily"),
+                            ("weekdays", "Weekdays (Mon–Fri)"),
+                            ("weekends", "Weekends (Sat–Sun)"),
+                            ("monthly", "Monthly"),
+                            ("yearly", "Yearly"),
+                        ]
+                        for (rv, rlbl) in recs {
+                            v.option { v => v.attr("value", rv.clone()); v.text(rlbl) }
+                        }
+                    }
+                }
+                v.div { v =>
+                    v.class("field-group")
+                    v.label { v => v.class("field-label"); v.attr("for", "cal-who"); v.text("Who (optional)") }
+                    v.input { v =>
+                        v.id("cal-who")
+                        v.name_attr("who")
+                        v.type_attr("text")
+                        v.attr("maxlength", "64")
+                        v.placeholder("Family / Max")
+                    }
+                }
+                v.button { v => v.type_attr("submit"); v.text("Add Event") }
+            }
+        }
+    }
+
+    // Bulk wall-calendar paste
+    v.section { v =>
+        v.class("card")
+        v.aria("labelledby", "cal-paste-heading")
+        v.h2 { v => v.id("cal-paste-heading"); v.class("card-title"); v.text("Bulk Paste Wall Calendar") }
+        v.details { v =>
+            v.class("disclosure-panel")
+            v.id("cal-paste-panel")
+            v.summary { v => v.class("disclosure-summary"); v.text("Paste text list from Gemini Mobile or notes") }
+            v.div { v =>
+                v.class("disclosure-body")
+                v.p { v =>
+                    v.class("meta-line")
+                    v.id("cal-paste-hint")
+                    v.text("Paste dated lines (e.g. 2026-05-03 09:00 Soccer (weekly) or messy wall-calendar OCR). Quick Parse runs locally in Blood; Parse with Lark uses the household LLM for messy text.")
+                }
+                v.form { v =>
+                    v.id("cal-paste-form")
+                    v.attr("method", "post")
+                    v.attr("action", "/remote/action")
+                    v.class("stack-form")
+                    v.aria("labelledby", "cal-paste-heading")
+                    hidden_fields(mut v, s.token.clone(), "calendar_bulk_paste", "calendar")
+                    v.div { v =>
+                        v.class("field-group")
+                        v.label { v => v.class("field-label"); v.attr("for", "cal-paste-text"); v.text("Calendar Text") }
+                        v.textarea { v =>
+                            v.id("cal-paste-text")
+                            v.name_attr("text")
+                            v.attr("rows", "6")
+                            v.required(true)
+                            v.aria("describedby", "cal-paste-hint")
+                            v.attr("data-error", "cal-paste-err")
+                            v.placeholder("2026-05-03 09:00 Soccer (weekly) - Max\n14 May 2:30pm Dentist\nEvery Tue 6pm Bins out")
+                            v.prop_str("value", s.paste_text.clone())
+                            v.on_input(.PasteText)
+                            v.text(s.paste_text.clone())
+                        }
+                        v.span { v => v.id("cal-paste-err"); v.class("error-msg"); v.text("Paste at least one line of calendar text.") }
+                    }
+                    v.div { v =>
+                        v.class("btn-row")
+                        v.button { v =>
+                            v.id("cal-btn-quick")
+                            v.type_attr("button")
+                            v.class("btn-ghost")
+                            v.on_click(.ParseQuick)
+                            v.text("Quick Parse")
+                        }
+                        v.button { v =>
+                            v.id("cal-btn-llm")
+                            v.type_attr("button")
+                            v.on_click(.ParseLlm)
+                            v.text("Parse with Lark")
+                        }
+                        v.button { v =>
+                            v.id("cal-btn-nojs")
+                            v.type_attr("submit")
+                            v.class("btn-ghost")
+                            v.text("Direct Import")
+                        }
+                    }
+                }
+                v.p { v => v.id("cal-parse-status"); v.class("meta-line"); v.role("status"); v.text(s.parse_status.clone()) }
+                v.div { v =>
+                    v.id("cal-preview-wrap")
+                    v.hidden(s.preview.is_empty())
+                    v.div { v =>
+                        v.attr("tabindex", "0")
+                        v.role("region")
+                        v.aria("labelledby", "cal-preview-caption")
+                        v.class("table-wrapper")
+                        v.table { v =>
+                            v.class("cal-preview-table")
+                            v.el("caption", { v => v.id("cal-preview-caption"); v.text("Parsed events preview — uncheck any row you want to skip") })
+                            v.thead { v =>
+                                v.tr { v =>
+                                    let cols: [str; 7] = ["Save", "Date", "Time", "Title", "Repeat", "Who", "Status"]
+                                    for c in cols {
+                                        v.th { v => v.attr("scope", "col"); v.text(c) }
+                                    }
+                                }
+                            }
+                            v.tbody { v =>
+                                v.id("cal-preview-body")
+                                for idx in 0..s.preview.len() {
+                                    let it = s.preview[idx]
+                                    let row_idx = idx.to_u32()
+                                    v.tr { v =>
+                                        v.td { v =>
+                                            v.input { v =>
+                                                v.type_attr("checkbox")
+                                                v.class("check-native")
+                                                v.aria_label("Import ${it.title}")
+                                                v.checked_prop(it.keep)
+                                                v.on_change(.PreviewKeep(row_idx))
+                                            }
+                                        }
+                                        v.td { v =>
+                                            v.input { v =>
+                                                v.type_attr("date")
+                                                v.prop_str("value", it.start_date.clone())
+                                                v.on_input(.PreviewDate(row_idx))
+                                            }
+                                        }
+                                        v.td { v =>
+                                            v.input { v =>
+                                                v.type_attr("time")
+                                                v.prop_str("value", it.start_time.clone())
+                                                v.on_input(.PreviewTime(row_idx))
+                                            }
+                                        }
+                                        v.td { v =>
+                                            v.input { v =>
+                                                v.type_attr("text")
+                                                v.prop_str("value", it.title.clone())
+                                                v.on_input(.PreviewTitle(row_idx))
+                                            }
+                                        }
+                                        v.td { v =>
+                                            v.select { v =>
+                                                v.on_change(.PreviewRecur(row_idx))
+                                                let opts: [(str, str); 7] = [
+                                                    ("", "None"),
+                                                    ("weekly", "Weekly"),
+                                                    ("daily", "Daily"),
+                                                    ("weekdays", "Weekdays"),
+                                                    ("weekends", "Weekends"),
+                                                    ("monthly", "Monthly"),
+                                                    ("yearly", "Yearly"),
+                                                ]
+                                                for (val, lbl) in opts {
+                                                    v.option { v =>
+                                                        v.attr("value", val.clone())
+                                                        v.prop_bool("selected", it.r#recur == val)
+                                                        v.text(lbl)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        v.td { v =>
+                                            v.input { v =>
+                                                v.type_attr("text")
+                                                v.prop_str("value", it.who.clone())
+                                                v.on_input(.PreviewWho(row_idx))
+                                            }
+                                        }
+                                        v.td { v =>
+                                            v.text(if it.duplicate { "Duplicate" } else { "New" })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    v.div { v =>
+                        v.class("btn-row")
+                        v.button { v =>
+                            v.id("cal-btn-save")
+                            v.type_attr("button")
+                            v.on_click(.ImportPreview)
+                            v.text("Save Selected Events")
+                        }
+                        v.button { v =>
+                            v.id("cal-btn-clear")
+                            v.type_attr("button")
+                            v.class("btn-ghost")
+                            v.on_click(.ClearPreview)
+                            v.text("Clear Preview")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_notes_tab(s: State, mut v: web.View<Msg>) {
+    let snap = s.snapshot
+    v.section { v =>
+        v.class("card")
+        v.h2 { v => v.class("card-title"); v.text("Add Shared Note or List") }
+        v.form { v =>
+            v.attr("method", "post")
+            v.attr("action", "/remote/action")
+            v.class("row-form")
+            hidden_fields(mut v, s.token.clone(), "memory_save", "notes")
+            v.div { v =>
+                v.class("field-group")
+                v.label { v => v.class("field-label"); v.attr("for", "note-key"); v.text("Key") }
+                v.input { v =>
+                    v.id("note-key")
+                    v.name_attr("key")
+                    v.type_attr("text")
+                    v.required(true)
+                    v.attr("maxlength", "128")
+                    v.placeholder("groceries")
+                }
+            }
+            v.div { v =>
+                v.class("field-group")
+                v.label { v => v.class("field-label"); v.attr("for", "note-val"); v.text("Value") }
+                v.input { v =>
+                    v.id("note-val")
+                    v.name_attr("value")
+                    v.type_attr("text")
+                    v.required(true)
+                    v.placeholder("milk, bread")
+                }
+            }
+            v.button { v => v.type_attr("submit"); v.text("Save Note") }
+        }
+    }
+    v.section { v =>
+        v.class("card")
+        v.h2 { v => v.class("card-title"); v.text("Shared Household Notes (${snap.memories.len()})") }
+        if snap.memories.is_empty() {
+            v.p { v => v.class("empty"); v.text("No shared notes saved yet.") }
+        } else {
+            v.ul { v =>
+                v.class("item-list")
+                v.role("list")
+                for m in snap.memories {
+                    v.li { v =>
+                        v.class("item-row")
+                        v.div { v =>
+                            v.class("item-main")
+                            v.div { v => v.class("item-title"); v.text(m.key.clone()) }
+                            v.p { v => v.class("item-detail"); v.text(memory_display(m.value)) }
+                        }
+                        v.form { v =>
+                            v.attr("method", "post")
+                            v.attr("action", "/remote/action")
+                            hidden_fields(mut v, s.token.clone(), "memory_delete", "notes")
+                            v.input { v => v.type_attr("hidden"); v.name_attr("scope"); v.attr("value", m.scope.clone()) }
+                            v.input { v => v.type_attr("hidden"); v.name_attr("key"); v.attr("value", m.key.clone()) }
+                            v.button { v =>
+                                v.type_attr("submit")
+                                v.class("btn-danger")
+                                v.aria_label("Delete ${m.key} note")
+                                v.text("Delete")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_history_tab(s: State, mut v: web.View<Msg>) {
+    let page = s.history
+    let ch_raw = s.history_channel.clone()
+    let oldest_first = s.history_sort == "oldest"
+    v.section { v =>
+        v.class("card")
+        v.div { v =>
+            v.class("card-head")
+            v.h2 { v => v.class("card-title"); v.text("Household Log") }
+            if !page.items.is_empty() {
+                v.a("#log-latest") { v =>
+                    v.id("log-jump-latest")
+                    v.class("btn-ghost")
+                    v.text("Jump to Latest")
+                }
+            }
+        }
+        v.form { v =>
+            v.attr("method", "get")
+            v.attr("action", "/remote")
+            v.class("row-form")
+            v.input { v => v.type_attr("hidden"); v.name_attr("tab"); v.attr("value", "history") }
+            v.div { v =>
+                v.class("field-group")
+                v.label { v => v.class("field-label"); v.attr("for", "hist-q"); v.text("Search") }
+                v.input { v =>
+                    v.id("hist-q")
+                    v.name_attr("q")
+                    v.type_attr("search")
+                    v.attr("value", s.history_q.clone())
+                    v.placeholder("Search transcript")
+                }
+            }
+            v.div { v =>
+                v.class("field-group")
+                v.label { v => v.class("field-label"); v.attr("for", "hist-ch"); v.text("Channel") }
+                v.select { v =>
+                    v.id("hist-ch")
+                    v.name_attr("channel")
+                    let chs: [(str, str); 3] = [("all", "All"), ("in_person", "Voice & Intercom"), ("deltachat", "Delta Chat")]
+                    for (val, lbl) in chs {
+                        let sel = val == ch_raw || (val == "all" && ch_raw != "in_person" && ch_raw != "deltachat")
+                        v.option { v =>
+                            v.attr("value", val.clone())
+                            v.prop_bool("selected", sel)
+                            v.text(lbl)
+                        }
+                    }
+                }
+            }
+            v.div { v =>
+                v.class("field-group")
+                v.label { v => v.class("field-label"); v.attr("for", "hist-sort"); v.text("Order") }
+                v.select { v =>
+                    v.id("hist-sort")
+                    v.name_attr("sort")
+                    let sorts: [(str, str); 2] = [("latest", "Newest first"), ("oldest", "Oldest first")]
+                    for (sval, slbl) in sorts {
+                        let sel = (sval == "oldest" && oldest_first) || (sval == "latest" && !oldest_first)
+                        v.option { v =>
+                            v.attr("value", sval.clone())
+                            v.prop_bool("selected", sel)
+                            v.text(slbl)
+                        }
+                    }
+                }
+            }
+            v.button { v => v.type_attr("submit"); v.text("Filter") }
+        }
+        if page.items.is_empty() {
+            v.p { v => v.class("empty"); v.text("No matching messages yet.") }
+        } else {
+            v.ul { v =>
+                v.class("item-list")
+                v.role("list")
+                let count = page.items.len()
+                for idx in 0..count {
+                    let src_idx = if oldest_first { idx } else { count - 1u64 - idx }
+                    let item = page.items[src_idx]
+                    let is_latest = src_idx == count - 1u64
+                    v.li { v =>
+                        if is_latest { v.id("log-latest") }
+                        v.class("item-row")
+                        v.div { v =>
+                            v.class("item-main")
+                            v.div { v =>
+                                v.class("item-title")
+                                let st_label = if item.channel == "remote" && item.station_id == "household" {
+                                    "This Device"
+                                } else {
+                                    item.station_id.clone()
+                                }
+                                v.text("${item.speaker} (${st_label})")
+                            }
+                            v.p { v => v.class("item-detail"); v.text(item.text.clone()) }
+                        }
+                        let badge_txt = if item.channel == "remote" { "virtual" } else { item.channel.clone() }
+                        v.span { v => v.class("badge"); v.text(badge_txt) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_settings_tab(s: State, mut v: web.View<Msg>) {
+    // Weather
+    v.section { v =>
+        v.class("card")
+        v.h2 { v => v.class("card-title"); v.text("Weather") }
+        v.form { v =>
+            v.attr("method", "post")
+            v.attr("action", "/remote/action")
+            v.class("row-form")
+            hidden_fields(mut v, s.token.clone(), "household_save", "settings")
+            v.div { v =>
+                v.class("field-group")
+                v.label { v => v.class("field-label"); v.attr("for", "hh-loc"); v.text("Weather Location") }
+                v.input { v =>
+                    v.id("hh-loc")
+                    v.name_attr("weather_location")
+                    v.type_attr("text")
+                    v.required(true)
+                    v.attr("maxlength", "120")
+                    v.attr("value", s.snapshot.household.weather_location.clone())
+                    v.placeholder("Perth")
+                }
+            }
+            v.button { v => v.type_attr("submit"); v.text("Update") }
+        }
+    }
+
+    // Delta Chat pairing
+    v.section { v =>
+        v.class("card")
+        v.h2 { v => v.class("card-title"); v.text("Delta Chat Household Bot") }
+        if !s.pair.address.is_empty() {
+            v.p { v => v.class("meta-line"); v.text("Address: ${s.pair.address}") }
+        }
+        if !s.pair.qr.is_empty() {
+            v.p { v => v.class("meta-line"); v.text("Paste or open this SecureJoin invite link in Delta Chat to pair:") }
+            v.div { v =>
+                v.class("qr-box")
+                v.code { v => v.text(s.pair.qr.clone()) }
+            }
+        } else {
+            v.p { v => v.class("meta-line"); v.text("Delta Chat bot is initializing or disabled.") }
+        }
+    }
+
+    // Provider auth
+    if s.auth is .Some(ah) {
+        if !ah.providers.is_empty() {
+            v.section { v =>
+                v.class("card")
+                v.h2 { v => v.class("card-title"); v.text("Provider Auth") }
+                let parts: Vec<str> = []
+                for p in ah.providers {
+                    let ttl_s = match p.ttl_minutes {
+                        .Some(m) if m >= 1440i64 => " (${m / 1440i64}d)".clone(),
+                        .Some(m) if m >= 60i64 => " (${m / 60i64}h)".clone(),
+                        .Some(m) if m > 0i64 => " (${m}m)".clone(),
+                        .Some(_) => " (expired)",
+                        .None => "",
+                    }
+                    parts.push("${p.provider}: ${p.state}${ttl_s}")
+                }
+                v.p { v =>
+                    v.class("meta-line")
+                    v.text(std.text.join(parts, " · "))
+                    if !ah.ok {
+                        v.text(" — run `lark auth login` on host to refresh.")
+                    }
+                }
+            }
+        }
+    }
+
+    // Latency waterfall
+    let met = s.metrics
+    v.section { v =>
+        v.class("card")
+        v.h2 { v => v.class("card-title"); v.text("Voice Latency Waterfall") }
+        let fp_pct: u64 = if met.turns_total > 0u64 { (met.fast_path_total * 100u64) / met.turns_total } else { 0u64 }
+        v.p { v =>
+            v.class("meta-line")
+            v.text("Turns: ${met.turns_total} · Fast-path: ${met.fast_path_total} (${fp_pct}%) · Preemptive hits: ${met.preemptive_hits_total} · Intercoms: ${met.intercom_sent_total}")
+        }
+        v.ul { v =>
+            v.class("item-list")
+            let stages: [(str, HistSummaryView); 6] = [
+                ("STT (Parakeet)", met.stt_ms),
+                ("Endpoint Wait", met.endpoint_wait_ms),
+                ("LLM First Token", met.llm_ttft_ms),
+                ("LLM Total", met.llm_turn_ms),
+                ("TTS First Audio (Phonon)", met.tts_ttfb_ms),
+                ("End-to-End Turn", met.turn_e2e_ms),
+            ]
+            for (label, hist) in stages {
+                v.li { v =>
+                    v.class("item-row")
+                    v.div { v =>
+                        v.class("item-main")
+                        v.div { v => v.class("item-title"); v.text(label) }
+                        v.p { v =>
+                            v.class("item-detail")
+                            if hist.count == 0u64 {
+                                v.text("No samples yet")
+                            } else {
+                                v.text("p50 ${hist.p50_ms} ms · p95 ${hist.p95_ms} ms · avg ${hist.avg_ms} ms (n=${hist.count})")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Revoke
+    v.section { v =>
+        v.class("card")
+        v.h2 { v => v.class("card-title"); v.text("Remote Access") }
+        v.p { v => v.class("meta-line"); v.text("Revoking turns off this remote link immediately. Request a fresh link anytime with /remote in Delta Chat.") }
+        v.form { v =>
+            v.attr("method", "post")
+            v.attr("action", "/remote/action")
+            hidden_fields(mut v, s.token.clone(), "revoke", "settings")
+            v.button { v => v.type_attr("submit"); v.class("btn-danger"); v.text("Revoke Remote Link") }
+        }
+    }
+}
+
+priv fn draw_footer(s: State, mut v: web.View<Msg>) {
+    let online = online_count(s.snapshot)
+    let total = s.snapshot.stations.len()
+    v.footer { v =>
+        v.id("footer-status")
+        v.class("site-footer")
+        v.span { v => v.text("${online}/${total} stations online") }
+        v.span { v => v.text("Signed in as ${s.member_name}") }
+    }
+}

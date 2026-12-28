@@ -1,0 +1,284 @@
+/// Virtual VoCat framebuffer engine inside the browser WASM island: renders `lark_ui`
+/// dirty rects into `BWC2` Canvas 2D command buffers and routes pointer hits.
+namespace lark_wasm
+
+pub const REQ_RAF: u32 = 1u32
+pub const REQ_CLOCK: u32 = 2u32
+
+pub const VOCAT_TICK_DIRTY: u32 = 1u32
+pub const VOCAT_TICK_NEEDS_ANIM: u32 = 2u32
+pub const VOCAT_TICK_VU_MIC: u32 = 4u32
+pub const VOCAT_TICK_VU_SPEAKER: u32 = 8u32
+
+pub const CLOCK_POLL_MS: u32 = 15_000u32
+pub const TIMER_POLL_MS: u32 = 250u32
+
+pub struct VocatState {
+    pub ui: lark_ui.UiState = lark_ui.UiState {}
+    pub fb: Vec<u16> = []
+    pub hits: Vec<lark_ui.HitBox> = []
+    pub vu_bars: [u8; 12] = [0u8; 12]
+    pub elapsed_ms: u64 = 0u64
+    pub last_pressed: i32 = -1i32
+    pub last_minute: i64 = -1i64
+    pub last_timer_sec: i64 = -1i64
+    pub needs_full: bool = true
+    pub vu_dirty: bool = false
+    pub pressed_idx: i32 = -1i32
+}
+
+pub fn vocat_ensure(mut v: VocatState) {
+    let cap = lark_ui.SCREEN_PIXELS
+    if v.fb.len() < cap {
+        let bg = lark_ui.col_bg()
+        let extra = cap - v.fb.len()
+        for _ in 0..extra {
+            v.fb.push(bg)
+        }
+    }
+}
+
+/// Converts a dirty RGB565 rect from the SPI-order framebuffer into a packed RGBA8888 blob.
+priv fn blit_dirty_rgba(fb: [u16], dirty: lark_ui.DirtyRect) -> Vec<u8> {
+    let sw = lark_ui.SCREEN_W.to_u64()
+    let sh = lark_ui.SCREEN_H.to_u64()
+    let x0 = if dirty.x0.to_u64() > sw { sw } else { dirty.x0.to_u64() }
+    let y0 = if dirty.y0.to_u64() > sh { sh } else { dirty.y0.to_u64() }
+    let x1 = if dirty.x1.to_u64() > sw { sw } else { dirty.x1.to_u64() }
+    let y1 = if dirty.y1.to_u64() > sh { sh } else { dirty.y1.to_u64() }
+    if x0 >= x1 || y0 >= y1 {
+        return []
+    }
+    let w = x1 - x0
+    let h = y1 - y0
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    for y in y0..y1 {
+        let row_off = y * sw
+        for x in x0..x1 {
+            let idx = row_off + x
+            let word = fb[idx]
+            let hi = word & 0x00ffu16
+            let lo = word >> 8u16
+            let r5 = (hi >> 3u16) & 0x1fu16
+            let g6 = ((hi & 0x07u16) << 3u16) | ((lo >> 5u16) & 0x07u16)
+            let b5 = lo & 0x1fu16
+            out.push(((r5 << 3u16) | (r5 >> 2u16)).to_u8())
+            out.push(((g6 << 2u16) | (g6 >> 4u16)).to_u8())
+            out.push(((b5 << 3u16) | (b5 >> 2u16)).to_u8())
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+priv fn vocat_emit_rect(
+    dirty: lark_ui.DirtyRect,
+    fb: [u16],
+    mut cmds: web.Cmds<Msg>,
+) {
+    let x0 = dirty.x0.to_u64()
+    let y0 = dirty.y0.to_u64()
+    let x1 = if dirty.x1.to_u64() > lark_ui.SCREEN_W.to_u64() { lark_ui.SCREEN_W.to_u64() } else { dirty.x1.to_u64() }
+    let y1 = if dirty.y1.to_u64() > lark_ui.SCREEN_H.to_u64() { lark_ui.SCREEN_H.to_u64() } else { dirty.y1.to_u64() }
+    if x0 >= x1 || y0 >= y1 { return }
+    let w = x1 - x0
+    let h = y1 - y0
+    let rgba = blit_dirty_rgba(fb, dirty)
+    if rgba.is_empty() { return }
+    let c = web.Canvas2d.new()
+    c.put_rgba(x0.to_u32(), y0.to_u32(), w.to_u32(), h.to_u32(), rgba.view_of())
+    cmds.canvas2d_owned("#vocat-canvas", web.Canvas2d.to_vec(c))
+}
+
+pub fn vocat_apply_state_b64(mut v: VocatState, b64_raw: str) {
+    let b64 = b64_raw.trim()
+    if b64.is_empty() { return }
+    let raw = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => return,
+    }
+    let .Some(next_ui) = lark_ui.decode_ui_state(raw.view_of()) else { return }
+    v.ui = move next_ui
+    v.elapsed_ms = 0u64
+    v.needs_full = true
+    v.last_minute = -1i64
+    v.last_timer_sec = -1i64
+}
+
+/// Locally overrides home status (1=recording, 2=thinking, 3=speaking, 0=idle) for tactile feedback.
+pub fn vocat_set_local_status(mut v: VocatState, status_code: u8, caption: str) {
+    v.ui.screen = "home"
+    if status_code == 1u8 {
+        v.ui.status = "recording"
+        v.ui.status_label = "LISTENING"
+        v.ui.vu_mode = 1u8
+        v.ui.subtle_listen = false
+    } else if status_code == 2u8 {
+        v.ui.status = "thinking"
+        v.ui.status_label = "THINKING"
+        v.ui.vu_mode = 0u8
+    } else if status_code == 3u8 {
+        v.ui.status = "speaking"
+        v.ui.status_label = "SPEAKING"
+        v.ui.vu_mode = 2u8
+    } else {
+        v.ui.status = "idle"
+        v.ui.status_label = ""
+        v.ui.vu_mode = 0u8
+    }
+    if !caption.is_empty() {
+        v.ui.caption = caption.clone()
+    } else if status_code == 0u8 {
+        v.ui.caption = ""
+    }
+    v.ui.ticker_elapsed_ms = 0u64
+    v.elapsed_ms = 0u64
+    v.needs_full = true
+}
+
+pub fn vocat_set_vu_text(mut v: VocatState, raw: str) {
+    let parts = raw.split(",")
+    for i in 0u64..12u64 {
+        let val: u8 = if i < parts.len() {
+            let n = std.num.parse_i64(parts[i].trim()) ?? 0i64
+            if n < 0i64 { 0u8 } else if n > 255i64 { 255u8 } else { n.to_u8() }
+        } else {
+            0u8
+        }
+        if v.vu_bars[i] != val {
+            v.vu_bars[i] = val
+            v.vu_dirty = true
+        }
+    }
+}
+
+pub fn vocat_hit_index(v: VocatState, x: i32, y: i32) -> i32 {
+    if x < 0i32 || y < 0i32 { return -1i32 }
+    let xu = x.to_u32()
+    let yu = y.to_u32()
+    let idx = v.hits.len()
+    while idx > 0u64 {
+        let k = idx - 1u64
+        let h = v.hits[k]
+        let hx = h.x.to_u32()
+        let hy = h.y.to_u32()
+        if xu >= hx && xu < hx + h.w.to_u32() && yu >= hy && yu < hy + h.h.to_u32() {
+            return k.to_i32()
+        }
+        idx -= 1u64
+    }
+    -1i32
+}
+
+pub fn vocat_hit_at(v: VocatState, x: i32, y: i32) -> Option<(str, str)> {
+    let idx = vocat_hit_index(v, x, y)
+    if idx < 0i32 { return .None }
+    let k = idx.to_u64()
+    if k >= v.hits.len() { return .None }
+    let h = v.hits[k]
+    .Some((h.action.clone(), h.arg.clone()))
+}
+
+priv fn eff_now_ms(v: VocatState) -> i64 {
+    if v.ui.unix_ms > 0i64 {
+        v.ui.unix_ms + v.elapsed_ms.to_i64()
+    } else {
+        0i64
+    }
+}
+
+priv fn cur_timer_sec(v: VocatState, eff_unix_ms: i64) -> i64 {
+    if v.ui.timer_end_ms > 0i64 && eff_unix_ms > 0i64 {
+        let rem = v.ui.timer_end_ms - eff_unix_ms
+        if rem > 0i64 { (rem + 999i64) / 1000i64 } else { 0i64 }
+    } else {
+        -1i64
+    }
+}
+
+priv fn cur_minute(v: VocatState, eff_unix_ms: i64) -> i64 {
+    if eff_unix_ms > 0i64 { (eff_unix_ms + v.ui.tz_offset_secs * 1000i64) / 60_000i64 } else { -1i64 }
+}
+
+/// Re-renders the current VoCat state and emits any dirty pixels to the Canvas 2D host adapter.
+/// Returns the tick flags (`VOCAT_TICK_*`).
+pub fn vocat_tick_cmd(mut s: State, mut cmds: web.Cmds<Msg>, force_full: bool, dt_ms: f64) -> u32 {
+    vocat_ensure(mut s.vocat)
+    if dt_ms > 0.0 && !force_full {
+        let add = if dt_ms > 1000.0 { 1000u64 } else { dt_ms.to_u64() }
+        s.vocat.elapsed_ms += add
+    }
+    let eff_unix_ms = eff_now_ms(s.vocat)
+    let minute = cur_minute(s.vocat, eff_unix_ms)
+    let timer_sec = cur_timer_sec(s.vocat, eff_unix_ms)
+    let pressed = s.vocat.pressed_idx
+
+    let do_full = s.vocat.needs_full
+        || force_full
+        || pressed != s.vocat.last_pressed
+        || (s.vocat.ui.screen == "home" && minute != s.vocat.last_minute)
+        || (timer_sec != s.vocat.last_timer_sec && (s.vocat.ui.screen == "home" || s.vocat.ui.screen == "timer_alert"))
+
+    let is_anim_home = s.vocat.ui.screen == "home"
+        && (s.vocat.ui.status == "speaking" || s.vocat.ui.status == "recording" || s.vocat.ui.status == "thinking")
+
+    if !do_full && !is_anim_home && !s.vocat.vu_dirty {
+        if timer_sec > 0i64 { return VOCAT_TICK_NEEDS_ANIM }
+        return 0u32
+    }
+
+    let res = lark_ui.render_ui(
+        s.vocat.ui.clone(),
+        lark_ui.RenderOptions {
+            elapsed_ms: s.vocat.elapsed_ms,
+            linked: true,
+            pressed_idx: pressed,
+            full_redraw: do_full,
+        },
+        s.vocat.vu_bars,
+        mut s.vocat.fb,
+    )
+    if do_full {
+        s.vocat.hits = move res.hits
+        s.vocat.needs_full = false
+        s.vocat.last_pressed = pressed
+        s.vocat.last_minute = minute
+        s.vocat.last_timer_sec = timer_sec
+    }
+    s.vocat.vu_dirty = false
+
+    let dirty = res.dirty
+    let has_dirty = dirty.x0 < dirty.x1 && dirty.y0 < dirty.y1
+    if has_dirty {
+        vocat_emit_rect(dirty, s.vocat.fb.view_of(), mut cmds)
+    }
+    let flags: u32 = 0u32
+    if has_dirty { flags = flags | VOCAT_TICK_DIRTY }
+    if res.needs_anim || timer_sec > 0i64 { flags = flags | VOCAT_TICK_NEEDS_ANIM }
+    if res.vu_mode == 1u8 { flags = flags | VOCAT_TICK_VU_MIC }
+    if res.vu_mode == 2u8 { flags = flags | VOCAT_TICK_VU_SPEAKER }
+    flags
+}
+
+/// Schedules the next VoCat frame: rAF while animating, a timer while a countdown is active,
+/// or an occasional clock poll so the idle face stays current.
+pub fn vocat_schedule(mut s: State, mut cmds: web.Cmds<Msg>, flags: u32) {
+    let eff_unix_ms = eff_now_ms(s.vocat)
+    let timer_active = cur_timer_sec(s.vocat, eff_unix_ms) > 0i64
+    let anim = (flags & VOCAT_TICK_NEEDS_ANIM) != 0u32
+    if anim {
+        if !s.raf_pending {
+            s.raf_pending = true
+            cmds.raf(REQ_RAF)
+        }
+        return
+    }
+    if timer_active {
+        cmds.timeout(REQ_CLOCK, TIMER_POLL_MS)
+        s.timeout_ms_pending = TIMER_POLL_MS.to_u64()
+        return
+    }
+    cmds.timeout(REQ_CLOCK, CLOCK_POLL_MS)
+    s.timeout_ms_pending = CLOCK_POLL_MS.to_u64()
+}

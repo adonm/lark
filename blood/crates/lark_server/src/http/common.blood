@@ -83,7 +83,6 @@ pub enum HttpResponse {
     Sse {
         scope_id: str,
         raw_token: str,
-        tab: str = "status",
     },
 }
 
@@ -190,11 +189,10 @@ pub fn HttpResponse.from_error(err: HttpError) -> HttpResponse {
 }
 
 /// Creates a live SSE stream response for `/remote/events`.
-pub fn HttpResponse.sse(scope_id: str, raw_token: str, tab: str = "status") -> HttpResponse {
+pub fn HttpResponse.sse(scope_id: str, raw_token: str) -> HttpResponse {
     HttpResponse.Sse {
         scope_id: scope_id.clone(),
         raw_token: raw_token.clone(),
-        tab: tab.clone(),
     }
 }
 

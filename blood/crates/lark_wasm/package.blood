@@ -1,21 +1,13 @@
 Package {
     name: "lark_wasm"
     version: "0.1.0"
+    entry: "lark_wasm.root"
     caps: []
     deps: [
         Dep { name: "lark_ui", source: .Path { path: "../lark_ui" }, caps: [] }
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "c5a040364734a80a847bca44cd63f6c66fcfdd15", path: "pkg/web" }, caps: [] }
     ]
     ffi: Ffi {
-        symbols: [
-            "vocat_open",
-            "vocat_volume",
-            "vocat_close",
-            "vocat_apply_state",
-            "vocat_set_local_status",
-            "vocat_set_vu_bars",
-            "vocat_tick",
-            "vocat_hit_index",
-            "vocat_hit_test",
-        ]
+        symbols: ["bw_*", "blood_*"]
     }
 }

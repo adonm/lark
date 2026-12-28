@@ -1,776 +1,203 @@
-/// Pure-Blood server-rendered `/remote` HTML views built on `pkg/html` `html.Buffer` / `html.Html`.
+/// Pure-Blood blood-web SSR pages for `/remote`: `web.View` / `web.Document` page shell,
+/// one resumable WASM island (`lark_wasm`), and the JSON init state embedded in the island.
 namespace lark_http
 
-// ---- Safe HTML helpers (pkg/html Buffer) ------------------------------------
-
-priv fn append_hidden_csrf(mut h: html.Buffer, csrf_token: str, action: str, tab: str) {
-    h.void_element("input", [("type", "hidden"), ("name", "csrf_token"), ("value", csrf_token.clone())])
-    h.void_element("input", [("type", "hidden"), ("name", "action"), ("value", action.clone())])
-    h.void_element("input", [("type", "hidden"), ("name", "tab"), ("value", tab.clone())])
-}
-
-priv fn format_memory_value_display(raw_json: str) -> str {
-    match (try std.json.Value.parse(raw_json)) {
-        .Ok(v) => {
-            if v.as_str() is .Some(s) { return s }
-            if v.is_array() {
-                let parts: Vec<str> = []
-                for i in 0u64..v.len() {
-                    if v.at_view(i) is .Some(elem) {
-                        parts.push(elem.as_str() ?? elem.encode())
-                    }
-                }
-                return std.text.join(parts, ", ")
-            }
-            raw_json.clone()
-        }
-        .Err(_) => raw_json.clone(),
-    }
-}
-
-priv fn parse_memory_form_value(raw: str) -> str {
-    let trimmed = raw.trim()
-    if trimmed.starts_with("[") || trimmed.starts_with("{") {
-        if (try std.json.Value.parse(trimmed)).is_ok() {
-            return trimmed
-        }
-    }
-    let w = std.json.Writer.new()
-    w.str(trimmed)
-    w.finish()
-}
-
-priv fn render_stations_tab(
-    mut h: html.Buffer,
-    snap: lark_core.RemoteSnapshot,
-    csrf_token: str,
-) {
-    // 1. Intercom broadcast / room announcement
-    h.open("section", [("class", "card")])
-    h.open("h2", [("class", "card-title")])
-    h.text("Intercom")
-    h.close("h2")
-    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "row-form")])
-    append_hidden_csrf(mut h, csrf_token, "intercom", "status")
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "ic-to")])
-    h.text("Target")
-    h.close("label")
-    h.open("select", [("id", "ic-to"), ("name", "to")])
-    h.open("option", [("value", "all")])
-    h.text("All Rooms")
-    h.close("option")
-    for s in snap.stations {
-        h.open("option", [("value", s.id.clone())])
-        h.text(s.name)
-        h.close("option")
-    }
-    h.close("select")
-    h.close("div")
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "ic-text")])
-    h.text("Message")
-    h.close("label")
-    h.void_element("input", [("id", "ic-text"), ("name", "text"), ("type", "text"), ("required", ""), ("maxlength", "500"), ("placeholder", "Dinner is ready")])
-    h.close("div")
-    h.open("button", [("type", "submit")])
-    h.text("Send")
-    h.close("button")
-    h.close("form")
-    h.close("section")
-
-    // 2. Room Stations grid
-    h.open("section", [("class", "stations-grid")])
-    h.open("h2", [("class", "card-title")])
-    h.text("Room Stations (${snap.stations.len()})")
-    h.close("h2")
-    if snap.stations.is_empty() {
-        h.open("p", [("class", "empty")])
-        h.text("No stations registered yet. Power on a VoCat board to auto-register.")
-        h.close("p")
-    } else {
-        h.open("div", [("class", "stations-inner")])
-        for s in snap.stations {
-            let sid = s.id.clone()
-            h.open("article", [("class", "card")])
-            h.open("div", [("class", "card-head")])
-            h.open("h3", [("class", "card-title")])
-            h.text(s.name)
-            h.close("h3")
-            let st_badge = if s.online { "online" } else { "offline" }
-            let st_label = if s.online { std.text.upper(s.live_state) } else { "OFFLINE" }
-            h.open("span", [("class", "badge"), ("data-state", st_badge)])
-            h.text(st_label)
-            h.close("span")
-            h.close("div")
-
-            h.open("p", [("class", "meta-line")])
-            h.text(sid)
-            if s.battery_pct is .Some(b) && b >= 0i8 {
-                let pct = if b > 100i8 { 100i64 } else { b.to_i64() }
-                let is_chg = s.charging ?? false
-                let fill_w = (pct * 12i64 + 50i64) / 100i64
-                let fw = if pct > 0i64 && fill_w < 1i64 { 1i64 } else if fill_w > 12i64 { 12i64 } else { fill_w }
-                let bstate = if is_chg { "charging" } else if pct <= 15i64 { "low" } else { "normal" }
-                h.text(" · ")
-                h.open("span", [("class", "bat-pill"), ("data-state", bstate)])
-                let fill_rect = if fw > 0i64 {
-                    "<rect x=\"2.75\" y=\"2.75\" width=\"${fw}\" height=\"5.5\" rx=\"0.75\" fill=\"currentColor\"/>"
-                } else {
-                    ""
-                }
-                let bolt_path = if is_chg {
-                    "<path d=\"M9.8 1.5 L6.8 6 H9.1 L8.2 9.5 L11.4 5 H9.1 Z\" fill=\"var(--surface)\" stroke=\"currentColor\" stroke-width=\"0.4\"/>"
-                } else {
-                    ""
-                }
-                h.raw_trusted("<svg class=\"bat-icon\" viewBox=\"0 0 20 11\" width=\"18\" height=\"10\" aria-hidden=\"true\"><rect x=\"0.75\" y=\"0.75\" width=\"16\" height=\"9.5\" rx=\"1.75\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"/><rect x=\"17.5\" y=\"3.25\" width=\"2\" height=\"4.5\" rx=\"0.75\" fill=\"currentColor\"/>${fill_rect}${bolt_path}</svg>")
-                h.text("${pct}%")
-                h.close("span")
-            }
-            h.close("p")
-
-            if s.terminal_id is .Some(tid) {
-                let cur_vol = s.volume ?? 100i64
-                let vol_id = "vol-${sid}"
-                let out_id = "vol-out-${sid}"
-                h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "range-row")])
-                append_hidden_csrf(mut h, csrf_token, "volume", "status")
-                h.void_element("input", [("type", "hidden"), ("name", "terminal"), ("value", tid.clone())])
-                h.open("label", [("class", "field-label"), ("for", vol_id.clone())])
-                h.text("Vol")
-                h.close("label")
-                h.void_element("input", [
-                    ("id", vol_id),
-                    ("name", "volume"),
-                    ("type", "range"),
-                    ("min", "0"),
-                    ("max", "100"),
-                    ("value", "${cur_vol}"),
-                    ("data-readout", out_id.clone()),
-                ])
-                h.open("span", [("id", out_id), ("class", "range-readout")])
-                h.text("${cur_vol}%")
-                h.close("span")
-                h.open("button", [("type", "submit"), ("class", "btn-ghost"), ("aria-label", "Set volume for ${s.name}")])
-                h.text("Set")
-                h.close("button")
-                h.close("form")
-            }
-
-            // Room rename tucked behind a compact disclosure
-            let name_id = "st-name-${sid}"
-            h.open("details", [("class", "disclosure-panel disclosure-compact")])
-            h.open("summary", [("class", "disclosure-summary")])
-            h.text("Rename")
-            h.close("summary")
-            h.open("div", [("class", "disclosure-body")])
-            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "row-form")])
-            append_hidden_csrf(mut h, csrf_token, "station_save", "status")
-            h.void_element("input", [("type", "hidden"), ("name", "station_id"), ("value", sid.clone())])
-            h.open("div", [("class", "field-group")])
-            h.open("label", [("class", "field-label"), ("for", name_id.clone())])
-            h.text("Room Name")
-            h.close("label")
-            h.void_element("input", [("id", name_id), ("name", "name"), ("type", "text"), ("required", ""), ("maxlength", "80"), ("value", s.name.clone())])
-            h.close("div")
-            h.open("button", [("type", "submit"), ("class", "btn-ghost"), ("aria-label", "Rename ${s.name}")])
-            h.text("Save")
-            h.close("button")
-            h.close("form")
-            h.close("div")
-            h.close("details")
-            h.close("article")
-        }
-        h.close("div")
-    }
-    h.close("section")
-
-    // 3. Household Timers
-    h.open("section", [("class", "card")])
-    h.open("h2", [("class", "card-title")])
-    h.text("Timers (${snap.timers.len()})")
-    h.close("h2")
-    if snap.timers.is_empty() {
-        h.open("p", [("class", "empty")])
-        h.text("No active timers.")
-        h.close("p")
-    } else {
-        h.open("ul", [("class", "item-list"), ("role", "list")])
-        for tm in snap.timers {
-            let mins = tm.remaining_s / 60i64
-            let secs = tm.remaining_s % 60i64
-            let rem_s = if mins > 0i64 { "${mins}m ${secs}s" } else { "${secs}s" }
-            h.open("li", [("class", "item-row")])
-            h.open("div", [("class", "item-main")])
-            h.open("div", [("class", "item-title")])
-            h.text(tm.label)
-            h.close("div")
-            h.open("p", [("class", "item-detail")])
-            h.text("${rem_s} remaining · ${tm.fire_at_local}")
-            h.close("p")
-            h.close("div")
-            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none")])
-            append_hidden_csrf(mut h, csrf_token, "timer_cancel", "status")
-            h.void_element("input", [("type", "hidden"), ("name", "timer_id"), ("value", tm.id.clone())])
-            h.open("button", [("type", "submit"), ("class", "btn-danger"), ("aria-label", "Cancel ${tm.label} timer")])
-            h.text("Cancel")
-            h.close("button")
-            h.close("form")
-            h.close("li")
-        }
-        h.close("ul")
-    }
-    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "row-form")])
-    append_hidden_csrf(mut h, csrf_token, "timer_add", "status")
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "tm-label")])
-    h.text("Label")
-    h.close("label")
-    h.void_element("input", [("id", "tm-label"), ("name", "label"), ("type", "text"), ("maxlength", "60"), ("placeholder", "Pasta")])
-    h.close("div")
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "tm-mins")])
-    h.text("Minutes")
-    h.close("label")
-    h.void_element("input", [("id", "tm-mins"), ("name", "minutes"), ("type", "number"), ("min", "1"), ("max", "1440"), ("step", "1"), ("required", ""), ("value", "10")])
-    h.close("div")
-    h.open("button", [("type", "submit")])
-    h.text("Start Timer")
-    h.close("button")
-    h.close("form")
-    h.close("section")
-}
-
-priv fn render_calendar_tab(
-    mut h: html.Buffer,
+/// Validates the remote cookie request and renders the full `/remote` document.
+pub fn render_remote_page(
     router: lark_core.Router,
-    csrf_token: str,
-) needs { std.sys.Fs, std.sys.Clock } {
-    let (today, upcoming) = (try router.upcoming_calendar_occurrences(30i64)).ok() ?? (router.today_ymd(), [])
-    let tomorrow = match lark_db.parse_ymd(today) {
+    scope: lark_core.RemoteTokenScope,
+    req: HttpRequest,
+    raw_token: str,
+    data_dir: str = "",
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let active_tab = normalize_remote_tab(req.query_param("tab") ?? "status")
+    let page_title = if active_tab == "calendar" {
+        "Calendar | Lark Household"
+    } else if active_tab == "notes" {
+        "Notes | Lark Household"
+    } else if active_tab == "history" {
+        "Log | Lark Household"
+    } else if active_tab == "settings" {
+        "System | Lark Household"
+    } else {
+        "Stations | Lark Household"
+    }
+
+    let init_state = build_remote_init_state(router, scope, req, raw_token, data_dir)
+    let wasm_url = remote_asset_url(data_dir, "vocat.wasm")
+
+    let v = web.View.new<web.NoMsg>()
+    v.island_of<web.NoMsg, lark_wasm.State, lark_wasm.Msg>(
+        web.IslandSpec {
+            name: "lark-remote",
+            src: wasm_url,
+            trigger: .Load,
+            state: init_state,
+        },
+        lark_wasm.init_state,
+        lark_wasm.draw,
+    )
+
+    let h = web.Head.new(page_title)
+    h.description = "Lark household voice & screen instrument remote control."
+    h.color_scheme = "light dark"
+    h.theme_color = "#0E0F12"
+    h.strict_csp = true
+    h.view_transitions = false
+    h.manifest("${REMOTE_PATH}/pwa/manifest.webmanifest")
+    h.favicon_svg("${REMOTE_PATH}/pwa/icon.svg")
+    h.stylesheet(remote_asset_url(data_dir, "page.css"))
+    h.module_script(remote_asset_url(data_dir, "blood-canvas2d.js"))
+
+    let doc = web.Document.from_view(move h, v)
+    doc.runtime_src = remote_asset_url(data_dir, "blood-dom.js")
+    web.Document.render(doc)
+}
+
+/// Renders the confirmation page after revoking a remote link (Tier 0, zero JS/WASM).
+pub fn render_revoked_page() -> str {
+    let v = web.View.new<web.NoMsg>()
+    v.main_el { v =>
+        v.class("shell")
+        v.section { v =>
+            v.class("card")
+            v.h1 { v => v.class("card-title"); v.text("Remote Controls Off") }
+            v.p { v =>
+                v.class("meta-line")
+                v.text("This remote link has been revoked. Send /remote in Delta Chat to issue a new link.")
+            }
+        }
+    }
+    let h = web.Head.new("Remote Revoked | Lark Household")
+    h.color_scheme = "light dark"
+    h.strict_csp = true
+    h.view_transitions = false
+    h.stylesheet("${REMOTE_PATH}/page.css")
+    web.Document.render(web.Document.from_view(move h, v))
+}
+
+priv fn next_day_ymd(today: str) -> str {
+    match lark_db.parse_ymd(today) {
         .Some((y, m, d)) => {
             let (ty, tm, td) = lark_db.days_to_ymd(lark_db.ymd_to_days(y, m, d) + 1i64)
             lark_db.format_ymd(ty, tm, td)
         }
         .None => "",
     }
-
-    // 1. Upcoming Schedule (Next 30 Days)
-    h.open("section", [("class", "card")])
-    h.open("div", [("class", "card-head")])
-    h.open("h2", [("class", "card-title")])
-    h.text("Upcoming Schedule (${upcoming.len()})")
-    h.close("h2")
-    h.open("span", [("class", "meta-line")])
-    h.text("Today: ${today}")
-    h.close("span")
-    h.close("div")
-
-    if upcoming.is_empty() {
-        h.open("p", [("class", "empty")])
-        h.text("Nothing on the household calendar for the next 30 days.")
-        h.close("p")
-    } else {
-        h.open("ul", [("class", "item-list"), ("role", "list")])
-        for occ in upcoming {
-            let day_tag = if occ.date == today {
-                "Today"
-            } else if occ.date == tomorrow {
-                "Tomorrow"
-            } else {
-                "${occ.weekday} ${occ.date}"
-            }
-            let time_s = if occ.start_time.is_empty() { "All day" } else { occ.start_time.clone() }
-            let detail_parts: Vec<str> = [day_tag, time_s]
-            if !occ.who.is_empty() { detail_parts.push(occ.who.clone()) }
-            if !occ.location.is_empty() { detail_parts.push(occ.location.clone()) }
-            h.open("li", [("class", "item-row")])
-            h.open("div", [("class", "item-main")])
-            h.open("div", [("class", "item-title")])
-            h.text(occ.title)
-            if !occ.r#recur.is_empty() {
-                h.text(" ")
-                h.open("span", [("class", "badge")])
-                h.text(occ.r#recur)
-                h.close("span")
-            }
-            h.close("div")
-            h.open("p", [("class", "item-detail")])
-            h.text(std.text.join(detail_parts, " · "))
-            h.close("p")
-            h.close("div")
-            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none")])
-            append_hidden_csrf(mut h, csrf_token, "calendar_delete", "calendar")
-            h.void_element("input", [("type", "hidden"), ("name", "event_id"), ("value", occ.event_id.clone())])
-            h.open("button", [("type", "submit"), ("class", "btn-danger"), ("aria-label", "Delete ${occ.title}")])
-            h.text("Delete")
-            h.close("button")
-            h.close("form")
-            h.close("li")
-        }
-        h.close("ul")
-    }
-    h.close("section")
-
-    // 2. Add Single Event (zero-JS PRG form)
-    h.open("section", [("class", "card")])
-    h.open("h2", [("id", "cal-add-heading"), ("class", "card-title")])
-    h.text("Add Calendar Event")
-    h.close("h2")
-    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "stack-form"), ("aria-labelledby", "cal-add-heading")])
-    append_hidden_csrf(mut h, csrf_token, "calendar_add", "calendar")
-    h.open("div", [("class", "row-form")])
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "cal-title")])
-    h.text("Title")
-    h.close("label")
-    h.void_element("input", [("id", "cal-title"), ("name", "title"), ("type", "text"), ("required", ""), ("maxlength", "120"), ("placeholder", "Dentist appointment"), ("data-error", "cal-title-err")])
-    h.open("span", [("id", "cal-title-err"), ("class", "error-msg")])
-    h.text("Enter an event title.")
-    h.close("span")
-    h.close("div")
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "cal-date")])
-    h.text("Date")
-    h.close("label")
-    h.void_element("input", [("id", "cal-date"), ("name", "start_date"), ("type", "date"), ("required", ""), ("value", today.clone()), ("data-error", "cal-date-err")])
-    h.open("span", [("id", "cal-date-err"), ("class", "error-msg")])
-    h.text("Choose a valid date.")
-    h.close("span")
-    h.close("div")
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "cal-time")])
-    h.text("Time (optional)")
-    h.close("label")
-    h.void_element("input", [("id", "cal-time"), ("name", "start_time"), ("type", "time")])
-    h.close("div")
-    h.close("div")
-    h.open("div", [("class", "row-form")])
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "cal-recur")])
-    h.text("Repeat")
-    h.close("label")
-    h.open("select", [("id", "cal-recur"), ("name", "recur")])
-    let recs: [(str, str); 7] = [
-        ("", "Does not repeat"),
-        ("weekly", "Weekly"),
-        ("daily", "Daily"),
-        ("weekdays", "Weekdays (Mon–Fri)"),
-        ("weekends", "Weekends (Sat–Sun)"),
-        ("monthly", "Monthly"),
-        ("yearly", "Yearly"),
-    ]
-    for (rv, rlbl) in recs {
-        h.open("option", [("value", rv.clone())])
-        h.text(rlbl)
-        h.close("option")
-    }
-    h.close("select")
-    h.close("div")
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "cal-who")])
-    h.text("Who (optional)")
-    h.close("label")
-    h.void_element("input", [("id", "cal-who"), ("name", "who"), ("type", "text"), ("maxlength", "64"), ("placeholder", "Family / Max")])
-    h.close("div")
-    h.open("button", [("type", "submit")])
-    h.text("Add Event")
-    h.close("button")
-    h.close("div")
-    h.close("form")
-    h.close("section")
-
-    // 3. Wall Calendar / Bulk Text Paste Disclosure (native <details>, NO heading inside <summary>)
-    h.open("section", [("class", "card"), ("aria-labelledby", "cal-paste-heading")])
-    h.open("h2", [("id", "cal-paste-heading"), ("class", "card-title")])
-    h.text("Bulk Paste Wall Calendar")
-    h.close("h2")
-    h.open("details", [("class", "disclosure-panel"), ("id", "cal-paste-panel")])
-    h.open("summary", [("class", "disclosure-summary")])
-    h.text("Paste text list from Gemini Mobile or notes")
-    h.close("summary")
-    h.open("div", [("class", "disclosure-body")])
-    h.open("p", [("class", "meta-line"), ("id", "cal-paste-hint")])
-    h.text("Paste dated lines (e.g. 2026-05-03 09:00 Soccer (weekly) or messy wall-calendar OCR). Quick Parse runs locally in Blood; Parse with Lark uses the household LLM for messy text.")
-    h.close("p")
-    h.open("form", [("id", "cal-paste-form"), ("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "stack-form"), ("aria-labelledby", "cal-paste-heading")])
-    append_hidden_csrf(mut h, csrf_token, "calendar_bulk_paste", "calendar")
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "cal-paste-text")])
-    h.text("Calendar Text")
-    h.close("label")
-    h.open("textarea", [("id", "cal-paste-text"), ("name", "text"), ("rows", "6"), ("required", ""), ("aria-describedby", "cal-paste-hint"), ("data-error", "cal-paste-err"), ("placeholder", "2026-05-03 09:00 Soccer (weekly) - Max\n14 May 2:30pm Dentist\nEvery Tue 6pm Bins out")])
-    h.close("textarea")
-    h.open("span", [("id", "cal-paste-err"), ("class", "error-msg")])
-    h.text("Paste at least one line of calendar text.")
-    h.close("span")
-    h.close("div")
-    h.open("div", [("class", "btn-row")])
-    h.open("button", [("type", "button"), ("id", "cal-btn-quick"), ("class", "btn-ghost")])
-    h.text("Quick Parse")
-    h.close("button")
-    h.open("button", [("type", "button"), ("id", "cal-btn-llm")])
-    h.text("Parse with Lark")
-    h.close("button")
-    h.open("button", [("type", "submit"), ("class", "btn-ghost"), ("id", "cal-btn-nojs")])
-    h.text("Direct Import")
-    h.close("button")
-    h.close("div")
-    h.close("form")
-
-    h.open("p", [("id", "cal-parse-status"), ("class", "meta-line"), ("role", "status")])
-    h.close("p")
-
-    h.open("div", [("id", "cal-preview-wrap"), ("hidden", "")])
-    h.open("div", [("tabindex", "0"), ("role", "region"), ("aria-labelledby", "cal-preview-caption"), ("class", "table-wrapper")])
-    h.open("table", [("class", "cal-preview-table")])
-    h.open("caption", [("id", "cal-preview-caption")])
-    h.text("Parsed events preview — uncheck any row you want to skip")
-    h.close("caption")
-    h.open("thead", [])
-    h.open("tr", [])
-    let cols: [str; 7] = ["Save", "Date", "Time", "Title", "Repeat", "Who", "Status"]
-    for c in cols {
-        h.open("th", [("scope", "col")])
-        h.text(c)
-        h.close("th")
-    }
-    h.close("tr")
-    h.close("thead")
-    h.open("tbody", [("id", "cal-preview-body")])
-    h.close("tbody")
-    h.close("table")
-    h.close("div")
-    h.open("div", [("class", "btn-row")])
-    h.open("button", [("type", "button"), ("id", "cal-btn-save")])
-    h.text("Save Selected Events")
-    h.close("button")
-    h.open("button", [("type", "button"), ("id", "cal-btn-clear"), ("class", "btn-ghost")])
-    h.text("Clear Preview")
-    h.close("button")
-    h.close("div")
-    h.close("div")
-
-    h.close("div")
-    h.close("details")
-    h.close("section")
 }
 
-priv fn render_notes_tab(
-    mut h: html.Buffer,
-    snap: lark_core.RemoteSnapshot,
-    csrf_token: str,
-) {
-    h.open("section", [("class", "card")])
-    h.open("h2", [("class", "card-title")])
-    h.text("Add Shared Note or List")
-    h.close("h2")
-    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "row-form")])
-    append_hidden_csrf(mut h, csrf_token, "memory_save", "notes")
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "note-key")])
-    h.text("Key")
-    h.close("label")
-    h.void_element("input", [("id", "note-key"), ("name", "key"), ("type", "text"), ("required", ""), ("maxlength", "128"), ("placeholder", "groceries")])
-    h.close("div")
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "note-val")])
-    h.text("Value")
-    h.close("label")
-    h.void_element("input", [("id", "note-val"), ("name", "value"), ("type", "text"), ("required", ""), ("placeholder", "milk, bread")])
-    h.close("div")
-    h.open("button", [("type", "submit")])
-    h.text("Save Note")
-    h.close("button")
-    h.close("form")
-    h.close("section")
-
-    h.open("section", [("class", "card")])
-    h.open("h2", [("class", "card-title")])
-    h.text("Shared Household Notes (${snap.memories.len()})")
-    h.close("h2")
-    if snap.memories.is_empty() {
-        h.open("p", [("class", "empty")])
-        h.text("No shared notes saved yet.")
-        h.close("p")
-    } else {
-        h.open("ul", [("class", "item-list"), ("role", "list")])
-        for m in snap.memories {
-            h.open("li", [("class", "item-row")])
-            h.open("div", [("class", "item-main")])
-            h.open("div", [("class", "item-title")])
-            h.text(m.key)
-            h.close("div")
-            h.open("p", [("class", "item-detail")])
-            h.text(format_memory_value_display(m.value_json))
-            h.close("p")
-            h.close("div")
-            h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none")])
-            append_hidden_csrf(mut h, csrf_token, "memory_delete", "notes")
-            h.void_element("input", [("type", "hidden"), ("name", "scope"), ("value", m.scope.clone())])
-            h.void_element("input", [("type", "hidden"), ("name", "key"), ("value", m.key.clone())])
-            h.open("button", [("type", "submit"), ("class", "btn-danger"), ("aria-label", "Delete ${m.key} note")])
-            h.text("Delete")
-            h.close("button")
-            h.close("form")
-            h.close("li")
-        }
-        h.close("ul")
+/// Serializes the household calendar (`today`, `tomorrow`, `upcoming`, `events`) for `/remote`.
+pub fn build_remote_calendar_json(router: lark_core.Router) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let (today, upcoming): (str, Vec<lark_db.CalendarOccurrence>) = match (try router.upcoming_calendar_occurrences(30i64)) {
+        .Ok(pair) => pair,
+        .Err(_) => (router.today_ymd(), Vec.new()),
     }
-    h.close("section")
+    let events: Vec<lark_db.CalendarEvent> = match (try router.list_calendar_events()) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("today", today.clone())
+    w.field_str("tomorrow", next_day_ymd(today))
+    w.field("upcoming", upcoming)
+    w.field("events", events)
+    w.end_object()
+    w.finish()
 }
 
-priv fn render_history_tab(
-    mut h: html.Buffer,
+/// Builds the JSON state passed to the `lark_wasm` island via `data-bw-state`.
+pub fn build_remote_init_state(
     router: lark_core.Router,
     scope: lark_core.RemoteTokenScope,
     req: HttpRequest,
-) needs { std.sys.Fs } {
+    raw_token: str,
+    data_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let active_tab = normalize_remote_tab(req.query_param("tab") ?? "status")
+    let flash_tone = (req.query_param("flash") ?? "").trim()
+    let flash_msg = (req.query_param("msg") ?? "").trim()
+
+    let snap = build_remote_snapshot(router)
+    let snap_json = snap.to_json()
+
+    // History tab query controls (`GET /remote?tab=history&q=...&channel=...&sort=...`).
     let q = (req.query_param("q") ?? "").trim()
     let ch_raw = (req.query_param("channel") ?? "all").trim()
-    let sort_raw = (req.query_param("sort") ?? "latest").trim()
-    let oldest_first = sort_raw == "oldest"
-    let channel = if ch_raw == "in_person" {
-        lark_db.RemoteHistoryChannel.InPerson
+    let channel_name = if ch_raw == "in_person" {
+        "in_person"
     } else if ch_raw == "deltachat" {
+        "deltachat"
+    } else {
+        "all"
+    }
+    let channel = if channel_name == "in_person" {
+        lark_db.RemoteHistoryChannel.InPerson
+    } else if channel_name == "deltachat" {
         lark_db.RemoteHistoryChannel.DeltaChat
     } else {
         lark_db.RemoteHistoryChannel.All
     }
-    let page = router.history(.None, channel, scope.contact, q, 30i64, .None)
-
-    h.open("section", [("class", "card")])
-    h.open("div", [("class", "card-head")])
-    h.open("h2", [("class", "card-title")])
-    h.text("Household Log")
-    h.close("h2")
-    if !page.items.is_empty() {
-        h.open("a", [("id", "log-jump-latest"), ("href", "#log-latest"), ("class", "btn-ghost")])
-        h.text("Jump to Latest")
-        h.close("a")
-    }
-    h.close("div")
-    h.open("form", [("method", "get"), ("action", REMOTE_PATH), ("hx-get", REMOTE_PATH), ("hx-swap", "none"), ("hx-push-url", "true"), ("class", "row-form")])
-    h.void_element("input", [("type", "hidden"), ("name", "tab"), ("value", "history")])
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "hist-q")])
-    h.text("Search")
-    h.close("label")
-    h.void_element("input", [("id", "hist-q"), ("name", "q"), ("type", "search"), ("value", q), ("placeholder", "Search transcript")])
-    h.close("div")
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "hist-ch")])
-    h.text("Channel")
-    h.close("label")
-    h.open("select", [("id", "hist-ch"), ("name", "channel")])
-    let chs: [(str, str); 3] = [("all", "All"), ("in_person", "Voice & Intercom"), ("deltachat", "Delta Chat")]
-    for (val, lbl) in chs {
-        if val == ch_raw || (val == "all" && ch_raw != "in_person" && ch_raw != "deltachat") {
-            h.open("option", [("value", val.clone()), ("selected", "")])
-        } else {
-            h.open("option", [("value", val.clone())])
-        }
-        h.text(lbl)
-        h.close("option")
-    }
-    h.close("select")
-    h.close("div")
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "hist-sort")])
-    h.text("Order")
-    h.close("label")
-    h.open("select", [("id", "hist-sort"), ("name", "sort")])
-    let sorts: [(str, str); 2] = [("latest", "Newest first"), ("oldest", "Oldest first")]
-    for (sval, slbl) in sorts {
-        if (sval == "oldest" && oldest_first) || (sval == "latest" && !oldest_first) {
-            h.open("option", [("value", sval.clone()), ("selected", "")])
-        } else {
-            h.open("option", [("value", sval.clone())])
-        }
-        h.text(slbl)
-        h.close("option")
-    }
-    h.close("select")
-    h.close("div")
-    h.open("button", [("type", "submit")])
-    h.text("Filter")
-    h.close("button")
-    h.close("form")
-
-    if page.items.is_empty() {
-        h.open("p", [("class", "empty")])
-        h.text("No matching messages yet.")
-        h.close("p")
+    let sort_name = if (req.query_param("sort") ?? "latest").trim() == "oldest" {
+        "oldest"
     } else {
-        h.open("ul", [("class", "item-list"), ("role", "list")])
-        let count = page.items.len()
-        for idx in 0u64..count {
-            let src_idx = if oldest_first { idx } else { count - 1u64 - idx }
-            let item = page.items[src_idx]
-            let is_latest = src_idx == count - 1u64
-            if is_latest {
-                h.open("li", [("id", "log-latest"), ("class", "item-row")])
-            } else {
-                h.open("li", [("class", "item-row")])
-            }
-            h.open("div", [("class", "item-main")])
-            h.open("div", [("class", "item-title")])
-            let st_label = if item.channel == "remote" && item.station_id == lark_db.HOUSEHOLD_SCOPE {
-                "This Device"
-            } else {
-                item.station_id.clone()
-            }
-            h.text("${item.speaker} (${st_label})")
-            h.close("div")
-            h.open("p", [("class", "item-detail")])
-            h.text(item.text)
-            h.close("p")
-            h.close("div")
-            let badge_txt = if item.channel == "remote" { "virtual" } else { item.channel.clone() }
-            h.open("span", [("class", "badge")])
-            h.text(badge_txt)
-            h.close("span")
-            h.close("li")
-        }
-        h.close("ul")
+        "latest"
     }
-    h.close("section")
-}
+    let page = router.history(.None, channel, scope.contact, q, 30i64, .None)
+    let history_json = page.to_json()
 
-priv fn render_settings_tab(
-    mut h: html.Buffer,
-    router: lark_core.Router,
-    snap: lark_core.RemoteSnapshot,
-    csrf_token: str,
-) needs { std.sys.Fs, std.sys.Clock } {
-    // 1. Household Weather Location
-    h.open("section", [("class", "card")])
-    h.open("h2", [("class", "card-title")])
-    h.text("Weather")
-    h.close("h2")
-    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action"), ("hx-post", "${REMOTE_PATH}/action"), ("hx-swap", "none"), ("class", "row-form")])
-    append_hidden_csrf(mut h, csrf_token, "household_save", "settings")
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "hh-loc")])
-    h.text("Weather Location")
-    h.close("label")
-    h.void_element("input", [("id", "hh-loc"), ("name", "weather_location"), ("type", "text"), ("required", ""), ("maxlength", "120"), ("value", snap.household.weather_location.clone()), ("placeholder", "Perth")])
-    h.close("div")
-    h.open("button", [("type", "submit")])
-    h.text("Update")
-    h.close("button")
-    h.close("form")
-    h.close("section")
-
-    // 2. Single Household Delta Chat Bot Pairing
-    h.open("section", [("class", "card")])
-    h.open("h2", [("class", "card-title")])
-    h.text("Delta Chat Household Bot")
-    h.close("h2")
-    if !snap.household.dc_address.is_empty() {
-        h.open("p", [("class", "meta-line")])
-        h.text("Address: ${snap.household.dc_address}")
-        h.close("p")
+    let calendar_json = build_remote_calendar_json(router)
+    let qr = match (try router.dc_pairing_qr()) {
+        .Ok(q) => q,
+        .Err(_) => "",
     }
-    match (try router.dc_pairing_qr()) {
-        .Ok(qr) => {
-            h.open("p", [("class", "meta-line")])
-            h.text("Paste or open this SecureJoin invite link in Delta Chat to pair:")
-            h.close("p")
-            h.open("div", [("class", "qr-box")])
-            h.open("code", [])
-            h.text(qr)
-            h.close("code")
-            h.close("div")
-        }
-        .Err(_) => {
-            h.open("p", [("class", "meta-line")])
-            h.text("Delta Chat bot is initializing or disabled.")
-            h.close("p")
-        }
-    }
-    h.close("section")
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("token", raw_token)
+    w.field_str("active_tab", active_tab)
+    w.field_str("flash_tone", flash_tone)
+    w.field_str("flash_msg", flash_msg)
+    w.field_str("member_name", scope.contact_name)
 
-    // 3. Read-only Provider Auth Status (models are managed on host via CLI)
-    if router.auth_health() is .Some(ah) && !ah.providers.is_empty() {
-        h.open("section", [("class", "card")])
-        h.open("h2", [("class", "card-title")])
-        h.text("Provider Auth")
-        h.close("h2")
-        let parts: Vec<str> = []
-        for p in ah.providers {
-            let ttl_s = match p.ttl_minutes {
-                .Some(m) if m >= 1440i64 => " (${m / 1440i64}d)"
-                .Some(m) if m >= 60i64 => " (${m / 60i64}h)"
-                .Some(m) if m > 0i64 => " (${m}m)"
-                .Some(_) => " (expired)"
-                .None => ""
-            }
-            parts.push("${p.provider}: ${p.state}${ttl_s}")
-        }
-        h.open("p", [("class", "meta-line")])
-        h.text(std.text.join(parts, " · "))
-        if !ah.ok {
-            h.text(" — run `lark auth login` on host to refresh.")
-        }
-        h.close("p")
-        h.close("section")
-    }
+    w.key("assets")
+    w.begin_object()
+    w.field_str("wasm", remote_asset_url(data_dir, "vocat.wasm"))
+    w.field_str("hook", remote_asset_url(data_dir, "remote-hook.js"))
+    w.field_str("sse", "${REMOTE_PATH}/events?token=${percent_encode(raw_token)}&tab=${active_tab}")
+    w.field_str("worklet", remote_asset_url(data_dir, "voice-worklet.js"))
+    w.end_object()
 
-    // 4. Latency Waterfall & Telemetry
-    let met = router.metrics_summary()
-    h.open("section", [("class", "card")])
-    h.open("h2", [("class", "card-title")])
-    h.text("Voice Latency Waterfall")
-    h.close("h2")
-    let fp_pct: u64 = if met.turns_total > 0u64 { (met.fast_path_total * 100u64) / met.turns_total } else { 0u64 }
-    h.open("p", [("class", "meta-line")])
-    h.text("Turns: ${met.turns_total} · Fast-path: ${met.fast_path_total} (${fp_pct}%) · Preemptive hits: ${met.preemptive_hits_total} · Intercoms: ${met.intercom_sent_total}")
-    h.close("p")
-    h.open("ul", [("class", "item-list")])
-    let stages: [(str, lark_core.MetricsHistogramSummary); 6] = [
-        ("STT (Parakeet)", met.stt_ms),
-        ("Endpoint Wait", met.endpoint_wait_ms),
-        ("LLM First Token", met.llm_ttft_ms),
-        ("LLM Total", met.llm_turn_ms),
-        ("TTS First Audio (Phonon)", met.tts_ttfb_ms),
-        ("End-to-End Turn", met.turn_e2e_ms),
-    ]
-    for (label, hist) in stages {
-        h.open("li", [("class", "item-row")])
-        h.open("div", [("class", "item-main")])
-        h.open("div", [("class", "item-title")])
-        h.text(label)
-        h.close("div")
-        h.open("p", [("class", "item-detail")])
-        if hist.count == 0u64 {
-            h.text("No samples yet")
-        } else {
-            h.text("p50 ${hist.p50_ms} ms · p95 ${hist.p95_ms} ms · avg ${hist.avg_ms} ms (n=${hist.count})")
-        }
-        h.close("p")
-        h.close("div")
-        h.close("li")
-    }
-    h.close("ul")
-    h.close("section")
+    lark_core.write_raw_json_field(mut w, "snapshot", snap_json)
+    lark_core.write_raw_json_field(mut w, "calendar", calendar_json)
+    lark_core.write_raw_json_field(mut w, "history", history_json)
+    w.field_str("history_q", q)
+    w.field_str("history_channel", channel_name)
+    w.field_str("history_sort", sort_name)
 
-    // 5. Revoke Link
-    h.open("section", [("class", "card")])
-    h.open("h2", [("class", "card-title")])
-    h.text("Remote Access")
-    h.close("h2")
-    h.open("p", [("class", "meta-line")])
-    h.text("Revoking turns off this remote link immediately. Request a fresh link anytime with /remote in Delta Chat.")
-    h.close("p")
-    h.open("form", [("method", "post"), ("action", "${REMOTE_PATH}/action")])
-    append_hidden_csrf(mut h, csrf_token, "revoke", "settings")
-    h.open("button", [("type", "submit"), ("class", "btn-danger")])
-    h.text("Revoke Remote Link")
-    h.close("button")
-    h.close("form")
-    h.close("section")
+    w.key("pair")
+    w.begin_object()
+    w.field_str("qr", qr)
+    w.field_str("address", snap.household.dc_address)
+    w.end_object()
+
+    if router.auth_health() is .Some(ah) {
+        w.field("auth", ah)
+    }
+    w.field("metrics", router.metrics_summary())
+
+    w.key("ui_states")
+    w.begin_array()
+    for (sid, ui) in router.station_ui_states() {
+        let raw = lark_ui.encode_ui_state(ui)
+        let b64 = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+        w.begin_object()
+        w.field_str("id", sid)
+        w.field_str("b64", b64)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
 }
 
 /// Encodes live `MSG_UI_STATE` payloads for `"virtual"` and every room station as base64 JSON.
@@ -788,427 +215,4 @@ pub fn build_vocat_ui_states_json(router: lark_core.Router) -> str needs { std.s
     w.end_object()
     w.end_object()
     w.finish()
-}
-
-priv fn count_online_stations(snap: lark_core.RemoteSnapshot) -> u64 {
-    let online_cnt: u64 = 0u64
-    for s in snap.stations {
-        if s.online { online_cnt += 1u64 }
-    }
-    online_cnt
-}
-
-priv fn render_header_status(mut h: html.Buffer, snap: lark_core.RemoteSnapshot) {
-    let online_cnt = count_online_stations(snap)
-    h.open("header", [("id", "header-status"), ("class", "top-header")])
-    h.open("a", [("href", "#main-heading"), ("class", "skip-link visually-hidden")])
-    h.text("Skip to content")
-    h.close("a")
-    h.open("div", [("class", "brand-mark")])
-    let any_on = if online_cnt > 0u64 { "true" } else { "false" }
-    h.open("span", [("class", "led-dot"), ("data-online", any_on), ("aria-hidden", "true")])
-    h.close("span")
-    h.open("h1", [("id", "main-heading"), ("tabindex", "-1")])
-    h.text("Lark Household")
-    h.close("h1")
-    h.close("div")
-    let wx_label = match snap.household.weather {
-        .Some(wx) => "${wx.to_display_line()} · ${wx.location}",
-        .None => snap.household.weather_location.clone(),
-    }
-    h.open("span", [("class", "weather-chip")])
-    h.text(wx_label)
-    h.close("span")
-    h.close("header")
-}
-
-priv fn render_tabs_nav(mut h: html.Buffer, active_tab: str) {
-    h.open("nav", [("id", "tabs-nav"), ("class", "tabs-bar"), ("aria-label", "Primary")])
-    let tabs: [(str, str); 5] = [
-        ("status", "Stations"),
-        ("calendar", "Calendar"),
-        ("notes", "Notes"),
-        ("history", "Log"),
-        ("settings", "System"),
-    ]
-    for (tid, tlabel) in tabs {
-        let url = "${REMOTE_PATH}?tab=${tid}"
-        if tid == active_tab {
-            h.open("a", [
-                ("class", "tab-link"),
-                ("href", url.clone()),
-                ("hx-get", url),
-                ("hx-swap", "none"),
-                ("hx-push-url", "true"),
-                ("aria-current", "page"),
-            ])
-        } else {
-            h.open("a", [
-                ("class", "tab-link"),
-                ("href", url.clone()),
-                ("hx-get", url),
-                ("hx-swap", "none"),
-                ("hx-push-url", "true"),
-            ])
-        }
-        h.text(tlabel)
-        h.close("a")
-    }
-    h.close("nav")
-}
-
-priv fn render_flash_banner(mut h: html.Buffer, flash_tone: str, flash_msg: str) {
-    if !flash_msg.is_empty() {
-        let tone = if flash_tone == "error" { "error" } else { "ok" }
-        let live_role = if tone == "error" { "alert" } else { "status" }
-        h.open("div", [("class", "status-banner"), ("data-tone", tone), ("role", live_role)])
-        h.text(flash_msg)
-        h.close("div")
-    }
-}
-
-priv fn render_vocat_dock(
-    mut h: html.Buffer,
-    router: lark_core.Router,
-    snap: lark_core.RemoteSnapshot,
-    raw_token: str,
-    data_dir: str,
-) needs { std.sys.Fs, std.sys.Clock } {
-    let init_ui_json = build_vocat_ui_states_json(router)
-    let wasm_url = remote_asset_url(data_dir, "vocat.wasm")
-    let worklet_url = remote_asset_url(data_dir, "voice-worklet.js")
-    h.open("section", [
-        ("id", "vocat-dock"),
-        ("class", "vocat-dock card"),
-        ("hx-preserve", "true"),
-        ("data-init-ui", init_ui_json),
-        ("data-wasm-url", wasm_url),
-        ("data-worklet-url", worklet_url),
-        ("aria-label", "Virtual VoCat Instrument"),
-    ])
-    h.void_element("input", [("id", "vocat-csrf"), ("type", "hidden"), ("value", raw_token.clone())])
-    h.open("div", [("class", "vocat-layout")])
-    h.open("div", [("class", "vocat-bezel")])
-    h.open("canvas", [
-        ("id", "vocat-canvas"),
-        ("class", "vocat-canvas"),
-        ("width", "360"),
-        ("height", "360"),
-        ("role", "application"),
-        ("aria-label", "Interactive 360x360 VoCat display"),
-    ])
-    h.close("canvas")
-    h.close("div")
-
-    h.open("div", [("class", "vocat-controls")])
-    h.open("div", [("class", "card-head")])
-    h.open("h2", [("class", "card-title")])
-    h.text("Virtual VoCat")
-    h.close("h2")
-    h.open("span", [("id", "vocat-state-badge"), ("class", "badge"), ("data-state", "idle")])
-    h.text("WASM")
-    h.close("span")
-    h.close("div")
-
-    h.open("div", [("class", "field-group")])
-    h.open("label", [("class", "field-label"), ("for", "vocat-target")])
-    h.text("Instrument")
-    h.close("label")
-    h.open("select", [("id", "vocat-target"), ("name", "vocat_target")])
-    h.open("option", [("value", "virtual")])
-    h.text("This Device (Virtual Mic + Speaker)")
-    h.close("option")
-    for s in snap.stations {
-        let suffix = if s.online { " (Live)" } else { " (Offline)" }
-        h.open("option", [("value", s.id.clone())])
-        h.text("${s.name}${suffix}")
-        h.close("option")
-    }
-    h.close("select")
-    h.close("div")
-
-    h.open("div", [("class", "vocat-actions")])
-    h.open("button", [("id", "vocat-talk-btn"), ("type", "button"), ("class", "vocat-talk-btn")])
-    h.text("Tap to Talk")
-    h.close("button")
-    h.open("button", [("id", "vocat-stop-btn"), ("type", "button"), ("class", "btn-ghost"), ("hidden", "")])
-    h.text("Cancel")
-    h.close("button")
-    h.close("div")
-
-    h.open("p", [("id", "vocat-caption"), ("class", "vocat-caption"), ("role", "status"), ("aria-live", "polite")])
-    h.text("Tap the round dial or Talk to speak through Parakeet STT and Phonon TTS.")
-    h.close("p")
-    h.close("div")
-    h.close("div")
-    h.close("section")
-}
-
-priv fn render_tab_body_inner(
-    mut h: html.Buffer,
-    router: lark_core.Router,
-    scope: lark_core.RemoteTokenScope,
-    snap: lark_core.RemoteSnapshot,
-    req: HttpRequest,
-    raw_token: str,
-    active_tab: str,
-) needs { std.sys.Fs, std.sys.Clock } {
-    if active_tab == "calendar" {
-        render_calendar_tab(mut h, router, raw_token)
-    } else if active_tab == "notes" {
-        render_notes_tab(mut h, snap, raw_token)
-    } else if active_tab == "history" {
-        render_history_tab(mut h, router, scope, req)
-    } else if active_tab == "settings" {
-        render_settings_tab(mut h, router, snap, raw_token)
-    } else {
-        render_stations_tab(mut h, snap, raw_token)
-    }
-}
-
-priv fn render_footer_status(
-    mut h: html.Buffer,
-    snap: lark_core.RemoteSnapshot,
-    scope: lark_core.RemoteTokenScope,
-) {
-    let online_cnt = count_online_stations(snap)
-    h.open("footer", [("id", "footer-status"), ("class", "site-footer")])
-    h.open("span", [])
-    h.text("${online_cnt}/${snap.stations.len()} stations online")
-    h.close("span")
-    h.open("span", [])
-    h.text("Signed in as ${scope.contact_name}")
-    h.close("span")
-    h.close("footer")
-}
-
-priv fn render_sse_bridge(mut h: html.Buffer, active_tab: str) {
-    h.open("div", [
-        ("id", "sse-bridge"),
-        ("hx-sse:connect", "${REMOTE_PATH}/events?tab=${active_tab}"),
-        ("hx-swap", "none"),
-        ("hidden", ""),
-    ])
-    h.close("div")
-}
-
-/// Target tab and flash banner metadata for an HTMX 4 `/remote/action` partial reply.
-pub struct RemoteActionFlash {
-    pub tab: str = "status",
-    pub tone: str = "ok",
-    pub msg: str = "",
-}
-
-/// Renders HTMX 4 `<hx-partial>` envelopes for `POST /remote/action` (flash + header + active tab + footer).
-pub fn render_remote_htmx_partials(
-    router: lark_core.Router,
-    scope: lark_core.RemoteTokenScope,
-    req: HttpRequest,
-    raw_token: str,
-    flash: RemoteActionFlash,
-) -> html.Html needs { std.sys.Fs, std.sys.Clock } {
-    let snap = build_remote_snapshot(router)
-    let h = html.Buffer.new()
-
-    h.open("hx-partial", [("hx-target", "#flash-region"), ("hx-swap", "innerHTML")])
-    render_flash_banner(mut h, flash.tone, flash.msg)
-    h.close("hx-partial")
-
-    h.open("hx-partial", [("hx-target", "#header-status"), ("hx-swap", "outerMorph")])
-    render_header_status(mut h, snap)
-    h.close("hx-partial")
-
-    h.open("hx-partial", [("hx-target", "#remote-tab-body"), ("hx-swap", "outerMorph")])
-    h.open("div", [("id", "remote-tab-body")])
-    render_tab_body_inner(mut h, router, scope, snap, req, raw_token, flash.tab)
-    h.close("div")
-    h.close("hx-partial")
-
-    h.open("hx-partial", [("hx-target", "#footer-status"), ("hx-swap", "outerMorph")])
-    render_footer_status(mut h, snap, scope)
-    h.close("hx-partial")
-
-    h.finish()
-}
-
-/// Renders HTMX 4 `<hx-partial>` envelopes for `GET /remote?tab=...` tab navigation while preserving `#vocat-dock`.
-pub fn render_remote_tab_htmx_partials(
-    router: lark_core.Router,
-    scope: lark_core.RemoteTokenScope,
-    req: HttpRequest,
-    raw_token: str,
-) -> html.Html needs { std.sys.Fs, std.sys.Clock } {
-    let snap = build_remote_snapshot(router)
-    let active_tab = normalize_remote_tab(req.query_param("tab") ?? "status")
-    let h = html.Buffer.new()
-
-    h.open("hx-partial", [("hx-target", "#tabs-nav"), ("hx-swap", "outerMorph")])
-    render_tabs_nav(mut h, active_tab)
-    h.close("hx-partial")
-
-    h.open("hx-partial", [("hx-target", "#flash-region"), ("hx-swap", "innerHTML")])
-    render_flash_banner(mut h, (req.query_param("flash") ?? "").trim(), (req.query_param("msg") ?? "").trim())
-    h.close("hx-partial")
-
-    h.open("hx-partial", [("hx-target", "#header-status"), ("hx-swap", "outerMorph")])
-    render_header_status(mut h, snap)
-    h.close("hx-partial")
-
-    h.open("hx-partial", [("hx-target", "#remote-tab-body"), ("hx-swap", "outerMorph")])
-    h.open("div", [("id", "remote-tab-body")])
-    render_tab_body_inner(mut h, router, scope, snap, req, raw_token, active_tab)
-    h.close("div")
-    h.close("hx-partial")
-
-    h.open("hx-partial", [("hx-target", "#footer-status"), ("hx-swap", "outerMorph")])
-    render_footer_status(mut h, snap, scope)
-    h.close("hx-partial")
-
-    h.open("hx-partial", [("hx-target", "#sse-bridge"), ("hx-swap", "outerHTML")])
-    render_sse_bridge(mut h, active_tab)
-    h.close("hx-partial")
-
-    h.finish()
-}
-
-/// Renders HTMX 4 `<hx-partial>` HTML morph payload streamed over `/remote/events` SSE.
-pub fn render_remote_sse_partials(
-    router: lark_core.Router,
-    scope: lark_core.RemoteTokenScope,
-    raw_token: str,
-    active_tab: str,
-) -> html.Html needs { std.sys.Fs, std.sys.Clock } {
-    let snap = build_remote_snapshot(router)
-    let safe_tab = normalize_remote_tab(active_tab)
-    let dummy_req = HttpRequest {
-        method: "GET",
-        raw_target: "${REMOTE_PATH}?tab=${safe_tab}",
-        path: REMOTE_PATH,
-        query_raw: "tab=${safe_tab}",
-    }
-    let h = html.Buffer.new()
-
-    h.open("hx-partial", [("hx-target", "#header-status"), ("hx-swap", "outerMorph")])
-    render_header_status(mut h, snap)
-    h.close("hx-partial")
-
-    h.open("hx-partial", [("hx-target", "#remote-tab-body"), ("hx-swap", "outerMorph")])
-    h.open("div", [("id", "remote-tab-body")])
-    render_tab_body_inner(mut h, router, scope, snap, dummy_req, raw_token, safe_tab)
-    h.close("div")
-    h.close("hx-partial")
-
-    h.open("hx-partial", [("hx-target", "#footer-status"), ("hx-swap", "outerMorph")])
-    render_footer_status(mut h, snap, scope)
-    h.close("hx-partial")
-
-    h.finish()
-}
-
-/// Renders the pure-Blood Braun/TE `/remote` control page for the household.
-pub fn render_remote_page(
-    router: lark_core.Router,
-    scope: lark_core.RemoteTokenScope,
-    req: HttpRequest,
-    raw_token: str,
-    data_dir: str = "",
-) -> html.Html needs { std.sys.Fs, std.sys.Clock } {
-    let snap = build_remote_snapshot(router)
-    let active_tab = normalize_remote_tab(req.query_param("tab") ?? "status")
-    let page_title = if active_tab == "calendar" {
-        "Calendar | Lark Household"
-    } else if active_tab == "notes" {
-        "Notes | Lark Household"
-    } else if active_tab == "history" {
-        "Log | Lark Household"
-    } else if active_tab == "settings" {
-        "System | Lark Household"
-    } else {
-        "Stations | Lark Household"
-    }
-    let flash_tone = (req.query_param("flash") ?? "").trim()
-    let flash_msg = (req.query_param("msg") ?? "").trim()
-
-    let h = html.Buffer.new()
-    h.doctype()
-    h.open("html", [("lang", "en")])
-    h.open("head", [])
-    h.void_element("meta", [("charset", "utf-8")])
-    h.void_element("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1, viewport-fit=cover")])
-    h.void_element("meta", [("name", "color-scheme"), ("content", "light dark")])
-    h.void_element("meta", [("name", "theme-color"), ("content", "#0E0F12")])
-    h.open("title", [])
-    h.text(page_title)
-    h.close("title")
-    h.void_element("link", [("rel", "manifest"), ("href", "${REMOTE_PATH}/pwa/manifest.webmanifest")])
-    h.void_element("link", [("rel", "icon"), ("type", "image/svg+xml"), ("href", "${REMOTE_PATH}/pwa/icon.svg")])
-    h.void_element("link", [("rel", "stylesheet"), ("href", remote_asset_url(data_dir, "page.css"))])
-    h.close("head")
-    h.open("body", [])
-    h.open("div", [("class", "shell")])
-
-    // Header landmark with skip link
-    render_header_status(mut h, snap)
-
-    // Primary navigation landmark (HTMX 4 tab switching preserving #vocat-dock)
-    render_tabs_nav(mut h, active_tab)
-
-    // Main landmark
-    h.open("main", [])
-    h.open("div", [("id", "flash-region")])
-    render_flash_banner(mut h, flash_tone, flash_msg)
-    h.close("div")
-
-    // Persistent pure-Blood WASM Virtual VoCat instrument (preserved across HTMX morphs)
-    render_vocat_dock(mut h, router, snap, raw_token, data_dir)
-
-    // Active tab dynamic content morphed via HTMX 4 actions & SSE
-    h.open("div", [("id", "remote-tab-body")])
-    render_tab_body_inner(mut h, router, scope, snap, req, raw_token, active_tab)
-    h.close("div")
-    h.close("main")
-
-    // Footer landmark
-    render_footer_status(mut h, snap, scope)
-
-    // HTMX 4 SSE bridge streaming live <hx-partial> morphs + ui_state events
-    render_sse_bridge(mut h, active_tab)
-
-    h.close("div")
-    h.script_src(html.Url.raw_trusted(remote_asset_url(data_dir, "htmx.min.js")), html.Attrs.new().flag("defer", true))
-    h.script_src(html.Url.raw_trusted(remote_asset_url(data_dir, "hx-sse.min.js")), html.Attrs.new().flag("defer", true))
-    h.script_src(html.Url.raw_trusted(remote_asset_url(data_dir, "live.js")), html.Attrs.new().flag("defer", true))
-    h.close("body")
-    h.close("html")
-    h.finish()
-}
-
-/// Renders the confirmation page after revoking a remote link.
-pub fn render_revoked_page() -> html.Html {
-    let h = html.Buffer.new()
-    h.doctype()
-    h.open("html", [("lang", "en")])
-    h.open("head", [])
-    h.void_element("meta", [("charset", "utf-8")])
-    h.void_element("meta", [("name", "viewport"), ("content", "width=device-width, initial-scale=1, viewport-fit=cover")])
-    h.void_element("meta", [("name", "color-scheme"), ("content", "light dark")])
-    h.open("title", [])
-    h.text("Remote Revoked | Lark Household")
-    h.close("title")
-    h.void_element("link", [("rel", "stylesheet"), ("href", "${REMOTE_PATH}/page.css")])
-    h.close("head")
-    h.open("body", [])
-    h.open("main", [("class", "shell")])
-    h.open("section", [("class", "card")])
-    h.open("h1", [("class", "card-title")])
-    h.text("Remote Controls Off")
-    h.close("h1")
-    h.open("p", [("class", "meta-line")])
-    h.text("This remote link has been revoked. Send /remote in Delta Chat to issue a new link.")
-    h.close("p")
-    h.close("section")
-    h.close("main")
-    h.close("body")
-    h.close("html")
-    h.finish()
 }

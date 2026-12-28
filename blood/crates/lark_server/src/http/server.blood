@@ -304,7 +304,6 @@ pub fn HttpServer.close(move srv: HttpServer) needs { std.sys.Net, std.sys.Fs } 
 priv struct SseStreamState {
     scope_id: str,
     raw_token: str,
-    tab: str,
     sent_init: bool,
     last_version: u64,
     last_state: str,
@@ -485,14 +484,13 @@ priv layer LarkExchange(
         defer lark_core.Router.release(move r)
         let resp = dispatch_request(config, r, lark_req)
         match move resp {
-            .Sse { scope_id, raw_token, tab } => {
+            .Sse { scope_id, raw_token } => {
                 let fid = meta.conn_id.raw()
                 let now_ms = std.sys.Clock.now() / 1_000_000u64
                 Shared.with_mutex(streams) { mut m =>
                     m.insert(fid, SseStreamState {
                         scope_id,
                         raw_token,
-                        tab,
                         sent_init: false,
                         last_version: 0u64,
                         last_state: "",
@@ -517,7 +515,7 @@ priv layer LarkExchange(
         }
         let r = Shared.with_mutex(router_box) { mut rb => rb.share() }
         defer lark_core.Router.release(move r)
-        let .Some(scope) = r.remote_verify_token(st.raw_token) else {
+        if r.remote_verify_token(st.raw_token) is .None {
             return http.PullStep.Done
         }
         if ctrl.is_stopping() {
@@ -548,8 +546,6 @@ priv layer LarkExchange(
             let emitted = false
             if next_state != st.last_state {
                 st.last_state = next_state
-                let partials = render_remote_sse_partials(r, scope, st.raw_token, st.tab).into_str()
-                http.sse_event(mut out, "", "", partials)
                 http.sse_event(mut out, "state", "", st.last_state)
                 emitted = true
             }

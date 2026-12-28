@@ -158,10 +158,13 @@ audio attachments.
 | `/remote off` | Stop the tunnel and revoke active tokens. |
 | `/help` | List available commands. |
 
-The `/remote` mobile UI exposes four tabs — **Stations** (intercom, volume,
-rename, primary user, auto-listen, timers), **Notes**, **Log** (in-person +
-your own Delta Chat history), and **System** (household voice, weather location,
-pairing QR, model roles, revoke).
+The `/remote` mobile UI is a **blood-web** island (server-rendered
+`web.View`/`web.Document`, hydrated in place from a zero-import WASM module via
+`blood-dom.js` + `blood-canvas2d.js`) with five tabs — **Stations** (virtual
+VoCat dial/voice, intercom, volume, rename, timers), **Calendar** (upcoming
+schedule, add, bulk-paste editor), **Notes**, **Log** (in-person + your own
+Delta Chat history), and **System** (weather location, pairing QR, provider
+auth, latency waterfall, revoke).
 
 ### Models
 

@@ -52,3 +52,7 @@ Fonts & Runtime:
 * blood-onnx (`adonm/blood-onnx`) — pure-Blood ONNX protobuf decoder, graph
   compiler, and `pkg/blas`-backed inference engine (`FastBlas`).
   https://github.com/adonm/blood-onnx
+* blood-web (`anomalyco/blood-web`) — Blood web framework; vendored browser
+  runtime files `assets/remote/blood-dom.js` and
+  `assets/remote/blood-canvas2d.js` are MIT licensed.
+  https://github.com/anomalyco/blood-web

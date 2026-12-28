@@ -83,9 +83,9 @@ pub fn run_eval(client: LarkClient) -> str needs { http.Client, std.sys.Env, std
     if repo_opt is .Some(repo) {
         let asset_names: [str; 5] = [
             "assets/remote/page.css",
-            "assets/remote/live.js",
-            "assets/remote/htmx.min.js",
-            "assets/remote/hx-sse.min.js",
+            "assets/remote/blood-dom.js",
+            "assets/remote/blood-canvas2d.js",
+            "assets/remote/remote-hook.js",
             "assets/remote/voice-worklet.js",
         ]
         let all_ok = true
@@ -103,7 +103,7 @@ pub fn run_eval(client: LarkClient) -> str needs { http.Client, std.sys.Env, std
         }
         if all_ok && wasm_ok {
             passed += 1u64
-            lines.push("PASS remote_assets (CSS, live.js, HTMX 4, AudioWorklet, vocat.wasm)")
+            lines.push("PASS remote_assets (CSS, blood-web runtime, hook, AudioWorklet, vocat.wasm)")
         } else {
             failed += 1u64
             lines.push("FAIL remote_assets (assets_ok=${all_ok}, wasm_ok=${wasm_ok})")

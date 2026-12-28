@@ -442,9 +442,9 @@ test "http: /remote Calendar tab, bulk wall-calendar parse, duplicate detection,
     }
 }
 
-test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machine, and voice guard" {
+test "http: blood-web /remote SSR island, vendored runtime assets, virtual VoCat tap state machine, and voice guard" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), onnx.NoGpuAccel } {
-        let tmp = std.test.TempDir.with_prefix("lark-http-htmx-wasm")?
+        let tmp = std.test.TempDir.with_prefix("lark-http-blood-web-wasm")?
         defer std.test.TempDir.close_quiet(move tmp)
 
         let (router, tok) = build_test_router(tmp.path())?
@@ -466,25 +466,21 @@ test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machi
             let ok_ready = handle.wait_ready(5_000_000_000u64)
             let base = "http://127.0.0.1:${port}"
             let hdr_get = [("X-Lark-Remote-Token", tok.clone())]
-            let hdr_htmx_get = [("X-Lark-Remote-Token", tok.clone()), ("HX-Request", "true")]
-            let hdr_htmx_form = [
-                ("X-Lark-Remote-Token", tok.clone()),
-                ("HX-Request", "true"),
-                ("Content-Type", "application/x-www-form-urlencoded"),
-            ]
+            let hdr_form = [("Content-Type", "application/x-www-form-urlencoded")]
             let hdr_json = [("X-Lark-Remote-Token", tok.clone()), ("Content-Type", "application/json")]
             let check_res: Result<Option<str>, HttpError> = try {
-                // 1. Full SSR page includes Virtual VoCat dock (hx-preserve), HTMX 4 scripts, and SSE bridge.
+                // 1. Full blood-web SSR page embeds the resumable lark-remote island and runtime scripts.
                 let page_r = do_http(.Get, "${base}/remote", hdr_get, .None)?
                 let page_html = std.text.from_utf8_lossy(page_r.body.view_of())
 
-                // 2. Vendored HTMX 4 scripts, standalone page.css/live.js, and vocat.wasm serve with ETag/304 & immutable ?v=.
+                // 2. Vendored blood-web runtime, Canvas2D adapter, hook, AudioWorklet, and vocat.wasm serve with ETag/304.
                 let css_tag = remote_asset_tag(tmp.path(), "page.css")
                 let css_r = do_http(.Get, "${base}/remote/page.css?v=${css_tag}", [], .None)?
                 let css_304 = do_http(.Get, "${base}/remote/page.css?v=${css_tag}", [("If-None-Match", "\"${css_tag}\"")], .None)?
                 let worklet_r = do_http(.Get, "${base}/remote/voice-worklet.js", [], .None)?
-                let htmx_r = do_http(.Get, "${base}/remote/htmx.min.js", [], .None)?
-                let sse_js_r = do_http(.Get, "${base}/remote/hx-sse.min.js", [], .None)?
+                let dom_js_r = do_http(.Get, "${base}/remote/blood-dom.js", [], .None)?
+                let c2d_js_r = do_http(.Get, "${base}/remote/blood-canvas2d.js", [], .None)?
+                let hook_js_r = do_http(.Get, "${base}/remote/remote-hook.js", [], .None)?
                 let wasm_r = do_http(.Get, "${base}/remote/vocat.wasm", [], .None)?
                 let settings_r = do_http(.Get, "${base}/remote?tab=settings", hdr_get, .None)?
                 let settings_html = std.text.from_utf8_lossy(settings_r.body.view_of())
@@ -494,30 +490,29 @@ test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machi
                     && wasm_r.body[2] == 0x73u8
                     && wasm_r.body[3] == 0x6du8
 
-                // 3. HTMX 4 tab navigation returns <hx-partial> envelopes and omits #vocat-dock (preserving WASM).
-                let tab_r = do_http(.Get, "${base}/remote?tab=notes", hdr_htmx_get, .None)?
+                // 3. Tab navigation is server-rendered into the same island shell; no HTMX partials.
+                let tab_r = do_http(.Get, "${base}/remote?tab=notes", hdr_get, .None)?
                 let tab_html = std.text.from_utf8_lossy(tab_r.body.view_of())
 
-                // 4. HTMX 4 form action returns 200 <hx-partial> morphs instead of 303 PRG.
+                // 4. Form action POST returns a 303 PRG redirect (Tier 0 forms enhanced by the island).
                 let act_r = do_http(
                     .Post,
                     "${base}/remote/action",
-                    hdr_htmx_form,
+                    hdr_form,
                     .Some("csrf_token=${tok}&action=timer_add&tab=status&label=Tea&minutes=4"),
                 )?
-                let act_html = std.text.from_utf8_lossy(act_r.body.view_of())
 
                 // 4b. Renaming a station via station_save only updates its name and keeps auto_listen=true;
                 // removed /remote/api/models returns 404.
                 let ren_r = do_http(
                     .Post,
                     "${base}/remote/action",
-                    hdr_htmx_form,
+                    hdr_form,
                     .Some("csrf_token=${tok}&action=station_save&tab=status&station_id=kitchen&name=Chef+Kitchen"),
                 )?
                 let state_after_ren = do_http(.Get, "${base}/remote/api/state", hdr_get, .None)?
                 let state_after_txt = std.text.from_utf8_lossy(state_after_ren.body.view_of())
-                let ren_ok = ren_r.status == 200u16
+                let ren_ok = ren_r.status == 303u16
                     && state_after_txt.contains("\"name\":\"Chef Kitchen\"")
                     && state_after_txt.contains("\"auto_listen\":true")
                 let models_404 = do_http(
@@ -623,20 +618,38 @@ test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machi
 
                 let diag: Option<str> = if page_r.status != 200u16 {
                     .Some("page status ${page_r.status}")
+                } else if !page_html.contains("data-bw-island=\"lark-remote\"") {
+                    .Some("missing lark-remote blood-web island")
+                } else if !page_html.contains("data-bw-src=\"/remote/vocat.wasm") {
+                    .Some("missing data-bw-src vocat.wasm")
+                } else if !page_html.contains("data-bw-hook=\"lark-remote\"") {
+                    .Some("missing lark-remote hook")
+                } else if !page_html.contains("id=\"remote-hook\"") {
+                    .Some("missing remote-hook element")
+                } else if !page_html.contains("/remote/blood-dom.js") {
+                    .Some("missing blood-dom.js runtime")
+                } else if !page_html.contains("/remote/blood-canvas2d.js") {
+                    .Some("missing blood-canvas2d.js adapter")
+                } else if page_html.contains("htmx") || page_html.contains("hx-sse") || page_html.contains("live.js") {
+                    .Some("legacy HTMX/live.js references remain")
+                } else if page_html.contains("<style>") || page_html.contains("window.__bw_q") {
+                    .Some("strict CSP page contains inline script/style")
+                } else if !page_html.contains("type=\"module\"") {
+                    .Some("missing blood-web module runtime script")
                 } else if !page_html.contains("id=\"vocat-dock\"") {
                     .Some("missing vocat-dock")
-                } else if !page_html.contains("hx-preserve=\"true\"") {
-                    .Some("missing hx-preserve")
-                } else if !page_html.contains("hx-sse:connect=\"/remote/events?tab=status\"") {
-                    .Some("missing hx-sse:connect")
-                } else if !page_html.contains("/remote/htmx.min.js") {
-                    .Some("missing htmx.min.js script")
-                } else if !page_html.contains("/remote/hx-sse.min.js") {
-                    .Some("missing hx-sse.min.js script")
                 } else if css_tag.is_empty() || css_r.status != 200u16 || css_304.status != 304u16 {
                     .Some("css immutable/304 check failed tag=${css_tag} s=${css_r.status} s304=${css_304.status}")
                 } else if worklet_r.status != 200u16 || worklet_r.body.len() < 500u64 {
                     .Some("voice-worklet.js check failed status=${worklet_r.status}")
+                } else if dom_js_r.status != 200u16 || dom_js_r.body.len() < 10_000u64 {
+                    .Some("blood-dom.js status=${dom_js_r.status} len=${dom_js_r.body.len()}")
+                } else if c2d_js_r.status != 200u16 || c2d_js_r.body.len() < 1_000u64 {
+                    .Some("blood-canvas2d.js status=${c2d_js_r.status} len=${c2d_js_r.body.len()}")
+                } else if hook_js_r.status != 200u16 || hook_js_r.body.len() < 1_000u64 {
+                    .Some("remote-hook.js status=${hook_js_r.status} len=${hook_js_r.body.len()}")
+                } else if wasm_r.status != 200u16 || !wasm_magic_ok {
+                    .Some("wasm_r status=${wasm_r.status} len=${wasm_r.body.len()}")
                 } else if settings_r.status != 200u16 || !settings_html.contains("Voice Latency Waterfall") {
                     .Some("settings tab missing Voice Latency Waterfall")
                 } else if !settings_html.contains("Weather Location")
@@ -645,30 +658,16 @@ test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machi
                     || settings_html.contains("models_save")
                     || settings_html.contains("models_reset") {
                     .Some("settings tab should omit voice and model role editors")
-                } else if htmx_r.status != 200u16 || htmx_r.body.len() <= 10_000u64 {
-                    .Some("htmx_r status=${htmx_r.status} len=${htmx_r.body.len()}")
-                } else if sse_js_r.status != 200u16 || sse_js_r.body.len() <= 1_000u64 {
-                    .Some("sse_js_r status=${sse_js_r.status} len=${sse_js_r.body.len()}")
-                } else if wasm_r.status != 200u16 || !wasm_magic_ok {
-                    .Some("wasm_r status=${wasm_r.status} len=${wasm_r.body.len()}")
                 } else if tab_r.status != 200u16 {
                     .Some("tab_r status=${tab_r.status}")
-                } else if !tab_html.contains("<hx-partial hx-target=\"#tabs-nav\" hx-swap=\"outerMorph\"") {
-                    .Some("tab_html missing tabs-nav outerMorph partial")
-                } else if tab_html.contains("hx-swap=\"morph\"") {
-                    .Some("tab_html must use HTMX 4 outerMorph, not invalid morph")
-                } else if !tab_html.contains("<hx-partial hx-target=\"#remote-tab-body\" hx-swap=\"outerMorph\"") {
-                    .Some("tab_html missing tab-body outerMorph partial")
-                } else if !tab_html.contains("<hx-partial hx-target=\"#sse-bridge\"") {
-                    .Some("tab_html missing sse-bridge partial")
-                } else if tab_html.contains("id=\"vocat-dock\"") {
-                    .Some("tab_html should not re-emit vocat-dock")
-                } else if act_r.status != 200u16 {
-                    .Some("act_r status=${act_r.status}")
-                } else if !act_html.contains("<hx-partial hx-target=\"#flash-region\"") {
-                    .Some("act_html missing flash partial")
-                } else if !act_html.contains("Timer set.") || !act_html.contains("Tea") {
-                    .Some("act_html missing timer content")
+                } else if !tab_html.contains("data-bw-island=\"lark-remote\"") {
+                    .Some("tab_html missing island shell")
+                } else if !tab_html.contains("id=\"panel-notes\"") {
+                    .Some("tab_html missing active notes panel")
+                } else if tab_html.contains("hx-partial") {
+                    .Some("tab_html must not emit HTMX partials")
+                } else if act_r.status != 303u16 {
+                    .Some("act_r status=${act_r.status}, expected 303 PRG")
                 } else if !ren_ok {
                     .Some("station_save rename failed or reset auto_listen")
                 } else if models_404.status != 404u16 {
@@ -703,50 +702,20 @@ test "http: HTMX 4 partials, vendored WASM assets, virtual VoCat tap state machi
 }
 
 test "http: /remote station cards render inline SVG battery icon with state and closed tags" {
-    let snap = lark_core.RemoteSnapshot {
-        household: lark_core.RemoteHousehold {
-            voice: "edwin",
-            weather_location: "Perth",
-            weather_lat: "",
-            weather_lon: "",
-        },
-        stations: [
-            lark_core.RemoteStation {
-                id: "kitchen",
-                name: "Kitchen",
-                owner_name: "Sam",
-                voice: "juniper",
-                effective_voice: "juniper",
-                online: true,
-                battery_pct: .Some(82i8),
-                charging: .Some(true),
-            },
-            lark_core.RemoteStation {
-                id: "office",
-                name: "Office",
-                owner_name: "Alex",
-                voice: "imogen",
-                effective_voice: "imogen",
-                online: true,
-                battery_pct: .Some(12i8),
-                charging: .Some(false),
-            },
-        ],
-        terminals: [],
-        timers: [],
-        memories: [],
-        voices: [],
-    }
-    let buf = html.Buffer.new()
-    render_stations_tab(mut buf, snap, "tok")
-    let out = buf.finish().as_str()
+    let state_json = r#"{"token":"tok","snapshot":{"household":{"voice":"edwin","weather_location":"Perth","weather_lat":"","weather_lon":""},"stations":[{"id":"kitchen","name":"Kitchen","owner_name":"Sam","voice":"juniper","effective_voice":"juniper","online":true,"battery_pct":82,"charging":true},{"id":"office","name":"Office","owner_name":"Alex","voice":"imogen","effective_voice":"imogen","online":true,"battery_pct":12,"charging":false}]}}"#
+    let st = lark_wasm.init_state(state_json)
+    let v = web.View.new<lark_wasm.Msg>()
+    lark_wasm.draw(st, mut v)
+    let out = v.render_html(.Static)
     assert out.contains("<span class=\"bat-pill\" data-state=\"charging\">")
-    assert out.contains("<svg class=\"bat-icon\" viewBox=\"0 0 20 11\"")
-    assert out.contains("/></svg>82%</span>")
+    assert out.contains("viewBox=\"0 0 20 11\"")
+    assert out.contains("class=\"bat-icon\"")
+    assert out.contains("82%")
     assert out.contains("<path d=")
     assert out.contains("<span class=\"bat-pill\" data-state=\"low\">")
-    assert out.contains("/></svg>12%</span>")
-    assert out.contains("<details class=\"disclosure-panel disclosure-compact\"><summary class=\"disclosure-summary\">Rename</summary>")
+    assert out.contains("12%")
+    assert out.contains("class=\"disclosure-panel disclosure-compact\"")
+    assert out.contains("class=\"disclosure-summary\"")
     assert !out.contains("Voice:")
     assert !out.contains("Primary User")
     assert !out.contains("Auto-listen")

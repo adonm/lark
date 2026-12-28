@@ -1,0 +1,769 @@
+/// Island state, messages, and reducers for the blood-web `/remote` UI.
+namespace lark_wasm
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Tab(u8)
+    PointerDown
+    PointerUp
+    PointerCancel
+    TargetPick
+    Talk
+    Stop
+    PasteText
+    ParseQuick
+    ParseLlm
+    PreviewKeep(u32)
+    PreviewTitle(u32)
+    PreviewDate(u32)
+    PreviewTime(u32)
+    PreviewRecur(u32)
+    PreviewWho(u32)
+    ImportPreview
+    ClearPreview
+    VolumeInput(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReqKind {
+    Parse
+    Import
+    CalRefresh
+    HistRefresh
+    Tap
+    Voice
+}
+
+pub struct State {
+    pub token: str = ""
+    pub active_tab: str = "status"
+    pub flash_tone: str = ""
+    pub flash_msg: str = ""
+    pub member_name: str = ""
+    pub assets: AssetUrls = AssetUrls {}
+    pub snapshot: SnapshotView = SnapshotView {}
+    pub calendar: CalendarView = CalendarView {}
+    pub history: HistoryView = HistoryView {}
+    pub history_q: str = ""
+    pub history_channel: str = "all"
+    pub history_sort: str = "latest"
+    pub pair: PairView = PairView {}
+    pub auth: Option<AuthView> = .None
+    pub metrics: MetricsView = MetricsView {}
+    pub ui_states: Vec<(str, str)> = []
+
+    pub paste_text: str = ""
+    pub parse_status: str = ""
+    pub preview: Vec<PreviewItem> = []
+    pub parse_in_flight: bool = false
+
+    pub volume_drafts: Vec<(str, i64)> = []
+
+    pub vocat: VocatState = VocatState {}
+    pub target: str = "virtual"
+    pub phase: str = "idle"
+    pub caption: str = "Tap the round dial or Talk to speak through Parakeet STT and Phonon TTS."
+    pub booted: bool = false
+    pub raf_pending: bool = false
+    pub timeout_ms_pending: u64 = 0u64
+    pub next_req: u32 = 10u32
+    pub parse_req: u32 = 0u32
+    pub import_req: u32 = 0u32
+    pub cal_req: u32 = 0u32
+    pub hist_req: u32 = 0u32
+    pub tap_req: u32 = 0u32
+    pub voice_req: u32 = 0u32
+}
+
+pub fn tab_name(idx: u8) -> str {
+    if idx == 1u8 { "calendar" }
+    else if idx == 2u8 { "notes" }
+    else if idx == 3u8 { "history" }
+    else if idx == 4u8 { "settings" }
+    else { "status" }
+}
+
+pub fn tab_index(name: str) -> u8 {
+    if name == "calendar" { 1u8 }
+    else if name == "notes" { 2u8 }
+    else if name == "history" { 3u8 }
+    else if name == "settings" { 4u8 }
+    else { 0u8 }
+}
+
+pub fn init_state(raw: str) -> State {
+    let parsed: Option<InitStateView> = try {
+        .Some(std.json.decode<InitStateView>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(init) = parsed else {
+        return State {}
+    }
+    let s = State {
+        token: init.token.clone(),
+        active_tab: tab_name(tab_index(init.active_tab)),
+        flash_tone: init.flash_tone.clone(),
+        flash_msg: init.flash_msg.clone(),
+        member_name: init.member_name.clone(),
+        assets: init.assets.clone(),
+        snapshot: init.snapshot.clone(),
+        calendar: init.calendar.clone(),
+        history: init.history.clone(),
+        history_q: init.history_q.clone(),
+        history_channel: init.history_channel.clone(),
+        history_sort: init.history_sort.clone(),
+        pair: init.pair.clone(),
+        auth: init.auth.clone(),
+        metrics: init.metrics.clone(),
+        ui_states: [],
+    }
+    for e in init.ui_states {
+        s.ui_states.push((e.id.clone(), e.b64.clone()))
+    }
+    s
+}
+
+pub fn ui_state_for(s: State, target: str) -> str {
+    for (id, b64) in s.ui_states {
+        if id == target { return b64.clone() }
+    }
+    ""
+}
+
+pub fn set_ui_state(mut s: State, target: str, b64: str) {
+    let found = for i in 0..s.ui_states.len() {
+        if s.ui_states[i].0 == target {
+            s.ui_states[i] = (target.clone(), b64.clone())
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        s.ui_states.push((target.clone(), b64.clone()))
+    }
+}
+
+pub fn volume_draft(s: State, terminal_id: str, fallback: i64) -> i64 {
+    for (tid, val) in s.volume_drafts {
+        if tid == terminal_id {
+            return val
+        }
+    }
+    fallback
+}
+
+pub fn set_volume_draft(mut s: State, terminal_id: str, value: i64) {
+    for i in 0..s.volume_drafts.len() {
+        let (tid, _old) = s.volume_drafts[i].clone()
+        if tid == terminal_id {
+            s.volume_drafts[i] = (terminal_id.clone(), value)
+            return
+        }
+    }
+    s.volume_drafts.push((terminal_id.clone(), value))
+}
+
+priv fn apply_current_ui(mut s: State) {
+    let b64 = ui_state_for(s, s.target)
+    if !b64.is_empty() {
+        vocat_apply_state_b64(mut s.vocat, b64)
+    }
+}
+
+priv fn redraw_vocat(mut s: State, mut cmds: web.Cmds<Msg>, force_full: bool) -> u32 {
+    let flags = vocat_tick_cmd(mut s, mut cmds, force_full, 0.0)
+    vocat_schedule(mut s, mut cmds, flags)
+    flags
+}
+
+/// One-time browser island init: boot the VoCat framebuffer and schedule the first frame.
+pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.booted = true
+    vocat_ensure(mut s.vocat)
+    apply_current_ui(mut s)
+    let flags = vocat_tick_cmd(mut s, mut cmds, true, 0.0)
+    vocat_schedule(mut s, mut cmds, flags)
+}
+
+priv fn start_mic(mut s: State, mut cmds: web.Cmds<Msg>) {
+    s.phase = "recording"
+    s.caption = "Listening... pause when done or tap SEND."
+    vocat_set_local_status(mut s.vocat, 1u8, "")
+    cmds.port("remote-hook", "mic-start")
+    let _ = redraw_vocat(mut s, mut cmds, true)
+}
+
+priv fn finish_mic(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.phase != "recording" { return }
+    cmds.port("remote-hook", "mic-stop")
+}
+
+priv fn cancel_voice(mut s: State, mut cmds: web.Cmds<Msg>) {
+    cmds.port("remote-hook", "mic-cancel\nstop-speak")
+    s.phase = "idle"
+    s.caption = "Ready."
+    let b64 = ui_state_for(s, s.target)
+    if !b64.is_empty() {
+        vocat_apply_state_b64(mut s.vocat, b64)
+    } else {
+        vocat_set_local_status(mut s.vocat, 0u8, "")
+    }
+    let _ = redraw_vocat(mut s, mut cmds, true)
+}
+
+priv fn start_fetch(
+    mut s: State,
+    mut cmds: web.Cmds<Msg>,
+    kind: ReqKind,
+    method: str,
+    url: str,
+    body: str,
+) -> u32 {
+    let id = s.next_req
+    s.next_req += 1u32
+    let req = web.FetchReq.new(method, url)
+    req.header("Content-Type", "application/json")
+    req.header("X-Lark-Remote-Token", s.token)
+    req.body = body.clone()
+    cmds.fetch(id, req)
+    match kind {
+        .Parse => s.parse_req = id,
+        .Import => s.import_req = id,
+        .CalRefresh => s.cal_req = id,
+        .HistRefresh => s.hist_req = id,
+        .Tap => s.tap_req = id,
+        .Voice => s.voice_req = id,
+    }
+    id
+}
+
+priv fn refresh_calendar(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let _ = start_fetch(mut s, mut cmds, .CalRefresh, "GET", "/remote/api/calendar", "")
+}
+
+priv fn refresh_history(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let url = "/remote/api/history?channel=${s.history_channel}&limit=30"
+    if !s.history_q.trim().is_empty() {
+        url.push("&q=${web.percent_encode(s.history_q.trim())}")
+    }
+    let _ = start_fetch(mut s, mut cmds, .HistRefresh, "GET", url, "")
+}
+
+priv fn send_parse(mut s: State, mut cmds: web.Cmds<Msg>, use_llm: bool) {
+    let text = s.paste_text.trim()
+    if text.is_empty() {
+        s.parse_status = "Paste at least one line of calendar text."
+        return
+    }
+    s.parse_status = if use_llm { "Parsing with Lark..." } else { "Parsing..." }
+    s.parse_in_flight = true
+    let payload = std.json.encode(ParseRequestView { text: text.clone(), use_llm })
+    let _ = start_fetch(mut s, mut cmds, .Parse, "POST", "/remote/api/calendar/parse", payload)
+}
+
+priv fn send_import(mut s: State, mut cmds: web.Cmds<Msg>) {
+    let events: Vec<ImportEventPayload> = []
+    for item in s.preview {
+        if !item.keep { continue }
+        events.push(ImportEventPayload {
+            title: item.title.clone(),
+            start_date: item.start_date.clone(),
+            start_time: item.start_time.clone(),
+            end_time: item.end_time.clone(),
+            r#recur: item.r#recur.clone(),
+            recur_days: item.recur_days.clone(),
+            until_date: item.until_date.clone(),
+            who: item.who.clone(),
+            location: item.location.clone(),
+            notes: item.notes.clone(),
+        })
+    }
+    if events.is_empty() {
+        s.parse_status = "Select at least one event to save."
+        return
+    }
+    s.parse_status = "Saving..."
+    let payload = std.json.encode(ImportRequestView { events: move events })
+    let _ = start_fetch(mut s, mut cmds, .Import, "POST", "/remote/api/calendar/import", payload)
+}
+
+priv fn send_tap(mut s: State, mut cmds: web.Cmds<Msg>, action: str, arg: str) {
+    let payload = std.json.encode(TapRequestView {
+        station: s.target.clone(),
+        action: action.clone(),
+        arg: arg.clone(),
+    })
+    let _ = start_fetch(mut s, mut cmds, .Tap, "POST", "/remote/api/vocat/tap", payload)
+}
+
+priv fn send_voice(mut s: State, mut cmds: web.Cmds<Msg>, pcm_b64: str) {
+    let payload = std.json.encode(VoiceRequestView {
+        station: s.target.clone(),
+        pcm16_b64: pcm_b64.clone(),
+    })
+    let _ = start_fetch(mut s, mut cmds, .Voice, "POST", "/remote/api/vocat/voice", payload)
+}
+
+priv fn scale_coord(coord: f64, extent: f64) -> i32 {
+    if extent <= 0.0 || coord <= 0.0 { return 0i32 }
+    let scaled = coord * 360.0 / extent
+    if scaled > 360.0 { 360i32 } else { scaled.round().to_i32() }
+}
+
+/// Reducer for DOM events from the blood-web island runtime.
+pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
+    match msg {
+        .Tab(idx) => {
+            cmds.prevent_default()
+            let next = tab_name(idx)
+            if s.active_tab == next { return false }
+            s.active_tab = next
+            if s.active_tab == "calendar" { refresh_calendar(mut s, mut cmds) }
+            if s.active_tab == "history" { refresh_history(mut s, mut cmds) }
+            true
+        }
+        .PointerDown => {
+            let p = web.PointerEvent.parse(ev.value)
+            let px = scale_coord(p.x, p.width)
+            let py = scale_coord(p.y, p.height)
+            s.vocat.pressed_idx = vocat_hit_index(s.vocat, px, py)
+            let _ = redraw_vocat(mut s, mut cmds, false)
+            false
+        }
+        .PointerUp => {
+            let p = web.PointerEvent.parse(ev.value)
+            let px = scale_coord(p.x, p.width)
+            let py = scale_coord(p.y, p.height)
+            let hit = vocat_hit_at(s.vocat, px, py)
+            s.vocat.pressed_idx = -1i32
+            let _ = redraw_vocat(mut s, mut cmds, false)
+            let .Some((action, arg)) = hit else { return false }
+            if s.phase == "recording" {
+                if action == "rec-send" {
+                    finish_mic(mut s, mut cmds)
+                } else if action == "rec-cancel" {
+                    cancel_voice(mut s, mut cmds)
+                    return true
+                }
+                return false
+            }
+            if action == "listen" && s.target == "virtual" {
+                start_mic(mut s, mut cmds)
+                return true
+            }
+            send_tap(mut s, mut cmds, action, arg)
+            false
+        }
+        .PointerCancel => {
+            s.vocat.pressed_idx = -1i32
+            let _ = redraw_vocat(mut s, mut cmds, false)
+            false
+        }
+        .TargetPick => {
+            let picked = ev.value.trim()
+            let next = if picked.is_empty() { "virtual" } else { picked.clone() }
+            if next == s.target { return false }
+            if s.phase != "idle" {
+                cancel_voice(mut s, mut cmds)
+            }
+            s.target = move next
+            apply_current_ui(mut s)
+            let _ = redraw_vocat(mut s, mut cmds, true)
+            true
+        }
+        .Talk => {
+            if s.phase == "thinking" { return false }
+            if s.phase == "recording" {
+                finish_mic(mut s, mut cmds)
+                return false
+            }
+            if s.phase == "speaking" {
+                cancel_voice(mut s, mut cmds)
+                return true
+            }
+            start_mic(mut s, mut cmds)
+            true
+        }
+        .Stop => {
+            if s.phase == "idle" { return false }
+            cancel_voice(mut s, mut cmds)
+            true
+        }
+        .PasteText => {
+            s.paste_text = ev.value.clone()
+            true
+        }
+        .ParseQuick => {
+            send_parse(mut s, mut cmds, false)
+            true
+        }
+        .ParseLlm => {
+            send_parse(mut s, mut cmds, true)
+            true
+        }
+        .PreviewKeep(idx) => {
+            let i = idx.to_u64()
+            if i >= s.preview.len() { return false }
+            s.preview[i].keep = ev.value == "1"
+            true
+        }
+        .PreviewTitle(idx) => {
+            let i = idx.to_u64()
+            if i >= s.preview.len() { return false }
+            s.preview[i].title = ev.value.clone()
+            true
+        }
+        .PreviewDate(idx) => {
+            let i = idx.to_u64()
+            if i >= s.preview.len() { return false }
+            s.preview[i].start_date = ev.value.clone()
+            true
+        }
+        .PreviewTime(idx) => {
+            let i = idx.to_u64()
+            if i >= s.preview.len() { return false }
+            s.preview[i].start_time = ev.value.clone()
+            true
+        }
+        .PreviewRecur(idx) => {
+            let i = idx.to_u64()
+            if i >= s.preview.len() { return false }
+            s.preview[i].r#recur = ev.value.clone()
+            true
+        }
+        .PreviewWho(idx) => {
+            let i = idx.to_u64()
+            if i >= s.preview.len() { return false }
+            s.preview[i].who = ev.value.clone()
+            true
+        }
+        .ImportPreview => {
+            send_import(mut s, mut cmds)
+            true
+        }
+        .ClearPreview => {
+            s.preview.clear()
+            s.parse_status = ""
+            true
+        }
+        .VolumeInput(idx) => {
+            let i = idx.to_u64()
+            if i >= s.snapshot.stations.len() { return false }
+            let st = s.snapshot.stations[i]
+            let .Some(tid) = st.terminal_id else { return false }
+            let parsed: Option<i64> = try {
+                .Some(std.num.parse_i64(ev.value.trim())?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            let .Some(vol) = parsed else { return false }
+            set_volume_draft(mut s, tid, vol)
+            true
+        }
+    }
+}
+
+priv fn take_req(mut field: u32, id: u32) -> bool {
+    if id != 0u32 && field == id {
+        field = 0u32
+        return true
+    }
+    false
+}
+
+priv fn handle_parse_reply(mut s: State, reply: web.FetchReply) -> bool {
+    s.parse_in_flight = false
+    let parsed: Option<ParseReplyView> = try {
+        .Some(std.json.decode<ParseReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else {
+        s.parse_status = "Parse failed (HTTP ${reply.status})."
+        return true
+    }
+    if reply.status != 200u32 || !res.ok {
+        s.parse_status = if !res.error.is_empty() { res.error.clone() } else { "Parse failed." }
+        return true
+    }
+    s.preview.clear()
+    for ev in res.events {
+        s.preview.push(PreviewItem {
+            title: ev.title.clone(),
+            start_date: ev.start_date.clone(),
+            start_time: ev.start_time.clone(),
+            end_time: ev.end_time.clone(),
+            r#recur: ev.r#recur.clone(),
+            recur_days: ev.recur_days.clone(),
+            until_date: ev.until_date.clone(),
+            who: ev.who.clone(),
+            location: ev.location.clone(),
+            notes: ev.notes.clone(),
+            duplicate: ev.duplicate,
+            keep: !ev.duplicate,
+        })
+    }
+    let n = s.preview.len()
+    let dup: u64 = 0u64
+    for item in s.preview {
+        if item.duplicate { dup += 1u64 }
+    }
+    if res.warning is .Some(warn) && !warn.trim().is_empty() {
+        s.parse_status = warn.clone()
+    } else if n == 0u64 {
+        s.parse_status = "No events found."
+    } else if dup > 0u64 {
+        s.parse_status = "Parsed ${n} events (${dup} already on calendar)."
+    } else {
+        s.parse_status = "Parsed ${n} events."
+    }
+    true
+}
+
+priv fn handle_import_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
+    let parsed: Option<ImportReplyView> = try {
+        .Some(std.json.decode<ImportReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else {
+        s.parse_status = "Import failed (HTTP ${reply.status})."
+        return true
+    }
+    if reply.status != 200u32 || !res.ok {
+        s.parse_status = if !res.error.is_empty() { res.error.clone() } else { "Import failed." }
+        return true
+    }
+    let msg = if !res.message.is_empty() { res.message.clone() } else { "Events saved." }
+    s.parse_status = msg.clone()
+    s.flash_tone = "ok"
+    s.flash_msg = msg
+    s.preview.clear()
+    refresh_calendar(mut s, mut cmds)
+    true
+}
+
+priv fn handle_cal_reply(mut s: State, reply: web.FetchReply) -> bool {
+    if reply.status != 200u32 { return false }
+    let parsed: Option<CalendarView> = try {
+        .Some(std.json.decode<CalendarView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(cal) = parsed else { return false }
+    if cal.tomorrow.is_empty() && !s.calendar.tomorrow.is_empty() {
+        // `/remote/api/calendar` includes tomorrow; keep the previous value defensively.
+        let keep = s.calendar.tomorrow.clone()
+        s.calendar = move cal
+        s.calendar.tomorrow = keep
+    } else {
+        s.calendar = move cal
+    }
+    true
+}
+
+priv fn handle_hist_reply(mut s: State, reply: web.FetchReply) -> bool {
+    if reply.status != 200u32 { return false }
+    let parsed: Option<HistoryView> = try {
+        .Some(std.json.decode<HistoryView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(hist) = parsed else { return false }
+    s.history = move hist
+    true
+}
+
+priv fn handle_tap_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
+    let parsed: Option<TapReplyView> = try {
+        .Some(std.json.decode<TapReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else { return false }
+    if reply.status == 200u32 && res.ok && !res.ui_state_b64.is_empty() {
+        let target = s.target.clone()
+        set_ui_state(mut s, target, res.ui_state_b64)
+        if s.phase == "idle" {
+            apply_current_ui(mut s)
+            let _ = redraw_vocat(mut s, mut cmds, true)
+        }
+    }
+    false
+}
+
+priv fn handle_voice_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
+    let parsed: Option<VoiceReplyView> = try {
+        .Some(std.json.decode<VoiceReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else {
+        s.phase = "idle"
+        s.caption = "Voice turn failed."
+        vocat_set_local_status(mut s.vocat, 0u8, "")
+        let _ = redraw_vocat(mut s, mut cmds, true)
+        return true
+    }
+    if reply.status != 200u32 || !res.ok {
+        s.phase = "idle"
+        s.caption = if !res.error.is_empty() { res.error.clone() } else { "Voice turn failed." }
+        vocat_set_local_status(mut s.vocat, 0u8, "")
+        let _ = redraw_vocat(mut s, mut cmds, true)
+        return true
+    }
+    let summary = if !res.transcript.is_empty() {
+        "\"${res.transcript}\" -> ${res.reply}"
+    } else if !res.reply.is_empty() {
+        res.reply.clone()
+    } else {
+        "Done."
+    }
+    if !res.ui_state_b64.is_empty() {
+        let target = s.target.clone()
+        set_ui_state(mut s, target, res.ui_state_b64)
+        let b64 = ui_state_for(s, s.target)
+        vocat_apply_state_b64(mut s.vocat, b64)
+    }
+    let chunks: Vec<str> = if !res.audio_chunks_b64.is_empty() {
+        res.audio_chunks_b64.clone()
+    } else if !res.audio_wav_b64.is_empty() {
+        [res.audio_wav_b64.clone()]
+    } else {
+        []
+    }
+    if chunks.is_empty() {
+        s.phase = "idle"
+        s.caption = summary
+        vocat_set_local_status(mut s.vocat, 0u8, "")
+        let _ = redraw_vocat(mut s, mut cmds, true)
+        return true
+    }
+    s.phase = "speaking"
+    s.caption = summary.clone()
+    vocat_set_local_status(mut s.vocat, 3u8, summary)
+    let _ = redraw_vocat(mut s, mut cmds, true)
+    let payload = "speak\n${std.text.join(chunks, "\n")}"
+    cmds.port("remote-hook", payload)
+    true
+}
+
+priv fn handle_hook_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    if pe.event == "state" {
+        let parsed: Option<SnapshotView> = try {
+            .Some(std.json.decode<SnapshotView>(pe.data)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(snap) = parsed else { return false }
+        s.snapshot = move snap
+        if s.active_tab == "calendar" { refresh_calendar(mut s, mut cmds) }
+        if s.active_tab == "history" { refresh_history(mut s, mut cmds) }
+        return true
+    }
+    if pe.event == "ui_states" {
+        for line in pe.data.split("\n") {
+            if line.is_empty() { continue }
+            let pair = match (try std.text.split_once(line, "\t")) {
+                .Ok(p) => p,
+                .Err(_) => continue,
+            }
+            set_ui_state(mut s, pair.before.trim(), pair.after.trim())
+        }
+        if s.phase == "idle" {
+            let b64 = ui_state_for(s, s.target)
+            if !b64.is_empty() {
+                vocat_apply_state_b64(mut s.vocat, b64)
+                let _ = redraw_vocat(mut s, mut cmds, true)
+            }
+        }
+        return false
+    }
+    if pe.event == "pcm" {
+        if s.phase != "recording" { return false }
+        s.phase = "thinking"
+        s.caption = "Transcribing with Parakeet..."
+        vocat_set_local_status(mut s.vocat, 2u8, "")
+        let _ = redraw_vocat(mut s, mut cmds, true)
+        send_voice(mut s, mut cmds, pe.data)
+        return true
+    }
+    if pe.event == "speak-done" {
+        if s.phase != "speaking" { return false }
+        s.phase = "idle"
+        vocat_set_local_status(mut s.vocat, 0u8, "")
+        let _ = redraw_vocat(mut s, mut cmds, true)
+        return true
+    }
+    if pe.event == "vu" {
+        vocat_set_vu_text(mut s.vocat, pe.data)
+        return false
+    }
+    if pe.event == "error" {
+        s.phase = "idle"
+        s.caption = pe.data.clone()
+        vocat_set_local_status(mut s.vocat, 0u8, "")
+        let _ = redraw_vocat(mut s, mut cmds, true)
+        return true
+    }
+    false
+}
+
+/// Reducer for typed blood-web host events (`bw_notify`).
+pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> bool {
+    match ev {
+        .Frame(req, frame) => {
+            if req == REQ_RAF {
+                s.raf_pending = false
+                let flags = vocat_tick_cmd(mut s, mut cmds, false, frame.dt_ms)
+                vocat_schedule(mut s, mut cmds, flags)
+            }
+            false
+        }
+        .Timeout(req) => {
+            if req == REQ_CLOCK {
+                let dt = s.timeout_ms_pending.to_f64()
+                s.timeout_ms_pending = 0u64
+                let flags = vocat_tick_cmd(mut s, mut cmds, false, dt)
+                vocat_schedule(mut s, mut cmds, flags)
+            }
+            false
+        }
+        .Port(pe) => handle_hook_port(mut s, pe, mut cmds),
+        .FetchOk(id, reply) => {
+            if take_req(mut s.parse_req, id) { return handle_parse_reply(mut s, reply) }
+            if take_req(mut s.import_req, id) { return handle_import_reply(mut s, reply, mut cmds) }
+            if take_req(mut s.cal_req, id) { return handle_cal_reply(mut s, reply) }
+            if take_req(mut s.hist_req, id) { return handle_hist_reply(mut s, reply) }
+            if take_req(mut s.tap_req, id) { return handle_tap_reply(mut s, reply, mut cmds) }
+            if take_req(mut s.voice_req, id) { return handle_voice_reply(mut s, reply, mut cmds) }
+            false
+        }
+        .FetchErr(id, why) => {
+            if take_req(mut s.parse_req, id) {
+                s.parse_in_flight = false
+                s.parse_status = "Network error: ${why}"
+                return true
+            }
+            if take_req(mut s.import_req, id) {
+                s.parse_status = "Network error: ${why}"
+                return true
+            }
+            let _ = take_req(mut s.cal_req, id)
+            let _ = take_req(mut s.hist_req, id)
+            let _ = take_req(mut s.tap_req, id)
+            if take_req(mut s.voice_req, id) {
+                s.phase = "idle"
+                s.caption = "Network error: ${why}"
+                vocat_set_local_status(mut s.vocat, 0u8, "")
+                let _ = redraw_vocat(mut s, mut cmds, true)
+                return true
+            }
+            false
+        }
+        _ => false,
+    }
+}
