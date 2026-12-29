@@ -1633,3 +1633,173 @@ test "core: preemptive speculation guards mutating verbs and accelerates matchin
         assert m.turns_total == 1u64
     }
 }
+
+priv fn serve_mock_silent_llm_once(
+    move box: Shared<Mutex<Option<std.os.Fd>>>,
+    move req_box: Shared<Mutex<str>>,
+) needs { std.sys.Net } {
+    defer Shared.release_mutex(move req_box)
+    defer Shared.release_mutex_with(move box) { move opt =>
+        if move opt is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    }
+    let taken = Shared.with_mutex(box) { mut opt => std.mem.replace(mut opt, .None) }
+    let .Some(listener) = move taken else { return }
+    defer std.sys.Net.close_quiet(move listener)
+    let .Ok(fd) = (try std.sys.Net.accept(listener)) else { return }
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    let _ = try std.sys.Net.recv_upto(fd, mut rx, 8192u64)
+    let req_text = (try rx.to_str()).ok() ?? ""
+    Shared.with_mutex(req_box) { mut dst => dst = req_text }
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+    let _ = try std.sys.Net.send(fd, hdr)
+    let ev1 = "data: {\"choices\":[{\"delta\":{\"content\":\"[silent]\"}}]}\n\n"
+    let _ = try std.sys.Net.send(fd, ev1)
+    let ev_done = "data: [DONE]\n\n"
+    let _ = try std.sys.Net.send(fd, ev_done)
+}
+
+test "core: follow-up guards drop tiny fragments and stop-speaking phrases, cap streak, and tag prompt" {
+    // 1. Clipped fragments and stop-speaking dismissals are silently filtered during follow-up.
+    assert is_follow_up_closer("I")
+    assert is_follow_up_closer("a.")
+    assert is_follow_up_closer("Ha!")
+    assert is_follow_up_closer("Stop speaking")
+    assert is_follow_up_closer("I want you to stop speaking.")
+    assert is_follow_up_closer("Please be quiet")
+    assert is_follow_up_closer("Shut up")
+    assert is_follow_up_closer("Stop talking!")
+    assert !is_follow_up_closer("No")
+    assert !is_follow_up_closer("Stop the timer")
+    assert !is_follow_up_closer("What's the weather tomorrow?")
+
+    // 2. Follow-up streak is capped at MAX_FOLLOW_UP_TURNS (3).
+    assert MAX_FOLLOW_UP_TURNS == 3u32
+
+    // 3. TurnPromptInput.follow_up annotates the Speaker header with [hands-free follow-up].
+    provide { std.sys.Host } {
+        let db = lark_db.LarkDb.open_memory()?
+        defer lark_db.LarkDb.close(move db)
+        let station = db.upsert_station(lark_db.StationUpsert {
+            id: "lounge",
+            name: "Lounge",
+            voice: "kelly",
+            owner_name: "Barry",
+        })?
+        let now_ms = 1_795_651_220_000i64
+        let manual = format_turn_prompt(
+            mut db,
+            TurnPromptInput { text: "What time is it?", station: .Some(station.clone()), follow_up: false },
+            .None,
+            .None,
+            now_ms,
+        )
+        assert manual.starts_with("Speaker: in person (Barry)\n")
+        assert !manual.contains("[hands-free follow-up]")
+
+        let fu = format_turn_prompt(
+            mut db,
+            TurnPromptInput { text: "Barry, you need to hit the switch.", station: .Some(station), follow_up: true },
+            .None,
+            .None,
+            now_ms,
+        )
+        assert fu.starts_with("Speaker: in person (Barry) [hands-free follow-up]\n")
+    }
+}
+
+test "core: follow-up disables preemptive speculation and [silent] side-talk skips SQLite persistence" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), onnx.NoGpuAccel } {
+        let llm_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        let llm_port = match (try std.sys.Net.local_port(llm_listener)) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move llm_listener)
+                fail e
+            }
+        }
+        let llm_box: Shared<Mutex<Option<std.os.Fd>>> = Shared.new_mutex(.Some(move llm_listener))
+        defer Shared.release_mutex_with(move llm_box) { move opt =>
+            if move opt is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        }
+        let req_box: Shared<Mutex<str>> = Shared.new_mutex("")
+        defer Shared.release_mutex(move req_box)
+
+        let auth = lark_llm.AuthStore.new()
+        auth.allow_http_private = true
+        auth.add_override(lark_llm.ProviderOverride {
+            provider_id: "opencode",
+            base_url: "http://127.0.0.1:${llm_port}",
+            api_key: .Some("test-key"),
+            protocol: .OpenAiChat,
+        })
+        let db = lark_db.LarkDb.open_memory()?
+        let brain = lark_llm.Brain.new(lark_llm.BrainConfig {
+            system_prompt: "Concise test assistant.",
+            env_models: lark_llm.ModelPatch { primary: .Some("opencode/test-fast") },
+            include_tools: false,
+        }, auth)
+        let router = Router.new(RouterConfig {}, move db, .None, .Some(move brain))
+        defer {
+            router.close()
+            Router.release(move router)
+        }
+        let _ = router.upsert_station(lark_db.StationUpsert { id: "lounge", name: "Lounge" })?
+        let info = lark_edge.TerminalInfo { id: "vocat-fu-test", board: "vocat", firmware: "0.36.0", width: 360u16, height: 360u16, round: true }
+        let now_ms = 1_795_651_220_000i64
+        router.on_terminal_connected(info, .Some(now_ms))
+
+        // Enter hands-free follow-up Recording mode.
+        let gen = Shared.with_mutex(router.state) { st =>
+            match st.terminals.get_view("vocat-fu-test") {
+                .Some(t) => t.listen_gen,
+                .None => 0u64,
+            }
+        }
+        assert router.try_begin_follow_up("vocat-fu-test", gen, .Some(now_ms + 300i64))
+
+        // 1. Preemptive speculation MUST NOT run during hands-free follow-up.
+        let spec_ran = provide { RouterToolHost(router.tool_host_box()) } {
+            router.on_speculate("vocat-fu-test", "Barry, you need to hit the", .Some(now_ms + 500i64))
+        }
+        assert !spec_ran
+
+        // 2. Even if a stale preemptive entry exists, follow-up on_commit ignores it, sends
+        //    [hands-free follow-up] to the LLM, and skips persisting [silent] side-talk to SQLite.
+        store_preemptive_entry(router, "vocat-fu-test", PreemptiveResult {
+            norm_transcript: normalize_phrase_for_match("Barry, you need to hit the"),
+            created_ms: now_ms + 400i64,
+            reply: "Stale speculative answer.",
+            llm_ms: 120u64,
+        })
+        scope {
+            let llm_task = fork { serve_mock_silent_llm_once(llm_box.share(), req_box.share()) }
+            defer std.tasks.Task.join_ok(move llm_task)
+
+            let ans = provide { RouterToolHost(router.tool_host_box()) } {
+                router.on_commit("vocat-fu-test", "Barry, you need to hit the", .Some(now_ms + 700i64), true)
+            }
+            assert ans.is_none()
+        }
+
+        let captured_req = Shared.with_mutex(req_box) { s => s.clone() }
+        assert captured_req.contains("[hands-free follow-up]")
+
+        let m = router.metrics_summary()
+        assert m.preemptive_hits_total == 0u64
+
+        let (is_idle, hist_count) = Shared.with_mutex(router.state) { mut st =>
+            let idle = match st.terminals.get_view("vocat-fu-test") {
+                .Some(t) => t.mode is .Idle,
+                .None => false,
+            }
+            let msgs = match (try st.db.list_messages(lark_db.MessageQuery { limit: 10i64 })) {
+                .Ok(page) => page.messages.len(),
+                .Err(_) => 99u64,
+            }
+            (idle, msgs)
+        }
+        assert is_idle
+        assert hist_count == 0u64
+    }
+}

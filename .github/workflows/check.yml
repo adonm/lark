@@ -62,7 +62,9 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ~/.cache/blood/*/pkgs
-          key: ${{ runner.os }}-blood-pkgs-v2-${{ hashFiles('blood/package.lock') }}
+          key: ${{ runner.os }}-blood-pkgs-v3-${{ hashFiles('blood/package.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-blood-pkgs-v3-
       - name: Fetch Blood dependencies
         run: |
           cd blood
@@ -73,16 +75,16 @@ jobs:
           unset CC
           mkdir -p bin
           blood build lark_cli.main -o bin/lark
-      - name: Install bandage v0.2.0
+      - name: Install bandage v0.2.1
         run: |
           set -euo pipefail
           dest="$HOME/.local/bin"
           mkdir -p "$dest"
           archive="$RUNNER_TEMP/bandage-linux-x86_64.tar.gz"
           curl -fsSL -o "$archive" \
-            https://github.com/anveld-dev/bandage/releases/download/v0.2.0/bandage-linux-x86_64.tar.gz
+            https://github.com/anveld-dev/bandage/releases/download/v0.2.1/bandage-linux-x86_64.tar.gz
           printf '%s  %s\n' \
-            '43d508a6e057efebcef180f60c52d5eec6c434164974324547af03bab940138d' \
+            '92348da06fc14528dc875fb6c1228c603b8c05235d4ddd63274ee32e7fdd3328' \
             "$archive" | sha256sum -c -
           tar -xzf "$archive" -C "$dest" bandage
           chmod +x "$dest/bandage"
@@ -144,7 +146,9 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ~/.cache/blood/*/pkgs
-          key: ${{ runner.os }}-blood-pkgs-v2-${{ hashFiles('blood/package.lock') }}
+          key: ${{ runner.os }}-blood-pkgs-v3-${{ hashFiles('blood/package.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-blood-pkgs-v3-
       - name: Build lark CLI
         run: |
           cd blood

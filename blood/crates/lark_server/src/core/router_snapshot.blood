@@ -183,6 +183,7 @@ pub struct TurnPromptInput {
     pub speaker: Option<str> = .None,
     pub event: Option<str> = .None,
     pub reply_to: Option<str> = .None,
+    pub follow_up: bool = false,
 }
 
 /// Hardware summary returned by `Router.hardware_info`.
@@ -542,7 +543,8 @@ pub fn format_turn_prompt(
                 "in person"
             }
             let speaker = turn.speaker ?? default_speaker
-            "Speaker: ${speaker}${reply_suffix}"
+            let follow_up_suffix = if turn.follow_up { " [hands-free follow-up]" } else { "" }
+            "Speaker: ${speaker}${reply_suffix}${follow_up_suffix}"
         }
     }
     let footer = format_state_footer(mut db, turn.station, terminal, weather_opt, now_ms, tz_offset_secs, tz_name)

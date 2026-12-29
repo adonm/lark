@@ -73,7 +73,7 @@ pub enum TerminalMode {
     Custom { title: str = "" },
 }
 
-pub const MAX_FOLLOW_UP_TURNS: u32 = 5u32
+pub const MAX_FOLLOW_UP_TURNS: u32 = 3u32
 pub const FOLLOW_UP_SETTLE_MS: u64 = 280u64
 pub const TAP_CHIME_SETTLE_MS: u64 = 135u64
 

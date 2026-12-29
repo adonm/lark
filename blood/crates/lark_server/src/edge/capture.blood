@@ -19,8 +19,8 @@ pub const ENERGY_VAD_THRESHOLD: f64 = 350.0
 pub const FOLLOW_UP_IDLE_MS: u64 = 6000
 pub const FOLLOW_UP_MIN_SPEECH_WINDOWS: u64 = 4
 pub const FOLLOW_UP_MIN_VOICED_FRAMES: u64 = 4
-pub const FOLLOW_UP_PROX_RATIO: f64 = 0.12
-pub const FOLLOW_UP_PROX_MAX_RMS: f64 = 220.0
+pub const FOLLOW_UP_PROX_RATIO: f64 = 0.16
+pub const FOLLOW_UP_PROX_MAX_RMS: f64 = 260.0
 
 priv const SPEECH_ENERGY_RATIO: f64 = 0.12
 priv const GATE_MARGIN: f64 = 5.0

@@ -113,9 +113,10 @@ pub fn Router.on_speculate(
     let prep: Option<(str, str)> = Shared.with_mutex(r.state) { mut st =>
         if st.closed { return .None }
         let .Some(t) = st.terminals.get_view(terminal_id) else { return .None }
-        // Only speculate while actively recording a non-intercom turn without an armed DC reply.
+        // Only speculate while actively recording a manual (non-follow-up), non-intercom turn
+        // without an armed DC reply. Hands-free follow-ups must wait for full commit + gating.
         let rec_ok = match t.mode {
-            .Recording { intercom_target: .None, .. } => true,
+            .Recording { intercom_target: .None, follow_up: false, .. } => true,
             _ => false,
         }
         if !rec_ok { return .None }

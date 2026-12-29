@@ -72,10 +72,24 @@ pub fn parse_confirm_reply(raw_reply: str) -> Option<str> {
     .Some(if rest.is_empty() { "Done." } else { rest })
 }
 
-/// Returns `true` when a hands-free follow-up utterance is a short dismissal or conversational
-/// backchannel that should silently return to Idle without invoking the LLM.
+/// Returns `true` when a hands-free follow-up utterance is a tiny fragment, short dismissal,
+/// stop-speaking command, or conversational backchannel that should silently return to Idle
+/// without invoking the LLM.
 pub fn is_follow_up_closer(transcript: str) -> bool {
     let norm = normalize_phrase_for_match(transcript)
+    // Drop clipped single-character fragments (e.g. "I", "a") that cannot be standalone queries.
+    if norm.len() < 2u64 {
+        return true
+    }
+    if norm.contains("stop speaking")
+        || norm.contains("stop talking")
+        || norm.contains("stop listening")
+        || norm.contains("be quiet")
+        || norm.contains("shut up")
+        || norm.contains("don't talk")
+        || norm.contains("dont talk") {
+        return true
+    }
     match norm {
         "never mind" | "nevermind" | "that's all" | "thats all"
         | "nothing" | "cancel" | "no thanks" | "no thank you"
@@ -84,6 +98,8 @@ pub fn is_follow_up_closer(transcript: str) -> bool {
         | "thank you so much" | "thanks a lot"
         | "okay thanks" | "ok thanks"
         | "ok" | "okay" | "mm-hmm" | "mmhmm" | "mhm" | "uh-huh" | "uh huh"
+        | "uh" | "um" | "mm" | "oh" | "ah" | "eh" | "hm" | "ha" | "huh" | "whoa" | "wow"
+        | "stop" | "stop it" | "please stop" | "quiet" | "quiet please" | "hush" | "shush"
         | "yeah" | "yep" | "yup" | "cool" | "got it" | "alright" | "all right"
         | "sure" | "nice" | "great" | "sounds good" => true,
         _ => false,
@@ -751,8 +767,8 @@ pub fn Router.on_commit(
         }
     }
 
-    // Entry 2.5: Preemptive speculative LLM hit (already completed during endpointing).
-    if !armed_reply {
+    // Entry 2.5: Preemptive speculative LLM hit (manual taps only; never bypass follow-up gating).
+    if !armed_reply && !eff_follow_up {
         if take_preemptive_hit(r, terminal_id, transcript, now_ms) is .Some(hit) {
             let hit_t0 = std.perf.now_ns()
             r.metrics.turns_total.inc()
@@ -811,7 +827,12 @@ pub fn Router.on_commit(
         }
         format_turn_prompt(
             mut st.db,
-            TurnPromptInput { text: transcript.clone(), station: .Some(station.clone()), reply_to },
+            TurnPromptInput {
+                text: transcript.clone(),
+                station: .Some(station.clone()),
+                reply_to,
+                follow_up: eff_follow_up,
+            },
             st.terminals.get_view(terminal_id),
             st.weather.clone(),
             now_ms,
@@ -1070,18 +1091,18 @@ pub fn Router.on_commit(
     } else {
         full.clone()
     }
-    Shared.with_mutex(r.state) { mut st =>
-        if (try st.db.append_message(lark_db.Message {
-            id: "turn:${terminal_id}:${now_ms}:user",
-            station_id: station.id.clone(),
-            role: "user",
-            sender,
-            text: transcript.clone(),
-            source: "voice",
-            channel: "in_person",
-            ts_ms: now_ms,
-        })) is .Err(_) { () }
-        if !final_spoken.is_empty() {
+    if !final_spoken.is_empty() {
+        Shared.with_mutex(r.state) { mut st =>
+            if (try st.db.append_message(lark_db.Message {
+                id: "turn:${terminal_id}:${now_ms}:user",
+                station_id: station.id.clone(),
+                role: "user",
+                sender,
+                text: transcript.clone(),
+                source: "voice",
+                channel: "in_person",
+                ts_ms: now_ms,
+            })) is .Err(_) { () }
             if (try st.db.append_message(lark_db.Message {
                 id: "turn:${terminal_id}:${now_ms + 1i64}:reply",
                 station_id: station.id.clone(),

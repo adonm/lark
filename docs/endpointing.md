@@ -56,7 +56,7 @@ speaks `"I didn't catch that."` and resets without creating an assistant turn.
   `REC_CTRL(Cancel, session)`. The host waits for `REC_END` before starting
   playback or a new recording. The firmware watchdog enforces the 60 s cap and
   closes the mic on Stop, Cancel, or disconnect.
-- Playback completion returns to idle; the mic never reopens without a tap.
+- After a spoken LLM answer (unless the station disabled `auto_listen`, the terminal is muted, the reply ended with `[done]` or a closing phrase, or the 3-turn hands-free follow-up cap is reached), Lark waits `280 ms` for acoustic settle and opens a guarded 6 s hands-free follow-up window without a chime. Follow-up applies a proximity RMS floor (`max(min(last_tap_rms * 0.16, 260), room_floor * 1.5)`), disables preemptive speculation, drops tiny fragments/backchannels/stop-speaking phrases before the LLM, tags the prompt with `[hands-free follow-up]`, and silently discards `[silent]` replies without persisting them to history.
 
 `GET /api/diagnostics` reports each terminal's `recording`, `busy`, `speaking`,
 and active screen state.
