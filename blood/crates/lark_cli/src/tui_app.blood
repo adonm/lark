@@ -509,7 +509,7 @@ priv fn memory_matches_filter(item: MemoryItem, filter: str) -> bool {
 
 priv fn render_sidebar(state: TuiState, mut v: tui.View<TuiMsg>) {
     let th: tui.Theme = v.theme()
-    let border_col: tui.Color = if state.focus is TuiFocus.Sidebar { th.border_focus } else { th.border }
+    let border_col: ui.tokens.PackedColor = if state.focus is TuiFocus.Sidebar { th.border_focus } else { th.border }
     tui.kit.panel(
         mut v,
         "sidebar",
@@ -528,17 +528,17 @@ priv fn render_sidebar(state: TuiState, mut v: tui.View<TuiMsg>) {
             for i in 0u64..state.stations.len() {
                 let s: StationInfo = state.stations[i]
                 let selected: bool = i == state.selected_station
-                let bg: tui.Color = if selected { th.selected } else { tui.Color {} }
+                let bg: ui.tokens.PackedColor = if selected { th.selected } else { ui.tokens.PackedColor.default() }
                 v.indexed(i) { v =>
                     v.col_keyed("st", width: .Fill, background: bg, padding: .x(1)) { v =>
                         v.row(width: .Fill, gap: 1) { v =>
                             let dot: str = if s.online { "●" } else { "○" }
-                            let dot_fg: tui.Color = if s.online { th.ok.foreground } else { th.faint.foreground }
+                            let dot_fg: ui.tokens.PackedColor = if s.online { th.ok.foreground } else { th.faint.foreground }
                             v.text(dot, foreground: dot_fg, bold: s.online)
                             let title: str = if !s.name.is_empty() { s.name } else { s.id }
                             v.text_untrusted(title, foreground: th.text.foreground, bold: selected)
                             v.spacer(.Fill, .fixed(1))
-                            let state_fg: tui.Color = if s.online { th.accent.foreground } else { th.quiet.foreground }
+                            let state_fg: ui.tokens.PackedColor = if s.online { th.accent.foreground } else { th.quiet.foreground }
                             v.text_untrusted(s.live_state, foreground: state_fg)
                         }
                         if !s.owner_name.is_empty() {
@@ -549,7 +549,7 @@ priv fn render_sidebar(state: TuiState, mut v: tui.View<TuiMsg>) {
                             if t.station_id == s.id {
                                 let dev: str = if !t.board.is_empty() { t.board } else { t.id }
                                 let vol_str: str = if t.volume > 0 { " vol:${t.volume}%" } else { "" }
-                                let tfg: tui.Color = if t.online { th.quiet.foreground } else { th.faint.foreground }
+                                let tfg: ui.tokens.PackedColor = if t.online { th.quiet.foreground } else { th.faint.foreground }
                                 v.text_untrusted("  $dev$vol_str", foreground: tfg)
                                 if t.battery_pct >= 0 || t.has_rssi || t.has_temp {
                                     let tel: str = format_terminal_telemetry(t)
@@ -598,7 +598,7 @@ priv fn render_chat_tab(mut state: TuiState, mut v: tui.View<TuiMsg>) {
         let start: u64 = if total > 16 { total - 16 } else { 0 }
         for i in start..total {
             let line: ChatLine = state.chat_log[i]
-            let tag_fg: tui.Color = if line.kind == "intercom" {
+            let tag_fg: ui.tokens.PackedColor = if line.kind == "intercom" {
                 th.warn.foreground
             } else if line.kind == "reply" {
                 th.ok.foreground
@@ -615,7 +615,7 @@ priv fn render_chat_tab(mut state: TuiState, mut v: tui.View<TuiMsg>) {
         }
         v.spacer(.Fill, .Fill)
     }
-    let input_border: tui.Color = if state.focus is TuiFocus.Input { th.border_focus } else { th.border }
+    let input_border: ui.tokens.PackedColor = if state.focus is TuiFocus.Input { th.border_focus } else { th.border }
     let placeholder: str = if state.focus is TuiFocus.Input {
         "Message $target_name, or /say /ask /intercom all ..."
     } else {
@@ -684,7 +684,7 @@ priv fn render_memory_tab(mut state: TuiState, mut v: tui.View<TuiMsg>) {
         }
         v.spacer(.Fill, .Fill)
     }
-    let input_border: tui.Color = if state.focus is TuiFocus.Input { th.border_focus } else { th.border }
+    let input_border: ui.tokens.PackedColor = if state.focus is TuiFocus.Input { th.border_focus } else { th.border }
     tui.text_input_themed(
         mut v,
         "mem_input",
@@ -747,7 +747,7 @@ priv fn render_timers_tab(state: TuiState, mut v: tui.View<TuiMsg>) {
             } else {
                 for i in 0u64..state.health.models.len() {
                     let mh: ModelHealth = state.health.models[i]
-                    let fg: tui.Color = if mh.state == "ready" { th.ok.foreground } else { th.warn.foreground }
+                    let fg: ui.tokens.PackedColor = if mh.state == "ready" { th.ok.foreground } else { th.warn.foreground }
                     v.text_untrusted("  ${mh.name}: ${mh.state}", foreground: fg)
                 }
             }
@@ -801,7 +801,7 @@ pub fn render_tui_view(mut state: TuiState, mut v: tui.View<TuiMsg>) {
         tui.kit.status_bar(mut v, "top_bar", left_status, right_status)
         v.row_keyed("body", width: .Fill, height: .Fill, gap: 1, padding: .x(1)) { v =>
             render_sidebar(state, mut v)
-            let main_border: tui.Color = if !(state.focus is TuiFocus.Sidebar) { th.border_focus } else { th.border }
+            let main_border: ui.tokens.PackedColor = if !(state.focus is TuiFocus.Sidebar) { th.border_focus } else { th.border }
             v.col_keyed("main_pane", width: .Fill, height: .Fill, border: .Rounded, border_color: main_border, padding: .x(1), gap: 1) { v =>
                 let tab_items: Vec<tui.kit.TabItem> = [
                     tui.kit.TabItem { label: "1 Chat / Intercom" },

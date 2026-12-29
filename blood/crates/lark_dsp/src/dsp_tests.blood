@@ -207,10 +207,12 @@ test "WAV decode rejects malformed and unsupported inputs cleanly" {
     }
     assert missing_ok
 
-    // Unsupported IEEE float format (format = 3, bits = 32)
+    // Unsupported IEEE float format (format = 3, bits = 32, block_align = 4)
     let float_wav = encode_wav16([0u8, 0u8, 0u8, 0u8], 16000)
     let fbuf = std.bytes.Bytes.from_vec(move float_wav)
     fbuf.put_u16_le(20, 3)
+    fbuf.put_u32_le(28, 64000)
+    fbuf.put_u16_le(32, 4)
     fbuf.put_u16_le(34, 32)
     let fvec = std.bytes.Bytes.into_vec(move fbuf)
     let unsup_ok = try {

@@ -12,29 +12,25 @@ pub fn bw_open_entry(entry: [u8], state: [u8]) -> u64 {
     std.hot.box_new<web.IslandHost<State, Msg>>(web.IslandHost.new<State, Msg>(init_state(state_json)))
 }
 
-@export("bw_close")
-pub fn bw_close(handle: u64) -> u32 {
+priv fn close_host(handle: u64) -> u32 {
     if std.hot.try_box_drop<web.IslandHost<State, Msg>>(handle) { 1u32 } else { 0u32 }
 }
 
-@export("bw_mount")
-pub fn bw_mount(handle: u64, mut out: [u8]) -> u32 {
+priv fn mount_host(handle: u64, mut out: [u8]) -> u32 {
     let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
     let n = h.mount_with(init, draw, mut out)
     let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
     n
 }
 
-@export("bw_resume")
-pub fn bw_resume(handle: u64, mut out: [u8]) -> u32 {
+priv fn resume_host(handle: u64, mut out: [u8]) -> u32 {
     let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
     let n = h.resume_with(init, draw, mut out)
     let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
     n
 }
 
-@export("bw_event")
-pub fn bw_event(handle: u64, slot: u32, payload: [u8], mut out: [u8]) -> u32 {
+priv fn dispatch_event(handle: u64, slot: u32, payload: [u8], mut out: [u8]) -> u32 {
     let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
     let value = std.text.from_utf8_lossy(payload)
     let n = h.dispatch(slot, value, on, draw, mut out)
@@ -42,8 +38,7 @@ pub fn bw_event(handle: u64, slot: u32, payload: [u8], mut out: [u8]) -> u32 {
     n
 }
 
-@export("bw_notify")
-pub fn bw_notify(handle: u64, kind: u32, req_id: u32, payload: [u8], mut out: [u8]) -> u32 {
+priv fn dispatch_notify(handle: u64, kind: u32, req_id: u32, payload: [u8], mut out: [u8]) -> u32 {
     let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
     let raw = std.text.from_utf8_lossy(payload)
     h.cmds.clear()
@@ -53,12 +48,41 @@ pub fn bw_notify(handle: u64, kind: u32, req_id: u32, payload: [u8], mut out: [u
     n
 }
 
-@export("bw_flush")
-pub fn bw_flush(handle: u64, mut out: [u8]) -> u32 {
+priv fn flush_host(handle: u64, mut out: [u8]) -> u32 {
     let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
     let n = h.flush(mut out)
     let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
     n
+}
+
+@export("bw_close")
+pub fn bw_close(handle: u64) -> u32 {
+    close_host(handle)
+}
+
+@export("bw_mount")
+pub fn bw_mount(handle: u64, mut out: [u8]) -> u32 {
+    mount_host(handle, mut out)
+}
+
+@export("bw_resume")
+pub fn bw_resume(handle: u64, mut out: [u8]) -> u32 {
+    resume_host(handle, mut out)
+}
+
+@export("bw_event")
+pub fn bw_event(handle: u64, slot: u32, payload: [u8], mut out: [u8]) -> u32 {
+    dispatch_event(handle, slot, payload, mut out)
+}
+
+@export("bw_notify")
+pub fn bw_notify(handle: u64, kind: u32, req_id: u32, payload: [u8], mut out: [u8]) -> u32 {
+    dispatch_notify(handle, kind, req_id, payload, mut out)
+}
+
+@export("bw_flush")
+pub fn bw_flush(handle: u64, mut out: [u8]) -> u32 {
+    flush_host(handle, mut out)
 }
 
 @export("bw_root")
@@ -67,12 +91,12 @@ pub fn root(flag: u32) -> u32 {
         let empty: [u8; 0] = []
         let scratch: [u8; 64] = [0u8; 64]
         let h = std.hot.box_new<web.IslandHost<State, Msg>>(web.IslandHost.new<State, Msg>(State {}))
-        let _ = bw_mount(h, mut scratch)
-        let _ = bw_resume(h, mut scratch)
-        let _ = bw_event(h, 0u32, empty, mut scratch)
-        let _ = bw_notify(h, 0u32, 0u32, empty, mut scratch)
-        let _ = bw_flush(h, mut scratch)
-        let _ = bw_close(h)
+        let _ = mount_host(h, mut scratch)
+        let _ = resume_host(h, mut scratch)
+        let _ = dispatch_event(h, 0u32, empty, mut scratch)
+        let _ = dispatch_notify(h, 0u32, 0u32, empty, mut scratch)
+        let _ = flush_host(h, mut scratch)
+        let _ = close_host(h)
     }
     0x4257_4f50u32
 }

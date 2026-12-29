@@ -1,5 +1,5 @@
 Workspace {
-    toolchain: "0.0.25"
+    toolchain: "0.0.26"
     members: ["crates/*"]
     grants: [
         Grant { via: ["deltachat", "imap"], caps: [.Clock, .Fs, .Net, .Random] }
@@ -8,6 +8,5 @@ Workspace {
         Grant { via: ["deltachat", "smtp"], caps: [.Clock, .Fs, .Net, .Random] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-        Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }
     ]
 }

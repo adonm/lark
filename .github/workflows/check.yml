@@ -36,22 +36,22 @@ jobs:
         id: blood-cache
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ~/.blood/toolchains/v0.0.25
-          key: ${{ runner.os }}-blood-v0.0.25-v2
-      - name: Install Blood v0.0.25
+          path: ~/.blood/toolchains/v0.0.26
+          key: ${{ runner.os }}-blood-v0.0.26-v2
+      - name: Install Blood v0.0.26
         env:
           CACHE_HIT: ${{ steps.blood-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          dest="$HOME/.blood/toolchains/v0.0.25"
+          dest="$HOME/.blood/toolchains/v0.0.26"
           if [[ "$CACHE_HIT" != "true" || ! -x "$dest/blood" || ! -s "$dest/std-store/sysroot.k2" ]]; then
             rm -rf "$dest"
             mkdir -p "$dest"
-            archive="$RUNNER_TEMP/blood-0.0.25-linux-x86_64.tar.gz"
+            archive="$RUNNER_TEMP/blood-0.0.26-linux-x86_64.tar.gz"
             curl -fsSL -o "$archive" \
-              https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
+              https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
             printf '%s  %s\n' \
-              '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84' \
+              '48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6' \
               "$archive" | sha256sum -c -
             tar -xzf "$archive" -C "$dest"
           fi
@@ -104,8 +104,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      BLOOD_ESP_REV: ede08f9fd917e1f355aa971e96735c1017cb5433
-      BLOOD_VERSION: '0.0.25'
+      BLOOD_ESP_REV: bdc00077641c859ccb14045034be1439640b0369
+      BLOOD_VERSION: '0.0.26'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -133,7 +133,7 @@ jobs:
             curl -fsSL -o "$archive" \
               "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$(basename "$archive")"
             printf '%s  %s\n' \
-              '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84' \
+              '48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6' \
               "$archive" | sha256sum -c -
             tar -xzf "$archive" -C "$dest"
           fi
