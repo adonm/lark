@@ -354,8 +354,8 @@ Lock {
       name: "web"
       url: "https://github.com/anomalyco/blood-web.git"
       version: "0.1.0"
-      commit: "c5a040364734a80a847bca44cd63f6c66fcfdd15"
-      hash: "blake3:ebb267df2562f6ff08e1df16f9bc0e5ba3b7aa92c6f5f8981ea360aadf3e427d"
+      commit: "49f7dca595840836a4edbdd2894113de9f5e3cd0"
+      hash: "blake3:fc8598f6f1a81f7930641498fe3708a463f8584008f437c8ba5a8e44958d5d20"
       path: "pkg/web"
     }
     LockedDep {

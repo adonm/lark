@@ -4,6 +4,7 @@ namespace lark_wasm
 
 pub const REQ_RAF: u32 = 1u32
 pub const REQ_CLOCK: u32 = 2u32
+pub const REQ_WALL_CLOCK: u32 = 3u32
 
 pub const VOCAT_TICK_DIRTY: u32 = 1u32
 pub const VOCAT_TICK_NEEDS_ANIM: u32 = 2u32
@@ -22,6 +23,8 @@ pub struct VocatState {
     pub last_pressed: i32 = -1i32
     pub last_minute: i64 = -1i64
     pub last_timer_sec: i64 = -1i64
+    pub clock_anchor_ms: i64 = 0i64
+    pub last_clock_ms: i64 = 0i64
     pub needs_full: bool = true
     pub vu_dirty: bool = false
     pub pressed_idx: i32 = -1i32
@@ -86,6 +89,7 @@ priv fn vocat_emit_rect(
     let rgba = blit_dirty_rgba(fb, dirty)
     if rgba.is_empty() { return }
     let c = web.Canvas2d.new()
+    c.smoothing(false)
     c.put_rgba(x0.to_u32(), y0.to_u32(), w.to_u32(), h.to_u32(), rgba.view_of())
     cmds.canvas2d_owned("#vocat-canvas", web.Canvas2d.to_vec(c))
 }
@@ -101,9 +105,36 @@ pub fn vocat_apply_state_b64(mut v: VocatState, b64_raw: str) {
     let .Some(next_ui) = lark_ui.decode_ui_state(raw.view_of()) else { return }
     v.ui = move next_ui
     v.elapsed_ms = 0u64
+    v.clock_anchor_ms = 0i64
     v.needs_full = true
     v.last_minute = -1i64
     v.last_timer_sec = -1i64
+}
+
+/// Anchors or advances VoCat wall time using the browser's real `ClockEvent`, avoiding
+/// timeout drift when tabs are throttled or the device wakes from sleep.
+pub fn vocat_sync_clock(mut v: VocatState, clk: web.ClockEvent) {
+    if clk.epoch_ms <= 0.0 { return }
+    let now_ms = clk.epoch_ms.to_i64()
+    v.last_clock_ms = now_ms
+    if v.ui.unix_ms <= 0i64 {
+        v.ui.unix_ms = now_ms
+        v.ui.tz_offset_secs = (0i64 - clk.tz_offset_min.to_i64()) * 60i64
+        v.elapsed_ms = 0u64
+        v.clock_anchor_ms = now_ms
+        v.needs_full = true
+        return
+    }
+    if v.clock_anchor_ms <= 0i64 {
+        v.clock_anchor_ms = now_ms - v.elapsed_ms.to_i64()
+        return
+    }
+    if now_ms > v.clock_anchor_ms {
+        let wall_elapsed = (now_ms - v.clock_anchor_ms).to_u64()
+        if wall_elapsed > v.elapsed_ms {
+            v.elapsed_ms = wall_elapsed
+        }
+    }
 }
 
 /// Locally overrides home status (1=recording, 2=thinking, 3=speaking, 0=idle) for tactile feedback.
@@ -275,10 +306,14 @@ pub fn vocat_schedule(mut s: State, mut cmds: web.Cmds<Msg>, flags: u32) {
         return
     }
     if timer_active {
-        cmds.timeout(REQ_CLOCK, TIMER_POLL_MS)
-        s.timeout_ms_pending = TIMER_POLL_MS.to_u64()
+        if s.timeout_ms_pending == 0u64 || s.timeout_ms_pending > TIMER_POLL_MS.to_u64() {
+            cmds.timeout(REQ_CLOCK, TIMER_POLL_MS)
+            s.timeout_ms_pending = TIMER_POLL_MS.to_u64()
+        }
         return
     }
-    cmds.timeout(REQ_CLOCK, CLOCK_POLL_MS)
-    s.timeout_ms_pending = CLOCK_POLL_MS.to_u64()
+    if s.timeout_ms_pending == 0u64 {
+        cmds.timeout(REQ_CLOCK, CLOCK_POLL_MS)
+        s.timeout_ms_pending = CLOCK_POLL_MS.to_u64()
+    }
 }

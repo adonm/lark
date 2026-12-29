@@ -1,6 +1,13 @@
 /// Pure blood-web `View` renderer shared by server SSR and the browser WASM island.
 namespace lark_wasm
 
+priv const MEMO_HEADER: u64 = 1u64
+priv const MEMO_FOOTER: u64 = 2u64
+priv const MEMO_CAL_UPCOMING: u64 = 3u64
+priv const MEMO_NOTES_LIST: u64 = 4u64
+priv const MEMO_HISTORY_LIST: u64 = 5u64
+priv const MEMO_SETTINGS_METRICS: u64 = 6u64
+
 priv fn hidden_fields(mut v: web.View<Msg>, csrf: str, action: str, tab: str) {
     v.input { v => v.type_attr("hidden"); v.name_attr("csrf_token"); v.attr("value", csrf.clone()) }
     v.input { v => v.type_attr("hidden"); v.name_attr("action"); v.attr("value", action.clone()) }
@@ -90,30 +97,32 @@ priv fn draw_hook(s: State, mut v: web.View<Msg>) {
 }
 
 priv fn draw_header(s: State, mut v: web.View<Msg>) {
-    let online = online_count(s.snapshot)
-    v.header { v =>
-        v.id("header-status")
-        v.class("top-header")
-        v.a("#main-heading") { v =>
-            v.class("skip-link visually-hidden")
-            v.text("Skip to content")
-        }
-        v.div { v =>
-            v.class("brand-mark")
+    v.memo(MEMO_HEADER, s.snapshot_rev) { v =>
+        let online = online_count(s.snapshot)
+        v.header { v =>
+            v.id("header-status")
+            v.class("top-header")
+            v.a("#main-heading") { v =>
+                v.class("skip-link visually-hidden")
+                v.text("Skip to content")
+            }
+            v.div { v =>
+                v.class("brand-mark")
+                v.span { v =>
+                    v.class("led-dot")
+                    v.attr("data-online", if online > 0u64 { "true" } else { "false" })
+                    v.aria_hidden()
+                }
+                v.h1 { v =>
+                    v.id("main-heading")
+                    v.tabindex("-1")
+                    v.text("Lark Household")
+                }
+            }
             v.span { v =>
-                v.class("led-dot")
-                v.attr("data-online", if online > 0u64 { "true" } else { "false" })
-                v.aria_hidden()
+                v.class("weather-chip")
+                v.text(weather_label(s))
             }
-            v.h1 { v =>
-                v.id("main-heading")
-                v.tabindex("-1")
-                v.text("Lark Household")
-            }
-        }
-        v.span { v =>
-            v.class("weather-chip")
-            v.text(weather_label(s))
         }
     }
 }
@@ -564,55 +573,57 @@ priv fn draw_station_card(s: State, st: StationView, idx: u32, mut v: web.View<M
 
 priv fn draw_calendar_tab(s: State, mut v: web.View<Msg>) {
     let cal = s.calendar
-    v.section { v =>
-        v.class("card")
-        v.div { v =>
-            v.class("card-head")
-            v.h2 { v => v.class("card-title"); v.text("Upcoming Schedule (${cal.upcoming.len()})") }
-            v.span { v => v.class("meta-line"); v.text("Today: ${cal.today}") }
-        }
-        if cal.upcoming.is_empty() {
-            v.p { v => v.class("empty"); v.text("Nothing on the household calendar for the next 30 days.") }
-        } else {
-            v.ul { v =>
-                v.class("item-list")
-                v.role("list")
-                for occ in cal.upcoming {
-                    let day_tag = if occ.date == cal.today {
-                        "Today"
-                    } else if !cal.tomorrow.is_empty() && occ.date == cal.tomorrow {
-                        "Tomorrow"
-                    } else {
-                        "${occ.weekday} ${occ.date}"
-                    }
-                    let time_s = if occ.start_time.is_empty() { "All day" } else { occ.start_time.clone() }
-                    let detail_parts: Vec<str> = [day_tag, time_s]
-                    if !occ.who.is_empty() { detail_parts.push(occ.who.clone()) }
-                    if !occ.location.is_empty() { detail_parts.push(occ.location.clone()) }
-                    v.li { v =>
-                        v.class("item-row")
-                        v.div { v =>
-                            v.class("item-main")
-                            v.div { v =>
-                                v.class("item-title")
-                                v.text(occ.title.clone())
-                                if !occ.r#recur.is_empty() {
-                                    v.text(" ")
-                                    v.span { v => v.class("badge"); v.text(occ.r#recur.clone()) }
-                                }
-                            }
-                            v.p { v => v.class("item-detail"); v.text(std.text.join(detail_parts, " · ")) }
+    v.memo(MEMO_CAL_UPCOMING, s.calendar_rev) { v =>
+        v.section { v =>
+            v.class("card")
+            v.div { v =>
+                v.class("card-head")
+                v.h2 { v => v.class("card-title"); v.text("Upcoming Schedule (${cal.upcoming.len()})") }
+                v.span { v => v.class("meta-line"); v.text("Today: ${cal.today}") }
+            }
+            if cal.upcoming.is_empty() {
+                v.p { v => v.class("empty"); v.text("Nothing on the household calendar for the next 30 days.") }
+            } else {
+                v.ul { v =>
+                    v.class("item-list")
+                    v.role("list")
+                    for occ in cal.upcoming {
+                        let day_tag = if occ.date == cal.today {
+                            "Today"
+                        } else if !cal.tomorrow.is_empty() && occ.date == cal.tomorrow {
+                            "Tomorrow"
+                        } else {
+                            "${occ.weekday} ${occ.date}"
                         }
-                        v.form { v =>
-                            v.attr("method", "post")
-                            v.attr("action", "/remote/action")
-                            hidden_fields(mut v, s.token.clone(), "calendar_delete", "calendar")
-                            v.input { v => v.type_attr("hidden"); v.name_attr("event_id"); v.attr("value", occ.event_id.clone()) }
-                            v.button { v =>
-                                v.type_attr("submit")
-                                v.class("btn-danger")
-                                v.aria_label("Delete ${occ.title}")
-                                v.text("Delete")
+                        let time_s = if occ.start_time.is_empty() { "All day" } else { occ.start_time.clone() }
+                        let detail_parts: Vec<str> = [day_tag, time_s]
+                        if !occ.who.is_empty() { detail_parts.push(occ.who.clone()) }
+                        if !occ.location.is_empty() { detail_parts.push(occ.location.clone()) }
+                        v.li { v =>
+                            v.class("item-row")
+                            v.div { v =>
+                                v.class("item-main")
+                                v.div { v =>
+                                    v.class("item-title")
+                                    v.text(occ.title.clone())
+                                    if !occ.r#recur.is_empty() {
+                                        v.text(" ")
+                                        v.span { v => v.class("badge"); v.text(occ.r#recur.clone()) }
+                                    }
+                                }
+                                v.p { v => v.class("item-detail"); v.text(std.text.join(detail_parts, " · ")) }
+                            }
+                            v.form { v =>
+                                v.attr("method", "post")
+                                v.attr("action", "/remote/action")
+                                hidden_fields(mut v, s.token.clone(), "calendar_delete", "calendar")
+                                v.input { v => v.type_attr("hidden"); v.name_attr("event_id"); v.attr("value", occ.event_id.clone()) }
+                                v.button { v =>
+                                    v.type_attr("submit")
+                                    v.class("btn-danger")
+                                    v.aria_label("Delete ${occ.title}")
+                                    v.text("Delete")
+                                }
                             }
                         }
                     }
@@ -917,34 +928,36 @@ priv fn draw_notes_tab(s: State, mut v: web.View<Msg>) {
             v.button { v => v.type_attr("submit"); v.text("Save Note") }
         }
     }
-    v.section { v =>
-        v.class("card")
-        v.h2 { v => v.class("card-title"); v.text("Shared Household Notes (${snap.memories.len()})") }
-        if snap.memories.is_empty() {
-            v.p { v => v.class("empty"); v.text("No shared notes saved yet.") }
-        } else {
-            v.ul { v =>
-                v.class("item-list")
-                v.role("list")
-                for m in snap.memories {
-                    v.li { v =>
-                        v.class("item-row")
-                        v.div { v =>
-                            v.class("item-main")
-                            v.div { v => v.class("item-title"); v.text(m.key.clone()) }
-                            v.p { v => v.class("item-detail"); v.text(memory_display(m.value)) }
-                        }
-                        v.form { v =>
-                            v.attr("method", "post")
-                            v.attr("action", "/remote/action")
-                            hidden_fields(mut v, s.token.clone(), "memory_delete", "notes")
-                            v.input { v => v.type_attr("hidden"); v.name_attr("scope"); v.attr("value", m.scope.clone()) }
-                            v.input { v => v.type_attr("hidden"); v.name_attr("key"); v.attr("value", m.key.clone()) }
-                            v.button { v =>
-                                v.type_attr("submit")
-                                v.class("btn-danger")
-                                v.aria_label("Delete ${m.key} note")
-                                v.text("Delete")
+    v.memo(MEMO_NOTES_LIST, s.snapshot_rev) { v =>
+        v.section { v =>
+            v.class("card")
+            v.h2 { v => v.class("card-title"); v.text("Shared Household Notes (${snap.memories.len()})") }
+            if snap.memories.is_empty() {
+                v.p { v => v.class("empty"); v.text("No shared notes saved yet.") }
+            } else {
+                v.ul { v =>
+                    v.class("item-list")
+                    v.role("list")
+                    for m in snap.memories {
+                        v.li { v =>
+                            v.class("item-row")
+                            v.div { v =>
+                                v.class("item-main")
+                                v.div { v => v.class("item-title"); v.text(m.key.clone()) }
+                                v.p { v => v.class("item-detail"); v.text(memory_display(m.value)) }
+                            }
+                            v.form { v =>
+                                v.attr("method", "post")
+                                v.attr("action", "/remote/action")
+                                hidden_fields(mut v, s.token.clone(), "memory_delete", "notes")
+                                v.input { v => v.type_attr("hidden"); v.name_attr("scope"); v.attr("value", m.scope.clone()) }
+                                v.input { v => v.type_attr("hidden"); v.name_attr("key"); v.attr("value", m.key.clone()) }
+                                v.button { v =>
+                                    v.type_attr("submit")
+                                    v.class("btn-danger")
+                                    v.aria_label("Delete ${m.key} note")
+                                    v.text("Delete")
+                                }
                             }
                         }
                     }
@@ -1023,35 +1036,37 @@ priv fn draw_history_tab(s: State, mut v: web.View<Msg>) {
             }
             v.button { v => v.type_attr("submit"); v.text("Filter") }
         }
-        if page.items.is_empty() {
-            v.p { v => v.class("empty"); v.text("No matching messages yet.") }
-        } else {
-            v.ul { v =>
-                v.class("item-list")
-                v.role("list")
-                let count = page.items.len()
-                for idx in 0..count {
-                    let src_idx = if oldest_first { idx } else { count - 1u64 - idx }
-                    let item = page.items[src_idx]
-                    let is_latest = src_idx == count - 1u64
-                    v.li { v =>
-                        if is_latest { v.id("log-latest") }
-                        v.class("item-row")
-                        v.div { v =>
-                            v.class("item-main")
+        v.memo(MEMO_HISTORY_LIST, s.history_rev) { v =>
+            if page.items.is_empty() {
+                v.p { v => v.class("empty"); v.text("No matching messages yet.") }
+            } else {
+                v.ul { v =>
+                    v.class("item-list")
+                    v.role("list")
+                    let count = page.items.len()
+                    for idx in 0..count {
+                        let src_idx = if oldest_first { idx } else { count - 1u64 - idx }
+                        let item = page.items[src_idx]
+                        let is_latest = src_idx == count - 1u64
+                        v.li { v =>
+                            if is_latest { v.id("log-latest") }
+                            v.class("item-row")
                             v.div { v =>
-                                v.class("item-title")
-                                let st_label = if item.channel == "remote" && item.station_id == "household" {
-                                    "This Device"
-                                } else {
-                                    item.station_id.clone()
+                                v.class("item-main")
+                                v.div { v =>
+                                    v.class("item-title")
+                                    let st_label = if item.channel == "remote" && item.station_id == "household" {
+                                        "This Device"
+                                    } else {
+                                        item.station_id.clone()
+                                    }
+                                    v.text("${item.speaker} (${st_label})")
                                 }
-                                v.text("${item.speaker} (${st_label})")
+                                v.p { v => v.class("item-detail"); v.text(item.text.clone()) }
                             }
-                            v.p { v => v.class("item-detail"); v.text(item.text.clone()) }
+                            let badge_txt = if item.channel == "remote" { "virtual" } else { item.channel.clone() }
+                            v.span { v => v.class("badge"); v.text(badge_txt) }
                         }
-                        let badge_txt = if item.channel == "remote" { "virtual" } else { item.channel.clone() }
-                        v.span { v => v.class("badge"); v.text(badge_txt) }
                     }
                 }
             }
@@ -1133,37 +1148,39 @@ priv fn draw_settings_tab(s: State, mut v: web.View<Msg>) {
     }
 
     // Latency waterfall
-    let met = s.metrics
-    v.section { v =>
-        v.class("card")
-        v.h2 { v => v.class("card-title"); v.text("Voice Latency Waterfall") }
-        let fp_pct: u64 = if met.turns_total > 0u64 { (met.fast_path_total * 100u64) / met.turns_total } else { 0u64 }
-        v.p { v =>
-            v.class("meta-line")
-            v.text("Turns: ${met.turns_total} · Fast-path: ${met.fast_path_total} (${fp_pct}%) · Preemptive hits: ${met.preemptive_hits_total} · Intercoms: ${met.intercom_sent_total}")
-        }
-        v.ul { v =>
-            v.class("item-list")
-            let stages: [(str, HistSummaryView); 6] = [
-                ("STT (Parakeet)", met.stt_ms),
-                ("Endpoint Wait", met.endpoint_wait_ms),
-                ("LLM First Token", met.llm_ttft_ms),
-                ("LLM Total", met.llm_turn_ms),
-                ("TTS First Audio (Phonon)", met.tts_ttfb_ms),
-                ("End-to-End Turn", met.turn_e2e_ms),
-            ]
-            for (label, hist) in stages {
-                v.li { v =>
-                    v.class("item-row")
-                    v.div { v =>
-                        v.class("item-main")
-                        v.div { v => v.class("item-title"); v.text(label) }
-                        v.p { v =>
-                            v.class("item-detail")
-                            if hist.count == 0u64 {
-                                v.text("No samples yet")
-                            } else {
-                                v.text("p50 ${hist.p50_ms} ms · p95 ${hist.p95_ms} ms · avg ${hist.avg_ms} ms (n=${hist.count})")
+    v.memo(MEMO_SETTINGS_METRICS, 1u64) { v =>
+        let met = s.metrics
+        v.section { v =>
+            v.class("card")
+            v.h2 { v => v.class("card-title"); v.text("Voice Latency Waterfall") }
+            let fp_pct: u64 = if met.turns_total > 0u64 { (met.fast_path_total * 100u64) / met.turns_total } else { 0u64 }
+            v.p { v =>
+                v.class("meta-line")
+                v.text("Turns: ${met.turns_total} · Fast-path: ${met.fast_path_total} (${fp_pct}%) · Preemptive hits: ${met.preemptive_hits_total} · Intercoms: ${met.intercom_sent_total}")
+            }
+            v.ul { v =>
+                v.class("item-list")
+                let stages: [(str, HistSummaryView); 6] = [
+                    ("STT (Parakeet)", met.stt_ms),
+                    ("Endpoint Wait", met.endpoint_wait_ms),
+                    ("LLM First Token", met.llm_ttft_ms),
+                    ("LLM Total", met.llm_turn_ms),
+                    ("TTS First Audio (Phonon)", met.tts_ttfb_ms),
+                    ("End-to-End Turn", met.turn_e2e_ms),
+                ]
+                for (label, hist) in stages {
+                    v.li { v =>
+                        v.class("item-row")
+                        v.div { v =>
+                            v.class("item-main")
+                            v.div { v => v.class("item-title"); v.text(label) }
+                            v.p { v =>
+                                v.class("item-detail")
+                                if hist.count == 0u64 {
+                                    v.text("No samples yet")
+                                } else {
+                                    v.text("p50 ${hist.p50_ms} ms · p95 ${hist.p95_ms} ms · avg ${hist.avg_ms} ms (n=${hist.count})")
+                                }
                             }
                         }
                     }
@@ -1187,12 +1204,14 @@ priv fn draw_settings_tab(s: State, mut v: web.View<Msg>) {
 }
 
 priv fn draw_footer(s: State, mut v: web.View<Msg>) {
-    let online = online_count(s.snapshot)
-    let total = s.snapshot.stations.len()
-    v.footer { v =>
-        v.id("footer-status")
-        v.class("site-footer")
-        v.span { v => v.text("${online}/${total} stations online") }
-        v.span { v => v.text("Signed in as ${s.member_name}") }
+    v.memo(MEMO_FOOTER, s.snapshot_rev) { v =>
+        let online = online_count(s.snapshot)
+        let total = s.snapshot.stations.len()
+        v.footer { v =>
+            v.id("footer-status")
+            v.class("site-footer")
+            v.span { v => v.text("${online}/${total} stations online") }
+            v.span { v => v.text("Signed in as ${s.member_name}") }
+        }
     }
 }

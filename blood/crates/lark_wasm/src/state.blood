@@ -65,7 +65,11 @@ pub struct State {
     pub caption: str = "Tap the round dial or Talk to speak through Parakeet STT and Phonon TTS."
     pub booted: bool = false
     pub raf_pending: bool = false
+    pub clock_pending: bool = false
     pub timeout_ms_pending: u64 = 0u64
+    pub snapshot_rev: u64 = 1u64
+    pub calendar_rev: u64 = 1u64
+    pub history_rev: u64 = 1u64
     pub next_req: u32 = 10u32
     pub parse_req: u32 = 0u32
     pub import_req: u32 = 0u32
@@ -172,9 +176,19 @@ priv fn apply_current_ui(mut s: State) {
     }
 }
 
+priv fn request_wall_clock(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if !s.clock_pending {
+        s.clock_pending = true
+        cmds.clock(REQ_WALL_CLOCK)
+    }
+}
+
 priv fn redraw_vocat(mut s: State, mut cmds: web.Cmds<Msg>, force_full: bool) -> u32 {
     let flags = vocat_tick_cmd(mut s, mut cmds, force_full, 0.0)
     vocat_schedule(mut s, mut cmds, flags)
+    if s.vocat.clock_anchor_ms <= 0i64 {
+        request_wall_clock(mut s, mut cmds)
+    }
     flags
 }
 
@@ -185,6 +199,7 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     apply_current_ui(mut s)
     let flags = vocat_tick_cmd(mut s, mut cmds, true, 0.0)
     vocat_schedule(mut s, mut cmds, flags)
+    request_wall_clock(mut s, mut cmds)
 }
 
 priv fn start_mic(mut s: State, mut cmds: web.Cmds<Msg>) {
@@ -562,6 +577,7 @@ priv fn handle_cal_reply(mut s: State, reply: web.FetchReply) -> bool {
     } else {
         s.calendar = move cal
     }
+    s.calendar_rev += 1u64
     true
 }
 
@@ -574,6 +590,7 @@ priv fn handle_hist_reply(mut s: State, reply: web.FetchReply) -> bool {
     }
     let .Some(hist) = parsed else { return false }
     s.history = move hist
+    s.history_rev += 1u64
     true
 }
 
@@ -660,6 +677,7 @@ priv fn handle_hook_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg
         }
         let .Some(snap) = parsed else { return false }
         s.snapshot = move snap
+        s.snapshot_rev += 1u64
         if s.active_tab == "calendar" { refresh_calendar(mut s, mut cmds) }
         if s.active_tab == "history" { refresh_history(mut s, mut cmds) }
         return true
@@ -725,9 +743,16 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
         }
         .Timeout(req) => {
             if req == REQ_CLOCK {
-                let dt = s.timeout_ms_pending.to_f64()
                 s.timeout_ms_pending = 0u64
-                let flags = vocat_tick_cmd(mut s, mut cmds, false, dt)
+                request_wall_clock(mut s, mut cmds)
+            }
+            false
+        }
+        .Clock(req, clk) => {
+            if req == REQ_WALL_CLOCK {
+                s.clock_pending = false
+                vocat_sync_clock(mut s.vocat, clk)
+                let flags = vocat_tick_cmd(mut s, mut cmds, false, 0.0)
                 vocat_schedule(mut s, mut cmds, flags)
             }
             false

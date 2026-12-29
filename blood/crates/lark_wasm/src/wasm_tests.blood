@@ -170,3 +170,121 @@ test "lark_wasm: hook port updates snapshot, voice lifecycle, and pointer taps" 
     assert st.phase == "idle"
     assert st.caption.contains("\"hi\" -> Hello")
 }
+
+test "lark_wasm: Cmds.clock anchors wall time without timeout drift and Canvas2d sets smoothing(false)" {
+    let st = State {}
+    let ui = lark_ui.UiState {
+        screen: "home",
+        rev: 4u16,
+        status: "idle",
+        station_name: "Kitchen",
+        unix_ms: 1_766_700_000_000i64,
+        tz_offset_secs: 28_800i64,
+        weather_text: "22C CLEAR",
+    }
+    let wire = lark_ui.encode_ui_state(ui)
+    set_ui_state(mut st, "virtual", std.enc.base64_str(wire.view_of(), std.enc.Base64.Standard))
+    st.target = "virtual"
+
+    let cmds = web.Cmds.new<Msg>()
+    init(mut st, mut cmds)
+    assert st.clock_pending
+
+    // Verify init emitted both CMD_CLOCK(REQ_WALL_CLOCK) and BWC2 with C2D_OP_SMOOTHING(0).
+    let saw_clock = false
+    let saw_smoothing_off = false
+    for i in 0..cmds.host.len() {
+        let h = cmds.host[i]
+        if h.kind == web.CMD_CLOCK && h.req_id == REQ_WALL_CLOCK {
+            saw_clock = true
+        }
+        if h.kind == web.CMD_CANVAS2D && h.payload.len() >= 18u64 {
+            // Selector prefix is queued as a separate CMD_BIN_PREFIX, so h.payload starts with BWC2 header (16 bytes).
+            if h.payload[16] == web.C2D_OP_SMOOTHING && h.payload[17] == 0u8 {
+                saw_smoothing_off = true
+            }
+        }
+    }
+    assert saw_clock
+    assert saw_smoothing_off
+
+    // First ClockEvent anchors browser epoch_ms without advancing elapsed_ms.
+    let c1 = web.Cmds.new<Msg>()
+    let clk0 = web.ClockEvent {
+        epoch_ms: 1_766_700_000_250.0,
+        tz_offset_min: -480i32,
+        hour: 14u32,
+        minute: 0u32,
+        second: 0u32,
+        ms: 250u32,
+    }
+    assert !notify(mut st, .Clock(REQ_WALL_CLOCK, clk0), mut c1)
+    assert !st.clock_pending
+    assert st.vocat.clock_anchor_ms == 1_766_700_000_250i64
+    assert st.vocat.elapsed_ms == 0u64
+
+    // Timeout(REQ_CLOCK) requests a fresh wall clock instead of clamping dt to 1s.
+    let c2 = web.Cmds.new<Msg>()
+    assert !notify(mut st, .Timeout(REQ_CLOCK), mut c2)
+    assert st.clock_pending
+    assert st.timeout_ms_pending == 0u64
+
+    // A 5-minute jump (e.g. tab wake from sleep) advances elapsed_ms by the full 300_000ms and redraws.
+    let c3 = web.Cmds.new<Msg>()
+    let clk1 = web.ClockEvent {
+        epoch_ms: 1_766_700_300_250.0,
+        tz_offset_min: -480i32,
+        hour: 14u32,
+        minute: 5u32,
+        second: 0u32,
+        ms: 250u32,
+    }
+    assert !notify(mut st, .Clock(REQ_WALL_CLOCK, clk1), mut c3)
+    assert !st.clock_pending
+    assert st.vocat.elapsed_ms == 300_000u64
+    assert st.timeout_ms_pending == CLOCK_POLL_MS.to_u64()
+
+    // Fallback: when unix_ms == 0, vocat_sync_clock seeds unix_ms and tz_offset_secs from browser clock.
+    let empty_v = VocatState {}
+    vocat_sync_clock(mut empty_v, clk1)
+    assert empty_v.ui.unix_ms == 1_766_700_300_250i64
+    assert empty_v.ui.tz_offset_secs == 28_800i64
+}
+
+test "lark_wasm: View.memo preserves SSR/resume and updates when snapshot/calendar/history revs bump" {
+    let st = init_state(sample_init_json())
+    let host = web.IslandHost.new<State, Msg>(move st)
+    let out: Vec<u8> = Vec.filled<u8>(65_536u64, 0u8)
+
+    // 1. SSR HTML renders all memoized read-only sections inline.
+    let ssr = web.View.new<Msg>()
+    draw(host.state, mut ssr)
+    let html = ssr.render_html(.Resumable)
+    assert html.contains("Lark Household")
+    assert html.contains("Voice Latency Waterfall")
+    assert html.contains("Signed in as Sam")
+
+    // 2. Resume over SSR, then settle with memo enabled (paste input does not bump snapshot/calendar revs).
+    let n0 = host.resume_with(init, draw, mut out)
+    assert n0 > 0u32
+    assert host.state.snapshot_rev == 1u64
+    assert host.state.calendar_rev == 1u64
+    assert host.state.history_rev == 1u64
+
+    let n1 = host.dispatch_msg(.PasteText, web.Event.text(web.EVENT_INPUT, "Dentist Fri 2pm"), on, draw, mut out)
+    assert n1 > 0u32
+    let n2 = host.dispatch_msg(.PasteText, web.Event.text(web.EVENT_INPUT, "Dentist Fri 3pm"), on, draw, mut out)
+    assert n2 > 0u32
+    // Second update keeps memoized subtrees retained cleanly without bumping revs.
+    assert host.state.snapshot_rev == 1u64
+    assert host.state.calendar_rev == 1u64
+
+    // 3. SSE state snapshot bumps snapshot_rev so header/footer/notes memo entries refresh.
+    let snap = r#"{"household":{"voice":"edwin","weather_location":"Sydney","weather_lat":"","weather_lon":""},"stations":[{"id":"kitchen","name":"Kitchen","online":true}],"timers":[],"memories":[{"scope":"household","key":"wifi","value":"hunter2"}]}"#
+    host.cmds.clear()
+    let dirty = notify(mut host.state, .Port(web.PortEvent { id: "remote-hook", event: "state", data: snap }), mut host.cmds)
+    assert dirty
+    assert host.state.snapshot_rev == 2u64
+    let n3 = host.settle(dirty, on, draw, mut out)
+    assert n3 > 0u32
+}
