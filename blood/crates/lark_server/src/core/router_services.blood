@@ -327,11 +327,17 @@ pub fn Router.wake_timer(
     } else {
         "timer \"${state_value(timer.label)}\" fired: ${state_value(timer.say)}"
     }
+    let active_pb = r.media_playback_snapshot()
     let prompt: str = Shared.with_mutex(r.state) { mut st =>
         let st_opt = (try st.db.get_station(timer.station_id)).ok() ?? .None
         format_turn_prompt(
             mut st.db,
-            TurnPromptInput { text: "", station: st_opt, event: .Some(event_desc.clone()) },
+            TurnPromptInput {
+                text: "",
+                station: st_opt,
+                event: .Some(event_desc.clone()),
+                active_playback: active_pb.clone(),
+            },
             st.terminals.get_view(tid),
             st.weather.clone(),
             now_ms,
@@ -431,6 +437,8 @@ pub fn Router.run_brain_prompt_streaming_result(
     now_ms_opt: Option<i64>,
     cancel: Option<std.tasks.CancelToken>,
     on_delta: str -> (),
+    persist_session: bool = true,
+    is_private: bool = false,
 ) -> lark_llm.TurnResult
     needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     fails { lark_llm.LlmError } {
@@ -479,6 +487,8 @@ pub fn Router.run_brain_prompt_streaming_result(
                 station_id: station_id.clone(),
                 text: prompt.clone(),
                 now_ms: .Some(now_ms),
+                is_private,
+                persist_session,
             },
             mut turn_db,
             cancel,
@@ -489,7 +499,11 @@ pub fn Router.run_brain_prompt_streaming_result(
         Shared.with_mutex(r.brain_slot) { mut bs =>
             let brain_opt = std.mem.replace(mut bs.brain, .None)
             if move brain_opt is .Some(brain) {
-                brain.merge_turn_state(turn_brain)
+                if persist_session {
+                    brain.merge_turn_state(turn_brain)
+                } else {
+                    brain.auth = turn_brain.auth.clone()
+                }
                 let pb = std.mem.replace(mut bs.brain, .Some(move brain))
                 if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
             }
@@ -535,6 +549,8 @@ pub fn Router.run_brain_prompt_streaming_result(
                     station_id: station_id.clone(),
                     text: prompt.clone(),
                     now_ms: .Some(now_ms),
+                    is_private,
+                    persist_session,
                 },
                 mut turn_db,
                 cancel,
@@ -585,6 +601,62 @@ pub fn Router.run_brain_prompt(
     r.run_brain_prompt_streaming(station_id, prompt, now_ms_opt, .None) { _delta => () }?
 }
 
+/// Commits a matched preemptive speculation's messages into the shared household `Brain` session.
+pub fn Router.commit_preemptive_session(
+    r: Router,
+    session_id: str,
+    messages: Vec<lark_llm.ChatMessage>,
+) {
+    if session_id.trim().is_empty() || messages.is_empty() {
+        return
+    }
+    Shared.with_mutex(r.brain_slot) { mut bs =>
+        let brain_opt = std.mem.replace(mut bs.brain, .None)
+        if move brain_opt is .Some(brain) {
+            brain.append_session_messages(session_id, messages)
+            let pb = std.mem.replace(mut bs.brain, .Some(move brain))
+            if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
+        }
+    }
+}
+
+/// TTL (ms) for cached LAN cast-device discovery results in `Router.media_discover_cached`.
+pub const MEDIA_DISCOVER_CACHE_TTL_MS: i64 = 15_000i64
+
+priv const META_MEDIA_DISCOVER_MS: str = "media_discover_cache_ms"
+priv const META_MEDIA_DISCOVER_JSON: str = "media_discover_cache_json"
+
+/// Returns LAN cast devices as JSON, serving a 15-second cached result unless `force` is true.
+pub fn Router.media_discover_cached(
+    r: Router,
+    timeout_ms: u64 = 1800u64,
+    force: bool = false,
+    now_ms_opt: Option<i64> = .None,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    if !force {
+        let cached: Option<str> = Shared.with_mutex(r.state) { mut st =>
+            let ts_str = ((try st.db.get_meta(META_MEDIA_DISCOVER_MS)).ok() ?? .None) ?? ""
+            let .Some(ts_ms) = parse_i64_opt(ts_str) else { return .None }
+            if now_ms < ts_ms || (now_ms - ts_ms) > MEDIA_DISCOVER_CACHE_TTL_MS {
+                return .None
+            }
+            (try st.db.get_meta(META_MEDIA_DISCOVER_JSON)).ok() ?? .None
+        }
+        if cached is .Some(json) && !json.is_empty() {
+            return json
+        }
+    }
+    let devs = r.discover_cast_devices(timeout_ms)
+    let json = std.json.encode(devs)
+    let stored_at = now_ms_opt ?? wall_now_ms()
+    Shared.with_mutex(r.state) { mut st =>
+        if (try st.db.set_meta(META_MEDIA_DISCOVER_MS, "${stored_at}")) is .Err(_) { () }
+        if (try st.db.set_meta(META_MEDIA_DISCOVER_JSON, json.clone())) is .Err(_) { () }
+    }
+    json
+}
+
 /// Runs a text question against the shared household brain (optional `station_id` context).
 pub fn Router.ask(
     r: Router,
@@ -592,11 +664,13 @@ pub fn Router.ask(
     station_id: Option<str> = .None,
     speaker: Option<str> = .None,
     now_ms_opt: Option<i64> = .None,
+    is_private: bool = false,
 ) -> str
     needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     fails { lark_llm.LlmError } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let eff_sid = station_id ?? lark_db.HOUSEHOLD_SCOPE
+    let active_pb = r.media_playback_snapshot()
     let prompt: str = Shared.with_mutex(r.state) { mut st =>
         let st_opt: Option<lark_db.Station> = if eff_sid != lark_db.HOUSEHOLD_SCOPE {
             (try st.db.get_station(eff_sid)).ok() ?? .None
@@ -618,7 +692,13 @@ pub fn Router.ask(
         }
         format_turn_prompt(
             mut st.db,
-            TurnPromptInput { text: question.clone(), station: st_opt, speaker: speaker.clone() },
+            TurnPromptInput {
+                text: question.clone(),
+                station: st_opt,
+                speaker: speaker.clone(),
+                is_private,
+                active_playback: active_pb.clone(),
+            },
             term_v,
             st.weather.clone(),
             now_ms,
@@ -626,7 +706,7 @@ pub fn Router.ask(
             st.tz_name,
         )
     }
-    r.run_brain_prompt(eff_sid, prompt, .Some(now_ms))?
+    r.run_brain_prompt_streaming_result(eff_sid, prompt, .Some(now_ms), .None, { _ => () }, true, is_private)?.text
 }
 
 // ---- lark_llm.ToolHost live Router layer ------------------------------------
@@ -658,7 +738,7 @@ priv fn share_router_box(rbox: view Shared<Mutex<Option<Router>>>) -> Option<Rou
     }
 }
 
-priv fn release_router_box(move rbox: Shared<Mutex<Option<Router>>>) needs { std.sys.Fs } {
+priv fn release_router_box(move rbox: Shared<Mutex<Option<Router>>>) needs { std.sys.Fs, std.sys.Net } {
     Shared.release_mutex_with(move rbox) { move opt =>
         if move opt is .Some(r) { Router.release(move r) }
     }
@@ -666,7 +746,7 @@ priv fn release_router_box(move rbox: Shared<Mutex<Option<Router>>>) needs { std
 
 /// Live `lark_llm.ToolHost` layer driving `Router` and `Edge` directly from native LLM tool calls.
 pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_llm.ToolHost
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel } {
     defer release_router_box(move router_box)
 
     fn on_emit(event: lark_llm.EmitEvent) fails { lark_llm.LlmError } {
@@ -901,5 +981,112 @@ pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_l
         let .Some(router) = share_router_box(router_box) else { return }
         defer Router.release(move router)
         let _ = router.notify()
+    }
+
+    fn media_search(query: str, limit: u64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let res = match (try router.media_search(query, limit)) {
+            .Ok(r) => r,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+        std.json.encode(res)
+    }
+
+    fn media_play(req: lark_llm.MediaToolPlayRequest) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let pb = match (try router.media_play(MediaPlayRequest {
+            query: req.query.clone(),
+            imdb_id: req.imdb_id.clone(),
+            kind: req.kind.clone(),
+            title: req.title.clone(),
+            season: req.season,
+            episode: req.episode,
+            url: req.url.clone(),
+            subtitle_url: req.subtitle_url.clone(),
+            target: req.target.clone(),
+            station_id: req.station_id.clone(),
+            protocol: req.protocol.clone(),
+        })) {
+            .Ok(p) => p,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+        std.json.encode(pb)
+    }
+
+    fn media_control(target: str, station_id: str, action: str, value: f64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let pb = match (try router.media_control(target, station_id, action, value)) {
+            .Ok(p) => p,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+        std.json.encode(pb)
+    }
+
+    fn media_discover() -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        router.media_discover_cached(1800u64, false)
+    }
+
+    fn media_playback_snapshot() -> str {
+        let .Some(router) = share_router_box(router_box) else { return "[]" }
+        defer Router.release(move router)
+        std.json.encode(router.media_playback_snapshot())
+    }
+
+    fn youtube_search(query: str, limit: u64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let rep = match (try router.youtube_search(query, limit)) {
+            .Ok(r) => r,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+        std.json.encode(rep)
+    }
+
+    fn youtube_feed(feed: str, limit: u64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let rep = match (try router.youtube_feed(feed, limit)) {
+            .Ok(r) => r,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+        std.json.encode(rep)
+    }
+
+    fn youtube_play(req: lark_llm.YouTubeToolPlayRequest) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let pb = match (try router.youtube_play(YouTubePlayRequest {
+            video_id: req.video_id.clone(),
+            url: req.url.clone(),
+            query: req.query.clone(),
+            title: req.title.clone(),
+            start_secs: req.start_secs,
+            target: req.target.clone(),
+            station_id: req.station_id.clone(),
+            protocol: req.protocol.clone(),
+        })) {
+            .Ok(p) => p,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+        std.json.encode(pb)
     }
 }

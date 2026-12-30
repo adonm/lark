@@ -8,10 +8,11 @@ pub fn dispatch_request(
     config: HttpConfig,
     router: lark_core.Router,
     pair_slot: view Shared<Mutex<Option<lark_core.AirPlayPinSession>>>,
+    asset_cache: view Shared<Mutex<RemoteAssetCache>>,
     req: HttpRequest,
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel } {
-    let res = try dispatch_inner(config, router, pair_slot, req)
+    let res = try dispatch_inner(config, router, pair_slot, asset_cache, req)
     match move res {
         .Ok(resp) => resp,
         .Err(err) => HttpResponse.from_error(err),
@@ -22,6 +23,7 @@ priv fn dispatch_inner(
     config: HttpConfig,
     router: lark_core.Router,
     pair_slot: view Shared<Mutex<Option<lark_core.AirPlayPinSession>>>,
+    asset_cache: view Shared<Mutex<RemoteAssetCache>>,
     req: HttpRequest,
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel }
@@ -29,7 +31,7 @@ priv fn dispatch_inner(
     let path = req.path
 
     if path == REMOTE_PATH || path.starts_with("${REMOTE_PATH}/") {
-        return handle_remote(config, router, pair_slot, req)?
+        return handle_remote(config, router, pair_slot, asset_cache, req)?
     }
 
     if path.starts_with("/api/") {

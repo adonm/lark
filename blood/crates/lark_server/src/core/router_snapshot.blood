@@ -108,6 +108,7 @@ pub struct RemoteSnapshot {
     pub voices: Vec<VoiceOption>,
     pub models: Option<RemoteModelsSnapshot> = .None,
     pub media: lark_db.MediaConfigPublic = lark_db.MediaConfigPublic {},
+    pub media_playback: Vec<ActiveMediaPlayback> = [],
 }
 
 /// One conversation history message inside `HistoryPage`.
@@ -185,6 +186,8 @@ pub struct TurnPromptInput {
     pub event: Option<str> = .None,
     pub reply_to: Option<str> = .None,
     pub follow_up: bool = false,
+    pub is_private: bool = false,
+    pub active_playback: Vec<ActiveMediaPlayback> = [],
 }
 
 /// Hardware summary returned by `Router.hardware_info`.
@@ -328,6 +331,7 @@ pub fn RemoteSnapshot.to_json(snap: RemoteSnapshot) -> str {
     }
 
     w.field("media", snap.media)
+    w.field("media_playback", snap.media_playback)
 
     w.end_object()
     w.finish()
@@ -432,18 +436,50 @@ priv fn memory_index_summary(rows: [lark_db.MemoryRow], limit: u64) -> Option<st
     }
 }
 
+priv fn sorted_timer_summaries(mut db: lark_db.LarkDb) -> Vec<(str, str, i64)> needs { std.sys.Fs } {
+    let rows = (try db.list_timers(.None)).ok() ?? []
+    let out: Vec<(str, str, i64)> = []
+    for row in rows {
+        if (try std.time.parse_rfc3339(row.fire_at)).ok() is .Some(ts) {
+            out.push((row.id.clone(), row.label.clone(), ts.ns / 1_000_000i64))
+        }
+    }
+    out.sort_by { a, b => a.2.cmp(b.2) }
+    out
+}
+
 priv fn timer_summary_str(mut db: lark_db.LarkDb, now_ms: i64) -> str needs { std.sys.Fs } {
-    let timers = sorted_active_timer_list(mut db, .None)
+    let timers = sorted_timer_summaries(mut db)
     if timers.is_empty() { return "none" }
     let limit = if timers.len() < 3u64 { timers.len() } else { 3u64 }
     let shown: Vec<str> = Vec.with_capacity(limit)
     for i in 0u64..limit {
-        let (lbl, fire_ms) = timers[i]
+        let (tid, lbl, fire_ms) = timers[i]
         let name = if lbl.is_empty() { "timer" } else { state_value(lbl) }
-        shown.push("\"${name}\" ${format_remaining(fire_ms - now_ms, 0i64)} left")
+        shown.push("#${state_value(tid)} \"${name}\" ${format_remaining(fire_ms - now_ms, 0i64)}")
     }
     let more = if timers.len() > 3u64 { " +${timers.len() - 3u64} more" } else { "" }
     "${timers.len()} active: ${std.text.join(shown, ", ")}${more}"
+}
+
+priv fn playback_summary_str(playback: [ActiveMediaPlayback]) -> Option<str> {
+    let parts: Vec<str> = []
+    for i in 0u64..playback.len() {
+        let pb = playback[i]
+        let st = std.text.lower(pb.state.trim())
+        if st.is_empty() || st == "idle" || st == "stopped" {
+            continue
+        }
+        let target = if pb.target_name.trim().is_empty() { state_value(pb.target_id) } else { state_value(pb.target_name) }
+        let title = state_value(pb.title)
+        if title.is_empty() {
+            parts.push("${target} ${st}")
+        } else {
+            parts.push("${target} ${st} \"${title}\"")
+        }
+        if parts.len() >= 2u64 { break }
+    }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, "; ")) }
 }
 
 /// Formats the terminal-specific segment of the `[state: ...]` footer.
@@ -477,40 +513,34 @@ pub fn terminal_summary_parts(
     parts
 }
 
-/// Builds the single-line `[state: ...]` prompt footer for the household instrument.
+priv const EMPTY_PLAYBACK: [ActiveMediaPlayback; 0] = []
+
+/// Builds the compact single-line `[state: ...]` prompt footer for the household instrument.
 pub fn format_state_footer(
     mut db: lark_db.LarkDb,
-    station_opt: Option<lark_db.Station>,
+    _station_opt: Option<lark_db.Station>,
     terminal: Option<view TerminalState>,
     weather_opt: Option<WeatherSnapshot>,
     now_ms: i64,
     tz_offset_secs: Option<i32> = .None,
     tz_name: Option<str> = .None,
+    playback: [ActiveMediaPlayback] = EMPTY_PLAYBACK,
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
     let clock = lark_llm.format_clock_parts(now_ms, tz_offset_secs, tz_name)
-    let hh = (try db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
     let parts: Vec<str> = [
         "now: ${clock.weekday_short} ${clock.date} ${clock.time} (${clock.timezone})",
     ]
     if weather_opt is .Some(wx) {
         parts.push("weather: ${wx.to_display_line()} (${state_value(wx.location)})")
     }
-    if station_opt is .Some(st) {
-        parts.push("station: ${state_value(st.name)} (${st.id})")
-        let eff_voice = if !st.voice.trim().is_empty() { st.voice.trim() } else { hh.voice.clone() }
-        parts.push("voice: ${state_value(eff_voice)}")
-        let owner = st.owner_name.trim()
-        if !owner.is_empty() {
-            parts.push("user: ${state_value(owner)}")
-        }
-    } else {
-        parts.push("voice: ${state_value(hh.voice)}")
-    }
     if terminal.is_some() {
         let term_parts = terminal_summary_parts(mut db, terminal)
         Vec.append_move(mut parts, move term_parts)
     }
     parts.push("timers: ${timer_summary_str(mut db, now_ms)}")
+    if playback_summary_str(playback) is .Some(tv_str) {
+        parts.push("TV: ${tv_str}")
+    }
 
     let shared_rows = (try db.list_memory("shared")).ok() ?? []
     if memory_index_summary(shared_rows.view_of(), 12u64) is .Some(nk) {
@@ -519,7 +549,7 @@ pub fn format_state_footer(
     "[state: ${std.text.join(parts, " · ")}]"
 }
 
-/// Builds the full turn prompt (`Speaker:`/`Event:` header, raw text, and live `[state: ...]` footer).
+/// Builds the full turn prompt (`Station:` context line, `Speaker:`/`Event:` header, raw text, and compact `[state: ...]` footer).
 pub fn format_turn_prompt(
     mut db: lark_db.LarkDb,
     turn: TurnPromptInput,
@@ -529,6 +559,26 @@ pub fn format_turn_prompt(
     tz_offset_secs: Option<i32> = .None,
     tz_name: Option<str> = .None,
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let hh = (try db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
+    let loc_raw = match weather_opt {
+        .Some(wx) if !wx.location.trim().is_empty() => wx.location.trim(),
+        _ => hh.weather_location.trim(),
+    }
+    let station_parts: Vec<str> = []
+    if turn.station is .Some(st) {
+        station_parts.push("Station: ${state_value(st.name)} (${st.id})")
+        let owner = st.owner_name.trim()
+        if !owner.is_empty() {
+            station_parts.push("Owner: ${state_value(owner)}")
+        }
+    } else {
+        station_parts.push("Station: Household")
+    }
+    if !loc_raw.is_empty() {
+        station_parts.push("Location: ${state_value(loc_raw)}")
+    }
+    let station_line = std.text.join(station_parts, " | ")
+
     let header = match turn.event {
         .Some(ev) => "Event: ${ev}",
         .None => {
@@ -546,12 +596,22 @@ pub fn format_turn_prompt(
                 "in person"
             }
             let speaker = turn.speaker ?? default_speaker
+            let priv_suffix = if turn.is_private { " [private]" } else { "" }
             let follow_up_suffix = if turn.follow_up { " [hands-free follow-up]" } else { "" }
-            "Speaker: ${speaker}${reply_suffix}${follow_up_suffix}"
+            "Speaker: ${speaker}${reply_suffix}${priv_suffix}${follow_up_suffix}"
         }
     }
-    let footer = format_state_footer(mut db, turn.station, terminal, weather_opt, now_ms, tz_offset_secs, tz_name)
-    "${header}\n${turn.text}\n${footer}"
+    let footer = format_state_footer(
+        mut db,
+        turn.station,
+        terminal,
+        weather_opt,
+        now_ms,
+        tz_offset_secs,
+        tz_name,
+        turn.active_playback.view_of(),
+    )
+    "${station_line}\n${header}\n${turn.text}\n${footer}"
 }
 
 /// Spoken confirmation phrase returned to the intercom sender room.

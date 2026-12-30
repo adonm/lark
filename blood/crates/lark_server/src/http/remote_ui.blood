@@ -4,6 +4,7 @@ namespace lark_http
 
 /// Validates the remote cookie request and renders the full `/remote` document.
 pub fn render_remote_page(
+    asset_cache: view Shared<Mutex<RemoteAssetCache>>,
     router: lark_core.Router,
     scope: lark_core.RemoteTokenScope,
     req: HttpRequest,
@@ -17,14 +18,21 @@ pub fn render_remote_page(
         "Notes | Lark Household"
     } else if active_tab == "history" {
         "Log | Lark Household"
+    } else if active_tab == "media" {
+        "Media | Lark Household"
     } else if active_tab == "settings" {
         "System | Lark Household"
     } else {
         "Stations | Lark Household"
     }
 
-    let init_state = build_remote_init_state(router, scope, req, raw_token, data_dir)
-    let wasm_url = remote_asset_url(data_dir, "vocat.wasm")
+    let wasm_url = remote_asset_url_cached(asset_cache, data_dir, "vocat.wasm")
+    let css_url = remote_asset_url_cached(asset_cache, data_dir, "page.css")
+    let canvas2d_url = remote_asset_url_cached(asset_cache, data_dir, "blood-canvas2d.js")
+    let dom_url = remote_asset_url_cached(asset_cache, data_dir, "blood-dom.js")
+    let hook_url = remote_asset_url_cached(asset_cache, data_dir, "remote-hook.js")
+    let worklet_url = remote_asset_url_cached(asset_cache, data_dir, "voice-worklet.js")
+    let init_state = build_remote_init_state(router, scope, req, raw_token, hook_url, worklet_url)
 
     let v = web.View.new<web.NoMsg>()
     v.island_of<web.NoMsg, lark_wasm.State, lark_wasm.Msg>(
@@ -46,11 +54,14 @@ pub fn render_remote_page(
     h.view_transitions = false
     h.manifest("${REMOTE_PATH}/pwa/manifest.webmanifest")
     h.favicon_svg("${REMOTE_PATH}/pwa/icon.svg")
-    h.stylesheet(remote_asset_url(data_dir, "page.css"))
-    h.module_script(remote_asset_url(data_dir, "blood-canvas2d.js"))
+    h.stylesheet(css_url)
+    h.modulepreload(dom_url)
+    h.modulepreload(canvas2d_url)
+    h.modulepreload(hook_url)
+    h.module_script(canvas2d_url)
 
     let doc = web.Document.from_view(move h, v)
-    doc.runtime_src = remote_asset_url(data_dir, "blood-dom.js")
+    doc.runtime_src = dom_url
     web.Document.render(doc)
 }
 
@@ -86,22 +97,27 @@ priv fn next_day_ymd(today: str) -> str {
     }
 }
 
-/// Serializes the household calendar (`today`, `tomorrow`, `upcoming`, `events`) for `/remote`.
-pub fn build_remote_calendar_json(router: lark_core.Router) -> str needs { std.sys.Fs, std.sys.Clock } {
+/// Serializes the household calendar (`today`, `tomorrow`, `upcoming`, and optionally raw `events`) for `/remote`.
+pub fn build_remote_calendar_json(
+    router: lark_core.Router,
+    include_events: bool = true,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
     let (today, upcoming): (str, Vec<lark_db.CalendarOccurrence>) = match (try router.upcoming_calendar_occurrences(30i64)) {
         .Ok(pair) => pair,
         .Err(_) => (router.today_ymd(), Vec.new()),
-    }
-    let events: Vec<lark_db.CalendarEvent> = match (try router.list_calendar_events()) {
-        .Ok(v) => v,
-        .Err(_) => [],
     }
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("today", today.clone())
     w.field_str("tomorrow", next_day_ymd(today))
     w.field("upcoming", upcoming)
-    w.field("events", events)
+    if include_events {
+        let events: Vec<lark_db.CalendarEvent> = match (try router.list_calendar_events()) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        w.field("events", events)
+    }
     w.end_object()
     w.finish()
 }
@@ -112,12 +128,14 @@ pub fn build_remote_init_state(
     scope: lark_core.RemoteTokenScope,
     req: HttpRequest,
     raw_token: str,
-    data_dir: str,
+    hook_url: str,
+    worklet_url: str,
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
     let active_tab = normalize_remote_tab(req.query_param("tab") ?? "status")
     let flash_tone = (req.query_param("flash") ?? "").trim()
     let flash_msg = (req.query_param("msg") ?? "").trim()
 
+    let init_ver = router.subscribe_version()
     let snap = build_remote_snapshot(router)
     let snap_json = snap.to_json()
 
@@ -146,7 +164,7 @@ pub fn build_remote_init_state(
     let page = router.history(.None, channel, scope.contact, q, 30i64, .None)
     let history_json = page.to_json()
 
-    let calendar_json = build_remote_calendar_json(router)
+    let calendar_json = build_remote_calendar_json(router, false)
     let qr = match (try router.dc_pairing_qr()) {
         .Ok(q) => q,
         .Err(_) => "",
@@ -161,10 +179,9 @@ pub fn build_remote_init_state(
 
     w.key("assets")
     w.begin_object()
-    w.field_str("wasm", remote_asset_url(data_dir, "vocat.wasm"))
-    w.field_str("hook", remote_asset_url(data_dir, "remote-hook.js"))
-    w.field_str("sse", "${REMOTE_PATH}/events?token=${percent_encode(raw_token)}&tab=${active_tab}")
-    w.field_str("worklet", remote_asset_url(data_dir, "voice-worklet.js"))
+    w.field_str("hook", hook_url)
+    w.field_str("sse", "${REMOTE_PATH}/events?token=${percent_encode(raw_token)}&since=${init_ver}")
+    w.field_str("worklet", worklet_url)
     w.end_object()
 
     lark_core.write_raw_json_field(mut w, "snapshot", snap_json)

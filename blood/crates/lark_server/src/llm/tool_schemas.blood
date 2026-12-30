@@ -9,15 +9,15 @@ priv struct ToolSchemaSpec {
     params_json: str,
 }
 
-priv const TOOL_SCHEMA_SPECS: [ToolSchemaSpec; 9] = [
+priv const TOOL_SCHEMA_SPECS: [ToolSchemaSpec; 10] = [
     ToolSchemaSpec {
         name: "lark_state",
-        description: "Read station, household, terminal, message, shared memory, timer, calendar, and saved routine state. Pass memory_query to search notes/lists.",
-        params_json: "{\"type\":\"object\",\"properties\":{\"station_id\":{\"type\":\"string\",\"maxLength\":64},\"include\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"station\",\"stations\",\"household\",\"terminals\",\"messages\",\"memory\",\"timers\",\"calendar\",\"routines\"]},\"maxItems\":9},\"messages_limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":30},\"messages_cursor\":{\"type\":\"object\",\"properties\":{\"before_ts\":{\"type\":\"integer\"},\"before_id\":{\"type\":\"string\",\"maxLength\":512}},\"required\":[\"before_ts\",\"before_id\"]},\"channel\":{\"type\":\"string\",\"maxLength\":64},\"sender\":{\"type\":\"string\",\"maxLength\":128},\"memory_query\":{\"type\":\"string\",\"maxLength\":200},\"memory_scope\":{\"type\":\"string\",\"enum\":[\"all\",\"shared\",\"station\"]},\"calendar_days\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":60}}}",
+        description: "Read station, household, terminal, message, shared memory, timer, calendar, media/TV, and saved routine state (now is always returned automatically). Pass memory_query to search notes/lists.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"station_id\":{\"type\":\"string\",\"maxLength\":64},\"include\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"station\",\"stations\",\"household\",\"terminals\",\"messages\",\"memory\",\"timers\",\"calendar\",\"routines\",\"media\"]},\"maxItems\":10},\"messages_limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":30},\"messages_cursor\":{\"type\":\"object\",\"properties\":{\"before_ts\":{\"type\":\"integer\"},\"before_id\":{\"type\":\"string\",\"maxLength\":512}},\"required\":[\"before_ts\",\"before_id\"]},\"channel\":{\"type\":\"string\",\"maxLength\":64},\"sender\":{\"type\":\"string\",\"maxLength\":128},\"memory_query\":{\"type\":\"string\",\"maxLength\":200},\"memory_scope\":{\"type\":\"string\",\"enum\":[\"all\",\"shared\",\"station\"]},\"calendar_days\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":60}}}",
     },
     ToolSchemaSpec {
         name: "lark_patch",
-        description: "Update a room station, household weather location, terminal volume, shared memory note/list, timer, or household calendar event.",
+        description: "Update a room station, household weather location, terminal volume, shared memory note/list, timer (cancel/update by id or label), or household calendar event.",
         params_json: "{\"type\":\"object\",\"properties\":{\"station_id\":{\"type\":\"string\",\"maxLength\":64},\"station\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"maxLength\":80},\"owner_name\":{\"type\":\"string\",\"maxLength\":80},\"auto_listen\":{\"type\":\"boolean\"}}},\"household\":{\"type\":\"object\",\"properties\":{\"weather_location\":{\"type\":\"string\",\"maxLength\":80}}},\"memory\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"set\",\"append\",\"remove\",\"delete\"]},\"scope\":{\"type\":\"string\",\"maxLength\":64},\"key\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128},\"value\":{},\"expected_version\":{\"type\":\"integer\",\"minimum\":0}},\"required\":[\"key\"]},\"timer\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"set\",\"update\",\"cancel\"]},\"id\":{\"type\":\"string\",\"maxLength\":64},\"all\":{\"type\":\"boolean\"},\"in_seconds\":{\"type\":\"number\",\"minimum\":1,\"maximum\":86400},\"at\":{\"type\":\"string\",\"maxLength\":64},\"label\":{\"type\":\"string\",\"maxLength\":60},\"say\":{\"type\":\"string\",\"maxLength\":600},\"chime\":{\"type\":\"string\",\"enum\":[\"tap\",\"think\",\"intercom\",\"celebrate\"]},\"notes\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"array\",\"items\":{\"type\":\"string\"}}]},\"wake_agent\":{\"type\":\"boolean\"},\"recur\":{\"type\":\"string\",\"enum\":[\"\",\"daily\",\"weekdays\",\"weekends\"]}}},\"terminal\":{\"type\":\"object\",\"properties\":{\"terminal_id\":{\"type\":\"string\",\"maxLength\":128},\"volume\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100}},\"required\":[\"volume\"]},\"calendar\":{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"add\",\"update\",\"delete\",\"bulk_add\"]},\"id\":{\"type\":\"string\",\"maxLength\":64},\"title\":{\"type\":\"string\",\"maxLength\":120},\"start_date\":{\"type\":\"string\",\"maxLength\":10},\"start_time\":{\"type\":\"string\",\"maxLength\":16},\"end_time\":{\"type\":\"string\",\"maxLength\":16},\"recur\":{\"type\":\"string\",\"enum\":[\"\",\"none\",\"daily\",\"weekly\",\"weekdays\",\"weekends\",\"monthly\",\"yearly\"]},\"recur_days\":{\"type\":\"string\",\"maxLength\":48},\"until_date\":{\"type\":\"string\",\"maxLength\":16},\"who\":{\"type\":\"string\",\"maxLength\":64},\"location\":{\"type\":\"string\",\"maxLength\":80},\"notes\":{\"type\":\"string\",\"maxLength\":240},\"events\":{\"type\":\"array\",\"maxItems\":64,\"items\":{\"type\":\"object\"}}}}}}",
     },
     ToolSchemaSpec {
@@ -55,6 +55,11 @@ priv const TOOL_SCHEMA_SPECS: [ToolSchemaSpec; 9] = [
         description: "Execute a batch of up to 8 Lark tool steps in one call (op=\"batch\"), or save/run/list/delete named household routines in SQLite.",
         params_json: "{\"type\":\"object\",\"properties\":{\"op\":{\"type\":\"string\",\"enum\":[\"batch\",\"run\",\"save\",\"list\",\"delete\"]},\"name\":{\"type\":\"string\",\"maxLength\":64},\"description\":{\"type\":\"string\",\"maxLength\":200},\"steps\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\",\"maxLength\":48},\"args\":{\"type\":\"object\"},\"station_id\":{\"type\":\"string\",\"maxLength\":64}},\"required\":[\"tool\"]}}},\"required\":[]}",
     },
+    ToolSchemaSpec {
+        name: "lark_media",
+        description: "Search movies/TV shows or YouTube (including signed-in Home/Subscriptions/History feeds), cast debrid/Stremio or YouTube videos to a household TV (DLNA/AirPlay/Chromecast/YouTube TV), control TV playback (pause/resume/stop/seek/volume/mute), check status, or discover LAN TVs.",
+        params_json: "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"search\",\"play\",\"control\",\"status\",\"discover\",\"youtube_search\",\"youtube_feed\",\"youtube_play\"]},\"query\":{\"type\":\"string\",\"maxLength\":240},\"imdb_id\":{\"type\":\"string\",\"maxLength\":32},\"video_id\":{\"type\":\"string\",\"maxLength\":32},\"feed\":{\"type\":\"string\",\"enum\":[\"home\",\"subscriptions\",\"history\",\"library\"]},\"start_secs\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":86400},\"kind\":{\"type\":\"string\",\"enum\":[\"movie\",\"series\"]},\"title\":{\"type\":\"string\",\"maxLength\":240},\"season\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":999},\"episode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9999},\"url\":{\"type\":\"string\",\"maxLength\":2048},\"subtitle_url\":{\"type\":\"string\",\"maxLength\":2048},\"target\":{\"type\":\"string\",\"maxLength\":120},\"protocol\":{\"type\":\"string\",\"enum\":[\"dlna\",\"airplay\",\"cast\",\"youtube\"]},\"control\":{\"type\":\"string\",\"enum\":[\"pause\",\"resume\",\"toggle\",\"stop\",\"seek\",\"seek_delta\",\"volume\",\"volume_delta\",\"mute\",\"unmute\"]},\"value\":{\"type\":\"number\",\"description\":\"Seconds for seek/seek_delta; 0..100 for volume; delta percent for volume_delta\"}},\"required\":[\"action\"]}",
+    },
 ]
 
 /// Emits the OpenAI Chat Completions `tools` JSON array.
@@ -76,15 +81,23 @@ pub fn tool_schemas_openai_json() -> str {
     w.finish()
 }
 
-/// Emits the Anthropic Messages `tools` JSON array.
+/// Emits the Anthropic Messages `tools` JSON array with `cache_control: ephemeral` on the last tool.
 pub fn tool_schemas_anthropic_json() -> str {
     let w = std.json.Writer.new()
     w.begin_array()
-    for spec in TOOL_SCHEMA_SPECS {
+    let last_idx = TOOL_SCHEMA_SPECS.len() - 1u64
+    for i in 0u64..TOOL_SCHEMA_SPECS.len() {
+        let spec = TOOL_SCHEMA_SPECS[i]
         w.begin_object()
         w.field_str("name", spec.name)
         w.field_str("description", spec.description)
         write_raw_field(mut w, "input_schema", spec.params_json)
+        if i == last_idx {
+            w.key("cache_control")
+            w.begin_object()
+            w.field_str("type", "ephemeral")
+            w.end_object()
+        }
         w.end_object()
     }
     w.end_array()

@@ -36,13 +36,16 @@ pub fn debrid_provider_label(provider: str) -> str {
     provider.clone()
 }
 
-/// Normalizes a casting protocol name to its canonical slug (`dlna`, `airplay`, `cast`).
+/// Normalizes a casting protocol name to its canonical slug (`dlna`, `airplay`, `cast`, `youtube`).
 pub fn normalize_cast_protocol(raw: str) -> Option<str> {
     let lower = std.text.ascii_lower_str(raw.trim())
     if lower == "dlna" || lower == "upnp" { return .Some("dlna") }
     if lower == "airplay" || lower == "airplay2" || lower == "airplay-2" { return .Some("airplay") }
     if lower == "cast" || lower == "chromecast" || lower == "googlecast" || lower == "google-cast" {
         return .Some("cast")
+    }
+    if lower == "youtube" || lower == "yt" || lower == "youtube-tv" || lower == "lounge" {
+        return .Some("youtube")
     }
     .None
 }
@@ -51,6 +54,7 @@ pub fn normalize_cast_protocol(raw: str) -> Option<str> {
 pub fn default_port_for_protocol(protocol: str) -> u16 {
     if protocol == "airplay" { return 7000u16 }
     if protocol == "cast" { return 8009u16 }
+    if protocol == "youtube" { return 443u16 }
     52323u16
 }
 
@@ -73,7 +77,7 @@ pub fn normalize_protocol_priority(order: [str]) -> Vec<str> {
             }
         }
     }
-    let defaults: [str; 3] = ["dlna", "airplay", "cast"]
+    let defaults: [str; 4] = ["dlna", "airplay", "cast", "youtube"]
     for d in defaults {
         if !out.contains(d) {
             out.push(d.clone())
@@ -148,6 +152,30 @@ pub struct CastTargetRecord {
     pub enabled: bool = true
     pub airplay_requires_pin: bool = false
     pub airplay_creds_json: str = ""
+    pub youtube_screen_id: str = ""
+    pub youtube_lounge_token: str = ""
+}
+
+/// Server-side persisted YouTube TV OAuth 2.0 credentials (NEVER serialized to public views).
+@derive(Eq, Show, std.Json)
+pub struct YouTubeAuthRecord {
+    pub access_token: str = ""
+    pub refresh_token: str = ""
+    pub expires_at_unix: i64 = 0i64
+    pub account_name: str = ""
+    pub account_handle: str = ""
+    pub account_avatar: str = ""
+    pub updated_at_ms: i64 = 0i64
+}
+
+/// Redacted public projection of YouTube sign-in state safe for `/remote` SSR and SSE.
+@derive(Eq, Show, std.Json)
+pub struct YouTubeAuthPublic {
+    pub signed_in: bool = false
+    pub account_name: str = ""
+    pub account_handle: str = ""
+    pub account_avatar: str = ""
+    pub token_hint: str = ""
 }
 
 /// Full persisted media & casting configuration stored in `meta["media_config"]`.
@@ -155,9 +183,10 @@ pub struct CastTargetRecord {
 pub struct MediaConfigRecord {
     pub sources: Vec<DebridSourceRecord> = []
     pub cast_targets: Vec<CastTargetRecord> = []
-    pub protocol_priority: Vec<str> = ["dlna", "airplay", "cast"]
+    pub protocol_priority: Vec<str> = ["dlna", "airplay", "cast", "youtube"]
     pub prefer_cached_only: bool = true
     pub max_quality: str = "2160p"
+    pub youtube_auth: YouTubeAuthRecord = YouTubeAuthRecord {}
 }
 
 /// Redacted public projection of a debrid source safe for `/remote` SSR and SSE.
@@ -190,6 +219,7 @@ pub struct CastTargetPublic {
     pub enabled: bool = true
     pub airplay_requires_pin: bool = false
     pub airplay_paired: bool = false
+    pub youtube_paired: bool = false
 }
 
 /// Redacted public projection of household media & casting settings.
@@ -197,9 +227,10 @@ pub struct CastTargetPublic {
 pub struct MediaConfigPublic {
     pub sources: Vec<DebridSourcePublic> = []
     pub cast_targets: Vec<CastTargetPublic> = []
-    pub protocol_priority: Vec<str> = ["dlna", "airplay", "cast"]
+    pub protocol_priority: Vec<str> = ["dlna", "airplay", "cast", "youtube"]
     pub prefer_cached_only: bool = true
     pub max_quality: str = "2160p"
+    pub youtube: YouTubeAuthPublic = YouTubeAuthPublic {}
 }
 
 /// Input payload for creating or updating a debrid/stream source.
@@ -262,7 +293,15 @@ pub fn MediaConfigRecord.to_public(config: MediaConfigRecord) -> MediaConfigPubl
             enabled: t.enabled,
             airplay_requires_pin: t.airplay_requires_pin,
             airplay_paired: !t.airplay_creds_json.trim().is_empty(),
+            youtube_paired: !t.youtube_screen_id.trim().is_empty(),
         })
+    }
+    let yt_signed = !config.youtube_auth.refresh_token.trim().is_empty()
+        || !config.youtube_auth.access_token.trim().is_empty()
+    let yt_hint = if !config.youtube_auth.refresh_token.trim().is_empty() {
+        mask_secret(config.youtube_auth.refresh_token)
+    } else {
+        mask_secret(config.youtube_auth.access_token)
     }
     MediaConfigPublic {
         sources,
@@ -270,6 +309,13 @@ pub fn MediaConfigRecord.to_public(config: MediaConfigRecord) -> MediaConfigPubl
         protocol_priority: normalize_protocol_priority(config.protocol_priority.view_of()),
         prefer_cached_only: config.prefer_cached_only,
         max_quality: normalize_max_quality(config.max_quality),
+        youtube: YouTubeAuthPublic {
+            signed_in: yt_signed,
+            account_name: config.youtube_auth.account_name.clone(),
+            account_handle: config.youtube_auth.account_handle.clone(),
+            account_avatar: config.youtube_auth.account_avatar.clone(),
+            token_hint: yt_hint,
+        },
     }
 }
 
@@ -680,4 +726,82 @@ pub fn LarkDb.patch_media_prefs(
     }
     ldb.save_media_config(cfg)?
     cfg
+}
+
+/// Saves YouTube TV OAuth 2.0 credentials and profile in `meta["media_config"]`.
+pub fn LarkDb.save_youtube_auth(
+    mut ldb: LarkDb,
+    auth: YouTubeAuthRecord,
+) -> MediaConfigRecord needs { std.sys.Fs } fails { DbError } {
+    let cfg = ldb.get_media_config()?
+    cfg.youtube_auth = auth.clone()
+    ldb.save_media_config(cfg)?
+    cfg
+}
+
+/// Clears stored YouTube OAuth credentials from `meta["media_config"]`.
+pub fn LarkDb.clear_youtube_auth(
+    mut ldb: LarkDb,
+) -> MediaConfigRecord needs { std.sys.Fs } fails { DbError } {
+    let cfg = ldb.get_media_config()?
+    cfg.youtube_auth = YouTubeAuthRecord {}
+    ldb.save_media_config(cfg)?
+    cfg
+}
+
+/// Input payload for creating or updating a paired YouTube TV Lounge target.
+@derive(Eq, Show)
+pub struct YouTubeLoungeTargetInput {
+    pub name: str = ""
+    pub screen_id: str = ""
+    pub lounge_token: str = ""
+    pub station_id: str = ""
+}
+
+/// Inserts or updates a paired YouTube TV Lounge screen as a `"youtube"` cast target.
+pub fn LarkDb.upsert_youtube_lounge_target(
+    mut ldb: LarkDb,
+    inp: YouTubeLoungeTargetInput,
+) -> (MediaConfigRecord, str) needs { std.sys.Fs } fails { DbError } {
+    let sid = inp.screen_id.trim()
+    let tok = inp.lounge_token.trim()
+    if sid.is_empty() || tok.is_empty() {
+        fail DbError.InvalidJson { msg: "youtube screen_id and lounge_token are required" }
+    }
+    let clean_name = if inp.name.trim().is_empty() { "YouTube TV" } else { inp.name.trim() }
+    let cfg = ldb.get_media_config()?
+    for i in 0u64..cfg.cast_targets.len() {
+        if cfg.cast_targets[i].protocol == "youtube" && cfg.cast_targets[i].youtube_screen_id == sid {
+            cfg.cast_targets[i].name = clean_name.clone()
+            cfg.cast_targets[i].youtube_lounge_token = tok
+            if !inp.station_id.trim().is_empty() {
+                cfg.cast_targets[i].station_id = inp.station_id.trim()
+            }
+            cfg.cast_targets[i].enabled = true
+            let keep_id = cfg.cast_targets[i].id.clone()
+            ldb.save_media_config(cfg)?
+            return (cfg, keep_id)
+        }
+    }
+    let existing: Vec<str> = []
+    for t in cfg.cast_targets { existing.push(t.id.clone()) }
+    let id = unique_id("youtube-${slugify_id_part(clean_name)}", existing.view_of())
+    cfg.cast_targets.push(CastTargetRecord {
+        id: id.clone(),
+        name: clean_name,
+        protocol: "youtube",
+        host: "youtube-lounge",
+        port: 443u16,
+        location_url: "",
+        model: "YouTube TV",
+        device_id: sid.clone(),
+        station_id: inp.station_id.trim(),
+        enabled: true,
+        airplay_requires_pin: false,
+        airplay_creds_json: "",
+        youtube_screen_id: sid,
+        youtube_lounge_token: tok,
+    })
+    ldb.save_media_config(cfg)?
+    (cfg, id)
 }

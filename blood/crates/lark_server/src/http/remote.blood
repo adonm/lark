@@ -96,9 +96,35 @@ priv fn ok_state_response(
     HttpResponse.json(200u16, w.finish())
 }
 
-// ---- Disk-backed, content-hashed immutable remote assets --------------------
+// ---- Disk-backed, content-hashed & gzip-cached immutable remote assets ------
 
-priv fn read_remote_disk_asset(data_dir: str, filename: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+/// Cached `/remote` static asset bytes, pre-compressed gzip blob, and BLAKE3 content tag.
+pub struct CachedRemoteAsset {
+    pub path: str,
+    pub len: u64,
+    pub mtime_ns: i64,
+    pub raw: Vec<u8>,
+    pub gzip: Vec<u8>,
+    pub tag: str,
+}
+
+/// Process-lifetime in-memory cache of `/remote` static assets keyed by filename + data_dir.
+pub struct RemoteAssetCache {
+    pub entries: Map<str, CachedRemoteAsset>,
+}
+
+/// Creates an empty `/remote` static asset cache.
+pub fn RemoteAssetCache.new() -> RemoteAssetCache {
+    RemoteAssetCache { entries: Map.new() }
+}
+
+/// Returns `true` when the client's `Accept-Encoding` header advertises `gzip`.
+pub fn accepts_gzip(req: HttpRequest) -> bool {
+    let .Some(ae) = req.header("accept-encoding") else { return false }
+    std.text.ascii_lower_str(ae).contains("gzip")
+}
+
+priv fn remote_asset_candidates(data_dir: str, filename: str) -> Vec<str> {
     let candidates: Vec<str> = []
     if !data_dir.is_empty() {
         candidates.push(std.path.join(std.path.join(data_dir, "remote"), filename))
@@ -112,28 +138,99 @@ priv fn read_remote_disk_asset(data_dir: str, filename: str) -> Option<Vec<u8>> 
         candidates.push("blood/bin/vocat.wasm")
         candidates.push("bin/vocat.wasm")
     }
-    for p in candidates {
+    candidates
+}
+
+priv fn read_remote_disk_asset(data_dir: str, filename: str) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
+    for p in remote_asset_candidates(data_dir, filename) {
         if (try std.sys.Fs.read(p)) is .Ok(raw) && !raw.is_empty() {
-            return .Some(move raw)
+            return .Some((p.clone(), move raw))
         }
     }
     .None
 }
 
-/// Computes a 12-hex-char BLAKE3 content tag for one `/remote` asset (`""` if absent).
-pub fn remote_asset_tag(data_dir: str, filename: str) -> str needs { std.sys.Fs } {
-    let .Some(raw) = read_remote_disk_asset(data_dir, filename) else { return "" }
-    let dig = std.hash.blake3(raw.view_of())
-    std.enc.hex_str(dig[0u64..6u64])
+priv fn find_remote_disk_asset_stat(data_dir: str, filename: str) -> Option<(str, u64, i64)> needs { std.sys.Fs } {
+    for p in remote_asset_candidates(data_dir, filename) {
+        if (try std.sys.Fs.stat(p)) is .Ok(st) {
+            if st.kind == .File && st.len > 0u64 {
+                return .Some((p.clone(), st.len, st.modified.ns))
+            }
+        }
+    }
+    .None
 }
 
-/// Returns `/remote/<filename>?v=<blake3_12>` (or `/remote/<filename>` if unavailable).
-pub fn remote_asset_url(data_dir: str, filename: str) -> str needs { std.sys.Fs } {
-    let tag = remote_asset_tag(data_dir, filename)
-    if tag.is_empty() {
-        "${REMOTE_PATH}/${filename}"
-    } else {
-        "${REMOTE_PATH}/${filename}?v=${tag}"
+priv fn asset_cache_key(data_dir: str, filename: str) -> str {
+    "${data_dir}\n${filename}"
+}
+
+priv fn ensure_cached_remote_asset(
+    cache: view Shared<Mutex<RemoteAssetCache>>,
+    data_dir: str,
+    filename: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let key = asset_cache_key(data_dir, filename)
+    if find_remote_disk_asset_stat(data_dir, filename) is .Some((path, len, mtime_ns)) {
+        let hit: Option<str> = Shared.with_mutex(cache) { mut c =>
+            if c.entries.get_view(key) is .Some(e) {
+                if e.path == path && e.len == len && e.mtime_ns == mtime_ns {
+                    Option.Some(e.tag.clone())
+                } else {
+                    Option.None
+                }
+            } else {
+                Option.None
+            }
+        }
+        if hit is .Some(tag) {
+            return .Some(tag)
+        }
+        if (try std.sys.Fs.read(path)) is .Ok(raw) && !raw.is_empty() {
+            let dig = std.hash.blake3(raw.view_of())
+            let tag = std.enc.hex_str(dig[0u64..6u64])
+            let gzip = std.compress.gzip.compress_level(raw.view_of(), 6u8)
+            Shared.with_mutex(cache) { mut c =>
+                c.entries.insert(key, CachedRemoteAsset {
+                    path,
+                    len,
+                    mtime_ns,
+                    raw: move raw,
+                    gzip: move gzip,
+                    tag: tag.clone(),
+                })
+            }
+            return .Some(tag)
+        }
+    }
+    // Fallback for symlinks or virtual filesystems where stat does not report regular file metadata.
+    let .Some((path, raw)) = read_remote_disk_asset(data_dir, filename) else { return .None }
+    let raw_len = raw.len()
+    let dig = std.hash.blake3(raw.view_of())
+    let tag = std.enc.hex_str(dig[0u64..6u64])
+    let gzip = std.compress.gzip.compress_level(raw.view_of(), 6u8)
+    Shared.with_mutex(cache) { mut c =>
+        c.entries.insert(key, CachedRemoteAsset {
+            path,
+            len: raw_len,
+            mtime_ns: 0i64,
+            raw: move raw,
+            gzip: move gzip,
+            tag: tag.clone(),
+        })
+    }
+    .Some(tag)
+}
+
+/// Returns `/remote/<filename>?v=<blake3_12>` using the shared in-memory asset cache.
+pub fn remote_asset_url_cached(
+    cache: view Shared<Mutex<RemoteAssetCache>>,
+    data_dir: str,
+    filename: str,
+) -> str needs { std.sys.Fs } {
+    match ensure_cached_remote_asset(cache, data_dir, filename) {
+        .Some(tag) if !tag.is_empty() => "${REMOTE_PATH}/${filename}?v=${tag}",
+        _ => "${REMOTE_PATH}/${filename}",
     }
 }
 
@@ -147,6 +244,7 @@ priv fn remote_asset_content_type(filename: str) -> Option<str> {
 }
 
 priv fn serve_embedded_asset(
+    cache: view Shared<Mutex<RemoteAssetCache>>,
     config: HttpConfig,
     req: HttpRequest,
     rel: str,
@@ -158,11 +256,9 @@ priv fn serve_embedded_asset(
     let .Some(ct) = remote_asset_content_type(decoded) else {
         fail http_error(404u16, "Not found")
     }
-    let .Some(raw) = read_remote_disk_asset(config.data_dir, decoded) else {
+    let .Some(tag) = ensure_cached_remote_asset(cache, config.data_dir, decoded) else {
         fail http_error(404u16, "Remote asset not installed")
     }
-    let dig = std.hash.blake3(raw.view_of())
-    let tag = std.enc.hex_str(dig[0u64..6u64])
     let etag = "\"${tag}\""
     let cache_ctrl = match req.query_param("v") {
         .Some(v) if v.trim() == tag => "public, max-age=31536000, immutable",
@@ -174,22 +270,40 @@ priv fn serve_embedded_asset(
             return HttpResponse.empty(304u16, [
                 HttpHeader { name: "ETag", value: etag },
                 HttpHeader { name: "Cache-Control", value: cache_ctrl },
+                HttpHeader { name: "Vary", value: "Accept-Encoding" },
                 HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
                 HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
             ])
         }
     }
-    HttpResponse.bytes(
-        200u16,
-        ct,
-        move raw,
-        [
-            HttpHeader { name: "ETag", value: etag },
-            HttpHeader { name: "Cache-Control", value: cache_ctrl },
-            HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
-            HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
-        ],
-    )
+    let want_gz = accepts_gzip(req)
+    let key = asset_cache_key(config.data_dir, decoded)
+    let payload: Option<(Vec<u8>, bool)> = Shared.with_mutex(cache) { mut c =>
+        match c.entries.get_view(key) {
+            .Some(e) => {
+                if want_gz && !e.gzip.is_empty() && e.gzip.len() < e.raw.len() {
+                    .Some((e.gzip.clone(), true))
+                } else {
+                    .Some((e.raw.clone(), false))
+                }
+            }
+            .None => .None,
+        }
+    }
+    let .Some((body, is_gz)) = move payload else {
+        fail http_error(404u16, "Remote asset not installed")
+    }
+    let hdrs: Vec<HttpHeader> = [
+        HttpHeader { name: "ETag", value: etag },
+        HttpHeader { name: "Cache-Control", value: cache_ctrl },
+        HttpHeader { name: "Vary", value: "Accept-Encoding" },
+        HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
+        HttpHeader { name: "Cross-Origin-Resource-Policy", value: "same-origin" },
+    ]
+    if is_gz {
+        hdrs.push(HttpHeader { name: "Content-Encoding", value: "gzip" })
+    }
+    HttpResponse.bytes(200u16, ct, move body, move hdrs)
 }
 
 priv fn serve_pwa(
@@ -224,7 +338,10 @@ priv fn serve_pwa(
             200u16,
             "application/manifest+json",
             std.bytes.of_str(w.finish()),
-            [HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP }],
+            [
+                HttpHeader { name: "Cache-Control", value: "private, max-age=3600" },
+                HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
+            ],
         )
     }
     if path == "${REMOTE_PATH}/pwa/icon.svg" {
@@ -232,7 +349,10 @@ priv fn serve_pwa(
             200u16,
             "image/svg+xml",
             std.bytes.of_str(BRAUN_PWA_ICON_SVG),
-            [HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP }],
+            [
+                HttpHeader { name: "Cache-Control", value: "public, max-age=86400" },
+                HttpHeader { name: "Content-Security-Policy", value: REMOTE_CSP },
+            ],
         )
     }
     fail http_error(404u16, "Not found")
@@ -334,6 +454,10 @@ priv fn handle_remote_api_get(
 
     if name == "media" {
         return handle_remote_media_get(router)
+    }
+
+    if name == "media/status" {
+        return handle_remote_media_status_get(router)
     }
 
     fail http_error(404u16, "Not found")
@@ -816,9 +940,9 @@ priv fn handle_remote_api_mutation(
 
     // --- POST /remote/api/vocat/voice ---
     if name == "vocat/voice" && method == "POST" {
-        let body = parse_json_object(req, true)?
+        let body = parse_json_object_with_limit(req, true, VOICE_JSON_BODY_LIMIT)?
         let target = (json_optional_text(body, "station", 64u64)? ?? "virtual").trim()
-        let pcm_b64 = json_required_text(body, "pcm16_b64", VOICE_BODY_LIMIT, "pcm16_b64 is required")?
+        let pcm_b64 = json_required_text(body, "pcm16_b64", VOICE_JSON_BODY_LIMIT, "pcm16_b64 is required")?
         let pcm16 = match (try std.enc.base64_decode_vec(std.bytes.of_str(pcm_b64).view_of(), std.enc.Base64.Standard)) {
             .Ok(v) => move v,
             .Err(_) => fail http_error(400u16, "Invalid base64 PCM audio"),
@@ -833,7 +957,8 @@ priv fn handle_remote_api_mutation(
                 .Err(e) => fail map_core_error(e),
             }
         }
-        let wav_b64 = if !voice_res.pcm16.is_empty() {
+        // Only encode full concatenated WAV when no sentence chunks exist; avoids 2x base64 payload bloat.
+        let wav_b64 = if voice_res.pcm_chunks.is_empty() && !voice_res.pcm16.is_empty() {
             let wav = lark_core.pcm16_to_wav(voice_res.pcm16.view_of(), 16_000u32)
             std.enc.base64_str(wav.view_of(), std.enc.Base64.Standard)
         } else {
@@ -887,6 +1012,7 @@ pub fn handle_remote(
     _config: HttpConfig,
     router: lark_core.Router,
     pair_slot: view Shared<Mutex<Option<lark_core.AirPlayPinSession>>>,
+    asset_cache: view Shared<Mutex<RemoteAssetCache>>,
     req: HttpRequest,
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel }
@@ -917,14 +1043,14 @@ pub fn handle_remote(
     let remote_slash = "${REMOTE_PATH}/"
     if path.starts_with(remote_slash) && path != events_path && !path.starts_with(pwa_prefix) {
         let rel_view: view str = path[remote_slash.len()..path.len()]
-        let resp = serve_embedded_asset(_config, req, rel_view.to_owned())?
+        let resp = serve_embedded_asset(asset_cache, _config, req, rel_view.to_owned())?
         return with_referrer_policy(move resp)
     }
 
     let (raw_token, scope) = authorize_remote_read(router, req)?
 
     if path == REMOTE_PATH && method == "GET" {
-        let html = render_remote_page(router, scope, req, raw_token, _config.data_dir)
+        let html = render_remote_page(asset_cache, router, scope, req, raw_token, _config.data_dir)
         let hdrs = remote_html_headers([
             HttpHeader { name: "Set-Cookie", value: remote_cookie_header(req, percent_encode(raw_token)) },
         ])

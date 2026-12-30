@@ -1,0 +1,213 @@
+/// Native `lark_media` tool for searching movies/TV shows, casting streams via household
+/// debrid/Stremio providers to LAN TVs (DLNA / AirPlay / Google Cast), controlling playback,
+/// checking active playback status, and discovering LAN TVs.
+namespace lark_llm
+
+priv const MEDIA_TOOL_KEYS: [str; 16] = [
+    "action", "query", "imdb_id", "video_id", "feed", "start_secs", "kind", "title", "season", "episode",
+    "url", "subtitle_url", "target", "protocol", "control", "value",
+]
+priv const MEDIA_ACTIONS: [str; 8] = [
+    "search", "play", "control", "status", "discover",
+    "youtube_search", "youtube_feed", "youtube_play",
+]
+priv const MEDIA_CONTROLS: [str; 10] = [
+    "pause", "resume", "toggle", "stop", "seek", "seek_delta",
+    "volume", "volume_delta", "mute", "unmute",
+]
+
+/// Typed payload passed from `lark_media` to `ToolHost.media_play`.
+@derive(std.Eq, std.Show)
+pub struct MediaToolPlayRequest {
+    pub query: str = "",
+    pub imdb_id: str = "",
+    pub kind: str = "",
+    pub title: str = "",
+    pub season: u32 = 0u32,
+    pub episode: u32 = 0u32,
+    pub url: str = "",
+    pub subtitle_url: str = "",
+    pub target: str = "",
+    pub station_id: str = "",
+    pub protocol: str = "",
+}
+
+/// Typed payload passed from `lark_media` to `ToolHost.youtube_play`.
+@derive(std.Eq, std.Show)
+pub struct YouTubeToolPlayRequest {
+    pub video_id: str = "",
+    pub url: str = "",
+    pub query: str = "",
+    pub title: str = "",
+    pub start_secs: u64 = 0u64,
+    pub target: str = "",
+    pub station_id: str = "",
+    pub protocol: str = "",
+}
+
+priv fn write_stripped_media_value(mut w: std.json.Writer, val: std.json.Value) {
+    match val {
+        .Null => w.null(),
+        .Bool { value } => w.bool(value),
+        .Number { .. } => {
+            if (try w.raw(val.encode())).is_err() {
+                w.null()
+            }
+        }
+        .Str { value } => w.str(value),
+        .List { items } => {
+            w.begin_array()
+            let n = std.buf.len(items)
+            for i in 0u64..n {
+                write_stripped_media_value(mut w, std.buf.get(items, i))
+            }
+            w.end_array()
+        }
+        .Object { keys, values } => {
+            w.begin_object()
+            let n = std.buf.len(keys)
+            for i in 0u64..n {
+                let k = std.buf.get(keys, i)
+                if k == "thumbnail_url" || k == "poster" {
+                    continue
+                }
+                w.key(k)
+                write_stripped_media_value(mut w, std.buf.get(values, i))
+            }
+            w.end_object()
+        }
+    }
+}
+
+/// Strips verbose `thumbnail_url` and `poster` fields from media JSON responses sent to the LLM.
+pub fn strip_media_image_urls(raw_json: str) -> str {
+    if !raw_json.contains("thumbnail_url") && !raw_json.contains("poster") {
+        return raw_json.clone()
+    }
+    let parsed = match (try std.json.Value.parse(raw_json)) {
+        .Ok(v) => v,
+        .Err(_) => return raw_json.clone(),
+    }
+    let w = std.json.Writer.new()
+    write_stripped_media_value(mut w, parsed)
+    w.finish()
+}
+
+priv fn run_media_tool(
+    args_json: str,
+    ctx: ToolContext,
+) -> ToolResult needs { ToolHost } fails { LlmError } {
+    let obj = expect_json_object(args_json, "media")?
+    check_only_keys(obj, MEDIA_TOOL_KEYS, "media")?
+
+    let action_opt = opt_str_field(obj, "action", "media", 1u64, 24u64)?
+    let action = match action_opt {
+        .Some(a) => std.text.lower(a.trim()),
+        .None => fail LlmError.ToolInput {
+            msg: "media.action is required (search|play|control|status|discover|youtube_search|youtube_feed|youtube_play)",
+        },
+    }
+    check_one_of(action, MEDIA_ACTIONS, "media.action")?
+
+    let station_id = match ctx.station_id {
+        .Some(s) => std.text.lower(s),
+        .None => "",
+    }
+    let target = opt_str_field(obj, "target", "media", 0u64, 120u64)? ?? ""
+
+    if action == "search" {
+        let query = opt_str_field(obj, "query", "media", 1u64, 240u64)? ?? ""
+        if query.is_empty() {
+            fail LlmError.ToolInput { msg: "media.query is required for action=search" }
+        }
+        let json = strip_media_image_urls(ToolHost.media_search(query, 8u64)?)
+        return ToolResult { ok: true, json }
+    }
+
+    if action == "play" {
+        let query = opt_str_field(obj, "query", "media", 0u64, 240u64)? ?? ""
+        let imdb_id = opt_str_field(obj, "imdb_id", "media", 0u64, 32u64)? ?? ""
+        let kind = opt_str_field(obj, "kind", "media", 0u64, 16u64)? ?? ""
+        let title = opt_str_field(obj, "title", "media", 0u64, 240u64)? ?? ""
+        let season_i = opt_int_field(obj, "season", "media", true, 0i64, true, 999i64)? ?? 0i64
+        let episode_i = opt_int_field(obj, "episode", "media", true, 0i64, true, 9999i64)? ?? 0i64
+        let url = opt_str_field(obj, "url", "media", 0u64, 2048u64)? ?? ""
+        let subtitle_url = opt_str_field(obj, "subtitle_url", "media", 0u64, 2048u64)? ?? ""
+        let protocol = opt_str_field(obj, "protocol", "media", 0u64, 24u64)? ?? ""
+        if query.is_empty() && imdb_id.is_empty() && url.is_empty() {
+            fail LlmError.ToolInput { msg: "media.play requires query, imdb_id, or url" }
+        }
+        let json = strip_media_image_urls(ToolHost.media_play(MediaToolPlayRequest {
+            query,
+            imdb_id,
+            kind,
+            title,
+            season: season_i.to_u32(),
+            episode: episode_i.to_u32(),
+            url,
+            subtitle_url,
+            target,
+            station_id,
+            protocol,
+        })?)
+        return ToolResult { ok: true, json }
+    }
+
+    if action == "control" {
+        let ctrl_opt = opt_str_field(obj, "control", "media", 1u64, 24u64)?
+        let ctrl = match ctrl_opt {
+            .Some(c) => std.text.lower(c.trim()),
+            .None => fail LlmError.ToolInput { msg: "media.control is required for action=control" },
+        }
+        check_one_of(ctrl, MEDIA_CONTROLS, "media.control")?
+        let val = opt_num_field(obj, "value", "media", false, 0.0, false, 0.0)? ?? 0.0
+        let json = strip_media_image_urls(ToolHost.media_control(target, station_id, ctrl, val)?)
+        return ToolResult { ok: true, json }
+    }
+
+    if action == "status" {
+        let json = strip_media_image_urls(ToolHost.media_control(target, station_id, "status", 0.0)?)
+        return ToolResult { ok: true, json }
+    }
+
+    if action == "youtube_search" {
+        let query = opt_str_field(obj, "query", "media", 1u64, 240u64)? ?? ""
+        if query.is_empty() {
+            fail LlmError.ToolInput { msg: "media.query is required for action=youtube_search" }
+        }
+        let json = strip_media_image_urls(ToolHost.youtube_search(query, 8u64)?)
+        return ToolResult { ok: true, json }
+    }
+
+    if action == "youtube_feed" {
+        let feed = opt_str_field(obj, "feed", "media", 0u64, 32u64)? ?? "home"
+        let json = strip_media_image_urls(ToolHost.youtube_feed(feed, 12u64)?)
+        return ToolResult { ok: true, json }
+    }
+
+    if action == "youtube_play" {
+        let video_id = opt_str_field(obj, "video_id", "media", 0u64, 32u64)? ?? ""
+        let url = opt_str_field(obj, "url", "media", 0u64, 2048u64)? ?? ""
+        let query = opt_str_field(obj, "query", "media", 0u64, 240u64)? ?? ""
+        let title = opt_str_field(obj, "title", "media", 0u64, 240u64)? ?? ""
+        let start_i = opt_int_field(obj, "start_secs", "media", true, 0i64, true, 86_400i64)? ?? 0i64
+        let protocol = opt_str_field(obj, "protocol", "media", 0u64, 24u64)? ?? ""
+        if video_id.is_empty() && url.is_empty() && query.is_empty() {
+            fail LlmError.ToolInput { msg: "media.youtube_play requires video_id, url, or query" }
+        }
+        let json = strip_media_image_urls(ToolHost.youtube_play(YouTubeToolPlayRequest {
+            video_id,
+            url,
+            query,
+            title,
+            start_secs: start_i.to_u64(),
+            target,
+            station_id,
+            protocol,
+        })?)
+        return ToolResult { ok: true, json }
+    }
+
+    let json = strip_media_image_urls(ToolHost.media_discover()?)
+    ToolResult { ok: true, json }
+}

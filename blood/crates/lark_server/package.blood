@@ -17,6 +17,14 @@ Package {
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "cache", source: .Blood }
         Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "bloodstream", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "521c457325a260ebb1c98971faf9b15ae487f651", path: "pkg/bloodstream" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bs_airplay", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "521c457325a260ebb1c98971faf9b15ae487f651", path: "pkg/bs_airplay" }, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "bs_core", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "521c457325a260ebb1c98971faf9b15ae487f651", path: "pkg/bs_core" }, caps: [] }
+        Dep { name: "bs_debrid", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "521c457325a260ebb1c98971faf9b15ae487f651", path: "pkg/bs_debrid" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bs_discovery", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "521c457325a260ebb1c98971faf9b15ae487f651", path: "pkg/bs_discovery" }, caps: [.Clock, .Net] }
+        Dep { name: "bs_proxy", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "521c457325a260ebb1c98971faf9b15ae487f651", path: "pkg/bs_proxy" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bs_search", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "521c457325a260ebb1c98971faf9b15ae487f651", path: "pkg/bs_search" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bs_youtube", source: .Git { url: "https://github.com/adonm/bloodstream.git", rev: "521c457325a260ebb1c98971faf9b15ae487f651", path: "pkg/bs_youtube" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "deltachat", source: .Git { url: "https://github.com/adonm/blood-mail.git", tag: "v0.2.4", path: "pkg/deltachat" }, caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }

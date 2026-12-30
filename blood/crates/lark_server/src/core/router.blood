@@ -117,6 +117,10 @@ pub linear struct Router {
     priv brain_slot: Shared<Mutex<BrainSlot>>,
     priv turn_cancels: Shared<Mutex<TurnCancelTable>>,
     priv edge: Shared<Mutex<Option<lark_edge.Edge>>>,
+    priv media_sessions: Shared<Mutex<LiveCastSessionTable>>,
+    priv media_playback: Shared<Mutex<Map<str, ActiveMediaPlayback>>>,
+    priv media_proxy: Shared<Mutex<MediaProxyState>>,
+    priv youtube_login: Shared<Mutex<Option<YouTubePendingLogin>>>,
     priv notifier: ChangeNotifier,
     priv metrics: LarkMetrics,
 }
@@ -182,6 +186,10 @@ pub fn Router.new(
         brain_slot: Shared.new_mutex(move bslot),
         turn_cancels: Shared.new_mutex(new_turn_cancel_table()),
         edge: Shared.new_mutex(move edge),
+        media_sessions: Shared.new_mutex(new_live_cast_session_table()),
+        media_playback: Shared.new_mutex(Map.new()),
+        media_proxy: Shared.new_mutex(new_media_proxy_state()),
+        youtube_login: Shared.new_mutex(.None),
         notifier: ChangeNotifier.new(),
         metrics: LarkMetrics.new(),
     }
@@ -194,6 +202,10 @@ pub fn Router.share(r: Router) -> Router {
         brain_slot: r.brain_slot.share(),
         turn_cancels: r.turn_cancels.share(),
         edge: r.edge.share(),
+        media_sessions: r.media_sessions.share(),
+        media_playback: r.media_playback.share(),
+        media_proxy: r.media_proxy.share(),
+        youtube_login: r.youtube_login.share(),
         notifier: r.notifier.share(),
         metrics: r.metrics.share(),
     }
@@ -223,9 +235,13 @@ pub fn Router.close(r: Router) {
 }
 
 /// Releases this `Router` handle, cleanly closing linear resources on the last reference.
-pub fn Router.release(move r: Router) needs { std.sys.Fs } {
-    let Router { state, brain_slot, turn_cancels, edge, notifier, metrics } = move r
+pub fn Router.release(move r: Router) needs { std.sys.Fs, std.sys.Net } {
+    let Router { state, brain_slot, turn_cancels, edge, media_sessions, media_playback, media_proxy, youtube_login, notifier, metrics } = move r
     Shared.release_mutex_with(move turn_cancels) { move tbl => release_turn_cancel_table(move tbl) }
+    Shared.release_mutex_with(move media_sessions) { move tbl => release_live_cast_session_table(move tbl) }
+    Shared.release_mutex(move media_playback)
+    Shared.release_mutex_with(move media_proxy) { move ps => release_media_proxy_state(move ps) }
+    Shared.release_mutex(move youtube_login)
     Shared.release_mutex_with(move edge) { move edge_opt =>
         if move edge_opt is .Some(e) {
             lark_edge.Edge.release(move e)
@@ -675,6 +691,7 @@ pub fn Router.snapshot(
     now_ms_opt: Option<i64> = .None,
 ) -> RemoteSnapshot needs { std.sys.Fs, std.sys.Clock } {
     let now_ms = now_ms_opt ?? wall_now_ms()
+    let media_pb = r.media_playback_snapshot()
     Shared.with_mutex(r.state) { mut st =>
         let hh = (try st.db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
         let dc_addr_live = match st.dc {
@@ -797,6 +814,7 @@ pub fn Router.snapshot(
             voices: voice_options_all(),
             models: models_opt,
             media: media_pub,
+            media_playback: media_pb,
         }
     }
 }
@@ -1155,6 +1173,10 @@ pub fn Router.on_telemetry(r: Router, terminal_id: str, tel: lark_edge.TerminalT
     let now_ms = wall_now_ms()
     let updated = Shared.with_mutex(r.state) { mut st =>
         let .Some(t) = st.terminals.remove(terminal_id) else { return false }
+        let changed = match t.telemetry {
+            .Some(prev) => prev.battery_pct != tel.battery_pct || prev.charging != tel.charging || prev.sleeping != tel.sleeping,
+            .None => true,
+        }
         let refresh_badge = match t.telemetry {
             .Some(prev) => prev.battery_pct != tel.battery_pct || prev.charging != tel.charging || (prev.sleeping && !tel.sleeping),
             .None => tel.battery_pct >= 0i8,
@@ -1165,7 +1187,7 @@ pub fn Router.on_telemetry(r: Router, terminal_id: str, tel: lark_edge.TerminalT
             emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
         }
         st.terminals.insert(terminal_id.clone(), move t)
-        true
+        changed
     }
     if !effects.is_empty() {
         apply_ui_effects(r, effects)

@@ -7,7 +7,7 @@ priv const STATE_KEYS: [str; 9] = [
     "station_id", "include", "messages_limit", "messages_cursor",
     "channel", "sender", "memory_query", "memory_scope", "calendar_days",
 ]
-priv const STATE_INCLUDES: [str; 9] = ["station", "stations", "household", "terminals", "messages", "memory", "timers", "calendar", "routines"]
+priv const STATE_INCLUDES: [str; 10] = ["station", "stations", "household", "terminals", "messages", "memory", "timers", "calendar", "routines", "media"]
 priv const STATE_MEM_SCOPES: [str; 3] = ["all", "shared", "station"]
 priv const CURSOR_KEYS: [str; 2] = ["before_ts", "before_id"]
 
@@ -35,22 +35,30 @@ priv fn run_state_tool(
     }
 
     let include: Vec<str> = []
+    let explicit_memory = false
     if obj.get_view("include") is .Some(inc_v) {
         if !inc_v.is_array() {
             fail LlmError.ToolInput { msg: "state.include must be an array" }
         }
         let n = inc_v.len()
-        if n > 9u64 {
-            fail LlmError.ToolInput { msg: "state.include must contain at most 9 entries" }
+        if n > 11u64 {
+            fail LlmError.ToolInput { msg: "state.include must contain at most 11 entries" }
         }
         for i in 0u64..n {
             if inc_v.at_view(i) is .Some(item) {
                 let s = parse_str_val(item, "state.include", 1u64, 32u64)?
+                if s == "now" {
+                    continue
+                }
                 check_one_of(s, STATE_INCLUDES, "state.include")?
+                if s == "memory" {
+                    explicit_memory = true
+                }
                 include.push(s)
             }
         }
     } else if memory_query.is_some() || memory_scope.is_some() {
+        explicit_memory = true
         include.push("memory")
     } else {
         include.push("station")
@@ -82,7 +90,12 @@ priv fn run_state_tool(
     }
 
     let now_ms = current_now_ms(ctx)
-    let clock = format_clock_parts(now_ms, ctx.tz_offset_secs, ctx.tz_name)
+    let (eff_tz_off, eff_tz_name) = if ctx.tz_offset_secs.is_some() {
+        (ctx.tz_offset_secs, ctx.tz_name.clone())
+    } else {
+        detect_local_timezone(now_ms)
+    }
+    let clock = format_clock_parts(now_ms, eff_tz_off, eff_tz_name)
 
     let w = std.json.Writer.new()
     w.begin_object()
@@ -201,10 +214,24 @@ priv fn run_state_tool(
                 all_mem
             }
         }
+        let trim_mem = !explicit_memory && memory_query.is_none() && memory_scope.is_none()
         w.key("memory")
         w.begin_array()
         for row in rows {
-            write_memory_row_json(mut w, row)
+            if trim_mem && row.value_json.len() > 256u64 {
+                let cut = row.value_json.floor_char_boundary(240u64)
+                let head: view str = row.value_json[0u64..cut]
+                w.begin_object()
+                w.field_str("scope", row.scope)
+                w.field_str("key", row.key)
+                w.field_str("value_preview", "${head}...[truncated; query with memory_query or include=[\"memory\"]]")
+                w.field_i64("version", row.version)
+                w.field_i64("updated_at", row.updated_at)
+                w.field_str("updated_by", row.updated_by)
+                w.end_object()
+            } else {
+                write_memory_row_json(mut w, row)
+            }
         }
         w.end_array()
     }
@@ -220,7 +247,7 @@ priv fn run_state_tool(
                 w.key("timers")
                 w.begin_array()
                 for row in rows {
-                    write_timer_row_state_json(mut w, row, now_ms, ctx.tz_offset_secs, ctx.tz_name)
+                    write_timer_row_state_json(mut w, row, now_ms, eff_tz_off, eff_tz_name)
                 }
                 w.end_array()
             }
@@ -229,7 +256,7 @@ priv fn run_state_tool(
 
     if include.contains("calendar") {
         let cal_days = opt_int_field(obj, "calendar_days", "state", true, 1i64, true, 60i64)? ?? 14i64
-        let tz_s = (ctx.tz_offset_secs ?? (8i32 * 3600i32)).to_i64()
+        let tz_s = (eff_tz_off ?? 0i32).to_i64()
         let today = lark_db.local_ymd_from_ms(now_ms, tz_s)
         let occs = match (try db.upcoming_calendar_occurrences(today, cal_days)) {
             .Ok(v) => v,
@@ -249,6 +276,18 @@ priv fn run_state_tool(
             .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
         }
         w.field("routines", rows)
+    }
+
+    if include.contains("media") {
+        let mpub = match (try db.get_media_config()) {
+            .Ok(cfg) => cfg.to_public(),
+            .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+        }
+        w.key("media")
+        w.begin_object()
+        w.field("config", mpub)
+        write_raw_field(mut w, "playback", ToolHost.media_playback_snapshot())
+        w.end_object()
     }
 
     w.end_object()

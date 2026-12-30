@@ -197,57 +197,7 @@ pub fn strip_state(text: str) -> str {
     out.to_str() ?? ""
 }
 
-/// Active station/household context injected into the system prompt for a turn.
-@derive(std.Eq, std.Show)
-pub struct StationPromptContext {
-    pub station_name: str = "Household",
-    pub owner_name: str = "",
-    pub voice: str = "",
-    pub weather_location: str = "",
-}
-
-/// Builds the full system prompt for a household station turn by appending live
-/// station/household context (room name, optional primary user, voice, weather city) to `base_system`.
-pub fn build_station_system_prompt(
-    base_system: str,
-    context: StationPromptContext,
-) -> str {
-    let station_name = context.station_name
-    let owner_name = context.owner_name
-    let household_voice = context.voice
-    let weather_location = context.weather_location
-    let out = std.bytes.Bytes.with_capacity(
-        base_system.len() + station_name.len() + owner_name.len() + household_voice.len() + weather_location.len() + 160u64,
-    )
-    let trimmed_base = base_system.trim()
-    if !trimmed_base.is_empty() {
-        out.push_str(trimmed_base)
-        out.push_str("\n\n")
-    }
-    out.push_str("## Active Station Context\n")
-    let clean_name = station_name.trim()
-    if !clean_name.is_empty() {
-        out.push_str("Station: ")
-        out.push_str(clean_name)
-        out.push_byte('\n')
-    }
-    let clean_owner = owner_name.trim()
-    if !clean_owner.is_empty() {
-        out.push_str("Primary user: ")
-        out.push_str(clean_owner)
-        out.push_byte('\n')
-    }
-    let clean_voice = household_voice.trim()
-    if !clean_voice.is_empty() {
-        out.push_str("Voice: ")
-        out.push_str(clean_voice)
-        out.push_byte('\n')
-    }
-    let clean_wx = weather_location.trim()
-    if !clean_wx.is_empty() {
-        out.push_str("Location: ")
-        out.push_str(clean_wx)
-        out.push_byte('\n')
-    }
-    out.to_str() ?? ""
+/// Returns the invariant base system prompt (trimmed) so provider KV-caches stay hot across rooms.
+pub fn static_system_prompt(base_system: str) -> str {
+    base_system.trim()
 }

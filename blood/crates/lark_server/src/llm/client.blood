@@ -6,6 +6,15 @@ pub const MAX_AGENT_STEPS: u64 = 12u64
 /// Default first-token stall timeout in milliseconds before failing over to fallback model.
 pub const DEFAULT_STALL_MS: u64 = 8_000u64
 
+/// Stall timeout guard (ms) applied to post-tool steps and fallback attempts.
+pub const FALLBACK_STEP_STALL_MS: u64 = 15_000u64
+
+/// Default output token ceiling for voice/tool turns (stateless bulk extraction overrides to 4096).
+pub const DEFAULT_MAX_TOKENS: u64 = 768u64
+
+/// Default OpenAI-compatible prompt cache key shared across the household brain.
+pub const DEFAULT_PROMPT_CACHE_KEY: str = "lark-household"
+
 /// One tool invocation requested by the LLM.
 @derive(std.Eq, std.Show, std.Json)
 pub struct ToolCall {
@@ -71,12 +80,24 @@ pub fn apply_step_gap(delta: str, mut need_gap: bool) -> str {
 
 // ---- Request serializers ----------------------------------------------------
 
-/// Serializes an OpenAI Chat Completions streaming request body.
-pub fn build_openai_request_json(model: ModelRef, messages: [ChatMessage], include_tools: bool) -> str {
+/// Serializes an OpenAI Chat Completions streaming request body with prompt-cache hints.
+pub fn build_openai_request_json(
+    model: ModelRef,
+    messages: [ChatMessage],
+    include_tools: bool,
+    prompt_cache_key: str = DEFAULT_PROMPT_CACHE_KEY,
+    max_tokens: u64 = DEFAULT_MAX_TOKENS,
+) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("model", model.id)
     w.field_bool("stream", true)
+    if max_tokens > 0u64 {
+        w.field_u64("max_tokens", max_tokens)
+    }
+    if !prompt_cache_key.is_empty() {
+        w.field_str("prompt_cache_key", prompt_cache_key)
+    }
     if model.variant is .Some(v) {
         if v == "low" || v == "medium" || v == "high" || v == "max" {
             w.field_str("reasoning_effort", v)
@@ -142,8 +163,13 @@ pub fn build_openai_request_json(model: ModelRef, messages: [ChatMessage], inclu
     w.finish()
 }
 
-/// Serializes an Anthropic Messages streaming request body.
-pub fn build_anthropic_request_json(model: ModelRef, messages: [ChatMessage], include_tools: bool) -> str {
+/// Serializes an Anthropic Messages streaming request body with ephemeral prompt cache directives.
+pub fn build_anthropic_request_json(
+    model: ModelRef,
+    messages: [ChatMessage],
+    include_tools: bool,
+    max_tokens: u64 = DEFAULT_MAX_TOKENS,
+) -> str {
     let sys_parts: Vec<str> = []
     for i in 0u64..messages.len() {
         if messages[i] is .System { text } && !text.is_empty() {
@@ -153,10 +179,20 @@ pub fn build_anthropic_request_json(model: ModelRef, messages: [ChatMessage], in
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("model", model.id)
-    w.field_u64("max_tokens", 4096u64)
+    w.field_u64("max_tokens", if max_tokens > 0u64 { max_tokens } else { 4096u64 })
     w.field_bool("stream", true)
     if !sys_parts.is_empty() {
-        w.field_str("system", std.text.join(sys_parts, "\n\n"))
+        w.key("system")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("type", "text")
+        w.field_str("text", std.text.join(sys_parts, "\n\n"))
+        w.key("cache_control")
+        w.begin_object()
+        w.field_str("type", "ephemeral")
+        w.end_object()
+        w.end_object()
+        w.end_array()
     }
     w.key("messages")
     w.begin_array()
@@ -399,6 +435,16 @@ pub fn OpenAiSseAcc.feed_event(mut acc: OpenAiSseAcc, ev: http.SseEvent, on_delt
     let .Some(choice0) = choices.at_view(0u64) else { return }
     let .Some(delta) = choice0.get_view("delta") else { return }
 
+    if delta.get_view("reasoning_content") is .Some(rv) {
+        if rv.as_str() is .Some(chunk) && !chunk.is_empty() {
+            acc.saw_token = true
+        }
+    }
+    if delta.get_view("reasoning") is .Some(rv2) {
+        if rv2.as_str() is .Some(chunk) && !chunk.is_empty() {
+            acc.saw_token = true
+        }
+    }
     if delta.get_view("content") is .Some(cv) {
         if cv.as_str() is .Some(chunk) && !chunk.is_empty() {
             acc.saw_token = true
@@ -494,6 +540,9 @@ pub fn AnthropicSseAcc.feed_event(mut acc: AnthropicSseAcc, ev: http.SseEvent, o
             let idx = acc.tool_calls.len()
             acc.tool_calls.push(ToolCall { id, name, arguments_json: init_args })
             acc.active_tool_idx = .Some(idx)
+        } else if cb_type == "thinking" {
+            acc.active_tool_idx = .None
+            acc.saw_token = true
         } else if cb_type == "text" {
             acc.active_tool_idx = .None
             if cb.get_view("text") is .Some(tv) {
@@ -512,7 +561,15 @@ pub fn AnthropicSseAcc.feed_event(mut acc: AnthropicSseAcc, ev: http.SseEvent, o
             .Some(tv) => tv.as_str() ?? "",
             .None => "",
         }
-        if d_type == "text_delta" {
+        if d_type == "thinking_delta" {
+            if delta.get_view("thinking") is .Some(th) {
+                if th.as_str() is .Some(chunk) && !chunk.is_empty() {
+                    acc.saw_token = true
+                }
+            }
+        } else if d_type == "signature_delta" {
+            acc.saw_token = true
+        } else if d_type == "text_delta" {
             if delta.get_view("text") is .Some(tv) {
                 if tv.as_str() is .Some(chunk) && !chunk.is_empty() {
                     acc.saw_token = true
@@ -568,6 +625,10 @@ pub fn GeminiSseAcc.feed_event(mut acc: GeminiSseAcc, ev: http.SseEvent, on_delt
     let n = parts.len()
     for i in 0u64..n {
         let .Some(part) = parts.at_view(i) else { continue }
+        if part.get_view("thought") is .Some(th) && (th.as_bool() ?? false) {
+            acc.saw_token = true
+            continue
+        }
         if part.get_view("text") is .Some(tv) {
             if tv.as_str() is .Some(chunk) && !chunk.is_empty() {
                 acc.saw_token = true
@@ -657,6 +718,8 @@ pub fn stream_completion(
     stall_ms: u64,
     on_delta: str -> (),
     cancel: Option<std.tasks.CancelToken> = .None,
+    prompt_cache_key: str = DEFAULT_PROMPT_CACHE_KEY,
+    max_tokens: u64 = DEFAULT_MAX_TOKENS,
 ) -> StreamStepResult needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
     if std.tasks.scope_cancelled() {
         fail LlmError.Cancelled
@@ -665,8 +728,8 @@ pub fn stream_completion(
         fail LlmError.Cancelled
     }
     let body_json = match endpoint.protocol {
-        .OpenAiChat => build_openai_request_json(model, messages, include_tools),
-        .AnthropicMessages => build_anthropic_request_json(model, messages, include_tools),
+        .OpenAiChat => build_openai_request_json(model, messages, include_tools, prompt_cache_key, max_tokens),
+        .AnthropicMessages => build_anthropic_request_json(model, messages, include_tools, max_tokens),
         .GeminiStream => build_gemini_request_json(
             model,
             messages,
@@ -827,12 +890,103 @@ pub fn stream_completion(
     }
 }
 
-priv fn should_failover_error(err: LlmError) -> bool {
+/// Returns `true` when a pre-delta failure should transparently fail over to the fallback model.
+pub fn should_failover_error(err: LlmError) -> bool {
     match err {
         .StallTimeout { .. } => true,
-        .Http { status, .. } => status == 403u16 || status == 429u16 || status == 503u16,
+        .Stream { .. } => true,
+        .Http { status, .. } => status == 0u16
+            || status == 403u16
+            || status == 429u16
+            || status == 500u16
+            || status == 502u16
+            || status == 503u16
+            || status == 504u16
+            || status == 529u16,
         _ => false,
     }
+}
+
+/// Maps a native Lark tool invocation to a concise uppercase on-screen phase label.
+pub fn tool_phase_label(tool_name: str, args_json: str) -> str {
+    let canon = canonical_tool_name(tool_name)
+    if canon == "web" {
+        "WEB"
+    } else if canon == "emit" {
+        "INTERCOM"
+    } else if canon == "audio" {
+        "AUDIO"
+    } else if canon == "display" {
+        "CARD"
+    } else if canon == "media" {
+        "MEDIA"
+    } else if canon == "calc" {
+        "CALC"
+    } else if canon == "state" {
+        "CHECKING"
+    } else if canon == "run" {
+        "RUNNING"
+    } else if canon == "led" {
+        "LED"
+    } else if canon == "patch" {
+        if args_json.contains("\"timer\"") { "TIMER" }
+        else if args_json.contains("\"memory\"") { "NOTE" }
+        else { "UPDATING" }
+    } else {
+        "WORKING"
+    }
+}
+
+priv fn is_parallel_safe_tool(tool_name: str, db_path: str) -> bool {
+    let canon = canonical_tool_name(tool_name)
+    if canon == "web" || canon == "calc" || canon == "media"
+        || canon == "audio" || canon == "display" || canon == "led" {
+        return true
+    }
+    canon == "state" && !db_path.is_empty() && db_path != ":memory:"
+}
+
+priv fn execute_parallel_tool_call(
+    name: str,
+    args_json: str,
+    ctx: ToolContext,
+    db_path: str,
+    auth_snap: AuthStore,
+    deep_model: ModelRef,
+    move wc: WebCache,
+) -> Result<ToolResult, LlmError> needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock } {
+    defer WebCache.release(move wc)
+    let auth_local = auth_snap.clone()
+    let canon = canonical_tool_name(name)
+    try {
+        if canon == "web" {
+            run_web_tool(args_json, ctx, mut auth_local, deep_model, wc, WIKIPEDIA_BASE_URL, EXA_MCP_URL)?
+        } else if canon == "calc" {
+            run_calc_tool(args_json, ctx)?
+        } else if canon == "media" {
+            run_media_tool(args_json, ctx)?
+        } else if canon == "audio" {
+            run_audio_tool(args_json, ctx)?
+        } else if canon == "display" {
+            run_display_tool(args_json, ctx)?
+        } else if canon == "led" {
+            run_led_tool(args_json, ctx)?
+        } else if canon == "state" {
+            let local_db = match (try lark_db.LarkDb.open(db_path)) {
+                .Ok(d) => move d,
+                .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+            }
+            defer lark_db.LarkDb.close(move local_db)
+            run_state_tool(args_json, ctx, mut local_db)?
+        } else {
+            fail LlmError.ToolInput { msg: "tool \"${name}\" is not parallel-safe" }
+        }
+    }
+}
+
+priv linear struct ParallelToolTask {
+    idx: u64,
+    task: std.tasks.Task<Result<ToolResult, LlmError>, std.tasks.NoError>,
 }
 
 priv fn encode_tool_error_json(msg: str) -> str {
@@ -844,10 +998,129 @@ priv fn encode_tool_error_json(msg: str) -> str {
     w.finish()
 }
 
+priv fn format_tool_outcome(exec_res: Result<ToolResult, LlmError>) -> str fails { LlmError } {
+    match exec_res {
+        .Ok(r) => r.json.clone(),
+        .Err(LlmError.Cancelled) => fail LlmError.Cancelled,
+        .Err(LlmError.ToolInput { msg }) => encode_tool_error_json(msg),
+        .Err(other) => encode_tool_error_json(std.text.show(other)),
+    }
+}
+
+priv fn execute_tool_batch(
+    tool_calls: [ToolCall],
+    tool_ctx: ToolContext,
+    mut db: lark_db.LarkDb,
+    mut auth: AuthStore,
+    deep_model: ModelRef,
+    web_cache: WebCache,
+    mut messages: Vec<ChatMessage>,
+) needs { http.Client, ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LlmError } {
+    let tc_count = tool_calls.len()
+    let parallel_count: u64 = 0u64
+    for i in 0u64..tc_count {
+        if is_parallel_safe_tool(tool_calls[i].name, db.path) {
+            parallel_count += 1u64
+        }
+    }
+
+    if tc_count > 1u64 && parallel_count > 0u64 {
+        if tool_ctx.station_id is .Some(st_id) {
+            ToolHost.on_tool_phase(st_id, tool_phase_label(tool_calls[0u64].name, tool_calls[0u64].arguments_json))
+        }
+        let outcomes: Vec<Option<Result<ToolResult, LlmError>>> = Vec.filled(tc_count, .None)
+        let db_path = db.path.clone()
+        let auth_snap = auth.clone()
+        scope {
+            let tasks: Vec<ParallelToolTask> = Vec.new_linear()
+            for i in 0u64..tc_count {
+                if is_parallel_safe_tool(tool_calls[i].name, db_path) {
+                    let idx_copy = i
+                    let task = fork {
+                        let tc_i = tool_calls[idx_copy]
+                        let wc_c = web_cache.share()
+                        execute_parallel_tool_call(
+                            tc_i.name,
+                            tc_i.arguments_json,
+                            tool_ctx,
+                            db_path,
+                            auth_snap,
+                            deep_model,
+                            move wc_c,
+                        )
+                    }
+                    tasks.push_linear(ParallelToolTask { idx: i, task: move task })
+                }
+            }
+            // Run any remaining sequential/DB-mutating tools on this fiber while forked calls execute.
+            for i in 0u64..tc_count {
+                let tc = tool_calls[i]
+                if !is_parallel_safe_tool(tc.name, db_path) {
+                    if tool_ctx.station_id is .Some(st_id) {
+                        ToolHost.on_tool_phase(st_id, tool_phase_label(tc.name, tc.arguments_json))
+                    }
+                    let r = try execute_tool(
+                        tc.name,
+                        tc.arguments_json,
+                        tool_ctx,
+                        mut db,
+                        mut auth,
+                        deep_model,
+                        web_cache,
+                    )
+                    outcomes[i] = .Some(r)
+                }
+            }
+            tasks.drain_with { move item =>
+                let ParallelToolTask { idx, task } = move item
+                let r = std.tasks.Task.join_ok(move task)
+                outcomes[idx] = .Some(r)
+            }
+        }
+        for i in 0u64..tc_count {
+            let tc = tool_calls[i]
+            let exec_res: Result<ToolResult, LlmError> = match outcomes[i] {
+                .Some(r) => r,
+                .None => .Err(LlmError.ToolInput { msg: "missing tool outcome" }),
+            }
+            let content = format_tool_outcome(exec_res)?
+            messages.push(ChatMessage.ToolResult {
+                tool_call_id: tc.id.clone(),
+                name: tc.name.clone(),
+                content,
+            })
+        }
+        return
+    }
+
+    for i in 0u64..tc_count {
+        let tc = tool_calls[i]
+        if tool_ctx.station_id is .Some(st_id) {
+            ToolHost.on_tool_phase(st_id, tool_phase_label(tc.name, tc.arguments_json))
+        }
+        let exec_res = try execute_tool(
+            tc.name,
+            tc.arguments_json,
+            tool_ctx,
+            mut db,
+            mut auth,
+            deep_model,
+            web_cache,
+        )
+        let content = format_tool_outcome(exec_res)?
+        messages.push(ChatMessage.ToolResult {
+            tool_call_id: tc.id.clone(),
+            name: tc.name.clone(),
+            content,
+        })
+    }
+}
+
 /// Result of a complete multi-step agentic turn (possibly with failover and tool calls).
 @derive(std.Eq, std.Show)
 pub struct AgentTurnOutput {
     pub text: str,
+    pub final_step_text: str = "",
     pub model: ModelRef,
     pub llm_first_ms: u64,
     pub llm_total_ms: u64,
@@ -884,6 +1157,7 @@ pub fn run_agentic_loop(
 
     loop {
         let full: str = ""
+        let last_step_text: str = ""
         let first_at_ns: u64 = 0u64
         let saw_first = false
         let need_step_gap = false
@@ -905,8 +1179,14 @@ pub fn run_agentic_loop(
             let ov = auth.find_override(current.provider_id)
             let endpoint = resolve_endpoint(current, cred, ov, auth.env_base_url, req_sid)?
 
-            // Only apply stall timeout on the initial primary step before first token.
-            let step_stall = if attempt == 0u64 && steps == 0u64 && !saw_first { stall_ms } else { 0u64 }
+            // Apply primary stall timeout on step 0, and a 15s stall guard on post-tool / fallback steps.
+            let step_stall = if attempt == 0u64 && steps == 0u64 && !saw_first {
+                stall_ms
+            } else if stall_ms > FALLBACK_STEP_STALL_MS {
+                stall_ms
+            } else {
+                FALLBACK_STEP_STALL_MS
+            }
             let step_res = try {
                 stream_completion(endpoint, current, messages.view_of(), include_tools, step_stall, { raw_delta =>
                     let adjusted = apply_step_gap(raw_delta, mut need_step_gap)
@@ -919,7 +1199,7 @@ pub fn run_agentic_loop(
                         full.push(adjusted)
                         on_delta(adjusted)
                     }
-                }, cancel)?
+                }, cancel, req_sid, DEFAULT_MAX_TOKENS)?
             }
             let step = match step_res {
                 .Ok(s) => s,
@@ -938,6 +1218,7 @@ pub fn run_agentic_loop(
                 }
             }
             steps += 1u64
+            last_step_text = step.text.clone()
             if step.saw_first_token && !saw_first {
                 saw_first = true
                 first_at_ns = std.sys.Clock.now()
@@ -952,47 +1233,15 @@ pub fn run_agentic_loop(
                 break
             }
 
-            for tc in step.tool_calls {
-                if tool_ctx.station_id is .Some(st_id) {
-                    let canon = canonical_tool_name(tc.name)
-                    let phase = if canon == "web" {
-                        "WEB"
-                    } else if canon == "emit" {
-                        "INTERCOM"
-                    } else if canon == "audio" {
-                        "AUDIO"
-                    } else if canon == "display" {
-                        "CARD"
-                    } else if canon == "patch" {
-                        if tc.arguments_json.contains("\"timer\"") { "TIMER" }
-                        else if tc.arguments_json.contains("\"memory\"") { "NOTE" }
-                        else { "UPDATE" }
-                    } else {
-                        "WORKING"
-                    }
-                    ToolHost.on_tool_phase(st_id, phase)
-                }
-                let exec_res = try execute_tool(
-                    tc.name,
-                    tc.arguments_json,
-                    tool_ctx,
-                    mut db,
-                    mut auth,
-                    deep_model,
-                    web_cache,
-                )
-                let content = match exec_res {
-                    .Ok(r) => r.json.clone(),
-                    .Err(LlmError.Cancelled) => fail LlmError.Cancelled,
-                    .Err(LlmError.ToolInput { msg }) => encode_tool_error_json(msg),
-                    .Err(other) => encode_tool_error_json(std.text.show(other)),
-                }
-                messages.push(ChatMessage.ToolResult {
-                    tool_call_id: tc.id.clone(),
-                    name: tc.name.clone(),
-                    content,
-                })
-            }
+            execute_tool_batch(
+                step.tool_calls.view_of(),
+                tool_ctx,
+                mut db,
+                mut auth,
+                deep_model,
+                web_cache,
+                mut messages,
+            )?
 
             if !full.is_empty() && !ends_with_ws(full) {
                 need_step_gap = true
@@ -1012,6 +1261,15 @@ pub fn run_agentic_loop(
             fail err
         }
 
+        // Preserve final-step control tokens ([confirm] / [silent]) even if an earlier tool step emitted brief prose.
+        let final_trimmed = last_step_text.trim()
+        let final_low = std.text.lower(final_trimmed)
+        let effective_text = if steps > 1u64 && (final_low.starts_with("[confirm]") || final_low.starts_with("[silent]")) {
+            final_trimmed
+        } else {
+            full
+        }
+
         let total_ms = (std.sys.Clock.now() - t0_ns) / 1_000_000u64
         let first_ms = if saw_first && first_at_ns >= t0_ns {
             (first_at_ns - t0_ns) / 1_000_000u64
@@ -1019,7 +1277,8 @@ pub fn run_agentic_loop(
             total_ms
         }
         return AgentTurnOutput {
-            text: full,
+            text: effective_text,
+            final_step_text: last_step_text,
             model: current,
             llm_first_ms: first_ms,
             llm_total_ms: total_ms,

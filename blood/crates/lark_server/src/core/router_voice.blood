@@ -297,7 +297,7 @@ priv fn stream_tts_turn_worker(
     turn_gen: u64,
     now_ms: i64,
     cancel: std.tasks.CancelToken,
-) -> StreamTtsOutcome needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
+) -> StreamTtsOutcome needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     defer Shared.release_with(move sent_ch) { move c =>
         std.sync.Channel.close(c)
         std.sync.Channel.release(move c)
@@ -491,6 +491,65 @@ priv fn llm_error_user_line(err: lark_llm.LlmError) -> Option<str> {
     }
 }
 
+priv fn has_active_tv_playback(playback: [ActiveMediaPlayback]) -> bool {
+    for i in 0u64..playback.len() {
+        let st = std.text.lower(playback[i].state.trim())
+        if !st.is_empty() && st != "idle" && st != "stopped" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn persist_voice_exchange(
+    r: Router,
+    terminal_id: str,
+    station_id: str,
+    sender: str,
+    user_text: str,
+    reply_text: str,
+    now_ms: i64,
+) needs { std.sys.Fs } {
+    Shared.with_mutex(r.state) { mut st =>
+        if (try st.db.append_message(lark_db.Message {
+            id: "turn:${terminal_id}:${now_ms}:user",
+            station_id: station_id.clone(),
+            role: "user",
+            sender: sender.clone(),
+            text: user_text.clone(),
+            source: "voice",
+            channel: "in_person",
+            ts_ms: now_ms,
+        })) is .Err(_) { () }
+        if (try st.db.append_message(lark_db.Message {
+            id: "turn:${terminal_id}:${now_ms + 1i64}:reply",
+            station_id: station_id.clone(),
+            role: "assistant",
+            sender: "Lark",
+            text: reply_text.clone(),
+            source: "voice",
+            channel: "in_person",
+            ts_ms: now_ms + 1i64,
+        })) is .Err(_) { () }
+    }
+}
+
+priv fn find_matching_timer_ids(timers: [TimerState], label: str) -> Vec<str> {
+    let needle = std.text.lower(label.trim())
+    if needle.is_empty() { return [] }
+    let exact: Vec<str> = []
+    let partial: Vec<str> = []
+    for i in 0u64..timers.len() {
+        let low = std.text.lower(timers[i].label.trim())
+        if low == needle {
+            exact.push(timers[i].id.clone())
+        } else if !low.is_empty() && low.contains(needle) {
+            partial.push(timers[i].id.clone())
+        }
+    }
+    if !exact.is_empty() { exact } else { partial }
+}
+
 /// Handles a committed speech transcript from `terminal_id`:
 /// 1) 1-tap Intercom recording target -> `deliver_intercom` + crisp chime/card confirmation (zero LLM).
 /// 2) Unambiguous local fast-path (time, date, weather, volume, timers, sleep, wake, stop, intercom) -> zero LLM.
@@ -502,9 +561,12 @@ pub fn Router.on_commit(
     now_ms_opt: Option<i64> = .None,
     follow_up: bool = false,
 ) -> Option<str>
-    needs { std.Log, http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
     let now_ms = now_ms_opt ?? wall_now_ms()
     let transcript = transcript_raw.trim()
+    // Immediately abort any still-in-flight speculative LLM turn for this terminal.
+    cancel_turn_for(r.turn_cancels, "spec:${terminal_id}")
+    let active_pb = r.media_playback_snapshot()
 
     let prep: Option<(lark_db.Station, Option<str>, bool, bool, Vec<str>, Vec<lark_db.Station>, Vec<str>, u8, Option<i32>, Option<str>, Option<WeatherSnapshot>)> =
         Shared.with_mutex(r.state) { mut st =>
@@ -595,6 +657,20 @@ pub fn Router.on_commit(
                 _ => .None,
             }
         }
+        if fast is .Some(.MediaControl { require_active: true, .. }) {
+            if !has_active_tv_playback(active_pb.view_of()) {
+                fast = .None
+            }
+        }
+        if fast is .Some(.TimerCancel { label, all: false }) && label.is_empty() {
+            let t_count = Shared.with_mutex(r.state) { mut st =>
+                sorted_active_timer_list(mut st.db, .None).len()
+            }
+            if t_count > 1u64 {
+                // Ambiguous "cancel timer" with multiple timers active -> let LLM ask or disambiguate.
+                fast = .None
+            }
+        }
         if fast is .Some(.RunRoutine { name }) {
             let exists = Shared.with_mutex(r.state) { mut st =>
                 ((try st.db.get_routine(name)).ok() ?? .None).is_some()
@@ -636,6 +712,11 @@ pub fn Router.on_commit(
                     let stop_effects: Vec<UiEffect> = []
                     if !was_speaking {
                         stop_effects.push(UiEffect.StopAudio { terminal_id: terminal_id.clone() })
+                        if has_active_tv_playback(active_pb.view_of()) {
+                            if (try lark_llm.ToolHost.media_control("", station.id, "stop", 0.0)) is .Err(err) {
+                                std.Log.warn("larkd: fastpath tv stop failed on ${terminal_id} (${station.id}): ${std.text.show(err)}")
+                            }
+                        }
                     }
                     Shared.with_mutex(r.state) { mut st =>
                         if st.terminals.remove(terminal_id) is .Some(t) {
@@ -647,6 +728,91 @@ pub fn Router.on_commit(
                     stop_effects.push(UiEffect.Notify)
                     apply_ui_effects(r, stop_effects)
                     return .None
+                }
+                .BrightnessSet { level } => {
+                    let clamped = if level < 0i64 { 0i64 } else if level > 100i64 { 100i64 } else { level }
+                    let _ = r.display_brightness(station.id, clamped)
+                    let msg = "Brightness ${clamped}%."
+                    confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "DISPLAY", heading: "☀ ${clamped}%", body: station.name, progress: .Some(clamped.to_u8()), duration_s: 4.0 }, now_ms)
+                    return .Some(msg)
+                }
+                .Ambient { kind } => {
+                    match (try r.audio_ambient(station.id, kind, 600i64, false)) {
+                        .Ok(_) => {
+                            let msg = "Playing ${kind}."
+                            confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "AUDIO", heading: "♪ ${std.text.upper(kind)}", body: station.name, duration_s: 4.0 }, now_ms)
+                            return .Some(msg)
+                        }
+                        .Err(e) => {
+                            let msg = "Audio failed: ${e.message()}"
+                            let _ = r.speak_phrase(terminal_id, msg, .Some(now_ms))
+                            return .Some(msg)
+                        }
+                    }
+                }
+                .TimerSet { seconds, label } => {
+                    let edit = TimerEdit {
+                        in_seconds: .Some(seconds.to_f64()),
+                        label: if label.is_empty() { .None } else { .Some(label.clone()) },
+                    }
+                    match (try r.timer_set(SetTimerInput { station_id: station.id.clone(), edit }, .Some(now_ms))) {
+                        .Ok(ts) => {
+                            let rem = format_remaining(seconds * 1000i64, 0i64)
+                            let heading = if label.is_empty() { "⏱ ${rem}" } else { "⏱ ${rem} · ${truncate_chars(label, 24u64)}" }
+                            let msg = if label.is_empty() { "Timer set for ${rem}." } else { "${label} timer set for ${rem}." }
+                            confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "TIMER", heading, body: ts.fire_at_local, duration_s: 4.5 }, now_ms)
+                            return .Some(msg)
+                        }
+                        .Err(e) => {
+                            let _ = r.speak_phrase(terminal_id, e.msg, .Some(now_ms))
+                            return .Some(e.msg)
+                        }
+                    }
+                }
+                .TimerCancel { label, all } => {
+                    if all {
+                        match (try r.timer_cancel(station.id, .None, true, .Some(now_ms))) {
+                            .Ok(ids) => {
+                                if ids.is_empty() {
+                                    let msg = "No active timers."
+                                    let _ = r.speak_phrase(terminal_id, msg, .Some(now_ms))
+                                    return .Some(msg)
+                                }
+                                let msg = "Cancelled ${ids.len()} timer(s)."
+                                confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "TIMER", heading: "✅ CANCELLED ALL", body: msg.clone(), duration_s: 4.0 }, now_ms)
+                                return .Some(msg)
+                            }
+                            .Err(e) => {
+                                let _ = r.speak_phrase(terminal_id, e.msg, .Some(now_ms))
+                                return .Some(e.msg)
+                            }
+                        }
+                    }
+                    let active_timers = (try r.timer_list(.None, .Some(now_ms))).ok() ?? []
+                    if active_timers.is_empty() {
+                        let msg = "No active timers."
+                        let _ = r.speak_phrase(terminal_id, msg, .Some(now_ms))
+                        return .Some(msg)
+                    }
+                    let target_ids: Vec<str> = if label.is_empty() {
+                        [active_timers[0u64].id.clone()]
+                    } else {
+                        find_matching_timer_ids(active_timers.view_of(), label)
+                    }
+                    if target_ids.is_empty() {
+                        let msg = "No ${label} timer found."
+                        let _ = r.speak_phrase(terminal_id, msg, .Some(now_ms))
+                        return .Some(msg)
+                    }
+                    let cancelled_n: u64 = 0u64
+                    for tid_c in target_ids {
+                        if (try r.timer_cancel(station.id, .Some(tid_c.clone()), false, .Some(now_ms))) is .Ok(cids) {
+                            cancelled_n += cids.len()
+                        }
+                    }
+                    let msg = if label.is_empty() { "Timer cancelled." } else { "Cancelled ${label} timer." }
+                    confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "TIMER", heading: "✅ CANCELLED", body: "${msg} (${cancelled_n})", duration_s: 4.0 }, now_ms)
+                    return .Some(msg)
                 }
                 .VolumeDelta { delta } => {
                     let cur = Shared.with_mutex(r.state) { mut st =>
@@ -681,6 +847,30 @@ pub fn Router.on_commit(
                     wake_effects.push(UiEffect.Notify)
                     apply_ui_effects(r, wake_effects)
                     return .Some("Awake.")
+                }
+                .MediaControl { action, target, value, .. } => {
+                    let ctrl_res = try lark_llm.ToolHost.media_control(target, station.id, action, value)
+                    match ctrl_res {
+                        .Ok(_) => {
+                            let label = if action == "seek_delta" {
+                                if value >= 0.0 { "SKIP +${std.f64.round(value).to_i64()}s" } else { "REWIND ${std.f64.round(value).to_i64()}s" }
+                            } else if action == "volume" {
+                                "🔊 ${std.f64.round(value).to_i64()}%"
+                            } else if action == "volume_delta" {
+                                if value >= 0.0 { "🔊 +${std.f64.round(value).to_i64()}" } else { "🔊 ${std.f64.round(value).to_i64()}" }
+                            } else {
+                                std.text.upper(action)
+                            }
+                            let msg = "TV ${action}."
+                            confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "TV", heading: label, body: msg.clone(), duration_s: 3.5 }, now_ms)
+                            return .Some(msg)
+                        }
+                        .Err(e) => {
+                            let msg = "TV control failed: ${std.text.show(e)}"
+                            let _ = r.speak_phrase(terminal_id, msg, .Some(now_ms))
+                            return .Some(msg)
+                        }
+                    }
                 }
                 .RunRoutine { name } => {
                     let ran_opt = r.run_saved_routine(station.id, name, now_ms)
@@ -775,6 +965,8 @@ pub fn Router.on_commit(
             r.metrics.preemptive_hits_total.inc()
             r.metrics.llm_turn_ms.observe(hit.llm_ms.to_f64())
             std.Log.info("larkd: turn: ${terminal_id} fast_path=false preemptive_hit=true llm_ms=${hit.llm_ms}")
+            r.commit_preemptive_session(hit.session_id, hit.turn_messages)
+
             let clear_effects: Vec<UiEffect> = []
             Shared.with_mutex(r.state) { mut st =>
                 if st.terminals.remove(terminal_id) is .Some(t) {
@@ -784,30 +976,38 @@ pub fn Router.on_commit(
                 }
             }
             apply_ui_effects(r, clear_effects)
-            let _ = r.speak_phrase(terminal_id, hit.reply, .Some(now_ms))
+
             let sender = if station.owner_name.trim().is_empty() { station.name.clone() } else { station.owner_name.trim() }
-            Shared.with_mutex(r.state) { mut st =>
-                if (try st.db.append_message(lark_db.Message {
-                    id: "turn:${terminal_id}:${now_ms}:user",
-                    station_id: station.id.clone(),
-                    role: "user",
-                    sender,
-                    text: transcript.clone(),
-                    source: "voice",
-                    channel: "in_person",
-                    ts_ms: now_ms,
-                })) is .Err(_) { () }
-                if (try st.db.append_message(lark_db.Message {
-                    id: "turn:${terminal_id}:${now_ms + 1i64}:reply",
-                    station_id: station.id.clone(),
-                    role: "assistant",
-                    sender: "Lark",
-                    text: hit.reply.clone(),
-                    source: "voice",
-                    channel: "in_person",
-                    ts_ms: now_ms + 1i64,
-                })) is .Err(_) { () }
+
+            // Handle [confirm] identically to normal commits.
+            if parse_confirm_reply(hit.reply) is .Some(conf_text) {
+                persist_voice_exchange(r, terminal_id, station.id, sender, transcript, conf_text, now_ms)
+                confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "DONE", heading: "✅ ${truncate_chars(conf_text, 48u64)}", body: "", duration_s: 5.0 }, now_ms)
+                let e2e_ms = (std.perf.now_ns().saturating_sub(hit_t0)).to_f64() / 1_000_000.0
+                r.metrics.turn_e2e_ms.observe(e2e_ms)
+                return .Some(conf_text)
             }
+
+            let spoken = lark_dsp.sanitize_speech(hit.reply)
+            let is_explicit_silent = std.text.lower(hit.reply).contains("[silent]")
+            if is_explicit_silent || spoken.is_empty() {
+                let idle_effs: Vec<UiEffect> = []
+                Shared.with_mutex(r.state) { mut st =>
+                    if st.terminals.remove(terminal_id) is .Some(t) {
+                        let env = build_ui_env(st, now_ms)
+                        emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut idle_effs)
+                        st.terminals.insert(terminal_id.clone(), move t)
+                        idle_effs.push(UiEffect.Notify)
+                    }
+                }
+                apply_ui_effects(r, idle_effs)
+                return .None
+            }
+
+            let follow_up_eligible = !is_closing_reply(hit.reply, spoken)
+            let display_cap = truncate_chars(lark_dsp.sanitize_caption(hit.reply), 280u64)
+            let _ = speak_phrase_inner(r, terminal_id, spoken, .Some(now_ms), follow_up_eligible, .None, .Some(display_cap))
+            persist_voice_exchange(r, terminal_id, station.id, sender, transcript, hit.reply, now_ms)
             let e2e_ms = (std.perf.now_ns().saturating_sub(hit_t0)).to_f64() / 1_000_000.0
             r.metrics.turn_e2e_ms.observe(e2e_ms)
             return .Some(hit.reply)
@@ -832,6 +1032,7 @@ pub fn Router.on_commit(
                 station: .Some(station.clone()),
                 reply_to,
                 follow_up: eff_follow_up,
+                active_playback: active_pb.clone(),
             },
             st.terminals.get_view(terminal_id),
             st.weather.clone(),
@@ -980,7 +1181,7 @@ pub fn Router.on_commit(
         return .None
     }
 
-    let full = match reply_res {
+    let (full, final_step_text) = match reply_res {
         .Ok(turn_out) => {
             if turn_out.llm_first_ms > 0u64 {
                 r.metrics.llm_ttft_ms.observe(turn_out.llm_first_ms.to_f64())
@@ -988,7 +1189,7 @@ pub fn Router.on_commit(
             let total_ms = (std.perf.now_ns().saturating_sub(turn_t0)) / 1_000_000u64
             let tts_ms_i = round_f64_i64(tts_out.tts_ms)
             std.Log.info("larkd: turn: ${terminal_id} fast_path=false model=${turn_out.model.provider_id}/${turn_out.model.id} llm_first_ms=${turn_out.llm_first_ms} llm_total_ms=${turn_out.llm_total_ms} steps=${turn_out.steps} tts_ms=${tts_ms_i} total_ms=${total_ms}")
-            turn_out.text
+            (turn_out.text, turn_out.final_step_text)
         }
         .Err(err) => {
             std.Log.warn("larkd: llm turn failed on ${terminal_id} (${station.id}): ${std.text.show(err)}")
@@ -1026,29 +1227,18 @@ pub fn Router.on_commit(
     let sender = if station.owner_name.trim().is_empty() { station.name.clone() } else { station.owner_name.trim() }
 
     // Instrument-first silent utility confirmation (`[confirm] ...`): chime + brief card, no chatter.
-    if parse_confirm_reply(full) is .Some(conf_text) {
-        Shared.with_mutex(r.state) { mut st =>
-            if (try st.db.append_message(lark_db.Message {
-                id: "turn:${terminal_id}:${now_ms}:user",
-                station_id: station.id.clone(),
-                role: "user",
-                sender,
-                text: transcript.clone(),
-                source: "voice",
-                channel: "in_person",
-                ts_ms: now_ms,
-            })) is .Err(_) { () }
-            if (try st.db.append_message(lark_db.Message {
-                id: "turn:${terminal_id}:${now_ms + 1i64}:reply",
-                station_id: station.id.clone(),
-                role: "assistant",
-                sender: "Lark",
-                text: conf_text.clone(),
-                source: "voice",
-                channel: "in_person",
-                ts_ms: now_ms + 1i64,
-            })) is .Err(_) { () }
+    let confirm_opt: Option<str> = match parse_confirm_reply(full) {
+        .Some(c) => .Some(c),
+        .None => parse_confirm_reply(final_step_text),
+    }
+    if confirm_opt is .Some(conf_text) {
+        if tts_out.started {
+            if move share_edge(r) is .Some(e) {
+                if (try e.speak_end(terminal_id, tts_out.stream_id)) is .Err(_) { () }
+                lark_edge.Edge.release(move e)
+            }
         }
+        persist_voice_exchange(r, terminal_id, station.id, sender, transcript, conf_text, now_ms)
         if !has_pending_custom {
             confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "DONE", heading: "✅ ${truncate_chars(conf_text, 48u64)}", body: "", duration_s: 5.0 }, now_ms)
         } else {
@@ -1081,7 +1271,10 @@ pub fn Router.on_commit(
 
     let spoken = lark_dsp.sanitize_speech(full)
     let is_explicit_silent = std.text.lower(full).contains("[silent]")
-    let final_spoken = if spoken.is_empty() && !is_explicit_silent {
+        || std.text.lower(final_step_text.trim()).starts_with("[silent]")
+    let final_spoken = if is_explicit_silent {
+        ""
+    } else if spoken.is_empty() {
         if eff_follow_up { "" } else { NOT_CAUGHT_LINE }
     } else {
         spoken
@@ -1092,30 +1285,15 @@ pub fn Router.on_commit(
         full.clone()
     }
     if !final_spoken.is_empty() {
-        Shared.with_mutex(r.state) { mut st =>
-            if (try st.db.append_message(lark_db.Message {
-                id: "turn:${terminal_id}:${now_ms}:user",
-                station_id: station.id.clone(),
-                role: "user",
-                sender,
-                text: transcript.clone(),
-                source: "voice",
-                channel: "in_person",
-                ts_ms: now_ms,
-            })) is .Err(_) { () }
-            if (try st.db.append_message(lark_db.Message {
-                id: "turn:${terminal_id}:${now_ms + 1i64}:reply",
-                station_id: station.id.clone(),
-                role: "assistant",
-                sender: "Lark",
-                text: final_text.clone(),
-                source: "voice",
-                channel: "in_person",
-                ts_ms: now_ms + 1i64,
-            })) is .Err(_) { () }
-        }
+        persist_voice_exchange(r, terminal_id, station.id, sender, transcript, final_text, now_ms)
     }
     if final_spoken.is_empty() {
+        if tts_out.started {
+            if move share_edge(r) is .Some(e) {
+                if (try e.speak_end(terminal_id, tts_out.stream_id)) is .Err(_) { () }
+                lark_edge.Edge.release(move e)
+            }
+        }
         let idle_effects: Vec<UiEffect> = []
         Shared.with_mutex(r.state) { mut st =>
             if st.terminals.remove(terminal_id) is .Some(t) {
@@ -1549,6 +1727,7 @@ pub fn Router.handle_fast_edge_event(
         }
         .RecEnd { terminal_id, session, cancelled } => {
             if cancelled {
+                r.clear_preemptive(terminal_id)
                 let now_ms = wall_now_ms()
                 let effects: Vec<UiEffect> = []
                 Shared.with_mutex(r.state) { mut st =>

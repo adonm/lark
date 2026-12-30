@@ -366,3 +366,246 @@ test "lark_wasm: Media tab renders priority lists, toggles secret visibility, an
     assert st.pair_target_id == "ap-1"
     assert st.pair_in_flight
 }
+test "media tab renders Watch & Cast search form, Now Playing toolbar, and dispatches search/play/control" {
+    let init_json = r#"{
+        "token": "tok-media",
+        "active_tab": "media",
+        "snapshot": {
+            "stations": [],
+            "timers": [],
+            "memories": [],
+            "media": {
+                "sources": [{"id":"pm-1","provider":"premiumize","label":"PM","has_api_key":true,"key_hint":"••••1234","enabled":true,"status":"ok"}],
+                "cast_targets": [{"id":"tv-1","name":"Living Room TV","protocol":"dlna","host":"192.168.8.113","port":52323,"enabled":true}],
+                "protocol_priority": ["dlna","airplay","cast"],
+                "prefer_cached_only": true,
+                "max_quality": "2160p"
+            },
+            "media_playback": [{
+                "target_id": "tv-1",
+                "target_name": "Living Room TV",
+                "protocol": "dlna",
+                "title": "Breaking Bad S05E03",
+                "state": "playing",
+                "position_secs": 90.0,
+                "duration_secs": 2832.0,
+                "volume": 42,
+                "muted": false,
+                "source_label": "Premiumize",
+                "quality_label": "1080p"
+            }]
+        }
+    }"#
+    let st = init_state(init_json)
+    let v0 = web.View.new<Msg>()
+    draw(st, mut v0)
+    let html0 = v0.render_html(.Static)
+    assert html0.contains("Now Playing &amp; TV Controls")
+    assert html0.contains("Watch &amp; Cast to TV")
+    assert html0.contains("Breaking Bad S05E03")
+    assert html0.contains("role=\"toolbar\"")
+    assert html0.contains("focusgroup=\"toolbar wrap\"")
+    assert html0.contains("aria-pressed=\"false\"")
+    assert html0.contains("<search>")
+    assert html0.contains("type=\"search\"")
+    assert html0.contains("type=\"range\"")
+
+    let cmds = web.Cmds.new<Msg>()
+    let ev_q = web.Event.text(web.EVENT_INPUT, "Breaking Bad s5ep3")
+    assert on(mut st, .MediaWatchQuery, ev_q, mut cmds)
+    assert on(mut st, .MediaSearchSubmit, web.Event.empty(), mut cmds)
+    assert st.watch_in_flight
+    let s_id = st.search_req
+    let s_reply = web.FetchReply {
+        status: 200u32,
+        body: r#"{"ok":true,"query":"Breaking Bad s5ep3","parsed_title":"Breaking Bad","season":5,"episode":3,"titles":[{"id":"tt0903747","kind":"series","name":"Breaking Bad","year":2008}]}"#,
+    }
+    assert notify(mut st, .FetchOk(s_id, s_reply), mut cmds)
+    assert !st.watch_in_flight
+    assert st.watch_results.len() == 1u64
+    assert st.watch_season == "5" && st.watch_episode == "3"
+
+    let v1 = web.View.new<Msg>()
+    draw(st, mut v1)
+    let html1 = v1.render_html(.Static)
+    assert html1.contains("Cast S5E3")
+
+    assert on(mut st, .MediaCastTitle(0u32), web.Event.empty(), mut cmds)
+    assert st.watch_in_flight && st.play_req != 0u32
+}
+test "media tab YouTube device login flow, copy button, feed tabs, video cards, and TV pairing" {
+    let init_json = r#"{
+        "token": "tok-yt",
+        "active_tab": "media",
+        "snapshot": {
+            "stations": [],
+            "timers": [],
+            "memories": [],
+            "media": {
+                "sources": [],
+                "cast_targets": [{"id":"ap-1","name":"Living Room","protocol":"airplay","host":"192.168.8.135","port":7000,"enabled":true,"airplay_paired":true}],
+                "protocol_priority": ["dlna","airplay","cast","youtube"],
+                "prefer_cached_only": true,
+                "max_quality": "2160p",
+                "youtube": {"signed_in": false}
+            }
+        }
+    }"#
+    let st = init_state(init_json)
+    let v0 = web.View.new<Msg>()
+    draw(st, mut v0)
+    let html0 = v0.render_html(.Static)
+    assert html0.contains("Sign in to YouTube")
+    assert html0.contains("role=\"tablist\"")
+    assert html0.contains("focusgroup=\"tablist nomemory\"")
+    assert html0.contains("12-digit TV code")
+
+    // 1. Start device login -> shows user code + accessible copy button + schedules poll
+    let cmds = web.Cmds.new<Msg>()
+    assert on(mut st, .YtLoginStart, web.Event.empty(), mut cmds)
+    let start_id = st.yt_login_start_req
+    let start_reply = web.FetchReply {
+        status: 200u32,
+        body: r#"{"ok":true,"user_code":"ABCD-EFGH-IJKL","verification_url":"https://www.google.com/device","interval_secs":5,"expires_in_secs":1800}"#,
+    }
+    assert notify(mut st, .FetchOk(start_id, start_reply), mut cmds)
+    assert st.yt_user_code == "ABCD-EFGH-IJKL"
+
+    let v1 = web.View.new<Msg>()
+    draw(st, mut v1)
+    let html1 = v1.render_html(.Static)
+    assert html1.contains("ABCD-EFGH-IJKL")
+    assert html1.contains("command=\"--copy\"")
+    assert html1.contains("commandfor=\"yt-device-code\"")
+    assert html1.contains("class=\"copy-tip\"")
+
+    // 2. Poll completes -> signed in badge renders and auto-triggers Home feed fetch
+    assert on(mut st, .YtLoginPollNow, web.Event.empty(), mut cmds)
+    let poll_id = st.yt_login_poll_req
+    let poll_reply = web.FetchReply {
+        status: 200u32,
+        body: r#"{"ok":true,"status":"authorized","message":"Signed in to YouTube as Alex (@alex).","interval_secs":5,"media":{"sources":[],"cast_targets":[],"protocol_priority":["dlna","airplay","cast","youtube"],"prefer_cached_only":true,"max_quality":"2160p","youtube":{"signed_in":true,"account_name":"Alex","account_handle":"@alex","token_hint":"••••9999"}}}"#,
+    }
+    assert notify(mut st, .FetchOk(poll_id, poll_reply), mut cmds)
+    assert st.snapshot.media.youtube.signed_in
+    assert st.yt_user_code.is_empty()
+    assert st.yt_tab == "home"
+    assert st.yt_videos_req != 0u32
+
+    // 3. Feed reply populates compact text-only <ul class="yt-list"> rows (no thumbnail cards)
+    let vid_req = st.yt_videos_req
+    let vid_reply = web.FetchReply {
+        status: 200u32,
+        body: r#"{"ok":true,"mode":"feed","feed":"home","signed_in":true,"videos":[{"video_id":"aqz-KE-bpKQ","title":"Big Buck Bunny 4K","channel":"Blender","duration_text":"10:35","view_count_text":"23M views","thumbnail_url":"https://i.ytimg.com/vi/aqz-KE-bpKQ/hqdefault.jpg"}]}"#,
+    }
+    assert notify(mut st, .FetchOk(vid_req, vid_reply), mut cmds)
+    assert st.yt_videos.len() == 1u64
+
+    let v2 = web.View.new<Msg>()
+    draw(st, mut v2)
+    let html2 = v2.render_html(.Static)
+    assert html2.contains("Alex (@alex)")
+    assert html2.contains("<ul class=\"yt-list\"")
+    assert html2.contains("<li class=\"yt-row\">")
+    assert !html2.contains("<img")
+    assert !html2.contains("yt-card")
+    assert html2.contains("class=\"yt-row-title\"")
+    assert html2.contains("https://youtu.be/aqz-KE-bpKQ")
+    assert html2.contains("<span>Big Buck Bunny 4K</span>")
+    assert html2.contains("Blender · 10:35")
+    assert html2.contains(">Cast</button>")
+
+    assert on(mut st, .YtCastVideo(0u32), web.Event.empty(), mut cmds)
+    assert st.play_req != 0u32
+}
+
+test "lark_wasm: timer countdown uses 250ms poll instead of 60fps rAF and pauses when compact or hidden" {
+    let st = State {}
+    let ui = lark_ui.UiState {
+        screen: "home",
+        rev: 5u16,
+        status: "idle",
+        station_name: "Kitchen",
+        unix_ms: 1_766_700_000_000i64,
+        tz_offset_secs: 28_800i64,
+        timer_label: "Pasta",
+        timer_end_ms: 1_766_700_060_000i64,
+    }
+    let wire = lark_ui.encode_ui_state(ui)
+    set_ui_state(mut st, "virtual", std.enc.base64_str(wire.view_of(), std.enc.Base64.Standard))
+    st.target = "virtual"
+    let cmds = web.Cmds.new<Msg>()
+    init(mut st, mut cmds)
+    assert !st.raf_pending
+    assert st.timeout_ms_pending == TIMER_POLL_MS.to_u64()
+
+    // Collapsing VoCat dock stops scheduling future frames.
+    st.timeout_ms_pending = 0u64
+    let cmds2 = web.Cmds.new<Msg>()
+    assert on(mut st, .ToggleDock, web.Event.empty(), mut cmds2)
+    assert st.dock_compact
+    vocat_schedule(mut st, mut cmds2, VOCAT_TICK_TIMER)
+    assert !st.raf_pending
+    assert st.timeout_ms_pending == 0u64
+
+    // Expanding restores dock rendering; hiding tab pauses it.
+    let cmds3 = web.Cmds.new<Msg>()
+    assert on(mut st, .ToggleDock, web.Event.empty(), mut cmds3)
+    assert !st.dock_compact
+    let _ = notify(mut st, .Visibility(false), mut cmds3)
+    assert st.page_hidden
+    st.timeout_ms_pending = 0u64
+    vocat_schedule(mut st, mut cmds3, VOCAT_TICK_NEEDS_ANIM)
+    assert !st.raf_pending
+}
+
+test "lark_wasm: zero-reload actions, two-tap confirmations, URL sync, and media state isolation" {
+    let st = init_state(sample_init_json())
+    let cmds = web.Cmds.new<Msg>()
+
+    // Tab switch clears flash and syncs history/title; PopState switches back.
+    assert !st.flash_msg.is_empty()
+    assert on(mut st, .Tab(0u8), web.Event.empty(), mut cmds)
+    assert st.active_tab == "status"
+    assert st.flash_msg.is_empty()
+    assert notify(mut st, .PopState("/remote?tab=notes"), mut cmds)
+    assert st.active_tab == "notes"
+
+    // Quick timer preset dispatches POST /remote/api/timers without reload.
+    assert on(mut st, .QuickTimer(5u32), web.Event.empty(), mut cmds)
+    assert st.ui_action_req != 0u32 && st.ui_busy
+
+    // Recurring calendar event delete requires two-tap confirmation.
+    assert on(mut st, .Tab(1u8), web.Event.empty(), mut cmds)
+    assert on(mut st, .CalDeleteClick(0u32), web.Event.empty(), mut cmds)
+    assert st.confirm_del_cal_id == "e1"
+    assert st.cal_mut_req == 0u32
+    assert on(mut st, .CalDeleteClick(0u32), web.Event.empty(), mut cmds)
+    assert st.confirm_del_cal_id.is_empty()
+    assert st.cal_mut_req != 0u32
+
+    // Note edit loads note into form; Revoke requires two-tap confirmation.
+    assert on(mut st, .NoteEdit(0u32), web.Event.empty(), mut cmds)
+    assert st.note_key == "groceries"
+    assert on(mut st, .RevokeClick, web.Event.empty(), mut cmds)
+    assert st.confirm_revoke && st.revoke_req == 0u32
+    assert on(mut st, .RevokeClick, web.Event.empty(), mut cmds)
+    assert st.revoke_req != 0u32
+
+    // Media YouTube cast updates yt_status (not watch_status) and preserves unsaved pref edits across SSE.
+    assert on(mut st, .MediaPrefQuality(2u8), web.Event.empty(), mut cmds)
+    assert st.pref_quality == "720p" && st.prefs_dirty
+    let sse_snap = r#"{"household":{"voice":"edwin","weather_location":"Perth"},"stations":[],"timers":[],"memories":[],"media":{"max_quality":"2160p","prefer_cached_only":true}}"#
+    assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "state", data: sse_snap }), mut cmds)
+    assert st.pref_quality == "720p"
+
+    st.yt_videos = [YouTubeVideoView { video_id: "vid1", title: "Demo Video" }]
+    assert on(mut st, .YtCastVideo(0u32), web.Event.empty(), mut cmds)
+    let yreq = st.play_req
+    assert yreq != 0u32 && st.play_origin == 1u8
+    let ok_rep = web.FetchReply { status: 200u32, body: r#"{"ok":true,"message":"Casting Demo Video."}"# }
+    assert notify(mut st, .FetchOk(yreq, ok_rep), mut cmds)
+    assert !st.yt_busy
+    assert st.yt_status == "Casting Demo Video."
+    assert st.watch_status.is_empty()
+}

@@ -2,6 +2,7 @@
 namespace lark_daemon
 
 priv const SIGNAL_WAIT_SLICE_NS: u64 = 250_000_000u64
+priv const DNS_CACHE_TTL_NS: u64 = 60_000_000_000u64
 
 priv fn signal_label(sig: std.sys.Signal) -> str {
     match sig {
@@ -138,13 +139,14 @@ pub fn main() -> u8 {
             (try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])).ok()
 
         // Single daemon-wide leader-follower HTTP/TLS connection pool shared across
-        // LLM streaming turns, auth refreshes, web lookups, weather, and loopback speech probes.
+        // LLM streaming turns, auth refreshes, web lookups, weather, media proxy prefetching,
+        // and loopback speech probes.
         let reactor_cfg = http.ClientReactorConfig.default()
             .with_allow_http(true)
             .with_allow_private_ips(true)
             .with_idle_pool_timeout_ms(90_000u64)
-            .with_max_idle_per_host(8u64)
-            .with_max_idle_total(32u64)
+            .with_max_idle_per_host(12u64)
+            .with_max_idle_total(48u64)
         provide {
             std.Log.Null,
         } {
@@ -153,7 +155,6 @@ pub fn main() -> u8 {
                 std.sys.Env.Snapshot,
                 std.tasks.Tasks = std.tasks.PoolTasks,
                 http.DnsLookup,
-                http.Client.Reactor(reactor_cfg),
             } {
                 provide { std.Unsafe } {
                     provide { lark_vk.VkDriver } {
@@ -162,13 +163,13 @@ pub fn main() -> u8 {
                                 defer lark_vk.VulkanAccel.close(move vk)
                                 std.Log.info("larkd: Vulkan compute enabled (${vk.device_name()})")
                                 provide { lark_vk.VkGpuAccel(vk.share()) } {
-                                    run_cli_daemon(flags, move sig_watcher)
+                                    run_daemon_with_http_reactor(flags, move sig_watcher, reactor_cfg)
                                 }
                             }
                             .None => {
                                 std.Log.info("larkd: Vulkan compute unavailable, using CPU")
                                 provide { onnx.NoGpuAccel } {
-                                    run_cli_daemon(flags, move sig_watcher)
+                                    run_daemon_with_http_reactor(flags, move sig_watcher, reactor_cfg)
                                 }
                             }
                         }
@@ -177,4 +178,37 @@ pub fn main() -> u8 {
             }
         }
     }
+}
+
+priv fn run_daemon_with_http_reactor(
+    flags: CliFlags,
+    move sig_watcher: Option<std.sys.SignalWatcher>,
+    reactor_cfg: http.ClientReactorConfig,
+) -> u8
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.HostLookup, onnx.GpuAccel } {
+    let sig_slot: Option<std.sys.SignalWatcher> = move sig_watcher
+    let exit_code = try {
+        provide {
+            http.HostLookup.Cached(DNS_CACHE_TTL_NS),
+        } {
+            provide {
+                http.Client.Reactor(reactor_cfg),
+            } {
+                let sw = std.mem.replace(mut sig_slot, .None)
+                run_cli_daemon(flags, move sw)
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.Log.warn("larkd: DNS cache init failed (${kind.message()}); using uncached DNS")
+            provide {
+                http.Client.Reactor(reactor_cfg),
+            } {
+                let sw = std.mem.replace(mut sig_slot, .None)
+                run_cli_daemon(flags, move sw)
+            }
+        }
+    }
+    close_signal_watcher_opt(move sig_slot)
+    exit_code
 }

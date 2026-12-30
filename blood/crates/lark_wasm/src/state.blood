@@ -52,6 +52,69 @@ pub enum Msg {
     MediaPrefQuality(u8)
     MediaPrefCachedOnly
     MediaPrefSave
+    MediaWatchQuery
+    MediaWatchTarget
+    MediaWatchSeason
+    MediaWatchEpisode
+    MediaSearchSubmit
+    MediaQuickPlay
+    MediaCastTitle(u32)
+    MediaCtrlAction(u32, u8)
+    MediaCtrlVol(u32)
+    YtLoginStart
+    YtLoginPollNow
+    YtLoginCancel
+    YtLogout
+    YtSelectTab(u8)
+    YtQueryInput
+    YtSearchSubmit
+    YtQuickCast
+    YtRefreshFeed
+    YtCastVideo(u32)
+    YtPairCodeInput
+    YtPairNameInput
+    YtPairSubmit
+    ToggleDock
+    DismissFlash
+    CanvasKeyDown
+    IntercomTo
+    IntercomText
+    IntercomSubmit
+    VolumeCommit(u32)
+    RenameInput(u32)
+    RenameSubmit(u32)
+    TimerLabelInput
+    TimerMinsInput
+    TimerAddSubmit
+    QuickTimer(u32)
+    TimerCancel(u32)
+    CalTitleInput
+    CalDateInput
+    CalTimeInput
+    CalRecurInput
+    CalWhoInput
+    CalLocInput
+    CalAddSubmit
+    CalDeleteClick(u32)
+    NoteKeyInput
+    NoteValInput
+    NoteSaveSubmit
+    NoteEdit(u32)
+    NoteDelete(u32)
+    NoteAppendInput(u32)
+    NoteAppendSubmit(u32)
+    NoteRemoveItem(u32, u32)
+    LogQueryInput
+    LogChannelInput
+    LogSortInput
+    LogFilterSubmit
+    LogLoadMore
+    WeatherInput
+    WeatherSubmit
+    RevokeClick
+    MediaCtrlVolInput(u32)
+    MediaTargetStationSelect(u32)
+    MediaTargetStationSave(u32)
 }
 
 @derive(Copy, Eq, Show)
@@ -60,12 +123,23 @@ pub enum ReqKind {
     Import
     CalRefresh
     HistRefresh
+    HistMore
     Tap
     Voice
     MediaAction
     MediaDiscover
     MediaPairStart
     MediaPairFinish
+    MediaSearch
+    MediaPlay
+    MediaCtrl
+    YtLoginStart
+    YtLoginPoll
+    YtVideos
+    YtPair
+    UiAction
+    CalMutate
+    Revoke
 }
 
 pub struct State {
@@ -115,6 +189,12 @@ pub struct State {
     pub discover_req: u32 = 0u32
     pub pair_start_req: u32 = 0u32
     pub pair_finish_req: u32 = 0u32
+    pub search_req: u32 = 0u32
+    pub play_req: u32 = 0u32
+    pub yt_login_start_req: u32 = 0u32
+    pub yt_login_poll_req: u32 = 0u32
+    pub yt_videos_req: u32 = 0u32
+    pub yt_pair_req: u32 = 0u32
 
     pub media_notice: str = ""
     pub media_busy: bool = false
@@ -139,6 +219,63 @@ pub struct State {
     pub pair_in_flight: bool = false
     pub pref_quality: str = "2160p"
     pub pref_cached_only: bool = true
+    pub watch_query: str = ""
+    pub watch_target: str = ""
+    pub watch_season: str = "1"
+    pub watch_episode: str = "1"
+    pub watch_in_flight: bool = false
+    pub watch_status: str = ""
+    pub watch_results: Vec<MediaSearchTitleView> = []
+    pub yt_tab: str = "search"
+    pub yt_query: str = ""
+    pub yt_busy: bool = false
+    pub yt_status: str = ""
+    pub yt_videos: Vec<YouTubeVideoView> = []
+    pub yt_login_in_flight: bool = false
+    pub yt_user_code: str = ""
+    pub yt_verify_url: str = ""
+    pub yt_poll_interval_ms: u32 = 5_000u32
+    pub yt_login_status: str = ""
+    pub yt_pair_code: str = ""
+    pub yt_pair_name: str = ""
+    pub yt_pair_in_flight: bool = false
+    pub yt_pair_status: str = ""
+    pub dock_compact: bool = false
+    pub vocat_visible: bool = true
+    pub page_hidden: bool = false
+    pub timer_tick_pending: bool = false
+    pub timer_elapsed_s: i64 = 0i64
+    pub metrics_rev: u64 = 1u64
+    pub dock_rev: u64 = 1u64
+    pub ui_action_req: u32 = 0u32
+    pub cal_mut_req: u32 = 0u32
+    pub hist_more_req: u32 = 0u32
+    pub ctrl_req: u32 = 0u32
+    pub revoke_req: u32 = 0u32
+    pub ui_busy: bool = false
+    pub ctrl_busy: bool = false
+    pub play_origin: u8 = 0u8
+    pub media_action_kind: u8 = 0u8
+    pub prefs_dirty: bool = false
+    pub intercom_to: str = "all"
+    pub intercom_text: str = ""
+    pub rename_drafts: Vec<(str, str)> = []
+    pub timer_label: str = ""
+    pub timer_mins: str = "10"
+    pub cal_title: str = ""
+    pub cal_date: str = ""
+    pub cal_time: str = ""
+    pub cal_recur: str = ""
+    pub cal_who: str = ""
+    pub cal_loc: str = ""
+    pub confirm_del_cal_id: str = ""
+    pub note_key: str = ""
+    pub note_val: str = ""
+    pub note_append_drafts: Vec<(str, str)> = []
+    pub weather_draft: str = ""
+    pub confirm_revoke: bool = false
+    pub revoked: bool = false
+    pub target_station_drafts: Vec<(str, str)> = []
 }
 
 pub fn tab_name(idx: u8) -> str {
@@ -187,11 +324,55 @@ pub fn init_state(raw: str) -> State {
         ui_states: [],
         pref_quality: if init.snapshot.media.max_quality.is_empty() { "2160p" } else { init.snapshot.media.max_quality.clone() },
         pref_cached_only: init.snapshot.media.prefer_cached_only,
+        yt_tab: if init.snapshot.media.youtube.signed_in { "home" } else { "search" },
+        cal_date: init.calendar.today.clone(),
+        weather_draft: init.snapshot.household.weather_location.clone(),
     }
     for e in init.ui_states {
         s.ui_states.push((e.id.clone(), e.b64.clone()))
     }
     s
+}
+
+pub fn tab_page_title(tab: str) -> str {
+    if tab == "calendar" { "Calendar | Lark Household" }
+    else if tab == "notes" { "Notes | Lark Household" }
+    else if tab == "history" { "Log | Lark Household" }
+    else if tab == "media" { "Media | Lark Household" }
+    else if tab == "settings" { "System | Lark Household" }
+    else { "Stations | Lark Household" }
+}
+
+priv fn parse_tab_from_url(url: str) -> str {
+    let q = match (try std.text.split_once(url, "?")) {
+        .Ok(p) => p.after,
+        .Err(_) => return "status",
+    }
+    for part in q.split("&") {
+        if (try std.text.split_once(part, "=")) is .Ok(kv) {
+            if kv.before == "tab" {
+                return tab_name(tab_index(kv.after.trim()))
+            }
+        }
+    }
+    "status"
+}
+
+pub fn draft_str(list: [(str, str)], key: str, fallback: str) -> str {
+    for (k, v) in list {
+        if k == key { return v.clone() }
+    }
+    fallback.clone()
+}
+
+priv fn set_draft_str(mut list: Vec<(str, str)>, key: str, val: str) {
+    for i in 0u64..list.len() {
+        if list[i].0 == key {
+            list[i] = (key.clone(), val.clone())
+            return
+        }
+    }
+    list.push((key.clone(), val.clone()))
 }
 
 pub fn ui_state_for(s: State, target: str) -> str {
@@ -258,14 +439,27 @@ priv fn redraw_vocat(mut s: State, mut cmds: web.Cmds<Msg>, force_full: bool) ->
     flags
 }
 
-/// One-time browser island init: boot the VoCat framebuffer and schedule the first frame.
+priv fn schedule_timer_ui(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.timer_tick_pending || s.page_hidden || s.active_tab != "status" || s.snapshot.timers.is_empty() {
+        return
+    }
+    s.timer_tick_pending = true
+    cmds.timeout(REQ_TIMER_UI, 1_000u32)
+}
+
+/// One-time browser island init: boot the VoCat framebuffer, observe visibility, and sync preferences.
 pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     s.booted = true
+    cmds.subscribe(REQ_VOCAT_VIS, "visibility")
+    cmds.subscribe(REQ_VOCAT_VIS, "popstate")
+    cmds.observe_visible(REQ_VOCAT_VIS, "#vocat-canvas")
+    cmds.storage_get(REQ_DOCK_STORE, "lark_dock_compact")
     vocat_ensure(mut s.vocat)
     apply_current_ui(mut s)
     let flags = vocat_tick_cmd(mut s, mut cmds, true, 0.0)
     vocat_schedule(mut s, mut cmds, flags)
     request_wall_clock(mut s, mut cmds)
+    schedule_timer_ui(mut s, mut cmds)
 }
 
 priv fn start_mic(mut s: State, mut cmds: web.Cmds<Msg>) {
@@ -314,26 +508,48 @@ priv fn start_fetch(
         .Import => s.import_req = id,
         .CalRefresh => s.cal_req = id,
         .HistRefresh => s.hist_req = id,
+        .HistMore => s.hist_more_req = id,
         .Tap => s.tap_req = id,
         .Voice => s.voice_req = id,
         .MediaAction => s.media_req = id,
         .MediaDiscover => s.discover_req = id,
         .MediaPairStart => s.pair_start_req = id,
         .MediaPairFinish => s.pair_finish_req = id,
+        .MediaSearch => s.search_req = id,
+        .MediaPlay => s.play_req = id,
+        .MediaCtrl => s.ctrl_req = id,
+        .YtLoginStart => s.yt_login_start_req = id,
+        .YtLoginPoll => s.yt_login_poll_req = id,
+        .YtVideos => s.yt_videos_req = id,
+        .YtPair => s.yt_pair_req = id,
+        .UiAction => s.ui_action_req = id,
+        .CalMutate => s.cal_mut_req = id,
+        .Revoke => s.revoke_req = id,
     }
     id
 }
 
 priv fn refresh_calendar(mut s: State, mut cmds: web.Cmds<Msg>) {
+    if s.cal_req != 0u32 { return }
     let _ = start_fetch(mut s, mut cmds, .CalRefresh, "GET", "/remote/api/calendar", "")
 }
 
-priv fn refresh_history(mut s: State, mut cmds: web.Cmds<Msg>) {
+priv fn fetch_history(mut s: State, mut cmds: web.Cmds<Msg>, cursor_opt: Option<str>) {
     let url = "/remote/api/history?channel=${s.history_channel}&limit=30"
     if !s.history_q.trim().is_empty() {
         url.push("&q=${web.percent_encode(s.history_q.trim())}")
     }
-    let _ = start_fetch(mut s, mut cmds, .HistRefresh, "GET", url, "")
+    if cursor_opt is .Some(cur) && !cur.is_empty() {
+        url.push("&cursor=${web.percent_encode(cur)}")
+        let _ = start_fetch(mut s, mut cmds, .HistMore, "GET", url, "")
+    } else {
+        if s.hist_req != 0u32 { return }
+        let _ = start_fetch(mut s, mut cmds, .HistRefresh, "GET", url, "")
+    }
+}
+
+priv fn refresh_history(mut s: State, mut cmds: web.Cmds<Msg>) {
+    fetch_history(mut s, mut cmds, .None)
 }
 
 priv fn send_parse(mut s: State, mut cmds: web.Cmds<Msg>, use_llm: bool) {
@@ -404,9 +620,22 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             cmds.prevent_default()
             let next = tab_name(idx)
             if s.active_tab == next { return false }
-            s.active_tab = next
+            s.active_tab = next.clone()
+            s.flash_msg = ""
+            s.flash_tone = ""
+            s.confirm_del_cal_id = ""
+            s.confirm_revoke = false
+            cmds.push_state("/remote?tab=${next}")
+            cmds.set_title(tab_page_title(next))
+            if s.active_tab == "status" { schedule_timer_ui(mut s, mut cmds) }
             if s.active_tab == "calendar" { refresh_calendar(mut s, mut cmds) }
             if s.active_tab == "history" { refresh_history(mut s, mut cmds) }
+            if s.active_tab == "media" && s.snapshot.media.youtube.signed_in && s.yt_tab != "search" && s.yt_videos.is_empty() && !s.yt_busy {
+                s.yt_busy = true
+                s.yt_status = "Loading YouTube feed…"
+                let payload = std.json.encode(YouTubeFeedPayload { feed: s.yt_tab.clone(), limit: 10i64 })
+                let _ = start_fetch(mut s, mut cmds, .YtVideos, "POST", "/remote/api/media/youtube/feed", payload)
+            }
             true
         }
         .PointerDown => {
@@ -594,6 +823,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 return true
             }
             s.media_busy = true
+            s.media_action_kind = 1u8
             s.media_notice = if run_test { "Saving and testing stream source..." } else { "Saving stream source..." }
             let payload = std.json.encode(SourceSavePayload {
                 provider: s.src_provider.clone(),
@@ -761,6 +991,7 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
                 if p_u64 > 65535u64 { 0u16 } else { p_u64.to_u16() }
             }
             s.media_busy = true
+            s.media_action_kind = 2u8
             s.media_notice = "Saving cast target ${name}..."
             let payload = std.json.encode(TargetSavePayload {
                 name,
@@ -834,15 +1065,330 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
         }
         .MediaPrefQuality(idx) => {
             s.pref_quality = if idx == 1u8 { "1080p" } else if idx == 2u8 { "720p" } else { "2160p" }
+            s.prefs_dirty = true
             true
         }
         .MediaPrefCachedOnly => {
             s.pref_cached_only = ev.value == "1"
+            s.prefs_dirty = true
+            true
+        }
+        .MediaWatchQuery => {
+            s.watch_query = ev.value.clone()
+            true
+        }
+        .MediaWatchTarget => {
+            s.watch_target = ev.value.clone()
+            true
+        }
+        .MediaWatchSeason => {
+            s.watch_season = ev.value.clone()
+            true
+        }
+        .MediaWatchEpisode => {
+            s.watch_episode = ev.value.clone()
+            true
+        }
+        .MediaSearchSubmit => {
+            cmds.prevent_default()
+            let q = s.watch_query.trim()
+            if q.is_empty() {
+                s.watch_status = "Enter a movie, show, or media URL."
+                return true
+            }
+            if q.starts_with("http://") || q.starts_with("https://") {
+                s.watch_in_flight = true
+                s.play_origin = 0u8
+                s.watch_status = "Casting direct URL to TV..."
+                s.media_notice = s.watch_status.clone()
+                let payload = std.json.encode(MediaPlayPayload {
+                    query: q,
+                    target: s.watch_target.clone(),
+                })
+                let _ = start_fetch(mut s, mut cmds, .MediaPlay, "POST", "/remote/api/media/play", payload)
+                return true
+            }
+            s.watch_in_flight = true
+            s.watch_status = "Searching catalog..."
+            s.media_notice = s.watch_status.clone()
+            let payload = std.json.encode(MediaSearchPayload { query: q, limit: 12i64 })
+            let _ = start_fetch(mut s, mut cmds, .MediaSearch, "POST", "/remote/api/media/search", payload)
+            true
+        }
+        .MediaQuickPlay => {
+            cmds.prevent_default()
+            let q = s.watch_query.trim()
+            if q.is_empty() {
+                s.watch_status = "Enter a movie, show, or media URL to cast."
+                return true
+            }
+            let s_num: u32 = ((try std.num.parse_u64(s.watch_season.trim())).ok() ?? 0u64).to_u32()
+            let e_num: u32 = ((try std.num.parse_u64(s.watch_episode.trim())).ok() ?? 0u64).to_u32()
+            let is_direct = q.starts_with("http://") || q.starts_with("https://")
+            s.watch_in_flight = true
+            s.play_origin = 0u8
+            s.watch_status = "Resolving stream and casting to TV..."
+            s.media_notice = s.watch_status.clone()
+            let payload = std.json.encode(MediaPlayPayload {
+                query: q,
+                season: if is_direct { 0u32 } else { s_num },
+                episode: if is_direct { 0u32 } else { e_num },
+                target: s.watch_target.clone(),
+            })
+            let _ = start_fetch(mut s, mut cmds, .MediaPlay, "POST", "/remote/api/media/play", payload)
+            true
+        }
+        .MediaCastTitle(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.watch_results.len() { return false }
+            let item = s.watch_results[i].clone()
+            let s_num: u32 = if item.kind == "series" {
+                ((try std.num.parse_u64(s.watch_season.trim())).ok() ?? 1u64).to_u32()
+            } else {
+                0u32
+            }
+            let e_num: u32 = if item.kind == "series" {
+                ((try std.num.parse_u64(s.watch_episode.trim())).ok() ?? 1u64).to_u32()
+            } else {
+                0u32
+            }
+            s.watch_in_flight = true
+            s.play_origin = 0u8
+            s.watch_status = "Resolving '${item.name}' and casting to TV..."
+            s.media_notice = s.watch_status.clone()
+            let payload = std.json.encode(MediaPlayPayload {
+                imdb_id: item.id,
+                kind: item.kind,
+                title: item.name,
+                season: s_num,
+                episode: e_num,
+                target: s.watch_target.clone(),
+            })
+            let _ = start_fetch(mut s, mut cmds, .MediaPlay, "POST", "/remote/api/media/play", payload)
+            true
+        }
+        .MediaCtrlAction(idx, code) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            let target_id = if i < s.snapshot.media_playback.len() {
+                s.snapshot.media_playback[i].target_id.clone()
+            } else {
+                s.watch_target.clone()
+            }
+            let (action, val): (str, f64) = if code == 1u8 {
+                ("toggle", 0.0)
+            } else if code == 2u8 {
+                ("stop", 0.0)
+            } else if code == 3u8 {
+                ("seek_delta", -30.0)
+            } else if code == 4u8 {
+                ("seek_delta", 30.0)
+            } else if code == 5u8 {
+                let is_muted = i < s.snapshot.media_playback.len() && s.snapshot.media_playback[i].muted
+                if is_muted { ("unmute", 0.0) } else { ("mute", 0.0) }
+            } else {
+                ("status", 0.0)
+            }
+            s.ctrl_busy = true
+            s.media_notice = "Sending ${action} to TV..."
+            let payload = std.json.encode(MediaControlPayload { target: target_id, action, value: val })
+            let _ = start_fetch(mut s, mut cmds, .MediaCtrl, "POST", "/remote/api/media/control", payload)
+            true
+        }
+        .MediaCtrlVolInput(idx) => {
+            let i = idx.to_u64()
+            let vol = (try std.num.parse_u64(ev.value.trim())).ok() ?? 50u64
+            let clamped = if vol > 100u64 { 100u64 } else { vol }
+            if i < s.snapshot.media_playback.len() {
+                s.snapshot.media_playback[i].volume = clamped.to_i32()
+            }
+            true
+        }
+        .MediaCtrlVol(idx) => {
+            let i = idx.to_u64()
+            let target_id = if i < s.snapshot.media_playback.len() {
+                s.snapshot.media_playback[i].target_id.clone()
+            } else {
+                s.watch_target.clone()
+            }
+            let vol = (try std.num.parse_u64(ev.value.trim())).ok() ?? 50u64
+            let clamped = if vol > 100u64 { 100u64 } else { vol }
+            if i < s.snapshot.media_playback.len() {
+                s.snapshot.media_playback[i].volume = clamped.to_i32()
+            }
+            let payload = std.json.encode(MediaControlPayload {
+                target: target_id,
+                action: "volume",
+                value: clamped.to_f64(),
+            })
+            let _ = start_fetch(mut s, mut cmds, .MediaCtrl, "POST", "/remote/api/media/control", payload)
+            true
+        }
+        .YtLoginStart => {
+            cmds.prevent_default()
+            s.yt_login_in_flight = true
+            s.yt_login_status = "Requesting YouTube TV sign-in code…"
+            s.media_notice = s.yt_login_status.clone()
+            let _ = start_fetch(mut s, mut cmds, .YtLoginStart, "POST", "/remote/api/media/youtube/login/start", "{}")
+            true
+        }
+        .YtLoginPollNow => {
+            cmds.prevent_default()
+            if s.yt_user_code.is_empty() { return false }
+            s.yt_login_in_flight = true
+            let _ = start_fetch(mut s, mut cmds, .YtLoginPoll, "POST", "/remote/api/media/youtube/login/poll", "{}")
+            true
+        }
+        .YtLoginCancel => {
+            cmds.prevent_default()
+            s.yt_login_in_flight = false
+            s.yt_user_code = ""
+            s.yt_verify_url = ""
+            s.yt_login_status = ""
+            s.yt_login_poll_req = 0u32
+            true
+        }
+        .YtLogout => {
+            cmds.prevent_default()
+            s.media_busy = true
+            s.yt_tab = "search"
+            s.yt_videos = []
+            s.yt_user_code = ""
+            s.yt_verify_url = ""
+            s.yt_login_status = ""
+            s.media_notice = "Signing out of YouTube…"
+            let _ = start_fetch(mut s, mut cmds, .MediaAction, "POST", "/remote/api/media/youtube/logout", "{}")
+            true
+        }
+        .YtSelectTab(idx) => {
+            cmds.prevent_default()
+            let (slug, label) = yt_feed_tab_spec(idx)
+            let prev = s.yt_tab.clone()
+            s.yt_tab = slug.clone()
+            if idx == 0u8 {
+                if prev != "search" {
+                    s.yt_videos = []
+                    s.yt_status = ""
+                }
+                return true
+            }
+            if !s.snapshot.media.youtube.signed_in {
+                s.yt_status = "Sign in to YouTube to view ${label}."
+                s.media_notice = s.yt_status.clone()
+                return true
+            }
+            s.yt_busy = true
+            s.yt_status = "Loading YouTube ${label}…"
+            s.media_notice = s.yt_status.clone()
+            let payload = std.json.encode(YouTubeFeedPayload { feed: slug, limit: 10i64 })
+            let _ = start_fetch(mut s, mut cmds, .YtVideos, "POST", "/remote/api/media/youtube/feed", payload)
+            true
+        }
+        .YtQueryInput => {
+            s.yt_query = ev.value.clone()
+            false
+        }
+        .YtSearchSubmit => {
+            cmds.prevent_default()
+            let q = s.yt_query.trim()
+            if q.is_empty() {
+                s.yt_status = "Enter a YouTube search query or link."
+                return true
+            }
+            if q.starts_with("http://") || q.starts_with("https://") {
+                s.yt_busy = true
+                s.play_origin = 1u8
+                s.yt_status = "Casting YouTube link to TV…"
+                s.media_notice = s.yt_status.clone()
+                let payload = std.json.encode(YouTubePlayPayload {
+                    query: q,
+                    target: s.watch_target.clone(),
+                })
+                let _ = start_fetch(mut s, mut cmds, .MediaPlay, "POST", "/remote/api/media/youtube/play", payload)
+                return true
+            }
+            s.yt_tab = "search"
+            s.yt_busy = true
+            s.yt_status = "Searching YouTube…"
+            s.media_notice = s.yt_status.clone()
+            let payload = std.json.encode(YouTubeSearchPayload { query: q, limit: 10i64 })
+            let _ = start_fetch(mut s, mut cmds, .YtVideos, "POST", "/remote/api/media/youtube/search", payload)
+            true
+        }
+        .YtQuickCast => {
+            cmds.prevent_default()
+            let q = s.yt_query.trim()
+            if q.is_empty() {
+                s.yt_status = "Enter a YouTube link or query to cast."
+                return true
+            }
+            s.yt_busy = true
+            s.play_origin = 1u8
+            s.yt_status = "Casting YouTube to TV…"
+            s.media_notice = s.yt_status.clone()
+            let payload = std.json.encode(YouTubePlayPayload {
+                query: q,
+                target: s.watch_target.clone(),
+            })
+            let _ = start_fetch(mut s, mut cmds, .MediaPlay, "POST", "/remote/api/media/youtube/play", payload)
+            true
+        }
+        .YtRefreshFeed => {
+            cmds.prevent_default()
+            if s.yt_tab == "search" || !s.snapshot.media.youtube.signed_in { return false }
+            s.yt_busy = true
+            s.yt_status = "Refreshing YouTube feed…"
+            let payload = std.json.encode(YouTubeFeedPayload { feed: s.yt_tab.clone(), limit: 10i64 })
+            let _ = start_fetch(mut s, mut cmds, .YtVideos, "POST", "/remote/api/media/youtube/feed", payload)
+            true
+        }
+        .YtCastVideo(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.yt_videos.len() { return false }
+            let vid = s.yt_videos[i].clone()
+            s.yt_busy = true
+            s.play_origin = 1u8
+            s.yt_status = "Casting '${vid.title}' to TV…"
+            s.media_notice = s.yt_status.clone()
+            let payload = std.json.encode(YouTubePlayPayload {
+                video_id: vid.video_id,
+                title: vid.title,
+                target: s.watch_target.clone(),
+            })
+            let _ = start_fetch(mut s, mut cmds, .MediaPlay, "POST", "/remote/api/media/youtube/play", payload)
+            true
+        }
+        .YtPairCodeInput => {
+            s.yt_pair_code = ev.value.clone()
+            false
+        }
+        .YtPairNameInput => {
+            s.yt_pair_name = ev.value.clone()
+            false
+        }
+        .YtPairSubmit => {
+            cmds.prevent_default()
+            let code = s.yt_pair_code.trim()
+            if code.is_empty() {
+                s.yt_pair_status = "Enter the 12-digit code from YouTube TV Settings -> Link with TV code."
+                return true
+            }
+            s.yt_pair_in_flight = true
+            s.yt_pair_status = "Linking YouTube TV…"
+            s.media_notice = s.yt_pair_status.clone()
+            let payload = std.json.encode(YouTubePairPayload {
+                code,
+                name: s.yt_pair_name.trim(),
+            })
+            let _ = start_fetch(mut s, mut cmds, .YtPair, "POST", "/remote/api/media/youtube/pair", payload)
             true
         }
         .MediaPrefSave => {
             cmds.prevent_default()
             s.media_busy = true
+            s.media_action_kind = 3u8
             s.media_notice = "Saving stream preferences..."
             let payload = std.json.encode(MediaPrefsPayload {
                 prefer_cached_only: s.pref_cached_only,
@@ -850,7 +1396,391 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             })
             let _ = start_fetch(mut s, mut cmds, .MediaAction, "POST", "/remote/api/media/prefs", payload)
             true
-        }    }
+        }
+        .ToggleDock => {
+            s.dock_compact = !s.dock_compact
+            s.dock_rev += 1u64
+            cmds.storage_set("lark_dock_compact", if s.dock_compact { "1" } else { "0" })
+            if !s.dock_compact {
+                let _ = redraw_vocat(mut s, mut cmds, true)
+            }
+            true
+        }
+        .DismissFlash => {
+            s.flash_msg = ""
+            s.flash_tone = ""
+            true
+        }
+        .CanvasKeyDown => {
+            let k = web.KeyEvent.parse(ev.value)
+            if k.key == "Enter" || k.key == " " {
+                cmds.prevent_default()
+                if s.phase == "recording" {
+                    finish_mic(mut s, mut cmds)
+                } else if s.phase == "idle" {
+                    start_mic(mut s, mut cmds)
+                } else if s.phase == "speaking" {
+                    cancel_voice(mut s, mut cmds)
+                }
+                return true
+            }
+            false
+        }
+        .IntercomTo => {
+            s.intercom_to = ev.value.clone()
+            false
+        }
+        .IntercomText => {
+            s.intercom_text = ev.value.clone()
+            false
+        }
+        .IntercomSubmit => {
+            cmds.prevent_default()
+            let text = s.intercom_text.trim()
+            if text.is_empty() {
+                s.flash_tone = "error"
+                s.flash_msg = "Enter a message to announce."
+                return true
+            }
+            s.ui_busy = true
+            let to = if s.intercom_to.trim().is_empty() { "all" } else { s.intercom_to.trim() }
+            let payload = std.json.encode(IntercomPayload { to, text })
+            s.intercom_text = ""
+            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/intercom", payload)
+            true
+        }
+        .VolumeCommit(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.stations.len() { return false }
+            let st = s.snapshot.stations[i].clone()
+            let .Some(tid) = st.terminal_id else { return false }
+            let cur_vol = st.volume ?? 50i64
+            let vol = volume_draft(s, tid, cur_vol)
+            s.ui_busy = true
+            let payload = std.json.encode(VolumePayload { terminal: tid.clone(), volume: vol })
+            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/volume", payload)
+            true
+        }
+        .RenameInput(idx) => {
+            let i = idx.to_u64()
+            if i < s.snapshot.stations.len() {
+                let sid = s.snapshot.stations[i].id.clone()
+                set_draft_str(mut s.rename_drafts, sid, ev.value)
+            }
+            false
+        }
+        .RenameSubmit(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.stations.len() { return false }
+            let st = s.snapshot.stations[i].clone()
+            let next_name = draft_str(s.rename_drafts.view_of(), st.id, st.name).trim()
+            if next_name.is_empty() {
+                s.flash_tone = "error"
+                s.flash_msg = "Room name is required."
+                return true
+            }
+            s.ui_busy = true
+            let payload = std.json.encode(RenameStationPayload { station_id: st.id, name: next_name })
+            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/station", payload)
+            true
+        }
+        .TimerLabelInput => {
+            s.timer_label = ev.value.clone()
+            false
+        }
+        .TimerMinsInput => {
+            s.timer_mins = ev.value.clone()
+            false
+        }
+        .TimerAddSubmit => {
+            cmds.prevent_default()
+            let mins = (try std.num.parse_u64(s.timer_mins.trim())).ok() ?? 10u64
+            if mins == 0u64 || mins > 1440u64 {
+                s.flash_tone = "error"
+                s.flash_msg = "Enter a duration between 1 and 1440 minutes."
+                return true
+            }
+            s.ui_busy = true
+            let payload = std.json.encode(TimerCreatePayload {
+                label: s.timer_label.trim(),
+                in_seconds: (mins * 60u64).to_f64(),
+            })
+            s.timer_label = ""
+            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/timers", payload)
+            true
+        }
+        .QuickTimer(mins) => {
+            cmds.prevent_default()
+            let m = if mins == 0u32 { 5u32 } else { mins }
+            s.ui_busy = true
+            let payload = std.json.encode(TimerCreatePayload {
+                label: "${m}m timer",
+                in_seconds: (m.to_u64() * 60u64).to_f64(),
+            })
+            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/timers", payload)
+            true
+        }
+        .TimerCancel(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.timers.len() { return false }
+            let tid = s.snapshot.timers[i].id.clone()
+            s.ui_busy = true
+            let url = "/remote/api/timers/${web.percent_encode(tid)}"
+            let _ = start_fetch(mut s, mut cmds, .UiAction, "DELETE", url, "{}")
+            true
+        }
+        .CalTitleInput => {
+            s.cal_title = ev.value.clone()
+            false
+        }
+        .CalDateInput => {
+            s.cal_date = ev.value.clone()
+            false
+        }
+        .CalTimeInput => {
+            s.cal_time = ev.value.clone()
+            false
+        }
+        .CalRecurInput => {
+            s.cal_recur = ev.value.clone()
+            false
+        }
+        .CalWhoInput => {
+            s.cal_who = ev.value.clone()
+            false
+        }
+        .CalLocInput => {
+            s.cal_loc = ev.value.clone()
+            false
+        }
+        .CalAddSubmit => {
+            cmds.prevent_default()
+            let title = s.cal_title.trim()
+            let date = if s.cal_date.trim().is_empty() { s.calendar.today.trim() } else { s.cal_date.trim() }
+            if title.is_empty() || date.is_empty() {
+                s.flash_tone = "error"
+                s.flash_msg = "Event title and date are required."
+                return true
+            }
+            s.ui_busy = true
+            let payload = std.json.encode(CalAddPayload {
+                title,
+                start_date: date,
+                start_time: s.cal_time.trim(),
+                r#recur: s.cal_recur.trim(),
+                who: s.cal_who.trim(),
+                location: s.cal_loc.trim(),
+            })
+            s.cal_title = ""
+            s.cal_time = ""
+            s.cal_who = ""
+            s.cal_loc = ""
+            let _ = start_fetch(mut s, mut cmds, .CalMutate, "POST", "/remote/api/calendar", payload)
+            true
+        }
+        .CalDeleteClick(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.calendar.upcoming.len() { return false }
+            let ev_item = s.calendar.upcoming[i]
+            let is_rec = !ev_item.r#recur.is_empty()
+            if is_rec && s.confirm_del_cal_id != ev_item.event_id {
+                s.confirm_del_cal_id = ev_item.event_id.clone()
+                s.calendar_rev += 1u64
+                return true
+            }
+            s.confirm_del_cal_id = ""
+            s.ui_busy = true
+            let url = "/remote/api/calendar/${web.percent_encode(ev_item.event_id)}"
+            let _ = start_fetch(mut s, mut cmds, .CalMutate, "DELETE", url, "{}")
+            true
+        }
+        .NoteKeyInput => {
+            s.note_key = ev.value.clone()
+            false
+        }
+        .NoteValInput => {
+            s.note_val = ev.value.clone()
+            false
+        }
+        .NoteSaveSubmit => {
+            cmds.prevent_default()
+            let key = s.note_key.trim()
+            if key.is_empty() {
+                s.flash_tone = "error"
+                s.flash_msg = "Enter a name for the note or list."
+                return true
+            }
+            s.ui_busy = true
+            let val_trim = s.note_val.trim()
+            let payload = if val_trim.starts_with("[") || val_trim.starts_with("{") {
+                match (try std.json.Value.parse(val_trim)) {
+                    .Ok(parsed_val) => {
+                        let w = std.json.Writer.new()
+                        w.begin_object()
+                        w.field_str("op", "set")
+                        w.field_str("scope", "shared")
+                        w.field_str("key", key)
+                        w.field("value", parsed_val)
+                        w.end_object()
+                        w.finish()
+                    }
+                    .Err(_) => std.json.encode(NoteActionPayload { op: "set", scope: "shared", key, value: val_trim }),
+                }
+            } else {
+                std.json.encode(NoteActionPayload { op: "set", scope: "shared", key, value: val_trim })
+            }
+            s.note_key = ""
+            s.note_val = ""
+            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/memories", payload)
+            true
+        }
+        .NoteEdit(idx) => {
+            let i = idx.to_u64()
+            if i >= s.snapshot.memories.len() { return false }
+            let m = s.snapshot.memories[i]
+            s.note_key = m.key.clone()
+            s.note_val = m.value.as_str() ?? m.value.encode()
+            true
+        }
+        .NoteDelete(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.memories.len() { return false }
+            let m = s.snapshot.memories[i]
+            let sc = if m.scope.is_empty() { "shared" } else { m.scope.clone() }
+            s.ui_busy = true
+            let url = "/remote/api/memories/${web.percent_encode(sc)}/${web.percent_encode(m.key)}"
+            let _ = start_fetch(mut s, mut cmds, .UiAction, "DELETE", url, "{}")
+            true
+        }
+        .NoteAppendInput(idx) => {
+            let i = idx.to_u64()
+            if i < s.snapshot.memories.len() {
+                let k = s.snapshot.memories[i].key.clone()
+                set_draft_str(mut s.note_append_drafts, k, ev.value)
+            }
+            false
+        }
+        .NoteAppendSubmit(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.memories.len() { return false }
+            let m = s.snapshot.memories[i].clone()
+            let item = draft_str(s.note_append_drafts.view_of(), m.key, "").trim()
+            if item.is_empty() { return false }
+            let sc = if m.scope.is_empty() { "shared" } else { m.scope.clone() }
+            set_draft_str(mut s.note_append_drafts, m.key.clone(), "")
+            s.ui_busy = true
+            let payload = std.json.encode(NoteActionPayload { op: "append", scope: sc, key: m.key, value: item })
+            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/memories", payload)
+            true
+        }
+        .NoteRemoveItem(m_idx, item_idx) => {
+            cmds.prevent_default()
+            let mi = m_idx.to_u64()
+            let ii = item_idx.to_u64()
+            if mi >= s.snapshot.memories.len() { return false }
+            let m = s.snapshot.memories[mi].clone()
+            if !m.value.is_array() { return false }
+            let .Some(elem) = m.value.at_view(ii) else { return false }
+            let item_txt = elem.as_str() ?? elem.encode()
+            let sc = if m.scope.is_empty() { "shared" } else { m.scope.clone() }
+            s.ui_busy = true
+            let payload = std.json.encode(NoteActionPayload { op: "remove", scope: sc, key: m.key, value: item_txt })
+            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/memories", payload)
+            true
+        }
+        .LogQueryInput => {
+            s.history_q = ev.value.clone()
+            false
+        }
+        .LogChannelInput => {
+            s.history_channel = ev.value.clone()
+            false
+        }
+        .LogSortInput => {
+            s.history_sort = if ev.value.trim() == "oldest" { "oldest" } else { "latest" }
+            s.history_rev += 1u64
+            true
+        }
+        .LogFilterSubmit => {
+            cmds.prevent_default()
+            refresh_history(mut s, mut cmds)
+            true
+        }
+        .LogLoadMore => {
+            cmds.prevent_default()
+            if !s.history.has_more || s.hist_more_req != 0u32 { return false }
+            if s.history.next_cursor is .Some(cur) && !cur.is_empty() {
+                fetch_history(mut s, mut cmds, .Some(cur.clone()))
+                return true
+            }
+            false
+        }
+        .WeatherInput => {
+            s.weather_draft = ev.value.clone()
+            false
+        }
+        .WeatherSubmit => {
+            cmds.prevent_default()
+            let loc = s.weather_draft.trim()
+            if loc.is_empty() {
+                s.flash_tone = "error"
+                s.flash_msg = "Enter a city or coordinates."
+                return true
+            }
+            s.ui_busy = true
+            let payload = std.json.encode(WeatherUpdatePayload { weather_location: loc })
+            let _ = start_fetch(mut s, mut cmds, .UiAction, "POST", "/remote/api/household", payload)
+            true
+        }
+        .RevokeClick => {
+            cmds.prevent_default()
+            if !s.confirm_revoke {
+                s.confirm_revoke = true
+                return true
+            }
+            s.ui_busy = true
+            let _ = start_fetch(mut s, mut cmds, .Revoke, "POST", "/remote/api/revoke", "{}")
+            true
+        }
+        .MediaTargetStationSelect(idx) => {
+            let i = idx.to_u64()
+            if i < s.snapshot.media.cast_targets.len() {
+                let tid = s.snapshot.media.cast_targets[i].id.clone()
+                set_draft_str(mut s.target_station_drafts, tid, ev.value.trim())
+            }
+            false
+        }
+        .MediaTargetStationSave(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.media.cast_targets.len() { return false }
+            let t = s.snapshot.media.cast_targets[i].clone()
+            let sid = draft_str(s.target_station_drafts.view_of(), t.id, t.station_id)
+            s.media_busy = true
+            s.media_action_kind = 0u8
+            s.media_notice = "Assigning room for ${t.name}..."
+            let payload = std.json.encode(TargetSavePayload {
+                id: t.id,
+                name: t.name,
+                protocol: t.protocol,
+                host: t.host,
+                port: t.port,
+                location_url: t.location_url,
+                model: t.model,
+                device_id: t.device_id,
+                station_id: sid,
+                airplay_requires_pin: t.airplay_requires_pin,
+            })
+            let _ = start_fetch(mut s, mut cmds, .MediaAction, "POST", "/remote/api/media/targets", payload)
+            true
+        }
+    }
 }
 
 priv fn take_req(mut field: u32, id: u32) -> bool {
@@ -1055,6 +1985,7 @@ priv fn media_protocol_label(proto: str) -> str {
     if proto == "airplay" { return "AirPlay 2" }
     if proto == "cast" { return "Google Cast" }
     if proto == "dlna" { return "DLNA" }
+    if proto == "youtube" { return "YouTube TV" }
     proto.clone()
 }
 
@@ -1095,18 +2026,21 @@ priv fn handle_media_action_reply(mut s: State, reply: web.FetchReply) -> bool {
     if s.media_notice.is_empty() || s.media_notice.ends_with("...") {
         s.media_notice = msg
     }
-    // Clear one-shot secret inputs after a successful save.
-    if !s.src_api_key.is_empty() || !s.src_endpoint.is_empty() {
+    // Only clear the specific form that just succeeded, never wiping unrelated unsaved edits.
+    let kind = s.media_action_kind
+    s.media_action_kind = 0u8
+    if kind == 1u8 {
         s.src_label = ""
         s.src_api_key = ""
         s.src_endpoint = ""
         s.src_key_visible = false
-    }
-    if !s.manual_host.is_empty() && !s.manual_name.is_empty() {
+    } else if kind == 2u8 {
         s.manual_name = ""
         s.manual_host = ""
         s.manual_port = ""
         s.manual_location = ""
+    } else if kind == 3u8 {
+        s.prefs_dirty = false
     }
     true
 }
@@ -1193,6 +2127,335 @@ priv fn handle_pair_finish_reply(mut s: State, reply: web.FetchReply) -> bool {
     s.media_notice = s.flash_msg.clone()
     true
 }
+priv fn handle_media_search_reply(mut s: State, reply: web.FetchReply) -> bool {
+    s.watch_in_flight = false
+    let parsed: Option<MediaSearchReplyView> = try {
+        .Some(std.json.decode<MediaSearchReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else {
+        s.watch_status = "Search failed (HTTP ${reply.status})."
+        s.media_notice = s.watch_status.clone()
+        return true
+    }
+    if reply.status != 200u32 || !res.ok {
+        s.watch_status = if !res.error.is_empty() { res.error.clone() } else { "Search failed." }
+        s.media_notice = s.watch_status.clone()
+        return true
+    }
+    s.watch_results = res.titles
+    if res.season > 0u32 { s.watch_season = "${res.season}" }
+    if res.episode > 0u32 { s.watch_episode = "${res.episode}" }
+    let n = s.watch_results.len()
+    s.watch_status = if n == 0u64 {
+        "No matching titles found for '${res.query}'."
+    } else if n == 1u64 {
+        "Found 1 matching title."
+    } else {
+        "Found ${n} matching titles."
+    }
+    s.media_notice = s.watch_status.clone()
+    true
+}
+
+priv fn handle_yt_login_start_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
+    s.yt_login_in_flight = false
+    let parsed: Option<YouTubeLoginStartReplyView> = try {
+        .Some(std.json.decode<YouTubeLoginStartReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else {
+        s.yt_login_status = "YouTube sign-in failed (HTTP ${reply.status})."
+        s.media_notice = s.yt_login_status.clone()
+        return true
+    }
+    if reply.status != 200u32 || !res.ok || res.user_code.is_empty() {
+        s.yt_login_status = if !res.error.is_empty() { res.error.clone() } else { "Failed to start YouTube sign-in." }
+        s.flash_tone = "error"
+        s.flash_msg = s.yt_login_status.clone()
+        s.media_notice = s.yt_login_status.clone()
+        return true
+    }
+    s.yt_user_code = res.user_code.clone()
+    s.yt_verify_url = if res.verification_url.is_empty() { "https://www.google.com/device" } else { res.verification_url.clone() }
+    let iv_ms = (if res.interval_secs < 3u64 { 5u64 } else { res.interval_secs }) * 1_000u64
+    s.yt_poll_interval_ms = iv_ms.to_u32()
+    s.yt_login_status = "Waiting for approval at ${s.yt_verify_url}…"
+    s.media_notice = "YouTube sign-in code ${s.yt_user_code} ready. Open ${s.yt_verify_url}."
+    cmds.timeout(REQ_YT_POLL, s.yt_poll_interval_ms)
+    true
+}
+
+priv fn handle_yt_login_poll_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
+    s.yt_login_in_flight = false
+    let parsed: Option<YouTubeLoginPollReplyView> = try {
+        .Some(std.json.decode<YouTubeLoginPollReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else {
+        return false
+    }
+    if res.status == "authorized" {
+        s.yt_user_code = ""
+        s.yt_verify_url = ""
+        s.yt_login_status = ""
+        if res.media is .Some(m) {
+            s.snapshot.media = m
+            s.snapshot_rev += 1u64
+        }
+        let msg = if !res.message.is_empty() { res.message.clone() } else { "Signed in to YouTube." }
+        s.flash_tone = "ok"
+        s.flash_msg = msg.clone()
+        s.media_notice = msg
+        // Automatically load personal Home feed once signed in.
+        s.yt_tab = "home"
+        s.yt_busy = true
+        s.yt_status = "Loading your YouTube Home feed…"
+        let payload = std.json.encode(YouTubeFeedPayload { feed: "home", limit: 10i64 })
+        let _ = start_fetch(mut s, mut cmds, .YtVideos, "POST", "/remote/api/media/youtube/feed", payload)
+        return true
+    }
+    if res.status == "pending" || res.status == "slow_down" {
+        let iv_ms = (if res.interval_secs < 3u64 { 5u64 } else { res.interval_secs }) * 1_000u64
+        s.yt_poll_interval_ms = iv_ms.to_u32()
+        if !res.message.is_empty() { s.yt_login_status = res.message.clone() }
+        if !s.yt_user_code.is_empty() {
+            cmds.timeout(REQ_YT_POLL, s.yt_poll_interval_ms)
+        }
+        return true
+    }
+    s.yt_user_code = ""
+    s.yt_verify_url = ""
+    let msg = if !res.message.is_empty() { res.message.clone() } else if !res.error.is_empty() { res.error.clone() } else { "YouTube sign-in did not complete." }
+    s.yt_login_status = msg.clone()
+    s.flash_tone = "error"
+    s.flash_msg = msg.clone()
+    s.media_notice = msg
+    true
+}
+
+priv fn handle_yt_videos_reply(mut s: State, reply: web.FetchReply) -> bool {
+    s.yt_busy = false
+    let parsed: Option<YouTubeVideosReplyView> = try {
+        .Some(std.json.decode<YouTubeVideosReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else {
+        s.yt_status = "YouTube request failed (HTTP ${reply.status})."
+        s.media_notice = s.yt_status.clone()
+        return true
+    }
+    if reply.status != 200u32 || !res.ok {
+        s.yt_status = if !res.error.is_empty() { res.error.clone() } else { "YouTube request failed." }
+        s.media_notice = s.yt_status.clone()
+        return true
+    }
+    s.yt_videos = res.videos
+    let n = s.yt_videos.len()
+    s.yt_status = if n == 0u64 {
+        "No YouTube videos found."
+    } else if n == 1u64 {
+        "Showing 1 YouTube video."
+    } else {
+        "Showing ${n} YouTube videos."
+    }
+    s.media_notice = s.yt_status.clone()
+    true
+}
+
+priv fn handle_yt_pair_reply(mut s: State, reply: web.FetchReply) -> bool {
+    s.yt_pair_in_flight = false
+    let parsed: Option<MediaActionReplyView> = try {
+        .Some(std.json.decode<MediaActionReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else {
+        s.yt_pair_status = "TV code linking failed (HTTP ${reply.status})."
+        s.media_notice = s.yt_pair_status.clone()
+        return true
+    }
+    if reply.status != 200u32 || !res.ok {
+        s.yt_pair_status = if !res.error.is_empty() { res.error.clone() } else { "Could not link YouTube TV code." }
+        s.flash_tone = "error"
+        s.flash_msg = s.yt_pair_status.clone()
+        s.media_notice = s.yt_pair_status.clone()
+        return true
+    }
+    if res.media is .Some(m) {
+        s.snapshot.media = m
+        s.snapshot_rev += 1u64
+    }
+    s.yt_pair_code = ""
+    s.yt_pair_name = ""
+    let msg = if !res.message.is_empty() { res.message.clone() } else { "Linked YouTube TV." }
+    s.yt_pair_status = msg.clone()
+    s.flash_tone = "ok"
+    s.flash_msg = msg.clone()
+    s.media_notice = msg
+    true
+}
+
+priv fn handle_media_play_reply(mut s: State, reply: web.FetchReply) -> bool {
+    let from_yt = s.play_origin == 1u8
+    if from_yt {
+        s.yt_busy = false
+    } else {
+        s.watch_in_flight = false
+    }
+    let parsed: Option<MediaPlayReplyView> = try {
+        .Some(std.json.decode<MediaPlayReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else {
+        let msg = "TV request failed (HTTP ${reply.status})."
+        if from_yt { s.yt_status = msg.clone() } else { s.watch_status = msg.clone() }
+        s.flash_tone = "error"
+        s.flash_msg = msg.clone()
+        s.media_notice = msg
+        return true
+    }
+    if !res.playbacks.is_empty() {
+        s.snapshot.media_playback = res.playbacks
+        s.snapshot_rev += 1u64
+    }
+    if reply.status != 200u32 || !res.ok {
+        let err = if !res.error.is_empty() { res.error.clone() } else { "TV playback command failed." }
+        if from_yt { s.yt_status = err.clone() } else { s.watch_status = err.clone() }
+        s.flash_tone = "error"
+        s.flash_msg = err.clone()
+        s.media_notice = err
+        return true
+    }
+    let msg = if !res.message.is_empty() { res.message.clone() } else { "TV updated." }
+    if from_yt { s.yt_status = msg.clone() } else { s.watch_status = msg.clone() }
+    s.flash_tone = "ok"
+    s.flash_msg = msg.clone()
+    s.media_notice = msg
+    true
+}
+
+priv fn handle_media_ctrl_reply(mut s: State, reply: web.FetchReply) -> bool {
+    s.ctrl_busy = false
+    let parsed: Option<MediaPlayReplyView> = try {
+        .Some(std.json.decode<MediaPlayReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else {
+        let msg = "TV control failed (HTTP ${reply.status})."
+        s.flash_tone = "error"
+        s.flash_msg = msg.clone()
+        s.media_notice = msg
+        return true
+    }
+    if !res.playbacks.is_empty() {
+        s.snapshot.media_playback = res.playbacks
+        s.snapshot_rev += 1u64
+    }
+    if reply.status != 200u32 || !res.ok {
+        let err = if !res.error.is_empty() { res.error.clone() } else { "TV control command failed." }
+        s.flash_tone = "error"
+        s.flash_msg = err.clone()
+        s.media_notice = err
+        return true
+    }
+    let msg = if !res.message.is_empty() { res.message.clone() } else { "TV updated." }
+    s.flash_tone = "ok"
+    s.flash_msg = msg.clone()
+    s.media_notice = msg
+    true
+}
+
+priv fn handle_ui_action_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
+    s.ui_busy = false
+    let parsed: Option<ActionStateReplyView> = try {
+        .Some(std.json.decode<ActionStateReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else {
+        s.flash_tone = "error"
+        s.flash_msg = "Request failed (HTTP ${reply.status})."
+        return true
+    }
+    if res.state is .Some(snap) {
+        s.volume_drafts = []
+        s.timer_elapsed_s = 0i64
+        s.weather_draft = snap.household.weather_location.clone()
+        s.snapshot = move snap
+        s.snapshot_rev += 1u64
+        schedule_timer_ui(mut s, mut cmds)
+    }
+    if reply.status != 200u32 || !res.ok {
+        s.flash_tone = "error"
+        s.flash_msg = if !res.error.is_empty() { res.error } else { "Action failed." }
+        return true
+    }
+    s.flash_tone = "ok"
+    s.flash_msg = if !res.message.is_empty() { res.message } else { "Done." }
+    true
+}
+
+priv fn handle_cal_mutate_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cmds<Msg>) -> bool {
+    s.ui_busy = false
+    let parsed: Option<ActionStateReplyView> = try {
+        .Some(std.json.decode<ActionStateReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else {
+        s.flash_tone = "error"
+        s.flash_msg = "Calendar request failed (HTTP ${reply.status})."
+        return true
+    }
+    if reply.status != 200u32 || !res.ok {
+        s.flash_tone = "error"
+        s.flash_msg = if !res.error.is_empty() { res.error } else { "Calendar update failed." }
+        return true
+    }
+    s.flash_tone = "ok"
+    s.flash_msg = if !res.message.is_empty() { res.message } else { "Calendar updated." }
+    refresh_calendar(mut s, mut cmds)
+    true
+}
+
+priv fn handle_hist_more_reply(mut s: State, reply: web.FetchReply) -> bool {
+    if reply.status != 200u32 { return false }
+    let parsed: Option<HistoryView> = try {
+        .Some(std.json.decode<HistoryView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(page) = parsed else { return false }
+    for item in page.items {
+        s.history.items.push(item.clone())
+    }
+    s.history.has_more = page.has_more
+    s.history.next_cursor = page.next_cursor
+    s.history_rev += 1u64
+    true
+}
+
+priv fn handle_revoke_reply(mut s: State, reply: web.FetchReply) -> bool {
+    s.ui_busy = false
+    s.confirm_revoke = false
+    if reply.status == 200u32 {
+        s.revoked = true
+        s.flash_tone = "ok"
+        s.flash_msg = "Remote controls off."
+        return true
+    }
+    s.flash_tone = "error"
+    s.flash_msg = "Could not revoke link (HTTP ${reply.status})."
+    true
+}
+
 priv fn handle_hook_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg>) -> bool {
     if pe.event == "state" {
         let parsed: Option<SnapshotView> = try {
@@ -1201,12 +2464,16 @@ priv fn handle_hook_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg
             std.json.Bad { .. } => .None,
         }
         let .Some(snap) = parsed else { return false }
-        s.pref_quality = if snap.media.max_quality.is_empty() { "2160p" } else { snap.media.max_quality.clone() }
-        s.pref_cached_only = snap.media.prefer_cached_only
+        if !s.prefs_dirty {
+            s.pref_quality = if snap.media.max_quality.is_empty() { "2160p" } else { snap.media.max_quality.clone() }
+            s.pref_cached_only = snap.media.prefer_cached_only
+        }
+        s.volume_drafts = []
+        s.timer_elapsed_s = 0i64
         s.snapshot = move snap
         s.snapshot_rev += 1u64
-        if s.active_tab == "calendar" { refresh_calendar(mut s, mut cmds) }
-        if s.active_tab == "history" { refresh_history(mut s, mut cmds) }
+        s.metrics_rev += 1u64
+        schedule_timer_ui(mut s, mut cmds)
         return true
     }
     if pe.event == "ui_states" {
@@ -1272,6 +2539,23 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
             if req == REQ_CLOCK {
                 s.timeout_ms_pending = 0u64
                 request_wall_clock(mut s, mut cmds)
+                return false
+            }
+            if req == REQ_YT_POLL {
+                if !s.yt_user_code.is_empty() && !s.yt_login_in_flight {
+                    s.yt_login_in_flight = true
+                    let _ = start_fetch(mut s, mut cmds, .YtLoginPoll, "POST", "/remote/api/media/youtube/login/poll", "{}")
+                }
+                return false
+            }
+            if req == REQ_TIMER_UI {
+                s.timer_tick_pending = false
+                if !s.snapshot.timers.is_empty() && s.active_tab == "status" && !s.page_hidden {
+                    s.timer_elapsed_s += 1i64
+                    schedule_timer_ui(mut s, mut cmds)
+                    return true
+                }
+                return false
             }
             false
         }
@@ -1284,18 +2568,70 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
             }
             false
         }
+        .Visible(req, vis) => {
+            if req == REQ_VOCAT_VIS {
+                let was = s.vocat_visible
+                s.vocat_visible = vis.visible
+                if vis.visible && !was && !s.page_hidden && !s.dock_compact {
+                    let _ = redraw_vocat(mut s, mut cmds, true)
+                }
+            }
+            false
+        }
+        .Visibility(visible) => {
+            s.page_hidden = !visible
+            if visible {
+                if s.vocat_visible && !s.dock_compact {
+                    let _ = redraw_vocat(mut s, mut cmds, true)
+                }
+                schedule_timer_ui(mut s, mut cmds)
+            }
+            false
+        }
+        .PopState(url) => {
+            let next = parse_tab_from_url(url)
+            if s.active_tab == next { return false }
+            s.active_tab = next.clone()
+            cmds.set_title(tab_page_title(next))
+            if s.active_tab == "status" { schedule_timer_ui(mut s, mut cmds) }
+            if s.active_tab == "calendar" { refresh_calendar(mut s, mut cmds) }
+            if s.active_tab == "history" { refresh_history(mut s, mut cmds) }
+            true
+        }
+        .Storage(req, val) => {
+            if req == REQ_DOCK_STORE {
+                let compact = val.trim() == "1"
+                if compact != s.dock_compact {
+                    s.dock_compact = compact
+                    s.dock_rev += 1u64
+                    return true
+                }
+            }
+            false
+        }
         .Port(pe) => handle_hook_port(mut s, pe, mut cmds),
         .FetchOk(id, reply) => {
             if take_req(mut s.parse_req, id) { return handle_parse_reply(mut s, reply) }
             if take_req(mut s.import_req, id) { return handle_import_reply(mut s, reply, mut cmds) }
             if take_req(mut s.cal_req, id) { return handle_cal_reply(mut s, reply) }
             if take_req(mut s.hist_req, id) { return handle_hist_reply(mut s, reply) }
+            if take_req(mut s.hist_more_req, id) { return handle_hist_more_reply(mut s, reply) }
             if take_req(mut s.tap_req, id) { return handle_tap_reply(mut s, reply, mut cmds) }
             if take_req(mut s.voice_req, id) { return handle_voice_reply(mut s, reply, mut cmds) }
             if take_req(mut s.media_req, id) { return handle_media_action_reply(mut s, reply) }
             if take_req(mut s.discover_req, id) { return handle_discover_reply(mut s, reply) }
             if take_req(mut s.pair_start_req, id) { return handle_pair_start_reply(mut s, reply) }
             if take_req(mut s.pair_finish_req, id) { return handle_pair_finish_reply(mut s, reply) }
+            if take_req(mut s.search_req, id) { return handle_media_search_reply(mut s, reply) }
+            if take_req(mut s.play_req, id) { return handle_media_play_reply(mut s, reply) }
+            if take_req(mut s.ctrl_req, id) { return handle_media_ctrl_reply(mut s, reply) }
+            if take_req(mut s.yt_login_start_req, id) { return handle_yt_login_start_reply(mut s, reply, mut cmds) }
+            if take_req(mut s.yt_login_poll_req, id) { return handle_yt_login_poll_reply(mut s, reply, mut cmds) }
+            if take_req(mut s.yt_videos_req, id) { return handle_yt_videos_reply(mut s, reply) }
+            if take_req(mut s.yt_pair_req, id) { return handle_yt_pair_reply(mut s, reply) }
+            if take_req(mut s.ui_action_req, id) { return handle_ui_action_reply(mut s, reply, mut cmds) }
+            if take_req(mut s.cal_mut_req, id) { return handle_cal_mutate_reply(mut s, reply, mut cmds) }
+            if take_req(mut s.revoke_req, id) { return handle_revoke_reply(mut s, reply) }
             false
         }
         .FetchErr(id, why) => {
@@ -1310,6 +2646,7 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
             }
             let _ = take_req(mut s.cal_req, id)
             let _ = take_req(mut s.hist_req, id)
+            let _ = take_req(mut s.hist_more_req, id)
             let _ = take_req(mut s.tap_req, id)
             if take_req(mut s.voice_req, id) {
                 s.phase = "idle"
@@ -1320,6 +2657,7 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
             }
             if take_req(mut s.media_req, id) {
                 s.media_busy = false
+                s.media_action_kind = 0u8
                 s.flash_tone = "error"
                 s.flash_msg = "Network error: ${why}"
                 return true
@@ -1332,6 +2670,54 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
             if take_req(mut s.pair_start_req, id) || take_req(mut s.pair_finish_req, id) {
                 s.pair_in_flight = false
                 s.pair_status = "Pairing network error: ${why}"
+                return true
+            }
+            if take_req(mut s.search_req, id) {
+                s.watch_in_flight = false
+                s.watch_status = "Network error: ${why}"
+                s.flash_tone = "error"
+                s.flash_msg = s.watch_status.clone()
+                return true
+            }
+            if take_req(mut s.play_req, id) {
+                let msg = "Network error: ${why}"
+                if s.play_origin == 1u8 {
+                    s.yt_busy = false
+                    s.yt_status = msg.clone()
+                } else {
+                    s.watch_in_flight = false
+                    s.watch_status = msg.clone()
+                }
+                s.flash_tone = "error"
+                s.flash_msg = msg
+                return true
+            }
+            if take_req(mut s.ctrl_req, id) {
+                s.ctrl_busy = false
+                s.flash_tone = "error"
+                s.flash_msg = "TV control network error: ${why}"
+                s.media_notice = s.flash_msg.clone()
+                return true
+            }
+            if take_req(mut s.yt_login_start_req, id) || take_req(mut s.yt_login_poll_req, id) {
+                s.yt_login_in_flight = false
+                s.yt_login_status = "Network error: ${why}"
+                return true
+            }
+            if take_req(mut s.yt_videos_req, id) {
+                s.yt_busy = false
+                s.yt_status = "Network error: ${why}"
+                return true
+            }
+            if take_req(mut s.yt_pair_req, id) {
+                s.yt_pair_in_flight = false
+                s.yt_pair_status = "Network error: ${why}"
+                return true
+            }
+            if take_req(mut s.ui_action_req, id) || take_req(mut s.cal_mut_req, id) || take_req(mut s.revoke_req, id) {
+                s.ui_busy = false
+                s.flash_tone = "error"
+                s.flash_msg = "Network error: ${why}"
                 return true
             }
             false

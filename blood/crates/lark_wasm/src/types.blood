@@ -88,15 +88,26 @@ pub struct CastTargetView {
     pub enabled: bool = true
     pub airplay_requires_pin: bool = false
     pub airplay_paired: bool = false
+    pub youtube_paired: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct YouTubeAuthView {
+    pub signed_in: bool = false
+    pub account_name: str = ""
+    pub account_handle: str = ""
+    pub account_avatar: str = ""
+    pub token_hint: str = ""
 }
 
 @derive(Eq, Show, std.Json)
 pub struct MediaConfigView {
     pub sources: Vec<DebridSourceView> = []
     pub cast_targets: Vec<CastTargetView> = []
-    pub protocol_priority: Vec<str> = ["dlna", "airplay", "cast"]
+    pub protocol_priority: Vec<str> = ["dlna", "airplay", "cast", "youtube"]
     pub prefer_cached_only: bool = true
     pub max_quality: str = "2160p"
+    pub youtube: YouTubeAuthView = YouTubeAuthView {}
 }
 
 @derive(Eq, Show, std.Json)
@@ -114,12 +125,42 @@ pub struct DiscoveredDeviceView {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct MediaPlaybackView {
+    pub target_id: str = ""
+    pub target_name: str = ""
+    pub protocol: str = ""
+    pub title: str = ""
+    pub kind: str = ""
+    pub imdb_id: str = ""
+    pub season: u32 = 0u32
+    pub episode: u32 = 0u32
+    pub state: str = "idle"
+    pub position_secs: f64 = 0.0
+    pub duration_secs: f64 = 0.0
+    pub volume: i32 = -1i32
+    pub muted: bool = false
+    pub source_label: str = ""
+    pub quality_label: str = ""
+    pub updated_at_ms: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaSearchTitleView {
+    pub id: str = ""
+    pub kind: str = "movie"
+    pub name: str = ""
+    pub year: u16 = 0u16
+    pub poster: str = ""
+}
+
+@derive(Eq, Show, std.Json)
 pub struct SnapshotView {
     pub household: HouseholdView = HouseholdView {}
     pub stations: Vec<StationView> = []
     pub timers: Vec<TimerView> = []
     pub memories: Vec<MemoryView> = []
     pub media: MediaConfigView = MediaConfigView {}
+    pub media_playback: Vec<MediaPlaybackView> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -137,28 +178,10 @@ pub struct CalendarOccView {
 }
 
 @derive(Eq, Show, std.Json)
-pub struct CalendarEventView {
-    pub id: str = ""
-    pub title: str = ""
-    pub start_date: str = ""
-    pub start_time: str = ""
-    pub end_time: str = ""
-    pub r#recur: str = ""
-    pub recur_days: str = ""
-    pub until_date: str = ""
-    pub who: str = ""
-    pub location: str = ""
-    pub notes: str = ""
-    pub source: str = "manual"
-    pub updated_at: i64 = 0
-}
-
-@derive(Eq, Show, std.Json)
 pub struct CalendarView {
     pub today: str = ""
     pub tomorrow: str = ""
     pub upcoming: Vec<CalendarOccView> = []
-    pub events: Vec<CalendarEventView> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -224,7 +247,6 @@ pub struct MetricsView {
 
 @derive(Eq, Show, std.Json)
 pub struct AssetUrls {
-    pub wasm: str = ""
     pub hook: str = ""
     pub sse: str = ""
     pub worklet: str = ""
@@ -417,6 +439,7 @@ pub struct IdOnlyPayload {
 
 @derive(Eq, Show, std.Json)
 pub struct TargetSavePayload {
+    pub id: str = ""
     pub name: str = ""
     pub protocol: str = ""
     pub host: str = ""
@@ -449,4 +472,172 @@ pub struct AirPlayPairStartPayload {
 pub struct AirPlayPairFinishPayload {
     pub target_id: str = ""
     pub pin: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaSearchPayload {
+    pub query: str = ""
+    pub limit: i64 = 12i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaSearchReplyView {
+    pub ok: bool = false
+    pub error: str = ""
+    pub query: str = ""
+    pub parsed_title: str = ""
+    pub season: u32 = 0u32
+    pub episode: u32 = 0u32
+    pub titles: Vec<MediaSearchTitleView> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaPlayPayload {
+    pub query: str = ""
+    pub imdb_id: str = ""
+    pub kind: str = ""
+    pub title: str = ""
+    pub season: u32 = 0u32
+    pub episode: u32 = 0u32
+    pub target: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaControlPayload {
+    pub target: str = ""
+    pub action: str = ""
+    pub value: f64 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaPlayReplyView {
+    pub ok: bool = false
+    pub message: str = ""
+    pub error: str = ""
+    pub playback: Option<MediaPlaybackView> = .None
+    pub playbacks: Vec<MediaPlaybackView> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct YouTubeVideoView {
+    pub video_id: str = ""
+    pub title: str = ""
+    pub channel: str = ""
+    pub duration_text: str = ""
+    pub view_count_text: str = ""
+    pub published_text: str = ""
+    pub thumbnail_url: str = ""
+    pub is_live: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct YouTubeLoginStartReplyView {
+    pub ok: bool = false
+    pub error: str = ""
+    pub user_code: str = ""
+    pub verification_url: str = ""
+    pub interval_secs: u64 = 5u64
+    pub expires_in_secs: u64 = 1800u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct YouTubeLoginPollReplyView {
+    pub ok: bool = false
+    pub error: str = ""
+    pub status: str = "pending"
+    pub message: str = ""
+    pub interval_secs: u64 = 5u64
+    pub media: Option<MediaConfigView> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct YouTubeVideosReplyView {
+    pub ok: bool = false
+    pub error: str = ""
+    pub mode: str = "search"
+    pub query: str = ""
+    pub feed: str = ""
+    pub signed_in: bool = false
+    pub videos: Vec<YouTubeVideoView> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct YouTubeSearchPayload {
+    pub query: str = ""
+    pub limit: i64 = 10i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct YouTubeFeedPayload {
+    pub feed: str = "home"
+    pub limit: i64 = 10i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct YouTubePlayPayload {
+    pub video_id: str = ""
+    pub query: str = ""
+    pub title: str = ""
+    pub target: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct YouTubePairPayload {
+    pub code: str = ""
+    pub name: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ActionStateReplyView {
+    pub ok: bool = false
+    pub message: str = ""
+    pub error: str = ""
+    pub state: Option<SnapshotView> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IntercomPayload {
+    pub to: str = "all"
+    pub text: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VolumePayload {
+    pub terminal: str = ""
+    pub volume: i64 = 50i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RenameStationPayload {
+    pub station_id: str = ""
+    pub name: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TimerCreatePayload {
+    pub label: str = ""
+    pub in_seconds: f64 = 300.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CalAddPayload {
+    pub title: str = ""
+    pub start_date: str = ""
+    pub start_time: str = ""
+    pub r#recur: str = ""
+    pub who: str = ""
+    pub location: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NoteActionPayload {
+    pub op: str = "set"
+    pub scope: str = "shared"
+    pub key: str = ""
+    pub value: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WeatherUpdatePayload {
+    pub weather_location: str = ""
 }

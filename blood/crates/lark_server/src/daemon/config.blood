@@ -16,6 +16,9 @@ pub const DEFAULT_EDGE_HOST: str = "0.0.0.0"
 /// Default ESP32-S3 TCP v2 listen port.
 pub const DEFAULT_EDGE_PORT: u16 = lark_edge.DEFAULT_DEVICE_PORT
 
+/// Default dedicated LAN-only media proxy HTTP port (not exposed via opentunnel).
+pub const DEFAULT_MEDIA_PROXY_PORT: u16 = 8767u16
+
 /// Default Delta Chat chatmail relay.
 pub const DEFAULT_CHATMAIL_RELAY: str = lark_core.DEFAULT_CHATMAIL_RELAY
 
@@ -39,6 +42,7 @@ pub struct RuntimeConfig {
     pub port: u16 = DEFAULT_HTTP_PORT,
     pub edge_host: str = DEFAULT_EDGE_HOST,
     pub edge_port: u16 = DEFAULT_EDGE_PORT,
+    pub media_proxy_port: u16 = DEFAULT_MEDIA_PROXY_PORT,
     pub relay: str = DEFAULT_CHATMAIL_RELAY,
     pub opentunnel_bin: Option<str> = .None,
     pub model_primary: Option<str> = .None,
@@ -453,6 +457,7 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
         env_port("LARK_EDGE_PORT", DEFAULT_EDGE_PORT)
     }
     let edge_port = flags.edge_port ?? default_edge_port
+    let media_proxy_port = env_port("LARK_MEDIA_PROXY_PORT", DEFAULT_MEDIA_PROXY_PORT)
 
     let relay = env_non_empty("LARK_CHATMAIL_RELAY") ?? DEFAULT_CHATMAIL_RELAY
     let skip_speech = flags.skip_speech ?? (env_bool("LARK_SKIP_SPEECH") || env_bool("LARK_DISABLE_SPEECH"))
@@ -478,6 +483,7 @@ pub fn load_runtime_config_with_flags(flags: CliFlags) -> RuntimeConfig
         port,
         edge_host,
         edge_port,
+        media_proxy_port,
         relay,
         opentunnel_bin: resolve_opentunnel_bin(data_dir),
         model_primary: env_non_empty("LARK_MODEL_PRIMARY"),

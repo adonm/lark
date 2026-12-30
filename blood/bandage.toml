@@ -49,6 +49,16 @@ only_from = ["lark_core", "lark_daemon"]
 reason = "Delta Chat transport belongs in lark_core / lark_daemon"
 
 [[boundary]]
+to = "bloodstream"
+only_from = ["lark_core", "lark_http", "lark_daemon"]
+reason = "Media search, debrid resolution, and TV casting belong in lark_core / lark_http / lark_daemon"
+
+[[boundary]]
+to = "bs_proxy"
+only_from = ["lark_core", "lark_http", "lark_daemon"]
+reason = "LAN media proxy state and serving belong in lark_core / lark_http / lark_daemon"
+
+[[boundary]]
 to = "woff"
 only_from = ["lark_pixel"]
 reason = "WOFF2 font decoding belongs in lark_pixel"

@@ -35,7 +35,7 @@ priv fn is_form_urlencoded(raw: str) -> bool {
     std.text.ascii_lower_str(base.trim()) == "application/x-www-form-urlencoded"
 }
 
-/// Normalizes a `/remote` tab query/form parameter into one of the five canonical tabs.
+/// Normalizes a `/remote` tab query/form parameter into one of the six canonical tabs.
 pub fn normalize_remote_tab(tab_raw: str) -> str {
     let t = tab_raw.trim()
     if t == "calendar" {

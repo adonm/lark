@@ -452,6 +452,15 @@ pub fn run_host_deploy(
         let _ = run_cmd_checked("install", ["-m", "644", built_vocat_wasm, "${dst_wasm}.new"], "", false, false)?
         let _ = run_cmd_checked("mv", ["-f", "${dst_wasm}.new", dst_wasm], "", false, false)?
     }
+    // Install agents/lark.md into ${data_dir}/agents/lark.md so production larkd works standalone.
+    let agent_src = std.path.join(repo_dir, "agents/lark.md")
+    if (try std.sys.Fs.exists(agent_src)).ok() ?? false {
+        let agents_dir = std.path.join(data_dir, "agents")
+        let _ = run_cmd_checked("mkdir", ["-p", agents_dir.clone()], "", false, false)?
+        let dst_agent = std.path.join(agents_dir, "lark.md")
+        let _ = run_cmd_checked("install", ["-m", "644", agent_src, "${dst_agent}.new"], "", false, false)?
+        let _ = run_cmd_checked("mv", ["-f", "${dst_agent}.new", dst_agent], "", false, false)?
+    }
     // Stage built ESP-VoCat firmware for background auto-OTA upgrades when present.
     let built_fw_bin = std.path.join(repo_dir, "firmware/build/lark.bin")
     if (try std.sys.Fs.exists(built_fw_bin)).ok() ?? false {

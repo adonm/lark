@@ -707,7 +707,7 @@ test "media config CRUD, priority reordering, and secret redaction" {
         let init = db.get_media_config()?
         assert init.sources.is_empty()
         assert init.cast_targets.is_empty()
-        assert init.protocol_priority == ["dlna", "airplay", "cast"]
+        assert init.protocol_priority == ["dlna", "airplay", "cast", "youtube"]
         assert init.prefer_cached_only
         assert init.max_quality == "2160p"
 
@@ -797,7 +797,7 @@ test "media config CRUD, priority reordering, and secret redaction" {
 
         // Protocol priority & preferences
         let pp = db.move_protocol_priority("airplay", -1i32)?
-        assert pp.protocol_priority == ["airplay", "dlna", "cast"]
+        assert pp.protocol_priority == ["airplay", "dlna", "cast", "youtube"]
         let prefs = db.patch_media_prefs(.Some(false), .Some("1080p"))?
         assert !prefs.prefer_cached_only && prefs.max_quality == "1080p"
 

@@ -487,11 +487,9 @@ test "prompt: [state: ...] includes weather, station, timers, notes keys with +N
             .Some(0i32),
             .Some("UTC"),
         )
+        assert empty_prompt.contains("Station: Kitchen (kitchen) | Owner: Leo | Location: Perth")
         assert empty_prompt.contains("now: Sat 2026-11-28 11:35 AM (UTC)")
         assert empty_prompt.contains("weather: ☀️ 24° CLEAR (Perth)")
-        assert empty_prompt.contains("station: Kitchen (kitchen)")
-        assert empty_prompt.contains("voice: kelly")
-        assert empty_prompt.contains("user: Leo")
         assert !empty_prompt.contains("notes:")
 
         for i in 1u64..=14u64 {
@@ -1546,7 +1544,8 @@ test "fast-path parses calendar & routine voice commands and touch checklist tog
         assert match_fast_path("So what's on tomorrow?") == .Some(FastPathCommand.Calendar { days_offset: 1i64 })
         assert match_fast_path("Run bedtime") == .Some(FastPathCommand.RunRoutine { name: "bedtime" })
         assert match_fast_path("Start morning routine") == .Some(FastPathCommand.RunRoutine { name: "morning" })
-        assert match_fast_path("Start a timer for 5 minutes") is .None
+        assert match_fast_path("Start a timer for 5 minutes") == .Some(FastPathCommand.TimerSet { seconds: 300i64, label: "" })
+        assert match_fast_path("Start a song about space") is .None
 
         // Interactive checklist-toggle updates memory row and re-renders Checklist
         let db = lark_db.LarkDb.open_memory()?
@@ -1694,7 +1693,8 @@ test "core: follow-up guards drop tiny fragments and stop-speaking phrases, cap 
             .None,
             now_ms,
         )
-        assert manual.starts_with("Speaker: in person (Barry)\n")
+        assert manual.contains("Station: Lounge (lounge) | Owner: Barry")
+        assert manual.contains("\nSpeaker: in person (Barry)\n")
         assert !manual.contains("[hands-free follow-up]")
 
         let fu = format_turn_prompt(
@@ -1704,7 +1704,8 @@ test "core: follow-up guards drop tiny fragments and stop-speaking phrases, cap 
             .None,
             now_ms,
         )
-        assert fu.starts_with("Speaker: in person (Barry) [hands-free follow-up]\n")
+        assert fu.contains("Station: Lounge (lounge) | Owner: Barry")
+        assert fu.contains("\nSpeaker: in person (Barry) [hands-free follow-up]\n")
     }
 }
 
@@ -1841,10 +1842,10 @@ test "media: multi-debrid live verification (Premiumize, TorBox, Real-Debrid, Al
         assert r_pm.ok && r_pm.status == "ok" && r_pm.detail.contains("18%")
 
         let r_tb = test_debrid_source(lark_db.DebridSourceRecord { provider: "torbox", api_key: "k2" })
-        assert r_tb.ok && r_tb.status == "ok" && r_tb.detail.contains("Pro")
+        assert r_tb.ok && r_tb.status == "ok" && r_tb.detail.contains("pro")
 
         let r_rd = test_debrid_source(lark_db.DebridSourceRecord { provider: "realdebrid", api_key: "k3" })
-        assert r_rd.ok && r_rd.status == "ok" && r_rd.detail.contains("20d")
+        assert r_rd.ok && r_rd.status == "ok" && r_rd.detail.contains("alice")
 
         let r_ad = test_debrid_source(lark_db.DebridSourceRecord { provider: "alldebrid", api_key: "k4" })
         assert r_ad.ok && r_ad.status == "ok" && r_ad.detail.contains("bob")
@@ -1857,14 +1858,13 @@ test "media: multi-debrid live verification (Premiumize, TorBox, Real-Debrid, Al
     }
 }
 
-test "media: SSDP/XML parser and Router media CRUD + SSE version bump + secret redaction" {
+test "media: bloodstream discovery parser and Router media CRUD + SSE version bump + secret redaction" {
     let ssdp_raw = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.8.113:52323/MediaRenderer.xml\r\nUSN: uuid:bravia-1\r\nSERVER: Sony/1.0\r\n\r\n"
-    let hit = parse_ssdp_packet(std.bytes.of_str(ssdp_raw).view_of())
+    let hit = bs_discovery.parse_ssdp_response(ssdp_raw, "192.168.8.113")
     assert hit is .Some(h) && h.location == "http://192.168.8.113:52323/MediaRenderer.xml"
-    assert extract_xml_tag("<device><friendlyName>Living Room &amp; TV</friendlyName></device>", "friendlyName") == "Living Room & TV"
-    assert parse_airplay_features("0x7F8AD0,0x18BCF46") == (0x7F8AD0u64 | (0x18BCF46u64 << 32u64))
+    assert bs_core.parse_airplay_features_str("0x7F8AD0,0x18BCF46") == .Some(0x7F8AD0u64 | (0x18BCF46u64 << 32u64))
 
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live } {
         let db = lark_db.LarkDb.open("/mem/router_media.db")?
         let router = Router.new(RouterConfig {}, move db)
         defer Router.release(move router)
@@ -1906,5 +1906,390 @@ test "media: SSDP/XML parser and Router media CRUD + SSE version bump + secret r
         assert !snap_json.contains("super_secret_pm_1234")
         assert !snap_json.contains("tb_secret_9999")
         assert !snap_json.contains("abcd")
+    }
+}
+test "media: fastpath parses TV transport commands without colliding with plain stop" {
+    assert match_fast_path("pause the tv") == .Some(FastPathCommand.MediaControl { action: "pause", target: "", value: 0.0 })
+    assert match_fast_path("resume the movie") == .Some(FastPathCommand.MediaControl { action: "resume", target: "", value: 0.0 })
+    assert match_fast_path("stop casting") == .Some(FastPathCommand.MediaControl { action: "stop", target: "", value: 0.0 })
+    assert match_fast_path("mute the living room tv") == .Some(FastPathCommand.MediaControl { action: "mute", target: "living room", value: 0.0 })
+    assert match_fast_path("skip ahead 30 seconds") == .Some(FastPathCommand.MediaControl { action: "seek_delta", target: "", value: 30.0 })
+    assert match_fast_path("rewind 2 minutes") == .Some(FastPathCommand.MediaControl { action: "seek_delta", target: "", value: -120.0 })
+    assert match_fast_path("stop") == .Some(FastPathCommand.Stop)
+}
+
+test "media: Router.media_search, media_play, and media_control end-to-end with stubbed debrid and DLNA" {
+    let hash = "0123456789abcdef0123456789abcdef01234567"
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Prefix { prefix: "/catalog/movie/" },
+            200u16,
+            r#"{"metas":[]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Prefix { prefix: "/catalog/series/" },
+            200u16,
+            r#"{"metas":[{"id":"tt0903747","type":"series","name":"Breaking Bad","releaseInfo":"2008-2013"}]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/meta/series/tt0903747.json" },
+            200u16,
+            r#"{"meta":{"id":"tt0903747","type":"series","name":"Breaking Bad","releaseInfo":"2008-2013","videos":[{"season":5,"episode":3,"title":"Hazard Pay"}]}}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/q.php" },
+            200u16,
+            "[{\"name\":\"Breaking.Bad.S05.1080p.BluRay.x264\",\"info_hash\":\"${hash}\",\"seeders\":\"120\",\"leechers\":\"10\",\"size\":\"18000000000\"}]",
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/api/cache/check" },
+            200u16,
+            r#"{"status":"success","response":[true],"transcoded":[true],"filename":["Breaking.Bad.S05"],"filesize":[18000000000]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/api/transfer/directdl" },
+            200u16,
+            r#"{"status":"success","filename":"Breaking.Bad.S05","filesize":18000000000,"content":[{"path":"Season 05/Breaking.Bad.S05E03.1080p.mkv","size":2200000000,"link":"https://cdn.pm.test/s05e03.mkv","stream_link":"https://cdn.pm.test/s05e03.mp4"},{"path":"Season 05/Breaking.Bad.S05E03.en.srt","size":48000,"link":"https://cdn.pm.test/s05e03.en.srt","stream_link":""}]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Exact { path: "/MediaRenderer.xml" },
+            200u16,
+            r#"<?xml version="1.0"?><root><device><friendlyName>Living Room TV</friendlyName><manufacturer>Sony</manufacturer><modelName>KD-75X80J</modelName><UDN>uuid:bravia-1</UDN><serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/upnp/control/AVTransport</controlURL></service><service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>/upnp/control/RenderingControl</controlURL></service><service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType><controlURL>/upnp/control/ConnectionManager</controlURL></service></serviceList></device></root>"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/upnp/control/ConnectionManager" },
+            200u16,
+            r#"<s:Envelope><s:Body><u:GetProtocolInfoResponse><Sink>http-get:*:video/x-matroska:*,http-get:*:video/mp4:*</Sink></u:GetProtocolInfoResponse></s:Body></s:Envelope>"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/upnp/control/AVTransport" },
+            200u16,
+            r#"<s:Envelope><s:Body><u:GetTransportInfoResponse><CurrentTransportState>PLAYING</CurrentTransportState></u:GetTransportInfoResponse><u:GetPositionInfoResponse><TrackDuration>00:47:12</TrackDuration><RelTime>00:00:15</RelTime></u:GetPositionInfoResponse></s:Body></s:Envelope>"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/upnp/control/RenderingControl" },
+            200u16,
+            r#"<s:Envelope><s:Body><u:GetVolumeResponse><CurrentVolume>42</CurrentVolume></u:GetVolumeResponse><u:GetMuteResponse><CurrentMute>0</CurrentMute></u:GetMuteResponse></s:Body></s:Envelope>"#,
+        )
+
+        let db = lark_db.LarkDb.open("/mem/router_media_cast.db")?
+        let router = Router.new(RouterConfig {}, move db)
+        defer Router.release(move router)
+
+        let (_, _) = router.upsert_debrid_source(lark_db.DebridSourceInput {
+            provider: "premiumize",
+            label: "Family PM",
+            api_key: "pm_live_key",
+        })?
+        let (_, tv_id) = router.upsert_cast_target(lark_db.CastTargetInput {
+            name: "Living Room TV",
+            protocol: "dlna",
+            host: "192.168.8.113",
+            port: 52323u16,
+            location_url: "http://192.168.8.113:52323/MediaRenderer.xml",
+            station_id: "kitchen",
+        })?
+
+        // 1. Search catalog parses episode marker cleanly
+        let sr = router.media_search("Breaking Bad s5ep3", 8u64)?
+        assert sr.parsed_title == "Breaking Bad"
+        assert sr.season == 5u32 && sr.episode == 3u32
+        assert sr.titles.len() == 1u64
+        assert sr.titles[0u64].id == "tt0903747"
+
+        // 2. Play resolves cached stream, casts to station's bound TV, and updates RemoteSnapshot
+        let pb = router.media_play(MediaPlayRequest {
+            query: "Breaking Bad s5ep3",
+            station_id: "kitchen",
+        })?
+        assert pb.target_id == tv_id
+        assert pb.target_name == "Living Room TV"
+        assert pb.title == "Breaking Bad S05E03"
+        assert pb.state == "playing"
+        assert pb.volume == -1i32
+        let status_pb = router.media_control(tv_id, "", "status", 0.0)?
+        assert status_pb.volume == 42i32
+
+        let snap_json = router.snapshot().to_json()
+        assert snap_json.contains("\"media_playback\":")
+        assert snap_json.contains("Breaking Bad S05E03")
+
+        // 3. Control actions: pause -> volume -> mute -> stop
+        let paused = router.media_control("", "kitchen", "pause", 0.0)?
+        assert paused.state == "paused"
+        let vol = router.media_control(tv_id, "", "volume", 55.0)?
+        assert vol.target_id == tv_id
+        let stopped = router.media_control(tv_id, "", "stop", 0.0)?
+        assert stopped.state == "stopped"
+    }
+}
+test "media: YouTube OAuth device login, token persistence redaction, personal feed, and Lounge pairing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/o/oauth2/device/code" },
+            200u16,
+            r#"{"device_code":"dev-yt-secret","user_code":"WXYZ-1234-5678","verification_url":"https://www.google.com/device","interval":5,"expires_in":1800}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/o/oauth2/token" },
+            200u16,
+            r#"{"access_token":"yt_access_secret_1111","refresh_token":"yt_refresh_secret_2222","expires_in":3600}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/youtubei/v1/account/accounts_list" },
+            200u16,
+            r#"{"actions":[{"accountItem":{"accountName":{"simpleText":"Alex"},"channelHandle":{"simpleText":"@alex"}}}]}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/youtubei/v1/browse" },
+            200u16,
+            r#"{"contents":{"tvBrowseRenderer":{"content":{"tvSurfaceContentRenderer":{"content":{"sectionListRenderer":{"contents":[{"shelfRenderer":{"content":{"horizontalListRenderer":{"items":[{"tileRenderer":{"contentType":"TILE_CONTENT_TYPE_VIDEO","contentId":"aqz-KE-bpKQ","metadata":{"tileMetadataRenderer":{"title":{"simpleText":"Home Feed Clip"},"lines":[{"lineRenderer":{"items":[{"lineItemRenderer":{"text":{"simpleText":"Blender"}}}]}}]}}}}]}}}}]}}}}}}}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Post,
+            .Exact { path: "/api/lounge/pairing/get_screen" },
+            200u16,
+            r#"{"screen":{"name":"Apple TV YouTube","screenId":"scr-atv-1","loungeToken":"ltok_secret_3333"}}"#,
+        )
+
+        let db = lark_db.LarkDb.open("/mem/router_yt.db")?
+        let router = Router.new(RouterConfig {}, move db)
+        defer Router.release(move router)
+
+        let started = router.youtube_login_start()?
+        assert started.user_code == "WXYZ-1234-5678"
+
+        let polled = router.youtube_login_poll()?
+        assert polled.status == "authorized"
+
+        let pub_cfg = router.get_media_config_public()
+        assert pub_cfg.youtube.signed_in
+        assert pub_cfg.youtube.account_name == "Alex"
+        assert pub_cfg.youtube.account_handle == "@alex"
+        let pub_json = std.json.encode(pub_cfg)
+        assert !pub_json.contains("yt_access_secret_1111")
+        assert !pub_json.contains("yt_refresh_secret_2222")
+        assert pub_json.contains("••••2222")
+
+        let feed = router.youtube_feed("home", 10u64)?
+        assert feed.signed_in
+        assert feed.videos.len() == 1u64
+        assert feed.videos[0u64].video_id == "aqz-KE-bpKQ"
+
+        let (paired_cfg, tid, lbl) = router.youtube_pair_tv("123 456 789 012", "Living Room YT", "")?
+        assert !tid.is_empty() && lbl == "Living Room YT"
+        let paired_json = std.json.encode(paired_cfg)
+        assert !paired_json.contains("ltok_secret_3333")
+        assert paired_json.contains("\"youtube_paired\":true")
+
+        let after_out = router.youtube_logout()?
+        assert !after_out.youtube.signed_in
+    }
+}
+
+test "deltachat: sanitize_dc_reply strips [confirm], [done], and suppresses [silent]" {
+    assert sanitize_dc_reply("[confirm]") == .Some("Done.")
+    assert sanitize_dc_reply("  [CONFIRM]  ") == .Some("Done.")
+    assert sanitize_dc_reply("[confirm] Pasta timer set for 8m.") == .Some("Pasta timer set for 8m.")
+    assert sanitize_dc_reply("It's 22 degrees and clear. [done]") == .Some("It's 22 degrees and clear.")
+    assert sanitize_dc_reply("[silent]") is .None
+    assert sanitize_dc_reply("  [SILENT] ") is .None
+    assert sanitize_dc_reply("   ") is .None
+}
+
+test "prompt: format_turn_prompt includes Station header, [private], timer IDs, and active TV playback" {
+    provide { std.sys.Host } {
+        let db = lark_db.LarkDb.open_memory()?
+        defer lark_db.LarkDb.close(move db)
+        let station = db.upsert_station(lark_db.StationUpsert {
+            id: "lounge",
+            name: "Living Room",
+            owner_name: "Sam",
+        })?
+        let now_ms = parse_timer_at("2026-11-28T11:35:00Z", .Some(0i32), .Some("UTC"))?
+        let _ = db.insert_timer(lark_db.TimerRow {
+            id: "t3",
+            station_id: "lounge",
+            label: "pasta",
+            say: "",
+            notes: [],
+            r#recur: "",
+            wake_agent: false,
+            created_at: "2026-11-28T11:30:00Z",
+            chime: "celebrate",
+            fire_at: "2026-11-28T11:39:00Z",
+        })?
+        let pb = ActiveMediaPlayback {
+            target_id: "tv-1",
+            target_name: "Living Room",
+            protocol: "dlna",
+            title: "Dune",
+            state: "playing",
+        }
+        let prompt = format_turn_prompt(
+            mut db,
+            TurnPromptInput {
+                text: "What's playing?",
+                station: .Some(station),
+                is_private: true,
+                active_playback: [pb],
+            },
+            .None,
+            .None,
+            now_ms,
+            .Some(0i32),
+            .Some("UTC"),
+        )
+        assert prompt.contains("Station: Living Room (lounge) | Owner: Sam")
+        assert prompt.contains("Speaker: in person (Sam) [private]")
+        assert prompt.contains("#t3 \"pasta\" 4m")
+        assert prompt.contains("TV: Living Room playing \"Dune\"")
+    }
+}
+
+test "fastpath: wake-word intercom, spoken numbers, polite TV controls, bare pause/mute, timers, ambient, and brightness" {
+    // Intercom with wake word stripped cleanly while preserving message casing/punct.
+    assert match_fast_path("Hey Lark, tell everyone dinner is ready") == .Some(FastPathCommand.Intercom { target: "all", message: "dinner is ready" })
+    assert match_fast_path("Hey Lark, tell Kitchen that Bob is here!") == .Some(FastPathCommand.Intercom { target: "kitchen", message: "Bob is here!" })
+
+    // Spoken numbers in volume, brightness, and seek delta.
+    assert match_fast_path("set volume to fifty percent please") == .Some(FastPathCommand.VolumeSet { level: 50i64 })
+    assert match_fast_path("volume twenty five thanks") == .Some(FastPathCommand.VolumeSet { level: 25i64 })
+    assert match_fast_path("set brightness to 50") == .Some(FastPathCommand.BrightnessSet { level: 50i64 })
+    assert match_fast_path("brightness 80 percent please") == .Some(FastPathCommand.BrightnessSet { level: 80i64 })
+    assert match_fast_path("set screen brightness to forty") == .Some(FastPathCommand.BrightnessSet { level: 40i64 })
+
+    // TV controls with polite suffixes, bare controls, YouTube, volume, and spoken seek deltas.
+    assert match_fast_path("pause the tv please") == .Some(FastPathCommand.MediaControl { action: "pause", target: "", value: 0.0 })
+    assert match_fast_path("pause it thanks") == .Some(FastPathCommand.MediaControl { action: "pause", target: "", value: 0.0 })
+    assert match_fast_path("resume it please") == .Some(FastPathCommand.MediaControl { action: "resume", target: "", value: 0.0 })
+    assert match_fast_path("pause youtube") == .Some(FastPathCommand.MediaControl { action: "pause", target: "", value: 0.0 })
+    assert match_fast_path("stop youtube please") == .Some(FastPathCommand.MediaControl { action: "stop", target: "", value: 0.0 })
+    assert match_fast_path("pause") == .Some(FastPathCommand.MediaControl { action: "pause", target: "", value: 0.0, require_active: true })
+    assert match_fast_path("resume") == .Some(FastPathCommand.MediaControl { action: "resume", target: "", value: 0.0, require_active: true })
+    assert match_fast_path("unpause please") == .Some(FastPathCommand.MediaControl { action: "resume", target: "", value: 0.0, require_active: true })
+    assert match_fast_path("mute") == .Some(FastPathCommand.MediaControl { action: "mute", target: "", value: 0.0, require_active: true })
+    assert match_fast_path("unmute thanks") == .Some(FastPathCommand.MediaControl { action: "unmute", target: "", value: 0.0, require_active: true })
+    assert match_fast_path("turn up the tv please") == .Some(FastPathCommand.MediaControl { action: "volume_delta", target: "", value: 10.0 })
+    assert match_fast_path("turn down the tv") == .Some(FastPathCommand.MediaControl { action: "volume_delta", target: "", value: -10.0 })
+    assert match_fast_path("tv louder") == .Some(FastPathCommand.MediaControl { action: "volume_delta", target: "", value: 10.0 })
+    assert match_fast_path("tv quieter please") == .Some(FastPathCommand.MediaControl { action: "volume_delta", target: "", value: -10.0 })
+    assert match_fast_path("set tv volume to 40") == .Some(FastPathCommand.MediaControl { action: "volume", target: "", value: 40.0 })
+    assert match_fast_path("set the tv volume to thirty five percent") == .Some(FastPathCommand.MediaControl { action: "volume", target: "", value: 35.0 })
+    assert match_fast_path("skip 30 seconds please") == .Some(FastPathCommand.MediaControl { action: "seek_delta", target: "", value: 30.0 })
+    assert match_fast_path("skip thirty seconds") == .Some(FastPathCommand.MediaControl { action: "seek_delta", target: "", value: 30.0 })
+    assert match_fast_path("rewind two minutes") == .Some(FastPathCommand.MediaControl { action: "seek_delta", target: "", value: -120.0 })
+    assert match_fast_path("skip half a minute") == .Some(FastPathCommand.MediaControl { action: "seek_delta", target: "", value: 30.0 })
+    assert match_fast_path("skip intro") is .None
+
+    // Timer set & cancel fastpath.
+    assert match_fast_path("set a 5 minute timer") == .Some(FastPathCommand.TimerSet { seconds: 300i64, label: "" })
+    assert match_fast_path("set a five minute timer please") == .Some(FastPathCommand.TimerSet { seconds: 300i64, label: "" })
+    assert match_fast_path("10 minute pasta timer") == .Some(FastPathCommand.TimerSet { seconds: 600i64, label: "pasta" })
+    assert match_fast_path("timer for 3 minutes") == .Some(FastPathCommand.TimerSet { seconds: 180i64, label: "" })
+    assert match_fast_path("set a timer for half an hour") == .Some(FastPathCommand.TimerSet { seconds: 1800i64, label: "" })
+    assert match_fast_path("set a quarter hour timer") == .Some(FastPathCommand.TimerSet { seconds: 900i64, label: "" })
+    assert match_fast_path("cancel timer") == .Some(FastPathCommand.TimerCancel { label: "", all: false })
+    assert match_fast_path("cancel the pasta timer please") == .Some(FastPathCommand.TimerCancel { label: "pasta", all: false })
+    assert match_fast_path("cancel all timers") == .Some(FastPathCommand.TimerCancel { label: "", all: true })
+    assert match_fast_path("set an alarm for 7 am") is .None
+
+    // Ambient soundscapes (without false positives on song/movie names).
+    assert match_fast_path("play rain") == .Some(FastPathCommand.Ambient { kind: "rain" })
+    assert match_fast_path("play brown noise please") == .Some(FastPathCommand.Ambient { kind: "brown" })
+    assert match_fast_path("play ocean") == .Some(FastPathCommand.Ambient { kind: "ocean" })
+    assert match_fast_path("play campfire") == .Some(FastPathCommand.Ambient { kind: "campfire" })
+    assert match_fast_path("play pink noise") == .Some(FastPathCommand.Ambient { kind: "pink" })
+    assert match_fast_path("play lullaby") == .Some(FastPathCommand.Ambient { kind: "lullaby" })
+    assert match_fast_path("play rain on me by lady gaga") is .None
+}
+
+test "preemptive: strict read-only intent gate blocks non-questions and mutations, allows read-only lookups" {
+    assert is_safe_preemptive_candidate("What is the capital of Australia?")
+    assert is_safe_preemptive_candidate("Who wrote The Hitchhiker's Guide?")
+    assert is_safe_preemptive_candidate("Why is the sky blue during sunset?")
+    assert is_safe_preemptive_candidate("How many grams in a cup of flour?")
+    assert is_safe_preemptive_candidate("Tell me about Mars and its moons")
+    assert is_safe_preemptive_candidate("Can you explain photosynthesis simply?")
+    assert is_safe_preemptive_candidate("Convert 200 fahrenheit to celsius")
+    assert is_safe_preemptive_candidate("Calculate 17 times 24")
+
+    // Must block non-question statements, side-talk, and mutating/action verbs even inside questions.
+    assert !is_safe_preemptive_candidate("Barry, you need to hit the switch.")
+    assert !is_safe_preemptive_candidate("Put milk on the shopping list")
+    assert !is_safe_preemptive_candidate("Can you play Dune on the TV?")
+    assert !is_safe_preemptive_candidate("How do I set a timer for pasta?")
+    assert !is_safe_preemptive_candidate("What should I tell Kitchen right now?")
+    assert !is_safe_preemptive_candidate("Is the volume turned up enough?")
+    assert !is_safe_preemptive_candidate("Please cancel the dinner reminder")
+}
+
+test "preemptive: hit honors [confirm] and [silent] identically to normal commits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig.default()), onnx.NoGpuAccel } {
+        let tmp = std.test.TempDir.with_prefix("lark-pre-parity")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let db = lark_db.LarkDb.open(std.path.join(tmp.path(), "lark.db"))?
+        let router = Router.new(RouterConfig { data_dir: tmp.path().clone() }, move db)
+        defer Router.release(move router)
+
+        let info = lark_edge.TerminalInfo { id: "vocat-p2", board: "vocat", firmware: "0.36.0", width: 360u16, height: 360u16, round: true }
+        let now_ms = 1_795_777_200_000i64
+        router.on_terminal_connected(info, .Some(now_ms))
+
+        // 1. Preemptive [confirm] returns cleaned confirmation summary without raw marker.
+        store_preemptive_entry(router, "vocat-p2", PreemptiveResult {
+            norm_transcript: normalize_phrase_for_match("What is two plus two?"),
+            created_ms: now_ms,
+            reply: "[confirm] Checked.",
+            llm_ms: 80u64,
+        })
+        let r_conf = provide { RouterToolHost(router.tool_host_box()) } {
+            router.on_commit("vocat-p2", "What is two plus two?", .Some(now_ms + 500i64))
+        }
+        assert r_conf == .Some("Checked.")
+
+        // 2. Preemptive [silent] returns .None cleanly.
+        store_preemptive_entry(router, "vocat-p2", PreemptiveResult {
+            norm_transcript: normalize_phrase_for_match("What was that noise outside?"),
+            created_ms: now_ms + 1000i64,
+            reply: "[silent]",
+            llm_ms: 60u64,
+        })
+        let r_sil = provide { RouterToolHost(router.tool_host_box()) } {
+            router.on_commit("vocat-p2", "What was that noise outside?", .Some(now_ms + 1500i64))
+        }
+        assert r_sil.is_none()
+    }
+}
+
+test "media: media_discover_cached serves 15-second cached LAN discovery results without rescanning" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, http.Client.Stub(.empty()) } {
+        let db = lark_db.LarkDb.open("/mem/router_disc_cache.db")?
+        let router = Router.new(RouterConfig {}, move db)
+        defer Router.release(move router)
+
+        let t0 = 1_795_777_200_000i64
+        let sample = r#"[{"name":"Living Room TV","protocol":"dlna","host":"192.168.1.50","port":8080}]"#
+        Shared.with_mutex(router.state) { mut st =>
+            if (try st.db.set_meta(META_MEDIA_DISCOVER_MS, "${t0}")) is .Err(_) { () }
+            if (try st.db.set_meta(META_MEDIA_DISCOVER_JSON, sample.clone())) is .Err(_) { () }
+        }
+        // Within 15s TTL, returns cached JSON instantly without touching LAN sockets.
+        let hit = router.media_discover_cached(1800u64, false, .Some(t0 + 5_000i64))
+        assert hit == sample
     }
 }

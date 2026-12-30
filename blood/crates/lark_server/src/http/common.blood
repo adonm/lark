@@ -22,6 +22,9 @@ pub const FORM_BODY_LIMIT: u64 = 65_536u64
 /// Maximum raw 16 kHz mono s16le PCM voice upload size for Phase 3 virtual VoCat turns (2 MiB ~= 65 s).
 pub const VOICE_BODY_LIMIT: u64 = 2_097_152u64
 
+/// Maximum JSON request body size for base64-encoded virtual VoCat voice turns (~3 MiB covers 2 MiB PCM + envelope).
+pub const VOICE_JSON_BODY_LIMIT: u64 = 3_145_728u64
+
 /// Maximum UTF-8 encoded JSON byte size for a single memory entry (16 KiB).
 pub const MEMORY_MAX_BYTES: u64 = 16_384u64
 
@@ -319,6 +322,15 @@ pub fn is_json_content_type(raw: str) -> bool {
 /// Parses a JSON object request body with strict `Content-Type` validation (`415`),
 /// 1 MiB size cap (`413`), and object-root enforcement (`400`).
 pub fn parse_json_object(req: HttpRequest, require_ct_always: bool = false) -> std.json.Value fails { HttpError } {
+    parse_json_object_with_limit(req, require_ct_always, JSON_BODY_LIMIT)?
+}
+
+/// Parses a JSON object body enforcing a caller-selected byte cap (e.g. `VOICE_JSON_BODY_LIMIT`).
+pub fn parse_json_object_with_limit(
+    req: HttpRequest,
+    require_ct_always: bool,
+    max_bytes: u64,
+) -> std.json.Value fails { HttpError } {
     let ct_opt = req.header("content-type")
     match ct_opt {
         .Some(ct) => {
@@ -332,7 +344,7 @@ pub fn parse_json_object(req: HttpRequest, require_ct_always: bool = false) -> s
             }
         }
     }
-    if req.body.len() > JSON_BODY_LIMIT {
+    if req.body.len() > max_bytes {
         fail http_error(413u16, "Request body is too large")
     }
     if req.body.is_empty() {

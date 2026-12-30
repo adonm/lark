@@ -91,12 +91,15 @@ priv fn home_ui_state_for(
     let vol_i64 = (try db.get_terminal_volume(input.terminal_id)).ok()
         ?? lark_db.default_terminal_volume_for(input.terminal_id)
     let vol_clamped = if vol_i64 < 0i64 { 0u8 } else if vol_i64 > 100i64 { 100u8 } else { vol_i64.to_u8() }
+    // Quantize virtual-dial wall clock to whole minutes so SSE ui_state payloads remain
+    // byte-identical across unrelated router notifications within the same minute.
+    let minute_unix_ms = (env.now_ms / 60_000i64) * 60_000i64
     lark_ui.UiState {
         screen: "home",
         rev: 1u16,
         status: input.status.clone(),
         station_name: input.station_name.clone(),
-        unix_ms: env.now_ms,
+        unix_ms: minute_unix_ms,
         tz_offset_secs: env.tz_offset_secs,
         weather_text: env.weather_text.clone(),
         timer_label: next_lbl,
@@ -118,7 +121,7 @@ priv fn ui_state_from_terminal_state(
         let rev_lo = (t.spec_seq & 0xffffu64).to_u16()
         let ui = lark_edge.screen_spec_to_ui_state(scr, rev_lo)
         if ui.screen == "home" && ui.unix_ms == 0i64 {
-            ui.unix_ms = env.now_ms
+            ui.unix_ms = (env.now_ms / 60_000i64) * 60_000i64
             ui.tz_offset_secs = env.tz_offset_secs
         }
         return ui
@@ -188,18 +191,41 @@ pub fn Router.station_ui_states(r: Router) -> Vec<(str, lark_ui.UiState)> needs 
     }
 }
 
-/// Returns the live `lark_ui.UiState` for a single station ID or `"virtual"`.
+/// Returns the live `lark_ui.UiState` for a single station ID or `"virtual"` without
+/// rendering every other household station.
 pub fn Router.station_ui_state(r: Router, target_id: str) -> lark_ui.UiState needs { std.sys.Fs, std.sys.Clock } {
-    let all = r.station_ui_states()
-    for (id, ui) in all {
-        if id == target_id {
-            return ui.clone()
+    let now_ms = wall_now_ms()
+    let eff = if target_id.trim().is_empty() { "virtual" } else { target_id.trim() }
+    Shared.with_mutex(r.state) { mut st =>
+        let env = build_ui_env(st, now_ms)
+        if eff == "virtual" {
+            return match st.virtual_terminals.lookup("virtual") {
+                .Some(vt) => ui_state_from_terminal_state(mut st, vt, env),
+                .None => home_ui_state_for(mut st.db, HomeUiInput { terminal_id: "web-virtual", station_id: lark_db.HOUSEHOLD_SCOPE, station_name: "THIS DEVICE", status: "idle", caption: "" }, env),
+            }
+        }
+        let live_tid: Option<str> = .None
+        st.terminals.for_each { tid, t =>
+            if live_tid.is_none() && t.station_id == eff {
+                live_tid = .Some(tid.clone())
+            }
+        }
+        if live_tid is .Some(tid) {
+            if st.terminals.lookup(tid) is .Some(t) {
+                return ui_state_from_terminal_state(mut st, t, env)
+            }
+        }
+        if st.virtual_terminals.lookup(eff) is .Some(vt) {
+            return ui_state_from_terminal_state(mut st, vt, env)
+        }
+        if ((try st.db.get_station(eff)).ok() ?? .None) is .Some(s) {
+            return home_ui_state_for(mut st.db, HomeUiInput { terminal_id: "web-${s.id}", station_id: s.id.clone(), station_name: s.name.clone(), status: "idle", caption: "" }, env)
+        }
+        match st.virtual_terminals.lookup("virtual") {
+            .Some(vt) => ui_state_from_terminal_state(mut st, vt, env),
+            .None => home_ui_state_for(mut st.db, HomeUiInput { terminal_id: "web-virtual", station_id: lark_db.HOUSEHOLD_SCOPE, station_name: "THIS DEVICE", status: "idle", caption: "" }, env),
         }
     }
-    if !all.is_empty() {
-        return all[0].1.clone()
-    }
-    lark_ui.UiState {}
 }
 
 /// Dispatches a touch action from the browser WASM `<lark-vocat>` dial through the exact
@@ -420,6 +446,14 @@ pub fn Router.remote_vocat_voice(
                     "No target rooms are online."
                 } else {
                     "Sent to ${ic.target_label}."
+                }
+                used_fast = true
+            }
+            .MediaControl { action, target, value } => {
+                let ctrl_sid = if eff_station_id == lark_db.HOUSEHOLD_SCOPE { "" } else { eff_station_id.clone() }
+                reply_text = match (try lark_llm.ToolHost.media_control(target, ctrl_sid, action, value)) {
+                    .Ok(_) => "TV ${action}.",
+                    .Err(e) => "TV control failed: ${std.text.show(e)}",
                 }
                 used_fast = true
             }

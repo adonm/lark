@@ -2,22 +2,468 @@
 /// discovery, AirPlay PIN pairing, and priority ordering (SSR + WASM).
 namespace lark_wasm
 
+priv fn draw_media_target_bar(s: State, mut v: web.View<Msg>) {
+    if s.snapshot.media.cast_targets.is_empty() { return }
+    v.div { v =>
+        v.id("media-target-bar")
+        v.class("card media-target-bar")
+        v.div { v =>
+            v.class("media-target-bar-inner")
+            v.label { v =>
+                v.class("field-label")
+                v.attr("for", "media-watch-target")
+                v.text("Active Target TV")
+            }
+            v.select { v =>
+                v.id("media-watch-target")
+                v.name_attr("target")
+                v.prop_str("value", s.watch_target.clone())
+                v.on_change(.MediaWatchTarget)
+                v.option { v =>
+                    v.attr("value", "")
+                    v.prop_bool("selected", s.watch_target.is_empty())
+                    v.text("Auto (top priority TV)")
+                }
+                for t in s.snapshot.media.cast_targets {
+                    if !t.enabled { continue }
+                    v.option { v =>
+                        v.attr("value", t.id.clone())
+                        v.prop_bool("selected", s.watch_target == t.id)
+                        v.text("${t.name} (${media_protocol_label(t.protocol)})")
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn draw_panel_media(s: State, mut v: web.View<Msg>) {
     v.div { v =>
         v.id("panel-media")
         v.class("tab-panel")
         v.hidden(s.active_tab != "media")
-        // Single polite status live region for reorder & discovery announcements
-        // (never put aria-live on the ordered lists themselves).
+        // Single polite status live region for search, playback, reorder & discovery announcements
+        // (never put aria-live on ordered lists or inside the toolbar).
         v.p { v =>
             v.id("media-live-status")
             v.role("status")
             v.class("visually-hidden")
             v.text(s.media_notice)
         }
-        draw_media_sources_card(s, mut v)
-        draw_media_targets_card(s, mut v)
-        draw_media_protocols_card(s, mut v)
+        draw_media_target_bar(s, mut v)
+        draw_media_now_playing_card(s, mut v)
+        v.div { v =>
+            v.class("media-watch-grid")
+            draw_media_youtube_card(s, mut v)
+            draw_media_watch_card(s, mut v)
+        }
+        let needs_setup = s.snapshot.media.sources.is_empty()
+            || s.snapshot.media.cast_targets.is_empty()
+            || !s.pair_target_id.is_empty()
+            || !s.discovered.is_empty()
+        v.details { v =>
+            v.class("disclosure-panel setup-disclosure")
+            v.id("media-setup-panel")
+            if needs_setup { v.attr("open", "") }
+            v.summary { v =>
+                v.class("disclosure-summary")
+                v.text("Sources, Cast Targets & Stream Setup (${s.snapshot.media.sources.len()} sources · ${s.snapshot.media.cast_targets.len()} TVs)")
+            }
+            v.div { v =>
+                v.class("setup-disclosure-body")
+                draw_media_sources_card(s, mut v)
+                draw_media_targets_card(s, mut v)
+                draw_media_protocols_card(s, mut v)
+            }
+        }
+    }
+}
+
+priv fn format_mmss(secs_f: f64) -> str {
+    let total = if secs_f <= 0.0 { 0u64 } else { std.f64.floor(secs_f).to_u64() }
+    let hrs = total / 3600u64
+    let mins = (total % 3600u64) / 60u64
+    let secs = total % 60u64
+    let m_s = if mins < 10u64 { "0${mins}" } else { "${mins}" }
+    let s_s = if secs < 10u64 { "0${secs}" } else { "${secs}" }
+    if hrs > 0u64 {
+        "${hrs}:${m_s}:${s_s}"
+    } else {
+        "${m_s}:${s_s}"
+    }
+}
+
+priv fn playback_state_badge(state: str) -> (str, str) {
+    if state == "playing" { return ("online", "PLAYING") }
+    if state == "paused" { return ("warn", "PAUSED") }
+    if state == "buffering" { return ("warn", "BUFFERING") }
+    if state == "stopped" { return ("muted", "STOPPED") }
+    ("muted", "IDLE")
+}
+
+priv fn draw_media_now_playing_card(s: State, mut v: web.View<Msg>) {
+    if s.snapshot.media_playback.is_empty() && s.snapshot.media.cast_targets.is_empty() {
+        return
+    }
+    v.section { v =>
+        v.class("card now-playing-card")
+        v.div { v =>
+            v.class("card-head")
+            v.h2 { v => v.id("media-now-heading"); v.class("card-title"); v.text("Now Playing & TV Controls") }
+            if !s.snapshot.media_playback.is_empty() {
+                let first = s.snapshot.media_playback[0u64]
+                let (tone, lbl) = playback_state_badge(first.state)
+                v.span { v =>
+                    v.class("badge")
+                    v.attr("data-state", tone)
+                    v.text(lbl)
+                }
+            }
+        }
+
+        if s.snapshot.media_playback.is_empty() {
+            v.p { v =>
+                v.class("meta-line")
+                v.text("Nothing casting yet. Search a film or show below, or ask Lark by voice.")
+            }
+            v.div { v =>
+                v.class("media-toolbar")
+                v.role("toolbar")
+                v.attr("focusgroup", "toolbar wrap")
+                v.attr("aria-label", "TV playback controls")
+                v.div { v =>
+                    v.class("media-toolbar-group")
+                    v.role("group")
+                    v.attr("aria-label", "Transport")
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("btn-ghost btn-sm")
+                        v.disabled(s.ctrl_busy)
+                        v.on_click(.MediaCtrlAction(0u32, 0u8))
+                        v.text("Check TV Status")
+                    }
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("btn-ghost btn-sm")
+                        v.disabled(s.ctrl_busy)
+                        v.on_click(.MediaCtrlAction(0u32, 1u8))
+                        v.text("Pause / Resume")
+                    }
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("btn-ghost btn-sm")
+                        v.disabled(s.ctrl_busy)
+                        v.on_click(.MediaCtrlAction(0u32, 2u8))
+                        v.text("Stop")
+                    }
+                }
+            }
+        } else {
+            v.ul { v =>
+                v.class("list-rows")
+                for i in 0u64..s.snapshot.media_playback.len() {
+                    let pb = s.snapshot.media_playback[i]
+                    let idx = i.to_u32()
+                    let (tone, lbl) = playback_state_badge(pb.state)
+                    let is_paused = pb.state == "paused"
+                    v.li { v =>
+                        v.key("pb-${pb.target_id}")
+                        v.class("now-playing-row")
+                        v.div { v =>
+                            v.class("item-title-row")
+                            v.strong { v =>
+                                v.text(if pb.title.is_empty() { pb.target_name.clone() } else { pb.title.clone() })
+                            }
+                            v.span { v =>
+                                v.class("badge")
+                                v.attr("data-state", tone)
+                                v.text(lbl)
+                            }
+                            v.span { v =>
+                                v.class("badge")
+                                v.attr("data-state", "muted")
+                                v.text("${pb.target_name} · ${media_protocol_label(pb.protocol)}")
+                            }
+                            if !pb.quality_label.is_empty() {
+                                v.span { v =>
+                                    v.class("badge")
+                                    v.attr("data-state", "muted")
+                                    v.text(pb.quality_label.clone())
+                                }
+                            }
+                        }
+
+                        let meta_parts: Vec<str> = []
+                        if !pb.source_label.is_empty() { meta_parts.push(pb.source_label.clone()) }
+                        if pb.duration_secs > 0.0 {
+                            meta_parts.push("${format_mmss(pb.position_secs)} / ${format_mmss(pb.duration_secs)}")
+                        } else if pb.position_secs > 0.0 {
+                            meta_parts.push(format_mmss(pb.position_secs))
+                        }
+                        if !meta_parts.is_empty() {
+                            v.p { v =>
+                                v.class("meta-line")
+                                v.text(std.text.join(meta_parts, " · "))
+                            }
+                        }
+
+                        v.div { v =>
+                            v.class("media-toolbar")
+                            v.role("toolbar")
+                            v.attr("focusgroup", "toolbar wrap")
+                            v.attr("aria-label", "Playback controls for ${pb.target_name}")
+                            v.div { v =>
+                                v.class("media-toolbar-group")
+                                v.role("group")
+                                v.attr("aria-label", "Transport")
+                                v.button { v =>
+                                    v.type_attr("button")
+                                    v.class("btn-ghost btn-sm")
+                                    v.disabled(s.ctrl_busy)
+                                    v.on_click(.MediaCtrlAction(idx, 3u8))
+                                    v.text("-30s")
+                                }
+                                v.button { v =>
+                                    v.type_attr("button")
+                                    v.class("btn-primary btn-sm")
+                                    v.disabled(s.ctrl_busy)
+                                    v.on_click(.MediaCtrlAction(idx, 1u8))
+                                    v.text(if is_paused { "Resume" } else { "Pause" })
+                                }
+                                v.button { v =>
+                                    v.type_attr("button")
+                                    v.class("btn-ghost btn-sm")
+                                    v.disabled(s.ctrl_busy)
+                                    v.on_click(.MediaCtrlAction(idx, 4u8))
+                                    v.text("+30s")
+                                }
+                                v.button { v =>
+                                    v.type_attr("button")
+                                    v.class("btn-danger btn-sm")
+                                    v.disabled(s.ctrl_busy)
+                                    v.on_click(.MediaCtrlAction(idx, 2u8))
+                                    v.text("Stop")
+                                }
+                            }
+                            v.span { v =>
+                                v.class("toolbar-sep")
+                                v.role("separator")
+                                v.attr("aria-orientation", "vertical")
+                            }
+                            v.div { v =>
+                                v.class("media-toolbar-group")
+                                v.role("group")
+                                v.attr("aria-label", "Audio and status")
+                                if pb.protocol != "airplay" {
+                                    v.button { v =>
+                                        v.type_attr("button")
+                                        v.class("btn-ghost btn-sm")
+                                        v.attr("aria-pressed", if pb.muted { "true" } else { "false" })
+                                        v.disabled(s.ctrl_busy)
+                                        v.on_click(.MediaCtrlAction(idx, 5u8))
+                                        v.text("Mute")
+                                    }
+                                }
+                                v.button { v =>
+                                    v.type_attr("button")
+                                    v.class("btn-ghost btn-sm")
+                                    v.disabled(s.ctrl_busy)
+                                    v.on_click(.MediaCtrlAction(idx, 0u8))
+                                    v.text("Refresh")
+                                }
+                            }
+                        }
+
+                        if pb.protocol != "airplay" {
+                            let vol_val = if pb.volume >= 0i32 { pb.volume } else { 35i32 }
+                            let vol_id = "tv-vol-${idx}"
+                            v.div { v =>
+                                v.class("range-row media-vol-row")
+                                v.label { v =>
+                                    v.class("field-label")
+                                    v.attr("for", vol_id)
+                                    v.text("TV Volume")
+                                }
+                                v.input { v =>
+                                    v.id(vol_id)
+                                    v.class("media-vol-slider")
+                                    v.type_attr("range")
+                                    v.attr("min", "0")
+                                    v.attr("max", "100")
+                                    v.attr("aria-valuetext", "${vol_val}%")
+                                    v.prop_str("value", "${vol_val}")
+                                    v.on_input(.MediaCtrlVolInput(idx))
+                                    v.on_change(.MediaCtrlVol(idx))
+                                }
+                                v.span { v =>
+                                    v.class("range-readout")
+                                    v.text("${vol_val}%")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_media_watch_card(s: State, mut v: web.View<Msg>) {
+    v.section { v =>
+        v.class("card")
+        v.div { v =>
+            v.class("card-head")
+            v.h2 { v => v.id("media-watch-heading"); v.class("card-title"); v.text("Watch & Cast to TV") }
+            if !s.watch_results.is_empty() {
+                v.span { v =>
+                    v.class("badge")
+                    v.attr("data-state", "online")
+                    v.text("${s.watch_results.len()} results")
+                }
+            }
+        }
+        v.p { v =>
+            v.class("meta-line")
+            v.text("Search movies or series (e.g. Breaking Bad s5ep3, Dune 2021) or paste a direct http(s) video URL.")
+        }
+
+        v.el("search") { v =>
+            v.form { v =>
+                v.class("stack-form")
+                v.attr("aria-labelledby", "media-watch-heading")
+                v.on_submit(.MediaSearchSubmit)
+
+                v.div { v =>
+                    v.class("row-form media-watch-row")
+                    v.div { v =>
+                        v.class("field-group media-watch-query-group")
+                        v.label { v =>
+                            v.class("field-label")
+                            v.attr("for", "media-watch-query")
+                            v.text("Movie, show, or URL")
+                        }
+                        v.input { v =>
+                            v.id("media-watch-query")
+                            v.name_attr("q")
+                            v.type_attr("search")
+                            v.attr("enterkeyhint", "search")
+                            v.attr("maxlength", "240")
+                            v.placeholder("Breaking Bad s5ep3, Dune 2021, or https://...")
+                            v.prop_str("value", s.watch_query.clone())
+                            v.on_input(.MediaWatchQuery)
+                        }
+                    }
+
+                }
+
+                v.div { v =>
+                    v.class("btn-row")
+                    v.button { v =>
+                        v.type_attr("submit")
+                        v.class("btn-primary btn-sm")
+                        v.disabled(s.watch_in_flight)
+                        v.text(if s.watch_in_flight { "Working..." } else { "Search" })
+                    }
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("btn-ghost btn-sm")
+                        v.disabled(s.watch_in_flight)
+                        v.on_click(.MediaQuickPlay)
+                        v.text("Quick Play")
+                    }
+                    v.div { v =>
+                        v.class("media-ep-inputs")
+                        v.label { v =>
+                            v.class("field-label")
+                            v.attr("for", "media-watch-season")
+                            v.text("Season")
+                        }
+                        v.input { v =>
+                            v.id("media-watch-season")
+                            v.class("ep-num-input")
+                            v.type_attr("number")
+                            v.aria_label("Season number")
+                            v.attr("min", "1")
+                            v.attr("max", "99")
+                            v.attr("inputmode", "numeric")
+                            v.prop_str("value", s.watch_season.clone())
+                            v.on_input(.MediaWatchSeason)
+                        }
+                        v.label { v =>
+                            v.class("field-label")
+                            v.attr("for", "media-watch-episode")
+                            v.text("Episode")
+                        }
+                        v.input { v =>
+                            v.id("media-watch-episode")
+                            v.class("ep-num-input")
+                            v.type_attr("number")
+                            v.aria_label("Episode number")
+                            v.attr("min", "1")
+                            v.attr("max", "999")
+                            v.attr("inputmode", "numeric")
+                            v.prop_str("value", s.watch_episode.clone())
+                            v.on_input(.MediaWatchEpisode)
+                        }
+                    }
+                }
+            }
+        }
+
+        if !s.watch_status.is_empty() {
+            v.p { v =>
+                v.class("meta-line")
+                v.text(s.watch_status.clone())
+            }
+        }
+
+        if !s.watch_results.is_empty() {
+            v.ul { v =>
+                v.class("list-rows media-results")
+                for i in 0u64..s.watch_results.len() {
+                    let hit = s.watch_results[i]
+                    let idx = i.to_u32()
+                    let is_series = hit.kind == "series"
+                    v.li { v =>
+                        v.key("res-${hit.id}")
+                        v.class("list-row media-result-row")
+                        v.div { v =>
+                            v.class("list-body")
+                            v.div { v =>
+                                v.class("item-title-row")
+                                v.strong { v => v.text(hit.name.clone()) }
+                                if hit.year > 0u16 {
+                                    v.span { v => v.class("meta-line"); v.text("${hit.year}") }
+                                }
+                                v.span { v =>
+                                    v.class("badge")
+                                    v.attr("data-state", if is_series { "online" } else { "muted" })
+                                    v.text(if is_series { "SERIES" } else { "MOVIE" })
+                                }
+                            }
+                            v.p { v =>
+                                v.class("meta-line")
+                                v.text(if is_series {
+                                    "${hit.id} · Casts S${s.watch_season}E${s.watch_episode}"
+                                } else {
+                                    hit.id.clone()
+                                })
+                            }
+                        }
+                        v.div { v =>
+                            v.class("item-actions")
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class("btn-primary btn-sm")
+                                v.disabled(s.watch_in_flight)
+                                v.on_click(.MediaCastTitle(idx))
+                                v.text(if is_series { "Cast S${s.watch_season}E${s.watch_episode}" } else { "Cast to TV" })
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -77,6 +523,7 @@ priv fn draw_media_sources_card(s: State, mut v: web.View<Msg>) {
                     let rank = i + 1u64
                     let (st_tone, st_text) = source_status_badge(src)
                     v.li { v =>
+                        v.key("src-${src.id}")
                         v.class("item-row priority-row")
                         if !src.enabled { v.attr("data-paused", "true") }
                         v.div { v =>
@@ -317,7 +764,7 @@ priv fn draw_media_sources_card(s: State, mut v: web.View<Msg>) {
                     }
 
                     v.div { v =>
-                        v.class("vocat-actions")
+                        v.class("btn-row")
                         v.button { v =>
                             v.type_attr("submit")
                             v.disabled(s.media_busy)
@@ -454,6 +901,7 @@ priv fn draw_media_targets_card(s: State, mut v: web.View<Msg>) {
                     let idx_u32 = i.to_u32()
                     let rank = i + 1u64
                     v.li { v =>
+                        v.key("tgt-${t.id}")
                         v.class("item-row priority-row")
                         if !t.enabled { v.attr("data-paused", "true") }
                         v.div { v =>
@@ -492,6 +940,7 @@ priv fn draw_media_targets_card(s: State, mut v: web.View<Msg>) {
                                             v.attr("method", "post")
                                             v.attr("action", "/remote/action")
                                             v.class("row-form")
+                                            v.on_submit(.MediaTargetStationSave(idx_u32))
                                             hidden_fields(mut v, s.token.clone(), "media_target_save", "media")
                                             v.input { v => v.type_attr("hidden"); v.name_attr("id"); v.attr("value", t.id.clone()) }
                                             v.input { v => v.type_attr("hidden"); v.name_attr("name"); v.attr("value", t.name.clone()) }
@@ -501,6 +950,7 @@ priv fn draw_media_targets_card(s: State, mut v: web.View<Msg>) {
                                             v.input { v => v.type_attr("hidden"); v.name_attr("location_url"); v.attr("value", t.location_url.clone()) }
                                             v.input { v => v.type_attr("hidden"); v.name_attr("model"); v.attr("value", t.model.clone()) }
                                             v.input { v => v.type_attr("hidden"); v.name_attr("enabled"); v.attr("value", if t.enabled { "1" } else { "0" }) }
+                                            let cur_room = draft_str(s.target_station_drafts.view_of(), t.id, t.station_id)
                                             v.div { v =>
                                                 v.class("field-group")
                                                 let sel_id = "tgt-room-${t.id}"
@@ -508,21 +958,22 @@ priv fn draw_media_targets_card(s: State, mut v: web.View<Msg>) {
                                                 v.select { v =>
                                                     v.id(sel_id)
                                                     v.name_attr("station_id")
+                                                    v.on_change(.MediaTargetStationSelect(idx_u32))
                                                     v.option { v =>
                                                         v.attr("value", "")
-                                                        v.prop_bool("selected", t.station_id.is_empty())
+                                                        v.prop_bool("selected", cur_room.is_empty())
                                                         v.text("Household default")
                                                     }
                                                     for st in s.snapshot.stations {
                                                         v.option { v =>
                                                             v.attr("value", st.id.clone())
-                                                            v.prop_bool("selected", t.station_id == st.id)
+                                                            v.prop_bool("selected", cur_room == st.id)
                                                             v.text(st.name)
                                                         }
                                                     }
                                                 }
                                             }
-                                            v.button { v => v.type_attr("submit"); v.class("btn-ghost"); v.text("Save Room") }
+                                            v.button { v => v.type_attr("submit"); v.class("btn-ghost btn-sm"); v.disabled(s.media_busy); v.text("Save Room") }
                                         }
                                     }
                                 }
@@ -851,6 +1302,7 @@ priv fn draw_media_protocols_card(s: State, mut v: web.View<Msg>) {
                 v.class("check-label")
                 v.input { v =>
                     v.id("pref-cached-only")
+                    v.class("check-native")
                     v.type_attr("checkbox")
                     v.name_attr("prefer_cached_only")
                     v.attr("value", "1")

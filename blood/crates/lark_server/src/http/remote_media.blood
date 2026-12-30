@@ -43,6 +43,17 @@ pub fn handle_remote_media_get(router: lark_core.Router) -> HttpResponse needs {
     HttpResponse.json(200u16, std.json.encode(media))
 }
 
+/// Handles `GET /remote/api/media/status`.
+pub fn handle_remote_media_status_get(router: lark_core.Router) -> HttpResponse {
+    let playbacks = router.media_playback_snapshot()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field("playbacks", playbacks)
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
 /// Handles `POST` and `DELETE` under `/remote/api/media/*` (after CSRF token & JSON guard).
 pub fn handle_remote_media_mutation(
     router: lark_core.Router,
@@ -53,6 +64,227 @@ pub fn handle_remote_media_mutation(
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll }
     fails { HttpError } {
     let method = req.method
+
+    // --- POST /remote/api/media/youtube/login/start ---
+    if subpath == "youtube/login/start" && method == "POST" {
+        let rep = match (try router.youtube_login_start()) {
+            .Ok(r) => r,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("user_code", rep.user_code)
+        w.field_str("verification_url", rep.verification_url)
+        w.field_u64("interval_secs", rep.interval_secs)
+        w.field_u64("expires_in_secs", rep.expires_in_secs)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    // --- POST /remote/api/media/youtube/login/poll ---
+    if subpath == "youtube/login/poll" && method == "POST" {
+        let rep = match (try router.youtube_login_poll()) {
+            .Ok(r) => r,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("status", rep.status)
+        w.field_str("message", rep.message)
+        w.field_u64("interval_secs", rep.interval_secs)
+        if rep.media is .Some(m) {
+            w.field("media", m)
+        }
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    // --- POST /remote/api/media/youtube/logout ---
+    if subpath == "youtube/logout" && method == "POST" {
+        let media = match (try router.youtube_logout()) {
+            .Ok(m) => m,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        return media_json_reply("Signed out of YouTube.", media)
+    }
+
+    // --- POST /remote/api/media/youtube/pair ---
+    if subpath == "youtube/pair" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let code = json_required_text(body, "code", 32u64, "Enter the 12-digit TV code from YouTube Settings -> Link with TV code")?
+        let name = json_optional_text(body, "name", 80u64)? ?? ""
+        let station_id = json_optional_text(body, "station_id", 64u64)? ?? ""
+        let (media, tid, label) = match (try router.youtube_pair_tv(code, name, station_id)) {
+            .Ok(r) => r,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        return media_json_reply("Linked YouTube TV '${label}'.", media, .Some(tid))
+    }
+
+    // --- POST /remote/api/media/youtube/search ---
+    if subpath == "youtube/search" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let query = json_required_text(body, "query", 240u64, "Enter a YouTube search query")?
+        let lim_i = json_optional_i64(body, "limit")? ?? 12i64
+        let lim = if lim_i < 1i64 { 12u64 } else if lim_i > 25i64 { 25u64 } else { lim_i.to_u64() }
+        let rep = match (try router.youtube_search(query, lim)) {
+            .Ok(r) => r,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("mode", rep.mode)
+        w.field_str("query", rep.query)
+        w.field_bool("signed_in", rep.signed_in)
+        w.field("videos", rep.videos)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    // --- POST /remote/api/media/youtube/feed ---
+    if subpath == "youtube/feed" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let feed = json_optional_text(body, "feed", 32u64)? ?? "home"
+        let lim_i = json_optional_i64(body, "limit")? ?? 18i64
+        let lim = if lim_i < 1i64 { 18u64 } else if lim_i > 30i64 { 30u64 } else { lim_i.to_u64() }
+        let rep = match (try router.youtube_feed(feed, lim)) {
+            .Ok(r) => r,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("mode", rep.mode)
+        w.field_str("feed", rep.feed)
+        w.field_bool("signed_in", rep.signed_in)
+        w.field("videos", rep.videos)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    // --- POST /remote/api/media/youtube/play ---
+    if subpath == "youtube/play" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let video_id = json_optional_text(body, "video_id", 32u64)? ?? ""
+        let url = json_optional_text(body, "url", 2048u64)? ?? ""
+        let query = json_optional_text(body, "query", 240u64)? ?? ""
+        let title = json_optional_text(body, "title", 240u64)? ?? ""
+        let list_id = json_optional_text(body, "list_id", 128u64)? ?? ""
+        let start_i = json_optional_i64(body, "start_secs")? ?? 0i64
+        let target = json_optional_text(body, "target", 120u64)? ?? ""
+        let station_id = json_optional_text(body, "station_id", 64u64)? ?? ""
+        let protocol = json_optional_text(body, "protocol", 24u64)? ?? ""
+        let pb = match (try router.youtube_play(lark_core.YouTubePlayRequest {
+            video_id,
+            url,
+            query,
+            title,
+            list_id,
+            start_secs: if start_i < 0i64 { 0u64 } else { start_i.to_u64() },
+            target,
+            station_id,
+            protocol,
+        })) {
+            .Ok(p) => p,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let playbacks = router.media_playback_snapshot()
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("message", "Casting YouTube '${pb.title}' to ${pb.target_name}.")
+        w.field("playback", pb)
+        w.field("playbacks", playbacks)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+    // --- POST /remote/api/media/search ---
+    if subpath == "search" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let query = json_required_text(body, "query", 240u64, "Enter a movie or show to search")?
+        let lim_i = json_optional_i64(body, "limit")? ?? 12i64
+        let lim = if lim_i < 1i64 { 12u64 } else if lim_i > 25i64 { 25u64 } else { lim_i.to_u64() }
+        let res = match (try router.media_search(query, lim)) {
+            .Ok(r) => r,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("query", res.query)
+        w.field_str("parsed_title", res.parsed_title)
+        w.field_u64("season", res.season.to_u64())
+        w.field_u64("episode", res.episode.to_u64())
+        w.field("titles", res.titles)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    // --- POST /remote/api/media/play ---
+    if subpath == "play" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let query = json_optional_text(body, "query", 240u64)? ?? ""
+        let imdb_id = json_optional_text(body, "imdb_id", 32u64)? ?? ""
+        let kind = json_optional_text(body, "kind", 16u64)? ?? ""
+        let title = json_optional_text(body, "title", 240u64)? ?? ""
+        let season_i = json_optional_i64(body, "season")? ?? 0i64
+        let episode_i = json_optional_i64(body, "episode")? ?? 0i64
+        let url = json_optional_text(body, "url", 2048u64)? ?? ""
+        let subtitle_url = json_optional_text(body, "subtitle_url", 2048u64)? ?? ""
+        let target = json_optional_text(body, "target", 120u64)? ?? ""
+        let station_id = json_optional_text(body, "station_id", 64u64)? ?? ""
+        let protocol = json_optional_text(body, "protocol", 24u64)? ?? ""
+        let pb = match (try router.media_play(lark_core.MediaPlayRequest {
+            query,
+            imdb_id,
+            kind,
+            title,
+            season: if season_i > 0i64 { season_i.to_u32() } else { 0u32 },
+            episode: if episode_i > 0i64 { episode_i.to_u32() } else { 0u32 },
+            url,
+            subtitle_url,
+            target,
+            station_id,
+            protocol,
+        })) {
+            .Ok(p) => p,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let all_pb = router.media_playback_snapshot()
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("message", "Casting '${pb.title}' to ${pb.target_name}.")
+        w.field("playback", pb)
+        w.field("playbacks", all_pb)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    // --- POST /remote/api/media/control ---
+    if subpath == "control" && method == "POST" {
+        let body = parse_json_object(req, true)?
+        let target = json_optional_text(body, "target", 120u64)? ?? ""
+        let station_id = json_optional_text(body, "station_id", 64u64)? ?? ""
+        let action = json_required_text(body, "action", 24u64, "Action is required")?
+        let val = json_optional_f64(body, "value")? ?? 0.0
+        let pb = match (try router.media_control(target, station_id, action, val)) {
+            .Ok(p) => p,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let all_pb = router.media_playback_snapshot()
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("message", "${pb.target_name}: ${pb.state}.")
+        w.field("playback", pb)
+        w.field("playbacks", all_pb)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
 
     // --- POST /remote/api/media/sources (create or update) ---
     if subpath == "sources" && method == "POST" {
@@ -259,7 +491,7 @@ pub fn handle_remote_media_mutation(
         swap_pair_session(pair_slot, .None)
         let sess = match (try lark_core.airplay_pair_start(target_id, host, port, 10_000u64)) {
             .Ok(s) => move s,
-            .Err(e) => fail http_error(502u16, e.msg),
+            .Err(e) => fail http_error(e.status(), e.message()),
         }
         swap_pair_session(pair_slot, .Some(move sess))
         let w = std.json.Writer.new()
@@ -290,7 +522,7 @@ pub fn handle_remote_media_mutation(
         }
         let creds_json = match (try lark_core.airplay_pair_finish(move sess, pin)) {
             .Ok(j) => j,
-            .Err(e) => fail http_error(400u16, e.msg),
+            .Err(e) => fail http_error(e.status(), e.message()),
         }
         let media = match (try router.save_cast_target_airplay_creds(target_id, creds_json)) {
             .Ok(m) => m,

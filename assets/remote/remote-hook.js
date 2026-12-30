@@ -283,6 +283,97 @@ function speak(st, chunks) {
   next();
 }
 
+// Accessible copy-button handler (modern-web-guidance: copy-button) using
+// Invoker Commands (`command="--copy" commandfor="..."`) with feature-detected
+// fallback for browsers without native command events.
+const copyTimers = new WeakMap();
+
+function reportCopy(button, ok) {
+  const tip = button.nextElementSibling;
+  clearTimeout(copyTimers.get(button));
+  button.removeAttribute("data-copied");
+  button.removeAttribute("data-failed");
+  const msg = ok ? "Copied" : "Copy failed";
+  if (tip) tip.textContent = "";
+  void button.offsetWidth;
+  button.setAttribute(ok ? "data-copied" : "data-failed", "");
+  requestAnimationFrame(() => {
+    if (tip) tip.textContent = msg;
+  });
+  copyTimers.set(
+    button,
+    setTimeout(() => {
+      button.removeAttribute("data-copied");
+      button.removeAttribute("data-failed");
+      if (tip) tip.textContent = "";
+    }, 2000)
+  );
+}
+
+async function runCopyCommand(button, target) {
+  if (!button || !target) return;
+  const text = target.matches("input, textarea")
+    ? target.value
+    : (target.innerText || target.textContent || "").trim();
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    reportCopy(button, true);
+  } catch {
+    reportCopy(button, false);
+  }
+}
+
+if (typeof document !== "undefined") {
+  // `command` events do not bubble: capture on document.
+  document.addEventListener(
+    "command",
+    (event) => {
+      if (event.command === "--copy") {
+        runCopyCommand(event.source, event.target);
+      }
+    },
+    true
+  );
+  // Fallback for browsers without Invoker Commands (`commandfor`).
+  if (typeof HTMLButtonElement !== "undefined" && !("command" in HTMLButtonElement.prototype)) {
+    document.addEventListener("click", (event) => {
+      const btn = event.target?.closest?.('button[command="--copy"][commandfor]');
+      if (!btn) return;
+      const target = document.getElementById(btn.getAttribute("commandfor") || "");
+      runCopyCommand(btn, target);
+    });
+  }
+  // Fallback truncation flag for browsers without container style queries or scroll(self inline).
+  const markTruncated = (event) => {
+    const el = event.target?.matches?.(".yt-row-title") ? event.target : null;
+    if (el) el.classList.toggle("truncated", el.scrollWidth > el.clientWidth);
+  };
+  document.addEventListener("pointerenter", markTruncated, true);
+  document.addEventListener("focusin", markTruncated, true);
+
+  // Roving arrow-key navigation fallback for tablists and toolbars where native `focusgroup` is unavailable.
+  if (typeof HTMLElement !== "undefined" && !("focusGroup" in HTMLElement.prototype)) {
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") {
+        return;
+      }
+      const group = event.target?.closest?.('[role="tablist"], [role="toolbar"]');
+      if (!group) return;
+      const items = Array.from(group.querySelectorAll('button:not(:disabled), [role="tab"]:not(:disabled)'));
+      const cur = items.indexOf(event.target);
+      if (cur < 0 || items.length < 2) return;
+      event.preventDefault();
+      let next = cur;
+      if (event.key === "ArrowRight") next = (cur + 1) % items.length;
+      else if (event.key === "ArrowLeft") next = (cur - 1 + items.length) % items.length;
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = items.length - 1;
+      items[next].focus();
+      if (group.getAttribute("role") === "tablist") items[next].click();
+    });
+  }
+}
 export default {
   mounted(el, ctx) {
     const st = {

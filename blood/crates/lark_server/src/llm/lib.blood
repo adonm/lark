@@ -15,6 +15,10 @@ pub struct BrainConfig {
     pub tz_name: Option<str> = .None,
 }
 
+priv const TOOL_RESULT_KEEP_RECENT: u64 = 8u64
+priv const TOOL_RESULT_COMPACT_MAX_BYTES: u64 = 280u64
+priv const TOOL_RESULT_COMPACT_SUFFIX: str = "...[compacted]"
+
 /// Input parameters for a single household/station turn.
 @derive(std.Eq, std.Show)
 pub struct TurnInput {
@@ -23,6 +27,8 @@ pub struct TurnInput {
     pub text: str,
     pub model_override: Option<ModelRef> = .None,
     pub now_ms: Option<i64> = .None,
+    pub is_private: bool = false,
+    pub persist_session: bool = true,
 }
 
 /// Completed turn result returned by `Brain.run_turn`.
@@ -30,16 +36,19 @@ pub struct TurnInput {
 pub struct TurnResult {
     pub session_id: str,
     pub text: str,
+    pub final_step_text: str = "",
     pub model: ModelRef,
     pub llm_first_ms: u64,
     pub llm_total_ms: u64,
     pub steps: u64,
     pub failed_over: bool,
+    pub turn_messages: Vec<ChatMessage> = [],
 }
 
 priv struct SessionState {
     scope_id: str,
     messages: Vec<ChatMessage>,
+    appended: Vec<ChatMessage> = [],
 }
 
 /// Pure-Blood Lark LLM brain managing the shared household session, station prompts,
@@ -69,12 +78,16 @@ pub fn Brain.from_agent_markdown(
     auth: AuthStore,
     env_models: ModelPatch = ModelPatch {},
     stall_ms: u64 = DEFAULT_STALL_MS,
+    tz_offset_secs: Option<i32> = .None,
+    tz_name: Option<str> = .None,
 ) -> Brain fails { LlmError } {
     let def = parse_agent_markdown(agent_markdown)?
     let cfg = BrainConfig {
         system_prompt: def.system,
         env_models: env_models.clone(),
         stall_ms,
+        tz_offset_secs,
+        tz_name: tz_name.clone(),
     }
     Brain.new(cfg, auth)
 }
@@ -88,6 +101,7 @@ pub fn Brain.fork_for_turn(brain: Brain) -> Brain {
         sessions_copy.insert(sid.clone(), SessionState {
             scope_id: st.scope_id.clone(),
             messages: st.messages.clone(),
+            appended: [],
         })
     }
     Brain {
@@ -99,18 +113,75 @@ pub fn Brain.fork_for_turn(brain: Brain) -> Brain {
     }
 }
 
-/// Merges refreshed auth credentials and updated session history from a completed concurrent
-/// turn back into the shared household `Brain`.
+/// Appends newly produced messages for `session_id` onto the shared household session without clobbering
+/// concurrent turns, compacting old tool payloads and trimming to `MAX_HISTORY_MESSAGES`.
+pub fn Brain.append_session_messages(
+    mut brain: Brain,
+    session_id: str,
+    new_msgs: Vec<ChatMessage>,
+) {
+    if session_id.trim().is_empty() || new_msgs.is_empty() {
+        return
+    }
+    let merged: Vec<ChatMessage> = match brain.sessions.get_view(session_id) {
+        .Some(existing) => existing.messages.clone(),
+        .None => [],
+    }
+    for m in new_msgs {
+        merged.push(m.clone())
+    }
+    trim_session_messages(mut merged)
+    brain.sessions.insert(session_id.clone(), SessionState {
+        scope_id: lark_db.HOUSEHOLD_SCOPE,
+        messages: merged,
+        appended: [],
+    })
+}
+
+/// Returns a snapshot copy of in-memory messages stored for `session_id`.
+priv fn brain_session_messages(brain: Brain, session_id: str) -> Vec<ChatMessage> {
+    match brain.sessions.get_view(session_id) {
+        .Some(st) => st.messages.clone(),
+        .None => [],
+    }
+}
+
+/// Merges refreshed auth credentials and newly appended turn messages from a completed concurrent
+/// turn back into the shared household `Brain` without overwriting concurrent rooms' history.
 pub fn Brain.merge_turn_state(mut brain: Brain, updated: Brain) {
     brain.auth = updated.auth.clone()
     if updated.next_session_seq > brain.next_session_seq {
         brain.next_session_seq = updated.next_session_seq
     }
     updated.sessions.for_each { sid, st =>
-        brain.sessions.insert(sid.clone(), SessionState {
-            scope_id: st.scope_id.clone(),
-            messages: st.messages.clone(),
-        })
+        if !st.appended.is_empty() {
+            if brain.sessions.get_view(sid) is .Some(existing) {
+                let merged = existing.messages.clone()
+                for m in st.appended {
+                    merged.push(m.clone())
+                }
+                trim_session_messages(mut merged)
+                brain.sessions.insert(sid.clone(), SessionState {
+                    scope_id: existing.scope_id.clone(),
+                    messages: merged,
+                    appended: [],
+                })
+            } else {
+                let kept = st.messages.clone()
+                trim_session_messages(mut kept)
+                brain.sessions.insert(sid.clone(), SessionState {
+                    scope_id: st.scope_id.clone(),
+                    messages: kept,
+                    appended: [],
+                })
+            }
+        } else if !brain.sessions.contains(sid) && !st.messages.is_empty() {
+            brain.sessions.insert(sid.clone(), SessionState {
+                scope_id: st.scope_id.clone(),
+                messages: st.messages.clone(),
+                appended: [],
+            })
+        }
     }
 }
 
@@ -180,52 +251,25 @@ pub fn Brain.reset_session(
     }
 }
 
-/// Strips `[state: ...]` footers from every historical `User` message except the last `User`
-/// message (when `keep_last` is true).
-pub fn strip_history_state(mut messages: Vec<ChatMessage>, keep_last: bool) {
-    let last_user: Option<u64> = .None
-    if keep_last {
-        let n = messages.len()
-        for rev in 0u64..n {
-            let i = n - 1u64 - rev
-            if messages[i] is .User { .. } {
-                last_user = .Some(i)
-                break
+/// Compacts `ToolResult` bodies older than the last 8 messages to a bounded preview
+/// (`<= 280` bytes + `"...[compacted]"`) so large search/state/media payloads don't bloat context.
+pub fn compact_old_tool_results(mut msgs: Vec<ChatMessage>) {
+    if msgs.len() <= TOOL_RESULT_KEEP_RECENT {
+        return
+    }
+    let cutoff = msgs.len() - TOOL_RESULT_KEEP_RECENT
+    for i in 0u64..cutoff {
+        if msgs[i] is .ToolResult { tool_call_id, name, content } {
+            if content.len() > TOOL_RESULT_COMPACT_MAX_BYTES && !content.ends_with(TOOL_RESULT_COMPACT_SUFFIX) {
+                let cut = content.floor_char_boundary(TOOL_RESULT_COMPACT_MAX_BYTES)
+                let head: view str = content[0u64..cut]
+                msgs[i] = ChatMessage.ToolResult {
+                    tool_call_id: tool_call_id.clone(),
+                    name: name.clone(),
+                    content: "${head}${TOOL_RESULT_COMPACT_SUFFIX}",
+                }
             }
         }
-    }
-    for i in 0u64..messages.len() {
-        if last_user is .Some(lu) && i == lu { continue }
-        if messages[i] is .User { text } {
-            let cleaned = strip_state(text)
-            messages[i] = ChatMessage.User { text: cleaned }
-        }
-    }
-}
-
-priv fn build_system_for_station(
-    base_system: str,
-    mut db: lark_db.LarkDb,
-    station_id: str,
-) -> str needs { std.sys.Fs } {
-    let hh = (try db.get_household_settings()).ok() ?? lark_db.HouseholdSettings {}
-    let st_opt = (try db.get_station(station_id)).ok() ?? .None
-    match st_opt {
-        .Some(s) => {
-            let eff_voice = if s.voice.trim().is_empty() { hh.voice } else { s.voice }
-            build_station_system_prompt(base_system, StationPromptContext {
-                station_name: s.name,
-                owner_name: s.owner_name,
-                voice: eff_voice,
-                weather_location: hh.weather_location,
-            })
-        }
-        .None => build_station_system_prompt(base_system, StationPromptContext {
-            station_name: "Household",
-            owner_name: "",
-            voice: hh.voice,
-            weather_location: hh.weather_location,
-        }),
     }
 }
 
@@ -293,13 +337,20 @@ pub fn Brain.ensure_session(
     session_id
 }
 
-priv fn trim_session_messages(mut msgs: Vec<ChatMessage>) {
-    if msgs.len() <= MAX_HISTORY_MESSAGES { return }
-    let drop_n = msgs.len() - MAX_HISTORY_MESSAGES
-    // Avoid starting history on an orphaned ToolResult message.
-    while drop_n < msgs.len() && msgs[drop_n] is .ToolResult { .. } {
+/// Compacts old tool results, caps history to `MAX_HISTORY_MESSAGES`, and advances past
+/// any leading `ToolResult` or `Assistant` messages so index 0 is always `User`.
+pub fn trim_session_messages(mut msgs: Vec<ChatMessage>) {
+    compact_old_tool_results(mut msgs)
+    let drop_n: u64 = if msgs.len() > MAX_HISTORY_MESSAGES {
+        msgs.len() - MAX_HISTORY_MESSAGES
+    } else {
+        0u64
+    }
+    // Always start session history on a User turn (never orphaned ToolResult or Assistant).
+    while drop_n < msgs.len() && !(msgs[drop_n] is .User { .. }) {
         drop_n += 1u64
     }
+    if drop_n == 0u64 { return }
     let kept: Vec<ChatMessage> = Vec.with_capacity(msgs.len() - drop_n)
     for i in drop_n..msgs.len() {
         kept.push(msgs[i].clone())
@@ -327,7 +378,8 @@ pub fn Brain.run_turn_with_client(
     let fallback = parse_model_spec(model_view.fallback)?
     let deep = parse_model_spec(model_view.deep)?
 
-    let system_prompt = build_system_for_station(brain.config.system_prompt, mut db, station_id)
+    // Keep the System message 100% invariant across all rooms to preserve provider KV prefix caches.
+    let system_prompt = static_system_prompt(brain.config.system_prompt)
 
     let prior: Vec<ChatMessage> = match brain.sessions.get_view(session_id) {
         .Some(st) => st.messages.clone(),
@@ -339,8 +391,8 @@ pub fn Brain.run_turn_with_client(
         request_msgs.push(ChatMessage.System { text: system_prompt })
     }
     Vec.append_move(mut request_msgs, move prior)
+    let new_msgs_start = request_msgs.len()
     request_msgs.push(ChatMessage.User { text: input.text.clone() })
-    strip_history_state(mut request_msgs, true)
 
     let tool_ctx = ToolContext {
         session_id: session_id.clone(),
@@ -348,6 +400,7 @@ pub fn Brain.run_turn_with_client(
         now_ms: input.now_ms,
         tz_offset_secs: brain.config.tz_offset_secs,
         tz_name: brain.config.tz_name.clone(),
+        is_private: input.is_private,
     }
 
     let out = run_agentic_loop(
@@ -365,26 +418,35 @@ pub fn Brain.run_turn_with_client(
         on_delta,
     )?
 
-    let updated: Vec<ChatMessage> = Vec.with_capacity(request_msgs.len())
-    for i in 0u64..request_msgs.len() {
-        if i == 0u64 && request_msgs[i] is .System { .. } { continue }
-        updated.push(request_msgs[i].clone())
+    let turn_delta: Vec<ChatMessage> = Vec.with_capacity(request_msgs.len().saturating_sub(new_msgs_start))
+    for i in new_msgs_start..request_msgs.len() {
+        turn_delta.push(request_msgs[i].clone())
     }
-    strip_history_state(mut updated, true)
-    trim_session_messages(mut updated)
-    brain.sessions.insert(session_id.clone(), SessionState {
-        scope_id: lark_db.HOUSEHOLD_SCOPE,
-        messages: updated,
-    })
+
+    if input.persist_session {
+        let updated: Vec<ChatMessage> = Vec.with_capacity(request_msgs.len())
+        for i in 0u64..request_msgs.len() {
+            if i == 0u64 && request_msgs[i] is .System { .. } { continue }
+            updated.push(request_msgs[i].clone())
+        }
+        trim_session_messages(mut updated)
+        brain.sessions.insert(session_id.clone(), SessionState {
+            scope_id: lark_db.HOUSEHOLD_SCOPE,
+            messages: updated,
+            appended: turn_delta.clone(),
+        })
+    }
 
     TurnResult {
         session_id,
         text: out.text,
+        final_step_text: out.final_step_text,
         model: out.model,
         llm_first_ms: out.llm_first_ms,
         llm_total_ms: out.llm_total_ms,
         steps: out.steps,
         failed_over: out.failed_over,
+        turn_messages: turn_delta,
     }
 }
 
@@ -466,7 +528,7 @@ pub fn Brain.complete_stateless(
                 let cred = brain.auth.resolve_fresh_credential(model.provider_id, now_ms)?
                 let ov = brain.auth.find_override(model.provider_id)
                 let endpoint = resolve_endpoint(model, cred, ov, brain.auth.env_base_url, "lark-stateless")?
-                stream_completion(endpoint, model, msgs.view_of(), false, 60_000u64, { _ => () }, .None)?
+                stream_completion(endpoint, model, msgs.view_of(), false, 60_000u64, { _ => () }, .None, "", 4096u64)?
             }
             match res {
                 .Ok(step) => return step.text,

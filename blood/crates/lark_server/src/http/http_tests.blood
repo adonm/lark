@@ -89,7 +89,7 @@ priv fn open_seeded_db(db_path: str) -> lark_db.LarkDb
 }
 
 priv fn build_test_router(data_dir: str) -> (lark_core.Router, str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net }
     fails { lark_db.DbError, lark_core.RemoteError } {
     let db = open_seeded_db(std.path.join(data_dir, "lark.db"))?
     let router = lark_core.Router.new(
@@ -111,6 +111,12 @@ priv fn build_test_router(data_dir: str) -> (lark_core.Router, str)
         .Err(_) => "",
     }
     (move router, tok)
+}
+
+priv fn test_remote_asset_tag(data_dir: str, filename: str) -> str needs { std.sys.Fs } {
+    let .Some((_, raw)) = read_remote_disk_asset(data_dir, filename) else { return "" }
+    let dig = std.hash.blake3(raw.view_of())
+    std.enc.hex_str(dig[0u64..6u64])
 }
 
 test "common: constant-time token compare, query, cookie, percent codec, and JSON CT" {
@@ -474,7 +480,7 @@ test "http: blood-web /remote SSR island, vendored runtime assets, virtual VoCat
                 let page_html = std.text.from_utf8_lossy(page_r.body.view_of())
 
                 // 2. Vendored blood-web runtime, Canvas2D adapter, hook, AudioWorklet, and vocat.wasm serve with ETag/304.
-                let css_tag = remote_asset_tag(tmp.path(), "page.css")
+                let css_tag = test_remote_asset_tag(tmp.path(), "page.css")
                 let css_r = do_http(.Get, "${base}/remote/page.css?v=${css_tag}", [], .None)?
                 let css_304 = do_http(.Get, "${base}/remote/page.css?v=${css_tag}", [("If-None-Match", "\"${css_tag}\"")], .None)?
                 let worklet_r = do_http(.Get, "${base}/remote/voice-worklet.js", [], .None)?
@@ -836,5 +842,148 @@ test "http: /remote Media tab SSR, /remote/api/media* setup & prioritisation, an
         assert res.0
         let err_opt = res.1?
         assert (err_opt ?? "") == ""
+    }
+}
+test "http: LAN media proxy enforces secret URL prefix and CORS preflight" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        let db = lark_db.LarkDb.open("/mem/http_media_proxy.db")?
+        let router = lark_core.Router.new(lark_core.RouterConfig {}, move db)
+        defer lark_core.Router.release(move router)
+
+        let secret = "deadbeef0123456789abcdef01234567"
+        router.configure_media_proxy(8767u16, secret)
+
+        let bad_raw = "GET /s/wrongsecret/bloodstream/media/m1/video.mkv HTTP/1.1\r\nHost: 127.0.0.1:8767\r\n\r\n"
+        let rx_bad = std.bytes.Bytes.new()
+        rx_bad.push_str(bad_raw)
+        let scan_bad: u64 = 0u64
+        let wire_bad = match http.next_request(rx_bad.view_of(), mut scan_bad, rx_bad.len()) {
+            .Whole { req } => req,
+            _ => { assert false; return },
+        }
+        let req_bad = http.Request.from_wire(wire_bad, move rx_bad)
+        let resp_bad = handle_media_proxy_http_request(router, req_bad)
+        assert resp_bad.status == 404u16
+
+        let opt_raw = "OPTIONS /s/${secret}/bloodstream/media/m1/video.mkv HTTP/1.1\r\nHost: 127.0.0.1:8767\r\n\r\n"
+        let rx_opt = std.bytes.Bytes.new()
+        rx_opt.push_str(opt_raw)
+        let scan_opt: u64 = 0u64
+        let wire_opt = match http.next_request(rx_opt.view_of(), mut scan_opt, rx_opt.len()) {
+            .Whole { req } => req,
+            _ => { assert false; return },
+        }
+        let req_opt = http.Request.from_wire(wire_opt, move rx_opt)
+        let resp_opt = handle_media_proxy_http_request(router, req_opt)
+        assert resp_opt.status == 204u16
+        assert resp_opt.header("Access-Control-Allow-Origin") == .Some("*")
+    }
+}
+
+test "http: /remote caches static assets, serves gzip, emits modulepreload, and sets PWA cache headers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Stub(.empty()), onnx.NoGpuAccel } {
+        let tmp = std.test.TempDir.with_prefix("lark-http-remote-cache-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let remote_dir = std.path.join(tmp.path(), "remote")
+        std.sys.Fs.make_dir_all(remote_dir)?
+        let css_body = std.bytes.Bytes.new()
+        for _ in 0u64..120u64 {
+            css_body.push_str(".card { background: var(--surface); border: 1px solid var(--border); }\n")
+        }
+        let css_bytes = std.bytes.Bytes.into_vec(move css_body)
+        std.sys.Fs.write(std.path.join(remote_dir, "page.css"), css_bytes)?
+        std.sys.Fs.write(std.path.join(remote_dir, "blood-dom.js"), std.bytes.of_str("export const ok = 1;\n"))?
+        std.sys.Fs.write(std.path.join(remote_dir, "blood-canvas2d.js"), std.bytes.of_str("export const c = 1;\n"))?
+        std.sys.Fs.write(std.path.join(remote_dir, "remote-hook.js"), std.bytes.of_str("export default {};\n"))?
+        std.sys.Fs.write(std.path.join(remote_dir, "voice-worklet.js"), std.bytes.of_str("// worklet\n"))?
+        std.sys.Fs.write(std.path.join(remote_dir, "vocat.wasm"), [0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8])?
+
+        let (router, tok) = build_test_router(tmp.path())?
+        defer lark_core.Router.release(move router)
+        let cfg = HttpConfig { host: "127.0.0.1", port: 0u16, data_dir: tmp.path().clone() }
+        let pair_slot: Shared<Mutex<Option<lark_core.AirPlayPinSession>>> = Shared.new_mutex(.None)
+        defer Shared.release_mutex_with(move pair_slot) { move opt =>
+            if move opt is .Some(s) { lark_core.airplay_pair_cancel(move s) }
+        }
+        let asset_cache: Shared<Mutex<RemoteAssetCache>> = Shared.new_mutex(RemoteAssetCache.new())
+        defer Shared.release_mutex(move asset_cache)
+
+        // 1. SSR HTML includes modulepreload hints and &since=<ver> on SSE URL.
+        let req_html = HttpRequest {
+            method: "GET",
+            raw_target: "/remote?token=${tok}",
+            path: "/remote",
+            query_raw: "token=${tok}",
+        }
+        let resp_html = handle_remote(cfg, router, pair_slot, asset_cache, req_html)?
+        let html_str = match move resp_html {
+            .Regular { body, .. } => std.text.from_utf8_lossy(body.view_of()),
+            _ => "",
+        }
+        assert html_str.contains("rel=\"modulepreload\"")
+        assert html_str.contains("&amp;since=") || html_str.contains("&since=")
+
+        // 2. Static asset serves pre-compressed gzip when Accept-Encoding: gzip is present.
+        let tag = test_remote_asset_tag(tmp.path(), "page.css")
+        let req_gz = HttpRequest {
+            method: "GET",
+            raw_target: "/remote/page.css?v=${tag}",
+            path: "/remote/page.css",
+            query_raw: "v=${tag}",
+            headers: [HttpHeader { name: "Accept-Encoding", value: "gzip, deflate" }],
+        }
+        let resp_gz = handle_remote(cfg, router, pair_slot, asset_cache, req_gz)?
+        match move resp_gz {
+            .Regular { status, headers, body, .. } => {
+                assert status == 200u16
+                let has_ce = false
+                for h in headers {
+                    if std.text.ascii_lower_str(h.name) == "content-encoding" && h.value == "gzip" {
+                        has_ce = true
+                    }
+                }
+                assert has_ce
+                assert body.len() < css_bytes.len()
+                let decoded = std.compress.gzip.decompress(body.view_of(), 65_536u64)?
+                assert decoded == css_bytes
+            }
+            _ => assert false,
+        }
+
+        // 3. Conditional GET returns 304 Not Modified directly from asset cache.
+        let req_304 = HttpRequest {
+            method: "GET",
+            raw_target: "/remote/page.css?v=${tag}",
+            path: "/remote/page.css",
+            query_raw: "v=${tag}",
+            headers: [HttpHeader { name: "If-None-Match", value: "\"${tag}\"" }],
+        }
+        let resp_304 = handle_remote(cfg, router, pair_slot, asset_cache, req_304)?
+        match move resp_304 {
+            .Regular { status, .. } => assert status == 304u16,
+            _ => assert false,
+        }
+
+        // 4. PWA icon sets public Cache-Control instead of no-store.
+        let req_ico = HttpRequest {
+            method: "GET",
+            raw_target: "/remote/pwa/icon.svg?token=${tok}",
+            path: "/remote/pwa/icon.svg",
+            query_raw: "token=${tok}",
+        }
+        let resp_ico = handle_remote(cfg, router, pair_slot, asset_cache, req_ico)?
+        match move resp_ico {
+            .Regular { status, headers, .. } => {
+                assert status == 200u16
+                let has_cc = false
+                for h in headers {
+                    if std.text.ascii_lower_str(h.name) == "cache-control" && h.value.contains("max-age=") {
+                        has_cc = true
+                    }
+                }
+                assert has_cc
+            }
+            _ => assert false,
+        }
     }
 }

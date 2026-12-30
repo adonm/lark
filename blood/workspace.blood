@@ -6,6 +6,9 @@ Workspace {
         Grant { via: ["deltachat", "mail_tls"], caps: [.Clock, .Fs, .Net, .Random] }
         Grant { via: ["deltachat", "openpgp"], caps: [.Random] }
         Grant { via: ["deltachat", "smtp"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["bloodstream", "bs_cast"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["bloodstream", "bs_cast", "tls12"], caps: [.Fs] }
+        Grant { via: ["bloodstream", "bs_dlna"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]

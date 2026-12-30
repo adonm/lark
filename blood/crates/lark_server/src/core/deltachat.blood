@@ -164,6 +164,59 @@ pub fn transcribe_voice_wav(
     }
 }
 
+priv fn strip_marker_ci(text: str, marker_lower: str) -> (str, bool) {
+    let low = std.text.lower(text)
+    if !low.contains(marker_lower) {
+        return (text.clone(), false)
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let mlen = marker_lower.len()
+    let pos: u64 = 0u64
+    let found = false
+    while pos < n {
+        match (try low.find_from(marker_lower, pos)) {
+            .Ok(idx) => {
+                found = true
+                if idx > pos {
+                    let chunk: view str = text[pos..idx]
+                    out.push_str(chunk)
+                }
+                pos = idx + mlen
+            }
+            .Err(_) => {
+                let tail: view str = text[pos..n]
+                out.push_str(tail)
+                break
+            }
+        }
+    }
+    (out.to_str() ?? "", found)
+}
+
+/// Strips voice-only `[confirm]`, `[done]`, and `[silent]` control markers from outgoing
+/// Delta Chat replies (converting bare `[confirm]` to `"Done."` and suppressing `[silent]`).
+pub fn sanitize_dc_reply(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let (s1, had_silent) = strip_marker_ci(trimmed, "[silent]")
+    let (s2, had_confirm) = strip_marker_ci(s1, "[confirm]")
+    let (s3, _had_done) = strip_marker_ci(s2, "[done]")
+    let cleaned = s3.trim()
+    if had_silent && cleaned.is_empty() {
+        return .None
+    }
+    if cleaned.is_empty() {
+        if had_confirm {
+            return .Some("Done.")
+        }
+        return .None
+    }
+    .Some(cleaned)
+}
+
 /// Inbound verified message envelope handed from `blood-mail` (`deltachat`) to `DcService.handle_incoming`.
 pub struct DcInboundMessage {
     pub contact: DcContact,
@@ -241,8 +294,8 @@ pub fn DcService.handle_incoming(
         is_private,
         contact_id: msg.contact.id,
     })
-    let .Some(reply) = reply_opt else { return true }
-    if reply.trim().is_empty() { return true }
+    let .Some(raw_reply) = reply_opt else { return true }
+    let .Some(reply) = sanitize_dc_reply(raw_reply) else { return true }
 
     if (try db.append_message(lark_db.Message {
         id: "dc:${msg.contact.id}:${msg.now_ms}:reply",

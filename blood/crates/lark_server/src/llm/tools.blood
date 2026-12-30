@@ -98,11 +98,12 @@ pub struct ToolContext {
     pub now_ms: Option<i64> = .None,
     pub tz_offset_secs: Option<i32> = .None,
     pub tz_name: Option<str> = .None,
+    pub is_private: bool = false,
 }
 
 /// Host callback service wired by `lark_core` (or tests) to handle hardware, timer,
-/// speech, phase indicator, and change-notification side effects from the 7 native Lark tools.
-pub service ToolHost default ToolHost.Unwired {
+/// speech, phase indicator, and change-notification side effects from the native Lark tools.
+pub shareable service ToolHost default ToolHost.Unwired {
     fn on_emit(event: EmitEvent) fails { LlmError };
     fn on_tool_phase(station_id: str, phase: str);
     fn audio_metronome(station_id: str, bpm: i64, beats: i64, duration_s: i64) -> str fails { LlmError };
@@ -127,6 +128,14 @@ pub service ToolHost default ToolHost.Unwired {
     fn on_memory_change();
     fn on_station_updated(session_id: str, station: lark_db.Station);
     fn on_household_updated(household: lark_db.HouseholdSettings);
+    fn media_search(query: str, limit: u64) -> str fails { LlmError };
+    fn media_play(req: MediaToolPlayRequest) -> str fails { LlmError };
+    fn media_control(target: str, station_id: str, action: str, value: f64) -> str fails { LlmError };
+    fn media_discover() -> str fails { LlmError };
+    fn media_playback_snapshot() -> str;
+    fn youtube_search(query: str, limit: u64) -> str fails { LlmError };
+    fn youtube_feed(feed: str, limit: u64) -> str fails { LlmError };
+    fn youtube_play(req: YouTubeToolPlayRequest) -> str fails { LlmError };
 }
 
 /// Default `ToolHost` layer where optional hardware/timer backends report unavailable
@@ -186,6 +195,30 @@ pub layer ToolHost.Unwired: ToolHost {
     fn on_memory_change() {}
     fn on_station_updated(_session_id: str, _station: lark_db.Station) {}
     fn on_household_updated(_household: lark_db.HouseholdSettings) {}
+    fn media_search(_query: str, _limit: u64) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "media search is unavailable" }
+    }
+    fn media_play(_req: MediaToolPlayRequest) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "media playback is unavailable" }
+    }
+    fn media_control(_target: str, _station_id: str, _action: str, _value: f64) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "media control is unavailable" }
+    }
+    fn media_discover() -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "media discovery is unavailable" }
+    }
+    fn media_playback_snapshot() -> str {
+        "[]"
+    }
+    fn youtube_search(_query: str, _limit: u64) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "YouTube search is unavailable" }
+    }
+    fn youtube_feed(_feed: str, _limit: u64) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "YouTube feeds are unavailable" }
+    }
+    fn youtube_play(_req: YouTubeToolPlayRequest) -> str fails { LlmError } {
+        fail LlmError.ToolInput { msg: "YouTube playback is unavailable" }
+    }
 }
 
 // ---- Memory scope & station target resolution -------------------------------
@@ -332,6 +365,33 @@ priv fn resolve_local_timezone(
         return (time.TimeZone.fixed(off.to_i32(), "local"), "local")
     }
     (time.TimeZone.utc(), "UTC")
+}
+
+/// Detects the host's local UTC offset (seconds) and abbreviation once at startup (or per tool call)
+/// so repeated clock and timer formatting avoids re-reading `/etc/localtime` from disk.
+pub fn detect_local_timezone(epoch_ms: i64) -> (Option<i32>, Option<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: epoch_ms * 1_000_000i64 }
+    let etc_tz: Option<time.TimeZone> = try {
+        let bytes = std.sys.Fs.read("/etc/localtime")?
+        .Some(time.TimeZone.parse(bytes.view_of())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        time.TzError { .. } => .None,
+    }
+    if etc_tz is .Some(tz) {
+        let info = tz.offset_at_timestamp(ts)
+        let label = if info.abbrev.is_empty() { "local" } else { info.abbrev }
+        return (.Some(info.offset_secs), .Some(label))
+    }
+    let off_opt: Option<i64> = try {
+        .Some(std.sys.Clock.zone_offset(ts)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if off_opt is .Some(off) {
+        return (.Some(off.to_i32()), .Some("local"))
+    }
+    (.Some(0i32), .Some("UTC"))
 }
 
 /// Computes local wall-clock parts for `epoch_ms` using `pkg/time`.
@@ -613,6 +673,9 @@ priv fn run_emit_tool(
     ctx: ToolContext,
     mut db: lark_db.LarkDb,
 ) -> ToolResult needs { ToolHost, std.sys.Fs } fails { LlmError } {
+    if ctx.is_private {
+        fail LlmError.ToolInput { msg: "lark_emit is disabled during private turns" }
+    }
     let obj = expect_json_object(args_json, "emit")?
     check_only_keys(obj, EMIT_KEYS, "emit")?
     let raw_to = opt_str_field(obj, "to", "emit", 0u64, 128u64)?
@@ -939,6 +1002,9 @@ priv fn execute_tool_inner(
     }
     if canon == "calc" {
         return run_calc_tool(args_json, ctx)?
+    }
+    if canon == "media" {
+        return run_media_tool(args_json, ctx)?
     }
     if canon == "run" {
         if !allow_run {

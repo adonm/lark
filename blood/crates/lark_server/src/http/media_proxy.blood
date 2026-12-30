@@ -1,0 +1,2360 @@
+/// Dedicated LAN-only HTTP media, HLS, and subtitle caching & eager-prefetching proxy for TV casting.
+///
+/// Runs on its own `http.BoundServer` listener (default `:8767`, separate from `:8765` so
+/// `opentunnel` never exposes it to the public internet), guarded by a per-process 128-bit
+/// random URL prefix `/s/<secret>/bloodstream/...`, with:
+/// - A bounded 96 MiB LRU byte cache (`cache.Cache`) shared across media blocks, HLS playlists,
+///   HLS segments, and converted subtitles;
+/// - Per-token `MediaMeta` redirect & `HEAD` metadata caching;
+/// - Fixed 2 MiB block-aligned upstream range fetching with `std.sync.WaitFlag` in-flight
+///   deduplication and up to 4 MiB assembled `206 Partial Content` replies;
+/// - Background `std.sync.Channel<PrefetchJob>` read-ahead prefetch workers (with seek-generation
+///   cancellation) for both byte-range MP4/MKV streams and rewritten HLS playlists/segments.
+namespace lark_http
+
+pub const MEDIA_PROXY_CACHE_MAX_BYTES: u64 = 96u64 * 1024u64 * 1024u64
+pub const MEDIA_PROXY_BLOCK_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+pub const MEDIA_PROXY_REPLY_WINDOW_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const MEDIA_PROXY_PREFETCH_AHEAD: u64 = 4u64
+pub const MEDIA_PROXY_HLS_PREFETCH_AHEAD: u64 = 3u64
+
+priv const MEDIA_PROXY_MAX_WORKERS: u64 = 8u64
+priv const MEDIA_PROXY_PREFETCH_WORKERS: u64 = 3u64
+priv const MEDIA_PROXY_MAX_IN_FLIGHT: u64 = 32u64
+priv const MEDIA_PROXY_MAX_RESPONSE_BYTES: u64 = 18u64 * 1024u64 * 1024u64
+priv const MEDIA_PROXY_MAX_HLS_SEGMENT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MEDIA_PROXY_MAX_WHOLE_FILE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const MEDIA_PROXY_HLS_LIVE_TTL_NS: u64 = 10_000_000_000u64
+priv const MEDIA_PROXY_IN_FLIGHT_WAIT_NS: u64 = 15_000_000_000u64
+priv const MEDIA_PROXY_PREFETCH_QUEUE_CAP: u64 = 128u64
+priv const MEDIA_PROXY_SEEK_JUMP_BLOCKS: u64 = 6u64
+priv const MEDIA_PROXY_CACHE_MAX_ENTRIES: u64 = 4_096u64
+priv const MEDIA_PROXY_IDLE_MS: u64 = 30_000u64
+priv const MEDIA_PROXY_WRITE_MS: u64 = 60_000u64
+priv const MEDIA_PROXY_TICK_MS: u64 = 250u64
+priv const MEDIA_PROXY_DRAIN_MS: u64 = 2_000u64
+priv const HLS_APPLE_USER_AGENT: str = "AppleCoreMedia/1.0.0.21O771"
+
+/// Tunable budgets for `MediaProxyCache` (defaults match the 96 MiB / 2 MiB / 4 MiB production limits).
+@derive(std.Eq, std.Show, Copy)
+pub struct MediaProxyCacheConfig {
+    pub max_bytes: u64 = MEDIA_PROXY_CACHE_MAX_BYTES,
+    pub block_bytes: u64 = MEDIA_PROXY_BLOCK_BYTES,
+    pub reply_window_bytes: u64 = MEDIA_PROXY_REPLY_WINDOW_BYTES,
+    pub prefetch_ahead: u64 = MEDIA_PROXY_PREFETCH_AHEAD,
+    pub hls_prefetch_ahead: u64 = MEDIA_PROXY_HLS_PREFETCH_AHEAD,
+    pub hls_live_ttl_ns: u64 = MEDIA_PROXY_HLS_LIVE_TTL_NS,
+}
+
+/// Cached per-token stream metadata populated on initial `HEAD` or first chunk fetch.
+@derive(std.Eq, std.Show)
+pub struct MediaMeta {
+    pub final_url: str,
+    pub total_size: Option<u64> = .None,
+    pub content_type: str = "",
+    pub accept_ranges: bool = true,
+    pub probed: bool = false,
+}
+
+/// Registered rewritten HLS sub-resource (variant/rendition playlist, init map, key, or segment).
+@derive(std.Eq, std.Show)
+pub struct HlsSubEntry {
+    pub sub_id: str,
+    pub upstream_url: str,
+    pub filename: str,
+    pub is_playlist: bool,
+    pub playlist_scope: str = "",
+    pub seq_index: Option<u64> = .None,
+}
+
+/// Parsed secret-prefixed LAN proxy route.
+@derive(std.Eq, std.Show)
+pub enum MediaProxyRoute {
+    Media { token: str, filename: str },
+    Subtitle { token: str, filename: str },
+    HlsSub { token: str, sub_id: str, filename: str },
+}
+
+/// Result of parsing an incoming `Range` header against optional known file size.
+@derive(std.Eq, std.Show, Copy)
+pub enum ParsedProxyRange {
+    Window { start: u64, end: u64, is_partial: bool },
+    NeedTotalForSuffix { suffix_len: u64 },
+    Unsatisfiable,
+}
+
+/// Background read-ahead prefetch work item.
+pub enum PrefetchJob {
+    MediaBlock {
+        entry: bs_proxy.ProxyEntry,
+        block_idx: u64,
+        seek_gen: u64,
+    },
+    HlsSegment {
+        token: str,
+        sub_id: str,
+        upstream_url: str,
+    },
+}
+
+/// Shareable bounded MPMC prefetch queue backed by `std.sync.Channel<PrefetchJob>`.
+pub linear struct PrefetchQueue {
+    priv ch: Shared<std.sync.Channel<PrefetchJob>>,
+}
+
+pub fn PrefetchQueue.new(cap: u64 = MEDIA_PROXY_PREFETCH_QUEUE_CAP) -> PrefetchQueue {
+    PrefetchQueue {
+        ch: Shared.new<std.sync.Channel<PrefetchJob>>(std.sync.Channel.new<PrefetchJob>(cap)),
+    }
+}
+
+pub fn PrefetchQueue.share(q: PrefetchQueue) -> PrefetchQueue {
+    PrefetchQueue { ch: q.ch.share() }
+}
+
+pub fn PrefetchQueue.try_enqueue(q: PrefetchQueue, job: PrefetchJob) -> bool {
+    Shared.with<std.sync.Channel<PrefetchJob>, bool>(q.ch) { ch =>
+        match ch.try_send(job.clone()) {
+            .Ok(()) => true,
+            .Err(_) => false,
+        }
+    }
+}
+
+pub fn PrefetchQueue.recv(q: PrefetchQueue) -> Option<PrefetchJob> {
+    Shared.with<std.sync.Channel<PrefetchJob>, Option<PrefetchJob>>(q.ch) { ch =>
+        match (try ch.recv()) {
+            .Ok(job) => .Some(job),
+            .Err(std.sync.ChannelClosed { .. }) => .None,
+        }
+    }
+}
+
+pub fn PrefetchQueue.close(q: PrefetchQueue) {
+    Shared.with<std.sync.Channel<PrefetchJob>, ()>(q.ch) { ch =>
+        ch.close()
+    }
+}
+
+pub fn PrefetchQueue.release(move q: PrefetchQueue) {
+    let PrefetchQueue { ch } = move q
+    Shared.release_with<std.sync.Channel<PrefetchJob>>(move ch) { move inner =>
+        std.sync.Channel.release<PrefetchJob>(move inner)
+    }
+}
+
+priv fn release_prefetch_opt(move opt: Option<PrefetchQueue>) {
+    if move opt is .Some(q) {
+        PrefetchQueue.release(move q)
+    }
+}
+
+priv struct CachedPayload {
+    bytes: Vec<u8>,
+    content_type: str = "",
+}
+
+@derive(Copy)
+priv struct StreamCursor {
+    seek_gen: u64 = 0u64,
+    last_block: u64 = 0u64,
+    initialized: bool = false,
+}
+
+priv struct HlsTokenMap {
+    next_id: u64 = 0u64,
+    by_id: Map<str, HlsSubEntry>,
+    id_by_url: Map<str, str>,
+    seq_to_id: Map<str, str>,
+}
+
+priv fn new_hls_token_map() -> HlsTokenMap {
+    HlsTokenMap {
+        next_id: 0u64,
+        by_id: Map.new(),
+        id_by_url: Map.new(),
+        seq_to_id: Map.new(),
+    }
+}
+
+priv linear struct InFlightSlot {
+    key: str,
+    flag: Shared<std.sync.WaitFlag>,
+}
+
+priv linear enum InFlightClaim {
+    Leader(Shared<std.sync.WaitFlag>),
+    Waiter(Shared<std.sync.WaitFlag>),
+}
+
+priv linear struct MediaProxyCacheState {
+    blobs: Option<cache.Cache<str, CachedPayload>>,
+    token_keys: Map<str, Vec<str>>,
+    active_tokens: Map<str, bool>,
+    meta_map: Map<str, MediaMeta>,
+    cursors: Map<str, StreamCursor>,
+    hls_maps: Map<str, HlsTokenMap>,
+    in_flight: Vec<InFlightSlot>,
+    seen_eviction_gen: u64,
+}
+
+/// Thread-safe, byte-bounded LRU cache and in-flight coalescing state for `MediaProxyServer`.
+pub linear struct MediaProxyCache {
+    priv state: Shared<Mutex<MediaProxyCacheState>>,
+    priv cfg: MediaProxyCacheConfig,
+}
+
+priv fn build_blob_cache(max_bytes: u64) -> Option<cache.Cache<str, CachedPayload>> {
+    let eff_bytes = if max_bytes == 0u64 { MEDIA_PROXY_CACHE_MAX_BYTES } else { max_bytes }
+    let ccfg = cache.Config {
+        max_entries: MEDIA_PROXY_CACHE_MAX_ENTRIES,
+        max_weight: eff_bytes,
+        policy: cache.Policy.Lru,
+    }
+    (try cache.Cache.new<str, CachedPayload>(ccfg)).ok()
+}
+
+priv fn blobs_contains_at(blobs: Option<cache.Cache<str, CachedPayload>>, key: str, now_ns: u64) -> bool {
+    match blobs {
+        .Some(c) => c.contains_at(key, now_ns),
+        .None => false,
+    }
+}
+
+priv fn blobs_contains(blobs: Option<cache.Cache<str, CachedPayload>>, key: str) -> bool {
+    match blobs {
+        .Some(c) => c.contains(key),
+        .None => false,
+    }
+}
+
+pub fn MediaProxyCache.new(config: MediaProxyCacheConfig = MediaProxyCacheConfig {}) -> MediaProxyCache {
+    let norm = MediaProxyCacheConfig {
+        max_bytes: if config.max_bytes == 0u64 { MEDIA_PROXY_CACHE_MAX_BYTES } else { config.max_bytes },
+        block_bytes: if config.block_bytes == 0u64 { MEDIA_PROXY_BLOCK_BYTES } else { config.block_bytes },
+        reply_window_bytes: if config.reply_window_bytes == 0u64 { MEDIA_PROXY_REPLY_WINDOW_BYTES } else { config.reply_window_bytes },
+        prefetch_ahead: config.prefetch_ahead,
+        hls_prefetch_ahead: config.hls_prefetch_ahead,
+        hls_live_ttl_ns: if config.hls_live_ttl_ns == 0u64 { MEDIA_PROXY_HLS_LIVE_TTL_NS } else { config.hls_live_ttl_ns },
+    }
+    let st = MediaProxyCacheState {
+        blobs: build_blob_cache(norm.max_bytes),
+        token_keys: Map.new(),
+        active_tokens: Map.new(),
+        meta_map: Map.new(),
+        cursors: Map.new(),
+        hls_maps: Map.new(),
+        in_flight: Vec.new_linear(),
+        seen_eviction_gen: 0u64,
+    }
+    MediaProxyCache {
+        state: Shared.new_mutex(move st),
+        cfg: norm,
+    }
+}
+
+pub fn MediaProxyCache.share(c: MediaProxyCache) -> MediaProxyCache {
+    MediaProxyCache {
+        state: c.state.share(),
+        cfg: c.cfg,
+    }
+}
+
+pub fn MediaProxyCache.release(move c: MediaProxyCache) {
+    let MediaProxyCache { state, .. } = move c
+    Shared.release_mutex_with(move state) { move st =>
+        let MediaProxyCacheState { in_flight, .. } = move st
+        in_flight.drain_with { move slot =>
+            let InFlightSlot { flag, .. } = move slot
+            Shared.with<std.sync.WaitFlag, ()>(flag) { wf => wf.notify_all() }
+            Shared.release<std.sync.WaitFlag>(move flag)
+        }
+    }
+}
+
+pub fn MediaProxyCache.lookup_meta(c: MediaProxyCache, token: str) -> Option<MediaMeta> {
+    Shared.with_mutex(c.state) { mut st => st.meta_map.lookup(token) }
+}
+
+pub fn MediaProxyCache.lookup_hls_sub(c: MediaProxyCache, token: str, sub_id: str) -> Option<HlsSubEntry> {
+    Shared.with_mutex(c.state) { mut st =>
+        if st.hls_maps.get_view(token) is .Some(hm) {
+            hm.by_id.lookup(sub_id)
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn purge_token_locked(mut st: MediaProxyCacheState, token: str) {
+    let _ = st.active_tokens.remove(token)
+    let _ = st.meta_map.remove(token)
+    let _ = st.cursors.remove(token)
+    let _ = st.hls_maps.remove(token)
+    if st.token_keys.remove(token) is .Some(keys) {
+        if std.mem.replace(mut st.blobs, .None) is .Some(b) {
+            for k in keys {
+                let _ = b.remove(k)
+            }
+            st.blobs = .Some(b)
+        }
+    }
+}
+
+/// Synchronizes token evictions recorded by `router` (on `stop` or new playback) into `cache`.
+pub fn MediaProxyCache.sync_evictions(c: MediaProxyCache, router: lark_core.Router) {
+    let seen = Shared.with_mutex(c.state) { mut st => st.seen_eviction_gen }
+    let (next_gen, evicted) = router.drain_media_proxy_evictions(seen)
+    if next_gen == seen && evicted.is_empty() {
+        return
+    }
+    Shared.with_mutex(c.state) { mut st =>
+        if next_gen > st.seen_eviction_gen {
+            st.seen_eviction_gen = next_gen
+        }
+        for tok in evicted {
+            purge_token_locked(mut st, tok)
+        }
+    }
+}
+
+priv fn blob_weight(bytes: [u8]) -> u64 {
+    std.num.max(1u64, bytes.len())
+}
+
+priv fn track_token_key_locked(mut st: MediaProxyCacheState, token: str, key: str) {
+    if st.token_keys.get_view(token) is .Some(existing) {
+        if existing.len() >= 128u64 {
+            // Compact stale keys that were already evicted by LRU so the index stays tiny.
+            let live: Vec<str> = []
+            for k in existing {
+                if k != key && blobs_contains(st.blobs, k) {
+                    live.push(k.clone())
+                }
+            }
+            live.push(key.clone())
+            st.token_keys.insert(token.clone(), live)
+            return
+        }
+        for k in existing {
+            if k == key {
+                return
+            }
+        }
+    }
+    let idx = st.token_keys.ensure(token.clone(), [])
+    st.token_keys.push_at(idx, key.clone())
+}
+
+priv fn cache_put_blob(
+    c: MediaProxyCache,
+    token: str,
+    key: str,
+    move payload: CachedPayload,
+    ttl_ns: Option<u64>,
+    now_ns: u64,
+) {
+    let w = blob_weight(payload.bytes.view_of())
+    Shared.with_mutex(c.state) { mut st =>
+        st.active_tokens.insert(token.clone(), true)
+        if std.mem.replace(mut st.blobs, .None) is .Some(b) {
+            match ttl_ns {
+                .Some(ttl) => {
+                    let _ = b.put_weighted_with_ttl(key.clone(), move payload, w, ttl, now_ns)
+                }
+                .None => {
+                    let _ = b.put_weighted_at(key.clone(), move payload, w, now_ns)
+                }
+            }
+            st.blobs = .Some(b)
+        }
+        track_token_key_locked(mut st, token, key)
+    }
+}
+
+priv fn cache_get_blob(c: MediaProxyCache, key: str, now_ns: u64) -> Option<CachedPayload> {
+    Shared.with_mutex(c.state) { mut st =>
+        match std.mem.replace(mut st.blobs, .None) {
+            .Some(b) => {
+                let res = b.get_at(key, now_ns)
+                st.blobs = .Some(b)
+                res
+            }
+            .None => .None,
+        }
+    }
+}
+
+priv fn cache_is_in_flight_locked(st: MediaProxyCacheState, key: str) -> bool {
+    let slots = st.in_flight.view_linear()
+    for i in 0u64..slots.len() {
+        if slots[i].key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn try_claim_in_flight(c: MediaProxyCache, key: str) -> InFlightClaim {
+    Shared.with_mutex(c.state) { mut st =>
+        let slots = st.in_flight.view_linear()
+        for i in 0u64..slots.len() {
+            if slots[i].key == key {
+                return InFlightClaim.Waiter(slots[i].flag.share())
+            }
+        }
+        let wf = Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        st.in_flight.push_linear(InFlightSlot {
+            key: key.clone(),
+            flag: wf.share(),
+        })
+        InFlightClaim.Leader(move wf)
+    }
+}
+
+priv fn finish_in_flight(c: MediaProxyCache, key: str, move leader_flag: Shared<std.sync.WaitFlag>) {
+    Shared.with_mutex(c.state) { mut st =>
+        let old = std.mem.replace(mut st.in_flight, Vec.new_linear())
+        let removed = false
+        old.drain_with { move slot =>
+            if !removed && slot.key == key {
+                removed = true
+                let InFlightSlot { flag, .. } = move slot
+                Shared.release<std.sync.WaitFlag>(move flag)
+            } else {
+                st.in_flight.push_linear(move slot)
+            }
+        }
+    }
+    Shared.with<std.sync.WaitFlag, ()>(leader_flag) { wf => wf.notify_all() }
+    Shared.release<std.sync.WaitFlag>(move leader_flag)
+}
+
+priv fn wait_on_in_flight(move waiter_flag: Shared<std.sync.WaitFlag>) -> bool {
+    let woke = Shared.with<std.sync.WaitFlag, bool>(waiter_flag) { wf =>
+        wf.wait_timeout(MEDIA_PROXY_IN_FLIGHT_WAIT_NS)
+    }
+    Shared.release<std.sync.WaitFlag>(move waiter_flag)
+    woke
+}
+
+/// Shareable control handle for `MediaProxyServer`.
+pub linear struct MediaProxyHandle {
+    priv inner: http.ServerHandle,
+}
+
+pub fn MediaProxyHandle.share(h: MediaProxyHandle) -> MediaProxyHandle {
+    MediaProxyHandle { inner: h.inner.share() }
+}
+
+pub fn MediaProxyHandle.bound_port(h: MediaProxyHandle) -> u16 {
+    h.inner.port()
+}
+
+pub fn MediaProxyHandle.shutdown(h: MediaProxyHandle) {
+    h.inner.shutdown()
+}
+
+pub fn MediaProxyHandle.release(move h: MediaProxyHandle) {
+    let MediaProxyHandle { inner } = move h
+    inner.release()
+}
+
+/// Linear owner of the dedicated LAN-only media proxy `http.BoundServer`.
+pub linear struct MediaProxyServer {
+    priv bound: http.BoundServer,
+    priv handle: http.ServerHandle,
+    priv router: lark_core.Router,
+}
+
+priv fn generate_proxy_secret() -> str needs { std.sys.Random } {
+    match (try std.sys.Random.bytes(16u64)) {
+        .Ok(raw) => std.enc.hex_str(raw.view_of()),
+        .Err(_) => "larkproxy0000000000000000",
+    }
+}
+
+priv fn bind_proxy_listener(host: str, port: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let primary_addr = parse_bind_addr(host, port)?
+    let listen_opts = std.sys.ListenOptions { reuse_addr: true, backlog: 64i32 }
+    let listener = match (try std.sys.Net.listen(primary_addr, listen_opts)) {
+        .Ok(fd) => fd,
+        .Err(err) => {
+            if port == 0u16 { fail err }
+            let fallback_addr = parse_bind_addr(host, 0u16)?
+            std.sys.Net.listen(fallback_addr, listen_opts)?
+        }
+    }
+    let bound_port = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+    (move listener, bound_port)
+}
+
+/// Binds the dedicated LAN media proxy listener and registers its port + random secret on `router`.
+pub fn MediaProxyServer.start(
+    host: str,
+    port: u16,
+    move router: lark_core.Router,
+) -> MediaProxyServer needs { std.sys.Net, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let (listener, bound_port) = match (try bind_proxy_listener(host, port)) {
+        .Ok(pair) => (move pair.0, pair.1),
+        .Err(e) => {
+            lark_core.Router.release(move router)
+            fail e
+        }
+    }
+    let secret = generate_proxy_secret()
+    router.configure_media_proxy(bound_port, secret)
+
+    let srv_cfg = http.ServerConfig {
+        port: bound_port,
+        config: http.Config {
+            max_body: 4_096u64,
+            idle_ms: MEDIA_PROXY_IDLE_MS,
+            write_ms: MEDIA_PROXY_WRITE_MS,
+            linger_ms: 250u64,
+        },
+        max_conns: 32u64,
+        tick_ms: .Some(MEDIA_PROXY_TICK_MS),
+        drain_ms: MEDIA_PROXY_DRAIN_MS,
+    }
+    let (bound, handle) = http.BoundServer.from_listener(
+        move listener,
+        http.BoundAddr.Tcp { addr: 0u32, port: bound_port },
+        move srv_cfg,
+    )
+    MediaProxyServer {
+        bound: move bound,
+        handle: move handle,
+        router: move router,
+    }
+}
+
+pub fn MediaProxyServer.bound_port(srv: MediaProxyServer) -> u16 {
+    srv.handle.port()
+}
+
+pub fn MediaProxyServer.handle(srv: MediaProxyServer) -> MediaProxyHandle {
+    MediaProxyHandle { inner: srv.handle.share() }
+}
+
+pub fn MediaProxyServer.into_slot(move srv: MediaProxyServer) -> Shared<Mutex<Option<MediaProxyServer>>> {
+    Shared.new_mutex(.Some(move srv))
+}
+
+pub fn MediaProxyServer.close(move srv: MediaProxyServer) needs { std.sys.Net, std.sys.Fs } {
+    let MediaProxyServer { bound, handle, router } = move srv
+    handle.shutdown()
+    bound.close()
+    handle.release()
+    lark_core.Router.release(move router)
+}
+
+pub fn release_media_proxy_slot(move slot: Shared<Mutex<Option<MediaProxyServer>>>) needs { std.sys.Net, std.sys.Fs } {
+    Shared.release_mutex_with(move slot) { move opt =>
+        if move opt is .Some(srv) {
+            MediaProxyServer.close(move srv)
+        }
+    }
+}
+
+pub fn serve_media_proxy_slot(move slot: Shared<Mutex<Option<MediaProxyServer>>>)
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    defer release_media_proxy_slot(move slot)
+    let taken = Shared.with_mutex(slot) { mut opt => std.mem.replace(mut opt, .None) }
+    if move taken is .Some(srv) {
+        srv.serve()
+    }
+}
+
+// ---- Route, Range, and Header Parsing Helpers ----
+
+/// Parses `/s/<secret>/bloodstream/{media,sub}/<token>/<filename>` and
+/// `/s/<secret>/bloodstream/hls/<token>/<sub_id>/<filename>`.
+pub fn parse_secret_proxy_path(path: str) -> Option<(str, MediaProxyRoute)> {
+    let prefix = "/s/"
+    if !path.starts_with(prefix) { return .None }
+    let rest_v: view str = path[prefix.len()..path.len()]
+    let rest = rest_v.to_owned()
+    let slash_idx = match (try rest.find("/")) {
+        .Ok(i) => i,
+        .Err(_) => return .None,
+    }
+    if slash_idx == 0u64 { return .None }
+    let secret_v: view str = rest[0u64..slash_idx]
+    let secret = secret_v.to_owned()
+    let tail_v: view str = rest[slash_idx..rest.len()]
+    let tail = tail_v.to_owned()
+
+    let hls_prefix = "/bloodstream/hls/"
+    if tail.starts_with(hls_prefix) {
+        let hrest_v: view str = tail[hls_prefix.len()..tail.len()]
+        let hrest = hrest_v.to_owned()
+        let .Some(tok_pair) = bs_core.split_byte(hrest, '/') else {
+            return .None
+        }
+        if tok_pair.0.is_empty() || tok_pair.1.is_empty() {
+            return .None
+        }
+        let (sub_id, filename) = match bs_core.split_byte(tok_pair.1, '/') {
+            .Some(sp) => (sp.0, sp.1),
+            .None => (tok_pair.1, ""),
+        }
+        if sub_id.is_empty() {
+            return .None
+        }
+        return .Some((secret, MediaProxyRoute.HlsSub {
+            token: tok_pair.0,
+            sub_id,
+            filename,
+        }))
+    }
+
+    match bs_proxy.parse_route(tail) {
+        .Some(.Media { token, filename }) => .Some((secret, MediaProxyRoute.Media { token, filename })),
+        .Some(.Subtitle { token, filename }) => .Some((secret, MediaProxyRoute.Subtitle { token, filename })),
+        .None => .None,
+    }
+}
+
+priv fn parse_u64_strict(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_content_range_total(header: str) -> Option<u64> {
+    let slash_idx = match (try header.find("/")) {
+        .Ok(i) => i,
+        .Err(_) => return .None,
+    }
+    if slash_idx + 1u64 >= header.len() { return .None }
+    let tail_v: view str = header[slash_idx + 1u64..header.len()]
+    let tail = tail_v.to_owned().trim()
+    if tail == "*" { return .None }
+    parse_u64_strict(tail)
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn window_end_for_start(start: u64, window_bytes: u64) -> u64 {
+    let span = if window_bytes == 0u64 { MEDIA_PROXY_REPLY_WINDOW_BYTES } else { window_bytes }
+    saturating_add_u64(start, span - 1u64)
+}
+
+/// Parses an incoming HTTP `Range` header against optional `known_total` and clamps the served
+/// window to `window_bytes` (default 4 MiB). Uses `http.parse_byte_range` whenever `known_total`
+/// is known.
+pub fn parse_proxy_range(
+    range_hdr: Option<str>,
+    known_total: Option<u64>,
+    window_bytes: u64 = MEDIA_PROXY_REPLY_WINDOW_BYTES,
+) -> ParsedProxyRange {
+    let eff_win = if window_bytes == 0u64 { MEDIA_PROXY_REPLY_WINDOW_BYTES } else { window_bytes }
+    match range_hdr {
+        .None => match known_total {
+            .Some(total) => {
+                if total == 0u64 {
+                    return ParsedProxyRange.Window { start: 0u64, end: 0u64, is_partial: false }
+                }
+                let max_end = total - 1u64
+                if total <= eff_win {
+                    ParsedProxyRange.Window { start: 0u64, end: max_end, is_partial: false }
+                } else {
+                    ParsedProxyRange.Window { start: 0u64, end: eff_win - 1u64, is_partial: true }
+                }
+            }
+            .None => ParsedProxyRange.Window { start: 0u64, end: eff_win - 1u64, is_partial: false },
+        },
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                return parse_proxy_range(.None, known_total, eff_win)
+            }
+            if known_total is .Some(total) {
+                return match http.parse_byte_range(trimmed, total) {
+                    .None | .Ignore => parse_proxy_range(.None, .Some(total), eff_win),
+                    .Unsatisfiable => ParsedProxyRange.Unsatisfiable,
+                    .Satisfied(br) => {
+                        let req_len = br.end - br.start
+                        let serve_len = std.num.min(req_len, eff_win)
+                        ParsedProxyRange.Window {
+                            start: br.start,
+                            end: br.start + serve_len - 1u64,
+                            is_partial: true,
+                        }
+                    }
+                }
+            }
+            // Unknown total size: parse RFC 9110 `bytes=...` manually.
+            if trimmed.contains(",") {
+                return parse_proxy_range(.None, .None, eff_win)
+            }
+            let lower = bs_core.ascii_lower(trimmed)
+            if !lower.starts_with("bytes=") {
+                return parse_proxy_range(.None, .None, eff_win)
+            }
+            let spec_v: view str = trimmed[6u64..trimmed.len()]
+            let spec = spec_v.to_owned().trim()
+            let .Some(parts) = bs_core.split_byte(spec, '-') else {
+                return parse_proxy_range(.None, .None, eff_win)
+            }
+            let left = parts.0.trim()
+            let right = parts.1.trim()
+            if left.is_empty() {
+                let .Some(suffix_len) = parse_u64_strict(right) else {
+                    return parse_proxy_range(.None, .None, eff_win)
+                }
+                if suffix_len == 0u64 {
+                    return ParsedProxyRange.Unsatisfiable
+                }
+                return ParsedProxyRange.NeedTotalForSuffix { suffix_len }
+            }
+            let .Some(start) = parse_u64_strict(left) else {
+                return parse_proxy_range(.None, .None, eff_win)
+            }
+            let capped_end = window_end_for_start(start, eff_win)
+            if right.is_empty() {
+                return ParsedProxyRange.Window { start, end: capped_end, is_partial: true }
+            }
+            let .Some(end_req) = parse_u64_strict(right) else {
+                return parse_proxy_range(.None, .None, eff_win)
+            }
+            if end_req < start {
+                return parse_proxy_range(.None, .None, eff_win)
+            }
+            ParsedProxyRange.Window {
+                start,
+                end: std.num.min(end_req, capped_end),
+                is_partial: true,
+            }
+        }
+    }
+}
+
+priv fn is_hls_url(url: str) -> bool {
+    let base = match bs_core.split_byte(url, '?') {
+        .Some(p) => p.0,
+        .None => url.clone(),
+    }
+    let no_frag = match bs_core.split_byte(base, '#') {
+        .Some(p) => p.0,
+        .None => base,
+    }
+    bs_core.ascii_lower(bs_core.extension(no_frag)) == "m3u8"
+}
+
+priv fn is_hls_entry(entry: bs_proxy.ProxyEntry) -> bool {
+    if entry.filter_hls_h264 { return true }
+    let ct_l = bs_core.ascii_lower(entry.content_type)
+    if ct_l.contains("mpegurl") { return true }
+    if bs_core.ascii_lower(entry.filename).ends_with(".m3u8") { return true }
+    is_hls_url(entry.upstream_url)
+}
+
+priv fn head_sized_response(status: u16, content_type: str, size_opt: Option<u64>) -> http.Response {
+    let body = match size_opt {
+        .Some(sz) => http.Body.SizedEmpty(sz),
+        .None => http.Body.Empty,
+    }
+    http.Response {
+        status,
+        content_type: content_type.clone(),
+        headers: "",
+        body,
+    }
+}
+
+priv fn with_media_headers(move resp: http.Response, content_type: str, accept_ranges: bool) -> http.Response {
+    let out = resp
+        .with_content_type(content_type)
+        .with_header("transferMode.dlna.org", "Streaming")
+        .with_header("contentFeatures.dlna.org", bs_proxy.DLNA_CONTENT_FEATURES)
+        .with_header("Access-Control-Allow-Origin", "*")
+    if accept_ranges {
+        out.with_header("Accept-Ranges", "bytes")
+    } else {
+        out.with_header("Accept-Ranges", "none")
+    }
+}
+
+priv fn unsatisfiable_response(total_opt: Option<u64>) -> http.Response {
+    let cr = match total_opt {
+        .Some(t) => "bytes */${t}",
+        .None => "bytes */*",
+    }
+    http.Response.empty(416u16)
+        .with_header("Content-Range", cr)
+        .with_header("Accept-Ranges", "bytes")
+        .with_header("Access-Control-Allow-Origin", "*")
+}
+
+// ---- Media Metadata & Block Fetching + In-Flight Deduplication ----
+
+priv fn block_cache_key(token: str, block_idx: u64) -> str {
+    "blk:${token}:${block_idx}"
+}
+
+priv fn resolve_meta_for_entry(cache: MediaProxyCache, entry: bs_proxy.ProxyEntry) -> MediaMeta {
+    match cache.lookup_meta(entry.token) {
+        .Some(m) => m,
+        .None => MediaMeta {
+            final_url: entry.upstream_url.clone(),
+            total_size: if entry.size_bytes > 0u64 { .Some(entry.size_bytes) } else { .None },
+            content_type: if !entry.content_type.is_empty() { entry.content_type.clone() } else { "application/octet-stream" },
+            accept_ranges: true,
+            probed: false,
+        },
+    }
+}
+
+priv fn store_meta_update(
+    cache: MediaProxyCache,
+    token: str,
+    final_url: str,
+    total_size: Option<u64>,
+    content_type: str,
+    accept_ranges: bool,
+    probed: bool,
+) -> MediaMeta {
+    Shared.with_mutex(cache.state) { mut st =>
+        st.active_tokens.insert(token.clone(), true)
+        let prev = st.meta_map.lookup(token)
+        let eff_url = if !final_url.is_empty() {
+            final_url.clone()
+        } else if prev is .Some(p) {
+            p.final_url.clone()
+        } else {
+            ""
+        }
+        let eff_total: Option<u64> = match total_size {
+            .Some(t) => .Some(t),
+            .None => if prev is .Some(p) { p.total_size } else { .None },
+        }
+        let eff_ct = if !content_type.is_empty() {
+            content_type.clone()
+        } else if prev is .Some(p) && !p.content_type.is_empty() {
+            p.content_type.clone()
+        } else {
+            "application/octet-stream"
+        }
+        let eff_probed = probed || (if prev is .Some(p) { p.probed } else { false })
+        let meta = MediaMeta {
+            final_url: eff_url,
+            total_size: eff_total,
+            content_type: eff_ct,
+            accept_ranges,
+            probed: eff_probed,
+        }
+        st.meta_map.insert(token.clone(), meta.clone())
+        meta
+    }
+}
+
+priv fn probe_upstream_meta(
+    entry: bs_proxy.ProxyEntry,
+    target_url: str,
+) -> Result<MediaMeta, (u16, str)> needs { http.Client } {
+    let hreq = http.ClientRequest.head(target_url)
+        .with_max_response_bytes(65_536u64)
+    let resp = http.execute_with_redirects(hreq, http.RedirectConfig {}) catch {
+        err => return .Err((502u16, "failed to probe upstream media: ${err}")),
+    }
+    if resp.is_ok() {
+        let final_url = if resp.url.is_empty() { target_url.clone() } else { resp.url.clone() }
+        let cl_opt: Option<u64> = match resp.header("content-length") {
+            .Some(cl) => parse_u64_strict(cl),
+            .None => .None,
+        }
+        let total: Option<u64> = match cl_opt {
+            .Some(n) => .Some(n),
+            .None => if entry.size_bytes > 0u64 { .Some(entry.size_bytes) } else { .None },
+        }
+        let accept_ranges = match resp.header("accept-ranges") {
+            .Some(v) => !bs_core.ascii_lower(v.trim()).contains("none"),
+            .None => true,
+        }
+        let ct = if !entry.content_type.is_empty() {
+            entry.content_type.clone()
+        } else {
+            resp.header("content-type") ?? "application/octet-stream"
+        }
+        return .Ok(MediaMeta {
+            final_url,
+            total_size: total,
+            content_type: ct,
+            accept_ranges,
+            probed: true,
+        })
+    }
+    // Some CDNs reject HEAD with 405/501; fall back to a 1-byte Range probe.
+    if resp.status == 405u16 || resp.status == 501u16 {
+        let base_req = http.ClientRequest.get(target_url).with_max_response_bytes(65_536u64)
+        let probe_req = base_req.with_header("Range", "bytes=0-0") catch {
+            http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => http.ClientRequest.get(target_url).with_max_response_bytes(65_536u64),
+        }
+        let gresp = http.execute_with_redirects(probe_req, http.RedirectConfig {}) catch {
+            err => return .Err((502u16, "failed to probe upstream media: ${err}")),
+        }
+        if !gresp.is_ok() {
+            return .Err((gresp.status, "upstream media probe error"))
+        }
+        let final_url = if gresp.url.is_empty() { target_url.clone() } else { gresp.url.clone() }
+        let total: Option<u64> = if gresp.status == 206u16 {
+            match gresp.header("content-range") {
+                .Some(cr) => parse_content_range_total(cr),
+                .None => if entry.size_bytes > 0u64 { .Some(entry.size_bytes) } else { .None },
+            }
+        } else {
+            match gresp.header("content-length") {
+                .Some(cl) => parse_u64_strict(cl),
+                .None => .Some(gresp.body.len()),
+            }
+        }
+        let ct = if !entry.content_type.is_empty() {
+            entry.content_type.clone()
+        } else {
+            gresp.header("content-type") ?? "application/octet-stream"
+        }
+        return .Ok(MediaMeta {
+            final_url,
+            total_size: total,
+            content_type: ct,
+            accept_ranges: gresp.status == 206u16,
+            probed: true,
+        })
+    }
+    .Err((resp.status, "upstream media probe error"))
+}
+
+priv fn ensure_media_meta(
+    cache: MediaProxyCache,
+    entry: bs_proxy.ProxyEntry,
+) -> Result<MediaMeta, (u16, str)> needs { http.Client } {
+    if cache.lookup_meta(entry.token) is .Some(m) && m.probed {
+        return .Ok(m)
+    }
+    let flight_key = "meta:${entry.token}"
+    for _attempt in 0u64..2u64 {
+        if cache.lookup_meta(entry.token) is .Some(m) && m.probed {
+            return .Ok(m)
+        }
+        match try_claim_in_flight(cache, flight_key) {
+            .Waiter(flag) => {
+                let _ = wait_on_in_flight(move flag)
+            }
+            .Leader(flag) => {
+                defer finish_in_flight(cache, flight_key, move flag)
+                if cache.lookup_meta(entry.token) is .Some(m) && m.probed {
+                    return .Ok(m)
+                }
+                let start_url = resolve_meta_for_entry(cache, entry).final_url
+                let meta = match probe_upstream_meta(entry, start_url) {
+                    .Ok(m) => m,
+                    .Err(e) => return .Err(e),
+                }
+                let saved = store_meta_update(
+                    cache,
+                    entry.token,
+                    meta.final_url,
+                    meta.total_size,
+                    meta.content_type,
+                    meta.accept_ranges,
+                    true,
+                )
+                return .Ok(saved)
+            }
+        }
+    }
+    .Err((502u16, "upstream media probe timed out"))
+}
+
+priv enum BlockFetchError {
+    Upstream { status: u16, msg: str },
+    RangeNotSatisfiable { total: Option<u64> },
+}
+
+priv fn split_and_cache_whole_body(
+    cache: MediaProxyCache,
+    token: str,
+    content_type: str,
+    body: [u8],
+    now_ns: u64,
+) {
+    let block_size = cache.cfg.block_bytes
+    let total = body.len()
+    if total == 0u64 {
+        cache_put_blob(
+            cache,
+            token,
+            block_cache_key(token, 0u64),
+            CachedPayload { bytes: [], content_type: content_type.clone() },
+            .None,
+            now_ns,
+        )
+        return
+    }
+    let idx: u64 = 0u64
+    let off: u64 = 0u64
+    while off < total {
+        let end = std.num.min(total, off + block_size)
+        let chunk = std.bytes.Bytes.with_capacity(end - off)
+        chunk.push_bytes(body[off..end])
+        cache_put_blob(
+            cache,
+            token,
+            block_cache_key(token, idx),
+            CachedPayload {
+                bytes: std.bytes.Bytes.into_vec(move chunk),
+                content_type: content_type.clone(),
+            },
+            .None,
+            now_ns,
+        )
+        off = end
+        idx += 1u64
+    }
+}
+
+priv fn fetch_block_from_upstream(
+    cache: MediaProxyCache,
+    entry: bs_proxy.ProxyEntry,
+    block_idx: u64,
+    now_ns: u64,
+) -> Result<CachedPayload, BlockFetchError> needs { http.Client } {
+    let block_size = cache.cfg.block_bytes
+    let meta = resolve_meta_for_entry(cache, entry)
+    let blk_start = block_idx * block_size
+    if meta.total_size is .Some(tot) && tot > 0u64 && blk_start >= tot {
+        return .Err(BlockFetchError.RangeNotSatisfiable { total: .Some(tot) })
+    }
+    let raw_end = saturating_add_u64(blk_start, block_size - 1u64)
+    let blk_end = match meta.total_size {
+        .Some(tot) => if tot > 0u64 { std.num.min(raw_end, tot - 1u64) } else { raw_end },
+        .None => raw_end,
+    }
+    let max_resp = std.num.min(
+        MEDIA_PROXY_MAX_RESPONSE_BYTES,
+        std.num.max(block_size + 65_536u64, MEDIA_PROXY_MAX_WHOLE_FILE_BYTES),
+    )
+    let base_req = http.ClientRequest.get(meta.final_url).with_max_response_bytes(max_resp)
+    let range_hdr = "bytes=${blk_start}-${blk_end}"
+    let ranged_req = base_req.with_header("Range", range_hdr) catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => http.ClientRequest.get(meta.final_url).with_max_response_bytes(max_resp),
+    }
+    let resp = http.execute_with_redirects(ranged_req, http.RedirectConfig {}) catch {
+        err => return .Err(BlockFetchError.Upstream { status: 502u16, msg: "failed to fetch upstream media: ${err}" }),
+    }
+    let final_url = if resp.url.is_empty() { meta.final_url.clone() } else { resp.url.clone() }
+    let eff_ct = if !meta.content_type.is_empty() {
+        meta.content_type.clone()
+    } else {
+        resp.header("content-type") ?? "application/octet-stream"
+    }
+
+    if resp.status == 416u16 {
+        let tot = match resp.header("content-range") {
+            .Some(cr) => parse_content_range_total(cr),
+            .None => meta.total_size,
+        }
+        let _ = store_meta_update(cache, entry.token, final_url, tot, eff_ct, true, meta.probed)
+        return .Err(BlockFetchError.RangeNotSatisfiable { total: tot })
+    }
+    if !resp.is_ok() {
+        return .Err(BlockFetchError.Upstream { status: resp.status, msg: "upstream media error" })
+    }
+
+    if resp.status == 200u16 {
+        // Upstream ignored Range (e.g. small file): split and cache aligned blocks locally.
+        let full_len = resp.body.len()
+        let _ = store_meta_update(cache, entry.token, final_url, .Some(full_len), eff_ct, true, true)
+        split_and_cache_whole_body(cache, entry.token, eff_ct, resp.body.view_of(), now_ns)
+        if blk_start >= full_len && full_len > 0u64 {
+            return .Err(BlockFetchError.RangeNotSatisfiable { total: .Some(full_len) })
+        }
+        let slice_end = std.num.min(full_len, blk_start + block_size)
+        let out = std.bytes.Bytes.with_capacity(if slice_end > blk_start { slice_end - blk_start } else { 0u64 })
+        if slice_end > blk_start {
+            out.push_bytes(resp.body.view_of()[blk_start..slice_end])
+        }
+        return .Ok(CachedPayload {
+            bytes: std.bytes.Bytes.into_vec(move out),
+            content_type: eff_ct,
+        })
+    }
+
+    // 206 Partial Content: learn final_url & total_size from Content-Range, cache this block.
+    let parsed_total: Option<u64> = match resp.header("content-range") {
+        .Some(cr) => parse_content_range_total(cr),
+        .None => .None,
+    }
+    let body_len = resp.body.len()
+    let inferred_total: Option<u64> = match parsed_total {
+        .Some(t) => .Some(t),
+        .None => if body_len < block_size { .Some(blk_start + body_len) } else { meta.total_size },
+    }
+    let _ = store_meta_update(cache, entry.token, final_url, inferred_total, eff_ct, true, meta.probed)
+    let payload = CachedPayload {
+        bytes: move resp.body,
+        content_type: eff_ct,
+    }
+    cache_put_blob(cache, entry.token, block_cache_key(entry.token, block_idx), payload.clone(), .None, now_ns)
+    .Ok(payload)
+}
+
+priv fn ensure_media_block(
+    cache: MediaProxyCache,
+    entry: bs_proxy.ProxyEntry,
+    block_idx: u64,
+    now_ns: u64,
+) -> Result<CachedPayload, BlockFetchError> needs { http.Client } {
+    let key = block_cache_key(entry.token, block_idx)
+    if cache_get_blob(cache, key, now_ns) is .Some(hit) {
+        return .Ok(hit)
+    }
+    for _attempt in 0u64..2u64 {
+        if cache_get_blob(cache, key, now_ns) is .Some(hit) {
+            return .Ok(hit)
+        }
+        match try_claim_in_flight(cache, key) {
+            .Waiter(flag) => {
+                let _ = wait_on_in_flight(move flag)
+            }
+            .Leader(flag) => {
+                defer finish_in_flight(cache, key, move flag)
+                if cache_get_blob(cache, key, now_ns) is .Some(hit) {
+                    return .Ok(hit)
+                }
+                return fetch_block_from_upstream(cache, entry, block_idx, now_ns)
+            }
+        }
+    }
+    .Err(BlockFetchError.Upstream { status: 502u16, msg: "upstream media block fetch timed out" })
+}
+
+// ---- Read-Ahead & Seek-Generation Prefetch Scheduling ----
+
+priv fn block_within_total(total_opt: Option<u64>, block_idx: u64, block_size: u64) -> bool {
+    match total_opt {
+        .Some(tot) => block_idx * block_size < tot,
+        .None => true,
+    }
+}
+
+priv fn enqueue_media_block_range(
+    cache: MediaProxyCache,
+    prefetch: Option<PrefetchQueue>,
+    entry: bs_proxy.ProxyEntry,
+    start_block: u64,
+    count: u64,
+    seek_gen: u64,
+    now_ns: u64,
+) {
+    let .Some(queue) = prefetch else { return }
+    if count == 0u64 { return }
+    let block_size = cache.cfg.block_bytes
+    let to_queue: Vec<u64> = Shared.with_mutex(cache.state) { mut st =>
+        let tot: Option<u64> = match st.meta_map.lookup(entry.token) {
+            .Some(m) => m.total_size,
+            .None => if entry.size_bytes > 0u64 { .Some(entry.size_bytes) } else { .None },
+        }
+        let picked: Vec<u64> = []
+        for offset in 0u64..count {
+            let b = saturating_add_u64(start_block, offset)
+            if !block_within_total(tot, b, block_size) {
+                break
+            }
+            let k = block_cache_key(entry.token, b)
+            if !blobs_contains_at(st.blobs, k, now_ns) && !cache_is_in_flight_locked(st, k) {
+                picked.push(b)
+            }
+        }
+        picked
+    }
+    for b in to_queue {
+        let _ = queue.try_enqueue(PrefetchJob.MediaBlock {
+            entry: entry.clone(),
+            block_idx: b,
+            seek_gen,
+        })
+    }
+}
+
+priv fn update_cursor_and_enqueue_prefetch(
+    cache: MediaProxyCache,
+    prefetch: Option<PrefetchQueue>,
+    entry: bs_proxy.ProxyEntry,
+    first_block: u64,
+    last_block: u64,
+    now_ns: u64,
+) {
+    let seek_gen = Shared.with_mutex(cache.state) { mut st =>
+        st.active_tokens.insert(entry.token.clone(), true)
+        let cur = st.cursors.lookup(entry.token) ?? StreamCursor {}
+        let jumped = if !cur.initialized {
+            false
+        } else if first_block > cur.last_block {
+            (first_block - cur.last_block) > MEDIA_PROXY_SEEK_JUMP_BLOCKS
+        } else {
+            (cur.last_block - first_block) > MEDIA_PROXY_SEEK_JUMP_BLOCKS
+        }
+        let next_gen = if jumped { cur.seek_gen + 1u64 } else { cur.seek_gen }
+        let next_last = if jumped || !cur.initialized {
+            last_block
+        } else {
+            std.num.max(cur.last_block, last_block)
+        }
+        st.cursors.insert(entry.token.clone(), StreamCursor {
+            seek_gen: next_gen,
+            last_block: next_last,
+            initialized: true,
+        })
+        next_gen
+    }
+    enqueue_media_block_range(
+        cache,
+        prefetch,
+        entry,
+        saturating_add_u64(last_block, 1u64),
+        cache.cfg.prefetch_ahead,
+        seek_gen,
+        now_ns,
+    )
+}
+
+priv fn init_head_cursor_and_enqueue(
+    cache: MediaProxyCache,
+    prefetch: Option<PrefetchQueue>,
+    entry: bs_proxy.ProxyEntry,
+    now_ns: u64,
+) {
+    let seek_gen = Shared.with_mutex(cache.state) { mut st =>
+        st.active_tokens.insert(entry.token.clone(), true)
+        match st.cursors.lookup(entry.token) {
+            .Some(cur) => cur.seek_gen,
+            .None => {
+                st.cursors.insert(entry.token.clone(), StreamCursor {
+                    seek_gen: 0u64,
+                    last_block: 0u64,
+                    initialized: true,
+                })
+                0u64
+            }
+        }
+    }
+    enqueue_media_block_range(cache, prefetch, entry, 0u64, cache.cfg.prefetch_ahead, seek_gen, now_ns)
+}
+
+// ---- Subtitle Caching ----
+
+priv fn serve_proxy_subtitle_cached(
+    cache: MediaProxyCache,
+    entry: bs_proxy.ProxyEntry,
+    method: http.Method,
+    now_ns: u64,
+) -> http.Response needs { http.Client } {
+    let key = "sub:${entry.token}"
+    let payload_res: Result<CachedPayload, (u16, str)> = {
+        let found: Option<CachedPayload> = cache_get_blob(cache, key, now_ns)
+        if found is .Some(hit) {
+            .Ok(hit)
+        } else {
+            let outcome: Result<CachedPayload, (u16, str)> = .Err((502u16, "upstream subtitle fetch timed out"))
+            for _attempt in 0u64..2u64 {
+                if cache_get_blob(cache, key, now_ns) is .Some(hit) {
+                    outcome = .Ok(hit)
+                    break
+                }
+                match try_claim_in_flight(cache, key) {
+                    .Waiter(flag) => {
+                        let _ = wait_on_in_flight(move flag)
+                    }
+                    .Leader(flag) => {
+                        defer finish_in_flight(cache, key, move flag)
+                        if cache_get_blob(cache, key, now_ns) is .Some(hit) {
+                            outcome = .Ok(hit)
+                            break
+                        }
+                        let creq = http.ClientRequest.get(entry.upstream_url)
+                            .with_max_response_bytes(bs_proxy.MAX_SUBTITLE_BYTES)
+                        let resp = match (try http.execute_with_redirects(creq, http.RedirectConfig {})) {
+                            .Ok(r) => r,
+                            .Err(err) => {
+                                outcome = .Err((502u16, "failed to fetch upstream subtitle: ${err}"))
+                                break
+                            }
+                        }
+                        if !resp.is_ok() {
+                            outcome = .Err((resp.status, "upstream subtitle error"))
+                            break
+                        }
+                        let raw_text = match (try resp.text()) {
+                            .Ok(t) => t,
+                            .Err(err) => {
+                                outcome = .Err((502u16, "upstream subtitle not valid UTF-8: ${err}"))
+                                break
+                            }
+                        }
+                        let body = if entry.convert_srt_to_vtt { bs_proxy.srt_to_vtt(raw_text) } else { raw_text }
+                        let pl = CachedPayload {
+                            bytes: std.bytes.of_str(body),
+                            content_type: entry.content_type.clone(),
+                        }
+                        cache_put_blob(cache, entry.token, key, pl.clone(), .None, now_ns)
+                        outcome = .Ok(pl)
+                        break
+                    }
+                }
+            }
+            outcome
+        }
+    }
+    let payload = match payload_res {
+        .Ok(p) => p,
+        .Err(pair) => return http.Response.text(pair.0, pair.1),
+    }
+    let out = if method == .Head {
+        head_sized_response(200u16, entry.content_type, .Some(payload.bytes.len()))
+    } else {
+        http.Response.bytes(200u16, move payload.bytes).with_content_type(entry.content_type)
+    }
+    out.with_header("Access-Control-Allow-Origin", "*")
+        .with_header("transferMode.dlna.org", "Background")
+}
+
+// ---- HLS Manifest Parsing, URI Rewriting, Caching & Segment Prefetching ----
+
+priv fn resolve_hls_uri(base_url: str, reference: str) -> str {
+    let trimmed = reference.trim()
+    if trimmed.is_empty() { return "" }
+    match (try std.url.resolve(base_url, trimmed)) {
+        .Ok(u) => u.href(),
+        .Err(_) => trimmed,
+    }
+}
+
+priv fn sanitize_hls_filename(url: str, fallback: str) -> str {
+    let no_q = match bs_core.split_byte(url, '?') {
+        .Some(p) => p.0,
+        .None => url.clone(),
+    }
+    let no_f = match bs_core.split_byte(no_q, '#') {
+        .Some(p) => p.0,
+        .None => no_q,
+    }
+    let base = bs_core.basename(no_f)
+    let out = ""
+    for i in 0u64..base.len() {
+        let b = base.byte(i)
+        if bs_core.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' {
+            out.push(base[i..i + 1u64])
+        }
+    }
+    if out.is_empty() { fallback.clone() } else { out }
+}
+
+priv fn hls_seq_key(scope_id: str, seq_idx: u64) -> str {
+    "${scope_id}:${seq_idx}"
+}
+
+priv fn register_hls_sub_in_map(
+    mut hm: HlsTokenMap,
+    upstream_url: str,
+    is_playlist: bool,
+    fallback_name: str,
+    playlist_scope: str,
+    seq_index: Option<u64>,
+) -> (str, str) {
+    if hm.id_by_url.lookup(upstream_url) is .Some(existing_id) {
+        if seq_index is .Some(seq) {
+            hm.seq_to_id.insert(hls_seq_key(playlist_scope, seq), existing_id.clone())
+        }
+        let fname = match hm.by_id.lookup(existing_id) {
+            .Some(e) => e.filename,
+            .None => sanitize_hls_filename(upstream_url, fallback_name),
+        }
+        return (existing_id, fname)
+    }
+    hm.next_id += 1u64
+    let sub_id = "h${hm.next_id}"
+    let filename = sanitize_hls_filename(upstream_url, fallback_name)
+    hm.id_by_url.insert(upstream_url.clone(), sub_id.clone())
+    hm.by_id.insert(sub_id.clone(), HlsSubEntry {
+        sub_id: sub_id.clone(),
+        upstream_url: upstream_url.clone(),
+        filename: filename.clone(),
+        is_playlist,
+        playlist_scope: playlist_scope.clone(),
+        seq_index,
+    })
+    if seq_index is .Some(seq) {
+        hm.seq_to_id.insert(hls_seq_key(playlist_scope, seq), sub_id.clone())
+    }
+    (sub_id, filename)
+}
+
+priv fn find_uri_attr_value_bounds(line: str) -> Option<(u64, u64)> {
+    let needle = "URI=\""
+    let search_from: u64 = 0u64
+    while search_from < line.len() {
+        let pos = match (try line.find_from(needle, search_from)) {
+            .Ok(i) => i,
+            .Err(_) => return .None,
+        }
+        let boundary_ok = if pos == 0u64 {
+            true
+        } else {
+            let prev = line.byte(pos - 1u64)
+            prev == ',' || prev == ':' || prev == ' ' || prev == '\t'
+        }
+        let val_start = pos + needle.len()
+        if boundary_ok {
+            let end_quote = match (try line.find_from("\"", val_start)) {
+                .Ok(q) => q,
+                .Err(_) => return .None,
+            }
+            return .Some((val_start, end_quote))
+        }
+        search_from = val_start
+    }
+    .None
+}
+
+priv struct HlsRewriteContext {
+    base_url: str,
+    proxy_prefix: str,
+    playlist_scope: str,
+    prefetch_ahead: u64,
+}
+
+priv struct HlsRewriteResult {
+    text: str,
+    is_vod: bool,
+    is_media_playlist: bool,
+    eager_sub_ids: Vec<str>,
+}
+
+priv fn rewrite_hls_playlist_locked(
+    raw_text: str,
+    ctx: HlsRewriteContext,
+    mut hm: HlsTokenMap,
+) -> HlsRewriteResult {
+    let base_url = ctx.base_url
+    let proxy_prefix = ctx.proxy_prefix
+    let playlist_scope = ctx.playlist_scope
+    let prefetch_ahead = ctx.prefetch_ahead
+    let lines = raw_text.lines()
+    let out_lines: Vec<str> = Vec.with_capacity(lines.len())
+    let is_vod = false
+    let is_media_playlist = false
+    let saw_extinf = false
+    let prev_was_stream_inf = false
+    let seg_seq: u64 = 0u64
+    let eager_sub_ids: Vec<str> = []
+    let seg_prefetched: u64 = 0u64
+
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            out_lines.push("")
+            continue
+        }
+        if line.starts_with("#") {
+            if line == "#EXT-X-ENDLIST" {
+                is_vod = true
+                out_lines.push(line)
+                continue
+            }
+            if line.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
+                let tail_v: view str = line[22u64..line.len()]
+                if parse_u64_strict(tail_v.to_owned()) is .Some(seq) {
+                    seg_seq = seq
+                }
+                out_lines.push(line)
+                continue
+            }
+            if line.starts_with("#EXT-X-STREAM-INF:") {
+                prev_was_stream_inf = true
+                out_lines.push(line)
+                continue
+            }
+            if line.starts_with("#EXTINF:") {
+                saw_extinf = true
+                is_media_playlist = true
+                out_lines.push(line)
+                continue
+            }
+            let is_media_tag = line.starts_with("#EXT-X-MEDIA:") || line.starts_with("#EXT-X-I-FRAME-STREAM-INF:")
+            let is_map_tag = line.starts_with("#EXT-X-MAP:")
+            let is_key_tag = line.starts_with("#EXT-X-KEY:")
+            let is_part_tag = line.starts_with("#EXT-X-PART:")
+            if is_media_tag || is_map_tag || is_key_tag || is_part_tag {
+                if find_uri_attr_value_bounds(line) is .Some((v0, v1)) && v1 > v0 {
+                    let raw_uri_v: view str = line[v0..v1]
+                    let resolved = resolve_hls_uri(base_url, raw_uri_v.to_owned())
+                    let fallback = if is_media_tag {
+                        "playlist.m3u8"
+                    } else if is_map_tag {
+                        "init.mp4"
+                    } else if is_key_tag {
+                        "key.bin"
+                    } else {
+                        "part.m4s"
+                    }
+                    let (sub_id, fname) = register_hls_sub_in_map(
+                        mut hm,
+                        resolved,
+                        is_media_tag,
+                        fallback,
+                        playlist_scope,
+                        .None,
+                    )
+                    if is_map_tag {
+                        eager_sub_ids.push(sub_id.clone())
+                    }
+                    let head_v: view str = line[0u64..v0]
+                    let tail_v: view str = line[v1..line.len()]
+                    out_lines.push("${head_v.to_owned()}${proxy_prefix}/${sub_id}/${fname}${tail_v.to_owned()}")
+                    continue
+                }
+            }
+            out_lines.push(line)
+            continue
+        }
+
+        // Non-comment URI line (variant playlist or media segment).
+        let resolved = resolve_hls_uri(base_url, line)
+        let sub_is_playlist = prev_was_stream_inf || (!saw_extinf && is_hls_url(resolved))
+        prev_was_stream_inf = false
+        let seq_opt: Option<u64> = if !sub_is_playlist && saw_extinf {
+            let s = seg_seq
+            seg_seq += 1u64
+            .Some(s)
+        } else {
+            .None
+        }
+        saw_extinf = false
+        let fallback = if sub_is_playlist { "variant.m3u8" } else { "segment.ts" }
+        let (sub_id, fname) = register_hls_sub_in_map(
+            mut hm,
+            resolved,
+            sub_is_playlist,
+            fallback,
+            playlist_scope,
+            seq_opt,
+        )
+        if seq_opt.is_some() && seg_prefetched < prefetch_ahead {
+            eager_sub_ids.push(sub_id.clone())
+            seg_prefetched += 1u64
+        }
+        out_lines.push("${proxy_prefix}/${sub_id}/${fname}")
+    }
+
+    HlsRewriteResult {
+        text: std.text.join(out_lines, "\n"),
+        is_vod,
+        is_media_playlist,
+        eager_sub_ids,
+    }
+}
+
+priv fn enqueue_hls_sub_ids(
+    cache: MediaProxyCache,
+    prefetch: Option<PrefetchQueue>,
+    token: str,
+    sub_ids: [str],
+    now_ns: u64,
+) {
+    let .Some(queue) = prefetch else { return }
+    if sub_ids.is_empty() { return }
+    let jobs: Vec<PrefetchJob> = Shared.with_mutex(cache.state) { mut st =>
+        let out: Vec<PrefetchJob> = []
+        if st.hls_maps.get_view(token) is .Some(hm) {
+            for sid in sub_ids {
+                if hm.by_id.lookup(sid) is .Some(sub) && !sub.is_playlist {
+                    let k = "hlss:${token}:${sid}"
+                    if !blobs_contains_at(st.blobs, k, now_ns) && !cache_is_in_flight_locked(st, k) {
+                        out.push(PrefetchJob.HlsSegment {
+                            token: token.clone(),
+                            sub_id: sid.clone(),
+                            upstream_url: sub.upstream_url,
+                        })
+                    }
+                }
+            }
+        }
+        out
+    }
+    for job in jobs {
+        let _ = queue.try_enqueue(job)
+    }
+}
+
+priv fn enqueue_next_hls_segments(
+    cache: MediaProxyCache,
+    prefetch: Option<PrefetchQueue>,
+    token: str,
+    playlist_scope: str,
+    seq_idx: u64,
+    now_ns: u64,
+) {
+    if cache.cfg.hls_prefetch_ahead == 0u64 { return }
+    let ids: Vec<str> = Shared.with_mutex(cache.state) { mut st =>
+        let picked: Vec<str> = []
+        if st.hls_maps.get_view(token) is .Some(hm) {
+            for off in 1u64..=cache.cfg.hls_prefetch_ahead {
+                if hm.seq_to_id.lookup(hls_seq_key(playlist_scope, seq_idx + off)) is .Some(sid) {
+                    picked.push(sid)
+                }
+            }
+        }
+        picked
+    }
+    enqueue_hls_sub_ids(cache, prefetch, token, ids.view_of(), now_ns)
+}
+
+priv fn build_hls_request(url: str, max_bytes: u64) -> http.ClientRequest {
+    let base = http.ClientRequest.get(url).with_max_response_bytes(max_bytes)
+    base.with_header("User-Agent", HLS_APPLE_USER_AGENT) catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => http.ClientRequest.get(url).with_max_response_bytes(max_bytes),
+    }
+}
+
+priv struct HlsPlaylistTarget {
+    secret: str,
+    token: str,
+    playlist_scope: str,
+    upstream_url: str,
+    filter_h264: bool,
+}
+
+priv fn serve_hls_playlist_cached(
+    cache: MediaProxyCache,
+    prefetch: Option<PrefetchQueue>,
+    target: HlsPlaylistTarget,
+    method: http.Method,
+    now_ns: u64,
+) -> http.Response needs { http.Client } {
+    let secret = target.secret
+    let token = target.token
+    let playlist_scope = target.playlist_scope
+    let upstream_url = target.upstream_url
+    let filter_h264 = target.filter_h264
+    let cache_key = if playlist_scope.is_empty() {
+        "m3u8:${token}"
+    } else {
+        "hlsp:${token}:${playlist_scope}"
+    }
+    let proxy_prefix = "/s/${secret}/bloodstream/hls/${token}"
+
+    let eager_ids: Vec<str> = []
+    let payload_res: Result<CachedPayload, (u16, str)> = {
+        if cache_get_blob(cache, cache_key, now_ns) is .Some(hit) {
+            .Ok(hit)
+        } else {
+            let outcome: Result<CachedPayload, (u16, str)> = .Err((502u16, "upstream HLS playlist fetch timed out"))
+            for _attempt in 0u64..2u64 {
+                if cache_get_blob(cache, cache_key, now_ns) is .Some(hit) {
+                    outcome = .Ok(hit)
+                    break
+                }
+                match try_claim_in_flight(cache, cache_key) {
+                    .Waiter(flag) => {
+                        let _ = wait_on_in_flight(move flag)
+                    }
+                    .Leader(flag) => {
+                        defer finish_in_flight(cache, cache_key, move flag)
+                        if cache_get_blob(cache, cache_key, now_ns) is .Some(hit) {
+                            outcome = .Ok(hit)
+                            break
+                        }
+                        let creq = build_hls_request(upstream_url, bs_proxy.MAX_SUBTITLE_BYTES)
+                        let resp = match (try http.execute_with_redirects(creq, http.RedirectConfig {})) {
+                            .Ok(r) => r,
+                            .Err(err) => {
+                                outcome = .Err((502u16, "failed to fetch upstream HLS manifest: ${err}"))
+                                break
+                            }
+                        }
+                        if !resp.is_ok() {
+                            outcome = .Err((resp.status, "upstream HLS manifest error"))
+                            break
+                        }
+                        let raw_text = match (try resp.text()) {
+                            .Ok(t) => t,
+                            .Err(err) => {
+                                outcome = .Err((502u16, "upstream HLS manifest not valid UTF-8: ${err}"))
+                                break
+                            }
+                        }
+                        let filtered = if filter_h264 { bs_proxy.filter_hls_master_h264(raw_text) } else { raw_text }
+                        let final_base = if resp.url.is_empty() { upstream_url.clone() } else { resp.url.clone() }
+                        let rw = Shared.with_mutex(cache.state) { mut st =>
+                            st.active_tokens.insert(token.clone(), true)
+                            let hm = st.hls_maps.remove(token) ?? new_hls_token_map()
+                            let res = rewrite_hls_playlist_locked(
+                                filtered,
+                                HlsRewriteContext {
+                                    base_url: final_base,
+                                    proxy_prefix: proxy_prefix.clone(),
+                                    playlist_scope: playlist_scope.clone(),
+                                    prefetch_ahead: cache.cfg.hls_prefetch_ahead,
+                                },
+                                mut hm,
+                            )
+                            st.hls_maps.insert(token.clone(), hm)
+                            res
+                        }
+                        eager_ids = rw.eager_sub_ids
+                        let ttl_opt: Option<u64> = if rw.is_media_playlist && !rw.is_vod {
+                            .Some(cache.cfg.hls_live_ttl_ns)
+                        } else {
+                            .None
+                        }
+                        let pl = CachedPayload {
+                            bytes: std.bytes.of_str(rw.text),
+                            content_type: "application/x-mpegURL",
+                        }
+                        cache_put_blob(cache, token, cache_key, pl.clone(), ttl_opt, now_ns)
+                        outcome = .Ok(pl)
+                        break
+                    }
+                }
+            }
+            outcome
+        }
+    }
+
+    let payload = match payload_res {
+        .Ok(p) => p,
+        .Err(pair) => return http.Response.text(pair.0, pair.1),
+    }
+
+    if !eager_ids.is_empty() {
+        enqueue_hls_sub_ids(cache, prefetch, token, eager_ids.view_of(), now_ns)
+    }
+
+    let out = if method == .Head {
+        head_sized_response(200u16, "application/x-mpegURL", .Some(payload.bytes.len()))
+    } else {
+        http.Response.bytes(200u16, move payload.bytes)
+    }
+    with_media_headers(move out, "application/x-mpegURL", true)
+}
+
+priv fn infer_hls_segment_content_type(filename: str, header_ct: Option<str>) -> str {
+    if header_ct is .Some(ct) && !ct.trim().is_empty() {
+        return ct.trim()
+    }
+    let ext = bs_core.ascii_lower(bs_core.extension(filename))
+    match ext {
+        "ts" | "m2ts" => "video/mp2t",
+        "m4s" | "mp4" | "cmfv" => "video/mp4",
+        "m4a" | "aac" => "audio/mp4",
+        "vtt" => "text/vtt; charset=utf-8",
+        "m3u8" => "application/x-mpegURL",
+        _ => "application/octet-stream",
+    }
+}
+
+priv struct HlsSegmentTarget {
+    token: str,
+    sub_id: str,
+    upstream_url: str,
+    filename: str,
+}
+
+priv fn ensure_hls_segment(
+    cache: MediaProxyCache,
+    seg: HlsSegmentTarget,
+    now_ns: u64,
+) -> Result<CachedPayload, (u16, str)> needs { http.Client } {
+    let token = seg.token
+    let sub_id = seg.sub_id
+    let upstream_url = seg.upstream_url
+    let filename = seg.filename
+    let key = "hlss:${token}:${sub_id}"
+    if cache_get_blob(cache, key, now_ns) is .Some(hit) {
+        return .Ok(hit)
+    }
+    for _attempt in 0u64..2u64 {
+        if cache_get_blob(cache, key, now_ns) is .Some(hit) {
+            return .Ok(hit)
+        }
+        match try_claim_in_flight(cache, key) {
+            .Waiter(flag) => {
+                let _ = wait_on_in_flight(move flag)
+            }
+            .Leader(flag) => {
+                defer finish_in_flight(cache, key, move flag)
+                if cache_get_blob(cache, key, now_ns) is .Some(hit) {
+                    return .Ok(hit)
+                }
+                let creq = build_hls_request(upstream_url, MEDIA_PROXY_MAX_HLS_SEGMENT_BYTES)
+                let resp = http.execute_with_redirects(creq, http.RedirectConfig {}) catch {
+                    err => return .Err((502u16, "failed to fetch upstream HLS segment: ${err}")),
+                }
+                if !resp.is_ok() {
+                    return .Err((resp.status, "upstream HLS segment error"))
+                }
+                let ct = infer_hls_segment_content_type(filename, resp.header("content-type"))
+                let pl = CachedPayload {
+                    bytes: move resp.body,
+                    content_type: ct,
+                }
+                cache_put_blob(cache, token, key, pl.clone(), .None, now_ns)
+                return .Ok(pl)
+            }
+        }
+    }
+    .Err((502u16, "upstream HLS segment fetch timed out"))
+}
+
+priv fn serve_hls_sub_cached(
+    cache: MediaProxyCache,
+    prefetch: Option<PrefetchQueue>,
+    secret: str,
+    token: str,
+    sub_id: str,
+    method: http.Method,
+    range_hdr: Option<str>,
+    now_ns: u64,
+) -> http.Response needs { http.Client } {
+    let .Some(sub) = cache.lookup_hls_sub(token, sub_id) else {
+        return http.Response.text(404u16, "unknown HLS sub-entry")
+    }
+    if sub.is_playlist {
+        return serve_hls_playlist_cached(
+            cache,
+            prefetch,
+            HlsPlaylistTarget {
+                secret: secret.clone(),
+                token: token.clone(),
+                playlist_scope: sub.sub_id,
+                upstream_url: sub.upstream_url,
+                filter_h264: false,
+            },
+            method,
+            now_ns,
+        )
+    }
+    let payload = match ensure_hls_segment(
+        cache,
+        HlsSegmentTarget {
+            token: token.clone(),
+            sub_id: sub.sub_id.clone(),
+            upstream_url: sub.upstream_url,
+            filename: sub.filename,
+        },
+        now_ns,
+    ) {
+        .Ok(p) => p,
+        .Err(pair) => return http.Response.text(pair.0, pair.1),
+    }
+    if sub.seq_index is .Some(seq) {
+        enqueue_next_hls_segments(cache, prefetch, token, sub.playlist_scope, seq, now_ns)
+    }
+    let total = payload.bytes.len()
+    let ct = payload.content_type
+    if method == .Head {
+        return with_media_headers(head_sized_response(200u16, ct, .Some(total)), ct, true)
+    }
+    if range_hdr is .Some(hdr) && !hdr.trim().is_empty() {
+        return match http.parse_byte_range(hdr, total) {
+            .Unsatisfiable => unsatisfiable_response(.Some(total)),
+            .Satisfied(br) => {
+                let slice = std.bytes.Bytes.with_capacity(br.end - br.start)
+                slice.push_bytes(payload.bytes.view_of()[br.start..br.end])
+                let out = http.Response.bytes(206u16, std.bytes.Bytes.into_vec(move slice))
+                    .with_header("Content-Range", "bytes ${br.start}-${br.end - 1u64}/${total}")
+                with_media_headers(move out, ct, true)
+            }
+            .None | .Ignore => with_media_headers(http.Response.bytes(200u16, move payload.bytes), ct, true),
+        }
+    }
+    with_media_headers(http.Response.bytes(200u16, move payload.bytes), ct, true)
+}
+
+// ---- Byte-Range Media Serving ----
+
+priv fn serve_proxy_media_cached(
+    cache: MediaProxyCache,
+    prefetch: Option<PrefetchQueue>,
+    entry: bs_proxy.ProxyEntry,
+    method: http.Method,
+    range_hdr: Option<str>,
+    now_ns: u64,
+) -> http.Response needs { http.Client } {
+    if method == .Head {
+        let meta = match ensure_media_meta(cache, entry) {
+            .Ok(m) => m,
+            .Err(pair) => return http.Response.text(pair.0, pair.1),
+        }
+        init_head_cursor_and_enqueue(cache, prefetch, entry, now_ns)
+        let out = head_sized_response(200u16, meta.content_type, meta.total_size)
+        return with_media_headers(move out, meta.content_type, meta.accept_ranges)
+    }
+
+    let meta_init = resolve_meta_for_entry(cache, entry)
+    let parsed = parse_proxy_range(range_hdr, meta_init.total_size, cache.cfg.reply_window_bytes)
+    let (req_start, req_end, is_partial) = match parsed {
+        .Unsatisfiable => return unsatisfiable_response(meta_init.total_size),
+        .Window { start, end, is_partial } => (start, end, is_partial),
+        .NeedTotalForSuffix { .. } => {
+            let probed = match ensure_media_meta(cache, entry) {
+                .Ok(m) => m,
+                .Err(pair) => return http.Response.text(pair.0, pair.1),
+            }
+            let .Some(tot) = probed.total_size else {
+                return unsatisfiable_response(.None)
+            }
+            match parse_proxy_range(range_hdr, .Some(tot), cache.cfg.reply_window_bytes) {
+                .Window { start, end, is_partial } => (start, end, is_partial),
+                .Unsatisfiable | .NeedTotalForSuffix { .. } => return unsatisfiable_response(.Some(tot)),
+            }
+        }
+    }
+
+    let block_size = cache.cfg.block_bytes
+    let first_block = req_start / block_size
+    let last_block = req_end / block_size
+    let est_cap = std.num.min(cache.cfg.reply_window_bytes, (req_end - req_start) + 1u64)
+    let out_buf = std.bytes.Bytes.with_capacity(est_cap)
+    let reached_block = first_block
+
+    for b in first_block..=last_block {
+        let blk = match ensure_media_block(cache, entry, b, now_ns) {
+            .Ok(pl) => pl,
+            .Err(.RangeNotSatisfiable { total }) => {
+                if out_buf.len() == 0u64 {
+                    return unsatisfiable_response(total)
+                }
+                break
+            }
+            .Err(.Upstream { status, msg }) => {
+                if out_buf.len() == 0u64 {
+                    return http.Response.text(status, msg)
+                }
+                break
+            }
+        }
+        reached_block = b
+        let blk_start = b * block_size
+        let blk_len = blk.bytes.len()
+        if blk_len == 0u64 {
+            break
+        }
+        let blk_end_excl = blk_start + blk_len
+        if req_start >= blk_end_excl {
+            break
+        }
+        let copy_from = if req_start > blk_start { req_start - blk_start } else { 0u64 }
+        let req_end_excl = saturating_add_u64(req_end, 1u64)
+        let copy_to = std.num.min(blk_len, req_end_excl - blk_start)
+        if copy_to > copy_from {
+            out_buf.push_bytes(blk.bytes.view_of()[copy_from..copy_to])
+        }
+        if blk_len < block_size {
+            // Short final block marks EOF.
+            let m = resolve_meta_for_entry(cache, entry)
+            let _ = store_meta_update(cache, entry.token, m.final_url, .Some(blk_end_excl), m.content_type, m.accept_ranges, m.probed)
+            break
+        }
+    }
+
+    let final_meta = resolve_meta_for_entry(cache, entry)
+    let body_len = out_buf.len()
+    if body_len == 0u64 && req_start > 0u64 {
+        return unsatisfiable_response(final_meta.total_size)
+    }
+
+    update_cursor_and_enqueue_prefetch(cache, prefetch, entry, first_block, reached_block, now_ns)
+
+    let body_vec = std.bytes.Bytes.into_vec(move out_buf)
+    let send_partial = is_partial
+        || req_start > 0u64
+        || (match final_meta.total_size {
+            .Some(tot) => body_len < tot,
+            .None => false,
+        })
+    if send_partial && body_len > 0u64 {
+        let actual_end = req_start + body_len - 1u64
+        let total_str = match final_meta.total_size {
+            .Some(tot) => "${tot}",
+            .None => "*",
+        }
+        let out = http.Response.bytes(206u16, move body_vec)
+            .with_header("Content-Range", "bytes ${req_start}-${actual_end}/${total_str}")
+        return with_media_headers(move out, final_meta.content_type, final_meta.accept_ranges)
+    }
+    with_media_headers(http.Response.bytes(200u16, move body_vec), final_meta.content_type, final_meta.accept_ranges)
+}
+
+// ---- Background Prefetch Execution ----
+
+/// Executes one queued `PrefetchJob`, skipping stale seek generations, evicted tokens, or
+/// already-cached blocks/segments.
+pub fn run_prefetch_job(
+    cache: MediaProxyCache,
+    job: PrefetchJob,
+    now_ns: u64,
+) needs { http.Client } {
+    match job {
+        .MediaBlock { entry, block_idx, seek_gen } => {
+            let block_size = cache.cfg.block_bytes
+            let should_fetch = Shared.with_mutex(cache.state) { mut st =>
+                if !st.active_tokens.contains(entry.token) {
+                    return false
+                }
+                if st.cursors.lookup(entry.token) is .Some(cur) && seek_gen < cur.seek_gen {
+                    return false
+                }
+                let tot: Option<u64> = match st.meta_map.lookup(entry.token) {
+                    .Some(m) => m.total_size,
+                    .None => if entry.size_bytes > 0u64 { .Some(entry.size_bytes) } else { .None },
+                }
+                if !block_within_total(tot, block_idx, block_size) {
+                    return false
+                }
+                let k = block_cache_key(entry.token, block_idx)
+                !blobs_contains_at(st.blobs, k, now_ns) && !cache_is_in_flight_locked(st, k)
+            }
+            if !should_fetch {
+                return
+            }
+            let _ = ensure_media_block(cache, entry, block_idx, now_ns)
+        }
+        .HlsSegment { token, sub_id, upstream_url } => {
+            let fname_opt: Option<str> = Shared.with_mutex(cache.state) { mut st =>
+                if !st.active_tokens.contains(token) {
+                    return .None
+                }
+                let k = "hlss:${token}:${sub_id}"
+                if blobs_contains_at(st.blobs, k, now_ns) || cache_is_in_flight_locked(st, k) {
+                    return .None
+                }
+                if st.hls_maps.get_view(token) is .Some(hm) {
+                    if hm.by_id.lookup(sub_id) is .Some(sub) {
+                        return .Some(sub.filename)
+                    }
+                }
+                .None
+            }
+            if fname_opt is .Some(fname) {
+                let _ = ensure_hls_segment(
+                    cache,
+                    HlsSegmentTarget {
+                        token: token.clone(),
+                        sub_id: sub_id.clone(),
+                        upstream_url: upstream_url.clone(),
+                        filename: fname,
+                    },
+                    now_ns,
+                )
+            }
+        }
+    }
+}
+
+priv linear struct MediaProxyShared {
+    router: lark_core.Router,
+    cache: MediaProxyCache,
+    prefetch: PrefetchQueue,
+}
+
+priv fn release_media_proxy_shared(move shared_box: Shared<Mutex<MediaProxyShared>>) needs { std.sys.Net, std.sys.Fs } {
+    Shared.release_mutex_with(move shared_box) { move s =>
+        let MediaProxyShared { router, cache, prefetch } = move s
+        MediaProxyCache.release(move cache)
+        PrefetchQueue.release(move prefetch)
+        lark_core.Router.release(move router)
+    }
+}
+
+priv fn run_server_prefetch_worker(
+    move shared_box: Shared<Mutex<MediaProxyShared>>,
+) needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Fs } {
+    defer release_media_proxy_shared(move shared_box)
+    let (cache, queue) = Shared.with_mutex(shared_box) { mut s =>
+        (s.cache.share(), s.prefetch.share())
+    }
+    defer MediaProxyCache.release(move cache)
+    defer PrefetchQueue.release(move queue)
+    loop {
+        let .Some(job) = queue.recv() else { break }
+        let r = Shared.with_mutex(shared_box) { mut s => s.router.share() }
+        cache.sync_evictions(r)
+        lark_core.Router.release(move r)
+        run_prefetch_job(cache, job, std.sys.Clock.now())
+    }
+}
+
+// ---- Request Entry Points ----
+
+/// Core handler operating directly on a resolved `ProxyEntry` (used by both the server and unit tests).
+pub fn handle_media_proxy_entry(
+    cache: MediaProxyCache,
+    prefetch: Option<PrefetchQueue>,
+    secret: str,
+    route: MediaProxyRoute,
+    entry: bs_proxy.ProxyEntry,
+    method: http.Method,
+    range_hdr: Option<str>,
+    now_ns: u64,
+) -> http.Response needs { http.Client } {
+    match route {
+        .HlsSub { token, sub_id, .. } => {
+            serve_hls_sub_cached(cache, prefetch, secret, token, sub_id, method, range_hdr, now_ns)
+        }
+        .Subtitle { .. } => serve_proxy_subtitle_cached(cache, entry, method, now_ns),
+        .Media { .. } => {
+            if entry.is_subtitle {
+                return serve_proxy_subtitle_cached(cache, entry, method, now_ns)
+            }
+            if is_hls_entry(entry) {
+                return serve_hls_playlist_cached(
+                    cache,
+                    prefetch,
+                    HlsPlaylistTarget {
+                        secret: secret.clone(),
+                        token: entry.token.clone(),
+                        playlist_scope: "",
+                        upstream_url: entry.upstream_url.clone(),
+                        filter_h264: entry.filter_hls_h264,
+                    },
+                    method,
+                    now_ns,
+                )
+            }
+            serve_proxy_media_cached(cache, prefetch, entry, method, range_hdr, now_ns)
+        }
+    }
+}
+
+/// Request handler backed by a shared `MediaProxyCache` and optional `PrefetchQueue`.
+pub fn handle_media_proxy_cached(
+    router: lark_core.Router,
+    cache: MediaProxyCache,
+    prefetch: Option<PrefetchQueue>,
+    req: http.Request,
+    now_ns: u64,
+) -> http.Response needs { http.Client } {
+    cache.sync_evictions(router)
+    let method = req.method()
+    if method == .Options {
+        return cors_preflight_response()
+    }
+    if method != .Get && method != .Head {
+        return http.Response.wrong_method("GET, HEAD, OPTIONS")
+    }
+    let path_str = std.text.from_utf8_slice(req.path()) catch {
+        std.Malformed => return http.Response.status(400u16)
+    }
+    let .Some((secret, route)) = parse_secret_proxy_path(path_str) else {
+        return http.Response.text(404u16, "not found")
+    }
+    let token = match route {
+        .Media { token, .. } => token,
+        .Subtitle { token, .. } => token,
+        .HlsSub { token, .. } => token,
+    }
+    let .Some(entry) = router.media_proxy_lookup(secret, token) else {
+        return http.Response.text(404u16, "unknown proxy token")
+    }
+    handle_media_proxy_entry(cache, prefetch, secret, route, entry, method, req.header("Range"), now_ns)
+}
+
+priv fn cors_preflight_response() -> http.Response {
+    http.Response.no_content()
+        .with_header("Access-Control-Allow-Origin", "*")
+        .with_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+        .with_header("Access-Control-Allow-Headers", "Range, Content-Type")
+}
+
+/// Stateless request handler used directly for zero-alloc CORS `OPTIONS` preflight on the
+/// reactor and by direct HTTP unit tests (`http_tests.blood`).
+pub fn handle_media_proxy_http_request(router: lark_core.Router, req: http.Request) -> http.Response needs { http.Client } {
+    if req.method() == .Options {
+        return cors_preflight_response()
+    }
+    let cache = MediaProxyCache.new()
+    defer MediaProxyCache.release(move cache)
+    let no_prefetch: Option<PrefetchQueue> = .None
+    defer release_prefetch_opt(move no_prefetch)
+    handle_media_proxy_cached(router, cache, no_prefetch, req, 0u64)
+}
+
+// ---- Dedicated HTTP Server + Worker Pool + Background Prefetchers ----
+
+priv fn dispatch_shared_proxy_request(
+    shared_box: Shared<Mutex<MediaProxyShared>>,
+    req: http.Request,
+) -> http.Outcome needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let (r, c, pq_opt) = Shared.with_mutex(shared_box) { mut s =>
+        (s.router.share(), s.cache.share(), Option<PrefetchQueue>.Some(s.prefetch.share()))
+    }
+    defer lark_core.Router.release(move r)
+    defer MediaProxyCache.release(move c)
+    defer release_prefetch_opt(move pq_opt)
+    http.Outcome.Reply(handle_media_proxy_cached(r, c, pq_opt, req, std.sys.Clock.now()))
+}
+
+priv layer MediaProxyWorker(
+    shared_box: Shared<Mutex<MediaProxyShared>>,
+): http.WorkerHandler needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        dispatch_shared_proxy_request(shared_box, req)
+    }
+}
+
+priv layer MediaProxyExchange(
+    shared_box: Shared<Mutex<MediaProxyShared>>,
+): http.Exchange needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let plan = http.BodyPlan.Worker { max_bytes: .Some(0u64) }
+        b.add_with_plan(http.Method.Get, "/s/*rest", 1u32, plan)?
+        b.add_with_plan(http.Method.Head, "/s/*rest", 2u32, plan)?
+        b.add(http.Method.Options, "/s/*rest", 3u32)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.method() == .Options {
+            let r = Shared.with_mutex(shared_box) { mut s => s.router.share() }
+            defer lark_core.Router.release(move r)
+            return http.Outcome.Reply(handle_media_proxy_http_request(r, req))
+        }
+        dispatch_shared_proxy_request(shared_box, req)
+    }
+}
+
+priv layer MediaProxyTicker(ctrl: http.ServerHandle): http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if ctrl.is_stopping() { http.TickAction.Stop } else { http.TickAction.Continue }
+    }
+}
+
+priv fn run_media_proxy_pool(
+    move pool: http.WorkerPool,
+    move shared_box: Shared<Mutex<MediaProxyShared>>,
+) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    defer http.WorkerPool.release(move pool)
+    defer release_media_proxy_shared(move shared_box)
+    provide { MediaProxyWorker(shared_box), http.SseHub.None } {
+        pool.run()
+    }
+}
+
+priv fn run_bound_proxy_loop(
+    move bound: http.BoundServer,
+    handle: http.ServerHandle,
+    shared_box: Shared<Mutex<MediaProxyShared>>,
+) needs { http.Client, http.WorkerLane, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    provide {
+        MediaProxyExchange(shared_box),
+        MediaProxyTicker(handle),
+        http.PipeLane.None,
+    } {
+        try {
+            bound.run()?
+        } catch {
+            std.sys.IoError { .. } => handle.shutdown(),
+            http.RouteConflict.Duplicate { .. }
+            | http.RouteConflict.AmbiguousParam { .. }
+            | http.RouteConflict.AmbiguousAffix { .. }
+            | http.RouteConflict.DuplicateRouteId { .. }
+            | http.RouteConflict.InvalidPattern { .. }
+            | http.RouteConflict.BacktrackLimitExceeded { .. } => handle.shutdown(),
+        }
+    }
+}
+
+/// Runs the dedicated LAN media proxy reactor, concurrent offload worker pool, and background
+/// read-ahead prefetch workers until `shutdown()`.
+pub fn MediaProxyServer.serve(move srv: MediaProxyServer)
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let MediaProxyServer { bound, handle, router } = move srv
+    defer {
+        handle.release()
+        lark_core.Router.release(move router)
+    }
+    let cache = MediaProxyCache.new()
+    let prefetch = PrefetchQueue.new(MEDIA_PROXY_PREFETCH_QUEUE_CAP)
+    let shared_box: Shared<Mutex<MediaProxyShared>> = Shared.new_mutex(MediaProxyShared {
+        router: router.share(),
+        cache: move cache,
+        prefetch: move prefetch,
+    })
+    defer release_media_proxy_shared(move shared_box)
+
+    let carriers = std.tasks.Tasks.carrier_limit()
+    let pool_workers = std.num.min(MEDIA_PROXY_MAX_WORKERS, http.WorkerPool.max_workers())
+    let prefetch_workers = if carriers <= 2u64 {
+        1u64
+    } else {
+        std.num.min(MEDIA_PROXY_PREFETCH_WORKERS, carriers - 1u64)
+    }
+    let pool_cfg = http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: MEDIA_PROXY_MAX_IN_FLIGHT },
+        workers: pool_workers,
+        max_response_bytes: MEDIA_PROXY_MAX_RESPONSE_BYTES,
+    }
+    match (try http.WorkerPool.new(pool_cfg)) {
+        .Ok(pool) => {
+            defer http.WorkerPool.release(move pool)
+            scope {
+                let t_pool = fork {
+                    run_media_proxy_pool(pool.share(), shared_box.share())
+                }
+                let t_prefetch: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                for _w in 0u64..prefetch_workers {
+                    t_prefetch.push_linear(fork {
+                        run_server_prefetch_worker(shared_box.share())
+                    })
+                }
+                provide { http.SseHub.None, http.WorkerLane.FromPool(pool) } {
+                    run_bound_proxy_loop(move bound, handle, shared_box)
+                }
+                Shared.with_mutex(shared_box) { mut s => s.prefetch.close() }
+                pool.close()
+                std.tasks.Task.join_ok(move t_pool)
+                t_prefetch.drain_with { move t => std.tasks.Task.join_ok(move t) }
+            }
+        }
+        .Err(_) => {
+            scope {
+                let t_prefetch = fork {
+                    run_server_prefetch_worker(shared_box.share())
+                }
+                provide { http.SseHub.None, http.WorkerLane.None } {
+                    run_bound_proxy_loop(move bound, handle, shared_box)
+                }
+                Shared.with_mutex(shared_box) { mut s => s.prefetch.close() }
+                std.tasks.Task.join_ok(move t_prefetch)
+            }
+        }
+    }
+}

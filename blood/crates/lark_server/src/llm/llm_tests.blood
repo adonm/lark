@@ -205,6 +205,35 @@ priv layer RecordingToolHost(move log: std.sync.Shared<std.sync.Mutex<TestToolLo
             st.household_updates.push("${household.voice}:${household.weather_location}")
         }
     }
+    fn media_search(query: str, _limit: u64) -> str fails { LlmError } {
+        "{\"query\":\"${query}\",\"titles\":[{\"id\":\"tt0903747\",\"kind\":\"series\",\"name\":\"Breaking Bad\",\"year\":2008}]}"
+    }
+    fn media_play(req: MediaToolPlayRequest) -> str fails { LlmError } {
+        let title = if !req.title.is_empty() { req.title.clone() } else { req.query.clone() }
+        let tgt = if !req.target.is_empty() { req.target.clone() } else { "Living Room TV" }
+        "{\"target_id\":\"tv-1\",\"target_name\":\"${tgt}\",\"protocol\":\"dlna\",\"title\":\"${title}\",\"state\":\"playing\"}"
+    }
+    fn media_control(target: str, _station_id: str, action: str, _value: f64) -> str fails { LlmError } {
+        let tgt = if !target.is_empty() { target.clone() } else { "Living Room TV" }
+        let st = if action == "pause" { "paused" } else if action == "stop" { "stopped" } else { "playing" }
+        "{\"target_id\":\"tv-1\",\"target_name\":\"${tgt}\",\"protocol\":\"dlna\",\"state\":\"${st}\"}"
+    }
+    fn media_discover() -> str fails { LlmError } {
+        "[{\"name\":\"Living Room TV\",\"protocol\":\"dlna\",\"host\":\"192.168.8.113\",\"port\":52323}]"
+    }
+    fn media_playback_snapshot() -> str {
+        "[{\"target_id\":\"tv-1\",\"target_name\":\"Living Room TV\",\"protocol\":\"dlna\",\"title\":\"Breaking Bad S05E03\",\"state\":\"playing\"}]"
+    }
+    fn youtube_search(query: str, _limit: u64) -> str fails { LlmError } {
+        "{\"mode\":\"search\",\"query\":\"${query}\",\"signed_in\":true,\"videos\":[{\"video_id\":\"aqz-KE-bpKQ\",\"title\":\"Big Buck Bunny 4K\",\"channel\":\"Blender\"}]}"
+    }
+    fn youtube_feed(feed: str, _limit: u64) -> str fails { LlmError } {
+        "{\"mode\":\"feed\",\"feed\":\"${feed}\",\"signed_in\":true,\"videos\":[{\"video_id\":\"dQw4w9WgXcQ\",\"title\":\"Sub Video\",\"channel\":\"Fav Channel\"}]}"
+    }
+    fn youtube_play(req: YouTubeToolPlayRequest) -> str fails { LlmError } {
+        let title = if !req.title.is_empty() { req.title.clone() } else if !req.query.is_empty() { req.query.clone() } else { "YouTube Video" }
+        "{\"target_id\":\"tv-1\",\"target_name\":\"Living Room TV\",\"protocol\":\"airplay\",\"title\":\"${title}\",\"state\":\"playing\",\"source_label\":\"YouTube\"}"
+    }
 }
 
 priv fn seed_test_db() -> lark_db.LarkDb needs { std.sys.Fs, std.sys.Clock } fails { lark_db.DbError } {
@@ -361,16 +390,17 @@ test "parse_agent_markdown parses frontmatter permissions and body" {
     assert (try parse_agent_markdown("---\ndescription: oops\nno end")).is_err()
     assert (try parse_agent_markdown("---\ndescription: ok\n---\n   ")).is_err()
 
-    let sys = build_station_system_prompt(def.system, StationPromptContext {
-        station_name: "Kitchen",
-        owner_name: "Maya",
-        voice: "juniper",
-        weather_location: "Perth",
-    })
-    assert sys.contains("Station: Kitchen")
-    assert sys.contains("Primary user: Maya")
-    assert sys.contains("Voice: juniper")
-    assert sys.contains("Location: Perth")
+    // Static system prompt stays invariant across rooms (KV-cache friendly).
+    let sys = static_system_prompt(def.system)
+    assert sys == def.system.trim()
+    assert !sys.contains("## Active Station Context")
+
+    // Minimal frontmatter without permissions (like agents/lark.md) parses cleanly.
+    let minimal = parse_agent_markdown("---\ndescription: Terse household instrument\nmode: primary\n---\n\nYou are Lark.")?
+    assert minimal.description == "Terse household instrument"
+    assert minimal.mode == AgentMode.Primary
+    assert minimal.permissions.is_empty()
+    assert minimal.system == "You are Lark."
 }
 
 test "strip_state removes state footers cleanly and is idempotent under std.Tape PBT" {
@@ -678,11 +708,11 @@ test "all 7 native tools execute with validation, household memory, web, and cal
         let oai_s = std.json.Value.parse(tool_schemas_openai_json())?
         let ant_s = std.json.Value.parse(tool_schemas_anthropic_json())?
         let gem_s = std.json.Value.parse(tool_schemas_gemini_json())?
-        assert oai_s.is_array() && oai_s.len() == 9u64
-        assert ant_s.is_array() && ant_s.len() == 9u64
+        assert oai_s.is_array() && oai_s.len() == 10u64
+        assert ant_s.is_array() && ant_s.len() == 10u64
         assert gem_s.is_array() && gem_s.len() == 1u64
         // Verify every tool schema's parameters/input_schema serialized as a valid JSON object (never fallback string)
-        for i in 0u64..9u64 {
+        for i in 0u64..10u64 {
             let ok_oai = match oai_s.at_view(i) {
                 .Some(t) => match t.get_view("function") {
                     .Some(f) => match f.get_view("parameters") { .Some(p) => p.is_object(), .None => false },
@@ -1313,10 +1343,12 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
         assert bodies.len() == 11u64
         // Request 4 (index 3) is fallback: user prompt must appear once.
         assert bodies[3].split("Tell me a joke").len() == 2u64
-        // Request 6 (index 5) is Turn 2: Turn 1's 9:00 AM state stripped, live 9:05 AM state kept.
-        assert !bodies[5].contains("9:00 AM")
+        // Request 6 (index 5) is Turn 2: historical Turn 1 message stays byte-identical to preserve KV prefix cache!
+        assert bodies[5].contains("9:00 AM")
         assert bodies[5].contains("9:05 AM")
         assert bodies[5].contains("First turn")
+        assert bodies[5].contains("\"prompt_cache_key\"")
+        assert bodies[5].contains("\"max_tokens\":768")
         // Request 10 (index 9) is Exa MCP fast search.
         assert bodies[9].contains("\"web_search_exa\"")
         // Request 11 (index 10) is Gemini grounded search fallback with googleSearch tool enabled.
@@ -1390,5 +1422,303 @@ test "pbt: SSRF guard blocks all private IPv4 ranges and allows public hosts" {
         let priv_169 = is_private_or_local_url("http://169.254.${b}.${c}/latest/meta-data")
         let pub_ok = !is_private_or_local_url("https://example.org/item/${a}")
         priv_10 && priv_127 && priv_192 && priv_169 && pub_ok
+    }
+}
+test "llm: lark_media tool & lark_state(include:[media]) dispatch and schema emission" {
+    let openai_schemas = tool_schemas_openai_json()
+    assert openai_schemas.contains("\"name\":\"lark_media\"")
+    assert openai_schemas.contains("\"media\"")
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let db = lark_db.LarkDb.open("/mem/llm_media.db")?
+        defer lark_db.LarkDb.close(move db)
+        let (_, _) = db.upsert_debrid_source(lark_db.DebridSourceInput {
+            provider: "premiumize",
+            label: "Home PM",
+            api_key: "super_secret_pm_9876",
+        })?
+        let (_, _) = db.upsert_cast_target(lark_db.CastTargetInput {
+            name: "Living Room TV",
+            protocol: "dlna",
+            host: "192.168.8.113",
+            port: 52323u16,
+            station_id: "kitchen",
+        })?
+
+        let log = std.sync.Shared.new_mutex(test_tool_log_new())
+        defer std.sync.Shared.release_mutex(move log)
+        let auth = AuthStore.new()
+        let deep = parse_model_spec(DEFAULT_DEEP)?
+        let cache = WebCache.new()
+        defer WebCache.release(move cache)
+        let ctx = ToolContext { session_id: "s1", station_id: .Some("kitchen"), now_ms: .Some(1_700_000_000_000i64) }
+
+        provide { RecordingToolHost(log.share()) } {
+            let st_res = execute_tool("lark_state", r#"{"include":["media"]}"#, ctx, mut db, mut auth, deep, cache)?
+            assert st_res.ok
+            assert st_res.json.contains("\"media\":")
+            assert st_res.json.contains("Living Room TV")
+            assert st_res.json.contains("••••9876")
+            assert !st_res.json.contains("super_secret_pm_9876")
+            assert st_res.json.contains("Breaking Bad S05E03")
+
+            let sr_res = execute_tool("lark_media", r#"{"action":"search","query":"Breaking Bad"}"#, ctx, mut db, mut auth, deep, cache)?
+            assert sr_res.ok && sr_res.json.contains("tt0903747")
+
+            let pl_res = execute_tool("lark_media", r#"{"action":"play","query":"Breaking Bad s5ep3"}"#, ctx, mut db, mut auth, deep, cache)?
+            assert pl_res.ok && pl_res.json.contains("\"state\":\"playing\"")
+
+            let ct_res = execute_tool("lark_media", r#"{"action":"control","control":"pause"}"#, ctx, mut db, mut auth, deep, cache)?
+            assert ct_res.ok && ct_res.json.contains("\"state\":\"paused\"")
+
+            let yts = execute_tool("lark_media", r#"{"action":"youtube_search","query":"big buck bunny"}"#, ctx, mut db, mut auth, deep, cache)?
+            assert yts.ok && yts.json.contains("aqz-KE-bpKQ")
+
+            let ytf = execute_tool("lark_media", r#"{"action":"youtube_feed","feed":"home"}"#, ctx, mut db, mut auth, deep, cache)?
+            assert ytf.ok && ytf.json.contains("dQw4w9WgXcQ")
+
+            let ytp = execute_tool("lark_media", r#"{"action":"youtube_play","video_id":"aqz-KE-bpKQ"}"#, ctx, mut db, mut auth, deep, cache)?
+            assert ytp.ok && ytp.json.contains("\"source_label\":\"YouTube\"")
+        }
+    }
+}
+
+test "llm: KV-cache directives, thinking/reasoning SSE liveness, failover broadening, and tool phase labels" {
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage.System { text: "You are Lark." },
+        ChatMessage.User { text: "Hello" },
+    ]
+    let oai_req = build_openai_request_json(ModelRef { provider_id: "opencode", id: "gpt-5" }, msgs.view_of(), true)
+    assert oai_req.contains("\"prompt_cache_key\":\"lark-household\"")
+    assert oai_req.contains("\"max_tokens\":768")
+
+    let ant_req = build_anthropic_request_json(ModelRef { provider_id: "anthropic", id: "claude-sonnet-4" }, msgs.view_of(), true)
+    assert ant_req.contains("\"system\":[{\"type\":\"text\",\"text\":\"You are Lark.\",\"cache_control\":{\"type\":\"ephemeral\"}}]")
+    assert ant_req.contains("\"cache_control\":{\"type\":\"ephemeral\"}}]")
+    assert ant_req.contains("\"max_tokens\":768")
+
+    // OpenAI reasoning_content / reasoning marks saw_token without speaking reasoning text.
+    let oai = OpenAiSseAcc.new()
+    let oai_deltas: Vec<str> = []
+    oai.feed_event(http.SseEvent { data: "{\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking...\"}}]}" }) { d => oai_deltas.push(d.clone()) }
+    assert oai.saw_token
+    assert oai.text.is_empty()
+    assert oai_deltas.is_empty()
+    let oai2 = OpenAiSseAcc.new()
+    oai2.feed_event(http.SseEvent { data: "{\"choices\":[{\"delta\":{\"reasoning\":\"step 1\"}}]}" }) { d => oai_deltas.push(d.clone()) }
+    assert oai2.saw_token
+    assert oai2.text.is_empty()
+    assert oai_deltas.is_empty()
+
+    // Anthropic thinking block / thinking_delta marks saw_token without appending to spoken text.
+    let ant = AnthropicSseAcc.new()
+    let ant_deltas: Vec<str> = []
+    ant.feed_event(http.SseEvent { event: "content_block_start", data: "{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"thinking\"}}" }) { d => ant_deltas.push(d.clone()) }
+    ant.feed_event(http.SseEvent { event: "content_block_delta", data: "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Let me figure this out\"}}" }) { d => ant_deltas.push(d.clone()) }
+    assert ant.saw_token
+    assert ant.text.is_empty()
+    assert ant_deltas.is_empty()
+
+    // Broadened failover error predicate.
+    assert should_failover_error(LlmError.Http { status: 500u16, msg: "err" })
+    assert should_failover_error(LlmError.Http { status: 502u16, msg: "err" })
+    assert should_failover_error(LlmError.Http { status: 504u16, msg: "err" })
+    assert should_failover_error(LlmError.Http { status: 529u16, msg: "overloaded" })
+    assert should_failover_error(LlmError.Http { status: 0u16, msg: "connection reset" })
+    assert should_failover_error(LlmError.Stream { msg: "eof" })
+    assert !should_failover_error(LlmError.Http { status: 400u16, msg: "bad request" })
+
+    // Improved tool phase labels.
+    assert tool_phase_label("lark_media", "{}") == "MEDIA"
+    assert tool_phase_label("lark_calc", "{}") == "CALC"
+    assert tool_phase_label("lark_state", "{}") == "CHECKING"
+    assert tool_phase_label("lark_patch", "{\"station\":{}}") == "UPDATING"
+    assert tool_phase_label("lark_patch", "{\"timer\":{}}") == "TIMER"
+    assert tool_phase_label("lark_run", "{}") == "RUNNING"
+    assert tool_phase_label("lark_led", "{}") == "LED"
+}
+
+test "llm: trim_session_messages leading-assistant fix, old ToolResult compaction, and non-clobbering merge_turn_state" {
+    // Leading ToolResult and Assistant are trimmed so index 0 is always User.
+    let msgs: Vec<ChatMessage> = [
+        ChatMessage.ToolResult { tool_call_id: "c0", name: "lark_state", content: "old" },
+        ChatMessage.Assistant { text: "orphaned assistant", tool_calls: [] },
+        ChatMessage.User { text: "first real user" },
+        ChatMessage.Assistant { text: "reply", tool_calls: [] },
+    ]
+    trim_session_messages(mut msgs)
+    assert msgs.len() == 2u64
+    assert msgs[0u64] == ChatMessage.User { text: "first real user" }
+
+    // Old ToolResult (>8 messages back) compacted to <=280 bytes + "...[compacted]"; recent ToolResult kept intact.
+    let big_body = std.text.repeat("x", 600u64)
+    let hist: Vec<ChatMessage> = [
+        ChatMessage.User { text: "u0" },
+        ChatMessage.ToolResult { tool_call_id: "old", name: "lark_web", content: big_body.clone() },
+    ]
+    for i in 1u64..=8u64 {
+        hist.push(ChatMessage.User { text: "u${i}" })
+    }
+    hist.push(ChatMessage.ToolResult { tool_call_id: "recent", name: "lark_web", content: big_body.clone() })
+    trim_session_messages(mut hist)
+    match hist[1u64] {
+        .ToolResult { content, .. } => {
+            assert content.ends_with("...[compacted]")
+            assert content.len() <= 280u64 + 14u64
+        }
+        _ => assert false,
+    }
+    match hist[hist.len() - 1u64] {
+        .ToolResult { content, .. } => assert content == big_body,
+        _ => assert false,
+    }
+
+    // Concurrent fork_for_turn + merge_turn_state appends both rooms' turns without clobbering.
+    let auth = AuthStore.new()
+    let main_brain = Brain.new(BrainConfig { system_prompt: "Static." }, auth)
+    defer Brain.close(move main_brain)
+    main_brain.append_session_messages("sid-hh", [
+        ChatMessage.User { text: "seed" },
+        ChatMessage.Assistant { text: "ok", tool_calls: [] },
+    ])
+    let fork_a = main_brain.fork_for_turn()
+    defer Brain.close(move fork_a)
+    let fork_b = main_brain.fork_for_turn()
+    defer Brain.close(move fork_b)
+
+    fork_a.sessions.insert("sid-hh", SessionState {
+        scope_id: lark_db.HOUSEHOLD_SCOPE,
+        messages: [ChatMessage.User { text: "seed" }, ChatMessage.Assistant { text: "ok", tool_calls: [] }, ChatMessage.User { text: "kitchen" }, ChatMessage.Assistant { text: "k-ans", tool_calls: [] }],
+        appended: [ChatMessage.User { text: "kitchen" }, ChatMessage.Assistant { text: "k-ans", tool_calls: [] }],
+    })
+    fork_b.sessions.insert("sid-hh", SessionState {
+        scope_id: lark_db.HOUSEHOLD_SCOPE,
+        messages: [ChatMessage.User { text: "seed" }, ChatMessage.Assistant { text: "ok", tool_calls: [] }, ChatMessage.User { text: "office" }, ChatMessage.Assistant { text: "o-ans", tool_calls: [] }],
+        appended: [ChatMessage.User { text: "office" }, ChatMessage.Assistant { text: "o-ans", tool_calls: [] }],
+    })
+    main_brain.merge_turn_state(fork_a)
+    main_brain.merge_turn_state(fork_b)
+    let merged = brain_session_messages(main_brain, "sid-hh")
+    assert merged.len() == 6u64
+    assert merged[2u64] == ChatMessage.User { text: "kitchen" }
+    assert merged[4u64] == ChatMessage.User { text: "office" }
+}
+
+test "llm: tool ergonomics - state accepts now, patch cancels/updates timer by label, private blocks emit, media strips image URLs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let db = lark_db.LarkDb.open("/mem/llm_ergo.db")?
+        defer lark_db.LarkDb.close(move db)
+        let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?
+        let big_note = "\"${std.text.repeat("a", 500u64)}\""
+        let _ = db.put_memory(lark_db.MemoryPut { scope: "shared", key: "big", value_json: big_note })?
+        let _ = db.insert_timer(lark_db.TimerRow {
+            id: "tm-pasta",
+            station_id: "kitchen",
+            label: "Pasta",
+            say: "Pasta is done",
+            notes: [],
+            r#recur: "",
+            wake_agent: false,
+            created_at: "2026-11-28T11:00:00Z",
+            chime: "celebrate",
+            fire_at: "2026-11-28T11:10:00Z",
+        })?
+
+        let log = std.sync.Shared.new_mutex(test_tool_log_new())
+        defer std.sync.Shared.release_mutex(move log)
+        let auth = AuthStore.new()
+        let deep = parse_model_spec(DEFAULT_DEEP)?
+        let wc = WebCache.new()
+        defer WebCache.release(move wc)
+        let ctx = ToolContext {
+            session_id: "s1",
+            station_id: .Some("kitchen"),
+            now_ms: .Some(1_795_777_200_000i64),
+            tz_offset_secs: .Some(0i32),
+            tz_name: .Some("UTC"),
+        }
+
+        provide { RecordingToolHost(log.share()) } {
+            // lark_state accepts "now" gracefully as a no-op.
+            let st_now = execute_tool("lark_state", r#"{"include":["now","station"]}"#, ctx, mut db, mut auth, deep, wc)?
+            assert st_now.ok && st_now.json.contains("\"now\":") && st_now.json.contains("Kitchen")
+
+            // Omitted include truncates oversized memory rows; explicit include:["memory"] returns full value.
+            let st_def = execute_tool("lark_state", "{}", ctx, mut db, mut auth, deep, wc)?
+            assert st_def.json.contains("value_preview") && st_def.json.contains("...[truncated;")
+            let st_mem = execute_tool("lark_state", r#"{"include":["memory"]}"#, ctx, mut db, mut auth, deep, wc)?
+            assert !st_mem.json.contains("...[truncated;")
+
+            // lark_patch timer update & cancel by label when id is omitted.
+            let upd = execute_tool("lark_patch", r#"{"timer":{"op":"update","label":"pasta","in_seconds":300}}"#, ctx, mut db, mut auth, deep, wc)?
+            assert upd.ok && upd.json.contains("tm-pasta")
+            let can = execute_tool("lark_patch", r#"{"timer":{"op":"cancel","label":"pasta"}}"#, ctx, mut db, mut auth, deep, wc)?
+            assert can.ok && can.json.contains("tm-pasta")
+
+            // Private turn blocks lark_emit.
+            let priv_ctx = ToolContext {
+                session_id: "s1",
+                station_id: .Some("kitchen"),
+                now_ms: .Some(1_795_777_200_000i64),
+                is_private: true,
+            }
+            let emit_res = try execute_tool("lark_emit", r#"{"to":"all","say":"secret"}"#, priv_ctx, mut db, mut auth, deep, wc)
+            assert emit_res.is_err()
+
+            // strip_media_image_urls removes thumbnail_url and poster recursively.
+            let stripped = strip_media_image_urls(r#"{"titles":[{"id":"tt1","title":"Dune","poster":"https://img/p.jpg","thumbnail_url":"https://img/t.jpg"}]}"#)
+            assert stripped.contains("\"title\":\"Dune\"")
+            assert !stripped.contains("poster")
+            assert !stripped.contains("thumbnail_url")
+
+            // Missing media action lists YouTube actions.
+            let bad_media = try execute_tool("lark_media", "{}", ctx, mut db, mut auth, deep, wc)
+            match bad_media {
+                .Err(LlmError.ToolInput { msg }) => assert msg.contains("youtube_play") && msg.contains("youtube_search"),
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "llm: execute_tool_batch runs multiple parallel tools concurrently and preserves exact tool_calls order" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let db = lark_db.LarkDb.open("/mem/llm_par.db")?
+        defer lark_db.LarkDb.close(move db)
+        let log = std.sync.Shared.new_mutex(test_tool_log_new())
+        defer std.sync.Shared.release_mutex(move log)
+        let auth = AuthStore.new()
+        let deep = parse_model_spec(DEFAULT_DEEP)?
+        let wc = WebCache.new()
+        defer WebCache.release(move wc)
+        let ctx = ToolContext {
+            session_id: "s-par",
+            station_id: .Some("kitchen"),
+            now_ms: .Some(1_795_777_200_000i64),
+            tz_offset_secs: .Some(0i32),
+            tz_name: .Some("UTC"),
+        }
+        let tcs: Vec<ToolCall> = [
+            ToolCall { id: "c1", name: "lark_calc", arguments_json: r#"{"op":"expr","expr":"6 * 7"}"# },
+            ToolCall { id: "c2", name: "lark_calc", arguments_json: r#"{"op":"expr","expr":"100 + 23"}"# },
+            ToolCall { id: "c3", name: "lark_media", arguments_json: r#"{"action":"control","control":"pause"}"# },
+        ]
+        let msgs: Vec<ChatMessage> = []
+        provide { RecordingToolHost(log.share()) } {
+            execute_tool_batch(tcs.view_of(), ctx, mut db, mut auth, deep, wc, mut msgs)?
+        }
+        assert msgs.len() == 3u64
+        match msgs[0u64] {
+            .ToolResult { tool_call_id, content, .. } => assert tool_call_id == "c1" && content.contains("42"),
+            _ => assert false,
+        }
+        match msgs[1u64] {
+            .ToolResult { tool_call_id, content, .. } => assert tool_call_id == "c2" && content.contains("123"),
+            _ => assert false,
+        }
+        match msgs[2u64] {
+            .ToolResult { tool_call_id, content, .. } => assert tool_call_id == "c3" && content.contains("\"state\":\"paused\""),
+            _ => assert false,
+        }
     }
 }

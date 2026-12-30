@@ -42,6 +42,57 @@ priv fn parse_str_or_list(v: view std.json.Value, name: str) -> Vec<str> fails {
     fail LlmError.ToolInput { msg: "${name} must be a string or string array" }
 }
 
+priv fn resolve_timer_ids_by_label(
+    station_id: str,
+    label: str,
+    mut db: lark_db.LarkDb,
+) -> Vec<str> needs { ToolHost, std.sys.Fs } fails { LlmError } {
+    let needle = std.text.lower(label.trim())
+    if needle.is_empty() { return [] }
+    let candidates: Vec<(str, str)> = []
+    match ToolHost.timer_list(station_id)? {
+        .Some(raw_json) => {
+            if (try std.json.Value.parse(raw_json)).ok() is .Some(arr) && arr.is_array() {
+                for i in 0u64..arr.len() {
+                    if arr.at_view(i) is .Some(item) {
+                        let tid = match item.get_view("id") {
+                            .Some(v) => v.as_str() ?? "",
+                            .None => "",
+                        }
+                        let lbl = match item.get_view("label") {
+                            .Some(v) => v.as_str() ?? "",
+                            .None => "",
+                        }
+                        if !tid.is_empty() {
+                            candidates.push((tid, lbl))
+                        }
+                    }
+                }
+            }
+        }
+        .None => {
+            let rows = match (try db.list_timers(.None)) {
+                .Ok(r) => r,
+                .Err(e) => fail LlmError.Db { msg: std.text.show(e) },
+            }
+            for row in rows {
+                candidates.push((row.id.clone(), row.label.clone()))
+            }
+        }
+    }
+    let exact: Vec<str> = []
+    let partial: Vec<str> = []
+    for (tid, lbl) in candidates {
+        let low = std.text.lower(lbl.trim())
+        if low == needle {
+            exact.push(tid.clone())
+        } else if !low.is_empty() && low.contains(needle) {
+            partial.push(tid.clone())
+        }
+    }
+    if !exact.is_empty() { exact } else { partial }
+}
+
 priv fn run_patch_tool(
     args_json: str,
     ctx: ToolContext,
@@ -330,14 +381,52 @@ priv fn run_patch_tool(
             let res_json = ToolHost.timer_set(station_id, edit)?
             write_raw_field(mut w, "timer", res_json)
         } else if op == "update" {
-            let .Some(tid) = id_opt else {
-                fail LlmError.ToolInput { msg: "timer.id is required" }
+            let tid = match id_opt {
+                .Some(id) if !id.trim().is_empty() => id.trim(),
+                _ => match edit.label {
+                    .Some(lbl) if !lbl.trim().is_empty() => {
+                        let matched = resolve_timer_ids_by_label(station_id, lbl, mut db)?
+                        if matched.is_empty() {
+                            fail LlmError.ToolInput { msg: "no active timer matching label \"${lbl.trim()}\"" }
+                        }
+                        if matched.len() > 1u64 {
+                            fail LlmError.ToolInput { msg: "multiple timers match label \"${lbl.trim()}\"; specify timer.id" }
+                        }
+                        matched[0u64].clone()
+                    }
+                    _ => fail LlmError.ToolInput { msg: "timer.id or timer.label is required" },
+                },
             }
             let res_json = ToolHost.timer_update(tid, station_id, edit)?
             write_raw_field(mut w, "timer", res_json)
         } else {
-            let cancelled = ToolHost.timer_cancel(station_id, id_opt, all_opt ?? false)?
-            w.field("cancelled", cancelled)
+            let is_all = all_opt ?? false
+            let has_id = match id_opt {
+                .Some(id) => !id.trim().is_empty(),
+                .None => false,
+            }
+            if !is_all && !has_id {
+                if edit.label is .Some(lbl) && !lbl.trim().is_empty() {
+                    let matched = resolve_timer_ids_by_label(station_id, lbl, mut db)?
+                    if matched.is_empty() {
+                        fail LlmError.ToolInput { msg: "no active timer matching label \"${lbl.trim()}\"" }
+                    }
+                    let cancelled: Vec<str> = []
+                    for mid in matched {
+                        let part = ToolHost.timer_cancel(station_id, .Some(mid.clone()), false)?
+                        for cid in part {
+                            cancelled.push(cid.clone())
+                        }
+                    }
+                    w.field("cancelled", cancelled)
+                } else {
+                    let cancelled = ToolHost.timer_cancel(station_id, id_opt, false)?
+                    w.field("cancelled", cancelled)
+                }
+            } else {
+                let cancelled = ToolHost.timer_cancel(station_id, id_opt, is_all)?
+                w.field("cancelled", cancelled)
+            }
         }
     }
 
