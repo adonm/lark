@@ -632,7 +632,7 @@ priv layer MockLarkAdminEx: http.Exchange {
 
 priv fn run_loopback_client_checks(port: u16) -> Option<str>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    provide { http.LiteralLookup, http.ClientFetch(loopback_fetch_config()) } {
+    provide { tls.Unaudited, http.LiteralLookup, http.ClientFetch(loopback_fetch_config()) } {
         let client: LarkClient = LarkClient.new(CliConfig {
             base_url: "http://127.0.0.1:$port",
             token: "test-secret-token",

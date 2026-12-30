@@ -237,7 +237,7 @@ pub struct VkStats {
 }
 
 @derive(Copy)
-priv struct VkErr {}
+priv struct VkError {}
 
 @derive(Copy)
 priv struct GpuBuf {
@@ -300,21 +300,21 @@ priv struct VkRuntime {
     vram_weight_bytes: u64,
 }
 
-priv fn compile_wgsl(src: str, use_dot4: bool) -> Vec<u32> fails { VkErr } {
+priv fn compile_wgsl(src: str, use_dot4: bool) -> Vec<u32> fails { VkError } {
     let parsed = try {
         bnaga.wgsl.parse(src, bnaga.wgsl.Options {})?
     } catch {
-        _ => fail VkErr {}
+        _ => fail VkError {}
     }
     let m = try {
         bnaga.lower(move parsed)?
     } catch {
-        _ => fail VkErr {}
+        _ => fail VkError {}
     }
     let info = try {
         bnaga.validate(m, bnaga.ValidationOptions { capabilities: bnaga.CAP_ALL })?
     } catch {
-        _ => fail VkErr {}
+        _ => fail VkError {}
     }
     let caps: Vec<u32> = if use_dot4 {
         [
@@ -336,7 +336,7 @@ priv fn compile_wgsl(src: str, use_dot4: bool) -> Vec<u32> fails { VkErr } {
     try {
         bnaga.spv.write(m, info, opts, .None)?
     } catch {
-        _ => fail VkErr {}
+        _ => fail VkError {}
     }
 }
 
@@ -357,11 +357,11 @@ priv fn alloc_buf(
     usage: u32,
     prefer: u32,
     fallback: u32,
-) -> GpuBuf needs { VkDriver } fails { VkErr } {
+) -> GpuBuf needs { VkDriver } fails { VkError } {
     let size = if size_in < 16u64 { 16u64 } else { size_in }
     let buf: u64 = 0u64
     let r0 = VkFn.create_buffer(tbl.create_buffer_fp, dev, VkBufferCreateInfo { size, usage }, VkPtr {}, mut buf)
-    if r0 < 0i32 || buf == 0u64 { fail VkErr {} }
+    if r0 < 0i32 || buf == 0u64 { fail VkError {} }
     let req = VkMemoryRequirements {}
     VkFn.get_buf_mem_req(tbl.get_buf_mem_req_fp, dev, buf, mut req)
     let mtype = match find_mem_type(mem_props, req.memory_type_bits, prefer) {
@@ -370,7 +370,7 @@ priv fn alloc_buf(
             .Some(i) => i,
             .None => {
                 VkFn.destroy_buffer(tbl.destroy_buffer_fp, dev, buf, VkPtr {})
-                fail VkErr {}
+                fail VkError {}
             }
         }
     }
@@ -384,18 +384,18 @@ priv fn alloc_buf(
     )
     if r1 < 0i32 || mem == 0u64 {
         VkFn.destroy_buffer(tbl.destroy_buffer_fp, dev, buf, VkPtr {})
-        fail VkErr {}
+        fail VkError {}
     }
     if VkFn.bind_buf_mem(tbl.bind_buf_mem_fp, dev, buf, mem, 0u64) < 0i32 {
         VkFn.destroy_buffer(tbl.destroy_buffer_fp, dev, buf, VkPtr {})
         VkFn.free_mem(tbl.free_mem_fp, dev, mem, VkPtr {})
-        fail VkErr {}
+        fail VkError {}
     }
     let mapped = VkPtr {}
     if VkFn.map_mem(tbl.map_mem_fp, dev, mem, 0u64, VK_WHOLE_SIZE, 0u32, mut mapped) < 0i32 || mapped.addr == 0u64 {
         VkFn.destroy_buffer(tbl.destroy_buffer_fp, dev, buf, VkPtr {})
         VkFn.free_mem(tbl.free_mem_fp, dev, mem, VkPtr {})
-        fail VkErr {}
+        fail VkError {}
     }
     GpuBuf { buf, mem, mapped, size }
 }
@@ -411,14 +411,14 @@ priv fn create_compute_pipeline(
     dev: u64,
     pl: u64,
     spv: [u32],
-) -> u64 needs { VkDriver } fails { VkErr } {
+) -> u64 needs { VkDriver } fails { VkError } {
     let sm: u64 = 0u64
     let sm_info = VkShaderModuleCreateInfo {
         code_size: spv.len() * 4u64,
         p_code: VkAt.u32_slice(spv),
     }
     let r0 = VkFn.create_shader_mod(tbl.create_shader_mod_fp, dev, sm_info, VkPtr {}, mut sm)
-    if r0 < 0i32 || sm == 0u64 { fail VkErr {} }
+    if r0 < 0i32 || sm == 0u64 { fail VkError {} }
     defer VkFn.destroy_shader_mod(tbl.destroy_shader_mod_fp, dev, sm, VkPtr {})
     let entry_name = cstr_bytes("main")
     let infos: [VkComputePipelineCreateInfo; 1] = [VkComputePipelineCreateInfo {
@@ -432,7 +432,7 @@ priv fn create_compute_pipeline(
     let pipes: [u64; 1] = [0u64]
     let r1 = VkFn.create_compute_pipes(tbl.create_compute_pipes_fp, dev, 0u64, 1u32, infos, VkPtr {}, mut pipes)
     keep(entry_name)
-    if r1 < 0i32 || pipes[0] == 0u64 { fail VkErr {} }
+    if r1 < 0i32 || pipes[0] == 0u64 { fail VkError {} }
     pipes[0]
 }
 
@@ -452,22 +452,22 @@ priv fn open_vk_library() -> u64 needs { VkDriver } {
     0u64
 }
 
-priv fn open_vk_runtime(allow_igpu: bool) -> VkRuntime needs { VkDriver } fails { VkErr } {
+priv fn open_vk_runtime(allow_igpu: bool) -> VkRuntime needs { VkDriver } fails { VkError } {
     let lib = open_vk_library()
-    if lib == 0u64 { fail VkErr {} }
+    if lib == 0u64 { fail VkError {} }
     let gipa_name = cstr_bytes("vkGetInstanceProcAddr")
     let gipa = VkLib.dlsym(lib, VkAt.u8_slice(gipa_name.view_of()))
     keep(gipa_name)
     if gipa == 0u64 {
         let _ = VkLib.dlclose(lib)
-        fail VkErr {}
+        fail VkError {}
     }
 
     let enum_ver_fp = load_inst_fp(gipa, 0u64, "vkEnumerateInstanceVersion")
     let create_inst_fp = load_inst_fp(gipa, 0u64, "vkCreateInstance")
     if create_inst_fp == 0u64 {
         let _ = VkLib.dlclose(lib)
-        fail VkErr {}
+        fail VkError {}
     }
     let supported: u32 = 1u32 << 22u32
     if enum_ver_fp != 0u64 {
@@ -489,7 +489,7 @@ priv fn open_vk_runtime(allow_igpu: bool) -> VkRuntime needs { VkDriver } fails 
     keep(app_name)
     if r_inst < 0i32 || inst == 0u64 {
         let _ = VkLib.dlclose(lib)
-        fail VkErr {}
+        fail VkError {}
     }
 
     let tbl = VkTable {
@@ -543,20 +543,20 @@ priv fn open_vk_runtime(allow_igpu: bool) -> VkRuntime needs { VkDriver } fails 
     }
     if tbl.destroy_instance_fp == 0u64 || tbl.enum_phys_devs_fp == 0u64 || tbl.create_device_fp == 0u64 || tbl.get_dev_proc_fp == 0u64 {
         let _ = VkLib.dlclose(lib)
-        fail VkErr {}
+        fail VkError {}
     }
 
     let dev_count: u32 = 0u32
     if VkFn.enum_phys_devs_count(tbl.enum_phys_devs_fp, inst, mut dev_count, VkPtr {}) < 0i32 || dev_count == 0u32 {
         VkFn.destroy_instance(tbl.destroy_instance_fp, inst, VkPtr {})
         let _ = VkLib.dlclose(lib)
-        fail VkErr {}
+        fail VkError {}
     }
     let phys_devs: Vec<u64> = Vec.filled(dev_count.to_u64(), 0u64)
     if VkFn.enum_phys_devs(tbl.enum_phys_devs_fp, inst, mut dev_count, mut phys_devs.slice_mut(0u64, dev_count.to_u64())) < 0i32 {
         VkFn.destroy_instance(tbl.destroy_instance_fp, inst, VkPtr {})
         let _ = VkLib.dlclose(lib)
-        fail VkErr {}
+        fail VkError {}
     }
 
     let best_phys: u64 = 0u64
@@ -590,7 +590,7 @@ priv fn open_vk_runtime(allow_igpu: bool) -> VkRuntime needs { VkDriver } fails 
     if best_phys == 0u64 {
         VkFn.destroy_instance(tbl.destroy_instance_fp, inst, VkPtr {})
         let _ = VkLib.dlclose(lib)
-        fail VkErr {}
+        fail VkError {}
     }
 
     let has_dot4 = false
@@ -624,7 +624,7 @@ priv fn open_vk_runtime(allow_igpu: bool) -> VkRuntime needs { VkDriver } fails 
     if r_dev < 0i32 || dev == 0u64 {
         VkFn.destroy_instance(tbl.destroy_instance_fp, inst, VkPtr {})
         let _ = VkLib.dlclose(lib)
-        fail VkErr {}
+        fail VkError {}
     }
 
     let gdpa = tbl.get_dev_proc_fp
@@ -682,11 +682,11 @@ priv fn open_vk_runtime(allow_igpu: bool) -> VkRuntime needs { VkDriver } fails 
         VkDescriptorSetLayoutBinding { binding: 5u32, descriptor_type: VK_DESC_STORAGE_BUFFER, descriptor_count: 1u32, stage_flags: VK_SHADER_STAGE_COMPUTE_BIT },
     ]
     let dsl_i8: u64 = 0u64
-    if VkFn.create_dsl(tbl.create_dsl_fp, dev, VkDescriptorSetLayoutCreateInfo { binding_count: 6u32, p_bindings: VkAt.dsl_bindings(binds_i8) }, VkPtr {}, mut dsl_i8) < 0i32 { fail VkErr {} }
+    if VkFn.create_dsl(tbl.create_dsl_fp, dev, VkDescriptorSetLayoutCreateInfo { binding_count: 6u32, p_bindings: VkAt.dsl_bindings(binds_i8) }, VkPtr {}, mut dsl_i8) < 0i32 { fail VkError {} }
     keep(binds_i8)
     let dsls_i8: [u64; 1] = [dsl_i8]
     let pl_i8: u64 = 0u64
-    if VkFn.create_pl(tbl.create_pl_fp, dev, VkPipelineLayoutCreateInfo { set_layout_count: 1u32, p_set_layouts: VkAt.dsl_slice(dsls_i8) }, VkPtr {}, mut pl_i8) < 0i32 { fail VkErr {} }
+    if VkFn.create_pl(tbl.create_pl_fp, dev, VkPipelineLayoutCreateInfo { set_layout_count: 1u32, p_set_layouts: VkAt.dsl_slice(dsls_i8) }, VkPtr {}, mut pl_i8) < 0i32 { fail VkError {} }
     keep(dsls_i8)
     let pipe_i8 = create_compute_pipeline(tbl, dev, pl_i8, int8_spv.view_of())?
     keep(int8_spv)
@@ -699,11 +699,11 @@ priv fn open_vk_runtime(allow_igpu: bool) -> VkRuntime needs { VkDriver } fails 
         VkDescriptorSetLayoutBinding { binding: 3u32, descriptor_type: VK_DESC_STORAGE_BUFFER, descriptor_count: 1u32, stage_flags: VK_SHADER_STAGE_COMPUTE_BIT },
     ]
     let dsl_f32: u64 = 0u64
-    if VkFn.create_dsl(tbl.create_dsl_fp, dev, VkDescriptorSetLayoutCreateInfo { binding_count: 4u32, p_bindings: VkAt.dsl_bindings(binds_f32) }, VkPtr {}, mut dsl_f32) < 0i32 { fail VkErr {} }
+    if VkFn.create_dsl(tbl.create_dsl_fp, dev, VkDescriptorSetLayoutCreateInfo { binding_count: 4u32, p_bindings: VkAt.dsl_bindings(binds_f32) }, VkPtr {}, mut dsl_f32) < 0i32 { fail VkError {} }
     keep(binds_f32)
     let dsls_f32: [u64; 1] = [dsl_f32]
     let pl_f32: u64 = 0u64
-    if VkFn.create_pl(tbl.create_pl_fp, dev, VkPipelineLayoutCreateInfo { set_layout_count: 1u32, p_set_layouts: VkAt.dsl_slice(dsls_f32) }, VkPtr {}, mut pl_f32) < 0i32 { fail VkErr {} }
+    if VkFn.create_pl(tbl.create_pl_fp, dev, VkPipelineLayoutCreateInfo { set_layout_count: 1u32, p_set_layouts: VkAt.dsl_slice(dsls_f32) }, VkPtr {}, mut pl_f32) < 0i32 { fail VkError {} }
     keep(dsls_f32)
     let pipe_f32 = create_compute_pipeline(tbl, dev, pl_f32, f32_spv.view_of())?
     keep(f32_spv)
@@ -714,22 +714,22 @@ priv fn open_vk_runtime(allow_igpu: bool) -> VkRuntime needs { VkDriver } fails 
         VkDescriptorPoolSize { ty: VK_DESC_STORAGE_BUFFER, descriptor_count: 8u32 },
     ]
     let dpool: u64 = 0u64
-    if VkFn.create_dpool(tbl.create_dpool_fp, dev, VkDescriptorPoolCreateInfo { max_sets: 2u32, pool_size_count: 2u32, p_pool_sizes: VkAt.dp_sizes(dp_sizes) }, VkPtr {}, mut dpool) < 0i32 { fail VkErr {} }
+    if VkFn.create_dpool(tbl.create_dpool_fp, dev, VkDescriptorPoolCreateInfo { max_sets: 2u32, pool_size_count: 2u32, p_pool_sizes: VkAt.dp_sizes(dp_sizes) }, VkPtr {}, mut dpool) < 0i32 { fail VkError {} }
     keep(dp_sizes)
     let dsets_i8: [u64; 1] = [0u64]
-    if VkFn.alloc_dsets(tbl.alloc_dsets_fp, dev, VkDescriptorSetAllocateInfo { descriptor_pool: dpool, descriptor_set_count: 1u32, p_set_layouts: VkAt.dsl_slice(dsls_i8) }, mut dsets_i8) < 0i32 { fail VkErr {} }
+    if VkFn.alloc_dsets(tbl.alloc_dsets_fp, dev, VkDescriptorSetAllocateInfo { descriptor_pool: dpool, descriptor_set_count: 1u32, p_set_layouts: VkAt.dsl_slice(dsls_i8) }, mut dsets_i8) < 0i32 { fail VkError {} }
     keep(dsls_i8)
     let dsets_f32: [u64; 1] = [0u64]
-    if VkFn.alloc_dsets(tbl.alloc_dsets_fp, dev, VkDescriptorSetAllocateInfo { descriptor_pool: dpool, descriptor_set_count: 1u32, p_set_layouts: VkAt.dsl_slice(dsls_f32) }, mut dsets_f32) < 0i32 { fail VkErr {} }
+    if VkFn.alloc_dsets(tbl.alloc_dsets_fp, dev, VkDescriptorSetAllocateInfo { descriptor_pool: dpool, descriptor_set_count: 1u32, p_set_layouts: VkAt.dsl_slice(dsls_f32) }, mut dsets_f32) < 0i32 { fail VkError {} }
     keep(dsls_f32)
 
     // Command pool, command buffer, fence
     let cpool: u64 = 0u64
-    if VkFn.create_cpool(tbl.create_cpool_fp, dev, VkCommandPoolCreateInfo { flags: VK_CMD_POOL_RESET_BIT, queue_family_index: best_fam }, VkPtr {}, mut cpool) < 0i32 { fail VkErr {} }
+    if VkFn.create_cpool(tbl.create_cpool_fp, dev, VkCommandPoolCreateInfo { flags: VK_CMD_POOL_RESET_BIT, queue_family_index: best_fam }, VkPtr {}, mut cpool) < 0i32 { fail VkError {} }
     let cmds: [u64; 1] = [0u64]
-    if VkFn.alloc_cmds(tbl.alloc_cmds_fp, dev, VkCommandBufferAllocateInfo { command_pool: cpool, level: 0u32, command_buffer_count: 1u32 }, mut cmds) < 0i32 { fail VkErr {} }
+    if VkFn.alloc_cmds(tbl.alloc_cmds_fp, dev, VkCommandBufferAllocateInfo { command_pool: cpool, level: 0u32, command_buffer_count: 1u32 }, mut cmds) < 0i32 { fail VkError {} }
     let fence: u64 = 0u64
-    if VkFn.create_fence(tbl.create_fence_fp, dev, VkFenceCreateInfo {}, VkPtr {}, mut fence) < 0i32 { fail VkErr {} }
+    if VkFn.create_fence(tbl.create_fence_fp, dev, VkFenceCreateInfo {}, VkPtr {}, mut fence) < 0i32 { fail VkError {} }
 
     let rebar = VK_MEM_DEVICE_LOCAL | VK_MEM_HOST_VISIBLE | VK_MEM_HOST_COHERENT
     let host_vis = VK_MEM_HOST_VISIBLE | VK_MEM_HOST_COHERENT
@@ -779,7 +779,7 @@ priv fn VkRuntime.ensure_scratch(
     need_a: u64,
     need_scale: u64,
     need_out: u64,
-) needs { VkDriver } fails { VkErr } {
+) needs { VkDriver } fails { VkError } {
     let rebar = VK_MEM_DEVICE_LOCAL | VK_MEM_HOST_VISIBLE | VK_MEM_HOST_COHERENT
     let host_vis = VK_MEM_HOST_VISIBLE | VK_MEM_HOST_COHERENT
     let host_cached = host_vis | VK_MEM_HOST_CACHED
@@ -814,7 +814,7 @@ priv fn VkRuntime.get_or_upload_int8(
     k: u64,
     b_t: [u8],
     col_sums: [i32],
-) -> (u64, u64) needs { VkDriver } fails { VkErr } {
+) -> (u64, u64) needs { VkDriver } fails { VkError } {
     let key = weight_key(graph_id, slot_b)
     if rt.int8_weights.get_view(key) is .Some(cached) && cached.n == n && cached.k == k {
         return (cached.b_buf.buf, cached.cs_buf.buf)
@@ -847,7 +847,7 @@ priv fn VkRuntime.get_or_upload_f32(
     k: u64,
     b: [f32],
     trans_b: bool,
-) -> CachedF32Weight needs { VkDriver } fails { VkErr } {
+) -> CachedF32Weight needs { VkDriver } fails { VkError } {
     let key = weight_key(graph_id, slot_b)
     if (try rt.f32_weights.get(key)) is .Ok(cached) && cached.n == n && cached.k == k {
         return cached
@@ -993,7 +993,7 @@ priv fn VkRuntime.run_int8(
             .None
         }
     } catch {
-        VkErr {} => .None
+        VkError {} => .None
     }
     res
 }
@@ -1052,7 +1052,7 @@ priv fn VkRuntime.run_f32(
             .None
         }
     } catch {
-        VkErr {} => .None
+        VkError {} => .None
     }
     res
 }
@@ -1175,7 +1175,7 @@ pub layer VkGpuAccel(move vk: VulkanAccel): onnx.GpuAccel needs { VkDriver } {
         std.sync.Shared.with_mutex(vk.state) { mut opt =>
             let cur = std.mem.replace(mut opt, .None)
             if move cur is .Some(rt) {
-                if (try rt.get_or_upload_int8(graph_id, slot_b, n, k, b_t, col_sums)) is .Err(VkErr {}) {}
+                if (try rt.get_or_upload_int8(graph_id, slot_b, n, k, b_t, col_sums)) is .Err(VkError {}) {}
                 opt = .Some(move rt)
             }
         }
@@ -1186,7 +1186,7 @@ pub layer VkGpuAccel(move vk: VulkanAccel): onnx.GpuAccel needs { VkDriver } {
         std.sync.Shared.with_mutex(vk.state) { mut opt =>
             let cur = std.mem.replace(mut opt, .None)
             if move cur is .Some(rt) {
-                if (try rt.get_or_upload_f32(graph_id, slot_b, n, k, b, trans_b)) is .Err(VkErr {}) {}
+                if (try rt.get_or_upload_f32(graph_id, slot_b, n, k, b, trans_b)) is .Err(VkError {}) {}
                 opt = .Some(move rt)
             }
         }

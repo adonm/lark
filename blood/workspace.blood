@@ -1,15 +1,14 @@
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     members: ["crates/*"]
     grants: [
-        Grant { via: ["deltachat", "imap"], caps: [.Clock, .Fs, .Net, .Random] }
-        Grant { via: ["deltachat", "mail_tls"], caps: [.Clock, .Fs, .Net, .Random] }
-        Grant { via: ["deltachat", "openpgp"], caps: [.Random] }
-        Grant { via: ["deltachat", "smtp"], caps: [.Clock, .Fs, .Net, .Random] }
-        Grant { via: ["bloodstream", "bs_cast"], caps: [.Clock, .Fs, .Net, .Random] }
-        Grant { via: ["bloodstream", "bs_cast", "tls12"], caps: [.Fs] }
-        Grant { via: ["bloodstream", "bs_dlna"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["deltachat", "imap"], caps: [.Clock, .Fs, .Net, .Random], source: .Git { url: "https://github.com/adonm/blood-mail.git", path: "pkg/imap" } }
+        Grant { via: ["deltachat", "mail_tls"], caps: [.Clock, .Fs, .Net, .Random], source: .Git { url: "https://github.com/adonm/blood-mail.git", path: "pkg/mail-tls" } }
+        Grant { via: ["deltachat", "openpgp"], caps: [.Random], source: .Git { url: "https://github.com/adonm/blood-openpgp.git" } }
+        Grant { via: ["deltachat", "smtp"], caps: [.Clock, .Fs, .Net, .Random], source: .Git { url: "https://github.com/adonm/blood-mail.git", path: "pkg/smtp" } }
+        Grant { via: ["bloodstream", "bs_cast"], caps: [.Clock, .Fs, .Net, .Random], source: .Git { url: "https://github.com/adonm/bloodstream.git", path: "pkg/bs_cast" } }
+        Grant { via: ["bloodstream", "bs_cast", "tls12"], caps: [.Fs], source: .Git { url: "https://github.com/context-dot-dev/blood-browser.git", path: "pkg/tls12" } }
+        Grant { via: ["bloodstream", "bs_dlna"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], source: .Git { url: "https://github.com/adonm/bloodstream.git", path: "pkg/bs_dlna" } }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net], source: .Blood }
     ]
 }

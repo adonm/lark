@@ -411,9 +411,15 @@ pub fn Router.youtube_play(
         .Err(e) => fail stream_error_to_core(e),
     }
     let play_res: Result<str, bs_core.StreamError> = try {
-        if target.device.protocol == .Dlna {
+        if target.device.protocol == .Dlna || target.device.protocol == .AirPlay {
             let yt_stream = bs_youtube.resolve_stream(vid, tok, start_secs.to_f64())?
-            let proxied_item = proxy_media_item_for_target(r.media_proxy, target.target_id, yt_stream.item, target.device)
+            let proxied_item = proxy_media_item_for_target(
+                r.media_proxy,
+                target.target_id,
+                yt_stream.item,
+                target.device,
+                cfg.max_quality,
+            )
             handle.play(proxied_item)?
             yt_stream.title
         } else {

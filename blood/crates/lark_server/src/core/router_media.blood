@@ -332,7 +332,7 @@ pub fn Router.media_play(
     }
     let target = resolve_cast_target(cfg.clone(), req.target, req.station_id, req.protocol)?
     let bundle = resolve_media_for_request(req, cfg, target.device)?
-    let cast_item = proxy_media_item_for_target(r.media_proxy, target.target_id, bundle.item, target.device)
+    let cast_item = proxy_media_item_for_target(r.media_proxy, target.target_id, bundle.item, target.device, cfg.max_quality)
 
     // Close any previous open cast session for this target before starting new playback.
     if move pop_live_cast_session(r.media_sessions, target.target_id) is .Some(old) {

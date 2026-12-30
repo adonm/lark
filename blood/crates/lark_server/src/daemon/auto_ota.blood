@@ -228,7 +228,7 @@ priv fn run_auto_ota_loop(
     }
     let attempted: std.Map<str, u64> = std.Map.new()
 
-    provide { http.DnsLookup, http.ClientFetch(lan_http_cfg) } {
+    provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(lan_http_cfg) } {
         while !flags_stopping(flags) {
             if find_latest_firmware_image(cfg.data_dir, cfg.repo_dir) is .Some((bin_path, target_ver)) {
                 let proc_text = (try std.sys.Fs.read_text("/proc/net/tcp")).ok() ?? ""

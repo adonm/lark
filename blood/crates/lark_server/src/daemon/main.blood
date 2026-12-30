@@ -192,6 +192,7 @@ priv fn run_daemon_with_http_reactor(
             http.HostLookup.Cached(DNS_CACHE_TTL_NS),
         } {
             provide {
+                tls.Unaudited,
                 http.Client.Reactor(reactor_cfg),
             } {
                 let sw = std.mem.replace(mut sig_slot, .None)
@@ -202,6 +203,7 @@ priv fn run_daemon_with_http_reactor(
         std.sys.IoError { kind, .. } => {
             std.Log.warn("larkd: DNS cache init failed (${kind.message()}); using uncached DNS")
             provide {
+                tls.Unaudited,
                 http.Client.Reactor(reactor_cfg),
             } {
                 let sw = std.mem.replace(mut sig_slot, .None)

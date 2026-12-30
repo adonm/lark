@@ -26,6 +26,7 @@ priv linear struct MockUpstreamState {
     redirects: Map<str, str>,
     files: Map<str, MockBinaryFile>,
     texts: Map<str, (str, Vec<u8>)>,
+    fail_once: Map<str, u16>,
     recorded: Vec<MockRecordedReq>,
     slots: Vec<MockBodySlot>,
     gate_url: str,
@@ -39,6 +40,7 @@ priv fn new_mock_upstream_state() -> MockUpstreamState {
         redirects: Map.new(),
         files: Map.new(),
         texts: Map.new(),
+        fail_once: Map.new(),
         recorded: [],
         slots: [],
         gate_url: "",
@@ -63,6 +65,11 @@ priv fn mock_open_reply(
         range_hdr: req.headers.get("Range"),
         user_agent: req.headers.get("User-Agent"),
     })
+
+    if st.fail_once.remove(req.url) is .Some(code) {
+        let hdrs = http.ClientHeaders.new()
+        return .Ok((code, hdrs, std.bytes.of_str("transient error")))
+    }
 
     if st.redirects.lookup(req.url) is .Some(loc) {
         let hdrs = http.ClientHeaders.new()
@@ -1070,5 +1077,354 @@ test "media_proxy: unknown-total suffix range probes HEAD once and serves exact 
             assert body[i] == data[9_936u64 + i]
         }
         assert count_requests(store, .Some(.Head), "tail.mp4") == 1u64
+    }
+}
+
+
+priv fn rmx_push_vint(mut b: std.bytes.Bytes, size: u64) {
+    if size < 127u64 {
+        b.push_byte((0x80u64 | size).to_u8())
+    } else if size < 16383u64 {
+        b.push_u16_be((0x4000u64 | size).to_u16())
+    } else {
+        b.push_u32_be((0x1000_0000u64 | size).to_u32())
+    }
+}
+
+priv fn rmx_elem(id: u32, payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(payload.len() + 8u64)
+    if id <= 0xFFu32 {
+        b.push_byte(id.to_u8())
+    } else if id <= 0xFFFFu32 {
+        b.push_u16_be(id.to_u16())
+    } else if id <= 0xFF_FFFFu32 {
+        b.push_u24_be(id)
+    } else {
+        b.push_u32_be(id)
+    }
+    rmx_push_vint(mut b, payload.len())
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn rmx_uint(id: u32, val: u64) -> Vec<u8> {
+    let p = std.bytes.Bytes.new()
+    if val <= 0xFFu64 {
+        p.push_byte(val.to_u8())
+    } else if val <= 0xFFFFu64 {
+        p.push_u16_be(val.to_u16())
+    } else {
+        p.push_u32_be(val.to_u32())
+    }
+    rmx_elem(id, p.view_of())
+}
+
+priv fn rmx_concat(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for p in parts { b.push_bytes(p.view_of()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn rmx_simple_block(trk: u8, rel_ts: u16, flags: u8, payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+    b.push_byte(0x80u8 | trk)
+    b.push_u16_be(rel_ts)
+    b.push_byte(flags)
+    b.push_bytes(payload)
+    rmx_elem(0xA3u32, b.view_of())
+}
+
+priv fn make_test_mkv_bytes() -> Vec<u8> {
+    let ebml = rmx_elem(0x1A45_DFA3u32, rmx_elem(0x4282u32, std.bytes.of_str("matroska").view_of()).view_of())
+    let dur_b = std.bytes.Bytes.new()
+    dur_b.push_u64_be(std.f64.to_bits(10_000.0))
+    let info = rmx_elem(0x1549_A966u32, rmx_concat([
+        rmx_uint(0x2A_D7B1u32, 1_000_000u64),
+        rmx_elem(0x4489u32, dur_b.view_of()),
+    ]).view_of())
+    let avcc: Vec<u8> = [
+        0x01u8, 0x64u8, 0x00u8, 0x28u8, 0xFFu8,
+        0xE1u8, 0x00u8, 0x04u8, 0x67u8, 0x64u8, 0x00u8, 0x28u8,
+        0x01u8, 0x00u8, 0x02u8, 0x68u8, 0xEEu8,
+    ]
+    let v_trk = rmx_elem(0xAEu32, rmx_concat([
+        rmx_uint(0xD7u32, 1u64),
+        rmx_uint(0x83u32, 1u64),
+        rmx_elem(0x86u32, std.bytes.of_str("V_MPEG4/ISO/AVC").view_of()),
+        rmx_elem(0x63A2u32, avcc.view_of()),
+        rmx_elem(0xE0u32, rmx_concat([rmx_uint(0xB0u32, 1920u64), rmx_uint(0xBAu32, 1080u64)]).view_of()),
+    ]).view_of())
+    let sr_b = std.bytes.Bytes.new()
+    sr_b.push_u64_be(std.f64.to_bits(48_000.0))
+    let a_trk = rmx_elem(0xAEu32, rmx_concat([
+        rmx_uint(0xD7u32, 2u64),
+        rmx_uint(0x83u32, 2u64),
+        rmx_elem(0x86u32, std.bytes.of_str("A_AAC").view_of()),
+        rmx_elem(0x63A2u32, [0x11u8, 0x90u8]),
+        rmx_elem(0xE1u32, rmx_concat([rmx_elem(0xB5u32, sr_b.view_of()), rmx_uint(0x9Fu32, 2u64)]).view_of()),
+    ]).view_of())
+    let tracks = rmx_elem(0x1654_AE6Bu32, rmx_concat([v_trk, a_trk]).view_of())
+
+    let cl0 = rmx_elem(0x1F43_B675u32, rmx_concat([
+        rmx_uint(0xE7u32, 0u64),
+        rmx_simple_block(1u8, 0u16, 0x80u8, [0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x65u8, 0x01u8]),
+        rmx_simple_block(1u8, 42u16, 0x00u8, [0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x41u8, 0x02u8]),
+        rmx_simple_block(2u8, 0u16, 0x80u8, [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]),
+    ]).view_of())
+    let cl1 = rmx_elem(0x1F43_B675u32, rmx_concat([
+        rmx_uint(0xE7u32, 5000u64),
+        rmx_simple_block(1u8, 0u16, 0x80u8, [0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x65u8, 0x11u8]),
+        rmx_simple_block(2u8, 0u16, 0x80u8, [0x11u8, 0x22u8, 0x33u8, 0x44u8]),
+    ]).view_of())
+
+    let sh_stub = rmx_elem(0x114D_9B74u32, rmx_elem(0x4DBBu32, rmx_concat([
+        rmx_uint(0x53ABu32, 0x1C53_BB6Bu64),
+        rmx_uint(0x53ACu32, 0x1000u64),
+    ]).view_of()).view_of())
+    let sh_first = rmx_elem(0x114D_9B74u32, rmx_elem(0x4DBBu32, rmx_concat([
+        rmx_uint(0x53ABu32, 0x1C53_BB6Bu64),
+        rmx_uint(0x53ACu32, sh_stub.len() + info.len() + tracks.len() + cl0.len() + cl1.len()),
+    ]).view_of()).view_of())
+    let c0_pos = sh_first.len() + info.len() + tracks.len()
+    let c1_pos = c0_pos + cl0.len()
+    let cues_pos = c1_pos + cl1.len()
+    let sh = rmx_elem(0x114D_9B74u32, rmx_elem(0x4DBBu32, rmx_concat([
+        rmx_uint(0x53ABu32, 0x1C53_BB6Bu64),
+        rmx_uint(0x53ACu32, cues_pos),
+    ]).view_of()).view_of())
+    let cues = rmx_elem(0x1C53_BB6Bu32, rmx_concat([
+        rmx_elem(0xBBu32, rmx_concat([
+            rmx_uint(0xB3u32, 0u64),
+            rmx_elem(0xB7u32, rmx_concat([rmx_uint(0xF7u32, 1u64), rmx_uint(0xF1u32, c0_pos)]).view_of()),
+        ]).view_of()),
+        rmx_elem(0xBBu32, rmx_concat([
+            rmx_uint(0xB3u32, 5000u64),
+            rmx_elem(0xB7u32, rmx_concat([rmx_uint(0xF7u32, 1u64), rmx_uint(0xF1u32, c1_pos)]).view_of()),
+        ]).view_of()),
+    ]).view_of())
+
+    let seg = rmx_elem(0x1853_8067u32, rmx_concat([sh, info, tracks, cl0, cl1, cues]).view_of())
+    rmx_concat([ebml, seg])
+}
+
+test "media_proxy: on-the-fly MKV -> HLS VOD fMP4 remux serves master, media, init, segments, subtitles, and prefetches" {
+    assert parse_secret_proxy_path("/s/abc/bloodstream/remux/r1/master.m3u8")
+        == .Some(("abc", MediaProxyRoute.Remux { token: "r1", resource: "master.m3u8" }))
+    assert parse_secret_proxy_path("/s/abc/bloodstream/remux/r1/seg_0.m4s")
+        == .Some(("abc", MediaProxyRoute.Remux { token: "r1", resource: "seg_0.m4s" }))
+
+    let store = Shared.new_mutex(new_mock_upstream_state())
+    defer Shared.release_mutex_with(move store) { move st => release_mock_upstream_state(move st) }
+
+    let mkv = make_test_mkv_bytes()
+    Shared.with_mutex(store) { mut st =>
+        st.files.insert("https://cdn.example.test/movie.mkv", MockBinaryFile {
+            data: mkv.clone(),
+            content_type: "video/x-matroska",
+        })
+    }
+
+    let cfg = MediaProxyCacheConfig {
+        max_bytes: 1_048_576u64,
+        block_bytes: 4_096u64,
+        reply_window_bytes: 4_096u64,
+        prefetch_ahead: 0u64,
+        hls_prefetch_ahead: 2u64,
+    }
+    let cache = MediaProxyCache.new(cfg)
+    defer MediaProxyCache.release(move cache)
+    let pq = PrefetchQueue.new(16u64)
+    defer PrefetchQueue.release(move pq)
+
+    let entry = bs_proxy.ProxyEntry {
+        token: "r1",
+        upstream_url: "https://cdn.example.test/movie.mkv",
+        filename: "movie.mkv",
+        content_type: "video/x-matroska",
+        size_bytes: mkv.len(),
+        remux_hls: true,
+        remux_subtitles: [
+            bs_proxy.ProxySubtitleRef {
+                url: "http://192.168.8.155:8767/s/sec/bloodstream/sub/s1/movie.en.vtt",
+                language: "en",
+                label: "English",
+            },
+        ],
+    }
+
+    provide { MockMediaClient(store) } {
+        // 1. master.m3u8 probes MKV once, caches RemuxPlan + init.mp4, and enqueues seg_0/seg_1 prefetch!
+        let pq_opt: Option<PrefetchQueue> = .Some(pq.share())
+        defer release_prefetch_opt(move pq_opt)
+        let r_master = handle_media_proxy_entry(
+            cache, pq_opt, "sec",
+            MediaProxyRoute.Remux { token: "r1", resource: "master.m3u8" },
+            entry, .Get, .None, 100u64,
+        )
+        assert r_master.status == 200u16
+        assert r_master.content_type == "application/vnd.apple.mpegurl"
+        let master_txt = resp_body_str(r_master)?
+        assert master_txt.contains("#EXT-X-VERSION:7")
+        assert master_txt.contains("CODECS=\"avc1.640028,mp4a.40.2\"")
+        assert master_txt.contains("SUBTITLES=\"subs\"")
+        assert master_txt.contains("URI=\"sub_0.m3u8\"")
+        assert cache.lookup_remux_plan("r1").is_some()
+
+        let reqs_after_probe = count_requests(store, .Some(.Get), "movie.mkv")
+
+        // 2. media.m3u8 & init.mp4 & sub_0.m3u8 hit cache with ZERO extra upstream requests!
+        let r_media = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.Remux { token: "r1", resource: "media.m3u8" },
+            entry, .Get, .None, 200u64,
+        )
+        assert r_media.status == 200u16
+        let media_txt = resp_body_str(r_media)?
+        assert media_txt.contains("#EXT-X-MAP:URI=\"init.mp4\"")
+        assert media_txt.contains("seg_0.m4s")
+        assert media_txt.contains("seg_1.m4s")
+        assert media_txt.contains("#EXT-X-ENDLIST")
+
+        let r_init = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.Remux { token: "r1", resource: "init.mp4" },
+            entry, .Get, .None, 300u64,
+        )
+        assert r_init.status == 200u16
+        assert r_init.content_type == "video/mp4"
+        let init_bytes = resp_body_bytes(r_init)
+        assert init_bytes.len() > 64u64
+
+        let r_sub = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.Remux { token: "r1", resource: "sub_0.m3u8" },
+            entry, .Get, .None, 350u64,
+        )
+        assert r_sub.status == 200u16
+        let sub_txt = resp_body_str(r_sub)?
+        assert sub_txt.contains("/bloodstream/sub/s1/movie.en.vtt")
+
+        // 3. Drain prefetched RemuxSegment jobs (seg_0 and seg_1)!
+        pq.close()
+        let ran_jobs: u64 = 0u64
+        loop {
+            let .Some(job) = pq.recv() else { break }
+            run_prefetch_job(cache, job, 400u64)
+            ran_jobs += 1u64
+        }
+        assert ran_jobs == 2u64
+
+        // 4. GET seg_0.m4s and ranged GET seg_1.m4s both serve straight from cache!
+        let r_seg0 = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.Remux { token: "r1", resource: "seg_0.m4s" },
+            entry, .Get, .None, 500u64,
+        )
+        assert r_seg0.status == 200u16
+        assert r_seg0.content_type == "video/mp4"
+        let seg0_s = std.bytes.Bytes.from_vec(resp_body_bytes(r_seg0)).into_str_lossy()
+        assert seg0_s.contains("styp") && seg0_s.contains("moof") && seg0_s.contains("mdat")
+
+        let r_seg1_part = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.Remux { token: "r1", resource: "seg_1.m4s" },
+            entry, .Get, .Some("bytes=0-15"), 600u64,
+        )
+        assert r_seg1_part.status == 206u16
+        assert resp_body_bytes(r_seg1_part).len() == 16u64
+
+        // Subtitle-free remux serves the VOD media playlist directly on master.m3u8
+        // (avoids AppleTV14,1 rejecting single-variant 4K HDR10 master.m3u8 wrappers).
+        let no_sub_entry = bs_proxy.ProxyEntry {
+            token: "r1",
+            upstream_url: entry.upstream_url.clone(),
+            filename: entry.filename.clone(),
+            content_type: entry.content_type.clone(),
+            size_bytes: entry.size_bytes,
+            remux_hls: true,
+        }
+        let r_direct = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.Remux { token: "r1", resource: "master.m3u8" },
+            no_sub_entry, .Get, .None, 650u64,
+        )
+        assert r_direct.status == 200u16
+        let direct_txt = resp_body_str(r_direct)?
+        assert direct_txt.contains("#EXT-X-MAP:URI=\"init.mp4\"")
+        assert direct_txt.contains("#EXT-X-ENDLIST")
+        assert !direct_txt.contains("#EXT-X-STREAM-INF:")
+
+        // Out-of-range segment returns 404.
+        let r_404 = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.Remux { token: "r1", resource: "seg_99.m4s" },
+            entry, .Get, .None, 700u64,
+        )
+        assert r_404.status == 404u16
+
+        // Total upstream GET count didn't grow because small MKV fit in cached block 0!
+        assert count_requests(store, .Some(.Get), "movie.mkv") == reqs_after_probe
+    }
+}
+
+
+test "media_proxy: AirPlay HLS shaping preserves 4K VP9 highest-first, retries 503 segments, and infers video/mp4" {
+    let store = Shared.new_mutex(new_mock_upstream_state())
+    defer Shared.release_mutex_with(move store) { move st => release_mock_upstream_state(move st) }
+
+    let master_m3u8 = "#EXTM3U\n#EXT-X-MEDIA:URI=\"https://hls.example.test/a233.m3u8\",TYPE=AUDIO,GROUP-ID=\"233\",DEFAULT=YES\n#EXT-X-MEDIA:URI=\"https://hls.example.test/a234.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",DEFAULT=YES\n#EXT-X-STREAM-INF:BANDWIDTH=310000,RESOLUTION=426x240,CODECS=\"avc1.4D4015,mp4a.40.5\",AUDIO=\"233\"\nhttps://hls.example.test/240.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=3800000,RESOLUTION=1280x720,CODECS=\"avc1.4D4020,mp4a.40.2\",AUDIO=\"234\"\nhttps://hls.example.test/720.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=28000000,RESOLUTION=3840x2160,CODECS=\"vp09.00.51.08,mp4a.40.2\",AUDIO=\"234\"\nhttps://hls.example.test/2160_vp9.m3u8\n"
+    let variant_m3u8 = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:4.0,\nhttps://hls.example.test/seg0.m4s\n#EXT-X-ENDLIST\n"
+
+    Shared.with_mutex(store) { mut st =>
+        st.texts.insert("https://hls.example.test/yt/master.m3u8", ("application/x-mpegURL", std.bytes.of_str(master_m3u8)))
+        st.texts.insert("https://hls.example.test/2160_vp9.m3u8", ("application/x-mpegURL", std.bytes.of_str(variant_m3u8)))
+        st.texts.insert("https://hls.example.test/seg0.m4s", ("application/octet-stream", std.bytes.of_str("VP9_4K_SEG")))
+        st.fail_once.insert("https://hls.example.test/seg0.m4s", 503u16)
+    }
+
+    let cache = MediaProxyCache.new(MediaProxyCacheConfig { hls_prefetch_ahead: 0u64 })
+    defer MediaProxyCache.release(move cache)
+
+    let entry = bs_proxy.ProxyEntry {
+        token: "yt_ap",
+        upstream_url: "https://hls.example.test/yt/master.m3u8",
+        filename: "stream.m3u8",
+        content_type: "application/x-mpegURL",
+        filter_hls_h264: false,
+        hls_min_height: 720u64,
+        hls_max_height: 2160u64,
+        hls_sort_highest_first: true,
+    }
+
+    provide { MockMediaClient(store) } {
+        let m_resp = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.Media { token: "yt_ap", filename: "stream.m3u8" },
+            entry, .Get, .None, 100u64,
+        )
+        assert m_resp.status == 200u16
+        let m_txt = resp_body_str(m_resp)?
+        assert !m_txt.contains("240.m3u8")
+        assert !m_txt.contains("a233.m3u8")
+        assert m_txt.contains("a234.m3u8")
+        assert m_txt.find("2160_vp9.m3u8")? < m_txt.find("720.m3u8")?
+
+        let v_resp = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.HlsSub { token: "yt_ap", sub_id: "h2", filename: "2160_vp9.m3u8" },
+            entry, .Get, .None, 200u64,
+        )
+        assert v_resp.status == 200u16
+
+        // First upstream GET returns 503, second returns 200 application/octet-stream -> served as video/mp4!
+        let s_resp = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.HlsSub { token: "yt_ap", sub_id: "h4", filename: "seg0.m4s" },
+            entry, .Get, .None, 300u64,
+        )
+        assert s_resp.status == 200u16
+        assert s_resp.content_type == "video/mp4"
+        assert resp_body_str(s_resp)? == "VP9_4K_SEG"
+        assert count_requests(store, .Some(.Get), "seg0.m4s") == 2u64
     }
 }

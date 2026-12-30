@@ -950,6 +950,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     let client: LarkClient = LarkClient.from_env()
     provide {
+        tls.Unaudited,
         http.DnsLookup,
         http.ClientFetch(loopback_fetch_config()),
     } {

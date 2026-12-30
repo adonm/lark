@@ -134,7 +134,7 @@ pub fn fetch_open_meteo_current(
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let url = "https://api.open-meteo.com/v1/forecast?latitude=${url_encode_component(lat)}&longitude=${url_encode_component(lon)}&current=temperature_2m,weather_code&timezone=auto"
     let now_ms = wall_now_ms()
-    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+    provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout {
             connect_ms: 5_000,
             headers_ms: 8_000,
@@ -171,7 +171,7 @@ pub fn geocode_weather_location(
         }
     }
     let url = "https://geocoding-api.open-meteo.com/v1/search?name=${url_encode_component(trimmed)}&count=1&language=en&format=json"
-    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+    provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout {
             connect_ms: 5_000,
             headers_ms: 8_000,

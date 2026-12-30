@@ -59,6 +59,11 @@ only_from = ["lark_core", "lark_http", "lark_daemon"]
 reason = "LAN media proxy state and serving belong in lark_core / lark_http / lark_daemon"
 
 [[boundary]]
+to = "bs_remux"
+only_from = ["lark_core", "lark_http", "lark_daemon"]
+reason = "On-the-fly MKV/MP4 -> HLS VOD fMP4 remuxing belongs in the LAN media proxy"
+
+[[boundary]]
 to = "woff"
 only_from = ["lark_pixel"]
 reason = "WOFF2 font decoding belongs in lark_pixel"

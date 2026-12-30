@@ -544,7 +544,7 @@ priv fn resolve_cast_target(
 }
 
 priv fn build_device_profile(device: bs_core.CastDevice, max_quality: str) -> bs_core.DeviceProfile {
-    let profile = bloodstream.profile_for_device(device)
+    let profile = bloodstream.profile_for_device_remux(device)
     let norm = lark_db.normalize_max_quality(max_quality)
     if norm == "720p" {
         profile.max_resolution = .P720
@@ -778,6 +778,7 @@ priv fn extract_proxy_token_from_url(url: str, secret: str) -> Option<str> {
     match bs_proxy.parse_route(rest_v.to_owned()) {
         .Some(.Media { token, .. }) => .Some(token),
         .Some(.Subtitle { token, .. }) => .Some(token),
+        .Some(.Remux { token, .. }) => .Some(token),
         .None => .None,
     }
 }
@@ -807,15 +808,23 @@ priv fn clear_target_proxy_tokens(mut st: MediaProxyState, target_id: str) {
     }
 }
 
+priv fn max_quality_to_height(max_quality: str) -> u64 {
+    match lark_db.normalize_max_quality(max_quality) {
+        "720p" => 720u64,
+        "1080p" => 1080u64,
+        _ => 2160u64,
+    }
+}
+
 priv fn proxy_hls_media_item(
     reg: bs_proxy.ProxyRegistry,
     item: bs_core.MediaItem,
     base_lan_url: str,
-    filter_dlna_hls: bool,
+    hls_options: bs_proxy.HlsMasterOptions,
     subs_as_vtt: bool,
 ) -> bs_core.MediaItem {
-    let media_url = if filter_dlna_hls {
-        reg.register_hls_h264(item.url, "stream.m3u8", base_lan_url)
+    let media_url = if hls_options.is_active() {
+        reg.register_hls_tuned(item.url, "stream.m3u8", base_lan_url, hls_options)
     } else {
         reg.register_media(item.url, "stream.m3u8", "application/x-mpegURL", item.size_bytes, base_lan_url)
     }
@@ -823,8 +832,8 @@ priv fn proxy_hls_media_item(
         .Some(fb) => {
             if is_http_media_url(fb) {
                 if is_hls_playlist_url(fb) {
-                    if filter_dlna_hls {
-                        .Some(reg.register_hls_h264(fb, "fallback.m3u8", base_lan_url))
+                    if hls_options.is_active() {
+                        .Some(reg.register_hls_tuned(fb, "fallback.m3u8", base_lan_url, hls_options))
                     } else {
                         .Some(reg.register_media(fb, "fallback.m3u8", "application/x-mpegURL", 0u64, base_lan_url))
                     }
@@ -871,6 +880,7 @@ priv fn proxy_media_item_for_target(
     target_id: str,
     item: bs_core.MediaItem,
     device: bs_core.CastDevice,
+    max_quality: str = "2160p",
 ) -> bs_core.MediaItem needs { std.sys.Net } {
     let (port, secret) = Shared.with_mutex(proxy_shared) { mut st =>
         clear_target_proxy_tokens(mut st, target_id)
@@ -887,13 +897,22 @@ priv fn proxy_media_item_for_target(
     let ct_lower = bs_core.ascii_lower(item.content_type)
     let is_hls = is_hls_playlist_url(item.url) || ct_lower.contains("mpegurl")
     let is_http = is_http_media_url(item.url)
-    let filter_dlna_hls = device.protocol == .Dlna && is_hls && is_http
+    let hls_options = bs_proxy.HlsMasterOptions {
+        h264_only: device.protocol == .Dlna,
+        min_height: 720u64,
+        max_height: max_quality_to_height(max_quality),
+        sort_highest_first: true,
+    }
+    let use_airplay_remux = device.protocol == .AirPlay && is_http && !is_hls
 
     Shared.with_mutex(proxy_shared) { mut st =>
-        // Route all HTTP(S) media (HLS playlists/segments and MP4/MKV streams) and subtitles
-        // through the LAN caching & eager-prefetching proxy.
+        // Route all HTTP(S) media through the LAN caching & eager-prefetching proxy.
+        // AirPlay non-HLS streams (MKV/MP4/MOV) are remuxed on the fly into HLS VOD fMP4
+        // (unlocking MKV, HEVC hev1 -> hvc1, HDR10, and exact 200-OK segment serving).
         let rewritten = if is_hls && is_http {
-            proxy_hls_media_item(st.registry, item, base_lan_url, filter_dlna_hls, subs_as_vtt)
+            proxy_hls_media_item(st.registry, item, base_lan_url, hls_options, subs_as_vtt)
+        } else if use_airplay_remux {
+            st.registry.rewrite_media_item_remux_hls(item, base_lan_url)
         } else {
             st.registry.rewrite_media_item(item, base_lan_url, subs_as_vtt)
         }

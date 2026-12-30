@@ -619,6 +619,7 @@ test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_FRAME, /health, /a
     }
     provide { std.sys.Host } {
         provide {
+            tls.Unaudited,
             std.Log.Null,
             std.sys.Env.Snapshot,
             std.tasks.Tasks = std.tasks.PoolTasks,

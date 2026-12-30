@@ -601,7 +601,7 @@ test "all 7 native tools execute with validation, household memory, web, and cal
         }
 
         let log_host = std.sync.Shared.share(log)
-        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), RecordingToolHost(move log_host) } {
+        provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), RecordingToolHost(move log_host) } {
             // 1. patch.memory: household shared default set -> append -> remove
             let r_set = execute_tool(
                 "lark_patch",
@@ -730,7 +730,7 @@ test "all 7 native tools execute with validation, household memory, web, and cal
 }
 
 test "lark_calc, lark_run routines, calendar tools, and interactive lark_display execute cleanly" {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+    provide { tls.Unaudited, std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         let db = lark_db.LarkDb.open_memory()?
         defer lark_db.LarkDb.close(move db)
         let _ = db.upsert_station(lark_db.StationUpsert { id: "kitchen", name: "Kitchen" })?
@@ -1175,7 +1175,7 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                 let reactor_cfg = http.ClientReactorConfig.default()
                     .with_allow_http(true)
                     .with_allow_private_ips(true)
-                provide { ToolHost.Unwired, http.DnsLookup, http.Client.Reactor(reactor_cfg) } {
+                provide { tls.Unaudited, ToolHost.Unwired, http.DnsLookup, http.Client.Reactor(reactor_cfg) } {
                     // --- Scenario 1: Streaming + lark_state tool round-trip + step-gap spacing ---
                     let deltas1: Vec<str> = []
                     let r1 = brain.run_turn(
@@ -1245,7 +1245,7 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                         },
                     })
                     let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-                    let fresh = provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+                    let fresh = provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(fetch_cfg) } {
                         oauth_store.resolve_fresh_credential("opencode-go", 5000i64)?
                     }
                     assert fresh.is_some()
@@ -1265,7 +1265,7 @@ test "loopback SSE mock server: streaming deltas, lark_state tool round-trip, st
                     let wc = WebCache.new()
                     defer WebCache.release(move wc)
                     let wiki_base = "http://127.0.0.1:${port}"
-                    provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+                    provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(fetch_cfg) } {
                         let w_ctx = ToolContext { session_id: "web-1", station_id: .Some("kitchen") }
                         let rw1 = execute_tool(
                             "lark_web",

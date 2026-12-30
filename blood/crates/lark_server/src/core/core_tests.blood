@@ -726,6 +726,7 @@ test "router: household snapshot, intercom, weather, live audio bars, TimerAlert
 
         // Fast-path weather & volume via on_commit + RouterToolHost.
         provide {
+            tls.Unaudited,
             http.LiteralLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
             RouterToolHost(router.tool_host_box()),
@@ -754,7 +755,7 @@ test "router: household snapshot, intercom, weather, live audio bars, TimerAlert
                 tz_offset_secs: .Some(0i32),
                 tz_name: .Some("UTC"),
             }
-            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+            provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
                 let r_card = lark_llm.execute_tool("display", "{\"action\":\"card\",\"heading\":\"10:00\",\"title\":\"Timer\",\"accent\":\"mint\"}", tool_ctx, mut tool_db, mut auth, deep, wc)?
                 assert r_card.ok && r_card.json.contains("\"terminal_id\":\"term-kitchen\"")
                 let r_tm = lark_llm.execute_tool("patch", "{\"timer\":{\"op\":\"set\",\"in_seconds\":120,\"label\":\"Tea\"}}", tool_ctx, mut tool_db, mut auth, deep, wc)?
@@ -771,6 +772,7 @@ test "router: household snapshot, intercom, weather, live audio bars, TimerAlert
         let cancel_src = std.tasks.CancelSource.new()
         cancel_src.cancel()
         provide {
+            tls.Unaudited,
             http.LiteralLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
             RouterToolHost(router.tool_host_box()),
@@ -1367,7 +1369,7 @@ priv fn run_core_edge_runner(move box: Shared<Mutex<Option<lark_edge.EdgeRunner>
 }
 
 test "voice: streamed multi-sentence on_commit tracks speaking_gen, updates full ticker, persists history, and ends speech" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), onnx.NoGpuAccel } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), onnx.NoGpuAccel } {
         let llm_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
         let llm_port = match (try std.sys.Net.local_port(llm_listener)) {
             .Ok(p) => p,
@@ -1607,7 +1609,7 @@ test "core: preemptive speculation guards mutating verbs and accelerates matchin
     assert !is_safe_preemptive_candidate("Add milk to shopping list")
     assert !is_safe_preemptive_candidate("okay")
 
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig.default()), onnx.NoGpuAccel } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig.default()), onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-preemptive")?
         defer std.test.TempDir.close_quiet(move tmp)
         let db = lark_db.LarkDb.open(std.path.join(tmp.path(), "lark.db"))?
@@ -1710,7 +1712,7 @@ test "core: follow-up guards drop tiny fragments and stop-speaking phrases, cap 
 }
 
 test "core: follow-up disables preemptive speculation and [silent] side-talk skips SQLite persistence" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), onnx.NoGpuAccel } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), onnx.NoGpuAccel } {
         let llm_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
         let llm_port = match (try std.sys.Net.local_port(llm_listener)) {
             .Ok(p) => p,
@@ -2239,7 +2241,7 @@ test "preemptive: strict read-only intent gate blocks non-questions and mutation
 }
 
 test "preemptive: hit honors [confirm] and [silent] identically to normal commits" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig.default()), onnx.NoGpuAccel } {
+    provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig.default()), onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-pre-parity")?
         defer std.test.TempDir.close_quiet(move tmp)
         let db = lark_db.LarkDb.open(std.path.join(tmp.path(), "lark.db"))?

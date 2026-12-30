@@ -21,8 +21,11 @@ pub const MEDIA_PROXY_HLS_PREFETCH_AHEAD: u64 = 3u64
 priv const MEDIA_PROXY_MAX_WORKERS: u64 = 8u64
 priv const MEDIA_PROXY_PREFETCH_WORKERS: u64 = 3u64
 priv const MEDIA_PROXY_MAX_IN_FLIGHT: u64 = 32u64
-priv const MEDIA_PROXY_MAX_RESPONSE_BYTES: u64 = 18u64 * 1024u64 * 1024u64
-priv const MEDIA_PROXY_MAX_HLS_SEGMENT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MEDIA_PROXY_MAX_RESPONSE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const MEDIA_PROXY_MAX_HLS_SEGMENT_BYTES: u64 = 48u64 * 1024u64 * 1024u64
+priv const MEDIA_PROXY_HLS_SEGMENT_RETRIES: u64 = 2u64
+priv const MEDIA_PROXY_MAX_REMUX_SEGMENT_BYTES: u64 = 48u64 * 1024u64 * 1024u64
+priv const MEDIA_PROXY_REMUX_TARGET_SEG_SECS: f64 = 4.0
 priv const MEDIA_PROXY_MAX_WHOLE_FILE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 priv const MEDIA_PROXY_HLS_LIVE_TTL_NS: u64 = 10_000_000_000u64
 priv const MEDIA_PROXY_IN_FLIGHT_WAIT_NS: u64 = 15_000_000_000u64
@@ -73,6 +76,7 @@ pub enum MediaProxyRoute {
     Media { token: str, filename: str },
     Subtitle { token: str, filename: str },
     HlsSub { token: str, sub_id: str, filename: str },
+    Remux { token: str, resource: str },
 }
 
 /// Result of parsing an incoming `Range` header against optional known file size.
@@ -94,6 +98,10 @@ pub enum PrefetchJob {
         token: str,
         sub_id: str,
         upstream_url: str,
+    },
+    RemuxSegment {
+        entry: bs_proxy.ProxyEntry,
+        seg_idx: u64,
     },
 }
 
@@ -194,6 +202,7 @@ priv linear struct MediaProxyCacheState {
     meta_map: Map<str, MediaMeta>,
     cursors: Map<str, StreamCursor>,
     hls_maps: Map<str, HlsTokenMap>,
+    remux_plans: Map<str, bs_remux.RemuxPlan>,
     in_flight: Vec<InFlightSlot>,
     seen_eviction_gen: u64,
 }
@@ -244,6 +253,7 @@ pub fn MediaProxyCache.new(config: MediaProxyCacheConfig = MediaProxyCacheConfig
         meta_map: Map.new(),
         cursors: Map.new(),
         hls_maps: Map.new(),
+        remux_plans: Map.new(),
         in_flight: Vec.new_linear(),
         seen_eviction_gen: 0u64,
     }
@@ -286,11 +296,16 @@ pub fn MediaProxyCache.lookup_hls_sub(c: MediaProxyCache, token: str, sub_id: st
     }
 }
 
+pub fn MediaProxyCache.lookup_remux_plan(c: MediaProxyCache, token: str) -> Option<bs_remux.RemuxPlan> {
+    Shared.with_mutex(c.state) { mut st => st.remux_plans.lookup(token) }
+}
+
 priv fn purge_token_locked(mut st: MediaProxyCacheState, token: str) {
     let _ = st.active_tokens.remove(token)
     let _ = st.meta_map.remove(token)
     let _ = st.cursors.remove(token)
     let _ = st.hls_maps.remove(token)
+    let _ = st.remux_plans.remove(token)
     if st.token_keys.remove(token) is .Some(keys) {
         if std.mem.replace(mut st.blobs, .None) is .Some(b) {
             for k in keys {
@@ -618,6 +633,7 @@ pub fn parse_secret_proxy_path(path: str) -> Option<(str, MediaProxyRoute)> {
     match bs_proxy.parse_route(tail) {
         .Some(.Media { token, filename }) => .Some((secret, MediaProxyRoute.Media { token, filename })),
         .Some(.Subtitle { token, filename }) => .Some((secret, MediaProxyRoute.Subtitle { token, filename })),
+        .Some(.Remux { token, resource }) => .Some((secret, MediaProxyRoute.Remux { token, resource })),
         .None => .None,
     }
 }
@@ -760,7 +776,7 @@ priv fn is_hls_url(url: str) -> bool {
 }
 
 priv fn is_hls_entry(entry: bs_proxy.ProxyEntry) -> bool {
-    if entry.filter_hls_h264 { return true }
+    if entry.hls_options().is_active() { return true }
     let ct_l = bs_core.ascii_lower(entry.content_type)
     if ct_l.contains("mpegurl") { return true }
     if bs_core.ascii_lower(entry.filename).ends_with(".m3u8") { return true }
@@ -1649,7 +1665,7 @@ priv struct HlsPlaylistTarget {
     token: str,
     playlist_scope: str,
     upstream_url: str,
-    filter_h264: bool,
+    hls_options: bs_proxy.HlsMasterOptions,
 }
 
 priv fn serve_hls_playlist_cached(
@@ -1663,7 +1679,7 @@ priv fn serve_hls_playlist_cached(
     let token = target.token
     let playlist_scope = target.playlist_scope
     let upstream_url = target.upstream_url
-    let filter_h264 = target.filter_h264
+    let hls_options = target.hls_options
     let cache_key = if playlist_scope.is_empty() {
         "m3u8:${token}"
     } else {
@@ -1711,7 +1727,11 @@ priv fn serve_hls_playlist_cached(
                                 break
                             }
                         }
-                        let filtered = if filter_h264 { bs_proxy.filter_hls_master_h264(raw_text) } else { raw_text }
+                        let filtered = if hls_options.is_active() {
+                            bs_proxy.shape_hls_master(raw_text, hls_options)
+                        } else {
+                            raw_text
+                        }
                         let final_base = if resp.url.is_empty() { upstream_url.clone() } else { resp.url.clone() }
                         let rw = Shared.with_mutex(cache.state) { mut st =>
                             st.active_tokens.insert(token.clone(), true)
@@ -1767,8 +1787,11 @@ priv fn serve_hls_playlist_cached(
 }
 
 priv fn infer_hls_segment_content_type(filename: str, header_ct: Option<str>) -> str {
-    if header_ct is .Some(ct) && !ct.trim().is_empty() {
-        return ct.trim()
+    if header_ct is .Some(ct) {
+        let trimmed = ct.trim()
+        if !trimmed.is_empty() && bs_core.ascii_lower(trimmed) != "application/octet-stream" {
+            return trimmed
+        }
     }
     let ext = bs_core.ascii_lower(bs_core.extension(filename))
     match ext {
@@ -1779,6 +1802,10 @@ priv fn infer_hls_segment_content_type(filename: str, header_ct: Option<str>) ->
         "m3u8" => "application/x-mpegURL",
         _ => "application/octet-stream",
     }
+}
+
+priv fn is_retryable_hls_status(status: u16) -> bool {
+    status == 429u16 || status >= 500u16
 }
 
 priv struct HlsSegmentTarget {
@@ -1814,20 +1841,35 @@ priv fn ensure_hls_segment(
                 if cache_get_blob(cache, key, now_ns) is .Some(hit) {
                     return .Ok(hit)
                 }
-                let creq = build_hls_request(upstream_url, MEDIA_PROXY_MAX_HLS_SEGMENT_BYTES)
-                let resp = http.execute_with_redirects(creq, http.RedirectConfig {}) catch {
-                    err => return .Err((502u16, "failed to fetch upstream HLS segment: ${err}")),
+                let last_err: (u16, str) = (502u16, "upstream HLS segment error")
+                for retry in 0u64..=MEDIA_PROXY_HLS_SEGMENT_RETRIES {
+                    let creq = build_hls_request(upstream_url, MEDIA_PROXY_MAX_HLS_SEGMENT_BYTES)
+                    let fetch_res = try { http.execute_with_redirects(creq, http.RedirectConfig {})? }
+                    match fetch_res {
+                        .Err(err) => {
+                            last_err = (502u16, "failed to fetch upstream HLS segment: ${err}")
+                            if retry < MEDIA_PROXY_HLS_SEGMENT_RETRIES { continue }
+                            return .Err(last_err)
+                        }
+                        .Ok(resp) => {
+                            if !resp.is_ok() {
+                                last_err = (resp.status, "upstream HLS segment error")
+                                if is_retryable_hls_status(resp.status) && retry < MEDIA_PROXY_HLS_SEGMENT_RETRIES {
+                                    continue
+                                }
+                                return .Err(last_err)
+                            }
+                            let ct = infer_hls_segment_content_type(filename, resp.header("content-type"))
+                            let pl = CachedPayload {
+                                bytes: move resp.body,
+                                content_type: ct,
+                            }
+                            cache_put_blob(cache, token, key, pl.clone(), .None, now_ns)
+                            return .Ok(pl)
+                        }
+                    }
                 }
-                if !resp.is_ok() {
-                    return .Err((resp.status, "upstream HLS segment error"))
-                }
-                let ct = infer_hls_segment_content_type(filename, resp.header("content-type"))
-                let pl = CachedPayload {
-                    bytes: move resp.body,
-                    content_type: ct,
-                }
-                cache_put_blob(cache, token, key, pl.clone(), .None, now_ns)
-                return .Ok(pl)
+                return .Err(last_err)
             }
         }
     }
@@ -1856,7 +1898,7 @@ priv fn serve_hls_sub_cached(
                 token: token.clone(),
                 playlist_scope: sub.sub_id,
                 upstream_url: sub.upstream_url,
-                filter_h264: false,
+                hls_options: bs_proxy.HlsMasterOptions {},
             },
             method,
             now_ns,
@@ -1878,6 +1920,14 @@ priv fn serve_hls_sub_cached(
     if sub.seq_index is .Some(seq) {
         enqueue_next_hls_segments(cache, prefetch, token, sub.playlist_scope, seq, now_ns)
     }
+    serve_bytes_with_range(move payload, method, range_hdr)
+}
+
+priv fn serve_bytes_with_range(
+    move payload: CachedPayload,
+    method: http.Method,
+    range_hdr: Option<str>,
+) -> http.Response {
     let total = payload.bytes.len()
     let ct = payload.content_type
     if method == .Head {
@@ -2014,6 +2064,468 @@ priv fn serve_proxy_media_cached(
     with_media_headers(http.Response.bytes(200u16, move body_vec), final_meta.content_type, final_meta.accept_ranges)
 }
 
+// ---- On-the-Fly Pure-Blood MKV/MP4 -> HLS VOD fMP4 Remux Serving ----
+
+priv fn remux_plan_flight_key(token: str) -> str {
+    "rmxplan:${token}"
+}
+
+priv fn remux_init_cache_key(token: str) -> str {
+    "rmxinit:${token}"
+}
+
+priv fn remux_seg_cache_key(token: str, seg_idx: u64) -> str {
+    "rmxseg:${token}:${seg_idx}"
+}
+
+priv fn parse_remux_seg_index(resource: str) -> Option<u64> {
+    if !resource.starts_with("seg_") || !resource.ends_with(".m4s") {
+        return .None
+    }
+    if resource.len() <= 8u64 {
+        return .None
+    }
+    let num_v: view str = resource[4u64..resource.len() - 4u64]
+    parse_u64_strict(num_v.to_owned())
+}
+
+priv fn parse_remux_sub_index(resource: str) -> Option<u64> {
+    if !resource.starts_with("sub_") || !resource.ends_with(".m3u8") {
+        return .None
+    }
+    if resource.len() <= 9u64 {
+        return .None
+    }
+    let num_v: view str = resource[4u64..resource.len() - 5u64]
+    parse_u64_strict(num_v.to_owned())
+}
+
+priv fn try_read_span_from_cache(
+    cache: MediaProxyCache,
+    token: str,
+    req_start: u64,
+    req_end_excl: u64,
+    block_size: u64,
+    now_ns: u64,
+) -> Option<Vec<u8>> {
+    let first_block = req_start / block_size
+    let last_block = (req_end_excl - 1u64) / block_size
+    let out_buf = std.bytes.Bytes.with_capacity(req_end_excl - req_start)
+    for b in first_block..=last_block {
+        let .Some(blk) = cache_get_blob(cache, block_cache_key(token, b), now_ns) else {
+            return .None
+        }
+        let blk_start = b * block_size
+        let blk_len = blk.bytes.len()
+        if blk_len == 0u64 { break }
+        let blk_end_excl = blk_start + blk_len
+        if req_start >= blk_end_excl { break }
+        let copy_from = if req_start > blk_start { req_start - blk_start } else { 0u64 }
+        let copy_to = std.num.min(blk_len, req_end_excl - blk_start)
+        if copy_to > copy_from {
+            out_buf.push_bytes(blk.bytes.view_of()[copy_from..copy_to])
+        }
+        if blk_len < block_size { break }
+    }
+    if out_buf.len() == 0u64 { .None } else { .Some(std.bytes.Bytes.into_vec(move out_buf)) }
+}
+
+priv fn fetch_media_span_direct(
+    cache: MediaProxyCache,
+    entry: bs_proxy.ProxyEntry,
+    req_start: u64,
+    req_end_excl: u64,
+    now_ns: u64,
+) -> Result<Vec<u8>, (u16, str)> needs { http.Client } {
+    let meta = resolve_meta_for_entry(cache, entry)
+    let clamped_end = match meta.total_size {
+        .Some(tot) if tot > 0u64 => {
+            if req_start >= tot {
+                return .Err((502u16, "upstream returned 416 while remuxing"))
+            }
+            std.num.min(req_end_excl - 1u64, tot - 1u64)
+        }
+        _ => req_end_excl - 1u64,
+    }
+    let max_resp = std.num.min(
+        MEDIA_PROXY_MAX_RESPONSE_BYTES,
+        std.num.max((clamped_end - req_start + 1u64) + 65_536u64, MEDIA_PROXY_MAX_WHOLE_FILE_BYTES),
+    )
+    let base_req = http.ClientRequest.get(meta.final_url).with_max_response_bytes(max_resp)
+    let range_hdr = "bytes=${req_start}-${clamped_end}"
+    let ranged_req = base_req.with_header("Range", range_hdr) catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => http.ClientRequest.get(meta.final_url).with_max_response_bytes(max_resp),
+    }
+    let resp = http.execute_with_redirects(ranged_req, http.RedirectConfig {}) catch {
+        err => return .Err((502u16, "failed to fetch upstream media: ${err}")),
+    }
+    let final_url = if resp.url.is_empty() { meta.final_url.clone() } else { resp.url.clone() }
+    let eff_ct = if !meta.content_type.is_empty() {
+        meta.content_type.clone()
+    } else {
+        resp.header("content-type") ?? "application/octet-stream"
+    }
+    if resp.status == 416u16 {
+        return .Err((502u16, "upstream returned 416 while remuxing"))
+    }
+    if !resp.is_ok() {
+        return .Err((resp.status, "upstream media error"))
+    }
+    if resp.status == 200u16 {
+        let full_len = resp.body.len()
+        let _ = store_meta_update(cache, entry.token, final_url, .Some(full_len), eff_ct, true, true)
+        split_and_cache_whole_body(cache, entry.token, eff_ct, resp.body.view_of(), now_ns)
+        if req_start >= full_len {
+            return .Err((502u16, "upstream returned empty bytes for remux span"))
+        }
+        let end_take = std.num.min(full_len, req_end_excl)
+        let out = std.bytes.Bytes.with_capacity(end_take - req_start)
+        out.push_bytes(resp.body.view_of()[req_start..end_take])
+        return .Ok(std.bytes.Bytes.into_vec(move out))
+    }
+    let parsed_total: Option<u64> = match resp.header("content-range") {
+        .Some(cr) => parse_content_range_total(cr),
+        .None => meta.total_size,
+    }
+    let _ = store_meta_update(cache, entry.token, final_url, parsed_total, eff_ct, true, meta.probed)
+    if resp.body.len() == 0u64 {
+        return .Err((502u16, "upstream returned empty bytes for remux span"))
+    }
+    // If a 206 reply returned an entire small file starting at byte 0, populate the block cache
+    // so follow-up probe/segment reads avoid repeat upstream hits.
+    if req_start == 0u64 && parsed_total is .Some(tot) && resp.body.len() == tot && tot <= MEDIA_PROXY_MAX_WHOLE_FILE_BYTES {
+        split_and_cache_whole_body(cache, entry.token, eff_ct, resp.body.view_of(), now_ns)
+    }
+    .Ok(move resp.body)
+}
+
+priv fn read_cached_media_span(
+    cache: MediaProxyCache,
+    entry: bs_proxy.ProxyEntry,
+    span: bs_remux.ByteSpan,
+    now_ns: u64,
+) -> Result<Vec<u8>, (u16, str)> needs { http.Client } {
+    if span.length == 0u64 {
+        return .Ok([])
+    }
+    if span.length > MEDIA_PROXY_MAX_REMUX_SEGMENT_BYTES {
+        return .Err((502u16, "remux span exceeds safety budget (${span.length} bytes)"))
+    }
+    let req_start = span.offset
+    let req_end_excl = saturating_add_u64(span.offset, span.length)
+    if try_read_span_from_cache(cache, entry.token, req_start, req_end_excl, cache.cfg.block_bytes, now_ns) is .Some(hit) {
+        return .Ok(hit)
+    }
+    // Issue a single ranged GET per uncached span instead of serial 2 MiB blocks so remote
+    // high-RTT CDNs fetch 10 MiB moov boxes and 6-10 MiB segments in ~2-3s instead of 10-19s.
+    fetch_media_span_direct(cache, entry, req_start, req_end_excl, now_ns)
+}
+
+priv fn remux_error_to_http(e: bs_core.StreamError) -> (u16, str) {
+    match e {
+        .Unsupported(m) => (415u16, m.clone()),
+        .InvalidInput(m) => (400u16, m.clone()),
+        _ => (502u16, e.message()),
+    }
+}
+
+priv fn ensure_remux_plan(
+    cache: MediaProxyCache,
+    entry: bs_proxy.ProxyEntry,
+    now_ns: u64,
+) -> Result<bs_remux.RemuxPlan, (u16, str)> needs { http.Client } {
+    if cache.lookup_remux_plan(entry.token) is .Some(plan) {
+        return .Ok(plan)
+    }
+    let fkey = remux_plan_flight_key(entry.token)
+    match try_claim_in_flight(cache, fkey) {
+        .Waiter(wf) => {
+            let _ = wait_on_in_flight(move wf)
+            if cache.lookup_remux_plan(entry.token) is .Some(plan) {
+                return .Ok(plan)
+            }
+            return .Err((502u16, "remux probe did not complete"))
+        }
+        .Leader(lf) => {
+            let res = probe_remux_plan_upstream(cache, entry, now_ns)
+            finish_in_flight(cache, fkey, move lf)
+            res
+        }
+    }
+}
+
+priv fn probe_remux_plan_upstream(
+    cache: MediaProxyCache,
+    entry: bs_proxy.ProxyEntry,
+    now_ns: u64,
+) -> Result<bs_remux.RemuxPlan, (u16, str)> needs { http.Client } {
+    if cache.lookup_remux_plan(entry.token) is .Some(plan) {
+        return .Ok(plan)
+    }
+    let meta = match ensure_media_meta(cache, entry) {
+        .Ok(m) => m,
+        .Err(pair) => return .Err(pair),
+    }
+    let total_opt = meta.total_size
+    if total_opt.is_none() && entry.size_bytes > 0u64 {
+        total_opt = .Some(entry.size_bytes)
+    }
+    if total_opt.is_none() {
+        // Fallback for HEAD-hostile CDNs: fetch block 0 so Content-Range reveals total size.
+        match ensure_media_block(cache, entry, 0u64, now_ns) {
+            .Ok(b0) => {
+                let refreshed = resolve_meta_for_entry(cache, entry)
+                total_opt = match refreshed.total_size {
+                    .Some(t) => .Some(t),
+                    .None => if b0.bytes.len() > 0u64 { .Some(b0.bytes.len()) } else { .None },
+                }
+            }
+            .Err(.Upstream { status, msg }) => return .Err((status, msg)),
+            .Err(.RangeNotSatisfiable { total }) => total_opt = total,
+        }
+    }
+    let .Some(total_size) = total_opt else {
+        return .Err((502u16, "upstream media size unknown for remuxing"))
+    }
+    if total_size == 0u64 {
+        return .Err((502u16, "upstream media is empty"))
+    }
+
+    let rcfg = bs_remux.RemuxConfig { target_segment_secs: MEDIA_PROXY_REMUX_TARGET_SEG_SECS, max_coalesce_gap_bytes: 2_097_152u64 }
+    let sess = bs_remux.ProbeSession.new(total_size, rcfg)
+    let plan = loop {
+        let step = match (try sess.next_request()) {
+            .Ok(st) => st,
+            .Err(e) => return .Err(remux_error_to_http(e)),
+        }
+        match step {
+            .Ready(p) => break p,
+            .NeedRange(span) => {
+                let bytes = match read_cached_media_span(cache, entry, span, now_ns) {
+                    .Ok(b) => b,
+                    .Err(pair) => return .Err(pair),
+                }
+                if (try sess.feed(span.offset, bytes.view_of())) is .Err(e) {
+                    return .Err(remux_error_to_http(e))
+                }
+            }
+        }
+    }
+
+    let init_bytes = match (try bs_remux.build_init_segment(plan)) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(remux_error_to_http(e)),
+    }
+    cache_put_blob(
+        cache,
+        entry.token,
+        remux_init_cache_key(entry.token),
+        CachedPayload { bytes: move init_bytes, content_type: "video/mp4" },
+        .None,
+        now_ns,
+    )
+    Shared.with_mutex(cache.state) { mut st =>
+        st.active_tokens.insert(entry.token.clone(), true)
+        st.remux_plans.insert(entry.token.clone(), plan.clone())
+    }
+    .Ok(plan)
+}
+
+priv fn ensure_remux_segment(
+    cache: MediaProxyCache,
+    entry: bs_proxy.ProxyEntry,
+    plan: bs_remux.RemuxPlan,
+    seg_idx: u64,
+    now_ns: u64,
+) -> Result<CachedPayload, (u16, str)> needs { http.Client } {
+    if seg_idx >= plan.segment_count() {
+        return .Err((404u16, "remux segment out of range"))
+    }
+    let key = remux_seg_cache_key(entry.token, seg_idx)
+    if cache_get_blob(cache, key, now_ns) is .Some(hit) {
+        return .Ok(hit)
+    }
+    match try_claim_in_flight(cache, key) {
+        .Waiter(wf) => {
+            let _ = wait_on_in_flight(move wf)
+            if cache_get_blob(cache, key, now_ns) is .Some(hit) {
+                return .Ok(hit)
+            }
+            return .Err((502u16, "remux segment build did not complete"))
+        }
+        .Leader(lf) => {
+            let res = build_and_cache_remux_segment(cache, entry, plan, seg_idx, key, now_ns)
+            finish_in_flight(cache, key, move lf)
+            res
+        }
+    }
+}
+
+priv fn build_and_cache_remux_segment(
+    cache: MediaProxyCache,
+    entry: bs_proxy.ProxyEntry,
+    plan: bs_remux.RemuxPlan,
+    seg_idx: u64,
+    key: str,
+    now_ns: u64,
+) -> Result<CachedPayload, (u16, str)> needs { http.Client } {
+    if cache_get_blob(cache, key, now_ns) is .Some(hit) {
+        return .Ok(hit)
+    }
+    let .Some(spans) = plan.segment_byte_spans(seg_idx) else {
+        return .Err((404u16, "remux segment out of range"))
+    }
+    let total_span_bytes: u64 = 0u64
+    for sp in spans {
+        total_span_bytes = saturating_add_u64(total_span_bytes, sp.length)
+    }
+    if total_span_bytes > MEDIA_PROXY_MAX_REMUX_SEGMENT_BYTES {
+        return .Err((502u16, "remux segment ${seg_idx} exceeds safety limit (${total_span_bytes} bytes)"))
+    }
+
+    let slices: Vec<bs_remux.ByteSlice> = []
+    for sp in spans {
+        let data = match read_cached_media_span(cache, entry, sp, now_ns) {
+            .Ok(b) => b,
+            .Err(pair) => return .Err(pair),
+        }
+        slices.push(bs_remux.ByteSlice { offset: sp.offset, data })
+    }
+    let seg_bytes = match (try bs_remux.build_media_segment(plan, seg_idx, slices.view_of())) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(remux_error_to_http(e)),
+    }
+    let payload = CachedPayload { bytes: move seg_bytes, content_type: "video/mp4" }
+    if payload.bytes.len() <= cache.cfg.max_bytes / 2u64 {
+        cache_put_blob(cache, entry.token, key, payload.clone(), .None, now_ns)
+    }
+    .Ok(payload)
+}
+
+priv fn enqueue_remux_segments(
+    cache: MediaProxyCache,
+    prefetch: Option<PrefetchQueue>,
+    entry: bs_proxy.ProxyEntry,
+    start_idx: u64,
+    count: u64,
+    total_segs: u64,
+    now_ns: u64,
+) {
+    let .Some(q) = prefetch else { return }
+    if count == 0u64 || start_idx >= total_segs { return }
+    let end_idx = std.num.min(start_idx + count, total_segs)
+    for idx in start_idx..end_idx {
+        let key = remux_seg_cache_key(entry.token, idx)
+        let already = Shared.with_mutex(cache.state) { mut st =>
+            blobs_contains_at(st.blobs, key, now_ns) || cache_is_in_flight_locked(st, key)
+        }
+        if already { continue }
+        let _ = q.try_enqueue(PrefetchJob.RemuxSegment { entry: entry.clone(), seg_idx: idx })
+    }
+}
+
+priv fn serve_remux_playlist_text(text: str, method: http.Method) -> http.Response {
+    let bytes = std.bytes.of_str(text)
+    let ct = "application/vnd.apple.mpegurl"
+    if method == .Head {
+        return with_media_headers(head_sized_response(200u16, ct, .Some(bytes.len())), ct, false)
+    }
+    with_media_headers(http.Response.bytes(200u16, move bytes), ct, false)
+}
+
+priv fn serve_remux_resource_cached(
+    cache: MediaProxyCache,
+    prefetch: Option<PrefetchQueue>,
+    entry: bs_proxy.ProxyEntry,
+    resource: str,
+    method: http.Method,
+    range_hdr: Option<str>,
+    now_ns: u64,
+) -> http.Response needs { http.Client } {
+    let plan = match ensure_remux_plan(cache, entry, now_ns) {
+        .Ok(p) => p,
+        .Err(pair) => return http.Response.text(pair.0, pair.1),
+    }
+
+    if resource == "master.m3u8" {
+        // AppleTV14,1 AirPlay 2 rejects single-variant master.m3u8 wrappers around >1080p or HDR
+        // HEVC streams (even when subtitles are declared) while playing the exact same VOD
+        // media.m3u8 directly. Keep master.m3u8 for SDR <=1080p streams with subtitles.
+        let needs_direct_media = entry.remux_subtitles.is_empty()
+            || (plan.video.codec == .Hevc && (plan.video.height > 1080u32 || plan.video.color.is_some()))
+        if needs_direct_media {
+            let m3u8 = bs_remux.render_media_playlist(plan, "init.mp4", "seg_")
+            enqueue_remux_segments(cache, prefetch, entry, 0u64, std.num.min(2u64, cache.cfg.hls_prefetch_ahead), plan.segment_count(), now_ns)
+            return serve_remux_playlist_text(m3u8, method)
+        }
+        let subs: Vec<bs_remux.HlsSubtitleTrack> = []
+        for i in 0u64..entry.remux_subtitles.len() {
+            let s = entry.remux_subtitles[i]
+            subs.push(bs_remux.HlsSubtitleTrack {
+                playlist_uri: "sub_${i}.m3u8",
+                language: s.language.clone(),
+                name: s.label.clone(),
+                is_default: false,
+            })
+        }
+        let m3u8 = bs_remux.render_master_playlist(plan, "media.m3u8", subs.view_of())
+        enqueue_remux_segments(cache, prefetch, entry, 0u64, std.num.min(2u64, cache.cfg.hls_prefetch_ahead), plan.segment_count(), now_ns)
+        return serve_remux_playlist_text(m3u8, method)
+    }
+
+    if resource == "media.m3u8" {
+        let m3u8 = bs_remux.render_media_playlist(plan, "init.mp4", "seg_")
+        enqueue_remux_segments(cache, prefetch, entry, 0u64, std.num.min(2u64, cache.cfg.hls_prefetch_ahead), plan.segment_count(), now_ns)
+        return serve_remux_playlist_text(m3u8, method)
+    }
+
+    if resource == "init.mp4" {
+        let ikey = remux_init_cache_key(entry.token)
+        let payload = match cache_get_blob(cache, ikey, now_ns) {
+            .Some(hit) => hit,
+            .None => {
+                let init_bytes = match (try bs_remux.build_init_segment(plan)) {
+                    .Ok(b) => b,
+                    .Err(e) => {
+                        let pair = remux_error_to_http(e)
+                        return http.Response.text(pair.0, pair.1)
+                    }
+                }
+                let pl = CachedPayload { bytes: move init_bytes, content_type: "video/mp4" }
+                cache_put_blob(cache, entry.token, ikey, pl.clone(), .None, now_ns)
+                pl
+            }
+        }
+        return serve_bytes_with_range(move payload, method, range_hdr)
+    }
+
+    if parse_remux_seg_index(resource) is .Some(seg_idx) {
+        if seg_idx >= plan.segment_count() {
+            return http.Response.text(404u16, "remux segment not found")
+        }
+        let payload = match ensure_remux_segment(cache, entry, plan, seg_idx, now_ns) {
+            .Ok(pl) => pl,
+            .Err(pair) => return http.Response.text(pair.0, pair.1),
+        }
+        enqueue_remux_segments(cache, prefetch, entry, seg_idx + 1u64, cache.cfg.hls_prefetch_ahead, plan.segment_count(), now_ns)
+        return serve_bytes_with_range(move payload, method, range_hdr)
+    }
+
+    if parse_remux_sub_index(resource) is .Some(sub_idx) {
+        if sub_idx >= entry.remux_subtitles.len() {
+            return http.Response.text(404u16, "remux subtitle not found")
+        }
+        let sub = entry.remux_subtitles[sub_idx]
+        let sub_m3u8 = bs_remux.render_subtitle_playlist(sub.url, plan.duration_secs)
+        return serve_remux_playlist_text(sub_m3u8, method)
+    }
+
+    http.Response.text(404u16, "unknown remux resource")
+}
+
 // ---- Background Prefetch Execution ----
 
 /// Executes one queued `PrefetchJob`, skipping stale seek generations, evicted tokens, or
@@ -2077,6 +2589,21 @@ pub fn run_prefetch_job(
                 )
             }
         }
+        .RemuxSegment { entry, seg_idx } => {
+            let plan_opt: Option<bs_remux.RemuxPlan> = Shared.with_mutex(cache.state) { mut st =>
+                if !st.active_tokens.contains(entry.token) {
+                    return .None
+                }
+                let k = remux_seg_cache_key(entry.token, seg_idx)
+                if blobs_contains_at(st.blobs, k, now_ns) || cache_is_in_flight_locked(st, k) {
+                    return .None
+                }
+                st.remux_plans.lookup(entry.token)
+            }
+            if plan_opt is .Some(plan) {
+                let _ = ensure_remux_segment(cache, entry, plan, seg_idx, now_ns)
+            }
+        }
     }
 }
 
@@ -2130,6 +2657,9 @@ pub fn handle_media_proxy_entry(
         .HlsSub { token, sub_id, .. } => {
             serve_hls_sub_cached(cache, prefetch, secret, token, sub_id, method, range_hdr, now_ns)
         }
+        .Remux { resource, .. } => {
+            serve_remux_resource_cached(cache, prefetch, entry, resource, method, range_hdr, now_ns)
+        }
         .Subtitle { .. } => serve_proxy_subtitle_cached(cache, entry, method, now_ns),
         .Media { .. } => {
             if entry.is_subtitle {
@@ -2144,7 +2674,7 @@ pub fn handle_media_proxy_entry(
                         token: entry.token.clone(),
                         playlist_scope: "",
                         upstream_url: entry.upstream_url.clone(),
-                        filter_h264: entry.filter_hls_h264,
+                        hls_options: entry.hls_options(),
                     },
                     method,
                     now_ns,
@@ -2181,6 +2711,7 @@ pub fn handle_media_proxy_cached(
         .Media { token, .. } => token,
         .Subtitle { token, .. } => token,
         .HlsSub { token, .. } => token,
+        .Remux { token, .. } => token,
     }
     let .Some(entry) = router.media_proxy_lookup(secret, token) else {
         return http.Response.text(404u16, "unknown proxy token")
