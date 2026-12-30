@@ -293,7 +293,7 @@ priv fn proxy_entry_no_pf(
     method: http.Method,
     range_hdr: Option<str>,
     now_ns: u64,
-) -> http.Response needs { http.Client } {
+) -> http.Response needs { MediaFetcher } {
     let no_pf: Option<PrefetchQueue> = .None
     defer release_prefetch_opt(move no_pf)
     handle_media_proxy_entry(cache, no_pf, secret, route, entry, method, range_hdr, now_ns)
@@ -304,7 +304,7 @@ priv fn proxy_cached_no_pf(
     cache: MediaProxyCache,
     req: http.Request,
     now_ns: u64,
-) -> http.Response needs { http.Client } {
+) -> http.Response needs { MediaFetcher } {
     let no_pf: Option<PrefetchQueue> = .None
     defer release_prefetch_opt(move no_pf)
     handle_media_proxy_cached(router, cache, no_pf, req, now_ns)
@@ -339,7 +339,7 @@ priv fn test_purge_token(c: MediaProxyCache, token: str) {
 priv fn run_test_prefetch_worker(
     move cache: MediaProxyCache,
     move queue: PrefetchQueue,
-) needs { http.Client, std.sys.Clock } {
+) needs { MediaFetcher, std.sys.Clock } {
     defer MediaProxyCache.release(move cache)
     defer PrefetchQueue.release(move queue)
     loop {
@@ -442,7 +442,7 @@ test "media_proxy: multi-block window assembly, suffix range, 416, and 200-OK lo
     let route_m1 = MediaProxyRoute.Media { token: "m1", filename: "film.mp4" }
     let route_m2 = MediaProxyRoute.Media { token: "m2", filename: "small.mp4" }
 
-    provide { MockMediaClient(store) } {
+    provide { MockMediaClient(store), MediaFetcher.FromClient } {
         // 1. Multi-block request crossing 3 aligned 4 KiB blocks (bytes 2000..=11999 = 10000 bytes).
         let r1 = proxy_entry_no_pf(cache, "sec", route_m1, entry, .Get, .Some("bytes=2000-11999"), 100u64)
         assert r1.status == 206u16
@@ -526,7 +526,7 @@ test "media_proxy: byte-budget LRU eviction strictly enforces cap and token purg
     }
     let route = MediaProxyRoute.Media { token: "m_lru", filename: "big.mkv" }
 
-    provide { MockMediaClient(store) } {
+    provide { MockMediaClient(store), MediaFetcher.FromClient } {
         // Fill 3 blocks (0, 1, 2) -> 12 KiB exactly.
         let _ = proxy_entry_no_pf(cache, "sec", route, entry, .Get, .Some("bytes=0-4095"), 10u64)
         let _ = proxy_entry_no_pf(cache, "sec", route, entry, .Get, .Some("bytes=4096-8191"), 20u64)
@@ -589,7 +589,7 @@ test "media_proxy: redirect resolution and HEAD metadata caching avoid repeat up
     }
     let route = MediaProxyRoute.Media { token: "m_redir", filename: "video.mp4" }
 
-    provide { MockMediaClient(store) } {
+    provide { MockMediaClient(store), MediaFetcher.FromClient } {
         // First HEAD follows redirect and caches final_url + total_size.
         let h1 = proxy_entry_no_pf(cache, "sec", route, entry, .Head, .None, 100u64)
         assert h1.status == 200u16
@@ -649,7 +649,7 @@ test "media_proxy: subtitle HEAD + GET shares single upstream fetch and converts
     }
     let route = MediaProxyRoute.Subtitle { token: "s1", filename: "movie.en.vtt" }
 
-    provide { MockMediaClient(store) } {
+    provide { MockMediaClient(store), MediaFetcher.FromClient } {
         let head_r = proxy_entry_no_pf(cache, "sec", route, entry, .Head, .None, 100u64)
         assert head_r.status == 200u16
         assert head_r.body.len() > 0u64
@@ -701,7 +701,7 @@ test "media_proxy: HLS master H.264 filtering, URI rewriting, and eager segment 
         filter_hls_h264: true,
     }
 
-    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, MockMediaClient(store) } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, MockMediaClient(store), MediaFetcher.FromClient } {
         // 1. Fetch master playlist: VP9 stripped, audio URI="..." and 1080p variant rewritten.
         let pq_opt: Option<PrefetchQueue> = .Some(pq.share())
         defer release_prefetch_opt(move pq_opt)
@@ -836,7 +836,7 @@ test "media_proxy: sequential read-ahead prefetching, seek-gen skipping, and Wai
     }
     let route = MediaProxyRoute.Media { token: "m_seq", filename: "stream-prefetch.mkv" }
 
-    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, MockMediaClient(store) } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, MockMediaClient(store), MediaFetcher.FromClient } {
         // 1. Fetch chunk 0 with live background prefetch worker -> eagerly fetches chunks 1..=4.
         let cache_box: Shared<Mutex<MediaProxyCache>> = Shared.new_mutex(cache.share())
         defer Shared.release_mutex_with(move cache_box) { move c => MediaProxyCache.release(move c) }
@@ -957,7 +957,7 @@ test "media_proxy: sequential read-ahead prefetching, seek-gen skipping, and Wai
 }
 
 test "media_proxy: Router secret validation and eviction sync hook" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, http.Client.Stub(.empty()), MediaFetcher.FromClient } {
         let db = lark_db.LarkDb.open("/mem/media_proxy_evict.db")?
         let router = lark_core.Router.new(lark_core.RouterConfig {}, move db)
         defer lark_core.Router.release(move router)
@@ -1010,7 +1010,7 @@ test "media_proxy: live HLS playlist expires after TTL while reusing segment sub
     }
     let route = MediaProxyRoute.Media { token: "h_live", filename: "channel.m3u8" }
 
-    provide { MockMediaClient(store) } {
+    provide { MockMediaClient(store), MediaFetcher.FromClient } {
         // Fetch at t = 1s -> cached for 10s.
         let r1 = proxy_entry_no_pf(cache, "sec", route, entry, .Get, .None, 1_000_000_000u64)
         assert r1.status == 200u16
@@ -1067,7 +1067,7 @@ test "media_proxy: unknown-total suffix range probes HEAD once and serves exact 
     }
     let route = MediaProxyRoute.Media { token: "m_suf", filename: "tail.mp4" }
 
-    provide { MockMediaClient(store) } {
+    provide { MockMediaClient(store), MediaFetcher.FromClient } {
         let resp = proxy_entry_no_pf(cache, "sec", route, entry, .Get, .Some("bytes=-64"), 100u64)
         assert resp.status == 206u16
         assert resp.header("Content-Range") == .Some("bytes 9936-9999/10000")
@@ -1252,7 +1252,7 @@ test "media_proxy: on-the-fly MKV -> HLS VOD fMP4 remux serves master, media, in
         ],
     }
 
-    provide { MockMediaClient(store) } {
+    provide { MockMediaClient(store), MediaFetcher.FromClient } {
         // 1. master.m3u8 probes MKV once, caches RemuxPlan + init.mp4, and enqueues seg_0/seg_1 prefetch!
         let pq_opt: Option<PrefetchQueue> = .Some(pq.share())
         defer release_prefetch_opt(move pq_opt)
@@ -1396,7 +1396,7 @@ test "media_proxy: AirPlay HLS shaping preserves 4K VP9 highest-first, retries 5
         hls_sort_highest_first: true,
     }
 
-    provide { MockMediaClient(store) } {
+    provide { MockMediaClient(store), MediaFetcher.FromClient } {
         let m_resp = proxy_entry_no_pf(
             cache, "sec",
             MediaProxyRoute.Media { token: "yt_ap", filename: "stream.m3u8" },
@@ -1426,5 +1426,20 @@ test "media_proxy: AirPlay HLS shaping preserves 4K VP9 highest-first, retries 5
         assert s_resp.content_type == "video/mp4"
         assert resp_body_str(s_resp)? == "VP9_4K_SEG"
         assert count_requests(store, .Some(.Get), "seg0.m4s") == 2u64
+    }
+}
+
+@tag("slow")
+test "media_proxy: pbt known-total range parsing stays inside requested bounds" {
+    verify.property(verify.TrialOptions { seed: 0x9a7eu64, trials: 96u64 }) { mut trial =>
+        let total = trial.uint_span(1u64, 1_000_000u64)
+        let start = trial.uint_span(0u64, total - 1u64)
+        let end = trial.uint_span(start, total - 1u64)
+        let hdr = "bytes=${start}-${end}"
+        let parsed = parse_proxy_range(.Some(hdr), .Some(total), 4_194_304u64)
+        match parsed {
+            ParsedProxyRange.Window { start: s, end: e, is_partial } => s == start && e == end && is_partial,
+            _ => false,
+        }
     }
 }

@@ -845,7 +845,7 @@ test "http: /remote Media tab SSR, /remote/api/media* setup & prioritisation, an
     }
 }
 test "http: LAN media proxy enforces secret URL prefix and CORS preflight" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, http.Client.Stub(.empty()), lark_http.MediaFetcher.FromClient } {
         let db = lark_db.LarkDb.open("/mem/http_media_proxy.db")?
         let router = lark_core.Router.new(lark_core.RouterConfig {}, move db)
         defer lark_core.Router.release(move router)

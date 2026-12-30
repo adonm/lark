@@ -579,7 +579,7 @@ pub fn release_media_proxy_slot(move slot: Shared<Mutex<Option<MediaProxyServer>
 }
 
 pub fn serve_media_proxy_slot(move slot: Shared<Mutex<Option<MediaProxyServer>>>)
-    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    needs { MediaFetcher, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     defer release_media_proxy_slot(move slot)
     let taken = Shared.with_mutex(slot) { mut opt => std.mem.replace(mut opt, .None) }
     if move taken is .Some(srv) {
@@ -664,10 +664,12 @@ priv fn parse_content_range_total(header: str) -> Option<u64> {
     parse_u64_strict(tail)
 }
 
+@budget(max_heap_allocs: 0)
 priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
     if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
 }
 
+@budget(max_heap_allocs: 0)
 priv fn window_end_for_start(start: u64, window_bytes: u64) -> u64 {
     let span = if window_bytes == 0u64 { MEDIA_PROXY_REPLY_WINDOW_BYTES } else { window_bytes }
     saturating_add_u64(start, span - 1u64)
@@ -885,10 +887,10 @@ priv fn store_meta_update(
 priv fn probe_upstream_meta(
     entry: bs_proxy.ProxyEntry,
     target_url: str,
-) -> Result<MediaMeta, (u16, str)> needs { http.Client } {
+) -> Result<MediaMeta, (u16, str)> needs { MediaFetcher } {
     let hreq = http.ClientRequest.head(target_url)
         .with_max_response_bytes(65_536u64)
-    let resp = http.execute_with_redirects(hreq, http.RedirectConfig {}) catch {
+    let resp = MediaFetcher.execute(hreq, http.RedirectConfig {}) catch {
         err => return .Err((502u16, "failed to probe upstream media: ${err}")),
     }
     if resp.is_ok() {
@@ -927,7 +929,7 @@ priv fn probe_upstream_meta(
             | http.InvalidHeader.BadValueByte { .. }
             | http.InvalidHeader.EmptyBearerToken => http.ClientRequest.get(target_url).with_max_response_bytes(65_536u64),
         }
-        let gresp = http.execute_with_redirects(probe_req, http.RedirectConfig {}) catch {
+        let gresp = MediaFetcher.execute(probe_req, http.RedirectConfig {}) catch {
             err => return .Err((502u16, "failed to probe upstream media: ${err}")),
         }
         if !gresp.is_ok() {
@@ -964,7 +966,7 @@ priv fn probe_upstream_meta(
 priv fn ensure_media_meta(
     cache: MediaProxyCache,
     entry: bs_proxy.ProxyEntry,
-) -> Result<MediaMeta, (u16, str)> needs { http.Client } {
+) -> Result<MediaMeta, (u16, str)> needs { MediaFetcher } {
     if cache.lookup_meta(entry.token) is .Some(m) && m.probed {
         return .Ok(m)
     }
@@ -1055,7 +1057,7 @@ priv fn fetch_block_from_upstream(
     entry: bs_proxy.ProxyEntry,
     block_idx: u64,
     now_ns: u64,
-) -> Result<CachedPayload, BlockFetchError> needs { http.Client } {
+) -> Result<CachedPayload, BlockFetchError> needs { MediaFetcher } {
     let block_size = cache.cfg.block_bytes
     let meta = resolve_meta_for_entry(cache, entry)
     let blk_start = block_idx * block_size
@@ -1079,7 +1081,7 @@ priv fn fetch_block_from_upstream(
         | http.InvalidHeader.BadValueByte { .. }
         | http.InvalidHeader.EmptyBearerToken => http.ClientRequest.get(meta.final_url).with_max_response_bytes(max_resp),
     }
-    let resp = http.execute_with_redirects(ranged_req, http.RedirectConfig {}) catch {
+    let resp = MediaFetcher.execute(ranged_req, http.RedirectConfig {}) catch {
         err => return .Err(BlockFetchError.Upstream { status: 502u16, msg: "failed to fetch upstream media: ${err}" }),
     }
     let final_url = if resp.url.is_empty() { meta.final_url.clone() } else { resp.url.clone() }
@@ -1144,7 +1146,7 @@ priv fn ensure_media_block(
     entry: bs_proxy.ProxyEntry,
     block_idx: u64,
     now_ns: u64,
-) -> Result<CachedPayload, BlockFetchError> needs { http.Client } {
+) -> Result<CachedPayload, BlockFetchError> needs { MediaFetcher } {
     let key = block_cache_key(entry.token, block_idx)
     if cache_get_blob(cache, key, now_ns) is .Some(hit) {
         return .Ok(hit)
@@ -1289,7 +1291,7 @@ priv fn serve_proxy_subtitle_cached(
     entry: bs_proxy.ProxyEntry,
     method: http.Method,
     now_ns: u64,
-) -> http.Response needs { http.Client } {
+) -> http.Response needs { MediaFetcher } {
     let key = "sub:${entry.token}"
     let payload_res: Result<CachedPayload, (u16, str)> = {
         let found: Option<CachedPayload> = cache_get_blob(cache, key, now_ns)
@@ -1314,7 +1316,7 @@ priv fn serve_proxy_subtitle_cached(
                         }
                         let creq = http.ClientRequest.get(entry.upstream_url)
                             .with_max_response_bytes(bs_proxy.MAX_SUBTITLE_BYTES)
-                        let resp = match (try http.execute_with_redirects(creq, http.RedirectConfig {})) {
+                        let resp = match (try MediaFetcher.execute(creq, http.RedirectConfig {})) {
                             .Ok(r) => r,
                             .Err(err) => {
                                 outcome = .Err((502u16, "failed to fetch upstream subtitle: ${err}"))
@@ -1674,7 +1676,7 @@ priv fn serve_hls_playlist_cached(
     target: HlsPlaylistTarget,
     method: http.Method,
     now_ns: u64,
-) -> http.Response needs { http.Client } {
+) -> http.Response needs { MediaFetcher } {
     let secret = target.secret
     let token = target.token
     let playlist_scope = target.playlist_scope
@@ -1709,7 +1711,7 @@ priv fn serve_hls_playlist_cached(
                             break
                         }
                         let creq = build_hls_request(upstream_url, bs_proxy.MAX_SUBTITLE_BYTES)
-                        let resp = match (try http.execute_with_redirects(creq, http.RedirectConfig {})) {
+                        let resp = match (try MediaFetcher.execute(creq, http.RedirectConfig {})) {
                             .Ok(r) => r,
                             .Err(err) => {
                                 outcome = .Err((502u16, "failed to fetch upstream HLS manifest: ${err}"))
@@ -1819,7 +1821,7 @@ priv fn ensure_hls_segment(
     cache: MediaProxyCache,
     seg: HlsSegmentTarget,
     now_ns: u64,
-) -> Result<CachedPayload, (u16, str)> needs { http.Client } {
+) -> Result<CachedPayload, (u16, str)> needs { MediaFetcher } {
     let token = seg.token
     let sub_id = seg.sub_id
     let upstream_url = seg.upstream_url
@@ -1844,7 +1846,7 @@ priv fn ensure_hls_segment(
                 let last_err: (u16, str) = (502u16, "upstream HLS segment error")
                 for retry in 0u64..=MEDIA_PROXY_HLS_SEGMENT_RETRIES {
                     let creq = build_hls_request(upstream_url, MEDIA_PROXY_MAX_HLS_SEGMENT_BYTES)
-                    let fetch_res = try { http.execute_with_redirects(creq, http.RedirectConfig {})? }
+                    let fetch_res = try { MediaFetcher.execute(creq, http.RedirectConfig {})? }
                     match fetch_res {
                         .Err(err) => {
                             last_err = (502u16, "failed to fetch upstream HLS segment: ${err}")
@@ -1885,7 +1887,7 @@ priv fn serve_hls_sub_cached(
     method: http.Method,
     range_hdr: Option<str>,
     now_ns: u64,
-) -> http.Response needs { http.Client } {
+) -> http.Response needs { MediaFetcher } {
     let .Some(sub) = cache.lookup_hls_sub(token, sub_id) else {
         return http.Response.text(404u16, "unknown HLS sub-entry")
     }
@@ -1958,7 +1960,7 @@ priv fn serve_proxy_media_cached(
     method: http.Method,
     range_hdr: Option<str>,
     now_ns: u64,
-) -> http.Response needs { http.Client } {
+) -> http.Response needs { MediaFetcher } {
     if method == .Head {
         let meta = match ensure_media_meta(cache, entry) {
             .Ok(m) => m,
@@ -2136,7 +2138,7 @@ priv fn fetch_media_span_direct(
     req_start: u64,
     req_end_excl: u64,
     now_ns: u64,
-) -> Result<Vec<u8>, (u16, str)> needs { http.Client } {
+) -> Result<Vec<u8>, (u16, str)> needs { MediaFetcher } {
     let meta = resolve_meta_for_entry(cache, entry)
     let clamped_end = match meta.total_size {
         .Some(tot) if tot > 0u64 => {
@@ -2159,7 +2161,7 @@ priv fn fetch_media_span_direct(
         | http.InvalidHeader.BadValueByte { .. }
         | http.InvalidHeader.EmptyBearerToken => http.ClientRequest.get(meta.final_url).with_max_response_bytes(max_resp),
     }
-    let resp = http.execute_with_redirects(ranged_req, http.RedirectConfig {}) catch {
+    let resp = MediaFetcher.execute(ranged_req, http.RedirectConfig {}) catch {
         err => return .Err((502u16, "failed to fetch upstream media: ${err}")),
     }
     let final_url = if resp.url.is_empty() { meta.final_url.clone() } else { resp.url.clone() }
@@ -2207,7 +2209,7 @@ priv fn read_cached_media_span(
     entry: bs_proxy.ProxyEntry,
     span: bs_remux.ByteSpan,
     now_ns: u64,
-) -> Result<Vec<u8>, (u16, str)> needs { http.Client } {
+) -> Result<Vec<u8>, (u16, str)> needs { MediaFetcher } {
     if span.length == 0u64 {
         return .Ok([])
     }
@@ -2236,7 +2238,7 @@ priv fn ensure_remux_plan(
     cache: MediaProxyCache,
     entry: bs_proxy.ProxyEntry,
     now_ns: u64,
-) -> Result<bs_remux.RemuxPlan, (u16, str)> needs { http.Client } {
+) -> Result<bs_remux.RemuxPlan, (u16, str)> needs { MediaFetcher } {
     if cache.lookup_remux_plan(entry.token) is .Some(plan) {
         return .Ok(plan)
     }
@@ -2261,7 +2263,7 @@ priv fn probe_remux_plan_upstream(
     cache: MediaProxyCache,
     entry: bs_proxy.ProxyEntry,
     now_ns: u64,
-) -> Result<bs_remux.RemuxPlan, (u16, str)> needs { http.Client } {
+) -> Result<bs_remux.RemuxPlan, (u16, str)> needs { MediaFetcher } {
     if cache.lookup_remux_plan(entry.token) is .Some(plan) {
         return .Ok(plan)
     }
@@ -2340,7 +2342,7 @@ priv fn ensure_remux_segment(
     plan: bs_remux.RemuxPlan,
     seg_idx: u64,
     now_ns: u64,
-) -> Result<CachedPayload, (u16, str)> needs { http.Client } {
+) -> Result<CachedPayload, (u16, str)> needs { MediaFetcher } {
     if seg_idx >= plan.segment_count() {
         return .Err((404u16, "remux segment out of range"))
     }
@@ -2371,7 +2373,7 @@ priv fn build_and_cache_remux_segment(
     seg_idx: u64,
     key: str,
     now_ns: u64,
-) -> Result<CachedPayload, (u16, str)> needs { http.Client } {
+) -> Result<CachedPayload, (u16, str)> needs { MediaFetcher } {
     if cache_get_blob(cache, key, now_ns) is .Some(hit) {
         return .Ok(hit)
     }
@@ -2444,7 +2446,7 @@ priv fn serve_remux_resource_cached(
     method: http.Method,
     range_hdr: Option<str>,
     now_ns: u64,
-) -> http.Response needs { http.Client } {
+) -> http.Response needs { MediaFetcher } {
     let plan = match ensure_remux_plan(cache, entry, now_ns) {
         .Ok(p) => p,
         .Err(pair) => return http.Response.text(pair.0, pair.1),
@@ -2534,7 +2536,7 @@ pub fn run_prefetch_job(
     cache: MediaProxyCache,
     job: PrefetchJob,
     now_ns: u64,
-) needs { http.Client } {
+) needs { MediaFetcher } {
     match job {
         .MediaBlock { entry, block_idx, seek_gen } => {
             let block_size = cache.cfg.block_bytes
@@ -2624,7 +2626,7 @@ priv fn release_media_proxy_shared(move shared_box: Shared<Mutex<MediaProxyShare
 
 priv fn run_server_prefetch_worker(
     move shared_box: Shared<Mutex<MediaProxyShared>>,
-) needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Fs } {
+) needs { MediaFetcher, std.sys.Clock, std.sys.Net, std.sys.Fs } {
     defer release_media_proxy_shared(move shared_box)
     let (cache, queue) = Shared.with_mutex(shared_box) { mut s =>
         (s.cache.share(), s.prefetch.share())
@@ -2652,7 +2654,7 @@ pub fn handle_media_proxy_entry(
     method: http.Method,
     range_hdr: Option<str>,
     now_ns: u64,
-) -> http.Response needs { http.Client } {
+) -> http.Response needs { MediaFetcher } {
     match route {
         .HlsSub { token, sub_id, .. } => {
             serve_hls_sub_cached(cache, prefetch, secret, token, sub_id, method, range_hdr, now_ns)
@@ -2692,7 +2694,7 @@ pub fn handle_media_proxy_cached(
     prefetch: Option<PrefetchQueue>,
     req: http.Request,
     now_ns: u64,
-) -> http.Response needs { http.Client } {
+) -> http.Response needs { MediaFetcher } {
     cache.sync_evictions(router)
     let method = req.method()
     if method == .Options {
@@ -2728,7 +2730,7 @@ priv fn cors_preflight_response() -> http.Response {
 
 /// Stateless request handler used directly for zero-alloc CORS `OPTIONS` preflight on the
 /// reactor and by direct HTTP unit tests (`http_tests.blood`).
-pub fn handle_media_proxy_http_request(router: lark_core.Router, req: http.Request) -> http.Response needs { http.Client } {
+pub fn handle_media_proxy_http_request(router: lark_core.Router, req: http.Request) -> http.Response needs { MediaFetcher } {
     if req.method() == .Options {
         return cors_preflight_response()
     }
@@ -2744,7 +2746,7 @@ pub fn handle_media_proxy_http_request(router: lark_core.Router, req: http.Reque
 priv fn dispatch_shared_proxy_request(
     shared_box: Shared<Mutex<MediaProxyShared>>,
     req: http.Request,
-) -> http.Outcome needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net } {
+) -> http.Outcome needs { MediaFetcher, std.sys.Clock, std.sys.Fs, std.sys.Net } {
     let (r, c, pq_opt) = Shared.with_mutex(shared_box) { mut s =>
         (s.router.share(), s.cache.share(), Option<PrefetchQueue>.Some(s.prefetch.share()))
     }
@@ -2756,7 +2758,7 @@ priv fn dispatch_shared_proxy_request(
 
 priv layer MediaProxyWorker(
     shared_box: Shared<Mutex<MediaProxyShared>>,
-): http.WorkerHandler needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net } {
+): http.WorkerHandler needs { MediaFetcher, std.sys.Clock, std.sys.Fs, std.sys.Net } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         dispatch_shared_proxy_request(shared_box, req)
     }
@@ -2764,7 +2766,7 @@ priv layer MediaProxyWorker(
 
 priv layer MediaProxyExchange(
     shared_box: Shared<Mutex<MediaProxyShared>>,
-): http.Exchange needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net } {
+): http.Exchange needs { MediaFetcher, std.sys.Clock, std.sys.Fs, std.sys.Net } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let plan = http.BodyPlan.Worker { max_bytes: .Some(0u64) }
         b.add_with_plan(http.Method.Get, "/s/*rest", 1u32, plan)?
@@ -2791,7 +2793,7 @@ priv layer MediaProxyTicker(ctrl: http.ServerHandle): http.Ticker {
 priv fn run_media_proxy_pool(
     move pool: http.WorkerPool,
     move shared_box: Shared<Mutex<MediaProxyShared>>,
-) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+) needs { MediaFetcher, std.sys.Clock, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
     defer http.WorkerPool.release(move pool)
     defer release_media_proxy_shared(move shared_box)
     provide { MediaProxyWorker(shared_box), http.SseHub.None } {
@@ -2803,7 +2805,7 @@ priv fn run_bound_proxy_loop(
     move bound: http.BoundServer,
     handle: http.ServerHandle,
     shared_box: Shared<Mutex<MediaProxyShared>>,
-) needs { http.Client, http.WorkerLane, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+) needs { MediaFetcher, http.WorkerLane, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     provide {
         MediaProxyExchange(shared_box),
         MediaProxyTicker(handle),
@@ -2826,7 +2828,7 @@ priv fn run_bound_proxy_loop(
 /// Runs the dedicated LAN media proxy reactor, concurrent offload worker pool, and background
 /// read-ahead prefetch workers until `shutdown()`.
 pub fn MediaProxyServer.serve(move srv: MediaProxyServer)
-    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    needs { MediaFetcher, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let MediaProxyServer { bound, handle, router } = move srv
     defer {
         handle.release()

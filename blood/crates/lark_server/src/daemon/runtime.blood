@@ -1315,7 +1315,7 @@ priv fn run_dc_supervisor(
 /// `DaemonHandle.shutdown()` is invoked, cleanly joining all background tasks and
 /// closing every linear resource before returning.
 pub fn Daemon.run(move d: Daemon)
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client, onnx.GpuAccel } {
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client, lark_http.MediaFetcher, onnx.GpuAccel } {
     let Daemon { config, router, edge, edge_runner, http_srv, http_handle, proxy_srv, proxy_handle, flags } = move d
     defer {
         Shared.with(flags) { f =>
@@ -1425,7 +1425,7 @@ pub fn Daemon.run(move d: Daemon)
 
 /// Takes and runs a `Daemon` out of a shared slot (designed for `fork { run_daemon_slot(slot.share()) }`).
 pub fn run_daemon_slot(move slot: Shared<Mutex<Option<Daemon>>>)
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client, onnx.GpuAccel } {
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client, lark_http.MediaFetcher, onnx.GpuAccel } {
     let taken = Shared.with_mutex(slot) { mut opt => std.mem.replace(mut opt, .None) }
     release_daemon_slot(move slot)
     if move taken is .Some(d) {

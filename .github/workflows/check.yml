@@ -106,7 +106,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      BLOOD_ESP_REV: 85108660c35f5a1e092b6a7aaa0790ce5206ee1c
+      BLOOD_ESP_REV: 9814f927c8843d35f2811f12f80e71007c49f503
       BLOOD_VERSION: '0.0.28'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
