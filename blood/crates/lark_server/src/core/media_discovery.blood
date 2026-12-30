@@ -1,0 +1,675 @@
+/// Pure-Blood zero-FFI LAN cast target discovery (DLNA/UPnP SSDP + AirPlay & Google Cast mDNS).
+namespace lark_core
+
+priv const SSDP_ADDR: str = "239.255.255.250"
+priv const SSDP_PORT: u16 = 1900u16
+priv const MDNS_ADDR: str = "224.0.0.251"
+priv const MDNS_PORT: u16 = 5353u16
+priv const DISCOVERY_MAX_PACKET: u64 = 4096u64
+
+/// A TV or receiver discovered on the local network via SSDP or mDNS.
+@derive(Eq, Show, std.Json)
+pub struct DiscoveredCastDevice {
+    pub name: str = ""
+    pub protocol: str = "dlna"
+    pub host: str = ""
+    pub port: u16 = 0u16
+    pub location_url: str = ""
+    pub model: str = ""
+    pub manufacturer: str = ""
+    pub device_id: str = ""
+    pub airplay_requires_pin: bool = false
+    pub features_summary: str = ""
+}
+
+// ---- Shared lightweight parsing helpers -------------------------------------
+
+priv fn trim_ascii_str(s: str) -> str { s.trim() }
+
+priv fn parse_u64_decimal(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_hex_u64(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    let start: u64 = if s.starts_with("0x") || s.starts_with("0X") { 2u64 } else { 0u64 }
+    if start >= s.len() { return .None }
+    let acc: u64 = 0u64
+    for i in start..s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u64) | d
+    }
+    .Some(acc)
+}
+
+priv fn parse_airplay_features(raw: str) -> u64 {
+    match (try std.text.split_once(raw.trim(), ",")) {
+        .Ok(p) => {
+            let lo = parse_hex_u64(p.before) ?? 0u64
+            let hi = parse_hex_u64(p.after) ?? 0u64
+            (lo & 0xffff_ffffu64) | (hi << 32u64)
+        }
+        .Err(_) => parse_hex_u64(raw) ?? 0u64,
+    }
+}
+
+priv fn extract_host_port_from_url(url: str) -> Option<(str, u16)> {
+    let scheme_end = match (try url.find("://")) {
+        .Ok(idx) => idx + 3u64,
+        .Err(_) => return .None,
+    }
+    let rest: view str = url[scheme_end..url.len()]
+    let authority_end = match (try rest.find("/")) {
+        .Ok(idx) => idx,
+        .Err(_) => rest.len(),
+    }
+    let authority: view str = rest[0u64..authority_end]
+    if authority.is_empty() { return .None }
+    match (try authority.find(":")) {
+        .Ok(ci) => {
+            let host_v: view str = authority[0u64..ci]
+            let port_v: view str = authority[(ci + 1u64)..authority.len()]
+            let port = parse_u64_decimal(port_v.to_owned()) ?? 80u64
+            if port > 65535u64 { return .None }
+            .Some((host_v.to_owned(), port.to_u16()))
+        }
+        .Err(_) => {
+            let def_port: u16 = if url.starts_with("https://") { 443u16 } else { 80u16 }
+            .Some((authority.to_owned(), def_port))
+        }
+    }
+}
+
+priv fn extract_xml_tag(xml: str, tag: str) -> str {
+    let open = "<${tag}>"
+    let close = "</${tag}>"
+    let s_idx = match (try xml.find(open)) {
+        .Ok(i) => i + open.len(),
+        .Err(_) => return "",
+    }
+    let tail: view str = xml[s_idx..xml.len()]
+    let e_rel = match (try tail.find(close)) {
+        .Ok(i) => i,
+        .Err(_) => return "",
+    }
+    let inner: view str = tail[0u64..e_rel]
+    inner.to_owned().trim()
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+// ---- SSDP (DLNA/UPnP MediaRenderer) -----------------------------------------
+
+priv struct SsdpHit {
+    location: str,
+    usn: str,
+    server: str,
+}
+
+priv fn build_ssdp_msearch(st: str) -> str {
+    "M-SEARCH * HTTP/1.1\r\nHOST: ${SSDP_ADDR}:${SSDP_PORT}\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ${st}\r\nUSER-AGENT: lark/1.0 UPnP/1.1\r\n\r\n"
+}
+
+priv fn parse_ssdp_packet(raw: [u8]) -> Option<SsdpHit> {
+    let text = std.text.from_utf8_lossy(raw)
+    let lines = text.lines()
+    if lines.is_empty() { return .None }
+    let first = std.text.ascii_lower_str(lines[0u64].trim())
+    if !first.starts_with("http/1.") && !first.starts_with("notify ") {
+        return .None
+    }
+    let location = ""
+    let usn = ""
+    let server = ""
+    for i in 1u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let pair = match (try std.text.split_once(line, ":")) {
+            .Ok(p) => p,
+            .Err(_) => continue,
+        }
+        let k = std.text.ascii_lower_str(pair.before.trim())
+        let v = pair.after.trim()
+        if k == "location" { location = v }
+        else if k == "usn" { usn = v }
+        else if k == "server" { server = v }
+    }
+    if location.is_empty() || (!location.starts_with("http://") && !location.starts_with("https://")) {
+        return .None
+    }
+    .Some(SsdpHit { location, usn, server })
+}
+
+priv fn fetch_dlna_description(hit: SsdpHit) -> Option<DiscoveredCastDevice> needs { http.Client } {
+    let (host, port) = extract_host_port_from_url(hit.location)?
+    let req = match (try http.ClientRequest.get(hit.location).with_timeout(http.ClientTimeout {
+        connect_ms: 2_000u64,
+        headers_ms: 2_500u64,
+        total_ms: 3_000u64,
+        idle_ms: 2_500u64,
+    }).with_header("User-Agent", MEDIA_USER_AGENT)) {
+        .Ok(r) => r,
+        .Err(_) => return .None,
+    }
+    let xml = match (try http.Client.execute(req)) {
+        .Ok(resp) if resp.status >= 200u16 && resp.status < 300u16 => {
+            std.text.from_utf8_lossy(resp.bytes())
+        }
+        _ => "",
+    }
+    let friendly = extract_xml_tag(xml, "friendlyName")
+    let model = extract_xml_tag(xml, "modelName")
+    let manufacturer = extract_xml_tag(xml, "manufacturer")
+    let udn = extract_xml_tag(xml, "UDN")
+    let has_avt = xml.contains("AVTransport")
+    if !xml.is_empty() && !has_avt && !xml.contains("MediaRenderer") {
+        return .None
+    }
+    let name = if !friendly.is_empty() {
+        friendly
+    } else if !model.is_empty() {
+        model.clone()
+    } else if !hit.server.is_empty() {
+        hit.server.clone()
+    } else {
+        "DLNA ${host}"
+    }
+    .Some(DiscoveredCastDevice {
+        name,
+        protocol: "dlna",
+        host,
+        port,
+        location_url: hit.location.clone(),
+        model,
+        manufacturer,
+        device_id: if !udn.is_empty() { udn } else { hit.usn.clone() },
+        airplay_requires_pin: false,
+        features_summary: "UPnP AVTransport",
+    })
+}
+
+priv fn discover_ssdp_hits(timeout_ms: u64) -> Vec<SsdpHit> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let fd = match (try std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))) {
+        .Ok(f) => move f,
+        .Err(_) => return [],
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let mcast_ip = match (try std.sys.Ipv4Addr.parse(SSDP_ADDR)) {
+        .Ok(ip) => ip,
+        .Err(_) => return [],
+    }
+    let target = std.sys.SocketAddr.v4(mcast_ip, SSDP_PORT)
+
+    let targets: [str; 2] = [
+        "urn:schemas-upnp-org:device:MediaRenderer:1",
+        "urn:schemas-upnp-org:service:AVTransport:1",
+    ]
+    for st in targets {
+        let pkt = std.bytes.of_str(build_ssdp_msearch(st))
+        let _ = std.sys.Net.send_to(fd, target, pkt.view_of()) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+    }
+
+    let poll = match (try std.sys.Poll.open()) {
+        .Ok(p) => move p,
+        .Err(_) => return [],
+    }
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    if (try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))) is .Err(_) {
+        return []
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + timeout_ms * 1_000_000u64
+    let resent = false
+    let resend_ns = start_ns + 400_000_000u64
+    let events: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.with_capacity(DISCOVERY_MAX_PACKET)
+    let hits: Vec<SsdpHit> = []
+    let seen_loc: Vec<str> = []
+
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { break }
+        if !resent && now >= resend_ns {
+            for st in targets {
+                let pkt = std.bytes.of_str(build_ssdp_msearch(st))
+                let _ = std.sys.Net.send_to(fd, target, pkt.view_of()) catch {
+                    std.sys.IoError { .. } => 0u64,
+                }
+            }
+            resent = true
+        }
+        let next_stop = if !resent && resend_ns < deadline_ns { resend_ns } else { deadline_ns }
+        let wait_ns = if next_stop > now { next_stop - now } else { 0u64 }
+        let ready = match (try std.sys.Poll.wait(mut poll, mut events, .Some(wait_ns))) {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        if ready == 0u64 { continue }
+        loop {
+            buf.clear()
+            let got = match (try std.sys.Net.recv_from(fd, mut buf, DISCOVERY_MAX_PACKET)) {
+                .Ok(d) => d,
+                .Err(_) => break,
+            }
+            if got.len == 0u64 { break }
+            if parse_ssdp_packet(buf.view_of()) is .Some(hit) {
+                if !seen_loc.contains(hit.location) {
+                    seen_loc.push(hit.location.clone())
+                    hits.push(hit)
+                }
+            }
+        }
+    }
+    hits
+}
+
+// ---- mDNS (AirPlay & Google Cast) -------------------------------------------
+
+priv fn build_mdns_ptr_query(service: str, unicast_reply: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_u16_be(0u16) // ID
+    out.push_u16_be(0u16) // Flags (standard query)
+    out.push_u16_be(1u16) // QDCOUNT
+    out.push_u16_be(0u16) // ANCOUNT
+    out.push_u16_be(0u16) // NSCOUNT
+    out.push_u16_be(0u16) // ARCOUNT
+    for lbl in service.split(".") {
+        let t = lbl.trim()
+        if t.is_empty() { continue }
+        let b = std.bytes.of_str(t)
+        let n = if b.len() > 63u64 { 63u64 } else { b.len() }
+        out.push_byte(n.to_u8())
+        out.push_bytes(b[0u64..n])
+    }
+    out.push_byte(0u8)
+    out.push_u16_be(12u16) // PTR
+    out.push_u16_be(if unicast_reply { 0x8001u16 } else { 0x0001u16 })
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_u16_be(pkt: [u8], off: u64) -> Option<u16> {
+    if off + 2u64 > pkt.len() { return .None }
+    .Some(((pkt[off].to_u16() << 8u16) | pkt[off + 1u64].to_u16()))
+}
+
+/// Decodes a compressed RFC 1035 domain name starting at `off`, returning `(name, next_offset)`.
+priv fn decode_dns_name(pkt: [u8], off: u64) -> Option<(str, u64)> {
+    let labels: Vec<str> = []
+    let cur = off
+    let next_off = off
+    let jumped = false
+    let steps: u64 = 0u64
+    loop {
+        if steps >= 64u64 || cur >= pkt.len() { return .None }
+        steps += 1u64
+        let len_b = pkt[cur]
+        if len_b == 0u8 {
+            if !jumped { next_off = cur + 1u64 }
+            break
+        }
+        if (len_b & 0xc0u8) == 0xc0u8 {
+            if cur + 1u64 >= pkt.len() { return .None }
+            let ptr = (((len_b & 0x3fu8).to_u64() << 8u64) | pkt[cur + 1u64].to_u64())
+            if ptr >= pkt.len() { return .None }
+            if !jumped {
+                next_off = cur + 2u64
+                jumped = true
+            }
+            cur = ptr
+            continue
+        }
+        let llen = len_b.to_u64()
+        if cur + 1u64 + llen > pkt.len() { return .None }
+        labels.push(std.text.from_utf8_lossy(pkt[(cur + 1u64)..(cur + 1u64 + llen)]))
+        cur += 1u64 + llen
+    }
+    .Some((std.text.join(labels, "."), next_off))
+}
+
+priv struct MdnsInstance {
+    instance_name: str,
+    protocol: str,
+    target_host: str = "",
+    port: u16 = 0u16,
+    txt: Map<str, str> = Map.new(),
+}
+
+priv struct MdnsState {
+    instances: Map<str, MdnsInstance> = Map.new(),
+    a_records: Map<str, str> = Map.new(),
+}
+
+priv fn ensure_mdns_instance(mut st: MdnsState, instance_name: str, protocol: str) {
+    let key = std.text.ascii_lower_str(instance_name)
+    if st.instances.get_view(key).is_none() {
+        st.instances.insert(key, MdnsInstance {
+            instance_name: instance_name.clone(),
+            protocol: protocol.clone(),
+        })
+    }
+}
+
+priv fn protocol_from_instance_name(name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.contains("._airplay._tcp.") || lower.ends_with("._airplay._tcp.local") {
+        return .Some("airplay")
+    }
+    if lower.contains("._googlecast._tcp.") || lower.ends_with("._googlecast._tcp.local") {
+        return .Some("cast")
+    }
+    .None
+}
+
+priv fn parse_mdns_packet(mut st: MdnsState, pkt: [u8]) {
+    if pkt.len() < 12u64 { return }
+    let flags = read_u16_be(pkt, 2u64) ?? 0u16
+    if (flags & 0x8000u16) == 0u16 { return } // Ignore queries
+    let qdcount = (read_u16_be(pkt, 4u64) ?? 0u16).to_u64()
+    let ancount = (read_u16_be(pkt, 6u64) ?? 0u16).to_u64()
+    let nscount = (read_u16_be(pkt, 8u64) ?? 0u16).to_u64()
+    let arcount = (read_u16_be(pkt, 10u64) ?? 0u16).to_u64()
+
+    let off: u64 = 12u64
+    for _ in 0u64..qdcount {
+        let .Some((_, next)) = decode_dns_name(pkt, off) else { return }
+        if next + 4u64 > pkt.len() { return }
+        off = next + 4u64
+    }
+
+    let total_rr = ancount + nscount + arcount
+    for _ in 0u64..total_rr {
+        let .Some((rr_name, after_name)) = decode_dns_name(pkt, off) else { return }
+        if after_name + 10u64 > pkt.len() { return }
+        let rtype = read_u16_be(pkt, after_name) ?? 0u16
+        let rdlen = (read_u16_be(pkt, after_name + 8u64) ?? 0u16).to_u64()
+        let rdata_off = after_name + 10u64
+        if rdata_off + rdlen > pkt.len() { return }
+
+        if rtype == 12u16 {
+            // PTR
+            let rr_lower = std.text.ascii_lower_str(rr_name)
+            if decode_dns_name(pkt, rdata_off) is .Some((target_name, _)) {
+                if rr_lower.starts_with("_airplay._tcp") {
+                    ensure_mdns_instance(mut st, target_name, "airplay")
+                } else if rr_lower.starts_with("_googlecast._tcp") {
+                    ensure_mdns_instance(mut st, target_name, "cast")
+                }
+            }
+        } else if rtype == 33u16 && rdlen >= 6u64 {
+            // SRV
+            if protocol_from_instance_name(rr_name) is .Some(proto) {
+                let port = read_u16_be(pkt, rdata_off + 4u64) ?? 0u16
+                if decode_dns_name(pkt, rdata_off + 6u64) is .Some((target_host, _)) {
+                    ensure_mdns_instance(mut st, rr_name, proto)
+                    let key = std.text.ascii_lower_str(rr_name)
+                    if st.instances.lookup(key.clone()) is .Some(inst) {
+                        inst.target_host = target_host
+                        inst.port = port
+                        st.instances.insert(key, inst)
+                    }
+                }
+            }
+        } else if rtype == 16u16 {
+            // TXT
+            if protocol_from_instance_name(rr_name) is .Some(proto) {
+                ensure_mdns_instance(mut st, rr_name, proto)
+                let key = std.text.ascii_lower_str(rr_name)
+                if st.instances.lookup(key.clone()) is .Some(inst) {
+                    let pos = rdata_off
+                    let end = rdata_off + rdlen
+                    while pos < end {
+                        let tlen = pkt[pos].to_u64()
+                        pos += 1u64
+                        if tlen == 0u64 || pos + tlen > end { break }
+                        let entry = std.text.from_utf8_lossy(pkt[pos..(pos + tlen)])
+                        if (try std.text.split_once(entry, "=")) is .Ok(kv) {
+                            inst.txt.insert(std.text.ascii_lower_str(kv.before.trim()), kv.after.trim())
+                        }
+                        pos += tlen
+                    }
+                    st.instances.insert(key, inst)
+                }
+            }
+        } else if rtype == 1u16 && rdlen == 4u64 {
+            // A record
+            let ip_str = "${pkt[rdata_off]}.${pkt[rdata_off + 1u64]}.${pkt[rdata_off + 2u64]}.${pkt[rdata_off + 3u64]}"
+            st.a_records.insert(std.text.ascii_lower_str(rr_name), ip_str)
+        }
+
+        off = rdata_off + rdlen
+    }
+}
+
+priv fn instance_short_name(full: str) -> str {
+    if (try full.find("._")) is .Ok(idx) && idx > 0u64 {
+        let v: view str = full[0u64..idx]
+        return v.to_owned().trim()
+    }
+    full.trim()
+}
+
+priv fn discover_mdns_devices(timeout_ms: u64) -> Vec<DiscoveredCastDevice> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let fd = match (try std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))) {
+        .Ok(f) => move f,
+        .Err(_) => return [],
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { .. } => return [],
+    }
+    let mdns_ip = match (try std.sys.Ipv4Addr.parse(MDNS_ADDR)) {
+        .Ok(ip) => ip,
+        .Err(_) => return [],
+    }
+    let joined_mcast = try {
+        std.sys.Net.join_multicast_v4(fd, mdns_ip, std.sys.Ipv4Addr.UNSPECIFIED)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = joined_mcast
+    let target = std.sys.SocketAddr.v4(mdns_ip, MDNS_PORT)
+
+    let q_air_qu = build_mdns_ptr_query("_airplay._tcp.local", true)
+    let q_cast_qu = build_mdns_ptr_query("_googlecast._tcp.local", true)
+    let q_air_qm = build_mdns_ptr_query("_airplay._tcp.local", false)
+    let q_cast_qm = build_mdns_ptr_query("_googlecast._tcp.local", false)
+    let _ = std.sys.Net.send_to(fd, target, q_air_qu.view_of()) catch { std.sys.IoError { .. } => 0u64 }
+    let _ = std.sys.Net.send_to(fd, target, q_cast_qu.view_of()) catch { std.sys.IoError { .. } => 0u64 }
+    let _ = std.sys.Net.send_to(fd, target, q_air_qm.view_of()) catch { std.sys.IoError { .. } => 0u64 }
+    let _ = std.sys.Net.send_to(fd, target, q_cast_qm.view_of()) catch { std.sys.IoError { .. } => 0u64 }
+
+    let poll = match (try std.sys.Poll.open()) {
+        .Ok(p) => move p,
+        .Err(_) => return [],
+    }
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    if (try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))) is .Err(_) {
+        return []
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + timeout_ms * 1_000_000u64
+    let resent = false
+    let resend_ns = start_ns + 450_000_000u64
+    let events: Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.with_capacity(DISCOVERY_MAX_PACKET)
+    let st = MdnsState {}
+
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { break }
+        if !resent && now >= resend_ns {
+            let _ = std.sys.Net.send_to(fd, target, q_air_qu.view_of()) catch { std.sys.IoError { .. } => 0u64 }
+            let _ = std.sys.Net.send_to(fd, target, q_cast_qu.view_of()) catch { std.sys.IoError { .. } => 0u64 }
+            resent = true
+        }
+        let next_stop = if !resent && resend_ns < deadline_ns { resend_ns } else { deadline_ns }
+        let wait_ns = if next_stop > now { next_stop - now } else { 0u64 }
+        let ready = match (try std.sys.Poll.wait(mut poll, mut events, .Some(wait_ns))) {
+            .Ok(n) => n,
+            .Err(_) => break,
+        }
+        if ready == 0u64 { continue }
+        loop {
+            buf.clear()
+            let got = match (try std.sys.Net.recv_from(fd, mut buf, DISCOVERY_MAX_PACKET)) {
+                .Ok(d) => d,
+                .Err(_) => break,
+            }
+            if got.len == 0u64 { break }
+            parse_mdns_packet(mut st, buf.view_of())
+        }
+    }
+
+    let out: Vec<DiscoveredCastDevice> = []
+    for k in st.instances.keys_view() {
+        let .Some(inst) = st.instances.lookup(k) else { continue }
+        let host_key = std.text.ascii_lower_str(inst.target_host)
+        let host = st.a_records.lookup(host_key) ?? ""
+        if host.is_empty() { continue }
+        let port = if inst.port == 0u16 {
+            lark_db.default_port_for_protocol(inst.protocol)
+        } else {
+            inst.port
+        }
+        if inst.protocol == "airplay" {
+            let model = inst.txt.lookup("model") ?? ""
+            let dev_id = inst.txt.lookup("deviceid") ?? ""
+            let feat_raw = inst.txt.lookup("features") ?? ""
+            let flags_raw = inst.txt.lookup("flags") ?? ""
+            let feats = parse_airplay_features(feat_raw)
+            let flags = parse_hex_u64(flags_raw) ?? 0u64
+            let video_v1 = ((feats >> 0u64) & 1u64) == 1u64
+            let video_v2 = ((feats >> 49u64) & 1u64) == 1u64
+            let hls = ((feats >> 4u64) & 1u64) == 1u64
+            let umc = ((feats >> 38u64) & 1u64) == 1u64
+            let transient = ((feats >> 48u64) & 1u64) == 1u64
+            let pin_req = ((flags >> 3u64) & 1u64) == 1u64
+            let one_time = ((flags >> 9u64) & 1u64) == 1u64
+            let acl = ((feats >> 27u64) & 1u64) == 1u64
+            let is_apple_tv = model.starts_with("AppleTV")
+            let tags: Vec<str> = []
+            if video_v2 { tags.push("AirPlay 2") } else if video_v1 { tags.push("AirPlay") }
+            if hls { tags.push("HLS") }
+            if umc { tags.push("PlayQueue") }
+            if pin_req || one_time || acl || is_apple_tv {
+                tags.push("PIN pairing")
+            } else if transient {
+                tags.push("transient auth")
+            }
+            out.push(DiscoveredCastDevice {
+                name: instance_short_name(inst.instance_name),
+                protocol: "airplay",
+                host,
+                port,
+                location_url: "",
+                model,
+                manufacturer: if is_apple_tv { "Apple" } else { "" },
+                device_id: dev_id,
+                airplay_requires_pin: pin_req || one_time || acl || is_apple_tv,
+                features_summary: std.text.join(tags, " · "),
+            })
+        } else {
+            let fn_name = inst.txt.lookup("fn") ?? instance_short_name(inst.instance_name)
+            let model = inst.txt.lookup("md") ?? ""
+            let dev_id = inst.txt.lookup("id") ?? ""
+            out.push(DiscoveredCastDevice {
+                name: trim_ascii_str(fn_name),
+                protocol: "cast",
+                host,
+                port,
+                location_url: "",
+                model,
+                manufacturer: "Google Cast",
+                device_id: dev_id,
+                airplay_requires_pin: false,
+                features_summary: "CastV2",
+            })
+        }
+    }
+    out
+}
+
+priv fn protocol_rank(protocol: str, priority: [str]) -> u64 {
+    for i in 0u64..priority.len() {
+        if priority[i] == protocol { return i }
+    }
+    99u64
+}
+
+/// Discovers DLNA/UPnP, AirPlay, and Google Cast receivers on the LAN,
+/// deduplicating by `(protocol, host, port)` and sorting by `protocol_priority`.
+pub fn discover_lan_cast_devices(
+    timeout_ms: u64 = 1800u64,
+    protocol_priority: [str] = ["dlna", "airplay", "cast"],
+) -> Vec<DiscoveredCastDevice> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } {
+    let clamped = if timeout_ms < 400u64 {
+        400u64
+    } else if timeout_ms > 5000u64 {
+        5000u64
+    } else {
+        timeout_ms
+    }
+    let ssdp_ms = clamped / 2u64
+    let mdns_ms = clamped - ssdp_ms
+
+    let out: Vec<DiscoveredCastDevice> = []
+    let seen: Vec<str> = []
+
+    let ssdp_hits = discover_ssdp_hits(ssdp_ms)
+    for hit in ssdp_hits {
+        if fetch_dlna_description(hit) is .Some(dev) {
+            let key = "${dev.protocol}:${dev.host}:${dev.port}"
+            if !seen.contains(key) {
+                seen.push(key)
+                out.push(dev.clone())
+            }
+        }
+    }
+
+    let mdns_devs = discover_mdns_devices(mdns_ms)
+    for dev in mdns_devs {
+        let key = "${dev.protocol}:${dev.host}:${dev.port}"
+        if !seen.contains(key) {
+            seen.push(key)
+            out.push(dev.clone())
+        }
+    }
+
+    let norm_prio = lark_db.normalize_protocol_priority(protocol_priority)
+    out.sort_by { a, b =>
+        let ra = protocol_rank(a.protocol, norm_prio.view_of())
+        let rb = protocol_rank(b.protocol, norm_prio.view_of())
+        if ra < rb { return Ordering.Less }
+        if ra > rb { return Ordering.Greater }
+        let na = std.text.ascii_lower_str(a.name)
+        let nb = std.text.ascii_lower_str(b.name)
+        if na < nb { Ordering.Less }
+        else if na > nb { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    out
+}

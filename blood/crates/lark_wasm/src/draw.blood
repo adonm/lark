@@ -79,6 +79,7 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
                 draw_panel_calendar(s, mut v)
                 draw_panel_notes(s, mut v)
                 draw_panel_history(s, mut v)
+                draw_panel_media(s, mut v)
                 draw_panel_settings(s, mut v)
             }
         }
@@ -132,12 +133,13 @@ priv fn draw_tabs(s: State, mut v: web.View<Msg>) {
         v.id("tabs-nav")
         v.class("tabs-bar")
         v.aria_label("Primary")
-        let tabs: [(u8, str); 5] = [
+        let tabs: [(u8, str); 6] = [
             (0u8, "Stations"),
             (1u8, "Calendar"),
             (2u8, "Notes"),
             (3u8, "Log"),
-            (4u8, "System"),
+            (4u8, "Media"),
+            (5u8, "System"),
         ]
         for (idx, label) in tabs {
             let name = tab_name(idx)

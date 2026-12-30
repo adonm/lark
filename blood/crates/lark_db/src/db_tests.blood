@@ -698,3 +698,114 @@ test "lark_db: calendar_events CRUD, recurrence expansion, bulk line parser, and
         assert db.list_routines()?.is_empty()
     }
 }
+
+test "media config CRUD, priority reordering, and secret redaction" {
+    provide { std.sys.MemFs } {
+        let db = LarkDb.open("/mem/media.db")?
+        defer LarkDb.close(move db)
+
+        let init = db.get_media_config()?
+        assert init.sources.is_empty()
+        assert init.cast_targets.is_empty()
+        assert init.protocol_priority == ["dlna", "airplay", "cast"]
+        assert init.prefer_cached_only
+        assert init.max_quality == "2160p"
+
+        // Add Premiumize, TorBox, and Stremio Addon sources
+        let (_, id_pm) = db.upsert_debrid_source(DebridSourceInput {
+            provider: "premiumize",
+            label: "Home PM",
+            api_key: "pm_secret_key_9876",
+        })?
+        let (_, id_tb) = db.upsert_debrid_source(DebridSourceInput {
+            provider: "torbox",
+            label: "TorBox Backup",
+            api_key: "tb_secret_4321",
+        })?
+        let (_, id_st) = db.upsert_debrid_source(DebridSourceInput {
+            provider: "stremio",
+            label: "Comet AIO",
+            endpoint_url: "https://comet.example.org/eyJhbGciOiJIUzI1NiJ9/manifest.json",
+        })?
+
+        // Move TorBox above Premiumize
+        let moved = db.move_debrid_source(id_tb, -1i32)?
+        assert moved.sources[0u64].id == id_tb
+        assert moved.sources[1u64].id == id_pm
+        assert moved.sources[2u64].id == id_st
+
+        // Update label without overwriting API key
+        let (edited, _) = db.upsert_debrid_source(DebridSourceInput {
+            id: id_pm.clone(),
+            provider: "premiumize",
+            label: "Primary PM",
+            api_key: "",
+        })?
+        assert edited.sources[1u64].label == "Primary PM"
+        assert edited.sources[1u64].api_key == "pm_secret_key_9876"
+
+        let _ = db.toggle_debrid_source(id_st, false)?
+        let tested = db.update_debrid_source_status(id_pm, "ok", "Premium active", 1700000i64)?
+
+        // Verify redaction strips raw keys and secret URL paths
+        let pub_cfg = tested.to_public()
+        assert pub_cfg.sources.len() == 3u64
+        assert pub_cfg.sources[1u64].has_api_key
+        assert pub_cfg.sources[1u64].key_hint == "••••9876"
+        assert pub_cfg.sources[1u64].status == "ok"
+        assert pub_cfg.sources[2u64].endpoint_hint == "https://comet.example.org/…/manifest.json"
+        assert !pub_cfg.sources[2u64].enabled
+        let pub_json = std.json.encode(pub_cfg)
+        assert !pub_json.contains("pm_secret_key_9876")
+        assert !pub_json.contains("eyJhbGciOiJIUzI1NiJ9")
+
+        // Cast targets, dedup on (protocol, host, port), AirPlay creds redaction, priority reorder
+        let (_, id_bravia) = db.upsert_cast_target(CastTargetInput {
+            name: "Living Room TV",
+            protocol: "dlna",
+            host: "192.168.8.113",
+            port: 52323u16,
+            location_url: "http://192.168.8.113:52323/MediaRenderer.xml",
+            model: "KD-75X80J",
+        })?
+        let (_, id_atv) = db.upsert_cast_target(CastTargetInput {
+            name: "Living Room Apple TV",
+            protocol: "airplay",
+            host: "192.168.8.135",
+            port: 7000u16,
+            model: "AppleTV14,1",
+            airplay_requires_pin: true,
+        })?
+        // Re-adding same endpoint deduplicates
+        let (deduped, id_bravia2) = db.upsert_cast_target(CastTargetInput {
+            name: "Bravia 75",
+            protocol: "dlna",
+            host: "192.168.8.113",
+            port: 52323u16,
+            station_id: "living-room",
+        })?
+        assert id_bravia2 == id_bravia
+        assert deduped.cast_targets.len() == 2u64
+        assert deduped.cast_targets[0u64].station_id == "living-room"
+
+        let paired = db.set_cast_target_airplay_creds(id_atv, "{\"client_sk_hex\":\"deadbeef\"}")?
+        let moved_t = db.move_cast_target(id_atv, -1i32)?
+        assert moved_t.cast_targets[0u64].id == id_atv
+        let pub_t = moved_t.to_public()
+        assert pub_t.cast_targets[0u64].airplay_paired
+        assert !std.json.encode(pub_t).contains("deadbeef")
+
+        // Protocol priority & preferences
+        let pp = db.move_protocol_priority("airplay", -1i32)?
+        assert pp.protocol_priority == ["airplay", "dlna", "cast"]
+        let prefs = db.patch_media_prefs(.Some(false), .Some("1080p"))?
+        assert !prefs.prefer_cached_only && prefs.max_quality == "1080p"
+
+        let _ = db.toggle_cast_target(id_bravia, false)?
+        let after_del = db.delete_cast_target(id_bravia)?
+        assert after_del.cast_targets.len() == 1u64
+        let after_del_src = db.delete_debrid_source(id_st)?
+        assert after_del_src.sources.len() == 2u64
+        assert paired.cast_targets[1u64].airplay_creds_json == "{\"client_sk_hex\":\"deadbeef\"}"
+    }
+}

@@ -22,6 +22,36 @@ pub enum Msg {
     ImportPreview
     ClearPreview
     VolumeInput(u32)
+    MediaSrcProvider(u8)
+    MediaSrcLabel
+    MediaSrcKey
+    MediaSrcKeyReveal
+    MediaSrcEndpoint
+    MediaSrcSave(bool)
+    MediaSrcMove(u32, i8)
+    MediaSrcToggle(u32)
+    MediaSrcTest(u32)
+    MediaSrcDelete(u32)
+    MediaDiscover
+    MediaAddDiscovered(u32)
+    MediaTargetMove(u32, i8)
+    MediaTargetToggle(u32)
+    MediaTargetDelete(u32)
+    MediaManualName
+    MediaManualProto(u8)
+    MediaManualHost
+    MediaManualPort
+    MediaManualLocation
+    MediaManualStation
+    MediaManualSave
+    MediaPairStart(u32)
+    MediaPairPinInput
+    MediaPairFinish
+    MediaPairCancel
+    MediaProtoMove(u32, i8)
+    MediaPrefQuality(u8)
+    MediaPrefCachedOnly
+    MediaPrefSave
 }
 
 @derive(Copy, Eq, Show)
@@ -32,6 +62,10 @@ pub enum ReqKind {
     HistRefresh
     Tap
     Voice
+    MediaAction
+    MediaDiscover
+    MediaPairStart
+    MediaPairFinish
 }
 
 pub struct State {
@@ -77,13 +111,42 @@ pub struct State {
     pub hist_req: u32 = 0u32
     pub tap_req: u32 = 0u32
     pub voice_req: u32 = 0u32
+    pub media_req: u32 = 0u32
+    pub discover_req: u32 = 0u32
+    pub pair_start_req: u32 = 0u32
+    pub pair_finish_req: u32 = 0u32
+
+    pub media_notice: str = ""
+    pub media_busy: bool = false
+    pub src_provider: str = "premiumize"
+    pub src_label: str = ""
+    pub src_api_key: str = ""
+    pub src_key_visible: bool = false
+    pub src_endpoint: str = ""
+    pub discover_in_flight: bool = false
+    pub discover_status: str = ""
+    pub discovered: Vec<DiscoveredDeviceView> = []
+    pub manual_name: str = ""
+    pub manual_proto: str = "dlna"
+    pub manual_host: str = ""
+    pub manual_port: str = ""
+    pub manual_location: str = ""
+    pub manual_station: str = ""
+    pub pair_target_id: str = ""
+    pub pair_target_name: str = ""
+    pub pair_pin: str = ""
+    pub pair_status: str = ""
+    pub pair_in_flight: bool = false
+    pub pref_quality: str = "2160p"
+    pub pref_cached_only: bool = true
 }
 
 pub fn tab_name(idx: u8) -> str {
     if idx == 1u8 { "calendar" }
     else if idx == 2u8 { "notes" }
     else if idx == 3u8 { "history" }
-    else if idx == 4u8 { "settings" }
+    else if idx == 4u8 { "media" }
+    else if idx == 5u8 { "settings" }
     else { "status" }
 }
 
@@ -91,7 +154,8 @@ pub fn tab_index(name: str) -> u8 {
     if name == "calendar" { 1u8 }
     else if name == "notes" { 2u8 }
     else if name == "history" { 3u8 }
-    else if name == "settings" { 4u8 }
+    else if name == "media" { 4u8 }
+    else if name == "settings" { 5u8 }
     else { 0u8 }
 }
 
@@ -121,6 +185,8 @@ pub fn init_state(raw: str) -> State {
         auth: init.auth.clone(),
         metrics: init.metrics.clone(),
         ui_states: [],
+        pref_quality: if init.snapshot.media.max_quality.is_empty() { "2160p" } else { init.snapshot.media.max_quality.clone() },
+        pref_cached_only: init.snapshot.media.prefer_cached_only,
     }
     for e in init.ui_states {
         s.ui_states.push((e.id.clone(), e.b64.clone()))
@@ -250,6 +316,10 @@ priv fn start_fetch(
         .HistRefresh => s.hist_req = id,
         .Tap => s.tap_req = id,
         .Voice => s.voice_req = id,
+        .MediaAction => s.media_req = id,
+        .MediaDiscover => s.discover_req = id,
+        .MediaPairStart => s.pair_start_req = id,
+        .MediaPairFinish => s.pair_finish_req = id,
     }
     id
 }
@@ -478,7 +548,309 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             set_volume_draft(mut s, tid, vol)
             true
         }
-    }
+        .MediaSrcProvider(idx) => {
+            s.src_provider = if idx == 1u8 {
+                "torbox"
+            } else if idx == 2u8 {
+                "realdebrid"
+            } else if idx == 3u8 {
+                "alldebrid"
+            } else if idx == 4u8 {
+                "stremio"
+            } else {
+                "premiumize"
+            }
+            true
+        }
+        .MediaSrcLabel => {
+            s.src_label = ev.value.clone()
+            false
+        }
+        .MediaSrcKey => {
+            s.src_api_key = ev.value.clone()
+            false
+        }
+        .MediaSrcKeyReveal => {
+            s.src_key_visible = !s.src_key_visible
+            true
+        }
+        .MediaSrcEndpoint => {
+            s.src_endpoint = ev.value.clone()
+            false
+        }
+        .MediaSrcSave(run_test) => {
+            cmds.prevent_default()
+            let key = s.src_api_key.trim()
+            let ep = s.src_endpoint.trim()
+            if s.src_provider == "stremio" {
+                if ep.is_empty() || (!ep.starts_with("http://") && !ep.starts_with("https://")) {
+                    s.flash_tone = "error"
+                    s.flash_msg = "Enter an http:// or https:// Stremio addon manifest URL."
+                    return true
+                }
+            } else if key.is_empty() {
+                s.flash_tone = "error"
+                s.flash_msg = "Enter an API key for ${media_provider_label(s.src_provider)}."
+                return true
+            }
+            s.media_busy = true
+            s.media_notice = if run_test { "Saving and testing stream source..." } else { "Saving stream source..." }
+            let payload = std.json.encode(SourceSavePayload {
+                provider: s.src_provider.clone(),
+                label: s.src_label.trim(),
+                api_key: key,
+                endpoint_url: ep,
+                r#test: run_test,
+            })
+            let _ = start_fetch(mut s, mut cmds, .MediaAction, "POST", "/remote/api/media/sources", payload)
+            true
+        }
+        .MediaSrcMove(idx, delta) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.media.sources.len() { return false }
+            let src = s.snapshot.media.sources[i].clone()
+            let dir = if delta < 0i8 { "up" } else { "down" }
+            let next_rank: u64 = if delta < 0i8 && i > 0u64 { i } else { i + 2u64 }
+            s.media_busy = true
+            s.media_notice = "Moved ${src.label} to priority ${next_rank} of ${s.snapshot.media.sources.len()}."
+            let payload = std.json.encode(IdDirectionPayload { id: src.id, direction: dir })
+            let _ = start_fetch(mut s, mut cmds, .MediaAction, "POST", "/remote/api/media/sources/move", payload)
+            true
+        }
+        .MediaSrcToggle(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.media.sources.len() { return false }
+            let src = s.snapshot.media.sources[i].clone()
+            let next_en = !src.enabled
+            s.media_busy = true
+            s.media_notice = if next_en { "Enabled ${src.label}." } else { "Paused ${src.label}." }
+            let payload = std.json.encode(IdEnabledPayload { id: src.id, enabled: next_en })
+            let _ = start_fetch(mut s, mut cmds, .MediaAction, "POST", "/remote/api/media/sources/toggle", payload)
+            true
+        }
+        .MediaSrcTest(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.media.sources.len() { return false }
+            let src = s.snapshot.media.sources[i].clone()
+            s.media_busy = true
+            s.media_notice = "Testing ${src.label}..."
+            let payload = std.json.encode(IdOnlyPayload { id: src.id })
+            let _ = start_fetch(mut s, mut cmds, .MediaAction, "POST", "/remote/api/media/sources/test", payload)
+            true
+        }
+        .MediaSrcDelete(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.media.sources.len() { return false }
+            let src = s.snapshot.media.sources[i].clone()
+            s.media_busy = true
+            s.media_notice = "Removed ${src.label}."
+            let url = "/remote/api/media/sources/${web.percent_encode(src.id)}"
+            let _ = start_fetch(mut s, mut cmds, .MediaAction, "DELETE", url, "{}")
+            true
+        }
+        .MediaDiscover => {
+            s.discover_in_flight = true
+            s.discover_status = "Scanning LAN for DLNA, AirPlay, and Google Cast receivers..."
+            s.media_notice = s.discover_status.clone()
+            let _ = start_fetch(mut s, mut cmds, .MediaDiscover, "POST", "/remote/api/media/discover", "{\"timeout_ms\":1800}")
+            true
+        }
+        .MediaAddDiscovered(idx) => {
+            let i = idx.to_u64()
+            if i >= s.discovered.len() { return false }
+            let d = s.discovered[i].clone()
+            s.media_busy = true
+            s.media_notice = "Added ${d.name} (${media_protocol_label(d.protocol)})."
+            let payload = std.json.encode(TargetSavePayload {
+                name: d.name,
+                protocol: d.protocol,
+                host: d.host,
+                port: d.port,
+                location_url: d.location_url,
+                model: d.model,
+                device_id: d.device_id,
+                station_id: "",
+                airplay_requires_pin: d.airplay_requires_pin,
+            })
+            let _ = start_fetch(mut s, mut cmds, .MediaAction, "POST", "/remote/api/media/targets", payload)
+            true
+        }
+        .MediaTargetMove(idx, delta) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.media.cast_targets.len() { return false }
+            let t = s.snapshot.media.cast_targets[i].clone()
+            let dir = if delta < 0i8 { "up" } else { "down" }
+            let next_rank: u64 = if delta < 0i8 && i > 0u64 { i } else { i + 2u64 }
+            s.media_busy = true
+            s.media_notice = "Moved ${t.name} to cast priority ${next_rank} of ${s.snapshot.media.cast_targets.len()}."
+            let payload = std.json.encode(IdDirectionPayload { id: t.id, direction: dir })
+            let _ = start_fetch(mut s, mut cmds, .MediaAction, "POST", "/remote/api/media/targets/move", payload)
+            true
+        }
+        .MediaTargetToggle(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.media.cast_targets.len() { return false }
+            let t = s.snapshot.media.cast_targets[i].clone()
+            let next_en = !t.enabled
+            s.media_busy = true
+            s.media_notice = if next_en { "Enabled ${t.name}." } else { "Paused ${t.name}." }
+            let payload = std.json.encode(IdEnabledPayload { id: t.id, enabled: next_en })
+            let _ = start_fetch(mut s, mut cmds, .MediaAction, "POST", "/remote/api/media/targets/toggle", payload)
+            true
+        }
+        .MediaTargetDelete(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.media.cast_targets.len() { return false }
+            let t = s.snapshot.media.cast_targets[i].clone()
+            if s.pair_target_id == t.id {
+                s.pair_target_id = ""
+                s.pair_target_name = ""
+                s.pair_pin = ""
+                s.pair_status = ""
+            }
+            s.media_busy = true
+            s.media_notice = "Removed ${t.name}."
+            let url = "/remote/api/media/targets/${web.percent_encode(t.id)}"
+            let _ = start_fetch(mut s, mut cmds, .MediaAction, "DELETE", url, "{}")
+            true
+        }
+        .MediaManualName => {
+            s.manual_name = ev.value.clone()
+            false
+        }
+        .MediaManualProto(idx) => {
+            s.manual_proto = if idx == 1u8 { "airplay" } else if idx == 2u8 { "cast" } else { "dlna" }
+            true
+        }
+        .MediaManualHost => {
+            s.manual_host = ev.value.clone()
+            false
+        }
+        .MediaManualPort => {
+            s.manual_port = ev.value.clone()
+            false
+        }
+        .MediaManualLocation => {
+            s.manual_location = ev.value.clone()
+            false
+        }
+        .MediaManualStation => {
+            s.manual_station = ev.value.clone()
+            false
+        }
+        .MediaManualSave => {
+            cmds.prevent_default()
+            let name = s.manual_name.trim()
+            let host = s.manual_host.trim()
+            if name.is_empty() || host.is_empty() {
+                s.flash_tone = "error"
+                s.flash_msg = "Enter a device name and host IP address."
+                return true
+            }
+            let port_u16: u16 = if s.manual_port.trim().is_empty() {
+                0u16
+            } else {
+                let p_u64 = try { std.num.parse_u64(s.manual_port.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+                if p_u64 > 65535u64 { 0u16 } else { p_u64.to_u16() }
+            }
+            s.media_busy = true
+            s.media_notice = "Saving cast target ${name}..."
+            let payload = std.json.encode(TargetSavePayload {
+                name,
+                protocol: s.manual_proto.clone(),
+                host,
+                port: port_u16,
+                location_url: s.manual_location.trim(),
+                model: "",
+                device_id: "",
+                station_id: s.manual_station.trim(),
+                airplay_requires_pin: s.manual_proto == "airplay",
+            })
+            let _ = start_fetch(mut s, mut cmds, .MediaAction, "POST", "/remote/api/media/targets", payload)
+            true
+        }
+        .MediaPairStart(idx) => {
+            let i = idx.to_u64()
+            if i >= s.snapshot.media.cast_targets.len() { return false }
+            let t = s.snapshot.media.cast_targets[i].clone()
+            s.pair_target_id = t.id.clone()
+            s.pair_target_name = t.name.clone()
+            s.pair_pin = ""
+            s.pair_in_flight = true
+            s.pair_status = "Requesting 4-digit PIN on ${t.name} (${t.host})..."
+            s.media_notice = s.pair_status.clone()
+            let payload = std.json.encode(AirPlayPairStartPayload { target_id: t.id })
+            let _ = start_fetch(mut s, mut cmds, .MediaPairStart, "POST", "/remote/api/media/airplay/pair/start", payload)
+            true
+        }
+        .MediaPairPinInput => {
+            s.pair_pin = ev.value.clone()
+            false
+        }
+        .MediaPairFinish => {
+            cmds.prevent_default()
+            let pin = s.pair_pin.trim()
+            if s.pair_target_id.is_empty() || pin.is_empty() {
+                s.pair_status = "Enter the 4-digit PIN shown on the TV."
+                return true
+            }
+            s.pair_in_flight = true
+            s.pair_status = "Verifying PIN and deriving AirPlay credentials..."
+            let payload = std.json.encode(AirPlayPairFinishPayload {
+                target_id: s.pair_target_id.clone(),
+                pin,
+            })
+            let _ = start_fetch(mut s, mut cmds, .MediaPairFinish, "POST", "/remote/api/media/airplay/pair/finish", payload)
+            true
+        }
+        .MediaPairCancel => {
+            s.pair_target_id = ""
+            s.pair_target_name = ""
+            s.pair_pin = ""
+            s.pair_status = ""
+            s.pair_in_flight = false
+            let _ = start_fetch(mut s, mut cmds, .MediaAction, "POST", "/remote/api/media/airplay/pair/cancel", "{}")
+            true
+        }
+        .MediaProtoMove(idx, delta) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.media.protocol_priority.len() { return false }
+            let proto = s.snapshot.media.protocol_priority[i].clone()
+            let dir = if delta < 0i8 { "up" } else { "down" }
+            let next_rank: u64 = if delta < 0i8 && i > 0u64 { i } else { i + 2u64 }
+            s.media_busy = true
+            s.media_notice = "Moved ${media_protocol_label(proto)} to protocol priority ${next_rank} of ${s.snapshot.media.protocol_priority.len()}."
+            let payload = std.json.encode(ProtocolMovePayload { protocol: proto, direction: dir })
+            let _ = start_fetch(mut s, mut cmds, .MediaAction, "POST", "/remote/api/media/protocols/move", payload)
+            true
+        }
+        .MediaPrefQuality(idx) => {
+            s.pref_quality = if idx == 1u8 { "1080p" } else if idx == 2u8 { "720p" } else { "2160p" }
+            true
+        }
+        .MediaPrefCachedOnly => {
+            s.pref_cached_only = ev.value == "1"
+            true
+        }
+        .MediaPrefSave => {
+            cmds.prevent_default()
+            s.media_busy = true
+            s.media_notice = "Saving stream preferences..."
+            let payload = std.json.encode(MediaPrefsPayload {
+                prefer_cached_only: s.pref_cached_only,
+                max_quality: s.pref_quality.clone(),
+            })
+            let _ = start_fetch(mut s, mut cmds, .MediaAction, "POST", "/remote/api/media/prefs", payload)
+            true
+        }    }
 }
 
 priv fn take_req(mut field: u32, id: u32) -> bool {
@@ -668,6 +1040,159 @@ priv fn handle_voice_reply(mut s: State, reply: web.FetchReply, mut cmds: web.Cm
     true
 }
 
+priv fn media_provider_label(provider: str) -> str {
+    match provider {
+        "premiumize" => "Premiumize",
+        "torbox" => "TorBox",
+        "realdebrid" => "Real-Debrid",
+        "alldebrid" => "AllDebrid",
+        "stremio" => "Stremio Addon",
+        _ => provider.clone(),
+    }
+}
+
+priv fn media_protocol_label(proto: str) -> str {
+    if proto == "airplay" { return "AirPlay 2" }
+    if proto == "cast" { return "Google Cast" }
+    if proto == "dlna" { return "DLNA" }
+    proto.clone()
+}
+
+priv fn handle_media_action_reply(mut s: State, reply: web.FetchReply) -> bool {
+    s.media_busy = false
+    let parsed: Option<MediaActionReplyView> = try {
+        .Some(std.json.decode<MediaActionReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else {
+        s.flash_tone = "error"
+        s.flash_msg = "Media request failed (HTTP ${reply.status})."
+        return true
+    }
+    if res.media is .Some(m) {
+        s.snapshot.media = m.clone()
+        s.pref_quality = if m.max_quality.is_empty() { "2160p" } else { m.max_quality.clone() }
+        s.pref_cached_only = m.prefer_cached_only
+        s.snapshot_rev += 1u64
+    }
+    if reply.status != 200u32 || !res.ok {
+        let err = if !res.error.is_empty() {
+            res.error.clone()
+        } else if !res.message.is_empty() {
+            res.message.clone()
+        } else {
+            "Media update failed."
+        }
+        s.flash_tone = "error"
+        s.flash_msg = err.clone()
+        s.media_notice = err
+        return true
+    }
+    let msg = if !res.message.is_empty() { res.message.clone() } else { "Saved." }
+    s.flash_tone = "ok"
+    s.flash_msg = msg.clone()
+    if s.media_notice.is_empty() || s.media_notice.ends_with("...") {
+        s.media_notice = msg
+    }
+    // Clear one-shot secret inputs after a successful save.
+    if !s.src_api_key.is_empty() || !s.src_endpoint.is_empty() {
+        s.src_label = ""
+        s.src_api_key = ""
+        s.src_endpoint = ""
+        s.src_key_visible = false
+    }
+    if !s.manual_host.is_empty() && !s.manual_name.is_empty() {
+        s.manual_name = ""
+        s.manual_host = ""
+        s.manual_port = ""
+        s.manual_location = ""
+    }
+    true
+}
+
+priv fn handle_discover_reply(mut s: State, reply: web.FetchReply) -> bool {
+    s.discover_in_flight = false
+    let parsed: Option<DiscoverReplyView> = try {
+        .Some(std.json.decode<DiscoverReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else {
+        s.discover_status = "Discovery failed (HTTP ${reply.status})."
+        s.media_notice = s.discover_status.clone()
+        return true
+    }
+    if reply.status != 200u32 || !res.ok {
+        s.discover_status = if !res.error.is_empty() { res.error.clone() } else { "LAN discovery failed." }
+        s.media_notice = s.discover_status.clone()
+        return true
+    }
+    s.discovered = res.devices
+    let n = s.discovered.len()
+    s.discover_status = if n == 0u64 {
+        "No DLNA, AirPlay, or Google Cast devices replied on this subnet."
+    } else if n == 1u64 {
+        "Found 1 receiver on the local network."
+    } else {
+        "Found ${n} receivers on the local network."
+    }
+    s.media_notice = s.discover_status.clone()
+    true
+}
+
+priv fn handle_pair_start_reply(mut s: State, reply: web.FetchReply) -> bool {
+    s.pair_in_flight = false
+    let parsed: Option<AirPlayPairStartReplyView> = try {
+        .Some(std.json.decode<AirPlayPairStartReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else {
+        s.pair_status = "AirPlay pairing start failed (HTTP ${reply.status})."
+        return true
+    }
+    if reply.status != 200u32 || !res.ok {
+        s.pair_status = if !res.error.is_empty() { res.error.clone() } else { "Could not start AirPlay PIN pairing." }
+        s.flash_tone = "error"
+        s.flash_msg = s.pair_status.clone()
+        return true
+    }
+    s.pair_status = if !res.message.is_empty() { res.message.clone() } else { "Enter the 4-digit PIN displayed on the TV." }
+    s.media_notice = s.pair_status.clone()
+    true
+}
+
+priv fn handle_pair_finish_reply(mut s: State, reply: web.FetchReply) -> bool {
+    s.pair_in_flight = false
+    let parsed: Option<MediaActionReplyView> = try {
+        .Some(std.json.decode<MediaActionReplyView>(reply.body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(res) = parsed else {
+        s.pair_status = "AirPlay PIN verification failed (HTTP ${reply.status})."
+        return true
+    }
+    if res.media is .Some(m) {
+        s.snapshot.media = m
+        s.snapshot_rev += 1u64
+    }
+    if reply.status != 200u32 || !res.ok {
+        s.pair_status = if !res.error.is_empty() { res.error.clone() } else { "Wrong PIN or pairing failed. Try Pair PIN again." }
+        s.flash_tone = "error"
+        s.flash_msg = s.pair_status.clone()
+        return true
+    }
+    s.pair_target_id = ""
+    s.pair_target_name = ""
+    s.pair_pin = ""
+    s.pair_status = ""
+    s.flash_tone = "ok"
+    s.flash_msg = if !res.message.is_empty() { res.message.clone() } else { "AirPlay receiver paired." }
+    s.media_notice = s.flash_msg.clone()
+    true
+}
 priv fn handle_hook_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg>) -> bool {
     if pe.event == "state" {
         let parsed: Option<SnapshotView> = try {
@@ -676,6 +1201,8 @@ priv fn handle_hook_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg
             std.json.Bad { .. } => .None,
         }
         let .Some(snap) = parsed else { return false }
+        s.pref_quality = if snap.media.max_quality.is_empty() { "2160p" } else { snap.media.max_quality.clone() }
+        s.pref_cached_only = snap.media.prefer_cached_only
         s.snapshot = move snap
         s.snapshot_rev += 1u64
         if s.active_tab == "calendar" { refresh_calendar(mut s, mut cmds) }
@@ -765,6 +1292,10 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
             if take_req(mut s.hist_req, id) { return handle_hist_reply(mut s, reply) }
             if take_req(mut s.tap_req, id) { return handle_tap_reply(mut s, reply, mut cmds) }
             if take_req(mut s.voice_req, id) { return handle_voice_reply(mut s, reply, mut cmds) }
+            if take_req(mut s.media_req, id) { return handle_media_action_reply(mut s, reply) }
+            if take_req(mut s.discover_req, id) { return handle_discover_reply(mut s, reply) }
+            if take_req(mut s.pair_start_req, id) { return handle_pair_start_reply(mut s, reply) }
+            if take_req(mut s.pair_finish_req, id) { return handle_pair_finish_reply(mut s, reply) }
             false
         }
         .FetchErr(id, why) => {
@@ -785,6 +1316,22 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
                 s.caption = "Network error: ${why}"
                 vocat_set_local_status(mut s.vocat, 0u8, "")
                 let _ = redraw_vocat(mut s, mut cmds, true)
+                return true
+            }
+            if take_req(mut s.media_req, id) {
+                s.media_busy = false
+                s.flash_tone = "error"
+                s.flash_msg = "Network error: ${why}"
+                return true
+            }
+            if take_req(mut s.discover_req, id) {
+                s.discover_in_flight = false
+                s.discover_status = "Discovery network error: ${why}"
+                return true
+            }
+            if take_req(mut s.pair_start_req, id) || take_req(mut s.pair_finish_req, id) {
+                s.pair_in_flight = false
+                s.pair_status = "Pairing network error: ${why}"
                 return true
             }
             false

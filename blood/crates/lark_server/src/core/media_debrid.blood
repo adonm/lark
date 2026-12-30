@@ -1,0 +1,389 @@
+/// Live account/manifest health verification for household debrid & stream sources
+/// (Premiumize, TorBox, Real-Debrid, AllDebrid, and Stremio Addons) over `http.Client`.
+namespace lark_core
+
+priv const MEDIA_USER_AGENT: str = "lark/1.0"
+priv const PREMIUMIZE_DEFAULT_API: str = "https://www.premiumize.me/api"
+priv const TORBOX_DEFAULT_API: str = "https://api.torbox.app/v1/api"
+priv const REALDEBRID_DEFAULT_API: str = "https://api.real-debrid.com/rest/1.0"
+priv const ALLDEBRID_DEFAULT_API: str = "https://api.alldebrid.com"
+
+/// Outcome of testing a configured debrid or Stremio addon source.
+@derive(Eq, Show, std.Json)
+pub struct DebridTestOutcome {
+    pub ok: bool = false
+    pub status: str = "error"
+    pub detail: str = ""
+}
+
+priv fn trim_trailing_slashes(raw: str) -> str {
+    let s = raw.trim()
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let v: view str = s[0u64..end]
+    v.to_owned()
+}
+
+priv fn url_encode_query_val(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    let hex = "0123456789ABCDEF"
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        let unreserved = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte(((b >> 4u8) & 0x0fu8).to_u64()))
+            out.push_byte(hex.byte((b & 0x0fu8).to_u64()))
+        }
+    }
+    match (try out.to_str()) {
+        .Ok(t) => t,
+        .Err(_) => "",
+    }
+}
+
+priv fn media_http_get(
+    url: str,
+    bearer_token: Option<str>,
+) -> (u16, Vec<u8>) needs { http.Client } fails { DebridTestOutcome } {
+    let req0 = http.ClientRequest.get(url).with_timeout(http.ClientTimeout {
+        connect_ms: 8_000u64,
+        headers_ms: 12_000u64,
+        total_ms: 15_000u64,
+        idle_ms: 12_000u64,
+    })
+    let req1 = match (try req0.with_header("User-Agent", MEDIA_USER_AGENT)) {
+        .Ok(r) => r,
+        .Err(_) => fail DebridTestOutcome { ok: false, status: "error", detail: "Invalid User-Agent header" },
+    }
+    let req2 = match (try req1.with_header("Accept", "application/json")) {
+        .Ok(r) => r,
+        .Err(_) => fail DebridTestOutcome { ok: false, status: "error", detail: "Invalid Accept header" },
+    }
+    let req = if bearer_token is .Some(tok) {
+        match (try req2.with_header("Authorization", "Bearer ${tok}")) {
+            .Ok(r) => r,
+            .Err(_) => fail DebridTestOutcome { ok: false, status: "error", detail: "API key contains invalid header characters" },
+        }
+    } else {
+        req2
+    }
+    let resp = match (try http.Client.execute(req)) {
+        .Ok(r) => r,
+        .Err(e) => fail DebridTestOutcome {
+            ok: false,
+            status: "error",
+            detail: "Request failed: ${std.text.show(e)}",
+        },
+    }
+    let buf = std.bytes.Bytes.with_capacity(resp.bytes().len())
+    buf.push_bytes(resp.bytes())
+    (resp.status, std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(f) {
+        if f.as_str() is .Some(s) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+priv fn json_bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(f) {
+        return f.as_bool()
+    }
+    .None
+}
+
+priv fn json_i64_field(v: std.json.Value, key: str) -> Option<i64> {
+    if v.get_view(key) is .Some(f) {
+        if f.as_i64() is .Some(n) { return .Some(n) }
+        if f.as_f64() is .Some(x) { return .Some(x.to_i64()) }
+    }
+    .None
+}
+
+priv fn json_f64_field(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(f) {
+        if f.as_f64() is .Some(x) { return .Some(x) }
+        if f.as_i64() is .Some(n) { return .Some(n.to_f64()) }
+    }
+    .None
+}
+
+priv fn parse_json_root(body: [u8], provider_label: str) -> std.json.Value fails { DebridTestOutcome } {
+    match (try std.json.Value.parse_bytes(body)) {
+        .Ok(v) if v.is_object() => v,
+        .Ok(_) => fail DebridTestOutcome {
+            ok: false,
+            status: "error",
+            detail: "${provider_label} returned non-object JSON",
+        },
+        .Err(_) => fail DebridTestOutcome {
+            ok: false,
+            status: "error",
+            detail: "${provider_label} returned invalid JSON",
+        },
+    }
+}
+
+priv fn test_premiumize_source(src: lark_db.DebridSourceRecord) -> DebridTestOutcome needs { http.Client } {
+    let base = if src.endpoint_url.trim().is_empty() {
+        PREMIUMIZE_DEFAULT_API
+    } else {
+        trim_trailing_slashes(src.endpoint_url)
+    }
+    let url = "${base}/account/info?apikey=${url_encode_query_val(src.api_key.trim())}"
+    let (status_code, body) = match (try media_http_get(url, .None)) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    if status_code == 401u16 || status_code == 403u16 {
+        return DebridTestOutcome { ok: false, status: "error", detail: "Invalid Premiumize API key (HTTP ${status_code})" }
+    }
+    if status_code < 200u16 || status_code >= 300u16 {
+        return DebridTestOutcome { ok: false, status: "error", detail: "Premiumize HTTP ${status_code}" }
+    }
+    let root = match (try parse_json_root(body.view_of(), "Premiumize")) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let st = json_str_field(root, "status") ?? ""
+    if st != "success" {
+        let msg = json_str_field(root, "message") ?? "authentication failed"
+        return DebridTestOutcome { ok: false, status: "error", detail: "Premiumize: ${msg}" }
+    }
+    let until = json_i64_field(root, "premium_until") ?? 0i64
+    let limit_used = json_f64_field(root, "limit_used") ?? 0.0
+    let fair_pct = (limit_used * 100.0).to_i64()
+    if until <= 0i64 {
+        return DebridTestOutcome {
+            ok: false,
+            status: "expired",
+            detail: "Premiumize account has no active premium time (${fair_pct}% fair use)",
+        }
+    }
+    DebridTestOutcome {
+        ok: true,
+        status: "ok",
+        detail: "Premium active · ${fair_pct}% fair use",
+    }
+}
+
+priv fn test_torbox_source(src: lark_db.DebridSourceRecord) -> DebridTestOutcome needs { http.Client } {
+    let base = if src.endpoint_url.trim().is_empty() {
+        TORBOX_DEFAULT_API
+    } else {
+        trim_trailing_slashes(src.endpoint_url)
+    }
+    let url = "${base}/user/me?settings=false"
+    let (status_code, body) = match (try media_http_get(url, .Some(src.api_key.trim()))) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    if status_code == 401u16 || status_code == 403u16 {
+        return DebridTestOutcome { ok: false, status: "error", detail: "Invalid TorBox API key (HTTP ${status_code})" }
+    }
+    if status_code < 200u16 || status_code >= 300u16 {
+        return DebridTestOutcome { ok: false, status: "error", detail: "TorBox HTTP ${status_code}" }
+    }
+    let root = match (try parse_json_root(body.view_of(), "TorBox")) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let ok_flag = json_bool_field(root, "success") ?? false
+    if !ok_flag {
+        let detail = json_str_field(root, "detail") ?? "authentication failed"
+        return DebridTestOutcome { ok: false, status: "error", detail: "TorBox: ${detail}" }
+    }
+    let .Some(data) = root.get_view("data") else {
+        return DebridTestOutcome { ok: true, status: "ok", detail: "TorBox connected" }
+    }
+    let plan_num = json_i64_field(data, "plan") ?? 0i64
+    let plan_name = if plan_num == 1i64 {
+        "Essential"
+    } else if plan_num == 2i64 {
+        "Pro"
+    } else if plan_num == 3i64 {
+        "Standard"
+    } else {
+        "Free"
+    }
+    let email = json_str_field(data, "email") ?? ""
+    if plan_num == 0i64 {
+        return DebridTestOutcome {
+            ok: false,
+            status: "expired",
+            detail: "TorBox Free plan${if email.is_empty() { "" } else { " (${email})" }} — paid plan needed for caching",
+        }
+    }
+    DebridTestOutcome {
+        ok: true,
+        status: "ok",
+        detail: "TorBox ${plan_name}${if email.is_empty() { "" } else { " · ${email}" }}",
+    }
+}
+
+priv fn test_realdebrid_source(src: lark_db.DebridSourceRecord) -> DebridTestOutcome needs { http.Client } {
+    let base = if src.endpoint_url.trim().is_empty() {
+        REALDEBRID_DEFAULT_API
+    } else {
+        trim_trailing_slashes(src.endpoint_url)
+    }
+    let url = "${base}/user"
+    let (status_code, body) = match (try media_http_get(url, .Some(src.api_key.trim()))) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    if status_code == 401u16 || status_code == 403u16 {
+        return DebridTestOutcome { ok: false, status: "error", detail: "Invalid Real-Debrid API token (HTTP ${status_code})" }
+    }
+    if status_code < 200u16 || status_code >= 300u16 {
+        return DebridTestOutcome { ok: false, status: "error", detail: "Real-Debrid HTTP ${status_code}" }
+    }
+    let root = match (try parse_json_root(body.view_of(), "Real-Debrid")) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let username = json_str_field(root, "username") ?? ""
+    let kind = std.text.ascii_lower_str(json_str_field(root, "type") ?? "")
+    let prem_secs = json_i64_field(root, "premium") ?? 0i64
+    if kind != "premium" && prem_secs <= 0i64 {
+        return DebridTestOutcome {
+            ok: false,
+            status: "expired",
+            detail: "Real-Debrid ${if username.is_empty() { "account" } else { username }} is free/expired",
+        }
+    }
+    let days = prem_secs / 86_400i64
+    DebridTestOutcome {
+        ok: true,
+        status: "ok",
+        detail: "Real-Debrid Premium${if username.is_empty() { "" } else { " · ${username}" }}${if days > 0i64 { " (${days}d left)" } else { "" }}",
+    }
+}
+
+priv fn test_alldebrid_source(src: lark_db.DebridSourceRecord) -> DebridTestOutcome needs { http.Client } {
+    let base = if src.endpoint_url.trim().is_empty() {
+        ALLDEBRID_DEFAULT_API
+    } else {
+        trim_trailing_slashes(src.endpoint_url)
+    }
+    let url = "${base}/v4/user?agent=lark"
+    let (status_code, body) = match (try media_http_get(url, .Some(src.api_key.trim()))) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    if status_code == 401u16 || status_code == 403u16 {
+        return DebridTestOutcome { ok: false, status: "error", detail: "Invalid AllDebrid API key (HTTP ${status_code})" }
+    }
+    if status_code < 200u16 || status_code >= 300u16 {
+        return DebridTestOutcome { ok: false, status: "error", detail: "AllDebrid HTTP ${status_code}" }
+    }
+    let root = match (try parse_json_root(body.view_of(), "AllDebrid")) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let st = json_str_field(root, "status") ?? ""
+    if st != "success" {
+        let msg = if root.get_view("error") is .Some(err_obj) {
+            json_str_field(err_obj, "message") ?? "authentication failed"
+        } else {
+            "authentication failed"
+        }
+        return DebridTestOutcome { ok: false, status: "error", detail: "AllDebrid: ${msg}" }
+    }
+    let .Some(data_obj) = root.get_view("data") else {
+        return DebridTestOutcome { ok: true, status: "ok", detail: "AllDebrid connected" }
+    }
+    let .Some(user) = data_obj.get_view("user") else {
+        return DebridTestOutcome { ok: true, status: "ok", detail: "AllDebrid connected" }
+    }
+    let username = json_str_field(user, "username") ?? ""
+    let is_prem = json_bool_field(user, "isPremium") ?? false
+    if !is_prem {
+        return DebridTestOutcome {
+            ok: false,
+            status: "expired",
+            detail: "AllDebrid ${if username.is_empty() { "account" } else { username }} is not premium",
+        }
+    }
+    DebridTestOutcome {
+        ok: true,
+        status: "ok",
+        detail: "AllDebrid Premium${if username.is_empty() { "" } else { " · ${username}" }}",
+    }
+}
+
+priv fn test_stremio_source(src: lark_db.DebridSourceRecord) -> DebridTestOutcome needs { http.Client } {
+    let raw = trim_trailing_slashes(src.endpoint_url)
+    if raw.is_empty() || (!raw.starts_with("http://") && !raw.starts_with("https://")) {
+        return DebridTestOutcome { ok: false, status: "error", detail: "Stremio addon URL must start with http:// or https://" }
+    }
+    let url = if raw.ends_with("/manifest.json") { raw } else { "${raw}/manifest.json" }
+    let bearer: Option<str> = if src.api_key.trim().is_empty() { .None } else { .Some(src.api_key.trim()) }
+    let (status_code, body) = match (try media_http_get(url, bearer)) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    if status_code < 200u16 || status_code >= 300u16 {
+        return DebridTestOutcome { ok: false, status: "error", detail: "Addon manifest HTTP ${status_code}" }
+    }
+    let root = match (try parse_json_root(body.view_of(), "Stremio addon")) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let name = json_str_field(root, "name") ?? ""
+    let version = json_str_field(root, "version") ?? ""
+    if name.is_empty() {
+        return DebridTestOutcome { ok: false, status: "error", detail: "Invalid Stremio manifest (missing name)" }
+    }
+    let has_stream = false
+    if root.get_view("resources") is .Some(res_arr) && res_arr.is_array() {
+        for i in 0u64..res_arr.len() {
+            if res_arr.at_view(i) is .Some(item) {
+                if item.as_str() is .Some(s) && s == "stream" {
+                    has_stream = true
+                } else if item.is_object() && (json_str_field(item, "name") ?? "") == "stream" {
+                    has_stream = true
+                }
+            }
+        }
+    }
+    if !has_stream {
+        return DebridTestOutcome {
+            ok: false,
+            status: "error",
+            detail: "${name}${if version.is_empty() { "" } else { " v${version}" }} does not expose stream resources",
+        }
+    }
+    DebridTestOutcome {
+        ok: true,
+        status: "ok",
+        detail: "${name}${if version.is_empty() { "" } else { " v${version}" }} · streams ready",
+    }
+}
+
+/// Verifies connectivity, credentials, and subscription/manifest status for `src`.
+pub fn test_debrid_source(src: lark_db.DebridSourceRecord) -> DebridTestOutcome needs { http.Client } {
+    if src.provider == "premiumize" { return test_premiumize_source(src) }
+    if src.provider == "torbox" { return test_torbox_source(src) }
+    if src.provider == "realdebrid" { return test_realdebrid_source(src) }
+    if src.provider == "alldebrid" { return test_alldebrid_source(src) }
+    if src.provider == "stremio" { return test_stremio_source(src) }
+    DebridTestOutcome {
+        ok: false,
+        status: "error",
+        detail: "Unsupported provider '${src.provider}'",
+    }
+}

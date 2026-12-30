@@ -1,0 +1,1246 @@
+/// Pure-Blood AirPlay 2 HAP PIN pairing (`X-Apple-HKP: 3`, 3072-bit SRP-6a +
+/// ChaCha20-Poly1305 + Ed25519 M1–M6) with zero FFI and zero external packages.
+namespace lark_core
+
+/// Error returned while starting or finishing AirPlay 2 HAP PIN pairing.
+@derive(Eq, Show)
+pub struct AirPlayPairError {
+    pub msg: str,
+}
+
+priv const AP_TAG_METHOD: u8 = 0x00u8
+priv const AP_TAG_IDENTIFIER: u8 = 0x01u8
+priv const AP_TAG_SALT: u8 = 0x02u8
+priv const AP_TAG_PUBLIC_KEY: u8 = 0x03u8
+priv const AP_TAG_PROOF: u8 = 0x04u8
+priv const AP_TAG_ENCRYPTED_DATA: u8 = 0x05u8
+priv const AP_TAG_STATE: u8 = 0x06u8
+priv const AP_TAG_ERROR: u8 = 0x07u8
+priv const AP_TAG_SIGNATURE: u8 = 0x0Au8
+priv const AP_HAP_TAG_LEN: u64 = 16u64
+
+priv struct ApTlvItem {
+    tag: u8,
+    value: Vec<u8>,
+}
+
+priv fn ap_tlv_u8(tag: u8, b: u8) -> ApTlvItem {
+    ApTlvItem { tag, value: [b] }
+}
+
+priv fn ap_tlv_encode(items: Vec<ApTlvItem>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for item in items {
+        let len = item.value.len()
+        if len == 0u64 {
+            out.push_byte(item.tag)
+            out.push_byte(0u8)
+            continue
+        }
+        let off: u64 = 0u64
+        while off < len {
+            let rem = len - off
+            let chunk = if rem > 255u64 { 255u64 } else { rem }
+            out.push_byte(item.tag)
+            out.push_byte(chunk.to_u8())
+            out.push_bytes(item.value[off..(off + chunk)])
+            off += chunk
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ap_tlv_decode(bytes: [u8]) -> Vec<ApTlvItem> fails { AirPlayPairError } {
+    let items: Vec<ApTlvItem> = []
+    let off: u64 = 0u64
+    let n = bytes.len()
+    let has_prev = false
+    let prev_tag: u8 = 0u8
+    while off < n {
+        if off + 2u64 > n {
+            fail AirPlayPairError { msg: "HAP TLV8 truncated header" }
+        }
+        let tag = bytes[off]
+        let len = bytes[off + 1u64].to_u64()
+        off += 2u64
+        if off + len > n {
+            fail AirPlayPairError { msg: "HAP TLV8 value overflow" }
+        }
+        if has_prev && tag == prev_tag {
+            let last = items.len() - 1u64
+            for i in 0u64..len { items[last].value.push(bytes[off + i]) }
+        } else {
+            let val: Vec<u8> = Vec.with_capacity(len)
+            for i in 0u64..len { val.push(bytes[off + i]) }
+            items.push(ApTlvItem { tag, value: val })
+            has_prev = true
+            prev_tag = tag
+        }
+        off += len
+    }
+    items
+}
+
+priv fn ap_tlv_get(items: Vec<ApTlvItem>, tag: u8) -> Option<Vec<u8>> {
+    for item in items {
+        if item.tag == tag { return .Some(item.value.clone()) }
+    }
+    .None
+}
+
+priv fn ap_tlv_check_error(items: Vec<ApTlvItem>, step: str) fails { AirPlayPairError } {
+    for item in items {
+        if item.tag == AP_TAG_ERROR && !item.value.is_empty() {
+            let code = item.value[0u64]
+            let reason = match code {
+                2u8 => "wrong PIN / authentication failed",
+                3u8 => "backoff required (try again shortly)",
+                4u8 => "max paired peers reached",
+                5u8 => "max pairing tries exceeded",
+                6u8 => "pairing unavailable on receiver",
+                7u8 => "receiver busy with another pairing",
+                _ => "HAP error code ${code}",
+            }
+            fail AirPlayPairError { msg: "AirPlay ${step}: ${reason}" }
+        }
+    }
+}
+/// HAP SRP-6a username fixed by the HomeKit Accessory Protocol specification.
+priv const SRP_USERNAME: str = "Pair-Setup"
+/// Byte width of the RFC 5054 3072-bit safe prime `N`.
+priv const SRP_PRIME_BYTES: u64 = 384
+
+/// RFC 5054 Appendix A 3072-bit safe prime `N` as 48 little-endian 64-bit limbs.
+priv const SRP_PRIME_N_LIMBS: [u64; 48] = [
+    0xFFFFFFFFFFFFFFFFu64, 0x4B82D120A93AD2CAu64, 0x43DB5BFCE0FD108Eu64, 0x08E24FA074E5AB31u64,
+    0x770988C0BAD946E2u64, 0xBBE117577A615D6Cu64, 0x521F2B18177B200Cu64, 0xD87602733EC86A64u64,
+    0xF12FFA06D98A0864u64, 0xCEE3D2261AD2EE6Bu64, 0x1E8C94E04A25619Du64, 0xABF5AE8CDB0933D7u64,
+    0xB3970F85A6E1E4C7u64, 0x8AEA71575D060C7Du64, 0xECFB850458DBEF0Au64, 0xA85521ABDF1CBA64u64,
+    0xAD33170D04507A33u64, 0x15728E5A8AAAC42Du64, 0x15D2261898FA0510u64, 0x3995497CEA956AE5u64,
+    0xDE2BCBF695581718u64, 0xB5C55DF06F4C52C9u64, 0x9B2783A2EC07A28Fu64, 0xE39E772C180E8603u64,
+    0x32905E462E36CE3Bu64, 0xF1746C08CA18217Cu64, 0x670C354E4ABC9804u64, 0x9ED529077096966Du64,
+    0x1C62F356208552BBu64, 0x83655D23DCA3AD96u64, 0x69163FA8FD24CF5Fu64, 0x98DA48361C55D39Au64,
+    0xC2007CB8A163BF05u64, 0x49286651ECE45B3Du64, 0xAE9F24117C4B1FE6u64, 0xEE386BFB5A899FA5u64,
+    0x0BFF5CB6F406B7EDu64, 0xF44C42E9A637ED6Bu64, 0xE485B576625E7EC6u64, 0x4FE1356D6D51C245u64,
+    0x302B0A6DF25F1437u64, 0xEF9519B3CD3A431Bu64, 0x514A08798E3404DDu64, 0x020BBEA63B139B22u64,
+    0x29024E088A67CC74u64, 0xC4C6628B80DC1CD1u64, 0xC90FDAA22168C234u64, 0xFFFFFFFFFFFFFFFFu64,
+]
+
+/// Variable-length unsigned integer stored as little-endian 64-bit limbs
+/// (`limbs[0]` is least significant, with no trailing zero limbs).
+@derive(Eq, Show)
+priv struct ApBigUint {
+    limbs: Vec<u64>
+}
+
+/// Removes trailing zero limbs so every value has a canonical representation.
+priv fn trim_limbs(mut limbs: Vec<u64>) {
+    while !limbs.is_empty() && limbs[limbs.len() - 1] == 0 {
+        let _ = limbs.pop() catch { std.NotFound {} => 0 }
+    }
+}
+
+/// Returns `0`.
+priv fn ApBigUint.zero() -> ApBigUint {
+    ApBigUint { limbs: [] }
+}
+
+/// Returns `1`.
+priv fn ApBigUint.one() -> ApBigUint {
+    ApBigUint { limbs: [1u64] }
+}
+
+/// Constructs a [[ApBigUint]] from a `u64`.
+priv fn ApBigUint.from_u64(v: u64) -> ApBigUint {
+    if v == 0 {
+        ApBigUint { limbs: [] }
+    } else {
+        ApBigUint { limbs: [v] }
+    }
+}
+
+/// Whether `a == 0`.
+priv fn ApBigUint.is_zero(a: ApBigUint) -> bool {
+    a.limbs.is_empty()
+}
+
+/// Whether `a` is odd.
+priv fn ApBigUint.is_odd(a: ApBigUint) -> bool {
+    !a.limbs.is_empty() && (a.limbs[0] & 1u64) == 1u64
+}
+
+/// Number of significant bits (`0` for zero).
+priv fn ApBigUint.bit_len(a: ApBigUint) -> u64 {
+    if a.limbs.is_empty() { return 0 }
+    let top_idx = a.limbs.len() - 1
+    let top = a.limbs[top_idx]
+    top_idx * 64 + (64 - std.u64.leading_zeros(top))
+}
+
+/// Returns the bit at 0-based `index` (`false` beyond `bit_len`).
+priv fn ApBigUint.bit(a: ApBigUint, index: u64) -> bool {
+    let limb_idx = index / 64
+    if limb_idx >= a.limbs.len() { return false }
+    std.u64.bit(a.limbs[limb_idx], index % 64)
+}
+
+/// Compares two [[ApBigUint]] values.
+priv fn ApBigUint.cmp(a: ApBigUint, b: ApBigUint) -> Ordering {
+    if a.limbs.len() < b.limbs.len() { return .Less }
+    if a.limbs.len() > b.limbs.len() { return .Greater }
+    let i = a.limbs.len()
+    while i > 0 {
+        i -= 1
+        if a.limbs[i] < b.limbs[i] { return .Less }
+        if a.limbs[i] > b.limbs[i] { return .Greater }
+    }
+    .Equal
+}
+
+/// Decodes an unsigned big-endian byte slice into a [[ApBigUint]].
+priv fn ApBigUint.from_be_bytes(bytes: [u8]) -> ApBigUint {
+    let start: u64 = 0
+    while start < bytes.len() && bytes[start] == 0u8 {
+        start += 1
+    }
+    let sig_len = bytes.len() - start
+    if sig_len == 0 { return ApBigUint.zero() }
+    let limb_count = (sig_len + 7) / 8
+    let limbs: Vec<u64> = Vec.filled(limb_count, 0u64)
+    let pos = bytes.len()
+    let limb_i: u64 = 0
+    while pos > start {
+        let take = if pos - start >= 8 { 8 } else { pos - start }
+        let val: u64 = 0
+        let base = pos - take
+        for j in 0..take {
+            val = (val << 8) | bytes[base + j].to_u64()
+        }
+        limbs[limb_i] = val
+        limb_i += 1
+        pos -= take
+    }
+    trim_limbs(mut limbs)
+    ApBigUint { limbs }
+}
+
+/// Encodes `a` as minimal big-endian bytes (no leading zeros; `0` encodes as `[0]`).
+priv fn ApBigUint.to_be_bytes_unpadded(a: ApBigUint) -> Vec<u8> {
+    let bits = a.bit_len()
+    if bits == 0 { return [0u8] }
+    let byte_len = (bits + 7) / 8
+    let out: Vec<u8> = Vec.filled(byte_len, 0u8)
+    for i in 0..byte_len {
+        let limb_idx = i / 8
+        let shift = (i % 8) * 8
+        let b = ((a.limbs[limb_idx] >> shift) & 0xFFu64).to_u8()
+        out[byte_len - 1 - i] = b
+    }
+    out
+}
+
+/// Encodes `a` as big-endian bytes left-padded with `0x00` to exactly `width` bytes.
+priv fn ApBigUint.to_be_bytes_padded(a: ApBigUint, width: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(width, 0u8)
+    for i in 0..width {
+        let limb_idx = i / 8
+        if limb_idx >= a.limbs.len() { break }
+        let shift = (i % 8) * 8
+        out[width - 1 - i] = ((a.limbs[limb_idx] >> shift) & 0xFFu64).to_u8()
+    }
+    out
+}
+
+/// Exact unsigned addition `a + b`.
+priv fn ApBigUint.add(a: ApBigUint, b: ApBigUint) -> ApBigUint {
+    let na = a.limbs.len()
+    let nb = b.limbs.len()
+    let n = if na > nb { na } else { nb }
+    let out: Vec<u64> = Vec.with_capacity(n + 1)
+    let carry: u64 = 0
+    for i in 0..n {
+        let av = if i < na { a.limbs[i] } else { 0u64 }
+        let bv = if i < nb { b.limbs[i] } else { 0u64 }
+        let (sum, c) = std.u64.add_carry(av, bv, carry)
+        out.push(sum)
+        carry = c
+    }
+    if carry != 0 {
+        out.push(carry)
+    }
+    trim_limbs(mut out)
+    ApBigUint { limbs: out }
+}
+
+/// Saturating unsigned subtraction `max(a - b, 0)`.
+priv fn ApBigUint.sub(a: ApBigUint, b: ApBigUint) -> ApBigUint {
+    if ApBigUint.cmp(a, b) != .Greater {
+        return ApBigUint.zero()
+    }
+    let na = a.limbs.len()
+    let nb = b.limbs.len()
+    let out: Vec<u64> = Vec.with_capacity(na)
+    let borrow: u64 = 0
+    for i in 0..na {
+        let av = a.limbs[i]
+        let bv = if i < nb { b.limbs[i] } else { 0u64 }
+        let (diff, br) = std.u64.sub_borrow(av, bv, borrow)
+        out.push(diff)
+        borrow = br
+    }
+    trim_limbs(mut out)
+    ApBigUint { limbs: out }
+}
+
+/// Exact unsigned multiplication `a * b`.
+priv fn ApBigUint.mul(a: ApBigUint, b: ApBigUint) -> ApBigUint {
+    if a.is_zero() || b.is_zero() { return ApBigUint.zero() }
+    let na = a.limbs.len()
+    let nb = b.limbs.len()
+    let out: Vec<u64> = Vec.filled(na + nb, 0u64)
+    for i in 0..na {
+        let av = a.limbs[i]
+        let carry: u64 = 0
+        for j in 0..nb {
+            let prod = std.u64.mul_wide(av, b.limbs[j])
+            let (s1, c1) = std.u64.add_carry(prod.lo, out[i + j], 0u64)
+            let (s2, c2) = std.u64.add_carry(s1, carry, 0u64)
+            out[i + j] = s2
+            carry = prod.hi.wrapping_add(c1).wrapping_add(c2)
+        }
+        out[i + nb] = carry
+    }
+    trim_limbs(mut out)
+    ApBigUint { limbs: out }
+}
+
+/// Left-shifts `a` by `bits` bit positions.
+priv fn biguint_shl(a: ApBigUint, bits: u64) -> ApBigUint {
+    if a.is_zero() || bits == 0 { return a.clone() }
+    let word_shift = bits / 64
+    let bit_shift = bits % 64
+    let na = a.limbs.len()
+    let out: Vec<u64> = Vec.filled(na + word_shift + 1, 0u64)
+    if bit_shift == 0 {
+        for i in 0..na {
+            out[i + word_shift] = a.limbs[i]
+        }
+    } else {
+        let inv = 64 - bit_shift
+        let carry: u64 = 0
+        for i in 0..na {
+            let v = a.limbs[i]
+            out[i + word_shift] = (v << bit_shift) | carry
+            carry = v >> inv
+        }
+        out[na + word_shift] = carry
+    }
+    trim_limbs(mut out)
+    ApBigUint { limbs: out }
+}
+
+/// Compares two normalized limb slices (`a` vs `b`).
+priv fn cmp_limbs(a: Vec<u64>, b: Vec<u64>) -> Ordering {
+    let al = a.len()
+    while al > 0 && a[al - 1] == 0 { al -= 1 }
+    let bl = b.len()
+    while bl > 0 && b[bl - 1] == 0 { bl -= 1 }
+    if al < bl { return .Less }
+    if al > bl { return .Greater }
+    let i = al
+    while i > 0 {
+        i -= 1
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    .Equal
+}
+
+/// In-place `a -= b` assuming `a >= b`.
+priv fn sub_limbs_in_place(mut a: Vec<u64>, b: Vec<u64>) {
+    let borrow: u64 = 0
+    let nb = b.len()
+    let na = a.len()
+    for i in 0..na {
+        let bv = if i < nb { b[i] } else { 0u64 }
+        let (diff, br) = std.u64.sub_borrow(a[i], bv, borrow)
+        a[i] = diff
+        borrow = br
+    }
+    trim_limbs(mut a)
+}
+
+/// In-place 1-bit right shift `a >>= 1`.
+priv fn shr1_limbs_in_place(mut a: Vec<u64>) {
+    let carry: u64 = 0
+    let i = a.len()
+    while i > 0 {
+        i -= 1
+        let next_carry = a[i] & 1u64
+        a[i] = (a[i] >> 1) | (carry << 63)
+        carry = next_carry
+    }
+    trim_limbs(mut a)
+}
+
+/// Unsigned remainder `a mod m`.
+priv fn ApBigUint.rem(a: ApBigUint, m: ApBigUint) -> ApBigUint fails { AirPlayPairError } {
+    if m.is_zero() {
+        fail AirPlayPairError { msg: "ApBigUint division by zero" }
+    }
+    if ApBigUint.cmp(a, m) == .Less {
+        return a.clone()
+    }
+    let shift = a.bit_len() - m.bit_len()
+    let r = a.limbs.clone()
+    let d = biguint_shl(m, shift).limbs
+    let step = shift + 1
+    while step > 0 {
+        step -= 1
+        if cmp_limbs(r, d) != .Less {
+            sub_limbs_in_place(mut r, d)
+        }
+        if step > 0 {
+            shr1_limbs_in_place(mut d)
+        }
+    }
+    trim_limbs(mut r)
+    ApBigUint { limbs: r }
+}
+
+/// Modular subtraction `(a - b) mod m` (always in `0..m`).
+priv fn ApBigUint.mod_sub(a: ApBigUint, b: ApBigUint, m: ApBigUint) -> ApBigUint fails { AirPlayPairError } {
+    let ar = ApBigUint.rem(a, m)?
+    let br = ApBigUint.rem(b, m)?
+    if ApBigUint.cmp(ar, br) != .Less {
+        ApBigUint.sub(ar, br)
+    } else {
+        ApBigUint.sub(ApBigUint.add(ar, m), br)
+    }
+}
+
+/// Modular multiplication `(a * b) mod m`.
+priv fn ApBigUint.mod_mul(a: ApBigUint, b: ApBigUint, m: ApBigUint) -> ApBigUint fails { AirPlayPairError } {
+    ApBigUint.rem(ApBigUint.mul(a, b), m)?
+}
+
+/// Computes `m_prime = -m0^{-1} mod 2^64` for odd `m0` via Newton iteration.
+priv fn mont_neg_inv(m0: u64) -> u64 {
+    let inv: u64 = 1u64
+    for _ in 0..6 {
+        inv = inv.wrapping_mul(2u64.wrapping_sub(m0.wrapping_mul(inv)))
+    }
+    inv.wrapping_neg()
+}
+
+/// Pads `limbs` with trailing zeros to length `n`.
+priv fn pad_limbs_to(limbs: Vec<u64>, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(n, 0u64)
+    let lim = if limbs.len() < n { limbs.len() } else { n }
+    for i in 0..lim {
+        out[i] = limbs[i]
+    }
+    out
+}
+
+/// CIOS Montgomery multiplication: writes `a * b * R^{-1} mod m` into `out`
+/// (`a`, `b`, `m`, `out` all length `n`; `t` scratch buffer length `n + 2`).
+priv fn mont_mul_cios(
+    a: Vec<u64>,
+    b: Vec<u64>,
+    m: Vec<u64>,
+    m_prime: u64,
+    n: u64,
+    mut t: Vec<u64>,
+    mut out: Vec<u64>,
+) {
+    for k in 0..n + 2 {
+        t[k] = 0u64
+    }
+    for i in 0..n {
+        let ai = a[i]
+        let carry: u64 = 0u64
+        for j in 0..n {
+            let prod = std.u64.mul_wide(ai, b[j])
+            let (s1, c1) = std.u64.add_carry(prod.lo, t[j], 0u64)
+            let (s2, c2) = std.u64.add_carry(s1, carry, 0u64)
+            t[j] = s2
+            carry = prod.hi.wrapping_add(c1).wrapping_add(c2)
+        }
+        let (sn, cn) = std.u64.add_carry(t[n], carry, 0u64)
+        t[n] = sn
+        t[n + 1] = cn
+
+        let u = t[0].wrapping_mul(m_prime)
+        let p0 = std.u64.mul_wide(u, m[0])
+        let (_, c0) = std.u64.add_carry(p0.lo, t[0], 0u64)
+        let rcarry = p0.hi.wrapping_add(c0)
+        for j in 1..n {
+            let pj = std.u64.mul_wide(u, m[j])
+            let (s1, c1) = std.u64.add_carry(pj.lo, t[j], 0u64)
+            let (s2, c2) = std.u64.add_carry(s1, rcarry, 0u64)
+            t[j - 1] = s2
+            rcarry = pj.hi.wrapping_add(c1).wrapping_add(c2)
+        }
+        let (sn2, cn2) = std.u64.add_carry(t[n], rcarry, 0u64)
+        t[n - 1] = sn2
+        t[n] = t[n + 1].wrapping_add(cn2)
+        t[n + 1] = 0u64
+    }
+
+    let need_sub = t[n] != 0u64
+    if !need_sub {
+        let i = n
+        while i > 0 {
+            i -= 1
+            if t[i] > m[i] {
+                need_sub = true
+                break
+            } else if t[i] < m[i] {
+                break
+            }
+            if i == 0 {
+                need_sub = true
+            }
+        }
+    }
+
+    if need_sub {
+        let borrow: u64 = 0u64
+        for i in 0..n {
+            let (diff, br) = std.u64.sub_borrow(t[i], m[i], borrow)
+            out[i] = diff
+            borrow = br
+        }
+    } else {
+        for i in 0..n {
+            out[i] = t[i]
+        }
+    }
+}
+
+/// Computes `R^2 mod m` where `R = 2^(64 * n)` by doubling mod `m`.
+priv fn mont_r2(m: Vec<u64>, n: u64) -> Vec<u64> {
+    let r: Vec<u64> = Vec.filled(n, 0u64)
+    r[0] = 1u64
+    let doublings = 128 * n
+    for _ in 0..doublings {
+        let carry: u64 = 0u64
+        for i in 0..n {
+            let next_carry = r[i] >> 63
+            r[i] = (r[i] << 1) | carry
+            carry = next_carry
+        }
+        let ge = carry != 0u64
+        if !ge {
+            let i = n
+            while i > 0 {
+                i -= 1
+                if r[i] > m[i] {
+                    ge = true
+                    break
+                } else if r[i] < m[i] {
+                    break
+                }
+                if i == 0 {
+                    ge = true
+                }
+            }
+        }
+        if ge {
+            let borrow: u64 = 0u64
+            for i in 0..n {
+                let (diff, br) = std.u64.sub_borrow(r[i], m[i], borrow)
+                r[i] = diff
+                borrow = br
+            }
+        }
+    }
+    r
+}
+
+/// Modular exponentiation `base^exp mod m`.
+/// Uses CIOS Montgomery multiplication for odd moduli (including the 3072-bit
+/// SRP-6a prime `N`) and binary square-and-multiply fallback for even moduli.
+priv fn ApBigUint.mod_pow(base: ApBigUint, exp: ApBigUint, m: ApBigUint) -> ApBigUint fails { AirPlayPairError } {
+    if m.is_zero() {
+        fail AirPlayPairError { msg: "ApBigUint mod_pow with zero modulus" }
+    }
+    if m == ApBigUint.one() {
+        return ApBigUint.zero()
+    }
+    if exp.is_zero() {
+        return ApBigUint.one()
+    }
+    if m.is_odd() {
+        let n = m.limbs.len()
+        let m_limbs = m.limbs.clone()
+        let m_prime = mont_neg_inv(m_limbs[0])
+        let r2 = mont_r2(m_limbs, n)
+        let base_red = pad_limbs_to(ApBigUint.rem(base, m)?.limbs, n)
+        let one_limbs = pad_limbs_to([1u64], n)
+        let scratch: Vec<u64> = Vec.filled(n + 2, 0u64)
+        let base_m: Vec<u64> = Vec.filled(n, 0u64)
+        let acc_m: Vec<u64> = Vec.filled(n, 0u64)
+        let tmp: Vec<u64> = Vec.filled(n, 0u64)
+
+        mont_mul_cios(base_red, r2, m_limbs, m_prime, n, mut scratch, mut base_m)
+        mont_mul_cios(one_limbs, r2, m_limbs, m_prime, n, mut scratch, mut acc_m)
+
+        let bits = exp.bit_len()
+        for bit_idx in 0..bits {
+            if exp.bit(bit_idx) {
+                mont_mul_cios(acc_m, base_m, m_limbs, m_prime, n, mut scratch, mut tmp)
+                for k in 0..n { acc_m[k] = tmp[k] }
+            }
+            if bit_idx + 1 < bits {
+                mont_mul_cios(base_m, base_m, m_limbs, m_prime, n, mut scratch, mut tmp)
+                for k in 0..n { base_m[k] = tmp[k] }
+            }
+        }
+
+        mont_mul_cios(acc_m, one_limbs, m_limbs, m_prime, n, mut scratch, mut tmp)
+        trim_limbs(mut tmp)
+        return ApBigUint { limbs: tmp }
+    }
+
+    let acc = ApBigUint.one()
+    let b = ApBigUint.rem(base, m)?
+    let bits = exp.bit_len()
+    for bit_idx in 0..bits {
+        if exp.bit(bit_idx) {
+            acc = ApBigUint.mod_mul(acc, b, m)?
+        }
+        if bit_idx + 1 < bits {
+            b = ApBigUint.mod_mul(b, b, m)?
+        }
+    }
+    acc
+}
+
+/// Returns the RFC 5054 3072-bit safe prime `N` used by HAP SRP-6a.
+priv fn srp_prime_n() -> ApBigUint {
+    let limbs: Vec<u64> = Vec.with_capacity(48)
+    for i in 0..48 {
+        limbs.push(SRP_PRIME_N_LIMBS[i])
+    }
+    ApBigUint { limbs }
+}
+
+/// Returns the HAP SRP-6a generator `g = 5`.
+priv fn srp_generator_g() -> ApBigUint {
+    ApBigUint.from_u64(5u64)
+}
+
+/// Strips leading zeros from a 64-byte hash (matching srptools integer conversion).
+priv fn unpad_hash(digest: [u8; 64]) -> Vec<u8> {
+    let start: u64 = 0
+    while start < 64 && digest[start] == 0u8 {
+        start += 1
+    }
+    if start == 64 { return [0u8] }
+    let out: Vec<u8> = Vec.with_capacity(64 - start)
+    for i in start..64 {
+        out.push(digest[i])
+    }
+    out
+}
+
+/// Constant-time equality comparison for two byte slices.
+priv fn ct_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0u8
+}
+
+/// Computes HAP SRP-6a `k = SHA512(pad384(N) || pad384(g))`.
+priv fn srp_multiplier_k(n: ApBigUint, g: ApBigUint) -> ApBigUint {
+    let h = std.crypto.Sha512.new()
+    h.update(n.to_be_bytes_padded(SRP_PRIME_BYTES))
+    h.update(g.to_be_bytes_padded(SRP_PRIME_BYTES))
+    let digest = h.finish()
+    ApBigUint.from_be_bytes(digest)
+}
+
+/// Computes HAP SRP-6a `x = SHA512(salt || SHA512("Pair-Setup:" || pin))`.
+priv fn srp_private_x(salt: [u8], pin: str) -> ApBigUint {
+    let h1 = std.crypto.Sha512.new()
+    h1.update(std.bytes.of_str(SRP_USERNAME))
+    h1.update(std.bytes.of_str(":"))
+    h1.update(std.bytes.of_str(pin))
+    let inner = h1.finish()
+
+    let h2 = std.crypto.Sha512.new()
+    h2.update(salt)
+    h2.update(inner)
+    ApBigUint.from_be_bytes(h2.finish())
+}
+
+/// Computes HAP SRP-6a `u = SHA512(pad384(A) || pad384(B))`.
+priv fn srp_scrambler_u(pub_a: ApBigUint, pub_b: ApBigUint) -> ApBigUint {
+    let h = std.crypto.Sha512.new()
+    h.update(pub_a.to_be_bytes_padded(SRP_PRIME_BYTES))
+    h.update(pub_b.to_be_bytes_padded(SRP_PRIME_BYTES))
+    ApBigUint.from_be_bytes(h.finish())
+}
+
+/// Computes HAP SRP-6a client proof `M1` matching Apple CoreUtils / srptools:
+/// `SHA512(unpad(H(N) XOR H(g)) || unpad(H("Pair-Setup")) || salt || unpad(A) || unpad(B) || K)`.
+priv fn srp_compute_m1(
+    n: ApBigUint,
+    g: ApBigUint,
+    salt: [u8],
+    pub_a: ApBigUint,
+    pub_b: ApBigUint,
+    shared_key: [u8; 64],
+) -> [u8; 64] {
+    let hn = std.crypto.sha512(n.to_be_bytes_unpadded())
+    let hg = std.crypto.sha512(g.to_be_bytes_unpadded())
+    let xor_buf: [u8; 64] = [0u8; 64]
+    for i in 0..64 {
+        xor_buf[i] = hn[i] ^ hg[i]
+    }
+    let hn_xor_hg = unpad_hash(xor_buf)
+    let h_user = unpad_hash(std.crypto.sha512(std.bytes.of_str(SRP_USERNAME)))
+
+    let h = std.crypto.Sha512.new()
+    h.update(hn_xor_hg)
+    h.update(h_user)
+    h.update(salt)
+    h.update(pub_a.to_be_bytes_unpadded())
+    h.update(pub_b.to_be_bytes_unpadded())
+    h.update(shared_key)
+    h.finish()
+}
+
+/// HAP SRP-6a client state (3072-bit prime `N`, `g = 5`, SHA-512).
+priv struct ApSrpClient {
+    private_a: ApBigUint
+    public_a: ApBigUint
+    shared_key: [u8; 64]
+    client_proof: [u8; 64]
+    has_session: bool
+}
+
+/// Starts an SRP-6a client with an explicit private key `a_bytes` (deterministic
+/// constructor for tests or caller-supplied entropy) and returns `(client, A_384)`.
+priv fn ApSrpClient.start_with_private(a_bytes: [u8]) -> (ApSrpClient, Vec<u8>) fails { AirPlayPairError } {
+    let n = srp_prime_n()
+    let g = srp_generator_g()
+    let private_a = ApBigUint.from_be_bytes(a_bytes)
+    let public_a = ApBigUint.mod_pow(g, private_a, n)?
+    if ApBigUint.rem(public_a, n)?.is_zero() {
+        fail AirPlayPairError { msg: "SRP invalid client public key (A mod N == 0)" }
+    }
+    let pub_bytes = public_a.to_be_bytes_padded(SRP_PRIME_BYTES)
+    let client = ApSrpClient {
+        private_a,
+        public_a,
+        shared_key: [0u8; 64],
+        client_proof: [0u8; 64],
+        has_session: false,
+    }
+    (client, pub_bytes)
+}
+
+/// Processes server `B` and `salt` with `pin`, deriving `K = SHA512(unpad(S))`
+/// and returning client proof `M1` (64 bytes).
+priv fn ApSrpClient.compute_proof(
+    mut c: ApSrpClient,
+    server_public_key: [u8],
+    salt: [u8],
+    pin: str,
+) -> [u8; 64] fails { AirPlayPairError } {
+    let n = srp_prime_n()
+    let g = srp_generator_g()
+    let pub_b = ApBigUint.from_be_bytes(server_public_key)
+    if ApBigUint.rem(pub_b, n)?.is_zero() {
+        fail AirPlayPairError { msg: "SRP invalid server public key (B mod N == 0)" }
+    }
+
+    let u = srp_scrambler_u(c.public_a, pub_b)
+    if u.is_zero() {
+        fail AirPlayPairError { msg: "SRP scrambling parameter u is zero" }
+    }
+
+    let x = srp_private_x(salt, pin)
+    let k = srp_multiplier_k(n, g)
+
+    let gx = ApBigUint.mod_pow(g, x, n)?
+    let kgx = ApBigUint.mod_mul(k, gx, n)?
+    let diff = ApBigUint.mod_sub(pub_b, kgx, n)?
+
+    let n_minus_1 = ApBigUint.sub(n, ApBigUint.one())
+    let exp = ApBigUint.rem(ApBigUint.add(c.private_a, ApBigUint.mul(u, x)), n_minus_1)?
+    let session_s = ApBigUint.mod_pow(diff, exp, n)?
+
+    let shared_key = std.crypto.sha512(session_s.to_be_bytes_unpadded())
+    let m1 = srp_compute_m1(n, g, salt, c.public_a, pub_b, shared_key)
+
+    c.shared_key = shared_key
+    c.client_proof = m1
+    c.has_session = true
+    m1
+}
+
+/// Verifies the server's SRP proof `M2` from pair-setup M4 (`TAG_PROOF`).
+/// Accepts both full 384-byte padded `A` (HomeKitADK) and unpadded `A` (srptools)
+/// using constant-time comparison.
+priv fn ApSrpClient.verify_server_proof(c: ApSrpClient, m2: [u8]) -> bool {
+    if !c.has_session || m2.len() != 64 { return false }
+
+    let h_pad = std.crypto.Sha512.new()
+    h_pad.update(c.public_a.to_be_bytes_padded(SRP_PRIME_BYTES))
+    h_pad.update(c.client_proof)
+    h_pad.update(c.shared_key)
+    let expected_padded = h_pad.finish()
+
+    let h_unpad = std.crypto.Sha512.new()
+    h_unpad.update(c.public_a.to_be_bytes_unpadded())
+    h_unpad.update(c.client_proof)
+    h_unpad.update(c.shared_key)
+    let expected_unpadded = h_unpad.finish()
+
+    let ok_padded = ct_bytes_eq(expected_padded, m2)
+    let ok_unpadded = ct_bytes_eq(expected_unpadded, m2)
+    ok_padded || ok_unpadded
+}
+
+
+priv fn ap_hkdf_sha512_32(ikm: [u8], salt: str, info: str) -> [u8; 32] fails { AirPlayPairError } {
+    let prk = std.crypto.hkdf_sha512_extract(std.bytes.of_str(salt), ikm)
+    let out: [u8; 32] = [0u8; 32]
+    std.crypto.hkdf_sha512_expand_into(prk, std.bytes.of_str(info), mut out) catch {
+        e => fail AirPlayPairError { msg: "HKDF-SHA512 failed: ${std.text.show(e)}" },
+    }
+    out
+}
+
+priv fn ap_pad_nonce(label: str) -> [u8; 12] {
+    let raw = std.bytes.of_str(label)
+    let out: [u8; 12] = [0u8; 12]
+    let n = if raw.len() > 12u64 { 12u64 } else { raw.len() }
+    let off = 12u64 - n
+    for i in 0u64..n { out[off + i] = raw[i] }
+    out
+}
+
+priv fn ap_aead_seal(key: [u8; 32], nonce: [u8; 12], plain: [u8]) -> Vec<u8> fails { AirPlayPairError } {
+    let aad: [u8; 0] = []
+    let out = std.bytes.Bytes.with_capacity(plain.len() + AP_HAP_TAG_LEN)
+    std.crypto.chacha20_poly1305_seal(key, nonce, aad, plain, mut out) catch {
+        e => fail AirPlayPairError { msg: "HAP encryption failed: ${std.text.show(e)}" },
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ap_aead_open(key: [u8; 32], nonce: [u8; 12], sealed: [u8]) -> Vec<u8> fails { AirPlayPairError } {
+    if sealed.len() < AP_HAP_TAG_LEN {
+        fail AirPlayPairError { msg: "HAP encrypted payload truncated" }
+    }
+    let aad: [u8; 0] = []
+    let out = std.bytes.Bytes.with_capacity(sealed.len() - AP_HAP_TAG_LEN)
+    std.crypto.chacha20_poly1305_open(key, nonce, aad, sealed, mut out) catch {
+        std.crypto.AeadOpenError.BadTag | std.crypto.AeadOpenError.InputTooLong => {
+            fail AirPlayPairError { msg: "HAP authentication tag verification failed" }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ap_key32_vec(k: [u8; 32]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0u64..32u64 { v.push(k[i]) }
+    v
+}
+
+priv fn ap_bytes64_vec(b: [u8; 64]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(64u64)
+    for i in 0u64..64u64 { v.push(b[i]) }
+    v
+}
+
+priv fn ap_slice_key32(bytes: [u8]) -> [u8; 32] fails { AirPlayPairError } {
+    if bytes.len() != 32u64 {
+        fail AirPlayPairError { msg: "expected 32-byte server Ed25519 key (got ${bytes.len()})" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = bytes[i] }
+    out
+}
+
+priv fn ap_uuid_v4() -> str needs { std.sys.Random } fails { AirPlayPairError } {
+    let rnd = std.sys.Random.bytes(16u64) catch {
+        e => fail AirPlayPairError { msg: "RNG failure: errno ${e.code}" },
+    }
+    let b: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { b[i] = rnd[i] }
+    b[6u64] = (b[6u64] & 0x0fu8) | 0x40u8
+    b[8u64] = (b[8u64] & 0x3fu8) | 0x80u8
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0u64..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 { out.push_byte('-') }
+        out.push_byte(hex.byte(((b[i] >> 4u8) & 0x0fu8).to_u64()))
+        out.push_byte(hex.byte((b[i] & 0x0fu8).to_u64()))
+    }
+    match (try out.to_str()) {
+        .Ok(s) => s,
+        .Err(_) => "00000000-0000-4000-8000-000000000000",
+    }
+}
+
+@derive(std.Json)
+priv struct AirPlayCredsJson {
+    client_id: str,
+    client_private_key: str,
+    client_public_key: str,
+    server_id: str,
+    server_public_key: str,
+}
+
+// ---- Minimal non-blocking TCP + HTTP/1.1 framing for HAP pairing ------------
+
+priv fn ap_dial_tcp(host: str, port: u16, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net } fails { AirPlayPairError } {
+    let addr = std.sys.SocketAddr.parse_ip(host.trim(), port) catch {
+        std.Malformed => fail AirPlayPairError { msg: "AirPlay host '${host}' must be an IPv4/IPv6 address" },
+    }
+    let ts = std.os.Timespec {
+        sec: (timeout_ms / 1000u64).cast_signed(),
+        nsec: ((timeout_ms % 1000u64) * 1_000_000u64).cast_signed(),
+    }
+    let fd = std.sys.Net.connect(addr, .Some(ts)) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail AirPlayPairError { msg: "timed out connecting to ${host}:${port}" },
+        e => fail AirPlayPairError { msg: "connect ${host}:${port} failed (${e.kind.message()})" },
+    }
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        e => fail AirPlayPairError { msg: "set_nonblocking failed (${e.kind.message()})" },
+    }
+    fd
+}
+
+priv fn ap_wait_fd(fd: std.os.Fd, interest: std.sys.Interest, deadline_ns: u64) needs { std.sys.Clock, std.sys.Poll } fails { AirPlayPairError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        fail AirPlayPairError { msg: "AirPlay pairing timed out" }
+    }
+    let poll = std.sys.Poll.open() catch {
+        e => fail AirPlayPairError { msg: "poll open failed (${e.kind.message()})" },
+    }
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0u64 }, interest) catch {
+        e => fail AirPlayPairError { msg: "poll register failed (${e.kind.message()})" },
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = std.sys.Poll.wait(mut poll, mut events, .Some(deadline_ns - now)) catch {
+        e => fail AirPlayPairError { msg: "poll wait failed (${e.kind.message()})" },
+    }
+    if ready == 0u64 {
+        fail AirPlayPairError { msg: "AirPlay pairing timed out" }
+    }
+}
+
+priv fn ap_write_all(fd: std.os.Fd, data: [u8], deadline_ns: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { AirPlayPairError } {
+    if data.is_empty() { return }
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let sent: u64 = 0u64
+    while sent < tx.len() {
+        let n: u64 = try {
+            std.sys.Net.send_from(fd, tx, sent)?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                ap_wait_fd(fd, std.sys.Interest.of(.Writable), deadline_ns)?
+                0u64
+            }
+            e => fail AirPlayPairError { msg: "AirPlay socket write failed (${e.kind.message()})" },
+        }
+        sent += n
+    }
+}
+
+priv fn ap_find_crlf2(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    for i in 0u64..(buf.len() - 3u64) {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv struct ApHttpResp {
+    status: u16,
+    body: Vec<u8>,
+    consumed: u64,
+}
+
+priv fn ap_try_parse_http(data: [u8]) -> Option<ApHttpResp> fails { AirPlayPairError } {
+    let .Some(hdr_end) = ap_find_crlf2(data) else { return .None }
+    let head = std.text.from_utf8_slice(data[0u64..hdr_end]) catch {
+        std.Malformed => fail AirPlayPairError { msg: "non-UTF-8 AirPlay HTTP headers" },
+    }
+    let lines = head.split("\r\n")
+    if lines.is_empty() {
+        fail AirPlayPairError { msg: "empty AirPlay HTTP response" }
+    }
+    let parts = lines[0u64].trim().split(" ")
+    if parts.len() < 2u64 {
+        fail AirPlayPairError { msg: "malformed AirPlay HTTP status line" }
+    }
+    let code_u64 = std.num.parse_u64(parts[1u64].trim()) catch {
+        std.Malformed | std.Overflow => fail AirPlayPairError { msg: "invalid AirPlay HTTP status code" },
+    }
+    let content_len: u64 = 0u64
+    for i in 1u64..lines.len() {
+        if (try std.text.split_once(lines[i], ":")) is .Ok(kv) {
+            if std.text.ascii_lower_str(kv.before.trim()) == "content-length" {
+                content_len = std.num.parse_u64(kv.after.trim()) catch {
+                    std.Malformed | std.Overflow => fail AirPlayPairError { msg: "invalid Content-Length" },
+                }
+            }
+        }
+    }
+    let body_start = hdr_end + 4u64
+    let end = body_start + content_len
+    if data.len() < end { return .None }
+    let body: Vec<u8> = Vec.with_capacity(content_len)
+    for i in body_start..end { body.push(data[i]) }
+    .Some(ApHttpResp { status: code_u64.to_u16(), body, consumed: end })
+}
+
+priv fn ap_http_post(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    host: str,
+    port: u16,
+    path: str,
+    body: [u8],
+    connection_hdr: str,
+    timeout_ms: u64,
+) -> (u16, Vec<u8>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { AirPlayPairError } {
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let req = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    req.push_str("POST ${path} HTTP/1.1\r\n")
+    req.push_str("Host: ${host}:${port}\r\n")
+    req.push_str("User-Agent: AirPlay/320.20\r\n")
+    req.push_str("X-Apple-HKP: 3\r\n")
+    req.push_str("Content-Type: application/octet-stream\r\n")
+    req.push_str("Content-Length: ${body.len()}\r\n")
+    req.push_str("Connection: ${connection_hdr}\r\n\r\n")
+    req.push_bytes(body)
+    ap_write_all(fd, req.view_of(), deadline_ns)?
+
+    loop {
+        if ap_try_parse_http(rx.view_of())? is .Some(resp) {
+            let rem_len = rx.len() - resp.consumed
+            if rem_len == 0u64 {
+                rx.clear()
+            } else {
+                let tail = std.bytes.Bytes.with_capacity(rem_len)
+                tail.push_bytes(rx.view_of()[resp.consumed..rx.len()])
+                rx = move tail
+            }
+            return (resp.status, resp.body)
+        }
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut rx, 4096u64)?)
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None,
+            e => fail AirPlayPairError { msg: "AirPlay socket read failed (${e.kind.message()})" },
+        }
+        let .Some(n) = got else {
+            ap_wait_fd(fd, std.sys.Interest.of(.Readable), deadline_ns)?
+            continue
+        }
+        if n == 0u64 {
+            fail AirPlayPairError { msg: "AirPlay receiver closed connection during pairing" }
+        }
+    }
+}
+
+/// Active AirPlay 2 HAP PIN pairing session waiting for the user to enter the
+/// 4-digit PIN shown on the TV screen. Linear so the socket is always closed.
+pub linear struct AirPlayPinSession {
+    priv fd: std.os.Fd,
+    pub target_id: str,
+    pub host: str,
+    pub port: u16,
+    priv timeout_ms: u64,
+    priv client_id: str,
+    priv salt: Vec<u8>,
+    priv server_public_key: Vec<u8>,
+    priv rx: std.bytes.Bytes,
+}
+
+/// Cancels an in-progress AirPlay PIN pairing session and closes its TCP socket.
+pub fn airplay_pair_cancel(move sess: AirPlayPinSession) needs { std.sys.Net } {
+    let AirPlayPinSession { fd, .. } = move sess
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Starts AirPlay 2 HAP PIN pairing with `host:port`, triggering the on-screen
+/// 4-digit PIN display and completing `/pair-setup` M1 -> M2.
+pub fn airplay_pair_start(
+    target_id: str,
+    host: str,
+    port: u16,
+    timeout_ms: u64 = 10_000u64,
+) -> AirPlayPinSession needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { AirPlayPairError } {
+    let client_id = ap_uuid_v4()?
+    let empty: [u8; 0] = []
+
+    // Best-effort `/pair-pin-start` poke on a short-lived socket.
+    let _ = try {
+        let tfd = ap_dial_tcp(host, port, 2_000u64)?
+        defer std.sys.Net.close_quiet(move tfd)
+        let trx = std.bytes.Bytes.new()
+        let _ = ap_http_post(tfd, mut trx, host, port, "/pair-pin-start", empty, "close", 2_000u64)?
+        true
+    } catch {
+        AirPlayPairError { .. } => false,
+    }
+
+    let fd = ap_dial_tcp(host, port, timeout_ms)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+
+    let m1 = ap_tlv_encode([
+        ap_tlv_u8(AP_TAG_METHOD, 0x00u8),
+        ap_tlv_u8(AP_TAG_STATE, 0x01u8),
+    ])
+    let (status_m2, body_m2) = ap_http_post(fd, mut rx, host, port, "/pair-setup", m1.view_of(), "keep-alive", timeout_ms)?
+    if status_m2 != 200u16 {
+        fail AirPlayPairError { msg: "AirPlay /pair-setup M1 rejected with HTTP ${status_m2}" }
+    }
+    let items = ap_tlv_decode(body_m2.view_of())?
+    ap_tlv_check_error(items, "M2")?
+    let .Some(salt) = ap_tlv_get(items, AP_TAG_SALT) else {
+        fail AirPlayPairError { msg: "AirPlay M2 missing SRP salt" }
+    }
+    let .Some(server_public_key) = ap_tlv_get(items, AP_TAG_PUBLIC_KEY) else {
+        fail AirPlayPairError { msg: "AirPlay M2 missing server public key" }
+    }
+
+    AirPlayPinSession {
+        fd: move fd,
+        target_id: target_id.clone(),
+        host: host.clone(),
+        port,
+        timeout_ms,
+        client_id,
+        salt,
+        server_public_key,
+        rx,
+    }
+}
+
+/// Completes AirPlay 2 HAP PIN pairing (M3 -> M4 -> M5 -> M6) using the on-screen
+/// `pin`, closes the TCP socket, and returns the serialized JSON credentials string.
+pub fn airplay_pair_finish(
+    move sess: AirPlayPinSession,
+    pin: str,
+) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { AirPlayPairError } {
+    let AirPlayPinSession { fd, host, port, timeout_ms, client_id, salt, server_public_key, rx, .. } = move sess
+    defer std.sys.Net.close_quiet(move fd)
+
+    let clean_pin = pin.trim()
+    if clean_pin.is_empty() {
+        fail AirPlayPairError { msg: "Enter the 4-digit PIN displayed on the TV" }
+    }
+
+    let srp_a = std.sys.Random.bytes(32u64) catch {
+        e => fail AirPlayPairError { msg: "SRP RNG failed: errno ${e.code}" },
+    }
+    let ed_seed = std.crypto.ed25519_keygen() catch {
+        e => fail AirPlayPairError { msg: "Ed25519 keygen failed: errno ${e.code}" },
+    }
+    let ed_pub = std.crypto.ed25519_public(ed_seed)
+
+    let (srp, client_pub_a) = ApSrpClient.start_with_private(srp_a.view_of())?
+    let proof_m1 = srp.compute_proof(server_public_key.view_of(), salt.view_of(), clean_pin)?
+
+    let m3 = ap_tlv_encode([
+        ap_tlv_u8(AP_TAG_STATE, 0x03u8),
+        ApTlvItem { tag: AP_TAG_PUBLIC_KEY, value: client_pub_a },
+        ApTlvItem { tag: AP_TAG_PROOF, value: ap_bytes64_vec(proof_m1) },
+    ])
+    let (status_m4, body_m4) = ap_http_post(fd, mut rx, host, port, "/pair-setup", m3.view_of(), "keep-alive", timeout_ms)?
+    if status_m4 != 200u16 {
+        fail AirPlayPairError { msg: "AirPlay /pair-setup M3 rejected with HTTP ${status_m4}" }
+    }
+    let m4_items = ap_tlv_decode(body_m4.view_of())?
+    ap_tlv_check_error(m4_items, "M4")?
+    let .Some(acc_proof) = ap_tlv_get(m4_items, AP_TAG_PROOF) else {
+        fail AirPlayPairError { msg: "AirPlay M4 missing accessory proof" }
+    }
+    if !srp.verify_server_proof(acc_proof.view_of()) {
+        fail AirPlayPairError { msg: "AirPlay M4 proof verification failed (wrong PIN)" }
+    }
+
+    // M5: encrypted client Ed25519 identity + signature
+    let sign_key = ap_hkdf_sha512_32(srp.shared_key, "Pair-Setup-Controller-Sign-Salt", "Pair-Setup-Controller-Sign-Info")?
+    let cid_bytes = std.bytes.of_str(client_id)
+    let info_buf = std.bytes.Bytes.with_capacity(64u64 + cid_bytes.len())
+    info_buf.push_bytes(sign_key)
+    info_buf.push_bytes(cid_bytes.view_of())
+    info_buf.push_bytes(ed_pub)
+    let sig = std.crypto.ed25519_sign_bytes(ed_seed, info_buf.view_of())
+
+    let sub_tlv = ap_tlv_encode([
+        ApTlvItem { tag: AP_TAG_IDENTIFIER, value: cid_bytes },
+        ApTlvItem { tag: AP_TAG_PUBLIC_KEY, value: ap_key32_vec(ed_pub) },
+        ApTlvItem { tag: AP_TAG_SIGNATURE, value: ap_bytes64_vec(sig) },
+    ])
+    let enc_key = ap_hkdf_sha512_32(srp.shared_key, "Pair-Setup-Encrypt-Salt", "Pair-Setup-Encrypt-Info")?
+    let enc_m5 = ap_aead_seal(enc_key, ap_pad_nonce("PS-Msg05"), sub_tlv.view_of())?
+    let m5 = ap_tlv_encode([
+        ap_tlv_u8(AP_TAG_STATE, 0x05u8),
+        ApTlvItem { tag: AP_TAG_ENCRYPTED_DATA, value: enc_m5 },
+    ])
+    let (status_m6, body_m6) = ap_http_post(fd, mut rx, host, port, "/pair-setup", m5.view_of(), "keep-alive", timeout_ms)?
+    if status_m6 != 200u16 {
+        fail AirPlayPairError { msg: "AirPlay /pair-setup M5 rejected with HTTP ${status_m6}" }
+    }
+    let m6_items = ap_tlv_decode(body_m6.view_of())?
+    ap_tlv_check_error(m6_items, "M6")?
+    let .Some(enc_m6) = ap_tlv_get(m6_items, AP_TAG_ENCRYPTED_DATA) else {
+        fail AirPlayPairError { msg: "AirPlay M6 missing encrypted credentials" }
+    }
+    let plain_m6 = ap_aead_open(enc_key, ap_pad_nonce("PS-Msg06"), enc_m6.view_of())?
+    let sub_m6 = ap_tlv_decode(plain_m6.view_of())?
+    let .Some(srv_id_bytes) = ap_tlv_get(sub_m6, AP_TAG_IDENTIFIER) else {
+        fail AirPlayPairError { msg: "AirPlay M6 missing server identifier" }
+    }
+    let .Some(srv_pub_bytes) = ap_tlv_get(sub_m6, AP_TAG_PUBLIC_KEY) else {
+        fail AirPlayPairError { msg: "AirPlay M6 missing server public key" }
+    }
+    let .Some(srv_sig) = ap_tlv_get(sub_m6, AP_TAG_SIGNATURE) else {
+        fail AirPlayPairError { msg: "AirPlay M6 missing server signature" }
+    }
+    let srv_pub = ap_slice_key32(srv_pub_bytes.view_of())?
+    let srv_id = std.text.from_utf8(srv_id_bytes) catch {
+        std.Malformed => fail AirPlayPairError { msg: "AirPlay M6 server identifier invalid UTF-8" },
+    }
+    let acc_sign_key = ap_hkdf_sha512_32(srp.shared_key, "Pair-Setup-Accessory-Sign-Salt", "Pair-Setup-Accessory-Sign-Info")?
+    let acc_info = std.bytes.Bytes.with_capacity(64u64 + srv_id_bytes.len())
+    acc_info.push_bytes(acc_sign_key)
+    acc_info.push_bytes(srv_id_bytes.view_of())
+    acc_info.push_bytes(srv_pub)
+    if std.crypto.ed25519_verify_bytes(srv_pub, acc_info.view_of(), srv_sig.view_of()) != .Valid {
+        fail AirPlayPairError { msg: "AirPlay M6 server signature verification failed" }
+    }
+
+    let creds = AirPlayCredsJson {
+        client_id,
+        client_private_key: std.enc.hex_32(ed_seed),
+        client_public_key: std.enc.hex_32(ed_pub),
+        server_id: srv_id,
+        server_public_key: std.enc.hex_32(srv_pub),
+    }
+    std.json.encode(creds)
+}

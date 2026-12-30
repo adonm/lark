@@ -1,0 +1,683 @@
+/// Household media & casting configuration stored in `meta["media_config"]`.
+///
+/// API keys, Stremio addon URLs (which often embed encoded credentials), and
+/// paired AirPlay Ed25519 credentials live only inside `MediaConfigRecord` in
+/// SQLite (`UMask=0077`). Every `/remote` and SSE view passes through
+/// `MediaConfigRecord.to_public()`, which strips raw secrets and exposes only
+/// masked hints and non-secret capability/status metadata.
+namespace lark_db
+
+pub const MEDIA_CONFIG_META_KEY: str = "media_config"
+
+/// Normalizes a debrid/stream provider name to its canonical slug.
+pub fn normalize_debrid_provider(raw: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "premiumize" || lower == "pm" { return .Some("premiumize") }
+    if lower == "torbox" || lower == "tb" { return .Some("torbox") }
+    if lower == "realdebrid" || lower == "real-debrid" || lower == "real_debrid" || lower == "rd" {
+        return .Some("realdebrid")
+    }
+    if lower == "alldebrid" || lower == "all-debrid" || lower == "all_debrid" || lower == "ad" {
+        return .Some("alldebrid")
+    }
+    if lower == "stremio" || lower == "stremio-addon" || lower == "stremio_addon" || lower == "addon" {
+        return .Some("stremio")
+    }
+    .None
+}
+
+/// Returns the human-readable label for a canonical debrid provider slug.
+pub fn debrid_provider_label(provider: str) -> str {
+    if provider == "premiumize" { return "Premiumize" }
+    if provider == "torbox" { return "TorBox" }
+    if provider == "realdebrid" { return "Real-Debrid" }
+    if provider == "alldebrid" { return "AllDebrid" }
+    if provider == "stremio" { return "Stremio Addon" }
+    provider.clone()
+}
+
+/// Normalizes a casting protocol name to its canonical slug (`dlna`, `airplay`, `cast`).
+pub fn normalize_cast_protocol(raw: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "dlna" || lower == "upnp" { return .Some("dlna") }
+    if lower == "airplay" || lower == "airplay2" || lower == "airplay-2" { return .Some("airplay") }
+    if lower == "cast" || lower == "chromecast" || lower == "googlecast" || lower == "google-cast" {
+        return .Some("cast")
+    }
+    .None
+}
+
+/// Returns the standard default port for a canonical cast protocol.
+pub fn default_port_for_protocol(protocol: str) -> u16 {
+    if protocol == "airplay" { return 7000u16 }
+    if protocol == "cast" { return 8009u16 }
+    52323u16
+}
+
+/// Normalizes the preferred max video quality cap (`2160p`, `1080p`, `720p`).
+pub fn normalize_max_quality(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "720p" || lower == "hd" { return "720p" }
+    if lower == "1080p" || lower == "fhd" { return "1080p" }
+    "2160p"
+}
+
+/// Normalizes a protocol priority list so it always contains each canonical
+/// protocol (`dlna`, `airplay`, `cast`) exactly once.
+pub fn normalize_protocol_priority(order: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in order {
+        if normalize_cast_protocol(raw) is .Some(p) {
+            if !out.contains(p) {
+                out.push(p)
+            }
+        }
+    }
+    let defaults: [str; 3] = ["dlna", "airplay", "cast"]
+    for d in defaults {
+        if !out.contains(d) {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+/// Redacts a secret API key into a non-sensitive hint (`••••abcd`).
+pub fn mask_secret(secret: str) -> str {
+    let trimmed = secret.trim()
+    if trimmed.is_empty() { return "" }
+    let len = trimmed.len()
+    if len <= 4u64 { return "••••" }
+    let start = trimmed.floor_char_boundary(len - 4u64)
+    let tail: view str = trimmed[start..len]
+    "••••${tail}"
+}
+
+/// Masks path segments of a Stremio addon or custom endpoint URL while keeping
+/// the scheme, host, and trailing `/manifest.json` recognizable.
+pub fn mask_endpoint_url(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let scheme_end = match (try trimmed.find("://")) {
+        .Ok(idx) => idx + 3u64,
+        .Err(_) => 0u64,
+    }
+    let after_scheme: view str = trimmed[scheme_end..trimmed.len()]
+    let slash_rel = match (try after_scheme.find("/")) {
+        .Ok(idx) => idx,
+        .Err(_) => return trimmed,
+    }
+    let host_end = scheme_end + slash_rel
+    let origin: view str = trimmed[0u64..host_end]
+    let path_part: view str = trimmed[host_end..trimmed.len()]
+    if path_part == "/" || path_part == "/manifest.json" {
+        return trimmed
+    }
+    if path_part.ends_with("/manifest.json") {
+        return "${origin}/…/manifest.json"
+    }
+    "${origin}/…"
+}
+
+/// Full server-side debrid/stream source record (includes secret API key / URL).
+@derive(Eq, Show, std.Json)
+pub struct DebridSourceRecord {
+    pub id: str = ""
+    pub provider: str = "premiumize"
+    pub label: str = ""
+    pub api_key: str = ""
+    pub endpoint_url: str = ""
+    pub enabled: bool = true
+    pub status: str = "untested"
+    pub status_detail: str = ""
+    pub checked_at_ms: i64 = 0i64
+}
+
+/// Full server-side cast receiver record (includes secret AirPlay pairing creds).
+@derive(Eq, Show, std.Json)
+pub struct CastTargetRecord {
+    pub id: str = ""
+    pub name: str = ""
+    pub protocol: str = "dlna"
+    pub host: str = ""
+    pub port: u16 = 0u16
+    pub location_url: str = ""
+    pub model: str = ""
+    pub device_id: str = ""
+    pub station_id: str = ""
+    pub enabled: bool = true
+    pub airplay_requires_pin: bool = false
+    pub airplay_creds_json: str = ""
+}
+
+/// Full persisted media & casting configuration stored in `meta["media_config"]`.
+@derive(Eq, Show, std.Json)
+pub struct MediaConfigRecord {
+    pub sources: Vec<DebridSourceRecord> = []
+    pub cast_targets: Vec<CastTargetRecord> = []
+    pub protocol_priority: Vec<str> = ["dlna", "airplay", "cast"]
+    pub prefer_cached_only: bool = true
+    pub max_quality: str = "2160p"
+}
+
+/// Redacted public projection of a debrid source safe for `/remote` SSR and SSE.
+@derive(Eq, Show, std.Json)
+pub struct DebridSourcePublic {
+    pub id: str = ""
+    pub provider: str = ""
+    pub label: str = ""
+    pub has_api_key: bool = false
+    pub key_hint: str = ""
+    pub endpoint_hint: str = ""
+    pub enabled: bool = true
+    pub status: str = "untested"
+    pub status_detail: str = ""
+    pub checked_at_ms: i64 = 0i64
+}
+
+/// Redacted public projection of a cast target safe for `/remote` SSR and SSE.
+@derive(Eq, Show, std.Json)
+pub struct CastTargetPublic {
+    pub id: str = ""
+    pub name: str = ""
+    pub protocol: str = ""
+    pub host: str = ""
+    pub port: u16 = 0u16
+    pub location_url: str = ""
+    pub model: str = ""
+    pub device_id: str = ""
+    pub station_id: str = ""
+    pub enabled: bool = true
+    pub airplay_requires_pin: bool = false
+    pub airplay_paired: bool = false
+}
+
+/// Redacted public projection of household media & casting settings.
+@derive(Eq, Show, std.Json)
+pub struct MediaConfigPublic {
+    pub sources: Vec<DebridSourcePublic> = []
+    pub cast_targets: Vec<CastTargetPublic> = []
+    pub protocol_priority: Vec<str> = ["dlna", "airplay", "cast"]
+    pub prefer_cached_only: bool = true
+    pub max_quality: str = "2160p"
+}
+
+/// Input payload for creating or updating a debrid/stream source.
+@derive(Eq, Show)
+pub struct DebridSourceInput {
+    pub id: str = ""
+    pub provider: str = "premiumize"
+    pub label: str = ""
+    pub api_key: str = ""
+    pub endpoint_url: str = ""
+    pub enabled: bool = true
+}
+
+/// Input payload for creating or updating a cast target.
+@derive(Eq, Show)
+pub struct CastTargetInput {
+    pub id: str = ""
+    pub name: str = ""
+    pub protocol: str = "dlna"
+    pub host: str = ""
+    pub port: u16 = 0u16
+    pub location_url: str = ""
+    pub model: str = ""
+    pub device_id: str = ""
+    pub station_id: str = ""
+    pub enabled: bool = true
+    pub airplay_requires_pin: bool = false
+}
+
+/// Projects a full server-side `MediaConfigRecord` into a secret-free public view.
+pub fn MediaConfigRecord.to_public(config: MediaConfigRecord) -> MediaConfigPublic {
+    let sources: Vec<DebridSourcePublic> = Vec.with_capacity(config.sources.len())
+    for src in config.sources {
+        let key_trimmed = src.api_key.trim()
+        sources.push(DebridSourcePublic {
+            id: src.id.clone(),
+            provider: src.provider.clone(),
+            label: src.label.clone(),
+            has_api_key: !key_trimmed.is_empty(),
+            key_hint: mask_secret(key_trimmed),
+            endpoint_hint: mask_endpoint_url(src.endpoint_url),
+            enabled: src.enabled,
+            status: src.status.clone(),
+            status_detail: src.status_detail.clone(),
+            checked_at_ms: src.checked_at_ms,
+        })
+    }
+    let targets: Vec<CastTargetPublic> = Vec.with_capacity(config.cast_targets.len())
+    for t in config.cast_targets {
+        targets.push(CastTargetPublic {
+            id: t.id.clone(),
+            name: t.name.clone(),
+            protocol: t.protocol.clone(),
+            host: t.host.clone(),
+            port: t.port,
+            location_url: t.location_url.clone(),
+            model: t.model.clone(),
+            device_id: t.device_id.clone(),
+            station_id: t.station_id.clone(),
+            enabled: t.enabled,
+            airplay_requires_pin: t.airplay_requires_pin,
+            airplay_paired: !t.airplay_creds_json.trim().is_empty(),
+        })
+    }
+    MediaConfigPublic {
+        sources,
+        cast_targets: targets,
+        protocol_priority: normalize_protocol_priority(config.protocol_priority.view_of()),
+        prefer_cached_only: config.prefer_cached_only,
+        max_quality: normalize_max_quality(config.max_quality),
+    }
+}
+
+priv fn slugify_id_part(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    let out = std.bytes.Bytes.with_capacity(lower.len())
+    let prev_dash = true
+    for i in 0u64..lower.len() {
+        let b = lower.byte(i)
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if is_alnum {
+            out.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte('-')
+            prev_dash = true
+        }
+        if out.len() >= 28u64 { break }
+    }
+    let text = match (try out.to_str()) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+    let end = text.len()
+    while end > 0u64 && text.byte(end - 1u64) == '-' {
+        end -= 1u64
+    }
+    if end == 0u64 { return "item" }
+    let slice: view str = text[0u64..end]
+    slice.to_owned()
+}
+
+priv fn slice_contains_str(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn unique_id(base: str, existing: [str]) -> str {
+    if !slice_contains_str(existing, base) {
+        return base.clone()
+    }
+    let n: u64 = 2u64
+    loop {
+        let candidate = "${base}-${n}"
+        if !slice_contains_str(existing, candidate) {
+            break candidate
+        }
+        n += 1u64
+    }
+}
+
+/// Loads the persisted household media & casting configuration from `meta["media_config"]`.
+pub fn LarkDb.get_media_config(mut ldb: LarkDb) -> MediaConfigRecord needs { std.sys.Fs } fails { DbError } {
+    let raw_opt = ldb.get_meta(MEDIA_CONFIG_META_KEY)?
+    let .Some(raw) = raw_opt else {
+        return MediaConfigRecord {}
+    }
+    if raw.trim().is_empty() {
+        return MediaConfigRecord {}
+    }
+    let parsed: MediaConfigRecord = try {
+        std.json.decode<MediaConfigRecord>(raw)?
+    } catch {
+        std.json.Bad { .. } => return MediaConfigRecord {},
+    }
+    parsed.protocol_priority = normalize_protocol_priority(parsed.protocol_priority.view_of())
+    parsed.max_quality = normalize_max_quality(parsed.max_quality)
+    parsed
+}
+
+/// Persists `cfg` atomically into `meta["media_config"]`.
+pub fn LarkDb.save_media_config(mut ldb: LarkDb, config: MediaConfigRecord) needs { std.sys.Fs } fails { DbError } {
+    let norm = config.clone()
+    norm.protocol_priority = normalize_protocol_priority(norm.protocol_priority.view_of())
+    norm.max_quality = normalize_max_quality(norm.max_quality)
+    let encoded = std.json.encode(norm)
+    ldb.set_meta(MEDIA_CONFIG_META_KEY, encoded)?
+}
+
+/// Adds or updates a debrid/stream source, preserving its existing secret when
+/// updated with a blank `api_key` or `endpoint_url`.
+pub fn LarkDb.upsert_debrid_source(
+    mut ldb: LarkDb,
+    inp: DebridSourceInput,
+) -> (MediaConfigRecord, str) needs { std.sys.Fs } fails { DbError } {
+    let .Some(provider) = normalize_debrid_provider(inp.provider) else {
+        fail DbError.InvalidJson { msg: "unsupported debrid provider '${inp.provider}'" }
+    }
+    let label = if inp.label.trim().is_empty() {
+        debrid_provider_label(provider)
+    } else {
+        inp.label.trim()
+    }
+    let api_key = inp.api_key.trim()
+    let endpoint_url = inp.endpoint_url.trim()
+
+    let cfg = ldb.get_media_config()?
+    let req_id = inp.id.trim()
+    if !req_id.is_empty() {
+        for i in 0u64..cfg.sources.len() {
+            if cfg.sources[i].id == req_id {
+                let prev = cfg.sources[i].clone()
+                let next_key = if api_key.is_empty() { prev.api_key.clone() } else { api_key.clone() }
+                let next_ep = if endpoint_url.is_empty() { prev.endpoint_url.clone() } else { endpoint_url.clone() }
+                let changed_creds = next_key != prev.api_key || next_ep != prev.endpoint_url || provider != prev.provider
+                cfg.sources[i] = DebridSourceRecord {
+                    id: prev.id.clone(),
+                    provider,
+                    label,
+                    api_key: next_key,
+                    endpoint_url: next_ep,
+                    enabled: inp.enabled,
+                    status: if changed_creds { "untested" } else { prev.status.clone() },
+                    status_detail: if changed_creds { "" } else { prev.status_detail.clone() },
+                    checked_at_ms: if changed_creds { 0i64 } else { prev.checked_at_ms },
+                }
+                ldb.save_media_config(cfg)?
+                return (cfg, prev.id)
+            }
+        }
+    }
+
+    if provider == "stremio" {
+        if endpoint_url.is_empty() || (!endpoint_url.starts_with("http://") && !endpoint_url.starts_with("https://")) {
+            fail DbError.InvalidJson { msg: "Stremio addon requires an http:// or https:// manifest URL" }
+        }
+    } else if api_key.is_empty() {
+        fail DbError.InvalidJson { msg: "${debrid_provider_label(provider)} requires an API key" }
+    }
+
+    let ids: Vec<str> = []
+    for s in cfg.sources { ids.push(s.id.clone()) }
+    let base = "${provider}-${slugify_id_part(label)}"
+    let new_id = unique_id(base, ids.view_of())
+    cfg.sources.push(DebridSourceRecord {
+        id: new_id.clone(),
+        provider,
+        label,
+        api_key,
+        endpoint_url,
+        enabled: inp.enabled,
+        status: "untested",
+        status_detail: "",
+        checked_at_ms: 0i64,
+    })
+    ldb.save_media_config(cfg)?
+    (cfg, new_id)
+}
+
+/// Removes a debrid/stream source by ID.
+pub fn LarkDb.delete_debrid_source(mut ldb: LarkDb, id: str) -> MediaConfigRecord needs { std.sys.Fs } fails { DbError } {
+    let cfg = ldb.get_media_config()?
+    let next: Vec<DebridSourceRecord> = []
+    for src in cfg.sources {
+        if src.id != id {
+            next.push(src.clone())
+        }
+    }
+    cfg.sources = next
+    ldb.save_media_config(cfg)?
+    cfg
+}
+
+/// Moves a debrid/stream source up (`delta < 0`) or down (`delta > 0`) in priority order.
+pub fn LarkDb.move_debrid_source(mut ldb: LarkDb, id: str, delta: i32) -> MediaConfigRecord needs { std.sys.Fs } fails { DbError } {
+    let cfg = ldb.get_media_config()?
+    let n = cfg.sources.len()
+    let idx: Option<u64> = .None
+    for i in 0u64..n {
+        if cfg.sources[i].id == id {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = idx else { return cfg }
+    if delta < 0i32 && pos > 0u64 {
+        let prev = cfg.sources[pos - 1u64].clone()
+        cfg.sources[pos - 1u64] = cfg.sources[pos].clone()
+        cfg.sources[pos] = prev
+        ldb.save_media_config(cfg)?
+    } else if delta > 0i32 && pos + 1u64 < n {
+        let next = cfg.sources[pos + 1u64].clone()
+        cfg.sources[pos + 1u64] = cfg.sources[pos].clone()
+        cfg.sources[pos] = next
+        ldb.save_media_config(cfg)?
+    }
+    cfg
+}
+
+/// Toggles whether a debrid/stream source participates in prioritized resolution.
+pub fn LarkDb.toggle_debrid_source(mut ldb: LarkDb, id: str, enabled: bool) -> MediaConfigRecord needs { std.sys.Fs } fails { DbError } {
+    let cfg = ldb.get_media_config()?
+    for i in 0u64..cfg.sources.len() {
+        if cfg.sources[i].id == id {
+            cfg.sources[i].enabled = enabled
+            ldb.save_media_config(cfg)?
+            break
+        }
+    }
+    cfg
+}
+
+/// Records the latest live health/account verification status for a debrid source.
+pub fn LarkDb.update_debrid_source_status(
+    mut ldb: LarkDb,
+    id: str,
+    status: str,
+    detail: str,
+    checked_at_ms: i64,
+) -> MediaConfigRecord needs { std.sys.Fs } fails { DbError } {
+    let cfg = ldb.get_media_config()?
+    for i in 0u64..cfg.sources.len() {
+        if cfg.sources[i].id == id {
+            cfg.sources[i].status = status.clone()
+            cfg.sources[i].status_detail = detail.clone()
+            cfg.sources[i].checked_at_ms = checked_at_ms
+            ldb.save_media_config(cfg)?
+            break
+        }
+    }
+    cfg
+}
+
+/// Adds or updates a cast receiver target, deduplicating by `(protocol, host, port)`
+/// when `id` is empty and preserving any stored AirPlay credentials.
+pub fn LarkDb.upsert_cast_target(
+    mut ldb: LarkDb,
+    inp: CastTargetInput,
+) -> (MediaConfigRecord, str) needs { std.sys.Fs } fails { DbError } {
+    let .Some(protocol) = normalize_cast_protocol(inp.protocol) else {
+        fail DbError.InvalidJson { msg: "unsupported cast protocol '${inp.protocol}'" }
+    }
+    let host = inp.host.trim()
+    if host.is_empty() {
+        fail DbError.InvalidJson { msg: "cast target host is required" }
+    }
+    let port = if inp.port == 0u16 { default_port_for_protocol(protocol) } else { inp.port }
+    let name = if inp.name.trim().is_empty() { host.clone() } else { inp.name.trim() }
+
+    let cfg = ldb.get_media_config()?
+    let req_id = inp.id.trim()
+    let match_idx: Option<u64> = .None
+    for i in 0u64..cfg.cast_targets.len() {
+        let cur = cfg.cast_targets[i]
+        if (!req_id.is_empty() && cur.id == req_id)
+            || (req_id.is_empty() && cur.protocol == protocol && cur.host == host && cur.port == port)
+        {
+            match_idx = .Some(i)
+            break
+        }
+    }
+
+    if match_idx is .Some(i) {
+        let prev = cfg.cast_targets[i].clone()
+        cfg.cast_targets[i] = CastTargetRecord {
+            id: prev.id.clone(),
+            name,
+            protocol,
+            host,
+            port,
+            location_url: if inp.location_url.trim().is_empty() { prev.location_url.clone() } else { inp.location_url.trim() },
+            model: if inp.model.trim().is_empty() { prev.model.clone() } else { inp.model.trim() },
+            device_id: if inp.device_id.trim().is_empty() { prev.device_id.clone() } else { inp.device_id.trim() },
+            station_id: inp.station_id.trim(),
+            enabled: inp.enabled,
+            airplay_requires_pin: inp.airplay_requires_pin || prev.airplay_requires_pin,
+            airplay_creds_json: prev.airplay_creds_json.clone(),
+        }
+        ldb.save_media_config(cfg)?
+        return (cfg, prev.id)
+    }
+
+    let ids: Vec<str> = []
+    for t in cfg.cast_targets { ids.push(t.id.clone()) }
+    let base = "${protocol}-${slugify_id_part(name)}"
+    let new_id = unique_id(base, ids.view_of())
+    cfg.cast_targets.push(CastTargetRecord {
+        id: new_id.clone(),
+        name,
+        protocol,
+        host,
+        port,
+        location_url: inp.location_url.trim(),
+        model: inp.model.trim(),
+        device_id: inp.device_id.trim(),
+        station_id: inp.station_id.trim(),
+        enabled: inp.enabled,
+        airplay_requires_pin: inp.airplay_requires_pin,
+        airplay_creds_json: "",
+    })
+    ldb.save_media_config(cfg)?
+    (cfg, new_id)
+}
+
+/// Removes a saved cast target by ID.
+pub fn LarkDb.delete_cast_target(mut ldb: LarkDb, id: str) -> MediaConfigRecord needs { std.sys.Fs } fails { DbError } {
+    let cfg = ldb.get_media_config()?
+    let next: Vec<CastTargetRecord> = []
+    for t in cfg.cast_targets {
+        if t.id != id {
+            next.push(t.clone())
+        }
+    }
+    cfg.cast_targets = next
+    ldb.save_media_config(cfg)?
+    cfg
+}
+
+/// Moves a saved cast target up (`delta < 0`) or down (`delta > 0`) in priority order.
+pub fn LarkDb.move_cast_target(mut ldb: LarkDb, id: str, delta: i32) -> MediaConfigRecord needs { std.sys.Fs } fails { DbError } {
+    let cfg = ldb.get_media_config()?
+    let n = cfg.cast_targets.len()
+    let idx: Option<u64> = .None
+    for i in 0u64..n {
+        if cfg.cast_targets[i].id == id {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = idx else { return cfg }
+    if delta < 0i32 && pos > 0u64 {
+        let prev = cfg.cast_targets[pos - 1u64].clone()
+        cfg.cast_targets[pos - 1u64] = cfg.cast_targets[pos].clone()
+        cfg.cast_targets[pos] = prev
+        ldb.save_media_config(cfg)?
+    } else if delta > 0i32 && pos + 1u64 < n {
+        let next = cfg.cast_targets[pos + 1u64].clone()
+        cfg.cast_targets[pos + 1u64] = cfg.cast_targets[pos].clone()
+        cfg.cast_targets[pos] = next
+        ldb.save_media_config(cfg)?
+    }
+    cfg
+}
+
+/// Toggles whether a saved cast target is enabled for casting.
+pub fn LarkDb.toggle_cast_target(mut ldb: LarkDb, id: str, enabled: bool) -> MediaConfigRecord needs { std.sys.Fs } fails { DbError } {
+    let cfg = ldb.get_media_config()?
+    for i in 0u64..cfg.cast_targets.len() {
+        if cfg.cast_targets[i].id == id {
+            cfg.cast_targets[i].enabled = enabled
+            ldb.save_media_config(cfg)?
+            break
+        }
+    }
+    cfg
+}
+
+/// Stores or clears paired AirPlay Ed25519 credentials for a saved cast target.
+pub fn LarkDb.set_cast_target_airplay_creds(
+    mut ldb: LarkDb,
+    id: str,
+    creds_json: str,
+) -> MediaConfigRecord needs { std.sys.Fs } fails { DbError } {
+    let cfg = ldb.get_media_config()?
+    for i in 0u64..cfg.cast_targets.len() {
+        if cfg.cast_targets[i].id == id {
+            cfg.cast_targets[i].airplay_creds_json = creds_json.trim()
+            ldb.save_media_config(cfg)?
+            break
+        }
+    }
+    cfg
+}
+
+/// Moves a casting protocol up (`delta < 0`) or down (`delta > 0`) in default tie-break priority.
+pub fn LarkDb.move_protocol_priority(mut ldb: LarkDb, protocol: str, delta: i32) -> MediaConfigRecord needs { std.sys.Fs } fails { DbError } {
+    let .Some(norm_proto) = normalize_cast_protocol(protocol) else {
+        fail DbError.InvalidJson { msg: "unsupported cast protocol '${protocol}'" }
+    }
+    let cfg = ldb.get_media_config()?
+    let list = normalize_protocol_priority(cfg.protocol_priority.view_of())
+    let idx: Option<u64> = .None
+    for i in 0u64..list.len() {
+        if list[i] == norm_proto {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = idx else { return cfg }
+    if delta < 0i32 && pos > 0u64 {
+        let prev = list[pos - 1u64].clone()
+        list[pos - 1u64] = list[pos].clone()
+        list[pos] = prev
+    } else if delta > 0i32 && pos + 1u64 < list.len() {
+        let next = list[pos + 1u64].clone()
+        list[pos + 1u64] = list[pos].clone()
+        list[pos] = next
+    }
+    cfg.protocol_priority = list
+    ldb.save_media_config(cfg)?
+    cfg
+}
+
+/// Updates stream selection preferences (`prefer_cached_only`, `max_quality`).
+pub fn LarkDb.patch_media_prefs(
+    mut ldb: LarkDb,
+    prefer_cached_only: Option<bool>,
+    max_quality: Option<str>,
+) -> MediaConfigRecord needs { std.sys.Fs } fails { DbError } {
+    let cfg = ldb.get_media_config()?
+    if prefer_cached_only is .Some(v) {
+        cfg.prefer_cached_only = v
+    }
+    if max_quality is .Some(q) {
+        cfg.max_quality = normalize_max_quality(q)
+    }
+    ldb.save_media_config(cfg)?
+    cfg
+}

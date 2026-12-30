@@ -288,3 +288,81 @@ test "lark_wasm: View.memo preserves SSR/resume and updates when snapshot/calend
     let n3 = host.settle(dirty, on, draw, mut out)
     assert n3 > 0u32
 }
+
+test "lark_wasm: Media tab renders priority lists, toggles secret visibility, and dispatches media API fetches" {
+    let init_json = r#"{
+        "token": "tok-media",
+        "active_tab": "media",
+        "member_name": "Sam",
+        "snapshot": {
+            "household": {"voice":"edwin","weather_location":"Perth","weather_lat":"","weather_lon":""},
+            "stations": [{"id":"living","name":"Living Room","online":true}],
+            "timers": [],
+            "memories": [],
+            "media": {
+                "sources": [
+                    {"id":"pm-1","provider":"premiumize","label":"Home PM","has_api_key":true,"key_hint":"••••9876","endpoint_hint":"","enabled":true,"status":"ok","status_detail":"Premium active","checked_at_ms":1000},
+                    {"id":"tb-1","provider":"torbox","label":"TorBox","has_api_key":true,"key_hint":"••••4321","endpoint_hint":"","enabled":true,"status":"untested","status_detail":"","checked_at_ms":0}
+                ],
+                "cast_targets": [
+                    {"id":"ap-1","name":"Apple TV","protocol":"airplay","host":"192.168.8.135","port":7000,"location_url":"","model":"AppleTV14,1","device_id":"","station_id":"living","enabled":true,"airplay_requires_pin":true,"airplay_paired":false}
+                ],
+                "protocol_priority": ["dlna","airplay","cast"],
+                "prefer_cached_only": true,
+                "max_quality": "2160p"
+            }
+        }
+    }"#
+    let st = init_state(init_json)
+    assert st.active_tab == "media"
+    assert tab_index("media") == 4u8
+    assert tab_name(4u8) == "media"
+    assert tab_index("settings") == 5u8
+
+    // 1. SSR renders Media tab with priority lists, badges, and masked secret hints
+    let v0 = web.View.new<Msg>()
+    draw(st, mut v0)
+    let html0 = v0.render_html(.Static)
+    assert html0.contains("Stream &amp; Debrid Sources")
+    assert html0.contains("Cast Targets &amp; Discovery")
+    assert html0.contains("Protocol Priority &amp; Stream Preferences")
+    assert html0.contains("••••9876")
+    assert html0.contains("NEEDS PIN")
+    assert html0.contains("role=\"status\"")
+    assert html0.contains("type=\"password\"")
+
+    // 2. Toggle secret reveal flips password input to plain text with aria-pressed="true"
+    let cmds = web.Cmds.new<Msg>()
+    assert on(mut st, .MediaSrcKeyReveal, web.Event.empty(), mut cmds)
+    assert st.src_key_visible
+    let v1 = web.View.new<Msg>()
+    draw(st, mut v1)
+    let html1 = v1.render_html(.Static)
+    assert html1.contains("aria-pressed=\"true\"")
+
+    // 3. Move TorBox up dispatches POST /remote/api/media/sources/move and updates single status notice
+    let cmds2 = web.Cmds.new<Msg>()
+    assert on(mut st, .MediaSrcMove(1u32, -1i8), web.Event.empty(), mut cmds2)
+    assert st.media_req != 0u32
+    assert st.media_notice.contains("Moved TorBox to priority 1 of 2")
+
+    // 4. Discover + AirPlay PIN pair flows update state cleanly on FetchOk
+    let cmds3 = web.Cmds.new<Msg>()
+    assert on(mut st, .MediaDiscover, web.Event.empty(), mut cmds3)
+    assert st.discover_in_flight
+    let disc_id = st.discover_req
+    let disc_reply = web.FetchReply {
+        status: 200u32,
+        body: r#"{"ok":true,"devices":[{"name":"Living Room TV","protocol":"dlna","host":"192.168.8.113","port":52323,"location_url":"http://192.168.8.113:52323/MediaRenderer.xml","model":"KD-75X80J","manufacturer":"Sony","device_id":"u1","airplay_requires_pin":false,"features_summary":"UPnP AVTransport"}]}"#,
+    }
+    let cmds4 = web.Cmds.new<Msg>()
+    assert notify(mut st, .FetchOk(disc_id, disc_reply), mut cmds4)
+    assert !st.discover_in_flight
+    assert st.discovered.len() == 1u64
+    assert st.discovered[0u64].name == "Living Room TV"
+
+    let cmds5 = web.Cmds.new<Msg>()
+    assert on(mut st, .MediaPairStart(0u32), web.Event.empty(), mut cmds5)
+    assert st.pair_target_id == "ap-1"
+    assert st.pair_in_flight
+}

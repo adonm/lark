@@ -448,6 +448,7 @@ priv layer LarkExchange(
     limiters: Shared<ApiLimiters>,
     ctrl: http.ServerHandle,
     streams: Shared<Mutex<Map<u64, SseStreamState>>>,
+    pair_slot: Shared<Mutex<Option<lark_core.AirPlayPinSession>>>,
 ): http.Exchange
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel } {
 
@@ -482,7 +483,7 @@ priv layer LarkExchange(
         }
         let r = Shared.with_mutex(router_box) { mut rb => rb.share() }
         defer lark_core.Router.release(move r)
-        let resp = dispatch_request(config, r, lark_req)
+        let resp = dispatch_request(config, r, pair_slot, lark_req)
         match move resp {
             .Sse { scope_id, raw_token } => {
                 let fid = meta.conn_id.raw()
@@ -633,6 +634,10 @@ pub fn HttpServer.serve(move srv: HttpServer)
 
     let streams: Shared<Mutex<Map<u64, SseStreamState>>> = Shared.new_mutex(Map.new())
     defer Shared.release_mutex(move streams)
+    let pair_slot: Shared<Mutex<Option<lark_core.AirPlayPinSession>>> = Shared.new_mutex(.None)
+    defer Shared.release_mutex_with(move pair_slot) { move opt =>
+        if move opt is .Some(sess) { lark_core.airplay_pair_cancel(move sess) }
+    }
     let router_box: Shared<Mutex<lark_core.Router>> = Shared.new_mutex(router.share())
     defer Shared.release_mutex_with(move router_box) { move r =>
         lark_core.Router.release(move r)
@@ -647,7 +652,7 @@ pub fn HttpServer.serve(move srv: HttpServer)
             run_sse_notifier_watcher(handle.share(), ready.share(), watch_router_slot.share())
         }
         provide {
-            LarkExchange(config, router_box, limiters, handle, streams),
+            LarkExchange(config, router_box, limiters, handle, streams, pair_slot),
             LarkTicker(ready, handle),
             http.SseHub.None,
             http.WorkerLane.None,

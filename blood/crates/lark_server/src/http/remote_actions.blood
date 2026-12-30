@@ -44,6 +44,8 @@ pub fn normalize_remote_tab(tab_raw: str) -> str {
         "notes"
     } else if t == "history" {
         "history"
+    } else if t == "media" {
+        "media"
     } else if t == "settings" {
         "settings"
     } else {
@@ -80,7 +82,7 @@ pub fn handle_remote_form_action(
     router: lark_core.Router,
     req: HttpRequest,
 ) -> HttpResponse
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel }
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel }
     fails { HttpError } {
     if req.header("sec-fetch-site") is .Some(site_raw) {
         let site = std.text.ascii_lower_str(site_raw.trim())
@@ -347,6 +349,138 @@ pub fn handle_remote_form_action(
         }
     }
 
+    if action == "media_source_save" {
+        let id = form_field(fields.view_of(), "id").trim()
+        let provider = form_field(fields.view_of(), "provider").trim()
+        let label = form_field(fields.view_of(), "label").trim()
+        let api_key = form_field(fields.view_of(), "api_key").trim()
+        let endpoint_url = form_field(fields.view_of(), "endpoint_url").trim()
+        match (try router.upsert_debrid_source(lark_db.DebridSourceInput {
+            id,
+            provider,
+            label,
+            api_key,
+            endpoint_url,
+            enabled: true,
+        })) {
+            .Ok(_) => return prg_redirect("media", "ok", "Stream source saved."),
+            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+        }
+    }
+
+    if action == "media_source_delete" {
+        let id = form_field(fields.view_of(), "id").trim()
+        match (try router.delete_debrid_source(id)) {
+            .Ok(_) => return prg_redirect("media", "ok", "Stream source removed."),
+            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+        }
+    }
+
+    if action == "media_source_move" {
+        let id = form_field(fields.view_of(), "id").trim()
+        let dir = form_field(fields.view_of(), "direction").trim()
+        let delta: i32 = if dir == "up" { -1i32 } else { 1i32 }
+        match (try router.move_debrid_source(id, delta)) {
+            .Ok(_) => return prg_redirect("media", "ok", "Stream source priority updated."),
+            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+        }
+    }
+
+    if action == "media_source_toggle" {
+        let id = form_field(fields.view_of(), "id").trim()
+        let enabled = form_field(fields.view_of(), "enabled").trim() == "1"
+        match (try router.toggle_debrid_source(id, enabled)) {
+            .Ok(_) => return prg_redirect("media", "ok", if enabled { "Stream source enabled." } else { "Stream source paused." }),
+            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+        }
+    }
+
+    if action == "media_source_test" {
+        let id = form_field(fields.view_of(), "id").trim()
+        match (try router.test_debrid_source(id)) {
+            .Ok((out, _)) => return prg_redirect("media", if out.ok { "ok" } else { "error" }, out.detail),
+            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+        }
+    }
+
+    if action == "media_target_save" {
+        let id = form_field(fields.view_of(), "id").trim()
+        let name = form_field(fields.view_of(), "name").trim()
+        let protocol = form_field(fields.view_of(), "protocol").trim()
+        let host = form_field(fields.view_of(), "host").trim()
+        let port_raw = form_field(fields.view_of(), "port").trim()
+        let port: u16 = if port_raw.is_empty() {
+            0u16
+        } else {
+            let p_u64 = try { std.num.parse_u64(port_raw)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+            if p_u64 > 65535u64 { 0u16 } else { p_u64.to_u16() }
+        }
+        let location_url = form_field(fields.view_of(), "location_url").trim()
+        let model = form_field(fields.view_of(), "model").trim()
+        let station_id = form_field(fields.view_of(), "station_id").trim()
+        let enabled_raw = form_field(fields.view_of(), "enabled").trim()
+        let enabled = enabled_raw != "0"
+        match (try router.upsert_cast_target(lark_db.CastTargetInput {
+            id,
+            name,
+            protocol,
+            host,
+            port,
+            location_url,
+            model,
+            station_id,
+            enabled,
+        })) {
+            .Ok(_) => return prg_redirect("media", "ok", "Cast target saved."),
+            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+        }
+    }
+
+    if action == "media_target_delete" {
+        let id = form_field(fields.view_of(), "id").trim()
+        match (try router.delete_cast_target(id)) {
+            .Ok(_) => return prg_redirect("media", "ok", "Cast target removed."),
+            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+        }
+    }
+
+    if action == "media_target_move" {
+        let id = form_field(fields.view_of(), "id").trim()
+        let dir = form_field(fields.view_of(), "direction").trim()
+        let delta: i32 = if dir == "up" { -1i32 } else { 1i32 }
+        match (try router.move_cast_target(id, delta)) {
+            .Ok(_) => return prg_redirect("media", "ok", "Cast target priority updated."),
+            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+        }
+    }
+
+    if action == "media_target_toggle" {
+        let id = form_field(fields.view_of(), "id").trim()
+        let enabled = form_field(fields.view_of(), "enabled").trim() == "1"
+        match (try router.toggle_cast_target(id, enabled)) {
+            .Ok(_) => return prg_redirect("media", "ok", if enabled { "Cast target enabled." } else { "Cast target paused." }),
+            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+        }
+    }
+
+    if action == "media_protocol_move" {
+        let protocol = form_field(fields.view_of(), "protocol").trim()
+        let dir = form_field(fields.view_of(), "direction").trim()
+        let delta: i32 = if dir == "up" { -1i32 } else { 1i32 }
+        match (try router.move_protocol_priority(protocol, delta)) {
+            .Ok(_) => return prg_redirect("media", "ok", "Protocol priority updated."),
+            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+        }
+    }
+
+    if action == "media_prefs_save" {
+        let max_q = form_field(fields.view_of(), "max_quality").trim()
+        let cached_only = form_field(fields.view_of(), "prefer_cached_only").trim() == "1"
+        match (try router.patch_media_prefs(.Some(cached_only), .Some(max_q))) {
+            .Ok(_) => return prg_redirect("media", "ok", "Stream preferences saved."),
+            .Err(e) => return prg_redirect("media", "error", map_db_error(e).message),
+        }
+    }
     if action == "revoke" {
         let _ = match (try router.remote_revoke(scope.contact)) {
             .Ok(n) => n,

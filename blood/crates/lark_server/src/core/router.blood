@@ -765,6 +765,11 @@ pub fn Router.snapshot(
             })
         }
 
+        let media_pub = match (try st.db.get_media_config()) {
+            .Ok(mc) => mc.to_public(),
+            .Err(_) => lark_db.MediaConfigPublic {},
+        }
+
         let models_opt: Option<RemoteModelsSnapshot> = match (try lark_llm.load_model_config(mut st.db, st.env_models)) {
             .Ok(mv) => .Some(RemoteModelsSnapshot {
                 primary: mv.primary,
@@ -791,6 +796,7 @@ pub fn Router.snapshot(
             memories,
             voices: voice_options_all(),
             models: models_opt,
+            media: media_pub,
         }
     }
 }

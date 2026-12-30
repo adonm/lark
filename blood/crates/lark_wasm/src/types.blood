@@ -61,11 +61,65 @@ pub struct MemoryView {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct DebridSourceView {
+    pub id: str = ""
+    pub provider: str = ""
+    pub label: str = ""
+    pub has_api_key: bool = false
+    pub key_hint: str = ""
+    pub endpoint_hint: str = ""
+    pub enabled: bool = true
+    pub status: str = "untested"
+    pub status_detail: str = ""
+    pub checked_at_ms: i64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CastTargetView {
+    pub id: str = ""
+    pub name: str = ""
+    pub protocol: str = ""
+    pub host: str = ""
+    pub port: u16 = 0u16
+    pub location_url: str = ""
+    pub model: str = ""
+    pub device_id: str = ""
+    pub station_id: str = ""
+    pub enabled: bool = true
+    pub airplay_requires_pin: bool = false
+    pub airplay_paired: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaConfigView {
+    pub sources: Vec<DebridSourceView> = []
+    pub cast_targets: Vec<CastTargetView> = []
+    pub protocol_priority: Vec<str> = ["dlna", "airplay", "cast"]
+    pub prefer_cached_only: bool = true
+    pub max_quality: str = "2160p"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DiscoveredDeviceView {
+    pub name: str = ""
+    pub protocol: str = "dlna"
+    pub host: str = ""
+    pub port: u16 = 0u16
+    pub location_url: str = ""
+    pub model: str = ""
+    pub manufacturer: str = ""
+    pub device_id: str = ""
+    pub airplay_requires_pin: bool = false
+    pub features_summary: str = ""
+}
+
+@derive(Eq, Show, std.Json)
 pub struct SnapshotView {
     pub household: HouseholdView = HouseholdView {}
     pub stations: Vec<StationView> = []
     pub timers: Vec<TimerView> = []
     pub memories: Vec<MemoryView> = []
+    pub media: MediaConfigView = MediaConfigView {}
 }
 
 @derive(Eq, Show, std.Json)
@@ -307,4 +361,92 @@ pub struct TapRequestView {
 pub struct VoiceRequestView {
     pub station: str = ""
     pub pcm16_b64: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaActionReplyView {
+    pub ok: bool = false
+    pub message: str = ""
+    pub error: str = ""
+    pub detail: str = ""
+    pub media: Option<MediaConfigView> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DiscoverReplyView {
+    pub ok: bool = false
+    pub error: str = ""
+    pub devices: Vec<DiscoveredDeviceView> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AirPlayPairStartReplyView {
+    pub ok: bool = false
+    pub target_id: str = ""
+    pub host: str = ""
+    pub port: u16 = 0u16
+    pub message: str = ""
+    pub error: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SourceSavePayload {
+    pub provider: str = ""
+    pub label: str = ""
+    pub api_key: str = ""
+    pub endpoint_url: str = ""
+    pub r#test: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IdDirectionPayload {
+    pub id: str = ""
+    pub direction: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IdEnabledPayload {
+    pub id: str = ""
+    pub enabled: bool = true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IdOnlyPayload {
+    pub id: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TargetSavePayload {
+    pub name: str = ""
+    pub protocol: str = ""
+    pub host: str = ""
+    pub port: u16 = 0u16
+    pub location_url: str = ""
+    pub model: str = ""
+    pub device_id: str = ""
+    pub station_id: str = ""
+    pub airplay_requires_pin: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProtocolMovePayload {
+    pub protocol: str = ""
+    pub direction: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaPrefsPayload {
+    pub prefer_cached_only: bool = true
+    pub max_quality: str = "2160p"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AirPlayPairStartPayload {
+    pub target_id: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AirPlayPairFinishPayload {
+    pub target_id: str = ""
+    pub pin: str = ""
 }

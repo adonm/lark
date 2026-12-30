@@ -332,6 +332,10 @@ priv fn handle_remote_api_get(
         return HttpResponse.json(200u16, build_remote_calendar_json(router))
     }
 
+    if name == "media" {
+        return handle_remote_media_get(router)
+    }
+
     fail http_error(404u16, "Not found")
 }
 
@@ -396,6 +400,7 @@ priv fn calendar_dup_key(start_date: str, start_time: str, title: str) -> str {
 
 priv fn handle_remote_api_mutation(
     router: lark_core.Router,
+    pair_slot: view Shared<Mutex<Option<lark_core.AirPlayPinSession>>>,
     req: HttpRequest,
     name: str,
 ) -> HttpResponse
@@ -403,6 +408,11 @@ priv fn handle_remote_api_mutation(
     fails { HttpError } {
     let scope = enforce_remote_mutation(router, req)?
     let method = req.method
+
+    if name.starts_with("media/") {
+        let sub_v: view str = name[6u64..name.len()]
+        return handle_remote_media_mutation(router, pair_slot, req, sub_v.to_owned())?
+    }
 
     // --- POST /remote/api/say ---
     if name == "say" && method == "POST" {
@@ -876,6 +886,7 @@ priv fn handle_remote_api_mutation(
 pub fn handle_remote(
     _config: HttpConfig,
     router: lark_core.Router,
+    pair_slot: view Shared<Mutex<Option<lark_core.AirPlayPinSession>>>,
     req: HttpRequest,
 ) -> HttpResponse
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel }
@@ -893,7 +904,7 @@ pub fn handle_remote(
         let resp = if method == "GET" || method == "HEAD" {
             handle_remote_api_get(router, req, name)?
         } else {
-            handle_remote_api_mutation(router, req, name)?
+            handle_remote_api_mutation(router, pair_slot, req, name)?
         }
         return with_referrer_policy(move resp)
     }

@@ -107,6 +107,7 @@ pub struct RemoteSnapshot {
     pub memories: Vec<RemoteMemoryEntry>,
     pub voices: Vec<VoiceOption>,
     pub models: Option<RemoteModelsSnapshot> = .None,
+    pub media: lark_db.MediaConfigPublic = lark_db.MediaConfigPublic {},
 }
 
 /// One conversation history message inside `HistoryPage`.
@@ -325,6 +326,8 @@ pub fn RemoteSnapshot.to_json(snap: RemoteSnapshot) -> str {
         w.field("defaults", ms.defaults)
         w.end_object()
     }
+
+    w.field("media", snap.media)
 
     w.end_object()
     w.finish()

@@ -720,3 +720,121 @@ test "http: /remote station cards render inline SVG battery icon with state and 
     assert !out.contains("Primary User")
     assert !out.contains("Auto-listen")
 }
+
+test "http: /remote Media tab SSR, /remote/api/media* setup & prioritisation, and PRG actions" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()), onnx.NoGpuAccel } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Prefix { prefix: "/api/account/info" },
+            200u16,
+            r#"{"status":"success","customer_id":"77","premium_until":1999999999,"limit_used":0.05,"space_used":0}"#,
+        )
+        let tmp = std.r#test.TempDir.with_prefix("lark-http-media")?
+        defer { let _ = try tmp.close() }
+        let db = open_seeded_db(std.path.join(tmp.path(), "lark.db"))?
+        let router = lark_core.Router.new(lark_core.RouterConfig { data_dir: tmp.path().clone() }, move db)
+        defer lark_core.Router.release(move router)
+        let link = router.remote_issue_local("sam@example.org", "Sam")?
+        let tok = match (try std.text.split_once(link, "token=")) {
+            .Ok(p) => p.after,
+            .Err(_) => "",
+        }
+
+        let cfg = HttpConfig { host: "127.0.0.1", port: 0u16, admin_token: "adm-tok", data_dir: tmp.path().clone() }
+        let srv = HttpServer.start(cfg, router.share())?
+        let port = srv.bound_port()
+        let handle = srv.handle()
+        defer handle.release()
+        let srv_slot = srv.into_slot()
+        defer release_slot(move srv_slot)
+
+        let base = "http://127.0.0.1:${port}"
+        let hdrs: [(str, str); 2] = [
+            ("X-Lark-Remote-Token", tok.clone()),
+            ("Content-Type", "application/json"),
+        ]
+
+        let res: (bool, std.Result<Option<str>, HttpError>) = scope {
+            let t_srv = fork { serve_slot(srv_slot.share()) }
+            let ok_ready = handle.wait_ready(3_000_000_000u64)
+            let check_res: std.Result<Option<str>, HttpError> = try {
+                // 1. Add Premiumize + TorBox via JSON API (testing PM immediately against stub)
+                let r1 = do_http(.Post, "${base}/remote/api/media/sources", hdrs, .Some(
+                    r#"{"provider":"premiumize","label":"Home PM","api_key":"secret_pm_5555","test":true}"#,
+                ))?
+                let r2 = do_http(.Post, "${base}/remote/api/media/sources", hdrs, .Some(
+                    r#"{"provider":"torbox","label":"Backup TB","api_key":"secret_tb_6666"}"#,
+                ))?
+                let b1 = parse_json_body(r1)?
+                let b2 = parse_json_body(r2)?
+                let id_tb = match b2.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+
+                // 2. Move TorBox above Premiumize
+                let r_mv = do_http(.Post, "${base}/remote/api/media/sources/move", hdrs, .Some(
+                    "{\"id\":\"${id_tb}\",\"direction\":\"up\"}",
+                ))?
+                let b_mv_txt = std.text.from_utf8_lossy(r_mv.bytes())
+
+                // 3. Add two cast targets & reorder + move protocol priority + prefs
+                let r_t1 = do_http(.Post, "${base}/remote/api/media/targets", hdrs, .Some(
+                    r#"{"name":"Living Room TV","protocol":"dlna","host":"192.168.8.113","port":52323}"#,
+                ))?
+                let r_t2 = do_http(.Post, "${base}/remote/api/media/targets", hdrs, .Some(
+                    r#"{"name":"Apple TV","protocol":"airplay","host":"192.168.8.135","port":7000,"airplay_requires_pin":true}"#,
+                ))?
+                let b_t2 = parse_json_body(r_t2)?
+                let id_atv = match b_t2.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let r_tmv = do_http(.Post, "${base}/remote/api/media/targets/move", hdrs, .Some(
+                    "{\"id\":\"${id_atv}\",\"direction\":\"up\"}",
+                ))?
+                let r_pmv = do_http(.Post, "${base}/remote/api/media/protocols/move", hdrs, .Some(
+                    r#"{"protocol":"airplay","direction":"up"}"#,
+                ))?
+                let r_prefs = do_http(.Post, "${base}/remote/api/media/prefs", hdrs, .Some(
+                    r#"{"prefer_cached_only":false,"max_quality":"1080p"}"#,
+                ))?
+
+                // 4. Fetch GET /remote/api/media and GET /remote?tab=media SSR HTML
+                let r_get = do_http(.Get, "${base}/remote/api/media", [("X-Lark-Remote-Token", tok.clone())], .None)?
+                let get_txt = std.text.from_utf8_lossy(r_get.bytes())
+
+                let r_html = do_http(.Get, "${base}/remote?tab=media&token=${tok}", [], .None)?
+                let html_txt = std.text.from_utf8_lossy(r_html.bytes())
+
+                // 5. PRG zero-JS form action on /remote/action
+                let form_body = "csrf_token=${tok}&action=media_prefs_save&tab=media&max_quality=720p&prefer_cached_only=1"
+                let r_prg = do_http(
+                    .Post,
+                    "${base}/remote/action",
+                    [("Content-Type", "application/x-www-form-urlencoded"), ("Cookie", "lark_remote=${tok}")],
+                    .Some(form_body),
+                )?
+
+                let diag: Option<str> = if r1.status != 200u16 || r2.status != 200u16 {
+                    .Some("source create failed: r1=${r1.status} r2=${r2.status}")
+                } else if !(match b1.get_view("test_ok") { .Some(v) => v.as_bool() ?? false, .None => false }) {
+                    .Some("expected test_ok=true on PM stub")
+                } else if r_mv.status != 200u16 || !b_mv_txt.contains("Backup TB") {
+                    .Some("source move failed: ${r_mv.status}")
+                } else if r_t1.status != 200u16 || r_t2.status != 200u16 || r_tmv.status != 200u16 || r_pmv.status != 200u16 || r_prefs.status != 200u16 {
+                    .Some("target/proto/prefs mutation failed")
+                } else if r_get.status != 200u16 || get_txt.contains("secret_pm_5555") || get_txt.contains("secret_tb_6666") || !get_txt.contains("••••5555") {
+                    .Some("GET /remote/api/media leaked secret or missing mask: ${get_txt}")
+                } else if r_html.status != 200u16 || !html_txt.contains("Stream &amp; Debrid Sources") || html_txt.contains("secret_pm_5555") {
+                    .Some("SSR /remote?tab=media failed or leaked secret")
+                } else if r_prg.status != 303u16 {
+                    .Some("PRG expected 303, got ${r_prg.status}")
+                } else {
+                    .None
+                }
+                diag
+            }
+            handle.shutdown()
+            std.tasks.Task.join_ok(move t_srv)
+            (ok_ready, check_res)
+        }
+        assert res.0
+        let err_opt = res.1?
+        assert (err_opt ?? "") == ""
+    }
+}

@@ -1803,3 +1803,108 @@ test "core: follow-up disables preemptive speculation and [silent] side-talk ski
         assert hist_count == 0u64
     }
 }
+
+test "media: multi-debrid live verification (Premiumize, TorBox, Real-Debrid, AllDebrid, Stremio)" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Prefix { prefix: "/api/account/info" },
+            200u16,
+            r#"{"status":"success","customer_id":"123","premium_until":1900000000,"limit_used":0.18,"space_used":1024}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Prefix { prefix: "/v1/api/user/me" },
+            200u16,
+            r#"{"success":true,"data":{"email":"family@example.org","plan":2}}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Prefix { prefix: "/rest/1.0/user" },
+            200u16,
+            r#"{"username":"alice","type":"premium","premium":1728000}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Prefix { prefix: "/v4/user" },
+            200u16,
+            r#"{"status":"success","data":{"user":{"username":"bob","isPremium":true}}}"#,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Prefix { prefix: "/abc/manifest.json" },
+            200u16,
+            r#"{"id":"org.comet","name":"Comet","version":"1.2.0","resources":["stream"]}"#,
+        )
+
+        let r_pm = test_debrid_source(lark_db.DebridSourceRecord { provider: "premiumize", api_key: "k1" })
+        assert r_pm.ok && r_pm.status == "ok" && r_pm.detail.contains("18%")
+
+        let r_tb = test_debrid_source(lark_db.DebridSourceRecord { provider: "torbox", api_key: "k2" })
+        assert r_tb.ok && r_tb.status == "ok" && r_tb.detail.contains("Pro")
+
+        let r_rd = test_debrid_source(lark_db.DebridSourceRecord { provider: "realdebrid", api_key: "k3" })
+        assert r_rd.ok && r_rd.status == "ok" && r_rd.detail.contains("20d")
+
+        let r_ad = test_debrid_source(lark_db.DebridSourceRecord { provider: "alldebrid", api_key: "k4" })
+        assert r_ad.ok && r_ad.status == "ok" && r_ad.detail.contains("bob")
+
+        let r_st = test_debrid_source(lark_db.DebridSourceRecord {
+            provider: "stremio",
+            endpoint_url: "https://comet.example.org/abc",
+        })
+        assert r_st.ok && r_st.status == "ok" && r_st.detail.contains("Comet v1.2.0")
+    }
+}
+
+test "media: SSDP/XML parser and Router media CRUD + SSE version bump + secret redaction" {
+    let ssdp_raw = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.8.113:52323/MediaRenderer.xml\r\nUSN: uuid:bravia-1\r\nSERVER: Sony/1.0\r\n\r\n"
+    let hit = parse_ssdp_packet(std.bytes.of_str(ssdp_raw).view_of())
+    assert hit is .Some(h) && h.location == "http://192.168.8.113:52323/MediaRenderer.xml"
+    assert extract_xml_tag("<device><friendlyName>Living Room &amp; TV</friendlyName></device>", "friendlyName") == "Living Room & TV"
+    assert parse_airplay_features("0x7F8AD0,0x18BCF46") == (0x7F8AD0u64 | (0x18BCF46u64 << 32u64))
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = lark_db.LarkDb.open("/mem/router_media.db")?
+        let router = Router.new(RouterConfig {}, move db)
+        defer Router.release(move router)
+
+        let v0 = router.subscribe_version()
+        let (pub1, id1) = router.upsert_debrid_source(lark_db.DebridSourceInput {
+            provider: "premiumize",
+            label: "Primary PM",
+            api_key: "super_secret_pm_1234",
+        })?
+        assert router.subscribe_version() > v0
+        assert pub1.sources.len() == 1u64
+        assert pub1.sources[0u64].key_hint == "••••1234"
+
+        let (_, id2) = router.upsert_debrid_source(lark_db.DebridSourceInput {
+            provider: "torbox",
+            label: "Backup TorBox",
+            api_key: "tb_secret_9999",
+        })?
+        let reordered = router.move_debrid_source(id2, -1i32)?
+        assert reordered.sources[0u64].id == id2
+        assert reordered.sources[1u64].id == id1
+
+        let (_, tid) = router.upsert_cast_target(lark_db.CastTargetInput {
+            name: "Living Room Apple TV",
+            protocol: "airplay",
+            host: "192.168.8.135",
+            port: 7000u16,
+            airplay_requires_pin: true,
+        })?
+        let ep = router.get_airplay_target_endpoint(tid)
+        assert ep == .Some(("192.168.8.135", 7000u16))
+        let paired = router.save_cast_target_airplay_creds(tid, "{\"client_private_key\":\"abcd\"}")?
+        assert paired.cast_targets[0u64].airplay_paired
+
+        let snap_json = router.snapshot().to_json()
+        assert snap_json.contains("\"media\":")
+        assert snap_json.contains("••••1234")
+        assert !snap_json.contains("super_secret_pm_1234")
+        assert !snap_json.contains("tb_secret_9999")
+        assert !snap_json.contains("abcd")
+    }
+}
