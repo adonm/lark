@@ -106,8 +106,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      BLOOD_ESP_REV: 2346a488e07acebb422e3d712d800937848a69ec
-      BLOOD_ESP_SEED_VERSION: '0.0.26'
+      BLOOD_ESP_REV: 85108660c35f5a1e092b6a7aaa0790ce5206ee1c
       BLOOD_VERSION: '0.0.28'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -150,12 +149,6 @@ jobs:
           key: ${{ runner.os }}-blood-pkgs-v3-${{ hashFiles('blood/package.lock') }}
           restore-keys: |
             ${{ runner.os }}-blood-pkgs-v3-
-      - name: Cache Xtensa Blood seed toolchain
-        id: blood-esp-seed-cache
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ~/.blood/toolchains/v${{ env.BLOOD_ESP_SEED_VERSION }}
-          key: ${{ runner.os }}-blood-v${{ env.BLOOD_ESP_SEED_VERSION }}-v2
       - name: Build lark CLI
         run: |
           cd blood
@@ -168,11 +161,10 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ~/.blood/blood-esp
-          key: ${{ runner.os }}-blood-esp-${{ env.BLOOD_ESP_REV }}-seed-${{ env.BLOOD_ESP_SEED_VERSION }}
+          key: ${{ runner.os }}-blood-esp-${{ env.BLOOD_ESP_REV }}-seed-${{ env.BLOOD_VERSION }}
       - name: Build Xtensa Blood compiler (blood-esp)
         env:
           CACHE_HIT: ${{ steps.blood-esp-cache.outputs.cache-hit }}
-          SEED_CACHE_HIT: ${{ steps.blood-esp-seed-cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           dest="$HOME/.blood/blood-esp"
@@ -181,18 +173,9 @@ jobs:
             mkdir -p "$dest"
             work="$(mktemp -d "$RUNNER_TEMP/blood-esp.XXXXXX")"
             trap 'rm -rf "$work"' EXIT
-            seed="$HOME/.blood/toolchains/v$BLOOD_ESP_SEED_VERSION"
-            if [[ "$SEED_CACHE_HIT" != "true" || ! -x "$seed/blood" || ! -s "$seed/std-store/sysroot.k2" ]]; then
-              rm -rf "$seed"
-              mkdir -p "$seed"
-              seed_archive="$RUNNER_TEMP/blood-$BLOOD_ESP_SEED_VERSION-linux-x86_64.tar.gz"
-              curl -fsSL -o "$seed_archive" \
-                "https://github.com/anomalyco/blood/releases/download/v$BLOOD_ESP_SEED_VERSION/blood-$BLOOD_ESP_SEED_VERSION-linux-x86_64.tar.gz"
-              printf '%s  %s\n' \
-                '48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6' \
-                "$seed_archive" | sha256sum -c -
-              tar -xzf "$seed_archive" -C "$seed"
-            fi
+            seed="$HOME/.blood/toolchains/v$BLOOD_VERSION"
+            test -x "$seed/blood"
+            test -s "$seed/std-store/sysroot.k2"
             src="$work/src"
             git init "$src"
             git -C "$src" remote add origin https://github.com/adonm/blood.git
