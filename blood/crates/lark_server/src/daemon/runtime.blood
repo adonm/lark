@@ -1399,12 +1399,14 @@ pub fn Daemon.run(move d: Daemon)
         let ka_ticks: u64 = 0u64
         while !flags_stopping(flags) && !http_handle.is_done() {
             let _ = wait_stop_slice(flags, STOP_POLL_NS)
+            let _ = router.tick_media_checkpoints()
             ka_ticks += 1u64
             if ka_ticks >= 10u64 {
                 ka_ticks = 0u64
                 router.keepalive_media_sessions()
             }
         }
+        let _ = router.flush_media_checkpoints()
 
         signal_daemon_stop(flags, http_handle, proxy_handle, router, edge)
 

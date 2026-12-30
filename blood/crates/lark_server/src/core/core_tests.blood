@@ -2295,3 +2295,218 @@ test "media: media_discover_cached serves 15-second cached LAN discovery results
         assert hit == sample
     }
 }
+
+priv fn test_request_body_text(body: http.ClientBody) -> str {
+    match body {
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_slice(data.view_of()) ?? "",
+        .Empty => "",
+    }
+}
+
+priv fn register_dlna_playback_stubs(av_status: u16, av_transport_xml: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on(
+        .Get,
+        .Exact { path: "/MediaRenderer.xml" },
+        200u16,
+        r#"<?xml version="1.0"?><root><device><friendlyName>Living Room TV</friendlyName><manufacturer>Sony</manufacturer><modelName>KD-75X80J</modelName><UDN>uuid:bravia-1</UDN><serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/upnp/control/AVTransport</controlURL></service><service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>/upnp/control/RenderingControl</controlURL></service><service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType><controlURL>/upnp/control/ConnectionManager</controlURL></service></serviceList></device></root>"#,
+    )
+    http.ClientStubCtrl.on(
+        .Post,
+        .Exact { path: "/upnp/control/ConnectionManager" },
+        200u16,
+        r#"<s:Envelope><s:Body><u:GetProtocolInfoResponse><Sink>http-get:*:video/x-matroska:*,http-get:*:video/mp4:*</Sink></u:GetProtocolInfoResponse></s:Body></s:Envelope>"#,
+    )
+    http.ClientStubCtrl.on(
+        .Post,
+        .Exact { path: "/upnp/control/AVTransport" },
+        av_status,
+        av_transport_xml,
+    )
+    http.ClientStubCtrl.on(
+        .Post,
+        .Exact { path: "/upnp/control/RenderingControl" },
+        200u16,
+        r#"<s:Envelope><s:Body><u:GetVolumeResponse><CurrentVolume>42</CurrentVolume></u:GetVolumeResponse><u:GetMuteResponse><CurrentMute>0</CurrentMute></u:GetMuteResponse></s:Body></s:Envelope>"#,
+    )
+}
+
+priv fn dlna_soap_request_seen(action_needle: str, body_needle: str) -> bool needs { http.ClientStubCtrl } {
+    let reqs = http.ClientStubCtrl.requests()
+    for req in reqs {
+        if req.headers.get("SOAPAction") is .Some(action) && action.contains(action_needle) {
+            if test_request_body_text(req.body).contains(body_needle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv const DLNA_PLAYING_XML: str = r#"<s:Envelope><s:Body><u:GetTransportInfoResponse><CurrentTransportState>PLAYING</CurrentTransportState></u:GetTransportInfoResponse><u:GetPositionInfoResponse><TrackDuration>00:47:12</TrackDuration><RelTime>00:00:15</RelTime></u:GetPositionInfoResponse></s:Body></s:Envelope>"#
+priv const DLNA_STOPPED_END_XML: str = r#"<s:Envelope><s:Body><u:GetTransportInfoResponse><CurrentTransportState>STOPPED</CurrentTransportState></u:GetTransportInfoResponse><u:GetPositionInfoResponse><TrackDuration>00:47:12</TrackDuration><RelTime>00:47:10</RelTime></u:GetPositionInfoResponse></s:Body></s:Envelope>"#
+
+test "media: playback keys normalize URLs and detect finished positions" {
+    let k1 = playback_media_key("url", "", 0u32, 0u32, "https://cdn.example/movie.mp4?token=abc#t=5", "Movie")
+    let k2 = playback_media_key("url", "", 0u32, 0u32, "https://cdn.example/movie.mp4?token=xyz", "Other")
+    assert k1 == "url:https://cdn.example/movie.mp4"
+    assert k1 == k2
+    assert playback_media_key("youtube", "aqz-KE-bpKQ", 0u32, 0u32, "", "") == "youtube:aqz-KE-bpKQ"
+    assert playback_media_key("series", "tt0903747", 5u32, 3u32, "", "") == "imdb:tt0903747:s5:e3"
+    assert playback_media_key("movie", "tt123", 0u32, 0u32, "", "") == "imdb:tt123"
+    assert playback_is_finished(2832.0, 2832.0)
+    assert playback_is_finished(2828.0, 2832.0)
+    assert !playback_is_finished(2820.0, 2832.0)
+    assert !playback_is_finished(10.0, 0.0)
+    assert playback_is_finished(9.6, 10.0)
+    assert !playback_is_finished(9.0, 10.0)
+}
+
+test "media: playback checkpoints save every 30s, survive restart, and resume on replay" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        register_dlna_playback_stubs(200u16, DLNA_PLAYING_XML)
+        let db_path = "/mem/playback_router.db"
+        let expected_key = "url:https://cdn.pm.test/movie.mp4"
+        {
+            let db = lark_db.LarkDb.open(db_path)?
+            let router = Router.new(RouterConfig {}, move db)
+            defer Router.release(move router)
+            let (_, saved_tv_id) = router.upsert_cast_target(lark_db.CastTargetInput {
+                name: "Living Room TV",
+                protocol: "dlna",
+                host: "192.168.8.113",
+                port: 52323u16,
+                location_url: "http://192.168.8.113:52323/MediaRenderer.xml",
+                station_id: "kitchen",
+            })?
+
+            let pb = router.media_play(MediaPlayRequest {
+                url: "https://cdn.pm.test/movie.mp4?sig=first",
+                title: "Movie",
+                station_id: "kitchen",
+            })?
+            assert pb.target_id == saved_tv_id
+            assert pb.position_secs == 0.0
+
+            let cp0_opt = router.playback_checkpoint(expected_key)
+            let .Some(cp0) = cp0_opt else { assert false; return }
+            assert cp0.title == "Movie"
+            assert cp0.kind == "url"
+            assert cp0.source_url.contains("sig=first")
+            assert cp0.position_secs == 0.0
+            assert router.media_history_snapshot().len() == 1u64
+
+            // Before 30 seconds: no status poll and no checkpoint rewrite.
+            http.ClientStubCtrl.clear_requests()
+            assert router.checkpoint_media_playback(29_999i64, false) == 0u64
+            assert http.ClientStubCtrl.request_count() == 0u64
+            let cp_early_opt = router.playback_checkpoint(expected_key)
+            let .Some(cp_early) = cp_early_opt else { assert false; return }
+            assert cp_early.updated_at_ms == 0i64
+            assert cp_early.position_secs == 0.0
+
+            // At 30 seconds: polls the TV and saves the live position/duration.
+            assert router.checkpoint_media_playback(30_000i64, false) == 1u64
+            assert http.ClientStubCtrl.request_count() > 0u64
+            let snap = router.media_playback_snapshot()
+            assert snap.len() == 1u64 && snap[0u64].position_secs == 15.0
+            let cp1_opt = router.playback_checkpoint(expected_key)
+            let .Some(cp1) = cp1_opt else { assert false; return }
+            assert cp1.position_secs == 15.0
+            assert cp1.duration_secs == 2832.0
+            assert cp1.updated_at_ms == 30_000i64
+
+            // Next save is gated to 30 seconds after the previous save.
+            http.ClientStubCtrl.clear_requests()
+            assert router.checkpoint_media_playback(59_999i64, false) == 0u64
+            assert http.ClientStubCtrl.request_count() == 0u64
+            assert router.checkpoint_media_playback(60_000i64, false) == 1u64
+            let cp2_opt = router.playback_checkpoint(expected_key)
+            let .Some(cp2) = cp2_opt else { assert false; return }
+            assert cp2.updated_at_ms == 60_000i64
+        }
+
+        // Simulated service restart: reopen the same database and resume/replay.
+        {
+            let db2 = lark_db.LarkDb.open(db_path)?
+            let router2 = Router.new(RouterConfig {}, move db2)
+            defer Router.release(move router2)
+            http.ClientStubCtrl.clear_routes()
+            register_dlna_playback_stubs(200u16, DLNA_PLAYING_XML)
+            let cfg_pub = router2.get_media_config_public()
+            assert cfg_pub.cast_targets.len() == 1u64
+            let tv_id = cfg_pub.cast_targets[0u64].id.clone()
+
+            let hist = router2.media_history_snapshot()
+            assert hist.len() == 1u64
+            assert hist[0u64].media_key == expected_key
+            assert hist[0u64].title == "Movie"
+            assert hist[0u64].position_secs == 15.0
+
+            http.ClientStubCtrl.clear_requests()
+            let resumed = router2.media_play(MediaPlayRequest {
+                url: "https://cdn.pm.test/movie.mp4?sig=second",
+                title: "Movie",
+                station_id: "kitchen",
+            })?
+            assert resumed.target_id == tv_id
+            assert resumed.position_secs == 15.0
+            assert dlna_soap_request_seen("Seek", "0:00:15")
+
+            // 30s cadence continues after restart; status errors preserve the last checkpoint.
+            assert router2.checkpoint_media_playback(30_000i64, false) == 1u64
+            let cp3_opt = router2.playback_checkpoint(expected_key)
+            let .Some(cp3) = cp3_opt else { assert false; return }
+            assert cp3.position_secs == 15.0 && cp3.updated_at_ms == 30_000i64
+
+            http.ClientStubCtrl.clear_routes()
+            register_dlna_playback_stubs(500u16, "AVTransport unavailable")
+            assert router2.checkpoint_media_playback(60_000i64, true) == 0u64
+            let cp_fail_opt = router2.playback_checkpoint(expected_key)
+            let .Some(cp_fail) = cp_fail_opt else { assert false; return }
+            assert cp_fail.position_secs == 15.0 && cp_fail.updated_at_ms == 30_000i64
+
+            // History action: resume uses the saved point; restart starts from zero without Seek.
+            http.ClientStubCtrl.clear_routes()
+            register_dlna_playback_stubs(200u16, DLNA_PLAYING_XML)
+            http.ClientStubCtrl.clear_requests()
+            let hist_resume = router2.media_history_play(expected_key, false, tv_id, "", "")?
+            assert hist_resume.position_secs == 15.0
+            assert dlna_soap_request_seen("Seek", "0:00:15")
+
+            http.ClientStubCtrl.clear_requests()
+            let hist_restart = router2.media_history_play(expected_key, true, tv_id, "", "")?
+            assert hist_restart.position_secs == 0.0
+            assert !dlna_soap_request_seen("Seek", "0:00:15")
+            let cp_restart_opt = router2.playback_checkpoint(expected_key)
+            let .Some(cp_restart) = cp_restart_opt else { assert false; return }
+            assert cp_restart.position_secs == 0.0
+
+            // Control seek flushes immediately.
+            let _ = router2.media_control(tv_id, "", "seek", 90.0)?
+            let cp_seek_opt = router2.playback_checkpoint(expected_key)
+            let .Some(cp_seek) = cp_seek_opt else { assert false; return }
+            assert cp_seek.position_secs == 90.0
+
+            // Reaching the end resets saved progress to 0 while keeping the history row.
+            http.ClientStubCtrl.clear_routes()
+            register_dlna_playback_stubs(200u16, DLNA_STOPPED_END_XML)
+            assert router2.checkpoint_media_playback(90_000i64, true) == 1u64
+            let cp_done_opt = router2.playback_checkpoint(expected_key)
+            let .Some(cp_done) = cp_done_opt else { assert false; return }
+            assert cp_done.position_secs == 0.0
+            assert cp_done.duration_secs == 2832.0
+            assert cp_done.updated_at_ms == 90_000i64
+            assert router2.media_history_snapshot().len() == 1u64
+            assert router2.checkpoint_media_playback(120_000i64, true) == 0u64
+
+            // Remove clears the row and subsequent ticks no longer track it.
+            assert router2.media_history_remove(expected_key)
+            assert !router2.media_history_remove(expected_key)
+            assert router2.media_history_snapshot().is_empty()
+            assert router2.playback_checkpoint(expected_key).is_none()
+        }
+    }
+}
+

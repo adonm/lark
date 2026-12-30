@@ -109,6 +109,7 @@ pub struct RemoteSnapshot {
     pub models: Option<RemoteModelsSnapshot> = .None,
     pub media: lark_db.MediaConfigPublic = lark_db.MediaConfigPublic {},
     pub media_playback: Vec<ActiveMediaPlayback> = [],
+    pub media_history: Vec<MediaHistoryEntry> = [],
 }
 
 /// One conversation history message inside `HistoryPage`.
@@ -332,6 +333,7 @@ pub fn RemoteSnapshot.to_json(snap: RemoteSnapshot) -> str {
 
     w.field("media", snap.media)
     w.field("media_playback", snap.media_playback)
+    w.field("media_history", snap.media_history)
 
     w.end_object()
     w.finish()

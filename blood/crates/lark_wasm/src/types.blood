@@ -145,6 +145,19 @@ pub struct MediaPlaybackView {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct MediaHistoryView {
+    pub media_key: str = ""
+    pub title: str = ""
+    pub kind: str = ""
+    pub imdb_id: str = ""
+    pub season: u32 = 0u32
+    pub episode: u32 = 0u32
+    pub position_secs: f64 = 0.0
+    pub duration_secs: f64 = 0.0
+    pub updated_at_ms: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
 pub struct MediaSearchTitleView {
     pub id: str = ""
     pub kind: str = "movie"
@@ -161,6 +174,7 @@ pub struct SnapshotView {
     pub memories: Vec<MemoryView> = []
     pub media: MediaConfigView = MediaConfigView {}
     pub media_playback: Vec<MediaPlaybackView> = []
+    pub media_history: Vec<MediaHistoryView> = []
 }
 
 @derive(Eq, Show, std.Json)
@@ -392,6 +406,7 @@ pub struct MediaActionReplyView {
     pub error: str = ""
     pub detail: str = ""
     pub media: Option<MediaConfigView> = .None
+    pub history: Option<Vec<MediaHistoryView>> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -516,6 +531,13 @@ pub struct MediaPlayReplyView {
     pub error: str = ""
     pub playback: Option<MediaPlaybackView> = .None
     pub playbacks: Vec<MediaPlaybackView> = []
+    pub history: Option<Vec<MediaHistoryView>> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaHistoryActionPayload {
+    pub media_key: str = ""
+    pub target: str = ""
 }
 
 @derive(Eq, Show, std.Json)

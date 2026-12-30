@@ -54,6 +54,17 @@ pub fn handle_remote_media_status_get(router: lark_core.Router) -> HttpResponse 
     HttpResponse.json(200u16, w.finish())
 }
 
+/// Handles `GET /remote/api/media/history` (recent playback checkpoints newest-first).
+pub fn handle_remote_media_history_get(router: lark_core.Router) -> HttpResponse needs { std.sys.Fs } {
+    let history = router.media_history_snapshot()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field("history", history)
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
 /// Handles `POST` and `DELETE` under `/remote/api/media/*` (after CSRF token & JSON guard).
 pub fn handle_remote_media_mutation(
     router: lark_core.Router,
@@ -64,6 +75,51 @@ pub fn handle_remote_media_mutation(
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll }
     fails { HttpError } {
     let method = req.method
+
+    // --- POST /remote/api/media/history/resume|restart|remove ---
+    if subpath == "history/resume" || subpath == "history/restart" {
+        if method != "POST" { fail http_error(405u16, "Method not allowed") }
+        let body = parse_json_object(req, true)?
+        let media_key = json_required_text(body, "media_key", 2300u64, "History media key is required")?
+        let target = json_optional_text(body, "target", 120u64)? ?? ""
+        let station_id = json_optional_text(body, "station_id", 64u64)? ?? ""
+        let protocol = json_optional_text(body, "protocol", 24u64)? ?? ""
+        let restart = subpath == "history/restart"
+        let pb = match (try router.media_history_play(media_key, restart, target, station_id, protocol)) {
+            .Ok(p) => p,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let all_pb = router.media_playback_snapshot()
+        let history = router.media_history_snapshot()
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        if restart {
+            w.field_str("message", "Restarting '${pb.title}' from the beginning on ${pb.target_name}.")
+        } else {
+            w.field_str("message", "Resuming '${pb.title}' on ${pb.target_name}.")
+        }
+        w.field("playback", pb)
+        w.field("playbacks", all_pb)
+        w.field("history", history)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if subpath == "history/remove" {
+        if method != "POST" { fail http_error(405u16, "Method not allowed") }
+        let body = parse_json_object(req, true)?
+        let media_key = json_required_text(body, "media_key", 2300u64, "History media key is required")?
+        let removed = router.media_history_remove(media_key)
+        let history = router.media_history_snapshot()
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_str("message", if removed { "Removed from playback history." } else { "Already removed from playback history." })
+        w.field("history", history)
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
 
     // --- POST /remote/api/media/youtube/login/start ---
     if subpath == "youtube/login/start" && method == "POST" {
@@ -177,6 +233,7 @@ pub fn handle_remote_media_mutation(
         let target = json_optional_text(body, "target", 120u64)? ?? ""
         let station_id = json_optional_text(body, "station_id", 64u64)? ?? ""
         let protocol = json_optional_text(body, "protocol", 24u64)? ?? ""
+        let restart = json_optional_bool(body, "restart")? ?? false
         let pb = match (try router.youtube_play(lark_core.YouTubePlayRequest {
             video_id,
             url,
@@ -187,17 +244,20 @@ pub fn handle_remote_media_mutation(
             target,
             station_id,
             protocol,
+            restart,
         })) {
             .Ok(p) => p,
             .Err(e) => fail http_error(e.status(), e.message()),
         }
         let playbacks = router.media_playback_snapshot()
+        let history = router.media_history_snapshot()
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_bool("ok", true)
         w.field_str("message", "Casting YouTube '${pb.title}' to ${pb.target_name}.")
         w.field("playback", pb)
         w.field("playbacks", playbacks)
+        w.field("history", history)
         w.end_object()
         return HttpResponse.json(200u16, w.finish())
     }
@@ -237,6 +297,7 @@ pub fn handle_remote_media_mutation(
         let target = json_optional_text(body, "target", 120u64)? ?? ""
         let station_id = json_optional_text(body, "station_id", 64u64)? ?? ""
         let protocol = json_optional_text(body, "protocol", 24u64)? ?? ""
+        let restart = json_optional_bool(body, "restart")? ?? false
         let pb = match (try router.media_play(lark_core.MediaPlayRequest {
             query,
             imdb_id,
@@ -249,17 +310,20 @@ pub fn handle_remote_media_mutation(
             target,
             station_id,
             protocol,
+            restart,
         })) {
             .Ok(p) => p,
             .Err(e) => fail http_error(e.status(), e.message()),
         }
         let all_pb = router.media_playback_snapshot()
+        let history = router.media_history_snapshot()
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_bool("ok", true)
         w.field_str("message", "Casting '${pb.title}' to ${pb.target_name}.")
         w.field("playback", pb)
         w.field("playbacks", all_pb)
+        w.field("history", history)
         w.end_object()
         return HttpResponse.json(200u16, w.finish())
     }
@@ -276,12 +340,14 @@ pub fn handle_remote_media_mutation(
             .Err(e) => fail http_error(e.status(), e.message()),
         }
         let all_pb = router.media_playback_snapshot()
+        let history = router.media_history_snapshot()
         let w = std.json.Writer.new()
         w.begin_object()
         w.field_bool("ok", true)
         w.field_str("message", "${pb.target_name}: ${pb.state}.")
         w.field("playback", pb)
         w.field("playbacks", all_pb)
+        w.field("history", history)
         w.end_object()
         return HttpResponse.json(200u16, w.finish())
     }

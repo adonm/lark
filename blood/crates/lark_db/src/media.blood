@@ -8,6 +8,7 @@
 namespace lark_db
 
 pub const MEDIA_CONFIG_META_KEY: str = "media_config"
+pub const MAX_PLAYBACK_CHECKPOINTS: u64 = 100u64
 
 /// Normalizes a debrid/stream provider name to its canonical slug.
 pub fn normalize_debrid_provider(raw: str) -> Option<str> {
@@ -176,6 +177,21 @@ pub struct YouTubeAuthPublic {
     pub account_handle: str = ""
     pub account_avatar: str = ""
     pub token_hint: str = ""
+}
+
+/// Persisted playback checkpoint for one video, ordered by `updated_at_ms` for history retention.
+@derive(Eq, Show)
+pub struct PlaybackCheckpoint {
+    pub media_key: str = ""
+    pub title: str = ""
+    pub kind: str = ""
+    pub imdb_id: str = ""
+    pub season: u32 = 0u32
+    pub episode: u32 = 0u32
+    pub source_url: str = ""
+    pub position_secs: f64 = 0.0
+    pub duration_secs: f64 = 0.0
+    pub updated_at_ms: i64 = 0i64
 }
 
 /// Full persisted media & casting configuration stored in `meta["media_config"]`.
@@ -395,6 +411,118 @@ pub fn LarkDb.save_media_config(mut ldb: LarkDb, config: MediaConfigRecord) need
     norm.max_quality = normalize_max_quality(norm.max_quality)
     let encoded = std.json.encode(norm)
     ldb.set_meta(MEDIA_CONFIG_META_KEY, encoded)?
+}
+
+priv fn playback_checkpoint_from_row(row: bsqlite.OutRow) -> PlaybackCheckpoint {
+    PlaybackCheckpoint {
+        media_key: col_str(row, 0u64),
+        title: col_str(row, 1u64),
+        kind: col_str(row, 2u64),
+        imdb_id: col_str(row, 3u64),
+        season: clamp_u32_col(col_i64(row, 4u64)),
+        episode: clamp_u32_col(col_i64(row, 5u64)),
+        source_url: col_str(row, 6u64),
+        position_secs: col_f64(row, 7u64),
+        duration_secs: col_f64(row, 8u64),
+        updated_at_ms: col_i64(row, 9u64),
+    }
+}
+
+priv fn clamp_u32_col(n: i64) -> u32 {
+    if n <= 0i64 { 0u32 } else if n > 4_294_967_295i64 { 4_294_967_295u32 } else { n.to_u32() }
+}
+
+/// Loads the persisted checkpoint for `media_key`, if any.
+pub fn LarkDb.get_playback_checkpoint(
+    mut ldb: LarkDb,
+    media_key: str,
+) -> Option<PlaybackCheckpoint> needs { std.sys.Fs } fails { DbError } {
+    let key = media_key.trim()
+    if key.is_empty() { return .None }
+    let params: Vec<bsqlite.OwnedVal> = [val_text(key)]
+    let rows = db_query_params(
+        mut ldb,
+        "SELECT media_key, title, kind, imdb_id, season, episode, source_url, position_secs, duration_secs, updated_at_ms FROM playback_checkpoints WHERE media_key = ?",
+        params.view_of(),
+    )?
+    if rows.is_empty() { return .None }
+    .Some(playback_checkpoint_from_row(rows.rows[0]))
+}
+
+/// Saves or updates one playback checkpoint, then prunes the oldest rows beyond
+/// [[MAX_PLAYBACK_CHECKPOINTS]] (100).
+pub fn LarkDb.save_playback_checkpoint(
+    mut ldb: LarkDb,
+    cp: PlaybackCheckpoint,
+) needs { std.sys.Fs } fails { DbError } {
+    let key = cp.media_key.trim()
+    if key.is_empty() { return }
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(key),
+        val_text(cp.title.trim()),
+        val_text(cp.kind.trim()),
+        val_text(cp.imdb_id.trim()),
+        bsqlite.OwnedVal.Int(cp.season.to_i64()),
+        bsqlite.OwnedVal.Int(cp.episode.to_i64()),
+        val_text(cp.source_url.trim()),
+        bsqlite.OwnedVal.Real(cp.position_secs),
+        bsqlite.OwnedVal.Real(cp.duration_secs),
+        bsqlite.OwnedVal.Int(cp.updated_at_ms),
+    ]
+    let _ = db_exec_params(
+        mut ldb,
+        "INSERT INTO playback_checkpoints (media_key, title, kind, imdb_id, season, episode, source_url, position_secs, duration_secs, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_key) DO UPDATE SET title = excluded.title, kind = excluded.kind, imdb_id = excluded.imdb_id, season = excluded.season, episode = excluded.episode, source_url = excluded.source_url, position_secs = excluded.position_secs, duration_secs = excluded.duration_secs, updated_at_ms = excluded.updated_at_ms",
+        params.view_of(),
+    )?
+    let count_rows = db_query(mut ldb, "SELECT COUNT(*) FROM playback_checkpoints")?
+    let count = if count_rows.rows.is_empty() { 0i64 } else { col_i64(count_rows.rows[0], 0u64) }
+    let overflow = count - MAX_PLAYBACK_CHECKPOINTS.to_i64()
+    if overflow <= 0i64 { return }
+    let limit_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(overflow)]
+    let old_rows = db_query_params(
+        mut ldb,
+        "SELECT media_key FROM playback_checkpoints ORDER BY updated_at_ms ASC, media_key ASC LIMIT ?",
+        limit_params.view_of(),
+    )?
+    let old_keys: Vec<str> = Vec.with_capacity(old_rows.rows.len())
+    for row in old_rows.rows {
+        old_keys.push(col_str(row, 0u64))
+    }
+    for old_key in old_keys {
+        let del_params: Vec<bsqlite.OwnedVal> = [val_text(old_key)]
+        let _ = db_exec_params(mut ldb, "DELETE FROM playback_checkpoints WHERE media_key = ?", del_params.view_of())?
+    }
+}
+
+/// Lists persisted checkpoints newest-first (capped at [[MAX_PLAYBACK_CHECKPOINTS]]).
+pub fn LarkDb.list_playback_checkpoints(
+    mut ldb: LarkDb,
+    limit: u64 = MAX_PLAYBACK_CHECKPOINTS,
+) -> Vec<PlaybackCheckpoint> needs { std.sys.Fs } fails { DbError } {
+    let cap = if limit == 0u64 || limit > MAX_PLAYBACK_CHECKPOINTS { MAX_PLAYBACK_CHECKPOINTS } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(cap.to_i64())]
+    let rows = db_query_params(
+        mut ldb,
+        "SELECT media_key, title, kind, imdb_id, season, episode, source_url, position_secs, duration_secs, updated_at_ms FROM playback_checkpoints ORDER BY updated_at_ms DESC, media_key ASC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<PlaybackCheckpoint> = Vec.with_capacity(rows.rows.len())
+    for row in rows.rows {
+        out.push(playback_checkpoint_from_row(row))
+    }
+    out
+}
+
+/// Deletes one playback checkpoint by `media_key`, returning whether a row was removed.
+pub fn LarkDb.delete_playback_checkpoint(
+    mut ldb: LarkDb,
+    media_key: str,
+) -> bool needs { std.sys.Fs } fails { DbError } {
+    let key = media_key.trim()
+    if key.is_empty() { return false }
+    let params: Vec<bsqlite.OwnedVal> = [val_text(key)]
+    let n = db_exec_params(mut ldb, "DELETE FROM playback_checkpoints WHERE media_key = ?", params.view_of())?
+    n > 0i64
 }
 
 /// Adds or updates a debrid/stream source, preserving its existing secret when

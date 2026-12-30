@@ -59,6 +59,9 @@ pub enum Msg {
     MediaSearchSubmit
     MediaQuickPlay
     MediaCastTitle(u32)
+    MediaHistoryResume(u32)
+    MediaHistoryRestart(u32)
+    MediaHistoryRemove(u32)
     MediaCtrlAction(u32, u8)
     MediaCtrlVol(u32)
     YtLoginStart
@@ -1168,6 +1171,53 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             let _ = start_fetch(mut s, mut cmds, .MediaPlay, "POST", "/remote/api/media/play", payload)
             true
         }
+        .MediaHistoryResume(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.media_history.len() { return false }
+            let entry = s.snapshot.media_history[i].clone()
+            s.watch_in_flight = true
+            s.play_origin = 0u8
+            s.watch_status = "Resuming '${entry.title}' on TV…"
+            s.media_notice = s.watch_status.clone()
+            let payload = std.json.encode(MediaHistoryActionPayload {
+                media_key: entry.media_key,
+                target: s.watch_target.clone(),
+            })
+            let _ = start_fetch(mut s, mut cmds, .MediaPlay, "POST", "/remote/api/media/history/resume", payload)
+            true
+        }
+        .MediaHistoryRestart(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.media_history.len() { return false }
+            let entry = s.snapshot.media_history[i].clone()
+            s.watch_in_flight = true
+            s.play_origin = 0u8
+            s.watch_status = "Restarting '${entry.title}' from the beginning on TV…"
+            s.media_notice = s.watch_status.clone()
+            let payload = std.json.encode(MediaHistoryActionPayload {
+                media_key: entry.media_key,
+                target: s.watch_target.clone(),
+            })
+            let _ = start_fetch(mut s, mut cmds, .MediaPlay, "POST", "/remote/api/media/history/restart", payload)
+            true
+        }
+        .MediaHistoryRemove(idx) => {
+            cmds.prevent_default()
+            let i = idx.to_u64()
+            if i >= s.snapshot.media_history.len() { return false }
+            let entry = s.snapshot.media_history[i].clone()
+            s.media_busy = true
+            s.media_action_kind = 0u8
+            s.media_notice = "Removing '${entry.title}' from playback history..."
+            let payload = std.json.encode(MediaHistoryActionPayload {
+                media_key: entry.media_key,
+                target: "",
+            })
+            let _ = start_fetch(mut s, mut cmds, .MediaAction, "POST", "/remote/api/media/history/remove", payload)
+            true
+        }
         .MediaCtrlAction(idx, code) => {
             cmds.prevent_default()
             let i = idx.to_u64()
@@ -2007,6 +2057,10 @@ priv fn handle_media_action_reply(mut s: State, reply: web.FetchReply) -> bool {
         s.pref_cached_only = m.prefer_cached_only
         s.snapshot_rev += 1u64
     }
+    if res.history is .Some(h) {
+        s.snapshot.media_history = h
+        s.snapshot_rev += 1u64
+    }
     if reply.status != 200u32 || !res.ok {
         let err = if !res.error.is_empty() {
             res.error.clone()
@@ -2324,6 +2378,10 @@ priv fn handle_media_play_reply(mut s: State, reply: web.FetchReply) -> bool {
         s.snapshot.media_playback = res.playbacks
         s.snapshot_rev += 1u64
     }
+    if res.history is .Some(h) {
+        s.snapshot.media_history = h
+        s.snapshot_rev += 1u64
+    }
     if reply.status != 200u32 || !res.ok {
         let err = if !res.error.is_empty() { res.error.clone() } else { "TV playback command failed." }
         if from_yt { s.yt_status = err.clone() } else { s.watch_status = err.clone() }
@@ -2356,6 +2414,10 @@ priv fn handle_media_ctrl_reply(mut s: State, reply: web.FetchReply) -> bool {
     }
     if !res.playbacks.is_empty() {
         s.snapshot.media_playback = res.playbacks
+        s.snapshot_rev += 1u64
+    }
+    if res.history is .Some(h) {
+        s.snapshot.media_history = h
         s.snapshot_rev += 1u64
     }
     if reply.status != 200u32 || !res.ok {

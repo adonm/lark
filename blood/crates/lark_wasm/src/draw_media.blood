@@ -52,6 +52,7 @@ priv fn draw_panel_media(s: State, mut v: web.View<Msg>) {
         }
         draw_media_target_bar(s, mut v)
         draw_media_now_playing_card(s, mut v)
+        draw_media_history_card(s, mut v)
         v.div { v =>
             v.class("media-watch-grid")
             draw_media_youtube_card(s, mut v)
@@ -299,6 +300,116 @@ priv fn draw_media_now_playing_card(s: State, mut v: web.View<Msg>) {
                                     v.class("range-readout")
                                     v.text("${vol_val}%")
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn media_history_kind_label(entry: MediaHistoryView) -> str {
+    if entry.kind == "youtube" { return "YouTube" }
+    if entry.kind == "series" {
+        if entry.season > 0u32 && entry.episode > 0u32 {
+            return "S${entry.season}E${entry.episode}"
+        }
+        if entry.season > 0u32 { return "Season ${entry.season}" }
+        return "Series"
+    }
+    if entry.kind == "movie" { return "Movie" }
+    if entry.kind == "url" { return "Direct URL" }
+    if entry.kind.is_empty() { return "Video" }
+    entry.kind.clone()
+}
+
+priv fn draw_media_history_card(s: State, mut v: web.View<Msg>) {
+    if s.snapshot.media_history.is_empty() { return }
+    v.section { v =>
+        v.class("card media-history-card")
+        v.div { v =>
+            v.class("card-head")
+            v.h2 { v =>
+                v.id("media-history-heading")
+                v.class("card-title")
+                v.text("Recent Playback")
+            }
+            v.span { v =>
+                v.class("badge")
+                v.attr("data-state", "muted")
+                v.text("${s.snapshot.media_history.len()} saved")
+            }
+        }
+        v.p { v =>
+            v.class("meta-line")
+            v.text("Resume where you left off, restart from the beginning, or remove an item from playback history.")
+        }
+        v.ul { v =>
+            v.class("list-rows")
+            for i in 0u64..s.snapshot.media_history.len() {
+                let entry = s.snapshot.media_history[i]
+                let idx = i.to_u32()
+                let kind_lbl = media_history_kind_label(entry)
+                let title = if entry.title.is_empty() { entry.media_key.clone() } else { entry.title.clone() }
+                let pos_lbl = if entry.position_secs > 1.0 && entry.duration_secs > 0.0 {
+                    "${format_mmss(entry.position_secs)} / ${format_mmss(entry.duration_secs)}"
+                } else if entry.duration_secs > 0.0 {
+                    "0:00 / ${format_mmss(entry.duration_secs)}"
+                } else {
+                    ""
+                }
+                v.li { v =>
+                    v.key("media-hist-${entry.media_key}")
+                    v.class("now-playing-row media-history-row")
+                    v.div { v =>
+                        v.class("item-title-row")
+                        v.strong { v => v.text(title.clone()) }
+                        v.span { v =>
+                            v.class("badge")
+                            v.attr("data-state", "muted")
+                            v.text(kind_lbl)
+                        }
+                        if !pos_lbl.is_empty() {
+                            v.span { v =>
+                                v.class("badge")
+                                v.attr("data-state", "muted")
+                                v.text(pos_lbl)
+                            }
+                        }
+                    }
+                    v.div { v =>
+                        v.class("media-toolbar")
+                        v.role("toolbar")
+                        v.attr("focusgroup", "toolbar wrap")
+                        v.attr("aria-label", "Playback history controls for ${title}")
+                        v.div { v =>
+                            v.class("media-toolbar-group")
+                            v.role("group")
+                            v.attr("aria-label", "History actions")
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class("btn-primary btn-sm")
+                                v.aria_label("Resume ${title}")
+                                v.disabled(s.watch_in_flight || s.media_busy)
+                                v.on_click(.MediaHistoryResume(idx))
+                                v.text(if entry.position_secs > 1.0 { "Resume" } else { "Play" })
+                            }
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class("btn-ghost btn-sm")
+                                v.aria_label("Restart ${title} from the beginning")
+                                v.disabled(s.watch_in_flight || s.media_busy)
+                                v.on_click(.MediaHistoryRestart(idx))
+                                v.text("Restart")
+                            }
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class("btn-danger btn-sm")
+                                v.aria_label("Remove ${title} from playback history")
+                                v.disabled(s.watch_in_flight || s.media_busy)
+                                v.on_click(.MediaHistoryRemove(idx))
+                                v.text("Remove")
                             }
                         }
                     }

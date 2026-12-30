@@ -46,6 +46,9 @@ test "schema exposes every station-first table with clean column shapes" {
 
         let term_cols = col_names(mut db, "terminals")?
         assert term_cols == ["id", "kind", "station_id", "ip", "port", "last_seen", "created_at"]
+
+        let pc_cols = col_names(mut db, "playback_checkpoints")?
+        assert pc_cols == ["media_key", "title", "kind", "imdb_id", "season", "episode", "source_url", "position_secs", "duration_secs", "updated_at_ms"]
     }
 }
 
@@ -807,5 +810,120 @@ test "media config CRUD, priority reordering, and secret redaction" {
         let after_del_src = db.delete_debrid_source(id_st)?
         assert after_del_src.sources.len() == 2u64
         assert paired.cast_targets[1u64].airplay_creds_json == "{\"client_sk_hex\":\"deadbeef\"}"
+    }
+}
+
+test "playback checkpoints persist across reopen, update in place, and delete" {
+    provide { std.sys.MemFs } {
+        let path = "/mem/playback_persist.db"
+        {
+            let db = LarkDb.open(path)?
+            defer LarkDb.close(move db)
+            db.save_playback_checkpoint(PlaybackCheckpoint {
+                media_key: "imdb:tt0903747:s5:e3",
+                title: "Breaking Bad S05E03",
+                kind: "series",
+                imdb_id: "tt0903747",
+                season: 5u32,
+                episode: 3u32,
+                source_url: "",
+                position_secs: 125.5,
+                duration_secs: 2832.0,
+                updated_at_ms: 1_700_000_000_000i64,
+            })?
+            let got = db.get_playback_checkpoint("imdb:tt0903747:s5:e3")?
+            let .Some(cp) = got else { assert false; return }
+            assert cp.title == "Breaking Bad S05E03"
+            assert cp.kind == "series"
+            assert cp.imdb_id == "tt0903747"
+            assert cp.season == 5u32 && cp.episode == 3u32
+            assert cp.position_secs == 125.5 && cp.duration_secs == 2832.0
+            assert cp.updated_at_ms == 1_700_000_000_000i64
+            assert db.get_playback_checkpoint("")?.is_none()
+        }
+        {
+            let db = LarkDb.open(path)?
+            defer LarkDb.close(move db)
+            let got2 = db.get_playback_checkpoint("imdb:tt0903747:s5:e3")?
+            let .Some(cp2) = got2 else { assert false; return }
+            assert cp2.position_secs == 125.5
+
+            // Same media key updates in place rather than duplicating.
+            db.save_playback_checkpoint(PlaybackCheckpoint {
+                media_key: "imdb:tt0903747:s5:e3",
+                title: "Breaking Bad S05E03",
+                kind: "series",
+                imdb_id: "tt0903747",
+                season: 5u32,
+                episode: 3u32,
+                source_url: "",
+                position_secs: 180.0,
+                duration_secs: 2832.0,
+                updated_at_ms: 1_700_000_030_000i64,
+            })?
+            let all = db.list_playback_checkpoints()?
+            assert all.len() == 1u64
+            assert all[0u64].position_secs == 180.0
+            assert all[0u64].updated_at_ms == 1_700_000_030_000i64
+
+            assert db.delete_playback_checkpoint("imdb:tt0903747:s5:e3")?
+            assert !db.delete_playback_checkpoint("imdb:tt0903747:s5:e3")?
+            assert db.get_playback_checkpoint("imdb:tt0903747:s5:e3")?.is_none()
+        }
+    }
+}
+
+test "playback checkpoints retain only the newest 100 videos" {
+    provide { std.sys.MemFs } {
+        let db = LarkDb.open_memory()?
+        defer LarkDb.close(move db)
+        for i in 0u64..105u64 {
+            db.save_playback_checkpoint(PlaybackCheckpoint {
+                media_key: "k${i}",
+                title: "Video ${i}",
+                kind: "url",
+                source_url: "https://cdn.example/v${i}.mp4",
+                position_secs: i.to_f64() * 10.0,
+                duration_secs: 1000.0,
+                updated_at_ms: i.to_i64() * 1000i64,
+            })?
+        }
+        let all = db.list_playback_checkpoints(200u64)?
+        assert all.len() == 100u64
+        assert all[0u64].media_key == "k104"
+        assert all[99u64].media_key == "k5"
+        assert db.get_playback_checkpoint("k0")?.is_none()
+        assert db.get_playback_checkpoint("k4")?.is_none()
+        assert db.get_playback_checkpoint("k5")?.is_some()
+
+        // Re-saving a retained video moves it to newest without evicting another row.
+        db.save_playback_checkpoint(PlaybackCheckpoint {
+            media_key: "k50",
+            title: "Updated",
+            kind: "url",
+            source_url: "https://cdn.example/v50.mp4",
+            position_secs: 999.0,
+            duration_secs: 1000.0,
+            updated_at_ms: 999_000i64,
+        })?
+        let after_update = db.list_playback_checkpoints()?
+        assert after_update.len() == 100u64
+        assert after_update[0u64].media_key == "k50"
+        assert after_update[99u64].media_key == "k5"
+
+        // A 101st new video evicts the next oldest.
+        db.save_playback_checkpoint(PlaybackCheckpoint {
+            media_key: "k-new",
+            title: "New",
+            kind: "url",
+            source_url: "https://cdn.example/new.mp4",
+            position_secs: 1.0,
+            duration_secs: 2.0,
+            updated_at_ms: 1_000_000i64,
+        })?
+        let after_new = db.list_playback_checkpoints()?
+        assert after_new.len() == 100u64
+        assert after_new[0u64].media_key == "k-new"
+        assert db.get_playback_checkpoint("k5")?.is_none()
     }
 }

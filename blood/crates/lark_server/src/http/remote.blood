@@ -460,6 +460,10 @@ priv fn handle_remote_api_get(
         return handle_remote_media_status_get(router)
     }
 
+    if name == "media/history" {
+        return handle_remote_media_history_get(router)
+    }
+
     fail http_error(404u16, "Not found")
 }
 

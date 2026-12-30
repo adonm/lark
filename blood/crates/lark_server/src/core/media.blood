@@ -59,6 +59,21 @@ pub struct MediaPlayRequest {
     pub target: str = "",
     pub station_id: str = "",
     pub protocol: str = "",
+    pub restart: bool = false,
+}
+
+/// Public playback-history entry exposed to `/remote` snapshots (never includes direct source URLs).
+@derive(std.Eq, std.Show, std.Json)
+pub struct MediaHistoryEntry {
+    pub media_key: str = ""
+    pub title: str = ""
+    pub kind: str = ""
+    pub imdb_id: str = ""
+    pub season: u32 = 0u32
+    pub episode: u32 = 0u32
+    pub position_secs: f64 = 0.0
+    pub duration_secs: f64 = 0.0
+    pub updated_at_ms: i64 = 0i64
 }
 
 /// Live or most-recent TV playback snapshot broadcast over `/remote/events` SSE and `lark_state`.
@@ -99,6 +114,14 @@ priv linear struct LiveCastSession {
 priv linear struct LiveCastSessionTable {
     entries: Vec<LiveCastSession>,
 }
+
+priv struct TrackedPlayback {
+    media_key: str = "",
+    source_url: str = "",
+    last_checkpoint_ms: i64 = 0i64,
+}
+
+pub const PLAYBACK_CHECKPOINT_INTERVAL_MS: i64 = 30_000i64
 
 priv const MAX_PENDING_EVICTED_TOKENS: u64 = 128u64
 priv const CAST_STATUS_FRESH_MS: i64 = 5_000i64
@@ -177,6 +200,432 @@ priv fn new_media_proxy_state() -> MediaProxyState {
 priv fn release_media_proxy_state(move st: MediaProxyState) {
     let MediaProxyState { registry, .. } = move st
     bs_proxy.ProxyRegistry.close(move registry)
+}
+
+/// Normalizes a direct media URL into a token-independent playback identity.
+priv fn normalize_playback_url(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let no_fragment = match (try trimmed.find("#")) {
+        .Ok(i) => trimmed[0u64..i].clone(),
+        .Err(_) => trimmed.clone(),
+    }
+    let no_query = match (try no_fragment.find("?")) {
+        .Ok(i) => no_fragment[0u64..i].clone(),
+        .Err(_) => no_fragment,
+    }
+    no_query.trim()
+}
+
+/// Returns the stable playback-history key for a YouTube, IMDb, or direct-URL video.
+pub fn playback_media_key(
+    kind: str,
+    imdb_id: str,
+    season: u32,
+    episode: u32,
+    url: str,
+    title: str,
+) -> str {
+    let k = std.text.ascii_lower_str(kind.trim())
+    let imdb = imdb_id.trim()
+    if k == "youtube" {
+        if !imdb.is_empty() { return "youtube:${imdb}" }
+        let clean = normalize_playback_url(url)
+        if !clean.is_empty() { return "youtube-url:${clean}" }
+        return ""
+    }
+    if !imdb.is_empty() {
+        if season > 0u32 || episode > 0u32 {
+            return "imdb:${imdb}:s${season}:e${episode}"
+        }
+        return "imdb:${imdb}"
+    }
+    let clean = normalize_playback_url(url)
+    if !clean.is_empty() { return "url:${clean}" }
+    let t = std.text.ascii_lower_str(title.trim())
+    if !t.is_empty() { return "title:${t}" }
+    ""
+}
+
+/// Returns whether a saved/observed position is effectively at the end of the video.
+pub fn playback_is_finished(position_secs: f64, duration_secs: f64) -> bool {
+    if duration_secs <= 0.0 || !std.f64.is_finite(duration_secs) || !std.f64.is_finite(position_secs) {
+        return false
+    }
+    let margin = if duration_secs <= 10.0 { 0.5 } else { 5.0 }
+    position_secs >= duration_secs - margin
+}
+
+priv fn history_entry_from_checkpoint(cp: lark_db.PlaybackCheckpoint) -> MediaHistoryEntry {
+    MediaHistoryEntry {
+        media_key: cp.media_key.clone(),
+        title: cp.title.clone(),
+        kind: cp.kind.clone(),
+        imdb_id: cp.imdb_id.clone(),
+        season: cp.season,
+        episode: cp.episode,
+        position_secs: cp.position_secs,
+        duration_secs: cp.duration_secs,
+        updated_at_ms: cp.updated_at_ms,
+    }
+}
+
+/// Lists recent playback history newest-first (up to 100 entries).
+pub fn Router.media_history_snapshot(r: Router) -> Vec<MediaHistoryEntry> needs { std.sys.Fs } {
+    Shared.with_mutex(r.state) { mut st =>
+        let rows: Vec<lark_db.PlaybackCheckpoint> = ((try st.db.list_playback_checkpoints(lark_db.MAX_PLAYBACK_CHECKPOINTS)).ok() ?? [])
+        let out: Vec<MediaHistoryEntry> = Vec.with_capacity(rows.len())
+        for cp in rows {
+            out.push(history_entry_from_checkpoint(cp))
+        }
+        out
+    }
+}
+
+/// Returns one persisted playback checkpoint, if present.
+pub fn Router.playback_checkpoint(r: Router, media_key: str) -> Option<lark_db.PlaybackCheckpoint> needs { std.sys.Fs } {
+    load_playback_checkpoint(r, media_key)
+}
+
+priv fn load_playback_checkpoint(r: Router, media_key: str) -> Option<lark_db.PlaybackCheckpoint> needs { std.sys.Fs } {
+    let key = media_key.trim()
+    if key.is_empty() { return .None }
+    Shared.with_mutex(r.state) { mut st =>
+        ((try st.db.get_playback_checkpoint(key)).ok() ?? .None)
+    }
+}
+
+priv fn tracked_playback_set(
+    r: Router,
+    target_id: str,
+    media_key: str,
+    source_url: str,
+    now_ms: i64,
+) {
+    if media_key.is_empty() { return }
+    Shared.with_mutex(r.playback_tracks) { mut tracks =>
+        tracks.insert(target_id.clone(), TrackedPlayback {
+            media_key: media_key.clone(),
+            source_url: source_url.clone(),
+            last_checkpoint_ms: now_ms,
+        })
+    }
+}
+
+priv fn tracked_playback_get(r: Router, target_id: str) -> Option<TrackedPlayback> {
+    Shared.with_mutex(r.playback_tracks) { mut tracks =>
+        match tracks.lookup(target_id) {
+            .Some(t) => .Some(TrackedPlayback {
+                media_key: t.media_key.clone(),
+                source_url: t.source_url.clone(),
+                last_checkpoint_ms: t.last_checkpoint_ms,
+            }),
+            .None => .None,
+        }
+    }
+}
+
+priv fn tracked_playback_mark_saved(r: Router, target_id: str, now_ms: i64) {
+    Shared.with_mutex(r.playback_tracks) { mut tracks =>
+        match tracks.lookup(target_id) {
+            .Some(t) => {
+                let next = TrackedPlayback {
+                    media_key: t.media_key.clone(),
+                    source_url: t.source_url.clone(),
+                    last_checkpoint_ms: now_ms,
+                }
+                tracks.insert(target_id.clone(), next)
+            }
+            .None => (),
+        }
+    }
+}
+
+priv fn tracked_playback_remove(r: Router, target_id: str) {
+    Shared.with_mutex(r.playback_tracks) { mut tracks =>
+        let _ = tracks.remove(target_id)
+    }
+}
+
+priv fn is_checkpoint_due(last_ms: i64, now_ms: i64) -> bool {
+    now_ms < last_ms || (now_ms - last_ms) >= PLAYBACK_CHECKPOINT_INTERVAL_MS
+}
+
+priv fn estimate_playback_position(pb: ActiveMediaPlayback, now_ms: i64) -> f64 {
+    let base = if std.f64.is_finite(pb.position_secs) && pb.position_secs > 0.0 {
+        pb.position_secs
+    } else {
+        0.0
+    }
+    if pb.state != "playing" { return base }
+    let elapsed_ms = if now_ms > pb.updated_at_ms { now_ms - pb.updated_at_ms } else { 0i64 }
+    let est = base + elapsed_ms.to_f64() / 1000.0
+    if std.f64.is_finite(pb.duration_secs) && pb.duration_secs > 0.0 && est > pb.duration_secs {
+        pb.duration_secs
+    } else {
+        est
+    }
+}
+
+priv fn save_checkpoint_record(
+    r: Router,
+    media_key: str,
+    source_url: str,
+    title: str,
+    kind: str,
+    imdb_id: str,
+    season: u32,
+    episode: u32,
+    position_secs: f64,
+    duration_secs: f64,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } {
+    if media_key.is_empty() { return false }
+    let pos = if std.f64.is_finite(position_secs) && position_secs > 0.0 { position_secs } else { 0.0 }
+    let dur = if std.f64.is_finite(duration_secs) && duration_secs > 0.0 { duration_secs } else { 0.0 }
+    let saved_pos = if playback_is_finished(pos, dur) { 0.0 } else { pos }
+    let cp = lark_db.PlaybackCheckpoint {
+        media_key: media_key.clone(),
+        title: title.clone(),
+        kind: kind.clone(),
+        imdb_id: imdb_id.clone(),
+        season,
+        episode,
+        source_url: source_url.clone(),
+        position_secs: saved_pos,
+        duration_secs: dur,
+        updated_at_ms: now_ms,
+    }
+    Shared.with_mutex(r.state) { mut st =>
+        let res: Option<()> = (try st.db.save_playback_checkpoint(cp)).ok()
+        res.is_some()
+    }
+}
+
+priv fn persist_playback_checkpoint(
+    r: Router,
+    pb: ActiveMediaPlayback,
+    media_key: str,
+    source_url: str,
+    now_ms: i64,
+    position_secs: f64,
+    duration_secs: f64,
+) -> bool needs { std.sys.Fs } {
+    save_checkpoint_record(
+        r,
+        media_key,
+        source_url,
+        pb.title,
+        pb.kind,
+        pb.imdb_id,
+        pb.season,
+        pb.episode,
+        position_secs,
+        duration_secs,
+        now_ms,
+    )
+}
+
+priv fn save_control_checkpoint(
+    r: Router,
+    pb: ActiveMediaPlayback,
+    target_id: str,
+    now_ms: i64,
+    position_secs: f64,
+    duration_secs: f64,
+) -> bool needs { std.sys.Fs } {
+    let track_opt = tracked_playback_get(r, target_id)
+    match track_opt {
+        .Some(track) => {
+            let wrote = persist_playback_checkpoint(
+                r,
+                pb,
+                track.media_key,
+                track.source_url,
+                now_ms,
+                position_secs,
+                duration_secs,
+            )
+            tracked_playback_mark_saved(r, target_id, now_ms)
+            wrote
+        }
+        .None => false,
+    }
+}
+
+/// Queries active TV playback statuses and persists checkpoints every 30 seconds
+/// (or immediately when ${force} is true). Returns the number of checkpoints written.
+pub fn Router.checkpoint_media_playback(
+    r: Router,
+    now_ms: i64,
+    force: bool = false,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } {
+    let changed: Vec<u64> = []
+    let saved: Vec<u64> = []
+    Shared.with_mutex(r.media_sessions) { mut tbl =>
+        let old = std.mem.replace(mut tbl.entries, Vec.new_linear())
+        old.drain_with { move entry =>
+            let LiveCastSession { target_id, handle } = move entry
+            let (track_key, track_source_url, due) = match tracked_playback_get(r, target_id) {
+                .Some(t) => (
+                    t.media_key.clone(),
+                    t.source_url.clone(),
+                    force || is_checkpoint_due(t.last_checkpoint_ms, now_ms),
+                ),
+                .None => ("", "", false),
+            }
+            if due {
+                let prev_opt = Shared.with_mutex(r.media_playback) { mut m => m.lookup(target_id) }
+                if prev_opt is .Some(prev) {
+                    let status_opt: Option<bs_core.PlaybackStatus> = try {
+                        .Some(handle.status()?)
+                    } catch {
+                        bs_core.StreamError.InvalidInput(_)
+                        | bs_core.StreamError.NotFound(_)
+                        | bs_core.StreamError.NotCached(_)
+                        | bs_core.StreamError.Unsupported(_)
+                        | bs_core.StreamError.Auth(_)
+                        | bs_core.StreamError.Network(_)
+                        | bs_core.StreamError.Protocol(_)
+                        | bs_core.StreamError.Timeout(_) => .None,
+                    }
+                    if status_opt is .Some(st) {
+                        let next = apply_bs_status(prev.clone(), st, now_ms)
+                        let save_pos = if next.position_secs > 0.5 { next.position_secs } else { prev.position_secs }
+                        let save_dur = if next.duration_secs > 0.0 { next.duration_secs } else { prev.duration_secs }
+                        Shared.with_mutex(r.media_playback) { mut m =>
+                            m.insert(target_id.clone(), next.clone())
+                        }
+                        changed.push(1u64)
+                        let wrote = if track_key.is_empty() {
+                            false
+                        } else {
+                            persist_playback_checkpoint(
+                                r,
+                                next,
+                                track_key,
+                                track_source_url,
+                                now_ms,
+                                save_pos,
+                                save_dur,
+                            )
+                        }
+                        if wrote { saved.push(1u64) }
+                        if next.state == "stopped" {
+                            tracked_playback_remove(r, target_id)
+                        } else {
+                            tracked_playback_mark_saved(r, target_id, now_ms)
+                        }
+                    } else {
+                        tracked_playback_mark_saved(r, target_id, now_ms)
+                    }
+                } else {
+                    tracked_playback_remove(r, target_id)
+                }
+            }
+            tbl.entries.push_linear(LiveCastSession { target_id, handle: move handle })
+        }
+    }
+    if changed.len() > 0u64 {
+        let _ = r.notifier.notify()
+    }
+    saved.len()
+}
+
+/// Periodic daemon tick: saves any active playback checkpoints due at 30-second cadence.
+pub fn Router.tick_media_checkpoints(r: Router) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } {
+    r.checkpoint_media_playback(wall_now_ms(), false)
+}
+
+/// Flushes all active playback checkpoints (used during clean shutdown).
+pub fn Router.flush_media_checkpoints(r: Router) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } {
+    r.checkpoint_media_playback(wall_now_ms(), true)
+}
+
+/// Replays a video from persisted history, resuming at its saved point or restarting from 0.
+pub fn Router.media_history_play(
+    r: Router,
+    media_key: str,
+    restart: bool = false,
+    target: str = "",
+    station_id: str = "",
+    protocol: str = "",
+) -> ActiveMediaPlayback
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
+    fails { CoreError } {
+    let key = media_key.trim()
+    if key.is_empty() {
+        fail CoreError.BadRequest { msg: "Playback media key is required" }
+    }
+    let cp_opt = r.playback_checkpoint(key)
+    let .Some(cp) = cp_opt else {
+        fail CoreError.NotFound { msg: "That video is no longer in playback history" }
+    }
+    if cp.kind == "youtube" {
+        if cp.imdb_id.trim().is_empty() {
+            fail CoreError.BadRequest { msg: "History item is missing its YouTube video ID" }
+        }
+        return r.youtube_play(YouTubePlayRequest {
+            video_id: cp.imdb_id.clone(),
+            title: cp.title.clone(),
+            start_secs: 0u64,
+            target: target.clone(),
+            station_id: station_id.clone(),
+            protocol: protocol.clone(),
+            restart,
+        })?
+    }
+    if cp.kind == "url" {
+        if cp.source_url.trim().is_empty() {
+            fail CoreError.BadRequest { msg: "History item has no stored source URL" }
+        }
+        return r.media_play(MediaPlayRequest {
+            url: cp.source_url.clone(),
+            title: cp.title.clone(),
+            target: target.clone(),
+            station_id: station_id.clone(),
+            protocol: protocol.clone(),
+            restart,
+        })?
+    }
+    if cp.imdb_id.trim().is_empty() {
+        fail CoreError.BadRequest { msg: "History item has no catalog identifier" }
+    }
+    r.media_play(MediaPlayRequest {
+        imdb_id: cp.imdb_id.clone(),
+        kind: cp.kind.clone(),
+        title: cp.title.clone(),
+        season: cp.season,
+        episode: cp.episode,
+        target: target.clone(),
+        station_id: station_id.clone(),
+        protocol: protocol.clone(),
+        restart,
+    })?
+}
+
+/// Removes one video from playback history and stops tracking it if currently active.
+pub fn Router.media_history_remove(r: Router, media_key: str) -> bool needs { std.sys.Fs } {
+    let key = media_key.trim()
+    if key.is_empty() { return false }
+    let removed = Shared.with_mutex(r.state) { mut st =>
+        match (try st.db.delete_playback_checkpoint(key)) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+    }
+    let active_tids: Vec<str> = Shared.with_mutex(r.playback_tracks) { mut tracks =>
+        let out: Vec<str> = []
+        tracks.for_each { tid, t =>
+            if t.media_key == key { out.push(tid.clone()) }
+        }
+        out
+    }
+    for tid in active_tids {
+        tracked_playback_remove(r, tid)
+    }
+    let _ = r.notifier.notify()
+    removed
 }
 
 /// Sends a keepalive / event-channel drain tick to every open live cast session (AirPlay 2).

@@ -56,6 +56,7 @@ pub struct YouTubePlayRequest {
     pub target: str = "",
     pub station_id: str = "",
     pub protocol: str = "",
+    pub restart: bool = false,
 }
 
 /// Internal in-memory state for an in-progress YouTube TV OAuth device login.
@@ -393,6 +394,16 @@ pub fn Router.youtube_play(
         fail CoreError.BadRequest { msg: "Provide a YouTube video ID, YouTube URL, or search query" }
     }
 
+    let media_key = playback_media_key("youtube", vid, 0u32, 0u32, "", "")
+    if !req.restart && start_secs == 0u64 && !media_key.is_empty() {
+        let cp_opt = r.playback_checkpoint(media_key)
+        if cp_opt is .Some(cp) {
+            if cp.position_secs > 1.0 && !playback_is_finished(cp.position_secs, cp.duration_secs) {
+                start_secs = std.f64.round(cp.position_secs).to_u64()
+            }
+        }
+    }
+
     let cfg = Shared.with_mutex(r.state) { mut st =>
         match (try st.db.get_media_config()) {
             .Ok(c) => c,
@@ -403,6 +414,7 @@ pub fn Router.youtube_play(
 
     // Close any previous open cast session for this target before starting new playback.
     if move pop_live_cast_session(r.media_sessions, target.target_id) is .Some(old) {
+        tracked_playback_remove(r, target.target_id)
         bloodstream.CastHandle.close(move old)
     }
 
@@ -466,6 +478,20 @@ pub fn Router.youtube_play(
     }
 
     put_live_cast_session(r.media_sessions, target.target_id, move handle)
+    tracked_playback_set(r, target.target_id, media_key, "", now_ms)
+    let _ = save_checkpoint_record(
+        r,
+        media_key,
+        "",
+        final_pb.title,
+        final_pb.kind,
+        final_pb.imdb_id,
+        final_pb.season,
+        final_pb.episode,
+        final_pb.position_secs,
+        final_pb.duration_secs,
+        now_ms,
+    )
     Shared.with_mutex(r.media_playback) { mut m =>
         m.insert(final_pb.target_id.clone(), final_pb.clone())
     }

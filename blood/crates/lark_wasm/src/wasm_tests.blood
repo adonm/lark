@@ -433,6 +433,106 @@ test "media tab renders Watch & Cast search form, Now Playing toolbar, and dispa
     assert on(mut st, .MediaCastTitle(0u32), web.Event.empty(), mut cmds)
     assert st.watch_in_flight && st.play_req != 0u32
 }
+
+test "media tab renders Recent Playback history and dispatches resume, restart, and remove" {
+    let init_json = r#"{
+        "token": "tok-hist",
+        "active_tab": "media",
+        "snapshot": {
+            "media": {
+                "sources": [],
+                "cast_targets": [{"id":"tv-1","name":"Living Room TV","protocol":"dlna","enabled":true}],
+                "protocol_priority": ["dlna"],
+                "prefer_cached_only": true,
+                "max_quality": "2160p"
+            },
+            "media_playback": [],
+            "media_history": [
+                {
+                    "media_key": "imdb:tt0903747:s5:e3",
+                    "title": "Breaking Bad S05E03",
+                    "kind": "series",
+                    "imdb_id": "tt0903747",
+                    "season": 5,
+                    "episode": 3,
+                    "position_secs": 90.0,
+                    "duration_secs": 2832.0,
+                    "updated_at_ms": 1000
+                },
+                {
+                    "media_key": "youtube:aqz-KE-bpKQ",
+                    "title": "Big Buck Bunny",
+                    "kind": "youtube",
+                    "imdb_id": "aqz-KE-bpKQ",
+                    "season": 0,
+                    "episode": 0,
+                    "position_secs": 0.0,
+                    "duration_secs": 0.0,
+                    "updated_at_ms": 900
+                }
+            ]
+        }
+    }"#
+    let st = init_state(init_json)
+    assert st.snapshot.media_history.len() == 2u64
+    let v0 = web.View.new<Msg>()
+    draw(st, mut v0)
+    let html0 = v0.render_html(.Static)
+    assert html0.contains("Recent Playback")
+    assert html0.contains("2 saved")
+    assert html0.contains("Breaking Bad S05E03")
+    assert html0.contains("S5E3")
+    assert html0.contains("1:30 / 47:12")
+    assert html0.contains("Resume")
+    assert html0.contains("Restart")
+    assert html0.contains("Remove")
+    assert html0.contains("Big Buck Bunny")
+
+    let cmds = web.Cmds.new<Msg>()
+    assert on(mut st, .MediaHistoryResume(0u32), web.Event.empty(), mut cmds)
+    assert st.watch_in_flight && st.play_req != 0u32
+    assert st.watch_status.contains("Resuming")
+    let resume_id = st.play_req
+    let cmds_reply = web.Cmds.new<Msg>()
+    let reply = web.FetchReply {
+        status: 200u32,
+        body: r#"{"ok":true,"message":"Resuming 'Breaking Bad S05E03'.","playback":{"target_id":"tv-1","target_name":"Living Room TV","protocol":"dlna","title":"Breaking Bad S05E03","state":"playing","position_secs":90.0,"duration_secs":2832.0},"playbacks":[],"history":[{"media_key":"imdb:tt0903747:s5:e3","title":"Breaking Bad S05E03","kind":"series","imdb_id":"tt0903747","season":5,"episode":3,"position_secs":90.0,"duration_secs":2832.0,"updated_at_ms":2000}]}"#,
+    }
+    assert notify(mut st, .FetchOk(resume_id, reply), mut cmds_reply)
+    assert !st.watch_in_flight
+    assert st.snapshot.media_history.len() == 1u64
+    assert st.snapshot.media_history[0u64].updated_at_ms == 2000i64
+
+    let cmds2 = web.Cmds.new<Msg>()
+    assert on(mut st, .MediaHistoryRestart(0u32), web.Event.empty(), mut cmds2)
+    assert st.watch_in_flight && st.play_req != 0u32
+    assert st.watch_status.contains("Restarting")
+    let restart_id = st.play_req
+    let cmds2_reply = web.Cmds.new<Msg>()
+    let reply2 = web.FetchReply {
+        status: 200u32,
+        body: r#"{"ok":true,"message":"Restarting.","history":[{"media_key":"imdb:tt0903747:s5:e3","title":"Breaking Bad S05E03","kind":"series","imdb_id":"tt0903747","season":5,"episode":3,"position_secs":0.0,"duration_secs":2832.0,"updated_at_ms":3000}]}"#,
+    }
+    assert notify(mut st, .FetchOk(restart_id, reply2), mut cmds2_reply)
+    assert !st.watch_in_flight
+    assert st.snapshot.media_history.len() == 1u64
+    assert st.snapshot.media_history[0u64].position_secs == 0.0
+
+    let cmds3 = web.Cmds.new<Msg>()
+    assert on(mut st, .MediaHistoryRemove(0u32), web.Event.empty(), mut cmds3)
+    assert st.media_busy && st.media_req != 0u32
+    assert st.media_notice.contains("Removing")
+    let remove_id = st.media_req
+    let cmds3_reply = web.Cmds.new<Msg>()
+    let reply3 = web.FetchReply {
+        status: 200u32,
+        body: r#"{"ok":true,"message":"Removed from playback history.","history":[]}"#,
+    }
+    assert notify(mut st, .FetchOk(remove_id, reply3), mut cmds3_reply)
+    assert !st.media_busy
+    assert st.snapshot.media_history.is_empty()
+}
+
 test "media tab YouTube device login flow, copy button, feed tabs, video cards, and TV pairing" {
     let init_json = r#"{
         "token": "tok-yt",

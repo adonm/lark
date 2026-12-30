@@ -302,6 +302,7 @@ pub fn Router.media_play(
 ) -> ActiveMediaPlayback
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
+    let restart = req.restart
     if bs_youtube.parse_youtube_url(req.url.trim()) is .Some(yt) {
         return r.youtube_play(YouTubePlayRequest {
             video_id: yt.video_id,
@@ -311,6 +312,7 @@ pub fn Router.media_play(
             target: req.target.clone(),
             station_id: req.station_id.clone(),
             protocol: req.protocol.clone(),
+            restart,
         })?
     }
     if req.url.trim().is_empty() && bs_youtube.parse_youtube_url(req.query.trim()) is .Some(yt) {
@@ -322,6 +324,7 @@ pub fn Router.media_play(
             target: req.target.clone(),
             station_id: req.station_id.clone(),
             protocol: req.protocol.clone(),
+            restart,
         })?
     }
     let cfg = Shared.with_mutex(r.state) { mut st =>
@@ -332,10 +335,35 @@ pub fn Router.media_play(
     }
     let target = resolve_cast_target(cfg.clone(), req.target, req.station_id, req.protocol)?
     let bundle = resolve_media_for_request(req, cfg, target.device)?
+    let media_key = playback_media_key(
+        bundle.kind,
+        bundle.imdb_id,
+        bundle.season,
+        bundle.episode,
+        bundle.item.url,
+        bundle.title,
+    )
+    let playback_source_url = if std.text.ascii_lower_str(bundle.kind.trim()) == "url" {
+        bundle.item.url.clone()
+    } else {
+        ""
+    }
+    if !restart && !media_key.is_empty() {
+        let cp_opt = r.playback_checkpoint(media_key)
+        if cp_opt is .Some(cp) {
+            if cp.position_secs > 1.0 && !playback_is_finished(cp.position_secs, cp.duration_secs) {
+                bundle.item.start_position_secs = cp.position_secs
+                if bundle.item.duration_secs is .None && cp.duration_secs > 0.0 {
+                    bundle.item.duration_secs = .Some(cp.duration_secs)
+                }
+            }
+        }
+    }
     let cast_item = proxy_media_item_for_target(r.media_proxy, target.target_id, bundle.item, target.device, cfg.max_quality)
 
     // Close any previous open cast session for this target before starting new playback.
     if move pop_live_cast_session(r.media_sessions, target.target_id) is .Some(old) {
+        tracked_playback_remove(r, target.target_id)
         bloodstream.CastHandle.close(move old)
     }
 
@@ -371,6 +399,26 @@ pub fn Router.media_play(
     }
 
     put_live_cast_session(r.media_sessions, target.target_id, move handle)
+    tracked_playback_set(
+        r,
+        target.target_id,
+        media_key,
+        playback_source_url,
+        now_ms,
+    )
+    let _ = save_checkpoint_record(
+        r,
+        media_key,
+        playback_source_url,
+        bundle.title,
+        bundle.kind,
+        bundle.imdb_id,
+        bundle.season,
+        bundle.episode,
+        final_pb.position_secs,
+        final_pb.duration_secs,
+        now_ms,
+    )
     Shared.with_mutex(r.media_playback) { mut m =>
         m.insert(target.target_id.clone(), final_pb.clone())
     }
@@ -516,6 +564,27 @@ pub fn Router.media_control(
         next_pb.position_secs = 0.0
     } else {
         put_live_cast_session(r.media_sessions, target.target_id, move live_handle)
+    }
+
+    let save_progress = act == "seek" || act == "seek_delta" || act == "status"
+        || act == "pause" || act == "toggle" || act == "stop"
+    if save_progress {
+        let was_active = prev.state == "playing" || prev.state == "paused" || prev.state == "buffering"
+        let should_save = if act == "stop" { was_active } else { true }
+        if should_save {
+            let pos = if act == "seek" || act == "seek_delta" {
+                next_pb.position_secs
+            } else if act == "status" && next_pb.position_secs > 0.5 {
+                next_pb.position_secs
+            } else {
+                estimate_playback_position(prev, now_ms)
+            }
+            let dur = if next_pb.duration_secs > 0.0 { next_pb.duration_secs } else { prev.duration_secs }
+            let _ = save_control_checkpoint(r, next_pb, target.target_id, now_ms, pos, dur)
+        }
+        if act == "stop" || next_pb.state == "stopped" {
+            tracked_playback_remove(r, target.target_id)
+        }
     }
 
     Shared.with_mutex(r.media_playback) { mut m =>

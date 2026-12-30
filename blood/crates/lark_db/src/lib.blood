@@ -1,6 +1,6 @@
 namespace lark_db
 
-pub const DB_VERSION: u64 = 2
+pub const DB_VERSION: u64 = 3
 pub const DEFAULT_TERMINAL_VOLUME: i64 = 55
 pub const DEFAULT_VIRTUAL_TERMINAL_VOLUME: i64 = 100
 pub const HOUSEHOLD_SCOPE: str = "household"
@@ -18,7 +18,7 @@ pub const DEFAULT_WEATHER_LOCATION: str = "Perth"
 pub const DEFAULT_WEATHER_LAT: str = "-31.9505"
 pub const DEFAULT_WEATHER_LON: str = "115.8605"
 
-pub const SCHEMA_TABLES: [str; 10] = [
+pub const SCHEMA_TABLES: [str; 11] = [
     "stations",
     "terminals",
     "terminal_prefs",
@@ -29,9 +29,10 @@ pub const SCHEMA_TABLES: [str; 10] = [
     "calendar_events",
     "routines",
     "meta",
+    "playback_checkpoints",
 ]
 
-priv const SCHEMA_STATEMENTS: [str; 12] = [
+priv const SCHEMA_STATEMENTS: [str; 14] = [
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS stations (id TEXT PRIMARY KEY, name TEXT NOT NULL, voice TEXT NOT NULL DEFAULT '', owner_name TEXT NOT NULL DEFAULT '', auto_listen INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS terminals (id TEXT PRIMARY KEY, kind TEXT NOT NULL, station_id TEXT REFERENCES stations(id) ON DELETE SET NULL, ip TEXT NOT NULL DEFAULT '', port INTEGER NOT NULL DEFAULT 0, last_seen INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT '')",
@@ -44,6 +45,8 @@ priv const SCHEMA_STATEMENTS: [str; 12] = [
     "CREATE TABLE IF NOT EXISTS calendar_events (id TEXT PRIMARY KEY, title TEXT NOT NULL, start_date TEXT NOT NULL, start_time TEXT NOT NULL DEFAULT '', end_time TEXT NOT NULL DEFAULT '', recur TEXT NOT NULL DEFAULT '', recur_days TEXT NOT NULL DEFAULT '', until_date TEXT NOT NULL DEFAULT '', who TEXT NOT NULL DEFAULT '', location TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'manual', updated_at INTEGER NOT NULL)",
     "CREATE INDEX IF NOT EXISTS calendar_events_start_date ON calendar_events (start_date, start_time)",
     "CREATE TABLE IF NOT EXISTS routines (name TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '', steps_json TEXT NOT NULL, updated_at INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS playback_checkpoints (media_key TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT '', imdb_id TEXT NOT NULL DEFAULT '', season INTEGER NOT NULL DEFAULT 0, episode INTEGER NOT NULL DEFAULT 0, source_url TEXT NOT NULL DEFAULT '', position_secs REAL NOT NULL DEFAULT 0, duration_secs REAL NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS playback_checkpoints_updated_at ON playback_checkpoints (updated_at_ms, media_key)",
 ]
 
 @derive(std.Eq, std.Show)
@@ -359,6 +362,19 @@ priv fn col_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
             try { std.num.parse_i64(s)? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
         }
         _ => 0i64,
+    }
+}
+
+priv fn col_f64(row: bsqlite.OutRow, idx: u64) -> f64 {
+    if idx >= row.vals.len() { return 0.0 }
+    match row.vals[idx] {
+        .Real(f) => f,
+        .Int(n) => n.to_f64(),
+        .Text(b) => {
+            let s = std.text.from_utf8_slice(b.view_of()) ?? ""
+            try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => 0.0 }
+        }
+        _ => 0.0,
     }
 }
 
