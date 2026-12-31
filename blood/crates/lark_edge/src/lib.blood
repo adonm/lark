@@ -810,11 +810,11 @@ priv fn trim_pcm16_with_silero(
     span
 }
 
-/// Transcribes raw 16 kHz mono s16le PCM bytes through the pure-Blood Parakeet STT engine.
+/// Transcribes raw 16 kHz mono s16le PCM bytes through the pure-Blood STT engine (`blood-stt`).
 /// When Silero VAD is loaded, trims leading/trailing silence first so browser mic captures
 /// get the same speech-only normalization window as hardware ESP-VoCat capture sessions.
 pub fn Edge.transcribe_pcm(edge: Edge, pcm16: [u8]) -> str
-    needs { std.tasks.Tasks, onnx.GpuAccel }
+    needs { std.tasks.Tasks }
     fails { EdgeError } {
     let (closed, hotwords) = Shared.with_mutex(edge.reg) { mut r => (r.closed, r.stt_hotwords.clone()) }
     if closed {

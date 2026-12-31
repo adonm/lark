@@ -2,22 +2,14 @@
 /// feature extraction, Silero VAD v6.3 state machine, and ONNX Runtime bindings.
 namespace lark_onnx
 
-pub const SAMPLE_RATE: u64 = 16000
-
 pub const SILERO_MODEL: str = "silero_vad_v6.3.onnx"
 pub const SILERO_SHA256: str = "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31"
 
 pub const SMART_TURN_MODEL: str = "smart-turn-v3.2-gpu.onnx"
 pub const SMART_TURN_SHA256: str = "ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be"
 
-pub const PARAKEET_ENCODER_MODEL: str = "parakeet-unified-en-0.6b-encoder.int8.onnx"
-pub const PARAKEET_ENCODER_SHA256: str = "8c430baee5a815b4ceee861f5f51b5b44db5836623ab2bfe9d0386e57b3f25ab"
-
-pub const PARAKEET_DECODER_MODEL: str = "parakeet-unified-en-0.6b-decoder_joint.int8.onnx"
-pub const PARAKEET_DECODER_SHA256: str = "26a9f0ffb682cf2a712ac86e2e11b6da932f9860f70dc996841cba6392010b55"
-
-pub const PARAKEET_TOKENIZER_MODEL: str = "parakeet-unified-en-0.6b-tokenizer.model"
-pub const PARAKEET_TOKENIZER_SHA256: str = "07d4e5a63840a53ab2d4d106d2874768143fb3fbdd47938b3910d2da05bfb0a9"
+pub const STT_MODEL: str = "cohere-transcribe-2.0-nano-Q4_K_M.gguf"
+pub const STT_SHA256: str = "96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81"
 
 pub const PHONON_FLOW_LM_MODEL: str = "phonon-31m-en-flow_lm.onnx"
 pub const PHONON_FLOW_LM_SHA256: str = "239cb0b4ead008e6d974b3d86160852e028b1a7869cfa6c8fb6c300a42ea06b5"

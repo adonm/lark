@@ -1447,7 +1447,7 @@ priv fn draw_settings_tab(s: State, mut v: web.View<Msg>) {
             v.ul { v =>
                 v.class("item-list")
                 let stages: [(str, lark_api.MetricsHistogramSummary); 6] = [
-                    ("STT (Parakeet)", met.stt_ms),
+                    ("STT (blood-stt)", met.stt_ms),
                     ("Endpoint Wait", met.endpoint_wait_ms),
                     ("LLM First Token", met.llm_ttft_ms),
                     ("LLM Total", met.llm_turn_ms),

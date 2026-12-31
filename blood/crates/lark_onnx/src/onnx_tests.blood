@@ -16,7 +16,7 @@ priv fn make_silence_pcm16(n_samples: u64) -> Vec<u8> {
 
 priv fn make_sine_pcm16(n_samples: u64, freq_hz: f64, amplitude: f64) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(n_samples * 2)
-    let sr: f64 = SAMPLE_RATE.to_f64()
+    let sr: f64 = SMART_TURN_SAMPLE_RATE.to_f64()
     for i in 0..n_samples {
         let phase: f64 = (2.0 * std.f64.PI * freq_hz * i.to_f64()) / sr
         let v: f64 = std.f64.sin(phase) * amplitude * 32767.0
@@ -444,25 +444,11 @@ test "hot-path Silero VAD step_prob, PCM decode, and Slaney mel math perform zer
     assert hot_path_onnx_vad_step(mut vad, pcm.view_of())
 }
 
-test "phonon_normalize_text, voice IDs, and NemoMelExtractor match reference" {
+test "phonon_normalize_text and voice IDs match reference" {
     assert phonon_normalize_text("  Hello,   world  ") == "Hello, world."
     assert phonon_normalize_text("What’s the time?") == "What's the time?"
     assert phonon_gradium_voice_id("edwin") == "zUCxzrOrugTSis03"
     assert phonon_gradium_voice_id("Sterling") == "6MFfc37kq0sBjBjy"
-
-    let ext = NemoMelExtractor.new()
-    let wav: Vec<f32> = Vec.with_capacity(16000u64)
-    for i in 0u64..16000u64 {
-        let t = i.to_f64() / 16000.0
-        wav.push((0.5 * std.f64.sin(2.0 * std.f64.PI * 440.0 * t)).to_f32())
-    }
-    let (feat, n_frames) = nemo_extract_f32_impl(ext, wav.view_of(), false)
-    assert n_frames == 101u64
-    assert feat.len() == 128u64 * 101u64
-    // Match NeMo preprocessor.onnx golden values (feat[0, 0..3, 10] ≈ -0.5263, -0.5472, -0.5620)
-    assert std.f32.abs(feat[0u64 * 101u64 + 10u64] - (-0.526281f32)) < 2e-3f32
-    assert std.f32.abs(feat[1u64 * 101u64 + 10u64] - (-0.547160f32)) < 2e-3f32
-    assert std.f32.abs(feat[2u64 * 101u64 + 10u64] - (-0.561964f32)) < 2e-3f32
 }
 
 test "Resampler24To16 passes 1 kHz with unity gain and rejects 10 kHz aliasing by > 40 dB" {
@@ -508,7 +494,7 @@ test "Resampler24To16 passes 1 kHz with unity gain and rejects 10 kHz aliasing b
 }
 
 @tag("slow")
-test "pure-Blood PhononEngine TTS -> ParakeetEngine STT round-trip" {
+test "pure-Blood PhononEngine TTS -> SttEngine (blood-stt) round-trip" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         // Missing model directories must fail cleanly with MissingModel.
         let missing_phonon: bool = match (try PhononEngine.open("/nonexistent/lark-models")) {
@@ -517,27 +503,29 @@ test "pure-Blood PhononEngine TTS -> ParakeetEngine STT round-trip" {
             .Err(_) => false
         }
         assert missing_phonon
-        let missing_parakeet: bool = match (try ParakeetEngine.open("/nonexistent/lark-models")) {
+        let missing_stt: bool = match (try SttEngine.open("/nonexistent/lark-models")) {
             .Ok(_) => false
             .Err(OnnxError.MissingModel { .. }) => true
             .Err(_) => false
         }
-        assert missing_parakeet
+        assert missing_stt
 
         if std.sys.Env.var("HOME") is .Some(home) {
             let models_dir = "$home/.local/share/lark/stt-models"
             let has_phonon = (std.sys.Fs.exists("$models_dir/$PHONON_FLOW_LM_MODEL") ?? false)
                 && (std.sys.Fs.exists("$models_dir/$PHONON_MIMI_DECODER_MODEL") ?? false)
                 && (std.sys.Fs.exists("$models_dir/$PHONON_TOKENIZER_MODEL") ?? false)
-            let has_parakeet = (std.sys.Fs.exists("$models_dir/$PARAKEET_ENCODER_MODEL") ?? false)
-                && (std.sys.Fs.exists("$models_dir/$PARAKEET_DECODER_MODEL") ?? false)
-                && (std.sys.Fs.exists("$models_dir/$PARAKEET_TOKENIZER_MODEL") ?? false)
+            let has_stt = (std.sys.Fs.exists("$models_dir/$STT_MODEL") ?? false)
+                && (std.sys.Fs.exists("$models_dir/$SILERO_MODEL") ?? false)
 
-            if has_phonon && has_parakeet {
+            if has_phonon && has_stt {
                 let phonon = PhononEngine.open(models_dir)?
                 defer PhononEngine.close(move phonon)
-                let parakeet = ParakeetEngine.open(models_dir)?
-                defer ParakeetEngine.close(move parakeet)
+                let t_open0 = std.sys.Clock.now()
+                let stt = SttEngine.open(models_dir)?
+                let open_ms = (std.sys.Clock.now() - t_open0) / 1_000_000u64
+                defer SttEngine.close(move stt)
+                assert stt.model_name() == STT_MODEL && open_ms < 10_000u64
 
                 let t_warm0 = std.sys.Clock.now()
                 phonon.warm_voice("edwin")?
@@ -559,73 +547,24 @@ test "pure-Blood PhononEngine TTS -> ParakeetEngine STT round-trip" {
                 assert total_bytes > 16000u64 && chunk_count >= 2u64
 
                 let t_stt0 = std.sys.Clock.now()
-                let transcript = parakeet.transcribe_pcm16_biased(pcm.view_of(), [])?
-                let t_stt1 = std.sys.Clock.now()
+                let transcript = stt.transcribe_pcm16_biased(pcm.view_of(), [])?
+                let stt_ms = (std.sys.Clock.now() - t_stt0) / 1_000_000u64
 
                 let lower = std.text.ascii_lower_str(transcript)
                 assert lower.contains("hello") && lower.contains("blood")
-                assert (t_warm1 >= t_warm0) && (t_tts1 >= t_tts0) && (t_stt1 >= t_stt0) && first_chunk_ms < 5000u64
+                assert (t_warm1 >= t_warm0) && (t_tts1 >= t_tts0) && first_chunk_ms < 5000u64 && stt_ms < 5000u64
 
-                // Verify split RNN-T decoder active, cached open(), NeMo 80,640 vs 80,639 padding-frame parity, and timings.
-                assert parakeet.decoder_split is .Some(_)
-
-                let t_open0 = std.sys.Clock.now()
-                let p_cached = ParakeetEngine.open(models_dir)?
-                let open_cached_ms = (std.sys.Clock.now() - t_open0) / 1_000_000u64
-                ParakeetEngine.close(move p_cached)
-
-                let pcm_80640: Vec<u8> = Vec.with_capacity(80_640u64 * 2u64)
-                for b in pcm { if pcm_80640.len() < 80_640u64 * 2u64 { pcm_80640.push(b) } }
-                while pcm_80640.len() < 80_640u64 * 2u64 { pcm_80640.push(0u8) }
-                let wav5: Vec<f32> = Vec.with_capacity(80_640u64)
-                for i in 0u64..80_640u64 { wav5.push(read_i16_le(pcm_80640.view_of(), i * 2u64).to_f32() / 32768.0f32) }
-
-                let tm0 = std.sys.Clock.now()
-                let (mel5, nf5) = parakeet.extractor.extract_f32_valid(wav5.view_of())
-                let mel5_ms = (std.sys.Clock.now() - tm0) / 1_000_000u64
-                assert nf5 == 504u64
-
-                let te0 = std.sys.Clock.now()
-                let enc5 = parakeet.encoder.run_owned_parallel([
-                    ("audio_signal", onnx.Tensor.from_f32([1u64, PARAKEET_MELS, nf5], move mel5)),
-                    ("length", onnx.Tensor.from_i64([1u64], [nf5.to_i64()])),
-                ])?
-                let enc5_ms = (std.sys.Clock.now() - te0) / 1_000_000u64
-                let enc5_t = enc5[0].shape[2]
-
-                let td0 = std.sys.Clock.now()
-                let tr_80640 = parakeet.transcribe_pcm16_biased(pcm_80640.view_of(), [])?
-                let total5_ms = (std.sys.Clock.now() - td0) / 1_000_000u64
-                let tr_80639 = parakeet.transcribe_pcm16_biased(pcm_80640.view_of()[0u64..(80_639u64 * 2u64)], [])?
-                let dec5_est_ms = if total5_ms > mel5_ms + enc5_ms { total5_ms - mel5_ms - enc5_ms } else { 0u64 }
-
-                // NeMo padding-frame fix: 80,640 (floor(n/160)=504, multiple of 8) matches 80,639 identically!
-                assert tr_80640 == tr_80639
-
-                // Hotword biasing preserves clean transcripts on unrelated phrases.
-                let tr_biased = parakeet.transcribe_pcm16_biased(pcm.view_of(), ["Lyra", "Mint", "Kitchen"])?
+                // Verify hotword biasing preserves accurate transcript without regressing.
+                let tr_biased = stt.transcribe_pcm16_biased(pcm.view_of(), ["Lark", "VoCat", "Kitchen"])?
                 assert std.text.ascii_lower_str(tr_biased).contains("hello")
-                assert open_cached_ms < 15_000u64 && mel5_ms < 1000u64 && enc5_ms < 15_000u64 && total5_ms < 15_000u64 && enc5_t == 63u64 && dec5_est_ms < 15_000u64
+
+                // Odd PCM byte count must fail cleanly.
+                let odd_err: bool = match (try stt.transcribe_pcm16_biased(pcm.view_of()[0u64..321u64], [])) {
+                    .Err(OnnxError.InvalidInput { .. }) => true
+                    _ => false
+                }
+                assert odd_err
             }
         }
     }
-}
-
-test "lark_onnx: TensorScratchPool reuses mel scratch buffers LIFO with bit-exact parity" {
-    let scratch = TensorScratchPool.new(4u64, 2u64)?
-    let ext = WhisperMelExtractor.new()
-    let pcm = Vec.filled(6400u64, 0x12u8)
-    let ref_mel = ext.extract_pcm16(pcm.view_of())
-
-    let lease1 = ext.extract_pcm16_pooled(mut scratch, pcm.view_of(), 100u64)?
-    assert lease1.buf.len() == SMART_TURN_MEL_LEN
-    assert lease1.buf == ref_mel
-    scratch.release(move lease1, 200u64)
-
-    let lease2 = ext.extract_pcm16_pooled(mut scratch, pcm.view_of(), 300u64)?
-    assert lease2.buf == ref_mel
-    let st = scratch.stats()
-    assert st.hits == 1u64 && st.misses == 1u64 && st.in_use == 1u64
-    scratch.release(move lease2, 400u64)
-    assert scratch.stats().in_use == 0u64
 }

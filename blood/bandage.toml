@@ -32,6 +32,11 @@ only_from = ["lark_db", "lark_llm"]
 reason = "SQLite access belongs in lark_db (and read-only external OpenCode auth lookup in lark_llm)"
 
 [[boundary]]
+to = "ears"
+only_from = ["lark_onnx"]
+reason = "Pure-Blood STT inference via blood-stt (ears) belongs in lark_onnx"
+
+[[boundary]]
 to = "onnx"
 only_from = ["lark_onnx", "lark_vk", "lark_edge", "lark_core", "lark_http", "lark_daemon"]
 reason = "ONNX inference belongs in lark_onnx; lark_vk implements onnx.GpuAccel and daemon/core/edge/http thread the service"

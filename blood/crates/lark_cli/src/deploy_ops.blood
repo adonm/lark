@@ -10,17 +10,9 @@ priv const SMART_TURN_MODEL_NAME: str = "smart-turn-v3.2-gpu.onnx"
 priv const SMART_TURN_MODEL_URL: str = "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-gpu.onnx"
 priv const SMART_TURN_MODEL_SHA256: str = "ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be"
 
-priv const PARAKEET_ENCODER_NAME: str = "parakeet-unified-en-0.6b-encoder.int8.onnx"
-priv const PARAKEET_ENCODER_URL: str = "https://huggingface.co/eschmidbauer/parakeet-unified-en-0.6b-onnx/resolve/main/onnx_int8/encoder.int8.onnx"
-priv const PARAKEET_ENCODER_SHA256: str = "8c430baee5a815b4ceee861f5f51b5b44db5836623ab2bfe9d0386e57b3f25ab"
-
-priv const PARAKEET_DECODER_NAME: str = "parakeet-unified-en-0.6b-decoder_joint.int8.onnx"
-priv const PARAKEET_DECODER_URL: str = "https://huggingface.co/eschmidbauer/parakeet-unified-en-0.6b-onnx/resolve/main/onnx_int8/decoder_joint.int8.onnx"
-priv const PARAKEET_DECODER_SHA256: str = "26a9f0ffb682cf2a712ac86e2e11b6da932f9860f70dc996841cba6392010b55"
-
-priv const PARAKEET_TOKENIZER_NAME: str = "parakeet-unified-en-0.6b-tokenizer.model"
-priv const PARAKEET_TOKENIZER_URL: str = "https://huggingface.co/eschmidbauer/parakeet-unified-en-0.6b-onnx/resolve/main/onnx_int8/tokenizer.model"
-priv const PARAKEET_TOKENIZER_SHA256: str = "07d4e5a63840a53ab2d4d106d2874768143fb3fbdd47938b3910d2da05bfb0a9"
+priv const STT_MODEL_NAME: str = "cohere-transcribe-2.0-nano-Q4_K_M.gguf"
+priv const STT_MODEL_URL: str = "https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/main/cohere-transcribe-2.0-nano-Q4_K_M.gguf"
+priv const STT_MODEL_SHA256: str = "96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81"
 
 priv const PHONON_FLOW_LM_NAME: str = "phonon-31m-en-flow_lm.onnx"
 priv const PHONON_FLOW_LM_URL: str = "https://huggingface.co/rasa/phonon-31m-en-onnx/resolve/main/onnx/flow_lm.onnx"
@@ -512,22 +504,10 @@ pub fn run_host_deploy(
         label: "Smart Turn v3.2 fp32 model",
     })?
     let _ = download_verified_asset(VerifiedAssetSpec {
-        url: PARAKEET_ENCODER_URL,
-        dest: std.path.join(models_dir, PARAKEET_ENCODER_NAME),
-        expected_sha256: PARAKEET_ENCODER_SHA256,
-        label: "Parakeet Unified EN 0.6B INT8 encoder",
-    })?
-    let _ = download_verified_asset(VerifiedAssetSpec {
-        url: PARAKEET_DECODER_URL,
-        dest: std.path.join(models_dir, PARAKEET_DECODER_NAME),
-        expected_sha256: PARAKEET_DECODER_SHA256,
-        label: "Parakeet Unified EN 0.6B INT8 decoder/joint",
-    })?
-    let _ = download_verified_asset(VerifiedAssetSpec {
-        url: PARAKEET_TOKENIZER_URL,
-        dest: std.path.join(models_dir, PARAKEET_TOKENIZER_NAME),
-        expected_sha256: PARAKEET_TOKENIZER_SHA256,
-        label: "Parakeet Unified EN 0.6B tokenizer",
+        url: STT_MODEL_URL,
+        dest: std.path.join(models_dir, STT_MODEL_NAME),
+        expected_sha256: STT_MODEL_SHA256,
+        label: "Cohere Transcribe 2.0 Nano Q4 STT",
     })?
     let _ = download_verified_asset(VerifiedAssetSpec {
         url: PHONON_FLOW_LM_URL,
@@ -608,12 +588,13 @@ pub fn run_host_deploy(
     let built_larkd = std.path.join(blood_bin_dir, "larkd")
     let built_lark = std.path.join(blood_bin_dir, "lark")
     let built_vocat_wasm = std.path.join(blood_bin_dir, "vocat.wasm")
-    let _ = run_cmd_checked(
+    let host_cpu = std.sys.Env.var("BLOOD_CPU") ?? "native"
+    run_process_env(
         blood_bin,
         ["build", "--opt", "3", "--lto", "thin", "lark_daemon.main", "-o", built_larkd.clone()],
         blood_dir,
-        true,
-        true,
+        [("BLOOD_CPU", host_cpu)],
+        [],
     )?
     let _ = run_cmd_checked(
         blood_bin,
@@ -733,5 +714,5 @@ pub fn run_host_deploy(
         fail CliError.Io { msg: "lark.service did not become ready at $health_url within 20s" }
     }
 
-    "Default voice: Edwin (edwin); configurable household-wide via CLI (`lark voice <id>`) or /remote.\nSpeech runs locally in pure Blood via Parakeet Unified EN 0.6B (STT) and Gradium Phonon 31M EN (TTS).\nlark.service runs the native Blood host (larkd: stations, terminals, speech, weather, Delta Chat, LLM, HTTP/SSE).\nConfigure firmware/sdkconfig.local as shown in README.md. The Lark token is in $env_file.\n"
+    "Default voice: Edwin (edwin); configurable household-wide via CLI (`lark voice <id>`) or /remote.\nSpeech runs locally in pure Blood via blood-stt Cohere Transcribe 2.0 Nano Q4 (STT) and Gradium Phonon 31M EN (TTS).\nlark.service runs the native Blood host (larkd: stations, terminals, speech, weather, Delta Chat, LLM, HTTP/SSE).\nConfigure firmware/sdkconfig.local as shown in README.md. The Lark token is in $env_file.\n"
 }

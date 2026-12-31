@@ -43,7 +43,6 @@ pub fn phonon_gradium_voice_id(voice_name: str) -> str {
 // ---- Phonon Unigram SentencePiece Tokenizer ---------------------------------
 
 priv struct PhononTokenizer {
-    pieces: Vec<str>,
     vocab: Map<str, (i64, f64)>,
     unk_id: i64,
     sentence_ends: Vec<i64>,
@@ -160,7 +159,7 @@ priv fn load_phonon_tokenizer(path: str) -> PhononTokenizer needs { std.sys.Fs }
         std.json.Bad { .. } => fail OnnxError.SessionFailed { message: "Phonon tokenizer.json missing model.vocab" }
     }
 
-    let pieces: Vec<str> = Vec.with_capacity(4096u64)
+
     let vocab: Map<str, (i64, f64)> = Map.new()
     let idx_i: i64 = 0i64
     loop {
@@ -174,7 +173,6 @@ priv fn load_phonon_tokenizer(path: str) -> PhononTokenizer needs { std.sys.Fs }
         let score = try { entry_c.index(1u64)?.as_f64()? } catch {
             std.json.Bad { .. } => fail OnnxError.SessionFailed { message: "malformed Phonon vocab score" }
         }
-        pieces.push(piece.clone())
         let id = idx_i
         idx_i += 1i64
         // Skip internal NUL-prefixed control tokens from matching normal text
@@ -194,7 +192,6 @@ priv fn load_phonon_tokenizer(path: str) -> PhononTokenizer needs { std.sys.Fs }
     }
 
     PhononTokenizer {
-        pieces: move pieces,
         vocab: move vocab,
         unk_id,
         sentence_ends: move sentence_ends,

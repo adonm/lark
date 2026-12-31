@@ -21,8 +21,8 @@ pub const TTS_FRAME_BYTES: u64 = lark_proto.REC_PCM_BYTES
 /// halving Wi-Fi TXOP rate during speech compared to 20 ms framing.
 pub const TTS_WIRE_CHUNK_BYTES: u64 = 1280u64
 
-/// Default pure-Blood Parakeet STT model identifier.
-pub const DEFAULT_STT_MODEL: str = "parakeet-unified-en-0.6b"
+/// Default pure-Blood STT model identifier (`blood-stt` Cohere Transcribe 2.0 Nano Q4).
+pub const DEFAULT_STT_MODEL: str = "cohere-transcribe-2.0-nano-q4"
 
 /// Default pure-Blood STT language code.
 pub const DEFAULT_STT_LANG: str = "en"

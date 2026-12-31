@@ -1,0 +1,87 @@
+/// Pure-Blood speech-to-text engine backed by `ears` (`blood-stt`).
+///
+/// Loads the verified Cohere Transcribe 2.0 Nano Q4_K_M GGUF model together with
+/// Lark's Silero VAD v6.3 model, with automatic runtime AVX-512 VNNI / ARM SDOT /
+/// AVX2 dispatch and opt-in SentencePiece hotword biasing.
+namespace lark_onnx
+
+priv const STT_TRAILING_SILENCE_SAMPLES: u64 = 5600u64 // 0.35s @ 16 kHz
+priv const STT_MIN_THREADS: u64 = 4u64
+priv const STT_MAX_THREADS: u64 = 8u64
+
+/// Immutable, thread-safe in-process STT engine (`blood-stt` `ears.large.Large`).
+pub struct SttEngine {
+    priv large: ears.large.Large
+    priv model_name: str
+}
+
+/// Opens the verified default household STT model (`cohere-transcribe-2.0-nano-Q4_K_M.gguf`)
+/// and Silero VAD from `models_dir`.
+pub fn SttEngine.open(models_dir: str) -> SttEngine needs { std.sys.Fs, std.tasks.Tasks } fails { OnnxError } {
+    let model_path = std.path.join(models_dir, STT_MODEL)
+    let vad_path = std.path.join(models_dir, SILERO_MODEL)
+    verify_file_sha256(model_path, STT_SHA256)?
+    verify_file_sha256(vad_path, SILERO_SHA256)?
+
+    let vad_bytes = try {
+        std.sys.Fs.read(vad_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            fail OnnxError.IoFailed { path: vad_path, message: kind.message() }
+        }
+    }
+
+    let large = provide { ears.card.Cards.No } {
+        try {
+            ears.large.open(model_path, vad_bytes.view_of())?
+        } catch {
+            ears.tensors.Wrong { why } => {
+                fail OnnxError.SessionFailed { message: "blood-stt load failed: $why" }
+            }
+        }
+    }
+    large.language = "en"
+    SttEngine {
+        large,
+        model_name: STT_MODEL,
+    }
+}
+
+/// Returns the loaded STT model filename.
+pub fn SttEngine.model_name(engine: SttEngine) -> str {
+    engine.model_name.clone()
+}
+
+/// Transcribes 16 kHz mono signed 16-bit PCM bytes with optional household hotword biasing.
+pub fn SttEngine.transcribe_pcm16_biased(
+    engine: SttEngine,
+    pcm16: [u8],
+    hotwords: [str],
+) -> str needs { std.tasks.Tasks } fails { OnnxError } {
+    if pcm16.len() < 320u64 {
+        return ""
+    }
+    if (pcm16.len() & 1u64) != 0u64 {
+        fail OnnxError.InvalidInput { message: "PCM16 byte length must be even" }
+    }
+    let n_samples = pcm16.len() / 2u64
+    let samples: Vec<f32> = Vec.with_capacity(n_samples + STT_TRAILING_SILENCE_SAMPLES)
+    for i in 0u64..n_samples {
+        let s = read_i16_le(pcm16, i * 2u64)
+        samples.push(s.to_f32() / 32768.0f32)
+    }
+    for _ in 0u64..STT_TRAILING_SILENCE_SAMPLES {
+        samples.push(0.0f32)
+    }
+    let half_w = std.tasks.Tasks.width() / 2u64
+    let threads = std.num.min(std.num.max(half_w, STT_MIN_THREADS), STT_MAX_THREADS)
+    provide { ears.card.Cards.No, ears.par.Few(threads) } {
+        engine.large.words_biased(samples.view_of(), hotwords).trim()
+    }
+}
+
+/// Releases the STT model weights and trims heap pages back to the OS.
+pub fn SttEngine.close(move engine: SttEngine) {
+    let _ = move engine
+    let _ = std.mem.trim_heap()
+}

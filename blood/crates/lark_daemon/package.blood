@@ -5,7 +5,7 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "lark_dsp", source: .Path { path: "../lark_dsp" }, caps: [.Fs] }
-        Dep { name: "lark_onnx", source: .Path { path: "../lark_onnx" }, caps: [.Fs, .Random, .Scheduler] }
+        Dep { name: "lark_onnx", source: .Path { path: "../lark_onnx" }, caps: [.Clock, .Fs, .Random, .Scheduler] }
         Dep { name: "lark_vk", source: .Path { path: "../lark_vk" }, allow_ffi: true, caps: [.Env, .Scheduler] }
         Dep { name: "lark_db", source: .Path { path: "../lark_db" }, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "lark_edge", source: .Path { path: "../lark_edge" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }

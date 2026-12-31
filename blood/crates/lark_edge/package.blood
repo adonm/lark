@@ -6,7 +6,7 @@ Package {
         Dep { name: "lark_dsp", source: .Path { path: "../lark_dsp" }, caps: [.Fs] }
         Dep { name: "qr", source: .Git { url: "https://github.com/adonm/blood-qr.git", tag: "v0.1.1" } }
         Dep { name: "lark_ui", source: .Path { path: "../lark_ui" }, caps: [] }
-        Dep { name: "lark_onnx", source: .Path { path: "../lark_onnx" }, caps: [.Fs, .Random, .Scheduler] }
+        Dep { name: "lark_onnx", source: .Path { path: "../lark_onnx" }, caps: [.Clock, .Fs, .Random, .Scheduler] }
         Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.4.0" }, caps: [.Scheduler] }
         Dep { name: "pool", source: .Blood }
     ]

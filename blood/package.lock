@@ -219,6 +219,15 @@ Lock {
       hash: "blake3:9e6964ee361a8eff2bb18ead9a0d60cd422c13b28cf06eb56b3b9bbe7445f532"
     }
     LockedDep {
+      name: "ears"
+      url: "https://github.com/adonm/blood-stt.git"
+      version: "0.1.2"
+      commit: "56a6aae7b8ee0fd61ebabb48f54b0a9368da6eb7"
+      hash: "blake3:4ed209b1d1cfd0e43be5ca856f78b281bc20444da2f5a2ec48e4310b5322b0bc"
+      path: "pkg/ears"
+      caps: [.Clock, .Fs, .Scheduler]
+    }
+    LockedDep {
       name: "flac"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

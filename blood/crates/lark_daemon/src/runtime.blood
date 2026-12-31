@@ -601,7 +601,7 @@ priv fn release_edge_runner_slot(move slot: Shared<Mutex<Option<lark_edge.EdgeRu
 }
 
 priv fn run_edge_runner_slot(move slot: Shared<Mutex<Option<lark_edge.EdgeRunner>>>)
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     defer release_edge_runner_slot(move slot)
     let taken = Shared.with_mutex(slot) { mut opt => std.mem.replace(mut opt, .None) }
     if move taken is .Some(runner) {
@@ -950,19 +950,20 @@ priv fn warmup_speech_models_task(
     }
 
     if flags_stopping(flags) { return }
-    match (try lark_onnx.ParakeetEngine.open(cfg.stt_models_dir)) {
+    match (try lark_onnx.SttEngine.open(cfg.stt_models_dir)) {
         .Ok(eng) => {
             if (try router.list_stations()) is .Ok(stations) {
                 let hotwords = collect_household_hotwords(stations.view_of())
                 edge.set_stt_hotwords(move hotwords)
             }
-            edge.configure_stt(.Parakeet { engine: move eng })
+            let model_label = eng.model_name()
+            edge.configure_stt(.Ears { engine: move eng })
             router.set_model_status("stt", "ready")
-            log_daemon("Parakeet Unified EN 0.6B STT ready (${cfg.stt_models_dir})")
+            log_daemon("blood-stt (${model_label}) ready (${cfg.stt_models_dir})")
         }
         .Err(e) => {
             router.set_model_status("stt", "error")
-            log_daemon_warn("Parakeet STT unavailable: ${std.text.show(e)}")
+            log_daemon_warn("STT unavailable: ${std.text.show(e)}")
         }
     }
 }

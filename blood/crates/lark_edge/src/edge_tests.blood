@@ -5,7 +5,7 @@ namespace lark_edge
 // ---- Test helpers (named fns so `fork` bodies stay closure-free) -----------
 
 priv fn run_edge_runner_box(move box: Shared<Mutex<Option<EdgeRunner>>>)
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     defer Shared.release_mutex_with(move box) { move opt =>
         if move opt is .Some(r) { EdgeRunner.close(move r) }
     }

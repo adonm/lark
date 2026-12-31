@@ -265,7 +265,7 @@ pub fn EdgeRunner.close(move runner: EdgeRunner) needs { std.sys.Net } {
 
 /// Runs the concurrent TCP v2 terminal server until `Edge.close()` is called.
 pub fn EdgeRunner.serve(move runner: EdgeRunner)
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
+    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let EdgeRunner { listener, reg, stt, silero, smart_turn, wakers, cancels, events, cancel_src } = runner
     defer std.sys.Net.close_quiet(move listener)
     defer release_stt_slot(move stt)

@@ -1,10 +1,10 @@
 Package {
     name: "lark_onnx"
-    caps: [.Fs, .Random, .Scheduler]
+    caps: [.Clock, .Fs, .Random, .Scheduler]
     test_caps: [.Clock, .Env, .Fs, .Random, .Scheduler]
     deps: [
+        Dep { name: "ears", source: .Git { url: "https://github.com/adonm/blood-stt.git", rev: "56a6aae7b8ee0fd61ebabb48f54b0a9368da6eb7", path: "pkg/ears" }, caps: [.Clock, .Fs, .Scheduler] }
         Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.4.0" }, caps: [.Scheduler] }
-        Dep { name: "proto", source: .Blood, caps: [] }
         Dep { name: "pool", source: .Blood }
     ]
 }

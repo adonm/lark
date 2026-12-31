@@ -225,13 +225,13 @@ priv struct TerminalState {
 
 /// In-process STT backend attached to `Edge`.
 pub enum SttBackend {
-    Parakeet { engine: lark_onnx.ParakeetEngine }
+    Ears { engine: lark_onnx.SttEngine }
     Synthetic { transcript: str }
 }
 
 priv fn close_stt_backend(move backend: SttBackend) {
     match move backend {
-        .Parakeet { engine } => lark_onnx.ParakeetEngine.close(move engine)
+        .Ears { engine } => lark_onnx.SttEngine.close(move engine)
         .Synthetic { .. } => ()
     }
 }

@@ -1,4 +1,4 @@
-/// Background Smart Turn endpointing probes, Parakeet STT transcription jobs, and capture workers.
+/// Background Smart Turn endpointing probes, STT transcription jobs, and capture workers.
 namespace lark_edge
 
 priv fn predict_smart_turn_tail(
@@ -48,7 +48,7 @@ priv fn transcribe_with_stt_backend(
     stt: view Shared<Mutex<Option<Shared<SttBackend>>>>,
     pcm16: [u8],
     hotwords: [str],
-) -> str needs { std.tasks.Tasks, onnx.GpuAccel } fails { EdgeError } {
+) -> str needs { std.tasks.Tasks } fails { EdgeError } {
     let norm = lark_dsp.normalize_pcm16_for_stt(pcm16)
     if norm.is_empty() {
         return ""
@@ -65,7 +65,7 @@ priv fn transcribe_with_stt_backend(
     defer release_stt_handle(move handle)
 
     let res: Result<str, EdgeError> = Shared.with(handle) { backend =>
-        if backend is .Parakeet { engine } {
+        if backend is .Ears { engine } {
             match (try engine.transcribe_pcm16_biased(norm.view_of(), hotwords)) {
                 .Ok(t) => .Ok(t.trim())
                 .Err(e) => .Err(.Stt { msg: std.text.show(e) })
@@ -79,12 +79,12 @@ priv fn transcribe_with_stt_backend(
     unwrap_edge(move res)?
 }
 
-priv fn run_parakeet_stt_probe_task(
+priv fn run_stt_probe_task(
     move stt: Shared<Mutex<Option<Shared<SttBackend>>>>,
     move pcm: Shared<Vec<u8>>,
     move hotwords: Shared<Vec<str>>,
     move out: Shared<Mutex<Option<str>>>,
-) needs { std.tasks.Tasks, onnx.GpuAccel } {
+) needs { std.tasks.Tasks } {
     defer release_stt_slot(move stt)
     defer Shared.release(move pcm)
     defer Shared.release(move hotwords)
@@ -107,7 +107,7 @@ priv fn run_capture_job(
     smart_turn: view Shared<Mutex<Option<lark_onnx.SmartTurnEngine>>>,
     wakers: view Shared<Mutex<WakerTable>>,
     events: view std.sync.Sink<EdgeEvent>,
-) needs { std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
+) needs { std.sys.Clock, std.tasks.Tasks } {
     match job {
         .FinalTranscribe {
             terminal_id,
@@ -197,7 +197,7 @@ priv fn run_capture_job(
                 }
                 let t_stt: Option<std.tasks.Task<(), std.tasks.NoError>> = if run_stt {
                     .Some(fork {
-                        run_parakeet_stt_probe_task(stt.share(), pcm_shared.share(), hw_shared.share(), stt_out.share())
+                        run_stt_probe_task(stt.share(), pcm_shared.share(), hw_shared.share(), stt_out.share())
                     })
                 } else {
                     .None
@@ -412,7 +412,7 @@ priv fn capture_worker_shared(
     move wakers: Shared<Mutex<WakerTable>>,
     move events: std.sync.Sink<EdgeEvent>,
     move cancel_src: std.tasks.CancelSource,
-) needs { std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
+) needs { std.sys.Clock, std.tasks.Tasks } {
     defer Shared.release_with(move ch) { move c =>
         std.sync.Channel.close(c)
         std.sync.Channel.release(move c)

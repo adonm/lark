@@ -202,7 +202,7 @@ priv fn handle_hook_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg
     if pe.event == "pcm" {
         if s.phase != "recording" { return false }
         s.phase = "thinking"
-        s.caption = "Transcribing with Parakeet..."
+        s.caption = "Transcribing..."
         vocat_set_local_status(mut s.vocat, 2u8, "")
         let _ = redraw_vocat(mut s, mut cmds, true)
         send_voice(mut s, mut cmds, pe.data)

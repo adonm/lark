@@ -234,7 +234,7 @@ pub struct State {
     pub ui_states: Vec<(str, str)> = []
     pub target: str = "virtual"
     pub phase: str = "idle"
-    pub caption: str = "Tap the round dial or Talk to speak through Parakeet STT and Phonon TTS."
+    pub caption: str = "Tap the round dial or Talk to speak through local STT and Phonon TTS."
     pub vocat_visible: bool = true
     pub raf_pending: bool = false
     pub clock_pending: bool = false
