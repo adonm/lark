@@ -855,7 +855,8 @@ pub fn Router.on_commit(
                 .MediaControl { action, target, value, .. } => {
                     let ctrl_res = try lark_llm.ToolHost.media_control(target, station.id, action, value)
                     match ctrl_res {
-                        .Ok(_) => {
+                        .Ok(pb_json) => {
+                            let is_vocat = pb_json.contains("\"protocol\":\"vocat\"")
                             let label = if action == "seek_delta" {
                                 if value >= 0.0 { "SKIP +${std.f64.round(value).to_i64()}s" } else { "REWIND ${std.f64.round(value).to_i64()}s" }
                             } else if action == "volume" {
@@ -865,8 +866,10 @@ pub fn Router.on_commit(
                             } else {
                                 std.text.upper(action)
                             }
-                            let msg = "TV ${action}."
-                            confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "TV", heading: label, body: msg.clone(), duration_s: 3.5 }, now_ms)
+                            let prefix = if is_vocat { "Audio" } else { "TV" }
+                            let card_title = if is_vocat { "LISTEN" } else { "TV" }
+                            let msg = "${prefix} ${action}."
+                            confirm_action_card(r, terminal_id, ConfirmCardSpec { title: card_title, heading: label, body: msg.clone(), duration_s: 3.5 }, now_ms)
                             return .Some(msg)
                         }
                         .Err(e) => {
@@ -888,15 +891,20 @@ pub fn Router.on_commit(
                         }
                         picked
                     }
-                    let msg = match match_key {
+                    let (msg, started_ok) = match match_key {
                         .Some(mk) => match (try r.listen_handoff_vocat(mk, station.id)) {
-                            .Ok(pb) => "Resuming ${pb.title}.",
-                            .Err(e) => "Couldn't resume playback: ${e.message()}",
+                            .Ok(pb) => ("Resuming ${pb.title}.", true),
+                            .Err(e) => ("Couldn't resume playback: ${e.message()}", false),
                         }
-                        .None => if kind.is_empty() { "Nothing in your listening history to resume." } else { "No unfinished ${kind} to resume." },
+                        .None => (
+                            if kind.is_empty() { "Nothing in your listening history to resume." } else { "No unfinished ${kind} to resume." },
+                            false,
+                        ),
                     }
                     confirm_action_card(r, terminal_id, ConfirmCardSpec { title: "LISTEN", heading: truncate_chars(msg, 48u64), body: "", duration_s: 4.0 }, now_ms)
-                    let _ = r.speak_phrase(terminal_id, msg, .Some(now_ms))
+                    if !started_ok {
+                        let _ = r.speak_phrase(terminal_id, msg, .Some(now_ms))
+                    }
                     return .Some(msg)
                 }
                 .RunRoutine { name } => {

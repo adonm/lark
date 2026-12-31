@@ -45,7 +45,7 @@ pub fn handle_remote_listen_mutation(
         let protocol = json_optional_text(body, "protocol", 24u64)? ?? ""
         let device = std.text.ascii_lower_str((json_optional_text(body, "device", 16u64)? ?? "browser").trim())
         if device == "vocat" || device == "voice" || device == "speaker" {
-            let pb = match (try router.listen_play_podcast(lark_core.PodcastPlayReq { query: query.clone(), mode: mode.clone(), station_id: station_id.clone(), protocol: "vocat" })) {
+            let pb = match (try router.listen_play_podcast(lark_core.PodcastPlayReq { query: query.clone(), mode: mode.clone(), target: target.clone(), station_id: station_id.clone(), protocol: "vocat" })) {
                 .Ok(p) => p,
                 .Err(e) => fail http_error(e.status(), e.message()),
             }
@@ -56,10 +56,11 @@ pub fn handle_remote_listen_mutation(
             w.field("tv", pb)
             w.field("playbacks", router.media_playback_snapshot())
             w.field("history", router.media_history_snapshot())
+            w.field("listen_history", router.listen_history())
             w.end_object()
             return HttpResponse.json(200u16, w.finish())
         }
-        if device == "tv" || !target.is_empty() {
+        if device == "tv" || (device.is_empty() && !target.is_empty()) {
             let pb = match (try router.listen_play_podcast(lark_core.PodcastPlayReq { query: query.clone(), mode: mode.clone(), target: target.clone(), station_id: station_id.clone(), protocol: protocol.clone() })) {
                 .Ok(p) => p,
                 .Err(e) => fail http_error(e.status(), e.message()),
@@ -71,6 +72,7 @@ pub fn handle_remote_listen_mutation(
             w.field("tv", pb)
             w.field("playbacks", router.media_playback_snapshot())
             w.field("history", router.media_history_snapshot())
+            w.field("listen_history", router.listen_history())
             w.end_object()
             return HttpResponse.json(200u16, w.finish())
         }
@@ -102,7 +104,7 @@ pub fn handle_remote_listen_mutation(
         let protocol = json_optional_text(body, "protocol", 24u64)? ?? ""
         let device = std.text.ascii_lower_str((json_optional_text(body, "device", 16u64)? ?? "browser").trim())
         if device == "vocat" || device == "voice" || device == "speaker" {
-            let pb = match (try router.listen_play_audiobook(lark_core.AudiobookPlayReq { query: query.clone(), work_id: work_id.clone(), options: lark_core.AudiobookOptions { restart, allow_release_change: allow_change }, station_id: station_id.clone(), protocol: "vocat" })) {
+            let pb = match (try router.listen_play_audiobook(lark_core.AudiobookPlayReq { query: query.clone(), work_id: work_id.clone(), options: lark_core.AudiobookOptions { restart, allow_release_change: allow_change }, target: target.clone(), station_id: station_id.clone(), protocol: "vocat" })) {
                 .Ok(p) => p,
                 .Err(e) => fail http_error(e.status(), e.message()),
             }
@@ -113,10 +115,11 @@ pub fn handle_remote_listen_mutation(
             w.field("tv", pb)
             w.field("playbacks", router.media_playback_snapshot())
             w.field("history", router.media_history_snapshot())
+            w.field("listen_history", router.listen_history())
             w.end_object()
             return HttpResponse.json(200u16, w.finish())
         }
-        if device == "tv" || !target.is_empty() {
+        if device == "tv" || (device.is_empty() && !target.is_empty()) {
             let pb = match (try router.listen_play_audiobook(lark_core.AudiobookPlayReq { query: query.clone(), work_id: work_id.clone(), options: lark_core.AudiobookOptions { restart, allow_release_change: allow_change }, target: target.clone(), station_id: station_id.clone(), protocol: protocol.clone() })) {
                 .Ok(p) => p,
                 .Err(e) => fail http_error(e.status(), e.message()),
@@ -128,6 +131,7 @@ pub fn handle_remote_listen_mutation(
             w.field("tv", pb)
             w.field("playbacks", router.media_playback_snapshot())
             w.field("history", router.media_history_snapshot())
+            w.field("listen_history", router.listen_history())
             w.end_object()
             return HttpResponse.json(200u16, w.finish())
         }
@@ -204,4 +208,168 @@ pub fn handle_remote_listen_mutation(
     }
 
     fail http_error(404u16, "Not found")
+}
+
+/// Handles `GET /remote/api/listen/episodes?q=<query_or_feed_url>&limit=<n>`.
+pub fn handle_remote_listen_episodes_get(
+    router: lark_core.Router,
+    req: HttpRequest,
+) -> HttpResponse needs { http.Client } fails { HttpError } {
+    let q = (req.query_param("q") ?? (req.query_param("url") ?? "")).trim()
+    if q.is_empty() {
+        fail http_error(400u16, "Query or feed URL is required")
+    }
+    let limit: u64 = match req.query_param("limit") {
+        .Some(raw) => {
+            let v_opt: Option<i64> = try std.num.parse_i64(raw.trim())
+            let v = v_opt ?? 30i64
+            if v < 1i64 { 1u64 } else if v > 50i64 { 50u64 } else { v.to_u64() }
+        }
+        .None => 30u64,
+    }
+    let (feed_url, feed) = match (try router.listen_podcast_episodes(q, limit)) {
+        .Ok(v) => v,
+        .Err(e) => fail http_error(e.status(), e.message()),
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("feed_url", feed_url)
+    w.field_str("title", feed.title)
+    w.field_str("author", feed.author)
+    w.field_str("artwork_url", feed.artwork_url)
+    w.field("episodes", feed.episodes)
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
+priv const REMOTE_LISTEN_STREAM_MAX_SLICE: u64 = 4u64 * 1024u64 * 1024u64
+priv const REMOTE_LISTEN_COVER_MAX_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+priv fn parse_remote_byte_range(raw: str) -> Option<(u64, Option<u64>)> {
+    let trimmed = raw.trim()
+    if !std.text.ascii_lower_str(trimmed).starts_with("bytes=") { return .None }
+    let spec = trimmed[6u64..trimmed.len()].trim()
+    if spec.is_empty() || spec.contains(",") { return .None }
+    let dash = match (try spec.find("-")) {
+        .Ok(i) => i,
+        .Err(_) => return .None,
+    }
+    let lhs = spec[0u64..dash].trim()
+    let rhs = if dash + 1u64 < spec.len() { spec[dash + 1u64..spec.len()].trim() } else { "" }
+    if lhs.is_empty() { return .None }
+    let start_opt: Option<i64> = try std.num.parse_i64(lhs)
+    let start = match start_opt {
+        .Some(v) if v >= 0i64 => v.to_u64(),
+        _ => return .None,
+    }
+    if rhs.is_empty() {
+        return .Some((start, .None))
+    }
+    let end_opt: Option<i64> = try std.num.parse_i64(rhs)
+    let .Some(v_end) = end_opt else { return .None }
+    if v_end < 0i64 { return .None }
+    let end = v_end.to_u64()
+    if end < start { return .None }
+    .Some((start, .Some(end)))
+}
+
+priv fn guess_audio_content_type(url: str) -> str {
+    let clean = match (try std.text.split_once(url, "?")) {
+        .Ok(p) => p.before,
+        .Err(_) => url,
+    }
+    let low = std.text.ascii_lower_str(clean)
+    if low.ends_with(".m4b") || low.ends_with(".m4a") || low.ends_with(".mp4") { return "audio/mp4" }
+    if low.ends_with(".ogg") || low.ends_with(".opus") { return "audio/ogg" }
+    if low.ends_with(".wav") { return "audio/wav" }
+    if low.ends_with(".flac") { return "audio/flac" }
+    "audio/mpeg"
+}
+
+/// Handles `GET /remote/api/listen/stream?url=<public_audio_url>` with RFC 9110 Range `206` / `200` support.
+/// Solves CORS/mixed-content failures for browser `<audio>` playback of third-party podcasts and audiobooks.
+pub fn handle_remote_listen_stream_get(
+    req: HttpRequest,
+) -> HttpResponse needs { http.Client } fails { HttpError } {
+    let url = (req.query_param("url") ?? "").trim()
+    if url.is_empty() {
+        fail http_error(400u16, "Audio URL is required")
+    }
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        fail http_error(400u16, "Only http(s) audio URLs are supported")
+    }
+    if lark_llm.is_private_or_local_url(url) {
+        fail http_error(403u16, "Refusing private or local audio URL")
+    }
+    let range_hdr = req.header("range")
+    let parsed_range: Option<(u64, Option<u64>)> = match range_hdr {
+        .Some(r) => parse_remote_byte_range(r),
+        .None => .None,
+    }
+    let (start, end_req, want_partial): (u64, u64, bool) = match parsed_range {
+        .Some((s, .Some(e))) => {
+            let capped = if e > s + REMOTE_LISTEN_STREAM_MAX_SLICE - 1u64 {
+                s + REMOTE_LISTEN_STREAM_MAX_SLICE - 1u64
+            } else {
+                e
+            }
+            (s, capped, true)
+        }
+        .Some((s, .None)) => (s, s + REMOTE_LISTEN_STREAM_MAX_SLICE - 1u64, true),
+        .None => (0u64, REMOTE_LISTEN_STREAM_MAX_SLICE - 1u64, false),
+    }
+    let slice = match lark_media.media_http_range(url, start, end_req) {
+        .Ok(v) => v,
+        .Err(e) => fail http_error(502u16, e.message()),
+    }
+    let ct = guess_audio_content_type(url)
+    let len = slice.body.len()
+    let total = if slice.total > 0u64 { slice.total } else { start + len }
+    let hdrs: Vec<HttpHeader> = [
+        HttpHeader { name: "Accept-Ranges", value: "bytes" },
+        HttpHeader { name: "Cache-Control", value: "private, max-age=3600" },
+    ]
+    if want_partial && len > 0u64 {
+        let actual_end = start + len - 1u64
+        hdrs.push(HttpHeader { name: "Content-Range", value: "bytes ${start}-${actual_end}/${total}" })
+        return HttpResponse.bytes(206u16, ct, move slice.body, move hdrs)
+    }
+    HttpResponse.bytes(200u16, ct, move slice.body, move hdrs)
+}
+
+/// Handles `GET /remote/api/listen/cover?url=<public_image_url>` (SSRF-guarded cover art proxy).
+pub fn handle_remote_listen_cover_get(
+    req: HttpRequest,
+) -> HttpResponse needs { http.Client } fails { HttpError } {
+    let url = (req.query_param("url") ?? "").trim()
+    if url.is_empty() {
+        fail http_error(400u16, "Cover URL is required")
+    }
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        fail http_error(400u16, "Only http(s) cover URLs are supported")
+    }
+    if lark_llm.is_private_or_local_url(url) {
+        fail http_error(403u16, "Refusing private or local cover URL")
+    }
+    let req0 = http.ClientRequest.get(url)
+        .with_max_response_bytes(REMOTE_LISTEN_COVER_MAX_BYTES)
+        .with_header("User-Agent", "Lark/0.41 (household listening)") catch {
+            _ => fail http_error(400u16, "Invalid cover request"),
+        }
+    let resp = http.execute_with_redirects(req0, http.RedirectConfig {}) catch {
+        e => fail http_error(502u16, "Cover fetch failed: ${e.describe()}"),
+    }
+    if !resp.is_ok() {
+        fail http_error(502u16, "Cover upstream returned HTTP ${resp.status}")
+    }
+    let ct = resp.header("content-type") ?? "image/jpeg"
+    let ct_l = std.text.ascii_lower_str(ct.trim())
+    if !ct_l.starts_with("image/") {
+        fail http_error(415u16, "Cover URL did not return an image")
+    }
+    let hdrs: Vec<HttpHeader> = [
+        HttpHeader { name: "Cache-Control", value: "private, max-age=86400" },
+    ]
+    HttpResponse.bytes(200u16, ct, move resp.body, move hdrs)
 }

@@ -155,6 +155,9 @@ pub fn lark_http_route_specs() -> Vec<LarkRouteSpec> {
         make_spec(100u32, .Get, "/remote/api/media", .Media, "Masked media sources, cast targets, and preferences"),
         make_spec(101u32, .Get, "/remote/api/media/status", .Media, "Active media casting playback states"),
         make_spec(102u32, .Get, "/remote/api/media/history", .Media, "Media playback history"),
+        make_spec(128u32, .Post, "/remote/api/media/history/resume", .Media, "Resume a media item from playback history"),
+        make_spec(129u32, .Post, "/remote/api/media/history/restart", .Media, "Restart a media item from playback history"),
+        make_spec(130u32, .Post, "/remote/api/media/history/remove", .Media, "Remove an item from media playback history"),
         make_spec(103u32, .Post, "/remote/api/media/search", .Media, "Search configured debrid and media sources"),
         make_spec(104u32, .Post, "/remote/api/media/play", .Media, "Resolve and cast media to a target device"),
         make_spec(105u32, .Post, "/remote/api/media/control", .Media, "Pause, resume, seek, or stop active cast playback"),
@@ -188,6 +191,9 @@ pub fn lark_http_route_specs() -> Vec<LarkRouteSpec> {
         make_spec(144u32, .Post, "/remote/api/listen/handoff", .Listening, "Hand off active playback between browser, TV, and VoCat"),
         make_spec(145u32, .Post, "/remote/api/listen/progress", .Listening, "Persist listening progress checkpoint"),
         make_spec(146u32, .Post, "/remote/api/listen/history/remove", .Listening, "Remove a listening history item"),
+        make_spec(147u32, .Get, "/remote/api/listen/episodes", .Listening, "List podcast feed episodes (RSS/Atom)"),
+        make_spec(148u32, .Get, "/remote/api/listen/stream", .Listening, "Authenticated Range-capable browser audio stream proxy"),
+        make_spec(149u32, .Get, "/remote/api/listen/cover", .Listening, "Authenticated podcast and audiobook cover art proxy"),
     ]
 }
 

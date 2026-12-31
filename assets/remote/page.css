@@ -1288,11 +1288,11 @@ button {
   max-height: 92vh;
   overflow: auto;
   padding: 16px;
-  background: var(--surface, #181a20);
-  color: var(--text, #f2efe9);
-  border: 1px solid var(--border, #2e313b);
+  background: var(--surface);
+  color: var(--fg);
+  border: 1px solid var(--border);
   border-radius: 16px;
-  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.45);
 }
 .listen-overlay-backdrop {
   position: fixed;
@@ -1350,7 +1350,7 @@ button {
   gap: 6px;
 }
 .listen-warn {
-  color: #ffb36b;
+  color: var(--warn, #b45309);
   margin: 6px 0;
 }
 .listen-now-title {

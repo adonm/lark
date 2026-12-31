@@ -74,7 +74,17 @@ pub fn media_http_range(
         .Ok(r) => r,
         .Err(e) => return .Err(.BadRequest { msg: "invalid request header: ${std.text.show(e)}" }),
     }
-    let req = req2.with_max_response_bytes(8_388_608u64)
+    let want_len = (end - start) + 1u64
+    let min_cap: u64 = 8_388_608u64
+    let max_cap: u64 = 33_554_432u64
+    let resp_cap = if want_len + 65_536u64 > max_cap {
+        max_cap
+    } else if want_len + 65_536u64 > min_cap {
+        want_len + 65_536u64
+    } else {
+        min_cap
+    }
+    let req = req2.with_max_response_bytes(resp_cap)
     let resp = http.execute_with_redirects(req, http.RedirectConfig {}) catch {
         e => return .Err(.BadGateway { msg: "range request failed for '${trimmed}': ${e.describe()}" }),
     }
@@ -104,6 +114,58 @@ pub fn media_http_range(
     let slice_end = if end >= body_len { body_len } else { end + 1u64 }
     let sliced: Vec<u8> = body_full[start..slice_end].to_vec()
     .Ok(MediaHttpRange { body: sliced, total: body_len })
+}
+
+/// Strips optional `file://` prefix if `target` refers to a local filesystem path.
+pub fn local_path_from_source(source: str) -> Option<str> {
+    let t = source.trim()
+    if t.starts_with("file://") {
+        let p = t[7u64..t.len()].clone()
+        return if p.is_empty() { .None } else { .Some(p) }
+    }
+    if t.starts_with("/") {
+        return .Some(t.clone())
+    }
+    .None
+}
+
+/// Reads an inclusive byte range `[start, end]` from a local audio file without loading the entire file into RAM.
+pub fn media_file_range(
+    path: str,
+    start: u64,
+    end: u64,
+) -> Result<MediaHttpRange, MediaCodecError> needs { std.sys.Fs } {
+    if end < start { return .Err(.BadRequest { msg: "Invalid file byte range" }) }
+    let st = std.sys.Fs.stat(path) catch {
+        e => return .Err(.BadRequest { msg: "cannot stat '${path}': ${std.text.show(e)}" }),
+    }
+    let total = st.len
+    if start >= total || total == 0u64 {
+        return .Ok(MediaHttpRange { body: [], total })
+    }
+    let want_end = if end >= total { total - 1u64 } else { end }
+    let want_len = (want_end - start) + 1u64
+    let capped_len = if want_len > 33_554_432u64 { 33_554_432u64 } else { want_len }
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        e => return .Err(.BadRequest { msg: "cannot open '${path}': ${std.text.show(e)}" }),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let body = std.sys.Fs.read_exact_at(fd, start, capped_len) catch {
+        e => return .Err(.BadRequest { msg: "cannot read '${path}': ${std.text.show(e)}" }),
+    }
+    .Ok(MediaHttpRange { body, total })
+}
+
+/// Fetches an inclusive byte range from either a local path (`/` or `file://`) or an `http(s)://` URL.
+pub fn media_source_range(
+    source: str,
+    start: u64,
+    end: u64,
+) -> Result<MediaHttpRange, MediaCodecError> needs { std.sys.Fs, http.Client } {
+    if local_path_from_source(source) is .Some(p) {
+        return media_file_range(p, start, end)
+    }
+    media_http_range(source, start, end)
 }
 
 /// Pure-Blood in-memory decoded audio track (MP3, FLAC, WAV, Ogg Vorbis, Opus via `korotkoff`).

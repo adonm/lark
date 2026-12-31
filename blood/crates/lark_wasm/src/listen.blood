@@ -52,6 +52,7 @@ pub struct ListenState {
     pub now_title: str = "Nothing playing in browser"
     pub current_time_secs: f64 = 0.0
     pub duration_secs: f64 = 0.0
+    pub finished: bool = false
     pub pending_query: str = ""
     pub search_req: u32 = 0u32
     pub play_req: u32 = 0u32
@@ -132,7 +133,9 @@ priv fn open_listen_overlay(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
 
 priv fn close_listen_overlay(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
     if !s.listen.open { return false }
-    send_listen_progress(mut s, mut cmds, .InProgress)
+    if !s.listen.finished {
+        send_listen_progress(mut s, mut cmds, .InProgress)
+    }
     s.listen.open = false
     true
 }
@@ -171,6 +174,9 @@ priv fn start_listen_play_podcast(mut s: State, mut cmds: web.Cmds<Msg>, req: Li
 priv fn start_listen_play_audiobook(mut s: State, mut cmds: web.Cmds<Msg>, req: ListenPlayAudiobookReq) {
     s.listen.pending_query = req.query.clone()
     s.listen.status = listen_device_status(s.listen.device)
+    if s.listen.device != "browser" {
+        cmds.port("remote-hook", "listen-pause")
+    }
     let payload = std.json.encode(ListenPlayAudiobookPayload {
         query: req.query.clone(),
         work_id: req.work_id.clone(),
@@ -178,6 +184,15 @@ priv fn start_listen_play_audiobook(mut s: State, mut cmds: web.Cmds<Msg>, req: 
         device: s.listen.device.clone(),
     })
     let _ = start_fetch(mut s, mut cmds, .ListenPlay, "POST", "/remote/api/listen/play_audiobook", payload)
+}
+
+priv fn start_listen_handoff(mut s: State, mut cmds: web.Cmds<Msg>, req: ListenHandoffPayload) {
+    s.listen.status = listen_device_status(req.device)
+    if req.device != "browser" {
+        cmds.port("remote-hook", "listen-pause")
+    }
+    let payload = std.json.encode(req)
+    let _ = start_fetch(mut s, mut cmds, .ListenPlay, "POST", "/remote/api/listen/handoff", payload)
 }
 
 priv fn submit_listen_search(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
@@ -218,6 +233,7 @@ priv fn load_listen_browser_playback(mut s: State, move pb: ListenPlaybackView, 
     s.listen.now_title = listen_track_title(pb)
     s.listen.current_time_secs = seek
     s.listen.duration_secs = dur
+    s.listen.finished = false
     s.listen.status = if seek > 1.0 {
         "${label} · resuming at ${format_mmss(seek)}"
     } else {
@@ -269,6 +285,7 @@ priv fn listen_on_ended(mut s: State, data: str, mut cmds: web.Cmds<Msg>) -> boo
     if pos > 0.0 { s.listen.current_time_secs = pos }
     if dur > 0.0 { s.listen.duration_secs = dur }
     let title = if q.title.is_empty() { "Audio" } else { q.title }
+    s.listen.finished = true
     s.listen.status = "Finished '${title}'."
     send_listen_progress(mut s, mut cmds, .Finished)
     cmds.port("remote-hook", "listen-clear")
@@ -306,7 +323,12 @@ priv fn handle_listen_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<M
         return true
     }
     if pe.event == "listen-error" {
-        s.listen.status = "Couldn't play this audio in the browser. Try casting to the TV instead."
+        let detail = pe.data.trim()
+        s.listen.status = if !detail.is_empty() {
+            "Browser audio error (${detail}). Try casting to a TV or VoCat speaker."
+        } else {
+            "Couldn't play this audio in the browser. Try casting to the TV instead."
+        }
         return true
     }
     false

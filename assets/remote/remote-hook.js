@@ -393,7 +393,9 @@ function listenAudioTimes(audio, meta) {
 
 function flushListenKeepalive(st) {
   const ls = st.listen;
-  if (!ls.meta || !ls.meta.mediaKey || !ls.audio || ls.finished) return;
+  if (!ls.meta || !ls.meta.mediaKey || !ls.audio || ls.finished || ls.switching) return;
+  // Never overwrite a saved bookmark with 0 before the initial resume seek succeeds.
+  if (ls.pendingSeek > 0.5) return;
   const [pos, dur] = listenAudioTimes(ls.audio, ls.meta);
   try {
     void fetch("/remote/api/listen/progress", {
@@ -409,6 +411,25 @@ function flushListenKeepalive(st) {
       }),
     }).catch(() => {});
   } catch {}
+}
+
+function applyPendingSeek(audio, ls) {
+  if (!(ls.pendingSeek > 0.5)) return true;
+  const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+  const target = dur > 0 ? Math.min(ls.pendingSeek, Math.max(0, dur - 0.25)) : ls.pendingSeek;
+  if (audio.seekable && audio.seekable.length > 0) {
+    const end = audio.seekable.end(audio.seekable.length - 1);
+    if (end > 0 && end < target && dur === 0) return false;
+  }
+  try {
+    ls.initSeek = true;
+    audio.currentTime = target;
+    if (Math.abs(audio.currentTime - target) < 2.0 || audio.currentTime > 0.5) {
+      ls.pendingSeek = 0;
+      return true;
+    }
+  } catch {}
+  return false;
 }
 
 function ensureListenAudio(st) {
@@ -428,14 +449,8 @@ function ensureListenAudio(st) {
   };
 
   audio.addEventListener("loadedmetadata", () => {
-    if (ls.pendingSeek > 0.5) {
-      ls.initSeek = true;
-      try {
-        const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
-        audio.currentTime = dur > 0 ? Math.min(ls.pendingSeek, Math.max(0, dur - 0.25)) : ls.pendingSeek;
-      } catch {}
-      ls.pendingSeek = 0;
-    }
+    ls.switching = false;
+    applyPendingSeek(audio, ls);
     const [pos, dur] = listenAudioTimes(audio, ls.meta);
     ls.lastSec = Math.floor(pos);
     ls.lastDur = Math.floor(dur);
@@ -446,8 +461,18 @@ function ensureListenAudio(st) {
     }
   }, opts);
 
+  audio.addEventListener("canplay", () => {
+    if (ls.pendingSeek > 0.5) {
+      applyPendingSeek(audio, ls);
+    }
+  }, opts);
+
   audio.addEventListener("timeupdate", () => {
-    if (!st.ctx) return;
+    if (!st.ctx || ls.switching) return;
+    if (ls.pendingSeek > 0.5) {
+      applyPendingSeek(audio, ls);
+      return;
+    }
     const [pos, dur] = listenAudioTimes(audio, ls.meta);
     const sec = Math.floor(pos), dSec = Math.floor(dur);
     if (sec !== ls.lastSec || dSec !== ls.lastDur) {
@@ -463,16 +488,26 @@ function ensureListenAudio(st) {
   }, opts);
 
   audio.addEventListener("pause", () => {
+    if (ls.switching || ls.finished || ls.pendingSeek > 0.5) return;
     if (!audio.ended && ls.meta) push("listen-checkpoint");
   }, opts);
 
   audio.addEventListener("seeked", () => {
+    if (ls.switching) return;
     if (ls.initSeek) { ls.initSeek = false; return; }
-    if (!audio.ended && ls.meta) push("listen-checkpoint");
+    if (!audio.ended && ls.meta && ls.pendingSeek <= 0.5) push("listen-checkpoint");
   }, opts);
 
-  audio.addEventListener("ended", () => { push("listen-ended"); }, opts);
-  audio.addEventListener("error", () => { if (st.ctx) st.ctx.push("listen-error", ""); }, opts);
+  audio.addEventListener("ended", () => {
+    if (ls.switching) return;
+    push("listen-ended");
+  }, opts);
+  audio.addEventListener("error", () => {
+    if (ls.switching || !st.ctx) return;
+    const code = audio.error ? audio.error.code : 0;
+    const detail = code === 2 ? "network error" : code === 3 ? "decode error" : code === 4 ? "unsupported format or unreachable URL" : "playback failed";
+    st.ctx.push("listen-error", detail);
+  }, opts);
   return audio;
 }
 
@@ -481,6 +516,12 @@ function loadListenAudio(st, lines) {
   const audio = ensureListenAudio(st);
   if (!audio || !url) return;
   const ls = st.listen;
+  // Save old track progress BEFORE swapping metadata, then suppress pause event from src swap.
+  if (ls.meta && ls.meta.mediaKey && !ls.finished && !audio.paused && ls.pendingSeek <= 0.5) {
+    flushListenKeepalive(st);
+  }
+  ls.switching = true;
+  try { audio.pause(); } catch {}
   ls.meta = {
     mediaKey: lines[2] || "",
     fileIndex: Math.max(0, parseInt(lines[3] || "0", 10) || 0),
@@ -507,7 +548,8 @@ export default {
       vuTimer: null, vuAnalyser: null,
       listen: {
         audio: null, abort: null, meta: null, pendingSeek: 0, initSeek: false,
-        finished: false, lastReportMs: 0, lastSec: -1, lastDur: -1, onPageHide: null,
+        switching: false, finished: false, lastReportMs: 0, lastSec: -1, lastDur: -1,
+        onPageHide: null, onVisChange: null,
       },
     };
     states.set(el, st);
@@ -515,6 +557,10 @@ export default {
     if (typeof window !== "undefined") {
       st.listen.onPageHide = () => { flushListenKeepalive(st); };
       window.addEventListener("pagehide", st.listen.onPageHide);
+    }
+    if (typeof document !== "undefined") {
+      st.listen.onVisChange = () => { if (document.visibilityState === "hidden") flushListenKeepalive(st); };
+      document.addEventListener("visibilitychange", st.listen.onVisChange);
     }
     const sseUrl = el.getAttribute("data-sse-url");
     if (sseUrl && typeof EventSource !== "undefined") {
@@ -545,6 +591,11 @@ export default {
     else if (cmd === "stop-speak") stopPlayback(st);
     else if (cmd === "speak") speak(st, lines);
     else if (cmd === "listen-load") loadListenAudio(st, lines);
+    else if (cmd === "listen-pause") {
+      if (st.listen.audio && !st.listen.audio.paused) {
+        try { st.listen.audio.pause(); } catch {}
+      }
+    }
     else if (cmd === "listen-clear") { st.listen.finished = true; st.listen.meta = null; }
   },
   destroyed(el) {
@@ -553,6 +604,9 @@ export default {
     states.delete(el);
     if (st.listen.onPageHide && typeof window !== "undefined") {
       window.removeEventListener("pagehide", st.listen.onPageHide);
+    }
+    if (st.listen.onVisChange && typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", st.listen.onVisChange);
     }
     if (st.listen.abort) { try { st.listen.abort.abort(); } catch {} }
     if (st.es) { try { st.es.close(); } catch {} }

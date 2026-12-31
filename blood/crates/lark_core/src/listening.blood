@@ -48,6 +48,7 @@ pub struct ListenHistoryItem {
     pub updated_at_ms: i64 = 0i64
 }
 
+@derive(std.Json)
 priv struct ListenEpisode {
     pub guid: str = ""
     pub title: str = ""
@@ -393,13 +394,25 @@ priv fn month_index(name: str) -> i64 {
 priv fn parse_rss_date_epoch(raw: str) -> i64 {
     let s = raw.trim()
     if s.is_empty() { return 0i64 }
+    if s.len() >= 10u64 && s.byte(4u64) == '-' && s.byte(7u64) == '-' {
+        let year = (try std.num.parse_i64(s[0u64..4u64])).ok() ?? 0i64
+        let mon = (try std.num.parse_i64(s[5u64..7u64])).ok() ?? 0i64
+        let day = (try std.num.parse_i64(s[8u64..10u64])).ok() ?? 0i64
+        if year >= 1900i64 && mon >= 1i64 && mon <= 12i64 && day >= 1i64 && day <= 31i64 {
+            let hour: i64 = if s.len() >= 13u64 { (try std.num.parse_i64(s[11u64..13u64])).ok() ?? 0i64 } else { 0i64 }
+            let minute: i64 = if s.len() >= 16u64 { (try std.num.parse_i64(s[14u64..16u64])).ok() ?? 0i64 } else { 0i64 }
+            let sec: i64 = if s.len() >= 19u64 { (try std.num.parse_i64(s[17u64..19u64])).ok() ?? 0i64 } else { 0i64 }
+            return lark_db.ymd_to_days(year, mon, day) * 86400i64 + hour * 3600i64 + minute * 60i64 + sec
+        }
+    }
     let words = s.replace(",", " ").split(" ")
     let clean: Vec<str> = []
     for w in words {
         let t = w.trim()
         if !t.is_empty() { clean.push(t.clone()) }
     }
-    let start: u64 = if clean.len() > 0u64 && month_index(clean[0]) > 0i64 { 0u64 } else { 1u64 }
+    let first_is_day = clean.len() >= 4u64 && ((try std.num.parse_i64(clean[0u64])).ok() ?? 0i64) >= 1i64
+    let start: u64 = if first_is_day { 0u64 } else { 1u64 }
     if clean.len() < start + 4u64 { return 0i64 }
     let day = (try std.num.parse_i64(clean[start])).ok() ?? 0i64
     let mon = month_index(clean[start + 1u64])
@@ -472,12 +485,16 @@ priv fn parse_podcast_rss(body: Vec<u8>, feed_url: str) -> ListenFeed fails { Co
                             if local != "rss" && local != "feed" {
                                 fail CoreError.BadGateway { msg: "expected RSS/Atom feed from '$feed_url', got <$local>" }
                             }
+                            if local == "feed" && !empty {
+                                in_channel = true
+                                channel_depth = depth
+                            }
                             if !empty { depth += 1u64 }
                         } else if !in_item && local == "channel" && !empty {
                             in_channel = true
                             channel_depth = depth
                             depth += 1u64
-                        } else if in_channel && !in_item && local == "item" && !empty {
+                        } else if in_channel && !in_item && (local == "item" || local == "entry") && !empty {
                             in_item = true
                             item_depth = 0u64
                             current = PendingRssItem {}
@@ -486,14 +503,44 @@ priv fn parse_podcast_rss(body: Vec<u8>, feed_url: str) -> ListenFeed fails { Co
                             depth += 1u64
                         } else if in_item {
                             if local == "enclosure" {
-                                if token.attr(buf, "url") is .Some(a) {
-                                    let u = a.value(buf).trim()
-                                    if !u.is_empty() { current.enclosure_url = u.clone() }
+                                let enc_type = match token.attr(buf, "type") {
+                                    .Some(a) => std.text.ascii_lower_str(a.value(buf).trim()),
+                                    .None => "",
                                 }
-                                if token.attr(buf, "type") is .Some(a) { current.enclosure_type = a.value(buf).trim().clone() }
-                                if token.attr(buf, "length") is .Some(a) { current.enclosure_length = a.value(buf).trim().clone() }
+                                let prev_is_audio = std.text.ascii_lower_str(current.enclosure_type).starts_with("audio/")
+                                let take_enc = current.enclosure_url.is_empty() || !prev_is_audio || enc_type.starts_with("audio/")
+                                if take_enc {
+                                    if token.attr(buf, "url") is .Some(a) {
+                                        let u = a.value(buf).trim()
+                                        if !u.is_empty() { current.enclosure_url = u.clone() }
+                                    }
+                                    if !enc_type.is_empty() { current.enclosure_type = enc_type }
+                                    if token.attr(buf, "length") is .Some(a) { current.enclosure_length = a.value(buf).trim().clone() }
+                                }
+                            } else if local == "link" {
+                                let rel = match token.attr(buf, "rel") {
+                                    .Some(a) => std.text.ascii_lower_str(a.value(buf).trim()),
+                                    .None => "",
+                                }
+                                if rel == "enclosure" {
+                                    let enc_type = match token.attr(buf, "type") {
+                                        .Some(a) => std.text.ascii_lower_str(a.value(buf).trim()),
+                                        .None => "",
+                                    }
+                                    let prev_is_audio = std.text.ascii_lower_str(current.enclosure_type).starts_with("audio/")
+                                    let take_enc = current.enclosure_url.is_empty() || !prev_is_audio || enc_type.starts_with("audio/")
+                                    if take_enc {
+                                        if token.attr(buf, "href") is .Some(a) {
+                                            let u = a.value(buf).trim()
+                                            if !u.is_empty() { current.enclosure_url = u.clone() }
+                                        }
+                                        if !enc_type.is_empty() { current.enclosure_type = enc_type }
+                                        if token.attr(buf, "length") is .Some(a) { current.enclosure_length = a.value(buf).trim().clone() }
+                                    }
+                                }
                             } else if !empty && item_depth == 0u64 {
                                 field_name = .Some(local.clone())
+                                field_val = ""
                             }
                             if !empty {
                                 item_depth += 1u64
@@ -504,8 +551,8 @@ priv fn parse_podcast_rss(body: Vec<u8>, feed_url: str) -> ListenFeed fails { Co
                                 let href = h.value(buf).trim()
                                 if !href.is_empty() { channel_fields.push(("image", href.clone())) }
                             }
-                            if depth == channel_depth + 1u64 && !empty {
-                                channel_field = .Some(local.clone())
+                            if (depth == channel_depth + 1u64 || (depth == channel_depth + 2u64 && local == "url")) && !empty {
+                                channel_field = .Some(if local == "url" { "image" } else { local.clone() })
                                 channel_val = ""
                             }
                             if !empty { depth += 1u64 }
@@ -527,7 +574,7 @@ priv fn parse_podcast_rss(body: Vec<u8>, feed_url: str) -> ListenFeed fails { Co
                     }
                     .EndTag => {
                         if in_item {
-                            if local == "item" && item_depth == 0u64 {
+                            if (local == "item" || local == "entry") && item_depth == 0u64 {
                                 items.push(current.clone())
                                 in_item = false
                                 field_name = .None
@@ -545,13 +592,13 @@ priv fn parse_podcast_rss(body: Vec<u8>, feed_url: str) -> ListenFeed fails { Co
                             }
                         } else if in_channel {
                             depth = if depth > 0u64 { depth - 1u64 } else { 0u64 }
-                            if depth == channel_depth + 1u64 && channel_field is .Some(cf) {
+                            if (depth == channel_depth + 1u64 || depth == channel_depth + 2u64) && channel_field is .Some(cf) {
                                 let v = channel_val.trim().clone()
                                 if !v.is_empty() { channel_fields.push((cf.clone(), v)) }
                                 channel_field = .None
                                 channel_val = ""
                             }
-                            if local == "channel" && depth == channel_depth {
+                            if (local == "channel" || local == "feed") && depth == channel_depth {
                                 in_channel = false
                                 channel_field = .None
                                 channel_val = ""
@@ -582,9 +629,16 @@ priv fn parse_podcast_rss(body: Vec<u8>, feed_url: str) -> ListenFeed fails { Co
     for item in items {
         let url = item.enclosure_url.trim()
         if url.is_empty() { continue }
-        let guid = pending_rss_field(item, "guid")
+        let guid_rss = pending_rss_field(item, "guid")
+        let guid = if !guid_rss.is_empty() { guid_rss } else { pending_rss_field(item, "id") }
         let title = pending_rss_field(item, "title")
-        let pub_raw = pending_rss_field(item, "pubDate")
+        let pub_rss = pending_rss_field(item, "pubDate")
+        let pub_raw = if !pub_rss.is_empty() {
+            pub_rss
+        } else {
+            let p1 = pending_rss_field(item, "published")
+            if !p1.is_empty() { p1 } else { pending_rss_field(item, "updated") }
+        }
         let duration_raw = pending_rss_field(item, "duration")
         let etype = pending_rss_field(item, "episodeType")
         let season_s = pending_rss_field(item, "season")
@@ -777,7 +831,7 @@ priv fn choose_podcast_episode(feed: ListenFeed, saved_opt: Option<lark_db.Liste
     if feed.episodes.is_empty() {
         fail CoreError.NotFound { msg: "Podcast '${feed.title}' has no playable episodes" }
     }
-    if saved_opt is .Some(saved) && !saved.episode_guid.trim().is_empty() {
+    if saved_opt is .Some(saved) && !saved.finished && !saved.episode_guid.trim().is_empty() {
         let want_guid = saved.episode_guid.trim()
         for ep in feed.episodes {
             if ep.guid == want_guid && !ep.url.trim().is_empty() {
@@ -1431,6 +1485,14 @@ pub fn Router.listen_resolve_audiobook(
     if files.is_empty() {
         fail CoreError.NotFound { msg: "No playable audio files found for '${title}'" }
     }
+    if work_key.trim().is_empty() {
+        let fallback_slug = std.text.ascii_lower_str(title.trim()).replace(" ", "_")
+        work_key = if !fallback_slug.is_empty() {
+            "title:${fallback_slug}"
+        } else {
+            "url:${files[0u64].url}"
+        }
+    }
     let media_key = "audiobook:${work_key}"
     let saved_matches_release = match saved.clone() {
         .Some(row) => {
@@ -1558,6 +1620,15 @@ pub fn Router.listen_save_progress(
     let pos = if position_secs < 0.0 { 0.0 } else { position_secs }
     let dur = if duration_secs > 0.0 { duration_secs } else { row.duration_secs }
     let now_ms = wall_now_ms()
+    let active_source_url = {
+        let decoded_files: Vec<ListenAudioFile> = (try std.json.decode<Vec<ListenAudioFile>>(row.files_json)).ok() ?? []
+        let u_idx = idx.to_u64()
+        if u_idx < decoded_files.len() && !decoded_files[u_idx].url.is_empty() {
+            decoded_files[u_idx].url.clone()
+        } else {
+            row.source_url.clone()
+        }
+    }
     let updated = lark_db.ListeningProgress {
         media_key: row.media_key.clone(),
         kind: row.kind.clone(),
@@ -1567,7 +1638,7 @@ pub fn Router.listen_save_progress(
         episode_guid: row.episode_guid.clone(),
         work_id: row.work_id.clone(),
         release_key: row.release_key.clone(),
-        source_url: row.source_url.clone(),
+        source_url: active_source_url,
         files_json: row.files_json.clone(),
         file_index: idx,
         file_count: row.file_count,
@@ -1582,14 +1653,28 @@ pub fn Router.listen_save_progress(
     }
 }
 
-/// Removes one listening progress entry.
+/// Removes one listening progress entry, clears any active queue for that key, and notifies SSE.
 pub fn Router.listen_remove_history(r: Router, media_key: str) -> bool needs { std.sys.Fs } {
-    Shared.with_mutex(r.state) { mut st =>
-        match (try st.db.delete_listening_progress(media_key.trim())) {
+    let key = media_key.trim()
+    Shared.with_mutex(r.listening_queues) { mut m =>
+        let drop_ids: Vec<str> = []
+        m.for_each { tid, q =>
+            if q.media_key == key { drop_ids.push(tid.clone()) }
+        }
+        for tid in drop_ids {
+            let _ = m.remove(tid)
+        }
+    }
+    let removed = Shared.with_mutex(r.state) { mut st =>
+        match (try st.db.delete_listening_progress(key)) {
             .Ok(v) => v,
             .Err(_) => false,
         }
     }
+    if removed {
+        let _ = r.notifier.notify()
+    }
+    removed
 }
 
 /// Lists recent listening history newest-first (defaults to 50 entries for UI/API; DB retains up to 2000).
@@ -1716,6 +1801,57 @@ pub fn Router.listen_handoff_vocat(
     pb
 }
 
+/// Stops any active VoCat or TV cast sessions currently playing `media_key` so handoff transfers cleanly.
+priv fn stop_other_listening_devices(r: Router, media_key: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } {
+    let now_ms = wall_now_ms()
+    // 1. Stop any active VoCat sessions playing this media_key (or any active VoCat session if handoff transfers it).
+    let vocat_tids: Vec<str> = Shared.with_mutex(r.vocat_listening) { mut m =>
+        let ids: Vec<str> = []
+        m.for_each { tid, sess =>
+            if sess.queue.media_key == media_key {
+                ids.push(tid.clone())
+            }
+        }
+        ids
+    }
+    for tid in vocat_tids {
+        let removed_opt: Option<VocatListenSession> = Shared.with_mutex(r.vocat_listening) { mut m =>
+            m.remove(tid.clone())
+        }
+        if removed_opt is .Some(sess) {
+            vocat_stop_edge_audio(r, tid)
+            let dur = if sess.queue.duration_secs > 0.0 { sess.queue.duration_secs } else { 0.0 }
+            let _ = persist_listening_queue_progress(r, sess.queue.clone(), sess.position_secs, dur, false, now_ms)
+            let _ = vocat_update_pb(r, sess, "stopped", now_ms, false, true)
+        }
+    }
+    // 2. Stop any active TV cast sessions whose listening queue matches media_key.
+    let tv_tids: Vec<str> = Shared.with_mutex(r.listening_queues) { mut m =>
+        let ids: Vec<str> = []
+        m.for_each { tid, q =>
+            if q.media_key == media_key { ids.push(tid.clone()) }
+        }
+        ids
+    }
+    for tid in tv_tids {
+        listening_queue_remove(r, tid)
+        if move pop_live_cast_session(r.media_sessions, tid) is .Some(old) {
+            if (try old.stop()) is .Err(_) { () }
+            tracked_playback_remove(r, tid)
+            bloodstream.CastHandle.close(move old)
+        }
+        Shared.with_mutex(r.media_playback) { mut m =>
+            if m.lookup(tid.clone()) is .Some(prev) {
+                let stopped = prev.clone()
+                stopped.state = "stopped"
+                stopped.updated_at_ms = now_ms
+                m.insert(tid.clone(), stopped)
+            }
+        }
+        let _ = r.notifier.notify()
+    }
+}
+
 /// Hands off an active or persisted podcast/audiobook at its exact `index` and `position_secs`
 /// onto a target device (`vocat`, `tv`, or `browser`), cleanly stopping prior room/TV playback first.
 pub fn Router.listen_handoff(
@@ -1725,6 +1861,7 @@ pub fn Router.listen_handoff(
     needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
     fails { CoreError } {
     let dev = std.text.ascii_lower_str(req.device.trim())
+    stop_other_listening_devices(r, req.media_key.trim())
     if dev == "vocat" || dev == "voice" || dev == "speaker" || std.text.ascii_lower_str(req.protocol.trim()) == "vocat" {
         return r.listen_handoff_vocat(req.media_key, req.station_id, req.target)?
     }
@@ -1742,4 +1879,22 @@ pub fn Router.listen_handoff(
     let cast_target = resolve_cast_target(cfg.clone(), req.target, req.station_id, req.protocol)?
     let _ = cast_audio_start(r, cfg, cast_target, queue, pb.position_secs)?
     pb
+}
+
+/// Resolves a podcast feed by query or RSS/Atom URL and returns its episode list (newest first, up to 50).
+pub fn Router.listen_podcast_episodes(
+    _r: Router,
+    query: str,
+    limit: u64 = 50u64,
+) -> (str, ListenFeed) needs { http.Client } fails { CoreError } {
+    let resolved = resolve_podcast_feed(query.trim(), .None)?
+    let feed = resolved.feed
+    if feed.episodes.len() > limit && limit > 0u64 {
+        let trimmed: Vec<ListenEpisode> = []
+        for i in 0u64..limit {
+            trimmed.push(feed.episodes[i].clone())
+        }
+        feed.episodes = trimmed
+    }
+    (resolved.feed_url, feed)
 }

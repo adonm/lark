@@ -103,20 +103,35 @@ pub fn mask_secret(secret: str) -> str {
 pub fn mask_endpoint_url(raw: str) -> str {
     let trimmed = raw.trim()
     if trimmed.is_empty() { return "" }
-    let scheme_end = match (try trimmed.find("://")) {
-        .Ok(idx) => idx + 3u64,
-        .Err(_) => 0u64,
+    let (scheme_prefix, after_scheme) = match (try trimmed.find("://")) {
+        .Ok(idx) => {
+            let s_end = idx + 3u64
+            (trimmed[0u64..s_end].clone(), trimmed[s_end..trimmed.len()].clone())
+        }
+        .Err(_) => ("", trimmed.clone()),
     }
-    let after_scheme: view str = trimmed[scheme_end..trimmed.len()]
-    let slash_rel = match (try after_scheme.find("/")) {
-        .Ok(idx) => idx,
-        .Err(_) => return trimmed,
+    let no_frag = match (try after_scheme.find("#")) {
+        .Ok(idx) => after_scheme[0u64..idx].clone(),
+        .Err(_) => after_scheme.clone(),
     }
-    let host_end = scheme_end + slash_rel
-    let origin: view str = trimmed[0u64..host_end]
-    let path_part: view str = trimmed[host_end..trimmed.len()]
-    if path_part == "/" || path_part == "/manifest.json" {
-        return trimmed
+    let (before_query, had_query) = match (try no_frag.find("?")) {
+        .Ok(idx) => (no_frag[0u64..idx].clone(), true),
+        .Err(_) => (no_frag, false),
+    }
+    let (authority_raw, path_part) = match (try before_query.find("/")) {
+        .Ok(idx) => (before_query[0u64..idx].clone(), before_query[idx..before_query.len()].clone()),
+        .Err(_) => (before_query, ""),
+    }
+    let host_clean = match (try authority_raw.find("@")) {
+        .Ok(idx) => authority_raw[idx + 1u64..authority_raw.len()].clone(),
+        .Err(_) => authority_raw,
+    }
+    let origin = "${scheme_prefix}${host_clean}"
+    if path_part.is_empty() {
+        return if had_query { "${origin}/…" } else { origin }
+    }
+    if !had_query && (path_part == "/" || path_part == "/manifest.json") {
+        return "${origin}${path_part}"
     }
     if path_part.ends_with("/manifest.json") {
         return "${origin}/…/manifest.json"
@@ -397,7 +412,7 @@ pub fn LarkDb.get_media_config(mut ldb: LarkDb) -> MediaConfigRecord needs { std
     let parsed: MediaConfigRecord = try {
         std.json.decode<MediaConfigRecord>(raw)?
     } catch {
-        std.json.Bad { .. } => return MediaConfigRecord {},
+        e => fail DbError.InvalidJson { msg: "corrupt media_config JSON: ${std.text.show(e)}" },
     }
     parsed.protocol_priority = normalize_protocol_priority(parsed.protocol_priority.view_of())
     parsed.max_quality = normalize_max_quality(parsed.max_quality)
@@ -710,6 +725,8 @@ pub fn LarkDb.upsert_cast_target(
             enabled: inp.enabled,
             airplay_requires_pin: inp.airplay_requires_pin || prev.airplay_requires_pin,
             airplay_creds_json: prev.airplay_creds_json.clone(),
+            youtube_screen_id: prev.youtube_screen_id.clone(),
+            youtube_lounge_token: prev.youtube_lounge_token.clone(),
         }
         ldb.save_media_config(cfg)?
         return (cfg, prev.id)

@@ -988,22 +988,22 @@ test "lark_wasm: Listen history resume, restart, and remove actions" {
     assert html.contains("Hyperion · Audiobook")
     assert html.contains("file 2/4")
 
-    // 1. Podcast resume & restart
+    // 1. Podcast resume (via exact media_key handoff) & restart
     let c_pres = web.Cmds.new<Msg>()
     assert on(mut st, .ListenHistoryResume(0u32), web.Event.empty(), mut c_pres)
     let f_pres = find_host_cmd_text(c_pres, web.CMD_FETCH_EX) ?? ""
-    assert f_pres.contains("/remote/api/listen/play_podcast") && f_pres.contains("\"mode\":\"resume\"")
+    assert f_pres.contains("/remote/api/listen/handoff") && f_pres.contains("\"media_key\":\"pod:1\"")
 
     let c_prst = web.Cmds.new<Msg>()
     assert on(mut st, .ListenHistoryRestart(0u32), web.Event.empty(), mut c_prst)
     let f_prst = find_host_cmd_text(c_prst, web.CMD_FETCH_EX) ?? ""
     assert f_prst.contains("/remote/api/listen/play_podcast") && f_prst.contains("\"mode\":\"latest\"")
 
-    // 2. Audiobook resume & restart
+    // 2. Audiobook resume (via exact media_key handoff) & restart
     let c_ares = web.Cmds.new<Msg>()
     assert on(mut st, .ListenHistoryResume(1u32), web.Event.empty(), mut c_ares)
     let f_ares = find_host_cmd_text(c_ares, web.CMD_FETCH_EX) ?? ""
-    assert f_ares.contains("/remote/api/listen/play_audiobook") && f_ares.contains("\"work_id\":\"w-hyp\"") && f_ares.contains("\"restart\":false")
+    assert f_ares.contains("/remote/api/listen/handoff") && f_ares.contains("\"media_key\":\"book:2\"")
 
     let c_arst = web.Cmds.new<Msg>()
     assert on(mut st, .ListenHistoryRestart(1u32), web.Event.empty(), mut c_arst)

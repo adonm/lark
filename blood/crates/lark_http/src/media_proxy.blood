@@ -690,14 +690,14 @@ pub fn parse_proxy_range(
                 if total == 0u64 {
                     return ParsedProxyRange.Window { start: 0u64, end: 0u64, is_partial: false }
                 }
-                let max_end = total - 1u64
-                if total <= eff_win {
-                    ParsedProxyRange.Window { start: 0u64, end: max_end, is_partial: false }
-                } else {
-                    ParsedProxyRange.Window { start: 0u64, end: eff_win - 1u64, is_partial: true }
-                }
+                let full_cap = std.num.max(eff_win, MEDIA_PROXY_MAX_RESPONSE_BYTES)
+                let max_end = if total <= full_cap { total - 1u64 } else { full_cap - 1u64 }
+                ParsedProxyRange.Window { start: 0u64, end: max_end, is_partial: false }
             }
-            .None => ParsedProxyRange.Window { start: 0u64, end: eff_win - 1u64, is_partial: false },
+            .None => {
+                let full_cap = std.num.max(eff_win, MEDIA_PROXY_MAX_RESPONSE_BYTES)
+                ParsedProxyRange.Window { start: 0u64, end: full_cap - 1u64, is_partial: false }
+            }
         },
         .Some(raw) => {
             let trimmed = raw.trim()
@@ -2047,12 +2047,8 @@ priv fn serve_proxy_media_cached(
     update_cursor_and_enqueue_prefetch(cache, prefetch, entry, first_block, reached_block, now_ns)
 
     let body_vec = std.bytes.Bytes.into_vec(move out_buf)
-    let send_partial = is_partial
-        || req_start > 0u64
-        || (match final_meta.total_size {
-            .Some(tot) => body_len < tot,
-            .None => false,
-        })
+    // RFC 9110 §15.3.7: only emit 206 Partial Content when the client sent a Range header.
+    let send_partial = is_partial || req_start > 0u64
     if send_partial && body_len > 0u64 {
         let actual_end = req_start + body_len - 1u64
         let total_str = match final_meta.total_size {

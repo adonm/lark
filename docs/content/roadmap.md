@@ -38,3 +38,30 @@ All five phases of Lark's Blood-native architectural alignment roadmap are **com
 - **Event-driven `pkg/watch` (`inotify`/`epoll`):** `lark_daemon/src/fs_watch.blood` (confined to `lark_daemon` via `blood/bandage.toml`, zero external libs) replaces steady-state `stat()` mtime polling in `AuthStore` and `RemoteAssetCache` and wakes background auto-OTA immediately on firmware builds.
 - **Compiled `pkg/http` `RouterBuilder` & generated OpenAPI 3.1:** `lark_http/src/routes.blood` drives both `http.RouterBuilder` (zero catch-all `/*rest`) and the live OpenAPI 3.1 schema served at `GET /openapi.json`, emitted by `larkd --print-openapi`, and published directly into Bloody's API reference pages.
 - **Deterministic test layers & CLI parser hygiene:** `lark_cli` and `lark_daemon` tests inject `std.sys.Clock.Test`, `std.sys.Stdio.Capture`, and `http.Client.Stub`, and `lark_cli/src/main.blood` carries zero Bandage complexity warnings.
+
+## Media UX, Navigation & Local Audiobook Library Roadmap
+
+### Phase M0 — Critical Bug & Data-Safety Fixes (Complete)
+- **HTTP routes & API contracts:** Register missing `POST /remote/api/media/history/{resume,restart,remove}` routes, propagate `target`/`station_id` and `listen_history` in `remote_listen.blood`, and redact userinfo/query strings in `mask_endpoint_url`.
+- **State & data integrity:** Clear `listening_queues` on `media_play`/`youtube_play`, preserve YouTube Lounge credentials in `upsert_cast_target`, fail loudly on corrupt `media_config` JSON, filter `youtube` targets appropriately in `select_saved_target`, pass `season`/`episode` in Quick Play, and guard empty `work_key` collisions.
+- **Voice & VoCat hotfixes:** Stop `ListenResume` from killing its own stream with `speak_phrase`, wire VoCat `volume`/`volume_delta`/`mute`/`unmute`/`play` controls to `Router.set_volume`.
+- **Browser audio & CSS hotfixes:** Fix light-mode invisible text (`--text` → `--fg`), eliminate book-switch checkpoint clobbering, keep finished books marked finished on close, harden resume seeking (`canplay` + `seekable`), and fix direct-URL history resume via `/remote/api/listen/handoff`.
+
+### Phase M1 — Core Audio Engine, Decoders & Proxy Reliability (Complete)
+- **Pure-Blood M4B/MP3 decoder fixes (`lark_media`):** Fix `M4aDecoder.open_stream` non-faststart `moov` scanning, 256 KB chunk-boundary AAC frames, `ES_Descriptor` flag bitmask, and add pure-Blood MP4/M4B chapter parsing (`chpl` / `chap`); fix `Mp3Stream` >256 KB ID3 tag skipping and Xing/VBRI duration + seeking.
+- **VoCat streaming & handoff (`lark_core`):** Replace 200 ms single-slice pacing with burst catch-up buffer pacing; make `listen_handoff` cleanly stop playback on the prior room/TV; preserve/pause `VocatListenSession` during voice interruptions and auto-resume after non-media answers; wire `on_terminal_disconnected` and `audio_stop` cleanup.
+- **Media proxy & RSS/Atom (`lark_http`, `lark_core`):** Fix RFC 9110 `200 OK` vs `206` handling and non-Range >4 MiB streaming, add authenticated `/remote/api/listen/stream` & `/remote/api/listen/cover` proxy endpoints for browser playback + artwork, fix AB-BA mutex ordering, and upgrade RSS parsing to support Atom `<entry>`, multiple `<enclosure>` tags, ISO 8601 dates, and episode listing (`GET /remote/api/listen/episodes`).
+
+### Phase M2 — Logical Navigation Redesign & Modern Audiobook Player (`/remote`)
+- **Logical 5-tab top-level IA:** Reorganize `/remote` around daily task frequency — **Home** (rooms, timers, routines), **Listen** (promoted to first-class tab), **Watch** (Movies/TV + YouTube), **Plan** (Calendar + Notes sub-tabs), and **System** (Media Setup, Activity Log, Daemon & Voice) — with backward-compatible `?tab=` deep links and compact Virtual VoCat dock by default.
+- **Unified Output Selector & One-Tap Handoff:** Single device picker (`This Browser` · specific TVs · specific VoCat rooms) replacing three overlapping pickers, plus 1-tap transfer between browser, VoCat, and TV.
+- **Persistent Cross-Tab Mini-Player & Native `<dialog>` Full Player:** Sticky bottom mini-player across every tab + accessible native `<dialog>` full player sheet (`closedby="any"`, `overscroll-behavior: contain`, ≥44px mobile touch targets) with dual chapter/book scrubber, `-15s`/`+30s` skip + smart pause rewind, speed (`0.75×`–`2.5×`), sleep timer (`15m`/`30m`/`60m`/end of chapter), Chapters/Tracks drawer, Bookmarks, Podcast Episode Browser, Media Session API lockscreen controls, and keyboard shortcuts.
+
+### Phase M3 — Normalized Library DB, Local Audiobook Folder & Web Upload UI
+- **Normalized SQLite schema (`lark_db`):** Add dedicated tables for `local_audiobooks`, `local_audiobook_tracks`, `local_audiobook_chapters`, `listening_bookmarks`, and `podcast_subscriptions` alongside indexed `listening_progress` (supporting per-scope/per-station playback state, speed, and never pruning in-progress books).
+- **Local Audiobook Folder & Pure-Blood Scanner (`LARK_AUDIOBOOK_DIR`):** Store unencumbered `.m4b`/`.mp3`/`.m4a` audiobooks in a local household folder (default `~/.local/share/lark/audiobooks`), automatically indexed via `pkg/watch` with pure-Blood chapter/tag/duration/cover extraction and HTTP Range 206 streaming to Browser, VoCat, and TV Cast.
+- **Web Upload UI:** Drag-and-drop and multi-file upload inside the `Listen` tab (`POST /remote/api/listen/upload`) with title/author grouping, progress feedback, and zero external servers to maintain.
+
+### Phase M4 — VoCat / KALLSUP On-Device Now Playing & Complete Voice Parity
+- **On-device Now Playing screen (`lark_ui`, `lark_pixel`, `lark_core`):** Add `TerminalMode.Listening` and a dedicated Now Playing screen showing title, chapter, progress ring/bar, and touch Play/Pause/`±15s`/Stop controls.
+- **Physical hardware controls & voice parity:** Map KALLSUP rotary crown (twist = volume + overlay, click = Play/Pause) and VoCat buttons during listening; add zero-LLM voice fast-paths for audiobook/podcast pause/resume/stop, chapter skip, sleep timer, speed, and room handoff; align Virtual VoCat fast-paths and `lark_listen` LLM tools.

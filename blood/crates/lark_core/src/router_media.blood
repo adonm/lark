@@ -361,6 +361,9 @@ pub fn Router.media_play(
     }
     let cast_item = proxy_media_item_for_target(r.media_proxy, target.target_id, bundle.item, target.device, cfg.max_quality)
 
+    // Clear any lingering audio/audiobook queue bound to this TV target before video playback.
+    listening_queue_remove(r, target.target_id)
+
     // Close any previous open cast session for this target before starting new playback.
     if move pop_live_cast_session(r.media_sessions, target.target_id) is .Some(old) {
         tracked_playback_remove(r, target.target_id)

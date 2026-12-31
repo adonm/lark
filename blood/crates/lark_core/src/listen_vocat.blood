@@ -5,6 +5,7 @@ namespace lark_core
 
 priv const VOCAT_SAMPLE_RATE: u64 = 16_000u64
 priv const VOCAT_TICK_BYTES: u64 = 6_400u64
+priv const VOCAT_MAX_CATCHUP_BYTES: u64 = 19_200u64
 priv const VOCAT_PACER_LEAD_MS: u64 = 4_000u64
 priv const VOCAT_MAX_AUDIO_BYTES: u64 = 67_108_864u64
 
@@ -15,6 +16,7 @@ priv struct VocatListenSession {
     pub target_name: str = ""
     pub queue: ListeningQueue = ListeningQueue {}
     pub state: str = "playing"
+    pub paused_for_voice: bool = false
     pub song: Option<lark_media.AudioTrack> = .None
     pub m4a: Option<lark_media.M4aDecoder> = .None
     pub mp3: Option<lark_media.Mp3Stream> = .None
@@ -28,6 +30,7 @@ priv struct VocatListenSession {
     pub file_done: bool = false
     pub position_secs: f64 = 0.0
     pub last_persist_ms: i64 = 0i64
+    pub last_tick_ms: i64 = 0i64
 }
 
 @derive(Eq, Show)
@@ -174,9 +177,15 @@ pub fn Router.vocat_listen_target(
     found_opt
 }
 
-priv fn vocat_fetch_audio(file: ListenAudioFile) -> Result<Vec<u8>, CoreError> needs { http.Client } {
+priv fn vocat_fetch_audio(file: ListenAudioFile) -> Result<Vec<u8>, CoreError> needs { std.sys.Fs, http.Client } {
     let url = file.url.trim()
     if url.is_empty() { return .Err(CoreError.BadRequest { msg: "No audio URL for VoCat playback" }) }
+    if lark_media.local_path_from_source(url) is .Some(local_path) {
+        let raw = std.sys.Fs.read_regular_bounded(local_path, VOCAT_MAX_AUDIO_BYTES) catch {
+            e => return .Err(CoreError.BadRequest { msg: "Cannot read local audio '${local_path}': ${std.text.show(e)}" }),
+        }
+        return .Ok(std.bytes.Bytes.into_vec(move raw))
+    }
     if lark_llm.is_private_or_local_url(url) {
         return .Err(CoreError.BadRequest { msg: "Refusing local/private audio URL for VoCat playback" })
     }
@@ -252,7 +261,7 @@ priv fn vocat_load_file(
     let sp = if start_pos < 0.0 { 0.0 } else { start_pos }
     let url = file.url.trim()
     if url.is_empty() { return .Err(CoreError.BadRequest { msg: "No audio URL for VoCat playback" }) }
-    if lark_llm.is_private_or_local_url(url) {
+    if lark_media.local_path_from_source(url).is_none() && lark_llm.is_private_or_local_url(url) {
         return .Err(CoreError.BadRequest { msg: "Refusing local/private audio URL for VoCat playback" })
     }
     let clean_url = strip_url_query_fragment(url)
@@ -478,7 +487,7 @@ pub fn Router.start_vocat_listening(
     pb
 }
 
-priv fn vocat_decode_chunk(mut sess: VocatListenSession, mut out: Vec<f32>) -> u64 needs { http.Client } {
+priv fn vocat_decode_chunk(mut sess: VocatListenSession, mut out: Vec<f32>) -> u64 needs { std.sys.Fs, http.Client } {
     let old_m4a = std.mem.replace(mut sess.m4a, .None)
     match old_m4a {
         .Some(m4ad) => {
@@ -526,8 +535,22 @@ pub fn Router.tick_vocat_listening(
                     if sess.state == "playing" {
                         pumped += 1u64
                         let now_ms = wall_now_ms()
-                        // Fill up to one tick of PCM16.
-                        while sess.pcm16.len() < VOCAT_TICK_BYTES && !sess.file_done {
+                        // Catch up smoothly after HTTP range fetches or TV checkpoint stalls without starving the speaker.
+                        let elapsed_ms = if sess.last_tick_ms > 0i64 && now_ms > sess.last_tick_ms {
+                            now_ms - sess.last_tick_ms
+                        } else {
+                            200i64
+                        }
+                        sess.last_tick_ms = now_ms
+                        let want_raw = (elapsed_ms.to_u64() * 32u64) + 1_600u64
+                        let target_bytes = if want_raw < VOCAT_TICK_BYTES {
+                            VOCAT_TICK_BYTES
+                        } else if want_raw > VOCAT_MAX_CATCHUP_BYTES {
+                            VOCAT_MAX_CATCHUP_BYTES
+                        } else {
+                            want_raw
+                        }
+                        while sess.pcm16.len() < target_bytes && !sess.file_done {
                             let out: Vec<f32> = []
                             let n = vocat_decode_chunk(mut sess, mut out)
                             if n == 0u64 {
@@ -557,7 +580,7 @@ pub fn Router.tick_vocat_listening(
                             }
                         }
                         if keep {
-                            let send_n = if sess.pcm16.len() > VOCAT_TICK_BYTES { VOCAT_TICK_BYTES } else { sess.pcm16.len() }
+                            let send_n = if sess.pcm16.len() > target_bytes { target_bytes } else { sess.pcm16.len() }
                             if send_n > 0u64 {
                                 let edge_opt = share_edge(r)
                                 match edge_opt {
@@ -590,14 +613,48 @@ pub fn Router.tick_vocat_listening(
                                                 }
                                             },
                                             .Err(_) => {
-                                                keep = false
-                                                let dur = if sess.queue.duration_secs > 0.0 { sess.queue.duration_secs } else { 0.0 }
-                                                let _ = persist_listening_queue_progress(r, sess.queue, sess.position_secs, dur, false, now_ms)
-                                                vocat_update_pb(r, sess, "stopped", now_ms, false, true)
+                                                let voice_busy = Shared.with_mutex(r.state) { mut st =>
+                                                    match st.terminals.lookup(tid.clone()) {
+                                                        .Some(t) => !(t.mode is .Idle),
+                                                        .None => false,
+                                                    }
+                                                }
+                                                if voice_busy {
+                                                    sess.state = "paused"
+                                                    sess.paused_for_voice = true
+                                                    sess.last_tick_ms = now_ms
+                                                    vocat_reset_samples(mut sess)
+                                                    sess.stream_id = 0u32
+                                                    let _ = vocat_update_pb(r, sess, "paused", now_ms, true, true)
+                                                } else {
+                                                    keep = false
+                                                    let dur = if sess.queue.duration_secs > 0.0 { sess.queue.duration_secs } else { 0.0 }
+                                                    let _ = persist_listening_queue_progress(r, sess.queue, sess.position_secs, dur, false, now_ms)
+                                                    let _ = vocat_update_pb(r, sess, "stopped", now_ms, false, true)
+                                                }
                                             },
                                         }
                                     },
                                 }
+                            }
+                        }
+                    } else if sess.state == "paused" && sess.paused_for_voice {
+                        let now_ms = wall_now_ms()
+                        let is_idle = Shared.with_mutex(r.state) { mut st =>
+                            match st.terminals.lookup(tid.clone()) {
+                                .Some(t) => t.mode is .Idle,
+                                .None => false,
+                            }
+                        }
+                        if !is_idle {
+                            sess.last_tick_ms = now_ms
+                        } else if now_ms - sess.last_tick_ms >= 600i64 {
+                            sess.paused_for_voice = false
+                            let pos = if sess.position_secs > 2.0 { sess.position_secs - 2.0 } else { 0.0 }
+                            if vocat_load_file(r, mut sess, pos, true) is .Ok(_) {
+                                sess.state = "playing"
+                                sess.last_tick_ms = now_ms
+                                let _ = vocat_update_pb(r, sess, "playing", now_ms, false, true)
                             }
                         }
                     }
@@ -640,10 +697,9 @@ pub fn Router.vocat_listen_control(
         }
         return pb
     }
+    sess.paused_for_voice = false
     if act == "pause" || (act == "toggle" && sess.state == "playing") {
         vocat_stop_edge_audio(r, info.terminal_id)
-        let dur = if sess.queue.duration_secs > 0.0 { sess.queue.duration_secs } else { 0.0 }
-        let _ = persist_listening_queue_progress(r, sess.queue.clone(), sess.position_secs, dur, false, now_ms)
         sess.state = "paused"
         vocat_reset_samples(mut sess)
         sess.stream_id = 0u32
@@ -653,7 +709,7 @@ pub fn Router.vocat_listen_control(
         }
         return pb
     }
-    if act == "resume" || (act == "toggle" && sess.state == "paused") {
+    if act == "resume" || act == "play" || (act == "toggle" && sess.state == "paused") {
         let pos = if sess.position_secs > 0.0 { sess.position_secs } else { 0.0 }
         let load_res = vocat_load_file(r, mut sess, pos, true)
         if load_res is .Err(e) {
@@ -703,7 +759,35 @@ pub fn Router.vocat_listen_control(
         }
         return pb
     }
-    // Volume/mute actions are accepted without interrupting audio.
+    if act == "volume" || act == "volume_delta" || act == "mute" || act == "unmute" {
+        let prev_opt = Shared.with_mutex(r.media_playback) { mut m => m.lookup(sess.target_id.clone()) }
+        let cur_vol: i64 = match prev_opt {
+            .Some(p) if p.volume >= 0i32 => p.volume.to_i64(),
+            _ => lark_db.default_terminal_volume_for(info.terminal_id),
+        }
+        let next_vol: i64 = if act == "volume" {
+            std.f64.round(value).to_i64()
+        } else if act == "volume_delta" {
+            cur_vol + std.f64.round(value).to_i64()
+        } else if act == "mute" {
+            0i64
+        } else {
+            if cur_vol > 0i64 { cur_vol } else { lark_db.default_terminal_volume_for(info.terminal_id) }
+        }
+        let clamped = if next_vol < 0i64 { 0i64 } else if next_vol > 100i64 { 100i64 } else { next_vol }
+        r.set_volume(info.terminal_id, clamped)
+        let pb = vocat_update_pb(r, sess, sess.state.clone(), now_ms, false, false)
+        pb.volume = clamped.to_i32()
+        pb.muted = act == "mute" || clamped == 0i64
+        Shared.with_mutex(r.media_playback) { mut m =>
+            m.insert(sess.target_id.clone(), pb.clone())
+        }
+        let _ = r.notifier.notify()
+        Shared.with_mutex(r.vocat_listening) { mut m =>
+            m.insert(info.terminal_id.clone(), sess)
+        }
+        return pb
+    }
     let pb = vocat_update_pb(r, sess, sess.state.clone(), now_ms, false, false)
     Shared.with_mutex(r.vocat_listening) { mut m =>
         m.insert(info.terminal_id.clone(), sess)
@@ -730,3 +814,18 @@ pub fn Router.flush_vocat_listening(r: Router) -> u64 needs { std.sys.Fs, std.sy
         saved
     }
 }
+
+/// Cleanly stops and persists any VoCat listening session attached to `terminal_id`.
+pub fn Router.vocat_stop_for_terminal(r: Router, terminal_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let removed_opt: Option<VocatListenSession> = Shared.with_mutex(r.vocat_listening) { mut m =>
+        m.remove(terminal_id.clone())
+    }
+    let .Some(sess) = removed_opt else { return false }
+    let now_ms = wall_now_ms()
+    vocat_stop_edge_audio(r, terminal_id)
+    let dur = if sess.queue.duration_secs > 0.0 { sess.queue.duration_secs } else { 0.0 }
+    let _ = persist_listening_queue_progress(r, sess.queue.clone(), sess.position_secs, dur, false, now_ms)
+    let _ = vocat_update_pb(r, sess, "stopped", now_ms, false, true)
+    true
+}
+

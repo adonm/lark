@@ -1915,7 +1915,14 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             let i = idx.to_u64()
             if i >= s.listen.history.len() { return false }
             let entry = s.listen.history[i]
-            if entry.kind == "podcast" {
+            if !entry.media_key.is_empty() && !entry.finished {
+                start_listen_handoff(mut s, mut cmds, ListenHandoffPayload {
+                    media_key: entry.media_key.clone(),
+                    device: s.listen.device.clone(),
+                    target: "",
+                    station_id: "",
+                })
+            } else if entry.kind == "podcast" {
                 let q = if !entry.feed_url.is_empty() { entry.feed_url.clone() } else { entry.title.clone() }
                 start_listen_play_podcast(mut s, mut cmds, ListenPlayPodcastReq { query: q, mode: "resume" })
             } else {

@@ -392,6 +392,10 @@ test "media_proxy: range parsing supports open-ended, bounded, suffix, window cl
     assert parse_proxy_range(.Some("bytes=-0"), .None, win)
         == ParsedProxyRange.Unsatisfiable
 
+    // RFC 9110 §15.3.7: non-Range request never returns is_partial: true even when total > reply_window_bytes
+    assert parse_proxy_range(.None, .Some(100_000u64), win)
+        == ParsedProxyRange.Window { start: 0u64, end: 99_999u64, is_partial: false }
+
     // Production default constants sanity check
     assert MEDIA_PROXY_CACHE_MAX_BYTES == 96u64 * 1024u64 * 1024u64
     assert MEDIA_PROXY_BLOCK_BYTES == 2u64 * 1024u64 * 1024u64

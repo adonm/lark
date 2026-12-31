@@ -759,6 +759,14 @@ pub struct ListenProgressPayload {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct ListenHandoffPayload {
+    pub media_key: str = ""
+    pub device: str = "browser"
+    pub target: str = ""
+    pub station_id: str = ""
+}
+
+@derive(Eq, Show, std.Json)
 pub struct ListenHistoryRemovePayload {
     pub media_key: str = ""
 }

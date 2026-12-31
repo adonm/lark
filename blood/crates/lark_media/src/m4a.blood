@@ -119,16 +119,20 @@ priv fn m4a_extract_esds_setup(d: [u8], entry_start: u64, entry_end: u64) -> Opt
             let flags = d[start + 2u64]
             let q = start + 3u64
             if (flags & 0x80u8) != 0u8 {
-                p = q + 2u64
-            } else if (flags & 0x40u8) != 0u8 {
+                if q + 2u64 > desc_end { return .None }
+                q += 2u64
+            }
+            if (flags & 0x40u8) != 0u8 {
                 if q >= desc_end { return .None }
                 let url_len = d[q].to_u64()
-                p = q + 1u64 + url_len
-            } else if (flags & 0x20u8) != 0u8 {
-                p = q + 2u64
-            } else {
-                p = q
+                if q + 1u64 + url_len > desc_end { return .None }
+                q += 1u64 + url_len
             }
+            if (flags & 0x20u8) != 0u8 {
+                if q + 2u64 > desc_end { return .None }
+                q += 2u64
+            }
+            p = q
         } else if tag == 0x04u8 {
             if start + 13u64 > desc_end { return .None }
             p = start + 13u64
@@ -163,28 +167,38 @@ pub fn M4aDecoder.open(move data: Vec<u8>, start_secs: f64) -> Result<M4aDecoder
     m4a_open_from_moov(moov_payload, start_secs, move data, "")
 }
 
-pub fn M4aDecoder.open_stream(
-    url: str,
-    start_secs: f64,
-) -> Result<M4aDecoder, MediaCodecError> needs { http.Client } {
-    let trimmed = url.trim()
-    if trimmed.is_empty() { return .Err(MediaCodecError.BadRequest { msg: "Audio URL is required" }) }
-    let prefix = match media_http_range(trimmed, 0u64, 65_535u64) {
+/// Reads the `moov` box payload from an MP4/M4A/M4B source (local file or HTTP(S) URL),
+/// following top-level boxes across `mdat` so non-faststart M4B audiobooks of any size succeed.
+priv fn m4a_fetch_moov_from_source(source: str) -> Result<Vec<u8>, MediaCodecError> needs { std.sys.Fs, http.Client } {
+    let prefix = match media_source_range(source, 0u64, 65_535u64) {
         .Ok(r) => r,
         .Err(e) => return .Err(e),
     }
     let pref_len = prefix.body.len()
     let total: u64 = if prefix.total > 0u64 { prefix.total } else { pref_len }
-    let moov_opt: Option<Vec<u8>> = .None
-    // Walk top-level box headers in the prefix; mdat may extend past the prefix.
     let p = 0u64
-    while p + 8u64 <= pref_len {
-        let size32 = m4a_u32(prefix.body.view_of(), p).to_u64()
-        let typ = m4a_type(prefix.body.view_of(), p + 4u64)
+    let hops: u64 = 0u64
+    // Walk top-level boxes; when p passes pref_len (e.g., after a 500 MB mdat), issue tiny 16-byte header reads.
+    while p + 8u64 <= total && hops < 64u64 {
+        hops += 1u64
+        let hdr_bytes: Vec<u8> = if p + 16u64 <= pref_len {
+            prefix.body[p..p + 16u64].to_vec()
+        } else if p + 8u64 <= pref_len {
+            prefix.body[p..pref_len].to_vec()
+        } else {
+            let hend = if p + 15u64 < total { p + 15u64 } else { total - 1u64 }
+            match media_source_range(source, p, hend) {
+                .Ok(r) => r.body,
+                .Err(_) => break,
+            }
+        }
+        if hdr_bytes.len() < 8u64 { break }
+        let size32 = m4a_u32(hdr_bytes.view_of(), 0u64).to_u64()
+        let typ = m4a_type(hdr_bytes.view_of(), 4u64)
         let hdr: u64 = if size32 == 1u64 { 16u64 } else { 8u64 }
-        if p + hdr > pref_len { break }
+        if hdr_bytes.len() < hdr { break }
         let size: u64 = if size32 == 1u64 {
-            m4a_u64(prefix.body.view_of(), p + 8u64)
+            m4a_u64(hdr_bytes.view_of(), 8u64)
         } else if size32 == 0u64 {
             total - p
         } else {
@@ -196,58 +210,33 @@ pub fn M4aDecoder.open_stream(
             let payload_len = size - hdr
             if payload_len > 32_000_000u64 { break }
             if payload_abs + payload_len <= pref_len {
-                moov_opt = .Some(prefix.body[payload_abs..payload_abs + payload_len].to_vec())
-            } else {
-                match media_http_range(trimmed, payload_abs, payload_abs + payload_len - 1u64) {
-                    .Ok(r) => {
-                        if r.body.len() >= payload_len {
-                            moov_opt = .Some(r.body[0u64..payload_len].to_vec())
-                        }
+                return .Ok(prefix.body[payload_abs..payload_abs + payload_len].to_vec())
+            }
+            match media_source_range(source, payload_abs, payload_abs + payload_len - 1u64) {
+                .Ok(r) => {
+                    if r.body.len() >= payload_len {
+                        return .Ok(r.body[0u64..payload_len].to_vec())
                     }
-                    .Err(_) => (),
                 }
+                .Err(e) => return .Err(e),
             }
             break
         }
         if size32 == 0u64 { break }
         p += size
     }
-    if moov_opt is .None && total >= 8u64 {
-        let tail_len: u64 = if total > 131_072u64 { 131_072u64 } else { total }
-        let tail_start = total - tail_len
-        match media_http_range(trimmed, tail_start, total - 1u64) {
-            .Ok(tail) => {
-                let tlen = tail.body.len()
-                let i = 0u64
-                while i + 8u64 <= tlen {
-                    if m4a_type(tail.body.view_of(), i + 4u64) == "moov" {
-                        let sz32 = m4a_u32(tail.body.view_of(), i).to_u64()
-                        if sz32 >= 8u64 && sz32 <= 32_000_000u64 {
-                            let payload_len = sz32 - 8u64
-                            let payload_abs = tail_start + i + 8u64
-                            if payload_abs + payload_len <= tail_start + tlen {
-                                moov_opt = .Some(tail.body[i + 8u64..i + 8u64 + payload_len].to_vec())
-                            } else {
-                                match media_http_range(trimmed, payload_abs, payload_abs + payload_len - 1u64) {
-                                    .Ok(r) => {
-                                        if r.body.len() >= payload_len {
-                                            moov_opt = .Some(r.body[0u64..payload_len].to_vec())
-                                        }
-                                    }
-                                    .Err(_) => (),
-                                }
-                            }
-                            if moov_opt is .Some(_) { break }
-                        }
-                    }
-                    i += 1u64
-                }
-            }
-            .Err(_) => (),
-        }
-    }
-    let .Some(moov) = moov_opt else {
-        return .Err(MediaCodecError.BadRequest { msg: "M4B/M4A audio is missing moov box" })
+    .Err(MediaCodecError.BadRequest { msg: "M4B/M4A audio is missing moov box" })
+}
+
+pub fn M4aDecoder.open_stream(
+    url: str,
+    start_secs: f64,
+) -> Result<M4aDecoder, MediaCodecError> needs { std.sys.Fs, http.Client } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() { return .Err(MediaCodecError.BadRequest { msg: "Audio URL is required" }) }
+    let moov = match m4a_fetch_moov_from_source(trimmed) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e),
     }
     m4a_open_from_moov(moov, start_secs, Vec.new(), trimmed)
 }
@@ -416,19 +405,22 @@ priv fn m4a_load_packet(
     mut d: M4aDecoder,
     off: u64,
     size: u32,
-) -> Option<Vec<u8>> needs { http.Client } {
+) -> Option<Vec<u8>> needs { std.sys.Fs, http.Client } {
     if size == 0u32 { return .None }
-    let need_end = off + size.to_u64()
+    let sz = size.to_u64()
+    let need_end = off + sz
     let cache_end = d.cache_start + d.cache.len()
     if !d.cache.is_empty() && off >= d.cache_start && need_end <= cache_end {
         let a = off - d.cache_start
         let b = need_end - d.cache_start
         return .Some(d.cache[a..b].to_vec())
     }
-    let chunk_start = (off / 262_144u64) * 262_144u64
-    let chunk_end = chunk_start + 262_143u64
+    // Start at `off` with at least 256 KiB (or packet size) so packets crossing a 256 KiB boundary are never dropped.
+    let fetch_len = if sz > 262_144u64 { sz } else { 262_144u64 }
+    let chunk_start = off
+    let chunk_end = off + fetch_len - 1u64
     let url_copy = d.url.clone()
-    match media_http_range(url_copy, chunk_start, chunk_end) {
+    match media_source_range(url_copy, chunk_start, chunk_end) {
         .Ok(r) => {
             if r.body.is_empty() { return .None }
             d.cache = r.body
@@ -481,7 +473,7 @@ pub fn M4aDecoder.next_buffered(mut d: M4aDecoder, mut out: Vec<f32>) -> u64 {
     0u64
 }
 
-pub fn M4aDecoder.next(mut d: M4aDecoder, mut out: Vec<f32>) -> u64 needs { http.Client } {
+pub fn M4aDecoder.next(mut d: M4aDecoder, mut out: Vec<f32>) -> u64 needs { std.sys.Fs, http.Client } {
     while d.index < d.samples.len() {
         let (off, size) = d.samples[d.index]
         d.index += 1u64
@@ -518,4 +510,203 @@ pub fn M4aDecoder.seek(mut d: M4aDecoder, start_secs: f64) {
         }
         .None => (),
     }
+}
+
+/// Single chapter marker extracted from an M4B/MP4 container (`udta/chpl`).
+@derive(Eq, Show, std.Json)
+pub struct M4bChapter {
+    pub title: str = ""
+    pub start_secs: f64 = 0.0
+    pub end_secs: f64 = 0.0
+}
+
+/// Pure-Blood metadata extracted from an M4B/M4A container (`mvhd`, `udta/meta/ilst`, `udta/chpl`).
+@derive(Eq, Show)
+pub struct M4bMetadata {
+    pub title: str = ""
+    pub author: str = ""
+    pub album: str = ""
+    pub duration_secs: f64 = 0.0
+    pub chapters: Vec<M4bChapter> = []
+    pub cover_mime: str = ""
+    pub cover_bytes: Vec<u8> = []
+}
+
+priv fn m4a_parse_mvhd_duration(moov: [u8]) -> f64 {
+    let .Some(mvhd) = m4a_find(moov, 0u64, moov.len(), "mvhd") else { return 0.0 }
+    let s = mvhd.payload_start
+    if s + 20u64 > mvhd.end { return 0.0 }
+    let ver = moov[s]
+    if ver == 1u8 {
+        if s + 32u64 > mvhd.end { return 0.0 }
+        let ts = m4a_u32(moov, s + 20u64)
+        let dur = m4a_u64(moov, s + 24u64)
+        if ts == 0u32 { 0.0 } else { dur.to_f64() / ts.to_f64() }
+    } else {
+        let ts = m4a_u32(moov, s + 12u64)
+        let dur = m4a_u32(moov, s + 16u64)
+        if ts == 0u32 { 0.0 } else { dur.to_f64() / ts.to_f64() }
+    }
+}
+
+priv fn m4a_ilst_text(d: [u8], atom: M4aBox) -> str {
+    let .Some(data_box) = m4a_find(d, atom.payload_start, atom.end, "data") else { return "" }
+    if data_box.payload_start + 8u64 >= data_box.end { return "" }
+    let s = data_box.payload_start + 8u64
+    std.text.from_utf8_lossy(d[s..data_box.end]).trim().clone()
+}
+
+priv fn m4a_parse_chpl(d: [u8], chpl: M4aBox, total_dur: f64) -> Vec<M4bChapter> {
+    let out: Vec<M4bChapter> = []
+    let p = chpl.payload_start
+    if p + 5u64 > chpl.end { return out }
+    let ver = d[p]
+    // Version 1 has 4 bytes fullbox + 4 bytes reserved + 1 byte count; Version 0 has 4 bytes fullbox + 1 byte count.
+    let count_off = if ver == 1u8 { p + 8u64 } else { p + 4u64 }
+    if count_off >= chpl.end { return out }
+    let count = d[count_off].to_u64()
+    let cur = count_off + 1u64
+    for i in 0u64..count {
+        if cur + 9u64 > chpl.end { break }
+        let ts_100ns = m4a_u64(d, cur)
+        let tlen = d[cur + 8u64].to_u64()
+        cur += 9u64
+        if cur + tlen > chpl.end { break }
+        let raw_title = std.text.from_utf8_lossy(d[cur..cur + tlen]).trim().clone()
+        cur += tlen
+        let title = if raw_title.is_empty() { "Chapter ${i + 1u64}" } else { raw_title }
+        out.push(M4bChapter {
+            title,
+            start_secs: ts_100ns.to_f64() / 10_000_000.0,
+            end_secs: 0.0,
+        })
+    }
+    // Fill end_secs from next chapter's start (or total_dur for the final chapter).
+    for i in 0u64..out.len() {
+        let next_start = if i + 1u64 < out.len() {
+            out[i + 1u64].start_secs
+        } else if total_dur > out[i].start_secs {
+            total_dur
+        } else {
+            out[i].start_secs
+        }
+        out[i].end_secs = next_start
+    }
+    out
+}
+
+/// Extracts title, author, album, duration, cover art, and Nero `chpl` chapters from a `moov` payload.
+pub fn parse_m4b_metadata(moov: [u8]) -> M4bMetadata {
+    let meta = M4bMetadata {
+        duration_secs: m4a_parse_mvhd_duration(moov),
+    }
+    let .Some(udta) = m4a_find(moov, 0u64, moov.len(), "udta") else {
+        return meta
+    }
+    if m4a_find(moov, udta.payload_start, udta.end, "chpl") is .Some(chpl) {
+        meta.chapters = m4a_parse_chpl(moov, chpl, meta.duration_secs)
+    }
+    if m4a_find(moov, udta.payload_start, udta.end, "meta") is .Some(meta_box) {
+        // MP4 `meta` is a FullBox (4-byte version/flags) before child boxes; some encoders omit the 4 bytes.
+        let child_start = if meta_box.payload_start + 12u64 <= meta_box.end
+            && m4a_find(moov, meta_box.payload_start + 4u64, meta_box.end, "ilst").is_some()
+        {
+            meta_box.payload_start + 4u64
+        } else {
+            meta_box.payload_start
+        }
+        if m4a_find(moov, child_start, meta_box.end, "ilst") is .Some(ilst) {
+            for atom in m4a_boxes(moov, ilst.payload_start, ilst.end) {
+                let raw_tag_off = if atom.payload_start >= 4u64 { atom.payload_start - 4u64 } else { 0u64 }
+                let b0 = if raw_tag_off < moov.len() { moov[raw_tag_off] } else { 0u8 }
+                let tail3 = if raw_tag_off + 4u64 <= moov.len() {
+                    std.text.from_utf8_lossy(moov[raw_tag_off + 1u64..raw_tag_off + 4u64])
+                } else {
+                    ""
+                }
+                if b0 == 0xa9u8 && tail3 == "nam" {
+                    let v = m4a_ilst_text(moov, atom)
+                    if !v.is_empty() { meta.title = v }
+                } else if (b0 == 0xa9u8 && tail3 == "ART") || atom.typ == "aART" {
+                    let v = m4a_ilst_text(moov, atom)
+                    if !v.is_empty() && meta.author.is_empty() { meta.author = v }
+                } else if b0 == 0xa9u8 && tail3 == "alb" {
+                    let v = m4a_ilst_text(moov, atom)
+                    if !v.is_empty() { meta.album = v }
+                } else if atom.typ == "covr" && meta.cover_bytes.is_empty() {
+                    if m4a_find(moov, atom.payload_start, atom.end, "data") is .Some(data_box) {
+                        if data_box.payload_start + 8u64 < data_box.end {
+                            let dtype = m4a_u32(moov, data_box.payload_start)
+                            let img_start = data_box.payload_start + 8u64
+                            let img_len = data_box.end - img_start
+                            if img_len > 0u64 && img_len <= 2_097_152u64 {
+                                meta.cover_mime = if dtype == 14u32 { "image/png" } else { "image/jpeg" }
+                                meta.cover_bytes = moov[img_start..data_box.end].to_vec()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    meta
+}
+
+/// Probes an M4B/M4A file on disk for title, author, album, duration, chapters, and cover art.
+pub fn probe_m4b_file(path: str) -> Result<M4bMetadata, MediaCodecError> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        e => return .Err(.BadRequest { msg: "cannot stat '${path}': ${std.text.show(e)}" }),
+    }
+    let total = st.len
+    let prefix = match media_file_range(path, 0u64, 65_535u64) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let pref_len = prefix.body.len()
+    let p = 0u64
+    let hops: u64 = 0u64
+    while p + 8u64 <= total && hops < 64u64 {
+        hops += 1u64
+        let hdr_bytes: Vec<u8> = if p + 16u64 <= pref_len {
+            prefix.body[p..p + 16u64].to_vec()
+        } else if p + 8u64 <= pref_len {
+            prefix.body[p..pref_len].to_vec()
+        } else {
+            let hend = if p + 15u64 < total { p + 15u64 } else { total - 1u64 }
+            match media_file_range(path, p, hend) {
+                .Ok(r) => r.body,
+                .Err(_) => break,
+            }
+        }
+        if hdr_bytes.len() < 8u64 { break }
+        let size32 = m4a_u32(hdr_bytes.view_of(), 0u64).to_u64()
+        let typ = m4a_type(hdr_bytes.view_of(), 4u64)
+        let hdr: u64 = if size32 == 1u64 { 16u64 } else { 8u64 }
+        if hdr_bytes.len() < hdr { break }
+        let size: u64 = if size32 == 1u64 {
+            m4a_u64(hdr_bytes.view_of(), 8u64)
+        } else if size32 == 0u64 {
+            total - p
+        } else {
+            size32
+        }
+        if size < hdr || p + size > total + 64u64 { break }
+        if typ == "moov" {
+            let payload_abs = p + hdr
+            let payload_len = size - hdr
+            if payload_len > 32_000_000u64 { break }
+            let moov_bytes: Vec<u8> = if payload_abs + payload_len <= pref_len {
+                prefix.body[payload_abs..payload_abs + payload_len].to_vec()
+            } else {
+                match media_file_range(path, payload_abs, payload_abs + payload_len - 1u64) {
+                    .Ok(r) => r.body,
+                    .Err(e) => return .Err(e),
+                }
+            }
+            return .Ok(parse_m4b_metadata(moov_bytes.view_of()))
+        }
+        if size32 == 0u64 { break }
+        p += size
+    }
+    .Err(.BadRequest { msg: "M4B/M4A file '${path}' is missing moov box" })
 }

@@ -410,7 +410,10 @@ pub fn Router.youtube_play(
             .Err(e) => fail CoreError.Internal { msg: "failed to read media config: ${e}" },
         }
     }
-    let target = resolve_cast_target(cfg, req.target, req.station_id, req.protocol)?
+    let target = resolve_cast_target(cfg, req.target, req.station_id, req.protocol, .YouTubePreferred)?
+
+    // Clear any lingering audio/audiobook queue bound to this TV target before YouTube playback.
+    listening_queue_remove(r, target.target_id)
 
     // Close any previous open cast session for this target before starting new playback.
     if move pop_live_cast_session(r.media_sessions, target.target_id) is .Some(old) {

@@ -966,18 +966,28 @@ priv fn matches_protocol_filter(rec_proto: str, filter: str) -> bool {
     lark_db.normalize_cast_protocol(filter) == .Some(rec_proto.clone())
 }
 
+@derive(Copy, Eq)
+priv enum CastTargetPool {
+    NonYouTube
+    YouTubePreferred
+}
+
 priv fn select_saved_target(
     targets: [lark_db.CastTargetRecord],
     target_query: str,
     station_id: str,
     protocol_filter: str,
+    pool: CastTargetPool = .NonYouTube,
 ) -> Option<ResolvedCastTarget> {
     let q = std.text.ascii_lower_str(target_query.trim())
     let enabled: Vec<lark_db.CastTargetRecord> = []
     for t in targets {
-        if t.enabled && matches_protocol_filter(t.protocol, protocol_filter) {
-            enabled.push(t.clone())
+        if !t.enabled { continue }
+        if !matches_protocol_filter(t.protocol, protocol_filter) { continue }
+        if protocol_filter.trim().is_empty() && pool == .NonYouTube && t.protocol == "youtube" {
+            continue
         }
+        enabled.push(t.clone())
     }
 
     if !q.is_empty() {
@@ -1007,6 +1017,26 @@ priv fn select_saved_target(
         return .None
     }
 
+    // For YouTube without explicit protocol filter, prefer paired YouTube Lounge or Google Cast targets first.
+    if pool == .YouTubePreferred && protocol_filter.trim().is_empty() {
+        if !station_id.is_empty() {
+            for pref in ["youtube", "cast"] {
+                for t in enabled {
+                    if t.station_id == station_id && t.protocol == pref {
+                        return .Some(cast_target_record_to_resolved(t))
+                    }
+                }
+            }
+        }
+        for pref in ["youtube", "cast"] {
+            for t in enabled {
+                if t.protocol == pref {
+                    return .Some(cast_target_record_to_resolved(t))
+                }
+            }
+        }
+    }
+
     // No explicit target query: prefer the room's bound TV first, then top-priority enabled TV.
     if !station_id.is_empty() {
         for t in enabled {
@@ -1026,10 +1056,11 @@ priv fn resolve_cast_target(
     target_query: str,
     station_id: str,
     protocol_filter: str,
+    pool: CastTargetPool = .NonYouTube,
 ) -> ResolvedCastTarget
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client }
     fails { CoreError } {
-    if select_saved_target(cfg.cast_targets.view_of(), target_query, station_id, protocol_filter) is .Some(found) {
+    if select_saved_target(cfg.cast_targets.view_of(), target_query, station_id, protocol_filter, pool) is .Some(found) {
         return found
     }
     // Live LAN fallback when no saved TV matches (or none are saved yet).
@@ -1243,9 +1274,17 @@ priv fn resolve_media_for_request(
         return resolve_media_by_imdb(req, sources.view_of(), profile, queue_if_uncached)?
     }
 
-    let q = req.query.trim()
-    if q.is_empty() {
+    let q_raw = req.query.trim()
+    if q_raw.is_empty() {
         fail CoreError.BadRequest { msg: "Specify a title, query, or media URL to play" }
+    }
+    let q_lo = std.text.ascii_lower_str(q_raw)
+    let q = if req.season > 0u32 && req.episode > 0u32 && !q_lo.contains("s${req.season}e") && !q_lo.contains("s0${req.season}e") {
+        let s_pad = if req.season < 10u32 { "0${req.season}" } else { "${req.season}" }
+        let e_pad = if req.episode < 10u32 { "0${req.episode}" } else { "${req.episode}" }
+        "${q_raw} S${s_pad}E${e_pad}"
+    } else {
+        q_raw.clone()
     }
     let pb = match (try bloodstream.search_and_resolve(
         q,

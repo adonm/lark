@@ -402,7 +402,7 @@ priv fn handle_remote_api_get(
     router: lark_core.Router,
     req: HttpRequest,
     name: str,
-) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } fails { HttpError } {
+) -> HttpResponse needs { http.Client, std.sys.Fs, std.sys.Clock } fails { HttpError } {
     let (_, scope) = authorize_remote_read(router, req)?
     if req.method != "GET" {
         fail http_error(404u16, "Not found")
@@ -504,6 +504,18 @@ priv fn handle_remote_api_get(
 
     if name == "listen/history" {
         return handle_remote_listen_history_get(router)
+    }
+
+    if name == "listen/episodes" {
+        return handle_remote_listen_episodes_get(router, req)?
+    }
+
+    if name == "listen/stream" {
+        return handle_remote_listen_stream_get(req)?
+    }
+
+    if name == "listen/cover" {
+        return handle_remote_listen_cover_get(req)?
     }
 
     fail http_error(404u16, "Not found")

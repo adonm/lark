@@ -1196,6 +1196,7 @@ pub fn Router.on_terminal_disconnected(
             r.metrics.terminals_online.set(st.terminals.len().to_i64())
         }
     }
+    let _ = r.vocat_stop_for_terminal(terminal_id)
     let _ = r.notifier.notify()
 }
 
