@@ -34,3 +34,25 @@ test "lark_media: hot-path MP3 frame and M4A box header parsing perform zero hea
     assert fourcc == 0x66747970u32
     assert bend == 24u64
 }
+
+test "lark_media: AudioTrack decodes and seeks lossless FLAC via first-party pkg/flac" {
+    let fmt = flac.Format { sample_rate: 16_000u32, channels: 1u8, bits_per_sample: 16u8 }
+    let pcm = std.bytes.Bytes.with_capacity(640u64)
+    for i in 0u64..320u64 {
+        let s: i16 = if (i & 1u64) == 0u64 { 4096i16 } else { -4096i16 }
+        pcm.push_u16_le(s.to_u16())
+    }
+    let encoded = flac.encode(fmt, pcm.view_of())?
+    let track = match AudioTrack.open_bytes(move encoded) {
+        .Ok(t) => t,
+        .Err(_) => { assert false; return },
+    }
+    assert track.rate == 16_000u32 && track.channels == 1u32 && track.frames == 320u64
+    let buf: Vec<f32> = Vec.filled(64u64, 0.0f32)
+    let got = track.next(mut buf)
+    assert got == 64u64
+    assert buf[0] > 0.1f32 && buf[1] < -0.1f32
+    track.seek(160u64)
+    let got2 = track.next(mut buf)
+    assert got2 == 64u64
+}

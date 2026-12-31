@@ -79,6 +79,9 @@ pub struct ListenState {
     pub sleep_remaining_secs: i64 = 0i64
     pub current_time_secs: f64 = 0.0
     pub duration_secs: f64 = 0.0
+    pub last_checkpoint_secs: f64 = -100.0
+    pub orig_audio_url: str = ""
+    pub used_proxy: bool = false
     pub finished: bool = false
     pub pending_query: str = ""
     pub search_req: u32 = 0u32
@@ -191,8 +194,48 @@ priv fn listen_track_title(pb: lark_api.ListenPlayback) -> str {
     "${base}${sub}${suffix}"
 }
 
-priv fn listen_load_port_payload(cmd: ListenLoadCmd) -> str {
-    "listen-load\n${cmd.url}\n${cmd.seek_secs}\n${cmd.media_key}\n${cmd.file_index}\n${cmd.duration_secs}\n${cmd.title}\n${cmd.author}\n${cmd.artwork}"
+priv fn emit_listen_load_ports(mut s: State, cmd: ListenLoadCmd, mut cmds: web.Cmds<Msg>) {
+    s.listen.orig_audio_url = cmd.url.clone()
+    s.listen.used_proxy = false
+    s.listen.last_checkpoint_secs = cmd.seek_secs
+    cmds.port("remote-hook", "listen-load\n${cmd.url}\n${cmd.seek_secs}\n${s.listen.rate}")
+    let title = if cmd.title.trim().is_empty() { "Lark Listening" } else { cmd.title.trim() }
+    let artist = if cmd.author.trim().is_empty() { "Lark Household" } else { cmd.author.trim() }
+    cmds.port("remote-hook", "listen-meta\n${title}\n${artist}\n${cmd.artwork.trim()}")
+}
+
+priv fn listen_sleep_tick(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
+    if s.listen.sleep_mins == 0u32 || s.listen.sleep_mins >= 999u32 {
+        return false
+    }
+    if s.listen.sleep_remaining_secs <= 1i64 {
+        s.listen.sleep_mins = 0u32
+        s.listen.sleep_remaining_secs = 0i64
+        s.listen.playing = false
+        cmds.port("remote-hook", "listen-pause")
+        cmds.port("remote-hook", "listen-vol\n1")
+        return true
+    }
+    s.listen.sleep_remaining_secs -= 1i64
+    let rem = s.listen.sleep_remaining_secs
+    if rem <= 3i64 {
+        let vol = if rem == 3i64 { "0.75" } else if rem == 2i64 { "0.45" } else { "0.15" }
+        cmds.port("remote-hook", "listen-vol\n${vol}")
+    }
+    cmds.timeout(REQ_SLEEP_TICK, 1000u32)
+    true
+}
+
+priv fn listen_error_message(code_raw: str) -> str {
+    let c = code_raw.trim()
+    if c == "1" { return "Playback aborted." }
+    if c == "2" { return "Network error loading audio. Try transferring to a TV or VoCat speaker." }
+    if c == "3" { return "Browser couldn't decode this audio format. Try transferring to a TV or VoCat speaker." }
+    if c == "4" { return "Unsupported audio source. Try transferring to a TV or VoCat speaker." }
+    if !c.is_empty() {
+        return "Browser audio error (${c}). Try transferring to a TV or VoCat speaker."
+    }
+    "Couldn't play this audio in the browser. Try transferring to a TV or VoCat speaker."
 }
 
 priv fn listen_device_status(device: str) -> str {
@@ -268,7 +311,7 @@ priv fn refresh_listen_workspace(mut s: State, mut cmds: web.Cmds<Msg>) {
 
 priv fn open_listen_overlay(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
     s.listen.open = true
-    cmds.port("remote-hook", "listen-dialog-open")
+    cmds.port("remote-hook", "listen-dialog\n1")
     cmds.focus_sel("#listen-close-btn")
     refresh_listen_history(mut s, mut cmds)
     if s.listen.queue is .Some(q) && !q.media_key.is_empty() {
@@ -283,7 +326,7 @@ priv fn close_listen_overlay(mut s: State, mut cmds: web.Cmds<Msg>) -> bool {
         send_listen_progress(mut s, mut cmds, .InProgress)
     }
     s.listen.open = false
-    cmds.port("remote-hook", "listen-dialog-close")
+    cmds.port("remote-hook", "listen-dialog\n0")
     true
 }
 
@@ -397,7 +440,7 @@ priv fn load_listen_browser_playback(mut s: State, move pb: lark_api.ListenPlayb
         label.clone()
     }
     let mk = pb.media_key.clone()
-    cmds.port("remote-hook", listen_load_port_payload(ListenLoadCmd {
+    emit_listen_load_ports(mut s, ListenLoadCmd {
         url: f.url.clone(),
         seek_secs: seek,
         media_key: mk.clone(),
@@ -406,10 +449,7 @@ priv fn load_listen_browser_playback(mut s: State, move pb: lark_api.ListenPlayb
         title: pb.title.clone(),
         author: pb.author.clone(),
         artwork: pb.artwork_url.clone(),
-    }))
-    if s.listen.rate != 1.0 {
-        cmds.port("remote-hook", "listen-rate\n${s.listen.rate}")
-    }
+    }, mut cmds)
     s.listen.queue = .Some(move pb)
     refresh_listen_bookmarks(mut s, mut cmds, mk)
 }
@@ -432,7 +472,7 @@ priv fn listen_jump_track(mut s: State, target_idx: u64, seek_secs: f64, mut cmd
     s.listen.current_time_secs = updated.position_secs
     s.listen.duration_secs = dur
     s.listen.playing = true
-    cmds.port("remote-hook", listen_load_port_payload(ListenLoadCmd {
+    emit_listen_load_ports(mut s, ListenLoadCmd {
         url: f.url.clone(),
         seek_secs: updated.position_secs,
         media_key: updated.media_key.clone(),
@@ -441,7 +481,7 @@ priv fn listen_jump_track(mut s: State, target_idx: u64, seek_secs: f64, mut cmd
         title: updated.title.clone(),
         author: updated.author.clone(),
         artwork: updated.artwork_url.clone(),
-    }))
+    }, mut cmds)
     s.listen.queue = .Some(move updated)
     send_listen_progress(mut s, mut cmds, .InProgress)
     true
@@ -498,20 +538,27 @@ priv fn listen_apply_time(mut s: State, data: str) -> bool {
 
 priv fn handle_listen_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg>) -> bool {
     if pe.event == "listen-time" {
-        return listen_apply_time(mut s, pe.data)
+        let changed = listen_apply_time(mut s, pe.data)
+        if s.listen.playing && !s.listen.finished && std.f64.abs(s.listen.current_time_secs - s.listen.last_checkpoint_secs) >= 8.0 {
+            s.listen.last_checkpoint_secs = s.listen.current_time_secs
+            send_listen_progress(mut s, mut cmds, .InProgress)
+        }
+        return changed
     }
     if pe.event == "listen-state" {
+        let was_playing = s.listen.playing
         s.listen.playing = pe.data.trim() == "playing"
-        return true
-    }
-    if pe.event == "listen-sleep-tick" {
-        let rem_opt: Option<i64> = try std.num.parse_i64(pe.data.trim())
-        let rem = rem_opt ?? 0i64
-        s.listen.sleep_remaining_secs = rem
-        if rem <= 0i64 && s.listen.sleep_mins != 999u32 {
-            s.listen.sleep_mins = 0u32
+        if was_playing && !s.listen.playing && !s.listen.finished {
+            s.listen.last_checkpoint_secs = s.listen.current_time_secs
+            send_listen_progress(mut s, mut cmds, .InProgress)
         }
         return true
+    }
+    if pe.event == "listen-prev" {
+        return listen_step_queue(mut s, -1i64, mut cmds)
+    }
+    if pe.event == "listen-next" {
+        return listen_step_queue(mut s, 1i64, mut cmds)
     }
     if pe.event == "listen-sheet-closed" {
         if s.listen.open {
@@ -561,13 +608,16 @@ priv fn handle_listen_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<M
         return true
     }
     if pe.event == "listen-error" {
-        s.listen.playing = false
-        let detail = pe.data.trim()
-        s.listen.status = if !detail.is_empty() {
-            "Browser audio error (${detail}). Try transferring to a TV or VoCat speaker."
-        } else {
-            "Couldn't play this audio in the browser. Try transferring to a TV or VoCat speaker."
+        // Automatic CORS/mixed-content fallback via /remote/api/listen/stream owned by WASM!
+        if !s.listen.used_proxy && listen_is_http_url(s.listen.orig_audio_url) {
+            s.listen.used_proxy = true
+            let proxied = "/remote/api/listen/stream?url=${listen_url_encode(s.listen.orig_audio_url)}"
+            cmds.port("remote-hook", "listen-load\n${proxied}\n${s.listen.current_time_secs}\n${s.listen.rate}")
+            s.listen.status = "Retrying audio through Lark proxy…"
+            return true
         }
+        s.listen.playing = false
+        s.listen.status = listen_error_message(pe.data)
         return true
     }
     false

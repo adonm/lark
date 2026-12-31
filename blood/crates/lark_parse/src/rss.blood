@@ -78,6 +78,10 @@ priv fn month_index(name: str) -> i64 {
 priv fn parse_rss_date_epoch(raw: str) -> i64 {
     let s = raw.trim()
     if s.is_empty() { return 0i64 }
+    // Prefer first-party std.time.parse_rfc3339 for RFC 3339 / Atom timestamps with timezone offsets.
+    if (try std.time.parse_rfc3339(s)) is .Ok(ts) {
+        return ts.ns / 1_000_000_000i64
+    }
     if s.len() >= 10u64 && s.byte(4u64) == '-' && s.byte(7u64) == '-' {
         let year = (try std.num.parse_i64(s[0u64..4u64])).ok() ?? 0i64
         let mon = (try std.num.parse_i64(s[5u64..7u64])).ok() ?? 0i64

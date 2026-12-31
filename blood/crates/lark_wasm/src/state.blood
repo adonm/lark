@@ -642,6 +642,9 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
                 }
                 return false
             }
+            if req == REQ_SLEEP_TICK {
+                return listen_sleep_tick(mut s, mut cmds)
+            }
             false
         }
         .Clock(req, clk) => {

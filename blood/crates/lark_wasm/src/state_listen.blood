@@ -180,7 +180,10 @@ priv fn on_listen(
             let next_m = next_listen_sleep(s.listen.sleep_mins)
             s.listen.sleep_mins = next_m
             s.listen.sleep_remaining_secs = if next_m > 0u32 && next_m < 999u32 { next_m.to_i64() * 60i64 } else { 0i64 }
-            cmds.port("remote-hook", "listen-sleep\n${next_m}")
+            cmds.port("remote-hook", "listen-vol\n1")
+            if next_m > 0u32 && next_m < 999u32 {
+                cmds.timeout(REQ_SLEEP_TICK, 1000u32)
+            }
             true
         }
         .ListenChapterJump(idx) => {

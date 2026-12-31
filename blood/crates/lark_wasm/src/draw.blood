@@ -105,6 +105,16 @@ priv fn draw_hook(s: State, mut v: web.View<Msg>) {
         v.attr("data-sse-url", s.assets.sse)
         v.attr("data-worklet-url", s.assets.worklet)
         v.attr("data-listen-token", s.token)
+        if !s.listen.finished && s.listen.queue is .Some(q) && !q.media_key.is_empty() {
+            let ka = std.json.encode(ListenProgressPayload {
+                media_key: q.media_key.clone(),
+                file_index: q.index.to_i64(),
+                position_secs: s.listen.current_time_secs,
+                duration_secs: if s.listen.duration_secs > 0.0 { s.listen.duration_secs } else { q.duration_secs },
+                finished: false,
+            })
+            v.attr("data-listen-keepalive", ka)
+        }
     }
 }
 

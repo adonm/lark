@@ -7,6 +7,7 @@ Package {
         Dep { name: "korotkoff", source: .Git { url: "https://github.com/sithtoast/korotkoff.git", tag: "v0.4.0" }, caps: [] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls12", source: .Git { url: "https://github.com/context-dot-dev/blood-browser.git", rev: "ffd5efa8f0cfba6b58e37a28cc61d596fa66c7dd", path: "pkg/tls12" }, caps: [.Fs] }
+        Dep { name: "flac", source: .Blood }
     ]
     test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
 }

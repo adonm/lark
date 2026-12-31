@@ -180,16 +180,78 @@ pub fn media_source_range(
     media_http_range(source, start, end)
 }
 
-/// Pure-Blood in-memory decoded audio track (MP3, FLAC, WAV, Ogg Vorbis, Opus via `korotkoff`).
+priv enum AudioTrackBackend {
+    Empty
+    Flac {
+        samples: Vec<f32>,
+        cursor: u64,
+    }
+    Korotkoff {
+        song: korotkoff.Song,
+    }
+}
+
+priv fn is_flac_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 4u64 && bytes[0] == 'f' && bytes[1] == 'L' && bytes[2] == 'a' && bytes[3] == 'C'
+}
+
+priv fn decode_flac_samples_f32(data: [u8]) -> Result<(Vec<f32>, u32, u32, u64), MediaCodecError> {
+    let decoded = match (try flac.decode(data, 64u64 * 1024u64 * 1024u64)) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(.BadRequest { msg: "cannot decode FLAC (${std.text.show(e)})" }),
+    }
+    let rate = decoded.format.sample_rate
+    let channels = decoded.format.channels.to_u32()
+    let bps = decoded.format.bits_per_sample
+    if rate == 0u32 || channels == 0u32 || (bps != 16u8 && bps != 24u8 && bps != 8u8) {
+        return .Err(.BadRequest { msg: "unsupported FLAC format" })
+    }
+    let pcm = decoded.pcm_le.view_of()
+    let samples: Vec<f32> = []
+    if bps == 16u8 {
+        let count = pcm.len() / 2u64
+        for i in 0u64..count {
+            samples.push(std.bytes.load_i16_le(pcm, i * 2u64).to_f32() / 32768.0f32)
+        }
+    } else if bps == 8u8 {
+        for b in pcm {
+            samples.push(b.to_i8().to_f32() / 128.0f32)
+        }
+    } else {
+        let count = pcm.len() / 3u64
+        for i in 0u64..count {
+            let b0 = pcm[i * 3u64].to_u32()
+            let b1 = pcm[i * 3u64 + 1u64].to_u32()
+            let b2 = pcm[i * 3u64 + 2u64].to_u32()
+            let raw = b0 | (b1 << 8u32) | (b2 << 16u32)
+            let signed = if (raw & 0x800000u32) != 0u32 { (raw | 0xFF000000u32).to_i32() } else { raw.to_i32() }
+            samples.push(signed.to_f32() / 8388608.0f32)
+        }
+    }
+    let frames = samples.len() / channels.to_u64()
+    .Ok((samples, rate, channels, frames))
+}
+
+/// Pure-Blood in-memory decoded audio track (first-party `pkg/flac` for FLAC, `korotkoff` for MP3/WAV/Vorbis/Opus).
 pub struct AudioTrack {
-    priv song: korotkoff.Song,
+    priv backend: AudioTrackBackend,
     pub rate: u32,
     pub channels: u32,
     pub frames: u64,
 }
 
-/// Opens an in-memory audio container via `korotkoff`.
+/// Opens an in-memory audio container via first-party `pkg/flac` (FLAC) or `korotkoff` (MP3/WAV/Vorbis/Opus).
 pub fn AudioTrack.open_bytes(move bytes: Vec<u8>) -> Result<AudioTrack, MediaCodecError> {
+    if is_flac_magic(bytes.view_of()) {
+        if decode_flac_samples_f32(bytes.view_of()) is .Ok((samples, rate, channels, frames)) {
+            return .Ok(AudioTrack {
+                backend: .Flac { samples, cursor: 0u64 },
+                rate,
+                channels,
+                frames,
+            })
+        }
+    }
     let song = match (try korotkoff.open(move bytes)) {
         .Ok(s) => s,
         .Err(e) => return .Err(.BadRequest { msg: "cannot decode audio (${e.why}); MP3, FLAC, WAV, Ogg Vorbis and Opus are supported" }),
@@ -200,15 +262,50 @@ pub fn AudioTrack.open_bytes(move bytes: Vec<u8>) -> Result<AudioTrack, MediaCod
     if rate == 0u32 || channels == 0u32 {
         return .Err(.BadRequest { msg: "Audio file has no usable format" })
     }
-    .Ok(AudioTrack { song, rate, channels, frames })
+    .Ok(AudioTrack { backend: .Korotkoff { song }, rate, channels, frames })
 }
 
 /// Decodes the next batch of interleaved `f32` samples into `out`.
 pub fn AudioTrack.next(mut t: AudioTrack, mut out: Vec<f32>) -> u64 {
-    t.song.next(mut out)
+    let cur = std.mem.replace(mut t.backend, .Empty)
+    match move cur {
+        .Empty => 0u64,
+        .Flac { samples, cursor } => {
+            let cap = out.len()
+            let n = if cursor >= samples.len() || cap == 0u64 {
+                0u64
+            } else {
+                let avail = samples.len() - cursor
+                let take = if avail < cap { avail } else { cap }
+                for i in 0u64..take {
+                    out[i] = samples[cursor + i]
+                }
+                take
+            }
+            t.backend = .Flac { samples: move samples, cursor: cursor + n }
+            n / t.channels.to_u64()
+        }
+        .Korotkoff { song } => {
+            let n = song.next(mut out)
+            t.backend = .Korotkoff { song: move song }
+            n
+        }
+    }
 }
 
 /// Seeks to `frame` (in samples per channel).
 pub fn AudioTrack.seek(mut t: AudioTrack, frame: u64) {
-    t.song.seek(frame)
+    let cur = std.mem.replace(mut t.backend, .Empty)
+    match move cur {
+        .Empty => (),
+        .Flac { samples, cursor: _ } => {
+            let pos = frame * t.channels.to_u64()
+            let clamped = if pos > samples.len() { samples.len() } else { pos }
+            t.backend = .Flac { samples: move samples, cursor: clamped }
+        }
+        .Korotkoff { song } => {
+            song.seek(frame)
+            t.backend = .Korotkoff { song: move song }
+        }
+    }
 }

@@ -219,6 +219,15 @@ Lock {
       hash: "blake3:9e6964ee361a8eff2bb18ead9a0d60cd422c13b28cf06eb56b3b9bbe7445f532"
     }
     LockedDep {
+      name: "flac"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:4c9b314e8453f770387106faad054e51d73149df0b3366d39b00ba5af657de97"
+      path: "pkg/flac"
+    }
+    LockedDep {
       name: "fuzzy"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

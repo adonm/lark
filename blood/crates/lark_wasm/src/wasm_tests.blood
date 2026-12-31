@@ -928,8 +928,7 @@ test "lark_wasm: Listen browser playback port commands, multi-file queue advance
     assert st.listen.now_title == "Foundation — Part 1 (1/2)"
     assert st.listen.status.contains("LibriVox") && st.listen.status.contains("01:35")
     let port1 = find_host_cmd_text(c_pb, web.CMD_PORT) ?? ""
-    assert port1.contains("remote-hook\nlisten-load\n/remote/media/f1.mp3\n")
-    assert port1.contains("\nbook:42\n0\n")
+    assert port1.contains("remote-hook\nlisten-load\n/remote/media/f1.mp3\n95")
 
     // 3. listen-time updates display; listen-checkpoint posts progress; autoplay-blocked & error update status.
     let c_time = web.Cmds.new<Msg>()
@@ -946,7 +945,7 @@ test "lark_wasm: Listen browser playback port commands, multi-file queue advance
     assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "listen-autoplay-blocked", data: "" }), mut c_ab)
     assert st.listen.status.contains("tap Play")
     let c_err = web.Cmds.new<Msg>()
-    assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "listen-error", data: "" }), mut c_err)
+    assert notify(mut st, .Port(web.PortEvent { id: "remote-hook", event: "listen-error", data: "4" }), mut c_err)
     assert st.listen.status.contains("transferring to a TV or VoCat")
 
     // 4. First file ended auto-advances queue to file 2/2, emits new listen-load port + progress POST.
@@ -955,7 +954,6 @@ test "lark_wasm: Listen browser playback port commands, multi-file queue advance
     assert st.listen.now_title == "Foundation — Part 2 (2/2)"
     let port2 = find_host_cmd_text(c_end1, web.CMD_PORT) ?? ""
     assert port2.contains("remote-hook\nlisten-load\n/remote/media/f2.mp3\n0")
-    assert port2.contains("\nbook:42\n1\n")
     let adv_fetch = find_host_cmd_text(c_end1, web.CMD_FETCH_EX) ?? ""
     assert adv_fetch.contains("/remote/api/listen/progress") && adv_fetch.contains("\"file_index\":1")
 
@@ -1058,8 +1056,17 @@ test "lark_wasm: Phase M2 unified output picker, speed/sleep cycle, local librar
     assert (find_host_cmd_text(cmds, web.CMD_PORT) ?? "").contains("listen-rate\n1.25")
     cmds.clear()
     assert on(mut st, .ListenSleepCycle, web.Event.empty(), mut cmds)
-    assert st.listen.sleep_mins == 15u32
-    assert (find_host_cmd_text(cmds, web.CMD_PORT) ?? "").contains("listen-sleep\n15")
+    assert st.listen.sleep_mins == 15u32 && st.listen.sleep_remaining_secs == 900i64
+    assert (find_host_cmd_text(cmds, web.CMD_PORT) ?? "").contains("listen-vol\n1")
+    st.listen.sleep_remaining_secs = 2i64
+    cmds.clear()
+    assert notify(mut st, .Timeout(REQ_SLEEP_TICK), mut cmds)
+    assert st.listen.sleep_remaining_secs == 1i64
+    assert (find_host_cmd_text(cmds, web.CMD_PORT) ?? "").contains("listen-vol\n0.15")
+    cmds.clear()
+    assert notify(mut st, .Timeout(REQ_SLEEP_TICK), mut cmds)
+    assert st.listen.sleep_mins == 0u32 && !st.listen.playing
+    assert (find_host_cmd_text(cmds, web.CMD_PORT) ?? "").contains("listen-pause")
 
     // 3. Switching to Listen tab triggers workspace fetches (library + history + subscriptions)
     cmds.clear()
