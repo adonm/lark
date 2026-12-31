@@ -341,3 +341,135 @@ pub fn lark_fw_display_state_finish_blit(mut st: [i32], plan: [i32], mut out_rev
     }
     true
 }
+
+pub const DISPLAY_LEVEL_BRIGHT: i32 = 85i32
+pub const DISPLAY_UI_STEP_NONE: i64 = 0i64
+pub const DISPLAY_UI_STEP_FULL: i64 = 1i64
+pub const DISPLAY_UI_STEP_ANIM: i64 = 2i64
+
+/// Computes the next backlight level, sleeping flag, and desired Wi-Fi low-latency mode.
+/// Writes `out[0..3]` = `[next_level, is_sleeping (0/1), want_wifi_low_latency (0/1)]`.
+@budget(max_heap_allocs: 0)
+@export("lark_fw_display_backlight_policy")
+pub fn lark_fw_display_backlight_policy(
+    has_battery: bool,
+    on_battery: bool,
+    linked: bool,
+    busy: bool,
+    cur_level: i32,
+    now_ms: u32,
+    last_activity_ms: u32,
+    idle_dim_ms: u32,
+    mut out: [i32],
+) {
+    if out.len() < 3u64 { return }
+    let next_level = if !lark_fw_display_level_is_sleeping(cur_level)
+        && lark_fw_display_idle_dimmed(on_battery, linked, busy, now_ms, last_activity_ms, idle_dim_ms)
+    {
+        DISPLAY_LEVEL_DIM
+    } else {
+        cur_level
+    }
+    let sleeping = has_battery && lark_fw_display_level_is_sleeping(next_level)
+    out[0u64] = next_level
+    out[1u64] = if sleeping { 1i32 } else { 0i32 }
+    out[2u64] = if sleeping { 0i32 } else { 1i32 }
+}
+
+/// Computes the brightness transition on USB power source changes: plugging in wakes an
+/// auto-dimmed screen (`DIM`) to `BRIGHT` without overriding an explicit screen-off (`0`).
+@budget(max_heap_allocs: 0)
+@export("lark_fw_display_power_source_level")
+pub fn lark_fw_display_power_source_level(cur_level: i32, plugged_in: bool) -> i32 {
+    if plugged_in && cur_level == DISPLAY_LEVEL_DIM {
+        DISPLAY_LEVEL_BRIGHT
+    } else {
+        cur_level
+    }
+}
+
+/// Validates that a caption byte slice `[off, off + len)` lies inside `json_len` without overflow.
+@budget(max_heap_allocs: 0)
+@export("lark_fw_display_caption_slice_valid")
+pub fn lark_fw_display_caption_slice_valid(off: u64, len: u64, json_len: u64) -> bool {
+    len > 0u64 && off <= json_len && len <= json_len - off
+}
+
+/// Plans one frame step for the native Blood UI engine:
+/// `ui_st[0..8]` = `[active, dirty, anim_kind, vu_mode, rx_us, next_full_us, pressed_idx, pressed_until_us]`.
+/// Writes `out[0..4]` = `[mode (0=none, 1=full, 2=anim), elapsed_ms, want_vu (0/1), pressed_idx]`.
+@budget(max_heap_allocs: 0)
+@export("lark_fw_display_ui_plan_step")
+pub fn lark_fw_display_ui_plan_step(
+    mut ui_st: [i64],
+    now_us: i64,
+    linked: bool,
+    mut out: [i64],
+) {
+    if ui_st.len() < 8u64 || out.len() < 4u64 { return }
+    out[0u64] = DISPLAY_UI_STEP_NONE
+    out[1u64] = 0i64
+    out[2u64] = 0i64
+    out[3u64] = ui_st[6u64]
+    if ui_st[0u64] == 0i64 { return }
+    if ui_st[6u64] >= 0i64 && now_us >= ui_st[7u64] {
+        ui_st[6u64] = -1i64
+        ui_st[1u64] = 1i64
+    }
+    let clock_due = ui_st[5u64] > 0i64 && now_us >= ui_st[5u64]
+    let want_full = ui_st[1u64] != 0i64 || clock_due
+    let want_anim = !want_full && linked && ui_st[2u64] != 0i64
+    if !want_full && !want_anim { return }
+    let dt_us = now_us - ui_st[4u64]
+    let elapsed_ms = if dt_us > 0i64 { dt_us / 1000i64 } else { 0i64 }
+    out[0u64] = if want_full { DISPLAY_UI_STEP_FULL } else { DISPLAY_UI_STEP_ANIM }
+    out[1u64] = elapsed_ms
+    out[2u64] = if linked && ui_st[3u64] != 0i64 { 1i64 } else { 0i64 }
+    out[3u64] = ui_st[6u64]
+}
+
+/// Applies render metadata `meta[0..12]` returned by `lark_fw_ui_render` into `ui_st[0..8]`,
+/// `cap_st[0..5]` (`[caption_off, caption_len, ticker_speed_px_s, ticker_hold_ms, ticker_elapsed_ms]`),
+/// and `disp_st[0..8]` (dirty bounds union). Returns `true` when `meta[6]` should be published as `shown_rev`.
+@budget(max_heap_allocs: 0)
+@export("lark_fw_display_ui_apply_render_meta")
+pub fn lark_fw_display_ui_apply_render_meta(
+    mut ui_st: [i64],
+    mut cap_st: [u64],
+    meta: [u16],
+    json: [u8],
+    now_us: i64,
+    linked: bool,
+    mut disp_st: [i32],
+) -> bool {
+    if ui_st.len() < 8u64 || cap_st.len() < 5u64 || meta.len() < 12u64 || disp_st.len() < 8u64 {
+        return false
+    }
+    ui_st[1u64] = 0i64
+    ui_st[2u64] = meta[4u64].to_i64()
+    ui_st[3u64] = meta[5u64].to_i64()
+    ui_st[5u64] = if meta[7u64] != 0u16 { now_us + meta[7u64].to_i64() * 1000i64 } else { 0i64 }
+    cap_st[0u64] = meta[8u64].to_u64()
+    cap_st[1u64] = meta[9u64].to_u64()
+    cap_st[2u64] = meta[10u64].to_u64()
+    cap_st[3u64] = meta[11u64].to_u64()
+    let base_t: u64 = if json.len() >= 19u64 {
+        json[11u64].to_u64()
+            | (json[12u64].to_u64() << 8u64)
+            | (json[13u64].to_u64() << 16u64)
+            | (json[14u64].to_u64() << 24u64)
+            | (json[15u64].to_u64() << 32u64)
+            | (json[16u64].to_u64() << 40u64)
+            | (json[17u64].to_u64() << 48u64)
+            | (json[18u64].to_u64() << 56u64)
+    } else {
+        0u64
+    }
+    cap_st[4u64] = base_t
+    if meta[0u64] < meta[2u64] && meta[1u64] < meta[3u64] {
+        let w = meta[2u64] - meta[0u64]
+        let h = meta[3u64] - meta[1u64]
+        lark_fw_frame_union(mut disp_st, meta[0u64], meta[1u64], w, h)
+    }
+    linked
+}

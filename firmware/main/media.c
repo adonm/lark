@@ -222,13 +222,15 @@ bool media_tts_pcm(const void *data, size_t bytes)
     // Use real wall time and at least 1 RTOS tick: at CONFIG_FREERTOS_HZ=100,
     // pdMS_TO_TICKS(5) is 0 and would spin-drop without waiting for playback.
     int64_t deadline_us = esp_timer_get_time() + (int64_t)TTS_SEND_WAIT_MS * 1000LL;
-    while (xStreamBufferSpacesAvailable(tts) < bytes) {
-        if (!atomic_load_explicit(&stream.open, memory_order_acquire) ||
-            atomic_load_explicit(&stream.ended, memory_order_acquire)) {
-            return false;
-        }
-        if (esp_timer_get_time() >= deadline_us) {
-            // Drop this whole packet rather than aborting an audible reply.
+    for (;;) {
+        uint8_t act = lark_fw_media_tts_chunk_policy(
+            atomic_load_explicit(&stream.open, memory_order_acquire),
+            atomic_load_explicit(&stream.ended, memory_order_acquire),
+            xStreamBufferSpacesAvailable(tts), bytes,
+            esp_timer_get_time(), deadline_us);
+        if (act == 0) return false;
+        if (act == 1) break;
+        if (act == 3) {
             atomic_fetch_add_explicit(&telemetry_io.audio_drops, 1, memory_order_relaxed);
             return true;
         }
@@ -249,16 +251,17 @@ void media_chime(audio_tone_t tone)
 {
     if (!jobs) return;
     xSemaphoreTake(lock, portMAX_DELAY);
-    if (!recording) {
-        if (atomic_load_explicit(&stream.open, memory_order_acquire) && tone == AUDIO_HAPPY_TONE) {
-            audio_request_chime();
-        } else {
-            submit(&(job_t){
-                .kind = CHIME,
-                .tone = tone,
-                .chime_epoch = atomic_load_explicit(&chime_epoch, memory_order_acquire),
-            });
-        }
+    uint8_t route = lark_fw_media_chime_route(
+        recording, atomic_load_explicit(&stream.open, memory_order_acquire),
+        (uint8_t)tone, (uint8_t)AUDIO_HAPPY_TONE);
+    if (route == 1) {
+        audio_request_chime();
+    } else if (route == 2) {
+        submit(&(job_t){
+            .kind = CHIME,
+            .tone = tone,
+            .chime_epoch = atomic_load_explicit(&chime_epoch, memory_order_acquire),
+        });
     }
     xSemaphoreGive(lock);
 }
@@ -349,9 +352,10 @@ bool lark_esp_hal_media_play_begin(uint32_t *serial_out, size_t len)
 
 bool lark_esp_hal_media_play_prefill_wait(uint32_t serial, uint32_t rem_ms)
 {
-    if (!owns_stream(serial) ||
-        atomic_load_explicit(&stream.ended, memory_order_acquire) ||
-        xStreamBufferBytesAvailable(tts) >= TTS_PREFILL_BYTES) {
+    if (!lark_fw_media_prefill_should_wait(
+            owns_stream(serial),
+            atomic_load_explicit(&stream.ended, memory_order_acquire),
+            xStreamBufferBytesAvailable(tts), TTS_PREFILL_BYTES)) {
         return false;
     }
     TickType_t wait_ticks = pdMS_TO_TICKS(rem_ms);
@@ -387,13 +391,8 @@ int32_t lark_esp_hal_media_play_step_chunk(uint32_t serial, bool first_chunk, ui
         uint64_t dt = (uint64_t)now - atomic_load_explicit(&tts_first_byte_us, memory_order_relaxed);
         atomic_store_explicit(&telemetry_io.tts_first_us, (unsigned)dt, memory_order_relaxed);
     }
-    uint64_t sum_sq = 0;
-    for (size_t i = 0; i < n; ++i) {
-        int64_t s = chunk[i];
-        sum_sq += (uint64_t)(s * s);
-    }
     stats[0] = (uint64_t)n;
-    stats[1] = sum_sq;
+    stats[1] = lark_fw_media_chunk_energy(chunk, n);
     return 1;
 }
 
@@ -487,12 +486,11 @@ bool media_debug_mic_read_10ms(int16_t *dst)
     if (!debug_mic_mu || !debug_mic_buf || !dst) return false;
     const size_t frame_bytes = AUDIO_10MS * sizeof(int16_t);
     xSemaphoreTake(debug_mic_mu, portMAX_DELAY);
-    if (debug_mic.pos >= debug_mic.len) {
+    size_t copy = (size_t)lark_fw_media_debug_mic_copy_len(debug_mic.pos, debug_mic.len, frame_bytes);
+    if (!copy) {
         xSemaphoreGive(debug_mic_mu);
         return false;
     }
-    size_t avail = debug_mic.len - debug_mic.pos;
-    size_t copy = avail < frame_bytes ? avail : frame_bytes;
     memcpy(dst, debug_mic_buf + debug_mic.pos, copy);
     if (copy < frame_bytes) {
         memset((uint8_t *)dst + copy, 0, frame_bytes - copy);

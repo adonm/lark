@@ -457,3 +457,38 @@ test "pbt: OTA FSM chunk conservation, LiPo curve monotonicity, crown detents, m
         }
     }
 }
+
+test "pbt: R5 display backlight/caption-slice and media backpressure/debug-mic invariants" {
+    let rng = 0x51A7_E9F1u64
+    for _ in 0u64..128u64 {
+        let off = xorshift64(mut rng) % 4096u64
+        let len = xorshift64(mut rng) % 4096u64
+        let cap = xorshift64(mut rng) % 4096u64
+        let valid = lark_fw_display_caption_slice_valid(off, len, cap)
+        assert valid == (len > 0u64 && off <= cap && off + len <= cap)
+
+        let pos = xorshift64(mut rng) % 2048u64
+        let total = xorshift64(mut rng) % 2048u64
+        let frame = (xorshift64(mut rng) % 640u64) + 1u64
+        let copy = lark_fw_media_debug_mic_copy_len(pos, total, frame)
+        assert copy <= frame
+        if pos >= total { assert copy == 0u64 } else { assert pos + copy <= total }
+
+        let open = (xorshift64(mut rng) & 1u64) == 1u64
+        let ended = (xorshift64(mut rng) & 1u64) == 1u64
+        let avail = xorshift64(mut rng) % 4096u64
+        let need = (xorshift64(mut rng) % 4096u64) + 1u64
+        let now_us = (xorshift64(mut rng) % 100_000u64).to_i64()
+        let deadline_us = (xorshift64(mut rng) % 100_000u64).to_i64()
+        let code = lark_fw_media_tts_chunk_policy(open, ended, avail, need, now_us, deadline_us)
+        if !open || ended {
+            assert code == MEDIA_TTS_REJECT
+        } else if avail >= need {
+            assert code == MEDIA_TTS_SEND
+        } else if now_us >= deadline_us {
+            assert code == MEDIA_TTS_DROP_TIMEOUT
+        } else {
+            assert code == MEDIA_TTS_WAIT
+        }
+    }
+}

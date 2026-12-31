@@ -93,5 +93,5 @@ High-leverage consolidation cutting >14,000 LOC of legacy/duplicate code while a
 - **Upstream `bs_proxy` server/cache engine:** Move generic RFC 9110 Range caching, in-flight block dedup, seek-generation prefetching, HLS manifest rewriting, and MKV/MP4→fMP4 remux serving from `lark_http/src/media_proxy.blood` into `bloodstream/pkg/bs_proxy`.
 - **Thin `lark_http` adapter:** Shrink `lark_http/src/media_proxy.blood` to secret-prefix auth, token eviction sync, and OTel wiring, and share the Range helpers across local audiobooks and podcasts.
 
-### Phase R5 — Complete Firmware Display & Media Policy Migration into `firmware/blood_fw`
+### Phase R5 — Complete Firmware Display & Media Policy Migration into `firmware/blood_fw` (Complete)
 - **Pure Xtensa Blood policy (`firmware/blood_fw`):** Move remaining display overlay/backlight/dirty-rect policy and media playback/jitter pacing state out of `firmware/main/display.c` and `firmware/main/media.c` into `firmware/blood_fw` with host PBT, `@budget(max_heap_allocs: 0)` checks, and regenerated `pkg/abi` C11 headers.

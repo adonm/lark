@@ -336,3 +336,84 @@ pub fn lark_fw_audio_barge_in_step(
     state[DSP_IDX_BARGE_HITS] = hits
     false
 }
+
+pub const MEDIA_TTS_REJECT: u8 = 0u8
+pub const MEDIA_TTS_SEND: u8 = 1u8
+pub const MEDIA_TTS_WAIT: u8 = 2u8
+pub const MEDIA_TTS_DROP_TIMEOUT: u8 = 3u8
+
+pub const MEDIA_CHIME_IGNORE: u8 = 0u8
+pub const MEDIA_CHIME_MIX_INLINE: u8 = 1u8
+pub const MEDIA_CHIME_ENQUEUE: u8 = 2u8
+
+/// Decides backpressure pacing for an incoming TTS PCM packet:
+/// `0 = reject (closed/ended)`, `1 = send immediately`, `2 = yield 1 tick and retry`, `3 = drop on deadline`.
+@budget(max_heap_allocs: 0)
+@export("lark_fw_media_tts_chunk_policy")
+pub fn lark_fw_media_tts_chunk_policy(
+    open: bool,
+    ended: bool,
+    space_avail: u64,
+    need_bytes: u64,
+    now_us: i64,
+    deadline_us: i64,
+) -> u8
+    ensures { code => code <= MEDIA_TTS_DROP_TIMEOUT }
+{
+    if !open || ended { return MEDIA_TTS_REJECT }
+    if space_avail >= need_bytes { return MEDIA_TTS_SEND }
+    if now_us >= deadline_us { return MEDIA_TTS_DROP_TIMEOUT }
+    MEDIA_TTS_WAIT
+}
+
+/// Decides how to handle a chime request given active recording and TTS stream state:
+/// `0 = ignore (recording)`, `1 = mix inline during TTS`, `2 = enqueue standalone chime job`.
+@budget(max_heap_allocs: 0)
+@export("lark_fw_media_chime_route")
+pub fn lark_fw_media_chime_route(
+    recording: bool,
+    stream_open: bool,
+    tone: u8,
+    happy_tone: u8,
+) -> u8
+    ensures { code => code <= MEDIA_CHIME_ENQUEUE }
+{
+    if recording { return MEDIA_CHIME_IGNORE }
+    if stream_open && tone == happy_tone { return MEDIA_CHIME_MIX_INLINE }
+    MEDIA_CHIME_ENQUEUE
+}
+
+/// Returns `true` while the TTS jitter prefill buffer should keep waiting before starting DAC output.
+@budget(max_heap_allocs: 0)
+@export("lark_fw_media_prefill_should_wait")
+pub fn lark_fw_media_prefill_should_wait(
+    owns_stream: bool,
+    ended: bool,
+    buffered_bytes: u64,
+    prefill_target_bytes: u64,
+) -> bool {
+    owns_stream && !ended && buffered_bytes < prefill_target_bytes
+}
+
+/// Accumulates `sum(sample^2)` over a PCM16 chunk without heap allocations for RMS telemetry.
+@budget(max_heap_allocs: 0)
+@export("lark_fw_media_chunk_energy")
+pub fn lark_fw_media_chunk_energy(pcm: [i16]) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..pcm.len() {
+        let s: i64 = pcm[i].to_i64()
+        acc = acc.wrapping_add((s * s).to_u64())
+    }
+    acc
+}
+
+/// Computes the bounded byte copy length for one 10 ms debug-mic read frame.
+@budget(max_heap_allocs: 0)
+@export("lark_fw_media_debug_mic_copy_len")
+pub fn lark_fw_media_debug_mic_copy_len(pos: u64, total_len: u64, frame_bytes: u64) -> u64
+    ensures { n => n <= frame_bytes }
+{
+    if pos >= total_len { return 0u64 }
+    let avail = total_len - pos
+    if avail < frame_bytes { avail } else { frame_bytes }
+}

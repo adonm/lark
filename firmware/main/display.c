@@ -159,19 +159,20 @@ void lark_esp_hal_display_step_frame(int32_t *state, size_t len)
     xSemaphoreTake(fb_lock, portMAX_DELAY);
     battery_status_t bat = battery_status();
     bool on_battery = BOARD_HAS_BATTERY && bat.pct >= 0 && !bat.charging;
-    if (!display_level_is_sleeping(atomic_load(&brightness)) &&
-        display_idle_dimmed(on_battery, disp_state.linked, media_is_busy(),
-                            now_ms(), atomic_load(&last_activity), DISPLAY_IDLE_DIM_MS)) {
-        atomic_store(&brightness, DIM);
-    }
-    int level = atomic_load(&brightness);
-    if (BOARD_HAS_BATTERY && display_level_is_sleeping(level)) {
+    int32_t bl_out[3] = { 0 };
+    int cur_level = atomic_load(&brightness);
+    lark_fw_display_backlight_policy(
+        BOARD_HAS_BATTERY, on_battery, disp_state.linked, media_is_busy(),
+        cur_level, now_ms(), atomic_load(&last_activity), DISPLAY_IDLE_DIM_MS, bl_out, 3);
+    int level = (int)bl_out[0];
+    if (level != cur_level) atomic_store(&brightness, level);
+    if (bl_out[1] != 0) {
         xSemaphoreGive(fb_lock);
         if (applied != 0 && bsp_display_backlight_off() == ESP_OK) applied = 0;
         if (panel_on && esp_lcd_panel_disp_on_off(panel, false) == ESP_OK) {
             panel_on = false;
         }
-        sync_wifi_ps(&low_latency, false);
+        sync_wifi_ps(&low_latency, bl_out[2] != 0);
         state[0] = applied;
         state[1] = panel_on ? 1 : 0;
         state[2] = low_latency ? 1 : 0;
@@ -179,59 +180,57 @@ void lark_esp_hal_display_step_frame(int32_t *state, size_t len)
     }
     if (native_ui.active) {
         int64_t now_us = esp_timer_get_time();
-        if (native_ui.pressed_idx >= 0 && now_us >= native_ui.pressed_until_us) {
-            native_ui.pressed_idx = -1;
-            native_ui.dirty = true;
-        }
-        bool clock_due = native_ui.next_full_us > 0 && now_us >= native_ui.next_full_us;
-        bool want_full = native_ui.dirty || clock_due;
-        bool want_anim = !want_full && disp_state.linked && native_ui.anim_kind != 0;
-        if (want_full || want_anim) {
-            int64_t dt_us = now_us - native_ui.rx_us;
-            uint64_t elapsed_ms = dt_us > 0 ? (uint64_t)(dt_us / 1000LL) : 0ULL;
+        int64_t ui_st[8] = {
+            native_ui.active ? 1 : 0, native_ui.dirty ? 1 : 0,
+            native_ui.anim_kind, native_ui.vu_mode,
+            native_ui.rx_us, native_ui.next_full_us,
+            native_ui.pressed_idx, native_ui.pressed_until_us,
+        };
+        int64_t plan_out[4] = { 0 };
+        lark_fw_display_ui_plan_step(ui_st, 8, now_us, disp_state.linked, plan_out, 4);
+        native_ui.dirty = ui_st[1] != 0;
+        native_ui.pressed_idx = (int32_t)ui_st[6];
+        if (plan_out[0] != 0) {
+            uint64_t elapsed_ms = (uint64_t)plan_out[1];
             uint8_t cur_bars[ANIM_VU_BARS] = { 0 };
-            if (disp_state.linked && native_ui.vu_mode != LARK_VU_OFF) {
+            if (plan_out[2] != 0) {
                 audio_vu_get(native_ui.vu_mode, cur_bars);
             }
-            if (want_full) {
+            if (plan_out[0] == 1) {
                 uint16_t meta[12] = { 0 };
                 if (lark_fw_ui_render(
                         native_ui.json_len ? native_ui.json : NULL, native_ui.json_len,
                         elapsed_ms, disp_state.linked,
                         cur_bars, ANIM_VU_BARS,
-                        native_ui.pressed_idx, true,
+                        (int32_t)plan_out[3], true,
                         fb, (size_t)FRAME_WIDTH * FRAME_HEIGHT,
                         meta, 12)) {
-                    native_ui.dirty = false;
-                    native_ui.anim_kind = (uint8_t)meta[4];
-                    native_ui.vu_mode = (uint8_t)meta[5];
-                    native_ui.next_full_us = meta[7] ? (now_us + (int64_t)meta[7] * 1000LL) : 0;
-                    native_ui.caption_off = meta[8];
-                    native_ui.caption_len = meta[9];
-                    native_ui.ticker_speed_px_s = meta[10];
-                    native_ui.ticker_hold_ms = meta[11];
-                    uint64_t base_t = 0;
-                    if (native_ui.json_len >= 19) {
-                        memcpy(&base_t, native_ui.json + 11, sizeof(base_t));
-                    }
-                    native_ui.ticker_elapsed_ms = base_t;
-                    if (disp_state.linked) {
+                    uint64_t cap_st[5] = { 0 };
+                    int32_t ds[8];
+                    display_state_pack(&disp_state, ds);
+                    bool publish = lark_fw_display_ui_apply_render_meta(
+                        ui_st, 8, cap_st, 5, meta, 12,
+                        native_ui.json_len ? native_ui.json : NULL, native_ui.json_len,
+                        now_us, disp_state.linked, ds, 8);
+                    native_ui.dirty = ui_st[1] != 0;
+                    native_ui.anim_kind = (uint8_t)ui_st[2];
+                    native_ui.vu_mode = (uint8_t)ui_st[3];
+                    native_ui.next_full_us = ui_st[5];
+                    native_ui.caption_off = (uint16_t)cap_st[0];
+                    native_ui.caption_len = (uint16_t)cap_st[1];
+                    native_ui.ticker_speed_px_s = (uint16_t)cap_st[2];
+                    native_ui.ticker_hold_ms = (uint16_t)cap_st[3];
+                    native_ui.ticker_elapsed_ms = cap_st[4];
+                    disp_state.dirty_bounds = (frame_bounds_t){ ds[0], ds[1], ds[2], ds[3] };
+                    if (publish) {
                         atomic_store(&shown_rev, meta[6]);
                         atomic_store_explicit(&telemetry_io.last_frame_rev, meta[6], memory_order_relaxed);
-                    }
-                    if (meta[0] < meta[2] && meta[1] < meta[3]) {
-                        frame_union(&disp_state.dirty_bounds, (frame_rect_t){
-                            .x = meta[0], .y = meta[1],
-                            .w = (uint16_t)(meta[2] - meta[0]),
-                            .h = (uint16_t)(meta[3] - meta[1]),
-                        });
                     }
                 }
             } else {
                 const uint8_t *cap_ptr = NULL;
                 size_t cap_len = 0;
-                if (native_ui.caption_len > 0 &&
-                    (size_t)native_ui.caption_off + (size_t)native_ui.caption_len <= native_ui.json_len) {
+                if (lark_fw_display_caption_slice_valid(native_ui.caption_off, native_ui.caption_len, native_ui.json_len)) {
                     cap_ptr = native_ui.json + native_ui.caption_off;
                     cap_len = native_ui.caption_len;
                 }
@@ -364,9 +363,10 @@ void display_wake(void)
 void display_on_power_source_change(bool plugged_in)
 {
     atomic_store(&last_activity, now_ms());
-    // Plugging into USB wakes an auto-dimmed screen (DIM) without overriding an explicit screen-off (0).
-    if (plugged_in && atomic_load(&brightness) == DIM) {
-        display_set_brightness(BRIGHT);
+    int cur = atomic_load(&brightness);
+    int next = (int)lark_fw_display_power_source_level(cur, plugged_in);
+    if (next != cur) {
+        display_set_brightness(next);
     }
 }
 

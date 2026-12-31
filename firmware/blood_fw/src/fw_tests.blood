@@ -677,3 +677,61 @@ test "lark_fw: KALLSUP seesaw crown FSM, mute switch debounce, and 12-LED SK6812
         assert grbw[i] == 0u8
     }
 }
+
+test "lark_fw: Phase R5 display overlay/backlight and media jitter/pacing policies" {
+    // Backlight policy: USB never dims, battery dims after idle, explicit sleep disables wifi low-latency
+    let bl: [i32; 3] = [0i32, 0i32, 0i32]
+    lark_fw_display_backlight_policy(true, true, true, false, 85i32, 200_000u32, 0u32, 120_000u32, mut bl)
+    assert bl[0u64] == DISPLAY_LEVEL_DIM && bl[1u64] == 1i32 && bl[2u64] == 0i32
+    lark_fw_display_backlight_policy(true, false, true, false, 85i32, 200_000u32, 0u32, 120_000u32, mut bl)
+    assert bl[0u64] == 85i32 && bl[1u64] == 0i32 && bl[2u64] == 1i32
+    assert lark_fw_display_power_source_level(DISPLAY_LEVEL_DIM, true) == DISPLAY_LEVEL_BRIGHT
+    assert lark_fw_display_power_source_level(0i32, true) == 0i32
+    assert lark_fw_display_power_source_level(DISPLAY_LEVEL_DIM, false) == DISPLAY_LEVEL_DIM
+
+    // Caption slice bounds check resists overflow
+    assert lark_fw_display_caption_slice_valid(10u64, 5u64, 15u64)
+    assert !lark_fw_display_caption_slice_valid(10u64, 6u64, 15u64)
+    assert !lark_fw_display_caption_slice_valid(0u64, 0u64, 15u64)
+
+    // UI render step & press expiry + render metadata application
+    let ui_st: [i64; 8] = [1i64, 0i64, 1i64, 1i64, 1_000_000i64, 0i64, 2i64, 1_150_000i64]
+    let step_out: [i64; 4] = [0i64, 0i64, 0i64, 0i64]
+    // Before press expiry -> anim tick, pressed_idx stays 2
+    lark_fw_display_ui_plan_step(mut ui_st, 1_100_000i64, true, mut step_out)
+    assert step_out[0u64] == DISPLAY_UI_STEP_ANIM && step_out[1u64] == 100i64 && step_out[2u64] == 1i64 && step_out[3u64] == 2i64
+    // After press expiry -> clears pressed_idx=-1, marks dirty -> FULL render
+    lark_fw_display_ui_plan_step(mut ui_st, 1_200_000i64, true, mut step_out)
+    assert step_out[0u64] == DISPLAY_UI_STEP_FULL && step_out[3u64] == -1i64 && ui_st[6u64] == -1i64
+
+    let cap_st: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let meta: [u16; 12] = [10u16, 20u16, 110u16, 120u16, 2u16, 1u16, 42u16, 500u16, 19u16, 4u16, 30u16, 800u16]
+    let json_hdr: [u8; 23] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x34u8, 0x12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        65u8, 66u8, 67u8, 68u8,
+    ]
+    let disp_st: [i32; 8] = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 1i32, 1i32]
+    assert lark_fw_display_ui_apply_render_meta(mut ui_st, mut cap_st, meta, json_hdr, 2_000_000i64, true, mut disp_st)
+    assert ui_st[1u64] == 0i64 && ui_st[2u64] == 2i64 && ui_st[5u64] == 2_500_000i64
+    assert cap_st[0u64] == 19u64 && cap_st[1u64] == 4u64 && cap_st[4u64] == 0x1234u64
+    assert disp_st[0u64] == 10i32 && disp_st[2u64] == 110i32
+
+    // Media TTS chunk backpressure, chime route, prefill, energy, debug mic copy len
+    assert lark_fw_media_tts_chunk_policy(false, false, 1024u64, 512u64, 0i64, 100i64) == MEDIA_TTS_REJECT
+    assert lark_fw_media_tts_chunk_policy(true, true, 1024u64, 512u64, 0i64, 100i64) == MEDIA_TTS_REJECT
+    assert lark_fw_media_tts_chunk_policy(true, false, 512u64, 512u64, 0i64, 100i64) == MEDIA_TTS_SEND
+    assert lark_fw_media_tts_chunk_policy(true, false, 256u64, 512u64, 50i64, 100i64) == MEDIA_TTS_WAIT
+    assert lark_fw_media_tts_chunk_policy(true, false, 256u64, 512u64, 100i64, 100i64) == MEDIA_TTS_DROP_TIMEOUT
+    assert lark_fw_media_chime_route(true, false, 0u8, 0u8) == MEDIA_CHIME_IGNORE
+    assert lark_fw_media_chime_route(false, true, 3u8, 3u8) == MEDIA_CHIME_MIX_INLINE
+    assert lark_fw_media_chime_route(false, true, 1u8, 3u8) == MEDIA_CHIME_ENQUEUE
+    assert lark_fw_media_prefill_should_wait(true, false, 100u64, 512u64)
+    assert !lark_fw_media_prefill_should_wait(true, false, 512u64, 512u64)
+    assert !lark_fw_media_prefill_should_wait(true, true, 100u64, 512u64)
+    let pcm: [i16; 3] = [3i16, -4i16, 10i16]
+    assert lark_fw_media_chunk_energy(pcm) == 125u64
+    assert lark_fw_media_debug_mic_copy_len(100u64, 150u64, 320u64) == 50u64
+    assert lark_fw_media_debug_mic_copy_len(0u64, 1000u64, 320u64) == 320u64
+    assert lark_fw_media_debug_mic_copy_len(150u64, 150u64, 320u64) == 0u64
+}
