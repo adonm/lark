@@ -55,3 +55,20 @@ test "audio_meta helpers and ID3v2 tag parsing work purely on slices" {
     assert tags.header_len == 25u64
     assert tags.title == "Dune"
 }
+
+test "adversarial: malformed RSS, truncated ICS, and corrupt ID3v2 headers never panic" {
+    assert (try parse_podcast_rss([], "https://example.test/empty.xml")).is_err()
+    let broken_xml = std.bytes.of_str("<rss><channel><item><title>Unclosed")
+    let rss_res = try parse_podcast_rss(broken_xml.view_of(), "https://example.test/bad.xml")
+    assert rss_res.is_err() || (rss_res is .Ok(f) && f.episodes.is_empty())
+
+    let bad_ics = parse_ics_calendar("BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Truncated")
+    assert bad_ics.is_empty() || bad_ics.len() == 1u64
+
+    // Truncated ID3v2 header claiming 1 MiB body
+    let bad_id3: Vec<u8> = ['I', 'D', '3', 3u8, 0u8, 0u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 'T', 'I']
+    let tags = parse_id3v2_tags(bad_id3.view_of())
+    assert tags.title.is_empty()
+    assert parse_duration_secs("not:a:time") == 0.0
+    assert parse_duration_secs("") == 0.0
+}

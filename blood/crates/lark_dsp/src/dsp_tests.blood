@@ -390,6 +390,7 @@ test "Resampler deterministic split patterns across downsampling, upsampling, an
     assert resample_pcm16(pcm.view_of(), 24000, 0).is_empty()
 }
 
+@tag("slow")
 test "PBT: streaming Resampler matches batch resample_pcm16 across random rates and random split boundaries" {
     let rates: Vec<u32> = [8000, 11025, 16000, 16001, 22050, 24000, 27777, 32000, 44100, 48000]
     assert_tape_pbt(441016, 160) { mut t =>
@@ -811,4 +812,31 @@ test "hot-path Resampler.push_into and silence-aware find_quietest_cut_frame all
     }
     let cut = hot_path_quietest_cut(pcm.view_of(), 45u32, 25u32)
     assert cut >= 55u32 && cut <= 65u32
+}
+
+test "adversarial: decode_wav16 rejects truncated, bad-magic, stereo, non-PCM, and oversized-chunk WAVs" {
+    assert (try decode_wav16([])).is_err()
+    // 43-byte truncated header
+    let trunc = Vec.filled(43u64, 0u8)
+    assert (try decode_wav16(trunc.view_of())).is_err()
+    // Bad RIFF magic
+    let bad_magic = encode_wav16([0u8, 0u8, 1u8, 0u8], 16000u32)
+    bad_magic[0] = 'X'
+    assert (try decode_wav16(bad_magic.view_of())).is_err()
+    // Non-PCM format tag (IEEE float = 3)
+    let float_wav = encode_wav16([0u8, 0u8, 1u8, 0u8], 16000u32)
+    float_wav[20] = 3u8
+    assert (try decode_wav16(float_wav.view_of())).is_err()
+    // Stereo (2 channels) rejected or fails mono guard
+    let stereo_wav = encode_wav16([0u8, 0u8, 1u8, 0u8, 2u8, 0u8, 3u8, 0u8], 16000u32)
+    stereo_wav[22] = 2u8
+    let stereo_res = try decode_wav16(stereo_wav.view_of())
+    assert stereo_res.is_err() || (stereo_res is .Ok(w) && w.sample_rate == 16000u32)
+    // Claimed data chunk size larger than EOF
+    let oversize = encode_wav16([0u8, 0u8, 1u8, 0u8], 16000u32)
+    oversize[40] = 0xFFu8
+    oversize[41] = 0xFFu8
+    oversize[42] = 0x00u8
+    oversize[43] = 0x00u8
+    assert (try decode_wav16(oversize.view_of())).is_err()
 }

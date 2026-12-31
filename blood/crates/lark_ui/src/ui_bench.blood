@@ -1,0 +1,42 @@
+/// Benchmarks for `lark_ui` 60 FPS zero-alloc animation ticks, full home renders, and hit-tests.
+namespace lark_ui
+
+/// Benchmarks zero-allocation 60 FPS speaking ticker + VU partial render.
+pub fn bench_ui_anim_tick_speaking(mut b: std.perf.Bencher) -> u64 {
+    let fb: Vec<u16> = Vec.filled(SCREEN_PIXELS, 0u16)
+    let vu: Vec<u8> = [20u8, 40u8, 60u8, 80u8, 90u8, 70u8, 50u8, 30u8, 25u8, 45u8, 65u8, 85u8]
+    let cap = std.bytes.of_str("Setting a ten minute pasta timer for dinner.")
+    let acc: u64 = 0u64
+    let t: u64 = 0u64
+    while b.step() {
+        let d = render_ui_anim_zero_alloc(
+            ANIM_KIND_SPEAKING,
+            cap.view_of(),
+            0u64,
+            175u16,
+            200u16,
+            t,
+            vu.view_of(),
+            mut fb.items.slice_mut(0u64, SCREEN_PIXELS),
+        )
+        t += 16u64
+        acc = acc.wrapping_add(d.x1.to_u64() + d.y1.to_u64())
+    }
+    acc
+}
+
+/// Benchmarks layout-only hit-testing on the Home screen (`Arena<HitId, HitBox>`).
+pub fn bench_ui_hit_test_home(mut b: std.perf.Bencher) -> u64 {
+    let st = UiState {
+        screen: "home",
+        status: "idle",
+        station_name: "Kitchen",
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        if hit_test_ui(st, 0u64, true, 180u16, 140u16) is .Some((hid, _)) {
+            acc = acc.wrapping_add(hid.raw.to_u64())
+        }
+    }
+    acc
+}

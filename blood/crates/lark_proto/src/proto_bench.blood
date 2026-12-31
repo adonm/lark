@@ -1,28 +1,34 @@
-/// Benchmarks for `lark_proto` wire v2 encoding and incremental TCP envelope decoding.
+/// Benchmarks for `lark_proto` zero-alloc TTS PCM framing and envelope round-trips.
 namespace lark_proto
 
-/// Benchmarks encoding and decoding a fixed-size telemetry envelope.
-pub fn bench_proto_telemetry_roundtrip(mut b: std.perf.Bencher) -> u64 {
-    let msg = TelemetryMsg {
-        wifi_rssi: -52,
-        battery_pct: 94,
-        cpu_pct: 12,
-        flags: TELEMETRY_FLAG_CHARGING,
-        free_heap: 256_000,
-        uptime_s: 3600,
+/// Benchmarks zero-allocation `encode_tts_pcm_frame_into` on 20 ms 16 kHz PCM frames (640 B).
+pub fn bench_proto_encode_tts_pcm_frame_into(mut b: std.perf.Bencher) -> u64 {
+    let pcm = Vec.filled(640u64, 0x2Au8)
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    let acc: u64 = 0u64
+    let seq: u16 = 0u16
+    while b.step() {
+        if (try encode_tts_pcm_frame_into(seq, pcm.view_of(), mut buf)).is_ok() {
+            acc = acc.wrapping_add(buf.len())
+        }
+        seq = seq.wrapping_add(1u16)
     }
-    let wire = encode_telemetry(msg)
-    let env = (try encode_envelope(MSG_TELEMETRY, 1u16, wire.view_of())).ok() ?? []
+    acc
+}
+
+/// Benchmarks full wire envelope encode + incremental `EnvelopeDecoder.push` round-trip.
+pub fn bench_proto_envelope_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let payload = encode_tap(TapMsg { x: 180u16, y: 140u16, rev_lo: 1u16 })
     let dec = EnvelopeDecoder.new()
     let acc: u64 = 0u64
+    let seq: u16 = 1u16
     while b.step() {
-        if (try dec.push(env.view_of())) is .Ok(frames) {
-            for f in frames {
-                if (try decode_telemetry(f.payload.view_of())) is .Ok(t) {
-                    acc = acc.wrapping_add(t.free_heap.to_u64())
-                }
+        if (try encode_envelope(MSG_TAP, seq, payload.view_of())) is .Ok(frame) {
+            if (try dec.push(frame.view_of())) is .Ok(envs) {
+                acc = acc.wrapping_add(envs.len())
             }
         }
+        seq = seq.wrapping_add(1u16)
     }
     acc
 }

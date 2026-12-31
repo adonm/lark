@@ -235,6 +235,39 @@ priv fn check_library_capability_confinement(rel: str, text: str) -> Option<str>
     .None
 }
 
+/// Verifies manifest capability ceilings (inspired by `whisper.blood`'s zero-`.Net` proof):
+/// - Pure zero-cap crates (`lark_api`, `lark_parse`, `lark_proto`, `lark_ui`, `lark_wasm`) must declare `caps: []`.
+/// - Offline compute/storage crates (`lark_onnx`, `lark_vk`, `lark_dsp`, `lark_db`) must never declare `.Net`.
+priv fn read_crate_manifest(repo_dir: str, crate_name: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let p = std.path.join(repo_dir, "blood/crates/${crate_name}/package.blood")
+    try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        std.sys.IoError { .. } => fail CliError.Io { msg: "unable to read ${p}" },
+        std.Malformed { .. } => fail CliError.Io { msg: "invalid utf-8 in ${p}" },
+    }
+}
+
+priv fn check_manifest_capability_ceilings(repo_dir: str) needs { std.sys.Fs } fails { CliError } {
+    let zero_cap_crates: [str; 5] = ["lark_api", "lark_parse", "lark_proto", "lark_ui", "lark_wasm"]
+    for c in zero_cap_crates {
+        let txt = read_crate_manifest(repo_dir, c)?
+        if !txt.contains("caps: []") {
+            fail CliError.Io { msg: "capability ceiling violated: ${c}/package.blood must declare caps: []" }
+        }
+    }
+    let no_net_crates: [str; 4] = ["lark_onnx", "lark_vk", "lark_dsp", "lark_db"]
+    for c in no_net_crates {
+        let txt = read_crate_manifest(repo_dir, c)?
+        for line in txt.lines() {
+            let trimmed = line.trim()
+            if (trimmed.starts_with("caps:") || trimmed.starts_with("test_caps:")) && trimmed.contains(".Net") {
+                fail CliError.Io { msg: "capability ceiling violated: offline crate ${c}/package.blood must not declare .Net" }
+            }
+        }
+    }
+}
+
 /// Verifies tracked-file hygiene (no secrets, broken symlinks, private keys, conflict markers,
 /// trailing whitespace / missing newlines, Blood build artifacts, ostree host paths, >2 MiB files, or binaries)
 /// using Blood's first-party `pkg/git` index reader (zero `git` subprocesses).
@@ -537,6 +570,7 @@ pub fn check_repo_doc_sync(repo_dir: str) -> str needs { std.sys.Fs } fails { Cl
     let site_arch_text = read_doc_file(repo_dir, "docs/content/architecture.md")?
     check_doc_crates_and_retired(crates, arch_text, site_arch_text)?
     let _ = check_external_dep_parity(repo_dir)?
+    check_manifest_capability_ceilings(repo_dir)?
 
     let db_src = read_doc_file(repo_dir, "blood/crates/lark_db/src/lib.blood")?
     check_doc_db_tables(db_src, arch_text, site_arch_text)?

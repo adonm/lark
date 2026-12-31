@@ -612,6 +612,7 @@ priv fn verify_end_to_end_daemon(
     }
 }
 
+@tag("slow")
 test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_UI_STATE, /health, /api/memories, /api/status, live SSE, clean shutdown" {
     let http_cfg = http.ClientFetchConfig {
         allow_http: true,

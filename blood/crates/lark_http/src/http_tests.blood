@@ -216,6 +216,7 @@ priv fn run_admin_and_remote_checks(port: u16, remote_tok: str) -> Option<str>
     }
 }
 
+@tag("slow")
 test "http: loopback admin API, Braun/TE /remote SSR, CSRF guard & form actions" {
     provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-test")?
@@ -247,6 +248,7 @@ test "http: loopback admin API, Braun/TE /remote SSR, CSRF guard & form actions"
     }
 }
 
+@tag("slow")
 test "http: lock-free pkg/ratelimit AtomicLimiter returns 429 with Retry-After on burst overflow" {
     provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-rl")?
@@ -290,6 +292,7 @@ test "http: lock-free pkg/ratelimit AtomicLimiter returns 429 with Retry-After o
     }
 }
 
+@tag("slow")
 test "http: /api/metrics JSON + Prometheus export, /api/auth, and 401/415/404 contract errors" {
     provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-metrics")?
@@ -355,6 +358,7 @@ test "http: /api/metrics JSON + Prometheus export, /api/auth, and 401/415/404 co
     }
 }
 
+@tag("slow")
 test "http: /remote Calendar tab, bulk wall-calendar parse, duplicate detection, import, and delete" {
     provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-cal")?
@@ -439,6 +443,7 @@ test "http: /remote Calendar tab, bulk wall-calendar parse, duplicate detection,
     }
 }
 
+@tag("slow")
 test "http: blood-web /remote SSR island, vendored runtime assets, virtual VoCat tap state machine, and voice guard" {
     provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(loopback_cfg()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-blood-web-wasm")?
@@ -717,6 +722,7 @@ test "http: /remote station cards render inline SVG battery icon with state and 
     assert !out.contains("Auto-listen")
 }
 
+@tag("slow")
 test "http: /remote Media tab SSR, /remote/api/media* setup & prioritisation, and PRG actions" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup, http.Client.Stub(.empty()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
         http.ClientStubCtrl.on(
@@ -862,6 +868,7 @@ test "http: /remote Media tab SSR, /remote/api/media* setup & prioritisation, an
         assert (err_opt ?? "") == ""
     }
 }
+@tag("slow")
 test "http: LAN media proxy enforces secret URL prefix and CORS preflight" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, http.Client.Stub(.empty()), lark_media.MediaFetcher.FromClient } {
         let db = lark_db.LarkDb.open("/mem/http_media_proxy.db")?
@@ -898,6 +905,7 @@ test "http: LAN media proxy enforces secret URL prefix and CORS preflight" {
     }
 }
 
+@tag("slow")
 test "http: /remote caches static assets, serves gzip, emits modulepreload, and sets PWA cache headers" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.Client.Stub(.empty()), std.Log.Null, lark_core.TunnelRunner.Disabled, onnx.NoGpuAccel } {
         let tmp = std.test.TempDir.with_prefix("lark-http-remote-cache-")?
@@ -1094,4 +1102,21 @@ test "lark_http: dispatch_request logs 5xx errors via std.Log" {
     let captured = Shared.with_mutex(items) { q => q.clone() }
     assert captured.len() == 1u64
     assert captured[0].starts_with("warn:lark_http: GET /api/household/pair -> 5")
+}
+
+test "http: pkg/ratelimit GCRA limiter replenishes deterministically under std.sys.Clock.Test" {
+    provide { std.sys.Clock.Test } {
+        let lim = ratelimit.AtomicLimiter.new(ratelimit.Config.per_second(1u64, 2u64))
+        let t0 = std.sys.Clock.now()
+        assert lim.check(t0) is .Allowed
+        assert lim.check(t0) is .Allowed
+        assert lim.check(t0) is .Denied { .. }
+        // Advance virtual clock by 2 seconds with zero wall-clock sleep.
+        std.sys.Clock.Test.advance(std.time.seconds(2i64))
+        let t1 = std.sys.Clock.now()
+        assert t1 > t0
+        assert lim.check(t1) is .Allowed
+        assert lim.check(t1) is .Allowed
+        assert lim.check(t1) is .Denied { .. }
+    }
 }

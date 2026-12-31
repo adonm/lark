@@ -355,6 +355,7 @@ test "silero vad speech onset, silence offset, max duration, and close hysteresi
     assert !called
 }
 
+@tag("slow")
 test "pure-Blood SileroEngine and SmartTurnEngine native integration & golden parity" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         // Missing model path must fail cleanly with MissingModel
@@ -506,6 +507,7 @@ test "Resampler24To16 passes 1 kHz with unity gain and rejects 10 kHz aliasing b
     assert stop_rms < pass_rms * 0.01
 }
 
+@tag("slow")
 test "pure-Blood PhononEngine TTS -> ParakeetEngine STT round-trip" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         // Missing model directories must fail cleanly with MissingModel.

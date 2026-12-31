@@ -83,6 +83,7 @@ priv fn send_board_envelope(fd: view std.os.Fd, msg_type: u8, seq: u16, payload:
 
 // ---- Test 1: Loopback TCP v2 server + simulated board client ---------------
 
+@tag("slow")
 test "tcp v2 board handshake, reject bad token, render home, tap menu, ping pong" {
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         let cfg = EdgeConfig {
@@ -416,6 +417,7 @@ test "tts pacer enforces lead budget and resets cleanly after idle gaps" {
     assert pacer.plan_delay_ms(9000) == 0
 }
 
+@tag("slow")
 test "paced pcm streaming frames 640B chunks, procedural audio, and barge-in abort" {
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         let chime = lark_dsp.synth_chime("celebrate", lark_dsp.SAMPLE_RATE)
@@ -555,6 +557,7 @@ test "pcm16_audio_bars produces 12 bounded bars responding cleanly to loud vs qu
     assert loud_bars[5u64] > 40u8 && loud_bars[5u64] <= 100u8
 }
 
+@tag("slow")
 test "MSG_UI_STATE render and rec-send tap commits on MSG_REC_END" {
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         let edge = Edge.new(EdgeConfig {
@@ -699,6 +702,7 @@ test "capture follow-up profile: proximity RMS rejection, short-blip discard, se
     cap_ok.close()
 }
 
+@tag("slow")
 test "debug audio ring buffer: disabled by default, enforces TTL & byte cap, and serves valid WAV over live capture" {
     provide { std.sys.Host, std.Log.Null, std.tasks.PoolTasks, onnx.NoGpuAccel } {
         // 1. Disabled by default.
@@ -1101,4 +1105,37 @@ test "lark_edge: TerminalTable assigns dense TerminalSlotId ordinals and reuses 
     tbl.insert("bedroom", make_test_terminal_state("bedroom", 3u64))
     assert tbl.slot_of("bedroom") == .Some(TerminalSlotId { raw: 0u32 })
     assert tbl.slot_of("office") == .Some(TerminalSlotId { raw: 1u32 })
+}
+
+@tag("sim")
+test "sim: deterministic voice barge-in and TtsPacer virtual clock interleaving under SimClock" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let cs = std.tasks.CancelSource.new()
+        let tok = cs.token()
+        let delay_ms = 20i64 + (seed % 5u64).to_i64() * 10i64
+        let done_flag = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move done_flag)
+
+        let (waited_ok, elapsed_ms) = scope {
+            let t_barge = fork {
+                let cancel_h = cs.share()
+                let _slept: Option<()> = try std.tasks.sleep(std.time.millis(delay_ms))
+                cancel_h.cancel()
+                std.tasks.CancelSource.close(move cancel_h)
+            }
+            let pacer = TtsPacer.new(40u64)
+            let t0 = std.sys.Clock.now()
+            // Commit 200 ms of PCM so lead budget (40 ms) requires sleeping ~160 ms unless cancelled.
+            pacer.commit_bytes(0u64, 6400u64)
+            let ok = pacer.wait_and_commit(640u64, tok)
+            let dt = (std.sys.Clock.now() - t0) / 1_000_000u64
+            std.sync.Shared.with(done_flag) { f => f.store(true, .Release) }
+            std.tasks.Task.join_ok(move t_barge)
+            (ok, dt)
+        }
+        std.tasks.CancelSource.close(move cs)
+        assert !waited_ok
+        assert elapsed_ms <= (delay_ms.to_u64() + 5u64)
+        assert std.sync.Shared.with(done_flag) { f => f.load(.Acquire) }
+    }
 }

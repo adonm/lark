@@ -335,8 +335,10 @@ pub fn run_check_fw(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.P
     "PASS blood firmware unit/PBT/task-loop tests + C ABI smoke verification\n"
 }
 
-/// Runs Blood workspace `load`, `check`, `lint`, full `test`, and native `larkd`/`lark` builds.
-pub fn run_check_blood(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+/// Runs Blood workspace `load`, `check`, `lint`, cohort `test` (native + deterministic VM `@tag("sim")`),
+/// and native `larkd`/`lark` builds. When `fast_mode` is true, skips `@tag("slow")` and executes pure
+/// crates via `BLOOD_TEST_VM=1`.
+pub fn run_check_blood(repo: str, fast_mode: bool = false) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
     let .Some(blood_bin) = resolve_blood_bin() else {
         if (std.sys.Env.var("LARK_REQUIRE_BLOOD") ?? "0") == "1" {
             fail CliError.Config { msg: "blood is required for Blood host checks (LARK_REQUIRE_BLOOD=1)" }
@@ -370,10 +372,48 @@ pub fn run_check_blood(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sy
             ["CC"],
         )?
     }
+    if fast_mode {
+        run_process_env(
+            blood_bin,
+            [
+                "test", "--skip-tag", "slow", "--skip-tag", "sim",
+                "crates/lark_api/",
+                "crates/lark_parse/",
+                "crates/lark_proto/",
+                "crates/lark_dsp/",
+                "crates/lark_ui/",
+            ],
+            blood_dir,
+            [("BLOOD_TEST_VM", "1")],
+            ["CC"],
+        )?
+        run_process_env(blood_bin, ["test", "--engine", "vm", "--tag", "sim"], blood_dir, [], ["CC"])?
+        run_process_env(
+            blood_bin,
+            [
+                "test", "--dev", "--skip-tag", "slow", "--skip-tag", "sim",
+                "crates/lark_wasm/",
+                "crates/lark_db/",
+                "crates/lark_onnx/",
+                "crates/lark_vk/",
+                "crates/lark_edge/",
+                "crates/lark_llm/",
+                "crates/lark_media/",
+                "crates/lark_core/",
+                "crates/lark_http/",
+                "crates/lark_cli/",
+                "crates/lark_daemon/",
+            ],
+            blood_dir,
+            [],
+            ["CC"],
+        )?
+        return "PASS blood fast inner-loop check, lint, VM + non-slow tests\n"
+    }
     run_process_env(
         blood_bin,
         [
-            "test", "--release",
+            "test", "--release", "--skip-tag", "sim",
             "crates/lark_api/",
             "crates/lark_parse/",
             "crates/lark_proto/",
@@ -394,10 +434,11 @@ pub fn run_check_blood(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sy
         [],
         ["CC"],
     )?
-    run_process_env(blood_bin, ["test", "--dev", "crates/lark_daemon/"], blood_dir, [], ["CC"])?
+    run_process_env(blood_bin, ["test", "--engine", "vm", "--tag", "sim"], blood_dir, [], ["CC"])?
+    run_process_env(blood_bin, ["test", "--dev", "--skip-tag", "sim", "crates/lark_daemon/"], blood_dir, [], ["CC"])?
     run_process_env(blood_bin, ["build", "--opt", "3", "--lto", "thin", "lark_daemon.main", "-o", "bin/larkd"], blood_dir, [], ["CC"])?
     run_process_env(blood_bin, ["build", "lark_cli.main", "-o", "bin/lark"], blood_dir, [], ["CC"])?
-    "PASS blood workspace check, lint, tests, and native builds\n"
+    "PASS blood workspace check, lint, tests (native + VM sim), and native builds\n"
 }
 
 priv fn resolve_fast_base(repo: str, explicit_ref: str) -> str needs { std.sys.Env, std.sys.Fs } {
@@ -579,7 +620,7 @@ pub fn run_check(
     }
     if do_blood {
         let t0 = std.sys.Clock.now()
-        let msg = run_check_blood(repo)?
+        let msg = run_check_blood(repo, is_fast)?
         write_stdout(msg)?
         summary.push(" blood ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
     }

@@ -1356,6 +1356,7 @@ priv fn run_core_edge_runner(move box: Shared<Mutex<Option<lark_edge.EdgeRunner>
     }
 }
 
+@tag("slow")
 test "voice: streamed multi-sentence on_commit tracks speaking_gen, updates full ticker, persists history, and ends speech" {
     provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), onnx.NoGpuAccel } {
         let llm_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
@@ -1699,6 +1700,7 @@ test "core: follow-up guards drop tiny fragments and stop-speaking phrases, cap 
     }
 }
 
+@tag("slow")
 test "core: follow-up disables preemptive speculation and [silent] side-talk skips SQLite persistence" {
     provide { tls.Unaudited, std.sys.Host, std.tasks.PoolTasks, std.Log.Null, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), onnx.NoGpuAccel } {
         let llm_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
@@ -3276,5 +3278,87 @@ test "playback: unified kind/target parsing, merged history facade, Up Next queu
         assert router.playback_queue_remove("u1")?
         assert router.playback_queue_clear()? == 1u64
         assert router.playback_queue_list()?.is_empty()
+    }
+}
+
+test "sim: deploy-resume atomic snapshot crash consistency under std.sim.SimDisk power-loss" (seed: u64) {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimEnvStore(),
+        std.sim.SimDisk(),
+    } {
+        provide { std.sim.SimHost } {
+            std.sim.Env.seed(seed)
+            let snap_dir = "/sim-data"
+            std.sys.Fs.make_dir_all(snap_dir)?
+            let snap_path = std.path.join(snap_dir, "deploy-resume.json")
+            let payload_v1 = r#"{"saved_at_ms":1700000000000,"proxy_secret":"sec-v1","entries":[]}"#
+            let payload_v2 = r#"{"saved_at_ms":1700000005000,"proxy_secret":"sec-v2","entries":[]}"#
+            std.sys.Fs.write_atomic(snap_path, std.bytes.of_str(payload_v1).view_of())?
+            let _w2: Option<()> = try std.sys.Fs.write_atomic(snap_path, std.bytes.of_str(payload_v2).view_of())
+            // Trigger tape-driven power loss mid-flush (including POSIX zero-fill before fsync)
+            // and verify recovery either decodes intact v1/v2 JSON or cleanly rejects corrupt bytes.
+            std.sim.Env.disk_crash()
+            let recovered: Option<str> = try std.sys.Fs.read_text(snap_path)
+            if recovered is .Some(txt) {
+                if (try std.json.decode<DeployResumeSnapshot>(txt)) is .Ok(snap) {
+                    assert snap.proxy_secret == "sec-v1" || snap.proxy_secret == "sec-v2"
+                }
+            }
+        }
+    }
+}
+
+@tag("sim")
+test "sim: deterministic voice barge-in and /remote SSE version monotonicity under SimClock" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let sse_ver = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move sse_ver)
+        let cs = std.tasks.CancelSource.new()
+        let tok = cs.token()
+        let voice_ticks: u64 = 3u64 + (seed % 4u64)
+
+        let (voice_bumps, remote_bumps) = scope {
+            let t_voice = fork {
+                let v_ref = sse_ver.share()
+                defer std.sync.Shared.release_atomic(move v_ref)
+                let count: u64 = 0u64
+                for _ in 0u64..voice_ticks {
+                    if tok.is_cancelled() { break }
+                    if (try std.tasks.sleep(std.time.millis(15i64))) is .Err(_) { break }
+                    let _ = std.sync.Shared.with(v_ref) { a => a.fetch_add(1u64, .AcqRel) }
+                    count += 1u64
+                }
+                count
+            }
+            let t_remote = fork {
+                let r_ref = sse_ver.share()
+                let cs_ref = cs.share()
+                defer std.sync.Shared.release_atomic(move r_ref)
+                defer std.tasks.CancelSource.close(move cs_ref)
+                let _w: Option<()> = try std.tasks.sleep(std.time.millis(25i64))
+                let _ = std.sync.Shared.with(r_ref) { a => a.fetch_add(1u64, .AcqRel) }
+                // Simulate user tapping Stop on /remote -> barge-in cancels voice turn.
+                cs_ref.cancel()
+                1u64
+            }
+            (std.tasks.Task.join_ok(move t_voice), std.tasks.Task.join_ok(move t_remote))
+        }
+        std.tasks.CancelSource.close(move cs)
+        let final_ver = std.sync.Shared.with(sse_ver) { a => a.load(.Acquire) }
+        assert final_ver == voice_bumps + remote_bumps
+        assert remote_bumps == 1u64
+        assert voice_bumps <= voice_ticks
+    }
+}
+
+test "core: std.sys.Clock.Test advances virtual time deterministically with zero sleep" {
+    provide { std.sys.Clock.Test } {
+        let t0 = std.sys.Clock.now()
+        std.sys.Clock.Test.advance(std.time.seconds(600i64))
+        let t1 = std.sys.Clock.now()
+        assert (t1 - t0) == 600_000_000_000u64
     }
 }
