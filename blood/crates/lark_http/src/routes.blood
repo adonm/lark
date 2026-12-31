@@ -1,0 +1,294 @@
+/// Canonical HTTP route table for Lark's `:8765` server.
+/// Drives both `pkg/http`'s compiled radix `RouterBuilder` (zero catch-all routes)
+/// and the generated OpenAPI 3.1 document (`GET /openapi.json` and `docs/public/openapi.json`).
+namespace lark_http
+
+/// OpenAPI tag group for a Lark HTTP route.
+@derive(Copy, Eq, Show)
+pub enum RouteTag {
+    System,
+    Household,
+    Remote,
+    Media,
+    Listening,
+}
+
+priv fn route_tag_name(t: RouteTag) -> str {
+    match t {
+        .System => "System",
+        .Household => "Household",
+        .Remote => "Remote",
+        .Media => "Media",
+        .Listening => "Listening",
+    }
+}
+
+/// One route registered on Lark's `:8765` HTTP server.
+@derive(Eq, Show)
+pub struct LarkRouteSpec {
+    pub id: u32,
+    pub method: http.Method,
+    pub path: str,
+    pub tag: RouteTag,
+    pub summary: str,
+    pub status: u16,
+    pub kind: http.RouteKind,
+    pub documented: bool,
+}
+
+priv fn make_spec(
+    id: u32,
+    method: http.Method,
+    path: str,
+    tag: RouteTag,
+    summary: str,
+    documented: bool = true,
+) -> LarkRouteSpec {
+    LarkRouteSpec {
+        id,
+        method,
+        path: path.clone(),
+        tag,
+        summary: summary.clone(),
+        status: 200u16,
+        kind: .Reply,
+        documented,
+    }
+}
+
+/// Returns the complete ordered route specification table for Lark's `:8765` HTTP server.
+pub fn lark_http_route_specs() -> Vec<LarkRouteSpec> {
+    [
+        // System & observability
+        make_spec(1u32, .Get, "/health", .System, "Server, speech, Delta Chat, and LLM auth health"),
+        make_spec(2u32, .Get, "/openapi.json", .System, "Generated OpenAPI 3.1 schema for Lark HTTP routes"),
+        make_spec(3u32, .Get, "/api/auth", .System, "Non-secret LLM provider authentication health"),
+        make_spec(4u32, .Get, "/api/metrics", .System, "Prometheus-formatted pkg/metrics counters and histograms"),
+        make_spec(5u32, .Get, "/api/status", .System, "Combined household, stations, terminals, weather, and auth status"),
+        make_spec(6u32, .Get, "/api/diagnostics", .System, "Detailed daemon, speech pipeline, and terminal diagnostics"),
+        make_spec(7u32, .Get, "/api/debug/audio", .System, "List 15-minute opt-in debug audio captures"),
+        make_spec(8u32, .Get, "/api/debug/audio/{id}", .System, "Download one opt-in debug audio WAV capture"),
+        make_spec(9u32, .Get, "/api/models", .System, "Inspect primary, fallback, and deep LLM model roles"),
+        make_spec(10u32, .Patch, "/api/models", .System, "Hot-swap primary, fallback, or deep model specs"),
+        make_spec(11u32, .Put, "/api/models", .System, "Hot-swap primary, fallback, or deep model specs", false),
+        make_spec(12u32, .Get, "/ota/*file", .System, "Serve local firmware OTA binary image", false),
+        // Household, stations, terminals, notes, and timers
+        make_spec(20u32, .Get, "/api/household", .Household, "Fetch household voice, weather, and Delta Chat metadata"),
+        make_spec(21u32, .Patch, "/api/household", .Household, "Update household voice or weather location"),
+        make_spec(22u32, .Put, "/api/household", .Household, "Update household voice or weather location", false),
+        make_spec(23u32, .Post, "/api/household/ask", .Household, "Ask the household assistant a text question"),
+        make_spec(24u32, .Post, "/api/household/reset", .Household, "Reset active household conversation history"),
+        make_spec(25u32, .Get, "/api/household/pair", .Household, "Fetch household Delta Chat pairing address and QR payload"),
+        make_spec(26u32, .Get, "/api/household/contacts", .Household, "List paired Delta Chat household contacts"),
+        make_spec(27u32, .Delete, "/api/household/contacts/{id}", .Household, "Remove a paired Delta Chat household contact"),
+        make_spec(28u32, .Post, "/api/broadcast", .Household, "Broadcast spoken audio to all online room stations"),
+        make_spec(29u32, .Post, "/api/intercom", .Household, "Send spoken intercom message to one station or all rooms"),
+        make_spec(30u32, .Get, "/api/stations", .Household, "List registered room stations"),
+        make_spec(31u32, .Post, "/api/stations", .Household, "Create a new room station"),
+        make_spec(32u32, .Get, "/api/stations/{id}", .Household, "Inspect a single room station"),
+        make_spec(33u32, .Patch, "/api/stations/{id}", .Household, "Update station name, owner, voice, or auto-listen"),
+        make_spec(34u32, .Put, "/api/stations/{id}", .Household, "Update station name, owner, voice, or auto-listen", false),
+        make_spec(35u32, .Delete, "/api/stations/{id}", .Household, "Delete a room station"),
+        make_spec(36u32, .Post, "/api/stations/{id}/say", .Household, "Speak text aloud on a room station"),
+        make_spec(37u32, .Post, "/api/stations/{id}/ask", .Household, "Ask the assistant in a station room context"),
+        make_spec(38u32, .Get, "/api/terminals", .Household, "List hardware terminals and live telemetry"),
+        make_spec(39u32, .Get, "/api/terminals/{id}", .Household, "Inspect a single hardware terminal"),
+        make_spec(40u32, .Patch, "/api/terminals/{id}", .Household, "Update hardware terminal metadata"),
+        make_spec(41u32, .Put, "/api/terminals/{id}", .Household, "Update hardware terminal metadata", false),
+        make_spec(42u32, .Delete, "/api/terminals/{id}", .Household, "Remove a hardware terminal record"),
+        make_spec(43u32, .Post, "/api/terminals/{id}/attach", .Household, "Attach a hardware terminal to a room station"),
+        make_spec(44u32, .Post, "/api/terminals/{id}/volume", .Household, "Set hardware terminal speaker volume (0-100)"),
+        make_spec(45u32, .Post, "/api/terminals/{id}/chime", .Household, "Play a chime on a hardware terminal"),
+        make_spec(46u32, .Post, "/api/terminals/{id}/power", .Household, "Send power or sleep command to a hardware terminal"),
+        make_spec(47u32, .Post, "/api/terminals/{id}/led", .Household, "Set hardware terminal LED or halo state"),
+        make_spec(48u32, .Get, "/api/memories", .Household, "List shared and per-station household notes"),
+        make_spec(49u32, .Post, "/api/memories", .Household, "Set, append, or remove a note with optimistic versioning"),
+        make_spec(50u32, .Delete, "/api/memories/{scope}/{key}", .Household, "Delete a household or station note"),
+        make_spec(51u32, .Get, "/api/timers", .Household, "List active household timers"),
+        make_spec(52u32, .Post, "/api/timers", .Household, "Create a one-shot or recurring timer"),
+        make_spec(53u32, .Patch, "/api/timers/{id}", .Household, "Update an existing household timer"),
+        make_spec(54u32, .Put, "/api/timers/{id}", .Household, "Update an existing household timer", false),
+        make_spec(55u32, .Delete, "/api/timers/{id}", .Household, "Cancel a household timer"),
+        make_spec(56u32, .Get, "/api/remote/tunnels", .Remote, "List configured remote tunnel endpoints"),
+        make_spec(57u32, .Post, "/api/remote/token", .Remote, "Issue a scoped /remote access token"),
+        // /remote blood-web SSR, SSE, PWA, assets, and JSON API
+        make_spec(60u32, .Get, "/remote", .Remote, "blood-web SSR + WASM hydrated control console (token-gated)"),
+        make_spec(61u32, .Post, "/remote/action", .Remote, "Zero-JS progressive-enhancement PRG form action", false),
+        LarkRouteSpec {
+            id: 62u32,
+            method: .Get,
+            path: "/remote/events",
+            tag: .Remote,
+            summary: "Server-Sent Events stream of household state and VoCat UI_STATE",
+            status: 200u16,
+            kind: .Sse,
+            documented: true,
+        },
+        make_spec(63u32, .Get, "/remote/pwa/manifest.webmanifest", .Remote, "Remote PWA web manifest", false),
+        make_spec(64u32, .Get, "/remote/pwa/manifest.json", .Remote, "Remote PWA web manifest alias", false),
+        make_spec(65u32, .Get, "/remote/pwa/icon.svg", .Remote, "Remote PWA Braun SVG icon", false),
+        make_spec(66u32, .Get, "/remote/{asset}", .Remote, "Versioned /remote static assets and vocat.wasm", false),
+        make_spec(70u32, .Get, "/remote/api/state", .Remote, "Full /remote household state snapshot"),
+        make_spec(71u32, .Get, "/remote/api/pair", .Remote, "Household Delta Chat pairing QR and contacts"),
+        make_spec(72u32, .Get, "/remote/api/history", .Remote, "Paginated in-person and Delta Chat conversation history"),
+        make_spec(73u32, .Get, "/remote/api/vocat/state", .Remote, "Live virtual VoCat UI_STATE payloads"),
+        make_spec(74u32, .Get, "/remote/api/calendar", .Remote, "Upcoming household calendar events"),
+        make_spec(75u32, .Post, "/remote/api/calendar", .Remote, "Create or update a household calendar event"),
+        make_spec(76u32, .Post, "/remote/api/calendar/parse", .Remote, "Parse free-text calendar entries"),
+        make_spec(77u32, .Post, "/remote/api/calendar/import_ics", .Remote, "Import RFC 5545 .ics VEVENT entries with RRULE support"),
+        make_spec(78u32, .Post, "/remote/api/calendar/import", .Remote, "Bulk import parsed calendar events"),
+        make_spec(79u32, .Delete, "/remote/api/calendar/{id}", .Remote, "Delete a household calendar event"),
+        make_spec(80u32, .Post, "/remote/api/say", .Remote, "Speak text on a station from /remote"),
+        make_spec(81u32, .Post, "/remote/api/broadcast", .Remote, "Broadcast text across rooms from /remote"),
+        make_spec(82u32, .Post, "/remote/api/intercom", .Remote, "Send spoken intercom message from /remote"),
+        make_spec(83u32, .Post, "/remote/api/station", .Remote, "Update station settings from /remote"),
+        make_spec(84u32, .Post, "/remote/api/household", .Remote, "Update household settings from /remote"),
+        make_spec(85u32, .Post, "/remote/api/volume", .Remote, "Adjust terminal volume from /remote"),
+        make_spec(86u32, .Post, "/remote/api/timers", .Remote, "Create a household timer from /remote"),
+        make_spec(87u32, .Delete, "/remote/api/timers/{id}", .Remote, "Cancel a household timer from /remote"),
+        make_spec(88u32, .Post, "/remote/api/memories", .Remote, "Create or update a note from /remote"),
+        make_spec(89u32, .Delete, "/remote/api/memories/{scope}/{key}", .Remote, "Delete a note from /remote"),
+        make_spec(90u32, .Post, "/remote/api/vocat/tap", .Remote, "Route a virtual VoCat dial tap"),
+        make_spec(91u32, .Post, "/remote/api/vocat/voice", .Remote, "Submit virtual VoCat recorded speech"),
+        make_spec(92u32, .Post, "/remote/api/revoke", .Remote, "Revoke the active /remote access token"),
+        // Media & TV casting
+        make_spec(100u32, .Get, "/remote/api/media", .Media, "Masked media sources, cast targets, and preferences"),
+        make_spec(101u32, .Get, "/remote/api/media/status", .Media, "Active media casting playback states"),
+        make_spec(102u32, .Get, "/remote/api/media/history", .Media, "Media playback history"),
+        make_spec(103u32, .Post, "/remote/api/media/search", .Media, "Search configured debrid and media sources"),
+        make_spec(104u32, .Post, "/remote/api/media/play", .Media, "Resolve and cast media to a target device"),
+        make_spec(105u32, .Post, "/remote/api/media/control", .Media, "Pause, resume, seek, or stop active cast playback"),
+        make_spec(106u32, .Post, "/remote/api/media/sources", .Media, "Save or update a media source"),
+        make_spec(107u32, .Post, "/remote/api/media/sources/move", .Media, "Reorder media source priority"),
+        make_spec(108u32, .Post, "/remote/api/media/sources/toggle", .Media, "Enable or disable a media source"),
+        make_spec(109u32, .Post, "/remote/api/media/sources/test", .Media, "Test media source credentials"),
+        make_spec(110u32, .Delete, "/remote/api/media/sources/{id}", .Media, "Delete a media source"),
+        make_spec(111u32, .Post, "/remote/api/media/discover", .Media, "Discover LAN DLNA, Cast, and AirPlay targets"),
+        make_spec(112u32, .Post, "/remote/api/media/targets", .Media, "Save or update a cast target"),
+        make_spec(113u32, .Post, "/remote/api/media/targets/move", .Media, "Reorder cast target priority"),
+        make_spec(114u32, .Post, "/remote/api/media/targets/toggle", .Media, "Enable or disable a cast target"),
+        make_spec(115u32, .Delete, "/remote/api/media/targets/{id}", .Media, "Delete a cast target"),
+        make_spec(116u32, .Post, "/remote/api/media/protocols/move", .Media, "Reorder cast protocol priority"),
+        make_spec(117u32, .Post, "/remote/api/media/prefs", .Media, "Save media casting preferences"),
+        make_spec(118u32, .Post, "/remote/api/media/airplay/pair/start", .Media, "Start AirPlay PIN pairing"),
+        make_spec(119u32, .Post, "/remote/api/media/airplay/pair/finish", .Media, "Finish AirPlay PIN pairing"),
+        make_spec(120u32, .Post, "/remote/api/media/airplay/pair/cancel", .Media, "Cancel AirPlay PIN pairing"),
+        make_spec(121u32, .Post, "/remote/api/media/youtube/login/start", .Media, "Start YouTube TV OAuth login"),
+        make_spec(122u32, .Post, "/remote/api/media/youtube/login/poll", .Media, "Poll YouTube TV OAuth login status"),
+        make_spec(123u32, .Post, "/remote/api/media/youtube/logout", .Media, "Sign out of YouTube TV"),
+        make_spec(124u32, .Post, "/remote/api/media/youtube/pair", .Media, "Pair a YouTube Lounge TV screen"),
+        make_spec(125u32, .Post, "/remote/api/media/youtube/search", .Media, "Search YouTube videos"),
+        make_spec(126u32, .Post, "/remote/api/media/youtube/feed", .Media, "Fetch YouTube feed items"),
+        make_spec(127u32, .Post, "/remote/api/media/youtube/play", .Media, "Cast a YouTube video to a paired TV"),
+        // Unified Listening (podcasts & audiobooks)
+        make_spec(140u32, .Get, "/remote/api/listen/history", .Listening, "Unified podcast and audiobook listening history"),
+        make_spec(141u32, .Post, "/remote/api/listen/search", .Listening, "Unified podcast and LibriVox/OpenLibrary audiobook search"),
+        make_spec(142u32, .Post, "/remote/api/listen/play_podcast", .Listening, "Play or resume a podcast in browser, TV, or VoCat"),
+        make_spec(143u32, .Post, "/remote/api/listen/play_audiobook", .Listening, "Play or resume a multi-file audiobook in browser, TV, or VoCat"),
+        make_spec(144u32, .Post, "/remote/api/listen/handoff", .Listening, "Hand off active playback between browser, TV, and VoCat"),
+        make_spec(145u32, .Post, "/remote/api/listen/progress", .Listening, "Persist listening progress checkpoint"),
+        make_spec(146u32, .Post, "/remote/api/listen/history/remove", .Listening, "Remove a listening history item"),
+    ]
+}
+
+/// Registers every Lark `:8765` HTTP route into `pkg/http`'s compiled radix `RouterBuilder`.
+pub fn register_lark_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    for spec in lark_http_route_specs() {
+        if spec.kind == .Sse {
+            b.add_stream(spec.method, spec.path, spec.id)?
+        } else {
+            b.add(spec.method, spec.path, spec.id)?
+        }
+    }
+}
+
+priv fn write_openapi_tag(mut w: std.json.Writer, tag: RouteTag, desc: str) {
+    w.begin_object()
+    w.field_str("name", route_tag_name(tag))
+    w.field_str("description", desc)
+    w.end_object()
+}
+
+priv fn openapi_response_desc(spec: LarkRouteSpec) -> str {
+    if spec.kind == .Sse {
+        "text/event-stream"
+    } else if spec.path == "/remote" {
+        "text/html SSR page"
+    } else if spec.path == "/api/metrics" {
+        "text/plain Prometheus metrics"
+    } else if spec.path == "/api/debug/audio/{id}" {
+        "audio/wav capture"
+    } else {
+        "JSON response"
+    }
+}
+
+/// Emits the complete OpenAPI 3.1 JSON document directly from `lark_http_route_specs()`,
+/// structured with Bloody-compatible tags, concise summaries, and server metadata.
+pub fn generate_openapi_json() -> str {
+    let specs = lark_http_route_specs()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("openapi", "3.1.0")
+    w.key("info")
+    w.begin_object()
+    w.field_str("title", "Lark HTTP API")
+    w.field_str("version", "0.41.0")
+    w.field_str(
+        "description",
+        "Local household voice & screen instrument HTTP API on :8765 generated from lark_http's pkg/http RouterBuilder table.",
+    )
+    w.end_object()
+    w.key("servers")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("url", "http://127.0.0.1:8765")
+    w.field_str("description", "Local household daemon")
+    w.end_object()
+    w.end_array()
+    w.key("tags")
+    w.begin_array()
+    write_openapi_tag(mut w, .System, "Daemon health, OpenAPI schema, Prometheus metrics, auth state, and live model switching.")
+    write_openapi_tag(mut w, .Household, "Stations, hardware terminals, intercom, timers, and shared household notes.")
+    write_openapi_tag(mut w, .Remote, "Token-gated blood-web SSR console, SSE stream, virtual VoCat, and ICS calendar import.")
+    write_openapi_tag(mut w, .Media, "Media sources, LAN cast target discovery, YouTube Lounge, and AirPlay pairing.")
+    write_openapi_tag(mut w, .Listening, "Unified podcast and audiobook search, playback, handoff, and listening history.")
+    w.end_array()
+    w.key("paths")
+    w.begin_object()
+    for i in 0u64..specs.len() {
+        let s_i = specs[i]
+        if !s_i.documented { continue }
+        let seen = for k in 0u64..i {
+            if specs[k].documented && specs[k].path == s_i.path {
+                break true
+            }
+        } else {
+            false
+        }
+        if seen { continue }
+        w.key(s_i.path)
+        w.begin_object()
+        for j in i..specs.len() {
+            let sp = specs[j]
+            if !sp.documented || sp.path != s_i.path { continue }
+            w.key(std.text.ascii_lower_str(http.method_name(sp.method)))
+            w.begin_object()
+            let tag_list: Vec<str> = [route_tag_name(sp.tag)]
+            w.field("tags", tag_list)
+            w.field_str("summary", sp.summary)
+            w.key("responses")
+            w.begin_object()
+            w.key("${sp.status}")
+            w.begin_object()
+            w.field_str("description", openapi_response_desc(sp))
+            w.end_object()
+            w.end_object()
+            w.end_object()
+        }
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}

@@ -978,3 +978,56 @@ test "abi_gen: pkg/abi generates valid C11 wire header with static layout assert
     assert hdr.contains("LarkAbiSensors")
     assert hdr.contains("_Static_assert")
 }
+
+test "cli: deterministic dispatch_cli_command under std.sys.Stdio.Capture and std.sys.Clock.Test" {
+    let client = LarkClient.new(CliConfig {
+        base_url: "http://127.0.0.1:8765",
+        token: "test-tok",
+    })
+    provide { std.sys.Host } {
+        provide {
+            std.sys.Stdio.Capture,
+            std.sys.Clock.Test,
+            http.Client.Stub(.empty()),
+        } {
+            http.ClientStubCtrl.add_route(http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/stations" },
+                reply: .Ok {
+                    status: 200u16,
+                    body: std.bytes.of_str(r#"{"stations":[{"id":"station-kitchen","name":"Kitchen","owner_name":"Alex","voice":"","effective_voice":"edwin","auto_listen":true,"online":true,"live_state":"idle","terminal_id":"vocat-1111","volume":75}]}"#),
+                },
+            })
+            http.ClientStubCtrl.add_route(http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/models" },
+                reply: .Ok {
+                    status: 200u16,
+                    body: std.bytes.of_str(r#"{"primary":"opencode-go/minimax-m2.7","fallback":"opencode/gemini-2.5-flash","deep":"opencode-go/glm-5","sources":{"primary":"default","fallback":"default","deep":"default"}}"#),
+                },
+            })
+
+            std.sys.Clock.TestControl.set_step(std.time.Duration { ns: 1_000_000i64 })
+            let t0 = std.sys.Clock.now()
+            std.sys.Clock.TestControl.advance(std.time.Duration { ns: 5_000_000_000i64 })
+            assert std.sys.Clock.now() >= t0 + 5_000_000_000u64
+
+            dispatch_cli_command(client, CliCommand.Help)?
+            let help_out = std.sys.Stdio.CaptureControl.stdout_text()?
+            assert help_out.contains("Lark household instrument CLI")
+            std.sys.Stdio.CaptureControl.clear_stdout()
+
+            dispatch_cli_command(client, CliCommand.Stations)?
+            let stations_out = std.sys.Stdio.CaptureControl.stdout_text()?
+            assert stations_out.contains("station-kitchen")
+            assert stations_out.contains("Kitchen")
+            assert stations_out.contains("vocat-1111")
+            std.sys.Stdio.CaptureControl.clear_stdout()
+
+            dispatch_cli_command(client, CliCommand.ModelsGet)?
+            let models_out = std.sys.Stdio.CaptureControl.stdout_text()?
+            assert models_out.contains("opencode-go/minimax-m2.7")
+            assert std.sys.Stdio.CaptureControl.stderr_text()?.is_empty()
+        }
+    }
+}

@@ -1008,3 +1008,50 @@ test "http: /remote caches static assets, serves gzip, emits modulepreload, and 
         }
     }
 }
+
+test "http: RouterBuilder canonical route table & OpenAPI 3.1 generation stay in sync" {
+    let b = http.RouterBuilder.new()
+    register_lark_routes(mut b)?
+    let router = b.compile()?
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+    assert router.match_bytes(.Get, "/health", mut spans) is .Found { param_count: 0u8, .. }
+    assert router.match_bytes(.Get, "/openapi.json", mut spans) is .Found { param_count: 0u8, .. }
+    assert router.match_bytes(.Post, "/api/stations/kitchen/say", mut spans) is .Found { param_count: 1u8, .. }
+    assert router.match_bytes(.Delete, "/api/memories/shared/groceries", mut spans) is .Found { param_count: 2u8, .. }
+    assert router.match_bytes(.Get, "/remote/events", mut spans) is .Found { param_count: 0u8, .. }
+    assert router.match_bytes(.Head, "/remote/events", mut spans) is .WrongMethod { .. }
+    assert router.match_bytes(.Post, "/remote/api/listen/handoff", mut spans) is .Found { param_count: 0u8, .. }
+    assert router.match_bytes(.Get, "/does/not/exist", mut spans) is .NotFound
+
+    let eps: Vec<http.Endpoint> = [
+        http.route_summary(spec.method, spec.path, spec.summary).with_status(spec.status)
+        for spec in lark_http_route_specs()
+        if spec.documented
+    ]
+    let std_doc = http.openapi(eps)
+    assert std_doc.contains("\"openapi\":\"3.1.0\"")
+    assert std_doc.contains("\"/health\"")
+    assert std_doc.contains("\"/openapi.json\"")
+    assert std_doc.contains("\"/remote/api/listen/handoff\"")
+
+    let rich_doc = generate_openapi_json()
+    let parsed = std.json.decode<std.json.Value>(rich_doc)?
+    let ver_str = match parsed.get_view("openapi") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    assert ver_str == "3.1.0"
+    assert parsed.get_view("paths").is_some()
+
+    // Verify docs/public/openapi.json matches every documented route path when present.
+    provide { std.sys.Host } {
+        let disk_opt: Option<str> = try std.sys.Fs.read_text("../docs/public/openapi.json")
+        if disk_opt is .Some(disk_doc) {
+            for spec in lark_http_route_specs() {
+                if spec.documented {
+                    assert disk_doc.contains("\"${spec.path}\"")
+                }
+            }
+        }
+    }
+}

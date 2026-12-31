@@ -617,7 +617,7 @@ test "end-to-end pure-Blood daemon: TCP v2 board, initial MSG_FRAME, /health, /a
         allow_http: true,
         allow_private_ips: true,
     }
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         provide {
             tls.Unaudited,
             std.Log.Null,
@@ -755,4 +755,75 @@ test "auto-ota: semver comparison, ESP header parser, and /proc/net/tcp peer ext
     let sample_proc = "  sl  local_address rem_address   st\n   0: 00000000:223E CC08A8C0:C001 01\n   1: 00000000:223E 0100007F:C002 01\n   2: 00000000:223D B708A8C0:C003 01\n"
     let peers = parse_proc_net_tcp_peers_for_port(sample_proc, 8766u16)
     assert peers.len() == 1u64 && peers[0u64] == "192.168.8.204"
+}
+
+test "daemon: pkg/watch detects file writes and classifies Auth/Remote/OTA targets" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("lark-watch-test-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let fw_dir = tmp.join("firmware")?
+        std.sys.Fs.make_dir_all(fw_dir)?
+        let w = watch.Watch.open(watch.Config {
+            ignore: ["*.tmp"],
+            coalesce_ms: 20u64,
+            gitignore: false,
+        })?
+        defer watch.Watch.close(move w)
+
+        let root_id_opt = w.attach(fw_dir)
+        assert root_id_opt is .Some(_)
+        let root_id = root_id_opt ?? 0u32
+        let resolved_fw = (try std.sys.Fs.resolve(fw_dir)).ok() ?? fw_dir
+        let roots: Vec<WatchedRoot> = [
+            WatchedRoot { root_id, dir: resolved_fw.clone(), cats: WATCH_CAT_OTA },
+        ]
+
+        let bin_file = std.path.join(resolved_fw, "lark.bin")
+        std.sys.Fs.write(bin_file, std.bytes.of_str("fw-bytes"))?
+
+        let batch: Vec<watch.Event> = []
+        let seen = false
+        for _ in 0u64..8u64 {
+            let n = w.next_batch(mut batch, 150u64)?
+            if n > 0u64 {
+                for ev in batch {
+                    if (classify_watch_event_cats(roots.view_of(), ev.path) & WATCH_CAT_OTA) != 0u8 {
+                        seen = true
+                    }
+                }
+                batch.clear()
+                if seen { break }
+            }
+        }
+        assert seen
+    }
+}
+
+test "daemon: std.sys.Clock.Test drives deterministic timing and AuthStore watch-mode zero-stat reload" {
+    provide { std.sys.Host } {
+        provide { std.sys.Clock.Test } {
+        let t0 = std.sys.Clock.now()
+        std.sys.Clock.TestControl.advance(std.time.Duration { ns: AUTO_OTA_RETRY_COOLDOWN_NS.to_i64() })
+        let t1 = std.sys.Clock.now()
+        assert t1 >= t0 + AUTO_OTA_RETRY_COOLDOWN_NS
+
+        let tmp = std.r#test.TempDir.with_prefix("lark-auth-watch-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cache = tmp.join("auth-cache.json")?
+        std.sys.Fs.write(cache, std.bytes.of_str(r#"{"anthropic":{"type":"key","key":"sk-v1"}}"#))?
+
+        let store = lark_llm.AuthStore.new()
+        store.cache_path = .Some(cache.clone())
+        assert store.reload_from_disk(true)
+        assert store.watch_dirs().len() == 1u64
+
+        // With watch_active enabled, reload_from_disk(false) skips stat() until mark_disk_dirty().
+        store.set_watch_active(true)
+        std.sys.Fs.write(cache, std.bytes.of_str(r#"{"anthropic":{"type":"key","key":"sk-v2-changed"}}"#))?
+        assert !store.reload_from_disk(false)
+        store.mark_disk_dirty()
+        assert store.reload_from_disk(false)
+        }
+    }
 }

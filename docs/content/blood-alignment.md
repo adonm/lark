@@ -21,7 +21,8 @@ Every Blood crate declares its exact capabilities in `package.blood`, and transi
 | Area | Current implementation | Status |
 | --- | --- | --- |
 | Storage | `pkg/bsqlite` WAL v2 (`lark_db`) | Adopted |
-| HTTP, SSE & rate limits | `pkg/http` `BoundServer` + `Client.Reactor`, `pkg/ratelimit` | Adopted |
+| HTTP, SSE & rate limits | `pkg/http` `BoundServer` + compiled `RouterBuilder` + `http.openapi` + `Client.Reactor`, `pkg/ratelimit` | Adopted |
+| Filesystem watching | `pkg/watch` (`inotify`/`epoll` in `lark_daemon/src/fs_watch.blood`, 0 C/libs) | Adopted |
 | Scheduling, config & cache | `pkg/schedule`, `pkg/cache`, `pkg/config`, `pkg/time` | Adopted |
 | SemVer & auto-OTA | `pkg/semver` (`Version.parse` + `cmp_precedence` in `lark_daemon`) | Adopted |
 | Compression, XML & audio | `pkg/lz4`, `std.compress.gzip`, `pkg/xml`, `pkg/audio`, `pkg/image` | Adopted |
@@ -46,7 +47,7 @@ Blood's built-in `pkg/tls` and `std.crypto` are unaudited pre-alpha implementati
 
 ## 4. Deterministic effect testing & zero-alloc budgets
 
-- **Fake effect layers over live I/O:** tests inject `provide { std.sys.MemFs, http.Client.Stub(...), ... }` and `std.r#test.TempDir` over real sockets or disk paths.
+- **Fake effect layers over live I/O:** tests inject `provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(...), ... }` and `std.r#test.TempDir` over real sockets or disk paths.
 - **Hot-path allocation guards:** real-time audio, wire framing (`lark_proto`), `lark_ui` state encoding, framebuffer blitting (`lark_pixel`), MP3/M4A header parsing (`lark_media`), ONNX pre-processing (`lark_onnx`), and Xtensa firmware OTA/ticker paths (`firmware/blood_fw`) carry `@budget(max_heap_allocs: 0)` checks.
 - **Model checking:** `pkg/verify` BFS state-space exploration verifies capture/playback/barge-in, board UI FSM, optimistic DB versioning, media proxy cache/HLS eviction, audiobook multi-file queues, and OAuth refresh monotonicity.
 
@@ -54,8 +55,8 @@ Blood's built-in `pkg/tls` and `std.crypto` are unaudited pre-alpha implementati
 
 Lark's `/remote` UI renders on the server via `pkg/web` (`View`/`Document`/`IslandHost`) and hydrates in place from `lark_wasm` (`vocat.wasm`) through two tiny runtime bridges (`blood-dom.js` and `blood-canvas2d.js`), with Listen UI state and dispatch living in `lark_wasm` and `assets/remote/remote-hook.js` scoped to browser hardware APIs (WebAudio mic/playback, SSE, and `<audio>` hooks).
 
-## 6. Next alignment opportunities
+## 6. Event-driven watching & generated API contract (Completed)
 
-- Adopt `pkg/watch` (`inotify`/`epoll`) to replace `stat()` mtime polling in `AuthStore`, static `/remote` assets, and background auto-OTA.
-- Migrate `lark_http/src/server.blood` from catch-all routing to `pkg/http`'s `RouterBuilder` + generated OpenAPI schema so `docs/public/openapi.json` is emitted directly from route definitions.
-- Adopt `std.sys.Clock.Test` and `std.sys.Stdio.Capture` in CLI/daemon test suites and split high-complexity CLI parser functions.
+- **`pkg/watch` (`inotify`/`epoll`):** `lark_daemon/src/fs_watch.blood` (confined to `lark_daemon` via `blood/bandage.toml`) watches credential, `/remote` asset, and firmware build directories with zero external libraries—eliminating steady-state `stat()` polling in `AuthStore` and `RemoteAssetCache` and waking background auto-OTA instantaneously.
+- **Compiled `pkg/http` `RouterBuilder` & generated OpenAPI 3.1:** `lark_http/src/routes.blood` registers every `:8765` route explicitly in `http.RouterBuilder` (zero catch-all `/*rest`) and emits `GET /openapi.json`, `larkd --print-openapi`, and `docs/public/openapi.json` from the same canonical table (sync-verified in `http_tests.blood`).
+- **Deterministic CLI/daemon test layers & parser hygiene:** CLI and daemon tests inject `std.sys.Clock.Test`, `std.sys.Stdio.Capture`, and `http.Client.Stub`, and `lark_cli/src/main.blood` has zero functions above Bandage's cognitive complexity limit.

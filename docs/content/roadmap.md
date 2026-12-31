@@ -3,7 +3,7 @@ title: Roadmap
 description: Completed Blood-native engineering roadmap across 15-crate decomposition, pure-Blood runtime, first-party platform alignment, and KALLSUP Rev K hardware.
 ---
 
-All four phases of Lark's Blood-native architectural alignment roadmap have been **shipped on Blood `0.0.28`**.
+All five phases of Lark's Blood-native architectural alignment roadmap are **complete and shipped on Blood `0.0.28`**.
 
 ## Phase 1 — Blood workspace decomposition & zero-advice hygiene ✅
 
@@ -32,3 +32,9 @@ All four phases of Lark's Blood-native architectural alignment roadmap have been
 - **Firmware Blood expansion (`firmware/blood_fw/` → 5,420 LOC):** Migrated OTA HTTP header/range/app-desc validation & upload FSM (`ota.blood`), power/battery policy, telemetry formatting, and peripheral FSMs into Xtensa LX7 Blood (`0` `bandage --fail-on warn` findings, `18/18` tests, C11 ABI smoke verified).
 - **Lark KALLSUP Rev K board target (`firmware/boards/kallsup/`):** Parameterized `firmware/CMakeLists.txt` (`LARK_BOARD=vocat|kallsup`) and added the Waveshare `ESP32-S3-Touch-LCD-1.85C` V2 BSP with TCA9554, ST77916 QSPI, CST816S, ES8311/ES7210/NS4150B, Seesaw `0x36` rotary crown (`INPUT_KIND_ROTARY_DELTA = 6`), GPIO43 mute switch, and GPIO44 12-LED `SK6812RGBW` warm halo.
 - **Household polish:** Added RFC 5545 `.ics` calendar import (`POST /remote/api/calendar/import_ics` + auto-detection in bulk paste), cross-device listening handoff (`POST /remote/api/listen/handoff`), and zero-LLM `ListenResume` local voice fast-paths.
+
+## Phase 5 — Event-driven `pkg/watch`, compiled `RouterBuilder` & deterministic tests ✅
+
+- **Event-driven `pkg/watch` (`inotify`/`epoll`):** `lark_daemon/src/fs_watch.blood` (confined to `lark_daemon` via `blood/bandage.toml`, zero external libs) replaces steady-state `stat()` mtime polling in `AuthStore` and `RemoteAssetCache` and wakes background auto-OTA immediately on firmware builds.
+- **Compiled `pkg/http` `RouterBuilder` & generated OpenAPI 3.1:** `lark_http/src/routes.blood` drives both `http.RouterBuilder` (zero catch-all `/*rest`) and the live OpenAPI 3.1 schema served at `GET /openapi.json`, emitted by `larkd --print-openapi`, and published directly into Bloody's API reference pages.
+- **Deterministic test layers & CLI parser hygiene:** `lark_cli` and `lark_daemon` tests inject `std.sys.Clock.Test`, `std.sys.Stdio.Capture`, and `http.Client.Stub`, and `lark_cli/src/main.blood` carries zero Bandage complexity warnings.

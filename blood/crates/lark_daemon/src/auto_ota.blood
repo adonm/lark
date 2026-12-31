@@ -97,6 +97,18 @@ pub fn semver_is_newer(target: str, current: str) -> bool {
     semver.Version.cmp_precedence(t, c) == .Greater
 }
 
+/// Returns candidate directories monitored by `pkg/watch` for new `lark.bin` firmware builds.
+priv fn auto_ota_watch_dirs(data_dir: str, repo_dir: str) -> Vec<str> {
+    let dirs: Vec<str> = []
+    if !data_dir.trim().is_empty() {
+        dirs.push(std.path.join(data_dir, "firmware"))
+    }
+    if !repo_dir.trim().is_empty() {
+        dirs.push(std.path.join(std.path.join(repo_dir, "firmware"), "build"))
+    }
+    dirs
+}
+
 priv fn find_latest_firmware_image(data_dir: str, repo_dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
     let candidates: Vec<str> = []
     if !data_dir.trim().is_empty() {
@@ -211,6 +223,7 @@ priv fn run_auto_ota_loop(
         allow_private_ips: true,
     }
     let attempted: std.Map<str, u64> = std.Map.new()
+    let seen_wake: u64 = ota_wake_seq_load(flags)
 
     provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(lan_http_cfg) } {
         while !flags_stopping(flags) {
@@ -253,7 +266,8 @@ priv fn run_auto_ota_loop(
                     }
                 }
             }
-            if wait_stop_slice(flags, AUTO_OTA_POLL_NS) {
+            seen_wake = ota_wake_seq_load(flags)
+            if wait_stop_or_ota_wake(flags, AUTO_OTA_POLL_NS, seen_wake) {
                 break
             }
         }

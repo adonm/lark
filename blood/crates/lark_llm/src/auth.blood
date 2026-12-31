@@ -93,6 +93,8 @@ pub struct AuthStore {
     pub cache_path: Option<str> = .None,
     priv env_creds: Map<str, StoredCredential> = Map.new(),
     priv disk_sig: u64 = 0u64,
+    priv watch_active: bool = false,
+    priv watch_dirty: bool = false,
 }
 
 /// Parses one OpenCode credential JSON blob (`{ type: "key"|"api", key }` or `{ type: "oauth", ... }`).
@@ -327,10 +329,49 @@ priv fn compute_disk_sig(store: AuthStore) -> u64 needs { std.sys.Fs } {
 /// Reloads credentials from `opencode.db`, `auth.json`, and `auth-cache.json` whenever
 /// any file fingerprint changes (or unconditionally when `force` is true). Preserves
 /// environment-variable credentials and any fresher in-memory refreshed OAuth tokens.
+/// Enables or disables event-driven filesystem watch mode (e.g. `pkg/watch` in `lark_daemon`).
+/// When active, `reload_from_disk(false)` skips `stat()` polling unless `mark_disk_dirty()` ran.
+pub fn AuthStore.set_watch_active(mut store: AuthStore, active: bool) {
+    store.watch_active = active
+}
+
+/// Marks on-disk credential files dirty after a `pkg/watch` event so the next reload reads them.
+pub fn AuthStore.mark_disk_dirty(mut store: AuthStore) {
+    store.watch_dirty = true
+}
+
+/// Returns deduplicated parent directories of the credential files tracked by `store`.
+pub fn AuthStore.watch_dirs(store: AuthStore) -> Vec<str> {
+    let out: Vec<str> = []
+    let paths: Vec<Option<str>> = [
+        store.opencode_db_path.clone(),
+        store.auth_json_path.clone(),
+        store.cache_path.clone(),
+    ]
+    for p_opt in paths {
+        if p_opt is .Some(p) && !p.trim().is_empty() {
+            if (try std.path.parent(p)) is .Ok(parent) && !parent.trim().is_empty() {
+                let already = for d in out {
+                    if d == parent { break true }
+                } else {
+                    false
+                }
+                if !already {
+                    out.push(parent)
+                }
+            }
+        }
+    }
+    out
+}
 pub fn AuthStore.reload_from_disk(mut store: AuthStore, force: bool = false) -> bool needs { std.sys.Fs } {
     if store.opencode_db_path.is_none() && store.auth_json_path.is_none() && store.cache_path.is_none() {
         return false
     }
+    if !force && store.watch_active && !store.watch_dirty {
+        return false
+    }
+    store.watch_dirty = false
     let sig = compute_disk_sig(store)
     if !force && sig == store.disk_sig {
         return false

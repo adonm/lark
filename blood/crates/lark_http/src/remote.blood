@@ -103,6 +103,7 @@ pub struct CachedRemoteAsset {
     pub path: str,
     pub len: u64,
     pub mtime_ns: i64,
+    pub watch_gen: u64 = 0u64,
     pub raw: Vec<u8>,
     pub gzip: Vec<u8>,
     pub tag: str,
@@ -111,11 +112,27 @@ pub struct CachedRemoteAsset {
 /// Process-lifetime in-memory cache of `/remote` static assets keyed by filename + data_dir.
 pub struct RemoteAssetCache {
     pub entries: Map<str, CachedRemoteAsset>,
+    pub watch_active: bool = false,
+    pub watch_gen: u64 = 0u64,
 }
 
 /// Creates an empty `/remote` static asset cache.
 pub fn RemoteAssetCache.new() -> RemoteAssetCache {
-    RemoteAssetCache { entries: Map.new() }
+    RemoteAssetCache { entries: Map.new(), watch_active: false, watch_gen: 0u64 }
+}
+
+/// Returns candidate directories holding `/remote` static assets and `vocat.wasm` for `pkg/watch`.
+pub fn remote_asset_watch_dirs(data_dir: str) -> Vec<str> {
+    let dirs: Vec<str> = []
+    if !data_dir.trim().is_empty() {
+        dirs.push(std.path.join(data_dir, "remote"))
+        dirs.push(std.path.join(data_dir, "bin"))
+    }
+    dirs.push("assets/remote")
+    dirs.push("../assets/remote")
+    dirs.push("blood/bin")
+    dirs.push("bin")
+    dirs
 }
 
 /// Returns `true` when the client's `Accept-Encoding` header advertises `gzip`.
@@ -171,14 +188,33 @@ priv fn ensure_cached_remote_asset(
     filename: str,
 ) -> Option<str> needs { std.sys.Fs } {
     let key = asset_cache_key(data_dir, filename)
+    // When pkg/watch owns invalidation, return warm entries in zero stat() syscalls.
+    let (fast_hit, cur_gen): (Option<str>, u64) = Shared.with_mutex(cache) { c =>
+        let gen = c.watch_gen
+        if c.watch_active {
+            if c.entries.get_view(key) is .Some(e) && e.watch_gen == gen {
+                (.Some(e.tag.clone()), gen)
+            } else {
+                (.None, gen)
+            }
+        } else {
+            (.None, gen)
+        }
+    }
+    if fast_hit is .Some(tag) {
+        return .Some(tag)
+    }
     if find_remote_disk_asset_stat(data_dir, filename) is .Some((path, len, mtime_ns)) {
         let hit: Option<str> = Shared.with_mutex(cache) { mut c =>
-            if c.entries.get_view(key) is .Some(e) {
-                if e.path == path && e.len == len && e.mtime_ns == mtime_ns {
-                    Option.Some(e.tag.clone())
-                } else {
-                    Option.None
+            if c.entries.get_view(key) is .Some(e) && e.path == path && e.len == len && e.mtime_ns == mtime_ns {
+                let tag = e.tag.clone()
+                if e.watch_gen != cur_gen {
+                    if c.entries.remove(key) is .Some(old) {
+                        old.watch_gen = cur_gen
+                        c.entries.insert(key.clone(), move old)
+                    }
                 }
+                Option.Some(tag)
             } else {
                 Option.None
             }
@@ -195,6 +231,7 @@ priv fn ensure_cached_remote_asset(
                     path,
                     len,
                     mtime_ns,
+                    watch_gen: cur_gen,
                     raw: move raw,
                     gzip: move gzip,
                     tag: tag.clone(),
@@ -214,6 +251,7 @@ priv fn ensure_cached_remote_asset(
             path,
             len: raw_len,
             mtime_ns: 0i64,
+            watch_gen: cur_gen,
             raw: move raw,
             gzip: move gzip,
             tag: tag.clone(),

@@ -31,6 +31,7 @@ pub linear struct HttpHandle {
     priv inner: http.ServerHandle,
     priv ready: Shared<ReadySync>,
     priv router: lark_core.Router,
+    priv asset_cache: Shared<Mutex<RemoteAssetCache>>,
 }
 
 /// Shares another handle referencing the same `HttpServer`.
@@ -39,6 +40,22 @@ pub fn HttpHandle.share(h: HttpHandle) -> HttpHandle {
         inner: h.inner.share(),
         ready: h.ready.share(),
         router: h.router.share(),
+        asset_cache: h.asset_cache.share(),
+    }
+}
+
+/// Enables or disables event-driven `pkg/watch` invalidation on the `/remote` asset cache.
+pub fn HttpHandle.set_remote_asset_watch(h: HttpHandle, active: bool) {
+    Shared.with_mutex(h.asset_cache) { mut c =>
+        c.watch_active = active
+        c.watch_gen = c.watch_gen.wrapping_add(1u64)
+    }
+}
+
+/// Bumps the `/remote` asset cache generation after a `pkg/watch` filesystem change or overflow.
+pub fn HttpHandle.invalidate_remote_assets(h: HttpHandle) {
+    Shared.with_mutex(h.asset_cache) { mut c =>
+        c.watch_gen = c.watch_gen.wrapping_add(1u64)
     }
 }
 
@@ -90,9 +107,10 @@ pub fn HttpHandle.wait_timeout(h: HttpHandle, timeout_ns: u64) -> bool {
 
 /// Releases this `HttpHandle`, freeing control resources on the last reference.
 pub fn HttpHandle.release(move h: HttpHandle) needs { std.sys.Fs, std.sys.Net } {
-    let HttpHandle { inner, ready, router } = move h
+    let HttpHandle { inner, ready, router, asset_cache } = move h
     inner.release()
     Shared.release_with(move ready) { move rs => release_ready_sync(move rs) }
+    Shared.release_mutex(move asset_cache)
     lark_core.Router.release(move router)
 }
 
@@ -149,6 +167,7 @@ pub linear struct HttpServer {
     priv config: HttpConfig,
     priv router: lark_core.Router,
     priv limiters: Shared<ApiLimiters>,
+    priv asset_cache: Shared<Mutex<RemoteAssetCache>>,
 }
 
 priv fn parse_bind_addr(host: str, port: u16) -> std.sys.SocketAddr fails { std.sys.IoError } {
@@ -232,6 +251,7 @@ pub fn HttpServer.start(
         config: config.clone(),
         router: move router,
         limiters: Shared.new(new_api_limiters(config)),
+        asset_cache: Shared.new_mutex(RemoteAssetCache.new()),
     }
 }
 
@@ -246,6 +266,7 @@ pub fn HttpServer.handle(srv: HttpServer) -> HttpHandle {
         inner: srv.handle.share(),
         ready: srv.ready.share(),
         router: srv.router.share(),
+        asset_cache: srv.asset_cache.share(),
     }
 }
 
@@ -288,7 +309,7 @@ pub fn release_slot(move slot: Shared<Mutex<Option<HttpServer>>>) needs { std.sy
 
 /// Closes an unserved `HttpServer`, releasing its listener socket, rate limiters, and `Router`.
 pub fn HttpServer.close(move srv: HttpServer) needs { std.sys.Net, std.sys.Fs } {
-    let HttpServer { bound, handle, ready, router, limiters, .. } = move srv
+    let HttpServer { bound, handle, ready, router, limiters, asset_cache, .. } = move srv
     handle.shutdown()
     let _ = router.notify()
     bound.close()
@@ -296,6 +317,7 @@ pub fn HttpServer.close(move srv: HttpServer) needs { std.sys.Net, std.sys.Fs } 
     mark_ready_sync(ready)
     Shared.release_with(move ready) { move rs => release_ready_sync(move rs) }
     Shared.release(move limiters)
+    Shared.release_mutex(move asset_cache)
     lark_core.Router.release(move router)
 }
 
@@ -515,22 +537,7 @@ priv layer LarkExchange(
     needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel } {
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        let methods: [http.Method; 7] = [
-            http.Method.Get,
-            http.Method.Head,
-            http.Method.Post,
-            http.Method.Put,
-            http.Method.Patch,
-            http.Method.Delete,
-            http.Method.Options,
-        ]
-        let rid: u32 = 1u32
-        for m in methods {
-            b.add(m, "/", rid)?
-            rid += 1u32
-            b.add(m, "/*rest", rid)?
-            rid += 1u32
-        }
+        register_lark_routes(mut b)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -698,12 +705,13 @@ priv fn run_sse_notifier_watcher(
 /// Runs the `pkg/http` `BoundServer` reactor and SSE change-notifier until `shutdown()`.
 pub fn HttpServer.serve(move srv: HttpServer)
     needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel } {
-    let HttpServer { bound, handle, ready, config, router, limiters } = move srv
+    let HttpServer { bound, handle, ready, config, router, limiters, asset_cache } = move srv
     defer {
         mark_ready_sync(ready)
         handle.release()
         Shared.release_with(move ready) { move rs => release_ready_sync(move rs) }
         Shared.release(move limiters)
+        Shared.release_mutex(move asset_cache)
         lark_core.Router.release(move router)
     }
 
@@ -713,8 +721,6 @@ pub fn HttpServer.serve(move srv: HttpServer)
     defer Shared.release_mutex_with(move pair_slot) { move opt =>
         if move opt is .Some(sess) { lark_core.airplay_pair_cancel(move sess) }
     }
-    let asset_cache: Shared<Mutex<RemoteAssetCache>> = Shared.new_mutex(RemoteAssetCache.new())
-    defer Shared.release_mutex(move asset_cache)
     let sse_cache: Shared<Mutex<SseRenderCache>> = Shared.new_mutex(SseRenderCache {
         version: 0u64,
         state_json: "",

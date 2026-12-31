@@ -45,6 +45,11 @@ only_from = ["lark_daemon"]
 reason = "Vulkan compute device lifecycle belongs in lark_daemon startup"
 
 [[boundary]]
+to = "watch"
+only_from = ["lark_daemon"]
+reason = "OS filesystem watching (inotify/epoll) belongs in lark_daemon"
+
+[[boundary]]
 to = "deltachat"
 only_from = ["lark_core", "lark_daemon"]
 reason = "Delta Chat transport belongs in lark_core / lark_daemon"

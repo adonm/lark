@@ -58,9 +58,11 @@ priv struct DaemonFlags {
     stopping: std.sync.Atomic<bool>,
     ready: std.sync.Atomic<bool>,
     done: std.sync.Atomic<bool>,
+    ota_wake_seq: std.sync.Atomic<u64>,
     stop_flag: std.sync.WaitFlag,
     ready_flag: std.sync.WaitFlag,
     done_flag: std.sync.WaitFlag,
+    ota_wake_flag: std.sync.WaitFlag,
 }
 
 priv fn new_daemon_flags(http_port: u16, edge_port: u16) -> DaemonFlags {
@@ -70,17 +72,40 @@ priv fn new_daemon_flags(http_port: u16, edge_port: u16) -> DaemonFlags {
         stopping: std.sync.Atomic.new(false),
         ready: std.sync.Atomic.new(false),
         done: std.sync.Atomic.new(false),
+        ota_wake_seq: std.sync.Atomic.new(0u64),
         stop_flag: std.sync.WaitFlag.new(),
         ready_flag: std.sync.WaitFlag.new(),
         done_flag: std.sync.WaitFlag.new(),
+        ota_wake_flag: std.sync.WaitFlag.new(),
     }
 }
 
 priv fn release_daemon_flags(move flags: DaemonFlags) {
-    let DaemonFlags { stop_flag, ready_flag, done_flag, .. } = move flags
+    let DaemonFlags { stop_flag, ready_flag, done_flag, ota_wake_flag, .. } = move flags
     std.sync.WaitFlag.close(move stop_flag)
     std.sync.WaitFlag.close(move ready_flag)
     std.sync.WaitFlag.close(move done_flag)
+    std.sync.WaitFlag.close(move ota_wake_flag)
+}
+
+priv fn ota_wake_seq_load(flags: view Shared<DaemonFlags>) -> u64 {
+    Shared.with(flags) { f => f.ota_wake_seq.load(.Acquire) }
+}
+
+priv fn notify_ota_wake(flags: view Shared<DaemonFlags>) {
+    Shared.with(flags) { f =>
+        let _ = f.ota_wake_seq.fetch_add(1u64, .AcqRel)
+        f.ota_wake_flag.notify_all()
+    }
+}
+
+priv fn wait_stop_or_ota_wake(flags: view Shared<DaemonFlags>, timeout_ns: u64, seen_seq: u64) -> bool {
+    Shared.with(flags) { f =>
+        if f.stopping.load(.Acquire) { return true }
+        if f.ota_wake_seq.load(.Acquire) != seen_seq { return false }
+        let _ = f.ota_wake_flag.wait_timeout(timeout_ns)
+        f.stopping.load(.Acquire)
+    }
 }
 
 priv fn flags_stopping(flags: view Shared<DaemonFlags>) -> bool {
@@ -105,6 +130,7 @@ priv fn signal_daemon_stop(
     Shared.with(flags) { f =>
         f.stopping.store(true, .Release)
         f.stop_flag.notify_all()
+        f.ota_wake_flag.notify_all()
     }
     http_handle.shutdown()
     proxy_handle.shutdown()
@@ -1322,7 +1348,7 @@ priv fn run_dc_supervisor(
 /// `DaemonHandle.shutdown()` is invoked, cleanly joining all background tasks and
 /// closing every linear resource before returning.
 pub fn Daemon.run(move d: Daemon)
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel } {
+    needs { std.Log, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel } {
     let Daemon { config, router, edge, edge_runner, http_srv, http_handle, proxy_srv, proxy_handle, flags } = move d
     defer {
         Shared.with(flags) { f =>
@@ -1382,6 +1408,10 @@ pub fn Daemon.run(move d: Daemon)
     defer release_router_slot(move router_dc_slot)
     let router_ota_slot: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
     defer release_router_slot(move router_ota_slot)
+    let router_watch_slot: Shared<Mutex<Option<lark_core.Router>>> = Shared.new_mutex(.Some(router.share()))
+    defer release_router_slot(move router_watch_slot)
+    let http_watch_slot: Shared<Mutex<Option<lark_http.HttpHandle>>> = Shared.new_mutex(.Some(http_handle.share()))
+    defer release_http_handle_slot(move http_watch_slot)
 
     let edge_port = edge.bound_port()
     let http_port = http_handle.bound_port()
@@ -1396,6 +1426,7 @@ pub fn Daemon.run(move d: Daemon)
         let t_dc = fork { run_dc_supervisor(config.clone(), edge_dc_slot.share(), router_dc_slot.share(), flags.share()) }
         let t_mdns = fork { run_mdns_announcer(edge_port, http_port, flags.share()) }
         let t_ota = fork { run_auto_ota_loop(config.clone(), edge_port, router_ota_slot.share(), flags.share()) }
+        let t_fswatch = fork { run_fs_watch_loop(config.clone(), router_watch_slot.share(), http_watch_slot.share(), flags.share()) }
 
         let _ = http_handle.wait_ready(5_000_000_000u64)
         Shared.with(flags) { f =>
@@ -1426,6 +1457,7 @@ pub fn Daemon.run(move d: Daemon)
         std.tasks.Task.join_ok(move t_timers)
         std.tasks.Task.join_ok(move t_weather)
         std.tasks.Task.join_ok(move t_mdns)
+        std.tasks.Task.join_ok(move t_fswatch)
         std.tasks.Task.join_ok(move t_ota)
         std.tasks.Task.join_ok(move t_dc)
         std.tasks.Task.join_ok(move t_speech)
@@ -1445,7 +1477,7 @@ pub fn Daemon.run(move d: Daemon)
 
 /// Takes and runs a `Daemon` out of a shared slot (designed for `fork { run_daemon_slot(slot.share()) }`).
 pub fn run_daemon_slot(move slot: Shared<Mutex<Option<Daemon>>>)
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel } {
+    needs { std.Log, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel } {
     let taken = Shared.with_mutex(slot) { mut opt => std.mem.replace(mut opt, .None) }
     release_daemon_slot(move slot)
     if move taken is .Some(d) {

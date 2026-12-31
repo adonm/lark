@@ -1150,3 +1150,56 @@ pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_l
         std.json.encode(router.listen_history(LISTEN_HISTORY_LLM_LIMIT))
     }
 }
+
+/// Returns deduplicated parent directories for credential files tracked by `Router`'s `AuthStore`.
+pub fn Router.auth_watch_dirs(r: Router) -> Vec<str> {
+    Shared.with_mutex(r.state) { st =>
+        match st.auth_store {
+            .Some(a) => a.watch_dirs(),
+            .None => [],
+        }
+    }
+}
+
+/// Enables or disables `pkg/watch` event-driven mode on `Router`'s `AuthStore` and `Brain`.
+pub fn Router.set_auth_watch_active(r: Router, active: bool) {
+    Shared.with_mutex(r.brain_slot) { mut bs =>
+        let b_slot = std.mem.replace(mut bs.brain, .None)
+        if move b_slot is .Some(b) {
+            b.auth.set_watch_active(active)
+            let prev = std.mem.replace(mut bs.brain, .Some(move b))
+            if move prev is .Some(extra) { lark_llm.Brain.close(move extra) }
+        }
+    }
+    Shared.with_mutex(r.state) { mut st =>
+        let a_slot = std.mem.replace(mut st.auth_store, .None)
+        if move a_slot is .Some(a) {
+            a.set_watch_active(active)
+            st.auth_store = .Some(move a)
+        }
+    }
+}
+
+/// Marks credential files dirty after a `pkg/watch` event and reloads `Router`'s `AuthStore`.
+pub fn Router.notify_auth_disk_changed(r: Router) -> bool needs { std.sys.Fs } {
+    Shared.with_mutex(r.brain_slot) { mut bs =>
+        let b_slot = std.mem.replace(mut bs.brain, .None)
+        if move b_slot is .Some(b) {
+            b.auth.mark_disk_dirty()
+            let prev = std.mem.replace(mut bs.brain, .Some(move b))
+            if move prev is .Some(extra) { lark_llm.Brain.close(move extra) }
+        }
+    }
+    Shared.with_mutex(r.state) { mut st =>
+        let a_slot = std.mem.replace(mut st.auth_store, .None)
+        match move a_slot {
+            .Some(a) => {
+                a.mark_disk_dirty()
+                let changed = a.reload_from_disk(false)
+                st.auth_store = .Some(move a)
+                changed
+            }
+            .None => false,
+        }
+    }
+}

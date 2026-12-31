@@ -28,7 +28,7 @@ priv fn run_cli_daemon(
     flags: CliFlags,
     move sig_watcher: Option<std.sys.SignalWatcher>,
 ) -> u8
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel } {
+    needs { std.Log, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.Client, lark_media.MediaFetcher, onnx.GpuAccel } {
     defer close_signal_watcher_opt(move sig_watcher)
 
     let cfg_res = if flags.data_dir.is_some() {
@@ -133,6 +133,14 @@ pub fn main() -> u8 {
             return 0u8
         }
 
+        if flags.print_openapi {
+            if (try std.sys.Stdio.write_out("${lark_http.generate_openapi_json()}\n")) is .Err(std.sys.IoError { kind, .. }) {
+                std.sys.Stdio.eprintln("larkd: write openapi failed: ${kind.message()}")
+                return 1u8
+            }
+            return 0u8
+        }
+
         // Open signal watcher BEFORE PoolTasks spawns worker threads so every Linux
         // worker thread inherits the blocked SIGINT/SIGTERM mask for signalfd delivery.
         let sig_watcher: Option<std.sys.SignalWatcher> =
@@ -156,7 +164,7 @@ pub fn main() -> u8 {
                 std.tasks.Tasks = std.tasks.PoolTasks,
                 http.DnsLookup,
             } {
-                provide { std.Unsafe } {
+                provide { std.Unsafe, std.os.Libc } {
                     provide { lark_vk.VkDriver } {
                         match lark_vk.VulkanAccel.try_open() {
                             .Some(vk) => {
@@ -185,7 +193,7 @@ priv fn run_daemon_with_http_reactor(
     move sig_watcher: Option<std.sys.SignalWatcher>,
     reactor_cfg: http.ClientReactorConfig,
 ) -> u8
-    needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.HostLookup, onnx.GpuAccel } {
+    needs { std.Log, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, http.HostLookup, onnx.GpuAccel } {
     let sig_slot: Option<std.sys.SignalWatcher> = move sig_watcher
     let exit_code = try {
         provide {

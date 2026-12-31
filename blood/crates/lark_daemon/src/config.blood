@@ -63,6 +63,7 @@ pub struct RuntimeConfig {
 pub struct CliFlags {
     pub show_help: bool = false,
     pub show_version: bool = false,
+    pub print_openapi: bool = false,
     pub host: Option<str> = .None,
     pub port: Option<u16> = .None,
     pub edge_host: Option<str> = .None,
@@ -324,6 +325,11 @@ pub fn parse_cli_flags(args: [str]) -> CliFlags fails { ConfigError } {
         }
         if raw == "-V" || raw == "--version" {
             flags.show_version = true
+            i += 1u64
+            continue
+        }
+        if raw == "--print-openapi" {
+            flags.print_openapi = true
             i += 1u64
             continue
         }

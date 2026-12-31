@@ -47,8 +47,8 @@ graph TD
 | `lark_llm` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | Direct TLS SSE LLM client, `AuthStore`, 11 tools, `lark_web`. Touches only `lark_db` and HTTPS. |
 | `lark_media` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | None | Sole consumer of `korotkoff` (MP3/FLAC/Ogg/WAV), M4A/M4B demuxing, and `tls12` upstream fallback. |
 | `lark_core` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | `Router`, `pkg/metrics`, linear `LarkTracer` (`pkg/otel`), fast-paths, weather, calendar/ICS, `bloodstream`, Delta Chat. |
-| `lark_http` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | `BoundServer` HTTP `:8765`, `pkg/ratelimit`, caching LAN media proxy (sole `bs_remux` consumer), `/remote` SSR/SSE. |
-| `lark_daemon` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | `lark_vk` (`allow_ffi`) | Thin `larkd` entrypoint; sole server crate importing `lark_vk`, `pkg/semver` auto-OTA, and `otel.http` export. |
+| `lark_http` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | `BoundServer` + compiled `RouterBuilder` `:8765`, generated OpenAPI 3.1, `pkg/ratelimit`, LAN media proxy (`bs_remux`), `/remote` SSR/SSE. |
+| `lark_daemon` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | `lark_vk`, `watch` (`allow_ffi`) | Thin `larkd` entrypoint; sole server crate importing `lark_vk`, `pkg/watch` (`inotify`), `pkg/semver` auto-OTA, and `otel.http` export. |
 | `lark_cli` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | `tui`/`terminal` (`allow_ffi`) | `deny` all server/DB/ONNX/Vulkan crates; operator CLI, `lark check`, `lark abi-gen`, and TUI. |
 
 ## Voice turn & zero-LLM fast-paths
