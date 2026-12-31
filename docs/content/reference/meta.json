@@ -1,0 +1,11 @@
+{
+  "title": "Reference",
+  "defaultOpen": true,
+  "pages": [
+    "protocol",
+    "endpointing",
+    "operations",
+    "testing",
+    "hardware"
+  ]
+}

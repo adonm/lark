@@ -72,6 +72,7 @@ pub const INPUT_KIND_MUTE_CHANGED: u8 = 2
 pub const INPUT_KIND_IMU_SHAKE: u8 = 3
 pub const INPUT_KIND_IMU_FLIP: u8 = 4
 pub const INPUT_KIND_VOICE_BARGE_IN: u8 = 5
+pub const INPUT_KIND_ROTARY_DELTA: u8 = 6
 
 // ---- Sensor flags & absent sentinels ---------------------------------------
 
@@ -136,6 +137,46 @@ pub enum ProtoError {
     InvalidUtf8,
     BadField { msg: str },
     Lz4Failed,
+}
+
+/// Encodes one 8-byte `'L'` wire envelope + `REC_PCM` payload (`session` + raw PCM16 slice)
+/// directly into a caller-supplied `std.bytes.Bytes` buffer (zero heap allocations when pre-sized).
+pub fn encode_rec_pcm_frame_into(
+    seq: u16,
+    session: u16,
+    pcm: [u8],
+    mut out: std.bytes.Bytes,
+) fails { ProtoError } {
+    let payload_len = 2u64 + pcm.len()
+    if payload_len > PROTO_MAX_PAYLOAD {
+        fail .PayloadTooLarge { len: payload_len }
+    }
+    out.clear()
+    out.push_byte(PROTO_MAGIC)
+    out.push_byte(MSG_REC_PCM)
+    out.push_u16_le(seq)
+    out.push_u32_le(payload_len.to_u32())
+    out.push_u16_le(session)
+    out.push_bytes(pcm)
+}
+
+/// Encodes one 8-byte `'L'` wire envelope + `TTS_PCM` payload directly into a caller-supplied
+/// `std.bytes.Bytes` buffer (zero heap allocations when pre-sized).
+pub fn encode_tts_pcm_frame_into(
+    seq: u16,
+    pcm: [u8],
+    mut out: std.bytes.Bytes,
+) fails { ProtoError } {
+    let payload_len = pcm.len()
+    if payload_len > PROTO_MAX_PAYLOAD {
+        fail .PayloadTooLarge { len: payload_len }
+    }
+    out.clear()
+    out.push_byte(PROTO_MAGIC)
+    out.push_byte(MSG_TTS_PCM)
+    out.push_u16_le(seq)
+    out.push_u32_le(payload_len.to_u32())
+    out.push_bytes(pcm)
 }
 
 /// Encodes one 8-byte `'L'` wire envelope followed by `payload`.

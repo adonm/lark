@@ -19,7 +19,6 @@
 #include "net_client.h"
 
 #include "audio_logic.h"
-#include "telemetry_logic.h"
 
 enum {
     // The server keeps terminal_turn.maxAudioLead at 8 s and may prefill up to

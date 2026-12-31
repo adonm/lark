@@ -1,0 +1,377 @@
+/// Delta Chat types, slash commands, contact helpers, and voice-note WAV decoding.
+namespace lark_core
+
+pub const DEFAULT_CHATMAIL_RELAY: str = "nine.testrun.org"
+pub const DC_WELCOME_VERSION: str = "4"
+pub const DC_WELCOME_PREFIX: str = "dc_welcome:"
+
+/// Delta Chat transport or command error.
+@derive(std.Eq, std.Show)
+pub struct DeltaChatError {
+    pub msg: str,
+}
+
+/// Parsed slash command (`name` is lowercased `"/..."` or `""` for normal chat text).
+@derive(std.Eq, std.Show)
+pub struct SlashCommand {
+    pub name: str,
+    pub arg: str,
+}
+
+/// Normalized Delta Chat contact record exposed to `/remote`, admin APIs, and slash commands.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DcContact {
+    pub id: i64,
+    pub address: str,
+    pub display_name: str = "",
+    pub name: str = "",
+    pub is_verified: bool = false,
+    pub is_bot: bool = false,
+    pub is_blocked: bool = false,
+}
+
+/// Outcome of processing an inbound slash command.
+@derive(std.Eq, std.Show)
+pub struct DcCommandOutcome {
+    pub handled: bool,
+    pub is_private: bool,
+    pub text: str,
+    pub reply_text: Option<str> = .None,
+}
+
+/// Routed Delta Chat turn handed to `Router` for shared household LLM reply.
+@derive(std.Eq, std.Show)
+pub struct DcPeerTurn {
+    pub text: str,
+    pub sender: str,
+    pub peer: str,
+    pub is_private: bool,
+    pub contact_id: i64,
+}
+
+// ---- Stateless command & formatting helpers ---------------------------------
+
+/// Converts a pure-Blood `deltachat.ContactRecord` into a `DcContact`.
+pub fn dc_contact_from_record(rec: deltachat.ContactRecord) -> DcContact {
+    let best_name = if !rec.display_name.trim().is_empty() {
+        rec.display_name.trim()
+    } else {
+        rec.authname.trim()
+    }
+    DcContact {
+        id: rec.id,
+        address: normalize_address(rec.addr),
+        display_name: best_name.clone(),
+        name: if !rec.authname.trim().is_empty() { rec.authname.trim() } else { best_name },
+        is_verified: rec.verified,
+        is_bot: rec.is_bot,
+        is_blocked: rec.blocked,
+    }
+}
+
+/// Trims and lowercases a Delta Chat address.
+pub fn normalize_address(address: str) -> str {
+    std.text.lower(address.trim())
+}
+
+/// Stable lowercased contact key (email address, falling back to decimal contact ID).
+pub fn contact_key(contact: DcContact) -> str {
+    let addr = normalize_address(contact.address)
+    if addr.is_empty() { "${contact.id}" } else { addr }
+}
+
+/// Best display label for a Delta Chat contact (`display_name` -> `name` -> `address`).
+pub fn contact_name(contact: DcContact) -> str {
+    let disp = contact.display_name.trim()
+    if !disp.is_empty() { return disp }
+    let n = contact.name.trim()
+    if !n.is_empty() { return n }
+    contact.address.trim()
+}
+
+/// Builds the single household Lark Delta Chat onboarding/help message.
+pub fn welcome_text() -> str {
+    let lines: Vec<str> = [
+        "Lark household instrument ready. Text or send a voice note anytime.",
+        "/say <words> — announce out loud on online rooms",
+        "/private <words> — reply here only",
+        "/remote — open household remote controls",
+        "/remote off — revoke your remote link",
+        "/help — show these commands",
+    ]
+    std.text.join(lines, "\n")
+}
+
+/// Parses a Delta Chat slash command (`/say`, `/private`, `/help`, `/remote`, `/remote off`).
+/// Non-slash text returns `SlashCommand { name: "", arg: trimmed }`.
+pub fn parse_slash_command(text: str) -> SlashCommand {
+    let trimmed = text.trim()
+    if !trimmed.starts_with("/") {
+        return SlashCommand { name: "", arg: trimmed }
+    }
+    let space_opt: Option<u64> = .None
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            space_opt = .Some(i)
+            break
+        }
+    }
+    match space_opt {
+        .None => SlashCommand { name: std.text.lower(trimmed), arg: "" },
+        .Some(idx) => {
+            let cmd_v: view str = trimmed[0u64..idx]
+            let arg_v: view str = trimmed[idx..trimmed.len()]
+            SlashCommand {
+                name: std.text.lower(cmd_v.to_owned()),
+                arg: arg_v.trim(),
+            }
+        }
+    }
+}
+
+/// Shortens a Delta Chat `OPENPGP4FPR:...#...` or `https://i.delta.chat/#...` invite URL
+/// by dropping redundant `&n=` (display name) and `&v=` (version) fragments so the QR code
+/// stays compact on 320×240 / 360×360 screens.
+pub fn shorten_deltachat_invite(raw: str) -> str {
+    let hash_pos = match (try raw.find("#")) {
+        .Ok(idx) => idx,
+        .Err(_) => return raw.clone(),
+    }
+    let head_v: view str = raw[0u64..(hash_pos + 1u64)]
+    let tail_v: view str = raw[(hash_pos + 1u64)..raw.len()]
+    let parts = tail_v.to_owned().split("&")
+    if parts.len() <= 1u64 { return raw.clone() }
+    let kept: Vec<str> = [parts[0u64].clone()]
+    for i in 1u64..parts.len() {
+        let p = parts[i]
+        if p.starts_with("n=") || p.starts_with("v=") { continue }
+        kept.push(p.clone())
+    }
+    "${head_v}${std.text.join(kept, "&")}"
+}
+
+/// Returns `true` when `contact` is a verified, non-blocked, non-bot human contact
+/// (excluding the household bot's own address).
+pub fn is_verified_human_contact(contact: DcContact, bot_address: str = "") -> bool {
+    if !contact.is_verified || contact.is_blocked || contact.is_bot {
+        return false
+    }
+    let self_norm = normalize_address(bot_address)
+    if !self_norm.is_empty() && normalize_address(contact.address) == self_norm {
+        return false
+    }
+    true
+}
+
+/// Execution context flags for `dispatch_slash_command`.
+@derive(Copy, std.Eq, std.Show)
+pub struct DcCommandFlags {
+    pub is_group: bool = false,
+    pub remote_enabled: bool = false,
+}
+
+/// Evaluates a household slash command with injectable `on_say`, `on_remote_issue`, and
+/// `on_remote_revoke` callbacks, returning the exact reply text or pass-through turn payload.
+pub fn dispatch_slash_command(
+    contact: DcContact,
+    command: SlashCommand,
+    flags: DcCommandFlags,
+    on_say: (str) -> bool,
+    on_remote_issue: (str, str) -> Result<str, str>,
+    on_remote_revoke: (str) -> (),
+) -> DcCommandOutcome {
+    if command.name.is_empty() {
+        return DcCommandOutcome { handled: false, is_private: false, text: command.arg.clone(), reply_text: .None }
+    }
+    if command.name == "/say" {
+        if command.arg.is_empty() {
+            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Usage: /say <words>") }
+        }
+        let delivered = on_say(command.arg)
+        let reply = if delivered { "Announced." } else { "No stations online." }
+        return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some(reply) }
+    }
+    if command.name == "/private" {
+        if flags.is_group {
+            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Use /private in a direct message.") }
+        }
+        if command.arg.is_empty() {
+            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Usage: /private <words>") }
+        }
+        return DcCommandOutcome { handled: false, is_private: true, text: command.arg.clone(), reply_text: .None }
+    }
+    if command.name == "/help" {
+        return DcCommandOutcome {
+            handled: true,
+            is_private: false,
+            text: "",
+            reply_text: .Some(welcome_text()),
+        }
+    }
+    if command.name == "/remote" {
+        if flags.is_group {
+            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Use /remote in a direct message.") }
+        }
+        if !flags.remote_enabled {
+            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Remote controls unavailable.") }
+        }
+        let key = contact_key(contact)
+        let arg_low = std.text.lower(command.arg)
+        if arg_low == "off" {
+            on_remote_revoke(key)
+            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Remote controls off.") }
+        }
+        if !command.arg.is_empty() {
+            return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some("Usage: /remote [off]") }
+        }
+        let reply = match on_remote_issue(key, contact_name(contact)) {
+            .Ok(url) => url,
+            .Err(msg) => msg,
+        }
+        return DcCommandOutcome { handled: true, is_private: false, text: "", reply_text: .Some(reply) }
+    }
+    DcCommandOutcome {
+        handled: true,
+        is_private: false,
+        text: "",
+        reply_text: .Some("Unknown command. Try /say <words>, /private <words>, /remote, or /help."),
+    }
+}
+
+// ---- Voice note decoding (100% pure Blood: WAV, Ogg/Opus, Vorbis, MP3, FLAC, M4A) ----
+
+priv fn decode_f32_to_wav16(
+    mono_samples: [f32],
+    src_rate: u32,
+) -> Vec<u8> {
+    let raw_pcm = std.bytes.Bytes.with_capacity(mono_samples.len() * 2u64)
+    for i in 0u64..mono_samples.len() {
+        let s = mono_samples[i]
+        let clamped = if s > 1.0f32 { 1.0f32 } else if s < -1.0f32 { -1.0f32 } else { s }
+        let v = (clamped * 32767.0f32).to_i32().to_i16()
+        raw_pcm.push_u16_le(v.to_u16())
+    }
+    let pcm_vec = std.bytes.Bytes.into_vec(move raw_pcm)
+    let pcm_16k = if src_rate == lark_dsp.SAMPLE_RATE {
+        move pcm_vec
+    } else {
+        lark_dsp.resample_pcm16(pcm_vec.view_of(), src_rate, lark_dsp.SAMPLE_RATE)
+    }
+    lark_dsp.encode_wav16(pcm_16k.view_of(), lark_dsp.SAMPLE_RATE)
+}
+
+priv fn decode_compressed_pure_blood(move raw_bytes: Vec<u8>) -> Result<Vec<u8>, DeltaChatError> {
+    let is_mp4 = raw_bytes.len() >= 12u64 && raw_bytes[4u64..8u64].eq(b"ftyp")
+    let mono: Vec<f32> = []
+    let buf: Vec<f32> = Vec.filled(4096u64, 0.0f32)
+    let rate: u32 = 0u32
+    if is_mp4 {
+        let dec = match lark_media.M4aDecoder.open(move raw_bytes, 0.0) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(DeltaChatError { msg: "cannot decode M4A voice note: ${e.message()}" }),
+        }
+        rate = dec.rate
+        let ch = if dec.channels == 0u32 { 1u32 } else { dec.channels }.to_u64()
+        let max_mono = rate.to_u64() * 180u64
+        while mono.len() < max_mono {
+            buf.clear()
+            let n = dec.next_buffered(mut buf)
+            if n == 0u64 { break }
+            let frames = n / ch
+            for f in 0u64..frames {
+                if mono.len() >= max_mono { break }
+                let sum: f32 = 0.0f32
+                for c in 0u64..ch {
+                    sum += buf[f * ch + c]
+                }
+                mono.push(sum / ch.to_f32())
+            }
+        }
+    } else {
+        let track = match lark_media.AudioTrack.open_bytes(move raw_bytes) {
+            .Ok(t) => t,
+            .Err(e) => return .Err(DeltaChatError { msg: "cannot decode voice note: ${e.message()}" }),
+        }
+        rate = track.rate
+        let ch = if track.channels == 0u32 { 1u32 } else { track.channels }.to_u64()
+        let max_mono = rate.to_u64() * 180u64
+        while mono.len() < max_mono {
+            let n = track.next(mut buf)
+            if n == 0u64 { break }
+            let frames = n / ch
+            for f in 0u64..frames {
+                if mono.len() >= max_mono { break }
+                let sum: f32 = 0.0f32
+                for c in 0u64..ch {
+                    sum += buf[f * ch + c]
+                }
+                mono.push(sum / ch.to_f32())
+            }
+        }
+    }
+    if rate == 0u32 || mono.is_empty() {
+        return .Err(DeltaChatError { msg: "voice note contained no decodable audio samples" })
+    }
+    .Ok(decode_f32_to_wav16(mono.view_of(), rate))
+}
+
+priv fn try_decode_wav_pure_blood(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() < 44u64 { return .None }
+    if raw[0u64] != 'R' || raw[1u64] != 'I' || raw[2u64] != 'F' || raw[3u64] != 'F' {
+        return .None
+    }
+    if raw[8u64] != 'W' || raw[9u64] != 'A' || raw[10u64] != 'V' || raw[11u64] != 'E' {
+        return .None
+    }
+    let decoded = match (try lark_dsp.decode_wav16(raw)) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let max_samples = decoded.sample_rate.to_u64() * 180u64
+    let mono_pcm: Vec<u8> = if decoded.channels == 1u16 {
+        let cap_bytes = max_samples * 2u64
+        let n = if decoded.pcm.len() > cap_bytes { cap_bytes } else { decoded.pcm.len() }
+        let out = std.bytes.Bytes.with_capacity(n)
+        out.push_bytes(decoded.pcm.view_of()[0u64..n])
+        std.bytes.Bytes.into_vec(move out)
+    } else if decoded.channels == 2u16 {
+        let frames = decoded.pcm.len() / 4u64
+        let take = if frames > max_samples { max_samples } else { frames }
+        let out = std.bytes.Bytes.with_capacity(take * 2u64)
+        let v = decoded.pcm.view_of()
+        for i in 0u64..take {
+            let l = std.bytes.load_i16_le(v, i * 4u64).to_i32()
+            let r = std.bytes.load_i16_le(v, i * 4u64 + 2u64).to_i32()
+            let avg = ((l + r) / 2i32).to_i16()
+            out.push_u16_le(avg.to_u16())
+        }
+        std.bytes.Bytes.into_vec(move out)
+    } else {
+        return .None
+    }
+    let pcm_16k = if decoded.sample_rate == lark_dsp.SAMPLE_RATE {
+        move mono_pcm
+    } else {
+        lark_dsp.resample_pcm16(mono_pcm.view_of(), decoded.sample_rate, lark_dsp.SAMPLE_RATE)
+    }
+    .Some(lark_dsp.encode_wav16(pcm_16k.view_of(), lark_dsp.SAMPLE_RATE))
+}
+
+/// Decodes an inbound Delta Chat voice/audio file into a 16 kHz mono WAV buffer in 100% pure Blood
+/// (RIFF/WAVE fast-path via `lark_dsp`, plus MP3/FLAC/Ogg Vorbis/Opus/M4A via `lark_media`, zero `ffmpeg`).
+pub fn decode_voice_note_wav(
+    audio_path: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { DeltaChatError } {
+    let raw_bytes = match (try std.sys.Fs.read(audio_path)) {
+        .Ok(b) => b,
+        .Err(e) => fail DeltaChatError { msg: "cannot read voice note: ${e.kind.message()}" },
+    }
+    if try_decode_wav_pure_blood(raw_bytes.view_of()) is .Some(wav) {
+        return wav
+    }
+    match decode_compressed_pure_blood(move raw_bytes) {
+        .Ok(wav) => wav,
+        .Err(e) => fail e,
+    }
+}

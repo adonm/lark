@@ -53,6 +53,26 @@ priv fn draw_panel_media(s: State, mut v: web.View<Msg>) {
         draw_media_target_bar(s, mut v)
         draw_media_now_playing_card(s, mut v)
         draw_media_history_card(s, mut v)
+        v.section { v =>
+            v.id("media-listen-card")
+            v.class("card media-listen-card")
+            v.attr("data-listen-token", s.token.clone())
+            v.div { v =>
+                v.class("card-head")
+                v.h2 { v => v.class("card-title"); v.text("Podcasts & Audiobooks") }
+            }
+            v.p { v =>
+                v.class("meta-line")
+                v.text("Stream podcast RSS and debrid/LibriVox audiobooks here, resume from shared household progress, or cast to a TV.")
+            }
+            v.button { v =>
+                v.type_attr("button")
+                v.id("listen-open-btn")
+                v.class("btn-primary btn-sm")
+                v.on_click(.ListenOpen)
+                v.text("Open Listening Player")
+            }
+        }
         v.div { v =>
             v.class("media-watch-grid")
             draw_media_youtube_card(s, mut v)

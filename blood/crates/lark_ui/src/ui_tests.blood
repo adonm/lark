@@ -247,3 +247,34 @@ test "lark_ui: battery badge wire round-trip, legacy decode, and Home rendering"
     }
     assert diff_px >= 60u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_encode_ui_state_into(state: UiState, mut buf: std.bytes.Bytes) -> (u64, u16, u16, u16) {
+    encode_ui_state_into(state, mut buf)
+    let (cap_off, cap_len) = wire_caption_span(buf.view_of())
+    let redraw_ms = next_clock_redraw_ms(state, 1500u64, true)
+    (buf.len(), cap_off, cap_len, redraw_ms)
+}
+
+test "lark_ui: hot-path UI_STATE encoding performs zero heap allocations into reused buffer" {
+    let state = UiState {
+        rev: 42u16,
+        screen: "home",
+        status: "listening",
+        station_name: "Kitchen",
+        weather_text: "22C Sunny",
+        weather_icon: "sun",
+        caption: "Setting a ten minute pasta timer.",
+        unix_ms: 1_767_225_600_000i64,
+        tz_offset_secs: 28_800i64,
+        volume: 65u8,
+        battery_pct: 84i8,
+        charging: true,
+    }
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    let (n, cap_off, cap_len, redraw_ms) = hot_path_encode_ui_state_into(state, mut buf)
+    assert n > 53u64
+    assert cap_off > 50u64 && cap_len == 33u16
+    assert redraw_ms > 0u16
+    assert buf.view_of().eq(encode_ui_state(state).view_of())
+}

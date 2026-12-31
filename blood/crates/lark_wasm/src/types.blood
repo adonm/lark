@@ -663,3 +663,149 @@ pub struct NoteActionPayload {
 pub struct WeatherUpdatePayload {
     pub weather_location: str = ""
 }
+
+@derive(Eq, Show, std.Json)
+pub struct ListenAudioFileView {
+    pub url: str = ""
+    pub title: str = ""
+    pub mime: str = ""
+    pub size_bytes: u64 = 0u64
+    pub duration_secs: f64 = 0.0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenSearchItemView {
+    pub media_type: str = ""
+    pub id: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub year: u16 = 0u16
+    pub cover_url: str = ""
+    pub feed_url: str = ""
+    pub source: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenSearchResultView {
+    pub query: str = ""
+    pub items: Vec<ListenSearchItemView> = []
+    pub media_types: Vec<str> = []
+    pub collision: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenHistoryItemView {
+    pub media_key: str = ""
+    pub kind: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub feed_url: str = ""
+    pub episode_guid: str = ""
+    pub work_id: str = ""
+    pub release_key: str = ""
+    pub position_secs: f64 = 0.0
+    pub duration_secs: f64 = 0.0
+    pub file_index: i64 = 0i64
+    pub file_count: i64 = 1i64
+    pub finished: bool = false
+    pub updated_at_ms: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenPlaybackView {
+    pub media_key: str = ""
+    pub kind: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub feed_url: str = ""
+    pub episode_guid: str = ""
+    pub work_id: str = ""
+    pub release_key: str = ""
+    pub files: Vec<ListenAudioFileView> = []
+    pub index: u64 = 0u64
+    pub position_secs: f64 = 0.0
+    pub duration_secs: f64 = 0.0
+    pub source_label: str = ""
+    pub quality_label: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenSearchPayload {
+    pub query: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenPlayPodcastPayload {
+    pub query: str = ""
+    pub mode: str = "latest"
+    pub device: str = "browser"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenPlayAudiobookPayload {
+    pub query: str = ""
+    pub work_id: str = ""
+    pub restart: bool = false
+    pub device: str = "browser"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenProgressPayload {
+    pub media_key: str = ""
+    pub file_index: i64 = 0i64
+    pub position_secs: f64 = 0.0
+    pub duration_secs: f64 = 0.0
+    pub finished: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenHistoryRemovePayload {
+    pub media_key: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenHistoryReplyView {
+    pub ok: bool = false
+    pub error: str = ""
+    pub message: str = ""
+    pub history: Vec<ListenHistoryItemView> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenSearchReplyView {
+    pub ok: bool = false
+    pub error: str = ""
+    pub message: str = ""
+    pub result: ListenSearchResultView = ListenSearchResultView {}
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenPlayReplyView {
+    pub ok: bool = false
+    pub error: str = ""
+    pub message: str = ""
+    pub browser: bool = false
+    pub playback: Option<ListenPlaybackView> = .None
+    pub tv: Option<MediaPlaybackView> = .None
+    pub playbacks: Option<Vec<MediaPlaybackView>> = .None
+    pub history: Option<Vec<MediaHistoryView>> = .None
+    pub listen_history: Option<Vec<ListenHistoryItemView>> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenProgressReplyView {
+    pub ok: bool = false
+    pub error: str = ""
+    pub message: str = ""
+    pub saved: bool = false
+    pub listen_history: Option<Vec<ListenHistoryItemView>> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListenRemoveReplyView {
+    pub ok: bool = false
+    pub error: str = ""
+    pub message: str = ""
+    pub removed: bool = false
+    pub listen_history: Option<Vec<ListenHistoryItemView>> = .None
+}

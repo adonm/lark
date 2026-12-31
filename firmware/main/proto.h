@@ -40,6 +40,7 @@ enum {
     LARK_INPUT_IMU_SHAKE = 3,
     LARK_INPUT_IMU_FLIP = 4,
     LARK_INPUT_VOICE_BARGE_IN = 5,
+    LARK_INPUT_ROTARY_DELTA = 6,
 
     // SENSORS flags and absent sentinels
     LARK_SENSOR_MUTED = 1u << 0,
@@ -302,28 +303,6 @@ _Static_assert(offsetof(lark_vu_t, x) == 1 && offsetof(lark_vu_t, bg_rgb565) == 
                    offsetof(lark_vu_t, peak_rgb565) == 15,
                "lark_vu_t layout mismatch");
 
-static inline uint8_t lark_str8_len(const char *s)
-{
-    size_t n = s ? strlen(s) : 0;
-    return n > 255 ? 255 : (uint8_t)n;
-}
-
-static inline void lark_put_str8(uint8_t *dst, size_t *off, const char *s, uint8_t len)
-{
-    if (len) memcpy(dst + *off, s, len);
-    *off += len;
-}
-
-static inline void lark_get_str8(const uint8_t *src, size_t *off, uint8_t len, char *out, size_t cap)
-{
-    if (out && cap) {
-        size_t n = len < cap - 1 ? len : cap - 1;
-        if (n) memcpy(out, src + *off, n);
-        out[n] = '\0';
-    }
-    *off += len;
-}
-
 static inline size_t lark_encode_hello(uint8_t *dst, size_t cap, const lark_hello_t *m,
                                        const char *terminal_id, const char *board,
                                        const char *firmware, const char *token)
@@ -342,47 +321,6 @@ static inline size_t lark_encode_rec_pcm(uint8_t *dst, size_t cap, uint16_t sess
 {
     if (!dst || (pcm_bytes && !pcm)) return 0;
     return (size_t)lark_fw_proto_encode_rec_pcm(dst, cap, session, (const uint8_t *)pcm, pcm_bytes);
-}
-
-static inline bool lark_decode_welcome(const uint8_t *src, size_t len, lark_welcome_t *out)
-{
-    if (!src || !out || len != sizeof(*out)) return false;
-    memcpy(out, src, sizeof(*out));
-    return true;
-}
-
-static inline bool lark_decode_reject(const uint8_t *src, size_t len, lark_reject_t *out,
-                                      char *message, size_t message_cap)
-{
-    if (!src || !out || len < sizeof(*out)) return false;
-    uint8_t reason = 0;
-    if (!lark_fw_proto_decode_reject(src, len, &reason, 1, (uint8_t *)message, message ? message_cap : 0)) {
-        return false;
-    }
-    out->reason = reason;
-    out->msg_len = src[1];
-    return true;
-}
-
-static inline bool lark_decode_rec_ctrl(const uint8_t *src, size_t len, lark_rec_ctrl_t *out)
-{
-    if (!src || !out || len != sizeof(*out)) return false;
-    memcpy(out, src, sizeof(*out));
-    return true;
-}
-
-static inline bool lark_decode_tts_ctrl(const uint8_t *src, size_t len, lark_tts_ctrl_t *out)
-{
-    if (!src || !out || len != sizeof(*out)) return false;
-    memcpy(out, src, sizeof(*out));
-    return true;
-}
-
-static inline bool lark_decode_led(const uint8_t *src, size_t len, lark_led_t *out)
-{
-    if (!src || !out || len != sizeof(*out)) return false;
-    memcpy(out, src, sizeof(*out));
-    return true;
 }
 
 static inline bool lark_decode_ticker(const uint8_t *src, size_t len, lark_ticker_t *out)

@@ -1,7 +1,7 @@
 /// Pure-Blood host setup & hygiene helpers replacing `scripts/setup/*.py` and Python SVG checks:
 /// - `write_env_file`: atomic `lark.env` creation/update using `pkg/config` and `std.sys.Random`.
 /// - `render_systemd_units`: renders `scripts/setup/lark.service` with systemd escaping.
-/// - `check_svg_diagrams`: validates `docs/diagrams/*.svg` using Blood's `pkg/xml`.
+/// - `check_svg_diagrams`: validates `docs/public/diagrams/*.svg` using Blood's `pkg/xml`.
 namespace lark_cli
 
 priv const DEFAULT_CHATMAIL_RELAY: str = "nine.testrun.org"

@@ -90,10 +90,26 @@ jobs:
           chmod +x "$dest/bandage"
           "$dest/bandage" --version
           printf '%s\n' "$dest" >> "$GITHUB_PATH"
+      - name: Install bloody v0.3.3
+        run: |
+          set -euo pipefail
+          dest="$HOME/.local/bin"
+          mkdir -p "$dest"
+          archive="$RUNNER_TEMP/bloody-0.3.3-linux-x64.tar.gz"
+          curl -fsSL -o "$archive" \
+            https://github.com/madster456/bloody/releases/download/v0.3.3/bloody-0.3.3-linux-x64.tar.gz
+          printf '%s  %s\n' \
+            '5fa04597412bc3924fab70b52ccae61a401847c66992b930d58ca3d586bce6ba' \
+            "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" bloody-0.3.3-linux-x64/bloody
+          install -m 0755 "$RUNNER_TEMP/bloody-0.3.3-linux-x64/bloody" "$dest/bloody"
+          "$dest/bloody" --version
+          printf '%s\n' "$dest" >> "$GITHUB_PATH"
       - name: Run offline checks
         env:
           LARK_REQUIRE_BLOOD: '1'
           LARK_REQUIRE_BANDAGE: '1'
+          LARK_REQUIRE_BLOODY: '1'
         run: ./blood/bin/lark check
 
   firmware:

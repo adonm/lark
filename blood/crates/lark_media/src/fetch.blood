@@ -1,0 +1,551 @@
+/// Upstream HTTP fetcher for the LAN media proxy. Normal requests use the shared
+/// `http.Client` reactor; TLS 1.2-only origins transparently fall back to a pure-Blood
+/// `tls12` TLS 1.2/1.3 client over a bounded `http` request/reply codec, with no URL scheme
+/// downgrade or host allowlist.
+namespace lark_media
+
+/// Fetch seam used by `media_proxy` so tests can inject a fake upstream and production can
+/// transparently negotiate TLS 1.2 when the host client only speaks TLS 1.3.
+pub shareable service MediaFetcher {
+    fn execute(req: http.ClientRequest, config: http.RedirectConfig) -> http.ClientResponse fails { http.ClientError };
+}
+
+/// Production path for tests and callers that already provide `http.Client`.
+pub layer MediaFetcher.FromClient: MediaFetcher needs { http.Client } {
+    fn execute(req: http.ClientRequest, config: http.RedirectConfig) -> http.ClientResponse fails { http.ClientError } {
+        http.execute_with_redirects(req, config)?
+    }
+}
+
+/// Live upstream fetcher: tries `http.Client` first, then retries https handshake failures through
+/// the pure-Blood TLS 1.2/1.3 client. Non-TLS failures never retry.
+pub layer MediaFetcher.Live: MediaFetcher needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn execute(req: http.ClientRequest, config: http.RedirectConfig) -> http.ClientResponse fails { http.ClientError } {
+        let first: Result<http.ClientResponse, http.ClientError> = try {
+            Result.Ok(http.execute_with_redirects(req, config)?)
+        } catch {
+            err => Result.Err(err)
+        }
+        match first {
+            Result.Ok(resp) => resp,
+            Result.Err(err) => {
+                if media_is_tls12_fallback_error(req.url, err) {
+                    media_tls12_execute_with_redirects(req, config)?
+                } else {
+                    fail err
+                }
+            },
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn media_is_tls12_fallback_error(url: str, err: http.ClientError) -> bool {
+    if !url.starts_with("https://") { return false }
+    match err {
+        http.ClientError.Request { kind: http.RequestError.Tls { kind: http.TlsErrorKind.Handshake, .. }, .. } => true,
+        _ => false,
+    }
+}
+
+priv fn media_url_text(u: http.Url) -> str {
+    let scheme = if u.scheme is http.Scheme.Https { "https" } else { "http" }
+    let default_port = http.default_port(u.scheme)
+    let host = if u.host.contains(":") && !u.host.starts_with("[") { "[${u.host}]" } else { u.host.clone() }
+    let authority = if u.port.to_u64() == default_port.to_u64() { host } else { "${host}:${u.port}" }
+    "${scheme}://${authority}${u.target}"
+}
+
+priv fn media_tls12_client_error(method: http.Method, url: str, detail: str, kind: http.TlsErrorKind) -> http.ClientError {
+    http.ClientError.Request {
+        method,
+        url: url.clone(),
+        kind: http.RequestError.Tls { kind, detail: detail.clone() },
+    }
+}
+
+priv fn media_tls12_timeout(method: http.Method, url: str) -> http.ClientError {
+    http.ClientError.Request {
+        method,
+        url: url.clone(),
+        kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Total },
+    }
+}
+
+priv fn media_tls12_io_error(method: http.Method, url: str, err: std.sys.IoError) -> http.ClientError {
+    if err.kind is std.sys.IoKind.TimedOut { return media_tls12_timeout(method, url) }
+    http.ClientError.Request {
+        method,
+        url: url.clone(),
+        kind: http.RequestError.Transport { detail: std.text.show(err) },
+    }
+}
+
+priv fn media_tls12_kind(kind: tls12.ErrorKind) -> http.TlsErrorKind {
+    match kind {
+        tls12.ErrorKind.Expired | tls12.ErrorKind.NotYetValid => http.TlsErrorKind.Expired,
+        tls12.ErrorKind.WrongHost => http.TlsErrorKind.HostnameMismatch,
+        tls12.ErrorKind.UnknownIssuer | tls12.ErrorKind.SelfSigned | tls12.ErrorKind.MissingIntermediate => http.TlsErrorKind.UnknownCa,
+        tls12.ErrorKind.BadCertificate => http.TlsErrorKind.BadCert,
+        _ => http.TlsErrorKind.Handshake,
+    }
+}
+
+priv fn media_tls12_error(method: http.Method, url: str, err: view tls12.Error) -> http.ClientError {
+    media_tls12_client_error(method, url, err.message.clone(), media_tls12_kind(err.kind))
+}
+
+priv fn media_deadline_after_ms(ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let clamp_ms: u64 = if ms == 0u64 { 60_000u64 } else { ms }
+    let delta = if clamp_ms > std.u64.MAX / 1_000_000u64 { std.u64.MAX } else { clamp_ms * 1_000_000u64 }
+    if delta > std.u64.MAX - now { std.u64.MAX } else { now + delta }
+}
+
+priv fn media_remaining_ns(deadline_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { return Option.None }
+    Option.Some { value: deadline_ns - now }
+}
+
+priv fn media_wait_fd(
+    fd: view std.os.Fd,
+    interest: std.sys.Interest,
+    deadline_ns: u64,
+    method: http.Method,
+    url: str,
+) -> bool needs { std.sys.Clock, std.sys.Poll } fails { http.ClientError } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch {
+        err => fail media_tls12_io_error(method, url, err),
+    }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(fd), std.sys.Token { raw: 1u64 }, interest) catch {
+        err => fail media_tls12_io_error(method, url, err),
+    }
+    defer { std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(fd)) ?? () }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    loop () {
+        let .Some(rem) = media_remaining_ns(deadline_ns) else { return false }
+        let slice: u64 = if rem > 200_000_000u64 { 200_000_000u64 } else { rem }
+        let ready = std.sys.Poll.wait(mut poller, mut events, Option.Some { value: slice }) catch {
+            err => {
+                if err.is_interrupted() { continue }
+                fail media_tls12_io_error(method, url, err)
+            }
+        }
+        if ready > 0u64 { return true }
+        if poller.was_interrupted() { continue }
+        if media_remaining_ns(deadline_ns) is Option.None { return false }
+    }
+}
+
+priv fn media_dial_tcp(
+    addr: std.sys.SocketAddr,
+    deadline_ns: u64,
+    method: http.Method,
+    url: str,
+) -> std.os.Fd needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { http.ClientError } {
+    let started: std.os.TcpConnectStart = match (try std.sys.Net.connect_start(addr)) {
+        .Ok(c) => c,
+        .Err(err) => fail media_tls12_io_error(method, url, err),
+    }
+    match started {
+        .Connected { fd } => fd,
+        .InProgress { fd } => {
+            errdefer std.sys.Net.close_quiet(move fd)
+            if !media_wait_fd(fd, std.sys.Interest.of(.Writable), deadline_ns, method, url)? {
+                fail media_tls12_timeout(method, url)
+            }
+            match (try std.sys.Net.connect_finish(fd)) {
+                .Ok(()) => fd,
+                .Err(err) => fail media_tls12_io_error(method, url, err),
+            }
+        },
+    }
+}
+
+priv fn media_resolve_addr(u: http.Url, method: http.Method, url: str, deadline_ns: u64) -> std.sys.SocketAddr needs { http.HostLookup } fails { http.ClientError } {
+    if (try std.sys.SocketAddr.parse_ip(u.host, u.port)) is .Ok(addr) { return addr }
+    if u.host == "localhost" { return std.sys.SocketAddr.localhost(u.port) }
+    let addrs: Vec<str> = http.HostLookup.resolve(u.host) catch {
+        err => fail http.ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: http.RequestError.Dns { host: u.host.clone(), detail: std.text.show(err) },
+        },
+    }
+    for a in addrs {
+        if (try std.sys.SocketAddr.parse_ip(a, u.port)) is .Ok(addr) { return addr }
+    }
+    let _ = deadline_ns
+    fail http.ClientError.Request {
+        method,
+        url: url.clone(),
+        kind: http.RequestError.Dns { host: u.host.clone(), detail: "no usable address" },
+    }
+}
+
+priv fn media_format_request_headers(req: http.ClientRequest) -> str fails { http.ClientError } {
+    if !req.body.is_empty() {
+        fail http.ClientError.Request {
+            method: req.method,
+            url: req.url.clone(),
+            kind: http.RequestError.Transport { detail: "TLS 1.2 fallback supports empty request bodies only" },
+        }
+    }
+    let out: str = ""
+    for entry in req.headers.entries() {
+        out.push(entry.name)
+        out.push(": ")
+        try {
+            std.text.push_utf8(mut out, entry.value.view_of())?
+        } catch {
+            std.Malformed { .. } => fail http.ClientError.Request {
+                method: req.method,
+                url: req.url.clone(),
+                kind: http.RequestError.Transport { detail: "non-UTF-8 request header" },
+            },
+        }
+        out.push("\r\n")
+    }
+    out
+}
+
+priv fn media_flush_wire(
+    fd: view std.os.Fd,
+    wire: std.bytes.Bytes,
+    deadline_ns: u64,
+    method: http.Method,
+    url: str,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { http.ClientError } {
+    let off: u64 = 0u64
+    while off < wire.len() {
+        let sent: Option<u64> = try {
+            Option.Some { value: std.sys.Net.send_from(fd, wire, off)? }
+        } catch {
+            err => {
+                if err.is_interrupted() { continue }
+                if err.kind is .WouldBlock { Option.None } else { fail media_tls12_io_error(method, url, err) }
+            }
+        }
+        match sent {
+            Option.Some { value: n } => {
+                if n == 0u64 {
+                    fail http.ClientError.Request {
+                        method,
+                        url: url.clone(),
+                        kind: http.RequestError.Transport { detail: "socket accepted zero bytes" },
+                    }
+                }
+                off += n
+            },
+            Option.None => {
+                if !media_wait_fd(fd, std.sys.Interest.of(.Writable), deadline_ns, method, url)? {
+                    fail media_tls12_timeout(method, url)
+                }
+            },
+        }
+    }
+}
+
+priv fn media_read_chunk(
+    fd: view std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    deadline_ns: u64,
+    method: http.Method,
+    url: str,
+) -> u64 needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { http.ClientError } {
+    loop () {
+        let got: Option<u64> = try {
+            Option.Some { value: std.sys.Net.recv_upto(fd, mut buf, 16_384u64)? }
+        } catch {
+            err => {
+                if err.is_interrupted() { continue }
+                if err.kind is .WouldBlock { Option.None } else { fail media_tls12_io_error(method, url, err) }
+            }
+        }
+        match got {
+            Option.Some { value: n } => return n,
+            Option.None => {
+                if !media_wait_fd(fd, std.sys.Interest.of(.Readable), deadline_ns, method, url)? {
+                    fail media_tls12_timeout(method, url)
+                }
+            },
+        }
+    }
+}
+
+priv fn media_reply_headers(raw: str, method: http.Method, url: str) -> http.ClientHeaders fails { http.ClientError } {
+    let h = http.ClientHeaders.new()
+    for line in raw.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let colon = match (try t.find(":")) {
+            .Ok(i) => i,
+            .Err(_) => fail http.ClientError.Response {
+                method,
+                url: url.clone(),
+                status: 0u16,
+                headers: http.ClientHeaders.new(),
+                body: [],
+                kind: http.ResponseError.Malformed { detail: "malformed upstream header" },
+            },
+        }
+        let name = t[0u64..colon].clone()
+        let value = t[colon + 1u64..t.len()].trim().clone()
+        h.append(name, value) catch {
+            _ => fail http.ClientError.Response {
+                method,
+                url: url.clone(),
+                status: 0u16,
+                headers: http.ClientHeaders.new(),
+                body: [],
+                kind: http.ResponseError.Malformed { detail: "invalid upstream header" },
+            },
+        }
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn media_reply_complete(head: http.ReplyHead, rx_len: u64) -> bool {
+    match head.framing {
+        http.BodyFraming.Empty => true,
+        http.BodyFraming.Sized { len } => rx_len >= head.body_start + len,
+        http.BodyFraming.Chunked | http.BodyFraming.UntilClose => false,
+    }
+}
+
+priv fn media_tls12_fetch_once(
+    req: http.ClientRequest,
+    u: http.Url,
+    method: http.Method,
+    url: str,
+    headers_text: str,
+) -> http.ClientResponse needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { http.ClientError } {
+    let connect_deadline = media_deadline_after_ms(req.timeout.connect_ms)
+    let total_deadline = media_deadline_after_ms(req.timeout.total_ms)
+    let addr: std.sys.SocketAddr = media_resolve_addr(u, method, url, connect_deadline)?
+    let fd: std.os.Fd = media_dial_tcp(addr, connect_deadline, method, url)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let roots: tls.TrustStore = tls.TrustStore.system() catch {
+        _ => fail media_tls12_client_error(method, url, "system trust store failed", http.TlsErrorKind.Handshake),
+    }
+    let client = tls12.Client.new(move roots, tls12.Options { versions: .Both, resume: false })
+    let seed_vec: Vec<u8> = std.sys.Random.bytes(32u64) catch {
+        _ => fail media_tls12_client_error(method, url, "random source failed", http.TlsErrorKind.Handshake),
+    }
+    if seed_vec.len() != 32u64 {
+        fail media_tls12_client_error(method, url, "random seed returned ${seed_vec.len()} bytes", http.TlsErrorKind.Handshake)
+    }
+    let seed: [u8; 32] = tls.array32(seed_vec.view_of())
+    let now_s: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let wire: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    let conn = tls12.Conn.new(mut client, u.host, ["http/1.1"], seed, now_s, mut wire)
+    let net_rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_384u64)
+
+    loop () {
+        if !wire.is_empty() {
+            if conn.state() is .Failed {
+                let _ = std.sys.Net.send_from(fd, wire, 0u64) ?? 0u64
+            } else {
+                media_flush_wire(fd, wire, total_deadline, method, url)?
+            }
+            wire.clear()
+        }
+        match conn.state() {
+            .Open => break,
+            .Failed => fail media_tls12_error(method, url, conn.error()),
+            .Closed => fail media_tls12_client_error(method, url, "TLS connection closed during handshake", http.TlsErrorKind.Closed),
+            .Handshaking => {
+                net_rx.clear()
+                let n = media_read_chunk(fd, mut net_rx, connect_deadline, method, url)?
+                if n == 0u64 {
+                    let _ = conn.eof()
+                    fail media_tls12_client_error(method, url, "peer closed during TLS handshake", http.TlsErrorKind.Closed)
+                }
+                let _ = conn.receive(mut client, net_rx.view_of(), mut plain, mut wire)
+            },
+        }
+    }
+
+    let req_text: str = http.request_text_tls(method, u, headers_text, "") catch {
+        err => fail http.ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: http.RequestError.Transport { detail: "invalid URL: ${err.url}" },
+        },
+    }
+    let req_bytes: Vec<u8> = std.bytes.of_str(req_text)
+    if !conn.send(req_bytes.view_of(), mut wire) {
+        fail media_tls12_error(method, url, conn.error())
+    }
+    media_flush_wire(fd, wire, total_deadline, method, url)?
+
+    let head_only: bool = method is .Head
+    let max_body: u64 = if req.max_response_bytes == 0u64 { http.MAX_REPLY_BODY } else { std.num.min(req.max_response_bytes, http.MAX_REPLY_BODY) }
+    let reply: http.Reply = loop () {
+        if !plain.is_empty() {
+            let parsed_head: Result<http.ReplyHead, ()> = try {
+                Result.Ok(http.parse_reply_head(plain.view_of(), head_only)?)
+            } catch {
+                http.BadReply { .. } => Result.Err(()),
+            }
+            match parsed_head {
+                Result.Ok(head) => {
+                    if media_reply_complete(head, plain.len()) || conn.state() is .Closed {
+                        let r = http.parse_reply_bounded(plain.view_of(), head_only, max_body) catch {
+                            http.BadReply { .. } => fail http.ClientError.Response {
+                                method,
+                                url: url.clone(),
+                                status: 0u16,
+                                headers: http.ClientHeaders.new(),
+                                body: [],
+                                kind: http.ResponseError.Malformed { detail: "malformed upstream reply" },
+                            },
+                            http.BodyTooLarge { len, max } => fail http.ClientError.Response {
+                                method,
+                                url: url.clone(),
+                                status: 0u16,
+                                headers: http.ClientHeaders.new(),
+                                body: [],
+                                kind: http.ResponseError.BodyTooLarge { seen: len, max },
+                            },
+                        }
+                        break r
+                    }
+                    if head.framing is .Chunked {
+                        let chunked: Option<http.Reply> = try {
+                            Option.Some { value: http.parse_reply_bounded(plain.view_of(), head_only, max_body)? }
+                        } catch {
+                            http.BadReply { .. } => Option.None,
+                            http.BodyTooLarge { len, max } => fail http.ClientError.Response {
+                                method,
+                                url: url.clone(),
+                                status: 0u16,
+                                headers: http.ClientHeaders.new(),
+                                body: [],
+                                kind: http.ResponseError.BodyTooLarge { seen: len, max },
+                            },
+                        }
+                        if chunked is .Some { value: done } { break done }
+                    }
+                },
+                Result.Err(_) => (),
+            }
+        }
+        match conn.state() {
+            .Failed => fail media_tls12_error(method, url, conn.error()),
+            .Closed => {
+                if plain.is_empty() {
+                    fail media_tls12_client_error(method, url, "peer closed before response", http.TlsErrorKind.Closed)
+                }
+                fail http.ClientError.Response {
+                    method,
+                    url: url.clone(),
+                    status: 0u16,
+                    headers: http.ClientHeaders.new(),
+                    body: [],
+                    kind: http.ResponseError.Malformed { detail: "truncated upstream reply" },
+                }
+            },
+            .Handshaking | .Open => (),
+        }
+        net_rx.clear()
+        let n = media_read_chunk(fd, mut net_rx, total_deadline, method, url)?
+        if n == 0u64 {
+            let _ = conn.eof()
+            continue
+        }
+        wire.clear()
+        let st = conn.receive(mut client, net_rx.view_of(), mut plain, mut wire)
+        if !wire.is_empty() {
+            if st is .Failed {
+                let _ = std.sys.Net.send_from(fd, wire, 0u64) ?? 0u64
+            } else {
+                media_flush_wire(fd, wire, total_deadline, method, url)?
+            }
+            wire.clear()
+        }
+        if st is .Failed { fail media_tls12_error(method, url, conn.error()) }
+    }
+
+    let close_wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    conn.close(mut close_wire)
+    if !close_wire.is_empty() { let _ = std.sys.Net.send_from(fd, close_wire, 0u64) ?? 0u64 }
+
+    let headers = media_reply_headers(reply.headers, method, url)?
+    http.ClientResponse {
+        status: reply.status,
+        headers,
+        body: reply.body,
+        method,
+        url: url.clone(),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn media_is_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+priv fn media_tls12_execute_with_redirects(
+    req: http.ClientRequest,
+    config: http.RedirectConfig,
+) -> http.ClientResponse needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { http.ClientError } {
+    let headers_text = media_format_request_headers(req)?
+    let initial: http.Url = match (try http.parse_url(req.url)) {
+        .Ok(u) => u,
+        .Err(err) => fail http.ClientError.Request {
+            method: req.method,
+            url: req.url.clone(),
+            kind: http.RequestError.InvalidUrl { detail: "invalid URL: ${err.url}" },
+        },
+    }
+    let max_hops: u32 = config.max_redirects
+    let hops: u32 = 0u32
+    let cur: http.Url = initial
+    loop (current: http.Url = cur, hop: u32 = hops) {
+        if current.scheme is http.Scheme.Http {
+            fail http.ClientError.Request {
+                method: req.method,
+                url: media_url_text(current),
+                kind: http.RequestError.Insecure,
+            }
+        }
+        let current_text = media_url_text(current)
+        let resp = media_tls12_fetch_once(req, current, req.method, current_text, headers_text)?
+        if media_is_redirect_status(resp.status) && resp.headers.get("location") is .Some(loc) {
+            if hop >= max_hops {
+                fail http.ClientError.Request {
+                    method: req.method,
+                    url: current_text.clone(),
+                    kind: http.RequestError.BadRedirect { detail: "too many redirects" },
+                }
+            }
+            let next: http.Url = http.resolve_location(current, loc) catch {
+                http.FetchError.BadRedirect { why } => fail http.ClientError.Request {
+                    method: req.method,
+                    url: current_text.clone(),
+                    kind: http.RequestError.BadRedirect { detail: why.clone() },
+                },
+                _ => fail http.ClientError.Request {
+                    method: req.method,
+                    url: current_text.clone(),
+                    kind: http.RequestError.BadRedirect { detail: "invalid Location" },
+                },
+            }
+            if next.scheme is http.Scheme.Http && !config.allow_https_downgrade {
+                fail http.ClientError.Request {
+                    method: req.method,
+                    url: media_url_text(next),
+                    kind: http.RequestError.BadRedirect { detail: "https downgrade refused" },
+                }
+            }
+            continue(next, hop + 1u32)
+        }
+        break resp
+    }
+}

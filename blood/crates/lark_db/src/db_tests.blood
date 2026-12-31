@@ -49,6 +49,9 @@ test "schema exposes every station-first table with clean column shapes" {
 
         let pc_cols = col_names(mut db, "playback_checkpoints")?
         assert pc_cols == ["media_key", "title", "kind", "imdb_id", "season", "episode", "source_url", "position_secs", "duration_secs", "updated_at_ms"]
+
+        let lp_cols = col_names(mut db, "listening_progress")?
+        assert lp_cols == ["media_key", "kind", "title", "author", "feed_url", "episode_guid", "work_id", "release_key", "source_url", "files_json", "file_index", "file_count", "position_secs", "duration_secs", "finished", "updated_at_ms"]
     }
 }
 
@@ -873,57 +876,136 @@ test "playback checkpoints persist across reopen, update in place, and delete" {
     }
 }
 
-test "playback checkpoints retain only the newest 100 videos" {
+test "playback checkpoints retain >100 rows and prune finished rows before in-progress ones" {
+    assert MAX_PLAYBACK_CHECKPOINTS == 2000u64
     provide { std.sys.MemFs } {
         let db = LarkDb.open_memory()?
         defer LarkDb.close(move db)
-        for i in 0u64..105u64 {
+        for i in 0u64..120u64 {
             db.save_playback_checkpoint(PlaybackCheckpoint {
                 media_key: "k${i}",
                 title: "Video ${i}",
                 kind: "url",
                 source_url: "https://cdn.example/v${i}.mp4",
-                position_secs: i.to_f64() * 10.0,
+                position_secs: if i % 2u64 == 0u64 { 0.0 } else { 120.0 + i.to_f64() },
                 duration_secs: 1000.0,
                 updated_at_ms: i.to_i64() * 1000i64,
             })?
         }
         let all = db.list_playback_checkpoints(200u64)?
-        assert all.len() == 100u64
-        assert all[0u64].media_key == "k104"
-        assert all[99u64].media_key == "k5"
-        assert db.get_playback_checkpoint("k0")?.is_none()
-        assert db.get_playback_checkpoint("k4")?.is_none()
-        assert db.get_playback_checkpoint("k5")?.is_some()
+        assert all.len() == 120u64
+        assert all[0u64].media_key == "k119"
+        assert all[119u64].media_key == "k0"
+        let page = db.list_playback_checkpoints(50u64)?
+        assert page.len() == 50u64
+        assert page[0u64].media_key == "k119"
+        assert page[49u64].media_key == "k70"
 
-        // Re-saving a retained video moves it to newest without evicting another row.
+        // Re-saving an existing video moves it to newest without changing row count.
         db.save_playback_checkpoint(PlaybackCheckpoint {
             media_key: "k50",
             title: "Updated",
             kind: "url",
             source_url: "https://cdn.example/v50.mp4",
-            position_secs: 999.0,
+            position_secs: 450.0,
             duration_secs: 1000.0,
             updated_at_ms: 999_000i64,
         })?
         let after_update = db.list_playback_checkpoints()?
-        assert after_update.len() == 100u64
+        assert after_update.len() == 120u64
         assert after_update[0u64].media_key == "k50"
-        assert after_update[99u64].media_key == "k5"
 
-        // A 101st new video evicts the next oldest.
-        db.save_playback_checkpoint(PlaybackCheckpoint {
-            media_key: "k-new",
-            title: "New",
-            kind: "url",
-            source_url: "https://cdn.example/new.mp4",
-            position_secs: 1.0,
-            duration_secs: 2.0,
-            updated_at_ms: 1_000_000i64,
+        // Pruning evicts finished/reset (position_secs <= 1.0) rows oldest-first before
+        // evicting any in-progress (position_secs > 1.0) videos, even older ones.
+        // Here 59 rows have position_secs == 0.0 (evens except k50) and 61 are in-progress.
+        prune_playback_checkpoints(mut db, 62u64)?
+        let after_prune1 = db.list_playback_checkpoints()?
+        assert after_prune1.len() == 62u64
+        assert db.get_playback_checkpoint("k0")?.is_none()
+        assert db.get_playback_checkpoint("k116")?.is_none()
+        // Newest finished row (k118) and oldest in-progress row (k1) both survive.
+        assert db.get_playback_checkpoint("k118")?.is_some()
+        assert db.get_playback_checkpoint("k1")?.is_some()
+
+        // Pruning below in-progress count removes the remaining finished row, then oldest in-progress.
+        prune_playback_checkpoints(mut db, 60u64)?
+        assert db.get_playback_checkpoint("k118")?.is_none()
+        assert db.get_playback_checkpoint("k1")?.is_none()
+        assert db.get_playback_checkpoint("k3")?.is_some()
+    }
+}
+
+test "listening progress persists, updates, deletes, retains >100 rows, and prunes finished first" {
+    assert MAX_LISTENING_PROGRESS == 2000u64
+    provide { std.sys.MemFs } {
+        let db = LarkDb.open_memory()?
+        defer LarkDb.close(move db)
+        for i in 0u64..120u64 {
+            db.save_listening_progress(ListeningProgress {
+                media_key: "listen:${i}",
+                kind: if i % 2u64 == 0u64 { "podcast" } else { "audiobook" },
+                title: "Title ${i}",
+                author: "Author ${i}",
+                feed_url: "https://feeds.example/${i}.xml",
+                episode_guid: "guid-${i}",
+                work_id: "",
+                release_key: "",
+                source_url: "https://cdn.example/${i}.mp3",
+                files_json: "[{\"url\":\"https://cdn.example/${i}.mp3\"}]",
+                file_index: 0i64,
+                file_count: 1i64,
+                position_secs: i.to_f64() * 10.0,
+                duration_secs: 3600.0,
+                finished: i % 2u64 == 0u64,
+                updated_at_ms: i.to_i64() * 1000i64,
+            })?
+        }
+        let all = db.list_listening_progress(200u64)?
+        assert all.len() == 120u64
+        assert all[0u64].media_key == "listen:119"
+        assert all[119u64].media_key == "listen:0"
+        let .Some(kept) = db.get_listening_progress("listen:1")? else { assert false; return }
+        assert kept.title == "Title 1"
+        assert kept.position_secs == 10.0
+
+        db.save_listening_progress(ListeningProgress {
+            media_key: "listen:50",
+            kind: "audiobook",
+            title: "Updated",
+            author: "Author",
+            work_id: "OL1W",
+            release_key: "hash123",
+            files_json: "[{\"url\":\"https://cdn.example/a.mp3\"},{\"url\":\"https://cdn.example/b.mp3\"}]",
+            file_index: 1i64,
+            file_count: 2i64,
+            position_secs: 77.5,
+            duration_secs: 1800.0,
+            finished: false,
+            updated_at_ms: 999_000i64,
         })?
-        let after_new = db.list_playback_checkpoints()?
-        assert after_new.len() == 100u64
-        assert after_new[0u64].media_key == "k-new"
-        assert db.get_playback_checkpoint("k5")?.is_none()
+        let newest = db.list_listening_progress()?
+        assert newest.len() == 120u64
+        assert newest[0u64].media_key == "listen:50"
+        assert newest[0u64].file_index == 1i64 && newest[0u64].file_count == 2i64
+        assert newest[0u64].position_secs == 77.5
+
+        // Pruning evicts finished rows oldest-first before any in-progress audiobook/podcast.
+        // 59 finished (evens except 50) + 61 unfinished.
+        prune_listening_progress(mut db, 62u64)?
+        assert db.list_listening_progress()?.len() == 62u64
+        assert db.get_listening_progress("listen:0")?.is_none()
+        assert db.get_listening_progress("listen:116")?.is_none()
+        assert db.get_listening_progress("listen:118")?.is_some()
+        assert db.get_listening_progress("listen:1")?.is_some()
+
+        // Pruning past finished rows evicts remaining finished row, then oldest unfinished.
+        prune_listening_progress(mut db, 60u64)?
+        assert db.get_listening_progress("listen:118")?.is_none()
+        assert db.get_listening_progress("listen:1")?.is_none()
+        assert db.get_listening_progress("listen:3")?.is_some()
+
+        assert db.delete_listening_progress("listen:50")?
+        assert !db.delete_listening_progress("listen:50")?
+        assert db.get_listening_progress("listen:50")?.is_none()
     }
 }

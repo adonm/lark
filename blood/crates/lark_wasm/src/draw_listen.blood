@@ -1,0 +1,292 @@
+/// Podcast & audiobook listening player overlay dialog (SSR + WASM island).
+namespace lark_wasm
+
+priv fn listen_result_meta(item: ListenSearchItemView) -> str {
+    let parts: Vec<str> = []
+    if !item.author.is_empty() { parts.push(item.author.clone()) }
+    if item.year > 0u16 { parts.push("${item.year}") }
+    if !item.source.is_empty() { parts.push(item.source.clone()) }
+    std.text.join(parts, " · ")
+}
+
+priv fn listen_history_meta(entry: ListenHistoryItemView) -> str {
+    let parts: Vec<str> = []
+    if !entry.author.is_empty() { parts.push(entry.author.clone()) }
+    if entry.finished {
+        parts.push("finished")
+    } else if entry.position_secs > 0.0 || entry.duration_secs > 0.0 {
+        parts.push("${format_mmss(entry.position_secs)} / ${format_mmss(entry.duration_secs)}")
+    }
+    if entry.file_count > 1i64 {
+        parts.push("file ${entry.file_index + 1i64}/${entry.file_count}")
+    }
+    std.text.join(parts, " · ")
+}
+
+priv fn listen_now_time_text(ls: ListenState) -> str {
+    let cur = format_mmss(ls.current_time_secs)
+    if ls.duration_secs > 0.0 {
+        "${cur} / ${format_mmss(ls.duration_secs)}"
+    } else {
+        cur
+    }
+}
+
+priv fn draw_listen_result_item(item: ListenSearchItemView, idx: u32, mut v: web.View<Msg>) {
+    v.li { v =>
+        v.class("listen-row")
+        let title = if item.title.is_empty() { "Untitled" } else { item.title }
+        let mtype = if item.media_type.is_empty() { "item" } else { item.media_type }
+        v.div { v =>
+            v.class("listen-now-title")
+            v.text("${title} [${mtype}]")
+        }
+        let meta = listen_result_meta(item)
+        if !meta.is_empty() {
+            v.div { v =>
+                v.class("meta-line")
+                v.text(meta)
+            }
+        }
+        v.div { v =>
+            v.class("listen-row-actions")
+            if item.media_type == "podcast" {
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-primary btn-sm")
+                    v.on_click(.ListenResultPodcastLatest(idx))
+                    v.text("Play latest")
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-ghost btn-sm")
+                    v.on_click(.ListenResultPodcastResume(idx))
+                    v.text("Resume")
+                }
+            } else if item.media_type == "audiobook" {
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-primary btn-sm")
+                    v.on_click(.ListenResultAudiobookPlay(idx))
+                    v.text("Play / Resume")
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("btn-ghost btn-sm")
+                    v.on_click(.ListenResultAudiobookRestart(idx))
+                    v.text("Restart")
+                }
+            } else {
+                v.span { v =>
+                    v.class("meta-line")
+                    v.text("Use Watch & Cast or ask Lark for movies/TV.")
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_listen_history_item(entry: ListenHistoryItemView, idx: u32, mut v: web.View<Msg>) {
+    v.li { v =>
+        v.class("listen-row")
+        let kind = if entry.kind == "podcast" {
+            "Podcast"
+        } else if entry.kind == "audiobook" {
+            "Audiobook"
+        } else {
+            entry.kind
+        }
+        let title = if !entry.title.is_empty() {
+            entry.title
+        } else if !entry.media_key.is_empty() {
+            entry.media_key
+        } else {
+            "Untitled"
+        }
+        v.div { v =>
+            v.class("listen-now-title")
+            v.text("${title} · ${kind}")
+        }
+        let meta = listen_history_meta(entry)
+        if !meta.is_empty() {
+            v.div { v =>
+                v.class("meta-line")
+                v.text(meta)
+            }
+        }
+        v.div { v =>
+            v.class("listen-row-actions")
+            v.button { v =>
+                v.type_attr("button")
+                v.class("btn-primary btn-sm")
+                v.on_click(.ListenHistoryResume(idx))
+                v.text("Resume")
+            }
+            v.button { v =>
+                v.type_attr("button")
+                v.class("btn-ghost btn-sm")
+                v.on_click(.ListenHistoryRestart(idx))
+                v.text("Restart")
+            }
+            v.button { v =>
+                v.type_attr("button")
+                v.class("btn-danger btn-sm")
+                v.on_click(.ListenHistoryRemove(idx))
+                v.text("Remove")
+            }
+        }
+    }
+}
+
+priv fn draw_listen_overlay(s: State, mut v: web.View<Msg>) {
+    let ls = s.listen
+    v.div { v =>
+        v.class("listen-overlay-backdrop")
+        v.hidden(!ls.open)
+        v.on_click(.ListenClose)
+    }
+    v.section { v =>
+        v.id("listen-overlay")
+        v.class("card listen-overlay")
+        v.role("dialog")
+        v.attr("aria-modal", "true")
+        v.attr("aria-labelledby", "listen-overlay-title")
+        v.hidden(!ls.open)
+
+        v.div { v =>
+            v.class("listen-overlay-head")
+            v.h2 { v =>
+                v.id("listen-overlay-title")
+                v.class("card-title")
+                v.text("Podcasts & Audiobooks")
+            }
+            v.button { v =>
+                v.type_attr("button")
+                v.class("btn-ghost btn-sm")
+                v.on_click(.ListenClose)
+                v.text("Close")
+            }
+        }
+
+        v.form { v =>
+            v.class("listen-overlay-row")
+            v.on_submit(.ListenSearchSubmit)
+            v.input { v =>
+                v.type_attr("search")
+                v.id("listen-search-input")
+                v.placeholder("Title, podcast, book, or RSS URL")
+                v.aria_label("Search titles, podcasts, books, or RSS URL")
+                v.prop_str("value", ls.query)
+                v.on_input(.ListenQueryInput)
+            }
+            v.select { v =>
+                v.id("listen-device-select")
+                v.aria_label("Playback device")
+                v.prop_str("value", ls.device)
+                v.on_change(.ListenDeviceChange)
+                v.option { v =>
+                    v.attr("value", "browser")
+                    v.prop_bool("selected", ls.device == "browser")
+                    v.text("This browser")
+                }
+                v.option { v =>
+                    v.attr("value", "tv")
+                    v.prop_bool("selected", ls.device == "tv")
+                    v.text("Default TV")
+                }
+                v.option { v =>
+                    v.attr("value", "vocat")
+                    v.prop_bool("selected", ls.device == "vocat")
+                    v.text("VoCat room speaker")
+                }
+            }
+            v.button { v =>
+                v.type_attr("submit")
+                v.class("btn-primary btn-sm")
+                v.disabled(ls.search_req != 0u32 || ls.play_req != 0u32)
+                v.text("Search / Play URL")
+            }
+        }
+
+        v.p { v =>
+            v.id("listen-status")
+            v.class("meta-line")
+            v.role("status")
+            v.text(ls.status)
+        }
+
+        v.p { v =>
+            v.id("listen-collision")
+            v.class("listen-warn")
+            v.hidden(!ls.collision)
+            if ls.collision {
+                v.text("Multiple media types match. Pick the medium you meant — specify movie, TV, audiobook, or podcast next time too.")
+            }
+        }
+
+        v.ul { v =>
+            v.id("listen-results")
+            v.class("listen-list")
+            for i in 0..ls.results.len() {
+                draw_listen_result_item(ls.results[i], i.to_u32(), mut v)
+            }
+        }
+
+        v.div { v =>
+            v.id("listen-now")
+            v.class("listen-row")
+            v.div { v =>
+                v.class("listen-now-title")
+                v.text(ls.now_title)
+            }
+            v.audio { v =>
+                v.id("listen-audio")
+                v.bool_attr("controls", true)
+                v.attr("preload", "none")
+            }
+            v.div { v =>
+                v.class("listen-now-time")
+                v.text(listen_now_time_text(ls))
+            }
+            if ls.queue is .Some(q) && q.files.len() > 1u64 {
+                v.div { v =>
+                    v.class("listen-row-actions")
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("btn-ghost btn-sm")
+                        v.disabled(q.index == 0u64)
+                        v.on_click(.ListenQueuePrev)
+                        v.text("Prev file")
+                    }
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("btn-ghost btn-sm")
+                        v.disabled(q.index + 1u64 >= q.files.len())
+                        v.on_click(.ListenQueueNext)
+                        v.text("Next file")
+                    }
+                }
+            }
+        }
+
+        v.h3 { v =>
+            v.class("card-title")
+            v.text("Listening History")
+        }
+
+        v.ul { v =>
+            v.id("listen-history")
+            v.class("listen-list")
+            if ls.history.is_empty() {
+                v.li { v =>
+                    v.class("meta-line")
+                    v.text(if !ls.history_error.is_empty() { ls.history_error } else { "No listening progress yet." })
+                }
+            } else {
+                for i in 0..ls.history.len() {
+                    draw_listen_history_item(ls.history[i], i.to_u32(), mut v)
+                }
+            }
+        }
+    }
+}

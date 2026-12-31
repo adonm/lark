@@ -13,5 +13,8 @@ Package {
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "xml", source: .Blood }
         Dep { name: "qr", source: .Git { url: "https://github.com/adonm/blood-qr.git", tag: "v0.1.1" } }
+        Dep { name: "image", source: .Blood, caps: [] }
+        Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "abi", source: .Blood, caps: [] }
     ]
 }

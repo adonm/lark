@@ -8,7 +8,7 @@
 namespace lark_db
 
 pub const MEDIA_CONFIG_META_KEY: str = "media_config"
-pub const MAX_PLAYBACK_CHECKPOINTS: u64 = 100u64
+pub const MAX_PLAYBACK_CHECKPOINTS: u64 = 2000u64
 
 /// Normalizes a debrid/stream provider name to its canonical slug.
 pub fn normalize_debrid_provider(raw: str) -> Option<str> {
@@ -449,8 +449,22 @@ pub fn LarkDb.get_playback_checkpoint(
     .Some(playback_checkpoint_from_row(rows.rows[0]))
 }
 
-/// Saves or updates one playback checkpoint, then prunes the oldest rows beyond
-/// [[MAX_PLAYBACK_CHECKPOINTS]] (100).
+priv fn prune_playback_checkpoints(
+    mut ldb: LarkDb,
+    max_rows: u64,
+) needs { std.sys.Fs } fails { DbError } {
+    prune_keyed_table(
+        mut ldb,
+        "SELECT COUNT(*) FROM playback_checkpoints",
+        "SELECT media_key FROM playback_checkpoints ORDER BY CASE WHEN position_secs <= 1.0 THEN 0 ELSE 1 END ASC, updated_at_ms ASC, media_key ASC LIMIT ?",
+        "DELETE FROM playback_checkpoints WHERE media_key = ?",
+        max_rows,
+    )?
+}
+
+/// Saves or updates one playback checkpoint, then prunes overflow beyond
+/// [[MAX_PLAYBACK_CHECKPOINTS]] (2000), evicting finished/reset rows oldest-first
+/// before any in-progress checkpoints.
 pub fn LarkDb.save_playback_checkpoint(
     mut ldb: LarkDb,
     cp: PlaybackCheckpoint,
@@ -474,24 +488,7 @@ pub fn LarkDb.save_playback_checkpoint(
         "INSERT INTO playback_checkpoints (media_key, title, kind, imdb_id, season, episode, source_url, position_secs, duration_secs, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_key) DO UPDATE SET title = excluded.title, kind = excluded.kind, imdb_id = excluded.imdb_id, season = excluded.season, episode = excluded.episode, source_url = excluded.source_url, position_secs = excluded.position_secs, duration_secs = excluded.duration_secs, updated_at_ms = excluded.updated_at_ms",
         params.view_of(),
     )?
-    let count_rows = db_query(mut ldb, "SELECT COUNT(*) FROM playback_checkpoints")?
-    let count = if count_rows.rows.is_empty() { 0i64 } else { col_i64(count_rows.rows[0], 0u64) }
-    let overflow = count - MAX_PLAYBACK_CHECKPOINTS.to_i64()
-    if overflow <= 0i64 { return }
-    let limit_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(overflow)]
-    let old_rows = db_query_params(
-        mut ldb,
-        "SELECT media_key FROM playback_checkpoints ORDER BY updated_at_ms ASC, media_key ASC LIMIT ?",
-        limit_params.view_of(),
-    )?
-    let old_keys: Vec<str> = Vec.with_capacity(old_rows.rows.len())
-    for row in old_rows.rows {
-        old_keys.push(col_str(row, 0u64))
-    }
-    for old_key in old_keys {
-        let del_params: Vec<bsqlite.OwnedVal> = [val_text(old_key)]
-        let _ = db_exec_params(mut ldb, "DELETE FROM playback_checkpoints WHERE media_key = ?", del_params.view_of())?
-    }
+    prune_playback_checkpoints(mut ldb, MAX_PLAYBACK_CHECKPOINTS)?
 }
 
 /// Lists persisted checkpoints newest-first (capped at [[MAX_PLAYBACK_CHECKPOINTS]]).

@@ -440,23 +440,45 @@ priv fn dir_has_newer_file(dir: str, ref_ns: i64) -> bool needs { std.sys.Fs } {
     false
 }
 
-priv fn compute_firmware_source_hash(repo: str, firmware_dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { CliError } {
-    let cmd = std.sys.command("git")
-    cmd.cwd = firmware_dir.clone()
-    cmd.args = [
-        "ls-files", "--cached", "--others", "--exclude-standard", "--",
-        "main", "boards", "blood_fw", "CMakeLists.txt", "partitions.csv", "dependencies.lock", "sdkconfig.defaults",
-    ]
-    let out = try {
-        std.sys.Process.run_status(cmd)?
-    } catch {
-        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "git ls-files failed: ${kind.message()}" },
+priv fn is_firmware_hash_rel(rel: str) -> bool {
+    rel.starts_with("main/") || rel.starts_with("boards/") || rel.starts_with("blood_fw/")
+        || rel == "CMakeLists.txt" || rel == "partitions.csv"
+        || rel == "dependencies.lock" || rel == "sdkconfig.defaults"
+}
+
+priv fn compute_firmware_source_hash(repo: str, firmware_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let git_repo_opt: Option<git.Repo> = try git.open(repo)
+    let .Some(git_repo) = git_repo_opt else {
+        fail CliError.Io { msg: "git.open($repo) failed" }
+    }
+    let ix_opt: Option<git.index.Index> = try git.index.read_with(git_repo.git_dir, git.index.Options {})
+    let .Some(ix) = ix_opt else {
+        fail CliError.Io { msg: "git.index.read_with failed" }
     }
     let files: Vec<str> = []
-    for line in out.stdout.lines() {
-        let t = line.trim()
-        if !t.is_empty() && !files.contains(t) {
-            files.push(t)
+    let prefix = "firmware/"
+    for idx in 0u64..ix.len() {
+        let .Some(entry) = ix.entry(idx) else { continue }
+        let full_rel = match (try std.text.from_utf8_slice(entry.path(ix))) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if !full_rel.starts_with(prefix) { continue }
+        let sub_v: view str = full_rel[prefix.len()..full_rel.len()]
+        let sub = sub_v.to_owned()
+        if is_firmware_hash_rel(sub) && !files.contains(sub) {
+            files.push(sub)
+        }
+    }
+    let st_opt: Option<Vec<git.status.Entry>> = try git.status.status(git_repo, git.status.Options.default())
+    if st_opt is .Some(entries) {
+        for e in entries {
+            if !e.path.starts_with(prefix) { continue }
+            let sub_v: view str = e.path[prefix.len()..e.path.len()]
+            let sub = sub_v.to_owned()
+            if is_firmware_hash_rel(sub) && !files.contains(sub) {
+                files.push(sub)
+            }
         }
     }
     let extras: [str; 2] = ["sdkconfig.local", "main/blood_gen/liblark_fw.a"]

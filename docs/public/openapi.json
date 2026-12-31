@@ -1,0 +1,71 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Lark Daemon HTTP API",
+    "version": "0.41.0",
+    "description": "Local household voice & screen instrument HTTP API (`larkd`, default `:8765`) covering health, stations, terminals, timers, calendar (including ICS import), notes, routines, multi-debrid/YouTube casting, podcast/audiobook listening, `/remote` blood-web island & SSE stream, and the caching LAN HLS media proxy."
+  },
+  "servers": [
+    { "url": "http://127.0.0.1:8765", "description": "Local household daemon" }
+  ],
+  "paths": {
+    "/health": {
+      "get": { "summary": "Server, speech, Delta Chat, and LLM auth health", "responses": { "200": { "description": "JSON health payload" } } }
+    },
+    "/metrics": {
+      "get": { "summary": "Prometheus-formatted pkg/metrics counters and histograms", "responses": { "200": { "description": "text/plain Prometheus metrics" } } }
+    },
+    "/api/auth": {
+      "get": { "summary": "Non-secret LLM provider authentication health", "responses": { "200": { "description": "AuthHealthSummary JSON" } } }
+    },
+    "/api/stations": {
+      "get": { "summary": "List registered room stations", "responses": { "200": { "description": "Station list JSON" } } }
+    },
+    "/api/terminals": {
+      "get": { "summary": "List hardware terminals and live telemetry", "responses": { "200": { "description": "Terminal list JSON" } } }
+    },
+    "/api/timers": {
+      "get": { "summary": "List active household timers", "responses": { "200": { "description": "Timers JSON" } } },
+      "post": { "summary": "Create a one-shot or recurring timer", "responses": { "200": { "description": "Created timer JSON" } } }
+    },
+    "/api/calendar": {
+      "get": { "summary": "List upcoming household calendar events", "responses": { "200": { "description": "Calendar events JSON" } } },
+      "post": { "summary": "Create a calendar event or import ICS text", "responses": { "200": { "description": "Updated calendar JSON" } } }
+    },
+    "/api/memory": {
+      "get": { "summary": "List shared and per-station household notes", "responses": { "200": { "description": "Memory rows JSON" } } },
+      "post": { "summary": "Set, append, remove, or delete a note with optimistic versioning", "responses": { "200": { "description": "Updated row JSON" } } }
+    },
+    "/api/models": {
+      "get": { "summary": "Inspect primary, fallback, and deep LLM model roles", "responses": { "200": { "description": "Model config JSON" } } },
+      "post": { "summary": "Hot-swap primary, fallback, or deep model specs", "responses": { "200": { "description": "Updated model config JSON" } } }
+    },
+    "/remote": {
+      "get": { "summary": "blood-web SSR + WASM hydrated mobile control console (token-gated)", "responses": { "200": { "description": "text/html SSR page" } } }
+    },
+    "/remote/events": {
+      "get": { "summary": "Server-Sent Events live stream of household state and VoCat UI_STATE", "responses": { "200": { "description": "text/event-stream" } } }
+    },
+    "/remote/api/listen/search": {
+      "post": { "summary": "Unified podcast & LibriVox/OpenLibrary audiobook search", "responses": { "200": { "description": "ListenSearchResult JSON" } } }
+    },
+    "/remote/api/listen/play_podcast": {
+      "post": { "summary": "Play or resume a podcast in browser, TV, or VoCat speaker", "responses": { "200": { "description": "Playback payload JSON" } } }
+    },
+    "/remote/api/listen/play_audiobook": {
+      "post": { "summary": "Play or resume a multi-file audiobook in browser, TV, or VoCat speaker", "responses": { "200": { "description": "Playback payload JSON" } } }
+    },
+    "/remote/api/listen/handoff": {
+      "post": { "summary": "Hand off active podcast/audiobook playback between browser, TV, and VoCat", "responses": { "200": { "description": "Updated playback JSON" } } }
+    },
+    "/remote/api/listen/progress": {
+      "post": { "summary": "Persist listening progress checkpoint (2,000-row finished-first cap)", "responses": { "200": { "description": "Updated history JSON" } } }
+    },
+    "/remote/api/calendar/import_ics": {
+      "post": { "summary": "Import iCalendar (.ics) VEVENT entries with RRULE support", "responses": { "200": { "description": "Imported count and calendar snapshot JSON" } } }
+    },
+    "/media/{token}/{filename}": {
+      "get": { "summary": "Caching LAN media proxy with range coalescing and on-the-fly MKV/MP4 -> HLS fMP4 remuxing", "responses": { "200": { "description": "Media stream or HLS playlist" }, "206": { "description": "Partial byte range" } } }
+    }
+  }
+}

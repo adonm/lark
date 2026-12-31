@@ -1,0 +1,36 @@
+/// Zero-allocation `@budget` verification for MP3 frame header and M4A/MP4 box header parsing.
+namespace lark_media
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_parse_mp3_and_m4a_headers(mp3_hdr: [u8], m4a_hdr: [u8]) -> (u32, u64, u32, u64) {
+    let mp3 = mp3_parse_frame(mp3_hdr, 0u64)
+    let box_h = m4a_parse_box_header(m4a_hdr, 0u64, m4a_hdr.len())
+    let (rate, size) = match mp3 {
+        .Some(info) => (info.rate, info.size),
+        .None => (0u32, 0u64),
+    }
+    let (fourcc, bend) = match box_h {
+        .Some(bh) => (bh.fourcc, bh.end),
+        .None => (0u32, 0u64),
+    }
+    (rate, size, fourcc, bend)
+}
+
+test "lark_media: hot-path MP3 frame and M4A box header parsing perform zero heap allocations" {
+    // Valid MPEG-1 Layer III 128 kbps, 44100 Hz, stereo header: 0xFF 0xFB 0x90 0x00 (frame size 417 B)
+    let mp3_hdr: Vec<u8> = [0xffu8, 0xfbu8, 0x90u8, 0x00u8]
+    // Valid 24-byte 'ftyp' MP4 box header
+    let m4a_hdr: Vec<u8> = [
+        0x00u8, 0x00u8, 0x00u8, 0x18u8,
+        0x66u8, 0x74u8, 0x79u8, 0x70u8,
+        0x4du8, 0x34u8, 0x41u8, 0x20u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x4du8, 0x34u8, 0x41u8, 0x20u8,
+        0x69u8, 0x73u8, 0x6fu8, 0x6du8,
+    ]
+    let (rate, size, fourcc, bend) = hot_path_parse_mp3_and_m4a_headers(mp3_hdr.view_of(), m4a_hdr.view_of())
+    assert rate == 44100u32
+    assert size == 417u64
+    assert fourcc == 0x66747970u32
+    assert bend == 24u64
+}

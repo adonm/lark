@@ -1,0 +1,30 @@
+Package {
+    name: "lark_daemon"
+    entry: "lark_daemon.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "lark_dsp", source: .Path { path: "../lark_dsp" }, caps: [.Fs] }
+        Dep { name: "lark_onnx", source: .Path { path: "../lark_onnx" }, caps: [.Fs, .Random, .Scheduler] }
+        Dep { name: "lark_vk", source: .Path { path: "../lark_vk" }, allow_ffi: true, caps: [.Env, .Scheduler] }
+        Dep { name: "lark_db", source: .Path { path: "../lark_db" }, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "lark_edge", source: .Path { path: "../lark_edge" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "lark_llm", source: .Path { path: "../lark_llm" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "lark_media", source: .Path { path: "../lark_media" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "lark_core", source: .Path { path: "../lark_core" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "lark_http", source: .Path { path: "../lark_http" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "onnx", source: .Git { url: "https://github.com/adonm/blood-onnx.git", tag: "v0.4.0" }, caps: [.Scheduler] }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "deltachat", source: .Git { url: "https://github.com/adonm/blood-mail.git", rev: "c27a5922c0ccc35230d1babba9eb3b472ca69da7", path: "pkg/deltachat" }, caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }
+        Dep { name: "otel.http", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    test_deps: [
+        Dep { name: "lark_proto", source: .Path { path: "../lark_proto" }, caps: [] }
+    ]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}

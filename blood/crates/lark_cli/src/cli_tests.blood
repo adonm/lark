@@ -894,6 +894,7 @@ test "repo_check and deploy_ops: shim markers, sha256_file_hex, and CLI arg pars
     let ke1 = "PRIVATE K"
     let bad_key = "${kb1}IN OPENSSH ${ke1}EY-----\n"
     assert check_text_file_hygiene("src/k.txt", bad_key) is .Some(_)
+    assert parse_cli_args(["check", "--docs"])? == CliCommand.Check { scope: CheckScope.DocsOnly, fast_ref: "" }
     assert parse_cli_args(["check", "--workflows"])? == CliCommand.Check { scope: CheckScope.WorkflowsOnly, fast_ref: "" }
     assert parse_cli_args(["hooks", "install"])? == CliCommand.HooksInstall
 
@@ -948,4 +949,32 @@ test "puck_render: CLI parsing and Bloodshot directory resolution" {
         let found = resolve_bloodshot_dir(fake_repo)
         assert found is .Some(_)
     }
+}
+
+test "auth_login: native persist_auth_cache_entry merges API keys and OAuth entries atomically" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lark-auth-cache-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let cache = tmp.join("auth-cache.json")?
+        persist_auth_cache_entry(cache, "anthropic", build_api_key_credential_json("sk-ant-test-1"))?
+        persist_auth_cache_entry(cache, "opencode-go", build_oauth_credential_json("device_code", "ref-1", "acc-1", 1_900_000_000_000i64))?
+        let raw = std.sys.Fs.read_text(cache)?
+        assert raw.contains("\"anthropic\"")
+        assert raw.contains("sk-ant-test-1")
+        assert raw.contains("\"opencode-go\"")
+        assert raw.contains("\"refresh\":\"ref-1\"")
+        assert raw.contains("\"access\":\"acc-1\"")
+    }
+}
+
+test "abi_gen: pkg/abi generates valid C11 wire header with static layout asserts" {
+    assert parse_cli_args(["abi-gen", "/tmp/out.h"])? == CliCommand.AbiGen { out_path: "/tmp/out.h" }
+    let hdr = render_proto_abi_header()
+    assert hdr.contains("#ifndef LARK_PROTO_ABI_GEN_H")
+    assert hdr.contains("LarkAbiWireHdr")
+    assert hdr.contains("LarkAbiInput")
+    assert hdr.contains("LarkAbiLed")
+    assert hdr.contains("LarkAbiTelemetry")
+    assert hdr.contains("LarkAbiSensors")
+    assert hdr.contains("_Static_assert")
 }

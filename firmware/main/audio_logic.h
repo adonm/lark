@@ -8,16 +8,14 @@
 
 enum {
     AUDIO_SAMPLE_RATE = 16000,
-    AUDIO_RECORD_MAX_SECONDS = 60,
-    AUDIO_FADE_SAMPLES = 80,         // 5 ms at 16 kHz
-    AUDIO_DMA_TAIL_FRAMES = 6 * 240, // BSP TX queue, in samples
-    AUDIO_STALE_READ_US = 3000,
+    AUDIO_FADE_SAMPLES = 80,
+    AUDIO_DMA_TAIL_FRAMES = 6 * 240,
     AUDIO_STALE_READ_TRIES = 12,
 };
 
 typedef struct {
-    bool fade;          // write one fade-in/fade-out frame first
-    size_t tail_frames; // zero/silence frames written after it
+    bool fade;
+    size_t tail_frames;
 } audio_fade_plan_t;
 
 static inline bool audio_read_waited_for_data(int64_t elapsed_us)
@@ -37,14 +35,9 @@ static inline audio_fade_plan_t audio_fade_plan(bool stopped, int16_t last)
     return (audio_fade_plan_t){ .fade = plan[0] != 0, .tail_frames = (size_t)plan[1] };
 }
 
-static inline int16_t audio_mix_sample(int32_t sample, uint32_t played_samples, bool chime, int16_t chime_sample)
+static inline bool audio_tts_id_matches(bool stream_open, uint32_t active_id, uint32_t ctrl_id)
 {
-    return lark_fw_audio_mix_sample(sample, played_samples, chime, chime_sample);
-}
-
-static inline bool audio_tts_id_matches(bool stream_open, uint32_t active_audio_id, uint32_t ctrl_audio_id)
-{
-    return lark_fw_audio_tts_id_matches(stream_open, active_audio_id, ctrl_audio_id);
+    return lark_fw_audio_tts_id_matches(stream_open, active_id, ctrl_id);
 }
 
 typedef struct {

@@ -1,0 +1,207 @@
+/// JSON API handlers for `/remote/api/listen*`: unified search, browser/TV podcast and
+/// audiobook playback resolution, progress checkpoints, and listening history.
+namespace lark_http
+
+/// Handles `GET /remote/api/listen/history`.
+pub fn handle_remote_listen_history_get(router: lark_core.Router) -> HttpResponse needs { std.sys.Fs } {
+    let history = router.listen_history()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field("history", history)
+    w.end_object()
+    HttpResponse.json(200u16, w.finish())
+}
+
+/// Handles `POST` under `/remote/api/listen/*` (after CSRF token & JSON guard).
+pub fn handle_remote_listen_mutation(
+    router: lark_core.Router,
+    req: HttpRequest,
+    subpath: str,
+) -> HttpResponse
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll }
+    fails { HttpError } {
+    if req.method != "POST" { fail http_error(405u16, "Method not allowed") }
+
+    if subpath == "search" {
+        let body = parse_json_object(req, true)?
+        let query = json_required_text(body, "query", 240u64, "Enter a title, show, book, or podcast to search")?
+        let kind_filter = json_optional_text(body, "kind", 24u64)? ?? ""
+        let res = router.listen_search(query, kind_filter)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        lark_core.write_raw_json_field(mut w, "result", std.json.encode(res))
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if subpath == "play_podcast" {
+        let body = parse_json_object(req, true)?
+        let query = json_required_text(body, "query", 2048u64, "Enter a podcast name or feed URL")?
+        let mode = json_optional_text(body, "mode", 16u64)? ?? "latest"
+        let target = json_optional_text(body, "target", 120u64)? ?? ""
+        let station_id = json_optional_text(body, "station_id", 64u64)? ?? ""
+        let protocol = json_optional_text(body, "protocol", 24u64)? ?? ""
+        let device = std.text.ascii_lower_str((json_optional_text(body, "device", 16u64)? ?? "browser").trim())
+        if device == "vocat" || device == "voice" || device == "speaker" {
+            let pb = match (try router.listen_play_podcast(lark_core.PodcastPlayReq { query: query.clone(), mode: mode.clone(), station_id: station_id.clone(), protocol: "vocat" })) {
+                .Ok(p) => p,
+                .Err(e) => fail http_error(e.status(), e.message()),
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_bool("browser", false)
+            w.field("tv", pb)
+            w.field("playbacks", router.media_playback_snapshot())
+            w.field("history", router.media_history_snapshot())
+            w.end_object()
+            return HttpResponse.json(200u16, w.finish())
+        }
+        if device == "tv" || !target.is_empty() {
+            let pb = match (try router.listen_play_podcast(lark_core.PodcastPlayReq { query: query.clone(), mode: mode.clone(), target: target.clone(), station_id: station_id.clone(), protocol: protocol.clone() })) {
+                .Ok(p) => p,
+                .Err(e) => fail http_error(e.status(), e.message()),
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_bool("browser", false)
+            w.field("tv", pb)
+            w.field("playbacks", router.media_playback_snapshot())
+            w.field("history", router.media_history_snapshot())
+            w.end_object()
+            return HttpResponse.json(200u16, w.finish())
+        }
+        let resolved = match (try router.listen_browser_podcast(query, mode)) {
+            .Ok(p) => p,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("browser", true)
+        w.field("playback", resolved)
+        w.field("listen_history", router.listen_history())
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if subpath == "play_audiobook" {
+        let body = parse_json_object(req, true)?
+        let query = json_optional_text(body, "query", 2048u64)? ?? ""
+        let work_id = json_optional_text(body, "work_id", 120u64)? ?? ""
+        if query.is_empty() && work_id.is_empty() {
+            fail http_error(400u16, "Enter a book title, URL, or work id")
+        }
+        let restart = json_optional_bool(body, "restart")? ?? false
+        let allow_change = json_optional_bool(body, "allow_release_change")? ?? false
+        let target = json_optional_text(body, "target", 120u64)? ?? ""
+        let station_id = json_optional_text(body, "station_id", 64u64)? ?? ""
+        let protocol = json_optional_text(body, "protocol", 24u64)? ?? ""
+        let device = std.text.ascii_lower_str((json_optional_text(body, "device", 16u64)? ?? "browser").trim())
+        if device == "vocat" || device == "voice" || device == "speaker" {
+            let pb = match (try router.listen_play_audiobook(lark_core.AudiobookPlayReq { query: query.clone(), work_id: work_id.clone(), options: lark_core.AudiobookOptions { restart, allow_release_change: allow_change }, station_id: station_id.clone(), protocol: "vocat" })) {
+                .Ok(p) => p,
+                .Err(e) => fail http_error(e.status(), e.message()),
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_bool("browser", false)
+            w.field("tv", pb)
+            w.field("playbacks", router.media_playback_snapshot())
+            w.field("history", router.media_history_snapshot())
+            w.end_object()
+            return HttpResponse.json(200u16, w.finish())
+        }
+        if device == "tv" || !target.is_empty() {
+            let pb = match (try router.listen_play_audiobook(lark_core.AudiobookPlayReq { query: query.clone(), work_id: work_id.clone(), options: lark_core.AudiobookOptions { restart, allow_release_change: allow_change }, target: target.clone(), station_id: station_id.clone(), protocol: protocol.clone() })) {
+                .Ok(p) => p,
+                .Err(e) => fail http_error(e.status(), e.message()),
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_bool("ok", true)
+            w.field_bool("browser", false)
+            w.field("tv", pb)
+            w.field("playbacks", router.media_playback_snapshot())
+            w.field("history", router.media_history_snapshot())
+            w.end_object()
+            return HttpResponse.json(200u16, w.finish())
+        }
+        let resolved = match (try router.listen_browser_audiobook(query, work_id, lark_core.AudiobookOptions { restart, allow_release_change: allow_change })) {
+            .Ok(p) => p,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("browser", true)
+        w.field("playback", resolved)
+        w.field("listen_history", router.listen_history())
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if subpath == "progress" {
+        let body = parse_json_object(req, true)?
+        let media_key = json_required_text(body, "media_key", 2300u64, "media_key is required")?
+        let idx_i = json_optional_i64(body, "file_index")? ?? 0i64
+        let pos = json_optional_f64(body, "position_secs")? ?? 0.0
+        let dur = json_optional_f64(body, "duration_secs")? ?? 0.0
+        let finished = json_optional_bool(body, "finished")? ?? false
+        let saved = router.listen_save_progress(media_key, idx_i, pos, dur, finished)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("saved", saved)
+        w.field("listen_history", router.listen_history())
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if subpath == "handoff" {
+        let body = parse_json_object(req, true)?
+        let media_key = json_optional_text(body, "media_key", 2300u64)? ?? ""
+        let device = json_optional_text(body, "device", 16u64)? ?? "vocat"
+        let target = json_optional_text(body, "target", 120u64)? ?? ""
+        let station_id = json_optional_text(body, "station_id", 64u64)? ?? ""
+        let protocol = json_optional_text(body, "protocol", 24u64)? ?? ""
+        let pb = match (try router.listen_handoff(lark_core.ListenHandoffReq {
+            media_key,
+            device: device.clone(),
+            target,
+            station_id,
+            protocol,
+        })) {
+            .Ok(p) => p,
+            .Err(e) => fail http_error(e.status(), e.message()),
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("browser", std.text.ascii_lower_str(device.trim()) == "browser")
+        w.field("playback", pb)
+        w.field("playbacks", router.media_playback_snapshot())
+        w.field("listen_history", router.listen_history())
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    if subpath == "history/remove" {
+        let body = parse_json_object(req, true)?
+        let media_key = json_required_text(body, "media_key", 2300u64, "media_key is required")?
+        let removed = router.listen_remove_history(media_key)
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_bool("removed", removed)
+        w.field("listen_history", router.listen_history())
+        w.end_object()
+        return HttpResponse.json(200u16, w.finish())
+    }
+
+    fail http_error(404u16, "Not found")
+}

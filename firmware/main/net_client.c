@@ -27,7 +27,6 @@
 #include "proto.h"
 #include "sdkconfig.h"
 #include "telemetry.h"
-#include "telemetry_logic.h"
 #include "wifi.h"
 #include "lark_fw_blood.h"
 

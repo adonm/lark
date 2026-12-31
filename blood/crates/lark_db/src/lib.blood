@@ -1,6 +1,6 @@
 namespace lark_db
 
-pub const DB_VERSION: u64 = 3
+pub const DB_VERSION: u64 = 4
 pub const DEFAULT_TERMINAL_VOLUME: i64 = 55
 pub const DEFAULT_VIRTUAL_TERMINAL_VOLUME: i64 = 100
 pub const HOUSEHOLD_SCOPE: str = "household"
@@ -18,7 +18,7 @@ pub const DEFAULT_WEATHER_LOCATION: str = "Perth"
 pub const DEFAULT_WEATHER_LAT: str = "-31.9505"
 pub const DEFAULT_WEATHER_LON: str = "115.8605"
 
-pub const SCHEMA_TABLES: [str; 11] = [
+pub const SCHEMA_TABLES: [str; 12] = [
     "stations",
     "terminals",
     "terminal_prefs",
@@ -30,9 +30,10 @@ pub const SCHEMA_TABLES: [str; 11] = [
     "routines",
     "meta",
     "playback_checkpoints",
+    "listening_progress",
 ]
 
-priv const SCHEMA_STATEMENTS: [str; 14] = [
+priv const SCHEMA_STATEMENTS: [str; 16] = [
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS stations (id TEXT PRIMARY KEY, name TEXT NOT NULL, voice TEXT NOT NULL DEFAULT '', owner_name TEXT NOT NULL DEFAULT '', auto_listen INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS terminals (id TEXT PRIMARY KEY, kind TEXT NOT NULL, station_id TEXT REFERENCES stations(id) ON DELETE SET NULL, ip TEXT NOT NULL DEFAULT '', port INTEGER NOT NULL DEFAULT 0, last_seen INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT '')",
@@ -47,6 +48,8 @@ priv const SCHEMA_STATEMENTS: [str; 14] = [
     "CREATE TABLE IF NOT EXISTS routines (name TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '', steps_json TEXT NOT NULL, updated_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS playback_checkpoints (media_key TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT '', imdb_id TEXT NOT NULL DEFAULT '', season INTEGER NOT NULL DEFAULT 0, episode INTEGER NOT NULL DEFAULT 0, source_url TEXT NOT NULL DEFAULT '', position_secs REAL NOT NULL DEFAULT 0, duration_secs REAL NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS playback_checkpoints_updated_at ON playback_checkpoints (updated_at_ms, media_key)",
+    "CREATE TABLE IF NOT EXISTS listening_progress (media_key TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', feed_url TEXT NOT NULL DEFAULT '', episode_guid TEXT NOT NULL DEFAULT '', work_id TEXT NOT NULL DEFAULT '', release_key TEXT NOT NULL DEFAULT '', source_url TEXT NOT NULL DEFAULT '', files_json TEXT NOT NULL DEFAULT '[]', file_index INTEGER NOT NULL DEFAULT 0, file_count INTEGER NOT NULL DEFAULT 1, position_secs REAL NOT NULL DEFAULT 0, duration_secs REAL NOT NULL DEFAULT 0, finished INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS listening_progress_updated_at ON listening_progress (updated_at_ms, media_key)",
 ]
 
 @derive(std.Eq, std.Show)

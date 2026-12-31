@@ -1,0 +1,616 @@
+/// Thread-safe `Router` facade for household debrid/stream sources, LAN cast
+/// target discovery, protocol prioritisation, and AirPlay PIN credentials.
+namespace lark_core
+
+/// Returns the redacted public media & casting configuration.
+pub fn Router.get_media_config_public(r: Router) -> lark_db.MediaConfigPublic needs { std.sys.Fs } {
+    Shared.with_mutex(r.state) { mut st =>
+        match (try st.db.get_media_config()) {
+            .Ok(cfg) => cfg.to_public(),
+            .Err(_) => lark_db.MediaConfigPublic {},
+        }
+    }
+}
+
+/// Adds or updates a debrid/stream source, notifies SSE clients, and returns `(public_cfg, id)`.
+pub fn Router.upsert_debrid_source(
+    r: Router,
+    inp: lark_db.DebridSourceInput,
+) -> (lark_db.MediaConfigPublic, str) needs { std.sys.Fs } fails { lark_db.DbError } {
+    let (cfg, id) = Shared.with_mutex(r.state) { mut st =>
+        st.db.upsert_debrid_source(inp)?
+    }
+    let _ = r.notifier.notify()
+    (cfg.to_public(), id)
+}
+
+/// Deletes a debrid/stream source by ID and notifies SSE clients.
+pub fn Router.delete_debrid_source(r: Router, id: str) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+    let cfg = Shared.with_mutex(r.state) { mut st =>
+        st.db.delete_debrid_source(id)?
+    }
+    let _ = r.notifier.notify()
+    cfg.to_public()
+}
+
+/// Moves a debrid/stream source up (`delta < 0`) or down (`delta > 0`) in priority order.
+pub fn Router.move_debrid_source(r: Router, id: str, delta: i32) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+    let cfg = Shared.with_mutex(r.state) { mut st =>
+        st.db.move_debrid_source(id, delta)?
+    }
+    let _ = r.notifier.notify()
+    cfg.to_public()
+}
+
+/// Enables or pauses a debrid/stream source.
+pub fn Router.toggle_debrid_source(r: Router, id: str, enabled: bool) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+    let cfg = Shared.with_mutex(r.state) { mut st =>
+        st.db.toggle_debrid_source(id, enabled)?
+    }
+    let _ = r.notifier.notify()
+    cfg.to_public()
+}
+
+/// Live-tests a configured debrid/stream source without holding the router lock
+/// during network I/O, persists the resulting status/detail, and notifies SSE clients.
+pub fn Router.test_debrid_source(
+    r: Router,
+    id: str,
+) -> (DebridTestOutcome, lark_db.MediaConfigPublic) needs { std.sys.Fs, std.sys.Clock, http.Client } fails { lark_db.DbError } {
+    let src_opt: Option<lark_db.DebridSourceRecord> = Shared.with_mutex(r.state) { mut st =>
+        let cfg = st.db.get_media_config()?
+        let found: Option<lark_db.DebridSourceRecord> = .None
+        for s in cfg.sources {
+            if s.id == id {
+                found = .Some(s.clone())
+                break
+            }
+        }
+        found
+    }
+    let .Some(src) = src_opt else {
+        fail lark_db.DbError.InvalidJson { msg: "debrid source '${id}' not found" }
+    }
+    let outcome = test_debrid_source(src)
+    let now_ms = (std.sys.Clock.now() / 1_000_000u64).cast_signed()
+    let updated = Shared.with_mutex(r.state) { mut st =>
+        st.db.update_debrid_source_status(id, outcome.status, outcome.detail, now_ms)?
+    }
+    let _ = r.notifier.notify()
+    (outcome, updated.to_public())
+}
+
+/// Adds or updates a cast target, notifies SSE clients, and returns `(public_cfg, id)`.
+pub fn Router.upsert_cast_target(
+    r: Router,
+    inp: lark_db.CastTargetInput,
+) -> (lark_db.MediaConfigPublic, str) needs { std.sys.Fs } fails { lark_db.DbError } {
+    let (cfg, id) = Shared.with_mutex(r.state) { mut st =>
+        st.db.upsert_cast_target(inp)?
+    }
+    let _ = r.notifier.notify()
+    (cfg.to_public(), id)
+}
+
+/// Deletes a saved cast target by ID and notifies SSE clients.
+pub fn Router.delete_cast_target(r: Router, id: str) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+    let cfg = Shared.with_mutex(r.state) { mut st =>
+        st.db.delete_cast_target(id)?
+    }
+    let _ = r.notifier.notify()
+    cfg.to_public()
+}
+
+/// Moves a saved cast target up (`delta < 0`) or down (`delta > 0`) in priority order.
+pub fn Router.move_cast_target(r: Router, id: str, delta: i32) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+    let cfg = Shared.with_mutex(r.state) { mut st =>
+        st.db.move_cast_target(id, delta)?
+    }
+    let _ = r.notifier.notify()
+    cfg.to_public()
+}
+
+/// Enables or pauses a saved cast target.
+pub fn Router.toggle_cast_target(r: Router, id: str, enabled: bool) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+    let cfg = Shared.with_mutex(r.state) { mut st =>
+        st.db.toggle_cast_target(id, enabled)?
+    }
+    let _ = r.notifier.notify()
+    cfg.to_public()
+}
+
+/// Looks up `(host, port)` for an AirPlay cast target to initiate HAP PIN pairing.
+pub fn Router.get_airplay_target_endpoint(
+    r: Router,
+    id: str,
+) -> Option<(str, u16)> needs { std.sys.Fs } {
+    Shared.with_mutex(r.state) { mut st =>
+        let cfg = match (try st.db.get_media_config()) {
+            .Ok(c) => c,
+            .Err(_) => return .None,
+        }
+        for t in cfg.cast_targets {
+            if t.id == id && t.protocol == "airplay" {
+                let port = if t.port == 0u16 { 7000u16 } else { t.port }
+                return .Some((t.host.clone(), port))
+            }
+        }
+        .None
+    }
+}
+
+/// Persists paired AirPlay Ed25519 credentials for `id` and notifies SSE clients.
+pub fn Router.save_cast_target_airplay_creds(
+    r: Router,
+    id: str,
+    creds_json: str,
+) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+    let cfg = Shared.with_mutex(r.state) { mut st =>
+        st.db.set_cast_target_airplay_creds(id, creds_json)?
+    }
+    let _ = r.notifier.notify()
+    cfg.to_public()
+}
+
+/// Moves a casting protocol up (`delta < 0`) or down (`delta > 0`) in default priority order.
+pub fn Router.move_protocol_priority(
+    r: Router,
+    protocol: str,
+    delta: i32,
+) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+    let cfg = Shared.with_mutex(r.state) { mut st =>
+        st.db.move_protocol_priority(protocol, delta)?
+    }
+    let _ = r.notifier.notify()
+    cfg.to_public()
+}
+
+/// Updates household media stream preferences (`prefer_cached_only`, `max_quality`).
+pub fn Router.patch_media_prefs(
+    r: Router,
+    prefer_cached_only: Option<bool>,
+    max_quality: Option<str>,
+) -> lark_db.MediaConfigPublic needs { std.sys.Fs } fails { lark_db.DbError } {
+    let cfg = Shared.with_mutex(r.state) { mut st =>
+        st.db.patch_media_prefs(prefer_cached_only, max_quality)?
+    }
+    let _ = r.notifier.notify()
+    cfg.to_public()
+}
+
+/// Scans the local network via SSDP + mDNS for DLNA, AirPlay, and Google Cast devices,
+/// ordered by the household's configured `protocol_priority`.
+pub fn Router.discover_cast_devices(
+    r: Router,
+    timeout_ms: u64 = 1800u64,
+) -> Vec<DiscoveredCastDevice> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } {
+    let prio: Vec<str> = Shared.with_mutex(r.state) { mut st =>
+        match (try st.db.get_media_config()) {
+            .Ok(cfg) => cfg.protocol_priority,
+            .Err(_) => {
+                let fb: Vec<str> = ["dlna", "airplay", "cast"]
+                fb
+            }
+        }
+    }
+    discover_lan_cast_devices(timeout_ms, prio.view_of())
+}
+
+/// Configures the dedicated LAN media proxy port and secret URL prefix on `Router`.
+pub fn Router.configure_media_proxy(r: Router, port: u16, secret: str) {
+    Shared.with_mutex(r.media_proxy) { mut st =>
+        st.port = port
+        st.secret = secret.clone()
+    }
+}
+
+/// Validates the secret URL prefix and returns a cloned `ProxyEntry` without holding the lock across I/O.
+pub fn Router.media_proxy_lookup(r: Router, secret: str, token: str) -> Option<bs_proxy.ProxyEntry> {
+    Shared.with_mutex(r.media_proxy) { mut st =>
+        if st.secret.is_empty() || st.secret != secret {
+            return .None
+        }
+        st.registry.lookup(token)
+    }
+}
+
+/// Drains any proxy tokens evicted since `seen_gen` and returns `(current_gen, evicted_tokens)`.
+/// Fast-path O(1) when no tokens were evicted since `seen_gen`.
+pub fn Router.drain_media_proxy_evictions(r: Router, seen_gen: u64) -> (u64, Vec<str>) {
+    Shared.with_mutex(r.media_proxy) { mut st =>
+        if st.eviction_gen == seen_gen {
+            return (seen_gen, [])
+        }
+        let drained = std.mem.replace(mut st.evicted_tokens, [])
+        (st.eviction_gen, drained)
+    }
+}
+
+priv fn prev_target_volume_muted(r: Router, target_id: str) -> (i32, bool) {
+    Shared.with_mutex(r.media_playback) { mut m =>
+        match m.lookup(target_id) {
+            .Some(existing) => (existing.volume, existing.muted),
+            .None => (-1i32, false),
+        }
+    }
+}
+
+/// Returns all tracked TV playback sessions ordered by most-recently-updated first.
+pub fn Router.media_playback_snapshot(r: Router) -> Vec<ActiveMediaPlayback> {
+    let out: Vec<ActiveMediaPlayback> = Shared.with_mutex(r.media_playback) { mut m =>
+        let list: Vec<ActiveMediaPlayback> = Vec.with_capacity(m.len())
+        m.for_each { _k, v => list.push(v.clone()) }
+        list
+    }
+    out.sort_by { a, b =>
+        if a.updated_at_ms > b.updated_at_ms {
+            Ordering.Less
+        } else if a.updated_at_ms < b.updated_at_ms {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    out
+}
+
+/// Searches movie & TV catalogs via `bs_search` and parses any season/episode marker in `query`.
+pub fn Router.media_search(
+    _r: Router,
+    query: str,
+    limit: u64 = 12u64,
+) -> MediaSearchResult needs { http.Client } fails { CoreError } {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        fail CoreError.BadRequest { msg: "Search query cannot be empty" }
+    }
+    let parsed = bloodstream.parse_watch_query(trimmed)
+    let search_q = if parsed.title.is_empty() { trimmed.clone() } else { parsed.title.clone() }
+    let eff_limit = if limit == 0u64 { 12u64 } else if limit > 25u64 { 25u64 } else { limit }
+    let cards = match (try bs_search.search_titles(search_q, eff_limit)) {
+        .Ok(c) => c,
+        .Err(e) => fail stream_error_to_core(e),
+    }
+    let titles: Vec<MediaSearchTitle> = Vec.with_capacity(cards.len())
+    for card in cards {
+        titles.push(MediaSearchTitle {
+            id: card.id.id.clone(),
+            kind: if card.kind == .Series { "series" } else { "movie" },
+            name: card.name.clone(),
+            year: card.year ?? 0u16,
+            poster: match card.poster { .Some(p) => p.clone(), .None => "" },
+        })
+    }
+    let (s_num, e_num) = match parsed.episode {
+        .Some(ep) => (ep.season, ep.episode),
+        .None => (0u32, 0u32),
+    }
+    MediaSearchResult {
+        query: trimmed,
+        parsed_title: search_q,
+        season: s_num,
+        episode: e_num,
+        titles,
+    }
+}
+
+/// Resolves a title, query, or direct URL across prioritized household debrid/Stremio sources
+/// and starts playback on the selected (or room-bound / top-priority) TV.
+pub fn Router.media_play(
+    r: Router,
+    req: MediaPlayRequest,
+) -> ActiveMediaPlayback
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
+    fails { CoreError } {
+    let restart = req.restart
+    if bs_youtube.parse_youtube_url(req.url.trim()) is .Some(yt) {
+        return r.youtube_play(YouTubePlayRequest {
+            video_id: yt.video_id,
+            title: req.title.clone(),
+            list_id: yt.list_id,
+            start_secs: yt.start_secs,
+            target: req.target.clone(),
+            station_id: req.station_id.clone(),
+            protocol: req.protocol.clone(),
+            restart,
+        })?
+    }
+    if req.url.trim().is_empty() && bs_youtube.parse_youtube_url(req.query.trim()) is .Some(yt) {
+        return r.youtube_play(YouTubePlayRequest {
+            video_id: yt.video_id,
+            title: req.title.clone(),
+            list_id: yt.list_id,
+            start_secs: yt.start_secs,
+            target: req.target.clone(),
+            station_id: req.station_id.clone(),
+            protocol: req.protocol.clone(),
+            restart,
+        })?
+    }
+    let cfg = Shared.with_mutex(r.state) { mut st =>
+        match (try st.db.get_media_config()) {
+            .Ok(c) => c,
+            .Err(e) => fail CoreError.Internal { msg: "failed to read media config: ${e}" },
+        }
+    }
+    let target = resolve_cast_target(cfg.clone(), req.target, req.station_id, req.protocol)?
+    let bundle = resolve_media_for_request(req, cfg, target.device)?
+    let media_key = playback_media_key(
+        bundle.kind,
+        bundle.imdb_id,
+        bundle.season,
+        bundle.episode,
+        bundle.item.url,
+        bundle.title,
+    )
+    let playback_source_url = if std.text.ascii_lower_str(bundle.kind.trim()) == "url" {
+        bundle.item.url.clone()
+    } else {
+        ""
+    }
+    if !restart && !media_key.is_empty() {
+        let cp_opt = r.playback_checkpoint(media_key)
+        if cp_opt is .Some(cp) {
+            if cp.position_secs > 1.0 && !playback_is_finished(cp.position_secs, cp.duration_secs) {
+                bundle.item.start_position_secs = cp.position_secs
+                if bundle.item.duration_secs is .None && cp.duration_secs > 0.0 {
+                    bundle.item.duration_secs = .Some(cp.duration_secs)
+                }
+            }
+        }
+    }
+    let cast_item = proxy_media_item_for_target(r.media_proxy, target.target_id, bundle.item, target.device, cfg.max_quality)
+
+    // Close any previous open cast session for this target before starting new playback.
+    if move pop_live_cast_session(r.media_sessions, target.target_id) is .Some(old) {
+        tracked_playback_remove(r, target.target_id)
+        bloodstream.CastHandle.close(move old)
+    }
+
+    let handle = match (try bloodstream.CastHandle.connect(target.device, target.airplay_creds, 10_000u64)) {
+        .Ok(h) => move h,
+        .Err(e) => fail stream_error_to_core(e),
+    }
+    let play_res: Result<(), bs_core.StreamError> = try { handle.play(cast_item)? }
+    if play_res is .Err(e) {
+        bloodstream.CastHandle.close(move handle)
+        fail stream_error_to_core(e)
+    }
+
+    let (prev_vol, prev_muted) = prev_target_volume_muted(r, target.target_id)
+    let now_ms = wall_now_ms()
+    let final_pb = ActiveMediaPlayback {
+        target_id: target.target_id.clone(),
+        target_name: target.device.name.clone(),
+        protocol: protocol_slug(target.device.protocol),
+        title: bundle.title.clone(),
+        kind: bundle.kind.clone(),
+        imdb_id: bundle.imdb_id.clone(),
+        season: bundle.season,
+        episode: bundle.episode,
+        state: "playing",
+        position_secs: bundle.item.start_position_secs,
+        duration_secs: bundle.item.duration_secs ?? 0.0,
+        volume: prev_vol,
+        muted: prev_muted,
+        source_label: bundle.source_label.clone(),
+        quality_label: bundle.quality_label.clone(),
+        updated_at_ms: now_ms,
+    }
+
+    put_live_cast_session(r.media_sessions, target.target_id, move handle)
+    tracked_playback_set(
+        r,
+        target.target_id,
+        media_key,
+        playback_source_url,
+        now_ms,
+    )
+    let _ = save_checkpoint_record(
+        r,
+        CheckpointSaveInput {
+            media_key: media_key.clone(),
+            source_url: playback_source_url.clone(),
+            title: bundle.title.clone(),
+            kind: bundle.kind.clone(),
+            imdb_id: bundle.imdb_id.clone(),
+            season: bundle.season,
+            episode: bundle.episode,
+            position_secs: final_pb.position_secs,
+            duration_secs: final_pb.duration_secs,
+            now_ms,
+        },
+    )
+    Shared.with_mutex(r.media_playback) { mut m =>
+        m.insert(target.target_id.clone(), final_pb.clone())
+    }
+    let _ = r.notifier.notify()
+    final_pb
+}
+
+priv fn pick_control_target(
+    r: Router,
+    cfg: lark_db.MediaConfigRecord,
+    target_query: str,
+    station_id: str,
+) -> ResolvedCastTarget
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client }
+    fails { CoreError } {
+    let q = target_query.trim()
+    if !q.is_empty() {
+        return resolve_cast_target(cfg, q, station_id, "")?
+    }
+    // Prefer an actively playing/paused target (matching this room first, else most recent active).
+    let active_list = r.media_playback_snapshot()
+    if !station_id.is_empty() {
+        for t in cfg.cast_targets {
+            if t.enabled && t.station_id == station_id {
+                for pb in active_list {
+                    if pb.target_id == t.id && (pb.state == "playing" || pb.state == "paused" || pb.state == "buffering") {
+                        return cast_target_record_to_resolved(t)
+                    }
+                }
+            }
+        }
+    }
+    for pb in active_list {
+        if pb.state == "playing" || pb.state == "paused" || pb.state == "buffering" {
+            if select_saved_target(cfg.cast_targets.view_of(), pb.target_id, "", "") is .Some(found) {
+                return found
+            }
+        }
+    }
+    resolve_cast_target(cfg, "", station_id, "")?
+}
+
+/// Executes a TV transport or volume control action (`pause`, `resume`, `toggle`, `stop`,
+/// `seek`, `seek_delta`, `volume`, `volume_delta`, `mute`, `unmute`, `status`).
+pub fn Router.media_control(
+    r: Router,
+    target_query: str,
+    station_id: str,
+    action: str,
+    value: f64 = 0.0,
+) -> ActiveMediaPlayback
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, http.Client }
+    fails { CoreError } {
+    let act = std.text.ascii_lower_str(action.trim())
+    if act.is_empty() {
+        fail CoreError.BadRequest { msg: "Media control action is required" }
+    }
+    let vocat_opt = r.vocat_listen_target(target_query, station_id)
+    if vocat_opt is .Some(vt) {
+        let pb = r.vocat_listen_control(vt, act, value)?
+        return pb
+    }
+    let cfg = Shared.with_mutex(r.state) { mut st =>
+        match (try st.db.get_media_config()) {
+            .Ok(c) => c,
+            .Err(e) => fail CoreError.Internal { msg: "failed to read media config: ${e}" },
+        }
+    }
+    let target = pick_control_target(r, cfg, target_query, station_id)?
+    let prev = Shared.with_mutex(r.media_playback) { mut m =>
+        match m.lookup(target.target_id) {
+            .Some(existing) => existing,
+            .None => ActiveMediaPlayback {
+                target_id: target.target_id.clone(),
+                target_name: target.device.name.clone(),
+                protocol: protocol_slug(target.device.protocol),
+                state: "idle",
+            },
+        }
+    }
+
+    let cached_opt = pop_live_cast_session(r.media_sessions, target.target_id)
+    let had_cached = cached_opt.is_some()
+    let handle = match move cached_opt {
+        .Some(h) => move h,
+        .None => match (try bloodstream.CastHandle.connect(target.device, target.airplay_creds, 8_000u64)) {
+            .Ok(h) => move h,
+            .Err(e) => fail stream_error_to_core(e),
+        },
+    }
+
+    let action_now_ms = wall_now_ms()
+    let outcome = try run_cast_action(mut handle, act, value, prev, action_now_ms)
+    let (action_res, live_handle): (CastActionOutcome, bloodstream.CastHandle) = match outcome {
+        .Ok(res) => (res, move handle),
+        .Err(first_err) => {
+            bloodstream.CastHandle.close(move handle)
+            if !had_cached {
+                fail stream_error_to_core(first_err)
+            }
+            // Cached socket may have gone stale: reconnect once and retry.
+            let fresh = match (try bloodstream.CastHandle.connect(target.device, target.airplay_creds, 8_000u64)) {
+                .Ok(h) => move h,
+                .Err(e) => fail stream_error_to_core(e),
+            }
+            let retry_res = try run_cast_action(mut fresh, act, value, prev, wall_now_ms())
+            match retry_res {
+                .Ok(res) => (res, move fresh),
+                .Err(e) => {
+                    bloodstream.CastHandle.close(move fresh)
+                    fail stream_error_to_core(e)
+                }
+            }
+        }
+    }
+
+    let now_ms = wall_now_ms()
+    let next_pb = match action_res.status {
+        .Some(st) => apply_bs_status(prev, st, now_ms),
+        .None => {
+            let updated = prev.clone()
+            updated.target_id = target.target_id.clone()
+            updated.target_name = target.device.name.clone()
+            updated.protocol = protocol_slug(target.device.protocol)
+            if !action_res.state_label.is_empty() {
+                updated.state = action_res.state_label.clone()
+            }
+            if action_res.position_secs is .Some(pos) {
+                updated.position_secs = pos
+            }
+            if action_res.volume is .Some(vol) {
+                updated.volume = vol
+            }
+            if action_res.muted is .Some(m) {
+                updated.muted = m
+            }
+            updated.updated_at_ms = now_ms
+            updated
+        }
+    }
+
+    if act == "stop" {
+        bloodstream.CastHandle.close(move live_handle)
+        Shared.with_mutex(r.media_proxy) { mut pst =>
+            clear_target_proxy_tokens(mut pst, target.target_id)
+        }
+        next_pb.state = "stopped"
+        next_pb.position_secs = 0.0
+    } else {
+        put_live_cast_session(r.media_sessions, target.target_id, move live_handle)
+    }
+
+    let save_progress = act == "seek" || act == "seek_delta" || act == "status"
+        || act == "pause" || act == "toggle" || act == "stop"
+    let lq_opt = listening_queue_get(r, target.target_id)
+    if save_progress {
+        let was_active = prev.state == "playing" || prev.state == "paused" || prev.state == "buffering"
+        let should_save = if act == "stop" { was_active } else { true }
+        let pos = if act == "seek" || act == "seek_delta" {
+            next_pb.position_secs
+        } else if act == "status" && next_pb.position_secs > 0.5 {
+            next_pb.position_secs
+        } else {
+            estimate_playback_position(prev, now_ms)
+        }
+        let dur = if next_pb.duration_secs > 0.0 { next_pb.duration_secs } else { prev.duration_secs }
+        if lq_opt is .Some(q) {
+            if should_save {
+                let q2 = q.clone()
+                q2.last_checkpoint_ms = now_ms
+                if dur > 0.0 { q2.duration_secs = dur }
+                let _ = persist_listening_queue_progress(r, q2, pos, dur, false, now_ms)
+                listening_queue_put(r, target.target_id, q2)
+            }
+            if act == "stop" {
+                listening_queue_remove(r, target.target_id)
+            }
+        } else {
+            if should_save {
+                let _ = save_control_checkpoint(r, next_pb, target.target_id, now_ms, pos, dur)
+            }
+            if act == "stop" || next_pb.state == "stopped" {
+                tracked_playback_remove(r, target.target_id)
+            }
+        }
+    }
+
+    Shared.with_mutex(r.media_playback) { mut m =>
+        m.insert(target.target_id.clone(), next_pb.clone())
+    }
+    let _ = r.notifier.notify()
+    next_pb
+}

@@ -67,14 +67,10 @@ pub struct UiState {
 }
 
 priv fn put_str16(mut out: std.bytes.Bytes, s: str) {
-    let n = if s.len() > 2048u64 { 2048u64 } else { s.len() }
-    out.push_u16_le(n.to_u16())
-    if n > 0u64 {
-        let v: view str = s[0u64..s.floor_char_boundary(n)]
-        let raw = std.bytes.of_str(v.to_owned())
-        let off = out.len() - 2u64
-        out.put_u16_le(off, raw.len().to_u16())
-        out.push_bytes(raw.view_of())
+    let lim = if s.len() > 2048u64 { s.floor_char_boundary(2048u64) } else { s.len() }
+    out.push_u16_le(lim.to_u16())
+    for i in 0u64..lim {
+        out.push_byte(s.byte(i))
     }
 }
 
@@ -118,9 +114,10 @@ priv fn get_str16(b: [u8], mut pos: u64) -> Option<str> {
     .Some(s)
 }
 
-/// Encodes a `UiState` into compact binary wire bytes for `MSG_UI_STATE` (`0x90`).
-pub fn encode_ui_state(state: UiState) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(256u64)
+/// Encodes a `UiState` into a caller-supplied `std.bytes.Bytes` buffer (reusable with zero heap allocations
+/// when the buffer already has enough capacity).
+pub fn encode_ui_state_into(state: UiState, mut out: std.bytes.Bytes) {
+    out.clear()
     out.push_byte(UI_WIRE_MAGIC)
     out.push_byte(UI_WIRE_VERSION)
     out.push_u16_le(state.rev)
@@ -178,6 +175,12 @@ pub fn encode_ui_state(state: UiState) -> Vec<u8> {
     }
     // Backwards-compatible trailing battery_pct byte (-1 when absent; ignored by older decoders).
     out.push_byte(state.battery_pct.to_u8())
+}
+
+/// Encodes a `UiState` into compact binary wire bytes for `MSG_UI_STATE` (`0x90`).
+pub fn encode_ui_state(state: UiState) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    encode_ui_state_into(state, mut out)
     std.bytes.Bytes.into_vec(move out)
 }
 

@@ -1,6 +1,15 @@
 Lock {
   deps: [
     LockedDep {
+      name: "abi"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:225aaaf7474bcd8243d80a69d574614750f04d1ecf27556d259b7eae036213ea"
+      path: "pkg/abi"
+    }
+    LockedDep {
       name: "ansi"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -31,7 +40,7 @@ Lock {
       name: "bloodstream"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "574400aacea700f86d184bf0ab68fc74f2fa7106"
+      commit: "f322a26e0f7d8869371190af9bf21d4c39044d4f"
       hash: "blake3:d4f3716bebea2b9f05d85823965841133eb52f5bf7a9dfc498aff6c6997232d4"
       path: "pkg/bloodstream"
       deps: ["bs_airplay", "bs_cast", "bs_core", "bs_debrid", "bs_discovery", "bs_dlna", "bs_proxy", "bs_search", "bs_youtube", "http"]
@@ -59,7 +68,7 @@ Lock {
       name: "bs_airplay"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "574400aacea700f86d184bf0ab68fc74f2fa7106"
+      commit: "f322a26e0f7d8869371190af9bf21d4c39044d4f"
       hash: "blake3:fe370b18f20f17069da1dd64dbce7bdbf67bcc5b861c8b393d773eb7d16d18db"
       path: "pkg/bs_airplay"
       deps: ["bs_core", "neotales.darwin.plist"]
@@ -69,7 +78,7 @@ Lock {
       name: "bs_cast"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "574400aacea700f86d184bf0ab68fc74f2fa7106"
+      commit: "f322a26e0f7d8869371190af9bf21d4c39044d4f"
       hash: "blake3:a38acfcb3307af967cbbfb33b42ac03af5b3a63601e3d5b9d8fcae9f7c21263e"
       path: "pkg/bs_cast"
       deps: ["bs_core", "proto", "tls", "tls12"]
@@ -79,16 +88,16 @@ Lock {
       name: "bs_core"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "574400aacea700f86d184bf0ab68fc74f2fa7106"
-      hash: "blake3:68a2bc0c14a9a459987708b5f676193911c450a778a229051c9633cfc0851f9d"
+      commit: "f322a26e0f7d8869371190af9bf21d4c39044d4f"
+      hash: "blake3:19002303133d2c34ff8ffca3ab25f381e9ac9e3136d61b65781eb3022b9a02c8"
       path: "pkg/bs_core"
     }
     LockedDep {
       name: "bs_debrid"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "574400aacea700f86d184bf0ab68fc74f2fa7106"
-      hash: "blake3:5627768cd96ae347ee39f64f103cf8d74f973ac11ecd1a67ab9de6f3543ef7c7"
+      commit: "f322a26e0f7d8869371190af9bf21d4c39044d4f"
+      hash: "blake3:37df4e4a907528649c8638ab890bc5fb23729057ffc544f610dd5b96bbe8da89"
       path: "pkg/bs_debrid"
       deps: ["bs_core", "http"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -97,7 +106,7 @@ Lock {
       name: "bs_discovery"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "574400aacea700f86d184bf0ab68fc74f2fa7106"
+      commit: "f322a26e0f7d8869371190af9bf21d4c39044d4f"
       hash: "blake3:8d7b18074cd57ebe2863ecba86ce3351a87ea20411876ec9aa84dd21e68cf129"
       path: "pkg/bs_discovery"
       deps: ["bs_core", "dns_wire"]
@@ -107,8 +116,8 @@ Lock {
       name: "bs_dlna"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "574400aacea700f86d184bf0ab68fc74f2fa7106"
-      hash: "blake3:ff2fed10fabd990955b34f8d59fbe071cd6c6bd48fe6c027370db6051f0cb678"
+      commit: "f322a26e0f7d8869371190af9bf21d4c39044d4f"
+      hash: "blake3:37bc0db1a079de3562002ba048f057451b062de7d11d5cbfbddebd03143f0e2d"
       path: "pkg/bs_dlna"
       deps: ["bs_core", "http", "xml"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -117,8 +126,8 @@ Lock {
       name: "bs_proxy"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "574400aacea700f86d184bf0ab68fc74f2fa7106"
-      hash: "blake3:d0f9391d8f647823c9f6dd62a848da45eb31a4c35080a4b71a66ed1fdc75c4f5"
+      commit: "f322a26e0f7d8869371190af9bf21d4c39044d4f"
+      hash: "blake3:f499a121a0f841ccfbd62f3ba6b15cd5d86ac61ae235bbc30e95114247e2005a"
       path: "pkg/bs_proxy"
       deps: ["bs_core", "http"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -127,7 +136,7 @@ Lock {
       name: "bs_remux"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "574400aacea700f86d184bf0ab68fc74f2fa7106"
+      commit: "f322a26e0f7d8869371190af9bf21d4c39044d4f"
       hash: "blake3:9747c3839649599e93cdf759216e91cb9c4b03df02dde2876a6a3f3be01e3a6f"
       path: "pkg/bs_remux"
       deps: ["bs_core"]
@@ -136,7 +145,7 @@ Lock {
       name: "bs_search"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "574400aacea700f86d184bf0ab68fc74f2fa7106"
+      commit: "f322a26e0f7d8869371190af9bf21d4c39044d4f"
       hash: "blake3:94747ae2ab81d86203bd073d3ddda8dbb91c3b37e07a13549fd2fd0c9de369c9"
       path: "pkg/bs_search"
       deps: ["bs_core", "http", "xml"]
@@ -146,7 +155,7 @@ Lock {
       name: "bs_youtube"
       url: "https://github.com/adonm/bloodstream.git"
       version: "0.1.0"
-      commit: "574400aacea700f86d184bf0ab68fc74f2fa7106"
+      commit: "f322a26e0f7d8869371190af9bf21d4c39044d4f"
       hash: "blake3:5758620e43432ae75898ac977ad05648f56f6546101be9b766a4d1cc94625f3a"
       path: "pkg/bs_youtube"
       deps: ["bs_core", "http"]
@@ -183,6 +192,14 @@ Lock {
       caps: [.Env, .Fs]
     }
     LockedDep {
+      name: "decimal"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:992744add7e6f3988f56de7721a2575f4702796a19ef3696916824eddeaa8969"
+      path: "pkg/decimal"
+    }
+    LockedDep {
       name: "deltachat"
       url: "https://github.com/adonm/blood-mail.git"
       version: "0.2.3"
@@ -191,6 +208,16 @@ Lock {
       path: "pkg/deltachat"
       deps: ["bsqlite", "imap", "mail_tls", "mime", "openpgp", "smtp"]
       caps: [.Clock, .Fs, .Net, .Random, .Stdio]
+    }
+    LockedDep {
+      name: "diff"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:615409beae03968662ab6605b38d0682b446933a7bf88fbef67a185589aad404"
+      path: "pkg/diff"
+      allow_ffi: true
+      allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"]
     }
     LockedDep {
       name: "dns_wire"
@@ -215,6 +242,25 @@ Lock {
       commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
       hash: "blake3:9b1da89e8ab1cf56b0e166590a424734f07b3bafb26c4a55d5375e49a6de2237"
       path: "pkg/fuzzy"
+    }
+    LockedDep {
+      name: "git"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:1231f8738987641b0894d674b06898ff9273ce77c364f0fea5b5385406f786bb"
+      path: "pkg/git"
+      deps: ["diff", "git.config", "walk"]
+      caps: [.Env, .Fs]
+    }
+    LockedDep {
+      name: "git.config"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:605c1f19e66b497aed0265e78c966ce176ecb62d7a61b64650867d07958554c6"
+      path: "pkg/git/config"
     }
     LockedDep {
       name: "html"
@@ -253,6 +299,14 @@ Lock {
       path: "pkg/imap"
       deps: ["mail_tls"]
       caps: [.Clock, .Fs, .Net, .Random]
+    }
+    LockedDep {
+      name: "korotkoff"
+      url: "https://github.com/sithtoast/korotkoff.git"
+      version: "0.4.0"
+      ref: "refs/tags/v0.4.0"
+      commit: "74a31bdc8fef8cc3ad9e19e5a5a8922b964d40f8"
+      hash: "blake3:5bd207e3d5697149e2456dc7484fae57846b9e7caf40f6cfa603f7732b0c7522"
     }
     LockedDep {
       name: "log"
@@ -327,6 +381,28 @@ Lock {
       commit: "3a67664caff2e139b2218b922ea9ef411afcb1bd"
       hash: "blake3:ea94940eb8544b25377c319b6ae9c8998775e54ff2e40004548c9684d51d31e9"
       caps: [.Random]
+    }
+    LockedDep {
+      name: "otel"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:cbe35947ee1c325880e6093b427799b08a5a91330eab28dc858fb4ccd837b079"
+      path: "pkg/otel"
+      deps: ["decimal", "proto"]
+      caps: [.Clock, .Env, .Random]
+    }
+    LockedDep {
+      name: "otel.http"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:ab84eccfc88dafb32b767a16d48cf3a7940e5e67ba64dbb9bbdae91af98912ea"
+      path: "pkg/otel/http"
+      deps: ["http", "log", "otel", "schedule"]
+      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     }
     LockedDep {
       name: "proto"
@@ -482,6 +558,17 @@ Lock {
       hash: "blake3:11a28cbf2cb3c2915410378eaa02fb52e521b58189988a679ef5468294e0ca1f"
       path: "pkg/verify"
       test_only: true
+    }
+    LockedDep {
+      name: "walk"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:41075f68f1def9439e35bf22432bd85d72929512f40332120df19d60df666bd8"
+      path: "pkg/walk"
+      deps: ["git.config"]
+      caps: [.Env, .Fs]
+      allow_ffi: true
     }
     LockedDep {
       name: "web"

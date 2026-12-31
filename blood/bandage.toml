@@ -31,7 +31,7 @@ reason = "SQLite access belongs in lark_db (and read-only external OpenCode auth
 [[boundary]]
 to = "onnx"
 only_from = ["lark_onnx", "lark_vk", "lark_edge", "lark_core", "lark_http", "lark_daemon"]
-reason = "ONNX inference belongs in lark_onnx; lark_vk implements onnx.GpuAccel and lark_server threads the service"
+reason = "ONNX inference belongs in lark_onnx; lark_vk implements onnx.GpuAccel and daemon/core/edge/http thread the service"
 
 [[boundary]]
 to = "bnaga"
@@ -60,8 +60,33 @@ reason = "LAN media proxy state and serving belong in lark_core / lark_http / la
 
 [[boundary]]
 to = "bs_remux"
-only_from = ["lark_core", "lark_http", "lark_daemon"]
-reason = "On-the-fly MKV/MP4 -> HLS VOD fMP4 remuxing belongs in the LAN media proxy"
+only_from = ["lark_http"]
+reason = "On-the-fly MKV/MP4 -> HLS VOD fMP4 remuxing belongs in lark_http LAN media proxy"
+
+[[boundary]]
+to = "korotkoff"
+only_from = ["lark_media"]
+reason = "Audio codec decoding belongs in lark_media"
+
+[[boundary]]
+to = "tls12"
+only_from = ["lark_media"]
+reason = "Upstream TLS 1.2 fallback belongs in lark_media"
+
+[[boundary]]
+from = "lark_edge"
+deny = ["lark_db", "lark_llm", "lark_media", "lark_core", "lark_http", "lark_daemon", "lark_vk"]
+reason = "lark_edge is a capability-fenced TCP/speech leaf crate"
+
+[[boundary]]
+from = "lark_llm"
+deny = ["lark_edge", "lark_media", "lark_core", "lark_http", "lark_daemon", "lark_vk", "lark_onnx"]
+reason = "lark_llm only touches lark_db and external LLM/search APIs"
+
+[[boundary]]
+from = "lark_media"
+deny = ["lark_db", "lark_edge", "lark_llm", "lark_core", "lark_http", "lark_daemon", "lark_vk"]
+reason = "lark_media is an isolated codec/fetch leaf crate"
 
 [[boundary]]
 to = "woff"
@@ -80,5 +105,5 @@ reason = "lark_ui is shared with Xtensa ESP32-S3 firmware and must stay std-only
 
 [[boundary]]
 from = "lark_cli"
-deny = ["lark_server", "lark_core", "lark_edge", "lark_http", "lark_llm", "lark_db", "lark_onnx", "lark_vk"]
+deny = ["lark_daemon", "lark_core", "lark_edge", "lark_http", "lark_llm", "lark_media", "lark_db", "lark_onnx", "lark_vk"]
 reason = "lark CLI talks to larkd over HTTP rather than linking server internals"

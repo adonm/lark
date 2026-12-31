@@ -1,0 +1,161 @@
+/// Structured OpenTelemetry tracing (`pkg/otel`) for Lark voice turns and media proxy remuxing.
+///
+/// Records parent/child span trees into a bounded `otel.SharedBatchProcessor` so `larkd`
+/// can optionally export OTLP/HTTP traces (`otel.http`) when `OTEL_EXPORTER_OTLP_ENDPOINT`
+/// or `LARK_OTEL_ENDPOINT` is configured, while keeping zero network overhead when disabled.
+namespace lark_core
+
+/// Stage timings for one completed voice turn (`tap -> vad -> endpoint -> stt -> llm.ttft -> tts.ttfb -> playback`).
+@derive(Copy, Eq, Show)
+pub struct VoiceTurnTrace {
+    pub start_unix_ns: u64 = 0u64,
+    pub vad_ms: f64 = 0.0,
+    pub endpoint_ms: f64 = 0.0,
+    pub stt_ms: f64 = 0.0,
+    pub llm_ttft_ms: f64 = 0.0,
+    pub tts_ttfb_ms: f64 = 0.0,
+    pub playback_ms: f64 = 0.0,
+    pub ok: bool = true,
+}
+
+/// Summary of one LAN media proxy MKV/MP4 -> HLS fMP4 remux session.
+@derive(Copy, Eq, Show)
+pub struct MediaRemuxTrace {
+    pub start_unix_ns: u64 = 0u64,
+    pub segments: u64 = 0u64,
+    pub duration_ms: f64 = 0.0,
+    pub ok: bool = true,
+}
+
+/// Shared OpenTelemetry tracer & bounded batch processor attached to `Router` and `larkd`.
+pub struct LarkTracer {
+    priv tracer: std.sync.Shared<std.sync.Mutex<otel.Tracer>>,
+    pub batch: otel.SharedBatchProcessor,
+}
+
+/// Creates a new `LarkTracer` with deterministic or clock-seeded trace/span IDs.
+pub fn LarkTracer.new(service_name: str = "larkd", seed: u64 = 0x4c41524bu64) -> LarkTracer {
+    let res = otel.Resource.with_service_name(service_name)
+    let tr = otel.Tracer.seeded(
+        otel.TracerConfig {
+            scope: otel.Scope.new("lark.core", "0.41.0"),
+            sampler: otel.Sampler.always_on(),
+        },
+        seed,
+    )
+    LarkTracer {
+        tracer: std.sync.Shared.new_mutex(move tr),
+        batch: otel.SharedBatchProcessor.new(move res, otel.BatchConfig.default()),
+    }
+}
+
+/// Clones shared handles to the underlying `otel.Tracer` and `otel.SharedBatchProcessor`.
+pub fn LarkTracer.share(t: LarkTracer) -> LarkTracer {
+    LarkTracer {
+        tracer: t.tracer.share(),
+        batch: t.batch.share(),
+    }
+}
+
+/// Releases the tracer mutex and batch processor handles.
+pub fn LarkTracer.release(move t: LarkTracer) {
+    let LarkTracer { tracer, batch } = move t
+    std.sync.Shared.release_mutex(move tracer)
+    otel.SharedBatchProcessor.release(move batch)
+}
+
+priv fn ms_to_ns(ms: f64) -> u64 {
+    if !std.f64.is_finite(ms) || ms <= 0.0 { return 0u64 }
+    (ms * 1_000_000.0).to_u64()
+}
+
+priv fn emit_child_stage(
+    mut tr: otel.Tracer,
+    batch: otel.SharedBatchProcessor,
+    parent_ctx: otel.TraceContext,
+    name: str,
+    start_ns: u64,
+    dur_ms: f64,
+    station_id: str,
+) -> u64 {
+    let dur_ns = ms_to_ns(dur_ms)
+    let end_ns = start_ns + dur_ns
+    if dur_ns == 0u64 { return start_ns }
+    let span = tr.start_span(name, otel.SpanKind.Internal, .Some(parent_ctx.clone()), start_ns)
+    span.set_str("lark.station_id", station_id)
+    span.set_float("lark.stage_ms", dur_ms)
+    span.set_status(otel.SpanStatus.Ok)
+    let _ = batch.end_span(move span, end_ns)
+    end_ns
+}
+
+/// Records a complete voice-turn OpenTelemetry trace tree (parent `lark.voice.turn` + stage child spans).
+pub fn LarkTracer.record_voice_turn(
+    t: LarkTracer,
+    station_id: str,
+    terminal_id: str,
+    trace: VoiceTurnTrace,
+) -> u64 {
+    std.sync.Shared.with_mutex(t.tracer) { mut tr =>
+        let base_ns = if trace.start_unix_ns > 0u64 { trace.start_unix_ns } else { 1_767_225_600_000_000_000u64 }
+        let root = tr.start_root("lark.voice.turn", base_ns)
+        root.set_str("lark.station_id", station_id)
+        root.set_str("lark.terminal_id", terminal_id)
+        root.set_float("lark.stt_ms", trace.stt_ms)
+        root.set_float("lark.llm_ttft_ms", trace.llm_ttft_ms)
+        root.set_float("lark.tts_ttfb_ms", trace.tts_ttfb_ms)
+        let parent_ctx = root.context.clone()
+        let cursor = base_ns
+        let count: u64 = 1u64
+        let c1 = emit_child_stage(mut tr, t.batch, parent_ctx, "lark.voice.vad", cursor, trace.vad_ms, station_id)
+        if c1 > cursor { count += 1u64 }
+        cursor = c1
+        let c2 = emit_child_stage(mut tr, t.batch, parent_ctx, "lark.voice.endpoint", cursor, trace.endpoint_ms, station_id)
+        if c2 > cursor { count += 1u64 }
+        cursor = c2
+        let c3 = emit_child_stage(mut tr, t.batch, parent_ctx, "lark.voice.stt", cursor, trace.stt_ms, station_id)
+        if c3 > cursor { count += 1u64 }
+        cursor = c3
+        let c4 = emit_child_stage(mut tr, t.batch, parent_ctx, "lark.voice.llm.ttft", cursor, trace.llm_ttft_ms, station_id)
+        if c4 > cursor { count += 1u64 }
+        cursor = c4
+        let c5 = emit_child_stage(mut tr, t.batch, parent_ctx, "lark.voice.tts.ttfb", cursor, trace.tts_ttfb_ms, station_id)
+        if c5 > cursor { count += 1u64 }
+        cursor = c5
+        let c6 = emit_child_stage(mut tr, t.batch, parent_ctx, "lark.voice.playback", cursor, trace.playback_ms, station_id)
+        if c6 > cursor { count += 1u64 }
+        cursor = c6
+        if trace.ok {
+            root.set_status(otel.SpanStatus.Ok)
+        } else {
+            root.set_status(otel.SpanStatus.Error("voice turn failed"))
+        }
+        let end_ns = if cursor > base_ns { cursor } else { base_ns + 1_000_000u64 }
+        let _ = t.batch.end_span(move root, end_ns)
+        count
+    }
+}
+
+/// Records an OpenTelemetry span for a LAN media proxy HLS remux session.
+pub fn LarkTracer.record_media_remux(
+    t: LarkTracer,
+    token: str,
+    container: str,
+    trace: MediaRemuxTrace,
+) {
+    std.sync.Shared.with_mutex(t.tracer) { mut tr =>
+        let base_ns = if trace.start_unix_ns > 0u64 { trace.start_unix_ns } else { 1_767_225_600_000_000_000u64 }
+        let span = tr.start_root("lark.media.remux", base_ns)
+        span.set_str("lark.media.token", token)
+        span.set_str("lark.media.container", container)
+        span.set_int("lark.media.segments", trace.segments.to_i64())
+        span.set_float("lark.media.duration_ms", trace.duration_ms)
+        if trace.ok {
+            span.set_status(otel.SpanStatus.Ok)
+        } else {
+            span.set_status(otel.SpanStatus.Error("remux failed"))
+        }
+        let end_ns = base_ns + ms_to_ns(trace.duration_ms)
+        let _ = t.batch.end_span(move span, end_ns)
+    }
+}

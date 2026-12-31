@@ -350,3 +350,111 @@ test "lark_fw: all 5 FreeRTOS task loops execute cleanly via EspHal" {
         assert n_st[0u64] == 4000i64
     }
 }
+
+test "pbt: OTA FSM chunk conservation, LiPo curve monotonicity, crown detents, mute debounce, and halo RGBW" {
+    let rng: u64 = 0xfeed_face_cafe_beefu64
+
+    // 1. OTA upload FSM: arbitrary valid chunk partitions always complete & verify
+    for _ in 0u64..120u64 {
+        let total = 512u64 + (xorshift64(mut rng) % 100_000u64)
+        let fsm: [u64; 4] = [0u64; 4]
+        assert lark_fw_ota_session_begin(mut fsm, total, 288u64, 200_000u64) == OTA_ERR_NONE
+        let rem = total
+        let first = true
+        while rem > 0u64 {
+            let max_c = 1u64 + (xorshift64(mut rng) % 4096u64)
+            let c = lark_fw_ota_next_chunk_len(rem, max_c)
+            let ph = lark_fw_ota_session_chunk(mut fsm, c, first)
+            first = false
+            rem -= c
+            if rem == 0u64 {
+                assert ph == OTA_PHASE_COMPLETE.to_u8()
+            } else {
+                assert ph == OTA_PHASE_HEADER_OK.to_u8()
+            }
+        }
+        assert lark_fw_ota_session_finish(mut fsm, true, true) == OTA_ERR_NONE
+        assert fsm[0u64] == OTA_PHASE_VERIFIED
+    }
+
+    // 2. LiPo mV->% monotonicity and CPU% bounds
+    let prev_pct = lark_fw_power_lipo_mv_to_pct(3300u32)
+    let mv: u32 = 3301u32
+    while mv <= 4200u32 {
+        let p = lark_fw_power_lipo_mv_to_pct(mv)
+        assert p >= prev_pct && p >= 0i32 && p <= 100i32
+        prev_pct = p
+        mv += 5u32
+    }
+    for _ in 0u64..120u64 {
+        let t0 = xorshift64(mut rng) % 1_000_000_000u64
+        let dt = 1u64 + (xorshift64(mut rng) % 10_000_000u64)
+        let i0 = xorshift64(mut rng) % 1_000_000_000u64
+        let di = xorshift64(mut rng) % 25_000_000u64
+        let cores = 1u32 + (xorshift64(mut rng) % 4u64).to_u32()
+        let cpu = lark_fw_telemetry_cpu_finish_sample(t0 + dt, t0, i0, i0 + di, cores)
+        assert cpu <= 100u32
+    }
+
+    // 3. Seesaw crown detent conservation across arbitrary positive/negative bursts
+    let cst: [i32; 6] = [0i32; 6]
+    let evs: [u8; 6] = [0u8; 6]
+    let sum_in: i64 = 0i64
+    let sum_out: i64 = 0i64
+    let now_ms: u32 = 0u32
+    for _ in 0u64..150u64 {
+        let raw = ((xorshift64(mut rng) % 601u64).to_i64() - 300i64).to_i32()
+        sum_in += raw.to_i64()
+        let n = lark_fw_crown_update(mut cst, raw, false, now_ms, mut evs)
+        if n > 0u8 && evs[0u64] == INPUT_ROTARY_DELTA {
+            sum_out += evs[2u64].to_i8().to_i64()
+        }
+        now_ms += 20u32
+    }
+    // Drain any buffered remainder detents
+    for _ in 0u64..32u64 {
+        let n = lark_fw_crown_update(mut cst, 0i32, false, now_ms, mut evs)
+        if n == 0u8 { break }
+        if evs[0u64] == INPUT_ROTARY_DELTA {
+            sum_out += evs[2u64].to_i8().to_i64()
+        }
+        now_ms += 20u32
+    }
+    assert sum_in == sum_out
+
+    // 4. Mute switch: alternating single-poll chatter never triggers spurious edges
+    let mst: [u32; 4] = [0u32; 4]
+    let mev: [u8; 3] = [0u8; 3]
+    for _ in 0u64..3u64 { let _ = lark_fw_mute_switch_update(mut mst, false, mut mev) }
+    for step in 0u64..100u64 {
+        assert !lark_fw_mute_switch_update(mut mst, (step & 1u64) == 0u64, mut mev)
+    }
+    assert mst[1u64] == 0u32
+
+    // 5. Halo 12-LED SK6812RGBW warm-white extraction & uniformity invariants
+    let grbw: [u8; 48] = [0u8; 48]
+    for _ in 0u64..200u64 {
+        let r = (xorshift64(mut rng) & 0xffu64).to_u8()
+        let g = (xorshift64(mut rng) & 0xffu64).to_u8()
+        let b = (xorshift64(mut rng) & 0xffu64).to_u8()
+        let mode = (xorshift64(mut rng) % 6u64).to_u8()
+        let period = (xorshift64(mut rng) % 12000u64).to_u16()
+        let elapsed = (xorshift64(mut rng) % 50000u64).to_u32()
+        assert lark_fw_halo_render_grbw(mode, r, g, b, period, elapsed, mut grbw)
+        // Warm-white extraction guarantees at least one of G, R, B is 0.
+        assert grbw[0u64] == 0u8 || grbw[1u64] == 0u8 || grbw[2u64] == 0u8
+        if r == 0u8 || g == 0u8 || b == 0u8 {
+            assert grbw[3u64] == 0u8
+        }
+        if mode == LED_OFF || mode > LED_PULSE {
+            assert grbw[0u64] == 0u8 && grbw[1u64] == 0u8 && grbw[2u64] == 0u8 && grbw[3u64] == 0u8
+        }
+        for led in 1u64..HALO_LED_COUNT {
+            let base = led * 4u64
+            assert grbw[base] == grbw[0u64]
+                && grbw[base + 1u64] == grbw[1u64]
+                && grbw[base + 2u64] == grbw[2u64]
+                && grbw[base + 3u64] == grbw[3u64]
+        }
+    }
+}

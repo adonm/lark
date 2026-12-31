@@ -25,8 +25,6 @@
 
 #define TELEMETRY_FIELD_DECL(name, type, atype, fmt) type name;
 #define TELEMETRY_ATOMIC_DECL(name, type, atype, fmt) atype name;
-#define TELEMETRY_JSON_FMT(name, type, atype, fmt) ",\"" #name "\":%" fmt
-#define TELEMETRY_IO_JSON TELEMETRY_IO_FIELDS(TELEMETRY_JSON_FMT)
 
 typedef struct {
     size_t free_heap, min_free_heap, free_psram;

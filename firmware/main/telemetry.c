@@ -1,50 +1,40 @@
 #include "telemetry.h"
 
-#include <stdio.h>
-
-#include "telemetry_logic.h"
-
 #include "esp_heap_caps.h"
-#include "esp_mac.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "lark_fw_blood.h"
 
-static portMUX_TYPE cpu_lock = portMUX_INITIALIZER_UNLOCKED;
-static uint64_t sampled_us, idle_us;
-static unsigned cpu_pct;
-static bool sampling;
 struct telemetry_io telemetry_io;
+static portMUX_TYPE cpu_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static unsigned sample_cpu(uint64_t *uptime_us)
 {
-    uint64_t now = esp_timer_get_time();
-    uint64_t previous_sampled = 0, previous_idle = 0;
+    static uint64_t sampled_us, idle_us;
+    static unsigned cpu_pct;
+    static bool sampling;
+    uint64_t now = (uint64_t)esp_timer_get_time(), prev_sampled = 0, prev_idle = 0;
     bool due = false;
-    unsigned result = 0;
+
     portENTER_CRITICAL(&cpu_lock);
-    result = cpu_pct;
-    // Share a five-second minimum sample window between HTTP and edge readers;
-    // one reader computes while the other returns the last value.
-    if (!sampling && (!sampled_us || now - sampled_us >= 5000000)) {
-        due = true;
-        sampling = true;
-        previous_sampled = sampled_us;
-        previous_idle = idle_us;
+    unsigned result = cpu_pct;
+    if (lark_fw_telemetry_cpu_sample_due(now, sampled_us, sampling)) {
+        due = sampling = true;
+        prev_sampled = sampled_us;
+        prev_idle = idle_us;
         sampled_us = now;
     }
     portEXIT_CRITICAL(&cpu_lock);
 
     if (due) {
-        // Idle-run-time counters are sampled outside the lock, where they
-        // cannot block an ISR or another status reader.
         uint64_t idle = 0;
         for (int core = 0; core < configNUMBER_OF_CORES; ++core) {
             idle += ulTaskGetIdleRunTimeCounterForCore(core);
         }
-        uint64_t idle_delta = idle >= previous_idle ? idle - previous_idle : 0;
-        result = telemetry_cpu_pct((now - previous_sampled) * configNUMBER_OF_CORES, idle_delta);
+        result = lark_fw_telemetry_cpu_finish_sample(now, prev_sampled, prev_idle, idle,
+                                                     (uint32_t)configNUMBER_OF_CORES);
         portENTER_CRITICAL(&cpu_lock);
         idle_us = idle;
         cpu_pct = result;
@@ -74,10 +64,7 @@ telemetry_t telemetry_read(void)
         .cpu_pct = cpu,
         TELEMETRY_IO_FIELDS(TELEMETRY_LOAD)
     };
-    if (has_ap) {
-        snprintf(out.wifi_bssid, sizeof(out.wifi_bssid), MACSTR, MAC2STR(ap.bssid));
-    } else {
-        out.wifi_bssid[0] = '\0';
-    }
+    (void)lark_fw_telemetry_format_bssid(has_ap, ap.bssid, sizeof(ap.bssid),
+                                         (uint8_t *)out.wifi_bssid, sizeof(out.wifi_bssid));
     return out;
 }

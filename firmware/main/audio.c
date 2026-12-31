@@ -7,8 +7,8 @@
 #include <stdatomic.h>
 #include <string.h>
 
-#include "bsp/esp-bsp.h"
 #include "driver/gpio.h"
+#include "peripherals.h"
 #include "esp_check.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -264,6 +264,7 @@ esp_err_t audio_record_stream(int16_t *chunk_buf, bool (*stop_requested)(void), 
             lark_fw_audio_dual_mic_process(stereo_rx, FRAMES * CHANNELS, zero_ref, FRAMES,
                                            dst, FRAMES, dsp_state, DSP_STATE_LEN, false);
         }
+        if (peripherals_is_muted()) memset(dst, 0, FRAMES * sizeof(int16_t));
         lark_fw_anim_vu_update(dst, FRAMES, mic_vu_smooth, ANIM_VU_BARS);
         vu_publish(mic_vu_bars, &mic_vu_ts_us, mic_vu_smooth);
         pending += FRAMES;

@@ -1,5 +1,5 @@
 // Lark /remote blood-web client hook: SSE event bridge, AudioWorklet mic capture,
-// VU meter taps, and sentence-chunked WebAudio playback for the lark_wasm island.
+// VU meter taps, WebAudio TTS playback, HTMLAudioElement listen bridge, clipboard & focusgroup.
 const states = new WeakMap();
 
 function b64FromBytes(bytes) {
@@ -374,47 +374,160 @@ if (typeof document !== "undefined") {
     });
   }
 }
+
+// ---- HTMLAudioElement hardware bridge for lark_wasm Listen player -----------
+function listenToken(el) {
+  const tok = el && el.getAttribute("data-listen-token");
+  if (tok) return tok;
+  const card = typeof document !== "undefined"
+    ? (document.getElementById("media-listen-card") || document.querySelector(".media-listen-card"))
+    : null;
+  return card ? (card.getAttribute("data-listen-token") || "") : "";
+}
+
+function listenAudioTimes(audio, meta) {
+  const pos = audio && Number.isFinite(audio.currentTime) ? Math.max(0, audio.currentTime) : 0;
+  const rawDur = audio && Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+  return [pos, rawDur > 0 ? rawDur : (meta && meta.durationSecs > 0 ? meta.durationSecs : 0)];
+}
+
+function flushListenKeepalive(st) {
+  const ls = st.listen;
+  if (!ls.meta || !ls.meta.mediaKey || !ls.audio || ls.finished) return;
+  const [pos, dur] = listenAudioTimes(ls.audio, ls.meta);
+  try {
+    void fetch("/remote/api/listen/progress", {
+      method: "POST",
+      keepalive: true,
+      headers: { "X-Lark-Remote-Token": listenToken(st.el), "Content-Type": "application/json" },
+      body: JSON.stringify({
+        media_key: ls.meta.mediaKey,
+        file_index: ls.meta.fileIndex,
+        position_secs: pos,
+        duration_secs: dur,
+        finished: false,
+      }),
+    }).catch(() => {});
+  } catch {}
+}
+
+function ensureListenAudio(st) {
+  if (typeof document === "undefined") return null;
+  const ls = st.listen;
+  const audio = document.getElementById("listen-audio");
+  if (!audio || ls.audio === audio) return audio;
+  if (ls.abort) { try { ls.abort.abort(); } catch {} }
+  const ctl = new AbortController();
+  ls.abort = ctl;
+  ls.audio = audio;
+  const opts = { signal: ctl.signal };
+  const push = (ev) => {
+    if (!st.ctx) return;
+    const [pos, dur] = listenAudioTimes(audio, ls.meta);
+    st.ctx.push(ev, pos + "\t" + dur);
+  };
+
+  audio.addEventListener("loadedmetadata", () => {
+    if (ls.pendingSeek > 0.5) {
+      ls.initSeek = true;
+      try {
+        const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+        audio.currentTime = dur > 0 ? Math.min(ls.pendingSeek, Math.max(0, dur - 0.25)) : ls.pendingSeek;
+      } catch {}
+      ls.pendingSeek = 0;
+    }
+    const [pos, dur] = listenAudioTimes(audio, ls.meta);
+    ls.lastSec = Math.floor(pos);
+    ls.lastDur = Math.floor(dur);
+    if (st.ctx) st.ctx.push("listen-time", pos + "\t" + dur);
+    const p = audio.play ? audio.play() : null;
+    if (p && typeof p.catch === "function") {
+      p.catch(() => { if (st.ctx) st.ctx.push("listen-autoplay-blocked", ""); });
+    }
+  }, opts);
+
+  audio.addEventListener("timeupdate", () => {
+    if (!st.ctx) return;
+    const [pos, dur] = listenAudioTimes(audio, ls.meta);
+    const sec = Math.floor(pos), dSec = Math.floor(dur);
+    if (sec !== ls.lastSec || dSec !== ls.lastDur) {
+      ls.lastSec = sec;
+      ls.lastDur = dSec;
+      st.ctx.push("listen-time", pos + "\t" + dur);
+    }
+    const now = Date.now();
+    if (!audio.paused && now - ls.lastReportMs > 5000) {
+      ls.lastReportMs = now;
+      st.ctx.push("listen-checkpoint", pos + "\t" + dur);
+    }
+  }, opts);
+
+  audio.addEventListener("pause", () => {
+    if (!audio.ended && ls.meta) push("listen-checkpoint");
+  }, opts);
+
+  audio.addEventListener("seeked", () => {
+    if (ls.initSeek) { ls.initSeek = false; return; }
+    if (!audio.ended && ls.meta) push("listen-checkpoint");
+  }, opts);
+
+  audio.addEventListener("ended", () => { push("listen-ended"); }, opts);
+  audio.addEventListener("error", () => { if (st.ctx) st.ctx.push("listen-error", ""); }, opts);
+  return audio;
+}
+
+function loadListenAudio(st, lines) {
+  const url = lines[0] || "";
+  const audio = ensureListenAudio(st);
+  if (!audio || !url) return;
+  const ls = st.listen;
+  ls.meta = {
+    mediaKey: lines[2] || "",
+    fileIndex: Math.max(0, parseInt(lines[3] || "0", 10) || 0),
+    durationSecs: Number(lines[4] || "0") || 0,
+  };
+  ls.pendingSeek = Number(lines[1] || "0") || 0;
+  ls.initSeek = false;
+  ls.finished = false;
+  ls.lastReportMs = 0;
+  ls.lastSec = -1;
+  ls.lastDur = -1;
+  audio.src = url;
+  audio.load();
+}
+
 export default {
   mounted(el, ctx) {
     const st = {
-      el,
-      ctx,
-      es: null,
-      audioCtx: null,
-      workletLoaded: false,
-      recording: false,
-      speaking: false,
-      micStream: null,
-      micSource: null,
-      micAnalyser: null,
-      micProc: null,
-      micChunks: [],
-      workletChunks: [],
-      useWorklet: false,
-      micSampleRate: 48000,
-      speakerSource: null,
-      speakerGain: null,
-      speakerAnalyser: null,
-      speakToken: 0,
-      vuTimer: null,
-      vuAnalyser: null,
+      el, ctx, es: null, audioCtx: null, workletLoaded: false,
+      recording: false, speaking: false,
+      micStream: null, micSource: null, micAnalyser: null, micProc: null,
+      micChunks: [], workletChunks: [], useWorklet: false, micSampleRate: 48000,
+      speakerSource: null, speakerGain: null, speakerAnalyser: null, speakToken: 0,
+      vuTimer: null, vuAnalyser: null,
+      listen: {
+        audio: null, abort: null, meta: null, pendingSeek: 0, initSeek: false,
+        finished: false, lastReportMs: 0, lastSec: -1, lastDur: -1, onPageHide: null,
+      },
     };
     states.set(el, st);
+    ensureListenAudio(st);
+    if (typeof window !== "undefined") {
+      st.listen.onPageHide = () => { flushListenKeepalive(st); };
+      window.addEventListener("pagehide", st.listen.onPageHide);
+    }
     const sseUrl = el.getAttribute("data-sse-url");
     if (sseUrl && typeof EventSource !== "undefined") {
       try {
         const es = new EventSource(sseUrl);
         st.es = es;
-        es.addEventListener("state", (ev) => {
-          if (ev.data) ctx.push("state", ev.data);
-        });
+        es.addEventListener("state", (ev) => { if (ev.data) ctx.push("state", ev.data); });
         es.addEventListener("ui_state", (ev) => {
           if (!ev.data) return;
           try {
             const obj = JSON.parse(ev.data);
             const stations = (obj && obj.stations) || {};
-            const lines = Object.keys(stations).map((k) => k + "\t" + stations[k]).join("\n");
-            ctx.push("ui_states", lines);
+            ctx.push("ui_states", Object.keys(stations).map((k) => k + "\t" + stations[k]).join("\n"));
           } catch {}
         });
       } catch {}
@@ -426,32 +539,26 @@ export default {
     st.ctx = ctx;
     const lines = String(data || "").split("\n");
     const cmd = lines.shift() || "";
-    if (cmd === "mic-start") {
-      startMic(st);
-    } else if (cmd === "mic-stop") {
-      finishMic(st);
-    } else if (cmd === "mic-cancel") {
-      st.micChunks = [];
-      st.workletChunks = [];
-      stopMic(st);
-    } else if (cmd === "stop-speak") {
-      stopPlayback(st);
-    } else if (cmd === "speak") {
-      speak(st, lines);
-    }
+    if (cmd === "mic-start") startMic(st);
+    else if (cmd === "mic-stop") finishMic(st);
+    else if (cmd === "mic-cancel") { st.micChunks = []; st.workletChunks = []; stopMic(st); }
+    else if (cmd === "stop-speak") stopPlayback(st);
+    else if (cmd === "speak") speak(st, lines);
+    else if (cmd === "listen-load") loadListenAudio(st, lines);
+    else if (cmd === "listen-clear") { st.listen.finished = true; st.listen.meta = null; }
   },
   destroyed(el) {
     const st = states.get(el);
     if (!st) return;
     states.delete(el);
-    if (st.es) {
-      try { st.es.close(); } catch {}
+    if (st.listen.onPageHide && typeof window !== "undefined") {
+      window.removeEventListener("pagehide", st.listen.onPageHide);
     }
+    if (st.listen.abort) { try { st.listen.abort.abort(); } catch {} }
+    if (st.es) { try { st.es.close(); } catch {} }
     stopMic(st);
     stopPlayback(st);
     stopVU(st);
-    if (st.audioCtx) {
-      try { st.audioCtx.close(); } catch {}
-    }
+    if (st.audioCtx) { try { st.audioCtx.close(); } catch {} }
   },
 };

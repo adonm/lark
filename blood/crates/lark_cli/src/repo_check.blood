@@ -166,7 +166,7 @@ priv fn is_text_hygiene_excluded(rel: str) -> bool {
         || rel.ends_with(".ttf") || rel.ends_with(".woff") || rel.ends_with(".woff2")
         || rel.ends_with(".wav") || rel.ends_with(".bin") || rel.ends_with(".onnx")
         || rel == "blood/package.lock" || rel.ends_with("/dependencies.lock")
-        || rel == "firmware/main/proto.h" || rel == "docs/protocol.md"
+        || rel == "firmware/main/proto.h" || rel == "docs/content/reference/protocol.md"
 }
 
 /// Checks one UTF-8 text file for private key headers, merge conflict markers,
@@ -212,43 +212,30 @@ pub fn check_text_file_hygiene(rel: str, text: str) -> Option<str> {
     .None
 }
 
-priv fn parse_ls_files_stage_line(line: str) -> Option<(str, str)> {
-    let tab_pos = match (try line.find("\t")) {
-        .Ok(p) => p,
-        .Err(_) => return .None,
-    }
-    if tab_pos == 0u64 || tab_pos + 1u64 >= line.len() { return .None }
-    let meta_v: view str = line[0u64..tab_pos]
-    let path_v: view str = line[(tab_pos + 1u64)..line.len()]
-    let sp_pos = match (try meta_v.find(" ")) {
-        .Ok(p) => p,
-        .Err(_) => return .None,
-    }
-    let mode_v: view str = meta_v[0u64..sp_pos]
-    .Some((mode_v.to_owned(), path_v.to_owned()))
-}
-
 /// Verifies tracked-file hygiene (no secrets, broken symlinks, private keys, conflict markers,
-/// trailing whitespace / missing newlines, Blood build artifacts, ostree host paths, >2 MiB files, or binaries).
-pub fn check_repo_hygiene(repo_dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { CliError } {
-    let cmd = std.sys.command("git")
-    cmd.cwd = repo_dir.clone()
-    cmd.args = ["ls-files", "-s"]
-    let out = try {
-        std.sys.Process.run_status(cmd)?
-    } catch {
-        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "git ls-files failed: ${kind.message()}" },
+/// trailing whitespace / missing newlines, Blood build artifacts, ostree host paths, >2 MiB files, or binaries)
+/// using Blood's first-party `pkg/git` index reader (zero `git` subprocesses).
+pub fn check_repo_hygiene(repo_dir: str) -> str needs { std.sys.Fs } fails { CliError } {
+    let repo_opt: Option<git.Repo> = try git.open(repo_dir)
+    let .Some(repo) = repo_opt else {
+        fail CliError.Io { msg: "git.open($repo_dir) failed" }
     }
-    if !(out.status is .Code { code: 0u8 }) {
-        fail CliError.Io { msg: "git ls-files exited non-zero" }
+    let ix_opt: Option<git.index.Index> = try git.index.read_with(repo.git_dir, git.index.Options {})
+    let .Some(ix) = ix_opt else {
+        fail CliError.Io { msg: "git.index.read_with failed in ${repo.git_dir}" }
     }
 
     let forbidden_path_prefix = "/var/"
     let forbidden_path_needle = "${forbidden_path_prefix}home/"
     let max_bytes: u64 = 2u64 * 1024u64 * 1024u64
 
-    for raw_line in out.stdout.lines() {
-        let .Some((mode, rel)) = parse_ls_files_stage_line(raw_line) else { continue }
+    for idx in 0u64..ix.len() {
+        let .Some(entry) = ix.entry(idx) else { continue }
+        let mode = git.diff.format_octal_mode(entry.mode)
+        let rel = match (try std.text.from_utf8_slice(entry.path(ix))) {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
         if rel.is_empty() { continue }
         if rel.ends_with("/sdkconfig.local") || rel == "sdkconfig.local"
             || rel.ends_with("/lark.env") || rel == "lark.env" {
@@ -397,10 +384,39 @@ pub fn check_repo_doc_sync(repo_dir: str) -> str needs { std.sys.Fs } fails { Cl
     } catch {
         std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read blood/crates/lark_proto/src/lib.blood" },
     }
-    let doc_proto = try {
-        std.sys.Fs.read_text(std.path.join(repo_dir, "docs/protocol.md"))?
+    // Verify ROADMAP.md and Bloody site config exist.
+    for required_doc in ["ROADMAP.md", "docs/bloody.json"] {
+        let ok = (try std.sys.Fs.exists(std.path.join(repo_dir, required_doc))).ok() ?? false
+        if !ok {
+            fail CliError.Io { msg: "doc-sync: required documentation file $required_doc is missing" }
+        }
+    }
+
+    // Verify every registered LLM tool in tool_schemas.blood is documented in ARCHITECTURE.md.
+    let tool_schemas = try {
+        std.sys.Fs.read_text(std.path.join(repo_dir, "blood/crates/lark_llm/src/tool_schemas.blood"))?
     } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read docs/protocol.md" },
+        std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read tool_schemas.blood" },
+    }
+    for line in tool_schemas.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with(r#"name: "lark_"#) {
+            let rest_v: view str = trimmed[7u64..trimmed.len()]
+            let rest = rest_v.to_owned()
+            if (try rest.find("\"")) is .Ok(q) && q > 0u64 {
+                let tool_v: view str = rest[0u64..q]
+                let tool_name = tool_v.to_owned()
+                if !arch_text.contains(tool_name) {
+                    fail CliError.Io { msg: "doc-sync: LLM tool $tool_name is missing from ARCHITECTURE.md" }
+                }
+            }
+        }
+    }
+
+    let doc_proto = try {
+        std.sys.Fs.read_text(std.path.join(repo_dir, "docs/content/reference/protocol.md"))?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail CliError.Io { msg: "unable to read docs/content/reference/protocol.md" },
     }
     for line in proto_text.lines() {
         let trimmed = line.trim()
@@ -417,7 +433,7 @@ pub fn check_repo_doc_sync(repo_dir: str) -> str needs { std.sys.Fs } fails { Cl
                 let name_v: view str = msg_const[4u64..msg_const.len()]
                 let name = name_v.to_owned()
                 if !doc_proto.contains(name) {
-                    fail CliError.Io { msg: "doc-sync: wire message $msg_const ($name) is missing from docs/protocol.md" }
+                    fail CliError.Io { msg: "doc-sync: wire message $msg_const ($name) is missing from docs/content/reference/protocol.md" }
                 }
             }
         }
@@ -457,11 +473,11 @@ pub fn check_repo_doc_sync(repo_dir: str) -> str needs { std.sys.Fs } fails { Cl
             }
         }
     }
-    "PASS doc-sync (workspace crates, wire messages, CLI help)\n"
+    "PASS doc-sync (workspace crates, LLM tools, wire messages, Bloody docs, CLI help)\n"
 }
 
 /// Runs repository checks according to `mode`.
-pub fn run_repo_checks(repo_dir: str, mode: RepoCheckMode) -> str needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+pub fn run_repo_checks(repo_dir: str, mode: RepoCheckMode) -> str needs { std.sys.Fs } fails { CliError } {
     match mode {
         .ShimsOnly => check_repo_shims(repo_dir)?,
         .HygieneOnly => check_repo_hygiene(repo_dir)?,

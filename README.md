@@ -1,23 +1,26 @@
 # Lark
 
 Lark is a Braun / Teenage Engineering-inspired household voice & screen
-instrument. One zero-FFI native **Blood** daemon (`larkd`) owns every room
-station, runs speech recognition and synthesis 100% locally in-process, and
-talks to round 360 × 360 **ESP-VoCat v1.2** touchscreens over a single LAN TCP
-connection.
+instrument. One native **Blood** daemon (`larkd`) owns every room station,
+runs speech recognition and synthesis 100% locally in-process, casts TV/YouTube
+media and streams podcasts & audiobooks, and talks to round 360 × 360
+**ESP-VoCat v1.2** touchscreens over a single LAN TCP connection.
 
-![Lark round voice and screen instruments](docs/diagrams/lark-hero.jpg)
+![Lark round voice and screen instruments](docs/public/diagrams/lark-hero.jpg)
 
 ## Why Lark
 
 - **100% local speech, zero external daemons.** Silero VAD v6.3, Smart Turn
   v3.2, NVIDIA Parakeet Unified EN 0.6B (INT8 STT), and Gradium Phonon 31M EN
   (streaming TTS with 32-tap Blackman-sinc resampling) all run inside `larkd`
-  via pure-Blood `blood-onnx` (~915 MB steady RAM, ~43 ms TTS time-to-first-audio).
-- **One native Blood binary (`0` FFI).** `larkd` links only `libc` and `libm`
-  and runs the TCP terminal server, shared `lark_ui` state engine, SQLite WAL
-  v2 store, direct TLS LLM streaming, Open-Meteo weather, timers, Delta Chat
-  bot, and `/remote` web UI in one process.
+  via pure-Blood `blood-onnx` (~915 MB steady RAM, ~43 ms TTS time-to-first-audio),
+  with optional Vulkan 1.3 GPU acceleration (`lark_vk` + `bnaga`).
+- **One native Blood binary.** `ldd larkd` links only `libc` and `libm`
+  (optional runtime `dlopen("libvulkan.so.1")` in `lark_vk`) and runs the TCP
+  terminal server, shared `lark_ui` state engine, 12-table SQLite WAL v2 store,
+  direct TLS LLM streaming, `bloodstream` casting & HLS proxy, pure-Blood
+  podcast/audiobook listening, Open-Meteo weather, timers, calendar, routines,
+  Delta Chat bot, and `/remote` web UI in one process.
 - **Instrument-first room faces.** ESP-VoCat v1.2 renders the Braun/TE face
   locally at 60 FPS (`lark_ui` compiled to Xtensa LX7 Blood) from ~250 B
   `UI_STATE` updates — instant touch highlights, 100 Hz audio VU bars, full-face
@@ -30,7 +33,7 @@ connection.
 
 ## How it fits together
 
-![Lark system map](docs/diagrams/system.svg)
+![Lark system map](docs/public/diagrams/system.svg)
 
 Fresh ESP-VoCat boards connect over TCP `:8766` (wire protocol **v2**),
 auto-register as `station-<4hex>`, and can be renamed anytime by voice,
@@ -122,9 +125,11 @@ link.
 ./blood/bin/lark hooks install
 ```
 
-Runs the full 8-crate Blood check/lint/test/build suite, firmware tests + C ABI
-smoke, repo hygiene & doc-sync, SVG diagram validation, and `arbitre` workflow
-lint when installed. See [docs/testing.md](docs/testing.md).
+Runs `bandage`, the full **15-crate** Blood check/lint/test/build suite (zero lint advice),
+firmware tests + C ABI smoke, repo hygiene & doc-sync, SVG diagram validation,
+in-repo Bloody docs validation (`bloody check --strict` when installed), and
+`arbitre` workflow lint when installed. See
+[Testing & Verification](docs/content/reference/testing.md).
 
 ## Using Lark
 
@@ -135,7 +140,7 @@ lint when installed. See [docs/testing.md](docs/testing.md).
   and bottom **Call** / **Menu** buttons.
 - **Tap to talk:** tap anywhere on the face, wait for the chime, and speak.
   Pause to send automatically (gated by Silero VAD + Smart Turn), or tap
-  **Send**, **Cancel**, or **Stop**. See [docs/endpointing.md](docs/endpointing.md).
+  **Send**, **Cancel**, or **Stop**. See [Endpointing](docs/content/reference/endpointing.md).
 - **Quiet confirmations:** questions get terse 1–2 sentence spoken replies;
   utility actions (timers, notes, volume, rename, intercom) confirm with a crisp
   chime and structured card.
@@ -160,19 +165,22 @@ audio attachments.
 
 The `/remote` mobile UI is a **blood-web** island (server-rendered
 `web.View`/`web.Document`, hydrated in place from a zero-import WASM module via
-`blood-dom.js` + `blood-canvas2d.js`) with five tabs — **Stations** (virtual
+`blood-dom.js` + `blood-canvas2d.js`) with **six tabs** — **Stations** (virtual
 VoCat dial/voice, intercom, volume, rename, timers), **Calendar** (upcoming
-schedule, add, bulk-paste editor), **Notes**, **Log** (in-person + your own
-Delta Chat history), and **System** (weather location, pairing QR, provider
+schedule, recurrence, bulk-paste editor), **Notes**, **Log** (in-person + your
+own Delta Chat history), **Media** (multi-debrid sources, LAN TV discovery,
+AirPlay PIN pairing, YouTube login/feeds, casting, podcast/audiobook listening,
+and playback history), and **System** (weather location, pairing QR, provider
 auth, latency waterfall, revoke).
 
 ### Models
 
 `lark_llm` streams directly over Blood's pure `pkg/http` + `pkg/tls` client to
-OpenCode Go/Zen, OpenAI, Anthropic, and Google AI Plan with 7 in-process tools
-(`lark_state`, `lark_patch`, `lark_web`, `lark_emit`, `lark_audio`,
-`lark_display`, `lark_led`). `AuthStore` hot-reloads credentials without
-restarting `larkd`.
+OpenCode Go/Zen, OpenAI, Anthropic, and Google AI Plan with **11 in-process
+tools** (`lark_state`, `lark_patch`, `lark_web`, `lark_emit`, `lark_audio`,
+`lark_display`, `lark_led`, `lark_calc`, `lark_run`, `lark_media`,
+`lark_listen`). `AuthStore` hot-reloads credentials without restarting
+`larkd`.
 
 | Role | Default |
 | --- | --- |
@@ -204,17 +212,32 @@ Use `~/.local/share/lark/lark` (or `./blood/bin/lark` from the checkout).
 | `lark models [get\|set ...\|reset]` | Show or hot-swap primary, fallback, and deep models. |
 | `lark ota inspect <firmware.bin>` | Read the ESP-IDF app descriptor version from a built firmware binary. |
 | `lark ota verify <host> <board> <slot> <ver>` | Verify device OTA slot flip and `WELCOME` confirmation. |
+| `lark ota push [--bin <fw.bin>] [--all \| <ip...>]` | Upload & verify firmware OTA across the VoCat fleet. |
+| `lark eval` | Run deterministic DSP, protocol, asset, and live latency eval suite. |
 | `lark tui` | Launch the interactive Blood TUI dashboard (`pkg/tui`). |
-| `lark deploy` | Rebuild native Blood `larkd` + `lark`, refresh systemd unit, restart, and verify `/health`. |
+| `lark deploy` | Rebuild native Blood `larkd` + `lark` + `vocat.wasm`, refresh systemd unit, restart, and verify `/health`. |
 
 ## Documentation
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — runtime map, voice pipeline, wire v2, data model, and invariants.
-- [docs/operations.md](docs/operations.md) — onboarding, push OTA, `pkg/metrics`, debug audio ring, and triage.
-- [docs/endpointing.md](docs/endpointing.md) — VAD, Smart Turn policy, and tap-to-talk flow.
-- [docs/protocol.md](docs/protocol.md) — terminal wire protocol v2 specification (23 messages).
-- [docs/testing.md](docs/testing.md) — check gate, `--fast`, benchmarks, and Blood test suites.
-- [docs/README.md](docs/README.md) — full documentation index (including `hardware/lark-puck/` R&D).
+In-repo docs under `docs/` are built with **[Bloody](https://bloodydocs.com/)**
+(a zero-Node static docs generator written in Blood):
+
+```sh
+cd docs
+bloody dev            # live preview at http://localhost:3000
+bloody check --strict # validate links, images, components, and config
+bloody build          # write static site + search + llms.txt to docs/out/
+```
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) — 10-crate workspace, capability fences, voice pipeline, media/listening, wire v2, data model, and invariants.
+- [ROADMAP.md](ROADMAP.md) — prioritized Blood-alignment roadmap (Phases 1–4).
+- [docs/content/blood-alignment.md](docs/content/blood-alignment.md) — Blood `0.0.28` package map, FFI fences, lint discipline, and verification patterns.
+- [docs/content/media-and-listening.md](docs/content/media-and-listening.md) — `bloodstream` casting, HLS remuxing, pure-Blood listening, and history retention.
+- [docs/content/reference/operations.md](docs/content/reference/operations.md) — onboarding, push OTA, `pkg/metrics`, debug audio ring, and triage.
+- [docs/content/reference/endpointing.md](docs/content/reference/endpointing.md) — VAD, Smart Turn policy, and tap-to-talk flow.
+- [docs/content/reference/protocol.md](docs/content/reference/protocol.md) — terminal wire protocol v2 specification (23 messages).
+- [docs/content/reference/testing.md](docs/content/reference/testing.md) — check gate, `--fast`, benchmarks, and Blood test suites.
+- [docs/content/reference/hardware.md](docs/content/reference/hardware.md) — ESP-VoCat v1.2 and experimental Lark KALLSUP Rev K hardware.
 
 > Run Lark on a trusted LAN. Device transport (`:8766`) and the admin HTTP API
 > (`:8765`) are unencrypted; keep configs and firmware images private.

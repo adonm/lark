@@ -13,6 +13,7 @@ pub enum CheckScope {
     FwOnly,
     RepoOnly,
     DiagramsOnly,
+    DocsOnly,
     WorkflowsOnly,
 }
 
@@ -44,14 +45,14 @@ priv fn fmt_tenths_s(elapsed_ns: u64) -> str {
     "${whole}.${frac}s"
 }
 
-priv fn capture_git(repo: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command("git")
-    cmd.cwd = repo.clone()
-    cmd.args = args.clone()
-    match (try std.sys.Process.run_status(cmd)) {
-        .Ok(out) => if out.status is .Code { code: 0u8 } { .Some(out.stdout.trim()) } else { .None },
-        .Err(_) => .None,
-    }
+priv fn git_resolve_head_oid(repo: str) -> Option<(git.Repo, git.Oid)> needs { std.sys.Fs } {
+    let r_opt: Option<git.Repo> = try git.open(repo)
+    let r = r_opt?
+    let s_opt: Option<git.object.Store> = try git.object.Store.open(r)
+    let store = s_opt?
+    let h_opt: Option<git.Oid> = try git.rev.rev_parse(r, mut store, "HEAD")
+    let head = h_opt?
+    .Some((r, head))
 }
 
 priv fn render_git_hook(subargs: str) -> str {
@@ -75,14 +76,11 @@ priv fn render_git_hook(subargs: str) -> str {
 /// directly into the repository's `.git/hooks/` directory (zero tracked shell scripts).
 pub fn run_hooks_install(repo_override: str = "") -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
     let repo = if repo_override.is_empty() { resolve_repo_dir()? } else { repo_override.clone() }
-    // Clear any stale local core.hooksPath pointing at retired `.githooks`.
-    if capture_git(repo, ["config", "--local", "--get", "core.hooksPath"]) is .Some(hp) && hp == ".githooks" {
-        let _ = capture_git(repo, ["config", "--local", "--unset-all", "core.hooksPath"])
+    let git_repo_opt: Option<git.Repo> = try git.open(repo)
+    let .Some(git_repo) = git_repo_opt else {
+        fail CliError.Config { msg: "unable to locate git repository in $repo" }
     }
-    let .Some(hooks_rel) = capture_git(repo, ["rev-parse", "--git-path", "hooks"]) else {
-        fail CliError.Config { msg: "unable to locate git hooks directory in $repo" }
-    }
-    let hooks_dir = if hooks_rel.starts_with("/") { hooks_rel } else { std.path.join(repo, hooks_rel) }
+    let hooks_dir = std.path.join(git_repo.common_dir, "hooks")
     try {
         std.sys.Fs.make_dir_all(hooks_dir)?
     } catch {
@@ -145,6 +143,28 @@ pub fn run_check_bandage(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.
     run_process_env(bnd, [], blood_dir, [], [])?
     run_process_env(bnd, ["--fail-on", "warn"], fw_dir, [], [])?
     "PASS bandage static analysis (blood + firmware/blood_fw)\n"
+}
+
+/// Runs `bloody check --strict` over the in-repo Bloody docs site (`docs/`) when `bloody` is installed.
+pub fn run_check_docs(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let docs_dir = std.path.join(repo, "docs")
+    let cfg = std.path.join(docs_dir, "bloody.json")
+    let has_cfg = (try std.sys.Fs.exists(cfg)).ok() ?? false
+    if !has_cfg {
+        fail CliError.Config { msg: "missing Bloody docs config: $cfg" }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let fallbacks: [str; 1] = [
+        if home.is_empty() { "" } else { std.path.join(home, ".local/bin/bloody") },
+    ]
+    let .Some(bloody_bin) = resolve_host_binary("LARK_BLOODY_BIN", "bloody", fallbacks) else {
+        if (std.sys.Env.var("LARK_REQUIRE_BLOODY") ?? "0") == "1" {
+            fail CliError.Config { msg: "bloody is required for docs checks (LARK_REQUIRE_BLOODY=1)" }
+        }
+        return "SKIP bloody docs check (install bloody to enable)\n"
+    }
+    run_process_env(bloody_bin, ["check", "--strict"], docs_dir, [], [])?
+    "PASS bloody docs (docs/bloody.json)\n"
 }
 
 priv fn c_abi_smoke_source() -> str {
@@ -378,23 +398,24 @@ pub fn run_check_blood(repo: str) -> str needs { std.sys.Env, std.sys.Fs, std.sy
             "crates/lark_db/",
             "crates/lark_onnx/",
             "crates/lark_vk/",
-            "crates/lark_server/src/edge/",
-            "crates/lark_server/src/llm/",
-            "crates/lark_server/src/core/",
-            "crates/lark_server/src/http/",
+            "crates/lark_edge/",
+            "crates/lark_llm/",
+            "crates/lark_media/",
+            "crates/lark_core/",
+            "crates/lark_http/",
             "crates/lark_cli/",
         ],
         blood_dir,
         [],
         ["CC"],
     )?
-    run_process_env(blood_bin, ["test", "--dev", "crates/lark_server/src/daemon/"], blood_dir, [], ["CC"])?
+    run_process_env(blood_bin, ["test", "--dev", "crates/lark_daemon/"], blood_dir, [], ["CC"])?
     run_process_env(blood_bin, ["build", "--opt", "3", "--lto", "thin", "lark_daemon.main", "-o", "bin/larkd"], blood_dir, [], ["CC"])?
     run_process_env(blood_bin, ["build", "lark_cli.main", "-o", "bin/lark"], blood_dir, [], ["CC"])?
     "PASS blood workspace check, lint, tests, and native builds\n"
 }
 
-priv fn resolve_fast_base(repo: str, explicit_ref: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn resolve_fast_base(repo: str, explicit_ref: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if !explicit_ref.is_empty() {
         return explicit_ref.clone()
     }
@@ -402,29 +423,29 @@ priv fn resolve_fast_base(repo: str, explicit_ref: str) -> str needs { std.sys.E
         let t = v.trim()
         if !t.is_empty() { return t }
     }
-    if capture_git(repo, ["rev-parse", "--git-dir"]) is .Some(git_dir) {
-        let gpath = if git_dir.starts_with("/") {
-            std.path.join(git_dir, "lark-check-green")
-        } else {
-            std.path.join(std.path.join(repo, git_dir), "lark-check-green")
-        }
+    if git_resolve_head_oid(repo) is .Some((r, head_oid)) {
+        let gpath = std.path.join(r.git_dir, "lark-check-green")
         let sha = ((try std.sys.Fs.read_text(gpath)).ok() ?? "").trim()
-        if sha.len() == 40u64 && capture_git(repo, ["merge-base", "--is-ancestor", sha.clone(), "HEAD"]) is .Some(_) {
-            return sha
+        if sha.len() == 40u64 {
+            if (try git.Oid.parse(sha)) is .Ok(sha_oid) {
+                let s_opt: Option<git.object.Store> = try git.object.Store.open(r)
+                if s_opt is .Some(store) {
+                    let mb_opt: Option<Option<git.Oid>> = try git.rev.merge_base(mut store, sha_oid, head_oid)
+                    if mb_opt is .Some(.Some(mb)) && mb == sha_oid {
+                        return sha
+                    }
+                }
+            }
         }
     }
     "origin/main"
 }
 
-priv fn record_green_commit(repo: str) needs { std.sys.Fs, std.sys.Process } {
-    let .Some(git_dir) = capture_git(repo, ["rev-parse", "--git-dir"]) else { return }
-    let .Some(head) = capture_git(repo, ["rev-parse", "HEAD"]) else { return }
+priv fn record_green_commit(repo: str) needs { std.sys.Fs } {
+    let .Some((r, head_oid)) = git_resolve_head_oid(repo) else { return }
+    let head = head_oid.to_hex()
     if head.len() != 40u64 { return }
-    let gpath = if git_dir.starts_with("/") {
-        std.path.join(git_dir, "lark-check-green")
-    } else {
-        std.path.join(std.path.join(repo, git_dir), "lark-check-green")
-    }
+    let gpath = std.path.join(r.git_dir, "lark-check-green")
     let _ = (try std.sys.Fs.write_atomic(gpath, std.bytes.of_str("${head}\n").view_of())).ok()
 }
 
@@ -467,8 +488,11 @@ pub fn run_check(
         return run_repo_checks(repo, RepoCheckMode.All)?
     }
     if scope is CheckScope.DiagramsOnly {
-        let count = check_svg_diagrams(std.path.join(repo, "docs/diagrams"))?
+        let count = check_svg_diagrams(std.path.join(repo, "docs/public/diagrams"))?
         return "PASS diagrams ($count SVGs)\n"
+    }
+    if scope is CheckScope.DocsOnly {
+        return run_check_docs(repo)?
     }
     if scope is CheckScope.WorkflowsOnly {
         return run_check_workflows(repo)?
@@ -479,33 +503,50 @@ pub fn run_check(
     let do_fw = true
     let do_repo = true
     let do_diagrams = true
+    let do_docs = true
     let do_workflows = true
     let is_fast = scope is CheckScope.Fast
 
     if is_fast {
         let base = resolve_fast_base(repo, fast_ref)
-        let .Some(merge) = capture_git(repo, ["merge-base", base.clone(), "HEAD"]) else {
+        let git_repo_opt: Option<git.Repo> = try git.open(repo)
+        let .Some(git_repo) = git_repo_opt else {
+            fail CliError.Usage { msg: "fast: unable to open git repo $repo" }
+        }
+        let store_opt: Option<git.object.Store> = try git.object.Store.open(git_repo)
+        let .Some(store) = store_opt else {
+            fail CliError.Usage { msg: "fast: unable to open git object store" }
+        }
+        let head_opt: Option<git.Oid> = try git.rev.rev_parse(git_repo, mut store, "HEAD")
+        let .Some(head_oid) = head_opt else {
+            fail CliError.Usage { msg: "fast: cannot resolve HEAD" }
+        }
+        let base_opt: Option<git.Oid> = try git.rev.rev_parse(git_repo, mut store, base)
+        let .Some(base_oid) = base_opt else {
+            fail CliError.Usage { msg: "fast: cannot resolve base ref $base" }
+        }
+        let merge_opt: Option<Option<git.Oid>> = try git.rev.merge_base(mut store, base_oid, head_oid)
+        let .Some(.Some(merge_oid)) = merge_opt else {
             fail CliError.Usage { msg: "fast: cannot find a merge base for $base" }
         }
         let changed: Vec<str> = []
-        if capture_git(repo, ["diff", "--name-only", merge.clone(), "--", "."]) is .Some(diff_out) {
-            for line in diff_out.lines() {
-                let l = line.trim()
-                if !l.is_empty() && !changed.contains(l) { changed.push(l) }
+        let mt_opt: Option<git.Oid> = try git.object.Store.peel_to_tree(mut store, merge_oid)
+        let ht_opt: Option<git.Oid> = try git.object.Store.peel_to_tree(mut store, head_oid)
+        if mt_opt is .Some(merge_tree) && ht_opt is .Some(head_tree) {
+            let diffs_opt: Option<Vec<git.diff.FileDiff>> = try git.diff.diff_trees(mut store, .Some(merge_tree), .Some(head_tree), git.diff.TreeDiffOptions.default())
+            if diffs_opt is .Some(diffs) {
+                for d in diffs {
+                    if !d.path.is_empty() && !changed.contains(d.path) { changed.push(d.path.clone()) }
+                }
             }
         }
-        if capture_git(repo, ["ls-files", "--others", "--exclude-standard"]) is .Some(untracked) {
-            for line in untracked.lines() {
-                let l = line.trim()
-                if !l.is_empty() && !changed.contains(l) { changed.push(l) }
+        let st_opt: Option<Vec<git.status.Entry>> = try git.status.status(git_repo, git.status.Options.default())
+        if st_opt is .Some(entries) {
+            for e in entries {
+                if !e.path.is_empty() && !changed.contains(e.path) { changed.push(e.path.clone()) }
             }
         }
-        let short_m = if merge.len() >= 12u64 {
-            let v: view str = merge[0u64..12u64]
-            v.to_owned()
-        } else {
-            merge.clone()
-        }
+        let short_m = merge_oid.short_hex(12u64)
         write_stdout("fast: ${changed.len()} changed file(s) since $base ($short_m)\n")?
         if changed.is_empty() {
             return "fast: nothing changed; run `lark check` before any push\n"
@@ -515,6 +556,7 @@ pub fn run_check(
         do_fw = false
         do_repo = false
         do_diagrams = false
+        do_docs = false
         do_workflows = false
         for i in 0u64..changed.len() {
             let f = changed[i]
@@ -531,8 +573,12 @@ pub fn run_check(
                 do_repo = true
             } else if f.starts_with("agents/") {
                 do_repo = true
-            } else if f.starts_with("docs/diagrams/") {
+            } else if f.starts_with("docs/public/diagrams/") {
                 do_diagrams = true
+                do_docs = true
+            } else if f.starts_with("docs/") {
+                do_docs = true
+                do_repo = true
             } else {
                 do_repo = true
             }
@@ -567,9 +613,15 @@ pub fn run_check(
     }
     if do_diagrams {
         let t0 = std.sys.Clock.now()
-        let count = check_svg_diagrams(std.path.join(repo, "docs/diagrams"))?
+        let count = check_svg_diagrams(std.path.join(repo, "docs/public/diagrams"))?
         write_stdout("PASS diagrams ($count SVGs)\n")?
         summary.push(" diagrams ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
+    }
+    if do_docs {
+        let t0 = std.sys.Clock.now()
+        let msg = run_check_docs(repo)?
+        write_stdout(msg)?
+        summary.push(" docs ${fmt_tenths_s(std.sys.Clock.now() - t0)}")
     }
     if do_workflows {
         let t0 = std.sys.Clock.now()

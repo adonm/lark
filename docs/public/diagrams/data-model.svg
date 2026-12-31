@@ -1,0 +1,166 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 676" width="920" height="676" role="img" aria-labelledby="data-title data-desc">
+  <title id="data-title">Lark SQLite WAL v2 data model</title>
+  <desc id="data-desc">Stations anchor hardware terminals in the 12-table household SQLite WAL v2 database (pkg/bsqlite at ~/.local/share/lark/lark.db): stations, terminals, terminal_prefs, sessions, messages, timers, memory, meta, calendar_events, routines, playback_checkpoints (2,000-row finished-first cap), and listening_progress (2,000-row finished-first cap).</desc>
+  <style>
+    svg {
+      --bg: #fafaf8;
+      --surface: #ffffff;
+      --border: #d8dde4;
+      --ink: #14161a;
+      --muted: #5b6472;
+      --line: #7a8594;
+      --orange: #e84e14;
+      --device-bg: #fff3ec;
+      --device-line: #d96b38;
+      --core-bg: #ecf7f2;
+      --core-line: #217a5e;
+      --tool-bg: #f3f5f8;
+      --tool-line: #7e8896;
+      --media-bg: #eef5fc;
+      --media-line: #2f6db0;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --bg: #0c0e12;
+        --surface: #14171e;
+        --border: #2a303d;
+        --ink: #f0f3f7;
+        --muted: #98a2b2;
+        --line: #8c97a8;
+        --orange: #ff6a2f;
+        --device-bg: #2d1c14;
+        --device-line: #e08252;
+        --core-bg: #132822;
+        --core-line: #4ec49e;
+        --tool-bg: #181c24;
+        --tool-line: #636e80;
+        --media-bg: #152333;
+        --media-line: #66a3e0;
+      }
+    }
+    text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .eyebrow { font-size: 10px; font-weight: 700; letter-spacing: 0.12em; fill: var(--orange); }
+    .title { font-size: 19px; font-weight: 700; }
+    .label { font-size: 12.5px; font-weight: 700; }
+    .pk { font-size: 10px; font-weight: 700; }
+    .field { font-size: 10px; fill: var(--ink); }
+    .small { font-size: 10.5px; fill: var(--muted); }
+    .tiny { font-size: 9.5px; fill: var(--muted); }
+    .box { stroke-width: 1.5; rx: 10; }
+    .device { fill: var(--device-bg); stroke: var(--device-line); }
+    .core { fill: var(--core-bg); stroke: var(--core-line); }
+    .tool { fill: var(--tool-bg); stroke: var(--tool-line); }
+    .media { fill: var(--media-bg); stroke: var(--media-line); }
+    .arrow { stroke: var(--line); stroke-width: 1.5; fill: none; }
+    .arrowhead { fill: var(--line); }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="arrowhead"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="920" height="676" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
+  <text x="32" y="34" class="eyebrow mono">PERSISTENCE · PKG/BSQLITE WAL V2 · 12 TABLES</text>
+  <text x="32" y="56" class="title">Lark household data model</text>
+  <text x="888" y="54" text-anchor="end" class="small mono">~/.local/share/lark/lark.db (0700 / 0600)</text>
+
+  <!-- STATIONS ROOT -->
+  <rect x="300" y="78" width="320" height="114" class="box core"/>
+  <text x="318" y="101" class="label mono">stations</text>
+  <text x="602" y="101" text-anchor="end" class="tiny">room anchor</text>
+  <text x="318" y="121" class="pk mono">id PK</text>
+  <text x="318" y="138" class="field mono">name · owner_name</text>
+  <text x="318" y="155" class="field mono">voice (override) · auto_listen</text>
+  <text x="318" y="172" class="field mono">updated_at</text>
+
+  <!-- CLEAN ORTHOGONAL BUS CONNECTORS -->
+  <path d="M460 192 L460 222" class="arrow"/>
+  <path d="M130 222 L790 222" class="arrow"/>
+  <path d="M130 222 L130 254" class="arrow" marker-end="url(#a)"/>
+  <path d="M570 222 L570 254" class="arrow" marker-end="url(#a)"/>
+  <path d="M790 222 L790 254" class="arrow" marker-end="url(#a)"/>
+
+  <text x="142" y="244" class="tiny mono">1:N</text>
+  <text x="350" y="244" text-anchor="middle" class="tiny">shared household brain</text>
+  <text x="582" y="244" class="tiny mono">1:N</text>
+  <text x="802" y="244" class="tiny mono">1:N</text>
+
+  <!-- MIDDLE ROW -->
+  <rect x="32" y="258" width="196" height="110" class="box device"/>
+  <text x="48" y="280" class="label mono">terminals</text>
+  <text x="48" y="299" class="pk mono">id PK</text>
+  <text x="48" y="315" class="field mono">kind · station_id FK</text>
+  <text x="48" y="331" class="field mono">ip · port</text>
+  <text x="48" y="347" class="field mono">last_seen</text>
+
+  <rect x="252" y="258" width="196" height="110" class="box core"/>
+  <text x="268" y="280" class="label mono">sessions</text>
+  <text x="268" y="299" class="pk mono">scope_id PK ("household")</text>
+  <text x="268" y="315" class="field mono">session_id</text>
+  <text x="268" y="331" class="field mono">contract_hash</text>
+  <text x="268" y="347" class="field mono">context_after_ms</text>
+
+  <rect x="472" y="258" width="196" height="110" class="box core"/>
+  <text x="488" y="280" class="label mono">messages</text>
+  <text x="488" y="299" class="pk mono">id PK</text>
+  <text x="488" y="315" class="field mono">station_id · role · sender</text>
+  <text x="488" y="331" class="field mono">text · source · channel</text>
+  <text x="488" y="347" class="field mono">peer · card_title · ts_ms</text>
+
+  <rect x="692" y="258" width="196" height="110" class="box core"/>
+  <text x="708" y="280" class="label mono">timers</text>
+  <text x="708" y="299" class="pk mono">id PK</text>
+  <text x="708" y="315" class="field mono">station_id · recur</text>
+  <text x="708" y="331" class="field mono">label · say · chime</text>
+  <text x="708" y="347" class="field mono">wake_agent · fire_at</text>
+
+  <path d="M130 368 L130 416" class="arrow" marker-end="url(#a)"/>
+  <text x="142" y="398" class="tiny mono">1:1</text>
+
+  <!-- THIRD ROW -->
+  <rect x="32" y="420" width="196" height="84" class="box device"/>
+  <text x="48" y="442" class="label mono">terminal_prefs</text>
+  <text x="48" y="461" class="pk mono">terminal_id PK</text>
+  <text x="48" y="477" class="field mono">volume</text>
+
+  <rect x="252" y="420" width="308" height="84" class="box tool"/>
+  <text x="268" y="442" class="label mono">memory</text>
+  <text x="268" y="461" class="pk mono">scope + key PK</text>
+  <text x="268" y="477" class="field mono">value_json · version · updated_by</text>
+  <text x="268" y="493" class="tiny">optimistic locking (shared | station:&lt;id&gt;)</text>
+
+  <rect x="580" y="420" width="308" height="84" class="box tool"/>
+  <text x="596" y="442" class="label mono">meta</text>
+  <text x="596" y="461" class="pk mono">key PK</text>
+  <text x="596" y="477" class="field mono">voice, weather, dc bot, models,</text>
+  <text x="596" y="493" class="field mono">media_config, /remote tokens</text>
+
+  <!-- FOURTH ROW: SCHEDULE, ROUTINES & MEDIA/LISTENING -->
+  <rect x="32" y="528" width="196" height="96" class="box tool"/>
+  <text x="48" y="550" class="label mono">calendar_events</text>
+  <text x="48" y="569" class="pk mono">id PK</text>
+  <text x="48" y="585" class="field mono">title · start_date · times</text>
+  <text x="48" y="601" class="field mono">recur · recur_days · who</text>
+
+  <rect x="252" y="528" width="196" height="96" class="box tool"/>
+  <text x="268" y="550" class="label mono">routines</text>
+  <text x="268" y="569" class="pk mono">name PK</text>
+  <text x="268" y="585" class="field mono">description</text>
+  <text x="268" y="601" class="field mono">steps_json · updated_at</text>
+
+  <rect x="472" y="528" width="196" height="96" class="box media"/>
+  <text x="488" y="550" class="label mono">playback_checkpoints</text>
+  <text x="488" y="569" class="pk mono">media_key PK (cap 2000)</text>
+  <text x="488" y="585" class="field mono">kind · imdb_id · s/e</text>
+  <text x="488" y="601" class="field mono">position_secs · duration</text>
+
+  <rect x="692" y="528" width="196" height="96" class="box media"/>
+  <text x="708" y="550" class="label mono">listening_progress</text>
+  <text x="708" y="569" class="pk mono">media_key PK (cap 2000)</text>
+  <text x="708" y="585" class="field mono">podcast/book · file_index</text>
+  <text x="708" y="601" class="field mono">position · finished · ts</text>
+
+  <text x="32" y="652" class="small">Periodic &amp; shutdown WAL checkpointing runs in <tspan class="mono">larkd</tspan>. History tables prune finished rows oldest-first before in-progress bookmarks (UI shows newest 50; LLM 25).</text>
+</svg>

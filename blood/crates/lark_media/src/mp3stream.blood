@@ -1,0 +1,259 @@
+/// Range-fetching MP3 packet decoder for long-form ESP-VoCat playback without
+/// downloading or buffering the entire file in memory.
+namespace lark_media
+
+@derive(Copy)
+priv struct Mp3FrameInfo {
+    pub size: u64 = 0u64,
+    pub rate: u32 = 0u32,
+    pub channels: u32 = 0u32,
+    pub samples: u64 = 0u64,
+    pub kbps: u32 = 0u32,
+}
+
+priv fn mp3_parse_frame(d: [u8], at: u64) -> Option<Mp3FrameInfo> {
+    if at + 4u64 > d.len() { return .None }
+    if d[at] != 0xffu8 { return .None }
+    let b1 = d[at + 1u64].to_u32()
+    let b2 = d[at + 2u64].to_u32()
+    let b3 = d[at + 3u64].to_u32()
+    if (b1 & 0xe0u32) != 0xe0u32 { return .None }
+    let version_bits = (b1 >> 3u32) & 3u32
+    if version_bits == 1u32 { return .None }
+    let layer = (b1 >> 1u32) & 3u32
+    if layer != 1u32 { return .None }
+    let bitrate_idx = (b2 >> 4u32) & 0x0fu32
+    if bitrate_idx == 0u32 || bitrate_idx == 15u32 { return .None }
+    let freq_idx = (b2 >> 2u32) & 3u32
+    if freq_idx == 3u32 { return .None }
+    let mpeg1 = (b1 & 8u32) != 0u32
+    let rates: [u32; 3] = if mpeg1 {
+        [44100u32, 48000u32, 32000u32]
+    } else if version_bits == 2u32 {
+        [22050u32, 24000u32, 16000u32]
+    } else {
+        [11025u32, 12000u32, 8000u32]
+    }
+    let kbps_table: [u32; 16] = if mpeg1 {
+        [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+    } else {
+        [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+    }
+    let rate = rates[freq_idx]
+    let kbps = kbps_table[bitrate_idx]
+    if rate == 0u32 || kbps == 0u32 { return .None }
+    let samples: u64 = if mpeg1 { 1152u64 } else { 576u64 }
+    let channels: u32 = if (b3 & 0xc0u32) == 0xc0u32 { 1u32 } else { 2u32 }
+    let padding = ((b2 >> 1u32) & 1u32).to_u64()
+    let size = samples * kbps.to_u64() * 125u64 / rate.to_u64() + padding
+    if size < 24u64 || size > 2881u64 { return .None }
+    .Some(Mp3FrameInfo { size, rate, channels, samples, kbps })
+}
+
+priv fn mp3_find_frame(d: [u8], start: u64) -> Option<(u64, Mp3FrameInfo)> {
+    let i = start
+    while i + 4u64 <= d.len() {
+        match mp3_parse_frame(d, i) {
+            .Some(info) => {
+                let next = i + info.size
+                if next + 4u64 > d.len() {
+                    return .Some((i, info))
+                }
+                match mp3_parse_frame(d, next) {
+                    .Some(info2) => {
+                        if info2.rate == info.rate && info2.channels == info.channels {
+                            return .Some((i, info))
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub struct Mp3Stream {
+    pub rate: u32 = 0u32,
+    pub channels: u32 = 0u32,
+    pub duration_secs: f64 = 0.0,
+    priv url: str = "",
+    priv total: u64 = 0u64,
+    priv id3_len: u64 = 0u64,
+    priv pos: u64 = 0u64,
+    priv cache_start: u64 = 0u64,
+    priv cache: Vec<u8> = [],
+    priv packets: Option<korotkoff.mp3.Packets> = .None,
+    priv known_duration: f64 = 0.0,
+}
+
+priv fn mp3_ensure(mut s: Mp3Stream, abs_pos: u64, len: u64) -> bool needs { http.Client } {
+    if len == 0u64 { return true }
+    if !s.cache.is_empty() && abs_pos >= s.cache_start && abs_pos + len <= s.cache_start + s.cache.len() {
+        return true
+    }
+    let fetch_end = abs_pos + 262_143u64
+    let url_copy = s.url.clone()
+    match media_http_range(url_copy, abs_pos, fetch_end) {
+        .Ok(r) => {
+            if r.body.len() < len { return false }
+            s.cache = r.body
+            s.cache_start = abs_pos
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn mp3_seek_byte(
+    mut s: Mp3Stream,
+    target_byte: u64,
+) -> bool needs { http.Client } {
+    let start = if target_byte < s.id3_len { s.id3_len } else if target_byte >= s.total { s.id3_len } else { target_byte }
+    let url_copy = s.url.clone()
+    match media_http_range(url_copy, start, start + 262_143u64) {
+        .Ok(r) => {
+            if r.body.is_empty() { return false }
+            match mp3_find_frame(r.body.view_of(), 0u64) {
+                .Some((local, _info)) => {
+                    s.cache = r.body
+                    s.cache_start = start
+                    s.pos = start + local
+                    s.packets = .None
+                    true
+                }
+                .None => false,
+            }
+        }
+        .Err(_) => false,
+    }
+}
+
+pub fn Mp3Stream.open(
+    url: str,
+    start_secs: f64,
+    known_duration: f64,
+) -> Result<Mp3Stream, MediaCodecError> needs { http.Client } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() { return .Err(MediaCodecError.BadRequest { msg: "Audio URL is required" }) }
+    let probe = match media_http_range(trimmed, 0u64, 262_143u64) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if probe.body.is_empty() { return .Err(MediaCodecError.BadGateway { msg: "Empty MP3 audio response" }) }
+    let total: u64 = if probe.total > 0u64 { probe.total } else { probe.body.len() }
+    let id3_len: u64 = if probe.body.len() >= 10u64 && probe.body[0u64..3u64].eq(b"ID3") {
+        let sz = (probe.body[6u64].to_u64() << 21u64)
+            | (probe.body[7u64].to_u64() << 14u64)
+            | (probe.body[8u64].to_u64() << 7u64)
+            | probe.body[9u64].to_u64()
+        let footer: u64 = if (probe.body[5u64] & 0x10u8) != 0u8 { 10u64 } else { 0u64 }
+        10u64 + sz + footer
+    } else {
+        0u64
+    }
+    let first_local: (u64, Mp3FrameInfo) = match mp3_find_frame(probe.body.view_of(), id3_len) {
+        .Some(v) => v,
+        .None => return .Err(MediaCodecError.BadRequest { msg: "VoCat could not find MP3 audio frames" }),
+    }
+    let info0 = first_local.1
+    let duration_est: f64 = if known_duration > 0.0 {
+        known_duration
+    } else if total > id3_len && info0.kbps > 0u32 {
+        (total - id3_len).to_f64() * 8.0 / (info0.kbps.to_f64() * 1000.0)
+    } else {
+        0.0
+    }
+    let stream = Mp3Stream {
+        rate: info0.rate,
+        channels: info0.channels,
+        duration_secs: duration_est,
+        url: trimmed.clone(),
+        total,
+        id3_len,
+        pos: first_local.0,
+        cache_start: 0u64,
+        cache: probe.body,
+        packets: .None,
+        known_duration,
+    }
+    if start_secs > 0.5 && duration_est > 0.0 {
+        let ratio = if start_secs >= duration_est { 0.999 } else { start_secs / duration_est }
+        let span = if total > id3_len { total - id3_len } else { 0u64 }
+        let target = id3_len + (span.to_f64() * ratio).to_u64()
+        let _ = mp3_seek_byte(mut stream, target)
+        return .Ok(stream)
+    }
+    .Ok(stream)
+}
+
+pub fn Mp3Stream.next(mut s: Mp3Stream, mut out: Vec<f32>) -> u64 needs { http.Client } {
+    let guard: u64 = 0u64
+    while s.pos < s.total && guard < 64u64 {
+        guard += 1u64
+        if !mp3_ensure(mut s, s.pos, 4u64) { return 0u64 }
+        let rel = s.pos - s.cache_start
+        let info_opt = mp3_parse_frame(s.cache.view_of(), rel)
+        let .Some(info) = info_opt else {
+            // Resync inside the current cache window.
+            let next_local = mp3_find_frame(s.cache.view_of(), rel + 1u64)
+            match next_local {
+                .Some((lp, _i)) => {
+                    s.pos = s.cache_start + lp
+                    continue
+                }
+                .None => {
+                    // Advance to the next byte window and resync there.
+                    let next_abs = s.cache_start + s.cache.len()
+                    if next_abs >= s.total { return 0u64 }
+                    let url_copy = s.url.clone()
+                    match media_http_range(url_copy, next_abs, next_abs + 262_143u64) {
+                        .Ok(r) => {
+                            if r.body.is_empty() { return 0u64 }
+                            s.cache = r.body
+                            s.cache_start = next_abs
+                            s.pos = next_abs
+                            continue
+                        }
+                        .Err(_) => return 0u64,
+                    }
+                },
+            }
+        }
+        let fsize = info.size
+        if s.pos + fsize > s.total { return 0u64 }
+        if !mp3_ensure(mut s, s.pos, fsize) { return 0u64 }
+        let rel2 = s.pos - s.cache_start
+        let frame: Vec<u8> = s.cache[rel2..rel2 + fsize].to_vec()
+        if s.packets is .None {
+            let pk_res = try { korotkoff.mp3.packets(frame.view_of())? }
+            match pk_res {
+                .Ok(pk) => s.packets = .Some(pk),
+                .Err(_) => {
+                    s.pos += fsize
+                    continue
+                },
+            }
+        }
+        let old_pk = std.mem.replace(mut s.packets, .None)
+        let .Some(pk) = old_pk else { return 0u64 }
+        let n = pk.feed(frame.view_of(), mut out)
+        s.packets = .Some(pk)
+        s.pos += fsize
+        if n > 0u64 {
+            return n
+        }
+    }
+    0u64
+}
+
+pub fn Mp3Stream.seek(mut s: Mp3Stream, start_secs: f64) needs { http.Client } {
+    let dur = if s.duration_secs > 0.0 { s.duration_secs } else if s.known_duration > 0.0 { s.known_duration } else { 0.0 }
+    if dur <= 0.0 { return }
+    let sp = if start_secs < 0.0 { 0.0 } else if start_secs >= dur { dur } else { start_secs }
+    let span = if s.total > s.id3_len { s.total - s.id3_len } else { 0u64 }
+    let target = s.id3_len + (span.to_f64() * (sp / dur)).to_u64()
+    let _ = mp3_seek_byte(mut s, target)
+}

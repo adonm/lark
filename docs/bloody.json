@@ -1,0 +1,30 @@
+{
+  "$schema": "https://bloodydocs.com/bloody.schema.json",
+  "title": "Lark",
+  "description": "Braun / Teenage Engineering-inspired household voice & screen instrument built in Blood.",
+  "origin": "https://adonm.github.io",
+  "root": "/lark",
+  "github": "https://github.com/adonm/lark",
+  "logo": "public/logo.svg",
+  "favicon": "/favicon.svg",
+  "editUrl": "https://github.com/adonm/lark/edit/main/docs/content",
+  "content": "content",
+  "baseUrl": "",
+  "publicDir": "public",
+  "out": "out",
+  "links": [
+    { "text": "Architecture", "url": "/architecture" },
+    { "text": "Roadmap", "url": "/roadmap" },
+    { "text": "Blood Alignment", "url": "/blood-alignment" },
+    { "text": "Reference", "url": "/reference/protocol" }
+  ],
+  "theme": {
+    "layout": "notebook",
+    "palette": "amber",
+    "neutral": "warm",
+    "accent": "light-dark(#e84e14, #ff6a2f)",
+    "radius": "small",
+    "openLevel": 1
+  },
+  "footer": "Built with Bloody (https://bloodydocs.com) for Lark."
+}

@@ -48,6 +48,7 @@ pub enum CliCommand {
     CheckRepo { dir: str, mode: RepoCheckMode },
     Eval,
     PuckRender { dir: str },
+    AbiGen { out_path: str },
     Tui,
 }
 
@@ -427,7 +428,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
         fail CliError.Usage { msg: usage }
     }
     if cmd == "check" {
-        let usage: str = "Usage: lark check [--fast [ref] | --bandage | --blood | --fw | --repo | --diagrams | --workflows]"
+        let usage: str = "Usage: lark check [--fast [ref] | --bandage | --blood | --fw | --repo | --diagrams | --docs | --workflows]"
         if args.len() == 1 {
             return CliCommand.Check { scope: CheckScope.Full, fast_ref: "" }
         }
@@ -448,6 +449,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
             if args[1] == "--fw" { return CliCommand.Check { scope: CheckScope.FwOnly, fast_ref: "" } }
             if args[1] == "--repo" { return CliCommand.Check { scope: CheckScope.RepoOnly, fast_ref: "" } }
             if args[1] == "--diagrams" { return CliCommand.Check { scope: CheckScope.DiagramsOnly, fast_ref: "" } }
+            if args[1] == "--docs" { return CliCommand.Check { scope: CheckScope.DocsOnly, fast_ref: "" } }
             if args[1] == "--workflows" { return CliCommand.Check { scope: CheckScope.WorkflowsOnly, fast_ref: "" } }
         }
         fail CliError.Usage { msg: usage }
@@ -493,7 +495,7 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
         return CliCommand.Setup { models_only: false }
     }
     if cmd == "check-diagrams" {
-        let dir: str = if args.len() >= 2 { args[1].clone() } else { "docs/diagrams" }
+        let dir: str = if args.len() >= 2 { args[1].clone() } else { "docs/public/diagrams" }
         return CliCommand.CheckDiagrams { dir }
     }
     if cmd == "check-repo" {
@@ -519,6 +521,10 @@ pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
         let dir: str = if args.len() >= 2 { args[1].clone() } else { "." }
         return CliCommand.PuckRender { dir }
     }
+    if cmd == "abi-gen" {
+        let out_path: str = if args.len() >= 2 { args[1].clone() } else { "" }
+        return CliCommand.AbiGen { out_path }
+    }
     if cmd == "eval" {
         if args.len() != 1 {
             fail CliError.Usage { msg: "Usage: lark eval" }
@@ -535,7 +541,7 @@ pub fn help_text() -> str {
 
     Usage:
       lark status                                       Show server, household, auth, models, stations, terminals
-      lark auth [status|login [provider]]               Inspect LLM provider auth health or sign in via opencode
+      lark auth [status|login [provider] [--key <k>]]   Inspect LLM provider auth health or sign in natively
       lark stations                                     List registered stations
       lark rename <station> <name...>                   Rename a room station
       lark weather [location...]                        Show or update household weather location
@@ -554,7 +560,7 @@ pub fn help_text() -> str {
       lark ota verify <host> <board> <slot> <ver>       Verify device OTA partition confirmation
       lark ota push [--bin <fw.bin>] [--all | <ip...>]  Upload & verify firmware OTA across VoCat fleet
       lark fw <blood|build [--force]|flash|monitor>     Build Xtensa Blood firmware, ESP-IDF image, USB-flash, or monitor
-      lark check [--fast [ref]|--bandage|--blood|--fw|--workflows] Run pure-Blood verification gate or diff-scoped inner loop
+      lark check [--fast [ref]|--bandage|--blood|--fw|--docs|--workflows] Run pure-Blood verification gate or diff-scoped inner loop
       lark hooks install                                Install native git pre-commit and pre-push hooks into .git/hooks
       lark host env <env-file>                          Create or update lark.env atomically
       lark host units <repo> <data> <bin> <units> <env> Render systemd user unit (lark.service)
@@ -563,7 +569,8 @@ pub fn help_text() -> str {
       lark check-diagrams [dir]                         Validate SVG diagram XML and safety rules
       lark check-repo [--shims-only|--hygiene-only|--doc-sync-only] [dir]  Verify repo hygiene, shim bans, and doc sync
       lark eval                                         Run deterministic DSP, protocol, asset, and live latency eval suite
-      lark puck-render [repo-dir]                       Build Rev H STLs/GLB and GPU path-trace hero & exploded studio renders via Bloodshot
+      lark abi-gen [out.h]                              Generate C11 firmware wire ABI header via Blood pkg/abi
+      lark puck-render [repo-dir]                       Build Rev K STLs/GLB and GPU path-trace hero & exploded studio renders via Bloodshot
       lark tui                                          Launch the interactive Blood TUI dashboard
       lark --help | -h                                  Show this help
     """
@@ -927,6 +934,10 @@ pub fn dispatch_cli_command(client: LarkClient, cmd: CliCommand) needs { std.sys
             write_stdout(out)?
         },
         CliCommand.PuckRender { .. } => (),
+        CliCommand.AbiGen { out_path } => {
+            let out = run_abi_gen(out_path)?
+            write_stdout(out)?
+        },
         CliCommand.Tui => (),
     }
 }

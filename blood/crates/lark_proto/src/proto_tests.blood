@@ -858,3 +858,27 @@ test "hot-path fixed-size wire decoders perform zero heap allocations" {
         tc.view_of(), led.view_of(), tap.view_of(), inp.view_of(),
     )
 }
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_frame_pcm_chunks(
+    pcm: [u8],
+    mut rec_buf: std.bytes.Bytes,
+    mut tts_buf: std.bytes.Bytes,
+) -> (u64, u64) fails { ProtoError } {
+    encode_rec_pcm_frame_into(11u16, 3u16, pcm, mut rec_buf)?
+    encode_tts_pcm_frame_into(12u16, pcm, mut tts_buf)?
+    (rec_buf.len(), tts_buf.len())
+}
+
+test "hot-path REC_PCM and TTS_PCM chunk framing performs zero heap allocations" {
+    let pcm: Vec<u8> = Vec.filled(640u64, 0x5au8)
+    let rec_buf = std.bytes.Bytes.with_capacity(1024u64)
+    let tts_buf = std.bytes.Bytes.with_capacity(1024u64)
+    let (rec_len, tts_len) = hot_path_frame_pcm_chunks(pcm.view_of(), mut rec_buf, mut tts_buf)?
+    assert rec_len == PROTO_HDR_LEN + 2u64 + 640u64
+    assert tts_len == PROTO_HDR_LEN + 640u64
+    let expected_rec = encode_envelope(MSG_REC_PCM, 11u16, encode_rec_pcm(RecPcmMsg { session: 3u16, pcm: pcm.clone() }).view_of())?
+    let expected_tts = encode_envelope(MSG_TTS_PCM, 12u16, encode_tts_pcm(TtsPcmMsg { pcm }).view_of())?
+    assert rec_buf.view_of().eq(expected_rec.view_of())
+    assert tts_buf.view_of().eq(expected_tts.view_of())
+}

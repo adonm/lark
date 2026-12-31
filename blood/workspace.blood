@@ -9,5 +9,7 @@ Workspace {
         Grant { via: ["bloodstream", "bs_cast"], caps: [.Clock, .Fs, .Net, .Random], source: .Git { url: "https://github.com/adonm/bloodstream.git", path: "pkg/bs_cast" } }
         Grant { via: ["bloodstream", "bs_dlna"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], source: .Git { url: "https://github.com/adonm/bloodstream.git", path: "pkg/bs_dlna" } }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net], source: .Blood }
+        Grant { via: ["git", "diff"], source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+        Grant { via: ["git", "walk"], caps: [.Env, .Fs], source: .Blood, allow_ffi: true }
     ]
 }

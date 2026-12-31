@@ -1,0 +1,1560 @@
+/// Unit & concurrency tests for the LAN caching and eager-prefetching `media_proxy`.
+namespace lark_http
+
+priv struct MockRecordedReq {
+    method: http.Method,
+    url: str,
+    range_hdr: Option<str>,
+    user_agent: Option<str>,
+}
+
+priv struct MockBodySlot {
+    live: bool,
+    gen: u32,
+    body: Vec<u8>,
+    cursor: u64,
+}
+
+priv struct MockBinaryFile {
+    data: Vec<u8>,
+    content_type: str,
+    ignore_range: bool = false,
+}
+
+priv linear struct MockUpstreamState {
+    cap: http.BodyMintCap,
+    redirects: Map<str, str>,
+    files: Map<str, MockBinaryFile>,
+    texts: Map<str, (str, Vec<u8>)>,
+    fail_once: Map<str, u16>,
+    recorded: Vec<MockRecordedReq>,
+    slots: Vec<MockBodySlot>,
+    gate_url: str,
+    gate_entered: Option<Shared<std.sync.WaitFlag>>,
+    gate_release: Option<Shared<std.sync.WaitFlag>>,
+}
+
+priv fn new_mock_upstream_state() -> MockUpstreamState {
+    MockUpstreamState {
+        cap: http.next_client_issuer(),
+        redirects: Map.new(),
+        files: Map.new(),
+        texts: Map.new(),
+        fail_once: Map.new(),
+        recorded: [],
+        slots: [],
+        gate_url: "",
+        gate_entered: .None,
+        gate_release: .None,
+    }
+}
+
+priv fn release_mock_upstream_state(move st: MockUpstreamState) {
+    let MockUpstreamState { gate_entered, gate_release, .. } = move st
+    if move gate_entered is .Some(f) { Shared.release<std.sync.WaitFlag>(move f) }
+    if move gate_release is .Some(f) { Shared.release<std.sync.WaitFlag>(move f) }
+}
+
+priv fn mock_open_reply(
+    mut st: MockUpstreamState,
+    req: http.ClientRequest,
+) -> Result<(u16, http.ClientHeaders, Vec<u8>), http.ClientError> {
+    st.recorded.push(MockRecordedReq {
+        method: req.method,
+        url: req.url.clone(),
+        range_hdr: req.headers.get("Range"),
+        user_agent: req.headers.get("User-Agent"),
+    })
+
+    if st.fail_once.remove(req.url) is .Some(code) {
+        let hdrs = http.ClientHeaders.new()
+        return .Ok((code, hdrs, std.bytes.of_str("transient error")))
+    }
+
+    if st.redirects.lookup(req.url) is .Some(loc) {
+        let hdrs = http.ClientHeaders.new()
+        let _ = try hdrs.set("Location", loc)
+        return .Ok((302u16, hdrs, []))
+    }
+
+    if st.files.lookup(req.url) is .Some(file) {
+        let total = file.data.len()
+        let hdrs = http.ClientHeaders.new()
+        let _ = try hdrs.set("Content-Type", file.content_type)
+        if !file.ignore_range {
+            let _ = try hdrs.set("Accept-Ranges", "bytes")
+        }
+        if req.method == .Head {
+            let _ = try hdrs.set("Content-Length", "${total}")
+            return .Ok((200u16, hdrs, []))
+        }
+        if !file.ignore_range && req.headers.get("Range") is .Some(rh) {
+            return match http.parse_byte_range(rh, total) {
+                .Satisfied(br) => {
+                    let out = std.bytes.Bytes.with_capacity(br.end - br.start)
+                    out.push_bytes(file.data.view_of()[br.start..br.end])
+                    let slice_len = br.end - br.start
+                    let _ = try hdrs.set("Content-Range", "bytes ${br.start}-${br.end - 1u64}/${total}")
+                    let _ = try hdrs.set("Content-Length", "${slice_len}")
+                    .Ok((206u16, hdrs, std.bytes.Bytes.into_vec(move out)))
+                }
+                .Unsatisfiable => {
+                    let _ = try hdrs.set("Content-Range", "bytes */${total}")
+                    .Ok((416u16, hdrs, []))
+                }
+                .None | .Ignore => {
+                    let _ = try hdrs.set("Content-Length", "${total}")
+                    .Ok((200u16, hdrs, file.data.clone()))
+                }
+            }
+        }
+        let _ = try hdrs.set("Content-Length", "${total}")
+        return .Ok((200u16, hdrs, file.data.clone()))
+    }
+
+    if st.texts.lookup(req.url) is .Some(entry) {
+        let hdrs = http.ClientHeaders.new()
+        let _ = try hdrs.set("Content-Type", entry.0)
+        let _ = try hdrs.set("Content-Length", "${entry.1.len()}")
+        if req.method == .Head {
+            return .Ok((200u16, hdrs, []))
+        }
+        return .Ok((200u16, hdrs, entry.1.clone()))
+    }
+
+    let hdrs = http.ClientHeaders.new()
+    .Ok((404u16, hdrs, std.bytes.of_str("not found")))
+}
+
+priv layer MockMediaClient(
+    store: Shared<Mutex<MockUpstreamState>>,
+): http.Client {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let (entered_opt, release_opt) = Shared.with_mutex(store) { mut st =>
+            if !st.gate_url.is_empty() && st.gate_url == req.url {
+                let ent: Option<Shared<std.sync.WaitFlag>> = match st.gate_entered {
+                    .Some(f) => .Some(f.share()),
+                    .None => .None,
+                }
+                let rel: Option<Shared<std.sync.WaitFlag>> = match st.gate_release {
+                    .Some(f) => .Some(f.share()),
+                    .None => .None,
+                }
+                (move ent, move rel)
+            } else {
+                (Option<Shared<std.sync.WaitFlag>>.None, Option<Shared<std.sync.WaitFlag>>.None)
+            }
+        }
+        if move entered_opt is .Some(ef) {
+            Shared.with<std.sync.WaitFlag, ()>(ef) { wf => wf.notify_all() }
+            Shared.release<std.sync.WaitFlag>(move ef)
+        }
+        if move release_opt is .Some(rf) {
+            let _ = Shared.with<std.sync.WaitFlag, bool>(rf) { wf => wf.wait_timeout(5_000_000_000u64) }
+            Shared.release<std.sync.WaitFlag>(move rf)
+        }
+        let res: Result<http.OpenedResponse, http.ClientError> = Shared.with_mutex(store) { mut st =>
+            let (status, headers, body) = match mock_open_reply(mut st, req) {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            let slot_idx = st.slots.len().to_u32()
+            st.slots.push(MockBodySlot {
+                live: true,
+                gen: 1u32,
+                body,
+                cursor: 0u64,
+            })
+            let h = http.BodyHandle.mint(st.cap, slot_idx, 1u32)
+            .Ok(http.OpenedResponse.new(status, move headers, move h))
+        }
+        match res {
+            .Ok(opened) => move opened,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let cap = Shared.with_mutex(store) { mut st => st.cap }
+        let .Some((slot, gen)) = http.BodyHandle.parts(cap, handle) else {
+            fail http.ClientError.Request {
+                method: .Get,
+                url: "",
+                kind: http.RequestError.Transport { detail: "invalid body handle" },
+            }
+        }
+        Shared.with_mutex(store) { mut st =>
+            let idx = slot.to_u64()
+            if idx >= st.slots.len() || !st.slots[idx].live || st.slots[idx].gen != gen {
+                return http.ClientBodyChunk { data: [], done: true }
+            }
+            let cur = st.slots[idx].cursor
+            let total = st.slots[idx].body.len()
+            if cur >= total {
+                return http.ClientBodyChunk { data: [], done: true }
+            }
+            let take = if max_bytes == 0u64 { total - cur } else { std.num.min(max_bytes, total - cur) }
+            let end = cur + take
+            let out = std.bytes.Bytes.with_capacity(take)
+            out.push_bytes(st.slots[idx].body.view_of()[cur..end])
+            st.slots[idx].cursor = end
+            http.ClientBodyChunk {
+                data: std.bytes.Bytes.into_vec(move out),
+                done: end >= total,
+            }
+        }
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let cap = Shared.with_mutex(store) { mut st => st.cap }
+        if http.BodyHandle.unpack(cap, move handle) is .Some((slot, _gen)) {
+            Shared.with_mutex(store) { mut st =>
+                let idx = slot.to_u64()
+                if idx < st.slots.len() {
+                    st.slots[idx].live = false
+                }
+            }
+        }
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            let m = req.method
+            let u = req.url.clone()
+            let r: Result<http.ClientResponse, http.ClientError> = Shared.with_mutex(store) { mut st =>
+                match mock_open_reply(mut st, req) {
+                    .Ok((status, headers, body)) => .Ok(http.ClientResponse {
+                        status,
+                        headers,
+                        body,
+                        method: m,
+                        url: u.clone(),
+                    }),
+                    .Err(e) => .Err(e),
+                }
+            }
+            out.push(r)
+        }
+        out
+    }
+}
+
+priv fn make_pattern_bytes(size: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(size)
+    for i in 0u64..size {
+        b.push_byte(((i * 31u64 + 7u64) % 251u64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn resp_body_bytes(resp: http.Response) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(resp.body.as_bytes())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn resp_body_str(resp: http.Response) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(resp.body.as_bytes())?
+}
+
+priv fn count_requests(store: Shared<Mutex<MockUpstreamState>>, method: Option<http.Method>, url_contains: str) -> u64 {
+    Shared.with_mutex(store) { mut st =>
+        let n: u64 = 0u64
+        for r in st.recorded {
+            let m_ok = match method {
+                .Some(want) => r.method == want,
+                .None => true,
+            }
+            if m_ok && (url_contains.is_empty() || r.url.contains(url_contains)) {
+                n += 1u64
+            }
+        }
+        n
+    }
+}
+
+priv fn make_raw_http_req(raw: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(raw)
+    let scan: u64 = 0u64
+    let wire = match http.next_request(rx.view_of(), mut scan, rx.len()) {
+        .Whole { req } => req,
+        _ => return .None,
+    }
+    .Some(http.Request.from_wire(wire, move rx))
+}
+
+priv fn proxy_entry_no_pf(
+    cache: MediaProxyCache,
+    secret: str,
+    route: MediaProxyRoute,
+    entry: bs_proxy.ProxyEntry,
+    method: http.Method,
+    range_hdr: Option<str>,
+    now_ns: u64,
+) -> http.Response needs { lark_media.MediaFetcher } {
+    let no_pf: Option<PrefetchQueue> = .None
+    defer release_prefetch_opt(move no_pf)
+    handle_media_proxy_entry(cache, no_pf, secret, route, entry, method, range_hdr, now_ns)
+}
+
+priv fn proxy_cached_no_pf(
+    router: lark_core.Router,
+    cache: MediaProxyCache,
+    req: http.Request,
+    now_ns: u64,
+) -> http.Response needs { lark_media.MediaFetcher } {
+    let no_pf: Option<PrefetchQueue> = .None
+    defer release_prefetch_opt(move no_pf)
+    handle_media_proxy_cached(router, cache, no_pf, req, now_ns)
+}
+
+priv fn test_cached_bytes(c: MediaProxyCache) -> u64 {
+    Shared.with_mutex(c.state) { mut st =>
+        match st.blobs {
+            .Some(b) => b.weight(),
+            .None => 0u64,
+        }
+    }
+}
+
+priv fn test_entry_count(c: MediaProxyCache) -> u64 {
+    Shared.with_mutex(c.state) { mut st =>
+        match st.blobs {
+            .Some(b) => b.len(),
+            .None => 0u64,
+        }
+    }
+}
+
+priv fn test_has_blob(c: MediaProxyCache, key: str, now_ns: u64) -> bool {
+    Shared.with_mutex(c.state) { mut st => blobs_contains_at(st.blobs, key, now_ns) }
+}
+
+priv fn test_purge_token(c: MediaProxyCache, token: str) {
+    Shared.with_mutex(c.state) { mut st => purge_token_locked(mut st, token) }
+}
+
+priv fn run_test_prefetch_worker(
+    move cache: MediaProxyCache,
+    move queue: PrefetchQueue,
+) needs { lark_media.MediaFetcher, std.sys.Clock } {
+    defer MediaProxyCache.release(move cache)
+    defer PrefetchQueue.release(move queue)
+    loop {
+        let .Some(job) = queue.recv() else { break }
+        run_prefetch_job(cache, job, std.sys.Clock.now())
+    }
+}
+
+// ---- Tests ----
+
+test "media_proxy: route parsing handles media, subtitle, and HLS sub-paths" {
+    let secret = "0123456789abcdef0123456789abcdef"
+    let r_media = parse_secret_proxy_path("/s/${secret}/bloodstream/media/m1/movie.mkv")
+    assert r_media == .Some((secret.clone(), MediaProxyRoute.Media { token: "m1", filename: "movie.mkv" }))
+
+    let r_sub = parse_secret_proxy_path("/s/${secret}/bloodstream/sub/s2/en.vtt")
+    assert r_sub == .Some((secret.clone(), MediaProxyRoute.Subtitle { token: "s2", filename: "en.vtt" }))
+
+    let r_hls = parse_secret_proxy_path("/s/${secret}/bloodstream/hls/m9/h12/seg001.m4s")
+    assert r_hls == .Some((secret.clone(), MediaProxyRoute.HlsSub { token: "m9", sub_id: "h12", filename: "seg001.m4s" }))
+
+    assert parse_secret_proxy_path("/bloodstream/media/m1/movie.mkv") == .None
+    assert parse_secret_proxy_path("/s//bloodstream/media/m1/movie.mkv") == .None
+    assert parse_secret_proxy_path("/s/${secret}/bloodstream/hls/m9/") == .None
+}
+
+test "media_proxy: range parsing supports open-ended, bounded, suffix, window clamping, and 416" {
+    let win = 4_096u64
+    // Open-ended range clamped to reply window
+    assert parse_proxy_range(.Some("bytes=0-"), .Some(100_000u64), win)
+        == ParsedProxyRange.Window { start: 0u64, end: 4_095u64, is_partial: true }
+    assert parse_proxy_range(.Some("bytes=0-"), .None, win)
+        == ParsedProxyRange.Window { start: 0u64, end: 4_095u64, is_partial: true }
+
+    // Bounded range smaller than window
+    assert parse_proxy_range(.Some("bytes=100-199"), .Some(10_000u64), win)
+        == ParsedProxyRange.Window { start: 100u64, end: 199u64, is_partial: true }
+
+    // Suffix range with known vs unknown total size
+    assert parse_proxy_range(.Some("bytes=-50"), .Some(1_000u64), win)
+        == ParsedProxyRange.Window { start: 950u64, end: 999u64, is_partial: true }
+    assert parse_proxy_range(.Some("bytes=-50"), .None, win)
+        == ParsedProxyRange.NeedTotalForSuffix { suffix_len: 50u64 }
+
+    // Out-of-bounds & zero-suffix -> Unsatisfiable (416)
+    assert parse_proxy_range(.Some("bytes=1000-1200"), .Some(1_000u64), win)
+        == ParsedProxyRange.Unsatisfiable
+    assert parse_proxy_range(.Some("bytes=-0"), .Some(1_000u64), win)
+        == ParsedProxyRange.Unsatisfiable
+    assert parse_proxy_range(.Some("bytes=-0"), .None, win)
+        == ParsedProxyRange.Unsatisfiable
+
+    // Production default constants sanity check
+    assert MEDIA_PROXY_CACHE_MAX_BYTES == 96u64 * 1024u64 * 1024u64
+    assert MEDIA_PROXY_BLOCK_BYTES == 2u64 * 1024u64 * 1024u64
+    assert MEDIA_PROXY_REPLY_WINDOW_BYTES == 4u64 * 1024u64 * 1024u64
+}
+
+test "media_proxy: multi-block window assembly, suffix range, 416, and 200-OK local slicing" {
+    let store = Shared.new_mutex(new_mock_upstream_state())
+    defer Shared.release_mutex_with(move store) { move st => release_mock_upstream_state(move st) }
+
+    let full_media = make_pattern_bytes(20_000u64)
+    let small_media = make_pattern_bytes(6_000u64)
+    Shared.with_mutex(store) { mut st =>
+        st.files.insert("https://cdn.example.test/film.mp4", MockBinaryFile {
+            data: full_media.clone(),
+            content_type: "video/mp4",
+            ignore_range: false,
+        })
+        st.files.insert("https://cdn.example.test/small.mp4", MockBinaryFile {
+            data: small_media.clone(),
+            content_type: "video/mp4",
+            ignore_range: true,
+        })
+    }
+
+    let cfg = MediaProxyCacheConfig {
+        max_bytes: 64_000u64,
+        block_bytes: 4_096u64,
+        reply_window_bytes: 10_240u64,
+        prefetch_ahead: 0u64,
+        hls_prefetch_ahead: 0u64,
+    }
+    let cache = MediaProxyCache.new(cfg)
+    defer MediaProxyCache.release(move cache)
+
+    let entry = bs_proxy.ProxyEntry {
+        token: "m1",
+        upstream_url: "https://cdn.example.test/film.mp4",
+        filename: "film.mp4",
+        content_type: "video/mp4",
+    }
+    let small_entry = bs_proxy.ProxyEntry {
+        token: "m2",
+        upstream_url: "https://cdn.example.test/small.mp4",
+        filename: "small.mp4",
+        content_type: "video/mp4",
+    }
+    let route_m1 = MediaProxyRoute.Media { token: "m1", filename: "film.mp4" }
+    let route_m2 = MediaProxyRoute.Media { token: "m2", filename: "small.mp4" }
+
+    provide { MockMediaClient(store), lark_media.MediaFetcher.FromClient } {
+        // 1. Multi-block request crossing 3 aligned 4 KiB blocks (bytes 2000..=11999 = 10000 bytes).
+        let r1 = proxy_entry_no_pf(cache, "sec", route_m1, entry, .Get, .Some("bytes=2000-11999"), 100u64)
+        assert r1.status == 206u16
+        assert r1.header("Content-Range") == .Some("bytes 2000-11999/20000")
+        assert r1.header("Accept-Ranges") == .Some("bytes")
+        assert r1.header("transferMode.dlna.org") == .Some("Streaming")
+        assert r1.header("Access-Control-Allow-Origin") == .Some("*")
+        let b1 = resp_body_bytes(r1)
+        assert b1.len() == 10_000u64
+        for i in 0u64..10_000u64 {
+            assert b1[i] == full_media[2_000u64 + i]
+        }
+        let hits_after_r1 = count_requests(store, .Some(.Get), "film.mp4")
+        assert hits_after_r1 == 3u64
+
+        // 2. Overlapping range served 100% from cache (0 extra upstream requests!).
+        let r2 = proxy_entry_no_pf(cache, "sec", route_m1, entry, .Get, .Some("bytes=4000-8000"), 200u64)
+        assert r2.status == 206u16
+        assert r2.header("Content-Range") == .Some("bytes 4000-8000/20000")
+        assert count_requests(store, .Some(.Get), "film.mp4") == hits_after_r1
+
+        // 3. Suffix range `bytes=-50` against known total size.
+        let r3 = proxy_entry_no_pf(cache, "sec", route_m1, entry, .Get, .Some("bytes=-50"), 300u64)
+        assert r3.status == 206u16
+        assert r3.header("Content-Range") == .Some("bytes 19950-19999/20000")
+        let b3 = resp_body_bytes(r3)
+        assert b3.len() == 50u64
+        for i in 0u64..50u64 {
+            assert b3[i] == full_media[19_950u64 + i]
+        }
+
+        // 4. Out-of-bounds range -> 416 Range Not Satisfiable.
+        let r4 = proxy_entry_no_pf(cache, "sec", route_m1, entry, .Get, .Some("bytes=25000-26000"), 400u64)
+        assert r4.status == 416u16
+        assert r4.header("Content-Range") == .Some("bytes */20000")
+
+        // 5. Upstream ignores Range and returns 200 OK -> proxy caches blocks and slices locally!
+        let r5 = proxy_entry_no_pf(cache, "sec", route_m2, small_entry, .Get, .Some("bytes=100-199"), 500u64)
+        assert r5.status == 206u16
+        assert r5.header("Content-Range") == .Some("bytes 100-199/6000")
+        let b5 = resp_body_bytes(r5)
+        assert b5.len() == 100u64
+        for i in 0u64..100u64 {
+            assert b5[i] == small_media[100u64 + i]
+        }
+        // Second slice on the second block of small.mp4 is already cached (0 extra fetches!).
+        let r6 = proxy_entry_no_pf(cache, "sec", route_m2, small_entry, .Get, .Some("bytes=4500-4599"), 600u64)
+        assert r6.status == 206u16
+        assert r6.header("Content-Range") == .Some("bytes 4500-4599/6000")
+        assert count_requests(store, .Some(.Get), "small.mp4") == 1u64
+    }
+}
+
+test "media_proxy: byte-budget LRU eviction strictly enforces cap and token purge clears RAM" {
+    let store = Shared.new_mutex(new_mock_upstream_state())
+    defer Shared.release_mutex_with(move store) { move st => release_mock_upstream_state(move st) }
+
+    Shared.with_mutex(store) { mut st =>
+        st.files.insert("https://cdn.example.test/big.mkv", MockBinaryFile {
+            data: make_pattern_bytes(32_768u64),
+            content_type: "video/x-matroska",
+        })
+    }
+
+    // Strict 12 KiB budget with 4 KiB blocks -> at most 3 blocks live at any time!
+    let cfg = MediaProxyCacheConfig {
+        max_bytes: 12_288u64,
+        block_bytes: 4_096u64,
+        reply_window_bytes: 4_096u64,
+        prefetch_ahead: 0u64,
+        hls_prefetch_ahead: 0u64,
+    }
+    let cache = MediaProxyCache.new(cfg)
+    defer MediaProxyCache.release(move cache)
+
+    let entry = bs_proxy.ProxyEntry {
+        token: "m_lru",
+        upstream_url: "https://cdn.example.test/big.mkv",
+        filename: "big.mkv",
+        content_type: "video/x-matroska",
+    }
+    let route = MediaProxyRoute.Media { token: "m_lru", filename: "big.mkv" }
+
+    provide { MockMediaClient(store), lark_media.MediaFetcher.FromClient } {
+        // Fill 3 blocks (0, 1, 2) -> 12 KiB exactly.
+        let _ = proxy_entry_no_pf(cache, "sec", route, entry, .Get, .Some("bytes=0-4095"), 10u64)
+        let _ = proxy_entry_no_pf(cache, "sec", route, entry, .Get, .Some("bytes=4096-8191"), 20u64)
+        let _ = proxy_entry_no_pf(cache, "sec", route, entry, .Get, .Some("bytes=8192-12287"), 30u64)
+        assert test_cached_bytes(cache) == 12_288u64
+        assert test_entry_count(cache) == 3u64
+
+        // Touch block 0 so block 1 becomes the LRU victim.
+        let _ = proxy_entry_no_pf(cache, "sec", route, entry, .Get, .Some("bytes=0-100"), 40u64)
+        assert count_requests(store, .Some(.Get), "big.mkv") == 3u64
+
+        // Load blocks 3 and 4 -> budget must NEVER exceed 12 KiB; block 1 evicted, block 0 still hot until block 4.
+        let _ = proxy_entry_no_pf(cache, "sec", route, entry, .Get, .Some("bytes=12288-16383"), 50u64)
+        assert test_cached_bytes(cache) <= 12_288u64
+        assert test_has_blob(cache, "blk:m_lru:0", 50u64)
+        assert !test_has_blob(cache, "blk:m_lru:1", 50u64)
+        assert test_has_blob(cache, "blk:m_lru:3", 50u64)
+
+        let _ = proxy_entry_no_pf(cache, "sec", route, entry, .Get, .Some("bytes=16384-20479"), 60u64)
+        assert test_cached_bytes(cache) <= 12_288u64
+        assert test_entry_count(cache) == 3u64
+
+        // Token purge immediately frees every block and metadata entry.
+        test_purge_token(cache, "m_lru")
+        assert test_cached_bytes(cache) == 0u64
+        assert test_entry_count(cache) == 0u64
+        assert cache.lookup_meta("m_lru") == .None
+    }
+}
+
+test "media_proxy: redirect resolution and HEAD metadata caching avoid repeat upstream hits" {
+    let store = Shared.new_mutex(new_mock_upstream_state())
+    defer Shared.release_mutex_with(move store) { move st => release_mock_upstream_state(move st) }
+
+    let redirect_url = "https://redir.example.test/start/video.mp4"
+    let final_url = "https://edge-cdn.example.test/cdn/final-video.mp4"
+    Shared.with_mutex(store) { mut st =>
+        st.redirects.insert(redirect_url.clone(), final_url.clone())
+        st.files.insert(final_url.clone(), MockBinaryFile {
+            data: make_pattern_bytes(16_384u64),
+            content_type: "video/mp4",
+        })
+    }
+
+    let cfg = MediaProxyCacheConfig {
+        max_bytes: 64_000u64,
+        block_bytes: 4_096u64,
+        reply_window_bytes: 4_096u64,
+        prefetch_ahead: 0u64,
+        hls_prefetch_ahead: 0u64,
+    }
+    let cache = MediaProxyCache.new(cfg)
+    defer MediaProxyCache.release(move cache)
+
+    let entry = bs_proxy.ProxyEntry {
+        token: "m_redir",
+        upstream_url: redirect_url.clone(),
+        filename: "video.mp4",
+        content_type: "video/mp4",
+    }
+    let route = MediaProxyRoute.Media { token: "m_redir", filename: "video.mp4" }
+
+    provide { MockMediaClient(store), lark_media.MediaFetcher.FromClient } {
+        // First HEAD follows redirect and caches final_url + total_size.
+        let h1 = proxy_entry_no_pf(cache, "sec", route, entry, .Head, .None, 100u64)
+        assert h1.status == 200u16
+        assert h1.body.len() == 16_384u64
+        assert h1.header("Accept-Ranges") == .Some("bytes")
+        assert h1.header("transferMode.dlna.org") == .Some("Streaming")
+        assert h1.header("Access-Control-Allow-Origin") == .Some("*")
+
+        // Verify wire serialization emits exact Content-Length: 16384 with zero body bytes on HEAD.
+        let wire = std.bytes.Bytes.new()
+        http.write_response(mut wire, move h1, b"Wed, 30 Dec 2026 00:00:00 GMT", false, http.BodyMode.HeadOnly)
+        let wire_str = wire.to_str()?
+        assert wire_str.contains("Content-Length: 16384\r\n")
+
+        // Second HEAD returns instantly from MediaMeta cache (0 additional upstream requests!).
+        let h2 = proxy_entry_no_pf(cache, "sec", route, entry, .Head, .None, 200u64)
+        assert h2.status == 200u16
+        assert h2.body.len() == 16_384u64
+        assert count_requests(store, .Some(.Head), "redir.example.test") == 1u64
+        assert count_requests(store, .Some(.Head), "edge-cdn.example.test") == 1u64
+
+        // Verify cached MediaMeta records final CDN URL.
+        assert cache.lookup_meta("m_redir") is .Some(meta)
+            && meta.final_url == final_url
+            && meta.total_size == .Some(16_384u64)
+
+        // Subsequent GET hits final CDN URL directly — zero additional hits to redirector!
+        let g1 = proxy_entry_no_pf(cache, "sec", route, entry, .Get, .Some("bytes=0-4095"), 300u64)
+        assert g1.status == 206u16
+        assert count_requests(store, .None, "redir.example.test") == 1u64
+        assert count_requests(store, .Some(.Get), "edge-cdn.example.test") == 1u64
+    }
+}
+
+test "media_proxy: subtitle HEAD + GET shares single upstream fetch and converts SRT to VTT" {
+    let store = Shared.new_mutex(new_mock_upstream_state())
+    defer Shared.release_mutex_with(move store) { move st => release_mock_upstream_state(move st) }
+
+    let srt = "1\r\n00:00:01,500 --> 00:00:04,250\r\nHello TV\r\n\r\n"
+    Shared.with_mutex(store) { mut st =>
+        st.texts.insert(
+            "https://subs.example.test/movie.en.srt",
+            ("application/x-subrip; charset=utf-8", std.bytes.of_str(srt)),
+        )
+    }
+
+    let cache = MediaProxyCache.new()
+    defer MediaProxyCache.release(move cache)
+
+    let entry = bs_proxy.ProxyEntry {
+        token: "s1",
+        upstream_url: "https://subs.example.test/movie.en.srt",
+        filename: "movie.en.vtt",
+        content_type: "text/vtt; charset=utf-8",
+        is_subtitle: true,
+        convert_srt_to_vtt: true,
+    }
+    let route = MediaProxyRoute.Subtitle { token: "s1", filename: "movie.en.vtt" }
+
+    provide { MockMediaClient(store), lark_media.MediaFetcher.FromClient } {
+        let head_r = proxy_entry_no_pf(cache, "sec", route, entry, .Head, .None, 100u64)
+        assert head_r.status == 200u16
+        assert head_r.body.len() > 0u64
+        assert head_r.header("transferMode.dlna.org") == .Some("Background")
+        assert count_requests(store, .None, "movie.en.srt") == 1u64
+
+        let get_r = proxy_entry_no_pf(cache, "sec", route, entry, .Get, .None, 200u64)
+        assert get_r.status == 200u16
+        assert get_r.body.len() == head_r.body.len()
+        let vtt_text = resp_body_str(get_r)?
+        assert vtt_text.starts_with("WEBVTT")
+        assert vtt_text.contains("00:00:01.500 --> 00:00:04.250")
+        assert vtt_text.contains("Hello TV")
+        // Still exactly 1 upstream fetch for both HEAD + GET!
+        assert count_requests(store, .None, "movie.en.srt") == 1u64
+    }
+}
+
+test "media_proxy: HLS master H.264 filtering, URI rewriting, and eager segment prefetching" {
+    let store = Shared.new_mutex(new_mock_upstream_state())
+    defer Shared.release_mutex_with(move store) { move st => release_mock_upstream_state(move st) }
+
+    let master_m3u8 = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",URI=\"audio/en.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=3000000,CODECS=\"avc1.640028,mp4a.40.2\",AUDIO=\"aud\"\nvideo/1080p.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,CODECS=\"vp09.00.51.08\",AUDIO=\"aud\"\nvideo/4k_vp9.m3u8\n"
+    let variant_m3u8 = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://keys.example.test/k.key\"\n#EXTINF:6.0,\nseg0.m4s\n#EXTINF:6.0,\nseg1.m4s\n#EXTINF:6.0,\nseg2.m4s\n#EXTINF:6.0,\nhttps://seg-cdn.example.test/abs/seg3.m4s\n#EXTINF:6.0,\nseg4.m4s\n#EXT-X-ENDLIST\n"
+
+    Shared.with_mutex(store) { mut st =>
+        st.texts.insert("https://hls.example.test/v1/master.m3u8", ("application/x-mpegURL", std.bytes.of_str(master_m3u8)))
+        st.texts.insert("https://hls.example.test/v1/video/1080p.m3u8", ("application/x-mpegURL", std.bytes.of_str(variant_m3u8)))
+        st.texts.insert("https://hls.example.test/v1/video/init.mp4", ("video/mp4", std.bytes.of_str("INIT_MP4")))
+        st.texts.insert("https://keys.example.test/k.key", ("application/octet-stream", std.bytes.of_str("KEY16BYTES123456")))
+        st.texts.insert("https://hls.example.test/v1/video/seg0.m4s", ("video/mp4", std.bytes.of_str("SEG_ZERO")))
+        st.texts.insert("https://hls.example.test/v1/video/seg1.m4s", ("video/mp4", std.bytes.of_str("SEG_ONE")))
+        st.texts.insert("https://hls.example.test/v1/video/seg2.m4s", ("video/mp4", std.bytes.of_str("SEG_TWO")))
+        st.texts.insert("https://seg-cdn.example.test/abs/seg3.m4s", ("video/mp4", std.bytes.of_str("SEG_THREE")))
+        st.texts.insert("https://hls.example.test/v1/video/seg4.m4s", ("video/mp4", std.bytes.of_str("SEG_FOUR")))
+    }
+
+    let secret = "deadbeefcafe00112233445566778899"
+    let cache = MediaProxyCache.new()
+    defer MediaProxyCache.release(move cache)
+    let pq = PrefetchQueue.new(32u64)
+    defer PrefetchQueue.release(move pq)
+
+    let entry = bs_proxy.ProxyEntry {
+        token: "h_tok",
+        upstream_url: "https://hls.example.test/v1/master.m3u8",
+        filename: "stream.m3u8",
+        content_type: "application/x-mpegURL",
+        filter_hls_h264: true,
+    }
+
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, MockMediaClient(store), lark_media.MediaFetcher.FromClient } {
+        // 1. Fetch master playlist: VP9 stripped, audio URI="..." and 1080p variant rewritten.
+        let pq_opt: Option<PrefetchQueue> = .Some(pq.share())
+        defer release_prefetch_opt(move pq_opt)
+        let m_resp = handle_media_proxy_entry(
+            cache,
+            pq_opt,
+            secret,
+            MediaProxyRoute.Media { token: "h_tok", filename: "stream.m3u8" },
+            entry,
+            .Get,
+            .None,
+            1_000u64,
+        )
+        assert m_resp.status == 200u16
+        let m_text = resp_body_str(m_resp)?
+        assert !m_text.contains("vp09")
+        assert !m_text.contains("4k_vp9")
+        assert m_text.contains("URI=\"/s/${secret}/bloodstream/hls/h_tok/h1/en.m3u8\"")
+        assert m_text.contains("/s/${secret}/bloodstream/hls/h_tok/h2/1080p.m3u8")
+        assert cache.lookup_hls_sub("h_tok", "h1") is .Some(a_sub)
+            && a_sub.upstream_url == "https://hls.example.test/v1/audio/en.m3u8"
+            && a_sub.is_playlist
+        assert cache.lookup_hls_sub("h_tok", "h2") is .Some(v_sub)
+            && v_sub.upstream_url == "https://hls.example.test/v1/video/1080p.m3u8"
+            && v_sub.is_playlist
+
+        // Verify AppleCoreMedia UA was sent to HLS upstream.
+        let saw_apple_ua = Shared.with_mutex(store) { mut st =>
+            let ok = false
+            for r in st.recorded {
+                if r.url.contains("master.m3u8") && r.user_agent == .Some("AppleCoreMedia/1.0.0.21O771") {
+                    ok = true
+                }
+            }
+            ok
+        }
+        assert saw_apple_ua
+
+        // 2. Fetch rewritten variant media playlist -> rewrites MAP, KEY, relative & absolute segments,
+        //    and enqueues eager prefetch for init.mp4 + first 3 segments (seg0, seg1, seg2).
+        let v_resp = handle_media_proxy_entry(
+            cache,
+            pq_opt,
+            secret,
+            MediaProxyRoute.HlsSub { token: "h_tok", sub_id: "h2", filename: "1080p.m3u8" },
+            entry,
+            .Get,
+            .None,
+            2_000u64,
+        )
+        assert v_resp.status == 200u16
+        let v_text = resp_body_str(v_resp)?
+        assert v_text.contains("#EXT-X-MAP:URI=\"/s/${secret}/bloodstream/hls/h_tok/h3/init.mp4\"")
+        assert v_text.contains("#EXT-X-KEY:METHOD=AES-128,URI=\"/s/${secret}/bloodstream/hls/h_tok/h4/k.key\"")
+        assert v_text.contains("/s/${secret}/bloodstream/hls/h_tok/h5/seg0.m4s")
+        assert v_text.contains("/s/${secret}/bloodstream/hls/h_tok/h6/seg1.m4s")
+        assert v_text.contains("/s/${secret}/bloodstream/hls/h_tok/h7/seg2.m4s")
+        assert v_text.contains("/s/${secret}/bloodstream/hls/h_tok/h8/seg3.m4s")
+        assert cache.lookup_hls_sub("h_tok", "h8") is .Some(s3)
+            && s3.upstream_url == "https://seg-cdn.example.test/abs/seg3.m4s"
+            && s3.seq_index == .Some(3u64)
+
+        // Run background prefetch worker over queued jobs (init.mp4 + seg0 + seg1 + seg2).
+        pq.close()
+        run_test_prefetch_worker(cache.share(), pq.share())
+
+        assert test_has_blob(cache, "hlss:h_tok:h3", 3_000u64)
+        assert test_has_blob(cache, "hlss:h_tok:h5", 3_000u64)
+        assert test_has_blob(cache, "hlss:h_tok:h6", 3_000u64)
+        assert test_has_blob(cache, "hlss:h_tok:h7", 3_000u64)
+        assert !test_has_blob(cache, "hlss:h_tok:h8", 3_000u64)
+
+        // 3. Serving seg0 (h5) is an instant cache hit (0 extra upstream requests!) and enqueues seg3 (h8)!
+        let seg0_hits_before = count_requests(store, .Some(.Get), "seg0.m4s")
+        assert seg0_hits_before == 1u64
+        let pq2 = PrefetchQueue.new(32u64)
+        defer PrefetchQueue.release(move pq2)
+        let pq2_opt: Option<PrefetchQueue> = .Some(pq2.share())
+        defer release_prefetch_opt(move pq2_opt)
+
+        let s0_resp = handle_media_proxy_entry(
+            cache,
+            pq2_opt,
+            secret,
+            MediaProxyRoute.HlsSub { token: "h_tok", sub_id: "h5", filename: "seg0.m4s" },
+            entry,
+            .Get,
+            .None,
+            4_000u64,
+        )
+        assert s0_resp.status == 200u16
+        assert resp_body_str(s0_resp)? == "SEG_ZERO"
+        assert count_requests(store, .Some(.Get), "seg0.m4s") == 1u64
+
+        // Drain next-segment prefetch worker: seg3 (h8 = seq 0 + 3) is now prefetched!
+        pq2.close()
+        run_test_prefetch_worker(cache.share(), pq2.share())
+        assert test_has_blob(cache, "hlss:h_tok:h8", 5_000u64)
+        assert count_requests(store, .Some(.Get), "seg3.m4s") == 1u64
+    }
+}
+
+test "media_proxy: sequential read-ahead prefetching, seek-gen skipping, and WaitFlag coalescing" {
+    let store = Shared.new_mutex(new_mock_upstream_state())
+    defer Shared.release_mutex_with(move store) { move st => release_mock_upstream_state(move st) }
+
+    // 128 KiB file = 32 blocks of 4 KiB each.
+    let movie = make_pattern_bytes(131_072u64)
+    let movie_url = "https://cdn.example.test/stream-prefetch.mkv"
+    Shared.with_mutex(store) { mut st =>
+        st.files.insert(movie_url.clone(), MockBinaryFile {
+            data: movie.clone(),
+            content_type: "video/x-matroska",
+        })
+    }
+
+    let cfg = MediaProxyCacheConfig {
+        max_bytes: 256_000u64,
+        block_bytes: 4_096u64,
+        reply_window_bytes: 4_096u64,
+        prefetch_ahead: 4u64,
+        hls_prefetch_ahead: 3u64,
+    }
+    let cache = MediaProxyCache.new(cfg)
+    defer MediaProxyCache.release(move cache)
+
+    let entry = bs_proxy.ProxyEntry {
+        token: "m_seq",
+        upstream_url: movie_url.clone(),
+        filename: "stream-prefetch.mkv",
+        content_type: "video/x-matroska",
+    }
+    let route = MediaProxyRoute.Media { token: "m_seq", filename: "stream-prefetch.mkv" }
+
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, MockMediaClient(store), lark_media.MediaFetcher.FromClient } {
+        // 1. Fetch chunk 0 with live background prefetch worker -> eagerly fetches chunks 1..=4.
+        let cache_box: Shared<Mutex<MediaProxyCache>> = Shared.new_mutex(cache.share())
+        defer Shared.release_mutex_with(move cache_box) { move c => MediaProxyCache.release(move c) }
+        let pq = PrefetchQueue.new(64u64)
+        defer PrefetchQueue.release(move pq)
+        let pq_box: Shared<Mutex<PrefetchQueue>> = Shared.new_mutex(pq.share())
+        defer Shared.release_mutex_with(move pq_box) { move q => PrefetchQueue.release(move q) }
+        let pq_opt: Option<PrefetchQueue> = .Some(pq.share())
+        defer release_prefetch_opt(move pq_opt)
+
+        scope {
+            let t_pf = fork {
+                let c_w = Shared.with_mutex(cache_box) { mut cb => cb.share() }
+                let q_w = Shared.with_mutex(pq_box) { mut qb => qb.share() }
+                run_test_prefetch_worker(move c_w, move q_w)
+            }
+
+            let r0 = handle_media_proxy_entry(cache, pq_opt, "sec", route, entry, .Get, .Some("bytes=0-4095"), 100u64)
+            assert r0.status == 206u16
+            assert resp_body_bytes(r0).len() == 4_096u64
+
+            // Close queue so worker drains every enqueued read-ahead block (1, 2, 3, 4) and exits cleanly.
+            pq.close()
+            std.tasks.Task.join_ok(move t_pf)
+        }
+
+        assert test_has_blob(cache, "blk:m_seq:1", 200u64)
+        assert test_has_blob(cache, "blk:m_seq:2", 200u64)
+        assert test_has_blob(cache, "blk:m_seq:3", 200u64)
+        assert test_has_blob(cache, "blk:m_seq:4", 200u64)
+        let hits_before_b1 = count_requests(store, .Some(.Get), "stream-prefetch.mkv")
+        assert hits_before_b1 == 5u64
+
+        // Subsequent GET for block 1 is a 100% cache hit -> 0 additional upstream requests!
+        let r1 = proxy_entry_no_pf(cache, "sec", route, entry, .Get, .Some("bytes=4096-8191"), 300u64)
+        assert r1.status == 206u16
+        let b1 = resp_body_bytes(r1)
+        assert b1.len() == 4_096u64
+        for i in 0u64..4_096u64 {
+            assert b1[i] == movie[4_096u64 + i]
+        }
+        assert count_requests(store, .Some(.Get), "stream-prefetch.mkv") == hits_before_b1
+
+        // 2. Seek jump far ahead (block 20): bumps seek_gen -> stale gen-0 job for block 10 is skipped!
+        let pq_seek = PrefetchQueue.new(64u64)
+        defer PrefetchQueue.release(move pq_seek)
+        let _ = pq_seek.try_enqueue(PrefetchJob.MediaBlock {
+            entry: entry.clone(),
+            block_idx: 10u64,
+            seek_gen: 0u64,
+        })
+        let pq_seek_opt: Option<PrefetchQueue> = .Some(pq_seek.share())
+        defer release_prefetch_opt(move pq_seek_opt)
+        let r20 = handle_media_proxy_entry(cache, pq_seek_opt, "sec", route, entry, .Get, .Some("bytes=81920-86015"), 400u64)
+        assert r20.status == 206u16
+        pq_seek.close()
+        run_test_prefetch_worker(cache.share(), pq_seek.share())
+        assert !test_has_blob(cache, "blk:m_seq:10", 500u64)
+        assert test_has_blob(cache, "blk:m_seq:21", 500u64)
+        assert test_has_blob(cache, "blk:m_seq:24", 500u64)
+
+        // 3. Concurrent WaitFlag in-flight coalescing on an uncached block (block 15).
+        let coal_url = "https://cdn.example.test/coalesce.mp4"
+        let gate_entered = Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        defer Shared.release<std.sync.WaitFlag>(move gate_entered)
+        let gate_release = Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        defer Shared.release<std.sync.WaitFlag>(move gate_release)
+
+        Shared.with_mutex(store) { mut st =>
+            st.files.insert(coal_url.clone(), MockBinaryFile {
+                data: make_pattern_bytes(8_192u64),
+                content_type: "video/mp4",
+            })
+            st.gate_url = coal_url.clone()
+            let prev_e = std.mem.replace(mut st.gate_entered, .Some(gate_entered.share()))
+            if move prev_e is .Some(f) { Shared.release<std.sync.WaitFlag>(move f) }
+            let prev_r = std.mem.replace(mut st.gate_release, .Some(gate_release.share()))
+            if move prev_r is .Some(f) { Shared.release<std.sync.WaitFlag>(move f) }
+        }
+        let coal_entry = bs_proxy.ProxyEntry {
+            token: "m_coal",
+            upstream_url: coal_url.clone(),
+            filename: "coalesce.mp4",
+            content_type: "video/mp4",
+        }
+        let coal_route = MediaProxyRoute.Media { token: "m_coal", filename: "coalesce.mp4" }
+
+        scope {
+            let t_leader = fork {
+                let c1 = Shared.with_mutex(cache_box) { mut cb => cb.share() }
+                defer MediaProxyCache.release(move c1)
+                let resp = proxy_entry_no_pf(c1, "sec", coal_route.clone(), coal_entry.clone(), .Get, .Some("bytes=0-4095"), 600u64)
+                assert resp.status == 206u16
+                assert resp_body_bytes(resp).len() == 4_096u64
+            }
+
+            // Wait until leader has entered MockMediaClient.open (so it holds the in-flight WaitFlag).
+            let entered = Shared.with<std.sync.WaitFlag, bool>(gate_entered) { wf => wf.wait_timeout(5_000_000_000u64) }
+            assert entered
+
+            let t_waiter = fork {
+                let c2 = Shared.with_mutex(cache_box) { mut cb => cb.share() }
+                defer MediaProxyCache.release(move c2)
+                let resp = proxy_entry_no_pf(c2, "sec", coal_route.clone(), coal_entry.clone(), .Get, .Some("bytes=0-4095"), 600u64)
+                assert resp.status == 206u16
+                assert resp_body_bytes(resp).len() == 4_096u64
+            }
+
+            // Release upstream gate so leader finishes and wakes waiter via WaitFlag.notify_all().
+            Shared.with<std.sync.WaitFlag, ()>(gate_release) { wf => wf.notify_all() }
+            std.tasks.Task.join_ok(move t_leader)
+            std.tasks.Task.join_ok(move t_waiter)
+        }
+
+        // Only ONE upstream GET was issued for both concurrent callers!
+        assert count_requests(store, .Some(.Get), "coalesce.mp4") == 1u64
+    }
+}
+
+test "media_proxy: Router secret validation and eviction sync hook" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Net.Live, std.sys.Random.Live, http.Client.Stub(.empty()), lark_media.MediaFetcher.FromClient } {
+        let db = lark_db.LarkDb.open("/mem/media_proxy_evict.db")?
+        let router = lark_core.Router.new(lark_core.RouterConfig {}, move db)
+        defer lark_core.Router.release(move router)
+
+        let secret = "abcdef0123456789abcdef0123456789"
+        router.configure_media_proxy(8767u16, secret)
+
+        let cache = MediaProxyCache.new()
+        defer MediaProxyCache.release(move cache)
+
+        // Unknown HLS sub-entry under wrong secret or unknown token returns 404.
+        let .Some(req_bad_hls) = make_raw_http_req("GET /s/${secret}/bloodstream/hls/missing/h1/seg.ts HTTP/1.1\r\nHost: 127.0.0.1:8767\r\n\r\n") else {
+            assert false
+            return
+        }
+        let resp_bad = proxy_cached_no_pf(router, cache, req_bad_hls, 100u64)
+        assert resp_bad.status == 404u16
+
+        // Fast-path drain when no tokens have been evicted returns (0, []).
+        let (gen0, ev0) = router.drain_media_proxy_evictions(0u64)
+        assert gen0 == 0u64
+        assert ev0.is_empty()
+        cache.sync_evictions(router)
+    }
+}
+
+test "media_proxy: live HLS playlist expires after TTL while reusing segment sub_ids" {
+    let store = Shared.new_mutex(new_mock_upstream_state())
+    defer Shared.release_mutex_with(move store) { move st => release_mock_upstream_state(move st) }
+
+    let live_v1 = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:4.0,\nseg10.ts\n#EXTINF:4.0,\nseg11.ts\n"
+    let live_v2 = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:11\n#EXTINF:4.0,\nseg11.ts\n#EXTINF:4.0,\nseg12.ts\n"
+    let live_url = "https://hls.example.test/live/channel.m3u8"
+    Shared.with_mutex(store) { mut st =>
+        st.texts.insert(live_url.clone(), ("application/x-mpegURL", std.bytes.of_str(live_v1)))
+    }
+
+    let cfg = MediaProxyCacheConfig {
+        hls_live_ttl_ns: 10_000_000_000u64,
+        hls_prefetch_ahead: 0u64,
+    }
+    let cache = MediaProxyCache.new(cfg)
+    defer MediaProxyCache.release(move cache)
+
+    let entry = bs_proxy.ProxyEntry {
+        token: "h_live",
+        upstream_url: live_url.clone(),
+        filename: "channel.m3u8",
+        content_type: "application/x-mpegURL",
+    }
+    let route = MediaProxyRoute.Media { token: "h_live", filename: "channel.m3u8" }
+
+    provide { MockMediaClient(store), lark_media.MediaFetcher.FromClient } {
+        // Fetch at t = 1s -> cached for 10s.
+        let r1 = proxy_entry_no_pf(cache, "sec", route, entry, .Get, .None, 1_000_000_000u64)
+        assert r1.status == 200u16
+        let t1 = resp_body_str(r1)?
+        assert t1.contains("/s/sec/bloodstream/hls/h_live/h1/seg10.ts")
+        assert t1.contains("/s/sec/bloodstream/hls/h_live/h2/seg11.ts")
+        assert count_requests(store, .Some(.Get), "channel.m3u8") == 1u64
+
+        // Update upstream playlist, fetch at t = 5s (within 10s TTL) -> cache HIT!
+        Shared.with_mutex(store) { mut st =>
+            st.texts.insert(live_url.clone(), ("application/x-mpegURL", std.bytes.of_str(live_v2)))
+        }
+        let r2 = proxy_entry_no_pf(cache, "sec", route, entry, .Get, .None, 5_000_000_000u64)
+        assert r2.status == 200u16
+        assert count_requests(store, .Some(.Get), "channel.m3u8") == 1u64
+
+        // Fetch at t = 12s (past 10s TTL) -> re-fetches, keeps same sub_id h2 for seg11.ts, allocates h3 for seg12.ts!
+        let r3 = proxy_entry_no_pf(cache, "sec", route, entry, .Get, .None, 12_000_000_000u64)
+        assert r3.status == 200u16
+        assert count_requests(store, .Some(.Get), "channel.m3u8") == 2u64
+        let t3 = resp_body_str(r3)?
+        assert t3.contains("/s/sec/bloodstream/hls/h_live/h2/seg11.ts")
+        assert t3.contains("/s/sec/bloodstream/hls/h_live/h3/seg12.ts")
+    }
+}
+
+test "media_proxy: unknown-total suffix range probes HEAD once and serves exact tail" {
+    let store = Shared.new_mutex(new_mock_upstream_state())
+    defer Shared.release_mutex_with(move store) { move st => release_mock_upstream_state(move st) }
+
+    let data = make_pattern_bytes(10_000u64)
+    Shared.with_mutex(store) { mut st =>
+        st.files.insert("https://cdn.example.test/tail.mp4", MockBinaryFile {
+            data: data.clone(),
+            content_type: "video/mp4",
+        })
+    }
+
+    let cfg = MediaProxyCacheConfig {
+        max_bytes: 32_768u64,
+        block_bytes: 4_096u64,
+        reply_window_bytes: 4_096u64,
+        prefetch_ahead: 0u64,
+        hls_prefetch_ahead: 0u64,
+    }
+    let cache = MediaProxyCache.new(cfg)
+    defer MediaProxyCache.release(move cache)
+
+    let entry = bs_proxy.ProxyEntry {
+        token: "m_suf",
+        upstream_url: "https://cdn.example.test/tail.mp4",
+        filename: "tail.mp4",
+        content_type: "video/mp4",
+    }
+    let route = MediaProxyRoute.Media { token: "m_suf", filename: "tail.mp4" }
+
+    provide { MockMediaClient(store), lark_media.MediaFetcher.FromClient } {
+        let resp = proxy_entry_no_pf(cache, "sec", route, entry, .Get, .Some("bytes=-64"), 100u64)
+        assert resp.status == 206u16
+        assert resp.header("Content-Range") == .Some("bytes 9936-9999/10000")
+        let body = resp_body_bytes(resp)
+        assert body.len() == 64u64
+        for i in 0u64..64u64 {
+            assert body[i] == data[9_936u64 + i]
+        }
+        assert count_requests(store, .Some(.Head), "tail.mp4") == 1u64
+    }
+}
+
+
+priv fn rmx_push_vint(mut b: std.bytes.Bytes, size: u64) {
+    if size < 127u64 {
+        b.push_byte((0x80u64 | size).to_u8())
+    } else if size < 16383u64 {
+        b.push_u16_be((0x4000u64 | size).to_u16())
+    } else {
+        b.push_u32_be((0x1000_0000u64 | size).to_u32())
+    }
+}
+
+priv fn rmx_elem(id: u32, payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(payload.len() + 8u64)
+    if id <= 0xFFu32 {
+        b.push_byte(id.to_u8())
+    } else if id <= 0xFFFFu32 {
+        b.push_u16_be(id.to_u16())
+    } else if id <= 0xFF_FFFFu32 {
+        b.push_u24_be(id)
+    } else {
+        b.push_u32_be(id)
+    }
+    rmx_push_vint(mut b, payload.len())
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn rmx_uint(id: u32, val: u64) -> Vec<u8> {
+    let p = std.bytes.Bytes.new()
+    if val <= 0xFFu64 {
+        p.push_byte(val.to_u8())
+    } else if val <= 0xFFFFu64 {
+        p.push_u16_be(val.to_u16())
+    } else {
+        p.push_u32_be(val.to_u32())
+    }
+    rmx_elem(id, p.view_of())
+}
+
+priv fn rmx_concat(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for p in parts { b.push_bytes(p.view_of()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn rmx_simple_block(trk: u8, rel_ts: u16, flags: u8, payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+    b.push_byte(0x80u8 | trk)
+    b.push_u16_be(rel_ts)
+    b.push_byte(flags)
+    b.push_bytes(payload)
+    rmx_elem(0xA3u32, b.view_of())
+}
+
+priv fn make_test_mkv_bytes() -> Vec<u8> {
+    let ebml = rmx_elem(0x1A45_DFA3u32, rmx_elem(0x4282u32, std.bytes.of_str("matroska").view_of()).view_of())
+    let dur_b = std.bytes.Bytes.new()
+    dur_b.push_u64_be(std.f64.to_bits(10_000.0))
+    let info = rmx_elem(0x1549_A966u32, rmx_concat([
+        rmx_uint(0x2A_D7B1u32, 1_000_000u64),
+        rmx_elem(0x4489u32, dur_b.view_of()),
+    ]).view_of())
+    let avcc: Vec<u8> = [
+        0x01u8, 0x64u8, 0x00u8, 0x28u8, 0xFFu8,
+        0xE1u8, 0x00u8, 0x04u8, 0x67u8, 0x64u8, 0x00u8, 0x28u8,
+        0x01u8, 0x00u8, 0x02u8, 0x68u8, 0xEEu8,
+    ]
+    let v_trk = rmx_elem(0xAEu32, rmx_concat([
+        rmx_uint(0xD7u32, 1u64),
+        rmx_uint(0x83u32, 1u64),
+        rmx_elem(0x86u32, std.bytes.of_str("V_MPEG4/ISO/AVC").view_of()),
+        rmx_elem(0x63A2u32, avcc.view_of()),
+        rmx_elem(0xE0u32, rmx_concat([rmx_uint(0xB0u32, 1920u64), rmx_uint(0xBAu32, 1080u64)]).view_of()),
+    ]).view_of())
+    let sr_b = std.bytes.Bytes.new()
+    sr_b.push_u64_be(std.f64.to_bits(48_000.0))
+    let a_trk = rmx_elem(0xAEu32, rmx_concat([
+        rmx_uint(0xD7u32, 2u64),
+        rmx_uint(0x83u32, 2u64),
+        rmx_elem(0x86u32, std.bytes.of_str("A_AAC").view_of()),
+        rmx_elem(0x63A2u32, [0x11u8, 0x90u8]),
+        rmx_elem(0xE1u32, rmx_concat([rmx_elem(0xB5u32, sr_b.view_of()), rmx_uint(0x9Fu32, 2u64)]).view_of()),
+    ]).view_of())
+    let tracks = rmx_elem(0x1654_AE6Bu32, rmx_concat([v_trk, a_trk]).view_of())
+
+    let cl0 = rmx_elem(0x1F43_B675u32, rmx_concat([
+        rmx_uint(0xE7u32, 0u64),
+        rmx_simple_block(1u8, 0u16, 0x80u8, [0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x65u8, 0x01u8]),
+        rmx_simple_block(1u8, 42u16, 0x00u8, [0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x41u8, 0x02u8]),
+        rmx_simple_block(2u8, 0u16, 0x80u8, [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]),
+    ]).view_of())
+    let cl1 = rmx_elem(0x1F43_B675u32, rmx_concat([
+        rmx_uint(0xE7u32, 5000u64),
+        rmx_simple_block(1u8, 0u16, 0x80u8, [0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x65u8, 0x11u8]),
+        rmx_simple_block(2u8, 0u16, 0x80u8, [0x11u8, 0x22u8, 0x33u8, 0x44u8]),
+    ]).view_of())
+
+    let sh_stub = rmx_elem(0x114D_9B74u32, rmx_elem(0x4DBBu32, rmx_concat([
+        rmx_uint(0x53ABu32, 0x1C53_BB6Bu64),
+        rmx_uint(0x53ACu32, 0x1000u64),
+    ]).view_of()).view_of())
+    let sh_first = rmx_elem(0x114D_9B74u32, rmx_elem(0x4DBBu32, rmx_concat([
+        rmx_uint(0x53ABu32, 0x1C53_BB6Bu64),
+        rmx_uint(0x53ACu32, sh_stub.len() + info.len() + tracks.len() + cl0.len() + cl1.len()),
+    ]).view_of()).view_of())
+    let c0_pos = sh_first.len() + info.len() + tracks.len()
+    let c1_pos = c0_pos + cl0.len()
+    let cues_pos = c1_pos + cl1.len()
+    let sh = rmx_elem(0x114D_9B74u32, rmx_elem(0x4DBBu32, rmx_concat([
+        rmx_uint(0x53ABu32, 0x1C53_BB6Bu64),
+        rmx_uint(0x53ACu32, cues_pos),
+    ]).view_of()).view_of())
+    let cues = rmx_elem(0x1C53_BB6Bu32, rmx_concat([
+        rmx_elem(0xBBu32, rmx_concat([
+            rmx_uint(0xB3u32, 0u64),
+            rmx_elem(0xB7u32, rmx_concat([rmx_uint(0xF7u32, 1u64), rmx_uint(0xF1u32, c0_pos)]).view_of()),
+        ]).view_of()),
+        rmx_elem(0xBBu32, rmx_concat([
+            rmx_uint(0xB3u32, 5000u64),
+            rmx_elem(0xB7u32, rmx_concat([rmx_uint(0xF7u32, 1u64), rmx_uint(0xF1u32, c1_pos)]).view_of()),
+        ]).view_of()),
+    ]).view_of())
+
+    let seg = rmx_elem(0x1853_8067u32, rmx_concat([sh, info, tracks, cl0, cl1, cues]).view_of())
+    rmx_concat([ebml, seg])
+}
+
+test "media_proxy: on-the-fly MKV -> HLS VOD fMP4 remux serves master, media, init, segments, subtitles, and prefetches" {
+    assert parse_secret_proxy_path("/s/abc/bloodstream/remux/r1/master.m3u8")
+        == .Some(("abc", MediaProxyRoute.Remux { token: "r1", resource: "master.m3u8" }))
+    assert parse_secret_proxy_path("/s/abc/bloodstream/remux/r1/seg_0.m4s")
+        == .Some(("abc", MediaProxyRoute.Remux { token: "r1", resource: "seg_0.m4s" }))
+
+    let store = Shared.new_mutex(new_mock_upstream_state())
+    defer Shared.release_mutex_with(move store) { move st => release_mock_upstream_state(move st) }
+
+    let mkv = make_test_mkv_bytes()
+    Shared.with_mutex(store) { mut st =>
+        st.files.insert("https://cdn.example.test/movie.mkv", MockBinaryFile {
+            data: mkv.clone(),
+            content_type: "video/x-matroska",
+        })
+    }
+
+    let cfg = MediaProxyCacheConfig {
+        max_bytes: 1_048_576u64,
+        block_bytes: 4_096u64,
+        reply_window_bytes: 4_096u64,
+        prefetch_ahead: 0u64,
+        hls_prefetch_ahead: 2u64,
+    }
+    let cache = MediaProxyCache.new(cfg)
+    defer MediaProxyCache.release(move cache)
+    let pq = PrefetchQueue.new(16u64)
+    defer PrefetchQueue.release(move pq)
+
+    let entry = bs_proxy.ProxyEntry {
+        token: "r1",
+        upstream_url: "https://cdn.example.test/movie.mkv",
+        filename: "movie.mkv",
+        content_type: "video/x-matroska",
+        size_bytes: mkv.len(),
+        remux_hls: true,
+        remux_subtitles: [
+            bs_proxy.ProxySubtitleRef {
+                url: "http://192.168.8.155:8767/s/sec/bloodstream/sub/s1/movie.en.vtt",
+                language: "en",
+                label: "English",
+            },
+        ],
+    }
+
+    provide { MockMediaClient(store), lark_media.MediaFetcher.FromClient } {
+        // 1. master.m3u8 probes MKV once, caches RemuxPlan + init.mp4, and enqueues seg_0/seg_1 prefetch!
+        let pq_opt: Option<PrefetchQueue> = .Some(pq.share())
+        defer release_prefetch_opt(move pq_opt)
+        let r_master = handle_media_proxy_entry(
+            cache, pq_opt, "sec",
+            MediaProxyRoute.Remux { token: "r1", resource: "master.m3u8" },
+            entry, .Get, .None, 100u64,
+        )
+        assert r_master.status == 200u16
+        assert r_master.content_type == "application/vnd.apple.mpegurl"
+        let master_txt = resp_body_str(r_master)?
+        assert master_txt.contains("#EXT-X-VERSION:7")
+        assert master_txt.contains("CODECS=\"avc1.640028,mp4a.40.2\"")
+        assert master_txt.contains("SUBTITLES=\"subs\"")
+        assert master_txt.contains("URI=\"sub_0.m3u8\"")
+        assert cache.lookup_remux_plan("r1").is_some()
+
+        let reqs_after_probe = count_requests(store, .Some(.Get), "movie.mkv")
+
+        // 2. media.m3u8 & init.mp4 & sub_0.m3u8 hit cache with ZERO extra upstream requests!
+        let r_media = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.Remux { token: "r1", resource: "media.m3u8" },
+            entry, .Get, .None, 200u64,
+        )
+        assert r_media.status == 200u16
+        let media_txt = resp_body_str(r_media)?
+        assert media_txt.contains("#EXT-X-MAP:URI=\"init.mp4\"")
+        assert media_txt.contains("seg_0.m4s")
+        assert media_txt.contains("seg_1.m4s")
+        assert media_txt.contains("#EXT-X-ENDLIST")
+
+        let r_init = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.Remux { token: "r1", resource: "init.mp4" },
+            entry, .Get, .None, 300u64,
+        )
+        assert r_init.status == 200u16
+        assert r_init.content_type == "video/mp4"
+        let init_bytes = resp_body_bytes(r_init)
+        assert init_bytes.len() > 64u64
+
+        let r_sub = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.Remux { token: "r1", resource: "sub_0.m3u8" },
+            entry, .Get, .None, 350u64,
+        )
+        assert r_sub.status == 200u16
+        let sub_txt = resp_body_str(r_sub)?
+        assert sub_txt.contains("/bloodstream/sub/s1/movie.en.vtt")
+
+        // 3. Drain prefetched RemuxSegment jobs (seg_0 and seg_1)!
+        pq.close()
+        let ran_jobs: u64 = 0u64
+        loop {
+            let .Some(job) = pq.recv() else { break }
+            run_prefetch_job(cache, job, 400u64)
+            ran_jobs += 1u64
+        }
+        assert ran_jobs == 2u64
+
+        // 4. GET seg_0.m4s and ranged GET seg_1.m4s both serve straight from cache!
+        let r_seg0 = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.Remux { token: "r1", resource: "seg_0.m4s" },
+            entry, .Get, .None, 500u64,
+        )
+        assert r_seg0.status == 200u16
+        assert r_seg0.content_type == "video/mp4"
+        let seg0_s = std.bytes.Bytes.from_vec(resp_body_bytes(r_seg0)).into_str_lossy()
+        assert seg0_s.contains("styp") && seg0_s.contains("moof") && seg0_s.contains("mdat")
+
+        let r_seg1_part = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.Remux { token: "r1", resource: "seg_1.m4s" },
+            entry, .Get, .Some("bytes=0-15"), 600u64,
+        )
+        assert r_seg1_part.status == 206u16
+        assert resp_body_bytes(r_seg1_part).len() == 16u64
+
+        // Subtitle-free remux serves the VOD media playlist directly on master.m3u8
+        // (avoids AppleTV14,1 rejecting single-variant 4K HDR10 master.m3u8 wrappers).
+        let no_sub_entry = bs_proxy.ProxyEntry {
+            token: "r1",
+            upstream_url: entry.upstream_url.clone(),
+            filename: entry.filename.clone(),
+            content_type: entry.content_type.clone(),
+            size_bytes: entry.size_bytes,
+            remux_hls: true,
+        }
+        let r_direct = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.Remux { token: "r1", resource: "master.m3u8" },
+            no_sub_entry, .Get, .None, 650u64,
+        )
+        assert r_direct.status == 200u16
+        let direct_txt = resp_body_str(r_direct)?
+        assert direct_txt.contains("#EXT-X-MAP:URI=\"init.mp4\"")
+        assert direct_txt.contains("#EXT-X-ENDLIST")
+        assert !direct_txt.contains("#EXT-X-STREAM-INF:")
+
+        // Out-of-range segment returns 404.
+        let r_404 = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.Remux { token: "r1", resource: "seg_99.m4s" },
+            entry, .Get, .None, 700u64,
+        )
+        assert r_404.status == 404u16
+
+        // Total upstream GET count didn't grow because small MKV fit in cached block 0!
+        assert count_requests(store, .Some(.Get), "movie.mkv") == reqs_after_probe
+    }
+}
+
+
+test "media_proxy: AirPlay HLS shaping preserves 4K VP9 highest-first, retries 503 segments, and infers video/mp4" {
+    let store = Shared.new_mutex(new_mock_upstream_state())
+    defer Shared.release_mutex_with(move store) { move st => release_mock_upstream_state(move st) }
+
+    let master_m3u8 = "#EXTM3U\n#EXT-X-MEDIA:URI=\"https://hls.example.test/a233.m3u8\",TYPE=AUDIO,GROUP-ID=\"233\",DEFAULT=YES\n#EXT-X-MEDIA:URI=\"https://hls.example.test/a234.m3u8\",TYPE=AUDIO,GROUP-ID=\"234\",DEFAULT=YES\n#EXT-X-STREAM-INF:BANDWIDTH=310000,RESOLUTION=426x240,CODECS=\"avc1.4D4015,mp4a.40.5\",AUDIO=\"233\"\nhttps://hls.example.test/240.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=3800000,RESOLUTION=1280x720,CODECS=\"avc1.4D4020,mp4a.40.2\",AUDIO=\"234\"\nhttps://hls.example.test/720.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=28000000,RESOLUTION=3840x2160,CODECS=\"vp09.00.51.08,mp4a.40.2\",AUDIO=\"234\"\nhttps://hls.example.test/2160_vp9.m3u8\n"
+    let variant_m3u8 = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:4.0,\nhttps://hls.example.test/seg0.m4s\n#EXT-X-ENDLIST\n"
+
+    Shared.with_mutex(store) { mut st =>
+        st.texts.insert("https://hls.example.test/yt/master.m3u8", ("application/x-mpegURL", std.bytes.of_str(master_m3u8)))
+        st.texts.insert("https://hls.example.test/2160_vp9.m3u8", ("application/x-mpegURL", std.bytes.of_str(variant_m3u8)))
+        st.texts.insert("https://hls.example.test/seg0.m4s", ("application/octet-stream", std.bytes.of_str("VP9_4K_SEG")))
+        st.fail_once.insert("https://hls.example.test/seg0.m4s", 503u16)
+    }
+
+    let cache = MediaProxyCache.new(MediaProxyCacheConfig { hls_prefetch_ahead: 0u64 })
+    defer MediaProxyCache.release(move cache)
+
+    let entry = bs_proxy.ProxyEntry {
+        token: "yt_ap",
+        upstream_url: "https://hls.example.test/yt/master.m3u8",
+        filename: "stream.m3u8",
+        content_type: "application/x-mpegURL",
+        filter_hls_h264: false,
+        hls_min_height: 720u64,
+        hls_max_height: 2160u64,
+        hls_sort_highest_first: true,
+    }
+
+    provide { MockMediaClient(store), lark_media.MediaFetcher.FromClient } {
+        let m_resp = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.Media { token: "yt_ap", filename: "stream.m3u8" },
+            entry, .Get, .None, 100u64,
+        )
+        assert m_resp.status == 200u16
+        let m_txt = resp_body_str(m_resp)?
+        assert !m_txt.contains("240.m3u8")
+        assert !m_txt.contains("a233.m3u8")
+        assert m_txt.contains("a234.m3u8")
+        assert m_txt.find("2160_vp9.m3u8")? < m_txt.find("720.m3u8")?
+
+        let v_resp = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.HlsSub { token: "yt_ap", sub_id: "h2", filename: "2160_vp9.m3u8" },
+            entry, .Get, .None, 200u64,
+        )
+        assert v_resp.status == 200u16
+
+        // First upstream GET returns 503, second returns 200 application/octet-stream -> served as video/mp4!
+        let s_resp = proxy_entry_no_pf(
+            cache, "sec",
+            MediaProxyRoute.HlsSub { token: "yt_ap", sub_id: "h4", filename: "seg0.m4s" },
+            entry, .Get, .None, 300u64,
+        )
+        assert s_resp.status == 200u16
+        assert s_resp.content_type == "video/mp4"
+        assert resp_body_str(s_resp)? == "VP9_4K_SEG"
+        assert count_requests(store, .Some(.Get), "seg0.m4s") == 2u64
+    }
+}
+
+@tag("slow")
+test "media_proxy: pbt known-total range parsing stays inside requested bounds" {
+    verify.property(verify.TrialOptions { seed: 0x9a7eu64, trials: 96u64 }) { mut trial =>
+        let total = trial.uint_span(1u64, 1_000_000u64)
+        let start = trial.uint_span(0u64, total - 1u64)
+        let end = trial.uint_span(start, total - 1u64)
+        let hdr = "bytes=${start}-${end}"
+        let parsed = parse_proxy_range(.Some(hdr), .Some(total), 4_194_304u64)
+        match parsed {
+            ParsedProxyRange.Window { start: s, end: e, is_partial } => s == start && e == end && is_partial,
+            _ => false,
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ProxyCacheModelState {
+    pub pinned_blocks: u8,
+    pub hls_blocks: u8,
+    pub cold_blocks: u8,
+    pub remux_active: bool,
+    pub generation: u8,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ProxyCacheAction {
+    FetchPinned,
+    FetchHlsSeg,
+    FetchCold,
+    EvictOne,
+    StartRemux,
+    EndRemux,
+}
+
+@derive(Copy)
+priv struct MediaProxyCacheModel {}
+
+priv const PROXY_MODEL_BUDGET: u8 = 4u8
+
+impl verify.Model<ProxyCacheModelState, ProxyCacheAction> for MediaProxyCacheModel {
+    fn init(_m: MediaProxyCacheModel, mut out: Vec<ProxyCacheModelState>) {
+        out.push(ProxyCacheModelState {
+            pinned_blocks: 0u8,
+            hls_blocks: 0u8,
+            cold_blocks: 0u8,
+            remux_active: false,
+            generation: 0u8,
+        })
+    }
+
+    fn actions(_m: MediaProxyCacheModel, s: ProxyCacheModelState, mut out: Vec<ProxyCacheAction>) {
+        let total = s.pinned_blocks + s.hls_blocks + s.cold_blocks
+        if s.pinned_blocks < 2u8 { out.push(.FetchPinned) }
+        if s.hls_blocks < 2u8 { out.push(.FetchHlsSeg) }
+        if s.cold_blocks < 2u8 { out.push(.FetchCold) }
+        if total > 0u8 { out.push(.EvictOne) }
+        if !s.remux_active { out.push(.StartRemux) } else { out.push(.EndRemux) }
+    }
+
+    fn step(_m: MediaProxyCacheModel, s: ProxyCacheModelState, a: ProxyCacheAction) -> Option<ProxyCacheModelState> {
+        let next = s
+        let next_gen = if s.generation < 3u8 { s.generation + 1u8 } else { 3u8 }
+        match a {
+            .FetchPinned => {
+                if next.pinned_blocks + next.hls_blocks + next.cold_blocks >= PROXY_MODEL_BUDGET {
+                    if next.cold_blocks > 0u8 {
+                        next.cold_blocks -= 1u8
+                    } else if next.hls_blocks > 0u8 && !next.remux_active {
+                        next.hls_blocks -= 1u8
+                    } else {
+                        return .Some(next)
+                    }
+                }
+                next.pinned_blocks += 1u8
+                next.generation = next_gen
+            }
+            .FetchHlsSeg => {
+                if next.pinned_blocks + next.hls_blocks + next.cold_blocks >= PROXY_MODEL_BUDGET {
+                    if next.cold_blocks > 0u8 {
+                        next.cold_blocks -= 1u8
+                    } else {
+                        return .Some(next)
+                    }
+                }
+                next.hls_blocks += 1u8
+                next.generation = next_gen
+            }
+            .FetchCold => {
+                if next.pinned_blocks + next.hls_blocks + next.cold_blocks >= PROXY_MODEL_BUDGET {
+                    if next.cold_blocks > 0u8 {
+                        next.cold_blocks -= 1u8
+                    } else {
+                        return .Some(next)
+                    }
+                }
+                next.cold_blocks += 1u8
+                next.generation = next_gen
+            }
+            .EvictOne => {
+                if next.cold_blocks > 0u8 {
+                    next.cold_blocks -= 1u8
+                } else if next.hls_blocks > 0u8 && !next.remux_active {
+                    next.hls_blocks -= 1u8
+                } else if next.pinned_blocks > 0u8 && !next.remux_active {
+                    next.pinned_blocks -= 1u8
+                }
+                next.generation = next_gen
+            }
+            .StartRemux => { next.remux_active = true }
+            .EndRemux => { next.remux_active = false }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: MediaProxyCacheModel, s: ProxyCacheModelState, mut broken: Vec<verify.FailureId>) {
+        let total = s.pinned_blocks + s.hls_blocks + s.cold_blocks
+        if total > PROXY_MODEL_BUDGET {
+            broken.push(verify.FailureId.invariant("media_proxy_cache", .Custom("budget-exceeded")))
+        }
+        if s.pinned_blocks > 2u8 || s.hls_blocks > 2u8 || s.cold_blocks > 2u8 {
+            broken.push(verify.FailureId.invariant("media_proxy_cache", .Custom("bucket-overflow")))
+        }
+    }
+}
+
+test "media_proxy: verify.Model proves cache and HLS eviction stay within budget without deadlock" {
+    let sp = verify.spec<MediaProxyCacheModel, ProxyCacheModelState, ProxyCacheAction>(MediaProxyCacheModel {})
+    let _space = sp.explore(verify.ExploreOptions { max_states: .Some(512u64), max_depth: .Some(16u64), deadlock: true })
+}

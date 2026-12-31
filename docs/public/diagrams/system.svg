@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 624" width="920" height="624" role="img" aria-labelledby="system-title system-desc">
+  <title id="system-title">Lark system map</title>
+  <desc id="system-desc">ESP-VoCat v1.2 and KALLSUP Rev K room stations running firmware v0.36.0 with shared Xtensa LX7 lark_ui connect over a single TCP port 8766 (wire protocol v2, 23 message types) to the unified native Blood daemon larkd (lark.service, 15 capability-fenced Blood crates). Inside larkd, lark_onnx runs Silero VAD v6.3, Smart Turn v3.2, Parakeet Unified EN 0.6B INT8 STT, and Gradium Phonon 31M EN TTS in-process via blood-onnx with optional Vulkan 1.3 GPU compute via lark_vk (confined to lark_daemon); lark_edge, lark_llm, lark_media, lark_core, lark_http, lark_wasm, and lark_db own the TCP edge, shared lark_ui hit-testing, HTTP port 8765 with pure-Blood blood-web SSR/WASM /remote UI and caching HLS media proxy, 12-table SQLite WAL v2, bloodstream casting, pure-Blood podcast/audiobook streaming and handoff, pkg/otel tracing, ICS calendar import, routines, Open-Meteo weather, direct TLS LLM streaming with 11 tools, and a pure-Blood Delta Chat bot.</desc>
+  <style>
+    svg {
+      --bg: #fafaf8;
+      --surface: #ffffff;
+      --border: #d8dde4;
+      --ink: #14161a;
+      --muted: #5b6472;
+      --line: #7a8594;
+      --orange: #e84e14;
+      --device-bg: #fff3ec;
+      --device-line: #d96b38;
+      --speech-bg: #eef5fc;
+      --speech-line: #2f6db0;
+      --core-bg: #ecf7f2;
+      --core-line: #217a5e;
+      --ext-bg: #f3effb;
+      --ext-line: #6d52a8;
+      --cli-bg: #f3f5f8;
+      --cli-line: #8a94a3;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --bg: #0c0e12;
+        --surface: #14171e;
+        --border: #2a303d;
+        --ink: #f0f3f7;
+        --muted: #98a2b2;
+        --line: #8c97a8;
+        --orange: #ff6a2f;
+        --device-bg: #2d1c14;
+        --device-line: #e08252;
+        --speech-bg: #152333;
+        --speech-line: #66a3e0;
+        --core-bg: #132822;
+        --core-line: #4ec49e;
+        --ext-bg: #221b30;
+        --ext-line: #a98ee0;
+        --cli-bg: #181c24;
+        --cli-line: #5a6475;
+      }
+    }
+    text { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; fill: var(--ink); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .eyebrow { font-size: 10px; font-weight: 700; letter-spacing: 0.12em; fill: var(--orange); }
+    .title { font-size: 19px; font-weight: 700; }
+    .sec { font-size: 10px; font-weight: 700; letter-spacing: 0.1em; fill: var(--muted); }
+    .label { font-size: 13px; font-weight: 700; }
+    .body { font-size: 11.5px; font-weight: 600; }
+    .small { font-size: 10.5px; fill: var(--muted); }
+    .tiny { font-size: 9.8px; fill: var(--muted); }
+    .box { stroke-width: 1.5; rx: 12; }
+    .chip { fill: var(--surface); stroke: var(--border); stroke-width: 1.1; rx: 8; }
+    .device { fill: var(--device-bg); stroke: var(--device-line); }
+    .speech { fill: var(--speech-bg); stroke: var(--speech-line); }
+    .core { fill: var(--core-bg); stroke: var(--core-line); }
+    .ext { fill: var(--ext-bg); stroke: var(--ext-line); }
+    .cli { fill: var(--cli-bg); stroke: var(--cli-line); }
+    .arrow { stroke: var(--line); stroke-width: 1.6; fill: none; }
+    .arrowhead { fill: var(--line); }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" class="arrowhead"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="920" height="624" rx="14" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
+
+  <text x="32" y="34" class="eyebrow mono">SYSTEM ARCHITECTURE</text>
+  <text x="32" y="57" class="title">One native Blood host, thin round room stations</text>
+  <text x="888" y="55" text-anchor="end" class="small mono">10 Blood crates · optional Vulkan 1.3 · zero speech daemons</text>
+
+  <!-- TOP TIER: ROOM STATIONS -->
+  <text x="32" y="88" class="sec mono">ROOM STATIONS · ESP-IDF 5.5 + XTENSA LX7 BLOOD (v0.36.0)</text>
+  <rect x="32" y="98" width="856" height="62" class="box device"/>
+  <circle cx="62" cy="129" r="16" fill="var(--surface)" stroke="var(--device-line)" stroke-width="1.5"/>
+  <circle cx="62" cy="129" r="9" fill="none" stroke="var(--orange)" stroke-width="1.8"/>
+  <text x="92" y="123" class="label">ESP-VoCat v1.2</text>
+  <text x="92" y="141" class="small">360×360 round touch · BQ27220 battery · +30 dB mic · shared <tspan class="mono">lark_ui</tspan></text>
+  <rect x="730" y="113" width="142" height="32" rx="8" fill="var(--surface)" stroke="var(--device-line)" stroke-width="1"/>
+  <text x="801" y="133" text-anchor="middle" class="tiny mono">vocat-… → station-…</text>
+
+  <!-- CENTERED WIRE LINK -->
+  <path d="M460 163 L460 218" class="arrow" marker-start="url(#a)" marker-end="url(#a)"/>
+  <rect x="250" y="178" width="420" height="24" rx="12" fill="var(--surface)" stroke="var(--border)" stroke-width="1.1"/>
+  <text x="460" y="194" text-anchor="middle" class="tiny mono">TCP :8766 · Wire v2 (23 msgs · UI_STATE ~250 B · 20 ms PCM)</text>
+
+  <!-- MAIN HOST CHASSIS -->
+  <rect x="32" y="220" width="856" height="328" class="box core"/>
+  <text x="48" y="246" class="label">lark.service · Native Blood Daemon (<tspan class="mono">larkd</tspan>)</text>
+  <text x="872" y="246" text-anchor="end" class="tiny mono">~871 MiB steady RSS · links only libc + libm</text>
+
+  <!-- IN-PROCESS SPEECH BAND -->
+  <rect x="48" y="262" width="824" height="88" class="box speech"/>
+  <text x="64" y="282" class="sec mono">IN-PROCESS LOCAL SPEECH &amp; EDGE · lark_onnx · lark_vk (bnaga) · lark_dsp · lark_ui · lark_proto</text>
+
+  <rect x="64" y="292" width="152" height="46" class="chip"/>
+  <text x="140" y="312" text-anchor="middle" class="body">TCP :8766 Edge</text>
+  <text x="140" y="328" text-anchor="middle" class="tiny">priority · shared lark_ui</text>
+
+  <rect x="226" y="292" width="152" height="46" class="chip"/>
+  <text x="302" y="312" text-anchor="middle" class="body">VAD + Smart Turn</text>
+  <text x="302" y="328" text-anchor="middle" class="tiny">Silero v6.3 · v3.2 gate</text>
+
+  <rect x="388" y="292" width="152" height="46" class="chip"/>
+  <text x="464" y="312" text-anchor="middle" class="body">Parakeet 0.6B STT</text>
+  <text x="464" y="328" text-anchor="middle" class="tiny">INT8 RNN-T · ~5.7× RT</text>
+
+  <rect x="550" y="292" width="152" height="46" class="chip"/>
+  <text x="626" y="312" text-anchor="middle" class="body">Phonon 31M TTS</text>
+  <text x="626" y="328" text-anchor="middle" class="tiny">43 ms TTFB · 32-tap sinc</text>
+
+  <rect x="712" y="292" width="144" height="46" class="chip"/>
+  <text x="784" y="312" text-anchor="middle" class="body">Pixel + Fonts</text>
+  <text x="784" y="328" text-anchor="middle" class="tiny">Departure Mono · LZ4</text>
+
+  <!-- HOUSEHOLD CORE & EXTERNAL -->
+  <rect x="48" y="364" width="548" height="168" class="chip"/>
+  <text x="64" y="384" class="sec mono">HOUSEHOLD CORE, MEDIA &amp; STATE · lark_server · lark_wasm · lark_db</text>
+
+  <rect x="64" y="396" width="166" height="54" class="chip"/>
+  <text x="147" y="418" text-anchor="middle" class="body">HTTP :8765 &amp; /remote</text>
+  <text x="147" y="435" text-anchor="middle" class="tiny">blood-web WASM · HLS proxy</text>
+
+  <rect x="240" y="396" width="166" height="54" class="chip"/>
+  <text x="323" y="418" text-anchor="middle" class="body">SQLite WAL v2</text>
+  <text x="323" y="435" text-anchor="middle" class="tiny">bsqlite · 12 tables · 2k hist</text>
+
+  <rect x="416" y="396" width="164" height="54" class="chip"/>
+  <text x="498" y="418" text-anchor="middle" class="body">LLM &amp; 11 Tools</text>
+  <text x="498" y="435" text-anchor="middle" class="tiny">pkg/http + TLS · AuthStore</text>
+
+  <rect x="64" y="462" width="166" height="54" class="chip"/>
+  <text x="147" y="484" text-anchor="middle" class="body">Casting &amp; Listening</text>
+  <text x="147" y="501" text-anchor="middle" class="tiny">bloodstream · korotkoff MP3</text>
+
+  <rect x="240" y="462" width="166" height="54" class="chip"/>
+  <text x="323" y="484" text-anchor="middle" class="body">Intercom &amp; Delta Chat</text>
+  <text x="323" y="501" text-anchor="middle" class="tiny">zero-LLM · 1 household bot</text>
+
+  <rect x="416" y="462" width="164" height="54" class="chip"/>
+  <text x="498" y="484" text-anchor="middle" class="body">Timers, Cal &amp; Weather</text>
+  <text x="498" y="501" text-anchor="middle" class="tiny">routines · pkg/metrics</text>
+
+  <!-- HTTPS LINK -->
+  <path d="M598 432 L632 432" class="arrow" marker-end="url(#a)"/>
+  <path d="M632 466 L598 466" class="arrow" marker-end="url(#a)"/>
+  <text x="615" y="422" text-anchor="middle" class="tiny mono">TLS</text>
+
+  <!-- EXTERNAL SERVICES -->
+  <rect x="638" y="364" width="234" height="168" class="box ext"/>
+  <text x="654" y="384" class="sec mono">EXTERNAL HTTPS</text>
+  <text x="654" y="412" class="body">LLM Providers</text>
+  <text x="856" y="412" text-anchor="end" class="tiny">OpenCode / APIs</text>
+  <text x="654" y="440" class="body">Exa &amp; Wikipedia</text>
+  <text x="856" y="440" text-anchor="end" class="tiny">lark_web search</text>
+  <text x="654" y="468" class="body">Open-Meteo</text>
+  <text x="856" y="468" text-anchor="end" class="tiny">keyless weather</text>
+  <text x="654" y="496" class="body">Chatmail Relay</text>
+  <text x="856" y="496" text-anchor="end" class="tiny">Delta Chat</text>
+  <text x="654" y="522" class="body">OpenTunnel</text>
+  <text x="856" y="522" text-anchor="end" class="tiny">/remote</text>
+
+  <!-- BOTTOM CLI BAR -->
+  <rect x="32" y="564" width="856" height="42" class="box cli"/>
+  <text x="48" y="589" class="small"><tspan class="mono">lark</tspan> CLI &amp; TUI (<tspan class="mono">lark_cli</tspan>) → HTTP :8765 · <tspan class="mono">status</tspan> · <tspan class="mono">deploy</tspan> · <tspan class="mono">fw</tspan> · <tspan class="mono">ota</tspan> · <tspan class="mono">pair</tspan> · <tspan class="mono">check</tspan> · <tspan class="mono">tui</tspan></text>
+  <text x="872" y="589" text-anchor="end" class="tiny mono">host-only</text>
+</svg>

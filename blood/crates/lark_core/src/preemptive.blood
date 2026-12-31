@@ -1,0 +1,286 @@
+/// Preemptive speculative LLM generation triggered by the 180 ms quiet STT probe
+/// (`EdgeEvent.Speculate`), overlapping LLM TTFT with Smart Turn endpointing (LiveKit pattern).
+namespace lark_core
+
+/// Maximum age (ms) of a completed speculative reply before `on_commit` discards it.
+pub const PREEMPTIVE_TTL_MS: i64 = 8_000i64
+
+/// Cached speculative reply produced during endpointing for one terminal.
+@derive(std.Eq, std.Show)
+pub struct PreemptiveResult {
+    pub norm_transcript: str,
+    pub created_ms: i64,
+    pub reply: str,
+    pub llm_ms: u64,
+    pub session_id: str = "",
+    pub turn_messages: Vec<lark_llm.ChatMessage> = [],
+}
+
+priv const PREEMPTIVE_READONLY_OPENERS: [str; 22] = [
+    "what ", "what's ", "whats ",
+    "who ", "who's ", "whos ",
+    "when ", "when's ", "whens ",
+    "where ", "where's ", "wheres ",
+    "why ", "why's ", "whys ",
+    "how ", "how's ", "hows ",
+    "is ", "are ", "do ", "does ",
+]
+
+priv const PREEMPTIVE_READONLY_PHRASES: [str; 7] = [
+    "can you explain ",
+    "could you explain ",
+    "tell me about ",
+    "define ",
+    "spell ",
+    "convert ",
+    "calculate ",
+]
+
+priv const PREEMPTIVE_MUTATING_WORDS: [str; 56] = [
+    "set", "add", "delete", "remove", "cancel", "clear", "remind", "reminder",
+    "timer", "timers", "alarm", "alarms", "tell", "announce", "broadcast", "intercom", "page",
+    "play", "cast", "watch", "stream", "pause", "resume", "unpause", "stop", "skip", "rewind",
+    "mute", "unmute", "turn", "save", "remember", "forget", "run", "start", "put",
+    "create", "schedule", "book", "change", "update", "edit", "rename", "dim",
+    "bright", "brightness", "volume", "louder", "quieter", "softer", "sleep", "wake",
+    "led", "light", "send", "message",
+]
+
+priv fn strip_preemptive_lead_in(norm: str) -> str {
+    let lead_ins: [str; 7] = ["hey lark", "ok lark", "okay lark", "hi lark", "so", "um", "uh"]
+    let cur = norm.clone()
+    for _ in 0u64..2u64 {
+        let changed = for p in lead_ins {
+            if cur.starts_with(p) && cur.len() > p.len() {
+                let nb = cur.byte(p.len())
+                if nb == ' ' || nb == ',' || nb == ':' {
+                    let tail: view str = cur[p.len()..cur.len()]
+                    let stripped = strip_leading_punct_ws(tail.to_owned())
+                    if !stripped.is_empty() {
+                        cur = stripped
+                        break true
+                    }
+                }
+            }
+        } else {
+            false
+        }
+        if !changed { break }
+    }
+    cur
+}
+
+priv fn has_word_token_from(words: [str], start_idx: u64, needle: str) -> bool {
+    for i in start_idx..words.len() {
+        if words[i] == needle { return true }
+    }
+    false
+}
+
+/// Returns `true` ONLY when `transcript` passes the strict read-only intent gate:
+/// starts with an explicit read-only question/lookup opener AND contains zero mutating/action verbs.
+pub fn is_safe_preemptive_candidate(transcript: str) -> bool {
+    let norm = normalize_phrase_for_match(transcript)
+    if norm.len() < 12u64 || is_follow_up_closer(norm) {
+        return false
+    }
+    let clean = strip_preemptive_lead_in(norm)
+    if clean.len() < 10u64 {
+        return false
+    }
+
+    let is_tell_me_about = clean.starts_with("tell me about ")
+    let opener_ok = is_tell_me_about
+    if !opener_ok {
+        for op in PREEMPTIVE_READONLY_OPENERS {
+            if clean.starts_with(op) {
+                opener_ok = true
+                break
+            }
+        }
+    }
+    if !opener_ok {
+        for ph in PREEMPTIVE_READONLY_PHRASES {
+            if clean.starts_with(ph) {
+                opener_ok = true
+                break
+            }
+        }
+    }
+    if !opener_ok {
+        return false
+    }
+
+    let raw_words = clean.split(" ")
+    let words: Vec<str> = []
+    for w in raw_words {
+        let t = w.trim()
+        if !t.is_empty() { words.push(t) }
+    }
+    if words.len() < 3u64 {
+        return false
+    }
+
+    // For "tell me about <topic>", skip word 0 ("tell") when scanning for mutating verbs.
+    let scan_from: u64 = if is_tell_me_about { 1u64 } else { 0u64 }
+    for b in PREEMPTIVE_MUTATING_WORDS {
+        if has_word_token_from(words.view_of(), scan_from, b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Records an observed endpointing silence wait (`ms`) into `LarkMetrics.endpoint_wait_ms`.
+pub fn Router.observe_endpoint_wait_ms(r: Router, wait_ms: u64) {
+    if wait_ms > 0u64 && wait_ms <= 30_000u64 {
+        r.metrics.endpoint_wait_ms.observe(wait_ms.to_f64())
+    }
+}
+
+/// Cancels any in-flight speculative LLM request and clears any cached preemptive reply for `terminal_id`.
+pub fn Router.clear_preemptive(r: Router, terminal_id: str) {
+    cancel_turn_for(r.turn_cancels, "spec:${terminal_id}")
+    Shared.with_mutex(r.state) { mut st =>
+        let _ = st.preemptive.remove(terminal_id)
+    }
+}
+
+/// Stores a completed preemptive reply for `terminal_id`.
+priv fn store_preemptive_entry(r: Router, terminal_id: str, entry: PreemptiveResult) {
+    Shared.with_mutex(r.state) { mut st =>
+        st.preemptive.insert(terminal_id.clone(), entry.clone())
+    }
+}
+
+/// Pops a valid, matching preemptive reply for `(terminal_id, transcript)` if within TTL.
+pub fn take_preemptive_hit(
+    r: Router,
+    terminal_id: str,
+    transcript: str,
+    now_ms: i64,
+) -> Option<PreemptiveResult> {
+    let norm = normalize_phrase_for_match(transcript)
+    Shared.with_mutex(r.state) { mut st =>
+        let .Some(entry) = st.preemptive.remove(terminal_id) else { return .None }
+        if entry.norm_transcript == norm
+            && !entry.reply.trim().is_empty()
+            && now_ms >= entry.created_ms
+            && (now_ms - entry.created_ms) <= PREEMPTIVE_TTL_MS {
+            .Some(move entry)
+        } else {
+            .None
+        }
+    }
+}
+
+/// Speculatively runs a read-only conversational LLM prompt when the 180 ms quiet STT probe
+/// produces a safe candidate, caching the answer without mutating shared `brain.sessions`
+/// until `on_commit` confirms a matching hit.
+pub fn Router.on_speculate(
+    r: Router,
+    terminal_id: str,
+    transcript_raw: str,
+    now_ms_opt: Option<i64> = .None,
+) -> bool
+    needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let transcript = transcript_raw.trim()
+    if !is_safe_preemptive_candidate(transcript) {
+        return false
+    }
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let norm = normalize_phrase_for_match(transcript)
+    let active_pb = r.media_playback_snapshot()
+
+    let prep: Option<(str, str)> = Shared.with_mutex(r.state) { mut st =>
+        if st.closed { return .None }
+        let .Some(t) = st.terminals.get_view(terminal_id) else { return .None }
+        // Only speculate while actively recording a manual (non-follow-up), non-intercom turn
+        // without an armed DC reply. Hands-free follow-ups must wait for full commit + gating.
+        let rec_ok = match t.mode {
+            .Recording { intercom_target: .None, follow_up: false, .. } => true,
+            _ => false,
+        }
+        if !rec_ok { return .None }
+        if t.reply is .Some(rep) && now_ms <= rep.armed_until {
+            return .None
+        }
+        if st.preemptive.get_view(terminal_id) is .Some(existing) && existing.norm_transcript == norm {
+            return .None
+        }
+        let all_stations = (try st.db.list_stations()).ok() ?? []
+        let known = known_intercom_targets(all_stations.view_of())
+        if match_fast_path(transcript, known.view_of()).is_some() {
+            return .None
+        }
+        let st_opt = (try st.db.get_station(t.station_id)).ok() ?? .None
+        let .Some(station) = st_opt else { return .None }
+        let prompt = format_turn_prompt(
+            mut st.db,
+            TurnPromptInput {
+                text: transcript.clone(),
+                station: .Some(station.clone()),
+                speaker: if station.owner_name.trim().is_empty() { .None } else { .Some(station.owner_name.trim()) },
+                active_playback: active_pb.clone(),
+            },
+            .Some(t),
+            st.weather.clone(),
+            now_ms,
+            st.tz_offset_secs,
+            st.tz_name,
+        )
+        .Some((station.id.clone(), prompt))
+    }
+
+    let .Some((station_id, prompt)) = prep else {
+        return false
+    }
+
+    // Cancel any prior speculative turn for this terminal and bind a fresh CancelToken.
+    let spec_cancel = install_turn_cancel(r.turn_cancels, "spec:${terminal_id}")
+    defer std.tasks.CancelSource.close(move spec_cancel)
+    let spec_tok = spec_cancel.token()
+
+    let t0 = std.perf.now_ns()
+    let turn_out = match (try r.run_brain_prompt_streaming_result(
+        station_id,
+        prompt,
+        .Some(now_ms),
+        .Some(spec_tok),
+        { _ => () },
+        BrainPromptOptions { persist_session: false, is_private: false },
+    )) {
+        .Ok(out) => out,
+        .Err(_) => return false,
+    }
+    if spec_cancel.is_cancelled() {
+        return false
+    }
+    let ans = turn_out.text.trim()
+    if ans.is_empty() {
+        return false
+    }
+    let llm_ms = (std.perf.now_ns().saturating_sub(t0)) / 1_000_000u64
+
+    // Only keep the speculative reply if the terminal is still recording (not already committed/idle).
+    let stored = Shared.with_mutex(r.state) { mut st =>
+        let still_rec = match st.terminals.get_view(terminal_id) {
+            .Some(t) => t.mode is .Recording { .. },
+            .None => false,
+        }
+        if still_rec && !spec_cancel.is_cancelled() {
+            st.preemptive.insert(terminal_id.clone(), PreemptiveResult {
+                norm_transcript: norm,
+                created_ms: wall_now_ms(),
+                reply: ans,
+                llm_ms,
+                session_id: turn_out.session_id,
+                turn_messages: turn_out.turn_messages,
+            })
+            true
+        } else {
+            false
+        }
+    }
+    stored
+}

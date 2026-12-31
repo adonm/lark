@@ -1,0 +1,304 @@
+/// Pure-Blood zero-heap OTA HTTP range/header/version validation and upload state machine
+/// for ESP32-S3 (`xtensa-esp32s3`).
+namespace lark_fw
+
+pub const OTA_PHASE_IDLE: u64 = 0u64
+pub const OTA_PHASE_RECEIVING: u64 = 1u64
+pub const OTA_PHASE_HEADER_OK: u64 = 2u64
+pub const OTA_PHASE_COMPLETE: u64 = 3u64
+pub const OTA_PHASE_VERIFIED: u64 = 4u64
+pub const OTA_PHASE_ERROR: u64 = 5u64
+
+pub const OTA_ERR_NONE: u8 = 0u8
+pub const OTA_ERR_RANGE_SMALL: u8 = 1u8
+pub const OTA_ERR_RANGE_LARGE: u8 = 2u8
+pub const OTA_ERR_BAD_MAGIC: u8 = 3u8
+pub const OTA_ERR_BOARD_MISMATCH: u8 = 4u8
+pub const OTA_ERR_BAD_VERSION: u8 = 5u8
+pub const OTA_ERR_VERSION_DOWNGRADE: u8 = 6u8
+pub const OTA_ERR_CHUNK_OVERFLOW: u8 = 7u8
+pub const OTA_ERR_VERIFY_FAILED: u8 = 8u8
+pub const OTA_ERR_INVALID_STATE: u8 = 9u8
+pub const OTA_ERR_AUTH: u8 = 10u8
+pub const OTA_ERR_TIMEOUT: u8 = 11u8
+pub const OTA_ERR_UNAVAILABLE: u8 = 12u8
+pub const OTA_ERR_INTERNAL: u8 = 13u8
+
+priv const ESP_APP_DESC_VERSION_OFF: u64 = 16u64
+priv const ESP_APP_DESC_PROJECT_OFF: u64 = 48u64
+priv const ESP_APP_DESC_FIELD_LEN: u64 = 32u64
+priv const ESP_APP_DESC_MIN_LEN: u64 = 80u64
+
+/// Checks `esp_app_desc_t` magic word (`0xabcd5432`) and NUL-padded `project_name` at offset 48.
+/// Returns `0` = OK, `2` = invalid magic / truncated buffer, `3` = board/project mismatch.
+pub fn ota_check_magic_and_project(app_desc: [u8], expected_project: [u8]) -> u8 {
+    if app_desc.len() < ESP_APP_DESC_MIN_LEN {
+        return 2u8
+    }
+    let magic = app_desc[0u64].to_u32()
+        | (app_desc[1u64].to_u32() << 8u32)
+        | (app_desc[2u64].to_u32() << 16u32)
+        | (app_desc[3u64].to_u32() << 24u32)
+    if magic != ESP_APP_DESC_MAGIC_WORD {
+        return 2u8
+    }
+    let exp_n = if expected_project.len() > ESP_APP_DESC_FIELD_LEN {
+        ESP_APP_DESC_FIELD_LEN
+    } else {
+        expected_project.len()
+    }
+    for i in 0u64..ESP_APP_DESC_FIELD_LEN {
+        let got = app_desc[ESP_APP_DESC_PROJECT_OFF + i]
+        let want: u8 = if i < exp_n { expected_project[i] } else { 0u8 }
+        if got != want {
+            return 3u8
+        }
+        if want == 0u8 {
+            return 0u8
+        }
+    }
+    0u8
+}
+
+/// Validates an OTA HTTP upload `Content-Length` against `[min_image, partition_size]`.
+/// Returns `OTA_ERR_NONE` (0), `OTA_ERR_RANGE_SMALL` (1), or `OTA_ERR_RANGE_LARGE` (2).
+pub fn ota_check_range_impl(content_len: u64, min_image: u64, partition_size: u64) -> u8 {
+    if min_image == 0u64 || content_len < min_image {
+        OTA_ERR_RANGE_SMALL
+    } else if content_len > partition_size {
+        OTA_ERR_RANGE_LARGE
+    } else {
+        OTA_ERR_NONE
+    }
+}
+
+@export("lark_fw_ota_check_range")
+pub fn lark_fw_ota_check_range(content_len: u64, min_image: u64, partition_size: u64) -> u8 {
+    ota_check_range_impl(content_len, min_image, partition_size)
+}
+
+/// Parses up to 3 numeric semver components (`major.minor.patch`) from ASCII `buf[off..end]`.
+/// Ignores an optional leading `'v'`/`'V'` and any `'-'`/`'+'` prerelease/build suffix.
+/// Returns `true` when at least one digit was parsed, writing `[major, minor, patch]` into `out`.
+priv fn parse_semver3(buf: [u8], off: u64, max_len: u64, mut out: [u32]) -> bool {
+    out[0u64] = 0u32
+    out[1u64] = 0u32
+    out[2u64] = 0u32
+    let limit = off + max_len
+    let p = off
+    if p < limit && p < buf.len() && (buf[p] == 'v' || buf[p] == 'V') {
+        p += 1u64
+    }
+    let part: u64 = 0u64
+    let any_digit = false
+    let part_digit = false
+    while p < limit && p < buf.len() {
+        let b = buf[p]
+        if b == 0u8 || b == '-' || b == '+' {
+            break
+        }
+        if b == '.' {
+            if !part_digit || part >= 2u64 {
+                return false
+            }
+            part += 1u64
+            part_digit = false
+            p += 1u64
+            continue
+        }
+        if b < '0' || b > '9' {
+            return false
+        }
+        let digit = (b - '0').to_u32()
+        let cur = out[part]
+        if cur > 400_000_000u32 {
+            return false
+        }
+        out[part] = cur * 10u32 + digit
+        any_digit = true
+        part_digit = true
+        p += 1u64
+    }
+    any_digit && part_digit
+}
+
+/// Compares two 3-tuple semver arrays (`-1` if `a < b`, `0` if equal, `1` if `a > b`).
+priv fn cmp_semver3(a: [u32], b: [u32]) -> i32 {
+    for i in 0u64..3u64 {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    0i32
+}
+
+/// Validates an `esp_app_desc_t` descriptor (magic, board project name, printable version,
+/// and optional monotonic version check when `!allow_same_version`).
+/// Returns `OTA_ERR_*` (`0` = valid).
+@export("lark_fw_ota_validate_app_desc")
+pub fn lark_fw_ota_validate_app_desc(
+    app_desc: [u8],
+    expected_project: [u8],
+    running_version: [u8],
+    allow_same_version: bool,
+) -> u8 {
+    let mp = ota_check_magic_and_project(app_desc, expected_project)
+    if mp == 2u8 {
+        return OTA_ERR_BAD_MAGIC
+    }
+    if mp == 3u8 {
+        return OTA_ERR_BOARD_MISMATCH
+    }
+    // Check non-empty printable ASCII version at offset 16..48.
+    let vlen: u64 = 0u64
+    while vlen < ESP_APP_DESC_FIELD_LEN {
+        let b = app_desc[ESP_APP_DESC_VERSION_OFF + vlen]
+        if b == 0u8 {
+            break
+        }
+        if b < 0x21u8 || b > 0x7eu8 {
+            return OTA_ERR_BAD_VERSION
+        }
+        vlen += 1u64
+    }
+    if vlen == 0u64 {
+        return OTA_ERR_BAD_VERSION
+    }
+    if !allow_same_version && !running_version.is_empty() {
+        let inc_v: [u32; 3] = [0u32; 3]
+        let run_v: [u32; 3] = [0u32; 3]
+        if !parse_semver3(app_desc, ESP_APP_DESC_VERSION_OFF, vlen, mut inc_v) {
+            return OTA_ERR_BAD_VERSION
+        }
+        if parse_semver3(running_version, 0u64, running_version.len(), mut run_v) {
+            if cmp_semver3(inc_v, run_v) <= 0i32 {
+                return OTA_ERR_VERSION_DOWNGRADE
+            }
+        }
+    }
+    OTA_ERR_NONE
+}
+
+/// Initializes an OTA upload FSM in `state[0..4]` = `[phase, total_bytes, received_bytes, err_code]`.
+/// Returns `OTA_ERR_NONE` (0) on valid range, or an error code on failure.
+@export("lark_fw_ota_session_begin")
+pub fn lark_fw_ota_session_begin(
+    mut state: [u64],
+    total_bytes: u64,
+    min_image: u64,
+    partition_size: u64,
+) -> u8 {
+    if state.len() < 4u64 {
+        return OTA_ERR_INVALID_STATE
+    }
+    state[1u64] = total_bytes
+    state[2u64] = 0u64
+    let err = ota_check_range_impl(total_bytes, min_image, partition_size)
+    if err != OTA_ERR_NONE {
+        state[0u64] = OTA_PHASE_ERROR
+        state[3u64] = err.to_u64()
+        return err
+    }
+    state[0u64] = OTA_PHASE_RECEIVING
+    state[3u64] = 0u64
+    OTA_ERR_NONE
+}
+
+/// Advances the OTA upload FSM by one received chunk.
+/// Returns the resulting `OTA_PHASE_*` as `u8`.
+@export("lark_fw_ota_session_chunk")
+pub fn lark_fw_ota_session_chunk(mut state: [u64], chunk_len: u64, header_checked: bool) -> u8 {
+    if state.len() < 4u64 {
+        return OTA_PHASE_ERROR.to_u8()
+    }
+    let phase = state[0u64]
+    if phase != OTA_PHASE_RECEIVING && phase != OTA_PHASE_HEADER_OK {
+        state[0u64] = OTA_PHASE_ERROR
+        state[3u64] = OTA_ERR_INVALID_STATE.to_u64()
+        return OTA_PHASE_ERROR.to_u8()
+    }
+    let total = state[1u64]
+    let received = state[2u64]
+    if chunk_len == 0u64 || received > total || chunk_len > total - received {
+        state[0u64] = OTA_PHASE_ERROR
+        state[3u64] = OTA_ERR_CHUNK_OVERFLOW.to_u64()
+        return OTA_PHASE_ERROR.to_u8()
+    }
+    let next_rx = received + chunk_len
+    state[2u64] = next_rx
+    let next_phase = if phase == OTA_PHASE_RECEIVING && header_checked {
+        OTA_PHASE_HEADER_OK
+    } else {
+        phase
+    }
+    let final_phase = if next_rx == total {
+        if next_phase == OTA_PHASE_HEADER_OK {
+            OTA_PHASE_COMPLETE
+        } else {
+            state[3u64] = OTA_ERR_BAD_MAGIC.to_u64()
+            OTA_PHASE_ERROR
+        }
+    } else {
+        next_phase
+    }
+    state[0u64] = final_phase
+    final_phase.to_u8()
+}
+
+/// Finalizes the OTA upload FSM after `esp_ota_end` verification and partition descriptor check.
+/// Returns `OTA_ERR_NONE` (0) when ready to activate boot partition, or `OTA_ERR_*`.
+@export("lark_fw_ota_session_finish")
+pub fn lark_fw_ota_session_finish(mut state: [u64], verify_ok: bool, desc_ok: bool) -> u8 {
+    if state.len() < 4u64 {
+        return OTA_ERR_INVALID_STATE
+    }
+    if state[0u64] != OTA_PHASE_COMPLETE || state[1u64] == 0u64 || state[2u64] != state[1u64] {
+        state[0u64] = OTA_PHASE_ERROR
+        state[3u64] = OTA_ERR_INVALID_STATE.to_u64()
+        return OTA_ERR_INVALID_STATE
+    }
+    if !verify_ok {
+        state[0u64] = OTA_PHASE_ERROR
+        state[3u64] = OTA_ERR_VERIFY_FAILED.to_u64()
+        return OTA_ERR_VERIFY_FAILED
+    }
+    if !desc_ok {
+        state[0u64] = OTA_PHASE_ERROR
+        state[3u64] = OTA_ERR_BOARD_MISMATCH.to_u64()
+        return OTA_ERR_BOARD_MISMATCH
+    }
+    state[0u64] = OTA_PHASE_VERIFIED
+    state[3u64] = 0u64
+    OTA_ERR_NONE
+}
+
+/// Maps an `OTA_ERR_*` code to its HTTP status code.
+@export("lark_fw_ota_status_http")
+pub fn lark_fw_ota_status_http(err_code: u8) -> u16 {
+    if err_code == OTA_ERR_NONE {
+        200u16
+    } else if err_code == OTA_ERR_AUTH {
+        401u16
+    } else if err_code == OTA_ERR_TIMEOUT {
+        408u16
+    } else if err_code == OTA_ERR_UNAVAILABLE {
+        503u16
+    } else if err_code == OTA_ERR_INTERNAL {
+        500u16
+    } else if err_code <= OTA_ERR_INVALID_STATE {
+        400u16
+    } else {
+        500u16
+    }
+}
+
+/// Returns `true` iff a bounded HTTP JSON request body fits strictly within `1..max_cap`.
+@export("lark_fw_ota_body_len_valid")
+pub fn lark_fw_ota_body_len_valid(content_len: u64, max_cap: u64) -> bool {
+    content_len > 0u64 && content_len < max_cap
+}
+
+/// Returns the bounded read length for the next streaming OTA/HTTP chunk.
+@export("lark_fw_ota_next_chunk_len")
+pub fn lark_fw_ota_next_chunk_len(remaining: u64, buf_cap: u64) -> u64 {
+    if remaining < buf_cap { remaining } else { buf_cap }
+}

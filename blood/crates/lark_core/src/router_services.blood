@@ -1,0 +1,1152 @@
+/// Timers, clock ticks, remote manager, Delta Chat, models, Brain streaming, and RouterToolHost.
+namespace lark_core
+
+// ---- Timers, Clock Tick, Captures, Remote, Delta Chat, Models facade --------
+
+/// Lists active timers for `station_id` (or all household timers if `.None`).
+pub fn Router.timer_list(
+    r: Router,
+    station_id: Option<str> = .None,
+    now_ms_opt: Option<i64> = .None,
+) -> Vec<TimerState> needs { std.sys.Fs, std.sys.Clock } fails { TimerError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    Shared.with_mutex(r.state) { mut st =>
+        st.timers.list(mut st.db, station_id, now_ms)?
+    }
+}
+
+/// Sets a timer (with 2-min household dedup and caps) and notifies SSE subscribers.
+pub fn Router.timer_set(
+    r: Router,
+    input: SetTimerInput,
+    now_ms_opt: Option<i64> = .None,
+) -> TimerState needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { TimerError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let ts = Shared.with_mutex(r.state) { mut st =>
+        st.timers.set(mut st.db, input, now_ms)?
+    }
+    r.refresh_station("")
+    ts
+}
+
+/// Updates an existing household timer and notifies SSE subscribers.
+pub fn Router.timer_update(
+    r: Router,
+    id: str,
+    station_id: str,
+    edit: TimerEdit,
+    now_ms_opt: Option<i64> = .None,
+) -> TimerState needs { std.sys.Fs, std.sys.Clock } fails { TimerError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let ts = Shared.with_mutex(r.state) { mut st =>
+        st.timers.update(mut st.db, id, station_id, edit, now_ms)?
+    }
+    r.refresh_station("")
+    ts
+}
+
+/// Cancels one or all household timers and notifies SSE subscribers.
+pub fn Router.timer_cancel(
+    r: Router,
+    station_id: str,
+    id: Option<str>,
+    all: bool,
+    now_ms_opt: Option<i64> = .None,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { TimerError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let ids = Shared.with_mutex(r.state) { mut st =>
+        st.timers.cancel(mut st.db, station_id, id, all, now_ms)?
+    }
+    if !ids.is_empty() {
+        r.refresh_station("")
+    }
+    ids
+}
+
+/// Claims all due timers via `TimerScheduler.tick_due`, reschedules recurring timers,
+/// shows full-face `TimerAlert` (`00:00 · <LABEL>`) + chime/speech on recipient terminal(s).
+pub fn Router.tick_timers(
+    r: Router,
+    now_ms_opt: Option<i64> = .None,
+) -> Vec<Timer>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel }
+    fails { TimerError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let fired = Shared.with_mutex(r.state) { mut st =>
+        st.timers.tick_due(mut st.db, now_ms)?
+    }
+    if !fired.is_empty() {
+        r.metrics.timers_fired_total.add(fired.len())
+        let _ = r.notifier.notify()
+    }
+    for t in fired {
+        let target_tids: Vec<str> = match r.terminal_for_station(t.station_id) {
+            .Some(tid) => [tid],
+            .None => Shared.with_mutex(r.state) { mut st =>
+                let all: Vec<str> = []
+                st.terminals.for_each { tid, _term => all.push(tid.clone()) }
+                all
+            },
+        }
+        let alert_label = if t.label.trim().is_empty() { "TIMER DONE" } else { std.text.upper(t.label.trim()) }
+        let chime_kind = if t.chime == "tap" {
+            lark_edge.ChimeKind.Tap
+        } else if t.chime == "think" {
+            lark_edge.ChimeKind.Think
+        } else if t.chime == "intercom" {
+            lark_edge.ChimeKind.Intercom
+        } else {
+            lark_edge.ChimeKind.Celebrate
+        }
+        for tid in target_tids {
+            let alert_effects: Vec<UiEffect> = []
+            Shared.with_mutex(r.state) { mut st =>
+                if st.terminals.remove(tid) is .Some(term) {
+                    transition_mode(
+                        mut term,
+                        TerminalMode.TimerAlert { label: alert_label.clone(), remaining: "00:00", ringing: true },
+                        "timer_fired",
+                        mut alert_effects,
+                    )
+                    emit_render_timer_alert(term, alert_label, "00:00", true, mut alert_effects)
+                    alert_effects.push(UiEffect.Chime { terminal_id: tid.clone(), kind: chime_kind })
+                    st.terminals.insert(tid.clone(), move term)
+                }
+            }
+            apply_ui_effects(r, alert_effects)
+            if !t.notes.is_empty() {
+                let tune = timer_notes_to_tune(t.notes.view_of())
+                if !tune.is_empty() {
+                    if (try r.audio_tune(t.station_id, TIMER_TUNE_TEMPO.to_i64(), "chime", tune.view_of(), .Some(t.label.clone()))) is .Err(_) { () }
+                }
+            }
+            if !t.wake_agent && !t.say.trim().is_empty() {
+                let _ = r.speak_phrase(tid, t.say, .Some(now_ms))
+            }
+        }
+    }
+    fired
+}
+
+/// Restores persisted timers on startup: deletes stale expired one-shot timers and
+/// advances missed recurring timers to their next future occurrence.
+pub fn Router.restore_timers(
+    r: Router,
+    now_ms_opt: Option<i64> = .None,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { TimerError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    Shared.with_mutex(r.state) { mut st =>
+        st.timers.restore(mut st.db, now_ms)?
+    }
+}
+
+/// 1-second daemon tick: fires due timers, expires timed `Custom` cards / `LED`s,
+/// and redraws Idle instrument faces when the clock minute or timer countdown changes.
+/// Returns any fired timers so the daemon tick loop can run `wake_timer` for `wake_agent` ones.
+pub fn Router.tick_clock_and_timers(
+    r: Router,
+    background: bool = true,
+    now_ms_opt: Option<i64> = .None,
+) -> Vec<Timer> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let fired: Vec<Timer> = (try r.tick_timers(.Some(now_ms))).ok() ?? []
+
+    let effects: Vec<UiEffect> = []
+    let cur_min = now_ms / 60_000i64
+    Shared.with_mutex(r.state) { mut st =>
+        if st.closed { return }
+        let env = build_ui_env(st, now_ms)
+        let tids: Vec<str> = []
+        st.terminals.for_each { tid, _t => tids.push(tid.clone()) }
+        for tid in tids {
+            let .Some(t) = st.terminals.remove(tid) else { continue }
+            // Expire timed LED overrides.
+            if t.led_expires_ms is .Some(exp) && now_ms >= exp {
+                t.led_expires_ms = .None
+                if t.capabilities.led {
+                    effects.push(UiEffect.Led {
+                        terminal_id: tid.clone(),
+                        cmd: lark_edge.LedCommand { mode: lark_edge.LedMode.Off },
+                    })
+                }
+            }
+            // Expire timed non-takeover card banners back to Idle clock face, or tick clock above active banner.
+            if t.mode is .Custom { .. } {
+                if t.custom_expires_ms is .Some(exp) && now_ms >= exp {
+                    transition_mode(mut t, TerminalMode.Idle, "custom_expired", mut effects)
+                    emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+                    effects.push(UiEffect.Notify)
+                } else if !t.capabilities.native_ui && cur_min != t.last_clock_min {
+                    emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+                }
+                st.terminals.insert(tid.clone(), move t)
+                continue
+            }
+            if !(t.mode is .Idle) {
+                st.terminals.insert(tid.clone(), move t)
+                continue
+            }
+            if background {
+                let sleeping = match t.telemetry { .Some(tel) => tel.sleeping, .None => false }
+                if sleeping {
+                    st.terminals.insert(tid.clone(), move t)
+                    continue
+                }
+            }
+            if !t.capabilities.native_ui {
+                let next_cap = timer_countdown_pill(mut st.db, now_ms)
+                if next_cap != t.idle_caption || cur_min != t.last_clock_min {
+                    emit_render_home(mut st.db, mut t, LiveStatus.Idle, .None, env, mut effects)
+                }
+            }
+            st.terminals.insert(tid.clone(), move t)
+        }
+    }
+    if !effects.is_empty() {
+        apply_ui_effects(r, effects)
+    }
+    fired
+}
+
+/// Verifies a scoped remote bearer/cookie token in constant time.
+pub fn Router.remote_verify_token(r: Router, raw: str) -> Option<RemoteTokenScope> {
+    Shared.with_mutex(r.state) { mut st =>
+        st.remote.verify_token(raw)
+    }
+}
+
+/// Issues a local `/remote?token=...` link scoped to the household.
+pub fn Router.remote_issue_local(
+    r: Router,
+    contact: str,
+    contact_name: str,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { RemoteError } {
+    Shared.with_mutex(r.state) { mut st =>
+        st.remote.issue_local(mut st.db, lark_db.HOUSEHOLD_SCOPE, contact, contact_name)?
+    }
+}
+
+/// Issues a full clickable `https://<route>.opentunnel.xyz/remote?token=...` household link.
+pub fn Router.remote_issue(
+    r: Router,
+    contact: str,
+    contact_name: str,
+    now_ms_opt: Option<i64> = .None,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { RemoteError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let plan = Shared.with_mutex(r.state) { mut st =>
+        st.remote.plan_issue(mut st.db, lark_db.HOUSEHOLD_SCOPE, contact, contact_name)?
+    }
+    let url = match plan {
+        .Ready { url } => url.clone(),
+        .Create { bin, args, .. } => {
+            let res = run_opentunnel(bin, args.view_of())
+            Shared.with_mutex(r.state) { mut st =>
+                st.remote.complete_issue(mut st.db, plan, res, contact, contact_name, now_ms)?
+            }
+        }
+        .Update { bin, args, .. } => {
+            let res = run_opentunnel(bin, args.view_of())
+            Shared.with_mutex(r.state) { mut st =>
+                st.remote.complete_issue(mut st.db, plan, res, contact, contact_name, now_ms)?
+            }
+        }
+    }
+    let _ = r.notifier.notify()
+    url
+}
+
+/// Revokes a household remote contact token and notifies SSE listeners.
+pub fn Router.remote_revoke(r: Router, contact: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { RemoteError } {
+    let left = Shared.with_mutex(r.state) { mut st =>
+        st.remote.revoke(mut st.db, lark_db.HOUSEHOLD_SCOPE, contact)?
+    }
+    let _ = r.notifier.notify()
+    left
+}
+
+/// Lists active/persisted OpenTunnel routes.
+pub fn Router.remote_list_tunnels(r: Router) -> Vec<TunnelInfo> {
+    Shared.with_mutex(r.state) { mut st =>
+        st.remote.list_tunnels()
+    }
+}
+
+// ---- Single Household Delta Chat facade -------------------------------------
+
+/// Returns the household Delta Chat pairing QR invite URL (cached `dc_pairing_qr` meta or native `blood_dc.db`).
+pub fn Router.dc_pairing_qr(r: Router) -> str needs { std.sys.Fs } fails { DeltaChatError } {
+    Shared.with_mutex(r.state) { mut st =>
+        let cached = ((try st.db.get_meta("dc_pairing_qr")).ok() ?? .None) ?? ""
+        if !cached.is_empty() {
+            return cached
+        }
+        let .Some(dc) = st.dc else {
+            fail DeltaChatError { msg: "Delta Chat unavailable" }
+        }
+        dc.get_pairing_qr()?
+    }
+}
+
+/// Lists verified human contacts paired with the household Delta Chat bot.
+pub fn Router.dc_list_contacts(r: Router) -> Vec<DcContact> needs { std.sys.Fs } fails { DeltaChatError } {
+    Shared.with_mutex(r.state) { st =>
+        let .Some(dc) = st.dc else {
+            fail DeltaChatError { msg: "Delta Chat unavailable" }
+        }
+        dc.list_paired_contacts()?
+    }
+}
+
+/// Unpairs a Delta Chat contact from the household bot and revokes its remote token.
+pub fn Router.dc_unpair_contact(r: Router, contact_id: i64) needs { std.sys.Fs, std.sys.Process } fails { DeltaChatError } {
+    let key_opt = Shared.with_mutex(r.state) { st =>
+        let .Some(dc) = st.dc else {
+            fail DeltaChatError { msg: "Delta Chat unavailable" }
+        }
+        dc.unpair_contact(contact_id)?
+    }
+    if key_opt is .Some(k) {
+        if (try r.remote_revoke(k)) is .Err(_) { () }
+    }
+    let _ = r.notifier.notify()
+}
+
+/// Fires a `wake_agent` timer by running a household LLM turn with an `Event:` prompt.
+pub fn Router.wake_timer(
+    r: Router,
+    timer: Timer,
+    now_ms_opt: Option<i64> = .None,
+) -> Option<str>
+    needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks, onnx.GpuAccel } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let .Some(tid) = r.terminal_for_station(timer.station_id) else { return .None }
+    let fallback = if timer.say.trim().is_empty() { timer.label.clone() } else { timer.say.clone() }
+    let event_desc = if timer.say.is_empty() {
+        "timer \"${state_value(timer.label)}\" fired"
+    } else {
+        "timer \"${state_value(timer.label)}\" fired: ${state_value(timer.say)}"
+    }
+    let active_pb = r.media_playback_snapshot()
+    let prompt: str = Shared.with_mutex(r.state) { mut st =>
+        let st_opt = (try st.db.get_station(timer.station_id)).ok() ?? .None
+        format_turn_prompt(
+            mut st.db,
+            TurnPromptInput {
+                text: "",
+                station: st_opt,
+                event: .Some(event_desc.clone()),
+                active_playback: active_pb.clone(),
+            },
+            st.terminals.get_view(tid),
+            st.weather.clone(),
+            now_ms,
+            st.tz_offset_secs,
+            st.tz_name,
+        )
+    }
+    let spoken = match (try r.run_brain_prompt(timer.station_id, prompt, .Some(now_ms))) {
+        .Ok(raw) => {
+            let clean = lark_dsp.sanitize_speech(raw)
+            if clean.is_empty() { fallback } else { clean }
+        }
+        .Err(_) => fallback,
+    }
+    let _ = r.speak_phrase(tid, spoken, .Some(now_ms))
+    .Some(spoken)
+}
+
+/// Returns active LLM model configuration view without contending with active LLM turns.
+pub fn Router.get_models(r: Router) -> lark_llm.ModelConfigView needs { std.sys.Fs } fails { lark_llm.LlmError } {
+    Shared.with_mutex(r.state) { mut st =>
+        lark_llm.load_model_config(mut st.db, st.env_models)?
+    }
+}
+
+/// Evaluates non-secret LLM provider authentication health for the attached `Brain`
+/// (hot-reloading `opencode.db` / `auth.json` if modified on disk, never blocked by active turns).
+pub fn Router.auth_health(r: Router) -> Option<lark_llm.AuthHealthSummary> needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms = wall_now_ms()
+    Shared.with_mutex(r.state) { mut st =>
+        let auth_opt = std.mem.replace(mut st.auth_store, .None)
+        match move auth_opt {
+            .Some(auth) => {
+                let mv = (try lark_llm.load_model_config(mut st.db, st.env_models)).ok() ?? lark_llm.ModelConfigView {
+                    primary: lark_llm.DEFAULT_PRIMARY,
+                    fallback: lark_llm.DEFAULT_FALLBACK,
+                    deep: lark_llm.DEFAULT_DEEP,
+                    defaults: lark_llm.default_model_specs(),
+                    overrides: lark_llm.ModelOverrides {},
+                }
+                let providers: Vec<str> = []
+                if (try lark_llm.parse_model_spec(mv.primary)).ok() is .Some(m) { providers.push(m.provider_id) }
+                if (try lark_llm.parse_model_spec(mv.fallback)).ok() is .Some(m) { providers.push(m.provider_id) }
+                if (try lark_llm.parse_model_spec(mv.deep)).ok() is .Some(m) { providers.push(m.provider_id) }
+                let summary = auth.health_summary(now_ms, providers.view_of())
+                st.auth_store = .Some(move auth)
+                .Some(summary)
+            }
+            .None => .None,
+        }
+    }
+}
+
+/// Updates persisted LLM model overrides and notifies SSE listeners.
+pub fn Router.set_models(r: Router, patch: lark_llm.ModelPatch) -> lark_llm.ModelConfigView needs { std.sys.Fs } fails { lark_llm.LlmError } {
+    let view = Shared.with_mutex(r.state) { mut st =>
+        lark_llm.save_model_patch_with_defaults(mut st.db, st.env_models, patch)?
+    }
+    let _ = r.notifier.notify()
+    view
+}
+
+/// Resets the shared household conversation session.
+pub fn Router.reset_session(r: Router) needs { std.sys.Fs } fails { lark_llm.LlmError } {
+    // Strict lock order: brain_slot -> state (matches run_brain_prompt -> ToolHost).
+    Shared.with_mutex(r.brain_slot) { mut bs =>
+        Shared.with_mutex(r.state) { mut st =>
+            let b_slot = std.mem.replace(mut bs.brain, .None)
+            match move b_slot {
+                .Some(b) => {
+                    let res = try b.reset_session(mut st.db)
+                    let prev = std.mem.replace(mut bs.brain, .Some(move b))
+                    if move prev is .Some(extra) { lark_llm.Brain.close(move extra) }
+                    if res is .Err(e) { fail e }
+                }
+                .None => {
+                    match (try st.db.delete_session(lark_db.HOUSEHOLD_SCOPE)) {
+                        .Ok(_) => (),
+                        .Err(e) => fail lark_llm.LlmError.Db { msg: std.text.show(e) },
+                    }
+                }
+            }
+        }
+    }
+    let _ = r.notifier.notify()
+}
+
+/// Runs a formatted prompt through the shared household `lark_llm.Brain` and returns full
+/// `TurnResult` telemetry (`model`, `llm_first_ms`, `llm_total_ms`, `steps`, `failed_over`).
+/// For file-backed SQLite WAL databases, forks a per-turn `Brain` handle (sharing `WebCache`)
+/// and releases `r.brain_slot` BEFORE network/tool I/O so all stations run concurrently;
+/// merges refreshed auth & session history back under `r.brain_slot` on completion.
+@derive(Copy, Eq)
+pub struct BrainPromptOptions {
+    pub persist_session: bool = true,
+    pub is_private: bool = false,
+}
+
+pub fn Router.run_brain_prompt_streaming_result(
+    r: Router,
+    station_id: str,
+    prompt: str,
+    now_ms_opt: Option<i64>,
+    cancel: Option<std.tasks.CancelToken>,
+    on_delta: str -> (),
+    options: BrainPromptOptions = BrainPromptOptions {},
+) -> lark_llm.TurnResult
+    needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { lark_llm.LlmError } {
+    let persist_session = options.persist_session
+    let is_private = options.is_private
+    if cancel is .Some(ctok) && ctok.is_cancelled() {
+        fail lark_llm.LlmError.Cancelled
+    }
+    let now_ms = now_ms_opt ?? wall_now_ms()
+
+    // Briefly inspect brain_slot: file-backed WAL databases unlock parallel multi-room turns.
+    let db_path: str = ""
+    let prep: Result<Option<lark_llm.Brain>, lark_llm.LlmError> =
+        Shared.with_mutex(r.brain_slot) { mut bs =>
+            if cancel is .Some(ctok) && ctok.is_cancelled() {
+                return .Err(lark_llm.LlmError.Cancelled)
+            }
+            let brain_opt = std.mem.replace(mut bs.brain, .None)
+            let .Some(brain) = move brain_opt else {
+                return .Err(lark_llm.LlmError.ToolInput { msg: "LLM brain is not attached" })
+            }
+            let can_parallel = !bs.db_path.is_empty() && bs.db_path != ":memory:"
+            let forked: Option<lark_llm.Brain> = if can_parallel {
+                .Some(brain.fork_for_turn())
+            } else {
+                .None
+            }
+            db_path = bs.db_path.clone()
+            let pb = std.mem.replace(mut bs.brain, .Some(move brain))
+            if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
+            .Ok(move forked)
+        }
+    let forked_opt: Option<lark_llm.Brain> = match move prep {
+        .Ok(opt) => move opt,
+        .Err(e) => fail e,
+    }
+
+    if move forked_opt is .Some(turn_brain) {
+        let turn_db = match (try lark_db.LarkDb.open(db_path)) {
+            .Ok(d) => move d,
+            .Err(e) => {
+                lark_llm.Brain.close(move turn_brain)
+                fail lark_llm.LlmError.Db { msg: std.text.show(e) }
+            }
+        }
+        let turn_res = try turn_brain.run_turn(
+            lark_llm.TurnInput {
+                station_id: station_id.clone(),
+                text: prompt.clone(),
+                now_ms: .Some(now_ms),
+                is_private,
+                persist_session,
+            },
+            mut turn_db,
+            cancel,
+            on_delta,
+        )
+        lark_db.LarkDb.close(move turn_db)
+        let auth_copy = turn_brain.auth.clone()
+        Shared.with_mutex(r.brain_slot) { mut bs =>
+            let brain_opt = std.mem.replace(mut bs.brain, .None)
+            if move brain_opt is .Some(brain) {
+                if persist_session {
+                    brain.merge_turn_state(turn_brain)
+                } else {
+                    brain.auth = turn_brain.auth.clone()
+                }
+                let pb = std.mem.replace(mut bs.brain, .Some(move brain))
+                if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
+            }
+        }
+        lark_llm.Brain.close(move turn_brain)
+        Shared.with_mutex(r.state) { mut st =>
+            st.auth_store = .Some(move auth_copy)
+        }
+        return match turn_res {
+            .Ok(out) => out,
+            .Err(e) => fail e,
+        }
+    }
+
+    // In-memory DB fallback (unit tests): keep serialized execution over `bs.turn_db`.
+    let (res, refreshed_auth): (Result<lark_llm.TurnResult, lark_llm.LlmError>, Option<lark_llm.AuthStore>) =
+        Shared.with_mutex(r.brain_slot) { mut bs =>
+            if cancel is .Some(ctok) && ctok.is_cancelled() {
+                return (.Err(lark_llm.LlmError.Cancelled), .None)
+            }
+            let brain_opt = std.mem.replace(mut bs.brain, .None)
+            let .Some(brain) = move brain_opt else {
+                return (.Err(lark_llm.LlmError.ToolInput { msg: "LLM brain is not attached" }), .None)
+            }
+            let db_opt = std.mem.replace(mut bs.turn_db, .None)
+            let turn_db_res: Result<lark_db.LarkDb, lark_llm.LlmError> = match move db_opt {
+                .Some(existing) => .Ok(move existing),
+                .None => match (try lark_db.LarkDb.open_memory()) {
+                    .Ok(d) => .Ok(move d),
+                    .Err(e) => .Err(lark_llm.LlmError.Db { msg: std.text.show(e) }),
+                },
+            }
+            let turn_db = match move turn_db_res {
+                .Ok(d) => move d,
+                .Err(e) => {
+                    let pb = std.mem.replace(mut bs.brain, .Some(move brain))
+                    if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
+                    return (.Err(e), .None)
+                }
+            }
+            let turn_res = try brain.run_turn(
+                lark_llm.TurnInput {
+                    station_id: station_id.clone(),
+                    text: prompt.clone(),
+                    now_ms: .Some(now_ms),
+                    is_private,
+                    persist_session,
+                },
+                mut turn_db,
+                cancel,
+                on_delta,
+            )
+            let auth_copy = brain.auth.clone()
+            let pd = std.mem.replace(mut bs.turn_db, .Some(move turn_db))
+            if move pd is .Some(ed) { lark_db.LarkDb.close(move ed) }
+            let pb = std.mem.replace(mut bs.brain, .Some(move brain))
+            if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
+            (turn_res, .Some(auth_copy))
+        }
+    if refreshed_auth is .Some(auth) {
+        Shared.with_mutex(r.state) { mut st =>
+            st.auth_store = .Some(move auth)
+        }
+    }
+    match res {
+        .Ok(out) => out,
+        .Err(e) => fail e,
+    }
+}
+
+/// Runs a formatted prompt through the shared household `lark_llm.Brain`,
+/// forwarding streaming SSE text deltas to `on_delta` with immediate `cancel` support.
+pub fn Router.run_brain_prompt_streaming(
+    r: Router,
+    station_id: str,
+    prompt: str,
+    now_ms_opt: Option<i64>,
+    cancel: Option<std.tasks.CancelToken>,
+    on_delta: str -> (),
+) -> str
+    needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { lark_llm.LlmError } {
+    r.run_brain_prompt_streaming_result(station_id, prompt, now_ms_opt, cancel, on_delta)?.text
+}
+
+/// Runs a formatted prompt through the attached shared household `lark_llm.Brain`.
+pub fn Router.run_brain_prompt(
+    r: Router,
+    station_id: str,
+    prompt: str,
+    now_ms_opt: Option<i64> = .None,
+) -> str
+    needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { lark_llm.LlmError } {
+    r.run_brain_prompt_streaming(station_id, prompt, now_ms_opt, .None) { _delta => () }?
+}
+
+/// Commits a matched preemptive speculation's messages into the shared household `Brain` session.
+pub fn Router.commit_preemptive_session(
+    r: Router,
+    session_id: str,
+    messages: Vec<lark_llm.ChatMessage>,
+) {
+    if session_id.trim().is_empty() || messages.is_empty() {
+        return
+    }
+    Shared.with_mutex(r.brain_slot) { mut bs =>
+        let brain_opt = std.mem.replace(mut bs.brain, .None)
+        if move brain_opt is .Some(brain) {
+            brain.append_session_messages(session_id, messages)
+            let pb = std.mem.replace(mut bs.brain, .Some(move brain))
+            if move pb is .Some(eb) { lark_llm.Brain.close(move eb) }
+        }
+    }
+}
+
+/// TTL (ms) for cached LAN cast-device discovery results in `Router.media_discover_cached`.
+pub const MEDIA_DISCOVER_CACHE_TTL_MS: i64 = 15_000i64
+
+priv const META_MEDIA_DISCOVER_MS: str = "media_discover_cache_ms"
+priv const META_MEDIA_DISCOVER_JSON: str = "media_discover_cache_json"
+
+/// Returns LAN cast devices as JSON, serving a 15-second cached result unless `force` is true.
+pub fn Router.media_discover_cached(
+    r: Router,
+    timeout_ms: u64 = 1800u64,
+    force: bool = false,
+    now_ms_opt: Option<i64> = .None,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    if !force {
+        let cached: Option<str> = Shared.with_mutex(r.state) { mut st =>
+            let ts_str = ((try st.db.get_meta(META_MEDIA_DISCOVER_MS)).ok() ?? .None) ?? ""
+            let .Some(ts_ms) = parse_i64_opt(ts_str) else { return .None }
+            if now_ms < ts_ms || (now_ms - ts_ms) > MEDIA_DISCOVER_CACHE_TTL_MS {
+                return .None
+            }
+            (try st.db.get_meta(META_MEDIA_DISCOVER_JSON)).ok() ?? .None
+        }
+        if cached is .Some(json) && !json.is_empty() {
+            return json
+        }
+    }
+    let devs = r.discover_cast_devices(timeout_ms)
+    let json = std.json.encode(devs)
+    let stored_at = now_ms_opt ?? wall_now_ms()
+    Shared.with_mutex(r.state) { mut st =>
+        if (try st.db.set_meta(META_MEDIA_DISCOVER_MS, "${stored_at}")) is .Err(_) { () }
+        if (try st.db.set_meta(META_MEDIA_DISCOVER_JSON, json.clone())) is .Err(_) { () }
+    }
+    json
+}
+
+/// Runs a text question against the shared household brain (optional `station_id` context).
+pub fn Router.ask(
+    r: Router,
+    question: str,
+    station_id: Option<str> = .None,
+    speaker: Option<str> = .None,
+    now_ms_opt: Option<i64> = .None,
+    is_private: bool = false,
+) -> str
+    needs { http.Client, lark_llm.ToolHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { lark_llm.LlmError } {
+    let now_ms = now_ms_opt ?? wall_now_ms()
+    let eff_sid = station_id ?? lark_db.HOUSEHOLD_SCOPE
+    let active_pb = r.media_playback_snapshot()
+    let prompt: str = Shared.with_mutex(r.state) { mut st =>
+        let st_opt: Option<lark_db.Station> = if eff_sid != lark_db.HOUSEHOLD_SCOPE {
+            (try st.db.get_station(eff_sid)).ok() ?? .None
+        } else {
+            .None
+        }
+        let tid_opt: Option<str> = .None
+        if st_opt is .Some(s) {
+            let sid_low = std.text.lower(s.id)
+            st.terminals.for_each { tid, t =>
+                if tid_opt.is_none() && std.text.lower(t.station_id) == sid_low {
+                    tid_opt = .Some(tid.clone())
+                }
+            }
+        }
+        let term_v: Option<view TerminalState> = match tid_opt {
+            .Some(tid) => st.terminals.get_view(tid),
+            .None => .None,
+        }
+        format_turn_prompt(
+            mut st.db,
+            TurnPromptInput {
+                text: question.clone(),
+                station: st_opt,
+                speaker: speaker.clone(),
+                is_private,
+                active_playback: active_pb.clone(),
+            },
+            term_v,
+            st.weather.clone(),
+            now_ms,
+            st.tz_offset_secs,
+            st.tz_name,
+        )
+    }
+    r.run_brain_prompt_streaming_result(eff_sid, prompt, .Some(now_ms), .None, { _ => () }, BrainPromptOptions { persist_session: true, is_private })?.text
+}
+
+// ---- lark_llm.ToolHost live Router layer ------------------------------------
+
+priv fn timer_edit_from_llm(edit: lark_llm.TimerEdit) -> TimerEdit {
+    TimerEdit {
+        in_seconds: edit.in_seconds,
+        at: edit.at.clone(),
+        label: edit.label.clone(),
+        say: edit.say.clone(),
+        chime: edit.chime.clone(),
+        wake_agent: edit.wake_agent,
+        notes: edit.notes.clone(),
+        r#recur: edit.r#recur.clone(),
+    }
+}
+
+/// Wraps a shared `Router` handle in a `Portable + Shareable` mutex box for `RouterToolHost`.
+pub fn Router.tool_host_box(r: Router) -> Shared<Mutex<Option<Router>>> {
+    Shared.new_mutex(.Some(r.share()))
+}
+
+priv fn share_router_box(rbox: view Shared<Mutex<Option<Router>>>) -> Option<Router> {
+    Shared.with_mutex(rbox) { mut opt =>
+        match opt {
+            .Some(r) => .Some(r.share()),
+            .None => .None,
+        }
+    }
+}
+
+priv fn release_router_box(move rbox: Shared<Mutex<Option<Router>>>) needs { std.sys.Fs, std.sys.Net } {
+    Shared.release_mutex_with(move rbox) { move opt =>
+        if move opt is .Some(r) { Router.release(move r) }
+    }
+}
+
+/// Live `lark_llm.ToolHost` layer driving `Router` and `Edge` directly from native LLM tool calls.
+pub layer RouterToolHost(move router_box: Shared<Mutex<Option<Router>>>): lark_llm.ToolHost
+    needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns, std.sys.Process, std.tasks.Tasks, onnx.GpuAccel } {
+    defer release_router_box(move router_box)
+
+    fn on_emit(event: lark_llm.EmitEvent) fails { lark_llm.LlmError } {
+        let .Some(say) = event.say else { return }
+        let .Some(router) = share_router_box(router_box) else { return }
+        defer Router.release(move router)
+        let target = match event.to {
+            .Some(t) => t.clone(),
+            .None => "all",
+        }
+        let _ = router.deliver_intercom(IntercomRequest {
+            from_label: "",
+            from_station_id: .None,
+            target,
+            message: say.clone(),
+        })
+    }
+
+    fn on_tool_phase(station_id: str, phase: str) {
+        let .Some(router) = share_router_box(router_box) else { return }
+        defer Router.release(move router)
+        router.on_tool_phase(station_id, phase)
+    }
+
+    fn audio_metronome(station_id: str, bpm: i64, beats: i64, duration_s: i64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        match (try router.audio_metronome(station_id, bpm, beats, duration_s)) {
+            .Ok(j) => j,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+    }
+
+    fn audio_tune(station_id: str, tempo: i64, style: str, notes: [lark_llm.TuneNote], title: Option<str>) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let dsp_notes: Vec<lark_dsp.NoteEvent> = Vec.with_capacity(notes.len())
+        for i in 0u64..notes.len() {
+            dsp_notes.push(lark_dsp.NoteEvent { note: notes[i].note.clone(), beats: notes[i].beats })
+        }
+        match (try router.audio_tune(station_id, tempo, style, dsp_notes.view_of(), title)) {
+            .Ok(j) => j,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+    }
+
+    fn audio_ambient(station_id: str, kind: str, duration_s: i64, sleep_dim: bool) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        match (try router.audio_ambient(station_id, kind, duration_s, sleep_dim)) {
+            .Ok(j) => j,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+    }
+
+    fn audio_stop(station_id: str) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        match (try router.audio_stop(station_id)) {
+            .Ok(j) => j,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+    }
+
+    fn display_card(station_id: str, card: lark_llm.DisplayCard, duration_s: f64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        router.display_card(station_id, card, duration_s)
+    }
+
+    fn display_choice(station_id: str, choice: lark_llm.DisplayChoice, duration_s: f64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        router.display_choice(station_id, choice, duration_s)
+    }
+
+    fn display_checklist(station_id: str, list: lark_llm.DisplayChecklist, duration_s: f64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        router.display_checklist(station_id, list, duration_s)
+    }
+
+    fn display_canvas(station_id: str, canvas: lark_llm.DisplayCanvas, duration_s: f64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        router.display_canvas(station_id, canvas, duration_s)
+    }
+
+    fn display_brightness(station_id: str, level: i64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        router.display_brightness(station_id, level)
+    }
+
+    fn display_clear(station_id: str) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        router.display_clear(station_id)
+    }
+
+    fn led_set(station_id: str, cmd: lark_llm.LedCommand, duration_s: Option<f64>) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        router.led_set(station_id, cmd, duration_s)
+    }
+
+    fn timer_list(_station_id: str) -> Option<str> fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else { return .None }
+        defer Router.release(move router)
+        let list = match (try router.timer_list(.None)) {
+            .Ok(v) => v,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.msg },
+        }
+        let w = std.json.Writer.new()
+        w.begin_array()
+        for t in list {
+            write_timer_state_json(mut w, t)
+        }
+        w.end_array()
+        .Some(w.finish())
+    }
+
+    fn timer_set(station_id: str, edit: lark_llm.TimerEdit) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let res = match (try router.timer_set(SetTimerInput { station_id: station_id.clone(), edit: timer_edit_from_llm(edit) })) {
+            .Ok(ts) => ts,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.msg },
+        }
+        res.to_json()
+    }
+
+    fn timer_update(id: str, station_id: str, edit: lark_llm.TimerEdit) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let res = match (try router.timer_update(id, station_id, timer_edit_from_llm(edit))) {
+            .Ok(ts) => ts,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.msg },
+        }
+        res.to_json()
+    }
+
+    fn timer_cancel(station_id: str, id: Option<str>, all: bool) -> Vec<str> fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        match (try router.timer_cancel(station_id, id, all)) {
+            .Ok(ids) => ids,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.msg },
+        }
+    }
+
+    fn terminal_for_station(station_id: str) -> Option<str> {
+        let .Some(router) = share_router_box(router_box) else { return .None }
+        defer Router.release(move router)
+        router.terminal_for_station(station_id)
+    }
+
+    fn hardware_info(terminal_id: str) -> Option<lark_llm.HardwareInfo> {
+        let .Some(router) = share_router_box(router_box) else { return .None }
+        defer Router.release(move router)
+        let .Some(hw) = router.hardware_info(terminal_id) else { return .None }
+        let caps_json = std.json.encode(hw.capabilities)
+        let sens_json: Option<str> = match hw.sensors {
+            .Some(s) => {
+                let w = std.json.Writer.new()
+                write_sensors_json(mut w, s)
+                .Some(w.finish())
+            }
+            .None => .None,
+        }
+        .Some(lark_llm.HardwareInfo {
+            online: hw.online,
+            capabilities_json: caps_json,
+            sensors_json: sens_json,
+        })
+    }
+
+    fn set_volume(terminal_id: str, volume: i64) -> bool {
+        let .Some(router) = share_router_box(router_box) else { return false }
+        defer Router.release(move router)
+        router.set_volume(terminal_id, volume)
+        true
+    }
+
+    fn refresh_station(station_id: str) {
+        let .Some(router) = share_router_box(router_box) else { return }
+        defer Router.release(move router)
+        router.refresh_station(station_id)
+    }
+
+    fn on_memory_change() {
+        let .Some(router) = share_router_box(router_box) else { return }
+        defer Router.release(move router)
+        let _ = router.notify()
+    }
+
+    fn on_station_updated(_session_id: str, station: lark_db.Station) {
+        let .Some(router) = share_router_box(router_box) else { return }
+        defer Router.release(move router)
+        router.refresh_station(station.id)
+    }
+
+    fn on_household_updated(_household: lark_db.HouseholdSettings) {
+        let .Some(router) = share_router_box(router_box) else { return }
+        defer Router.release(move router)
+        let _ = router.notify()
+    }
+
+    fn media_search(query: str, limit: u64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let res = match (try router.media_search(query, limit)) {
+            .Ok(r) => r,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+        std.json.encode(res)
+    }
+
+    fn media_play(req: lark_llm.MediaToolPlayRequest) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let pb = match (try router.media_play(MediaPlayRequest {
+            query: req.query.clone(),
+            imdb_id: req.imdb_id.clone(),
+            kind: req.kind.clone(),
+            title: req.title.clone(),
+            season: req.season,
+            episode: req.episode,
+            url: req.url.clone(),
+            subtitle_url: req.subtitle_url.clone(),
+            target: req.target.clone(),
+            station_id: req.station_id.clone(),
+            protocol: req.protocol.clone(),
+        })) {
+            .Ok(p) => p,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+        std.json.encode(pb)
+    }
+
+    fn media_control(target: str, station_id: str, action: str, value: f64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let pb = match (try router.media_control(target, station_id, action, value)) {
+            .Ok(p) => p,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+        std.json.encode(pb)
+    }
+
+    fn media_discover() -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        router.media_discover_cached(1800u64, false)
+    }
+
+    fn media_playback_snapshot() -> str {
+        let .Some(router) = share_router_box(router_box) else { return "[]" }
+        defer Router.release(move router)
+        std.json.encode(router.media_playback_snapshot())
+    }
+
+    fn youtube_search(query: str, limit: u64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let rep = match (try router.youtube_search(query, limit)) {
+            .Ok(r) => r,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+        std.json.encode(rep)
+    }
+
+    fn youtube_feed(feed: str, limit: u64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let rep = match (try router.youtube_feed(feed, limit)) {
+            .Ok(r) => r,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+        std.json.encode(rep)
+    }
+
+    fn youtube_play(req: lark_llm.YouTubeToolPlayRequest) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let pb = match (try router.youtube_play(YouTubePlayRequest {
+            video_id: req.video_id.clone(),
+            url: req.url.clone(),
+            query: req.query.clone(),
+            title: req.title.clone(),
+            start_secs: req.start_secs,
+            target: req.target.clone(),
+            station_id: req.station_id.clone(),
+            protocol: req.protocol.clone(),
+        })) {
+            .Ok(p) => p,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+        std.json.encode(pb)
+    }
+
+    fn listen_search(query: str, _limit: u64) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        std.json.encode(router.listen_search(query, ""))
+    }
+
+    fn listen_play_podcast(req: lark_llm.ListenPodcastPlayRequest) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let pb = match (try router.listen_play_podcast(PodcastPlayReq {
+            query: req.query.clone(),
+            mode: req.mode.clone(),
+            target: req.target.clone(),
+            station_id: req.station_id.clone(),
+            protocol: req.protocol.clone(),
+        })) {
+            .Ok(p) => p,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+        std.json.encode(pb)
+    }
+
+    fn listen_play_audiobook(req: lark_llm.ListenAudiobookPlayRequest) -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        let pb = match (try router.listen_play_audiobook(AudiobookPlayReq {
+            query: req.query.clone(),
+            work_id: req.work_id.clone(),
+            options: AudiobookOptions { restart: req.restart, allow_release_change: req.allow_release_change },
+            target: req.target.clone(),
+            station_id: req.station_id.clone(),
+            protocol: req.protocol.clone(),
+        })) {
+            .Ok(p) => p,
+            .Err(e) => fail lark_llm.LlmError.ToolInput { msg: e.message() },
+        }
+        std.json.encode(pb)
+    }
+
+    fn listen_history() -> str fails { lark_llm.LlmError } {
+        let .Some(router) = share_router_box(router_box) else {
+            fail lark_llm.LlmError.ToolInput { msg: "router unavailable" }
+        }
+        defer Router.release(move router)
+        std.json.encode(router.listen_history(LISTEN_HISTORY_LLM_LIMIT))
+    }
+}

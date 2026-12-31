@@ -15,8 +15,7 @@ enum {
 
 typedef struct {
     void *slots[DISPLAY_PKT_QUEUE_CAP];
-    size_t head;
-    size_t count;
+    size_t head, count;
 } display_pkt_queue_t;
 
 typedef void (*display_pkt_free_fn)(void *pkt);
@@ -41,7 +40,6 @@ static inline bool display_pkt_queue_push(display_pkt_queue_t *q, void *pkt, boo
     if (full_screen) {
         display_pkt_queue_clear(q, free_fn);
         q->slots[0] = pkt;
-        q->head = 0;
         q->count = 1;
         return true;
     }
@@ -56,7 +54,7 @@ static inline bool display_pkt_queue_push(display_pkt_queue_t *q, void *pkt, boo
 
 static inline void *display_pkt_queue_pop(display_pkt_queue_t *q)
 {
-    if (!q || q->count == 0) return NULL;
+    if (!q || !q->count) return NULL;
     void *pkt = q->slots[q->head];
     q->slots[q->head] = NULL;
     q->head = (q->head + 1) % DISPLAY_PKT_QUEUE_CAP;
@@ -79,13 +77,19 @@ typedef struct {
     uint32_t link_gen;
 } display_blit_plan_t;
 
+static inline void display_state_pack(const display_state_t *st, int32_t s[8])
+{
+    s[0] = st->dirty_bounds.x0; s[1] = st->dirty_bounds.y0;
+    s[2] = st->dirty_bounds.x1; s[3] = st->dirty_bounds.y1;
+    s[4] = (int32_t)st->dirty_rev; s[5] = st->dirty_has_rev ? 1 : 0;
+    s[6] = (int32_t)st->link_gen; s[7] = st->linked ? 1 : 0;
+}
+
 static inline void display_state_set_link(display_state_t *st, bool connected)
 {
     if (!st) return;
-    int32_t s[8] = {
-        st->dirty_bounds.x0, st->dirty_bounds.y0, st->dirty_bounds.x1, st->dirty_bounds.y1,
-        (int32_t)st->dirty_rev, st->dirty_has_rev ? 1 : 0, (int32_t)st->link_gen, st->linked ? 1 : 0,
-    };
+    int32_t s[8];
+    display_state_pack(st, s);
     lark_fw_display_state_set_link(s, 8, connected);
     st->dirty_bounds = (frame_bounds_t){ s[0], s[1], s[2], s[3] };
     st->dirty_rev = (uint16_t)s[4];
@@ -97,10 +101,8 @@ static inline void display_state_set_link(display_state_t *st, bool connected)
 static inline bool display_state_note_frame(display_state_t *st, uint32_t pkt_gen, uint16_t rev_lo)
 {
     if (!st) return false;
-    int32_t s[8] = {
-        st->dirty_bounds.x0, st->dirty_bounds.y0, st->dirty_bounds.x1, st->dirty_bounds.y1,
-        (int32_t)st->dirty_rev, st->dirty_has_rev ? 1 : 0, (int32_t)st->link_gen, st->linked ? 1 : 0,
-    };
+    int32_t s[8];
+    display_state_pack(st, s);
     bool ok = lark_fw_display_state_note_frame(s, 8, pkt_gen, rev_lo);
     st->dirty_rev = (uint16_t)s[4];
     st->dirty_has_rev = s[5] != 0;
@@ -110,18 +112,13 @@ static inline bool display_state_note_frame(display_state_t *st, uint32_t pkt_ge
 static inline display_blit_plan_t display_state_take_blit(display_state_t *st)
 {
     if (!st) return (display_blit_plan_t){ 0 };
-    int32_t s[8] = {
-        st->dirty_bounds.x0, st->dirty_bounds.y0, st->dirty_bounds.x1, st->dirty_bounds.y1,
-        (int32_t)st->dirty_rev, st->dirty_has_rev ? 1 : 0, (int32_t)st->link_gen, st->linked ? 1 : 0,
-    };
-    int32_t p[7] = { 0 };
+    int32_t s[8], p[7] = { 0 };
+    display_state_pack(st, s);
     lark_fw_display_state_take_blit(s, 8, p, 7);
     st->dirty_bounds = (frame_bounds_t){ s[0], s[1], s[2], s[3] };
     return (display_blit_plan_t){
-        .area = { p[0], p[1], p[2], p[3] },
-        .rev = (uint16_t)p[4],
-        .has_rev = p[5] != 0,
-        .link_gen = (uint32_t)p[6],
+        .area = { p[0], p[1], p[2], p[3] }, .rev = (uint16_t)p[4],
+        .has_rev = p[5] != 0, .link_gen = (uint32_t)p[6],
     };
 }
 
@@ -129,10 +126,8 @@ static inline bool display_state_finish_blit(display_state_t *st, display_blit_p
                                              uint16_t *out_shown_rev)
 {
     if (!st) return false;
-    int32_t s[8] = {
-        st->dirty_bounds.x0, st->dirty_bounds.y0, st->dirty_bounds.x1, st->dirty_bounds.y1,
-        (int32_t)st->dirty_rev, st->dirty_has_rev ? 1 : 0, (int32_t)st->link_gen, st->linked ? 1 : 0,
-    };
+    int32_t s[8];
+    display_state_pack(st, s);
     int32_t p[7] = {
         plan.area.x0, plan.area.y0, plan.area.x1, plan.area.y1,
         (int32_t)plan.rev, plan.has_rev ? 1 : 0, (int32_t)plan.link_gen,

@@ -92,16 +92,39 @@ priv fn run_checked(cmd: std.sys.Command, label: str) -> str needs { std.sys.Pro
     out.stdout
 }
 
-priv fn gzip_file(src: str, dst: str) needs { std.sys.Process } fails { CliError } {
-    let cmd = std.sys.command("sh")
-    cmd.args = ["-c", "gzip -9 -c \"$1\" > \"$2.tmp\" && mv \"$2.tmp\" \"$2\"", "sh", src.clone(), dst.clone()]
-    let _ = run_checked(cmd, "gzip")?
+priv fn gzip_file(src: str, dst: str) needs { std.sys.Fs } fails { CliError } {
+    let raw = try {
+        std.sys.Fs.read(src)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "gzip read $src failed: ${kind.message()}" },
+    }
+    let gz = std.compress.gzip.compress_level(raw.view_of(), 9u8)
+    try {
+        std.sys.Fs.write_atomic(dst, gz.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "gzip write $dst failed: ${kind.message()}" },
+    }
 }
 
-priv fn encode_jpeg(png_path: str, jpg_path: str) needs { std.sys.Process } fails { CliError } {
-    let cmd = std.sys.command("ffmpeg")
-    cmd.args = ["-y", "-loglevel", "error", "-i", png_path.clone(), "-q:v", "2", jpg_path.clone()]
-    let _ = run_checked(cmd, "ffmpeg JPEG encode")?
+priv fn encode_jpeg(png_path: str, jpg_path: str) needs { std.sys.Fs } fails { CliError } {
+    let png_bytes = try {
+        std.sys.Fs.read(png_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "JPEG encode read $png_path failed: ${kind.message()}" },
+    }
+    let img = match (try image.decode(png_bytes.view_of(), image.Caps.default())) {
+        .Ok(i) => i,
+        .Err(e) => fail CliError.Io { msg: "image.decode($png_path) failed: ${std.text.show(e)}" },
+    }
+    let jpg = match (try image.jpeg_encode(img, 92u32)) {
+        .Ok(j) => j,
+        .Err(e) => fail CliError.Io { msg: "image.jpeg_encode($jpg_path) failed: ${std.text.show(e)}" },
+    }
+    try {
+        std.sys.Fs.write_atomic(jpg_path, jpg.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "JPEG write $jpg_path failed: ${kind.message()}" },
+    }
 }
 
 /// Compiles `hardware/lark-puck/bloodshot/lark_puck.blood` via Bloodshot, exports

@@ -436,3 +436,599 @@ pub fn lark_fw_debug_mic_abort(mut st: [u64], gen: u32) {
     if st.len() < 3u64 || gen.to_u64() != st[2u64] { return }
     let _ = lark_fw_debug_mic_invalidate(mut st)
 }
+
+// ---- Power/battery/sleep policy (power.c -> Blood) -------------------------
+
+/// Decodes 6 raw little-endian BQ27220 register bytes (`[mv_lo, mv_hi, soc_lo, soc_hi, cur_lo, cur_hi]`)
+/// into `out[0..3]` = `[pct, mv, charging(0/1)]`.
+@export("lark_fw_power_decode_gauge_bytes")
+pub fn lark_fw_power_decode_gauge_bytes(read_ok: bool, raw: [u8], mut out: [i32]) -> bool {
+    if !read_ok || raw.len() < 6u64 {
+        return power_decode_gauge_impl(false, 0u16, 0u16, 0u16, mut out)
+    }
+    let mv = raw[0u64].to_u16() | (raw[1u64].to_u16() << 8u16)
+    let soc = raw[2u64].to_u16() | (raw[3u64].to_u16() << 8u16)
+    let cur = raw[4u64].to_u16() | (raw[5u64].to_u16() << 8u16)
+    power_decode_gauge_impl(true, mv, soc, cur, mut out)
+}
+
+/// Returns `true` when battery state publication should notify display power-source listeners.
+@export("lark_fw_power_source_changed")
+pub fn lark_fw_power_source_changed(
+    prev_pct: i32,
+    prev_charging: bool,
+    next_pct: i32,
+    next_charging: bool,
+) -> bool {
+    next_pct >= 0i32 && (prev_pct < 0i32 || prev_charging != next_charging)
+}
+
+/// Returns `true` when the BOOT wakeup GPIO is valid and currently idle high (ready for ext1 low wake).
+@export("lark_fw_power_wake_pin_ok")
+pub fn lark_fw_power_wake_pin_ok(gpio_valid: bool, gpio_level: i32) -> bool {
+    gpio_valid && gpio_level == 1i32
+}
+
+/// Piecewise linear single-cell LiPo discharge curve (`3300..4200 mV` -> `0..100%`, out-of-range -> `-1`).
+@export("lark_fw_power_lipo_mv_to_pct")
+pub fn lark_fw_power_lipo_mv_to_pct(mv: u32) -> i32 {
+    if mv < 2500u32 || mv > 5000u32 {
+        return -1i32
+    }
+    if mv <= 3300u32 { return 0i32 }
+    if mv >= 4200u32 { return 100i32 }
+    if mv < 3600u32 {
+        (((mv - 3300u32) * 10u32) / 300u32).to_i32()
+    } else if mv < 3750u32 {
+        (10u32 + ((mv - 3600u32) * 25u32) / 150u32).to_i32()
+    } else if mv < 3900u32 {
+        (35u32 + ((mv - 3750u32) * 30u32) / 150u32).to_i32()
+    } else if mv < 4050u32 {
+        (65u32 + ((mv - 3900u32) * 23u32) / 150u32).to_i32()
+    } else {
+        (88u32 + ((mv - 4050u32) * 12u32) / 150u32).to_i32()
+    }
+}
+
+// ---- Telemetry sampling & zero-heap JSON formatting ------------------------
+
+priv const TELEMETRY_CPU_SAMPLE_US: u64 = 5_000_000u64
+
+/// Returns `true` when a new 5-second CPU idle-time window should be sampled.
+@export("lark_fw_telemetry_cpu_sample_due")
+pub fn lark_fw_telemetry_cpu_sample_due(now_us: u64, last_sampled_us: u64, sampling: bool) -> bool {
+    !sampling && (last_sampled_us == 0u64 || (now_us >= last_sampled_us && now_us - last_sampled_us >= TELEMETRY_CPU_SAMPLE_US))
+}
+
+/// Computes rounded CPU utilization (0..100%) from monotonic idle counter deltas across `num_cores`.
+@export("lark_fw_telemetry_cpu_finish_sample")
+pub fn lark_fw_telemetry_cpu_finish_sample(
+    now_us: u64,
+    prev_sampled_us: u64,
+    prev_idle_us: u64,
+    cur_idle_us: u64,
+    num_cores: u32,
+) -> u32 {
+    if now_us <= prev_sampled_us || num_cores == 0u32 {
+        return 0u32
+    }
+    let dt = now_us - prev_sampled_us
+    let idle_delta = if cur_idle_us >= prev_idle_us { cur_idle_us - prev_idle_us } else { 0u64 }
+    lark_fw_telemetry_cpu_pct(dt * num_cores.to_u64(), idle_delta)
+}
+
+priv fn reset_reason_str(reason: i32) -> str {
+    if reason == 1i32 { "poweron" }
+    else if reason == 3i32 { "sw" }
+    else if reason == 4i32 { "panic" }
+    else if reason == 5i32 { "int_wdt" }
+    else if reason == 6i32 { "task_wdt" }
+    else if reason == 7i32 { "wdt" }
+    else if reason == 8i32 { "deepsleep" }
+    else if reason == 9i32 { "brownout" }
+    else if reason == 10i32 { "sdio" }
+    else if reason == 11i32 { "usb" }
+    else if reason == 12i32 { "jtag" }
+    else { "other" }
+}
+
+/// Writes the NUL-terminated reset reason name into `out`, returning byte length (excluding NUL).
+@export("lark_fw_telemetry_reset_reason")
+pub fn lark_fw_telemetry_reset_reason(reason: i32, mut out: [u8]) -> u64 {
+    let name: [u8] = reset_reason_str(reason)
+    if out.len() <= name.len() {
+        return 0u64
+    }
+    for i in 0u64..name.len() {
+        out[i] = name[i]
+    }
+    out[name.len()] = 0u8
+    name.len()
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    let v = n & 0x0fu8
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+/// Formats a 6-byte Wi-Fi BSSID MAC as lowercase `"aa:bb:cc:dd:ee:ff\0"`, or `"\0"` when `!has_ap`.
+@export("lark_fw_telemetry_format_bssid")
+pub fn lark_fw_telemetry_format_bssid(has_ap: bool, mac: [u8], mut out: [u8]) -> u64 {
+    if out.is_empty() {
+        return 0u64
+    }
+    if !has_ap || mac.len() < 6u64 {
+        out[0u64] = 0u8
+        return 0u64
+    }
+    if out.len() < 18u64 {
+        out[0u64] = 0u8
+        return 0u64
+    }
+    let pos: u64 = 0u64
+    for i in 0u64..6u64 {
+        if i > 0u64 {
+            out[pos] = ':'
+            pos += 1u64
+        }
+        out[pos] = hex_nibble(mac[i] >> 4u8)
+        out[pos + 1u64] = hex_nibble(mac[i])
+        pos += 2u64
+    }
+    out[pos] = 0u8
+    pos
+}
+
+priv fn buf_push_byte(mut out: [u8], mut pos: [u64], b: u8) -> bool {
+    let p = pos[0u64]
+    if p + 1u64 >= out.len() {
+        return false
+    }
+    out[p] = b
+    pos[0u64] = p + 1u64
+    true
+}
+
+priv fn buf_push_raw(mut out: [u8], mut pos: [u64], s: [u8]) -> bool {
+    let p = pos[0u64]
+    if p + s.len() >= out.len() {
+        return false
+    }
+    for i in 0u64..s.len() {
+        out[p + i] = s[i]
+    }
+    pos[0u64] = p + s.len()
+    true
+}
+
+priv fn buf_push_json_escaped(mut out: [u8], mut pos: [u64], s: [u8], start: u64, end: u64) -> bool {
+    if !buf_push_byte(mut out, mut pos, '"') { return false }
+    let i = start
+    while i < end {
+        let b = s[i]
+        if b == '"' || b == '\\' {
+            if !buf_push_byte(mut out, mut pos, '\\') || !buf_push_byte(mut out, mut pos, b) {
+                return false
+            }
+        } else if b >= 0x20u8 {
+            if !buf_push_byte(mut out, mut pos, b) { return false }
+        }
+        i += 1u64
+    }
+    buf_push_byte(mut out, mut pos, '"')
+}
+
+priv fn buf_push_u64_dec(mut out: [u8], mut pos: [u64], val_in: u64) -> bool {
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let v = val_in
+    if v == 0u64 {
+        return buf_push_byte(mut out, mut pos, '0')
+    }
+    while v > 0u64 {
+        digits[n] = '0' + (v % 10u64).to_u8()
+        v /= 10u64
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        if !buf_push_byte(mut out, mut pos, digits[n]) { return false }
+    }
+    true
+}
+
+priv fn buf_push_i64_dec(mut out: [u8], mut pos: [u64], val: i64) -> bool {
+    if val < 0i64 {
+        if !buf_push_byte(mut out, mut pos, '-') { return false }
+        let mag = (0i64.wrapping_sub(val)).to_u64()
+        buf_push_u64_dec(mut out, mut pos, mag)
+    } else {
+        buf_push_u64_dec(mut out, mut pos, val.to_u64())
+    }
+}
+
+priv fn buf_push_bool(mut out: [u8], mut pos: [u64], b: bool) -> bool {
+    let lit: [u8] = if b { "true" } else { "false" }
+    buf_push_raw(mut out, mut pos, lit)
+}
+
+priv fn buf_push_kv_prefix(mut out: [u8], mut pos: [u64], comma: bool, key: str) -> bool {
+    if comma && !buf_push_byte(mut out, mut pos, ',') { return false }
+    let kb: [u8] = key
+    buf_push_byte(mut out, mut pos, '"')
+        && buf_push_raw(mut out, mut pos, kb)
+        && buf_push_raw(mut out, mut pos, "\":")
+}
+
+priv fn nth_nul_range(buf: [u8], idx: u64, mut span: [u64]) -> bool {
+    let cur: u64 = 0u64
+    let start: u64 = 0u64
+    for i in 0u64..buf.len() {
+        if buf[i] == 0u8 {
+            if cur == idx {
+                span[0u64] = start
+                span[1u64] = i
+                return true
+            }
+            cur += 1u64
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn push_nul_str_field(
+    mut out: [u8],
+    mut pos: [u64],
+    comma: bool,
+    key: str,
+    strings: [u8],
+    idx: u64,
+) -> bool {
+    let span: [u64; 2] = [0u64; 2]
+    if !nth_nul_range(strings, idx, mut span) { return false }
+    buf_push_kv_prefix(mut out, mut pos, comma, key)
+        && buf_push_json_escaped(mut out, mut pos, strings, span[0u64], span[1u64])
+}
+
+priv fn push_i64_field(mut out: [u8], mut pos: [u64], key: str, val: i64) -> bool {
+    buf_push_kv_prefix(mut out, mut pos, true, key) && buf_push_i64_dec(mut out, mut pos, val)
+}
+
+priv fn push_bool_field(mut out: [u8], mut pos: [u64], key: str, val: bool) -> bool {
+    buf_push_kv_prefix(mut out, mut pos, true, key) && buf_push_bool(mut out, mut pos, val)
+}
+
+/// Zero-heap serializer for the `/status` HTTP JSON endpoint.
+/// `strings`: 8 NUL-terminated UTF-8 strings (`device, character, mac, ip, wifi_bssid, firmware, running_partition, board`).
+/// `scalars[0..18]`: `[wifi_rssi, wifi_channel, free_heap, min_free_heap, free_psram, uptime_s, cpu_pct,
+///   reset_reason, width, height, has_battery, volume, battery_pct, battery_mv, charging, sleeping, connected, ota_pending]`.
+/// `io_counters[0..16]`: telemetry_io counters in `TELEMETRY_IO_FIELDS` order.
+/// Writes NUL-terminated JSON into `out` and returns byte length (`0` on error/overflow).
+@export("lark_fw_telemetry_format_status_json")
+pub fn lark_fw_telemetry_format_status_json(
+    strings: [u8],
+    scalars: [i64],
+    io_counters: [i64],
+    mut out: [u8],
+) -> u64 {
+    if scalars.len() < 18u64 || io_counters.len() < 16u64 || out.len() < 4u64 {
+        return 0u64
+    }
+    let pos: [u64; 1] = [0u64]
+    let ok = buf_push_byte(mut out, mut pos, '{')
+        && push_nul_str_field(mut out, mut pos, false, "device", strings, 0u64)
+        && push_nul_str_field(mut out, mut pos, true, "character", strings, 1u64)
+        && push_nul_str_field(mut out, mut pos, true, "mac", strings, 2u64)
+        && push_nul_str_field(mut out, mut pos, true, "ip", strings, 3u64)
+        && push_i64_field(mut out, mut pos, "wifi_rssi", scalars[0u64])
+        && push_nul_str_field(mut out, mut pos, true, "wifi_bssid", strings, 4u64)
+        && push_i64_field(mut out, mut pos, "wifi_channel", scalars[1u64])
+        && push_i64_field(mut out, mut pos, "free_heap", scalars[2u64])
+        && push_i64_field(mut out, mut pos, "min_free_heap", scalars[3u64])
+        && push_i64_field(mut out, mut pos, "free_psram", scalars[4u64])
+        && push_i64_field(mut out, mut pos, "uptime_s", scalars[5u64])
+        && push_i64_field(mut out, mut pos, "cpu_pct", scalars[6u64])
+        && push_nul_str_field(mut out, mut pos, true, "firmware", strings, 5u64)
+        && push_nul_str_field(mut out, mut pos, true, "running_partition", strings, 6u64)
+    if !ok { return 0u64 }
+
+    let rr: [u8] = reset_reason_str(scalars[7u64].to_i32())
+    let has_bat = scalars[10u64] != 0i64
+    let bat_pct = scalars[12u64]
+    let ok2 = buf_push_kv_prefix(mut out, mut pos, true, "reset_reason")
+        && buf_push_json_escaped(mut out, mut pos, rr, 0u64, rr.len())
+        && push_nul_str_field(mut out, mut pos, true, "board", strings, 7u64)
+        && push_i64_field(mut out, mut pos, "width", scalars[8u64])
+        && push_i64_field(mut out, mut pos, "height", scalars[9u64])
+        && push_bool_field(mut out, mut pos, "has_battery", has_bat)
+        && push_i64_field(mut out, mut pos, "volume", scalars[11u64])
+        && buf_push_kv_prefix(mut out, mut pos, true, "battery_pct")
+        && (if bat_pct >= 0i64 { buf_push_i64_dec(mut out, mut pos, bat_pct) } else { buf_push_raw(mut out, mut pos, "null") })
+        && buf_push_kv_prefix(mut out, mut pos, true, "battery_mv")
+        && (if bat_pct >= 0i64 { buf_push_i64_dec(mut out, mut pos, scalars[13u64]) } else { buf_push_raw(mut out, mut pos, "null") })
+        && buf_push_kv_prefix(mut out, mut pos, true, "charging")
+        && (if has_bat { buf_push_bool(mut out, mut pos, scalars[14u64] != 0i64) } else { buf_push_raw(mut out, mut pos, "null") })
+        && push_bool_field(mut out, mut pos, "sleeping", scalars[15u64] != 0i64)
+        && push_bool_field(mut out, mut pos, "connected", scalars[16u64] != 0i64)
+        && push_bool_field(mut out, mut pos, "ota_pending", scalars[17u64] != 0i64)
+    if !ok2 { return 0u64 }
+
+    let io_names: [str; 16] = [
+        "last_frame_rev", "display_flush_ms", "input_drops", "audio_underruns",
+        "audio_drops", "rec_start_us", "tts_first_us", "tts_gap_ms",
+        "ptr_send_us", "frame_flush_us", "tts_rms", "tts_samples",
+        "wifi_disconnects", "last_wifi_reason", "reconnects", "last_net_errno",
+    ]
+    for i in 0u64..16u64 {
+        if !push_i64_field(mut out, mut pos, io_names[i], io_counters[i]) {
+            return 0u64
+        }
+    }
+    if !buf_push_byte(mut out, mut pos, '}') { return 0u64 }
+    out[pos[0u64]] = 0u8
+    pos[0u64]
+}
+
+// ---- Peripherals, KALLSUP Seesaw crown, mute switch, and SK6812RGBW halo ---
+
+pub const INPUT_BUTTON_CLICK: u8 = 0u8
+pub const INPUT_BUTTON_LONG: u8 = 1u8
+pub const INPUT_MUTE_CHANGED: u8 = 2u8
+pub const INPUT_ROTARY_DELTA: u8 = 6u8
+
+pub const HELLO_FLAG_LED: u8 = 1u8 << 2u8
+pub const HELLO_FLAG_BUTTONS: u8 = 1u8 << 3u8
+pub const HELLO_FLAG_IMU: u8 = 1u8 << 4u8
+pub const HELLO_FLAG_ENV_SENSOR: u8 = 1u8 << 5u8
+pub const HELLO_FLAG_MUTE_SWITCH: u8 = 1u8 << 6u8
+
+pub const CROWN_DEBOUNCE_COUNT: i32 = 2i32
+pub const CROWN_LONG_PRESS_MS: u32 = 600u32
+pub const MUTE_DEBOUNCE_COUNT: u32 = 3u32
+pub const HALO_LED_COUNT: u64 = 12u64
+pub const HALO_GRBW_BYTES: u64 = 48u64
+
+/// Composes `LARK_HELLO_*` peripheral capability flags from board probe results.
+@export("lark_fw_peripherals_hello_flags")
+pub fn lark_fw_peripherals_hello_flags(
+    has_led: bool,
+    has_buttons: bool,
+    has_imu: bool,
+    has_env: bool,
+    has_mute_switch: bool,
+) -> u8 {
+    let f: u8 = 0u8
+    if has_led { f = f | HELLO_FLAG_LED }
+    if has_buttons { f = f | HELLO_FLAG_BUTTONS }
+    if has_imu { f = f | HELLO_FLAG_IMU }
+    if has_env { f = f | HELLO_FLAG_ENV_SENSOR }
+    if has_mute_switch { f = f | HELLO_FLAG_MUTE_SWITCH }
+    f
+}
+
+/// Maps normalized LED mode to discrete effect index (`0=OFF, 1=ON, 2=SLOW/PULSE, 3=FAST`),
+/// writing `[effect, norm_mode, norm_period_ms]` to `out[0..3]`. Returns `true` iff effect changed.
+@export("lark_fw_peripherals_led_effect")
+pub fn lark_fw_peripherals_led_effect(
+    mode_in: u8,
+    period_in: u16,
+    cur_effect: i32,
+    mut out: [i32],
+) -> bool {
+    if out.len() < 3u64 { return false }
+    let norm: [u16; 2] = [0u16; 2]
+    lark_fw_peripherals_led_normalize(mode_in, period_in, mut norm)
+    let mode = norm[0u64].to_u8()
+    let effect: i32 = if mode == LED_ON {
+        1i32
+    } else if mode == LED_BLINK_SLOW || mode == LED_PULSE {
+        2i32
+    } else if mode == LED_BLINK_FAST {
+        3i32
+    } else {
+        0i32
+    }
+    out[0u64] = effect
+    out[1u64] = mode.to_i32()
+    out[2u64] = norm[1u64].to_i32()
+    effect != cur_effect
+}
+
+/// Decodes a 4-byte big-endian signed `i32` encoder delta from Adafruit Seesaw (`0x11`, `0x40`).
+@export("lark_fw_seesaw_decode_delta")
+pub fn lark_fw_seesaw_decode_delta(raw: [u8]) -> i32 {
+    if raw.len() < 4u64 { return 0i32 }
+    let u = (raw[0u64].to_u32() << 24u32)
+        | (raw[1u64].to_u32() << 16u32)
+        | (raw[2u64].to_u32() << 8u32)
+        | raw[3u64].to_u32()
+    u.to_i32()
+}
+
+/// Decodes a 4-byte big-endian Seesaw GPIO bulk read (`0x01`, `0x04`); active-low bit `pin` means pressed.
+@export("lark_fw_seesaw_decode_btn")
+pub fn lark_fw_seesaw_decode_btn(raw: [u8], pin: u8) -> bool {
+    if raw.len() < 4u64 || pin >= 32u8 { return false }
+    let u = (raw[0u64].to_u32() << 24u32)
+        | (raw[1u64].to_u32() << 16u32)
+        | (raw[2u64].to_u32() << 8u32)
+        | raw[3u64].to_u32()
+    ((u >> pin.to_u32()) & 1u32) == 0u32
+}
+
+/// Updates the KALLSUP Seesaw rotary crown encoder & push-button FSM.
+/// `state[0..6]` = `[debounced_pressed, cand_pressed, cand_count, press_start_ms, long_fired, detent_accum]`.
+/// Writes 0..2 packed 3-byte `[kind, id, value]` input events into `out_events[0..6]` and returns count.
+/// Rotary deltas use `INPUT_ROTARY_DELTA` (`6`) with `value` = signed `i8` cast to `u8`.
+@export("lark_fw_crown_update")
+pub fn lark_fw_crown_update(
+    mut state: [i32],
+    raw_delta: i32,
+    btn_raw_pressed: bool,
+    now_ms: u32,
+    mut out_events: [u8],
+) -> u8 {
+    if state.len() < 6u64 || out_events.len() < 6u64 {
+        return 0u8
+    }
+    let count: u8 = 0u8
+
+    // 1. Accumulate and emit bounded signed i8 detent delta without dropping fast spins.
+    let total_delta = state[5u64].wrapping_add(raw_delta)
+    if total_delta != 0i32 {
+        let step = if total_delta > 127i32 {
+            127i32
+        } else if total_delta < -127i32 {
+            -127i32
+        } else {
+            total_delta
+        }
+        state[5u64] = total_delta - step
+        out_events[0u64] = INPUT_ROTARY_DELTA
+        out_events[1u64] = 0u8
+        out_events[2u64] = step.to_i8().to_u8()
+        count = 1u8
+    }
+
+    // 2. Debounce push-button and emit click / long-press events.
+    let raw_b = if btn_raw_pressed { 1i32 } else { 0i32 }
+    if state[2u64] == 0i32 || state[1u64] != raw_b {
+        state[1u64] = raw_b
+        state[2u64] = 1i32
+    } else if state[2u64] < CROWN_DEBOUNCE_COUNT {
+        state[2u64] += 1i32
+    }
+
+    let ev_off = count.to_u64() * 3u64
+    if state[2u64] >= CROWN_DEBOUNCE_COUNT && state[0u64] != raw_b {
+        state[0u64] = raw_b
+        if raw_b == 1i32 {
+            state[3u64] = now_ms.to_i32()
+            state[4u64] = 0i32
+        } else {
+            if state[4u64] == 0i32 {
+                out_events[ev_off] = INPUT_BUTTON_CLICK
+                out_events[ev_off + 1u64] = 0u8
+                out_events[ev_off + 2u64] = 1u8
+                count += 1u8
+            }
+            state[4u64] = 0i32
+        }
+    } else if state[0u64] == 1i32 && state[4u64] == 0i32 {
+        let held = now_ms.wrapping_sub(state[3u64].to_u32())
+        if held >= CROWN_LONG_PRESS_MS {
+            state[4u64] = 1i32
+            out_events[ev_off] = INPUT_BUTTON_LONG
+            out_events[ev_off + 1u64] = 0u8
+            out_events[ev_off + 2u64] = 1u8
+            count += 1u8
+        }
+    }
+    count
+}
+
+/// Debounces the KALLSUP GPIO43 hardware mute slide switch (pull-up; `LOW` = muted).
+/// `state[0..4]` = `[settled, muted, cand_muted, cand_count]`.
+/// First settled poll initializes `state[1]` without a spurious event; subsequent debounced
+/// transitions update `state[1]` and emit `[INPUT_MUTE_CHANGED (2), 0, muted]` into `out_ev[0..3]`.
+@export("lark_fw_mute_switch_update")
+pub fn lark_fw_mute_switch_update(mut state: [u32], gpio_low: bool, mut out_ev: [u8]) -> bool {
+    if state.len() < 4u64 || out_ev.len() < 3u64 {
+        return false
+    }
+    let dir: u32 = if gpio_low { 1u32 } else { 0u32 }
+    if state[3u64] == 0u32 || state[2u64] != dir {
+        state[2u64] = dir
+        state[3u64] = 1u32
+    } else if state[3u64] < MUTE_DEBOUNCE_COUNT {
+        state[3u64] += 1u32
+    }
+    if state[3u64] >= MUTE_DEBOUNCE_COUNT {
+        if state[0u64] == 0u32 {
+            state[0u64] = 1u32
+            state[1u64] = dir
+            return false
+        }
+        if state[1u64] != dir {
+            state[1u64] = dir
+            out_ev[0u64] = INPUT_MUTE_CHANGED
+            out_ev[1u64] = 0u8
+            out_ev[2u64] = dir.to_u8()
+            return true
+        }
+    }
+    false
+}
+
+priv fn scale_u8(ch: u8, scale: u32) -> u8 {
+    ((ch.to_u32() * scale + 127u32) / 255u32).to_u8()
+}
+
+priv fn halo_pulse_scale(elapsed_ms: u32, period_ms: u32) -> u32 {
+    let phase = elapsed_ms % period_ms
+    let half = period_ms / 2u32
+    let tri = if half == 0u32 {
+        255u32
+    } else if phase < half {
+        (phase * 255u32) / half
+    } else {
+        let rem = period_ms - phase
+        (rem * 255u32) / (period_ms - half)
+    }
+    // Smooth quadratic S-curve easing in [20, 255] for warm breathing without snapping black.
+    let eased = if tri <= 127u32 {
+        (tri * tri * 2u32) / 255u32
+    } else {
+        let inv = 255u32 - tri
+        255u32 - (inv * inv * 2u32) / 255u32
+    }
+    20u32 + (eased * 235u32) / 255u32
+}
+
+/// Renders one animation frame for KALLSUP's 12-LED `SK6812RGBW` warm halo into `out_grbw[0..48]`
+/// (wire order `G, R, B, W` per LED) with warm-white channel extraction (`W = min(R, G, B)`).
+@export("lark_fw_halo_render_grbw")
+pub fn lark_fw_halo_render_grbw(
+    mode_in: u8,
+    r: u8,
+    g: u8,
+    b: u8,
+    period_in: u16,
+    elapsed_ms: u32,
+    mut out_grbw: [u8],
+) -> bool {
+    if out_grbw.len() < HALO_GRBW_BYTES {
+        return false
+    }
+    let norm: [u16; 2] = [0u16; 2]
+    lark_fw_peripherals_led_normalize(mode_in, period_in, mut norm)
+    let mode = norm[0u64].to_u8()
+    let period = norm[1u64].to_u32()
+
+    let scale: u32 = if mode == LED_OFF {
+        0u32
+    } else if mode == LED_ON {
+        255u32
+    } else if mode == LED_BLINK_SLOW || mode == LED_BLINK_FAST {
+        if period > 0u32 && (elapsed_ms % period) < (period / 2u32) { 255u32 } else { 0u32 }
+    } else {
+        halo_pulse_scale(elapsed_ms, if period == 0u32 { 1200u32 } else { period })
+    }
+
+    let w_min_rg = if r < g { r } else { g }
+    let w = if w_min_rg < b { w_min_rg } else { b }
+    let gs = scale_u8(g - w, scale)
+    let rs = scale_u8(r - w, scale)
+    let bs = scale_u8(b - w, scale)
+    let ws = scale_u8(w, scale)
+
+    for i in 0u64..HALO_LED_COUNT {
+        let base = i * 4u64
+        out_grbw[base] = gs
+        out_grbw[base + 1u64] = rs
+        out_grbw[base + 2u64] = bs
+        out_grbw[base + 3u64] = ws
+    }
+    true
+}

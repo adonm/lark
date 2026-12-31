@@ -1,0 +1,165 @@
+/// Persistent listening progress for podcasts and audiobooks (separate from video history).
+namespace lark_db
+
+pub const MAX_LISTENING_PROGRESS: u64 = 2000u64
+
+/// One podcast episode or audiobook checkpoint/queue state.
+@derive(Eq, Show, std.Json)
+pub struct ListeningProgress {
+    pub media_key: str = ""
+    pub kind: str = ""
+    pub title: str = ""
+    pub author: str = ""
+    pub feed_url: str = ""
+    pub episode_guid: str = ""
+    pub work_id: str = ""
+    pub release_key: str = ""
+    pub source_url: str = ""
+    pub files_json: str = "[]"
+    pub file_index: i64 = 0i64
+    pub file_count: i64 = 1i64
+    pub position_secs: f64 = 0.0
+    pub duration_secs: f64 = 0.0
+    pub finished: bool = false
+    pub updated_at_ms: i64 = 0i64
+}
+
+priv fn listening_progress_from_row(row: bsqlite.OutRow) -> ListeningProgress {
+    ListeningProgress {
+        media_key: col_str(row, 0u64),
+        kind: col_str(row, 1u64),
+        title: col_str(row, 2u64),
+        author: col_str(row, 3u64),
+        feed_url: col_str(row, 4u64),
+        episode_guid: col_str(row, 5u64),
+        work_id: col_str(row, 6u64),
+        release_key: col_str(row, 7u64),
+        source_url: col_str(row, 8u64),
+        files_json: col_str(row, 9u64),
+        file_index: col_i64(row, 10u64),
+        file_count: col_i64(row, 11u64),
+        position_secs: col_f64(row, 12u64),
+        duration_secs: col_f64(row, 13u64),
+        finished: col_bool(row, 14u64),
+        updated_at_ms: col_i64(row, 15u64),
+    }
+}
+
+/// Loads one listening progress row by stable media key.
+pub fn LarkDb.get_listening_progress(
+    mut ldb: LarkDb,
+    media_key: str,
+) -> Option<ListeningProgress> needs { std.sys.Fs } fails { DbError } {
+    let key = media_key.trim()
+    if key.is_empty() { return .None }
+    let params: Vec<bsqlite.OwnedVal> = [val_text(key)]
+    let rows = db_query_params(
+        mut ldb,
+        "SELECT media_key, kind, title, author, feed_url, episode_guid, work_id, release_key, source_url, files_json, file_index, file_count, position_secs, duration_secs, finished, updated_at_ms FROM listening_progress WHERE media_key = ?",
+        params.view_of(),
+    )?
+    if rows.is_empty() { return .None }
+    .Some(listening_progress_from_row(rows.rows[0]))
+}
+
+priv fn prune_keyed_table(
+    mut ldb: LarkDb,
+    count_sql: str,
+    select_oldest_sql: str,
+    delete_sql: str,
+    max_rows: u64,
+) needs { std.sys.Fs } fails { DbError } {
+    let count_rows = db_query(mut ldb, count_sql)?
+    let count = if count_rows.rows.is_empty() { 0i64 } else { col_i64(count_rows.rows[0], 0u64) }
+    let overflow = count - max_rows.to_i64()
+    if overflow <= 0i64 { return }
+    let limit_params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(overflow)]
+    let old_rows = db_query_params(mut ldb, select_oldest_sql, limit_params.view_of())?
+    let old_keys: Vec<str> = Vec.with_capacity(old_rows.rows.len())
+    for row in old_rows.rows {
+        old_keys.push(col_str(row, 0u64))
+    }
+    for old_key in old_keys {
+        let del_params: Vec<bsqlite.OwnedVal> = [val_text(old_key)]
+        let _ = db_exec_params(mut ldb, delete_sql, del_params.view_of())?
+    }
+}
+
+priv fn prune_listening_progress(
+    mut ldb: LarkDb,
+    max_rows: u64,
+) needs { std.sys.Fs } fails { DbError } {
+    prune_keyed_table(
+        mut ldb,
+        "SELECT COUNT(*) FROM listening_progress",
+        "SELECT media_key FROM listening_progress ORDER BY finished DESC, updated_at_ms ASC, media_key ASC LIMIT ?",
+        "DELETE FROM listening_progress WHERE media_key = ?",
+        max_rows,
+    )?
+}
+
+/// Saves or updates one listening progress row, then prunes overflow beyond
+/// [[MAX_LISTENING_PROGRESS]] (2000), evicting finished rows oldest-first before
+/// any in-progress entries.
+pub fn LarkDb.save_listening_progress(
+    mut ldb: LarkDb,
+    lp: ListeningProgress,
+) needs { std.sys.Fs } fails { DbError } {
+    let key = lp.media_key.trim()
+    if key.is_empty() { return }
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(key),
+        val_text(lp.kind.trim()),
+        val_text(lp.title.trim()),
+        val_text(lp.author.trim()),
+        val_text(lp.feed_url.trim()),
+        val_text(lp.episode_guid.trim()),
+        val_text(lp.work_id.trim()),
+        val_text(lp.release_key.trim()),
+        val_text(lp.source_url.trim()),
+        val_text(lp.files_json.trim()),
+        bsqlite.OwnedVal.Int(lp.file_index),
+        bsqlite.OwnedVal.Int(lp.file_count),
+        bsqlite.OwnedVal.Real(lp.position_secs),
+        bsqlite.OwnedVal.Real(lp.duration_secs),
+        bsqlite.OwnedVal.Int(if lp.finished { 1i64 } else { 0i64 }),
+        bsqlite.OwnedVal.Int(lp.updated_at_ms),
+    ]
+    let _ = db_exec_params(
+        mut ldb,
+        "INSERT INTO listening_progress (media_key, kind, title, author, feed_url, episode_guid, work_id, release_key, source_url, files_json, file_index, file_count, position_secs, duration_secs, finished, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(media_key) DO UPDATE SET kind = excluded.kind, title = excluded.title, author = excluded.author, feed_url = excluded.feed_url, episode_guid = excluded.episode_guid, work_id = excluded.work_id, release_key = excluded.release_key, source_url = excluded.source_url, files_json = excluded.files_json, file_index = excluded.file_index, file_count = excluded.file_count, position_secs = excluded.position_secs, duration_secs = excluded.duration_secs, finished = excluded.finished, updated_at_ms = excluded.updated_at_ms",
+        params.view_of(),
+    )?
+    prune_listening_progress(mut ldb, MAX_LISTENING_PROGRESS)?
+}
+
+/// Lists recent listening progress newest-first (capped at [[MAX_LISTENING_PROGRESS]]).
+pub fn LarkDb.list_listening_progress(
+    mut ldb: LarkDb,
+    limit: u64 = MAX_LISTENING_PROGRESS,
+) -> Vec<ListeningProgress> needs { std.sys.Fs } fails { DbError } {
+    let cap = if limit == 0u64 || limit > MAX_LISTENING_PROGRESS { MAX_LISTENING_PROGRESS } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(cap.to_i64())]
+    let rows = db_query_params(
+        mut ldb,
+        "SELECT media_key, kind, title, author, feed_url, episode_guid, work_id, release_key, source_url, files_json, file_index, file_count, position_secs, duration_secs, finished, updated_at_ms FROM listening_progress ORDER BY updated_at_ms DESC, media_key ASC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<ListeningProgress> = Vec.with_capacity(rows.rows.len())
+    for row in rows.rows {
+        out.push(listening_progress_from_row(row))
+    }
+    out
+}
+
+/// Deletes one listening progress row.
+pub fn LarkDb.delete_listening_progress(
+    mut ldb: LarkDb,
+    media_key: str,
+) -> bool needs { std.sys.Fs } fails { DbError } {
+    let key = media_key.trim()
+    if key.is_empty() { return false }
+    let params: Vec<bsqlite.OwnedVal> = [val_text(key)]
+    let n = db_exec_params(mut ldb, "DELETE FROM listening_progress WHERE media_key = ?", params.view_of())?
+    n > 0i64
+}

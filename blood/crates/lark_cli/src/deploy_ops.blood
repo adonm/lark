@@ -249,25 +249,238 @@ priv fn run_cmd_checked(
 }
 
 /// Runs `opencode auth login [extra_args...]` with inherited TTY stdio and then prints `lark auth`.
+priv const LARK_OAUTH_CONSOLE_DEFAULT: str = "https://opencode.ai/console"
+priv const LARK_OAUTH_CLIENT_ID: str = "opencode-cli"
+
+/// Resolves the path to Lark's hot-reloaded credential store (`~/.local/share/lark/auth-cache.json`).
+pub fn resolve_auth_cache_path() -> str needs { std.sys.Env } {
+    let data_home = match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(v) if !v.trim().is_empty() => v.trim(),
+        _ => {
+            let home = std.sys.Env.var("HOME") ?? ""
+            std.path.join(home, ".local/share")
+        }
+    }
+    std.path.join(std.path.join(data_home, "lark"), "auth-cache.json")
+}
+
+/// Atomically merges a single provider credential JSON object into `cache_path` (0600-parented)
+/// so `larkd`'s `AuthStore` hot-reloads it immediately without restarting.
+pub fn persist_auth_cache_entry(
+    cache_path: str,
+    provider: str,
+    entry_json: str,
+) needs { std.sys.Fs } fails { CliError } {
+    if (try std.path.parent(cache_path)) is .Ok(parent) && !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to create auth dir $parent: ${kind.message()}" },
+        }
+    }
+    let existing: Map<str, str> = Map.new()
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(cache_path)
+    if raw_opt is .Some(raw) {
+        if (try std.json.Value.parse(raw)) is .Ok(v) {
+            if v is .Object { keys, values } {
+                let n = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0u64..n {
+                    existing.insert(keys[i].clone(), values[i].encode())
+                }
+            }
+        }
+    }
+    existing.insert(provider.clone(), entry_json.clone())
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let keys: Vec<str> = []
+    existing.for_each { k, _v => keys.push(k.clone()) }
+    keys.sort()
+    for k in keys {
+        if existing.lookup(k) is .Some(raw_entry) {
+            let _ = (try w.field_raw(k, raw_entry)).ok()
+        }
+    }
+    w.end_object()
+    try {
+        std.sys.Fs.write_atomic(cache_path, std.bytes.of_str("${w.finish()}\n").view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail CliError.Io { msg: "unable to write $cache_path: ${kind.message()}" },
+    }
+}
+
+priv fn build_api_key_credential_json(api_key: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "key")
+    w.field_str("key", api_key)
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_oauth_credential_json(
+    method_id: str,
+    refresh: str,
+    access: str,
+    expires_ms: i64,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "oauth")
+    w.field_str("methodID", method_id)
+    w.field_str("refresh", refresh)
+    w.field_str("access", access)
+    w.field_i64("expires", expires_ms)
+    w.end_object()
+    w.finish()
+}
+
+priv fn run_native_device_oauth(
+    provider: str,
+    console_base: str,
+    cache_path: str,
+) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, http.Client } fails { CliError } {
+    let base = console_base.trim()
+    let start_url = "${base}/oauth/device/code"
+    let token_url = "${base}/oauth/token"
+    let start_body = "client_id=${LARK_OAUTH_CLIENT_ID}&scope=openid+offline_access"
+    let req0 = match (try http.ClientRequest.post(start_url)
+        .with_text_body(start_body)
+        .with_header("Content-Type", "application/x-www-form-urlencoded")) {
+        .Ok(r) => r,
+        .Err(e) => fail CliError.Http { status: 0u16, msg: "oauth start header error: ${std.text.show(e)}" },
+    }
+    let resp = http.execute_with_redirects(req0.with_max_response_bytes(65_536u64), http.RedirectConfig {}) catch {
+        e => fail CliError.Http { status: 0u16, msg: "OAuth device-code request failed (${start_url}): ${e.describe()}" },
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail CliError.Http { status: 0u16, msg: "OAuth device-code endpoint returned HTTP ${resp.status} (for API-key auth run: lark auth login ${provider} --key <KEY>)" }
+    }
+    let body_text = (try std.text.from_utf8_slice(resp.body.view_of())).ok() ?? ""
+    let doc = match (try std.json.Value.parse(body_text)) {
+        .Ok(v) if v.is_object() => v,
+        _ => fail CliError.Http { status: resp.status, msg: "invalid OAuth device-code JSON response" },
+    }
+    let device_code = match doc.get_view("device_code") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let user_code = match doc.get_view("user_code") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let verify_uri = match doc.get_view("verification_uri_complete") {
+        .Some(v) => v.as_str() ?? "",
+        .None => match doc.get_view("verification_uri") {
+            .Some(v) => v.as_str() ?? "",
+            .None => base.clone(),
+        },
+    }
+    let interval_s: i64 = match doc.get_view("interval") {
+        .Some(v) => v.as_i64() ?? 5i64,
+        .None => 5i64,
+    }
+    let expires_in_s: i64 = match doc.get_view("expires_in") {
+        .Some(v) => v.as_i64() ?? 600i64,
+        .None => 600i64,
+    }
+    if device_code.is_empty() {
+        fail CliError.Http { status: 0u16, msg: "OAuth response missing device_code" }
+    }
+    let _ = (try std.sys.Stdio.write_out("Open ${verify_uri} and enter code: ${user_code}\nWaiting for authorization...\n")).ok()
+    let poll_ms: u64 = (if interval_s < 1i64 { 1i64 } else { interval_s }).to_u64() * 1000u64
+    let deadline_ns = std.sys.Clock.now() + (if expires_in_s < 30i64 { 30i64 } else { expires_in_s }).to_u64() * 1_000_000_000u64
+    while std.sys.Clock.now() < deadline_ns {
+        std.sys.Clock.sleep(std.time.millis(poll_ms.to_i64()))
+        let poll_body = "grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code=${device_code}&client_id=${LARK_OAUTH_CLIENT_ID}"
+        let preq = match (try http.ClientRequest.post(token_url)
+            .with_text_body(poll_body)
+            .with_header("Content-Type", "application/x-www-form-urlencoded")) {
+            .Ok(r) => r,
+            .Err(e) => fail CliError.Http { status: 0u16, msg: "oauth poll header error: ${std.text.show(e)}" },
+        }
+        let presp = http.execute_with_redirects(preq.with_max_response_bytes(65_536u64), http.RedirectConfig {}) catch {
+            e => fail CliError.Http { status: 0u16, msg: "OAuth token poll failed: ${e.describe()}" },
+        }
+        let ptxt = (try std.text.from_utf8_slice(presp.body.view_of())).ok() ?? ""
+        let pdoc = match (try std.json.Value.parse(ptxt)) {
+            .Ok(v) if v.is_object() => v,
+            _ => continue,
+        }
+        if pdoc.get_view("access_token") is .Some(av) && av.as_str() is .Some(access) && !access.is_empty() {
+            let refresh = match pdoc.get_view("refresh_token") {
+                .Some(rv) => rv.as_str() ?? "",
+                .None => "",
+            }
+            let ttl_s = match pdoc.get_view("expires_in") {
+                .Some(ev) => ev.as_i64() ?? 3600i64,
+                .None => 3600i64,
+            }
+            let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+            let expires_ms = now_ms + ttl_s * 1000i64
+            let entry = build_oauth_credential_json("device_code", refresh, access, expires_ms)
+            persist_auth_cache_entry(cache_path, provider, entry)?
+            return "Saved OAuth credentials for '${provider}' to ${cache_path} (hot-reloaded by larkd).\n"
+        }
+        let err_code = match pdoc.get_view("error") {
+            .Some(ev) => ev.as_str() ?? "",
+            .None => "",
+        }
+        if err_code == "slow_down" {
+            poll_ms += 5000u64
+        } else if err_code != "authorization_pending" && !err_code.is_empty() {
+            fail CliError.Http { status: 0u16, msg: "OAuth login rejected: ${err_code}" }
+        }
+    }
+    fail CliError.Http { status: 0u16, msg: "OAuth device authorization timed out" }
+}
+
+/// Native Blood `lark auth login` flow (zero `opencode` subprocess):
+/// - `lark auth login <provider> --key <api-key>` persists an API key directly into `auth-cache.json`.
+/// - `lark auth login [provider]` runs RFC 8628 OAuth 2.0 device-code authorization over `pkg/http`.
 pub fn run_auth_login(
     client: LarkClient,
     extra_args: Vec<str>,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, http.Client } fails { CliError } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    let fallbacks: [str; 2] = [
-        if home.is_empty() { "" } else { std.path.join(std.path.join(std.path.join(home, ".opencode"), "bin"), "opencode") },
-        if home.is_empty() { "" } else { std.path.join(std.path.join(std.path.join(home, ".local"), "bin"), "opencode") },
-    ]
-    let .Some(opencode_bin) = resolve_host_binary("LARK_OPENCODE_BIN", "opencode", fallbacks) else {
-        fail CliError.Usage { msg: "opencode CLI not found (install opencode or set LARK_OPENCODE_BIN / provider API key in ~/.config/lark/lark.env)" }
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } fails { CliError } {
+    let provider: str = "opencode-go"
+    let api_key: Option<str> = .None
+    let i: u64 = 0u64
+    while i < extra_args.len() {
+        let a = extra_args[i]
+        if a == "--key" || a == "-k" {
+            if i + 1u64 >= extra_args.len() {
+                fail CliError.Usage { msg: "Usage: lark auth login [provider] [--key <api-key>]" }
+            }
+            api_key = .Some(extra_args[i + 1u64].trim())
+            i += 2u64
+            continue
+        }
+        if !a.starts_with("-") {
+            provider = a.trim()
+        }
+        i += 1u64
     }
-    let args: Vec<str> = ["auth", "login"]
-    for a in extra_args {
-        args.push(a.clone())
+    let cache_path = resolve_auth_cache_path()
+    let notice: str = match api_key {
+        .Some(k) => {
+            if k.is_empty() {
+                fail CliError.Usage { msg: "API key cannot be empty" }
+            }
+            persist_auth_cache_entry(cache_path, provider, build_api_key_credential_json(k))?
+            "Saved API key for '${provider}' to ${cache_path} (hot-reloaded by larkd).\n"
+        }
+        .None => {
+            let console_base = match std.sys.Env.var("LARK_OAUTH_CONSOLE_URL") {
+                .Some(v) if !v.trim().is_empty() => v.trim(),
+                _ => LARK_OAUTH_CONSOLE_DEFAULT,
+            }
+            run_native_device_oauth(provider, console_base, cache_path)?
+        }
     }
-    let _ = run_cmd_checked(opencode_bin, args, "", false, true)?
-    let info = client.get_auth()?
-    format_auth(info)
+    match (try client.get_auth()) {
+        .Ok(info) => "${notice}${format_auth(info)}",
+        .Err(_) => notice,
+    }
 }
 
 /// Runs native Blood host setup or deployment (`lark setup [--models-only]` / `lark deploy`).

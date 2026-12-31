@@ -98,6 +98,7 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
                 draw_panel_settings(s, mut v)
             }
         }
+        draw_listen_overlay(s, mut v)
         draw_footer(s, mut v)
     }
 }
@@ -109,6 +110,7 @@ priv fn draw_hook(s: State, mut v: web.View<Msg>) {
         v.hook_src("lark-remote", s.assets.hook)
         v.attr("data-sse-url", s.assets.sse)
         v.attr("data-worklet-url", s.assets.worklet)
+        v.attr("data-listen-token", s.token)
     }
 }
 

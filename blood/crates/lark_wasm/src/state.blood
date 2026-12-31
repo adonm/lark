@@ -118,6 +118,20 @@ pub enum Msg {
     MediaCtrlVolInput(u32)
     MediaTargetStationSelect(u32)
     MediaTargetStationSave(u32)
+    ListenOpen
+    ListenClose
+    ListenQueryInput
+    ListenDeviceChange
+    ListenSearchSubmit
+    ListenResultPodcastLatest(u32)
+    ListenResultPodcastResume(u32)
+    ListenResultAudiobookPlay(u32)
+    ListenResultAudiobookRestart(u32)
+    ListenQueuePrev
+    ListenQueueNext
+    ListenHistoryResume(u32)
+    ListenHistoryRestart(u32)
+    ListenHistoryRemove(u32)
 }
 
 @derive(Copy, Eq, Show)
@@ -143,6 +157,11 @@ pub enum ReqKind {
     UiAction
     CalMutate
     Revoke
+    ListenSearch
+    ListenPlay
+    ListenHistory
+    ListenProgress
+    ListenRemove
 }
 
 pub struct State {
@@ -279,6 +298,7 @@ pub struct State {
     pub confirm_revoke: bool = false
     pub revoked: bool = false
     pub target_station_drafts: Vec<(str, str)> = []
+    pub listen: ListenState = ListenState {}
 }
 
 pub fn tab_name(idx: u8) -> str {
@@ -455,6 +475,7 @@ pub fn init(mut s: State, mut cmds: web.Cmds<Msg>) {
     s.booted = true
     cmds.subscribe(REQ_VOCAT_VIS, "visibility")
     cmds.subscribe(REQ_VOCAT_VIS, "popstate")
+    cmds.subscribe(REQ_WINDOW_KEY, "keydown")
     cmds.observe_visible(REQ_VOCAT_VIS, "#vocat-canvas")
     cmds.storage_get(REQ_DOCK_STORE, "lark_dock_compact")
     vocat_ensure(mut s.vocat)
@@ -528,6 +549,11 @@ priv fn start_fetch(
         .UiAction => s.ui_action_req = id,
         .CalMutate => s.cal_mut_req = id,
         .Revoke => s.revoke_req = id,
+        .ListenSearch => s.listen.search_req = id,
+        .ListenPlay => s.listen.play_req = id,
+        .ListenHistory => s.listen.hist_req = id,
+        .ListenProgress => s.listen.progress_req = id,
+        .ListenRemove => s.listen.remove_req = id,
     }
     id
 }
@@ -1830,6 +1856,101 @@ pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut cmds: web.Cmds<Msg>) -
             let _ = start_fetch(mut s, mut cmds, .MediaAction, "POST", "/remote/api/media/targets", payload)
             true
         }
+        .ListenOpen => open_listen_overlay(mut s, mut cmds),
+        .ListenClose => close_listen_overlay(mut s, mut cmds),
+        .ListenQueryInput => {
+            s.listen.query = ev.value.clone()
+            false
+        }
+        .ListenDeviceChange => {
+            let v = ev.value.trim()
+            s.listen.device = if v == "tv" || v == "vocat" { v } else { "browser" }
+            true
+        }
+        .ListenSearchSubmit => {
+            cmds.prevent_default()
+            submit_listen_search(mut s, mut cmds)
+        }
+        .ListenResultPodcastLatest(idx) => {
+            let i = idx.to_u64()
+            if i >= s.listen.results.len() { return false }
+            let item = s.listen.results[i]
+            let q = if !item.feed_url.is_empty() { item.feed_url.clone() } else { item.title.clone() }
+            start_listen_play_podcast(mut s, mut cmds, ListenPlayPodcastReq { query: q, mode: "latest" })
+            true
+        }
+        .ListenResultPodcastResume(idx) => {
+            let i = idx.to_u64()
+            if i >= s.listen.results.len() { return false }
+            let item = s.listen.results[i]
+            let q = if !item.feed_url.is_empty() { item.feed_url.clone() } else { item.title.clone() }
+            start_listen_play_podcast(mut s, mut cmds, ListenPlayPodcastReq { query: q, mode: "resume" })
+            true
+        }
+        .ListenResultAudiobookPlay(idx) => {
+            let i = idx.to_u64()
+            if i >= s.listen.results.len() { return false }
+            let item = s.listen.results[i]
+            start_listen_play_audiobook(mut s, mut cmds, ListenPlayAudiobookReq {
+                query: item.title.clone(),
+                work_id: item.id.clone(),
+                start: .Resume,
+            })
+            true
+        }
+        .ListenResultAudiobookRestart(idx) => {
+            let i = idx.to_u64()
+            if i >= s.listen.results.len() { return false }
+            let item = s.listen.results[i]
+            start_listen_play_audiobook(mut s, mut cmds, ListenPlayAudiobookReq {
+                query: item.title.clone(),
+                work_id: item.id.clone(),
+                start: .Restart,
+            })
+            true
+        }
+        .ListenQueuePrev => listen_step_queue(mut s, -1i64, mut cmds),
+        .ListenQueueNext => listen_step_queue(mut s, 1i64, mut cmds),
+        .ListenHistoryResume(idx) => {
+            let i = idx.to_u64()
+            if i >= s.listen.history.len() { return false }
+            let entry = s.listen.history[i]
+            if entry.kind == "podcast" {
+                let q = if !entry.feed_url.is_empty() { entry.feed_url.clone() } else { entry.title.clone() }
+                start_listen_play_podcast(mut s, mut cmds, ListenPlayPodcastReq { query: q, mode: "resume" })
+            } else {
+                start_listen_play_audiobook(mut s, mut cmds, ListenPlayAudiobookReq {
+                    query: entry.title.clone(),
+                    work_id: entry.work_id.clone(),
+                    start: .Resume,
+                })
+            }
+            true
+        }
+        .ListenHistoryRestart(idx) => {
+            let i = idx.to_u64()
+            if i >= s.listen.history.len() { return false }
+            let entry = s.listen.history[i]
+            if entry.kind == "podcast" {
+                let q = if !entry.feed_url.is_empty() { entry.feed_url.clone() } else { entry.title.clone() }
+                start_listen_play_podcast(mut s, mut cmds, ListenPlayPodcastReq { query: q, mode: "latest" })
+            } else {
+                start_listen_play_audiobook(mut s, mut cmds, ListenPlayAudiobookReq {
+                    query: entry.title.clone(),
+                    work_id: entry.work_id.clone(),
+                    start: .Restart,
+                })
+            }
+            true
+        }
+        .ListenHistoryRemove(idx) => {
+            let i = idx.to_u64()
+            if i >= s.listen.history.len() { return false }
+            let mk = s.listen.history[i].media_key.clone()
+            let payload = std.json.encode(ListenHistoryRemovePayload { media_key: mk })
+            let _ = start_fetch(mut s, mut cmds, .ListenRemove, "POST", "/remote/api/listen/history/remove", payload)
+            true
+        }
     }
 }
 
@@ -2583,6 +2704,9 @@ priv fn handle_hook_port(mut s: State, pe: web.PortEvent, mut cmds: web.Cmds<Msg
         let _ = redraw_vocat(mut s, mut cmds, true)
         return true
     }
+    if pe.event.starts_with("listen-") {
+        return handle_listen_port(mut s, pe, mut cmds)
+    }
     false
 }
 
@@ -2671,6 +2795,12 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
             }
             false
         }
+        .WindowKey(req, ke) => {
+            if req == REQ_WINDOW_KEY && ke.key == "Escape" && s.listen.open {
+                return close_listen_overlay(mut s, mut cmds)
+            }
+            false
+        }
         .Port(pe) => handle_hook_port(mut s, pe, mut cmds),
         .FetchOk(id, reply) => {
             if take_req(mut s.parse_req, id) { return handle_parse_reply(mut s, reply) }
@@ -2694,6 +2824,11 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
             if take_req(mut s.ui_action_req, id) { return handle_ui_action_reply(mut s, reply, mut cmds) }
             if take_req(mut s.cal_mut_req, id) { return handle_cal_mutate_reply(mut s, reply, mut cmds) }
             if take_req(mut s.revoke_req, id) { return handle_revoke_reply(mut s, reply) }
+            if take_req(mut s.listen.search_req, id) { return handle_listen_search_reply(mut s, reply) }
+            if take_req(mut s.listen.play_req, id) { return handle_listen_play_reply(mut s, reply, mut cmds) }
+            if take_req(mut s.listen.hist_req, id) { return handle_listen_history_reply(mut s, reply) }
+            if take_req(mut s.listen.progress_req, id) { return handle_listen_progress_reply(mut s, reply) }
+            if take_req(mut s.listen.remove_req, id) { return handle_listen_remove_reply(mut s, reply) }
             false
         }
         .FetchErr(id, why) => {
@@ -2782,7 +2917,7 @@ pub fn notify(mut s: State, move ev: web.HostEvent, mut cmds: web.Cmds<Msg>) -> 
                 s.flash_msg = "Network error: ${why}"
                 return true
             }
-            false
+            handle_listen_fetch_err(mut s, id, why)
         }
         _ => false,
     }

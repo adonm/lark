@@ -1,0 +1,58 @@
+name: Docs
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - '.github/workflows/docs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install bloody v0.3.3
+        run: |
+          set -euo pipefail
+          dest="$HOME/.local/bin"
+          mkdir -p "$dest"
+          archive="$RUNNER_TEMP/bloody-0.3.3-linux-x64.tar.gz"
+          curl -fsSL -o "$archive" \
+            https://github.com/madster456/bloody/releases/download/v0.3.3/bloody-0.3.3-linux-x64.tar.gz
+          printf '%s  %s\n' \
+            '5fa04597412bc3924fab70b52ccae61a401847c66992b930d58ca3d586bce6ba' \
+            "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" bloody-0.3.3-linux-x64/bloody
+          install -m 0755 "$RUNNER_TEMP/bloody-0.3.3-linux-x64/bloody" "$dest/bloody"
+          printf '%s\n' "$dest" >> "$GITHUB_PATH"
+      - name: Validate and build Bloody docs site
+        working-directory: docs
+        run: |
+          bloody check --strict
+          bloody build
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/out
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
