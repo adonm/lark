@@ -53,7 +53,7 @@ graph TD
 | `lark_llm` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | Thin household adapter over `blood-llm` (`llm`, `llm_auth`, `web_lookup`, `calc`) + 11 tools. Touches only `lark_db` and HTTPS. |
 | `lark_media` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | None | Sole consumer of `korotkoff` (MP3/FLAC/WAV/Ogg) + M4A/M4B demux + `tls12` (`MediaFetcher`). |
 | `lark_core` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | Household `Router`, `pkg/metrics`, `pkg/otel`, fast-paths, unified playback/queue/handoff, `deploy_resume`, `deltachat`, `bloodstream`. |
-| `lark_http` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | `BoundServer` + `RouterBuilder` + OpenAPI 3.1 (119 paths / 130 ops), `pkg/ratelimit`, thin `bs_proxy` adapter, `/remote` SSR/SSE. |
+| `lark_http` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | `BoundServer` + `RouterBuilder` + OpenAPI 3.1 (82 paths / 93 ops), `pkg/ratelimit`, thin `bs_proxy` adapter, `/remote` SSR/SSE. |
 | `lark_daemon` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | `onnx_vk`, `pkg/watch` | Sole server crate with `allow_ffi: true` (zero `std.Unsafe`; `std.os.Libc` confined to `FsWatchService.Live`), provides `TunnelRunner.Live` & `pkg/log` sink, `pkg/semver` auto-OTA, `pkg/schedule`, `otel.http`, `http.Client.Reactor`, `blood-net/mdns`. |
 | `lark_cli` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | `tui`, `terminal`, `git` | Native CLI, `pkg/tui`, `pkg/abi` (`lark abi-gen`), `pkg/git` repo hygiene/doc-sync, `pkg/xml` SVG checks, `lark puck-render`. |
 

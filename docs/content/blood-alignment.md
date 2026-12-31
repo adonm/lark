@@ -43,7 +43,7 @@ Every Blood crate declares its exact capabilities in `package.blood`, and transi
 | Concern | Blood implementation | Status |
 | --- | --- | --- |
 | Storage | `pkg/bsqlite` WAL v2 (`lark_db`, 18 tables) | Adopted |
-| HTTP, SSE & rate limits | `pkg/http` `BoundServer` + compiled `RouterBuilder` + `http.openapi` (119 paths / 130 ops) + `Client.Reactor`, `pkg/ratelimit` | Adopted |
+| HTTP, SSE & rate limits | `pkg/http` `BoundServer` + compiled `RouterBuilder` + `http.openapi` (82 paths / 93 ops) + `Client.Reactor`, `pkg/ratelimit` | Adopted |
 | Filesystem watching | `pkg/watch` (`inotify`/`epoll` in `lark_daemon/src/fs_watch.blood`, 0 C/libs) | Adopted |
 | Scheduling, config & time | `pkg/schedule`, `pkg/config`, `pkg/time` | Adopted |
 | SemVer & auto-OTA | `pkg/semver` (`Version.parse` + `cmp_precedence` in `lark_daemon`) | Adopted |
@@ -83,5 +83,5 @@ Lark's `/remote` UI renders on the server via `pkg/web` (`View`/`Document`/`Isla
 ## 7. Event-driven watching, generated OpenAPI & Xtensa `blood-esp`
 
 - **`pkg/watch` (`inotify`/`epoll`):** `lark_daemon/src/fs_watch.blood` watches credential, `/remote` asset, local audiobook library, and firmware build directories with zero external libraries — eliminating steady-state `stat()` polling and waking auto-OTA and audiobook indexing immediately.
-- **Compiled `pkg/http` `RouterBuilder` & generated OpenAPI 3.1:** `lark_http/src/routes.blood` registers every `:8765` route explicitly in `http.RouterBuilder` (zero catch-all `/*rest`) and emits `GET /openapi.json`, `larkd --print-openapi`, and `docs/public/openapi.json` (119 paths / 130 ops, sync-verified in `http_tests.blood`).
+- **Compiled `pkg/http` `RouterBuilder` & generated OpenAPI 3.1:** `lark_http/src/routes.blood` registers every `:8765` route explicitly in `http.RouterBuilder` (zero catch-all `/*rest`) and emits `GET /openapi.json`, `larkd --print-openapi`, and `docs/public/openapi.json` (82 paths / 93 ops, sync-verified in `http_tests.blood`).
 - **Native Xtensa LX7 (`adonm/blood@61ec1b760`):** `firmware/blood_fw/` + shared `lark_ui` compile via `blood-esp` with 32-bit word-range slot lowering and loop-guard hoisting (`liblark_fw.a` `.text` −5.02% → `654,314 B`, `lark.bin` `1,497,536 B`, 64% free, `0` `.rodata.*.literal`, `0` `.tdata`/`.tbss`, weak hidden `__multi3`).

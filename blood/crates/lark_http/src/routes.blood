@@ -184,7 +184,7 @@ pub fn generate_openapi_json() -> str {
     pw.end_object()
     std.json.encode(OpenApiDoc {
         openapi: "3.1.0",
-        info: OpenApiInfo { title: "Lark HTTP API", version: "0.42.0", description: "Local household voice & screen instrument HTTP API on :8765 generated from lark_http's pkg/http RouterBuilder table." },
+        info: OpenApiInfo { title: "Lark HTTP API", version: "0.43.0", description: "Local household voice & screen instrument HTTP API on :8765 generated from lark_http's pkg/http RouterBuilder table." },
         servers: [OpenApiServer { url: "http://127.0.0.1:8765", description: "Local household daemon" }],
         tags: [
             OpenApiTag { name: route_tag_name(.System), description: "Daemon health, OpenAPI schema, Prometheus metrics, auth state, and live model switching." },

@@ -33,7 +33,7 @@ pub linear struct LarkTracer {
 pub fn LarkTracer.new(service_name: str = "larkd", seed: u64 = 0x4c41524bu64) -> LarkTracer {
     let res = otel.Resource.with_service_name(service_name)
     let tr = otel.Tracer.seeded(
-        otel.TracerConfig { scope: otel.Scope.new("lark.core", "0.42.0"), sampler: otel.Sampler.always_on() },
+        otel.TracerConfig { scope: otel.Scope.new("lark.core", "0.43.0"), sampler: otel.Sampler.always_on() },
         seed,
     )
     LarkTracer {
