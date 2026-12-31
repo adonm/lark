@@ -65,7 +65,9 @@ priv fn clamp_i16_away(v: f64) -> i16 {
 
 /// Converts little-endian signed 16-bit PCM bytes into normalized `f32` samples in `[-1.0, 1.0)`.
 /// Ignores any trailing incomplete odd byte.
-pub fn pcm16_to_f32(pcm: [u8]) -> Vec<f32> {
+pub fn pcm16_to_f32(pcm: [u8]) -> Vec<f32>
+    ensures { out => out.len() == pcm.len() / 2 }
+{
     let n = pcm.len() / 2
     let out: Vec<f32> = Vec.with_capacity(n)
     for i in 0..n {

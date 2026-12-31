@@ -70,7 +70,7 @@ lark ota verify <device-ip> esp-vocat <before_slot> <new_version>
 # Inspect provider readiness, auth kind, TTL, and refresh capability
 lark auth
 
-# Re-authenticate via OpenCode CLI (larkd picks up new tokens automatically)
+# Re-authenticate natively via pkg/http RFC 8628 OAuth device-code or --key (larkd picks up new tokens automatically)
 lark auth login
 ```
 

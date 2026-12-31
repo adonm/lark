@@ -7,7 +7,7 @@ keywords: [hardware, esp-vocat, esp32-s3, kallsup, puck, bloodshot, waveshare]
 
 Lark ships on off-the-shelf **ESP-VoCat v1.2** boards and explores a cordless custom-enclosure track (**Lark KALLSUP Rev K**) designed in pure Bloodshot SDF CAD.
 
-## Shipping: ESP-VoCat v1.2 (`v0.36.0`)
+## Shipping: ESP-VoCat v1.2 (`v0.38.0`)
 
 - **Compute & screen:** ESP32-S3R8 (16 MB Flash / 8 MB PSRAM), round 360 × 360 `ST77916` QSPI LCD + `CST816S` capacitive touch.
 - **Audio & power:** `ES7210` dual-mic ADC (+30 dB gain), `ES8311` DAC + 3 W speaker amp, `BQ27220` battery fuel gauge.

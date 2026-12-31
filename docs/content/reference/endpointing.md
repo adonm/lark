@@ -5,7 +5,7 @@ tags: [reference]
 keywords: [vad, silero, smart-turn, parakeet, endpointing, follow-up, speech]
 ---
 
-Lark keeps the mic open through natural thinking pauses, gates speech locally in pure Blood with Silero VAD v6.3 + Smart Turn v3.2 (`lark_onnx` over `blood-onnx`), and transcribes normalized clips in-process with Parakeet Unified EN 0.6B INT8. Tap **Send** to commit immediately or **Cancel** to discard. Firmware `v0.36.0` streams raw 16 kHz mono PCM strictly FIFO over TCP `v2`; the host owns all endpoint decisions.
+Lark keeps the mic open through natural thinking pauses, gates speech locally in pure Blood with Silero VAD v6.3 + Smart Turn v3.2 (`lark_onnx` over `blood-onnx`), and transcribes normalized clips in-process with Parakeet Unified EN 0.6B INT8. Tap **Send** to commit immediately or **Cancel** to discard. Firmware `v0.38.0` streams raw 16 kHz mono PCM strictly FIFO over TCP `v2`; the host owns all endpoint decisions.
 
 ![One voice turn and endpointing clock](/lark/diagrams/voice-turn.svg)
 

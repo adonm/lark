@@ -5,7 +5,7 @@ tags: [reference]
 keywords: [protocol, tcp, 8766, wire, envelope, ui_state, lz4, vocat]
 ---
 
-Shared binary wire contract between `blood/crates/lark_proto/src/lib.blood` (Blood host) and `firmware/main/proto.h` (ESP32-S3 firmware), verified byte-for-byte against `firmware/tests/testdata/proto_fixtures.h` in both C and Blood tests.
+Shared binary wire contract between `blood/crates/lark_proto/src/lib.blood` (Blood host) and `firmware/main/proto.h` (ESP32-S3 firmware), verified with Blood `pkg/abi` (`lark abi-gen` C11 `_Static_assert` layout headers), `lark_proto` unit/property tests, and firmware C ABI smoke checks.
 
 All traffic flows over one TCP connection on port `:8766` (default). The protocol defines **23** message types (10 terminal → host, 13 host → terminal).
 
@@ -81,7 +81,7 @@ Fixed size: 3 bytes. Reports physical button clicks/long-presses, mute switch ch
 
 | Offset | Field | Type | Notes |
 | --- | --- | --- | --- |
-| 0 | `kind` | u8 | `0`: button_click, `1`: button_long, `2`: mute_changed, `3`: imu_shake, `4`: imu_flip, `5`: voice_barge_in |
+| 0 | `kind` | u8 | `0`: button_click, `1`: button_long, `2`: mute_changed, `3`: imu_shake, `4`: imu_flip, `5`: voice_barge_in, `6`: rotary_delta |
 | 1 | `id` | u8 | Input index (e.g. button ID `0`, `1`) |
 | 2 | `value` | u8 | Event value (e.g. mute `0`/`1`, flip `0`=face-up / `1`=face-down) |
 

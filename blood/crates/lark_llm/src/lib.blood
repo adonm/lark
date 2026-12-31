@@ -138,14 +138,6 @@ pub fn Brain.append_session_messages(
     })
 }
 
-/// Returns a snapshot copy of in-memory messages stored for `session_id`.
-priv fn brain_session_messages(brain: Brain, session_id: str) -> Vec<ChatMessage> {
-    match brain.sessions.get_view(session_id) {
-        .Some(st) => st.messages.clone(),
-        .None => [],
-    }
-}
-
 /// Merges refreshed auth credentials and newly appended turn messages from a completed concurrent
 /// turn back into the shared household `Brain` without overwriting concurrent rooms' history.
 pub fn Brain.merge_turn_state(mut brain: Brain, updated: Brain) {

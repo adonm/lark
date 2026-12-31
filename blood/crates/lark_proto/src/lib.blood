@@ -1,6 +1,6 @@
 /// Lark binary wire protocol v2 (TCP-only, little-endian framing).
 ///
-/// Must stay byte-for-byte identical to `firmware/main/proto.h` and `brain/src/edge/proto.ts`.
+/// Must stay byte-for-byte identical to `firmware/main/proto.h` (verified via `lark abi-gen` / `pkg/abi`).
 namespace lark_proto
 
 // ---- Outer framing & transport constants -----------------------------------

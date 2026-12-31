@@ -2718,7 +2718,30 @@ pub fn handle_media_proxy_cached(
     let .Some(entry) = router.media_proxy_lookup(secret, token) else {
         return http.Response.text(404u16, "unknown proxy token")
     }
-    handle_media_proxy_entry(cache, prefetch, secret, route, entry, method, req.header("Range"), now_ns)
+    let is_remux = route is .Remux { .. }
+    let is_remux_session_entry = match route {
+        .Remux { resource, .. } => resource == "master.m3u8" || resource == "media.m3u8",
+        _ => false,
+    }
+    let resp = handle_media_proxy_entry(cache, prefetch, secret, route, entry, method, req.header("Range"), now_ns)
+    if is_remux && (is_remux_session_entry || resp.status >= 400u16) {
+        let segs = match cache.lookup_remux_plan(token) {
+            .Some(plan) => plan.segment_count(),
+            .None => 0u64,
+        }
+        let container = if !entry.content_type.is_empty() { entry.content_type } else { "hls-fmp4" }
+        router.record_media_remux_trace(
+            token,
+            container,
+            lark_core.MediaRemuxTrace {
+                start_unix_ns: now_ns,
+                segments: segs,
+                duration_ms: 0.0,
+                ok: resp.status < 400u16,
+            },
+        )
+    }
+    resp
 }
 
 priv fn cors_preflight_response() -> http.Response {

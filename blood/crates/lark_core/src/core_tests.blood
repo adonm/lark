@@ -3096,3 +3096,9 @@ test "fastpath & handoff: zero-LLM ListenResume matching and browser listening h
         assert pb.files.len() == 2u64
     }
 }
+
+priv fn store_preemptive_entry(r: Router, terminal_id: str, entry: PreemptiveResult) {
+    Shared.with_mutex(r.state) { mut st =>
+        st.preemptive.insert(terminal_id.clone(), entry.clone())
+    }
+}

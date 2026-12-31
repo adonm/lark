@@ -1,7 +1,7 @@
 ---
 title: Architecture
-description: System map, 10-crate Blood workspace, capability fences, voice pipeline, media/listening, wire protocol v2, data model, and 11 LLM tools.
-keywords: [architecture, crates, capabilities, bandage, sqlite, llm, wasm, vocat]
+description: System map, 15-crate Blood workspace, capability fences, voice pipeline, media/listening, wire protocol v2, data model, and 11 LLM tools.
+keywords: [architecture, crates, capabilities, bandage, sqlite, llm, wasm, vocat, otel]
 ---
 
 Lark runs as **one native Blood daemon (`larkd`, managed by `lark.service`)** on a Linux host (`ldd larkd` links only `libc` and `libm`, with optional runtime `dlopen("libvulkan.so.1")` in `lark_vk` for Vulkan 1.3 speech acceleration). ESP32-S3 room stations connect over a single LAN TCP port (`:8766`) speaking wire protocol **v2**.
@@ -10,20 +10,26 @@ Lark runs as **one native Blood daemon (`larkd`, managed by `lark.service`)** on
 
 ## Workspace and capability fences
 
-`blood/workspace.blood` pins `toolchain: "0.0.28"` across **10 capability-fenced crates** (~93k LOC of Blood), enforced statically by `blood/bandage.toml` and `blood/blood-lint.json`.
+`blood/workspace.blood` pins `toolchain: "0.0.28"` across **15 capability-fenced crates** (~97k LOC of Blood), with **zero `blood lint` advice findings** and static boundary enforcement via `blood/bandage.toml` and `blood/blood-lint.json`.
 
 ```mermaid
 graph TD
-  CLI[lark_cli · HTTP + TUI] -->|HTTP :8765| SRV[lark_daemon · lark_http + lark_core]
-  SRV --> PROTO[lark_proto · pure]
-  SRV --> DSP[lark_dsp · Fs]
-  SRV --> UI[lark_ui · std-only]
-  SRV --> PIXEL[lark_pixel · pure]
-  SRV --> WASM[lark_wasm · wasm32]
-  SRV --> ONNX[lark_onnx · blood-onnx]
-  SRV --> VK[lark_vk · Vulkan 1.3 FFI]
-  SRV --> DB[lark_db · bsqlite WAL v2]
-  WASM --> UI
+  CLI[lark_cli · HTTP + TUI + pkg/abi] -->|HTTP :8765| HTTP[lark_http · BoundServer + bs_remux]
+  DAEMON[lark_daemon · larkd + lark_vk + pkg/semver] --> HTTP
+  DAEMON --> CORE[lark_core · Router + pkg/otel + pkg/metrics]
+  DAEMON --> VK[lark_vk · Vulkan 1.3 FFI]
+  HTTP --> CORE
+  CORE --> EDGE[lark_edge · TCP :8766 + speech]
+  CORE --> LLM[lark_llm · TLS SSE + 11 tools]
+  CORE --> MEDIA[lark_media · korotkoff + tls12]
+  CORE --> DB[lark_db · bsqlite WAL v2]
+  LLM --> DB
+  EDGE --> PROTO[lark_proto · pure]
+  EDGE --> DSP[lark_dsp · Fs]
+  EDGE --> UI[lark_ui · std-only]
+  EDGE --> PIXEL[lark_pixel · pure]
+  EDGE --> ONNX[lark_onnx · blood-onnx]
+  WASM[lark_wasm · wasm32] --> UI
   FW[firmware/blood_fw · Xtensa LX7] --> UI
 ```
 
@@ -37,8 +43,13 @@ graph TD
 | `lark_onnx` | `[.Fs, .Random, .Scheduler]` | None | Pure-Blood Silero VAD v6.3, Smart Turn v3.2, Parakeet 0.6B INT8 STT, Phonon 31M TTS. |
 | `lark_vk` | `[.Env, .Scheduler]` | `dlopen` (`libvulkan.so.1`) | Sole `bnaga` consumer; WGSL → SPIR-V GPU GEMM accelerator, only imported by `lark_daemon`. |
 | `lark_db` | `[.Clock, .Fs, .Random, .Stdio]` | None | Owns 12-table `pkg/bsqlite` WAL v2 store with periodic/shutdown checkpointing. |
-| `lark_server` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | `lark_vk` (`allow_ffi`) | Unified `larkd` (`lark_edge`, `lark_llm`, `lark_core`, `lark_http`, `lark_daemon`). Planned for Phase 1 split. |
-| `lark_cli` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | `tui`/`terminal` (`allow_ffi`) | `deny` all server/DB/ONNX/Vulkan crates; operator CLI, `lark check`, and TUI. |
+| `lark_edge` | `[.Clock, .Env, .Fs, .Net, .Random, .Scheduler]` | None | TCP `:8766` terminal registry, capture/VAD/STT/TTS streaming, and debug audio ring. Denies server/DB/LLM/Vulkan crates. |
+| `lark_llm` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | Direct TLS SSE LLM client, `AuthStore`, 11 tools, `lark_web`. Touches only `lark_db` and HTTPS. |
+| `lark_media` | `[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` | None | Sole consumer of `korotkoff` (MP3/FLAC/Ogg/WAV), M4A/M4B demuxing, and `tls12` upstream fallback. |
+| `lark_core` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | `Router`, `pkg/metrics`, linear `LarkTracer` (`pkg/otel`), fast-paths, weather, calendar/ICS, `bloodstream`, Delta Chat. |
+| `lark_http` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | None | `BoundServer` HTTP `:8765`, `pkg/ratelimit`, caching LAN media proxy (sole `bs_remux` consumer), `/remote` SSR/SSE. |
+| `lark_daemon` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]` | `lark_vk` (`allow_ffi`) | Thin `larkd` entrypoint; sole server crate importing `lark_vk`, `pkg/semver` auto-OTA, and `otel.http` export. |
+| `lark_cli` | `[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]` | `tui`/`terminal` (`allow_ffi`) | `deny` all server/DB/ONNX/Vulkan crates; operator CLI, `lark check`, `lark abi-gen`, and TUI. |
 
 ## Voice turn & zero-LLM fast-paths
 
@@ -46,7 +57,7 @@ graph TD
 
 1. **Tap → mic:** `REC_CTRL(Start)` streams 20 ms (640 B) 16 kHz mono s16le `REC_PCM` frames strictly FIFO over TCP `:8766` from a 32-slot PSRAM ring, closing with `REC_END`.
 2. **Endpointing:** Silero VAD v6.3 + adaptive room energy floor gate speech. A single quiet Parakeet STT probe runs after **180 ms** silence; commit fires at **400 ms** when Smart Turn ≥ 0.90 and the utterance is complete, else **1.2 s** (**2.2 s** for hesitations) or **20 s** monologue cap. Guarded 6 s hands-free follow-up supports up to 3 turns with a proximity RMS floor. See [Endpointing](./reference/endpointing.md).
-3. **Zero-LLM fast-paths:** 1-tap **Call** intercom, spoken intercom (`"tell <room> ..."` / `"announce ..."`), time, date, weather, timers, volume, and stop execute locally.
+3. **Zero-LLM fast-paths:** 1-tap **Call** intercom, spoken intercom (`"tell <room> ..."` / `"announce ..."`), time, date, weather, timers, volume, listening resume, and stop execute locally.
 4. **Model turn:** General speech routes to the shared `"household"` session in `lark_llm` (`AuthStore` hot-reload, fallback retry on 8 s stall or `429`/`503`/`403`).
 5. **Speech & playback:** Lock-free `Shared` Phonon TTS (~43 ms TTFB, 4× real-time, 32-tap Blackman-sinc 24 → 16 kHz) with 1-ahead sentence prefetch and 250 ms prefill. Outbound priority: keepalive > control > PCM interleaved with latest coalesced `UI_STATE`.
 
@@ -95,8 +106,8 @@ State lives in `~/.local/share/lark/lark.db` (`pkg/bsqlite` WAL v2, `0700` dir, 
 
 ![Pairing, messaging, and remote links](/lark/diagrams/remote-and-messaging.svg)
 
-- **Verified Delta Chat contacts only**, text-only off-device traffic (incoming voice notes transcribe locally and discard).
+- **Verified Delta Chat contacts only**, text-only off-device traffic (incoming voice notes decode 100% locally in pure Blood via `lark_dsp` / `lark_media` / `korotkoff`, transcribe with Parakeet, and discard).
 - **`/remote` blood-web island** (`lark_wasm`): 6 tabs (**Stations**, **Calendar**, **Notes**, **Log**, **Media**, **System**), scoped per-contact SHA-256 tokens behind OpenTunnel HTTPS.
 - **Trusted LAN boundary:** `LARK_TOKEN` gates device `HELLO`, admin `/api/`, and push OTA `/ota/upload`.
 
-See [Blood Alignment](./blood-alignment.md) and [Roadmap](./roadmap.md) for active architectural improvements.
+See [Blood Alignment](./blood-alignment.md), [Roadmap](./roadmap.md), and the generated [HTTP API Reference](./reference/api/index.md).

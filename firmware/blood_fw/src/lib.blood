@@ -535,3 +535,12 @@ test "lark_fw: ticker scroll, RGB565 compositor, perceptual VU DSP, and VU bar r
     )
     assert ok_v
 }
+
+test "lark_fw: zero-alloc hot path for OTA bounds, chunking, and 60 FPS ticker scroll" {
+    assert ota_check_range_impl(1_200_000u64, 65_536u64, 2_097_152u64) == OTA_ERR_NONE
+    assert ota_check_range_impl(100u64, 65_536u64, 2_097_152u64) == OTA_ERR_RANGE_SMALL
+    assert ota_check_range_impl(4_000_000u64, 65_536u64, 2_097_152u64) == OTA_ERR_RANGE_LARGE
+    assert lark_fw_ota_next_chunk_len(12_000u64, 4_096u64) == 4_096u64
+    assert lark_fw_ota_next_chunk_len(512u64, 4_096u64) == 512u64
+    assert lark_fw_anim_ticker_scroll_px(1_200u64, 1_000u16, 240u16, 200u16, 200u16, 48u16) == 200u16
+}

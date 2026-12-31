@@ -1,17 +1,17 @@
 ---
 title: Testing & Verification
-description: The lark check push gate, 10-crate Blood test suites, --fast inner loop, Bloody docs validation, and benchmarks.
+description: The lark check push gate, 15-crate Blood test suites, --fast inner loop, Bloody docs validation, and benchmarks.
 tags: [reference]
 keywords: [testing, check, bandage, lint, budget, verify, benchmarks, bloody]
 ---
 
-`./blood/bin/lark check` is the push gate: `bandage` dead-code/architecture/duplication analysis, the full **10-crate** Blood workspace (`load`, `check`, `lint` with zero suppressed lints in `blood/blood-lint.json`, `test`, and native `--opt 3 --lto thin` `larkd`, `lark`, and `vocat.wasm` builds), firmware Blood unit/PBT/task-loop tests + C ABI smoke verification, native `lark check-repo` (hygiene, shim bans, external `.Git` dep parity, doc-sync), `pkg/xml` SVG diagram validation, **Bloody docs validation** (`bloody check --strict` when installed), and `arbitre` workflow lint when installed.
+`./blood/bin/lark check` is the push gate: `bandage` dead-code/architecture/duplication analysis, the full **15-crate** Blood workspace (`load`, `check`, `lint` with zero suppressed lints in `blood/blood-lint.json`, `test`, and native `--opt 3 --lto thin` `larkd`, `lark`, and `vocat.wasm` builds), firmware Blood unit/PBT/task-loop tests + C ABI smoke verification, native `lark check-repo` (hygiene, shim bans, external `.Git` dep parity, doc-sync), `pkg/xml` SVG diagram validation, **Bloody docs validation** (`bloody check --strict` when installed), and `arbitre` workflow lint when installed.
 
 Install native git hooks once per clone with `./blood/bin/lark hooks install`: `pre-commit` runs `lark check --fast` and `pre-push` runs the full `lark check`.
 
-## Blood workspace test coverage (10 crates)
+## Blood workspace test coverage (15 crates)
 
-- **`lark_proto`** — wire v2 golden fixtures matching `firmware/tests/testdata/proto_fixtures.h`, `pkg/verify` property tests, `@budget(max_heap_allocs: 0)` fixed-frame decode checks, and `blood bench` round-trips.
+- **`lark_proto`** — wire v2 golden round-trip & property tests (matching `firmware/main/proto.h` & `lark abi-gen`), `@budget(max_heap_allocs: 0)` fixed-frame decode/encode checks, and `blood bench` round-trips.
 - **`lark_dsp`** — `pkg/audio` WAV/resampling, room floor, speech chunking, chime/tune/ambient synth, Phonon voice catalog, `@budget(max_heap_allocs: 0)` PCM RMS checks, and benchmarks.
 - **`lark_ui`** — shared Braun/TE 360 × 360 round instrument engine, baked 11 px `Departure Mono` atlas, local clock/countdown formatting, compact binary `UI_STATE` (`0x90`) codec, 60 FPS partial ticker/VU rendering, and host/device hit-testing.
 - **`lark_wasm`** — freestanding `blood-web` SSR + in-place hydration tests across all 6 `/remote` tabs (Stations, Calendar bulk paste, Notes, Log, Media casting/YouTube/history, System) and `vocat.wasm` build verification.
@@ -22,7 +22,7 @@ Install native git hooks once per clone with `./blood/bin/lark hooks install`: `
 - **`lark_edge` / `lark_llm` / `lark_media` / `lark_core` / `lark_http` / `lark_daemon`** — exhaustive `pkg/verify` BFS FSM proofs (capture/playback/barge-in and VoCat UI transitions), PBT on HTML stripping & SSRF guard, live TCP v2 edge server, SSE LLM streaming & 11 tools, router/timers/calendar/routines/`pkg/metrics`, `bloodstream` casting & caching HLS media proxy, pure-Blood podcast/audiobook listening (`korotkoff` MP3 + M4A), `BoundServer` HTTP/SSE with `pkg/ratelimit`, and end-to-end daemon tests.
 - **`lark_cli`** — CLI argument parsing, SVG XML validation, repo hygiene/shim/doc-sync checks, `bloody` docs gate, TUI telemetry cards, and host unit rendering.
 
-Firmware source is `v0.36.0` for ESP-VoCat v1.2 (linking native Xtensa LX7 Blood from `firmware/blood_fw/` + shared `lark_ui` when `blood-esp` and `esp-clang` are present). CI (`.github/workflows/check.yml`) builds the VoCat image on PRs, pushes to `main`, manual dispatch, and nightly.
+Firmware source is `v0.38.0` for ESP-VoCat v1.2 (linking native Xtensa LX7 Blood from `firmware/blood_fw/` + shared `lark_ui` when `blood-esp` and `esp-clang` are present). CI (`.github/workflows/check.yml`) builds the VoCat image on PRs, pushes to `main`, manual dispatch, and nightly.
 
 ## To change X, run Y
 
@@ -31,7 +31,7 @@ Firmware source is `v0.36.0` for ESP-VoCat v1.2 (linking native Xtensa LX7 Blood
 | any Blood crate | `cd blood && unset CC && blood load . && blood check && blood lint crates/ && blood test` |
 | one Blood crate | `cd blood && unset CC && blood test --release crates/lark_onnx/` |
 | microbenchmarks | `cd blood && unset CC && blood bench crates/lark_proto/ crates/lark_dsp/ crates/lark_pixel/ crates/lark_onnx/` |
-| `/remote` WASM & HTTP/SSE | `cd blood && unset CC && blood test --release crates/lark_wasm/ crates/lark_server/src/http/` |
+| `/remote` WASM & HTTP/SSE | `cd blood && unset CC && blood test --release crates/lark_wasm/ crates/lark_http/` |
 | firmware host & Blood tests | `./blood/bin/lark check --fw` |
 | firmware image | `lark fw build` (`--force` rebuilds unconditionally) |
 | SVG diagrams | `./blood/bin/lark check-diagrams docs/public/diagrams` |

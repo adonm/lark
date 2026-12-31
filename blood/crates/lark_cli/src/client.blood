@@ -194,7 +194,7 @@ pub struct ActionAck {
 // ---- URL & JSON helpers ---------------------------------------------------
 
 /// Percent-encodes one URI path segment or query parameter value (RFC 3986 unreserved set via `std.enc`).
-// bandage-ignore-next-line duplicate-function -- lark_cli intentionally does not depend on lark_server
+// bandage-ignore-next-line duplicate-function -- lark_cli intentionally does not depend on daemon/server crates
 pub fn percent_encode(s: str) -> str {
     let out: str = ""
     std.enc.push_percent(mut out, s, std.enc.PercentSet.Component)

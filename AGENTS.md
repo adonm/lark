@@ -1,6 +1,6 @@
 # Lark Agent Guide
 
-Unified native Blood household voice & screen instrument (`lark.service` running `larkd`: `pkg/http` `BoundServer` HTTP `:8765` with lock-free `pkg/ratelimit` + blood-web (`pkg/web` `View`/`Document`/`IslandHost` + `blood-dom.js` + `blood-canvas2d.js`) + `lark_wasm` `/remote` WASM island (SSR + in-place hydration, virtual VoCat, calendar bulk paste) over JSON API/SSE, daemon-wide pooled `http.Client.Reactor`, TCP `:8766`, `pkg/bsqlite` v2 with periodic/shutdown WAL checkpointing, `pkg/http` + `pkg/tls` LLM & `lark_web` online lookup + Open-Meteo weather, `pkg/ui` headless board renderer + bundled `Departure Mono` WOFF2 via `adonm/blood-woff` & `rockorager.dev/fibrin` + `adonm/blood-qr` + `pkg/lz4` + `pkg/cache`, pure-Blood `adonm/blood-onnx` Silero VAD / Smart Turn / Parakeet Unified EN 0.6B STT / Gradium Phonon 31M EN TTS, `pkg/schedule`, `pkg/config`, `pkg/log`, single household Delta Chat bot) + ESP-VoCat v1.2 firmware (`v0.36.0`, ESP-IDF 5.5 + native Xtensa LX7 Blood `firmware/blood_fw` + shared `lark_ui`) over wire protocol `v2`.
+Unified native Blood household voice & screen instrument (`lark.service` running `larkd`: `pkg/http` `BoundServer` HTTP `:8765` with lock-free `pkg/ratelimit` + blood-web (`pkg/web` `View`/`Document`/`IslandHost` + `blood-dom.js` + `blood-canvas2d.js`) + `lark_wasm` `/remote` WASM island (SSR + in-place hydration, virtual VoCat, calendar bulk paste) over JSON API/SSE, daemon-wide pooled `http.Client.Reactor`, TCP `:8766`, `pkg/bsqlite` v2 with periodic/shutdown WAL checkpointing, `pkg/http` + `pkg/tls` LLM & `lark_web` online lookup + Open-Meteo weather, `lark_pixel` headless board renderer (`pkg/image` + bundled `Departure Mono` WOFF2 via `adonm/blood-woff` & `rockorager.dev/fibrin` + `adonm/blood-qr` + `pkg/lz4` + `pkg/cache`), pure-Blood `adonm/blood-onnx` Silero VAD / Smart Turn / Parakeet Unified EN 0.6B STT / Gradium Phonon 31M EN TTS, `pkg/otel`, `pkg/semver`, `pkg/schedule`, `pkg/config`, `pkg/log`, single household Delta Chat bot) + ESP-VoCat v1.2 firmware (`v0.38.0`, ESP-IDF 5.5 + native Xtensa LX7 Blood `firmware/blood_fw` + shared `lark_ui`) over wire protocol `v2`.
 
 ## Verification Gates
 
@@ -20,7 +20,7 @@ Unified native Blood household voice & screen instrument (`lark.service` running
 
 - `~/.local/share/lark/lark deploy` — build native Blood `larkd` + `lark` CLI, refresh `lark.service`, restart, verify `/health`.
 - `~/.local/share/lark/lark status` — verify server health, household voice/weather/DC bot, auth health, local models, stations, and online terminals.
-- `~/.local/share/lark/lark auth [login [provider]]` — inspect non-secret LLM provider auth state or sign in via `opencode auth login` (hot-reloaded by `larkd` without restart).
+- `~/.local/share/lark/lark auth [login [provider]]` — inspect non-secret LLM provider auth state or sign in natively via `pkg/http` OAuth device-code / `--key` (hot-reloaded by `larkd` without restart).
 - `~/.local/share/lark/lark stations` & `lark rename <station> <name...>` — list and name room stations.
 - `~/.local/share/lark/lark pair` — print the household Delta Chat bot address, pairing link, and scannable terminal QR code.
 - `~/.local/share/lark/lark terminals [list|attach <id> <station>|rm <id>]` — manage hardware terminals.

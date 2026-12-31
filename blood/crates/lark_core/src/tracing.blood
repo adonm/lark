@@ -28,7 +28,7 @@ pub struct MediaRemuxTrace {
 }
 
 /// Shared OpenTelemetry tracer & bounded batch processor attached to `Router` and `larkd`.
-pub struct LarkTracer {
+pub linear struct LarkTracer {
     priv tracer: std.sync.Shared<std.sync.Mutex<otel.Tracer>>,
     pub batch: otel.SharedBatchProcessor,
 }

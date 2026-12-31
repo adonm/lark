@@ -729,8 +729,11 @@ test "mdns announce packet encodes DNS header, PTR/SRV/TXT/A records, and TTL=0 
 }
 
 test "auto-ota: semver comparison, ESP header parser, and /proc/net/tcp peer extraction" {
-    assert semver_is_newer("0.37.0", "0.35.0")
+    assert semver_is_newer("0.38.0", "0.36.0")
+    assert semver_is_newer("v0.38.0", "0.38.0-rc.1")
+    assert semver_is_newer("0.38.0-rc.2", "0.38.0-rc.1")
     assert semver_is_newer("1.0.0", "0.99.9")
+    assert !semver_is_newer("0.38.0+sha1", "0.38.0+sha2")
     assert !semver_is_newer("0.37.0", "0.37.0")
     assert !semver_is_newer("0.35.0", "0.37.0")
     assert !semver_is_newer("bad", "0.35.0")

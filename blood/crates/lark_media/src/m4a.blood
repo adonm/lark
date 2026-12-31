@@ -56,22 +56,11 @@ priv fn m4a_boxes(d: [u8], start: u64, end: u64) -> Vec<M4aBox> {
     let out: Vec<M4aBox> = []
     let p = start
     while p + 8u64 <= end && p + 8u64 <= d.len() {
-        let size32 = m4a_u32(d, p).to_u64()
+        let .Some(h) = m4a_parse_box_header(d, p, end) else { break }
         let typ = m4a_type(d, p + 4u64)
-        let hdr: u64 = if size32 == 1u64 { 16u64 } else { 8u64 }
-        let size: u64 = if size32 == 1u64 {
-            if p + 16u64 > end { break }
-            m4a_u64(d, p + 8u64)
-        } else if size32 == 0u64 {
-            end - p
-        } else {
-            size32
-        }
-        if size < hdr || p + size > end + 1u64 { break }
-        let box_end = if p + size > end { end } else { p + size }
-        out.push(M4aBox { payload_start: p + hdr, end: box_end, typ })
-        if size == 0u64 { break }
-        p += size
+        out.push(M4aBox { payload_start: h.payload_start, end: h.end, typ })
+        if h.end <= p { break }
+        p = h.end
     }
     out
 }

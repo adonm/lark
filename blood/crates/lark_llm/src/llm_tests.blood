@@ -1854,7 +1854,10 @@ test "llm: trim_session_messages leading-assistant fix, old ToolResult compactio
     })
     main_brain.merge_turn_state(fork_a)
     main_brain.merge_turn_state(fork_b)
-    let merged = brain_session_messages(main_brain, "sid-hh")
+    let merged: Vec<ChatMessage> = match main_brain.sessions.get_view("sid-hh") {
+        .Some(st) => st.messages.clone(),
+        .None => [],
+    }
     assert merged.len() == 6u64
     assert merged[2u64] == ChatMessage.User { text: "kitchen" }
     assert merged[4u64] == ChatMessage.User { text: "office" }

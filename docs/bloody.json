@@ -12,6 +12,13 @@
   "baseUrl": "",
   "publicDir": "public",
   "out": "out",
+  "openapi": {
+    "file": "public/openapi.json",
+    "folder": "reference/api",
+    "title": "HTTP API",
+    "per": "tag",
+    "tags": ["reference"]
+  },
   "links": [
     { "text": "Architecture", "url": "/architecture" },
     { "text": "Roadmap", "url": "/roadmap" },

@@ -17,6 +17,7 @@ boundary-violation = "error"
 duplicate-function = "error"
 stale-suppression = "error"
 missing-suppression-reason = "error"
+test-only-definition = "error"
 new-access = "warn"
 untested-change = "warn"
 

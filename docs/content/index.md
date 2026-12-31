@@ -12,7 +12,7 @@ One native **Blood** daemon (`larkd`, managed by `lark.service`) owns every room
 ::card[Architecture](./architecture.md)
 15 capability-fenced Blood crates, shared `lark_ui` rendering across host, WASM, and Xtensa LX7, 12-table SQLite WAL v2 store, `pkg/otel` tracing, and 11 LLM tools.
 ::card[Roadmap](./roadmap.md)
-Phased Blood-alignment plan: decomposing `lark_server`, zero-advice `blood lint`, pure-Blood `/remote` & runtime, `pkg/abi`, `pkg/otel`, and KALLSUP Rev K hardware.
+Completed 4-phase Blood-alignment milestones: 15-crate workspace, zero-advice `blood lint`, pure-Blood `/remote` & runtime, `pkg/abi`, `pkg/otel`, and KALLSUP Rev K hardware.
 ::card[Blood Alignment](./blood-alignment.md)
 How Lark leverages Blood `0.0.28` capabilities, `bandage` boundaries, first-party packages, `@budget` guards, and `pkg/verify` proofs.
 ::card[Media & Listening](./media-and-listening.md)
@@ -27,7 +27,7 @@ Day-to-day onboarding, push OTA, `pkg/metrics`, debug audio ring, and the `./blo
 
 ### 1. Build and install the host (`larkd`)
 
-Requires **Blood** (`~/.blood/bin/blood`, pinned to `0.0.28`), Clang 16+, `ffmpeg`, `curl`, and a systemd user session.
+Requires **Blood** (`~/.blood/bin/blood`, pinned to `0.0.28`), Clang 16+, and a systemd user session.
 
 ```sh
 (cd blood && unset CC && blood build lark_cli.main -o bin/lark)

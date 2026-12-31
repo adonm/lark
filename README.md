@@ -44,7 +44,7 @@ auto-register as `station-<4hex>`, and can be renamed anytime by voice,
 
 ### 1. Install the host (`larkd`)
 
-Requires **Blood** (`~/.blood/bin/blood`), Clang 16+, `ffmpeg`, `curl`, and a
+Requires **Blood** (`~/.blood/bin/blood`), Clang 16+, and a
 systemd user session. Podman/Docker and `uvx` are only needed for building and
 USB-flashing firmware.
 
@@ -151,9 +151,9 @@ in-repo Bloody docs validation (`bloody check --strict` when installed), and
 
 ### From Delta Chat & `/remote`
 
-All off-device traffic stays text-only: incoming voice notes are decoded with
-`ffmpeg`, transcribed locally with **Parakeet**, and discarded. Lark never sends
-audio attachments.
+All off-device traffic stays text-only: incoming voice notes are decoded
+100% locally in pure Blood (`lark_dsp` + `lark_media`/`korotkoff`), transcribed
+locally with **Parakeet**, and discarded. Lark never sends audio attachments.
 
 | Command | Effect |
 | --- | --- |
@@ -195,7 +195,7 @@ Use `~/.local/share/lark/lark` (or `./blood/bin/lark` from the checkout).
 | Command | Purpose |
 | --- | --- |
 | `lark status` | Health, household voice/weather/DC bot, auth, models, stations, and terminals. |
-| `lark auth [status\|login [provider]]` | Inspect LLM provider auth health or run `opencode auth login` (auto hot-reloaded). |
+| `lark auth [status\|login [provider]]` | Inspect LLM provider auth health or sign in natively via `pkg/http` OAuth / `--key` (auto hot-reloaded). |
 | `lark stations` | List registered room stations. |
 | `lark rename <station> <name...>` | Rename a station (e.g. `lark rename station-33d8 Kitchen`). |
 | `lark weather [location...]` | Show live weather or geocode and update the household weather location. |
@@ -229,7 +229,7 @@ bloody check --strict # validate links, images, components, and config
 bloody build          # write static site + search + llms.txt to docs/out/
 ```
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — 10-crate workspace, capability fences, voice pipeline, media/listening, wire v2, data model, and invariants.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — 15-crate workspace, capability fences, voice pipeline, media/listening, wire v2, data model, and invariants.
 - [ROADMAP.md](ROADMAP.md) — prioritized Blood-alignment roadmap (Phases 1–4).
 - [docs/content/blood-alignment.md](docs/content/blood-alignment.md) — Blood `0.0.28` package map, FFI fences, lint discipline, and verification patterns.
 - [docs/content/media-and-listening.md](docs/content/media-and-listening.md) — `bloodstream` casting, HLS remuxing, pure-Blood listening, and history retention.

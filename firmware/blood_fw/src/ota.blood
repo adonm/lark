@@ -62,7 +62,10 @@ pub fn ota_check_magic_and_project(app_desc: [u8], expected_project: [u8]) -> u8
 
 /// Validates an OTA HTTP upload `Content-Length` against `[min_image, partition_size]`.
 /// Returns `OTA_ERR_NONE` (0), `OTA_ERR_RANGE_SMALL` (1), or `OTA_ERR_RANGE_LARGE` (2).
-pub fn ota_check_range_impl(content_len: u64, min_image: u64, partition_size: u64) -> u8 {
+@budget(max_heap_allocs: 0)
+pub fn ota_check_range_impl(content_len: u64, min_image: u64, partition_size: u64) -> u8
+    ensures { code => code == OTA_ERR_NONE || code == OTA_ERR_RANGE_SMALL || code == OTA_ERR_RANGE_LARGE }
+{
     if min_image == 0u64 || content_len < min_image {
         OTA_ERR_RANGE_SMALL
     } else if content_len > partition_size {
@@ -298,7 +301,10 @@ pub fn lark_fw_ota_body_len_valid(content_len: u64, max_cap: u64) -> bool {
 }
 
 /// Returns the bounded read length for the next streaming OTA/HTTP chunk.
+@budget(max_heap_allocs: 0)
 @export("lark_fw_ota_next_chunk_len")
-pub fn lark_fw_ota_next_chunk_len(remaining: u64, buf_cap: u64) -> u64 {
+pub fn lark_fw_ota_next_chunk_len(remaining: u64, buf_cap: u64) -> u64
+    ensures { n => n <= remaining && n <= buf_cap }
+{
     if remaining < buf_cap { remaining } else { buf_cap }
 }

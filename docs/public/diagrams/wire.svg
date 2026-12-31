@@ -144,6 +144,6 @@
   <text x="632" y="455" class="small">5 s handshake · 75 s read timeout.</text>
   <text x="632" y="473" class="small">Host PING every 12 s awake, 30 s asleep.</text>
   <text x="632" y="497" class="small">Firmware reconnects 1 s → 30 s backoff.</text>
-  <text x="632" y="521" class="small">Byte-verified in C and Blood against</text>
-  <text x="632" y="539" class="small mono">proto_fixtures.h</text>
+  <text x="632" y="521" class="small">C11 layout &amp; round-trip verified via</text>
+  <text x="632" y="539" class="small mono">lark abi-gen (pkg/abi)</text>
 </svg>

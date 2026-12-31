@@ -146,13 +146,6 @@ pub fn Router.clear_preemptive(r: Router, terminal_id: str) {
     }
 }
 
-/// Stores a completed preemptive reply for `terminal_id`.
-priv fn store_preemptive_entry(r: Router, terminal_id: str, entry: PreemptiveResult) {
-    Shared.with_mutex(r.state) { mut st =>
-        st.preemptive.insert(terminal_id.clone(), entry.clone())
-    }
-}
-
 /// Pops a valid, matching preemptive reply for `(terminal_id, transcript)` if within TTL.
 pub fn take_preemptive_hit(
     r: Router,
