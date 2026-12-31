@@ -78,7 +78,7 @@ test "lark_ui: renders all 8 Braun/TE screens, 60 FPS partial ticker/VU, and exa
         ],
     }
     let _ = render_ui(menu.clone(), RenderOptions { pressed_idx: 2i32 }, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
-    assert hit_test_ui(menu, 0u64, true, 180u16, 180u16) is .Some((2u32, hm)) && hm.arg == "volume"
+    assert hit_test_ui(menu, 0u64, true, 180u16, 180u16) is .Some((hid, hm)) && hid == HitId { raw: 2u32 } && hm.arg == "volume"
 
     let vol = UiState { screen: "volume", volume: 70u8 }
     let _ = render_ui(vol.clone(), RenderOptions {}, vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
@@ -302,4 +302,28 @@ test "lark_ui: listening Now Playing screen renders progress and exposes all 4 t
     assert h_tog is .Some((_, t)) && t.action == "listen-toggle"
     assert h_fwd is .Some((_, f)) && f.action == "listen-fwd"
     assert h_stop is .Some((_, s)) && s.action == "listen-stop"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_all_zero_alloc_anim_modes(caption: [u8], vu: [u8], mut fb: [u16]) -> (DirtyRect, DirtyRect, DirtyRect, DirtyRect) {
+    let d_spk = render_ui_anim_zero_alloc(ANIM_KIND_SPEAKING, caption, 0u64, 175u16, 200u16, 650u64, vu, mut fb)
+    let d_rec = render_ui_anim_zero_alloc(ANIM_KIND_RECORDING, caption, 0u64, 175u16, 200u16, 650u64, vu, mut fb)
+    let d_sub = render_ui_anim_zero_alloc(ANIM_KIND_SUBTLE, caption, 0u64, 175u16, 200u16, 650u64, vu, mut fb)
+    let d_thk = render_ui_anim_zero_alloc(ANIM_KIND_THINKING, caption, 0u64, 175u16, 200u16, 650u64, vu, mut fb)
+    (d_spk, d_rec, d_sub, d_thk)
+}
+
+test "lark_ui: all 60 FPS anim modes allocate 0 heap bytes and clip_dirty_rect enforces screen bounds" {
+    let fb: Vec<u16> = Vec.filled(SCREEN_PIXELS, 0u16)
+    let vu: Vec<u8> = [10u8, 25u8, 40u8, 55u8, 70u8, 85u8, 60u8, 45u8, 30u8, 20u8, 15u8, 50u8]
+    let cap = std.bytes.of_str("Checking the oven timer")
+    let (d1, d2, d3, d4) = run_all_zero_alloc_anim_modes(cap.view_of(), vu.view_of(), mut fb.items.slice_mut(0u64, SCREEN_PIXELS))
+    assert d1.x1 <= SCREEN_W.to_u16() && d1.y1 <= SCREEN_H.to_u16()
+    assert d2.x1 <= SCREEN_W.to_u16() && d2.y1 <= SCREEN_H.to_u16()
+    assert d3.x1 <= SCREEN_W.to_u16() && d3.y1 <= SCREEN_H.to_u16()
+    assert d4.x1 <= SCREEN_W.to_u16() && d4.y1 <= SCREEN_H.to_u16()
+    let clipped = clip_dirty_rect(10u16, 20u16, 999u16, 888u16)
+    assert clipped.x0 == 10u16 && clipped.y0 == 20u16 && clipped.x1 == SCREEN_W.to_u16() && clipped.y1 == SCREEN_H.to_u16()
+    let empty = clip_dirty_rect(200u16, 200u16, 100u16, 100u16)
+    assert empty == DirtyRect {}
 }

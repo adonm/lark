@@ -2,6 +2,12 @@
 /// Single source of truth used identically by `lark_server` (host) and `lark_fw` (ESP32-S3 VoCat).
 namespace lark_ui
 
+/// Typed dense ordinal identifying one touch target inside a frame's `std.arena.Arena<HitId, HitBox>`.
+@derive(Copy, Eq, Hash, Ord, Show, std.arena.Ordinal)
+pub struct HitId {
+    pub raw: u32
+}
+
 /// Interactive touch target produced directly by the layout engine.
 @derive(Eq, Show)
 pub struct HitBox {
@@ -23,6 +29,21 @@ pub struct DirtyRect {
     pub y1: u16 = 0u16
 }
 
+/// Clips a raw dirty rectangle into the `360x360` framebuffer bounds.
+pub fn clip_dirty_rect(x0: u16, y0: u16, x1: u16, y1: u16) -> DirtyRect
+    ensures { r => r.x0 <= r.x1 && r.x1 <= SCREEN_W.to_u16() && r.y0 <= r.y1 && r.y1 <= SCREEN_H.to_u16() } {
+    let max_w = SCREEN_W.to_u16()
+    let max_h = SCREEN_H.to_u16()
+    let cx0 = if x0 > max_w { max_w } else { x0 }
+    let cy0 = if y0 > max_h { max_h } else { y0 }
+    let cx1 = if x1 > max_w { max_w } else { x1 }
+    let cy1 = if y1 > max_h { max_h } else { y1 }
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return DirtyRect {}
+    }
+    DirtyRect { x0: cx0, y0: cy0, x1: cx1, y1: cy1 }
+}
+
 /// Options governing one `render_ui` frame pass.
 @derive(Copy, Eq, Show)
 pub struct RenderOptions {
@@ -35,7 +56,7 @@ pub struct RenderOptions {
 /// Output of one render pass (dirty bounds, hit targets, animation flag, active VU mode).
 pub struct RenderResult {
     pub dirty: DirtyRect
-    pub hits: Vec<HitBox>
+    pub hits: std.arena.Arena<HitId, HitBox>
     pub needs_anim: bool = false
     pub vu_mode: u8 = 0u8
 }
@@ -56,14 +77,13 @@ pub const HOME_REC_VU_Y: i32 = 178i32
 pub const HOME_REC_VU_W: i32 = 184i32
 pub const HOME_REC_VU_H: i32 = 44i32
 
-priv fn add_hit(mut hits: Vec<HitBox>, id: str, action: str, arg: str, x: i32, y: i32, w: i32, h: i32) -> i32 {
-    let idx = hits.len().to_i32()
+priv fn add_hit(mut hits: std.arena.Arena<HitId, HitBox>, id: str, action: str, arg: str, x: i32, y: i32, w: i32, h: i32) -> i32 {
     let cx = if x < 0i32 { 0u16 } else { x.to_u16() }
     let cy = if y < 0i32 { 0u16 } else { y.to_u16() }
     let cw = if w < 0i32 { 0u16 } else { w.to_u16() }
     let ch = if h < 0i32 { 0u16 } else { h.to_u16() }
-    hits.push(HitBox { id: id.clone(), action: action.clone(), arg: arg.clone(), x: cx, y: cy, w: cw, h: ch })
-    idx
+    let hid = hits.alloc(HitBox { id: id.clone(), action: action.clone(), arg: arg.clone(), x: cx, y: cy, w: cw, h: ch })
+    hid.raw.to_i32()
 }
 
 priv fn draw_thinking_dots(mut fb: [u16], elapsed_ms: u64) {
@@ -110,15 +130,21 @@ priv fn render_thinking_anim(mut fb: [u16], elapsed_ms: u64) -> DirtyRect {
     DirtyRect { x0: 150u16, y0: 206u16, x1: 210u16, y1: 222u16 }
 }
 
-priv fn union_dirty(a: DirtyRect, x0: u16, y0: u16, x1: u16, y1: u16) -> DirtyRect {
-    if a.x0 >= a.x1 || a.y0 >= a.y1 {
-        return DirtyRect { x0, y0, x1, y1 }
+priv fn union_dirty(a: DirtyRect, x0: u16, y0: u16, x1: u16, y1: u16) -> DirtyRect
+    ensures { r => r.x0 <= r.x1 && r.x1 <= SCREEN_W.to_u16() && r.y0 <= r.y1 && r.y1 <= SCREEN_H.to_u16() } {
+    let b = clip_dirty_rect(x0, y0, x1, y1)
+    let ac = clip_dirty_rect(a.x0, a.y0, a.x1, a.y1)
+    if ac.x0 >= ac.x1 || ac.y0 >= ac.y1 {
+        return b
+    }
+    if b.x0 >= b.x1 || b.y0 >= b.y1 {
+        return ac
     }
     DirtyRect {
-        x0: if x0 < a.x0 { x0 } else { a.x0 },
-        y0: if y0 < a.y0 { y0 } else { a.y0 },
-        x1: if x1 > a.x1 { x1 } else { a.x1 },
-        y1: if y1 > a.y1 { y1 } else { a.y1 },
+        x0: if b.x0 < ac.x0 { b.x0 } else { ac.x0 },
+        y0: if b.y0 < ac.y0 { b.y0 } else { ac.y0 },
+        x1: if b.x1 > ac.x1 { b.x1 } else { ac.x1 },
+        y1: if b.y1 > ac.y1 { b.y1 } else { ac.y1 },
     }
 }
 
@@ -145,7 +171,7 @@ priv fn draw_button(
 
 priv fn draw_nav_row(
     mut fb: [u16],
-    mut hits: Vec<HitBox>,
+    mut hits: std.arena.Arena<HitId, HitBox>,
     pressed_idx: i32,
     paint: bool,
     page: u32,
@@ -263,7 +289,7 @@ priv fn render_home_screen(
     pressed_idx: i32,
     paint: bool,
     mut fb: [u16],
-    mut hits: Vec<HitBox>,
+    mut hits: std.arena.Arena<HitId, HitBox>,
 ) -> (bool, u8) {
     let now_ms = if state.unix_ms > 0i64 { state.unix_ms + elapsed_ms.to_i64() } else { 0i64 }
     let clock = format_clock_hhmm(now_ms, state.tz_offset_secs)
@@ -459,7 +485,7 @@ priv fn render_timer_alert_screen(
     pressed_idx: i32,
     paint: bool,
     mut fb: [u16],
-    mut hits: Vec<HitBox>,
+    mut hits: std.arena.Arena<HitId, HitBox>,
 ) {
     let idx = add_hit(mut hits, "timer-dismiss", "stop", "", 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32())
     if !paint { return }
@@ -478,7 +504,7 @@ priv fn render_menu_screen(
     pressed_idx: i32,
     paint: bool,
     mut fb: [u16],
-    mut hits: Vec<HitBox>,
+    mut hits: std.arena.Arena<HitId, HitBox>,
 ) {
     if paint {
         fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), col_bg())
@@ -513,7 +539,7 @@ priv fn render_list_screen(
     pressed_idx: i32,
     paint: bool,
     mut fb: [u16],
-    mut hits: Vec<HitBox>,
+    mut hits: std.arena.Arena<HitId, HitBox>,
 ) {
     let per_page: u32 = 3u32
     let count = state.items.len().to_u32()
@@ -564,7 +590,7 @@ priv fn render_volume_screen(
     pressed_idx: i32,
     paint: bool,
     mut fb: [u16],
-    mut hits: Vec<HitBox>,
+    mut hits: std.arena.Arena<HitId, HitBox>,
 ) {
     let vol = if state.volume > 100u8 { 100i32 } else { state.volume.to_i32() }
     let down_idx = add_hit(mut hits, "vol-down", "volume-step", "-10", 68i32, 188i32, 98i32, 54i32)
@@ -590,7 +616,7 @@ priv fn render_stats_screen(
     pressed_idx: i32,
     paint: bool,
     mut fb: [u16],
-    mut hits: Vec<HitBox>,
+    mut hits: std.arena.Arena<HitId, HitBox>,
 ) {
     let per_page: u32 = 6u32
     let count = state.stats.len().to_u32()
@@ -619,7 +645,7 @@ priv fn render_listening_screen(
     pressed_idx: i32,
     paint: bool,
     mut fb: [u16],
-    mut hits: Vec<HitBox>,
+    mut hits: std.arena.Arena<HitId, HitBox>,
 ) {
     let is_playing = state.status != "paused"
     let acc = if is_playing { col_mint() } else { col_warn() }
@@ -683,7 +709,7 @@ priv fn render_card_screen(
     pressed_idx: i32,
     paint: bool,
     mut fb: [u16],
-    mut hits: Vec<HitBox>,
+    mut hits: std.arena.Arena<HitId, HitBox>,
 ) {
     if paint {
         fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), col_bg())
@@ -718,7 +744,7 @@ priv fn render_choice_screen(
     pressed_idx: i32,
     paint: bool,
     mut fb: [u16],
-    mut hits: Vec<HitBox>,
+    mut hits: std.arena.Arena<HitId, HitBox>,
 ) {
     if paint {
         fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), col_bg())
@@ -759,7 +785,7 @@ priv fn render_checklist_screen(
     pressed_idx: i32,
     paint: bool,
     mut fb: [u16],
-    mut hits: Vec<HitBox>,
+    mut hits: std.arena.Arena<HitId, HitBox>,
 ) {
     let per_page: u32 = 4u32
     let count = state.items.len().to_u32()
@@ -817,7 +843,7 @@ priv fn render_canvas_screen(
     pressed_idx: i32,
     paint: bool,
     mut fb: [u16],
-    mut hits: Vec<HitBox>,
+    mut hits: std.arena.Arena<HitId, HitBox>,
 ) {
     if paint {
         fill_rect(mut fb, 0i32, 0i32, SCREEN_W.to_i32(), SCREEN_H.to_i32(), col_bg())
@@ -834,7 +860,7 @@ priv fn render_pair_screen(
     pressed_idx: i32,
     paint: bool,
     mut fb: [u16],
-    mut hits: Vec<HitBox>,
+    mut hits: std.arena.Arena<HitId, HitBox>,
 ) {
     let close_idx = add_hit(mut hits, "pair-close", "menu-back", "", 112i32, 272i32, 136i32, 38i32)
     if paint {
@@ -857,7 +883,7 @@ pub fn render_ui(
     let linked = options.linked
     let pressed_idx = options.pressed_idx
     let full_redraw = options.full_redraw
-    let hits: Vec<HitBox> = []
+    let hits: std.arena.Arena<HitId, HitBox> = std.arena.Arena.new()
 
     // Fast 60 FPS animation-only redraw path for Home (ticker / VU / thinking dots / subtle pulse).
     if !full_redraw && state.screen == "home" && linked {
@@ -978,11 +1004,11 @@ pub fn render_ui_anim_zero_alloc(
     DirtyRect {}
 }
 
-/// Pure layout-only hit-test (zero framebuffer needed): returns `(index, HitBox)` for topmost target at `(x, y)`.
-pub fn hit_test_ui(state: UiState, elapsed_ms: u64, linked: bool, x: u16, y: u16) -> Option<(u32, HitBox)> {
+/// Pure layout-only hit-test (zero framebuffer needed): returns `(HitId, HitBox)` for topmost target at `(x, y)`.
+pub fn hit_test_ui(state: UiState, elapsed_ms: u64, linked: bool, x: u16, y: u16) -> Option<(HitId, HitBox)> {
     let empty_fb: Vec<u16> = []
     let empty_vu: Vec<u8> = []
-    let hits: Vec<HitBox> = []
+    let hits: std.arena.Arena<HitId, HitBox> = std.arena.Arena.new()
     if state.screen == "timer_alert" && linked {
         render_timer_alert_screen(state, -1i32, false, mut empty_fb.items.slice_mut(0u64, 0u64), mut hits)
     } else if state.screen == "menu" && linked {
@@ -1012,9 +1038,19 @@ pub fn hit_test_ui(state: UiState, elapsed_ms: u64, linked: bool, x: u16, y: u16
     let i = hits.len()
     while i > 0u64 {
         i -= 1u64
-        let h = hits[i]
+        let hid = HitId { raw: i.to_u32() }
+        let h = hits.at_view(hid)
         if x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h {
-            return .Some((i.to_u32(), h.clone()))
+            let owned = HitBox {
+                id: h.id.clone(),
+                action: h.action.clone(),
+                arg: h.arg.clone(),
+                x: h.x,
+                y: h.y,
+                w: h.w,
+                h: h.h,
+            }
+            return .Some((hid, owned))
         }
     }
     .None

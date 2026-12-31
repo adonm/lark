@@ -61,6 +61,7 @@ test "lark_vk INT8 packed and F32 GEMM match CPU reference (with automatic CPU f
         match VulkanAccel.try_open() {
             .Some(vk) => {
                 defer VulkanAccel.close(move vk)
+                assert vk.self_probe()
                 provide { VkGpuAccel(vk.share()) } {
                     g_i8.prewarm_gpu()
                     g_f32.prewarm_gpu()

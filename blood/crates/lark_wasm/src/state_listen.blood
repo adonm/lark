@@ -371,9 +371,8 @@ priv fn on_listen(
         }
         .PlaybackQueueRemove(idx) => {
             cmds.prevent_default()
-            let i = idx.to_u64()
-            if i >= s.playback_queue.len() { return false }
-            let id = s.playback_queue[i].id.clone()
+            let .Some(item) = s.playback_queue.get_view(idx) else { return false }
+            let id = item.id.clone()
             s.pb_queue_busy = true
             let payload = std.json.encode(PlaybackQueueIdPayload { id })
             let _ = start_fetch(mut s, mut cmds, .PlaybackQueue, "POST", "/remote/api/playback/queue/remove", payload)
@@ -381,9 +380,8 @@ priv fn on_listen(
         }
         .PlaybackQueueMove(idx, delta) => {
             cmds.prevent_default()
-            let i = idx.to_u64()
-            if i >= s.playback_queue.len() { return false }
-            let id = s.playback_queue[i].id.clone()
+            let .Some(item) = s.playback_queue.get_view(idx) else { return false }
+            let id = item.id.clone()
             s.pb_queue_busy = true
             let payload = std.json.encode(PlaybackQueueMovePayload { id, delta: delta.to_i64() })
             let _ = start_fetch(mut s, mut cmds, .PlaybackQueue, "POST", "/remote/api/playback/queue/move", payload)

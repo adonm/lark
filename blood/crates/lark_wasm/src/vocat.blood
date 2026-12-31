@@ -24,7 +24,7 @@ pub struct VocatState {
     pub ui: lark_ui.UiState = lark_ui.UiState {}
     pub fb: Vec<u16> = []
     pub rgba_scratch: Vec<u8> = []
-    pub hits: Vec<lark_ui.HitBox> = []
+    pub hits: std.arena.Arena<lark_ui.HitId, lark_ui.HitBox> = std.arena.Arena.new()
     pub vu_bars: [u8; 12] = [0u8; 12]
     pub elapsed_ms: u64 = 0u64
     pub last_pressed: i32 = -1i32
@@ -194,30 +194,35 @@ pub fn vocat_set_vu_text(mut v: VocatState, raw: str) {
     }
 }
 
-pub fn vocat_hit_index(v: VocatState, x: i32, y: i32) -> i32 {
-    if x < 0i32 || y < 0i32 { return -1i32 }
+pub fn vocat_hit_id(v: VocatState, x: i32, y: i32) -> Option<lark_ui.HitId> {
+    if x < 0i32 || y < 0i32 { return .None }
     let xu = x.to_u32()
     let yu = y.to_u32()
     let idx = v.hits.len()
     while idx > 0u64 {
         let k = idx - 1u64
-        let h = v.hits[k]
+        let hid = lark_ui.HitId { raw: k.to_u32() }
+        let h = v.hits.at_view(hid)
         let hx = h.x.to_u32()
         let hy = h.y.to_u32()
         if xu >= hx && xu < hx + h.w.to_u32() && yu >= hy && yu < hy + h.h.to_u32() {
-            return k.to_i32()
+            return .Some(hid)
         }
         idx -= 1u64
     }
-    -1i32
+    .None
+}
+
+pub fn vocat_hit_index(v: VocatState, x: i32, y: i32) -> i32 {
+    match vocat_hit_id(v, x, y) {
+        .Some(hid) => hid.raw.to_i32(),
+        .None => -1i32,
+    }
 }
 
 pub fn vocat_hit_at(v: VocatState, x: i32, y: i32) -> Option<(str, str)> {
-    let idx = vocat_hit_index(v, x, y)
-    if idx < 0i32 { return .None }
-    let k = idx.to_u64()
-    if k >= v.hits.len() { return .None }
-    let h = v.hits[k]
+    let .Some(hid) = vocat_hit_id(v, x, y) else { return .None }
+    let .Some(h) = v.hits.get_view(hid) else { return .None }
     .Some((h.action.clone(), h.arg.clone()))
 }
 

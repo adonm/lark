@@ -38,6 +38,20 @@ priv fn parse_u64_digits(s: str) -> u64 {
     acc
 }
 
+/// Clamps an inclusive byte range `[start, end]` against `total` bytes and `max_len`,
+/// returning `(clamped_start, clamped_len)` guaranteed not to overrun `total` or `max_len`.
+pub fn clamp_byte_range(start: u64, end: u64, total: u64, max_len: u64) -> (u64, u64)
+    requires start <= end && max_len > 0u64
+    ensures { r => r.1 <= max_len && r.0 + r.1 <= total } {
+    if start >= total || total == 0u64 {
+        return (if start > total { total } else { start }, 0u64)
+    }
+    let want_end = if end >= total { total - 1u64 } else { end }
+    let want_len = (want_end - start) + 1u64
+    let capped_len = if want_len > max_len { max_len } else { want_len }
+    (start, capped_len)
+}
+
 priv fn parse_content_range_total(raw: str) -> u64 {
     let t = raw.trim()
     let slash = match (try t.find("/")) {
@@ -140,12 +154,10 @@ pub fn media_file_range(
         e => return .Err(.BadRequest { msg: "cannot stat '${path}': ${std.text.show(e)}" }),
     }
     let total = st.len
-    if start >= total || total == 0u64 {
+    let (_, capped_len) = clamp_byte_range(start, end, total, 33_554_432u64)
+    if capped_len == 0u64 {
         return .Ok(MediaHttpRange { body: [], total })
     }
-    let want_end = if end >= total { total - 1u64 } else { end }
-    let want_len = (want_end - start) + 1u64
-    let capped_len = if want_len > 33_554_432u64 { 33_554_432u64 } else { want_len }
     let fd = std.sys.Fs.open(path, .Read) catch {
         e => return .Err(.BadRequest { msg: "cannot open '${path}': ${std.text.show(e)}" }),
     }

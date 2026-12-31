@@ -277,6 +277,24 @@ pub fn WhisperMelExtractor.extract_pcm16(
     out
 }
 
+/// Extracts an 80x800 Whisper log-mel spectrogram into a reusable buffer checked out from
+/// [[TensorScratchPool]], returning the linear [[ScratchLease]] for zero-churn reuse across turns.
+pub fn WhisperMelExtractor.extract_pcm16_pooled(
+    mut ext: WhisperMelExtractor,
+    mut scratch: TensorScratchPool,
+    pcm16: [u8],
+    now_ns: u64 = 0u64,
+) -> ScratchLease fails { pool.Error } {
+    let lease = scratch.acquire(SMART_TURN_MEL_LEN, now_ns)?
+    match (try ext.extract_pcm16_into(pcm16, mut lease.buf.slice_mut(0, SMART_TURN_MEL_LEN))) {
+        .Ok(()) => lease,
+        .Err(_) => {
+            scratch.discard(move lease)
+            fail pool.Error.InvalidConfig
+        }
+    }
+}
+
 /// Normalizes `wave` in-place to zero-mean, unit-variance and returns whether any sample is non-zero.
 priv fn normalize_and_reflect_pad(mut wave: [f64], mut padded: [f64]) -> bool {
     let n_f: f64 = SMART_TURN_SAMPLES.to_f64()

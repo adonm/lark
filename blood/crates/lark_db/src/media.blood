@@ -414,7 +414,8 @@ pub fn LarkDb.get_playback_checkpoint(
 priv fn prune_playback_checkpoints(
     mut ldb: LarkDb,
     max_rows: u64,
-) needs { std.sys.Fs } fails { DbError } {
+) needs { std.sys.Fs } fails { DbError }
+    requires max_rows > 0u64 {
     prune_keyed_table(
         mut ldb,
         "SELECT COUNT(*) FROM playback_checkpoints",
@@ -457,7 +458,8 @@ pub fn LarkDb.save_playback_checkpoint(
 pub fn LarkDb.list_playback_checkpoints(
     mut ldb: LarkDb,
     limit: u64 = MAX_PLAYBACK_CHECKPOINTS,
-) -> Vec<PlaybackCheckpoint> needs { std.sys.Fs } fails { DbError } {
+) -> Vec<PlaybackCheckpoint> needs { std.sys.Fs } fails { DbError }
+    ensures { rows => rows.len() <= MAX_PLAYBACK_CHECKPOINTS && (limit == 0u64 || rows.len() <= limit) } {
     let cap = if limit == 0u64 || limit > MAX_PLAYBACK_CHECKPOINTS { MAX_PLAYBACK_CHECKPOINTS } else { limit }
     let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(cap.to_i64())]
     let rows = db_query_params(

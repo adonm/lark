@@ -374,13 +374,7 @@ priv fn active_stream_info(
         if r.closed {
             return .Err(.Closed)
         }
-        let .Some(st) = r.terminals.get_view(terminal_id) else {
-            return .Err(.NotFound { id: terminal_id.clone() })
-        }
-        if stream_id != 0 && st.active_stream_id != stream_id {
-            return .Err(.Cancelled)
-        }
-        .Ok((st.active_voice.clone(), st.info.capabilities.local_anim))
+        r.terminals.stream_info(terminal_id, stream_id)
     }
     unwrap_edge(move info_res)?
 }

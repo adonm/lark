@@ -377,9 +377,9 @@ priv fn handle_device_envelope(
         lark_proto.MSG_REC_PCM => {
             if (try lark_proto.decode_rec_pcm(env.payload.view_of())) is .Ok(m) {
                 let now_wall_ms = std.time.wall_ns() / 1_000_000i64
-                // Phase 1: briefly lock `reg` to check out `active_capture` so Silero VAD
-                // ONNX inference never holds the global `ServerRegistry` mutex across all rooms.
-                let checked_out: Option<CaptureSession> = Shared.with_mutex(reg) { mut r =>
+                // Phase 1: briefly lock `reg` to check out `active_capture` and a pooled PCM
+                // frame buffer so Silero VAD runs with ZERO global `ServerRegistry` lock held.
+                let checked_out: Option<(CaptureSession, Option<PcmFrameLease>)> = Shared.with_mutex(reg) { mut r =>
                     let .Some(st) = r.terminals.remove(terminal_id) else {
                         return .None
                     }
@@ -397,13 +397,27 @@ priv fn handle_device_envelope(
                         r.terminals.insert(terminal_id.clone(), move st)
                         return .None
                     }
+                    let lease_opt: Option<PcmFrameLease> = (try r.pcm_pool.acquire_copy(m.pcm.view_of(), now_ms)).ok()
                     r.terminals.insert(terminal_id.clone(), move st)
-                    .Some(move cap)
+                    .Some((move cap, move lease_opt))
                 }
-                let .Some(cap) = move checked_out else { return }
+                let .Some((cap, lease_opt)) = move checked_out else { return }
 
                 // Phase 2: run Silero VAD + energy gate with ZERO global `reg` lock held!
-                let step = step_capture_with_silero(silero, mut cap, m.pcm.view_of(), now_ms)
+                let step = match lease_opt {
+                    .Some(lease) => {
+                        let s = step_capture_with_silero(silero, mut cap, lease.data.view_of(), now_ms)
+                        Shared.with_mutex(reg) { mut r =>
+                            if lease.data.len() <= r.pcm_pool.frame_bytes * 4u64 {
+                                r.pcm_pool.release(move lease, now_ms)
+                            } else {
+                                r.pcm_pool.discard(move lease)
+                            }
+                        }
+                        s
+                    }
+                    .None => step_capture_with_silero(silero, mut cap, m.pcm.view_of(), now_ms),
+                }
                 let sp_at = cap.speech_at_ms()
                 let aud_ms = step.audio_ms
                 let is_follow_up = cap.follow_up()

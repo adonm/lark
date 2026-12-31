@@ -780,3 +780,35 @@ test "hot-path rms_pcm16 performs zero heap allocations" {
     let r = hot_path_rms_pcm16(pcm.view_of())
     assert r > 8223.0 && r < 8225.0
 }
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_resampler_push_into(mut r: Resampler, pcm16: [u8], mut out: std.bytes.Bytes) -> u64 {
+    r.push_into(pcm16, mut out)
+    out.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_quietest_cut(pcm16: [u8], target: u32, radius: u32) -> u32 {
+    find_quietest_cut_frame(pcm16, target, radius)
+}
+
+test "hot-path Resampler.push_into and silence-aware find_quietest_cut_frame allocate 0 heap bytes" {
+    let r = Resampler.new(24000u32, 16000u32)
+    let in_chunk = Vec.filled(960u64, 0x10u8)
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    // Prime internal buffer capacity once, then verify steady-state loop does 0 allocations.
+    r.push_into(in_chunk.view_of(), mut out)
+    let n = hot_path_resampler_push_into(mut r, in_chunk.view_of(), mut out)
+    assert n > 0u64
+
+    // Build 100 frames (1 second) of loud PCM with a 20-frame silence gap centered at frame 60.
+    let pcm = std.bytes.Bytes.with_capacity(100u64 * FRAME_10MS_BYTES)
+    for f in 0u64..100u64 {
+        let amp: i16 = if f >= 50u64 && f < 70u64 { 0i16 } else { 4000i16 }
+        for _ in 0u64..160u64 {
+            pcm.push_u16_le(amp.to_u16())
+        }
+    }
+    let cut = hot_path_quietest_cut(pcm.view_of(), 45u32, 25u32)
+    assert cut >= 55u32 && cut <= 65u32
+}

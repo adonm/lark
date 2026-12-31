@@ -354,9 +354,25 @@ priv struct CaptureSnapshot {
 }
 
 priv fn snapshot_capture(cap: CaptureSession) -> CaptureSnapshot {
+    let raw = cap.pcm_bytes()
+    // For long monologue captures (>20 s), align the end boundary to the quietest 200 ms valley
+    // within the final second so Parakeet STT never truncates mid-word.
+    let pcm = if raw.len() > 640_000u64 {
+        let total_frames = (raw.len() / lark_dsp.FRAME_10MS_BYTES).to_u32()
+        let target = if total_frames > 15u32 { total_frames - 15u32 } else { total_frames }
+        let cut = lark_dsp.find_quietest_cut_frame(raw, target, 50u32)
+        let cut_bytes = cut.to_u64() * lark_dsp.FRAME_10MS_BYTES
+        if cut_bytes > 0u64 && cut_bytes <= raw.len() {
+            lark_proto.copy_bytes(raw[0u64..cut_bytes])
+        } else {
+            lark_proto.copy_bytes(raw)
+        }
+    } else {
+        lark_proto.copy_bytes(raw)
+    }
     CaptureSnapshot {
         session: cap.session,
-        pcm: lark_proto.copy_bytes(cap.pcm_bytes()),
+        pcm,
         voiced_ms: cap.voiced_ms(),
         speech_rms: cap.speech_rms(),
         room_floor: cap.room_floor() ?? 0.0,
@@ -410,6 +426,71 @@ priv fn save_capture_stats(mut st: TerminalState, cap: CaptureSession) {
     }
 }
 
+/// Typed dense ordinal identifying one live slot in the terminal registry arena.
+@derive(Copy, Eq, Hash, Ord, Show, std.arena.Ordinal)
+pub struct TerminalSlotId {
+    pub raw: u32
+}
+
+/// Dense arena-backed terminal table keyed by `TerminalSlotId` with free-slot reuse.
+pub struct TerminalTable {
+    priv slots: std.arena.Arena<TerminalSlotId, Option<TerminalState>>
+    priv index: Map<str, TerminalSlotId>
+    priv free: Vec<TerminalSlotId>
+}
+
+pub fn TerminalTable.new() -> TerminalTable {
+    TerminalTable {
+        slots: std.arena.Arena.new(),
+        index: Map.new(),
+        free: [],
+    }
+}
+
+pub fn TerminalTable.slot_of(t: TerminalTable, id: str) -> Option<TerminalSlotId> {
+    t.index.lookup(id)
+}
+
+pub fn TerminalTable.stream_info(t: TerminalTable, id: str, stream_id: u32) -> Result<(str, bool), EdgeError> {
+    let .Some(sid) = t.slot_of(id) else {
+        return .Err(.NotFound { id: id.clone() })
+    }
+    match t.slots.get_view(sid) {
+        .Some(.Some(st)) => {
+            if stream_id != 0 && st.active_stream_id != stream_id {
+                return .Err(.Cancelled)
+            }
+            .Ok((st.active_voice.clone(), st.info.capabilities.local_anim))
+        }
+        _ => .Err(.NotFound { id: id.clone() }),
+    }
+}
+
+pub fn TerminalTable.insert(mut t: TerminalTable, id: str, move st: TerminalState) {
+    if t.index.lookup(id) is .Some(sid) {
+        t.slots.set_at(sid, .Some(move st))
+        return
+    }
+    let sid = match (try t.free.pop()) {
+        .Ok(reused) => {
+            t.slots.set_at(reused, .Some(move st))
+            reused
+        }
+        .Err(_) => t.slots.alloc(.Some(move st)),
+    }
+    t.index.insert(id.clone(), sid)
+}
+
+pub fn TerminalTable.remove(mut t: TerminalTable, id: str) -> Option<TerminalState> {
+    let .Some(sid) = t.index.remove(id) else { return .None }
+    let taken: Option<TerminalState> = .None
+    t.slots.update_at(sid) { mut slot =>
+        taken = std.mem.replace(mut slot, .None)
+    }
+    t.free.push(sid)
+    taken
+}
+
 priv struct ServerRegistry {
     pub token: str
     pub max_connections: u64
@@ -423,7 +504,8 @@ priv struct ServerRegistry {
     pub next_turn_seq: u64
     pub known_ids: Set<str>
     pub reconnects: Map<str, u64>
-    pub terminals: Map<str, TerminalState>
+    pub terminals: TerminalTable
+    pub pcm_pool: PcmFramePool
     pub stt_model: str
     pub stt_lang: str
     pub stt_status: ModelStatus
@@ -457,7 +539,8 @@ priv fn new_server_registry(cfg: EdgeConfig) -> ServerRegistry {
         next_turn_seq: 0,
         known_ids: Set.new(),
         reconnects: Map.new(),
-        terminals: Map.new(),
+        terminals: TerminalTable.new(),
+        pcm_pool: PcmFramePool.new_default(),
         stt_model: if cfg.stt_model.trim().is_empty() { DEFAULT_STT_MODEL } else { cfg.stt_model.trim() },
         stt_lang: if cfg.stt_lang.trim().is_empty() { DEFAULT_STT_LANG } else { cfg.stt_lang.trim() },
         stt_status: model_state.clone(),

@@ -66,8 +66,8 @@ pub enum Msg {
     MediaHandoffTv(u32)
     PlaybackQueuePlayNext
     PlaybackQueueClear
-    PlaybackQueueRemove(u32)
-    PlaybackQueueMove(u32, i8)
+    PlaybackQueueRemove(QueueIndex)
+    PlaybackQueueMove(QueueIndex, i8)
     PlaybackQueueAddWatchHistory(u32)
     PlaybackQueueAddListenLibrary(u32)
     MediaCtrlVol(u32)
@@ -252,7 +252,7 @@ pub struct State {
 
     // Listen & Up Next queue
     pub listen: ListenState = ListenState {}
-    pub playback_queue: Vec<lark_api.PlaybackItem> = []
+    pub playback_queue: std.arena.Arena<QueueIndex, lark_api.PlaybackItem> = std.arena.Arena.new()
     pub pb_queue_req: u32 = 0u32
     pub pb_handoff_req: u32 = 0u32
     pub pb_queue_busy: bool = false

@@ -703,6 +703,12 @@ pub struct PlaybackQueueIdPayload {
     pub id: str = ""
 }
 
+/// Typed dense ordinal identifying one slot in the household Up Next playback queue.
+@derive(Copy, Eq, Hash, Ord, Show, std.arena.Ordinal)
+pub struct QueueIndex {
+    pub raw: u32
+}
+
 @derive(Eq, Show, std.Json)
 pub struct PlaybackQueueMovePayload {
     pub id: str = ""

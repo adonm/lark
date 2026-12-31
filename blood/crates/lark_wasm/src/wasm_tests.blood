@@ -1081,3 +1081,29 @@ test "lark_wasm: Phase M2 unified output picker, speed/sleep cycle, local librar
     let f_play = find_host_cmd_text(cmds, web.CMD_FETCH_EX) ?? ""
     assert f_play.contains("/remote/api/listen/play_audiobook") && f_play.contains("local:dune")
 }
+
+@budget(max_heap_allocs: 0)
+priv fn hot_path_vocat_hit_lookup(v: VocatState, x: i32, y: i32) -> i32 {
+    vocat_hit_index(v, x, y)
+}
+
+test "lark_wasm: typed HitId Arena hit lookup allocates 0 heap bytes and QueueIndex Arena enforces bounds" {
+    let st = State {}
+    st.vocat.ui = lark_ui.UiState {
+        screen: "home",
+        status: "idle",
+        station_name: "Kitchen",
+    }
+    let cmds: web.Cmds<Msg> = web.Cmds.new()
+    let _ = vocat_tick_cmd(mut st, mut cmds, true, 0.0)
+    assert st.vocat.hits.len() > 0u64
+    let idx = hot_path_vocat_hit_lookup(st.vocat, 180i32, 140i32)
+    assert idx >= 0i32
+    assert st.vocat.hits.get_view(lark_ui.HitId { raw: idx.to_u32() }).is_some()
+
+    let q: std.arena.Arena<QueueIndex, lark_api.PlaybackItem> = std.arena.Arena.new()
+    let q0 = q.alloc(lark_api.PlaybackItem { id: "q1", kind: "podcast", title: "Episode 1" })
+    assert q0 == QueueIndex { raw: 0u32 }
+    assert q.get_view(q0) is .Some(it) && it.title == "Episode 1"
+    assert q.get_view(QueueIndex { raw: 9u32 }).is_none()
+}

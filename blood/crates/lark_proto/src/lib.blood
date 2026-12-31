@@ -138,7 +138,8 @@ pub fn encode_tts_pcm_frame_into(
     seq: u16,
     pcm: [u8],
     mut out: std.bytes.Bytes,
-) fails { ProtoError } {
+) fails { ProtoError }
+    ensures { _ => out.len() == PROTO_HDR_LEN + pcm.len() } {
     let payload_len = pcm.len()
     if payload_len > PROTO_MAX_PAYLOAD {
         fail .PayloadTooLarge { len: payload_len }
@@ -152,7 +153,8 @@ pub fn encode_tts_pcm_frame_into(
 }
 
 /// Encodes one 8-byte `'L'` wire envelope followed by `payload`.
-pub fn encode_envelope(msg_type: u8, seq: u16, payload: [u8]) -> Vec<u8> fails { ProtoError } {
+pub fn encode_envelope(msg_type: u8, seq: u16, payload: [u8]) -> Vec<u8> fails { ProtoError }
+    ensures { out => out.len() == PROTO_HDR_LEN + payload.len() } {
     if payload.len() > PROTO_MAX_PAYLOAD {
         fail .PayloadTooLarge { len: payload.len() }
     }

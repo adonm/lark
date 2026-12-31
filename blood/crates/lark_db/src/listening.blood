@@ -68,7 +68,8 @@ priv fn prune_keyed_table(
     select_oldest_sql: str,
     delete_sql: str,
     max_rows: u64,
-) needs { std.sys.Fs } fails { DbError } {
+) needs { std.sys.Fs } fails { DbError }
+    requires max_rows > 0u64 {
     let count_rows = db_query(mut ldb, count_sql)?
     let count = if count_rows.rows.is_empty() { 0i64 } else { col_i64(count_rows.rows[0], 0u64) }
     let overflow = count - max_rows.to_i64()
@@ -88,7 +89,8 @@ priv fn prune_keyed_table(
 priv fn prune_listening_progress(
     mut ldb: LarkDb,
     max_rows: u64,
-) needs { std.sys.Fs } fails { DbError } {
+) needs { std.sys.Fs } fails { DbError }
+    requires max_rows > 0u64 {
     prune_keyed_table(
         mut ldb,
         "SELECT COUNT(*) FROM listening_progress",
@@ -137,7 +139,8 @@ pub fn LarkDb.save_listening_progress(
 pub fn LarkDb.list_listening_progress(
     mut ldb: LarkDb,
     limit: u64 = MAX_LISTENING_PROGRESS,
-) -> Vec<ListeningProgress> needs { std.sys.Fs } fails { DbError } {
+) -> Vec<ListeningProgress> needs { std.sys.Fs } fails { DbError }
+    ensures { rows => rows.len() <= MAX_LISTENING_PROGRESS && (limit == 0u64 || rows.len() <= limit) } {
     let cap = if limit == 0u64 || limit > MAX_LISTENING_PROGRESS { MAX_LISTENING_PROGRESS } else { limit }
     let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(cap.to_i64())]
     let rows = db_query_params(

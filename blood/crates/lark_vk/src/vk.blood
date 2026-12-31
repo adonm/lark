@@ -1126,6 +1126,52 @@ pub fn VulkanAccel.device_name(vk: VulkanAccel) -> str {
     vk.name.clone()
 }
 
+/// Runs a deterministic `64x256 * 256x256` F32 identity GEMM self-probe on the active Vulkan GPU
+/// (inspired by `whisper.blood`'s startup `Lanes.probe` and `gate0` NaN poison-fill), verifying
+/// that compute shaders overwrite every output element with exact non-NaN results before speech
+/// models dispatch against the device.
+pub fn VulkanAccel.self_probe(vk: VulkanAccel) -> bool needs { VkDriver } {
+    let m: u64 = 64u64
+    let k: u64 = 256u64
+    let n: u64 = 256u64
+    let a: Vec<f32> = Vec.with_capacity(m * k)
+    for i in 0u64..(m * k) {
+        a.push((((i * 17u64 + 5u64) % 97u64).to_f32() - 48.0f32) * 0.05f32)
+    }
+    let b: Vec<f32> = Vec.filled(k * n, 0.0f32)
+    for j in 0u64..k {
+        b[j * n + j] = 1.0f32
+    }
+    let out_opt = std.sync.Shared.with_mutex(vk.state) { mut opt =>
+        let cur = std.mem.replace(mut opt, .None)
+        match move cur {
+            .Some(rt) => {
+                // Poison-fill scratch output with NaN so unwritten lanes can never masquerade as 0.
+                let nan_words: Vec<u32> = Vec.filled(m * n, 0x7FC0_0000u32)
+                if (try rt.ensure_scratch(a.len() * 4u64, 4u64, m * n * 4u64)).is_ok() {
+                    let _ = VkLib.put_u32(rt.buf_out.mapped, nan_words.view_of(), m * n * 4u64)
+                }
+                let r = rt.run_f32(0xFFFF_FFFF_FFFF_FF01u64, 0u64, m, n, k, a.view_of(), b.view_of(), false)
+                opt = .Some(move rt)
+                r
+            }
+            .None => Option<Vec<f32>>.None,
+        }
+    }
+    let .Some(y) = out_opt else { return false }
+    if y.len() != a.len() { return false }
+    for i in 0u64..a.len() {
+        if !y[i].is_finite() {
+            return false
+        }
+        let diff = std.f32.abs(y[i] - a[i])
+        if !(diff < 1e-4f32) {
+            return false
+        }
+    }
+    true
+}
+
 /// Returns current Vulkan dispatch and VRAM weight-cache statistics.
 pub fn VulkanAccel.stats(vk: VulkanAccel) -> VkStats {
     std.sync.Shared.with_mutex(vk.state) { opt =>

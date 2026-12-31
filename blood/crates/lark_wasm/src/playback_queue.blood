@@ -17,7 +17,7 @@ priv fn handle_playback_queue_reply(
         s.pb_queue_status = msg
         return true
     }
-    s.playback_queue = rep.queue
+    s.playback_queue = std.arena.Arena.from_vec(move rep.queue)
     if !rep.playbacks.is_empty() {
         s.snapshot.media_playback = rep.playbacks
     }
@@ -105,8 +105,8 @@ priv fn draw_playback_queue_card(s: State, mut v: web.View<Msg>) {
             v.ul { v =>
                 v.class("list-rows")
                 for i in 0u64..s.playback_queue.len() {
-                    let q = s.playback_queue[i]
-                    let idx = i.to_u32()
+                    let idx = QueueIndex { raw: i.to_u32() }
+                    let q = s.playback_queue.at_view(idx)
                     v.li { v =>
                         v.key("upnext-${q.id}")
                         v.class("now-playing-row")

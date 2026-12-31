@@ -2760,6 +2760,7 @@ test "listening: streaming MP3 range decoder decodes, resynchronizes, and seeks"
 }
 
 test "listening: unified search reports media-type collision and filters by kind" {
+    provide { std.tasks.PoolTasks } {
     provide { http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on(.Get, .Exact { path: "/catalog/movie/top/search=Dune.json" }, 200u16, "{\"metas\":[{\"id\":\"tt1160419\",\"type\":\"movie\",\"name\":\"Dune\",\"releaseInfo\":\"2021-10-22\",\"poster\":\"https://img.example/dune.jpg\"}]}")
         http.ClientStubCtrl.on(.Get, .Exact { path: "/catalog/series/top/search=Dune.json" }, 200u16, "{\"metas\":[]}")
@@ -2785,6 +2786,7 @@ test "listening: unified search reports media-type collision and filters by kind
         assert only_books.items.len() == 2u64
         assert only_books.items[0u64].source == "openlibrary"
         assert only_books.items[1u64].id == "librivox:84"
+    }
     }
 }
 

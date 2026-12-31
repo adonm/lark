@@ -373,7 +373,7 @@ pub fn lark_fw_ui_hit_test(
         station_name: "LARK",
     }
     match lark_ui.hit_test_ui(state, elapsed_ms, linked, x, y) {
-        .Some((idx, _)) => idx.to_i32(),
+        .Some((hid, _)) => hid.raw.to_i32(),
         .None => -1i32,
     }
 }

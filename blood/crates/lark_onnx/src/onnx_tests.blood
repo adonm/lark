@@ -608,3 +608,22 @@ test "pure-Blood PhononEngine TTS -> ParakeetEngine STT round-trip" {
         }
     }
 }
+
+test "lark_onnx: TensorScratchPool reuses mel scratch buffers LIFO with bit-exact parity" {
+    let scratch = TensorScratchPool.new(4u64, 2u64)?
+    let ext = WhisperMelExtractor.new()
+    let pcm = Vec.filled(6400u64, 0x12u8)
+    let ref_mel = ext.extract_pcm16(pcm.view_of())
+
+    let lease1 = ext.extract_pcm16_pooled(mut scratch, pcm.view_of(), 100u64)?
+    assert lease1.buf.len() == SMART_TURN_MEL_LEN
+    assert lease1.buf == ref_mel
+    scratch.release(move lease1, 200u64)
+
+    let lease2 = ext.extract_pcm16_pooled(mut scratch, pcm.view_of(), 300u64)?
+    assert lease2.buf == ref_mel
+    let st = scratch.stats()
+    assert st.hits == 1u64 && st.misses == 1u64 && st.in_use == 1u64
+    scratch.release(move lease2, 400u64)
+    assert scratch.stats().in_use == 0u64
+}

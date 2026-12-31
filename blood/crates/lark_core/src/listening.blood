@@ -214,10 +214,32 @@ priv fn search_books_librivox(query: str) -> Vec<lark_api.ListenSearchItem> need
     out
 }
 
+priv fn search_video_cinemeta(query: str) -> Vec<lark_api.ListenSearchItem> needs { http.Client } {
+    let out: Vec<lark_api.ListenSearchItem> = []
+    match (try bs_search.search_titles(query, 6u64)) {
+        .Ok(cards) => {
+            for card in cards {
+                out.push(lark_api.ListenSearchItem {
+                    media_type: if card.kind == .Series { "series" } else { "movie" },
+                    id: card.id.id.clone(),
+                    title: card.name.clone(),
+                    author: "",
+                    year: card.year ?? 0u16,
+                    cover_url: match card.poster { .Some(p) => p.clone(), .None => "" },
+                    feed_url: "",
+                    source: "cinemeta",
+                })
+            }
+        }
+        .Err(_) => (),
+    }
+    out
+}
+
 priv fn search_listen_items(
     query: str,
     kind_filter: str,
-) -> lark_api.ListenSearchResult needs { http.Client } {
+) -> lark_api.ListenSearchResult needs { http.Client, std.tasks.Tasks } {
     let q = query.trim()
     if q.is_empty() {
         return lark_api.ListenSearchResult { query: q.clone() }
@@ -228,33 +250,41 @@ priv fn search_listen_items(
     let want_book = want_all || filter == "audiobook" || filter == "audiobooks" || filter == "book" || filter == "books"
     let want_podcast = want_all || filter == "podcast" || filter == "podcasts"
 
-    let items: Vec<lark_api.ListenSearchItem> = []
-    if want_video {
-        match (try bs_search.search_titles(q, 6u64)) {
-            .Ok(cards) => {
-                for card in cards {
-                    items.push(lark_api.ListenSearchItem {
-                        media_type: if card.kind == .Series { "series" } else { "movie" },
-                        id: card.id.id.clone(),
-                        title: card.name.clone(),
-                        author: "",
-                        year: card.year ?? 0u16,
-                        cover_url: match card.poster { .Some(p) => p.clone(), .None => "" },
-                        feed_url: "",
-                        source: "cinemeta",
-                    })
-                }
-            }
-            .Err(_) => (),
+    let (video_items, ol_items, lv_items, pod_items): (
+        Vec<lark_api.ListenSearchItem>,
+        Vec<lark_api.ListenSearchItem>,
+        Vec<lark_api.ListenSearchItem>,
+        Vec<lark_api.ListenSearchItem>,
+    ) = scope {
+        let qv = q.clone()
+        let qol = q.clone()
+        let qlv = q.clone()
+        let qpod = q.clone()
+        let t_vid = fork {
+            if want_video { search_video_cinemeta(qv) } else { [] }
         }
+        let t_ol = fork {
+            if want_book { search_books_openlibrary(qol) } else { [] }
+        }
+        let t_lv = fork {
+            if want_book { search_books_librivox(qlv) } else { [] }
+        }
+        let t_pod = fork {
+            if want_podcast { search_podcasts_apple(qpod) } else { [] }
+        }
+        (
+            std.tasks.Task.join_ok(move t_vid),
+            std.tasks.Task.join_ok(move t_ol),
+            std.tasks.Task.join_ok(move t_lv),
+            std.tasks.Task.join_ok(move t_pod),
+        )
     }
-    if want_book {
-        for item in search_books_openlibrary(q) { items.push(item.clone()) }
-        for item in search_books_librivox(q) { items.push(item.clone()) }
-    }
-    if want_podcast {
-        for item in search_podcasts_apple(q) { items.push(item.clone()) }
-    }
+
+    let items: Vec<lark_api.ListenSearchItem> = []
+    for item in video_items { items.push(item.clone()) }
+    for item in ol_items { items.push(item.clone()) }
+    for item in lv_items { items.push(item.clone()) }
+    for item in pod_items { items.push(item.clone()) }
 
     let media_types: Vec<str> = []
     for item in items {
@@ -276,7 +306,7 @@ pub fn Router.listen_search(
     r: Router,
     query: str,
     kind_filter: str = "",
-) -> lark_api.ListenSearchResult needs { std.sys.Fs, http.Client } {
+) -> lark_api.ListenSearchResult needs { std.sys.Fs, http.Client, std.tasks.Tasks } {
     let res = search_listen_items(query, kind_filter)
     let kf = std.text.ascii_lower_str(kind_filter.trim())
     if kf == "podcast" || kf == "podcasts" { return res }

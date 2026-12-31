@@ -174,12 +174,19 @@ pub fn main() -> u8 {
                         }
                         match move vk_opt {
                             .Some(vk) => {
-                                std.Log.info("larkd: Vulkan compute enabled (${vk.device_name()})")
                                 provide { std.Unsafe } {
                                     provide { lark_vk.VkDriver } {
                                         defer lark_vk.VulkanAccel.close(move vk)
-                                        provide { lark_vk.VkGpuAccel(vk.share()) } {
-                                            run_daemon_with_http_reactor(flags, move sig_watcher, reactor_cfg)
+                                        if vk.self_probe() {
+                                            std.Log.info("larkd: Vulkan compute enabled (${vk.device_name()}, self-probe OK)")
+                                            provide { lark_vk.VkGpuAccel(vk.share()) } {
+                                                run_daemon_with_http_reactor(flags, move sig_watcher, reactor_cfg)
+                                            }
+                                        } else {
+                                            std.Log.warn("larkd: Vulkan self-probe failed on ${vk.device_name()}; falling back to CPU")
+                                            provide { onnx.NoGpuAccel } {
+                                                run_daemon_with_http_reactor(flags, move sig_watcher, reactor_cfg)
+                                            }
                                         }
                                     }
                                 }

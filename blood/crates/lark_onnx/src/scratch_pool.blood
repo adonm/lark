@@ -1,0 +1,103 @@
+/// Bounded, linear-safe size-classed `f32` tensor scratch pool backed by first-party `pkg/pool`.
+///
+/// Reuses pre-allocated `Vec<f32>` buffers across consecutive ONNX / mel / TTS inference turns in
+/// LIFO order (warmest cache line first), preventing repeated large heap allocations during active
+/// household speech turns.
+namespace lark_onnx
+
+/// Default maximum total live scratch buffers across all size classes.
+pub const SCRATCH_POOL_MAX_BUFFERS: u64 = 16u64
+
+/// Default maximum buffers cached per size class.
+pub const SCRATCH_POOL_MAX_PER_CLASS: u64 = 4u64
+
+/// Rounds a requested `f32` element count up to a power-of-two size class (minimum 256 elements).
+pub fn scratch_size_class(min_len: u64) -> u64
+    ensures { cls => cls >= 256u64 && cls >= min_len } {
+    let cls = 256u64
+    while cls < min_len {
+        if cls > (std.u64.MAX / 2u64) {
+            return min_len
+        }
+        cls = cls * 2u64
+    }
+    cls
+}
+
+/// Linear checkout lease for one pooled `Vec<f32>` scratch buffer.
+///
+/// Because `ScratchLease` wraps `pool.KeyedTicket`, every checked-out buffer must be returned via
+/// [[TensorScratchPool.release]] or retired via [[TensorScratchPool.discard]].
+pub linear struct ScratchLease {
+    pub buf: Vec<f32>
+    pub size_class: u64
+    priv ticket: pool.KeyedTicket
+}
+
+/// Bounded multi-size-class pool of reusable `Vec<f32>` scratch buffers.
+pub struct TensorScratchPool {
+    priv inner: pool.KeyedPool<u64, Vec<f32>>
+}
+
+/// Creates a bounded `TensorScratchPool` with default capacities.
+pub fn TensorScratchPool.new(
+    max_total: u64 = SCRATCH_POOL_MAX_BUFFERS,
+    max_per_class: u64 = SCRATCH_POOL_MAX_PER_CLASS,
+) -> TensorScratchPool fails { pool.Error } {
+    let cfg = pool.Config {
+        max_size: max_total,
+        max_keys: 16u64,
+    }
+    TensorScratchPool {
+        inner: pool.KeyedPool.new(cfg, max_per_class)?,
+    }
+}
+
+/// Acquires a zeroed `Vec<f32>` of at least `min_len` elements (exact length set to `min_len`),
+/// reusing an idle buffer from the matching power-of-two size class when available.
+pub fn TensorScratchPool.acquire(
+    mut p: TensorScratchPool,
+    min_len: u64,
+    now_ns: u64 = 0u64,
+) -> ScratchLease fails { pool.Error } {
+    let cls = scratch_size_class(min_len)
+    match p.inner.acquire(cls, now_ns)? {
+        .Reused { value, ticket } => {
+            let buf = value
+            buf.clear()
+            for _ in 0u64..min_len {
+                buf.push(0.0f32)
+            }
+            ScratchLease { buf, size_class: cls, ticket }
+        }
+        .Create { ticket } => {
+            let buf: Vec<f32> = Vec.with_capacity(cls)
+            for _ in 0u64..min_len {
+                buf.push(0.0f32)
+            }
+            ScratchLease { buf, size_class: cls, ticket }
+        }
+    }
+}
+
+/// Returns a checked-out scratch buffer to its size class for LIFO reuse.
+pub fn TensorScratchPool.release(
+    mut p: TensorScratchPool,
+    move lease: ScratchLease,
+    now_ns: u64 = 0u64,
+) {
+    let ScratchLease { buf, size_class: _, ticket } = lease
+    buf.clear()
+    let _ = p.inner.release(move ticket, move buf, now_ns)
+}
+
+/// Retires a checked-out slot without returning the buffer to the idle list.
+pub fn TensorScratchPool.discard(mut p: TensorScratchPool, move lease: ScratchLease) {
+    let ScratchLease { buf: _, size_class: _, ticket } = lease
+    p.inner.discard(move ticket)
+}
+
+/// Returns point-in-time pool hit/miss/occupancy counters.
+pub fn TensorScratchPool.stats(p: TensorScratchPool) -> pool.Stats {
+    p.inner.stats()
+}

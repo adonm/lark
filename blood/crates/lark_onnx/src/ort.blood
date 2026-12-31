@@ -183,15 +183,7 @@ pub struct SmartTurnEngine {
     priv guard: EngineGuard
     priv graph: onnx.CompiledGraph
     priv extractor: WhisperMelExtractor
-    priv mel_buf: Vec<f32>
-}
-
-priv fn make_mel_buf() -> Vec<f32> {
-    let out: Vec<f32> = Vec.with_capacity(SMART_TURN_MEL_LEN)
-    for _ in 0u64..SMART_TURN_MEL_LEN {
-        out.push(0.0f32)
-    }
-    out
+    priv scratch: TensorScratchPool
 }
 
 /// Verifies the pinned Smart Turn v3.2 SHA-256 and compiles the ONNX model in pure Blood.
@@ -203,11 +195,15 @@ pub fn SmartTurnEngine.open(model_path: str) -> SmartTurnEngine needs { std.sys.
 /// Compiles a Smart Turn ONNX model without checking the pinned SHA-256 hash.
 pub fn SmartTurnEngine.open_unverified(model_path: str) -> SmartTurnEngine needs { std.sys.Fs } fails { OnnxError } {
     let graph = load_compiled_onnx(model_path)?
+    let scratch = match (try TensorScratchPool.new(4u64, 2u64)) {
+        .Ok(p) => p,
+        .Err(_) => fail OnnxError.InferenceFailed { message: "failed to initialize mel scratch pool" },
+    }
     SmartTurnEngine {
         guard: EngineGuard.open(),
         graph: move graph,
         extractor: WhisperMelExtractor.new(),
-        mel_buf: make_mel_buf(),
+        scratch,
     }
 }
 
@@ -223,14 +219,22 @@ pub fn SmartTurnEngine.predict_mel(
     prob
 }
 
-/// Extracts exact 80x800 Whisper log-mel features from little-endian 16-bit PCM bytes
-/// and returns Smart Turn's completion probability in `[0.0, 1.0]`.
+/// Extracts exact 80x800 Whisper log-mel features from little-endian 16-bit PCM bytes using
+/// a reusable pooled scratch tensor and returns Smart Turn's completion probability in `[0.0, 1.0]`.
 pub fn SmartTurnEngine.predict_pcm16(
     mut engine: SmartTurnEngine,
     pcm16: [u8],
 ) -> f32 fails { OnnxError } {
-    engine.extractor.extract_pcm16_into(pcm16, mut engine.mel_buf.slice_mut(0u64, SMART_TURN_MEL_LEN))?
-    engine.predict_mel(engine.mel_buf.view_of())?
+    let lease = match (try engine.extractor.extract_pcm16_pooled(mut engine.scratch, pcm16)) {
+        .Ok(l) => l,
+        .Err(_) => fail OnnxError.InferenceFailed { message: "mel scratch pool exhausted" },
+    }
+    let res = try engine.predict_mel(lease.buf.view_of())
+    engine.scratch.release(move lease)
+    match res {
+        .Ok(p) => p,
+        .Err(e) => fail e,
+    }
 }
 
 /// Consumes and releases the pure-Blood Smart Turn engine handle.

@@ -87,7 +87,8 @@ pub fn f32_to_pcm16(samples: [f32]) -> Vec<u8> {
 }
 
 /// Wraps mono little-endian signed 16-bit PCM bytes in a 44-byte RIFF/WAVE container via `pkg/audio`.
-pub fn encode_wav16(pcm: [u8], sample_rate: u32) -> Vec<u8> {
+pub fn encode_wav16(pcm: [u8], sample_rate: u32) -> Vec<u8>
+    ensures { out => out.is_empty() || out.len() == 44u64 + (pcm.len() / 2u64) * 2u64 } {
     let n = pcm.len() / 2
     let samples: Vec<i16> = Vec.with_capacity(n)
     for i in 0..n {
@@ -96,6 +97,64 @@ pub fn encode_wav16(pcm: [u8], sample_rate: u32) -> Vec<u8> {
     try { audio.encode_wav_pcm16(samples.view_of(), sample_rate, 1u16)? } catch {
         audio.Error { .. } => []
     }
+}
+
+/// 10 ms frame stride at 16 kHz mono s16le (160 samples = 320 bytes), matching `whisper.blood`.
+pub const FRAME_10MS_BYTES: u64 = 320u64
+
+/// Computes exact integer sum-of-squares energy over one 10 ms (160-sample) s16le PCM frame.
+pub fn frame_energy_10ms(pcm16: [u8], frame_idx: u32) -> u64 {
+    let base = frame_idx.to_u64() * FRAME_10MS_BYTES
+    if base + FRAME_10MS_BYTES > pcm16.len() {
+        return 0u64
+    }
+    let acc: u64 = 0u64
+    for s in 0u64..160u64 {
+        let v = std.bytes.load_i16_le(pcm16, base + s * 2u64).to_i64()
+        acc += (v * v).to_u64()
+    }
+    acc
+}
+
+/// Finds the quietest 200 ms (20-frame) silence valley around `target_frame` within
+/// `+/- search_radius_frames` (in exact 10 ms integer frames), returning a frame index
+/// guaranteed to lie inside `[0, total_frames]`.
+pub fn find_quietest_cut_frame(
+    pcm16: [u8],
+    target_frame: u32,
+    search_radius_frames: u32,
+) -> u32
+    ensures { cut => cut.to_u64() <= pcm16.len() / FRAME_10MS_BYTES } {
+    let total_frames = (pcm16.len() / FRAME_10MS_BYTES).to_u32()
+    if total_frames == 0u32 {
+        return 0u32
+    }
+    let clamped_target = if target_frame > total_frames { total_frames } else { target_frame }
+    if total_frames <= 20u32 {
+        return clamped_target
+    }
+    let lo = if clamped_target > search_radius_frames { clamped_target - search_radius_frames } else { 0u32 }
+    let hi_raw = clamped_target.saturating_add(search_radius_frames)
+    let hi = if hi_raw > total_frames { total_frames } else { hi_raw }
+    let best_frame = clamped_target
+    let best_energy = std.u64.MAX
+    let f = lo
+    while f <= hi {
+        let win_lo = if f > 10u32 { f - 10u32 } else { 0u32 }
+        let win_hi = if f + 10u32 < total_frames { f + 10u32 } else { total_frames }
+        let win_e: u64 = 0u64
+        let j = win_lo
+        while j < win_hi {
+            win_e = win_e.saturating_add(frame_energy_10ms(pcm16, j))
+            j += 1u32
+        }
+        if win_e < best_energy {
+            best_energy = win_e
+            best_frame = f
+        }
+        f += 1u32
+    }
+    best_frame
 }
 
 /// Parses a RIFF/WAVE 16-bit PCM container via `pkg/audio`, skipping unknown chunks cleanly.
@@ -265,20 +324,19 @@ pub fn Resampler.new(in_rate: u32, out_rate: u32) -> Resampler {
     }
 }
 
-/// Feeds a chunk of mono s16le PCM bytes and emits all available resampled output samples.
-pub fn Resampler.push(mut r: Resampler, pcm16: [u8]) -> Vec<u8> {
+/// Feeds a chunk of mono s16le PCM bytes into a caller-owned `Bytes` buffer (zero heap
+/// allocations when `r.in_buf` and `out` are pre-sized).
+pub fn Resampler.push_into(mut r: Resampler, pcm16: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
     if r.done || pcm16.is_empty() || !r.inner.is_active() {
-        return []
+        return
     }
-
-    // Reassemble complete 16-bit samples across arbitrary (including odd) byte boundaries.
     let total_bytes = pcm16.len() + if r.has_carry { 1u64 } else { 0u64 }
     if total_bytes < 2u64 {
         r.has_carry = true
         r.carry_byte = pcm16[0]
-        return []
+        return
     }
-
     let sample_count = total_bytes / 2u64
     r.in_buf.clear()
     let pos: u64 = 0u64
@@ -297,9 +355,6 @@ pub fn Resampler.push(mut r: Resampler, pcm16: [u8]) -> Vec<u8> {
         r.has_carry = true
         r.carry_byte = pcm16[pos]
     }
-
-    let out_est = audio.resampled_frames(sample_count, r.inner.input_rate(), r.inner.output_rate())
-    let out = std.bytes.Bytes.with_capacity(out_est * 2u64)
     let scratch: [f32; 512] = [0.0f32; 512]
     let in_slice = r.in_buf.view_of()
     let in_pos: u64 = 0u64
@@ -315,6 +370,17 @@ pub fn Resampler.push(mut r: Resampler, pcm16: [u8]) -> Vec<u8> {
             break
         }
     }
+}
+
+/// Feeds a chunk of mono s16le PCM bytes and emits all available resampled output samples.
+pub fn Resampler.push(mut r: Resampler, pcm16: [u8]) -> Vec<u8> {
+    if r.done || pcm16.is_empty() || !r.inner.is_active() {
+        return []
+    }
+    let sample_est = (pcm16.len() + 1u64) / 2u64
+    let out_est = audio.resampled_frames(sample_est, r.inner.input_rate(), r.inner.output_rate())
+    let out = std.bytes.Bytes.with_capacity(out_est * 2u64)
+    r.push_into(pcm16, mut out)
     std.bytes.Bytes.into_vec(move out)
 }
 
